@@ -12,6 +12,10 @@ description = "Host-side tests for the SSH server (userspace/services/sshd): its
 # `server.rs` `Server::wants_input`: the server reads the peer whatever it has
 # queued, so `a_client_that_does_not_read_is_not_read_from_without_bound` goes red.
 sshd-backlog-canary = []
+# `server.rs` `on_kexinit`: a client that does not offer strict key exchange is let in
+# although `Config::require_strict_kex` says no, so
+# `a_client_without_strict_key_exchange_is_refused_when_it_is_required` goes red.
+sshd-strict-kex-canary = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

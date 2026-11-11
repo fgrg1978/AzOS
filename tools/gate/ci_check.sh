@@ -13866,6 +13866,10 @@ host_job host_canary_row "cap: fork copy across a revoke canary" cap-tests fork-
 # sshd-backlog-canary: the server reads the peer whatever replies it has queued.
 host_job host_canary_row "sshd: unread replies canary" sshd-tests sshd-backlog-canary \
     a_client_that_does_not_read_is_not_read_from_without_bound
+# sshd-strict-kex-canary: a client that does not offer strict key exchange is let in
+# although the server is told to require it.
+host_job host_canary_row "sshd: strict kex canary" sshd-tests sshd-strict-kex-canary \
+    a_client_without_strict_key_exchange_is_refused_when_it_is_required
 # x86-region-round-canary: a DMAR/IVRS region whose page rounding overflows is kept.
 host_job host_canary_row "x86: region page rounding canary" x86-platform-tests x86-region-round-canary \
     a_region_the_page_rounding_overflows_is_refused

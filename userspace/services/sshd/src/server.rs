@@ -172,11 +172,15 @@ pub struct Config {
     /// The public part of the host key, which the host signs with ([`Env::sign_host`]).
     pub host_public: [u8; 32],
     pub authorized: Vec<AuthKey>,
+    /// Refuse a client whose first KEXINIT does not offer strict key exchange
+    /// (Kconfig `SSHD_REQUIRE_STRICT_KEX`). Off: such a client is served, with
+    /// the packet sequence numbers its KEXINIT cannot protect.
+    pub require_strict_kex: bool,
 }
 
 impl Config {
     pub fn new(host_public: [u8; 32], authorized: Vec<AuthKey>) -> Self {
-        Self { host_public, authorized }
+        Self { host_public, authorized, require_strict_kex: false }
     }
 }
 
@@ -546,6 +550,17 @@ impl<'c> Server<'c> {
             }
         };
         if initial {
+            if self.cfg.require_strict_kex && !proposal.strict && !cfg!(feature = "sshd-strict-kex-canary") {
+                env.decision(Decision {
+                    rule: Rule::Kex,
+                    verdict: Verdict::Refuse,
+                    subject: self.client_version.clone(),
+                    key: None,
+                    why: "strict key exchange is required and the client did not offer it",
+                    report: None,
+                });
+                return Err((DISCONNECT_KEY_EXCHANGE_FAILED, "strict key exchange required"));
+            }
             self.strict = proposal.strict;
             if self.strict && index != 0 {
                 return Err((DISCONNECT_PROTOCOL_ERROR, "strict key exchange: KEXINIT was not the first packet"));

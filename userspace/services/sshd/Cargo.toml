@@ -9,6 +9,9 @@ description = "The AzOS SSH server (ring 3): SSH-2 over a listening TCP socket o
 [features]
 # server.rs `wants_input`: the host test canary (tests/host/sshd-tests); never in a build.
 sshd-backlog-canary = []
+# server.rs `on_kexinit`: a client that does not offer strict key exchange is let in
+# although Config::require_strict_kex says no (tests/host/sshd-tests); never in a build.
+sshd-strict-kex-canary = []
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }

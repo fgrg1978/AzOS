@@ -858,6 +858,7 @@ fn main() -> ! {
         put(&format!("[sshd] {} login(s) of the view skipped (not a user and a 32-byte key)\n", keys.skipped));
     }
     let mut cfg = Config::new(host_public, keys.keys);
+    cfg.require_strict_kex = azos_limits::SSHD_REQUIRE_STRICT_KEX;
     put(&format!(
         "[sshd] host key {}\n",
         lossy(&kex::fingerprint(&cfg.host_public))

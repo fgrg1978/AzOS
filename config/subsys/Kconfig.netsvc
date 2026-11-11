@@ -374,6 +374,28 @@ config SSHD
       Cost: one task (SSHD_MEM_PAGES in the topology builder), two small files
       at the root of the volume and two sockets while a client is connected.
 
+config SSHD_REQUIRE_STRICT_KEX
+    bool "SSH server: refuse a client that does not offer strict key exchange" if SSHD
+    depends on SSHD
+    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    help
+      The one cipher the server speaks, chacha20-poly1305@openssh.com, is the
+      suite whose packet sequence numbers a man in the middle can shift in the
+      first key exchange of a client that does not offer
+      kex-strict-c-v00@openssh.com (a message dropped or inserted before the
+      new keys go unnoticed). A client that offers it is protected whichever
+      way this is set; it cannot be stripped from the client's offer, which
+      the exchange hash covers. With this option the server ends the
+      connection at the first KEXINIT of a client that does not offer it and
+      records the refusal (a `kex` refusal in /fat/SSHAUTH.LOG and on the
+      console); without it such a client is served. n lets an old client in
+      (OpenSSH before 9.6, most embedded clients).
+
+      On in every preset that builds the server (the presets that are on an
+      embedded hardware class do not): the clients of an operator who builds
+      a node are the operator's to update. A development image may turn it
+      off to talk to a client that cannot be updated.
+
 config SSHD_PORT
     int "TCP port the SSH server listens on" if SSHD
     range 1 65535

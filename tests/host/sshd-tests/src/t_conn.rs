@@ -290,6 +290,40 @@ fn without_strict_an_ignore_before_kexinit_is_the_old_behavior() {
     assert!(cl.session_id.is_some());
 }
 
+/// With `Config::require_strict_kex` a client that does not offer strict key
+/// exchange is refused at its first KEXINIT and the refusal is recorded; one
+/// that offers it is served, and with the option off both are.
+///
+/// **Canary.** `sshd-strict-kex-canary`: the server lets the client in anyway.
+#[test]
+fn a_client_without_strict_key_exchange_is_refused_when_it_is_required() {
+    let mut cfg = config();
+    cfg.require_strict_kex = true;
+    let mut env = TestEnv::default();
+    let mut srv = Server::new(&cfg, &mut env);
+    let mut cl = Client::new(false);
+    exchange(&mut cl, &mut srv, &mut env);
+    assert!(srv.is_closed(), "a client that did not offer strict key exchange was served");
+    assert!(cl.session_id.is_none());
+    let d = env.decisions.last().expect("no record of the refusal");
+    assert_eq!((d.rule, d.verdict), (Rule::Kex, Verdict::Refuse));
+    assert!(d.why.contains("strict"), "{}", d.why);
+
+    let mut env = TestEnv::default();
+    let (srv, cl) = with_channel(&cfg, &mut env, true);
+    assert!(srv.is_authenticated() && cl.session_id.is_some(), "a strict client is served");
+}
+
+#[test]
+fn a_client_without_strict_key_exchange_is_served_when_it_is_not_required() {
+    let cfg = config();
+    assert!(!cfg.require_strict_kex);
+    let mut env = TestEnv::default();
+    let (srv, _cl) = with_channel(&cfg, &mut env, false);
+    assert!(srv.is_authenticated());
+    assert!(env.decisions.iter().all(|d| d.rule != Rule::Kex));
+}
+
 #[test]
 fn a_key_exchange_with_no_common_algorithm_is_refused_and_recorded() {
     let cfg = config();
