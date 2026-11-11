@@ -70,6 +70,26 @@ pub fn serve(cert: &[u8], key: &[u8], time: Arc<dyn TimeProvider>, reply: Reply)
         time,
     )
     .expect("server config");
+    serve_config(config, reply)
+}
+
+/// [`serve`] for a server that speaks TLS 1.2 and nothing newer: a source whose server has no 1.3.
+pub fn serve_tls12_only(cert: &[u8], key: &[u8], time: Arc<dyn TimeProvider>, reply: Reply) -> (SocketAddr, JoinHandle<std::io::Result<String>>) {
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_details(azos_tls::provider(), time)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .expect("a TLS 1.2 server")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert.to_vec())],
+                PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.to_vec())),
+            )
+            .expect("server config"),
+    );
+    serve_config(config, reply)
+}
+
+fn serve_config(config: Arc<rustls::ServerConfig>, reply: Reply) -> (SocketAddr, JoinHandle<std::io::Result<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {

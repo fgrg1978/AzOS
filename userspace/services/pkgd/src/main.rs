@@ -388,7 +388,7 @@ fn main() -> ExitCode {
     // retention, the rest asked to be dropped at the next boot (`snap`).
     let mut snaps = paths.clone();
     let vol = Stage { paths, plat: SysPlatform, caller: 0 };
-    let mut svc = Service::new(vol, Sources::<_, FETCH_TFTP>::new(HttpsRemote::device()), work, topo, *core::hint::black_box(&TRUSTED_PUBKEY), Device::this(&table));
+    let mut svc = Service::new(vol, Sources::<_, FETCH_TFTP>::new(HttpsRemote::device().tls13_only(azos_limits::PKG_TLS13_ONLY)), work, topo, *core::hint::black_box(&TRUSTED_PUBKEY), Device::this(&table));
     svc.ctx = device_context();
 
     // SAFETY: the one reference to it, for the life of the program.

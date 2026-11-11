@@ -67,12 +67,19 @@ impl Write for Deadline {
 pub struct HttpsRemote {
     time: Arc<dyn TimeProvider>,
     total: Duration,
+    tls13_only: bool,
 }
 
 impl HttpsRemote {
     /// Reading `time`; a fetch is cut off after five minutes.
     pub fn new(time: Arc<dyn TimeProvider>) -> Self {
-        Self { time, total: TOTAL }
+        Self { time, total: TOTAL, tls13_only: false }
+    }
+
+    /// Speak TLS 1.3 only (Kconfig `PKG_TLS13_ONLY`), or 1.2 as well.
+    pub fn tls13_only(mut self, only: bool) -> Self {
+        self.tls13_only = only;
+        self
     }
 
     /// The same, cutting a fetch off after `total` instead.
@@ -104,7 +111,7 @@ impl Remote for HttpsRemote {
 
 impl HttpsRemote {
     fn fetch(&mut self, source: &Source, buf: &mut [u8]) -> Result<usize, FetchErr> {
-        let config = client::config(&source.pins, self.time.clone()).map_err(|_| FetchErr::Tls)?;
+        let config = client::config(&source.pins, self.time.clone(), self.tls13_only).map_err(|_| FetchErr::Tls)?;
         // A server that stops answering, or that answers just often enough,
         // must not hold the installer for ever: one deadline covers the
         // connect, the handshake and the transfer.

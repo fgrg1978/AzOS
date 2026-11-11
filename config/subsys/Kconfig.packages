@@ -162,6 +162,23 @@ config PKG_INDEX_MAX_ENTRIES
       RAM) and the kernel's boot-time apply reads it into the heap while it
       applies packages, at most PKG_INDEX_MAX_ENTRIES x 256 B.
 
+config PKG_TLS13_ONLY
+    bool "The installer's HTTPS package source speaks TLS 1.3 only"
+    depends on USERSPACE_PKGD
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER
+    help
+      The pinned client the installer fetches packages with (`pkg fetch`:
+      userspace/lib/tls, rustls) speaks TLS 1.2 as well as 1.3 unless this is
+      on. The server is the operator's and its certificate is pinned, so
+      neither version lets another server in, but 1.2 is the larger
+      protocol (renegotiation history, the older signature and key-exchange
+      machinery) and the QUIC transport of the RPC server is 1.3 only. With
+      this on the client offers 1.3 and nothing else: a source whose server
+      speaks only 1.2 is refused as a TLS failure and has to be updated.
+
+      On in every preset that carries the installer but the general one,
+      which evaluates against whatever server the developer has.
+
 config PKG_SEC_FLOOR_ENFORCE
     bool "Refuse to launch a program of a package installed below its security floor"
     depends on USERSPACE_PKGD

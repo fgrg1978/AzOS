@@ -27,7 +27,7 @@ fn get(
     let (addr, server) = serve(cert.0, cert.1, at(server_clock), Reply::Ok(body(3000)));
     let pins: Vec<_> = pins.iter().map(|p| pin_of(p)).collect();
     let result = (|| {
-        let config = client::config(&pins, at(now)).map_err(std::io::Error::other)?;
+        let config = client::config(&pins, at(now), false).map_err(std::io::Error::other)?;
         let mut tls = client::connect(config, host, TcpStream::connect(addr)?)?;
         let mut buf = vec![0u8; 4096];
         let n = http::get(&mut tls, host, "/azos/acme.pkg", &mut buf).map_err(std::io::Error::other)?;
@@ -99,7 +99,7 @@ fn a_certificate_for_another_name_is_refused() {
 
 #[test]
 fn a_client_with_no_pin_cannot_be_built() {
-    assert!(client::config(&[], at(NOW)).is_err());
+    assert!(client::config(&[], at(NOW), false).is_err());
 }
 
 /// A server that cuts the connection short of its Content-Length, with no
@@ -107,7 +107,7 @@ fn a_client_with_no_pin_cannot_be_built() {
 #[test]
 fn a_cut_connection_is_a_truncated_body() {
     let (addr, _server) = serve(GOOD, GOOD_KEY, at(NOW), Reply::Cut { claimed: 1000, sent: 400 });
-    let config = client::config(&[pin_of(GOOD_PIN)], at(NOW)).unwrap();
+    let config = client::config(&[pin_of(GOOD_PIN)], at(NOW), false).unwrap();
     let mut tls = client::connect(config, NAME, TcpStream::connect(addr).unwrap()).unwrap();
     let mut buf = vec![0u8; 2000];
     let err = http::get(&mut tls, NAME, "/x", &mut buf).expect_err("truncated");
@@ -123,4 +123,29 @@ fn the_validity_window_is_exact_to_the_second() {
     assert!(try_at(first).is_ok() && try_at(last).is_ok());
     assert!(matches!(refusal(&try_at(first - 1)), Error::InvalidCertificate(CertificateError::NotValidYet)));
     assert!(matches!(refusal(&try_at(last + 1)), Error::InvalidCertificate(CertificateError::Expired)));
+}
+
+/// A client limited to TLS 1.3 (Kconfig `PKG_TLS13_ONLY`) refuses a server that
+/// speaks 1.2 and nothing newer, and says so as a TLS error; the same client
+/// without the limit fetches from that server, and the limited one fetches from
+/// a server that speaks 1.3.
+///
+/// **Canary `canary-tls12`:** a client asked for 1.3 only that speaks 1.2 passes the first.
+#[test]
+fn a_client_limited_to_tls13_refuses_a_tls12_only_server() {
+    let try_with = |only: bool, tls12_server: bool| {
+        let serve = if tls12_server { serve_tls12_only } else { serve };
+        let (addr, _server) = serve(GOOD, GOOD_KEY, at(NOW), Reply::Ok(body(100)));
+        let config = client::config(&[pin_of(GOOD_PIN)], at(NOW), only).unwrap();
+        let mut tls = client::connect(config, NAME, TcpStream::connect(addr).unwrap())?;
+        let mut buf = vec![0u8; 400];
+        let n = http::get(&mut tls, NAME, "/x", &mut buf).map_err(std::io::Error::other)?;
+        buf.truncate(n);
+        Ok::<_, std::io::Error>(buf)
+    };
+    let refused = try_with(true, true);
+    let e = refused.as_ref().expect_err("a 1.3-only client must refuse a 1.2-only server");
+    assert!(client::tls_error(e).is_some(), "a TLS error, not {e}");
+    assert_eq!(try_with(false, true).expect("a client that allows 1.2 fetches"), body(100));
+    assert_eq!(try_with(true, false).expect("a 1.3 server is fetched from either way"), body(100));
 }

@@ -13,6 +13,7 @@ description = "Host-side tests for userspace/lib/tls: the pinned client and the 
 canary-no-pin = ["azos_tls/canary-no-pin"]
 canary-no-validity = ["azos_tls/canary-no-validity"]
 canary-rsa-keys = ["azos_tls/canary-rsa-keys"]
+canary-tls12 = ["azos_tls/canary-tls12"]
 
 [dependencies]
 azos_tls = { path = "../../../userspace/lib/tls", features = ["packages"] }

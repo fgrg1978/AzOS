@@ -54,7 +54,7 @@ pub mod verify;
 /// private key: `deny.toml` ignores RUSTSEC-2023-0071 (Marvin) on the ground that the `rsa` crate only verifies
 /// signatures here, and this is what keeps that true for the server side (`with_single_cert` loads its key
 /// through the provider, which would otherwise try RSA first).
-fn provider() -> Arc<CryptoProvider> {
+pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider { key_provider: &NoRsaKeys, ..rustls_rustcrypto::provider() })
 }
 

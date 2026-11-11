@@ -144,3 +144,21 @@ fn a_server_that_drips_the_package_is_cut_off_at_the_deadline() {
     assert!(t.elapsed() < Duration::from_millis(2500), "{:?}", t.elapsed());
     drip.join().unwrap();
 }
+
+/// The installer's HTTPS source speaks TLS 1.3 only when asked to (Kconfig
+/// `PKG_TLS13_ONLY`), and a source whose server has no 1.3 is refused as a TLS
+/// failure then and fetched from otherwise.
+///
+/// **Canary `canary-tls12`:** the client asked for 1.3 only speaks 1.2.
+#[test]
+fn the_package_source_speaks_tls13_only_when_asked_to() {
+    let pkg = body(2_000);
+    let get = |only: bool| {
+        let (addr, _server) = serve_tls12_only(GOOD, GOOD_KEY, at(NOW), Reply::Ok(pkg.clone()));
+        let rows = rows(addr, NAME, &[GOOD_PIN]);
+        let mut buf = vec![0u8; 4_000];
+        HttpsRemote::new(at(NOW)).tls13_only(only).get(rows.as_bytes(), &mut buf).map(|n| buf[..n].to_vec())
+    };
+    assert_eq!(get(true), Err(FetchErr::Tls));
+    assert_eq!(get(false).unwrap(), pkg);
+}

@@ -31,6 +31,8 @@ canary-no-pin = []
 canary-no-validity = []
 # Loads server keys through the provider's own loader, which tries RSA first.
 canary-rsa-keys = []
+# The client speaks TLS 1.2 although it was asked for 1.3 only.
+canary-tls12 = []
 
 # rustls-rustcrypto 0.0.2-alpha pulls rustls-webpki 0.102 (RustSec); the local copy takes the
 # algorithm identifiers from rustls-pki-types instead (third_party/patches/rustls-rustcrypto).
