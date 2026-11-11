@@ -350,8 +350,7 @@ const RESOURCE_MOTOR_0: &[u8] = b"motor.0";
 const RESOURCE_MOTOR_1: &[u8] = b"motor.1";
 /// Does this topology declare the drivetrain: the build is a deployment that
 /// actuates (`profile-actuation`) and Kconfig `TOPOLOGY_DRIVETRAIN` allows it
-/// (it is n under `USE_DESKTOP`, where the neverallow rule
-/// `desktop-grants-no-motor` would refuse the grants).
+/// (it is n outside `USE_ROBOT`: physical actuation is the robot domain's).
 pub const DRIVETRAIN: bool = cfg!(feature = "profile-actuation") && azos_limits::TOPOLOGY_DRIVETRAIN;
 /// The two grants of the drivetrain, in slot order.
 const DRIVETRAIN_CAPS: [CapSpec<'static>; 2] = [

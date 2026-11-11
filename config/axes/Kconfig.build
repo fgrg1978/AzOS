@@ -494,7 +494,7 @@ config SPAWN_LOG
 config FLIGHT_TOOL_DRIVETRAIN
     # cargo-feature: flight-tool-drivetrain
     bool "Gate kernel: the drivetrain belongs to FLIGHT.ELF"
-    depends on BUILD_TYPE_DEV
+    depends on BUILD_TYPE_DEV && USE_ROBOT
     default n
     help
       The built-in topology gives the drivetrain (motor.0/motor.1 WRITE) to

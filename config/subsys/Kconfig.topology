@@ -243,15 +243,15 @@ config TOPOLOGY_NEVERALLOW
 
 config TOPOLOGY_DRIVETRAIN
     bool "The built-in topology may declare the drivetrain"
-    depends on !USE_DESKTOP
+    depends on USE_ROBOT
     default y
     help
       With the `profile-actuation` fixture (the QEMU board's), the
       built-in topology grants `motor.0` and `motor.1` to the row that
-      drives the robot. A desktop image never does: the neverallow rule
-      `desktop-grants-no-motor` refuses a topology that grants a motor
-      there, so this option is hidden (and n) under USE_DESKTOP rather
-      than leaving the combination to be refused at boot.
+      drives the robot. Physical actuation exists only in the robot domain,
+      so this option is hidden (and n) in every other one: no other image
+      carries a motor grant (the neverallow rule `desktop-grants-no-motor`
+      still refuses one in a desktop image that declares it by hand).
 
       Cost: none; two grants of the autorun row, either ISA.
 
