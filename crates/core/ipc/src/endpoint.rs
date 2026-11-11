@@ -1332,6 +1332,7 @@ pub struct Dest {
 }
 
 /// Take the `QUOTA` use a call to `d` owes, if it owes one.
+/// A call refused after it was queued keeps its charge: it reached the server's queue.
 #[inline]
 pub fn charge_dest(caller_tid: u32, d: &Dest) -> Result<(), crate::cap::CapError> {
     if d.charge == 0 {
