@@ -2,8 +2,9 @@
 
 **A capability-based hybrid kernel in Rust for RISC-V, ARM64 and x86-64.**
 
-> **No irreversible effect occurs outside an envelope verified outside the
-> model, without an explicit capability, and without a record.**
+> **No irreversible effect occurs outside an envelope checked by the kernel,
+> not by the program or AI model that asked, without an explicit capability,
+> and without a record.**
 
 General-purpose operating systems decide *who you are*. AzOS also decides
 *what you may cause*: moving a motor, erasing a disk, flashing firmware,
