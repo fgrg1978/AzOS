@@ -7351,7 +7351,7 @@ mod mcp_row_tests {
 
     /// **The builder's copy of the mask is the interface's.** The topology crate
     /// cannot depend on `azos_devif`, so it restates the bit of `node_key`; the
-    /// op table says which op that is, and that `read` and `companion_pk` are other
+    /// op table says which op that is, and that `kernel_static`, `companion_pk` and `companion_static_pk` are other
     /// bits.
     ///
     /// **Canary.** Move `node_key` in the trait (or change the builder's
@@ -7362,7 +7362,10 @@ mod mcp_row_tests {
         let bit = |name: &str| LinkKeyIdl::OPS.iter().find(|o| o.name == name).map(|o| 1u64 << o.op).expect("an op of that name");
         assert_eq!(azos_topology::builder::LINK_KEY_NODE_KEY_OPS, bit("node_key"));
         assert_eq!(azos_devif::linkkey::NODE_KEY_OPS, bit("node_key"));
-        assert_eq!(azos_devif::linkkey::NODE_KEY_OPS & (bit("read") | bit("companion_pk")), 0);
+        assert_eq!(
+            azos_devif::linkkey::NODE_KEY_OPS & (bit("kernel_static") | bit("companion_pk") | bit("companion_static_pk")),
+            0
+        );
     }
 
     /// **The builder's copy of the signer mask is the interface's.** The topology
