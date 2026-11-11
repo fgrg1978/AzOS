@@ -10,13 +10,21 @@
 //! it, which is the same whatever slot the device is given. Each failure
 //! delays the next attempt ([`BACKOFF_US`], doubled per failure); the
 //! [`BUDGET`]th failure in a row ignores the port for [`BAN_US`], after which
-//! it gets a new budget. A device that comes up clears its port's entry.
+//! it gets a new budget. A device that comes up clears its port's failures.
+//!
+//! A device that comes up and then breaks its class driver's contract (a
+//! keyboard that babbles until the driver gives up) is a strike against its
+//! port ([`PortBudget::strike`]). Strikes survive the device coming up again:
+//! the [`BUDGET`]th within [`STRIKE_MEMORY_US`] ignores the port for
+//! [`BAN_US`], so unplugging and plugging back does not start over.
 
 pub const BUDGET: u8 = 3;
 /// The wait after the first failure; each further failure doubles it.
 pub const BACKOFF_US: u64 = 1_000_000;
 /// How long a port that used its budget is ignored.
 pub const BAN_US: u64 = 30_000_000;
+/// How long a strike is remembered.
+pub const STRIKE_MEMORY_US: u64 = 600_000_000;
 const ENTRIES: usize = 16;
 
 #[derive(Clone, Copy)]
@@ -24,6 +32,8 @@ struct Entry {
     key: u64,
     failures: u8,
     until_us: u64,
+    strikes: u8,
+    last_strike_us: u64,
     used: bool,
 }
 
@@ -46,7 +56,7 @@ pub const fn key(root_port: u8, route: u32) -> u64 {
 
 impl PortBudget {
     pub const fn new() -> Self {
-        Self { entries: [Entry { key: 0, failures: 0, until_us: 0, used: false }; ENTRIES], next: 0 }
+        Self { entries: [Entry { key: 0, failures: 0, until_us: 0, strikes: 0, last_strike_us: 0, used: false }; ENTRIES], next: 0 }
     }
 
     fn find(&mut self, key: u64) -> Option<&mut Entry> {
@@ -68,15 +78,19 @@ impl PortBudget {
         true
     }
 
-    pub fn failed(&mut self, key: u64, now_us: u64) -> Failed {
-        let at = match self.entries.iter().position(|e| e.used && e.key == key) {
+    fn entry_for(&mut self, key: u64) -> usize {
+        match self.entries.iter().position(|e| e.used && e.key == key) {
             Some(i) => i,
             None => {
                 let i = self.entries.iter().position(|e| !e.used).unwrap_or_else(|| self.victim());
-                self.entries[i] = Entry { key, failures: 0, until_us: 0, used: true };
+                self.entries[i] = Entry { key, failures: 0, until_us: 0, strikes: 0, last_strike_us: 0, used: true };
                 i
             }
-        };
+        }
+    }
+
+    pub fn failed(&mut self, key: u64, now_us: u64) -> Failed {
+        let at = self.entry_for(key);
         let e = &mut self.entries[at];
         e.failures = e.failures.saturating_add(1);
         if e.failures >= BUDGET {
@@ -115,9 +129,38 @@ impl PortBudget {
         }
     }
 
+    /// The device on the port came up and then broke its class driver's
+    /// contract.
+    pub fn strike(&mut self, key: u64, now_us: u64) -> Failed {
+        if cfg!(feature = "canary-no-strike") {
+            return Failed::Retry;
+        }
+        let at = self.entry_for(key);
+        let e = &mut self.entries[at];
+        if now_us.saturating_sub(e.last_strike_us) > STRIKE_MEMORY_US {
+            e.strikes = 0;
+        }
+        e.strikes = e.strikes.saturating_add(1);
+        e.last_strike_us = now_us;
+        if e.strikes >= BUDGET {
+            e.strikes = 0;
+            e.failures = BUDGET;
+            e.until_us = now_us.saturating_add(BAN_US);
+            Failed::Ignored
+        } else {
+            Failed::Retry
+        }
+    }
+
     pub fn succeeded(&mut self, key: u64) {
+        let keep_strikes = !cfg!(feature = "canary-strike-cleared-on-success");
         if let Some(e) = self.find(key) {
-            e.used = false;
+            if keep_strikes && e.strikes > 0 {
+                e.failures = 0;
+                e.until_us = 0;
+            } else {
+                e.used = false;
+            }
         }
     }
 }

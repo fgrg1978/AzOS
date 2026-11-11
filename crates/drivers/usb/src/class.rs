@@ -113,6 +113,13 @@ pub trait UsbDevice {
     fn pipe_open(&mut self, ep: u32) -> Out<u32>;
     /// Close one of the claim's pipes. Transfers still queued are dropped.
     fn pipe_close(&mut self, pipe: u32) -> Out<u32>;
+    /// The claimed device broke the driver's contract (a keyboard that
+    /// babbles until the driver gives up): a strike against its physical
+    /// port, which survives the device being plugged back and, repeated,
+    /// ignores the port for a while. Answers 1 when the port is now ignored,
+    /// 0 when not (or when `USB_FAULT_BAN` is off). A device-scope claim is
+    /// refused.
+    fn misbehaved(&mut self) -> Out<u32>;
 }
 
 /// Whether a rule concerns whole devices (a watcher: many may attach) or an

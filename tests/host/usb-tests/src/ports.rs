@@ -3,6 +3,7 @@
 //! A device or hub that never answers costs a bounded number of enumeration
 //! attempts, not one per connection event.
 
+use azos_usb::class::UsbDevice;
 use azos_usb::usbcore::desc::REQ_GET_DESCRIPTOR;
 
 use crate::devices::*;
@@ -173,4 +174,71 @@ fn a_replugged_hub_starts_its_ports_with_a_clean_budget() {
     rig.hw.hub_attach(&h2, 1, keyboard());
     rig.settle();
     assert_eq!(rig.usb.devices().count(), 2, "a keyboard on port 1 of the new hub comes up at once");
+}
+
+/// A keyboard is plugged, its driver gives up on it, it is unplugged.
+fn plug_and_wear_out(rig: &mut Rig) -> u32 {
+    let kb = keyboard();
+    rig.hw.attach_root(1, kb.clone());
+    rig.settle();
+    let slot = rig.slot_of(&kb);
+    let out = rig.usb.session(rig.claim(slot, 0)).misbehaved();
+    assert_eq!(out.code, azos_devif::outcome::OK);
+    rig.hw.detach_root(1);
+    rig.run(200);
+    out.value
+}
+
+#[test]
+fn a_device_its_driver_gave_up_on_is_not_admitted_again_at_once() {
+    let mut rig = Rig::new();
+    rig.add_driver(azos_usb::class::Match::interface_class(3), true);
+    rig.usb.set_fault_ban(true);
+    assert_eq!(plug_and_wear_out(&mut rig), 0);
+    assert_eq!(plug_and_wear_out(&mut rig), 0);
+    assert_eq!(plug_and_wear_out(&mut rig), 1, "the third strike ignores the port");
+    let before = enable_slots(&rig);
+    rig.hw.attach_root(1, keyboard());
+    rig.run(20_000);
+    assert_eq!(enable_slots(&rig), before, "no attempt while the port is ignored");
+    assert_eq!(rig.usb.devices().count(), 0);
+    rig.run(15_000);
+    assert_eq!(rig.usb.devices().count(), 1, "the port is tried again after the ban");
+    assert_eq!(rig.usb.stats().misbehaved, 3);
+}
+
+#[test]
+fn without_the_ban_a_device_that_wears_out_its_driver_comes_back_at_once() {
+    let mut rig = Rig::new();
+    rig.add_driver(azos_usb::class::Match::interface_class(3), true);
+    rig.usb.set_fault_ban(false);
+    for _ in 0..5 {
+        assert_eq!(plug_and_wear_out(&mut rig), 0);
+    }
+    rig.hw.attach_root(1, keyboard());
+    rig.settle();
+    assert_eq!(rig.usb.devices().count(), 1);
+    assert_eq!(rig.usb.stats().misbehaved, 0);
+}
+
+#[test]
+fn a_watcher_cannot_charge_a_port() {
+    let mut rig = Rig::new();
+    rig.usb.set_fault_ban(true);
+    let kb = keyboard();
+    rig.hw.attach_root(1, kb.clone());
+    rig.settle();
+    let slot = rig.slot_of(&kb);
+    let whole = azos_usb::Claim::new(slot, azos_usb::class::WHOLE_DEVICE, rig.usb.device(slot).unwrap().generation);
+    assert_eq!(rig.usb.session(whole).misbehaved().code, azos_devif::outcome::DENIED);
+    assert_eq!(rig.usb.stats().misbehaved, 0);
+}
+
+#[test]
+fn strikes_are_forgotten_after_ten_minutes() {
+    use azos_usb::usbcore::budget::{key, Failed, PortBudget, STRIKE_MEMORY_US};
+    let mut b = PortBudget::new();
+    assert_eq!(b.strike(key(1, 0), 0), Failed::Retry);
+    assert_eq!(b.strike(key(1, 0), 1), Failed::Retry);
+    assert_eq!(b.strike(key(1, 0), 2 + STRIKE_MEMORY_US), Failed::Retry, "the two old strikes are gone");
 }

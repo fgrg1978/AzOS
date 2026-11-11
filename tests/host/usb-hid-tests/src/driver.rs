@@ -214,6 +214,36 @@ fn an_interface_that_keeps_failing_is_given_up_and_gives_everything_back() {
     assert!(no_pipe_in_use(&b), "a failed interface holds no pipe");
 }
 
+/// A keyboard whose transfers fail until the driver gives up; returns the core's count of
+/// devices its class driver reported.
+fn wear_out_a_keyboard(fault_ban: bool) -> u32 {
+    let mut b = Bench::new(ADMIT);
+    b.rig.usb.set_fault_ban(fault_ban);
+    let kb = keyboard_with_descriptor(0x1111, 0x0008);
+    b.rig.hw.attach_root(1, kb.clone());
+    b.settle();
+    let slot = b.rig.slot_of(&kb) as usize;
+    for _ in 0..64 {
+        b.rig.hw.inject_error(slot, 3, 4);
+    }
+    for _ in 0..2_000 {
+        b.rig.hw.kick_dev(&kb);
+        b.tick();
+    }
+    assert_eq!(b.hid.0.state(0), State::Failed);
+    b.rig.usb.stats().misbehaved
+}
+
+#[test]
+fn an_interface_given_up_on_is_charged_to_its_port() {
+    assert_eq!(wear_out_a_keyboard(true), 1);
+}
+
+#[test]
+fn an_interface_given_up_on_is_charged_to_nothing_without_the_ban() {
+    assert_eq!(wear_out_a_keyboard(false), 0);
+}
+
 #[test]
 fn a_receiver_with_a_keyboard_a_mouse_and_a_vendor_interface_binds_the_first_two() {
     let mut b = Bench::new(ADMIT);

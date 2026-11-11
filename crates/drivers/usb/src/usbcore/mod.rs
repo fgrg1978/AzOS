@@ -241,6 +241,18 @@ pub struct Stats {
     pub completions_lost: u32,
     /// Interfaces the admission rows refused to every class driver.
     pub refused: u32,
+    /// Devices their class driver reported for breaking its contract.
+    pub misbehaved: u32,
+}
+
+/// The newest interface the admission rows refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub root_port: u8,
+    pub vid_pid: u32,
+    pub triple: u32,
+    /// The decision record's id; 0 when it was stored nowhere.
+    pub receipt: u64,
 }
 
 const NO_EVENT: Option<UsbEvent> = None;
@@ -271,6 +283,9 @@ pub struct Usb<'q, R: Regs, M: Memory, C: Clock> {
     pub(crate) stats: Stats,
     admission: Admission,
     budget: budget::PortBudget,
+    /// Whether [`Usb::device_misbehaved`] counts (Kconfig `USB_FAULT_BAN`).
+    fault_ban: bool,
+    last_refusal: Option<Refusal>,
 }
 
 /// Bytes of `ctl` the core uses for the data stage of its control transfers.
@@ -388,6 +403,8 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             core::ptr::addr_of_mut!((*p).stats).write(Stats::default());
             core::ptr::addr_of_mut!((*p).admission).write(Admission::build());
             core::ptr::addr_of_mut!((*p).budget).write(budget::PortBudget::new());
+            core::ptr::addr_of_mut!((*p).fault_ban).write(azos_limits::USB_FAULT_BAN);
+            core::ptr::addr_of_mut!((*p).last_refusal).write(None);
             &mut *p
         };
         u.look_at_connected_ports();
@@ -404,6 +421,43 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             admit::record(root_port, 0, route, admit::Reason::PortIgnored);
         }
         r
+    }
+
+    /// Whether a device reported as misbehaving counts against its port
+    /// (until set, Kconfig `USB_FAULT_BAN`).
+    pub fn set_fault_ban(&mut self, on: bool) {
+        self.fault_ban = on;
+    }
+
+    /// The newest interface the admission rows refused.
+    pub fn last_refusal(&self) -> Option<Refusal> {
+        self.last_refusal
+    }
+
+    /// The class driver holding `claim` says its device broke the driver's
+    /// contract. The strike is kept against the physical port, not the device:
+    /// plugging the device back does not clear it, and the third one within
+    /// [`budget::STRIKE_MEMORY_US`] ignores the port for [`budget::BAN_US`].
+    /// Returns whether the port is now ignored; `None` for a claim that names no
+    /// device or only a whole device (a watcher has no say).
+    pub(crate) fn device_misbehaved(&mut self, claim: Claim) -> Option<bool> {
+        if claim.is_device_scope() {
+            return None;
+        }
+        let (root_port, route) = {
+            let d = self.claim_device(claim)?;
+            (d.root_port, d.route)
+        };
+        if !self.fault_ban {
+            return Some(false);
+        }
+        self.stats.misbehaved = self.stats.misbehaved.saturating_add(1);
+        let now = self.hc.clock().now_us();
+        let banned = self.budget.strike(budget::key(root_port, route), now) == budget::Failed::Ignored;
+        if banned {
+            admit::record(root_port, 0, route, admit::Reason::PortIgnored);
+        }
+        Some(banned)
     }
 
     /// The rows that decide which interfaces may bind a class driver; until
@@ -1094,6 +1148,14 @@ impl<R: Regs, M: Memory, C: Clock> UsbDevice for Session<'_, '_, R, M, C> {
             Err(OpenError::Busy) => Out::new(BUSY, 0),
             Err(OpenError::Unsupported) => Out::new(UNSUPPORTED, 0),
             Err(OpenError::Fault) => Out::new(FAULT, 0),
+        }
+    }
+
+    fn misbehaved(&mut self) -> Out<u32> {
+        match self.usb.device_misbehaved(self.claim) {
+            Some(banned) => Out::ok(banned as u32),
+            None if self.claim.is_device_scope() => Out::new(DENIED, 0),
+            None => Out::new(NO_RESOURCE, 0),
         }
     }
 

@@ -353,6 +353,9 @@ impl<'q> HidClass<'q> {
                 }
                 if b.state == State::Failed {
                     release(b, dev, sink);
+                    if b.errors >= MAX_ERRORS && !cfg!(feature = "canary-no-charge") {
+                        let _ = usb.session(b.claim).misbehaved();
+                    }
                     abandon(usb, b, State::Failed);
                     return;
                 }

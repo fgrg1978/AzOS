@@ -49,3 +49,4 @@ canary-tier = []
 canary-composite = []
 # The authorization is decided and not recorded.
 canary-no-record = []
+canary-no-charge = []
