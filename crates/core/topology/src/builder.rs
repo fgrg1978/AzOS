@@ -418,10 +418,11 @@ pub const LINK_KEY_NODE_KEY_OPS: u64 = 1 << 2;
 /// The grant of a task that needs its own node identity (`LinkKey::node_key`:
 /// `RPCSRV.ELF`, `MCPD.ELF`): `READ` on `linkkey` with an op mask
 /// that lists `node_key` and nothing else. `READ` unmasked also calls
-/// `LinkKey::read`, the raw reserved-sector key, which is the device seed every
-/// node key derives from; only `companion_client` (the link itself) holds it that
-/// way. A compromised network-facing task with this grant can ask for its own
-/// image's key and cannot read the seed: the kernel holds every call through
+/// `LinkKey::kernel_static` and `LinkKey::companion_static_pk`, the link's own
+/// keys; only `companion_client` (the link itself) holds it that way. No op
+/// returns the reserved-sector key, which is the device seed every node key
+/// derives from. A compromised network-facing task with this grant can ask for its own
+/// image's key and nothing of the link's: the kernel holds every call through
 /// the capability to the mask before the interface runs.
 const LINK_KEY_IDENTITY: CapSpec = CapSpec {
     kind: CapKind::Endpoint,

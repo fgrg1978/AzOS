@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `LinkKey` interface the kernel hosts: the ring-3 door onto the companion-link
-//! PSK (an endpoint op since D6 part A).
+//! The `LinkKey` interface the kernel hosts: the ring-3 door onto the companion
+//! link's static keys (an endpoint op since D6 part A).
 //!
 //! ## The gap this closes
 //!
@@ -9,9 +9,11 @@
 //! (`kernel/src/reserved_tail.rs`'s `LINK_KEY`): the key now
 //! lives, as a validated record, in a reserved tail sector past the
 //! filesystem that a USB mass-storage export never reports as present.
-//! `companion_client` reads it through [`Server`], on the kernel-hosted `linkkey`
-//! endpoint: refused unless the caller holds an endpoint capability with
-//! `READ` that the signed topology granted it.
+//! `companion_client` gets the two keys the link needs from it through
+//! [`Server`], on the kernel-hosted `linkkey` endpoint: refused unless the
+//! caller holds an endpoint capability with `READ` that the signed topology
+//! granted it. The key itself, which is also the board's device seed, stays in
+//! the kernel.
 //!
 //! ## Why a hook and not a direct call
 //!
@@ -25,18 +27,18 @@
 //!
 //! ## Capability shape
 //!
-//! One companion-link key per board, so the endpoint carries no resource. All three
+//! One companion-link key per board, so the endpoint carries no resource. All
 //! ops need `READ`; what tells the holders apart is the capability's `OP_MASK`
 //! (`azos_ipc::cap::caveat::OP_MASK`, the IDL ops the holder may call, held by
 //! `khost::admit` before this server runs). `companion_client` holds `READ`
-//! unmasked, so it calls [`Server::read`], the raw key, which is also the device
-//! seed of the DICE derivation. `RPCSRV.ELF` and `MCPD.ELF` hold
+//! unmasked, so it calls [`Server::kernel_static`] and
+//! [`Server::companion_static_pk`]: two HKDF outputs of the key, from which the
+//! key (and so the DICE seed) cannot be recovered. `RPCSRV.ELF` and `MCPD.ELF` hold
 //! `READ` masked to [`azos_devif::linkkey::NODE_KEY_OPS`]: they can call
-//! [`Server::node_key`], the key of the caller's own image, from which the seed
-//! cannot be recovered, and no other op. A network-facing task that is
-//! compromised can therefore ask for its own identity and never read the seed
-//! that every node key derives from. `node_key` is `READ` and not `WRITE`, so
-//! containment does not stop it.
+//! [`Server::node_key`], the key of the caller's own image, and no other op. A
+//! compromised network-facing task, the link's included, never holds the seed
+//! that every node key and every keystore `boot` key derives from. The ops are
+//! `READ` and not `WRITE`, so containment does not stop them.
 //! There is no write path -- the key is provisioned at image-build time
 //! (`Makefile`'s `disk-compcli-linkkey.img` recipe), never by a running task.
 //!
@@ -45,9 +47,8 @@
 //! The same sector is the device seed of the node's DICE identity
 //! ([`azos_crypto::dice`]). [`Server::node_key`] derives, in the kernel, the
 //! Noise static key of the **caller's own Domain**: `HKDF(seed, measurement of
-//! the caller's image)`. The seed reaches ring 3 only through `read`, which no
-//! masked holder can call, and a task running another image gets another key, so the `noise_pk` a topology pins is the key
-//! of one image on one board. A Domain with no recorded measurement (not started
+//! the caller's image)`. The seed reaches ring 3 through no op, and a task running another image gets
+//! another key, so the `noise_pk` a topology pins is the key of one image on one board. A Domain with no recorded measurement (not started
 //! by the measuring loader) has no identity and is answered `NOT_READY`.
 
 use azos_abi::cap::CapPerms;
@@ -75,7 +76,7 @@ pub const LINK_KEY_BYTES: usize = 32;
 /// **`None` fails CLOSED, not silently.** The hook returns `bool`, not just
 /// filling the buffer, precisely so a missing hook and an absent or malformed
 /// key record answer through the SAME code path in
-/// [`Server::read`] as they do at kernel boot (`main.rs`'s `link_key_read`,
+/// the ops of [`Server`] as they do at kernel boot (`main.rs`'s `link_key_read`,
 /// the one reader both use) — a caller cannot
 /// distinguish "no hook installed" from "no key provisioned on this image"
 /// and must not be able to: both mean "the wire will be plaintext, act
@@ -130,21 +131,17 @@ impl azos_devif::LinkKey for Server {
     /// sector); then the key itself -- a missing hook or an absent/all-zero
     /// key (see the hook's own doc) answers `NOT_READY`, the same "no
     /// plaintext fallback" outcome `link_key_init`'s FATAL-and-refuse-to-run
-    /// already gives the caller; otherwise the 32 bytes as four words.
-    fn read(&mut self) -> Out<[u64; KEY_WORDS]> {
-        if !self.0.allows(CapPerms::READ) {
-            self.0.deny(CapPerms::READ);
-            return Out::err(outcome::DENIED);
-        }
-        let mut key = [0u8; LINK_KEY_BYTES];
-        let got = read_key_via_hook(&mut key);
-        if !got {
-            return Out::err(outcome::NOT_READY);
-        }
-        let out = words(&key);
-        // The key was on this stack: not left behind.
-        wipe(&mut key);
-        Out::ok(out)
+    /// already gives the caller; otherwise the robot's static private key for
+    /// the link, derived here. The key and the key's own bytes are wiped
+    /// before the reply.
+    fn kernel_static(&mut self) -> Out<[u64; KEY_WORDS]> {
+        self.derived(azos_crypto::secure_channel::kernel_static_key)
+    }
+
+    /// As [`Server::kernel_static`], for the public key the `Noise_XX` companion
+    /// must show: nothing of the companion's private half is given out.
+    fn companion_static_pk(&mut self) -> Out<[u64; KEY_WORDS]> {
+        self.derived(azos_crypto::secure_channel::companion_static_pubkey)
     }
 
     /// In order: the right (`READ`; which ops a holder may call is the
@@ -190,6 +187,25 @@ impl azos_devif::LinkKey for Server {
             Some(pk) => Out::ok(words(&pk)),
             None => Out::err(outcome::NO_RESOURCE),
         }
+    }
+}
+
+impl Server {
+    /// `f` of the board key, as four words, for a holder of `READ`.
+    fn derived(&mut self, f: fn(&[u8; LINK_KEY_BYTES]) -> [u8; LINK_KEY_BYTES]) -> Out<[u64; KEY_WORDS]> {
+        if !self.0.allows(CapPerms::READ) {
+            self.0.deny(CapPerms::READ);
+            return Out::err(outcome::DENIED);
+        }
+        let mut key = [0u8; LINK_KEY_BYTES];
+        if !read_key_via_hook(&mut key) {
+            return Out::err(outcome::NOT_READY);
+        }
+        let mut sk = if cfg!(feature = "link-key-raw-canary") { key } else { f(&key) };
+        wipe(&mut key);
+        let out = words(&sk);
+        wipe(&mut sk);
+        Out::ok(out)
     }
 }
 

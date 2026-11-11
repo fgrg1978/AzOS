@@ -277,6 +277,9 @@ block-bounce-plain-on-rt-canary = []
 vdso-bind-canary = []
 # Mirrors azos_syscall's drivetrain-half-canary in the pulled-in motor_host.rs.
 drivetrain-half-canary = []
+# Mirrors azos_syscall's link-key-raw-canary in the pulled-in link_key.rs: the
+# board key crosses. Off: the real behaviour.
+link-key-raw-canary = []
 # Mirrors azos_syscall's canary of the same name (the pulled-in
 # module_tokens.rs): a dead task's module tokens are kept.
 module-token-leak-canary = []

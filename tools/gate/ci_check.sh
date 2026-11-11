@@ -12835,6 +12835,10 @@ host_job host_canary_row "ota: recv unconfirmed canary" ota-tests update-canary-
 host_job host_canary_row "ota: loader slot canary" ota-tests update-canary-running-slot a_boot_the_loader_ran_elsewhere_is_not_confirmed
 host_job host_canary_row "ota: boot floor canary" ota-tests update-canary-boot-floor an_older_signed_slot_put_back_is_refused_at_boot
 host_job host_canary_row "ota: hardware floor canary" ota-tests update-canary-boot-floor a_rolled_back_record_does_not_lower_the_floor_the_boot_asks --test=boot_floor_hardware
+# The companion link's task is given the two statics it needs (the kernel derives
+# them), not the board key they and every identity derive from. The canary hands
+# the key out; the named test, alone, must go red.
+host_job host_canary_row "linkkey: raw key canary" syscall-tests link-key-raw-canary a_holder_of_read_gets_the_links_statics_and_not_the_board_key
 # The installer's development package source (Kconfig PKG_FETCH_TFTP;
 # userspace/services/pkgd/src/tftp.rs, included unchanged by tests/host/pkg-tests):
 # `pkg fetch` over TFTP, the real installer behind it. It replaces the kernel's

@@ -11,9 +11,10 @@
 // other guard file in this crate, and reaches the server under test through
 // the full path `crate::link_key::...`.
 //
-// Three outcomes: (a) a holder of `READ` reads the key; (b) a caller without
-// `READ` is refused before the hook ran; (c) an absent or all-zero key is
-// `NOT_READY` and no byte of it leaves. The node identity (`node_key`) needs
+// Three outcomes: (a) a holder of `READ` gets the link's static key, derived in
+// the kernel, never the board key itself; (b) a caller without `READ` is refused
+// before the hook ran; (c) an absent or all-zero key is `NOT_READY` and no byte
+// of it leaves. The node identity (`node_key`) needs
 // `READ` like the other ops; what keeps the rows that only need it from the
 // seed is the capability's op mask, tested end to end at the bottom (the
 // resolve, `khost::admit`, the generated client).
@@ -56,30 +57,41 @@ fn words(k: &[u8; 32]) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(k[i * 8..i * 8 + 8].try_into().unwrap()))
 }
 
-/// (a) Pass: a holder of `READ` gets exactly the key the hook produced.
+/// (a) Pass: a holder of `READ` gets the link's static key and the XX companion's
+/// public key, derived from the key the hook produced, and never that key.
 ///
-/// **Canary.** Return the words of an all-zero key: the equality fails.
+/// **Canary.** `link-key-raw-canary` hands out the hook's key itself (the old
+/// `read`): the equality fails and the assertion that the board key did not
+/// cross is red.
 #[test]
-fn a_holder_of_read_reads_the_key() {
+fn a_holder_of_read_gets_the_links_statics_and_not_the_board_key() {
     let _g = serial();
     HOOK_CALLS.store(0, Ordering::SeqCst);
     crate::link_key::set_link_key_read_hook(ok_hook);
-    assert_eq!(server(CapPerms::READ).read(), Out::ok(words(&TEST_KEY)));
-    assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
+    let sk = azos_crypto::secure_channel::kernel_static_key(&TEST_KEY);
+    let pk = azos_crypto::secure_channel::companion_static_pubkey(&TEST_KEY);
+    let got_sk = server(CapPerms::READ).kernel_static();
+    let got_pk = server(CapPerms::READ).companion_static_pk();
+    assert_eq!(got_sk, Out::ok(words(&sk)));
+    assert_eq!(got_pk, Out::ok(words(&pk)));
+    assert_ne!(got_sk.value, words(&TEST_KEY), "the board key crossed");
+    assert_ne!(got_pk.value, words(&TEST_KEY), "the board key crossed");
+    assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 2);
     crate::link_key::__link_key_read_hook_clear_for_tests();
 }
 
 /// (b) Refused: no `READ` (none, `WRITE`, `EXEC`). The reserved sector is
 /// never read, and nothing of the key is in the answer.
 ///
-/// **Canary.** Skip the `allows` check in `Server::read`: this reads the key.
+/// **Canary.** Skip the `allows` check in `Server::derived`: this reads the key.
 #[test]
 fn a_caller_without_read_is_refused_before_the_hook_runs() {
     let _g = serial();
     HOOK_CALLS.store(0, Ordering::SeqCst);
     crate::link_key::set_link_key_read_hook(ok_hook);
     for rights in [CapPerms::NONE, CapPerms::WRITE, CapPerms::EXEC] {
-        assert_eq!(server(rights).read(), Out::err(outcome::DENIED), "{rights:?}");
+        assert_eq!(server(rights).kernel_static(), Out::err(outcome::DENIED), "{rights:?}");
+        assert_eq!(server(rights).companion_static_pk(), Out::err(outcome::DENIED), "{rights:?}");
     }
     assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0, "a refused caller reached the sector");
     crate::link_key::__link_key_read_hook_clear_for_tests();
@@ -94,10 +106,11 @@ fn an_absent_key_or_no_hook_is_not_ready() {
     let _g = serial();
     HOOK_CALLS.store(0, Ordering::SeqCst);
     crate::link_key::set_link_key_read_hook(absent_hook);
-    assert_eq!(server(CapPerms::READ).read(), Out::err(outcome::NOT_READY));
-    assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(server(CapPerms::READ).kernel_static(), Out::err(outcome::NOT_READY));
+    assert_eq!(server(CapPerms::READ).companion_static_pk(), Out::err(outcome::NOT_READY));
+    assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 2);
     crate::link_key::__link_key_read_hook_clear_for_tests();
-    assert_eq!(server(CapPerms::READ).read(), Out::err(outcome::NOT_READY), "no hook installed");
+    assert_eq!(server(CapPerms::READ).kernel_static(), Out::err(outcome::NOT_READY), "no hook installed");
 }
 
 // ── The node identity (DICE-ID): `Server::node_key` ─────────────────────────
@@ -281,11 +294,12 @@ impl Transport for &Holder {
 
 /// **The mask of the identity rows reaches `node_key` and no other op.** The
 /// capability is `READ` with an `OP_MASK` of `NODE_KEY_OPS`: `node_key` is
-/// served (the caller's own key, never the seed); `read` (the raw seed) and
-/// `companion_pk` are refused by the call before the interface runs, the sector is
-/// never read for them, and each refusal is recorded as a capability denial.
+/// served (the caller's own key, never the seed); `kernel_static`,
+/// `companion_static_pk` and `companion_pk` are refused by the call before the
+/// interface runs, the sector is never read for them, and each refusal is
+/// recorded as a capability denial.
 ///
-/// **Canary.** Skip the mask in `khost::admit`: `read` returns the seed (the
+/// **Canary.** Skip the mask in `khost::admit`: `kernel_static` is served (the
 /// first assertion). Make `kernel_hosted` resolve with `get_uncontained`
 /// again: even `node_key` fails (the positive control).
 #[test]
@@ -300,15 +314,16 @@ fn a_read_masked_to_node_key_reaches_node_key_and_not_the_seed() {
     assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1, "node_key reads the seed in the kernel");
     assert!(denials().is_empty());
 
-    assert!(h.client().read().is_err(), "the raw seed crossed a masked capability");
+    assert!(h.client().kernel_static().is_err(), "a link key crossed a masked capability");
+    assert!(h.client().companion_static_pk().is_err(), "an op outside the mask was served");
     assert!(h.client().companion_pk().is_err(), "an op outside the mask was served");
     assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1, "a refused op reached the sector");
-    assert_eq!(denials(), vec![(ENDPOINT_CODE, MISSING_PERMS); 2], "each refusal is recorded");
+    assert_eq!(denials(), vec![(ENDPOINT_CODE, MISSING_PERMS); 3], "each refusal is recorded");
 }
 
 /// **The same right without the mask calls every op** (the positive control of
-/// the test above, and what `companion_client` holds): `read` returns the seed,
-/// `node_key` the identity, `companion_pk` answers.
+/// the test above, and what `companion_client` holds): `kernel_static` returns
+/// the link's key, `node_key` the identity, `companion_pk` answers.
 ///
 /// **Canary.** Treat a capability with no mask as one with an empty mask: the
 /// first assertion is red.
@@ -317,7 +332,11 @@ fn a_read_without_a_mask_calls_every_op() {
     let _g = serial();
     crate::link_key::set_link_key_read_hook(ok_hook);
     let h = Holder::new(CapPerms::READ, 0);
-    assert_eq!(h.client().read().unwrap(), Out::ok(words(&TEST_KEY)));
+    assert_eq!(
+        h.client().kernel_static().unwrap(),
+        Out::ok(words(&azos_crypto::secure_channel::kernel_static_key(&TEST_KEY)))
+    );
+    assert!(h.client().companion_static_pk().unwrap().is_ok());
     assert!(h.client().node_key().unwrap().is_ok());
     assert_eq!(h.client().companion_pk().unwrap(), Out::err(outcome::NO_RESOURCE));
     assert!(denials().is_empty());
@@ -326,7 +345,7 @@ fn a_read_without_a_mask_calls_every_op() {
 /// **Containment does not stop the identity.** The system is contained
 /// (`degraded`): the acting class is refused everywhere, and `node_key` is an
 /// observation, so a masked `READ` still gets its key, as an unmasked one
-/// does. The mask does not widen anything either: `read` stays refused.
+/// does. The mask does not widen anything either: `kernel_static` stays refused.
 ///
 /// **Canary.** Gate `node_key` on `WRITE`: the first assertion is red.
 #[test]
@@ -336,14 +355,14 @@ fn containment_does_not_block_node_key() {
     let h = Holder::new(CapPerms::READ, NODE_KEY_OPS);
     azos_ipc::cap::degraded_set(true);
     let id = h.client().node_key();
-    let seed = h.client().read();
+    let statics = h.client().kernel_static();
     azos_ipc::cap::degraded_set(false);
     assert!(id.unwrap().is_ok(), "containment stopped the identity");
-    assert!(seed.is_err());
+    assert!(statics.is_err());
 }
 
 /// **The mask is held to the interface's op table.** `NODE_KEY_OPS` is the
-/// bit of the op named `node_key`, and neither `read` nor `companion_pk` shares it;
+/// bit of the op named `node_key`, and none of `kernel_static`, `companion_pk` and `companion_static_pk` shares it;
 /// an op past bit 63 and op 0 are in no mask.
 ///
 /// **Canary.** Move `node_key` in the trait without moving the constant: red.
@@ -351,7 +370,7 @@ fn containment_does_not_block_node_key() {
 fn node_key_ops_name_node_key() {
     let bit = |name: &str| LinkKeyIdl::OPS.iter().find(|o| o.name == name).map(|o| 1u64 << o.op).expect("an op of that name");
     assert_eq!(NODE_KEY_OPS, bit("node_key"));
-    assert_eq!(NODE_KEY_OPS & (bit("read") | bit("companion_pk")), 0);
+    assert_eq!(NODE_KEY_OPS & (bit("kernel_static") | bit("companion_pk") | bit("companion_static_pk")), 0);
     assert_eq!(NODE_KEY_OPS.count_ones(), 1);
 }
 

@@ -7497,8 +7497,9 @@ mod mcp_row_tests {
         assert!(!login_call_withheld(&cap(CapKind::Node, CapPerms::WRITE, b"endpoint.login"), 0), "only an endpoint");
     }
 
-    /// **No task row can read the raw board seed.** `LinkKey::read` returns the
-    /// reserved-sector key, which is also the seed every node key derives from.
+    /// **No task row can reach the link's keys but the link's.** `LinkKey::kernel_static`
+    /// and `companion_static_pk` derive them from the reserved-sector key, which is
+    /// also the seed every node key derives from.
     /// The rows that need an identity (`RPCSRV.ELF`, `MCPD.ELF`) hold `READ` on
     /// `linkkey` masked to `node_key` and nothing else on that endpoint. Only the
     /// `autorun` row (the kernel seeds `companion_client`, the link itself, from it)

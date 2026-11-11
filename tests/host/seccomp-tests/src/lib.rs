@@ -1058,8 +1058,8 @@ mod image_profiles {
         ("entropy_read", &["SYS_IPC_CALL"]),
         // And the feed, over the same call.
         ("entropy_feed", &["SYS_IPC_CALL"]),
-        // So is the companion-link key's.
-        ("link_key_read", &["SYS_IPC_CALL"]),
+        // So are the companion link's derived statics.
+        ("link_statics_read", &["SYS_IPC_CALL"]),
         // And the companion's pinned key, from the same endpoint.
         ("companion_pk_read", &["SYS_IPC_CALL"]),
         // A signature by a kernel-held key: the call, and the one-page memory

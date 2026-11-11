@@ -150,26 +150,38 @@ pub fn entropy_feed(ep: u32, bytes: &[u8]) -> Result<(), u32> {
     Ok(())
 }
 
-/// The 32-byte companion-link PSK from the kernel-hosted `linkkey` endpoint `ep`
-/// (`READ`). `Err` is the outcome: `NOT_READY` when the kernel holds no key
-/// (absent, unprovisioned or all zero: `buf` is untouched), `DENIED` for a
-/// capability without `READ`, `NO_SERVER` when the call did not reach the
-/// kernel's interface.
-pub fn link_key_read(ep: u32, buf: &mut [u8; linkkey::KEY_WORDS * 8]) -> Result<(), u32> {
+/// The two statics the companion link needs, from the kernel-hosted `linkkey`
+/// endpoint `ep` (`READ`): the robot's static private key (`kernel_static`) and
+/// the public key the `Noise_XX` companion must show (`companion_static_pk`).
+/// The board key they derive from stays in the kernel. `Err` is the outcome:
+/// `NOT_READY` when the kernel holds no key (absent, unprovisioned or all zero),
+/// `DENIED` for a capability without `READ`, `NO_SERVER` when the call did not
+/// reach the kernel's interface.
+pub fn link_statics_read(ep: u32, kernel_sk: &mut [u8; linkkey::KEY_WORDS * 8], companion_xx_pk: &mut [u8; linkkey::KEY_WORDS * 8]) -> Result<(), u32> {
     let mut c = LinkKeyClient::new(Ep(ep));
-    let mut out = match c.read() {
+    let mut sk = match c.kernel_static() {
         Ok(o) => o,
         Err(_) => return Err(outcome::NO_SERVER),
     };
-    if !out.is_ok() {
-        return Err(out.code);
+    if !sk.is_ok() {
+        return Err(sk.code);
     }
-    for (i, b) in buf.iter_mut().enumerate() {
-        *b = out.value[i / 8].to_le_bytes()[i % 8];
+    for (i, b) in kernel_sk.iter_mut().enumerate() {
+        *b = sk.value[i / 8].to_le_bytes()[i % 8];
     }
     // The words were the key on this stack: not left behind.
     // SAFETY: a valid, aligned `&mut [u64; N]`; volatile so it is not elided.
-    unsafe { core::ptr::write_volatile(&mut out.value, [0; linkkey::KEY_WORDS]) };
+    unsafe { core::ptr::write_volatile(&mut sk.value, [0; linkkey::KEY_WORDS]) };
+    let pk = match c.companion_static_pk() {
+        Ok(o) => o,
+        Err(_) => return Err(outcome::NO_SERVER),
+    };
+    if !pk.is_ok() {
+        return Err(pk.code);
+    }
+    for (i, b) in companion_xx_pk.iter_mut().enumerate() {
+        *b = pk.value[i / 8].to_le_bytes()[i % 8];
+    }
     Ok(())
 }
 

@@ -76,3 +76,25 @@ fn a_damaged_record_is_refused() {
     assert_eq!(link_key_record_decode(&sector(0)[..LINK_KEY_RECORD_BYTES - 1]),
         Err(LinkKeyFault::Malformed), "a short buffer");
 }
+
+/// A task the kernel derives the link's statics for (`LinkKey::kernel_static`,
+/// `companion_static_pk`) starts the same handshake as one that holds the key:
+/// the first message is byte for byte `Initiator::new`'s, for `Noise_IK` and
+/// `Noise_XX`, and a handshake with neither a pinned nor an XX key is refused.
+#[test]
+fn a_handshake_from_the_derived_statics_is_the_handshake_from_the_key() {
+    use azos_crypto::secure_channel::{companion_static_pubkey, kernel_static_key, Initiator};
+    let psk = key();
+    let eph = [7u8; 32];
+    let sk = kernel_static_key(&psk);
+    let xx_pk = companion_static_pubkey(&psk);
+    let pinned = [9u8; 32];
+    for pin in [None, Some(&pinned)] {
+        let mut a = Initiator::new(&psk, pin).unwrap();
+        let mut b = Initiator::with_statics(&sk, pin, Some(&xx_pk)).unwrap();
+        let (mut oa, mut ob) = ([0u8; 512], [0u8; 512]);
+        let (na, nb) = (a.step(None, &eph, &mut oa).unwrap(), b.step(None, &eph, &mut ob).unwrap());
+        assert_eq!(oa[..na], ob[..nb], "pinned: {}", pin.is_some());
+    }
+    assert!(Initiator::with_statics(&sk, None, None).is_err(), "no one to authenticate");
+}

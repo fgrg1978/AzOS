@@ -96,7 +96,7 @@ fn session() -> &'static mut Session {
 }
 
 /// Wipe `buf` in a way the optimiser may not drop.
-fn wipe(buf: &mut [u8]) {
+pub(crate) fn wipe(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid `&mut u8`.
         unsafe { core::ptr::write_volatile(b, 0) };
@@ -163,11 +163,12 @@ fn say_num(prefix: &[u8], v: i64) {
 /// Run the initiator handshake on a freshly connected socket. On `true` the
 /// session is established and [`seal_frame`]/[`feed`] may be used.
 ///
-/// `entropy_cap` is the entropy endpoint's handle; `psk` the companion-link key;
+/// `entropy_cap` is the entropy endpoint's handle; `kernel_sk` and `companion_xx_pk` the
+/// two statics the kernel derived from the link key (it never reaches this task);
 /// `pinned` the companion's static key from the signed topology (`None`:
 /// `Noise_XX`). Every failure returns `false` and the caller closes the
 /// socket: there is no REJECT frame, the connection just ends.
-pub fn handshake(sock: u32, entropy_cap: u32, psk: &[u8; sc::PSK_BYTES],
+pub fn handshake(sock: u32, entropy_cap: u32, kernel_sk: &[u8; 32], companion_xx_pk: &[u8; 32],
                  pinned: Option<&[u8; 32]>, rekey_interval_ns: u64) -> bool {
     let s = session();
     s.link = None; // Drop wipes the previous session's keys.
@@ -178,7 +179,7 @@ pub fn handshake(sock: u32, entropy_cap: u32, psk: &[u8; sc::PSK_BYTES],
         say_num(b"[companion_client] link: entropy read refused outcome=", outcome as i64);
         return false;
     }
-    let ini = sc::Initiator::new(psk, pinned);
+    let ini = sc::Initiator::with_statics(kernel_sk, pinned, Some(companion_xx_pk));
     let mut ini = match ini {
         Ok(i) => i,
         Err(_) => {

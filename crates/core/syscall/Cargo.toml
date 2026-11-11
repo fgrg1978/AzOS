@@ -237,6 +237,10 @@ vdso-bind-canary = []
 # Gate canary, never in a real build: `drivetrain_command` leaves a stop half
 # unapplied when its partner wheel is refused.
 drivetrain-half-canary = []
+# Gate canary, never in a real build: the `linkkey` ops hand out the board key
+# itself instead of the link's derived statics (`link_key.rs`). The host test
+# `a_holder_of_read_gets_the_links_statics_and_not_the_board_key` must go red.
+link-key-raw-canary = []
 # Gate canary, never in a real build: a port a thread
 # creates is booked to the thread instead of its process, so the thread's
 # exit frees it under its siblings.

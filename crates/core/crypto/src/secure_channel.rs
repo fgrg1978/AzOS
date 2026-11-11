@@ -223,6 +223,16 @@ pub fn companion_static_key(psk: &[u8; PSK_BYTES]) -> [u8; DH_LEN] {
     derive_static(psk, COMPANION_STATIC_INFO)
 }
 
+/// The public half of [`companion_static_key`]: what the XX handshake pins the
+/// companion's static key to. All a link task needs of the companion's identity;
+/// the private half never leaves the key's holder.
+pub fn companion_static_pubkey(psk: &[u8; PSK_BYTES]) -> [u8; DH_LEN] {
+    let mut sk = companion_static_key(psk);
+    let pk = x25519_pubkey(&sk);
+    secure_zero(&mut sk);
+    pk
+}
+
 // ── The link key's reserved-sector record ──────────────────────────────
 //
 // The key is provisioned into reserved tail sector `LINK_KEY`
@@ -378,20 +388,34 @@ pub struct Initiator {
 
 impl Initiator {
     /// A handshake keyed by `psk`: `Noise_IK` toward `companion_pinned` when the
-    /// companion's static public key is pinned, `Noise_XX` otherwise.
+    /// companion's static public key is pinned, `Noise_XX` otherwise. For a
+    /// holder of the link key itself; a task the kernel derives the statics for
+    /// (`LinkKey::kernel_static`) uses [`Initiator::with_statics`] and never holds it.
     pub fn new(psk: &[u8; PSK_BYTES], companion_pinned: Option<&[u8; DH_LEN]>) -> Result<Self, HandshakeError> {
         let mut sk = kernel_static_key(psk);
-        let (pattern, pb, expect) = match companion_pinned {
-            Some(_) => (Pattern::Ik, PATTERN_IK, None),
-            None => {
-                let mut bsk = companion_static_key(psk);
-                let pk = x25519_pubkey(&bsk);
-                secure_zero(&mut bsk);
-                (Pattern::Xx, PATTERN_XX, Some(pk))
-            }
-        };
-        let hs = HandshakeState::initiator(pattern, &sk, companion_pinned, &prologue(pb));
+        let xx_pk = companion_pinned.is_none().then(|| companion_static_pubkey(psk));
+        let r = Self::with_statics(&sk, companion_pinned, xx_pk.as_ref());
         secure_zero(&mut sk);
+        r
+    }
+
+    /// A handshake from the two statics the link needs, not the key they derive
+    /// from: `kernel_sk` is the robot's static private key
+    /// ([`kernel_static_key`]); `companion_pinned` the companion's pinned static
+    /// public key (`Noise_IK`), or, for `Noise_XX`, `companion_xx_pk` the public
+    /// key the XX companion must show ([`companion_static_pubkey`]). Neither
+    /// being given is a handshake that authenticates no one: refused.
+    pub fn with_statics(
+        kernel_sk: &[u8; DH_LEN],
+        companion_pinned: Option<&[u8; DH_LEN]>,
+        companion_xx_pk: Option<&[u8; DH_LEN]>,
+    ) -> Result<Self, HandshakeError> {
+        let (pattern, pb, expect) = match (companion_pinned, companion_xx_pk) {
+            (Some(_), _) => (Pattern::Ik, PATTERN_IK, None),
+            (None, Some(pk)) => (Pattern::Xx, PATTERN_XX, Some(*pk)),
+            (None, None) => return Err(HandshakeError::BadState),
+        };
+        let hs = HandshakeState::initiator(pattern, kernel_sk, companion_pinned, &prologue(pb));
         Ok(Initiator { hs: hs?, pattern, expect, sent_pattern: false, failed: false })
     }
 

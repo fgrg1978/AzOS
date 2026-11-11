@@ -944,9 +944,9 @@ fn dial(ip: [u8; 4], port: u16, rekey_secs: u64, now_ms: u64) -> Option<u32> {
     }
     sys::println(b"[companion_client] Connected!");
     // SAFETY: written once before the engine loop; read by value.
-    let (key, pinned) = unsafe { (LINK_KEY, COMPANION_PK) };
-    let Some(key) = key else { sys::exit(1) };
-    if !link::handshake(sock as u32, unsafe { ENTROPY_CAP }, &key, pinned.as_ref(),
+    let (statics, pinned) = unsafe { (LINK_STATICS, COMPANION_PK) };
+    let Some((kernel_sk, xx_pk)) = statics else { sys::exit(1) };
+    if !link::handshake(sock as u32, unsafe { ENTROPY_CAP }, &kernel_sk, &xx_pk, pinned.as_ref(),
                         rekey_secs.saturating_mul(1_000_000_000)) {
         link::end();
         sys::close_typed(sock as u32);
@@ -1308,18 +1308,20 @@ fn entropy_init() -> Result<(), u32> {
     Ok(())
 }
 
-/// The link key, once loaded by [`link_key_init`]. `None` until then (or if
-/// the task holds no `linkkey` endpoint, or the kernel answers no key/all-zero)
-/// — `run()` refuses to start the receive loop in that case; see its own
+/// The link's two statics, once loaded by [`link_key_init`]: the robot's static
+/// private key and the public key a `Noise_XX` companion must show, both derived
+/// by the kernel. The board key they come from never reaches this task. `None`
+/// until then (or if the task holds no `linkkey` endpoint, or the kernel holds no
+/// key) -- `run()` refuses to start the receive loop in that case; see its own
 /// call site.
-static mut LINK_KEY: Option<[u8; 32]> = None;
+static mut LINK_STATICS: Option<([u8; 32], [u8; 32])> = None;
 
 /// The companion's pinned static Noise key from the signed topology's
 /// `[peer.companion]` row, loaded with the link key. `None`: nothing pinned, the
 /// link is `Noise_XX`.
 static mut COMPANION_PK: Option<[u8; 32]> = None;
 
-/// Load the 32 raw bytes of the companion-link PSK, the SAME reserved sector the
+/// Load the link's static keys, derived from the SAME reserved sector the
 /// kernel's own link reads (`kernel/src/main.rs`), and the companion's pinned
 /// static key from the same endpoint.
 ///
@@ -1339,15 +1341,17 @@ static mut COMPANION_PK: Option<[u8; 32]> = None;
 /// would).
 fn link_key_init() -> bool {
     let Some(ep) = sys::dev::lookup(sys::dev::key::LINK_KEY, 0) else { return false };
-    let mut buf = [0u8; 32];
-    if sys::dev::link_key_read(ep, &mut buf).is_err() { return false; }
-    if buf.iter().all(|&b| b == 0) { return false; }
+    let (mut sk, mut xx_pk) = ([0u8; 32], [0u8; 32]);
+    if sys::dev::link_statics_read(ep, &mut sk, &mut xx_pk).is_err() || sk.iter().all(|&b| b == 0) {
+        link::wipe(&mut sk);
+        return false;
+    }
     // A failed call is not "nothing pinned": it would downgrade `IK` to `XX`.
     let Ok(pinned) = sys::dev::companion_pk_read(ep) else { return false };
     // SAFETY: single-threaded process; written once here, before
     // `companion_client_loop` (the only reader) can run.
     unsafe {
-        LINK_KEY = Some(buf);
+        LINK_STATICS = Some((sk, xx_pk));
         COMPANION_PK = pinned;
     }
     true
