@@ -28,8 +28,8 @@ fn every_refused_clear_is_a_decision_record() {
         .filter_map(azos_decision::lookup)
         .filter(|r| r.rule == Rule::EstopRelease as u8)
         .collect();
-    let ordinals: Vec<u64> = mine.iter().filter(|r| r.verdict == Verdict::Deny as u8).map(|r| r.n[1]).collect();
-    assert_eq!(ordinals, (1..=12).collect::<Vec<u64>>(), "a refused clear left no record: {mine:?}");
+    let ordinals: Vec<u64> = mine.iter().map(|r| r.n[1]).collect();
+    assert_eq!(ordinals, (1..=12).collect::<Vec<u64>>(), "a refused clear left no record, or two: {mine:?}");
     assert!(mine.iter().all(|r| r.n[0] == estop::RELEASE_CAUSE_REFUSED_CLEAR));
     let durable: Vec<u64> = mine.iter().filter(|r| r.verdict == Verdict::Refuse as u8).map(|r| r.n[1]).collect();
     let burst = azos_decision::DENY_DURABLE_BURST;

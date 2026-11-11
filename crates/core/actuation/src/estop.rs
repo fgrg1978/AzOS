@@ -134,29 +134,29 @@ static ESTOP_REFUSED_CLEARS: core::sync::atomic::AtomicU32 =
 /// the reasoning.
 pub fn note_refused_estop_clear() -> Option<u32> {
     let prior = ESTOP_REFUSED_CLEARS.fetch_add(1, Ordering::Relaxed);
-    // Every refusal is a decision record, so `why` lists each one (the ring);
-    // the early and the metered ones below are also durable receipts. The
-    // recorder's own metering (1, 10, 100, ...) is about the flight record, not
-    // about what the operator can ask afterwards. The cause stays off the wire.
-    if !cfg!(feature = "estop-refusal-metered-canary") {
-        azos_decision::record(
-            azos_decision::Rule::EstopRelease,
-            azos_decision::Verdict::Deny,
-            0,
-            [RELEASE_CAUSE_REFUSED_CLEAR, prior.saturating_add(1) as u64, 0],
-        );
-    }
-    // The durable receipt: the first `DENY_DURABLE_BURST` refusals of an arming
-    // (the ones an incident is read from), then the metered ones, so a peer's
-    // flood leaves a bounded number of receipts in the recorder's safety
-    // reserve and the count of the rest is in the next metered one.
-    let early = !cfg!(feature = "estop-refusal-metered-canary") && u64::from(prior) < azos_decision::DENY_DURABLE_BURST;
+    // Every refusal is ONE decision record, so `why` lists each one: a durable
+    // `Refuse` receipt for the first `DENY_DURABLE_BURST` of an arming and the
+    // metered ones (the ones an incident is read from; a peer's flood leaves a
+    // bounded number in the recorder's safety reserve), a ring-only `Deny` for
+    // the rest. The recorder's own metering (1, 10, 100, ...) is about the flight
+    // record, not about what the operator can ask afterwards. The cause stays off
+    // the wire.
+    let n = u64::from(prior.saturating_add(1));
+    let canary = cfg!(feature = "estop-refusal-metered-canary");
+    let early = !canary && u64::from(prior) < azos_decision::DENY_DURABLE_BURST;
     if refusal_is_worth_recording(prior) || early {
         azos_decision::record_receipt(
             azos_decision::Rule::EstopRelease,
             azos_decision::Verdict::Refuse,
             0,
-            [RELEASE_CAUSE_REFUSED_CLEAR, prior.saturating_add(1) as u64, 0],
+            [RELEASE_CAUSE_REFUSED_CLEAR, n, 0],
+        );
+    } else if !canary {
+        azos_decision::record(
+            azos_decision::Rule::EstopRelease,
+            azos_decision::Verdict::Deny,
+            0,
+            [RELEASE_CAUSE_REFUSED_CLEAR, n, 0],
         );
     }
     if refusal_is_worth_recording(prior) {
