@@ -37,10 +37,13 @@ import azos_tools  # noqa: E402
 
 REPO = azos_tools.ROOT
 BOARD_DEFAULT = {
-    "GPIODRV", "FLIGHT", "BEHAVIOR", "CONFIG", "OTA",
-    "MLSRV", "NAMESD", "POWER", "REFLEX", "SH", "TERMD", "TOOLBOX", "COREUTIL", "TRACECTL", "DECISD", "LOGD", "WHY", "PKGD", "PKG", "RPCSRV",
+    "GPIODRV", "CONFIG", "OTA",
+    "MLSRV", "NAMESD", "POWER", "SH", "TERMD", "TOOLBOX", "COREUTIL", "TRACECTL", "DECISD", "LOGD", "WHY", "PKGD", "PKG", "RPCSRV",
     "COMPMGR", "SSHD", "AUDIOD",
 }
+# FLIGHT, BEHAVIOR, REFLEX, COMPCLI: the robot domain's (`depends = "USE_ROBOT"`), so
+# a preset other than robot has neither the image nor its topology row.
+ROBOT_ONLY = {"FLIGHT", "BEHAVIOR", "REFLEX", "COMPCLI"}
 # BUZZDRV, INADRV: their hardware is board I/O (`depends = "BOARD_IO"`), which
 # this preset leaves out.
 # AUDIOD: the audio server's row is in the topology where Kconfig AUDIOD is y
@@ -125,6 +128,9 @@ def main():
         check(on == BOARD_DEFAULT, f"edge: board images by default = topology rows ({sorted(on ^ BOARD_DEFAULT)} differ)")
         check(v.get("CONSOLE_PROGRAM_SH") == "y" and v.get("CONSOLE_PATH") == '"/fat/TERMD.ELF"'
               , "edge: console = native shell session (TERMD.ELF)")
+        rc, log, v = defconfig(tmp, "robot-sbc-riscv64-dev+qemu+linux+gui", cfg)
+        rob = {k[len("USERSPACE_"):] for k, x in v.items() if k.startswith("USERSPACE_") and x == "y"}
+        check(ROBOT_ONLY <= rob, f"robot: the robot-only images are on by default ({sorted(ROBOT_ONLY - rob)} missing)")
         rc, log, v = defconfig(tmp, "generic-embedded-riscv64+board-generic", cfg)
         check(v.get("CONSOLE_PROGRAM_NONE") == "y"
               and v.get("CONSOLE_PATH") == '""', "embedded: console = none")
@@ -223,12 +229,25 @@ def main():
             for f in files:
                 if f in ("Cargo.toml", "azos.toml"):
                     with open(os.path.join(dirpath, f), encoding="utf-8") as fh:
-                        want_deps |= set(re.findall(r'^depends\s*=\s*"([A-Z0-9_]+)"\s*$', fh.read(), re.M))
+                        text = fh.read()
+                        want_deps |= set(re.findall(r'^depends\s*=\s*"([A-Z0-9_]+)"\s*$', text, re.M))
+                        want_deps |= set(re.findall(r'"[A-Z0-9_]+\.ELF:\s*([A-Z0-9_]+)"', text))
         got_deps = {ln[len("CONFIG_"):-2] for ln in lines if not ln.startswith("CONFIG_USERSPACE_")}
         check(r.returncode == 0 and "CONFIG_USERSPACE_SH=y" in lines and "CONFIG_USERSPACE_HELLO=y" in lines
               and all(re.fullmatch(r"CONFIG_[A-Z0-9_]+=y", ln) for ln in lines)
               and want_deps and got_deps == want_deps,
               "--all-on: CONFIG_USERSPACE_<STEM>=y for every image and exactly the symbols their `depends` name, nothing else")
+        # `image_depends` limits one image of a directory that builds several.
+        outk = os.path.join(tmp, "kc.out")
+        subprocess.run([sys.executable, os.path.join(tmp, "tools/build/gen_userspace_kconfig.py"), "--root", tmp, "--out", outk],
+                       capture_output=True, text=True)
+        with open(outk, encoding="utf-8") as fh:
+            gen = fh.read()
+        def block(sym):
+            i = gen.find(f"config USERSPACE_{sym}\n")
+            return gen[i:gen.find("\nconfig ", i + 1)] if i >= 0 else ""
+        check("depends on USE_ROBOT" in block("FLIGHT") and "depends on" not in block("CONFIG"),
+              "image_depends: FLIGHT.ELF depends on USE_ROBOT, CONFIG.ELF of the same directory does not")
         rc, log, v = defconfig(tmp, "generic-sbc-riscv64-dev+qemu+linux+gui", cfg)
         with open(cfg, "a") as f:
             f.write(r.stdout)
@@ -241,6 +260,8 @@ def main():
         # passing on a program that went off for another reason.
         placed_apart = {"DRV_VIRTIO_RNG_PLACEMENT_RING3", "USERSPACE_RNGDRV"}
         off = {ln[len("CONFIG_"):-2] for ln in lines if v.get(ln[len("CONFIG_"):-2]) != "y"}
+        # No `.config` of a non-robot preset can turn the robot domain's programs on.
+        placed_apart |= {"USERSPACE_" + s for s in ROBOT_ONLY} | {"USE_ROBOT"}
         check(rc == 0 and off == placed_apart,
               f"--all-on lines survive olddefconfig on a large board: every program is on but the ring-3 rng placement ({sorted(off)})")
 

@@ -38,4 +38,6 @@ panic = "abort"
 # (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs").
 [package.metadata.azos]
 images = ["FLIGHT.ELF", "BEHAVIOR.ELF", "CONFIG.ELF", "OTA.ELF"]
+# Flight and the behaviour loop are the robot domain's; the config and OTA tools are every domain's.
+image_depends = ["FLIGHT.ELF: USE_ROBOT", "BEHAVIOR.ELF: USE_ROBOT"]
 topology = true

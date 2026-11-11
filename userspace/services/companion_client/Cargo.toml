@@ -50,4 +50,5 @@ images = ["COMPCLI.ELF"]
 # The robot extension's client of the companion: the topology has its row, and the
 # volume its image, whenever USE_ROBOT is on and nowhere else (a gate
 # configuration that asks for every program turns it on too).
+depends = "USE_ROBOT"
 default = "USE_ROBOT"

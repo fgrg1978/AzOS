@@ -29,6 +29,9 @@ in `[package.metadata.azos]`, a C program in `azos.toml` (`[azos]` table):
     default  = "y"          # or a Kconfig expression; default n
     depends  = "<expr>"     # the image exists only when this holds (its
                             # hardware class compiled in, e.g. BOARD_IO)
+    image_depends = ["NAME.ELF: <expr>"]   # `depends` for one image of a directory
+                            # that builds several (famtools: FLIGHT.ELF is the
+                            # robot domain's, CONFIG.ELF is every domain's)
     start    = "<expr>"     # the Kconfig condition under which the topology
                             # STARTS the image at boot (absent: never)
 
@@ -126,6 +129,27 @@ def default_image(dirname):
     return stem + ".ELF"
 
 
+def image_depends(meta, image, where):
+    """The `depends` expression of one image: the directory's, then its own
+    entry of `image_depends`, joined by &&; None when it has none."""
+    exprs = []
+    dep = meta.get("depends")
+    if dep is not None:
+        if not (isinstance(dep, str) and dep.strip()):
+            raise GenError(f"{where}: depends must be a Kconfig expression")
+        exprs.append(dep.strip())
+    own = meta.get("image_depends", [])
+    if not isinstance(own, list) or not all(isinstance(e, str) and ":" in e for e in own):
+        raise GenError(f"{where}: image_depends must be a list of \"NAME.ELF: expr\"")
+    for e in own:
+        name, expr = (x.strip() for x in e.split(":", 1))
+        if not expr:
+            raise GenError(f"{where}: image_depends {name} has no expression")
+        if name == image:
+            exprs.append(expr)
+    return " && ".join(exprs) if exprs else None
+
+
 def stem_of(image):
     return re.sub(r"[^A-Z0-9]", "_", image.rsplit(".", 1)[0].upper())
 
@@ -220,10 +244,8 @@ def render(root):
                     a(f'    bool "{img} (userspace/{cls}/{d})" if HWCLASS_EMBEDDED')
                 else:
                     a(f'    bool "{img} (userspace/{cls}/{d})"')
-                dep = meta.get("depends")
+                dep = image_depends(meta, img, f"userspace/{cls}/{d}")
                 if dep is not None:
-                    if not (isinstance(dep, str) and dep.strip()):
-                        raise GenError(f"userspace/{cls}/{d}: depends must be a Kconfig expression")
                     a(f"    depends on {dep}")
                 dflt = meta.get("default")
                 start = meta.get("start")
@@ -373,9 +395,9 @@ def main(argv):
             for _, _, images, meta, _ in scan(root):
                 for img in images:
                     print(f"CONFIG_USERSPACE_{stem_of(img)}=y")
-                dep = meta.get("depends")
-                if isinstance(dep, str) and re.fullmatch(r"[A-Z0-9_]+", dep.strip()):
-                    deps.add(dep.strip())
+                    dep = image_depends(meta, img, img)
+                    if dep and re.fullmatch(r"[A-Z0-9_]+", dep):
+                        deps.add(dep)
             for dep in sorted(deps):
                 print(f"CONFIG_{dep}=y")
         except (GenError, OSError) as e:
