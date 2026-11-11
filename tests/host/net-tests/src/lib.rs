@@ -2057,6 +2057,31 @@ mod tcp_teardown_bounds {
              is a slot leak wearing a timer's clothes", st(tcp::conn_state(idx)));
     }
 
+    /// Only the peer's own FIN is re-acknowledged and restarts the timer: a FIN
+    /// at any other sequence is not a retransmission of it, and answering it
+    /// would let anyone who knows the 4-tuple pin the slot.
+    /// **Canary** `tcp-timewait-any-fin-canary`.
+    #[test]
+    fn a_fin_at_another_sequence_in_time_wait_draws_nothing_and_pins_nothing() {
+        let _g = begin();
+        azos_drv_irqchip::clint::set_test_time(T0);
+        let (idx, _ours, theirs) = establish(7604, 44104, 0x6600_0000);
+        tcp::close(idx);
+        let fin_seq = last_seq();
+        deliver(&segment(44104, 7604, theirs, fin_seq.wrapping_add(1), ACK, 4096, &[]));
+        deliver(&segment(44104, 7604, theirs, fin_seq.wrapping_add(1), FIN | ACK, 4096, &[]));
+        assert!(tcp::conn_state(idx) == tcp::TcpState::TimeWait, "precondition");
+
+        let t1 = T0 + TIME_WAIT - TIME_WAIT / 4;
+        azos_drv_irqchip::clint::set_test_time(t1);
+        wire::clear_sent();
+        deliver(&segment(44104, 7604, theirs.wrapping_add(500), fin_seq.wrapping_add(1), FIN | ACK, 4096, &[]));
+        assert!(outbound().is_empty(), "a FIN at the wrong sequence was acknowledged");
+        azos_drv_irqchip::clint::set_test_time(T0 + TIME_WAIT + 1);
+        tcp::tcp_tick();
+        assert!(tcp::conn_state(idx) == tcp::TcpState::Closed, "a stray FIN restarted the timer");
+    }
+
     /// Only a FIN. A stray ACK in TIME-WAIT gets nothing, or two stacks both
     /// in TIME-WAIT would answer each other indefinitely.
     #[test]

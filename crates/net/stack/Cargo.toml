@@ -94,6 +94,9 @@ tcp-cookie-unbudgeted-canary = []
 # Canary (host suite `net-tests`): a forwarder relays any IP option, source
 # routes included. Never in a real build.
 forward-ip-options-canary = []
+# Canary (host suite `net-tests`): TIME-WAIT acknowledges a FIN at any
+# sequence and restarts its timer on it. Never in a real build.
+tcp-timewait-any-fin-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []

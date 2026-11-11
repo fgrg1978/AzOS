@@ -3962,10 +3962,19 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 //
                 // Only for a FIN. A stray ACK or data segment here gets
                 // nothing, or two stacks in TIME-WAIT would answer each other.
+                //
+                // The FIN of this connection is the one before RCV.NXT: any
+                // other sequence is not a retransmission of it, and re-ACKing
+                // it would let anyone who knows the 4-tuple pin the slot.
                 if flags & TCP_FIN != 0 {
                     let a = {
                         let mut t = TCP.lock();
                         let c = &mut t.conns[idx];
+                        if !cfg!(feature = "tcp-timewait-any-fin-canary")
+                            && seq.wrapping_add(1) != c.ack
+                        {
+                            return;
+                        }
                         c.time_wait_start = now;
                         c.take_ack(now)
                     };
