@@ -585,6 +585,23 @@ impl TaskAbi {
     }
 }
 
+/// A grant a Linux driver server's row never holds: an actuator endpoint
+/// (`motor.*`, `pwm.*`, `gpio.*`, `estop*`), a launch grant (a node that is not
+/// a directory tree) or a device register or line (`CapKind::Device`).
+fn lx_server_may_not_hold(c: &CapSpec<'_>) -> bool {
+    match c.kind {
+        CapKind::Device => true,
+        CapKind::Node => !c.target.as_bytes().starts_with(b"/"),
+        CapKind::Endpoint => {
+            let t = c.target.as_str();
+            ["motor", "pwm", "gpio", "estop"]
+                .iter()
+                .any(|p| t.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with('.')))
+        }
+        _ => false,
+    }
+}
+
 /// What the supervisor does when a supervised task of a row ends (systemd's
 /// `Restart=`). Restarts are counted against the same budget in every case
 /// (`SUP_RESTART_BURST` within `SUP_RESTART_INTERVAL_S`).
@@ -4332,8 +4349,11 @@ impl<'a> Topology<'a> {
 
     /// Mark the most recently pushed task as the server of Linux driver class
     /// `class` ([`TaskSpec::lx_class`]). `Err(BadDevice)` for an empty or
-    /// over-long class name, or one outside `[a-z0-9-]`; `Ok(false)` when no
-    /// task has been pushed.
+    /// over-long class name, or one outside `[a-z0-9-]`;
+    /// `Err(LinuxServerRowHoldsEffect)` when the row holds an actuator endpoint
+    /// (`motor`, `pwm`, `gpio`, `estop`), a launch grant or a device register
+    /// or line: the server hosts third-party module code and holds no
+    /// effect. `Ok(false)` when no task has been pushed.
     pub fn set_last_task_lx_class(&mut self, class: MaybeStr<'a>) -> Result<bool, AdmissionError> {
         let ok = !class.is_empty()
             && class.len() <= DEVICE_DRIVER_MAX
@@ -4343,6 +4363,14 @@ impl<'a> Topology<'a> {
         }
         if self.tasks_len == 0 {
             return Ok(false);
+        }
+        #[cfg(not(feature = "lx-row-caps-canary"))]
+        {
+            let t = self.tasks[self.tasks_len as usize - 1];
+            let caps = &self.caps_pool[t.caps_start as usize..(t.caps_start + t.caps_count) as usize];
+            if caps.iter().any(lx_server_may_not_hold) {
+                return Err(AdmissionError::LinuxServerRowHoldsEffect);
+            }
         }
         self.tasks[self.tasks_len as usize - 1].lx_class = class;
         Ok(true)

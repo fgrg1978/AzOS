@@ -25,6 +25,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 writable-master-canary = []
 # Host canary: a `[usb.*]` row's `port` selector matches every port.
 usb-port-ignored-canary = ["azos_topology/usb-port-ignored-canary"]
+# Host canary: an `lx_class` row is admitted with any capability.
+lx-row-caps-canary = ["azos_topology/lx-row-caps-canary"]
 # Host canary: the default topology carries no `[usb.*]` row.
 usb-default-rows-canary = ["azos_topology/usb-default-rows-canary"]
 # Host canary (tests/host/topology-tests): `irq.<selector>` mints a line a kernel device shares.

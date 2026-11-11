@@ -13406,6 +13406,8 @@ host_job host_canary_row "usb: removed hub budget canary" usb-tests canary-budge
     a_replugged_hub_starts_its_ports_with_a_clean_budget
 host_job host_canary_row "topology: usb port selector canary" topology-tests usb-port-ignored-canary \
     a_usb_row_can_name_the_root_port_of_an_on_board_device
+host_job host_canary_row "topology: lx server row caps canary" topology-tests lx-row-caps-canary \
+    an_lx_class_row_holds_no_effect_capability
 host_job host_canary_row "topology: usb default rows canary" topology-tests usb-default-rows-canary \
     the_default_topology_admits_the_on_board_usb_ethernet_and_a_dev_build_everything
 # SUBTREE-POLICY: `creation_gate` allows every creation, so the endpoint, port

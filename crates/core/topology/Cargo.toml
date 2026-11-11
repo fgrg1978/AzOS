@@ -28,6 +28,10 @@ update-canary-release-key = []
 # L0: the `LXSRV.ELF` row (start = true, READ on the entropy pool only). Off by
 # default: the default topology names no Linux server.
 lx-server = []
+# Gate canary, never in a real build: `set_last_task_lx_class` skips the walk
+# of the row's capabilities. `an_lx_class_row_holds_no_effect_capability` must
+# go red.
+lx-row-caps-canary = []
 default = []
 # The QEMU machines' hardware bus rows (`builder::BUILTIN_DEVICE_ROWS`): the
 # virtio-mmio and virtio-pci devices, the NVMe controller and the xHCI host

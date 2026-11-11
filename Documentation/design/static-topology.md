@@ -816,6 +816,7 @@ topology get them from the same `push_*` and `set_last_task_*` methods):
 | Class and task names are unique; the class and task tables are not full. | `DuplicateClass`, `DuplicateTask` |
 | A class's `priority_range` is not inverted. | `InvalidPriorityRange` |
 | A Linux-ABI row holds only `node` grants (`Topology::set_last_task_abi`). | `LinuxRowHoldsHardware` |
+| A row with `lx_class` holds no actuator endpoint, launch grant or device register or line (`Topology::set_last_task_lx_class`). | `LinuxServerRowHoldsEffect` |
 | Pool sizes, name alphabets, repeated names and the per-row rules listed in the sections above. | `BadRow`, `DuplicateRow`, `BadDevice`, `BadSigner`, `BadPeer`, `BadImport`, ... |
 
 ### Real-time feasibility
