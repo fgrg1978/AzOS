@@ -219,7 +219,7 @@ fn scene() -> Scene {
 }
 
 fn who(s: &Scene, wheel: u32, rights: CapPerms) -> MotorServer {
-    MotorServer(Caller { tid: s.tid, badge: wheel, rights })
+    MotorServer(Caller { tid: s.tid, badge: wheel, rights, ep: 0 })
 }
 
 /// A server for a caller that really holds `motor.<wheel>` with `rights` in
@@ -1552,7 +1552,7 @@ fn a_drive_held_by_a_task_that_is_gone_is_not_replayed() {
     let _g = serial();
     let s = scene();
     let _spec = Spec::on(&s);
-    let gone = MotorServer(Caller { tid: 0x7e47_9999, badge: 0, rights: CapPerms::RW });
+    let gone = MotorServer(Caller { tid: 0x7e47_9999, badge: 0, rights: CapPerms::RW, ep: 0 });
     let mut gone = gone;
     assert_eq!(gone.hold_drive(DIR_FORWARD, 40), Out::ok(1u64));
     let mut w = who(&s, 0, CapPerms::RW);
@@ -1563,10 +1563,10 @@ fn a_drive_held_by_a_task_that_is_gone_is_not_replayed() {
 }
 
 /// **A dry drive takes no `QUOTA` use; a hold takes one.** A call's use is
-/// counted when its capability resolves, before the op is known; the dry run's
-/// is given back at the admission.
+/// taken in `admit`, where the op is known, and an op the IDL declares
+/// `#[idempotent]` (`dry_drive`) takes none.
 ///
-/// **Canary** `spec-dry-charges-canary`: nothing is given back.
+/// **Canary** `quota-idempotent-charged-canary`: a dry drive is charged like any op.
 #[test]
 fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
     use azos_ipc::cap::{caveat, CapExt, Caveat, Caveats, Warrant};
@@ -1592,7 +1592,7 @@ fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
     };
     let call = |op: u16| {
         azos_ipc::endpoint::endpoint_resolve(s.tid, raw).expect("resolves");
-        crate::khost::admit(s.tid, raw, azos_idl::header(azos_devif::motor::MOTOR_ID, 1, op)).expect("admitted");
+        crate::khost::admit(key::MOTOR, s.tid, raw, azos_idl::header(azos_devif::motor::MOTOR_ID, 1, op)).expect("admitted");
     };
     use azos_devif::motor::MotorIdl;
     call(MotorIdl::OP_DRY_DRIVE);
@@ -1602,4 +1602,114 @@ fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
     assert_eq!(left(), 2, "a hold did not take its use");
     call(MotorIdl::OP_SPEC_END);
     assert_eq!(left(), 1);
+}
+
+// ── The capability's QUOTA, charged where the op is known ───────────────────
+//
+// `azos_ipc::cap` (`quota`, `charge_hosted`, `charge_effect`) and the two
+// places that call them: `khost::admit` (the call) and `motor_host::through_gate`
+// (the effect).
+
+/// A grant of the hosted interface `key` for `badge` whose warrant carries
+/// `caveats`: the handle (raw) in `s`'s table.
+fn caveated(s: &Scene, key: u16, badge: u32, rights: CapPerms, caveats: &[(u8, u64)]) -> u32 {
+    use azos_ipc::cap::{ty, CapExt, Caveat, Caveats, Warrant};
+    let cap = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, rights, key, badge).expect("grant");
+    let caveats = caveats.iter().fold(Caveats::NONE, |c, &(k, a)| c.with(Caveat::new(k, a)).unwrap());
+    azos_ipc::cap_store::with_table(s.tid, |t| {
+        let (_, perms, res) = t.peek_raw(cap.raw()).expect("live");
+        let ext = t.ext_of(cap.raw()).expect("live");
+        t.grant_warranted(ty::ENDPOINT, perms, res, CapExt { badge: ext.badge, ..CapExt::NONE }, Warrant { caveats, ..Warrant::ROOT })
+            .expect("a slot")
+    })
+    .expect("a table")
+    .0
+}
+
+fn quota_records(since: u64) -> Vec<azos_decision::Record> {
+    let mut v = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.seq > since && r.rule == azos_decision::Rule::CapQuota as u8 {
+            v.push(*r);
+        }
+    });
+    v
+}
+
+fn newest_seq() -> u64 {
+    let mut s = 0;
+    azos_decision::for_each(|r| s = s.max(r.seq));
+    s
+}
+
+fn config_hdr(op: u16) -> u64 {
+    use azos_devif::ConfigIdl as C;
+    azos_idl::header(C::ID, C::LEVEL, op)
+}
+
+/// **A hosted call is charged where its op is known.** A capability to the
+/// `Config` interface with a quota of 2: each `set` (a write) takes one,
+/// through the resolve and `admit` together (once, not twice); a `get`, which
+/// the IDL declares `#[idempotent]`, takes none and is not refused by a spent
+/// quota; the third `set` is refused with a record that names the caveat.
+///
+/// **Canaries.** `quota-idempotent-charged-canary`: the `get`s take the
+/// counts and the second `set` is refused. Charge at the first resolve
+/// (`Probe::Call` as `Probe::Use`): every call is charged twice and the
+/// second `set` is refused.
+#[test]
+fn a_hosted_call_takes_one_use_and_a_query_takes_none() {
+    use azos_devif::ConfigIdl as C;
+    let _g = serial();
+    let s = scene();
+    let ep = caveated(&s, key::CONFIG, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::count(2))]);
+    let since = newest_seq();
+    let call = |op: u16| {
+        azos_ipc::endpoint::endpoint_resolve(s.tid, ep).expect("a hosted endpoint resolves whatever the quota");
+        crate::khost::admit(key::CONFIG, s.tid, ep, config_hdr(op))
+    };
+    for _ in 0..4 {
+        assert!(call(C::OP_GET).is_some(), "a query is free");
+    }
+    assert!(call(C::OP_SET).is_some());
+    assert!(call(C::OP_GET).is_some());
+    assert!(call(C::OP_SET).is_some(), "the second use of two");
+    assert!(call(C::OP_SET).is_none(), "the third is past the quota");
+    assert!(call(C::OP_GET).is_some(), "a query is not refused by a spent quota");
+    let r = quota_records(since);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].n[0], azos_ipc::cap::caveat::QUOTA as u64 | azos_ipc::cap::QUOTA_SPENT << 16);
+}
+
+/// **An effect is charged where the gate sees it, and a stop never.** A wheel's
+/// capability with a quota of 2 effects per window: two drives pass the gate,
+/// the third is `REFUSED` (and nothing reaches the wheel); `speed(0)` and a
+/// brake still go through the spent quota, and the overrun is a record. The
+/// calls themselves (`admit`) took nothing.
+///
+/// **Canary.** `quota-stop-refused-canary`: the stop is charged like a drive
+/// and refused.
+#[test]
+fn a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop() {
+    let _g = serial();
+    let s = scene();
+    azos_robot::motor::set_motor_gate(open_gate);
+    set_effect_gate(pass_gate);
+    let ep = caveated(&s, key::MOTOR, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::window(2, 40))]);
+    let since = newest_seq();
+    let mut w = MotorServer(
+        crate::khost::admit(key::MOTOR, s.tid, ep, azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_SPEED)).expect("a call to the wheel is not charged"),
+    );
+    assert_eq!(w.0.ep, ep);
+    assert_eq!(w.drive(DIR_FORWARD, 20), Out::ok(()));
+    assert_eq!(w.drive(DIR_FORWARD, 30), Out::ok(()));
+    clear_probes();
+    assert_eq!(w.drive(DIR_FORWARD, 40).code, outcome::REFUSED, "the third effect of the window");
+    assert!(pwm_calls().is_empty(), "the refused effect reached the wheel");
+    assert_eq!(w.speed(0), Out::ok(()), "a stop through a spent quota");
+    assert_eq!(w.drive(DIR_BRAKE, 50), Out::ok(()), "a brake too");
+    assert_eq!(w.drive(DIR_FORWARD, 10).code, outcome::REFUSED, "the quota stays spent");
+    let r = quota_records(since);
+    assert!(r.iter().any(|x| x.verdict == azos_decision::Verdict::Refuse as u8), "{r:?}");
+    assert!(r.iter().any(|x| x.verdict == azos_decision::Verdict::Admit as u8 && x.n[0] >> 16 & 0xff == azos_ipc::cap::QUOTA_OVERRUN), "{r:?}");
 }

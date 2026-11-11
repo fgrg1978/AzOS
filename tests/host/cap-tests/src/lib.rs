@@ -107,6 +107,11 @@ mod cap_store_tests {
         include!("macaroon.rs");
     }
 
+    // The QUOTA caveat charged at the gate (`quota.rs`).
+    mod quota {
+        include!("quota.rs");
+    }
+
     // Receipt-conditioned warrants and the caveated derive (`b3.rs`), a child
     // module for the same reason.
     mod b3 {
@@ -769,7 +774,7 @@ mod cap_store_tests {
     // slot or domain never resurrects a descendant, and the sweep is bounded.
     // Each test names the break that turns it red.
 
-    use crate::cap::{Quota, Warrant, WARRANT_DEPTH_MAX, ty};
+    use crate::cap::{Warrant, WARRANT_DEPTH_MAX, ty};
     use std::sync::atomic::AtomicU64;
 
     static NOW: AtomicU64 = AtomicU64::new(0);
@@ -867,17 +872,16 @@ mod cap_store_tests {
         assert_eq!(warrant(&d, c2).parent, rref(&b, b1), "a moved copy is still a child of where it came from");
     }
 
-    /// Widening is refused, in rights, deadline, quota and depth, and a
+    /// Widening is refused, in rights, deadline and depth, and a
     /// refused derive leaves nothing behind. **Canary.** In `derive_warrant`
-    /// replace the quota test `spec.quota.amount > src.quota.amount` by
-    /// `false`: the quota assertion goes red; make the depth test `>= usize::MAX`: the
+    /// make the depth test `>= usize::MAX`: the
     /// depth assertion goes red; make `expiry_ns` `spec.expiry_ns` alone: the
     /// deadline assertion goes red.
     #[test]
     fn widening_is_refused() {
         let _g = wguard();
         let (a, b) = (wtask(44), wtask(45));
-        let r = root_with(&a, CapPerms::RW_DELEGATE, 6, Warrant { expiry_ns: 1000, quota: Quota { bytes: false, amount: 10 }, ..Warrant::ROOT });
+        let r = root_with(&a, CapPerms::RW_DELEGATE, 6, Warrant { expiry_ns: 1000, ..Warrant::ROOT });
         let read = CapPerms::READ.union(CapPerms::DELEGATE);
         let b1 = dup_rights(&a, &b, r, read).unwrap();
         // Rights: the copy cannot give more than it holds.
@@ -890,13 +894,6 @@ mod cap_store_tests {
         let sooner = dup_x(&a, &b, CapXfer { expiry_ns: 400, ..CapXfer::new(r, true) }).unwrap();
         assert_eq!(warrant(&b, sooner).expiry_ns, 400);
         assert_eq!(warrant(&b, b1).expiry_ns, 1000, "inherited when not asked");
-        // Quota: never more, never another unit; none asked inherits.
-        let q = |bytes, amount| CapXfer { quota: Quota { bytes, amount }, ..CapXfer::new(r, true) };
-        assert_eq!(dup_x(&a, &b, q(false, 11)), Err(CapError::MissingPerms), "more than the source's");
-        assert_eq!(dup_x(&a, &b, q(true, 4)), Err(CapError::MissingPerms), "another unit");
-        let four = dup_x(&a, &b, q(false, 4)).unwrap();
-        assert_eq!(warrant(&b, four).quota, Quota { bytes: false, amount: 4 });
-        assert_eq!(warrant(&b, b1).quota, Quota { bytes: false, amount: 10 }, "inherited when not asked");
         // Badged mint is a derive too: it cannot widen.
         if crate::cap::SLOT_EXT {
             let ep: Cap<Endpoint> = cap_store::grant(a.tid, CapPerms::WRITE.union(CapPerms::DUP), 9).unwrap();
@@ -1760,14 +1757,14 @@ mod cap_store_tests {
     /// no request clears the bit.
     #[test]
     fn a_derive_chain_from_a_weak_warrant_stays_weak() {
-        use crate::cap::{derive_warrant, narrow_warrant, DeriveSpec};
+        use crate::cap::{caveat, derive_warrant, narrow_warrant, Caveat, Caveats, DeriveSpec};
         let mut w = Warrant::WEAK_ROOT;
         let mut perms = CapPerms::ALL;
         for (i, spec) in [
             DeriveSpec::SAME,
             DeriveSpec { rights: Some(CapPerms::RW), ..DeriveSpec::SAME },
             DeriveSpec { expiry_ns: 9_000, ..DeriveSpec::SAME },
-            DeriveSpec { quota: Quota { bytes: false, amount: 4 }, ..DeriveSpec::SAME },
+            DeriveSpec { caveats: Caveats::NONE.with(Caveat::new(caveat::QUOTA, 4)).unwrap(), ..DeriveSpec::SAME },
         ]
         .into_iter()
         .enumerate()

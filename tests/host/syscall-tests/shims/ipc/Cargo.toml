@@ -130,6 +130,9 @@ memobj-inherit-unmarked-canary = ["azos_mm/memobj-inherit-unmarked-canary"]
 # Front memobj-multihart: one resolve answer a process (memobj.rs).
 memobj-resolve-one-answer-canary = ["azos_mm/memobj-resolve-one-answer-canary"]
 delete-revokes-canary = []
+quota-stop-refused-canary = []
+quota-racy-canary = []
+quota-idempotent-charged-canary = []
 move-lifts-depth-canary = []
 
 [dependencies]

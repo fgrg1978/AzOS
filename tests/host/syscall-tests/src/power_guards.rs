@@ -42,7 +42,7 @@ fn setup() -> u32 {
 }
 
 fn server(tid: u32, rights: CapPerms) -> crate::power::Server {
-    crate::power::Server(Caller { tid, badge: 0, rights })
+    crate::power::Server(Caller { tid, badge: 0, rights, ep: 0 })
 }
 
 fn suspends() -> u32 {

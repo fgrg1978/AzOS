@@ -167,6 +167,9 @@ memobj-resolve-one-answer-canary = []
 # futex table (a_wake_between_the_check_and_the_filing_still_finds_the_row).
 futex-look-unlocked-canary = []
 delete-revokes-canary = []
+quota-stop-refused-canary = []
+quota-racy-canary = []
+quota-idempotent-charged-canary = []
 move-lifts-depth-canary = []
 
 # Run the suite at a 16 KiB page (the mm shim's pool page, which the arch shim's

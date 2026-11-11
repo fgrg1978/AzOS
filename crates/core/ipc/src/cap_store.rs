@@ -149,7 +149,7 @@ use azos_decision::{warrant_ref, Rule, Verdict};
 
 use crate::cap::{
     derive_warrant, narrow_warrant, Cap, CapError, CapExt, CapHandle, CapPerms, CapTable, CapTarget, DeriveSpec,
-    Caveats, Fate, Quota, Warrant, MAX_CAPS_PER_TASK, WARRANT_DEPTH_MAX,
+    Caveats, Fate, Warrant, MAX_CAPS_PER_TASK, WARRANT_DEPTH_MAX,
 };
 
 /// A domain slot's capability table and the lock its writers take.
@@ -980,6 +980,22 @@ pub fn get<T: CapTarget>(
     }
 }
 
+/// [`get`] for the first resolve of a call to an endpoint ([`CapTable::get_call`]):
+/// a `QUOTA` is not charged, and the flag says one may be pending.
+#[inline]
+pub fn get_call<T: CapTarget>(tid: u32, cap: Cap<T>, need: CapPerms) -> Result<(u32, bool), CapError> {
+    match read_table(tid, |t| t.get_call(cap, need)) {
+        Some(r) => r,
+        None => Err(CapError::Stale),
+    }
+}
+
+/// Take the pending `QUOTA` use of a call to a task-hosted endpoint
+/// ([`CapTable::charge_call`]).
+pub fn charge_call(tid: u32, handle: CapHandle) -> Result<(), CapError> {
+    read_table(tid, |t| t.charge_call(handle)).unwrap_or(Err(CapError::Stale))
+}
+
 /// Run `f` on `tid`'s table **for reading**, without its lock when Kconfig
 /// RCU_QSBR is on.
 ///
@@ -1791,19 +1807,16 @@ pub struct CapXfer {
     /// sender's, if any); never later than the sender's. The v2 descriptor's
     /// `CapDesc::expiry_ns` fills it.
     pub expiry_ns: u64,
-    /// A quota for the receiver's copy; `Quota::NONE` keeps the sender's, if
-    /// any; never more than the sender's. Passed as `NONE` by the syscall path.
-    pub quota: Quota,
     /// Caveats added to the receiver's copy, after the sender's, which it
     /// keeps whole. Passed as `NONE` by the syscall path.
     pub caveats: Caveats,
 }
 
 impl CapXfer {
-    /// A transfer of `handle` with the sender's rights, deadline, quota and
+    /// A transfer of `handle` with the sender's rights, deadline and
     /// caveats, and nothing added.
     pub const fn new(handle: CapHandle, dup: bool) -> Self {
-        CapXfer { handle, dup, rights: None, expiry_ns: 0, quota: Quota::NONE, caveats: Caveats::NONE }
+        CapXfer { handle, dup, rights: None, expiry_ns: 0, caveats: Caveats::NONE }
     }
 }
 
@@ -1939,7 +1952,7 @@ fn xfer_plan(
     }
     let sw = sender.warrant_of(x.handle).ok_or(CapError::Stale)?;
     let ext = sender.ext_of(x.handle).ok_or(CapError::Stale)?;
-    let spec = DeriveSpec { rights: x.rights, expiry_ns: x.expiry_ns, quota: x.quota, caveats: x.caveats };
+    let spec = DeriveSpec { rights: x.rights, expiry_ns: x.expiry_ns, caveats: x.caveats };
     let (granted, w) = if x.dup {
         derive_warrant(wref(from_key, x.handle), perms, &sw, &spec)?
     } else {

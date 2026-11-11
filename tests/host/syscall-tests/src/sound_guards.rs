@@ -98,7 +98,7 @@ fn client() -> Client {
 }
 
 fn server(c: &Client, rights: CapPerms) -> Server {
-    Server(Caller { tid: c.tid, badge: snd::device_badge(0), rights })
+    Server(Caller { tid: c.tid, badge: snd::device_badge(0), rights, ep: 0 })
 }
 
 fn params(dir: u32) -> Params {
@@ -246,7 +246,7 @@ fn only_device_zero_is_served_and_only_when_it_is_up() {
     let c = client();
     let (r, d, a) = c.handles();
     for badge in [0, 2, 3, u32::MAX] {
-        let mut s = Server(Caller { tid: c.tid, badge, rights: CapPerms::ALL });
+        let mut s = Server(Caller { tid: c.tid, badge, rights: CapPerms::ALL, ep: 0 });
         let codes = [
             code(s.info()),
             code(s.open(params(DIR_PLAYBACK), r, d, a, 0)),
@@ -745,7 +745,7 @@ fn the_wire_form_round_trips_through_khost() {
     let _g = serial();
     let c = client();
     assert!(crate::khost::takes_caps(key::SOUND));
-    let who = Caller { tid: c.tid, badge: snd::device_badge(0), rights: CapPerms::RW };
+    let who = Caller { tid: c.tid, badge: snd::device_badge(0), rights: CapPerms::RW, ep: 0 };
     let ask = |who: &Caller| {
         let mut req = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
         {

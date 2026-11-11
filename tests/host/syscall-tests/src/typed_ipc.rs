@@ -3102,7 +3102,7 @@ mod swap_rows {
         let _pt = ring3(a, SLOT_A);
         let swap = handle(sys_shm_create_typed(1, SWAPPABLE));
         let plain = handle(sys_shm_create_typed(1, 1));
-        let who = Caller { tid: a, badge: 0, rights: CapPerms::RW };
+        let who = Caller { tid: a, badge: 0, rights: CapPerms::RW, ep: 0 };
         let before = azos_decision::total();
         assert_eq!(who.with_buffer(swap as u32, 64, 64, |_| {}), Err(azos_devif::outcome::UNSUPPORTED));
         assert_eq!(azos_decision::total(), before + 1, "the refusal is a record");

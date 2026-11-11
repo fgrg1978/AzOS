@@ -13029,7 +13029,7 @@ host_job host_canary_row "speculative: deadline abort canary" actuation-tests sp
 host_job host_canary_row "speculative: late hold lost canary" actuation-tests spec-commit-drops-late-canary a_denied_step_has_a_receipt_and_a_hold_during_a_commit_is_not_lost
 host_job host_canary_row "speculative: commit drives an unheld wheel canary" syscall-tests spec-end-any-wheel-canary a_commit_does_not_drive_a_wheel_its_caller_no_longer_holds
 host_job host_canary_row "speculative: replay of a gone holder canary" syscall-tests spec-replay-holder-canary a_drive_held_by_a_task_that_is_gone_is_not_replayed
-host_job host_canary_row "speculative: dry drive takes a quota use canary" syscall-tests spec-dry-charges-canary a_dry_drive_takes_no_quota_use_and_a_hold_takes_one
+host_job host_canary_row "speculative: dry drive takes a quota use canary" syscall-tests quota-idempotent-charged-canary a_dry_drive_takes_no_quota_use_and_a_hold_takes_one
 host_job host_canary_row "speculative: motor stop held canary" syscall-tests spec-hold-stop-canary a_stop_is_carried_out_at_once_and_never_held
 host_job host_canary_row "speculative: commit ignores the halt rule canary" syscall-tests spec-replay-halted-canary an_estop_between_hold_and_commit_refuses_the_commit_and_so_does_a_tightened_envelope
 # Freshness at actuation (Documentation/design/actuation-freshness.md, Kconfig
@@ -14352,6 +14352,18 @@ host_job host_canary_row "cap: file message transfer canary" cap-tests file-mess
 # SYS_CAP_REVOKE keeps the caller's capability when its slot would park.
 host_job host_canary_row "cap: revoke parks canary" cap-tests revoke-parks-loses-cap-canary \
     a_revoke_of_children_keeps_the_callers_capability_when_its_slot_would_park
+# A capability's QUOTA is charged for real: one compare-and-swap, a stop never
+# refused, a query not charged (cap-tests quota.rs; syscall-tests motor_guards.rs).
+host_job host_canary_row "cap: quota take not atomic canary" cap-tests quota-racy-canary \
+    a_use_that_loses_the_last_count_to_another_is_refused
+host_job host_canary_row "cap: quota refuses a stop canary" cap-tests quota-stop-refused-canary \
+    a_safe_effect_is_never_refused_by_a_spent_quota
+host_job host_canary_row "cap: quota charges a query canary" cap-tests quota-idempotent-charged-canary \
+    an_idempotent_op_is_not_charged
+host_job host_canary_row "cap: quota hosted query charged canary" syscall-tests quota-idempotent-charged-canary \
+    a_hosted_call_takes_one_use_and_a_query_takes_none
+host_job host_canary_row "cap: quota wheel stop refused canary" syscall-tests quota-stop-refused-canary \
+    a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop
 host_job host_canary_row "memobj: delete revokes canary" ipc-tests delete-revokes-canary \
     a_sharers_exit_leaves_the_share_and_its_mapping
 host_job host_canary_row "memobj: delete revokes canary (syscall)" syscall-tests delete-revokes-canary \

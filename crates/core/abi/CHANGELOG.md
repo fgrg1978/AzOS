@@ -35,6 +35,7 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   such an object by address, a kernel ring over one is refused, and its owner's MOVE
   and a clone answer `-EBUSY` while a page is out. `SHM_ATTR_SWAPPABLE` together
   with `SHM_ATTR_VOLATILE` on one object is refused (`-EINVAL`); it was accepted.
+- A `QUOTA` caveat is charged: a count of uses, or with bit 63 of its argument set a budget of effects per window (`left` 16 bits, `limit` 16, window length `2^shift` ms 6, window index 25); a refusal is the decision rule `cap-quota` (99). `Warrant::quota` and `DeriveSpec::quota` are gone: a quota is the caveat. No syscall number or capability kind is added.
 - Decision rules `mem-kill` (94), `swappable-ring` (95), `reclaim-skip` (96) and `pin-restore` (97) are
   added; a kill for want of memory is `mem-kill`.
 - The GPS sensor record is 14 bytes (latitude and longitude in degrees x 1e7, altitude in mm, fix quality, satellites; the two pad bytes are gone), and a sensor with

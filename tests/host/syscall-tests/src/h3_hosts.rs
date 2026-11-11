@@ -92,7 +92,7 @@ fn scene() -> Scene {
 }
 
 fn caller(s: &Scene, badge: u32, rights: CapPerms) -> Caller {
-    Caller { tid: s.tid, badge, rights }
+    Caller { tid: s.tid, badge, rights, ep: 0 }
 }
 
 fn bytes(b: &[u8]) -> Bytes {
@@ -872,7 +872,7 @@ fn a_task_exit_ends_the_attachments_it_made_and_only_those() {
     ipc_task_pool::shim_bind(other_tid, SLOT + 1);
     azos_ipc::cap_store::reset(other_tid);
     let cap = memobj_create_cap(other_tid, 1, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
-    let mut theirs = AdcServer(Caller { tid: other_tid, badge: 1, rights: CapPerms::READ });
+    let mut theirs = AdcServer(Caller { tid: other_tid, badge: 1, rights: CapPerms::READ, ep: 0 });
     assert_eq!(theirs.start_batch(Cap::from_raw(cap.raw().0), 0), Out::ok(()));
 
     crate::devices::release_all(s.tid);
@@ -920,7 +920,7 @@ fn a_detach_that_lands_during_a_bridge_pass_stands() {
     let seen = Rc::new(Cell::new(u32::MAX));
     let (tid, seen2) = (s.tid, seen.clone());
     on_pass(once(move || {
-        seen2.set(UartServer(Caller { tid, badge: UART_BADGE, rights: CapPerms::ALL }).detach().code);
+        seen2.set(UartServer(Caller { tid, badge: UART_BADGE, rights: CapPerms::ALL, ep: 0 }).detach().code);
     }));
     let next = pump(1);
     on_pass(None);
@@ -947,8 +947,8 @@ fn a_stop_that_lands_during_an_adc_pass_stands() {
     let seen = Rc::new(Cell::new((u32::MAX, u32::MAX)));
     let (tid, seen2) = (s.tid, seen.clone());
     on_pass(once(move || {
-        let stop = AdcServer(Caller { tid, badge: 0, rights: CapPerms::READ }).stop_batch().code;
-        let other = AdcServer(Caller { tid, badge: 1, rights: CapPerms::READ }).start_batch(Cap::from_raw(q1), 0).code;
+        let stop = AdcServer(Caller { tid, badge: 0, rights: CapPerms::READ, ep: 0 }).stop_batch().code;
+        let other = AdcServer(Caller { tid, badge: 1, rights: CapPerms::READ, ep: 0 }).start_batch(Cap::from_raw(q1), 0).code;
         seen2.set((stop, other));
     }));
     let next = pump(1);

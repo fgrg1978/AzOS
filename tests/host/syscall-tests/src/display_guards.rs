@@ -79,7 +79,7 @@ fn scene() -> Scene {
 }
 
 fn server(s: &Scene, rights: CapPerms) -> Server {
-    Server(Caller { tid: s.tid, badge: display::connector_badge(0), rights })
+    Server(Caller { tid: s.tid, badge: display::connector_badge(0), rights, ep: 0 })
 }
 
 /// All three classes: what a display server holds.
@@ -175,7 +175,7 @@ fn only_connector_zero_is_served() {
     let (port, _) = raw_port(&s);
     let one = Present::new(1, &[Rect::new(0, 0, 1, 1)]).unwrap();
     for badge in [0, 2, 3, 4, 5, u32::MAX] {
-        let mut d = Server(Caller { tid: s.tid, badge, rights: CapPerms::ALL });
+        let mut d = Server(Caller { tid: s.tid, badge, rights: CapPerms::ALL, ep: 0 });
         let codes = [
             d.connector().code,
             d.mode(0).code,
@@ -202,7 +202,7 @@ fn the_wire_form_round_trips_through_khost() {
     assert!(crate::khost::takes_caps(key::DISPLAY));
     assert!(!crate::khost::takes_caps(key::NET) && !crate::khost::takes_caps(key::BLOCK));
 
-    let who = Caller { tid: s.tid, badge: display::connector_badge(0), rights: CapPerms::RW };
+    let who = Caller { tid: s.tid, badge: display::connector_badge(0), rights: CapPerms::RW, ep: 0 };
     let mut req = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
     {
         let mut w = Writer::new(&mut req);

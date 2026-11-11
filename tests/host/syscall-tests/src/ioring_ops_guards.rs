@@ -1881,7 +1881,7 @@ fn motor_speed_hdr() -> u64 {
 /// The descriptor-form call on the same state: `khost::serve` for `tid`
 /// through `ep`, the oracle of an `OP_CALL`.
 fn served_reply(tid: u32, ep: u32, key: u16, words: &[u64]) -> [u64; azos_ipc::io_ring::CALL_WORDS] {
-    let who = crate::khost::admit(tid, ep, words[0]).expect("the capability resolves");
+    let who = crate::khost::admit(key, tid, ep, words[0]).expect("the capability resolves");
     let mut req = azos_abi::ipc_msg::MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: words.len() as u8, ..Default::default() };
     req.words[..words.len()].copy_from_slice(words);
     let mut rep = azos_abi::ipc_msg::MsgDesc::default();

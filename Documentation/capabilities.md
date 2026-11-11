@@ -229,8 +229,8 @@ more than its source:
   `MissingPerms`; the kernel does not mask the request, so a caller asking for
   authority it cannot give sees the error.
 - The deadline is the earlier of the source's and the one asked.
-- The quota is the source's or smaller, in the source's unit. More, or the
-  other unit, is `MissingPerms`.
+- A quota is a `QUOTA` caveat (below), so a copy can only add one: it is never
+  given more than its source, whose caveats it keeps.
 - The caveats are the source's, followed by the ones asked.
 - The chain depth may not exceed `WARRANT_DEPTH_MAX` (Kconfig, 1 to 15, default
   8, or 4 on the embedded profile). A derive past it is `NoSpace`.
@@ -261,7 +261,7 @@ descendants by scanning, and it skips a table with no derived slot. A delete of
 a slot with copies keeps a re-parent row (bounded; a delete that finds the rows
 full revokes its copies) until the sweep has hung them under their new parent.
 
-Source: `crates/core/ipc/src/cap.rs` (`Warrant`, `Quota`, `DeriveSpec`,
+Source: `crates/core/ipc/src/cap.rs` (`Warrant`, `DeriveSpec`,
 `derive_warrant`, `narrow_warrant`, `WARRANT_DEPTH_MAX`, `CapTable::sweep_dead`),
 `crates/core/ipc/src/cap_store.rs` (`sweep`, `revoke_derived`, `move_caps`,
 `mint_badged`), `crates/core/decision/src/prov.rs` (`warrant_ref`),
@@ -326,7 +326,7 @@ caveat to a copy of it. Every caveat must hold for a use.
 | Caveat       | Value | `arg`                                                              | Evaluated by the resolve |
 |--------------|-------|--------------------------------------------------------------------|--------------------------|
 | `EXPIRY`     | 1     | monotonic deadline in ns; a use at or after it is `Revoked`        | yes                      |
-| `QUOTA`      | 2     | uses left; each use takes one, and at 0 the capability is `Revoked` | yes                      |
+| `QUOTA`      | 2     | what is left: uses (bit 63 clear) or the effects of the current window (bit 63 set: `left` 16, `limit` 16, window length `2^shift` ms, window index); each use takes one and at 0 the use is `Revoked` with a `cap-quota` record | yes, at the gate (see below) |
 | `NODE`       | 3     | the node the capability is valid on                                | reserved: carried and derived, but a use is refused (`MissingPerms`) |
 | `OP_MASK`    | 4     | mask of op classes (`op_class`, bit n is class n) the capability may be invoked with; on a kernel-hosted endpoint, of the interface's IDL ops (bit n is op n) | yes, by `get_op`; `get` refuses it and leaves a receipt; a call to a kernel-hosted endpoint is held to it by `khost::admit` |
 | `RECEIPT`    | 5     | a receipt the device must have left; see [effects.md](effects.md#receipt-conditioned-warrants) | yes |
@@ -344,6 +344,22 @@ Rules for the interaction of caveats:
 - A `QUOTA` is charged last: only a use that every other check passed takes a
   count. Presence tests (a scan for a held capability) charge nothing and name
   no op. A copy starts with what its source has left and counts on its own.
+  The take is one compare-and-swap of the caveat's word, so concurrent users
+  never spend more than is left, and a window quota refills in the same swap
+  when the window's index changes. Exhaustion refuses the use (`Revoked`) and
+  writes a `cap-quota` record (`Refuse`, at powers of two of the table's
+  count) whose first number names the caveat kind, its place in the list and
+  the cause. Where it is charged depends on who knows the op: a typed handler's
+  resolve charges it; a call to an endpoint is resolved first without
+  (`CapTable::get_call`) and charged by the destination: a task-served
+  endpoint's call at once (`charge_call`), a kernel-hosted interface's in
+  `khost::admit` (`charge_hosted`), where an op the IDL declares `#[idempotent]`
+  is never charged or refused. An interface whose ops are effects behind the
+  effect gate (`Motor`) charges one count per reversible effect instead
+  (`charge_effect`, from `motor_host`): a stop, an effect toward the device's
+  safe state, takes none and is never refused by a spent quota; it goes
+  through and the overrun is a `cap-quota` record with verdict `Admit`. A
+  count is of uses that passed the quota, not of effects that landed.
 - An `OP_MASK` caveat is discharged only by a resolve that names the op
   (`CapTable::get_op`). Every resolve in the syscall layer does: a typed
   handler names the op it is (`NODE_READ`, `PORT_BIND`, ...), a numbered

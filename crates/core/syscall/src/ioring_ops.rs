@@ -221,7 +221,7 @@ fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, rep: &mu
     };
     let Some(dest) = dest else { return Err(errno(Errno::ECAPPERMS)) };
     let Some(key) = azos_ipc::endpoint::host_key(dest.owner) else { return Err(errno(Errno::ENOSYS)) };
-    let Some(who) = crate::khost::admit(owner_tid, ep, req[0]) else { return Err(errno(Errno::ECAPPERMS)) };
+    let Some(who) = crate::khost::admit(key, owner_tid, ep, req[0]) else { return Err(errno(Errno::ECAPPERMS)) };
     if !crate::khost::ring_served(key, who.badge) {
         return Err(errno(Errno::ENOSYS));
     }

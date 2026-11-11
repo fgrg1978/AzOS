@@ -39,6 +39,9 @@ pub struct Caller {
     pub badge: u32,
     /// The rights of that capability.
     pub rights: CapPerms,
+    /// The raw handle of that capability in the caller's table (0: none, a
+    /// caller the kernel builds itself). What an effect's quota is charged to.
+    pub ep: u32,
 }
 
 impl Caller {
@@ -254,7 +257,7 @@ pub fn caller(tid: u32, ep_raw: u32) -> Option<Caller> {
     azos_ipc::cap_store::read_table(tid, |t| {
         let (_, rights, _) = t.peek_raw(h)?;
         let badge = t.ext_of(h).map_or(0, |e| e.badge);
-        Some(Caller { tid, badge, rights })
+        Some(Caller { tid, badge, rights, ep: ep_raw })
     })?
 }
 
@@ -270,41 +273,40 @@ pub fn caller(tid: u32, ep_raw: u32) -> Option<Caller> {
 /// file protocol's `NODE_*`, all above 63) cannot be attenuated by one, and a
 /// masked capability to it is refused whole. A mask by the op's class is the
 /// follow-up when such an interface is hosted.
-pub fn admit(tid: u32, ep_raw: u32, header: u64) -> Option<Caller> {
+pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Option<Caller> {
     let h = CapHandle(ep_raw);
     let op = azos_idl::header_op(header);
-    // One read of the table for the mask and the caller.
+    // One read of the table for the mask, the charge and the caller.
     let who = azos_ipc::cap_store::read_table(tid, |t| {
         let ops = t.hosted_op_mask(h);
         if ops != u64::MAX && (op == 0 || op >= 64 || ops >> op & 1 == 0) {
-            return Some(None);
+            return Some(Err(azos_ipc::cap::CapError::MissingPerms));
         }
         let (_, rights, _) = t.peek_raw(h)?;
-        let badge = t.ext_of(h).map_or(0, |e| e.badge);
-        // A dry run asks and changes nothing: the use the resolve counted is given back.
-        if takes_no_quota(header) {
-            t.refund_quota(h);
+        // The quota is spent here, where the op is known: an op the IDL
+        // declares idempotent takes nothing, and an interface whose effects
+        // are charged one by one (`motor_host::through_gate`) takes nothing
+        // for the call. Everything else takes one use.
+        let idempotent = row(key).is_some_and(|r| (r.idempotent)(op));
+        if let Err(e) = t.charge_hosted(h, idempotent, EFFECT_KEYS.contains(&key)) {
+            return Some(Err(e));
         }
-        Some(Some(Caller { tid, badge, rights }))
+        let badge = t.ext_of(h).map_or(0, |e| e.badge);
+        Some(Ok(Caller { tid, badge, rights, ep: ep_raw }))
     })??;
-    if who.is_none() {
-        crate::handlers::note_typed_denial_for(
-            tid,
-            azos_abi::cap::ty::ENDPOINT,
-            azos_ipc::cap::CapError::MissingPerms,
-        );
+    match who {
+        Ok(c) => Some(c),
+        Err(e) => {
+            crate::handlers::note_typed_denial_for(tid, azos_abi::cap::ty::ENDPOINT, e);
+            None
+        }
     }
-    who
 }
 
-/// Is the op in `header` one that takes no `QUOTA` use of its capability:
-/// `Motor::dry_drive`, which only asks (the effect gate's own state is
-/// untouched, so there is nothing for the use to pay for)?
-fn takes_no_quota(header: u64) -> bool {
-    !cfg!(feature = "spec-dry-charges-canary")
-        && azos_idl::header_id(header) == azos_devif::motor::MOTOR_ID
-        && azos_idl::header_op(header) == azos_devif::motor::MotorIdl::OP_DRY_DRIVE
-}
+/// The hosted interfaces whose effects pass the effect gate, and so charge a
+/// capability's `QUOTA` one effect at a time (`motor_host::through_gate`), a
+/// stop never.
+const EFFECT_KEYS: &[u16] = &[azos_devif::key::MOTOR];
 
 /// One hosted interface: its host key, whether its requests may carry
 /// capability entries (derived from the IDL: some op takes a `Cap` or a
@@ -315,6 +317,8 @@ struct Hosted {
     takes_caps: bool,
     ring: fn(badge: u32) -> bool,
     dispatch: fn(&Caller, &MsgDesc, &mut MsgDesc),
+    /// Is op `op` declared `#[idempotent]` in the interface's IDL?
+    idempotent: fn(op: u16) -> bool,
 }
 
 /// No op of the interface may run in a pass.
@@ -331,6 +335,7 @@ macro_rules! hosted {
             key: $key,
             takes_caps: <$idl>::TAKES_CAPS,
             ring: not_on_the_ring,
+            idempotent: |op| <$idl>::OPS.iter().any(|o| o.op == op && o.idempotent()),
             dispatch: |who, req, rep| {
                 let _ = <$idl>::dispatch(&mut $server(*who), req, rep);
             },

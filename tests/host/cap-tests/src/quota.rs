@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+// The QUOTA caveat charged for real (`cap.rs`: `quota`, `CapTable::gate`,
+// `charge_use`, `charge_effect`): a count of uses or a budget of effects per
+// window, taken at the gate with one compare-and-swap, a refusal that names
+// the caveat in a `Rule::CapQuota` record, a stop that is never refused.
+//
+// A child module of `cap_store_tests` (`mod quota { include!("quota.rs"); }`):
+// the module lock and the test clock are the ones the warrant tests use.
+
+use super::*;
+use crate::cap::targets::Port;
+use crate::cap::{caveat, quota, Caveat, Caveats, QUOTA_OVERRUN, QUOTA_SPENT};
+use azos_decision::{Record, Rule, Verdict};
+
+fn cav(list: &[(u8, u64)]) -> Caveats {
+    list.iter().fold(Caveats::NONE, |c, &(k, a)| c.with(Caveat::new(k, a)).expect("a known kind"))
+}
+
+fn table_with(list: &[(u8, u64)]) -> (Box<crate::cap::CapTable>, CapHandle) {
+    crate::cap::set_clock(clock);
+    let t = Box::new(crate::cap::CapTable::empty());
+    let w = Warrant { caveats: cav(list), ..Warrant::ROOT };
+    let h = t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 7, CapExt::NONE, w).expect("a free slot and block");
+    (t, h)
+}
+
+fn use_plain(t: &crate::cap::CapTable, h: CapHandle) -> Result<u32, CapError> {
+    t.get(Cap::<Port>::from_raw(h), CapPerms::READ)
+}
+
+fn records(since: u64) -> Vec<Record> {
+    let mut v = Vec::new();
+    azos_decision::for_each(|x| {
+        if x.seq > since && x.rule == Rule::CapQuota as u8 {
+            v.push(*x);
+        }
+    });
+    v
+}
+
+fn last_seq() -> u64 {
+    let mut s = 0;
+    azos_decision::for_each(|x| s = s.max(x.seq));
+    s
+}
+
+/// The record's first number: caveat kind, index and cause.
+fn what(r: &Record) -> (u64, u64, u64) {
+    (r.n[0] & 0xff, r.n[0] >> 8 & 0xff, r.n[0] >> 16 & 0xff)
+}
+
+fn ms(n: u64) -> u64 {
+    n * 1_000_000
+}
+
+/// The arithmetic of the two units: a count goes down to 0 and stays; a
+/// window refills to its limit when its index changes and not before, and
+/// the index of a later window refills it whatever `left` said.
+/// **Canary.** Make `fresh` return `arg` unchanged: the refill assertion is red.
+#[test]
+fn a_window_refills_when_its_index_changes_and_a_count_never_does() {
+    assert_eq!(quota::take(quota::count(1), 0), Some(0));
+    assert_eq!(quota::take(0, 0), None);
+    assert_eq!(quota::left(quota::count(5), 1 << 40), 5, "a count has no clock");
+    let w = quota::window(3, 2); // 3 effects per 4 ms
+    assert_eq!(quota::limit(w), 3);
+    let mut a = w;
+    for left in (0..3).rev() {
+        a = quota::take(a, 1).unwrap();
+        assert_eq!(quota::left(a, 1), left);
+    }
+    assert_eq!(quota::take(a, 3), None, "ms 3 is still the window of ms 1");
+    assert_eq!(quota::left(a, 4), 3, "ms 4 starts the next window");
+    let b = quota::take(a, 4).unwrap();
+    assert_eq!(quota::left(b, 4), 2);
+    assert_eq!(quota::left(b, 7), 2);
+    assert_eq!(quota::left(b, 8), 3);
+}
+
+/// Every use that passes takes one count; the use past the quota is refused
+/// `Revoked` and leaves a record naming the caveat (kind, index, cause, what
+/// it had left). A quota beside another caveat is the second caveat: the
+/// index says which.
+/// **Canary.** Arm the silent canary (`skipping_the_record_is_caught`) or make
+/// `gate` stop charging: the refusal assertion is red.
+#[test]
+fn a_use_takes_one_count_and_the_spent_quota_refuses_with_a_record() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::EXPIRY, u64::MAX), (caveat::QUOTA, 2)]);
+    let since = last_seq();
+    assert_eq!(use_plain(&t, h), Ok(7));
+    assert_eq!(use_plain(&t, h), Ok(7));
+    assert!(records(since).is_empty(), "a use that passes leaves no record");
+    assert_eq!(use_plain(&t, h), Err(CapError::Revoked));
+    let r = records(since);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(what(&r[0]), (caveat::QUOTA as u64, 1, QUOTA_SPENT), "the second caveat of the list");
+    assert_eq!(r[0].verdict, Verdict::Refuse as u8);
+    assert_eq!((r[0].n[1], r[0].n[2]), (0, 0), "nothing left, a count has no window");
+}
+
+/// A budget of effects per window, charged at the gate: the budget is the
+/// window's, a refusal names the window's limit, and the next window is full.
+#[test]
+fn a_window_quota_counts_per_window_at_the_gate() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::window(2, 4))]); // 2 per 16 ms
+    let since = last_seq();
+    NOW.store(ms(1), Ordering::SeqCst);
+    assert_eq!(use_plain(&t, h), Ok(7));
+    assert_eq!(use_plain(&t, h), Ok(7));
+    assert_eq!(use_plain(&t, h), Err(CapError::Revoked), "the third in the window");
+    let r = records(since);
+    assert_eq!((r.len(), r[0].n[2]), (1, 2), "the record names the window's budget: {r:?}");
+    NOW.store(ms(15), Ordering::SeqCst);
+    assert_eq!(use_plain(&t, h), Err(CapError::Revoked), "still the first window");
+    NOW.store(ms(16), Ordering::SeqCst);
+    assert_eq!(use_plain(&t, h), Ok(7), "the next window is full");
+    assert_eq!(use_plain(&t, h), Ok(7));
+    assert_eq!(use_plain(&t, h), Err(CapError::Revoked));
+}
+
+/// A stop is never refused by a quota: a `Safe` effect takes nothing, goes
+/// through a spent quota, and the overrun is recorded (verdict `Admit`); a
+/// reversible effect is refused with its own record.
+/// **Canary** (`quota-stop-refused-canary`): a stop is charged like any
+/// effect: the stop assertion is red.
+#[test]
+fn a_safe_effect_is_never_refused_by_a_spent_quota() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::window(1, 10))]);
+    let since = last_seq();
+    NOW.store(ms(1), Ordering::SeqCst);
+    assert_eq!(t.charge_effect(h, false), Ok(()), "the one reversible effect of the window");
+    assert_eq!(t.charge_effect(h, false), Err(CapError::Revoked));
+    assert_eq!(t.charge_effect(h, true), Ok(()), "the stop goes through the spent quota");
+    let r = records(since);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!((what(&r[0]).2, r[0].verdict), (QUOTA_SPENT, Verdict::Refuse as u8));
+    // The overrun is the second event: the table records at powers of two, so
+    // the third is the next one written; make it the second by a fresh table.
+    let (u, uh) = table_with(&[(caveat::QUOTA, quota::count(1))]);
+    let since = last_seq();
+    assert_eq!(u.charge_effect(uh, false), Ok(()));
+    assert_eq!(u.charge_effect(uh, true), Ok(()), "a stop through a spent count");
+    let r = records(since);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!((what(&r[0]), r[0].verdict), ((caveat::QUOTA as u64, 0, QUOTA_OVERRUN), Verdict::Admit as u8));
+    // Nothing was taken by the stops: the quota is as the reversible effects left it.
+    assert_eq!(u.charge_effect(uh, false), Err(CapError::Revoked));
+}
+
+/// An op declared `#[idempotent]` is not charged and not refused, and an
+/// interface whose effects are charged one by one takes nothing for the call.
+/// **Canary.** Let `charge_hosted` ignore `idempotent`: the first assertion is red.
+#[test]
+fn an_idempotent_op_is_not_charged() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1))]);
+    for _ in 0..10 {
+        assert_eq!(t.charge_hosted(h, true, false), Ok(()), "a query takes nothing");
+    }
+    assert_eq!(t.charge_hosted(h, false, true), Ok(()), "per-effect interface: the call is free");
+    assert_eq!(t.charge_hosted(h, false, false), Ok(()), "the one use is still there");
+    assert_eq!(t.charge_hosted(h, false, false), Err(CapError::Revoked));
+    assert_eq!(t.charge_hosted(h, true, false), Ok(()), "a query is not refused by a spent quota either");
+}
+
+/// The first resolve of a call (`get_call`) neither charges nor refuses a
+/// quota, and says one may be pending: whoever finds the destination charges.
+#[test]
+fn the_first_resolve_of_a_call_leaves_the_quota_to_the_destination() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1))]);
+    let c = Cap::<Port>::from_raw(h);
+    for _ in 0..3 {
+        assert_eq!(t.get_call(c, CapPerms::READ), Ok((7, true)));
+    }
+    assert_eq!(t.charge_call(h), Ok(()));
+    assert_eq!(t.charge_call(h), Err(CapError::Revoked));
+    let (p, ph) = table_with(&[]);
+    assert_eq!(p.get_call(Cap::<Port>::from_raw(ph), CapPerms::READ), Ok((7, false)), "no caveat, nothing pending");
+}
+
+/// Concurrent users never spend more than the quota: eight threads hammer
+/// one slot with a quota of 1000; exactly 1000 uses pass.
+#[test]
+fn concurrent_users_never_overspend() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1000))]);
+    let ok = std::sync::atomic::AtomicU32::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..500 {
+                    if use_plain(&t, h).is_ok() {
+                        ok.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(ok.load(Ordering::SeqCst), 1000);
+}
+
+/// The same, made deterministic: a second user takes the last count between
+/// the first's look and its take. The take is one compare-and-swap, so the
+/// first is refused.
+/// **Canary** (`quota-racy-canary`): the take is a load and a store, and both pass.
+#[test]
+fn a_use_that_loses_the_last_count_to_another_is_refused() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1))]);
+    let t: &'static crate::cap::CapTable = Box::leak(t);
+    crate::cap::between_loads::set(move || {
+        assert_eq!(t.charge_use(h), Ok(()), "the other user takes the last count");
+    });
+    let first = t.charge_use(h);
+    assert!(crate::cap::between_loads::ran());
+    assert_eq!(first, Err(CapError::Revoked), "the other user's take came first");
+}
+
+/// With the record skipped, a refusal leaves none: a test that passes with it
+/// armed checks nothing.
+#[test]
+fn skipping_the_record_is_caught() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1))]);
+    let since = last_seq();
+    crate::cap::canary_quota_silent(true);
+    assert_eq!(use_plain(&t, h), Ok(7));
+    assert_eq!(use_plain(&t, h), Err(CapError::Revoked));
+    crate::cap::canary_quota_silent(false);
+    assert!(records(since).is_empty(), "the refusal was still refused, and said nothing");
+}

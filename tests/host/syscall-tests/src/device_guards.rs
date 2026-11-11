@@ -194,7 +194,7 @@ fn scene(rc: i32) -> Scene {
 }
 
 fn caller(s: &Scene, badge: u32, rights: CapPerms) -> Caller {
-    Caller { tid: s.tid, badge, rights }
+    Caller { tid: s.tid, badge, rights, ep: 0 }
 }
 
 /// Endpoint's recorder code: the refusal of a kernel-hosted op is recorded

@@ -323,6 +323,7 @@ fn wire_speculative_effects() {
                 deadline_ns: t.deadline_ns, placement_ns: t.placement_ns, commit_ns: t.commit_ns,
                 safe_op: t.safe_op, compensate_op: t.compensate_op,
             },
+            ep: 0,
         }
     }
     fn end(tid: u32, commit: bool, allowed: &dyn Fn(u32) -> bool) -> Ended {

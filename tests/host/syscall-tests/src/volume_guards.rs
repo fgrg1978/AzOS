@@ -16,7 +16,7 @@ use crate::khost::Caller;
 const TID: u32 = 0x7e45_0020;
 
 fn server(badge: u32, rights: CapPerms) -> crate::volume_host::Server {
-    crate::volume_host::Server(Caller { tid: TID, badge, rights })
+    crate::volume_host::Server(Caller { tid: TID, badge, rights, ep: 0 })
 }
 
 /// What the hook was asked last.

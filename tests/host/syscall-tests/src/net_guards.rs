@@ -28,7 +28,7 @@ fn setup() -> u32 {
 }
 
 fn server(tid: u32, rights: CapPerms) -> crate::net_host::Server {
-    crate::net_host::Server(Caller { tid, badge: 0, rights })
+    crate::net_host::Server(Caller { tid, badge: 0, rights, ep: 0 })
 }
 
 /// Both ops need `READ`; the refusal comes before the name is looked at.
@@ -90,7 +90,7 @@ fn the_wire_form_round_trips() {
     let _g = serial();
     let tid = setup();
     azos_net::ntp::set_ntp_server([10, 0, 0, 124]);
-    let who = Caller { tid, badge: 0, rights: CapPerms::READ };
+    let who = Caller { tid, badge: 0, rights: CapPerms::READ, ep: 0 };
 
     // A refused family answers BAD_ARGUMENT through the whole request path:
     // eight words is the most a request holds, and `Query` fills them.

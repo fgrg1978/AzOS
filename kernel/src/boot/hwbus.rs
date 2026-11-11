@@ -1103,7 +1103,7 @@ azos_ktest::ktest_late! {
         const PIN: u32 = 9;
         let server = |target: &str| {
             azos_devif::parse_target(target).map(|(_, badge)| {
-                GpioServer(azos_syscall::khost::Caller { tid: 0, badge, rights: azos_abi::cap::CapPerms::RW })
+                GpioServer(azos_syscall::khost::Caller { tid: 0, badge, rights: azos_abi::cap::CapPerms::RW, ep: 0 })
             })
         };
         let (Some(mut x), Some(board)) = (server("gpio.1.9"), server("gpio.9")) else {

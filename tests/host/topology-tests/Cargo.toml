@@ -67,6 +67,9 @@ forward-full-per-slot-canary = []
 cap-refusal-consumes-always-canary = []
 memobj-sweep-no-retain-canary = []
 delete-revokes-canary = []
+quota-stop-refused-canary = []
+quota-racy-canary = []
+quota-idempotent-charged-canary = []
 move-lifts-depth-canary = []
 # `dev-key`: a test build embeds `tools/keys/test_pub.bin` (see
 # `crates/core/topology/build.rs`). A default feature, not a dependency

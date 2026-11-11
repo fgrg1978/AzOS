@@ -162,6 +162,9 @@ memobj-inherit-unmarked-canary = ["azos_mm/memobj-inherit-unmarked-canary"]
 memobj-resolve-one-answer-canary = ["azos_mm/memobj-resolve-one-answer-canary"]
 # Delete is not revoke (20-10): a delete revokes the copies of the slot again.
 delete-revokes-canary = []
+quota-stop-refused-canary = []
+quota-racy-canary = []
+quota-idempotent-charged-canary = []
 # A move of a slot with copies lifts them a level (as a delete does) again.
 move-lifts-depth-canary = []
 

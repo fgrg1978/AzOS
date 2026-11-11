@@ -88,7 +88,7 @@ fn setup(fill: Option<fn(&mut [u8]) -> bool>) -> u32 {
 
 /// The server for a caller holding `rights` on the endpoint (badge 0).
 fn server(tid: u32, rights: CapPerms) -> crate::entropy::Server {
-    crate::entropy::Server(Caller { tid, badge: 0, rights })
+    crate::entropy::Server(Caller { tid, badge: 0, rights, ep: 0 })
 }
 
 /// The bytes a draw's words are.
@@ -230,7 +230,7 @@ fn no_hook_fails_closed() {
 fn served_through_the_host_key_over_the_wire() {
     let _g = serial();
     let tid = setup(Some(seeded_fill));
-    let who = Caller { tid, badge: 0, rights: CapPerms::READ };
+    let who = Caller { tid, badge: 0, rights: CapPerms::READ, ep: 0 };
     let mut req = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
     {
         let mut w = Writer::new(&mut req);

@@ -563,8 +563,7 @@ const _: () = assert!(
 // Every capability slot records where it came from: its PARENT, the slot of
 // any domain it was derived from (a dup transfer, a badged mint), by domain
 // key, slot and generation; its DEPTH below the root it descends from; an
-// optional EXPIRY (a monotonic deadline) and QUOTA (a count or a number of
-// bytes, a field for later charging). A slot minted from nothing (a boot
+// optional EXPIRY (a monotonic deadline). A slot minted from nothing (a boot
 // grant, a kernel object's capability, a fork copy) is a root: parent 0.
 //
 // The parent is a reference, not a pointer, and it is checked, not trusted:
@@ -578,8 +577,8 @@ const _: () = assert!(
 // under its own parent (below, "Delete is not revoke").
 //
 // Rights only narrow down a chain ([`derive_warrant`]); so does an expiry
-// (the earlier of the parent's and the one asked) and a quota (never more
-// than the parent's, in the parent's unit).
+// (the earlier of the parent's and the one asked); a quota is a CAVEAT
+// ([`caveat::QUOTA`]) and only ever adds one, so a copy is never given more.
 //
 // A use does not wait for the sweep: while a revocation is in flight
 // (`revocation_in_flight`) a resolve walks the chain of the slot it trusts and
@@ -589,8 +588,8 @@ const _: () = assert!(
 // itself is full):
 //   parent  domain key 32 | slot 16 | generation 16   (0: a root)
 //   expiry  nanoseconds on the monotonic clock (0: never)
-//   meta    quota amount 0..48 | caveat block 48..56 | depth 56..60 |
-//           quota in bytes 60 | "may have children" 61 | weak 62
+//   meta    caveat block 48..56 | depth 56..60 |
+//           "may have children" 61 | weak 62 | stamped 63
 //
 // CAVEATS (macaroon-style attenuation, `Caveats`): up to [`CAVEATS_MAX`]
 // conditions `{kind, arg}` ride the warrant. A derive or a move COPIES the
@@ -621,22 +620,6 @@ const _: () = assert!(
 pub const WARRANT_DEPTH_MAX: usize = azos_limits::WARRANT_DEPTH_MAX as usize;
 const _: () = assert!(WARRANT_DEPTH_MAX >= 1 && WARRANT_DEPTH_MAX <= 15, "the depth is 4 bits of the meta word");
 
-/// A budget a warrant carries for later charging: `amount` of something
-/// counted or measured in bytes. 0 is none.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Quota {
-    pub bytes: bool,
-    pub amount: u64,
-}
-
-impl Quota {
-    /// No quota.
-    pub const NONE: Self = Quota { bytes: false, amount: 0 };
-    /// The largest amount a warrant stores (48 bits; the meta word's bits
-    /// 48..56 name the slot's caveat block).
-    pub const MAX: u64 = (1 << 48) - 1;
-}
-
 /// Caveat kinds. 0 is no caveat; a kind not listed here is refused wherever
 /// a warrant is built or stored. `EXPIRY`, `QUOTA` and `OP_MASK` are evaluated
 /// by the resolve, and so is `RECEIPT` (against the recorder's receipt index,
@@ -648,9 +631,14 @@ impl Quota {
 pub mod caveat {
     /// `arg`: a monotonic deadline in nanoseconds; a use at or after it is `Revoked`.
     pub const EXPIRY: u8 = 1;
-    /// `arg`: uses left. Every use that passes the other caveats takes one;
-    /// at 0 the capability is `Revoked`. A copy starts with what its source
-    /// has left and counts on its own.
+    /// `arg`: what is left, in the unit [`super::quota`] describes: uses (a
+    /// count) or, with the window bit, the effects an actuator may still
+    /// cause in the current window. Every use that passes the other caveats
+    /// takes one, atomically, at the gate; at 0 the use is refused (`Revoked`)
+    /// with a `Rule::CapQuota` record that names the caveat. A stop (a `Safe`
+    /// effect) and an op the IDL declares `#[idempotent]` take none and are
+    /// never refused by it. A copy starts with what its source has left and
+    /// counts on its own.
     pub const QUOTA: u8 = 2;
     /// `arg`: the node the capability is valid on. Reserved.
     pub const NODE: u8 = 3;
@@ -839,7 +827,6 @@ pub struct Warrant {
     pub depth: u8,
     /// Monotonic deadline in nanoseconds; 0 never.
     pub expiry_ns: u64,
-    pub quota: Quota,
     /// `Warrant::WEAK` and room for more; inherited by every derive.
     pub flags: u8,
     /// Conditions on a use; copied by every derive, which may only add.
@@ -847,9 +834,9 @@ pub struct Warrant {
 }
 
 impl Warrant {
-    /// A root: no parent, no deadline, no quota, strong.
+    /// A root: no parent, no deadline, no caveat, strong.
     pub const ROOT: Self =
-        Warrant { parent: 0, depth: 0, expiry_ns: 0, quota: Quota::NONE, flags: 0, caveats: Caveats::NONE };
+        Warrant { parent: 0, depth: 0, expiry_ns: 0, flags: 0, caveats: Caveats::NONE };
     /// The slot and everything derived from it resolves read-only.
     pub const WEAK: u8 = 1;
     /// The slot's badge was stamped by the kernel when the topology was
@@ -873,7 +860,6 @@ impl Warrant {
 const META_DEPTH_SHIFT: u32 = 56;
 /// The meta word's caveat block: 0 none, else the block's index + 1.
 const META_BLOCK_SHIFT: u32 = 48;
-const META_BYTES: u64 = 1 << 60;
 const META_KIDS: u64 = 1 << 61;
 const META_WEAK: u64 = 1 << 62;
 const META_STAMPED: u64 = 1 << 63;
@@ -919,10 +905,8 @@ impl WarrantCell {
         use core::sync::atomic::Ordering::Relaxed;
         self.parent.store(w.parent, Relaxed);
         self.expiry.store(w.expiry_ns, Relaxed);
-        let meta = (w.quota.amount & Quota::MAX)
-            | (block as u64) << META_BLOCK_SHIFT
+        let meta = (block as u64) << META_BLOCK_SHIFT
             | (w.depth as u64) << META_DEPTH_SHIFT
-            | if w.quota.bytes { META_BYTES } else { 0 }
             | if w.is_weak() { META_WEAK } else { 0 }
             | if w.flags & Warrant::STAMPED != 0 { META_STAMPED } else { 0 };
         self.meta.store(meta, Relaxed);
@@ -943,7 +927,6 @@ impl WarrantCell {
             parent: self.parent.load(Relaxed),
             depth: ((m >> META_DEPTH_SHIFT) & 0xf) as u8,
             expiry_ns: self.expiry.load(Relaxed),
-            quota: Quota { bytes: m & META_BYTES != 0, amount: m & Quota::MAX },
             flags: if m & META_WEAK != 0 { Warrant::WEAK } else { 0 }
                 | if m & META_STAMPED != 0 { Warrant::STAMPED } else { 0 },
             caveats: Caveats::NONE,
@@ -1024,8 +1007,8 @@ impl CaveatBlock {
     }
 }
 
-/// What a derive asks for. Rights can only be kept or lowered; a deadline and a
-/// quota can only be kept or tightened; the weak bit is not asked for and not
+/// What a derive asks for. Rights can only be kept or lowered; a deadline can
+/// only be kept or tightened, and a quota is a caveat, which only adds; the weak bit is not asked for and not
 /// cleared: the copy has the source's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DeriveSpec {
@@ -1033,15 +1016,13 @@ pub struct DeriveSpec {
     pub rights: Option<CapPerms>,
     /// A deadline for the copy; 0 inherits the source's (if any).
     pub expiry_ns: u64,
-    /// A quota for the copy; `Quota::NONE` inherits the source's (if any).
-    pub quota: Quota,
     /// Caveats added after the source's, which the copy keeps whole.
     pub caveats: Caveats,
 }
 
 impl DeriveSpec {
-    /// Keep rights, deadline and quota as the source has them, add no caveat.
-    pub const SAME: Self = DeriveSpec { rights: None, expiry_ns: 0, quota: Quota::NONE, caveats: Caveats::NONE };
+    /// Keep rights and deadline as the source has them, add no caveat.
+    pub const SAME: Self = DeriveSpec { rights: None, expiry_ns: 0, caveats: Caveats::NONE };
 }
 
 // REQ-016
@@ -1052,8 +1033,7 @@ impl DeriveSpec {
 /// request for a bit the source lacks is `MissingPerms`, not masked: a caller
 /// asking for authority it cannot give is a bug, and masking it would hide the
 /// bug behind a working call); its deadline is the earlier of the source's and
-/// the one asked; its quota is the source's or smaller, in the source's unit
-/// (`MissingPerms` for more, or for the other unit); its caveats are the
+/// the one asked; its caveats are the
 /// source's followed by the ones asked (`MissingPerms` for a kind unknown to
 /// the kernel, `NoSpace` past [`CAVEATS_MAX`]). A chain already
 /// [`WARRANT_DEPTH_MAX`] deep takes no more links (`NoSpace`). A source that
@@ -1077,8 +1057,8 @@ pub fn derive_warrant(
     Ok((perms, Warrant { parent: src_ref, depth: src.depth + 1, ..narrowed }))
 }
 
-/// [`derive_warrant`]'s attenuation without the new link: the rights, deadline,
-/// quota and caveats of a capability that keeps `src`'s place in the tree (a
+/// [`derive_warrant`]'s attenuation without the new link: the rights, deadline
+/// and caveats of a capability that keeps `src`'s place in the tree (a
 /// MOVE that lowers what it carries). The warrant it returns has `src`'s
 /// parent and depth.
 pub fn narrow_warrant(src_perms: CapPerms, src: &Warrant, spec: &DeriveSpec) -> Result<(CapPerms, Warrant), CapError> {
@@ -1103,19 +1083,7 @@ pub fn narrow_warrant(src_perms: CapPerms, src: &Warrant, spec: &DeriveSpec) -> 
         (0, e) | (e, 0) => e,
         (a, b) => a.min(b),
     };
-    if spec.quota.amount > Quota::MAX {
-        return Err(CapError::MissingPerms);
-    }
-    let quota = if src.quota.amount == 0 {
-        spec.quota
-    } else if spec.quota.amount == 0 {
-        src.quota
-    } else if spec.quota.bytes != src.quota.bytes || spec.quota.amount > src.quota.amount {
-        return Err(CapError::MissingPerms);
-    } else {
-        spec.quota
-    };
-    Ok((perms, Warrant { parent: src.parent, depth: src.depth, expiry_ns, quota, flags: src.flags, caveats }))
+    Ok((perms, Warrant { parent: src.parent, depth: src.depth, expiry_ns, flags: src.flags, caveats }))
 }
 
 azos_common::ro_hook! {
@@ -1129,6 +1097,12 @@ azos_common::ro_hook! {
 /// Register the clock ([`CLOCK`]). Boot, once (host suites per test).
 pub fn set_clock(f: fn() -> u64) {
     CLOCK.set(f);
+}
+
+/// The clock in milliseconds, what a window quota is read against.
+#[inline]
+fn now_ms() -> u64 {
+    now_ns() / 1_000_000
 }
 
 #[inline]
@@ -1184,6 +1158,81 @@ fn receipt_held(arg: u64) -> Result<(), (u8, u64, u64)> {
     Ok(())
 }
 
+/// The argument of a [`caveat::QUOTA`] caveat.
+///
+/// * **Count** (bit 63 clear): the uses left, up to 2^63 - 1.
+/// * **Window** (bit 63 set): `left` 0..16, `limit` 16..32, `shift` 32..38,
+///   `window` 38..63. The budget is `limit` effects per window of `2^shift`
+///   milliseconds; `window` is the index of the window `left` belongs to
+///   (`now_ms >> shift`, 25 bits). A take in a later window refills `left` to
+///   `limit` first. One word, so a take is one compare-and-swap and concurrent
+///   users never spend more than the budget; the index wraps after 2^25
+///   windows, and a wrapped match only fails closed (the old `left` stays).
+pub mod quota {
+    /// Set in a window quota's argument.
+    pub const WINDOWED: u64 = 1 << 63;
+    const WINDOW_BITS: u32 = 25;
+
+    /// The argument of a count of `n` uses.
+    pub const fn count(n: u64) -> u64 {
+        n & !WINDOWED
+    }
+
+    /// The argument of a budget of `limit` effects per window of `2^shift`
+    /// milliseconds (`shift` 0..=63 is the largest the field holds, 0..=40 is
+    /// useful), full from the first take.
+    pub const fn window(limit: u16, shift: u8) -> u64 {
+        WINDOWED | (limit as u64) << 16 | ((shift & 0x3f) as u64) << 32 | limit as u64
+    }
+
+    /// Is `arg` a window quota?
+    #[inline(always)]
+    pub const fn is_window(arg: u64) -> bool {
+        arg & WINDOWED != 0
+    }
+
+    /// The window's budget; 0 for a count.
+    #[inline(always)]
+    pub const fn limit(arg: u64) -> u64 {
+        if is_window(arg) { (arg >> 16) & 0xffff } else { 0 }
+    }
+
+    /// `arg` as of `now_ms`: a window quota whose window has passed is full.
+    #[inline(always)]
+    const fn fresh(arg: u64, now_ms: u64) -> u64 {
+        if !is_window(arg) {
+            return arg;
+        }
+        let shift = ((arg >> 32) & 0x3f) as u32;
+        let idx = (now_ms >> shift) & ((1 << WINDOW_BITS) - 1);
+        if (arg >> 38) & ((1 << WINDOW_BITS) - 1) == idx {
+            arg
+        } else {
+            let limit = (arg >> 16) & 0xffff;
+            WINDOWED | idx << 38 | ((shift as u64) << 32) | limit << 16 | limit
+        }
+    }
+
+    /// What is left of `arg` as of `now_ms`.
+    #[inline(always)]
+    pub const fn left(arg: u64, now_ms: u64) -> u64 {
+        let a = fresh(arg, now_ms);
+        if is_window(a) { a & 0xffff } else { a }
+    }
+
+    /// `arg` after one take as of `now_ms`, or `None` when nothing is left.
+    #[inline(always)]
+    pub const fn take(arg: u64, now_ms: u64) -> Option<u64> {
+        let a = fresh(arg, now_ms);
+        let n = if is_window(a) { a & 0xffff } else { a };
+        if n == 0 {
+            None
+        } else {
+            Some(a - 1)
+        }
+    }
+}
+
 /// What a check of a slot's warrant is for.
 #[derive(Clone, Copy)]
 enum Probe {
@@ -1197,6 +1246,12 @@ enum Probe {
     /// it has the op (`azos_syscall::khost::admit`, from
     /// [`CapTable::hosted_op_mask`]).
     Hosted,
+    /// The first resolve of a call to an endpoint ([`CapTable::get_call`]):
+    /// a use like `Use(None)`, except that a `QUOTA` is neither checked nor
+    /// charged. The call's destination decides who charges it: the kernel's
+    /// hosted interface knows the op ([`CapTable::charge_hosted`]), a task
+    /// serving the endpoint does not care ([`CapTable::charge_call`]).
+    Call,
 }
 
 impl Probe {
@@ -1212,6 +1267,19 @@ impl Probe {
 /// a caveat deadline hold nothing. Read only inside the cold gate, never on a
 /// resolve of a slot without caveats.
 static CANARY_SKIP_CAVEATS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Cause 1 of a `Rule::CapQuota` record: a use was refused, the quota spent.
+pub const QUOTA_SPENT: u64 = 1;
+/// Cause 3: a stop went through a spent quota.
+pub const QUOTA_OVERRUN: u64 = 3;
+
+/// Canary (quota): a refusal by a spent quota writes no record. Host suites.
+static CANARY_QUOTA_SILENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm (`true`) or disarm the silent-quota canary.
+pub fn canary_quota_silent(on: bool) {
+    CANARY_QUOTA_SILENT.store(on, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// Arm (`true`) or disarm the caveat-walk canary.
 pub fn canary_skip_caveats(on: bool) {
@@ -1769,6 +1837,9 @@ pub struct CapTable {
     /// ([`CapTable::get`]) and were refused here since the table was claimed:
     /// a record is written when it is a power of two.
     opless_refused: core::sync::atomic::AtomicU32,
+    /// Uses a `QUOTA` caveat refused here, and stops that went through a spent
+    /// one: a record is written when it is a power of two.
+    quota_events: core::sync::atomic::AtomicU32,
 }
 
 impl CapTable {
@@ -1794,6 +1865,7 @@ impl CapTable {
             owner: core::sync::atomic::AtomicU32::new(0),
             receipt_refused: core::sync::atomic::AtomicU32::new(0),
             opless_refused: core::sync::atomic::AtomicU32::new(0),
+            quota_events: core::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -2121,6 +2193,7 @@ impl CapTable {
         self.shadow_refused.store(0, core::sync::atomic::Ordering::Relaxed);
         self.receipt_refused.store(0, core::sync::atomic::Ordering::Relaxed);
         self.opless_refused.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.quota_events.store(0, core::sync::atomic::Ordering::Relaxed);
         self.owner.store(0, core::sync::atomic::Ordering::Relaxed);
         // Eight stores a turn: the plain `*table = empty()` this replaced was
         // a memset; one atomic store a turn cost three instructions a slot
@@ -2448,6 +2521,18 @@ impl CapTable {
         self.resolve(cap, need, Probe::Use(Some(op)), false)
     }
 
+    /// The first resolve of a call to an endpoint: [`get`](Self::get), except
+    /// that a `QUOTA` is not charged. The second value is `true` when the
+    /// capability's warrant carries caveats, so that a quota may be pending:
+    /// the caller that finds the destination is a task charges it
+    /// ([`charge_call`](Self::charge_call)); a hosted interface charges it in
+    /// `khost::admit`, where the op is known.
+    #[inline]
+    pub fn get_call<T: CapTarget>(&self, cap: Cap<T>, need: CapPerms) -> Result<(u32, bool), CapError> {
+        let r = self.resolve(cap, need, Probe::Call, true)?;
+        Ok((r, CapSlotCell::w_expires(self.slot_word(cap.raw()))))
+    }
+
     /// [`get_uncontained`](Self::get_uncontained) for a call to an endpoint the
     /// kernel hosts: the same checks, except that an [`caveat::OP_MASK`] is
     /// not refused. A call names its op in the request, which is decoded after
@@ -2675,13 +2760,22 @@ impl CapTable {
             let arg = blk.arg[j].load(Relaxed);
             match (CaveatBlock::kind(m, j), probe) {
                 (caveat::EXPIRY, _) if now_ns() >= arg => return Err(CapError::Revoked),
-                (caveat::QUOTA, _) if arg == 0 => return Err(CapError::Revoked),
-                (caveat::QUOTA, p) if p.is_use() => charge |= 1 << j,
+                // A call's quota is decided where its op is known (`Probe::Call`,
+                // `Probe::Hosted`): not here.
+                (caveat::QUOTA, Probe::Call | Probe::Hosted) => {}
+                (caveat::QUOTA, p) if p.is_use() => {
+                    if quota::left(arg, now_ms()) == 0 {
+                        self.quota_event(j, arg, QUOTA_SPENT);
+                        return Err(CapError::Revoked);
+                    }
+                    charge |= 1 << j;
+                }
+                (caveat::QUOTA, _) if quota::left(arg, now_ms()) == 0 => return Err(CapError::Revoked),
                 (caveat::DECLASSIFY, _) if arg == 0 => return Err(CapError::Revoked),
                 (caveat::OP_MASK, Probe::Use(Some(op))) if arg >> op_class(op) & 1 == 0 => {
                     return Err(CapError::MissingPerms);
                 }
-                (caveat::OP_MASK, Probe::Use(None)) => {
+                (caveat::OP_MASK, Probe::Use(None) | Probe::Call) => {
                     self.opless_refusal(CapSlotCell::decode(w).ty);
                     return Err(CapError::MissingPerms);
                 }
@@ -2698,35 +2792,158 @@ impl CapTable {
             }
         }
         for j in 0..CAVEATS_MAX {
-            if charge >> j & 1 != 0 && blk.arg[j].fetch_update(Relaxed, Relaxed, |a| a.checked_sub(1)).is_err() {
-                return Err(CapError::Revoked);
+            if charge >> j & 1 != 0 {
+                if let Err(a) = blk.arg[j].fetch_update(Relaxed, Relaxed, |a| quota::take(a, now_ms())) {
+                    self.quota_event(j, a, QUOTA_SPENT);
+                    return Err(CapError::Revoked);
+                }
             }
         }
         Ok(())
     }
 
-    /// Give back the `QUOTA` use a call to an endpoint the kernel hosts took
-    /// at its resolve, once the call's op is known to be one that takes none
-    /// (`azos_syscall::khost::admit`: a dry run). A capability with no
-    /// caveat took nothing and is left alone; a caveated one is never served
-    /// from the resolve cache, so its call was charged.
-    pub fn refund_quota(&self, handle: CapHandle) {
+    /// The block of the occupant `w` of slot `i` if it carries caveats and is
+    /// the slot's own, for the charges that happen after the resolve.
+    fn caveat_block(&self, i: usize, w: u64) -> Option<&CaveatBlock> {
         use core::sync::atomic::Ordering::{Acquire, Relaxed};
-        let Some(w) = self.peek_word(handle) else { return };
-        if !CapSlotCell::w_expires(w) {
-            return;
+        let blk = self.caveats.get(WarrantCell::block_of(self.warrant[i].meta.load(Relaxed)).wrapping_sub(1))?;
+        (blk.owner.load(Acquire) == CaveatBlock::tag(i, CapSlotCell::w_generation(w))).then_some(blk)
+    }
+
+    /// Take one use from every `QUOTA` caveat of the live slot `handle` names
+    /// (a call whose op is known to cost one). `Ok` for a handle whose warrant
+    /// has no quota; `Revoked` and a `Rule::CapQuota` record naming the caveat
+    /// for a spent one (the others were looked at first: a refused use takes
+    /// nothing from the quotas beside it); `Stale` for a handle that is not
+    /// live. **Receipt before effect, not after:** the count is of attempts
+    /// that passed the quota, not of effects that landed.
+    pub fn charge_use(&self, handle: CapHandle) -> Result<(), CapError> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let i = handle.slot() as usize;
+        let Some(cell) = azos_limits::nospec::get(&self.slots, i) else { return Err(CapError::Stale) };
+        let w = cell.word();
+        if !CapSlotCell::w_occupied(w) || CapSlotCell::w_generation(w) != handle.generation() {
+            return Err(CapError::Stale);
+        }
+        if !CapSlotCell::w_expires(w) || CANARY_SKIP_CAVEATS.load(Relaxed) {
+            return Ok(());
+        }
+        let Some(blk) = self.caveat_block(i, w) else { return Ok(()) };
+        let m = blk.meta.load(Relaxed);
+        let now = now_ms();
+        let n = CaveatBlock::count(m);
+        let mut seen = [0u64; CAVEATS_MAX];
+        for j in 0..n {
+            if CaveatBlock::kind(m, j) == caveat::QUOTA {
+                let a = blk.arg[j].load(Relaxed);
+                seen[j] = a;
+                if quota::left(a, now) == 0 {
+                    self.quota_event(j, a, QUOTA_SPENT);
+                    return Err(CapError::Revoked);
+                }
+            }
+        }
+        // Another hart's use lands here, for the host tests.
+        #[cfg(test)]
+        between_loads::run();
+        for j in 0..n {
+            if CaveatBlock::kind(m, j) == caveat::QUOTA {
+                // Canary `quota-racy-canary`: the take is a load and a store, so
+                // two users that both saw the last count both pass.
+                let taken = if cfg!(feature = "quota-racy-canary") {
+                    let a = seen[j];
+                    quota::take(a, now_ms()).map(|n| blk.arg[j].store(n, Relaxed)).ok_or(a)
+                } else {
+                    blk.arg[j].fetch_update(Relaxed, Relaxed, |a| quota::take(a, now_ms())).map(|_| ())
+                };
+                if let Err(a) = taken {
+                    self.quota_event(j, a, QUOTA_SPENT);
+                    return Err(CapError::Revoked);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`charge_use`](Self::charge_use) for a call to an endpoint a task
+    /// serves, after [`get_call`](Self::get_call) reported a pending quota.
+    #[inline]
+    pub fn charge_call(&self, handle: CapHandle) -> Result<(), CapError> {
+        self.charge_use(handle)
+    }
+
+    /// The charge of a call to an interface the kernel hosts, decided where
+    /// the op is known (`azos_syscall::khost::admit`). An op the IDL declares
+    /// `#[idempotent]` (`idempotent`) takes nothing and is never refused by a
+    /// quota: it changes nothing a quota would be spent on. An interface whose
+    /// effects are charged one by one ([`charge_effect`](Self::charge_effect))
+    /// takes nothing here either (`per_effect`). Every other op takes one use.
+    #[inline]
+    pub fn charge_hosted(&self, handle: CapHandle, idempotent: bool, per_effect: bool) -> Result<(), CapError> {
+        // Canary `quota-idempotent-charged-canary`: a query is charged like any op.
+        if (idempotent && !cfg!(feature = "quota-idempotent-charged-canary")) || per_effect {
+            return Ok(());
+        }
+        self.charge_use(handle)
+    }
+
+    /// Charge one effect of an actuator to the `QUOTA` caveats of the live
+    /// slot `handle` names. A reversible effect (`safe` false) takes one from
+    /// each, and is refused (`Revoked`, a `Rule::CapQuota` record naming the
+    /// caveat) when one is spent. A `Safe` effect, one that moves the device
+    /// toward its safe state, takes nothing and is NEVER refused: when a
+    /// quota is already spent it goes through and the overrun is recorded
+    /// (verdict `Admit`).
+    pub fn charge_effect(&self, handle: CapHandle, safe: bool) -> Result<(), CapError> {
+        use core::sync::atomic::Ordering::Relaxed;
+        // Canary `quota-stop-refused-canary`: a stop is charged like any effect.
+        if !safe || cfg!(feature = "quota-stop-refused-canary") {
+            return self.charge_use(handle);
         }
         let i = handle.slot() as usize;
-        let wc = &self.warrant[i];
-        let Some(blk) = self.caveats.get(WarrantCell::block_of(wc.meta.load(Relaxed)).wrapping_sub(1)) else { return };
-        if blk.owner.load(Acquire) != CaveatBlock::tag(i, CapSlotCell::w_generation(w)) {
-            return;
+        let Some(cell) = azos_limits::nospec::get(&self.slots, i) else { return Ok(()) };
+        let w = cell.word();
+        if !CapSlotCell::w_occupied(w) || CapSlotCell::w_generation(w) != handle.generation() || !CapSlotCell::w_expires(w) {
+            return Ok(());
         }
+        let Some(blk) = self.caveat_block(i, w) else { return Ok(()) };
         let m = blk.meta.load(Relaxed);
         for j in 0..CaveatBlock::count(m) {
             if CaveatBlock::kind(m, j) == caveat::QUOTA {
-                blk.arg[j].fetch_add(1, Relaxed);
+                let a = blk.arg[j].load(Relaxed);
+                if quota::left(a, now_ms()) == 0 {
+                    self.quota_event(j, a, QUOTA_OVERRUN);
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// A `QUOTA` caveat refused a use (`cause` [`QUOTA_SPENT`]) or a stop went
+    /// through a spent one ([`QUOTA_OVERRUN`]): counted per table and recorded
+    /// when the count is a power of two (`Rule::CapQuota`, a `Refuse` or, for
+    /// an overrun, an `Admit`: a receipt on the durable path), naming the
+    /// caveat's index, kind and what it had left. Out of line: the refusal path
+    /// only.
+    #[cold]
+    #[inline(never)]
+    fn quota_event(&self, j: usize, arg: u64, cause: u64) {
+        use core::sync::atomic::Ordering::Relaxed;
+        if CANARY_QUOTA_SILENT.load(Relaxed) {
+            return;
+        }
+        let n = self.quota_events.fetch_add(1, Relaxed).wrapping_add(1);
+        if n.is_power_of_two() {
+            azos_decision::record(
+                azos_decision::Rule::CapQuota,
+                if cause == QUOTA_OVERRUN { azos_decision::Verdict::Admit } else { azos_decision::Verdict::Refuse },
+                self.owner.load(Relaxed),
+                [
+                    caveat::QUOTA as u64 | (j as u64) << 8 | cause << 16,
+                    quota::left(arg, now_ms()),
+                    quota::limit(arg),
+                ],
+            );
         }
     }
 
@@ -3786,8 +4003,8 @@ mod kani_proofs {
 
     // REQ-016
     /// D3/L4: whatever is asked, a derive never widens. The copy's rights are
-    /// a subset of the source's; its deadline is no later and its quota no
-    /// larger, in the same unit, where the source has one; it is exactly one
+    /// a subset of the source's; its deadline is no later where the source has
+    /// one, and its caveats start with the source's; it is exactly one
     /// link deeper and never past `WARRANT_DEPTH_MAX`.
     #[kani::proof]
     #[kani::unwind(17)]
@@ -3797,25 +4014,19 @@ mod kani_proofs {
             parent: kani::any(),
             depth: kani::any(),
             expiry_ns: kani::any(),
-            quota: Quota { bytes: kani::any(), amount: kani::any() },
             flags: kani::any(),
             caveats: Caveats::NONE,
         };
         kani::assume(src.depth as usize <= WARRANT_DEPTH_MAX);
-        kani::assume(src.quota.amount <= Quota::MAX);
         let spec = DeriveSpec {
             rights: if kani::any() { Some(CapPerms::from_bits_truncate(kani::any())) } else { None },
             expiry_ns: kani::any(),
-            quota: Quota { bytes: kani::any(), amount: kani::any() },
             caveats: Caveats::NONE,
         };
         if let Ok((p, w)) = derive_warrant(kani::any(), src_perms, &src, &spec) {
             assert!(src_perms.contains(p));
             if src.expiry_ns != 0 {
                 assert!(w.expiry_ns != 0 && w.expiry_ns <= src.expiry_ns);
-            }
-            if src.quota.amount != 0 {
-                assert!(w.quota.amount != 0 && w.quota.amount <= src.quota.amount && w.quota.bytes == src.quota.bytes);
             }
             assert!(w.depth == src.depth + 1 && (w.depth as usize) <= WARRANT_DEPTH_MAX);
             // A weak chain stays weak: no request clears the bit.

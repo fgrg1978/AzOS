@@ -95,6 +95,10 @@ pub struct MotorEffect {
     pub pct: u32,
     pub toward_safe: bool,
     pub timing: MotorTiming,
+    /// The raw handle of the capability the op came through: the `QUOTA`
+    /// caveats of its warrant are charged one reversible effect each, a stop
+    /// none (0: no capability, as for the kernel's own commands).
+    pub ep: u32,
 }
 
 /// The effect gate: commit the effect's record, then run `op`; `false` when
@@ -400,9 +404,6 @@ fn through_gate<R>(e: &MotorEffect, op: impl FnOnce() -> (R, bool)) -> Result<R,
         Some(served) if served(e) => {}
         _ => return Err(Unissued::NoDevice),
     }
-    let Some(gate) = EFFECT_GATE.get() else {
-        return Ok(op().0);
-    };
     // The halt rule is checked BEFORE a record is committed. While it holds
     // (a latched e-stop or containment), the motor layer refuses a motion op
     // itself: nothing moves, so there is no effect to record, and a record
@@ -417,6 +418,19 @@ fn through_gate<R>(e: &MotorEffect, op: impl FnOnce() -> (R, bool)) -> Result<R,
     if !e.toward_safe && motor_halted() {
         return Ok(op().0);
     }
+    // A quota counts the effects that reach the gate: a reversible one takes a
+    // count (or is refused when the quota is spent), a stop takes none and is
+    // never refused (a spent quota is recorded as an overrun).
+    if e.ep != 0 {
+        let h = azos_abi::cap::CapHandle(e.ep);
+        let charged = azos_ipc::cap_store::read_table(e.tid, |t| t.charge_effect(h, e.toward_safe));
+        if matches!(charged, Some(Err(_))) {
+            return Err(Unissued::Refused);
+        }
+    }
+    let Some(gate) = EFFECT_GATE.get() else {
+        return Ok(op().0);
+    };
     let (mut op, mut out) = (Some(op), None);
     let issued = gate(e, &mut || match op.take().map(|f| f()) {
         Some((r, landed)) => { out = Some(r); landed }
@@ -444,7 +458,7 @@ fn toward_safe(dir: u32, pct: u32) -> bool {
 fn drive_effect(wheel: u32, tid: u32, dir: u32, pct: u32) -> MotorEffect {
     let safe = toward_safe(dir, pct);
     MotorEffect { wheel, tid, dir, pct, toward_safe: safe,
-                  timing: timing_of(safe, wheel, azos_devif::motor::MotorIdl::OP_DRIVE) }
+                  timing: timing_of(safe, wheel, azos_devif::motor::MotorIdl::OP_DRIVE), ep: 0 }
 }
 
 /// One wheel's `speed` op for task `tid`: 0 coasts, anything else drives
@@ -458,9 +472,15 @@ fn drive_effect(wheel: u32, tid: u32, dir: u32, pct: u32) -> MotorEffect {
 /// write left (see `MotorServer::speed` for why that, and not a read back);
 /// `Err` when the gate refused and nothing reached the wheel.
 pub fn wheel_speed(id: u32, tid: u32, pct: u32) -> Result<(i32, Option<u32>), Unissued> {
+    wheel_speed_via(id, tid, 0, pct)
+}
+
+/// [`wheel_speed`] for a command that came through the capability `ep` (a raw
+/// handle in `tid`'s table), whose `QUOTA` caveats it charges.
+pub fn wheel_speed_via(id: u32, tid: u32, ep: u32, pct: u32) -> Result<(i32, Option<u32>), Unissued> {
     let dir = if pct == 0 { DIR_COAST } else { DIR_FORWARD };
     let effect = MotorEffect { wheel: id, tid, dir, pct, toward_safe: toward_safe(dir, pct),
-                               timing: timing_of(toward_safe(dir, pct), id, azos_devif::motor::MotorIdl::OP_SPEED) };
+                               timing: timing_of(toward_safe(dir, pct), id, azos_devif::motor::MotorIdl::OP_SPEED), ep };
     let (rc, applied) = through_gate(&effect, || {
         let r = if pct == 0 {
             motor_stop_reporting(id)
@@ -488,13 +508,21 @@ pub fn wheel_speed(id: u32, tid: u32, pct: u32) -> Result<(i32, Option<u32>), Un
 /// left as it was, so a refusal on one wheel never leaves the other's
 /// committed stop unapplied.
 pub fn drivetrain_command(left: i32, right: i32, tid: u32) -> Result<(), Unissued> {
-    let effect = |wheel: u32, v: i32| {
+    drivetrain_command_via(left, right, tid, 0)
+}
+
+/// [`drivetrain_command`] through the capability `ep`: its `QUOTA` is charged
+/// once for the command, at the first wheel that is not toward rest (a command
+/// that rests both wheels is a stop and takes none).
+pub fn drivetrain_command_via(left: i32, right: i32, tid: u32, ep: u32) -> Result<(), Unissued> {
+    let effect = |wheel: u32, v: i32, ep: u32| {
         let (dir, pct) = if v < 0 { (DIR_BACKWARD, v.unsigned_abs()) } else { (DIR_FORWARD, v as u32) };
         let safe = toward_safe(dir, pct);
         MotorEffect { wheel, tid, dir, pct, toward_safe: safe,
-                      timing: timing_of(safe, wheel, azos_devif::motor::MotorIdl::OP_COMMAND) }
+                      timing: timing_of(safe, wheel, azos_devif::motor::MotorIdl::OP_COMMAND), ep }
     };
-    let (l, r) = (effect(0, left), effect(1, right));
+    let right_pays = left == 0 && right != 0;
+    let (l, r) = (effect(0, left, if right_pays { 0 } else { ep }), effect(1, right, if right_pays { ep } else { 0 }));
     let l_res = through_gate(&l, || ((), true));
     let r_res = match &l_res {
         Ok(()) => through_gate(&r, || {
@@ -617,7 +645,7 @@ impl azos_devif::Motor for MotorServer {
         if (left, right) != (0, 0) && motor_halted() {
             return Out::err(outcome::REFUSED);
         }
-        match drivetrain_command(left, right, self.0.tid) {
+        match drivetrain_command_via(left, right, self.0.tid, self.0.ep) {
             Ok(()) => Out::ok(()),
             Err(u) => Out::err(u.outcome()),
         }
@@ -689,7 +717,7 @@ impl azos_devif::Motor for MotorServer {
         if pct > 100 {
             return Out::err(outcome::BAD_ARGUMENT);
         }
-        let (rc, applied) = match wheel_speed(id, self.0.tid, pct) {
+        let (rc, applied) = match wheel_speed_via(id, self.0.tid, self.0.ep, pct) {
             Ok(r) => r,
             Err(u) => return Out::err(u.outcome()),
         };
@@ -725,7 +753,7 @@ impl azos_devif::Motor for MotorServer {
             return Out::err(outcome::BAD_ARGUMENT);
         }
         let effect = MotorEffect { wheel: id, tid: self.0.tid, dir, pct, toward_safe: toward_safe(dir, pct),
-                                   timing: timing_of(toward_safe(dir, pct), id, azos_devif::motor::MotorIdl::OP_DRIVE) };
+                                   timing: timing_of(toward_safe(dir, pct), id, azos_devif::motor::MotorIdl::OP_DRIVE), ep: self.0.ep };
         let (rc, applied) = match through_gate(&effect, || {
             let r = motor_set_reporting(id, d, pct);
             (r, took(r.0))
@@ -755,7 +783,7 @@ impl azos_devif::Motor for MotorServer {
         // layer (gap 1 Q5): no pin written, no marker printed.
         let Some(d) = direction_of(dir) else { return Out::err(outcome::BAD_ARGUMENT) };
         let effect = MotorEffect { wheel: id, tid: self.0.tid, dir, pct: 50, toward_safe: toward_safe(dir, 50),
-                                   timing: timing_of(toward_safe(dir, 50), id, azos_devif::motor::MotorIdl::OP_DIRECTION) };
+                                   timing: timing_of(toward_safe(dir, 50), id, azos_devif::motor::MotorIdl::OP_DIRECTION), ep: self.0.ep };
         let (rc, applied) = match through_gate(&effect, || {
             let r = motor_set_reporting(id, d, 50);
             (r, took(r.0))

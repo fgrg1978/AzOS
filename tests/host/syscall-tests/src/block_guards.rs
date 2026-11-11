@@ -238,7 +238,7 @@ fn a_ragged_run_or_a_bad_badge_is_refused_before_the_device() {
 fn sectors_is_the_partitions_length_for_a_holder_of_read() {
     let _g = serial();
     scene();
-    let who = |badge, rights| BlockServer(Caller { tid: azos_sched::current_task_tid(), badge, rights });
+    let who = |badge, rights| BlockServer(Caller { tid: azos_sched::current_task_tid(), badge, rights, ep: 0 });
     assert_eq!(who(1, CapPerms::READ).sectors().value, 4096);
     assert_eq!(who(2, CapPerms::RW).sectors().value, 1024);
     assert_eq!(who(0, CapPerms::READ).sectors().code, outcome::BAD_ARGUMENT);

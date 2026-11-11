@@ -1337,7 +1337,7 @@ impl Dest {
 pub fn endpoint_resolve(caller_tid: u32, cap_raw: u32) -> Result<Dest, EndpointCapError> {
     let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
         crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_raw(cap_raw));
-    let r = match crate::cap_store::get(caller_tid, cap, CapPerms::WRITE) {
+    let (r, pending) = match crate::cap_store::get_call(caller_tid, cap, CapPerms::WRITE) {
         Ok(r) => r,
         // An endpoint the kernel hosts is called with any right (its op
         // classes are checked per op), and containment (which stops a task
@@ -1352,6 +1352,11 @@ pub fn endpoint_resolve(caller_tid: u32, cap_raw: u32) -> Result<Dest, EndpointC
     let owner = lookup_ref(r)?;
     if owner == UNCLAIMED {
         return Err(EndpointCapError::Unserved);
+    }
+    // A task serves it: the quota is spent on the call. An interface the
+    // kernel hosts spends it in `khost::admit`, once the op is known.
+    if pending && host_key(owner).is_none() {
+        crate::cap_store::charge_call(caller_tid, cap.raw()).map_err(EndpointCapError::Cap)?;
     }
     Ok(Dest { r, owner })
 }

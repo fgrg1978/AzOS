@@ -431,6 +431,10 @@ pub enum Rule {
     /// A speculative chain of effects (`azos_actuation::effect_spec`): an effect was held, committed or
     /// refused at commit, or the chain was dropped (aborted, overran its deadline, or hit its limit).
     Speculative,
+    /// A use of a capability was refused because a `QUOTA` caveat of its warrant
+    /// was spent (a count of uses, or the effects of a window), or a stop went
+    /// through a spent one (`azos_ipc::cap`, `CapTable::gate` and `charge_effect`).
+    CapQuota,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -1579,6 +1583,18 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["phase", "effect", "detail"],
         rejected_if_yes: "issue the effect when it was asked for: a plan that fails halfway leaves its first steps on the device",
         rejected_if_no: "hold it anyway: the chain would outgrow its buffer, or run against a world that has changed",
+    },
+    RuleInfo {
+        // The subject is the Domain that holds the capability. `what` is the caveat kind (bits 0..8, the QUOTA
+        // kind 2), its index in the warrant's list (8..16) and the cause (16..24: 1 a count spent, 2 a window's
+        // budget spent, 3 a stop that went through a spent quota: the verdict is then Admit); `left` what the
+        // caveat had left when it was looked at; `limit` the window's budget (0 for a count). Written at powers
+        // of two of the table's count, so a loop refused a million times leaves twenty records.
+        name: "cap-quota",
+        subject: "domain",
+        fields: ["what", "left", "limit"],
+        rejected_if_yes: "let the stop through: a stop is never refused by a quota, the overrun is the record",
+        rejected_if_no: "refuse the use: the capability's quota is spent, and every refusal must name the caveat",
     },
 ];
 

@@ -24,7 +24,7 @@ fn seen() -> Vec<(u8, Vec<u8>, u32)> {
 }
 
 fn server(tid: u32, rights: CapPerms) -> Server {
-    Server(Caller { tid, badge: 0, rights })
+    Server(Caller { tid, badge: 0, rights, ep: 0 })
 }
 
 /// The register form's client, served by `s` directly.

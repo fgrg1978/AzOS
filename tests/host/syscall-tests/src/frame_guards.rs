@@ -54,7 +54,7 @@ impl Task {
     }
 
     fn server(&self, badge: u32, rights: CapPerms) -> Server {
-        Server(Caller { tid: self.tid, badge, rights })
+        Server(Caller { tid: self.tid, badge, rights, ep: 0 })
     }
 
     fn reader(&self) -> Server {

@@ -59,5 +59,8 @@ memobj-sweep-no-retain-canary = []
 # `cap.rs` `hand_on`'s canary (delete is not revoke): the pulled table
 # code carries the site; both this suite and the ipc suite enable it.
 delete-revokes-canary = []
+quota-stop-refused-canary = []
+quota-racy-canary = []
+quota-idempotent-charged-canary = []
 # `cap.rs` `sweep_dead`'s canary: a move of a slot with copies lifts their depth.
 move-lifts-depth-canary = []

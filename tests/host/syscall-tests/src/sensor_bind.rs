@@ -17,7 +17,7 @@ use azos_abi::sensor_sample::instance::{BATTERY, ENCODER, GPS, IMU, ODOM, POWER}
 const TID: u32 = 0x7e51_0002;
 
 fn server(badge: u32, rights: CapPerms) -> SensorServer {
-    SensorServer(Caller { tid: TID, badge, rights })
+    SensorServer(Caller { tid: TID, badge, rights, ep: 0 })
 }
 
 /// **A bind to the vDSO page, with the page mapped, answers by what the image

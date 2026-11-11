@@ -33,7 +33,7 @@ fn setup() -> u32 {
 }
 
 fn server(tid: u32, rights: CapPerms) -> crate::clock::Server {
-    crate::clock::Server(Caller { tid, badge: 0, rights })
+    crate::clock::Server(Caller { tid, badge: 0, rights, ep: 0 })
 }
 
 /// `sample` needs `WRITE` and `status` `READ`; a refusal changes nothing.
@@ -111,7 +111,7 @@ fn a_late_sample_is_filtered() {
 fn the_wire_form_round_trips() {
     let _g = serial();
     let tid = setup();
-    let who = Caller { tid, badge: 0, rights: CapPerms::RW };
+    let who = Caller { tid, badge: 0, rights: CapPerms::RW, ep: 0 };
     let mut req = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
     {
         let mut w = Writer::new(&mut req);
@@ -350,7 +350,7 @@ fn the_rtc_ops_round_trip_the_wire_form() {
     let _g = serial();
     let tid = setup();
     let rtc = fake_rtc(Ok(SECS_2026));
-    let who = Caller { tid, badge: 0, rights: CapPerms::RW };
+    let who = Caller { tid, badge: 0, rights: CapPerms::RW, ep: 0 };
 
     let mut req = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
     {

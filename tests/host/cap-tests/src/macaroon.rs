@@ -338,7 +338,8 @@ fn a_hosted_call_passes_an_op_mask_and_reports_it() {
 }
 
 /// Passing the mask passes nothing else: a hosted call is a use, so a deadline
-/// ends it, a quota counts it (once, at the resolve) and a caveat the resolve
+/// ends it, a quota is left to the op (`charge_hosted`, where `khost::admit`
+/// knows it) and a caveat the resolve
 /// cannot evaluate (`NODE`) refuses it, exactly as for a use that names an op.
 ///
 /// **Canary.** Let `Probe::Hosted` skip the rest of the walk (return at the
@@ -347,9 +348,12 @@ fn a_hosted_call_passes_an_op_mask_and_reports_it() {
 fn a_hosted_call_still_meets_every_other_caveat() {
     let _g = wguard();
     let (t, h) = table_with(with_caveats(&[(caveat::OP_MASK, 0b10), (caveat::QUOTA, 2)]));
-    assert_eq!(hosted_resolve(&t, h), Ok(7));
-    assert_eq!(hosted_resolve(&t, h), Ok(7));
-    assert_eq!(hosted_resolve(&t, h), Err(CapError::Revoked), "the third call is past the quota");
+    for _ in 0..3 {
+        assert_eq!(hosted_resolve(&t, h), Ok(7), "the resolve charges nothing: the op is not known yet");
+    }
+    assert_eq!(t.charge_hosted(h, false, false), Ok(()));
+    assert_eq!(t.charge_hosted(h, false, false), Ok(()));
+    assert_eq!(t.charge_hosted(h, false, false), Err(CapError::Revoked), "the third call is past the quota");
     let (e, eh) = table_with(with_caveats(&[(caveat::OP_MASK, 0b10), (caveat::EXPIRY, 0)]));
     assert_eq!(hosted_resolve(&e, eh), Err(CapError::Revoked), "a lapsed deadline");
     let (n, nh) = table_with(with_caveats(&[(caveat::OP_MASK, 0b10), (caveat::NODE, 1)]));

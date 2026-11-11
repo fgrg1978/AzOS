@@ -202,7 +202,7 @@ fn fast_ipc_call_arm(a0: u64, words: [u64; 4], out: &mut SyscallOut) -> i64 {
 fn fast_ipc_call_kernel_hosted(
     key: u16, caller_tid: u32, ep_raw: u64, words: [u64; 4], out: &mut SyscallOut,
 ) -> i64 {
-    let Some(who) = u32::try_from(ep_raw).ok().and_then(|h| crate::khost::admit(caller_tid, h, words[0])) else {
+    let Some(who) = u32::try_from(ep_raw).ok().and_then(|h| crate::khost::admit(key, caller_tid, h, words[0])) else {
         return E_PERM;
     };
     let r = crate::khost::serve_regs(key, &who, words);

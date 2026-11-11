@@ -82,7 +82,7 @@ fn only_uart_adc_vm_display_memctl_keys_and_sound_requests_may_carry_capability_
 #[test]
 fn a_key_without_a_row_answers_bad_interface() {
     let _g = serial();
-    let who = Caller { tid: 1, badge: 0, rights: CapPerms::RW };
+    let who = Caller { tid: 1, badge: 0, rights: CapPerms::RW, ep: 0 };
     let mut req = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
     req.words[0] = azos_idl::header(azos_devif::GpioIdl::ID, azos_devif::GpioIdl::LEVEL, azos_devif::GpioIdl::OP_READ);
     let hosted = expected_keys();

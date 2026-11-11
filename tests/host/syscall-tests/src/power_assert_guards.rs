@@ -44,7 +44,7 @@ fn setup() -> u32 {
 }
 
 fn server(tid: u32, rights: CapPerms) -> crate::power_assert::Server {
-    crate::power_assert::Server(Caller { tid, badge: 0, rights })
+    crate::power_assert::Server(Caller { tid, badge: 0, rights, ep: 0 })
 }
 
 /// `hold` and `release` act (`WRITE`), `stats` observes (`READ`): a caller

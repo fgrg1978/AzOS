@@ -45,7 +45,7 @@ fn setup() -> Tidy {
 }
 
 fn server(tid: u32, rights: CapPerms) -> crate::memctl::Server {
-    crate::memctl::Server(Caller { tid, badge: 0, rights })
+    crate::memctl::Server(Caller { tid, badge: 0, rights, ep: 0 })
 }
 
 /// A volatile (or plain) object of OWNER's: its capability and packed reference.

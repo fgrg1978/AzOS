@@ -96,7 +96,7 @@ fn setup() -> u32 {
 }
 
 fn who(tid: u32, rights: CapPerms) -> Caller {
-    Caller { tid, badge: 0, rights }
+    Caller { tid, badge: 0, rights, ep: 0 }
 }
 
 fn calls() -> u32 {

@@ -240,8 +240,6 @@ block-bounce-plain-on-rt-canary = []
 # `a_stop_is_carried_out_at_once_and_never_held` must go red.
 spec-replay-halted-canary = []
 spec-hold-stop-canary = []
-# A dry drive takes a QUOTA use of its capability like any call.
-spec-dry-charges-canary = []
 spec-end-any-wheel-canary = []
 spec-replay-holder-canary = []
 # Gate canary, never in a real build: `Sensor::bind_vdso` binds a robot sensor
