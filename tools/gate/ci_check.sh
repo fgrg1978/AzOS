@@ -13212,6 +13212,16 @@ host_job host_canary_row "pkg: call grant ota badge canary" topology-tests packa
 # refusal, so the caller cannot tell the decision was not written down.
 host_job host_canary_row "pkg: unrecorded refusal canary" pkg-tests pkg-unrecorded-canary \
     a_refusal_the_journal_could_not_record_is_flagged_unrecorded
+# rpc-hello-*-canary: `Rpc::on_hello` leaves out one of its checks before the key
+# agreement (rate per peer, size, the nonce already answered) or one bound of its log.
+host_job host_canary_row "rpc: hello rate canary" rpc-tests rpc-hello-rate-canary \
+    a_stream_of_hellos_costs_one_key_agreement_per_rto
+host_job host_canary_row "rpc: hello size canary" rpc-tests rpc-hello-short-canary \
+    a_hello_too_short_to_be_a_handshake_costs_no_key_agreement
+host_job host_canary_row "rpc: hello log canary" rpc-tests rpc-hello-log-canary \
+    refused_hellos_are_logged_once_per_window_with_a_count
+host_job host_canary_row "rpc: hello floor canary" rpc-tests rpc-hello-floor-canary \
+    an_older_hello_of_the_same_boot_does_not_replace_a_pending_handshake
 # FAT32 below the root (fs-tests `subdirs`, `power_cut::subdirs_cut`): the entry
 # cache that ignores the directory answers a file of the same name in another
 # one; a rename across directories as two plain writes can leave both names on

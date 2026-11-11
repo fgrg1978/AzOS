@@ -16,6 +16,13 @@ azos_rpc = { path = "../../../userspace/lib/rpc" }
 # DICE-ID: the kernel-side derivation the node-key tests issue keys with.
 azos_crypto = { path = "../../../crates/core/crypto" }
 
+[features]
+# Each leaves out one check of the server's Hello handling or one bound of its log.
+rpc-hello-floor-canary = ["azos_rpc/rpc-hello-floor-canary"]
+rpc-hello-short-canary = ["azos_rpc/rpc-hello-short-canary"]
+rpc-hello-rate-canary = ["azos_rpc/rpc-hello-rate-canary"]
+rpc-hello-log-canary = ["azos_rpc/rpc-hello-log-canary"]
+
 [profile.release]
 overflow-checks = true
 

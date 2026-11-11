@@ -28,7 +28,7 @@ use azos_idl::{header_id, header_op, Delivery, IdlError};
 use crate::chan::{self, Channel};
 use crate::journal::Journal;
 use crate::policy::{self, Name, Policy, Service};
-use crate::session::{Minted, Pending, Remint, Seen, Session, State, Warrant};
+use crate::session::{HelloFloor, Minted, Pending, Remint, Seen, Session, State, Warrant};
 use crate::wire::{
     cav, frags_for, get_data, get_desc, get_header, get_token, is_hello, put_desc, put_header, put_token, Asm, Caveat,
     Header, Kind, FRAGS_MAX, FRAG_BODY, FRAME_MAX, HEADER_BYTES, HELLO_MAX, MSG_CAP,
@@ -100,6 +100,13 @@ pub struct Rpc<H: Host, L: Link> {
     sessions: [Session; MAX_SESSIONS],
     /// Handshakes answered and not yet confirmed (see [`Pending`]).
     pending: [Pending; MAX_SESSIONS],
+    /// Per peer: the newest Hello answered and when a key agreement last began.
+    floors: [HelloFloor; MAX_SESSIONS],
+    /// Hellos refused or dropped before a session since the last line logged.
+    hello_unlogged: u32,
+    /// When that line was written (valid once `hello_logged`).
+    hello_log_ns: u64,
+    hello_logged: bool,
     journal: Journal,
     tx: [u8; FRAME_MAX],
     /// The fragment just opened.
@@ -216,6 +223,10 @@ impl<H: Host, L: Link> Rpc<H, L> {
             catalog,
             sessions: [Session::free(), Session::free(), Session::free(), Session::free()],
             pending: [Pending::free(), Pending::free(), Pending::free(), Pending::free()],
+            floors: [HelloFloor::NONE; MAX_SESSIONS],
+            hello_unlogged: 0,
+            hello_log_ns: 0,
+            hello_logged: false,
             journal: Journal::new(),
             tx: [0; FRAME_MAX],
             plain: [0; FRAG_BODY],
@@ -361,13 +372,19 @@ impl<H: Host, L: Link> Rpc<H, L> {
     /// A Hello arrived: answer it if the sender is the node the topology
     /// pins this key to. The session it makes is **pending** until the dialer
     /// shows it holds the keys; a session already up is left alone.
+    ///
+    /// Anyone can send a Hello, so what runs before the key agreement is cheap
+    /// and bounded: a Hello of a node no class lists, one too short to be a
+    /// handshake message, one at or below the nonce already answered for the
+    /// same boot epoch (a captured Hello replayed), and any Hello while the
+    /// peer's last key agreement is younger than `rto` are dropped without it.
     fn on_hello(&mut self, h: &Header, body: &[u8]) {
         // The higher node answers; a Hello from a higher node is not for us.
         if self.cfg.node <= h.node {
             return;
         }
         let Some(class) = self.policy.class_of(h.node) else {
-            self.host.log(b"[rpcsrv] hello from a node no peer class lists: ignored\n");
+            self.hello_note(b"[rpcsrv] hello from a node no peer class lists: ignored");
             return;
         };
         let Some(pk) = self.policy.noise_pk(h.node).copied() else { return };
@@ -385,6 +402,20 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 return;
             }
         }
+        let now = self.host.now_ns();
+        let fi = self.floor_of(h.node);
+        let f = self.floors[fi];
+        if f.have && f.epoch == h.epoch && h.seq <= f.nonce && !cfg!(feature = "rpc-hello-floor-canary") {
+            return;
+        }
+        if body.len() < chan::HELLO_MIN && !cfg!(feature = "rpc-hello-short-canary") {
+            return;
+        }
+        if f.dh_ns != 0 && now.saturating_sub(f.dh_ns) < self.cfg.rto_ns && !cfg!(feature = "rpc-hello-rate-canary") {
+            self.hello_unlogged = self.hello_unlogged.saturating_add(1);
+            return;
+        }
+        self.floors[fi].dh_ns = now.max(1);
         let Some(mut sk) = self.host.static_key() else { return };
         let mut eph = [0u8; 32];
         if !self.host.entropy(&mut eph) {
@@ -406,11 +437,14 @@ impl<H: Host, L: Link> Rpc<H, L> {
         chan::wipe(&mut sk);
         chan::wipe(&mut eph);
         let Some((channel, an, pn)) = r else {
-            self.host.log(b"[rpcsrv] hello refused: not the key the topology pins for that node\n");
+            self.hello_note(b"[rpcsrv] hello refused: not the key the topology pins for that node");
             return;
         };
         let Some((offered, no)) = get_ids(&payload[..pn]) else { return };
-        let now = self.host.now_ns();
+        let f = &mut self.floors[fi];
+        f.have = true;
+        f.epoch = h.epoch;
+        f.nonce = h.seq;
         // One slot per peer; else a free one; else the oldest is replaced.
         let pi = self
             .pending
@@ -435,6 +469,47 @@ impl<H: Host, L: Link> Rpc<H, L> {
         p.ack_len = an as u8;
         let rh = Header::new(Kind::HelloAck, id, h.seq, self.cfg.node, self.cfg.epoch);
         send_hello_frame(&mut self.link, &mut self.tx, h.node, &rh, &ack[..an]);
+    }
+
+    /// The slot of `peer`'s Hello floor, a free one (or the one whose key
+    /// agreement is oldest) for a peer without one.
+    fn floor_of(&mut self, peer: NodeId) -> usize {
+        if let Some(i) = self.floors.iter().position(|f| f.used && f.peer == peer) {
+            return i;
+        }
+        let i = self
+            .floors
+            .iter()
+            .position(|f| !f.used)
+            .unwrap_or_else(|| (0..MAX_SESSIONS).min_by_key(|&k| self.floors[k].dh_ns).unwrap_or(0));
+        self.floors[i] = HelloFloor { used: true, peer, ..HelloFloor::NONE };
+        i
+    }
+
+    /// Log a refused Hello, at most once per `ping` (never faster than `rto`):
+    /// the Hellos refused or dropped since the last line are counted into the
+    /// next one, so the console is not the cost of a stream of them.
+    fn hello_note(&mut self, line: &[u8]) {
+        let now = self.host.now_ns();
+        let window = self.cfg.ping_ns.max(self.cfg.rto_ns);
+        if self.hello_logged && now.saturating_sub(self.hello_log_ns) < window && !cfg!(feature = "rpc-hello-log-canary") {
+            self.hello_unlogged = self.hello_unlogged.saturating_add(1);
+            return;
+        }
+        let mut buf = [0u8; 128];
+        let mut n = line.len().min(buf.len() - 24);
+        buf[..n].copy_from_slice(&line[..n]);
+        if self.hello_unlogged != 0 {
+            for part in [&b" (+"[..], dec(self.hello_unlogged, &mut [0u8; 10]), &b" more)"[..]] {
+                buf[n..n + part.len()].copy_from_slice(part);
+                n += part.len();
+            }
+        }
+        buf[n] = b'\n';
+        self.host.log(&buf[..n + 1]);
+        self.hello_unlogged = 0;
+        self.hello_logged = true;
+        self.hello_log_ns = now;
     }
 
     /// The answer to this node's Hello arrived: finish the handshake, and if
@@ -1398,6 +1473,19 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 self.host.close(m.handle);
                 self.sessions[si].minted[k].live = false;
             }
+        }
+    }
+}
+
+/// `v` in decimal, in the tail of `out`.
+fn dec(mut v: u32, out: &mut [u8; 10]) -> &[u8] {
+    let mut i = out.len();
+    loop {
+        i -= 1;
+        out[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            return &out[i..];
         }
     }
 }

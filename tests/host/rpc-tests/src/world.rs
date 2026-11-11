@@ -768,6 +768,8 @@ impl Forger {
     /// the session with a Ping, as an engine does. `None` when B does not
     /// answer, or the answer does not verify.
     pub fn try_dial(w: &mut World, node: NodeId, key: [u8; 32], epoch: u32, nonce: u64) -> Option<Forger> {
+        // One key agreement per peer per `rto`: a forger is another try, not the same one.
+        w.advance(cfg(B, 1).rto_ns + MS);
         let pro = chan::prologue(node, B, epoch, nonce);
         let mut eph = [0xE0u8; 32];
         eph[..8].copy_from_slice(&nonce.to_le_bytes());

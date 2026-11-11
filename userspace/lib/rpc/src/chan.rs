@@ -32,6 +32,11 @@ use crate::NodeId;
 
 const _: () = assert!(TAG_LEN == TAG_BYTES);
 
+/// The fewest bytes a Noise IK first message has: the ephemeral key, the
+/// dialer's static key sealed, and the empty payload's tag. A shorter Hello
+/// cannot be one, whatever it claims, and costs no key agreement to say so.
+pub const HELLO_MIN: usize = DH_LEN + DH_LEN + TAG_LEN + TAG_LEN;
+
 /// The public half of a static key: what the topology's `noise_pk` of the node
 /// lists.
 pub fn static_public_key(sk: &[u8; DH_LEN]) -> [u8; DH_LEN] {

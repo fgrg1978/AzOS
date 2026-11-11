@@ -813,8 +813,11 @@ fn a_hello_whose_header_was_edited_fails_the_handshake() {
         f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
         w.b.rpc.on_frame(&mut w.b.asm, &f);
     };
+    // One key agreement per peer per `rto`: each try waits for the last one's window.
     send(&mut w, 10, 77);
+    w.advance(110 * MS);
     send(&mut w, 9, 78);
+    w.advance(110 * MS);
     assert_eq!(w.sent(B, Kind::HelloAck), 0, "an epoch or a nonce changed in flight");
     send(&mut w, 9, 77);
     assert_eq!(w.sent(B, Kind::HelloAck), 1, "the Hello as written");
@@ -1318,4 +1321,115 @@ fn a_stub_call_carries_a_token_b_accepts() {
     let w = up();
     assert_eq!(probe(&w).read(8), Ok(16));
     assert_eq!(w.borrow().b.svc.borrow().reads, 1);
+}
+
+// ── Hellos before a session ─────────────────────────────────────────────────
+
+/// A Hello frame from A for B with boot epoch `epoch` and nonce `nonce`, and the
+/// handshake state its answer is read with.
+fn hello_from_a(epoch: u32, nonce: u64) -> (azos_crypto::noise::HandshakeState, Vec<u8>) {
+    let pro = azos_rpc::chan::prologue(A, B, epoch, nonce);
+    let mut eph = [0xE2u8; 32];
+    eph[..8].copy_from_slice(&nonce.to_le_bytes());
+    let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
+    let (hs, n) = azos_rpc::chan::dial(&sk(A), &pk(B), &pro, &eph, &[0u8], &mut hello).unwrap();
+    let mut f = vec![0u8; HEADER_BYTES + n];
+    put_header(&Header::new(Kind::Hello, 0, nonce, A, epoch), &mut f);
+    f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
+    (hs, f)
+}
+
+/// A Hello of the right size that is no handshake: the key agreement refuses it.
+fn junk_hello(nonce: u64) -> Vec<u8> {
+    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN + 8];
+    put_header(&Header::new(Kind::Hello, 0, nonce, A, 9), &mut f);
+    f
+}
+
+fn to_b(w: &mut World, frame: &[u8]) {
+    w.b.rpc.on_frame(&mut w.b.asm, frame);
+}
+
+/// **One key agreement per peer per `rto`.** Fifty Hellos naming node 1, one
+/// after the other with rising nonces (what a host that can spoof the peer's
+/// address sends): B draws one ephemeral key and answers none. After an `rto`
+/// the next one is looked at, and the real node 1 is still answered.
+///
+/// **Canary** (`rpc-hello-rate-canary`): every Hello runs the key agreement and
+/// the count reads fifty.
+#[test]
+fn a_stream_of_hellos_costs_one_key_agreement_per_rto() {
+    let mut w = World::new();
+    for n in 0..50 {
+        to_b(&mut w, &junk_hello(1000 + n));
+    }
+    assert_eq!(w.b.st.borrow().ents, 1, "one key agreement for fifty Hellos");
+    assert_eq!(w.sent(B, Kind::HelloAck), 0);
+    w.advance(110 * MS);
+    to_b(&mut w, &junk_hello(2000));
+    assert_eq!(w.b.st.borrow().ents, 2, "the window passed: the next is looked at");
+    assert!(Forger::try_dial(&mut w, A, sk(A), 9, 0x3000_0001).is_some(), "the real node 1 is answered");
+}
+
+/// **A Hello too short to be a handshake message costs nothing**: no key
+/// agreement, no entropy drawn, no console line.
+///
+/// **Canary** (`rpc-hello-short-canary`): the size is not looked at and the
+/// Hello reaches the key agreement.
+#[test]
+fn a_hello_too_short_to_be_a_handshake_costs_no_key_agreement() {
+    let mut w = World::new();
+    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN - 1];
+    put_header(&Header::new(Kind::Hello, 0, 77, A, 9), &mut f);
+    to_b(&mut w, &f);
+    assert_eq!(w.b.st.borrow().ents, 0);
+    assert!(w.b.st.borrow().log.is_empty());
+    to_b(&mut w, &junk_hello(78));
+    assert_eq!(w.b.st.borrow().ents, 1, "a Hello of the size runs it");
+}
+
+/// **Refused Hellos are logged once per window, with the count of the rest**:
+/// eight refusals an `rto` apart inside one `ping` window leave one line; the
+/// first after the window says how many it stands for.
+///
+/// **Canary** (`rpc-hello-log-canary`): every refusal is a console line.
+#[test]
+fn refused_hellos_are_logged_once_per_window_with_a_count() {
+    let mut w = World::new();
+    let lines = |w: &World| w.b.st.borrow().log.matches("hello refused").count();
+    for n in 0..8 {
+        to_b(&mut w, &junk_hello(10 + n));
+        w.advance(110 * MS);
+    }
+    assert_eq!(lines(&w), 1, "{}", w.b.st.borrow().log);
+    w.advance(500 * MS);
+    to_b(&mut w, &junk_hello(99));
+    assert_eq!(lines(&w), 2);
+    assert!(w.b.st.borrow().log.contains("(+7 more)"), "{}", w.b.st.borrow().log);
+}
+
+/// **A captured Hello of the boot epoch, replayed, does not replace the
+/// handshake in progress**: node 1's Hello (nonce 100) is answered; an older
+/// Hello of the same boot (nonce 50) arrives before the confirming Ping and is
+/// dropped; the Ping opens under the answer B sent and the session is up.
+///
+/// **Canary** (`rpc-hello-floor-canary`): the older Hello replaces the pending
+/// handshake and the Ping no longer opens.
+#[test]
+fn an_older_hello_of_the_same_boot_does_not_replace_a_pending_handshake() {
+    let mut w = World::new();
+    let (_, old) = hello_from_a(9, 50);
+    let (hs, hello) = hello_from_a(9, 100);
+    to_b(&mut w, &hello);
+    let ack = w.net.borrow_mut().q[0].pop_front().expect("B answers the Hello");
+    let (h, body) = get_header(&ack).unwrap();
+    let mut reply = [0u8; 64];
+    let (chan, _) = azos_rpc::chan::finish_dial(hs, &pk(B), body, &mut reply).unwrap();
+    let mut f = Forger { node: A, epoch: 9, session: h.session, chan };
+    w.advance(110 * MS);
+    to_b(&mut w, &old);
+    assert!(w.net.borrow().q[0].is_empty(), "the older Hello is not answered");
+    let ping = f.seal(Kind::Ping, 1, &[]);
+    f.send(&mut w, &ping);
+    assert!(w.b.rpc.session_with(A).is_some_and(|s| s.state == State::Up), "the pending handshake survived");
 }

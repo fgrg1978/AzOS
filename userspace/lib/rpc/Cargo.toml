@@ -14,5 +14,13 @@ azos_decision = { path = "../../../crates/core/decision" }
 # Noise IK, X25519 and ChaCha20-Poly1305: the in-tree implementations.
 azos_crypto = { path = "../../../crates/core/crypto" }
 
+[features]
+# Host-suite canaries (tests/host/rpc-tests), never in a shipped build. Each leaves out one
+# check of `Rpc::on_hello` or one bound of its log, and the test of that check goes red.
+rpc-hello-floor-canary = []
+rpc-hello-short-canary = []
+rpc-hello-rate-canary = []
+rpc-hello-log-canary = []
+
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

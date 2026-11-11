@@ -325,6 +325,24 @@ pub struct Pending {
     pub ack_len: u8,
 }
 
+/// What a peer's authenticated Hellos have reached, and when a handshake
+/// last started for it: the state that outlives the pending slot.
+#[derive(Clone, Copy)]
+pub struct HelloFloor {
+    pub used: bool,
+    pub peer: NodeId,
+    /// A Hello of `peer` has been answered: `epoch` and `nonce` are its.
+    pub have: bool,
+    pub epoch: u32,
+    pub nonce: u64,
+    /// When the last key agreement for `peer` began (0: none).
+    pub dh_ns: u64,
+}
+
+impl HelloFloor {
+    pub const NONE: HelloFloor = HelloFloor { used: false, peer: 0, have: false, epoch: 0, nonce: 0, dh_ns: 0 };
+}
+
 impl Pending {
     /// An unused slot.
     pub const fn free() -> Pending {
