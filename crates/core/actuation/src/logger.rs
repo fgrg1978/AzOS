@@ -1278,6 +1278,7 @@ fn queue_push_n(recs: &[LogRecord], admit: Admit) -> Result<Pushed, Refused> {
 
 /// Does a queue at its limit refuse the record (the canaries make it answer as
 /// if it took it)?
+// REQ: SC-REC-001 SC-REC-002
 fn full_refuses() -> bool {
     !cfg!(feature = "durable-full-canary") && !LOG_CANARY_FULL_DROPS.load(Ordering::Relaxed)
 }
@@ -2225,6 +2226,7 @@ fn staged_durable(st: &mut Flush, n: usize) -> usize {
     n
 }
 
+// REQ: SC-REC-004
 /// Encode and write the staged batch, topped up from the queues, into the
 /// open file, retrying a short write, then fsync it. Records leave RAM only
 /// once an `Ok` fsync of a file that holds them covered them: a failed or
@@ -2475,6 +2477,7 @@ pub fn receipt_ages(device: u16, kind: u8) -> (u64, u64) {
     receipt_ages_at(device, kind, now_ticks())
 }
 
+// REQ: SC-REC-001 SC-REC-002 SC-REC-003
 /// Commit a write-ahead effect record (`effect_gate`) to this CPU's queue.
 ///
 /// `refusable`: the record may be refused (`EffectCommit::Full`, nothing
@@ -2600,6 +2603,7 @@ pub fn log_safety_violation_durable(
     logger_flush()
 }
 
+// REQ: SC-ESTOP-006
 /// Durably record the operator-release nonce floor `verify_operator_release`
 /// just accepted (persistence closes the replay
 /// window a captured signed release has across a reset; no TRNG on any
@@ -3286,6 +3290,7 @@ pub fn replay_boot(src: &mut dyn LogReplaySource) -> BootReplay {
     }
 }
 
+// REQ: SC-ESTOP-007
 /// Decide the boot latch alone — a thin wrapper over [`replay_boot`] kept for
 /// every existing caller (production and the host suite) that only ever
 /// needed the latch half of this answer.

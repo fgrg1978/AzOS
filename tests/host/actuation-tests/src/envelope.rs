@@ -74,6 +74,7 @@ fn records_of(rule: Rule, since: u64) -> u32 {
     n
 }
 
+// REQ: SC-GATE-005
 /// A sandboxed Domain (`delete` row `contained`) is refused every delete with a
 /// `Rule::EnvelopeDelete` record `[op, volume, level]` and a receipt `why`
 /// finds; the op is not run and nothing is queued on the ring. **Canary.**

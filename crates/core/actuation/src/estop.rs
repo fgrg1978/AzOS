@@ -31,6 +31,7 @@ pub fn estop_state() -> u32 {
     ESTOP_STATE.load(Ordering::Acquire)
 }
 
+// REQ: SC-ESTOP-001
 // REQ-008
 /// Activate remote emergency stop.
 pub fn estop_activate() {
@@ -76,6 +77,7 @@ pub fn estop_activate() {
     ESTOP_CLEARED_AT.store(0, Ordering::Release);
 }
 
+// REQ: SC-ESTOP-001
 /// Latch the envelope and stop everything that can move. **The one copy.**
 ///
 /// Every emergency stop in this kernel ends in these four calls, in this
@@ -166,6 +168,7 @@ pub fn note_refused_estop_clear() -> Option<u32> {
     }
 }
 
+// REQ: SC-ESTOP-002 SC-ESTOP-004
 /// Deactivate remote emergency stop. **Not `pub`** — see
 /// [`estop_release`]/[`ReleaseAuthority`] below:
 /// the companion may REQUEST a release, it may never CLEAR the
@@ -271,6 +274,7 @@ pub fn estop_cleared_at() -> u64 {
 // the latch as released when it was not. Callers in `crates/domains/robot/safety-core/src/frames.rs` are
 // responsible for this; see the two `PKT_MODE` dispatch sites.
 
+// REQ: SC-ESTOP-002
 /// Proof that the caller holds authority to release the e-stop latch.
 ///
 /// The single private field means this can only be constructed inside this
@@ -297,6 +301,7 @@ impl ReleaseAuthority {
     }
 }
 
+// REQ: SC-ESTOP-002
 // REQ-008
 /// Release the e-stop latch. **The only public way to clear it.**
 ///
@@ -309,6 +314,7 @@ pub fn estop_release(_proof: ReleaseAuthority) {
     estop_deactivate_unchecked(None);
 }
 
+// REQ: SC-ESTOP-004
 /// [`estop_release`] for the arming `seen` ([`estop_state`], read before the
 /// proof was verified): `false`, with the latch untouched, when a latch event
 /// has landed since, because the operator signed for an earlier arming.
@@ -668,6 +674,7 @@ pub const RELEASE_CAUSE_KEY_CHANGED: u64 = 3;
 /// recorder being active and refusing the write.
 pub const RELEASE_CAUSE_KEY_NOT_DURABLE: u64 = 4;
 
+// REQ: SC-ESTOP-005
 /// Build the exact bytes an operator signs to authorise one release of
 /// `target` on the robot `device` names ([`RELEASE_MSG_LEN`] has the layout).
 fn release_message(target: ReleaseTarget, device: &[u8; RELEASE_DEVICE_ID_BYTES], nonce: u64) -> [u8; RELEASE_MSG_LEN] {
@@ -812,6 +819,7 @@ pub fn verify_operator_release_of(
     verify_operator_release_for(azos_limits::BUILD_TYPE_DEV, target, nonce, sig)
 }
 
+// REQ: SC-ESTOP-002 SC-ESTOP-005
 /// [`verify_operator_release_of`] for an explicit build type: `dev_build` is
 /// Kconfig `BUILD_TYPE_DEV`. The seam the host tests drive to state both
 /// builds' behaviour in one binary.
@@ -841,6 +849,7 @@ fn device_for(dev_build: bool) -> Result<[u8; RELEASE_DEVICE_ID_BYTES], ReleaseD
     }
 }
 
+// REQ: SC-ESTOP-003 SC-ESTOP-006
 /// The checks every warrant passes, in their order: the signature over `msg`
 /// first, then the nonce strictly newer than the floor, the floor written
 /// durably before it moves in memory, and the recorder required outside a

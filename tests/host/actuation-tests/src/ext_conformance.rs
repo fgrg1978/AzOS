@@ -287,6 +287,7 @@ fn check_serves_the_kinds_its_providers_own(m: &'static Manifest) {
     }
 }
 
+// REQ: SC-ESTOP-001
 fn check_latch_runs_the_providers_after_the_latch_store(m: &'static Manifest) {
     let _g = fresh();
     install(m);

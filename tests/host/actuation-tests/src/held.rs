@@ -176,6 +176,7 @@ fn answers() -> bool {
     effect_gate::issue(&effect(Class::Reversible, 9), &timing(), || ((), true)).is_ok()
 }
 
+// REQ: SC-GATE-007
 #[test]
 fn a_stop_does_not_lift_the_hold_however_long_it_lasts() {
     let _g = fresh();
@@ -193,6 +194,7 @@ fn a_stop_does_not_lift_the_hold_however_long_it_lasts() {
     }
 }
 
+// REQ: SC-SAFE-002
 #[test]
 fn a_release_inside_the_minimum_hold_is_refused_and_keeps_the_warrant() {
     let _g = fresh();
@@ -216,6 +218,7 @@ fn a_release_inside_the_minimum_hold_is_refused_and_keeps_the_warrant() {
     assert!(!safe_state::held(KIND_MOTOR, 1));
 }
 
+// REQ: SC-SAFE-002
 #[test]
 fn a_release_without_a_valid_warrant_is_refused() {
     let _g = fresh();
@@ -262,6 +265,7 @@ fn a_release_without_a_valid_warrant_is_refused() {
     assert!(!answers());
 }
 
+// REQ: SC-SAFE-002
 #[test]
 fn a_warranted_release_after_the_minimum_hold_lifts_it() {
     let _g = fresh();

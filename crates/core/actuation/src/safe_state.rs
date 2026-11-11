@@ -185,6 +185,7 @@ fn held_cell(kind: u8, subject: u16) -> Option<&'static AtomicU64> {
     HELD_SINCE.get(kind as usize)?.get(subject as usize)
 }
 
+// REQ: SC-GATE-007
 /// Does the device sit in its safe state after a missed deadline?
 pub fn held(kind: u8, subject: u16) -> bool {
     matches!(held_cell(kind, subject), Some(c) if c.load(Ordering::Acquire) != 0)
@@ -218,6 +219,7 @@ pub enum ReleaseError {
     NoWarrant(ReleaseDenial),
 }
 
+// REQ: SC-SAFE-002
 /// Lift the hold of device `subject` of `kind`, with the operator's signed
 /// warrant (`nonce`, `sig`: the message and the key of the e-stop release).
 ///
@@ -494,6 +496,7 @@ pub fn complete(t: Ticket) -> bool {
     false
 }
 
+// REQ: SC-SAFE-001
 /// The system watchdog's pass: drive every device whose watched effect is
 /// overdue at `now` (timer ticks) to its safe state. Returns how many.
 /// Called from the watchdog's task, never from an interrupt.
@@ -522,6 +525,7 @@ pub fn watching() -> usize {
     TABLE.iter().filter(|s| s.state.load(Ordering::Relaxed) & 3 != FREE).count()
 }
 
+// REQ: SC-SAFE-001
 /// Drive the device of `w` to its safe state. `false` when the kind has no
 /// driver, or it refused.
 fn drive_safe(w: &Watched) -> bool {
@@ -544,6 +548,7 @@ fn handle_miss(w: &Watched) {
     );
 }
 
+// REQ: SC-GATE-007
 /// An effect asked for a device held in its safe state: refused. The receipt
 /// is a `Rule::SafeState` record; 0 when decision records are off.
 pub fn refuse_held(e: &Effect) -> u64 {

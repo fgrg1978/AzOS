@@ -417,6 +417,7 @@ fn unrecorded(e: &Effect) {
 /// `why`: the one place they are decided, so the refusal [`issue`] writes and
 /// the receipt [`dry_run`] returns are the same record. `at` is the refusing
 /// queue's index (bits 32..) and length (bits 0..31) for `RingFull`.
+// REQ: SC-GATE-005 SC-GATE-006 SC-GATE-007
 fn refusal_parts(e: &Effect, t: &Timing, why: Why, at: u64) -> (Rule, u32, [u64; 3]) {
     let effect = (e.kind as u64) << 8 | e.class as u64;
     match why {
@@ -452,6 +453,7 @@ fn refusal_parts(e: &Effect, t: &Timing, why: Why, at: u64) -> (Rule, u32, [u64;
 
 /// Write the refusal record of `e` and return its receipt (`at`: see
 /// [`refusal_parts`]).
+// REQ: SC-GATE-003
 fn refuse(e: &Effect, t: &Timing, why: Why, at: u64) -> Refusal {
     let (rule, subject, n) = refusal_parts(e, t, why, at);
     Refusal { receipt: azos_decision::record_receipt(rule, Verdict::Refuse, subject, n), why }
@@ -466,6 +468,7 @@ fn provenance(tid: u32) -> (u32, u8) {
     }
 }
 
+// REQ: SC-GATE-001
 /// Issue an effect of a kind the robot provider owns (a payload actuator, an
 /// ESC channel) with no deadline and no safe-state entry: its record is
 /// committed, then `op` runs. `false` when no provider serves `kind` or the
@@ -484,6 +487,7 @@ pub fn issue_served(e: &Effect, op: &mut dyn FnMut() -> bool) -> bool {
     issue(e, &Timing::NONE, || ((), op())).is_ok()
 }
 
+// REQ: SC-GATE-004
 /// The record's publish is a release store to RAM; the op's MMIO store that
 /// follows is not ordered after it on aarch64 or riscv64 without this.
 #[cfg(not(feature = "effect-issue-before-commit-canary"))]
@@ -539,6 +543,7 @@ pub fn record(e: &Effect) -> Result<(), Refusal> {
     issue(e, &Timing::NONE, || ((), true))
 }
 
+// REQ: SC-GATE-001 SC-GATE-002 SC-GATE-003 SC-GATE-005 SC-GATE-006 SC-GATE-007 SC-REC-003
 /// Issue `e`: commit its record, then run `op` (the device write) and return
 /// its result; or refuse, without running `op`.
 ///

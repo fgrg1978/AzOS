@@ -63,6 +63,7 @@ fn run(e: &Effect, ran: &AtomicU32) -> Result<(), effect_gate::Refusal> {
     effect_gate::issue(e, &Timing::NONE, || { ran.fetch_add(1, Ordering::SeqCst); ((), true) })
 }
 
+// REQ: SC-GATE-005
 /// A planner whose own class is `full` but whose data came from the agent is
 /// held to the agent's slow envelope: a duty above the slow ceiling (30 %) is
 /// refused with one `provenance-meet` record `[contributors, label, meet]`
@@ -112,6 +113,7 @@ fn the_agent_alone_is_held_to_its_own_envelope() {
     run(&motor(COMPANION, Class::Reversible, 20), &ran).expect("20 % fits");
 }
 
+// REQ: SC-GATE-001 SC-GATE-005
 /// A stop is never refused by provenance, whatever the label and however hard
 /// it brakes (`a1` is the strength): a task entitled to drive must always be
 /// able to stop. **Canary.** Check provenance before the class match in

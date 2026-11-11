@@ -3418,6 +3418,7 @@ mod estop_release_race {
                    "mid-release the latch must still hold and the stamp must be the release's");
     }
 
+    // REQ: SC-ESTOP-004
     /// **A warrant clears only the arming it was checked against.** The word
     /// is read before the verify window; a latch from any source inside it
     /// makes the release fail and leaves the latch armed.

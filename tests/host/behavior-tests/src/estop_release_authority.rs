@@ -114,6 +114,7 @@ fn reset() -> super::flight_recorder::RecorderGuard {
     g
 }
 
+// REQ: SC-ESTOP-002
 /// **The core of the rule.** A bare `PKT_MODE`/`MODE_ID_ESTOP_RESET`
 /// request — no proof attached — must never itself be able to produce a
 /// `ReleaseAuthority`. `crates/domains/robot/safety-core/src/frames.rs` treats a payload shorter than
@@ -137,6 +138,7 @@ fn a_bare_request_does_not_clear_the_latch() {
     assert!(estop_is_active(), "a bare request must leave the latch exactly as armed as it found it");
 }
 
+// REQ: SC-ESTOP-002
 /// **The positive half.** A correctly-signed, fresh-nonce proof from the
 /// provisioned operator key must verify and must actually clear the latch
 /// through `estop_release`.
@@ -157,6 +159,7 @@ fn a_valid_operator_signature_releases_the_latch() {
     assert!(!estop_is_active(), "a verified operator proof must clear the latch");
 }
 
+// REQ: SC-ESTOP-002
 /// **Fail-closed: no key provisioned.** Even a signature that would verify
 /// under SOME key must be refused when no operator key has ever been loaded
 /// — this is what makes an unprovisioned robot safe rather than merely
@@ -186,6 +189,7 @@ fn an_all_zero_key_is_rejected_not_installed() {
     assert!(!operator_authority_provisioned(), "and must NOT become the provisioned key");
 }
 
+// REQ: SC-ESTOP-002
 /// **A forged proof — wrong key — is refused with the shared denial.** Signed
 /// by a real Ed25519 key, over the exact right message, but not the
 /// provisioned operator's key. `crates/domains/robot/safety-core/src/frames.rs` records this under the SAME
@@ -225,6 +229,7 @@ fn a_signature_for_a_different_nonce_is_refused() {
     assert_eq!(err, ReleaseDenial::BadOrReplayedProof);
 }
 
+// REQ: SC-ESTOP-003
 // REQ-008
 /// **Replay.** The same (nonce, signature) pair accepted once must be refused
 /// the second time it is offered, even though the signature is genuinely
@@ -250,6 +255,7 @@ fn a_replayed_release_is_refused() {
     assert!(estop_is_active(), "a replayed proof must not clear the latch");
 }
 
+// REQ: SC-ESTOP-003
 // REQ-008
 /// A strictly older nonce than one already accepted must be refused even
 /// with a fresh, correctly-signed message — the floor never goes backwards.
@@ -293,6 +299,7 @@ impl super::logger::LogReplaySource for Replay {
     fn close(&mut self) {}
 }
 
+// REQ: SC-ESTOP-007
 /// **The property this module's header did not yet cover: a captured proof
 /// must not replay across a RESET, not just within one boot.** `RELEASE_NONCE_FLOOR` was a plain in-process counter;
 /// it is closed by persisting every accepted nonce through the
@@ -361,6 +368,7 @@ fn receipt_since(before: u64) -> Option<azos_decision::Record> {
     if now == before { None } else { azos_decision::get(now) }
 }
 
+// REQ: SC-ESTOP-006
 /// **The refusal.** A release build with a valid, fresh proof and no active
 /// recorder: refused, the latch stays engaged, and a receipt says why. The
 /// refusal does not burn the nonce: the same proof is accepted once a
@@ -390,6 +398,7 @@ fn a_release_build_with_no_recorder_refuses_and_keeps_the_latch() {
     assert_eq!(rec.n, [RELEASE_CAUSE_NO_RECORDER, 0, 5], "cause, floor, nonce");
 }
 
+// REQ: SC-ESTOP-006
 /// A refusal on a release build must not move the nonce floor: the operator
 /// retries with the same proof once storage is up.
 #[test]
@@ -455,6 +464,7 @@ fn a_release_build_with_a_recorder_releases_as_before() {
     super::logger::logger_shutdown();
 }
 
+// REQ: SC-ESTOP-006
 /// A recorder that is active but cannot take the write still refuses, with
 /// its own cause on the receipt, in either build type.
 #[test]
@@ -665,6 +675,7 @@ fn rotate_by_a_torn_write() {
     fsmock::with(|r| { r.short_write_at = None; r.fail_write_at = None; });
 }
 
+// REQ: SC-ESTOP-007
 /// **A rotation carries the latch and the nonce floor into the new file.** A
 /// stop and an accepted release nonce are recorded in file 0, the recorder
 /// rotates, and a boot that finds only the newest file still starts latched
@@ -745,6 +756,7 @@ fn a_boot_that_installs_the_pinned_key_writes_the_pin_again() {
 // one release it was made for and nothing else.
 // ---------------------------------------------------------------------------
 
+// REQ: SC-ESTOP-005
 /// **A warrant signed for another robot does not release this one**, whatever
 /// else about it is right (the key, a fresh nonce), and it does not spend the
 /// nonce: this robot's own warrant with the same nonce still verifies.
@@ -775,6 +787,7 @@ fn a_warrant_for_another_robot_is_refused_and_spends_nothing() {
     assert!(!estop_is_active());
 }
 
+// REQ: SC-ESTOP-005
 /// **A warrant releases what it was signed for and nothing else.** A hold
 /// release of wheel 1 is not a latch release and not a release of wheel 0;
 /// a latch release is not a hold release. One nonce floor covers them all.
@@ -885,6 +898,7 @@ fn an_overwritten_stack_canary_latches_once_and_a_failsafe_record_latches() {
     assert_eq!(super::logger::estop_action_latches(ESTOP_ACTION_FLIGHT_FAILSAFE), Some(true));
 }
 
+// REQ: SC-ESTOP-004
 /// **A raced release has a code of its own**, distinct from a refused clear,
 /// and it latches. Canary `release-race-code-canary`: it reuses code 4.
 #[test]

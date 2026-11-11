@@ -322,6 +322,7 @@ pub(crate) mod tests {
         assert_eq!(logger_ring_len(), 0, "the flusher left records behind");
     }
 
+    // REQ: SC-GATE-002
     /// **The order.** Inside the device op, the record is already on the ring.
     /// Canary `effect-issue-before-commit-canary`: the op runs first, so the
     /// ring is still empty inside it and this goes red.
@@ -336,6 +337,7 @@ pub(crate) mod tests {
         }
     }
 
+    // REQ: SC-GATE-004
     /// **The device-store barrier.** The gate has fenced (`mmio::wmb`) by the
     /// time a reversible effect's op runs, and the record is on the ring then
     /// too. The barrier's own ordering is not observable on the host: the call
@@ -355,6 +357,7 @@ pub(crate) mod tests {
         assert!(seen.get().1 > 0, "and with no record on the ring");
     }
 
+    // REQ: SC-GATE-002
     /// The payload round-trips through the ring and the medium, and says what
     /// was asked.
     #[test]
@@ -374,6 +377,7 @@ pub(crate) mod tests {
     /// constant, and a test that read it would agree with the canary.
     const LIMIT: usize = LOG_QUEUE_CAPACITY - QUEUE_SAFETY_RESERVE;
 
+    // REQ: SC-GATE-003
     /// **Full ring.** Effects are admitted up to the limit; the next one is
     /// refused with a receipt that `why` can look up, the op does not run,
     /// nothing was evicted or counted dropped, and everything committed is on
@@ -408,6 +412,7 @@ pub(crate) mod tests {
         issue0(&effect(Class::Reversible, 1000), || ()).expect("the drained ring admits effects again");
     }
 
+    // REQ: SC-GATE-001 SC-REC-002
     /// **A stop is never refused, and is recorded.** With the effect limit
     /// reached, a safe effect still reaches the device, and its record takes a slot of the safety reserve: no committed
     /// effect record is evicted to make room, and the record reaches the
@@ -435,6 +440,7 @@ pub(crate) mod tests {
         assert_eq!(tags, want, "recording a stop evicted an effect record, or the stop has no record");
     }
 
+    // REQ: SC-REC-002
     /// **A loop of stops cannot take the e-stop's slots.** Every queue at its
     /// effect limit, then far more stops than the reserves hold: a stop whose
     /// queue is at its stop limit spills to the next queue, the stops fill each
@@ -481,6 +487,7 @@ pub(crate) mod tests {
         assert_eq!(tags, want_tags, "an effect record was evicted");
     }
 
+    // REQ: SC-REC-001
     /// **Never dropped.** Ordinary records that overrun the queue are refused
     /// (counted) and evict nothing, a committed effect record least of all:
     /// every one of them is on the medium afterwards.
@@ -751,6 +758,7 @@ pub(crate) mod tests {
         assert_eq!(medium::class_seen().0, 0);
     }
 
+    // REQ: SC-REC-002
     /// **Only safety records use the reserve.** The same queue at its limit:
     /// a record that does not decide the latch (an
     /// envelope refusal, a commander-lost stop, the boot self-check's
@@ -820,6 +828,7 @@ pub(crate) mod tests {
         assert_eq!(tags, (100..100 + LIMIT as u32).collect::<Vec<_>>(), "an effect record was evicted");
     }
 
+    // REQ: SC-REC-002
     /// **Ordinary records stop at the limit.** A queue of ordinary records
     /// never holds more than the limit: the newest is refused (counted)
     /// rather than a reserve slot used, and the e-stop still finds its slot.
@@ -837,6 +846,7 @@ pub(crate) mod tests {
         assert_eq!(logger_analytics().events_dropped, dropped0);
     }
 
+    // REQ: SC-GATE-003
     /// **Queue full, per CPU.** CPU 0's queue at its effect limit refuses the
     /// next effect on CPU 0 with a receipt (its op does not run), while CPU
     /// 1's queue still admits one; the latching e-stop on CPU 0 still finds
@@ -871,6 +881,7 @@ pub(crate) mod tests {
         assert_eq!(estop_details(&files), vec![0xF0]);
     }
 
+    // REQ: SC-REC-004
     /// **Flush after a crash.** A real-time caller's latch record (CPU 1,
     /// between ordinary records of CPU 0) is queued; the flusher's pass is cut
     /// at each step of its write and sync in turn. RAM survives the fault
@@ -970,6 +981,7 @@ pub(crate) mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Op { Reversible, Stop, Ordinary, Estop, Release, DurableRt, DurableNonRt, Flush }
 
+    // REQ: SC-REC-001
     /// **1000 random sequences: no committed effect record is ever lost.**
     /// Each sequence interleaves reversible and safe effects, ordinary
     /// records, latching and releasing e-stops (plain, durable from a
@@ -1088,6 +1100,7 @@ pub(crate) mod tests {
         medium::step();
     }
 
+    // REQ: SC-REC-003
     /// **Power cut, ×1000.** Each iteration issues one effect (any class) on
     /// a recorder that may already hold other effects, then runs the flusher
     /// once, and cuts the power at a random step of that run: before or after
@@ -1197,6 +1210,7 @@ pub(crate) mod tests {
         Effect { kind, class, subject: 2, tid: 9, a0: tag, a1: 0 }
     }
 
+    // REQ: SC-GATE-002
     /// **A payload or ESC write is the gate's op and runs after its record.**
     /// Canary `effect-issue-before-commit-canary`: the op first, the ring still
     /// empty inside it.
@@ -1222,6 +1236,7 @@ pub(crate) mod tests {
             (effect_gate::KIND_ESC, Class::Safe), (effect_gate::KIND_ESC, Class::Reversible)]);
     }
 
+    // REQ: SC-GATE-004
     /// A stop is fenced like any effect. Canary `effect-wmb-canary`.
     #[test]
     fn a_safe_op_runs_after_the_gate_fenced_its_record() {
@@ -1233,6 +1248,7 @@ pub(crate) mod tests {
         assert!(seen.get() > before, "a stop ran with no fence after its record");
     }
 
+    // REQ: SC-GATE-001 SC-GATE-003
     /// On a full ring the pump or throttle that would start is refused with its
     /// write not run; the one that stops always runs.
     #[test]
@@ -1254,6 +1270,7 @@ pub(crate) mod tests {
         assert!(stopped && ran.load(Ordering::Relaxed) == 1, "a full ring stopped a pump stop");
     }
 
+    // REQ: SC-GATE-001
     /// **A stop is never refused for want of a provider.** The robot manifest
     /// may install later than a stop is asked: a Safe effect of an unserved kind
     /// still records and runs. Canary `unserved-safe-canary`: it is refused.

@@ -140,6 +140,7 @@ fn ring3_timing() -> Timing {
     Timing { placement_ns: 800_000, ..kernel_timing() }
 }
 
+// REQ: SC-GATE-006
 #[test]
 fn an_unreachable_deadline_is_refused_with_a_receipt_and_nothing_is_issued() {
     let _g = fresh();
@@ -179,6 +180,7 @@ fn an_unreachable_deadline_is_refused_with_a_receipt_and_nothing_is_issued() {
     assert_eq!(safe_state::watching(), 0);
 }
 
+// REQ: SC-SAFE-001
 #[test]
 fn a_stalled_kernel_hosted_driver_reaches_its_safe_state_with_one_record() {
     let _g = fresh();
@@ -300,6 +302,7 @@ fn an_effect_that_commits_in_time_leaves_no_trace() {
     assert!(records(base, Rule::Compensation).is_empty());
 }
 
+// REQ: SC-SAFE-001
 #[test]
 fn a_missed_deadline_is_handled_by_exactly_one_party() {
     let _g = fresh();
@@ -348,6 +351,7 @@ fn a_missed_deadline_is_handled_by_exactly_one_party() {
     assert_eq!(total_records, 300);
 }
 
+// REQ: SC-GATE-007
 #[test]
 fn a_held_device_takes_stops_only_and_a_stop_does_not_release_it() {
     let _g = fresh();
