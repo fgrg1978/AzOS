@@ -169,25 +169,33 @@ pub trait TrustedKeys {
     fn is_empty(&self) -> bool;
 }
 
+// `#[inline]`: a build that embeds no key must see `is_empty` as a constant, so
+// the update paths it can never take are not linked.
 impl TrustedKeys for [u8; KEY_LEN] {
+    #[inline]
     fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]> {
         (!TrustedKeys::is_empty(self) && ct_eq(id, &key_id(SigAlg::CONFIGURED.id(), self))).then_some(self)
     }
+    #[inline]
     fn verify_any(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool {
         !TrustedKeys::is_empty(self) && alg.verify(self, msg, sig)
     }
+    #[inline]
     fn is_empty(&self) -> bool {
         self.iter().all(|&b| b == 0)
     }
 }
 
 impl<T: TrustedKeys + ?Sized> TrustedKeys for &T {
+    #[inline]
     fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]> {
         (**self).key_by_id(id)
     }
+    #[inline]
     fn verify_any(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool {
         (**self).verify_any(alg, msg, sig)
     }
+    #[inline]
     fn is_empty(&self) -> bool {
         (**self).is_empty()
     }
