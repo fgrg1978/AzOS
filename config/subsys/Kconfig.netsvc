@@ -342,7 +342,8 @@ config SSHD
       socket: NODE_LISTEN and NODE_ACCEPT on a Cap<Socket>) and speaks SSH-2
       with nothing downloaded: key exchange curve25519-sha256, host key
       ssh-ed25519, cipher chacha20-poly1305@openssh.com, all from the in-tree
-      crypto crate. Strict key exchange is offered and enforced.
+      crypto crate. Strict key exchange is offered, and enforced for a client
+      that offers it; SSHD_REQUIRE_STRICT_KEX refuses one that does not.
 
       There are no passwords and no keyboard-interactive login. A login is a
       signature by an ssh-ed25519 key that the signed topology lists in a
