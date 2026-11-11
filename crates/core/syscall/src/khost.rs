@@ -299,8 +299,7 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
         if azos_common::devgen::tracked(key) && device_moved(key, &ext) && !cfg!(feature = "device-gen-unchecked-canary") {
             // A stop must still reach the wheel through a capability of the
             // wheel as it was: the ops that can be one pass, recorded, and the
-            // effect gate refuses what is not toward rest (`device_stale`,
-            // `motor_host::through_gate`). Every other op is refused here.
+            // effect gate refuses what is not toward rest (`motor_host::effect_authority`). Every other op is refused here.
             if !stop_capable(key, op) || cfg!(feature = "device-gen-stop-refused-canary") {
                 return Some(Err(azos_ipc::cap::CapError::Stale));
             }
@@ -331,7 +330,7 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
 /// capability reads as generation 0 without it, and comparing that with a
 /// bumped device would refuse every capability of the wheel for good.
 /// Canary `device-gen-without-ext-canary`: compared without the stamp.
-fn device_moved(key: u16, ext: &azos_ipc::cap::CapExt) -> bool {
+pub(crate) fn device_moved(key: u16, ext: &azos_ipc::cap::CapExt) -> bool {
     (azos_ipc::cap::SLOT_EXT || cfg!(feature = "device-gen-without-ext-canary"))
         && ext.gen != azos_common::devgen::current(key, ext.badge)
 }
@@ -355,16 +354,6 @@ fn note_stale_stop(tid: u32) {
         tid,
         [azos_abi::cap::ty::ENDPOINT.denial_code() as u64, azos_ipc::cap::CapError::Stale.code() as u64, 1],
     );
-}
-
-/// Does the capability `ep` in `tid`'s table name a device of `key` as it was
-/// (its stamp is not the device's current generation)? What the effect gate's
-/// caller asks for an effect that is not a stop.
-pub fn device_stale(key: u16, tid: u32, ep: u32) -> bool {
-    azos_ipc::cap_store::read_table(tid, |t| {
-        t.ext_of(azos_abi::cap::CapHandle(ep)).is_some_and(|e| device_moved(key, &e))
-    })
-    .unwrap_or(false)
 }
 
 /// What a call answers when [`admit`] refused it: `-ECAPSTALE` for a

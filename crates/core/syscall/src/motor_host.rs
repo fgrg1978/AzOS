@@ -421,22 +421,8 @@ fn through_gate<R>(e: &MotorEffect, op: impl FnOnce() -> (R, bool)) -> Result<R,
     // A quota counts the effects that reach the gate: a reversible one takes a
     // count (or is refused when the quota is spent), a stop takes none and is
     // never refused (a spent quota is recorded as an overrun).
-    // A capability of a wheel as it was (the wheel was wired again since)
-    // carries out a stop and nothing else.
-    if e.ep != 0
-        && !e.toward_safe
-        && !cfg!(feature = "device-gen-unchecked-canary")
-        && crate::khost::device_stale(azos_devif::key::MOTOR, e.tid, e.ep)
-    {
-        crate::handlers::note_typed_denial_for(e.tid, azos_abi::cap::ty::ENDPOINT, azos_ipc::cap::CapError::Stale);
-        return Err(Unissued::Refused);
-    }
     if e.ep != 0 {
-        let h = azos_abi::cap::CapHandle(e.ep);
-        let charged = azos_ipc::cap_store::read_table(e.tid, |t| t.charge_effect(h, e.toward_safe));
-        if matches!(charged, Some(Err(_))) {
-            return Err(Unissued::Refused);
-        }
+        effect_authority(e)?;
     }
     let Some(gate) = EFFECT_GATE.get() else {
         return Ok(op().0);
@@ -449,6 +435,32 @@ fn through_gate<R>(e: &MotorEffect, op: impl FnOnce() -> (R, bool)) -> Result<R,
     match out {
         Some(r) if issued => Ok(r),
         _ => Err(Unissued::Refused),
+    }
+}
+
+/// The capability an effect came through: a wheel as it was (wired again since)
+/// carries out a stop and nothing else, and a reversible effect takes one
+/// count of its quota. Not generic and not inlined: `through_gate` is
+/// instantiated once an op, and this holds the table read once.
+#[inline(never)]
+fn effect_authority(e: &MotorEffect) -> Result<(), Unissued> {
+    let h = azos_abi::cap::CapHandle(e.ep);
+    let checked = azos_ipc::cap_store::read_table(e.tid, |t| {
+        if !e.toward_safe
+            && !cfg!(feature = "device-gen-unchecked-canary")
+            && t.ext_of(h).is_some_and(|x| crate::khost::device_moved(azos_devif::key::MOTOR, &x))
+        {
+            return Err(azos_ipc::cap::CapError::Stale);
+        }
+        t.charge_effect(h, e.toward_safe)
+    });
+    match checked {
+        Some(Err(azos_ipc::cap::CapError::Stale)) => {
+            crate::handlers::note_typed_denial_for(e.tid, azos_abi::cap::ty::ENDPOINT, azos_ipc::cap::CapError::Stale);
+            Err(Unissued::Refused)
+        }
+        Some(Err(_)) => Err(Unissued::Refused),
+        _ => Ok(()),
     }
 }
 

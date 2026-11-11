@@ -992,13 +992,28 @@ pub fn get_call<T: CapTarget>(tid: u32, cap: Cap<T>, need: CapPerms) -> Result<(
 
 /// Give back the use [`charge_call`] took ([`CapTable::refund_use`]).
 pub fn refund_call(tid: u32, handle: CapHandle) {
-    let _ = read_table(tid, |t| t.refund_use(handle));
+    let _ = call_quota(tid, handle, true);
 }
 
 /// Take the pending `QUOTA` use of a call to a task-hosted endpoint
 /// ([`CapTable::charge_call`]).
 pub fn charge_call(tid: u32, handle: CapHandle) -> Result<(), CapError> {
-    read_table(tid, |t| t.charge_call(handle)).unwrap_or(Err(CapError::Stale))
+    call_quota(tid, handle, false)
+}
+
+/// The one table read behind [`charge_call`] and [`refund_call`], out of line
+/// so the read is instantiated once.
+#[inline(never)]
+fn call_quota(tid: u32, handle: CapHandle, give_back: bool) -> Result<(), CapError> {
+    read_table(tid, |t| {
+        if give_back {
+            t.refund_use(handle);
+            Ok(())
+        } else {
+            t.charge_call(handle)
+        }
+    })
+    .unwrap_or(Err(CapError::Stale))
 }
 
 /// Run `f` on `tid`'s table **for reading**, without its lock when Kconfig
