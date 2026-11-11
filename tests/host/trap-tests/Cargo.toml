@@ -13,7 +13,7 @@ description = "Host-side tests for the generic trap layer (kernel/src/trap) and 
 azos_abi = { path = "../../../crates/core/abi" }
 azos_limits = { path = "../../../crates/core/limits" }
 # `domain.rs` (pulled by path) writes its refusal receipts through the ring.
-azos_decision = { path = "../../../crates/core/decision", features = ["on"] }
+azos_decision = { path = "../../../crates/core/decision", features = ["on", "durable"] }
 azos_chaos = { path = "../../../crates/core/chaos" }
 # `domain.rs`'s read-only-after-boot hook (`ro_hook!`).
 azos_common = { path = "../../../crates/core/common" }
@@ -40,6 +40,10 @@ boot-selftests = []
 # chaos); never enabled here.
 ktest = []
 chaos = []
+# domain.rs (pulled in): the pledge refusal bucket is the task, not the Domain.
+pledge-per-tid-canary = []
+# decision (azos_decision/pledge-refuse-paced-canary): a first pledge refusal is paced too.
+pledge-refuse-paced-canary = ["azos_decision/pledge-refuse-paced-canary"]
 # The kernel's canary in the pulled-in `fault.rs`: a memory-limit demand fault
 # killed as SIGSEGV with no record.
 mm-quota-as-segv-canary = []

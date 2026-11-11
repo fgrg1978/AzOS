@@ -1460,7 +1460,7 @@ mod deny_receipts {
             record(Rule::Pledge, Verdict::Deny, tid, [0b101, 1, 7]);
         }
         let durable = GOT.lock().unwrap().iter().filter(|r| r.0 == Rule::Pledge as u8 && r.2 == tid).count() as u64;
-        assert_eq!(durable, BURST, "the burst of refusals, not only the first");
+        assert_eq!(durable, BURST + 1, "the first refusal (never paced) and the burst of denials");
         assert_eq!(reports(tid), vec![[Rule::Pledge as u64, 1, 1]], "the start of the run is reported at once");
     }
 

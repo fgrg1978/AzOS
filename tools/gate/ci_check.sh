@@ -13852,6 +13852,10 @@ host_job host_canary_row "net: gate unset record canary" net-tests egress-gate-u
     a_domain_sending_with_no_gate_leaves_one_record_that_nothing_was_asked
 host_job host_canary_row "pledge: refusals past the first durable canary" sched-policy-tests pledge-unpaced-canary \
     a_pledge_refusal_flood_is_durable_to_the_burst_and_reported
+host_job host_canary_row "pledge: bucket per Domain canary" trap-tests pledge-per-tid-canary \
+    threads_of_one_domain_share_the_pledge_refusal_burst
+host_job host_canary_row "pledge: first refusal never paced canary" trap-tests pledge-refuse-paced-canary \
+    the_first_refusal_of_a_new_bit_is_durable_after_a_flood
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back

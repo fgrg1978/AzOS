@@ -1047,7 +1047,7 @@ pub fn enter(key: Key, tid: u32, nr: u64, case: u8, bit: u8) -> bool {
     if azos_limits::DOMAIN_ENTRY_COUNTERS {
         d.entries[(case as usize).min(CASES)].fetch_add(1, Ordering::Relaxed);
     }
-    judge(d, tid, Door::Trap, nr, bit)
+    judge(d, key, tid, Door::Trap, nr, bit)
 }
 
 /// The pledge mask's judgment of one operation that is not a trap of its own: a
@@ -1059,7 +1059,7 @@ pub fn enter(key: Key, tid: u32, nr: u64, case: u8, bit: u8) -> bool {
 /// that names no Domain refuses nothing.
 pub fn admit(key: Key, tid: u32, nr: u64, bit: u8) -> bool {
     match DOMAINS.get(index(key)).filter(|_| key != NONE) {
-        Some(d) => judge(d, tid, Door::Ring, nr, bit),
+        Some(d) => judge(d, key, tid, Door::Ring, nr, bit),
         None => true,
     }
 }
@@ -1067,12 +1067,12 @@ pub fn admit(key: Key, tid: u32, nr: u64, bit: u8) -> bool {
 /// The mask against one bit: the common case (a Domain nobody narrowed) is one
 /// relaxed load and a compare.
 #[inline(always)]
-fn judge(d: &Domain, tid: u32, door: Door, nr: u64, bit: u8) -> bool {
+fn judge(d: &Domain, key: Key, tid: u32, door: Door, nr: u64, bit: u8) -> bool {
     let mask = d.pledge.load(Ordering::Relaxed);
     if mask == PLEDGE_ALL || mask >> bit & 1 != 0 {
         return true;
     }
-    refuse(d, mask, tid, door, nr, bit);
+    refuse(d, key, mask, tid, door, nr, bit);
     false
 }
 
@@ -1086,10 +1086,13 @@ fn judge(d: &Domain, tid: u32, door: Door, nr: u64, bit: u8) -> bool {
 /// ([`admit`]), neither of which holds a spinlock.
 #[cold]
 #[inline(never)]
-fn refuse(d: &Domain, mask: u32, tid: u32, door: Door, nr: u64, bit: u8) {
+fn refuse(d: &Domain, key: Key, mask: u32, tid: u32, door: Door, nr: u64, bit: u8) {
     let first = d.refused.fetch_or(1 << bit, Ordering::Relaxed) >> bit & 1 == 0;
     let verdict = if first { Verdict::Refuse } else { Verdict::Deny };
-    azos_decision::record(Rule::Pledge, verdict, tid, [u64::from(mask), door.refused(), nr]);
+    // The durable bucket is the Domain's, as `handlers::durable_bucket`: N threads
+    // of one program share one burst. Canary `pledge-per-tid-canary`: the task's.
+    let bucket = if cfg!(feature = "pledge-per-tid-canary") { tid } else { key };
+    azos_decision::record_keyed(Rule::Pledge, verdict, tid, bucket, [u64::from(mask), door.refused(), nr]);
 }
 
 /// Why [`pledge_narrow`] changed nothing.

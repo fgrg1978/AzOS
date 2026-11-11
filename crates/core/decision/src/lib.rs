@@ -1945,9 +1945,12 @@ fn record_full(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64;
     // authority, so it is kept whole in the journal and on the medium like a
     // refusal is. So is every login verdict: a session opened is as much an
     // audit record as an attempt refused.
+    // The first refusal of a pledge bit is a `Refuse` and is never held back by
+    // the bucket a `Deny` flood emptied (canary `pledge-refuse-paced-canary`).
     let paced = DURABLE
         && matches!(verdict, Verdict::Refuse | Verdict::Deny)
         && rule.caller_paced()
+        && (cfg!(feature = "pledge-refuse-paced-canary") || !(matches!(rule, Rule::Pledge) && matches!(verdict, Verdict::Refuse)))
         && !PACE_OFF.load(Ordering::Relaxed);
     let mut to_sink = DURABLE
         && !paced
