@@ -2267,3 +2267,47 @@ pub fn sleep_until_abs_ns(deadline_ns: u64) {
         }
     }
 }
+
+// ── The deadline chain's Linux lanes ───────────────────────────────────────
+
+/// `sched_setattr`: the only way to enter `SCHED_DEADLINE` (glibc has no
+/// wrapper). Needs `CAP_SYS_NICE`, and Linux's own admission can refuse it
+/// (`EBUSY`).
+pub const SYS_SCHED_SETATTR: usize = nr(274, 314);
+
+/// `SCHED_DEADLINE`, `linux/sched.h`.
+const SCHED_DEADLINE: u64 = 6;
+
+/// Put the calling task under `SCHED_DEADLINE` with `runtime_ns` of budget per
+/// `period_ns` and a relative deadline of `deadline_ns`: `struct sched_attr`
+/// (version 0, 48 bytes) as six little-endian words (`size`, `sched_policy`,
+/// `sched_flags`, `sched_nice`, `sched_priority`, `sched_runtime`,
+/// `sched_deadline`, `sched_period`). `Err` carries the kernel's negative
+/// errno.
+fn set_deadline(runtime_ns: u64, deadline_ns: u64, period_ns: u64) -> Result<(), i64> {
+    let attr: [u64; 6] = [48 | SCHED_DEADLINE << 32, 0, 0, runtime_ns, deadline_ns, period_ns];
+    // SAFETY: `attr` is the 48-byte `sched_attr` the call reads; pid 0 is the
+    // caller, flags 0.
+    match unsafe { syscall3(SYS_SCHED_SETATTR, 0, attr.as_ptr() as usize, 0) } {
+        0 => Ok(()),
+        e => Err(e as i64),
+    }
+}
+
+/// The Linux pair of the descriptor-form lanes, same labels as AzOS's
+/// (`vsbench_compare.sh` pairs lanes by label): `ipc-call-v2` is the pipe
+/// ping-pong of `pipe-pingpong` (8 bytes to a forked child and its answer
+/// back), `ipc-call-v2-dl` the same with the pinger under `SCHED_DEADLINE`
+/// (90 ms of budget in a 100 ms period and deadline, so a batch is not
+/// throttled). The deadline is the policy's own: nothing carries it to the
+/// child that answers, which is the point of the pair. A refusal (no
+/// `CAP_SYS_NICE`, Linux's admission) prints `could not set the scheduling
+/// policy rc=` and no number. The policy is put back to `SCHED_OTHER` after.
+pub fn dl_lanes(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
+    super::pipe_pingpong_with(abi, floor_ns, b"ipc-call-v2", || Ok(()));
+    super::pipe_pingpong_with(abi, floor_ns, b"ipc-call-v2-dl", || set_deadline(90_000_000, 100_000_000, 100_000_000));
+    // `sched_attr` with policy 0 (`SCHED_OTHER`), nice 0.
+    let other: [u64; 6] = [48, 0, 0, 0, 0, 0];
+    // SAFETY: `other` is the 48-byte `sched_attr` the call reads.
+    let _ = unsafe { syscall3(SYS_SCHED_SETATTR, 0, other.as_ptr() as usize, 0) };
+}

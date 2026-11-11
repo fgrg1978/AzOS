@@ -16,7 +16,7 @@
 
 use azos_libsys as sys;
 
-use crate::ipc_proto::{frame, port, ring, IPC_SENTINEL};
+use crate::ipc_proto::{frame, port, ring, v2, IPC_SENTINEL};
 
 /// Serve round trips until the sentinel arrives or `bound` are served.
 ///
@@ -78,6 +78,11 @@ pub fn serve_loop(bound: u64) -> ! {
             port_serve();
             continue;
         }
+        if w == v2::V2_SETUP {
+            sys::fast_ipc_reply(req.handle, [w.wrapping_add(1), 0, 0, 0]);
+            v2_serve();
+            continue;
+        }
         let answer = [w.wrapping_add(1), 0, 0, 0];
         // Answer the sentinel before leaving, so the client's last call
         // completes instead of failing on a vanished peer. It takes the
@@ -98,6 +103,29 @@ pub fn serve_loop(bound: u64) -> ! {
     sys::exit(0);
     #[allow(unreachable_code)]
     loop {}
+}
+
+/// The server side of the descriptor-form lanes: accept with a `MsgDesc`,
+/// answer `w + 1` with `SYS_IPC_REPLY`, until `V2_END`. The reply and the
+/// next accept are two calls here (the descriptor form has no reply-and-accept),
+/// which is what the lanes price. A poll with nothing queued yields.
+fn v2_serve() {
+    use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
+    loop {
+        let mut m = MsgDesc::default();
+        let h = sys::ipc_accept_v2(&mut m);
+        if h < 0 {
+            sys::yield_now();
+            continue;
+        }
+        let w = m.words[0];
+        let mut r = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+        r.words[0] = w.wrapping_add(1);
+        sys::ipc_reply_v2(h as u64, &r);
+        if w == v2::V2_END {
+            return;
+        }
+    }
 }
 
 /// The server side of `ipc-roundtrip-port`: the runtime on a port with only

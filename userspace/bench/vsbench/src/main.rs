@@ -285,6 +285,62 @@ fn port_roundtrip(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     report(abi, b"ipc-roundtrip-port", ticks, N_IPC, floor_ns);
 }
 
+/// The descriptor-form lanes, against the same peer as `ipc-roundtrip`
+/// (`ipc_proto::v2`): `ipc-call-v2` is a `SYS_IPC_CALL` with a `MsgDesc` and no
+/// deadline, `ipc-call-v2-dl` the same call with an absolute deadline one
+/// millisecond ahead, which the server's scheduling context is asked to admit
+/// (the server's row declares a per-call budget). Both are served by the
+/// descriptor accept and `SYS_IPC_REPLY`, so a round trip is the client's call
+/// plus the server's reply and its next accept: the figures are not those of
+/// `ipc-roundtrip`, which the register form's fast path serves. What they
+/// price is the work `call_v2` does on top of the register call, and the
+/// deadline's share of it. A failed call suppresses the line.
+#[cfg(feature = "azos")]
+fn v2_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
+    use azos_libsys as sys;
+    use ipc_proto::v2::{V2_END, V2_SETUP};
+    let mut spurious = 0u64;
+    if rt_retry(abi, peer, V2_SETUP, &mut spurious).is_err() {
+        abi.write(b"[VSBENCH] ipc-call-v2: the server took no V2_SETUP, no number\n");
+        return;
+    }
+    let ep = peer as u32;
+    let call = |val: u64, window_ns: u64| -> Result<(), i64> {
+        let mut m = sys::MsgDesc { version: sys::ipc_msg_abi::MSG_VERSION, n_words: 1, ..sys::MsgDesc::default() };
+        m.words[0] = val;
+        if window_ns != 0 {
+            m.deadline = sys::vdso_now_ns() + window_ns;
+        }
+        match sys::ipc_call_v2(ep, &mut m) {
+            0 if m.words[0] == val.wrapping_add(1) => Ok(()),
+            0 => Err(-1),
+            e => Err(e as i64),
+        }
+    };
+    for (name, window_ns) in [(&b"ipc-call-v2"[..], 0u64), (&b"ipc-call-v2-dl"[..], 1_000_000u64)] {
+        let mut bad = 0i64;
+        for i in 0..N_IPC_WARM {
+            if let Err(e) = call(i, window_ns) { bad = e; }
+        }
+        let ticks = batch(N_IPC, || {
+            if let Err(e) = call(1, window_ns) { bad = e; }
+        });
+        if bad != 0 {
+            abi.write(b"[VSBENCH] ");
+            abi.write(name);
+            abi.write(b": a call failed rc=");
+            put_i(abi, bad);
+            abi.write(b", no number\n");
+        } else {
+            report(abi, name, ticks, N_IPC, floor_ns);
+        }
+    }
+    if call(V2_END, 0).is_err() {
+        abi.write(b"[VSBENCH] ipc-call-v2: the server never left the descriptor loop\n");
+    }
+    abi.write(b"[VSBENCH] ipc-chain-3: no number on this ABI (the three-server chain needs two more server images); the chain is a ktest and the chaintest demonstrator\n");
+}
+
 /// Stop the `ipc-roundtrip` server with the sentinel, so it exits cleanly
 /// rather than being left blocked when this process does.
 ///
@@ -1333,6 +1389,17 @@ fn proc_lanes(abi: &(impl Abi + Proc), floor_ns: u64) {
 const N_PIPE_PP: u64 = 500;
 const N_PIPE_PP_WARM: u64 = 50;
 
+/// Stop the child of `pipe_pingpong_with` when the lane gives up before its
+/// first round trip, and close both ends.
+fn trip_sentinel(abi: &(impl Abi + Shell), w: u64, r: u64) {
+    let mut m = [0u8; 8];
+    if abi.fd_write(w, &IPC_SENTINEL.to_le_bytes()) == 8 {
+        let _ = read_full(abi, r, &mut m);
+    }
+    abi.fd_close(w);
+    abi.fd_close(r);
+}
+
 /// `pipe-pingpong`: 8 bytes to a FORKED child over one pipe
 /// and its answer back over another, the same code on both kernels. It is
 /// the cross-address-space ping-pong, and it is
@@ -1341,6 +1408,14 @@ const N_PIPE_PP_WARM: u64 = 50;
 /// The parent's context switches over the window are printed: both sides
 /// must BLOCK here, so about two per round trip at `-smp 1`.
 fn pipe_pingpong_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
+    pipe_pingpong_with(abi, floor_ns, b"pipe-pingpong", || Ok(()));
+}
+
+/// [`pipe_pingpong_lane`] under `label`, with `prep` run in the parent once the
+/// child exists (a scheduling policy cannot be set before the fork: a
+/// `SCHED_DEADLINE` task cannot fork). A `prep` that fails prints its reason
+/// and no number, never a silent zero.
+fn pipe_pingpong_with(abi: &(impl Abi + Proc + Shell), floor_ns: u64, label: &[u8], prep: impl FnOnce() -> Result<(), i64>) {
     let (a_r, a_w) = match abi.pipe_open() {
         Ok(p) => p,
         Err(e) => { fail_line(abi, b"pipe-pingpong pipe", e); return; }
@@ -1372,6 +1447,15 @@ fn pipe_pingpong_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
     }
     abi.fd_close(a_r);
     abi.fd_close(b_w);
+    if let Err(e) = prep() {
+        trip_sentinel(abi, a_w, b_r);
+        abi.write(b"[VSBENCH] ");
+        abi.write(label);
+        abi.write(b": could not set the scheduling policy rc=");
+        put_i(abi, e);
+        abi.write(b", no number\n");
+        return;
+    }
     let mut bad = 0u64;
     let mut trip = |v: u64| {
         let mut m = [0u8; 8];
@@ -1393,16 +1477,89 @@ fn pipe_pingpong_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
         fail_line(abi, b"pipe-pingpong wrong or missing answers", -(bad as i64));
         return;
     }
-    report(abi, b"pipe-pingpong", t, N_PIPE_PP, floor_ns);
+    report(abi, label, t, N_PIPE_PP, floor_ns);
     if let (Some((v0, i0)), Some((v1, i1))) = (sw0, sw1) {
         abi.write(b"[VSBENCH] ");
         abi.write(SIDE);
-        abi.write(b" pipe-pingpong switches = ");
+        abi.write(b" ");
+        abi.write(label);
+        abi.write(b" switches = ");
         put_u(abi, (v1 - v0) + (i1 - i0));
         abi.write(b" over ");
         put_u(abi, N_PIPE_PP);
         abi.write(b" round trips\n");
     }
+}
+
+/// `pipe-chain-3`: the call chain as processes and pipes. A client calls
+/// stage 1 over a request pipe and a reply pipe; stage 1, on each request,
+/// calls stage 2 the same way and answers when stage 2 has; stage 2 does the
+/// same to stage 3, which answers `v + 1`. Three FORKED children, one round
+/// trip of the client crossing three hops, the same code on both kernels. It is
+/// the pipe-side counterpart of a call chain of task-served endpoints, in which
+/// the first caller's deadline reaches every hop on AzOS and none on Linux.
+fn pipe_chain_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
+    const HOPS: usize = 3;
+    let mut rq = [(0u64, 0u64); HOPS];
+    let mut rp = [(0u64, 0u64); HOPS];
+    for k in 0..HOPS {
+        match (abi.pipe_open(), abi.pipe_open()) {
+            (Ok(a), Ok(b)) => { rq[k] = a; rp[k] = b; }
+            (a, b) => {
+                for done in 0..k { abi.pipe_close(rq[done].0, rq[done].1); abi.pipe_close(rp[done].0, rp[done].1); }
+                if let Ok(p) = a { abi.pipe_close(p.0, p.1); }
+                if let Ok(p) = b { abi.pipe_close(p.0, p.1); }
+                fail_line(abi, b"pipe-chain-3 pipe", -1);
+                return;
+            }
+        }
+    }
+    for k in 0..HOPS {
+        match abi.spawn_peer_raw() {
+            Some(true) => {
+                // Stage `k` reads `rq[k]`, answers on `rp[k]`; all but the last
+                // call stage `k + 1` over `rq[k + 1]` and `rp[k + 1]`.
+                loop {
+                    let mut m = [0u8; 8];
+                    if !read_full(abi, rq[k].0, &mut m) { break; }
+                    let v = u64::from_le_bytes(m);
+                    let mut out = v.wrapping_add(1);
+                    if k + 1 < HOPS {
+                        let mut a = [0u8; 8];
+                        if abi.fd_write(rq[k + 1].1, &v.to_le_bytes()) != 8 || !read_full(abi, rp[k + 1].0, &mut a) { break; }
+                        out = u64::from_le_bytes(a);
+                    }
+                    if abi.fd_write(rp[k].1, &out.to_le_bytes()) != 8 { break; }
+                    if v == IPC_SENTINEL { break; }
+                }
+                abi.exit_child()
+            }
+            Some(false) => {}
+            None => {
+                fail_line(abi, b"pipe-chain-3 fork", -1);
+                return;
+            }
+        }
+    }
+    let mut bad = 0u64;
+    let mut trip = |v: u64| {
+        let mut m = [0u8; 8];
+        // Stage 3 adds one and the stages above pass the answer up unchanged.
+        if abi.fd_write(rq[0].1, &v.to_le_bytes()) != 8 || !read_full(abi, rp[0].0, &mut m)
+            || u64::from_le_bytes(m) != v.wrapping_add(1)
+        {
+            bad += 1;
+        }
+    };
+    for i in 0..N_PIPE_PP_WARM { trip(i); }
+    let mut i = 0u64;
+    let t = batch(N_PIPE_PP, || { trip(i); i += 1; });
+    trip(IPC_SENTINEL);
+    if bad != 0 {
+        fail_line(abi, b"pipe-chain-3 wrong or missing answers", -(bad as i64));
+        return;
+    }
+    report(abi, b"pipe-chain-3", t, N_PIPE_PP, floor_ns);
 }
 
 /// `cap-lookup`: resolve a handle this task holds, in its own
@@ -3317,6 +3474,12 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Threads + Uacc
         #[cfg(feature = "linux")]
         abi_linux::frame_lanes(abi, floor_ns);
         port_roundtrip(abi, peer, floor_ns);
+        #[cfg(feature = "azos")]
+        v2_lanes(abi, peer, floor_ns);
+        // Linux: the pipe pair of the descriptor-form lanes, one without and
+        // one with `SCHED_DEADLINE`.
+        #[cfg(feature = "linux")]
+        abi_linux::dl_lanes(abi, floor_ns);
         release_peer(abi, peer);
     }
 
@@ -3373,6 +3536,11 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Threads + Uacc
         pipe_pingpong_lane(abi, floor_ns);
         cap_lookup_lane(abi, floor_ns);
     }
+
+    // 4e'. The deadline chain's pipe lane, both sides: three forked stages
+    //      calling one another over pipes, the pair of the task-served chain.
+    //      Appended after the lanes above, so none of them moves.
+    if lanes.on(b"chain") { pipe_chain_lane(abi, floor_ns); }
 
     // 4f. RT7: periodic timer wake jitter, both sides. Appended
     //     before the closing floor, so no lane above moves.

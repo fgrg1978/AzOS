@@ -35,6 +35,17 @@ pub mod port {
     pub const PORT_END: u64 = 0x504F_5254_0000_0002;
 }
 
+/// The descriptor-form lanes (`ipc-call-v2`, `ipc-call-v2-dl`): the server
+/// answers `V2_SETUP`, then accepts with the descriptor form
+/// (`SYS_IPC_ACCEPT` with a `MsgDesc`, the only accept that takes a call with
+/// a deadline) and replies with `SYS_IPC_REPLY` until `V2_END`, then goes back
+/// to its ordinary loop. Every answer is `w + 1`, as the register form's.
+#[allow(dead_code)]
+pub mod v2 {
+    pub const V2_SETUP: u64 = 0x5632_0000_0000_0001; // "V2"
+    pub const V2_END: u64 = 0x5632_0000_0000_0002;
+}
+
 /// The shm-ring lanes' protocol, for the same reason as the
 /// sentinel: one definition, two binaries.
 ///

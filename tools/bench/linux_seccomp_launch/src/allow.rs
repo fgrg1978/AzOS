@@ -85,7 +85,11 @@ const fn v(nr: u32, x86_64: u32, name: &'static str) -> Syscall {
 /// Ascending by number. The BPF program compares in this order, which is the
 /// same linear, ascending shape as the AzOS image profile scan
 /// (`SyscallFilter::is_allowed` in `crates/core/sched/src/filter.rs`).
-pub const ALLOWED: [Syscall; 34] = [
+pub const ALLOWED: [Syscall; 38] = [
+    // `ipc-roundtrip-port`'s Linux twin: an epoll set on the request pipe.
+    v(20, 291, "SYS_EPOLL_CREATE1"),
+    v(21, 233, "SYS_EPOLL_CTL"),
+    v(22, 281, "SYS_EPOLL_PWAIT"),
     v(23, 32, "SYS_DUP"),
     // N0: `cap-lookup`'s Linux twin, `fcntl(fd, F_GETFD)`.
     v(25, 72, "SYS_FCNTL"),
@@ -124,6 +128,8 @@ pub const ALLOWED: [Syscall; 34] = [
     v(221, 59, "SYS_EXECVE"),
     v(222, 9, "SYS_MMAP"),
     v(260, 61, "SYS_WAIT4"),
+    // `ipc-call-v2-dl`'s Linux pair: the pinger enters `SCHED_DEADLINE`.
+    v(274, 314, "SYS_SCHED_SETATTR"),
     v(425, 425, "SYS_IO_URING_SETUP"),
     v(426, 426, "SYS_IO_URING_ENTER"),
 ];

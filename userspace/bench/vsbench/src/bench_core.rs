@@ -335,7 +335,7 @@ pub trait Abi {
 ///
 /// Keys: `ipc` (ipc-roundtrip and the ring/drv/frame lanes on its peer),
 /// `mem`, `proc`, `thread`, `vdso`, `ioring`, `shell`, `timer`, `net`
-/// (nic-egress, udp-roundtrip), `tcp` (tcp-bulk-tx, tcp-bulk-rx: only with a
+/// (nic-egress, udp-roundtrip), `chain` (pipe-chain-3), `tcp` (tcp-bulk-tx, tcp-bulk-rx: only with a
 /// host peer, see [`Net::tcp_peer_port`]), `switch` (switch-loaded,
 /// yield-switch), `disk` (file-write, file-wr+fsync), `uaccess`
 /// (the kernel's user-memory accesses, [`Uaccess`]), `scale` (futex calls
