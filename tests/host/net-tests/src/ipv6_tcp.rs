@@ -490,7 +490,7 @@ fn a_udp_datagram_from_the_unspecified_address_is_dropped() {
     let _g = begin();
     let me = ipv6::ipv6_link_local();
     let unspecified = [0u8; 16];
-    let sock = super::udp::bind(7007);
+    let sock = super::udp::bind6(7007);
     assert!(sock >= 0);
     let mut dgram = Vec::new();
     dgram.extend_from_slice(&40009u16.to_be_bytes());

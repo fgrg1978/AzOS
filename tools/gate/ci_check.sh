@@ -12879,6 +12879,10 @@ host_job host_canary_row "tcp: unseeded cookie canary" net-tests tcp-cookie-unse
 # The connection table is not for peers to fill (tcp.rs `accept_queue_full`, `has_inbound_slot`).
 host_job host_canary_row "tcp: accept backlog canary" net-tests tcp-accept-backlog-canary a_listener_holds_its_backlog_and_no_more
 host_job host_canary_row "tcp: outbound reserve canary" net-tests tcp-outbound-reserve-canary a_flood_of_inbound_handshakes_leaves_a_slot_for_a_dial
+# A UDP socket's peer and family (udp.rs `from_peer`, `bind6`): connected means that peer only, and an IPv6 datagram
+# does not land on an IPv4 socket.
+host_job host_canary_row "udp: connected peer canary" net-tests udp-any-source-canary a_connected_udp_socket_takes_datagrams_only_from_its_peer
+host_job host_canary_row "udp: family canary" net-tests udp-any-source-canary an_ipv6_datagram_does_not_reach_an_ipv4_socket
 host_job host_canary_row "estop: dead uart line canary" actuation-tests estop-line-dead-ready-canary \
     a_dead_uart_estop_line_latches_the_estop_and_an_absent_one_is_said
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops

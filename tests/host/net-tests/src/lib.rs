@@ -5133,6 +5133,75 @@ mod udp_icmp {
              would otherwise draw a reply from every host on the link",
         );
     }
+
+    /// A connected UDP socket takes datagrams from its peer and from nobody
+    /// else; an unconnected one still takes any. **Canary**
+    /// `udp-any-source-canary`.
+    #[test]
+    fn a_connected_udp_socket_takes_datagrams_only_from_its_peer() {
+        use crate::socket::{socket_close, socket_connect, socket_create, socket_recv, SockAddr,
+                            AF_INET, SOCK_DGRAM};
+        let _g = begin();
+        let peer = SockAddr { family: 2, port: 9300, addr: PEER_IP };
+        let fd = socket_create(AF_INET, SOCK_DGRAM, 0);
+        assert_eq!(socket_connect(fd, &peer, 0), 0);
+        let local = {
+            wire::clear_sent();
+            assert_eq!(crate::socket::socket_send(fd, b"x"), 1);
+            let s = wire::sent();
+            let p = &s.last().expect("a datagram on the wire").payload;
+            u16::from_be_bytes([p[0], p[1]])
+        };
+        let mut buf = [0u8; 16];
+        let from = |src: [u8; 4], sport: u16, body: &[u8]| {
+            let mut d = datagram(sport, local, body, None, None);
+            d[6..8].copy_from_slice(&[0, 0]);
+            ip::handle(&ipv4(PROTO_UDP, src, OUR_IP, &d), &OUR_MAC, &OUR_IP);
+        };
+        from(PEER_IP, 9301, b"wrong port");
+        from([10, 0, 0, 77], 9300, b"wrong host");
+        assert_eq!(socket_recv(fd, &mut buf), udp::RECV_EMPTY, "a stranger's datagram was delivered");
+        from(PEER_IP, 9300, b"peer");
+        assert_eq!(socket_recv(fd, &mut buf), 4, "the peer's datagram was not");
+        assert_eq!(&buf[..4], b"peer");
+        socket_close(fd);
+
+        let open = udp::bind(local);
+        assert!(open >= 0);
+        from([10, 0, 0, 77], 1, b"any");
+        assert_eq!(udp::recv(open as usize, &mut buf), 3, "an unconnected socket takes any source");
+        udp::unbind(open as usize);
+    }
+
+    /// An IPv6 datagram reaches a socket of its own family and no IPv4 one,
+    /// whose source field could not hold its sender. **Canary**
+    /// `udp-any-source-canary`.
+    #[test]
+    fn an_ipv6_datagram_does_not_reach_an_ipv4_socket() {
+        use crate::ipv6;
+        let _g = begin();
+        let me = ipv6::ipv6_link_local();
+        let peer6 = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42];
+        let v4 = udp::bind(7100);
+        assert!(v4 >= 0);
+        let mut d = Vec::new();
+        d.extend_from_slice(&40100u16.to_be_bytes());
+        d.extend_from_slice(&7100u16.to_be_bytes());
+        d.extend_from_slice(&12u16.to_be_bytes());
+        d.extend_from_slice(&[0, 0]);
+        d.extend_from_slice(b"ping");
+        let ck = ipv6::pseudo_checksum(&peer6, &me, ipv6::NEXTHDR_UDP, &d);
+        d[6..8].copy_from_slice(&(if ck == 0 { 0xFFFF } else { ck }).to_be_bytes());
+        udp::udpv6_rx(&peer6, &me, &d);
+        let mut buf = [0u8; 8];
+        assert_eq!(udp::recv(v4 as usize, &mut buf), udp::RECV_EMPTY, "an IPv6 datagram reached an IPv4 socket");
+        udp::unbind(v4 as usize);
+        let v6 = udp::bind6(7100);
+        assert!(v6 >= 0);
+        udp::udpv6_rx(&peer6, &me, &d);
+        assert_eq!(udp::recv(v6 as usize, &mut buf), 4, "and an IPv6 socket takes it");
+        udp::unbind(v6 as usize);
+    }
 }
 
 /// IPv4 multicast membership (RFC 1112 / RFC 2236).
@@ -5975,7 +6044,7 @@ mod ipv6_input {
         for i in 0..udp::UDP_MAX_SOCKETS {
             udp::unbind(i);
         }
-        let sock = udp::bind(6100) as usize;
+        let sock = udp::bind6(6100) as usize;
 
         // Admitted: our own unicast address.
         let d = datagram(ipv6::NEXTHDR_UDP, peer, ll,
@@ -6016,7 +6085,7 @@ mod ipv6_input {
         for i in 0..udp::UDP_MAX_SOCKETS {
             udp::unbind(i);
         }
-        let sock = udp::bind(6101) as usize;
+        let sock = udp::bind6(6101) as usize;
 
         let d = datagram(ipv6::NEXTHDR_UDP, peer, ll,
                          &udp6(peer, ll, 45101, 6101, b"nocsum", true), None);
@@ -6063,7 +6132,7 @@ mod ipv6_input {
         for i in 0..udp::UDP_MAX_SOCKETS {
             udp::unbind(i);
         }
-        let sock = udp::bind(6102) as usize;
+        let sock = udp::bind6(6102) as usize;
 
         // Find a two-byte tail that makes the segment verify while its
         // checksum field stays zero.

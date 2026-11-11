@@ -619,6 +619,7 @@ pub fn socket_connect(fd: i32, addr: &SockAddr, src_port: u16) -> i32 {
             t.sockets[fd].local = SockAddr { family: 2, port, addr: [0, 0, 0, 0] };
         }
         t.sockets[fd].remote = *addr;
+        udp::connect_peer(t.sockets[fd].slot as usize, addr.addr, addr.port);
         return 0;
     }
 

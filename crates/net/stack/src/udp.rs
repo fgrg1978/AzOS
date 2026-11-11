@@ -229,6 +229,8 @@ pub struct UdpSocket {
     pub remote_ip:   u32,
     pub remote_port: u16,
     pub bound:       bool,
+    /// Receives IPv6 datagrams only; every other socket receives IPv4 only.
+    pub v6:          bool,
 }
 
 impl UdpSocket {
@@ -238,6 +240,7 @@ impl UdpSocket {
             remote_ip:   0,
             remote_port: 0,
             bound:       false,
+            v6:          false,
         }
     }
 }
@@ -301,6 +304,16 @@ static UDP_SOCKETS: SpinLock<UdpTable> = SpinLock::new(UdpTable::new());
 /// table is full or another socket holds `port`: a second one would never see
 /// a datagram, and `dispatch` hands them to the first.
 pub fn bind(port: u16) -> i32 {
+    bind_family(port, false)
+}
+
+/// [`bind`] for a socket that receives IPv6 datagrams instead of IPv4 ones.
+/// The port space is shared: a port one family holds is taken for both.
+pub fn bind6(port: u16) -> i32 {
+    bind_family(port, true)
+}
+
+fn bind_family(port: u16, v6: bool) -> i32 {
     let mut t = UDP_SOCKETS.lock();
     if !cfg!(feature = "udp-dup-bind-canary")
         && t.socks.iter().any(|s| s.bound && s.local_port == port)
@@ -313,11 +326,32 @@ pub fn bind(port: u16) -> i32 {
             t.socks[i].local_port  = port;
             t.socks[i].remote_ip   = 0;
             t.socks[i].remote_port = 0;
+            t.socks[i].v6          = v6;
             t.rx[i].clear();
             return i as i32;
         }
     }
     -1
+}
+
+/// Fix the peer of an IPv4 socket (`connect`): from here on it receives
+/// datagrams from that address and port only.
+pub fn connect_peer(idx: usize, ip: [u8; 4], port: u16) {
+    if idx >= UDP_MAX_SOCKETS { return; }
+    let mut t = UDP_SOCKETS.lock();
+    if !t.socks[idx].bound || t.socks[idx].v6 { return; }
+    t.socks[idx].remote_ip   = u32::from_be_bytes(ip);
+    t.socks[idx].remote_port = port;
+}
+
+/// Whether a datagram from `ip:port` is for socket `s`, as far as its peer
+/// goes: any datagram for an unconnected one, the peer's alone for a
+/// connected one.
+fn from_peer(s: &UdpSocket, ip: [u8; 4], port: u16) -> bool {
+    if cfg!(feature = "udp-any-source-canary") {
+        return true;
+    }
+    s.remote_port == 0 || (s.remote_ip == u32::from_be_bytes(ip) && s.remote_port == port)
 }
 
 /// Unbind (close) a UDP socket.
@@ -501,8 +535,10 @@ fn dispatch(src_ip: &[u8; 4], seg: &[u8]) {
 
     let mut t = UDP_SOCKETS.lock();
     for i in 0..UDP_MAX_SOCKETS {
-        if t.socks[i].bound && t.socks[i].local_port == dst_port {
-            t.rx[i].push(*src_ip, src_port, payload);
+        if t.socks[i].bound && t.socks[i].local_port == dst_port && !t.socks[i].v6 {
+            if from_peer(&t.socks[i], *src_ip, src_port) {
+                t.rx[i].push(*src_ip, src_port, payload);
+            }
             return;
         }
     }
@@ -511,7 +547,8 @@ fn dispatch(src_ip: &[u8; 4], seg: &[u8]) {
 /// Receive a UDP-over-IPv6 datagram.
 ///
 /// Called from `ipv6::ipv6_rx` when `next_hdr == NEXTHDR_UDP`.
-/// Routes the payload to the matching bound socket by destination port.
+/// Routes the payload to the bound IPv6 socket ([`bind6`]) of that port; an
+/// IPv4 socket is never handed one.
 ///
 /// # Source address and the v4 socket table
 ///
@@ -563,7 +600,9 @@ pub fn udpv6_rx(src_ipv6: &[u8; 16], dst_ipv6: &[u8; 16], data: &[u8]) {
     let mut t = UDP_SOCKETS.lock();
     for i in 0..UDP_MAX_SOCKETS {
         if t.socks[i].bound && t.socks[i].local_port == dst_port {
-            t.rx[i].push(src_ip4, src_port, payload);
+            if t.socks[i].v6 || cfg!(feature = "udp-any-source-canary") {
+                t.rx[i].push(src_ip4, src_port, payload);
+            }
             return;
         }
     }
