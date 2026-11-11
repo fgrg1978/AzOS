@@ -472,6 +472,23 @@ fn provenance(tid: u32) -> (u32, u8) {
     }
 }
 
+/// The record's publish is a release store to RAM; the op's MMIO store that
+/// follows is not ordered after it on aarch64 or riscv64 without this.
+#[cfg(not(feature = "effect-issue-before-commit-canary"))]
+#[inline(always)]
+fn device_order() {
+    #[cfg(not(feature = "effect-wmb-canary"))]
+    {
+        azos_arch_api::mmio::wmb();
+        #[cfg(not(target_os = "none"))]
+        WMB_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Host suites: how many times the gate fenced between a record and its op.
+#[cfg(not(target_os = "none"))]
+pub static WMB_CALLS: AtomicU32 = AtomicU32::new(0);
+
 /// Commit `e`'s record, or refuse it, for a device write the CALLER runs next:
 /// [`issue`] with an op that does nothing. A framework manager that owns its
 /// register write (`azos_soc`) cannot hand it over as a closure across its
@@ -579,6 +596,7 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                     }
                     EffectCommit::Inactive => unrecorded(e),
                 }
+                device_order();
                 let (r, ok) = op();
                 if let Some(k) = ticket {
                     safe_state::complete(k);

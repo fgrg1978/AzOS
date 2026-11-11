@@ -12721,6 +12721,7 @@ host_job host_canary_row "ipv6: two hours canary" net-tests slaac-two-hours-cana
 host_job host_canary_row "estop: dead uart line canary" actuation-tests estop-line-dead-ready-canary \
     a_dead_uart_estop_line_latches_the_estop_and_an_absent_one_is_said
 host_job host_canary_row "effect gate: op before record canary" actuation-tests effect-issue-before-commit-canary the_op_runs_only_after_its_record_is_committed
+host_job host_canary_row "effect gate: device barrier canary" actuation-tests effect-wmb-canary a_reversible_op_runs_after_the_gate_fenced_its_record
 host_job host_canary_row "effect gate: power cut canary" actuation-tests effect-issue-before-commit-canary a_power_cut_never_leaves_an_effect_without_its_record
 host_job host_canary_row "envelope: delete row canary" actuation-tests envelope-row-canary a_contained_delete_row_refuses_every_delete_with_a_receipt
 host_job host_canary_row "envelope: egress row canary" actuation-tests envelope-row-canary an_egress_row_holds_a_domain_to_the_classes_its_level_reaches

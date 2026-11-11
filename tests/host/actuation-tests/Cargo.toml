@@ -53,10 +53,14 @@ telemetry-ring-canary = []
 estop-unrecorded-canary = []
 # estop_line.rs's gate canary: a known value, never enabled by default.
 estop-line-dead-ready-canary = []
+# effect_gate.rs: no barrier between the record's publish and the op's device store.
+effect-wmb-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
 azos_ext_api = { path = "../../../crates/core/ext-api" }
+# The device-store barrier `effect_gate::issue` calls.
+azos_arch_api = { path = "../../../arch/api" }
 # The same host stand-ins behavior-tests pulls `logger.rs` in with: the clock
 # and kprintln, the generated limits (a 128-record ring), the sync primitives.
 beh_test_drivers = { path = "../behavior-tests/shims/drivers" }

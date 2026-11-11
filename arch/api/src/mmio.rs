@@ -67,3 +67,24 @@ accessors! {
     u32, read32, write32, "ldr {v:w}, [{a}]",  "str {v:w}, [{a}]";
     u64, read64, write64, "ldr {v:x}, [{a}]",  "str {v:x}, [{a}]";
 }
+
+/// Order this CPU's earlier stores before its later device stores.
+///
+/// A release store to ordinary memory does not order a later device store on
+/// aarch64 (`dmb oshst`) or riscv64 (`fence w,o`); x86_64 keeps program order
+/// for both, so only the compiler is held.
+#[inline(always)]
+pub fn wmb() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a barrier; it touches no memory or register the caller sees.
+    unsafe {
+        core::arch::asm!("dmb oshst", options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: a barrier; it touches no memory or register the caller sees.
+    unsafe {
+        core::arch::asm!("fence w, o", options(nostack, preserves_flags));
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}

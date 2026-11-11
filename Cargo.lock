@@ -40,6 +40,7 @@ name = "azos_actuation"
 version = "0.1.0"
 dependencies = [
  "azos_arch",
+ "azos_arch_api",
  "azos_common",
  "azos_config",
  "azos_crypto",

@@ -313,6 +313,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// **The device-store barrier.** The gate has fenced (`mmio::wmb`) by the
+    /// time a reversible effect's op runs, and the record is on the ring then
+    /// too. The barrier's own ordering is not observable on the host: the call
+    /// is lexically between the commit and the op, and this counts it.
+    /// Canary `effect-wmb-canary`: the fence is left out and this goes red.
+    #[test]
+    fn a_reversible_op_runs_after_the_gate_fenced_its_record() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _g = fresh();
+        let before = effect_gate::WMB_CALLS.load(Relaxed);
+        let seen = std::cell::Cell::new((0, 0));
+        issue0(&effect(Class::Reversible, 1), || {
+            seen.set((effect_gate::WMB_CALLS.load(Relaxed), logger_ring_len()))
+        })
+        .expect("issued");
+        assert!(seen.get().0 > before, "the op ran with no fence after the record");
+        assert!(seen.get().1 > 0, "and with no record on the ring");
+    }
+
     /// The payload round-trips through the ring and the medium, and says what
     /// was asked.
     #[test]
