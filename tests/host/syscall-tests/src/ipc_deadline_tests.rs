@@ -10,8 +10,8 @@
 
 use super::harness::serial;
 use crate::ipc_deadline::{
-    admit, admit_rule, chain, check, check_caps, check_proxy, effective, refused_desc, Alt, Chain, Lent, Refused,
-    ServerSc, ALT_BUDGET, ALT_CEILING, ALT_DEADLINE, DENIAL_REALTIME_ON_PROXY, REFUSED_WORDS,
+    admit, admit_rule, chain, check, check_caps, check_proxy, effective, is_late, late, refused_desc, Alt, Chain, Lent,
+    Refused, ServerSc, ALT_BUDGET, ALT_CEILING, ALT_DEADLINE, ALT_LATE, DENIAL_REALTIME_ON_PROXY, REFUSED_WORDS,
 };
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, MSG_VERSION};
@@ -400,4 +400,29 @@ fn the_ceiling_and_rule_4_compose() {
     assert!(matches!(chain(now, took, ceiling, s1, s2), Err(Chain::Over(_))));
     // A server that can meet the ceiling is admitted.
     assert_eq!(admit_rule(now, eff, ServerSc::Passive { call_budget: MS }, None), Ok(()));
+}
+
+// ── The reply side: a late answer ─────────────────────────────────────────
+
+/// **An answer given after the ceiling of its call is late, and says so with
+/// one record**: the instant of the ceiling itself is in time, a call that
+/// carried no deadline has no ceiling to miss, and the record (verdict
+/// Admit: the call was admitted and answered) names the ceiling, the instant
+/// and the server.
+///
+/// **Canary** `ipc-late-canary`: no answer is late and this goes red.
+#[test]
+fn an_answer_after_the_ceiling_is_late_and_recorded() {
+    let _g = serial();
+    let (caller, server) = (0xD4_0001u32, 0xD4_0002u32);
+    let ceiling = 110 * MS;
+    assert!(!is_late(ceiling - 1, ceiling));
+    assert!(!is_late(ceiling, ceiling), "the instant of the ceiling is in time");
+    assert!(is_late(ceiling + 1, ceiling), "a nanosecond after is late");
+    assert!(!is_late(999 * MS, 0), "a call with no deadline has no ceiling to miss");
+    let id = late(ceiling + 3 * MS, ceiling, caller, server);
+    let rec = azos_decision::get(id).expect("the receipt names a record in the ring");
+    assert_eq!((rec.rule, rec.verdict, rec.subject), (Rule::CallAdmission as u8, Verdict::Admit as u8, caller));
+    assert_eq!(rec.n, [ceiling, ceiling + 3 * MS, ALT_LATE << 32 | server as u64]);
+    assert_eq!(admissions_for(caller).len(), 1, "one record per late answer");
 }

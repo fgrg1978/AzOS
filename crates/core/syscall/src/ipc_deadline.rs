@@ -47,6 +47,12 @@
 //! `-EDEADLINE`: the chain is over for this hop and no offer could fit.
 //! Canary `ipc-chain-canary`: the ceiling is ignored.
 //!
+//! The only after-the-fact signal is on the answer: a reply given after the
+//! ceiling of the call it answers carries `MSG_LATE` and writes one
+//! `call-admission` record (verdict Admit, kind [`ALT_LATE`]); see
+//! [`is_late`] and [`late`]. A refusal never comes after a hop was admitted.
+//! Canary `ipc-late-canary`: no answer is late.
+//!
 //! # Admission against the server's SC (rule 4)
 //!
 //! What the server's scheduling context promises a call ([`ServerSc`]):
@@ -209,6 +215,9 @@ pub const ALT_BUDGET: u64 = 2;
 /// [`Alt::kind`] of a refusal for a deadline past the ceiling of the call the
 /// caller works on.
 pub const ALT_CEILING: u64 = 3;
+/// The kind word of the record of an answer that came after its ceiling. Not an
+/// offer: the call was admitted and answered; the record says it was late.
+pub const ALT_LATE: u64 = 4;
 
 /// A refused call: the receipt (the `call-admission` record's id, 0 when
 /// this build stores records nowhere) and the counter-offer.
@@ -348,4 +357,28 @@ pub fn chain(now: u64, asked: u64, ceiling: u64, caller_tid: u32, server_tid: u3
         );
         Chain::Over(Refused { receipt, alt })
     })
+}
+
+/// Canary `ipc-late-canary`: no answer is late.
+const LATE_ON: bool = azos_limits::IPC_DEADLINE_CHAIN && !cfg!(feature = "ipc-late-canary");
+
+/// Is an answer given at `now` to a call held to `ceiling` (0 = it carried no
+/// deadline) late? One compare; the instant of the ceiling itself is in time.
+pub const fn is_late(now: u64, ceiling: u64) -> bool {
+    LATE_ON && ceiling != 0 && now > ceiling
+}
+
+/// The record of a late answer: `Rule::CallAdmission`, verdict Admit (the call
+/// was admitted, and `Verdict` has no late variant), subject the caller that
+/// reads the answer, numbers `[ceiling, now, ALT_LATE << 32 | server_tid]`.
+/// Charged to the server's token bucket: the one that is late is the one that
+/// loses records. Returns the record's id, the receipt `why` resolves.
+pub fn late(now: u64, ceiling: u64, caller_tid: u32, server_tid: u32) -> u64 {
+    azos_decision::record_keyed(
+        Rule::CallAdmission,
+        Verdict::Admit,
+        caller_tid,
+        crate::handlers::durable_bucket(server_tid),
+        [ceiling, now, ALT_LATE << 32 | server_tid as u64],
+    )
 }

@@ -1251,6 +1251,8 @@ mod ipc_msg_tests {
         assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 216);
         assert_eq!((MSG_VERSION, MSG_WORDS_MAX, MSG_CAPS_MAX), (1, 8, 8));
         assert_eq!((CAP_MODE_MOVE, CAP_MODE_DUP, MSG_KEEP, MSG_BADGED), (1, 2, 1, 1 << 31));
+        assert_eq!((MSG_MORE, MSG_LATE), (1 << 30, 1 << 29));
+        assert_eq!((MSG_KEEP | MSG_BADGED | MSG_MORE | MSG_LATE).count_ones(), 4, "four distinct bits");
     }
 
     #[test]

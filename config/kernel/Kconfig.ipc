@@ -88,9 +88,12 @@ config IPC_DEADLINE_CHAIN
       record, with an earlier one it keeps its own. A ceiling already past is
       -EDEADLINE. A task that holds several live warrants at once, or none, is
       treated as the first caller of a chain: its own deadline, as before.
+      An answer given after the ceiling carries MSG_LATE in the descriptor its
+      caller reads and writes one decision record.
       Off: no ceiling is kept, a call carries only the deadline its caller
       wrote, and the accept, reply and delegate hooks compile to nothing.
-      Runtime canary `canary=ipc-chain-canary` ignores the ceiling for one boot.
+      Runtime canaries `canary=ipc-chain-canary` (the ceiling is ignored) and
+      `canary=ipc-late-canary` (no answer is late), for one boot.
       Cost: 25 B of RAM per task slot (MAX_TASKS: the ceiling and its
       generation, the warrant a task works under, and the count), 1,600 B at
       64 tasks. No instruction on the register-form call path.

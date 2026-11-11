@@ -278,6 +278,10 @@ ipc-admit-canary = []
 # tests `a_nested_call_past_the_ceiling_is_refused` and
 # `a_nested_call_without_a_deadline_takes_the_ceiling` must go red.
 ipc-chain-canary = []
+# Late answer canary, never in a real build: `ipc_deadline::is_late` says no
+# answer is late. The host test `an_answer_after_the_ceiling_is_late_and_recorded`
+# must go red.
+ipc-late-canary = []
 # Partition scope canary, never in a real build: `block_host::scope` adds the
 # partition's start but drops the end check, so a `block` endpoint reaches
 # every sector past its partition. The host tests

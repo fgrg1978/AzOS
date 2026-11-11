@@ -29,6 +29,10 @@ ipc-ceiling-stale-canary = []
 # `ep_queue.rs` deadline chain: a server holding two live warrants is not
 # ambiguous (`two_live_deadline_warrants_are_ambiguous` goes red).
 ipc-hold-count-canary = []
+# `ep_queue.rs` kernel flags of a message (`MSG_LATE`): the answer's flags are not
+# stored with it (`a_flag_on_the_answer_reaches_the_caller_and_not_the_next_request`
+# goes red).
+ipc-flag-drop-canary = []
 # `ep_queue.rs` `keep_link_for`'s canary: a change of owner always drops the
 # call link (a live update's successor loses it; a same-owner grant unbinds).
 call-link-drop-canary = []

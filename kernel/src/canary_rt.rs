@@ -487,6 +487,9 @@ pub(crate) const NAMES: &[&str] = &[
     // working on a deadline call is not held to that call's ceiling (ktest
     // `ipc_chain_holds_a_nested_call_to_the_ceiling`).
     "ipc-chain-canary",
+    // ipc_v2.rs `sys_ipc_reply_v2`: no answer carries MSG_LATE and none writes
+    // the late record (ktest `ipc_late_answer_says_so`).
+    "ipc-late-canary",
     // ipc_v2.rs `kernel_call_admitted`: a call by name that acts is made under
     // containment (ktest `kernel_named_act_call_is_refused_under_containment`).
     "kcall-contain-skip",

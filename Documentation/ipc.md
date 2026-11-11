@@ -194,6 +194,21 @@ a second call before answering the first), is treated as the first caller of a
 chain: its own deadline, as before. An explicit "under this warrant" selector for
 such servers is not built; there is no server that needs it yet.
 
+**What the caller learns afterwards.** The kernel adds no timer to a call: the
+promise is admission, the reservation's throttling and a signal at the answer.
+An answer given after the ceiling of its call (a descriptor-form
+`SYS_IPC_REPLY`) carries `MSG_LATE` in the flags of the descriptor the caller
+reads, and the kernel writes one `call-admission` record with verdict Admit,
+kind 4 (late) and the numbers ceiling, instant and server, so `why` can explain
+a late answer. What a late answer is worth is the caller's business: a control
+loop drops the sample, a file server ignores the flag. A server cannot set the
+flag; a register-form reply, which carries no deadline, never has it.
+
+A server that dies holding the warrant completes the call `-EPEERDIED` as
+before, and the ceiling dies with the call record; a thread the warrant is
+delegated to works under it from then on, and the thread that gave it away no
+longer does.
+
 The ceiling and the warrant a task works under are kernel state in `.bss`
 (`crates/core/ipc/src/ep_queue.rs`), valid by the generation of the call
 record, so a call that ends in any way leaves nothing to clean up. Kconfig

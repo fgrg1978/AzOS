@@ -55,6 +55,13 @@ pub const MSG_BADGED: u32 = 1 << 31;
 /// Message flag (kernel-set on an accept): another call is queued for the
 /// accepting server, so its next poll accept finds one.
 pub const MSG_MORE: u32 = 1 << 30;
+/// Message flag (kernel-set on the answer of a call): the call carried a
+/// deadline, and the answer was given after the deadline the kernel held the
+/// call to (its ceiling, `azos_syscall::ipc_deadline`). The caller decides what
+/// a late answer is worth: a control loop drops the sample, a file server
+/// ignores the flag. A server cannot set it: a descriptor a task sends with
+/// any flag but [`MSG_KEEP`] is refused.
+pub const MSG_LATE: u32 = 1 << 29;
 
 /// Label bit: platform code the signed topology vouches for
 /// (`PrincipalKind::System`).
@@ -134,7 +141,7 @@ pub struct MsgDesc {
     pub n_words: u8,
     /// Capability entries used, `0..=` the kernel's `IPC_MSG_MAX_CAPS`.
     pub n_caps: u8,
-    /// [`MSG_KEEP`] on send; [`MSG_BADGED`] and [`MSG_MORE`] on receive.
+    /// [`MSG_KEEP`] on send; [`MSG_BADGED`], [`MSG_MORE`] and [`MSG_LATE`] on receive.
     pub flags: u32,
     /// Kernel-set on receive: the badge of the caller's endpoint capability.
     pub badge: u64,

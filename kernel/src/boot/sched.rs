@@ -288,6 +288,10 @@ pub(crate) fn install_sched_hooks() {
     if canary!("ipc-chain-canary") {
         azos_syscall::ipc_v2::canary_chain_off();
     }
+    // Runtime canary: an answer after the ceiling of its call is not late.
+    if canary!("ipc-late-canary") {
+        azos_syscall::ipc_v2::canary_late_off();
+    }
     // The kernel's call by name is made under containment whatever it does.
     if canary!("kcall-contain-skip") {
         azos_syscall::ipc_v2::canary_contain_skip();

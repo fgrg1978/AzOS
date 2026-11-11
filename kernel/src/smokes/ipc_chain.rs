@@ -12,11 +12,18 @@
 //!   descriptor it accepts, three hops down. Canary `canary=ipc-chain-canary`:
 //!   a nested call is not held to the ceiling, the inflated one is queued and
 //!   the test is `not ok`.
+//! * `ipc_late_answer_says_so`: a server that answers after the deadline of the
+//!   call gives its caller `MSG_LATE` and writes one `call-admission` record
+//!   (verdict Admit, kind ALT_LATE); an answer in time carries neither.
+//!   Canary `canary=ipc-late-canary`: no answer is late, `not ok`.
+//! * `ipc_chain_server_death_ends_the_warrant`: a server dies holding the
+//!   warrant of a deadline call: the caller gets `-EPEERDIED` and the dead
+//!   server holds no live warrant.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use azos_abi::error::Errno;
-use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
+use azos_abi::ipc_msg::{MsgDesc, MSG_LATE, MSG_VERSION};
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY};
 use azos_ipc::cap::CapPerms;
 use azos_syscall::SyscallOut;
@@ -164,6 +171,176 @@ azos_ktest::ktest_late! {
             if CH_INH_RC[k].load(Ordering::Acquire) != 0 || CH_INH_ANS[k].load(Ordering::Relaxed) != 0x100 + k as u64 + 1 {
                 return Err("the nested call with no deadline was not answered by the next server");
             }
+        }
+        Ok(())
+    }
+}
+
+// ── A late answer ───────────────────────────────────────────────────────────
+
+const LATE_EP: &[u8] = b"r1.late";
+/// How long past its deadline the slow answer is given.
+const LATE_SLEEP_MS: u64 = 60;
+/// The deadline each call gets, from the moment it is made.
+const LATE_WINDOW_NS: u64 = 20_000_000;
+
+static LATE_READY: AtomicBool = AtomicBool::new(false);
+static LATE_SERVER_DONE: AtomicBool = AtomicBool::new(false);
+static LATE_RC: [AtomicI64; 2] = [const { AtomicI64::new(NOT_YET) }; 2];
+static LATE_FLAGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static LATE_DEADLINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static LATE_CALLER: AtomicU64 = AtomicU64::new(0);
+
+fn sleep_ms(ms: u64) {
+    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
+    let due = azos_drv_sys::timebase::now() + ms * per_ms;
+    azos_sched::task_block(azos_sched::WaitReason::Timer(due));
+}
+
+/// Answers two calls: the first after `LATE_SLEEP_MS` (past its deadline), the
+/// second at once.
+fn late_server(_: usize) {
+    if !serve(LATE_EP) {
+        return;
+    }
+    LATE_READY.store(true, Ordering::Release);
+    let mut out = SyscallOut::new();
+    for n in 0..2 {
+        let mut m = MsgDesc::default();
+        let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+        if h < 0 {
+            return;
+        }
+        if n == 0 {
+            sleep_ms(LATE_SLEEP_MS);
+        }
+        let r = desc(0x200 + n, 0);
+        dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    }
+    LATE_SERVER_DONE.store(true, Ordering::Release);
+}
+
+fn late_client(_: usize) {
+    let Some(ep) = client_cap(LATE_EP) else {
+        LATE_RC[0].store(-12345, Ordering::Release);
+        return;
+    };
+    LATE_CALLER.store(azos_sched::current_task_tid() as u64, Ordering::Release);
+    let mut out = SyscallOut::new();
+    for n in 0..2usize {
+        // The second call's deadline is far: its answer is in time.
+        let window = if n == 0 { LATE_WINDOW_NS } else { 10_000_000_000 };
+        let d = now_ns() + window;
+        LATE_DEADLINE[n].store(d, Ordering::Release);
+        let mut m = desc(n as u64, d);
+        let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+        LATE_FLAGS[n].store(m.flags as u64, Ordering::Relaxed);
+        LATE_RC[n].store(rc, Ordering::Release);
+    }
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_late_answer_says_so() {
+        let records_before = late_records();
+        azos_sched::task_create_affinity("r1-late-srv", late_server, 0, PRIO, -1);
+        crate::ktest::wait("the server never claimed its endpoint", || LATE_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("r1-late-cli", late_client, 0, PRIO, -1);
+        crate::ktest::wait("the calls were never answered", || LATE_RC.iter().all(|r| r.load(Ordering::Acquire) != NOT_YET))?;
+        crate::ktest::wait("the server never finished", || LATE_SERVER_DONE.load(Ordering::Acquire))?;
+        if LATE_RC.iter().any(|r| r.load(Ordering::Acquire) != 0) {
+            return Err("a call was not answered");
+        }
+        if LATE_FLAGS[0].load(Ordering::Relaxed) & MSG_LATE as u64 == 0 {
+            return Err("an answer past its deadline did not carry MSG_LATE");
+        }
+        if LATE_FLAGS[1].load(Ordering::Relaxed) & MSG_LATE as u64 != 0 {
+            return Err("an answer in time carried MSG_LATE");
+        }
+        let (n, ceiling) = (late_records() - records_before, LATE_DEADLINE[0].load(Ordering::Acquire));
+        if n != 1 {
+            return Err("an answer past its deadline did not write exactly one record");
+        }
+        let mut ok = false;
+        azos_decision::for_each(|r| {
+            ok |= r.rule == azos_decision::Rule::CallAdmission as u8
+                && r.verdict == azos_decision::Verdict::Admit as u8
+                && r.subject as u64 == LATE_CALLER.load(Ordering::Acquire)
+                && r.n[0] == ceiling
+                && r.n[1] > ceiling
+                && r.n[2] >> 32 == azos_syscall::ipc_deadline::ALT_LATE;
+        });
+        if ok { Ok(()) } else { Err("the record does not carry the ceiling, the instant and the late kind") }
+    }
+}
+
+/// Admit records of kind `ALT_LATE` in the ring.
+fn late_records() -> usize {
+    let mut n = 0;
+    azos_decision::for_each(|r| {
+        if r.rule == azos_decision::Rule::CallAdmission as u8
+            && r.verdict == azos_decision::Verdict::Admit as u8
+            && r.n[2] >> 32 == azos_syscall::ipc_deadline::ALT_LATE
+        {
+            n += 1;
+        }
+    });
+    n
+}
+
+// ── A server that dies holding the warrant ──────────────────────────────────
+
+const DIE_EP: &[u8] = b"r1.die";
+static DIE_READY: AtomicBool = AtomicBool::new(false);
+static DIE_SLOT: AtomicU64 = AtomicU64::new(u64::MAX);
+static DIE_TID: AtomicU64 = AtomicU64::new(0);
+static DIE_HELD: AtomicBool = AtomicBool::new(false);
+static DIE_RC: AtomicI64 = AtomicI64::new(NOT_YET);
+
+/// Takes a deadline call, notes that it works under its warrant, and exits
+/// without answering.
+fn die_server(_: usize) {
+    if !serve(DIE_EP) {
+        return;
+    }
+    DIE_READY.store(true, Ordering::Release);
+    let mut m = MsgDesc::default();
+    let mut out = SyscallOut::new();
+    let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+    if h < 0 {
+        return;
+    }
+    let (idx, tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
+    DIE_HELD.store(matches!(azos_ipc::fastcall::held(idx, tid), azos_ipc::fastcall::Held::Live { .. }), Ordering::Release);
+    DIE_TID.store(tid as u64, Ordering::Relaxed);
+    DIE_SLOT.store(idx as u64, Ordering::Release);
+}
+
+fn die_client(_: usize) {
+    let Some(ep) = client_cap(DIE_EP) else {
+        DIE_RC.store(-12345, Ordering::Release);
+        return;
+    };
+    let mut m = desc(1, now_ns() + 2_000_000_000);
+    let mut out = SyscallOut::new();
+    let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    DIE_RC.store(rc, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_chain_server_death_ends_the_warrant() {
+        azos_sched::task_create_affinity("r1-die-srv", die_server, 0, PRIO, -1);
+        crate::ktest::wait("the server never claimed its endpoint", || DIE_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("r1-die-cli", die_client, 0, PRIO, -1);
+        crate::ktest::wait("the call was never completed", || DIE_RC.load(Ordering::Acquire) != NOT_YET)?;
+        if DIE_RC.load(Ordering::Acquire) != Errno::EPEERDIED.to_syscall_ret() {
+            return Err("the caller of a server that died did not get -EPEERDIED");
+        }
+        if !DIE_HELD.load(Ordering::Acquire) {
+            return Err("the server did not work under its warrant while it held it");
+        }
+        let (idx, tid) = (DIE_SLOT.load(Ordering::Acquire) as usize, DIE_TID.load(Ordering::Relaxed) as u32);
+        if azos_ipc::fastcall::held(idx, tid) != azos_ipc::fastcall::Held::None {
+            return Err("a server that died still holds a live warrant");
         }
         Ok(())
     }

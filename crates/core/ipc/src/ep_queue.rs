@@ -1864,12 +1864,15 @@ pub struct Payload {
     /// both directions, so the server reads the union in the request and the
     /// caller in the answer (innovation B4).
     pub label: u32,
+    /// The kernel's flags of the message (`MSG_LATE` on an answer): set by the
+    /// syscall layer, never copied from what a task sent.
+    pub flags: u32,
 }
 
 impl Payload {
-    /// No words, no capabilities, no deadline, no label.
+    /// No words, no capabilities, no deadline, no label, no flag.
     pub const EMPTY: Self = Payload {
-        n_words: 0, n_caps: 0, words: [0; V2_WORDS], caps: [0; V2_CAPS], deadline: 0, clock_id: 0, label: 0,
+        n_words: 0, n_caps: 0, words: [0; V2_WORDS], caps: [0; V2_CAPS], deadline: 0, clock_id: 0, label: 0, flags: 0,
     };
 }
 
@@ -1885,6 +1888,7 @@ struct V2Msg {
     deadline: AtomicU64,
     clock_id: AtomicU32,
     label: AtomicU32,
+    flags: AtomicU32,
 }
 
 static V2MSGS: [V2Msg; RECS] = [const {
@@ -1896,6 +1900,7 @@ static V2MSGS: [V2Msg; RECS] = [const {
         deadline: AtomicU64::new(0),
         clock_id: AtomicU32::new(0),
         label: AtomicU32::new(0),
+        flags: AtomicU32::new(0),
     }
 }; RECS];
 
@@ -1918,6 +1923,7 @@ fn put_msg(m: &V2Msg, p: &Payload, gen: u64) {
     m.deadline.store(p.deadline, Ordering::Relaxed);
     m.clock_id.store(p.clock_id, Ordering::Relaxed);
     m.label.store(p.label, Ordering::Relaxed);
+    m.flags.store(if cfg!(feature = "ipc-flag-drop-canary") { 0 } else { p.flags }, Ordering::Relaxed);
     m.counts.store(nw as u32 | (nc as u32) << 8, Ordering::Relaxed);
     m.gen.store(gen, Ordering::Relaxed);
 }
@@ -1928,6 +1934,7 @@ fn get_msg(m: &V2Msg) -> Payload {
     p.deadline = m.deadline.load(Ordering::Relaxed);
     p.clock_id = m.clock_id.load(Ordering::Relaxed);
     p.label = m.label.load(Ordering::Relaxed);
+    p.flags = m.flags.load(Ordering::Relaxed);
     p.n_words = ((c & 0xff) as usize).min(V2_WORDS) as u8;
     p.n_caps = (((c >> 8) & 0xff) as usize).min(V2_CAPS) as u8;
     for (d, s) in p.words.iter_mut().zip(m.words.iter()).take(p.n_words as usize) {
@@ -2859,6 +2866,32 @@ mod tests {
         let h2 = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
         let _ = accept_v2(SERVER_IDX, SERVER).unwrap();
         assert_eq!(accept_msg(h2, SERVER).unwrap().label, 0, "no label stays none");
+    }
+
+    /// **The kernel's flags travel with the answer and stay out of the next
+    /// request**: a flag staged on an answer is read by its caller, and the
+    /// record's next call, stamped with none, carries none.
+    ///
+    /// **Canary** `ipc-flag-drop-canary`: `put_msg` stores no flag, so the
+    /// third assertion goes red.
+    #[test]
+    fn a_flag_on_the_answer_reaches_the_caller_and_not_the_next_request() {
+        let _e = env();
+        let (idx, tid) = client(0);
+        stamp_msg(idx, &payload(0x10), false);
+        let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+        let _ = accept_v2(SERVER_IDX, SERVER).unwrap();
+        assert_eq!(accept_msg(h, SERVER).unwrap().flags, 0, "a request carries no kernel flag");
+        let mut rsp = payload(0x77);
+        rsp.flags = 1 << 29;
+        assert!(stage_reply(h, SERVER, &rsp));
+        assert!(matches!(reply_warrant(h, SERVER, RSP), Reply::Woke { .. }));
+        assert_eq!(collect(h, tid), Collected::Reply(RSP, NO_DONEE));
+        assert_eq!(take_reply(idx, h).unwrap().flags, 1 << 29, "the caller reads the flag of the answer");
+        stamp_msg(idx, &payload(0x20), false);
+        let h2 = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+        let _ = accept_v2(SERVER_IDX, SERVER).unwrap();
+        assert_eq!(accept_msg(h2, SERVER).unwrap().flags, 0, "the next request carries none");
     }
 
     #[test]

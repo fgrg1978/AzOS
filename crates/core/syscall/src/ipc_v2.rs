@@ -20,7 +20,7 @@
 
 use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::error::Status;
-use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, LABEL_KNOWN, MSG_BADGED, MSG_KEEP, MSG_VERSION};
+use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, LABEL_KNOWN, MSG_BADGED, MSG_KEEP, MSG_LATE, MSG_VERSION};
 use azos_ipc::cap_store::{self, CapXfer};
 use azos_ipc::fastcall::{self, Collected, Held, Payload, V2_CAPS, V2_WORDS, WORDS};
 use crate::ipc_deadline::Chain;
@@ -146,6 +146,7 @@ fn desc_of(p: &Payload, badge: Option<u32>) -> MsgDesc {
     d.deadline = p.deadline;
     d.clock_id = p.clock_id;
     d.label = p.label;
+    d.flags |= p.flags & MSG_LATE;
     if let Some(b) = badge {
         d.flags |= MSG_BADGED;
         d.badge = b as u64;
@@ -485,6 +486,18 @@ pub fn canary_chain_off() {
     CANARY_CHAIN_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
+static CANARY_LATE_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `ipc-late-canary` canary (boot only): no answer is late.
+pub fn canary_late_off() {
+    CANARY_LATE_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline(always)]
+fn late_on() -> bool {
+    !CANARY_LATE_OFF.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// `ipc_deadline` rule 4 for the call `caller_tid` (slot `caller_idx`, the
 /// running task) makes with absolute `deadline` at `now` to the task `server`:
 /// what the server's SC promises, and the reservation the caller runs on (its
@@ -588,8 +601,11 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     };
     let Some((caller, v2)) = fastcall::warrant_peer(handle, tid) else { return NOT_HOLDER };
     // The ceiling of a call that carried a deadline, read before the reply is
-    // published: this reply ends the warrant the server worked under.
-    let held_to = fastcall::ceiling_of(handle).is_some();
+    // published: this reply ends the warrant the server worked under, and one
+    // given after the ceiling says so (`MSG_LATE`, one record).
+    let ceiling = fastcall::ceiling_of(handle);
+    let held_to = ceiling.is_some();
+    let late = ceiling.filter(|&c| late_on() && crate::ipc_deadline::is_late(now, c));
     // A v1 caller collects four words and no capability.
     if !v2 && (nx > 0 || d.n_words as usize > WORDS) {
         return einval();
@@ -607,7 +623,10 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     }
     let got = &got[..nx];
     let reply_label = azos_ipc::endpoint::label::outgoing(tid, d.label);
-    let p = payload_of(&d, got, reply_label);
+    let mut p = payload_of(&d, got, reply_label);
+    if late.is_some() {
+        p.flags |= MSG_LATE;
+    }
     // What the answer says is part of what the caller works on from the
     // moment it reads it (the label the payload carries, whether or not the
     // caller's call takes a descriptor back), so it goes into the caller's
@@ -625,6 +644,9 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
                 if let Some((idx, _)) = azos_sched::current_task_slot() {
                     fastcall::unhold(idx);
                 }
+            }
+            if let Some(c) = late {
+                crate::ipc_deadline::late(now, c, caller_tid, tid);
             }
             azos_sched::wait::wake_fast_ipc_client_tid(caller_tid, handle);
             0
