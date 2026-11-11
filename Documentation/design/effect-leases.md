@@ -253,6 +253,14 @@ trades availability for a stricter guarantee.
 5. `Timing` gains the lease's period and fallback op (resolved by the host from
    the `[device.*]` row, as `safe_op` is).
 
-The feature `effect-leases` (Kconfig `EFFECT_LEASES`, default `n` until phase 2)
-gates the module and every wiring point; with it off the gate is the one it is
-today.
+The feature `effect-leases` (Kconfig `EFFECT_LEASES`, default `n` until phase 2,
+and it needs `EFFECT_WRITE_AHEAD`) gates the module and every wiring point; with
+it off the gate is the one it is today. A preset that wants it later turns it on
+with `default y if <preset>` and says why in the symbol's help.
+
+With it off the row keys are refused, not ignored: the parser answers
+`ParseError::LeaseKeysOff` to `lease_period_us`, `fallback` and `axis`, so a
+topology that asks for a lease never boots on a kernel that would not enforce
+it. (The alternative, parse and ignore, was rejected: a safety row that is
+silently inert is worse than one that does not load.) A board's tooling builds
+its topology with the same feature as its kernel.

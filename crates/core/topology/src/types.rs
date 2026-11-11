@@ -1138,6 +1138,12 @@ impl LeaseRefusal {
 
 /// Is `fallback` a safe answer for `axis`? Coast is not, for a gravity axis.
 pub const fn lease_fallback_ok(axis: Axis, fallback: LeaseFallback) -> bool {
+    #[cfg(feature = "lease-coast-gravity-canary")]
+    {
+        let _ = (axis, fallback);
+        return true;
+    }
+    #[cfg(not(feature = "lease-coast-gravity-canary"))]
     !matches!((axis, fallback), (Axis::Gravity, LeaseFallback::Coast))
 }
 

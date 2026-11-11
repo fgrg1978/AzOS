@@ -12575,6 +12575,31 @@ host_job host_canary_row "esc: refusal reported canary" behavior-tests esc-refus
 host_job host_canary_row "estop: release stamp order canary" behavior-tests estop-stamp-after-canary a_release_is_stamped_before_the_latch_reads_clear
 host_job host_canary_row "estop: raced release code canary" behavior-tests release-race-code-canary a_raced_release_has_its_own_latching_code
 host_job host_canary_row "effect gate: unserved stop canary" actuation-tests unserved-safe-canary a_safe_payload_effect_runs_even_when_no_provider_serves_its_kind
+# Effect leases (Kconfig EFFECT_LEASES, design: Documentation/design/effect-leases.md).
+# lease-never-expires-canary: a lapsed lease is never fired.
+host_job host_canary_row "effect lease: never expires canary" actuation-tests lease-never-expires-canary a_lease_lapses_one_tick_after_its_period
+# lease-coast-gravity-canary: admission accepts coast on a gravity axis.
+host_job host_canary_row "effect lease: coast on gravity canary" topology-tests lease-coast-gravity-canary coast_on_a_gravity_axis_is_refused
+# The build with EFFECT_LEASES off: the suite runs without the lease module (no
+# lease test exists), and a row that names a lease key is refused, not ignored.
+lease_off_row() { # <label>
+    local label="$1" out out2
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/lease-off-actuation" \
+        host_cargo out "${REPO_ROOT}/tests/host/actuation-tests" test --release --no-default-features
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/lease-off-topology" \
+        host_cargo out2 "${REPO_ROOT}/tests/host/topology-tests" test --release --no-default-features --features dev-key \
+        the_lease_keys_are_refused_when_leases_are_off
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed" \
+       && ! echo "$out" | qgrep -q "lease_tests::" \
+       && echo "$out2" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    else
+        bad; echo "      the build with EFFECT_LEASES off is not the build without the lease code"
+        echo "$out$out2" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job lease_off_row "effect lease: build with it off"
 host_job host_canary_row "effect gate: stop fence canary" actuation-tests effect-wmb-canary a_safe_op_runs_after_the_gate_fenced_its_record
 host_job host_canary_row "esc: halt rule canary" behavior-tests esc-halt-canary a_halted_throttle_is_zero_and_the_envelope_caps_the_rest
 host_job host_canary_row "esc: record step canary" behavior-tests esc-record-canary a_move_past_the_record_step_is_recorded_and_a_flutter_is_not

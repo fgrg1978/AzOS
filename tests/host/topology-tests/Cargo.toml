@@ -74,6 +74,8 @@ move-lifts-depth-canary = []
 default = ["dev-key", "effect-leases"]
 # Kconfig EFFECT_LEASES: the device row's lease keys parse. `--no-default-features` (with dev-key) is the build with it off.
 effect-leases = ["azos_topology/effect-leases"]
+# Host canary: coast is admitted on a gravity axis.
+lease-coast-gravity-canary = ["azos_topology/lease-coast-gravity-canary"]
 dev-key = ["azos_topology/dev-key"]
 # Mirrors the kernel's `qemu` build. The gate runs this crate BOTH ways:
 # without it (a board topology, which must grant no motor-bound resource)

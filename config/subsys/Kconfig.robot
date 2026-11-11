@@ -309,6 +309,47 @@ config EFFECT_SPEC_WINDOW_MS
       committed or aborted. The watchdog's pass checks every 500 ms, and a
       commit checks it too, so a late commit is refused, not issued.
 
+config EFFECT_LEASES
+    # cargo-feature: effect-leases
+    bool "Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing"
+    depends on EFFECT_WRITE_AHEAD
+    default n
+    help
+      A `[device.NAME]` row of the signed topology may declare an effect
+      lease: `lease_period_us` (the renewal period), `fallback` (brake, hold
+      or coast: a Safe op) and `axis` (linear, rotary or gravity). The
+      effect gate keeps a timer per lease; if the holder admits no command
+      within the period, or the deadline its last call carried passes with
+      no newer one, the kernel drives the fallback itself and writes a
+      `safe-state` record with the lease's holder, last command and
+      fallback. No task runs to do it (design:
+      Documentation/design/effect-leases.md). Admission refuses `coast` on a
+      `gravity` axis (letting go drops the load) with a `device-admission`
+      record, and a lease row that lacks its fallback or axis.
+
+      Off (the default): the lease table is not built, and a row that names
+      `lease_period_us`, `fallback` or `axis` is REFUSED at parse time
+      (`LeaseKeysOff`), not ignored: a topology that asks for a lease on a
+      kernel that would not enforce it does not boot. Default `n` until the
+      gate wiring lands (phase 2); a preset that wants it later turns it on
+      with `default y if <preset>` and says why here.
+
+      Cost: EFFECT_LEASE_MAX slots of 40 bytes; one load and a compare per
+      timer tick when no lease is due; per admitted command of a leased
+      effect one scan of the table and a compare-and-swap.
+
+config EFFECT_LEASE_MAX
+    int "Effect leases the table holds"
+    depends on EFFECT_LEASES
+    range 1 64
+    default 16
+    help
+      One slot per live lease: a (holder, effect kind, subject) whose row
+      declares `lease_period_us`. A full table refuses the leased effect
+      with a receipt (fail closed: an effect that cannot be leased is not
+      issued), so size it for the leased axes the holders drive at once.
+      The timer tick scans at most this many slots when a lease is due.
+
 config B2_HOLD_MIN_MS
     int "Minimum hold of a device after the kernel drove it to its safe state (ms)"
     range 0 60000
