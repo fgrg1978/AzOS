@@ -12876,6 +12876,7 @@ host_job host_canary_row "ipv6: two hours canary" net-tests slaac-two-hours-cana
 # SYN cookie is made or accepted while it is still the published default.
 host_job host_canary_row "tcp: late-seeded ISN secret canary" net-tests tcp-isn-static-canary a_pool_seeded_after_init_rekeys_the_isn_and_enables_cookies
 host_job host_canary_row "tcp: unseeded cookie canary" net-tests tcp-cookie-unseeded-canary an_unseeded_listener_reaps_instead_of_minting_a_cookie
+host_job host_canary_row "tcp: key draw lock canary" net-tests tcp-isn-draw-under-lock-canary the_isn_key_is_drawn_before_connect_takes_the_table_lock
 # The connection table is not for peers to fill (tcp.rs `accept_queue_full`, `has_inbound_slot`).
 host_job host_canary_row "tcp: accept backlog canary" net-tests tcp-accept-backlog-canary a_listener_holds_its_backlog_and_no_more
 host_job host_canary_row "tcp: outbound reserve canary" net-tests tcp-outbound-reserve-canary a_flood_of_inbound_handshakes_leaves_a_slot_for_a_dial

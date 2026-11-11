@@ -256,3 +256,24 @@ fn cookie_work_is_budgeted_per_window() {
     syns(7714, 44000, 2 * budget);
     assert!(completed(7714, &g) < g.len(), "SYNs past the budget did not take the reaping path");
 }
+
+/// The first draw of the ISN key (a pool seeded after `init`) takes the pool's
+/// lock, so `connect` makes it before it takes the connection table's: the
+/// source here asks another thread to read the table and fails if that waits.
+/// **Canary** `tcp-isn-draw-under-lock-canary`.
+#[test]
+fn the_isn_key_is_drawn_before_connect_takes_the_table_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FREE: AtomicBool = AtomicBool::new(false);
+    fn probing_source(buf: &mut [u8]) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tcp::conn_state(0); let _ = tx.send(()); });
+        FREE.store(rx.recv_timeout(std::time::Duration::from_millis(500)).is_ok(), Ordering::SeqCst);
+        seeded_pool(buf)
+    }
+    let _g = begin_with(false);
+    *super::random::SOURCE.lock().unwrap() = Some(probing_source);
+    FREE.store(false, Ordering::SeqCst);
+    assert!(tcp::connect(PEER_IP, 7720, 47720) >= 0);
+    assert!(FREE.load(Ordering::SeqCst), "the key was drawn with the connection table locked");
+}

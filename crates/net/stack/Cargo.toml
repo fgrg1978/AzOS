@@ -101,6 +101,9 @@ tcp-timewait-any-fin-canary = []
 # with RCV.NXT - 1, so a retransmitted data+FIN is not acknowledged. Never in a
 # real build.
 tcp-timewait-raw-seq-canary = []
+# Canary (host suite `net-tests`): `connect` draws the ISN key with the
+# connection table held. Never in a real build.
+tcp-isn-draw-under-lock-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []

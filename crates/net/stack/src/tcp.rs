@@ -2365,6 +2365,9 @@ pub(crate) fn connect<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) 
 
 fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option<TcpHandle> {
     let dst_ip: IpAddr = dst_ip.into();
+    // The first ISN of a board whose pool was seeded after `init` draws the
+    // key, which takes the pool's lock: not with the connection table held.
+    if !cfg!(feature = "tcp-isn-draw-under-lock-canary") { isn_secret_ready(); }
     let mut t = TCP.lock();
     // Our address towards this destination: the configured IPv4 address, or
     // for IPv6 the one `ipv6` picks for its scope. None before `ipv6_init`.

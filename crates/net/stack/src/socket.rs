@@ -626,6 +626,7 @@ pub fn socket_accept_owned(fd: i32, owner: u32) -> i32 {
     };
     let Some(h) = (if v6 { tcp::TcpHandle::accept6(port) } else { tcp::TcpHandle::accept(port) })
     else { return -1 };
+    let peer = h.peer();
     let mut t = SOCKS.lock();
     match t.alloc() {
         Some(i) => {
@@ -640,7 +641,6 @@ pub fn socket_accept_owned(fd: i32, owner: u32) -> i32 {
             t.sockets[i].mcast      = [NO_GROUP; MAX_MCAST_PER_SOCKET];
             t.sockets[i].egress_to  = [0; 4];
             t.sockets[i].egress_level = 0;
-            let peer = h.peer();
             if let Some((tcp::IpAddr::V4(a), p)) = peer {
                 t.sockets[i].remote = SockAddr { family: 2, port: p, addr: a };
             }
