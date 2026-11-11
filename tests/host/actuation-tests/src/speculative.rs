@@ -21,10 +21,11 @@
 //! * a chain past its deadline is dropped with a record, by the watchdog's
 //!   pass and by a late commit: `a_chain_past_its_deadline_is_dropped_with_a_record`.
 //!
-//! **Canaries** (host gate rows): `dry-run-skips-judge-canary` and
-//! `dry-run-records-canary` fail the first test (the second also the
-//! second); `spec-commit-trusts-hold-canary` the third; `spec-hold-safe-canary`
-//! the fourth; `spec-limit-canary` the fifth; `spec-no-abort-canary` the sixth.
+//! **Canaries** (host gate rows, each with the test it must turn red):
+//! `dry-run-skips-judge-canary` the first test; `dry-run-records-canary` the
+//! second (it also reddens the first); `spec-commit-trusts-hold-canary` the
+//! third; `spec-hold-safe-canary` the fourth; `spec-limit-canary` the fifth;
+//! `spec-no-abort-canary` the sixth.
 
 use crate::effect_gate::{self, Class, Effect, Timing, Why, KIND_CLOCK, KIND_CONFIG_WRITE, KIND_MOTOR, KIND_NET_EGRESS, KIND_OTA_APPLY, KIND_RT_TIME, KIND_STORAGE_DELETE};
 use crate::effect_spec::{self, HoldError, Replay, HELD_MAX, WINDOW_MS};
@@ -60,7 +61,7 @@ fn drive(subject: u16, _op: u8) -> bool {
 
 /// The scene: probes installed, a driver registered so a watch can be armed,
 /// the clock set, nothing held, no chain.
-fn scene() {
+fn scene() -> Scene {
     effect_gate::set_provenance_probe(probe);
     effect_gate::set_envelope_probe(row_probe);
     MEET.store(0, Ordering::SeqCst);
@@ -69,12 +70,21 @@ fn scene() {
     safe_state::clear_holds_for_test();
     effect_spec::clear_for_test();
     azos_drv_sys::clint::set_test_time(T0);
+    Scene
 }
 
-fn end() {
-    effect_gate::clear_envelope_probe_for_test();
-    azos_drv_sys::clint::clear_test_time();
-    effect_spec::clear_for_test();
+/// Puts the probes' answers back to "nothing restricts" and forgets the chains,
+/// panic or not: the probes are process state the other tests of the suite see.
+struct Scene;
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        MEET.store(0, Ordering::SeqCst);
+        ROW.store(0, Ordering::SeqCst);
+        effect_gate::clear_envelope_probe_for_test();
+        azos_drv_sys::clint::clear_test_time();
+        effect_spec::clear_for_test();
+    }
 }
 
 struct Rng(u64);
@@ -174,7 +184,7 @@ fn hold_wheel_1() {
 #[test]
 fn a_dry_run_gives_the_receipt_the_real_call_gets_and_changes_nothing() {
     let _g = fresh();
-    scene();
+    let _scene = scene();
     hold_wheel_1();
     let mut rng = Rng(0x5eed_0006_d47a_11);
     let (mut refused, mut admitted, mut why_seen) = (0u32, 0u32, [false; 8]);
@@ -236,7 +246,6 @@ fn a_dry_run_gives_the_receipt_the_real_call_gets_and_changes_nothing() {
     for why in [Why::RingFull, Why::Deadline, Why::Held, Why::NoWatch, Why::Provenance, Why::Envelope] {
         assert!(why_seen[why as usize], "the random cases never produced {why:?}");
     }
-    end();
 }
 
 /// **100 held effects.** Holding queues no effect record and writes no device;
@@ -247,7 +256,7 @@ fn a_dry_run_gives_the_receipt_the_real_call_gets_and_changes_nothing() {
 #[test]
 fn a_hundred_held_effects_leave_nothing_until_commit_then_issue_in_order() {
     let _g = fresh();
-    scene();
+    let _scene = scene();
     assert!(HELD_MAX >= 100, "the suite's chain length holds 100");
     let writes = Mutex::new(Vec::new());
     let ring = logger_ring_len();
@@ -268,7 +277,7 @@ fn a_hundred_held_effects_leave_nothing_until_commit_then_issue_in_order() {
         ((), true)
     }) {
         Ok(()) => Replay::Issued,
-        Err(r) => Replay::Refused(r),
+        Err(r) => Replay::Refused(r.receipt),
     });
     assert_eq!((report.issued, report.dropped, report.stopped, report.expired), (100, 0, None, false));
     assert_eq!(*writes.lock().unwrap(), (0..100).collect::<Vec<u32>>(), "the device saw them out of order");
@@ -277,7 +286,6 @@ fn a_hundred_held_effects_leave_nothing_until_commit_then_issue_in_order() {
     let tags: Vec<u32> = effect_records().iter().map(|e| e.a0).collect();
     assert_eq!(tags, (0..100).collect::<Vec<u32>>(), "the records are not in the order of the chain");
     assert_eq!(effect_spec::held_count(1), 0);
-    end();
 }
 
 /// **The world changed.** Held under a `full` envelope, the effects meet a
@@ -291,7 +299,7 @@ fn a_hundred_held_effects_leave_nothing_until_commit_then_issue_in_order() {
 #[test]
 fn a_tightened_envelope_or_a_latched_stop_refuses_a_held_effect_at_commit() {
     let _g = fresh();
-    scene();
+    let _scene = scene();
     for i in 0..3 {
         effect_spec::hold(2, &wheel(6, Class::Reversible, i, 80), &Timing::NONE, T0).expect("held at 80 %");
     }
@@ -303,7 +311,7 @@ fn a_tightened_envelope_or_a_latched_stop_refuses_a_held_effect_at_commit() {
         ((), true)
     }) {
         Ok(()) => Replay::Issued,
-        Err(r) => Replay::Refused(r),
+        Err(r) => Replay::Refused(r.receipt),
     };
     let report = effect_spec::commit(2, T0 + MS, step);
     assert_eq!((report.issued, report.dropped, report.expired), (0, 2, false));
@@ -325,7 +333,6 @@ fn a_tightened_envelope_or_a_latched_stop_refuses_a_held_effect_at_commit() {
     assert_eq!(at, 0);
     let rec = azos_decision::lookup(id).expect("a receipt");
     assert_eq!((rec.rule, rec.verdict, rec.n[0]), (Rule::Speculative as u8, Verdict::Refuse as u8, effect_spec::PHASE_HALTED));
-    end();
 }
 
 /// **A stop is never held.** `hold` sends it back to be issued now, with an
@@ -336,7 +343,7 @@ fn a_tightened_envelope_or_a_latched_stop_refuses_a_held_effect_at_commit() {
 #[test]
 fn a_stop_is_never_held_and_is_always_admitted() {
     let _g = fresh();
-    scene();
+    let _scene = scene();
     hold_wheel_1();
     MEET.store(3, Ordering::SeqCst);
     ROW.store(3, Ordering::SeqCst);
@@ -354,7 +361,6 @@ fn a_stop_is_never_held_and_is_always_admitted() {
     let go = wheel(2, Class::Reversible, 1, 90);
     assert_eq!(effect_gate::dry_run(&go, &Timing::NONE).verdict, Verdict::Refuse);
     assert!(matches!(effect_spec::hold(3, &go, &Timing::NONE, T0), Err(HoldError::Refused { .. })));
-    end();
 }
 
 /// **The limit.** The hold after the last free place is refused with a
@@ -366,7 +372,7 @@ fn a_stop_is_never_held_and_is_always_admitted() {
 #[test]
 fn the_limit_refuses_the_next_hold_and_keeps_the_chain() {
     let _g = fresh();
-    scene();
+    let _scene = scene();
     for i in 0..HELD_MAX as u32 {
         effect_spec::hold(4, &wheel(7, Class::Reversible, i, 20), &Timing::NONE, T0).expect("under the limit");
     }
@@ -389,7 +395,6 @@ fn the_limit_refuses_the_next_hold_and_keeps_the_chain() {
     }
     let extra = effect_spec::hold(10 + effect_spec::DOMAINS as u32, &wheel(7, Class::Reversible, 1, 20), &Timing::NONE, T0);
     assert!(matches!(extra, Err(HoldError::Full { .. })), "a Domain past the table was given a chain");
-    end();
 }
 
 /// **The deadline.** A chain held for `EFFECT_SPEC_WINDOW_MS` is dropped by the
@@ -400,7 +405,7 @@ fn the_limit_refuses_the_next_hold_and_keeps_the_chain() {
 #[test]
 fn a_chain_past_its_deadline_is_dropped_with_a_record() {
     let _g = fresh();
-    scene();
+    let _scene = scene();
     let base = azos_decision::total();
     for i in 0..3 {
         effect_spec::hold(5, &wheel(8, Class::Reversible, i, 20), &Timing::NONE, T0).expect("held");
@@ -432,5 +437,4 @@ fn a_chain_past_its_deadline_is_dropped_with_a_record() {
     effect_spec::hold(5, &wheel(8, Class::Reversible, 1, 20), &Timing::NONE, T0).expect("held");
     assert_eq!(effect_spec::abort(5), 1);
     assert_eq!(effect_spec::abort(5), 0);
-    end();
 }

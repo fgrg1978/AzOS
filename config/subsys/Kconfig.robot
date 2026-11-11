@@ -251,6 +251,7 @@ config EFFECT_SPECULATION
     # cargo-feature: effect-spec
     bool "Speculative effects: ask the gate first, hold a chain, commit or abort"
     depends on EFFECT_WRITE_AHEAD
+    default y if USE_ROBOT && BUILD_TYPE_DEV
     default n
     help
       Innovation R6. Three ops of the Motor interface (dry_drive,

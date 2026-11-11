@@ -12754,6 +12754,17 @@ host_job host_canary_row "envelope: egress row canary" actuation-tests envelope-
 host_job host_canary_row "envelope: config row canary" actuation-tests envelope-row-canary a_contained_config_row_refuses_every_key_with_a_receipt
 host_job host_canary_row "envelope: ota row canary" actuation-tests envelope-row-canary an_ota_row_stops_a_domain_at_the_step_its_level_reaches
 host_job host_canary_row "envelope: rt_time row canary" actuation-tests envelope-row-canary an_rt_time_row_caps_what_one_reservation_may_take
+# R6: the dry run and the speculative chain (crates/core/actuation effect_spec.rs;
+# the Motor ops in crates/core/syscall/src/motor_host.rs). Each canary puts one
+# bug back and the named test must be the one that goes red.
+host_job host_canary_row "speculative: dry run skips admission canary" actuation-tests dry-run-skips-judge-canary a_dry_run_gives_the_receipt_the_real_call_gets_and_changes_nothing
+host_job host_canary_row "speculative: dry run queues a record canary" actuation-tests dry-run-records-canary a_hundred_held_effects_leave_nothing_until_commit_then_issue_in_order
+host_job host_canary_row "speculative: commit trusts the hold canary" actuation-tests spec-commit-trusts-hold-canary a_tightened_envelope_or_a_latched_stop_refuses_a_held_effect_at_commit
+host_job host_canary_row "speculative: a stop is held canary" actuation-tests spec-hold-safe-canary a_stop_is_never_held_and_is_always_admitted
+host_job host_canary_row "speculative: chain limit canary" actuation-tests spec-limit-canary the_limit_refuses_the_next_hold_and_keeps_the_chain
+host_job host_canary_row "speculative: deadline abort canary" actuation-tests spec-no-abort-canary a_chain_past_its_deadline_is_dropped_with_a_record
+host_job host_canary_row "speculative: motor stop held canary" syscall-tests spec-hold-stop-canary a_stop_is_carried_out_at_once_and_never_held
+host_job host_canary_row "speculative: commit ignores the halt rule canary" syscall-tests spec-replay-halted-canary an_estop_between_hold_and_commit_refuses_the_commit_and_so_does_a_tightened_envelope
 host_job host_canary_row "envelope: reserve canary" sched-policy-tests rt-envelope-canary a_reservation_the_row_holds_is_refused_and_leaves_one_record
 host_job host_canary_row "rt: CPU mask 32-bit canary" sched-policy-tests rt-mask32-canary a_reservation_lands_on_cpu_40
 # The flight recorder's boot replay is bounded by the newest file, not the

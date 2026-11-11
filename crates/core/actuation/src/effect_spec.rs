@@ -34,7 +34,7 @@
 
 use azos_decision::{Rule, Verdict};
 
-use crate::effect_gate::{self, Class, Effect, Refusal, Timing};
+use crate::effect_gate::{self, Class, Effect, Timing};
 
 /// Effects one Domain may hold (Kconfig `EFFECT_SPEC_HELD`).
 pub const HELD_MAX: usize = azos_limits::EFFECT_SPEC_HELD as usize;
@@ -165,8 +165,8 @@ pub enum Replay {
     /// The machine is halted (a latched e-stop, containment): the device
     /// layer refuses motion on its own and writes no record.
     Halted,
-    /// The gate refused it, with its receipt.
-    Refused(Refusal),
+    /// The gate refused it; the decision record id of its receipt.
+    Refused(u64),
 }
 
 /// The end of a chain.
@@ -183,28 +183,49 @@ pub struct Report {
     pub expired: bool,
 }
 
-fn take(domain: u32) -> Option<(u64, usize, [Held; HELD_MAX])> {
+/// The chain's age mark and length, if `domain` holds one.
+fn peek(domain: u32) -> Option<(u64, usize, u32)> {
+    let chains = CHAINS.lock();
+    let c = chains.iter().find(|c| c.domain == domain && c.n != 0)?;
+    Some((c.since, c.n, c.items[0].e.tid))
+}
+
+/// Step `i` of the chain and its current length: one copy of one effect, so a
+/// long chain is never copied whole onto the caller's stack.
+fn item(domain: u32, i: usize) -> Option<(Held, usize)> {
+    let chains = CHAINS.lock();
+    let c = chains.iter().find(|c| c.domain == domain && c.n > i)?;
+    Some((c.items[i], c.n))
+}
+
+/// Empty `domain`'s chain and give its slot back; the length it had.
+fn clear(domain: u32) -> usize {
     let mut chains = CHAINS.lock();
-    let c = chains.iter_mut().find(|c| c.domain == domain && c.n != 0)?;
-    let out = (c.since, c.n, c.items);
-    c.n = 0;
-    c.domain = 0;
-    Some(out)
+    chains.iter_mut().find(|c| c.domain == domain).map_or(0, |c| {
+        let n = c.n;
+        c.n = 0;
+        c.domain = 0;
+        n
+    })
 }
 
 /// Issue `domain`'s chain in order. `replay` is the host's normal gate for
 /// one step, called with the effect and its timing; a refusal or a halted
-/// machine ends the chain there. Nothing held: an empty report.
+/// machine ends the chain there. Nothing held: an empty report. An effect held
+/// by another task of the Domain while the commit runs is one more step (the
+/// chain is bounded by [`HELD_MAX`] either way).
 pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) -> Replay) -> Report {
     let mut r = Report { issued: 0, dropped: 0, stopped: None, expired: false };
-    let Some((since, n, items)) = take(domain) else { return r };
+    let Some((since, n, tid)) = peek(domain) else { return r };
     if now.wrapping_sub(since) > window_ticks() {
-        note(Verdict::Refuse, items[0].e.tid, PHASE_DEADLINE, 0, n as u64);
+        clear(domain);
+        note(Verdict::Refuse, tid, PHASE_DEADLINE, 0, n as u64);
         r.dropped = n as u32;
         r.expired = true;
         return r;
     }
-    for (step, h) in items[..n].iter().enumerate() {
+    let mut step = 0;
+    while let Some((h, n)) = item(domain, step) {
         let effect = effect_word(&h.e);
         let res = replay(&h.e, &h.t);
         // Canary: the hold's admission is trusted, so a step the gate now
@@ -220,7 +241,7 @@ pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) ->
                 let id = note(Verdict::Refuse, h.e.tid, PHASE_HALTED, effect, step as u64);
                 r.stopped = Some((step as u32, id));
             }
-            Replay::Refused(f) => r.stopped = Some((step as u32, f.receipt)),
+            Replay::Refused(receipt) => r.stopped = Some((step as u32, receipt)),
         }
         if r.stopped.is_some() {
             r.dropped = (n - step - 1) as u32;
@@ -229,14 +250,17 @@ pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) ->
             }
             break;
         }
+        step += 1;
     }
+    clear(domain);
     r
 }
 
 /// Drop `domain`'s chain; returns how many effects it held.
 pub fn abort(domain: u32) -> u32 {
-    let Some((_, n, items)) = take(domain) else { return 0 };
-    note(Verdict::Admit, items[0].e.tid, PHASE_ABORT, 0, n as u64);
+    let Some((_, _, tid)) = peek(domain) else { return 0 };
+    let n = clear(domain);
+    note(Verdict::Admit, tid, PHASE_ABORT, 0, n as u64);
     n as u32
 }
 

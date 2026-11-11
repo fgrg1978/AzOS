@@ -559,6 +559,10 @@ The index lists every declared option: 1328.
 | `E1000E_LINK_WAIT_MS` | `config/subsys/Kconfig.drivers` | e1000e: milliseconds to wait for link at bring-up (0 = do not wait) |
 | `E1000E_RX_DESCS` | `config/limits/Kconfig.limits` | e1000e receive ring entries (a multiple of 8) |
 | `E1000E_TX_DESCS` | `config/limits/Kconfig.limits` | e1000e transmit ring entries (a multiple of 8) |
+| `EFFECT_SPECULATION` | `config/subsys/Kconfig.robot` | Speculative effects: ask the gate first, hold a chain, commit or abort |
+| `EFFECT_SPEC_DOMAINS` | `config/subsys/Kconfig.robot` | Domains that may hold a chain at once |
+| `EFFECT_SPEC_HELD` | `config/subsys/Kconfig.robot` | Held effects per Domain |
+| `EFFECT_SPEC_WINDOW_MS` | `config/subsys/Kconfig.robot` | Longest a chain may stay held (ms) |
 | `EFFECT_WATCH_SLOTS` | `config/subsys/Kconfig.robot` | In-flight effects the deadline watch holds |
 | `EFFECT_WRITE_AHEAD` | `config/subsys/Kconfig.robot` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel |
 | `ELF_REFUSE_EXEC_HEADERS` | `config/axes/Kconfig.security` | ELF loader: refuse an executable segment that maps the ELF headers |

@@ -430,6 +430,72 @@ Source: `crates/core/actuation/src/safe_state.rs` (`arm`, `cancel`,
 `crates/core/actuation/src/effect_gate.rs` (`Timing`), `crates/core/actuation/src/sys_wdt.rs`,
 `config/subsys/Kconfig.robot` (`EFFECT_WATCH_SLOTS`, `B2_HOLD_MIN_MS`).
 
+## Speculative effects: a dry run and a held chain
+
+Kconfig `EFFECT_SPECULATION` (needs `EFFECT_WRITE_AHEAD`; `n` by default, on in
+the development builds of the robot preset). It lets a caller use the effect
+gate earlier than the effect, and nothing else: the kernel is still the only
+checker. A client does not carry a proof; it asks, and the gate decides.
+
+**What it is.** Three ops of the existing `Motor` interface
+(`crates/core/devif/src/motor.rs`):
+
+- `dry_drive(dir, pct, part)` answers "would you admit this drive?" with the
+  receipt the same `drive` would get now: the rule and verdict of the decision
+  record a refusal writes, and its three numbers (an admission is verdict 0).
+  It changes nothing: no record is queued, no watch is armed, no decision
+  record is written, no wheel moves. The reply holds two words, so the receipt
+  comes in two parts (`part` 0, then 1).
+- `hold_drive(dir, pct)` runs the same admission and, if the drive would pass,
+  keeps it in the caller's Domain instead of issuing it. No device op, no effect
+  record, one `speculative` decision record.
+- `spec_end(commit)` ends the Domain's chain. With `commit` the held drives are
+  issued in order, each through the gate as it is at that moment (its provider
+  check, the halt rule, then the write-ahead gate), so a world that changed
+  since the hold is honoured: an envelope tightened, a device held in its safe
+  state, an e-stop latched. The first refusal ends the chain, drops the rest and
+  returns its receipt. Without it the chain is dropped.
+
+**Why the kernel stays the checker.** `dry_drive` and the hold call
+`effect_gate::dry_run`, which runs `judge`, the function `issue` runs for the
+real call, and builds the refusal's numbers with the same `refusal_parts` the real
+refusal's record uses. The two checks that need a resource (a watch slot, a
+queue slot) are probed, not taken, by a read-only twin that shares the queue's
+limit test with the real push. Dry run and real call therefore cannot diverge
+by edit; `actuation-tests` holds them equal over 1000 random cases. A held
+effect proves nothing at commit: it is a request the gate decides again.
+
+**Limits.**
+
+- A stop (brake, coast, duty 0) is never held: `hold_drive` carries it out at
+  once, as `drive` does, because the gate never refuses or delays a stop. A dry
+  run admits one under every restriction.
+- At most `EFFECT_SPEC_HELD` effects per Domain and `EFFECT_SPEC_DOMAINS`
+  Domains at a time, in static memory. The next hold is refused (`NO_RESOURCE`)
+  with a `speculative` record.
+- A chain not ended within `EFFECT_SPEC_WINDOW_MS` of its first hold is dropped
+  with a record by the watchdog's pass (every 500 ms); a commit that comes late
+  is refused, and nothing is issued.
+- A chain is not a transaction. Steps that were issued before a refusal stay
+  issued; the rest is dropped.
+- A dry run is for the moment it is asked: a queue that fills or an envelope
+  that tightens afterwards changes the real call's answer. It cannot see a
+  recorder writer handle another CPU holds at that instant, which reads as room.
+- Each op is a call on the endpoint capability like any other: its warrant's
+  caveats (`EXPIRY`, `QUOTA`, `RECEIPT`, `OP_MASK`) are checked at the call and a
+  `QUOTA` use is taken by the dry run's own call, as it is by every call.
+- A halted machine (a latched e-stop, containment) refuses a held motion at
+  commit with a `speculative` record (phase 6); the motor layer writes no record
+  of its own for it.
+- The ops are on the descriptor-free register form of `Motor`; they carry no
+  deadline of the caller's and take no capability entries.
+
+Source: `crates/core/actuation/src/effect_spec.rs`,
+`crates/core/actuation/src/effect_gate.rs` (`judge`, `refusal_parts`, `dry_run`),
+`crates/core/syscall/src/motor_host.rs`, `crates/domains/robot/safety-core/src/actuation.rs`
+(`wire_speculative_effects`), `config/subsys/Kconfig.robot` (`EFFECT_SPECULATION`,
+`EFFECT_SPEC_HELD`, `EFFECT_SPEC_DOMAINS`, `EFFECT_SPEC_WINDOW_MS`).
+
 ## Receipt-conditioned warrants
 
 A committed effect record is the device's receipt: the gate issues the op only

@@ -132,6 +132,136 @@ pub fn set_provider_check(check: ProviderCheck) {
     PROVIDER_CHECK.set(check);
 }
 
+// ── Speculative effects (R6, Kconfig `EFFECT_SPECULATION`) ─────────────────
+//
+// The ops `dry_drive`, `hold_drive` and `spec_end` reach the effect gate
+// through the hooks below, installed by `azos_safety_core::actuation` only
+// when the image has the feature; unset, the ops answer `UNSUPPORTED`.
+
+/// The rule number of a receipt that names no decision rule: the motor layer's
+/// own refusal while the machine is halted for motion writes no record.
+pub const RULE_NONE: u8 = 255;
+
+/// What a dry run answers: the rule and verdict of the decision record the
+/// real call would write (or the verdict it would pass with) and its numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub rule: u8,
+    pub verdict: u8,
+    pub n: [u64; 3],
+}
+
+/// What a hold came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldReply {
+    /// Kept; the chain's length.
+    Held(u32),
+    /// The gate would refuse it now (the receipt's decision record id).
+    Refused(u64),
+    /// The Domain's chain is full (the decision record id).
+    Full(u64),
+    /// A stop: not held, to be carried out now.
+    Straight,
+    /// No provider owns the motor kind.
+    NoDevice,
+    /// The machine is halted for motion.
+    Halted,
+}
+
+/// How a chain ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub issued: u32,
+    pub dropped: u32,
+    /// The step the chain stopped at; `u32::MAX` for none.
+    pub step: u32,
+    pub expired: bool,
+    /// The refusal's decision record id.
+    pub receipt: u64,
+}
+
+/// `dry_drive`'s gate: the effect and whether the machine is halted for motion.
+pub type DryGate = fn(&MotorEffect, bool) -> Receipt;
+/// `hold_drive`'s gate, with the same two arguments.
+pub type HoldGate = fn(&MotorEffect, bool) -> HoldReply;
+/// `spec_end`'s gate: the caller's task and whether to commit.
+pub type EndGate = fn(u32, bool) -> Ended;
+/// The effect gate for a step of a commit: like [`EffectGate`], with the
+/// refusal's receipt.
+pub type ReceiptGate = fn(&MotorEffect, &mut dyn FnMut() -> bool) -> Result<(), u64>;
+
+azos_common::ro_hook! {
+    static DRY_GATE: DryGate;
+}
+azos_common::ro_hook! {
+    static HOLD_GATE: HoldGate;
+}
+azos_common::ro_hook! {
+    static END_GATE: EndGate;
+}
+azos_common::ro_hook! {
+    static RECEIPT_GATE: ReceiptGate;
+}
+
+/// Install the speculative gates (the kernel, at boot, once).
+pub fn set_spec_gates(dry: DryGate, hold: HoldGate, end: EndGate, receipt: ReceiptGate) {
+    DRY_GATE.set(dry);
+    HOLD_GATE.set(hold);
+    END_GATE.set(end);
+    RECEIPT_GATE.set(receipt);
+}
+
+/// Host tests: forget the speculative gates (hooks are process-wide there).
+#[cfg(not(target_os = "none"))]
+pub fn clear_spec_gates_for_tests() {
+    DRY_GATE.clear_for_tests();
+    HOLD_GATE.clear_for_tests();
+    END_GATE.clear_for_tests();
+    RECEIPT_GATE.clear_for_tests();
+}
+
+/// One step of a commit, as the host sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replayed {
+    Issued,
+    /// The machine is halted for motion: the motor layer refuses and writes no record.
+    Halted,
+    /// The gate refused it, with its receipt.
+    Refused(u64),
+    NoDevice,
+}
+
+/// The device op of an admitted drive: write the wheel and note its
+/// commander, as `drive` does. Whether the wheel took it.
+fn apply(e: &MotorEffect) -> bool {
+    let Some(d) = direction_of(e.dir) else { return false };
+    let (rc, applied) = motor_set_reporting(e.wheel, d, e.pct);
+    crate::motor_commander::note(e.wheel, e.tid, applied);
+    took(rc)
+}
+
+/// Issue a held drive as `drive` would now: the provider check, the halt rule
+/// before any record, then the effect gate (so the world as it is decides).
+pub fn replay(e: &MotorEffect) -> Replayed {
+    match PROVIDER_CHECK.get() {
+        Some(served) if served(e) => {}
+        _ => return Replayed::NoDevice,
+    }
+    if !e.toward_safe && motor_halted() && !cfg!(feature = "spec-replay-halted-canary") {
+        return Replayed::Halted;
+    }
+    match RECEIPT_GATE.get() {
+        Some(gate) => match gate(e, &mut || apply(e)) {
+            Ok(()) => Replayed::Issued,
+            Err(receipt) => Replayed::Refused(receipt),
+        },
+        None => {
+            apply(e);
+            Replayed::Issued
+        }
+    }
+}
+
 /// Forget the provider check: host-test hygiene (the hook is process-wide).
 #[cfg(not(target_os = "none"))]
 pub fn clear_provider_check_for_tests() {
@@ -281,6 +411,13 @@ fn took(rc: i32) -> bool {
 /// Does `dir` at `pct` move a wheel toward rest?
 fn toward_safe(dir: u32, pct: u32) -> bool {
     pct == 0 || dir == DIR_BRAKE || dir == DIR_COAST
+}
+
+/// `drive` of `wheel` at `pct` in direction `dir`, as the effect gate sees it.
+fn drive_effect(wheel: u32, tid: u32, dir: u32, pct: u32) -> MotorEffect {
+    let safe = toward_safe(dir, pct);
+    MotorEffect { wheel, tid, dir, pct, toward_safe: safe,
+                  timing: timing_of(safe, wheel, azos_devif::motor::MotorIdl::OP_DRIVE) }
 }
 
 /// One wheel's `speed` op for task `tid`: 0 coasts, anything else drives
@@ -457,6 +594,58 @@ impl azos_devif::Motor for MotorServer {
             Ok(()) => Out::ok(()),
             Err(u) => Out::err(u.outcome()),
         }
+    }
+
+    fn dry_drive(&self, dir: u32, pct: u32, part: u32) -> Out<[u64; 2]> {
+        let id = match self.wheel_writer::<[u64; 2]>() {
+            Ok(id) => id,
+            Err(o) => return o,
+        };
+        if direction_of(dir).is_none() || pct > 100 || part > 1 {
+            return Out::err(outcome::BAD_ARGUMENT);
+        }
+        let Some(dry) = DRY_GATE.get() else { return Out::err(outcome::UNSUPPORTED) };
+        let effect = drive_effect(id, self.0.tid, dir, pct);
+        let r = dry(&effect, !effect.toward_safe && motor_halted());
+        Out::ok(if part == 0 {
+            [(r.rule as u64) << 56 | (r.verdict as u64) << 48 | r.n[0] & (1 << 48) - 1, r.n[1]]
+        } else {
+            [r.n[2], 0]
+        })
+    }
+
+    fn hold_drive(&mut self, dir: u32, pct: u32) -> Out<u32> {
+        let id = match self.wheel_writer::<u32>() {
+            Ok(id) => id,
+            Err(o) => return o,
+        };
+        if direction_of(dir).is_none() || pct > 100 {
+            return Out::err(outcome::BAD_ARGUMENT);
+        }
+        let Some(hold) = HOLD_GATE.get() else { return Out::err(outcome::UNSUPPORTED) };
+        let effect = drive_effect(id, self.0.tid, dir, pct);
+        // A stop is never held: the ordinary drive, through the gate, now.
+        let reply = if effect.toward_safe && !cfg!(feature = "spec-hold-stop-canary") { HoldReply::Straight } else { hold(&effect, motor_halted()) };
+        match reply {
+            HoldReply::Held(n) => Out::ok(n),
+            HoldReply::Refused(_) | HoldReply::Halted => Out::err(outcome::REFUSED),
+            HoldReply::Full(_) => Out::err(outcome::NO_RESOURCE),
+            HoldReply::NoDevice => Out::err(outcome::UNSUPPORTED),
+            HoldReply::Straight => {
+                let out = azos_devif::Motor::drive(self, dir, pct);
+                Out::new(out.code, 0)
+            }
+        }
+    }
+
+    fn spec_end(&mut self, commit: bool) -> Out<[u64; 2]> {
+        if let Err(o) = self.wheel_writer::<[u64; 2]>() {
+            return o;
+        }
+        let Some(end) = END_GATE.get() else { return Out::err(outcome::UNSUPPORTED) };
+        let e = end(self.0.tid, commit);
+        let n = |v: u32| v.min(0xFFFF) as u64;
+        Out::ok([n(e.issued) << 48 | n(e.dropped) << 32 | n(e.step) << 16 | e.expired as u64, e.receipt])
     }
 
     fn speed(&mut self, pct: u32) -> Out<()> {

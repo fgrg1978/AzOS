@@ -40,6 +40,9 @@ effect-gate = []
 # clamp ignores the halt rule; an ESC move past the record step is not recorded.
 esc-halt-canary = []
 esc-record-canary = []
+# `effect-spec` (forwarded by the kernel's, Kconfig EFFECT_SPECULATION): the
+# Motor interface's dry run, held chain and commit are wired to the effect gate.
+effect-spec = ["effect-gate"]
 # `ktest` (forwarded by the kernel's): the control task takes a fault the
 # ktest injects (`txn::txn_inject_once`), for I-13's rollback ktest.
 ktest = []
@@ -67,6 +70,7 @@ azos_sched    = { workspace = true }
 azos_ipc      = { workspace = true }
 azos_syscall  = { workspace = true }
 azos_actuation = { workspace = true }
+azos_decision = { workspace = true }
 azos_ext_api = { workspace = true }
 azos_behavior = { workspace = true }
 azos_robot_sensors = { workspace = true }

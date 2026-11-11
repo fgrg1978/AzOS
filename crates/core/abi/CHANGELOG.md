@@ -9,6 +9,10 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Added
 
+- `Motor` ops `dry_drive` (a receipt for a drive without issuing it), `hold_drive`
+  and `spec_end` (a held chain of drives, committed through the gate or dropped),
+  appended after `command`; `UNSUPPORTED` unless Kconfig `EFFECT_SPECULATION`.
+  Decision rule `speculative` (98). No syscall number or capability kind is added.
 - `CAP_INFO_ENDPOINT` (3), a `SYS_CAP_INFO` query: the caller's handle on the
   endpoint named `endpoint.<name>` (`a0` the name, `a2` its length, `a3` the
   rights needed and refused), told apart by the endpoint and not by its rights

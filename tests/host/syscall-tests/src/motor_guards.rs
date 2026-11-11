@@ -1289,3 +1289,215 @@ fn a_running_wheel_is_recapped_when_the_verdict_tightens() {
     assert_eq!(azos_robot::motor_state(1), Some((MotorDir::Coast, 0)), "a stop verdict left a wheel running");
     azos_robot::motor::set_motor_gate(test_gate);
 }
+
+// ── Speculative drives (R6): `dry_drive`, `hold_drive`, `spec_end` ────────────
+//
+// The chain and the gate's admission are `actuation-tests`' (the real code
+// there); here the test stands in for them with a list and the recording gate,
+// and holds what `motor_host.rs` itself owns: the op class, the answers, that
+// a stop is carried out at once, and that a commit replays each held drive
+// through the provider check, the halt rule and the gate as they are NOW.
+
+use crate::motor_host::{self, Ended, HoldReply, Receipt, Replayed};
+
+static HELD: Mutex<Vec<MotorEffect>> = Mutex::new(Vec::new());
+/// What the replay of each step of a commit came to.
+static REPLAYED: Mutex<Vec<Replayed>> = Mutex::new(Vec::new());
+
+fn spec_dry(e: &MotorEffect, halted: bool) -> Receipt {
+    if halted {
+        return Receipt { rule: motor_host::RULE_NONE, verdict: 1, n: [0; 3] };
+    }
+    if GATE_REFUSES.load(SeqCst) && !e.toward_safe {
+        return Receipt { rule: 34, verdict: 1, n: [(1 << 8) | 1, 7, 99] };
+    }
+    Receipt { rule: 34, verdict: 0, n: [(1 << 8) | e.toward_safe as u64, 2, 0] }
+}
+
+fn spec_hold(e: &MotorEffect, halted: bool) -> HoldReply {
+    if halted {
+        return HoldReply::Halted;
+    }
+    if GATE_REFUSES.load(SeqCst) {
+        return HoldReply::Refused(5150);
+    }
+    let mut h = HELD.lock().unwrap_or_else(|x| x.into_inner());
+    h.push(*e);
+    HoldReply::Held(h.len() as u32)
+}
+
+fn spec_end(_tid: u32, commit: bool) -> Ended {
+    let held = core::mem::take(&mut *HELD.lock().unwrap_or_else(|x| x.into_inner()));
+    let mut end = Ended { issued: 0, dropped: held.len() as u32, step: u32::MAX, expired: false, receipt: 0 };
+    if !commit {
+        return end;
+    }
+    end.dropped = 0;
+    for (i, e) in held.iter().enumerate() {
+        let r = motor_host::replay(e);
+        REPLAYED.lock().unwrap_or_else(|x| x.into_inner()).push(r);
+        match r {
+            Replayed::Issued => end.issued += 1,
+            other => {
+                end.step = i as u32;
+                end.dropped = (held.len() - i - 1) as u32;
+                end.receipt = if let Replayed::Refused(id) = other { id } else { 0 };
+                break;
+            }
+        }
+    }
+    end
+}
+
+/// A step of a commit goes through the recording gate: the world as it is now.
+fn spec_receipt_gate(e: &MotorEffect, op: &mut dyn FnMut() -> bool) -> Result<(), u64> {
+    GATE_SEEN.lock().unwrap_or_else(|x| x.into_inner()).push(*e);
+    if GATE_REFUSES.load(SeqCst) && !e.toward_safe {
+        return Err(6060);
+    }
+    op();
+    Ok(())
+}
+
+struct Spec;
+
+impl Spec {
+    fn on() -> Spec {
+        HELD.lock().unwrap_or_else(|x| x.into_inner()).clear();
+        REPLAYED.lock().unwrap_or_else(|x| x.into_inner()).clear();
+        GATE_SEEN.lock().unwrap_or_else(|x| x.into_inner()).clear();
+        set_effect_gate(pass_gate);
+        motor_host::set_spec_gates(spec_dry, spec_hold, spec_end, spec_receipt_gate);
+        Spec
+    }
+}
+
+impl Drop for Spec {
+    fn drop(&mut self) {
+        motor_host::clear_spec_gates_for_tests();
+    }
+}
+
+/// **The ops need the gates, and `WRITE`.** Without the feature's gates every
+/// op answers `UNSUPPORTED`; with them a READ-only capability is `DENIED`.
+#[test]
+fn the_speculative_ops_need_the_gates_and_write() {
+    let _g = serial();
+    let s = scene();
+    motor_host::clear_spec_gates_for_tests();
+    let mut w = who(&s, 0, CapPerms::RW);
+    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 0), Out::err(outcome::UNSUPPORTED));
+    assert_eq!(w.hold_drive(DIR_FORWARD, 30), Out::err(outcome::UNSUPPORTED));
+    assert_eq!(w.spec_end(true), Out::err(outcome::UNSUPPORTED));
+    let _spec = Spec::on();
+    let mut ro = who(&s, 0, CapPerms::READ);
+    assert_eq!(ro.dry_drive(DIR_FORWARD, 30, 0), Out::err(outcome::DENIED));
+    assert_eq!(ro.hold_drive(DIR_FORWARD, 30), Out::err(outcome::DENIED));
+    assert_eq!(ro.spec_end(true), Out::err(outcome::DENIED));
+    assert_eq!(w.dry_drive(9, 30, 0), Out::err(outcome::BAD_ARGUMENT), "a direction past coast");
+    assert_eq!(w.dry_drive(DIR_FORWARD, 101, 0), Out::err(outcome::BAD_ARGUMENT));
+    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 2), Out::err(outcome::BAD_ARGUMENT), "a part past the second");
+    assert_eq!(w.hold_drive(DIR_FORWARD, 101), Out::err(outcome::BAD_ARGUMENT));
+}
+
+/// **A dry drive answers and moves nothing.** The receipt comes in two parts;
+/// a halted machine answers rule 255 without asking the gate; nothing reaches
+/// the pins or the PWM, and nothing is held.
+#[test]
+fn a_dry_drive_answers_with_the_receipt_and_touches_no_wheel() {
+    let _g = serial();
+    let s = scene();
+    let _spec = Spec::on();
+    let mut w = who(&s, 0, CapPerms::RW);
+    let admit = w.dry_drive(DIR_FORWARD, 30, 0);
+    assert_eq!(admit, Out::ok([34u64 << 56 | 0 << 48 | 1 << 8, 2]));
+    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 1), Out::ok([0, 0]));
+    GATE_REFUSES.store(true, SeqCst);
+    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 0), Out::ok([34u64 << 56 | 1 << 48 | (1 << 8 | 1), 7]));
+    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 1), Out::ok([99, 0]));
+    GATE_REFUSES.store(false, SeqCst);
+    arm(Halt::Estop);
+    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 0), Out::ok([255u64 << 56 | 1 << 48, 0]));
+    assert!(gpio_calls().is_empty() && pwm_calls().is_empty(), "a dry drive reached the wheel");
+    assert!(HELD.lock().unwrap().is_empty());
+}
+
+/// **Held drives write nothing until the commit, which issues them in order.**
+/// **Canary:** none here (the order is the list's); the commit-time checks
+/// below have theirs.
+#[test]
+fn held_drives_write_no_wheel_until_commit_then_issue_in_order() {
+    let _g = serial();
+    let s = scene();
+    let _spec = Spec::on();
+    let mut w = who(&s, 0, CapPerms::RW);
+    for (i, pct) in [20u32, 30, 40].into_iter().enumerate() {
+        assert_eq!(w.hold_drive(DIR_FORWARD, pct), Out::ok(i as u32 + 1));
+    }
+    assert!(gpio_calls().is_empty() && pwm_calls().is_empty(), "a hold reached the wheel");
+    assert_eq!(w.spec_end(true), Out::ok([3u64 << 48 | 0xFFFF << 16, 0]));
+    let duties: Vec<u32> = pwm_calls().iter().filter(|c| c.0 == PwmOp::SetDutyPct).map(|c| c.2).collect();
+    assert_eq!(duties, [20, 30, 40], "the commit did not issue the chain in order");
+    assert_eq!(w.spec_end(true), Out::ok([0xFFFF << 16, 0]), "a second commit has nothing");
+    // An abort drops the held drives without writing.
+    clear_probes();
+    w.hold_drive(DIR_FORWARD, 50);
+    assert_eq!(w.spec_end(false), Out::ok([1u64 << 32 | 0xFFFF << 16, 0]));
+    assert!(pwm_calls().is_empty());
+}
+
+/// **A stop is carried out at once and never held.** With a gate that would
+/// hold anything, a coast, a brake and a zero duty reach the wheel through
+/// `drive` and the chain stays empty.
+///
+/// **Canary** `spec-hold-stop-canary`: the stop is handed to the hold gate.
+#[test]
+fn a_stop_is_carried_out_at_once_and_never_held() {
+    let _g = serial();
+    let s = scene();
+    let _spec = Spec::on();
+    let mut w = who(&s, 0, CapPerms::RW);
+    w.hold_drive(DIR_FORWARD, 40);
+    clear_probes();
+    for (dir, pct) in [(DIR_COAST, 0), (DIR_BRAKE, 0), (DIR_FORWARD, 0)] {
+        assert_eq!(w.hold_drive(dir, pct), Out::ok(0), "dir {dir} pct {pct}");
+    }
+    assert!(!gpio_calls().is_empty(), "the stops did not reach the pins");
+    assert_eq!(HELD.lock().unwrap().len(), 1, "a stop was parked in the chain");
+    // Even halted: a stop passes where a motion hold is refused.
+    arm(Halt::Estop);
+    assert_eq!(w.hold_drive(DIR_COAST, 0), Out::ok(0));
+    assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::err(outcome::REFUSED));
+}
+
+/// **The world at commit decides.** A drive held while running is refused at
+/// commit once an e-stop is latched (nothing is written, the chain ends at
+/// step 0), and once the gate's envelope refuses it (the receipt is the
+/// gate's).
+///
+/// **Canary** `spec-replay-halted-canary`: the commit does not ask the halt
+/// rule, so the first case writes the wheel.
+#[test]
+fn an_estop_between_hold_and_commit_refuses_the_commit_and_so_does_a_tightened_envelope() {
+    let _g = serial();
+    let s = scene();
+    let _spec = Spec::on();
+    let mut w = who(&s, 0, CapPerms::RW);
+    w.hold_drive(DIR_FORWARD, 40);
+    w.hold_drive(DIR_FORWARD, 50);
+    arm(Halt::Estop);
+    clear_probes();
+    assert_eq!(w.spec_end(true), Out::ok([1u64 << 32 | 0 << 16, 0]), "step 0 stopped the chain, one dropped");
+    assert_eq!(REPLAYED.lock().unwrap().as_slice(), [Replayed::Halted]);
+    assert!(gpio_calls().is_empty(), "a halted commit reached the pins: {:?}", gpio_calls());
+    assert!(pwm_calls().iter().all(|c| c.2 == 0), "a halted commit wrote a duty: {:?}", pwm_calls());
+    disarm();
+
+    w.hold_drive(DIR_FORWARD, 40);
+    GATE_REFUSES.store(true, SeqCst);
+    clear_probes();
+    REPLAYED.lock().unwrap().clear();
+    assert_eq!(w.spec_end(true), Out::ok([0 << 32 | 0 << 16, 6060]), "the gate's receipt comes back");
+    assert_eq!(REPLAYED.lock().unwrap().as_slice(), [Replayed::Refused(6060)]);
+    assert!(pwm_calls().is_empty(), "a refused commit wrote the wheel");
+}

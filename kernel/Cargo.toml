@@ -1189,6 +1189,9 @@ decisions-durable = ["azos_decision/durable"]
 # after its record is on the flight recorder's ring (crates/core/actuation
 # effect_gate.rs). A `base` tag: emitted unless the symbol is n.
 effect-gate = ["azos_actuation/effect-gate", "azos_safety_core?/effect-gate"]
+# Kconfig EFFECT_SPECULATION: the dry run and the held chain of effects behind
+# the Motor interface (crates/core/actuation effect_spec.rs). Off by default.
+effect-spec = ["effect-gate", "azos_actuation/effect-spec", "azos_safety_core?/effect-spec"]
 # Kconfig SOC_FRAMEWORKS: the clock, reset, regulator and power-domain managers
 # built from the device tree at boot (kernel/src/boot/soc.rs). Every change is
 # an effect of the write-ahead gate, so it needs `effect-gate`.

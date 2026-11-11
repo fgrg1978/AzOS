@@ -219,6 +219,12 @@ block-scope-canary = []
 block-bounce-unbilled-canary = []
 # Canary (host row, syscall-tests): the submit path's bounce charge is the plain one.
 block-bounce-plain-on-rt-canary = []
+# Gate canaries, never in a real build (R6): a held drive is replayed at commit
+# without asking whether the machine is halted; a stop is held like any drive.
+# The host tests `an_estop_between_hold_and_commit_...` and
+# `a_stop_is_carried_out_at_once_and_never_held` must go red.
+spec-replay-halted-canary = []
+spec-hold-stop-canary = []
 # Gate canary, never in a real build: `Sensor::bind_vdso` binds a robot sensor
 # on an image built without the Robot domain, so the timer interrupt publishes a
 # zero slot. The host test `a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain`,

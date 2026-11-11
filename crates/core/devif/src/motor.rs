@@ -140,4 +140,42 @@ pub trait Motor {
     #[deadline_ns = 2_000_000]
     #[budget_us = 200]
     fn command(&mut self, left: i32, right: i32) -> Out<()>;
+    /// Ask the effect gate whether it would admit [`Motor::drive`] with these
+    /// arguments now, and answer with the receipt that call would get: the
+    /// rule and verdict of the decision record a refusal writes, with its
+    /// three numbers (an admission is verdict 0; a machine halted for motion
+    /// is rule 255, verdict 1). A reply holds two words, so the receipt comes
+    /// in two parts, asked for with `part`: 0 answers
+    /// `[rule << 56 | verdict << 48 | n0, n1]` (`n0` is under 2^48), 1
+    /// answers `[n2, 0]`; any other `part` is `BAD_ARGUMENT`. Nothing moves
+    /// and nothing is recorded. Needs `WRITE`; `UNSUPPORTED` without Kconfig
+    /// `EFFECT_SPECULATION`.
+    #[idempotent]
+    #[on_failure(degrade)]
+    #[deadline_ns = 1_000_000]
+    #[budget_us = 50]
+    fn dry_drive(&self, dir: u32, pct: u32, part: u32) -> Out<[u64; 2]>;
+    /// [`Motor::drive`] held instead of issued: the gate's admission as it
+    /// stands now, and the effect kept in the caller's Domain until
+    /// [`Motor::spec_end`]. Answers the number held; `REFUSED` when the gate
+    /// would refuse it now, `NO_RESOURCE` at the Domain's limit. A stop
+    /// (brake, coast, duty 0) is never held: it is carried out at once, as
+    /// `drive` does. Needs `WRITE`; `UNSUPPORTED` without Kconfig
+    /// `EFFECT_SPECULATION`.
+    #[on_failure(safe_state)]
+    #[deadline_ns = 2_000_000]
+    #[budget_us = 200]
+    fn hold_drive(&mut self, dir: u32, pct: u32) -> Out<u32>;
+    /// End the caller's Domain's chain of held drives: with `commit` the
+    /// effects are issued in order, each through the gate as it is now (the
+    /// first refusal ends the chain), without it they are dropped. Answers
+    /// `[issued << 48 | dropped << 32 | step << 16 | flags, receipt]`, each
+    /// count 16 bits: `step` is the one the chain stopped at (`0xFFFF` if
+    /// none), `flags` bit 0 the chain's deadline had passed, `receipt` the
+    /// refusal's decision record id. Needs
+    /// `WRITE`; `UNSUPPORTED` without Kconfig `EFFECT_SPECULATION`.
+    #[on_failure(safe_state)]
+    #[deadline_ns = 5_000_000]
+    #[budget_us = 500]
+    fn spec_end(&mut self, commit: bool) -> Out<[u64; 2]>;
 }

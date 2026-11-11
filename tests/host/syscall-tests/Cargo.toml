@@ -21,6 +21,9 @@ beneath-default-open-canary = []
 # Mirrors azos_syscall's: the personality's stat and listing in the pulled-in
 # handlers.rs ask no held tree (`the_personality_stats_and_lists_beneath_the_covering_tree` goes red).
 linux-path-unfloored-canary = []
+# Mirror azos_syscall's R6 canaries of the pulled-in motor_host.rs.
+spec-replay-halted-canary = []
+spec-hold-stop-canary = []
 # The kernel's ring-3 IOMMU reuse rule broken to empty-only
 # (`behind_an_iommu_a_binding_ends_freed_and_the_device_binds_again` goes red).
 ring3-reuse-canary = ["azos_dma/ring3-reuse-canary"]

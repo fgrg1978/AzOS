@@ -200,6 +200,28 @@ fn esc_throttle_gate(ch: u8, asked: u16, write: &mut dyn FnMut(u16) -> bool) -> 
     }
 }
 
+/// A motor op as the effect gate sees it.
+#[cfg(feature = "effect-gate")]
+fn gate_pair(e: &azos_syscall::motor_host::MotorEffect) -> (azos_actuation::effect_gate::Effect, azos_actuation::effect_gate::Timing) {
+    use azos_actuation::effect_gate::{Class, Effect, Timing, KIND_MOTOR};
+    let effect = Effect {
+        kind: KIND_MOTOR,
+        class: if e.toward_safe { Class::Safe } else { Class::Reversible },
+        subject: e.wheel as u16,
+        tid: e.tid,
+        a0: e.dir,
+        a1: e.pct,
+    };
+    let t = Timing {
+        deadline_ns: e.timing.deadline_ns,
+        placement_ns: e.timing.placement_ns,
+        commit_ns: e.timing.commit_ns,
+        safe_op: e.timing.safe_op,
+        compensate_op: e.timing.compensate_op,
+    };
+    (effect, t)
+}
+
 /// The wheels' kind of the effect interface (Kconfig EFFECT_WRITE_AHEAD): a
 /// ring-3 motor op is issued by the effect gate after its record is
 /// committed (B1), and a wheel that missed its deadline is driven to its safe
@@ -207,26 +229,12 @@ fn esc_throttle_gate(ch: u8, asked: u16, write: &mut dyn FnMut(u16) -> bool) -> 
 /// the gate's own seams.
 #[cfg(feature = "effect-gate")]
 fn wire_motor_effects() {
-    use azos_actuation::effect_gate::{issue, Class, Effect, Timing, KIND_MOTOR};
+    use azos_actuation::effect_gate::{issue, KIND_MOTOR};
     // Through a hook: `crates/core/syscall` cannot depend on the actuation
     // core. A stop, brake or coast is `Class::Safe` (never refused), any
     // other motion `Class::Reversible`.
     fn motor_effect(e: &azos_syscall::motor_host::MotorEffect, op: &mut dyn FnMut() -> bool) -> bool {
-        let effect = Effect {
-            kind: KIND_MOTOR,
-            class: if e.toward_safe { Class::Safe } else { Class::Reversible },
-            subject: e.wheel as u16,
-            tid: e.tid,
-            a0: e.dir,
-            a1: e.pct,
-        };
-        let t = Timing {
-            deadline_ns: e.timing.deadline_ns,
-            placement_ns: e.timing.placement_ns,
-            commit_ns: e.timing.commit_ns,
-            safe_op: e.timing.safe_op,
-            compensate_op: e.timing.compensate_op,
-        };
+        let (effect, t) = gate_pair(e);
         issue(&effect, &t, || ((), op())).is_ok()
     }
     azos_syscall::motor_host::set_effect_gate(motor_effect);
@@ -246,6 +254,8 @@ fn wire_motor_effects() {
         )
     }
     azos_behavior::payload::set_payload_gate(payload_effect);
+    #[cfg(feature = "effect-spec")]
+    wire_speculative_effects();
     // B2: how the kernel drives a wheel to its safe state when the op missed
     // its deadline, and runs the inverse of a failed command (a stop too).
     // The motor layer's lock-free safe-state entry, not the wheel's locks; it
@@ -261,6 +271,83 @@ fn wire_motor_effects() {
     );
     kprintln!("[SAFETY] ring-3 motor effects recorded write-ahead (effect gate)");
     kprintln!("[SAFETY] motor effects watched against their deadline (safe-state sweep in sys-wdt)");
+}
+
+/// R6: the dry run, the held chain and its commit behind the Motor interface's
+/// `dry_drive`, `hold_drive` and `spec_end`. `gate_pair` is the motor effect as
+/// the effect gate sees it.
+#[cfg(feature = "effect-spec")]
+fn wire_speculative_effects() {
+    use azos_actuation::effect_gate::{self, Class};
+    use azos_actuation::effect_spec::{self, HoldError, Replay};
+    use azos_actuation::{effect, kind::KIND_MOTOR};
+    use azos_decision::{Rule, Verdict};
+    use azos_syscall::motor_host::{self as host, Ended, HoldReply, MotorEffect, MotorTiming, Receipt, Replayed};
+
+    fn domain_of(tid: u32) -> u32 {
+        let key = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, |i| {
+            azos_sched::domain::root_of(azos_sched::task_domain(i))
+        });
+        if key == azos_sched::domain::NONE { 0x8000_0000 | tid } else { key }
+    }
+    fn dry(e: &MotorEffect, halted: bool) -> Receipt {
+        let (effect, t) = gate_pair(e);
+        if let Err(n) = effect::dry_kind(KIND_MOTOR, effect.class, e.wheel) {
+            return Receipt { rule: Rule::EffectUnserved as u8, verdict: Verdict::Refuse as u8, n };
+        }
+        if halted {
+            return Receipt { rule: host::RULE_NONE, verdict: Verdict::Refuse as u8, n: [0; 3] };
+        }
+        let r = effect_gate::dry_run(&effect, &t);
+        Receipt { rule: r.rule as u8, verdict: r.verdict as u8, n: r.numbers }
+    }
+    fn hold(e: &MotorEffect, halted: bool) -> HoldReply {
+        let (effect, t) = gate_pair(e);
+        if effect::admit_kind(KIND_MOTOR, effect.class, e.wheel, e.tid).is_err() {
+            return HoldReply::NoDevice;
+        }
+        if halted {
+            return HoldReply::Halted;
+        }
+        match effect_spec::hold(domain_of(e.tid), &effect, &t, azos_drv_sys::timebase::now()) {
+            Ok(n) => HoldReply::Held(n as u32),
+            Err(HoldError::Straight) => HoldReply::Straight,
+            Err(HoldError::Refused { id, .. }) => HoldReply::Refused(id),
+            Err(HoldError::Full { id }) => HoldReply::Full(id),
+        }
+    }
+    fn motor_of(e: &effect_gate::Effect, t: &effect_gate::Timing) -> MotorEffect {
+        MotorEffect {
+            wheel: e.subject as u32, tid: e.tid, dir: e.a0, pct: e.a1,
+            toward_safe: e.class == Class::Safe,
+            timing: MotorTiming {
+                deadline_ns: t.deadline_ns, placement_ns: t.placement_ns, commit_ns: t.commit_ns,
+                safe_op: t.safe_op, compensate_op: t.compensate_op,
+            },
+        }
+    }
+    fn end(tid: u32, commit: bool) -> Ended {
+        let domain = domain_of(tid);
+        if !commit {
+            return Ended { issued: 0, dropped: effect_spec::abort(domain), step: u32::MAX, expired: false, receipt: 0 };
+        }
+        let r = effect_spec::commit(domain, azos_drv_sys::timebase::now(), |e, t| match host::replay(&motor_of(e, t)) {
+            Replayed::Issued => Replay::Issued,
+            Replayed::Halted => Replay::Halted,
+            Replayed::Refused(receipt) => Replay::Refused(receipt),
+            Replayed::NoDevice => Replay::Refused(0),
+        });
+        Ended {
+            issued: r.issued, dropped: r.dropped, step: r.stopped.map_or(u32::MAX, |s| s.0),
+            expired: r.expired, receipt: r.stopped.map_or(0, |s| s.1),
+        }
+    }
+    fn receipt_gate(e: &MotorEffect, op: &mut dyn FnMut() -> bool) -> Result<(), u64> {
+        let (effect, t) = gate_pair(e);
+        effect_gate::issue(&effect, &t, || ((), op())).map_err(|r| r.receipt)
+    }
+    host::set_spec_gates(dry, hold, end, receipt_gate);
+    kprintln!("[SAFETY] speculative motor effects: dry run, held chain, commit through the gate");
 }
 
 /// The drivetrain loop's priority: the top of the hard real-time band.
