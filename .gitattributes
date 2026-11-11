@@ -1,0 +1,5 @@
+# Row-keyed tables merge by key (tools/dev/merge_gate_rows.py). Register the driver once
+# per clone with tools/dev/install_merge_drivers.sh; without it git falls back to its
+# line merge for these paths.
+tools/gate/gate_rows.tsv merge=gaterows
+tools/lint/compile_time_hooks.tsv merge=hookrows
