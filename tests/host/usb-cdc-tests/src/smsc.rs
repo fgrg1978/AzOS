@@ -122,10 +122,10 @@ fn lan9514(chip: &Rc<RefCell<Chip>>) -> DevRef {
 struct Handle<'a>(&'a RefCell<Smsc>);
 
 impl UsbClass for Handle<'_> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         self.0.borrow_mut().attach(claim, vid_pid, triple, speed_port)
     }
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         self.0.borrow_mut().detach(claim)
     }
 }

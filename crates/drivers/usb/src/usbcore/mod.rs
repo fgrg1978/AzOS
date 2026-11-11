@@ -153,7 +153,7 @@ pub struct Hub {
 #[derive(Clone, Copy, Debug)]
 pub struct Device {
     pub slot: u8,
-    pub generation: u16,
+    pub generation: u32,
     pub speed: Speed,
     pub root_port: u8,
     /// The hub this device hangs below (0: the root), and its port number.
@@ -248,7 +248,7 @@ const NO_EVENT: Option<UsbEvent> = None;
 pub struct Usb<'q, R: Regs, M: Memory, C: Clock> {
     pub(crate) hc: Hc<R, M, C>,
     pub(crate) devices: [Option<Device>; MAX_DEVICES],
-    generations: [u16; MAX_DEVICES],
+    generations: [u32; MAX_DEVICES],
     pipes: [Pipe<'q>; MAX_PIPES],
     rings: &'q [PipeRings; MAX_PIPES],
     events: Producer<'q, UsbEvent, EVENT_DEPTH>,
@@ -1002,7 +1002,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
     pub(crate) fn hub_buf(&self) -> DmaBuf {
         self.hubbuf
     }
-    pub(crate) fn next_generation(&mut self, slot: u8) -> u16 {
+    pub(crate) fn next_generation(&mut self, slot: u8) -> u32 {
         let g = &mut self.generations[slot as usize - 1];
         *g = g.wrapping_add(1);
         *g

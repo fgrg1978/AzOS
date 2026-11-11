@@ -1406,7 +1406,7 @@ fn open_one<'q>(dev: &mut dyn UsbDevice, rings: &'q [PipeRings], ep: u32) -> Opt
 }
 
 impl<M: Memory, C: Clock, S: FrameSink> UsbClass for Uvc<'_, M, C, S> {
-    fn attach(&mut self, claim: u32, _vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, _vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
         // Protocol 0 is UVC 1.0 and 1.1, 1 is UVC 1.5.
         if (triple >> 16) as u8 != CLASS_VIDEO || (triple >> 8) as u8 != SC_STREAMING || (triple as u8) > 1 {
             return Out::new(UNSUPPORTED, 0);
@@ -1424,7 +1424,7 @@ impl<M: Memory, C: Clock, S: FrameSink> UsbClass for Uvc<'_, M, C, S> {
         Out::new(OK, 0)
     }
 
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         if self.claim == Some(Claim(claim)) {
             // The core killed the pipes: what was queued completes as
             // disconnected, and the ring ends are let go of by `service`.

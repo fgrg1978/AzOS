@@ -280,6 +280,16 @@ fn replug_is_a_new_generation_and_old_claims_are_dead() {
 }
 
 #[test]
+fn a_claim_whose_generation_differs_above_bit_16_names_nothing() {
+    let (rig, _, slot, _) = with_stick();
+    let live = rig.usb.device(slot).unwrap().generation;
+    let stale = Claim::new(slot, 0, live ^ 0x1_0000);
+    assert_ne!(stale, rig.claim(slot, 0), "a claim keeps the generation bits above bit 16");
+    assert!(rig.usb.control_allowed(rig.claim(slot, 0), &Setup { request_type: 0x21, request: 0xff, value: 0, index: 0, length: 0 }));
+    assert!(!rig.usb.control_allowed(stale, &Setup { request_type: 0x21, request: 0xff, value: 0, index: 0, length: 0 }));
+}
+
+#[test]
 fn port_changes_that_are_not_a_connection_start_no_enumeration() {
     let mut rig = Rig::new();
     let st = stick();

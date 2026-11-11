@@ -827,7 +827,7 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
 }
 
 impl<M: Memory, C: Clock> UsbClass for Smsc95xx<'_, M, C> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, _triple: u32, _speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, _triple: u32, _speed_port: u32) -> Out<u32> {
         let c = Claim(claim);
         if c.is_device_scope() {
             return Out::new(BAD_ARGUMENT, 0);
@@ -844,7 +844,7 @@ impl<M: Memory, C: Clock> UsbClass for Smsc95xx<'_, M, C> {
         Out::new(OK, 0)
     }
 
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         if self.claim == Some(Claim(claim)) {
             // The core killed the pipes; the ring ends go on the next turn.
             self.gone = true;

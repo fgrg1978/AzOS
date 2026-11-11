@@ -345,10 +345,10 @@ mod host {
     struct SharedLister;
 
     impl UsbClass for SharedLister {
-        fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> azos_devif::Out<u32> {
+        fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> azos_devif::Out<u32> {
             LISTER.lock_irqsave().attach(claim, vid_pid, triple, speed_port)
         }
-        fn detach(&mut self, claim: u32) -> azos_devif::Out<u32> {
+        fn detach(&mut self, claim: u64) -> azos_devif::Out<u32> {
             LISTER.lock_irqsave().detach(claim)
         }
     }
@@ -360,13 +360,13 @@ mod host {
 
     #[cfg(feature = "usb-uvc")]
     impl UsbClass for SharedCamera {
-        fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> azos_devif::Out<u32> {
+        fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> azos_devif::Out<u32> {
             match CAMERA.lock().as_mut() {
                 Some(c) => UsbClass::attach(c, claim, vid_pid, triple, speed_port),
                 None => azos_devif::Out::new(azos_devif::outcome::UNSUPPORTED, 0),
             }
         }
-        fn detach(&mut self, claim: u32) -> azos_devif::Out<u32> {
+        fn detach(&mut self, claim: u64) -> azos_devif::Out<u32> {
             match CAMERA.lock().as_mut() {
                 Some(c) => UsbClass::detach(c, claim),
                 None => azos_devif::Out::new(azos_devif::outcome::OK, 0),

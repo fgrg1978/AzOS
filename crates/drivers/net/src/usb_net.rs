@@ -172,11 +172,11 @@ impl<F: NetFunction + Send> NetQueue for UsbNic<F> {
 pub struct NicClass<'a, F: NetFunction>(&'a UsbNic<F>);
 
 impl<F: NetFunction + Send> UsbClass for NicClass<'_, F> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         self.0.func.lock().attach(claim, vid_pid, triple, speed_port)
     }
 
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         self.0.func.lock().detach(claim)
     }
 }

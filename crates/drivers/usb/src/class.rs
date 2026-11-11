@@ -21,8 +21,9 @@
 //!
 //! # A claim
 //!
-//! A claim is `slot << 24 | interface << 16 | generation`. The generation is
-//! the number of times the slot has been enumerated, so a claim kept past an
+//! A claim is `slot << 40 | interface << 32 | generation`, 32 bits of
+//! generation. The generation is the number of times the slot has been
+//! enumerated, so a claim kept past an
 //! unplug names nothing even when the slot holds another device. Interface
 //! `0xff` is a device-scope claim: a watcher (a listing, a log) that may read
 //! the device's descriptors and nothing else.
@@ -48,20 +49,21 @@ pub const USB_DEVICE_ID: u32 = 0x5553_4244;
 pub const WHOLE_DEVICE: u8 = 0xff;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Claim(pub u32);
+pub struct Claim(pub u64);
 
 impl Claim {
-    pub const fn new(slot: u8, iface: u8, generation: u16) -> Claim {
-        Claim((slot as u32) << 24 | (iface as u32) << 16 | generation as u32)
+    pub const fn new(slot: u8, iface: u8, generation: u32) -> Claim {
+        let generation = if cfg!(feature = "canary-gen-u16") { generation as u16 as u32 } else { generation };
+        Claim((slot as u64) << 40 | (iface as u64) << 32 | generation as u64)
     }
     pub const fn slot(self) -> u8 {
-        (self.0 >> 24) as u8
+        (self.0 >> 40) as u8
     }
     pub const fn iface(self) -> u8 {
-        (self.0 >> 16) as u8
+        (self.0 >> 32) as u8
     }
-    pub const fn generation(self) -> u16 {
-        self.0 as u16
+    pub const fn generation(self) -> u32 {
+        self.0 as u32
     }
     pub const fn is_device_scope(self) -> bool {
         self.iface() == WHOLE_DEVICE
@@ -79,11 +81,11 @@ pub trait UsbClass {
     /// `speed_port` is `speed << 8 | root port`, speed as the slot context
     /// numbers it (1 full, 2 low, 3 high, 4 super, 5 super plus). `OK` takes
     /// the claim.
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32>;
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32>;
     /// The claimed device is gone (or its configuration changed). Its pipes
     /// have completed their outstanding transfers as disconnected; the driver
     /// closes them and lets go of the claim.
-    fn detach(&mut self, claim: u32) -> Out<u32>;
+    fn detach(&mut self, claim: u64) -> Out<u32>;
 }
 
 /// What the core serves for one claim. Rights: `READ` observes (`info`,

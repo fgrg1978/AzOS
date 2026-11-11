@@ -25,19 +25,19 @@ pub type TestUsb = Usb<'static, MockRegs, MockMem, MockClock>;
 #[derive(Default)]
 pub struct TestDriver {
     pub accept: bool,
-    pub attached: Vec<(u32, u32, u32, u32)>,
-    pub detached: Vec<u32>,
+    pub attached: Vec<(u64, u32, u32, u32)>,
+    pub detached: Vec<u64>,
 }
 
 impl UsbClass for TestDriver {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         if !self.accept {
             return Out::new(UNSUPPORTED, 0);
         }
         self.attached.push((claim, vid_pid, triple, speed_port));
         Out::new(OK, 0)
     }
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         self.detached.push(claim);
         Out::new(OK, 0)
     }

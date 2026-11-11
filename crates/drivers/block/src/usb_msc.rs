@@ -234,14 +234,14 @@ fn text(b: &[u8]) -> &str {
 pub struct DiskClass<'a, 'q, M: Memory, C: Clock>(&'a UsbDisk<'q, M, C>);
 
 impl<M: Memory + Send, C: Clock + Send> UsbClass for DiskClass<'_, '_, M, C> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         let r = self.0.msc.lock().attach(claim, vid_pid, triple, speed_port);
         // A death of this disk's queue is reported once per disk, not once
         // per boot.
         self.0.rq.rearm();
         r
     }
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         let r = self.0.msc.lock().detach(claim);
         // A task waiting for a command must see the disk go.
         self.0.wake();

@@ -32,10 +32,10 @@ fn stamp() -> u64 {
 pub struct Handle<'a, const SZ: usize>(&'a RefCell<Driver<SZ>>);
 
 impl<const SZ: usize> UsbClass for Handle<'_, SZ> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         UsbClass::attach(&mut *self.0.borrow_mut(), claim, vid_pid, triple, speed_port)
     }
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         UsbClass::detach(&mut *self.0.borrow_mut(), claim)
     }
 }

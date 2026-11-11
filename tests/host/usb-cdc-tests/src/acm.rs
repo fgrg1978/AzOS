@@ -22,10 +22,10 @@ use crate::net::{eth, Acm, Net, NetHandle};
 pub struct AcmHandle<'a>(pub &'a RefCell<Acm>);
 
 impl UsbClass for AcmHandle<'_> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         UsbClass::attach(&mut *self.0.borrow_mut(), claim, vid_pid, triple, speed_port)
     }
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         UsbClass::detach(&mut *self.0.borrow_mut(), claim)
     }
 }

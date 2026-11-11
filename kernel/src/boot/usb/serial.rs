@@ -172,11 +172,11 @@ impl<'q, M: Memory + Send, C: Clock + Send> SerialLine for UsbSerial<'q, M, C> {
 pub(super) struct SerialClass<'a, 'q, M: Memory, C: Clock>(&'a UsbSerial<'q, M, C>);
 
 impl<M: Memory + Send, C: Clock + Send> UsbClass for SerialClass<'_, '_, M, C> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         UsbClass::attach(&mut *self.0.acm.lock(), claim, vid_pid, triple, speed_port)
     }
 
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         UsbClass::detach(&mut *self.0.acm.lock(), claim)
     }
 }

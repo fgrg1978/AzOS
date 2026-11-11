@@ -13583,6 +13583,8 @@ host_job host_canary_row "usb-hid: admission rows canary" usb-hid-tests canary-a
     a_keyboard_no_topology_row_admits_never_reaches_the_driver_and_leaves_a_record
 host_job host_canary_row "usb: endpoint 0 as data canary" usb-tests canary-ep0-data-endpoint \
     an_endpoint_numbered_0_is_not_a_data_endpoint
+host_job host_canary_row "usb: claim generation canary" usb-tests canary-gen-u16 \
+    a_claim_whose_generation_differs_above_bit_16_names_nothing
 host_job host_canary_row "usb: port failure budget canary" usb-tests canary-port-no-budget \
     a_port_that_keeps_failing_is_left_alone_for_a_while
 host_job host_canary_row "usb: hub status length canary" usb-tests canary-hub-mps \

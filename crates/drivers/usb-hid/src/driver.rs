@@ -508,7 +508,7 @@ fn interrupt_in(s: &mut impl UsbDevice) -> Option<(u8, u16)> {
 }
 
 impl UsbClass for HidClass<'_> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
         let c = Claim(claim);
         if c.is_device_scope() {
             return Out::new(UNSUPPORTED, 0);
@@ -520,7 +520,7 @@ impl UsbClass for HidClass<'_> {
         Out::new(OK, 0)
     }
 
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         let c = Claim(claim);
         if let Some(b) = self.binds.iter_mut().find(|b| b.state != State::Free && b.state != State::Gone && b.claim == c) {
             // The core freed the device's pipes before it said so; the rings'

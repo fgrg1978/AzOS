@@ -81,7 +81,7 @@ impl Default for Lister {
 }
 
 impl UsbClass for Lister {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         let c = Claim(claim);
         let Some(row) = self.rows.get_mut((c.slot() as usize).wrapping_sub(1)) else {
             return Out::new(azos_devif::outcome::BAD_ARGUMENT, 0);
@@ -101,7 +101,7 @@ impl UsbClass for Lister {
         Out::new(OK, 0)
     }
 
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         let c = Claim(claim);
         if let Some(row) = self.rows.get_mut((c.slot() as usize).wrapping_sub(1)) {
             *row = Row::default();

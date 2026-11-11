@@ -808,7 +808,7 @@ impl<'q> Bind<'q> {
     /// Take an interface if it is this function's to take: a communications
     /// interface of a subclass `comm_ok` accepts, or the data interface that
     /// follows one already held on the same device.
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, comm_ok: fn(u8) -> bool) -> u32 {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, comm_ok: fn(u8) -> bool) -> u32 {
         let c = Claim(claim);
         if c.is_device_scope() {
             return BAD_ARGUMENT;
@@ -1849,7 +1849,7 @@ pub enum SendError {
 }
 
 impl<M: Memory, C: Clock> UsbClass for CdcNet<'_, M, C> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
         if self.gone || !matches!(self.state, State::Idle | State::Claimed) {
             return Out::new(BUSY, 0);
         }
@@ -1869,7 +1869,7 @@ impl<M: Memory, C: Clock> UsbClass for CdcNet<'_, M, C> {
         Out::new(code, 0)
     }
 
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         if self.bind.owns(Claim(claim)) {
             // The core killed the pipes: what was queued completes as
             // disconnected, and the ring ends are let go of by `service`.
@@ -2323,7 +2323,7 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
 }
 
 impl<M: Memory, C: Clock> UsbClass for CdcAcm<'_, M, C> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
         if self.gone || !matches!(self.state, State::Idle | State::Claimed) {
             return Out::new(BUSY, 0);
         }
@@ -2334,7 +2334,7 @@ impl<M: Memory, C: Clock> UsbClass for CdcAcm<'_, M, C> {
         Out::new(code, 0)
     }
 
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         if self.bind.owns(Claim(claim)) {
             self.gone = true;
             self.state = State::Failed(Fail::Gone);

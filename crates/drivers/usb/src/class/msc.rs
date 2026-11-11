@@ -1173,7 +1173,7 @@ fn xfer(tag: u32, dir: Dir, buf: u64, len: u32) -> Transfer {
 }
 
 impl<M: Memory, C: Clock> UsbClass for Msc<'_, M, C> {
-    fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
         let protocol = triple as u8;
         if protocol == INTERFACE_PROTOCOL_UAS {
             self.uas_declined += 1;
@@ -1196,7 +1196,7 @@ impl<M: Memory, C: Clock> UsbClass for Msc<'_, M, C> {
         Out::new(OK, 0)
     }
 
-    fn detach(&mut self, claim: u32) -> Out<u32> {
+    fn detach(&mut self, claim: u64) -> Out<u32> {
         if self.claim == Some(Claim(claim)) {
             // The core killed the pipes: what was queued completes as
             // disconnected, and the ring ends are let go of by `service`.
