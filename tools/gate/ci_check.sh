@@ -14370,6 +14370,8 @@ host_job host_canary_row "cap: quota window index unmasked canary" cap-tests quo
     a_window_index_past_its_25_bits_still_counts_and_a_count_cannot_be_a_window
 host_job host_canary_row "cap: device generation wraps to zero canary" cap-tests devgen-wrap-zero-canary \
     a_bump_moves_one_device_and_the_generation_skips_zero
+host_job host_canary_row "cap: quota fork copy canary" cap-tests quota-fork-copies-canary \
+    a_fork_does_not_copy_a_quota
 host_job host_canary_row "cap: quota charges a query canary" cap-tests quota-idempotent-charged-canary \
     an_idempotent_op_is_not_charged
 host_job host_canary_row "cap: quota hosted query charged canary" syscall-tests quota-idempotent-charged-canary \

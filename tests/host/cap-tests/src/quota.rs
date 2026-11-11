@@ -350,3 +350,34 @@ fn a_spent_window_is_contained_not_revoked_and_says_which_it_was() {
     assert_eq!(use_plain(&c, ch), Err(CapError::Revoked));
     assert_eq!(what(&records(since)[0]).2, QUOTA_SPENT);
 }
+
+/// A fork copy (`grant_like`) is not made of a capability that carries a quota,
+/// count or window: the child does not get it, the refusal is a `cap-denial`
+/// record (`Refuse`) against the child, and the parent keeps all of its count.
+/// A capability with no quota is copied as before.
+/// **Canary** (`quota-fork-copies-canary`): the child gets a copy, and its own
+/// count, beside the parent's.
+#[test]
+fn a_fork_does_not_copy_a_quota() {
+    let _g = wguard();
+    let (parent, child) = (wtask(50), wtask(51));
+    let w = |q| Warrant { caveats: cav(&[(caveat::QUOTA, q)]), ..Warrant::ROOT };
+    let counted = root_with(&parent, CapPerms::RW_DELEGATE, 6, w(quota::count(5).unwrap()));
+    let windowed = root_with(&parent, CapPerms::RW_DELEGATE, 7, w(quota::window(2, 4)));
+    let plain = root_with(&parent, CapPerms::RW_DELEGATE, 8, Warrant::ROOT);
+    let mut since = 0;
+    azos_decision::for_each(|x| since = since.max(x.seq));
+    assert_eq!(cap_store::grant_like(parent.tid, counted, child.tid, 6), None, "a count");
+    assert_eq!(cap_store::grant_like(parent.tid, windowed, child.tid, 7), None, "a window");
+    assert!(cap_store::grant_like(parent.tid, plain, child.tid, 8).is_some(), "no quota: copied");
+    assert_eq!(cap_store::occupied(child.tid), 1, "only the plain one");
+    let left = cap_store::with_table(parent.tid, |t| t.warrant_of(counted)).flatten().unwrap().caveats.as_slice()[0].arg;
+    assert_eq!(left, 5, "the parent still has its count");
+    let mut denials = Vec::new();
+    azos_decision::for_each(|x| {
+        if x.seq > since && x.rule == azos_decision::Rule::CapDenial as u8 && x.subject == child.tid {
+            denials.push((x.verdict, x.n[2]));
+        }
+    });
+    assert_eq!(denials, vec![(Verdict::Refuse as u8, 2); 2], "one record a refused copy, against the child");
+}

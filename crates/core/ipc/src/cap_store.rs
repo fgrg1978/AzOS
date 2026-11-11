@@ -1217,6 +1217,21 @@ pub fn grant_like_between(from: u32, handle: CapHandle, to: u32, resource: u32, 
         Some((kind, perms, t.warrant_of(handle)?, t.ext_of(handle)?))
     })
     .flatten()?;
+    // A quota is not inherited across a fork: the copy would count on its own
+    // beside the parent's, so each fork would multiply it. The child does not
+    // get the capability, and the refusal is recorded against the child.
+    // Canary `quota-fork-copies-canary`: it is copied, count and window alike.
+    if warrant.caveats.as_slice().iter().any(|c| c.kind == crate::cap::caveat::QUOTA)
+        && !cfg!(feature = "quota-fork-copies-canary")
+    {
+        azos_decision::record(
+            Rule::CapDenial,
+            Verdict::Refuse,
+            to,
+            [kind.denial_code() as u64, CapError::MissingPerms.code() as u64, 2],
+        );
+        return None;
+    }
     between();
     let copy = with_table(to, |t| t.grant_warranted(kind, perms, resource, ext, warrant)).flatten()?;
     if !cfg!(feature = "fork-revoke-canary") && warrant.parent != 0 && warrant_step(warrant.parent).is_none() {
