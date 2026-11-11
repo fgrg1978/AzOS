@@ -180,7 +180,7 @@ third_party/ vendored crates and pinned external trees
 
 [`Documentation/README.md`](Documentation/README.md) is the index of the
 reference documentation. [`ARCHITECTURE.md`](ARCHITECTURE.md) is the overview
-of how the pieces fit. Change history starts at [`CHANGELOG.md`](CHANGELOG.md); the ABI
+of how the pieces fit. [`ROADMAP.md`](ROADMAP.md) lists the goals. Change history starts at [`CHANGELOG.md`](CHANGELOG.md); the ABI
 crate keeps its own in
 [`crates/core/abi/CHANGELOG.md`](crates/core/abi/CHANGELOG.md).
 
