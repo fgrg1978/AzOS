@@ -105,9 +105,13 @@ fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
             _ => HungAction::None,
         },
         HungAction::SafeStop => {
-            crate::gate::latch_and_stop();
-            let _ = crate::logger::log_safety_violation_durable(
-                crate::logger::SAFETY_ESTOP, crate::estop::ESTOP_ACTION_HANG, f.subject | mark);
+            // Once per latch: a hang that persists would re-latch every pass,
+            // and each arming makes a release in flight fail.
+            if crate::estop::hang_needs_latch(crate::estop::estop_is_active()) {
+                crate::gate::latch_and_stop();
+                let _ = crate::logger::log_safety_violation_durable(
+                    crate::logger::SAFETY_ESTOP, crate::estop::ESTOP_ACTION_HANG, f.subject | mark);
+            }
             HungAction::SafeStop
         }
     };

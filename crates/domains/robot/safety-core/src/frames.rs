@@ -250,7 +250,7 @@ fn mode(m: ModeCmd, payload: &[u8]) {
                 } else {
                     azos_drv_sys::kwarn!("[COMPANION] ESTOP release refused: the latch was taken again while it was verified");
                     let _ = logger::log_safety_violation_durable(
-                        logger::SAFETY_ESTOP, safety::ESTOP_ACTION_REFUSED_MIRROR, seen);
+                        logger::SAFETY_ESTOP, safety::ESTOP_ACTION_RELEASE_RACED, seen);
                 }
             } else if let Some(n) = safety::note_refused_estop_clear() {
                 azos_drv_sys::kwarn!("[COMPANION] ESTOP_RESET recorded as a REQUEST — no verified operator authority, \

@@ -14,6 +14,9 @@ k1  = []
 rpi5 = []
 # Host-suite canary (tests/host/behavior-tests): the wheel-channel refusal is skipped.
 esc-wheel-channel-canary = []
+# Host-suite canaries: arm/disarm touch a wheel's channel; a refused throttle reports success.
+esc-disarm-wheel-canary = []
+esc-refusal-silent-canary = []
 # Host-suite canary (tests/host/behavior-tests): the disarm prints a console line.
 esc-disarm-print-canary = []
 

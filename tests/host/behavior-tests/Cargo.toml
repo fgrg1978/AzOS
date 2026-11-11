@@ -27,11 +27,17 @@ wrap-tail-canary = []
 payload-panic-lock-canary = []
 # payload.rs: a payload write runs before its effect record is committed.
 payload-ungated-canary = []
+payload-latch-blocks-safe-canary = []
 geofence-latch-only-canary = []
 # esc.rs: a throttle is written to a channel a wheel owns.
 esc-wheel-channel-canary = []
 # esc_rule.rs: the ESC clamp ignores the halt rule.
 esc-halt-canary = []
+esc-disarm-wheel-canary = []
+esc-refusal-silent-canary = []
+# estop.rs: the release stamps after the latch bit drops; a raced release has the refused-clear code.
+estop-stamp-after-canary = []
+release-race-code-canary = []
 fatal-stop-order-canary = []
 # estop.rs: a stack-canary pass latches again while the latch holds.
 stack-latch-once-canary = []

@@ -881,5 +881,14 @@ fn an_overwritten_stack_canary_latches_once_and_a_failsafe_record_latches() {
     assert!(stack_overflow_needs_latch(3, 4, false), "the first pass latches");
     assert!(!stack_overflow_needs_latch(3, 4, true), "the repeat does not");
     assert!(!stack_overflow_needs_latch(4, 4, false), "intact canaries never latch");
+    assert!(hang_needs_latch(false) && !hang_needs_latch(true), "a persisting hang latches once");
     assert_eq!(super::logger::estop_action_latches(ESTOP_ACTION_FLIGHT_FAILSAFE), Some(true));
+}
+
+/// **A raced release has a code of its own**, distinct from a refused clear,
+/// and it latches. Canary `release-race-code-canary`: it reuses code 4.
+#[test]
+fn a_raced_release_has_its_own_latching_code() {
+    assert_ne!(ESTOP_ACTION_RELEASE_RACED, ESTOP_ACTION_REFUSED_MIRROR);
+    assert_eq!(super::logger::estop_action_latches(ESTOP_ACTION_RELEASE_RACED), Some(true));
 }

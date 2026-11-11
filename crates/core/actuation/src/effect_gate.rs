@@ -478,6 +478,12 @@ fn provenance(tid: u32) -> (u32, u8) {
 /// gate refused it; `op` did not run then. `op` returns whether the device
 /// took the effect.
 pub fn issue_served(e: &Effect, op: &mut dyn FnMut() -> bool) -> bool {
+    // A stop is never refused, whether or not a provider serves the kind yet:
+    // the Safe arm of `issue` records and runs it.
+    #[cfg(not(feature = "unserved-safe-canary"))]
+    if e.class == Class::Safe {
+        return issue(e, &Timing::NONE, || ((), op())).is_ok();
+    }
     if crate::effect::admit_kind(e.kind, e.class, e.subject as u32, e.tid).is_err() {
         return false;
     }
@@ -557,6 +563,7 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                 if !matches!(logger::commit_effect_record(payload, false), EffectCommit::Committed(_)) {
                     unrecorded(e);
                 }
+                device_order();
                 // A stop never lifts a held device (`safe_state`): only the
                 // operator's release does, in this gate and in the device
                 // layer, where a stop at the held value passes.

@@ -71,7 +71,7 @@ recorder stores.
 | `KIND_OTA_APPLY`   | 10    | a step of applying an update: staging, the slot switch |
 | `KIND_RT_TIME`     | 11    | a real-time (deadline) reservation |
 | `KIND_PAYLOAD`     | 12    | a payload actuator command (spray pump, gripper, camera shutter) from the companion link; pump off and gripper at rest are `Safe` |
-| `KIND_ESC`         | 13    | one ESC channel written by the flight mixer; a throttle of 0 is `Safe`, a move is recorded past a 5 % step, and a channel a wheel owns is refused |
+| `KIND_ESC`         | 13    | one ESC channel written by the flight mixer; a throttle of 0 is `Safe`, a channel a wheel owns is refused, and a move is recorded only when it is 5 % or more from the last recorded throttle (the band is measured from the last record, and a write inside it carries no record and skips the provenance check of its own) |
 
 | `Class`      | Meaning                                                            | Refused when it cannot be recorded |
 |--------------|--------------------------------------------------------------------|------------------------------------|

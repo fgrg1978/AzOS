@@ -80,6 +80,7 @@ pub fn esc_arm() {
     // Actually drive PWM low/idle on every channel, then enable outputs —
     // matches the "hold 1000 µs (0% duty) then arm" real-ESC sequence.
     for i in 0..count {
+        if is_wheel_channel(i as u32) { continue; }
         let _ = azos_drv_actuator::pwm::pwm_set_duty_pct(i as u32, 0);
         let _ = azos_drv_actuator::pwm::pwm_enable(i as u32);
     }
@@ -93,6 +94,9 @@ pub fn esc_disarm() {
     let count = ESC_COUNT.load(Ordering::Relaxed) as usize;
     for i in 0..count {
         ESC_THROTTLE[i].store(0, Ordering::Relaxed);
+        // A wheel's channel is the motor layer's: disabling it here would leave
+        // the wheel dead after the release, and the latch stops it anyway.
+        if is_wheel_channel(i as u32) { continue; }
         let _ = azos_drv_actuator::pwm::pwm_set_duty_pct(i as u32, 0);
         let _ = azos_drv_actuator::pwm::pwm_disable(i as u32);
     }
@@ -145,6 +149,20 @@ azos_common::ro_hook! {
     static WHEEL_CHANNEL: fn(u32) -> bool;
 }
 
+/// Does the motor layer own PWM channel `ch`?
+fn is_wheel_channel(ch: u32) -> bool {
+    #[cfg(feature = "esc-disarm-wheel-canary")]
+    {
+        let _ = ch;
+        false
+    }
+    #[cfg(not(feature = "esc-disarm-wheel-canary"))]
+    match WHEEL_CHANNEL.get() {
+        Some(is_wheel) => is_wheel(ch),
+        None => false,
+    }
+}
+
 /// Install the throttle gate (boot, once). Unset, a throttle is written as asked.
 pub fn set_throttle_gate(f: ThrottleGate) {
     THROTTLE_GATE.set(f);
@@ -179,17 +197,21 @@ pub fn clear_hooks_for_test() {
 /// the motor layer has bound to a wheel is refused: the same compare register
 /// is the wheel's duty, and a throttle there would bypass the wheel's halt
 /// rule, envelope and effect record.
-pub fn esc_set_throttle(ch: u8, pct: u16) {
+///
+/// `false` when the write did not happen (not armed, a bad channel, a wheel's
+/// channel, a refusal by the gate): the caller that is flying on it must not
+/// carry on as if the throttle had been set.
+pub fn esc_set_throttle(ch: u8, pct: u16) -> bool {
     // Never spin an ESC after a panic — esc_disarm_panic() already stopped it.
-    if azos_common::is_panicked() { return; }
-    if !ESC_ARMED.load(Ordering::Acquire) { return; }
+    if azos_common::is_panicked() { return false; }
+    if !ESC_ARMED.load(Ordering::Acquire) { return false; }
     let chi = ch as usize;
-    if chi >= ESC_MAX_CH { return; }
+    if chi >= ESC_MAX_CH { return false; }
     #[cfg(not(feature = "esc-wheel-channel-canary"))]
     if let Some(is_wheel) = WHEEL_CHANNEL.get() {
         if is_wheel(ch as u32) {
             WHEEL_REFUSALS.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
     }
 
@@ -202,14 +224,17 @@ pub fn esc_set_throttle(ch: u8, pct: u16) {
         ESC_THROTTLE[chi].store(tenths, Ordering::Relaxed);
         azos_drv_actuator::pwm::pwm_set_duty_pct(ch as u32, (tenths / 10) as u32) >= 0
     };
-    match THROTTLE_GATE.get() {
-        Some(gate) => {
-            gate(ch, pct, &mut write);
-        }
-        None => {
-            write(pct);
-        }
+    let issued = match THROTTLE_GATE.get() {
+        Some(gate) => gate(ch, pct, &mut write),
+        None => write(pct),
+    };
+    #[cfg(feature = "esc-refusal-silent-canary")]
+    {
+        let _ = issued;
+        return true;
     }
+    #[cfg(not(feature = "esc-refusal-silent-canary"))]
+    issued
 }
 
 /// Read current throttle value for a channel.

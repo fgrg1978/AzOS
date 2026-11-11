@@ -147,7 +147,7 @@ pub use azos_actuation::gate::latch_and_stop;
 
 /// An ESC channel the motor layer has bound to a wheel is not the ESC's.
 fn esc_channel_is_wheel(ch: u32) -> bool {
-    azos_robot::motor::pwm_channel_motor_id(ch).is_some()
+    azos_robot::motor::pwm_channel_is_wheel(ch)
 }
 
 /// The throttle last recorded per ESC channel, in tenths of a percent.
@@ -465,6 +465,7 @@ pub fn install() {
     // cycle) — same shape as the motor gate two hooks above.
     // The ESC channels: a wheel's is refused, the rest obey the same halt
     // rule and envelope and are recorded.
+    azos_robot::set_cleared_at(azos_actuation::estop::estop_cleared_at);
     azos_robot_drivers::esc::set_wheel_channel_probe(esc_channel_is_wheel);
     azos_robot_drivers::esc::set_throttle_gate(esc_throttle_gate);
 

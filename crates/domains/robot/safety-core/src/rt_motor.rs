@@ -181,7 +181,7 @@ pub fn rt_motor_task(_: usize) {
             }
             let mut cmd = match rc {
                 Some((l, r)) => azos_robot::MotorCmd { speed_l: l, speed_r: r },
-                None => azos_robot::motor_cmd_read_after(azos_actuation::estop::estop_cleared_at()),
+                None => azos_robot::motor_cmd_read(),
             };
             if rc.is_some() || azos_robot::motor_cmd_is_valid() {
                 // The safety layer's verdict (the enforcer's L0) bounds every

@@ -1200,6 +1200,17 @@ pub(crate) mod tests {
             (effect_gate::KIND_ESC, Class::Safe), (effect_gate::KIND_ESC, Class::Reversible)]);
     }
 
+    /// A stop is fenced like any effect. Canary `effect-wmb-canary`.
+    #[test]
+    fn a_safe_op_runs_after_the_gate_fenced_its_record() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _g = fresh();
+        let before = effect_gate::WMB_CALLS.load(Relaxed);
+        let seen = std::cell::Cell::new(0);
+        issue0(&effect(Class::Safe, 1), || seen.set(effect_gate::WMB_CALLS.load(Relaxed))).expect("issued");
+        assert!(seen.get() > before, "a stop ran with no fence after its record");
+    }
+
     /// On a full ring the pump or throttle that would start is refused with its
     /// write not run; the one that stops always runs.
     #[test]
@@ -1219,6 +1230,21 @@ pub(crate) mod tests {
             true
         });
         assert!(stopped && ran.load(Ordering::Relaxed) == 1, "a full ring stopped a pump stop");
+    }
+
+    /// **A stop is never refused for want of a provider.** The robot manifest
+    /// may install later than a stop is asked: a Safe effect of an unserved kind
+    /// still records and runs. Canary `unserved-safe-canary`: it is refused.
+    #[test]
+    fn a_safe_payload_effect_runs_even_when_no_provider_serves_its_kind() {
+        let _g = fresh();
+        let _h = crate::ext_conformance::fresh();
+        let ran = AtomicU32::new(0);
+        let issued = effect_gate::issue_served(&device(effect_gate::KIND_PAYLOAD, Class::Safe, 5), &mut || {
+            ran.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert!(issued && ran.load(Ordering::Relaxed) == 1, "a stop was skipped");
     }
 
     /// An effect of a kind no provider serves is refused, its write not run.

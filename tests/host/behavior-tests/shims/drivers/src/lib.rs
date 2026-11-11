@@ -184,8 +184,10 @@ pub mod pwm {
     static PERIOD: AtomicU32 = AtomicU32::new(0);
     static DUTY: AtomicU32 = AtomicU32::new(0);
 
-    pub fn pwm_enable(_ch: u32) -> i32 { 0 }
-    pub fn pwm_disable(_ch: u32) -> i32 { 0 }
+    static ENABLED: AtomicU32 = AtomicU32::new(0);
+    pub fn pwm_enable(ch: u32) -> i32 { ENABLED.fetch_or(1 << (ch & 31), Ordering::SeqCst); 0 }
+    pub fn pwm_disable(ch: u32) -> i32 { ENABLED.fetch_and(!(1 << (ch & 31)), Ordering::SeqCst); 0 }
+    pub fn pwm_enabled(ch: u32) -> bool { ENABLED.load(Ordering::SeqCst) & (1 << (ch & 31)) != 0 }
     pub fn pwm_set_period(_ch: u32, ns: u32) -> i32 {
         PERIOD.store(ns, Ordering::Relaxed); 0
     }

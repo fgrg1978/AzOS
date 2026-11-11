@@ -336,13 +336,13 @@ fn pool_window_shut() -> Option<u64> {
 
 /// #MC, on its own IST stack through `ist_common` and, like an NMI, possibly
 /// inside code that holds any lock or sits before `syscall_entry`'s `swapgs`.
-/// So before any guard, decode or lock: the actuators are told to stop (one
-/// atomic store), the check is recorded in `azos_arch::ext::mce::RECORD`
+/// So before any guard, decode or lock: the actuators are stopped (the panicked
+/// flag, then the providers' lock-free stops), the check is recorded in `azos_arch::ext::mce::RECORD`
 /// (atomics), and the fatal tail runs, which claims the console instead of
 /// waiting for it. Nothing here returns: a machine check does not resume,
 /// and bank decoding, CMCI and page retirement are not done. Gate canary
 /// `mce-record-canary`: the record is not written; `mce-stop-canary`: the
-/// stop request comes only with the fatal tail, after the record.
+/// stop comes only with the fatal tail, after the record.
 #[cold]
 #[inline(never)]
 fn machine_check(frame: &TrapFrame) -> ! {

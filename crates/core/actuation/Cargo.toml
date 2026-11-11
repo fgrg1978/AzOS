@@ -75,6 +75,11 @@ estop-line-dead-ready-canary = []
 # Gate canary only (host suite `actuation-tests`): the gate does not order the
 # record's publish before the op's device store.
 effect-wmb-canary = []
+# estop.rs: the release stamps after the latch bit drops; a raced release has the refused-clear code.
+estop-stamp-after-canary = []
+release-race-code-canary = []
+# effect_gate.rs: a Safe effect of a kind no provider serves is refused.
+unserved-safe-canary = []
 # estop.rs: a stack-canary pass latches again while the latch holds.
 stack-latch-once-canary = []
 # providers.rs: the fatal tail's stop runs before the panicked flag is set.

@@ -75,6 +75,19 @@ impl ContainedPanicLanding {
     }
 }
 
+/// The flight's Disarm failsafe: disarm, cut the ESCs, and latch the stop so
+/// the next arm needs the operator, with the reason on record (a ring record,
+/// not a durable one: the flight loop is hard real-time).
+fn failsafe_disarm() {
+    azos_flight::flight_disarm();
+    azos_robot_drivers::esc::esc_disarm();
+    if !azos_behavior::safety::estop_is_active() {
+        azos_actuation::gate::latch_and_stop();
+        azos_behavior::logger::log_safety_violation(
+            azos_behavior::logger::SAFETY_ESTOP, azos_behavior::safety::ESTOP_ACTION_FLIGHT_FAILSAFE, 0);
+    }
+}
+
 /// Phase J+K: flight controller task.
 ///
 /// Reads attitude, RC/target, runs cascaded PID, computes mixer output,
@@ -197,16 +210,7 @@ pub fn flight_control_task(_: usize) {
         match fs {
             FailsafeAction::Disarm => {
                 azos_drv_sys::kerr!("[FLIGHT] FAILSAFE: Disarm (critical failure)");
-                flight_disarm();
-                azos_robot_drivers::esc::esc_disarm();
-                // A disarm nobody can see is not a stop: latch it so the next
-                // arm needs the operator, and say why (ring record, not a
-                // durable one: this loop is hard real-time).
-                if !azos_behavior::safety::estop_is_active() {
-                    azos_actuation::gate::latch_and_stop();
-                    azos_behavior::logger::log_safety_violation(
-                        azos_behavior::logger::SAFETY_ESTOP, azos_behavior::safety::ESTOP_ACTION_FLIGHT_FAILSAFE, 0);
-                }
+                failsafe_disarm();
                 flight_tick_sleep();
                 continue;
             }
@@ -278,9 +282,15 @@ pub fn flight_control_task(_: usize) {
         // Compute mixer output.
         let mix = mixer_compute(frame, target.throttle as i32, roll_corr, pitch_corr, yaw_corr);
 
-        // Apply to ESCs.
+        // Apply to ESCs. A throttle that did not land (a wheel's channel, a
+        // refusal by the effect gate) is a failure of the output stage: the
+        // flight does not go on with motors it cannot set.
         for i in 0..mix.count as u8 {
-            azos_robot_drivers::esc::esc_set_throttle(i, mix.motors[i as usize]);
+            if !azos_robot_drivers::esc::esc_set_throttle(i, mix.motors[i as usize]) {
+                azos_drv_sys::kerr!("[FLIGHT] FAILSAFE: ESC {} refused its throttle, Disarm", i);
+                failsafe_disarm();
+                break;
+            }
         }
 
         flight_tick_sleep();

@@ -148,6 +148,18 @@ pub fn note_refused_estop_clear() -> Option<u32> {
 /// this module. Body unchanged from the earlier `pub fn
 /// estop_deactivate`.
 fn estop_deactivate_unchecked(seen: Option<u32>) -> bool {
+    // Stamp before the latch bit drops, so the drivetrain loop that sees the
+    // clear also sees the stamp; a release that fails gives the old stamp back.
+    // `max(1)`: zero is "never cleared".
+    let stamp = azos_drv_sys::timebase::now().max(1);
+    #[cfg(not(feature = "estop-stamp-after-canary"))]
+    let prev = ESTOP_CLEARED_AT.swap(stamp, Ordering::AcqRel);
+    #[cfg(feature = "estop-stamp-after-canary")]
+    let prev = 0;
+    #[cfg(not(target_os = "none"))]
+    if let Some(f) = RELEASE_PROBE.get() {
+        f();
+    }
     #[cfg(not(feature = "estop-release-race-canary"))]
     let cleared = ESTOP_STATE
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| match seen {
@@ -163,16 +175,24 @@ fn estop_deactivate_unchecked(seen: Option<u32>) -> bool {
         true
     };
     if !cleared {
+        let _ = ESTOP_CLEARED_AT.compare_exchange(stamp, prev, Ordering::AcqRel, Ordering::Acquire);
         return false;
     }
-    // Stamp the clear, so a stop that lands right after it can say so in its
-    // record — see [`ring3_estop_record`]. `max(1)`: zero is "never cleared".
-    ESTOP_CLEARED_AT.store(azos_drv_sys::timebase::now().max(1), Ordering::Release);
+    // The stamp lets a stop that lands right after the clear say so in its
+    // record — see [`ring3_estop_record`].
+    #[cfg(feature = "estop-stamp-after-canary")]
+    ESTOP_CLEARED_AT.store(stamp, Ordering::Release);
     // A fresh arming starts a fresh refusal count, so the next incident's
     // first refused clear is recorded rather than metered away by the last
     // one's tally.
     ESTOP_REFUSED_CLEARS.store(0, Ordering::Relaxed);
     true
+}
+
+/// Host tests: runs between a release's stamp and the drop of the latch bit.
+#[cfg(not(target_os = "none"))]
+azos_common::ro_hook! {
+    pub static RELEASE_PROBE: fn();
 }
 
 /// CLINT tick of the last release; zero if the latch has never been cleared
@@ -259,6 +279,7 @@ impl ReleaseAuthority {
 /// the latch with nothing, it must already hold a [`ReleaseAuthority`], which
 /// outside a test only [`verify_operator_release`] (or a future physical /
 /// capability route) can produce.
+#[cfg(any(test, not(target_os = "none")))]
 pub fn estop_release(_proof: ReleaseAuthority) {
     estop_deactivate_unchecked(None);
 }
@@ -922,6 +943,30 @@ pub const ESTOP_ACTION_LINE_DEAD: u8 = 16;
 /// failsafe disarms the ESCs (`FailsafeAction::Disarm`). `detail` is 0. It
 /// latches like the other stops; the operator's signed release lifts it.
 pub const ESTOP_ACTION_FLIGHT_FAILSAFE: u8 = 17;
+
+/// `SAFETY_ESTOP` action code of an operator release that was refused because a
+/// latch landed while its warrant was being verified (`estop_release_if`).
+/// `detail` is the latch word the release was checked against. The latch holds,
+/// so it latches like every code but the release and the neutral ones.
+pub const ESTOP_ACTION_RELEASE_RACED: u8 = {
+    #[cfg(not(feature = "release-race-code-canary"))]
+    { 18 }
+    #[cfg(feature = "release-race-code-canary")]
+    { ESTOP_ACTION_REFUSED_MIRROR }
+};
+
+/// Does a hung-task stop latch? Not while the latch already holds.
+pub const fn hang_needs_latch(latched: bool) -> bool {
+    #[cfg(not(feature = "stack-latch-once-canary"))]
+    {
+        !latched
+    }
+    #[cfg(feature = "stack-latch-once-canary")]
+    {
+        let _ = latched;
+        true
+    }
+}
 
 /// Does a stack-canary pass that found `ok` of `total` canaries intact latch
 /// the e-stop? Not when the latch already holds: a corrupt stack stays corrupt

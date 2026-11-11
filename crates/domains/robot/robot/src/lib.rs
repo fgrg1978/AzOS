@@ -113,18 +113,25 @@ pub fn motor_cmd_zero() {
     MOTOR_ZERO_AT.fetch_max(now, Ordering::AcqRel);
 }
 
-/// Read the current motor command (RT layer — copy-out, no blocking).
-pub fn motor_cmd_read() -> MotorCmd {
-    let snap = CH_MOTOR_CMD.read();
-    let zero_at = MOTOR_ZERO_AT.load(Ordering::Acquire);
-    motor_cmd::resolve(snap.val, snap.timestamp, zero_at, MotorCmd::new())
+azos_common::ro_hook! {
+    /// When the e-stop was last released (timer ticks, 0 if never): installed
+    /// by `azos_safety_core::actuation::install`, since this crate cannot see
+    /// the latch. A command published before it reads as a stop.
+    static CLEARED_AT: fn() -> u64;
 }
 
-/// [`motor_cmd_read`] with `cleared_at` (the e-stop's last release, 0 if
-/// never) as a second stop request: a standing command from before the clear
-/// reads as a stop.
-pub fn motor_cmd_read_after(cleared_at: u64) -> MotorCmd {
+/// Install the release-time query (boot, once).
+pub fn set_cleared_at(f: fn() -> u64) {
+    CLEARED_AT.set(f);
+}
+
+/// Read the current motor command (RT layer — copy-out, no blocking). A
+/// command published before the last release of the e-stop reads as a stop, so
+/// only one published after the clear moves the machine, whoever reads it
+/// (the drivetrain loop, a half-published pair).
+pub fn motor_cmd_read() -> MotorCmd {
     let snap = CH_MOTOR_CMD.read();
+    let cleared_at = match CLEARED_AT.get() { Some(f) => f(), None => 0 };
     let zero_at = motor_cmd::zero_floor(MOTOR_ZERO_AT.load(Ordering::Acquire), cleared_at);
     motor_cmd::resolve(snap.val, snap.timestamp, zero_at, MotorCmd::new())
 }

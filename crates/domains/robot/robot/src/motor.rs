@@ -362,6 +362,15 @@ pub fn gpio_pin_motor_id(pin: u32) -> Option<u32> {
     None
 }
 
+/// Is PWM channel `ch` an initialised wheel's? Lock-free (the published
+/// wiring), for the hard real-time flight loop.
+pub fn pwm_channel_is_wheel(ch: u32) -> bool {
+    WIRING.iter().any(|w| {
+        let w = w.load(Ordering::Acquire);
+        w & WIRED != 0 && ((w >> 32) & 0xFFFF) as u32 == ch
+    })
+}
+
 pub fn pwm_channel_motor_id(ch: u32) -> Option<u32> {
     let m = MOTORS.lock();
     for i in 0..MAX_MOTORS {

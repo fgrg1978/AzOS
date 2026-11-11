@@ -20,6 +20,8 @@ reconnect-any-beat-canary = []
 payload-panic-lock-canary = []
 # A payload write runs before its effect record is committed.
 payload-ungated-canary = []
+# The latch refuses a payload command toward the safe state too.
+payload-latch-blocks-safe-canary = []
 # A geofence breach latches without running the providers' stops.
 geofence-latch-only-canary = []
 

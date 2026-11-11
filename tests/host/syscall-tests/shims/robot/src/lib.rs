@@ -89,11 +89,24 @@ pub struct MotorCmd {
 }
 
 pub fn motor_cmd_read() -> MotorCmd {
+    // As the real read: a command from before the e-stop's release is a stop.
+    if RELEASED.load(core::sync::atomic::Ordering::SeqCst) {
+        return MotorCmd { speed_l: 0, speed_r: 0 };
+    }
     let (speed_l, speed_r) = LAST_CMD.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or((0, 0));
     MotorCmd { speed_l, speed_r }
 }
 
+/// Set by a release of the e-stop, cleared by the next publish.
+static RELEASED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Test-only: the e-stop was released after the last published command.
+pub fn shim_note_release() {
+    RELEASED.store(true, core::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn motor_cmd_publish(speed_l: i32, speed_r: i32) {
+    RELEASED.store(false, core::sync::atomic::Ordering::SeqCst);
     LAST_CMD.lock().unwrap_or_else(|e| e.into_inner()).replace((speed_l, speed_r));
     MOTOR_CMDS.lock().unwrap_or_else(|e| e.into_inner()).push(Some((speed_l, speed_r)));
 }
@@ -106,6 +119,7 @@ pub fn motor_cmd_zero() {
 /// Test-only: take what reached the drivetrain's command channel.
 pub fn shim_take_motor_cmds() -> Vec<Option<(i32, i32)>> {
     *LAST_CMD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    RELEASED.store(false, core::sync::atomic::Ordering::SeqCst);
     core::mem::take(&mut *MOTOR_CMDS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 

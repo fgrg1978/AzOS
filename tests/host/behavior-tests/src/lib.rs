@@ -3362,6 +3362,26 @@ mod payload_write_ahead {
         assert_eq!(safe, vec![true, true, false, false]);
     }
 
+    /// **A stop stays drivable under the latch.** Pump off and the gripper to
+    /// rest run (as Safe effects); pump on and a gripper move are refused.
+    /// Canary `payload-latch-blocks-safe-canary`: the latch refuses them all.
+    #[test]
+    fn a_payload_command_toward_safe_runs_under_the_latch() {
+        let _g = fresh();
+        let _gate = Gate::install(false);
+        assert!(payload_exec(cmd(PAYLOAD_TYPE_GRIPPER, 60)));
+        estop_activate();
+        assert!(payload_exec(cmd(PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF)), "pump off must run under the latch");
+        assert!(payload_exec(cmd(PAYLOAD_TYPE_GRIPPER, GRIPPER_REST_POS)), "gripper to rest must run under the latch");
+        assert_eq!(payload_gripper_pos(), GRIPPER_REST_POS);
+        assert!(!payload_exec(cmd(PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF + 1)));
+        assert!(!payload_exec(cmd(PAYLOAD_TYPE_GRIPPER, 60)));
+        assert_eq!(payload_gripper_pos(), GRIPPER_REST_POS);
+        let safe: Vec<bool> = SEEN.lock().unwrap().iter().map(|e| e.2).collect();
+        assert_eq!(safe, vec![false, true, true], "only the two safe commands reached the gate under the latch");
+        estop_release(ReleaseAuthority::for_test());
+    }
+
     /// The latch refuses before the gate is asked: no record for a command
     /// that cannot happen.
     #[test]
@@ -3378,6 +3398,34 @@ mod payload_write_ahead {
 #[cfg(test)]
 mod estop_release_race {
     use super::safety::*;
+
+    static PROBED: std::sync::Mutex<Option<(bool, u64)>> = std::sync::Mutex::new(None);
+
+    fn probe() {
+        *PROBED.lock().unwrap() = Some((estop_is_active(), estop_cleared_at()));
+    }
+
+    /// **The release's stamp is published before the latch bit drops.** The
+    /// drivetrain loop that sees the latch down must also see a stamp newer
+    /// than the release began, or it applies a command from before it. The
+    /// probe runs between the stamp and the clear: the latch is still armed
+    /// and the stamp is already the release's.
+    /// Canary `estop-stamp-after-canary`: the stamp follows the clear.
+    #[test]
+    fn a_release_is_stamped_before_the_latch_reads_clear() {
+        let _g = super::flight_recorder::begin(0);
+        estop_release(ReleaseAuthority::for_test());
+        estop_activate();
+        let seen = estop_state();
+        azos_drv_sys::clint::set_test_time(424_242);
+        *PROBED.lock().unwrap() = None;
+        super::estop::RELEASE_PROBE.set(probe);
+        assert!(estop_release_if(ReleaseAuthority::for_test(), seen));
+        super::estop::RELEASE_PROBE.clear_for_tests();
+        azos_drv_sys::clint::clear_test_time();
+        assert_eq!(*PROBED.lock().unwrap(), Some((true, 424_242)),
+                   "mid-release the latch must still hold and the stamp must be the release's");
+    }
 
     /// **A warrant clears only the arming it was checked against.** The word
     /// is read before the verify window; a latch from any source inside it
@@ -3426,7 +3474,7 @@ mod esc_guards {
         // The robot's own map: wheel 0 on PWM channel 0, wheel 1 on channel 1.
         assert_eq!(azos_robot::motor_init(0, 0, 0, 1), 0);
         assert_eq!(azos_robot::motor_init(1, 1, 2, 3), 0);
-        set_wheel_channel_probe(|ch| azos_robot::motor_real::pwm_channel_motor_id(ch).is_some());
+        set_wheel_channel_probe(azos_robot::motor_real::pwm_channel_is_wheel);
     }
 
     fn armed() {
@@ -3457,6 +3505,43 @@ mod esc_guards {
         assert_eq!(pwm_pct(3), Some(50), "a channel no wheel owns still takes it");
         assert_eq!(esc_get_throttle(3), 500);
         done();
+    }
+
+    /// **Arming and disarming leave a wheel's channel alone.** A disarm that
+    /// disables channel 0 (wheel 0's) leaves the wheel dead after the release,
+    /// since only `motor_init` enables it.
+    /// Canary `esc-disarm-wheel-canary`: arm and disarm treat every channel alike.
+    #[test]
+    fn a_disarm_leaves_a_wheels_pwm_channel_enabled() {
+        let _g = super::envelope::serial();
+        wheels_on_0_and_1();
+        let pwm = |c| azos_drv_actuator::pwm::pwm_enabled(c);
+        azos_drv_actuator::pwm::pwm_enable(0);
+        azos_drv_actuator::pwm::pwm_enable(1);
+        armed();
+        assert!(pwm(2) && pwm(3), "arming enables the ESC's own channels");
+        esc_disarm();
+        assert!(pwm(0) && pwm(1), "a disarm must not disable a wheel's channel");
+        assert!(!pwm(2) && !pwm(3), "and does disable the ESC's own");
+        clear_hooks_for_test();
+    }
+
+    /// **A refused throttle is reported, not swallowed.** The mixer flies on
+    /// this answer. Canary `esc-refusal-silent-canary`: every write reports
+    /// success.
+    #[test]
+    fn a_refused_throttle_reports_the_refusal() {
+        let _g = super::envelope::serial();
+        wheels_on_0_and_1();
+        armed();
+        assert!(!esc_set_throttle(0, 500), "a wheel's channel");
+        assert!(esc_set_throttle(3, 500), "a free channel");
+        fn refuse(_ch: u8, _asked: u16, _write: &mut dyn FnMut(u16) -> bool) -> bool { false }
+        set_throttle_gate(refuse);
+        assert!(!esc_set_throttle(3, 100), "a refusal by the gate");
+        esc_disarm();
+        assert!(!esc_set_throttle(3, 100), "disarmed");
+        clear_hooks_for_test();
     }
 
     /// The gate decides the throttle the write carries and whether it happens.

@@ -153,11 +153,6 @@ pub const PAYLOAD_ACTUATOR_TYPE_BASE: u8 = 0x10;
 /// warrant before it gets here (`companion_protocol::relax_body_len`). There is no
 /// `Cap<Payload>` kind yet: the authority grant stands for it.
 pub fn payload_exec(cmd: PayloadCmd) -> bool {
-    if crate::safety::estop_is_active() {
-        crate::logger::log_safety_violation(
-            crate::logger::SAFETY_PAYLOAD_REFUSED, cmd.payload_type, 0);
-        return false;
-    }
     if !matches!(cmd.payload_type, PAYLOAD_TYPE_SPRAY | PAYLOAD_TYPE_GRIPPER | PAYLOAD_TYPE_CAM_TRIGGER) {
         return false;
     }
@@ -166,6 +161,17 @@ pub fn payload_exec(cmd: PayloadCmd) -> bool {
         value: cmd.value,
         toward_safe: toward_safe(cmd.payload_type, cmd.value),
     };
+    // The latch refuses what acts; a command toward the safe state (pump off,
+    // gripper to rest) stays drivable under it, as a stop is for the wheels.
+    #[cfg(not(feature = "payload-latch-blocks-safe-canary"))]
+    let refused = crate::safety::estop_is_active() && !effect.toward_safe;
+    #[cfg(feature = "payload-latch-blocks-safe-canary")]
+    let refused = crate::safety::estop_is_active();
+    if refused {
+        crate::logger::log_safety_violation(
+            crate::logger::SAFETY_PAYLOAD_REFUSED, cmd.payload_type, 0);
+        return false;
+    }
     let mut wrote = false;
     let mut write = || {
         wrote = match cmd.payload_type {

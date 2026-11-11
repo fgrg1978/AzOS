@@ -12434,6 +12434,13 @@ host_job host_canary_row "estop: release race canary" behavior-tests estop-relea
 host_job host_canary_row "estop: standing command canary" behavior-tests cleared-at-canary a_standing_command_from_before_the_clear_is_not_reapplied
 host_job host_canary_row "estop: stack canary once canary" behavior-tests stack-latch-once-canary an_overwritten_stack_canary_latches_once_and_a_failsafe_record_latches
 host_job host_canary_row "estop: unrecorded release canary" behavior-tests estop-unrecorded-canary a_release_build_with_no_recorder_refuses_and_keeps_the_latch
+host_job host_canary_row "payload: stop under latch canary" behavior-tests payload-latch-blocks-safe-canary a_payload_command_toward_safe_runs_under_the_latch
+host_job host_canary_row "esc: disarm wheel channel canary" behavior-tests esc-disarm-wheel-canary a_disarm_leaves_a_wheels_pwm_channel_enabled
+host_job host_canary_row "esc: refusal reported canary" behavior-tests esc-refusal-silent-canary a_refused_throttle_reports_the_refusal
+host_job host_canary_row "estop: release stamp order canary" behavior-tests estop-stamp-after-canary a_release_is_stamped_before_the_latch_reads_clear
+host_job host_canary_row "estop: raced release code canary" behavior-tests release-race-code-canary a_raced_release_has_its_own_latching_code
+host_job host_canary_row "effect gate: unserved stop canary" actuation-tests unserved-safe-canary a_safe_payload_effect_runs_even_when_no_provider_serves_its_kind
+host_job host_canary_row "effect gate: stop fence canary" actuation-tests effect-wmb-canary a_safe_op_runs_after_the_gate_fenced_its_record
 host_job host_canary_row "esc: halt rule canary" behavior-tests esc-halt-canary a_halted_throttle_is_zero_and_the_envelope_caps_the_rest
 host_job host_canary_row "esc: record step canary" behavior-tests esc-record-canary a_move_past_the_record_step_is_recorded_and_a_flutter_is_not
 host_job host_canary_row "motor: drivetrain half canary" syscall-tests drivetrain-half-canary a_stop_half_is_applied_when_its_partner_is_refused

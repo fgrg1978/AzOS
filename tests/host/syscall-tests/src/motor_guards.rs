@@ -1134,6 +1134,27 @@ fn a_stop_half_is_applied_when_its_partner_is_refused() {
                "the right stop must be applied with the left's last command kept");
 }
 
+/// **A half-publish does not revive a command from before the release.** The
+/// partner's "last command" is read through `motor_cmd_read`, which floors at
+/// the e-stop's last release; the shim models that floor. (The real floor,
+/// `motor_cmd::zero_floor`, has its own canary row, `cleared-at-canary`.)
+#[test]
+fn a_half_publish_does_not_revive_a_command_from_before_the_release() {
+    let _g = serial();
+    let s = scene();
+    let _right = holding(&s, 1, CapPerms::RW);
+    let mut left = holding(&s, 0, CapPerms::RW);
+    set_effect_gate(refuse_right_gate);
+    let _ = azos_robot::shim_take_motor_cmds();
+    azos_robot::motor_cmd_publish(20, 40);
+    azos_robot::shim_note_release();
+    let _ = azos_robot::shim_take_motor_cmds();
+    azos_robot::shim_note_release();
+    assert_eq!(left.command(0, 30).code, outcome::REFUSED);
+    assert_eq!(azos_robot::shim_take_motor_cmds(), vec![Some((0, 0))],
+               "the stale right command must not be re-published with a fresh stamp");
+}
+
 /// **One wheel is not the drivetrain**, and a percentage past 100 is refused,
 /// not clamped: `DENIED` (recorded) or `BAD_ARGUMENT`, nothing published.
 ///
