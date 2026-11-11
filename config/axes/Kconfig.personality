@@ -283,6 +283,9 @@ config LINUX_RUNTIME
       Not on a small board (HWCLASS_EMBEDDED): such a board keeps every
       Linux layer off (see the head of this file).
 
+      A hosted execve keeps the parent and starts the new image beside it, so
+      the row's claim (row_claim) answers EAGAIN when the row has instances = 1.
+
       Costs one trap and one resume per Linux call (two kernel crossings
       where the in-kernel table pays one), the runtime's pages (about
       100 KiB, counted against the row's memory budget) in every Linux
