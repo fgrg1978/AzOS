@@ -13838,6 +13838,8 @@ host_job host_canary_row "decisions: safety receipt reserve canary" actuation-te
     a_safety_refusal_uses_the_reserve_with_the_queue_at_its_limit
 host_job host_canary_row "decisions: refusal flood stop band canary" actuation-tests refusal-shares-stop-band-canary \
     a_refusal_flood_does_not_cost_a_stop_its_record
+host_job host_canary_row "decisions: failed report accounting canary" actuation-tests decision-report-loss-miscount-canary \
+    a_failed_report_is_neither_recounted_nor_lost
 host_job host_canary_row "estop: refused clears are records canary" actuation-tests estop-refusal-metered-canary \
     every_refused_clear_is_a_decision_record
 # A task's per-window bound on denial records: what it holds back is a decision

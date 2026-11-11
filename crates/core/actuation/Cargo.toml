@@ -80,6 +80,8 @@ decision-sink-drop-silent = []
 # Gate canary (host suite `actuation-tests`): every durable decision receipt is
 # admitted as an ordinary record, never into the safety reserve.
 decision-refusal-ordinary-canary = []
+# Gate canary (actuation-tests): a failed loss report is counted again in the total and a failed window report lands in the RefusalLimited slot.
+decision-report-loss-miscount-canary = []
 # Gate canary (actuation-tests): a safety receipt shares the stop band, so a refusal flood costs a stop its record.
 refusal-shares-stop-band-canary = []
 # Gate canary (host suite `actuation-tests`): a refused e-stop clear leaves no decision record per refusal (only the metered flight record).

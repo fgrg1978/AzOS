@@ -705,7 +705,11 @@ static BOOT_SESSION: AtomicU32 = AtomicU32::new(0);
 /// `azos_decision::RULES`), since the last report that said so.
 static DECISION_LOST: [AtomicU32; azos_decision::RULES.len()] =
     [const { AtomicU32::new(0) }; azos_decision::RULES.len()];
-/// Some slot of [`DECISION_LOST`] is not 0.
+/// Window reports (`LIMITED_BY_WINDOW`) the recorder could not take, by denial
+/// kind code: the report is about the bound, not about a rule, so it has slots of
+/// its own and is written again whole.
+static DECISION_LOST_WINDOW: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+/// Some slot of [`DECISION_LOST`] or [`DECISION_LOST_WINDOW`] is not 0.
 static DECISION_LOST_ANY: AtomicBool = AtomicBool::new(false);
 /// Refusals the recorder could not take since boot, reported or not.
 static DECISION_LOST_TOTAL: AtomicU32 = AtomicU32::new(0);
@@ -767,9 +771,19 @@ pub fn decision_refusal_sink(p: &azos_decision::ProvenanceRecord) {
     if cfg!(feature = "decision-sink-drop-silent") {
         return;
     }
-    // A failed report gives its count back to the rule it was about.
-    let (rule, n) = if p.is_recorder_loss_report() { (p.n[0] as usize, p.n[1].min(u32::MAX as u64) as u32) } else { (p.rule as usize, 1) };
-    DECISION_LOST_TOTAL.fetch_add(n, Ordering::Relaxed);
+    // A failed report gives its count back to what it was about; its losses are
+    // already in the total, so it adds nothing there.
+    let miscount = cfg!(feature = "decision-report-loss-miscount-canary");
+    if p.is_window_report() && !miscount {
+        DECISION_LOST_WINDOW[p.subject as u8 as usize].fetch_add(p.n[1].min(u32::MAX as u64) as u32, Ordering::Relaxed);
+        DECISION_LOST_ANY.store(true, Ordering::Release);
+        return;
+    }
+    let report = p.is_recorder_loss_report();
+    let (rule, n) = if report { (p.n[0] as usize, p.n[1].min(u32::MAX as u64) as u32) } else { (p.rule as usize, 1) };
+    if !report || miscount {
+        DECISION_LOST_TOTAL.fetch_add(n, Ordering::Relaxed);
+    }
     if rule < DECISION_LOST.len() {
         DECISION_LOST[rule].fetch_add(n, Ordering::Relaxed);
         DECISION_LOST_ANY.store(true, Ordering::Release);
@@ -793,6 +807,18 @@ fn report_lost_refusals() {
             azos_decision::report_recorder_loss(rule as u8, n);
         }
     }
+    for (kind, slot) in DECISION_LOST_WINDOW.iter().enumerate() {
+        let n = slot.swap(0, Ordering::AcqRel);
+        if n != 0 {
+            azos_decision::report_window_suppressed(kind as u8, n);
+        }
+    }
+}
+
+/// Window reports the recorder could not take for denial kind `kind`, not yet
+/// written again.
+pub fn decision_lost_window(kind: u8) -> u32 {
+    DECISION_LOST_WINDOW[kind as usize].load(Ordering::Relaxed)
 }
 
 /// Refusals the recorder could not take, by rule, not yet reported.

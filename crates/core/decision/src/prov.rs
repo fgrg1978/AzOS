@@ -274,6 +274,13 @@ impl ProvenanceRecord {
         crate::rule_code_is_safety(lost)
     }
 
+    /// Is this a [`crate::Rule::RefusalLimited`] report of denial records a
+    /// task's per-window bound held back ([`crate::LIMITED_BY_WINDOW`])? The
+    /// subject is the denial kind code.
+    pub fn is_window_report(&self) -> bool {
+        self.rule == crate::Rule::RefusalLimited as u8 && self.n[2] == crate::LIMITED_BY_WINDOW
+    }
+
     /// Is this a [`crate::Rule::RefusalLimited`] report of refusals the
     /// recorder could not take ([`crate::LIMITED_BY_RECORDER`])?
     pub fn is_recorder_loss_report(&self) -> bool {

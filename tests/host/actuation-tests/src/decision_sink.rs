@@ -138,3 +138,43 @@ fn a_refusal_flood_does_not_cost_a_stop_its_record() {
     logger_set_rt_probe(rt_no);
     cpu_for_test(None);
 }
+
+/// **A report the recorder cannot take is not a new loss and is not lost.** With
+/// the queue full, a failed `RefusalLimited` report of the recorder's own losses
+/// adds nothing to the total (those refusals were counted when they were lost), and
+/// a failed window report keeps its count under its denial kind and is written
+/// again, whole, once the recorder takes a record.
+///
+/// **Canary** `decision-report-loss-miscount-canary`: the total counts the report
+/// again and the window report lands in the `RefusalLimited` slot, unreported.
+#[test]
+fn a_failed_report_is_neither_recounted_nor_lost() {
+    let _g = fresh();
+    azos_decision::set_durable_sink(decision_refusal_sink);
+    fill_to_the_ordinary_limit();
+    logger_set_rt_probe(rt_yes);
+    let total0 = decision_lost_total();
+    let rule = Rule::DeadlineExpired as u8;
+    let loss = ProvenanceRecord::new(Rule::RefusalLimited as u8, Verdict::Refuse as u8, 0, [rule as u64, 5, LIMITED_BY_RECORDER]);
+    decision_refusal_sink(&loss);
+    assert_eq!(decision_lost_total(), total0, "a failed report was counted as a new loss");
+    assert_eq!(decision_lost(rule), 5, "a failed report did not keep its count");
+    let kind = 3u8;
+    let window = ProvenanceRecord::new(
+        Rule::RefusalLimited as u8, Verdict::Refuse as u8, kind as u32, [Rule::CapDenial as u64, 7, azos_decision::LIMITED_BY_WINDOW],
+    );
+    decision_refusal_sink(&window);
+    assert_eq!(decision_lost_window(kind), 7, "a failed window report was not kept under its kind");
+    logger_set_rt_probe(rt_no);
+    logger_flush().expect("flush");
+    decision_refusal_sink(&ProvenanceRecord::new(Rule::DeadlineAdmission as u8, Verdict::Refuse as u8, 2, [0, 5, 0]));
+    assert_eq!(decision_lost_window(kind), 0);
+    let mut seen = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.rule == Rule::RefusalLimited as u8 && r.n[2] == azos_decision::LIMITED_BY_WINDOW {
+            seen.push((r.subject, r.n));
+        }
+    });
+    assert!(seen.contains(&(kind as u32, [Rule::CapDenial as u64, 7, azos_decision::LIMITED_BY_WINDOW])), "{seen:?}");
+    azos_decision::set_durable_sink(|_| {});
+}
