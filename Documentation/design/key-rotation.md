@@ -9,8 +9,9 @@ key ids, a key epoch and revocation. Off, the device trusts the one embedded
 key, with no set, no record file and no extra code or RAM.
 
 Source: `crates/core/crypto/src/keyset.rs` (the set and the records, pure),
-`crates/core/ota/src/trust.rs` (the device's set, its replay and its file),
-`tools/sign/keyset_record.py` (the signer).
+`crates/core/ota/src/trust.rs` (what a chain leads to, on or off, pure),
+`crates/core/ota/src/keyset_dev.rs` (the device's set, its file and its
+BOOTMETA floor), `tools/sign/keyset_record.py` (the signer).
 
 ## The set
 
@@ -136,14 +137,21 @@ refusal's code (refuse).
 ## Kconfig
 
 * `KEY_ROTATION` (cargo feature `key-rotation`): default n; `default y if` the
-  release board and fleet presets, where a reflash of every unit is the cost it
-  avoids. Needs `BOOT_SLOTS` (the volume and BOOTMETA).
+  build is not `BUILD_TYPE_DEV` and the preset is robot, industrial,
+  automotive, gateway, IoT/HMI or wearable, where units sit in a fleet or out
+  of reach and a reflash of every unit is the cost it avoids. Depends on
+  `BOOT_SLOTS` (the volume and BOOTMETA) and `OTA_SIG_MANDATORY`.
 * `KEY_SET_MAX`: entries the set holds, 2 to 8, default 4.
 
 ## Tests
 
-Host tests (`tests/host/crypto-tests` `keyset_tests`) run the set on and off
-(`KeySet<1>` accepts no record): rotation, revocation, the floor, replay and
-reorder, a forged signer, the capacity and the last-key rule, the lookup among
-several keys, and the chain replay with a truncated tail. Each rule has a
-canary feature that skips it.
+Host tests. `tests/host/crypto-tests` `keyset_tests` run the set: rotation,
+revocation, the floor, replay and reorder, a forged signer, the capacity and the
+last-key rule, the lookup among several keys, the chain replay with a truncated
+tail, and the signing tool's record against the device's layout. Each rule has a
+canary feature that skips it. `tests/host/ota-tests` `trust_tests` run what the
+device does with it, with rotation off (the default `cargo test`: the chain is
+ignored and a record refused) and on (`--features key-rotation`: the chain leads
+to the set and BOOTMETA's floor holds when it is cut), and the update stager
+takes the set. The kernel with the feature on type-checks on every ISA (a gate
+row each); it has not been booted with it on.
