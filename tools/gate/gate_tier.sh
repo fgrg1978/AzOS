@@ -202,6 +202,18 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# The safety core's requirement trace (tools/lint/safety_core_trace.py): every requirement has tagged code and a tagged test.
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "safety core trace..."
+    if out="$(python3 tools/lint/safety_core_trace.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/safety_core_trace.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'
+    fi
+fi
+
 # The BTI landing-pad lint (tools/lint/bti_pads_lint.py): aarch64 assembly indirect-branch targets.
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "bti pads lint..."

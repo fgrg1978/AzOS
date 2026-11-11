@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/safety_core_trace.py reads this file: the safety core's boundary and its
+# requirements. Fields are tab separated.
+#
+#   req       <ID>     <what the core guarantees>
+#   core      <path>   <why the file is inside the boundary>      (implementation; tags allowed)
+#   core_dir  <dir>    <why>      every .rs file under it must be listed as `core` below
+#   depends   <path>   <what the core needs from it>   (sched, mm, IPC and the crates below the core; tags allowed)
+#   test      <path>   <what it verifies>                         (tests; tags allowed)
+#
+# A tag is a comment line `// REQ: SC-GATE-001 SC-REC-003` placed above the item
+# (function, struct, ...) that implements or verifies the requirement, above its
+# doc comment and attributes. The file's kind decides the role of the tag.
+
+req	SC-GATE-001	A Safe-class effect (a move toward a device's safe state) is never refused by the effect gate, whatever the queue, provider or provenance state.
+req	SC-GATE-002	A reversible effect's device op runs only after its record is committed to the flight recorder; the gate takes the op as a closure, so there is no call that issues without committing.
+req	SC-GATE-003	A reversible effect whose record cannot be queued is refused with a receipt and its op does not run.
+req	SC-GATE-004	The gate fences between the publication of a record and the device store that follows it.
+req	SC-GATE-005	A reversible effect above its envelope or the provenance meet of the data behind it is refused with a receipt; a stop is exempt.
+req	SC-GATE-006	A reversible effect whose placement latency plus commit time cannot meet its declared deadline is refused before anything is recorded or issued.
+req	SC-GATE-007	A device held in its safe state takes stops only; a stop does not lift the hold.
+req	SC-REC-001	A committed effect record is never evicted from its queue; it leaves RAM only when the flusher has written it.
+req	SC-REC-002	The queue slots reserved for safety records are used by safety records only, and a loop of stops cannot take the slots the e-stop needs.
+req	SC-REC-003	A power cut at any step leaves a record without an effect, never an effect without its record.
+req	SC-REC-004	A flush cut at any step keeps its records in RAM for the next pass.
+req	SC-ESTOP-001	Arming the e-stop latches first and runs the stop work after it, in one shared sequence that every entry point calls.
+req	SC-ESTOP-002	The latch is cleared only by the function that consumes a ReleaseAuthority, which only a verified operator signature produces; a bare request or a forged signature leaves it armed.
+req	SC-ESTOP-003	A release warrant is single-use: its nonce must be strictly newer than the floor, so a replayed or older proof is refused.
+req	SC-ESTOP-004	A release is bound to the arming it was verified for: a latch event since leaves the latch untouched.
+req	SC-ESTOP-005	A release warrant is bound to this robot and to what it releases (the latch or one held device); a warrant for another robot or target is refused and spends nothing.
+req	SC-ESTOP-006	The nonce floor is durable before a release is accepted; with no durable recorder a release build refuses and keeps the latch.
+req	SC-ESTOP-007	The latch and the nonce floor survive a reboot and a log rotation.
+req	SC-SAFE-001	A missed effect deadline drives the device to its declared safe state, run by the kernel, and is handled by exactly one party.
+req	SC-SAFE-002	A held device is released only after its minimum hold and with a valid warrant for that device.
+
+core_dir	crates/core/actuation/src	the whole actuation crate is the core
+core	crates/core/actuation/src/boot_latch.rs	latch state carried across a boot
+core	crates/core/actuation/src/effect.rs	effect admission by kind
+core	crates/core/actuation/src/effect_gate.rs	the effect gate: write-ahead record, then device op
+core	crates/core/actuation/src/enforce.rs	enforcement entry points
+core	crates/core/actuation/src/envelope.rs	envelope levels the gate applies
+core	crates/core/actuation/src/estop.rs	the e-stop latch and the release authority
+core	crates/core/actuation/src/estop_line.rs	the e-stop line liveness
+core	crates/core/actuation/src/estop_pin.rs	the e-stop input pin
+core	crates/core/actuation/src/gate.rs	the actuation gate
+core	crates/core/actuation/src/kind.rs	effect kinds
+core	crates/core/actuation/src/lib.rs	crate root
+core	crates/core/actuation/src/liveness.rs	liveness of the safety loop
+core	crates/core/actuation/src/logger.rs	the flight recorder: queues, reserve, flusher, replay
+core	crates/core/actuation/src/providers.rs	effect providers and the stop sequence
+core	crates/core/actuation/src/safe_state.rs	deadline watch, safe-state drive, hold and release
+core	crates/core/actuation/src/sys_wdt.rs	the watchdog and the kill-switch poll
+core	crates/core/actuation/src/verdict.rs	the gate's verdicts
+core	crates/core/actuation/src/watchdog.rs	the watchdog
+
+depends	crates/core/decision/src/lib.rs	decision records and receipts
+depends	crates/core/percpu/src/lib.rs	the per-CPU recorder queues
+depends	crates/core/sync/src/spinlock.rs	the lock under the driver and hold tables
+depends	crates/core/crypto/src/ed25519.rs	the operator signature check
+depends	crates/core/sched/src/class.rs	the scheduling classes the watch, the flusher and the stop run in
+depends	crates/core/sched/src/classes.rs	the class table
+depends	crates/core/mm/src/wx.rs	write-xor-execute, so gate code and tables are not writable
+depends	crates/core/mm/src/ptprot.rs	page-table protection
+depends	crates/core/ipc/src/cap.rs	the capability that entitles a task to drive
+depends	crates/core/ipc/src/ep_queue.rs	delivery of the operator's frames
+depends	crates/domains/robot/safety-core/src/frames.rs	the operator frame handlers that call the release path
+depends	crates/domains/robot/safety-core/src/actuation.rs	the ring-3 stop entry
+depends	crates/drivers/kill-switch/src/lib.rs	the physical kill switch
+
+test	tests/host/actuation-tests/src/lib.rs	gate order, write-ahead records, reserve, power-cut model
+test	tests/host/actuation-tests/src/b4.rs	provenance meet
+test	tests/host/actuation-tests/src/deadline.rs	deadline admission and safe-state drive
+test	tests/host/actuation-tests/src/envelope.rs	envelope rows
+test	tests/host/actuation-tests/src/held.rs	hold and release of a held device
+test	tests/host/actuation-tests/src/ext_conformance.rs	the latch runs the providers after the latch store
+test	tests/host/behavior-tests/src/estop_release_authority.rs	the release authority: key, nonce, durability, target
+test	tests/host/behavior-tests/src/lib.rs	the release against a racing arming

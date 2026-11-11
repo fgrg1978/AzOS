@@ -2879,6 +2879,17 @@ else
     bad; printf '%s\n' "$ptw_out" | sed 's/^/      /'
 fi
 
+# Safety core requirement trace (tools/lint/safety_core_trace.py): every requirement
+# in tools/lint/safety_core.tsv has a tagged implementation and a tagged test, no tag
+# names an unknown ID, the boundary files exist and the matrix is current; with its canaries.
+printf "  %-26s" "safety core trace..."
+if sct_out="$(python3 "${REPO_ROOT}/tools/lint/safety_core_trace.py" --self-test 2>&1)" \
+   && sct_out="$(python3 "${REPO_ROOT}/tools/lint/safety_core_trace.py" 2>&1)"; then
+    ok
+else
+    bad; printf '%s\n' "$sct_out" | sed 's/^/      /'
+fi
+
 # BTI landing-pad lint (tools/lint/bti_pads_lint.py): every aarch64 assembly
 # indirect-branch target carries a pad (Kconfig A64_BTI_ENFORCE); with its canaries.
 printf "  %-26s" "bti pads lint..."
