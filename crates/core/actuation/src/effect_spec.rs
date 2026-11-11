@@ -56,8 +56,9 @@ struct Held {
     t: Timing,
 }
 
+// All zero bytes, so the table is .bss: a slot is read only below its chain's length.
 const EMPTY: Held = Held {
-    e: Effect { kind: 0, class: Class::Reversible, subject: 0, tid: 0, a0: 0, a1: 0 },
+    e: Effect { kind: 0, class: Class::Safe, subject: 0, tid: 0, a0: 0, a1: 0 },
     t: Timing::NONE,
 };
 
