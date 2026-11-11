@@ -581,15 +581,15 @@ def _expand(lines: list[str], tmp_dir: Path, name: str = "w11.config") -> list[s
 
 def test_domain_defaults_to_generic_and_robot_type_is_wired() -> None:
     """Generic is the default domain; ROBOT_TYPE_ID follows the robot type only
-    in the Robot domain (a hidden choice keeps no user value), and is 0 (the
-    wheeled starting type every image had before) everywhere else."""
+    in the Robot domain (a hidden choice keeps no user value), and does not
+    exist anywhere else."""
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
         t = Path(td)
         out = _expand([], t)
         assert "CONFIG_USE_GENERIC=y" in out, "Generic is not the default domain"
-        assert "CONFIG_ROBOT_TYPE_ID=0" in out, "Generic must start the envelope as wheeled"
+        assert "CONFIG_ROBOT_TYPE_ID" not in out, "Generic must carry no robot type"
         out = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_ROBOT_DRONE=y"], t)
         assert "CONFIG_ROBOT_TYPE_ID=1" in out, "Robot + Drone must give ROBOT_TYPE_ID=1"
         out = _expand(["CONFIG_PRESET_ROBOT=y"], t)
@@ -597,7 +597,7 @@ def test_domain_defaults_to_generic_and_robot_type_is_wired() -> None:
             "Robot domain must default to robot type None, ROBOT_TYPE_ID=0"
         )
         out = _expand(["CONFIG_ROBOT_DRONE=y"], t)
-        assert "CONFIG_ROBOT_TYPE_ID=0" in out, (
+        assert "CONFIG_ROBOT_TYPE_ID" not in out, (
             "a robot type set outside the Robot domain must not reach the build"
         )
 
@@ -1551,8 +1551,14 @@ def test_select_applies_a_selection_through_kconfig() -> None:
         assert r.returncode == 0, r
         feats = r.stdout.split("--features ", 1)[1].split()[0].split(",")
         assert "board-io" in feats and "CONFIG_BOARD_IO=y" in (t / "s.config").read_text().splitlines(), r
-        # The robot hooks reach the extension's symbol, not the derived USE_ROBOT.
+        # The robot hooks reach the extension's symbol, not the derived USE_ROBOT,
+        # and only a robot configuration can hold it.
         r = sel("reflex-smoke")
+        assert r.returncode == 1 and "CONFIG_EXT_ROBOT=y" in r.stderr, r
+        _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_BOARD_QEMU=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "r.config")
+        r = subprocess.run([sys.executable, str(script), "--select", "reflex-smoke",
+                            "--out", str(t / "s.config"), str(t / "r.config")],
+                           capture_output=True, text=True)
         assert r.returncode == 0 and "CONFIG_USE_ROBOT=y" in (t / "s.config").read_text().splitlines(), r
         # A symbol with no prompt (HYP_MONITOR, derived from VIRT_SPLIT) cannot be
         # set by a line: its hook builds the feature as before, not refused.
