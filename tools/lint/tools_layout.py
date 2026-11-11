@@ -136,6 +136,7 @@ INCOMING = {
 # and each line says why it stays manual (owner batch IV; the other
 # tools that had no caller were wired, merged, moved out or deleted).
 NO_CALLER = {
+    "chain_linux.sh": "the Linux side of the deadline-chain lanes, a measurement a person runs against a vsbench build",
     "merge_generated.py": "settles a merge's conflicts in the regenerated files and the budget baselines: run by hand in a stopped merge",
     "coverage.sh": "host-suite region coverage: an occasional measurement, minutes of instrumented builds",
     "dev_dfu_recovery.sh": "USB DFU recovery of a VF2/K1 held in its boot ROM: needs the board (kept until it)",
