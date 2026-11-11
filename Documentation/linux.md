@@ -127,7 +127,7 @@ The kernel decides whether bytes may run at all, because this tree's rules forbi
 3. The server calls `DOMAIN_MODULE_MAP_X` with the token and the text range. The kernel consumes the token, checks the range (inside the module window, at most the verified length rounded up to a page, every page the caller's own private read-write page), and flips it read-write to read-execute one PTE update per page (`vmm::set_user_range_exec`). Data stays read-write and never executable; text is never writable and executable at once.
 4. The server calls the module's init function.
 
-The digest covers the input bytes, not the relocated text. A server that is already compromised can write code into the range between steps 1 and 3; the range bound limits that to one module's worth of pages per verification. The relocation engine runs in ring 3 because a kernel that relocated would parse untrusted input in supervisor mode. `LX_MODULE_TOKENS` sizes the token table; a token is dropped when its task exits. The two calls exist only with the `lx-loader` feature (`LINUX_DRIVERS` with `LX_SERVER_SKELETON`).
+The relocation engine runs in ring 3 because a kernel that relocated would parse untrusted input in supervisor mode. `LX_MODULE_TOKENS` sizes the token table; a token is dropped when its task exits. The two calls exist only with the `lx-loader` feature (`LINUX_DRIVERS` with `LX_SERVER_SKELETON`).
 
 `LXSRV.ELF` also probes the token rules: a forged token, a range larger than the verified module and a token used twice are each refused. Its test module `LXTEST.KO` is compiled by `make` for both ISAs from this project's own C (`userspace/tests/lxmod/lxtest.c`), with no Linux header.
 

@@ -213,7 +213,7 @@ lives, and revoking the parent revokes the child.
 | `parent`    | `domain_key << 32 \| slot << 16 \| generation` of the source slot (`warrant_ref`); 0 for a root |
 | `depth`     | links between this slot and its root                                                     |
 | `expiry_ns` | monotonic deadline in nanoseconds; 0 for none                                            |
-| `quota`     | a count, or a number of bytes, up to 48 bits; stored and narrowed on derive, but the resolve does not spend it |
+| `quota`     | a count, or a number of bytes, up to 48 bits, narrowed on derive |
 | `flags`     | `Warrant::WEAK`                                                                          |
 | `caveats`   | an append-only list of conditions on a use                                               |
 

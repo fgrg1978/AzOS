@@ -251,10 +251,7 @@ The TCP implementation (`TCP_MAX_CONNS` connections, Kconfig-sized per
 profile) provides:
 
 - initial sequence numbers (RFC 6528): HMAC-SHA256 of the 4-tuple under a
-  256-bit secret, plus the clock. The secret is drawn from the entropy pool
-  once a seeded source is installed; until then it is a built-in constant
-  with the boot timer value XORed into its first four bytes, which an
-  observer of the binary can narrow down;
+  256-bit secret drawn from the entropy pool, plus the clock;
 - a send queue that holds every unacknowledged byte once, several segments in
   flight, retransmission with RFC 6298 timers;
 - congestion control (RFC 5681) with NewReno recovery (RFC 6582), or
