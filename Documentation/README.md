@@ -77,6 +77,8 @@ and its limits. Authors start from the two templates.
 | [design/static-topology.md](design/static-topology.md) | The signed declarative topology: classes, task rows, budgets and grants. |
 | [design/supply-chain-tools.md](design/supply-chain-tools.md) | The local tools that answer what the build consumes and whether it repeats. |
 | [design/safety-coding-standard.md](design/safety-coding-standard.md) | Rules SC-1 to SC-10 for the safety and control path. |
+| [design/safety-core.md](design/safety-core.md) | The safety core: its boundary, requirement trace, fault-injection evidence and change rule. |
+| [design/safety-core-matrix.md](design/safety-core-matrix.md) | Generated requirement to code to test matrix of the safety core. |
 | [design/energy-aware-scheduling.md](design/energy-aware-scheduling.md) | Wake placement, frequency and idle depth under the energy model. |
 | [design/absolute-sleep.md](design/absolute-sleep.md) | `SYS_SLEEP_UNTIL` and drift-free periodic wakeups. |
 | [design/effect-leases.md](design/effect-leases.md) | Effect leases: a non-Safe effect that falls back to a Safe op when its holder stops renewing. |
