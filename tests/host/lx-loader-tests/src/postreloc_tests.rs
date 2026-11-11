@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The post-relocation digest (`DOMAIN_MODULE_MAP_X`, Kconfig
+//! `LX_MODULE_POSTRELOC_DIGEST`): the text the build hashes is the text the
+//! loader produces, and one flipped byte of it is refused.
+
+use crate::module_postreloc::{judge, placement, Row, Verdict};
+use crate::postreloc::{build, elf_symbols, Built, PAGE};
+use azos_lx_loader::Isa;
+use std::collections::BTreeMap;
+
+const WIN_BASE: u64 = azos_limits::LX_MODULE_WINDOW_BASE as u64;
+const WIN_SIZE: u64 = azos_limits::LX_MODULE_WINDOW_SIZE as u64;
+
+fn server() -> BTreeMap<Vec<u8>, u64> {
+    [("lx_test_log", 0x1_1000u64), ("lx_test_mix", 0x1_2000)].iter().map(|(n, a)| (n.as_bytes().to_vec(), *a)).collect()
+}
+
+fn lxtest(isa: Isa) -> Built {
+    let mods = vec![("LXTEST.KO".to_string(), crate::ko(isa))];
+    build(isa, WIN_BASE, WIN_SIZE, &mods, &server(), &[]).unwrap().remove(0)
+}
+
+/// The table row the build would write for `b`.
+fn row(b: &Built) -> Row {
+    let name: &'static str = Box::leak(b.name.clone().into_boxed_str());
+    (name, b.text_base, b.text_len, b.digest())
+}
+
+#[test]
+fn the_digest_is_the_relocated_text_at_the_window_address() {
+    for isa in [Isa::Riscv64, Isa::Aarch64] {
+        let b = lxtest(isa);
+        assert_eq!(b.text_base, WIN_BASE, "{isa:?}: the first module's text is at the window base");
+        assert_eq!(b.text_len % PAGE, 0);
+        assert_eq!(b.text.len() as u64, b.text_len);
+        // The loader run by hand at the planner's addresses gives the same bytes, then zeros.
+        let obj = crate::ko(isa);
+        let lay = azos_lx_loader::Module::parse(&obj, Some(isa)).unwrap().layout().unwrap();
+        let p = azos_lx_loader::Window::new(WIN_BASE, WIN_SIZE, PAGE).unwrap().place(&lay).unwrap();
+        let sv = server();
+        let l = crate::load_r(&obj, isa, p.text_base, p.data_base, &|n: &[u8]| sv.get(n).copied());
+        assert_eq!(&b.text[..l.text.len()], &l.text[..], "{isa:?}: the planner's text is not the loader's");
+        assert!(b.text[l.text.len()..].iter().all(|&x| x == 0), "{isa:?}: the page tail is not zero");
+        // Another module address changes the bytes: the digest is bound to the placement.
+        let moved = build(isa, WIN_BASE + PAGE, WIN_SIZE - PAGE, &[("LXTEST.KO".to_string(), crate::ko(isa))], &server(), &[]).unwrap();
+        assert_ne!(moved[0].digest(), b.digest(), "{isa:?}: the digest ignores the address");
+        // The table verdict on the untouched text.
+        let t = [row(&b)];
+        assert_eq!(placement(&t, b"LXTEST.KO", b.text_base, b.text_len), Verdict::Placed);
+        assert_eq!(judge(&t, b"LXTEST.KO", &b.digest()), Verdict::Match);
+    }
+}
+
+/// A module relocated, one byte of its text flipped (any byte: the first, the
+/// last of the code, and one in the zero padding of the last page), then
+/// mapped: the kernel's compare refuses each. Canary `lx-postreloc-canary`
+/// (the compare says "match"): the first assertion goes red.
+#[test]
+fn a_flipped_byte_after_relocation_is_refused() {
+    for isa in [Isa::Riscv64, Isa::Aarch64] {
+        let mut b = lxtest(isa);
+        let t = [row(&b)];
+        let code = azos_lx_loader::Module::parse(&crate::ko(isa), Some(isa)).unwrap().layout().unwrap().text_size as usize;
+        for at in [0, code / 2, code - 1, b.text.len() - 1] {
+            b.text[at] ^= 1;
+            let got = crate::module_postreloc::digest(b.text.chunks(PAGE as usize));
+            assert_eq!(judge(&t, b"LXTEST.KO", &got), Verdict::Tampered, "{isa:?}: a flip at text+{at:#x} was mapped");
+            b.text[at] ^= 1;
+        }
+        assert_eq!(judge(&t, b"LXTEST.KO", &b.digest()), Verdict::Match, "{isa:?}: the restored text is refused");
+    }
+}
+
+#[test]
+fn a_range_other_than_the_built_placement_is_refused() {
+    let b = lxtest(Isa::Riscv64);
+    let t = [row(&b)];
+    for (addr, len) in [(b.text_base + PAGE, b.text_len), (b.text_base, b.text_len + PAGE), (b.text_base, b.text_len - PAGE)] {
+        if len == 0 {
+            continue;
+        }
+        assert_eq!(placement(&t, b"LXTEST.KO", addr, len), Verdict::Misplaced, "{addr:#x}+{len:#x}");
+    }
+    assert_eq!(placement(&t, b"OTHER.KO", b.text_base, b.text_len), Verdict::NoRow);
+    assert_eq!(judge(&[], b"LXTEST.KO", &b.digest()), Verdict::NoRow, "an empty table admitted a module");
+}
+
+#[test]
+fn a_digest_of_another_module_does_not_admit_this_one() {
+    let a = lxtest(Isa::Riscv64);
+    let other: Row = ("OTHER.KO", a.text_base, a.text_len, [7; 32]);
+    let t = [other, row(&a)];
+    assert_eq!(judge(&t, b"OTHER.KO", &a.digest()), Verdict::Tampered);
+    assert_eq!(judge(&t, b"LXTEST.KO", &[7; 32]), Verdict::Tampered);
+}
+
+/// The server's three-module sequence on the Kbuild set: each module's text
+/// lands after the previous one's data and guard page, and resolving against
+/// lxbase's exports works. Skipped without `make lx-kbuild`.
+#[test]
+fn the_server_chain_places_and_resolves_in_order() {
+    for isa in [Isa::Riscv64, Isa::Aarch64] {
+        let (Some(base), Some(xz)) = (crate::kbuild(isa, "lxbase.ko"), crate::kbuild(isa, "xz_dec.ko")) else { continue };
+        let abi: Vec<String> = ["lxh_alloc", "lxh_free", "lxh_hwcap", "memcmp", "memcpy", "memmove", "memset"].map(String::from).to_vec();
+        let mut sym = server();
+        for (i, n) in abi.iter().enumerate() {
+            sym.insert(n.as_bytes().to_vec(), 0x2_0000 + 0x100 * i as u64);
+        }
+        let mods = vec![
+            ("LXTEST.KO".to_string(), crate::ko(isa)),
+            ("LXBASE.KO".to_string(), base),
+            ("XZ_DEC.KO".to_string(), xz),
+        ];
+        let built = build(isa, WIN_BASE, WIN_SIZE, &mods, &sym, &abi).unwrap();
+        assert_eq!(built.len(), 3);
+        assert!(built.windows(2).all(|w| w[0].text_base + w[0].text_len < w[1].text_base), "{isa:?}: modules overlap");
+        assert!(built.iter().all(|b| b.text_len != 0 && b.text_base >= WIN_BASE && b.text_base + b.text_len <= WIN_BASE + WIN_SIZE));
+    }
+}
+
+/// Every name HOST_ABI lists, and the server's two test exports, has an address
+/// in the server image the build hashes against. Skipped until `make lx-modules`
+/// has built the server.
+#[test]
+fn the_server_image_defines_every_host_abi_symbol() {
+    let elf = format!("{}/build/lxsrv.elf", env!("AZOS_OUT"));
+    let Ok(bytes) = std::fs::read(&elf) else {
+        eprintln!("SKIP: {elf} not built (make lx-modules)");
+        return;
+    };
+    let syms = elf_symbols(&bytes).unwrap();
+    let abi = std::fs::read_to_string(format!("{}/../../../crates/drivers/lx/HOST_ABI", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let names = abi.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).chain(["lx_test_log", "lx_test_mix"]);
+    for n in names {
+        assert!(syms.get(n.as_bytes()).is_some_and(|&a| a != 0), "{n} has no address in lxsrv.elf");
+    }
+    assert!(elf_symbols(b"not an elf").is_err());
+}

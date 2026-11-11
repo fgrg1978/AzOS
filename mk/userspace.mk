@@ -88,12 +88,18 @@ lx-kbuild-repro:
 	diff $(LX_KBUILD_DIR)/SHA256SUMS $(OUT_BUILD)/lx/kbuild-repro/SHA256SUMS && \
 	echo "lx-kbuild-repro: two clean builds, identical .ko and fixture hashes"
 
-$(MODULE_HASHES): tools/build/module_hashes.py $(LXTEST_KO) $(LX_KO_RV)
-	python3 tools/build/module_hashes.py $@ LXTEST.KO=$(LXTEST_KO) --skip-missing \
+# The post-relocation rows (Kconfig LX_MODULE_POSTRELOC_DIGEST) hash the text as
+# the server leaves it, so they depend on the server image (its symbol
+# addresses), the loader and the module window.
+LX_POSTRELOC_SRC := $(wildcard crates/core/lx-loader/src/*.rs tests/host/lx-loader-tests/src/*.rs tests/host/lx-loader-tests/src/bin/*.rs) \
+                    crates/core/syscall/src/module_postreloc.rs crates/drivers/lx/HOST_ABI
+
+$(MODULE_HASHES): tools/build/module_hashes.py $(LXTEST_KO) $(LX_KO_RV) $(LXSRV_ELF) $(LX_POSTRELOC_SRC)
+	python3 tools/build/module_hashes.py $@ --postreloc riscv64 $(LXSRV_ELF) LXTEST.KO=$(LXTEST_KO) --skip-missing \
 		LXBASE.KO=$(LX_KBUILD_DIR)/riscv64/lxbase.ko XZ_DEC.KO=$(LX_KBUILD_DIR)/riscv64/xz_dec.ko
 
-$(MODULE_HASHES_AARCH64): tools/build/module_hashes.py $(LXTEST_KO_AARCH64) $(LX_KO_A64)
-	python3 tools/build/module_hashes.py $@ LXTEST.KO=$(LXTEST_KO_AARCH64) --skip-missing \
+$(MODULE_HASHES_AARCH64): tools/build/module_hashes.py $(LXTEST_KO_AARCH64) $(LX_KO_A64) $(LXSRV_ELF_AARCH64) $(LX_POSTRELOC_SRC)
+	python3 tools/build/module_hashes.py $@ --postreloc aarch64 $(LXSRV_ELF_AARCH64) LXTEST.KO=$(LXTEST_KO_AARCH64) --skip-missing \
 		LXBASE.KO=$(LX_KBUILD_DIR)/aarch64/lxbase.ko XZ_DEC.KO=$(LX_KBUILD_DIR)/aarch64/xz_dec.ko
 
 .PHONY: lx-modules

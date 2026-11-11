@@ -440,6 +440,8 @@ linux-runtime = []
 # default kernel neither starts LXSRV.ELF (no row) nor can make ring-3 memory
 # executable (630/631 unassigned).
 lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server"]
+# Kconfig LX_MODULE_POSTRELOC_DIGEST: MAP_X binds the relocated text.
+lx-postreloc = ["lx-server", "azos_syscall/lx-postreloc"]
 # Gate canary only: the same kernel with `DOMAIN_MODULE_VERIFY` granting a
 # token for ANY bytes under a listed name (the digest compare skipped). The
 # tamper row must fail with it: `lx: module tamper refused` passes only if

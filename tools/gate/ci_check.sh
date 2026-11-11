@@ -15390,6 +15390,11 @@ if ! ci_wants "lx-loader-tests"; then
     ci_skip_rows "lx-loader-tests"
 elif make lx-modules >/dev/null 2>&1; then
     test_host "lx-loader-tests" "${REPO_ROOT}/tests/host/lx-loader-tests"
+    # MAP_X binds the relocated text (Kconfig LX_MODULE_POSTRELOC_DIGEST): the
+    # canary makes the compare say "match", so a text with one flipped byte
+    # is admitted and the test must fail alone.
+    ci_row "lx: post-relocation digest canary (host)" host_canary_row "lx: post-relocation digest canary (host)" \
+        lx-loader-tests lx-postreloc-canary a_flipped_byte_after_relocation_is_refused
 else
     printf "  %-26s" "lx-loader-tests..."; bad; echo "      make lx-modules failed (LX_CC=${LX_CC:-clang})"
 fi
@@ -30749,6 +30754,11 @@ par -h -s "hv: riscv64 guest enters (h=on)" hv_guest_enter_rv
 #   tamper  one byte inside LXTEST.KO's .text flipped on the volume copy:
 #           PASS = the kernel's `verify REFUSED ... RECORDED` line, the
 #           server's refusal line, and NO executable mapping or init;
+#   reloc-tamper  Kconfig LX_MODULE_POSTRELOC_DIGEST: the kernel flips one bit of
+#           the module text after the flip to read-execute (kernel feature
+#           runtime canary `lx-postreloc-tamper`, what a server writing after relocation
+#           leaves): PASS = `map_x REFUSED ... RECORDED` for LXTEST.KO, the
+#           server's refusal line, and no executable mapping or init;
 #   off     the default `qemu` kernel on the same volume: PASS = the boot
 #           reaches the topology launcher and no `[LXSRV]`/`[LX] module`
 #           line ever appears (no row, 630/631 unassigned).
@@ -30784,8 +30794,9 @@ par -h -s "hv: riscv64 guest enters (h=on)" hv_guest_enter_rv
 # so the load row goes red) and `lx-server` under `off` (the server starts).
 # A canary that "passes" means the property it guards is not what the row
 # measures. Boots copies of the kernel and the disk (one image per QEMU).
-lx_module_row() { # <label> <isa: rv|arm> <features> <mode: load|tamper|off|linux|linux-tamper|linux-other|tasks|tasks-canary> <expect: PASS|FAIL>
-    local label="$1" isa="$2" feats="$3" mode="$4" expect="$5"
+lx_module_row() { # <label> <isa: rv|arm> <features> <mode: load|tamper|reloc-tamper|off|linux|linux-tamper|linux-other|tasks|tasks-canary> <expect: PASS|FAIL> [runtime canaries, comma-separated]
+    local label="$1" isa="$2" feats="$3" mode="$4" expect="$5" rtc="${6:-}"
+    local append=""; [ -n "$rtc" ] && append="canary=$rtc"
     local kdir="$AZOS_OUT/build/lx/kbuild/riscv64"; [ "$isa" = arm ] && kdir="$AZOS_OUT/build/lx/kbuild/aarch64"
     case "$mode" in linux*|hwcap*|zknh)
         if [ ! -f "$kdir/xz_dec.ko" ]; then
@@ -30847,13 +30858,13 @@ PY
         # `zknh`: the same board with the SHA-2 scalar extension declared.
         local rvcpu=""; [ "$mode" = zknh ] && rvcpu="-cpu rv64,zknh=true"
         "$QEMU" -machine virt $rvcpu -nographic -bios default -kernel "$kimg" -smp 4 \
-            -global virtio-mmio.force-legacy=false \
+            -global virtio-mmio.force-legacy=false ${append:+-append "$append"} \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
-            -kernel "$kimg" -global virtio-mmio.force-legacy=false \
+            -kernel "$kimg" ${append:+-append "$append"} -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     fi
@@ -30864,7 +30875,7 @@ PY
         grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
         kill -0 "$pid" 2>/dev/null || break
         case "$mode" in
-            load|tamper|linux*|hwcap*|zknh) grep -aqE "\[LXSRV\] (idle|.*FAIL)" "$log" 2>/dev/null && break ;;
+            load|tamper|reloc-tamper|linux*|hwcap*|zknh) grep -aqE "\[LXSRV\] (idle|.*FAIL)" "$log" 2>/dev/null && break ;;
             tasks*) grep -aqE "\[LXSRV\] (tasks: |idle|.*FAIL)" "$log" 2>/dev/null && break ;;
             off) if grep -aqF "[compmgr] AzOS component manager" "$log" 2>/dev/null; then
                      # The launcher walks every row in one pass; give a started
@@ -30887,6 +30898,11 @@ PY
                && grep -aqE "\[LX\] module text mapped RX: .* W\^X read back" "$log" \
                && ! grep -aqE "\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then v=PASS
             else why="no init PASS with a W^X read-back (or a FAIL/VIOLATED line)"; fi ;;
+        reloc-tamper)
+            if grep -aqE "\[LX\] module map_x REFUSED: tid [0-9]+ LXTEST\.KO: .*relocated text.* RECORDED" "$log" \
+               && grep -aqF "[LXSRV] module LXTEST.KO FAIL: map_x refused" "$log" \
+               && ! grep -aqE "\[LX\] module text mapped RX|\[LXSRV\] module lxtest init=" "$log"; then v=PASS
+            else why="the relocated text with one flipped bit was mapped or run, or its refusal was not recorded"; fi ;;
         tamper)
             # Since L1 the server goes on to the Kbuild modules (when the
             # volume has them), each mapped once: every `text mapped RX` must
@@ -30994,10 +31010,18 @@ par_row lx_module_row "lx: tamper canary (no digest)"    rv  "qemu,CONFIG_LINUX_
 par_row lx_module_row "lx: W^X canary (text writable)"   rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-wx-canary"     load   FAIL
 par_row lx_module_row "lx: default kernel, no server"    rv  "qemu"                  off    PASS
 par_row lx_module_row "lx: default-off canary"           rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        off    FAIL
+par_row lx_module_row "lx: post-relocation tamper refused"     rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
+par_row lx_module_row "lx: post-relocation canary (no digest)" rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
+par_row lx_module_row "lx: post-relocation option off loads"   rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
+par_row lx_module_row "lx: post-relocation option-off canary"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
 par_row lx_module_row "aarch64 lx: module loads and runs"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        load   PASS
 par_row lx_module_row "aarch64 lx: module tamper refused"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tamper PASS
 par_row lx_module_row "aarch64 lx: tamper canary"             arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-verify-canary" tamper FAIL
 par_row lx_module_row "aarch64 lx: W^X canary"                arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-wx-canary"     load   FAIL
+par_row lx_module_row "aarch64 lx: post-relocation tamper refused"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
+par_row lx_module_row "aarch64 lx: post-relocation canary (no digest)" arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
+par_row lx_module_row "aarch64 lx: post-relocation option off loads"   arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
+par_row lx_module_row "aarch64 lx: post-relocation option-off canary"  arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
 par_row lx_module_row "aarch64 lx: cooperative tasks"         arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tasks        PASS
 par_row lx_module_row "aarch64 lx: tasks clock canary"        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tasks-canary FAIL
 par_row lx_module_row "lx: Kbuild xz_dec.ko runs (rv)"         rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux        PASS

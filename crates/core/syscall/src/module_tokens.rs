@@ -37,17 +37,24 @@ pub fn verdict(table: &[(&str, [u8; 32])], name: &[u8], digest: &[u8; 32]) -> Ve
     }
 }
 
-/// One live token: the task it is bound to, its nonce, and how many pages it
-/// allows to become executable.
+/// Index of the row named `name` (the position `verdict` judged).
+pub fn row_of(table: &[(&str, [u8; 32])], name: &[u8]) -> Option<usize> {
+    table.iter().position(|(n, _)| n.as_bytes() == name)
+}
+
+/// One live token: the task it is bound to, its nonce, how many pages it
+/// allows to become executable, and the digest-table row of the module it
+/// verified (what `DOMAIN_MODULE_MAP_X` compares the relocated text with).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub live: bool,
     pub tid: u32,
     pub nonce: u32,
     pub max_pages: usize,
+    pub row: usize,
 }
 
-pub const EMPTY: Slot = Slot { live: false, tid: 0, nonce: 0, max_pages: 0 };
+pub const EMPTY: Slot = Slot { live: false, tid: 0, nonce: 0, max_pages: 0, row: 0 };
 
 /// `N` token slots.
 pub struct Tokens<const N: usize> {
@@ -63,19 +70,19 @@ impl<const N: usize> Tokens<N> {
     /// stacked; else the first free slot; else one is evicted, chosen by the
     /// nonce (its owner just gets `-EPERM` at MAP_X and verifies again).
     /// Returns the slot index (0-based).
-    pub fn grant(&mut self, tid: u32, nonce: u32, max_pages: usize) -> usize {
+    pub fn grant(&mut self, tid: u32, nonce: u32, max_pages: usize, row: usize) -> usize {
         let i = self.slots.iter().position(|s| s.live && s.tid == tid)
             .or_else(|| self.slots.iter().position(|s| !s.live))
             // Rotates through the slots as the nonce advances.
             .unwrap_or((nonce >> 1) as usize % N);
-        self.slots[i] = Slot { live: true, tid, nonce, max_pages };
+        self.slots[i] = Slot { live: true, tid, nonce, max_pages, row };
         i
     }
 
     /// Consume the token in 1-based `slot` if it is live and bound to `tid`
     /// with `nonce`: one attempt per verification, whatever the caller does
-    /// next. Returns the pages it allows.
-    pub fn take(&mut self, slot: usize, tid: u32, nonce: u32) -> Option<usize> {
+    /// next. Returns the pages it allows and the module's table row.
+    pub fn take(&mut self, slot: usize, tid: u32, nonce: u32) -> Option<(usize, usize)> {
         if slot == 0 || slot > N {
             return None;
         }
@@ -84,7 +91,7 @@ impl<const N: usize> Tokens<N> {
             return None;
         }
         s.live = false;
-        Some(s.max_pages)
+        Some((s.max_pages, s.row))
     }
 
     /// Task `tid` has exited: drop every token bound to it, so a dead task

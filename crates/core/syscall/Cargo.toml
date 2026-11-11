@@ -294,6 +294,12 @@ lx-loader = []
 # Gate canary only (kernel `lx-verify-canary`): skip the digest compare, so a
 # tampered module under a listed name is granted. Never in a real build.
 lx-verify-canary = ["lx-loader"]
+# Kconfig LX_MODULE_POSTRELOC_DIGEST: `DOMAIN_MODULE_MAP_X` refuses text that is
+# not the relocated text the build computed for the module's window address.
+lx-postreloc = ["lx-loader"]
+# Host canary (tests/host/lx-loader-tests), never in a real build: the post-relocation compare says
+# "match" (`module_postreloc::judge`).
+lx-postreloc-canary = ["lx-loader"]
 # Canary, never in a real build: a task's module tokens are not
 # dropped at its exit (`tests/host/syscall-tests`, `module_tokens`).
 module-token-leak-canary = ["lx-loader"]

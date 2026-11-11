@@ -12,6 +12,18 @@ description = "Host-side tests for crates/core/lx-loader (the Linux driver serve
 # The module window (Kconfig LX_MODULE_WINDOW_*).
 azos_limits = { path = "../../../crates/core/limits" }
 azos_lx_loader = { path = "../../../crates/core/lx-loader" }
+# The digest of a module's relocated text, the one the kernel's MAP_X computes.
+azos_crypto = { path = "../../../crates/core/crypto" }
+
+[[bin]]
+name = "postreloc"
+path = "src/bin/postreloc.rs"
+test = false
+
+[features]
+# Host canary, never in a real build: the post-relocation compare says "match"
+# (crates/core/syscall/src/module_postreloc.rs).
+lx-postreloc-canary = []
 
 [profile.release]
 overflow-checks = true

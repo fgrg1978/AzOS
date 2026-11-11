@@ -22,6 +22,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The module window planner and the set relocated where it puts it.
 mod window;
+/// The text a module has just before MAP_X, and its digest.
+#[path = "../../../../crates/core/syscall/src/module_postreloc.rs"]
+mod module_postreloc;
+mod postreloc;
+mod postreloc_tests;
 
 // ── fixtures ────────────────────────────────────────────────────────────────
 

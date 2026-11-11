@@ -57,6 +57,31 @@ config LX_SERVER_SKELETON
       "Apache-2.0 OR GPL-2.0-only". Kernel feature `lx-server`; the row's
       frame budget covers the loop's stacks.
 
+config LX_MODULE_POSTRELOC_DIGEST
+    # cargo-feature: lx-postreloc
+    bool "MAP_X binds the relocated module text to a build-time digest"
+    depends on LX_SERVER_SKELETON
+    default y if LINUX_DRIVERS
+    default n
+    help
+      DOMAIN_MODULE_MAP_X refuses to make a range executable unless it is the
+      text the build computed for that module at its exact address of the
+      module window, and hashes the pages once they are read-execute: a
+      mismatch unmaps the range, refuses the call and records the refusal.
+      Without it the kernel binds only the module FILE (DOMAIN_MODULE_VERIFY),
+      so a compromised server could write any code into the range between
+      relocating and the flip.
+
+      Modules are placed at exact addresses (LX_MODULE_WINDOW_BASE) and the
+      relocation is deterministic, so the build can compute the relocated text
+      (tools/build/module_hashes.py, with the lx-loader and the server's
+      symbol addresses). The cost is one SHA-256 over the module text per
+      MAP_X (about 100 KiB for the ext4 set) and a server image that must be
+      built before the kernel, as the module table already is. Generic default
+      n (no Linux driver code exists in a default kernel); every selection that
+      enables LINUX_DRIVERS turns it on, because the digest is what makes the
+      loader safe against a compromised server.
+
 endif # LINUX_DRIVERS
 
 config LX_MODULE_TOKENS

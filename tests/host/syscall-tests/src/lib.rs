@@ -253,17 +253,17 @@ mod module_tokens_tests {
     #[test]
     fn a_dead_tasks_token_is_released_at_exit() {
         let mut t: Tokens<4> = Tokens::new();
-        let dead = t.grant(10, 0x11, 3);
+        let dead = t.grant(10, 0x11, 3, 0);
         assert_eq!(t.release_all(10), 1, "the exiting task's token was not released");
         assert_eq!(t.live_of(10), 0);
         // Four live servers verify: with the dead token gone, all four fit.
         let mut slots = [0usize; 4];
         for (k, tid) in [20u32, 21, 22, 23].iter().enumerate() {
-            slots[k] = t.grant(*tid, 0x21 + 2 * k as u32, 1);
+            slots[k] = t.grant(*tid, 0x21 + 2 * k as u32, 1, 0);
         }
         for (k, tid) in [20u32, 21, 22, 23].iter().enumerate() {
             assert_eq!(t.live_of(*tid), 1, "tid {} lost its token to an eviction", tid);
-            assert_eq!(t.take(slots[k] + 1, *tid, 0x21 + 2 * k as u32), Some(1));
+            assert_eq!(t.take(slots[k] + 1, *tid, 0x21 + 2 * k as u32), Some((1, 0)));
         }
         // A reused TID 10 never inherits the dead token.
         assert_eq!(t.take(dead + 1, 10, 0x11), None);
@@ -273,12 +273,12 @@ mod module_tokens_tests {
     #[test]
     fn a_token_is_one_shot_and_bound_to_its_task() {
         let mut t: Tokens<4> = Tokens::new();
-        let s = t.grant(7, 0x31, 2) + 1;
+        let s = t.grant(7, 0x31, 2, 5) + 1;
         assert_eq!(t.take(s, 8, 0x31), None, "another task used the token");
         assert_eq!(t.take(s, 7, 0x33), None, "a wrong nonce was accepted");
         assert_eq!(t.take(0, 7, 0x31), None);
         assert_eq!(t.take(5, 7, 0x31), None);
-        assert_eq!(t.take(s, 7, 0x31), Some(2));
+        assert_eq!(t.take(s, 7, 0x31), Some((2, 5)), "the token lost its module row");
         assert_eq!(t.take(s, 7, 0x31), None, "the token was used twice");
         assert_eq!(t.release_all(7), 0, "a consumed token is not live");
     }
