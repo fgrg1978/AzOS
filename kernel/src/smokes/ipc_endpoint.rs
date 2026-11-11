@@ -651,7 +651,9 @@ fn sc_one_wait() -> Verdict {
         azos_abi::cap::CapHandle(port as u32)), CapPerms::READ).map_err(|_| "the port capability does not resolve")?;
     irq_bind::set_test_line(Some(ONE_LINE));
     let cpu = azos_sched::smp::current_cpu_id() as u32;
-    if irq_bind::irq_bind_port(ONE_LINE, me, pref, KEY_IRQ, Route::Cpu(cpu)).is_err() {
+    // No reservation behind the line: the test is about one wait over two
+    // sources, not about the budget a threaded handler runs on.
+    if irq_bind::irq_bind_port_plain(ONE_LINE, me, pref, KEY_IRQ, Route::Cpu(cpu)).is_err() {
         irq_bind::set_test_line(None);
         return Err("the test line could not be bound to the port");
     }
@@ -719,9 +721,6 @@ fn one_wait_task(k: usize) {
 
 azos_ktest::ktest_late! {
     fn port_serves_a_call_and_an_irq_on_one_wait() {
-        if azos_limits::IRQ_THREADED {
-            return azos_ktest::skip!("IRQ_THREADED: a bind needs a reservation, which this test does not make");
-        }
         azos_sched::task_create_affinity("f14-one-srv", one_wait_task, 4, PRIO, -1);
         crate::ktest::wait("the server never reported", || VERDICT[4].lock().is_some())?;
         VERDICT[4].lock().take().unwrap_or(Err("no verdict"))
