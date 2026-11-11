@@ -1631,7 +1631,10 @@ config LOG_QUEUE_SAFETY_RESERVE
       The durable receipt of a safety refusal (the effect gate on the motor
       path, a safe state held, a safety line, a refused e-stop clear) is
       admitted the same way, as one unit of up to five records, so half the
-      reserve must hold five: the least is 10.
+      reserve must hold five: the least is 10. With the default 16 and the
+      default 128-entry queue, a queue already at its ordinary limit (112) takes
+      exactly one such receipt (up to 120): raise the reserve when a flood of
+      safety refusals is reported lost by a `refusal-limited` record.
 
       Cost: none in RAM or instructions (a limit read at compile time); a
       queue holds this many fewer ordinary records. Raise it if records of

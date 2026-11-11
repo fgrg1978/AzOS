@@ -7,11 +7,12 @@ use crate::tests::fresh;
 use azos_decision::{Rule, Verdict};
 
 /// Twelve refused clears: each one is an `EstopRelease` record that `why` can
-/// list, in order, carrying its ordinal; the flight-record metering (1, 10) is
-/// the durable receipt of two of them, not the count of what was recorded.
+/// list, in order, carrying its ordinal; the first `DENY_DURABLE_BURST` and the
+/// metered ones (10) are also durable receipts, so refusals #2-#9 of an incident
+/// are on the medium; the flight record's own metering (1, 10) is unchanged.
 ///
 /// **Canary** `estop-refusal-metered-canary`: only the metered ones leave a
-/// decision record, so the count is 2 and this goes red.
+/// decision record, so no ordinal is listed and this goes red.
 #[test]
 fn every_refused_clear_is_a_decision_record() {
     let _g = fresh();
@@ -30,5 +31,11 @@ fn every_refused_clear_is_a_decision_record() {
     let ordinals: Vec<u64> = mine.iter().filter(|r| r.verdict == Verdict::Deny as u8).map(|r| r.n[1]).collect();
     assert_eq!(ordinals, (1..=12).collect::<Vec<u64>>(), "a refused clear left no record: {mine:?}");
     assert!(mine.iter().all(|r| r.n[0] == estop::RELEASE_CAUSE_REFUSED_CLEAR));
-    assert_eq!(mine.iter().filter(|r| r.verdict == Verdict::Refuse as u8).count(), 2, "the metered ones are durable receipts");
+    let durable: Vec<u64> = mine.iter().filter(|r| r.verdict == Verdict::Refuse as u8).map(|r| r.n[1]).collect();
+    let burst = azos_decision::DENY_DURABLE_BURST;
+    let mut want: Vec<u64> = (1..=burst).collect();
+    want.push(10);
+    want.retain(|n| *n <= 12);
+    want.dedup();
+    assert_eq!(durable, want, "the first refusals of an arming and the metered ones are durable receipts");
 }

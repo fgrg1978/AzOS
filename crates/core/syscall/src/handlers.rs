@@ -267,7 +267,9 @@ pub(crate) fn durable_bucket(tid: u32) -> u32 {
 /// [`note_typed_denial_for`], answering whether a record was handed to the
 /// recorder: `false` for a non-denial, no recorder installed, or a record
 /// the per-task bound suppressed (it is counted in the window's summary
-/// instead). A caller that prints "recorded" prints it only on `true`.
+/// instead). A caller that prints "recorded" prints it only on `true`. With no
+/// flight-record hook installed the denial is still a decision under the same
+/// bound, and the answer is `true` when that decision was written.
 pub(crate) fn note_typed_denial_recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> bool {
     if !e.is_denial() {
         return false;
