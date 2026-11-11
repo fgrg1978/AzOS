@@ -16,6 +16,7 @@ azos_abi = { path = "../../../crates/core/abi" }
 # Canaries of the pure half (crates/core/linux-abi): each makes the named test red.
 stat-size-wrap-canary = ["azos_linux_abi/stat-size-wrap-canary"]
 tally-unrecorded-canary = ["azos_linux_abi/tally-unrecorded-canary"]
+image-aux-unchecked-canary = ["azos_linux_abi/image-aux-unchecked-canary"]
 sigreturn-pc-unbounded-canary = ["azos_linux_abi/sigreturn-pc-unbounded-canary"]
 
 [profile.release]

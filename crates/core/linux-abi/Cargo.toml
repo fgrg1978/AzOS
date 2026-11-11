@@ -24,6 +24,8 @@ x86-in-kernel-table-canary = []
 stat-size-wrap-canary = []
 # Gate canary: the unanswered-call tally counts nothing; `the_tally_counts_each_number` fails.
 tally-unrecorded-canary = []
+# Gate canary: `image_aux` adds the headers' offset to `p_vaddr` unchecked.
+image-aux-unchecked-canary = ["azos_image/image-aux-unchecked-canary"]
 # Gate canary: `rt_sigreturn` restores any program counter, kernel addresses
 # included; `a_frame_with_a_kernel_pc_is_not_restored` fails.
 sigreturn-pc-unbounded-canary = []

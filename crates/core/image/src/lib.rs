@@ -75,7 +75,13 @@ pub fn image_aux(elf: &[u8], pagesz: u64) -> Option<ImageAux> {
             && p_offset <= phoff
             && table_end <= p_offset.saturating_add(p_filesz)
         {
-            from_load = p_vaddr + (phoff - p_offset);
+            // A `p_vaddr` that cannot hold the headers' offset names nothing
+            // mapped: 0, as for headers no segment covers.
+            from_load = if cfg!(feature = "image-aux-unchecked-canary") {
+                p_vaddr + (phoff - p_offset)
+            } else {
+                p_vaddr.checked_add(phoff - p_offset).unwrap_or(0)
+            };
         }
     }
     // Taken from the covering `PT_LOAD`, not from `PT_PHDR`: a `PT_PHDR` no

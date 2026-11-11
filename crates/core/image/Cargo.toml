@@ -7,3 +7,8 @@ publish = false
 description = "The image loader's pure facts: where a static ELF image's program headers land and the System V initial stack (argc, argv, envp, auxv) its _start reads, for native and Linux images alike."
 
 [dependencies]
+
+[features]
+# image_aux adds the headers' offset to `p_vaddr` unchecked (linux-abi-tests
+# `at_phdr_survives_a_p_vaddr_at_the_top_of_the_address_space` goes red).
+image-aux-unchecked-canary = []
