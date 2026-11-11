@@ -107,6 +107,9 @@ tcp-isn-draw-under-lock-canary = []
 # Canary (host suite `net-tests`): the companion link's exemption probe is
 # ignored, so a tighter level cuts it. Never in a real build.
 egress-exempt-canary = []
+# Canary (host suite `net-tests`): a segment dropped for a full accept queue or
+# a missing slot is neither counted nor recorded. Never in a real build.
+tcp-inbound-drop-silent-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []

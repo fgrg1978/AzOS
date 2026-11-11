@@ -379,6 +379,17 @@ fn ask(hook: Hook, pkt: &PacketView, conn: Option<&ConnState>) -> Verdict {
 
 /// Count a refusal and, within the rate limit, record it.
 fn refused(hook: Hook, v: Verdict, pkt: &PacketView) {
+    refused_flow(
+        hook, v, pkt.proto, pkt.v6,
+        record_word(pkt, &pkt.src), record_word(pkt, &pkt.dst),
+        pkt.src_port().unwrap_or(0), pkt.dst_port().unwrap_or(0),
+    );
+}
+
+/// [`refused`] for a refusal made below the packet view: a transport that
+/// dropped a segment for want of a resource. `src` and `dst` are the 32 bits
+/// of each address the record carries.
+pub fn refused_flow(hook: Hook, v: Verdict, proto: u8, v6: bool, src: u32, dst: u32, sport: u16, dport: u16) {
     REFUSED.fetch_add(1, Ordering::Relaxed);
     let now = azos_drv_sys::timebase::now();
     let owed = RECORD_BUCKET.lock().admit(now, RECORDS_PER_SEC, RECORD_BURST);
@@ -387,8 +398,6 @@ fn refused(hook: Hook, v: Verdict, pkt: &PacketView) {
         return;
     };
     RECORDED.fetch_add(1, Ordering::Relaxed);
-    let (sport, dport) = (pkt.src_port().unwrap_or(0) as u64, pkt.dst_port().unwrap_or(0) as u64);
-    let (src, dst) = (record_word(pkt, &pkt.src), record_word(pkt, &pkt.dst));
     // n[0]: src << 32 | dst. n[1]: hook, verdict, protocol, bit 32 for IPv6,
     // ports. n[2]: refusals held back by the rate limit since the previous
     // record.
@@ -398,7 +407,8 @@ fn refused(hook: Hook, v: Verdict, pkt: &PacketView) {
         src,
         [
             (src as u64) << 32 | dst as u64,
-            (hook as u64) << 56 | (v as u64) << 48 | (pkt.proto as u64) << 40 | (pkt.v6 as u64) << 32 | sport << 16 | dport,
+            (hook as u64) << 56 | (v as u64) << 48 | (proto as u64) << 40 | (v6 as u64) << 32
+                | (sport as u64) << 16 | dport as u64,
             owed,
         ],
     );

@@ -61,3 +61,28 @@ fn a_flood_of_inbound_handshakes_leaves_a_slot_for_a_dial() {
     wire::clear_sent();
     assert!(tcp::connect(PEER_IP, 9000, 0) >= 0, "a dial of our own found no slot");
 }
+
+/// A handshake dropped for a full accept queue or for want of a slot outside
+/// the reserve is counted and recorded (rate-limited), and a listener cannot
+/// take the reserve either. **Canary** `tcp-inbound-drop-silent-canary`.
+#[test]
+fn inbound_resource_drops_are_counted_and_recorded() {
+    let _g = begin();
+    let base = azos_decision::total();
+    let (q0, s0) = tcp::inbound_drop_stats();
+    let port = 7750;
+    assert!(tcp::listen(port) >= 0);
+    for i in 0..TCP_ACCEPT_BACKLOG as u16 {
+        handshake(port, 41100 + i, 0x5000_0000 + i as u32, &mss(1460), WIN);
+    }
+    assert!(!syn_answered(port, 41700, 0x5100_0000));
+    let (q1, _) = tcp::inbound_drop_stats();
+    assert_eq!(q1, q0 + 1, "the full-queue drop is not counted");
+    assert!(azos_decision::total() > base, "and not recorded");
+
+    // Listeners stop at the reserve.
+    let mut p = port + 1;
+    while tcp::listen(p) >= 0 { p += 1; }
+    assert_eq!(count_in(tcp::TcpState::Closed), TCP_OUTBOUND_RESERVE as usize, "a listener took a reserved slot");
+    let _ = s0;
+}

@@ -1860,6 +1860,34 @@ const TCP_SYNCOOKIES: bool = azos_limits::TCP_SYNCOOKIES;
 /// established and not yet accepted.
 const ACCEPT_BACKLOG: usize = azos_limits::TCP_ACCEPT_BACKLOG as usize;
 
+/// Inbound segments dropped because the listener's accept queue was full, and
+/// because no slot was left outside the outbound reserve.
+static QUEUE_FULL_DROPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static NO_SLOT_DROPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `(accept queue full, no inbound slot)` since boot.
+pub fn inbound_drop_stats() -> (u32, u32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (QUEUE_FULL_DROPS.load(Relaxed), NO_SLOT_DROPS.load(Relaxed))
+}
+
+/// Count an inbound segment dropped for want of a queue place (`queue`) or a
+/// slot, and record it, rate-limited, as a packet refusal.
+fn inbound_dropped(queue: bool, local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if cfg!(feature = "tcp-inbound-drop-silent-canary") { return; }
+    (if queue { &QUEUE_FULL_DROPS } else { &NO_SLOT_DROPS }).fetch_add(1, Relaxed);
+    let word = |a: &IpAddr| {
+        let o = a.octets();
+        let at = o.len() - 4;
+        u32::from_be_bytes([o[at], o[at + 1], o[at + 2], o[at + 3]])
+    };
+    crate::filter::refused_flow(
+        crate::filter::Hook::Ingress, crate::filter::Verdict::Drop, 6, remote.is_v6(),
+        word(remote), word(local), rport, lport,
+    );
+}
+
 /// Kconfig `TCP_OUTBOUND_RESERVE`: free slots no inbound handshake may take.
 const OUTBOUND_RESERVE: usize = azos_limits::TCP_OUTBOUND_RESERVE as usize;
 
@@ -1981,8 +2009,16 @@ fn cookie_accept(local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16, seq: u
     let mss = cookie_check(local, remote, lport, rport, seq.wrapping_sub(1), iss, now)?;
     let ts_off = generate_isn(local, remote, lport, rport).1;
     let mut t = TCP.lock();
-    if t.accept_queue_full(lport) { return None; }
-    let idx = t.alloc_inbound()?;
+    if t.accept_queue_full(lport) {
+        drop(t);
+        inbound_dropped(true, local, remote, lport, rport);
+        return None;
+    }
+    let Some(idx) = t.alloc_inbound() else {
+        drop(t);
+        inbound_dropped(false, local, remote, lport, rport);
+        return None;
+    };
     let c = &mut t.conns[idx];
     c.local_ip    = *local;
     c.local_port  = lport;
@@ -2330,7 +2366,8 @@ fn listen_h(port: u16, v6: bool) -> Option<TcpHandle> {
     {
         return None;
     }
-    let idx = t.alloc()?;
+    // A listener is not a dial of ours: it leaves the outbound reserve alone.
+    let idx = t.alloc_inbound()?;
     t.conns[idx].state      = TcpState::Listen;
     t.conns[idx].local_ip   = ip;
     t.conns[idx].local_port = port;
@@ -3641,7 +3678,11 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 let mut t = TCP.lock();
                 // A full accept queue leaves the child half-open: its SYN-ACK
                 // is retried until the application has taken one.
-                if t.accept_queue_full(dst_port) { return; }
+                if t.accept_queue_full(dst_port) {
+                    drop(t);
+                    inbound_dropped(true, &ip, src_ip, dst_port, src_port);
+                    return;
+                }
                 let c = &mut t.conns[idx];
                 if ack_num != c.seq.wrapping_add(1) {
                     drop(t);
@@ -4040,7 +4081,10 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             // in a few packets and starve legitimate clients.
             const MAX_HALF_OPEN_PER_LISTENER: usize = TCP_MAX_CONNS / 2;
             // A full accept queue takes no new handshake, cookie or not.
-            if TCP.lock().accept_queue_full(dst_port) { return; }
+            if TCP.lock().accept_queue_full(dst_port) {
+                inbound_dropped(true, &ip, src_ip, dst_port, src_port);
+                return;
+            }
             let half_open = {
                 let t = TCP.lock();
                 let mut n = 0usize;
@@ -4110,6 +4154,10 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             }
             // Accept: create new connection for this peer
             let new_idx_opt = { TCP.lock().alloc_inbound() };
+            if new_idx_opt.is_none() {
+                inbound_dropped(false, &ip, src_ip, dst_port, src_port);
+                return;
+            }
             if let Some(mut new_idx) = new_idx_opt {
                 let (our_seq, ts_off) = generate_isn(&ip, src_ip, dst_port, src_port);
                 let peer_opts = parse_syn_options(data, off);
@@ -4124,7 +4172,11 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                     if t.conns[new_idx].state != TcpState::Closed {
                         match t.alloc_inbound() {
                             Some(i) => new_idx = i,
-                            None    => return,
+                            None    => {
+                                drop(t);
+                                inbound_dropped(false, &ip, src_ip, dst_port, src_port);
+                                return;
+                            }
                         }
                     }
                     let c = &mut t.conns[new_idx];

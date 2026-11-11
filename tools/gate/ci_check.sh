@@ -12880,6 +12880,7 @@ host_job host_canary_row "tcp: key draw lock canary" net-tests tcp-isn-draw-unde
 # The connection table is not for peers to fill (tcp.rs `accept_queue_full`, `has_inbound_slot`).
 host_job host_canary_row "tcp: accept backlog canary" net-tests tcp-accept-backlog-canary a_listener_holds_its_backlog_and_no_more
 host_job host_canary_row "tcp: outbound reserve canary" net-tests tcp-outbound-reserve-canary a_flood_of_inbound_handshakes_leaves_a_slot_for_a_dial
+host_job host_canary_row "tcp: inbound drop record canary" net-tests tcp-inbound-drop-silent-canary inbound_resource_drops_are_counted_and_recorded
 host_job host_canary_row "tcp: cookie budget canary" net-tests tcp-cookie-unbudgeted-canary cookie_work_is_budgeted_per_window
 host_job host_canary_row "tcp: time-wait FIN canary" net-tests tcp-timewait-any-fin-canary a_fin_at_another_sequence_in_time_wait_draws_nothing_and_pins_nothing
 host_job host_canary_row "tcp: time-wait data+FIN canary" net-tests tcp-timewait-raw-seq-canary a_retransmitted_data_and_fin_in_time_wait_is_acknowledged_again
