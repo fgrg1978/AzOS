@@ -234,3 +234,59 @@ fn skipping_the_record_is_caught() {
     crate::cap::canary_quota_silent(false);
     assert!(records(since).is_empty(), "the refusal was still refused, and said nothing");
 }
+
+/// A copy shares the quota out, it does not duplicate it: a DUP of a count
+/// quota takes the source's whole count (the source is spent, the copy has
+/// it), a second copy is refused, and the budget the two hold together is the
+/// one the source had. A window quota is a rate and cannot be copied.
+/// **Canary** (`quota-copy-no-debit-canary`): the copy gets the count and the
+/// source keeps it: both spend it, the second copy is made.
+#[test]
+fn a_copy_takes_the_sources_quota_and_n_copies_do_not_multiply_it() {
+    let _g = wguard();
+    let (a, b, c) = (wtask(50), wtask(51), wtask(52));
+    let w = |q| Warrant { caveats: cav(&[(caveat::QUOTA, q)]), ..Warrant::ROOT };
+    let src = root_with(&a, CapPerms::RW_DELEGATE, 6, w(quota::count(3)));
+    let first = dup(&a, &b, src).expect("the first copy");
+    let left = |t: &Task, h| cap_store::with_table(t.tid, |tb| tb.warrant_of(h)).flatten().unwrap().caveats.as_slice()[0].arg;
+    assert_eq!(left(&b, first), 3, "the copy holds the count");
+    assert_eq!(left(&a, src), 0, "the source gave it");
+    assert_eq!(dup(&a, &c, src), Err(CapError::Revoked), "a second copy of a spent source");
+    let mut spent = 0;
+    for h in [(&a, src), (&b, first)] {
+        while cap_store::get(h.0.tid, Cap::<Port>::from_raw(h.1), CapPerms::READ).is_ok() {
+            spent += 1;
+        }
+    }
+    assert_eq!(spent, 3, "the two together spend what the source had");
+    // A window quota cannot be copied; a cap with no quota copies as before.
+    let win = root_with(&a, CapPerms::RW_DELEGATE, 7, w(quota::window(2, 4)));
+    assert_eq!(dup(&a, &c, win), Err(CapError::MissingPerms));
+    let none = root_with(&a, CapPerms::RW_DELEGATE, 8, Warrant::ROOT);
+    assert!(dup(&a, &c, none).is_ok() && dup(&a, &b, none).is_ok());
+}
+
+/// The same for the badged mint (`mint_badged_issued`): the copy takes the count.
+#[test]
+fn a_badged_mint_takes_the_sources_quota() {
+    use crate::cap::targets::Endpoint;
+    let _g = wguard();
+    if !crate::cap::SLOT_EXT {
+        return;
+    }
+    let t = Box::new(crate::cap::CapTable::empty());
+    let h = t
+        .grant_warranted(
+            ty::ENDPOINT,
+            CapPerms::WRITE.union(CapPerms::DUP),
+            9,
+            CapExt::NONE,
+            Warrant { caveats: cav(&[(caveat::QUOTA, quota::count(5))]), ..Warrant::ROOT },
+        )
+        .unwrap();
+    let m = t.mint_badged_issued(1, h, 7, CapPerms::WRITE, 0, &Caveats::NONE, 0).expect("the copy");
+    let arg = |h| t.warrant_of(h).unwrap().caveats.as_slice()[0].arg;
+    assert_eq!((arg(m), arg(h)), (5, 0));
+    assert_eq!(t.mint_badged_issued(1, h, 8, CapPerms::WRITE, 0, &Caveats::NONE, 0), Err(CapError::Revoked));
+    let _ = Cap::<Endpoint>::from_raw(m);
+}

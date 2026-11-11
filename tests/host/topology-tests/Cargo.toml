@@ -69,6 +69,7 @@ memobj-sweep-no-retain-canary = []
 delete-revokes-canary = []
 quota-stop-refused-canary = []
 quota-racy-canary = []
+quota-copy-no-debit-canary = []
 quota-idempotent-charged-canary = []
 move-lifts-depth-canary = []
 # `dev-key`: a test build embeds `tools/keys/test_pub.bin` (see

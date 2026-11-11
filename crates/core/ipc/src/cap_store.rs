@@ -1954,6 +1954,9 @@ fn xfer_plan(
     let ext = sender.ext_of(x.handle).ok_or(CapError::Stale)?;
     let spec = DeriveSpec { rights: x.rights, expiry_ns: x.expiry_ns, caveats: x.caveats };
     let (granted, w) = if x.dup {
+        // A copy shares the quota out (`CapTable::split_quota_for_copy`):
+        // refused here, before anything changes, when it cannot.
+        sender.quota_copy_check(x.handle)?;
         derive_warrant(wref(from_key, x.handle), perms, &sw, &spec)?
     } else {
         narrow_warrant(perms, &sw, &spec)?
@@ -2007,7 +2010,19 @@ fn move_caps_locked(
     for (x, o) in xs.iter().zip(out.iter_mut()) {
         let (kind, perms, resource, ext, granted, w) = xfer_plan(sender, from_key, x, need_transfer)?;
         let kids = !x.dup && sender.has_children(x.handle);
-        *o = receiver.grant_warranted(kind, granted, resource, ext, w).ok_or(CapError::NoSpace)?;
+        let (w, taken) = if x.dup {
+            let (c, t) = sender.split_quota_for_copy(x.handle, w.caveats)?;
+            (Warrant { caveats: c, ..w }, t)
+        } else {
+            (w, [0; crate::cap::CAVEATS_MAX])
+        };
+        let Some(h) = receiver.grant_warranted(kind, granted, resource, ext, w) else {
+            if x.dup {
+                sender.refund_quota_copy(x.handle, &taken);
+            }
+            return Err(CapError::NoSpace);
+        };
+        *o = h;
         if x.dup {
             // The copy is a link of the sender's chain: revoking the slot it
             // came from revokes the copy.

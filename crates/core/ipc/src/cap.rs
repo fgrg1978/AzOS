@@ -2871,6 +2871,105 @@ impl CapTable {
         Ok(())
     }
 
+    /// Can the `QUOTA` caveats of the live slot `handle` be handed to a copy
+    /// ([`split_quota_for_copy`](Self::split_quota_for_copy))? A window quota
+    /// is a rate, which a copy cannot share: `MissingPerms`. A count that is
+    /// spent: `Revoked`. Looks only; the take may still lose a race.
+    pub fn quota_copy_check(&self, handle: CapHandle) -> Result<(), CapError> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let i = handle.slot() as usize;
+        let Some(cell) = azos_limits::nospec::get(&self.slots, i) else { return Err(CapError::Stale) };
+        let w = cell.word();
+        if !CapSlotCell::w_occupied(w) || CapSlotCell::w_generation(w) != handle.generation() {
+            return Err(CapError::Stale);
+        }
+        if !CapSlotCell::w_expires(w) {
+            return Ok(());
+        }
+        let Some(blk) = self.caveat_block(i, w) else { return Ok(()) };
+        let m = blk.meta.load(Relaxed);
+        for j in 0..CaveatBlock::count(m) {
+            if CaveatBlock::kind(m, j) == caveat::QUOTA {
+                let a = blk.arg[j].load(Relaxed);
+                if quota::is_window(a) {
+                    return Err(CapError::MissingPerms);
+                }
+                if a == 0 {
+                    self.quota_event(j, a, QUOTA_SPENT);
+                    return Err(CapError::Revoked);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The caveats `copy` (a derive's, which starts with the source's list
+    /// by value) must carry for a copy of the live slot `handle`: each count
+    /// `QUOTA` the source holds is TAKEN from it, atomically (a swap to 0), and
+    /// is the copy's whole budget, so N copies never make N times the quota.
+    /// `MissingPerms` for a window quota, `Revoked` (nothing taken) for a count
+    /// that is already spent. The amounts taken come back for
+    /// [`refund_quota_copy`](Self::refund_quota_copy) when the copy is not
+    /// installed. Canary `quota-copy-no-debit-canary`: the copy gets the
+    /// source's count and the source keeps it.
+    pub fn split_quota_for_copy(
+        &self,
+        handle: CapHandle,
+        mut copy: Caveats,
+    ) -> Result<(Caveats, [u64; CAVEATS_MAX]), CapError> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut taken = [0u64; CAVEATS_MAX];
+        if cfg!(feature = "quota-copy-no-debit-canary") {
+            return Ok((copy, taken));
+        }
+        self.quota_copy_check(handle)?;
+        let i = handle.slot() as usize;
+        let Some(cell) = azos_limits::nospec::get(&self.slots, i) else { return Err(CapError::Stale) };
+        let w = cell.word();
+        let Some(blk) = self.caveat_block(i, w) else { return Ok((copy, taken)) };
+        let m = blk.meta.load(Relaxed);
+        for j in 0..CaveatBlock::count(m) {
+            if CaveatBlock::kind(m, j) != caveat::QUOTA {
+                continue;
+            }
+            let got = blk.arg[j].swap(0, Relaxed);
+            if got == 0 || quota::is_window(got) {
+                // Lost a race with a use or a window (nothing but the gate
+                // writes a quota): give back what this call took and refuse.
+                if got != 0 {
+                    blk.arg[j].store(got, Relaxed);
+                }
+                self.refund_quota_copy(handle, &taken);
+                return Err(if got == 0 { CapError::Revoked } else { CapError::MissingPerms });
+            }
+            taken[j] = got;
+            if let Some(c) = copy.list.get_mut(j) {
+                if c.kind == caveat::QUOTA {
+                    c.arg = got;
+                }
+            }
+        }
+        Ok((copy, taken))
+    }
+
+    /// Give back to the live slot `handle` what [`split_quota_for_copy`](Self::split_quota_for_copy)
+    /// took, for a copy that was not installed.
+    pub fn refund_quota_copy(&self, handle: CapHandle, taken: &[u64; CAVEATS_MAX]) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let i = handle.slot() as usize;
+        let Some(cell) = azos_limits::nospec::get(&self.slots, i) else { return };
+        let w = cell.word();
+        if !CapSlotCell::w_occupied(w) || CapSlotCell::w_generation(w) != handle.generation() {
+            return;
+        }
+        let Some(blk) = self.caveat_block(i, w) else { return };
+        for (j, &t) in taken.iter().enumerate() {
+            if t != 0 {
+                blk.arg[j].fetch_add(t, Relaxed);
+            }
+        }
+    }
+
     /// [`charge_use`](Self::charge_use) for a call to an endpoint a task
     /// serves, after [`get_call`](Self::get_call) reported a pending quota.
     #[inline]
@@ -3523,9 +3622,13 @@ impl CapTable {
         if declassify != 0 {
             w.caveats = w.caveats.with(Caveat::new(caveat::DECLASSIFY, declassify as u64))?;
         }
-        let h = self
-            .grant_warranted(kind, granted, resource, CapExt { badge, ..CapExt::NONE }, w)
-            .ok_or(CapError::NoSpace)?;
+        // A quota is shared out, not copied: the copy takes the source's count.
+        let (caveats, taken) = self.split_quota_for_copy(handle, w.caveats)?;
+        w.caveats = caveats;
+        let Some(h) = self.grant_warranted(kind, granted, resource, CapExt { badge, ..CapExt::NONE }, w) else {
+            self.refund_quota_copy(handle, &taken);
+            return Err(CapError::NoSpace);
+        };
         self.note_child(handle);
         Ok(h)
     }

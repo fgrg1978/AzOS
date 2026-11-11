@@ -229,16 +229,18 @@ fn derive_and_move_keep_the_caveats() {
     assert_eq!(
         warrant(&b, d).caveats.as_slice(),
         &[Caveat::new(caveat::QUOTA, 4), Caveat::new(caveat::EXPIRY, 5000)],
-        "what the source had left, then the request",
+        "what the source had left, taken from it, then the request",
     );
     NOW.store(5000, Ordering::SeqCst);
     assert_eq!(cap_store::get(b.tid, ch(d), CapPerms::READ), Err(CapError::Revoked), "the copy's deadline");
-    assert_eq!(cap_store::get(a.tid, ch(r), CapPerms::READ), Ok(5), "the source is untouched");
+    assert_eq!(cap_store::get(a.tid, ch(r), CapPerms::READ), Err(CapError::Revoked), "the copy took the source's count");
     // A move keeps the list and the count.
     NOW.store(0, Ordering::SeqCst);
-    let moved = cap_store::move_cap(a.tid, c.tid, r, None).unwrap();
-    assert_eq!(warrant(&c, moved).caveats.as_slice(), &[Caveat::new(caveat::QUOTA, 3)]);
-    assert!(cap_store::get(a.tid, ch(r), CapPerms::READ).is_err(), "a move leaves the sender without it");
+    let r2 = root_with(&a, CapPerms::RW_DELEGATE, 5, with_caveats(&[(caveat::QUOTA, 3)]));
+    assert_eq!(cap_store::get(a.tid, ch(r2), CapPerms::READ), Ok(5));
+    let moved = cap_store::move_cap(a.tid, c.tid, r2, None).unwrap();
+    assert_eq!(warrant(&c, moved).caveats.as_slice(), &[Caveat::new(caveat::QUOTA, 2)]);
+    assert!(cap_store::get(a.tid, ch(r2), CapPerms::READ).is_err(), "a move leaves the sender without it");
     // A receiver with every block taken: refused, the sender keeps its own.
     let full = wtask(47);
     let n = cap_store::with_table(full.tid, |t| t.free_caveat_blocks()).unwrap();

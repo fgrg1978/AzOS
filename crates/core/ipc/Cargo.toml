@@ -164,6 +164,7 @@ memobj-resolve-one-answer-canary = ["azos_mm/memobj-resolve-one-answer-canary"]
 delete-revokes-canary = []
 quota-stop-refused-canary = []
 quota-racy-canary = []
+quota-copy-no-debit-canary = []
 quota-idempotent-charged-canary = []
 # A move of a slot with copies lifts them a level (as a delete does) again.
 move-lifts-depth-canary = []
