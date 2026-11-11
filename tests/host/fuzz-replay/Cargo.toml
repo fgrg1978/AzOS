@@ -1,0 +1,9 @@
+[package]
+name = "azos_fuzz_replay"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Replays the checked-in cargo-fuzz inputs (tests/fuzz/<crate>-fuzz/corpus and regressions) through a target's entry function, so the host suites run them without the fuzzer. Excluded from workspace."
+
+[workspace]

@@ -63,7 +63,12 @@ companion-link:link_frames
 fs:fat32_image
 net:eth_frame
 net:dhcp_dns
+net:tcp_segment
 sh:sh_line
+syscall:sys_invoke
+usb:usb_desc
+seclog:seclog_export
+pkg:azpkg
 "
 
 die() { echo "fuzz.sh: $*" >&2; exit 2; }
@@ -87,9 +92,9 @@ fuzz_config() {
     [ -n "${KCONFIG_CONFIG:-}" ] && return 0
     local cfg="$AZOS_OUT/build/fuzz.config" new="$AZOS_OUT/build/fuzz.config.new"
     mkdir -p "$AZOS_OUT/build"
-    cp "${REPO_ROOT}/config/defconfigs/${FUZZ_DEFCONFIG}.config" "$new" \
-        && (cd "${REPO_ROOT}" && python3 tools/build/gen_userspace_kconfig.py --config "$new" >/dev/null \
-            && KCONFIG_CONFIG="$new" python3 -m olddefconfig >/dev/null) \
+    { cat "${REPO_ROOT}/config/defconfigs/${FUZZ_DEFCONFIG}.config"; echo "CONFIG_BOARD_IO=y"; \
+        python3 "${REPO_ROOT}/tools/build/gen_userspace_kconfig.py" --all-on; } >"$new" \
+        && (cd "${REPO_ROOT}" && KCONFIG_CONFIG="$new" python3 -m olddefconfig >/dev/null 2>&1) \
         || { echo "      could not expand ${FUZZ_DEFCONFIG}"; return 1; }
     # Only a changed file: its mtime rebuilds azos_limits and all above it.
     if cmp -s "$new" "$cfg"; then rm -f "$new"; else mv "$new" "$cfg"; fi
@@ -101,6 +106,12 @@ build() { # -> BIN; prints cargo errors on failure
     local log="${FUZZ_WORK}/logs/${TGT}.build.log"
     mkdir -p "${FUZZ_WORK}/logs"
     fuzz_config || return 1
+    # The syscall host crate pulls in the sched sources, which embed the table of
+    # image hashes (the gate has made it by the time its fuzz rows run).
+    if [ "${CRATE_DIR##*/}" = syscall-fuzz ] && [ ! -f "$AZOS_OUT/build/image_hashes.rs" ]; then
+        (cd "${REPO_ROOT}" && make "$AZOS_OUT/build/image_hashes.rs") >"$log.hashes" 2>&1 \
+            || { echo "      could not make image_hashes.rs (log: $log.hashes)"; return 1; }
+    fi
     if ! (cd "${REPO_ROOT}" && "$CARGO" fuzz build --build-std --fuzz-dir "${CRATE_DIR}" \
             --target-dir "${TARGET_DIR}" "${TGT}") >"$log" 2>&1; then
         echo "      build failed (log: $log):"
