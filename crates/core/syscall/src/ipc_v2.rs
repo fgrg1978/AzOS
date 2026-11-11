@@ -464,8 +464,9 @@ fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, label
         return einval();
     }
     let header = if d.n_words > 0 { d.words[0] } else { 0 };
-    let Some(who) = u32::try_from(ep_raw).ok().and_then(|h| crate::khost::admit(key, caller_tid, h, header)) else {
-        return E_PERM;
+    let who = match u32::try_from(ep_raw).map_err(|_| azos_ipc::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, header)) {
+        Ok(who) => who,
+        Err(e) => return crate::khost::refusal_code(e, E_PERM),
     };
     // The interface works for this caller on this request: the effect it
     // causes is held to the request's label (innovation B4).

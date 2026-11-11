@@ -289,6 +289,30 @@ Source: `crates/core/ipc/src/cap.rs` (`revocation_in_flight`,
 `sweep_confirmed`), `crates/core/ipc/src/cap_store.rs` (`warrant_step`,
 `sweep`).
 
+### The generation of a device
+
+A capability to a device the kernel hosts (a wheel, a GPIO pin, a PWM channel)
+is an endpoint capability whose badge names the device. The endpoint's own
+generation says the interface is still the one that was granted, not that the
+device behind the badge is. `azos_common::devgen` keeps a generation per
+device, a `(host key, unit)` pair (the wheel; the controller of a GPIO badge),
+0 until it is first bumped. The kernel stamps the current generation into bits
+32..48 of the extension word of every device capability it grants
+(`CapExt::gen`, `kernel_endpoint_cap_ops`); a copy or a derive keeps it.
+`khost::admit` refuses a call whose stamp is not the device's current
+generation: `Stale`, answered `-ECAPSTALE`, with the typed `cap-denial` record.
+
+The producer that bumps is `motor_init`: a wheel wired again (its second
+initialisation; the first bumps nothing, so capabilities granted before the
+boot's init stay valid) makes every capability of the old wheel stale, and a
+full table refuses the re-initialisation. The generation is 16 bits and skips 0
+on wrap; a capability from 65,535 re-initialisations of the same wheel ago
+matches again. Not bumped, so not covered: a GPIO controller withdrawn and
+registered again (a topology-granted capability cannot be granted again, so
+the policy for a hot-plugged expander is the owner's to choose), a PWM channel,
+the `ty::MMIO` and `ty::IRQ` capabilities (their resource is a bus slot or a
+line, not a badge).
+
 ### Weak warrants
 
 A weak warrant, and every warrant derived from it, resolves with its rights
@@ -312,6 +336,37 @@ Source: `crates/core/abi/src/cap.rs` (`slot_word::WEAK`,
 (`Warrant::WEAK`, `CapTable::mark_weak`, `CapTable::shadow_refusal`),
 `crates/core/topology/src/types.rs` (`shadow`), `config/kernel/Kconfig.ipc`
 (`CAP_WEAK`).
+
+## Per-root revocation epoch (design, not built)
+
+Considered and left as a design: a monotonic epoch per authority root, bumped
+by a cascade revoke, so that a resolve refuses a warrant stamped with an older
+epoch in one compare instead of walking its parent chain.
+
+What fits the freeze (no new kind, no new syscall number): the warrant's meta
+word has 48 free bits since the quota left it (bits 0..48), enough for a
+stamp of the root's domain table index (16) and the epoch it had when the
+warrant was derived (32), and a counter per domain key would live beside
+`OWNER` in `cap_store`.
+
+Why it is not built here:
+
+- The chain walk it would replace is already bounded by `WARRANT_DEPTH_MAX`
+  (8, 4 on embedded) and runs only while a revocation is in flight, so the gain
+  is a constant factor on a cold path. Making the stamp apply outside that
+  window needs the gate flag on every derived capability, which takes every
+  one of them off the lock-free resolve and the endpoint resolve cache: a cost
+  on the hot path of every call, paid to refuse what the sweep frees anyway.
+- A delete is not a revoke: the exit of a Domain re-parents its children, so
+  the epoch must not move on a wipe, only on an explicit revoke of the root
+  slot, and a subtree revoke (not a root's) still needs the walk.
+- An epoch bump is a cascade with no per-descendant record. It must write one
+  `cap-revoke` record naming the root and the epoch, or the silence the
+  forward-row-table fix removed comes back.
+
+A caller that wants this builds on the stamp above, restricts the epoch check
+to `revocation_in_flight`, and measures the walk it removes before it pays for
+the stamp.
 
 ## Caveats
 

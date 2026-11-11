@@ -427,8 +427,9 @@ fn call<R: IpcRegs>(regs: &mut R) -> Option<i64> {
     // An interface the kernel hosts has no server task to hand off to: it is
     // answered from the registers on this stack (`khost`).
     if let Some(key) = azos_ipc::endpoint::host_key(dest.owner) {
-        let Some(who) = u32::try_from(regs.arg(0)).ok().and_then(|h| crate::khost::admit(key, caller_tid, h, words[0])) else {
-            return Some(crate::dispatch::E_PERM);
+        let who = match u32::try_from(regs.arg(0)).map_err(|_| azos_ipc::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, words[0])) {
+            Ok(who) => who,
+            Err(e) => return Some(crate::khost::refusal_code(e, crate::dispatch::E_PERM)),
         };
         let r = crate::khost::serve_regs(key, &who, words);
         regs.set_out(0, r[1]);

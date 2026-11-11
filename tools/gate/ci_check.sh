@@ -14364,6 +14364,9 @@ host_job host_canary_row "cap: quota hosted query charged canary" syscall-tests 
     a_hosted_call_takes_one_use_and_a_query_takes_none
 host_job host_canary_row "cap: quota wheel stop refused canary" syscall-tests quota-stop-refused-canary \
     a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop
+# A wheel initialised again stales the capabilities of the old one (devgen).
+host_job host_canary_row "cap: device generation unchecked canary" syscall-tests device-gen-unchecked-canary \
+    a_wheel_initialised_again_makes_its_old_capabilities_stale
 host_job host_canary_row "memobj: delete revokes canary" ipc-tests delete-revokes-canary \
     a_sharers_exit_leaves_the_share_and_its_mapping
 host_job host_canary_row "memobj: delete revokes canary (syscall)" syscall-tests delete-revokes-canary \

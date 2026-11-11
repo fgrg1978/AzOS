@@ -273,7 +273,7 @@ pub fn caller(tid: u32, ep_raw: u32) -> Option<Caller> {
 /// file protocol's `NODE_*`, all above 63) cannot be attenuated by one, and a
 /// masked capability to it is refused whole. A mask by the op's class is the
 /// follow-up when such an interface is hosted.
-pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Option<Caller> {
+pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azos_ipc::cap::CapError> {
     let h = CapHandle(ep_raw);
     let op = azos_idl::header_op(header);
     // One read of the table for the mask, the charge and the caller.
@@ -283,6 +283,13 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Option<Caller> {
             return Some(Err(azos_ipc::cap::CapError::MissingPerms));
         }
         let (_, rights, _) = t.peek_raw(h)?;
+        // The device behind the badge is the one the capability was granted
+        // for: a wheel initialised again, a controller withdrawn and
+        // registered anew, is a new device (`azos_common::devgen`).
+        let ext = t.ext_of(h)?;
+        if ext.gen != azos_common::devgen::current(key, ext.badge) && !cfg!(feature = "device-gen-unchecked-canary") {
+            return Some(Err(azos_ipc::cap::CapError::Stale));
+        }
         // The quota is spent here, where the op is known: an op the IDL
         // declares idempotent takes nothing, and an interface whose effects
         // are charged one by one (`motor_host::through_gate`) takes nothing
@@ -291,17 +298,31 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Option<Caller> {
         if let Err(e) = t.charge_hosted(h, idempotent, EFFECT_KEYS.contains(&key)) {
             return Some(Err(e));
         }
-        let badge = t.ext_of(h).map_or(0, |e| e.badge);
-        Some(Ok(Caller { tid, badge, rights, ep: ep_raw }))
-    })??;
-    match who {
-        Ok(c) => Some(c),
-        Err(e) => {
-            crate::handlers::note_typed_denial_for(tid, azos_abi::cap::ty::ENDPOINT, e);
-            None
-        }
+        Some(Ok(Caller { tid, badge: ext.badge, rights, ep: ep_raw }))
+    });
+    let who = who.flatten().unwrap_or(Err(azos_ipc::cap::CapError::Stale));
+    if let Err(e) = who {
+        crate::handlers::note_typed_denial_for(tid, azos_abi::cap::ty::ENDPOINT, e);
+    }
+    who
+}
+
+/// What a call answers when [`admit`] refused it: `-ECAPSTALE` for a
+/// capability that is stale, revoked, spent (a quota) or names a device that
+/// was initialised again, `otherwise` for every other refusal (the answer
+/// each call site gave before).
+pub fn refusal_code(e: azos_ipc::cap::CapError, otherwise: i64) -> i64 {
+    match e {
+        azos_ipc::cap::CapError::Stale | azos_ipc::cap::CapError::Revoked => azos_abi::error::Errno::ECAPSTALE.to_syscall_ret(),
+        _ => otherwise,
     }
 }
+
+const _: () = {
+    assert!(azos_common::devgen::KEY_GPIO == azos_devif::key::GPIO);
+    assert!(azos_common::devgen::KEY_PWM == azos_devif::key::PWM);
+    assert!(azos_common::devgen::KEY_MOTOR == azos_devif::key::MOTOR);
+};
 
 /// The hosted interfaces whose effects pass the effect gate, and so charge a
 /// capability's `QUOTA` one effect at a time (`motor_host::through_gate`), a

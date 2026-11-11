@@ -3,6 +3,7 @@
 #![no_std]
 
 pub mod crc32c;
+pub mod devgen;
 pub mod envelope;
 pub mod error;
 pub mod hook;

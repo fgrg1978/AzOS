@@ -1613,13 +1613,13 @@ fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
 /// A grant of the hosted interface `key` for `badge` whose warrant carries
 /// `caveats`: the handle (raw) in `s`'s table.
 fn caveated(s: &Scene, key: u16, badge: u32, rights: CapPerms, caveats: &[(u8, u64)]) -> u32 {
-    use azos_ipc::cap::{ty, CapExt, Caveat, Caveats, Warrant};
+    use azos_ipc::cap::{ty, Caveat, Caveats, Warrant};
     let cap = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, rights, key, badge).expect("grant");
     let caveats = caveats.iter().fold(Caveats::NONE, |c, &(k, a)| c.with(Caveat::new(k, a)).unwrap());
     azos_ipc::cap_store::with_table(s.tid, |t| {
         let (_, perms, res) = t.peek_raw(cap.raw()).expect("live");
         let ext = t.ext_of(cap.raw()).expect("live");
-        t.grant_warranted(ty::ENDPOINT, perms, res, CapExt { badge: ext.badge, ..CapExt::NONE }, Warrant { caveats, ..Warrant::ROOT })
+        t.grant_warranted(ty::ENDPOINT, perms, res, ext, Warrant { caveats, ..Warrant::ROOT })
             .expect("a slot")
     })
     .expect("a table")
@@ -1666,7 +1666,7 @@ fn a_hosted_call_takes_one_use_and_a_query_takes_none() {
     let since = newest_seq();
     let call = |op: u16| {
         azos_ipc::endpoint::endpoint_resolve(s.tid, ep).expect("a hosted endpoint resolves whatever the quota");
-        crate::khost::admit(key::CONFIG, s.tid, ep, config_hdr(op))
+        crate::khost::admit(key::CONFIG, s.tid, ep, config_hdr(op)).ok()
     };
     for _ in 0..4 {
         assert!(call(C::OP_GET).is_some(), "a query is free");
@@ -1698,7 +1698,7 @@ fn a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop() {
     let ep = caveated(&s, key::MOTOR, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::window(2, 40))]);
     let since = newest_seq();
     let mut w = MotorServer(
-        crate::khost::admit(key::MOTOR, s.tid, ep, azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_SPEED)).expect("a call to the wheel is not charged"),
+        crate::khost::admit(key::MOTOR, s.tid, ep, azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_SPEED)).ok().expect("a call to the wheel is not charged"),
     );
     assert_eq!(w.0.ep, ep);
     assert_eq!(w.drive(DIR_FORWARD, 20), Out::ok(()));
@@ -1712,4 +1712,38 @@ fn a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop() {
     let r = quota_records(since);
     assert!(r.iter().any(|x| x.verdict == azos_decision::Verdict::Refuse as u8), "{r:?}");
     assert!(r.iter().any(|x| x.verdict == azos_decision::Verdict::Admit as u8 && x.n[0] >> 16 & 0xff == azos_ipc::cap::QUOTA_OVERRUN), "{r:?}");
+}
+
+// ── The generation of the device a capability names ─────────────────────────
+
+fn motor_hdr() -> u64 {
+    azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_SPEED)
+}
+
+/// **A wheel initialised again is a new device.** A capability granted for a
+/// wheel, and a copy of it, stop being admitted when the wheel's pins are
+/// wired again (`motor_init`): `Stale`, with a typed denial record. The other
+/// wheel's capability is untouched, and a capability granted after the
+/// re-initialisation is admitted.
+///
+/// **Canary** (`device-gen-unchecked-canary`): `admit` does not compare the
+/// generation, and the old capability is still admitted.
+#[test]
+fn a_wheel_initialised_again_makes_its_old_capabilities_stale() {
+    use azos_ipc::cap::CapError;
+    let _g = serial();
+    let s = scene();
+    let grant = |wheel: u32| azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, wheel).expect("grant").raw().0;
+    let (old0, old1) = (grant(0), grant(1));
+    assert!(crate::khost::admit(key::MOTOR, s.tid, old0, motor_hdr()).is_ok());
+    let (ch, a, b) = WHEELS[0];
+    assert_eq!(azos_robot::motor_init(0, ch, a, b), 0, "a second initialisation of the wheel");
+    assert_eq!(
+        crate::khost::admit(key::MOTOR, s.tid, old0, motor_hdr()).err(),
+        Some(CapError::Stale),
+        "the capability of the wheel as it was"
+    );
+    assert!(denials().iter().any(|d| d.1 == CapError::Stale.code()), "no denial was recorded: {:?}", denials());
+    assert!(crate::khost::admit(key::MOTOR, s.tid, old1, motor_hdr()).is_ok(), "the other wheel was not initialised again");
+    assert!(crate::khost::admit(key::MOTOR, s.tid, grant(0), motor_hdr()).is_ok(), "a capability granted after it");
 }

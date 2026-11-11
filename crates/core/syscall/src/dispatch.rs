@@ -202,8 +202,9 @@ fn fast_ipc_call_arm(a0: u64, words: [u64; 4], out: &mut SyscallOut) -> i64 {
 fn fast_ipc_call_kernel_hosted(
     key: u16, caller_tid: u32, ep_raw: u64, words: [u64; 4], out: &mut SyscallOut,
 ) -> i64 {
-    let Some(who) = u32::try_from(ep_raw).ok().and_then(|h| crate::khost::admit(key, caller_tid, h, words[0])) else {
-        return E_PERM;
+    let who = match u32::try_from(ep_raw).map_err(|_| azos_ipc::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, words[0])) {
+        Ok(who) => who,
+        Err(e) => return crate::khost::refusal_code(e, E_PERM),
     };
     let r = crate::khost::serve_regs(key, &who, words);
     out.set_no_cap([r[1], r[2], r[3], 0, 0]);

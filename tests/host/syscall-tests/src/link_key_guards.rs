@@ -285,7 +285,7 @@ impl Drop for Holder {
 impl Transport for &Holder {
     fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
         azos_ipc::endpoint::endpoint_resolve(self.tid, self.ep).map_err(|_| IdlError::Transport(-1))?;
-        let who = crate::khost::admit(azos_devif::key::LINK_KEY, self.tid, self.ep, msg.words[0]).ok_or(IdlError::Transport(-1))?;
+        let who = crate::khost::admit(azos_devif::key::LINK_KEY, self.tid, self.ep, msg.words[0]).map_err(|_| IdlError::Transport(-1))?;
         let req = *msg;
         crate::khost::serve(key::LINK_KEY, &who, &req, msg);
         Ok(())
@@ -387,14 +387,14 @@ fn admit_refuses_every_op_outside_the_mask() {
     let masked = Holder::new(CapPerms::READ, NODE_KEY_OPS | 1 << 6);
     let hdr = |op: u16| azos_idl::header(azos_devif::LINK_KEY_ID, 1, op);
     for op in [0u16, 1, 3, 5, 7, 64, 70, u16::MAX] {
-        assert!(crate::khost::admit(azos_devif::key::LINK_KEY, masked.tid, masked.ep, hdr(op)).is_none(), "op {op}");
+        assert!(crate::khost::admit(azos_devif::key::LINK_KEY, masked.tid, masked.ep, hdr(op)).is_err(), "op {op}");
     }
     for op in [2u16, 6] {
-        assert!(crate::khost::admit(azos_devif::key::LINK_KEY, masked.tid, masked.ep, hdr(op)).is_some(), "op {op}");
+        assert!(crate::khost::admit(azos_devif::key::LINK_KEY, masked.tid, masked.ep, hdr(op)).is_ok(), "op {op}");
     }
     drop(masked);
     let open = Holder::new(CapPerms::READ, 0);
     for op in [0u16, 1, 3, 70] {
-        assert!(crate::khost::admit(azos_devif::key::LINK_KEY, open.tid, open.ep, hdr(op)).is_some(), "op {op}");
+        assert!(crate::khost::admit(azos_devif::key::LINK_KEY, open.tid, open.ep, hdr(op)).is_ok(), "op {op}");
     }
 }

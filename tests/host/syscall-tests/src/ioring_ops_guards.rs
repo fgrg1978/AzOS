@@ -320,9 +320,10 @@ fn a_submit_against_a_full_cq_answers_ebusy() {
 fn a_profile_without_the_motor_interface_refuses_the_motor_entries_and_moves_nothing() {
     let _g = serial();
     let (s, pt) = ring3();
+    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    wheels();
     let l = grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
     let r = grant_ep(s.tid, azos_devif::key::MOTOR, 1, CapPerms::RW, 0);
-    wheels();
     let (cap, _va, ring) = create(pt);
     azos_sched::scheduler::set_current_syscall_filter(profile(&[nr::SYS_RING_ENTER, nr::SYS_IPC_CALL], false));
     unsafe {
@@ -474,8 +475,9 @@ impl Drop for RingGate {
 fn a_motor_entry_on_an_image_without_wheels_answers_unsupported() {
     let _g = serial();
     let (s, pt) = ring3();
-    let l = grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
+    // Before any grant: a wheel initialised again stales the capabilities granted for it.
     wheels();
+    let l = grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
     let (cap, _va, ring) = create(pt);
     let _gate = RingGate;
     ring_gate_seen();
@@ -506,11 +508,12 @@ fn a_motor_entry_on_an_image_without_wheels_answers_unsupported() {
 fn a_motor_entry_goes_through_the_effect_gate_and_names_its_owner_as_commander() {
     let _g = serial();
     let (s, pt) = ring3();
+    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    wheels();
     let eps = [
         grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0),
         grant_ep(s.tid, azos_devif::key::MOTOR, 1, CapPerms::RW, 0),
     ];
-    wheels();
     let (cap, _va, ring) = create(pt);
     let _gate = RingGate;
     ring_gate_seen();
@@ -1231,11 +1234,12 @@ fn a_poller_motor_entry_under_a_latched_estop_holds_both_wheels_at_duty_zero() {
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
     azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
+    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    wheels();
     let eps = [
         grant_ep(owner, azos_devif::key::MOTOR, 0, CapPerms::RW, 0),
         grant_ep(owner, azos_devif::key::MOTOR, 1, CapPerms::RW, 0),
     ];
-    wheels();
     let _gate = RingGate;
     ring_gate_seen();
     crate::motor_host::set_effect_gate(ring_gate);
@@ -1881,7 +1885,7 @@ fn motor_speed_hdr() -> u64 {
 /// The descriptor-form call on the same state: `khost::serve` for `tid`
 /// through `ep`, the oracle of an `OP_CALL`.
 fn served_reply(tid: u32, ep: u32, key: u16, words: &[u64]) -> [u64; azos_ipc::io_ring::CALL_WORDS] {
-    let who = crate::khost::admit(key, tid, ep, words[0]).expect("the capability resolves");
+    let who = crate::khost::admit(key, tid, ep, words[0]).ok().expect("the capability resolves");
     let mut req = azos_abi::ipc_msg::MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: words.len() as u8, ..Default::default() };
     req.words[..words.len()].copy_from_slice(words);
     let mut rep = azos_abi::ipc_msg::MsgDesc::default();
@@ -2007,9 +2011,10 @@ fn the_idl_sensor_read_answers_what_the_call_answers() {
 fn two_idl_motor_entries_command_what_the_call_commands() {
     let _g = serial();
     let (s, pt) = ring3();
+    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    wheels();
     let l = grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
     let r = grant_ep(s.tid, azos_devif::key::MOTOR, 1, CapPerms::RW, 0);
-    wheels();
     let (cap, _va, ring) = create(pt);
 
     unsafe {
@@ -2072,11 +2077,12 @@ fn an_idl_entry_on_a_task_hosted_endpoint_is_refused() {
 fn an_actuator_argument_out_of_range_is_refused_not_clamped() {
     let _g = serial();
     let (s, pt) = ring3();
+    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    wheels();
     let l = grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
     let _r = grant_ep(s.tid, azos_devif::key::MOTOR, 1, CapPerms::RW, 0);
     let pwm = grant_ep(s.tid, azos_devif::key::PWM, FREE_CH, CapPerms::RW, 0);
     let pin = grant_ep(s.tid, azos_devif::key::GPIO, azos_devif::gpio::badge(0, 9), CapPerms::RW, 0);
-    wheels();
     let (cap, _va, ring) = create(pt);
     let call = |ep: u32, words: &[u64]| unsafe {
         queue_call(ring, ep, 0, words, 1);

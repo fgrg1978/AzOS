@@ -105,6 +105,14 @@ pub fn motor_init(id: u32, pwm_ch: u32, dir_a: u32, dir_b: u32) -> i32 {
 
     let mut motors = MOTORS.lock();
     let m = &mut motors[id as usize];
+    // A wheel initialised again is a new device to every capability granted
+    // for the old one (`azos_common::devgen`). The first initialisation bumps
+    // nothing: the capabilities granted before it name the wheel as it was
+    // never wired. A full table refuses the re-initialisation: the old
+    // capabilities must not stay valid for a rewired wheel.
+    if m.initialized && azos_common::devgen::bump(azos_common::devgen::KEY_MOTOR, id).is_none() {
+        return -1;
+    }
     m.id          = id;
     m.pwm_ch      = pwm_ch;
     m.dir_pin_a   = dir_a;

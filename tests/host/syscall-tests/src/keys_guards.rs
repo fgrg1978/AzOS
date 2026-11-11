@@ -215,7 +215,7 @@ impl Transport for &Holder {
             return Err(IdlError::Transport(-1));
         }
         azos_ipc::endpoint::endpoint_resolve(self.tid, self.ep).map_err(|_| IdlError::Transport(-1))?;
-        let who = crate::khost::admit(azos_devif::key::KEYS, self.tid, self.ep, msg.words[0]).ok_or(IdlError::Transport(-1))?;
+        let who = crate::khost::admit(azos_devif::key::KEYS, self.tid, self.ep, msg.words[0]).map_err(|_| IdlError::Transport(-1))?;
         let req = *msg;
         crate::khost::serve(key::KEYS, &who, &req, msg);
         Ok(())

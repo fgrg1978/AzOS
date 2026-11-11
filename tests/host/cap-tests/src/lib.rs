@@ -107,6 +107,11 @@ mod cap_store_tests {
         include!("macaroon.rs");
     }
 
+    // The device generation (`devgen.rs`).
+    mod devgen {
+        include!("devgen.rs");
+    }
+
     // The QUOTA caveat charged at the gate (`quota.rs`).
     mod quota {
         include!("quota.rs");

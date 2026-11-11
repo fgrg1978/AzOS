@@ -1043,6 +1043,15 @@ pub fn kernel_endpoint_cap_ops(
     if granted.is_none() && created {
         let _ = destroy_ref(r);
     }
+    // The device behind the badge, as it is now: a re-initialisation of it
+    // (`azos_common::devgen::bump`) makes this capability, and every copy of
+    // it, stale.
+    if let Some(cap) = granted {
+        let gen = azos_common::devgen::current(key, badge);
+        if gen != 0 {
+            crate::cap_store::with_table(tid, |t| t.stamp_device_gen(cap.raw(), gen));
+        }
+    }
     granted
 }
 

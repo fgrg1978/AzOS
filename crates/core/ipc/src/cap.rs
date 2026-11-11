@@ -497,7 +497,9 @@ impl CapSlotCell {
 //
 //   ext bits  0..32  badge: the per-client identity a server sees on a call
 //                     through this capability (0: unbadged)
-//   ext bits 32..48  unused (0)
+//   ext bits 32..48  device generation (`azos_common::devgen`): the generation of
+//                    the device the badge names when the kernel granted it; 0 for
+//                    a capability to no device that has one
 //   ext bits 48..56  rights width: eight more permission bits, reserved (0)
 //   ext bits 56..64  unused (0)
 //
@@ -530,24 +532,28 @@ const EXT_SLOTS: usize = if SLOT_EXT { MAX_CAPS_PER_TASK } else { 0 };
 pub struct CapExt {
     /// Per-client identity a server sees on a call through the capability.
     pub badge: u32,
+    /// The generation of the device the badge names (`azos_common::devgen`)
+    /// when the capability was granted: a call through it is refused once the
+    /// device's generation has moved on. 0: none.
+    pub gen: u16,
     /// Reserved: eight more permission bits.
     pub rights_hi: u8,
 }
 
 impl CapExt {
     /// No badge, nothing reserved in use.
-    pub const NONE: Self = CapExt { badge: 0, rights_hi: 0 };
+    pub const NONE: Self = CapExt { badge: 0, gen: 0, rights_hi: 0 };
 
     /// The word as stored.
     #[inline(always)]
     pub const fn encode(self) -> u64 {
-        (self.badge as u64) | ((self.rights_hi as u64) << 48)
+        (self.badge as u64) | ((self.gen as u64) << 32) | ((self.rights_hi as u64) << 48)
     }
 
     /// The word decoded.
     #[inline(always)]
     pub const fn decode(w: u64) -> Self {
-        CapExt { badge: w as u32, rights_hi: (w >> 48) as u8 }
+        CapExt { badge: w as u32, gen: (w >> 32) as u16, rights_hi: (w >> 48) as u8 }
     }
 }
 
@@ -3334,6 +3340,26 @@ impl CapTable {
             return None;
         }
         Some(CapExt::decode(x))
+    }
+
+    /// Stamp the device generation `gen` into the extension word of the live
+    /// slot `handle` names, as the kernel does for a device capability it has
+    /// just granted (`azos_common::devgen`). The caller holds the table's lock
+    /// and has not yet given the handle to its holder. `false` for a handle
+    /// that is not live, and for a build without CAP_SLOT_EXT, which has no
+    /// word to stamp (a capability to a device then carries no generation).
+    pub fn stamp_device_gen(&self, handle: CapHandle, gen: u16) -> bool {
+        use core::sync::atomic::Ordering;
+        let i = handle.slot() as usize;
+        let Some(cell) = azos_limits::nospec::get(&self.slots, i) else { return false };
+        let w = cell.word();
+        if !CapSlotCell::w_occupied(w) || CapSlotCell::w_generation(w) != handle.generation() {
+            return false;
+        }
+        let Some(e) = self.ext.get(i) else { return false };
+        let ext = CapExt { gen, ..CapExt::decode(e.load(Ordering::Relaxed)) };
+        e.store(ext.encode(), Ordering::Release);
+        true
     }
 
     /// Spend the declassification warrant of the capability `handle` names.
