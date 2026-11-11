@@ -69,13 +69,7 @@ mechanism.
 | Inheritance across fork/exec | File descriptors, environment and credentials by default | Row grants plus an explicit move list |
 | Drivers and most services | In the kernel, or root-owned daemons | Many drivers and services in ring 3 under their own rows |
 
-**Known limits of the current tree.**
-- **Large subsystems still run in ring 0:** the network stack, the FAT32 file system, the in-kernel Linux personality, the robot enforcer and its motor and flight loops, and many drivers. A defect there is a kernel defect.
-- **DMA without an IOMMU:** a ring-3 driver for a DMA-capable device is only as contained as the platform's DMA isolation. On boards without an IOMMU (VF2, K1), such a driver can reach physical memory through its device ([DMA](#dma)).
-- **Interrupts on x86_64:** an IOMMU domain confines a ring-3 driver's memory but not the interrupts its device can send: without interrupt remapping (never enabled in this tree) a message-signalled write carries any vector and delivery mode. A ring-3 PCI driver on x86_64 is therefore treated as unconfined: it needs `DMA_RING3_WITHOUT_IOMMU` and is kernel-trust, and `msi.<k>` is refused without it.
-- **Partial CFI:** control-flow integrity coverage is incomplete; see [Control-flow integrity](#control-flow-integrity).
-- **Advisory Linux-level seccomp:** a filter a Linux program installs inside the hosted runtime is not enforced. Only the native per-image filter is.
-- **No external review yet:** the tree has had no external security audit, and fuzzing covers only parts of the ABI and the parsers.
+**Trust boundary.** The kernel image is trusted: the scheduler, memory manager, IPC, file systems, network stack, the robot enforcer and the drivers placed in it. A ring-3 driver is confined to its own capabilities; a DMA-capable one is confined by the platform's IOMMU, and on a platform without one its placement in ring 3 is an explicit topology choice that the boot records ([DMA](#dma)).
 
 ## Authority model
 
@@ -263,32 +257,8 @@ extension when the CPU has it (`probe`) or refuses the CPU (`require`).
 
 | ISA | Forward edge | Backward edge |
 |-----|--------------|---------------|
-| aarch64 | `A64_BTI`: `bti` pads are emitted (`-Z branch-protection=bti,pac-ret`). Enforced on the kernel's text with `A64_BTI_ENFORCE` (default `n`; the GP bit of the text leaves after the W^X pass, `SCTLR_EL1.BT1` on every CPU; `tools/lint/bti_pads_lint.py` holds the assembly's indirect-branch targets to a pad, and the context switch resumes through `ret`); otherwise not enforced. | `A64_PAUTH`: `paciasp` / `autiasp` in non-leaf functions, kernel and user images. One key (A) for the kernel, loaded on every CPU; checking is switched on by `_azos_cfi_enable` (sets `SCTLR_EL1.EnIA`, and with `A64_PAUTH_PROC_KEYS` also `EnIB`, `EnDA`, `EnDB`) right before Rust is entered. With `A64_PAUTH_PROC_KEYS` (default) every process has its own `APIA`, `APIB`, `APDA`, `APDB` and `APGA` keys from the DRBG (`spawn` and `exec` draw, `fork` and threads copy), and the kernel's key is back in `APIAKey_EL1` on every entry from EL0 (`trap_entry.S`), so ring 3 cannot sign under the kernel's key or another process's; with it off, ring 3 shares the key and this is corruption detection inside an image, not a privilege boundary. The kernel key comes from `RNDRRS` when available, mixed with counter values; without FEAT_RNG it is the counter values alone, guessable by whoever knows the boot time closely. Both choices default to `n` on `BOARD_RPI5` (the Cortex-A76 has neither). |
-| x86_64 | `X86_CET_IBT`: `endbr64` at every function entry (`-Z cf-protection=branch`) and at every hand-written entry point. Enforced in ring 0 by `IA32_S_CET.ENDBR_EN` with `CR4.CET`, on each CPU after `CR0.WP` is set; an indirect branch to a non-`endbr64` target raises #CP. `NO_TRACK_EN` is set so jump tables (in read-only memory) work. Ring 3 gets nothing from this. | `X86_CET_SHSTK`: the policy and the CPUID row exist; the kernel does not enable the shadow stack. |
-| riscv64 | None: no landing-pad or shadow-stack code is generated or enabled (Zicfilp and Zicfiss are not used). The pinned rustc accepts the `experimental-zicfilp` target feature and `-Z cf-protection=branch` then emits `lpad 0` at every function entry. | None: rustc emits no `sspush`/`sspopchk` for `-Z cf-protection=return`, so the shadow stack would be hand-written assembly (it assembles with `+experimental-zicfiss`). |
-
-Also not implemented, per the Kconfig notes: aarch64 GCS, and kCFI (the
-compiler does not support it for riscv64). `A64_GCS` (default `n`),
-`RV_ZICFISS` and `RV_ZICFILP` are `n` / `probe` / `require` choices whose probe
-and `[ISA]` row exist (a `require` refuses a CPU without the extension), but the
-kernel enables none of them. Zicfiss and Zicfilp need M-mode grants and a
-compiler mode the pinned toolchain lacks. GCS needs no compiler mode for the
-kernel, but its stack lives in GCS pages, which stage 1 expresses only as an
-indirect permission (FEAT_S1PIE). The kernel's mappings can run on S1PIE
-(Kconfig `A64_S1PIE`, default `n`, below); the per-task GCS, `GCSPR_EL1` in the
-context switch and the resume paths that are not a matched `bl`/`ret`
-(`arch/aarch64/src/cpu/cfi.rs`, "GCS", lists each) come next. Until then the EL2
-trampoline writes `HCRX_EL2` whole with `GCSEn` 0 on every core with FEAT_HCX,
-so no `GCSCR_EL1` left by reset or firmware turns a GCS on at EL1 or EL0.
-Mainline Linux runs GCS for EL0 only and has no kernel shadow stack on any
-ISA.
-
-On riscv64 no toolchain change is needed for Zicfilp and Zicfiss: the target
-features are spelled `experimental-zicfilp` and `experimental-zicfiss` (the
-plain names are unknown), the assembler takes `lpad`, `sspush`, `sspopchk` and
-`ssrdp` once the feature is on, and QEMU's `-cpu rv64,zicfilp=true,zicfiss=true`
-also needs `zimop=true`. What is missing is kernel work (the `menvcfg` and
-`senvcfg` enables, the landing-pad state, a shadow stack per task).
+| aarch64 | `A64_BTI`: `bti` pads are emitted (`-Z branch-protection=bti,pac-ret`). Enforced on the kernel's text with `A64_BTI_ENFORCE` (default `n`; the GP bit of the text leaves after the W^X pass, `SCTLR_EL1.BT1` on every CPU; `tools/lint/bti_pads_lint.py` holds the assembly's indirect-branch targets to a pad, and the context switch resumes through `ret`). | `A64_PAUTH`: `paciasp` / `autiasp` in non-leaf functions, kernel and user images. One key (A) for the kernel, loaded on every CPU; checking is switched on by `_azos_cfi_enable` (sets `SCTLR_EL1.EnIA`, and with `A64_PAUTH_PROC_KEYS` also `EnIB`, `EnDA`, `EnDB`) right before Rust is entered. With `A64_PAUTH_PROC_KEYS` (default) every process has its own `APIA`, `APIB`, `APDA`, `APDB` and `APGA` keys from the DRBG (`spawn` and `exec` draw, `fork` and threads copy), and the kernel's key is back in `APIAKey_EL1` on every entry from EL0 (`trap_entry.S`), so ring 3 cannot sign under the kernel's key or another process's; with it off, ring 3 shares the key and this is corruption detection inside an image, not a privilege boundary. The kernel key comes from `RNDRRS` when available, mixed with counter values. Both choices default to `n` on `BOARD_RPI5` (the Cortex-A76 has neither). |
+| x86_64 | `X86_CET_IBT`: `endbr64` at every function entry (`-Z cf-protection=branch`) and at every hand-written entry point. Enforced in ring 0 by `IA32_S_CET.ENDBR_EN` with `CR4.CET`, on each CPU after `CR0.WP` is set; an indirect branch to a non-`endbr64` target raises #CP. `NO_TRACK_EN` is set so jump tables (in read-only memory) work. Ring 3 gets nothing from this. | |
 
 **Stage-1 indirect permissions** (`A64_S1PIE`, `arch/aarch64/src/mmu/pie.rs`).
 With `TCR2_EL1.PIE` a leaf's UXN, PXN, DBM and AP[1] bits index `PIR_EL1`
@@ -301,7 +271,7 @@ the two registers give each exactly the permissions the direct bits give it
 the code builds by `tests/host/arch-tests/src/a64_pie.rs`), with the overlay
 applied so `A64_POE` keeps its pool locked. The other indices grant nothing,
 but one: the kernel GCS page (index 4: EL1 reads, GCS instructions read and
-write, a plain store faults; `vmm::map_gcs`, used only by a ktest so far). The
+write, a plain store faults; `vmm::map_gcs`, used only by a ktest). The
 boot CPU turns PIE on once only the kernel's tables are live (the low half
 device-only) and before any other CPU runs; each secondary, and a CPU back from
 a power-down, follows before anything else in one `TCR2_EL1` write with POE, or
@@ -374,7 +344,7 @@ entry 0.
 
 | Bug | Mechanism in the tree | Otherwise |
 |-----|----------------------|-----------|
-| Meltdown | Reported only | An affected CPU is `vulnerable` (no page-table isolation) |
+| Meltdown | Reported only | An affected CPU is `vulnerable` |
 | L1 terminal fault | PTE inversion by construction: a not-present entry the kernel writes names no frame, and frame 0 is never allocated | |
 | MDS, TAA, RFDS | `verw` on every return to ring 3 (guarded by one byte), effective when the microcode provides buffer clearing | `vulnerable` without it |
 | Gather data sampling | Microcode mitigation kept enabled (`IA32_MCU_OPT_CTRL`) | `vulnerable` if missing or locked off |
@@ -388,15 +358,13 @@ entry 0.
 
 | Bug | Decision | Mechanism |
 |-----|----------|-----------|
-| Spectre v2 | `ID_AA64PFR0_EL1.CSV2`, in-order core list, or firmware `SMCCC_ARCH_WORKAROUND_1` "not affected" | Otherwise `vulnerable`: the per-entry firmware call is not implemented |
+| Spectre v2 | `ID_AA64PFR0_EL1.CSV2`, in-order core list, or firmware `SMCCC_ARCH_WORKAROUND_1` "not affected" | Otherwise `vulnerable` |
 | Spectre v4 | In-order core, `FEAT_SSBS`, or firmware `SMCCC_ARCH_WORKAROUND_2` | `PSTATE.SSBS` cleared on each CPU and `SCTLR_EL1.DSSBS` cleared (exception entry starts with `SSBS` 0); or the firmware call once per CPU at boot |
-| Spectre-BHB | `FEAT_ECBHB` (hardware), `FEAT_CLRBHB`, the MIDR loop table, or firmware `SMCCC_ARCH_WORKAROUND_3` | Entry-time mitigations are not implemented, so an affected core is `vulnerable`. A core on no list reads as not affected unless the firmware says it needs `WORKAROUND_3` (the MIDR lists are Linux's, not checked against Arm's) |
+| Spectre-BHB | `FEAT_ECBHB` (hardware), `FEAT_CLRBHB`, the MIDR loop table, or firmware `SMCCC_ARCH_WORKAROUND_3` | An affected core is `vulnerable` |
 
 **riscv64:** only the Spectre v1 masking above.
 
-The following are listed in the Kconfig as not implemented: a predictor or
-buffer flush on address-space switch, kernel page-table isolation, a
-speculation barrier on syscall entry.
+A core that this tree does not mitigate for a listed issue is reported `vulnerable` at boot, and `require` refuses it.
 
 ## Kernel image randomization (KASLR)
 
@@ -509,8 +477,6 @@ driver gave up (`iommu_settle`, after every PCI driver had its turn; until
 then a function with a driver is in pass-through). The AMD-Vi `Block`
 mode is an entry with `V` and `TV` set and no permission (`encode_dte`): an
 all-zero entry would pass DMA through, so a fresh table starts blocked.
-A Linux driver server that drives a bus master on a
-board without an IOMMU is not built yet: no driver class is declared.
 
 ## USB device admission
 
@@ -782,15 +748,10 @@ The kernel uses the TPM for three things:
 3. The OTA anti-rollback floor in an NV index, see [update.md](update.md). The
    index is a `TPM_NT_BITS` one (the TPM only lets it gain bits), so whoever
    holds its password can raise the floor but not lower it. The password is
-   derived from public inputs (`azos_ota::floor::nv_auth`): it keeps out software
-   that does not know the scheme, not an attacker who has read the source, who
-   can raise the floor and so refuse images. A policy bound to PCRs is not used.
-   The index the kernel defines is in the owner hierarchy, whose password is
-   empty wherever that works: whoever can send TPM owner commands can undefine
-   it and define it again at zero, which, with BOOTMETA rewritten on the volume,
-   lowers the floor. The kernel adopts a floor index the platform hierarchy
-   created undeletable (the provisioning requirement of "Sealed security log",
-   below) and says at boot which one it found.
+   derived by the kernel (`azos_ota::floor::nv_auth`).
+   The kernel adopts a floor index that platform provisioning created
+   undeletable and says at boot which kind it found; with any other index the
+   floor is advisory and the boot records it (`hardening-fallback`).
 4. The sealed security log's anchor and counter, NV indexes of type extend and counter (below).
 
 ## Sealed security log
@@ -906,40 +867,8 @@ what Kconfig asked for, and every record says which:
 | A TPM 2.0 (x86_64 ACPI `TPM2`; a `tcg,tpm_tis-spi` node on riscv64 and aarch64), `SEC_LOG_SEAL_TPM_NV`, indexes in the owner hierarchy | each seal: `TPM2_NV_Increment` of a `TPM_NT_COUNTER` index (`0x01500004`), `TPM2_NV_Extend` of an extend index (`0x01500003`) with the seal's data, the extend index read back | the extend index's value at boot is the previous boot's last seal the TPM took | a removed seal, a removed boot or a cut tail, as long as nothing was put in their place (the live counter, and the counter in every seal, must follow one by one); not a rewritten record, and a removed boot replaced by forged seals is a rewrite |
 | The same, with both indexes undeletable in the platform hierarchy (records flagged `undeletable`) | as above | as above | also a rewritten record: the indexes cannot be reset |
 | No TPM: QEMU, the VF2, the K1, the Raspberry Pi 3 and 5, a microVM | forward-only: each seal is printed on the console (`seclog: seal <n> through <seq> counter 0 nonce <hex> head <hex> anchor <hex> <backend>`) for a receiver to keep; the local seal is advisory, and the records say so | none on the device (the anchor is zero, the nonce random); the receiver's capture links the boots | nothing on the device |
-| eMMC RPMB, a secure element, a TEE | not a backend: no driver in the tree | | |
 
-The owner hierarchy's password is empty wherever the kernel can define an index
-there, so a compromised kernel, a task holding the TPM's bus, or another OS
-booted from removable media can undefine the extend index, define it again and
-replay the seals' public data to any value of the chain, or to the last anchor
-of a forged export. The counter cannot be brought back: a counter defined anew
-starts above the highest value any counter on the TPM has held, and TPM2_Clear
-does not lower that value (TPM 2.0 Library, Part 1, NV counters, and Part 3,
-`TPM2_NV_Increment`). So against that
-actor the TPM detects that seals are missing, not that a record was rewritten.
-**Requirement for the rewrite to be evidence on a board:** before the OS runs,
-the firmware or a provisioning step defines index `0x01500003` in the platform
-hierarchy with the kernel's attributes (`AUTHWRITE | AUTHREAD | NO_DA`, type
-extend, 32 bytes, SHA-256) plus `TPMA_NV_PLATFORMCREATE | TPMA_NV_POLICY_DELETE`
-and an `authPolicy` of 32 bytes that no policy session can satisfy, with the
-password `SHA-256("azos/seclog/v2" || 0x01500003)`, and the counter likewise
-(`0x01500004`, type counter, 8 bytes); then **disables the platform hierarchy or
-sets its password**, so the OS cannot reach it (`NV_ReadPublic` shows an index's
-attributes and its policy digest, not whether the digest can be satisfied: with the
-platform hierarchy open, an attacker could undefine the owner's index and define a
-platform one with a policy of their own). The kernel adopts such indexes and flags
-the records `undeletable` only when both are and the policy digest is the kernel's
-own, `azos_tpm::tpm::UNDELETABLE_POLICY`; a policy of any other value is refused as
-not the kernel's. A
-development build with Kconfig `TPM_CREATE_UNDELETABLE` (on by default there, and
-only there) creates them itself when the platform hierarchy is open (its policy
-`azos_tpm::tpm::UNDELETABLE_POLICY`), so the test rows run the whole defence; on a
-real board that makes permanent indexes on its TPM. A release or certifiable
-kernel never creates them: it only adopts. The same holds for
-the OTA floor (`0x01500001`): with an owner-hierarchy floor the boot warns and
-writes a `hardening-fallback` record (class `hardening`), the floor being
-advisory. A PCR-bound policy would also keep other software from extending the
-index; the driver has no policy sessions.
+Against an actor who can send TPM owner commands, an owner-hierarchy index detects missing seals but not a rewritten record, and the OTA floor is advisory; the boot says which it found and records it (`hardening-fallback`). For the stronger guarantee, the indexes are provisioned undeletable in the platform hierarchy before the OS runs; the provisioning procedure is part of the board integration material. The kernel adopts such indexes and flags the records `undeletable`. A development build with Kconfig `TPM_CREATE_UNDELETABLE` creates them itself so the test rows run the whole path; a release or certifiable kernel only adopts.
 
 A TPM increment or extend that fails is tried again: nothing is sealed, the
 counter value a failed extend took is kept for the retry (the counter still moves

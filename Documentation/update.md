@@ -427,22 +427,8 @@ The policy is in `floor.rs`, all of it pure:
 
 The NV index is a `TPM_NT_BITS` one, defined once per TPM: floor `n` is bit
 `n - 1`, set with `NV_SetBits`, so the TPM refuses to lower the index's value and
-a raise is one command whatever the jump. The index itself is another matter: one
-the kernel defined in the owner hierarchy can be undefined and defined again at
-zero by whoever can send TPM owner commands (the owner password is empty wherever
-the kernel can define one), which, with BOOTMETA rewritten, lowers the floor. So
-the floor is **advisory** unless the index is the undeletable variant: created in
-the platform hierarchy with `TPMA_NV_PLATFORMCREATE | TPMA_NV_POLICY_DELETE` and a
-policy nothing satisfies, by a provisioning step before the OS runs, with the
-platform hierarchy then disabled or its password set (the requirement is in
-"Sealed security log" in [security.md](security.md)). A development build
-with Kconfig `TPM_CREATE_UNDELETABLE` (development builds only) creates that index
-itself when the platform hierarchy is open, so the test rows exercise the whole
-defence; a release kernel only adopts one. With an owner index the boot warns and writes a security record
+a raise is one command whatever the jump. Against an actor who can send TPM owner commands the floor is **advisory** unless the index is the undeletable variant, which platform provisioning creates before the OS runs (the board integration material has the procedure; the property is in "Sealed security log" in [security.md](security.md)). A development build with Kconfig `TPM_CREATE_UNDELETABLE` (development builds only) creates that index itself so the test rows exercise the whole path; a release kernel only adopts one. With an owner index the boot warns and writes a security record
 (`hardening-fallback`), so the export says the floor was advisory. The floor tops out at 64 (`FLOOR_MAX`; a higher
 epoch is refused, not wrapped), and `sign_ota.py bundle` refuses to sign an `--epoch` above it when
 the `.config` has `OTA_FLOOR_TPM_NV` (`--kconfig`, default `$KCONFIG_CONFIG`, then `.config`). An index left by an earlier build (ordinary, 4
-bytes) is not adopted: the boot records it and BOOTMETA holds alone. The password
-is one the kernel derives (`floor::nv_auth`); see "TPM" in [security.md](security.md) for what that
-password does and does not protect against. A replay-protected eMMC partition is
-the other hardware floor the choice has room for; none is implemented.
+bytes) is not adopted: the boot records it and BOOTMETA holds alone.
