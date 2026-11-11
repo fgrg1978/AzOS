@@ -421,6 +421,16 @@ fn through_gate<R>(e: &MotorEffect, op: impl FnOnce() -> (R, bool)) -> Result<R,
     // A quota counts the effects that reach the gate: a reversible one takes a
     // count (or is refused when the quota is spent), a stop takes none and is
     // never refused (a spent quota is recorded as an overrun).
+    // A capability of a wheel as it was (the wheel was wired again since)
+    // carries out a stop and nothing else.
+    if e.ep != 0
+        && !e.toward_safe
+        && !cfg!(feature = "device-gen-unchecked-canary")
+        && crate::khost::device_stale(azos_devif::key::MOTOR, e.tid, e.ep)
+    {
+        crate::handlers::note_typed_denial_for(e.tid, azos_abi::cap::ty::ENDPOINT, azos_ipc::cap::CapError::Stale);
+        return Err(Unissued::Refused);
+    }
     if e.ep != 0 {
         let h = azos_abi::cap::CapHandle(e.ep);
         let charged = azos_ipc::cap_store::read_table(e.tid, |t| t.charge_effect(h, e.toward_safe));

@@ -1739,7 +1739,7 @@ fn a_wheel_initialised_again_makes_its_old_capabilities_stale() {
     let (ch, a, b) = WHEELS[0];
     assert_eq!(azos_robot::motor_init(0, ch, a, b), 0, "a second initialisation of the wheel");
     assert_eq!(
-        crate::khost::admit(key::MOTOR, s.tid, old0, motor_hdr()).err(),
+        crate::khost::admit(key::MOTOR, s.tid, old0, azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_PID_TARGET)).err(),
         Some(CapError::Stale),
         "the capability of the wheel as it was"
     );
@@ -1771,4 +1771,35 @@ fn a_motor_pid_op_takes_a_use_and_the_effect_ops_do_not() {
     assert!(call(M::OP_PID_ENABLE));
     assert!(!call(M::OP_PID_GAINS), "the third use is past the quota");
     assert!(!call(M::OP_PID_RESET));
+}
+
+/// **A capability of a wheel as it was still stops it.** After the wheel is
+/// wired again, a call through its old capability is refused unless it can be
+/// a stop: `estop` and the effect ops are admitted (recorded), and the effect
+/// gate then carries out a stop (`speed(0)`, a brake) and refuses motion; the
+/// PID ops are refused in `admit`.
+///
+/// **Canary** (`device-gen-stop-refused-canary`): `admit` refuses every op, and
+/// the stop assertions go red.
+#[test]
+fn a_stale_wheel_capability_still_stops_the_wheel_and_does_nothing_else() {
+    use azos_devif::MotorIdl as M;
+    use azos_ipc::cap::CapError;
+    let _g = serial();
+    let s = scene();
+    azos_robot::motor::set_motor_gate(open_gate);
+    set_effect_gate(pass_gate);
+    let old = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant").raw().0;
+    let (ch, a, b) = WHEELS[0];
+    assert_eq!(azos_robot::motor_init(0, ch, a, b), 0, "the wheel is wired again");
+    let hdr = |op| azos_idl::header(M::ID, M::LEVEL, op);
+    let mut w = MotorServer(crate::khost::admit(key::MOTOR, s.tid, old, hdr(M::OP_SPEED)).expect("a call that can be a stop"));
+    assert!(crate::khost::admit(key::MOTOR, s.tid, old, hdr(M::OP_ESTOP)).is_ok());
+    assert_eq!(w.speed(0), Out::ok(()), "a stop");
+    assert_eq!(w.drive(DIR_BRAKE, 40), Out::ok(()), "a brake");
+    assert_eq!(w.speed(30).code, outcome::REFUSED, "motion through the wheel as it was");
+    assert_eq!(w.drive(DIR_FORWARD, 30).code, outcome::REFUSED);
+    for op in [M::OP_PID_TARGET, M::OP_PID_ENABLE, M::OP_ANGLE] {
+        assert_eq!(crate::khost::admit(key::MOTOR, s.tid, old, hdr(op)).err(), Some(CapError::Stale), "op {op}");
+    }
 }

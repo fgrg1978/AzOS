@@ -288,7 +288,14 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
         // registered anew, is a new device (`azos_common::devgen`).
         let ext = t.ext_of(h)?;
         if ext.gen != azos_common::devgen::current(key, ext.badge) && !cfg!(feature = "device-gen-unchecked-canary") {
-            return Some(Err(azos_ipc::cap::CapError::Stale));
+            // A stop must still reach the wheel through a capability of the
+            // wheel as it was: the ops that can be one pass, recorded, and the
+            // effect gate refuses what is not toward rest (`device_stale`,
+            // `motor_host::through_gate`). Every other op is refused here.
+            if !stop_capable(key, op) || cfg!(feature = "device-gen-stop-refused-canary") {
+                return Some(Err(azos_ipc::cap::CapError::Stale));
+            }
+            note_stale_stop(tid);
         }
         // The quota is spent here, where the op is known: an op the IDL
         // declares idempotent takes nothing, and an interface whose effects
@@ -305,6 +312,37 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
         crate::handlers::note_typed_denial_for(tid, azos_abi::cap::ty::ENDPOINT, e);
     }
     who
+}
+
+/// Can op `op` of interface `key` be a stop, which a capability of a device as
+/// it was still carries out? `Motor`'s `estop` and its four effect ops; the
+/// effect ops are held to the generation again, for what is not toward rest,
+/// by the effect gate's caller.
+fn stop_capable(key: u16, op: u16) -> bool {
+    use azos_devif::MotorIdl as M;
+    key == azos_devif::key::MOTOR && matches!(op, M::OP_ESTOP | M::OP_SPEED | M::OP_DRIVE | M::OP_DIRECTION | M::OP_COMMAND)
+}
+
+/// A call through a capability of a device as it was went ahead because it can
+/// be a stop: recorded (`cap-denial`, verdict `Admit`: the numbers are the
+/// endpoint kind and the stale code, and a 1 for "let through").
+fn note_stale_stop(tid: u32) {
+    azos_decision::record(
+        azos_decision::Rule::CapDenial,
+        azos_decision::Verdict::Admit,
+        tid,
+        [azos_abi::cap::ty::ENDPOINT.denial_code() as u64, azos_ipc::cap::CapError::Stale.code() as u64, 1],
+    );
+}
+
+/// Does the capability `ep` in `tid`'s table name a device of `key` as it was
+/// (its stamp is not the device's current generation)? What the effect gate's
+/// caller asks for an effect that is not a stop.
+pub fn device_stale(key: u16, tid: u32, ep: u32) -> bool {
+    azos_ipc::cap_store::read_table(tid, |t| {
+        t.ext_of(azos_abi::cap::CapHandle(ep)).is_some_and(|e| e.gen != azos_common::devgen::current(key, e.badge))
+    })
+    .unwrap_or(false)
 }
 
 /// What a call answers when [`admit`] refused it: `-ECAPSTALE` for a

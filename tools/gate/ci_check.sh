@@ -14371,6 +14371,8 @@ host_job host_canary_row "cap: quota motor pid free canary" syscall-tests quota-
 host_job host_canary_row "cap: quota wheel stop refused canary" syscall-tests quota-stop-refused-canary \
     a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop
 # A wheel initialised again stales the capabilities of the old one (devgen).
+host_job host_canary_row "cap: device generation refuses a stop canary" syscall-tests device-gen-stop-refused-canary \
+    a_stale_wheel_capability_still_stops_the_wheel_and_does_nothing_else
 host_job host_canary_row "cap: device generation unchecked canary" syscall-tests device-gen-unchecked-canary \
     a_wheel_initialised_again_makes_its_old_capabilities_stale
 host_job host_canary_row "memobj: delete revokes canary" ipc-tests delete-revokes-canary \
