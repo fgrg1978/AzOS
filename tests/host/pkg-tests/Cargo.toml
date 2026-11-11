@@ -63,6 +63,8 @@ pkg-launch-grant-canary = []
 # The apply ignores SUPERSEDE.REQ, and the installer removes the old version at the upgrade (as it did).
 pkg-supersede-canary = ["azos_packages/pkg-supersede-canary"]
 pkg-park-canary = []
+# The installer's store (`pkgd/src/stage.rs`, included) asks no envelope: any caller stages.
+pkg-stage-gate-canary = []
 # The drivetrain exists: a motor grant parses and the rules refuse it.
 profile-actuation = ["azos_topology/profile-actuation"]
 

@@ -13200,6 +13200,14 @@ host_job host_canary_row "network: TFTP tampered bundle canary" pkg-tests update
 # and the lookup is lent (the name is spliced into a path of the kernel's view).
 host_job host_canary_row "names: slash in a name canary" names-tests names-slash-canary \
     a_name_with_a_slash_is_refused
+# pkg-stage-gate-canary: the installer's store asks no `ota` envelope, so a caller
+# whose row holds nothing stages an update through it.
+host_job host_canary_row "pkg: update stage envelope canary" pkg-tests pkg-stage-gate-canary \
+    an_update_is_staged_only_for_a_caller_whose_ota_row_holds_the_stage
+# packages-call-unbadged-canary: the call right on `endpoint.packages` carries no
+# badge, so the installer cannot tell what the caller's `ota` ceiling is.
+host_job host_canary_row "pkg: call grant ota badge canary" topology-tests packages-call-unbadged-canary \
+    the_packages_call_grant_carries_the_rows_ota_badge
 # FAT32 below the root (fs-tests `subdirs`, `power_cut::subdirs_cut`): the entry
 # cache that ignores the directory answers a file of the same name in another
 # one; a rename across directories as two plain writes can leave both names on

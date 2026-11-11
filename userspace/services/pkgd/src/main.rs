@@ -366,7 +366,7 @@ fn main() -> ExitCode {
     // The restore points the kernel keeps for the staged packages: kept to the
     // retention, the rest asked to be dropped at the next boot (`snap`).
     let mut snaps = paths.clone();
-    let vol = Stage { paths, plat: SysPlatform };
+    let vol = Stage { paths, plat: SysPlatform, caller: 0 };
     let mut svc = Service::new(vol, Sources::<_, FETCH_TFTP>::new(HttpsRemote::device()), work, topo, *core::hint::black_box(&TRUSTED_PUBKEY), Device::this(&table));
 
     // SAFETY: the one reference to it, for the life of the program.
@@ -388,6 +388,7 @@ fn main() -> ExitCode {
             continue;
         }
         let mut rep = sys::MsgDesc::default();
+        svc.vol.caller = if req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 { req.badge } else { 0 };
         let awake = Awake::hold();
         let _ = PackagesIdl::dispatch(&mut svc, &req, &mut rep);
         // A request that carried a memory object the installer did not read (a

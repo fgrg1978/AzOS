@@ -8,6 +8,8 @@ description = "The AzOS package installer (ring 3, a std program): serves the Pa
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
+# The `ota` envelope's steps and the badge that carries a row's ceiling.
+azos_common = { path = "../../../crates/core/common" }
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_pkg = { path = "../../../crates/core/pkg" }
@@ -30,6 +32,8 @@ getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 # this feature (the QEMU images). Without either the build fails, as for the
 # kernel and the ML service.
 dev-key = ["azos_topology/dev-key"]
+# Host-suite canary (tests/host/pkg-tests), never built into the image: the installer stages for any caller.
+pkg-stage-gate-canary = []
 
 # rustls-rustcrypto 0.0.2-alpha pulls rustls-webpki 0.102 (RustSec); the local copy takes the
 # algorithm identifiers from rustls-pki-types instead (third_party/patches/rustls-rustcrypto).

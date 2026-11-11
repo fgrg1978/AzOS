@@ -52,7 +52,8 @@
 //! library on top, cutting power at every device write of an install.
 
 use azos_idl::Cap;
-use azos_packages::update::{IoErr, Source, Store, NAME_BUF};
+use azos_common::envelope::OtaOp;
+use azos_packages::update::{Apply, IoErr, Source, Store, NAME_BUF};
 use azos_packages::{PkgMem, Read, VolErr, Volume};
 
 /// A path longer than this is not one the installer builds.
@@ -295,13 +296,23 @@ impl<F: Files + Clone> Store for Paths<F> {
 pub struct Stage<F, P> {
     pub paths: Paths<F>,
     pub plat: P,
+    /// The badge of the call being served (0 when it carried none): the loop
+    /// sets it from each request.
+    pub caller: u64,
 }
 
-// Open authority gap: this store takes the default `Store::may_apply` (every step
-// goes), so a Domain whose `ota` envelope row holds it can still stage through
-// this program. Documentation/effects.md, "Configuration, update and
-// real-time-time envelopes".
+/// A step of an update is the caller's to take only if the `ota` ceiling of the
+/// row it called from (the badge the kernel stamped on its call capability)
+/// holds it: the installer stages for a Domain, so the Domain's envelope is
+/// asked, not the installer's own.
 impl<F: Files + Clone, P: Platform> Store for Stage<F, P> {
+    fn may_apply(&mut self, step: Apply, _slot: u8) -> bool {
+        let op = match step {
+            Apply::Stage => OtaOp::Stage,
+            Apply::Switch => OtaOp::Switch,
+        };
+        cfg!(feature = "pkg-stage-gate-canary") || op.held_by_badge(self.caller)
+    }
     fn open_read(&mut self, path: &[u8]) -> Result<u32, IoErr> {
         self.paths.open_read(path)
     }

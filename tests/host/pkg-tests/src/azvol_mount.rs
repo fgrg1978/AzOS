@@ -403,6 +403,8 @@ struct Az {
     dev: Dev,
     work: Box<Work>,
     topo: Box<Topology<'static>>,
+    /// The badge the installer's calls carry: by default a row whose `ota` ceiling is `full`.
+    caller: u64,
 }
 
 fn boot_files() -> (BTreeMap<Vec<u8>, Vec<u8>>, BTreeSet<Vec<u8>>) {
@@ -430,12 +432,12 @@ impl Az {
         // The build provisions the staging directory with the boot volume.
         boot_dirs.insert(b"/fat/PKG".to_vec());
         let world = World { vol, boot, boot_dirs, caps: HashMap::new(), opens: HashMap::new(), next: 0, clock: 1000 };
-        Az { world: Rc::new(RefCell::new(world)), dev, work: Box::new(Work::new()), topo: Box::new(Topology::empty()) }
+        Az { world: Rc::new(RefCell::new(world)), dev, work: Box::new(Work::new()), topo: Box::new(Topology::empty()), caller: azos_common::envelope::ota_badge(0) as u64 }
     }
 
     fn service(&mut self) -> Service<'_, Stage<EngineFiles, TestPlatform>, NoRemote> {
         let paths = Paths::new(EngineFiles(self.world.clone()));
-        let vol = Stage { paths, plat: TestPlatform(self.world.clone()) };
+        let vol = Stage { paths, plat: TestPlatform(self.world.clone()), caller: self.caller };
         Service::new(vol, NoRemote, &mut self.work, &mut self.topo, *owner().verifying_key().as_bytes(), device())
     }
 
@@ -750,4 +752,44 @@ fn an_update_staged_twice_into_a_slot_clears_the_old_set_and_not_the_dot_entries
         assert_eq!(w.boot.get(format!("/fat/PKG/SYS_B/{name}").as_bytes()), Some(bytes), "{name}");
     }
     assert!(w.boot.keys().all(|k| !k.ends_with(b"/.") && !k.ends_with(b"/..")), "no dot entry was ever written or removed");
+}
+
+/// **An update is staged only for a caller whose `ota` ceiling holds the
+/// stage**, read from the badge the kernel stamped on its call capability
+/// (`azos_common::envelope::ota_badge`): `full` and `cautious` stage; `slow`,
+/// `contained` and a call with no badge are refused `Envelope` before a file is
+/// written, and the refusal is journalled.
+///
+/// **Canary** (`pkg-stage-gate-canary`): the installer's store asks nothing,
+/// and the refused callers below stage.
+#[test]
+fn an_update_is_staged_only_for_a_caller_whose_ota_row_holds_the_stage() {
+    use azos_packages::update::Refusal;
+    for (badge, held) in [
+        (azos_common::envelope::ota_badge(0) as u64, true),
+        (azos_common::envelope::ota_badge(1) as u64, true),
+        (azos_common::envelope::ota_badge(2) as u64, false),
+        (azos_common::envelope::ota_badge(3) as u64, false),
+        (0, false),
+        (u64::MAX, false),
+    ] {
+        let mut az = Az::boot_only();
+        az.caller = badge;
+        let bundle = super::update::good(5);
+        let (cap, len) = az.put(7, &bundle);
+        let reply = az.service().update(cap, len);
+        let w = az.world.borrow();
+        let staged = w.boot.keys().any(|k| k.starts_with(b"/fat/PKG/SYS_B/"));
+        assert_eq!(staged, held, "badge {badge}: files staged");
+        if held {
+            assert_eq!(reply[0], 0, "badge {badge}: {}", step_name(reply[0]));
+        } else {
+            assert_eq!(reply[0], Refusal::Envelope.code(), "badge {badge}: {}", step_name(reply[0]));
+            let journal = w.boot.get(&b"/fat/PKG/JOURNAL.BIN"[..]).expect("the refusal is journalled");
+            assert_eq!(journal.len() % PROVENANCE_SIZE, 0);
+            let last = ProvenanceRecord::from_bytes(&journal[journal.len() - PROVENANCE_SIZE..]).unwrap();
+            assert_eq!((last.rule, last.verdict), (Rule::PackageInstall as u8, Verdict::Refuse as u8));
+            assert_eq!(last.n[2], Refusal::Envelope.code(), "badge {badge}: the record names the envelope");
+        }
+    }
 }
