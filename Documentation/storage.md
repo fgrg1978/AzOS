@@ -1044,8 +1044,7 @@ server, which keeps only metadata; the server reads 2 KiB per block entry (the
 ring's data window); a path through the VFS is at most 72 bytes beneath the
 mount (`INODE_KEY_LEN`); a listed entry's size is a `u32`. There is no supply-pages
 pager (the server's cached pages are the cache's, no second copy) and no write
-path: block and inode allocation, `write_at`, create, unlink, rename, truncate
-and the orphan list are not implemented, and a volume with a journal is refused
+path (the volume is read-only here), and a volume with a journal is refused
 for writing.
 
 Tests: `tests/host/ext4-tests` (eleven mke2fs-made images, feature sets and

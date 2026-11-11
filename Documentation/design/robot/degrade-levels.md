@@ -107,8 +107,7 @@ separate failure, handled by the 500 ms motor-command watchdog in
 `crates/domains/robot/safety-core/src/rt_motor.rs`, which safe-stops at any level.
 
 **Global.** The level is one system-wide value, set at packet ingest and read
-at each enforcement point. It is coarse by design. Per-task or self-decaying
-levels are not built.
+at each enforcement point. It is coarse by design. The level is one system-wide value by design.
 
 ## Companion loss
 

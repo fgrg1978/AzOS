@@ -53,8 +53,8 @@ departure stamp. Ring depths are Kconfig: `NET_VIRTIO_RXQ_SIZE` and
 `USB_CDC_BUFS`.
 
 Each NIC contributes one queue pair (`QUEUES_PER_NIC` is a const, so taking its
-queue takes the NIC). Multi-queue virtio-net (the MQ feature and its control
-queue) is not built.
+queue takes the NIC). Out of scope: multi-queue virtio-net (the MQ feature and its control
+queue).
 
 The vsbench network lanes that reach a driver (`nic-egress`, `tcp-bulk-tx`,
 `tcp-bulk-rx`; `udp-roundtrip` is loopback and never does) have a gate row per

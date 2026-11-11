@@ -269,7 +269,7 @@ Source: `arch/api/src/lib.rs`, `arch/aarch64/src/cpu/features.rs`,
 - QEMU shows the mappings (page-table walks, counts of frames and levels); it
   does not model the TLB, so the effect of any of this on translation misses is
   a question for hardware counters.
-- Not built: a runtime choice of base page; promotion of executable or
+- Out of scope: a runtime choice of base page; promotion of executable or
   copy-on-write memory; a contiguous-run counterpart on x86_64.
 
 Source: `config/kernel/Kconfig.mm` (`MM_THP_RESV`), `config/arch/Kconfig.isa`,
