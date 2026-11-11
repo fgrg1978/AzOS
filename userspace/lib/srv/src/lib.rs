@@ -35,7 +35,7 @@
 
 #![no_std]
 
-use azos_abi::ipc_msg::{MsgDesc, MSG_MORE};
+use azos_abi::ipc_msg::{MsgDesc, MSG_MORE, MSG_VERSION};
 use azos_abi::syscall_nr::{PORT_EVENT_CALLS, PORT_EVENT_DOORBELL, PORT_EVENT_IRQ, PORT_EVENT_TIMER};
 
 /// A port event, decoded.
@@ -219,7 +219,15 @@ impl<K: Kernel> Server<K> {
                     return n;
                 }
             };
-            let mut rep = MsgDesc::default();
+            // The kernel refuses a reply of another version (`-EINVAL`) and
+            // the caller then waits for ever on a call the server believes
+            // answered, so a handler starts from the current one. Canary
+            // `reply-version-canary` (host): version 0, as `Default` makes it.
+            let mut rep = if cfg!(feature = "reply-version-canary") {
+                MsgDesc::default()
+            } else {
+                MsgDesc { version: MSG_VERSION, ..MsgDesc::default() }
+            };
             h.call(&mut self.kernel, handle, &req, &mut rep);
             let _ = self.kernel.reply(handle, &rep);
             if req.flags & MSG_MORE == 0 {

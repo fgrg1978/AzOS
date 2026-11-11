@@ -28,5 +28,7 @@ call-link-drop-canary = []
 batch-canary = ["azos_srv/batch-canary"]
 # A refused accept clears the calls owed: a_refused_accept_keeps_the_calls_owed.
 owed-drop-canary = ["azos_srv/owed-drop-canary"]
+# The reply a handler fills starts with version 0: a_handler_that_sets_no_version_is_still_answered.
+reply-version-canary = ["azos_srv/reply-version-canary"]
 
 [workspace]

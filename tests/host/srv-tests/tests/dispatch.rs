@@ -6,7 +6,7 @@
 
 use azos_srv_tests::ep_queue::{self, Collected, NO_DONEE};
 use azos_srv_tests::port_link::{LinkSet, PortLink};
-use azos_abi::ipc_msg::{MsgDesc, MSG_MORE};
+use azos_abi::ipc_msg::{MsgDesc, MSG_MORE, MSG_VERSION};
 use azos_abi::syscall_nr::{PortEventInfo, PORT_EVENT_CALLS, PORT_EVENT_DOORBELL, PORT_EVENT_IRQ, PORT_EVENT_TIMER};
 use azos_srv::{Event, Handler, Idle, Kernel, Server, CALL_BATCH};
 use std::collections::VecDeque;
@@ -107,6 +107,10 @@ impl Kernel for Fake {
     }
 
     fn reply(&mut self, handle: u64, rep: &MsgDesc) -> isize {
+        // The kernel's `xfers` check of `SYS_IPC_REPLY`: no answer, `-EINVAL`.
+        if rep.version != MSG_VERSION {
+            return -22;
+        }
         match ep_queue::reply(handle, SERVER, false, [rep.words[0], 0, 0, 0]) {
             ep_queue::Reply::Woke { .. } => 0,
             _ => -1,
@@ -238,6 +242,22 @@ fn a_call_and_an_irq_on_one_port_are_served_by_one_thread() {
     // Nothing is left: the next turn sleeps.
     s.srv.turn(&mut s.h);
     assert_eq!(s.srv.kernel.slept, 1);
+}
+
+/// A handler fills `words` and `n_words` of the reply and nothing else (the
+/// `ipc-roundtrip-port` server, found hanging its caller): the runtime hands
+/// it a descriptor of the current version, because the kernel refuses any
+/// other (`-EINVAL`) and the caller then waits for ever on a call that was
+/// accepted and never answered. **Canary** `reply-version-canary`: the reply
+/// starts at version 0, the refusal is not seen by the handler, and the call
+/// has no answer.
+#[test]
+fn a_handler_that_sets_no_version_is_still_answered() {
+    let mut s = Scene::new(15);
+    let h = s.call(0, 7);
+    s.srv.turn(&mut s.h);
+    assert_eq!(s.h.calls, [7]);
+    assert_eq!(s.answer(0, h), Some(8), "the call was accepted and its reply refused");
 }
 
 /// Calls are served in the order they were queued, all of them on one

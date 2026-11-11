@@ -20,6 +20,10 @@ batch-canary = []
 # Host canary only: a refused poll accept clears the calls owed, so they are
 # never taken (srv-tests' a_refused_accept_keeps_the_calls_owed goes red).
 owed-drop-canary = []
+# Host canary only: the reply a handler fills starts with version 0, which the
+# kernel refuses, so the call is never answered (srv-tests'
+# a_handler_that_sets_no_version_is_still_answered goes red).
+reply-version-canary = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]
