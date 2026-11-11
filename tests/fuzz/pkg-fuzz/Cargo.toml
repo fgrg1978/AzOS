@@ -1,0 +1,27 @@
+[package]
+name = "azos_pkg_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) target for the .azpkg container and manifest parsers (crates/core/pkg). Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+azos_pkg = { path = "../../../crates/core/pkg" }
+# azos_pkg builds the topology; a build without a signing key is refused.
+azos_topology = { path = "../../../crates/core/topology", features = ["dev-key"] }
+
+[[bin]]
+name = "azpkg"
+path = "fuzz_targets/azpkg.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]

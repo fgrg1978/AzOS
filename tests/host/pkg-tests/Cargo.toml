@@ -17,6 +17,7 @@ description = "Host-side tests for signed application packages (crates/core/pkg)
 #   cargo test --offline --features pkg-receive-canary
 #   cargo test --offline --features pkg-epoch-canary
 #   cargo test --offline --features pkg-trial-canary
+#   cargo test --offline --features pkg-parse-bounds-canary
 #   cargo test --offline --features pkg-floor-canary
 #   cargo test --offline --features pkg-downgrade-canary
 #   cargo test --offline --features pkg-mark-canary
@@ -40,6 +41,7 @@ pkg-import-canary = ["azos_pkg/pkg-import-canary"]
 pkg-receive-canary = ["azos_pkg/pkg-receive-canary"]
 pkg-epoch-canary = ["azos_pkg/pkg-epoch-canary"]
 pkg-trial-canary = ["azos_pkg/pkg-trial-canary"]
+pkg-parse-bounds-canary = ["azos_pkg/pkg-parse-bounds-canary"]
 pkg-floor-canary = ["azos_pkg/pkg-floor-canary"]
 pkg-downgrade-canary = ["azos_pkg/pkg-downgrade-canary"]
 pkg-mark-canary = ["azos_pkg/pkg-mark-canary"]
@@ -84,6 +86,7 @@ azos_decisions = { path = "../../../userspace/lib/decisions" }
 azos_term = { path = "../../../userspace/lib/term" }
 
 [dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
 # Signs the packages the tests build (the crate the device verifies with).
 ed25519-dalek = { version = "2", default-features = false }
 

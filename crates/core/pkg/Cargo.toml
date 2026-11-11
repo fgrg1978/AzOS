@@ -52,6 +52,10 @@ pkg-unreadable-canary = []
 # The trial rule never rolls back: a package whose boots all failed stays applied.
 pkg-trial-canary = []
 
+# Skips the check that the file holds the header's declared head: a truncated
+# package is sliced past its end.
+pkg-parse-bounds-canary = []
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 

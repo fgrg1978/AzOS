@@ -154,7 +154,7 @@ impl<'a> Package<'a> {
             return Err(ParseError::Length);
         }
         let head = total as usize - images_len;
-        if bytes.len() < head {
+        if bytes.len() < head && !cfg!(feature = "pkg-parse-bounds-canary") {
             return Err(ParseError::Short);
         }
         let (key, rest) = bytes[HEADER_LEN..head].split_at(key_len);
