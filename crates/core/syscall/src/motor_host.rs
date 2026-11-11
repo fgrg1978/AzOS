@@ -629,7 +629,7 @@ impl MotorServer {
             Ok(w) => 1 - w,
             Err(c) => return Err(Out::err(c)),
         };
-        if !self.0.also_holds(key::MOTOR, other, CapPerms::WRITE) {
+        if !self.0.also_holds(key::MOTOR, other, CapPerms::WRITE, false) {
             self.0.deny_missing();
             return Err(Out::err(outcome::DENIED));
         }
@@ -645,7 +645,7 @@ impl azos_devif::Motor for MotorServer {
             return o;
         }
         let other = 1 - self.0.badge;
-        if !self.0.also_carries(key::MOTOR, other, CapPerms::WRITE) {
+        if !self.0.also_carries(key::MOTOR, other, CapPerms::WRITE, (left, right) == (0, 0)) {
             self.0.deny_missing();
             return Out::err(outcome::DENIED);
         }
@@ -709,7 +709,7 @@ impl azos_devif::Motor for MotorServer {
         // The committer's authority now, for every wheel in the chain.
         let allowed = |wheel: u32| {
             cfg!(feature = "spec-end-any-wheel-canary")
-                || wheel < WHEELS && (wheel == me.badge || me.also_carries(key::MOTOR, wheel, CapPerms::WRITE))
+                || wheel < WHEELS && (wheel == me.badge || me.also_carries(key::MOTOR, wheel, CapPerms::WRITE, false))
         };
         let Some(end) = END_GATE.get() else { return Out::err(outcome::UNSUPPORTED) };
         let e = end(self.0.tid, commit, &allowed);

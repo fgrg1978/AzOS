@@ -14410,6 +14410,8 @@ noext_host_canary_row() { # <label> <feature> <test fn>
 }
 host_job noext_host_row "cap: wheel wired again, no CAP_SLOT_EXT" a_wheel_wired_again_without_slot_ext_keeps_its_capabilities
 host_job noext_host_canary_row "cap: device generation compared without CAP_SLOT_EXT canary" device-gen-without-ext-canary a_wheel_wired_again_without_slot_ext_keeps_its_capabilities
+host_job host_canary_row "cap: device generation partner unchecked canary" syscall-tests device-gen-partner-unchecked-canary \
+    a_stale_partner_wheel_capability_may_only_stop
 host_job host_canary_row "cap: device generation unchecked canary" syscall-tests device-gen-unchecked-canary \
     a_wheel_initialised_again_makes_its_old_capabilities_stale
 host_job host_canary_row "memobj: delete revokes canary" ipc-tests delete-revokes-canary \

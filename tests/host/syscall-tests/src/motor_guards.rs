@@ -1850,3 +1850,28 @@ fn admit_cost() {
     }
     eprintln!("ADMIT_COST config.get {:.1} ns, motor.speed {:.1} ns", best[0], best[1]);
 }
+
+/// **A stale partner wheel's capability may only stop.** `command` and the pair
+/// ops need `WRITE` on both wheels. After wheel 1 is wired again its old
+/// capability is a partner as it was: `command(0, 0)` still carries out (a stop
+/// goes toward rest), `command(30, 30)` and the PID ops are `DENIED`; a
+/// partner capability granted after the re-initialisation is accepted.
+///
+/// **Canary** (`device-gen-partner-unchecked-canary`): the partner is accepted
+/// whatever its generation and the motion command goes through.
+#[test]
+fn a_stale_partner_wheel_capability_may_only_stop() {
+    let _g = serial();
+    let s = scene();
+    azos_robot::motor::set_motor_gate(open_gate);
+    set_effect_gate(pass_gate);
+    let _old_partner = holding(&s, 1, CapPerms::RW);
+    let (ch, a, b) = WHEELS[1];
+    assert_eq!(azos_robot::motor_init(1, ch, a, b), 0, "wheel 1 is wired again");
+    let mut left = holding(&s, 0, CapPerms::RW);
+    assert_eq!(left.command(0, 0), Out::ok(()), "a stop through the stale partner");
+    assert_eq!(left.command(30, 30).code, outcome::DENIED, "motion needs a partner as it is");
+    assert_eq!(left.pid_enable(true).code, outcome::DENIED);
+    let _fresh_partner = holding(&s, 1, CapPerms::RW);
+    assert_eq!(left.command(30, 30), Out::ok(()), "a partner granted after the re-initialisation");
+}

@@ -74,6 +74,9 @@ module-refusal-silent-canary = []
 # Gate canary (syscall-tests `motor_guards`): `khost::admit` does not compare the
 # device generation stamped in the capability with the device's current one.
 device-gen-unchecked-canary = []
+# Gate canary (syscall-tests `motor_guards`): the partner wheel's capability of a
+# pair rule is accepted whatever its device generation.
+device-gen-partner-unchecked-canary = []
 # Gate canary (syscall-tests `motor_guards`, built without CAP_SLOT_EXT): the
 # device generation is compared though no capability carries a stamp.
 device-gen-without-ext-canary = []

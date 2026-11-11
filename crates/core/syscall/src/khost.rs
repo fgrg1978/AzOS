@@ -65,21 +65,31 @@ impl Caller {
 
     /// Does the caller's own table also hold `need` on the kernel-hosted
     /// endpoint `key` that carries `badge` (containment applies to `WRITE`)?
-    /// The other wheel of a pair rule.
-    pub fn also_holds(&self, key: u16, badge: u32, need: CapPerms) -> bool {
-        azos_ipc::cap_store::read_table(self.tid, |t| {
-            azos_ipc::endpoint::table_holds_host_badge_right(t, key, badge, need)
-        })
-        .unwrap_or(false)
+    /// The other wheel of a pair rule. A capability of the device as it was
+    /// (its generation moved, `azos_common::devgen`) counts only when
+    /// `stop_only`: a stale partner may still go toward rest and nothing else.
+    pub fn also_holds(&self, key: u16, badge: u32, need: CapPerms, stop_only: bool) -> bool {
+        if need.contains(CapPerms::WRITE) && azos_ipc::cap::degraded_active() {
+            return false;
+        }
+        self.also_carries(key, badge, need, stop_only)
     }
 
     /// [`also_holds`](Self::also_holds) without the containment step, as
     /// [`holds`](Self::holds) is to [`allows`](Self::allows): the other wheel
     /// of a drivetrain command, whose halt rule refuses motion one level down
     /// and must let a stop through.
-    pub fn also_carries(&self, key: u16, badge: u32, need: CapPerms) -> bool {
+    pub fn also_carries(&self, key: u16, badge: u32, need: CapPerms, stop_only: bool) -> bool {
         azos_ipc::cap_store::read_table(self.tid, |t| {
-            azos_ipc::endpoint::table_holds_host_badge_right_uncontained(t, key, badge, need)
+            t.handles_where(azos_abi::cap::ty::ENDPOINT, |r, b, perms| {
+                b == badge && perms.contains(need) && azos_ipc::endpoint::host_key_of_ref(r) == Some(key)
+            })
+            .any(|h| {
+                // Canary `device-gen-partner-unchecked-canary`: any generation.
+                stop_only
+                    || cfg!(feature = "device-gen-partner-unchecked-canary")
+                    || t.ext_of(h).is_some_and(|e| !device_moved(key, &e))
+            })
         })
         .unwrap_or(false)
     }
