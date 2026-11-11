@@ -12884,6 +12884,7 @@ host_job host_canary_row "tcp: cookie budget canary" net-tests tcp-cookie-unbudg
 # does not land on an IPv4 socket.
 host_job host_canary_row "udp: connected peer canary" net-tests udp-any-source-canary a_connected_udp_socket_takes_datagrams_only_from_its_peer
 host_job host_canary_row "udp: family canary" net-tests udp-any-source-canary an_ipv6_datagram_does_not_reach_an_ipv4_socket
+host_job host_canary_row "ip: forwarded options canary" net-tests forward-ip-options-canary a_forwarded_packet_carries_no_source_route
 # The egress gate is asked again when the owner's envelope level is tighter than when a destination was
 # cleared, and for a connection a peer opened (socket.rs `egress_owner`, `socket_accept_owned`).
 host_job host_canary_row "envelope: level change canary" net-tests egress-level-cache-canary a_tighter_envelope_level_asks_the_gate_again

@@ -304,6 +304,48 @@ fn a_packet_for_another_network_is_routed_between_interfaces() {
     assert!(nothing_on_the_wire(), "a host drops a packet that is not for it");
 }
 
+/// Put `opts` (a multiple of four bytes) into the header of `p` and fix the
+/// lengths and the header checksum.
+fn with_options(p: &[u8], opts: &[u8]) -> Vec<u8> {
+    assert_eq!(opts.len() % 4, 0);
+    let mut q = p[..20].to_vec();
+    q.extend_from_slice(opts);
+    q.extend_from_slice(&p[20..]);
+    q[0] = 0x40 | (5 + opts.len() / 4) as u8;
+    let total = q.len() as u16;
+    q[2..4].copy_from_slice(&total.to_be_bytes());
+    q[10] = 0;
+    q[11] = 0;
+    let c = rfc1071(&[&q[..20 + opts.len()]]);
+    q[10..12].copy_from_slice(&c.to_be_bytes());
+    q
+}
+
+/// **Discriminates.** A router does not relay a source route, a record route
+/// or a timestamp request: the packet is refused and counted. Padding and
+/// Router Alert go on. **Canary** `forward-ip-options-canary`: the source
+/// route is relayed, red.
+#[test]
+fn a_forwarded_packet_carries_no_source_route() {
+    let _g = begin();
+    nat::reset_for_test(false);
+    let p = udp(HOST, REMOTE, 5000, 53, b"query");
+    let lsrr = with_options(&p, &[0x83, 7, 4, 10, 9, 9, 9, 0]);
+    raw::reset();
+    let before = filter::stats().refused;
+    from_lan(&lsrr);
+    assert!(nothing_on_the_wire(), "a source-routed packet was relayed");
+    assert_eq!(filter::stats().refused, before + 1, "and the refusal is counted");
+    for opt in [[0x07u8, 7, 4, 0, 0, 0, 0, 0], [0x44, 4, 5, 0, 0, 0, 0, 0]] {
+        from_lan(&with_options(&p, &opt));
+        assert!(nothing_on_the_wire(), "an option {:#x} was relayed", opt[0]);
+    }
+    let f = out_via_wan(&with_options(&p, &[1, 1, 1, 0]));
+    assert_eq!(f.pkt.dst(), REMOTE, "padding does not stop a packet");
+    let f = out_via_wan(&with_options(&p, &[0x94, 4, 0, 0]));
+    assert_eq!(f.pkt.dst(), REMOTE, "nor does Router Alert");
+}
+
 /// **Discriminates.** The reverse direction routes too: a packet from the
 /// uplink for a LAN host (no NAT) leaves on eth0 to the host's MAC.
 #[test]

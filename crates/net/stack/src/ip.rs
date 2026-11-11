@@ -1141,6 +1141,27 @@ fn icmp_error(ing: &Iface, typ: u8, code: u8, rest: [u8; 4], offender: &[u8]) {
     let _ = send(&ing.mac, &ing.ip, &src, IP_PROTO_ICMP, &icmp[..len]);
 }
 
+/// Whether the options of a header are ones a router may carry on: padding
+/// and Router Alert. A source route, record route or timestamp is not.
+fn forwardable_options(opts: &[u8]) -> bool {
+    if cfg!(feature = "forward-ip-options-canary") {
+        return true;
+    }
+    const EOL: u8 = 0;
+    const NOP: u8 = 1;
+    const ROUTER_ALERT: u8 = 0x94;
+    let mut i = 0;
+    while i < opts.len() {
+        match opts[i] {
+            EOL => return true,
+            NOP => i += 1,
+            ROUTER_ALERT => i += 4,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Count and record a packet `forward` decided not to route.
 fn refuse_forward(packet: &[u8], in_mac: &[u8; 6], ing: &Iface) {
     super::filter::refuse(super::filter::Hook::Forward, super::filter::Verdict::Drop, packet, in_mac, &ing.ip);
@@ -1178,6 +1199,10 @@ fn forward(pkt: &[u8], in_mac: &[u8; 6], answer: bool) {
     // delivered locally either: the stack does not use the weak host model). A
     // LAN host aiming at the uplink's address is the hairpin case.
     if !answer && (!routable_unicast(&dst) || iface_owning(&dst).is_some()) {
+        refuse_forward(pkt, in_mac, &ing);
+        return;
+    }
+    if !forwardable_options(&pkt[IpHdr::MIN_SIZE..ihl]) {
         refuse_forward(pkt, in_mac, &ing);
         return;
     }
