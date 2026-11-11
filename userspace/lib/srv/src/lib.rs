@@ -66,6 +66,9 @@ pub trait Kernel {
     fn reply(&mut self, handle: u64, rep: &MsgDesc) -> isize;
     /// A wait failed: back off before the next one rather than spin.
     fn pause(&mut self) {}
+    /// The first reply this server made was refused (`code`): say so where
+    /// the server's output goes. Once per server, not per reply.
+    fn reply_failed(&mut self, _handle: u64, _code: isize) {}
 }
 
 /// A server's entry points, one per kind of source.
@@ -118,12 +121,19 @@ pub struct Server<K: Kernel> {
     owed: bool,
     /// No source but the calls: the turn sleeps in the accept, not on a port.
     calls_only: bool,
+    /// Replies the kernel refused: the caller of each still waits.
+    reply_errors: u32,
 }
 
 impl<K: Kernel> Server<K> {
+    /// Replies the kernel refused so far.
+    pub const fn reply_errors(&self) -> u32 {
+        self.reply_errors
+    }
+
     /// A server whose calls and other sources are bound to one port.
     pub const fn new(kernel: K) -> Self {
-        Self { kernel, owed: false, calls_only: false }
+        Self { kernel, owed: false, calls_only: false, reply_errors: 0 }
     }
 
     /// A server with no source but its calls: each turn sleeps in the accept
@@ -132,7 +142,7 @@ impl<K: Kernel> Server<K> {
     /// still runs before each sleep; only its work is done, the sleep is the
     /// accept's.
     pub const fn calls_only(kernel: K) -> Self {
-        Self { kernel, owed: false, calls_only: true }
+        Self { kernel, owed: false, calls_only: true, reply_errors: 0 }
     }
 
     /// Wait once (only poll while calls are owed or the handler has work
@@ -229,7 +239,17 @@ impl<K: Kernel> Server<K> {
                 MsgDesc { version: MSG_VERSION, ..MsgDesc::default() }
             };
             h.call(&mut self.kernel, handle, &req, &mut rep);
-            let _ = self.kernel.reply(handle, &rep);
+            // A refused reply leaves its caller blocked on a call the server
+            // thinks it answered: counted, said once, and a bug in a debug
+            // build. Canary `reply-error-ignored-canary` (host): ignored.
+            let rc = self.kernel.reply(handle, &rep);
+            if rc != 0 && !cfg!(feature = "reply-error-ignored-canary") {
+                self.reply_errors = self.reply_errors.saturating_add(1);
+                if self.reply_errors == 1 {
+                    self.kernel.reply_failed(handle, rc);
+                }
+                debug_assert!(false, "azos_srv: a reply was refused, its caller waits for ever");
+            }
             if req.flags & MSG_MORE == 0 {
                 self.owed = false;
                 return n + 1;

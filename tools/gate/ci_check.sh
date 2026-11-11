@@ -12850,6 +12850,7 @@ host_job host_canary_row "srv: call signal canary" srv-tests port-calls-canary a
 host_job host_canary_row "srv: batch canary" srv-tests batch-canary neither_calls_nor_interrupts_starve_the_other
 host_job host_canary_row "srv: owed calls canary" srv-tests owed-drop-canary a_refused_accept_keeps_the_calls_owed
 host_job host_canary_row "srv: reply version canary" srv-tests reply-version-canary a_handler_that_sets_no_version_is_still_answered
+host_job host_canary_row "srv: refused reply canary" srv-tests reply-error-ignored-canary a_refused_reply_is_reported
 # SLAAC (crates/net/stack/src/ipv6.rs, RFC 4862): Duplicate Address Detection
 # and the valid-lifetime rule of §5.5.3 (e); each canary takes one out.
 # std's `TcpListener::bind` of a taken port is `AddrInUse` because `NODE_LISTEN`

@@ -31,6 +31,10 @@ impl Kernel for Calls {
 
     /// The accept came back with nothing (its wakes ran out): let the
     /// others run, then sleep in it again.
+    fn reply_failed(&mut self, _handle: u64, _code: isize) {
+        sys::println(b"[srv] a reply was refused by the kernel: its caller waits");
+    }
+
     fn pause(&mut self) {
         sys::yield_now();
     }

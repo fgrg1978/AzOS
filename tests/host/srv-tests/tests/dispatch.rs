@@ -38,6 +38,10 @@ struct Fake {
     deadlines: Vec<u64>,
     /// Accepts to refuse (`-EFAULT`) before the next one is served.
     refuse: usize,
+    /// Replies to refuse (`-EINVAL`) before the next one is answered.
+    refuse_replies: usize,
+    /// What `reply_failed` was told.
+    reported: Vec<isize>,
 }
 
 fn ev(source_type: u8, key: u64) -> Event {
@@ -97,6 +101,10 @@ impl Kernel for Fake {
         Ok(Some(h))
     }
 
+    fn reply_failed(&mut self, _handle: u64, code: isize) {
+        self.reported.push(code);
+    }
+
     /// The host cannot sleep: the accept that would, returns.
     fn accept_blocking(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, isize> {
         let taken = self.accept(req);
@@ -108,6 +116,10 @@ impl Kernel for Fake {
 
     fn reply(&mut self, handle: u64, rep: &MsgDesc) -> isize {
         // The kernel's `xfers` check of `SYS_IPC_REPLY`: no answer, `-EINVAL`.
+        if self.refuse_replies > 0 {
+            self.refuse_replies -= 1;
+            return -22;
+        }
         if rep.version != MSG_VERSION {
             return -22;
         }
@@ -258,6 +270,23 @@ fn a_handler_that_sets_no_version_is_still_answered() {
     s.srv.turn(&mut s.h);
     assert_eq!(s.h.calls, [7]);
     assert_eq!(s.answer(0, h), Some(8), "the call was accepted and its reply refused");
+}
+
+/// A reply the kernel refuses leaves its caller waiting, so the runtime counts
+/// it and says so once, however many follow (and trips a debug assertion,
+/// caught here). **Canary** `reply-error-ignored-canary`: nothing is counted or
+/// said.
+#[test]
+fn a_refused_reply_is_reported() {
+    let mut s = Scene::new(17);
+    s.srv.kernel.refuse_replies = 2;
+    let _ = s.call(0, 1);
+    let _ = s.call(1, 2);
+    for _ in 0..2 {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.srv.turn(&mut s.h)));
+    }
+    assert_eq!(s.srv.reply_errors(), 2, "both refused replies are counted");
+    assert_eq!(s.srv.kernel.reported, [-22], "and the first is reported, once");
 }
 
 /// Calls are served in the order they were queued, all of them on one

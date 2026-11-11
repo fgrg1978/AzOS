@@ -30,5 +30,7 @@ batch-canary = ["azos_srv/batch-canary"]
 owed-drop-canary = ["azos_srv/owed-drop-canary"]
 # The reply a handler fills starts with version 0: a_handler_that_sets_no_version_is_still_answered.
 reply-version-canary = ["azos_srv/reply-version-canary"]
+# A refused reply is not counted or reported: a_refused_reply_is_reported.
+reply-error-ignored-canary = ["azos_srv/reply-error-ignored-canary"]
 
 [workspace]

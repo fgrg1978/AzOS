@@ -88,6 +88,10 @@ impl Kernel for Port {
         reply(handle, rep)
     }
 
+    fn reply_failed(&mut self, _handle: u64, _code: isize) {
+        sys::println(b"[srv] a reply was refused by the kernel: its caller waits");
+    }
+
     fn pause(&mut self) {
         sys::sleep(PAUSE_MS);
     }
