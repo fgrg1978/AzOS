@@ -156,11 +156,11 @@ pub use pure::{
 /// streams the hash and this is the only size ceiling in the OTA path.
 pub const OTA_MAX_IMAGE_SIZE: usize = azos_limits::OTA_MAX_IMAGE_SIZE_BYTES;
 
-#[cfg(feature = "boot-slots")]
 /// Bytes of the signature file that follows an image on the wire (header flag
 /// [`OTA_FLAG_SIGNED`]).
 pub const OTA_SIDECAR_LEN: usize = azos_crypto::sig::RSIG_FILE_MAX;
 
+#[cfg(feature = "boot-slots")]
 pub use secure_boot::{secure_boot_steer_to_recovery, RecoverySteer};
 
 pub use secure_boot::{
