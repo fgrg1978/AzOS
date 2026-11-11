@@ -6,7 +6,8 @@
 # config/Kconfig hides the Robot menu
 # with `visible if`, not wrapped in `if USE_ROBOT`: a hidden option keeps
 # its unconditional default, so the integers below are written to .config in
-# every domain, and a hidden `bool` that is n reaches azos_limits as
+# every domain (ROBOT_TYPE_ID, read by robot code only, is the exception: it
+# depends on USE_ROBOT), and a hidden `bool` that is n reaches azos_limits as
 # `false` (crates/core/limits/build.rs fills in every hideable bool that
 # .config leaves out). Wrapping in `if` would drop the integers from a
 # Generic .config instead.
@@ -70,6 +71,7 @@ endchoice
 
 config ROBOT_TYPE_ID
     int
+    depends on USE_ROBOT
     default 1 if ROBOT_DRONE
     default 2 if ROBOT_HUMANOID
     default 3 if ROBOT_ACKERMANN
@@ -78,8 +80,8 @@ config ROBOT_TYPE_ID
       The robot type as the safety layer numbers it (ROBOT_TYPE_* in
       crates/domains/robot/behavior/src/safety.rs and companion_protocol.rs):
       0 wheeled, 1 drone, 2 humanoid, 3 ackermann. No prompt: derived from
-      the choice above, and 0 in every other domain, so a non-robot image
-      keeps the starting type every image had before.
+      the choice above. It exists only in the robot domain: no other image
+      carries a robot type.
 
 # ---------------------------------------------------------------------------
 # Safety layer and motor control loop
@@ -496,6 +498,7 @@ config RC_INPUT
 
 config RC_FAILSAFE_ESTOP
     bool "RC link loss latches the e-stop"
+    depends on USE_ROBOT
     default n if ROBOT_DRONE
     default y
     help
