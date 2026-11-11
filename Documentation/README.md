@@ -79,6 +79,7 @@ and its limits. Authors start from the two templates.
 | [design/safety-coding-standard.md](design/safety-coding-standard.md) | Rules SC-1 to SC-10 for the safety and control path. |
 | [design/energy-aware-scheduling.md](design/energy-aware-scheduling.md) | Wake placement, frequency and idle depth under the energy model. |
 | [design/absolute-sleep.md](design/absolute-sleep.md) | `SYS_SLEEP_UNTIL` and drift-free periodic wakeups. |
+| [design/effect-leases.md](design/effect-leases.md) | Effect leases: a non-Safe effect that falls back to a Safe op when its holder stops renewing. |
 | [design/trap-and-switch-cost.md](design/trap-and-switch-cost.md) | The cost of traps and address-space switches and how it is kept small. |
 | [design/page-size.md](design/page-size.md) | The base page per ISA and the larger-translation mechanisms. |
 | [design/lx-driver-slices.md](design/lx-driver-slices.md) | Linux driver slices in ring 3: the module sources each needs and what running the ext4 module set in a ring-3 server requires. |
