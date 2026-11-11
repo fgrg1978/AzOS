@@ -251,6 +251,7 @@ dependencies = [
  "azos_abi",
  "azos_crypto",
  "azos_decision",
+ "azos_devif",
  "azos_hwbus",
  "azos_limits",
 ]
