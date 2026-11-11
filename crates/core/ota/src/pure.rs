@@ -671,20 +671,29 @@ pub enum RecvRefusal {
     /// This boot has not been confirmed and still may be: the install would
     /// move the record under the confirmation that is yet to come.
     BootUnconfirmed,
+    /// The slot that ran is not the one the record names active (or is not
+    /// known): the record's inactive slot may be the image executing now.
+    RecordNotRunning,
 }
 
 /// May the kernel-only receive replace the inactive slot now? The guards of the
 /// whole-system switch ([`ota_update_allowed_pure`] and `BootUnconfirmed`),
 /// minus the floors the receive judges from the signed image. A boot whose
-/// attempts are exhausted (safe mode) never confirms, so its unconfirmed mark
-/// is no reason to refuse: the install is what takes the device out of it.
+/// attempts are exhausted (safe mode) never confirms, so its unconfirmed mark is
+/// no reason to refuse: the install is what takes the device out of it.
+/// `running` is the slot whose image ran this boot, `None` when the boot could
+/// not say (a loader that disagreed with the record).
 pub fn ota_recv_allowed_pure(
     meta: &BootMeta,
     boot_unconfirmed: bool,
     max_attempts: u32,
+    running: Option<u8>,
 ) -> Result<(), RecvRefusal> {
     if cfg!(feature = "update-canary-recv-guards") {
         return Ok(());
+    }
+    if running != Some(meta.active_slot) {
+        return Err(RecvRefusal::RecordNotRunning);
     }
     if meta.active_slot != meta.last_good {
         return Err(RecvRefusal::TrialPending);
@@ -702,26 +711,42 @@ pub enum RunningSlot {
     Attested(u8),
     /// The loader named a slot the record does not: the record is not what ran.
     Mismatch { loader: u8, record: u8 },
+    /// The loader named nothing and the build says its loader always does
+    /// (Kconfig `OTA_LOADER_ATTESTS_SLOT`): treated as a mismatch, the slot that
+    /// ran is unknown.
+    Missing(u8),
     /// The loader named nothing (a direct kernel boot, a loader that predates
-    /// the argument): the record is all there is.
+    /// the argument) and the build does not require it: the record is all there is.
     Unattested(u8),
 }
 
 impl RunningSlot {
-    /// The slot whose image ran.
+    /// The slot whose image the boot gate judges.
     #[must_use]
     pub fn slot(self) -> u8 {
         match self {
-            RunningSlot::Attested(s) | RunningSlot::Unattested(s) => s,
+            RunningSlot::Attested(s) | RunningSlot::Unattested(s) | RunningSlot::Missing(s) => s,
             RunningSlot::Mismatch { loader, .. } => loader,
+        }
+    }
+
+    /// The slot the boot may confirm: only one the record and the loader (or a
+    /// build that does not ask for the loader) agree ran.
+    #[must_use]
+    pub fn confirmable(self) -> Option<u8> {
+        match self {
+            RunningSlot::Attested(s) | RunningSlot::Unattested(s) => Some(s),
+            RunningSlot::Mismatch { .. } | RunningSlot::Missing(_) => None,
         }
     }
 }
 
 /// Compare the slot the loader says it loaded with the record's `active_slot`.
+/// `require`: the loader of this build always names it.
 #[must_use]
-pub fn ota_running_slot_pure(record_active: u8, loader: Option<u8>) -> RunningSlot {
+pub fn ota_running_slot_pure(record_active: u8, loader: Option<u8>, require: bool) -> RunningSlot {
     match loader {
+        None if require => RunningSlot::Missing(record_active),
         None => RunningSlot::Unattested(record_active),
         Some(l) if l == record_active || cfg!(feature = "update-canary-running-slot") => RunningSlot::Attested(record_active),
         Some(l) => RunningSlot::Mismatch { loader: l, record: record_active },
@@ -733,7 +758,7 @@ pub fn ota_running_slot_pure(record_active: u8, loader: Option<u8>) -> RunningSl
 #[must_use]
 pub fn ota_loader_slot_pure(cmdline: &[u8]) -> Option<u8> {
     let mut found = None;
-    for w in cmdline.split(|&b| b == b' ') {
+    for w in cmdline.split(|&b| b == b' ' || b == 0) {
         if let Some(v) = w.strip_prefix(b"azos.slot=") {
             found = match v {
                 b"a" => Some(SLOT_A),

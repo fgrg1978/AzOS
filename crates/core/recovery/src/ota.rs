@@ -100,6 +100,11 @@ fn cmd_ota_rollback() {
                  (bad_slots={:#04x}). Install a signed image instead.",
                 azos_ota::ota_slot_char(slot), bad);
         }
+        families::Rollback::BelowFloor(slot) => {
+            azos_drv_sys::kconsoleln!(
+                "[OTA] REFUSED: slot {} is below an anti-rollback floor and would be refused at boot.",
+                azos_ota::ota_slot_char(slot));
+        }
         families::Rollback::Done(old, new) => {
             azos_drv_sys::kconsoleln!("[OTA] Rolled back: {} → {} (reboot to apply)",
                 azos_ota::ota_slot_char(old), azos_ota::ota_slot_char(new));

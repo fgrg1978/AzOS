@@ -294,6 +294,9 @@ pub enum BootTrustReason {
     /// The signature holds, but the slot's signed version (or its set's epoch)
     /// is below an anti-rollback floor: an older image put back on the volume.
     BelowFloor,
+    /// The loader's account of the slot it loaded does not match, or is missing
+    /// where the build requires it: the verified file may not be the image running.
+    LoaderSlot,
 }
 
 impl BootTrustReason {
@@ -310,6 +313,7 @@ impl BootTrustReason {
                 "image size on disk does not match the signed manifest's payload_size",
             BootTrustReason::SignatureInvalid     => "signature invalid for image contents",
             BootTrustReason::BelowFloor           => "signed version or epoch below the anti-rollback floor",
+            BootTrustReason::LoaderSlot           => "the loader's slot does not match the record",
         }
     }
 }

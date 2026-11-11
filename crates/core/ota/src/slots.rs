@@ -226,6 +226,14 @@ pub fn ota_set_loader_slot(slot: Option<u8>) {
     LOADER_SLOT.store(slot.map_or(SLOT_UNKNOWN, u32::from), Ordering::Release);
 }
 
+/// The slot whose image ran this boot, when the record and the loader agree.
+fn running_slot() -> Option<u8> {
+    match RUNNING_SLOT.load(Ordering::Acquire) {
+        SLOT_UNKNOWN => None,
+        r => Some(r as u8),
+    }
+}
+
 /// Is this boot's unconfirmed mark still outstanding?
 #[must_use]
 pub fn ota_boot_unconfirmed() -> bool {
@@ -246,10 +254,7 @@ pub fn ota_mark_boot_good() {
     let _g = MetaRmw::take();
     let packed = UNCONFIRMED.load(Ordering::Acquire);
     let recorded = (packed != 0).then(|| ((packed >> 32) as u8, packed as u32));
-    let running = match RUNNING_SLOT.load(Ordering::Acquire) {
-        SLOT_UNKNOWN => None,
-        r => Some(r as u8),
-    };
+    let running = running_slot();
     let mut meta = ota_read_boot_meta();
     if let Err(why) = ota_confirm_boot_pure(&mut meta, recorded, running) {
         azos_drv_sys::kerr!(
@@ -276,7 +281,7 @@ pub fn ota_recv_guard() -> Result<(), RecvRefusal> {
     let _g = MetaRmw::take();
     let meta = ota_read_boot_meta();
     ota_recv_allowed_pure(
-        &meta, ota_boot_unconfirmed(), CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed))
+        &meta, ota_boot_unconfirmed(), CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed), running_slot())
 }
 
 /// The record side of a kernel-only install: under the lock the confirmation
@@ -292,7 +297,7 @@ pub fn ota_commit_kernel_install(
     let _g = MetaRmw::take();
     let mut meta = ota_read_boot_meta();
     ota_recv_allowed_pure(
-        &meta, ota_boot_unconfirmed(), CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed))?;
+        &meta, ota_boot_unconfirmed(), CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed), running_slot())?;
     ota_kernel_install_pure(&mut meta, target, fw_version, authenticated, image_size, image_crc);
     ota_write_boot_meta(&meta);
     ota_apply_meta(&meta);
@@ -377,6 +382,8 @@ pub struct BootValidation {
     pub outcome: BootValidateOutcome,
     /// `max_attempts` the FSM ran with.
     pub max_attempts: u32,
+    /// What the loader said about the slot it loaded, against the record.
+    pub attested: pure::RunningSlot,
 }
 
 /// Boot-time OTA validation: increment `boot_count`, rollback if stuck.
@@ -401,14 +408,21 @@ pub fn ota_boot_validate() -> BootValidation {
     let attested = pure::ota_running_slot_pure(record_slot, match LOADER_SLOT.load(Ordering::Acquire) {
         SLOT_UNKNOWN => None,
         l => Some(l as u8),
-    });
+    }, cfg!(feature = "loader-attests-slot"));
     let running_slot = attested.slot();
-    RUNNING_SLOT.store(u32::from(running_slot), Ordering::Release);
+    // Only a slot the record and the loader agree ran can be confirmed, and the
+    // kernel-only receive compares the record against it: on a disagreement the
+    // boot does not know which image executes.
+    RUNNING_SLOT.store(attested.confirmable().map_or(SLOT_UNKNOWN, u32::from), Ordering::Release);
     match attested {
         pure::RunningSlot::Mismatch { loader, record } => azos_drv_sys::kerr!(
             "[OTA] The loader ran slot {} but BOOTMETA names slot {}: this boot is judged as slot {} \
              and will not be confirmed",
             ota_slot_char(loader), ota_slot_char(record), ota_slot_char(loader)),
+        pure::RunningSlot::Missing(record) => azos_drv_sys::kerr!(
+            "[OTA] The loader did not name the slot it loaded but this build requires it: BOOTMETA names slot {}, \
+             this boot is judged as that slot and will not be confirmed",
+            ota_slot_char(record)),
         pure::RunningSlot::Unattested(_) => azos_drv_sys::kprintln!(
             "[OTA] The loader did not name the slot it loaded: the running slot is taken from BOOTMETA"),
         pure::RunningSlot::Attested(_) => {}
@@ -447,7 +461,7 @@ pub fn ota_boot_validate() -> BootValidation {
     let recorded = ota_read_boot_meta().boot_count == meta.boot_count;
     // A boot whose loader ran another slot than the record names confirms
     // nothing: there is no mark of its own to compare against.
-    if recorded && meta.boot_count != 0 && !matches!(attested, pure::RunningSlot::Mismatch { .. }) {
+    if recorded && meta.boot_count != 0 && attested.confirmable().is_some() {
         UNCONFIRMED.store(
             (u64::from(meta.active_slot) << 32) | u64::from(meta.boot_count),
             Ordering::Release);
@@ -464,7 +478,7 @@ pub fn ota_boot_validate() -> BootValidation {
         ota_slot_char(meta.last_good),
         meta.bad_slots);
 
-    BootValidation { meta, running_slot, prior_unconfirmed, fresh, recorded, outcome, max_attempts }
+    BootValidation { meta, running_slot, prior_unconfirmed, fresh, recorded, outcome, max_attempts, attested }
 }
 
 // ── Whole-system update: the switch (called by whoever holds the authority) ──

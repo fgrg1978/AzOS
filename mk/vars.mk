@@ -833,6 +833,9 @@ endef
 # embeds PROD_PUBKEY_PATH, default tools/keys/prod_pub.bin): it must be there,
 # 32 bytes and not zero (tools/sign/check_prod_key.sh), or the image would trust
 # nothing without saying so. A development image (BUILD_TYPE=DEV) is not asked.
+# The fleet's topology key (TOPOLOGY_PUBKEY_PATH) is refused too when it equals any
+# tools/keys/*_pub.bin but prod_pub.bin (crates/core/ota/release_key.rs): a fleet key
+# kept in tools/keys must be prod_pub.bin, or live outside that directory.
 define require_prod_key
 	$(if $(BOARD_DEV),,@bash tools/sign/check_prod_key.sh "$(or $(PROD_PUBKEY_PATH),tools/keys/prod_pub.bin)" >/dev/null || { echo "[$(1)] refusing: no usable fleet update key (PROD_PUBKEY_PATH, default tools/keys/prod_pub.bin); build the development image with BUILD_TYPE=DEV."; exit 1; })
 endef

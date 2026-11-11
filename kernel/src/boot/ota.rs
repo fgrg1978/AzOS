@@ -283,8 +283,17 @@ pub(crate) fn boot_validate_and_verify_slots() {
     // that bring-up and before any `task_create`. Moving either call
     // site past SMP bring-up breaks that invariant, so don't.
     let slot_char = azos_ota::ota_slot_char(active_slot);
-    let (boot_trust, boot_trust_reason, floor_refusal) =
+    let (mut boot_trust, mut boot_trust_reason, floor_refusal) =
         azos_ota::secure_boot_verify_slot_floored(active_slot, &boot_meta);
+    // Where the loader must name the slot and says nothing, it is open which
+    // image executes: not a verified boot. (A disagreement is judged on the
+    // slot the loader named, which is the one verified here.)
+    if matches!(validation.attested, azos_ota::RunningSlot::Missing(_))
+        && boot_trust == azos_ota::BootTrust::Verified
+    {
+        boot_trust = azos_ota::BootTrust::Failed;
+        boot_trust_reason = azos_ota::BootTrustReason::LoaderSlot;
+    }
     if let Some(why) = floor_refusal {
         azos_drv_sys::kerr!("[SECURE-BOOT] slot {} is signed but refused: {:?}", slot_char, why);
     }

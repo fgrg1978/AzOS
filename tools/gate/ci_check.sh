@@ -5614,6 +5614,48 @@ seclog_row() { # seclog_row <riscv64|aarch64> <pass|tamper>
     ok; rm -rf "$work"
 }
 
+# The slot the loader ran is not the slot BOOTMETA names (`azos.slot=` on the kernel
+# command line, put there by U-Boot's boot.cmd): the boot says so and is never
+# confirmed. QEMU boots `-kernel` with `-append azos.slot=b` on a fresh volume,
+# whose record names A; after OTA_BOOT_GOOD_DELAY_S + the boot must not have marked
+# itself good. The control is every other OTA row: the same boot without the
+# argument confirms (`Boot marked good (slot=A)`).
+# Canary: `update-canary-running-slot` (host suite row "ota: loader slot canary").
+ota_loader_slot_row() { # ota_loader_slot_row <riscv64|aarch64>
+    local isa="$1" label="$1: OTA loader slot mismatch"
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    local work="$CI_LOG_DIR/otae2e-$isa-loaderslot" kern disk log
+    rm -rf "$work"; mkdir -p "$work"
+    kern="$work/kernel"; disk="$work/disk.img"; log="$work/boot.log"
+    if [ "$isa" = riscv64 ]; then
+        if ! kbuild "qemu"; then bad; echo "      riscv64 kernel (--features qemu) did not build"; return; fi
+        cp "$KERNEL" "$kern"
+        rm -f $AZOS_OUT/build/disk.img; make_disk $AZOS_OUT/build/disk.img; cp $AZOS_OUT/build/disk.img "$disk"
+    else
+        if ! a64_kbuild "qemu"; then bad; echo "      aarch64 kernel (--features qemu) did not build"; return; fi
+        cp "$A64_IMG" "$kern"
+        rm -f $AZOS_OUT/build/disk-aarch64.img; make_disk $AZOS_OUT/build/disk-aarch64.img; cp $AZOS_OUT/build/disk-aarch64.img "$disk"
+    fi
+    par_ready
+    if ! OTAE2E_APPEND="azos.slot=b" otae2e_qemu "$isa" "$kern" "$disk" "$log"; then
+        bad; echo "      QEMU did not start (log: $log)"; return
+    fi
+    if ! otae2e_wait "$log" '\[OTA\] Boot NOT confirmed' 150; then
+        otae2e_stop; bad; echo "      the boot never said it was not confirmed:"
+        grep -a "OTA\]" "$log" | tr -d '\r' | sed -n '1,12p' | sed 's/^/        /'
+        echo "      log kept: $log"; return
+    fi
+    otae2e_stop
+    if ! grep -aqE '\[OTA\] The loader ran slot B but BOOTMETA names slot A' "$log" \
+       || grep -aqF '[OTA] Boot marked good' "$log" || otae2e_trap "$log"; then
+        bad; echo "      the mismatch was not reported, or the boot was confirmed:"
+        grep -a "OTA\]" "$log" | tr -d '\r' | sed -n '1,12p' | sed 's/^/        /'
+        echo "      log kept: $log"; return
+    fi
+    ok; rm -rf "$work"
+}
+
 ota_rollback_row() { # ota_rollback_row <riscv64|aarch64>
     local isa="$1" label="$1: OTA bad update rolls back"
     printf "  %-26s" "${label}..."
@@ -10210,6 +10252,7 @@ a64_kbuild "qemu" >/dev/null
 par "aarch64: OTA forged update refused" ota_update_row aarch64 forged
 a64_kbuild "qemu" >/dev/null
 par "aarch64: OTA bad update rolls back" ota_rollback_row aarch64
+par "aarch64: OTA loader slot mismatch" ota_loader_slot_row aarch64
 par "aarch64: records read back from logd" records_logd_row aarch64 pass
 par "aarch64: records logd drops a stale sequence" records_logd_row aarch64 stale
 par "aarch64: sealed security log verified" seclog_row aarch64 pass
@@ -10969,6 +11012,7 @@ kbuild "qemu"
 par "riscv64: OTA forged update refused" ota_update_row riscv64 forged
 kbuild "qemu"
 par "riscv64: OTA bad update rolls back" ota_rollback_row riscv64
+par "riscv64: OTA loader slot mismatch" ota_loader_slot_row riscv64
 par "riscv64: records read back from logd" records_logd_row riscv64 pass
 par "riscv64: records logd drops a stale sequence" records_logd_row riscv64 stale
 par "riscv64: sealed security log verified" seclog_row riscv64 pass
@@ -12901,6 +12945,7 @@ host_job host_canary_row "envelope: switch canary" ota-tests update-canary-apply
 host_job host_canary_row "ota: confirm slot canary" ota-tests update-canary-confirm-slot a_mark_after_a_kernel_install_confirms_nothing
 host_job host_canary_row "ota: recv trial canary" ota-tests update-canary-recv-guards a_receive_during_a_trial_is_refused
 host_job host_canary_row "ota: recv unconfirmed canary" ota-tests update-canary-recv-guards a_receive_before_the_boot_is_confirmed_is_refused
+host_job host_canary_row "ota: record not running canary" ota-tests update-canary-recv-guards a_receive_on_a_boot_whose_record_did_not_run_is_refused
 host_job host_canary_row "ota: loader slot canary" ota-tests update-canary-running-slot a_boot_the_loader_ran_elsewhere_is_not_confirmed
 host_job host_canary_row "ota: boot floor canary" ota-tests update-canary-boot-floor an_older_signed_slot_put_back_is_refused_at_boot
 host_job host_canary_row "ota: hardware floor canary" ota-tests update-canary-boot-floor a_rolled_back_record_does_not_lower_the_floor_the_boot_asks --test=boot_floor_hardware

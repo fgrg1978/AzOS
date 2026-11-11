@@ -60,16 +60,16 @@ fn an_unrecorded_boot_is_confirmed_only_for_the_slot_that_ran() {
 fn a_receive_during_a_trial_is_refused() {
     let mut meta = booted_a();
     meta.active_slot = SLOT_B; // B on trial, A (the inactive one) is last_good
-    assert_eq!(ota_recv_allowed_pure(&meta, false, 3), Err(RecvRefusal::TrialPending));
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot)), Err(RecvRefusal::TrialPending));
     meta.last_good = SLOT_B;
-    assert_eq!(ota_recv_allowed_pure(&meta, false, 3), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot)), Ok(()));
 }
 
 #[test]
 fn a_receive_before_the_boot_is_confirmed_is_refused() {
     let meta = booted_a();
-    assert_eq!(ota_recv_allowed_pure(&meta, true, 3), Err(RecvRefusal::BootUnconfirmed));
-    assert_eq!(ota_recv_allowed_pure(&meta, false, 3), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot)), Err(RecvRefusal::BootUnconfirmed));
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot)), Ok(()));
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn a_receive_in_safe_mode_is_allowed() {
     let mut meta = booted_a();
     meta.boot_count = 4;
     assert!(ota_boot_exhausted(&meta, 3));
-    assert_eq!(ota_recv_allowed_pure(&meta, true, 3), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot)), Ok(()));
 }
 
 #[test]
@@ -93,10 +93,10 @@ fn the_loader_slot_is_read_from_the_command_line() {
 
 #[test]
 fn a_loader_that_ran_another_slot_is_a_mismatch() {
-    assert_eq!(ota_running_slot_pure(SLOT_B, Some(SLOT_B)), RunningSlot::Attested(SLOT_B));
-    assert_eq!(ota_running_slot_pure(SLOT_B, None), RunningSlot::Unattested(SLOT_B));
+    assert_eq!(ota_running_slot_pure(SLOT_B, Some(SLOT_B), false), RunningSlot::Attested(SLOT_B));
+    assert_eq!(ota_running_slot_pure(SLOT_B, None, false), RunningSlot::Unattested(SLOT_B));
     assert_eq!(
-        ota_running_slot_pure(SLOT_B, Some(SLOT_A)),
+        ota_running_slot_pure(SLOT_B, Some(SLOT_A), false),
         RunningSlot::Mismatch { loader: SLOT_A, record: SLOT_B }
     );
 }
@@ -108,9 +108,10 @@ fn a_boot_the_loader_ran_elsewhere_is_not_confirmed() {
     let mut meta = booted_a();
     meta.active_slot = SLOT_B;
     meta.boot_count = 1;
-    let ran = ota_running_slot_pure(meta.active_slot, Some(SLOT_A)).slot();
-    assert_eq!(ran, SLOT_A);
-    assert!(ota_confirm_boot_pure(&mut meta, None, Some(ran)).is_err());
+    let attested = ota_running_slot_pure(meta.active_slot, Some(SLOT_A), false);
+    assert_eq!(attested.slot(), SLOT_A);
+    assert_eq!(attested.confirmable(), None, "the boot cannot say which image ran");
+    assert!(ota_confirm_boot_pure(&mut meta, None, attested.confirmable()).is_err());
     assert_eq!((meta.last_good, meta.min_fw_version), (SLOT_A, 0));
 }
 
@@ -128,4 +129,38 @@ fn an_older_signed_slot_put_back_is_refused_at_boot() {
     assert_eq!(ota_boot_floor_pure(SLOT_B, 5, 4, 5, 4), Ok(()), "at the floor is allowed");
     assert_eq!(ota_boot_floor_pure(SLOT_A, 6, 0, 5, 4), Ok(()), "a kernel-only slot carries no epoch");
     assert_eq!(ota_boot_floor_pure(SLOT_R, 0, 0, 5, 4), Ok(()), "the recovery slot is exempt");
+}
+
+#[test]
+fn a_receive_on_a_boot_whose_record_did_not_run_is_refused() {
+    // Record: B active, A last_good; the loader ran A, so the record's inactive
+    // slot (A) is the image executing. Nothing may be pushed over it, and the
+    // mark that follows has nothing to confirm.
+    let mut meta = booted_a();
+    meta.active_slot = SLOT_B;
+    meta.last_good = SLOT_B;
+    let attested = ota_running_slot_pure(meta.active_slot, Some(SLOT_A), false);
+    assert_eq!(
+        ota_recv_allowed_pure(&meta, false, 3, attested.confirmable()),
+        Err(RecvRefusal::RecordNotRunning)
+    );
+    let before = meta;
+    assert_eq!(
+        ota_confirm_boot_pure(&mut meta, None, attested.confirmable()),
+        Err(ConfirmRefusal::UnknownRunning)
+    );
+    assert_eq!(meta, before);
+}
+
+#[test]
+fn a_silent_loader_is_a_mismatch_where_the_build_requires_it() {
+    let r = ota_running_slot_pure(SLOT_A, None, true);
+    assert_eq!(r, RunningSlot::Missing(SLOT_A));
+    assert_eq!(r.confirmable(), None);
+    assert_eq!(ota_running_slot_pure(SLOT_A, None, false).confirmable(), Some(SLOT_A));
+}
+
+#[test]
+fn the_loader_slot_is_read_across_nul_separated_arguments() {
+    assert_eq!(ota_loader_slot_pure(b"console=ttyS0\0azos.slot=b\0quiet"), Some(SLOT_B));
 }

@@ -111,6 +111,8 @@ pub enum Rollback {
     Already(u8),
     /// The last good slot failed secure-boot verification: refused.
     BadSlot(u8, u8),
+    /// The last good slot is below an anti-rollback floor: refused.
+    BelowFloor(u8),
 }
 
 /// `ota rollback`. Same refusal as the automatic boot-loop rollback in
@@ -125,6 +127,14 @@ pub fn ota_rollback() -> Rollback {
     }
     if meta.slot_is_bad(meta.last_good) {
         return Rollback::BadSlot(meta.last_good, meta.bad_slots);
+    }
+    // The target is asked the floors the boot will ask of it: a slot below them
+    // would be refused at the next boot, after the record had moved.
+    if azos_ota::ota_boot_floor_pure(
+        meta.last_good, meta.slot_auth_version(meta.last_good), meta.slot_sec_epoch(meta.last_good),
+        meta.min_fw_version, meta.min_sec_epoch,
+    ).is_err() {
+        return Rollback::BelowFloor(meta.last_good);
     }
     let old = meta.active_slot;
     meta.active_slot = meta.last_good;
@@ -174,7 +184,7 @@ pub fn ota(op: u64) -> i64 {
                 0
             }
             Rollback::Already(_) => 1,
-            Rollback::BadSlot(_, _) => errno(Errno::EACCES),
+            Rollback::BadSlot(_, _) | Rollback::BelowFloor(_) => errno(Errno::EACCES),
         },
         OTA_OP_SWITCH => ota_switch(),
         _ => errno(Errno::EINVAL),

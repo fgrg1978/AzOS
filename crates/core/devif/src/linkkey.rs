@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The `LinkKey` interface: the companion link's static keys, for the one ring-3 task
 //! that speaks the link.
 //!

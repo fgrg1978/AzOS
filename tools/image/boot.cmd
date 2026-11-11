@@ -11,18 +11,21 @@
 # `booti` takes the flat KERN_*.BIN because its `_start` opens with the
 # Linux RISC-V Image header (kernel/src/entry/riscv64/asm/boot.S).
 
-# Each booti below tells the kernel which slot it loaded (`azos.slot=` in
-# /chosen/bootargs): the kernel judges the running image by that, not by the
-# BOOTMETA this script read, which can disagree with it.
-setenv base_bootargs "${bootargs}"
-
 echo "[ROTA] Reading boot metadata..."
+# BOOTMETA here is the plain, unauthenticated file: only `active_slot` is taken
+# from it, so nothing else it holds can reach this script's environment.
 if fatload mmc 0:1 ${loadaddr} BOOTMETA 2>/dev/null; then
-    env import -t ${loadaddr} ${filesize}
+    env import -t ${loadaddr} ${filesize} active_slot
 else
     echo "[ROTA] No BOOTMETA found — defaulting to slot A"
     setenv active_slot a
 fi
+
+# Each booti below tells the kernel which slot it loaded (`azos.slot=` in
+# /chosen/bootargs): the kernel judges the running image by that, not by the
+# BOOTMETA this script read, which can disagree with it. The base is taken
+# after the import, so a `bootargs` line in the file is never part of it.
+setenv base_bootargs "${bootargs}"
 
 # Try the active slot first.
 if test "${active_slot}" = "b"; then

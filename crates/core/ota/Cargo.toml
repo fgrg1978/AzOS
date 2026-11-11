@@ -11,6 +11,9 @@ publish = false
 # epoch floor rises) and the update's switch. Without it BOOTMETA is read for
 # its floor only (`ota_floor`).
 boot-slots = []
+# Kconfig OTA_LOADER_ATTESTS_SLOT: the loader always names the slot it loaded
+# (`azos.slot=`); a boot that does not hear it is judged like a mismatch.
+loader-attests-slot = []
 vf2     = []
 k1      = []
 # Force `CFG_SECURE_BOOT_REQUIRE_SIG = 1` at build time. Production / release

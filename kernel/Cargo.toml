@@ -653,6 +653,7 @@ fw-device-tree = []
 # (the slot validation, the boot counter, safe mode, the boot-good mark), and
 # the recovery console's `ota` command and receive task.
 boot-slots = ["azos_ota/boot-slots", "azos_recovery/boot-slots"]
+loader-attests-slot = ["azos_ota/loader-attests-slot"]
 # Kconfig PKG_BOOT_APPLY: the boot-time apply of staged packages
 # (`kernel/src/boot/pkg_boot.rs`, `pkg_apply.rs`).
 pkg-boot-apply = []

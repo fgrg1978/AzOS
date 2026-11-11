@@ -40,6 +40,20 @@ config BOOT_SLOTS
       the recovery console's OTA commands) and the BOOTMETA writes of every
       boot; off, none of it.
 
+config OTA_LOADER_ATTESTS_SLOT
+    # cargo-feature: loader-attests-slot
+    bool "The loader always names the slot it loaded (azos.slot=)"
+    depends on BOOT_SLOTS
+    default y if BOARD_IMAGE
+    help
+      The board's U-Boot script (tools/image/boot.cmd) puts `azos.slot=a|b|r`
+      on the kernel command line. On, a boot that does not hear it is judged
+      like one whose loader ran another slot than BOOTMETA names: the boot is
+      not confirmed, the kernel-only receive refuses, and on a build that
+      enforces secure boot the boot is refused like a bad signature (steered
+      to the recovery slot). Off, a boot with no such argument takes BOOTMETA's
+      slot, which is what a QEMU `-kernel` boot has. Board images start it on.
+
 config IMAGE_TRUST_LOADER
     bool "The loader vouches for the kernel image (no slot image check)"
     depends on !BOOT_SLOTS
