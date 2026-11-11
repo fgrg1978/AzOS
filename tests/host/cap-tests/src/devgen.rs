@@ -10,8 +10,7 @@ use azos_common::devgen;
 use crate::cap::CapExt;
 
 /// A device never bumped reads 0, a bump moves its generation by one and no
-/// other device's, a controller is one unit for every pin of a GPIO badge, and
-/// the generation skips 0 when it wraps (0 is what a capability granted before
+/// other device's, and the generation skips 0 when it wraps (0 is what a capability granted before
 /// any bump carries, and an entry's absence).
 #[test]
 fn a_bump_moves_one_device_and_the_generation_skips_zero() {
@@ -19,10 +18,7 @@ fn a_bump_moves_one_device_and_the_generation_skips_zero() {
     assert_eq!(devgen::bump(200, 5), Some(1));
     assert_eq!(devgen::bump(200, 5), Some(2));
     assert_eq!((devgen::current(200, 5), devgen::current(200, 6), devgen::current(201, 5)), (2, 0, 0));
-    // GPIO: `controller << 8 | pin`; the unit is the controller.
-    assert_eq!(devgen::bump(devgen::KEY_GPIO, 3 << 8 | 7), Some(1));
-    assert_eq!(devgen::current(devgen::KEY_GPIO, 3 << 8 | 0), 1);
-    assert_eq!(devgen::current(devgen::KEY_GPIO, 4 << 8 | 7), 0);
+    assert!(devgen::tracked(devgen::KEY_MOTOR) && !devgen::tracked(8) && !devgen::tracked(10));
     let mut g = 0;
     for _ in 0..65_535 {
         g = devgen::bump(202, 1).unwrap();

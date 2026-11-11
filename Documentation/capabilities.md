@@ -291,27 +291,30 @@ Source: `crates/core/ipc/src/cap.rs` (`revocation_in_flight`,
 
 ### The generation of a device
 
-A capability to a device the kernel hosts (a wheel, a GPIO pin, a PWM channel)
-is an endpoint capability whose badge names the device. The endpoint's own
+A capability to a device the kernel hosts (a wheel) is an endpoint capability
+whose badge names the device. The endpoint's own
 generation says the interface is still the one that was granted, not that the
 device behind the badge is. `azos_common::devgen` keeps a generation per
-device, a `(host key, unit)` pair (the wheel; the controller of a GPIO badge),
-0 until it is first bumped. The kernel stamps the current generation into bits
+device, a `(host key, badge)` pair, 0 until it is first bumped. The kernel stamps the current generation into bits
 32..48 of the extension word of every device capability it grants
 (`CapExt::gen`, `kernel_endpoint_cap_ops`); a copy or a derive keeps it.
 `khost::admit` refuses a call whose stamp is not the device's current
-generation: `Stale`, answered `-ECAPSTALE`, with the typed `cap-denial` record.
+generation: `Stale`, answered `-ECAPSTALE`, with the typed `cap-denial` record,
+except the ops of `Motor` that can be a stop (`estop`, `speed`, `drive`,
+`direction`, `command`): those pass (a `cap-denial` record with verdict `Admit`)
+and the effect gate's caller refuses what is not toward rest. A build without
+CAP_SLOT_EXT has no stamp and compares nothing.
 
 The producer that bumps is `motor_init`: a wheel wired again (its second
 initialisation; the first bumps nothing, so capabilities granted before the
 boot's init stay valid) makes every capability of the old wheel stale, and a
 full table refuses the re-initialisation. The generation is 16 bits and skips 0
 on wrap; a capability from 65,535 re-initialisations of the same wheel ago
-matches again. Not bumped, so not covered: a GPIO controller withdrawn and
-registered again (a topology-granted capability cannot be granted again, so
-the policy for a hot-plugged expander is the owner's to choose), a PWM channel,
-the `ty::MMIO` and `ty::IRQ` capabilities (their resource is a bus slot or a
-line, not a badge).
+matches again. Not covered: a GPIO controller withdrawn and registered again
+(a topology-granted capability cannot be granted again, so the policy for a
+hot-plugged expander is the owner's to choose), a PWM channel, and the
+`ty::MMIO` and `ty::IRQ` capabilities (their resource is a bus slot or a line,
+not a badge).
 
 ### Weak warrants
 
@@ -401,7 +404,9 @@ Rules for the interaction of caveats:
   no op. A copy starts with what its source has left and counts on its own.
   The take is one compare-and-swap of the caveat's word, so concurrent users
   never spend more than is left, and a window quota refills in the same swap
-  when the window's index changes. Exhaustion refuses the use (`Revoked`) and
+  when the window's index changes. A spent count is `Revoked` (`-ECAPSTALE`,
+  the capability is dead, cause 1 in the record); a spent window is
+  `Contained` (`-EAGAIN`, the next window refills it, cause 2). Exhaustion refuses the use (`Revoked`) and
   writes a `cap-quota` record (`Refuse`, at powers of two of the table's
   count) whose first number names the caveat kind, its place in the list and
   the cause. Where it is charged depends on who knows the op: a typed handler's
@@ -409,12 +414,20 @@ Rules for the interaction of caveats:
   (`CapTable::get_call`) and charged by the destination: a task-served
   endpoint's call at once (`charge_call`), a kernel-hosted interface's in
   `khost::admit` (`charge_hosted`), where an op the IDL declares `#[idempotent]`
-  is never charged or refused. An interface whose ops are effects behind the
-  effect gate (`Motor`) charges one count per reversible effect instead
+  is never charged or refused. The four `Motor` ops that are effects behind the
+  effect gate (`speed`, `drive`, `direction`, `command`) charge one count per
+  reversible effect instead; the other `Motor` ops (the PID ops) take one use
+  in `admit`
   (`charge_effect`, from `motor_host`): a stop, an effect toward the device's
   safe state, takes none and is never refused by a spent quota; it goes
   through and the overrun is a `cap-quota` record with verdict `Admit`. A
-  count is of uses that passed the quota, not of effects that landed.
+  count is of uses that passed the quota, not of effects that landed. A
+  task-served endpoint's call takes its use after the checks that can still
+  refuse the call (`endpoint::charge_dest`), and gives it back when the call
+  then finds no slot.
+- A copy shares a count quota out: a DUP or a badged mint takes the source's
+  whole count (the source is then spent) and a window quota cannot be copied
+  (`MissingPerms`); a MOVE keeps the count it has.
 - An `OP_MASK` caveat is discharged only by a resolve that names the op
   (`CapTable::get_op`). Every resolve in the syscall layer does: a typed
   handler names the op it is (`NODE_READ`, `PORT_BIND`, ...), a numbered

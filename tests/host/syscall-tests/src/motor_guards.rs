@@ -1662,7 +1662,7 @@ fn a_hosted_call_takes_one_use_and_a_query_takes_none() {
     use azos_devif::ConfigIdl as C;
     let _g = serial();
     let s = scene();
-    let ep = caveated(&s, key::CONFIG, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::count(2))]);
+    let ep = caveated(&s, key::CONFIG, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::count(2).unwrap())]);
     let since = newest_seq();
     let call = |op: u16| {
         azos_ipc::endpoint::endpoint_resolve(s.tid, ep).expect("a hosted endpoint resolves whatever the quota");
@@ -1761,7 +1761,7 @@ fn a_motor_pid_op_takes_a_use_and_the_effect_ops_do_not() {
     use azos_devif::MotorIdl as M;
     let _g = serial();
     let s = scene();
-    let ep = caveated(&s, key::MOTOR, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::count(2))]);
+    let ep = caveated(&s, key::MOTOR, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::count(2).unwrap())]);
     let hdr = |op| azos_idl::header(M::ID, M::LEVEL, op);
     let call = |op| crate::khost::admit(key::MOTOR, s.tid, ep, hdr(op)).is_ok();
     for _ in 0..3 {

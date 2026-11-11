@@ -1179,9 +1179,18 @@ pub mod quota {
     pub const WINDOWED: u64 = 1 << 63;
     const WINDOW_BITS: u32 = 25;
 
-    /// The argument of a count of `n` uses.
-    pub const fn count(n: u64) -> u64 {
-        n & !WINDOWED
+    /// The argument of a count of `n` uses; `None` for a count that needs bit 63,
+    /// which would read as a window.
+    pub const fn count(n: u64) -> Option<u64> {
+        if n & WINDOWED != 0 { None } else { Some(n) }
+    }
+
+    /// The refusal of a use of a spent quota: a count is spent for good
+    /// (`Revoked`, the capability is dead, `-ECAPSTALE`); a window's budget
+    /// comes back with the next window (`Contained`, `-EAGAIN`).
+    #[inline(always)]
+    pub const fn spent_error(arg: u64) -> super::CapError {
+        if is_window(arg) { super::CapError::Contained } else { super::CapError::Revoked }
     }
 
     /// The argument of a budget of `limit` effects per window of `2^shift`
@@ -1206,11 +1215,19 @@ pub mod quota {
     /// `arg` as of `now_ms`: a window quota whose window has passed is full.
     #[inline(always)]
     const fn fresh(arg: u64, now_ms: u64) -> u64 {
-        if !is_window(arg) {
+        // Canary `quota-window-no-refill-canary`: a window never refills.
+        if !is_window(arg) || cfg!(feature = "quota-window-no-refill-canary") {
             return arg;
         }
         let shift = ((arg >> 32) & 0x3f) as u32;
-        let idx = (now_ms >> shift) & ((1 << WINDOW_BITS) - 1);
+        // Canary `quota-window-index-unmasked-canary`: the index is not cut to
+        // its 25 bits, so it never equals the stored one past 2^25 windows and
+        // every take refills.
+        let idx = if cfg!(feature = "quota-window-index-unmasked-canary") {
+            now_ms >> shift
+        } else {
+            (now_ms >> shift) & ((1 << WINDOW_BITS) - 1)
+        };
         if (arg >> 38) & ((1 << WINDOW_BITS) - 1) == idx {
             arg
         } else {
@@ -1308,6 +1325,8 @@ static CANARY_SKIP_CAVEATS: core::sync::atomic::AtomicBool = core::sync::atomic:
 
 /// Cause 1 of a `Rule::CapQuota` record: a use was refused, the quota spent.
 pub const QUOTA_SPENT: u64 = 1;
+/// Cause 2: a use was refused, a window's budget spent.
+pub const QUOTA_WINDOW: u64 = 2;
 /// Cause 3: a stop went through a spent quota.
 pub const QUOTA_OVERRUN: u64 = 3;
 
@@ -2835,7 +2854,7 @@ impl CapTable {
                 (caveat::QUOTA, p) if p.is_use() => {
                     if quota::left(arg, now_ms()) == 0 {
                         self.quota_event(j, arg, QUOTA_SPENT);
-                        return Err(CapError::Revoked);
+                        return Err(quota::spent_error(arg));
                     }
                     charge |= 1 << j;
                 }
@@ -2864,7 +2883,7 @@ impl CapTable {
             if charge >> j & 1 != 0 {
                 if let Err(a) = blk.arg[j].fetch_update(Relaxed, Relaxed, |a| quota::take(a, now_ms())) {
                     self.quota_event(j, a, QUOTA_SPENT);
-                    return Err(CapError::Revoked);
+                    return Err(quota::spent_error(a));
                 }
             }
         }
@@ -2908,7 +2927,7 @@ impl CapTable {
                 seen[j] = a;
                 if quota::left(a, now) == 0 {
                     self.quota_event(j, a, QUOTA_SPENT);
-                    return Err(CapError::Revoked);
+                    return Err(quota::spent_error(a));
                 }
             }
         }
@@ -2927,7 +2946,7 @@ impl CapTable {
                 };
                 if let Err(a) = taken {
                     self.quota_event(j, a, QUOTA_SPENT);
-                    return Err(CapError::Revoked);
+                    return Err(quota::spent_error(a));
                 }
             }
         }
@@ -3156,6 +3175,7 @@ impl CapTable {
         if CANARY_QUOTA_SILENT.load(Relaxed) {
             return;
         }
+        let cause = if cause == QUOTA_SPENT && quota::is_window(arg) { QUOTA_WINDOW } else { cause };
         let n = self.quota_events.fetch_add(1, Relaxed).wrapping_add(1);
         if n.is_power_of_two() {
             azos_decision::record(

@@ -6,6 +6,8 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# Host canary (tests/host/cap-tests devgen.rs): the device generation wraps to 0.
+devgen-wrap-zero-canary = []
 # Canary (host suite `actuation-tests`): the companion-link keys are ordinary
 # tuning again. Never in a real build.
 config-companion-tune-canary = []

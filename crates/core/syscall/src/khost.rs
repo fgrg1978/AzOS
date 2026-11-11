@@ -358,19 +358,20 @@ pub fn device_stale(key: u16, tid: u32, ep: u32) -> bool {
 }
 
 /// What a call answers when [`admit`] refused it: `-ECAPSTALE` for a
-/// capability that is stale, revoked, spent (a quota) or names a device that
-/// was initialised again, `otherwise` for every other refusal (the answer
+/// capability that is stale, revoked, spent (a count) or names a device that
+/// was initialised again, `-EAGAIN` for a window quota that is spent for now,
+/// `otherwise` for every other refusal (the answer
 /// each call site gave before).
 pub fn refusal_code(e: azos_ipc::cap::CapError, otherwise: i64) -> i64 {
     match e {
         azos_ipc::cap::CapError::Stale | azos_ipc::cap::CapError::Revoked => azos_abi::error::Errno::ECAPSTALE.to_syscall_ret(),
+        // A window's budget that is spent: try again in the next window.
+        azos_ipc::cap::CapError::Contained => azos_abi::error::Errno::EAGAIN.to_syscall_ret(),
         _ => otherwise,
     }
 }
 
 const _: () = {
-    assert!(azos_common::devgen::KEY_GPIO == azos_devif::key::GPIO);
-    assert!(azos_common::devgen::KEY_PWM == azos_devif::key::PWM);
     assert!(azos_common::devgen::KEY_MOTOR == azos_devif::key::MOTOR);
 };
 

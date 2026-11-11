@@ -11,13 +11,14 @@ use super::*;
 pub use azos_seclog::Class as SecClass;
 
 /// The rules whose records are security records, and their class.
-const SECURITY_RULES: [(Rule, SecClass); 15] = [
+const SECURITY_RULES: [(Rule, SecClass); 16] = [
     (Rule::AudioCapture, SecClass::Microphone),
     (Rule::CamCapture, SecClass::Camera),
     (Rule::EnvelopeEgress, SecClass::Egress),
     (Rule::GuestEgress, SecClass::Egress),
     (Rule::CapDenial, SecClass::CapDenial),
     (Rule::Neverallow, SecClass::CapDenial),
+    (Rule::CapQuota, SecClass::CapDenial),
     (Rule::ExecGrant, SecClass::ImageLoad),
     (Rule::Livepatch, SecClass::ImageLoad),
     (Rule::BootChain, SecClass::ImageLoad),

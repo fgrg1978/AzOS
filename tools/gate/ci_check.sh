@@ -14364,6 +14364,12 @@ host_job host_canary_row "ipc: quota charged at the resolve canary" ipc-tests qu
     a_calls_quota_is_taken_by_the_caller_after_the_resolve
 host_job host_canary_row "cap: quota hosted lookups eager canary" cap-tests quota-hosted-eager-canary \
     a_call_through_a_capability_with_no_gate_asks_nothing
+host_job host_canary_row "cap: quota window no refill canary" cap-tests quota-window-no-refill-canary \
+    a_window_refills_when_its_index_changes_and_a_count_never_does
+host_job host_canary_row "cap: quota window index unmasked canary" cap-tests quota-window-index-unmasked-canary \
+    a_window_index_past_its_25_bits_still_counts_and_a_count_cannot_be_a_window
+host_job host_canary_row "cap: device generation wraps to zero canary" cap-tests devgen-wrap-zero-canary \
+    a_bump_moves_one_device_and_the_generation_skips_zero
 host_job host_canary_row "cap: quota charges a query canary" cap-tests quota-idempotent-charged-canary \
     an_idempotent_op_is_not_charged
 host_job host_canary_row "cap: quota hosted query charged canary" syscall-tests quota-idempotent-charged-canary \

@@ -224,6 +224,7 @@ fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, rep: &mu
     let who = match crate::khost::admit(key, owner_tid, ep, req[0]) {
         Ok(who) => who,
         Err(azos_ipc::cap::CapError::Stale | azos_ipc::cap::CapError::Revoked) => return Err(errno(Errno::ECAPSTALE)),
+        Err(azos_ipc::cap::CapError::Contained) => return Err(errno(Errno::EAGAIN)),
         Err(_) => return Err(errno(Errno::ECAPPERMS)),
     };
     if !crate::khost::ring_served(key, who.badge) {

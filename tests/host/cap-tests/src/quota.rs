@@ -57,12 +57,13 @@ fn ms(n: u64) -> u64 {
 /// The arithmetic of the two units: a count goes down to 0 and stays; a
 /// window refills to its limit when its index changes and not before, and
 /// the index of a later window refills it whatever `left` said.
-/// **Canary.** Make `fresh` return `arg` unchanged: the refill assertion is red.
+/// **Canary** (`quota-window-no-refill-canary`): `fresh` returns `arg`
+/// unchanged and the refill assertion is red.
 #[test]
 fn a_window_refills_when_its_index_changes_and_a_count_never_does() {
-    assert_eq!(quota::take(quota::count(1), 0), Some(0));
+    assert_eq!(quota::take(quota::count(1).unwrap(), 0), Some(0));
     assert_eq!(quota::take(0, 0), None);
-    assert_eq!(quota::left(quota::count(5), 1 << 40), 5, "a count has no clock");
+    assert_eq!(quota::left(quota::count(5).unwrap(), 1 << 40), 5, "a count has no clock");
     let w = quota::window(3, 2); // 3 effects per 4 ms
     assert_eq!(quota::limit(w), 3);
     let mut a = w;
@@ -110,15 +111,15 @@ fn a_window_quota_counts_per_window_at_the_gate() {
     NOW.store(ms(1), Ordering::SeqCst);
     assert_eq!(use_plain(&t, h), Ok(7));
     assert_eq!(use_plain(&t, h), Ok(7));
-    assert_eq!(use_plain(&t, h), Err(CapError::Revoked), "the third in the window");
+    assert_eq!(use_plain(&t, h), Err(CapError::Contained), "the third in the window");
     let r = records(since);
     assert_eq!((r.len(), r[0].n[2]), (1, 2), "the record names the window's budget: {r:?}");
     NOW.store(ms(15), Ordering::SeqCst);
-    assert_eq!(use_plain(&t, h), Err(CapError::Revoked), "still the first window");
+    assert_eq!(use_plain(&t, h), Err(CapError::Contained), "still the first window");
     NOW.store(ms(16), Ordering::SeqCst);
     assert_eq!(use_plain(&t, h), Ok(7), "the next window is full");
     assert_eq!(use_plain(&t, h), Ok(7));
-    assert_eq!(use_plain(&t, h), Err(CapError::Revoked));
+    assert_eq!(use_plain(&t, h), Err(CapError::Contained));
 }
 
 /// A stop is never refused by a quota: a `Safe` effect takes nothing, goes
@@ -133,14 +134,14 @@ fn a_safe_effect_is_never_refused_by_a_spent_quota() {
     let since = last_seq();
     NOW.store(ms(1), Ordering::SeqCst);
     assert_eq!(t.charge_effect(h, false), Ok(()), "the one reversible effect of the window");
-    assert_eq!(t.charge_effect(h, false), Err(CapError::Revoked));
+    assert_eq!(t.charge_effect(h, false), Err(CapError::Contained), "a spent window answers Contained");
     assert_eq!(t.charge_effect(h, true), Ok(()), "the stop goes through the spent quota");
     let r = records(since);
     assert_eq!(r.len(), 2, "{r:?}");
-    assert_eq!((what(&r[0]).2, r[0].verdict), (QUOTA_SPENT, Verdict::Refuse as u8));
+    assert_eq!((what(&r[0]).2, r[0].verdict), (crate::cap::QUOTA_WINDOW, Verdict::Refuse as u8));
     // The overrun is the second event: the table records at powers of two, so
     // the third is the next one written; make it the second by a fresh table.
-    let (u, uh) = table_with(&[(caveat::QUOTA, quota::count(1))]);
+    let (u, uh) = table_with(&[(caveat::QUOTA, quota::count(1).unwrap())]);
     let since = last_seq();
     assert_eq!(u.charge_effect(uh, false), Ok(()));
     assert_eq!(u.charge_effect(uh, true), Ok(()), "a stop through a spent count");
@@ -157,7 +158,7 @@ fn a_safe_effect_is_never_refused_by_a_spent_quota() {
 #[test]
 fn an_idempotent_op_is_not_charged() {
     let _g = wguard();
-    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1))]);
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1).unwrap())]);
     for _ in 0..10 {
         assert_eq!(t.charge_hosted(h, || true, || false), Ok(()), "a query takes nothing");
     }
@@ -172,7 +173,7 @@ fn an_idempotent_op_is_not_charged() {
 #[test]
 fn the_first_resolve_of_a_call_leaves_the_quota_to_the_destination() {
     let _g = wguard();
-    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1))]);
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1).unwrap())]);
     let c = Cap::<Port>::from_raw(h);
     for _ in 0..3 {
         assert_eq!(t.get_call(c, CapPerms::READ), Ok((7, true)));
@@ -188,7 +189,7 @@ fn the_first_resolve_of_a_call_leaves_the_quota_to_the_destination() {
 #[test]
 fn concurrent_users_never_overspend() {
     let _g = wguard();
-    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1000))]);
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1000).unwrap())]);
     let ok = std::sync::atomic::AtomicU32::new(0);
     std::thread::scope(|s| {
         for _ in 0..8 {
@@ -211,7 +212,7 @@ fn concurrent_users_never_overspend() {
 #[test]
 fn a_use_that_loses_the_last_count_to_another_is_refused() {
     let _g = wguard();
-    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1))]);
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1).unwrap())]);
     let t: &'static crate::cap::CapTable = Box::leak(t);
     crate::cap::between_loads::set(move || {
         assert_eq!(t.charge_use(h), Ok(()), "the other user takes the last count");
@@ -226,7 +227,7 @@ fn a_use_that_loses_the_last_count_to_another_is_refused() {
 #[test]
 fn skipping_the_record_is_caught() {
     let _g = wguard();
-    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1))]);
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1).unwrap())]);
     let since = last_seq();
     crate::cap::canary_quota_silent(true);
     assert_eq!(use_plain(&t, h), Ok(7));
@@ -246,7 +247,7 @@ fn a_copy_takes_the_sources_quota_and_n_copies_do_not_multiply_it() {
     let _g = wguard();
     let (a, b, c) = (wtask(50), wtask(51), wtask(52));
     let w = |q| Warrant { caveats: cav(&[(caveat::QUOTA, q)]), ..Warrant::ROOT };
-    let src = root_with(&a, CapPerms::RW_DELEGATE, 6, w(quota::count(3)));
+    let src = root_with(&a, CapPerms::RW_DELEGATE, 6, w(quota::count(3).unwrap()));
     let first = dup(&a, &b, src).expect("the first copy");
     let left = |t: &Task, h| cap_store::with_table(t.tid, |tb| tb.warrant_of(h)).flatten().unwrap().caveats.as_slice()[0].arg;
     assert_eq!(left(&b, first), 3, "the copy holds the count");
@@ -281,7 +282,7 @@ fn a_badged_mint_takes_the_sources_quota() {
             CapPerms::WRITE.union(CapPerms::DUP),
             9,
             CapExt::NONE,
-            Warrant { caveats: cav(&[(caveat::QUOTA, quota::count(5))]), ..Warrant::ROOT },
+            Warrant { caveats: cav(&[(caveat::QUOTA, quota::count(5).unwrap())]), ..Warrant::ROOT },
         )
         .unwrap();
     let m = t.mint_badged_issued(1, h, 7, CapPerms::WRITE, 0, &Caveats::NONE, 0).expect("the copy");
@@ -305,9 +306,47 @@ fn a_call_through_a_capability_with_no_gate_asks_nothing() {
     let v = plain.hosted_view(ph).expect("live");
     assert_eq!((v.gated, v.ops, Some(v.ext)), (false, u64::MAX, plain.ext_of(ph)));
     assert_eq!(Some((v.rights, v.ext)), plain.peek_raw(ph).map(|(_, p, _)| p).zip(plain.ext_of(ph)));
-    let (gated, gh) = table_with(&[(caveat::OP_MASK, 0b110), (caveat::QUOTA, quota::count(1))]);
+    let (gated, gh) = table_with(&[(caveat::OP_MASK, 0b110), (caveat::QUOTA, quota::count(1).unwrap())]);
     let g = gated.hosted_view(gh).expect("live");
     assert_eq!((g.gated, g.ops), (true, gated.hosted_op_mask(gh)));
     assert_eq!(g.ops, 0b110);
     assert_eq!(gated.hosted_view(CapHandle::pack(ty::PORT, 9, 200)).map(|v| v.gated), None, "not live");
+}
+
+/// A window's index is 25 bits and wraps: past 2^25 windows the budget is still
+/// the window's (two takes, the third refused), not refilled on every take; and
+/// a count that needs bit 63 is refused, not turned into a window.
+/// **Canary** (`quota-window-index-unmasked-canary`): the index is not cut, never
+/// equals the stored one and every take refills: the third take passes.
+#[test]
+fn a_window_index_past_its_25_bits_still_counts_and_a_count_cannot_be_a_window() {
+    let w = quota::window(2, 0); // 2 effects per millisecond
+    let late = (1u64 << 25) + 7;
+    let a = quota::take(w, late).unwrap();
+    let a = quota::take(a, late).unwrap();
+    assert_eq!(quota::take(a, late), None, "the third in the same window past the wrap");
+    assert_eq!(quota::count(5), Some(5));
+    assert_eq!(quota::count(1 << 63), None);
+    assert_eq!(quota::count(u64::MAX), None);
+}
+
+/// A spent window answers `Contained` (`-EAGAIN`: the next window refills it) and
+/// a record with cause 2; a spent count answers `Revoked` (`-ECAPSTALE`) with
+/// cause 1; the refusal code of `khost` follows.
+#[test]
+fn a_spent_window_is_contained_not_revoked_and_says_which_it_was() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::window(1, 10))]);
+    let since = last_seq();
+    NOW.store(ms(1), Ordering::SeqCst);
+    assert_eq!(use_plain(&t, h), Ok(7));
+    assert_eq!(use_plain(&t, h), Err(CapError::Contained));
+    assert_eq!(t.charge_use(h), Err(CapError::Contained));
+    let r = records(since);
+    assert_eq!(what(&r[0]), (caveat::QUOTA as u64, 0, crate::cap::QUOTA_WINDOW), "{r:?}");
+    let (c, ch) = table_with(&[(caveat::QUOTA, quota::count(1).unwrap())]);
+    let since = last_seq();
+    assert_eq!(use_plain(&c, ch), Ok(7));
+    assert_eq!(use_plain(&c, ch), Err(CapError::Revoked));
+    assert_eq!(what(&records(since)[0]).2, QUOTA_SPENT);
 }
