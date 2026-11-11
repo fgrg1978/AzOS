@@ -189,7 +189,7 @@ fn estop_deactivate_unchecked(seen: Option<u32>) -> bool {
     true
 }
 
-/// Host tests: runs between a release's stamp and the drop of the latch bit.
+// Host tests: runs between a release's stamp and the drop of the latch bit.
 #[cfg(not(target_os = "none"))]
 azos_common::ro_hook! {
     pub static RELEASE_PROBE: fn();
