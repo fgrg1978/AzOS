@@ -64,6 +64,12 @@ pub trait Env {
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]>;
     /// A decision the server took (a login or a session refused, or let in).
     fn decision(&mut self, d: Decision);
+    /// A query for a key that is not authorized, with no signature: not a
+    /// failed login, and anyone can repeat it for nothing. With
+    /// [`Config::aggregate_probes`] the server reports it here and not as a
+    /// [`Decision`], so the host counts it and records the count once per
+    /// window, whatever its pace.
+    fn probe_refused(&mut self, user: &[u8], key: [u8; 32]);
 }
 
 /// What was decided.
@@ -97,12 +103,26 @@ pub struct Decision {
     /// The key it used, if any.
     pub key: Option<[u8; 32]>,
     pub why: &'static str,
-    /// A login the kernel records (`keys`' `login_report`): `(reason,
-    /// attempt)`, the record's reason (0 admitted, 1 wrong secret, 3 the
-    /// method is not allowed) and the refusals before it on the connection.
-    /// `None`: not a login, or one nobody signed (a query for a key, which
-    /// any client can repeat for nothing).
-    pub report: Option<(u32, u32)>,
+    /// What the kernel records of this decision (`keys`' `login_report`).
+    /// `None`: not recorded there (a login nobody signed, a query for a key,
+    /// which any client can repeat for nothing, and the kex and session
+    /// refusals of a build without [`Config::seal_refusals`]).
+    pub report: Option<Report>,
+}
+
+/// The kernel's record of a decision: the `login` record the sealed security
+/// log keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// The record's reason: 0 admitted, 1 wrong secret, 3 the method is not
+    /// allowed (a key exchange or a request the server does not offer).
+    pub reason: u32,
+    /// The refusals before it on the connection.
+    pub attempt: u32,
+    /// The login name the record is about, `[login.NAME]`'s NAME (empty for a
+    /// decision no user is behind); the kernel names the row in the record
+    /// when the name is listed.
+    pub user: Vec<u8>,
 }
 
 impl Decision {
@@ -176,11 +196,23 @@ pub struct Config {
     /// (Kconfig `SSHD_REQUIRE_STRICT_KEX`). Off: such a client is served, with
     /// the packet sequence numbers its KEXINIT cannot protect.
     pub require_strict_kex: bool,
+    /// Report unsigned queries for unauthorized keys through
+    /// [`Env::probe_refused`] and not one [`Decision`] each (Kconfig
+    /// `SSHD_PROBE_WINDOW_MS`).
+    pub aggregate_probes: bool,
+    /// Key exchange and session refusals carry a [`Report`] for the kernel's
+    /// sealed log (Kconfig `SSHD_SEALED_REFUSALS`).
+    pub seal_refusals: bool,
 }
 
 impl Config {
     pub fn new(host_public: [u8; 32], authorized: Vec<AuthKey>) -> Self {
-        Self { host_public, authorized, require_strict_kex: false }
+        Self { host_public, authorized, require_strict_kex: false, aggregate_probes: false, seal_refusals: false }
+    }
+
+    /// The report of a refused key exchange or request, when the build seals them.
+    fn refusal_report(&self, user: &[u8]) -> Option<Report> {
+        (self.seal_refusals && !cfg!(feature = "sshd-seal-canary")).then(|| Report { reason: 3, attempt: 0, user: user.to_vec() })
     }
 }
 
@@ -541,7 +573,7 @@ impl<'c> Server<'c> {
                     subject: self.client_version.clone(),
                     key: None,
                     why: e.why(),
-                    report: None,
+                    report: self.cfg.refusal_report(b""),
                 });
                 return Err((
                     DISCONNECT_KEY_EXCHANGE_FAILED,
@@ -557,7 +589,7 @@ impl<'c> Server<'c> {
                     subject: self.client_version.clone(),
                     key: None,
                     why: "strict key exchange is required and the client did not offer it",
-                    report: None,
+                    report: self.cfg.refusal_report(b""),
                 });
                 return Err((DISCONNECT_KEY_EXCHANGE_FAILED, "strict key exchange required"));
             }
@@ -696,7 +728,14 @@ impl<'c> Server<'c> {
             // A key signed and refused is a wrong secret; any other refusal
             // that counts is a method this server does not allow.
             let reason = if key.is_some() { 1 } else { 3 };
-            let report = counts.then_some((reason, s.failures));
+            if !counts && s.cfg.aggregate_probes && !cfg!(feature = "sshd-probe-canary") {
+                if let Some(key) = key {
+                    env.probe_refused(&user, key);
+                    s.auth_failure(false);
+                    return Ok(());
+                }
+            }
+            let report = counts.then(|| Report { reason, attempt: s.failures, user: user.clone() });
             env.decision(Decision { rule: Rule::Login, verdict: Verdict::Refuse, subject: user.clone(), key, why, report });
             if counts {
                 s.failures += 1;
@@ -748,7 +787,7 @@ impl<'c> Server<'c> {
                     subject: user.clone(),
                     key: Some(key),
                     why: "authorized key, signature verifies",
-                    report: Some((0, self.failures)),
+                    report: Some(Report { reason: 0, attempt: self.failures, user: user.clone() }),
                 });
                 self.send(&[MSG_USERAUTH_SUCCESS]);
                 self.events.push_back(Event::Authenticated { user, key });
@@ -787,7 +826,8 @@ impl<'c> Server<'c> {
         let window = r.u32().ok_or(bad)?;
         let max_packet = r.u32().ok_or(bad)?;
         let refuse = |s: &mut Self, env: &mut E, why: &'static str, reason: u32| {
-            env.decision(Decision { rule: Rule::Session, verdict: Verdict::Refuse, subject: kind.to_vec(), key: None, why, report: None });
+            let report = s.cfg.refusal_report(&s.user);
+            env.decision(Decision { rule: Rule::Session, verdict: Verdict::Refuse, subject: kind.to_vec(), key: None, why, report });
             s.open_failure(sender, reason, why);
         };
         if kind != b"session" {
@@ -918,7 +958,7 @@ impl<'c> Server<'c> {
                     subject: kind.to_vec(),
                     key: None,
                     why: "channel request not offered (pty, shell, exec and window-change only)",
-                    report: None,
+                    report: self.cfg.refusal_report(&self.user),
                 });
             }
         }

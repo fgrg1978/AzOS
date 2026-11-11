@@ -3,7 +3,7 @@
 //! The daemon's two non-I/O decisions: the rate of the records of refused
 //! connections, and whether the Domain is short of memory.
 
-use crate::policy::{Pressure, Refusals};
+use crate::policy::{Pressure, Refusals, Trail, Volume};
 
 #[test]
 fn a_flood_of_refusals_is_one_record_per_window() {
@@ -62,4 +62,88 @@ fn the_last_of_the_queued_events_is_the_level() {
     let p = Pressure::new();
     assert!(!p.short(drain(&[1, 2, 0])));
     assert!(p.short(drain(&[0, 2, 1])));
+}
+
+/// A volume that fails on demand, and keeps what it was given.
+#[derive(Default)]
+struct Disk {
+    fail_appends: u32,
+    fail_rotations: u32,
+    log: Vec<u8>,
+    old: Vec<u8>,
+}
+
+impl Volume for Disk {
+    fn append(&mut self, rec: &[u8]) -> bool {
+        if self.fail_appends > 0 {
+            self.fail_appends -= 1;
+            return false;
+        }
+        self.log.extend_from_slice(rec);
+        true
+    }
+
+    fn rotate(&mut self) -> bool {
+        if self.fail_rotations > 0 {
+            self.fail_rotations -= 1;
+            return false;
+        }
+        self.old = std::mem::take(&mut self.log);
+        true
+    }
+}
+
+/// A write that failed stops the log (a record is never written over a log a
+/// failed rotation did not save), and the next connection tries again.
+///
+/// **Canary.** `sshd-log-latch-canary`: the log stays stopped for good.
+#[test]
+fn a_log_that_failed_is_tried_again_at_the_next_connection() {
+    let mut t = Trail::new(100, true);
+    let mut d = Disk { fail_appends: 1, ..Disk::default() };
+    assert!(!t.record(&mut d, b"one\n"));
+    assert!(!t.record(&mut d, b"two\n"), "no write is tried while it is stopped");
+    t.begin_connection();
+    assert!(t.record(&mut d, b"three\n"));
+    assert_eq!(d.log, b"three\n");
+}
+
+#[test]
+fn a_log_that_failed_stays_stopped_when_it_is_not_to_retry() {
+    let mut t = Trail::new(100, false);
+    let mut d = Disk { fail_appends: 1, ..Disk::default() };
+    assert!(!t.record(&mut d, b"one\n"));
+    t.begin_connection();
+    assert!(!t.record(&mut d, b"two\n"));
+    assert!(d.log.is_empty());
+}
+
+#[test]
+fn a_full_log_is_rotated_and_a_rotation_that_fails_keeps_the_log() {
+    let mut t = Trail::new(10, true);
+    let mut d = Disk::default();
+    assert!(t.record(&mut d, b"123456\n"));
+    d.fail_rotations = 1;
+    assert!(!t.record(&mut d, b"abcdef\n"));
+    assert_eq!(d.log, b"123456\n", "the log a failed rotation could not save is left whole");
+    t.begin_connection();
+    assert!(t.record(&mut d, b"abcdef\n"));
+    assert_eq!((d.old.as_slice(), d.log.as_slice()), (&b"123456\n"[..], &b"abcdef\n"[..]));
+}
+
+/// A flood of unsigned key queries costs one record a window.
+#[test]
+fn a_flood_of_key_queries_costs_one_record_a_window() {
+    let mut r = Refusals::new(10_000);
+    let mut records = 0u32;
+    let mut counted = 0u32;
+    for i in 0..10_000u64 {
+        if let Some(n) = r.refused(i) {
+            records += 1;
+            counted += n;
+        }
+    }
+    counted += r.take_pending(10_000).unwrap_or(0);
+    assert_eq!(records, 1);
+    assert_eq!(counted, 10_000, "every query is in a count");
 }

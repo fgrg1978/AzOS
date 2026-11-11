@@ -16,6 +16,15 @@ sshd-backlog-canary = []
 # although `Config::require_strict_kex` says no, so
 # `a_client_without_strict_key_exchange_is_refused_when_it_is_required` goes red.
 sshd-strict-kex-canary = []
+# `server.rs`: an unsigned query for an unauthorized key is a decision of its own again,
+# so `unsigned_key_queries_are_counted_not_recorded_one_by_one` goes red.
+sshd-probe-canary = []
+# `policy.rs` `Trail::begin_connection`: a log whose write failed stays stopped, so
+# `a_log_that_failed_is_tried_again_at_the_next_connection` goes red.
+sshd-log-latch-canary = []
+# `server.rs` `Config::refusal_report`: no refusal is reported for the sealed log, so
+# `key_exchange_and_session_refusals_are_reported_for_the_sealed_log` goes red.
+sshd-seal-canary = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

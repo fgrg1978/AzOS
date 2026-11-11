@@ -675,3 +675,49 @@ fn a_client_that_does_not_read_is_not_read_from_without_bound() {
     assert!(srv.wants_input(), "reading resumes once the replies are sent");
 }
 
+
+/// With `Config::seal_refusals` a refused key exchange and a refused request
+/// carry the report the kernel writes into its sealed security log (reason 3,
+/// the method is not allowed), a request naming the user who made it; without,
+/// they stay on the console and in the volume's log.
+///
+/// **Canary.** `sshd-seal-canary`: no refusal carries a report.
+#[test]
+fn key_exchange_and_session_refusals_are_reported_for_the_sealed_log() {
+    let mut cfg = config();
+    cfg.seal_refusals = true;
+    let mut env = TestEnv::default();
+    let mut srv = Server::new(&cfg, &mut env);
+    let mut cl = Client::silent(true);
+    cl.out.extend_from_slice(CLIENT_VERSION);
+    cl.out.extend_from_slice(b"\r\n");
+    let bad = client_kexinit(0xc1, true, &["diffie-hellman-group1-sha1"], &["ssh-rsa"], &["aes128-cbc"], &["none"]);
+    cl.send(&bad);
+    exchange(&mut cl, &mut srv, &mut env);
+    let d = env.decisions.last().expect("no kex decision");
+    assert_eq!((d.rule, d.verdict), (Rule::Kex, Verdict::Refuse));
+    assert_eq!(d.report, Some(Report { reason: 3, attempt: 0, user: vec![] }));
+
+    let mut env = TestEnv::default();
+    let (mut srv, mut cl) = logged_in(&cfg, &mut env, true);
+    let mut w = Writer::new(MSG_CHANNEL_OPEN);
+    w.string(b"direct-tcpip").u32(7).u32(100).u32(100).string(b"10.0.0.1").u32(80).string(b"127.0.0.1").u32(1234);
+    cl.send(&w.buf);
+    exchange(&mut cl, &mut srv, &mut env);
+    let d = env.decisions.iter().rev().find(|d| d.rule == Rule::Session).expect("no session decision");
+    assert_eq!(d.report, Some(Report { reason: 3, attempt: 0, user: b"root".to_vec() }));
+}
+
+#[test]
+fn key_exchange_and_session_refusals_stay_off_the_sealed_log_when_it_is_not_asked_for() {
+    let cfg = config();
+    assert!(!cfg.seal_refusals);
+    let mut env = TestEnv::default();
+    let (mut srv, mut cl) = logged_in(&cfg, &mut env, true);
+    let mut w = Writer::new(MSG_CHANNEL_OPEN);
+    w.string(b"direct-tcpip").u32(7).u32(100).u32(100).string(b"10.0.0.1").u32(80).string(b"127.0.0.1").u32(1234);
+    cl.send(&w.buf);
+    exchange(&mut cl, &mut srv, &mut env);
+    let d = env.decisions.iter().rev().find(|d| d.rule == Rule::Session).expect("no session decision");
+    assert_eq!(d.report, None);
+}

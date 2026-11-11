@@ -396,6 +396,41 @@ config SSHD_REQUIRE_STRICT_KEX
       a node are the operator's to update. A development image may turn it
       off to talk to a client that cannot be updated.
 
+config SSHD_PROBE_WINDOW_MS
+    int "SSH server: window over which unsigned key queries are counted into one record (ms, 0: one record each)" if SSHD
+    depends on SSHD
+    range 0 3600000
+    default 10000 if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    default 0
+    help
+      A client may ask whether a key would be accepted before it signs with
+      it (a `publickey` request with no signature). For a key that is not
+      authorized the answer is a refusal that is not a failed login, and the
+      client can repeat it up to 24 times a connection, connection after
+      connection, for nothing. Written as one line each, about two hundred
+      of them fill /fat/SSHAUTH.LOG and its rotation and push every real
+      login out of both, writing flash each time. With a window the server
+      counts them and records the count once per window and once when the
+      connection ends, as it does the connections it refuses while it
+      serves one. 0 writes one line each.
+
+      On in the presets that build the server.
+
+config SSHD_LOG_RETRY
+    bool "SSH server: try the decision log again at the next connection after a failed write" if SSHD
+    depends on SSHD
+    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    help
+      A failed append or rotation of /fat/SSHAUTH.LOG stops the log writing
+      (a record is never written over a log that a failed rotation did not
+      save). Without this option the log stays stopped for the life of the
+      server and every later refusal exists only on the console. With it the
+      next connection tries again, so a volume that was full or busy for a
+      moment costs the records of that moment and not the rest of the
+      server's life.
+
+      On in the presets that build the server.
+
 config SSHD_PORT
     int "TCP port the SSH server listens on" if SSHD
     range 1 65535

@@ -84,6 +84,9 @@ pub fn base64_decode(s: &[u8]) -> Option<Vec<u8>> {
 pub struct TestEnv {
     pub ctr: u64,
     pub decisions: Vec<Decision>,
+    /// Unsigned queries for unauthorized keys the server reported through
+    /// `probe_refused`: the user and the key.
+    pub probes: Vec<(Vec<u8>, [u8; 32])>,
     pub no_host_key: bool,
 }
 
@@ -98,6 +101,10 @@ impl Env for TestEnv {
 
     fn decision(&mut self, d: Decision) {
         self.decisions.push(d);
+    }
+
+    fn probe_refused(&mut self, user: &[u8], key: [u8; 32]) {
+        self.probes.push((user.to_vec(), key));
     }
 
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]> {

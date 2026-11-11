@@ -5,7 +5,7 @@
 
 use crate::auth::*;
 use crate::harness::*;
-use crate::server::{Rule, Verdict};
+use crate::server::{Report, Rule, Verdict};
 use crate::wire::*;
 
 /// The view's entries are the signed topology's: a user name and its key,
@@ -157,7 +157,10 @@ fn an_unknown_key_is_refused_and_recorded_with_its_fingerprint() {
     assert_eq!(r[0].key, Some(pubkey(&other_seed())));
     // The unsigned query is no record of the kernel's (any client repeats it
     // for nothing); the signed attempt is, a wrong secret.
-    assert_eq!((r[0].report, r[1].report), (None, Some((1, 0))));
+    assert_eq!(
+        (r[0].report.clone(), r[1].report.clone()),
+        (None, Some(Report { reason: 1, attempt: 0, user: b"mallory".to_vec() }))
+    );
     let line = String::from_utf8(r[0].line()).unwrap();
     assert!(line.contains("login refuse user=mallory key=SHA256:"), "{line}");
     assert!(line.contains("rejected=log in:"), "a record names the alternative it rejected: {line}");
@@ -187,7 +190,7 @@ fn a_listed_key_with_someone_elses_signature_is_refused() {
     cl.take_type(MSG_USERAUTH_FAILURE);
     assert!(!srv.is_authenticated());
     assert_eq!(refused(&env)[0].why, "signature does not verify");
-    assert_eq!(refused(&env)[0].report, Some((1, 0)));
+    assert_eq!(refused(&env)[0].report, Some(Report { reason: 1, attempt: 0, user: b"root".to_vec() }));
 }
 
 #[test]
@@ -383,4 +386,46 @@ fn a_server_with_no_authorized_key_lets_nobody_in() {
     cl.take_type(MSG_USERAUTH_FAILURE);
     assert!(!srv.is_authenticated());
     assert_eq!(refused(&env)[0].why, "key is not authorized");
+}
+
+/// With `Config::aggregate_probes` an unsigned query for a key that is not
+/// authorized is counted by the host (`Env::probe_refused`) and is no decision
+/// of its own: a client repeating it cannot write a record each time. The
+/// server still answers each one, and a signed attempt is still a decision.
+///
+/// **Canary.** `sshd-probe-canary`: every query is a decision again.
+#[test]
+fn unsigned_key_queries_are_counted_not_recorded_one_by_one() {
+    let mut cfg = config();
+    cfg.aggregate_probes = true;
+    let mut env = TestEnv::default();
+    let (mut srv, mut cl) = at_service(&cfg, &mut env);
+    for _ in 0..10 {
+        cl.auth_publickey(b"mallory", &other_seed(), false);
+        exchange(&mut cl, &mut srv, &mut env);
+        cl.take_type(MSG_USERAUTH_FAILURE);
+    }
+    assert_eq!(env.probes.len(), 10);
+    assert_eq!(env.probes[0], (b"mallory".to_vec(), pubkey(&other_seed())));
+    assert!(refused(&env).is_empty(), "a query was recorded on its own: {:?}", refused(&env).len());
+    cl.auth_publickey(b"mallory", &other_seed(), true);
+    exchange(&mut cl, &mut srv, &mut env);
+    cl.take_type(MSG_USERAUTH_FAILURE);
+    assert_eq!(refused(&env).len(), 1, "a signed attempt is a failed login and a decision");
+    assert_eq!(env.probes.len(), 10);
+}
+
+#[test]
+fn unsigned_key_queries_are_one_decision_each_when_they_are_not_aggregated() {
+    let cfg = config();
+    assert!(!cfg.aggregate_probes);
+    let mut env = TestEnv::default();
+    let (mut srv, mut cl) = at_service(&cfg, &mut env);
+    for _ in 0..3 {
+        cl.auth_publickey(b"mallory", &other_seed(), false);
+        exchange(&mut cl, &mut srv, &mut env);
+        cl.take_type(MSG_USERAUTH_FAILURE);
+    }
+    assert_eq!(refused(&env).len(), 3);
+    assert!(env.probes.is_empty());
 }

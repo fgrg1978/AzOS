@@ -12,6 +12,15 @@ sshd-backlog-canary = []
 # server.rs `on_kexinit`: a client that does not offer strict key exchange is let in
 # although Config::require_strict_kex says no (tests/host/sshd-tests); never in a build.
 sshd-strict-kex-canary = []
+# server.rs: an unsigned query for an unauthorized key is a decision of its own
+# again, not a count (tests/host/sshd-tests); never in a build.
+sshd-probe-canary = []
+# policy.rs `Trail::begin_connection`: a log whose write failed stays stopped for the
+# life of the process (tests/host/sshd-tests); never in a build.
+sshd-log-latch-canary = []
+# server.rs `Config::refusal_report`: key exchange and session refusals carry no report
+# for the sealed log (tests/host/sshd-tests); never in a build.
+sshd-seal-canary = []
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }

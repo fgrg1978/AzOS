@@ -247,10 +247,32 @@ struct Host {
     /// The kernel's `keys` endpoint and the handle of the host key on it.
     keys: u32,
     host_key: u32,
-    /// Bytes in the log file (0 once it was rotated or if it cannot be written).
-    log_len: usize,
-    log_ok: bool,
+    trail: policy::Trail,
     refusals: policy::Refusals,
+    /// Unsigned queries for unauthorized keys, counted per window.
+    probes: policy::Refusals,
+}
+
+/// The volume's log, for [`policy::Trail`].
+struct FatLog;
+
+impl policy::Volume for FatLog {
+    fn append(&mut self, rec: &[u8]) -> bool {
+        write_file(AUTH_LOG, O_WRONLY | O_CREAT | O_APPEND, rec).is_ok()
+    }
+
+    /// The full log becomes the `.OLD` file, and a new log starts. False if it
+    /// could not be saved (the log is then left as it is).
+    fn rotate(&mut self) -> bool {
+        // On the heap: a ring-3 stack is 16 KiB.
+        let mut old = alloc::vec![0u8; LOG_MAX + 1024];
+        let n = match read_file(AUTH_LOG, &mut old) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        write_file(AUTH_LOG_OLD, O_WRONLY | O_CREAT | O_TRUNC, &old[..n]).is_ok()
+            && write_file(AUTH_LOG, O_WRONLY | O_CREAT | O_TRUNC, b"").is_ok()
+    }
 }
 
 impl Host {
@@ -267,43 +289,13 @@ impl Host {
         rec.push(b'\n');
         let _ = sys::console_write(sys::STDOUT, b"[sshd] ");
         let _ = sys::console_write(sys::STDOUT, &rec);
-        if !self.log_ok {
-            return;
-        }
-        if self.log_len + rec.len() > LOG_MAX && !self.rotate() {
-            // The records of the file are not kept anywhere else: never cut
-            // it without having saved it.
-            self.log_ok = false;
-            return;
-        }
-        if write_file(AUTH_LOG, O_WRONLY | O_CREAT | O_APPEND, &rec).is_ok() {
-            self.log_len += rec.len();
-        } else {
-            self.log_ok = false;
-        }
+        // The records of the file are not kept anywhere else: `Trail` never
+        // cuts it without having saved it.
+        self.trail.record(&mut FatLog, &rec);
     }
 }
 
 impl Host {
-    /// The full log becomes the `.OLD` file, and a new log starts. False if it
-    /// could not be saved (the log is then left as it is).
-    fn rotate(&mut self) -> bool {
-        // On the heap: a ring-3 stack is 16 KiB.
-        let mut old = alloc::vec![0u8; LOG_MAX + 1024];
-        let n = match read_file(AUTH_LOG, &mut old) {
-            Ok(n) => n,
-            Err(_) => return false,
-        };
-        if write_file(AUTH_LOG_OLD, O_WRONLY | O_CREAT | O_TRUNC, &old[..n]).is_err() {
-            return false;
-        }
-        if write_file(AUTH_LOG, O_WRONLY | O_CREAT | O_TRUNC, b"").is_err() {
-            return false;
-        }
-        self.log_len = 0;
-        true
-    }
-
     /// A refused connection: one record per window, the rest counted.
     fn connection_refused(&mut self, now: u64) {
         if let Some(n) = self.refusals.refused(now) {
@@ -316,6 +308,20 @@ impl Host {
         if let Some(n) = self.refusals.take_pending(now) {
             self.refusals_record(n);
         }
+        if let Some(n) = self.probes.take_pending(now) {
+            self.probes_record(n);
+        }
+    }
+
+    fn probes_record(&mut self, n: u32) {
+        self.decision(Decision {
+            rule: server::Rule::Login,
+            verdict: server::Verdict::Refuse,
+            subject: format!("{n} key query(ies)").into_bytes(),
+            key: None,
+            why: "key is not authorized (unsigned queries, counted)",
+            report: None,
+        });
     }
 
     fn refusals_record(&mut self, n: u32) {
@@ -335,14 +341,20 @@ impl Env for Host {
         self.fill(out);
     }
 
+    fn probe_refused(&mut self, _user: &[u8], _key: [u8; 32]) {
+        if let Some(n) = self.probes.refused(sys::vdso_uptime_ms()) {
+            self.probes_record(n);
+        }
+    }
+
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]> {
         sys::dev::keys_sign(self.keys, self.host_key, msg).ok()
     }
 
     fn decision(&mut self, d: Decision) {
         // A login is the kernel's record too: in the sealed security log.
-        if let (Rule::Login, Some((reason, attempt))) = (d.rule, d.report) {
-            let _ = sys::dev::keys_login_report(self.keys, d.verdict == Verdict::Admit, attempt, reason);
+        if let (Rule::Login, Some(r)) = (d.rule, &d.report) {
+            let _ = sys::dev::keys_login_report(self.keys, d.verdict == Verdict::Admit, r.attempt, r.reason);
         }
         self.log(&d.line());
     }
@@ -656,6 +668,7 @@ const E_EOF: isize = azos_abi::error::Errno::EEOF.to_syscall_ret() as isize;
 
 /// Serve one connection until it ends.
 fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {
+    host.trail.begin_connection();
     let mut srv = Server::new(cfg, host);
     let mut sess: Option<Session<Spawner>> = None;
     let started = sys::vdso_uptime_ms();
@@ -849,16 +862,22 @@ fn main() -> ! {
         sys::exit(2);
     };
     let mut host = Host {
-        entropy: ep, keys: keys_ep, host_key, log_len: 0, log_ok: true, refusals: policy::Refusals::new(REFUSAL_WINDOW_MS),
+        entropy: ep,
+        keys: keys_ep,
+        host_key,
+        trail: policy::Trail::new(LOG_MAX, azos_limits::SSHD_LOG_RETRY),
+        refusals: policy::Refusals::new(REFUSAL_WINDOW_MS),
+        probes: policy::Refusals::new(azos_limits::SSHD_PROBE_WINDOW_MS as u64),
     };
     // The log, as it stands: it is cut when it grows past its limit.
-    host.log_len = file_len(AUTH_LOG, LOG_MAX);
+    host.trail.set_len(file_len(AUTH_LOG, LOG_MAX));
     let keys = load_keys();
     if keys.skipped != 0 {
         put(&format!("[sshd] {} login(s) of the view skipped (not a user and a 32-byte key)\n", keys.skipped));
     }
     let mut cfg = Config::new(host_public, keys.keys);
     cfg.require_strict_kex = azos_limits::SSHD_REQUIRE_STRICT_KEX;
+    cfg.aggregate_probes = azos_limits::SSHD_PROBE_WINDOW_MS != 0;
     put(&format!(
         "[sshd] host key {}\n",
         lossy(&kex::fingerprint(&cfg.host_public))

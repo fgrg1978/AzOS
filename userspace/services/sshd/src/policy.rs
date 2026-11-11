@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Two decisions of the daemon that are not I/O, kept apart so the host
+//! Three decisions of the daemon that are not I/O, kept apart so the host
 //! tests can drive them: how often a refused connection is allowed to write a
-//! record, and whether the Domain is short of memory.
+//! record, whether the Domain is short of memory, and what becomes of the
+//! volume's log after a write fails.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -69,5 +70,68 @@ impl Pressure {
             self.level.store(level, Ordering::Relaxed);
         }
         self.level.load(Ordering::Relaxed) >= PRESSURE_WARNING
+    }
+}
+
+/// The volume under the decision log: what [`Trail`] needs of it.
+pub trait Volume {
+    /// Append `rec` to the log file; false if it could not be written.
+    fn append(&mut self, rec: &[u8]) -> bool;
+    /// Keep the full log as the previous one and start a new one; false if it
+    /// could not be saved, which leaves the log as it was.
+    fn rotate(&mut self) -> bool;
+}
+
+/// The decision log's state: its size, and whether the last write failed.
+///
+/// A failed append or rotation stops the log writing (a record is never
+/// written over what a failed rotation has not saved). With `retry` (Kconfig
+/// `SSHD_LOG_RETRY`) the next connection tries again: a volume that was full or
+/// busy for a moment must not leave the rest of the process's life without a
+/// durable record. Without it the log stays stopped.
+pub struct Trail {
+    len: usize,
+    max: usize,
+    retry: bool,
+    failed: bool,
+}
+
+impl Trail {
+    pub const fn new(max: usize, retry: bool) -> Self {
+        Self { len: 0, max, retry, failed: false }
+    }
+
+    /// Bytes in the log file, as found at start.
+    pub fn set_len(&mut self, len: usize) {
+        self.len = len;
+    }
+
+    /// A connection starts: a log that failed is tried again.
+    pub fn begin_connection(&mut self) {
+        if self.retry && !cfg!(feature = "sshd-log-latch-canary") {
+            self.failed = false;
+        }
+    }
+
+    /// Write `rec`, rotating first when it would pass the limit. True if it
+    /// reached the file.
+    pub fn record(&mut self, volume: &mut impl Volume, rec: &[u8]) -> bool {
+        if self.failed {
+            return false;
+        }
+        if self.len + rec.len() > self.max {
+            if !volume.rotate() {
+                self.failed = true;
+                return false;
+            }
+            self.len = 0;
+        }
+        if volume.append(rec) {
+            self.len += rec.len();
+            true
+        } else {
+            self.failed = true;
+            false
+        }
     }
 }

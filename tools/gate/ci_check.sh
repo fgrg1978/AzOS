@@ -13870,6 +13870,15 @@ host_job host_canary_row "sshd: unread replies canary" sshd-tests sshd-backlog-c
 # although the server is told to require it.
 host_job host_canary_row "sshd: strict kex canary" sshd-tests sshd-strict-kex-canary \
     a_client_without_strict_key_exchange_is_refused_when_it_is_required
+# sshd-probe-canary: every unsigned query for an unauthorized key is a record of its own.
+host_job host_canary_row "sshd: key query flood canary" sshd-tests sshd-probe-canary \
+    unsigned_key_queries_are_counted_not_recorded_one_by_one
+# sshd-log-latch-canary: a log whose write failed stays stopped for the life of the process.
+host_job host_canary_row "sshd: log retry canary" sshd-tests sshd-log-latch-canary \
+    a_log_that_failed_is_tried_again_at_the_next_connection
+# sshd-seal-canary: a refused key exchange or request carries no report for the sealed log.
+host_job host_canary_row "sshd: sealed refusals canary" sshd-tests sshd-seal-canary \
+    key_exchange_and_session_refusals_are_reported_for_the_sealed_log
 # x86-region-round-canary: a DMAR/IVRS region whose page rounding overflows is kept.
 host_job host_canary_row "x86: region page rounding canary" x86-platform-tests x86-region-round-canary \
     a_region_the_page_rounding_overflows_is_refused
