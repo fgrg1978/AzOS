@@ -353,6 +353,7 @@ N0 runs each lint after its own self-test, so a lint that went blind fails.
 | Unsafe budget | `make unsafe-budget` (`python3 tools/lint/unsafe_budget.py`) | a crate carries no more `unsafe` than `tools/lint/unsafe_budget.tsv` says, keeps its `#![forbid(unsafe_code)]`, and a kernel crate's share of code lines in files with `unsafe` (and the kernel's total) does not rise; `--report` prints the shares |
 | Size budget | `make size-check` | the riscv64 QEMU defconfig kernel's `.text`/`.rodata`/`.data`/`.bss` stay within 0.25% of `tools/lint/size_budget.tsv`; `make size-update REASON=".."` moves it in the commit that changes the image; `python3 tools/lint/size_budget.py --memory [LABEL=ELF[,CONFIG]]` prints an ELF's static memory (sections, per crate, large buffers, board fit) |
 | Presets | `python3 tools/lint/check_presets.py` | every preset expands on every ISA |
+| Domain matrix | `python3 tools/build/gen_domain_matrix.py --check` | `Documentation/domain-matrix.md` is what the Kconfig tree yields for each domain (the canary moves an option to another domain) |
 | Feature matrix | `python3 tools/build/gen_feature_matrix.py --check` | `Documentation/os-feature-matrix.md` is what the Kconfig tree and the defconfigs yield |
 | Make help | `bash tools/lint/check_make_help.sh` | `make help` names no target the Makefile lacks |
 | Documentation | `python3 tools/lint/doc_lint.py` | every path and relative link in the public docs exists; `Documentation/README.md` links every file |

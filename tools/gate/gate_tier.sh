@@ -153,6 +153,20 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# The committed domain matrix is what the Kconfig tree yields
+# (tools/build/gen_domain_matrix.py; regenerate with it when a symbol, a dependency or a preset changes).
+# The scope lint (tools/lint/domain_scope_lint.py, data tools/lint/domain_scope.tsv) runs its canaries here;
+# its report on the tree is not a gate row while the owner decides what its violations become.
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "domain matrix..."
+    if out="$(python3 tools/build/gen_domain_matrix.py --self-test 2>&1 && python3 tools/lint/domain_scope_lint.py --self-test 2>&1 && python3 tools/build/gen_domain_matrix.py --check 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'
+    fi
+fi
+
 # Nothing writes into the checkout (tools/lint/out_dir_lint.py): its canary first,
 # then the tree.
 if [ "$lints" = 1 ]; then
