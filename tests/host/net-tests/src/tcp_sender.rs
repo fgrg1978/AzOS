@@ -17,7 +17,7 @@
 //! them is deliberate — if one moves, a count here fails and someone looks at
 //! the congestion control rather than at the test.
 
-use super::tcp_rx::{begin, deliver, slot_in, st, OUR_IP, PEER_IP};
+use super::tcp_rx::{begin, clean, deliver, slot_in, st, OUR_IP, PEER_IP};
 use super::{tcp, wire};
 use azos_limits::TCP_BUF_SIZE;
 
@@ -1899,7 +1899,7 @@ impl Rng {
 /// `t`: the keyed part is fixed by the tuple, the clock is added, so one probe
 /// gives the offset to any ISN wanted.
 fn isn_at(port: u16, peer_port: u16, t: u64) -> u32 {
-    let _g = begin();
+    clean();
     assert!(tcp::listen(port) >= 0);
     azos_drv_irqchip::clint::set_test_time(t);
     wire::clear_sent();
@@ -1916,9 +1916,12 @@ fn replay(seed: u64, iss: u32) -> Result<(usize, usize), String> {
     const PORT: u16 = 7970;
     const PEER: u16 = 46510;
     const T: u64 = 1 << 32;
+    // One hold of the lock across the probe and the run: the key the probe
+    // measures must be the key the run uses.
+    let _g = begin();
     let h = isn_at(PORT, PEER, 20_000).wrapping_sub(20_000);
     let t_syn = T + u64::from(iss.wrapping_sub(h));
-    let _g = begin();
+    clean();
     assert!(tcp::listen(PORT) >= 0);
     azos_drv_irqchip::clint::set_test_time(t_syn);
     let mut opts = mss(SEG as u16).to_vec();

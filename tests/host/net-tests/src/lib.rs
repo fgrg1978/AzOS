@@ -590,6 +590,10 @@ mod tcp_ecn;
 #[cfg(test)]
 mod tcp_syncookies;
 
+/// The accept backlog of a listener and the slots kept for our own dials.
+#[cfg(test)]
+mod tcp_backlog;
+
 /// The send window, congestion control and loss recovery, and the RFC 793
 /// replies around a connection; and a simulated link between two endpoints
 /// that measures what the window delivers per round trip.
@@ -813,6 +817,13 @@ mod tcp_rx {
     /// record.
     pub(crate) fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clean();
+        g
+    }
+
+    /// [`begin`]'s reset, for a test that holds the serial lock across several
+    /// of them.
+    pub(crate) fn clean() {
         wire::reset();
         for idx in 0..TCP_MAX_CONNS {
             tcp::close(idx);
@@ -864,7 +875,6 @@ mod tcp_rx {
         super::arp::insert(PEER_IP, PEER_MAC);
         tcp::init(OUR_MAC, OUR_IP);
         super::raw::reset();
-        g
     }
 
     /// The slot currently in `want`, if exactly one is.

@@ -12876,6 +12876,9 @@ host_job host_canary_row "ipv6: two hours canary" net-tests slaac-two-hours-cana
 # SYN cookie is made or accepted while it is still the published default.
 host_job host_canary_row "tcp: late-seeded ISN secret canary" net-tests tcp-isn-static-canary a_pool_seeded_after_init_rekeys_the_isn_and_enables_cookies
 host_job host_canary_row "tcp: unseeded cookie canary" net-tests tcp-cookie-unseeded-canary an_unseeded_listener_reaps_instead_of_minting_a_cookie
+# The connection table is not for peers to fill (tcp.rs `accept_queue_full`, `has_inbound_slot`).
+host_job host_canary_row "tcp: accept backlog canary" net-tests tcp-accept-backlog-canary a_listener_holds_its_backlog_and_no_more
+host_job host_canary_row "tcp: outbound reserve canary" net-tests tcp-outbound-reserve-canary a_flood_of_inbound_handshakes_leaves_a_slot_for_a_dial
 host_job host_canary_row "estop: dead uart line canary" actuation-tests estop-line-dead-ready-canary \
     a_dead_uart_estop_line_latches_the_estop_and_an_absent_one_is_said
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops

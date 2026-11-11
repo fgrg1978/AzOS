@@ -260,6 +260,39 @@ config TCP_SYNCOOKIES
       third leg that matches no connection. The same on riscv64, aarch64
       and x86_64.
 
+config TCP_ACCEPT_BACKLOG
+    int "Connections a listener holds that the application has not accepted"
+    range 1 65536
+    default 2 if HWCLASS_EMBEDDED
+    default 8 if HWCLASS_SERVER
+    default 4
+    help
+      A peer that completes the handshake owns a connection slot until the
+      application accepts and closes it. Past this many established,
+      unaccepted connections on one listening port, a further SYN (and a
+      further third leg of a cookie handshake) is dropped, so one port
+      cannot fill the connection table with connections nobody serves.
+      The peer retries; a slot frees when the application accepts.
+
+      Cost: none in RAM or code. Each SYN to a listening port counts the
+      table once (TCP_MAX_CONNS entries). The same on riscv64, aarch64 and
+      x86_64.
+
+config TCP_OUTBOUND_RESERVE
+    int "Connection slots kept for connections this node opens"
+    range 0 65536
+    default 1
+    help
+      The last free slots of the connection table are not given to
+      connections a peer opens (a SYN to a listening port, the third leg of
+      a cookie handshake). The companion link, an update fetch or any
+      other dial of our own always finds a slot, whatever the inbound
+      load. 0 disables the reserve.
+
+      Cost: this many slots less for inbound connections: at the default
+      one of TCP_MAX_CONNS. No RAM or code. The same on riscv64, aarch64
+      and x86_64.
+
 config NET_WAIT_SLOTS
     int "Tasks that can wait on one kind of network event at once"
     range 1 64

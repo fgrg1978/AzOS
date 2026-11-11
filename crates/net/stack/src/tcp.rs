@@ -1618,6 +1618,37 @@ impl TcpLayer {
         self.conns.iter().any(|c| c.state == TcpState::Closed)
     }
 
+    /// Whether a connection a peer opens may take a slot: the last
+    /// `TCP_OUTBOUND_RESERVE` free slots are for dials of our own (the
+    /// companion, an update server), which no flood of inbound handshakes
+    /// may starve.
+    fn has_inbound_slot(&self) -> bool {
+        if cfg!(feature = "tcp-outbound-reserve-canary") {
+            return self.has_free_slot();
+        }
+        self.conns.iter().filter(|c| c.state == TcpState::Closed).count() > OUTBOUND_RESERVE
+    }
+
+    /// [`TcpLayer::alloc`] for a connection a peer opened.
+    fn alloc_inbound(&mut self) -> Option<usize> {
+        if self.has_inbound_slot() { self.alloc() } else { None }
+    }
+
+    /// Whether the listener on `port` already holds `TCP_ACCEPT_BACKLOG`
+    /// connections its application has not accepted.
+    fn accept_queue_full(&self, port: u16) -> bool {
+        if cfg!(feature = "tcp-accept-backlog-canary") {
+            return false;
+        }
+        if !self.conns.iter().any(|c| c.state == TcpState::Listen && c.local_port == port) {
+            return false;
+        }
+        self.conns.iter()
+            .filter(|c| c.local_port == port && !c.was_accepted
+                && matches!(c.state, TcpState::Established | TcpState::CloseWait))
+            .count() >= ACCEPT_BACKLOG
+    }
+
     /// The handle of slot `idx` as it stands now.
     fn handle(&self, idx: usize) -> TcpHandle {
         TcpHandle { slot: idx as u32, gen: self.conns[idx].gen }
@@ -1825,6 +1856,13 @@ fn generate_isn(src_ip: &IpAddr, dst_ip: &IpAddr, src_port: u16, dst_port: u16) 
 /// answers a SYN with a cookie instead of reaping its oldest half-open slot.
 const TCP_SYNCOOKIES: bool = azos_limits::TCP_SYNCOOKIES;
 
+/// Kconfig `TCP_ACCEPT_BACKLOG`: connections per listener that are
+/// established and not yet accepted.
+const ACCEPT_BACKLOG: usize = azos_limits::TCP_ACCEPT_BACKLOG as usize;
+
+/// Kconfig `TCP_OUTBOUND_RESERVE`: free slots no inbound handshake may take.
+const OUTBOUND_RESERVE: usize = azos_limits::TCP_OUTBOUND_RESERVE as usize;
+
 /// A cookie's clock period: 64 s, Linux's. A cookie is valid in the period it
 /// was made and the next one, 64 to 128 s, a SYN-ACK retransmission budget
 /// with room to spare (`SYN_MAX_RETRIES` x `SYN_RETRY_INTERVAL_MS`).
@@ -1943,7 +1981,8 @@ fn cookie_accept(local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16, seq: u
     let mss = cookie_check(local, remote, lport, rport, seq.wrapping_sub(1), iss, now)?;
     let ts_off = generate_isn(local, remote, lport, rport).1;
     let mut t = TCP.lock();
-    let idx = t.alloc()?;
+    if t.accept_queue_full(lport) { return None; }
+    let idx = t.alloc_inbound()?;
     let c = &mut t.conns[idx];
     c.local_ip    = *local;
     c.local_port  = lport;
@@ -3597,6 +3636,9 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 // the reset names the sender's number, not ours. Budgeted with
                 // every other reset in `send_rst`.
                 let mut t = TCP.lock();
+                // A full accept queue leaves the child half-open: its SYN-ACK
+                // is retried until the application has taken one.
+                if t.accept_queue_full(dst_port) { return; }
                 let c = &mut t.conns[idx];
                 if ack_num != c.seq.wrapping_add(1) {
                     drop(t);
@@ -3982,6 +4024,8 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             // this cap an attacker could fill the table with SYN_RECV slots
             // in a few packets and starve legitimate clients.
             const MAX_HALF_OPEN_PER_LISTENER: usize = TCP_MAX_CONNS / 2;
+            // A full accept queue takes no new handshake, cookie or not.
+            if TCP.lock().accept_queue_full(dst_port) { return; }
             let half_open = {
                 let t = TCP.lock();
                 let mut n = 0usize;
@@ -3997,7 +4041,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             // Never while the key is the published default: a cookie anyone
             // can compute is an accepted connection for any source address.
             if cookies_allowed()
-                && (half_open >= MAX_HALF_OPEN_PER_LISTENER || !TCP.lock().has_free_slot())
+                && (half_open >= MAX_HALF_OPEN_PER_LISTENER || !TCP.lock().has_inbound_slot())
             {
                 let peer_opts = parse_syn_options(data, off);
                 cookie_synack(&mac, &ip, src_ip, dst_port, src_port, seq, flags, &peer_opts, now);
@@ -4047,7 +4091,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 }
             }
             // Accept: create new connection for this peer
-            let new_idx_opt = { TCP.lock().alloc() };
+            let new_idx_opt = { TCP.lock().alloc_inbound() };
             if let Some(mut new_idx) = new_idx_opt {
                 let (our_seq, ts_off) = generate_isn(&ip, src_ip, dst_port, src_port);
                 let peer_opts = parse_syn_options(data, off);
@@ -4060,7 +4104,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                     // `connect` on another hart may have taken it since.
                     // Claiming it anyway would hand one slot to two owners.
                     if t.conns[new_idx].state != TcpState::Closed {
-                        match t.alloc() {
+                        match t.alloc_inbound() {
                             Some(i) => new_idx = i,
                             None    => return,
                         }

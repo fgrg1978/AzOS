@@ -73,6 +73,12 @@ tcp-isn-static-canary = []
 # Canary (host suite `net-tests`): SYN cookies are made and accepted while the
 # secret is still the published default. Never in a real build.
 tcp-cookie-unseeded-canary = []
+# Canary (host suite `net-tests`): a listener's accept queue is unbounded.
+# Never in a real build.
+tcp-accept-backlog-canary = []
+# Canary (host suite `net-tests`): peers' handshakes may take the last free
+# connection slots. Never in a real build.
+tcp-outbound-reserve-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []
