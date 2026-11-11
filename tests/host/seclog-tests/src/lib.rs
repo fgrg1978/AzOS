@@ -13,6 +13,7 @@
 
 #![cfg(test)]
 
+mod fuzz_entry;
 mod pass;
 mod tool;
 

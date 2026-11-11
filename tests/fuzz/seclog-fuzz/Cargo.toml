@@ -1,0 +1,26 @@
+[package]
+name = "azos_seclog_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) target for the sealed security log's reader and verifier (tools/forensic/seclog_verify over crates/core/seclog). Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+azos_seclog = { path = "../../../crates/core/seclog" }
+seclog_verify = { path = "../../../tools/forensic/seclog_verify" }
+
+[[bin]]
+name = "seclog_export"
+path = "fuzz_targets/seclog_export.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]

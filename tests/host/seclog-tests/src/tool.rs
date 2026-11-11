@@ -242,3 +242,66 @@ fn tool_the_verdict_says_a_high_value_sink_loss_rests_on_logds_claim() {
     let text = render(&verify(&[file(1, &lines)], &Options::default()));
     assert!(text.contains("on logd's own claim: its own heartbeat was moving"), "{text}");
 }
+
+/// Writes `tests/fuzz/seclog-fuzz/corpus/seclog_export`: the exports above and
+/// their tamperings in the fuzz target's input form. Run by hand to regenerate:
+/// `cargo test --release write_fuzz_seeds -- --ignored`.
+#[test]
+#[ignore = "writes the checked-in fuzz seeds"]
+fn write_fuzz_seeds() {
+    use crate::fuzz_entry::HEADER;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seclog-fuzz/corpus/seclog_export");
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = |anchor: Option<[u8; 32]>, witness: Option<&str>, files: &[Vec<u8>]| {
+        let mut v = vec![anchor.is_some() as u8 | (witness.is_some() as u8) << 1];
+        v.extend_from_slice(&anchor.unwrap_or([0; 32]));
+        assert_eq!(v.len(), HEADER);
+        for (i, f) in files.iter().enumerate() {
+            if i > 0 {
+                v.push(0);
+            }
+            v.extend_from_slice(f);
+        }
+        if let Some(w) = witness {
+            v.push(0);
+            v.extend_from_slice(w.as_bytes());
+        }
+        v
+    };
+    let put = |name: &str, v: Vec<u8>| std::fs::write(dir.join(name), v).unwrap();
+
+    let (b2, files) = export();
+    put("whole_live_tpm", input(Some(b2.tpm), None, &files));
+    put("whole_unanchored", input(None, None, &files));
+
+    let mut dropped = files.clone();
+    let mut lines: Vec<&[u8]> = dropped[1].split(|&b| b == b'\n').collect();
+    lines.remove(6);
+    dropped[1] = lines.join(&b'\n');
+    put("dropped_record", input(Some(b2.tpm), None, &dropped));
+
+    let mut rewritten = files.clone();
+    let text = String::from_utf8(rewritten[1].clone()).unwrap();
+    let at = text.find("@security").unwrap() + 120;
+    let flip = if text.as_bytes()[at] == b'0' { "1" } else { "0" };
+    rewritten[1] = format!("{}{}{}", &text[..at], flip, &text[at + 1..]).into_bytes();
+    put("rewritten_record", input(Some(b2.tpm), None, &rewritten));
+
+    let real = tpm_boot([0; 32], 2);
+    let mut forged = Boot::new(Backend::TpmNv, [0; 32]);
+    forged.event(Class::Camera, 7);
+    forged.seal();
+    put("forged_against_live_tpm", input(Some(real.tpm), None, &[file(1, &forged.lines())]));
+
+    let b = tpm_boot([0; 32], 3);
+    put("witness_of_a_cut_tail", input(None, Some(&console(&b)), &[file(1, &b.lines()[..11])]));
+
+    let mut fwd = Boot::new(Backend::Forward, [0; 32]);
+    fwd.event(Class::Egress, 1);
+    fwd.seal();
+    put("forward_boot", input(None, None, &[file(1, &fwd.lines())]));
+
+    let mut other = file(1, &b.lines()[..3]);
+    other.extend_from_slice(b"1000 0 1 @security v4 7 1 0 0 0 0 aa\n");
+    put("other_format_version", input(None, None, &[other]));
+}

@@ -47,6 +47,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_fuzz_replay"
+version = "0.1.0"
+
+[[package]]
 name = "azos_rings"
 version = "0.1.0"
 
@@ -62,6 +66,7 @@ dependencies = [
 name = "azos_seclog_tests"
 version = "0.1.0"
 dependencies = [
+ "azos_fuzz_replay",
  "azos_rings",
  "azos_seclog",
  "seclog_verify",

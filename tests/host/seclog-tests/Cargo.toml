@@ -16,6 +16,9 @@ azos_rings = { path = "../../../crates/core/rings" }
 # The forensic tool, over files written as logd writes them.
 seclog_verify = { path = "../../../tools/forensic/seclog_verify" }
 
+[dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
+
 [features]
 # Each forwards a canary of azos_seclog; the guarded test must go red.
 canary-no-gap-check = ["azos_seclog/canary-no-gap-check"]
