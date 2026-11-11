@@ -14617,6 +14617,8 @@ host_job host_canary_row "fs: a limited check serves read-write canary" fs-tests
     the_check_verdict_follows_the_policy
 host_job host_canary_row "fs: a failed mount stays mounted canary" fs-tests fat-mount-leak-canary \
     a_mount_that_fails_in_recovery_leaves_nothing_for_the_next_medium
+host_job host_canary_row "fs: an unlink keeps the chain canary" fs-tests fat-unlink-no-free-canary \
+    crash_log_and_staged_ota_files_leave_by_their_fat_path
 host_job host_canary_row "fs: a failed write cuts by a stale size canary" fs-tests fat-stale-size-cut-canary \
     a_failed_write_does_not_free_the_clusters_another_handle_added
 host_job host_canary_row "fs: a handle outlives a removed entry canary" fs-tests fat-stale-handle-canary \

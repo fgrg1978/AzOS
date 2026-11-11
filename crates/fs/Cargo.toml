@@ -212,6 +212,9 @@ fat-low-hardening-canary = []
 # Host canary: a mount that fails after publishing its geometry stays mounted
 # (fs-tests `fat_lows`).
 fat-mount-leak-canary = []
+# Host canary: `Fat32Fs::unlink` keeps the file's cluster chain allocated (fs-tests
+# `crash_log_and_staged_ota_files_leave_by_their_fat_path`). Never in a real build.
+fat-unlink-no-free-canary = []
 # Host canary: a failed write cuts the chain beyond its handle's (possibly
 # stale) size instead of freeing only what it linked (fs-tests `fat_lows`).
 fat-stale-size-cut-canary = []

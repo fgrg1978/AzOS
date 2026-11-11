@@ -7438,7 +7438,7 @@ impl crate::vfs::FileSystem for Fat32Fs {
         let v = self.vol;
         let f = named(v, key).ok_or(())?;
         let cluster = unlink_at(v, &f)?;
-        if cluster >= 2 { fat32_free_chain_on(v, cluster); }
+        if cluster >= 2 && !cfg!(feature = "fat-unlink-no-free-canary") { fat32_free_chain_on(v, cluster); }
         Ok(())
     }
 

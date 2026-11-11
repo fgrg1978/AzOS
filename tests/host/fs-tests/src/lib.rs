@@ -7035,8 +7035,7 @@ mod herm_wave11 {
     /// its `/fat` path. The retired root-name call refused such a path (a
     /// slash is no 8.3 byte), so those removals did nothing; through the VFS
     /// the name goes and its clusters come back.
-    /// **Canary:** skip `fat32_free_chain` in `Fat32Fs::unlink`: the free
-    /// count stays short.
+    /// **Canary:** `fat-unlink-no-free-canary`: the free count stays short.
     #[test]
     fn crash_log_and_staged_ota_files_leave_by_their_fat_path() {
         let _g = serial();

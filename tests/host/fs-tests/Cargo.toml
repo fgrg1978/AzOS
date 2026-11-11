@@ -150,6 +150,9 @@ overlay-raw-compare-canary = []
 fat-low-hardening-canary = []
 # A mount that fails after publishing its geometry stays mounted (`fat_lows`).
 fat-mount-leak-canary = []
+# `Fat32Fs::unlink` keeps the file's cluster chain allocated
+# (`crash_log_and_staged_ota_files_leave_by_their_fat_path`).
+fat-unlink-no-free-canary = []
 # A failed write cuts the chain by its handle's stale size (`fat_lows`).
 fat-stale-size-cut-canary = []
 # A removed or replaced entry leaves its handles open (`fat_lows`).
