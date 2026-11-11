@@ -8622,7 +8622,7 @@ mod connect_handshake_deadline {
 /// real `crates/net/stack` modules it already pulls in.
 #[cfg(fuzzing)]
 pub mod fuzz_entry {
-    use super::{arp, dhcp, dns, inbound, ip, net_get_ip, net_get_mac, net_poll, raw, tcp, udp};
+    use super::{arp, dhcp, dns, inbound, ip, ipv6, net_get_ip, net_get_mac, net_poll, raw, tcp, udp};
     use azos_limits::TCP_MAX_CONNS;
 
     /// Ports with a listener / bound socket, so a segment or datagram gets
@@ -8636,6 +8636,9 @@ pub mod fuzz_entry {
 
     fn setup() {
         tcp::init(net_get_mac(), net_get_ip());
+        // Without it our IPv6 address is all zeros: nothing is addressed to
+        // us, and neighbour and router messages stop at `ipv6_ready`.
+        ipv6::ipv6_init(&net_get_mac());
         for p in TCP_PORTS {
             let i = tcp::listen(p);
             assert!(i >= 0, "listen({p})");
@@ -8665,6 +8668,7 @@ pub mod fuzz_entry {
     /// into the parsers behind it. The fuzzer chooses per frame whether this
     /// runs, so the validation itself is fuzzed too.
     fn fix_checksums(f: &mut [u8]) {
+        if f.len() >= 14 + 40 && f[12..14] == [0x86, 0xDD] { return fix_checksums_v6(f); }
         if f.len() < 14 + 20 || f[12..14] != [0x08, 0x00] { return; }
         let ihl = usize::from(f[14] & 0x0F) * 4;
         if ihl < 20 || 14 + ihl > f.len() { return; }
@@ -8690,6 +8694,27 @@ pub mod fuzz_entry {
         let mut c = fold(acc);
         if proto == 17 && c == 0 { c = 0xFFFF; }
         f[l4 + off..l4 + off + 2].copy_from_slice(&c.to_be_bytes());
+    }
+
+    /// The checksum of an IPv6 frame's TCP, UDP or ICMPv6 payload (the next
+    /// header field only: extension headers are not parsed by the stack), over
+    /// the pseudo-header of RFC 8200 §8.1, so the v6 paths past the checksum
+    /// are reached.
+    fn fix_checksums_v6(f: &mut [u8]) {
+        let plen = usize::from(u16::from_be_bytes([f[18], f[19]]));
+        let end = (54 + plen).min(f.len());
+        let nh = f[20];
+        let off = match nh { 6 => 16, 17 => 6, 58 => 2, _ => return };
+        if end < 54 + off + 2 { return; }
+        f[54 + off] = 0; f[54 + off + 1] = 0;
+        let len = (end - 54) as u32;
+        let mut acc = sum16(&f[22..38], 0);
+        acc = sum16(&f[38..54], acc);
+        acc += (len >> 16) + (len & 0xFFFF) + u32::from(nh);
+        acc = sum16(&f[54..end], acc);
+        let mut c = fold(acc);
+        if nh == 17 && c == 0 { c = 0xFFFF; }
+        f[54 + off..54 + off + 2].copy_from_slice(&c.to_be_bytes());
     }
 
     /// The sequence number one past the last TCP segment this stack sent
