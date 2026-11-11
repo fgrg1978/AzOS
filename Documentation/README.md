@@ -59,6 +59,7 @@ is a one-file map that links into the pages below.
 | [services.md](services.md) | The ring-3 services and libraries. |
 | [config.md](config.md) | Kconfig, presets, defconfigs and the runtime configuration store. |
 | [os-feature-matrix.md](os-feature-matrix.md) | Every Kconfig switch and choice with its value in each defconfig; generated. |
+| [domain-matrix.md](domain-matrix.md) | Which Kconfig options are available, and on by default, in each domain (preset); generated. |
 | [building.md](building.md) | The build system, outputs, images and checks. |
 | [api-reference.md](api-reference.md) | Where each public API is defined. |
 
