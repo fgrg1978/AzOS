@@ -11,7 +11,7 @@ const OPS: usize = 3;
 fn any_op() -> Op {
     match kani::any::<u8>() % 3 {
         0 => Op::Activate,
-        1 => Op::ReleaseIf { seen: kani::any(), race: kani::any() },
+        1 => Op::ReleaseIf { arming: kani::any(), race: kani::any() },
         _ => Op::Release,
     }
 }
@@ -24,7 +24,7 @@ fn now_any() -> u64 {
 
 fn any_target() -> ReleaseTarget {
     if kani::any() {
-        ReleaseTarget::Latch
+        ReleaseTarget::Latch { arming: kani::any() }
     } else {
         ReleaseTarget::Hold { kind: kani::any(), subject: kani::any() }
     }
@@ -57,24 +57,25 @@ fn latch_holds_under_any_interleaving() {
 #[kani::stub(beh_test_drivers::timebase::now, now_any)]
 #[kani::unwind(5)]
 fn release_for_an_older_arming_is_refused() {
-    let start: u32 = kani::any();
+    let start: u64 = kani::any();
     model::start(start);
-    let seen = crate::estop::estop_state();
+    let arming = model::counter(crate::estop::estop_state());
     let landed: u8 = kani::any();
     kani::assume(landed >= 1 && landed <= 3);
     for _ in 0..landed {
         model::step(Op::Activate);
     }
-    model::step(Op::ReleaseIf { seen, race: false });
+    model::step(Op::ReleaseIf { arming, race: false });
     assert!(model::armed(crate::estop::estop_state()), "P2: the newer latch was cleared");
 }
 
 // P3
-/// The counter advances by exactly one per latch event, modulo 2^31, from any
-/// word: strictly up except the single wrap from 2^31-1 to 0.
+/// The counter advances by exactly one per latch event, modulo 2^63, from any
+/// word: strictly up except the single wrap from 2^63-1 to 0, which at one
+/// latch event per nanosecond is 292 years away.
 #[kani::proof]
-fn arming_counter_is_monotonic_modulo_2_31() {
-    let start: u32 = kani::any();
+fn arming_counter_is_monotonic_modulo_2_63() {
+    let start: u64 = kani::any();
     model::start(start);
     crate::estop::estop_activate();
     let after = crate::estop::estop_state();
@@ -114,4 +115,16 @@ fn one_nonce_buys_one_release() {
 #[kani::unwind(40)]
 fn no_key_means_no_release() {
     model::no_key_refuses_everything(any_target(), kani::any(), &kani::any());
+}
+
+// P4
+/// A warrant releases at most the arming it names, and once: from any latch
+/// word, with any arming, nonce and signature.
+#[kani::proof]
+#[kani::stub(azos_crypto::ed25519::sig_verify, sig_verify_any)]
+#[kani::stub(beh_test_drivers::timebase::now, now_any)]
+#[kani::unwind(40)]
+fn a_warrant_releases_only_the_arming_it_names_once() {
+    model::provision_key(&[1u8; 32]);
+    model::warrant_releases_only_its_arming(kani::any(), kani::any(), kani::any(), &kani::any());
 }

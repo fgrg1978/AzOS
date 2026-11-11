@@ -18,30 +18,36 @@ Harnesses: `tests/host/latch-proof/src/proofs.rs`, statements in
 Gate rows: `proof: e-stop latch`, `proof: e-stop latch canary`,
 `proof: e-stop latch bounded canary`, plus the `latch-proof` host suite.
 
-The latch word is `ESTOP_STATE`: bit 0 is armed, bits 1..31 count armings.
+The latch word is `ESTOP_STATE`, one 64-bit atomic: bit 0 is armed, bits
+1..63 are the arming number (how many latch events have landed). The release
+warrant names the arming it releases and is signed over it
+(`ReleaseTarget::Latch { arming }`, message `AZOS-RELEASE-v3`); the release is
+one compare and swap against exactly that arming. All three ISAs have native
+64-bit atomics.
 
 | Id | Statement | Harness (Kani) | Check (host) |
 |----|-----------|----------------|--------------|
-| P1 | Once armed, the latch stays armed under any sequence of latch events and release attempts, except a release of the current arming (`estop_release_if` with `seen` equal to the word, or the authorised `estop_release`). | `latch_holds_under_any_interleaving` | `the_latch_holds_under_every_bounded_interleaving` |
-| P2 | A release for an older arming never clears a newer latch and leaves the word untouched. Includes a latch event landing between the release's check and its write (the host release hook `RELEASE_PROBE`). | `latch_holds_under_any_interleaving`, `release_for_an_older_arming_is_refused` | `a_release_for_an_older_arming_never_clears_a_newer_latch`, and the sequence check |
-| P3 | A latch event moves the counter by exactly +1 modulo 2^31 and sets the armed bit; a release never moves the counter. Strictly monotonic except the one wrap from 2^31-1 to 0. | `arming_counter_is_monotonic_modulo_2_31` (every starting word, not bounded), `latch_holds_under_any_interleaving` | `the_arming_counter_is_monotonic_modulo_2_31` |
-| P4 | A release warrant is single-use. An accepted warrant spends its nonce: any later warrant, for any target (latch or hold) and with any signature, whose nonce is not strictly newer is refused (`BadOrReplayedProof`). One nonce buys at most one release. With no operator key every release is refused. `ReleaseAuthority` is neither `Clone` nor `Copy`, so one proof drives one release call (compile-time check in `model.rs`). | `an_accepted_warrant_cannot_be_replayed`, `one_nonce_buys_one_release`, `no_key_means_no_release` | the same names in `bounded.rs`, with real Ed25519 signatures |
+| P1 | Once armed, the latch stays armed under any sequence of latch events and release attempts, except a release warrant naming the current arming (`estop_release_if`, or the authorised `estop_release`). | `latch_holds_under_any_interleaving` | `the_latch_holds_under_every_bounded_interleaving` |
+| P2 | A release for another arming never clears a newer latch and leaves the word untouched. Includes a latch event landing between the release's check and its write (the host release hook `RELEASE_PROBE`), and an arming number of 2^63 or more, which names no arming. | `latch_holds_under_any_interleaving`, `release_for_an_older_arming_is_refused` | `a_release_for_an_older_arming_never_clears_a_newer_latch`, and the sequence check |
+| P3 | A latch event moves the arming number by exactly +1 modulo 2^63 and sets the armed bit; a release never moves it. Strictly monotonic except the single wrap from 2^63-1 to 0, which is 292 years of one latch event per nanosecond away. | `arming_counter_is_monotonic_modulo_2_63` (every starting word, not bounded), `latch_holds_under_any_interleaving` | `the_arming_counter_is_monotonic_modulo_2_63` |
+| P4 | A warrant releases at most the arming it names, and once. From any latch word: an accepted warrant clears the latch if and only if the latch is armed at exactly the signed arming, and offering the same warrant again is refused. An accepted nonce is spent: any later warrant for any target whose nonce is not strictly newer is refused; one nonce buys at most one release; with no operator key every release is refused. `ReleaseAuthority` is neither `Clone` nor `Copy` (compile-time check in `model.rs`). | `a_warrant_releases_only_the_arming_it_names_once`, `an_accepted_warrant_cannot_be_replayed`, `one_nonce_buys_one_release`, `no_key_means_no_release` | the same names in `bounded.rs`, with real Ed25519 signatures |
 
 ### Bound
 
 * P1/P2: runs of 3 operations (Kani) or 4 (host) from any starting word
   (Kani) or 12 edge words (host), each operation a latch event, a release with
-  any `seen` word, with or without a raced latch event, or an authorised
+  any arming number, with or without a raced latch event, or an authorised
   release. P3 and the single-step part of P2 hold for every word.
-* P4: two warrants with any targets, nonces and signatures (Kani); six edge
-  nonces times both targets times valid and invalid signatures (host).
+* P4: any latch word, arming, nonce and signature (Kani); edge words, armings
+  (0, 1, 2^63-1, 2^63, 2^64-1 among them) and nonces, with valid and invalid
+  signatures (host).
 
 ### Assumptions
 
 * Operations are linearised at the atomic read-modify-write on the latch word.
-  Kani runs one thread. The only non-atomic span in a release, between
-  reading `seen` and the compare-and-swap, is covered by letting a latch event
-  land inside the release; a lost update there is what the canary breaks.
+  Kani runs one thread. The one span in a release between its check and its
+  write is covered by letting a latch event land inside the release; a lost
+  update there is what the store canary breaks.
 * The Ed25519 check is abstracted to "accepts or refuses" (`kani::stub` of
   `azos_crypto::ed25519::sig_verify`): the proof holds whatever a peer can
   make it answer; forging a signature is out of scope here. The host check
@@ -53,31 +59,40 @@ The latch word is `ESTOP_STATE`: bit 0 is armed, bits 1..31 count armings.
   proved here.
 * The spin lock around the key and device id is a plain cell under Kani
   (single thread); the host check uses the std mutex stand-in.
-* The counter wraps after 2^31 latch events. A release whose `seen` was read
-  exactly 2^31 latch events earlier would be accepted (ABA). Not reachable in
-  a bounded run; at one latch event per millisecond it needs 24.8 days between
-  reading the word and writing the release.
+* The operator learns the arming number to sign from the kernel's log line for
+  a refused request; that the number is the right one is the operator's act.
 
-### Canary
+### Canaries
 
-`estop-latch-store-canary` replaces the compare-and-swap by a check followed
-by a plain store. A latch that lands between the two is lost and the counter
-goes back. Kani fails `latch_holds_under_any_interleaving` (P3 assertion
-first); the enumeration fails `the_latch_holds_under_every_bounded_interleaving`.
+* `estop-latch-store-canary` replaces the compare-and-swap by a check followed
+  by a plain store. A latch that lands between the two is lost and the number
+  goes back. Kani fails `latch_holds_under_any_interleaving`; the enumeration
+  fails `the_latch_holds_under_every_bounded_interleaving`.
+* `estop-warrant-arming-canary` drops the arming from the check: the signature
+  does not cover it and the warrant releases whichever arming is current. Kani
+  fails `a_warrant_releases_only_the_arming_it_names_once`; the enumeration
+  fails the test of the same name.
 
-### Findings (not weakened into the properties)
+### Findings
 
-* A warrant is single-use only through the nonce floor. The signed message
-  names the target, the robot and a nonce, not the arming: a signed warrant
-  that was never delivered stays valid until a later nonce is accepted, and
-  releases whichever arming is current when it arrives (the caller reads
-  `seen` just before verifying, so the CAS binds the verify window only).
-  The proof states exactly this; binding a warrant to an arming counter would
-  need the counter in the signed message.
+Closed:
+
+* A warrant used to be bound to no arming: an undelivered warrant stayed valid
+  and released whichever arming was current when it arrived. Now it names the
+  arming, is signed over it, and the compare and swap uses that arming (P4).
+* The 31-bit counter wrapped after 2^31 latch events (ABA). It is 63 bits now.
+
+Open, unchanged:
+
 * The nonce is spent by `verify_operator_release*` before the compare-and-swap:
   a release that loses the race with a new latch burns its warrant and the
   operator must sign again. Safe direction, a liveness cost.
 * A higher nonce spends every lower one that was never used.
-* `estop_release` (no `seen`) clears whichever arming is current. It exists
-  only for tests and hosted builds (`cfg(any(test, not(target_os = "none")))`)
-  and the kernel uses `estop_release_if` alone.
+* `estop_release` (no arming) clears whichever arming is current. It exists
+  only for tests and hosted builds (`cfg(any(test, not(target_os = "none")))`);
+  the kernel uses `estop_release_if` alone, so P1 as stated holds for the
+  kernel exactly.
+* P4 is proved for the development build; the durable floor across a reset and
+  signature forgery are not covered here.
+* A hold warrant names no arming (it releases a device, not the latch); it is
+  still single-use through the nonce.

@@ -12558,25 +12558,29 @@ proof_latch_row() {
 }
 host_job proof_latch_row "proof: e-stop latch"
 proof_latch_canary_row() {
-    local label="proof: e-stop latch canary" suite="${REPO_ROOT}/tests/host/latch-proof" out kcwd
+    local label="proof: e-stop latch canary" suite="${REPO_ROOT}/tests/host/latch-proof" out kcwd feat bad_one=""
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
     if "$CI_REAL_CARGO" kani --version >/dev/null 2>&1; then
-        kcwd="$(mktemp -d)"
-        CARGO_TARGET_DIR="$AZOS_OUT/target/kani-latch-canary" \
-            host_cargo out "$kcwd" kani -Z stubbing --features estop-latch-store-canary --manifest-path "$suite/Cargo.toml"
-        rmdir "$kcwd" 2>/dev/null
-        if echo "$out" | qgrep -qE "^VERIFICATION:- FAILED" && echo "$out" | qgrep -qE "Description: \"\"?P[123]"; then
-            ok; echo "$out" | grep -m1 -E "Description: \"\"?P[123]" | sed 's/^[[:space:]]*- /      canary caught: /' | cut -c1-200
+        for feat in estop-latch-store-canary estop-warrant-arming-canary; do
+            kcwd="$(mktemp -d)"
+            CARGO_TARGET_DIR="$AZOS_OUT/target/kani-latch-canary" \
+                host_cargo out "$kcwd" kani -Z stubbing --features "$feat" --manifest-path "$suite/Cargo.toml"
+            rmdir "$kcwd" 2>/dev/null
+            echo "$out" | qgrep -qE "^VERIFICATION:- FAILED" || bad_one="$bad_one $feat"
+        done
+        if [ -z "$bad_one" ]; then
+            ok
         else
-            bad; echo "      Kani did not fail a harness with estop-latch-store-canary"
+            bad; echo "      Kani did not fail a harness with:$bad_one"
         fi
     else
-        echo "SKIP (Kani not installed; the bounded canary row below covers it)"
+        echo "SKIP (Kani not installed; the bounded canary rows below cover it)"
     fi
 }
 host_job proof_latch_canary_row "proof: e-stop latch canary"
 host_job host_canary_row "proof: e-stop latch bounded canary" latch-proof estop-latch-store-canary the_latch_holds_under_every_bounded_interleaving
+host_job host_canary_row "proof: warrant arming bounded canary" latch-proof estop-warrant-arming-canary a_warrant_releases_only_the_arming_it_names_once
 
 # ── VA: user-page permission canaries, host side ──────────────────
 #

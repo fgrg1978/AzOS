@@ -1,7 +1,7 @@
 //! The same statements as `proofs.rs`, over an enumerated state space, so the
 //! host suite checks them where Kani is not installed. The bound: runs of
 //! `DEPTH` operations from `STARTS`, every `seen` drawn from the words the run
-//! has met plus `EDGE_SEEN`; every pair of warrants over `NONCES`.
+//! has met plus `EDGE_ARMINGS`; every pair of warrants over `NONCES`.
 
 use crate::estop::{self, ReleaseTarget, RELEASE_CONTEXT, RELEASE_MSG_LEN, RELEASE_PURPOSE_HOLD, RELEASE_PURPOSE_LATCH};
 use crate::model::{self, Op, Sig};
@@ -10,34 +10,36 @@ use std::sync::Mutex;
 
 const DEPTH: usize = 4;
 /// Words a run starts from: fresh, armed, either side of the counter's wrap.
-const STARTS: [u32; 12] = [
-    0, 1, 2, 3, 0x7FFF_FFFE, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, 0xFFFF_FFFC, 0xFFFF_FFFD, 0xFFFF_FFFE, 0xFFFF_FFFF,
+const STARTS: [u64; 12] = [
+    0, 1, 2, 3, 0x7FFF_FFFE, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, 0xFFFF_FFFF_FFFF_FFFC, 0xFFFF_FFFF_FFFF_FFFD,
+    0xFFFF_FFFF_FFFF_FFFE, 0xFFFF_FFFF_FFFF_FFFF,
 ];
-const EDGE_SEEN: [u32; 3] = [0, 1, u32::MAX];
+/// Arming numbers offered besides the ones a run has met, 2^63 and above among them.
+const EDGE_ARMINGS: [u64; 5] = [0, 1, (1 << 63) - 1, 1 << 63, u64::MAX];
 
 /// The latch word is one process-wide static, the operator key and nonce floor
 /// another: one test at a time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-fn run(start: u32, seq: &mut Vec<Op>, seen_pool: &mut Vec<u32>, visited: &mut u64) {
+fn run(start: u64, seq: &mut Vec<Op>, arming_pool: &mut Vec<u64>, visited: &mut u64) {
     // Replays the prefix from the start word: the shipped statics keep no history.
     if seq.len() == DEPTH {
         return;
     }
     let mut ops = vec![Op::Activate, Op::Release];
-    for &s in seen_pool.iter() {
-        ops.push(Op::ReleaseIf { seen: s, race: false });
-        ops.push(Op::ReleaseIf { seen: s, race: true });
+    for &a in arming_pool.iter() {
+        ops.push(Op::ReleaseIf { arming: a, race: false });
+        ops.push(Op::ReleaseIf { arming: a, race: true });
     }
     for op in ops {
         seq.push(op);
         model::start(start);
-        let mut pool = seen_pool.clone();
+        let mut pool = arming_pool.clone();
         for &o in seq.iter() {
             model::step(o);
-            let w = estop::estop_state();
-            if !pool.contains(&w) {
-                pool.push(w);
+            let a = model::counter(estop::estop_state());
+            if !pool.contains(&a) {
+                pool.push(a);
             }
         }
         *visited += 1;
@@ -51,9 +53,8 @@ fn the_latch_holds_under_every_bounded_interleaving() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut visited = 0;
     for &start in &STARTS {
-        let mut pool: Vec<u32> = EDGE_SEEN.to_vec();
-        pool.push(start);
-        pool.push(start ^ 1);
+        let mut pool: Vec<u64> = EDGE_ARMINGS.to_vec();
+        pool.push(model::counter(start));
         run(start, &mut Vec::new(), &mut pool, &mut visited);
     }
     assert!(visited > 10_000, "the enumeration visited only {visited} runs");
@@ -66,11 +67,11 @@ fn a_release_for_an_older_arming_never_clears_a_newer_latch() {
     for &start in &STARTS {
         for landed in 1..=3 {
             model::start(start);
-            let seen = estop::estop_state();
+            let arming = model::counter(estop::estop_state());
             for _ in 0..landed {
                 model::step(Op::Activate);
             }
-            model::step(Op::ReleaseIf { seen, race: false });
+            model::step(Op::ReleaseIf { arming, race: false });
             assert!(model::armed(estop::estop_state()), "start {start:#x}, {landed} latch events: the newer latch was cleared");
         }
     }
@@ -78,9 +79,9 @@ fn a_release_for_an_older_arming_never_clears_a_newer_latch() {
 }
 
 #[test]
-fn the_arming_counter_is_monotonic_modulo_2_31() {
+fn the_arming_counter_is_monotonic_modulo_2_63() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let wrap = (1u32 << model::COUNTER_BITS) - 1;
+    let wrap = (1u64 << model::COUNTER_BITS) - 1;
     for &start in &STARTS {
         model::start(start);
         estop::estop_activate();
@@ -100,9 +101,9 @@ fn key() -> SigningKey {
 /// The operator's warrant: the layout `estop::release_message` builds, over the
 /// all-zero device id of a development build.
 fn sign(target: ReleaseTarget, nonce: u64) -> Sig {
-    let (purpose, kind, subject) = match target {
-        ReleaseTarget::Latch => (RELEASE_PURPOSE_LATCH, 0, 0),
-        ReleaseTarget::Hold { kind, subject } => (RELEASE_PURPOSE_HOLD, kind, subject),
+    let (purpose, kind, subject, arming) = match target {
+        ReleaseTarget::Latch { arming } => (RELEASE_PURPOSE_LATCH, 0, 0, arming),
+        ReleaseTarget::Hold { kind, subject } => (RELEASE_PURPOSE_HOLD, kind, subject, 0),
     };
     let c = RELEASE_CONTEXT.len();
     let mut msg = [0u8; RELEASE_MSG_LEN];
@@ -110,7 +111,8 @@ fn sign(target: ReleaseTarget, nonce: u64) -> Sig {
     msg[c] = purpose;
     msg[c + 17] = kind;
     msg[c + 18..c + 20].copy_from_slice(&subject.to_be_bytes());
-    msg[c + 20..].copy_from_slice(&nonce.to_be_bytes());
+    msg[c + 20..c + 28].copy_from_slice(&arming.to_be_bytes());
+    msg[c + 28..].copy_from_slice(&nonce.to_be_bytes());
     key().sign(&msg).to_bytes()
 }
 
@@ -119,7 +121,11 @@ fn fresh() {
     model::provision_key(&key().verifying_key().to_bytes());
 }
 
-const TARGETS: [ReleaseTarget; 2] = [ReleaseTarget::Latch, ReleaseTarget::Hold { kind: 1, subject: 5 }];
+const TARGETS: [ReleaseTarget; 3] = [
+    ReleaseTarget::Latch { arming: 1 },
+    ReleaseTarget::Latch { arming: 2 },
+    ReleaseTarget::Hold { kind: 1, subject: 5 },
+];
 const NONCES: [u64; 6] = [0, 1, 2, 5, u64::MAX - 1, u64::MAX];
 
 #[test]
@@ -169,4 +175,28 @@ fn no_key_means_no_release() {
             model::no_key_refuses_everything(t, n, &[0u8; 64]);
         }
     }
+}
+
+#[test]
+fn a_warrant_releases_only_the_arming_it_names_once() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut released, mut refused) = (0, 0);
+    for start in STARTS.iter().copied().chain([5, 7, 6, 4]) {
+        for arming in [0u64, 1, 2, 3, 5, 6, (1 << 63) - 1, 1 << 63, u64::MAX] {
+            for nonce in [1u64, 9] {
+                fresh();
+                let sig = sign(ReleaseTarget::Latch { arming }, nonce);
+                model::warrant_releases_only_its_arming(start, arming, nonce, &sig);
+                let word = model::counter(start);
+                if model::armed(start) && word == arming {
+                    released += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert!(released > 0 && refused > 0, "the enumeration never reached both outcomes ({released}, {refused})");
+    estop::test_reset_operator_authority();
+    model::start(0);
 }

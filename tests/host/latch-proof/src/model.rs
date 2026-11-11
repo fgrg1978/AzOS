@@ -1,18 +1,19 @@
 //! The latch properties, stated once over the shipped functions.
 
 use crate::estop::{
-    estop_activate, estop_release, estop_release_if, estop_state, proof_set_state, ReleaseAuthority, RELEASE_PROBE,
+    arming_of, estop_activate, estop_release, estop_release_if, estop_state, proof_set_state, ReleaseAuthority,
+    ARMING_BITS, RELEASE_PROBE,
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Counter bits of the latch word: everything above the armed bit.
-pub const COUNTER_BITS: u32 = 31;
+pub const COUNTER_BITS: u32 = ARMING_BITS;
 
-pub fn counter(word: u32) -> u32 {
-    word >> 1
+pub fn counter(word: u64) -> u64 {
+    arming_of(word)
 }
 
-pub fn armed(word: u32) -> bool {
+pub fn armed(word: u64) -> bool {
     word & 1 != 0
 }
 
@@ -22,7 +23,7 @@ pub fn armed(word: u32) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Activate,
-    ReleaseIf { seen: u32, race: bool },
+    ReleaseIf { arming: u64, race: bool },
     Release,
 }
 
@@ -35,7 +36,7 @@ fn probe() {
 }
 
 /// Start a run from `word`, with the race hook installed.
-pub fn start(word: u32) {
+pub fn start(word: u64) {
     proof_set_state(word);
     RACE.store(false, Ordering::SeqCst);
     RELEASE_PROBE.clear_for_tests();
@@ -50,29 +51,33 @@ pub fn step(op: Op) {
             estop_activate();
             let after = estop_state();
             assert!(armed(after), "a latch event must leave the latch armed");
-            assert_eq!(counter(after), (counter(before) + 1) & ((1 << COUNTER_BITS) - 1), "P3: the arming counter advances by one, modulo 2^31");
+            assert_eq!(counter(after), (counter(before) + 1) & ((1 << COUNTER_BITS) - 1), "P3: the arming counter advances by one, modulo 2^63");
         }
-        Op::ReleaseIf { seen, race } => {
+        Op::ReleaseIf { arming, race } => {
             RACE.store(race, Ordering::SeqCst);
-            let cleared = estop_release_if(ReleaseAuthority::for_test(), seen);
+            let cleared = estop_release_if(ReleaseAuthority::for_test_arming(arming));
             let after = estop_state();
-            let at_cas = if race { (before & !1).wrapping_add(2) | 1 } else { before };
+            RACE.store(false, Ordering::SeqCst);
+            // A number no arming has is refused before the release reaches the write.
+            let landed = race && arming >> ARMING_BITS == 0;
+            let at_cas = if landed { (before & !1).wrapping_add(2) | 1 } else { before };
+            let names_it = armed(at_cas) && arming == counter(at_cas);
             assert_eq!(counter(after), counter(at_cas), "P3: a release never moves the counter");
-            if seen != at_cas {
+            if !names_it {
                 assert!(!cleared, "P2: a release for another arming reported success");
                 assert_eq!(after, at_cas, "P2: a release for another arming touched the latch word");
             }
             if armed(before) && !armed(after) {
-                assert!(cleared && seen == at_cas, "P1: the latch dropped without a release of the current arming");
+                assert!(cleared && names_it, "P1: the latch dropped without a release of the current arming");
             }
             #[cfg(kani)]
             {
                 kani::cover!(cleared && armed(before), "a release of the current arming drops a held latch");
-                kani::cover!(race && !cleared, "a latch landed inside a release and survived it");
-                kani::cover!(!race && !cleared && seen != at_cas, "a stale release was refused");
+                kani::cover!(landed && !cleared, "a latch landed inside a release and survived it");
+                kani::cover!(!race && !cleared && !names_it, "a stale release was refused");
             }
-            if race {
-                assert!(armed(after) || seen == at_cas, "P2: a latch landed inside the release was lost");
+            if landed {
+                assert!(armed(after) || names_it, "P2: a latch landed inside the release was lost");
             }
         }
         Op::Release => {
@@ -115,6 +120,33 @@ pub fn replay_is_refused(t1: ReleaseTarget, n1: u64, sig1: &Sig, t2: ReleaseTarg
         kani::cover!(first.is_ok() && second_ok, "two warrants were accepted in order");
     }
     first.is_ok()
+}
+
+/// A warrant releases at most the arming it names, and once: verify it, hand
+/// the authority to the release against ANY latch word, then offer the same
+/// warrant again. The latch drops only when it was armed at exactly that
+/// arming, and the second offer is refused.
+pub fn warrant_releases_only_its_arming(start_word: u64, arming: u64, nonce: u64, sig: &Sig) {
+    proof_set_state(start_word);
+    let first = verify_operator_release_for(true, ReleaseTarget::Latch { arming }, nonce, sig);
+    let accepted = first.is_ok();
+    if let Ok(authority) = first {
+        let word = estop_state();
+        let cleared = crate::estop::estop_release_if(authority);
+        let after = estop_state();
+        let names_it = armed(word) && arming == counter(word);
+        assert_eq!(cleared, names_it, "P4: a warrant released an arming it does not name");
+        assert_eq!(after, if cleared { word & !1 } else { word }, "P4: a warrant for another arming touched the latch");
+        #[cfg(kani)]
+        {
+            kani::cover!(cleared, "a warrant released the arming it names");
+            kani::cover!(!cleared, "a warrant for another arming released nothing");
+        }
+    }
+    let again = verify_operator_release_for(true, ReleaseTarget::Latch { arming }, nonce, sig);
+    if accepted {
+        assert_eq!(again.err(), Some(ReleaseDenial::BadOrReplayedProof), "P4: a warrant was good twice");
+    }
 }
 
 /// With no operator key provisioned every release is refused, whatever it
