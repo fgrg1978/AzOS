@@ -13727,6 +13727,10 @@ host_job host_canary_row "ota: loader slot canary" ota-tests update-canary-runni
 host_job host_canary_row "ota: boot floor canary" ota-tests update-canary-boot-floor an_older_signed_slot_put_back_is_refused_at_boot
 host_job host_canary_row "ota: hardware floor canary" ota-tests update-canary-boot-floor a_rolled_back_record_does_not_lower_the_floor_the_boot_asks --test=boot_floor_hardware
 host_job host_canary_row "ota: release key canary" ota-tests update-canary-release-key a_release_build_refuses_the_test_and_the_development_key
+# One update key signs kernel images, livepatches and microcode: each kind has its
+# own domain tag (crypto-tests sig_tests), so a signature made for one is no
+# signature for another. The canary checks every kind as a kernel image.
+host_job host_canary_row "crypto: rsig kind canary" crypto-tests rsig-canary-kind-ignored a_signature_is_good_for_its_own_payload_kind_only
 # The companion link's task is given the two statics it needs (the kernel derives
 # them), not the board key they and every identity derive from. The canary hands
 # the key out; the named test, alone, must go red.

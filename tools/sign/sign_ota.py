@@ -22,7 +22,7 @@ Total = 48 + signature length (112 bytes for Ed25519).
 
 The signature does NOT cover the raw image bytes. It covers a fixed manifest
 
-    "azos-rsig-v2" || alg(2, LE) || fw_version(4, LE) || payload_size(4, LE)
+    "azos-rsig-kern-1" || alg(2, LE) || fw_version(4, LE) || payload_size(4, LE)
         || sha256(image)(32)
 
 binding the algorithm and the firmware version into the signed material. The

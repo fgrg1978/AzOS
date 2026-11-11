@@ -30,7 +30,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_crypto::sha256::Sha256;
-use azos_crypto::sig::{key_array, Rsig, KEY_LEN, RSIG_FILE_MAX};
+use azos_crypto::sig::{key_array, Rsig, RsigKind, KEY_LEN, RSIG_FILE_MAX};
 
 // ───────────────────────────────────────────────────────────────────────────
 // Named constants — no magic numbers.
@@ -47,7 +47,7 @@ pub const SECURE_BOOT_PUBKEY_LEN: usize = KEY_LEN;
 /// receiver and then unverifiable — `BootTrustReason::ImageTooLargeToVerify`.
 ///
 /// The manifest scheme (see `crates/core/crypto/src/sig.rs`, `RSIG`)
-/// signs `{alg, fw_version, payload_size, sha256(image)}` — 54 fixed bytes —
+/// signs `{alg, fw_version, payload_size, sha256(image)}` — 58 fixed bytes —
 /// instead of the image itself, so verification now streams the image
 /// through [`Sha256`] in [`SECURE_BOOT_READ_CHUNK_SIZE`] chunks
 /// (`hash_image_file` below) and never needs it resident. There is exactly
@@ -540,7 +540,7 @@ fn secure_boot_verify_image_detailed_ex(
         return (BootTrust::Failed, BootTrustReason::PayloadSizeMismatch, 0);
     }
 
-    if sig.verify(&SECURE_BOOT_PUBKEY, &digest) {
+    if sig.verify(&SECURE_BOOT_PUBKEY, RsigKind::Kernel, &digest) {
         (BootTrust::Verified, BootTrustReason::Verified, sig.fw_version)
     } else {
         (BootTrust::Failed, BootTrustReason::SignatureInvalid, 0)

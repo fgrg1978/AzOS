@@ -550,7 +550,7 @@ keys:
 | Application package | `.azpkg` container `AZPK`, signed message with domain tag `azos-pkg-v1` | `azos_pkg` in `pkgd` and in the kernel's boot-time apply | The signer table of the signed topology |
 
 **Kernel image.** The signature does not cover the raw image. It covers a
-54-byte manifest, the domain tag `azos-rsig-v2`, the algorithm id, then
+58-byte manifest, the domain tag of the payload's kind (`azos-rsig-kern-1`; a livepatch is `azos-rsig-lpat-1`, an x86 microcode update `azos-rsig-ucod-1`), the algorithm id, then
 `fw_version || payload_size || sha256(image)`, so the version
 is inside the signature (the anti-rollback floor trusts it) and the image is
 hashed in a stream and never needs to be resident. The sidecar's signer id
@@ -655,7 +655,7 @@ the kernel's own CPU probes, fails it.
 | `hkdf` | HMAC-SHA256 with arbitrary key, HKDF-SHA256 (RFC 5869), from `hmac` and `hkdf` over the crate's SHA-256; the resident monitor's key derivation includes this same file |
 | `x25519` | X25519 (RFC 7748) via `curve25519-dalek`, with a checked variant that rejects low-order points |
 | `ed25519` | Ed25519 (RFC 8032) via `ed25519-dalek`: strict verification, and signing from a seed (the keystore's `SIGN` keys) |
-| `sig` | The signature algorithms by id and their key and signature sizes, the configured one (`SigAlg::CONFIGURED`), and the signed containers: `RSIG` (image signatures, with the 54-byte manifest message) and `DSIG` (detached signatures) |
+| `sig` | The signature algorithms by id and their key and signature sizes, the configured one (`SigAlg::CONFIGURED`), and the signed containers: `RSIG` (image signatures, with the 58-byte manifest message) and `DSIG` (detached signatures) |
 | `noise` | Noise Protocol Framework handshakes `Noise_IK_25519_ChaChaPoly_SHA256` and `Noise_XX_25519_ChaChaPoly_SHA256`; no RNG inside (the caller supplies the ephemeral key); every DH result goes through the checked X25519; an error poisons the handshake state |
 | `secure_channel` | The companion link: the Noise handshake driver (initiator role, `IK` or `XX`), static keys derived from the link key, and the framed Noise transport with rekey |
 | `entropy` | HMAC_DRBG over SHA-256 (NIST SP 800-90A), see "Entropy" |

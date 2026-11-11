@@ -31,7 +31,8 @@ ALGS = {"ed25519": (1, 32, 64)}
 
 RSIG_MAGIC = b"RSIG"
 RSIG_FIXED_LEN = 48
-RSIG_DOMAIN = b"azos-rsig-v2"
+# RsigKind::domain: one tag per payload kind, so a signature made for one is no signature for another.
+RSIG_DOMAINS = {"kernel": b"azos-rsig-kern-1", "livepatch": b"azos-rsig-lpat-1", "microcode": b"azos-rsig-ucod-1"}
 DSIG_MAGIC = b"DSIG"
 
 
@@ -77,18 +78,19 @@ def key_id(alg_id: int, key: bytes) -> bytes:
     return hashlib.sha256(struct.pack("<H", alg_id) + key).digest()
 
 
-def manifest_message(alg_id: int, fw_version: int, payload_size: int, digest: bytes) -> bytes:
+def manifest_message(kind: str, alg_id: int, fw_version: int, payload_size: int, digest: bytes) -> bytes:
     """`azos_crypto::sig::manifest_message`, byte for byte."""
     assert len(digest) == 32
-    return RSIG_DOMAIN + struct.pack("<HII", alg_id, fw_version, payload_size) + digest
+    return RSIG_DOMAINS[kind] + struct.pack("<HII", alg_id, fw_version, payload_size) + digest
 
 
-def rsig(s: Signer, payload: bytes, fw_version: int) -> bytes:
-    """The `RSIG` file of `payload`: what the device reads as KERN_x.SIG."""
+def rsig(s: Signer, payload: bytes, fw_version: int, kind: str = "kernel") -> bytes:
+    """The `RSIG` file of `payload` of `kind` ("kernel", "livepatch", "microcode"):
+    what the device reads as KERN_x.SIG."""
     alg_id, key_len, sig_len = info(s.alg)
     assert len(s.public) == key_len
     digest = hashlib.sha256(payload).digest()
-    signature = s.sign(manifest_message(alg_id, fw_version, len(payload), digest))
+    signature = s.sign(manifest_message(kind, alg_id, fw_version, len(payload), digest))
     assert len(signature) == sig_len
     out = (RSIG_MAGIC + struct.pack("<HH", alg_id, sig_len) + key_id(alg_id, s.public)
            + struct.pack("<II", len(payload), fw_version) + signature)

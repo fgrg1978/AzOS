@@ -31,7 +31,9 @@
 //!    8   32  key_id: sha256(alg_le16 || the signing key), see [`key_id`]
 //!   40    4  payload_size   of the image it covers, signed
 //!   44    4  fw_version     signed; a livepatch's sec_epoch
-//!   48  sig_len  signature over [`manifest_message`]
+//!   48  sig_len  signature over [`manifest_message`], whose domain tag is the
+//!               payload's kind ([`RsigKind`]): the signature of a kernel image
+//!               is never the signature of a livepatch or of a microcode update
 //!
 //! DSIG  the detached signature of a file (CAPS.SIG, POLICY.SIG)
 //!    0    4  magic "DSIG"
@@ -161,22 +163,52 @@ pub const RSIG_MAGIC: [u8; 4] = *b"RSIG";
 pub const RSIG_FIXED_LEN: usize = 48;
 /// The largest `RSIG` file of the configured algorithm.
 pub const RSIG_FILE_MAX: usize = RSIG_FIXED_LEN + SIG_LEN;
-/// Domain tag of the signed manifest: no other signature of the same key is
-/// also one over an image.
-const RSIG_DOMAIN: [u8; 12] = *b"azos-rsig-v2";
+/// Bytes of a domain tag ([`RsigKind::domain`]).
+pub const RSIG_DOMAIN_LEN: usize = 16;
 /// Bytes of the signed manifest ([`manifest_message`]).
-pub const MANIFEST_MESSAGE_LEN: usize = 12 + 2 + 4 + 4 + 32;
+pub const MANIFEST_MESSAGE_LEN: usize = RSIG_DOMAIN_LEN + 2 + 4 + 4 + 32;
 
-/// What an `RSIG` signs: the domain tag, the algorithm (so the signature
-/// cannot be replayed under another algorithm id), the version, the payload
-/// size and the payload's SHA-256.
-pub fn manifest_message(alg: SigAlg, fw_version: u32, payload_size: u32, digest: &Digest) -> [u8; MANIFEST_MESSAGE_LEN] {
+/// What an `RSIG` covers. Each kind has its own domain tag in the signed
+/// manifest, so a signature made for one is no signature for another even
+/// though one key signs all three, and `fw_version` means what the kind says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RsigKind {
+    /// A kernel image (`KERN_x.SIG`, `KERN.SIG` of an update); `fw_version` is
+    /// the firmware version.
+    Kernel,
+    /// A livepatch blob; `fw_version` is its `sec_epoch`.
+    Livepatch,
+    /// An x86 microcode update; `fw_version` is unused (zero).
+    Microcode,
+}
+
+impl RsigKind {
+    /// The domain tag the signed manifest starts with.
+    pub const fn domain(self) -> &'static [u8; RSIG_DOMAIN_LEN] {
+        match self {
+            RsigKind::Kernel => b"azos-rsig-kern-1",
+            RsigKind::Livepatch => b"azos-rsig-lpat-1",
+            RsigKind::Microcode => b"azos-rsig-ucod-1",
+        }
+    }
+}
+
+/// What an `RSIG` signs: the payload kind's domain tag, the algorithm (so the
+/// signature cannot be replayed under another algorithm id), the version, the
+/// payload size and the payload's SHA-256.
+pub fn manifest_message(
+    kind: RsigKind,
+    alg: SigAlg,
+    fw_version: u32,
+    payload_size: u32,
+    digest: &Digest,
+) -> [u8; MANIFEST_MESSAGE_LEN] {
     let mut m = [0u8; MANIFEST_MESSAGE_LEN];
-    m[..12].copy_from_slice(&RSIG_DOMAIN);
-    m[12..14].copy_from_slice(&alg.id().to_le_bytes());
-    m[14..18].copy_from_slice(&fw_version.to_le_bytes());
-    m[18..22].copy_from_slice(&payload_size.to_le_bytes());
-    m[22..].copy_from_slice(digest);
+    m[..RSIG_DOMAIN_LEN].copy_from_slice(kind.domain());
+    m[16..18].copy_from_slice(&alg.id().to_le_bytes());
+    m[18..22].copy_from_slice(&fw_version.to_le_bytes());
+    m[22..26].copy_from_slice(&payload_size.to_le_bytes());
+    m[26..].copy_from_slice(digest);
     m
 }
 
@@ -189,8 +221,8 @@ pub struct Rsig<'a> {
     pub key_id: &'a [u8; 32],
     /// Size of the payload the signature covers. Signed.
     pub payload_size: u32,
-    /// The version it covers: the firmware version, or a patch's `sec_epoch`.
-    /// Signed.
+    /// The version it covers: the firmware version, or a patch's `sec_epoch`
+    /// (see [`RsigKind`]). Signed.
     pub fw_version: u32,
     /// The signature.
     pub signature: &'a [u8],
@@ -229,12 +261,14 @@ impl<'a> Rsig<'a> {
         ct_eq(self.key_id, &key_id(self.alg.id(), key))
     }
 
-    /// Is this the signature by the trusted key `key` over a payload whose
-    /// SHA-256 is `digest`? The signer's id is compared before the signature
-    /// is looked at ([`Rsig::names_key`]).
-    pub fn verify(&self, key: &[u8; KEY_LEN], digest: &Digest) -> bool {
+    /// Is this the signature by the trusted key `key` over a payload of `kind`
+    /// whose SHA-256 is `digest`? The signer's id is compared before the
+    /// signature is looked at ([`Rsig::names_key`]).
+    pub fn verify(&self, key: &[u8; KEY_LEN], kind: RsigKind, digest: &Digest) -> bool {
+        // Canary (tests/host/crypto-tests): every kind is checked as a kernel image.
+        let kind = if cfg!(feature = "rsig-canary-kind-ignored") { RsigKind::Kernel } else { kind };
         self.names_key(key)
-            && self.alg.verify(key, &manifest_message(self.alg, self.fw_version, self.payload_size, digest), self.signature)
+            && self.alg.verify(key, &manifest_message(kind, self.alg, self.fw_version, self.payload_size, digest), self.signature)
     }
 }
 

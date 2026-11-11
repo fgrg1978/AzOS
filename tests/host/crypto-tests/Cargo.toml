@@ -18,6 +18,8 @@ azos_crypto = { path = "../../../crates/core/crypto" }
 canary-no-stack-scrub = ["azos_crypto/canary-no-stack-scrub"]
 # The ring-3 feed canary (`a_mix_only_feed_leaves_an_unseeded_pool_unseeded`).
 ring3-feed-credit-canary = ["azos_crypto/ring3-feed-credit-canary"]
+# The payload-kind canary (`sig_tests::a_signature_is_good_for_its_own_payload_kind_only`).
+rsig-canary-kind-ignored = ["azos_crypto/rsig-canary-kind-ignored"]
 
 [dev-dependencies]
 # Signing side of the manifest-scheme tests (`sign_manifest` helper in

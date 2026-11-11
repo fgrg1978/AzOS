@@ -100,7 +100,7 @@ def main() -> int:
         raise SystemExit("error: no --intel or --amd file: nothing to load")
     body = payload(sections)
     signer = sigalg.signer(a.priv)
-    a.out.write_bytes(sigalg.rsig(signer, body, a.fw_version) + body)
+    a.out.write_bytes(sigalg.rsig(signer, body, a.fw_version, "microcode") + body)
     print(f"[UCODE] {a.out}: {', '.join(counts)}, {len(body)} payload bytes, signed")
     return 0
 

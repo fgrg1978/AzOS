@@ -29,7 +29,7 @@ fn data(seed: u32, len: usize) -> Vec<u8> {
 }
 
 fn ksig(key: &SigningKey, fw: u32, kernel: &[u8]) -> Vec<u8> {
-    let mut msg = b"azos-rsig-v2".to_vec();
+    let mut msg = b"azos-rsig-kern-1".to_vec();
     msg.extend_from_slice(&1u16.to_le_bytes());
     msg.extend_from_slice(&fw.to_le_bytes());
     msg.extend_from_slice(&(kernel.len() as u32).to_le_bytes());

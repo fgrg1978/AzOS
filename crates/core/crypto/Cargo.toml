@@ -29,6 +29,9 @@ canary-no-stack-scrub = []
 # Canary of tests/host/crypto-tests' ring-3 feed test: `FeedCredit::credit`
 # counts every byte whatever the policy. No kernel or ring-3 build enables it.
 ring3-feed-credit-canary = []
+# Canary of tests/host/crypto-tests' signature-kind test: `Rsig::verify` checks
+# every payload kind as a kernel image. No kernel or ring-3 build enables it.
+rsig-canary-kind-ignored = []
 
 [dependencies]
 azos_common = { path = "../common" }

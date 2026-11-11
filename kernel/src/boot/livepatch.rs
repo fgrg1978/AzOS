@@ -180,7 +180,7 @@ fn apply_blob(blob: &mut [u8], floor: u32, seen: &mut Seen) -> Result<Reason, Re
         sha256: &|b| azos_crypto::sha256::sha256(b),
         // No update key installed: nothing verifies (as the OTA refuses).
         verify: &|s, digest| {
-            key.iter().any(|&b| b != 0) && s.verify(key, digest)
+            key.iter().any(|&b| b != 0) && s.verify(key, azos_crypto::sig::RsigKind::Livepatch, digest)
         },
         allowed: &is_patchable,
         has_site: &|va| sites.contains(&va),

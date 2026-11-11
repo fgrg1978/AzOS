@@ -9,7 +9,7 @@
 
 use azos_crypto::sha256::sha256;
 use azos_crypto::sig::{
-    dsig_signature, key_array, key_id, manifest_message, Rsig, SigAlg, DSIG_FILE_MAX, DSIG_FIXED_LEN, DSIG_MAGIC,
+    dsig_signature, key_array, key_id, manifest_message, Rsig, RsigKind, SigAlg, DSIG_FILE_MAX, DSIG_FIXED_LEN, DSIG_MAGIC,
     KEY_LEN, KEY_LEN_MAX, MANIFEST_MESSAGE_LEN, RSIG_FILE_MAX, RSIG_FIXED_LEN, RSIG_MAGIC, SIG_LEN, SIG_LEN_MAX,
 };
 use ed25519_dalek::{Signer, SigningKey};
@@ -24,8 +24,12 @@ fn public() -> [u8; KEY_LEN] {
 
 /// An `RSIG` over `payload`, built the way `tools/sign/sigalg.py` builds it.
 fn rsig_file(alg_id: u16, sig_len_field: u16, fw_version: u32, payload: &[u8]) -> Vec<u8> {
+    rsig_file_of(RsigKind::Kernel, alg_id, sig_len_field, fw_version, payload)
+}
+
+fn rsig_file_of(kind: RsigKind, alg_id: u16, sig_len_field: u16, fw_version: u32, payload: &[u8]) -> Vec<u8> {
     let digest = sha256(payload);
-    let msg = manifest_message(SigAlg::Ed25519, fw_version, payload.len() as u32, &digest);
+    let msg = manifest_message(kind, SigAlg::Ed25519, fw_version, payload.len() as u32, &digest);
     let mut v = RSIG_MAGIC.to_vec();
     v.extend_from_slice(&alg_id.to_le_bytes());
     v.extend_from_slice(&sig_len_field.to_le_bytes());
@@ -123,7 +127,7 @@ fn an_rsig_parses_and_verifies_against_its_payload() {
     assert_eq!(r.wire_len(), RSIG_FILE_MAX);
     assert_eq!(r.signature.len(), 64);
     assert!(r.names_key(&public()));
-    assert!(r.verify(&public(), &sha256(payload)));
+    assert!(r.verify(&public(), RsigKind::Kernel, &sha256(payload)));
 }
 
 #[test]
@@ -138,18 +142,18 @@ fn an_rsig_is_bound_to_its_version_size_payload_and_signer() {
         let mut f = file.clone();
         f[at] ^= 1;
         let r = Rsig::parse(&f).expect("still well formed");
-        assert!(!r.verify(&key, &digest), "{what} is signed");
+        assert!(!r.verify(&key, RsigKind::Kernel, &digest), "{what} is signed");
     }
     let r = Rsig::parse(&file).unwrap();
     let mut other = digest;
     other[0] ^= 1;
-    assert!(!r.verify(&key, &other), "the payload hash is signed");
+    assert!(!r.verify(&key, RsigKind::Kernel, &other), "the payload hash is signed");
 
     // The signer id is checked before the signature, in its own right.
     let mut f = file.clone();
     f[8] ^= 1;
     let r = Rsig::parse(&f).unwrap();
-    assert!(!r.names_key(&key) && !r.verify(&key, &digest));
+    assert!(!r.names_key(&key) && !r.verify(&key, RsigKind::Kernel, &digest));
     let mut wrong_key = key;
     wrong_key[0] ^= 1;
     assert!(!Rsig::parse(&file).unwrap().names_key(&wrong_key));
@@ -159,21 +163,42 @@ fn an_rsig_is_bound_to_its_version_size_payload_and_signer() {
     f[RSIG_FIXED_LEN] ^= 1;
     let r = Rsig::parse(&f).unwrap();
     assert!(r.names_key(&key), "the signer is the trusted one");
-    assert!(!r.verify(&key, &digest), "but the signature is not");
+    assert!(!r.verify(&key, RsigKind::Kernel, &digest), "but the signature is not");
 }
 
 #[test]
 fn the_manifest_message_lays_out_domain_algorithm_version_size_hash() {
     let digest = [0xAAu8; 32];
-    let m = manifest_message(SigAlg::Ed25519, 0x0102_0304, 0x0506_0708, &digest);
+    let m = manifest_message(RsigKind::Kernel, SigAlg::Ed25519, 0x0102_0304, 0x0506_0708, &digest);
     assert_eq!(m.len(), MANIFEST_MESSAGE_LEN);
-    assert_eq!(&m[..12], b"azos-rsig-v2");
-    assert_eq!(&m[12..14], &1u16.to_le_bytes());
-    assert_eq!(&m[14..18], &0x0102_0304u32.to_le_bytes());
-    assert_eq!(&m[18..22], &0x0506_0708u32.to_le_bytes());
-    assert_eq!(&m[22..], &digest[..]);
-    // The algorithm id is in the message (bytes 12..14, checked above), so a
+    assert_eq!(&m[..16], b"azos-rsig-kern-1");
+    assert_eq!(&m[16..18], &1u16.to_le_bytes());
+    assert_eq!(&m[18..22], &0x0102_0304u32.to_le_bytes());
+    assert_eq!(&m[22..26], &0x0506_0708u32.to_le_bytes());
+    assert_eq!(&m[26..], &digest[..]);
+    // The algorithm id is in the message (bytes 16..18, checked above), so a
     // signature cannot be replayed under another id.
+}
+
+/// One key signs three kinds of payload; each kind has its own domain tag, so
+/// a signature made for one is refused as the other two. **Canary:**
+/// `rsig-canary-kind-ignored` checks every kind as a kernel image, and the
+/// cross-kind rows go red.
+#[test]
+fn a_signature_is_good_for_its_own_payload_kind_only() {
+    let payload = b"one payload, three kinds of signature";
+    let digest = sha256(payload);
+    let key = public();
+    let kinds = [RsigKind::Kernel, RsigKind::Livepatch, RsigKind::Microcode];
+    for signed_as in kinds {
+        let file = rsig_file_of(signed_as, 1, 64, 7, payload);
+        let r = Rsig::parse(&file).unwrap();
+        for checked_as in kinds {
+            assert_eq!(r.verify(&key, checked_as, &digest), signed_as == checked_as, "signed as {signed_as:?}, checked as {checked_as:?}");
+        }
+    }
+    let tags: Vec<_> = kinds.iter().map(|k| k.domain()).collect();
+    assert!(tags[0] != tags[1] && tags[1] != tags[2] && tags[0] != tags[2], "one tag per kind");
 }
 
 #[test]

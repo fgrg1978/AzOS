@@ -21,7 +21,7 @@
 use crate::pure::*;
 use crate::update::*;
 use azos_crypto::sha256::sha256;
-use azos_crypto::sig::{key_id, manifest_message, SigAlg, SIG_LEN};
+use azos_crypto::sig::{key_id, manifest_message, RsigKind, SigAlg, SIG_LEN};
 use ed25519_dalek::{Signer, SigningKey};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -62,7 +62,7 @@ fn part(kind: u8, name: &str, bytes: Vec<u8>) -> PartSpec {
 }
 
 fn kernel_sig(fw: u32, kernel: &[u8]) -> Vec<u8> {
-    let msg = manifest_message(SigAlg::Ed25519, fw, kernel.len() as u32, &sha256(kernel));
+    let msg = manifest_message(RsigKind::Kernel, SigAlg::Ed25519, fw, kernel.len() as u32, &sha256(kernel));
     let sig = signer().sign(&msg);
     let mut v = b"RSIG".to_vec();
     v.extend_from_slice(&1u16.to_le_bytes());

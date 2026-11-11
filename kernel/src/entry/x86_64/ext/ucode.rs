@@ -121,7 +121,7 @@ fn verified(image: &[u8]) -> Option<&[u8]> {
     let key = &azos_ota::SECURE_BOOT_PUBKEY;
     let ok = key.iter().any(|&b| b != 0)
         && sig.payload_size as usize == payload.len()
-        && sig.verify(key, &azos_crypto::sha256::sha256(payload));
+        && sig.verify(key, azos_crypto::sig::RsigKind::Microcode, &azos_crypto::sha256::sha256(payload));
     ok.then_some(payload)
 }
 
