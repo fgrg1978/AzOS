@@ -22,6 +22,7 @@ azos_hwbus = { path = "../../../crates/drivers/hwbus" }
 azos_drv_api = { path = "../../../crates/drivers/api" }
 
 [dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
 # `tests/chaos.rs` arms the xHCI injection point (the registry built in, as a
 # Kconfig CHAOS kernel has it; nothing else arms a point here).
 azos_chaos = { path = "../../../crates/core/chaos", features = ["on"] }
@@ -63,3 +64,6 @@ canary-dead-hc-frees = ["azos_usb/canary-dead-hc-frees"]
 overflow-checks = true
 
 [workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

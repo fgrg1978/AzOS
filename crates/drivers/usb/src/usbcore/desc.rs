@@ -163,13 +163,22 @@ pub struct DeviceDesc {
 
 impl DeviceDesc {
     /// Endpoint 0's max packet size in bytes (the SuperSpeed exponent form
-    /// decoded).
+    /// decoded); 0 for a value the specification does not allow.
     pub fn ep0_mps(&self) -> u16 {
-        if self.bcd_usb >= 0x0300 {
-            if self.max_packet0 > 15 { 512 } else { 1 << self.max_packet0 }
-        } else {
-            self.max_packet0 as u16
-        }
+        ep0_mps_of(self.bcd_usb, self.max_packet0)
+    }
+}
+
+/// Endpoint 0's max packet size from bcdUSB and bMaxPacketSize0. A SuperSpeed
+/// device (bcdUSB 3.0 and up) names 2^9 = 512 only; any other exponent, like a
+/// USB 2 size no device has (bytes over 64), is 0, which a caller does not apply.
+pub fn ep0_mps_of(bcd_usb: u16, max_packet0: u8) -> u16 {
+    if bcd_usb >= 0x0300 {
+        if max_packet0 == 9 { 512 } else { 0 }
+    } else if matches!(max_packet0, 8 | 16 | 32 | 64) {
+        u16::from(max_packet0)
+    } else {
+        0
     }
 }
 

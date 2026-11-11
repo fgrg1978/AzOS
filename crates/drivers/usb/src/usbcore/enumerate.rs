@@ -225,11 +225,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         if n < 8 || buf[1] != DT_DEVICE {
             return Err(desc::DescError::Truncated.into());
         }
-        let mps0 = if u16::from_le_bytes([buf[2], buf[3]]) >= 0x0300 {
-            if buf[7] > 15 { 512 } else { 1u16 << buf[7] }
-        } else {
-            buf[7] as u16
-        };
+        let mps0 = desc::ep0_mps_of(u16::from_le_bytes([buf[2], buf[3]]), buf[7]);
         if mps0 != 0 && mps0 != d.speed.default_ep0_mps() && d.speed <= Speed::Full {
             self.hc.set_ep0_mps(slot, mps0)?;
         }

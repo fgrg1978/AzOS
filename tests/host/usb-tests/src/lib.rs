@@ -49,6 +49,8 @@
 //! `xhci-command-drop`) instead of the mock, in a process of its own.
 
 pub mod devices;
+#[cfg(any(test, fuzzing))]
+pub mod fuzz_entry;
 pub mod dwc2_mock;
 pub mod harness;
 pub mod mock;
