@@ -62,6 +62,8 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `TRACECTL.ELF` | `userspace/services/tracectl` | by the shell | nothing | `trace` | RW `trace` log, RW `/fat`, `ROOT_RO` |
 | `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF` | `userspace/services/famtools` | by the shell | nothing | `flight`, `behavior`, `config`, `ota` | see [famtools](#famtools) |
 | `DECISD.ELF` | `userspace/services/decisd` | with Kconfig `DECISION_REFUSALS_DURABLE` or `DECISION_RECORDS_DEV` | `endpoint.decisions` (`Decisions`) | | R `endpoint.decisions`; with Kconfig `INSPECT` and an admin region: `tasks` view, R+M `MemObj inspect.public`, R+M `MemObj inspect.admin`; with `DECISD_SEAL_MARK`: R+M `MemObj klog.sec` |
+| `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF` | `userspace/services/famtools` | by the shell | nothing | `flight`, `behavior`, `config`, `ota` | see [famtools](#famtools); `FLIGHT.ELF` and `BEHAVIOR.ELF` exist only in the robot domain (Kconfig `USE_ROBOT`) |
+| `DECISD.ELF` | `userspace/services/decisd` | with Kconfig `DECISION_REFUSALS_DURABLE` or `DECISION_RECORDS_DEV` | `endpoint.decisions` (`Decisions`) | | R `endpoint.decisions`; with Kconfig `INSPECT` and an admin region: `tasks` view, R+M `MemObj inspect.public`, R+M `MemObj inspect.admin` |
 | `LOGD.ELF` | `userspace/services/logd` | with Kconfig `KLOG` | nothing | | R+M `MemObj klog.ring`, RW+M `MemObj klog.ack` (with `SEC_LOG`), RW `/fat`, `ROOT_RO` |
 | `INPUTD.ELF` | `userspace/services/inputd` | with Kconfig `INPUTD` | `endpoint.input` (`Input`) | | RW+transfer `endpoint.input` (R serves it; W+transfer is the source of its warrants), RWM `MemObj input.events` |
 | `COMPSRV.ELF` | `userspace/services/compositor` | with Kconfig `COMPOSITOR` | `endpoint.compositor` (`Compositor`) | `display.0`, `endpoint.input` (trusted), `endpoint.decisions` | R+W+transfer `endpoint.compositor` (R serves it; W+transfer is the source of its windows' rights), RWX `display.0`, WX `endpoint.input` (the kernel badges it as the trusted surface's), W `endpoint.decisions` (where `DECISD.ELF` runs) |
@@ -80,7 +82,7 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `LXSRV.ELF` | `userspace/services/lxsrv` | `lx-server` builds | nothing | | R `entropy`, `ROOT_RO` |
 | `MLSRV.ELF` | `userspace/services/infsrv` | by its row (`start`), where Kconfig `USERSPACE_MLSRV` is on; its client is `COMPCLI.ELF` | `Infer`, `Decisions` (its receipts) and the verdict-log lease on `endpoint.infer` | | READ `endpoint.infer`, `WRITE` `memctl`, `ROOT_RO` |
 | lxrt | `userspace/services/lxrt` | mapped into each Linux process | the Linux system-call surface | | no row |
-| `COMPCLI.ELF`, `REFLEX.ELF` | `userspace/services/companion_client`, `userspace/services/reflex` | the `autorun` choice | | | `COMPCLI.ELF` `ROOT_RO` only; `REFLEX.ELF` none; the grant a running one gets is the `autorun` row's |
+| `COMPCLI.ELF`, `REFLEX.ELF` (robot domain only) | `userspace/services/companion_client`, `userspace/services/reflex` | the `autorun` choice | | | `COMPCLI.ELF` `ROOT_RO` only; `REFLEX.ELF` none; the grant a running one gets is the `autorun` row's |
 
 The interfaces the services share, from `userspace/lib/`:
 

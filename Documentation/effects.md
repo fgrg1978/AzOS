@@ -137,9 +137,9 @@ shared by every domain with an actuator.
   `TASK_CONTROL_PLACE`), exempt from the real-time band's budget and
   registered as a safety task, so a fault in it is never contained. The
   kernel names no loop.
-  The GPIO kill switch is a base provider of the board's I/O
-  (`crates/drivers/kill-switch`, Kconfig `BOARD_IO`, which the robot's kernel
-  feature turns on): its manifest has no effect of its own, a hook that
+  The GPIO kill switch is a base provider
+  (`crates/drivers/kill-switch`, Kconfig `KILL_SWITCH`, which the robot's kernel
+  feature turns on; the industrial domain may enable it, no other domain has it): its manifest has no effect of its own, a hook that
   reports the configured pin and a hook that creates its task, whose press
   ends in `gate::latch_and_stop`.
 - Periodic enforcement is an extension's `ext_api::Enforcer` (a name, a
