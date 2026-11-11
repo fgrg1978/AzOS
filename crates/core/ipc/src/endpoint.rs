@@ -1323,6 +1323,29 @@ pub struct Dest {
     pub r: u32,
     /// The serving task.
     pub owner: u32,
+    /// The raw handle whose `QUOTA` this call still owes (0: none): set when
+    /// the capability carries a quota and a task serves the endpoint. The
+    /// caller charges it ([`charge_dest`]) once nothing it can still refuse
+    /// the call for is left, and gives it back ([`refund_dest`]) when the call
+    /// then finds no slot. Never set by the resolve cache.
+    pub charge: u32,
+}
+
+/// Take the `QUOTA` use a call to `d` owes, if it owes one.
+#[inline]
+pub fn charge_dest(caller_tid: u32, d: &Dest) -> Result<(), crate::cap::CapError> {
+    if d.charge == 0 {
+        return Ok(());
+    }
+    crate::cap_store::charge_call(caller_tid, azos_abi::cap::CapHandle::from_raw(d.charge))
+}
+
+/// Give back the use [`charge_dest`] took for a call that was not made.
+#[inline]
+pub fn refund_dest(caller_tid: u32, d: &Dest) {
+    if d.charge != 0 {
+        crate::cap_store::refund_call(caller_tid, azos_abi::cap::CapHandle::from_raw(d.charge));
+    }
 }
 
 impl Dest {
@@ -1362,12 +1385,19 @@ pub fn endpoint_resolve(caller_tid: u32, cap_raw: u32) -> Result<Dest, EndpointC
     if owner == UNCLAIMED {
         return Err(EndpointCapError::Unserved);
     }
-    // A task serves it: the quota is spent on the call. An interface the
-    // kernel hosts spends it in `khost::admit`, once the op is known.
-    if pending && host_key(owner).is_none() {
-        crate::cap_store::charge_call(caller_tid, cap.raw()).map_err(EndpointCapError::Cap)?;
+    // A task serves it: the call owes the quota, which its caller takes once
+    // the call can no longer be refused for another reason ([`charge_dest`]).
+    // An interface the kernel hosts spends it in `khost::admit`, once the op
+    // is known.
+    let charge = if pending && host_key(owner).is_none() { cap.raw().as_raw() } else { 0 };
+    let d = Dest { r, owner, charge };
+    // Canary `quota-charge-at-resolve-canary`: the use is taken here, as it was
+    // before, so a call refused afterwards (a proxy, an admission, no slot)
+    // has already paid.
+    if cfg!(feature = "quota-charge-at-resolve-canary") {
+        charge_dest(caller_tid, &d).map_err(EndpointCapError::Cap)?;
     }
-    Ok(Dest { r, owner })
+    Ok(d)
 }
 
 /// `cap` of `caller_tid` names an endpoint the kernel hosts and holds some
@@ -1384,7 +1414,7 @@ fn kernel_hosted(caller_tid: u32, cap: crate::cap::Cap<crate::cap::targets::Endp
     }
     let owner = lookup_ref(r).ok()?;
     host_key(owner)?;
-    Some(Dest { r, owner })
+    Some(Dest { r, owner, charge: 0 })
 }
 
 /// The task serving the endpoint `r` names, without `ENDPOINTS`: one load of
@@ -1525,7 +1555,7 @@ pub mod resolve_cache {
         if lw != e.lookup.load(Relaxed) || crate::cap::degraded_active() {
             return None;
         }
-        Some((Dest { r, owner: lw as u32 }, e.server.load(Relaxed)))
+        Some((Dest { r, owner: lw as u32, charge: 0 }, e.server.load(Relaxed)))
     }
 
     /// After a full resolution of `cap_raw` to `d` by task `tid` in slot
@@ -3124,6 +3154,42 @@ mod tests {
             LAYOUT.gen(before) + 1,
             "eight refused creates moved the generation by more than the one grant between them",
         );
+    }
+
+    /// **A call's quota is not taken by the resolve.** A capability that carries
+    /// a `QUOTA`, to an endpoint a task serves: any number of resolves leave it
+    /// whole (a call refused after the resolve, by a proxy rule or an admission,
+    /// costs nothing); the caller takes the use with `charge_dest` and gives it
+    /// back with `refund_dest` when no slot is free; a spent quota refuses.
+    ///
+    /// **Canary** (`quota-charge-at-resolve-canary`): the resolve takes the use,
+    /// and the refund assertion goes red.
+    #[test]
+    fn a_calls_quota_is_taken_by_the_caller_after_the_resolve() {
+        use crate::cap::{caveat, Caveat, Caveats, CapExt, Warrant};
+        let _g = setup();
+        assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
+        let plain = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw();
+        let res = crate::cap_store::with_table(CLIENT, |t| t.peek_raw(plain).unwrap().2).unwrap();
+        let caveats = Caveats::NONE.with(Caveat::new(caveat::QUOTA, 2)).unwrap();
+        let raw = crate::cap_store::with_table(CLIENT, |t| {
+            t.grant_warranted(crate::cap::ty::ENDPOINT, CapPerms::WRITE, res, CapExt::NONE, Warrant { caveats, ..Warrant::ROOT })
+        })
+        .unwrap()
+        .unwrap()
+        .as_raw();
+        for _ in 0..5 {
+            assert_eq!(endpoint_resolve(CLIENT, raw).map(|d| d.charge), Ok(raw), "the call owes its use");
+        }
+        let d = endpoint_resolve(CLIENT, raw).unwrap();
+        for _ in 0..4 {
+            assert_eq!(charge_dest(CLIENT, &d), Ok(()));
+            refund_dest(CLIENT, &d);
+        }
+        assert_eq!(charge_dest(CLIENT, &d), Ok(()));
+        assert_eq!(charge_dest(CLIENT, &d), Ok(()));
+        assert_eq!(charge_dest(CLIENT, &d), Err(crate::cap::CapError::Revoked), "two uses were all there was");
+        assert_eq!(endpoint_resolve(CLIENT, plain.as_raw()).map(|d| d.charge), Ok(0), "no quota, nothing owed");
     }
 
     // ── The resolve cache (Kconfig IPC_RESOLVE_CACHE) ───────────────────────

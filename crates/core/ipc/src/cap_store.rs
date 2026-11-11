@@ -990,6 +990,11 @@ pub fn get_call<T: CapTarget>(tid: u32, cap: Cap<T>, need: CapPerms) -> Result<(
     }
 }
 
+/// Give back the use [`charge_call`] took ([`CapTable::refund_use`]).
+pub fn refund_call(tid: u32, handle: CapHandle) {
+    let _ = read_table(tid, |t| t.refund_use(handle));
+}
+
 /// Take the pending `QUOTA` use of a call to a task-hosted endpoint
 /// ([`CapTable::charge_call`]).
 pub fn charge_call(tid: u32, handle: CapHandle) -> Result<(), CapError> {

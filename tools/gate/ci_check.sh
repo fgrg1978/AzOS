@@ -14360,6 +14360,8 @@ host_job host_canary_row "cap: quota refuses a stop canary" cap-tests quota-stop
     a_safe_effect_is_never_refused_by_a_spent_quota
 host_job host_canary_row "cap: quota copy keeps the count canary" cap-tests quota-copy-no-debit-canary \
     a_copy_takes_the_sources_quota_and_n_copies_do_not_multiply_it
+host_job host_canary_row "ipc: quota charged at the resolve canary" ipc-tests quota-charge-at-resolve-canary \
+    a_calls_quota_is_taken_by_the_caller_after_the_resolve
 host_job host_canary_row "cap: quota charges a query canary" cap-tests quota-idempotent-charged-canary \
     an_idempotent_op_is_not_charged
 host_job host_canary_row "cap: quota hosted query charged canary" syscall-tests quota-idempotent-charged-canary \

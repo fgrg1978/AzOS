@@ -297,7 +297,7 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
         Ok(o) if o != azos_ipc::endpoint::UNCLAIMED && azos_ipc::endpoint::host_key(o).is_none() => o,
         _ => return E_PERM,
     };
-    let dest = azos_ipc::endpoint::Dest { r, owner };
+    let dest = azos_ipc::endpoint::Dest { r, owner, charge: 0 };
     if azos_ipc::endpoint::is_proxy(&dest) {
         return E_PERM;
     }
@@ -350,6 +350,12 @@ fn call_task_served(
         crate::ipc_handlers::reap_stale_mappings();
     }
     let got = &got[..nx];
+    // The call's `QUOTA` use: the checks that can refuse it are behind us, and
+    // the call is given back below when it finds no slot.
+    if let Err(e) = azos_ipc::endpoint::charge_dest(caller_tid, &dest) {
+        give_back(server, caller_tid, &xs[..nx], got);
+        return crate::invoke::errno_cap(e);
+    }
     let mut p = payload_of(d, got, label);
     // The deadline travels with the message: the server reads it in the
     // descriptor it receives (inheritance).
@@ -371,6 +377,7 @@ fn call_task_served(
     let Some(handle) =
         fastcall::call_v2_msg(caller_idx, caller_tid, dest, first_words(&p), moved_cap, lend, badge, &p, fits_regs)
     else {
+        azos_ipc::endpoint::refund_dest(caller_tid, &dest);
         give_back(server, caller_tid, &xs[..nx], got);
         return E_PERM;
     };

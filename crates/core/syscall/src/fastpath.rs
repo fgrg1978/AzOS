@@ -479,6 +479,11 @@ fn call_parked<R: IpcRegs>(
     {
         return None;
     }
+    // The call's `QUOTA` use, now that its preconditions held; given back if
+    // the claim fails (the ordinary arm takes it again).
+    if let Err(e) = azos_ipc::endpoint::charge_dest(caller_tid, &dest) {
+        return Some(crate::invoke::errno_cap(e));
+    }
     // Interrupts off from the claim to the switch, as `ipc_wake_then_block`:
     // a tick in between would run the scheduler with the claimed server in
     // no queue.
@@ -498,6 +503,7 @@ fn call_parked<R: IpcRegs>(
     };
     let Some(handle) = claimed else {
         azos_arch::ARCH.restore(irq);
+        azos_ipc::endpoint::refund_dest(caller_tid, &dest);
         return None;
     };
     #[cfg(feature = "ktest")]

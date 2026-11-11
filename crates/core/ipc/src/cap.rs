@@ -1226,6 +1226,19 @@ pub mod quota {
         if is_window(a) { a & 0xffff } else { a }
     }
 
+    /// `arg` with one use given back: a count goes up by one (`None` at its
+    /// largest), a window's budget by one up to its limit (`None` when full).
+    #[inline(always)]
+    pub const fn give_back(arg: u64) -> Option<u64> {
+        if is_window(arg) {
+            if (arg & 0xffff) < ((arg >> 16) & 0xffff) { Some(arg + 1) } else { None }
+        } else if arg < !WINDOWED {
+            Some(arg + 1)
+        } else {
+            None
+        }
+    }
+
     /// `arg` after one take as of `now_ms`, or `None` when nothing is left.
     #[inline(always)]
     pub const fn take(arg: u64, now_ms: u64) -> Option<u64> {
@@ -2869,6 +2882,28 @@ impl CapTable {
             }
         }
         Ok(())
+    }
+
+    /// Give back one use to every `QUOTA` caveat of the live slot `handle`
+    /// names: a count goes up by one, a window's budget by one up to its limit
+    /// (a compare-and-swap, so it never carries into the other fields). For a
+    /// call [`charge_call`](Self::charge_call) was taken for and that was then
+    /// not made.
+    pub fn refund_use(&self, handle: CapHandle) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let i = handle.slot() as usize;
+        let Some(cell) = azos_limits::nospec::get(&self.slots, i) else { return };
+        let w = cell.word();
+        if !CapSlotCell::w_occupied(w) || CapSlotCell::w_generation(w) != handle.generation() || !CapSlotCell::w_expires(w) {
+            return;
+        }
+        let Some(blk) = self.caveat_block(i, w) else { return };
+        let m = blk.meta.load(Relaxed);
+        for j in 0..CaveatBlock::count(m) {
+            if CaveatBlock::kind(m, j) == caveat::QUOTA {
+                let _ = blk.arg[j].fetch_update(Relaxed, Relaxed, quota::give_back);
+            }
+        }
     }
 
     /// Can the `QUOTA` caveats of the live slot `handle` be handed to a copy

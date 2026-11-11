@@ -221,6 +221,11 @@ pub(crate) fn fast_ipc_call_to(
     caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, words: [u64; 4], out: &mut SyscallOut,
 ) -> i64 {
             let server_tid = dest.owner;
+            // The call's `QUOTA` use, taken now that nothing else can refuse
+            // it; given back when no slot is free (the caller retries).
+            if let Err(e) = azos_ipc::endpoint::charge_dest(caller_tid, &dest) {
+                return crate::invoke::errno_cap(e);
+            }
 
             ipc_trace!("[IPC] CALL  tid={} -> srv={} w0={:#x}", caller_tid, server_tid, words[0]);
             // The caller lends the server its
@@ -246,6 +251,7 @@ pub(crate) fn fast_ipc_call_to(
                     fast_ipc_call_wait(handle, caller_tid, server_tid, out, false)
                 }
                 None => {
+                    azos_ipc::endpoint::refund_dest(caller_tid, &dest);
                     ipc_trace!("[IPC] CALL  tid={} -> srv={} NO SLOT (or bad tid)",
                         caller_tid, server_tid);
                     fc_stat!(NO_SLOT);
