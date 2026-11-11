@@ -1410,7 +1410,7 @@ fn a_dry_drive_answers_with_the_receipt_and_touches_no_wheel() {
     let _g = serial();
     let s = scene();
     let _spec = Spec::on(&s);
-    let mut w = who(&s, 0, CapPerms::RW);
+    let w = who(&s, 0, CapPerms::RW);
     // One reply: [rule << 56 | verdict << 48 | why << 40 | n2, n1].
     assert_eq!(w.dry_drive(DIR_FORWARD, 30), Out::ok([34u64 << 56 | 0 << 48 | 0 << 40 | 0, 2]));
     GATE_REFUSES.store(true, SeqCst);
