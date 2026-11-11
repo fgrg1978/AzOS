@@ -247,6 +247,7 @@ pub(super) fn on_slot_reset(idx: usize, prio: u32) {
 pub(super) fn on_slot_graph_reset(idx: usize) {
     if idx < MAX_TASKS {
         PI_PRIO[idx].store(u32::MAX, Ordering::Relaxed);
+        DONATED[idx].store(u32::MAX, Ordering::Relaxed);
         DL_BOOST[idx].store(u64::MAX, Ordering::Relaxed);
         // Detach only: the new task is not running, and an owner-died hook
         // (client lock, wake) is the exit path's (N7c).
@@ -567,6 +568,58 @@ pub fn quiet_key(idx: usize) -> u32 {
     QUIET_KEY.get(idx).map_or(waitgraph::QUIET_DL, |k| k.load(Ordering::Relaxed))
 }
 
+/// Per slot: the most urgent priority a lender donated to the task and that is
+/// still lent (`u32::MAX`: none), kept by the donation cell under its lock
+/// ([`crate::donation::DonationCell::set_donated`]). It is a part of the task's
+/// own attribute for the wait graph: a task that waits on a call runs, and
+/// lends, at the priority lent to it, not only at its base. Apart from
+/// `priority`, which the graph's own boost also writes: a graph boost read as
+/// base would never be taken back.
+static DONATED: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(u32::MAX) }; MAX_TASKS];
+
+static CANARY_PI_DONATION_BASE: AtomicBool = AtomicBool::new(false);
+
+/// Runtime canary `pi-donation-base-key`: the graph reads a lent priority as
+/// no part of its waiter's attribute, as before (ktest
+/// `a_power_read_of_a_hung_host_is_bounded`).
+pub fn canary_pi_donation_base_key() {
+    CANARY_PI_DONATION_BASE.store(true, Ordering::Relaxed);
+}
+
+/// `idx`'s base priority as the wait graph reads it: its own, or the lent one
+/// when that is more urgent.
+#[inline(always)]
+fn graph_base(idx: usize) -> u32 {
+    let base = unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed);
+    if CANARY_PI_DONATION_BASE.load(Ordering::Relaxed) {
+        return base;
+    }
+    base.min(DONATED.get(idx).map_or(u32::MAX, |d| d.load(Ordering::Relaxed)))
+}
+
+/// Written by the donation cell, under the target's donation lock.
+pub(super) fn donated_store(idx: usize, p: Option<u32>) {
+    if let Some(d) = DONATED.get(idx) {
+        d.store(p.unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+}
+
+pub(super) fn donated_load(idx: usize) -> Option<u32> {
+    DONATED.get(idx).map(|d| d.load(Ordering::Relaxed)).filter(|&d| d != u32::MAX)
+}
+
+/// The lent priority of `idx` changed: its quiet key follows and the graph
+/// re-sorts it. After the cell's lock is released.
+pub(super) fn donated_changed(idx: usize) {
+    if idx >= MAX_TASKS {
+        return;
+    }
+    if let (Some(k), Some(cls)) = (QUIET_KEY.get(idx), class_of(idx)) {
+        k.store(quiet_key_of(cls, graph_base(idx)), Ordering::Relaxed);
+    }
+    pi_attr_changed(idx);
+}
+
 /// Put `idx`'s SC in `class` (`prio`: its level/weight,
 /// `SchedContext::set_class`; `None`: the class alone) and store its quiet
 /// key for base priority `base`. Every class write goes through here.
@@ -675,7 +728,7 @@ impl SchedPi for ClassPi {
         if idx >= MAX_TASKS {
             return PiAttr::Idle;
         }
-        let base = unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed);
+        let base = graph_base(idx);
         let rt = PiAttr::Rt { prio: base.min(u8::MAX as u32) as u8 };
         match class_of(idx) {
             Some(Class::Stop) => PiAttr::Stop,
@@ -738,11 +791,11 @@ impl SchedPi for ClassPiInline {
         let idx = t as usize;
         match class_of(idx) {
             Some(Class::Fair) => {
-                let base = unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed);
+                let base = graph_base(idx);
                 PiAttr::Fair { prio: base.min(u8::MAX as u32) as u8 }
             }
             Some(Class::Rt) => {
-                let base = unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed);
+                let base = graph_base(idx);
                 PiAttr::Rt { prio: base.min(u8::MAX as u32) as u8 }
             }
             Some(Class::Idle) => PiAttr::Idle,

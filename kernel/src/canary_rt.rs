@@ -567,6 +567,10 @@ pub(crate) const NAMES: &[&str] = &[
     // lifts a ring-3 owner past RT_PRIORITY_THRESHOLD (ktest
     // `waitgraph_ring3_owner_floored`).
     "pi-ring3-unclamped",
+    // classes.rs `graph_base`: a priority lent to a task is no part of its
+    // attribute for the wait graph, as before (ktest
+    // `a_power_read_of_a_hung_host_is_bounded`).
+    "pi-donation-base-key",
     // crates/core/sched/src/classes.rs `dl_boost_for`: a DL waiter's boost is
     // the band's top level only, so a later-deadline reservation out-ranks
     // the owner (ktest `waitgraph_dl_boost_competes_by_deadline`).

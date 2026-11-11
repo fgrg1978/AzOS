@@ -18344,6 +18344,10 @@ CPU 5 lacks hwcap bits"
     # call-no-lend: a waiting reader lends the call task no priority.
     par "ktest powermon no lend canary (rv)" ktest_row "ktest powermon no lend canary (rv)" rv "" "a_power_read_of_a_hung_host_is_bounded" "canary=call-no-lend"
     par "ktest powermon no lend canary (arm)" ktest_row "ktest powermon no lend canary (arm)" arm "" "a_power_read_of_a_hung_host_is_bounded" "canary=call-no-lend"
+    # pi-donation-base-key: the wait graph reads a lent priority as no part of the
+    # call task's attribute, so the call lends the server nothing.
+    par "ktest call task lend reaches the server canary (rv)" ktest_row "ktest call task lend reaches the server canary (rv)" rv "" "a_power_read_of_a_hung_host_is_bounded" "canary=pi-donation-base-key"
+    par "ktest call task lend reaches the server canary (arm)" ktest_row "ktest call task lend reaches the server canary (arm)" arm "" "a_power_read_of_a_hung_host_is_bounded" "canary=pi-donation-base-key"
     # arm-tpidr-all-tasks: only a Linux task's TPIDR_EL0 is kept, not a
     # native task's, the old rule (aarch64 only; riscv64's `tp` is in the trap
     # frame, x86_64's FS base is not EL0-writable).

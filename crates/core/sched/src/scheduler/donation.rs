@@ -58,6 +58,12 @@ impl crate::donation::DonationCell for TaskDonation {
         let b = unsafe { task_mut(self.idx).base_priority.load(Ordering::Relaxed) };
         b.min(classes::pi_floor(self.idx))
     }
+    fn set_donated(&self, p: Option<u32>) {
+        classes::donated_store(self.idx, p);
+    }
+    fn donated(&self) -> Option<u32> {
+        classes::donated_load(self.idx)
+    }
     fn apply_prio(&self, p: u32) {
         unsafe {
             let idx = self.idx;
@@ -172,6 +178,7 @@ pub fn boost_ready_task(tid: u32, new_prio: u32) {
     // the target's donation lock (`donation::boost_locked`).
     if let Some(idx) = idx_for_tid(tid) {
         crate::donation::boost_locked(&TaskDonation::new(idx, tid), new_prio);
+        classes::donated_changed(idx);
     }
 }
 
@@ -240,5 +247,6 @@ pub fn restore_ready_task(tid: u32) {
     // land between the count reaching 0 and the base being written.
     if let Some(idx) = idx_for_tid(tid) {
         crate::donation::restore_locked(&TaskDonation::new(idx, tid), || {});
+        classes::donated_changed(idx);
     }
 }
