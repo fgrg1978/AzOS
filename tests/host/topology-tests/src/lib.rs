@@ -6319,8 +6319,8 @@ mod device_rows_tests {
 
     /// The row of a Linux driver server holds no effect: an actuator endpoint,
     /// a launch grant or a device register or line refuses the whole topology,
-    /// wherever the row sits; files and read-only sensor endpoints are
-    /// admitted, and the same grants on a row without `lx_class` are too.
+    /// wherever the row sits and whatever order its keys are in; directory trees
+    /// and read-only entropy, sensor and clock endpoints are admitted, and the same grants on a row without `lx_class` are too.
     ///
     /// **Canary** (`lx-row-caps-canary`): the walk of the row's capabilities
     /// is skipped and every refusal below parses.
@@ -6331,6 +6331,11 @@ mod device_rows_tests {
             "{ kind = \"endpoint\", target = \"gpio.3\", perm = \"r\" }",
             "{ kind = \"endpoint\", target = \"pwm.5\", perm = \"w\" }",
             "{ kind = \"endpoint\", target = \"estop\", perm = \"w\" }",
+            "{ kind = \"endpoint\", target = \"payload.0\", perm = \"w\" }",
+            "{ kind = \"endpoint\", target = \"buzzer\", perm = \"w\" }",
+            "{ kind = \"endpoint\", target = \"endpoint.demo\", perm = \"r\" }",
+            "{ kind = \"endpoint\", target = \"sensor.0\", perm = \"rw\" }",
+            "{ kind = \"endpoint\", target = \"clock\", perm = \"w\" }",
             "{ kind = \"node\", target = \"L.ELF\", perm = \"x\" }",
             "{ kind = \"device\", target = \"irq.11\", perm = \"r\" }",
             "{ kind = \"device\", target = \"mmio.virtio:4\", perm = \"rw\" }",
@@ -6353,6 +6358,15 @@ mod device_rows_tests {
             assert_ne!(parse_caps(plain.as_bytes(), &mut topo),
                        Err(ParseError::Admission(AdmissionError::LinuxServerRowHoldsEffect)), "plain {cap}");
         }
+        // The key order does not matter: `lx_class` first, caps after.
+        let first = "format = 6\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"r\" } ]\n";
+        let mut topo = Topology::empty();
+        assert_eq!(parse_caps(first.as_bytes(), &mut topo),
+                   Err(ParseError::Admission(AdmissionError::LinuxServerRowHoldsEffect)));
+        let after = "format = 6\n[task.LXFS.ELF]\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"r\" } ]\nlx_class = \"fs\"\n";
+        let mut topo = Topology::empty();
+        assert_eq!(parse_caps(after.as_bytes(), &mut topo),
+                   Err(ParseError::Admission(AdmissionError::LinuxServerRowHoldsEffect)));
         // A motor endpoint parses only in an actuation build, so the check is
         // also driven through the builder.
         use azos_topology::types::MaybeStr;
@@ -6370,7 +6384,8 @@ mod device_rows_tests {
         let ok = [
             "{ kind = \"node\", target = \"/fat\", perm = \"r\" }",
             "{ kind = \"endpoint\", target = \"entropy\", perm = \"r\" }",
-            "{ kind = \"endpoint\", target = \"imu.0\", perm = \"r\" }",
+            "{ kind = \"endpoint\", target = \"sensor.0\", perm = \"r\" }",
+            "{ kind = \"endpoint\", target = \"clock\", perm = \"r\" }",
         ];
         for cap in ok {
             let src: &str = Box::leak(row(cap).into_boxed_str());

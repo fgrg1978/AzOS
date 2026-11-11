@@ -149,8 +149,8 @@ pub enum AdmissionError {
     /// A row with `abi = "linux"` declares a capability other
     /// than a file, socket, pipe or launch grant.
     LinuxRowHoldsHardware,
-    /// A row with `lx_class` (a Linux driver server) holds an actuator
-    /// endpoint, a launch grant or a device register or line.
+    /// A row with `lx_class` (a Linux driver server) holds anything but
+    /// directory trees and read-only entropy, sensor or clock endpoints.
     LinuxServerRowHoldsEffect,
     /// An `imports` name is empty, too long, outside `[A-Za-z0-9_-]`, or listed
     /// twice in one row.

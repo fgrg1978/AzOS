@@ -585,18 +585,24 @@ impl TaskAbi {
     }
 }
 
-/// A grant a Linux driver server's row never holds: an actuator endpoint
-/// (`motor.*`, `pwm.*`, `gpio.*`, `estop*`), a launch grant (a node that is not
-/// a directory tree) or a device register or line (`CapKind::Device`).
-fn lx_server_may_not_hold(c: &CapSpec<'_>) -> bool {
+/// The interfaces of the registry (`azos_devif::IFACES`) an `lx_class` row may
+/// be granted, without `WRITE`: they read the world and move nothing
+/// (entropy, a sensor, the clocks).
+const LX_SERVER_READ_IFACES: [&str; 4] = ["entropy", "sensor", "clock", "time"];
+
+/// May a Linux driver server's row hold `c`? An allowlist: a directory tree
+/// (a node whose target starts with `/`, which is how the parser tells a file
+/// grant from a launch grant), and a read-only grant of one of
+/// [`LX_SERVER_READ_IFACES`]. Everything else is an effect or an authority the
+/// server, which hosts third-party module code, must not hold: any other
+/// interface or task endpoint, a launch grant, a device register or line, a
+/// queue, port or memory object.
+fn lx_server_may_hold(c: &CapSpec<'_>) -> bool {
     match c.kind {
-        CapKind::Device => true,
-        CapKind::Node => !c.target.as_bytes().starts_with(b"/"),
+        CapKind::Node => c.target.as_bytes().starts_with(b"/"),
         CapKind::Endpoint => {
-            let t = c.target.as_str();
-            ["motor", "pwm", "gpio", "estop"]
-                .iter()
-                .any(|p| t.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with('.')))
+            !c.perms.contains(CapPerms::WRITE)
+                && azos_devif::parse_target(c.target.as_str()).is_some_and(|(i, _)| LX_SERVER_READ_IFACES.contains(&i.name))
         }
         _ => false,
     }
@@ -4350,10 +4356,12 @@ impl<'a> Topology<'a> {
     /// Mark the most recently pushed task as the server of Linux driver class
     /// `class` ([`TaskSpec::lx_class`]). `Err(BadDevice)` for an empty or
     /// over-long class name, or one outside `[a-z0-9-]`;
-    /// `Err(LinuxServerRowHoldsEffect)` when the row holds an actuator endpoint
-    /// (`motor`, `pwm`, `gpio`, `estop`), a launch grant or a device register
-    /// or line: the server hosts third-party module code and holds no
-    /// effect. `Ok(false)` when no task has been pushed.
+    /// `Err(LinuxServerRowHoldsEffect)` when the row holds anything but
+    /// directory trees and read-only entropy, sensor and clock endpoints
+    /// ([`lx_server_may_hold`]): the server hosts third-party module code and
+    /// holds no effect. The row is complete when this runs (the parser calls it
+    /// at the row's close, the builder after `push_task`), whatever order the
+    /// row's keys were written in. `Ok(false)` when no task has been pushed.
     pub fn set_last_task_lx_class(&mut self, class: MaybeStr<'a>) -> Result<bool, AdmissionError> {
         let ok = !class.is_empty()
             && class.len() <= DEVICE_DRIVER_MAX
@@ -4368,7 +4376,7 @@ impl<'a> Topology<'a> {
         {
             let t = self.tasks[self.tasks_len as usize - 1];
             let caps = &self.caps_pool[t.caps_start as usize..(t.caps_start + t.caps_count) as usize];
-            if caps.iter().any(lx_server_may_not_hold) {
+            if caps.iter().any(|c| !lx_server_may_hold(c)) {
                 return Err(AdmissionError::LinuxServerRowHoldsEffect);
             }
         }
