@@ -55,6 +55,8 @@ estop-unrecorded-canary = []
 estop-line-dead-ready-canary = []
 # effect_gate.rs: no barrier between the record's publish and the op's device store.
 effect-wmb-canary = []
+# estop.rs: a stack-canary pass latches again while the latch holds.
+stack-latch-once-canary = []
 # providers.rs: the fatal tail's stop runs before the panicked flag is set.
 fatal-stop-order-canary = []
 # estop.rs: a release clears whichever arming is current.

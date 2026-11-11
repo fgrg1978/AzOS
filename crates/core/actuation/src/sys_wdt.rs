@@ -265,7 +265,7 @@ pub fn system_wdt_task(_: usize) {
 
         // ── 1. Stack canary check ─────────────────────────────────────────
         let (ok, total) = azos_sched::stack_canary_check();
-        if ok < total {
+        if crate::estop::stack_overflow_needs_latch(ok, total, crate::estop::estop_is_active()) {
             // LATCH, not just stop. This
             // used to call `motor_stop(0)`/`motor_stop(1)` directly and
             // nothing else — no `estop_activate()`, so the stop lasted

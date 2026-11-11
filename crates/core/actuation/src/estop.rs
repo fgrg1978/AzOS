@@ -918,6 +918,26 @@ pub const ESTOP_ACTION_HANG: u8 = 15;
 /// the operator's signed release lifts it.
 pub const ESTOP_ACTION_LINE_DEAD: u8 = 16;
 
+/// `SAFETY_ESTOP` action code of the stop the flight controller latches when its
+/// failsafe disarms the ESCs (`FailsafeAction::Disarm`). `detail` is 0. It
+/// latches like the other stops; the operator's signed release lifts it.
+pub const ESTOP_ACTION_FLIGHT_FAILSAFE: u8 = 17;
+
+/// Does a stack-canary pass that found `ok` of `total` canaries intact latch
+/// the e-stop? Not when the latch already holds: a corrupt stack stays corrupt
+/// and would otherwise repeat the stop and its durable record every pass.
+pub const fn stack_overflow_needs_latch(ok: usize, total: usize, latched: bool) -> bool {
+    #[cfg(not(feature = "stack-latch-once-canary"))]
+    {
+        ok < total && !latched
+    }
+    #[cfg(feature = "stack-latch-once-canary")]
+    {
+        let _ = latched;
+        ok < total
+    }
+}
+
 /// `detail` of an [`ESTOP_ACTION_COMMANDER_LOST`] record: the dead task's
 /// TID in the low 24 bits, the wheels it commanded (bit `i` = wheel `i`) in
 /// the top 8.

@@ -872,3 +872,14 @@ fn a_relaxation_needs_a_warrant_for_exactly_it() {
                Err(ReleaseDenial::BadOrReplayedProof), "a latch release warrant relaxed");
     assert_eq!(verify_operator_relax_for(true, LEVEL, &[2], 6, &sig(&signing, LEVEL, &[2], 6)), Ok(()));
 }
+
+/// **A corrupt stack latches once**, not on every watchdog pass while the latch
+/// holds; and a failsafe disarm's record is a latching one, so it carries
+/// across a reboot. Canary `stack-latch-once-canary`.
+#[test]
+fn an_overwritten_stack_canary_latches_once_and_a_failsafe_record_latches() {
+    assert!(stack_overflow_needs_latch(3, 4, false), "the first pass latches");
+    assert!(!stack_overflow_needs_latch(3, 4, true), "the repeat does not");
+    assert!(!stack_overflow_needs_latch(4, 4, false), "intact canaries never latch");
+    assert_eq!(super::logger::estop_action_latches(ESTOP_ACTION_FLIGHT_FAILSAFE), Some(true));
+}

@@ -32,6 +32,9 @@ geofence-latch-only-canary = []
 esc-wheel-channel-canary = []
 # esc_rule.rs: the ESC clamp ignores the halt rule.
 esc-halt-canary = []
+fatal-stop-order-canary = []
+# estop.rs: a stack-canary pass latches again while the latch holds.
+stack-latch-once-canary = []
 cleared-at-canary = []
 # estop.rs: a release clears whichever arming is current.
 estop-release-race-canary = []

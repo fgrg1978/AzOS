@@ -199,6 +199,14 @@ pub fn flight_control_task(_: usize) {
                 azos_drv_sys::kerr!("[FLIGHT] FAILSAFE: Disarm (critical failure)");
                 flight_disarm();
                 azos_robot_drivers::esc::esc_disarm();
+                // A disarm nobody can see is not a stop: latch it so the next
+                // arm needs the operator, and say why (ring record, not a
+                // durable one: this loop is hard real-time).
+                if !azos_behavior::safety::estop_is_active() {
+                    azos_actuation::gate::latch_and_stop();
+                    azos_behavior::logger::log_safety_violation(
+                        azos_behavior::logger::SAFETY_ESTOP, azos_behavior::safety::ESTOP_ACTION_FLIGHT_FAILSAFE, 0);
+                }
                 flight_tick_sleep();
                 continue;
             }
