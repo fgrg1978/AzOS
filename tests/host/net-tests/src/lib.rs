@@ -824,6 +824,7 @@ mod tcp_rx {
     /// [`begin`]'s reset, for a test that holds the serial lock across several
     /// of them.
     pub(crate) fn clean() {
+        tcp::reset_cookie_budget();
         wire::reset();
         for idx in 0..TCP_MAX_CONNS {
             tcp::close(idx);
