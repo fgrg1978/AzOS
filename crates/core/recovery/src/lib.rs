@@ -358,7 +358,7 @@ fn cmd_crash(args: &[&[u8]; MAX_ARGS], argc: usize) {
         azos_drv_sys::uart::write_locked(&buf[..n as usize]);
         azos_drv_sys::kconsoleln!("[CRASH] === end ===");
     } else if sub == b"clear" {
-        let _ = azos_fs::fat32_unlink_path(b"/fat/CRASH.LOG");
+        let _ = azos_fs::vfs_unlink(b"/fat/CRASH.LOG");
         azos_drv_sys::kconsoleln!("[CRASH] Crash log cleared");
     } else {
         azos_drv_sys::kconsoleln!("Usage: crash [log|clear]");

@@ -246,6 +246,56 @@ mod endpoint_fs;
 #[cfg(test)]
 mod bench_small;
 
+// The boot volume's root by 8.3 name, through the backend the VFS mounts
+// (`Fat32Fs`): what the tests of the whole-file journal protocol write and
+// remove with. `write_file` ends durable (`write_all` is queued under
+// write-back, so it syncs there); `write_file_queued` is `write_all` as the
+// VFS calls it.
+#[cfg(test)]
+mod root_io {
+    use crate::fat32::FAT32_FS;
+    use crate::vfs::{FileSystem as _, FsErr, InodeKey};
+
+    fn text(name83: &[u8; 11]) -> Vec<u8> {
+        let trim = |s: &[u8]| s.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+        let (base, ext) = (&name83[..8], &name83[8..]);
+        let mut t = base[..trim(base)].to_vec();
+        if trim(ext) != 0 {
+            t.push(b'.');
+            t.extend_from_slice(&ext[..trim(ext)]);
+        }
+        t
+    }
+
+    fn key(name83: &[u8; 11]) -> Option<InodeKey> {
+        FAT32_FS.key_for(&text(name83))
+    }
+
+    pub(crate) fn write_file_queued(name83: &[u8; 11], data: &[u8]) -> Result<(), ()> {
+        FAT32_FS.write_all(&key(name83).ok_or(())?, data)
+    }
+
+    pub(crate) fn write_file(name83: &[u8; 11], data: &[u8]) -> Result<(), ()> {
+        write_file_queued(name83, data)?;
+        if crate::fat32::fat32_writeback_dirty().0 != 0 {
+            crate::fat32::fat32_sync()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unlink_root(name83: &[u8; 11]) -> Result<(), ()> {
+        FAT32_FS.unlink(&key(name83).ok_or(())?)
+    }
+
+    pub(crate) fn unlink_path(name: &[u8]) -> Result<(), ()> {
+        FAT32_FS.unlink(&FAT32_FS.key_for(name).ok_or(())?)
+    }
+
+    pub(crate) fn rename(from: &[u8; 11], to: &[u8; 11]) -> Result<(), FsErr> {
+        FAT32_FS.rename(&text(from), &text(to))
+    }
+}
+
 #[cfg(test)]
 mod image {
     pub const SECTOR: usize = 512;
@@ -1182,7 +1232,7 @@ mod write_path {
     }
 
     /// **Finding B, the worse sibling.** `fat32_creat_root_dirent` — behind
-    /// `fat32_write_file` — propagated nothing at all, not even within the
+    /// `write_file_at_in` — propagated nothing at all, not even within the
     /// same sector: a single free (END) slot anywhere before the logical
     /// end of the directory left every later slot's leftover bytes exposed,
     /// no cluster boundary required.
@@ -1204,7 +1254,7 @@ mod write_path {
         let mut name83 = [b' '; 11];
         name83[0..3].copy_from_slice(b"NEW");
         name83[8..11].copy_from_slice(b"TXT");
-        assert_eq!(fat32::fat32_write_file(&name83, b"hi"), Ok(()));
+        assert_eq!(crate::root_io::write_file(&name83, b"hi"), Ok(()));
 
         let mut names: Vec<Vec<u8>> = Vec::new();
         fat32::fat32_ls_root(|name, _size, _is_dir| names.push(name.to_vec()));
@@ -1253,7 +1303,7 @@ mod write_path {
         let pattern = [0x5A_u8; 1024];
         assert_eq!(fat32::fat32_write(fa, &pattern), Ok(1024));
         fat32::fat32_close(fa).unwrap();
-        fat32::fat32_unlink_path(b"A.BIN").unwrap(); // frees both clusters
+        crate::root_io::unlink_path(b"A.BIN").unwrap(); // frees both clusters
 
         // File B: a single whole-sector write claims A's first cluster (and
         // is zeroed as a side effect of the existing fast path — not the
@@ -1284,7 +1334,7 @@ mod write_path {
 
     /// **The write-path audit's open finding, closed.**
     ///
-    /// `fat32_write_file`'s overwrite path used to free the old chain and
+    /// `write_file_at_in`'s overwrite path used to free the old chain and
     /// unlink the old dirent BEFORE writing any journal record of the
     /// overwrite. A crash in that window left NOTHING on disk to say an
     /// overwrite had even been attempted — not a corrupted file, an
@@ -1292,7 +1342,7 @@ mod write_path {
     /// (the old unlink's own PENDING/COMMITTED cycle had already cleared
     /// it) and do nothing, so the file was simply gone.
     ///
-    /// This drives the real, public `fat32_write_file` end to end and
+    /// This drives the real, public `write_file_at_in` end to end and
     /// injects a device-write failure at an exact, counted point: right
     /// after the new chain is fully allocated and written and the
     /// compound-overwrite journal entry becomes durable (4 writes: 2 FAT
@@ -1318,7 +1368,7 @@ mod write_path {
         name83[8..11].copy_from_slice(b"TXT");
 
         // Original file.
-        assert_eq!(fat32::fat32_write_file(&name83, b"OLD-DATA"), Ok(()));
+        assert_eq!(crate::root_io::write_file(&name83, b"OLD-DATA"), Ok(()));
         let (old_cluster, old_size) = fat32::fat32_lookup_root(&name83)
             .expect("the original file must exist before the overwrite");
         assert_eq!(old_size, 8);
@@ -1331,7 +1381,7 @@ mod write_path {
         let (_, writes_before_overwrite) = fs_test_drivers::disk_stats();
         fs_test_drivers::disk_write_fail_after(writes_before_overwrite + 4);
         let new_data = b"NEW-CONTENT-LONGER";
-        let result = fat32::fat32_write_file(&name83, new_data);
+        let result = crate::root_io::write_file(&name83, new_data);
         assert!(result.is_err(), "the injected write failure must surface, not be swallowed");
         fs_test_drivers::disk_write_fail_clear();
 
@@ -1392,7 +1442,7 @@ mod write_path {
     /// truncated dirent must not leak (or cross-link) that chain.**
     /// `fat32_open(O_TRUNC)` used to free the chain first and update the
     /// dirent second, with no journal spanning the gap. Fixed to journal it
-    /// the same way `fat32_write_file`'s overwrite path already does: PENDING
+    /// the same way `write_file_at_in`'s overwrite path already does: PENDING
     /// -> dirent update -> free -> COMMITTED -> clear. This crashes AFTER
     /// the dirent update lands (durable: the file already reads as empty)
     /// but BEFORE the old chain's FAT entry is cleared, then proves recovery
@@ -1409,7 +1459,7 @@ mod write_path {
         let mut name83 = [b' '; 11];
         name83[0..3].copy_from_slice(b"TRN");
         name83[8..11].copy_from_slice(b"TXT");
-        assert_eq!(fat32::fat32_write_file(&name83, b"OLD-DATA"), Ok(()));
+        assert_eq!(crate::root_io::write_file(&name83, b"OLD-DATA"), Ok(()));
         let (old_cluster, old_size) = fat32::fat32_lookup_root(&name83)
             .expect("the file must exist before truncation");
         assert_eq!(old_size, 8);
@@ -1455,7 +1505,7 @@ mod write_path {
                     left it marked used forever (a leak) with no journal record to reclaim it");
     }
 
-    /// **`fat32_rename` — the OTA front's copy-verify-rename ask.** Renaming
+    /// **`rename_at` — the OTA front's copy-verify-rename ask.** Renaming
     /// a staged file onto an EXISTING destination (the promotion shape:
     /// `STAGED.BIN` -> `KERNEL.BIN`, replacing the live image) must install
     /// the staged content at the destination's dirent, free the
@@ -1476,12 +1526,12 @@ mod write_path {
         kernel[0..6].copy_from_slice(b"KERNEL");
         kernel[8..11].copy_from_slice(b"BIN");
 
-        assert_eq!(fat32::fat32_write_file(&kernel, b"OLD-KERNEL-IMAGE"), Ok(()));
+        assert_eq!(crate::root_io::write_file(&kernel, b"OLD-KERNEL-IMAGE"), Ok(()));
         let (old_kernel_cluster, _) = fat32::fat32_lookup_root(&kernel).unwrap();
-        assert_eq!(fat32::fat32_write_file(&staged, b"NEW-KERNEL"), Ok(()));
+        assert_eq!(crate::root_io::write_file(&staged, b"NEW-KERNEL"), Ok(()));
         let (staged_cluster, _) = fat32::fat32_lookup_root(&staged).unwrap();
 
-        assert_eq!(fat32::fat32_rename(&staged, &kernel), Ok(()));
+        assert_eq!(crate::root_io::rename(&staged, &kernel), Ok(()));
 
         let (final_cluster, final_size) = fat32::fat32_lookup_root(&kernel)
             .expect("the destination name must exist after rename");
@@ -2266,7 +2316,7 @@ mod vfs_open_close {
         for i in 0..15u8 {
             let name83 = junk_name83(i);
             assert_eq!(
-                fat32::fat32_write_file(&name83, b""), Ok(()),
+                crate::root_io::write_file(&name83, b""), Ok(()),
                 "fixture setup: junk file {} must be creatable", i,
             );
         }
@@ -2890,7 +2940,7 @@ mod durability {
         assert_eq!(disk_events().last(), Some(&DiskEvent::Flush));
     }
 
-    /// `fat32_write_file` is what `vfs_close` (CRASH.LOG, BOOTMETA) reports.
+    /// `write_file_at_in` is what `vfs_close` (CRASH.LOG, BOOTMETA) reports.
     #[test]
     fn a_whole_file_write_is_durable_when_it_returns() {
         let _g = serial();
@@ -2899,7 +2949,7 @@ mod durability {
         let mut name83 = [b' '; 11];
         name83[0..3].copy_from_slice(b"REC");
         name83[8..11].copy_from_slice(b"LOG");
-        assert_eq!(fat32::fat32_write_file(&name83, RECORD), Ok(()));
+        assert_eq!(crate::root_io::write_file(&name83, RECORD), Ok(()));
         assert_eq!(after_power_cut(PATH).as_deref(), Some(RECORD));
     }
 }
@@ -3125,7 +3175,7 @@ mod power_cut {
 
     fn with_file(n83: &[u8; 11], data: &[u8]) -> Vec<u8> {
         remount(fresh_image());
-        assert_eq!(fat32::fat32_write_file(n83, data), Ok(()));
+        assert_eq!(crate::root_io::write_file(n83, data), Ok(()));
         disk_durable_image()
     }
 
@@ -3194,7 +3244,7 @@ mod power_cut {
         let n = name(b"BOOTMETA", b"B");
         let data = pattern(300, 0x21);
         let f = cut_everywhere(img,
-            || assert_eq!(fat32::fat32_write_file(&n, &data), Ok(())),
+            || assert_eq!(crate::root_io::write_file(&n, &data), Ok(())),
             |img| {
                 let names = root_names(img)?;
                 if names[..] == old_names[..] { return Ok(()); }
@@ -3216,7 +3266,7 @@ mod power_cut {
         let n = name(b"REC", b"DAT");
         let old = pattern(OLD, 0x11);
         let f = cut_everywhere(fresh_image(),
-            || assert_eq!(fat32::fat32_write_file(&n, &old), Ok(())),
+            || assert_eq!(crate::root_io::write_file(&n, &old), Ok(())),
             |img| one_of(&n, b"/REC.DAT", img, &[None, Some(&old[..])]));
         assert_eq!(f, 3, "create: journal barrier, data barrier, final flush");
     }
@@ -3228,7 +3278,7 @@ mod power_cut {
         let old = pattern(OLD, 0x11);
         let new = pattern(NEW, 0x77);
         let f = cut_everywhere(with_file(&n, &old),
-            || assert_eq!(fat32::fat32_write_file(&n, &new), Ok(())),
+            || assert_eq!(crate::root_io::write_file(&n, &new), Ok(())),
             |img| one_of(&n, b"/REC.DAT", img, &[Some(&old[..]), Some(&new[..])]));
         // + the write-back of the old chain's free, held until the final
         // flush made the cleared record durable (`defer_free`).
@@ -3241,7 +3291,7 @@ mod power_cut {
         let n = name(b"REC", b"DAT");
         let old = pattern(OLD, 0x11);
         let f = cut_everywhere(with_file(&n, &old),
-            || assert_eq!(fat32::fat32_unlink_path(b"REC.DAT"), Ok(())),
+            || assert_eq!(crate::root_io::unlink_path(b"REC.DAT"), Ok(())),
             |img| one_of(&n, b"/REC.DAT", img, &[Some(&old[..]), None]));
         // Write-back: the journal clear left queued goes out in a third
         // epoch, after the mutation's flush, with the write-back's own flush.
@@ -3271,10 +3321,10 @@ mod power_cut {
         let old = pattern(OLD, 0x11);
         let new = pattern(NEW, 0x77);
         let _ = with_file(&a, &old);
-        assert_eq!(fat32::fat32_write_file(&b, &new), Ok(()));
+        assert_eq!(crate::root_io::write_file(&b, &new), Ok(()));
         let pristine = disk_durable_image();
         let f = cut_everywhere(pristine,
-            || assert_eq!(fat32::fat32_rename(&b, &a), Ok(())),
+            || assert_eq!(crate::root_io::rename(&b, &a), Ok(())),
             |img| {
                 let live = read_back(b"/LIVE.BIN");
                 let stage = read_back(b"/STAGE.BIN");
@@ -3542,7 +3592,7 @@ mod power_cut {
         let g = Geom::default();
         let n = name(b"NEW", b"DAT");
         let new = pattern(1600, 0x5A);
-        let mut img = { remount(fresh_image()); assert_eq!(fat32::fat32_write_file(&n, &new), Ok(())); disk_durable_image() };
+        let mut img = { remount(fresh_image()); assert_eq!(crate::root_io::write_file(&n, &new), Ok(())); disk_durable_image() };
         let clusters = chain(&img, &n).expect("sound");
         assert_eq!(clusters.len(), 4);
         // The entry's size back to 800: what the cut leaves.
@@ -3802,7 +3852,7 @@ mod power_cut {
         let b = name(b"STAGE", b"BIN");
         let new = pattern(NEW, 0x77);
         let f = cut_everywhere(with_file(&b, &new),
-            || assert_eq!(fat32::fat32_rename(&b, &a), Ok(())),
+            || assert_eq!(crate::root_io::rename(&b, &a), Ok(())),
             |img| {
                 one_of(&a, b"/LIVE.BIN", img, &[Some(&new[..]), None])?;
                 one_of(&b, b"/STAGE.BIN", img, &[Some(&new[..]), None])?;
@@ -3868,11 +3918,11 @@ mod power_cut {
         let journal = DiskEvent::Write(fat32::JOURNAL_SECTOR as u64);
 
         // Overwrite: refused before its PENDING record.
-        assert_eq!(fat32::fat32_write_file(&n, &pattern(NEW, 0x77)), Err(()));
+        assert_eq!(crate::root_io::write_file(&n, &pattern(NEW, 0x77)), Err(()));
         assert!(!disk_events().contains(&journal), "overwrite wrote its record past the barrier");
         // Create: the PENDING record is written, nothing after it.
         let m = name(b"NEW", b"DAT");
-        assert_eq!(fat32::fat32_write_file(&m, &pattern(NEW, 0x77)), Err(()));
+        assert_eq!(crate::root_io::write_file(&m, &pattern(NEW, 0x77)), Err(()));
         let ev = disk_events();
         // Write-back writes the barrier's epoch in block order, so the
         // record need not be last; what must hold is that nothing of the
@@ -3885,7 +3935,7 @@ mod power_cut {
             || matches!(e, DiskEvent::Write(s) if (g.rsvd as u64..fat_end).contains(s))),
             "create wrote past its first barrier: {ev:?}");
         // Unlink: the dirent survives.
-        assert_eq!(fat32::fat32_unlink_path(b"REC.DAT"), Err(()));
+        assert_eq!(crate::root_io::unlink_path(b"REC.DAT"), Err(()));
 
         fs_test_drivers::disk_flush_mode(fs_test_drivers::FlushMode::Ok);
         remount(disk_durable_image());
@@ -3905,7 +3955,7 @@ mod power_cut {
         let before = disk_durable_image();
         let _ = disk_events();
         fs_test_drivers::disk_flush_mode(fs_test_drivers::FlushMode::Io);
-        assert_eq!(fat32::fat32_write_file(&n, &pattern(NEW, 0x77)), Err(()));
+        assert_eq!(crate::root_io::write_file(&n, &pattern(NEW, 0x77)), Err(()));
         let ev = disk_events();
         assert!(!ev.contains(&DiskEvent::Write(fat32::JOURNAL_SECTOR as u64)),
             "the journal record was written past a failed barrier: {ev:?}");
@@ -4095,7 +4145,7 @@ mod power_cut {
         let pristine = fresh_image();
         let new = pattern(900, 0x21);
         let states = cut_states_of_mount_and(&pristine, || {
-            assert_eq!(fat32::fat32_write_file(&name(b"A", b"DAT"), &new), Ok(()));
+            assert_eq!(crate::root_io::write_file(&name(b"A", b"DAT"), &new), Ok(()));
             assert_eq!(fat32::fat32_mkdir(fat32::Volume::assume_mounted(), b"/D1"), Ok(()));
             super::vfs_open_close::vfs_once();
             let mut t = super::vfs::ScratchFds::new();
@@ -4140,7 +4190,7 @@ mod power_cut {
         assert_eq!(fat32::fat32_mount(), Ok(()));
         let base = disk_durable_image();
         let _ = disk_take_log();
-        assert_eq!(fat32::fat32_write_file(&name(b"A", b"DAT"), &new), Ok(()));
+        assert_eq!(crate::root_io::write_file(&name(b"A", b"DAT"), &new), Ok(()));
         assert_eq!(fat32::fat32_mkdir(fat32::Volume::assume_mounted(), b"/D1"), Ok(()));
         super::vfs_open_close::vfs_once();
         let mut t = super::vfs::ScratchFds::new();
@@ -4172,7 +4222,7 @@ mod power_cut {
         let a = pattern(1400, 0x10);
         let f = pattern(700, 0x70);
         remount(fresh_image());
-        assert_eq!(fat32::fat32_write_file(&name(b"A", b"DAT"), &a), Ok(()));
+        assert_eq!(crate::root_io::write_file(&name(b"A", b"DAT"), &a), Ok(()));
         assert_eq!(fat32::fat32_mkdir(fat32::Volume::assume_mounted(), b"/D1"), Ok(()));
         let h = fat32::fat32_open(fat32::Volume::assume_mounted(), b"/D1/F.DAT",
             fat32::open_flags::WRITE | fat32::open_flags::CREATE).expect("create in a subdirectory");
@@ -4396,7 +4446,7 @@ mod power_cut {
         let mut got = vec![0u8; 700];
         assert_eq!(fat32::fat32_read(h, &mut got), Ok(700), "a sound file still reads");
         let _ = fat32::fat32_close(h);
-        assert!(fat32::fat32_write_file(&name(b"NEW", b"DAT"), &pattern(600, 3)).is_err(), "a write is refused");
+        assert!(crate::root_io::write_file(&name(b"NEW", b"DAT"), &pattern(600, 3)).is_err(), "a write is refused");
         assert!(fat32::fat32_mkdir(fat32::Volume::assume_mounted(), b"/D2").is_err());
         // Through the VFS: refused at the open, so no page-cached write is
         // ever told it landed.
@@ -4548,7 +4598,7 @@ mod power_cut {
         let _g = serial();
         let new = pattern(900, 0x2B);
         cut_everywhere(fresh_image(),
-            || assert_eq!(fat32::fat32_write_file(&name(b"A", b"DAT"), &new), Ok(())),
+            || assert_eq!(crate::root_io::write_file(&name(b"A", b"DAT"), &new), Ok(())),
             |img| match leaked(img) {
                 Ok(l) if l.is_empty() => Ok(()),
                 Ok(l) => Err(format!("{} clusters leaked: {l:?}", l.len())),
@@ -4592,7 +4642,7 @@ mod power_cut {
         assert_eq!(fat32::fat32_mkdir(fat32::Volume::assume_mounted(), b"/SUB"), Ok(()));
         assert_eq!(replace(b"/fat/SUB", b"x"), Err(FsErr::IsDir));
         // A temp left by an earlier cut is replaced, not appended to.
-        assert_eq!(fat32::fat32_write_file(&name(b"AZREPL", b"TMP"), &pattern(300, 9)), Ok(()));
+        assert_eq!(crate::root_io::write_file(&name(b"AZREPL", b"TMP"), &pattern(300, 9)), Ok(()));
         assert_eq!(replace(b"/fat/CFG.BIN", &pattern(50, 2)), Ok(()));
         assert_eq!(read_back(b"/CFG.BIN"), Some(pattern(50, 2)));
         assert_eq!(read_back(b"/AZREPL.TMP"), None);
@@ -6034,7 +6084,7 @@ mod vfs_p2 {
 // Gate 192's `secure boot falls to R` row halted with "recovery steer did not
 // persist": the root directory of `$AZOS_OUT/build/disk-recovery.img` had every slot of
 // its cluster chain in use, and `/fat/BOOTMETA.B` is a NEW root file. The
-// whole-file write (`fat32_write_file`, behind every FAT32 proxy close) placed
+// whole-file write (`write_file_at_in`, behind every FAT32 proxy close) placed
 // its dirent with a slot finder that stopped at the end of the chain instead of
 // extending it — while `dir_insert` (open-with-CREATE, mkdir, rename) did
 // extend. These rows pin the extension on the whole-file path, through the
@@ -6119,7 +6169,7 @@ mod full_root_create {
         let name = *b"BOOTMETAB  ";
         let data = b"seq=2\nactive_slot=r\n";
         assert_eq!(
-            fat32::fat32_write_file(&name, data), Ok(()),
+            crate::root_io::write_file(&name, data), Ok(()),
             "a new root file must be creatable when the root chain is full: \
              the directory is extended, as dir_insert already does",
         );
@@ -6186,12 +6236,12 @@ mod full_root_create {
         fat32::fat32_free_chain(taken.pop().expect("the volume had free clusters"));
         assert_eq!(free_clusters(), 1, "fixture: one free cluster");
 
-        assert_eq!(fat32::fat32_write_file(b"BOOTMETAB  ", b"x"), Err(()));
+        assert_eq!(crate::root_io::write_file(b"BOOTMETAB  ", b"x"), Err(()));
         assert!(fat32::fat32_lookup_root(b"BOOTMETAB  ").is_err());
         assert_eq!(free_clusters(), 1, "the failed create must return its data cluster");
         assert!(fat32::fat32_journal_idle(), "and must not leave a PENDING record");
         // The one cluster is still usable: an overwrite of an existing name.
-        assert_eq!(fat32::fat32_write_file(&junk(0), b"still writable"), Ok(()));
+        assert_eq!(crate::root_io::write_file(&junk(0), b"still writable"), Ok(()));
     }
 
     // ── One transient I/O error must not leak a cluster ───────────
@@ -6267,7 +6317,7 @@ mod full_root_create {
     /// sector holding entry 2 that comes after the new cluster's fill.
     fn link_ordinal(g: &Geom) -> usize {
         let name = *b"LINKORD BIN";
-        let w = writes_of(|| assert_eq!(fat32::fat32_write_file(&name, b"x"), Ok(())));
+        let w = writes_of(|| assert_eq!(crate::root_io::write_file(&name, b"x"), Ok(())));
         let new = fat_entry(g, 2);
         assert!((3..EOC).contains(&new), "the dry run must extend the root");
         let fill = w.iter().position(|&s| s == cluster_sector(g, new) as u64).expect("fill write");
@@ -6294,7 +6344,7 @@ mod full_root_create {
             let free = free_clusters();
             let w = writes_of(|| {
                 disk_write_fail_nth(nth as u32);
-                assert_eq!(fat32::fat32_write_file(b"BOOTMETAB  ", b"x"), Err(()), "{case}");
+                assert_eq!(crate::root_io::write_file(b"BOOTMETAB  ", b"x"), Err(()), "{case}");
             });
             // Precondition: the writes before the failure match the dry run's
             // shape — the one before the link wrote the extension's fill.
@@ -6596,7 +6646,7 @@ mod partitioned_volume {
 
         let name = *b"PARTED  TXT";
         let body = b"written through a partition-relative volume";
-        assert_eq!(fat32::fat32_write_file(&name, body), Ok(()));
+        assert_eq!(crate::root_io::write_file(&name, body), Ok(()));
         let (cl, size) = fat32::fat32_lookup_root(&name).expect("the new file is listed");
         assert_eq!(size as usize, body.len());
         let mut back = vec![0u8; 512];
@@ -6687,7 +6737,7 @@ mod fat32_round23 {
         assert_eq!(fat32::FAT32_FS.rmdir(b"FULL"), Err(FsErr::NotEmpty));
         assert!(fat32::fat32_lookup_root(b"FULL       ").is_ok(), "a refused rmdir removed it");
 
-        assert_eq!(fat32::fat32_write_file(b"PLAIN   TXT", b"data"), Ok(()));
+        assert_eq!(crate::root_io::write_file(b"PLAIN   TXT", b"data"), Ok(()));
         assert_eq!(fat32::FAT32_FS.rmdir(b"PLAIN.TXT"), Err(FsErr::NotDir));
         assert_eq!(fat32::FAT32_FS.rmdir(b"NOSUCH"), Err(FsErr::NotFound));
     }
@@ -6703,7 +6753,7 @@ mod fat32_round23 {
         let _g = serial();
         fresh();
         let key = fat32::FAT32_FS.key_for(b"T.TXT").unwrap();
-        assert_eq!(fat32::fat32_write_file(b"T       TXT", b"abcdef"), Ok(()));
+        assert_eq!(crate::root_io::write_file(b"T       TXT", b"abcdef"), Ok(()));
         let before = free();
         assert_eq!(fat32::FAT32_FS.truncate(&key, 3), Ok(()));
         assert_eq!(read(b"T.TXT"), b"abc");
@@ -6735,7 +6785,7 @@ mod fat32_round23 {
         let scans = fat32::FREE_SCANS.load(Ordering::SeqCst);
         assert_eq!(free(), a);
         assert_eq!(fat32::FREE_SCANS.load(Ordering::SeqCst), scans, "the second statfs scanned");
-        assert_eq!(fat32::fat32_write_file(b"TWO     BIN", &[7u8; 1000]), Ok(()));
+        assert_eq!(crate::root_io::write_file(b"TWO     BIN", &[7u8; 1000]), Ok(()));
         assert_eq!(free(), a - 2, "the count did not see the two clusters the write took");
         assert_eq!(fat32::FREE_SCANS.load(Ordering::SeqCst), scans + 1);
     }
@@ -6789,7 +6839,7 @@ mod inode_key_64 {
     }
 }
 
-/// Real errnos from `fat32_rename`, `mkdir`/`unlink` that
+/// Real errnos from `rename_at`, `mkdir`/`unlink` that
 /// reach FAT32 through the VFS, and `fsync`/`close` that do not hide a failed
 /// write (fsyncgate).**
 #[cfg(test)]
@@ -6810,7 +6860,7 @@ mod herm_wave11 {
     }
 
     fn put(name: &[u8; 11], body: &[u8]) {
-        assert_eq!(fat32::fat32_write_file(name, body), Ok(()));
+        assert_eq!(crate::root_io::write_file(name, body), Ok(()));
     }
 
     /// Fail every device write from now on.
@@ -6839,14 +6889,14 @@ mod herm_wave11 {
         assert_eq!(fat32::fat32_unmount(fat32::Volume::assume_mounted()), Ok(()), "nothing mounted loses nothing");
     }
 
-    // ── fat32_rename: the real answer ──────────────────────────────────────
+    // ── rename_at: the real answer ──────────────────────────────────────
 
     #[test]
     fn rename_of_a_missing_source_is_not_found() {
         let _g = serial();
         fresh_volume();
         assert_eq!(
-            fat32::fat32_rename(&n83(b"NOPE", b"TXT"), &n83(b"NEW", b"TXT")),
+            crate::root_io::rename(&n83(b"NOPE", b"TXT"), &n83(b"NEW", b"TXT")),
             Err(FsErr::NotFound));
         // Through the VFS entry point the syscall layer uses.
         assert_eq!(vfs::vfs_rename(b"/fat/NOPE.TXT", b"/fat/NEW.TXT"), Err(FsErr::NotFound));
@@ -6861,7 +6911,7 @@ mod herm_wave11 {
         assert_eq!(fat32::fat32_mkdir(fat32::Volume::assume_mounted(), b"/SUB"), Ok(()));
         put(&f, b"payload");
         let before = fat32::fat32_lookup_root_entry(&sub).unwrap();
-        assert_eq!(fat32::fat32_rename(&f, &sub), Err(FsErr::IsDir));
+        assert_eq!(crate::root_io::rename(&f, &sub), Err(FsErr::IsDir));
         let after = fat32::fat32_lookup_root_entry(&sub).unwrap();
         assert_eq!((before.cluster, before.attr), (after.cluster, after.attr),
                    "the refused rename must not have touched the directory");
@@ -6876,7 +6926,7 @@ mod herm_wave11 {
         let f = n83(b"F", b"TXT");
         assert_eq!(fat32::fat32_mkdir(fat32::Volume::assume_mounted(), b"/SUB"), Ok(()));
         put(&f, b"payload");
-        assert_eq!(fat32::fat32_rename(&sub, &f), Err(FsErr::Exists));
+        assert_eq!(crate::root_io::rename(&sub, &f), Err(FsErr::Exists));
         assert!(fat32::fat32_lookup_root(&sub).is_ok());
         assert_eq!(fat32::fat32_lookup_root(&f).map(|(_, s)| s), Ok(7));
     }
@@ -6891,7 +6941,7 @@ mod herm_wave11 {
         let sub = n83(b"SUB", b"");
         let moved = n83(b"MOVED", b"");
         assert_eq!(fat32::fat32_mkdir(fat32::Volume::assume_mounted(), b"/SUB"), Ok(()));
-        assert_eq!(fat32::fat32_rename(&sub, &moved), Ok(()));
+        assert_eq!(crate::root_io::rename(&sub, &moved), Ok(()));
         assert!(fat32::fat32_lookup_root(&sub).is_err());
         let e = fat32::fat32_lookup_root_entry(&moved).unwrap();
         assert_ne!(e.attr & 0x10, 0, "the renamed entry must still be a directory");
@@ -6923,7 +6973,7 @@ mod herm_wave11 {
         // A rename to a new name reuses the source's own slot, so a
         // full directory no longer refuses it.
         let _ = FsErr::NoSpace;
-        assert_eq!(fat32::fat32_rename(&src, &n83(b"DST", b"BIN")), Ok(()));
+        assert_eq!(crate::root_io::rename(&src, &n83(b"DST", b"BIN")), Ok(()));
         assert!(fat32::fat32_lookup_root(&src).is_err(), "the old name is gone");
         assert!(fat32::fat32_lookup_root(&n83(b"DST", b"BIN")).is_ok(), "the new name holds it");
     }
@@ -6937,7 +6987,7 @@ mod herm_wave11 {
         let src = n83(b"SRC", b"BIN");
         put(&src, b"keep me");
         fail_writes_now();
-        let r = fat32::fat32_rename(&src, &n83(b"DST", b"BIN"));
+        let r = crate::root_io::rename(&src, &n83(b"DST", b"BIN"));
         disk_write_fail_clear();
         assert_eq!(r, Err(FsErr::Io));
         assert_eq!(fat32::fat32_lookup_root(&src).map(|(_, s)| s), Ok(7));
@@ -6978,6 +7028,34 @@ mod herm_wave11 {
         assert_eq!(vfs::vfs_rmdir(b"/fat/SUB"), Ok(()));
         // Off every mount: nothing for the backend path to do.
         assert_eq!(vfs::vfs_unlink(b"/nomount/X"), Err(FsErr::NotFound));
+    }
+
+    /// What the recovery shell (`crash clear`) and the OTA receiver (the
+    /// staged `.TMP` after a refusal or a promotion) remove: a file named by
+    /// its `/fat` path. The retired root-name call refused such a path (a
+    /// slash is no 8.3 byte), so those removals did nothing; through the VFS
+    /// the name goes and its clusters come back.
+    /// **Canary:** skip `fat32_free_chain` in `Fat32Fs::unlink`: the free
+    /// count stays short.
+    #[test]
+    fn crash_log_and_staged_ota_files_leave_by_their_fat_path() {
+        let _g = serial();
+        fresh_volume();
+        let free_before = vfs::FileSystem::statfs(&fat32::FAT32_FS).unwrap().blocks_free;
+        for (path, len) in [(&b"/fat/CRASH.LOG"[..], 700usize), (&b"/fat/KERN_A.TMP"[..], 3000)] {
+            let mut t = vfs::ScratchFds::new();
+            let fd = vfs::vfs_open(&mut t, path, vfs::O_WRONLY | vfs::O_CREAT | vfs::O_TRUNC);
+            assert!(fd >= 0);
+            let data = vec![0xA7u8; len];
+            assert_eq!(vfs::vfs_write(&mut t, fd, data.as_ptr(), len), len as i32);
+            assert_eq!(vfs::vfs_close(&mut t, fd), 0);
+            assert_eq!(vfs::vfs_stat(path).map(|st| st.size), Some(len as u64));
+            assert_eq!(vfs::vfs_unlink(path), Ok(()));
+            assert!(vfs::vfs_stat(path).is_none(), "{}: still listed", String::from_utf8_lossy(path));
+            assert!(crate::root_io::unlink_path(b"/fat/X").is_err(), "a mount path is no root name");
+        }
+        assert_eq!(vfs::FileSystem::statfs(&fat32::FAT32_FS).unwrap().blocks_free, free_before,
+                   "the removed files' clusters must come back");
     }
 
     // ── fsyncgate ─────────────────────────────────────────────────────────
@@ -7137,14 +7215,14 @@ mod herm_wave11 {
         let create = journal_writes_of(|| put(&a, b"one"));
         let overwrite = journal_writes_of(|| put(&a, b"two-two"));
         let rename_new = journal_writes_of(|| {
-            assert_eq!(fat32::fat32_rename(&a, &b), Ok(()));
+            assert_eq!(crate::root_io::rename(&a, &b), Ok(()));
         });
         put(&a, b"third");
         let rename_over = journal_writes_of(|| {
-            assert_eq!(fat32::fat32_rename(&a, &b), Ok(()));
+            assert_eq!(crate::root_io::rename(&a, &b), Ok(()));
         });
         let unlink = journal_writes_of(|| {
-            assert_eq!(fat32::fat32_unlink_root(&b), Ok(()));
+            assert_eq!(crate::root_io::unlink_root(&b), Ok(()));
         });
         let mkdir = journal_writes_of(|| {
             assert_eq!(fat32::fat32_mkdir(fat32::Volume::assume_mounted(), b"/D"), Ok(()));
@@ -7362,7 +7440,7 @@ pub mod fuzz_entry {
                 let payload: Vec<u8> =
                     data.iter().take(3000).enumerate().map(|(i, b)| b ^ i as u8).collect();
                 let _ = fs_test_drivers::disk_take_log();
-                let wrote = fat32::fat32_write_file(&NEW, &payload).is_ok();
+                let wrote = crate::root_io::write_file(&NEW, &payload).is_ok();
                 if std::env::var_os("FS_FUZZ_TRACE").is_some() {
                     for e in fs_test_drivers::disk_take_log() {
                         if let fs_test_drivers::LogEntry::Write(sec, b) = e {
@@ -7373,7 +7451,7 @@ pub mod fuzz_entry {
                 trace(format_args!("free0={free0} root_ok={root_ok} write={wrote} free={:?} chain={:?}",
                     free_clusters(), fat32::fat32_check_root_chain(&NEW)));
                 if wrote && root_ok {
-                    // What `fat32_write_file` reported written is a sound chain
+                    // What `write_file_at_in` reported written is a sound chain
                     // holding exactly those bytes.
                     match fat32::fat32_check_root_chain(&NEW) {
                         Ok(Some((first, size))) => {
@@ -7387,15 +7465,15 @@ pub mod fuzz_entry {
                         other => panic!("written file fails the chain check: {other:?}"),
                     }
                 }
-                // `fat32_unlink_path` is the unlink callers use; it frees the
-                // chain (`fat32_unlink_root` only retires the dirent).
-                if wrote && fat32::fat32_rename(&NEW, &MOVED).is_ok() {
+                // `Fat32Fs::unlink` is the unlink callers use; it frees the
+                // chain (`unlink_at` only retires the dirent).
+                if wrote && crate::root_io::rename(&NEW, &MOVED).is_ok() {
                     trace(format_args!("rename ok free={:?} chain={:?}", free_clusters(),
                         fat32::fat32_check_root_chain(&MOVED)));
-                    let r = fat32::fat32_unlink_path(b"FUZZMOV.BIN");
+                    let r = crate::root_io::unlink_path(b"FUZZMOV.BIN");
                     trace(format_args!("unlink {r:?} free={:?}", free_clusters()));
                 } else {
-                    let r = fat32::fat32_unlink_path(b"FUZZNEW.BIN");
+                    let r = crate::root_io::unlink_path(b"FUZZNEW.BIN");
                     trace(format_args!("unlink {r:?} free={:?}", free_clusters()));
                 }
                 let synced = synced0 && fat32::fat32_sync().is_ok();
@@ -7504,7 +7582,7 @@ mod fuzz_regressions {
         mounted_default();
         let before = free();
         let big = vec![0xA5u8; (before as usize + 4) * SECTOR];
-        assert_eq!(fat32::fat32_write_file(b"BIG     BIN", &big), Err(()));
+        assert_eq!(crate::root_io::write_file(b"BIG     BIN", &big), Err(()));
         assert_eq!(free(), before, "a failed create kept clusters");
         assert!(fat32::fat32_lookup_root(b"BIG     BIN").is_err(), "no dirent for a failed create");
         assert!(fat32::fat32_journal_idle(), "the failed create left its journal record");
@@ -7516,10 +7594,10 @@ mod fuzz_regressions {
     fn an_overwrite_that_runs_out_of_space_leaks_no_cluster() {
         let _g = serial();
         mounted_default();
-        assert_eq!(fat32::fat32_write_file(b"OLD     BIN", b"old contents"), Ok(()));
+        assert_eq!(crate::root_io::write_file(b"OLD     BIN", b"old contents"), Ok(()));
         let before = free();
         let big = vec![0x5Au8; (before as usize + 4) * SECTOR];
-        assert_eq!(fat32::fat32_write_file(b"OLD     BIN", &big), Err(()));
+        assert_eq!(crate::root_io::write_file(b"OLD     BIN", &big), Err(()));
         assert_eq!(free(), before, "a failed overwrite kept clusters");
         let (first, size) = fat32::fat32_lookup_root(b"OLD     BIN").expect("old file survives");
         assert_eq!(size, 12);
@@ -7542,7 +7620,7 @@ mod fuzz_regressions {
         assert_eq!(fat32::fat32_mount(), Ok(()), "the fuzzer's volume mounts");
         let before = free();
         let payload = vec![0x3Cu8; 3000];
-        assert_eq!(fat32::fat32_write_file(b"FUZZNEW BIN", &payload), Err(()));
+        assert_eq!(crate::root_io::write_file(b"FUZZNEW BIN", &payload), Err(()));
         assert_eq!(free(), before, "a failed create kept clusters");
     }
 
@@ -7556,7 +7634,7 @@ mod fuzz_regressions {
     /// harness counting the root's first cluster as freed-then-taken (its
     /// arm for a FAT that marks the root free); `root_took` now counts what
     /// was free before.
-    /// **Canary:** skip `fat32_free_chain` in `fat32_unlink_path`: `left`
+    /// **Canary:** skip `fat32_free_chain` in `Fat32Fs::unlink`: `left`
     /// is six clusters short.
     #[test]
     fn a_root_whose_fat_entry_is_reserved_grows_by_one_cluster_and_leaks_none() {
@@ -7569,9 +7647,9 @@ mod fuzz_regressions {
         assert_eq!(fat32::fat32_mount(), Ok(()), "the fuzzer's volume mounts");
         let before = free();
         let payload = vec![0x5Au8; 3000];
-        assert_eq!(fat32::fat32_write_file(b"FUZZNEW BIN", &payload), Ok(()));
-        assert!(fat32::fat32_rename(b"FUZZNEW BIN", b"FUZZMOV BIN").is_ok());
-        assert_eq!(fat32::fat32_unlink_path(b"FUZZMOV.BIN"), Ok(()));
+        assert_eq!(crate::root_io::write_file(b"FUZZNEW BIN", &payload), Ok(()));
+        assert!(crate::root_io::rename(b"FUZZNEW BIN", b"FUZZMOV BIN").is_ok());
+        assert_eq!(crate::root_io::unlink_path(b"FUZZMOV.BIN"), Ok(()));
         assert!(fat32::fat32_lookup_root(b"FUZZMOV BIN").is_err());
         // The rename rewrites the dirent in place, so the root no
         // longer grows for it: the three operations cost nothing.
@@ -7588,7 +7666,7 @@ mod fuzz_regressions {
     /// entries, saw the root as 2 -> 5 -> 6 -> 7 -> 8, and counted four
     /// clusters of growth. It now syncs before it reads the medium. Pinned
     /// here: the driver's count, and the medium agreeing with it after a sync.
-    /// **Canary:** skip `fat32_free_chain` in `fat32_unlink_path`: the count
+    /// **Canary:** skip `fat32_free_chain` in `Fat32Fs::unlink`: the count
     /// is six clusters short.
     #[test]
     fn a_root_chain_through_a_free_entry_leaks_none_and_the_medium_agrees_after_sync() {
@@ -7602,9 +7680,9 @@ mod fuzz_regressions {
         assert_eq!(fat32::fat32_mount(), Ok(()), "the fuzzer's volume mounts");
         let before = free();
         let payload: Vec<u8> = (0..3000).map(|i| i as u8).collect();
-        assert_eq!(fat32::fat32_write_file(b"FUZZNEW BIN", &payload), Ok(()));
-        assert!(fat32::fat32_rename(b"FUZZNEW BIN", b"FUZZMOV BIN").is_ok());
-        assert_eq!(fat32::fat32_unlink_path(b"FUZZMOV.BIN"), Ok(()));
+        assert_eq!(crate::root_io::write_file(b"FUZZNEW BIN", &payload), Ok(()));
+        assert!(crate::root_io::rename(b"FUZZNEW BIN", b"FUZZMOV BIN").is_ok());
+        assert_eq!(crate::root_io::unlink_path(b"FUZZMOV.BIN"), Ok(()));
         assert_eq!(free(), before, "create+rename+unlink must leave the free count as it was");
         assert_eq!(fat32::fat32_sync(), Ok(()));
         // The first FAT (sector 32 of this volume) on the medium: the root's
@@ -7826,7 +7904,7 @@ mod fatcache {
     /// cache holds it. Returns the volume sector of its first data cluster.
     fn warm(seed: u8) -> usize {
         fresh_volume();
-        assert_eq!(fat32::fat32_write_file(&NAME, &body(seed)), Ok(()));
+        assert_eq!(crate::root_io::write_file(&NAME, &body(seed)), Ok(()));
         assert_eq!(open_read_close(LEN), body(seed), "the image reads back");
         let (cl, size) = fat32::fat32_lookup_root(&NAME).expect("the image is listed");
         assert_eq!(size as usize, LEN);
@@ -7871,7 +7949,7 @@ mod fatcache {
         let _g = serial();
         warm(2);
         let new: Vec<u8> = body(3)[..3000].to_vec();
-        assert_eq!(fat32::fat32_write_file(&NAME, &new), Ok(()));
+        assert_eq!(crate::root_io::write_file(&NAME, &new), Ok(()));
         assert_eq!(open_read_close(LEN), new, "the rewrite must be what is read");
     }
 
@@ -7959,7 +8037,7 @@ mod fatcache {
         assert_eq!(fat32::fat32_mount(), Ok(()));
         super::vfs_open_close::vfs_once();
         assert_eq!(fat32::fat32_volume_base(), BASE);
-        assert_eq!(fat32::fat32_write_file(&NAME, &body(7)), Ok(()));
+        assert_eq!(crate::root_io::write_file(&NAME, &body(7)), Ok(()));
         assert_eq!(open_read_close(LEN), body(7));
         let (cl, _) = fat32::fat32_lookup_root(&NAME).unwrap();
         let s = cluster_sector(&Geom::default(), cl) as u64;
@@ -7994,7 +8072,7 @@ mod fatcache {
         let _g = serial();
         let _wt = crate::write_through();
         fresh_volume();
-        assert_eq!(fat32::fat32_write_file(&NAME, &body(8)), Ok(()));
+        assert_eq!(crate::root_io::write_file(&NAME, &body(8)), Ok(()));
         let (cl, _) = fat32::fat32_lookup_root(&NAME).unwrap();
         let s = cluster_sector(&Geom::default(), cl) as u64;
         let new = [0x3Cu8; 512];
@@ -8459,7 +8537,7 @@ mod ro_stream {
         assert_eq!(vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), 64), 64);
 
         let new = vec![0xA5u8; 100];
-        assert_eq!(fat32::fat32_write_file(b"FRAG    BIN", &new), Ok(()));
+        assert_eq!(crate::root_io::write_file(b"FRAG    BIN", &new), Ok(()));
         assert_eq!(vfs::vfs_lseek(&mut t, fd, 0, vfs::SEEK_SET), 0);
         let n = vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), 8192);
         assert_eq!(&buf[..n.max(0) as usize], &new[..], "the rewrite, at its size");
@@ -8620,7 +8698,7 @@ mod content_stamp {
         let _g = serial();
         let g = volume();
         let s0 = stamp();
-        assert_eq!(fat32::fat32_write_file(b"OTHER   BIN", &[1, 2, 3]), Ok(()));
+        assert_eq!(crate::root_io::write_file(b"OTHER   BIN", &[1, 2, 3]), Ok(()));
         let s1 = stamp();
         assert_ne!(s1, s0, "FAT32's own write of another file");
 
@@ -8667,7 +8745,7 @@ mod content_stamp {
         volume();
         SEEN.lock().unwrap().clear();
         fs_test_drivers::disk_before_write(Some(record_epoch));
-        let r = fat32::fat32_write_file(b"FRAG    BIN", &[9u8; 300]);
+        let r = crate::root_io::write_file(b"FRAG    BIN", &[9u8; 300]);
         fs_test_drivers::disk_before_write(None);
         assert_eq!(r, Ok(()));
         let seen = SEEN.lock().unwrap().clone();
@@ -8996,7 +9074,7 @@ mod writeback {
         let _g = serial();
         fresh();
         let old = pattern(3 * 512, 1);
-        assert_eq!(fat32::fat32_write_file(&N1, &old), Ok(()));
+        assert_eq!(crate::root_io::write_file(&N1, &old), Ok(()));
         let (cl, _) = fat32::fat32_lookup_root(&N1).unwrap();
         let s0 = cluster_sector(&Geom::default(), cl) as u32;
         let f = fat32::fat32_open(fat32::Volume::assume_mounted(), b"/WB1.DAT", fat32::open_flags::WRITE).unwrap();
@@ -9048,8 +9126,8 @@ mod writeback {
     fn journal_barriers_queue_as_epochs() {
         let _g = serial();
         fresh();
-        assert_eq!(fat32::fat32_write_file_queued(&N1, &pattern(700, 9)), Ok(()));
-        assert_eq!(fat32::fat32_write_file_queued(&N1, &pattern(900, 10)), Ok(()));
+        assert_eq!(crate::root_io::write_file_queued(&N1, &pattern(700, 9)), Ok(()));
+        assert_eq!(crate::root_io::write_file_queued(&N1, &pattern(900, 10)), Ok(()));
         let ev = disk_events();
         assert!(ev.is_empty(), "a queued create and overwrite touched the device: {ev:?}");
         assert_eq!(fat32::fat32_writeback_now(), Ok(()));
@@ -9076,7 +9154,7 @@ mod writeback {
         let _g = serial();
         fresh();
         assert!(!fat32::fat32_wb_pass_here(), "no pass is running");
-        assert_eq!(fat32::fat32_write_file_queued(&N1, &pattern(700, 9)), Ok(()));
+        assert_eq!(crate::root_io::write_file_queued(&N1, &pattern(700, 9)), Ok(()));
         IN_PASS.lock().unwrap().clear();
         fs_test_drivers::disk_before_write(Some(note_pass));
         let r = fat32::fat32_writeback_now();
@@ -9236,12 +9314,12 @@ mod writeback {
                 let data = pattern(len, rng.next() as u8);
                 let kind = rng.below(3);
                 if kind == 0 {
-                    assert_eq!(fat32::fat32_write_file(&name, &data), Ok(()));
+                    assert_eq!(crate::root_io::write_file(&name, &data), Ok(()));
                     take(&mut log, &mut logged);
                     done.push((name, data, logged));
                 } else if kind == 1 {
                     // The VFS close's shape: queued; durable only after a sync.
-                    assert_eq!(fat32::fat32_write_file_queued(&name, &data), Ok(()));
+                    assert_eq!(crate::root_io::write_file_queued(&name, &data), Ok(()));
                     if rng.below(2) == 0 {
                         assert_eq!(fat32::fat32_sync(), Ok(()));
                         take(&mut log, &mut logged);
@@ -9364,7 +9442,7 @@ mod chain_walk_guards {
         fs_test_drivers::disk_bad_sector(cluster_sector(&g, 2) as u64);
 
         assert!(names().is_empty(), "the listing walked past an unreadable sector");
-        assert!(fat32::fat32_unlink_root(b"LATE    BIN").is_err(),
+        assert!(crate::root_io::unlink_root(b"LATE    BIN").is_err(),
             "unlink walked past an unreadable sector and found the name");
         // A chain read through the bad block (2 -> 3 is the root's chain;
         // read it as a file) stops there: a 100-byte buffer takes the

@@ -472,7 +472,7 @@ Create (`write_file_journaled`):
 4. The directory entry (`dir_insert`). Extending the directory with a new
    cluster adds its own barrier between filling the cluster and linking it.
 5. Journal `COMMITTED`, then clear. No barrier separates steps 4 and 5; the
-   final `device_flush` of `fat32_write_file` makes all of them durable. A cut
+   final `device_flush` of the whole-file write makes all of them durable. A cut
    before it leaves a `PENDING` `WRITE_DIR` (discarded) or a `COMMITTED` one
    (cleared), and the dirent can only name a chain that the barrier of step 3
    already made durable.
@@ -491,12 +491,12 @@ cannot flush gives no ordering and the journal's guarantees would not hold.
 The other ordering barriers (a directory extension, `mkdir`, a truncate or a
 free made at once, and the first flush of `fat32_fsync`) let `Unsupported`
 pass: a device that cannot flush orders nothing, and an I/O error still fails
-them. `fat32_write_file` ends with one more `device_flush` so the caller is
+them. The whole-file write ends with one more `device_flush` so the caller is
 told "written" only once the device confirmed it, or answered `Unsupported`
 (only an empty-file create reaches that point on such a device; every other
 path crossed a `journal_barrier`). `fat32_fsync` and `fat32_sync_checked` are
 the calls that claim durability: `Ok` only after a confirmed flush.
-The VFS backend's whole-file writes (`write_all`, `create`) use `fat32_write_file_queued`, which under write-back skips that final flush:
+The VFS backend's whole-file writes (`write_all`, `create`) skip that final flush under write-back:
 the steps are ordered by epochs, and which of the old and new file a cut
 leaves is settled only by the next `fsync`, `sync` or `fs-wb` pass.
 
@@ -586,7 +586,7 @@ Writers of dirty lines:
 
 | Trigger | Mechanism |
 |---------|-----------|
-| `device_flush` | Every journal barrier, `fat32_fsync`, `fat32_sync*`, and `fat32_write_file`'s final flush: close the epoch, write back through it, then flush the device. |
+| `device_flush` | Every journal barrier, `fat32_fsync`, `fat32_sync*`, and the whole-file write's final flush: close the epoch, write back through it, then flush the device. |
 | `fs-wb` task | `fat32_writeback_tick`: when the oldest unsynced write is `FS_WRITEBACK_MAX_AGE_MS` old or the dirty share reaches `FS_WRITEBACK_WATERMARK_PCT`. |
 | A writer | Whose block's line holds an older epoch, or whose set has no clean line. |
 | A reader of the medium that is not the cache owner | The read observer writes back dirty lines in its range first. |

@@ -11,7 +11,7 @@
 //! (`io_ring_flush_posted`), never by the submitter.
 //!
 //! With a FAT32 volume mounted (a boot with a disk; the gate's `ktest disk`
-//! rows) the writes are real queued FAT32 writes (`fat32_write_file_queued`)
+//! rows) the writes are real queued FAT32 writes (`FileSystem::write_all`)
 //! and the fsync a real `fs-wb` flush ticket, and Kconfig
 //! `RT_BLOCK_IO_CHECK` panics if the RT task ever enters the block layer.
 //! Without a disk the file layer is a stand-in whose flush the test itself
@@ -41,7 +41,7 @@ use azos_ipc::io_ring::{
 /// Writes in the batch (one fsync follows them): the SQ less one.
 const N_WRITES: usize = RING_SQ_SIZE - 1;
 /// The file the disk path writes (8.3).
-const NAME: &[u8; 11] = b"IORINGK1BIN";
+const NAME: &[u8] = b"IORINGK1.BIN";
 /// The fsync's `user_data`.
 const FSYNC_UD: u64 = 0xF5;
 
@@ -80,7 +80,9 @@ fn k1_file_io(_owner: u32, _cap: u32, write: bool, buf: *mut u8, len: usize) -> 
     if disk() {
         // SAFETY: `dispatch_sqe` bounded the window inside the ring's buffer.
         let data = unsafe { core::slice::from_raw_parts(buf, len) };
-        if azos_fs::fat32_write_file_queued(NAME, data).is_err() {
+        use azos_fs::{FileSystem as _, FAT32_FS};
+        let wrote = FAT32_FS.key_for(NAME).is_some_and(|k| FAT32_FS.write_all(&k, data).is_ok());
+        if !wrote {
             return Ok(-5);
         }
     }

@@ -11,12 +11,13 @@ use crate::*;
 ///      with a sound chain (`fat32_check_root_chain`) and an idle journal;
 ///      one `[FATBARRIER] check: ...` line, or `[FATBARRIER] FAIL <why>`;
 ///   2. create it with the old contents, overwrite it with the new ones
-///      (`fat32_write_file`: the create and the overwrite journal paths);
+///      (`FileSystem::write_all`: the create and the overwrite journal paths);
 ///   3. park, so no later write adds a flush.
 /// Boot 1 of the gate row runs all three on a fresh image; every cut image
 /// is then booted for step 1's verdict.
 #[cfg(feature = "fat-barrier-smoke")]
 pub(crate) fn fat_barrier_smoke() {
+    use azos_fs::{FileSystem as _, FAT32_FS};
     const NAME: [u8; 11] = *b"BARRIER DAT";
     const OLD_LEN: usize = 1400; // 3 clusters of 512 B on the gate image
     const NEW_LEN: usize = 900;  // 2
@@ -47,8 +48,13 @@ pub(crate) fn fat_barrier_smoke() {
         }
     }
 
-    let a = azos_fs::fat32_write_file(&NAME, &old);
-    let b = azos_fs::fat32_write_file(&NAME, &new);
+    let Some(key) = FAT32_FS.key_for(b"BARRIER.DAT") else {
+        kprintln!("[FATBARRIER] FAIL BARRIER.DAT is not a FAT32 name");
+        loop { core::hint::spin_loop(); }
+    };
+    let put = |data: &[u8]| FAT32_FS.write_all(&key, data).and_then(|()| FAT32_FS.fsync(&key).map_err(|_| ()));
+    let a = put(&old);
+    let b = put(&new);
     if a.is_err() || b.is_err() {
         kprintln!("[FATBARRIER] FAIL write: create {:?}, overwrite {:?}", a, b);
     } else {
@@ -67,11 +73,16 @@ pub(crate) fn fat_barrier_smoke() {
 /// `[DISCARDSMOKE] done` after it, or `[DISCARDSMOKE] FAIL <why>`.
 #[cfg(feature = "blk-discard-smoke")]
 pub(crate) fn blk_discard_smoke() {
-    const NAME: [u8; 11] = *b"DISCARD DAT";
+    use azos_fs::{FileSystem as _, FAT32_FS};
     let old = [0x5au8; 1400]; // 3 clusters of 512 B on the gate image
     let new = [0xa5u8; 400];  // 1
-    let a = azos_fs::fat32_write_file(&NAME, &old);
-    let b = azos_fs::fat32_write_file(&NAME, &new);
+    let Some(key) = FAT32_FS.key_for(b"DISCARD.DAT") else {
+        kprintln!("[DISCARDSMOKE] FAIL DISCARD.DAT is not a FAT32 name");
+        return;
+    };
+    let put = |data: &[u8]| FAT32_FS.write_all(&key, data).and_then(|()| FAT32_FS.fsync(&key).map_err(|_| ()));
+    let a = put(&old);
+    let b = put(&new);
     let c = azos_fs::fat32_sync();
     if a.is_err() || b.is_err() || c.is_err() {
         kprintln!("[DISCARDSMOKE] FAIL write {:?}, replace {:?}, sync {:?}", a, b, c);

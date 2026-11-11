@@ -157,8 +157,8 @@ fn two_creators_of_one_name_make_one_entry() {
     let name = n83("SAME.TXT");
     let (a, b) = race(
         true,
-        move || fat32::fat32_write_file(&name, b"from A"),
-        move || fat32::fat32_write_file(&name, b"from B"),
+        move || crate::root_io::write_file(&name, b"from A"),
+        move || crate::root_io::write_file(&name, b"from B"),
     );
     assert_eq!((a, b), (Ok(()), Ok(())));
     assert_eq!(root_entries_named(&g, "SAME.TXT"), 1, "one name, one entry");
@@ -175,12 +175,12 @@ fn a_second_journaled_op_never_starts_over_a_pending_record() {
     let _wt = crate::write_through();
     mount_volume();
     for (n, d) in [("X.TXT", "xx"), ("Y.TXT", "yy"), ("P.TXT", "pp"), ("Q.TXT", "qq")] {
-        assert_eq!(fat32::fat32_write_file(&n83(n), d.as_bytes()), Ok(()));
+        assert_eq!(crate::root_io::write_file(&n83(n), d.as_bytes()), Ok(()));
     }
     let (a, b) = race(
         true,
-        || fat32::fat32_rename(&n83("X.TXT"), &n83("Y.TXT")),
-        || fat32::fat32_rename(&n83("P.TXT"), &n83("Q.TXT")),
+        || crate::root_io::rename(&n83("X.TXT"), &n83("Y.TXT")),
+        || crate::root_io::rename(&n83("P.TXT"), &n83("Q.TXT")),
     );
     assert_eq!((a, b), (Ok(()), Ok(())));
     assert!(!B_FOUND_PENDING.load(SeqCst), "B wrote its record over A's pending one");
@@ -196,7 +196,7 @@ fn a_handle_of_an_unlinked_file_does_not_update_the_entry_that_reused_its_slot()
     mount_volume();
     let f = fat32::fat32_open(vol(), b"/F.TXT", create_flags()).expect("create F");
     assert_eq!(fat32::fat32_write(f, b"data of F"), Ok(9));
-    assert_eq!(fat32::fat32_unlink_root(&n83("F.TXT")), Ok(()));
+    assert_eq!(crate::root_io::unlink_root(&n83("F.TXT")), Ok(()));
     let g = fat32::fat32_open(vol(), b"/G.TXT", create_flags()).expect("create G in F's slot");
     assert_eq!(fat32::fat32_close(g), Ok(()));
     assert!(fat32::fat32_close(f).is_err(), "the entry the handle named is gone");
@@ -212,12 +212,12 @@ fn an_overwrite_writes_its_data_before_it_takes_the_volume_claim() {
     let _g = serial();
     let _wt = crate::write_through();
     mount_volume();
-    assert_eq!(fat32::fat32_write_file(&n83("OLD.TXT"), b"old"), Ok(()));
+    assert_eq!(crate::root_io::write_file(&n83("OLD.TXT"), b"old"), Ok(()));
     PARK_AT_WRITE.store(3, SeqCst); // two FAT copies of the allocation, then the data
     let (a, b) = race(
         false,
-        || fat32::fat32_write_file(&n83("OLD.TXT"), b"new contents"),
-        || fat32::fat32_write_file(&n83("OTHER.TXT"), b"other"),
+        || crate::root_io::write_file(&n83("OLD.TXT"), b"new contents"),
+        || crate::root_io::write_file(&n83("OTHER.TXT"), b"other"),
     );
     PARK_AT_WRITE.store(0, SeqCst);
     assert_eq!((a, b), (Ok(()), Ok(())));

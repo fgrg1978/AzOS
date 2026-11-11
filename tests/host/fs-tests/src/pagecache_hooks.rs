@@ -70,7 +70,7 @@ fn the_handle_api_retains_nothing_when_a_page_cache_is_installed() {
     let _g = serial();
     let data: Vec<u8> = (0..4096usize).map(|p| (p % 251 + 1) as u8).collect();
     vfs_open_close::fresh_volume();
-    assert_eq!(fat32::fat32_write_file(b"HND     BIN", &data), Ok(()));
+    assert_eq!(crate::root_io::write_file(b"HND     BIN", &data), Ok(()));
     assert_eq!(fat32::fat32_sync(), Ok(()));
     let total = Geom::default().total_sectors as u32;
 

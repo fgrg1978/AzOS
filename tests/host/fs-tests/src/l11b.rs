@@ -39,7 +39,7 @@
 //! * `cache_read` without the `handle_names` test: `a_read_only_stream_does_not_read_a_replaced_name_through_the_cache` red.
 //! * the double's `attach` clearing the pages on growth: `appends_write_through_and_do_not_refill_the_file` red.
 //! * `WB_FAILED` one flag for every filesystem: `a_write_back_failure_is_reported_by_its_own_filesystem` red.
-//! * `fat32_unlink_root` without its `cache_forget`s: `coherence_unlink_path_mkdir_and_rmdir` red.
+//! * `unlink_at` without its `cache_forget`s: `coherence_unlink_path_mkdir_and_rmdir` red.
 //! * `fat32_read` without its settle, `fat32_write` without its settle or its forget, `fat32_open(TRUNCATE)` without its forget: `coherence_the_direct_handle_api` red (four canaries).
 //! * Does NOT discriminate: the `page_cache_drop` after the `replace-in-place-canary` branch of `vfs_replace_file`
 //!   (the drop before it already empties the cache and the branch is raw; only a reader that refills the cache
@@ -348,7 +348,7 @@ fn name83(n: &[u8; 11]) -> [u8; 11] {
 fn volume_with(files: &[(&[u8; 11], &[u8])]) {
     vfs_open_close::fresh_volume();
     for (n, d) in files {
-        assert_eq!(fat32::fat32_write_file(&name83(n), d), Ok(()));
+        assert_eq!(crate::root_io::write_file(&name83(n), d), Ok(()));
     }
     assert_eq!(fat32::fat32_sync(), Ok(()));
 }
@@ -873,7 +873,7 @@ fn coherence_truncate() {
 /// **An unlinked file stays gone**: the dirty page is not written back into a
 /// file that is not there (`write_at` creates), on FAT32 and on tmpfs.
 ///
-/// **Canary.** `vfs_unlink` without its drops AND `fat32_unlink_root` without
+/// **Canary.** `vfs_unlink` without its drops AND `unlink_at` without
 /// `cache_forget` (FAT32 has the second layer); tmpfs, which has only the
 /// first, goes red in `a_tmpfs_file_goes_through_the_cache`.
 #[test]
@@ -889,7 +889,7 @@ fn coherence_unlink() {
 
 /// **A rename carries the dirty bytes with the file.**
 ///
-/// **Canary.** `vfs_rename` and `fat32_rename` without their flush of the source.
+/// **Canary.** `vfs_rename` and `rename_at` without their flush of the source.
 #[test]
 fn coherence_rename() {
     let _g = serial();
@@ -904,7 +904,7 @@ fn coherence_rename() {
 /// **A replace discards the old pages**: the new file is served, and nothing is
 /// written back over it.
 ///
-/// **Canary.** `vfs_replace_file` without its drops AND `fat32_rename` without
+/// **Canary.** `vfs_replace_file` without its drops AND `rename_at` without
 /// `cache_forget(new_name83)`.
 #[test]
 fn coherence_replace() {
@@ -951,7 +951,7 @@ fn coherence_open_truncate() {
 }
 
 /// **A whole-file change made through the direct API is not hidden by the
-/// cache**: a file cached and dirty, then replaced by `fat32_write_file`,
+/// cache**: a file cached and dirty, then replaced by `write_file_at_in`,
 /// read back through the VFS, is the new file, and the old dirty page is not
 /// written over it.
 ///
@@ -967,7 +967,7 @@ fn coherence_the_direct_api_replaces_a_cached_file() {
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, &p, O_RDWR);
     assert_eq!(vfs_write_at(&mut t, fd, 5, b"old-dirty"), 9);
-    assert_eq!(fat32::fat32_write_file(b"DIR     BIN", &pat(2000, 50)), Ok(()));
+    assert_eq!(crate::root_io::write_file(b"DIR     BIN", &pat(2000, 50)), Ok(()));
     assert_eq!(vfs_read_at(&p, 0, 2000), pat(2000, 50), "the new file, not the old page");
     assert_eq!(fat32::fat32_sync(), Ok(()));
     assert_eq!(on_volume(b"dir.bin"), pat(2000, 50), "and the old dirty page is not written over it");
@@ -1457,10 +1457,10 @@ fn appends_write_through_and_do_not_refill_the_file() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **`fat32_unlink_path` leaves no dirty page to create the file again**, and
+/// **`Fat32Fs::unlink` leaves no dirty page to create the file again**, and
 /// `fat32_mkdir` / `rmdir` over a cached file's name change nothing it holds.
 ///
-/// **Canary.** `fat32_unlink_root` without its `cache_forget` (and
+/// **Canary.** `unlink_at` without its `cache_forget` (and
 /// `vfs_unlink` not involved: this is the direct API): the tick creates the
 /// file again.
 #[test]
@@ -1474,7 +1474,7 @@ fn coherence_unlink_path_mkdir_and_rmdir() {
     assert_eq!(on_volume(b"unm.bin"), want);
     vfs::vfs_close(&mut t, fd);
     let (_c2, mut t2, fd2, _) = dirty_fixture(b"UNP     BIN", 9);
-    assert_eq!(fat32::fat32_unlink_path(b"UNP.BIN"), Ok(()));
+    assert_eq!(crate::root_io::unlink_path(b"UNP.BIN"), Ok(()));
     fat32::fat32_writeback_tick(NOW.load(Ordering::SeqCst) + 100_000);
     assert_eq!(fat32::fat32_sync(), Ok(()));
     assert!(FAT.stat(&key(b"unp.bin")).is_none(), "a write-back must not create the file again");

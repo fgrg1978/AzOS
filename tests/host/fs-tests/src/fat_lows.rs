@@ -193,7 +193,7 @@ fn a_handle_of_a_removed_entry_is_closed_even_when_the_name_comes_back() {
     let rw = fat32::open_flags::WRITE | fat32::open_flags::CREATE;
     let old = fat32::fat32_open(vol, b"/F.TXT", rw).expect("create F");
     assert_eq!(fat32::fat32_write(old, b"old data"), Ok(8));
-    assert_eq!(fat32::fat32_unlink_root(b"F       TXT"), Ok(()));
+    assert_eq!(crate::root_io::unlink_root(b"F       TXT"), Ok(()));
     let new = fat32::fat32_open(vol, b"/F.TXT", rw).expect("create F again, in the same slot");
     assert_eq!(fat32::fat32_close(new), Ok(()));
     assert!(fat32::fat32_close(old).is_err(), "the removed entry's handle is closed");

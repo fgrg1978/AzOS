@@ -83,13 +83,15 @@ where
 /// boot leaves the disk's files alone.
 #[cfg(feature = "boot-selftests")]
 pub(crate) fn ahci_queue_selftest() {
-    const NAME: [u8; 11] = *b"AHCIQTSTTMP";
+    use azos_fs::{FileSystem as _, FAT32_FS};
+    const NAME: &[u8] = b"AHCIQTST.TMP";
     let n = (4 * azos_drv_block::ahci::XFER_SECTORS as u64).min(azos_drv_block::blkdev::capacity_sectors()) as u32;
     let mut big = alloc::vec![0u8; n as usize * 512];
     let rd = azos_drv_block::blkdev::read_quiet(0, n, &mut big).is_ok();
     let data = alloc::vec![0x5Au8; 64 * 1024];
-    let wr = azos_fs::fat32_write_file(&NAME, &data).is_ok() && azos_fs::fat32_sync().is_ok();
-    let rm = azos_fs::fat32_unlink_root(&NAME).is_ok() && azos_fs::fat32_sync().is_ok();
+    let key = FAT32_FS.key_for(NAME);
+    let wr = key.as_ref().is_some_and(|k| FAT32_FS.write_all(k, &data).is_ok()) && azos_fs::fat32_sync().is_ok();
+    let rm = key.as_ref().is_some_and(|k| FAT32_FS.unlink(k).is_ok()) && azos_fs::fat32_sync().is_ok();
     let (slots, deepest, fua, trims) = azos_drv_block::ahci::queue_counts();
     kprintln!(
         "[AHCI] queue: {} slot(s), {} in the disk at once (read of {} sectors {}); fua commit {} ({} FUA writes); {} TRIMs; scratch file write {} remove {}",

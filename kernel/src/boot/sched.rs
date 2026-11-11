@@ -3640,10 +3640,13 @@ mod kmutex_ktests {
             if !azos_sync::lockdep::ON || !azos_fs::fat32_mounted() {
                 return Ok(());
             }
-            const NAME: [u8; 11] = *b"KTN8C   TMP";
+            use azos_fs::{FileSystem as _, FAT32_FS};
             let data = [0x5au8; 1536];
+            let Some(key) = FAT32_FS.key_for(b"KTN8C.TMP") else {
+                return Err("the scratch name is not a FAT32 name");
+            };
             let before = azos_sync::lockdep::stats().device_wait_notes;
-            if azos_fs::fat32_write_file(&NAME, &data).is_err() {
+            if FAT32_FS.write_all(&key, &data).is_err() || FAT32_FS.fsync(&key).is_err() {
                 return Err("the FAT32 write failed");
             }
             if azos_sync::lockdep::stats().device_wait_notes != before {

@@ -148,8 +148,7 @@ fn ota_promote_tmp_to_bin(tmp_path: &[u8], bin_path: &[u8]) -> bool {
         return false;
     }
 
-    // Drop any pre-existing BIN, then create fresh.
-    let _ = azos_fs::fat32_unlink_path(bin_path);
+    // `O_TRUNC` drops any pre-existing BIN.
     let mut dst_fdt = azos_fs::ScratchFds::new();
     let dst_fd = azos_fs::vfs_open(&mut dst_fdt, bin_path,
         azos_fs::O_WRONLY | azos_fs::O_CREAT | azos_fs::O_TRUNC);
@@ -179,7 +178,7 @@ fn ota_promote_tmp_to_bin(tmp_path: &[u8], bin_path: &[u8]) -> bool {
 
     // Best-effort unlink of the staging file. If it fails the next OTA
     // attempt will TRUNC it, so it's not a hard error.
-    let _ = azos_fs::fat32_unlink_path(tmp_path);
+    let _ = azos_fs::vfs_unlink(tmp_path);
 
     true
 }
@@ -449,7 +448,7 @@ fn cmd_ota_recv(port: u16) {
 
     if remaining > 0 {
         azos_drv_sys::kconsoleln!("[OTA] INCOMPLETE — deleting partial .TMP");
-        let _ = azos_fs::fat32_unlink_path(target_path);
+        let _ = azos_fs::vfs_unlink(target_path);
         continue 'session;
     }
 
@@ -459,7 +458,7 @@ fn cmd_ota_recv(port: u16) {
         azos_drv_sys::kconsoleln!("[OTA] CRC MISMATCH: computed={:#010x} expected={:#010x}",
             computed_crc, header.image_crc32);
         azos_drv_sys::kconsoleln!("[OTA] Deleting corrupt .TMP");
-        let _ = azos_fs::fat32_unlink_path(target_path);
+        let _ = azos_fs::vfs_unlink(target_path);
         continue 'session;
     }
 
@@ -556,7 +555,7 @@ fn cmd_ota_recv(port: u16) {
                 "[OTA] REFUSED: sign the image with tools/sign/sign_ota.py --fw-version <N> \
                  and place the sidecar at /KERN_{}.SIG (FAT32 volume root) before retrying",
                 if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' });
-            let _ = azos_fs::fat32_unlink_path(target_path);
+            let _ = azos_fs::vfs_unlink(target_path);
             continue 'session;
         }
 
@@ -590,7 +589,7 @@ fn cmd_ota_recv(port: u16) {
                  deleting .TMP",
                 if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' },
                 auth_fw_version, current_meta.min_fw_version);
-            let _ = azos_fs::fat32_unlink_path(target_path);
+            let _ = azos_fs::vfs_unlink(target_path);
             continue 'session;
         }
         azos_drv_sys::kconsoleln!(

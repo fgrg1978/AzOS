@@ -139,7 +139,7 @@ fn a_fat32_file_fills_and_writes_back_by_page_and_does_not_lengthen_the_file() {
         super::swap_medium(build(&Geom::default()));
         assert_eq!(fat32::fat32_mount(), Ok(()));
         let name83 = *b"PAGES   BIN";
-        assert_eq!(fat32::fat32_write_file(&name83, &bytes(2 * g + 100)), Ok(()));
+        assert_eq!(crate::root_io::write_file(&name83, &bytes(2 * g + 100)), Ok(()));
         let key = FAT.key_for(b"pages.bin").expect("a legal 8.3 name");
         rows(&FAT, &key, g, &|| FAT.stat(&key).expect("the file is there").size);
     }

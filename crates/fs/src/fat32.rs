@@ -5,7 +5,7 @@
 /// Mounts a FAT32 volume on VirtIO block device and provides read AND write
 /// file access — the file-level API below (`fat32_open`/`fat32_write`/
 /// `fat32_seek`/`fat32_close`) and the root-level write helpers
-/// (`fat32_write_file`, journal, cluster allocation) are the write half.
+/// (`write_file_at_in`, journal, cluster allocation) are the write half.
 /// "read-only (read/write could be added in the future)" described an
 /// earlier state of this file; roughly 1,400 lines of write path have been
 /// added since.
@@ -238,8 +238,8 @@ const JOURNAL_COMMITTED: u8 = 0x02;
 
 /// Journal operation types.
 ///
-/// **1 and 2 are RESERVED, not free.** Neither is ever written: the writers are `fat32_write_file` (`WRITE_DIR`) and
-/// `fat32_unlink_root` (`UNLINK`). `ALLOC` also had a recovery arm that
+/// **1 and 2 are RESERVED, not free.** Neither is ever written: the writers are `write_file_at_in` (`WRITE_DIR`) and
+/// `unlink_at` (`UNLINK`). `ALLOC` also had a recovery arm that
 /// obeyed it — an op the kernel never emits, acted on at mount, from a sector
 /// an adversary writes; see `fat32_journal_recover`. The arm is gone and the
 /// numbers stay declared, because a journal on a volume written by an older
@@ -253,9 +253,9 @@ const JOURNAL_OP_FREE: u8 = 2;
 const JOURNAL_OP_WRITE_DIR: u8 = 3;
 const JOURNAL_OP_UNLINK: u8 = 4;
 /// Compound "unlink old file + install new file" — a single journal record
-/// covering `fat32_write_file`'s overwrite path end to end.
+/// covering `write_file_at_in`'s overwrite path end to end.
 ///
-/// **Written by:** `fat32_write_file`, and only when `name83` already names
+/// **Written by:** `write_file_at_in`, and only when `name83` already names
 /// an existing file (the overwrite case). Written once, before the old
 /// file's chain is freed or its dirent touched at all.
 ///
@@ -263,12 +263,12 @@ const JOURNAL_OP_UNLINK: u8 = 4;
 /// `UNLINK` above — whose PENDING state is always discarded because nothing
 /// has been touched yet when they are written — a PENDING `OVERWRITE` entry
 /// IS acted on, because by the time it exists on disk the new chain is
-/// already fully allocated and written (see `fat32_write_file`), so there is
+/// already fully allocated and written (see `write_file_at_in`), so there is
 /// real work an interrupted crash may have left unfinished. See that
 /// function and the recovery arm below for why both replay steps are
 /// idempotent.
 const JOURNAL_OP_OVERWRITE: u8 = 5;
-/// `fat32_rename` over an existing file, ONE record. `dir_sector`/
+/// `rename_at` over an existing file, ONE record. `dir_sector`/
 /// `dir_offset`: the destination's dirent; `cluster`/`size`: the source's
 /// chain and size, which the destination takes; `fat_value`: the
 /// destination's old chain, freed. In `_reserved`: the source dirent's
@@ -461,7 +461,7 @@ fn fat32_journal_recover(v: &'static Vol) -> Result<(), ()> {
             // **Complete the interrupted overwrite — the fix for the
             // write-path audit's open finding.**
             //
-            // By construction (see `fat32_write_file`), this entry only
+            // By construction (see `write_file_at_in`), this entry only
             // ever reaches disk AFTER the new chain (`entry.cluster`,
             // `entry.size`) is fully allocated and written, and BEFORE the
             // old file (`entry.fat_value`'s chain, the dirent at
@@ -556,7 +556,7 @@ fn fat32_journal_recover(v: &'static Vol) -> Result<(), ()> {
             //
             // **And no production path ever writes `JOURNAL_OP_ALLOC`.**
             // Counted: the constant and this arm. The writers are
-            // `fat32_write_file` and `fat32_unlink_root`, which use
+            // `write_file_at_in` and `unlink_at`, which use
             // `WRITE_DIR` and `UNLINK`. An op type the kernel never emits had
             // exactly one possible author, and it was not the kernel.
             //
@@ -1608,7 +1608,7 @@ impl crate::bcache::BlockDev for BlkDev {
 // multi-sector runs (`wb_write_back`), from one of:
 //
 // * `device_flush` — every journal barrier, `fat32_fsync`, `fat32_sync*`,
-//   and `fat32_write_file`'s final flush: everything dirty goes out, then a
+//   and `write_file_at_in`'s final flush: everything dirty goes out, then a
 //   device flush. Every durability point of the write-through design is a
 //   `device_flush`, so each still returns only once its writes are durable.
 // * the `fs-wb` task (`fat32_writeback_tick`): by age
@@ -3649,16 +3649,6 @@ struct FName {
 }
 
 impl FName {
-    /// A file of the root directory.
-    fn root(v: &'static Vol, name83: &[u8; 11]) -> FName {
-        let mut path = [0u8; 13];
-        let n = name83_to_path(name83, &mut path);
-        let mut key = crate::vfs::ZEROED_KEY;
-        // Without the leading slash, as every key is.
-        key.bytes[..n - 1].copy_from_slice(&path[1..n]);
-        FName { dir: v.fat32.lock().root_cluster, name: *name83, key }
-    }
-
     /// The file a VFS key names: its directories walked from the root.
     /// `NotFound` when one of them is missing, `WrongType` when one is a file.
     fn of_key(v: &'static Vol, key: &crate::vfs::InodeKey) -> Result<FName, FsError> {
@@ -4578,16 +4568,8 @@ fn propagate_end_marker(
     Ok(())
 }
 
-/// [`fat32_unlink_root_on`] on the boot volume ([`BOOT`]).
-#[inline]
-pub fn fat32_unlink_root(name83: &[u8; 11]) -> Result<(), ()> {
-    fat32_unlink_root_on(&BOOT, name83)
-}
-
-/// Mark a root-directory entry as deleted (first byte = 0xE5). ([`unlink_at`]
-/// does it for a file in any directory.)
-///
-/// Uses journal for power-loss safety:
+/// Mark a file's directory entry deleted (first byte = 0xE5), in any
+/// directory, under the journal protocol:
 ///   1. Write journal (PENDING, op=UNLINK)
 ///   2. Barrier (device flush)
 ///   3. Mark directory entry deleted
@@ -4595,14 +4577,9 @@ pub fn fat32_unlink_root(name83: &[u8; 11]) -> Result<(), ()> {
 ///   5. Write journal (COMMITTED)
 ///   6. Clear journal
 ///
-/// Frees nothing: a caller that owns the chain frees it AFTER this returns
-/// (see [`fat32_unlink_path`]), so the dirent is gone from the medium
-/// before its clusters can be handed out again.
-pub fn fat32_unlink_root_on(v: &'static Vol, name83: &[u8; 11]) -> Result<(), ()> {
-    unlink_at(v, &FName::root(v, name83)).map(|_| ())
-}
-
-/// [`fat32_unlink_root`] for a file in any directory.
+/// Frees nothing: the caller frees the chain AFTER this returns, so the
+/// dirent is gone from the medium before its clusters can be handed out
+/// again (`Fat32Fs::unlink`).
 ///
 /// Answers the first cluster of the entry it removed, read from the entry
 /// under the mutation claim: the caller frees that chain and no other.
@@ -4711,43 +4688,24 @@ fn unlink_inner(v: &'static Vol, dir: u32, name83: &[u8; 11]) -> Result<u32, ()>
     Err(())
 }
 
-/// [`fat32_rename_on`] on the boot volume ([`BOOT`]).
-#[inline]
-pub fn fat32_rename(old_name83: &[u8; 11], new_name83: &[u8; 11]) -> Result<(), crate::vfs::FsErr> {
-    fat32_rename_on(&BOOT, old_name83, new_name83)
-}
-
-/// Rename a root-directory file, replacing `new_name83` if it already
-/// exists ([`rename_at`] does it for names in any directories) — what an OTA promotion needs (copy the staged image in under a
-/// temp name, verify it, then atomically become the live image's name)
-/// instead of writing the live name directly and having a failed
-/// verification take the live image down with it.
+/// Rename a file or directory, replacing the target if it is a file that
+/// exists: what an OTA promotion needs (stage under a temp name, verify, then
+/// atomically become the live name; `vfs::vfs_replace_file`).
 ///
 /// **Atomic, as far as FAT allows.** Over an existing file it is
 /// one journal record (`JOURNAL_OP_RENAME`): a cut leaves either the old
 /// destination with the source still present, or the new destination with
-/// the source gone — never both names on one chain, never neither, and the
+/// the source gone, never both names on one chain, never neither, and the
 /// destination's bytes are the old file's or the new one's, whole. To a new
 /// name it is an in-place rewrite of the source dirent's 8.3 name (one
-/// sector write). What it does NOT promise: durability (an fsync/sync makes
-/// it so). Together with an in-place write this is the atomic-replace recipe:
-/// write a temp file, fsync it, rename it over the live name
-/// (`vfs::vfs_replace_file`).
+/// sector write). Not promised: durability (an fsync/sync makes it so).
 ///
 /// **Across directories** a file takes the same one-record path: a name that
 /// is free is first made an empty entry in the target directory (a cut there
 /// leaves the source whole and an empty file under the new name), and the
-/// record then moves the chain onto it and deletes the source, so a cut never
-/// leaves both names on the chain nor neither. A directory is not moved
-/// across directories (`Unsupported`: its `..` would have to follow).
-pub fn fat32_rename_on(
-    v: &'static Vol, old_name83: &[u8; 11],
-    new_name83: &[u8; 11],
-) -> Result<(), crate::vfs::FsErr> {
-    rename_at(v, &FName::root(v, old_name83), &FName::root(v, new_name83))
-}
-
-/// [`fat32_rename`] for names in any directories.
+/// record then moves the chain onto it and deletes the source. A directory is
+/// not moved across directories (`Unsupported`: its `..` would have to
+/// follow).
 fn rename_at(v: &'static Vol, from: &FName, to: &FName) -> Result<(), crate::vfs::FsErr> {
     // A directory takes its files' keys with it (they are paths): everything
     // cached reaches the volume first and none of it is kept.
@@ -4878,7 +4836,7 @@ fn rename_inner(v: &'static Vol, from: &FName, to: &FName) -> Result<(), crate::
 
 /// Scan directory `dir` for `name83`'s dirent location, read-only.
 ///
-/// Split out of `fat32_unlink_root`'s scan so `fat32_write_file`'s overwrite
+/// Split out of `unlink_at`'s scan so `write_file_at_in`'s overwrite
 /// path can learn WHERE the old dirent lives before it commits to touching
 /// anything — the journal entry it writes needs that location as ground
 /// truth, recorded before the free/overwrite it is meant to make crash-safe.
@@ -4900,7 +4858,7 @@ fn find_dirent_location(v: &'static Vol, dir: u32, name83: &[u8; 11]) -> Result<
         for s in 0..spc {
             let mut sec_buf = [0u8; SECTOR_SIZE];
             // A read error ends the walk, as in
-            // `fat32_unlink_root`.
+            // `unlink_at`.
             if read_sector(v, first_sector + s, &mut sec_buf).is_err() {
                 if cfg!(feature = "fat-walk-read-error-canary") { continue; }
                 return Err(());
@@ -5001,14 +4959,8 @@ fn fat32_write_chain_from(v: &'static Vol, fc: u32, data: &[u8], bytes_per_clus:
     Ok(())
 }
 
-/// [`fat32_write_file_on`] on the boot volume ([`BOOT`]).
-#[inline]
-pub fn fat32_write_file(name83: &[u8; 11], data: &[u8]) -> Result<(), ()> {
-    fat32_write_file_on(&BOOT, name83, data)
-}
-
-/// Create or overwrite a file in the FAT32 root directory ([`write_file_at`]
-/// does it for a file in any directory).
+/// Create or overwrite a file, in any directory, as one journaled
+/// transaction, then make it durable with a final device flush.
 ///
 /// **Create** (no existing dirent for `name83`) uses the original six-step
 /// protocol, unchanged:
@@ -5041,15 +4993,6 @@ pub fn fat32_write_file(name83: &[u8; 11], data: &[u8]) -> Result<(), ()> {
 /// why replaying steps 3 and 4 is safe no matter how far the crashed attempt
 /// got. This is exactly the "journal the unlink and the create as one
 /// operation" fix the prior audit named as the remaining work.
-pub fn fat32_write_file_on(v: &'static Vol, name83: &[u8; 11], data: &[u8]) -> Result<(), ()> {
-    write_file_at(v, &FName::root(v, name83), data)
-}
-
-/// [`fat32_write_file`] for a file in any directory.
-fn write_file_at(v: &'static Vol, f: &FName, data: &[u8]) -> Result<(), ()> {
-    write_file_at_in(v, f, data, false)
-}
-
 fn write_file_at_in(v: &'static Vol, f: &FName, data: &[u8], only_new: bool) -> Result<(), ()> {
     write_file_journaled(v, f, data, only_new)?;
     // The whole-file write is complete on the device's side; make it durable
@@ -5075,24 +5018,13 @@ fn write_file_at_in(v: &'static Vol, f: &FName, data: &[u8], only_new: bool) -> 
     }
 }
 
-/// [`fat32_write_file_queued_on`] on the boot volume ([`BOOT`]).
-#[inline]
-pub fn fat32_write_file_queued(name83: &[u8; 11], data: &[u8]) -> Result<(), ()> {
-    fat32_write_file_queued_on(&BOOT, name83, data)
-}
-
-/// [`fat32_write_file`] without its final flush, under write-back: the
+/// [`write_file_at_in`] without its final flush, under write-back: the
 /// journaled create/overwrite is queued in the cache, its steps ordered by
 /// epochs, and returns without waiting on the device. A cut before the
-/// write-back leaves the old file or the new one, as for the durable call;
+/// write-back leaves the old file or the new one, as for the durable form;
 /// what is not promised is WHICH until an fsync/sync (or the `fs-wb` task's
-/// age bound) has run. The VFS proxy's close and fsync use it (fsync then
-/// flushes: `FileSystem::fsync`). Write-through: exactly `fat32_write_file`.
-pub fn fat32_write_file_queued_on(v: &'static Vol, name83: &[u8; 11], data: &[u8]) -> Result<(), ()> {
-    write_file_queued_at(v, &FName::root(v, name83), data)
-}
-
-/// [`fat32_write_file_queued`] for a file in any directory.
+/// age bound) has run. `Fat32Fs::write_all` and `create` use it. Write-through:
+/// exactly the durable form.
 fn write_file_queued_at(v: &'static Vol, f: &FName, data: &[u8]) -> Result<(), ()> {
     write_file_queued_at_in(v, f, data, false)
 }
@@ -5104,7 +5036,7 @@ fn write_file_queued_at_in(v: &'static Vol, f: &FName, data: &[u8], only_new: bo
     write_file_journaled(v, f, data, only_new)
 }
 
-/// The journaled create/overwrite protocol behind [`fat32_write_file`].
+/// The journaled create/overwrite protocol behind [`write_file_at_in`].
 ///
 /// `only_new`: an existing entry is left as it is (`Ok`), decided under the
 /// claim that makes the insert.
@@ -5142,7 +5074,7 @@ fn write_file_journaled_inner(v: &'static Vol, f: &FName, data: &[u8], prebuilt:
 
     // Read-only: is this an overwrite, and if so, where does the old dirent
     // live? Nothing is modified here — the old file is still fully intact
-    // after this block, whichever branch `fat32_write_file` takes below.
+    // after this block, whichever branch `write_file_at_in` takes below.
     let overwrite = match lookup_entry(v, f.dir, &f.name).map(|e| (e.cluster, e.size)) {
         Ok((old_cluster, old_size)) => match find_dirent_location(v, f.dir, &f.name) {
             Ok((dir_sector, dir_offset)) => Some((old_cluster, old_size, dir_sector, dir_offset)),
@@ -5320,27 +5252,6 @@ fn write_file_journaled_inner(v: &'static Vol, f: &FName, data: &[u8], prebuilt:
     fat32_journal_clear(v)
 }
 
-/// [`fat32_unlink_path_on`] on the boot volume ([`BOOT`]).
-#[inline]
-pub fn fat32_unlink_path(name: &[u8]) -> Result<(), ()> {
-    fat32_unlink_path_on(&BOOT, name)
-}
-
-/// Unlink a root-directory file by raw filename (e.g. `b"TEST.TXT"`).
-/// Marks the directory entry deleted, then frees its cluster chain.
-///
-/// That order, with `fat32_unlink_root`'s barrier after the dirent write:
-/// the chain used to be freed FIRST, so a power cut could leave the dirent
-/// on the medium over clusters the FAT already called free — the next
-/// allocation would cross-link them. Now the worst a cut leaves is a
-/// deleted dirent and a leaked chain.
-pub fn fat32_unlink_path_on(v: &'static Vol, name: &[u8]) -> Result<(), ()> {
-    let name83 = component_to_83(name).ok_or(())?;
-    let cluster = unlink_at(v, &FName::root(v, &name83))?;
-    if cluster >= 2 { fat32_free_chain_on(v, cluster); }
-    Ok(())
-}
-
 /// A whole-file change made behind the page cache's back (the direct
 /// `fat32_*` API: a journaled replace, an unlink, a rename): the pages cached
 /// under the name are not the file's bytes any more, dirty ones included,
@@ -5349,13 +5260,13 @@ pub fn fat32_unlink_path_on(v: &'static Vol, name: &[u8]) -> Result<(), ()> {
 ///
 /// Every public way to change a file's bytes or name, and what settles the
 /// cache (rows: `coherence_*` in `tests/host/fs-tests/src/l11b.rs`):
-/// * `fat32_write_file`, `fat32_write_file_queued`, `Fat32Fs::write_all`,
+/// * `write_file_at_in`, `Fat32Fs::write_all`,
 ///   `Fat32Fs::create`: all reach `write_file_journaled`, which forgets before
 ///   and after.
-/// * `fat32_unlink_root`, `fat32_unlink_path`, `Fat32Fs::unlink`,
+/// * `unlink_at`, `Fat32Fs::unlink`,
 ///   `Fat32Fs::rmdir`: forget before and after the dirent goes (the chain is
 ///   freed after, with no entry naming it).
-/// * `fat32_rename`: flushes the source, forgets the target and both names.
+/// * `rename_at`: flushes the source, forgets the target and both names.
 /// * `fat32_open` (a root file) and `fat32_read`/`fat32_write` on its handle:
 ///   `TRUNCATE` forgets; a read or write flushes before it touches the bytes,
 ///   and a write forgets after (`OpenFileEntry::cache_name`). `Fat32Fs::read_at`/`write_at` are the
@@ -6637,12 +6548,12 @@ fn open_at(v: &'static Vol, parent_cluster: u32, name83: &[u8; 11], flags: u32, 
     //
     // this used to free the chain FIRST and update the dirent
     // SECOND, with no journal covering the gap — the same "unlink old +
-    // install new" shape `fat32_write_file`'s overwrite path already
+    // install new" shape `write_file_at_in`'s overwrite path already
     // journals as `OVERWRITE`, just with the new side empty (cluster=0,
     // size=0). A crash between the free and the dirent update left a
     // dirent pointing at a chain the next allocation could hand to another
     // file — a cross-link, not merely a leak. Journaled the same way, in
-    // the same order `fat32_write_file`'s overwrite path and
+    // the same order `write_file_at_in`'s overwrite path and
     // `fat32_journal_recover`'s replay arm already agree on: write PENDING,
     // update the dirent, free the old chain, write COMMITTED, clear.
     if flags & open_flags::TRUNCATE != 0 && entry.size > 0 {
@@ -7520,7 +7431,7 @@ impl crate::vfs::FileSystem for Fat32Fs {
     }
 
     /// Deletes the directory entry and then frees the cluster chain, which
-    /// is what `fat32_unlink_path` does (see its doc for why in that order)
+    /// is what `Fat32Fs::unlink` does (see its doc for why in that order)
     /// — the same operation, entered with a key instead of a raw filename.
     #[inline]
     fn unlink(&self, key: &crate::vfs::InodeKey) -> Result<(), ()> {
@@ -7540,7 +7451,7 @@ impl crate::vfs::FileSystem for Fat32Fs {
     /// go to the file in place through the block cache, as on Linux — no
     /// whole-file proxy load on open and no journaled whole-file rewrite on
     /// close. A write is not atomic; an atomic replace is a temp file,
-    /// fsync, then `rename` over the live name (`fat32_rename`):
+    /// fsync, then `rename` over the live name (`rename_at`):
     /// `vfs::vfs_replace_file`.
     #[inline]
     fn streaming(&self) -> bool { !cfg!(feature = "fat-proxy-writes-canary") }
@@ -7882,7 +7793,7 @@ impl crate::vfs::FileSystem for Fat32Fs {
     }
 
     /// Within a directory or from one to another (a file; see
-    /// `fat32_rename`).
+    /// `rename_at`).
     fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), crate::vfs::FsErr> {
         let v = self.vol;
         let a = self.key_for(from).ok_or(crate::vfs::FsErr::Invalid)?;

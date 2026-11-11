@@ -24216,7 +24216,7 @@ PYEOF
     # see a missing ordering barrier. `fat-barrier-smoke` checks BARRIER.DAT
     # right after mount (journal recovery has run), then creates it (1400 B,
     # 3 clusters) and overwrites it (900 B, 2 clusters) through
-    # `fat32_write_file`, and parks. Boot 1 runs on a write-cache=on disk
+    # `FileSystem::write_all` and `fsync`, and parks. Boot 1 runs on a write-cache=on disk
     # behind `blklogwrites`; `blklog_crash_image.py --cuts` then lists, for
     # every flush epoch from the first PENDING journal record on, every
     # subset of that epoch's writes grouped by class (journal / FAT / root

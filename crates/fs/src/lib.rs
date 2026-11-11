@@ -51,7 +51,6 @@ pub use probe::inode_leak_probe;
 pub use fat32::{fat32_ktest_with_wb_claim, fat32_ktest_wb_waiters};
 pub use fat32::{
     fat32_mount, fat32_mount_report, MountReport, fat32_check, fat32_read_only, fat32_lookup_root, fat32_read_chain, fat32_mounted, fat32_ls_root,
-    fat32_write_file, fat32_unlink_root, fat32_unlink_path, fat32_rename,
     fat32_alloc_cluster, fat32_free_chain, fat32_sync,
     fat32_journal_idle, fat32_check_root_chain,
     fat32_locks_available, fat32_write_epoch,
@@ -59,7 +58,7 @@ pub use fat32::{
     fat32_writeback_tick, fat32_writeback_hooks, fat32_writeback_period_ms, fat32_wb_pass_here,
     // Claim priority donation (FX12): the scheduler's hooks and the canary.
     fat32_claim_pi_hooks, fat32_canary_claim_no_donate, ClaimPiHooks,
-    fat32_writeback_dirty, fat32_set_writeback, fat32_writeback_now, fat32_write_file_queued,
+    fat32_writeback_dirty, fat32_set_writeback, fat32_writeback_now,
     // io_ring OP_FSYNC (K1): flush tickets served by the `fs-wb` task.
     fat32_flush_request, fat32_flush_done, fat32_flush_service,
     // File-level API (phase AS).
