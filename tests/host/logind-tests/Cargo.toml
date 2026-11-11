@@ -8,6 +8,14 @@ description = "Host-side tests for the console login: the Login object and the c
 
 # Run with:  cd tests/host/logind-tests && cargo test --release
 
+[features]
+# `daemon.rs`: the credential is not overwritten after the kernel judged it, so
+# `the_credential_is_overwritten_whatever_the_verdict` goes red.
+logind-keep-credential-canary = []
+# `daemon.rs`: a grant the shell did not spend is left armed, so
+# `a_shell_that_does_not_start_leaves_no_grant_armed` goes red.
+logind-keep-grant-canary = []
+
 [dependencies]
 azos_idl = { path = "../../../crates/core/idl" }
 azos_login = { path = "../../../userspace/lib/login" }

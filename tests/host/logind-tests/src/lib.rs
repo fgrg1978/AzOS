@@ -120,6 +120,8 @@ mod service {
         verified: Vec<([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS])>,
         started: Vec<Vec<u8>>,
         stopped: Vec<u32>,
+        /// Grants dropped for a shell that did not start.
+        dropped: u32,
         gone: bool,
         /// The shell survives the forced stop.
         stuck: bool,
@@ -137,6 +139,7 @@ mod service {
                 verified: vec![],
                 started: vec![],
                 stopped: vec![],
+                dropped: 0,
                 gone: false,
                 stuck: false,
                 locked: None,
@@ -159,6 +162,9 @@ mod service {
         fn start_session(&mut self, name: &[u8]) -> Result<u32, isize> {
             self.started.push(name.to_vec());
             self.spawn
+        }
+        fn drop_grant(&mut self) {
+            self.dropped += 1;
         }
         fn stop_session(&mut self, tid: u32) -> bool {
             self.stopped.push(tid);
@@ -279,6 +285,47 @@ mod service {
         assert_eq!(c.login(alice(), cred()).unwrap(), status::NO_SESSION);
         assert_eq!(c.state().unwrap(), state::LOCKED);
         assert!(d.borrow().k.said.iter().any(|l| l.contains("did not start")));
+    }
+
+    /// A credential that was admitted and whose shell did not start leaves no
+    /// grant armed on the service's Domain, where a later, unrelated spawn
+    /// could find it; one whose shell started leaves none to drop (the spawn
+    /// spent it).
+    ///
+    /// **Canary.** `logind-keep-grant-canary`: the grant is left armed.
+    #[test]
+    fn a_shell_that_does_not_start_leaves_no_grant_armed() {
+        let mut s = Stand::new(true);
+        s.spawn = Err(-13);
+        let d = RefCell::new(Daemon::new(s));
+        let mut c = LoginClient::new(Loop(&d));
+        assert_eq!(c.login(alice(), cred()).unwrap(), status::NO_SESSION);
+        assert_eq!(d.borrow().k.dropped, 1);
+        let d = RefCell::new(Daemon::new(Stand::new(true)));
+        assert_eq!(LoginClient::new(Loop(&d)).login(alice(), cred()).unwrap(), status::STARTED);
+        assert_eq!(d.borrow().k.dropped, 0);
+    }
+
+    /// The credential the service was handed is overwritten once the kernel has
+    /// judged it, whatever the verdict, and when the service does not even ask.
+    ///
+    /// **Canary.** `logind-keep-credential-canary`: the words stay.
+    #[test]
+    fn the_credential_is_overwritten_whatever_the_verdict() {
+        for (verdict, spawn) in [(Ok(1), Ok(77)), (Err(1), Ok(77)), (Err(outcome::NOT_READY), Ok(77)), (Ok(1), Err(-13))] {
+            let mut s = Stand::new(true);
+            s.verdict = verdict;
+            s.spawn = spawn;
+            let mut d = Daemon::new(s);
+            let mut c = cred();
+            d.login_from(alice(), &mut c);
+            assert_eq!(c, [0; CREDENTIAL_WORDS], "{verdict:?}");
+        }
+        // A login the service turns away without asking the kernel.
+        let mut d = Daemon::new(Stand::new(false));
+        let mut c = cred();
+        assert_eq!(d.login_from(alice(), &mut c), status::NOT_NOW);
+        assert_eq!(c, [0; CREDENTIAL_WORDS]);
     }
 
     /// `end` stops the shell once and is idempotent; a shell that exited on

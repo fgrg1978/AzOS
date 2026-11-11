@@ -9,7 +9,8 @@
 //! "locked" and "cannot start".
 //!
 //! One session at a time. The service keeps its TID and nothing else about it:
-//! no name, no credential, no root (the kernel's Domain has those).
+//! no name, no credential, no root (the kernel's Domain has those). The
+//! credential it is handed is overwritten once the kernel has judged it.
 
 use azos_login::{ended, state, status, unpack_name, Login, NAME_MAX, NAME_WORDS, CREDENTIAL_WORDS};
 
@@ -33,6 +34,10 @@ pub trait Kernel {
     /// Start the shell for the user `name` as a session (`SPAWN_F_USER`,
     /// spending the grant): the shell's TID, else a negative errno.
     fn start_session(&mut self, name: &[u8]) -> Result<u32, isize>;
+    /// Drop the one-shot grant `verify` armed and the shell did not spend (the
+    /// kernel's `login_drop`): an admitted credential whose shell did not start
+    /// must not leave a grant for a later spawn to find.
+    fn drop_grant(&mut self);
     /// Stop the shell `tid` and everything beneath it, and reap it. `true`
     /// when it is gone; `false` when it survived the forced stop.
     fn stop_session(&mut self, tid: u32) -> bool;
@@ -75,21 +80,31 @@ impl<K: Kernel> Daemon<K> {
     }
 }
 
-impl<K: Kernel> Login for Daemon<K> {
-    fn state(&self) -> u32 {
-        match (self.enrolled, self.session) {
-            (false, _) => state::OPEN,
-            (true, None) => state::LOCKED,
-            (true, Some(_)) => state::SESSION,
-        }
+/// Overwrite `words` so that the compiler cannot take the stores for dead.
+fn wipe(words: &mut [u64]) {
+    if cfg!(feature = "logind-keep-credential-canary") {
+        return;
     }
+    for w in words.iter_mut() {
+        // SAFETY: `w` is a live, aligned, uniquely borrowed element of `words`.
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
 
-    fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS]) -> u32 {
+impl<K: Kernel> Daemon<K> {
+    /// [`Login::login`] on a credential the service owns: it is overwritten
+    /// before this returns, whatever the verdict, so the words do not stay on
+    /// the stack or in the request's buffer for the next thing that reads
+    /// that memory.
+    pub fn login_from(&mut self, user: [u64; NAME_WORDS], credential: &mut [u64; CREDENTIAL_WORDS]) -> u32 {
         self.reap();
         if !self.enrolled || self.session.is_some() {
+            wipe(credential);
             return status::NOT_NOW;
         }
-        let verdict = self.k.verify(user, credential);
+        let verdict = self.k.verify(user, *credential);
+        wipe(credential);
         let mut name = [0u8; NAME_MAX];
         let len = unpack_name(&user, &mut name);
         match verdict {
@@ -99,6 +114,9 @@ impl<K: Kernel> Login for Daemon<K> {
                     status::STARTED
                 }
                 Err(_) => {
+                    if !cfg!(feature = "logind-keep-grant-canary") {
+                        self.k.drop_grant();
+                    }
                     self.k.say("[logind] the credential was admitted but the shell did not start\n");
                     status::NO_SESSION
                 }
@@ -106,6 +124,20 @@ impl<K: Kernel> Login for Daemon<K> {
             Err(outcome::NOT_READY) => status::NOT_READY,
             Err(_) => status::REFUSED,
         }
+    }
+}
+
+impl<K: Kernel> Login for Daemon<K> {
+    fn state(&self) -> u32 {
+        match (self.enrolled, self.session) {
+            (false, _) => state::OPEN,
+            (true, None) => state::LOCKED,
+            (true, Some(_)) => state::SESSION,
+        }
+    }
+
+    fn login(&mut self, user: [u64; NAME_WORDS], mut credential: [u64; CREDENTIAL_WORDS]) -> u32 {
+        self.login_from(user, &mut credential)
     }
 
     fn end(&mut self) -> u32 {
