@@ -300,16 +300,16 @@ use azos_ipc::cap::targets::Endpoint as EpTarget;
 type Verdict = Result<(), &'static str>;
 
 /// A decoded 16-byte port event: (key, source type, code).
-type Ev = (u64, u8, u16);
+pub(crate) type Ev = (u64, u8, u16);
 
-fn decode(b: &[u8; 16]) -> Ev {
+pub(crate) fn decode(b: &[u8; 16]) -> Ev {
     let key = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
     let c = azos_abi::syscall_nr::PORT_EVENT_CODE_OFFSET;
     (key, b[8], u16::from_le_bytes([b[c], b[c + 1]]))
 }
 
 /// One event from `port`, without blocking.
-fn poll(port: u64) -> Option<Ev> {
+pub(crate) fn poll(port: u64) -> Option<Ev> {
     let mut buf = [0u8; 16];
     let mut out = SyscallOut::new();
     (dispatch(SYS_INVOKE, [port, INVOKE_REGS | PORT_POLL as u64, buf.as_mut_ptr() as u64, 0, 0, 0], &mut out) == 16)
@@ -317,7 +317,7 @@ fn poll(port: u64) -> Option<Ev> {
 }
 
 /// Wait up to `ms` for an event on `port`: `None` when the time passed.
-fn wait_event(port: u64, ms: u64) -> Option<Ev> {
+pub(crate) fn wait_event(port: u64, ms: u64) -> Option<Ev> {
     let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
     let mut buf = [0u8; 16];
     let mut out = SyscallOut::new();
@@ -325,7 +325,7 @@ fn wait_event(port: u64, ms: u64) -> Option<Ev> {
     (rc == 16).then(|| decode(&buf))
 }
 
-fn bind(port: u64, ty: u64, src: u64, key: u64) -> i64 {
+pub(crate) fn bind(port: u64, ty: u64, src: u64, key: u64) -> i64 {
     bind_at(port, ty, src, key, 0)
 }
 
@@ -336,7 +336,7 @@ fn bind_at(port: u64, ty: u64, src: u64, key: u64, w3: u64) -> i64 {
 }
 
 /// A new port in the current task's table, as a raw handle.
-fn new_port() -> Result<u64, &'static str> {
+pub(crate) fn new_port() -> Result<u64, &'static str> {
     let me = azos_sched::current_task_tid();
     azos_ipc::port::port_create_cap(me).map(|c| c.raw().0 as u64).ok_or("no port slot free")
 }

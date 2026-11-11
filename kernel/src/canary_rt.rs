@@ -490,6 +490,16 @@ pub(crate) const NAMES: &[&str] = &[
     // ipc_v2.rs `sys_ipc_reply_v2`: no answer carries MSG_LATE and none writes
     // the late record (ktest `ipc_late_answer_says_so`).
     "ipc-late-canary",
+    // ipc_v2.rs `chain_deadline_soft`, ioring_ops.rs `idl_call`: a hosted call or ring
+    // entry under an expired deadline is refused before the effect gate (ktest
+    // `ipc_chain_stop_lands_under_an_expired_ceiling`).
+    "ipc-hosted-chain-canary",
+    // dispatch.rs `fast_ipc_reply_words`: the register reply answers a call with a
+    // ceiling (ktest `ipc_chain_register_reply_of_a_deadline_call_is_refused`).
+    "ipc-reg-reply-canary",
+    // crates/core/ipc/src/fastcall.rs `post_canceled`: a withdrawn call's server is not told
+    // (ktest `ipc_chain_cancel_notice_reaches_the_server`).
+    "ipc-cancel-notice-canary",
     // crates/core/sched/src/rt.rs `budget_on`: a server's budget per call is not
     // enforced (ktest `ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget`).
     "ipc-budget-canary",

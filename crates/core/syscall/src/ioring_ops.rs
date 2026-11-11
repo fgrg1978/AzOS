@@ -246,6 +246,12 @@ fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline
     // The pass's deadline is the call's, whatever its state: never a reason to refuse
     // here (a stop must land); the effect gate holds an effect to what is left.
     let deadline = if azos_limits::IPC_DEADLINE_CHAIN { deadline } else { 0 };
+    if deadline != 0 && crate::ipc_v2::hosted_refuse() {
+        let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
+        if deadline <= now {
+            return Err(errno(Errno::EDEADLINE));
+        }
+    }
     let mut d = MsgDesc { version: MSG_VERSION, n_words: n as u8, deadline, ..MsgDesc::default() };
     d.words[..n].copy_from_slice(&req[..n]);
     let mut out = MsgDesc::default();

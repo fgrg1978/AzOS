@@ -288,6 +288,17 @@ pub(crate) fn install_sched_hooks() {
     if canary!("ipc-chain-canary") {
         azos_syscall::ipc_v2::canary_chain_off();
     }
+    // Runtime canaries: a hosted call or ring entry under an expired deadline is refused
+    // before the gate; the register reply answers a deadline call.
+    if canary!("ipc-hosted-chain-canary") {
+        azos_syscall::ipc_v2::canary_hosted_refuse();
+    }
+    if canary!("ipc-reg-reply-canary") {
+        azos_syscall::ipc_v2::canary_reg_reply();
+    }
+    if canary!("ipc-cancel-notice-canary") {
+        azos_ipc::fastcall::canary_no_cancel_notice();
+    }
     // Runtime canary: an answer after the ceiling of its call is not late.
     if canary!("ipc-late-canary") {
         azos_syscall::ipc_v2::canary_late_off();

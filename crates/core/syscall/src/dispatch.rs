@@ -886,7 +886,7 @@ fn fast_ipc_reply_words(handle: u64, words: [u64; 4]) -> i64 {
     // cannot land on a live slot.
     // A call that carries a deadline is answered with the descriptor form: only that
     // reply can say the answer is late (`MSG_LATE`, one record).
-    if azos_ipc::fastcall::ceiling_of(handle).is_some() {
+    if azos_ipc::fastcall::ceiling_of(handle).is_some() && !crate::ipc_v2::reg_reply_allowed() {
         return -1;
     }
     let replier_tid = azos_sched::current_task_tid();

@@ -499,7 +499,9 @@ fn chain_deadline_soft(
 ) -> Result<u64, Chain> {
     match fastcall::held(caller_idx, caller_tid) {
         Held::Live { ceiling, .. } if !CANARY_CHAIN_OFF.load(core::sync::atomic::Ordering::Relaxed) => {
-            if hosted {
+            if hosted_refuse() {
+                crate::ipc_deadline::chain(now, asked, ceiling, caller_tid, server)
+            } else if hosted {
                 crate::ipc_deadline::for_hosted(now, asked, ceiling, caller_tid, server)
             } else {
                 crate::ipc_deadline::for_kernel(now, asked, ceiling, caller_tid, server)
@@ -507,6 +509,35 @@ fn chain_deadline_soft(
         }
         _ => Ok(asked),
     }
+}
+
+/// Runtime canary `ipc-hosted-chain-canary`: a hosted or kernel-origin call goes back to
+/// the refusing chain rule, and an io_ring entry under an expired pass deadline is
+/// refused `-EDEADLINE` before the gate (the behaviour of the first version).
+static CANARY_HOSTED_REFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `ipc-hosted-chain-canary` canary (boot only).
+pub fn canary_hosted_refuse() {
+    CANARY_HOSTED_REFUSE.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Is the hosted-refusal canary armed?
+pub fn hosted_refuse() -> bool {
+    CANARY_HOSTED_REFUSE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runtime canary `ipc-reg-reply-canary`: the register-form reply answers a call that
+/// carries a ceiling instead of refusing it.
+static CANARY_REG_REPLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `ipc-reg-reply-canary` canary (boot only).
+pub fn canary_reg_reply() {
+    CANARY_REG_REPLY.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// May the register-form reply answer a call with a ceiling (canary only)?
+pub(crate) fn reg_reply_allowed() -> bool {
+    CANARY_REG_REPLY.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 static CANARY_CHAIN_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

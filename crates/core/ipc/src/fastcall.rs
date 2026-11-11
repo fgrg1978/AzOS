@@ -466,6 +466,20 @@ pub fn wait_state(handle: u64, caller_tid: u32) -> FastIpcWait {
     }
 }
 
+static CANARY_NO_CANCEL_NOTICE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `ipc-cancel-notice-canary` runtime canary (boot only): a withdrawn call's server
+/// is not told.
+pub fn canary_no_cancel_notice() {
+    CANARY_NO_CANCEL_NOTICE.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn post_canceled(ep: usize, h: u64) {
+    if !CANARY_NO_CANCEL_NOTICE.load(core::sync::atomic::Ordering::Relaxed) {
+        crate::endpoint::post_call_notice(ep, h, CODE_CANCELED);
+    }
+}
+
 /// `caller_tid` leaves its call `handle` without an answer.
 ///
 /// The call is withdrawn and the record freed (the caller's next call needs
@@ -476,7 +490,7 @@ pub fn abandon(handle: u64, caller_tid: u32) -> Abandoned {
     let served = ep_queue::handle_rec(handle).and_then(ep_queue::in_service_call).filter(|&(_, h)| h == handle);
     let a = ep_queue::abandon(handle, caller_tid);
     if let Some((ep, h)) = served {
-        crate::endpoint::post_call_notice(ep, h, CODE_CANCELED);
+        post_canceled(ep, h);
     }
     if let Some(idx) = azos_sched::idx_for_tid(caller_tid) {
         Edge::leave(idx);
@@ -497,7 +511,7 @@ pub fn release_all(tid: u32) {
     let Some(c) = ep_queue::release_caller(idx, tid) else { return };
     // A call its server holds: cancelled for it (see [`abandon`]).
     if let Some((ep, h)) = served.filter(|&(_, h)| h == c.handle) {
-        crate::endpoint::post_call_notice(ep, h, CODE_CANCELED);
+        post_canceled(ep, h);
     }
     // A dying client leaves its call edge; nobody else is left to.
     Edge::leave(idx);

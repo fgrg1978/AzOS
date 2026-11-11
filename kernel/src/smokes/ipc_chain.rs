@@ -29,6 +29,18 @@
 //!   the actuator (the deadline reached the last hop), and every flood refusal
 //!   carries a receipt whose counter-offer, taken, is admitted. Canary
 //!   `canary=ipc-chain-canary`: the actuator reads no deadline, `not ok`.
+//! * `ipc_chain_register_reply_of_a_deadline_call_is_refused`: the register-form reply
+//!   to a call that carries a deadline returns -1 and leaves it accepted; the
+//!   descriptor reply answers it. Canary `canary=ipc-reg-reply-canary`: the register
+//!   reply answers it, `not ok`.
+//! * `ipc_chain_cancel_notice_reaches_the_server`: a caller whose call a server holds
+//!   is withdrawn (its exit hook) and the server's port gets a call notice with code
+//!   ECANCELED.
+//! * `ipc_chain_stop_lands_under_an_expired_ceiling`: a server holding a call whose
+//!   ceiling has passed calls the motor interface through `SYS_IPC_CALL` and through
+//!   an io_ring `OP_CALL`: a stop lands, a drive is refused by the gate with a
+//!   `Rule::EffectDeadline` record. Canary `canary=ipc-hosted-chain-canary`: the
+//!   stop is refused `-EDEADLINE` before the gate, `not ok`.
 //! * `ipc_chain_server_death_ends_the_warrant`: a server dies holding the
 //!   warrant of a deadline call: the caller gets `-EPEERDIED` and the dead
 //!   server holds no live warrant.
@@ -143,6 +155,17 @@ fn ch_client(_: usize) {
     CH_CLIENT_RC.store(rc, Ordering::Release);
 }
 
+/// The timing tests assert microsecond margins that only a deterministic clock keeps. The gate runs
+/// them at one hart under `-icount shift=0,sleep=off`; with more harts online (the real-time sweep)
+/// they report a skip instead of a verdict the host's load would decide.
+fn deterministic_clock() -> Result<(), &'static str> {
+    let online = (0..azos_percpu::nr_cpu_ids()).filter(|&c| azos_percpu::cpu_online(c)).count();
+    if online > 1 {
+        return azos_ktest::skip!("timing margins need one hart on a deterministic clock (gate: -icount shift=0,sleep=off)");
+    }
+    Ok(())
+}
+
 azos_ktest::ktest_late! {
     fn ipc_chain_holds_a_nested_call_to_the_ceiling() {
         for k in (0..HOPS).rev() {
@@ -254,6 +277,7 @@ fn late_client(_: usize) {
 
 azos_ktest::ktest_late! {
     fn ipc_late_answer_says_so() {
+        deterministic_clock()?;
         let records_before = late_records();
         azos_sched::task_create_affinity("r1-late-srv", late_server, 0, PRIO, -1);
         crate::ktest::wait("the server never claimed its endpoint", || LATE_READY.load(Ordering::Acquire))?;
@@ -451,6 +475,7 @@ fn bud_root(_: usize) {
 
 azos_ktest::ktest_late! {
     fn ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget() {
+        deterministic_clock()?;
         if !azos_limits::IPC_CALL_BUDGET_ENFORCE {
             return Err("Kconfig IPC_CALL_BUDGET_ENFORCE is off in this ktest kernel");
         }
@@ -687,6 +712,7 @@ fn dm_loop(_: usize) {
 
 azos_ktest::ktest_late! {
     fn ipc_chain_demonstrator() {
+        deterministic_clock()?;
         azos_sched::task_create_affinity("r1-dm-act", dm_act, 0, BUD_SERVER_PRIO, 0);
         crate::ktest::wait("the actuator never claimed its endpoint", || DM_ACT_READY.load(Ordering::Acquire))?;
         azos_sched::task_create_affinity("r1-dm-filter", dm_filter, 0, BUD_SERVER_PRIO, 0);
@@ -724,6 +750,271 @@ azos_ktest::ktest_late! {
         }
         if taken == 0 {
             return Err("an offer, taken, was not admitted");
+        }
+        Ok(())
+    }
+}
+
+// ── The register reply of a deadline call ───────────────────────────────────
+
+const RR_EP: &[u8] = b"r1.regreply";
+static RR_READY: AtomicBool = AtomicBool::new(false);
+static RR_REG: AtomicI64 = AtomicI64::new(NOT_YET);
+static RR_DESC: AtomicI64 = AtomicI64::new(NOT_YET);
+static RR_CLIENT: AtomicI64 = AtomicI64::new(NOT_YET);
+
+fn rr_server(_: usize) {
+    if !serve(RR_EP) {
+        return;
+    }
+    RR_READY.store(true, Ordering::Release);
+    let mut m = MsgDesc::default();
+    let mut out = SyscallOut::new();
+    let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+    if h < 0 {
+        return;
+    }
+    // Register form: a1 = 0, reply words in a2..a5.
+    RR_REG.store(dispatch(SYS_IPC_REPLY, [h as u64, 0, 1, 2, 3, 4], &mut out), Ordering::Release);
+    let r = desc(0x55, 0);
+    RR_DESC.store(dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out), Ordering::Release);
+}
+
+fn rr_client(_: usize) {
+    let Some(ep) = client_cap(RR_EP) else {
+        RR_CLIENT.store(-12345, Ordering::Release);
+        return;
+    };
+    let mut m = desc(1, now_ns() + 2_000_000_000);
+    let mut out = SyscallOut::new();
+    let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    RR_CLIENT.store(if rc == 0 { m.words[0] as i64 } else { rc }, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_chain_register_reply_of_a_deadline_call_is_refused() {
+        azos_sched::task_create_affinity("r1-rr-srv", rr_server, 0, PRIO, -1);
+        crate::ktest::wait("the server never claimed its endpoint", || RR_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("r1-rr-cli", rr_client, 0, PRIO, -1);
+        crate::ktest::wait("the call was never answered", || RR_CLIENT.load(Ordering::Acquire) != NOT_YET)?;
+        crate::ktest::wait("the server never finished", || RR_DESC.load(Ordering::Acquire) != NOT_YET)?;
+        if RR_REG.load(Ordering::Acquire) != -1 {
+            return Err("the register-form reply answered a call that carries a deadline");
+        }
+        if RR_DESC.load(Ordering::Acquire) != 0 || RR_CLIENT.load(Ordering::Acquire) != 0x55 {
+            return Err("the descriptor reply did not answer it afterwards");
+        }
+        Ok(())
+    }
+}
+
+// ── The cancel notice ───────────────────────────────────────────────────────
+
+const CN_EP: &[u8] = b"r1.cancel";
+const CN_KEY: u64 = 0xC4_0001;
+static CN_READY: AtomicBool = AtomicBool::new(false);
+static CN_HELD: AtomicBool = AtomicBool::new(false);
+static CN_CLIENT_TID: AtomicU64 = AtomicU64::new(0);
+static CN_EVENT: AtomicU64 = AtomicU64::new(u64::MAX);
+static CN_DONE: AtomicBool = AtomicBool::new(false);
+static CN_RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// Holds a deadline call with a port bound to its endpoint; once the test has
+/// withdrawn the caller, reads the notice and wakes the caller.
+fn cn_server(_: usize) {
+    let me = azos_sched::current_task_tid();
+    let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, CN_EP) else { return };
+    let Ok(port) = super::ipc_endpoint::new_port() else { return };
+    if super::ipc_endpoint::bind(port, azos_abi::syscall_nr::PORT_SRC_ENDPOINT, cap.raw().0 as u64, CN_KEY) != 0 {
+        return;
+    }
+    CN_READY.store(true, Ordering::Release);
+    let mut m = MsgDesc::default();
+    let mut out = SyscallOut::new();
+    let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+    if h < 0 {
+        return;
+    }
+    CN_HELD.store(true, Ordering::Release);
+    while !CN_RELEASED.load(Ordering::Acquire) {
+        sleep_ms(2);
+    }
+    if let Some((key, ty, code)) = super::ipc_endpoint::wait_event(port, 500) {
+        CN_EVENT.store(key << 32 | (ty as u64) << 16 | code as u64, Ordering::Release);
+    }
+    // The withdrawn caller is still blocked: wake it so it returns.
+    azos_sched::wait::wake_fast_ipc_client_tid(CN_CLIENT_TID.load(Ordering::Acquire) as u32, h as u64);
+    CN_DONE.store(true, Ordering::Release);
+}
+
+fn cn_client(_: usize) {
+    let Some(ep) = client_cap(CN_EP) else { return };
+    CN_CLIENT_TID.store(azos_sched::current_task_tid() as u64, Ordering::Release);
+    let mut m = desc(1, now_ns() + 2_000_000_000);
+    let mut out = SyscallOut::new();
+    let _ = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_chain_cancel_notice_reaches_the_server() {
+        azos_sched::task_create_affinity("r1-cn-srv", cn_server, 0, PRIO, -1);
+        crate::ktest::wait("the server never bound its port", || CN_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("r1-cn-cli", cn_client, 0, PRIO, -1);
+        crate::ktest::wait("the server never took the call", || CN_HELD.load(Ordering::Acquire))?;
+        // The caller's exit hook: its call is withdrawn and the server is told.
+        azos_ipc::fastcall::release_all(CN_CLIENT_TID.load(Ordering::Acquire) as u32);
+        CN_RELEASED.store(true, Ordering::Release);
+        crate::ktest::wait("the server never finished", || CN_DONE.load(Ordering::Acquire))?;
+        let e = CN_EVENT.load(Ordering::Acquire);
+        let want = CN_KEY << 32 | (azos_abi::syscall_nr::PORT_EVENT_CALL_NOTICE as u64) << 16 | Errno::ECANCELED as u64;
+        if e == want { Ok(()) } else { Err("no call notice with code ECANCELED reached the server's port") }
+    }
+}
+
+// ── A stop under an expired ceiling ─────────────────────────────────────────
+
+const SL_EP: &[u8] = b"r1.stoplands";
+const MOTOR_ID: u32 = azos_devif::motor::MOTOR_ID;
+/// The IDL request header word: interface, level, op (`azos_idl::header`).
+const fn header(id: u32, level: u16, op: u16) -> u64 {
+    ((id as u64) << 32) | ((level as u64) << 16) | op as u64
+}
+const OP_SPEED: u16 = 1;
+const OP_DRIVE: u16 = 2;
+static SL_READY: AtomicBool = AtomicBool::new(false);
+static SL_DONE: AtomicBool = AtomicBool::new(false);
+/// What the server saw: 0 = nothing, else a step reached (see the checks).
+static SL_STEP: AtomicU64 = AtomicU64::new(0);
+static SL_RC: [AtomicI64; 4] = [const { AtomicI64::new(NOT_YET) }; 4];
+static SL_STATUS: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
+static SL_RECORDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SL_TID: AtomicU64 = AtomicU64::new(0);
+
+fn effect_deadline_records(tid: u32) -> u64 {
+    let mut n = 0;
+    azos_decision::for_each(|r| {
+        if r.rule == azos_decision::Rule::EffectDeadline as u8 && r.subject == tid {
+            n += 1;
+        }
+    });
+    n
+}
+
+fn motor_call(ep: u64, op: u16, a: u64, b: u64, n: u8) -> (i64, u64) {
+    let mut m = MsgDesc { version: MSG_VERSION, n_words: n, ..MsgDesc::default() };
+    m.words[0] = header(MOTOR_ID, 1, op);
+    m.words[1] = a;
+    m.words[2] = b;
+    let mut out = SyscallOut::new();
+    let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    (rc, m.words[0])
+}
+
+/// Takes a deadline call whose ceiling is 20 ms away, waits it out, then asks the motor
+/// interface for a stop and a drive: by `SYS_IPC_CALL` and by an io_ring `OP_CALL`
+/// pass under an expired deadline.
+fn sl_server(_: usize) {
+    let me = azos_sched::current_task_tid();
+    SL_TID.store(me as u64, Ordering::Release);
+    if !serve(SL_EP) {
+        return;
+    }
+    SL_READY.store(true, Ordering::Release);
+    let mut m = MsgDesc::default();
+    let mut out = SyscallOut::new();
+    let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+    if h < 0 {
+        return;
+    }
+    let Some(cap) = azos_ipc::endpoint::kernel_endpoint_cap(me, CapPerms::RW, azos_devif::key::MOTOR, 0) else {
+        SL_STEP.store(1, Ordering::Release);
+        SL_DONE.store(true, Ordering::Release);
+        return;
+    };
+    let ep = cap.raw().0 as u64;
+    while now_ns() <= m.deadline {
+        sleep_ms(5);
+    }
+    // 0: SYS_IPC_CALL stop; 1: SYS_IPC_CALL drive.
+    let r0 = effect_deadline_records(me);
+    let (rc, st) = motor_call(ep, OP_SPEED, 0, 0, 2);
+    SL_RC[0].store(rc, Ordering::Relaxed);
+    SL_STATUS[0].store(st, Ordering::Relaxed);
+    SL_RECORDS[0].store(effect_deadline_records(me) - r0, Ordering::Relaxed);
+    let r1 = effect_deadline_records(me);
+    let (rc, st) = motor_call(ep, OP_DRIVE, 0, 30, 3);
+    SL_RC[1].store(rc, Ordering::Relaxed);
+    SL_STATUS[1].store(st, Ordering::Relaxed);
+    SL_RECORDS[1].store(effect_deadline_records(me) - r1, Ordering::Relaxed);
+    // 2, 3: the same two through a ring pass whose deadline has passed.
+    if let Some((id, phys)) = azos_ipc::io_ring::io_ring_create(me as usize) {
+        use azos_ipc::io_ring::{IoRing, SqEntry, OP_CALL};
+        let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
+        let words = [[header(MOTOR_ID, 1, OP_SPEED), 0u64, 0], [header(MOTOR_ID, 1, OP_DRIVE), 0, 30]];
+        for (k, w) in words.iter().enumerate() {
+            let before = effect_deadline_records(me);
+            // SAFETY: a fresh ring this task owns; only this task submits.
+            let (res, status) = unsafe {
+                (*ring).deadline.store(1, Ordering::Release);
+                for (i, x) in w.iter().enumerate() {
+                    (&mut (*ring).data_buf)[k * 64 + i * 8..k * 64 + i * 8 + 8].copy_from_slice(&x.to_ne_bytes());
+                }
+                let tail = (*ring).sq_tail.load(Ordering::Acquire);
+                (*ring).sq_entries[tail as usize % azos_ipc::io_ring::RING_SQ_SIZE] = SqEntry {
+                    opcode: OP_CALL, flags: 0, param0: ep as u32, param1: (k * 64) as u32,
+                    param2: if k == 0 { 2 } else { 3 }, addr: 0, reg: 0, user_data: k as u64,
+                };
+                (*ring).sq_tail.store(tail + 1, Ordering::Release);
+                let n = azos_ipc::io_ring::io_ring_submit(id);
+                let c = (*ring).cq_entries[k % azos_ipc::io_ring::RING_CQ_SIZE];
+                let w0 = u64::from_ne_bytes((&(*ring).data_buf)[k * 64..k * 64 + 8].try_into().unwrap());
+                (if n == 1 { c.result as i64 } else { -777 }, if c.flags & azos_ipc::io_ring::CQE_F_REFUSED != 0 { u64::MAX - 1 } else { w0 })
+            };
+            SL_RC[2 + k].store(res, Ordering::Relaxed);
+            SL_STATUS[2 + k].store(status, Ordering::Relaxed);
+            SL_RECORDS[2 + k].store(effect_deadline_records(me) - before, Ordering::Relaxed);
+        }
+    }
+    let r = desc(1, 0);
+    dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    SL_DONE.store(true, Ordering::Release);
+}
+
+fn sl_client(_: usize) {
+    let Some(ep) = client_cap(SL_EP) else { return };
+    let mut m = desc(1, now_ns() + 20_000_000);
+    let mut out = SyscallOut::new();
+    let _ = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_chain_stop_lands_under_an_expired_ceiling() {
+        azos_sched::task_create_affinity("r1-sl-srv", sl_server, 0, PRIO, -1);
+        crate::ktest::wait("the server never claimed its endpoint", || SL_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("r1-sl-cli", sl_client, 0, PRIO, -1);
+        crate::ktest::wait("the server never finished", || SL_DONE.load(Ordering::Acquire))?;
+        if SL_STEP.load(Ordering::Acquire) == 1 {
+            return Err("the server got no capability on the motor interface");
+        }
+        for (k, what) in ["SYS_IPC_CALL stop", "SYS_IPC_CALL drive", "ring stop", "ring drive"].iter().enumerate() {
+            azos_drv_sys::kprintln!("# r1-stop: {} rc={} status={:#x} effect-deadline records={}", what,
+                SL_RC[k].load(Ordering::Relaxed), SL_STATUS[k].load(Ordering::Relaxed), SL_RECORDS[k].load(Ordering::Relaxed));
+        }
+        for k in [0, 2] {
+            if SL_RC[k].load(Ordering::Relaxed) < 0 || SL_STATUS[k].load(Ordering::Relaxed) >= u64::MAX - 1 {
+                return Err("a stop under an expired ceiling was refused before it reached the interface");
+            }
+            if SL_RECORDS[k].load(Ordering::Relaxed) != 0 {
+                return Err("a stop was refused by the effect gate");
+            }
+        }
+        for k in [1, 3] {
+            if SL_RC[k].load(Ordering::Relaxed) < 0 || SL_STATUS[k].load(Ordering::Relaxed) >= u64::MAX - 1 {
+                return Err("a drive was refused before the effect gate saw it");
+            }
+            if SL_RECORDS[k].load(Ordering::Relaxed) != 1 {
+                return Err("the effect gate did not refuse a drive under an expired ceiling with one Rule::EffectDeadline record");
+            }
         }
         Ok(())
     }
