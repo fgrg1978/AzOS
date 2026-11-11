@@ -22,6 +22,8 @@ struct Medium {
     write_during_read: Mutex<Option<Vec<u8>>>,
     hashed_reads: AtomicU32,
     plain_reads: AtomicU32,
+    /// The stamp's backend: 1 is `/fat`, 2 the removable volume.
+    fs: AtomicU32,
 }
 
 impl Medium {
@@ -33,12 +35,14 @@ impl Medium {
             write_during_read: Mutex::new(None),
             hashed_reads: AtomicU32::new(0),
             plain_reads: AtomicU32::new(0),
+            fs: AtomicU32::new(1),
         }
     }
     fn reset(&self, bytes: &[u8]) {
         *self.bytes.lock().unwrap() = bytes.to_vec();
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.stamps.store(true, Ordering::SeqCst);
+        self.fs.store(1, Ordering::SeqCst);
         *self.write_during_read.lock().unwrap() = None;
         self.hashed_reads.store(0, Ordering::SeqCst);
         self.plain_reads.store(0, Ordering::SeqCst);
@@ -47,6 +51,11 @@ impl Medium {
     fn rewrite(&self, bytes: &[u8]) {
         *self.bytes.lock().unwrap() = bytes.to_vec();
         self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    /// Another medium behind the same stamp: no epoch moves (a card swapped
+    /// in a reader that reports nothing).
+    fn swap_silently(&self, bytes: &[u8]) {
+        *self.bytes.lock().unwrap() = bytes.to_vec();
     }
     fn copy_out(&self, dst: &mut [u8]) -> usize {
         let n = {
@@ -89,7 +98,7 @@ impl FileOps for Medium {
     fn content_stamp(&self, _: &[u8]) -> Option<ContentStamp> {
         if !self.stamps.load(Ordering::SeqCst) { return None; }
         let size = self.bytes.lock().unwrap().len() as u64;
-        Some(ContentStamp { fs: 1, epoch: self.epoch.load(Ordering::SeqCst), id: 3, size })
+        Some(ContentStamp { fs: self.fs.load(Ordering::SeqCst), epoch: self.epoch.load(Ordering::SeqCst), id: 3, size })
     }
 }
 
@@ -231,4 +240,77 @@ fn the_table_replaces_the_least_recently_used() {
     let later = ContentStamp { epoch: 1_000_001, ..st(0) };
     assert_eq!(image_cache::digest_for(&later), None);
     assert_eq!(image_cache::live_entries(), 0);
+}
+
+/// Restores Kconfig `EXEC_REMOVABLE_REHASH` when a test that flips it ends.
+struct Rehash;
+impl Drop for Rehash {
+    fn drop(&mut self) {
+        image_cache::set_rehash_removable(azos_limits::EXEC_REMOVABLE_REHASH);
+    }
+}
+
+/// **An image on a removable volume is hashed on every read.** A card
+/// swapped under a mounted volume moves no epoch: the clone that has one
+/// image rewritten in place keeps the stamp (same cluster, same size, same
+/// epoch). The second read gets the second card's digest, and the bytes it
+/// hashed are the bytes in the buffer.
+///
+/// **Canary.** `digest-removable-trusted-canary` (the stamp is trusted
+/// although the option says it is not): the first card's digest comes back
+/// for the second card's bytes.
+#[test]
+fn a_silent_card_swap_on_a_removable_volume_is_hashed() {
+    let img = image(5, 5000);
+    let _g = start(&img);
+    let _r = Rehash;
+    image_cache::set_rehash_removable(true);
+    M.fs.store(2, Ordering::SeqCst);
+    let mut buf = vec![0u8; 8192];
+    let a = read_verified(&M, PATH, &mut buf).unwrap();
+    assert_eq!(a.digest, sha(&img));
+    let clone = image(6, 5000);
+    M.swap_silently(&clone);
+    let b = read_verified(&M, PATH, &mut buf).unwrap();
+    assert!(!b.hit, "no digest is taken on a removable volume's word");
+    assert_eq!(b.digest, sha(&buf[..b.total]));
+    assert_eq!(b.digest, sha(&clone));
+    assert_eq!(image_cache::live_entries(), 0, "nothing was remembered for it");
+    assert!(image_cache::frames_for(&ContentStamp { fs: 2, epoch: 1, id: 3, size: 5000 }).is_none());
+}
+
+/// **Without `EXEC_REMOVABLE_REHASH` a removable volume's stamp is trusted
+/// like `/fat`'s**: the repeat read hits (the cost the option adds is gone,
+/// and so is its protection against a silent swap).
+#[test]
+fn without_the_option_a_removable_stamp_is_trusted() {
+    let img = image(7, 5000);
+    let _g = start(&img);
+    let _r = Rehash;
+    image_cache::set_rehash_removable(false);
+    M.fs.store(2, Ordering::SeqCst);
+    let mut buf = vec![0u8; 8192];
+    assert!(!read_verified(&M, PATH, &mut buf).unwrap().hit);
+    assert!(read_verified(&M, PATH, &mut buf).unwrap().hit);
+}
+
+/// **A retired removable volume takes its digests with it, and only its
+/// own.** `forget_fs` drops every entry of that backend; `/fat`'s stay.
+///
+/// **Canary.** `image-forget-noop-canary`: `forget_fs` drops nothing.
+#[test]
+fn a_retired_volume_forgets_its_digests_and_leaves_the_boot_volumes() {
+    let img = image(8, 5000);
+    let _g = start(&img);
+    let _r = Rehash;
+    image_cache::set_rehash_removable(false);
+    let mut buf = vec![0u8; 8192];
+    image_cache::remember(&ContentStamp { fs: 1, epoch: 9, id: 4, size: 1 }, &[1; 32]);
+    M.fs.store(2, Ordering::SeqCst);
+    read_verified(&M, PATH, &mut buf).unwrap();
+    assert_eq!(image_cache::live_entries(), 2);
+    assert_eq!(image_cache::forget_fs(crate::file_ops::STAMP_FS_REMOVABLE), 1);
+    assert_eq!(image_cache::live_entries(), 1);
+    assert!(!read_verified(&M, PATH, &mut buf).unwrap().hit, "the retired volume's digest is gone");
+    assert!(image_cache::digest_for(&ContentStamp { fs: 1, epoch: 9, id: 4, size: 1 }).is_some());
 }

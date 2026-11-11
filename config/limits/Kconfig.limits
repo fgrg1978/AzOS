@@ -2050,6 +2050,26 @@ config EXEC_IMAGE_CACHE_KB
       image. A task that maps a kept image is charged every page of it, as
       if it had loaded it.
 
+config EXEC_REMOVABLE_REHASH
+    bool "Hash every image spawned from a removable volume (no digest or kept-frame cache)"
+    default y if USB_STORAGE_VOLUME && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER)
+    default n
+    depends on USB_STORAGE_VOLUME
+    help
+      crates/core/syscall/src/image_cache.rs. y: an image on the removable
+      volume (/usb) is read and hashed by every spawn, and neither its digest
+      nor its frames are kept for the next one. The cache trusts a file
+      system's stamp (start cluster, size, the volume's write epoch) to say
+      "the same bytes"; a card swapped in a reader that reports no medium
+      change moves no epoch, so a clone with one profiled image rewritten in
+      place would run under the profile, topology row and budget of the card
+      that was there before. Cost: one SHA-256 pass (about 750k instructions
+      for a 20 KiB image on rv64) per spawn from the stick, and a read of the
+      file that the cache would have skipped. n: removable images are cached
+      like /fat's; a retired volume (USB_MSC_MEDIUM_CHANGE, an unplug) still
+      drops what was cached. The presets that mount removable volumes turn it
+      on; the others have no volume it would apply to.
+
 config TMPFS_MAX_FILES
     int "Maximum entries in each tmpfs mount"
     range 8 1024

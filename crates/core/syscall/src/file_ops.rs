@@ -311,6 +311,10 @@ impl StatFsOut {
     }
 }
 
+/// [`ContentStamp::fs`] of a removable volume (the VFS's
+/// `STAMP_FS_FAT32_REMOVABLE`, held equal by the kernel's seam).
+pub const STAMP_FS_REMOVABLE: u32 = 2;
+
 /// What [`FileOps::content_stamp`] answers: the backend, its write epoch at
 /// the lookup (never repeats), the file's identity there and its size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

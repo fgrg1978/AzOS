@@ -339,6 +339,11 @@ spawn-log = []
 #   digest-recheck:     a hit does not check the stamp held across its read
 digest-cache-stale-canary = []
 digest-recheck-canary = []
+# image_cache: a removable volume's stamp stands for its bytes although
+# EXEC_REMOVABLE_REHASH says it does not.
+digest-removable-trusted-canary = []
+# image_cache: `forget_fs` drops nothing.
+image-forget-noop-canary = []
 # Marker inside `MotorServer::speed`, for scenarios that must prove ring 3
 # COMMANDED the motors rather than merely reached the code.
 #

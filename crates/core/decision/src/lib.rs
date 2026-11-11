@@ -1051,8 +1051,9 @@ pub const RULES: &[RuleInfo] = &[
     },
     RuleInfo {
         // The subject is the Domain. `what` is 1 page cache, 2 anonymous pages, 3 key material, 4 log buffers,
+        // 5 the verified-image cache of the removable volume (subject 0; `bytes` is then the entries dropped),
         // `bytes` how much, `reason` 0 purged, 1 a dirty page is still being written back, 2 the caller has no
-        // authority over the Domain.
+        // authority over the Domain, 3 the medium behind the volume changed.
         name: "purge",
         subject: "domain",
         fields: ["what", "bytes", "reason"],

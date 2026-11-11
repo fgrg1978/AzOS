@@ -867,6 +867,7 @@ pub(crate) fn install_ring3_seams() {
             }
 
             fn content_stamp(&self, path: &[u8]) -> Option<azos_syscall::file_ops::ContentStamp> {
+                const _: () = assert!(azos_fs::vfs::STAMP_FS_FAT32_REMOVABLE == azos_syscall::file_ops::STAMP_FS_REMOVABLE);
                 azos_fs::vfs_content_stamp(path).map(|s| azos_syscall::file_ops::ContentStamp {
                     fs: s.fs, epoch: s.epoch, id: s.id, size: s.size,
                 })

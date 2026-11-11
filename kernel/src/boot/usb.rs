@@ -883,6 +883,7 @@ mod host {
                     usbvol::unplugged();
                     crate::kprintln!("[USB] volume at {} retired: the stick is gone",
                         core::str::from_utf8(azos_topology::USB_VOLUME_PATH).unwrap_or("?"));
+                    forget_trust();
                 }
                 if what & READY != 0 {
                     mount(vol);
@@ -896,6 +897,21 @@ mod host {
                     WAITER.park(tid, || PENDING.load(Ordering::SeqCst) != 0, || crate::boot::blk_block_until(until));
                 }
             }
+        }
+
+        /// `Rule::Purge` `what`: the verified-image cache of the removable volume.
+        const PURGE_REMOVABLE_IMAGES: u64 = 5;
+        /// `Rule::Purge` `reason`: the medium behind the volume changed.
+        const PURGE_MEDIUM_CHANGED: u64 = 3;
+
+        /// The volume's medium is gone or changed: no digest or kept image
+        /// taken from it stands for what a later volume at the same path holds.
+        fn forget_trust() {
+            let gone = azos_syscall::image_cache::forget_fs(azos_syscall::file_ops::STAMP_FS_REMOVABLE);
+            azos_decision::record(
+                azos_decision::Rule::Purge, azos_decision::Verdict::Admit, 0,
+                [PURGE_REMOVABLE_IMAGES, gone as u64, PURGE_MEDIUM_CHANGED],
+            );
         }
 
         fn mount(vol: &'static Volume) {

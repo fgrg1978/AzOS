@@ -22,7 +22,10 @@
 //! it read. Either way the digest describes the bytes in the buffer, which
 //! are the bytes loaded.
 //!
-//! Stale entries go when a lookup on the same backend carries a later epoch.
+//! Stale entries go when a lookup on the same backend carries a later epoch,
+//! and all of a backend's entries go when its medium is retired
+//! ([`forget_fs`]). A removable volume's stamp is not trusted at all under
+//! Kconfig `EXEC_REMOVABLE_REHASH` (see [`trusted`]).
 //!
 //! **Kept frames** (Kconfig `EXEC_IMAGE_CACHE_KB`, 0 = off). A spawn that
 //! loaded verified bytes under a stamp that held keeps the image's frames
@@ -33,8 +36,30 @@
 //! released by its last unpin. A frame a running task maps outlives the
 //! entry (its own reference), which is safe: it was verified.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use azos_sync::SpinLock;
-use crate::file_ops::{ContentStamp, FileOps};
+use crate::file_ops::{ContentStamp, FileOps, STAMP_FS_REMOVABLE};
+
+/// Kconfig `EXEC_REMOVABLE_REHASH`: a stamp on a removable volume does not
+/// stand for its bytes. The medium can change under a volume that stays
+/// mounted (a card swapped in a reader that reports nothing), and no epoch
+/// moves for it; every spawn from there hashes what it reads and keeps no
+/// frames. Host tests flip it.
+static REHASH_REMOVABLE: AtomicBool = AtomicBool::new(azos_limits::EXEC_REMOVABLE_REHASH);
+
+/// Override Kconfig `EXEC_REMOVABLE_REHASH` (host tests run both).
+pub fn set_rehash_removable(on: bool) {
+    REHASH_REMOVABLE.store(on, Ordering::Relaxed);
+}
+
+/// May `stamp` stand for the bytes it names? Gate canary
+/// `digest-removable-trusted-canary`: always.
+#[inline]
+fn trusted(stamp: &ContentStamp) -> bool {
+    cfg!(feature = "digest-removable-trusted-canary")
+        || !(REHASH_REMOVABLE.load(Ordering::Relaxed) && stamp.fs == STAMP_FS_REMOVABLE)
+}
 
 /// Digests remembered, least recently used replaced first.
 pub const DIGEST_SLOTS: usize = 16;
@@ -75,6 +100,7 @@ fn same_bytes(a: &ContentStamp, b: &ContentStamp) -> bool {
 /// The digest remembered for exactly the bytes `stamp` names. Drops every
 /// entry of the same backend from an earlier epoch on the way.
 pub fn digest_for(stamp: &ContentStamp) -> Option<[u8; 32]> {
+    if !trusted(stamp) { return None; }
     let mut t = TABLE.lock();
     t.tick = t.tick.wrapping_add(1);
     let tick = t.tick;
@@ -94,6 +120,7 @@ pub fn digest_for(stamp: &ContentStamp) -> Option<[u8; 32]> {
 /// Remember `digest` for the bytes `stamp` names (replacing the least
 /// recently used entry when the table is full).
 pub fn remember(stamp: &ContentStamp, digest: &[u8; 32]) {
+    if !trusted(stamp) { return; }
     let mut t = TABLE.lock();
     t.tick = t.tick.wrapping_add(1);
     let tick = t.tick;
@@ -108,6 +135,32 @@ pub fn remember(stamp: &ContentStamp, digest: &[u8; 32]) {
             lru
         });
     t.slots[pick] = Slot { stamp: *stamp, digest: *digest, tick, live: true };
+}
+
+/// The medium behind backend `fs` is no longer the one its stamps were taken
+/// from: forget every digest and kept image of it. Answers how many entries
+/// went. A frame a running task maps outlives its entry, which is safe: it was
+/// verified when it was kept.
+pub fn forget_fs(fs: u32) -> usize {
+    if cfg!(feature = "image-forget-noop-canary") { return 0; }
+    let mut gone = 0;
+    {
+        let mut t = TABLE.lock();
+        for s in t.slots.iter_mut() {
+            if s.live && s.stamp.fs == fs {
+                s.live = false;
+                gone += 1;
+            }
+        }
+    }
+    let mut f = FRAMES.lock();
+    for i in 0..FRAME_SLOTS {
+        if f.slots[i].is_some_and(|k| !k.dead && k.stamp.fs == fs) {
+            f.kill(i);
+            gone += 1;
+        }
+    }
+    gone
 }
 
 /// Forget everything (host tests; a medium swap is an epoch move already).
@@ -245,7 +298,7 @@ impl Drop for Pinned {
 /// The kept image of exactly the bytes `stamp` names, pinned. Kept images
 /// of the same backend from an earlier epoch are dropped on the way.
 pub fn frames_for(stamp: &ContentStamp) -> Option<Pinned> {
-    if FRAME_BUDGET == 0 { return None; }
+    if FRAME_BUDGET == 0 || !trusted(stamp) { return None; }
     let mut f = FRAMES.lock();
     f.tick = f.tick.wrapping_add(1);
     let tick = f.tick;
@@ -272,7 +325,7 @@ pub fn keep_frames(stamp: &ContentStamp, digest: &[u8; 32], pages: ImagePages, k
     let mut f = FRAMES.lock();
     let need = pages.frames_held();
     let dup = f.slots.iter().flatten().any(|k| !k.dead && k.stamp == *stamp);
-    if dup || need > FRAME_BUDGET {
+    if dup || need > FRAME_BUDGET || !trusted(stamp) {
         drop(f);
         azos_mm::image_frames::release(pages);
         return;

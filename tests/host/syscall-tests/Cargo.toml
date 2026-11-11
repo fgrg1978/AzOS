@@ -142,6 +142,8 @@ demand-region-canary = ["azos_mm/demand-region-canary"]
 # (the pulled-in image_cache.rs).
 digest-cache-stale-canary = []
 digest-recheck-canary = []
+digest-removable-trusted-canary = []
+image-forget-noop-canary = []
 # ... and the kept-frames canary of the pulled-in `image_frames.rs`.
 image-share-all-canary = ["azos_mm/image-share-all-canary"]
 mprotect-shared-canary = ["azos_mm/mprotect-shared-canary"]
