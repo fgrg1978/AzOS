@@ -245,7 +245,10 @@ fn the_std_listener_listens_and_accepts_through_the_native_ops() {
     assert_eq!(kind_of(-1, Op::Listen), Kind::AddrInUse);
     // NODE_ACCEPT with nothing waiting answers -EAGAIN; NODE_LISTEN is the
     // socket layer's 0 or -1; sshd uses the same two ops through libsys.
-    assert!(KERNEL_HANDLERS.contains("    if conn < 0 {\n        return Errno::EAGAIN.to_syscall_ret();"));
+    // A failed accept goes through `accept_failure`: EAGAIN when nobody is
+    // waiting, EACCES only for a connection the egress gate refused.
+    assert!(KERNEL_HANDLERS.contains("    if conn < 0 {\n        return accept_failure(conn);"));
+    assert!(KERNEL_HANDLERS.contains("azos_abi::error::Errno::EAGAIN.to_syscall_ret()\n    }\n}"));
     assert!(KERNEL_HANDLERS.contains("azos_net::socket_listen_bound(fd as i32) as i64"));
     assert!(LIBSYS.contains("invoke(cap, invoke_abi::NODE_LISTEN, [0; 4]).0"));
     assert!(LIBSYS.contains("invoke(cap, invoke_abi::NODE_ACCEPT, [0; 4]).0"));
