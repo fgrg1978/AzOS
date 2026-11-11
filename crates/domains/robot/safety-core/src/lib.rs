@@ -13,6 +13,7 @@
 
 pub mod actuation;
 pub mod enforce;
+pub mod esc_rule;
 pub mod frames;
 pub mod flight_ctrl;
 pub mod rt_motor;

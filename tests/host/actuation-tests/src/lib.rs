@@ -1147,4 +1147,90 @@ pub(crate) mod tests {
             assert!(seen[ci][2] > 0, "{c:?}: no run ever finished");
         }
     }
+
+    // ── The robot provider's payload and ESC kinds ──────────────────────
+
+    static ROBOT_KINDS: azos_ext_api::Manifest = azos_ext_api::Manifest {
+        name: "robot-kinds",
+        api_level: azos_ext_api::API_LEVEL,
+        providers: &[azos_ext_api::Provider {
+            name: "robot actuators",
+            kinds: &[KIND_MOTOR, effect_gate::KIND_PAYLOAD, effect_gate::KIND_ESC],
+            stop: || {},
+            panic_stop: || {},
+            on_latch: None,
+            ready: None,
+        }],
+        hooks: &[],
+    };
+
+    fn served() -> (std::sync::MutexGuard<'static, ()>, std::sync::MutexGuard<'static, ()>) {
+        let a = fresh();
+        let b = crate::ext_conformance::fresh();
+        crate::ext_conformance::install(&ROBOT_KINDS);
+        (a, b)
+    }
+
+    fn device(kind: u8, class: Class, tag: u32) -> Effect {
+        Effect { kind, class, subject: 2, tid: 9, a0: tag, a1: 0 }
+    }
+
+    /// **A payload or ESC write is the gate's op and runs after its record.**
+    /// Canary `effect-issue-before-commit-canary`: the op first, the ring still
+    /// empty inside it.
+    #[test]
+    fn a_served_payload_or_esc_write_runs_after_its_record() {
+        let _g = served();
+        for kind in [effect_gate::KIND_PAYLOAD, effect_gate::KIND_ESC] {
+            for class in [Class::Safe, Class::Reversible] {
+                let before = logger_ring_len();
+                let seen = std::cell::Cell::new(usize::MAX);
+                let ran = effect_gate::issue_served(&device(kind, class, 1), &mut || {
+                    seen.set(logger_ring_len());
+                    true
+                });
+                assert!(ran, "kind {kind} {class:?}: refused");
+                assert_eq!(seen.get(), before + 1, "kind {kind} {class:?}: the write ran before its record");
+            }
+        }
+        flush_all();
+        let kinds: Vec<(u8, Class)> = effect_records(&medium::durable()).iter().map(|e| (e.kind, e.class)).collect();
+        assert_eq!(kinds, vec![
+            (effect_gate::KIND_PAYLOAD, Class::Safe), (effect_gate::KIND_PAYLOAD, Class::Reversible),
+            (effect_gate::KIND_ESC, Class::Safe), (effect_gate::KIND_ESC, Class::Reversible)]);
+    }
+
+    /// On a full ring the pump or throttle that would start is refused with its
+    /// write not run; the one that stops always runs.
+    #[test]
+    fn a_full_ring_refuses_a_payload_start_and_never_a_stop() {
+        let _g = served();
+        for i in 0..LIMIT as u32 {
+            issue0(&effect(Class::Reversible, i), || ()).unwrap();
+        }
+        let ran = AtomicU32::new(0);
+        let started = effect_gate::issue_served(&device(effect_gate::KIND_PAYLOAD, Class::Reversible, 2), &mut || {
+            ran.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert!(!started && ran.load(Ordering::Relaxed) == 0, "a start went through a full ring");
+        let stopped = effect_gate::issue_served(&device(effect_gate::KIND_PAYLOAD, Class::Safe, 3), &mut || {
+            ran.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert!(stopped && ran.load(Ordering::Relaxed) == 1, "a full ring stopped a pump stop");
+    }
+
+    /// An effect of a kind no provider serves is refused, its write not run.
+    #[test]
+    fn a_payload_effect_is_refused_without_a_provider_for_its_kind() {
+        let _g = fresh();
+        let _h = crate::ext_conformance::fresh();
+        let ran = AtomicU32::new(0);
+        let issued = effect_gate::issue_served(&device(effect_gate::KIND_PAYLOAD, Class::Reversible, 4), &mut || {
+            ran.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert!(!issued && ran.load(Ordering::Relaxed) == 0);
+    }
 }

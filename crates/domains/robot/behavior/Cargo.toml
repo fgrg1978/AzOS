@@ -18,8 +18,11 @@ link-silence-canary = []
 reconnect-any-beat-canary = []
 # The panic-path payload stop takes the GPIO lock like the normal one.
 payload-panic-lock-canary = []
+# A payload write runs before its effect record is committed.
+payload-ungated-canary = []
 
 [dependencies]
+azos_common       = { workspace = true }
 azos_sync         = { workspace = true }
 azos_rings        = { workspace = true }
 azos_drv_sys      = { workspace = true }

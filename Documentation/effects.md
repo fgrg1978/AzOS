@@ -70,6 +70,8 @@ recorder stores.
 | `KIND_CONFIG_WRITE`| 9     | a write of a configuration key (see [Configuration, update and real-time-time envelopes](#configuration-update-and-real-time-time-envelopes)) |
 | `KIND_OTA_APPLY`   | 10    | a step of applying an update: staging, the slot switch |
 | `KIND_RT_TIME`     | 11    | a real-time (deadline) reservation |
+| `KIND_PAYLOAD`     | 12    | a payload actuator command (spray pump, gripper, camera shutter) from the companion link; pump off and gripper at rest are `Safe` |
+| `KIND_ESC`         | 13    | one ESC channel written by the flight mixer; a throttle of 0 is `Safe`, a move is recorded past a 5 % step, and a channel a wheel owns is refused |
 
 | `Class`      | Meaning                                                            | Refused when it cannot be recorded |
 |--------------|--------------------------------------------------------------------|------------------------------------|

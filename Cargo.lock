@@ -134,6 +134,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_actuation",
+ "azos_common",
  "azos_degrade_policy",
  "azos_drv_actuator",
  "azos_drv_base",

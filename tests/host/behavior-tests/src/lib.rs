@@ -3218,7 +3218,7 @@ mod payload_panic_stop {
     /// pump on.
     #[test]
     fn the_panic_stop_cuts_the_pump_while_the_gpio_lock_is_held() {
-        let _g = super::envelope::serial();
+        let _g = super::flight_recorder::begin(0);
         estop_release(ReleaseAuthority::for_test());
         let on = PayloadCmd { payload_type: PAYLOAD_TYPE_SPRAY, channel: 0, value: PAYLOAD_OFF + 1, duration_ms: 0 };
         assert!(payload_exec(on));
@@ -3231,6 +3231,228 @@ mod payload_panic_stop {
         assert_eq!(azos_drv_gpio::gpio::gpio_read(PAYLOAD_GPIO_SPRAY), 0, "the pump line must be low");
         assert!(!payload_spray_active());
         assert!(waited < std::time::Duration::from_millis(100), "the panic stop waited on the lock: {waited:?}");
+    }
+}
+
+#[cfg(test)]
+mod payload_write_ahead {
+    //! A payload command is an effect: the gate is asked first and the device
+    //! is written as its op.
+    use super::payload::*;
+    use super::companion_protocol::*;
+    use super::safety::*;
+    use std::sync::Mutex;
+
+    /// `(payload type, value, toward_safe, the pump line's level when asked)`.
+    static SEEN: Mutex<Vec<(u8, u8, bool, i32)>> = Mutex::new(Vec::new());
+    static REFUSE: Mutex<bool> = Mutex::new(false);
+
+    fn gate(e: &PayloadEffect, op: &mut dyn FnMut() -> bool) -> bool {
+        let level = azos_drv_gpio::gpio::gpio_read(PAYLOAD_GPIO_SPRAY);
+        SEEN.lock().unwrap().push((e.payload_type, e.value, e.toward_safe, level));
+        if *REFUSE.lock().unwrap() {
+            return false;
+        }
+        op()
+    }
+
+    struct Gate;
+    impl Gate {
+        fn install(refuse: bool) -> Gate {
+            SEEN.lock().unwrap().clear();
+            *REFUSE.lock().unwrap() = refuse;
+            set_payload_gate(gate);
+            Gate
+        }
+    }
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            clear_payload_gate_for_test();
+            let _ = payload_spray(false);
+        }
+    }
+
+    fn cmd(payload_type: u8, value: u8) -> PayloadCmd {
+        PayloadCmd { payload_type, channel: 0, value, duration_ms: 0 }
+    }
+
+    /// The recorder's guard, which holds `envelope::serial()` too: the latch
+    /// and the logger's queues are shared with the e-stop and logger tests.
+    fn fresh() -> super::flight_recorder::RecorderGuard {
+        let g = super::flight_recorder::begin(0);
+        estop_release(ReleaseAuthority::for_test());
+        let _ = payload_spray(false);
+        let _ = payload_gripper(GRIPPER_REST_POS);
+        g
+    }
+
+    /// **Canary** (`payload-ungated-canary`): the write runs before the gate
+    /// is asked, so the pump line is already high when the gate sees the
+    /// command.
+    #[test]
+    fn a_payload_write_is_the_gates_op_and_runs_after_the_ask() {
+        let _g = fresh();
+        let _gate = Gate::install(false);
+        assert!(payload_exec(cmd(PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF + 1)));
+        assert_eq!(*SEEN.lock().unwrap(), vec![(PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF + 1, false, 0)],
+                   "the gate must be asked once, with the pump still off");
+        assert!(payload_spray_active());
+        assert_eq!(azos_drv_gpio::gpio::gpio_read(PAYLOAD_GPIO_SPRAY), 1);
+    }
+
+    /// A refusal leaves the actuator untouched and reports it.
+    #[test]
+    fn a_refused_payload_command_writes_nothing() {
+        let _g = fresh();
+        let _gate = Gate::install(true);
+        assert!(!payload_exec(cmd(PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF + 1)));
+        assert!(!payload_spray_active());
+        assert_eq!(azos_drv_gpio::gpio::gpio_read(PAYLOAD_GPIO_SPRAY), 0);
+        assert_eq!(GRIPPER_REST_POS, 0);
+        assert!(!payload_exec(cmd(PAYLOAD_TYPE_GRIPPER, 60)));
+        assert_eq!(payload_gripper_pos(), 0, "the gripper must not have moved");
+    }
+
+    /// Pump off and the gripper at rest are toward the safe state; everything
+    /// else is reversible. An unknown type never reaches the gate.
+    #[test]
+    fn only_the_pump_off_and_the_gripper_at_rest_are_safe() {
+        let _g = fresh();
+        let _gate = Gate::install(false);
+        assert!(payload_exec(cmd(PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF)));
+        assert!(payload_exec(cmd(PAYLOAD_TYPE_GRIPPER, GRIPPER_REST_POS)));
+        assert!(payload_exec(cmd(PAYLOAD_TYPE_GRIPPER, 60)));
+        assert!(payload_exec(cmd(PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF + 1)));
+        assert!(!payload_exec(cmd(0xEE, 1)));
+        let safe: Vec<bool> = SEEN.lock().unwrap().iter().map(|e| e.2).collect();
+        assert_eq!(safe, vec![true, true, false, false]);
+    }
+
+    /// The latch refuses before the gate is asked: no record for a command
+    /// that cannot happen.
+    #[test]
+    fn the_latch_refuses_before_the_gate_is_asked() {
+        let _g = fresh();
+        let _gate = Gate::install(false);
+        estop_activate();
+        assert!(!payload_exec(cmd(PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF + 1)));
+        assert!(SEEN.lock().unwrap().is_empty());
+        estop_release(ReleaseAuthority::for_test());
+    }
+}
+
+// The ESC driver and the pure rule the flight mixer's writes obey: the real files.
+#[allow(dead_code)]
+#[cfg(test)]
+#[path = "../../../../crates/drivers/rc-esc/src/esc.rs"]
+mod esc;
+#[allow(dead_code)]
+#[cfg(test)]
+#[path = "../../../../crates/domains/robot/safety-core/src/esc_rule.rs"]
+mod esc_rule;
+
+#[cfg(test)]
+mod esc_guards {
+    //! The flight mixer's ESC writes: a channel a wheel owns is refused, the
+    //! installed gate chooses the throttle, the halt rule and the envelope
+    //! clamp it, and a move past the record step is a new record.
+    use super::esc::*;
+    use super::esc_rule::*;
+
+    fn pwm_pct(ch: u32) -> Option<u32> {
+        azos_drv_actuator::pwm::pwm_duty_pct(ch)
+    }
+
+    fn wheels_on_0_and_1() {
+        // The robot's own map: wheel 0 on PWM channel 0, wheel 1 on channel 1.
+        assert_eq!(azos_robot::motor_init(0, 0, 0, 1), 0);
+        assert_eq!(azos_robot::motor_init(1, 1, 2, 3), 0);
+        set_wheel_channel_probe(|ch| azos_robot::motor_real::pwm_channel_motor_id(ch).is_some());
+    }
+
+    fn armed() {
+        esc_init(4);
+        esc_arm();
+    }
+
+    fn done() {
+        esc_disarm();
+        clear_hooks_for_test();
+    }
+
+    /// **Canary** (`esc-wheel-channel-canary`): the refusal is skipped, so a
+    /// throttle lands on the compare register wheel 0 drives.
+    #[test]
+    fn a_throttle_on_a_wheels_channel_is_refused() {
+        let _g = super::envelope::serial();
+        wheels_on_0_and_1();
+        armed();
+        let before = esc_wheel_refusals();
+        esc_set_throttle(0, 800);
+        assert_eq!(pwm_pct(0), Some(0), "wheel 0's channel must not take a throttle");
+        assert_eq!(esc_get_throttle(0), 0);
+        esc_set_throttle(1, 800);
+        assert_eq!(pwm_pct(1), Some(0), "wheel 1's channel must not take a throttle");
+        assert_eq!(esc_wheel_refusals(), before + 2);
+        esc_set_throttle(3, 500);
+        assert_eq!(pwm_pct(3), Some(50), "a channel no wheel owns still takes it");
+        assert_eq!(esc_get_throttle(3), 500);
+        done();
+    }
+
+    /// The gate decides the throttle the write carries and whether it happens.
+    #[test]
+    fn the_installed_gate_chooses_and_can_refuse_the_throttle() {
+        let _g = super::envelope::serial();
+        wheels_on_0_and_1();
+        armed();
+        fn clamp(_ch: u8, asked: u16, write: &mut dyn FnMut(u16) -> bool) -> bool {
+            write(asked.min(300))
+        }
+        fn refuse(_ch: u8, _asked: u16, _write: &mut dyn FnMut(u16) -> bool) -> bool {
+            false
+        }
+        set_throttle_gate(clamp);
+        esc_set_throttle(2, 900);
+        assert_eq!(pwm_pct(2), Some(30));
+        set_throttle_gate(refuse);
+        esc_set_throttle(2, 100);
+        assert_eq!(pwm_pct(2), Some(30), "a refused write leaves the channel as it was");
+        assert_eq!(esc_get_throttle(2), 300);
+        done();
+    }
+
+    /// **Canary** (`esc-disarm-print-canary`): the disarm the latch runs
+    /// prints on the console, which takes the UART lock.
+    #[test]
+    fn the_disarm_the_latch_runs_takes_no_console_lock() {
+        let _g = super::envelope::serial();
+        armed();
+        let before = azos_drv_sys::KPRINTLN_CALLS.with(|c| c.get());
+        esc_disarm();
+        assert_eq!(azos_drv_sys::KPRINTLN_CALLS.with(|c| c.get()), before, "esc_disarm printed");
+        assert!(!esc_is_armed());
+    }
+
+    /// **Canary** (`esc-halt-canary`): the halt rule is ignored.
+    #[test]
+    fn a_halted_throttle_is_zero_and_the_envelope_caps_the_rest() {
+        assert_eq!(esc_allowed_tenths(800, true, 100), 0);
+        assert_eq!(esc_allowed_tenths(800, false, 30), 300);
+        assert_eq!(esc_allowed_tenths(200, false, 30), 200);
+        assert_eq!(esc_allowed_tenths(800, false, 0), 0);
+        assert_eq!(esc_allowed_tenths(1000, false, 250), 1000, "an envelope past 100 % is 100 %");
+    }
+
+    /// **Canary** (`esc-record-canary`): nothing past the step is recorded.
+    #[test]
+    fn a_move_past_the_record_step_is_recorded_and_a_flutter_is_not() {
+        assert!(esc_needs_record(0, 10), "leaving zero");
+        assert!(esc_needs_record(500, 0), "reaching zero");
+        assert!(esc_needs_record(500, 500 + ESC_RECORD_STEP_TENTHS));
+        assert!(esc_needs_record(500, 500 - ESC_RECORD_STEP_TENTHS));
+        assert!(!esc_needs_record(500, 500 + ESC_RECORD_STEP_TENTHS - 1));
+        assert!(!esc_needs_record(500, 500));
     }
 }
 

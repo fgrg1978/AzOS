@@ -54,3 +54,12 @@ pub const KIND_OTA_APPLY: u8 = 10;
 /// Effect kind: a real-time reservation. Held to the Domain's `rt_time`
 /// envelope row; see `crate::effect_gate`.
 pub const KIND_RT_TIME: u8 = 11;
+
+/// Effect kind: a payload actuator (the spray pump, the gripper, the camera
+/// shutter), driven from the companion link. `subject` is the payload type,
+/// `a0` the command's value. Owned by the robot provider.
+pub const KIND_PAYLOAD: u8 = 12;
+/// Effect kind: one ESC channel written by the flight mixer. `subject` is the
+/// channel, `a1` the throttle percent. Held to the motor duty ceilings of the
+/// envelope. Owned by the robot provider.
+pub const KIND_ESC: u8 = 13;

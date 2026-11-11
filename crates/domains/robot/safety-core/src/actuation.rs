@@ -145,6 +145,61 @@ fn stop_robot_actuators_panic() {
 /// resolves for robot callers.
 pub use azos_actuation::gate::latch_and_stop;
 
+/// An ESC channel the motor layer has bound to a wheel is not the ESC's.
+fn esc_channel_is_wheel(ch: u32) -> bool {
+    azos_robot::motor::pwm_channel_motor_id(ch).is_some()
+}
+
+/// The throttle last recorded per ESC channel, in tenths of a percent.
+#[cfg(feature = "effect-gate")]
+static ESC_RECORDED: [core::sync::atomic::AtomicU16; azos_robot_drivers::esc::ESC_MAX_CH] =
+    [const { core::sync::atomic::AtomicU16::new(0) }; azos_robot_drivers::esc::ESC_MAX_CH];
+
+/// The flight mixer's throttle write under the motor layer's rules: zero
+/// while the halt rule holds, at most the envelope's percent otherwise, and as
+/// the op of an `KIND_ESC` effect (stop: `Class::Safe`) once it moves past the
+/// record step.
+fn esc_throttle_gate(ch: u8, asked: u16, write: &mut dyn FnMut(u16) -> bool) -> bool {
+    use crate::esc_rule::esc_allowed_tenths;
+    let halted = azos_robot::motor::motor_halted();
+    let pct = (asked / 10) as i32;
+    let envelope = azos_behavior::safety::motor_envelope(pct, pct).0.max(0) as u32;
+    let allowed = esc_allowed_tenths(asked, halted, envelope);
+    #[cfg(not(feature = "effect-gate"))]
+    {
+        let _ = ch;
+        write(allowed)
+    }
+    #[cfg(feature = "effect-gate")]
+    {
+        use crate::esc_rule::esc_needs_record;
+        use azos_actuation::effect_gate::{issue_served, Class, Effect, KIND_ESC};
+        let cell = &ESC_RECORDED[ch as usize];
+        // A channel at zero is at zero whoever put it there (a disarm).
+        let last = if azos_robot_drivers::esc::esc_get_throttle(ch) == 0 { 0 } else { cell.load(Ordering::Relaxed) };
+        if !esc_needs_record(last, allowed) {
+            return write(allowed);
+        }
+        let e = Effect {
+            kind: KIND_ESC,
+            class: if allowed == 0 { Class::Safe } else { Class::Reversible },
+            subject: ch as u16,
+            tid: azos_sched::current_task_tid(),
+            a0: 0,
+            a1: (allowed / 10) as u32,
+        };
+        let mut wrote = false;
+        let issued = issue_served(&e, &mut || {
+            wrote = write(allowed);
+            wrote
+        });
+        if issued && wrote {
+            cell.store(allowed, Ordering::Relaxed);
+        }
+        issued
+    }
+}
+
 /// The wheels' kind of the effect interface (Kconfig EFFECT_WRITE_AHEAD): a
 /// ring-3 motor op is issued by the effect gate after its record is
 /// committed (B1), and a wheel that missed its deadline is driven to its safe
@@ -175,6 +230,22 @@ fn wire_motor_effects() {
         issue(&effect, &t, || ((), op())).is_ok()
     }
     azos_syscall::motor_host::set_effect_gate(motor_effect);
+    // A payload command's write is the op of its own effect: the pump, the
+    // gripper and the shutter are recorded before they move.
+    fn payload_effect(e: &azos_behavior::payload::PayloadEffect, op: &mut dyn FnMut() -> bool) -> bool {
+        azos_actuation::effect_gate::issue_served(
+            &Effect {
+                kind: azos_actuation::effect_gate::KIND_PAYLOAD,
+                class: if e.toward_safe { Class::Safe } else { Class::Reversible },
+                subject: e.payload_type as u16,
+                tid: azos_sched::current_task_tid(),
+                a0: e.value as u32,
+                a1: 0,
+            },
+            op,
+        )
+    }
+    azos_behavior::payload::set_payload_gate(payload_effect);
     // B2: how the kernel drives a wheel to its safe state when the op missed
     // its deadline, and runs the inverse of a failed command (a stop too).
     // The motor layer's lock-free safe-state entry, not the wheel's locks; it
@@ -244,7 +315,11 @@ pub static ROBOT: azos_ext_api::Manifest = azos_ext_api::Manifest {
     api_level: azos_ext_api::API_LEVEL,
     providers: &[azos_ext_api::Provider {
         name: "robot actuators",
-        kinds: &[azos_actuation::kind::KIND_MOTOR],
+        kinds: &[
+            azos_actuation::kind::KIND_MOTOR,
+            azos_actuation::kind::KIND_PAYLOAD,
+            azos_actuation::kind::KIND_ESC,
+        ],
         stop: stop_robot_actuators,
         panic_stop: stop_robot_actuators_panic,
         on_latch: None,
@@ -388,6 +463,11 @@ pub fn install() {
     // reads, and cannot depend on `azos_behavior` to get it (this crate
     // already depends on `azos_flight`, so the reverse edge would be a
     // cycle) — same shape as the motor gate two hooks above.
+    // The ESC channels: a wheel's is refused, the rest obey the same halt
+    // rule and envelope and are recorded.
+    azos_robot_drivers::esc::set_wheel_channel_probe(esc_channel_is_wheel);
+    azos_robot_drivers::esc::set_throttle_gate(esc_throttle_gate);
+
     azos_flight::set_arm_gate(azos_behavior::safety::estop_is_active);
     kprintln!("[SAFETY] flight-arm gate armed (refuses while e-stop latch holds)");
 

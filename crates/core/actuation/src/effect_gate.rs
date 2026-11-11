@@ -263,7 +263,7 @@ fn within(e: &Effect, meet: u8) -> bool {
     use azos_common::envelope::{rt_permitted, ConfigOp, DeleteOp, DestClass, OtaOp};
     let level = (meet as usize).min(ENVELOPE_DUTY_CAP_PCT.len() - 1);
     match e.kind {
-        KIND_MOTOR => e.a1 <= ENVELOPE_DUTY_CAP_PCT[level],
+        KIND_MOTOR | KIND_ESC => e.a1 <= ENVELOPE_DUTY_CAP_PCT[level],
         KIND_STORAGE_DELETE => DeleteOp::from_u8(e.subject as u8).is_some_and(|op| op.permitted(level as u8)),
         KIND_NET_EGRESS => DestClass::from_u8(e.a1 as u8).is_some_and(|c| c.permitted(level as u8)),
         KIND_CONFIG_WRITE => ConfigOp::from_u8(e.subject as u8).is_some_and(|op| op.permitted(level as u8)),
@@ -472,6 +472,18 @@ fn provenance(tid: u32) -> (u32, u8) {
     }
 }
 
+/// Issue an effect of a kind the robot provider owns (a payload actuator, an
+/// ESC channel) with no deadline and no safe-state entry: its record is
+/// committed, then `op` runs. `false` when no provider serves `kind` or the
+/// gate refused it; `op` did not run then. `op` returns whether the device
+/// took the effect.
+pub fn issue_served(e: &Effect, op: &mut dyn FnMut() -> bool) -> bool {
+    if crate::effect::admit_kind(e.kind, e.class, e.subject as u32, e.tid).is_err() {
+        return false;
+    }
+    issue(e, &Timing::NONE, || ((), op())).is_ok()
+}
+
 /// The record's publish is a release store to RAM; the op's MMIO store that
 /// follows is not ordered after it on aarch64 or riscv64 without this.
 #[cfg(not(feature = "effect-issue-before-commit-canary"))]
@@ -487,7 +499,7 @@ fn device_order() {
 
 /// Host suites: how many times the gate fenced between a record and its op.
 #[cfg(not(target_os = "none"))]
-pub static WMB_CALLS: AtomicU32 = AtomicU32::new(0);
+pub static WMB_CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Commit `e`'s record, or refuse it, for a device write the CALLER runs next:
 /// [`issue`] with an op that does nothing. A framework manager that owns its

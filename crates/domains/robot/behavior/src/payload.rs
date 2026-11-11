@@ -158,17 +158,90 @@ pub fn payload_exec(cmd: PayloadCmd) -> bool {
             crate::logger::SAFETY_PAYLOAD_REFUSED, cmd.payload_type, 0);
         return false;
     }
-    let ok = match cmd.payload_type {
-        PAYLOAD_TYPE_SPRAY       => payload_spray(cmd.value != PAYLOAD_OFF),
-        PAYLOAD_TYPE_GRIPPER     => payload_gripper(cmd.value),
-        PAYLOAD_TYPE_CAM_TRIGGER => payload_cam_trigger(),
-        _                        => false,
-    };
-    if ok {
-        crate::logger::log_actuator_cmd(
-            PAYLOAD_ACTUATOR_TYPE_BASE + cmd.payload_type, cmd.value as i16, 0, 0, 0);
+    if !matches!(cmd.payload_type, PAYLOAD_TYPE_SPRAY | PAYLOAD_TYPE_GRIPPER | PAYLOAD_TYPE_CAM_TRIGGER) {
+        return false;
     }
-    ok
+    let effect = PayloadEffect {
+        payload_type: cmd.payload_type,
+        value: cmd.value,
+        toward_safe: toward_safe(cmd.payload_type, cmd.value),
+    };
+    let mut wrote = false;
+    let mut write = || {
+        wrote = match cmd.payload_type {
+            PAYLOAD_TYPE_SPRAY   => payload_spray(cmd.value != PAYLOAD_OFF),
+            PAYLOAD_TYPE_GRIPPER => payload_gripper(cmd.value),
+            _                    => payload_cam_trigger(),
+        };
+        wrote
+    };
+    // The write is the gate's op: its record is committed before the device
+    // is touched. Without the effect gate (Kconfig EFFECT_WRITE_AHEAD) the
+    // write runs as it always did.
+    #[cfg(not(feature = "payload-ungated-canary"))]
+    let issued = match PAYLOAD_GATE.get() {
+        Some(gate) => gate(&effect, &mut write),
+        None => {
+            write();
+            true
+        }
+    };
+    #[cfg(feature = "payload-ungated-canary")]
+    let issued = {
+        let done = write();
+        match PAYLOAD_GATE.get() {
+            Some(gate) => gate(&effect, &mut || done),
+            None => true,
+        }
+    };
+    if !issued || !wrote {
+        return false;
+    }
+    crate::logger::log_actuator_cmd(
+        PAYLOAD_ACTUATOR_TYPE_BASE + cmd.payload_type, cmd.value as i16, 0, 0, 0);
+    true
+}
+
+/// The gripper position that is its rest (closed, the position it starts in).
+pub const GRIPPER_REST_POS: u8 = 0;
+
+/// Does this command move its actuator toward its safe state: the pump off,
+/// the gripper to rest? Those are never refused by the effect gate.
+const fn toward_safe(payload_type: u8, value: u8) -> bool {
+    match payload_type {
+        PAYLOAD_TYPE_SPRAY => value == PAYLOAD_OFF,
+        PAYLOAD_TYPE_GRIPPER => value == GRIPPER_REST_POS,
+        _ => false,
+    }
+}
+
+/// One payload command as the effect gate is told of it.
+pub struct PayloadEffect {
+    pub payload_type: u8,
+    pub value: u8,
+    pub toward_safe: bool,
+}
+
+/// Runs a payload write as the op of a recorded effect: commits the record,
+/// then calls the op, or refuses and returns `false` without calling it. The
+/// actuation core is where the gate lives, and this crate is below it for
+/// that wiring (`azos_safety_core::actuation` installs it).
+pub type PayloadGate = fn(&PayloadEffect, &mut dyn FnMut() -> bool) -> bool;
+
+azos_common::ro_hook! {
+    static PAYLOAD_GATE: PayloadGate;
+}
+
+/// Install the payload effect gate (boot, once). Unset, a payload write is not
+/// recorded first.
+pub fn set_payload_gate(f: PayloadGate) {
+    PAYLOAD_GATE.set(f);
+}
+
+/// Host tests: forget the installed gate.
+#[cfg(not(target_os = "none"))]
+pub fn clear_payload_gate_for_test() {
+    PAYLOAD_GATE.clear_for_tests();
 }
 
 /// Stop every payload actuator that can move — called from `crate::safety::

@@ -12425,6 +12425,13 @@ host_job host_canary_row "coreutils: the tool image holds no write tree canary" 
 # passes as a class; a grant the task does not hold counts as none; a missing
 # distance turns the model off; a failed range read counts as a reading.
 host_job host_canary_row "payload: panic stop canary" behavior-tests payload-panic-lock-canary the_panic_stop_cuts_the_pump_while_the_gpio_lock_is_held
+host_job host_canary_row "payload: write-ahead canary" behavior-tests payload-ungated-canary a_payload_write_is_the_gates_op_and_runs_after_the_ask
+host_job host_canary_row "payload: effect record canary" actuation-tests effect-issue-before-commit-canary a_served_payload_or_esc_write_runs_after_its_record
+host_job host_canary_row "esc: wheel channel canary" behavior-tests esc-wheel-channel-canary a_throttle_on_a_wheels_channel_is_refused
+host_job host_canary_row "esc: disarm print canary" behavior-tests esc-disarm-print-canary the_disarm_the_latch_runs_takes_no_console_lock
+host_job host_canary_row "esc: halt rule canary" behavior-tests esc-halt-canary a_halted_throttle_is_zero_and_the_envelope_caps_the_rest
+host_job host_canary_row "esc: record step canary" behavior-tests esc-record-canary a_move_past_the_record_step_is_recorded_and_a_flutter_is_not
+host_job host_canary_row "motor: drivetrain half canary" syscall-tests drivetrain-half-canary a_stop_half_is_applied_when_its_partner_is_refused
 host_job host_canary_row "engine: refusal passes as a class canary" behavior-tests infer-refusal-canary a_refusal_is_never_a_class
 host_job host_canary_row "engine: other model's reply canary" behavior-tests infer-model-canary a_reply_of_another_model_is_malformed
 host_job host_canary_row "engine: a timeout passes canary" behavior-tests ml-timeout-canary a_reply_that_does_not_come_stops_the_robot

@@ -48,10 +48,16 @@ pub mod clint {
     }
 }
 
+thread_local! {
+    /// How many `kprintln!` this thread ran: the console takes the UART lock on
+    /// target, and a test can ask that a path took none.
+    pub static KPRINTLN_CALLS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
 #[macro_export]
 macro_rules! kprintln {
-    () => { println!() };
-    ($($arg:tt)*) => { println!($($arg)*) };
+    () => {{ $crate::KPRINTLN_CALLS.with(|c| c.set(c.get() + 1)); println!() }};
+    ($($arg:tt)*) => {{ $crate::KPRINTLN_CALLS.with(|c| c.set(c.get() + 1)); println!($($arg)*) }};
 }
 
 /// The leveled forms (`crates/drivers/sys/src/uart.rs`): every level prints
@@ -179,6 +185,7 @@ pub mod pwm {
     static DUTY: AtomicU32 = AtomicU32::new(0);
 
     pub fn pwm_enable(_ch: u32) -> i32 { 0 }
+    pub fn pwm_disable(_ch: u32) -> i32 { 0 }
     pub fn pwm_set_period(_ch: u32, ns: u32) -> i32 {
         PERIOD.store(ns, Ordering::Relaxed); 0
     }

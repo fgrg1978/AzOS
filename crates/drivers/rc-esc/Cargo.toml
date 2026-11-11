@@ -12,6 +12,10 @@ vf2 = []
 k1  = []
 # The Raspberry Pi 5 board (aarch64): like vf2/k1, no `RcMode::Simulated`.
 rpi5 = []
+# Host-suite canary (tests/host/behavior-tests): the wheel-channel refusal is skipped.
+esc-wheel-channel-canary = []
+# Host-suite canary (tests/host/behavior-tests): the disarm prints a console line.
+esc-disarm-print-canary = []
 
 [dependencies]
 azos_common       = { workspace = true }

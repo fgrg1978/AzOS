@@ -31,7 +31,7 @@
 /// - 2000 µs pulse = 100% throttle (full power)
 /// - Arm sequence: hold 1000 µs for 2 seconds
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 /// Maximum ESC channels.
 pub const ESC_MAX_CH: usize = 8;
@@ -97,6 +97,9 @@ pub fn esc_disarm() {
         let _ = azos_drv_actuator::pwm::pwm_disable(i as u32);
     }
     ESC_ARMED.store(false, Ordering::Release);
+    // The latch's stop runs this: no console line, which would take the UART
+    // lock (a stalled holder would hold the stop with it).
+    #[cfg(feature = "esc-disarm-print-canary")]
     azos_drv_sys::kprintln!("[ESC] Disarmed");
 }
 
@@ -126,27 +129,87 @@ pub fn esc_disarm_panic() {
     ESC_ARMED.store(false, Ordering::Release);
 }
 
+/// Runs one throttle write as the op of a recorded, clamped effect: the
+/// installed gate chooses the throttle (tenths of a percent) the write
+/// carries, commits its record, and calls `write` with it, or refuses and
+/// returns `false` without calling it.
+pub type ThrottleGate = fn(ch: u8, asked_tenths: u16, write: &mut dyn FnMut(u16) -> bool) -> bool;
+
+azos_common::ro_hook! {
+    static THROTTLE_GATE: ThrottleGate;
+}
+
+azos_common::ro_hook! {
+    /// Is PWM channel `ch` a wheel's? The motor layer owns that map
+    /// (`azos_robot::motor::pwm_channel_motor_id`), and this crate sits below it.
+    static WHEEL_CHANNEL: fn(u32) -> bool;
+}
+
+/// Install the throttle gate (boot, once). Unset, a throttle is written as asked.
+pub fn set_throttle_gate(f: ThrottleGate) {
+    THROTTLE_GATE.set(f);
+}
+
+/// Install the wheel-channel query (boot, once). Unset, no channel is a wheel's.
+pub fn set_wheel_channel_probe(f: fn(u32) -> bool) {
+    WHEEL_CHANNEL.set(f);
+}
+
+/// Throttle writes refused because their channel drives a wheel.
+static WHEEL_REFUSALS: AtomicU32 = AtomicU32::new(0);
+
+/// How many throttle writes were refused for a wheel's channel since boot.
+pub fn esc_wheel_refusals() -> u32 {
+    WHEEL_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// Host tests: forget both hooks.
+#[cfg(not(target_os = "none"))]
+pub fn clear_hooks_for_test() {
+    THROTTLE_GATE.clear_for_tests();
+    WHEEL_CHANNEL.clear_for_tests();
+}
+
 /// Set throttle for a single ESC channel.
 ///
 /// - `ch`: channel index (0-based)
 /// - `pct`: throttle percentage × 10 (0-1000 = 0.0%-100.0%)
 ///
-/// Only works when armed.  If not armed, silently ignored.
+/// Only works when armed.  If not armed, silently ignored. A channel that
+/// the motor layer has bound to a wheel is refused: the same compare register
+/// is the wheel's duty, and a throttle there would bypass the wheel's halt
+/// rule, envelope and effect record.
 pub fn esc_set_throttle(ch: u8, pct: u16) {
     // Never spin an ESC after a panic — esc_disarm_panic() already stopped it.
     if azos_common::is_panicked() { return; }
     if !ESC_ARMED.load(Ordering::Acquire) { return; }
-    let ch = ch as usize;
-    if ch >= ESC_MAX_CH { return; }
+    let chi = ch as usize;
+    if chi >= ESC_MAX_CH { return; }
+    #[cfg(not(feature = "esc-wheel-channel-canary"))]
+    if let Some(is_wheel) = WHEEL_CHANNEL.get() {
+        if is_wheel(ch as u32) {
+            WHEEL_REFUSALS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
 
     let pct = if pct > 1000 { 1000 } else { pct };
-    ESC_THROTTLE[ch].store(pct, Ordering::Relaxed);
-
     // `pct` is tenths of a percent (0-1000); `pwm_set_duty_pct` takes a
     // plain 0-100 percentage — the actual PWM-level "1000-2000 µs pulse"
     // shaping is `pwm.rs`'s job (its own duty-cycle-to-register math), not
     // re-derived here.
-    let _ = azos_drv_actuator::pwm::pwm_set_duty_pct(ch as u32, (pct / 10) as u32);
+    let mut write = |tenths: u16| {
+        ESC_THROTTLE[chi].store(tenths, Ordering::Relaxed);
+        azos_drv_actuator::pwm::pwm_set_duty_pct(ch as u32, (tenths / 10) as u32) >= 0
+    };
+    match THROTTLE_GATE.get() {
+        Some(gate) => {
+            gate(ch, pct, &mut write);
+        }
+        None => {
+            write(pct);
+        }
+    }
 }
 
 /// Read current throttle value for a channel.
