@@ -13745,6 +13745,41 @@ host_job host_canary_row "ota: stream split canary" ota-tests update-canary-spli
 host_job host_canary_row "ota: sidecar verdict canary" ota-tests update-canary-sidecar-verify the_staged_image_is_judged_by_the_signature_that_came_with_it
 host_job host_canary_row "ota: kernel sig canary" ota-tests update-canary-kernel-sig a_kernel_signature_that_does_not_verify_is_refused_at_staging_and_switch
 host_job host_canary_row "crypto: rsig kind canary" crypto-tests rsig-canary-kind-ignored a_signature_is_good_for_its_own_payload_kind_only
+# The update key set (Kconfig KEY_ROTATION; crypto-tests keyset_tests, ota-tests
+# trust_tests): a revoked key and a key below the epoch floor verify nothing, a record
+# is the next in sequence and signed by a verifying key, the set is never left empty, and
+# the volume's raise-only floor holds when the chain is cut. Each canary skips one rule
+# and the named test, alone, goes red. The on build's tests (feature key-rotation) pass
+# alone, the off build's run in the suite (the key is the embedded one whatever the
+# volume holds), each with a canary of its own.
+host_job host_canary_row "keyset: revoked canary" crypto-tests keyset-canary-revoked-accepted a_revoked_key_verifies_no_more_and_cannot_be_added_back
+host_job host_canary_row "keyset: epoch canary" crypto-tests keyset-canary-epoch-ignored a_rotation_adds_the_new_key_and_retires_the_old
+host_job host_canary_row "keyset: sequence canary" crypto-tests keyset-canary-seq-ignored a_record_is_the_next_in_sequence_and_signed_by_a_verifying_key
+host_job host_canary_row "keyset: record signature canary" crypto-tests keyset-canary-record-signature a_replay_stops_at_the_first_bad_record_and_says_where_and_why
+host_job host_canary_row "keyset: last key canary" crypto-tests keyset-canary-last-key a_record_can_never_leave_no_verifying_key
+host_job host_canary_row "keyset: cut chain canary" crypto-tests keyset-canary-bootmeta-floor a_cut_chain_keeps_the_floor_the_volume_remembers
+# The kernel with the key set built in (Kconfig KEY_ROTATION: the set, its chain file, the
+# boot's replay, the console's `ota keys`) type-checks on each ISA; the default builds
+# above leave it off, so nothing else compiles that code.
+key_rotation_check_row() { # <label> <riscv64|aarch64|x86_64>
+    local label="$1" isa="$2" out rc=0
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    out="$(cd "$REPO_ROOT" && make check ARCH="$isa" CHECK_SELECT="CONFIG_KEY_ROTATION=y,CONFIG_OTA_SIG_MANDATORY=y" 2>&1)" || rc=$?
+    if [ "$rc" = 0 ] && ! printf '%s\n' "$out" | grep -E "^(error|warning)" | qgrep -vqE "$A64_KNOWN_NOISE|^warning: [A-Za-z0-9_-]+@[0-9]|drone-cut-canary|ground-drives-canary|companion_client"; then
+        ok
+    else
+        bad; printf '%s\n' "$out" | grep -m5 -E "^error|^warning|-->" | sed 's/^/      /'
+    fi
+}
+host_job key_rotation_check_row "key rotation: kernel check (riscv64)" riscv64
+host_job key_rotation_check_row "key rotation: kernel check (aarch64)" aarch64
+host_job key_rotation_check_row "key rotation: kernel check (x86_64)" x86_64
+host_job host_feature_row "ota: key rotation on (chain)" ota-tests key-rotation with_rotation_on_the_chain_leads_to_the_set_and_the_volumes_floor_holds
+host_job host_feature_row "ota: key rotation on (record)" ota-tests key-rotation with_rotation_on_a_record_is_applied_and_the_chain_file_is_bounded
+host_job host_feature_row "ota: key rotation on (update paths)" ota-tests key-rotation the_update_paths_follow_the_set
+host_job host_canary_row "ota: key rotation on canary" ota-tests key-rotation,keyset-canary-bootmeta-floor with_rotation_on_the_chain_leads_to_the_set_and_the_volumes_floor_holds
+host_job host_canary_row "ota: key rotation off canary" ota-tests trust-canary-off-applies with_rotation_off_a_chain_is_ignored_and_a_record_is_refused
 # The companion link's task is given the two statics it needs (the kernel derives
 # them), not the board key they and every identity derive from. The canary hands
 # the key out; the named test, alone, must go red.

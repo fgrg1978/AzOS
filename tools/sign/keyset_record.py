@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+"""keyset_record.py: sign a record that changes the update key set (Kconfig
+KEY_ROTATION), the other half of `crates/core/crypto/src/keyset.rs`.
+
+    keyset_record.py add    --signer-priv P --seq N --key PUB --epoch E --out F
+    keyset_record.py rotate --signer-priv P --seq N --key PUB --epoch E --out F
+    keyset_record.py revoke --signer-priv P --seq N --key PUB            --out F
+    keyset_record.py raise  --signer-priv P --seq N --epoch E            --out F
+    keyset_record.py --self-test
+
+`--signer-priv` is the raw seed of a key that verifies in the device's set (the
+fleet key at first); `--seq` is the last record's number plus one (the device's
+`ota keys` prints it); `--key` is the raw public key file of the key added or
+revoked. The record file goes to the device (`ota keys apply <path>` on the
+recovery console), which appends it to /KEYSET.REC. ROTATE retires every key
+below its epoch: re-sign the recovery slot first (see
+Documentation/design/key-rotation.md). The fleet's private key is never read
+by anything but its owner's invocation: use tools/keys/test_priv.bin to try it.
+"""
+
+import argparse
+import hashlib
+import struct
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sigalg  # noqa: E402
+
+MAGIC = b"KSET"
+FIXED_LEN = 52
+DOMAIN = b"azos-kset-v1\0\0\0\0"
+OPS = {"add": 1, "rotate": 2, "revoke": 3, "raise": 4}
+
+
+def record(signer: "sigalg.Signer", seq: int, op: str, epoch: int, operand: bytes) -> bytes:
+    """One signed record, `keyset::Record`'s layout byte for byte."""
+    alg_id, key_len, sig_len = sigalg.info(signer.alg)
+    want = {"add": key_len, "rotate": key_len, "revoke": 32, "raise": 0}[op]
+    assert len(operand) == want, f"{op}: operand of {len(operand)} bytes, want {want}"
+    head = (MAGIC + struct.pack("<HH", alg_id, sig_len) + sigalg.key_id(alg_id, signer.public)
+            + struct.pack("<IB3xI", seq, OPS[op], epoch))
+    assert len(head) == FIXED_LEN
+    body = head + operand
+    sig = signer.sign(DOMAIN + body)
+    assert len(sig) == sig_len
+    return body + sig
+
+
+def _read_pub(path: str) -> bytes:
+    b = Path(path).read_bytes()
+    if len(b) != 32:
+        sys.exit(f"error: {path} is {len(b)} bytes, want 32 (a raw Ed25519 public key)")
+    return b
+
+
+def self_test() -> int:
+    fixture = Path(__file__).resolve().parents[2] / "tests/host/crypto-tests/fixtures/keyset_record.hex"
+    a, b = sigalg.Signer(bytes([0x41]) * 32), sigalg.Signer(bytes([0x42]) * 32)
+    want = bytes.fromhex(fixture.read_text().strip())
+    got = record(a, 1, "add", 1, b.public)
+    fails = []
+    if got != want:
+        fails.append("the ADD record differs from the fixture the device's tests read")
+    for op, epoch, operand, n in (("rotate", 2, b.public, 148), ("revoke", 0, sigalg.key_id(1, b.public), 148), ("raise", 3, b"", 116)):
+        r = record(a, 2, op, epoch, operand)
+        if len(r) != n or r[:4] != MAGIC or r[44] != OPS[op]:
+            fails.append(f"{op}: wrong length or head ({len(r)} bytes)")
+    if fails:
+        print("keyset_record self-test FAILED:\n  " + "\n  ".join(fails))
+        return 1
+    print("keyset_record self-test ok")
+    return 0
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("op", choices=sorted(OPS))
+    p.add_argument("--signer-priv", required=True, help="raw seed of a key that verifies in the device's set")
+    p.add_argument("--seq", type=int, required=True, help="the last record's number plus one")
+    p.add_argument("--key", help="public key file: the key added, or revoked")
+    p.add_argument("--epoch", type=int, default=0, help="add: the key's epoch; rotate, raise: the new floor")
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    signer = sigalg.signer(Path(a.signer_priv))
+    alg_id = sigalg.info(signer.alg)[0]
+    if a.op in ("add", "rotate", "revoke") and not a.key:
+        p.error(f"{a.op} needs --key")
+    if a.op in ("rotate", "raise") and a.epoch < 1:
+        p.error(f"{a.op} needs --epoch above the current floor")
+    operand = {"add": lambda: _read_pub(a.key), "rotate": lambda: _read_pub(a.key),
+               "revoke": lambda: sigalg.key_id(alg_id, _read_pub(a.key)), "raise": lambda: b""}[a.op]()
+    Path(a.out).write_bytes(record(signer, a.seq, a.op, 0 if a.op == "revoke" else a.epoch, operand))
+    print(f"{a.out}: {a.op} record {a.seq}, signed by {hashlib.sha256(signer.public).hexdigest()[:8]}...")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
