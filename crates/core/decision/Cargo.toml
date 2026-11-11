@@ -32,3 +32,9 @@ canary-global-security-bucket = []
 # saturates the first two numbers to 32 bits and cuts the third to 40 (the
 # layout before version 2).
 compact-saturate-canary = []
+# Host canary (decisions-tests), never in a real build: the compact receipt drops
+# the receipt id, the boot and the clock.
+compact-identity-canary = []
+# Host canary (sched-policy-tests), never in a real build: a pledge refusal is not
+# caller-paced, so the ones after the first of a mask bit are in the ring only.
+pledge-unpaced-canary = []

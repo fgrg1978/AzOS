@@ -13830,12 +13830,26 @@ host_job host_canary_row "decisions: memory kill canary" decisions-tests mem-kil
 # into the reserve.
 host_job host_canary_row "decisions: compact receipt canary" decisions-tests compact-saturate-canary \
     every_rule_survives_the_compact_round_trip
+host_job host_canary_row "decisions: receipt identity canary" decisions-tests compact-identity-canary \
+    every_rule_survives_the_compact_round_trip
 host_job host_canary_row "decisions: sink drop silent canary" actuation-tests decision-sink-drop-silent \
     a_refusal_the_recorder_cannot_take_is_counted_and_reported
 host_job host_canary_row "decisions: safety receipt reserve canary" actuation-tests decision-refusal-ordinary-canary \
     a_safety_refusal_uses_the_reserve_with_the_queue_at_its_limit
 host_job host_canary_row "estop: refused clears are records canary" actuation-tests estop-refusal-metered-canary \
     every_refused_clear_is_a_decision_record
+# A task's per-window bound on denial records: what it holds back is a decision
+# record, and a typed denial is a decision with no flight-record hook installed.
+host_job host_canary_row "cap denial: window summary decision canary" syscall-tests cap-window-summary-unrecorded-canary \
+    the_count_a_window_held_back_is_a_decision_record
+host_job host_canary_row "cap denial: no hook still a decision canary" syscall-tests cap-denial-needs-recorder-canary \
+    a_typed_denial_without_the_flight_recorder_is_still_a_decision
+host_job host_canary_row "linux module: refusal decision canary" syscall-tests module-refusal-silent-canary \
+    a_refused_module_is_a_decision_record
+host_job host_canary_row "net: gate unset record canary" net-tests egress-gate-unset-silent-canary \
+    a_domain_sending_with_no_gate_leaves_one_record_that_nothing_was_asked
+host_job host_canary_row "pledge: refusals past the first durable canary" sched-policy-tests pledge-unpaced-canary \
+    a_pledge_refusal_flood_is_durable_to_the_burst_and_reported
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back

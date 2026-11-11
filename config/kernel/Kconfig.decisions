@@ -44,11 +44,21 @@ config DECISION_REFUSALS_DURABLE
       Every refusal that goes through crates/core/decision (boot deadline
       and memory admission, the real-time band cap, and the run-time
       SCHED_DEADLINE reservation `rt::reserve` refusing a task) also writes
-      one record to the flight recorder, which survives a reset: the rule,
-      the subject and the numbers it compared (for a reservation: the
-      budget and period asked and the budget the best hart could still
-      give). A refusal leaves a receipt whether or not DECISION_RECORDS_DEV
-      is on. So does every verdict of the console login (CONSOLE_LOGIN): a
+      one receipt to the flight recorder, which survives a reset: the rule,
+      the subject and the three numbers it compared, whole (for a
+      reservation: the budget and period asked and the budget the best hart
+      could still give), the receipt's id, the boot and the clock. A refusal
+      leaves a receipt whether or not DECISION_RECORDS_DEV is on.
+
+      Durable means a FAT32 volume. The flight recorder writes to /LOG on
+      the boot volume; a board with none (no SD card, no disk, a volume that
+      did not mount) has no recorder, and its refusals then live in RAM only:
+      the journal (DECISION_JOURNAL_ENTRIES) and the introspection view, lost
+      at the reset. The console says "flight recorder unavailable" at boot
+      when that is the case. A refusal the recorder cannot take for want of
+      queue room (a real-time caller, or one holding a lock, cannot flush) is
+      counted by rule and reported by a later `refusal-limited` record;
+      safety refusals use the recorder's safety reserve. So does every verdict of the console login (CONSOLE_LOGIN): a
       session admitted is an audit record like an attempt refused.
 
       The record is queued, not flushed, in a real-time caller: the log
@@ -74,8 +84,11 @@ config DECISION_DENY_DURABLE_PER_SEC
     range 0 1000
     default 4
     help
-      A record a task can raise once per syscall (rules `cap-denial`,
-      `deadline-expired`, `call-admission`, `wait-cycle`) also writes a
+      A record a task can raise once per syscall (the rules of
+      `Rule::caller_paced`: `cap-denial`, `deadline-expired`, `call-admission`,
+      `wait-cycle`, `exec-grant`, `effect-unserved`, `budget-grow`,
+      `safety-line`, `ring3-dma`, `line-grant`, `msi-vector`, `cam-capture`, `pledge`)
+      also writes a
       flight-recorder record, through a token bucket per Domain and rule: this
       many records per second refill the bucket, DECISION_DENY_DURABLE_BURST
       is its depth. The threads of one process share their Domain's bucket.
@@ -103,6 +116,29 @@ config DECISION_DENY_DURABLE_BURST
       Depth of the per-Domain, per-rule bucket of
       DECISION_DENY_DURABLE_PER_SEC: how many records a Domain may leave back
       to back, from a full bucket.
+
+config CAP_DENIAL_RECORDS_PER_WINDOW
+    int "Capability denial records per task, class and one-second window"
+    range 1 64
+    default 4
+    help
+      crates/core/syscall/src/handlers.rs: a task's refused capability checks
+      (and its seccomp audit records and refused ring-3 execs, each class with a
+      budget of its own) leave this many records per one-second window, in the
+      flight-recorder ring and as decision records; the rest of the window is
+      counted and written as ONE `SAFETY_CAP_DENIED_SUPPRESSED` record when it
+      closes, and as a `refusal-limited` decision record (the rule cap-denial,
+      the count), which is also in the security chain. A task is bounded on its
+      own: another task's budget is untouched, so a probing task cannot silence
+      the denials of the others, only its own beyond this number.
+
+      This is the first of three limiters in series on a capability denial: this
+      window, then DECISION_DENY_DURABLE_PER_SEC's bucket for the durable
+      receipt, then the security ring's per-class share. Raise it to keep more of
+      a probing task's first seconds; lower it on a small board.
+
+      Cost: none in instructions; a task's record count is a field of its
+      window entry.
 
 config DECISION_RECORDS_CONSOLE
     # cargo-feature: decisions-console

@@ -290,26 +290,33 @@ impl ProvenanceRecord {
             n1 = n1.min(u32::MAX as u64);
             n2 &= (1 << 40) - 1;
         }
-        let key = self.seq as u32;
-        let mut head = part_header(COMPACT_BASE_CODE, self, 0, key);
-        put32(&mut head, 8, self.subject);
+        let mut me = *self;
+        if cfg!(feature = "compact-identity-canary") {
+            me.seq = 0;
+            me.session_id = 0;
+            me.clock_ns = 0;
+        }
+        let me = &me;
+        let key = me.seq as u32;
+        let mut head = part_header(COMPACT_BASE_CODE, me, 0, key);
+        put32(&mut head, 8, me.subject);
         put64(&mut head, 12, n0);
         c.push(head);
-        let mut p = part_header(COMPACT_EXT_CODE, self, PART_N1, key);
+        let mut p = part_header(COMPACT_EXT_CODE, me, PART_N1, key);
         put64(&mut p, 8, n1);
-        put32(&mut p, 16, self.session_id as u32);
+        put32(&mut p, 16, me.session_id as u32);
         c.push(p);
-        let mut p = part_header(COMPACT_EXT_CODE, self, PART_N2, key);
+        let mut p = part_header(COMPACT_EXT_CODE, me, PART_N2, key);
         put64(&mut p, 8, n2);
-        put32(&mut p, 16, self.topology_row_id);
+        put32(&mut p, 16, me.topology_row_id);
         c.push(p);
-        let mut p = part_header(COMPACT_EXT_CODE, self, PART_CLOCK, key);
-        put64(&mut p, 8, self.clock_ns);
-        put32(&mut p, 16, (self.seq >> 32) as u32);
+        let mut p = part_header(COMPACT_EXT_CODE, me, PART_CLOCK, key);
+        put64(&mut p, 8, me.clock_ns);
+        put32(&mut p, 16, (me.seq >> 32) as u32);
         c.push(p);
-        if self.image_hash_prefix != 0 {
-            let mut p = part_header(COMPACT_EXT_CODE, self, PART_IMAGE, key);
-            put64(&mut p, 8, self.image_hash_prefix);
+        if me.image_hash_prefix != 0 {
+            let mut p = part_header(COMPACT_EXT_CODE, me, PART_IMAGE, key);
+            put64(&mut p, 8, me.image_hash_prefix);
             c.push(p);
         }
         c

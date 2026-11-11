@@ -1444,6 +1444,26 @@ mod deny_receipts {
         assert_eq!(refused_with(Rule::ExecGrant as u8) as u64, BURST, "an admitted exec adds no durable record");
     }
 
+    /// A program that keeps calling what its pledge gave up is limited like a
+    /// flood of denials: the first refusal of a mask bit and the burst are
+    /// durable (not only the first), the rest are counted and reported, so the
+    /// refusals after the first are not ring-only.
+    ///
+    /// **Canary** `pledge-unpaced-canary`: the `Deny`s after the first stay in
+    /// the ring, nothing past the first is durable and no report is written.
+    #[test]
+    fn a_pledge_refusal_flood_is_durable_to_the_burst_and_reported() {
+        let _g = scene();
+        let tid = 0x7800_0040;
+        record(Rule::Pledge, Verdict::Refuse, tid, [0b101, 1, 7]);
+        for _ in 0..BURST * 3 {
+            record(Rule::Pledge, Verdict::Deny, tid, [0b101, 1, 7]);
+        }
+        let durable = GOT.lock().unwrap().iter().filter(|r| r.0 == Rule::Pledge as u8 && r.2 == tid).count() as u64;
+        assert_eq!(durable, BURST, "the burst of refusals, not only the first");
+        assert_eq!(reports(tid), vec![[Rule::Pledge as u64, 1, 1]], "the start of the run is reported at once");
+    }
+
     /// A loop of `brk` past its row's ceiling is limited per Domain like a
     /// flood of denials: the burst of `budget-grow` refusals is durable, the
     /// rest is reported, so the loop cannot push every other receipt out of

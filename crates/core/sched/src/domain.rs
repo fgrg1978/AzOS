@@ -1079,8 +1079,10 @@ fn judge(d: &Domain, tid: u32, door: Door, nr: u64, bit: u8) -> bool {
 /// A call the mask refused: the `pledge` record (subject the calling task,
 /// `mask` the mask in force, the action word the `door`). The first refusal of
 /// each mask bit is a `Refuse` (durable where refusals are: it is the one that
-/// says a program stepped outside what it promised); the rest are `Deny`, which
-/// stays in the ring. Called from the prologue and from a ring entry's dispatch
+/// says a program stepped outside what it promised); the rest are `Deny`, in the
+/// ring and, under the per-task bucket every caller-paced rule passes
+/// (`Rule::caller_paced`), durable up to its burst with the count held back in a
+/// `refusal-limited` report. Called from the prologue and from a ring entry's dispatch
 /// ([`admit`]), neither of which holds a spinlock.
 #[cold]
 #[inline(never)]

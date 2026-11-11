@@ -474,6 +474,58 @@ fn a_flood_is_bounded_and_its_summary_counts_every_suppressed_denial() {
     );
 }
 
+/// **What the window holds back is a decision.** The count a closed window
+/// writes as a flight record is also a `RefusalLimited` decision (rule
+/// cap-denial, the count, the window marker), so `why` and the security chain
+/// see it.
+///
+/// **Canary** `cap-window-summary-unrecorded-canary`: the summary is the flight
+/// record only.
+#[test]
+fn the_count_a_window_held_back_is_a_decision_record() {
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene { tid: a };
+    arm_limiter();
+    become_user(a);
+    for _ in 0..20 {
+        gpio_denial(7);
+    }
+    let before = azos_decision::total();
+    set_now(WINDOW);
+    gpio_denial(7);
+    let held: Vec<_> = (before + 1..=azos_decision::total())
+        .filter_map(azos_decision::lookup)
+        .filter(|r| r.rule == azos_decision::Rule::RefusalLimited as u8)
+        .collect();
+    assert_eq!(held.len(), 1, "the window's count is not in the decision log: {held:?}");
+    assert_eq!(held[0].n, [azos_decision::Rule::CapDenial as u64, 16, azos_decision::LIMITED_BY_WINDOW]);
+    assert_eq!(held[0].subject, GPIO as u32);
+}
+
+/// **No flight-record hook, still a decision.** A typed denial with the
+/// flight-record recorder not installed is a `CapDenial` decision under the
+/// per-task bound.
+///
+/// **Canary** `cap-denial-needs-recorder-canary`: no hook, no record.
+#[test]
+fn a_typed_denial_without_the_flight_recorder_is_still_a_decision() {
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene { tid: a };
+    arm_limiter();
+    CAP_DENY_TYPED_RECORDER.clear_for_tests();
+    become_user(a);
+    let before = azos_decision::total();
+    typed_gpio_denial();
+    set_cap_deny_typed_recorder(typed_hook);
+    let mine: Vec<_> = (before + 1..=azos_decision::total())
+        .filter_map(azos_decision::lookup)
+        .filter(|r| r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == a)
+        .collect();
+    assert_eq!(mine.len(), 1, "a denial left no decision with the recorder hook unset");
+}
+
 /// **Per task.** Task B's denials in the same window as A's flood are all
 /// recorded.
 ///

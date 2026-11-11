@@ -273,21 +273,27 @@ pub(crate) fn note_typed_denial_recorded(tid: u32, kind: azos_abi::cap::CapType,
         return false;
     }
     let r = CAP_DENY_TYPED_RECORDER.get();
-    if let Some(f) = r {
-        if admit_denial_record_for(tid, kind.denial_code()) {
+    // Without the flight-record hook (a build that did not install it) the
+    // denial is still a decision under the per-task bound: `cap-denial-needs-
+    // recorder-canary` restores the old nesting, where no hook meant no record.
+    if r.is_none() && cfg!(feature = "cap-denial-needs-recorder-canary") {
+        return false;
+    }
+    if admit_denial_record_for(tid, kind.denial_code()) {
+        if let Some(f) = r {
             f(kind.denial_code(), e.code());
-            // Kconfig DECISION_RECORDS_DEV: the same denial, under the same
-            // per-task bound, as an explained decision. Off: nothing.
-            azos_decision::record_keyed(
-                azos_decision::Rule::CapDenial,
-                azos_decision::Verdict::Deny,
-                tid,
-                durable_bucket(tid),
-                [kind.denial_code() as u64, e.code() as u64, 0],
-            );
-            note_denial_recorded(tid);
-            return true;
         }
+        // Kconfig DECISION_RECORDS_DEV: the same denial, under the same
+        // per-task bound, as an explained decision. Off: nothing.
+        azos_decision::record_keyed(
+            azos_decision::Rule::CapDenial,
+            azos_decision::Verdict::Deny,
+            tid,
+            durable_bucket(tid),
+            [kind.denial_code() as u64, e.code() as u64, 0],
+        );
+        note_denial_recorded(tid);
+        return true;
     }
     false
 }
@@ -342,7 +348,7 @@ pub(crate) fn note_typed_denial_recorded(tid: u32, kind: azos_abi::cap::CapType,
 /// with a shared budget of four that audit record was never written (gate 40).
 /// A loop is cut off after the fourth record of its class, and the classes it
 /// does not flood keep their own four.
-const DENIAL_RECORDS_PER_WINDOW: u32 = 4;
+const DENIAL_RECORDS_PER_WINDOW: u32 = azos_limits::CAP_DENIAL_RECORDS_PER_WINDOW as u32;
 
 /// The record classes a task's entry keeps a separate budget for.
 const DENIAL_CLASSES: usize = 3;
@@ -555,6 +561,11 @@ fn admit_denial_record_for(tid: u32, kind_code: u8) -> bool {
     };
     for &(kind, count) in owed.as_slice() {
         (lim.summary)(kind, count);
+        // The same count as a decision: what the bound held back is in the
+        // decision log and the security chain, not only in a flight record.
+        if !cfg!(feature = "cap-window-summary-unrecorded-canary") {
+            azos_decision::report_window_suppressed(kind, count);
+        }
     }
     admit
 }

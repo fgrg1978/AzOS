@@ -240,3 +240,32 @@ fn without_the_policy_a_package_below_its_floor_starts() {
     azos_ipc::launch_cap::launch_grant_cap(tid, &pkg_target(&PKG_LOW), CapPerms::EXEC).unwrap();
     assert_eq!(decide(tid, Site::SpawnEx, "LOWPKG.ELF", &LOW), Ok(Basis::Package));
 }
+
+/// **A refused Linux module is a decision record.** Each way `DOMAIN_MODULE_VERIFY`
+/// and `DOMAIN_MODULE_MAP_X` refuse a module (`module_ops.rs`) writes an
+/// `ExecGrant` refusal at site `Module` naming the basis and the address (or the
+/// digest prefix). The syscalls themselves are not hosted here (they need the
+/// generated module-hash table and the Linux lane's address space); the QEMU
+/// ktest on the Linux lane drives them.
+///
+/// **Canary** `module-refusal-silent-canary`: the refusal leaves an errno only.
+#[test]
+fn a_refused_module_is_a_decision_record() {
+    use crate::exec_grant::record_module_refusal;
+    let _g = serial();
+    let tid = caller();
+    let since = azos_decision::total();
+    for (basis, first) in [
+        (Basis::ModuleUnlisted, 0xDEAD_BEEF_0000_0001),
+        (Basis::ModulePages, 0x7000_0000),
+        (Basis::ModuleWindow, 0x7000_1000),
+        (Basis::ModuleMemory, 0x7000_2000),
+        (Basis::ModuleWx, 0x7000_3000),
+    ] {
+        assert_ne!(record_module_refusal(tid, basis, first), 0, "{basis:?} left no record");
+    }
+    let got = records(since);
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert!(got.iter().all(|r| r.0 == Verdict::Refuse as u8 && r.1 == tid && r.2[2] == Site::Module as u64));
+    assert_eq!(got[0].2, [0xDEAD_BEEF_0000_0001, Basis::ModuleUnlisted as u64, Site::Module as u64]);
+}

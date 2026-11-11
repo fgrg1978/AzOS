@@ -445,6 +445,26 @@ const SAFETY_RULES: [Rule; 11] = [
     Rule::LineGrant,
 ];
 
+/// The third number of a [`Rule::RefusalLimited`] report of capability denial
+/// (or seccomp audit, or exec refusal) records a task's per-window bound held
+/// back (Kconfig `CAP_DENIAL_RECORDS_PER_WINDOW`): the first number is
+/// [`Rule::CapDenial`], the second the count, and the subject the denial kind
+/// code of the class that was cut.
+pub const LIMITED_BY_WINDOW: u64 = u64::MAX - 1;
+
+/// Write the report that a task's bound held back `count` records of the class
+/// `kind_code` in a window ([`LIMITED_BY_WINDOW`]).
+pub fn report_window_suppressed(kind_code: u8, count: u32) {
+    record_full(
+        Rule::RefusalLimited,
+        Verdict::Refuse,
+        kind_code as u32,
+        kind_code as u32,
+        [Rule::CapDenial as u64, count as u64, LIMITED_BY_WINDOW],
+        Origin::default(),
+    );
+}
+
 /// [`Rule::is_safety`] for a rule's code in a record.
 pub fn rule_code_is_safety(code: u8) -> bool {
     SAFETY_RULES.iter().any(|r| *r as u8 == code)
@@ -526,7 +546,12 @@ impl Rule {
     /// reported by [`Rule::RefusalLimited`]. Every other rule's refusals are
     /// system events and are never limited.
     pub const fn caller_paced(self) -> bool {
-        matches!(self, Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::ExecGrant
+        // Canary `pledge-unpaced-canary`: a pledge refusal after the first of a
+        // mask bit stays a ring-only `Deny`, as before.
+        if cfg!(feature = "pledge-unpaced-canary") && matches!(self, Rule::Pledge) {
+            return false;
+        }
+        matches!(self, Rule::Pledge | Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::ExecGrant
             | Rule::EffectUnserved | Rule::Speculative | Rule::BudgetGrow | Rule::SafetyLine | Rule::Ring3Dma
             | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture)
     }
@@ -973,6 +998,9 @@ pub const RULES: &[RuleInfo] = &[
         // IPv6 its last four bytes), `class` its distance (1 local link, 2 private network, 3 anywhere) and
         // `level` the envelope level that held it (1 cautious, 2 slow, 3 contained). An admit (Kconfig SEC_LOG:
         // a security record each time a socket starts talking to a destination) has level 0.
+        // `level` is `u64::MAX` for the one admission written when a
+        // Domain-owned socket first sends with no egress gate installed (nothing
+        // was asked; the subject is the owner, the first two numbers 0).
         name: "envelope-egress",
         subject: "tid",
         fields: ["dest", "class", "level"],
@@ -1372,7 +1400,10 @@ pub const RULES: &[RuleInfo] = &[
         // name the Domain). `started` is 1 when the run's first record was
         // held back (that one is counted in `held`), 0 for the rest of it;
         // `u64::MAX` marks a report of refusals the durable recorder could not
-        // take (a full queue): subject 0, `rule` the rule, `held` the count.
+        // take (a full queue): subject 0, `rule` the rule, `held` the count;
+        // `u64::MAX - 1` marks a report of capability-denial records a task's
+        // per-window bound held back: `rule` cap-denial, `held` the count, the
+        // subject the denial kind code of the class.
         name: "refusal-limited",
         subject: "domain",
         fields: ["rule", "held", "started"],
@@ -1429,7 +1460,11 @@ pub const RULES: &[RuleInfo] = &[
         // basis: 1 image grant, 2 package grant, 3 the caller's own row
         // (admitted); 4 no grant, 5 bytes bound to no row, 6 not a Linux row,
         // 7 no topology row, 8 the package is below its security floor
-        // (refused). site: 0 SYS_SPAWN_EX, 1 execve.
+        // (refused). site: 0 SYS_SPAWN_EX, 1 execve, 2 a Linux module
+        // (basis 9 not in the module table, 10 too many pages, 11 outside the
+        // module window, 12 not the caller's private RW memory, 13 writable
+        // after the flip); `digest_prefix` is then the module's digest prefix
+        // (basis 9) or the address asked.
         name: "exec-grant",
         subject: "tid",
         fields: ["digest_prefix", "basis", "site"],

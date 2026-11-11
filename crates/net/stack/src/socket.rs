@@ -335,7 +335,16 @@ fn egress_level_of(owner: u32) -> u8 {
 #[cfg(not(target_os = "none"))]
 pub fn clear_egress_gate_for_test() {
     EGRESS_GATE.clear_for_tests();
+    GATE_UNSET_NOTED.store(false, core::sync::atomic::Ordering::Relaxed);
 }
+
+/// The third number (`level`) of the `EnvelopeEgress` admission written once,
+/// when a Domain-owned socket sends with no egress gate installed: no level was
+/// consulted. The destination is not named (the gate that would classify it is
+/// the thing missing); the subject is the owner.
+pub const EGRESS_GATE_UNSET: u64 = u64::MAX;
+
+static GATE_UNSET_NOTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// What `connect` and `sendto` answer for a destination the gate refused:
 /// `-EACCES`.
@@ -349,7 +358,30 @@ pub const EGRESS_REFUSED: i32 = -13;
 /// socket was already cleared to.
 fn egress_owner(fd: usize, cache: Option<[u8; 4]>) -> Option<u32> {
     // Gate canary (host suites only): no envelope check, every packet goes.
-    if cfg!(feature = "envelope-egress-canary") || !EGRESS_GATE.is_set() {
+    if cfg!(feature = "envelope-egress-canary") {
+        return None;
+    }
+    if !EGRESS_GATE.is_set() {
+        // Admitted, and said once that nothing was asked: a build or a boot
+        // phase with no gate lets a Domain's traffic out unexamined, and the
+        // record is what tells it from one that was examined and allowed.
+        let owner = {
+            let t = SOCKS.lock();
+            let s = &t.sockets[fd];
+            (s.owner != SOCK_OWNER_KERNEL && s.owner != SOCK_OWNER_NONE).then_some(s.owner)
+        };
+        if let Some(owner) = owner {
+            if !cfg!(feature = "egress-gate-unset-silent-canary")
+                && !GATE_UNSET_NOTED.swap(true, core::sync::atomic::Ordering::Relaxed)
+            {
+                azos_decision::record(
+                    azos_decision::Rule::EnvelopeEgress,
+                    azos_decision::Verdict::Admit,
+                    owner,
+                    [0, 0, EGRESS_GATE_UNSET],
+                );
+            }
+        }
         return None;
     }
     let (owner, cleared_to, cleared_at) = {

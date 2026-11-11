@@ -26,6 +26,10 @@ pub enum Site {
     SpawnEx = 0,
     /// The Linux `execve`.
     Execve = 1,
+    /// `DOMAIN_MODULE_VERIFY` / `DOMAIN_MODULE_MAP_X`: a relocatable Linux
+    /// module asked a place in the server's executable space
+    /// ([`record_module_refusal`]).
+    Module = 2,
 }
 
 /// What decided; the second number of the record.
@@ -50,6 +54,21 @@ pub enum Basis {
     /// floor the signed repository index names for it, whatever grant the
     /// caller holds. `pkg upgrade` is the way out.
     BelowSecFloor = 8,
+    /// Refused (site `Module`): the module's name or digest is in no row of the
+    /// kernel's module table; the first number is the digest's first 8 bytes.
+    ModuleUnlisted = 9,
+    /// Refused (site `Module`): more pages than the verification allowed; the
+    /// first number is the address asked.
+    ModulePages = 10,
+    /// Refused (site `Module`): outside the module window or beyond the user
+    /// space; the first number is the address asked.
+    ModuleWindow = 11,
+    /// Refused (site `Module`): the range is not the caller's own private
+    /// read-write memory; the first number is the address asked.
+    ModuleMemory = 12,
+    /// Refused (site `Module`): a page was still writable after the flip and
+    /// the range was unmapped; the first number is the address asked.
+    ModuleWx = 13,
 }
 
 impl Basis {
@@ -93,6 +112,23 @@ pub fn record(tid: u32, site: Site, basis: Basis, digest: &[u8; 32]) -> u64 {
         tid,
         crate::handlers::durable_bucket(tid),
         [prefix, basis as u64, site as u64],
+    )
+}
+
+/// The record of a Linux module refused a place in the server's executable
+/// space: `first` is the digest prefix for [`Basis::ModuleUnlisted`] and the
+/// address asked for the others. Canary `module-refusal-silent-canary`: the
+/// refusal leaves a console line and an errno only, as before.
+pub fn record_module_refusal(tid: u32, basis: Basis, first: u64) -> u64 {
+    if cfg!(feature = "module-refusal-silent-canary") {
+        return 0;
+    }
+    azos_decision::record_keyed(
+        Rule::ExecGrant,
+        Verdict::Refuse,
+        tid,
+        crate::handlers::durable_bucket(tid),
+        [first, basis as u64, Site::Module as u64],
     )
 }
 

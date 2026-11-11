@@ -120,6 +120,11 @@ pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i6
         Verdict::DigestNotInTable => {}
         _ => {
             let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
+            crate::exec_grant::record_module_refusal(
+                tid,
+                crate::exec_grant::Basis::ModuleUnlisted,
+                u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]),
+            );
             // The console line for the first few only: a ring-3 loop must not
             // flood the UART. The counter keeps every one.
             if prior < 8 {
@@ -163,16 +168,19 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     let pages = len.div_ceil(page);
     if pages > max_pages as u64 {
         azos_drv_sys::kwarn!("[LX] module map_x REFUSED: tid {} asked for {} pages, the token allows {}", tid, pages, max_pages);
+        crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModulePages, addr);
         return err(Errno::EINVAL);
     }
     let Some(end) = addr.checked_add(pages * page) else { return err(Errno::EINVAL) };
     if end as usize > crate::handlers::USER_VA_TOP {
+        crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWindow, addr);
         return err(Errno::EINVAL);
     }
     // Module text lives in the module window, where every relocation of
     // it was checked to reach (Kconfig LX_MODULE_WINDOW_*).
     if !crate::module_window::contains(addr as usize, end as usize) {
         azos_drv_sys::kwarn!("[LX] module map_x REFUSED: tid {} range {:#x}+{:#x} is outside the module window", tid, addr, len);
+        crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWindow, addr);
         return err(Errno::EINVAL);
     }
     let pt = azos_sched::current_user_pt();
@@ -186,6 +194,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         Ok(_) => {}
         Err(_) => {
             azos_drv_sys::kwarn!("[LX] module map_x REFUSED: tid {} range {:#x}+{:#x} is not the caller's own private RW memory", tid, addr, len);
+            crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleMemory, addr);
             return err(Errno::EINVAL);
         }
     }
@@ -196,6 +205,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     while va < end as usize {
         if azos_mm::vmm::user_write_would_be_permitted(pt, va) {
             azos_drv_sys::kerr!("[LX] module map_x W^X VIOLATED: tid {} page {:#x} is writable after the flip; range unmapped", tid, va);
+            crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWx, addr);
             let mut v = addr as usize;
             while v < end as usize {
                 azos_mm::vmm::unmap(pt, v);

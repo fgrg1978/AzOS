@@ -334,4 +334,24 @@ fn an_exempt_socket_keeps_sending_when_the_level_tightens() {
     assert_eq!(socket::socket_send(fd, b"x"), EGRESS_REFUSED, "control: not exempt, refused");
     socket::set_egress_exempt_probe(exempt_everything);
     assert_ne!(socket::socket_send(fd, b"x"), EGRESS_REFUSED, "the exempt link was cut");
+/// With no egress gate installed a Domain-owned socket's traffic is admitted
+/// (today's behaviour), and an `EnvelopeEgress` admission says once that nothing
+/// was asked: the owner, level `EGRESS_GATE_UNSET`. A second send writes none.
+///
+/// **Canary** `egress-gate-unset-silent-canary`: the admission is silent.
+#[test]
+fn a_domain_sending_with_no_gate_leaves_one_record_that_nothing_was_asked() {
+    let _s = begin(0);
+    socket::clear_egress_gate_for_test();
+    let since = azos_decision::total();
+    let fd = udp_sock(TASK);
+    assert_eq!(socket::socket_sendto(fd, b"x", &to(PUBLIC, 53)), 1);
+    assert_eq!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), 1);
+    let mut got = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.seq > since && r.rule == azos_decision::Rule::EnvelopeEgress as u8 {
+            got.push((r.verdict, r.subject, r.n));
+        }
+    });
+    assert_eq!(got, vec![(azos_decision::Verdict::Admit as u8, TASK, [0, 0, socket::EGRESS_GATE_UNSET])]);
 }
