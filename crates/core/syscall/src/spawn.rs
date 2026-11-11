@@ -729,9 +729,15 @@ pub(crate) fn seed_row(tid: u32, row: usize) -> Seeded {
         // `TRANSFER` — `cap_seed.rs` itself never adds it, so a row that says
         // nothing stays non-transferable, same as a fork-minted endpoint
         // capability (`CapSpec::grant_perms`).
-        match azos_ipc::cap_seed::seed_one_cap_ops(
-            tid, cap.kind, cap.grant_perms(), cap.target.as_str(), cap.ops,
-        ) {
+        let seeded = if azos_ipc::cap_seed::is_packages_call(cap.kind, cap.target.as_str(), cap.perms) {
+            // The installer asks the `ota` envelope of the row that called it:
+            // the call right carries that ceiling, stamped here.
+            let level = topo.effect_ceiling(task.class_name.as_bytes(), azos_topology::EffectKind::Ota) as u8;
+            azos_ipc::cap_seed::seed_packages_call(tid, cap.grant_perms(), azos_common::envelope::ota_badge(level))
+        } else {
+            azos_ipc::cap_seed::seed_one_cap_ops(tid, cap.kind, cap.grant_perms(), cap.target.as_str(), cap.ops)
+        };
+        match seeded {
             SeedOutcome::Minted(_) => minted = minted.saturating_add(1),
             // A documented gap, not this topology's fault. Counted, quiet.
             SeedOutcome::NoMinter => skipped = skipped.saturating_add(1),

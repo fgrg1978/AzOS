@@ -25,6 +25,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 writable-master-canary = []
 # Host canary: a file that names a device boots on a device with no record under BIND_DEVICE=n.
 topo-lax-unprovisioned-canary = ["azos_topology/topo-lax-unprovisioned-canary"]
+# Named by `cap_seed.rs` (included): the call grant on `endpoint.packages` is minted without the row's `ota` badge.
+packages-call-unbadged-canary = []
 # Host canary: a `[usb.*]` row's `port` selector matches every port.
 usb-port-ignored-canary = ["azos_topology/usb-port-ignored-canary"]
 # Host canary: an `lx_class` row is admitted with any capability.

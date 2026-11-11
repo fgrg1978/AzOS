@@ -12,6 +12,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 # Host canary (tests/host/topology-tests): a writable window is granted on a
 # device that masters the bus whatever the kernel's policy says.
 writable-master-canary = []
+# Host canary (tests/host/topology-tests): the call grant on `endpoint.packages` is minted without the row's `ota` badge.
+packages-call-unbadged-canary = []
 # Host canary (tests/host/topology-tests): `irq.<selector>` mints a line a kernel device shares.
 irq-selector-shared-canary = []
 # Host canary (tests/host/topology-tests): an I/O port grant over a bus master's BAR skips the master policy.

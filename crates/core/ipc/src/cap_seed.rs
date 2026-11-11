@@ -409,6 +409,31 @@ pub fn seed_names_import(tid: u32, badge: u32) -> SeedOutcome {
     }
 }
 
+/// Is a row's grant `kind`/`target`/`perms` the call right on the package
+/// installer's endpoint (`endpoint.packages` without `READ`)?
+pub fn is_packages_call(kind: CapKind, target: &str, perms: CapPerms) -> bool {
+    kind == CapKind::Endpoint && target == "endpoint.packages" && !perms.contains(CapPerms::READ)
+}
+
+/// Grant `tid` the call right on `endpoint.packages`, badged `badge` (the
+/// `ota` ceiling of the row's class, `azos_common::envelope::ota_badge`): the
+/// installer stages an update only for a caller whose ceiling holds the stage,
+/// and the kernel's stamp is what it reads, not the holder's word.
+pub fn seed_packages_call(tid: u32, perms: CapPerms, badge: u32) -> SeedOutcome {
+    let minted = if cfg!(feature = "packages-call-unbadged-canary") {
+        crate::endpoint::endpoint_named_cap(tid, perms, PACKAGES_ENDPOINT)
+    } else {
+        crate::endpoint::endpoint_named_cap_badged(tid, perms, PACKAGES_ENDPOINT, badge)
+    };
+    match minted {
+        Some(c) => SeedOutcome::Minted(c.raw()),
+        None => SeedOutcome::Refused,
+    }
+}
+
+/// The name of the package installer's endpoint.
+pub const PACKAGES_ENDPOINT: &[u8] = b"packages";
+
 /// The name of the name server's endpoint (`azos_topology::NAMES_ENDPOINT`,
 /// which this crate cannot depend on).
 pub const NAMES_ENDPOINT: &[u8] = b"names";
@@ -641,6 +666,41 @@ mod tests {
         assert!(crate::endpoint::endpoint_named_cap_badged(a, CapPerms::READ, b"fresh", 3).is_none());
         assert!(crate::endpoint::endpoint_named_cap_badged(a, CapPerms::RW, b"fresh", 3).is_none());
         assert!(crate::cap_store::grant_badged::<crate::cap::targets::Endpoint>(a, CapPerms::WRITE, 0, 0).is_none());
+    }
+
+    /// **The call right on `endpoint.packages` carries the kernel's badge** (the
+    /// row's `ota` ceiling), so the installer knows what the caller's envelope
+    /// holds; the serving grant is not a call grant and carries none.
+    ///
+    /// **Canary** (`packages-call-unbadged-canary`): the call grant is minted
+    /// without a badge and the badge reads 0.
+    #[test]
+    fn the_packages_call_grant_carries_the_rows_ota_badge() {
+        let _g = crate::harness::serial();
+        crate::endpoint::__endpoint_reset_for_tests();
+        let server = tests_support::fresh_tid();
+        let slow = tests_support::fresh_tid();
+        let full = tests_support::fresh_tid();
+        assert!(matches!(
+            seed_one_cap_outcome(server, CapKind::Endpoint, CapPerms::READ, "endpoint.packages"),
+            SeedOutcome::Minted(_)
+        ));
+        assert!(is_packages_call(CapKind::Endpoint, "endpoint.packages", CapPerms::WRITE));
+        assert!(!is_packages_call(CapKind::Endpoint, "endpoint.packages", CapPerms::READ));
+        assert!(!is_packages_call(CapKind::Endpoint, "endpoint.names", CapPerms::WRITE));
+        let SeedOutcome::Minted(hs) = seed_packages_call(slow, CapPerms::WRITE, azos_common::envelope::ota_badge(2))
+        else { panic!("the slow row was refused") };
+        let SeedOutcome::Minted(hf) = seed_packages_call(full, CapPerms::WRITE, azos_common::envelope::ota_badge(0))
+        else { panic!("the full row was refused") };
+        let badge_of = |tid: u32, h: CapHandle| {
+            crate::cap_store::with_table(tid, |t| t.ext_of(h)).flatten().map(|e| e.badge)
+        };
+        assert_eq!(badge_of(slow, hs), Some(azos_common::envelope::ota_badge(2)));
+        assert_eq!(badge_of(full, hf), Some(azos_common::envelope::ota_badge(0)));
+        assert_eq!(
+            crate::endpoint::endpoint_dest_for(slow, hs.as_raw()),
+            crate::endpoint::endpoint_dest_for(full, hf.as_raw())
+        );
     }
 
     /// **The calling grant of `endpoint.infer` carries the kernel's badge**

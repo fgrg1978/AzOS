@@ -268,6 +268,33 @@ impl OtaOp {
     }
 }
 
+/// The badge the kernel stamps on a row's call capability on the package
+/// installer's endpoint: the row's `ota` ceiling plus one, so that an
+/// unbadged call (0) carries no ceiling and is held back.
+pub const fn ota_badge(level: u8) -> u32 {
+    level as u32 + 1
+}
+
+/// The `ota` ceiling a call's badge carries, `None` for an unbadged call.
+pub const fn ota_badge_level(badge: u64) -> Option<u8> {
+    if badge == 0 || badge > u8::MAX as u64 + 1 {
+        return None;
+    }
+    Some((badge - 1) as u8)
+}
+
+impl OtaOp {
+    /// Does the caller whose call carried `badge` ([`ota_badge`]) hold this
+    /// step? A call with no valid badge holds none: the installer cannot tell
+    /// whose row it would be staging for.
+    pub const fn held_by_badge(self, badge: u64) -> bool {
+        match ota_badge_level(badge) {
+            Some(level) => self.permitted(level),
+            None => false,
+        }
+    }
+}
+
 /// Parts per million in a whole hart: the unit of a reservation's density.
 pub const RT_PPM: u32 = 1_000_000;
 
