@@ -9,6 +9,9 @@ description = "Host-side tests for crates/core/syscall/src/handlers.rs. Excluded
 # Run with:  cd tests/host/syscall-tests && cargo test --release
 
 [features]
+# Mirrors azos_syscall's: an op's descriptor may carry capability entries
+# (`the_seeds_split_refused_descriptors_from_served_ones` goes red).
+invoke-desc-caps-canary = []
 # Mirrors azos_syscall's (the pulled-in handlers.rs): the companion link is not
 # exempt from containment.
 link-exempt-canary = []
@@ -369,6 +372,9 @@ ipc_task_pool = { path = "../cap-tests/shims/sched", package = "cap_test_sched" 
 # ipc modules record their wakes. Named so the tests can read them.
 ipc_sched_shim = { path = "shims/ipc_sched", package = "syscall_test_ipc_sched" }
 
+[dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
+
 # Reproduce the kernel's release profile: overflow-checks is what turns a
 # wrapped arithmetic op into a panic, which matters for handlers that do
 # pointer/length arithmetic on raw syscall args.
@@ -380,4 +386,4 @@ overflow-checks = true
 # for; a handful of driver/ipc modules it pulls in declare cfg's (qemu, vf2,
 # kani, loom) that this crate's Cargo.toml does not also declare features
 # for. Declared rather than silenced, so the condition stays visible.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(feature, values("qemu"))', 'cfg(feature, values("vf2"))', 'cfg(feature, values("actuation-smoke"))', 'cfg(feature, values("arp-timing"))', 'cfg(feature, values("portwait-timer-canary"))', 'cfg(feature, values("accept-refusal-canary"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(feature, values("qemu"))', 'cfg(feature, values("vf2"))', 'cfg(feature, values("actuation-smoke"))', 'cfg(feature, values("arp-timing"))', 'cfg(feature, values("portwait-timer-canary"))', 'cfg(feature, values("accept-refusal-canary"))', 'cfg(fuzzing)'] }

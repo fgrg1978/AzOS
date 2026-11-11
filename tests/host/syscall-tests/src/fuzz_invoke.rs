@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+// Entry of `tests/fuzz/syscall-fuzz` (`sys_invoke`) and its replay in this
+// suite: the real `SYS_INVOKE` entry (`crates/core/syscall/src/invoke.rs`) on a
+// ring-3 task, with the handle, the op word, the register words and the
+// `MsgDesc` in the task's memory chosen by the fuzzer.
+//
+// Input: `[handle kind, op kind, form, 8 bytes, 24 bytes, MsgDesc bytes...]`.
+// The op is one with no effect on later inputs (the subreaper mark, the uptime,
+// a console write) unless the handle is not the task's own domain: then any op
+// word runs, and every kind that has a handle the table does not hold is
+// refused by the entry. A fuzzed op on the domain's own handle would exit or
+// narrow the task, which the next input does not undo.
+
+use super::fuzz_invoke_support::*;
+
+pub const HEADER: usize = 3 + 8 + 24;
+
+/// What the entry answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub rc: i64,
+    /// The descriptor was refused by the entry's own checks: a count, version or
+    /// label out of range, a capability entry, or words past the first four in
+    /// the registers of a descriptor call.
+    pub refused: bool,
+}
+
+pub fn sys_invoke(data: &[u8]) -> Reply {
+    let at = |i: usize| data.get(i).copied().unwrap_or(0);
+    let word = |o: usize| u64::from_le_bytes(core::array::from_fn(|i| at(o + i)));
+    let _g = serial();
+    let (tid, page) = ring3();
+    let console_rw = console_cap(tid, CapPerms::READ.union(CapPerms::WRITE));
+    let console_w = console_cap(tid, CapPerms::WRITE);
+    let fuzzed = word(3);
+    let handle = match at(0) % 4 {
+        0 => SELF,
+        1 => console_rw,
+        2 => console_w,
+        _ => fuzzed,
+    };
+    let own = handle == SELF;
+    let opw = match at(1) % 5 {
+        0 => DOMAIN_SUBREAPER as u64,
+        1 => DOMAIN_MEMINFO as u64,
+        2 => DOMAIN_UPTIME as u64,
+        3 => LOG_CONSOLE_WRITE as u64,
+        _ if !own => fuzzed.rotate_left(17),
+        _ => DOMAIN_UPTIME as u64,
+    };
+    let regs = at(2) & 1 != 0;
+    let (a3, a4, a5) = (word(11), word(19), word(27));
+    let mut d = MsgDesc::default();
+    // SAFETY: a `MsgDesc` is plain data; the bytes copied stay inside it.
+    unsafe {
+        let n = data.len().saturating_sub(HEADER).min(core::mem::size_of::<MsgDesc>());
+        core::ptr::copy_nonoverlapping(data.as_ptr().add(HEADER.min(data.len())), &mut d as *mut MsgDesc as *mut u8, n);
+    }
+    let (opw, a2, a3, a4, a5) = if regs {
+        (opw | INVOKE_REGS, d.words[0], a3, a4, a5)
+    } else {
+        put_desc(page, &d);
+        (opw & !INVOKE_REGS, SCRATCH as u64, a3 & u64::from(at(2) & 2 != 0), a4 & u64::from(at(2) & 4 != 0), a5 & u64::from(at(2) & 8 != 0))
+    };
+    syscall_test_drivers::shim_fwd::arm(syscall_test_drivers::shim_fwd::Fwd::default());
+    let mut out = crate::dispatch::SyscallOut::new();
+    let rc = crate::invoke::sys_invoke(handle, opw, a2, a3, a4, a5, &mut out);
+    let _ = syscall_test_drivers::shim_fwd::disarm();
+    let refused = !regs
+        && (!d.well_formed()
+            || d.n_caps != 0
+            || (d.label != 0 && !azos_ipc::endpoint::label::ENABLED)
+            || a3 | a4 | a5 != 0);
+    if own && !regs && opw & 0xFFFF == DOMAIN_SUBREAPER as u64 {
+        let einval = Errno::EINVAL.to_syscall_ret();
+        if refused {
+            assert_eq!(rc, einval, "a descriptor the entry must refuse was served");
+        } else if d.n_words == 0 || d.words[0] == SUBREAPER_GET {
+            assert_eq!(rc, 0, "a well-formed read of the subreaper mark failed");
+        }
+    }
+    Reply { rc, refused }
+}
+
+#[cfg(test)]
+mod replay {
+    use super::*;
+
+    const DIR: &str = env!("CARGO_MANIFEST_DIR");
+
+    #[test]
+    fn the_checked_in_invoke_descriptors_replay_clean() {
+        let n = azos_fuzz_replay::replay(DIR, "syscall", "sys_invoke", |b| {
+            sys_invoke(b);
+        });
+        assert!(n >= 3, "{n} inputs");
+    }
+
+    /// The seeds are what their names say: a descriptor the entry must refuse is
+    /// refused, the well-formed one is served. Red under the canaries of
+    /// `invoke_guards` that drop the entry's checks.
+    #[test]
+    fn the_seeds_split_refused_descriptors_from_served_ones() {
+        let seeds = azos_fuzz_replay::inputs(DIR, "syscall", "sys_invoke");
+        let run = |n: &str| sys_invoke(&seeds.iter().find(|(p, _)| p.ends_with(n)).unwrap_or_else(|| panic!("no seed {n}")).1);
+        let einval = Errno::EINVAL.to_syscall_ret();
+        let ok = run("desc_words_only");
+        assert!(!ok.refused);
+        assert_eq!(ok.rc, 0);
+        for refused in ["desc_with_a_cap", "desc_unknown_version", "desc_too_many_words", "desc_reserved_label", "desc_stray_a3"] {
+            let r = run(refused);
+            assert!(r.refused, "{refused}");
+            assert_eq!(r.rc, einval, "{refused}");
+        }
+    }
+}

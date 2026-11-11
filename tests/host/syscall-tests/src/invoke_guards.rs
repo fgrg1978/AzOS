@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const SLOT: usize = 61;
 static NEXT_TID: AtomicU32 = AtomicU32::new(0x7c20_0001);
 /// A page mapped user-RW.
-const SCRATCH: usize = 0x0075_0000;
+pub(super) const SCRATCH: usize = 0x0075_0000;
 /// A page nothing maps.
 const UNMAPPED: usize = 0x0076_0000;
 
@@ -45,7 +45,7 @@ const SUBREAPER_REGS: u64 = INVOKE_REGS | DOMAIN_SUBREAPER as u64;
 
 /// A ring-3 task: its own capability table, a user page table with [`SCRATCH`]
 /// mapped (the page as the host reaches it is returned), no filter.
-fn ring3() -> (u32, *mut u8) {
+pub(super) fn ring3() -> (u32, *mut u8) {
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
     azos_ipc::cap_store::reset(tid);
@@ -64,7 +64,7 @@ fn invoke(handle: u64, opw: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
 }
 
 /// Write `d` at the start of the scratch page.
-fn put_desc(page: *mut u8, d: &MsgDesc) {
+pub(super) fn put_desc(page: *mut u8, d: &MsgDesc) {
     // SAFETY: the page is the host's own arena frame, a page long; a
     // `MsgDesc` is plain data and fits in it.
     unsafe { core::ptr::copy_nonoverlapping(d as *const MsgDesc as *const u8, page, core::mem::size_of::<MsgDesc>()) };
@@ -245,7 +245,7 @@ fn a_denied_op_class_kills_the_task_and_a_listed_one_runs() {
 }
 
 /// A console handle with `perms`, as the task's table holds it.
-fn console_cap(tid: u32, perms: CapPerms) -> u64 {
+pub(super) fn console_cap(tid: u32, perms: CapPerms) -> u64 {
     azos_ipc::cap_store::grant::<targets::Console>(tid, perms, 0)
         .expect("cap table full")
         .raw()

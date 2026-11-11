@@ -408,6 +408,9 @@ pub mod natfork {
     }
 }
 
+#[cfg(any(test, fuzzing))]
+pub use handlers::fuzz_invoke;
+
 mod handlers {
     #![allow(dead_code, unused_imports)]
     include!("../../../../crates/core/syscall/src/handlers.rs");
@@ -418,7 +421,7 @@ mod handlers {
     // not exist on disk. `include!`'s path is resolved relative to the
     // physical file it appears in (`src/lib.rs` -> `src/`) regardless of
     // module nesting, so it finds these siblings directly.
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     mod harness {
         use super::*;
         include!("harness.rs");
@@ -568,12 +571,27 @@ mod handlers {
         include!("errno.rs");
     }
 
-    #[cfg(test)]
-
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     mod invoke_guards {
         use super::*;
         include!("invoke_guards.rs");
+    }
+
+    // Entry of `tests/fuzz/syscall-fuzz` and its replay.
+    #[cfg(any(test, fuzzing))]
+    mod fuzz_invoke_support {
+        pub(super) use super::invoke_guards::{console_cap, put_desc, ring3, SCRATCH};
+        pub(super) use super::harness::serial;
+        pub(super) use azos_abi::cap::CapPerms;
+        pub(super) use azos_abi::error::Errno;
+        pub(super) use azos_abi::invoke::{DOMAIN_MEMINFO, DOMAIN_SELF, DOMAIN_SUBREAPER, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
+        pub(super) use azos_abi::ipc_msg::MsgDesc;
+        pub(super) use azos_abi::syscall_nr::SUBREAPER_GET;
+        pub(super) const SELF: u64 = DOMAIN_SELF.as_raw() as u64;
+    }
+    pub mod fuzz_invoke {
+        use super::*;
+        include!("fuzz_invoke.rs");
     }
 
     #[cfg(test)]

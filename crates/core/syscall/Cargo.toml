@@ -52,6 +52,9 @@ azos_linux_abi = { workspace = true, optional = true }
 azos_crypto = { workspace = true }
 
 [features]
+# A descriptor that carries capability entries is served by an op, which takes words only
+# (host row: syscall-tests fuzz_invoke replay).
+invoke-desc-caps-canary = []
 # Gate canary (syscall-tests `unit6_contain`): no write is exempt from
 # containment, the companion link's included
 # (`a_contained_engine_writes_only_its_companion_socket` goes red).

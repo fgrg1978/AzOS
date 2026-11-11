@@ -112,7 +112,7 @@ pub(crate) fn sys_invoke(
         // it (a transfer is an IPC call).
         // With Kconfig IPC_LABELS off nothing enforces a label, so one is
         // refused here as on the IPC calls (`ipc_v2::xfers`).
-        if !desc.well_formed() || desc.n_caps != 0 || (desc.label != 0 && !azos_ipc::endpoint::label::ENABLED) {
+        if !desc.well_formed() || (desc.n_caps != 0 && !cfg!(feature = "invoke-desc-caps-canary")) || (desc.label != 0 && !azos_ipc::endpoint::label::ENABLED) {
             return Errno::EINVAL.to_syscall_ret();
         }
         c.w[..desc.n_words as usize].copy_from_slice(&desc.words[..desc.n_words as usize]);

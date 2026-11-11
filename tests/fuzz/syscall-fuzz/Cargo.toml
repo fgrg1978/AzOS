@@ -1,0 +1,26 @@
+[package]
+name = "azos_syscall_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) target for the SYS_INVOKE entry and its MsgDesc decoding (crates/core/syscall/src/invoke.rs). Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# The real invoke.rs, through the host-test crate's `fuzz_invoke` module.
+azos_syscall_tests = { path = "../../host/syscall-tests" }
+
+[[bin]]
+name = "sys_invoke"
+path = "fuzz_targets/sys_invoke.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]
