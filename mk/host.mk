@@ -103,6 +103,16 @@ seclog-verify:
 		$(CARGO) run -q --release -- $(if $(SECLOG_TPM_ANCHOR),--tpm-anchor $(SECLOG_TPM_ANCHOR)) $(if $(SECLOG_TPM_COUNTER),--tpm-counter $(SECLOG_TPM_COUNTER)) \
 		$(if $(SECLOG_WITNESS),--witness "$(abspath $(SECLOG_WITNESS))") $(foreach f,$(SECLOG_EXPORT),"$(abspath $(f))")
 
+# ── Replay of an exported decision log (tools/forensic/decision_replay) ──────
+# `make decision-replay DECISION_LOG=<files of full-form records>`, with
+# DECISION_REPLAY_STRICT=1 to fail on a record that cannot be re-derived. Exit 0
+# no mismatch, 1 a mismatch, 2 strict and not re-derivable, 3 a usage or read error.
+.PHONY: decision-replay
+decision-replay:
+	@test -n "$(DECISION_LOG)" || { echo "[DECISION] DECISION_LOG= names the exported records"; exit 3; }
+	cd tools/forensic/decision_replay && CARGO_TARGET_DIR="$(OUT_TGT)/tools/forensic/decision_replay" \
+		$(CARGO) run -q --release -- $(if $(DECISION_REPLAY_STRICT),--strict) $(foreach f,$(DECISION_LOG),"$(abspath $(f))")
+
 # ── Host dry boot of a topology (tools/gate/azos_sim) ────────────────────────────
 #
 #   make sim SIM_DEFCONFIG=config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+gui.config SIM_CPUS=4

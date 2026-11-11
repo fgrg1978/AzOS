@@ -117,7 +117,7 @@ ROLES = {
         "tftp_serve.py", "worktree_seed.py",
     ],
     "lib": ["azos_tools.py", "companion_dir.sh", "out_dir.py", "qemu_count.sh", "rust_channel.sh", "volume_stale.sh"],
-    "forensic": ["seclog_verify/"],
+    "forensic": ["decision_replay/", "seclog_verify/"],
 }
 
 # Entries in flight on other branches: placed here so that --apply

@@ -155,6 +155,9 @@ exclude = [
     # The Decisions object (the decision query): its interface, the ring-3
     # decision server and its client tool `why`, and the host tests of all.
     "tests/host/decisions-tests",
+    # decision-replay-tests — the host replay of the decision log (tools/forensic/decision_replay)
+    # and the stored slack. Run with:  cd tests/host/decision-replay-tests && cargo test --release
+    "tests/host/decision-replay-tests",
     "userspace/lib/decisions",
     # The console login: the Login object (userspace/lib/login), the login
     # service (a ring-3 image with its own [workspace]) and its host suite.

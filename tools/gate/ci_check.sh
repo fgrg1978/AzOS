@@ -12589,6 +12589,8 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          fuzz-replay percpu-tests trace-tests iommu-tests pci-tests dma-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests micro-tests hwbus-tests
          logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof estop-ingress-tests
+         nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests decision-replay-tests micro-tests hwbus-tests
+         logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof
          usb-tests usb-hid-tests relibc-azos-tests rpc-tests tpm-tests soc-tests compmgr-tests compose-tests compositor-tests cfi-tests zenohd-tests tls-tests ptpd-tests quic-tests mcpd-tests sshd-tests ethercat-tests infsrv-tests usb-cdc-tests usb-uvc-tests srv-tests ext4-tests"
 # The same hole, one suite at a time: percpu-tests and four suites
 # from b6d74c00 were never in the list above. Every tracked suite is now either
@@ -12693,6 +12695,18 @@ host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <featu
     else
         bad; echo "      $suite --features $feat: $test did not fail alone"
         echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+# A host suite built with a feature on (a Kconfig option's cell) that must pass whole.
+host_features_row() { # <label> <suite: tests/host/<suite>> <features>
+    local label="$1" suite="$2" feats="$3" out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-features" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feats"
+    if echo "$out" | qgrep -qE "^test result: ok\. [1-9][0-9]* passed" && ! echo "$out" | qgrep -qE "^test result: FAILED"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|^warning|panicked at|FAILED" | sed 's/^/      /'
     fi
 }
 # The generic image (no `use-robot`, with the board's I/O: the battery is its
@@ -14836,6 +14850,19 @@ host_job host_canary_row "decisions: receipt match canary" decisions-tests canar
 # tests, the ring given and not (the option on and off).
 host_job host_canary_row "decisions: seal mark canary" decisions-tests canary-seal-mark-covers-through \
     sealmark_a_seal_through_the_record_does_not_cover_it
+# Re-derivable decisions (tools/forensic/decision_replay): a mutated record is a
+# mismatch (canary-trust-verdict: the replay believes the record); a record that
+# lacks an input is reported, never guessed (canary-guess-missing); with
+# DECISION_SLACK on (`slack`) the sites store their margin and the replay holds
+# it to the recomputed one (canary-slack-dropped: the journal drops it). The
+# suite's own row is DECISION_SLACK off.
+host_job host_canary_row "rederive: mutated record canary" decision-replay-tests canary-trust-verdict \
+    a_mutated_record_is_a_mismatch
+host_job host_canary_row "rederive: missing input canary" decision-replay-tests canary-guess-missing \
+    a_missing_input_is_reported_not_guessed
+host_job host_canary_row "rederive: slack canary" decision-replay-tests slack,canary-slack-dropped \
+    slack_a_refusal_carries_its_margin_only_when_built_in
+host_job host_features_row "rederive: slack on" decision-replay-tests slack
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back

@@ -1,0 +1,30 @@
+[package]
+name = "azos_decision_replay_tests"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Host-side tests for the decision replay tool (tools/forensic/decision_replay) and the decision layer's stored slack: a recorded fixture log, mutated records, records that lack an input, and the slack a decision site stores with Kconfig DECISION_SLACK on and off. Excluded from workspace."
+
+# Run with:  cd tests/host/decision-replay-tests && cargo test --release [--features slack]
+
+[dependencies]
+decision_replay = { path = "../../../tools/forensic/decision_replay" }
+# `durable`: the refusals under test go down the durable path, as in every preset.
+azos_decision = { path = "../../../crates/core/decision", features = ["durable"] }
+
+[features]
+# DECISION_SLACK on: the sites store their margin.
+slack = ["azos_decision/decision-slack"]
+# Each forwards a canary; the guarded test must go red.
+canary-trust-verdict = ["decision_replay/canary-trust-verdict"]
+canary-guess-missing = ["decision_replay/canary-guess-missing"]
+canary-slack-dropped = ["azos_decision/canary-slack-dropped"]
+rt-mask32-canary = ["decision_replay/rt-mask32-canary"]
+rt-proxy-canary = ["decision_replay/rt-proxy-canary"]
+
+[profile.release]
+overflow-checks = true
+
+# Its own workspace root, like the other host-test crates.
+[workspace]
