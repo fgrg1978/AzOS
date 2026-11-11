@@ -14291,7 +14291,7 @@ host_job host_canary_row "ipc: chain inherit canary" syscall-tests ipc-chain-can
 host_job host_canary_row "ipc: ceiling stale canary" ipc-fast-tests ipc-ceiling-stale-canary \
     a_ceiling_is_the_ceiling_of_its_call_only
 host_job host_canary_row "ipc: hold count canary" ipc-fast-tests ipc-hold-count-canary \
-    two_live_deadline_warrants_are_ambiguous
+    two_live_deadline_warrants_bind_the_server_to_the_earliest_ceiling
 # The reply side: an answer after the ceiling of its call carries MSG_LATE and
 # writes one record (`ipc-late-canary`: no answer is late), and the kernel's
 # flag on an answer is stored with it (`ipc-flag-drop-canary`).

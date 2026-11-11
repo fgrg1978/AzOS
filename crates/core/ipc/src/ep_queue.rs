@@ -1698,8 +1698,10 @@ pub fn ceiling_of(handle: u64) -> Option<u64> {
     let i = handle_rec(handle)?;
     let c = &CEILINGS[i];
     let g = handle_gen(handle);
-    let live = cfg!(feature = "ipc-ceiling-stale-canary") || tag_gen(rec(i).tag.load(Ordering::Acquire)) == g;
-    (c.gen.load(Ordering::Relaxed) == g && live).then(|| c.deadline.load(Ordering::Relaxed))
+    // The ceiling's own generation first: a call with no deadline costs one load.
+    (c.gen.load(Ordering::Relaxed) == g
+        && (cfg!(feature = "ipc-ceiling-stale-canary") || tag_gen(rec(i).tag.load(Ordering::Acquire)) == g))
+        .then(|| c.deadline.load(Ordering::Relaxed))
 }
 
 /// Kconfig `IPC_DEADLINE_CHAIN`. The host build keeps it on.
@@ -1727,14 +1729,15 @@ static HOLDING_N: [AtomicU8; RECS] = [const { AtomicU8::new(0) }; RECS];
 
 /// What [`held`] found. Canaries: `ipc-ceiling-stale-canary` ([`ceiling_of`]
 /// does not look at the record's current generation) and
-/// `ipc-hold-count-canary` ([`held`] does not count the warrants).
+/// `ipc-hold-count-canary` ([`held`] trusts the last accepted warrant).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Held {
     /// The task works under no live deadline warrant.
     None,
-    /// It holds more than one: no ceiling is safe to inherit.
-    Ambiguous,
-    /// It works under the warrant `handle`, whose call is held to `ceiling`.
+    /// It works under live deadline warrants: `handle` is the one with the
+    /// earliest ceiling and `ceiling` that earliest one. A server holding several
+    /// is held to the soonest of them, so none of its calls can be admitted past a
+    /// ceiling it holds.
     Live { handle: u64, ceiling: u64 },
 }
 
@@ -1747,11 +1750,12 @@ fn warrant_held_by(handle: u64, holder: u32) -> bool {
     tag_state(t) == S_ACCEPTED && tag_gen(t) == handle_gen(handle) && r.server.load(Ordering::Relaxed) == holder
 }
 
-/// How many unanswered calls with a ceiling `holder` holds the warrant of.
-/// A pass over the records; asked only when the hint says more than one.
+/// The unanswered calls with a ceiling `holder` holds the warrant of: how many,
+/// and the one with the earliest ceiling (`(count, handle, ceiling)`). A pass over
+/// the records; asked only off the single-warrant path.
 #[cold]
-fn live_warrants(holder: u32) -> u8 {
-    let mut n = 0u8;
+fn live_warrants(holder: u32) -> (u8, u64, u64) {
+    let (mut n, mut handle, mut ceiling) = (0u8, NO_HOLD, u64::MAX);
     for (i, r) in RECORDS.iter().enumerate() {
         let t = r.tag.load(Ordering::Acquire);
         if tag_state(t) == S_ACCEPTED
@@ -1759,9 +1763,14 @@ fn live_warrants(holder: u32) -> u8 {
             && CEILINGS[i].gen.load(Ordering::Relaxed) == tag_gen(t)
         {
             n = n.saturating_add(1);
+            let c = CEILINGS[i].deadline.load(Ordering::Relaxed);
+            if c < ceiling {
+                ceiling = c;
+                handle = make_handle(i, tag_gen(t));
+            }
         }
     }
-    n
+    (n, handle, ceiling)
 }
 
 /// The task in slot `slot` (TID `holder`) accepted the call `handle` with the
@@ -1774,14 +1783,25 @@ pub fn hold(slot: usize, holder: u32, handle: u64) {
     let (Some(h), Some(n)) = (HOLDING.get(slot), HOLDING_N.get(slot)) else { return };
     let was = n.load(Ordering::Relaxed);
     h.store(handle, Ordering::Release);
-    n.store(if was == 0 { 1 } else { live_warrants(holder).max(1) }, Ordering::Relaxed);
+    n.store(if was == 0 { 1 } else { live_warrants(holder).0.max(1) }, Ordering::Relaxed);
 }
 
 /// The task in slot `slot` answered a deadline call through the descriptor
-/// form: one warrant fewer.
+/// form: one warrant fewer; none left, nothing held.
 pub fn unhold(slot: usize) {
-    if let Some(n) = HOLDING_N.get(slot) {
-        let _ = n.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+    if let (Some(n), Some(h)) = (HOLDING_N.get(slot), HOLDING.get(slot)) {
+        let left = n.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1))).map_or(0, |v| v.saturating_sub(1));
+        if left == 0 {
+            h.store(NO_HOLD, Ordering::Release);
+        }
+    }
+}
+
+/// The task in slot `slot` is gone or exiting: it holds nothing.
+pub fn clear_hold(slot: usize) {
+    if let (Some(n), Some(h)) = (HOLDING_N.get(slot), HOLDING.get(slot)) {
+        n.store(0, Ordering::Relaxed);
+        h.store(NO_HOLD, Ordering::Release);
     }
 }
 
@@ -1819,18 +1839,27 @@ pub fn held(slot: usize, holder: u32) -> Held {
 #[inline(never)]
 fn held_slow(slot: usize, holder: u32) -> Held {
     let handle = HOLDING[slot].load(Ordering::Acquire);
-    if !warrant_held_by(handle, holder) {
+    let n = HOLDING_N[slot].load(Ordering::Relaxed);
+    // The last warrant accepted is the only one held, and live: the common case
+    // (the canary trusts the last one whatever the count).
+    if cfg!(feature = "ipc-hold-count-canary") || (n == 1 && warrant_held_by(handle, holder)) {
+        if !warrant_held_by(handle, holder) {
+            return Held::None;
+        }
+        let Some(ceiling) = ceiling_of(handle) else { return Held::None };
+        return Held::Live { handle, ceiling };
+    }
+    // Several warrants, or the last one was answered (out of order) while an earlier
+    // one is still held: the records say which are live, and the earliest ceiling
+    // among them binds.
+    let (count, h, c) = live_warrants(holder);
+    HOLDING_N[slot].store(count, Ordering::Relaxed);
+    if count == 0 {
+        HOLDING[slot].store(NO_HOLD, Ordering::Release);
         return Held::None;
     }
-    let Some(ceiling) = ceiling_of(handle) else { return Held::None };
-    if HOLDING_N[slot].load(Ordering::Relaxed) > 1 && !cfg!(feature = "ipc-hold-count-canary") {
-        let n = live_warrants(holder);
-        HOLDING_N[slot].store(n, Ordering::Relaxed);
-        if n > 1 {
-            return Held::Ambiguous;
-        }
-    }
-    Held::Live { handle, ceiling }
+    HOLDING[slot].store(h, Ordering::Release);
+    Held::Live { handle: h, ceiling: c }
 }
 
 // ── The v2 message beyond the record's four words ────────────
@@ -2660,20 +2689,40 @@ mod tests {
         assert_eq!(held(SERVER_IDX, SERVER), Held::None, "answered: the slot is stale by itself");
     }
 
-    /// **Two live deadline warrants make the server ambiguous**: neither
-    /// ceiling may be inherited. One answered, the other is the one.
+    /// **Two live deadline warrants bind the server to the earliest ceiling**, whichever
+    /// order they are answered in: accept A (7 ms) then B (5 ms) and the soonest is B's;
+    /// answer B (the last accepted, out of order) and A's remaining work is still held to
+    /// A's ceiling, not freed; answer A as well and nothing is held. A server is never
+    /// admitted past a ceiling it holds.
     ///
-    /// **Canary.** Make `held_slow` skip the count: the first assertion reports
-    /// the second warrant's ceiling for work that may belong to the first.
+    /// **Canary** `ipc-hold-count-canary`: the last accepted warrant is trusted whatever
+    /// the count, so the minimum and the last-in-first-out assertions go red.
     #[test]
-    fn two_live_deadline_warrants_are_ambiguous() {
+    fn two_live_deadline_warrants_bind_the_server_to_the_earliest_ceiling() {
         let _e = env();
-        let a = deadline_call(0, D1);
-        let b = deadline_call(1, D2);
-        assert_eq!(held(SERVER_IDX, SERVER), Held::Ambiguous);
+        let a = deadline_call(0, D2);
+        let b = deadline_call(1, D1);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D1 }, "the soonest of the two");
+        assert!(matches!(reply_warrant(b, SERVER, RSP), Reply::Woke { .. }));
+        unhold(SERVER_IDX);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 }, "B answered first: A still binds");
         assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
         unhold(SERVER_IDX);
-        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D2 });
+        assert_eq!(held(SERVER_IDX, SERVER), Held::None);
+        assert_eq!(HOLDING[SERVER_IDX].load(Ordering::Relaxed), NO_HOLD, "the slot is cleared at zero");
+    }
+
+    /// **A warrant delegated away leaves the other one held**: A and B accepted, B
+    /// delegated to a worker; the server still works under A, the worker under B.
+    #[test]
+    fn a_delegated_warrant_leaves_the_servers_other_warrant_held() {
+        let _e = env();
+        let a = deadline_call(0, D2);
+        let b = deadline_call(1, D1);
+        assert_eq!(delegate(b, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
+        move_hold(SERVER_IDX, WORKER_IDX, WORKER, b);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 });
+        assert_eq!(held(WORKER_IDX, WORKER), Held::Live { handle: b, ceiling: D1 });
     }
 
     /// **The count is a hint, not the truth**: a call that ended without a

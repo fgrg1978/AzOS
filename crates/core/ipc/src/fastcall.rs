@@ -492,6 +492,7 @@ pub fn release_all(tid: u32) {
     // otherwise wait for an answer nobody holds the right to give.
     ep_queue::release_holder(tid, complete_one);
     let Some(idx) = azos_sched::idx_for_tid(tid) else { return };
+    ep_queue::clear_hold(idx);
     let served = ep_queue::in_service_call(idx);
     let Some(c) = ep_queue::release_caller(idx, tid) else { return };
     // A call its server holds: cancelled for it (see [`abandon`]).
