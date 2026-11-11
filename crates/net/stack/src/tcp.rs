@@ -4049,10 +4049,12 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             // full. The SYN-ACK is stateless; the slot waits for the third leg.
             // Never while the key is the published default: a cookie anyone
             // can compute is an accepted connection for any source address.
+            // Past the window's budget the SYN takes the reaping path below,
+            // which costs no HMAC and still hears a legitimate peer.
             if cookies_allowed()
                 && (half_open >= MAX_HALF_OPEN_PER_LISTENER || !TCP.lock().has_inbound_slot())
+                && cookie_budget_allows(now)
             {
-                if !cookie_budget_allows(now) { return; }
                 let peer_opts = parse_syn_options(data, off);
                 cookie_synack(&mac, &ip, src_ip, dst_port, src_port, seq, flags, &peer_opts, now);
                 return;

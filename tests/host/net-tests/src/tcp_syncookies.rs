@@ -226,24 +226,33 @@ fn a_pool_seeded_after_init_rekeys_the_isn_and_enables_cookies() {
     let _ = synack;
 }
 
-/// A flood of SYNs at a full listener is answered with cookies only up to
-/// the window's budget: each is an HMAC for a packet nobody authenticated.
-/// The next window has its budget again.
+/// A flood of SYNs at a full listener is answered with cookies only up to the
+/// window's budget (each is an HMAC for a packet nobody authenticated); past
+/// it a SYN takes the reaping path instead, so the half-open slots of the
+/// flood are reaped rather than the listener deafened.
 #[test]
 fn cookie_work_is_budgeted_per_window() {
     let _g = begin();
-    flood(7713, 41830);
-    wire::clear_sent();
-    let answered = |from: u16, n: u16| {
-        let before = sent().iter().filter(|o| o.flags & (SYN | ACK) == SYN | ACK).count();
+    let budget = tcp::COOKIE_BUDGET_PER_WINDOW as u16;
+    let syns = |port: u16, base: u16, n: u16| {
         for i in 0..n {
-            deliver(&seg(from + i, 7713, 0x7500_0000 + i as u32, 0, SYN, WIN, &mss(1460), &[]));
+            deliver(&seg(base + i, port, 0x7500_0000 + i as u32, 0, SYN, WIN, &mss(1460), &[]));
         }
-        sent().iter().filter(|o| o.flags & (SYN | ACK) == SYN | ACK).count() - before
     };
-    let budget = tcp::COOKIE_BUDGET_PER_WINDOW as usize;
-    assert_eq!(answered(43000, 3 * budget as u16), budget, "a window's SYN cookies are capped");
-    let now = azos_drv_sys::timebase::now();
-    azos_drv_irqchip::clint::set_test_time(now + TICKS_PER_S);
-    assert_eq!(answered(44000, 1), 1, "the next window has its budget again");
+    let completed = |port: u16, f: &[(u16, u32, Seg)]| {
+        let before = count_in(tcp::TcpState::Established);
+        for (pp, isn, sa) in f {
+            deliver(&seg(*pp, port, isn.wrapping_add(1), sa.seq.wrapping_add(1), ACK, WIN, &[], &[]));
+        }
+        count_in(tcp::TcpState::Established) - before
+    };
+
+    let f = flood(7713, 41830);
+    syns(7713, 43000, budget);
+    assert_eq!(completed(7713, &f), f.len(), "SYNs within the budget are cookies and reap nothing");
+
+    clean();
+    let g = flood(7714, 41840);
+    syns(7714, 44000, 2 * budget);
+    assert!(completed(7714, &g) < g.len(), "SYNs past the budget did not take the reaping path");
 }

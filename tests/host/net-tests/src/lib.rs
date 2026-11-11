@@ -1310,9 +1310,6 @@ mod tcp_rx_state {
         let cap = TCP_MAX_CONNS / 2;
 
         for round in 0..10u32 {
-            // A trickle spends its cookie budget over time; the clock here
-            // does not move, so each round gets a window of its own.
-            tcp::reset_cookie_budget();
             // Flood: enough fresh 4-tuples to hit the half-open cap again,
             // even though last round's half-open slots were never reaped by
             // time (the clock has not moved since `begin()`).
