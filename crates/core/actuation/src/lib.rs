@@ -26,6 +26,9 @@
 //!   device then stays held (a stop does not lift it) for at least
 //!   `B2_HOLD_MIN_MS`, and only `safe_state::release`, with the operator's
 //!   signed warrant of the e-stop release, lifts it.
+//! - `effect_spec` (feature `effect-spec`, Kconfig `EFFECT_SPECULATION`;
+//!   innovation R6): a dry run of the gate's admission, and a bounded chain of
+//!   held effects a Domain commits through the gate again or aborts.
 //! - [`logger`]: the flight recorder (per-CPU queues + durable FAT32 log) every safety
 //!   record goes to, and the boot replay of the latch.
 //! - [`boot_latch`], [`sys_wdt`], [`watchdog`]: the boot latch replay, the
@@ -47,6 +50,8 @@ pub mod boot_latch;
 pub mod effect;
 #[cfg(feature = "effect-gate")]
 pub mod effect_gate;
+#[cfg(feature = "effect-spec")]
+pub mod effect_spec;
 #[cfg(feature = "effect-gate")]
 mod envelope;
 #[cfg(feature = "effect-gate")]

@@ -148,6 +148,9 @@ pub fn set_boot_good_hook(delay_s: u32, mark: fn()) {
 ///    (innovation B2). This pass is the timer of that watch, so a stalled
 ///    device is safe within its deadline plus one pass.
 ///
+///    With Kconfig `EFFECT_SPECULATION`, `effect_spec::sweep` drops the chains
+///    held past their deadline, one record each (innovation R6).
+///
 /// 1. **Stack canaries** — `stack_canary_check()`; if any canary was
 ///    overwritten, latches the e-stop, records it durably, stops both
 ///    motors and disarms the ESC (before
@@ -266,6 +269,8 @@ pub fn system_wdt_task(_: usize) {
         // is lock-free and bounded by the watch table.
         #[cfg(feature = "effect-gate")]
         crate::safe_state::sweep(azos_drv_sys::timebase::now());
+        #[cfg(feature = "effect-spec")]
+        crate::effect_spec::sweep(azos_drv_sys::timebase::now());
 
         // ── 1. Stack canary check ─────────────────────────────────────────
         let (ok, total) = azos_sched::stack_canary_check();

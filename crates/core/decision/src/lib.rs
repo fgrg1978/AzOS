@@ -425,6 +425,9 @@ pub enum Rule {
     /// exec that locks its Domain (site 4) or a `MEMOBJ_RESTORE` (site 5) whose
     /// pages could not come back.
     PinRestore,
+    /// A speculative chain of effects (`azos_actuation::effect_spec`): an effect was held, committed or
+    /// refused at commit, or the chain was dropped (aborted, overran its deadline, or hit its limit).
+    Speculative,
 }
 
 /// The rules whose records are security records, and their class.
@@ -471,7 +474,7 @@ impl Rule {
     /// system events and are never limited.
     pub const fn caller_paced(self) -> bool {
         matches!(self, Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::ExecGrant
-            | Rule::EffectUnserved | Rule::BudgetGrow | Rule::SafetyLine | Rule::Ring3Dma
+            | Rule::EffectUnserved | Rule::Speculative | Rule::BudgetGrow | Rule::SafetyLine | Rule::Ring3Dma
             | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture)
     }
 }
@@ -1506,6 +1509,16 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["object", "site", "errno"],
         rejected_if_yes: "-",
         rejected_if_no: "book the mapping or the class: a real-time task would take its first fault on memory that is out",
+    },
+    RuleInfo {
+        // The subject is the task that asked. `phase` is 1 hold, 2 commit step, 3 abort, 4 deadline, 5 over the
+        // limit, 6 commit step refused for a halted machine; `effect` is kind << 8 | class; `detail` is the step
+        // (or the count dropped for phases 3 and 4, the limit for 5).
+        name: "speculative",
+        subject: "tid",
+        fields: ["phase", "effect", "detail"],
+        rejected_if_yes: "issue the effect when it was asked for: a plan that fails halfway leaves its first steps on the device",
+        rejected_if_no: "hold it anyway: the chain would outgrow its buffer, or run against a world that has changed",
     },
 ];
 

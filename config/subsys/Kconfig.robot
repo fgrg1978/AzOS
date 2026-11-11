@@ -247,6 +247,66 @@ config EFFECT_WATCH_SLOTS
 
       Cost: 32 bytes of RAM per slot; the watchdog's pass scans them.
 
+config EFFECT_SPECULATION
+    # cargo-feature: effect-spec
+    bool "Speculative effects: ask the gate first, hold a chain, commit or abort"
+    depends on EFFECT_WRITE_AHEAD
+    default n
+    help
+      Innovation R6. Three ops of the Motor interface (dry_drive,
+      hold_drive and spec_end, crates/core/devif/src/motor.rs) let a
+      caller use the effect gate earlier than the effect:
+
+      - dry_drive answers "would you admit this?" with the receipt
+        (rule, verdict and numbers) the same drive would get now, and
+        changes nothing: no record queued, no watch armed, no decision
+        record, nothing issued. It runs the gate's own admission code.
+      - hold_drive checks the effect with that same code and, if it would
+        pass, keeps it in a per-Domain buffer instead of issuing it.
+        spec_end with commit set issues the held effects in order, each
+        through the normal gate again, so a world that changed since
+        (an envelope tightened, an e-stop latched) is honoured; the first
+        refusal ends the chain with its receipt and drops the rest.
+        spec_end without it drops them. A chain that is not ended within
+        EFFECT_SPEC_WINDOW_MS is dropped by the watchdog's pass.
+      - A stop, brake or coast is never held: it goes straight through, as
+        the gate never refuses or delays one.
+
+      The kernel is still the only checker: a held effect is not a proof
+      the caller carries, it is a request the gate decides again at commit.
+      Off: the three ops answer UNSUPPORTED and the gate is as before.
+
+config EFFECT_SPEC_HELD
+    int "Held effects per Domain"
+    depends on EFFECT_SPECULATION
+    range 1 256
+    default 16
+    help
+      Innovation R6: the most effects one Domain may hold in a chain
+      (crates/core/actuation/src/effect_spec.rs). The next hold is refused
+      with a `speculative` record. Cost: about 56 bytes of RAM per held
+      effect per tracked Domain (EFFECT_SPEC_DOMAINS), static.
+
+config EFFECT_SPEC_DOMAINS
+    int "Domains that may hold a chain at once"
+    depends on EFFECT_SPECULATION
+    range 1 16
+    default 4
+    help
+      Innovation R6: chains are kept for this many Domains at a time; a
+      Domain that finds none free is refused its hold with a record.
+
+config EFFECT_SPEC_WINDOW_MS
+    int "Longest a chain may stay held (ms)"
+    depends on EFFECT_SPECULATION
+    range 10 60000
+    default 1000
+    help
+      Innovation R6: a chain is dropped, with a `speculative` record,
+      when it has been held this long from its first effect and not
+      committed or aborted. The watchdog's pass checks every 500 ms, and a
+      commit checks it too, so a late commit is refused, not issued.
+
 config B2_HOLD_MIN_MS
     int "Minimum hold of a device after the kernel drove it to its safe state (ms)"
     range 0 60000

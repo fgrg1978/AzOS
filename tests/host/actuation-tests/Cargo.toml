@@ -66,6 +66,20 @@ stack-latch-once-canary = []
 fatal-stop-order-canary = []
 # estop.rs: a release clears whichever arming is current.
 estop-release-race-canary = []
+# effect_gate.rs's dry-run canary: the admission rules are skipped. A known
+# value here, off unless the canary row builds with it.
+dry-run-skips-judge-canary = []
+# A dry run queues the effect record the real call would, so the tests that
+# hold it to "no state change" must go red.
+dry-run-records-canary = []
+
+# effect_spec.rs's canaries: a stop is held; the chain's limit is not enforced;
+# a commit trusts the hold's admission; the pass drops no chain. Known values
+# here, off unless a canary row builds with them.
+spec-hold-safe-canary = []
+spec-limit-canary = []
+spec-commit-trusts-hold-canary = []
+spec-no-abort-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

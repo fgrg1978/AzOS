@@ -9,6 +9,17 @@ description = "The actuation authority every domain shares: e-stop latch, releas
 [features]
 # `qemu`: sys_wdt's frozen-timer threshold for a TCG guest (see sys_wdt.rs).
 qemu = []
+# Kconfig EFFECT_SPECULATION (kernel feature `effect-spec`): dry-run and held
+# effects (`effect_spec.rs`). Off: the module is not linked and the gate is
+# unchanged.
+effect-spec = ["effect-gate"]
+# Gate canaries only (host suite `actuation-tests`): a stop is held like any
+# effect; the chain's limit is not enforced; a commit trusts the hold's
+# admission; the watchdog's pass drops no chain.
+spec-hold-safe-canary = []
+spec-limit-canary = []
+spec-commit-trusts-hold-canary = []
+spec-no-abort-canary = []
 # Gate canary only (host suite `actuation-tests`): the devices phase is not
 # entered in order.
 devices-phase-canary = []
@@ -86,6 +97,13 @@ stack-latch-once-canary = []
 fatal-stop-order-canary = []
 # estop.rs: a release clears whichever arming is current.
 estop-release-race-canary = []
+# Gate canary only (host suite `actuation-tests`): a dry run admits every
+# reversible effect without running the admission rules, so the property test
+# that holds it to the real call must go red.
+dry-run-skips-judge-canary = []
+# A dry run queues the effect record the real call would, so the tests that
+# hold it to "no state change" must go red.
+dry-run-records-canary = []
 
 [dependencies]
 azos_arch     = { workspace = true }

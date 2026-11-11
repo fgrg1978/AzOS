@@ -418,11 +418,21 @@ fn ns_to_ticks(ns: u64) -> u64 {
     }
 }
 
+/// Is the device inside the tables' range, so a watch can be armed for it?
+fn watchable(e: &Effect) -> bool {
+    (e.kind as usize) < MAX_KINDS && e.subject < MAX_SUBJECTS
+}
+
+/// Would [`arm`] find a slot for `e` right now? Claims nothing.
+pub fn room(e: &Effect) -> bool {
+    watchable(e) && TABLE.iter().any(|s| s.state.load(Ordering::Acquire) & 3 == FREE)
+}
+
 /// Watch effect `e` until [`complete`] or [`cancel`]: `deadline_ns` from now,
 /// `safe_op` the op to drive on a miss. `None` when the table is full or the
 /// device is out of the tables' range: the effect must not be issued.
 pub fn arm(e: &Effect, deadline_ns: u64, safe_op: u8) -> Option<Ticket> {
-    if (e.kind as usize) >= MAX_KINDS || e.subject >= MAX_SUBJECTS {
+    if !watchable(e) {
         return None;
     }
     let w = Watched {
@@ -537,12 +547,13 @@ fn handle_miss(w: &Watched) {
 /// An effect asked for a device held in its safe state: refused. The receipt
 /// is a `Rule::SafeState` record; 0 when decision records are off.
 pub fn refuse_held(e: &Effect) -> u64 {
-    azos_decision::record_receipt(
-        Rule::SafeState,
-        Verdict::Refuse,
-        (e.kind as u32) << 16 | e.subject as u32,
-        [STATE_SAFE, STATE_COMMANDED, (e.tid as u64) << 8 | CAUSE_HELD],
-    )
+    let (subject, n) = held_parts(e);
+    azos_decision::record_receipt(Rule::SafeState, Verdict::Refuse, subject, n)
+}
+
+/// The subject and numbers of [`refuse_held`]'s record.
+pub fn held_parts(e: &Effect) -> (u32, [u64; 3]) {
+    ((e.kind as u32) << 16 | e.subject as u32, [STATE_SAFE, STATE_COMMANDED, (e.tid as u64) << 8 | CAUSE_HELD])
 }
 
 /// Run the compensating op `op` of a reversible effect whose device op failed;

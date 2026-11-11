@@ -41,6 +41,11 @@ pub const LOG_QUEUE_SAFETY_RESERVE: usize = 16;
 pub const LOG_FLUSHER_JOBS: usize = 4;
 /// Kconfig `EFFECT_WATCH_SLOTS` (B2), at its default.
 pub const EFFECT_WATCH_SLOTS: usize = 8;
+/// Kconfig `EFFECT_SPEC_HELD`, `EFFECT_SPEC_DOMAINS`, `EFFECT_SPEC_WINDOW_MS` (R6). The chain's
+/// length is above its default (16) so that a 100-call chain fits the suite's test.
+pub const EFFECT_SPEC_HELD: usize = 128;
+pub const EFFECT_SPEC_DOMAINS: usize = 4;
+pub const EFFECT_SPEC_WINDOW_MS: usize = 1_000;
 /// Kconfig `B2_HOLD_MIN_MS` (B2), at its default.
 pub const B2_HOLD_MIN_MS: usize = 500;
 

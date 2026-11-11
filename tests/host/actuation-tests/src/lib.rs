@@ -58,6 +58,10 @@ mod effect_gate;
 #[path = "../../../../crates/core/actuation/src/safe_state.rs"]
 mod safe_state;
 
+#[allow(dead_code)]
+#[path = "../../../../crates/core/actuation/src/effect_spec.rs"]
+mod effect_spec;
+
 #[cfg(test)]
 mod deadline;
 #[cfg(test)]
@@ -72,6 +76,9 @@ mod b4;
 mod envelope;
 #[cfg(test)]
 mod held;
+// R6: dry run and speculative chains.
+#[cfg(test)]
+mod speculative;
 // I-13's rollback decision (`crates/domains/robot/safety-core/src/txn_rule.rs`).
 #[cfg(test)]
 mod txn;

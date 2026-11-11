@@ -173,6 +173,8 @@
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
 
+use azos_decision::{Rule, Verdict};
+
 use crate::logger::{self, LOG_PAYLOAD_BYTES};
 use crate::safe_state;
 #[cfg(not(feature = "effect-issue-before-commit-canary"))]
@@ -411,56 +413,48 @@ fn unrecorded(e: &Effect) {
     }
 }
 
-#[cfg(not(feature = "effect-issue-before-commit-canary"))]
-fn refuse(e: &Effect, t: &Timing, why: Why) -> Refusal {
-    use azos_decision::{record_receipt, Rule, Verdict};
+/// The rule, subject and numbers of the decision record that refuses `e` for
+/// `why`: the one place they are decided, so the refusal [`issue`] writes and
+/// the receipt [`dry_run`] returns are the same record. `at` is the refusing
+/// queue's index (bits 32..) and length (bits 0..31) for `RingFull`.
+fn refusal_parts(e: &Effect, t: &Timing, why: Why, at: u64) -> (Rule, u32, [u64; 3]) {
     let effect = (e.kind as u64) << 8 | e.class as u64;
-    let receipt = match why {
-        Why::Deadline => record_receipt(
-            Rule::EffectDeadline, Verdict::Refuse, e.tid, [effect, t.deadline_ns, t.needed_ns()]),
-        Why::Held => safe_state::refuse_held(e),
+    match why {
+        Why::Deadline => (Rule::EffectDeadline, e.tid, [effect, t.deadline_ns, t.needed_ns()]),
+        Why::Held => {
+            let (subject, n) = safe_state::held_parts(e);
+            (Rule::SafeState, subject, n)
+        }
         Why::Provenance => {
-            // The probe answered a moment ago; asking again for the numbers
-            // keeps `refuse` the one place a refusal is written.
             let (label, meet) = provenance(e.tid);
-            record_receipt(
-                Rule::ProvenanceMeet, Verdict::Refuse, e.tid,
-                [label.count_ones() as u64, label as u64, meet as u64])
+            (Rule::ProvenanceMeet, e.tid, [label.count_ones() as u64, label as u64, meet as u64])
         }
         Why::Envelope => {
             let level = row_level(e) as u64;
-            match e.kind {
-                KIND_STORAGE_DELETE => {
-                    record_receipt(Rule::EnvelopeDelete, Verdict::Refuse, e.tid, [e.subject as u64, e.a0 as u64, level])
+            let n = match e.kind {
+                KIND_STORAGE_DELETE => (Rule::EnvelopeDelete, [e.subject as u64, e.a0 as u64, level]),
+                KIND_CONFIG_WRITE => {
+                    (Rule::EnvelopeConfig, [e.subject as u64, e.a0 as u64 | (e.a1 as u64) << 32, level])
                 }
-                KIND_CONFIG_WRITE => record_receipt(
-                    Rule::EnvelopeConfig, Verdict::Refuse, e.tid,
-                    [e.subject as u64, e.a0 as u64 | (e.a1 as u64) << 32, level]),
-                KIND_OTA_APPLY => {
-                    record_receipt(Rule::EnvelopeOta, Verdict::Refuse, e.tid, [e.subject as u64, e.a0 as u64, level])
-                }
-                KIND_RT_TIME => record_receipt(
-                    Rule::EnvelopeRtTime, Verdict::Refuse, e.tid,
-                    [e.a0 as u64, azos_common::envelope::rt_ceiling_ppm(level as u8) as u64, level]),
-                _ => record_receipt(Rule::EnvelopeEgress, Verdict::Refuse, e.tid, [e.a0 as u64, e.a1 as u64, level]),
-            }
+                KIND_OTA_APPLY => (Rule::EnvelopeOta, [e.subject as u64, e.a0 as u64, level]),
+                KIND_RT_TIME => (
+                    Rule::EnvelopeRtTime,
+                    [e.a0 as u64, azos_common::envelope::rt_ceiling_ppm(level as u8) as u64, level],
+                ),
+                _ => (Rule::EnvelopeEgress, [e.a0 as u64, e.a1 as u64, level]),
+            };
+            (n.0, e.tid, n.1)
         }
-        Why::NoWatch => record_receipt(
-            Rule::EffectRecord, Verdict::Refuse, e.tid, [effect, why as u64, logger::logger_ring_len() as u64]),
-        Why::RingFull | Why::RecorderBusy => record_receipt(
-            Rule::EffectRecord, Verdict::Refuse, e.tid, [effect, why as u64, logger::logger_ring_len() as u64]),
-    };
-    Refusal { receipt, why }
+        Why::NoWatch => (Rule::EffectRecord, e.tid, [effect, why as u64, logger::logger_ring_len() as u64]),
+        Why::RingFull | Why::RecorderBusy => (Rule::EffectRecord, e.tid, [effect, why as u64, at]),
+    }
 }
 
-/// [`refuse`] for an effect its recorder queue did not take: the receipt's
-/// third number is the refusing queue's index (bits 32..) and its length
-/// (bits 0..31) for `RingFull`, 0 for `RecorderBusy`.
-#[cfg(not(feature = "effect-issue-before-commit-canary"))]
-fn refuse_unqueued(e: &Effect, why: Why, at: u64) -> Refusal {
-    use azos_decision::{record_receipt, Rule, Verdict};
-    let effect = (e.kind as u64) << 8 | e.class as u64;
-    Refusal { receipt: record_receipt(Rule::EffectRecord, Verdict::Refuse, e.tid, [effect, why as u64, at]), why }
+/// Write the refusal record of `e` and return its receipt (`at`: see
+/// [`refusal_parts`]).
+fn refuse(e: &Effect, t: &Timing, why: Why, at: u64) -> Refusal {
+    let (rule, subject, n) = refusal_parts(e, t, why, at);
+    Refusal { receipt: azos_decision::record_receipt(rule, Verdict::Refuse, subject, n), why }
 }
 
 /// The label of the data behind `e` and the meet of its envelopes; `(0, 0)`
@@ -558,8 +552,8 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
     #[cfg(not(feature = "effect-issue-before-commit-canary"))]
     {
         let payload = e.payload();
-        match e.class {
-            Class::Safe => {
+        match judge(e, t).map_err(|why| refuse(e, t, why, 0))? {
+            Route::Safe => {
                 if !matches!(logger::commit_effect_record(payload, false), EffectCommit::Committed(_)) {
                     unrecorded(e);
                 }
@@ -570,31 +564,16 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                 let (r, _) = op();
                 Ok(r)
             }
-            Class::Reversible => {
-                let (_, meet) = provenance(e.tid);
-                // The Domain's own row (storage delete, network egress) and
-                // the data's provenance hold an effect together: the more
-                // restrictive level decides, and a tie is the data's.
-                let row = row_level(e);
-                let level = meet.max(row);
-                if level != 0 && !within(e, level) {
-                    return Err(refuse(e, t, if meet >= row { Why::Provenance } else { Why::Envelope }));
-                }
-                if row_kind(e.kind) && level == ENVELOPE_FULL {
-                    // Nothing holds it: not recorded, not refusable.
-                    let (r, _) = op();
-                    return Ok(r);
-                }
-                if safe_state::held(e.kind, e.subject) {
-                    return Err(refuse(e, t, Why::Held));
-                }
-                if t.deadline_ns != 0 && t.needed_ns() > t.deadline_ns {
-                    return Err(refuse(e, t, Why::Deadline));
-                }
-                let ticket = if t.watched() && safe_state::can_drive(e.kind) {
+            Route::Bare => {
+                // Nothing holds it: not recorded, not refusable.
+                let (r, _) = op();
+                Ok(r)
+            }
+            Route::Recorded { watched } => {
+                let ticket = if watched {
                     match safe_state::arm(e, t.deadline_ns, t.safe_op) {
                         Some(k) => Some(k),
-                        None => return Err(refuse(e, t, Why::NoWatch)),
+                        None => return Err(refuse(e, t, Why::NoWatch, 0)),
                     }
                 } else {
                     None
@@ -605,13 +584,13 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                         if let Some(k) = ticket {
                             safe_state::cancel(k);
                         }
-                        return Err(refuse_unqueued(e, Why::RingFull, (queue as u64) << 32 | queued as u64));
+                        return Err(refuse(e, t, Why::RingFull, (queue as u64) << 32 | queued as u64));
                     }
                     EffectCommit::Busy => {
                         if let Some(k) = ticket {
                             safe_state::cancel(k);
                         }
-                        return Err(refuse_unqueued(e, Why::RecorderBusy, 0));
+                        return Err(refuse(e, t, Why::RecorderBusy, 0));
                     }
                     EffectCommit::Inactive => unrecorded(e),
                 }
@@ -624,6 +603,107 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                     safe_state::compensate(e, t.compensate_op);
                 }
                 Ok(r)
+            }
+        }
+    }
+}
+
+/// How an admitted effect travels through [`issue`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Route {
+    /// A stop: recorded when there is room, never refused.
+    Safe,
+    /// A row-held kind that nothing restricts: not recorded, not refusable.
+    Bare,
+    /// A reversible effect: its record is queued first, and it is watched
+    /// against its deadline when it declares one a safe state can serve.
+    Recorded { watched: bool },
+}
+
+/// The admission rules, in order, with no side effect: the provenance meet
+/// and the Domain's row, the device held in its safe state, the deadline.
+/// [`issue`] runs them and [`dry_run`] reports them; the two checks that
+/// need a resource (a watch slot, a queue slot) come after, in `issue`, and
+/// are probed by `dry_run` without taking it.
+fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
+    match e.class {
+        Class::Safe => Ok(Route::Safe),
+        Class::Reversible => {
+            let (_, meet) = provenance(e.tid);
+            // The Domain's own row (storage delete, network egress) and
+            // the data's provenance hold an effect together: the more
+            // restrictive level decides, and a tie is the data's.
+            let row = row_level(e);
+            let level = meet.max(row);
+            if level != 0 && !within(e, level) {
+                return Err(if meet >= row { Why::Provenance } else { Why::Envelope });
+            }
+            if row_kind(e.kind) && level == ENVELOPE_FULL {
+                return Ok(Route::Bare);
+            }
+            if safe_state::held(e.kind, e.subject) {
+                return Err(Why::Held);
+            }
+            if t.deadline_ns != 0 && t.needed_ns() > t.deadline_ns {
+                return Err(Why::Deadline);
+            }
+            Ok(Route::Recorded { watched: t.watched() && safe_state::can_drive(e.kind) })
+        }
+    }
+}
+
+/// What the gate answers a dry run: the decision record the real call would
+/// write (a refusal) or the verdict it would pass with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Receipt {
+    pub rule: Rule,
+    pub verdict: Verdict,
+    pub numbers: [u64; 3],
+    /// The refusal's reason; `None` for an admission.
+    pub why: Option<Why>,
+}
+
+/// The rule an admitted effect's receipt names: `numbers` are the effect, the
+/// route (0 stop, 1 bare, 2 recorded, 3 recorded and watched) and 0.
+pub const ADMIT_RULE: Rule = Rule::EffectRecord;
+
+/// "Would you admit this effect?": the receipt [`issue`] would give `e` right
+/// now, with no effect and no state change: no record queued, no watch armed,
+/// no decision record written, nothing issued. It runs [`judge`], the code
+/// `issue` runs, then looks for the watch slot and the queue room `issue`
+/// would take. A stop is admitted, as `issue` never refuses one.
+///
+/// The answer holds for the moment it is asked: a queue that fills or an
+/// envelope that tightens afterwards changes the real call's. The one thing
+/// it cannot see is a recorder writer handle held by another CPU at that
+/// instant (`RecorderBusy`), which reads as room.
+pub fn dry_run(e: &Effect, t: &Timing) -> Receipt {
+    let effect = (e.kind as u64) << 8 | e.class as u64;
+    let admit = |route: u64| Receipt {
+        rule: ADMIT_RULE, verdict: Verdict::Admit, numbers: [effect, route, 0], why: None,
+    };
+    let refuse = |why: Why, at: u64| {
+        let (rule, _, numbers) = refusal_parts(e, t, why, at);
+        Receipt { rule, verdict: Verdict::Refuse, numbers, why: Some(why) }
+    };
+    // Canary: the dry run queues the record a real call would.
+    #[cfg(feature = "dry-run-records-canary")]
+    let _ = logger::commit_effect_record(e.payload(), true);
+    #[cfg(feature = "dry-run-skips-judge-canary")]
+    if e.class == Class::Reversible {
+        return admit(2);
+    }
+    match judge(e, t) {
+        Err(why) => refuse(why, 0),
+        Ok(Route::Safe) => admit(0),
+        Ok(Route::Bare) => admit(1),
+        Ok(Route::Recorded { watched }) => {
+            if watched && !safe_state::room(e) {
+                return refuse(Why::NoWatch, 0);
+            }
+            match logger::effect_room() {
+                logger::EffectRoom::Full { queue, queued } => refuse(Why::RingFull, (queue as u64) << 32 | queued as u64),
+                _ => admit(2 + watched as u64),
             }
         }
     }

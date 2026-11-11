@@ -1140,6 +1140,40 @@ fn queue_push(rec: &LogRecord, admit: Admit) -> Result<Pushed, Refused> {
     Err(Refused::Busy)
 }
 
+/// Does a queue at its limit refuse the record (the canaries make it answer as
+/// if it took it)?
+fn full_refuses() -> bool {
+    !cfg!(feature = "durable-full-canary") && !LOG_CANARY_FULL_DROPS.load(Ordering::Relaxed)
+}
+
+/// What [`commit_effect_record`] would find in this CPU's queue right now,
+/// without pushing: the same limit and the same answer for a full one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EffectRoom {
+    /// The logger is off: an effect goes ahead unrecorded.
+    Inactive,
+    /// A record would be taken.
+    Room,
+    /// The queue holds `queued` records, its limit for an effect.
+    Full { queue: u32, queued: u32 },
+}
+
+/// The room an effect's record would find. A busy writer handle is not
+/// predictable and reads as room; the dry run's answer is for the moment it
+/// looks.
+pub fn effect_room() -> EffectRoom {
+    if !LOG_ACTIVE.load(Ordering::Acquire) {
+        return EffectRoom::Inactive;
+    }
+    let _irq = azos_sync::scope::IrqOff::new();
+    let at = home_queue();
+    let queued = QUEUES[at].len();
+    if queued >= Admit::Commit.limit() && full_refuses() {
+        return EffectRoom::Full { queue: at as u32, queued: queued as u32 };
+    }
+    EffectRoom::Room
+}
+
 /// Push into queue `at`, if its writer handle is free and it has room.
 fn push_into(at: usize, rec: &LogRecord, admit: Admit) -> Into {
     let q = &QUEUES[at];
@@ -1147,7 +1181,7 @@ fn push_into(at: usize, rec: &LogRecord, admit: Admit) -> Into {
     // The consumer only takes records out, so the room this sees stays.
     let queued = q.len();
     if queued >= admit.limit() {
-        if !cfg!(feature = "durable-full-canary") && !LOG_CANARY_FULL_DROPS.load(Ordering::Relaxed) {
+        if full_refuses() {
             return Into::Full(queued);
         }
         // Canary: the full queue takes a number and keeps nothing, and
