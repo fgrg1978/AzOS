@@ -23,3 +23,5 @@ azos_rings = { workspace = true }
 # `tests/host/behavior-tests/shims/robot` and `tests/host/syscall-tests/shims/robot`.
 [features]
 test-util = []
+# Host-suite canary (behavior-tests): the e-stop's release is not a stop request.
+cleared-at-canary = []

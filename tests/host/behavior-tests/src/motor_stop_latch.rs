@@ -12,7 +12,7 @@
 #[path = "../../../../crates/domains/robot/robot/src/motor_cmd.rs"]
 mod motor_cmd;
 
-use motor_cmd::{age, resolve};
+use motor_cmd::{age, resolve, zero_floor};
 
 const STOP: (i32, i32) = (0, 0);
 const GO: (i32, i32) = (60, -60);
@@ -66,4 +66,16 @@ fn a_stop_refreshes_the_age_like_the_publish_it_replaces() {
 fn a_stop_stamped_after_now_reads_as_age_zero() {
     // Another hart's timebase may run a tick ahead.
     assert_eq!(age(u64::MAX, 1_000, 1_001), 0);
+}
+
+/// **A command from before the e-stop's release does not move the machine on
+/// the clear.** Published at tick 100 under the latch, released at 150: the
+/// floor is 150 and the stop wins; one published at 200 drives.
+/// Canary `cleared-at-canary`: the release is not a stop request, and the
+/// stale command is applied.
+#[test]
+fn a_standing_command_from_before_the_clear_is_not_reapplied() {
+    assert_eq!(resolve(60, 100, zero_floor(0, 150), 0), 0);
+    assert_eq!(resolve(60, 200, zero_floor(0, 150), 0), 60);
+    assert_eq!(resolve(60, 100, zero_floor(120, 0), 0), 0, "a plain stop request still wins");
 }

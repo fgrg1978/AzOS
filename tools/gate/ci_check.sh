@@ -12431,6 +12431,7 @@ host_job host_canary_row "esc: wheel channel canary" behavior-tests esc-wheel-ch
 host_job host_canary_row "esc: disarm print canary" behavior-tests esc-disarm-print-canary the_disarm_the_latch_runs_takes_no_console_lock
 host_job host_canary_row "fence: breach stops providers canary" behavior-tests geofence-latch-only-canary a_breach_runs_the_providers_stops
 host_job host_canary_row "estop: release race canary" behavior-tests estop-release-race-canary a_release_does_not_clear_a_latch_taken_after_it_was_checked
+host_job host_canary_row "estop: standing command canary" behavior-tests cleared-at-canary a_standing_command_from_before_the_clear_is_not_reapplied
 host_job host_canary_row "esc: halt rule canary" behavior-tests esc-halt-canary a_halted_throttle_is_zero_and_the_envelope_caps_the_rest
 host_job host_canary_row "esc: record step canary" behavior-tests esc-record-canary a_move_past_the_record_step_is_recorded_and_a_flutter_is_not
 host_job host_canary_row "motor: drivetrain half canary" syscall-tests drivetrain-half-canary a_stop_half_is_applied_when_its_partner_is_refused

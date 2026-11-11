@@ -120,6 +120,15 @@ pub fn motor_cmd_read() -> MotorCmd {
     motor_cmd::resolve(snap.val, snap.timestamp, zero_at, MotorCmd::new())
 }
 
+/// [`motor_cmd_read`] with `cleared_at` (the e-stop's last release, 0 if
+/// never) as a second stop request: a standing command from before the clear
+/// reads as a stop.
+pub fn motor_cmd_read_after(cleared_at: u64) -> MotorCmd {
+    let snap = CH_MOTOR_CMD.read();
+    let zero_at = motor_cmd::zero_floor(MOTOR_ZERO_AT.load(Ordering::Acquire), cleared_at);
+    motor_cmd::resolve(snap.val, snap.timestamp, zero_at, MotorCmd::new())
+}
+
 /// True once any command or stop request has been issued.
 pub fn motor_cmd_is_valid() -> bool {
     CH_MOTOR_CMD.is_valid() || MOTOR_ZERO_AT.load(Ordering::Acquire) != 0
