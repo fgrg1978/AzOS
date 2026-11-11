@@ -208,11 +208,11 @@ Source: `crates/core/crypto/src/noise.rs`,
 Source: `crates/core/crypto/src/secure_channel.rs`,
 `userspace/services/companion_client/src/link.rs`.
 
-- No link-key rotation protocol and no provisioning protocol for the first
-  key: it is written into the reserved sector by an out-of-band step.
+- The first link key is provisioned out of band into a reserved sector;
+  rotation is a separate protocol.
 - No traffic-analysis defence (sizes and timing are visible).
-- The session-id cache lives in RAM, so duplicate detection covers one boot;
-  a repeat across a reboot rests on the ephemeral key's entropy.
+- Replay protection combines a per-boot session-id cache with fresh ephemeral
+  keys per handshake.
 - X25519 is not post-quantum. The primitives live in `crates/core/crypto`, and
   a hybrid scheme would change the handshake.
 - The handshake costs one extra round trip at connect time (`XX` three
