@@ -404,3 +404,61 @@ pub fn budget_record(caller_tid: u32, server_tid: u32, limit_us: u64, spent_us: 
         [limit_us, spent_us, ALT_BUDGET << 32 | server_tid as u64],
     )
 }
+
+/// Slots of the table below: one per task.
+const HOSTED_SLOTS: usize = azos_limits::MAX_TASKS;
+
+/// Per task slot: the deadline of the kernel-hosted call the task is serving
+/// (0 = none). A hosted interface runs on its caller's own stack, so the call's
+/// deadline reaches the effect it causes (`motor_host`) through this, set by
+/// `khost::serve_admitted` and read on the same stack.
+static HOSTED: [core::sync::atomic::AtomicU64; HOSTED_SLOTS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; HOSTED_SLOTS];
+
+/// While it lives, the task in slot `slot` serves a hosted call held to
+/// `deadline` (absolute ns on `MONO`); the previous value comes back on drop.
+pub struct HostedScope {
+    slot: usize,
+    prev: u64,
+}
+
+/// Hold the task in slot `slot` to `deadline` for the length of the returned
+/// guard.
+pub fn hosted_scope(slot: usize, deadline: u64) -> HostedScope {
+    let prev = HOSTED.get(slot).map_or(0, |h| h.swap(deadline, core::sync::atomic::Ordering::Relaxed));
+    HostedScope { slot, prev }
+}
+
+impl Drop for HostedScope {
+    fn drop(&mut self) {
+        if let Some(h) = HOSTED.get(self.slot) {
+            h.store(self.prev, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// The time left at `now` of the deadline of the hosted call the task in slot
+/// `slot` is serving; `None` when it serves none or `IPC_DEADLINE_CHAIN` is off.
+pub fn hosted_left(slot: usize, now: u64) -> Option<u64> {
+    if !azos_limits::IPC_DEADLINE_CHAIN {
+        return None;
+    }
+    let d = HOSTED.get(slot)?.load(core::sync::atomic::Ordering::Relaxed);
+    (d != 0).then(|| d.saturating_sub(now))
+}
+
+/// The `-EDEADLINE` of an io_ring entry whose pass carries `deadline`
+/// (`IoRing::deadline`, 0 = none): `Err(receipt)` with the id of the one
+/// `deadline-expired` record when the deadline is at or before `now`.
+pub fn ring_expired(deadline: u64, now: u64, owner_tid: u32) -> Result<(), u64> {
+    if deadline == 0 || deadline > now {
+        return Ok(());
+    }
+    Err(azos_decision::record_keyed(
+        Rule::DeadlineExpired,
+        Verdict::Refuse,
+        owner_tid,
+        crate::handlers::durable_bucket(owner_tid),
+        [deadline, now, 0],
+    ))
+}

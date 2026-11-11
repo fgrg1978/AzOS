@@ -1255,6 +1255,22 @@ mod ipc_msg_tests {
         assert_eq!((MSG_KEEP | MSG_BADGED | MSG_MORE | MSG_LATE).count_ones(), 4, "four distinct bits");
     }
 
+    /// **An effect is held to the sooner of its op's deadline and what is left of
+    /// the call's**, and a call with nothing left is held to 1 ns, never to "none"
+    /// (0 reads as undeclared at the gate). Canary `chain-deadline-canary`: the
+    /// call's deadline is ignored.
+    #[test]
+    fn an_effect_is_held_to_the_sooner_of_its_op_and_the_calls_deadline() {
+        use azos_abi::ipc_msg::effect_deadline_ns as e;
+        assert_eq!(e(2_000, None), 2_000, "no call deadline: the op's");
+        assert_eq!(e(0, None), 0, "neither: none");
+        assert_eq!(e(2_000, Some(600)), 600, "the call's is sooner");
+        assert_eq!(e(2_000, Some(50_000)), 2_000, "the op's is sooner");
+        assert_eq!(e(0, Some(600)), 600, "an op with none declared takes the call's");
+        assert_eq!(e(2_000, Some(0)), 1, "a call with nothing left is 1 ns, not none");
+        assert_eq!(e(0, Some(0)), 1);
+    }
+
     #[test]
     fn only_the_one_version_is_accepted() {
         let mut d = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };

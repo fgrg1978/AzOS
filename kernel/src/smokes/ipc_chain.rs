@@ -22,6 +22,13 @@
 //!   is written, and the root is answered long before its reservation would have
 //!   been replenished. Canary `canary=ipc-budget-canary`: the server spends the
 //!   root's whole reservation and the root is throttled, `not ok`.
+//! * `ipc_chain_demonstrator`: a periodic loop under a reservation calls a
+//!   passive filter, which calls a passive actuator stub, under one deadline per
+//!   period, while a fair-class flood hammers the filter with calls it cannot
+//!   afford. Every answer is in time and carries the loop's own deadline from
+//!   the actuator (the deadline reached the last hop), and every flood refusal
+//!   carries a receipt whose counter-offer, taken, is admitted. Canary
+//!   `canary=ipc-chain-canary`: the actuator reads no deadline, `not ok`.
 //! * `ipc_chain_server_death_ends_the_warrant`: a server dies holding the
 //!   warrant of a deadline call: the caller gets `-EPEERDIED` and the dead
 //!   server holds no live warrant.
@@ -501,4 +508,217 @@ fn budget_records() -> usize {
         }
     });
     n
+}
+
+// ── The demonstrator: loop -> filter -> actuator, with a flood ──────────────
+
+const DM_FILTER: &[u8] = b"r1.dm.filter";
+const DM_ACT: &[u8] = b"r1.dm.act";
+const DM_PERIODS: usize = 40;
+const DM_PERIOD_MS: u64 = 20;
+/// The deadline of each period's call, from its release, and the budgets and
+/// work of the servers: sized for an emulated hart in real time, where a call
+/// costs a millisecond or two of its caller's budget.
+const DM_WINDOW_NS: u64 = 15_000_000;
+const DM_FILTER_BUDGET_US: u64 = 3_000;
+const DM_ACT_BUDGET_US: u64 = 2_000;
+const DM_FILTER_WORK_US: u64 = 200;
+const DM_ACT_WORK_US: u64 = 100;
+/// A deadline no server can afford: 100 us ahead against a 3 ms budget.
+const DM_FLOOD_NS: u64 = 100_000;
+
+static DM_ACT_READY: AtomicBool = AtomicBool::new(false);
+static DM_FILTER_READY: AtomicBool = AtomicBool::new(false);
+static DM_STOP: AtomicBool = AtomicBool::new(false);
+static DM_LOOP_DONE: AtomicBool = AtomicBool::new(false);
+/// Periods answered, answered late, answered with the actuator's deadline.
+static DM_OK: AtomicU64 = AtomicU64::new(0);
+static DM_LATE: AtomicU64 = AtomicU64::new(0);
+static DM_REACHED: AtomicU64 = AtomicU64::new(0);
+static DM_LOOP_RC: AtomicI64 = AtomicI64::new(0);
+/// The flood: calls refused, refusals whose receipt is a call-admission record,
+/// offers taken and admitted.
+static DM_REFUSED: AtomicU64 = AtomicU64::new(0);
+static DM_RECEIPTS: AtomicU64 = AtomicU64::new(0);
+static DM_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// Refusals whose offer was at least the server's budget past the call.
+static DM_OFFERS_OK: AtomicU64 = AtomicU64::new(0);
+
+fn spin_us(us: u64) {
+    let per_us = (azos_drv_sys::timebase::TIMER_FREQ / 1_000_000).max(1);
+    let until = azos_drv_sys::timebase::now() + us * per_us;
+    while azos_drv_sys::timebase::now() < until {
+        core::hint::spin_loop();
+    }
+}
+
+fn set_budget(us: u64) {
+    let me = azos_sched::current_task_tid();
+    if let Some(sc) = azos_sched::idx_for_tid(me).and_then(azos_sched::classes::sc_of) {
+        sc.set_call_budget(us);
+    }
+}
+
+/// The actuator stub: answers the deadline its call carries.
+fn dm_act(_: usize) {
+    set_budget(DM_ACT_BUDGET_US);
+    if !serve(DM_ACT) {
+        return;
+    }
+    DM_ACT_READY.store(true, Ordering::Release);
+    let mut out = SyscallOut::new();
+    while !DM_STOP.load(Ordering::Acquire) {
+        let mut m = MsgDesc::default();
+        let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+        if h < 0 {
+            continue;
+        }
+        spin_us(DM_ACT_WORK_US);
+        let r = desc(m.deadline, 0);
+        dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    }
+}
+
+/// The filter: works, then calls the actuator without a deadline (it inherits)
+/// and answers what the actuator answered.
+fn dm_filter(_: usize) {
+    set_budget(DM_FILTER_BUDGET_US);
+    let Some(act) = client_cap(DM_ACT) else { return };
+    if !serve(DM_FILTER) {
+        return;
+    }
+    DM_FILTER_READY.store(true, Ordering::Release);
+    let mut out = SyscallOut::new();
+    while !DM_STOP.load(Ordering::Acquire) {
+        let mut m = MsgDesc::default();
+        let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+        if h < 0 {
+            continue;
+        }
+        spin_us(DM_FILTER_WORK_US);
+        let mut n = desc(0, 0);
+        let rc = dispatch(SYS_IPC_CALL, [act, &mut n as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+        let r = desc(if rc == 0 { n.words[0] } else { u64::MAX }, 0);
+        dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    }
+}
+
+/// A fair-class client that calls the filter with deadlines it cannot afford,
+/// takes the counter-offer of each refusal, and calls again with it.
+fn dm_flood(_: usize) {
+    let Some(ep) = client_cap(DM_FILTER) else { return };
+    let mut out = SyscallOut::new();
+    while !DM_STOP.load(Ordering::Acquire) {
+        let asked_at = now_ns();
+        let mut m = desc(1, asked_at + DM_FLOOD_NS);
+        let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+        if rc == Errno::EADMIT.to_syscall_ret() {
+            DM_REFUSED.fetch_add(1, Ordering::Relaxed);
+            if azos_decision::get(m.words[0]).is_some_and(|r| r.rule == azos_decision::Rule::CallAdmission as u8) {
+                DM_RECEIPTS.fetch_add(1, Ordering::Relaxed);
+            }
+            // The offer is the deadline the server can meet: its budget past the
+            // instant of the refusal.
+            if m.deadline >= asked_at + DM_FILTER_BUDGET_US * 1_000 {
+                DM_OFFERS_OK.fetch_add(1, Ordering::Relaxed);
+            }
+            // Take it. An emulated hart spends more than a server's budget
+            // between the refusal and the next call, so the offer is taken with
+            // a margin for that; the value itself is checked above.
+            let mut again = desc(1, m.deadline + 10_000_000);
+            if dispatch(SYS_IPC_CALL, [ep, &mut again as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out) == 0 {
+                DM_TAKEN.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        azos_sched::task_yield();
+    }
+}
+
+/// The loop: a reservation, one call per period under one deadline.
+fn dm_loop(_: usize) {
+    use azos_sched::rt::{self, Reservation};
+    let me = azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX);
+    // A relative deadline inside the call's window: a call whose deadline is
+    // before its reservation's is refused (the budget is promised only by then).
+    let r = Reservation { runtime_us: 6_000, period_us: DM_PERIOD_MS * 1_000, deadline_us: 10_000, hard: true, cpu_mask: 1, band: false, level: PRIO };
+    if rt::reserve(me, r).is_err() {
+        DM_LOOP_RC.store(-12346, Ordering::Release);
+        DM_LOOP_DONE.store(true, Ordering::Release);
+        return;
+    }
+    let Some(ep) = client_cap(DM_FILTER) else {
+        DM_LOOP_RC.store(-12345, Ordering::Release);
+        DM_LOOP_DONE.store(true, Ordering::Release);
+        return;
+    };
+    let mut out = SyscallOut::new();
+    // Past one period, so the reservation is released afresh.
+    sleep_ms(DM_PERIOD_MS + 5);
+    for _ in 0..DM_PERIODS {
+        let release = now_ns();
+        let d = release + DM_WINDOW_NS;
+        let mut m = desc(1, d);
+        let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+        if rc != 0 {
+            DM_LOOP_RC.store(rc, Ordering::Release);
+            break;
+        }
+        DM_OK.fetch_add(1, Ordering::Relaxed);
+        if m.flags & MSG_LATE != 0 {
+            DM_LATE.fetch_add(1, Ordering::Relaxed);
+        }
+        if m.words[0] == d {
+            DM_REACHED.fetch_add(1, Ordering::Relaxed);
+        }
+        let next = release + DM_PERIOD_MS * 1_000_000;
+        let now = now_ns();
+        if next > now {
+            sleep_ms((next - now) / 1_000_000);
+        }
+    }
+    DM_LOOP_DONE.store(true, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_chain_demonstrator() {
+        azos_sched::task_create_affinity("r1-dm-act", dm_act, 0, BUD_SERVER_PRIO, 0);
+        crate::ktest::wait("the actuator never claimed its endpoint", || DM_ACT_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("r1-dm-filter", dm_filter, 0, BUD_SERVER_PRIO, 0);
+        crate::ktest::wait("the filter never claimed its endpoint", || DM_FILTER_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("r1-dm-flood", dm_flood, 0, PRIO + 2, 0);
+        azos_sched::task_create_affinity("r1-dm-loop", dm_loop, 0, PRIO, 0);
+        crate::ktest::wait("the loop never finished its periods", || DM_LOOP_DONE.load(Ordering::Acquire))?;
+        DM_STOP.store(true, Ordering::Release);
+        match DM_LOOP_RC.load(Ordering::Acquire) {
+            0 => {}
+            -12346 => return Err("the loop's reservation was refused"),
+            rc => {
+                azos_drv_sys::kprintln!("# r1-demo: a period's call returned {}", rc);
+                return Err("a period's call was refused or failed");
+            }
+        }
+        if DM_OK.load(Ordering::Relaxed) != DM_PERIODS as u64 {
+            return Err("a period was not answered");
+        }
+        if DM_REACHED.load(Ordering::Relaxed) != DM_PERIODS as u64 {
+            return Err("the deadline did not reach the actuator in every period");
+        }
+        if DM_LATE.load(Ordering::Relaxed) != 0 {
+            return Err("an answer came after its deadline");
+        }
+        let (refused, receipts, taken) = (DM_REFUSED.load(Ordering::Relaxed), DM_RECEIPTS.load(Ordering::Relaxed), DM_TAKEN.load(Ordering::Relaxed));
+        if refused == 0 {
+            return Err("the flood was never refused: its deadlines were affordable");
+        }
+        if receipts != refused {
+            return Err("a refusal carried no call-admission receipt");
+        }
+        if DM_OFFERS_OK.load(Ordering::Relaxed) != refused {
+            return Err("a counter-offer was nearer than the server's budget");
+        }
+        if taken == 0 {
+            return Err("an offer, taken, was not admitted");
+        }
+        Ok(())
+    }
 }

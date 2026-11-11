@@ -737,6 +737,26 @@ mod rings_ports_calls {
         assert_eq!(closed(), vec![word::<targets::IoRing>(1)], "the dropped ring closes its handle once");
     }
 
+    /// **`set_deadline` writes the page's deadline word and nothing else**: the
+    /// 8 bytes at `DEADLINE`, after the version, and no neighbour.
+    /// Canary: write at `VERSION` instead: the version word is overwritten and
+    /// the first assertion goes red.
+    #[test]
+    fn the_deadline_word_follows_the_version() {
+        use ring::DEADLINE;
+        let mut p = page(IO_RING_VERSION);
+        let r = ring_over(&mut p);
+        r.set_deadline(0x1122_3344_5566_7788);
+        assert_eq!(DEADLINE, VERSION + 4, "right after the version word");
+        assert_eq!(DEADLINE % 8, 0, "8-aligned");
+        assert_eq!(&p.0[DEADLINE..DEADLINE + 8], &0x1122_3344_5566_7788u64.to_ne_bytes());
+        assert_eq!(&p.0[VERSION..VERSION + 4], &IO_RING_VERSION.to_ne_bytes(), "the version is untouched");
+        assert!(p.0[DEADLINE + 8..].iter().all(|b| *b == 0), "nothing past the word");
+        r.set_deadline(0);
+        assert_eq!(&p.0[DEADLINE..DEADLINE + 8], &[0u8; 8], "0 is no deadline");
+        drop(r);
+    }
+
     use ring::{CQE_F_QUEUED, CQE_F_REFUSED, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_CALL, OP_NET_RECV, OP_NOP, OP_TIMER, SQE_F_FIXED};
 
     /// A connect names its `ConnectReq` window, an accept only the listener;

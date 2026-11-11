@@ -10,7 +10,7 @@
 
 use super::harness::serial;
 use crate::ipc_deadline::{
-    admit, admit_rule, budget_record, chain, check, check_caps, check_proxy, effective, is_late, late, refused_desc, Alt, Chain, Lent,
+    admit, admit_rule, budget_record, chain, check, hosted_left, hosted_scope, ring_expired, check_caps, check_proxy, effective, is_late, late, refused_desc, Alt, Chain, Lent,
     Refused, ServerSc, ALT_BUDGET, ALT_CEILING, ALT_DEADLINE, ALT_LATE, DENIAL_REALTIME_ON_PROXY, REFUSED_WORDS,
 };
 use azos_abi::error::Status;
@@ -441,4 +441,51 @@ fn a_call_over_its_servers_budget_is_recorded_once() {
     assert_eq!((rec.rule, rec.verdict, rec.subject), (Rule::CallAdmission as u8, Verdict::Admit as u8, caller));
     assert_eq!(rec.n, [200, 214, ALT_BUDGET << 32 | server as u64]);
     assert_eq!(admissions_for(caller).len(), 1);
+}
+
+// ── A hosted call's deadline reaches its effect; a ring pass's deadline ─────
+
+/// **A hosted call's deadline is the task's while the scope lives, and only
+/// then**: the time left is read at the instant asked, nested scopes put the
+/// outer one back, a task that serves no hosted call has none, and one slot's
+/// deadline is not another's.
+#[test]
+fn a_hosted_calls_deadline_is_the_tasks_for_the_length_of_its_scope() {
+    let _g = serial();
+    let (a, b) = (9usize, 10usize);
+    assert_eq!(hosted_left(a, 100 * MS), None, "no hosted call, no deadline");
+    {
+        let _s = hosted_scope(a, 110 * MS);
+        assert_eq!(hosted_left(a, 100 * MS), Some(10 * MS));
+        assert_eq!(hosted_left(a, 109 * MS), Some(MS), "read at the instant asked");
+        assert_eq!(hosted_left(a, 120 * MS), Some(0), "past: nothing left, still a deadline");
+        assert_eq!(hosted_left(b, 100 * MS), None, "another task's slot");
+        {
+            let _inner = hosted_scope(a, 105 * MS);
+            assert_eq!(hosted_left(a, 100 * MS), Some(5 * MS));
+        }
+        assert_eq!(hosted_left(a, 100 * MS), Some(10 * MS), "the outer scope is back");
+    }
+    assert_eq!(hosted_left(a, 100 * MS), None, "the scope ended");
+}
+
+/// **An io_ring pass whose deadline has passed is refused with one record**,
+/// the receipt of the entry's window: at or before now, a `deadline-expired`
+/// record with the deadline, the instant and the owner; ahead, or none, nothing.
+///
+/// **Canary** (by hand): compare `<` for `<=`: the entry that starts at the
+/// instant of its deadline runs.
+#[test]
+fn a_ring_pass_deadline_at_or_before_now_is_refused_with_a_receipt() {
+    let _g = serial();
+    let owner = 0xD6_0001u32;
+    assert_eq!(ring_expired(0, 100 * MS, owner), Ok(()), "no deadline");
+    assert_eq!(ring_expired(101 * MS, 100 * MS, owner), Ok(()), "ahead");
+    assert!(records_for(owner).is_empty(), "nothing is written for an entry that may run");
+    let Err(receipt) = ring_expired(100 * MS, 100 * MS, owner) else { panic!("the instant of the deadline has passed") };
+    let rec = azos_decision::get(receipt).expect("the receipt names a record in the ring");
+    assert_eq!((rec.rule, rec.verdict, rec.subject), (Rule::DeadlineExpired as u8, Verdict::Refuse as u8, owner));
+    assert_eq!(rec.n, [100 * MS, 100 * MS, 0]);
+    assert!(ring_expired(99 * MS, 100 * MS, owner).is_err());
+    assert_eq!(records_for(owner).len(), 2);
 }

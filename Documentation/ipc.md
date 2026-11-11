@@ -143,6 +143,36 @@ Source: `crates/core/abi/src/syscall_nr.rs`, `crates/core/abi/src/ipc_msg.rs`,
 `crates/core/syscall/src/dispatch.rs`, `crates/core/syscall/src/ipc_v2.rs`, `crates/core/syscall/src/thread_cap.rs`,
 `crates/core/ipc/src/fastcall.rs`, `crates/core/ipc/src/ep_queue.rs`.
 
+### Measuring the call family
+
+vsbench prices the descriptor-form call beside the register form
+(`userspace/bench/vsbench`, lane filter `ipc` and `chain`; every number below is
+instructions per operation on riscv64 under `-icount shift=0,sleep=off` at one
+hart, the bench-minimal kernel of the robot cell, `tools/bench/vsbench_compare.sh`):
+
+| Lane | What it is | Before the chain | With it |
+|---|---|---:|---:|
+| `syscall-floor` | the control | 306 | 306 |
+| `ipc-roundtrip` | register-form call, `SYS_IPC_REPLY_ACCEPT` | 3,414 | 3,414 |
+| `ipc-call-v2` | `SYS_IPC_CALL` with a `MsgDesc`, no deadline; the server accepts with the descriptor form and replies with `SYS_IPC_REPLY` | 12,751 | 12,861 |
+| `ipc-call-v2-dl` | the same, deadline one millisecond ahead, the server declaring a per-call budget | 13,085 | 13,347 |
+
+The register-form lane is bit-identical: the fast path (`fastpath.rs`,
+`ep_queue::fast_call`, `fast_reply`) is not touched, and a call with a deadline
+never takes it. The descriptor-form call pays about a hundred instructions per
+round trip for the ceiling lookup, the late test and the flag word of the
+message, and a call with a deadline about two hundred and fifty more for the
+warrant it holds from its accept to its reply and the re-arming of the timer
+(`rt::call_began`, only on a hart with reservations). Linux has no call that
+carries a deadline; the pair is `SCHED_DEADLINE` on a pipe ping-pong: its
+`ipc-call-v2` and `ipc-call-v2-dl` lanes carry the same labels
+(`tools/bench/chain_linux.sh`, not run by the AzOS gate). `ipc-chain-3` prints
+that the three-server chain has no number on AzOS (it needs two more server
+images); the chain is measured by the `ipc_chain_demonstrator` ktest and, as
+processes and pipes on both sides, by `pipe-chain-3` and Linux's `chain-late`.
+The `ipc-roundtrip-port` lane does not finish on this configuration with or
+without these changes; the descriptor-form lanes run before it.
+
 ## Deadline chains
 
 A call can carry an absolute deadline (`MsgDesc::deadline`, on `ClockId::MONO`).
@@ -231,6 +261,38 @@ A server that dies holding the warrant completes the call `-EPEERDIED` as
 before, and the ceiling dies with the call record; a thread the warrant is
 delegated to works under it from then on, and the thread that gave it away no
 longer does.
+
+**A deadline over a batch of entries.** An `OP_CALL` entry cannot carry a deadline
+of its own (the entry has no free 8 bytes), so the page does: `DEADLINE` is
+written before `sq_tail` and read once per pass, and every `OP_CALL` entry of the
+pass is held to it. An entry that starts at or after it completes `-EDEADLINE`
+with `CQE_F_REFUSED` before the interface runs, and its window carries the
+receipt instead of being left alone: word 0 the id of the `deadline-expired`
+record (`why` resolves it), word 1 the kind (0), word 2 the deadline
+(`CALL_REFUSED_WORDS`); an entry that runs carries the deadline in the
+descriptor its interface reads, so the effect it causes is held to what is left
+of it (below). This is O(1) per entry: nothing is summed over the batch, and the
+kernel keeps no batch state. How many of N entries fit is read off the
+completions in user space, "k of N": without `SQE_F_LINK` every entry is
+answered, so the client counts the refused ones; with it the chain stops at the
+first refusal and the rest complete `-ECANCELED`, all or nothing in order. For
+effects a client can ask before it submits: the dry run of the effect gate
+(`dry_drive` of the speculation interface, when the build has it) gives the
+gate's real answer for each of N effects with nothing changed, the client picks
+the k that fit, holds those and commits them in order, and admission decides
+again at each commit. The ring serves kernel-hosted endpoints only, as `OP_CALL`
+always did: a call to a task-served endpoint blocks and is not a ring entry.
+
+**The effect gate sees the chain's deadline.** A kernel-hosted op runs on its
+caller's stack. When the call carries a deadline, the one it was made with or
+the ceiling it inherits, the effect it causes is held to the sooner of the op's
+own `#[deadline_ns]` and what is left of the call's
+(`azos_abi::ipc_msg::effect_deadline_ns`; a call with nothing left is held to 1
+ns, never to "none"). The gate is unchanged: an effect whose placement and
+commit no longer fit is refused with `Rule::EffectDeadline` and the numbers
+`[effect, the deadline it was held to, needed]`, so the end-to-end contract
+reaches the wheel. A stop is never refused: a stop under an expired ceiling
+still lands.
 
 The ceiling and the warrant a task works under are kernel state in `.bss`
 (`crates/core/ipc/src/ep_queue.rs`), valid by the generation of the call
@@ -587,6 +649,8 @@ submission entries, advances `sq_tail`, and calls `SYS_RING_ENTER(a0 = handle)`
 | `DATA` 1552 | 2048 | shared data buffer (`DATA_SIZE`) |
 | `SQ_FLAGS` 3600 | 4 | `SQ_F_SQPOLL` (1): a poller runs the ring; `SQ_F_NEED_WAKEUP` (2): the poller parked, publish `sq_tail` then kick |
 | `VERSION` 3604 | 4 | `IO_RING_VERSION` (3), written at setup; `libsys::ring::setup` refuses a page that carries another (`RingError::Abi`) |
+| `VERSION` 3604 | 4 | `IO_RING_VERSION` (4), written at setup; `libsys::ioring::Ring::open` refuses a page that carries another |
+| `DEADLINE` 3608 | 8 | the absolute deadline (`ClockId::MONO` nanoseconds, 0 = none) the entries of a pass are held to; ring 3 writes it (`Ring::set_deadline`) before it publishes `sq_tail`, the kernel reads it once per pass |
 
 **Submission entry (32 bytes):** `opcode` u16 at 0, `flags` u16 at 2,
 `param0` u32 at 4, `param1` u32 at 8, `param2` u32 at 12, `addr` u16 at 16,
@@ -661,7 +725,7 @@ the owner's profile listing the interface, then the interface's own dispatch,
 which checks the op's class against the capability's rights. The reply is
 written over the window, status first, then the return value, zeros past it;
 the completion's `result` is the reply's status (`0` served, else the IDL error
-status). An answer of the interface, a `DENIED` or a halt rule's `REFUSED`
+status). A pass under a `DEADLINE` holds every `OP_CALL` entry to it; see [Deadline chains](#deadline-chains). An answer of the interface, a `DENIED` or a halt rule's `REFUSED`
 included, is a served reply (`flags` 0); `CQE_F_REFUSED` means the interface was
 never reached, and the window is left as ring 3 wrote it. A pass serves a
 device only when its backing driver declares that the op cannot sleep

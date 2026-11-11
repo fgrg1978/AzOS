@@ -1562,6 +1562,111 @@ fn pipe_chain_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
     report(abi, b"pipe-chain-3", t, N_PIPE_PP, floor_ns);
 }
 
+/// `chain-late` (Linux): the cascade the deadline chain is built for, as
+/// processes and pipes, with no deadline that travels. A loop under
+/// `SCHED_DEADLINE` (6 ms of budget in 20 ms) sends a request every period to a
+/// `filter`, which works 200 us and calls an `actuator` the same way, which works
+/// 100 us and answers; both are `SCHED_OTHER`, as is a flooder that writes
+/// requests to the filter as fast as it can and is never answered. A period is
+/// late when its answer takes more than 1.5 ms. The counterpart on AzOS is the
+/// `ipc_chain_demonstrator` ktest, where the loop's deadline reaches the
+/// actuator and no answer is late; this prints the number Linux's scheduler gets
+/// for the same shape (the lane has no `ns/op` and is not compared). A refused
+/// `SCHED_DEADLINE` prints its reason and no number.
+#[cfg(feature = "linux")]
+fn chain_late_lane(abi: &(impl Abi + Proc + Shell)) {
+    const PERIODS: u64 = 200;
+    const PERIOD_NS: u64 = 20_000_000;
+    const WINDOW_NS: u64 = 1_500_000;
+    const FLOOD: u64 = 1 << 63;
+    const WORK_NS: [u64; 2] = [200_000, 100_000];
+    let spin = |ns: u64| { let t0 = bench_core::rdtime(); while ticks_to_ns(bench_core::rdtime().wrapping_sub(t0)) < ns {} };
+    let Ok(rq) = abi.pipe_open() else { fail_line(abi, b"chain-late pipe", -1); return };
+    let Ok(rp) = abi.pipe_open() else { fail_line(abi, b"chain-late pipe", -1); return };
+    let Ok(aq) = abi.pipe_open() else { fail_line(abi, b"chain-late pipe", -1); return };
+    let Ok(ap) = abi.pipe_open() else { fail_line(abi, b"chain-late pipe", -1); return };
+    // The actuator, the filter and the flooder, in that order.
+    for role in 0..3u32 {
+        match abi.spawn_peer_raw() {
+            Some(true) => {
+                // Every stage keeps only the ends it uses, so that the end of
+                // the filter ends the others (a flooder's write finds no reader).
+                let all = [rq.0, rq.1, rp.0, rp.1, aq.0, aq.1, ap.0, ap.1];
+                let keep: [u64; 2] = match role { 0 => [aq.0, ap.1], 1 => [rq.0, rp.1], _ => [rq.1, rq.1] };
+                let also = if role == 1 { [aq.1, ap.0] } else { keep };
+                for fd in all {
+                    if !keep.contains(&fd) && !also.contains(&fd) { abi.fd_close(fd); }
+                }
+                let mut m = [0u8; 8];
+                loop {
+                    match role {
+                        // Actuator: work, answer the word it was given.
+                        0 => {
+                            if !read_full(abi, aq.0, &mut m) { break; }
+                            spin(WORK_NS[1]);
+                            if abi.fd_write(ap.1, &m) != 8 { break; }
+                        }
+                        // Filter: work, call the actuator, answer the loop (a flood request is not answered).
+                        1 => {
+                            if !read_full(abi, rq.0, &mut m) { break; }
+                            let v = u64::from_le_bytes(m);
+                            spin(WORK_NS[0]);
+                            if abi.fd_write(aq.1, &m) != 8 || !read_full(abi, ap.0, &mut m) { break; }
+                            if v & FLOOD == 0 && abi.fd_write(rp.1, &m) != 8 { break; }
+                            if v == IPC_SENTINEL { break; }
+                        }
+                        // Flooder: requests, as fast as the pipe takes them.
+                        _ => {
+                            if abi.fd_write(rq.1, &(FLOOD | 1).to_le_bytes()) != 8 { break; }
+                        }
+                    }
+                }
+                abi.exit_child()
+            }
+            Some(false) => {}
+            None => { fail_line(abi, b"chain-late fork", -1); return; }
+        }
+    }
+    // The parent keeps the loop's two ends only.
+    for fd in [rq.0, rp.1, aq.0, aq.1, ap.0, ap.1] { abi.fd_close(fd); }
+    if let Err(e) = abi_linux::set_deadline(6_000_000, PERIOD_NS, PERIOD_NS) {
+        abi.write(b"[VSBENCH] chain-late: could not set the scheduling policy rc=");
+        put_i(abi, e);
+        abi.write(b", no number\n");
+        return;
+    }
+    let (mut late, mut bad) = (0u64, 0u64);
+    let start = bench_core::rdtime();
+    for p in 0..PERIODS {
+        let release = ticks_to_ns(bench_core::rdtime().wrapping_sub(start));
+        let mut m = [0u8; 8];
+        if abi.fd_write(rq.1, &p.to_le_bytes()) != 8 || !read_full(abi, rp.0, &mut m) || u64::from_le_bytes(m) != p {
+            bad += 1;
+            continue;
+        }
+        let took = ticks_to_ns(bench_core::rdtime().wrapping_sub(start)) - release;
+        if took > WINDOW_NS { late += 1; }
+        while ticks_to_ns(bench_core::rdtime().wrapping_sub(start)) < (p + 1) * PERIOD_NS { abi.yield_now(); }
+    }
+    abi_linux::set_other();
+    // The sentinel ends the filter (and with it the actuator and the flooder).
+    let mut m = [0u8; 8];
+    if abi.fd_write(rq.1, &IPC_SENTINEL.to_le_bytes()) == 8 {
+        let _ = read_full(abi, rp.0, &mut m);
+    }
+    abi.fd_close(rq.1);
+    abi.fd_close(rp.0);
+    if bad != 0 {
+        fail_line(abi, b"chain-late wrong or missing answers", -(bad as i64));
+        return;
+    }
+    abi.write(b"[VSBENCH] linux chain-late = ");
+    put_u(abi, late);
+    abi.write(b" late of ");
+    put_u(abi, PERIODS);
+    abi.write(b" periods (answer > 1.5 ms)\n");
+}
+
 /// `cap-lookup`: resolve a handle this task holds, in its own
 /// table, [`N_VDSO`] times — AzOS `SYS_CAP_INFO` on the bench endpoint,
 /// Linux `fcntl(F_GETFD)` on a held descriptor (`bench_core::Handles`).
@@ -3473,9 +3578,9 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Threads + Uacc
         abi_linux::ring_lanes(abi, floor_ns);
         #[cfg(feature = "linux")]
         abi_linux::frame_lanes(abi, floor_ns);
-        port_roundtrip(abi, peer, floor_ns);
         #[cfg(feature = "azos")]
         v2_lanes(abi, peer, floor_ns);
+        port_roundtrip(abi, peer, floor_ns);
         // Linux: the pipe pair of the descriptor-form lanes, one without and
         // one with `SCHED_DEADLINE`.
         #[cfg(feature = "linux")]
@@ -3541,6 +3646,8 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Threads + Uacc
     //      calling one another over pipes, the pair of the task-served chain.
     //      Appended after the lanes above, so none of them moves.
     if lanes.on(b"chain") { pipe_chain_lane(abi, floor_ns); }
+    #[cfg(feature = "linux")]
+    if lanes.on(b"chain") { chain_late_lane(abi); }
 
     // 4f. RT7: periodic timer wake jitter, both sides. Appended
     //     before the closing floor, so no lane above moves.

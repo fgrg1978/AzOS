@@ -541,6 +541,12 @@ pub fn serve(key: u16, who: &Caller, req: &MsgDesc, rep: &mut MsgDesc) {
 /// io_ring's `OP_CALL`, which asks the ring OWNER's profile and refuses the
 /// entry rather than killing the task that runs the pass.
 pub fn serve_admitted(key: u16, who: &Caller, req: &MsgDesc, rep: &mut MsgDesc) {
+    // A call that carries a deadline: the effect it causes is held to what is
+    // left of it (`ipc_deadline::hosted_left`, read by `motor_host`).
+    let _scope = (req.deadline != 0)
+        .then(azos_sched::current_task_slot)
+        .flatten()
+        .map(|(slot, _)| crate::ipc_deadline::hosted_scope(slot, req.deadline));
     match row(key) {
         Some(h) => (h.dispatch)(who, req, rep),
         None => azos_idl::__private::error_reply(rep, IdlError::BadInterface),

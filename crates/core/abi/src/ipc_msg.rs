@@ -55,6 +55,23 @@ pub const MSG_BADGED: u32 = 1 << 31;
 /// Message flag (kernel-set on an accept): another call is queued for the
 /// accepting server, so its next poll accept finds one.
 pub const MSG_MORE: u32 = 1 << 30;
+/// The deadline an effect is held to when the call that causes it carries one:
+/// the op's own `#[deadline_ns]` (`op_deadline_ns`, 0 = none declared) or the
+/// time `left_ns` of the call's deadline (`None`: the call carries none),
+/// whichever is sooner. A call whose deadline has all but passed (`Some(0)`) is
+/// held to 1 ns, never to "none": the effect gate reads 0 as undeclared, and an
+/// effect that no longer fits must be refused, not issued unchecked.
+pub const fn effect_deadline_ns(op_deadline_ns: u64, left_ns: Option<u64>) -> u64 {
+    match left_ns {
+        None => op_deadline_ns,
+        Some(_) if cfg!(feature = "chain-deadline-canary") => op_deadline_ns,
+        Some(l) => {
+            let l = if l == 0 { 1 } else { l };
+            if op_deadline_ns == 0 || l < op_deadline_ns { l } else { op_deadline_ns }
+        }
+    }
+}
+
 /// Message flag (kernel-set on the answer of a call): the call carried a
 /// deadline, and the answer was given after the deadline the kernel held the
 /// call to (its ceiling, `azos_syscall::ipc_deadline`). The caller decides what

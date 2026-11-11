@@ -44,3 +44,6 @@ stop-a4-ignored-canary = []
 kind-reserved-bits-canary = []
 sockaddr-v4-tail-canary = []
 sockaddr-v4-scope-canary = []
+# Canary of `ipc_msg::effect_deadline_ns`, never in a build (host suite
+# `actuation-tests`): the call's deadline is ignored, the op's own is used.
+chain-deadline-canary = []

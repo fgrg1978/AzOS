@@ -28,10 +28,18 @@ pub const SQ_FLAGS: usize = 3600;
 /// `version`: `IO_RING_VERSION`, written by the kernel at ring setup, in
 /// the 4 bytes that were tail padding of the page.
 pub const VERSION: usize = 3604;
+/// `deadline`: the absolute deadline, nanoseconds on `ClockId::MONO`, that the
+/// entries of a pass are held to (0 = none). Ring 3 writes it before it
+/// publishes `sq_tail`; the kernel reads it once per pass. An `OP_CALL` entry
+/// whose pass starts at or after it completes `Deadline` with
+/// [`CQE_F_REFUSED`], the receipt in its window ([`CALL_REFUSED_WORDS`]), and
+/// the effect an `OP_CALL` causes is held to what is left of it. In the 8 bytes
+/// after `version` (offset 3608), which the data buffer did not use.
+pub const DEADLINE: usize = 3608;
 /// The layout word the kernel writes at setup. Bump it with any change to
 /// an offset, to the SQE/CQE layout or to what an opcode means. Ring 3
 /// refuses a page that carries another one (`libsys::ioring::Ring::open`).
-pub const IO_RING_VERSION: u32 = 4;
+pub const IO_RING_VERSION: u32 = 5;
 /// SQ entries.
 pub const SQ_SIZE: u32 = 32;
 /// CQ entries.
@@ -81,6 +89,12 @@ pub const OP_NOP: u16 = 0;
 /// (`azos_idl::STATUS_OK`, else the IDL error status); a refusal before the
 /// interface ran carries `CQE_F_REFUSED` and leaves the window as it was.
 pub const OP_CALL: u16 = 14;
+/// What an [`OP_CALL`] entry refused before its interface ran, for a reason a
+/// receipt can name, leaves in its message window: word 0 the id of the
+/// decision record (the receipt, `why` resolves it), word 1 the kind of what
+/// was refused (0 an expired deadline), word 2 its value (the deadline), the
+/// rest zeros. A refusal with no receipt leaves the window as ring 3 wrote it.
+pub const CALL_REFUSED_WORDS: usize = 3;
 /// Words of an [`OP_CALL`] message: the message descriptor's inline words.
 pub const CALL_WORDS: usize = crate::ipc_msg::MSG_WORDS_MAX;
 /// Bytes of an [`OP_CALL`] message window.

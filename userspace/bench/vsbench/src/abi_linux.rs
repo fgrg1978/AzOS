@@ -2284,7 +2284,7 @@ const SCHED_DEADLINE: u64 = 6;
 /// `sched_flags`, `sched_nice`, `sched_priority`, `sched_runtime`,
 /// `sched_deadline`, `sched_period`). `Err` carries the kernel's negative
 /// errno.
-fn set_deadline(runtime_ns: u64, deadline_ns: u64, period_ns: u64) -> Result<(), i64> {
+pub fn set_deadline(runtime_ns: u64, deadline_ns: u64, period_ns: u64) -> Result<(), i64> {
     let attr: [u64; 6] = [48 | SCHED_DEADLINE << 32, 0, 0, runtime_ns, deadline_ns, period_ns];
     // SAFETY: `attr` is the 48-byte `sched_attr` the call reads; pid 0 is the
     // caller, flags 0.
@@ -2306,7 +2306,11 @@ fn set_deadline(runtime_ns: u64, deadline_ns: u64, period_ns: u64) -> Result<(),
 pub fn dl_lanes(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
     super::pipe_pingpong_with(abi, floor_ns, b"ipc-call-v2", || Ok(()));
     super::pipe_pingpong_with(abi, floor_ns, b"ipc-call-v2-dl", || set_deadline(90_000_000, 100_000_000, 100_000_000));
-    // `sched_attr` with policy 0 (`SCHED_OTHER`), nice 0.
+    set_other();
+}
+
+/// Back to `SCHED_OTHER`, nice 0: `sched_attr` with policy 0.
+pub fn set_other() {
     let other: [u64; 6] = [48, 0, 0, 0, 0, 0];
     // SAFETY: `other` is the 48-byte `sched_attr` the call reads.
     let _ = unsafe { syscall3(SYS_SCHED_SETATTR, 0, other.as_ptr() as usize, 0) };

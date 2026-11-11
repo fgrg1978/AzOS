@@ -82,6 +82,18 @@ impl MotorTiming {
     /// A stop declares nothing: it is never refused or watched.
     pub const NONE: MotorTiming =
         MotorTiming { deadline_ns: 0, placement_ns: 0, commit_ns: 0, safe_op: 0, compensate_op: 0 };
+
+    /// This timing for an op caused by a call that carries a deadline with
+    /// `left_ns` left (`None`: none): the effect's deadline is the sooner of its
+    /// op's and the call's ([`azos_abi::ipc_msg::effect_deadline_ns`]), so the gate
+    /// refuses an effect that no longer fits what is left of the chain's deadline.
+    /// A stop ([`MotorTiming::NONE`]) is never held to one.
+    pub const fn under_chain(mut self, left_ns: Option<u64>) -> MotorTiming {
+        if self.safe_op != 0 || self.deadline_ns != 0 || self.placement_ns != 0 || self.commit_ns != 0 {
+            self.deadline_ns = azos_abi::ipc_msg::effect_deadline_ns(self.deadline_ns, left_ns);
+        }
+        self
+    }
 }
 
 /// A motor op as the effect gate sees it: which wheel, who asked, what was
@@ -367,6 +379,17 @@ fn timing_of(toward_safe: bool, wheel: u32, op: u16) -> MotorTiming {
     if toward_safe {
         return MotorTiming::NONE;
     }
+    // Under a call that carries a deadline (`khost::serve_admitted`): held to
+    // what is left of it.
+    let left = azos_sched::current_task_slot().and_then(|(slot, _)| {
+        let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
+        crate::ipc_deadline::hosted_left(slot, now)
+    });
+    timing_of_op(wheel, op).under_chain(left)
+}
+
+/// [`timing_of`] for an op that moves the wheel: the IDL's contract and the row.
+fn timing_of_op(wheel: u32, op: u16) -> MotorTiming {
     let info = &azos_devif::motor::MotorIdl::OPS[(op - 1) as usize];
     let mut t = MotorTiming {
         deadline_ns: info.deadline_ns,

@@ -24,8 +24,8 @@ use super::syscall1;
 // The page layout, opcodes and flags: one definition in `crates/core/abi`, which the
 // kernel's `IoRing` is asserted against at compile time.
 pub use azos_abi::io_ring::{
-    CALL_WINDOW, CALL_WORDS, CQ_ENTRIES, CQ_HEAD, CQ_SIZE, CQ_TAIL, CQE_F_DURABLE, CQE_F_HANDLE, CQE_F_QUEUED, CQE_F_REFUSED,
-    DATA, DATA_SIZE, IO_RING_VERSION, VERSION,
+    CALL_REFUSED_WORDS, CALL_WINDOW, CALL_WORDS, CQ_ENTRIES, CQ_HEAD, CQ_SIZE, CQ_TAIL, CQE_F_DURABLE, CQE_F_HANDLE,
+    CQE_F_QUEUED, CQE_F_REFUSED, DATA, DATA_SIZE, DEADLINE, IO_RING_VERSION, VERSION,
     OP_BLOCK_READ, OP_BLOCK_WRITE, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_CALL, OP_FILE_READ, OP_FILE_WRITE, OP_FSYNC,
     OP_NET_ACCEPT, OP_NET_CONNECT, OP_NET_RECV, OP_NET_SEND, OP_NOP, OP_NOTIFY_WAIT, OP_SQPOLL_START, OP_TIMER, SQ_ENTRIES, SQ_FLAGS,
     SQE_F_FIXED, SQE_F_LINK, SQ_F_NEED_WAKEUP, SQ_F_SQPOLL, SQ_HEAD, SQ_SIZE, SQ_TAIL,
@@ -214,6 +214,19 @@ impl Ring {
         // SAFETY: `va` is the ring page, mapped user RW while the handle
         // lives, and every offset used is a 4-aligned field of it.
         unsafe { &*((self.va + off) as *const AtomicU32) }
+    }
+
+    /// Hold the entries of the next pass to the absolute deadline `ns`
+    /// (nanoseconds on `ClockId::MONO`; 0 = none): the page's `DEADLINE` word,
+    /// which the kernel reads once per pass. Write it before the entries are
+    /// published. An `OP_CALL` entry that starts at or after it completes
+    /// `Deadline` with the receipt in its window, and the effect an entry
+    /// causes is held to what is left of it.
+    #[inline(always)]
+    pub fn set_deadline(&self, ns: u64) {
+        // SAFETY: `va` is the ring page, mapped user RW while the handle
+        // lives, and `DEADLINE` is the 8-aligned word after `VERSION`.
+        unsafe { &*((self.va + DEADLINE) as *const AtomicU64) }.store(ns, Ordering::Release);
     }
 
     /// Queue an entry that does nothing and completes 0. Every builder answers

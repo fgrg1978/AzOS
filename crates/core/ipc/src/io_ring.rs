@@ -23,7 +23,7 @@
 //!   Data buffer: large results (LiDAR scans, camera frames)
 
 use crate::cap::ty;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_sync::SpinLock;
 
 use crate::cap::objref;
@@ -273,9 +273,10 @@ const _: () = {
     assert!(core::mem::offset_of!(IoRing, data_buf) == azos_abi::io_ring::DATA);
     assert!(core::mem::offset_of!(IoRing, sq_flags) == azos_abi::io_ring::SQ_FLAGS);
     assert!(core::mem::offset_of!(IoRing, version) == azos_abi::io_ring::VERSION);
-    // The version word is the structure's last field and fills its tail: no
+    assert!(core::mem::offset_of!(IoRing, deadline) == azos_abi::io_ring::DEADLINE);
+    // The deadline word is the structure's last field and fills its tail: no
     // hidden padding after it.
-    assert!(core::mem::size_of::<IoRing>() == azos_abi::io_ring::VERSION + 4);
+    assert!(core::mem::size_of::<IoRing>() == azos_abi::io_ring::DEADLINE + 8);
     // Opcodes, flags and sizes ring 3 compiles against (`azos_abi::io_ring`).
     assert!(OP_NOP == azos_abi::io_ring::OP_NOP);
     assert!(OP_NET_SEND == azos_abi::io_ring::OP_NET_SEND);
@@ -333,6 +334,11 @@ pub struct IoRing {
     /// and never again. It occupies what was the page structure's tail
     /// padding, so the size is unchanged.
     pub version: AtomicU32,
+
+    /// `azos_abi::io_ring::DEADLINE`: the deadline the entries of a pass are
+    /// held to, absolute ns on `MONO`, 0 = none. Written by ring 3, read once
+    /// per pass.
+    pub deadline: AtomicU64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1747,8 +1753,10 @@ pub struct IoRingOps {
     /// mask, the owner's profile listing the interface, then the interface's
     /// own dispatch, which checks the op's class. `Ok` with the reply in `rep`
     /// (status first, zeros past it); `Err` with the negative errno of a
-    /// refusal made before the interface ran.
-    pub idl_call:      fn(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32>,
+    /// refusal made before the interface ran, and, when the refusal has a
+    /// receipt (an expired `deadline`: the pass's, 0 = none), `rep` holding the
+    /// words of [`azos_abi::io_ring::CALL_REFUSED_WORDS`] for the entry's window.
+    pub idl_call:      fn(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline: u64, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32>,
     /// `NODE_ACCEPT` below the trap: resolve the listener `cap` in `owner_tid`'s
     /// table (`READ`) and check its owner stamp as the typed call does, then
     /// take one waiting connection, stamp it the owner's and mint its
@@ -2042,6 +2050,9 @@ unsafe fn run_pass(
         // `phys` is PHYSICAL; the kernel writes the ring through its own
         // view of that page — identity on riscv64, upper half on aarch64.
         let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
+        // The deadline of the pass, read once: ring 3 rewriting it during the
+        // pass cannot change what the entries were checked against.
+        let pass_deadline = if cfg!(feature = "ring-deadline-canary") { 0 } else { (*ring).deadline.load(Ordering::Acquire) };
         if via_poller {
             // The poller is awake and polling: ring 3 need not wake it.
             (*ring).sq_flags.fetch_and(!SQ_F_NEED_WAKEUP, Ordering::SeqCst);
@@ -2142,7 +2153,7 @@ unsafe fn run_pass(
 
             let r_entry = match dispatch_entry(
                 &sqe, &mut (*ring).data_buf, bufs, ops, owner_tid, owner_privileged,
-                may_block, worker, parked.n < RING_MAX_PARKED as u32,
+                may_block, worker, parked.n < RING_MAX_PARKED as u32, pass_deadline,
             ) {
                 Step::Done(res) => res,
                 // A block entry the request layer could not take, from a pass
@@ -2476,6 +2487,7 @@ fn dispatch_entry(
     may_block: bool,
     worker: bool,
     parked_free: bool,
+    deadline: u64,
 ) -> Step {
     // A registered buffer is named only by the data-moving opcodes: on any other
     // `reg` means something else or nothing, and the entry is refused unread.
@@ -2485,7 +2497,7 @@ fn dispatch_entry(
     // Every opcode below `OP_TIMER` completes now: one compare, not a chain,
     // on the path every ring entry takes.
     if sqe.opcode < OP_TIMER {
-        return Step::Done(dispatch_sqe(sqe, data_buf, bufs, ops, owner_tid));
+        return Step::Done(dispatch_sqe(sqe, data_buf, bufs, ops, owner_tid, deadline));
     }
     match sqe.opcode {
         OP_TIMER => {
@@ -2544,7 +2556,7 @@ fn dispatch_entry(
                 None => Step::Park(ParkedOn::Flush(ticket)),
             }
         }
-        _ => Step::Done(dispatch_sqe(sqe, data_buf, bufs, ops, owner_tid)),
+        _ => Step::Done(dispatch_sqe(sqe, data_buf, bufs, ops, owner_tid, deadline)),
     }
 }
 
@@ -2831,6 +2843,7 @@ fn dispatch_sqe(
     bufs: &mut RegBufSet,
     ops: &IoRingOps,
     owner_tid: u32,
+    deadline: u64,
 ) -> OpResult {
     let p0 = sqe.param0;
     let p1 = sqe.param1;
@@ -2917,10 +2930,16 @@ fn dispatch_sqe(
                 *w = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
             }
             let mut rep = [0u64; CALL_WORDS];
-            (ops.idl_call)(owner_tid, p0, &req, n, &mut rep)?;
-            for (b, w) in win.chunks_exact_mut(8).zip(rep.iter()) {
-                b.copy_from_slice(&w.to_ne_bytes());
+            let answered = (ops.idl_call)(owner_tid, p0, &req, n, deadline, &mut rep);
+            // The reply goes back whole, zeros past its last word; a refusal
+            // that has a receipt leaves it in the window, the one that has none
+            // leaves the window as ring 3 wrote it.
+            if answered.is_ok() || rep[0] != 0 {
+                for (b, w) in win.chunks_exact_mut(8).zip(rep.iter()) {
+                    b.copy_from_slice(&w.to_ne_bytes());
+                }
             }
+            answered?;
             Ok(rep[0].min(i32::MAX as u64) as i32)
         }
 
@@ -3541,9 +3560,26 @@ mod tests {
     /// carries) and each request word past the header plus one; [`BAD_CAP`]
     /// is refused as a stale handle.
     static CALLS_SEEN: Mutex<Vec<(u32, u32, Vec<u64>)>> = Mutex::new(Vec::new());
-    fn hook_idl_call(owner: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
+    /// The pass deadline of every call that reached `idl_call`.
+    static DEADLINES_SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    /// The test clock: calls made with a deadline so far, and how many of them
+    /// find it still ahead.
+    static CLOCK: AtomicU32 = AtomicU32::new(0);
+    static CLOCK_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
+    /// The receipt the test endpoint hands back for an expired deadline, and the
+    /// errno it refuses with.
+    const RECEIPT: u64 = 0xEC1E_0001;
+    const E_EXPIRED: i32 = -216;
+    fn hook_idl_call(owner: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline: u64, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
         if ep == BAD_CAP {
             return Err(E_STALE);
+        }
+        DEADLINES_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(deadline);
+        // The test's clock: a call at or past `CLOCK_LIMIT` finds the deadline
+        // expired, and its refusal carries a receipt.
+        if deadline != 0 && CLOCK.fetch_add(1, AOrd::SeqCst) >= CLOCK_LIMIT.load(AOrd::SeqCst) {
+            rep[..3].copy_from_slice(&[RECEIPT, 0, deadline]);
+            return Err(E_EXPIRED);
         }
         CALLS.fetch_add(1, AOrd::SeqCst);
         CALLS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((owner, ep, req[..n].to_vec()));
@@ -3816,6 +3852,9 @@ mod tests {
         CONTAINED.store(false, AOrd::SeqCst);
         DENIALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         CALLS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        DEADLINES_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        CLOCK.store(0, AOrd::SeqCst);
+        CLOCK_LIMIT.store(u32::MAX, AOrd::SeqCst);
         IO_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         NOW_NS.store(0, AOrd::SeqCst);
         WORD.store(0, AOrd::SeqCst);
@@ -3868,14 +3907,14 @@ mod tests {
         };
         for op in [1u16, 2, 3, 4, 5, 6, 7, 15, 22, 23] {
             assert_eq!(
-                dispatch_sqe(&sqe_for(op), &mut buf, &mut bufs, &TEST_OPS, 1),
+                dispatch_sqe(&sqe_for(op), &mut buf, &mut bufs, &TEST_OPS, 1, 0),
                 Err(IO_ERR_INVALID_OP),
                 "opcode {op} is not implemented and must not answer IO_OK"
             );
         }
         // Positive control: the dispatch still works.
         assert_eq!(
-            dispatch_sqe(&sqe_for(OP_NOP), &mut buf, &mut bufs, &TEST_OPS, 1),
+            dispatch_sqe(&sqe_for(OP_NOP), &mut buf, &mut bufs, &TEST_OPS, 1, 0),
             Ok(IO_OK),
             "OP_NOP must still succeed — otherwise this test passes against a \
              dispatch that refuses everything"
@@ -6511,6 +6550,115 @@ mod tests {
         assert!(calls_seen().is_empty());
         let c = unsafe { submit_one_cqe(id, phys, sqe(OP_CALL, 9, last, CALL_WORDS as u32, 0, 0)) };
         assert_eq!(done(c), (7, 0), "the last window of the buffer is a window");
+    }
+
+    /// Queue `n` `OP_CALL` entries (each its own window, one request word), the
+    /// first `linked` of them chained by `SQE_F_LINK` to the next, each tagged
+    /// with its index in `user_data`.
+    unsafe fn queue_calls_at(phys: usize, n: usize, linked: bool) {
+        for k in 0..n {
+            put_window(phys, k * CALL_WINDOW, &[0xAB00_0000 + k as u64]);
+            let mut e = sqe(OP_CALL, 9, (k * CALL_WINDOW) as u32, 1, 0, 0);
+            e.user_data = k as u64;
+            if linked {
+                e.flags |= SQE_F_LINK;
+            }
+            queue(phys, e);
+        }
+    }
+
+    /// The pass's completions, oldest first, as `(user_data, result, flags)`.
+    unsafe fn completions(phys: usize, from: u32) -> Vec<(u64, i32, u32)> {
+        let ring = phys as *const IoRing;
+        let tail = (*ring).cq_tail.load(Ordering::Acquire);
+        (from..tail).map(|i| {
+            let c = (*ring).cq_entries[(i as usize) % RING_CQ_SIZE];
+            (c.user_data, c.result, c.flags)
+        }).collect()
+    }
+
+    /// **The header deadline reaches every `OP_CALL` entry of the pass, once
+    /// read, and the entries that find it expired are refused one by one with a
+    /// receipt in their window**: 8 entries under one deadline, the test clock
+    /// lets 5 start in time, so 3 complete `-EDEADLINE` with `CQE_F_REFUSED`, the
+    /// receipt, kind 0 and the deadline in their windows (the replies of the
+    /// other 5 are in theirs). Each entry is one compare of the pass's word; the
+    /// kernel keeps no batch state, so how many fit is the client's to read off
+    /// the completions ("k of N"). A pass with no deadline word asks none.
+    ///
+    /// **Canary** `ring-deadline-canary`: the pass reads no deadline (it is 0 for
+    /// every entry), so none is refused and the count of refusals reads 0.
+    #[test]
+    fn a_header_deadline_refuses_the_entries_that_find_it_expired_with_a_receipt() {
+        let _g = setup();
+        io_ring_register_ops(&TEST_OPS);
+        let (id, phys) = io_ring_create(OWNER as usize).unwrap();
+        let ring = phys as *mut IoRing;
+        const D: u64 = 5_000_000;
+        CLOCK_LIMIT.store(5, AOrd::SeqCst);
+        unsafe {
+            (*ring).deadline.store(D, Ordering::Release);
+            queue_calls_at(phys, 8, false);
+        }
+        assert_eq!(io_ring_submit(id), 8);
+        let c = unsafe { completions(phys, 0) };
+        assert_eq!(c.len(), 8);
+        for (k, (ud, res, fl)) in c.iter().enumerate() {
+            assert_eq!(*ud, k as u64);
+            if k < 5 {
+                assert_eq!((*res, *fl), (7, 0), "entry {k} started in time");
+            } else {
+                assert_eq!((*res, *fl), (-216, CQE_F_REFUSED), "entry {k} found the deadline expired");
+                assert_eq!(unsafe { window(phys, k * CALL_WINDOW) }[..4], [RECEIPT, 0, D, 0], "the receipt in the window of entry {k}");
+            }
+        }
+        assert_eq!(DEADLINES_SEEN.lock().unwrap().len(), 8, "every entry was handed the pass's deadline");
+        assert!(DEADLINES_SEEN.lock().unwrap().iter().all(|d| *d == D));
+        // The reply of an entry that ran replaced its whole window.
+        assert_eq!(unsafe { window(phys, 0) }[..2], [7, 0]);
+    }
+
+    /// **`SQE_F_LINK` stops the chain at the first refusal**: the entries after
+    /// it complete `-ECANCELED` and never reach the endpoint, so a linked batch
+    /// is "all or nothing, in order" while an unlinked one is "as many as fit".
+    ///
+    /// **Canary** `ring-deadline-canary`: no entry is refused, so the chain runs
+    /// to its end and the cancelled entries read as served.
+    #[test]
+    fn a_linked_batch_stops_at_the_first_entry_that_finds_the_deadline_expired() {
+        let _g = setup();
+        io_ring_register_ops(&TEST_OPS);
+        let (id, phys) = io_ring_create(OWNER as usize).unwrap();
+        let ring = phys as *mut IoRing;
+        CLOCK_LIMIT.store(2, AOrd::SeqCst);
+        unsafe {
+            (*ring).deadline.store(7_000_000, Ordering::Release);
+            queue_calls_at(phys, 5, true);
+        }
+        assert_eq!(io_ring_submit(id), 5);
+        let c = unsafe { completions(phys, 0) };
+        assert_eq!(c.iter().map(|x| x.1).collect::<Vec<_>>(), vec![7, 7, -216, IO_ERR_CANCELED, IO_ERR_CANCELED]);
+        assert_eq!(c[2].2, CQE_F_REFUSED);
+        assert_eq!(CALLS.load(AOrd::SeqCst), 2, "the refused and the cancelled entries never reached the endpoint");
+    }
+
+    /// **A pass with no deadline word asks nothing, and a refusal without a
+    /// receipt leaves the window as ring 3 wrote it**: the endpoint is handed 0,
+    /// every entry runs, and a stale handle still leaves its window alone.
+    #[test]
+    fn no_header_deadline_means_none_and_a_refusal_with_no_receipt_leaves_the_window() {
+        let _g = setup();
+        io_ring_register_ops(&TEST_OPS);
+        let (id, phys) = io_ring_create(OWNER as usize).unwrap();
+        unsafe { queue_calls_at(phys, 3, false) };
+        assert_eq!(io_ring_submit(id), 3);
+        assert!(DEADLINES_SEEN.lock().unwrap().iter().all(|d| *d == 0), "nothing was held to a deadline");
+        let c = unsafe { completions(phys, 0) };
+        assert!(c.iter().all(|x| (x.1, x.2) == (7, 0)));
+        unsafe { put_window(phys, 0, &[7, 8]) };
+        let c = unsafe { submit_one_cqe(id, phys, sqe(OP_CALL, BAD_CAP, 0, 2, 0, 0)) };
+        assert_eq!(done(c), (E_STALE, CQE_F_REFUSED));
+        assert_eq!(unsafe { window(phys, 0) }[..2], [7, 8], "no receipt: the window is untouched");
     }
 
     /// **A refused call leaves its window as ring 3 wrote it, and the profile

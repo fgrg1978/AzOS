@@ -274,7 +274,7 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     // An interface the kernel hosts is served here, on the caller's own
     // stack: no queue, no task switch.
     if let Some(key) = azos_ipc::endpoint::host_key(dest.owner) {
-        return call_kernel_hosted(key, caller_tid, ep_raw, d, label, nx, out);
+        return call_kernel_hosted(key, caller_tid, ep_raw, d, eff, label, nx, out);
     }
     call_task_served(caller_idx, caller_tid, dest, &xs[..nx], badge, label, d, eff, out)
 }
@@ -539,10 +539,19 @@ fn admit_call(now: u64, deadline: u64, caller_idx: usize, caller_tid: u32, serve
 /// request that carries capabilities is refused (`Invalid`) unless the interface
 /// takes queues or memory (`khost::takes_caps`: `Uart`, `Adc`, `Vm`), whose server resolves the
 /// entries in the caller's table and moves none; nothing moved before this point.
-fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, label: u32, n_caps: usize, out: &mut MsgDesc) -> i64 {
+fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, eff: u64, label: u32, n_caps: usize, out: &mut MsgDesc) -> i64 {
     if n_caps != 0 && !crate::khost::takes_caps(key) {
         return einval();
     }
+    // The interface reads the deadline the call is held to: its own, or the
+    // ceiling it inherits (`chain_deadline`).
+    let held;
+    let d = if eff != d.deadline {
+        held = MsgDesc { deadline: eff, ..*d };
+        &held
+    } else {
+        d
+    };
     let header = if d.n_words > 0 { d.words[0] } else { 0 };
     let who = match u32::try_from(ep_raw).map_err(|_| azos_ipc::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, header)) {
         Ok(who) => who,

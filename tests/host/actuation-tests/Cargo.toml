@@ -159,8 +159,11 @@ spec-commit-drops-late-canary = []
 estop-latch-store-canary = []
 # estop.rs: a release warrant does not bind the arming; it releases whichever is current.
 estop-warrant-arming-canary = []
+# Canary of `azos_abi::ipc_msg::effect_deadline_ns` (`chain_deadline.rs`).
+chain-deadline-canary = ["azos_abi/chain-deadline-canary"]
 
 [dependencies]
+azos_abi = { path = "../../../crates/core/abi" }
 azos_common = { path = "../../../crates/core/common" }
 azos_ext_api = { path = "../../../crates/core/ext-api" }
 # The device-store barrier `effect_gate::issue` calls.

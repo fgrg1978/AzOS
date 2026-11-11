@@ -14305,6 +14305,17 @@ host_job host_canary_row "ipc: answer flag canary" ipc-fast-tests ipc-flag-drop-
 # is in the `ktest ipc canary` rows below.
 host_job host_canary_row "sched-rt: call budget canary" sched-policy-tests ipc-budget-canary \
     a_proxys_runs_add_up_to_its_calls_budget_and_a_new_call_starts_over
+# The ring's deadline word and the gate's view of the chain's deadline
+# (crates/core/ipc/src/io_ring.rs `IoRing::deadline`, `azos_abi::ipc_msg::
+# effect_deadline_ns`): `ring-deadline-canary` makes the pass read no deadline, so
+# no entry is refused and the linked chain runs to its end; `chain-deadline-canary`
+# makes an effect ignore the call's deadline, so the gate does not refuse it.
+host_job host_canary_row "ring: batch deadline canary" ipc-tests ring-deadline-canary \
+    a_header_deadline_refuses_the_entries_that_find_it_expired_with_a_receipt
+host_job host_canary_row "ring: batch link canary" ipc-tests ring-deadline-canary \
+    a_linked_batch_stops_at_the_first_entry_that_finds_the_deadline_expired
+host_job host_canary_row "effect: chain deadline canary" actuation-tests chain-deadline-canary \
+    an_effect_that_no_longer_fits_the_chains_deadline_is_refused_with_a_receipt
 # The partition-scoped `block` endpoint (`block_host::scope`): the partition's
 # start is added and its end is not checked, so a ring-3 holder reaches every
 # sector past its partition, by the synchronous entry and by the queued one.
@@ -20185,11 +20196,14 @@ CPU 5 lacks hwcap bits"
     # The deadline chain (kernel/src/smokes/ipc_chain.rs): `canary=ipc-chain-canary`
     # (a nested call is not held to the ceiling of the call its server works on:
     # ipc_chain_holds_a_nested_call_to_the_ceiling).
+    # The demonstrator (`ipc_chain_demonstrator`: loop -> filter -> actuator with a
+    # flood) is red under `canary=ipc-chain-canary` too: the actuator reads no
+    # deadline.
     # `canary=ipc-late-canary` (no answer is late: ipc_late_answer_says_so).
     # `canary=ipc-budget-canary` (a server's budget per call is not enforced:
     # ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget).
     KTEST_IPC_CANARIES="canary=ipc-no-peer-died,ipc-no-senders-wipe,port-no-vanish,ipc-reply-twice,ipc-desc-as-regs,ipc-v1-takes-v2,ipc-force-slow,port-calls-none,ipc-chain-canary,ipc-late-canary,ipc-budget-canary"
-    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server ipc_late_answer_says_so ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget"
+    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server ipc_late_answer_says_so ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget ipc_chain_demonstrator"
     KTEST_IPC_RESUME_CANARIES="canary=ipc-resume-off,ipc-resume-stale"
     KTEST_IPC_RESUME_CANARIED="ipc_fastpath_resumes_at_the_point ipc_fastpath_resume_point_kill ipc_fastpath_resume_point_drain ipc_fastpath_resume_point_ordinary_call"
     par "ktest ipc canary (rv)" ktest_row "ktest ipc canary (rv)" rv "" "$KTEST_IPC_CANARIED" "$KTEST_IPC_CANARIES"

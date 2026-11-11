@@ -3,7 +3,7 @@
 Changes to the ABI crate (`crates/core/abi`), in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged
 releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 6 and
-`IO_RING_VERSION` (`crates/core/abi/src/io_ring.rs`) is 4. The tree-wide
+`IO_RING_VERSION` (`crates/core/abi/src/io_ring.rs`) is 5. The tree-wide
 changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
@@ -24,6 +24,11 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   `CQE_F_HANDLE`: the completion's word is the handle the entry minted.
   `IO_RING_VERSION` is 4.
 - `syscall_nr::PORT_SRC_STOP` (10), reserved for the stop notice.
+- `io_ring`: the layout is version 5 (`IO_RING_VERSION`): `DEADLINE` (3608),
+  an 8-byte word after `VERSION`, holds the absolute deadline (`MONO` ns, 0 =
+  none) the entries of a pass are held to. An `OP_CALL` entry that finds it
+  expired completes `Deadline` with `CQE_F_REFUSED` and a receipt in its window
+  (`CALL_REFUSED_WORDS`); the data buffer is unchanged.
 
 - `cap::CapRef::from_raw` and `from_raw_unchecked`: a view of a handle word
   that no `Cap` holds, checked against `T`'s type tag (or not, for a word
@@ -58,6 +63,14 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   Decision rule `speculative` (98). No syscall number or capability kind is added.
 - Decision rule `estop-ingress` (100): the e-stop ingress's refused frames and releases.
   No syscall number or capability kind is added.
+
+- `MSG_LATE` (bit 29 of `MsgDesc::flags`, kernel-set on the answer of a call): the
+  call carried a deadline and was answered after the deadline the kernel held it
+  to. `ALT_CEILING` and `ALT_LATE` (kernel-side kind words of the
+  `call-admission` record and of the `Admission` counter-offer),
+  `CALL_NOTICE_BUDGET` (the code of a call notice for a call that used up its
+  server's budget per call), `ipc_msg::effect_deadline_ns`.
+
 - `CAP_INFO_ENDPOINT` (3), a `SYS_CAP_INFO` query: the caller's handle on the
   endpoint named `endpoint.<name>` (`a0` the name, `a2` its length, `a3` the
   rights needed and refused), told apart by the endpoint and not by its rights

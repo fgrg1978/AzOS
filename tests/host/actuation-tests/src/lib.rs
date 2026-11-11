@@ -76,6 +76,9 @@ mod freshness_tests;
 
 #[cfg(test)]
 mod deadline;
+// An effect under the deadline of the call that causes it.
+#[cfg(test)]
+mod chain_deadline;
 #[cfg(test)]
 mod decision_sink;
 #[cfg(test)]
