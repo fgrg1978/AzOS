@@ -70,7 +70,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import azos_tools  # noqa: E402
 
 ROOT = azos_tools.ROOT
-GATE = os.path.join(ROOT, "tools/gate/ci_check.sh")
 MANIFEST = os.path.join(ROOT, "tools/gate/gate_rows.tsv")
 NEEDS = os.path.join(ROOT, "tools/gate/gate_needs.tsv")
 
@@ -239,7 +238,7 @@ def rows(text=None):
     variable (or a name derived from one) is expanded once per iteration, so
     the manifest names every label the gate prints; a key with any other
     shell variable is left out, as it cannot be known statically."""
-    text = text if text is not None else open(GATE).read()
+    text = text if text is not None else azos_tools.gate_text()
     fns = functions(text)
     current = {"rv": "qemu", "arm": "qemu"}  # the kernel a top-level row boots
     in_fn = set()
@@ -460,7 +459,7 @@ def write_manifest():
 
 
 def check_manifest():
-    text = open(GATE).read()
+    text = azos_tools.gate_text()
     keys = {r["key"] for r in rows()}
     bad_label = 0
     for r in rows():
@@ -565,7 +564,7 @@ _GATE_TEXT = None
 def _gate_text():
     global _GATE_TEXT
     if _GATE_TEXT is None:
-        _GATE_TEXT = open(GATE).read()
+        _GATE_TEXT = azos_tools.gate_text()
     return _GATE_TEXT
 
 
@@ -1224,7 +1223,7 @@ def needs_closure(keys):
 
 def check_needs(text=None):
     """Every key gate_needs.tsv names is a label the gate prints or keys."""
-    text = text if text is not None else open(GATE).read()
+    text = text if text is not None else azos_tools.gate_text()
     bad = 0
     known = {r["key"] for r in rows(text)}
     for key, deps in read_needs().items():

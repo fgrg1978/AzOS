@@ -30,6 +30,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
+
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 HELPER = "tools/gate/qemu_a64.py"
 NAMES_QEMU = {HELPER, "tools/gate/qemu_tap.py", "tools/lint/qemu_accel_lint.py"}
@@ -112,16 +115,17 @@ def table_errors(accel_hvf="1"):
 
 
 def load():
-    files = []
+    paths = []
     for pat in ("tools/gate/*.sh", "tools/gate/*.py"):
-        for path in sorted(glob.glob(os.path.join(ROOT, pat))):
-            files.append((os.path.relpath(path, ROOT), list(code_lines(path))))
-    return files
+        paths += [os.path.relpath(p, ROOT) for p in sorted(glob.glob(os.path.join(ROOT, pat)))]
+    paths += [p for p in azos_tools.gate_sources() if p not in paths]
+    return [(rel, list(code_lines(os.path.join(ROOT, rel)))) for rel in paths]
 
 
 def check():
     files = load()
-    text = dict(files)["tools/gate/ci_check.sh"]
+    by_path = dict(files)
+    text = [l for rel in azos_tools.gate_sources() for l in by_path[rel]]
     out = bare_names(files) + untagged(text) + table_errors()
     if "$QEMU_A64" not in " ".join(l for _, l in text):
         out.append("ci_check.sh never names $QEMU_A64")

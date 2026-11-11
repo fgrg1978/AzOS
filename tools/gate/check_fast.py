@@ -44,7 +44,6 @@ import azos_tools  # noqa: E402,F401
 import ktest_registry  # noqa: E402
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
-GATE = os.path.join(ROOT, "tools/gate/ci_check.sh")
 KCONFIG_LIMITS = os.path.join(ROOT, "config", "limits", "Kconfig.limits")
 # Bytes of the kernel's command-line buffer (Kconfig KERNEL_CMDLINE_MAX) the
 # canary list must leave free for other boot arguments. The kernel cuts a
@@ -98,7 +97,7 @@ def registered(isa):
 
 def gate_vars():
     out = {}
-    for line in open(GATE, encoding="utf-8", errors="replace"):
+    for line in azos_tools.gate_text().splitlines():
         m = re.match(r'\s*(KTEST_[A-Z0-9_]+)="?([^"#]*)"?\s*$', line)
         if m:
             out.setdefault(m.group(1), m.group(2).strip())

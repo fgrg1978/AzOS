@@ -29,7 +29,6 @@ import azos_tools  # noqa: E402
 import kconfig_to_cargo as k2c  # noqa: E402
 
 ROOT = azos_tools.ROOT
-GATE = os.path.join(ROOT, "tools/gate/ci_check.sh")
 # The other gate scripts whose builds name a selection.
 OTHERS = [os.path.join(ROOT, f) for f in ("tools/gate/gate_tier.sh", "tools/gate/check_fast.sh")]
 ARCHES = ("riscv64", "aarch64", "x86_64")
@@ -138,8 +137,7 @@ def self_test(work, extra, feats):
 
 def main(argv):
     feats = k2c.cargo_features(k2c.KERNEL_CARGO_TOML)
-    with open(GATE, encoding="utf-8") as fh:
-        text = fh.read()
+    text = azos_tools.gate_text()
     extra = gate_extra(text)
     out_root = os.environ.get("AZOS_OUT") or tempfile.gettempdir()
     os.makedirs(out_root, exist_ok=True)

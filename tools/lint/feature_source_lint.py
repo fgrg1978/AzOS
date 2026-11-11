@@ -34,6 +34,9 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "../.."))
 
@@ -51,8 +54,7 @@ def scanned(root=ROOT):
     return [f for f in out if f != me]
 
 
-# The one file `--fix` rewrites: the gate, whose `$CARGO` is tools/gate/ci_cargo.py.
-FIX_FILE = "tools/gate/ci_check.sh"
+# The files `--fix` rewrites: the gate's sources, whose `$CARGO` is tools/gate/ci_cargo.py.
 
 CARGO_RE = re.compile(r'(?:\bcargo|\$\(CARGO\)|"?\$\{?(?:CARGO|cargo)\}?"?)'
                       r'(?:\s+\+\S+)?\s+(build|check|rustc)\b')
@@ -217,13 +219,14 @@ def main(argv):
     if "--self-test" in argv:
         return self_test()
     if "--fix" in argv:
-        p = os.path.join(ROOT, FIX_FILE)
-        text = open(p, encoding="utf-8").read()
-        new = fix_text(text)
-        if new != text:
-            open(p, "w", encoding="utf-8").write(new)
-        n = sum(1 for a, b in zip(text.split("\n"), new.split("\n")) if a != b)
-        print(f"feature_source_lint --fix: {n} lines of {FIX_FILE} rewritten")
+        for rel in azos_tools.gate_sources():
+            p = os.path.join(ROOT, rel)
+            text = open(p, encoding="utf-8").read()
+            new = fix_text(text)
+            if new != text:
+                open(p, "w", encoding="utf-8").write(new)
+            n = sum(1 for a, b in zip(text.split("\n"), new.split("\n")) if a != b)
+            print(f"feature_source_lint --fix: {n} lines of {rel} rewritten")
     bad = check()
     for rel, no, l in bad:
         print(f"{rel}:{no}: a kernel build names --features by hand (Kconfig is the only "

@@ -33,7 +33,7 @@ EXT = (".sh", ".py", ".mk", ".toml", ".rs", ".tsv")
 ALLOWED = {"tools/lib/azos_tools.py", "tools/lint/companion_dep_lint.py"}
 PATH_RE = re.compile(r"\.\./+AzOSRobotBrain|\"AzOSRobotBrain\"|'AzOSRobotBrain'")
 COMMENT_RE = re.compile(r"^\s*(#|//)")
-GATE = "tools/gate/ci_check.sh"
+GATE = azos_tools.GATE_MAIN
 FUNC_RE = re.compile(r"^(\s+)([a-z_0-9]+)\(\) \{")
 PEER_RE = re.compile(r"run_companion_peer_boot \"|tools/gate/link_peer\.py --port")
 GUARD = "companion_peer_required || return 0"
@@ -68,9 +68,15 @@ def path_findings(root):
 
 
 def guard_findings(root):
+    out = []
+    for rel in azos_tools.gate_sources(root):
+        if os.path.isfile(os.path.join(root, rel)):
+            out += _guard_findings_in(root, rel)
+    return out
+
+
+def _guard_findings_in(root, GATE):
     p = os.path.join(root, GATE)
-    if not os.path.isfile(p):
-        return []
     lines = open(p, encoding="utf-8").read().splitlines()
     out = []
     i = 0

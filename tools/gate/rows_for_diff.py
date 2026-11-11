@@ -11,7 +11,7 @@
 The diff is the working tree (tracked changes and untracked files) against
 REV (default HEAD), or the paths given with --files. A row is picked when:
   * a changed path matches one of its deps globs in tools/gate/gate_rows.tsv;
-  * the change is to tools/gate/ci_check.sh and a changed line is in the row's call
+  * the change is to a gate source (azos_tools.gate_sources()) and a changed line is in the row's call
     or in the body of the function it runs;
   * a changed path is CORE (build graph, config, boot, trap, the gate's own
     helpers): then the representative rows of CI_TIER=fast (FAST_ROWS).
@@ -69,12 +69,13 @@ def changed(base):
 
 
 def gate_lines(base):
-    """New-side line numbers changed in tools/gate/ci_check.sh."""
+    """New-side line numbers changed in the gate's sources, as lines of azos_tools.gate_text()."""
     out = set()
-    for m in re.finditer(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", git(
-            "diff", "-U0", base, "--", "tools/gate/ci_check.sh"), re.M):
-        start, n = int(m.group(1)), int(m.group(2) or "1")
-        out.update(range(start, start + max(n, 1)))
+    for rel, first, _last in azos_tools.gate_line_map():
+        for m in re.finditer(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", git(
+                "diff", "-U0", base, "--", rel), re.M):
+            start, n = int(m.group(1)), int(m.group(2) or "1")
+            out.update(range(first - 1 + start, first - 1 + start + max(n, 1)))
     return out
 
 
@@ -95,7 +96,7 @@ def match(path, globs):
 
 
 def fast_rows():
-    text = open(gate_rows.GATE).read()
+    text = azos_tools.gate_text()
     m = re.search(r"^FAST_ROWS='\n(.*?)^'", text, re.S | re.M)
     return [l for l in (m.group(1).splitlines() if m else []) if l.strip()]
 
@@ -150,7 +151,7 @@ def rank_rows(paths, lines, man, rs, fns, fast):
 
 def pick_rows(paths, lines, explain):
     man = gate_rows.read_manifest()
-    fns = gate_rows.functions(open(gate_rows.GATE).read())
+    fns = gate_rows.functions(azos_tools.gate_text())
     n1, n2, why = rank_rows(paths, lines, man, gate_rows.rows(), fns, fast_rows())
     cap = int(os.environ.get("GATE_N1_MAX_ROWS", "16"))
     kept, dropped = n1[:cap], n1[cap:]
@@ -225,7 +226,7 @@ def self_test():
     # cap when there is room for it.
     gman = gate_rows.read_manifest()
     grs = gate_rows.rows()
-    fns = gate_rows.functions(open(gate_rows.GATE).read())
+    fns = gate_rows.functions(azos_tools.gate_text())
     f = "kernel/src/smokes/drivers.rs"
     n1, _, _ = rank_rows([f], set(), gman, grs, fns, fast_rows())
     want = [r["key"] for r in grs if gman.get(r["key"], ("n2",))[0] == "n1"
@@ -275,7 +276,7 @@ def main(argv):
             i += 1
     paths = files if files is not None else changed(base)
     lines = set() if files is not None else gate_lines(base)
-    if files is not None and "tools/gate/ci_check.sh" in files:
+    if files is not None and any(azos_tools.is_gate_source(f) for f in files):
         lines = set(range(1, 10 ** 6))  # a named gate file: every row is edited
     if "--host" in argv:
         for s in host_suites(paths):
