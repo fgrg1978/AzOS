@@ -64,33 +64,33 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 873. Domains: 11.
+Options and choices: 875. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 869 | 239 | 4 | 0 |
-| robot | 869 | 257 | 4 | 0 |
-| industrial | 869 | 250 | 4 | 0 |
-| automotive | 869 | 254 | 4 | 0 |
-| firmware | 842 | 192 | 31 | 0 |
-| iot-hmi | 869 | 261 | 4 | 0 |
-| wearable | 842 | 207 | 31 | 0 |
-| gateway | 869 | 250 | 4 | 0 |
-| desktop | 869 | 261 | 4 | 0 |
-| server | 869 | 258 | 4 | 0 |
-| microvm | 869 | 222 | 4 | 0 |
+| generic | 842 | 234 | 33 | 0 |
+| robot | 871 | 258 | 4 | 28 |
+| industrial | 843 | 245 | 32 | 0 |
+| automotive | 842 | 249 | 33 | 0 |
+| firmware | 820 | 190 | 55 | 0 |
+| iot-hmi | 842 | 256 | 33 | 0 |
+| wearable | 820 | 205 | 55 | 0 |
+| gateway | 842 | 245 | 33 | 0 |
+| desktop | 842 | 257 | 33 | 0 |
+| server | 842 | 253 | 33 | 0 |
+| microvm | 842 | 217 | 33 | 0 |
 
 ### Domain-specific features
 
 Available in exactly one domain:
 
-- none
+- robot (28): `EFFECT_SPECULATION`, `EFFECT_WRITE_AHEAD`, `EXT_ROBOT`, `FLIGHT_TOOL_DRIVETRAIN`, `FRAME_POOL_BACKPRESSURE`, `FRAME_POOL_OVERWRITE_OLDEST`, `GEOFENCE`, `LINK_PROVISIONING_ENFORCED`, `MOTOR_COMMANDER_EXIT_STOP`, `PCI_SOC_HOST`, `RC_FAILSAFE_ESTOP`, `RC_INPUT`, `ROBOT_ACKERMANN`, `ROBOT_DRONE`, `ROBOT_HUMANOID`, `ROBOT_NONE`, `ROBOT_WHEELED`, `SOC_FRAMEWORKS`, `SOC_JH7110`, `SOC_K1`, `TOPOLOGY_DRIVETRAIN`, `USB_UVC`, `USERSPACE_BEHAVIOR`, `USERSPACE_COMPCLI`, `USERSPACE_FLIGHT`, `USERSPACE_REFLEX`, choice FRAME_POOL_POLICY, choice Robot type
 
 On by default in exactly one domain, available in others:
 
-- robot (12): `EFFECT_WRITE_AHEAD`, `EXT_ROBOT`, `FRAME_POOL_OVERWRITE_OLDEST`, `GEOFENCE`, `LINK_PROVISIONING_ENFORCED`, `MOTOR_COMMANDER_EXIT_STOP`, `RC_INPUT`, `ROBOT_NONE`, `USB_UVC`, `USERSPACE_COMPCLI`, choice FRAME_POOL_POLICY, choice Robot type
+- robot (1): `KILL_SWITCH`
 - iot-hmi (2): `DRV_DISPLAY_RAMFB`, `FB_GENERIC`
 - wearable (1): `USERSPACE_MEMPRESS`
 - gateway (3): `FIREWALL_INBOUND_DROP`, `NET_IP_FORWARD`, `NET_NAT`
@@ -130,15 +130,15 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `USERSPACE_AUDIOD` | AUDIOD.ELF (userspace/services/audiod) | ● | ○ | ○ | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `USERSPACE_BEHAVIOR` | BEHAVIOR.ELF (userspace/services/famtools) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_COMPCLI` | COMPCLI.ELF (userspace/services/companion_client) | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_BEHAVIOR` | BEHAVIOR.ELF (userspace/services/famtools) | — | ● | — | — | — | — | — | — | — | — | — |
+| `USERSPACE_COMPCLI` | COMPCLI.ELF (userspace/services/companion_client) | — | ● | — | — | — | — | — | — | — | — | — |
 | `USERSPACE_COMPMGR` | COMPMGR.ELF (userspace/services/compmgr) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `USERSPACE_COMPSRV` | COMPSRV.ELF (userspace/services/compositor) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_CONFIG` | CONFIG.ELF (userspace/services/famtools) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_COREUTIL` | COREUTIL.ELF (userspace/services/coreutil) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_DECISD` | DECISD.ELF (userspace/services/decisd) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `USERSPACE_EXT4D` | EXT4D.ELF (userspace/services/ext4d) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `USERSPACE_FLIGHT` | FLIGHT.ELF (userspace/services/famtools) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `USERSPACE_FLIGHT` | FLIGHT.ELF (userspace/services/famtools) | — | ● | — | — | — | — | — | — | — | — | — |
 | `USERSPACE_INPUTD` | INPUTD.ELF (userspace/services/inputd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_LOGD` | LOGD.ELF (userspace/services/logd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_LOGIND` | LOGIND.ELF (userspace/services/logind) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -151,7 +151,7 @@ On by default in exactly one domain, available in others:
 | `USERSPACE_PKGD` | PKGD.ELF (userspace/services/pkgd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
 | `USERSPACE_POWER` | POWER.ELF (userspace/services/power) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_PTPD` | PTPD.ELF (userspace/services/ptpd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_REFLEX` | REFLEX.ELF (userspace/services/reflex) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `USERSPACE_REFLEX` | REFLEX.ELF (userspace/services/reflex) | — | ● | — | — | — | — | — | — | — | — | — |
 | `USERSPACE_RPCQUIC` | RPCQUIC.ELF (userspace/services/rpcquic) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_RPCSRV` | RPCSRV.ELF (userspace/services/rpcsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_SH` | SH.ELF (userspace/services/sh) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
@@ -600,9 +600,9 @@ On by default in exactly one domain, available in others:
 | `BOARD_VF2` | StarFive VisionFive 2 (JH7110, RISC-V) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `CPU_HOTPLUG` | CPU hotplug: take a CPU offline and bring it back at run time | ● | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ● | ○ |
 | `CPU_IDLE_POWERDOWN` | Non-retentive CPU idle states (power-down) with a resume entry | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ● | ○ |
-| `SOC_FRAMEWORKS` | SoC resource frameworks: clocks, resets, regulators, power domains from the device tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SOC_JH7110` | StarFive JH7110 providers: clock and reset controllers, power management unit, pad controllers | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `SOC_FRAMEWORKS` | SoC resource frameworks: clocks, resets, regulators, power domains from the device tree | — | ○ | — | — | — | — | — | — | — | — | — |
+| `SOC_JH7110` | StarFive JH7110 providers: clock and reset controllers, power management unit, pad controllers | — | ○ | — | — | — | — | — | — | — | — | — |
+| `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | — | ○ | — | — | — | — | — | — | — | — | — |
 | `SYSTEM_SUSPEND` | System suspend to RAM | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
 | choice | Target board | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU |
 
@@ -635,7 +635,7 @@ On by default in exactly one domain, available in others:
 | `CANARY_RUNTIME` | Runtime gate canaries: canary=&lt;name&gt;\[,&lt;name&gt;\] on the kernel command line | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `CAP_REVOKE_CHAIN_CANARY` | Canary: skip the revoked-ancestor check on a capability's use | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `CHAOS` | Fault injection (chaos=&lt;point&gt;:&lt;rate&gt; on the kernel command line) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `FLIGHT_TOOL_DRIVETRAIN` | Gate kernel: the drivetrain belongs to FLIGHT.ELF | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FLIGHT_TOOL_DRIVETRAIN` | Gate kernel: the drivetrain belongs to FLIGHT.ELF | — | ○ | — | — | — | — | — | — | — | — | — |
 | `KTEST` | In-kernel tests (ktest): run every registered test at boot, then power off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KTEST_SEMIHOSTING_EXIT` | ktest runner leaves QEMU through semihosting SYS_EXIT (aarch64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `LAT_FAT_SMOKE` | Gate kernel: the latency smoke with its disk load through FAT32 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -797,7 +797,7 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `EXT_ROBOT` | Robot: motors, sensors, safety envelope and enforcer | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EXT_ROBOT` | Robot: motors, sensors, safety envelope and enforcer | — | ● | — | — | — | — | — | — | — | — | — |
 
 ## config/kernel/Kconfig.decisions
 
@@ -989,6 +989,7 @@ On by default in exactly one domain, available in others:
 | `HUNG_ACTION_RESTART` | Restart the server (stop the task a hung caller waits on) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ |
 | `HUNG_ACTION_SAFE_STOP` | Safe stop (latch the e-stop: actuators to their safe state) | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `HUNG_DETECT` | Hung task and stuck CPU detector (a step of the sys-wdt pass) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `KILL_SWITCH` | Physical kill switch: a GPIO line whose press latches the e-stop | — | ● | ○ | — | — | — | — | — | — | — | — |
 | choice | Hung task / stuck CPU: action after the report | ● NONE | ● SAFE_STOP | ● SAFE_STOP | ● NONE | ● NONE | ● NONE | ● NONE | ● RESTART | ● NONE | ● RESTART | ● NONE |
 
 ## config/kernel/Kconfig.trace
@@ -1080,7 +1081,7 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `ADS1115_PIPELINE` | ADS1115 ADC: pipelined battery reading (no conversion polling) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `BOARD_IO` | Board I/O: sensors, PWM, motor PID loop, buzzer, kill switch | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
+| `BOARD_IO` | Board I/O: sensors, PWM, motor PID loop, buzzer | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
 | `DRV_AHCI` | SATA disk over PCIe (native AHCI 1.3 host) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DRV_BUZZER_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DRV_BUZZER_PLACEMENT_RING3` | ring3 | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
@@ -1100,7 +1101,7 @@ On by default in exactly one domain, available in others:
 | `GPIO_SOFT_EXPANDER` | GPIO: a soft 16-line expander as a second controller (test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `HWBUS_AUTOBIND_AUTO` | Auto: bind every device a driver table matches | ● | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
 | `HWBUS_AUTOBIND_TOPOLOGY` | Topology only: bind what the signed topology admits | ○ | ● | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ |
-| `PCI_SOC_HOST` | SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `PCI_SOC_HOST` | SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb) | — | ○ | — | — | — | — | — | — | — | — | — |
 | `RPI_FIRMWARE` | Raspberry Pi VideoCore firmware mailbox (power domains, and thermal) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `WDT_BCM2835_PM` | Raspberry Pi PM block: hardware watchdog, reboot and power-off (BCM2835/6/7) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `WDT_BCM2835_PM_ARM` | Raspberry Pi PM block: arm it as the hardware watchdog | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1129,9 +1130,9 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FRAME_POOL_BACKPRESSURE` | Back-pressure (capture waits for the in-order reader) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `FRAME_POOL_OVERWRITE_OLDEST` | Overwrite the oldest frame (the latest frame wins) | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice `FRAME_POOL_POLICY` | Frame class: when the in-order reader lags | ○ | ● OVERWRITE_OLDEST | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FRAME_POOL_BACKPRESSURE` | Back-pressure (capture waits for the in-order reader) | — | ○ | — | — | — | — | — | — | — | — | — |
+| `FRAME_POOL_OVERWRITE_OLDEST` | Overwrite the oldest frame (the latest frame wins) | — | ● | — | — | — | — | — | — | — | — | — |
+| choice `FRAME_POOL_POLICY` | Frame class: when the in-order reader lags | — | ● OVERWRITE_OLDEST | — | — | — | — | — | — | — | — | — |
 
 ### Drivers / I2C bus transactions
 
@@ -1254,27 +1255,28 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ROBOT_ACKERMANN` | Ackermann (car-like, 2-channel: throttle + steering) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ROBOT_DRONE` | Drone (4-channel quadrotor PWM) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ROBOT_HUMANOID` | Humanoid (N-channel joint angles) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ROBOT_NONE` | None (no platform chosen at build time) | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ROBOT_WHEELED` | Wheeled (2-channel differential drive) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Robot type | ○ | ● NONE | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ROBOT_ACKERMANN` | Ackermann (car-like, 2-channel: throttle + steering) | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ROBOT_DRONE` | Drone (4-channel quadrotor PWM) | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ROBOT_HUMANOID` | Humanoid (N-channel joint angles) | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ROBOT_NONE` | None (no platform chosen at build time) | — | ● | — | — | — | — | — | — | — | — | — |
+| `ROBOT_WHEELED` | Wheeled (2-channel differential drive) | — | ○ | — | — | — | — | — | — | — | — | — |
+| choice | Robot type | — | ● NONE | — | — | — | — | — | — | — | — | — |
 
 ### Robot / RC input and geofence
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `GEOFENCE` | On-board geofence armed at the home fix | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RC_FAILSAFE_ESTOP` | RC link loss latches the e-stop | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RC_INPUT` | RC receiver feeds the safety path | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `GEOFENCE` | On-board geofence armed at the home fix | — | ● | — | — | — | — | — | — | — | — | — |
+| `RC_FAILSAFE_ESTOP` | RC link loss latches the e-stop | — | ● | — | — | — | — | — | — | — | — | — |
+| `RC_INPUT` | RC receiver feeds the safety path | — | ● | — | — | — | — | — | — | — | — | — |
 
 ### Robot / Safety layer and motor control
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `MOTOR_COMMANDER_EXIT_STOP` | A dead motor commander's wheels go to a safe stop | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | — | ○ | — | — | — | — | — | — | — | — | — |
+| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | — | ● | — | — | — | — | — | — | — | — | — |
+| `MOTOR_COMMANDER_EXIT_STOP` | A dead motor commander's wheels go to a safe stop | — | ● | — | — | — | — | — | — | — | — | — |
 
 ## config/subsys/Kconfig.rpc
 
@@ -1290,7 +1292,7 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `LINK_PROVISIONING_ENFORCED` | Companion link provisioning: no boot without a link key | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LINK_PROVISIONING_ENFORCED` | Companion link provisioning: no boot without a link key | — | ● | — | — | — | — | — | — | — | — | — |
 | `SECURE_BOOT_ENFORCED` | Enforce Ed25519 signature verification at boot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
 
 ## config/subsys/Kconfig.storage
@@ -1322,7 +1324,7 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `TOPOLOGY_BIND_DEVICE` | The signed topology must name this device | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `TOPOLOGY_COUNTER_FLOOR` | Refuse a signed topology older than the last one accepted | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TOPOLOGY_DRIVETRAIN` | The built-in topology may declare the drivetrain | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ● | ● |
+| `TOPOLOGY_DRIVETRAIN` | The built-in topology may declare the drivetrain | — | ● | — | — | — | — | — | — | — | — | — |
 | `TOPOLOGY_INVALID_FALLBACK` | Fall back to the built-in topology | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `TOPOLOGY_INVALID_HALT` | Halt | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `TOPOLOGY_NEVERALLOW` | Refuse a topology that breaks a neverallow rule | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -1349,5 +1351,5 @@ On by default in exactly one domain, available in others:
 | `USB_SMSC95XX` | USB Ethernet: SMSC LAN95xx (the Raspberry Pi 3 B's on-board Ethernet) as a NIC | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_STORAGE` | USB mass storage (bulk-only sticks and disks) as a block device | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
 | `USB_STORAGE_VOLUME` | Mount the FAT32 volume of a USB stick beside /fat | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
-| `USB_UVC` | USB video class (UVC webcams) as the perception camera | ○ | ● | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `USB_UVC` | USB video class (UVC webcams) as the perception camera | — | ● | — | — | — | — | — | — | — | — | — |
 | `USB_XHCI` | xHCI host controller (USB 3.x/2.0/1.1, PCI class 0C0330 and device tree) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |

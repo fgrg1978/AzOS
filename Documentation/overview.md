@@ -34,7 +34,8 @@ x86_64). A driver written once can be hosted in either place (see
 AzOS is a general-purpose kernel with application domains on top. The `robot`
 domain (`crates/domains/robot/`) is linked only when the image selects it
 (`USE_ROBOT` in `config/axes/Kconfig.use`, kernel feature `use-robot`); the shared
-actuation authority (`crates/core/actuation`) is linked by every domain.
+effect authority (`crates/core/actuation`: the effect gate, the receipts, the flight recorder and the
+system watchdog) is linked by every domain. The e-stop latch, the kill switch, the motors and flight are the robot domain's.
 
 Source: `kernel/src/main.rs`, `kernel/Cargo.toml`, `config/axes/Kconfig.use`,
 `micro/src/lib.rs`, `sdk/README.md`.
@@ -137,7 +138,7 @@ installing a package) passes through code in the kernel that checks the
 capability, applies a limit and writes a record.
 
 - **Authority.** `crates/core/actuation` is the authority over irreversible
-  effects that every domain with an actuator shares: the emergency-stop latch
+  effects that every domain shares: the emergency-stop latch
   with its signed release (`estop`), the one latch-and-stop sequence
   (`gate`), the flight recorder (`logger`), the boot-time latch replay, the GPIO
   kill switch and the system watchdog.

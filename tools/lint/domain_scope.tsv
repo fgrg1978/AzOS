@@ -1,27 +1,34 @@
-# Domain-restricted option families, read by tools/lint/domain_scope_lint.py.
-# family<TAB>symbol glob<TAB>domains the family may exist in<TAB>why
-# A glob is matched against the whole symbol name (fnmatch). A family may list
-# a glob that matches nothing yet: the lint prints it as a note, not a failure.
-# Domains are the names of Documentation/domain-matrix.md.
-estop	ESTOP*	robot	the e-stop latch and its ingress belong to the robot domain
-estop	*_ESTOP	robot	the e-stop latch and its ingress belong to the robot domain
-estop	*_ESTOP_*	robot	the e-stop latch and its ingress belong to the robot domain
-estop	AZES*	robot	the AZES e-stop frames
-estop	*UART_BRIDGE*	robot	the UART bridge of the e-stop
-estop	*DEADMAN*	robot	the dead-man
-estop	*DEAD_MAN*	robot	the dead-man
-estop	KILL_SWITCH_*	robot	the physical kill switch latches the e-stop
-actuation	EXT_ROBOT	robot	the robot extension links the actuation and motor crates
-actuation	USE_ROBOT	robot	USE_ROBOT follows EXT_ROBOT
-actuation	ROBOT_*	robot	the robot type and its envelope
-actuation	SAFETY_*	robot	the robot safety-layer timers
-actuation	MOTOR_*	robot	the motor control loop
-actuation	EFFECT_*	robot	the write-ahead receipts for motor effects
-actuation	RC_*	robot	the RC receiver feeds the safety path
-actuation	GEOFENCE*	robot	the geofence stops the actuators
-actuation	TOPOLOGY_DRIVETRAIN	robot	the topology grants the drivetrain motors
-actuation	FLIGHT_TOOL_DRIVETRAIN	robot	the drivetrain moves to FLIGHT.ELF
-flight	USERSPACE_FLIGHT	robot	FLIGHT.ELF arms the motors; flight is the robot/drone path
-flight	FLIGHT_*	robot	flight is the robot/drone path
-flight	ROBOT_DRONE	robot	the drone robot type
-flight	SAFETY_DRONE_*	robot	the drone safety timers
+# Domain families, read by tools/lint/domain_scope_lint.py.
+# family<TAB>mode<TAB>symbol glob<TAB>domains<TAB>why
+# mode only:    the symbol is available only in the listed domains
+# mode default: available everywhere, on by default only in the listed domains
+# mode common:  available in every domain (the listed domains are the ones that use it)
+# A glob is matched against the whole symbol name (fnmatch). A glob that matches
+# nothing yet is a note, not a failure. Domains are the names of Documentation/domain-matrix.md.
+robot-only	only	EXT_ROBOT	robot	the robot extension
+robot-only	only	USE_ROBOT	robot	USE_ROBOT follows EXT_ROBOT
+robot-only	only	ROBOT_*	robot	the robot type and its envelope
+robot-only	only	SAFETY_*	robot	the robot safety-layer timers
+robot-only	only	MOTOR_*	robot	the motor commander and control loop
+robot-only	only	RC_*	robot	the RC receiver feeds the safety path; its failsafe latches the e-stop
+robot-only	only	GEOFENCE*	robot	the geofence acts on motion
+robot-only	only	TOPOLOGY_DRIVETRAIN	robot	the topology grants the drivetrain motors
+robot-only	only	FLIGHT_TOOL_DRIVETRAIN	robot	the drivetrain moves to FLIGHT.ELF
+robot-only	only	USERSPACE_FLIGHT	robot	FLIGHT.ELF arms the motors
+robot-only	only	FLIGHT_*	robot	flight control
+robot-only	only	USERSPACE_BEHAVIOR	robot	BEHAVIOR.ELF drives the robot behaviour loop
+robot-only	only	USERSPACE_REFLEX	robot	REFLEX.ELF overrides the motor commands
+robot-only	only	USERSPACE_COMPCLI	robot	the robot extension's companion client
+robot-only	only	ESTOP_ACTION_*	robot	the robot's e-stop action codes
+robot-only	only	AZES*	robot	the AZES e-stop frames
+robot-only	only	*UART_BRIDGE*	robot	the UART bridge of the e-stop
+robot-only	only	*DEADMAN*	robot	the dead-man
+robot-only	only	*DEAD_MAN*	robot	the dead-man
+physical-estop	only	KILL_SWITCH*	robot,industrial	the physical e-stop (ISO 13850, IEC 60204-1): on by default in robot
+physical-estop	only	ESTOP_INGRESS*	robot,industrial	the TCP-independent e-stop ingress
+# robot-default rows wait for the dual-use driver split: USB_UVC and FRAME_POOL_* are unavailable outside the robot
+# domain today (their kernel features close over use-robot); the IMU, barometer, GPS and camera drivers get
+# their own symbols there, then rows here: `robot-default<TAB>default<TAB>DRV_GPS<TAB>robot<TAB>why`.
+common	common	TASK_SYS_WDT_PLACE	robot	the system watchdog is in every domain
+common	common	DECISION_REFUSALS_DURABLE	robot	the durable refusal receipt is in every domain
+common	common	HUNG_DETECT	robot	the hung-task detector is in every domain
