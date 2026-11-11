@@ -33,6 +33,10 @@ fn gate(owner: u32, class: DestClass, dest: u32, port: u16) -> bool {
     class.permitted(*LEVEL.lock().unwrap())
 }
 
+fn level_probe(_owner: u32) -> u8 {
+    *LEVEL.lock().unwrap()
+}
+
 struct Session {
     _g: std::sync::MutexGuard<'static, ()>,
 }
@@ -40,6 +44,7 @@ struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         socket::clear_egress_gate_for_test();
+        socket::clear_egress_level_probe_for_test();
     }
 }
 
@@ -64,6 +69,7 @@ fn begin(level: u8) -> Session {
     ASKED.lock().unwrap().clear();
     *LEVEL.lock().unwrap() = level;
     socket::set_egress_gate(gate);
+    socket::set_egress_level_probe(level_probe);
     Session { _g: g }
 }
 
@@ -234,3 +240,58 @@ fn loopback_the_kernels_own_sockets_and_a_missing_gate_are_not_held() {
     assert_eq!(socket::socket_sendto(o, b"x", &to(PUBLIC, 123)), 1, "no gate, today's behaviour");
 }
 
+
+/// A destination cleared at one envelope level is asked about again once the
+/// level is tighter; a looser one asks nothing new. A connected UDP socket
+/// and a stream follow the same rule at their sends.
+/// **Canary.** `egress-level-cache-canary`: the cleared destination stays
+/// cleared for the socket's life, red.
+#[test]
+fn a_tighter_envelope_level_asks_the_gate_again() {
+    let _s = begin(0);
+    let fd = udp_sock(TASK);
+    assert_ne!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert_ne!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert_eq!(asked(), 1, "the cleared destination is not asked again at the same level");
+    *LEVEL.lock().unwrap() = 2;
+    assert_eq!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 80)), EGRESS_REFUSED, "level_tightened");
+    assert_eq!(asked(), 2);
+    let sent_so_far = datagrams_to(PRIVATE);
+    assert_eq!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 80)), EGRESS_REFUSED);
+    assert_eq!(datagrams_to(PRIVATE), sent_so_far, "a refused datagram reached the wire");
+
+    *LEVEL.lock().unwrap() = 0;
+    let c = udp_sock(TASK);
+    assert_eq!(socket::socket_connect(c, &to(PRIVATE, 9), 0), 0);
+    assert_ne!(socket::socket_send(c, b"x"), EGRESS_REFUSED);
+    *LEVEL.lock().unwrap() = 2;
+    assert_eq!(socket::socket_send(c, b"x"), EGRESS_REFUSED, "a connected socket's send is held to the new level");
+    *LEVEL.lock().unwrap() = 0;
+    assert_ne!(socket::socket_send(c, b"x"), EGRESS_REFUSED, "and a looser one lets it through again");
+}
+
+/// A connection a peer opens is held to the owner's envelope at `accept`, by
+/// the peer's class: refused, it is closed and `accept` answers `-EACCES`.
+/// **Canary.** `accept-ungated-canary`: the connection is handed over, red.
+#[test]
+fn an_accepted_connection_is_held_to_the_owners_envelope() {
+    use super::tcp_options::{handshake, mss};
+    let _s = begin(0);
+    tcp::init([0x02, 0, 0, 0, 0, 0x02], [10, 0, 0, 2]);
+    let lfd = socket::socket_create_owned(AF_INET, SOCK_STREAM, 0, TASK);
+    assert!(lfd >= 0);
+    assert_eq!(socket::socket_bind(lfd, &SockAddr { family: AF_INET as u16, port: 7740, addr: [0; 4] }), 0);
+    assert_eq!(socket::socket_listen_bound(lfd), 0);
+    handshake(7740, 41740, 0x4000_0000, &mss(1460), 4096);
+    let fd = socket::socket_accept_owned(lfd, TASK);
+    assert!(fd >= 0, "a level that reaches the peer accepts it");
+    let asked_then = asked();
+    assert_eq!(asked_then, 1, "the peer's class is asked once");
+    assert_eq!(ASKED.lock().unwrap()[0].1, DestClass::Private as u8);
+    socket::socket_close(fd);
+
+    *LEVEL.lock().unwrap() = 2; // the local link only
+    handshake(7740, 41741, 0x4000_1000, &mss(1460), 4096);
+    assert_eq!(socket::socket_accept_owned(lfd, TASK), EGRESS_REFUSED, "accept_is_refused");
+    assert!(tcp::TcpHandle::accept(7740).is_none(), "the refused connection is not left to be accepted");
+}

@@ -501,6 +501,15 @@ fn device_order() {
 #[cfg(not(target_os = "none"))]
 pub static WMB_CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// The envelope level that holds task `tid`'s next effect of `kind`: the
+/// data's meet or the Domain's row, the tighter. What [`issue`] compares
+/// against the effect's reach; a cached admission is good only while this
+/// does not rise.
+pub fn level_of(tid: u32, kind: u8) -> u8 {
+    let e = Effect { kind, class: Class::Reversible, subject: 0, tid, a0: 0, a1: 0 };
+    provenance(tid).1.max(row_level(&e))
+}
+
 /// Commit `e`'s record, or refuse it, for a device write the CALLER runs next:
 /// [`issue`] with an op that does nothing. A framework manager that owns its
 /// register write (`azos_soc`) cannot hand it over as a closure across its

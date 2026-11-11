@@ -219,6 +219,27 @@ fn the_provenance_meet_holds_a_delete_too_and_a_tie_is_the_datas() {
     assert_eq!(ran.load(Ordering::SeqCst), 0);
 }
 
+/// The level a cached admission is compared against is the tighter of the
+/// Domain's row and the data's meet.
+#[test]
+fn the_level_of_a_task_is_the_tighter_of_its_row_and_the_meet() {
+    let _g = fresh();
+    effect_gate::set_envelope_probe(probe);
+    fn meet_of(tid: u32) -> (u32, u8) {
+        match tid {
+            DEV => (1 << 3, 2),
+            CAUTIOUS => (1 << 3, 0),
+            _ => (0, 0),
+        }
+    }
+    effect_gate::set_provenance_probe(meet_of);
+    assert_eq!(effect_gate::level_of(DEV, KIND_NET_EGRESS), 2, "the meet, over a full row");
+    assert_eq!(effect_gate::level_of(CAUTIOUS, KIND_NET_EGRESS), 1, "the row, over a full meet");
+    assert_eq!(effect_gate::level_of(SANDBOX, KIND_NET_EGRESS), 3);
+    assert_eq!(effect_gate::level_of(KERNEL, KIND_NET_EGRESS), 0);
+    effect_gate::set_provenance_probe(|_| (0, 0));
+}
+
 /// A stop is a different class and never reaches these rows; and a kind the
 /// rows do not name is not asked about at all.
 #[test]

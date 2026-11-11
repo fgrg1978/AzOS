@@ -5733,6 +5733,14 @@ pub(crate) fn conn_remote_mss(r: impl Into<Ref>) -> u16 {
     t.conns[r.idx].remote_mss
 }
 
+/// The remote address and port of a live connection.
+pub(crate) fn conn_peer(r: impl Into<Ref>) -> Option<(IpAddr, u16)> {
+    let r = r.into();
+    let t = TCP.lock();
+    if !t.live(r) { return None; }
+    Some((t.conns[r.idx].remote_ip, t.conns[r.idx].remote_port))
+}
+
 /// What a connection's handshake negotiated.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Negotiated {
@@ -5890,6 +5898,9 @@ impl TcpHandle {
     pub fn abort(self) { abort(self) }
     /// See `conn_remote_mss`; 0 when the handle is stale.
     pub fn remote_mss(self) -> u16 { conn_remote_mss(self) }
+
+    /// The peer's address and port.
+    pub fn peer(self) -> Option<(IpAddr, u16)> { conn_peer(self) }
     /// See `conn_negotiated`; `(None, false)` when the handle is stale.
     pub fn negotiated(self) -> Negotiated { conn_negotiated(self) }
     /// See `conn_rtt`; `None` when the handle is stale.

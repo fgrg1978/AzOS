@@ -167,6 +167,9 @@ struct Socket {
     /// for each change of destination, so the gate is asked at the first
     /// packet to a destination and never on the ones after it.
     egress_to: [u8; 4],
+    /// The envelope level of the owner when the gate cleared `egress_to`: a
+    /// tighter level asks again.
+    egress_level: u8,
 }
 
 impl Socket {
@@ -181,6 +184,7 @@ impl Socket {
             owner:  SOCK_OWNER_NONE,
             mcast:  [NO_GROUP; MAX_MCAST_PER_SOCKET],
             egress_to: [0; 4],
+            egress_level: 0,
         }
     }
 }
@@ -278,6 +282,31 @@ pub fn set_egress_gate(f: EgressGate) {
     EGRESS_GATE.set(f);
 }
 
+/// The envelope level the gate holds task `owner`'s next packet to: `Full`
+/// (0) to `Contained`, a higher level reaching fewer destination classes. A
+/// socket remembers the level its destination was cleared at and asks the gate
+/// again once the level is tighter.
+pub type EgressLevel = fn(owner: u32) -> u8;
+
+azos_common::ro_hook! {
+    static EGRESS_LEVEL: EgressLevel;
+}
+
+/// Install the level probe (boot, once). Unset, the level is always `Full`.
+pub fn set_egress_level_probe(f: EgressLevel) {
+    EGRESS_LEVEL.set(f);
+}
+
+/// Host tests: forget the installed level probe.
+#[cfg(not(target_os = "none"))]
+pub fn clear_egress_level_probe_for_test() {
+    EGRESS_LEVEL.clear_for_tests();
+}
+
+fn egress_level_of(owner: u32) -> u8 {
+    EGRESS_LEVEL.get().map_or(0, |f| f(owner))
+}
+
 /// Host tests: forget the installed egress gate (hooks are process-wide there).
 #[cfg(not(target_os = "none"))]
 pub fn clear_egress_gate_for_test() {
@@ -299,19 +328,29 @@ fn egress_owner(fd: usize, cache: Option<[u8; 4]>) -> Option<u32> {
     if cfg!(feature = "envelope-egress-canary") || !EGRESS_GATE.is_set() {
         return None;
     }
-    let t = SOCKS.lock();
-    let s = &t.sockets[fd];
-    if cache.is_some_and(|a| a == s.egress_to) || s.owner == SOCK_OWNER_KERNEL || s.owner == SOCK_OWNER_NONE {
+    let (owner, cleared_to, cleared_at) = {
+        let t = SOCKS.lock();
+        let s = &t.sockets[fd];
+        (s.owner, s.egress_to, s.egress_level)
+    };
+    if owner == SOCK_OWNER_KERNEL || owner == SOCK_OWNER_NONE {
         return None;
     }
-    Some(s.owner)
+    if cache.is_some_and(|a| a == cleared_to)
+        && (cfg!(feature = "egress-level-cache-canary") || egress_level_of(owner) <= cleared_at)
+    {
+        return None;
+    }
+    Some(owner)
 }
 
 /// May socket `fd` start talking to the destination of class `class`
 /// (`word`: the address as the gate records it; `port`)? The hook runs with no
-/// lock held: it writes a decision record. On admission `cache` is remembered.
+/// lock held: it writes a decision record. On admission `cache` is remembered
+/// with the level the owner was at when asked.
 fn egress_ask(fd: usize, owner: u32, class: DestClass, word: u32, port: u16, cache: Option<[u8; 4]>) -> bool {
     let Some(gate) = EGRESS_GATE.get() else { return true };
+    let level = egress_level_of(owner);
     if !gate(owner, class, word, port) {
         return false;
     }
@@ -319,9 +358,24 @@ fn egress_ask(fd: usize, owner: u32, class: DestClass, word: u32, port: u16, cac
         let mut t = SOCKS.lock();
         if t.sockets[fd].owner == owner {
             t.sockets[fd].egress_to = a;
+            t.sockets[fd].egress_level = level;
         }
     }
     true
+}
+
+/// The peer of a connected socket is still within what its owner's envelope
+/// reaches: the gate is asked again when the level is tighter than when the
+/// peer was cleared. A stream over IPv6 is asked at its connect only.
+fn egress_still_admitted(fd: usize) -> bool {
+    if !EGRESS_GATE.is_set() {
+        return true;
+    }
+    let (peer, v6) = {
+        let t = SOCKS.lock();
+        (t.sockets[fd].remote, t.sockets[fd].v6)
+    };
+    v6 || peer.port == 0 || egress_admitted_v4(fd, &peer)
 }
 
 /// May socket `fd` start talking to the IPv4 destination `dst`? Loopback and
@@ -409,6 +463,7 @@ pub fn socket_create_owned(domain: u32, sock_type: u32, proto: u32, owner: u32) 
     t.sockets[idx].owner  = owner;
     t.sockets[idx].mcast  = [NO_GROUP; MAX_MCAST_PER_SOCKET];
     t.sockets[idx].egress_to = [0; 4];
+    t.sockets[idx].egress_level = 0;
     idx as i32
 }
 
@@ -565,6 +620,23 @@ pub fn socket_accept_owned(fd: i32, owner: u32) -> i32 {
             t.sockets[i].owner      = owner;
             t.sockets[i].mcast      = [NO_GROUP; MAX_MCAST_PER_SOCKET];
             t.sockets[i].egress_to  = [0; 4];
+            t.sockets[i].egress_level = 0;
+            let peer = h.peer();
+            if let Some((tcp::IpAddr::V4(a), p)) = peer {
+                t.sockets[i].remote = SockAddr { family: 2, port: p, addr: a };
+            }
+            drop(t);
+            // A connection a peer opened is held to the owner's envelope as a
+            // dial of its own is: the peer's class is asked about once.
+            let admitted = match peer {
+                Some((tcp::IpAddr::V4(a), p)) => egress_admitted_v4(i, &SockAddr { family: 2, port: p, addr: a }),
+                Some((tcp::IpAddr::V6(a), p)) => egress_admitted_v6(i, &SockAddr6 { port: p, addr: a }),
+                None => true,
+            };
+            if !admitted && !cfg!(feature = "accept-ungated-canary") {
+                close_slot(i);
+                return EGRESS_REFUSED;
+            }
             i as i32
         }
         None => -1,
@@ -832,6 +904,9 @@ pub fn socket_send_with_yield<F: FnMut()>(fd: i32, data: &[u8], yield_fn: F) -> 
         (s.kind, s.slot, s.tcp)
     };
     if slot < 0 { return -1; }
+    if kind == SockKind::Tcp && !egress_still_admitted(fd as usize) {
+        return EGRESS_REFUSED;
+    }
     match kind {
         SockKind::Tcp => h.map_or(-1, |h| h.send_data_with_yield(data, yield_fn)),
         _ => socket_send(fd, data),
@@ -847,6 +922,9 @@ pub fn socket_send(fd: i32, data: &[u8]) -> i32 {
         (s.kind, s.slot, s.tcp)
     };
     if slot < 0 { return -1; }
+    if matches!(kind, SockKind::Tcp | SockKind::Udp) && !egress_still_admitted(fd as usize) {
+        return EGRESS_REFUSED;
+    }
     match kind {
         SockKind::Tcp => h.map_or(-1, |h| h.send_data(data)),
         // **UDP already knew how to send.** `udp::sendto` exists and works;

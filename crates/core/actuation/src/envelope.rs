@@ -134,10 +134,16 @@ fn ask_gate(ask: Ask) -> bool {
     effect_gate::record(&e).is_ok()
 }
 
+/// The level the gate holds `owner`'s packets to.
+fn egress_level(owner: u32) -> u8 {
+    effect_gate::level_of(owner, KIND_NET_EGRESS)
+}
+
 /// Install the probe and the egress and ask gates (boot, once, from
 /// `gate::install`); the delete gate is the kernel's to install.
 pub(crate) fn install() {
     effect_gate::set_envelope_probe(level);
     azos_net::socket::set_egress_gate(egress_gate);
+    azos_net::socket::set_egress_level_probe(egress_level);
     azos_common::envelope::set_ask_gate(ask_gate);
 }

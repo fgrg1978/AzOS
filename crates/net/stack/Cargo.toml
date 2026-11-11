@@ -82,6 +82,12 @@ tcp-outbound-reserve-canary = []
 # Canary (host suite `net-tests`): a UDP socket takes a datagram whatever its
 # source, and an IPv6 one lands on an IPv4 socket. Never in a real build.
 udp-any-source-canary = []
+# Canary (host suite `net-tests`): a socket's cleared destination stays cleared
+# whatever the envelope level becomes. Never in a real build.
+egress-level-cache-canary = []
+# Canary (host suite `net-tests`): `accept` hands a connection over without
+# asking the egress gate. Never in a real build.
+accept-ungated-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []

@@ -12883,6 +12883,10 @@ host_job host_canary_row "tcp: outbound reserve canary" net-tests tcp-outbound-r
 # does not land on an IPv4 socket.
 host_job host_canary_row "udp: connected peer canary" net-tests udp-any-source-canary a_connected_udp_socket_takes_datagrams_only_from_its_peer
 host_job host_canary_row "udp: family canary" net-tests udp-any-source-canary an_ipv6_datagram_does_not_reach_an_ipv4_socket
+# The egress gate is asked again when the owner's envelope level is tighter than when a destination was
+# cleared, and for a connection a peer opened (socket.rs `egress_owner`, `socket_accept_owned`).
+host_job host_canary_row "envelope: level change canary" net-tests egress-level-cache-canary a_tighter_envelope_level_asks_the_gate_again
+host_job host_canary_row "envelope: accept canary" net-tests accept-ungated-canary an_accepted_connection_is_held_to_the_owners_envelope
 host_job host_canary_row "estop: dead uart line canary" actuation-tests estop-line-dead-ready-canary \
     a_dead_uart_estop_line_latches_the_estop_and_an_absent_one_is_said
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops
