@@ -13207,7 +13207,7 @@ host_job host_canary_row "pkg: update stage envelope canary" pkg-tests pkg-stage
 # packages-call-unbadged-canary: the call right on `endpoint.packages` carries no
 # badge, so the installer cannot tell what the caller's `ota` ceiling is.
 host_job host_canary_row "pkg: call grant ota badge canary" topology-tests packages-call-unbadged-canary \
-    the_packages_call_grant_carries_the_rows_ota_badge
+    the_names_import_carries_the_rows_badge
 # pkg-unrecorded-canary: a refusal whose journal append failed is answered as a plain
 # refusal, so the caller cannot tell the decision was not written down.
 host_job host_canary_row "pkg: unrecorded refusal canary" pkg-tests pkg-unrecorded-canary \
