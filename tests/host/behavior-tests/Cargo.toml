@@ -8,6 +8,10 @@ description = "Host-side tests for the companion wire protocol in crates/domains
 
 # Run with:  cd tests/host/behavior-tests && cargo test --release
 
+# estop.rs carries `#[cfg(kani)]` (the proof hooks); declared so the build does not warn.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [features]
 # logger.rs's RT-flush gate canary: a known value, never enabled.
 rt-flush-canary = []
@@ -53,6 +57,8 @@ stack-latch-once-canary = []
 cleared-at-canary = []
 # estop.rs: a release clears whichever arming is current.
 estop-release-race-canary = []
+# estop.rs: the release checks the arming, then drops the bit with a plain store.
+estop-latch-store-canary = []
 esc-disarm-print-canary = []
 esc-record-canary = []
 # logger.rs's ring-reserve gate canary: a known value, never enabled here (the

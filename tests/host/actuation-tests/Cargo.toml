@@ -10,6 +10,10 @@ description = "Host-side tests for write-ahead receipts (innovation B1): the eff
 # Canary:    cargo test --release --features effect-issue-before-commit-canary
 #            (the two write-ahead tests must FAIL; see src/lib.rs)
 
+# estop.rs carries `#[cfg(kani)]` (the proof hooks); declared so the build does not warn.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [features]
 # common's envelope.rs canary: the companion-link keys are `Tune` again.
 config-companion-tune-canary = ["azos_common/config-companion-tune-canary"]
@@ -106,6 +110,8 @@ spec-commit-trusts-hold-canary = []
 spec-no-abort-canary = []
 # A commit ends its chain without looking for an effect held while it ran.
 spec-commit-drops-late-canary = []
+# estop.rs: the release checks the arming, then drops the bit with a plain store.
+estop-latch-store-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

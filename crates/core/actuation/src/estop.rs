@@ -25,6 +25,12 @@ use crate::logger::OPERATOR_KEY_FP_BYTES;
 /// ([`estop_state`], [`estop_release_if`]).
 static ESTOP_STATE: AtomicU32 = AtomicU32::new(0);
 
+/// Put the latch word in an arbitrary state: the proofs start from any word.
+#[cfg(any(test, kani))]
+pub fn proof_set_state(word: u32) {
+    ESTOP_STATE.store(word, Ordering::SeqCst);
+}
+
 /// The latch word, to read BEFORE verifying a release and hand to
 /// [`estop_release_if`]. Bit 0 is the armed bit.
 pub fn estop_state() -> u32 {
@@ -184,11 +190,13 @@ fn estop_deactivate_unchecked(seen: Option<u32>) -> bool {
     let prev = ESTOP_CLEARED_AT.swap(stamp, Ordering::AcqRel);
     #[cfg(feature = "estop-stamp-after-canary")]
     let prev = 0;
+    #[cfg(feature = "estop-latch-store-canary")]
+    let checked = ESTOP_STATE.load(Ordering::Acquire);
     #[cfg(not(target_os = "none"))]
     if let Some(f) = RELEASE_PROBE.get() {
         f();
     }
-    #[cfg(not(feature = "estop-release-race-canary"))]
+    #[cfg(not(any(feature = "estop-release-race-canary", feature = "estop-latch-store-canary")))]
     let cleared = ESTOP_STATE
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| match seen {
             Some(s) if s != w => None,
@@ -201,6 +209,18 @@ fn estop_deactivate_unchecked(seen: Option<u32>) -> bool {
         let _ = seen;
         ESTOP_STATE.fetch_and(!1, Ordering::AcqRel);
         true
+    };
+    // Canary: the arming is checked, then the bit is dropped with a plain
+    // store, so a latch that lands between the two is lost.
+    #[cfg(feature = "estop-latch-store-canary")]
+    let cleared = {
+        let w = checked;
+        if seen.is_some_and(|s| s != w) {
+            false
+        } else {
+            ESTOP_STATE.store(w & !1, Ordering::Release);
+            true
+        }
     };
     if !cleared {
         let _ = ESTOP_CLEARED_AT.compare_exchange(stamp, prev, Ordering::AcqRel, Ordering::Acquire);
@@ -287,7 +307,7 @@ pub fn estop_cleared_at() -> u64 {
 #[derive(Debug)]
 pub struct ReleaseAuthority(());
 
-#[cfg(test)]
+#[cfg(any(test, kani))]
 impl ReleaseAuthority {
     /// Test-only proof constructor. This entire `impl` is `cfg(test)`, so it
     /// is compiled into `tests/host/behavior-tests` (which pulls this file in

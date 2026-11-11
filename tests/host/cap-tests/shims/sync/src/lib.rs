@@ -16,13 +16,64 @@
 //! test binary; recovering the inner value turns that into one failed test.
 
 use std::ops::{Deref, DerefMut};
+#[cfg(not(kani))]
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(not(kani))]
 pub struct SpinLock<T> {
     inner: Mutex<T>,
 }
 
+/// Kani explores one thread, so the lock is a plain cell: the proofs assume
+/// every access is linearized, which is what a real lock provides.
+#[cfg(kani)]
+pub struct SpinLock<T> {
+    inner: core::cell::UnsafeCell<T>,
+}
+#[cfg(kani)]
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+#[cfg(kani)]
+pub struct Guard<'a, T> {
+    inner: &'a mut T,
+}
+#[cfg(kani)]
+impl<T> Deref for Guard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.inner
+    }
+}
+#[cfg(kani)]
+impl<T> DerefMut for Guard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.inner
+    }
+}
+#[cfg(kani)]
+pub type SpinLockGuard<'a, T> = Guard<'a, T>;
+#[cfg(kani)]
+pub type IrqSaveGuard<'a, T> = Guard<'a, T>;
+#[cfg(kani)]
+impl<T> SpinLock<T> {
+    pub const fn new(data: T) -> Self {
+        Self { inner: core::cell::UnsafeCell::new(data) }
+    }
+    pub fn lock(&self) -> Guard<'_, T> {
+        Guard { inner: unsafe { &mut *self.inner.get() } }
+    }
+    pub fn lock_irqsave(&self) -> Guard<'_, T> {
+        self.lock()
+    }
+    pub fn try_lock(&self) -> Option<Guard<'_, T>> {
+        Some(self.lock())
+    }
+    pub fn try_lock_irqsave(&self) -> Option<Guard<'_, T>> {
+        self.try_lock()
+    }
+}
+
 // Same guarantees the real guard offers, expressed over std's guard.
+#[cfg(not(kani))]
 pub struct Guard<'a, T> {
     inner: MutexGuard<'a, T>,
     _cs: PreemptGuard,
@@ -30,9 +81,12 @@ pub struct Guard<'a, T> {
 
 /// The real crate has two guard types (plain and IRQ-saving). On the host
 /// there are no interrupts to save, so both alias one implementation.
+#[cfg(not(kani))]
 pub type SpinLockGuard<'a, T> = Guard<'a, T>;
+#[cfg(not(kani))]
 pub type IrqSaveGuard<'a, T> = Guard<'a, T>;
 
+#[cfg(not(kani))]
 impl<T> Deref for Guard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -40,12 +94,14 @@ impl<T> Deref for Guard<'_, T> {
     }
 }
 
+#[cfg(not(kani))]
 impl<T> DerefMut for Guard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.inner
     }
 }
 
+#[cfg(not(kani))]
 impl<T> SpinLock<T> {
     pub const fn new(data: T) -> Self {
         Self { inner: Mutex::new(data) }

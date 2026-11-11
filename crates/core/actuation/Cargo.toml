@@ -6,6 +6,10 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "The actuation authority every domain shares: e-stop latch, release authority, safe mode, the latch-and-stop sequence, the effect interface and its provider table, the flight recorder, the system watchdog."
 
+# estop.rs carries `#[cfg(kani)]` (the proof hooks); declared so the build does not warn.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [features]
 # `qemu`: sys_wdt's frozen-timer threshold for a TCG guest (see sys_wdt.rs).
 qemu = []
@@ -134,6 +138,8 @@ dry-run-skips-judge-canary = []
 # A dry run queues the effect record the real call would, so the tests that
 # hold it to "no state change" must go red.
 dry-run-records-canary = []
+# estop.rs: the release checks the arming, then drops the bit with a plain store.
+estop-latch-store-canary = []
 
 [dependencies]
 azos_arch     = { workspace = true }
