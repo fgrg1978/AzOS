@@ -13458,6 +13458,31 @@ host_job host_canary_row "usb-msc: no reset recovery canary" usb-tests canary-ms
     a_phase_error_is_recovered_and_the_command_runs_again
 host_job host_canary_row "usb volume: stale descriptor canary" fs-tests usb-volume-stale-fd-canary \
     a_pulled_stick_fails_its_open_files_and_the_next_stick_is_its_own
+# A card swapped under an enumerated reader (USB_MSC_MEDIUM_CHANGE): the
+# attention is retried through under the old capacity, or a ready disk that
+# fails or re-identifies retires nothing (tests/host/usb-tests `msc`); the
+# dirty stick's check repairs although USB_VOLUME_REPAIR is off
+# (fs-tests `usb_volume`).
+host_job host_canary_row "usb-msc: medium change retried canary" usb-tests canary-msc-medium-retried \
+    a_medium_change_under_an_io_re_identifies_the_unit
+host_job host_canary_row "usb-msc: failed disk keeps its volume canary" usb-tests canary-msc-look-ignores-failure \
+    a_disk_that_stops_being_ready_retires_its_volume
+host_job host_canary_row "usb volume: dirty stick repaired canary" fs-tests fat-removable-repair-canary \
+    a_dirty_stick_is_checked_but_repaired_only_when_the_option_is_on
+# The verified-image cache and a removable volume (EXEC_REMOVABLE_REHASH): its
+# stamp is trusted although the option says it is not, and a retired volume
+# keeps its digests (tests/host/syscall-tests `image_cache_tests`).
+host_job host_canary_row "exec: removable stamp trusted canary" syscall-tests digest-removable-trusted-canary \
+    a_silent_card_swap_on_a_removable_volume_is_hashed
+host_job host_canary_row "exec: retired volume digests kept canary" syscall-tests image-forget-noop-canary \
+    a_retired_volume_forgets_its_digests_and_leaves_the_boot_volumes
+# A signed topology that names a device boots on a device with no record under
+# TOPOLOGY_BIND_DEVICE=n (tests/host/topology-tests `signed`); `image_aux` adds
+# the headers' offset to `p_vaddr` unchecked (tests/host/linux-abi-tests).
+host_job host_canary_row "topology: lax unprovisioned canary" topology-tests topo-lax-unprovisioned-canary \
+    a_bound_file_is_refused_on_an_unprovisioned_device_even_when_the_policy_does_not_bind
+host_job host_canary_row "image: aux unchecked add canary" linux-abi-tests image-aux-unchecked-canary \
+    at_phdr_survives_a_p_vaddr_at_the_top_of_the_address_space --test=image_aux_top
 # The RAM file systems (`/` and `/tmp` tmpfs, `/dev` devfs) through the VFS
 # router: a full entry table hands out slot 0 instead of refusing the next
 # create (tests/host/fs-tests `tmpfs_rows`; the QEMU twin is the ktest
