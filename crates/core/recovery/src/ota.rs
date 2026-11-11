@@ -135,6 +135,15 @@ fn cmd_ota_rollback() {
 /// function still cannot do without a real FAT32 rename primitive: avoid
 /// `bin_path` going through a truncate-then-write window at all — that
 /// window, and the fix for it, belong to `crates/fs/src/fat32.rs`.
+/// Best-effort removal of a staged file. A refusal (the delete gate, a
+/// read-only volume) leaves the file for the next transfer's `O_TRUNC` and is
+/// named on the console; nothing retries it.
+fn remove_staged(path: &[u8]) {
+    if let Err(e) = azos_fs::vfs_unlink(path) {
+        azos_drv_sys::kconsoleln!("[OTA] staged file not removed: {:?}", e);
+    }
+}
+
 fn ota_promote_tmp_to_bin(tmp_path: &[u8], bin_path: &[u8]) -> bool {
     // Buffer reused for read+write copy. The slot binary is bounded by
     // OTA_MAX_IMAGE_SIZE so we know the loop terminates.
@@ -178,7 +187,7 @@ fn ota_promote_tmp_to_bin(tmp_path: &[u8], bin_path: &[u8]) -> bool {
 
     // Best-effort unlink of the staging file. If it fails the next OTA
     // attempt will TRUNC it, so it's not a hard error.
-    let _ = azos_fs::vfs_unlink(tmp_path);
+    remove_staged(tmp_path);
 
     true
 }
@@ -448,7 +457,7 @@ fn cmd_ota_recv(port: u16) {
 
     if remaining > 0 {
         azos_drv_sys::kconsoleln!("[OTA] INCOMPLETE — deleting partial .TMP");
-        let _ = azos_fs::vfs_unlink(target_path);
+        remove_staged(target_path);
         continue 'session;
     }
 
@@ -458,7 +467,7 @@ fn cmd_ota_recv(port: u16) {
         azos_drv_sys::kconsoleln!("[OTA] CRC MISMATCH: computed={:#010x} expected={:#010x}",
             computed_crc, header.image_crc32);
         azos_drv_sys::kconsoleln!("[OTA] Deleting corrupt .TMP");
-        let _ = azos_fs::vfs_unlink(target_path);
+        remove_staged(target_path);
         continue 'session;
     }
 
@@ -555,7 +564,7 @@ fn cmd_ota_recv(port: u16) {
                 "[OTA] REFUSED: sign the image with tools/sign/sign_ota.py --fw-version <N> \
                  and place the sidecar at /KERN_{}.SIG (FAT32 volume root) before retrying",
                 if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' });
-            let _ = azos_fs::vfs_unlink(target_path);
+            remove_staged(target_path);
             continue 'session;
         }
 
@@ -589,7 +598,7 @@ fn cmd_ota_recv(port: u16) {
                  deleting .TMP",
                 if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' },
                 auth_fw_version, current_meta.min_fw_version);
-            let _ = azos_fs::vfs_unlink(target_path);
+            remove_staged(target_path);
             continue 'session;
         }
         azos_drv_sys::kconsoleln!(
