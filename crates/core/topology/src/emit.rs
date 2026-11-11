@@ -175,6 +175,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.place.host != Host::Ring3 { writeln!(out, "place = \"{}\"", t.place.host.as_str())?; }
         if t.place.stateless { writeln!(out, "stateless = true")?; }
         if t.place.call_budget_us != 0 { writeln!(out, "call_budget_us = {}", t.place.call_budget_us)?; }
+        if t.place.donate_budget_us != 0 { writeln!(out, "donate_budget_us = {}", t.place.donate_budget_us)?; }
         if t.shadow { writeln!(out, "shadow = true")?; }
         if t.isolated { writeln!(out, "isolated = true")?; }
         if t.kmem_kib != 0 { writeln!(out, "kmem_kib = {}", t.kmem_kib)?; }

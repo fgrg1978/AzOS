@@ -477,12 +477,25 @@ fn budget_on() -> bool {
     BUDGET_ON && !CANARY_BUDGET_OFF.load(Ordering::Relaxed)
 }
 
-/// The budget per call of the server in slot `idx`, counter ticks; 0 = none
-/// declared.
+/// What each slot's topology row declares as the time one call may spend on a
+/// borrowed reservation (`donate_budget_us`), microseconds; 0 = none. Separate from
+/// the SC's `call_budget_us`, which admission and placement read.
+static DONATE_BUDGET_US: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
+
+/// Record the donation budget of the task in slot `idx` (0 clears it: a slot's
+/// reuse must not inherit the last task's).
+pub fn set_donate_budget(idx: usize, us: u32) {
+    if let Some(d) = DONATE_BUDGET_US.get(idx) {
+        d.store(us, Ordering::Relaxed);
+    }
+}
+
+/// The budget per call the scheduler holds the server in slot `idx` to on a
+/// borrowed reservation, counter ticks; 0 = none declared.
 #[inline]
 fn call_limit(idx: usize) -> u64 {
-    match super::classes::sc_of(idx).map(|sc| sc.call_budget_us()) {
-        Some(us) if us != 0 => rt_core::us_to_ticks(us, azos_drv_sys::timebase::TIMER_FREQ),
+    match DONATE_BUDGET_US.get(idx).map(|d| d.load(Ordering::Relaxed)) {
+        Some(us) if us != 0 => rt_core::us_to_ticks(us as u64, azos_drv_sys::timebase::TIMER_FREQ),
         _ => 0,
     }
 }

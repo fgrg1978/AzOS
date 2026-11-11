@@ -36,7 +36,7 @@ fn records() -> Vec<ProvenanceRecord> {
 const POLICY: Policy = Policy { misses: 4, holdoff_ns: 300 * SEC };
 
 fn spec(host: Host, stateless: bool, budget_us: u32) -> PlaceSpec {
-    PlaceSpec { host, stateless, call_budget_us: budget_us }
+    PlaceSpec { host, stateless, call_budget_us: budget_us, donate_budget_us: 0 }
 }
 
 fn elastic(host: Host) -> Elastic {
@@ -237,4 +237,20 @@ fn a_promotion_that_failed_is_not_asked_for_again_at_once() {
     assert_eq!(Move::unpack(recs[1].n[0]).map(|(_, c)| c), Some(Some(Cause::RecentFault)));
     feed(&mut e, WINDOW, 10_000, 3 * SEC);
     assert!(matches!(feed(&mut e, 4, 900_000, SEC + POLICY.holdoff_ns + SEC), Decision::Move(_)));
+}
+
+/// **`donate_budget_us` is its own key**: it parses, is written back, and the
+/// placement decision still reads `call_budget_us` alone. A row with only a donation
+/// budget is not promoted for it.
+#[test]
+fn the_donation_budget_is_a_key_of_its_own_and_placement_ignores_it() {
+    use azos_topology::{parse_caps, Topology};
+    let mut topo = Topology::empty();
+    parse_caps(b"format = 6\n[task.A.ELF]\nstateless = true\ncall_budget_us = 250\ndonate_budget_us = 90\ncaps = []\n[task.B.ELF]\ndonate_budget_us = 40\ncaps = []\n", &mut topo).unwrap();
+    assert_eq!(topo.row_place(b"A.ELF").map(|p| (p.call_budget_us, p.donate_budget_us)), Some((250, 90)));
+    assert_eq!(topo.row_place(b"B.ELF").map(|p| (p.call_budget_us, p.donate_budget_us)), Some((0, 40)));
+    let mut text = String::new();
+    azos_topology::emit::emit_caps(&topo, &azos_topology::Binding::default(), &mut text).unwrap();
+    assert_eq!(text.matches("donate_budget_us = ").count(), 2, "{text}");
+    assert!(topo.row_place(b"B.ELF").is_some_and(|p| p.call_budget_us == 0 && !p.is_default()));
 }

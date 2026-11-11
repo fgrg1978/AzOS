@@ -386,8 +386,11 @@ static BUD_REFUSAL: AtomicU64 = AtomicU64::new(0);
 /// call for `BUD_SPIN_US` without sleeping.
 fn bud_server(_: usize) {
     let me = azos_sched::current_task_tid();
-    if let Some(sc) = azos_sched::idx_for_tid(me).and_then(azos_sched::classes::sc_of) {
-        sc.set_call_budget(BUD_CALL_US);
+    if let Some(idx) = azos_sched::idx_for_tid(me) {
+        if let Some(sc) = azos_sched::classes::sc_of(idx) {
+            sc.set_call_budget(BUD_CALL_US);
+        }
+        azos_sched::rt::set_donate_budget(idx, BUD_CALL_US as u32);
     }
     if !serve(BUD_EP) {
         return;
@@ -554,8 +557,11 @@ fn spin_us(us: u64) {
 
 fn set_budget(us: u64) {
     let me = azos_sched::current_task_tid();
-    if let Some(sc) = azos_sched::idx_for_tid(me).and_then(azos_sched::classes::sc_of) {
-        sc.set_call_budget(us);
+    if let Some(idx) = azos_sched::idx_for_tid(me) {
+        if let Some(sc) = azos_sched::classes::sc_of(idx) {
+            sc.set_call_budget(us);
+        }
+        azos_sched::rt::set_donate_budget(idx, us as u32);
     }
 }
 

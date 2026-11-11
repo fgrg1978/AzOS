@@ -263,13 +263,13 @@ pub fn apply_timer_slack(tid: u32, row: &str) {
 /// (`ipc_deadline::admit`). No topology, no row, no budget declared, or no
 /// such task: nothing recorded (a slot's reuse clears it).
 pub fn apply_call_budget(tid: u32, row: &str) {
-    let Some(us) = azos_topology::get()
-        .and_then(|t| t.row_place(row.as_bytes()))
-        .map(|p| p.call_budget_us)
-        .filter(|&us| us != 0)
-    else {
-        return;
-    };
+    // The scheduler's donation budget is recorded for every task, 0 when the row has
+    // none: a slot's next occupant must not inherit the last one's.
+    let place = azos_topology::get().and_then(|t| t.row_place(row.as_bytes()));
+    if let Some(idx) = azos_sched::idx_for_tid(tid) {
+        azos_sched::rt::set_donate_budget(idx, place.map_or(0, |p| p.donate_budget_us));
+    }
+    let Some(us) = place.map(|p| p.call_budget_us).filter(|&us| us != 0) else { return };
     if let Some(sc) = azos_sched::idx_for_tid(tid).and_then(azos_sched::classes::sc_of) {
         sc.set_call_budget(us as u64);
     }

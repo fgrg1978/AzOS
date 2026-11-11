@@ -1258,9 +1258,9 @@ mod start_flag_tests {
         use azos_topology::Binding;
         let mut topo = Topology::empty();
         parse_caps(b"format = 6\n[task.A.ELF]\nplace = \"kernel\"\nstateless = true\ncall_budget_us = 250\ncaps = []\n[task.B.ELF]\ncaps = []\n[task.C.ELF]\nstateless = true # last row\n", &mut topo).unwrap();
-        assert_eq!(topo.tasks()[0].place, PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 250 });
+        assert_eq!(topo.tasks()[0].place, PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 250, donate_budget_us: 0 });
         assert_eq!(topo.tasks()[1].place, PlaceSpec::DEFAULT, "B inherited A's placement");
-        assert_eq!(topo.row_place(b"C.ELF"), Some(PlaceSpec { host: Host::Ring3, stateless: true, call_budget_us: 0 }), "the last row's value was dropped");
+        assert_eq!(topo.row_place(b"C.ELF"), Some(PlaceSpec { host: Host::Ring3, stateless: true, call_budget_us: 0, donate_budget_us: 0 }), "the last row's value was dropped");
         assert_eq!(topo.row_place(b"NONE.ELF"), None);
         assert!(PlaceSpec::DEFAULT.is_default() && !PlaceSpec::DEFAULT.elastic());
         assert!(topo.tasks()[0].place.elastic() && !topo.tasks()[0].place.is_default());

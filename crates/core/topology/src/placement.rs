@@ -87,17 +87,23 @@ pub struct PlaceSpec {
     /// `stateless = true`: the driver can be restarted on the other host
     /// with no state transfer.
     pub stateless: bool,
-    /// `call_budget_us = N`: 0 for none.
+    /// `call_budget_us = N`: 0 for none. What a call is admitted against and what a
+    /// move into the kernel is judged by.
     pub call_budget_us: u32,
+    /// `donate_budget_us = N`: 0 for none. The time one call may spend on the caller's
+    /// reservation before the scheduler stops the donation (Kconfig
+    /// `IPC_CALL_BUDGET_ENFORCE`); separate from `call_budget_us`, which drives
+    /// placement.
+    pub donate_budget_us: u32,
 }
 
 impl PlaceSpec {
     /// What every row that declares nothing has: ring 3, fixed there.
-    pub const DEFAULT: PlaceSpec = PlaceSpec { host: Host::Ring3, stateless: false, call_budget_us: 0 };
+    pub const DEFAULT: PlaceSpec = PlaceSpec { host: Host::Ring3, stateless: false, call_budget_us: 0, donate_budget_us: 0 };
 
     /// Does the row declare anything (so the emitter writes it)?
     pub const fn is_default(&self) -> bool {
-        matches!(self.host, Host::Ring3) && !self.stateless && self.call_budget_us == 0
+        matches!(self.host, Host::Ring3) && !self.stateless && self.call_budget_us == 0 && self.donate_budget_us == 0
     }
 
     /// May the driver of this row move between hosts at run time?

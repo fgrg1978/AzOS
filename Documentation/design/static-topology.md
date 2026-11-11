@@ -271,7 +271,7 @@ reader cannot disagree about what a file means.
 | 3 | Task key `abi`. |
 | 4 | Top-level binding keys `device`, `counter`, `sched_sha256`. |
 | 5 | Task keys `imports`, `timer_slack`. |
-| 6 | Sections `[device.NAME]`, `[signer.NAME]`, `[peer.NAME]`; task keys `export`, `place`, `stateless`, `call_budget_us`, `lx_class`. |
+| 6 | Sections `[device.NAME]`, `[signer.NAME]`, `[peer.NAME]`; task keys `export`, `place`, `stateless`, `call_budget_us`, `donate_budget_us`, `lx_class`. |
 | 7 | Task keys `shadow`, `isolated`, `kmem_kib`, `principal`; device keys `safe_state`, `commit_ns`, `compensate`; peer keys `noise_pk`, `measurement`; sections `[policy.NAME]`, `[livepatch.NAME]`, `[degrade.NAME]`, `[clock]`, `[swap.NAME]`, `[login.NAME]`, `[volume.NAME]`, `[guest.NAME]`, `[route.NAME]`, `[firewall.NAME]`. |
 | 8 | Task keys `security_boundary`, `partition_id`, `mem_pages_max`, `receives`; guest keys `passthrough`, `static`, `pcpus`, `mem_base`; the sections of "Format 8 rows" below. |
 
@@ -320,7 +320,8 @@ rows.
 | `export` | 6 | string array | `"NAME@CLASS"` entries: endpoints the row may lend to the nodes of a peer class. Only the row named `RPCSRV.ELF` may carry it. |
 | `place` | 6 | string | `kernel` or `ring3` (default): the host a driver starts in. |
 | `stateless` | 6 | boolean | The driver can be started on the other host with no state transfer. Default `false`. |
-| `call_budget_us` | 6 | integer (`u32`) | The call budget a move into the kernel is admitted against. 0 means none. |
+| `call_budget_us` | 6 | integer (`u32`) | The call budget a move into the kernel is admitted against, and the budget a call with a deadline is admitted against on a passive server. 0 means none. |
+| `donate_budget_us` | 6 | integer (`u32`) | The time one call may spend on the caller's reservation before the scheduler stops the donation (Kconfig `IPC_CALL_BUDGET_ENFORCE`). Separate from `call_budget_us`, which drives placement and admission; 0 means none. |
 | `lx_class` | 6 | string | The row serves a Linux driver class; the kernel starts it only once a device of that class has been bound. |
 | `shadow` | 7 | boolean | Observe-only admission: the task starts with weak (read-only) capabilities and each effect it asks for that a strong holder would have been refused is recorded instead of applied. |
 | `isolated` | 7 | boolean | The row owns one CPU of `[sched] isolcpus` by itself. |

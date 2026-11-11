@@ -1570,6 +1570,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             host: BUZZER_START_HOST,
             stateless: true,
             call_budget_us: azos_limits::DRV_BUZZER_CALL_BUDGET_US as u32,
+            donate_budget_us: 0,
         });
         // Started at boot by the component manager whichever host the driver
         // starts in (see [`BUZZER_START_HOST`]): the ring-3 host is the

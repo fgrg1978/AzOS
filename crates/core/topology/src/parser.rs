@@ -1684,6 +1684,17 @@ fn handle_task_kv<'a>(
             place.call_budget_us = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
             Ok(())
         }
+        "donate_budget_us" => {
+            if format < 6 {
+                return Err(ParseError::FieldNeedsFormat);
+            }
+            let (n, tail) = parse_unsigned_int(after)?;
+            if !skip_inline_ws(tail).is_empty() {
+                return Err(ParseError::BadValue);
+            }
+            place.donate_budget_us = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
+            Ok(())
+        }
         // Format 5: the endpoint names the name server may hand this row,
         // `imports = ["term", "log"]` on one line. A name is never authority:
         // the list says what the row may ASK for, and the name server answers
