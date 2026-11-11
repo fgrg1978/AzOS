@@ -486,6 +486,20 @@ pub fn canary_chain_off() {
     CANARY_CHAIN_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// A proxy in slot `server_slot` used up the per-call budget of its server on
+/// the call it serves, `spent` and `limit` in counter ticks
+/// (`azos_sched::rt::set_call_budget_hook`): one `PORT_EVENT_CALL_NOTICE` with
+/// code `CALL_NOTICE_BUDGET` for the server on the endpoint it serves the call
+/// on, and the record of `ipc_deadline::budget_record`. From the pick or the
+/// tick, interrupts off, no run-queue lock held.
+pub fn call_budget_spent(server_slot: usize, spent: u64, limit: u64) {
+    let Some((ep, handle, caller)) = fastcall::in_service_of(server_slot) else { return };
+    let server = azos_sched::tid_for_idx(server_slot).unwrap_or(0);
+    let us = |t: u64| azos_abi::time::ticks_to_ns(t, azos_drv_sys::timebase::TIMER_FREQ) / 1_000;
+    crate::ipc_deadline::budget_record(caller, server, us(limit), us(spent));
+    azos_ipc::endpoint::post_call_notice(ep, handle, azos_abi::syscall_nr::CALL_NOTICE_BUDGET);
+}
+
 static CANARY_LATE_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Arm the `ipc-late-canary` canary (boot only): no answer is late.
@@ -572,6 +586,8 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
     // it answers, and a call it makes meanwhile is held to its ceiling.
     if v2.as_ref().is_some_and(|p| p.deadline != 0) {
         fastcall::hold(idx, tid, handle);
+        // On a reservation it borrowed, the call's budget now bounds this run.
+        azos_sched::rt::call_began();
     }
     let d = match v2 {
         Some(p) => desc_of(&p, Some(fastcall::accept_badge(handle, tid).unwrap_or(0))),

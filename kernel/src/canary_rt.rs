@@ -490,6 +490,9 @@ pub(crate) const NAMES: &[&str] = &[
     // ipc_v2.rs `sys_ipc_reply_v2`: no answer carries MSG_LATE and none writes
     // the late record (ktest `ipc_late_answer_says_so`).
     "ipc-late-canary",
+    // crates/core/sched/src/rt.rs `budget_on`: a server's budget per call is not
+    // enforced (ktest `ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget`).
+    "ipc-budget-canary",
     // ipc_v2.rs `kernel_call_admitted`: a call by name that acts is made under
     // containment (ktest `kernel_named_act_call_is_refused_under_containment`).
     "kcall-contain-skip",

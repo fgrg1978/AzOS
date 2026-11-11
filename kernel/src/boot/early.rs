@@ -617,6 +617,8 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // server, and a lent budget that runs out tells that server.
     azos_sched::rt::set_call_server_hook(azos_ipc::fastcall::call_server_of);
     azos_sched::rt::set_proxy_timeout_hook(azos_ipc::fastcall::proxy_timed_out);
+    azos_sched::rt::set_call_key_hook(azos_ipc::fastcall::call_key_of);
+    azos_sched::rt::set_call_budget_hook(azos_syscall::ipc_v2::call_budget_spent);
     a.irq_routing_init(hart_id);
     a.smp_probe(fw_table);
     a.timer_init();

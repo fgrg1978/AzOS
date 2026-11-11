@@ -53,6 +53,13 @@
 //! [`is_late`] and [`late`]. A refusal never comes after a hop was admitted.
 //! Canary `ipc-late-canary`: no answer is late.
 //!
+//! A passive server's per-call budget is enforced by the scheduler (Kconfig
+//! `IPC_CALL_BUDGET_ENFORCE`, `azos_sched::rt`): when a call uses up the budget
+//! its server declared, the donation of the first caller's reservation to it
+//! stops, and `ipc_v2::call_budget_spent` tells the server (a notice, code
+//! [`azos_abi::syscall_nr::CALL_NOTICE_BUDGET`]) and writes one record (verdict
+//! Admit, kind [`ALT_BUDGET`], [`budget_record`]).
+//!
 //! # Admission against the server's SC (rule 4)
 //!
 //! What the server's scheduling context promises a call ([`ServerSc`]):
@@ -380,5 +387,20 @@ pub fn late(now: u64, ceiling: u64, caller_tid: u32, server_tid: u32) -> u64 {
         caller_tid,
         crate::handlers::durable_bucket(server_tid),
         [ceiling, now, ALT_LATE << 32 | server_tid as u64],
+    )
+}
+
+/// The record of a call that used up its server's per-call budget: one
+/// `call-admission` record, verdict Admit (nothing is refused: the donation
+/// stopped and the call goes on), subject the caller of the call, numbers
+/// `[budget us, spent us, ALT_BUDGET << 32 | server_tid]`. Charged to the
+/// server's token bucket. Returns the record's id, the receipt `why` resolves.
+pub fn budget_record(caller_tid: u32, server_tid: u32, limit_us: u64, spent_us: u64) -> u64 {
+    azos_decision::record_keyed(
+        Rule::CallAdmission,
+        Verdict::Admit,
+        caller_tid,
+        crate::handlers::durable_bucket(server_tid),
+        [limit_us, spent_us, ALT_BUDGET << 32 | server_tid as u64],
     )
 }

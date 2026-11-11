@@ -2173,6 +2173,72 @@ mod proxy_tests {
     }
 }
 
+/// The per-call budget of a passive server (`rt_core::CallMeter`, `call_over`,
+/// `proxy_run_bound`): what a proxy has spent on the call it serves, kept
+/// across the runs it is switched away and back, and the instant it is armed
+/// for.
+#[cfg(test)]
+mod call_budget_tests {
+    use super::rt_core::{call_over, proxy_run_bound, CallMeter};
+
+    // Handles: a generation above the record index; only the low 32 bits key.
+    const KEY: u64 = 0x0000_0207;
+    const OTHER: u64 = 0x0000_0307;
+    const LIMIT: u64 = 2_000;
+
+    /// **The per-call budget bounds the call, not the run**: a server that is
+    /// switched away and back adds its runs up, the bound fires at the total, a
+    /// new call starts from nothing, and a call that has not spent the budget
+    /// is not over.
+    ///
+    /// **Canary** `ipc-budget-canary` (`cargo test --features ipc-budget-canary`):
+    /// no call is ever over its budget and this goes red.
+    #[test]
+    fn a_proxys_runs_add_up_to_its_calls_budget_and_a_new_call_starts_over() {
+        let mut m = CallMeter::NONE;
+        assert!(!call_over(m, KEY, LIMIT), "nothing spent");
+        m = m.charge(KEY, 700);
+        assert_eq!(m.spent(KEY), 700);
+        assert!(!call_over(m, KEY, LIMIT));
+        m = m.charge(KEY, 1_000);
+        assert_eq!(m.spent(KEY), 1_700, "the second run adds to the first");
+        assert!(!call_over(m, KEY, LIMIT), "300 ticks left");
+        m = m.charge(KEY, 300);
+        assert!(call_over(m, KEY, LIMIT), "exactly the budget is the budget spent");
+        assert_eq!(m.spent(OTHER), 0, "another call has spent nothing");
+        assert!(!call_over(m, OTHER, LIMIT));
+        m = m.charge(OTHER, 5);
+        assert_eq!(m.spent(OTHER), 5, "a new call starts from nothing");
+        assert_eq!(m.spent(KEY), 0, "and the old call's total is gone");
+        assert!(!call_over(m, OTHER, LIMIT));
+        assert!(!call_over(CallMeter::NONE.charge(KEY, 9_999), KEY, 0), "no budget declared: never over");
+    }
+
+    /// **The enforcement instant is the sooner of the reservation's and the
+    /// call's**, never 0, and the call's budget left is the declared one less
+    /// what the call spent.
+    #[test]
+    fn the_bound_is_the_sooner_of_the_reservations_budget_and_the_calls() {
+        let m = CallMeter::NONE.charge(KEY, 1_500);
+        assert_eq!(proxy_run_bound(10_000, m, KEY, LIMIT), 500, "the call has 500 left, the reservation 10,000");
+        assert_eq!(proxy_run_bound(300, m, KEY, LIMIT), 300, "the reservation runs out first");
+        assert_eq!(proxy_run_bound(10_000, m, KEY, 0), 10_000, "no per-call budget: the reservation's");
+        assert_eq!(proxy_run_bound(10_000, m, OTHER, LIMIT), LIMIT, "a new call has all of it");
+        let spent = m.charge(KEY, 600);
+        assert_eq!(proxy_run_bound(10_000, spent, KEY, LIMIT), 1, "an overspent call is armed for the next tick");
+        assert_eq!(proxy_run_bound(0, m, KEY, LIMIT), 1);
+    }
+
+    /// The total saturates instead of wrapping into another key or a small
+    /// number: a call that spent 2^32 ticks is over every budget that fits.
+    #[test]
+    fn the_total_saturates() {
+        let m = CallMeter::NONE.charge(KEY, u64::MAX).charge(KEY, 1);
+        assert_eq!(m.spent(KEY), 0xFFFF_FFFF);
+        assert!(call_over(m, KEY, 1 << 40), "a budget past the word is capped, so the call is over");
+    }
+}
+
 /// **An exec forgets the shared-memory mapping records of the image it leaves, and
 /// something makes it.** The commit calls the exec hook before the old space goes,
 /// and the kernel registers the object table's `memobj_exec` there: if either

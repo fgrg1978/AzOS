@@ -313,6 +313,10 @@ rt-admit-canary = []
 # nothing (`rt_core::proxy_chain`; host row `a_passive_server_runs_on_the_
 # reservation_of_the_call_it_serves`).
 rt-proxy-canary = []
+# Per-call budget canary (`rt_core::call_over`): a server is never over its
+# per-call budget, so the donation is never stopped. Host suite
+# (tests/host/sched-policy-tests); the kernel has the runtime canary of the same name.
+ipc-budget-canary = []
 # The CBS wake rule tests the budget against the bandwidth q/t, not the
 # density q/d: a self-suspending server with d < t runs above its density.
 rt-wake-rate-canary = []

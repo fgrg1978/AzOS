@@ -10,7 +10,7 @@
 
 use super::harness::serial;
 use crate::ipc_deadline::{
-    admit, admit_rule, chain, check, check_caps, check_proxy, effective, is_late, late, refused_desc, Alt, Chain, Lent,
+    admit, admit_rule, budget_record, chain, check, check_caps, check_proxy, effective, is_late, late, refused_desc, Alt, Chain, Lent,
     Refused, ServerSc, ALT_BUDGET, ALT_CEILING, ALT_DEADLINE, ALT_LATE, DENIAL_REALTIME_ON_PROXY, REFUSED_WORDS,
 };
 use azos_abi::error::Status;
@@ -425,4 +425,20 @@ fn an_answer_after_the_ceiling_is_late_and_recorded() {
     assert_eq!((rec.rule, rec.verdict, rec.subject), (Rule::CallAdmission as u8, Verdict::Admit as u8, caller));
     assert_eq!(rec.n, [ceiling, ceiling + 3 * MS, ALT_LATE << 32 | server as u64]);
     assert_eq!(admissions_for(caller).len(), 1, "one record per late answer");
+}
+
+// ── A call that used up its server's budget ───────────────────────────────
+
+/// **A call that used up its server's per-call budget writes one record**,
+/// verdict Admit (nothing is refused), subject the caller of the call, with the
+/// budget and the time spent in microseconds and the server.
+#[test]
+fn a_call_over_its_servers_budget_is_recorded_once() {
+    let _g = serial();
+    let (caller, server) = (0xD5_0001u32, 0xD5_0002u32);
+    let id = budget_record(caller, server, 200, 214);
+    let rec = azos_decision::get(id).expect("the receipt names a record in the ring");
+    assert_eq!((rec.rule, rec.verdict, rec.subject), (Rule::CallAdmission as u8, Verdict::Admit as u8, caller));
+    assert_eq!(rec.n, [200, 214, ALT_BUDGET << 32 | server as u64]);
+    assert_eq!(admissions_for(caller).len(), 1);
 }

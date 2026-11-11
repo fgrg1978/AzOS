@@ -39,6 +39,19 @@
 //!   `wake::ipc_wake_target_cpu`); elsewhere it runs at the priority the
 //!   wait graph boosts it to.
 //!
+//!   **A passive server's per-call budget is enforced** (Kconfig
+//!   `IPC_CALL_BUDGET_ENFORCE`). A proxy whose server declares a budget per
+//!   call (`call_budget_us` of its row) is metered ([`rt_core::CallMeter`], per
+//!   server slot, keyed by the call it serves): the dispatch tail adds each run
+//!   to the call's total, the enforcement instant armed for the proxy is the
+//!   sooner of the reservation's budget and the call's, and when the call has
+//!   used its budget the donation stops. The proxy walk skips a server that is
+//!   over budget for its call ([`call_over`]), so the server runs at its own
+//!   priority from then on and the reservation's remaining budget stays with
+//!   its holder, and the server is told (a notice on its endpoint, one decision
+//!   record: [`set_call_budget_hook`]). The holder stays blocked until the
+//!   answer; what is kept is its budget, not its deadline.
+//!
 //! # What it costs when unused
 //!
 //! The dispatch tail tests one per-hart word ([`FLAGS`]) and the next task's
@@ -136,6 +149,7 @@ unsafe fn rt_cpu_init(p: *mut RtCpu) {
             res: core::cell::UnsafeCell::new([Cbs::NONE; SET_CAP]),
             owner: core::cell::UnsafeCell::new(Owner {
                 band: Band::NEW, cur: usize::MAX, cur_slot: 0, cur_since: 0, timeout_due: usize::MAX,
+                budget_due: usize::MAX, budget_spent: 0, budget_limit: 0,
             }),
         })
     };
@@ -175,6 +189,12 @@ struct Owner {
     /// call's server is told once the dispatch path is left
     /// ([`flush_timeout`]). `usize::MAX` = none.
     timeout_due: usize,
+    /// A proxy that used up its call's budget: its slot, its spent and its
+    /// budget in ticks, whose server is told once the dispatch path is left
+    /// ([`flush_budget`]). `usize::MAX` = none.
+    budget_due: usize,
+    budget_spent: u64,
+    budget_limit: u64,
 }
 
 
@@ -361,7 +381,7 @@ fn proxy_of(holder: usize) -> Option<usize> {
         holder,
         PROXY_DEPTH,
         |t| unsafe { task_ref(t) }.state() == TaskState::Blocked,
-        |t| hook(t).filter(|&s| s < MAX_TASKS),
+        |t| hook(t).filter(|&s| s < MAX_TASKS && !call_is_over(s)),
         |t| super::classes::class_of(t) == Some(crate::sc::Class::Dl),
     )
 }
@@ -399,6 +419,98 @@ pub fn set_proxy_timeout_hook(hook: fn(usize)) {
     PROXY_TIMEOUT_HOOK.set(hook);
 }
 
+azos_common::ro_hook! {
+    /// The key of the call the task in slot `idx` serves under a reservation it
+    /// borrowed: the low bits of its reply warrant's handle, or `u64::MAX` when it
+    /// serves none: `azos_ipc::fastcall::call_key_of`. Unset: no call is metered.
+    static CALL_KEY_HOOK: fn(usize) -> u64;
+}
+
+/// Install [`CALL_KEY_HOOK`]. Once, at boot.
+pub fn set_call_key_hook(hook: fn(usize) -> u64) {
+    CALL_KEY_HOOK.set(hook);
+}
+
+azos_common::ro_hook! {
+    /// A proxy used up its server's per-call budget: `fn(server slot, ticks
+    /// spent, ticks of budget)`, `azos_syscall::ipc_deadline::call_budget_spent`
+    /// (the server gets a notice for the call, one decision record). From the pick
+    /// or the tick, interrupts off, no run-queue lock held. Unset: nobody is told.
+    static CALL_BUDGET_HOOK: fn(usize, u64, u64);
+}
+
+/// Install [`CALL_BUDGET_HOOK`]. Once, at boot.
+pub fn set_call_budget_hook(hook: fn(usize, u64, u64)) {
+    CALL_BUDGET_HOOK.set(hook);
+}
+
+/// Kconfig `IPC_CALL_BUDGET_ENFORCE`; the runtime canary `ipc-budget-canary`
+/// turns it off for one boot (the holder's reservation is throttled instead).
+const BUDGET_ON: bool = azos_limits::IPC_CALL_BUDGET_ENFORCE;
+
+static CANARY_BUDGET_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `ipc-budget-canary` runtime canary (boot only): no per-call budget
+/// is enforced.
+pub fn canary_budget_off() {
+    CANARY_BUDGET_OFF.store(true, Ordering::Relaxed);
+}
+
+/// What each server slot has spent on the call it serves as a proxy
+/// ([`rt_core::CallMeter`] as a word). Written by the hart that runs the proxy,
+/// read by any hart's pick.
+static CALL_METER: [core::sync::atomic::AtomicU64; MAX_TASKS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_TASKS];
+
+/// Proxies stopped for using their call's budget since boot.
+static CALL_BUDGET_STOPS: AtomicU32 = AtomicU32::new(0);
+
+
+/// Proxies stopped for using their call's budget since boot.
+pub fn call_budget_stops() -> u32 {
+    CALL_BUDGET_STOPS.load(Ordering::Relaxed)
+}
+
+/// Is a per-call budget enforced at all? A load for the canary when the
+/// Kconfig is on.
+#[inline(always)]
+fn budget_on() -> bool {
+    BUDGET_ON && !CANARY_BUDGET_OFF.load(Ordering::Relaxed)
+}
+
+/// The budget per call of the server in slot `idx`, counter ticks; 0 = none
+/// declared.
+#[inline]
+fn call_limit(idx: usize) -> u64 {
+    match super::classes::sc_of(idx).map(|sc| sc.call_budget_us()) {
+        Some(us) if us != 0 => rt_core::us_to_ticks(us, azos_drv_sys::timebase::TIMER_FREQ),
+        _ => 0,
+    }
+}
+
+/// The key of the call slot `idx` serves, if it serves one.
+#[inline]
+fn call_key(idx: usize) -> Option<u64> {
+    let k = CALL_KEY_HOOK.get().map_or(u64::MAX, |h| h(idx));
+    (k != u64::MAX).then_some(k)
+}
+
+/// Has the proxy in slot `s` used up the budget of the call it serves? Costs a
+/// load of the server's scheduling context for a server that declares none.
+#[inline]
+fn call_is_over(s: usize) -> bool {
+    if !budget_on() {
+        return false;
+    }
+    let limit = call_limit(s);
+    if limit == 0 {
+        return false;
+    }
+    match call_key(s) {
+        Some(k) => rt_core::call_over(rt_core::CallMeter(CALL_METER[s].load(Ordering::Relaxed)), k, limit),
+        None => false,
+    }
+}
+
 /// Tell the server of a reservation that ran out under it ([`Owner::timeout_due`]).
 /// Called by the pick and the tick of `cpu` once its owner state is written
 /// and before a run-queue lock is taken; the hook wakes a port's waiters, as
@@ -411,6 +523,25 @@ fn flush_timeout(o: &mut Owner) {
     let holder = core::mem::replace(&mut o.timeout_due, usize::MAX);
     if let Some(hook) = PROXY_TIMEOUT_HOOK.get() {
         hook(holder);
+    }
+}
+
+/// Tell the server of a call that used up its per-call budget under a borrowed
+/// reservation ([`Owner::budget_due`]). Called where [`flush_timeout`] is.
+#[inline]
+fn flush_budget(o: &mut Owner) {
+    if o.budget_due == usize::MAX {
+        return;
+    }
+    let s = core::mem::replace(&mut o.budget_due, usize::MAX);
+    // The proxy no longer runs on the reservation: its run time is not charged
+    // to the holder from here (the next switch finds no reservation to book).
+    if o.cur == s {
+        o.cur = usize::MAX;
+    }
+    CALL_BUDGET_STOPS.fetch_add(1, Ordering::Relaxed);
+    if let Some(hook) = CALL_BUDGET_HOOK.get() {
+        hook(s, o.budget_spent, o.budget_limit);
     }
 }
 
@@ -482,7 +613,18 @@ unsafe fn arm(cpu: usize, now: u64) {
     if CBS_ON && o.cur < MAX_TASKS {
         let r = unsafe { res(cpu, o.cur_slot) };
         if !r.throttled {
-            at = at.min(o.cur_since.saturating_add(r.budget).max(now.saturating_add(1)));
+            let mut run = r.budget;
+            // A proxy is also bounded by what is left of its call's budget.
+            if budget_on() && is_proxy_run(cpu, o) {
+                let limit = call_limit(o.cur);
+                if limit != 0 {
+                    if let Some(k) = call_key(o.cur) {
+                        let m = rt_core::CallMeter(CALL_METER[o.cur].load(Ordering::Relaxed));
+                        run = rt_core::proxy_run_bound(run, m, k, limit);
+                    }
+                }
+            }
+            at = at.min(o.cur_since.saturating_add(run).max(now.saturating_add(1)));
         }
     }
     for (k, _) in set_iter(cpu) {
@@ -499,6 +641,24 @@ unsafe fn arm(cpu: usize, now: u64) {
     }
 }
 
+/// The task running on this hart has just taken a call under a reply warrant
+/// with a deadline (`azos_syscall::ipc_v2::sys_ipc_accept_v2`): if it is a proxy
+/// on a reservation, the call's budget bounds this run from here, so the
+/// enforcement instant is armed again. Before the accept the server held no
+/// warrant, so the dispatch that put it on the reservation could not name the call.
+pub fn call_began() {
+    if !budget_on() {
+        return;
+    }
+    use azos_arch::Interrupts as _;
+    let s = azos_arch::ARCH.disable_all();
+    let cpu = crate::smp::current_cpu_id();
+    if cpu < ncpu() && active(cpu) {
+        unsafe { arm(cpu, now()) };
+    }
+    azos_arch::ARCH.restore(s);
+}
+
 /// Re-arm after something reprogrammed this hart's comparator (the idle
 /// boundary's `set_next_tick_tickless`): a throttled reservation or an
 /// exhausted window must not be slept past.
@@ -509,6 +669,33 @@ pub(super) unsafe fn rearm(cpu: usize) {
     }
 }
 
+/// Is the task running on `cpu` a proxy on a reservation (its slot's holder is
+/// another task)?
+#[inline]
+fn is_proxy_run(cpu: usize, o: &Owner) -> bool {
+    let holder = set_of(cpu)[o.cur_slot].load(Ordering::Relaxed);
+    holder != o.cur && holder < MAX_TASKS
+}
+
+/// `elapsed` ticks of the proxy `o.cur` on the call it serves: added to the
+/// call's total, and the proxy marked for a notice when the total is its budget.
+#[inline]
+fn charge_call(o: &mut Owner, elapsed: u64) {
+    let limit = call_limit(o.cur);
+    if limit == 0 {
+        return;
+    }
+    let Some(key) = call_key(o.cur) else { return };
+    let before = rt_core::CallMeter(CALL_METER[o.cur].load(Ordering::Relaxed));
+    let after = before.charge(key, elapsed);
+    CALL_METER[o.cur].store(after.0, Ordering::Relaxed);
+    if rt_core::call_over(after, key, limit) && !rt_core::call_over(before, key, limit) {
+        o.budget_due = o.cur;
+        o.budget_spent = after.spent(key);
+        o.budget_limit = limit;
+    }
+}
+
 /// Charge the running reservation of `cpu` up to `now`. With `running`, a
 /// budget that ran out is an overrun (exhaust: throttle or postpone).
 /// Returns whether it ran out.
@@ -516,6 +703,9 @@ pub(super) unsafe fn rearm(cpu: usize) {
 unsafe fn charge_cur(cpu: usize, o: &mut Owner, now: u64, running: bool) -> bool {
     let r = unsafe { res(cpu, o.cur_slot) };
     let ran = now.saturating_sub(o.cur_since);
+    if budget_on() && is_proxy_run(cpu, o) {
+        charge_call(o, ran);
+    }
     o.cur_since = now;
     let (out, exhausted) = match (CBS_ON, running) {
         (false, _) => (false, false),
@@ -661,6 +851,7 @@ pub(super) unsafe fn pick_begin(cpu: usize, prev: usize) {
     unsafe { refresh_set(cpu, now) };
     sync_flags(cpu, o);
     flush_timeout(o);
+    flush_budget(o);
 }
 
 /// The RT state of one pick, read under `CPU_LOCKS[cpu]`: whether the band
@@ -882,7 +1073,7 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
     }
     let mut cur_res: Option<(u32, u64)> = None;
     if o.cur < MAX_TASKS && o.cur == cur_idx {
-        if unsafe { charge_cur(cpu, o, now, true) } {
+        if unsafe { charge_cur(cpu, o, now, true) } || o.budget_due != usize::MAX {
             preempt = true;
         }
         let r = unsafe { res(cpu, o.cur_slot) };
@@ -952,6 +1143,7 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
     sync_flags(cpu, o);
     unsafe { arm(cpu, now) };
     flush_timeout(o);
+    flush_budget(o);
     preempt
 }
 

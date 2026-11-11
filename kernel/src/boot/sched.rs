@@ -292,6 +292,11 @@ pub(crate) fn install_sched_hooks() {
     if canary!("ipc-late-canary") {
         azos_syscall::ipc_v2::canary_late_off();
     }
+    // Runtime canary: a server's budget per call is not enforced; the
+    // reservation it runs on is throttled instead.
+    if canary!("ipc-budget-canary") {
+        azos_sched::rt::canary_budget_off();
+    }
     // The kernel's call by name is made under containment whatever it does.
     if canary!("kcall-contain-skip") {
         azos_syscall::ipc_v2::canary_contain_skip();

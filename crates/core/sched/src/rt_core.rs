@@ -662,6 +662,53 @@ pub fn proxy_chain(
     None
 }
 
+/// Canary `ipc-budget-canary`: a server's per-call budget is never over (the
+/// donation is never stopped).
+const CALL_BUDGET_ON: bool = !cfg!(feature = "ipc-budget-canary");
+
+/// What a proxy has spent on the call it is serving, counter ticks: the
+/// low 32 bits of the call's handle (its key: a new call is a new key, and
+/// starts from nothing) and the ticks spent, saturating, in one word so a reader
+/// on another hart never sees a key with another call's total. Accumulated
+/// across the runs of a server that is switched away and back, which is what
+/// makes it a per-call bound and not a per-run one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CallMeter(pub u64);
+
+impl CallMeter {
+    /// Nothing metered: no call has spent anything.
+    pub const NONE: CallMeter = CallMeter(0);
+
+    /// The ticks spent on the call keyed `key`: none for another call's total.
+    pub const fn spent(self, key: u64) -> u64 {
+        if self.0 >> 32 == key & 0xFFFF_FFFF { self.0 & 0xFFFF_FFFF } else { 0 }
+    }
+
+    /// `elapsed` more ticks on the call keyed `key`.
+    pub const fn charge(self, key: u64, elapsed: u64) -> CallMeter {
+        let total = self.spent(key).saturating_add(elapsed);
+        let total = if total > 0xFFFF_FFFF { 0xFFFF_FFFF } else { total };
+        CallMeter((key & 0xFFFF_FFFF) << 32 | total)
+    }
+}
+
+/// Has the call keyed `key` used up its server's `limit` ticks (0 = no per-call
+/// budget)? At the limit itself, which is the instant the enforcement is armed
+/// for.
+pub const fn call_over(m: CallMeter, key: u64, limit: u64) -> bool {
+    CALL_BUDGET_ON && limit != 0 && m.spent(key) >= if limit > 0xFFFF_FFFF { 0xFFFF_FFFF } else { limit }
+}
+
+/// The ticks the proxy running on a reservation with `res_left` ticks of budget
+/// may run before the next enforcement instant: the reservation's own, or what
+/// is left of the call's per-call budget (`limit`, 0 = none), whichever is
+/// sooner. At least 1, so the instant is never the one that is passing.
+pub const fn proxy_run_bound(res_left: u64, m: CallMeter, key: u64, limit: u64) -> u64 {
+    let call_left = if limit == 0 || !CALL_BUDGET_ON { u64::MAX } else { limit.saturating_sub(m.spent(key)) };
+    let b = if res_left < call_left { res_left } else { call_left };
+    if b == 0 { 1 } else { b }
+}
+
 /// Microseconds to counter ticks at `freq` Hz, rounded up (a reservation is
 /// never shorter than declared). Saturating.
 #[inline]

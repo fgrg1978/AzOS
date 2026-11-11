@@ -978,9 +978,18 @@ pub const PORT_EVENT_PRESSURE: u8 = 7;
 /// endpoint was bound with, its code `Canceled` (the caller withdrew: it was
 /// killed or exited, and a reply finds the call over) or `TimedOut` (the
 /// budget the caller lent ran out while the server worked on it: it now runs
-/// at its own priority, and the deadline is likely missed). One event each
-/// time; the port's bounded queue drops one that finds it full.
+/// at its own priority, and the deadline is likely missed) or
+/// [`CALL_NOTICE_BUDGET`] (the call used up the budget per call the server
+/// declares: the caller's reservation no longer pays for it, the server runs at
+/// its own priority, and the caller keeps the rest of its budget). One event
+/// each time; the port's bounded queue drops one that finds it full.
 pub const PORT_EVENT_CALL_NOTICE: u8 = 8;
+
+/// The code of a [`PORT_EVENT_CALL_NOTICE`] for a call that used up its
+/// server's budget per call (`call_budget_us` of its row): `ETIMEDOUT` with bit
+/// 15 set, so a server that tests for a lent reservation that ran out does not
+/// read it as one.
+pub const CALL_NOTICE_BUDGET: u16 = 0x8000 | 110;
 
 /// Event source type: a call is queued on the bound endpoint
 /// ([`PORT_SRC_CALLS`]); `source_id` is the endpoint capability's handle.

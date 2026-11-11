@@ -16,6 +16,12 @@
 //!   call gives its caller `MSG_LATE` and writes one `call-admission` record
 //!   (verdict Admit, kind ALT_LATE); an answer in time carries neither.
 //!   Canary `canary=ipc-late-canary`: no answer is late, `not ok`.
+//! * `ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget`: a root
+//!   with a reservation of 8 ms in 40 ms calls a passive server (2 ms per call)
+//!   that works for 10 ms: the donation stops at the server's budget, one record
+//!   is written, and the root is answered long before its reservation would have
+//!   been replenished. Canary `canary=ipc-budget-canary`: the server spends the
+//!   root's whole reservation and the root is throttled, `not ok`.
 //! * `ipc_chain_server_death_ends_the_warrant`: a server dies holding the
 //!   warrant of a deadline call: the caller gets `-EPEERDIED` and the dead
 //!   server holds no live warrant.
@@ -344,4 +350,155 @@ azos_ktest::ktest_late! {
         }
         Ok(())
     }
+}
+
+// ── A passive server's per-call budget ──────────────────────────────────────
+
+const BUD_EP: &[u8] = b"r1.budget";
+/// The server's budget per call, microseconds, and how long it works on a call.
+const BUD_CALL_US: u64 = 2_000;
+const BUD_SPIN_US: u64 = 10_000;
+/// In the real-time band, above every fair task of the hart.
+const BUD_SERVER_PRIO: u32 = 8;
+
+static BUD_READY: AtomicBool = AtomicBool::new(false);
+static BUD_SERVER_DONE: AtomicBool = AtomicBool::new(false);
+static BUD_RC: AtomicI64 = AtomicI64::new(NOT_YET);
+/// Nanoseconds the root's call took.
+static BUD_ELAPSED_NS: AtomicU64 = AtomicU64::new(0);
+static BUD_ROOT: AtomicU64 = AtomicU64::new(0);
+static BUD_T_ACCEPT: AtomicU64 = AtomicU64::new(0);
+static BUD_T_SPUN: AtomicU64 = AtomicU64::new(0);
+static BUD_T0: AtomicU64 = AtomicU64::new(0);
+static BUD_LEFT_BEFORE: AtomicU64 = AtomicU64::new(0);
+static BUD_LEFT_AFTER: AtomicU64 = AtomicU64::new(0);
+/// The counter-offer of a refused call: its kind and the low half of its value.
+static BUD_REFUSAL: AtomicU64 = AtomicU64::new(0);
+
+/// A passive server (a budget per call, no reservation) that works on every
+/// call for `BUD_SPIN_US` without sleeping.
+fn bud_server(_: usize) {
+    let me = azos_sched::current_task_tid();
+    if let Some(sc) = azos_sched::idx_for_tid(me).and_then(azos_sched::classes::sc_of) {
+        sc.set_call_budget(BUD_CALL_US);
+    }
+    if !serve(BUD_EP) {
+        return;
+    }
+    BUD_READY.store(true, Ordering::Release);
+    let mut m = MsgDesc::default();
+    let mut out = SyscallOut::new();
+    let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+    if h < 0 {
+        return;
+    }
+    BUD_T_ACCEPT.store(now_ns(), Ordering::Relaxed);
+    let per_us = (azos_drv_sys::timebase::TIMER_FREQ / 1_000_000).max(1);
+    let until = azos_drv_sys::timebase::now() + BUD_SPIN_US * per_us;
+    while azos_drv_sys::timebase::now() < until {
+        core::hint::spin_loop();
+    }
+    BUD_T_SPUN.store(now_ns(), Ordering::Relaxed);
+    let r = desc(0x300, 0);
+    dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    BUD_SERVER_DONE.store(true, Ordering::Release);
+}
+
+/// The root: a hard reservation of 8 ms in 40 ms, which one call to the server
+/// (10 ms of work) would use up if the server ran on it throughout. The numbers
+/// are large against the cost of a call on an emulated hart (the root's own
+/// path through the call takes a millisecond or two of its budget): these tests
+/// run in real time.
+fn bud_root(_: usize) {
+    use azos_sched::rt::{self, Reservation};
+    let me = azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX);
+    let r = Reservation { runtime_us: 8_000, period_us: 40_000, deadline_us: 0, hard: true, cpu_mask: 1, band: false, level: PRIO };
+    if rt::reserve(me, r).is_err() {
+        BUD_RC.store(-12346, Ordering::Release);
+        return;
+    }
+    let Some(ep) = client_cap(BUD_EP) else {
+        BUD_RC.store(-12345, Ordering::Release);
+        return;
+    };
+    // A reservation is refreshed at a wake only when its period has passed (or
+    // the budget left is too much for the time left): what the task spent since
+    // `reserve` (this very function's logging) would still be charged. Sleep a
+    // period, so the call is made with the budget and the deadline of a full one.
+    sleep_ms(45);
+    BUD_ROOT.store(azos_sched::current_task_tid() as u64, Ordering::Release);
+    BUD_LEFT_BEFORE.store(rt::running_reservation(me).map_or(u64::MAX, |(l, _)| l), Ordering::Relaxed);
+    let t0 = now_ns();
+    BUD_T0.store(t0, Ordering::Relaxed);
+    let mut m = desc(1, t0 + 200_000_000);
+    let mut out = SyscallOut::new();
+    let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    BUD_ELAPSED_NS.store(now_ns() - t0, Ordering::Relaxed);
+    BUD_LEFT_AFTER.store(rt::running_reservation(me).map_or(u64::MAX, |(l, _)| l), Ordering::Relaxed);
+    BUD_REFUSAL.store(m.words[1] << 32 | (m.words[2] & 0xFFFF_FFFF), Ordering::Relaxed);
+    BUD_RC.store(rc, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget() {
+        if !azos_limits::IPC_CALL_BUDGET_ENFORCE {
+            return Err("Kconfig IPC_CALL_BUDGET_ENFORCE is off in this ktest kernel");
+        }
+        let (stops_before, records_before) = (azos_sched::rt::call_budget_stops(), budget_records());
+        // The server runs above the test runner (and every fair task) once it is no
+        // longer on the root's reservation: at the runner's priority it would wait for
+        // the runner's sleep.
+        azos_sched::task_create_affinity("r1-bud-srv", bud_server, 0, BUD_SERVER_PRIO, 0);
+        crate::ktest::wait("the server never claimed its endpoint", || BUD_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("r1-bud-root", bud_root, 0, PRIO, 0);
+        crate::ktest::wait("the call was never answered", || BUD_RC.load(Ordering::Acquire) != NOT_YET)?;
+        match BUD_RC.load(Ordering::Acquire) {
+            0 => {}
+            -12346 => return Err("the root's reservation was refused"),
+            rc => {
+                azos_drv_sys::kprintln!("# r1-budget: the root's call returned {} (offer kind/value {:#x})", rc, BUD_REFUSAL.load(Ordering::Relaxed));
+                return Err("the call was not answered");
+            }
+        }
+        crate::ktest::wait("the server never finished", || BUD_SERVER_DONE.load(Ordering::Acquire))?;
+        if azos_sched::rt::call_budget_stops() != stops_before + 1 {
+            return Err("the donation to the server was not stopped when the call used its budget");
+        }
+        let elapsed_ms = BUD_ELAPSED_NS.load(Ordering::Relaxed) / 1_000_000;
+        if elapsed_ms >= 30 {
+            let t0 = BUD_T0.load(Ordering::Relaxed);
+            azos_drv_sys::kprintln!("# r1-budget: the root's call took {} ms; budget left before {} after {} ticks; server accepted at {} us, spun until {} us",
+                elapsed_ms, BUD_LEFT_BEFORE.load(Ordering::Relaxed), BUD_LEFT_AFTER.load(Ordering::Relaxed),
+                BUD_T_ACCEPT.load(Ordering::Relaxed).saturating_sub(t0) / 1000, BUD_T_SPUN.load(Ordering::Relaxed).saturating_sub(t0) / 1000);
+
+            return Err("the root's call waited for its reservation to be replenished: it was throttled for the server's work");
+        }
+        if budget_records() != records_before + 1 {
+            return Err("the stop did not write exactly one record");
+        }
+        let mut spent_ok = false;
+        azos_decision::for_each(|r| {
+            spent_ok |= r.rule == azos_decision::Rule::CallAdmission as u8
+                && r.verdict == azos_decision::Verdict::Admit as u8
+                && r.n[2] >> 32 == azos_syscall::ipc_deadline::ALT_BUDGET
+                && r.n[0] == BUD_CALL_US
+                && r.n[1] >= BUD_CALL_US
+                && r.n[1] < 4 * BUD_CALL_US;
+        });
+        if spent_ok { Ok(()) } else { Err("the record does not carry the budget and a spent time just past it") }
+    }
+}
+
+/// Admit records of kind `ALT_BUDGET` in the ring.
+fn budget_records() -> usize {
+    let mut n = 0;
+    azos_decision::for_each(|r| {
+        if r.rule == azos_decision::Rule::CallAdmission as u8
+            && r.verdict == azos_decision::Verdict::Admit as u8
+            && r.n[2] >> 32 == azos_syscall::ipc_deadline::ALT_BUDGET
+        {
+            n += 1;
+        }
+    });
+    n
 }

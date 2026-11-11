@@ -1795,6 +1795,14 @@ pub fn move_hold(from: usize, to: usize, to_tid: u32, handle: u64) {
     hold(to, to_tid, handle);
 }
 
+/// The endpoint and the caller of the unanswered call `handle` names.
+pub fn endpoint_and_caller(handle: u64) -> Option<(usize, u32)> {
+    let i = handle_rec(handle)?;
+    let r = rec(i);
+    let t = r.tag.load(Ordering::Acquire);
+    (tag_state(t) == S_ACCEPTED && tag_gen(t) == handle_gen(handle)).then(|| (tag_ep(t), r.caller.load(Ordering::Relaxed)))
+}
+
 /// The warrant the task in slot `slot` (TID `holder`) works under: what a
 /// call it makes is held to. One load when it never accepted a deadline call.
 #[inline(always)]

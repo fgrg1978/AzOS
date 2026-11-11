@@ -524,6 +524,27 @@ pub fn proxy_timed_out(holder: usize) {
     }
 }
 
+/// The key of the call the server in slot `slot` is working on under a reply
+/// warrant with a deadline (the handle of the warrant), or `u64::MAX` when it
+/// works on none: what the scheduler meters a proxy's per-call budget by
+/// (`azos_sched::rt::set_call_key_hook`). Lock-free.
+pub fn call_key_of(slot: usize) -> u64 {
+    let Some(tid) = azos_sched::tid_for_idx(slot) else { return u64::MAX };
+    match ep_queue::held(slot, tid) {
+        ep_queue::Held::Live { handle, .. } => handle,
+        _ => u64::MAX,
+    }
+}
+
+/// The call the server in slot `slot` works under a warrant with a deadline:
+/// its endpoint, its handle and its caller's TID (`None` when it works on none).
+pub fn in_service_of(slot: usize) -> Option<(usize, u64, u32)> {
+    let tid = azos_sched::tid_for_idx(slot)?;
+    let ep_queue::Held::Live { handle, .. } = ep_queue::held(slot, tid) else { return None };
+    let (ep, caller) = ep_queue::endpoint_and_caller(handle)?;
+    Some((ep, handle, caller))
+}
+
 /// Complete every call queued on endpoint slot `i` or in service there with
 /// `code` (`PeerDied` when its server `server` died, `Revoked` when the
 /// endpoint was destroyed), waking each caller. `endpoint.rs` calls this

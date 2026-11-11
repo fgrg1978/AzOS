@@ -98,6 +98,30 @@ config IPC_DEADLINE_CHAIN
       generation, the warrant a task works under, and the count), 1,600 B at
       64 tasks. No instruction on the register-form call path.
 
+config IPC_CALL_BUDGET_ENFORCE
+    bool "IPC: a server's budget per call bounds the reservation it runs on"
+    depends on IPC_DEADLINE_CHAIN
+    default y
+    help
+      crates/core/sched/src/rt.rs (the dispatch tail and the proxy walk),
+      crates/core/sched/src/rt_core.rs (CallMeter). A passive server declares
+      the time one call may take (call_budget_us of its topology row) and, while
+      it works on a call with a deadline, runs on its caller's reservation
+      (proxy execution). The scheduler meters each such call: every run of the
+      server on the caller's reservation is added to the call's total, the
+      timer is armed for the sooner of the reservation's budget and the call's,
+      and when the call has used its budget the donation stops: the server runs
+      at its own priority from then on, and what is left of the caller's budget
+      stays with it. The server is told (a notice on its endpoint with code
+      CALL_NOTICE_BUDGET) and one decision record is written (verdict Admit,
+      kind 2). Without it the budget is only admitted against: a server that
+      works longer than it declared spends the caller's whole reservation, and
+      the caller is throttled for it.
+      Runtime canary `canary=ipc-budget-canary` turns it off for one boot.
+      Cost: 8 B of RAM per task slot (the meter), 512 B at 64 tasks, and a few
+      instructions in the dispatch tail while a proxy runs on a reservation;
+      none for a task without one. No instruction on the register-form call path.
+
 config IPC_LABELS
     bool "IPC: provenance labels, and the effect gate's meet over them"
     default y if !HWCLASS_EMBEDDED

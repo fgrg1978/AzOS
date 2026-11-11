@@ -204,6 +204,29 @@ a late answer. What a late answer is worth is the caller's business: a control
 loop drops the sample, a file server ignores the flag. A server cannot set the
 flag; a register-form reply, which carries no deadline, never has it.
 
+**A server's budget per call is enforced.** A passive server (no reservation;
+`call_budget_us` in its topology row) runs on its caller's reservation while it
+works on a call with a deadline (proxy execution, [scheduler.md](scheduler.md)).
+Admission only checks that the budget fits; Kconfig `IPC_CALL_BUDGET_ENFORCE`
+makes the scheduler hold the server to it. Each run of the server on the
+caller's reservation is added to the call's total, the one-shot timer is armed
+for the sooner of the reservation's budget and the call's, and when the call has
+used its budget:
+
+* the donation stops: the server runs at its own priority from then on, and the
+  reservation's remaining budget stays with its holder, who is not throttled
+  for work the server chose to do;
+* the server gets a `PORT_EVENT_CALL_NOTICE` on its endpoint with code
+  `CALL_NOTICE_BUDGET`, and one `call-admission` record (verdict Admit, kind 2,
+  numbers budget and time spent in microseconds, server) is written.
+
+The holder stays blocked until the answer, the cancel or `-EPEERDIED`: what the
+kernel keeps is the holder's budget, not its deadline. If the ceiling has passed
+when the answer comes, the answer carries `MSG_LATE`. The protection of a root
+against a server that hoards is therefore the server's row (the budget it
+declares, and `on_failure`), the notice and the record, and the bound: a server
+cannot drain more than the one call's budget from a reservation.
+
 A server that dies holding the warrant completes the call `-EPEERDIED` as
 before, and the ceiling dies with the call record; a thread the warrant is
 delegated to works under it from then on, and the thread that gave it away no
