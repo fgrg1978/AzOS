@@ -69,7 +69,7 @@ SELF = "tools/lint/tools_layout.py"
 ROLES = {
     "build": [
         "busybox_cc.sh", "defconfig_menu.py", "export_kernel_consts.py", "fetch.py", "gen_config_index.py", "gen_feature_matrix.py",
-        "gen_userspace_kconfig.py", "hyp_mon.sh", "kconfig_dropped.py", "kconfig_to_cargo.py", "lx_device_table.py", "lx_kbuild/", "lx_module_map.py",
+        "gen_userspace_kconfig.py", "hyp_mon.sh", "kconfig_dropped.py", "kconfig_to_cargo.py", "lx_device_table.py", "lx_kbuild/", "lx_module_map.py", "gen_domain_matrix.py",
         "make_help.txt", "micro_topology.py", "module_hashes.py", "prune_build.py", "relibc_build.sh",
         "relibc_cc.sh", "sdk_build.py", "sdk_cargo.py", "sdk_std.py", "syscall_defs.py", "test_gen_userspace_kconfig.py",
         "test_kconfig_to_cargo.py", "test_sdk_build.py", "test_preset_prompt.py", "test_user_isa.py", "third_party_fetch.sh", "user_link_args.py",
@@ -91,7 +91,7 @@ ROLES = {
         "mmio_accessors.py", "qemu_accel_lint.py", "mmio_accessors.tsv", "net_batch_bound_check.py", "pt_writes_lint.py", "pt_writes.tsv", "bti_pads_lint.py", "bti_pads.tsv",
         "chip_source_check.py", "claims_check.sh", "doc_lint.py", "elf_page_perms.py", "extension_lint.py", "kconfig_lint.py",
         "host_paths_lint.py", "lx_license_lint.py", "lx_limits.py", "lx_limits.tsv", "out_dir_lint.py", "req_trace.py", "size_budget.py", "size_budget.tsv", "public_docs_lint.py", "public_docs_lint.tsv", "safety_core_trace.py", "safety_core.tsv", "safety_core_reviews.tsv", "host_cfg_features.py", "native_not_unix.py", "native_not_unix.tsv",
-        "spdx_headers.py", "stack_chain.py", "stack_frames.py", "stack_scrub_check.py", "tcb_check.sh", "third_party_versions.py", "tools_layout.py", "comment_ratio.py", "comment_ratio.tsv", "test_names.py", "test_names.tsv",
+        "spdx_headers.py", "stack_chain.py", "stack_frames.py", "stack_scrub_check.py", "tcb_check.sh", "third_party_versions.py", "tools_layout.py", "comment_ratio.py", "comment_ratio.tsv", "test_names.py", "test_names.tsv", "domain_scope.tsv", "domain_scope_lint.py",
         "trap_lint.py", "unsafe_budget.py", "unsafe_budget.tsv", "user_entry_lint.py", "user_stacks.py",
         "x86_64_simd_free_check.sh",
     ],

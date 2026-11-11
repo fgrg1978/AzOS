@@ -6,9 +6,9 @@
 Run it in a merge that stopped on conflicts; it settles the files below and
 leaves every other conflict alone (exit 1 if any remains). It never commits.
 
-  Documentation/config.md, Documentation/os-feature-matrix.md
+  Documentation/config.md, Documentation/os-feature-matrix.md, Documentation/domain-matrix.md
         functions of the tree: regenerated (tools/build/gen_config_index.py,
-        tools/build/gen_feature_matrix.py)
+        tools/build/gen_feature_matrix.py, tools/build/gen_domain_matrix.py)
   tools/gate/gate_rows.tsv
         merged row by row (a row added, dropped or re-tiered on either side
         stays so; deps, which are globs, are the union), then normalised with
@@ -28,7 +28,8 @@ import sys
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 DOCS = {"Documentation/config.md": "tools/build/gen_config_index.py",
-        "Documentation/os-feature-matrix.md": "tools/build/gen_feature_matrix.py"}
+        "Documentation/os-feature-matrix.md": "tools/build/gen_feature_matrix.py",
+        "Documentation/domain-matrix.md": "tools/build/gen_domain_matrix.py"}
 ROWS = "tools/gate/gate_rows.tsv"
 BUDGETS = ("tools/lint/unsafe_budget.tsv", "tools/lint/size_budget.tsv")
 
