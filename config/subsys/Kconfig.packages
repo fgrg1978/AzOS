@@ -162,6 +162,27 @@ config PKG_INDEX_MAX_ENTRIES
       RAM) and the kernel's boot-time apply reads it into the heap while it
       applies packages, at most PKG_INDEX_MAX_ENTRIES x 256 B.
 
+config FS_PKG_DIR_RESERVED
+    bool "Only the package installer's own tree may change /fat/PKG"
+    depends on USERSPACE_PKGD
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_GENERIC
+    help
+      The installer (PKGD.ELF) keeps its state in /fat/PKG on the boot
+      volume: staged packages, its journal, the stored index with the serial
+      the next index is held to, the restore points and the list of those the
+      kernel deletes at the next boot, and the source rows with the pins it
+      fetches from. The signed package is what gates an install, but the
+      state around it decides what is rolled back, deleted and fetched from.
+      Another row that holds a write tree on /fat (the shell and the file
+      tools do) also reaches /fat/PKG, because a tree covers everything
+      beneath its root. With this on, a change under /fat/PKG (create, remove,
+      rename, truncate, or an open for writing) is covered only by a tree
+      whose root is /fat/PKG or deeper, which only the installer's signed row
+      holds; reading is not restricted. The shell and the tools can no longer
+      rewrite the installer's state, whoever started them.
+
+      On in every preset that carries the installer.
+
 config PKG_TLS13_ONLY
     bool "The installer's HTTPS package source speaks TLS 1.3 only"
     depends on USERSPACE_PKGD

@@ -52,6 +52,9 @@ dma-ring3-unconfined-canary = ["azos_ipc/dma-ring3-unconfined-canary"]
 # `dma_bind.rs`'s canary: a map whose flush failed twice is unpinned
 # (`a_map_the_unit_did_not_confirm_keeps_its_frames_and_parks_the_device` goes red).
 dma-map-unpin-canary = ["azos_ipc/dma-map-unpin-canary"]
+# `file_cap.rs` `trees_covering_for_write`: a tree wider than /fat/PKG covers it, so
+# `only_a_tree_rooted_at_the_installers_subtree_changes_it` goes red.
+reserved-subtree-canary = ["azos_ipc/reserved-subtree-canary"]
 # `dma_bind.rs`'s canary: a refused map writes no decision record
 # (`every_refused_ring3_map_is_recorded` goes red).
 dma-refusal-silent-canary = ["azos_ipc/dma-refusal-silent-canary"]

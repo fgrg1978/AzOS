@@ -199,6 +199,36 @@ pub fn trees_covering(path: &[u8], strict: bool) -> u32 {
     mask
 }
 
+/// The subtree of the boot volume the package installer owns: its staged
+/// packages, its journal, the index slot and the floors beside it, the
+/// snapshot-delete request the kernel reads at boot, the source rows with the
+/// pins. The installer's row grants a tree rooted exactly here.
+pub const PKG_STAGE_ROOT: &[u8] = b"/fat/PKG";
+
+/// [`trees_covering`] for an op that changes the tree. With Kconfig
+/// `FS_PKG_DIR_RESERVED` a change at or beneath [`PKG_STAGE_ROOT`] is covered
+/// only by a tree rooted there or deeper: a wider tree of another row (`/fat`,
+/// the shell's and the file tools') does not cover the installer's state, so
+/// no image but the one whose signed row names that subtree can rewrite it,
+/// whatever it is started by. Reads are not restricted.
+pub fn trees_covering_for_write(path: &[u8], strict: bool) -> u32 {
+    let mut mask = trees_covering(path, strict);
+    if !azos_limits::FS_PKG_DIR_RESERVED
+        || cfg!(feature = "reserved-subtree-canary")
+        || !tree_covers_path(PKG_STAGE_ROOT, path, false)
+    {
+        return mask;
+    }
+    let t = TREES.lock();
+    for i in 0..t.count {
+        let n = t.lens[i] as usize;
+        if mask & (1 << i) != 0 && !tree_covers_path(PKG_STAGE_ROOT, &t.paths[i][..n], false) {
+            mask &= !(1 << i);
+        }
+    }
+    mask
+}
+
 /// Is `resource` a tree whose bit is set in `mask` (from [`trees_covering`])?
 #[inline]
 pub const fn tree_in(resource: u32, mask: u32) -> bool {

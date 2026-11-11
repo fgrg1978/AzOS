@@ -16,6 +16,9 @@ writable-master-canary = []
 packages-call-unbadged-canary = []
 # Host canary (tests/host/cap-tests, topology-tests): a message moves a capability whose badge the kernel stamped.
 stamped-move-canary = []
+# Host canary (tests/host/syscall-tests): a tree wider than the installer's subtree covers it
+# although FS_PKG_DIR_RESERVED reserves it.
+reserved-subtree-canary = []
 # Host canary (tests/host/topology-tests): `irq.<selector>` mints a line a kernel device shares.
 irq-selector-shared-canary = []
 # Host canary (tests/host/topology-tests): an I/O port grant over a bus master's BAR skips the master policy.

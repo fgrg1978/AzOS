@@ -1586,7 +1586,11 @@ fn held_tree_for(
     use azos_ipc::cap::{targets::File, Cap};
     // The covering trees first, under the tree table's lock alone; then the
     // caller's capability table, under its own. Never both at once.
-    let mask = azos_ipc::file_cap::trees_covering(path, strict);
+    let mask = if need.contains(azos_abi::cap::CapPerms::WRITE) {
+        azos_ipc::file_cap::trees_covering_for_write(path, strict)
+    } else {
+        azos_ipc::file_cap::trees_covering(path, strict)
+    };
     if mask == 0 {
         return None;
     }

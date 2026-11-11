@@ -511,6 +511,65 @@ fn a_read_only_root_writes_only_beneath_a_write_tree() {
     ]);
 }
 
+/// **With `FS_PKG_DIR_RESERVED` a change under `/fat/PKG` is covered only by a
+/// tree rooted there or deeper.** A write tree on `/fat` (the shell's and the
+/// file tools') admits every entry of the volume but the installer's: the five
+/// tree ops and every changing open under `/fat/PKG`, and the directory itself
+/// as an entry, are refused before the filesystem sees them and recorded;
+/// reads are not restricted. A tree on `/fat/PKG` (the installer's row) admits
+/// its subtree whichever way the option is set. With the option off the wide
+/// tree covers it as it always did.
+///
+/// **Canary.** `reserved-subtree-canary`: the wide tree covers the subtree.
+#[test]
+fn only_a_tree_rooted_at_the_installers_subtree_changes_it() {
+    let _g = serial();
+    let _u = Uninstall;
+    let tid = 0x7A00_00B1;
+    let page = ring3(tid);
+    let root = dir(tid, "/", CapPerms::READ);
+    dir(tid, "/fat", CapPerms::RW);
+    let reserved = azos_limits::FS_PKG_DIR_RESERVED;
+    let want = |reserved: bool| if reserved { eacces() } else { FS_ANSWER };
+    let (a, b) = paths(page, b"fat/PKG/JOURNAL.BIN", b"fat/PKG/SNAPDEL.REQ");
+    assert_eq!(mkdirat(root, a), want(reserved));
+    assert_eq!(unlinkat(root, a), want(reserved));
+    assert_eq!(rmdirat(root, a), want(reserved));
+    assert_eq!(renameat(root, a, b), want(reserved));
+    assert_eq!(truncateat(root, a), want(reserved));
+    let (d, _) = paths(page, b"fat/PKG", b"");
+    assert_eq!(rmdirat(root, d), want(reserved), "the directory itself is the installer's too");
+    let open = |name: &[u8], flags: u64| {
+        let (n, _) = paths(page, name, b"");
+        super::sys_file_openat_typed(root, n, flags)
+    };
+    let want_open = |reserved: bool| if reserved { ecapperms() } else { FS_ANSWER };
+    assert_eq!(open(b"fat/PKG/SOURCE.CFG", O_WRONLY | O_TRUNC), want_open(reserved));
+    assert_eq!(open(b"fat/PKG/NEW.PKG", O_RDWR | O_CREAT), want_open(reserved));
+    assert_eq!(open(b"fat/PKG/SOURCE.CFG", 0), FS_ANSWER, "reading is not restricted");
+    // Everything else of the volume is the wide tree's, as before.
+    let (c, e) = paths(page, b"fat/A.TXT", b"fat/PKGX/B.TXT");
+    assert_eq!(unlinkat(root, c), FS_ANSWER);
+    assert_eq!(unlinkat(root, e), FS_ANSWER, "/fat/PKGX is not under /fat/PKG");
+    assert_eq!(open(b"fat/A.TXT", O_WRONLY | O_CREAT), FS_ANSWER);
+    let _ = calls();
+    let _ = seen();
+
+    // The installer's own row: a tree on /fat/PKG.
+    let tid = 0x7A00_00B2;
+    let page = ring3(tid);
+    let root = dir(tid, "/", CapPerms::READ);
+    dir(tid, "/fat/PKG", CapPerms::RW);
+    let (a, b) = paths(page, b"fat/PKG/JOURNAL.BIN", b"fat/PKG/SNAPDEL.REQ");
+    assert_eq!(unlinkat(root, a), FS_ANSWER);
+    assert_eq!(renameat(root, a, b), FS_ANSWER);
+    assert_eq!(truncateat(root, a), FS_ANSWER);
+    let (n, _) = paths(page, b"fat/PKG/NEW.PKG", b"");
+    assert_eq!(super::sys_file_openat_typed(root, n, O_WRONLY | O_CREAT), FS_ANSWER);
+    let (x, _) = paths(page, b"fat/A.TXT", b"");
+    assert_eq!(unlinkat(root, x), eacces(), "its tree is the subtree and nothing wider");
+}
+
 /// **A WRITE directory admits creating, truncating and writing; the
 /// filesystem is handed the capability's root and the name as given.** The
 /// join that keeps the name beneath the root is the filesystem's

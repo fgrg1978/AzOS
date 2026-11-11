@@ -38,6 +38,8 @@ dma-ring3-unconfined-canary = []
 # Host canary (tests/host/syscall-tests `mmio_map.rs`): a map whose flush failed twice is
 # unpinned and forgotten like a refused one, though the domain may still map it.
 dma-map-unpin-canary = []
+# Mirrors azos_ipc's: the pulled-in file_cap.rs lets a tree wider than /fat/PKG cover it.
+reserved-subtree-canary = []
 # Pulled-in source declares it (cap_store.rs `cell_source`); the cfg is kernel-only.
 cap-table-cross-type-canary = []
 # Pulled-in source declares it (cap_store.rs `grant_like`); only cap-tests uses it.
