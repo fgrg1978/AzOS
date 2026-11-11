@@ -86,7 +86,7 @@ pub use types::{
     EXPORTS_TOTAL, MAX_PEERS, PEER_NODES, PROXY_PREFIX, RPC_IMAGE, MAX_POLICIES, PolicyScope, PolicySpec, BuildId, LivepatchSpec, PatchIsa, MAX_LIVEPATCHES, DegradeSpec, MAX_DEGRADE_ROWS, ClockSpec, LeapEntry, LEAP_ENTRIES, PTP_DOMAIN_MAX, SwapSpec, VolumeFormat, VolumeSpec, LoginSpec, MAX_LOGINS, LOGIN_KEYS, MAX_SWAPS, MAX_VOLUMES, PARTITION_MAX, GuestSpec, MAX_GUESTS, GUEST_DEVICES, FirewallSpec, FwAction, FwDir, FwProto, IpAddr, IpPrefix, RouteSpec, MAX_FIREWALL_ROWS, MAX_ROUTES,
 };
 pub use types::{
-    dev_name_ok, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec,
+    dev_name_ok, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, LeaseFallback, LeaseRefusal, Axis, lease_fallback_ok,
     FieldbusKind, FieldbusSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, NicSpec, NumaSpec,
     RtcSpec, TsnSpec, UsbAuthorize, UsbSpec, UserSpec, USB_VOLUME_PATH, AUDIO_CHANNELS_MAX, AUDIO_RATE_HZ, GUEST_PASSTHROUGH,
     GUEST_STATIC_ALIGN, ISLAND_WAKE, MAX_ACTIVITIES, MAX_AUDIO, MAX_BOOT_STAGES, MAX_DISPLAYS, MAX_ENVELOPES,
@@ -146,6 +146,10 @@ pub enum AdmissionError {
     /// whose `driver` is too long, or that both refuses the device and names
     /// a driver for it.
     BadDevice,
+    /// A `[device.NAME]` row's effect lease is refused: coast on a gravity
+    /// axis, a lease missing its fallback or axis, or a fallback or axis with
+    /// no period (`LeaseRefusal`).
+    Lease(LeaseRefusal),
     /// A row with `abi = "linux"` declares a capability other
     /// than a file, socket, pipe or launch grant.
     LinuxRowHoldsHardware,

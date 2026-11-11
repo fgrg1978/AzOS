@@ -34,6 +34,10 @@ lx-server = []
 # go red.
 lx-row-caps-canary = []
 default = []
+# Kconfig EFFECT_LEASES: a `[device.*]` row may declare `lease_period_us`,
+# `fallback` and `axis` (effect leases, Documentation/design/effect-leases.md).
+# Off: those keys are refused with `ParseError::LeaseKeysOff`.
+effect-leases = []
 # The QEMU machines' hardware bus rows (`builder::BUILTIN_DEVICE_ROWS`): the
 # virtio-mmio and virtio-pci devices, the NVMe controller and the xHCI host
 # controller the QEMU kernel's drivers bind. A board image lists its own hardware. The kernel's `qemu`

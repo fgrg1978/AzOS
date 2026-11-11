@@ -1114,6 +1114,33 @@ pub struct PipelineSpec<'a> {
     pub dma_pages: u32,
 }
 
+/// Why an effect lease's row was refused (`AdmissionError::Lease`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LeaseRefusal {
+    /// `fallback = "coast"` on `axis = "gravity"`: letting go drops the load.
+    CoastOnGravity,
+    /// `lease_period_us` without `fallback` or without `axis`.
+    Incomplete,
+    /// `fallback` or `axis` without `lease_period_us`.
+    NoPeriod,
+}
+
+impl LeaseRefusal {
+    /// The number the refusal's decision record carries as its reason.
+    pub const fn why(self) -> u64 {
+        match self {
+            LeaseRefusal::CoastOnGravity => 7,
+            LeaseRefusal::Incomplete => 8,
+            LeaseRefusal::NoPeriod => 9,
+        }
+    }
+}
+
+/// Is `fallback` a safe answer for `axis`? Coast is not, for a gravity axis.
+pub const fn lease_fallback_ok(axis: Axis, fallback: LeaseFallback) -> bool {
+    !matches!((axis, fallback), (Axis::Gravity, LeaseFallback::Coast))
+}
+
 /// One `[device.NAME]` row (CAPS.TOML format 6): a selector for hardware the
 /// bus detects and what the topology says about it.
 #[derive(Clone, Copy, Debug)]
@@ -1143,6 +1170,14 @@ pub struct DeviceSpec<'a> {
     /// reversible effect (same alphabet as `safe_state`); a saga step is
     /// admitted together with it. Empty for none. Consumed by B2-SAGA (W17).
     pub compensate: MaybeStr<'a>,
+    /// `lease_period_us = N` (format 7, Kconfig `EFFECT_LEASES`): the effect
+    /// is a lease the holder renews every `N` microseconds. `0`: none.
+    pub lease_period_us: u64,
+    /// `fallback = "brake" | "hold" | "coast"`: the Safe op the kernel drives
+    /// when the lease lapses. Present with the period.
+    pub lease_fallback: Option<LeaseFallback>,
+    /// `axis = "linear" | "rotary" | "gravity"`. Present with the period.
+    pub axis: Option<Axis>,
 }
 
 impl<'a> DeviceSpec<'a> {
@@ -1156,6 +1191,9 @@ impl<'a> DeviceSpec<'a> {
             safe_state: MaybeStr::from_bytes(&[]),
             commit_ns: 0,
             compensate: MaybeStr::from_bytes(&[]),
+            lease_period_us: 0,
+            lease_fallback: None,
+            axis: None,
         }
     }
 }
@@ -2102,6 +2140,33 @@ word_enum! {
         Mic = "mic",
         /// Reading the camera: a task's first `Frame::next` (`azos_devif::frame`).
         Cam = "cam",
+    }
+}
+
+word_enum! {
+    /// The Safe op a lapsed effect lease drives (`fallback` of a `[device.NAME]`
+    /// row). Every word is Safe class: there is no word for an op that moves
+    /// the device away from its safe state.
+    LeaseFallback {
+        /// Brake: actively hold the axis stopped.
+        Brake = "brake",
+        /// Hold the axis at its position (a servo's position hold).
+        Hold = "hold",
+        /// Let go: the drive stops driving and the axis runs free.
+        Coast = "coast",
+    }
+}
+
+word_enum! {
+    /// What the axis a leased effect drives is loaded by (`axis` of a
+    /// `[device.NAME]` row).
+    Axis {
+        /// A linear axis that gravity does not move.
+        Linear = "linear",
+        /// A rotary axis that gravity does not move.
+        Rotary = "rotary",
+        /// An axis gravity moves when the drive lets go (a lift, an arm joint).
+        Gravity = "gravity",
     }
 }
 
@@ -3289,6 +3354,21 @@ impl<'a> Topology<'a> {
             || (!spec.admit
                 && (!spec.safe_state.is_empty() || spec.commit_ns != 0 || !spec.compensate.is_empty()))
         {
+            return Err(AdmissionError::BadDevice);
+        }
+        // A lease is a period, a Safe fallback and the axis it drives, all or
+        // none; letting go of a gravity axis is not a fallback.
+        match (spec.lease_period_us != 0, spec.lease_fallback, spec.axis) {
+            (false, None, None) => {}
+            (false, _, _) => return Err(AdmissionError::Lease(LeaseRefusal::NoPeriod)),
+            (true, Some(fb), Some(ax)) => {
+                if !lease_fallback_ok(ax, fb) {
+                    return Err(AdmissionError::Lease(LeaseRefusal::CoastOnGravity));
+                }
+            }
+            (true, _, _) => return Err(AdmissionError::Lease(LeaseRefusal::Incomplete)),
+        }
+        if !spec.admit && spec.lease_period_us != 0 {
             return Err(AdmissionError::BadDevice);
         }
         if self.devices_len as usize >= MAX_DEVICE_ROWS

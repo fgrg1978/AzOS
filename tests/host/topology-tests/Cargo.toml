@@ -71,7 +71,9 @@ move-lifts-depth-canary = []
 # feature, so `--no-default-features` builds topology the way a production
 # build without `TOPOLOGY_PUBKEY_PATH` does: the gate's `topology key` row
 # uses exactly that to watch the build refuse.
-default = ["dev-key"]
+default = ["dev-key", "effect-leases"]
+# Kconfig EFFECT_LEASES: the device row's lease keys parse. `--no-default-features` (with dev-key) is the build with it off.
+effect-leases = ["azos_topology/effect-leases"]
 dev-key = ["azos_topology/dev-key"]
 # Mirrors the kernel's `qemu` build. The gate runs this crate BOTH ways:
 # without it (a board topology, which must grant no motor-bound resource)

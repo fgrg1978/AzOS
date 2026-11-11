@@ -1615,3 +1615,115 @@ fn a_task_principal_is_refused_below_format_7_and_when_malformed() {
         assert_eq!(refused(&format!("[task.A.ELF]\n{line}\ncaps = []\n")), want, "{line}");
     }
 }
+
+// ── device rows: effect leases ─────────────────────────────────────────────
+
+#[cfg(feature = "effect-leases")]
+mod leases {
+    use super::*;
+    use azos_topology::{Axis, LeaseFallback, LeaseRefusal};
+
+    const M: &str = "[device.m]\nmatch = \"virtio:2\"\n";
+
+    fn lease(period: &str, fallback: &str, axis: &str) -> String {
+        format!("{M}{period}{fallback}{axis}")
+    }
+
+    fn lease_err(r: LeaseRefusal) -> ParseError {
+        ParseError::Admission(AdmissionError::Lease(r))
+    }
+
+    #[test]
+    fn a_lease_row_is_accepted_with_its_period_fallback_and_axis() {
+        let t = ok(&lease("lease_period_us = 20000\n", "fallback = \"brake\"\n", "axis = \"gravity\"\n"));
+        let d = &t.devices()[0];
+        assert_eq!((d.lease_period_us, d.lease_fallback, d.axis), (20000, Some(LeaseFallback::Brake), Some(Axis::Gravity)));
+        // Hold on gravity, coast on a rotary and a linear axis.
+        ok(&lease("lease_period_us = 1\n", "fallback = \"hold\"\n", "axis = \"gravity\"\n"));
+        ok(&lease("lease_period_us = 5\n", "fallback = \"coast\"\n", "axis = \"rotary\"\n"));
+        ok(&lease("lease_period_us = 5\n", "fallback = \"coast\"\n", "axis = \"linear\"\n"));
+        // No lease declared, none assumed.
+        let t = ok(M);
+        let d = &t.devices()[0];
+        assert!(d.lease_period_us == 0 && d.lease_fallback.is_none() && d.axis.is_none());
+    }
+
+    /// **Canary.** Drop the coast-on-gravity rule from `lease_fallback_ok`.
+    #[test]
+    fn coast_on_a_gravity_axis_is_refused() {
+        assert_eq!(
+            refused(&lease("lease_period_us = 20000\n", "fallback = \"coast\"\n", "axis = \"gravity\"\n")),
+            lease_err(LeaseRefusal::CoastOnGravity)
+        );
+        // The same order of keys the other way round.
+        assert_eq!(
+            refused(&format!("{M}axis = \"gravity\"\nfallback = \"coast\"\nlease_period_us = 3\n")),
+            lease_err(LeaseRefusal::CoastOnGravity)
+        );
+    }
+
+    #[test]
+    fn a_fallback_that_is_not_a_safe_op_is_refused() {
+        for word in ["forward", "backward", "speed", "off", ""] {
+            assert_eq!(
+                refused(&lease("lease_period_us = 5\n", &format!("fallback = \"{word}\"\n"), "axis = \"linear\"\n")),
+                ParseError::UnknownEnumValue,
+                "{word}"
+            );
+        }
+        assert_eq!(
+            refused(&lease("lease_period_us = 5\n", "fallback = \"brake\"\n", "axis = \"vertical\"\n")),
+            ParseError::UnknownEnumValue
+        );
+    }
+
+    #[test]
+    fn a_lease_is_all_or_none() {
+        assert_eq!(refused(&lease("lease_period_us = 5\n", "", "axis = \"linear\"\n")), lease_err(LeaseRefusal::Incomplete));
+        assert_eq!(refused(&lease("lease_period_us = 5\n", "fallback = \"brake\"\n", "")), lease_err(LeaseRefusal::Incomplete));
+        assert_eq!(refused(&lease("lease_period_us = 5\n", "", "")), lease_err(LeaseRefusal::Incomplete));
+        assert_eq!(refused(&lease("", "fallback = \"brake\"\n", "")), lease_err(LeaseRefusal::NoPeriod));
+        assert_eq!(refused(&lease("", "", "axis = \"linear\"\n")), lease_err(LeaseRefusal::NoPeriod));
+    }
+
+    #[test]
+    fn a_malformed_lease_value_is_refused() {
+        for line in [
+            "lease_period_us = 0", "lease_period_us = -1", "lease_period_us = \"5\"", "lease_period_us = 5 5",
+            "lease_period_us = 18446744073709551616", "fallback = brake", "axis = linear",
+        ] {
+            assert_eq!(refused(&format!("{M}{line}\n")), ParseError::BadValue, "{line}");
+        }
+        assert_eq!(
+            refused(&format!("{M}admit = false\nlease_period_us = 5\nfallback = \"brake\"\naxis = \"linear\"\n")),
+            ParseError::Admission(AdmissionError::BadDevice)
+        );
+    }
+
+    #[test]
+    fn the_lease_keys_need_format_7() {
+        for key in ["lease_period_us = 5", "fallback = \"brake\"", "axis = \"linear\""] {
+            assert_eq!(refused_in_6(&format!("{M}{key}\n")), ParseError::FieldNeedsFormat, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_lease_row_round_trips() {
+        let t = ok(&lease("lease_period_us = 20000\n", "fallback = \"hold\"\n", "axis = \"gravity\"\n"));
+        assert_eq!(round_trip(&t), None);
+        for (from, to) in [("20000", "20001"), ("hold", "brake"), ("gravity", "rotary")] {
+            let src = lease("lease_period_us = 20000\n", "fallback = \"hold\"\n", "axis = \"gravity\"\n").replace(from, to);
+            assert_eq!(first_difference(&t, &ok(&src)), Some("device failure contract"), "{from}");
+        }
+    }
+}
+
+/// With Kconfig `EFFECT_LEASES` off the keys are refused, not ignored.
+#[cfg(not(feature = "effect-leases"))]
+#[test]
+fn the_lease_keys_are_refused_when_leases_are_off() {
+    for key in ["lease_period_us = 5", "fallback = \"brake\"", "axis = \"linear\""] {
+        assert_eq!(refused(&format!("[device.m]\nmatch = \"virtio:2\"\n{key}\n")), ParseError::LeaseKeysOff, "{key}");
+    }
+    assert!(ok("[device.m]\nmatch = \"virtio:2\"\n").devices()[0].lease_period_us == 0);
+}

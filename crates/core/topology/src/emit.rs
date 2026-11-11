@@ -243,6 +243,9 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if !d.safe_state.is_empty() { writeln!(out, "safe_state = \"{}\"", quoted(&d.safe_state)?)?; }
         if d.commit_ns != 0 { writeln!(out, "commit_ns = {}", d.commit_ns)?; }
         if !d.compensate.is_empty() { writeln!(out, "compensate = \"{}\"", quoted(&d.compensate)?)?; }
+        if d.lease_period_us != 0 { writeln!(out, "lease_period_us = {}", d.lease_period_us)?; }
+        if let Some(f) = d.lease_fallback { writeln!(out, "fallback = \"{}\"", f.as_str())?; }
+        if let Some(a) = d.axis { writeln!(out, "axis = \"{}\"", a.as_str())?; }
     }
     for sg in topo.signers() {
         writeln!(out)?;
@@ -499,7 +502,8 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.name != y.name || x.select != y.select || x.admit != y.admit || x.driver != y.driver {
             return Some("device row");
         }
-        if x.safe_state != y.safe_state || x.commit_ns != y.commit_ns || x.compensate != y.compensate {
+        if x.safe_state != y.safe_state || x.commit_ns != y.commit_ns || x.compensate != y.compensate
+            || x.lease_period_us != y.lease_period_us || x.lease_fallback != y.lease_fallback || x.axis != y.axis {
             return Some("device failure contract");
         }
     }

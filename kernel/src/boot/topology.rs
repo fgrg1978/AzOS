@@ -128,6 +128,7 @@ fn install_builtin(num_cpus: usize) {
     if let Err(e) = azos_topology::init_with(tie) {
         if let azos_topology::InitError::Admission(a) = &e {
             record_neverallow(a);
+            record_lease_refusal(a);
             record_isolated_without_cpu(a, num_cpus);
         }
         azos_drv_sys::kerr!("[TOPO] Topology install FAILED: {:?} — halting", e);
@@ -146,6 +147,15 @@ fn record_neverallow(e: &azos_topology::AdmissionError) {
     }
     azos_drv_sys::kerr!("[TOPO] neverallow rule {} ({}) refuses row {}, grant {}: {}",
         r.rule, r.rule().id, r.row, r.grant, r.rule().text);
+}
+
+/// A topology refused because a `[device.NAME]` row's effect lease asks for
+/// coast on a gravity axis, or is incomplete, leaves a `Rule::DeviceAdmission`
+/// record (`boot_admission::lease_receipt`).
+fn record_lease_refusal(e: &azos_topology::AdmissionError) {
+    let Some(rc) = azos_topology::boot_admission::lease_receipt(e) else { return };
+    rc.record();
+    azos_drv_sys::kerr!("[TOPO] a device row's effect lease is refused: {:?}", e);
 }
 
 /// A topology refused because a row with `isolated = true` names no CPU

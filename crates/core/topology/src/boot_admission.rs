@@ -204,3 +204,16 @@ pub fn isolated_without_cpu_receipt(e: &AdmissionError, ncpus: usize) -> Option<
         numbers: [0, 0, *task as u64 + 1],
     })
 }
+
+/// `Rule::DeviceAdmission` `bus` of a `[device.NAME]` row refused by the
+/// topology's own admission (no hardware was detected).
+pub const BUS_DEVICE_ROW: u64 = 5;
+
+/// The record of an install-time refusal of a `[device.NAME]` row's effect
+/// lease (`AdmissionError::Lease`): `Rule::DeviceAdmission`, refuse, the bus
+/// of a topology device row, the reason (`LeaseRefusal::why`) as the numbers'
+/// `why`. The refused topology is already gone, so the row has no index.
+pub fn lease_receipt(e: &AdmissionError) -> Option<Receipt> {
+    let AdmissionError::Lease(r) = e else { return None };
+    Some(Receipt { rule: Rule::DeviceAdmission, verdict: Verdict::Refuse, subject: 0, numbers: [BUS_DEVICE_ROW, 0, r.why()] })
+}

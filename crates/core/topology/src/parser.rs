@@ -37,7 +37,7 @@ use azos_abi::cap::{CapKind, CapPerms};
 use crate::types::{
     BuildId, CapSpec, ClassSpec, DegradeSpec, DeviceSpec, Envelope, FirewallSpec, FwAction, FwDir, FwProto, GuestSpec, IpAddr, IpPrefix, LeapEntry, RouteSpec, LOGIN_KEYS, SwapSpec, VolumeSpec, LivepatchSpec, MaybeStr, PatchIsa, PolicyKind, PolicyScope,
     PolicySpec, Preemption, PrincipalKind, RestartPolicy, SchedConfig, TaskAbi, Topology,
-    ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, FieldbusKind,
+    ActivitySpec, ActivityTrigger, Axis, LeaseFallback, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, FieldbusKind,
     FieldbusSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, NicSpec, NumaSpec, RtcSpec,
     TsnSpec, UsbAuthorize, UsbSpec, UserSpec,
 };
@@ -86,9 +86,13 @@ pub enum ParseError {
     /// (only 1 to [`CAPS_FORMAT_MAX`] exist), or appears twice.
     UnsupportedFormat,
     /// A key that exists only from a later format (`restart`:
-    /// format 2; `abi`: format 3; `imports`, `timer_slack`: format 5; a `[device.NAME]`, `[signer.NAME]` or `[peer.NAME]` section, `export`, `place`, `stateless`, `call_budget_us`: format 6; `shadow`, `isolated`, `kmem_kib`, the device keys `safe_state`, `commit_ns`, `compensate`, the peer keys `noise_pk` and `measurement`: format 7) in a file that did not declare it: the writer and this reader would not
+    /// format 2; `abi`: format 3; `imports`, `timer_slack`: format 5; a `[device.NAME]`, `[signer.NAME]` or `[peer.NAME]` section, `export`, `place`, `stateless`, `call_budget_us`: format 6; `shadow`, `isolated`, `kmem_kib`, the device keys `safe_state`, `commit_ns`, `compensate`, `lease_period_us`, `fallback`, `axis`, the peer keys `noise_pk` and `measurement`: format 7) in a file that did not declare it: the writer and this reader would not
     /// agree on what the file says.
     FieldNeedsFormat,
+    /// A `[device.NAME]` key of the effect lease (`lease_period_us`,
+    /// `fallback`, `axis`) in a build without Kconfig `EFFECT_LEASES`: the
+    /// kernel would ignore the row's lease, so the file is refused instead.
+    LeaseKeysOff,
     /// More energy domains, OPPs per domain or idle states per
     /// domain than `azos_energy`'s fixed pools hold.
     TooManyEnergyEntries,
@@ -3434,6 +3438,29 @@ fn handle_device_kv<'a>(
                 spec.safe_state = MaybeStr::from_bytes(op);
             } else {
                 spec.compensate = MaybeStr::from_bytes(op);
+            }
+            Ok(())
+        }
+        // Effect leases (format 7, Kconfig `EFFECT_LEASES`).
+        b"lease_period_us" | b"fallback" | b"axis" => {
+            if format < 7 {
+                return Err(ParseError::FieldNeedsFormat);
+            }
+            if !cfg!(feature = "effect-leases") {
+                return Err(ParseError::LeaseKeysOff);
+            }
+            match key {
+                b"lease_period_us" => {
+                    spec.lease_period_us = match uint_only(after, u64::MAX)? {
+                        0 => return Err(ParseError::BadValue),
+                        us => us,
+                    };
+                }
+                b"fallback" => {
+                    spec.lease_fallback = Some(
+                        LeaseFallback::from_bytes(quoted_only(after, 16)?).ok_or(ParseError::UnknownEnumValue)?);
+                }
+                _ => spec.axis = Some(Axis::from_bytes(quoted_only(after, 16)?).ok_or(ParseError::UnknownEnumValue)?),
             }
             Ok(())
         }

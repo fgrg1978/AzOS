@@ -192,3 +192,19 @@ fn built_in_rows_are_tied_to_the_biggest_class() {
     little.tie_profiled_rows_to_class(0, 0b0011);
     assert!(matches!(step(&little).outcome, DeadlineOutcome::Refused(_)), "a little CPU stays refused");
 }
+
+/// A refused effect lease leaves the device-admission record with its reason;
+/// no other refusal does.
+#[cfg(feature = "effect-leases")]
+#[test]
+fn a_refused_lease_has_its_record() {
+    use azos_topology::boot_admission::{lease_receipt, BUS_DEVICE_ROW};
+    use azos_topology::LeaseRefusal;
+    for (r, why) in [(LeaseRefusal::CoastOnGravity, 7), (LeaseRefusal::Incomplete, 8), (LeaseRefusal::NoPeriod, 9)] {
+        assert_eq!(
+            lease_receipt(&AdmissionError::Lease(r)),
+            Some(Receipt { rule: Rule::DeviceAdmission, verdict: Verdict::Refuse, subject: 0, numbers: [BUS_DEVICE_ROW, 0, why] })
+        );
+    }
+    assert_eq!(lease_receipt(&AdmissionError::BadDevice), None);
+}
