@@ -649,7 +649,7 @@ fn rp_client_next(_: usize, rc: i64, _: [u64; 7], at: bool) {
 azos_ktest::ktest_late! {
     fn ipc_fastpath_resumes_at_the_point() {
         if !fastpath::RESUME {
-            return Ok(());
+            return azos_ktest::skip!("no resume points in this configuration (IPC_FASTPATH_RESUME off, or RCU_NOCBS_CPUS)");
         }
         for attempt in 0..RP_EPS.len() {
             RP_TRY.store(attempt, Ordering::Release);
@@ -865,7 +865,7 @@ fn pk_back_where_it_blocked(k: usize) -> Result<(), &'static str> {
 azos_ktest::ktest_late! {
     fn ipc_fastpath_resume_point_kill() {
         if !fastpath::RESUME {
-            return Ok(());
+            return azos_ktest::skip!("no resume points in this configuration (IPC_FASTPATH_RESUME off, or RCU_NOCBS_CPUS)");
         }
         pk_park(KILL)?;
         let p = &PK[KILL];
@@ -883,7 +883,7 @@ azos_ktest::ktest_late! {
 azos_ktest::ktest_late! {
     fn ipc_fastpath_resume_point_drain() {
         if !fastpath::RESUME {
-            return Ok(());
+            return azos_ktest::skip!("no resume points in this configuration (IPC_FASTPATH_RESUME off, or RCU_NOCBS_CPUS)");
         }
         pk_park(DRAIN)?;
         crate::ktest::wait("the server never ended", || PK[DRAIN].srv_done.load(Ordering::Acquire))?;
@@ -901,7 +901,7 @@ azos_ktest::ktest_late! {
 azos_ktest::ktest_late! {
     fn ipc_fastpath_resume_point_ordinary_call() {
         if !fastpath::RESUME {
-            return Ok(());
+            return azos_ktest::skip!("no resume points in this configuration (IPC_FASTPATH_RESUME off, or RCU_NOCBS_CPUS)");
         }
         pk_park(ORDINARY)?;
         let p = &PK[ORDINARY];
