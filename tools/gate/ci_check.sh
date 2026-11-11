@@ -12968,6 +12968,21 @@ host_job host_canary_row "speculative: replay of a gone holder canary" syscall-t
 host_job host_canary_row "speculative: dry drive takes a quota use canary" syscall-tests spec-dry-charges-canary a_dry_drive_takes_no_quota_use_and_a_hold_takes_one
 host_job host_canary_row "speculative: motor stop held canary" syscall-tests spec-hold-stop-canary a_stop_is_carried_out_at_once_and_never_held
 host_job host_canary_row "speculative: commit ignores the halt rule canary" syscall-tests spec-replay-halted-canary an_estop_between_hold_and_commit_refuses_the_commit_and_so_does_a_tightened_envelope
+# Freshness at actuation (Documentation/design/actuation-freshness.md, Kconfig
+# EFFECT_FRESHNESS): the check, the kernel's stamp on a published sample and the
+# device row's bound. Each canary breaks one behaviour; the named test, alone,
+# must go red. The build with the option off is the plain topology-tests row
+# and the `off accepts` canary below: a bound the build does not hold is refused.
+host_job host_canary_row "freshness: age bound canary" actuation-tests freshness-age-canary a_sample_older_than_the_bound_is_stale_and_one_exactly_at_it_is_not
+host_job host_canary_row "freshness: refusal age canary" actuation-tests freshness-age-canary a_non_safe_effect_citing_a_stale_sample_is_refused_with_its_age
+host_job host_canary_row "freshness: generation canary" actuation-tests freshness-gen-canary a_sample_of_an_older_generation_is_refused_however_young
+host_job host_canary_row "freshness: reset sensor canary" actuation-tests freshness-gen-canary a_non_safe_effect_citing_a_reset_sensor_is_refused
+host_job host_canary_row "freshness: lapped stamp canary" rings-tests canary-stamp-no-seq-check a_lapped_sample_has_no_stamp
+host_job host_canary_row "freshness: dropped stamp canary" rings-tests canary-stamp-dropped a_dropped_sample_has_no_stamp
+host_job host_canary_row "freshness: option-off row canary" topology-tests freshness-off-accepts-canary a_freshness_bound_is_refused_in_a_build_without_the_feature
+host_job host_canary_row "freshness: zero bound canary" topology-tests freshness-zero-canary a_malformed_freshness_bound_is_refused
+host_job host_canary_row "freshness: cite without bound canary" topology-tests freshness-cite-unbound-canary a_citation_requirement_needs_a_bound_and_a_device_that_is_bound
+host_job host_canary_row "freshness: row round trip canary" topology-tests freshness-emit-canary a_freshness_bound_round_trips
 host_job host_canary_row "envelope: reserve canary" sched-policy-tests rt-envelope-canary a_reservation_the_row_holds_is_refused_and_leaves_one_record
 host_job host_canary_row "rt: CPU mask 32-bit canary" sched-policy-tests rt-mask32-canary a_reservation_lands_on_cpu_40
 # The flight recorder's boot replay is bounded by the newest file, not the
@@ -14821,6 +14836,8 @@ test_host_features "topology(cap-canary)" \
     "${REPO_ROOT}/tests/host/topology-tests" "cap-refusal-canary,profile-actuation,ring3-driver-start,qemu-devices"
 # The partition row's grant: `block.part.1` RW present under `disk-part-row`,
 # and (the plain run above) absent everywhere else.
+test_host_features "topology(freshness)" \
+    "${REPO_ROOT}/tests/host/topology-tests" "effect-freshness"
 test_host_features "topology(disk-part)" \
     "${REPO_ROOT}/tests/host/topology-tests" "disk-part-row"
 # The kernel placement of the INA219 (no INADRV.ELF row)

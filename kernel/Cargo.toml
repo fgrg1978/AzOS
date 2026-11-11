@@ -1196,6 +1196,10 @@ effect-spec = ["effect-gate", "azos_actuation/effect-spec", "azos_safety_core?/e
 # Kconfig EFFECT_LEASES: the effect lease table (crates/core/actuation lease.rs)
 # and the lease keys of a `[device.*]` row (azos_topology). It rides on the gate.
 effect-leases = ["effect-gate", "azos_actuation/effect-leases", "azos_topology/effect-leases"]
+# Kconfig EFFECT_FRESHNESS: the kernel stamps the samples it publishes on a
+# stamped stream, and the device row's `max_age_us` and `cite` are read
+# (phase 1: the stamp, the check and the row; the gate does not call the check yet).
+effect-freshness = ["effect-gate", "azos_actuation/effect-freshness", "azos_topology/effect-freshness", "azos_rings/stamp"]
 # Kconfig SOC_FRAMEWORKS: the clock, reset, regulator and power-domain managers
 # built from the device tree at boot (kernel/src/boot/soc.rs). Every change is
 # an effect of the write-ahead gate, so it needs `effect-gate`.

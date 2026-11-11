@@ -369,6 +369,41 @@ config B2_HOLD_MIN_MS
 
       Cost: 8 bytes of RAM per (kind, device), 1 KiB in all.
 
+config EFFECT_FRESHNESS
+    # cargo-feature: effect-freshness
+    bool "Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample"
+    depends on EFFECT_WRITE_AHEAD
+    default n
+    help
+      Innovation I-B1-3 (Documentation/design/actuation-freshness.md). The
+      kernel stamps every sample it publishes on a stamped stream with the
+      device's generation, the sample's sequence number and the kernel's
+      clock, when it writes the slot (not the producer: a consumer maps its
+      ring read-write, so a stamp in the slot would be its own to forge; the
+      stamps are kept in kernel memory). A non-stop effect may cite the
+      samples it was computed from, by stream and sequence number. The effect
+      gate refuses it, with a receipt that reports the age, when a cited
+      sample is older than the `max_age_us` of the effect's [device.NAME]
+      row or was published before the sensor was re-initialised. A stop,
+      brake or coast is never refused for staleness.
+
+      This checks freshness, not that the command was computed from the
+      samples it cites: the issuer says what it cites, and the kernel vouches
+      only for when those samples were published and for which generation of
+      the device. The age is counted from the kernel's write, so a sample a
+      ring-3 or Linux driver held before handing it over is older than it
+      reads: declare `max_age_us` with that delay in it. With the kernel
+      clock not running, a non-stop effect that cites a sample is refused.
+
+      Phase 1 (this symbol): the stamp, the check and the `max_age_us` and
+      `cite` keys of the device row. Off: none is compiled, and a topology
+      that names either key is refused at parse time. Cost per stamped
+      sample: one clock read and 16 bytes of kernel memory per ring slot.
+      Cost per cited sample at the gate: two loads of the stamp, one of the
+      device's generation, a compare and a subtract; nothing for an effect
+      on a device whose row has no bound. Maps to the kernel cargo feature
+      `effect-freshness`.
+
 
 endmenu # Safety layer and motor control
 

@@ -478,10 +478,12 @@ compensate = "release"
 | `safe_state` | 7 | Operation of the device's interface that drives it to a safe state. |
 | `commit_ns` | 7 | Longest time from an accepted command to its effect being committed. |
 | `compensate` | 7 | Operation that undoes a reversible effect. |
+| `max_age_us` | 7 | Oldest a sample an effect on the device cites may be, in microseconds, `> 0`. Read only in a build with Kconfig `EFFECT_FRESHNESS`; otherwise the file is refused (unknown field). See [actuation-freshness.md](actuation-freshness.md). |
+| `cite` | 7 | `"required"`: an effect that is not a stop and cites no sample is refused; `"optional"` (the default). Needs `max_age_us`; same build condition. |
 
 Operation names are 1 to 24 bytes of `[A-Za-z0-9_-]`. A refused device
-(`admit = false`) may not name a driver, a safe state, a commit time or a
-compensation. At most `TOPOLOGY_MAX_DEVICE_ROWS` rows; names are unique.
+(`admit = false`) may not name a driver, a safe state, a commit time, a
+compensation or a freshness bound. At most `TOPOLOGY_MAX_DEVICE_ROWS` rows; names are unique.
 
 Source: `crates/core/topology/src/parser.rs` (`handle_device_kv`),
 `crates/core/topology/src/types.rs` (`DeviceSpec`, `Topology::push_device`),
