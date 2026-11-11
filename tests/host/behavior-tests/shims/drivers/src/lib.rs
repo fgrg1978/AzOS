@@ -124,8 +124,27 @@ pub mod gpio {
 
     pub fn gpio_set_direction(_pin: u32, _dir: GpioDir) -> i32 { 0 }
 
+    /// The pin whose "GPIO lock" another thread holds (`u32::MAX`: none). A
+    /// locked write waits a bounded time and then fails, where the real one
+    /// would wait forever; the lock-free panic write ignores it.
+    static LOCKED_PIN: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    /// Hold `pin`'s write lock until the guard drops.
+    pub fn lock_pin_for_test(pin: u32) -> PinLock {
+        LOCKED_PIN.store(pin, Ordering::SeqCst);
+        PinLock
+    }
+    pub struct PinLock;
+    impl Drop for PinLock {
+        fn drop(&mut self) { LOCKED_PIN.store(u32::MAX, Ordering::SeqCst); }
+    }
+
     pub fn gpio_write(pin: u32, val: u32) -> i32 {
         if (pin as usize) >= PINS { return -1; }
+        if LOCKED_PIN.load(Ordering::SeqCst) == pin {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return -1;
+        }
         LEVEL[pin as usize].store(val & 1, Ordering::Release);
         0
     }
@@ -139,7 +158,9 @@ pub mod gpio {
     /// No real concurrency concern on a host stand-in with no interrupts —
     /// same store `gpio_write` does.
     pub fn gpio_write_panic(pin: u32, val: u32) -> i32 {
-        gpio_write(pin, val)
+        if (pin as usize) >= PINS { return -1; }
+        LEVEL[pin as usize].store(val & 1, Ordering::Release);
+        0
     }
 
     /// The real backends hold a pin the panic write stopped

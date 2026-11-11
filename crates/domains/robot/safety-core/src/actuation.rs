@@ -138,6 +138,7 @@ fn stop_robot_actuators_panic() {
     azos_robot::motor_stop_panic(0);
     azos_robot::motor_stop_panic(1);
     azos_robot_drivers::esc::esc_disarm_panic();
+    azos_behavior::payload::payload_emergency_stop_panic();
 }
 
 /// Re-exported so `azos_safety_core::actuation::latch_and_stop` still

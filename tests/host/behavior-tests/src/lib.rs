@@ -3207,6 +3207,33 @@ mod payload_refuses_while_latched {
     }
 }
 
+#[cfg(test)]
+mod payload_panic_stop {
+    use super::payload::*;
+    use super::companion_protocol::{PayloadCmd, PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF};
+    use super::safety::*;
+
+    /// **Canary** (`payload-panic-lock-canary`): the panic stop takes the GPIO
+    /// lock like the normal one, waits behind the stalled holder and leaves the
+    /// pump on.
+    #[test]
+    fn the_panic_stop_cuts_the_pump_while_the_gpio_lock_is_held() {
+        let _g = super::envelope::serial();
+        estop_release(ReleaseAuthority::for_test());
+        let on = PayloadCmd { payload_type: PAYLOAD_TYPE_SPRAY, channel: 0, value: PAYLOAD_OFF + 1, duration_ms: 0 };
+        assert!(payload_exec(on));
+        assert!(payload_spray_active(), "precondition: the pump is running");
+        let lock = azos_drv_gpio::gpio::lock_pin_for_test(PAYLOAD_GPIO_SPRAY);
+        let t0 = std::time::Instant::now();
+        payload_emergency_stop_panic();
+        let waited = t0.elapsed();
+        drop(lock);
+        assert_eq!(azos_drv_gpio::gpio::gpio_read(PAYLOAD_GPIO_SPRAY), 0, "the pump line must be low");
+        assert!(!payload_spray_active());
+        assert!(waited < std::time::Duration::from_millis(100), "the panic stop waited on the lock: {waited:?}");
+    }
+}
+
 // ── A refused e-stop clear must not be an unmetered durable write ──────────
 //
 // Found, same audit. `PKT_MODE` with any id other than the reset

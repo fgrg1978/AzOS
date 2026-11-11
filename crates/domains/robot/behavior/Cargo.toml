@@ -16,6 +16,8 @@ drone-cut-canary = []
 ground-drives-canary = []
 link-silence-canary = []
 reconnect-any-beat-canary = []
+# The panic-path payload stop takes the GPIO lock like the normal one.
+payload-panic-lock-canary = []
 
 [dependencies]
 azos_sync         = { workspace = true }

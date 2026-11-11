@@ -22,7 +22,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use azos_drv_sys::timebase::now;
-use azos_drv_gpio::gpio::{GpioDir, gpio_set_direction, gpio_write};
+use azos_drv_gpio::gpio::{GpioDir, gpio_set_direction, gpio_write, gpio_write_panic};
 use azos_drv_actuator::pwm::{pwm_enable, pwm_set_period, pwm_set_duty};
 
 use crate::companion_protocol::{
@@ -183,6 +183,17 @@ pub fn payload_exec(cmd: PayloadCmd) -> bool {
 /// "irreversible while running" the way a 12 V pump is; only the pump needs
 /// an ACTIVE stop, not just a refusal of the next command.
 pub fn payload_emergency_stop() {
+    gpio_write(PAYLOAD_GPIO_SPRAY, 0);
+    SPRAY_ACTIVE.store(false, Ordering::Relaxed);
+}
+
+/// [`payload_emergency_stop`] for the panic handler and the timer interrupt of
+/// a hart that sees another one panicked: the lock-free GPIO write, which
+/// never waits on `GPIO_MMIO_LOCK` held by a stalled hart.
+pub fn payload_emergency_stop_panic() {
+    #[cfg(not(feature = "payload-panic-lock-canary"))]
+    gpio_write_panic(PAYLOAD_GPIO_SPRAY, 0);
+    #[cfg(feature = "payload-panic-lock-canary")]
     gpio_write(PAYLOAD_GPIO_SPRAY, 0);
     SPRAY_ACTIVE.store(false, Ordering::Relaxed);
 }

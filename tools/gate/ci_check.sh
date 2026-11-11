@@ -12424,6 +12424,7 @@ host_job host_canary_row "coreutils: the tool image holds no write tree canary" 
 # a refusal passes as a class; the answering model is not compared; a timeout
 # passes as a class; a grant the task does not hold counts as none; a missing
 # distance turns the model off; a failed range read counts as a reading.
+host_job host_canary_row "payload: panic stop canary" behavior-tests payload-panic-lock-canary the_panic_stop_cuts_the_pump_while_the_gpio_lock_is_held
 host_job host_canary_row "engine: refusal passes as a class canary" behavior-tests infer-refusal-canary a_refusal_is_never_a_class
 host_job host_canary_row "engine: other model's reply canary" behavior-tests infer-model-canary a_reply_of_another_model_is_malformed
 host_job host_canary_row "engine: a timeout passes canary" behavior-tests ml-timeout-canary a_reply_that_does_not_come_stops_the_robot
