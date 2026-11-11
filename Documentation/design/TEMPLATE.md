@@ -25,7 +25,7 @@ Writing rules:
   Name Rust items so that a search finds them.
 - Leave out dates, names of people, the history of how a decision was reached,
   hardware or schedule status, test or benchmark results, and claims about the
-  maturity of the project. Version control records who changed what and when.
+  state of the project. Version control records who changed what and when.
 
 Status values:
 

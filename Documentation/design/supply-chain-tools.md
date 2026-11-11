@@ -88,7 +88,7 @@ How the two builds differ and what is held equal:
   default in the script, overridable from the environment).
 - **Path remapping.** Each run passes `--remap-path-prefix` for its source
   root, for `$HOME/.cargo` and for its own target directory, all mapped to
-  shared placeholders. The target directory remap matters because the kernel
+  shared fixed names. The target directory remap matters because the kernel
   crates `crates/core/limits`, `crates/core/ota` and `crates/drivers/sys` each
   `include!` a file generated under `OUT_DIR`, which sits under the target
   directory, and the release profile keeps debug information.

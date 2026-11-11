@@ -208,7 +208,7 @@ What the kernel does with a class:
   (`apply_principal`, when the IPC label feature is enabled).
 - No code outside the topology crate reads `partition_window_us`,
   `policy`, `preemption` or `time_slice_ms`. The class budgets are checked at
-  boot; they are not enforced in dispatch.
+  boot.
 
 Source: `crates/core/topology/src/parser.rs` (`handle_class_kv`,
 `handle_sched_kv`), `crates/core/topology/src/types.rs` (`ClassSpec`,

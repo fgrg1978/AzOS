@@ -105,7 +105,7 @@ the SDK, the kernel, the ring-3 images the `.config` enables and the system volu
 carries exactly those, then prints where they are. An image is enabled by its Kconfig
 symbol `USERSPACE_<NAME>` (generated from the program metadata under `userspace/` by
 `tools/build/gen_userspace_kconfig.py`): the console program, the images the topology starts and what
-`make config` adds. One that is off is not built, is not on the volume and is not in the
+`make config` adds. One that is off is left out of the build, is not on the volume and is not in the
 table of image hashes the kernel binds (`mk/system.mk`, `mk/vars.mk` "The images the .config
 builds"); the kernel boots without it. The gate asks for all of them
 (`tools/build/gen_userspace_kconfig.py --all-on`), as its scenario volumes boot test programs:

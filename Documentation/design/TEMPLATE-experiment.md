@@ -62,7 +62,7 @@ claim is acceptable if the improvement has a natural ceiling.
 including anything in the measurement setup that could hide the effect.
 
 **Time horizon:** how many runs, on how many distinct revisions, before a
-verdict. An experiment with no end drifts into permanent work in progress.
+verdict. An experiment with no end drifts into permanent open work.
 
 Source: the files that implement the metric and the code it measures.
 

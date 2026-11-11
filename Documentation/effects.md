@@ -385,8 +385,8 @@ could not be done.
 
 **The hold.** From the drive on, the device is **held**. A further reversible
 effect through the gate is refused with a receipt (`Why::Held`,
-`Rule::SafeState`) and only stops pass; the motor writes that bypass the gate
-(the kernel's control loop) do not consult the
+`Rule::SafeState`) and only stops pass; the motor writes of the kernel's control loop
+are made under the enforcer and do not consult the
 hold. A stop does not lift the hold, from whichever path: a device that stalled
 once is not trusted again because somebody told it to stop. The hold is a time,
 not a bit: it records when the device was last driven, and lasts at least
@@ -516,9 +516,8 @@ A committed effect record is the device's receipt: the gate issues the op only
 after it. A warrant can be made conditional on one with the `RECEIPT` caveat
 ([capabilities.md](capabilities.md#caveats)), so the kernel can ask at the point
 of use "did this device stop in the last 200 ms, and has nothing moved it since".
-Only effect records the gate commits are receipts: a write that bypasses the
-gate (the kernel's control loop, the e-stop's
-stop hooks) leaves none, so it neither satisfies nor contradicts a caveat.
+Only effect records the gate commits are receipts: a caveat is satisfied or
+contradicted by those alone.
 
 **The index.** The recorder keeps the time of the newest receipt of each device
 and receipt kind, one word each, written by whoever commits the record and read

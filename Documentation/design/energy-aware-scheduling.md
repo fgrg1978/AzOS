@@ -59,7 +59,7 @@ Sources, in order (`resolve`):
    through CPUID (Intel P/E, AMD Zen 5/5c), once every started CPU has recorded
    its own (`EnergyModel::from_core_classes`).
 4. The board firmware's clock range: on a Raspberry Pi with Kconfig `THERMAL`,
-   one domain from the mailbox's ARM clock range, with placeholder power
+   one domain from the mailbox's ARM clock range, with default power
    (`rpi_mbox::energy_model`, `EnergyModel::from_clock_range`).
 5. None. Every seam then keeps its default behaviour.
 

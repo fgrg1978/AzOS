@@ -207,7 +207,7 @@ register file (`azos_sched::task::UserRegs`); the riscv64 timer is the
 CLINT/ACLINT in `arch/riscv/src/irq/clint.rs` and its secondary-hart start is in
 `kernel/src/entry/riscv64/smp.rs`; the aarch64 TLB invalidation is in `mmu` and
 `api_impl`, and its trap frame is in `kernel/src/entry/aarch64/mod.rs`; x86_64 has no `cache`
-(its DMA is cache-coherent), no `lat_hook` (the masked-window tracer is not built
+(its DMA is cache-coherent), no `lat_hook` (the masked-window tracer is absent from this build
 there), and its `Cpu`, `Interrupts` and `Mmu` impls sit in `lib.rs`.
 
 The one module outside the shared set that sits outside `ext/` is aarch64's

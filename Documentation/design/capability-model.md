@@ -240,7 +240,7 @@ just created is released again and the call returns `-EMFILE`, so a refused
 grant never leaves an object nothing names.
 
 **A capability keeps naming what it was minted for.** Because a resource number
-can be reused, a close that bypassed the capability would free the number while
+can be reused, a close that skipped the capability check would free the number while
 the capability still held it. Untyped paths therefore refuse to close a
 descriptor a capability names, and the one close call (`SYS_CAP_CLOSE`)
 revokes under the table lock before it releases, so closing the same handle
