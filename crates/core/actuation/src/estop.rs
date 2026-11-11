@@ -13,21 +13,30 @@
 //! robot extension's effect provider (`crate::providers`) makes the companion's
 //! cached remote action the stop when the latch arms (see [`estop_activate`]).
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_sync::SpinLock;
 use crate::logger::OPERATOR_KEY_FP_BYTES;
 
 // ---------------------------------------------------------------------------
 // Remote emergency stop (set by PKT_ESTOP, cleared by MODE_CMD)
 // ---------------------------------------------------------------------------
-static ESTOP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Bit 0: the latch is armed. The rest counts armings (every latch event, also
+/// while armed), so a release can be bound to the arming it answers
+/// ([`estop_state`], [`estop_release_if`]).
+static ESTOP_STATE: AtomicU32 = AtomicU32::new(0);
+
+/// The latch word, to read BEFORE verifying a release and hand to
+/// [`estop_release_if`]. Bit 0 is the armed bit.
+pub fn estop_state() -> u32 {
+    ESTOP_STATE.load(Ordering::Acquire)
+}
 
 // REQ-008
 /// Activate remote emergency stop.
 pub fn estop_activate() {
     // Latch FIRST: from this store on, `motor_envelope` clamps every motor
     // write from every path to zero.
-    ESTOP_ACTIVE.store(true, Ordering::Release);
+    let _ = ESTOP_STATE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| Some(((w & !1).wrapping_add(2)) | 1));
     // **And the cached remote action becomes the stop.**
     //
     // The latch alone is only true while it holds. `last_action` survives it:
@@ -138,8 +147,24 @@ pub fn note_refused_estop_clear() -> Option<u32> {
 /// latch, so the unchecked clear itself must not be reachable from outside
 /// this module. Body unchanged from the earlier `pub fn
 /// estop_deactivate`.
-fn estop_deactivate_unchecked() {
-    ESTOP_ACTIVE.store(false, Ordering::Release);
+fn estop_deactivate_unchecked(seen: Option<u32>) -> bool {
+    #[cfg(not(feature = "estop-release-race-canary"))]
+    let cleared = ESTOP_STATE
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| match seen {
+            Some(s) if s != w => None,
+            _ => Some(w & !1),
+        })
+        .is_ok();
+    // Canary: the release clears whatever arming is current.
+    #[cfg(feature = "estop-release-race-canary")]
+    let cleared = {
+        let _ = seen;
+        ESTOP_STATE.fetch_and(!1, Ordering::AcqRel);
+        true
+    };
+    if !cleared {
+        return false;
+    }
     // Stamp the clear, so a stop that lands right after it can say so in its
     // record — see [`ring3_estop_record`]. `max(1)`: zero is "never cleared".
     ESTOP_CLEARED_AT.store(azos_drv_sys::timebase::now().max(1), Ordering::Release);
@@ -147,6 +172,7 @@ fn estop_deactivate_unchecked() {
     // first refused clear is recorded rather than metered away by the last
     // one's tally.
     ESTOP_REFUSED_CLEARS.store(0, Ordering::Relaxed);
+    true
 }
 
 /// CLINT tick of the last release; zero if the latch has never been cleared
@@ -180,8 +206,7 @@ pub fn estop_cleared_at() -> u64 {
 //  2. An operator **capability** — a `Cap<T>` kind (`crates/core/ipc/src/cap.rs`,
 //     `objref.rs`) held only by a topology-declared operator task, checked on
 //     a ring-3 syscall. Not implemented here: there is no ring-3 consumer to
-//     check it against — `SYS_ROBOT_RESUME`/`SYS_ROBOT_PAUSE` are still
-//     dispatch-table stubs, and wiring a real one touches
+//     check it against, and wiring a real one touches
 //     `crates/core/syscall`/`crates/core/sched`, both out of this change's file
 //     ownership. A capability route would also add its own proof constructor
 //     beside `verify_operator_release`, reading the caller's `CapTable`.
@@ -208,9 +233,9 @@ pub fn estop_cleared_at() -> u64 {
 /// physical-input or capability route adds (see the module note above). No
 /// other function in this crate, and nothing outside it, can produce one.
 /// [`estop_release`] is the only public function that consumes one, and it is
-/// now the ONLY way to clear [`ESTOP_ACTIVE`] — there is no `pub` path to
+/// now the ONLY way to clear [`ESTOP_STATE`] — there is no `pub` path to
 /// [`estop_deactivate_unchecked`] left in the kernel.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct ReleaseAuthority(());
 
 #[cfg(test)]
@@ -235,7 +260,14 @@ impl ReleaseAuthority {
 /// outside a test only [`verify_operator_release`] (or a future physical /
 /// capability route) can produce.
 pub fn estop_release(_proof: ReleaseAuthority) {
-    estop_deactivate_unchecked();
+    estop_deactivate_unchecked(None);
+}
+
+/// [`estop_release`] for the arming `seen` ([`estop_state`], read before the
+/// proof was verified): `false`, with the latch untouched, when a latch event
+/// has landed since, because the operator signed for an earlier arming.
+pub fn estop_release_if(_proof: ReleaseAuthority, seen: u32) -> bool {
+    estop_deactivate_unchecked(Some(seen))
 }
 
 /// Fixed context that opens every operator-release message, so a signature
@@ -923,7 +955,7 @@ pub fn ring3_estop_record(tid: u32, cleared_at: u64, now: u64) -> (u8, u32) {
 /// direction-pin halt, the payload, the flight loop's ESC throttle, L0's
 /// `safety_check`) holds the machine in safe mode through this one call.
 pub fn estop_is_active() -> bool {
-    ESTOP_ACTIVE.load(Ordering::Acquire) || SAFE_MODE.load(Ordering::Acquire)
+    ESTOP_STATE.load(Ordering::Acquire) & 1 != 0 || SAFE_MODE.load(Ordering::Acquire)
 }
 
 // ---------------------------------------------------------------------------
@@ -934,7 +966,7 @@ pub fn estop_is_active() -> bool {
 /// `kernel/src/boot/ota.rs`'s `boot_count_loaded`): hold every actuator for the
 /// whole boot. Entered once, early in boot, before any actuator is energised;
 /// nothing clears it — not [`estop_release`], not anything else. A new boot
-/// with a good image is the only way out. Kept apart from [`ESTOP_ACTIVE`] so
+/// with a good image is the only way out. Kept apart from [`ESTOP_STATE`] so
 /// it writes no e-stop record, is not replayed by the boot latch, and cannot
 /// be released by an operator's signed release.
 static SAFE_MODE: AtomicBool = AtomicBool::new(false);

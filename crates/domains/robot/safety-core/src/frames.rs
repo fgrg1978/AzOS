@@ -231,6 +231,9 @@ fn degrade(body: &[u8]) {
 fn mode(m: ModeCmd, payload: &[u8]) {
     if let Some((should_clear, action_code)) = mode_estop_record(m.mode_id, safety::estop_is_active()) {
         if should_clear {
+            // The arming this release answers, read before the verify window:
+            // a latch taken meanwhile is not cleared by this warrant.
+            let seen = safety::estop_state();
             let proof = if payload.len() >= 1 + safety::RELEASE_PROOF_BYTES {
                 let mut nonce = [0u8; 8];
                 nonce.copy_from_slice(&payload[1..9]);
@@ -241,9 +244,14 @@ fn mode(m: ModeCmd, payload: &[u8]) {
                 None
             };
             if let Some(proof) = proof {
-                safety::estop_release(proof);
-                azos_drv_sys::kwarn!("[COMPANION] ESTOP cleared by verified operator authority");
-                let _ = logger::log_safety_violation_durable(logger::SAFETY_ESTOP, action_code, m.mode_id as u32);
+                if safety::estop_release_if(proof, seen) {
+                    azos_drv_sys::kwarn!("[COMPANION] ESTOP cleared by verified operator authority");
+                    let _ = logger::log_safety_violation_durable(logger::SAFETY_ESTOP, action_code, m.mode_id as u32);
+                } else {
+                    azos_drv_sys::kwarn!("[COMPANION] ESTOP release refused: the latch was taken again while it was verified");
+                    let _ = logger::log_safety_violation_durable(
+                        logger::SAFETY_ESTOP, safety::ESTOP_ACTION_REFUSED_MIRROR, seen);
+                }
             } else if let Some(n) = safety::note_refused_estop_clear() {
                 azos_drv_sys::kwarn!("[COMPANION] ESTOP_RESET recorded as a REQUEST — no verified operator authority, \
                     ESTOP stays armed (refusal #{})", n);

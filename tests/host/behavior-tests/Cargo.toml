@@ -32,6 +32,8 @@ geofence-latch-only-canary = []
 esc-wheel-channel-canary = []
 # esc_rule.rs: the ESC clamp ignores the halt rule.
 esc-halt-canary = []
+# estop.rs: a release clears whichever arming is current.
+estop-release-race-canary = []
 esc-disarm-print-canary = []
 esc-record-canary = []
 # logger.rs's ring-reserve gate canary: a known value, never enabled here (the

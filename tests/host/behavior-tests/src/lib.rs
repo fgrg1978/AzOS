@@ -3375,6 +3375,31 @@ mod payload_write_ahead {
     }
 }
 
+#[cfg(test)]
+mod estop_release_race {
+    use super::safety::*;
+
+    /// **A warrant clears only the arming it was checked against.** The word
+    /// is read before the verify window; a latch from any source inside it
+    /// makes the release fail and leaves the latch armed.
+    /// Canary `estop-release-race-canary`: the release clears the current
+    /// arming whatever was seen.
+    #[test]
+    fn a_release_does_not_clear_a_latch_taken_after_it_was_checked() {
+        let _g = super::flight_recorder::begin(0);
+        estop_release(ReleaseAuthority::for_test());
+        estop_activate();
+        let seen = estop_state();
+        let racer = std::thread::spawn(estop_activate);
+        racer.join().unwrap();
+        assert!(!estop_release_if(ReleaseAuthority::for_test(), seen), "the release cleared a newer latch");
+        assert!(estop_is_active(), "the latch taken inside the verify window was lost");
+        let now = estop_state();
+        assert!(estop_release_if(ReleaseAuthority::for_test(), now), "a release of the current arming works");
+        assert!(!estop_is_active());
+    }
+}
+
 // The ESC driver and the pure rule the flight mixer's writes obey: the real files.
 #[allow(dead_code)]
 #[cfg(test)]

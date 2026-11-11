@@ -75,6 +75,8 @@ estop-line-dead-ready-canary = []
 # Gate canary only (host suite `actuation-tests`): the gate does not order the
 # record's publish before the op's device store.
 effect-wmb-canary = []
+# estop.rs: a release clears whichever arming is current.
+estop-release-race-canary = []
 
 [dependencies]
 azos_arch     = { workspace = true }
