@@ -759,7 +759,7 @@ pub(crate) fn run(nic_present: bool) {
             if ipv6::ipv6_ready() {
                 use azos_net::udp;
                 const P6: u16 = 7601;
-                let sock = udp::bind(P6);
+                let sock = udp::bind6(P6);
                 if sock < 0 {
                     bad2 |= 1 << 21;
                 } else {

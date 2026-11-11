@@ -5199,6 +5199,51 @@ mod udp_icmp {
         udp::unbind(open as usize);
     }
 
+    /// An `AF_INET6` datagram socket made through the socket layer: bound,
+    /// it takes IPv6 datagrams and reports the 128-bit sender; connected, it
+    /// takes its peer's alone. **Canary** `udp-any-source-canary`.
+    #[test]
+    fn an_ipv6_datagram_socket_binds_connects_and_filters_by_peer() {
+        use crate::ipv6;
+        use crate::socket::{socket_bind6, socket_close, socket_connect6_with_yield, socket_create,
+                            socket_recv, socket_recvfrom6, SockAddr6, AF_INET6, SOCK_DGRAM};
+        let _g = begin();
+        let me = ipv6::ipv6_link_local();
+        let a = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42];
+        let b = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x43];
+        let dgram = |src: &[u8; 16], sport: u16, dport: u16| {
+            let mut d = Vec::new();
+            d.extend_from_slice(&sport.to_be_bytes());
+            d.extend_from_slice(&dport.to_be_bytes());
+            d.extend_from_slice(&12u16.to_be_bytes());
+            d.extend_from_slice(&[0, 0]);
+            d.extend_from_slice(b"ping");
+            let ck = ipv6::pseudo_checksum(src, &me, ipv6::NEXTHDR_UDP, &d);
+            d[6..8].copy_from_slice(&(if ck == 0 { 0xFFFF } else { ck }).to_be_bytes());
+            d
+        };
+        let fd = socket_create(AF_INET6, SOCK_DGRAM, 0);
+        assert!(fd >= 0, "no IPv6 datagram socket");
+        assert_eq!(socket_bind6(fd, &SockAddr6 { port: 7200, addr: [0; 16] }), 0);
+        let mut buf = [0u8; 8];
+        udp::udpv6_rx(&a, &me, &dgram(&a, 40200, 7200));
+        let mut from = SockAddr6 { port: 0, addr: [0; 16] };
+        assert_eq!(socket_recvfrom6(fd, &mut buf, &mut from), 4);
+        assert_eq!((from.addr, from.port), (a, 40200), "the 128-bit sender");
+        socket_close(fd);
+
+        let c = socket_create(AF_INET6, SOCK_DGRAM, 0);
+        let port = 7201;
+        assert_eq!(socket_bind6(c, &SockAddr6 { port, addr: [0; 16] }), 0);
+        assert_eq!(socket_connect6_with_yield(c, &SockAddr6 { port: 9400, addr: a }, 0, || {}), 0);
+        udp::udpv6_rx(&b, &me, &dgram(&b, 9400, port));
+        udp::udpv6_rx(&a, &me, &dgram(&a, 9401, port));
+        assert_eq!(socket_recv(c, &mut buf), udp::RECV_EMPTY, "a stranger reached a connected IPv6 socket");
+        udp::udpv6_rx(&a, &me, &dgram(&a, 9400, port));
+        assert_eq!(socket_recv(c, &mut buf), 4, "the peer's datagram did not");
+        socket_close(c);
+    }
+
     /// An IPv6 datagram reaches a socket of its own family and no IPv4 one,
     /// whose source field could not hold its sender. **Canary**
     /// `udp-any-source-canary`.
@@ -7456,7 +7501,9 @@ mod socket_table {
                 "domain {domain} is not AF_INET or AF_INET6",
             );
         }
-        assert_eq!(socket::socket_create(socket::AF_INET6, SOCK_DGRAM, 0), -1);
+        let dg = socket::socket_create(socket::AF_INET6, SOCK_DGRAM, 0);
+        assert!(dg >= 0, "an IPv6 datagram socket is offered");
+        socket::socket_close(dg);
         for ty in [0u32, 3, 5, u32::MAX] {
             assert_eq!(
                 socket::socket_create(AF_INET, ty, 0), -1,

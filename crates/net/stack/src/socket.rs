@@ -12,8 +12,9 @@ use azos_common::envelope::{classify_v4, classify_v6, DestClass};
 
 // Domain
 pub const AF_INET: u32  = 2;
-/// IPv6 stream sockets. Datagram sockets over IPv6 are not offered: only
-/// `ipv6::udpv6_send` and the kernel's own ICMPv6 use UDP over IPv6 today.
+/// IPv6 stream and datagram sockets. A datagram socket binds with
+/// [`socket_bind6`], connects with [`socket_connect6_with_yield`] and reports
+/// a sender with [`socket_recvfrom6`].
 pub const AF_INET6: u32 = 10;
 
 /// Raw link-layer sockets: whole Ethernet frames in and out of one
@@ -130,6 +131,8 @@ struct Socket {
     tcp:    Option<tcp::TcpHandle>,
     local:  SockAddr,
     remote: SockAddr,
+    /// The peer of a connected `AF_INET6` datagram socket.
+    remote6: SockAddr6,
     /// Created with `AF_INET6`: a stream socket that listens for, accepts and
     /// connects over IPv6 only. `local.port` holds its bound port.
     v6:     bool,
@@ -180,6 +183,7 @@ impl Socket {
             tcp:    None,
             local:  SockAddr::new(),
             remote: SockAddr::new(),
+            remote6: SockAddr6 { port: 0, addr: [0; 16] },
             v6:     false,
             owner:  SOCK_OWNER_NONE,
             mcast:  [NO_GROUP; MAX_MCAST_PER_SOCKET],
@@ -432,7 +436,7 @@ pub fn socket_create_owned(domain: u32, sock_type: u32, proto: u32, owner: u32) 
     };
     let kind = match sock_type {
         SOCK_STREAM => SockKind::Tcp,
-        SOCK_DGRAM if !v6 => SockKind::Udp,
+        SOCK_DGRAM  => SockKind::Udp,
         _           => return -1,
     };
     let mut t = SOCKS.lock();
@@ -459,6 +463,7 @@ pub fn socket_create_owned(domain: u32, sock_type: u32, proto: u32, owner: u32) 
     t.sockets[idx].tcp    = None;
     t.sockets[idx].local  = SockAddr::new();
     t.sockets[idx].remote = SockAddr::new();
+    t.sockets[idx].remote6 = SockAddr6 { port: 0, addr: [0; 16] };
     t.sockets[idx].v6     = v6;
     t.sockets[idx].owner  = owner;
     t.sockets[idx].mcast  = [NO_GROUP; MAX_MCAST_PER_SOCKET];
@@ -512,6 +517,7 @@ pub fn socket_bind(fd: i32, addr: &SockAddr) -> i32 {
     let kind = { SOCKS.lock().sockets[fd].kind };
     match kind {
         SockKind::Udp => {
+            if SOCKS.lock().sockets[fd].v6 { return -1; }
             let slot = udp::bind(addr.port);
             if slot < 0 { return -1; }
             let mut t = SOCKS.lock();
@@ -536,7 +542,7 @@ pub fn socket_bind(fd: i32, addr: &SockAddr) -> i32 {
     }
 }
 
-/// Bind an `AF_INET6` stream socket to a local port.
+/// Bind an `AF_INET6` stream or datagram socket to a local port.
 ///
 /// `addr.addr` must be the unspecified address `::` or one of ours. The
 /// listener that follows takes the whole family either way — as
@@ -545,11 +551,24 @@ pub fn socket_bind6(fd: i32, addr: &SockAddr6) -> i32 {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
     let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS) as i32;
     if addr.addr != [0u8; 16] && !ipv6::is_our_addr(&addr.addr) { return -1; }
-    let mut t = SOCKS.lock();
-    let s = &mut t.sockets[fd as usize];
-    if s.kind != SockKind::Tcp || !s.v6 { return -1; }
-    s.local = SockAddr { family: AF_INET6 as u16, port: addr.port, addr: [0; 4] };
-    0
+    let (kind, v6) = { let t = SOCKS.lock(); (t.sockets[fd as usize].kind, t.sockets[fd as usize].v6) };
+    if !v6 { return -1; }
+    match kind {
+        SockKind::Tcp => {
+            SOCKS.lock().sockets[fd as usize].local =
+                SockAddr { family: AF_INET6 as u16, port: addr.port, addr: [0; 4] };
+            0
+        }
+        SockKind::Udp => {
+            let slot = udp::bind6(addr.port);
+            if slot < 0 { return -1; }
+            let mut t = SOCKS.lock();
+            t.sockets[fd as usize].slot  = slot;
+            t.sockets[fd as usize].local = SockAddr { family: AF_INET6 as u16, port: addr.port, addr: [0; 4] };
+            0
+        }
+        _ => -1,
+    }
 }
 
 /// `NODE_BIND` for either family: [`socket_bind`] or [`socket_bind6`].
@@ -671,6 +690,7 @@ pub fn socket_connect(fd: i32, addr: &SockAddr, src_port: u16) -> i32 {
     // remote peer and `send` starts working — and it **does not touch the
     // ABI**: `connect` already took the address, it just refused it.
     if kind == SockKind::Udp {
+        if SOCKS.lock().sockets[fd].v6 { return -1; }
         if !egress_admitted_v4(fd, addr) { return EGRESS_REFUSED; }
         let mut t = SOCKS.lock();
         if t.sockets[fd].slot < 0 {
@@ -802,6 +822,28 @@ pub fn socket_connect_with_yield<F: FnMut()>(
     0
 }
 
+/// `connect` on an `AF_INET6` datagram socket: fix its peer, binding an
+/// ephemeral port first when it has none.
+fn udp_connect6(fd: usize, addr: &SockAddr6) -> i32 {
+    if !egress_admitted_v6(fd, addr) { return EGRESS_REFUSED; }
+    if SOCKS.lock().sockets[fd].slot < 0 {
+        let (mut port, mut slot) = (0, -1);
+        for _ in 0..UDP_EPHEMERAL_TRIES {
+            port = ephemeral_port();
+            slot = udp::bind6(port);
+            if slot >= 0 { break; }
+        }
+        if slot < 0 { return -1; }
+        let mut t = SOCKS.lock();
+        t.sockets[fd].slot  = slot;
+        t.sockets[fd].local = SockAddr { family: AF_INET6 as u16, port, addr: [0; 4] };
+    }
+    let mut t = SOCKS.lock();
+    t.sockets[fd].remote6 = *addr;
+    udp::connect_peer6(t.sockets[fd].slot as usize, addr.addr, addr.port);
+    0
+}
+
 /// [`socket_connect_with_yield`] for an `AF_INET6` stream socket: dial
 /// `addr` and wait for the handshake. No ARP step: IPv6 frames leave without
 /// a neighbour lookup (`ethernet::send_ipv6`).
@@ -816,7 +858,12 @@ pub fn socket_connect6_with_yield<F: FnMut()>(
     {
         let t = SOCKS.lock();
         let s = &t.sockets[fd];
-        if s.kind != SockKind::Tcp || !s.v6 || s.tcp.is_some() { return -1; }
+        if !s.v6 { return -1; }
+        if s.kind == SockKind::Udp {
+            drop(t);
+            return udp_connect6(fd, addr);
+        }
+        if s.kind != SockKind::Tcp || s.tcp.is_some() { return -1; }
     }
     if !egress_admitted_v6(fd, addr) { return EGRESS_REFUSED; }
     let Some(h) = tcp::TcpHandle::connect(addr.addr, addr.port, src_port) else { return -1 };
@@ -931,6 +978,14 @@ pub fn socket_send(fd: i32, data: &[u8]) -> i32 {
         // all that was missing was this layer routing to it. The destination
         // comes from the peer fixed by `connect`, because the `sendto` ABI
         // does not carry one.
+        SockKind::Udp if SOCKS.lock().sockets[fd as usize].v6 => {
+            let (peer, local) = {
+                let t = SOCKS.lock();
+                (t.sockets[fd as usize].remote6, t.sockets[fd as usize].local.port)
+            };
+            if peer.port == 0 { return -1; }
+            if ipv6::udpv6_send(&peer.addr, local, peer.port, data) { data.len() as i32 } else { -1 }
+        }
         SockKind::Udp => {
             let remote = { SOCKS.lock().sockets[fd as usize].remote };
             if remote.port == 0 || remote.addr == [0, 0, 0, 0] {
@@ -976,6 +1031,7 @@ pub fn socket_sendto(fd: i32, data: &[u8], dst: &SockAddr) -> i32 {
     match kind {
         SockKind::Tcp => h.map_or(-1, |h| h.send_data(data)),
         SockKind::Udp => {
+            if SOCKS.lock().sockets[fd as usize].v6 { return -1; }
             if dst.port == 0 || dst.addr == [0, 0, 0, 0] { return -1; }
             if !egress_admitted_v4(fd as usize, dst) { return EGRESS_REFUSED; }
             match udp::sendto(slot, &dst.addr, dst.port, data) {
@@ -995,6 +1051,15 @@ pub fn socket_is_datagram(fd: i32) -> bool {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return false; }
     let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
     matches!(SOCKS.lock().sockets[fd].kind, SockKind::Udp)
+}
+
+/// [`socket_recvfrom`] for an `AF_INET6` datagram socket.
+pub fn socket_recvfrom6(fd: i32, buf: &mut [u8], src: &mut SockAddr6) -> i32 {
+    if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
+    let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
+    let (kind, slot) = { let t = SOCKS.lock(); (t.sockets[fd].kind, t.sockets[fd].slot) };
+    if slot < 0 || kind != SockKind::Udp { return -1; }
+    udp::recvfrom6(slot, buf, &mut src.addr, &mut src.port)
 }
 
 /// Receive, reporting the sender.

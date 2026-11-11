@@ -1087,7 +1087,9 @@ fn an_af_inet6_stream_socket_listens_accepts_connects_sends_and_closes() {
     let me = ipv6::ipv6_link_local();
     for fd in 0..MAX_SOCKETS { socket_close(fd as i32); }
 
-    assert_eq!(socket_create(AF_INET6, SOCK_DGRAM, 0), -1, "no datagram sockets over IPv6");
+    let dg = socket_create(AF_INET6, SOCK_DGRAM, 0);
+    assert!(dg >= 0, "an IPv6 datagram socket");
+    socket_close(dg);
     assert_eq!(socket_create(AF_INET6 + 100, SOCK_STREAM, 0), -1);
 
     let l = socket_create(AF_INET6, SOCK_STREAM, 0);

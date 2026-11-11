@@ -95,13 +95,15 @@ pub fn rx_drop_stats() -> (u32, u32, u32) {
 struct UdpRxPkt {
     data:     [u8; UDP_RX_PKT_MAX],
     len:      usize,
-    src_ip:   [u8; 4],
+    /// The sender: an IPv4 address in the first four bytes (the rest zero),
+    /// or an IPv6 one.
+    src_ip:   [u8; 16],
     src_port: u16,
 }
 
 impl UdpRxPkt {
     const fn new() -> Self {
-        UdpRxPkt { data: [0u8; UDP_RX_PKT_MAX], len: 0, src_ip: [0; 4], src_port: 0 }
+        UdpRxPkt { data: [0u8; UDP_RX_PKT_MAX], len: 0, src_ip: [0; 16], src_port: 0 }
     }
 }
 
@@ -142,7 +144,7 @@ impl UdpRxBuf {
         self.count = 0;
     }
 
-    fn push(&mut self, src_ip: [u8; 4], src_port: u16, payload: &[u8]) {
+    fn push(&mut self, src_ip: [u8; 16], src_port: u16, payload: &[u8]) {
         // Size first, eviction second. The other order drops a datagram we
         // already accepted in order to make room for one we are about to
         // refuse — paying for the refusal with somebody else's data.
@@ -194,7 +196,7 @@ impl UdpRxBuf {
         self.count += 1;
     }
 
-    fn pop(&mut self, buf: &mut [u8], src_ip: &mut [u8; 4], src_port: &mut u16) -> i32 {
+    fn pop(&mut self, buf: &mut [u8], src_ip: &mut [u8; 16], src_port: &mut u16) -> i32 {
         if self.count == 0 {
             return if cfg!(feature = "udp-recv-zero-canary") { 0 } else { RECV_EMPTY };
         }
@@ -270,6 +272,9 @@ impl UdpSocket {
 struct UdpTable {
     socks: [UdpSocket; UDP_MAX_SOCKETS],
     rx:    [UdpRxBuf;  UDP_MAX_SOCKETS],
+    /// The peer of a connected IPv6 socket, apart from `socks` for the size of
+    /// its identity.
+    peer6: [[u8; 16]; UDP_MAX_SOCKETS],
 }
 
 impl UdpTable {
@@ -277,6 +282,7 @@ impl UdpTable {
         UdpTable {
             socks: [const { UdpSocket::new() }; UDP_MAX_SOCKETS],
             rx:    [const { UdpRxBuf::new()  }; UDP_MAX_SOCKETS],
+            peer6: [[0; 16]; UDP_MAX_SOCKETS],
         }
     }
 }
@@ -325,6 +331,7 @@ fn bind_family(port: u16, v6: bool) -> i32 {
             t.socks[i].bound       = true;
             t.socks[i].local_port  = port;
             t.socks[i].remote_ip   = 0;
+            t.peer6[i]             = [0; 16];
             t.socks[i].remote_port = 0;
             t.socks[i].v6          = v6;
             t.rx[i].clear();
@@ -344,14 +351,29 @@ pub fn connect_peer(idx: usize, ip: [u8; 4], port: u16) {
     t.socks[idx].remote_port = port;
 }
 
-/// Whether a datagram from `ip:port` is for socket `s`, as far as its peer
-/// goes: any datagram for an unconnected one, the peer's alone for a
-/// connected one.
-fn from_peer(s: &UdpSocket, ip: [u8; 4], port: u16) -> bool {
+/// [`connect_peer`] for an IPv6 socket.
+pub fn connect_peer6(idx: usize, ip: [u8; 16], port: u16) {
+    if idx >= UDP_MAX_SOCKETS { return; }
+    let mut t = UDP_SOCKETS.lock();
+    if !t.socks[idx].bound || !t.socks[idx].v6 { return; }
+    t.peer6[idx]             = ip;
+    t.socks[idx].remote_port = port;
+}
+
+/// Whether a datagram from `ip:port` (`ip` as a receive slot holds it) is for
+/// socket `s`, as far as its peer goes: any datagram for an unconnected one,
+/// the peer's alone for a connected one.
+fn from_peer(s: &UdpSocket, peer6: &[u8; 16], ip: [u8; 16], port: u16) -> bool {
     if cfg!(feature = "udp-any-source-canary") {
         return true;
     }
-    s.remote_port == 0 || (s.remote_ip == u32::from_be_bytes(ip) && s.remote_port == port)
+    if s.remote_port == 0 { return true; }
+    let same = if s.v6 {
+        *peer6 == ip
+    } else {
+        ip[4..] == [0; 12] && s.remote_ip == u32::from_be_bytes([ip[0], ip[1], ip[2], ip[3]])
+    };
+    same && s.remote_port == port
 }
 
 /// Unbind (close) a UDP socket.
@@ -419,10 +441,27 @@ pub fn recvfrom(
     src_ip:   &mut [u8; 4],
     src_port: &mut u16,
 ) -> i32 {
+    let mut wide = [0u8; 16];
+    let n = recvfrom_any(sock, buf, &mut wide, src_port, false);
+    src_ip.copy_from_slice(&wide[..4]);
+    n
+}
+
+/// [`recvfrom`] for a socket of [`bind6`]: the sender's IPv6 address.
+pub fn recvfrom6(
+    sock:     i32,
+    buf:      &mut [u8],
+    src_ip:   &mut [u8; 16],
+    src_port: &mut u16,
+) -> i32 {
+    recvfrom_any(sock, buf, src_ip, src_port, true)
+}
+
+fn recvfrom_any(sock: i32, buf: &mut [u8], src_ip: &mut [u8; 16], src_port: &mut u16, v6: bool) -> i32 {
     if sock < 0 || sock as usize >= UDP_MAX_SOCKETS { return -1; }
     let idx = sock as usize;
     let mut t = UDP_SOCKETS.lock();
-    if !t.socks[idx].bound { return -1; }
+    if !t.socks[idx].bound || t.socks[idx].v6 != v6 { return -1; }
     t.rx[idx].pop(buf, src_ip, src_port)
 }
 
@@ -431,7 +470,7 @@ pub fn recv(idx: usize, buf: &mut [u8]) -> i32 {
     if idx >= UDP_MAX_SOCKETS { return -1; }
     let mut t = UDP_SOCKETS.lock();
     if !t.socks[idx].bound { return -1; }
-    let mut _ip  = [0u8; 4];
+    let mut _ip  = [0u8; 16];
     let mut _port = 0u16;
     t.rx[idx].pop(buf, &mut _ip, &mut _port)
 }
@@ -536,8 +575,10 @@ fn dispatch(src_ip: &[u8; 4], seg: &[u8]) {
     let mut t = UDP_SOCKETS.lock();
     for i in 0..UDP_MAX_SOCKETS {
         if t.socks[i].bound && t.socks[i].local_port == dst_port && !t.socks[i].v6 {
-            if from_peer(&t.socks[i], *src_ip, src_port) {
-                t.rx[i].push(*src_ip, src_port, payload);
+            let mut wide = [0u8; 16];
+            wide[..4].copy_from_slice(src_ip);
+            if from_peer(&t.socks[i], &t.peer6[i], wide, src_port) {
+                t.rx[i].push(wide, src_port, payload);
             }
             return;
         }
@@ -550,24 +591,12 @@ fn dispatch(src_ip: &[u8; 4], seg: &[u8]) {
 /// Routes the payload to the bound IPv6 socket ([`bind6`]) of that port; an
 /// IPv4 socket is never handed one.
 ///
-/// # Source address and the v4 socket table
+/// # Source address
 ///
-/// There is no AF_INET6 socket API in this stack, so a v6 datagram has to be
-/// delivered — if at all — through the same table the IPv4 path uses, whose
-/// `src_ip` field is four bytes wide. This function used to fill that field
-/// with the last four bytes of the IPv6 source address. That is a forgery
-/// primitive: those four bytes are entirely under a remote sender's control,
-/// so any consumer that authenticates a peer by comparing `src_ip` (the
-/// boot-time TFTP fetch in `tftp_client.rs` is the in-tree example) could be
-/// handed a datagram that claims to be from the server while coming from an
-/// arbitrary IPv6 host — and unlike the IPv4 path, nothing on the way here
-/// checked it against a real v4 peer.
-///
-/// The source is therefore reported as the unspecified address `0.0.0.0`,
-/// which is never a valid unicast peer, so every equality check against a real
-/// server address fails closed. A future AF_INET6 socket layer should carry
-/// the full 128-bit source instead of narrowing it; until one exists, refusing
-/// to synthesize is the honest answer.
+/// A datagram is delivered only to a socket of [`bind6`], whose receive slot
+/// holds the full 128-bit sender. An IPv4 socket is never handed one: its
+/// peer checks and consumers compare four bytes, which an IPv6 sender
+/// controls. [`recvfrom6`] reports the sender.
 pub fn udpv6_rx(src_ipv6: &[u8; 16], dst_ipv6: &[u8; 16], data: &[u8]) {
     // Same rule as the IPv4 path: trim to the declared UDP length before any
     // range is derived from it, and reject a length below the header size or
@@ -591,17 +620,13 @@ pub fn udpv6_rx(src_ipv6: &[u8; 16], dst_ipv6: &[u8; 16], data: &[u8]) {
     let src_port = u16::from_be_bytes(hdr.src_port);
     let payload  = &seg[UDP_HDR_SIZE..];
 
-    // Do NOT narrow the IPv6 source into the v4 field — see the note above.
-    // 0.0.0.0 is the unspecified address: no peer legitimately has it, so a
-    // consumer comparing it against an expected server address rejects.
-    const SRC_UNSPECIFIED: [u8; 4] = [0, 0, 0, 0];
-    let src_ip4 = SRC_UNSPECIFIED;
-
     let mut t = UDP_SOCKETS.lock();
     for i in 0..UDP_MAX_SOCKETS {
         if t.socks[i].bound && t.socks[i].local_port == dst_port {
-            if t.socks[i].v6 || cfg!(feature = "udp-any-source-canary") {
-                t.rx[i].push(src_ip4, src_port, payload);
+            if (t.socks[i].v6 || cfg!(feature = "udp-any-source-canary"))
+                && from_peer(&t.socks[i], &t.peer6[i], *src_ipv6, src_port)
+            {
+                t.rx[i].push(*src_ipv6, src_port, payload);
             }
             return;
         }
