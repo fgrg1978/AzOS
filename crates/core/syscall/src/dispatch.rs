@@ -884,6 +884,11 @@ fn fast_ipc_reply_words(handle: u64, words: [u64; 4]) -> i64 {
     // bit 63 is set is rejected outright rather than truncated, so a
     // server that stored a negative return value and replayed it
     // cannot land on a live slot.
+    // A call that carries a deadline is answered with the descriptor form: only that
+    // reply can say the answer is late (`MSG_LATE`, one record).
+    if azos_ipc::fastcall::ceiling_of(handle).is_some() {
+        return -1;
+    }
     let replier_tid = azos_sched::current_task_tid();
     let privileged = azos_sched::current_user_pt() == 0;
     ipc_trace!("[IPC] REPLY srv={} handle={:#x} w0={:#x}", replier_tid, handle, words[0]);
