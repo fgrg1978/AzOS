@@ -138,6 +138,12 @@ pub fn set_provider_check(check: ProviderCheck) {
 // through the hooks below, installed by `azos_safety_core::actuation` only
 // when the image has the feature; unset, the ops answer `UNSUPPORTED`.
 
+/// The IDL deadlines of `drive` and of `spec_end`: a commit replays one drive
+/// per held effect, so the second must cover `EFFECT_SPEC_HELD` of the first
+/// (asserted where the gates are wired).
+pub const DRIVE_DEADLINE_NS: u64 = azos_devif::motor::MotorIdl::OPS[(azos_devif::motor::MotorIdl::OP_DRIVE - 1) as usize].deadline_ns;
+pub const SPEC_END_DEADLINE_NS: u64 = azos_devif::motor::MotorIdl::OPS[(azos_devif::motor::MotorIdl::OP_SPEC_END - 1) as usize].deadline_ns;
+
 /// The rule number of a receipt that names no decision rule: the motor layer's
 /// own refusal while the machine is halted for motion writes no record.
 pub const RULE_NONE: u8 = 255;
@@ -148,6 +154,8 @@ pub const RULE_NONE: u8 = 255;
 pub struct Receipt {
     pub rule: u8,
     pub verdict: u8,
+    /// The gate's reason number for a refusal; 0 for none.
+    pub why: u8,
     pub n: [u64; 3],
 }
 
@@ -184,8 +192,9 @@ pub struct Ended {
 pub type DryGate = fn(&MotorEffect, bool) -> Receipt;
 /// `hold_drive`'s gate, with the same two arguments.
 pub type HoldGate = fn(&MotorEffect, bool) -> HoldReply;
-/// `spec_end`'s gate: the caller's task and whether to commit.
-pub type EndGate = fn(u32, bool) -> Ended;
+/// `spec_end`'s gate: the caller's task, whether to commit, and whether the
+/// caller holds `WRITE` now on the endpoint of a wheel.
+pub type EndGate = fn(u32, bool, &dyn Fn(u32) -> bool) -> Ended;
 /// The effect gate for a step of a commit: like [`EffectGate`], with the
 /// refusal's receipt.
 pub type ReceiptGate = fn(&MotorEffect, &mut dyn FnMut() -> bool) -> Result<(), u64>;
@@ -229,20 +238,38 @@ pub enum Replayed {
     /// The gate refused it, with its receipt.
     Refused(u64),
     NoDevice,
+    /// The committer's authority or the holder's standing did not carry the
+    /// step: see [`replay`].
+    Denied,
 }
 
-/// The device op of an admitted drive: write the wheel and note its
-/// commander, as `drive` does. Whether the wheel took it.
-fn apply(e: &MotorEffect) -> bool {
+/// The device op of an admitted drive: write the wheel and note `commander`
+/// (the task whose exit stops it) as `drive` does. Whether the wheel took it.
+fn apply(e: &MotorEffect, commander: u32) -> bool {
     let Some(d) = direction_of(e.dir) else { return false };
     let (rc, applied) = motor_set_reporting(e.wheel, d, e.pct);
-    crate::motor_commander::note(e.wheel, e.tid, applied);
+    crate::motor_commander::note(e.wheel, commander, applied);
     took(rc)
 }
 
 /// Issue a held drive as `drive` would now: the provider check, the halt rule
 /// before any record, then the effect gate (so the world as it is decides).
-pub fn replay(e: &MotorEffect) -> Replayed {
+/// The wheel is noted against `committer`, the task that ended the chain, not
+/// the holder, which may be gone. Nothing of the hold's authority is carried:
+/// the step is `Denied` unless the holder is still a live task of the
+/// committer's Domain (a reused tid would run it under another label) and
+/// `allowed` says the committer holds `WRITE` on the wheel now.
+pub fn replay(e: &MotorEffect, committer: u32, allowed: &dyn Fn(u32) -> bool) -> Replayed {
+    fn root(tid: u32) -> Option<u32> {
+        azos_sched::idx_for_tid(tid).map(|i| azos_sched::domain::root_of(azos_sched::task_domain(i)))
+    }
+    let holder_here = {
+        let h = root(e.tid);
+        h.is_some() && h == root(committer)
+    } || cfg!(feature = "spec-replay-holder-canary");
+    if !holder_here || !allowed(e.wheel) {
+        return Replayed::Denied;
+    }
     match PROVIDER_CHECK.get() {
         Some(served) if served(e) => {}
         _ => return Replayed::NoDevice,
@@ -251,12 +278,12 @@ pub fn replay(e: &MotorEffect) -> Replayed {
         return Replayed::Halted;
     }
     match RECEIPT_GATE.get() {
-        Some(gate) => match gate(e, &mut || apply(e)) {
+        Some(gate) => match gate(e, &mut || apply(e, committer)) {
             Ok(()) => Replayed::Issued,
             Err(receipt) => Replayed::Refused(receipt),
         },
         None => {
-            apply(e);
+            apply(e, committer);
             Replayed::Issued
         }
     }
@@ -596,26 +623,23 @@ impl azos_devif::Motor for MotorServer {
         }
     }
 
-    fn dry_drive(&self, dir: u32, pct: u32, part: u32) -> Out<[u64; 2]> {
+    fn dry_drive(&self, dir: u32, pct: u32) -> Out<[u64; 2]> {
         let id = match self.wheel_writer::<[u64; 2]>() {
             Ok(id) => id,
             Err(o) => return o,
         };
-        if direction_of(dir).is_none() || pct > 100 || part > 1 {
+        if direction_of(dir).is_none() || pct > 100 {
             return Out::err(outcome::BAD_ARGUMENT);
         }
         let Some(dry) = DRY_GATE.get() else { return Out::err(outcome::UNSUPPORTED) };
         let effect = drive_effect(id, self.0.tid, dir, pct);
         let r = dry(&effect, !effect.toward_safe && motor_halted());
-        Out::ok(if part == 0 {
-            [(r.rule as u64) << 56 | (r.verdict as u64) << 48 | r.n[0] & (1 << 48) - 1, r.n[1]]
-        } else {
-            [r.n[2], 0]
-        })
+        const N40: u64 = (1 << 40) - 1;
+        Out::ok([(r.rule as u64) << 56 | (r.verdict as u64) << 48 | (r.why as u64) << 40 | r.n[2] & N40, r.n[1]])
     }
 
-    fn hold_drive(&mut self, dir: u32, pct: u32) -> Out<u32> {
-        let id = match self.wheel_writer::<u32>() {
+    fn hold_drive(&mut self, dir: u32, pct: u32) -> Out<u64> {
+        let id = match self.wheel_writer::<u64>() {
             Ok(id) => id,
             Err(o) => return o,
         };
@@ -627,9 +651,10 @@ impl azos_devif::Motor for MotorServer {
         // A stop is never held: the ordinary drive, through the gate, now.
         let reply = if effect.toward_safe && !cfg!(feature = "spec-hold-stop-canary") { HoldReply::Straight } else { hold(&effect, motor_halted()) };
         match reply {
-            HoldReply::Held(n) => Out::ok(n),
-            HoldReply::Refused(_) | HoldReply::Halted => Out::err(outcome::REFUSED),
-            HoldReply::Full(_) => Out::err(outcome::NO_RESOURCE),
+            HoldReply::Held(n) => Out::ok(n as u64),
+            HoldReply::Refused(id) => Out::new(outcome::REFUSED, id),
+            HoldReply::Halted => Out::err(outcome::REFUSED),
+            HoldReply::Full(id) => Out::new(outcome::NO_RESOURCE, id),
             HoldReply::NoDevice => Out::err(outcome::UNSUPPORTED),
             HoldReply::Straight => {
                 let out = azos_devif::Motor::drive(self, dir, pct);
@@ -642,8 +667,14 @@ impl azos_devif::Motor for MotorServer {
         if let Err(o) = self.wheel_writer::<[u64; 2]>() {
             return o;
         }
+        let me = &self.0;
+        // The committer's authority now, for every wheel in the chain.
+        let allowed = |wheel: u32| {
+            cfg!(feature = "spec-end-any-wheel-canary")
+                || wheel < WHEELS && (wheel == me.badge || me.also_carries(key::MOTOR, wheel, CapPerms::WRITE))
+        };
         let Some(end) = END_GATE.get() else { return Out::err(outcome::UNSUPPORTED) };
-        let e = end(self.0.tid, commit);
+        let e = end(self.0.tid, commit, &allowed);
         let n = |v: u32| v.min(0xFFFF) as u64;
         Out::ok([n(e.issued) << 48 | n(e.dropped) << 32 | n(e.step) << 16 | e.expired as u64, e.receipt])
     }

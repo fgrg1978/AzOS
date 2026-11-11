@@ -281,6 +281,10 @@ pub fn admit(tid: u32, ep_raw: u32, header: u64) -> Option<Caller> {
         }
         let (_, rights, _) = t.peek_raw(h)?;
         let badge = t.ext_of(h).map_or(0, |e| e.badge);
+        // A dry run asks and changes nothing: the use the resolve counted is given back.
+        if takes_no_quota(header) {
+            t.refund_quota(h);
+        }
         Some(Some(Caller { tid, badge, rights }))
     })??;
     if who.is_none() {
@@ -291,6 +295,15 @@ pub fn admit(tid: u32, ep_raw: u32, header: u64) -> Option<Caller> {
         );
     }
     who
+}
+
+/// Is the op in `header` one that takes no `QUOTA` use of its capability:
+/// `Motor::dry_drive`, which only asks (the effect gate's own state is
+/// untouched, so there is nothing for the use to pay for)?
+fn takes_no_quota(header: u64) -> bool {
+    !cfg!(feature = "spec-dry-charges-canary")
+        && azos_idl::header_id(header) == azos_devif::motor::MOTOR_ID
+        && azos_idl::header_op(header) == azos_devif::motor::MotorIdl::OP_DRY_DRIVE
 }
 
 /// One hosted interface: its host key, whether its requests may carry

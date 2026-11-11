@@ -12763,6 +12763,10 @@ host_job host_canary_row "speculative: commit trusts the hold canary" actuation-
 host_job host_canary_row "speculative: a stop is held canary" actuation-tests spec-hold-safe-canary a_stop_is_never_held_and_is_always_admitted
 host_job host_canary_row "speculative: chain limit canary" actuation-tests spec-limit-canary the_limit_refuses_the_next_hold_and_keeps_the_chain
 host_job host_canary_row "speculative: deadline abort canary" actuation-tests spec-no-abort-canary a_chain_past_its_deadline_is_dropped_with_a_record
+host_job host_canary_row "speculative: late hold lost canary" actuation-tests spec-commit-drops-late-canary a_denied_step_has_a_receipt_and_a_hold_during_a_commit_is_not_lost
+host_job host_canary_row "speculative: commit drives an unheld wheel canary" syscall-tests spec-end-any-wheel-canary a_commit_does_not_drive_a_wheel_its_caller_no_longer_holds
+host_job host_canary_row "speculative: replay of a gone holder canary" syscall-tests spec-replay-holder-canary a_drive_held_by_a_task_that_is_gone_is_not_replayed
+host_job host_canary_row "speculative: dry drive takes a quota use canary" syscall-tests spec-dry-charges-canary a_dry_drive_takes_no_quota_use_and_a_hold_takes_one
 host_job host_canary_row "speculative: motor stop held canary" syscall-tests spec-hold-stop-canary a_stop_is_carried_out_at_once_and_never_held
 host_job host_canary_row "speculative: commit ignores the halt rule canary" syscall-tests spec-replay-halted-canary an_estop_between_hold_and_commit_refuses_the_commit_and_so_does_a_tightened_envelope
 host_job host_canary_row "envelope: reserve canary" sched-policy-tests rt-envelope-canary a_reservation_the_row_holds_is_refused_and_leaves_one_record

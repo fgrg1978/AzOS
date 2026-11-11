@@ -49,6 +49,7 @@ pub const PHASE_ABORT: u64 = 3;
 pub const PHASE_DEADLINE: u64 = 4;
 pub const PHASE_LIMIT: u64 = 5;
 pub const PHASE_HALTED: u64 = 6;
+pub const PHASE_DENIED: u64 = 7;
 
 #[derive(Clone, Copy)]
 struct Held {
@@ -168,6 +169,10 @@ pub enum Replay {
     Halted,
     /// The gate refused it; the decision record id of its receipt.
     Refused(u64),
+    /// The host does not let this step run for the committer: the capability
+    /// for its device is not held now, its holder is gone or in another
+    /// Domain, or no device serves it. Recorded here, so the step has a receipt.
+    Denied,
 }
 
 /// The end of a chain.
@@ -210,6 +215,21 @@ fn clear(domain: u32) -> usize {
     })
 }
 
+/// End `domain`'s chain if it holds no step past `step`; `false` if another
+/// hold arrived and the commit has more to do.
+fn finish(domain: u32, step: usize) -> bool {
+    let mut chains = CHAINS.lock();
+    match chains.iter_mut().find(|c| c.domain == domain) {
+        Some(c) if c.n > step && !cfg!(feature = "spec-commit-drops-late-canary") => false,
+        Some(c) => {
+            c.n = 0;
+            c.domain = 0;
+            true
+        }
+        None => true,
+    }
+}
+
 /// Issue `domain`'s chain in order. `replay` is the host's normal gate for
 /// one step, called with the effect and its timing; a refusal or a halted
 /// machine ends the chain there. Nothing held: an empty report. An effect held
@@ -243,6 +263,10 @@ pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) ->
                 r.stopped = Some((step as u32, id));
             }
             Replay::Refused(receipt) => r.stopped = Some((step as u32, receipt)),
+            Replay::Denied => {
+                let id = note(Verdict::Refuse, h.e.tid, PHASE_DENIED, effect, step as u64);
+                r.stopped = Some((step as u32, id));
+            }
         }
         if r.stopped.is_some() {
             r.dropped = (n - step - 1) as u32;
@@ -252,6 +276,11 @@ pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) ->
             break;
         }
         step += 1;
+        // Nothing held since the last step: the chain ends in the same lock
+        // that saw it empty, so a hold that lands now is a step, not a loss.
+        if finish(domain, step) {
+            return r;
+        }
     }
     clear(domain);
     r

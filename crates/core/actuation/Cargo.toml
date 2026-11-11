@@ -20,6 +20,8 @@ spec-hold-safe-canary = []
 spec-limit-canary = []
 spec-commit-trusts-hold-canary = []
 spec-no-abort-canary = []
+# A commit ends its chain without looking for an effect held while it ran.
+spec-commit-drops-late-canary = []
 # Gate canary only (host suite `actuation-tests`): the devices phase is not
 # entered in order.
 devices-phase-canary = []

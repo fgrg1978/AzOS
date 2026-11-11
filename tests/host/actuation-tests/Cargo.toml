@@ -80,6 +80,8 @@ spec-hold-safe-canary = []
 spec-limit-canary = []
 spec-commit-trusts-hold-canary = []
 spec-no-abort-canary = []
+# A commit ends its chain without looking for an effect held while it ran.
+spec-commit-drops-late-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

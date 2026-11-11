@@ -1306,12 +1306,12 @@ static REPLAYED: Mutex<Vec<Replayed>> = Mutex::new(Vec::new());
 
 fn spec_dry(e: &MotorEffect, halted: bool) -> Receipt {
     if halted {
-        return Receipt { rule: motor_host::RULE_NONE, verdict: 1, n: [0; 3] };
+        return Receipt { rule: motor_host::RULE_NONE, verdict: 1, why: 0, n: [0; 3] };
     }
     if GATE_REFUSES.load(SeqCst) && !e.toward_safe {
-        return Receipt { rule: 34, verdict: 1, n: [(1 << 8) | 1, 7, 99] };
+        return Receipt { rule: 34, verdict: 1, why: 6, n: [(1 << 8) | 1, 7, 99] };
     }
-    Receipt { rule: 34, verdict: 0, n: [(1 << 8) | e.toward_safe as u64, 2, 0] }
+    Receipt { rule: 34, verdict: 0, why: 0, n: [(1 << 8) | e.toward_safe as u64, 2, 0] }
 }
 
 fn spec_hold(e: &MotorEffect, halted: bool) -> HoldReply {
@@ -1326,7 +1326,7 @@ fn spec_hold(e: &MotorEffect, halted: bool) -> HoldReply {
     HoldReply::Held(h.len() as u32)
 }
 
-fn spec_end(_tid: u32, commit: bool) -> Ended {
+fn spec_end(tid: u32, commit: bool, allowed: &dyn Fn(u32) -> bool) -> Ended {
     let held = core::mem::take(&mut *HELD.lock().unwrap_or_else(|x| x.into_inner()));
     let mut end = Ended { issued: 0, dropped: held.len() as u32, step: u32::MAX, expired: false, receipt: 0 };
     if !commit {
@@ -1334,7 +1334,7 @@ fn spec_end(_tid: u32, commit: bool) -> Ended {
     }
     end.dropped = 0;
     for (i, e) in held.iter().enumerate() {
-        let r = motor_host::replay(e);
+        let r = motor_host::replay(e, tid, allowed);
         REPLAYED.lock().unwrap_or_else(|x| x.into_inner()).push(r);
         match r {
             Replayed::Issued => end.issued += 1,
@@ -1362,7 +1362,9 @@ fn spec_receipt_gate(e: &MotorEffect, op: &mut dyn FnMut() -> bool) -> Result<()
 struct Spec;
 
 impl Spec {
-    fn on() -> Spec {
+    fn on(s: &Scene) -> Spec {
+        // The scene's task is a live member of a Domain, as the commit asks.
+        azos_sched::shim_bind_domain(s.tid, 0x5eed);
         HELD.lock().unwrap_or_else(|x| x.into_inner()).clear();
         REPLAYED.lock().unwrap_or_else(|x| x.into_inner()).clear();
         GATE_SEEN.lock().unwrap_or_else(|x| x.into_inner()).clear();
@@ -1374,6 +1376,7 @@ impl Spec {
 
 impl Drop for Spec {
     fn drop(&mut self) {
+        azos_sched::shim_unbind_domains();
         motor_host::clear_spec_gates_for_tests();
     }
 }
@@ -1386,38 +1389,35 @@ fn the_speculative_ops_need_the_gates_and_write() {
     let s = scene();
     motor_host::clear_spec_gates_for_tests();
     let mut w = who(&s, 0, CapPerms::RW);
-    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 0), Out::err(outcome::UNSUPPORTED));
+    assert_eq!(w.dry_drive(DIR_FORWARD, 30), Out::err(outcome::UNSUPPORTED));
     assert_eq!(w.hold_drive(DIR_FORWARD, 30), Out::err(outcome::UNSUPPORTED));
     assert_eq!(w.spec_end(true), Out::err(outcome::UNSUPPORTED));
-    let _spec = Spec::on();
+    let _spec = Spec::on(&s);
     let mut ro = who(&s, 0, CapPerms::READ);
-    assert_eq!(ro.dry_drive(DIR_FORWARD, 30, 0), Out::err(outcome::DENIED));
+    assert_eq!(ro.dry_drive(DIR_FORWARD, 30), Out::err(outcome::DENIED));
     assert_eq!(ro.hold_drive(DIR_FORWARD, 30), Out::err(outcome::DENIED));
     assert_eq!(ro.spec_end(true), Out::err(outcome::DENIED));
-    assert_eq!(w.dry_drive(9, 30, 0), Out::err(outcome::BAD_ARGUMENT), "a direction past coast");
-    assert_eq!(w.dry_drive(DIR_FORWARD, 101, 0), Out::err(outcome::BAD_ARGUMENT));
-    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 2), Out::err(outcome::BAD_ARGUMENT), "a part past the second");
+    assert_eq!(w.dry_drive(9, 30), Out::err(outcome::BAD_ARGUMENT), "a direction past coast");
+    assert_eq!(w.dry_drive(DIR_FORWARD, 101), Out::err(outcome::BAD_ARGUMENT));
     assert_eq!(w.hold_drive(DIR_FORWARD, 101), Out::err(outcome::BAD_ARGUMENT));
 }
 
-/// **A dry drive answers and moves nothing.** The receipt comes in two parts;
+/// **A dry drive answers and moves nothing.** The receipt comes in one reply;
 /// a halted machine answers rule 255 without asking the gate; nothing reaches
 /// the pins or the PWM, and nothing is held.
 #[test]
 fn a_dry_drive_answers_with_the_receipt_and_touches_no_wheel() {
     let _g = serial();
     let s = scene();
-    let _spec = Spec::on();
+    let _spec = Spec::on(&s);
     let mut w = who(&s, 0, CapPerms::RW);
-    let admit = w.dry_drive(DIR_FORWARD, 30, 0);
-    assert_eq!(admit, Out::ok([34u64 << 56 | 0 << 48 | 1 << 8, 2]));
-    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 1), Out::ok([0, 0]));
+    // One reply: [rule << 56 | verdict << 48 | why << 40 | n2, n1].
+    assert_eq!(w.dry_drive(DIR_FORWARD, 30), Out::ok([34u64 << 56 | 0 << 48 | 0 << 40 | 0, 2]));
     GATE_REFUSES.store(true, SeqCst);
-    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 0), Out::ok([34u64 << 56 | 1 << 48 | (1 << 8 | 1), 7]));
-    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 1), Out::ok([99, 0]));
+    assert_eq!(w.dry_drive(DIR_FORWARD, 30), Out::ok([34u64 << 56 | 1 << 48 | 6 << 40 | 99, 7]));
     GATE_REFUSES.store(false, SeqCst);
     arm(Halt::Estop);
-    assert_eq!(w.dry_drive(DIR_FORWARD, 30, 0), Out::ok([255u64 << 56 | 1 << 48, 0]));
+    assert_eq!(w.dry_drive(DIR_FORWARD, 30), Out::ok([255u64 << 56 | 1 << 48, 0]));
     assert!(gpio_calls().is_empty() && pwm_calls().is_empty(), "a dry drive reached the wheel");
     assert!(HELD.lock().unwrap().is_empty());
 }
@@ -1429,10 +1429,10 @@ fn a_dry_drive_answers_with_the_receipt_and_touches_no_wheel() {
 fn held_drives_write_no_wheel_until_commit_then_issue_in_order() {
     let _g = serial();
     let s = scene();
-    let _spec = Spec::on();
+    let _spec = Spec::on(&s);
     let mut w = who(&s, 0, CapPerms::RW);
     for (i, pct) in [20u32, 30, 40].into_iter().enumerate() {
-        assert_eq!(w.hold_drive(DIR_FORWARD, pct), Out::ok(i as u32 + 1));
+        assert_eq!(w.hold_drive(DIR_FORWARD, pct), Out::ok(i as u64 + 1));
     }
     assert!(gpio_calls().is_empty() && pwm_calls().is_empty(), "a hold reached the wheel");
     assert_eq!(w.spec_end(true), Out::ok([3u64 << 48 | 0xFFFF << 16, 0]));
@@ -1455,18 +1455,18 @@ fn held_drives_write_no_wheel_until_commit_then_issue_in_order() {
 fn a_stop_is_carried_out_at_once_and_never_held() {
     let _g = serial();
     let s = scene();
-    let _spec = Spec::on();
+    let _spec = Spec::on(&s);
     let mut w = who(&s, 0, CapPerms::RW);
     w.hold_drive(DIR_FORWARD, 40);
     clear_probes();
     for (dir, pct) in [(DIR_COAST, 0), (DIR_BRAKE, 0), (DIR_FORWARD, 0)] {
-        assert_eq!(w.hold_drive(dir, pct), Out::ok(0), "dir {dir} pct {pct}");
+        assert_eq!(w.hold_drive(dir, pct), Out::ok(0u64), "dir {dir} pct {pct}");
     }
     assert!(!gpio_calls().is_empty(), "the stops did not reach the pins");
     assert_eq!(HELD.lock().unwrap().len(), 1, "a stop was parked in the chain");
     // Even halted: a stop passes where a motion hold is refused.
     arm(Halt::Estop);
-    assert_eq!(w.hold_drive(DIR_COAST, 0), Out::ok(0));
+    assert_eq!(w.hold_drive(DIR_COAST, 0), Out::ok(0u64));
     assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::err(outcome::REFUSED));
 }
 
@@ -1481,7 +1481,7 @@ fn a_stop_is_carried_out_at_once_and_never_held() {
 fn an_estop_between_hold_and_commit_refuses_the_commit_and_so_does_a_tightened_envelope() {
     let _g = serial();
     let s = scene();
-    let _spec = Spec::on();
+    let _spec = Spec::on(&s);
     let mut w = who(&s, 0, CapPerms::RW);
     w.hold_drive(DIR_FORWARD, 40);
     w.hold_drive(DIR_FORWARD, 50);
@@ -1500,4 +1500,106 @@ fn an_estop_between_hold_and_commit_refuses_the_commit_and_so_does_a_tightened_e
     assert_eq!(w.spec_end(true), Out::ok([0 << 32 | 0 << 16, 6060]), "the gate's receipt comes back");
     assert_eq!(REPLAYED.lock().unwrap().as_slice(), [Replayed::Refused(6060)]);
     assert!(pwm_calls().is_empty(), "a refused commit wrote the wheel");
+}
+
+/// **A refused hold keeps its receipt.** The hold gate's record id comes back
+/// as the value of `REFUSED`; a full chain's as that of `NO_RESOURCE`.
+#[test]
+fn a_refused_hold_returns_the_receipts_record_id() {
+    let _g = serial();
+    let s = scene();
+    let _spec = Spec::on(&s);
+    let mut w = who(&s, 0, CapPerms::RW);
+    GATE_REFUSES.store(true, SeqCst);
+    assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, 5150));
+}
+
+/// **The committer's authority decides, wheel by wheel.** A drive held on
+/// wheel 1 is not issued by a `spec_end` whose caller holds only wheel 0: the
+/// step is denied and the wheel stays still; once the caller holds wheel 1
+/// too, the same chain runs.
+///
+/// **Canary** `spec-end-any-wheel-canary`: the commit asks no capability, so
+/// the first commit drives wheel 1.
+#[test]
+fn a_commit_does_not_drive_a_wheel_its_caller_no_longer_holds() {
+    let _g = serial();
+    let s = scene();
+    let _spec = Spec::on(&s);
+    // The holder's server carries a right in its hand only; the table has wheel 0.
+    let mut holder = who(&s, 1, CapPerms::RW);
+    assert_eq!(holder.hold_drive(DIR_FORWARD, 40), Out::ok(1u64));
+    let mut committer = holding(&s, 0, CapPerms::RW);
+    clear_probes();
+    assert_eq!(committer.spec_end(true), Out::ok([0, 0]), "the chain stopped at step 0 with nothing issued");
+    assert!(gpio_calls().is_empty() && pwm_calls().is_empty(), "a wheel the committer does not hold was driven");
+    assert_eq!(REPLAYED.lock().unwrap().as_slice(), [Replayed::Denied]);
+
+    // Positive control: the table now holds wheel 1 as well.
+    holder.hold_drive(DIR_FORWARD, 40);
+    let _ = holding(&s, 1, CapPerms::RW);
+    REPLAYED.lock().unwrap().clear();
+    committer.spec_end(true);
+    assert_eq!(REPLAYED.lock().unwrap().as_slice(), [Replayed::Issued]);
+}
+
+/// **The holder must still be here.** A drive held by a task that has since
+/// gone (its tid may be reused under another label) is not replayed.
+///
+/// **Canary** `spec-replay-holder-canary`: the holder is not asked about.
+#[test]
+fn a_drive_held_by_a_task_that_is_gone_is_not_replayed() {
+    let _g = serial();
+    let s = scene();
+    let _spec = Spec::on(&s);
+    let gone = MotorServer(Caller { tid: 0x7e47_9999, badge: 0, rights: CapPerms::RW });
+    let mut gone = gone;
+    assert_eq!(gone.hold_drive(DIR_FORWARD, 40), Out::ok(1u64));
+    let mut w = who(&s, 0, CapPerms::RW);
+    clear_probes();
+    w.spec_end(true);
+    assert_eq!(REPLAYED.lock().unwrap().as_slice(), [Replayed::Denied]);
+    assert!(gpio_calls().is_empty() && pwm_calls().is_empty(), "a gone holder's drive reached the wheel");
+}
+
+/// **A dry drive takes no `QUOTA` use; a hold takes one.** A call's use is
+/// counted when its capability resolves, before the op is known; the dry run's
+/// is given back at the admission.
+///
+/// **Canary** `spec-dry-charges-canary`: nothing is given back.
+#[test]
+fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
+    use azos_ipc::cap::{caveat, CapExt, Caveat, Caveats, Warrant};
+    let _g = serial();
+    let s = scene();
+    let base = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant");
+    let w = Warrant {
+        caveats: Caveats::NONE.with(Caveat::new(caveat::QUOTA, 3)).expect("QUOTA"),
+        ..Warrant::ROOT
+    };
+    let raw = azos_ipc::cap_store::with_table(s.tid, |t| {
+        let h = azos_abi::cap::CapHandle::from_raw(base.raw().0);
+        let (ty, perms, resource) = t.peek_raw(h).expect("live");
+        let ext = t.ext_of(h).unwrap_or(CapExt::NONE);
+        t.grant_warranted(ty, perms, resource, ext, w).expect("slot").as_raw()
+    })
+    .expect("table");
+    let left = || {
+        azos_ipc::cap_store::read_table(s.tid, |t| {
+            t.warrant_of(azos_abi::cap::CapHandle::from_raw(raw)).unwrap().caveats.as_slice()[0].arg
+        })
+        .unwrap()
+    };
+    let call = |op: u16| {
+        azos_ipc::endpoint::endpoint_resolve(s.tid, raw).expect("resolves");
+        crate::khost::admit(s.tid, raw, azos_idl::header(azos_devif::motor::MOTOR_ID, 1, op)).expect("admitted");
+    };
+    use azos_devif::motor::MotorIdl;
+    call(MotorIdl::OP_DRY_DRIVE);
+    call(MotorIdl::OP_DRY_DRIVE);
+    assert_eq!(left(), 3, "a dry drive took a use");
+    call(MotorIdl::OP_HOLD_DRIVE);
+    assert_eq!(left(), 2, "a hold did not take its use");
+    call(MotorIdl::OP_SPEC_END);
+    assert_eq!(left(), 1);
 }

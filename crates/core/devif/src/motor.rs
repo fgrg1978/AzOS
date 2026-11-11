@@ -141,41 +141,50 @@ pub trait Motor {
     #[budget_us = 200]
     fn command(&mut self, left: i32, right: i32) -> Out<()>;
     /// Ask the effect gate whether it would admit [`Motor::drive`] with these
-    /// arguments now, and answer with the receipt that call would get: the
-    /// rule and verdict of the decision record a refusal writes, with its
-    /// three numbers (an admission is verdict 0; a machine halted for motion
-    /// is rule 255, verdict 1). A reply holds two words, so the receipt comes
-    /// in two parts, asked for with `part`: 0 answers
-    /// `[rule << 56 | verdict << 48 | n0, n1]` (`n0` is under 2^48), 1
-    /// answers `[n2, 0]`; any other `part` is `BAD_ARGUMENT`. Nothing moves
-    /// and nothing is recorded. Needs `WRITE`; `UNSUPPORTED` without Kconfig
-    /// `EFFECT_SPECULATION`.
+    /// arguments now, and answer with the receipt that call would get, in one
+    /// reply from one moment: `[rule << 56 | verdict << 48 | why << 40 | n2,
+    /// n1]`. The rule and verdict are those of the decision record a refusal
+    /// writes (an admission is verdict 0; a machine halted for motion is rule
+    /// 255, verdict 1); `why` is the gate's reason number (0 for an
+    /// admission); `n1` and `n2` are the record's second and third numbers,
+    /// `n2` cut to its low 40 bits. **Dropped:** the record's first number
+    /// (the effect word, a subject or a count: what the caller asked about),
+    /// which a reply of two words has no room for. Nothing moves and nothing
+    /// is recorded, and the call takes no `QUOTA` use of its warrant. Needs
+    /// `WRITE`; `UNSUPPORTED` without Kconfig `EFFECT_SPECULATION`.
     #[idempotent]
     #[on_failure(degrade)]
     #[deadline_ns = 1_000_000]
     #[budget_us = 50]
-    fn dry_drive(&self, dir: u32, pct: u32, part: u32) -> Out<[u64; 2]>;
+    fn dry_drive(&self, dir: u32, pct: u32) -> Out<[u64; 2]>;
     /// [`Motor::drive`] held instead of issued: the gate's admission as it
     /// stands now, and the effect kept in the caller's Domain until
     /// [`Motor::spec_end`]. Answers the number held; `REFUSED` when the gate
-    /// would refuse it now, `NO_RESOURCE` at the Domain's limit. A stop
+    /// would refuse it now, `NO_RESOURCE` at the Domain's limit, each with
+    /// the decision record id of the refusal as the value. A stop
     /// (brake, coast, duty 0) is never held: it is carried out at once, as
     /// `drive` does. Needs `WRITE`; `UNSUPPORTED` without Kconfig
     /// `EFFECT_SPECULATION`.
     #[on_failure(safe_state)]
     #[deadline_ns = 2_000_000]
     #[budget_us = 200]
-    fn hold_drive(&mut self, dir: u32, pct: u32) -> Out<u32>;
+    fn hold_drive(&mut self, dir: u32, pct: u32) -> Out<u64>;
     /// End the caller's Domain's chain of held drives: with `commit` the
     /// effects are issued in order, each through the gate as it is now (the
-    /// first refusal ends the chain), without it they are dropped. Answers
+    /// first refusal ends the chain), without it they are dropped. The
+    /// caller must hold `WRITE` on the endpoint of every wheel in the chain
+    /// now, whoever held the effect, else the step is refused (a `speculative`
+    /// record, phase 7). A commit takes one `QUOTA` use of its own, besides
+    /// the one of each `hold_drive`. Answers
     /// `[issued << 48 | dropped << 32 | step << 16 | flags, receipt]`, each
     /// count 16 bits: `step` is the one the chain stopped at (`0xFFFF` if
     /// none), `flags` bit 0 the chain's deadline had passed, `receipt` the
     /// refusal's decision record id. Needs
     /// `WRITE`; `UNSUPPORTED` without Kconfig `EFFECT_SPECULATION`.
+    // Sized for up to 32 held drives (Kconfig EFFECT_SPEC_HELD's range), each
+    // replayed at the `drive` bound (2 ms, 200 us); the kernel build asserts it.
     #[on_failure(safe_state)]
-    #[deadline_ns = 5_000_000]
-    #[budget_us = 500]
+    #[deadline_ns = 70_000_000]
+    #[budget_us = 6_500]
     fn spec_end(&mut self, commit: bool) -> Out<[u64; 2]>;
 }

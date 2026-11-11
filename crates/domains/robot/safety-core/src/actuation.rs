@@ -292,13 +292,13 @@ fn wire_speculative_effects() {
     fn dry(e: &MotorEffect, halted: bool) -> Receipt {
         let (effect, t) = gate_pair(e);
         if let Err((rule, n)) = effect::dry_kind(KIND_MOTOR, effect.class, e.wheel) {
-            return Receipt { rule, verdict: effect::VERDICT_REFUSE, n };
+            return Receipt { rule, verdict: effect::VERDICT_REFUSE, why: 0, n };
         }
         if halted {
-            return Receipt { rule: host::RULE_NONE, verdict: effect::VERDICT_REFUSE, n: [0; 3] };
+            return Receipt { rule: host::RULE_NONE, verdict: effect::VERDICT_REFUSE, why: 0, n: [0; 3] };
         }
         let r = effect_gate::dry_run(&effect, &t);
-        Receipt { rule: r.rule as u8, verdict: r.verdict as u8, n: r.numbers }
+        Receipt { rule: r.rule as u8, verdict: r.verdict as u8, why: r.why.map_or(0, |w| w as u8), n: r.numbers }
     }
     fn hold(e: &MotorEffect, halted: bool) -> HoldReply {
         let (effect, t) = gate_pair(e);
@@ -325,16 +325,18 @@ fn wire_speculative_effects() {
             },
         }
     }
-    fn end(tid: u32, commit: bool) -> Ended {
+    fn end(tid: u32, commit: bool, allowed: &dyn Fn(u32) -> bool) -> Ended {
         let domain = domain_of(tid);
         if !commit {
             return Ended { issued: 0, dropped: effect_spec::abort(domain), step: u32::MAX, expired: false, receipt: 0 };
         }
-        let r = effect_spec::commit(domain, azos_drv_sys::timebase::now(), |e, t| match host::replay(&motor_of(e, t)) {
-            Replayed::Issued => Replay::Issued,
-            Replayed::Halted => Replay::Halted,
-            Replayed::Refused(receipt) => Replay::Refused(receipt),
-            Replayed::NoDevice => Replay::Refused(0),
+        let r = effect_spec::commit(domain, azos_drv_sys::timebase::now(), |e, t| {
+            match host::replay(&motor_of(e, t), tid, allowed) {
+                Replayed::Issued => Replay::Issued,
+                Replayed::Halted => Replay::Halted,
+                Replayed::Refused(receipt) => Replay::Refused(receipt),
+                Replayed::NoDevice | Replayed::Denied => Replay::Denied,
+            }
         });
         Ended {
             issued: r.issued, dropped: r.dropped, step: r.stopped.map_or(u32::MAX, |s| s.0),
@@ -345,6 +347,13 @@ fn wire_speculative_effects() {
         let (effect, t) = gate_pair(e);
         effect_gate::issue(&effect, &t, || ((), op())).map_err(|r| r.receipt)
     }
+    // `spec_end` replays up to EFFECT_SPEC_HELD drives, each at the `drive` bound.
+    const _: () = {
+        assert!(
+            effect_spec::HELD_MAX as u64 * host::DRIVE_DEADLINE_NS <= host::SPEC_END_DEADLINE_NS,
+            "spec_end's deadline is below EFFECT_SPEC_HELD drives"
+        );
+    };
     host::set_spec_gates(dry, hold, end, receipt_gate);
     kprintln!("[SAFETY] speculative motor effects: dry run, held chain, commit through the gate");
 }

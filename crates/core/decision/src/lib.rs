@@ -1512,7 +1512,7 @@ pub const RULES: &[RuleInfo] = &[
     },
     RuleInfo {
         // The subject is the task that asked. `phase` is 1 hold, 2 commit step, 3 abort, 4 deadline, 5 over the
-        // limit, 6 commit step refused for a halted machine; `effect` is kind << 8 | class; `detail` is the step
+        // limit, 6 commit step refused for a halted machine, 7 commit step denied by the host; `effect` is kind << 8 | class; `detail` is the step
         // (or the count dropped for phases 3 and 4, the limit for 5).
         name: "speculative",
         subject: "tid",

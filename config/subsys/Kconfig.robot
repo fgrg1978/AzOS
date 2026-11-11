@@ -266,8 +266,9 @@ config EFFECT_SPECULATION
         pass, keeps it in a per-Domain buffer instead of issuing it.
         spec_end with commit set issues the held effects in order, each
         through the normal gate again, so a world that changed since
-        (an envelope tightened, an e-stop latched) is honoured; the first
-        refusal ends the chain with its receipt and drops the rest.
+        (an envelope tightened, an e-stop latched, a capability lost) is
+        honoured; the first refusal ends the chain with its receipt and
+        drops the rest.
         spec_end without it drops them. A chain that is not ended within
         EFFECT_SPEC_WINDOW_MS is dropped by the watchdog's pass.
       - A stop, brake or coast is never held: it goes straight through, as
@@ -280,7 +281,7 @@ config EFFECT_SPECULATION
 config EFFECT_SPEC_HELD
     int "Held effects per Domain"
     depends on EFFECT_SPECULATION
-    range 1 256
+    range 1 32
     default 16
     help
       Innovation R6: the most effects one Domain may hold in a chain

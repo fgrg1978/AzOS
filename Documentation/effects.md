@@ -440,12 +440,15 @@ checker. A client does not carry a proof; it asks, and the gate decides.
 **What it is.** Three ops of the existing `Motor` interface
 (`crates/core/devif/src/motor.rs`):
 
-- `dry_drive(dir, pct, part)` answers "would you admit this drive?" with the
-  receipt the same `drive` would get now: the rule and verdict of the decision
-  record a refusal writes, and its three numbers (an admission is verdict 0).
+- `dry_drive(dir, pct)` answers "would you admit this drive?" with the
+  receipt the same `drive` would get now, in one reply from one moment: the
+  rule, the verdict and the reason of the decision record a refusal writes,
+  its second number whole and its third cut to 40 bits (an admission is verdict
+  0). The record's first number (the effect word, a subject or a count: what
+  the caller asked about) is dropped, as a two-word reply has no room for it.
   It changes nothing: no record is queued, no watch is armed, no decision
-  record is written, no wheel moves. The reply holds two words, so the receipt
-  comes in two parts (`part` 0, then 1).
+  record is written, no wheel moves, and it takes no `QUOTA` use of the
+  caller's warrant.
 - `hold_drive(dir, pct)` runs the same admission and, if the drive would pass,
   keeps it in the caller's Domain instead of issuing it. No device op, no effect
   record, one `speculative` decision record.
@@ -453,7 +456,11 @@ checker. A client does not carry a proof; it asks, and the gate decides.
   issued in order, each through the gate as it is at that moment (its provider
   check, the halt rule, then the write-ahead gate), so a world that changed
   since the hold is honoured: an envelope tightened, a device held in its safe
-  state, an e-stop latched. The first refusal ends the chain, drops the rest and
+  state, an e-stop latched. Nothing of the hold's authority is carried: the
+  committer must hold `WRITE` on every wheel of the chain now (else the step is
+  denied, a `speculative` record of phase 7), the holder must still be a live
+  task of the committer's Domain (a reused tid would run under another label),
+  and each wheel is noted against the committer, whose exit stops it. The first refusal ends the chain, drops the rest and
   returns its receipt. Without it the chain is dropped.
 
 **Why the kernel stays the checker.** `dry_drive` and the hold call
@@ -470,6 +477,9 @@ effect proves nothing at commit: it is a request the gate decides again.
 - A stop (brake, coast, duty 0) is never held: `hold_drive` carries it out at
   once, as `drive` does, because the gate never refuses or delays a stop. A dry
   run admits one under every restriction.
+- `spec_end`'s deadline (70 ms) is sized for the Kconfig range of
+  `EFFECT_SPEC_HELD` (at most 32 drives at the 2 ms of a `drive`); the build
+  asserts it.
 - At most `EFFECT_SPEC_HELD` effects per Domain and `EFFECT_SPEC_DOMAINS`
   Domains at a time, in static memory. The next hold is refused (`NO_RESOURCE`)
   with a `speculative` record.
@@ -481,9 +491,13 @@ effect proves nothing at commit: it is a request the gate decides again.
 - A dry run is for the moment it is asked: a queue that fills or an envelope
   that tightens afterwards changes the real call's answer. It cannot see a
   recorder writer handle another CPU holds at that instant, which reads as room.
-- Each op is a call on the endpoint capability like any other: its warrant's
-  caveats (`EXPIRY`, `QUOTA`, `RECEIPT`, `OP_MASK`) are checked at the call and a
-  `QUOTA` use is taken by the dry run's own call, as it is by every call.
+- Each op is a call on the endpoint capability: its warrant's caveats
+  (`EXPIRY`, `QUOTA`, `RECEIPT`, `OP_MASK`) are checked at the call by the same
+  code as for every call, and a caveat refusal is the call failing, not a
+  receipt in a reply. `QUOTA` counts calls: `hold_drive` takes one use, and
+  `spec_end` one more; `dry_drive` takes none (the use its resolve counted is
+  given back at the admission, `CapTable::refund_quota`). A race between that
+  count and the refund can make a concurrent call at the last use see none.
 - A halted machine (a latched e-stop, containment) refuses a held motion at
   commit with a `speculative` record (phase 6); the motor layer writes no record
   of its own for it.

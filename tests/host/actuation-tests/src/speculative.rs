@@ -438,3 +438,37 @@ fn a_chain_past_its_deadline_is_dropped_with_a_record() {
     assert_eq!(effect_spec::abort(5), 1);
     assert_eq!(effect_spec::abort(5), 0);
 }
+
+/// **A step the host denies has a receipt, and a late hold is not lost.** A
+/// `Denied` step (the committer's capability, a gone holder) ends the chain
+/// with a `speculative` record of phase 7. An effect held while a commit runs
+/// is one more step of that commit, not silently dropped with the chain.
+///
+/// **Canary** `spec-commit-drops-late-canary`: the commit ends its chain
+/// without looking again.
+#[test]
+fn a_denied_step_has_a_receipt_and_a_hold_during_a_commit_is_not_lost() {
+    let _g = fresh();
+    let _scene = scene();
+    for i in 0..2 {
+        effect_spec::hold(6, &wheel(8, Class::Reversible, i, 20), &Timing::NONE, T0).expect("held");
+    }
+    let report = effect_spec::commit(6, T0 + MS, |_, _| Replay::Denied);
+    assert_eq!((report.issued, report.dropped), (0, 1));
+    let (_, id) = report.stopped.expect("denied");
+    let rec = azos_decision::lookup(id).expect("a receipt");
+    assert_eq!((rec.rule, rec.verdict, rec.n[0]), (Rule::Speculative as u8, Verdict::Refuse as u8, effect_spec::PHASE_DENIED));
+
+    effect_spec::hold(6, &wheel(8, Class::Reversible, 0, 20), &Timing::NONE, T0).expect("held");
+    let mut seen = Vec::new();
+    let report = effect_spec::commit(6, T0 + MS, |e, _| {
+        seen.push(e.a0);
+        if e.a0 == 0 {
+            effect_spec::hold(6, &wheel(8, Class::Reversible, 1, 20), &Timing::NONE, T0).expect("held late");
+        }
+        Replay::Issued
+    });
+    assert_eq!(seen, [0, 1], "an effect held during the commit was lost");
+    assert_eq!(report.issued, 2);
+    assert_eq!(effect_spec::held_count(6), 0);
+}

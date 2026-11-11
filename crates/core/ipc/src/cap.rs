@@ -2705,6 +2705,31 @@ impl CapTable {
         Ok(())
     }
 
+    /// Give back the `QUOTA` use a call to an endpoint the kernel hosts took
+    /// at its resolve, once the call's op is known to be one that takes none
+    /// (`azos_syscall::khost::admit`: a dry run). A capability with no
+    /// caveat took nothing and is left alone; a caveated one is never served
+    /// from the resolve cache, so its call was charged.
+    pub fn refund_quota(&self, handle: CapHandle) {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        let Some(w) = self.peek_word(handle) else { return };
+        if !CapSlotCell::w_expires(w) {
+            return;
+        }
+        let i = handle.slot() as usize;
+        let wc = &self.warrant[i];
+        let Some(blk) = self.caveats.get(WarrantCell::block_of(wc.meta.load(Relaxed)).wrapping_sub(1)) else { return };
+        if blk.owner.load(Acquire) != CaveatBlock::tag(i, CapSlotCell::w_generation(w)) {
+            return;
+        }
+        let m = blk.meta.load(Relaxed);
+        for j in 0..CaveatBlock::count(m) {
+            if CaveatBlock::kind(m, j) == caveat::QUOTA {
+                blk.arg[j].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
     /// The caveats of the occupant (generation `gen`) of slot `i`, whose
     /// warrant meta word is `m`; `None` if its block is not the slot's.
     fn caveats_of(&self, i: usize, gen: u16, m: u64) -> Option<Caveats> {

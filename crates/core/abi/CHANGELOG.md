@@ -9,7 +9,7 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Added
 
-- `Motor` ops `dry_drive` (a receipt for a drive without issuing it), `hold_drive`
+- `Motor` ops `dry_drive` (a receipt for a drive without issuing it or taking a QUOTA use), `hold_drive`
   and `spec_end` (a held chain of drives, committed through the gate or dropped),
   appended after `command`; `UNSUPPORTED` unless Kconfig `EFFECT_SPECULATION`.
   Decision rule `speculative` (98). No syscall number or capability kind is added.
