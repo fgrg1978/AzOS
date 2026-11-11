@@ -86,7 +86,7 @@
 #![allow(clippy::indexing_slicing)]
 
 use azos_crypto::sha256::{Digest, Sha256};
-use azos_crypto::sig::{Rsig, SigAlg, KEY_LEN, RSIG_FILE_MAX};
+use azos_crypto::sig::{Rsig, RsigKind, SigAlg, KEY_LEN, RSIG_FILE_MAX};
 
 use crate::pure::{
     ota_update_allowed_pure, BootMeta, Crc32State, StagedSet, SwitchRefusal, SLOT_A, SLOT_B,
@@ -929,7 +929,8 @@ fn read_marker<S: Store>(store: &mut S, dir: &[u8], mb: &mut [u8; MANIFEST_MAX +
 
 /// Verify the set staged in `slot`'s directory against `key`: the marker's
 /// signature, every part's length and SHA-256 as stored, `KERN.SIG` against the
-/// kernel, and that the directory holds nothing else. Whoever switches runs
+/// kernel (and that it is the signature of the trusted key over it), and that
+/// the directory holds nothing else. Whoever switches runs
 /// this; the stager's own verdict is not a reason to skip it.
 pub fn verify_set<S: Store>(
     store: &mut S,
@@ -979,8 +980,13 @@ pub fn verify_set<S: Store>(
     };
     let _ = store.close(h);
     let sig = if read.is_ok() { Rsig::parse(&sb[..got]) } else { None };
+    // Its signature is checked here, where a bad one costs a refusal: found at
+    // boot, an enforced build would halt on the slot just switched to.
     match sig {
-        Some(s) if s.fw_version == m.fw_version && s.payload_size == m.kernel().size => {}
+        Some(s)
+            if s.fw_version == m.fw_version
+                && s.payload_size == m.kernel().size
+                && (cfg!(feature = "update-canary-kernel-sig") || s.verify(key, RsigKind::Kernel, &m.kernel().sha256)) => {}
         _ => return Err(Refusal::KernelSig),
     }
 

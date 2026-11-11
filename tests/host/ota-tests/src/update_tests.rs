@@ -590,6 +590,48 @@ fn the_kernel_signature_must_describe_the_signed_kernel() {
     assert!(st.file("/fat/PKG/SYS_B/UPDATE.MAN").is_none());
 }
 
+/// A `KERN.SIG` that matches the manifest's version and size but is not the
+/// trusted key's signature over the kernel (another key, another kernel's
+/// bytes, a signature made for another payload kind) is refused when the set is
+/// staged and again when it is switched to. **Canary:** `update-canary-kernel-sig`
+/// matches the sidecar by version and size only, and every row goes red.
+#[test]
+fn a_kernel_signature_that_does_not_verify_is_refused_at_staging_and_switch() {
+    let other = SigningKey::from_bytes(&[0x43; 32]);
+    let sig_by = |key: &SigningKey, kind: RsigKind, fw: u32, signed: &[u8], len: usize| {
+        let msg = manifest_message(kind, SigAlg::Ed25519, fw, len as u32, &sha256(signed));
+        let mut v = b"RSIG".to_vec();
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&64u16.to_le_bytes());
+        v.extend_from_slice(&key_id(1, &key.verifying_key().to_bytes()));
+        v.extend_from_slice(&(len as u32).to_le_bytes());
+        v.extend_from_slice(&fw.to_le_bytes());
+        v.extend_from_slice(&key.sign(&msg).to_bytes());
+        v
+    };
+    let base = spec(2, 2);
+    let k = base.parts[0].bytes.clone();
+    let mut elsewhere = k.clone();
+    elsewhere[7] ^= 1;
+    let rows = [
+        ("another key, naming its own id", sig_by(&other, RsigKind::Kernel, 2, &k, k.len())),
+        ("the trusted key over other bytes of the same size", sig_by(&signer(), RsigKind::Kernel, 2, &elsewhere, k.len())),
+        ("the trusted key for a livepatch", sig_by(&signer(), RsigKind::Livepatch, 2, &k, k.len())),
+    ];
+    for (what, bytes) in rows {
+        let mut s = base.clone();
+        s.parts[1].bytes = bytes;
+        let mut st = Mem::default();
+        assert_eq!(do_stage(&mut st, &s, BootMeta::default()).unwrap_err(), Refusal::KernelSig, "{what}: staged");
+        assert!(st.file("/fat/PKG/SYS_B/UPDATE.MAN").is_none(), "{what}: no marker");
+    }
+    // The switch asks again of a set whose sidecar changed after staging.
+    let mut st = Mem::default();
+    do_stage(&mut st, &base, BootMeta::default()).unwrap();
+    st.files.insert(b"/fat/PKG/SYS_B/KERN.SIG".to_vec(), sig_by(&other, RsigKind::Kernel, 2, &k, k.len()));
+    assert!(matches!(do_switch(&mut st, BootMeta::default()).unwrap_err(), SwitchError::Refused(_)));
+}
+
 #[test]
 fn a_set_that_cannot_boot_is_refused() {
     let key = signer();

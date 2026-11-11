@@ -28,6 +28,9 @@ update-canary-epoch = []
 update-canary-hash = []
 update-canary-stale-epoch = []
 update-canary-root-files = []
+# Skips the check of `KERN.SIG`'s signature when a set is verified (the staged
+# sidecar is only matched to the manifest by version and size).
+update-canary-kernel-sig = []
 # Skips the question the stager and the switch ask the store before they write
 # (`Store::may_apply`, the Domain's `ota` envelope row).
 update-canary-apply-gate = []

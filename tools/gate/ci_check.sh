@@ -13730,6 +13730,10 @@ host_job host_canary_row "ota: release key canary" ota-tests update-canary-relea
 # One update key signs kernel images, livepatches and microcode: each kind has its
 # own domain tag (crypto-tests sig_tests), so a signature made for one is no
 # signature for another. The canary checks every kind as a kernel image.
+# A staged set's KERN.SIG must be the trusted key's signature over the signed
+# kernel, not only match its version and size (a mis-signed sidecar would pass
+# the switch and halt an enforced build at the next boot).
+host_job host_canary_row "ota: kernel sig canary" ota-tests update-canary-kernel-sig a_kernel_signature_that_does_not_verify_is_refused_at_staging_and_switch
 host_job host_canary_row "crypto: rsig kind canary" crypto-tests rsig-canary-kind-ignored a_signature_is_good_for_its_own_payload_kind_only
 # The companion link's task is given the two statics it needs (the kernel derives
 # them), not the board key they and every identity derive from. The canary hands

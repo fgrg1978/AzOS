@@ -33,6 +33,7 @@ azos_crypto = { path = "../../../crates/core/crypto" }
 #   cargo test --features update-canary-hash
 #   cargo test --features update-canary-stale-epoch
 #   cargo test --features update-canary-root-files
+#   cargo test --features update-canary-kernel-sig
 #   cargo test --features update-canary-apply-gate
 [features]
 update-canary-sig = []
@@ -40,6 +41,7 @@ update-canary-epoch = []
 update-canary-hash = []
 update-canary-stale-epoch = []
 update-canary-root-files = []
+update-canary-kernel-sig = []
 update-canary-apply-gate = []
 # Boot confirmation, the kernel-only receive's guards, the loader's slot attestation and
 # the boot's anti-rollback floors (`src/pure.rs`).
