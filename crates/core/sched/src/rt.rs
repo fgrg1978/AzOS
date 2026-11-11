@@ -646,15 +646,19 @@ unsafe fn arm(cpu: usize, now: u64) {
 /// on a reservation, the call's budget bounds this run from here, so the
 /// enforcement instant is armed again. Before the accept the server held no
 /// warrant, so the dispatch that put it on the reservation could not name the call.
-pub fn call_began() {
-    if !budget_on() {
+pub fn call_began(idx: usize) {
+    // Only a server that declares a budget per call is metered.
+    if !budget_on() || call_limit(idx) == 0 {
         return;
     }
     use azos_arch::Interrupts as _;
     let s = azos_arch::ARCH.disable_all();
     let cpu = crate::smp::current_cpu_id();
     if cpu < ncpu() && active(cpu) {
-        unsafe { arm(cpu, now()) };
+        let o = unsafe { &*owner_of(cpu) };
+        if o.cur == idx && is_proxy_run(cpu, o) {
+            unsafe { arm(cpu, now()) };
+        }
     }
     azos_arch::ARCH.restore(s);
 }

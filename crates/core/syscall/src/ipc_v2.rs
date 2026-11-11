@@ -626,7 +626,7 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
     if v2.as_ref().is_some_and(|p| p.deadline != 0) {
         fastcall::hold(idx, tid, handle);
         // On a reservation it borrowed, the call's budget now bounds this run.
-        azos_sched::rt::call_began();
+        azos_sched::rt::call_began(idx);
     }
     let d = match v2 {
         Some(p) => desc_of(&p, Some(fastcall::accept_badge(handle, tid).unwrap_or(0))),
