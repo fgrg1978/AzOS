@@ -2659,6 +2659,22 @@ mod image_profiles {
         }
     }
 
+    /// **The x86_64 runtime's own thread calls are listed.** Its
+    /// `arch_prctl(ARCH_SET_FS)` successor thread is a `SYS_THREAD_CREATE`
+    /// then a `SYS_SLEEP_UNTIL` loop, whatever the program calls: a row
+    /// derived from the program's Linux calls plus `RUNTIME_NATIVE` must
+    /// carry both. Runs where the host is x86_64 (the list is per target).
+    ///
+    /// **Canary.** Remove either from `RUNTIME_NATIVE`: red.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_x86_64_runtime_lists_its_thread_calls() {
+        use azos_abi::syscall_nr::{SYS_SLEEP_UNTIL, SYS_THREAD_CREATE};
+        for nr in [SYS_THREAD_CREATE, SYS_SLEEP_UNTIL] {
+            assert!(azos_linux_rt::RUNTIME_NATIVE.contains(&(nr as u16)), "{nr}");
+        }
+    }
+
     /// **The runtime's own calls are listed.** A Linux image hosted by the
     /// ring-3 runtime issues, in the program's address space, whatever the
     /// runtime's `Native` implementation (`userspace/services/lxrt`) issues:

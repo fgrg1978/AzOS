@@ -96,21 +96,37 @@ use azos_linux_abi as lx;
 use azos_linux_abi::errno as le;
 use azos_linux_abi::nr;
 
+macro_rules! runtime_native {
+    ($($own:expr),*) => {
+        &[
+            azos_abi::syscall_nr::SYS_FOREIGN_ENTRY as u16,
+            azos_abi::syscall_nr::SYS_FOREIGN_RESUME as u16,
+            azos_abi::syscall_nr::SYS_FOREIGN_FORK as u16,
+            azos_abi::syscall_nr::SYS_GETPID as u16,
+            azos_abi::syscall_nr::SYS_INVOKE as u16,
+            // The console capability: `azos_libsys::console_cap` looks it up
+            // (`CAP_INFO_LOOKUP`) before the runtime's first write to the console.
+            azos_abi::syscall_nr::SYS_CAP_INFO as u16,
+            $($own as u16),*
+        ]
+    };
+}
+
 /// The native calls the runtime makes for itself, whatever the Linux program
 /// asks: it registers its trap entry and resumes the program, copies the
 /// process for a `fork`, learns its own thread id, finds its console capability, and reads the clock when the vDSO has no counter. A Linux
 /// image's seccomp profile lists these beside the native numbers its Linux
 /// calls reach (`azos_linux_abi::native_reach`).
-pub const RUNTIME_NATIVE: &[u16] = &[
-    azos_abi::syscall_nr::SYS_FOREIGN_ENTRY as u16,
-    azos_abi::syscall_nr::SYS_FOREIGN_RESUME as u16,
-    azos_abi::syscall_nr::SYS_FOREIGN_FORK as u16,
-    azos_abi::syscall_nr::SYS_GETPID as u16,
-    azos_abi::syscall_nr::SYS_INVOKE as u16,
-    // The console capability: `azos_libsys::console_cap` looks it up
-    // (`CAP_INFO_LOOKUP`) before the runtime's first write to the console.
-    azos_abi::syscall_nr::SYS_CAP_INFO as u16,
-];
+///
+/// On x86_64 also the thread calls: the runtime starts the program's
+/// `arch_prctl(ARCH_SET_FS)` successor thread and parks it in a sleep loop
+/// (`lxrt` `successor::start`).
+#[cfg(target_arch = "x86_64")]
+pub const RUNTIME_NATIVE: &[u16] =
+    runtime_native!(azos_abi::syscall_nr::SYS_THREAD_CREATE, azos_abi::syscall_nr::SYS_SLEEP_UNTIL);
+/// The native calls the runtime makes for itself (see the x86_64 definition).
+#[cfg(not(target_arch = "x86_64"))]
+pub const RUNTIME_NATIVE: &[u16] = runtime_native!();
 
 /// The `SYS_INVOKE` ops the runtime issues for the program's Linux calls (its
 /// `Native` implementation, `userspace/services/lxrt`): the console write, the
