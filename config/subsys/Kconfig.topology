@@ -40,7 +40,9 @@ choice
       $AZOS_OUT/build/disk-board-fleet.img; without TOPOLOGY_PRIVKEY_PATH they
       refuse. "Signed if present" on BOARD_QEMU (development and the gate),
       where one disk is booted by kernels with different built-in
-      topologies.
+      topologies. The signed-or-built-in
+      source is for development builds only: tools/lint/check_presets.py
+      refuses a defconfig that has it without BUILD_TYPE_DEV.
 
       Cost, instructions at the topology install (QEMU virt, -icount
       shift=0, -smp 1, the gate's 19-row topology),

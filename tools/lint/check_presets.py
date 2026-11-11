@@ -191,6 +191,46 @@ def robot_sink_violations(kconf):
     return bad, {"robot": 1}
 
 
+def topology_source_violations(kconf):
+    """A shipped (non-dev) image whose topology source falls back to the built-in
+    one when the signed files are missing: deleting them from the (USB-exposed)
+    volume would boot a topology that may grant more than the deployment's signed
+    one. (violations, {"or_builtin": n}); n counts the configs the rule flagged
+    or passed over with the source on."""
+    if kconf.syms["TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN"].str_value != "y":
+        return [], {"or_builtin": 0}
+    bad = []
+    if kconf.syms["BUILD_TYPE_DEV"].str_value != "y":
+        bad.append("TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN is on in a build that is not BUILD_TYPE_DEV: "
+                   "deleting CAPS.TOM boots the built-in topology")
+    return bad, {"or_builtin": 1}
+
+
+def _topology_sweep(kconf, td, archs, failures):
+    """Every defconfig with the deletion fallback is a dev build, and the canary:
+    a release build asking for it trips topology_source_violations. Returns the
+    number of expansions."""
+    cfg = os.path.join(td, "topology.config")
+    done, seen_on = 0, 0
+    defdir = os.path.join(ROOT, "config", "defconfigs")
+    for fname in sorted(os.listdir(defdir)):
+        kconf.load_config(os.path.join(defdir, fname))
+        done += 1
+        bad, seen = topology_source_violations(kconf)
+        seen_on += seen["or_builtin"]
+        if bad:
+            failures.append((f"defconfig {fname}", bad))
+    if seen_on == 0:
+        failures.append(("topology source", ["no defconfig has the deletion fallback: the rule looked at nothing"]))
+    for arch in archs:
+        tag = f"topology source canary on {arch.removeprefix('CONFIG_ARCH_').lower()}"
+        _expand(kconf, cfg, [f"{arch}=y", "CONFIG_BUILD_TYPE_RELEASE=y", "CONFIG_TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN=y"])
+        if not topology_source_violations(kconf)[0]:
+            failures.append((tag, ["the topology source rule did not flag a release build with the deletion fallback"]))
+        done += 1
+    return done
+
+
 def _robot_sweep(kconf, td, archs, failures):
     """Every defconfig with the robot extension has the structured log, and the
     canary: the robot extension with KLOG forced off trips robot_sink_violations.
@@ -357,6 +397,7 @@ def main() -> int:
         small_boards = _small_board_sweep(kconf, td, names, archs, failures)
         console_expansions = _console_sweep(kconf, td, archs, failures)
         robot_expansions = _robot_sweep(kconf, td, archs, failures)
+        topology_expansions = _topology_sweep(kconf, td, archs, failures)
         defconfigs = _dropped_sweep(kconf, failures)
         for preset in names:
             for arch in archs:
@@ -417,7 +458,7 @@ def main() -> int:
         return 1
     print(f"check-presets: ok ({len(names)} presets x {len(archs)} ISAs, "
           f"{small_boards} small-board expansions, {console_expansions} console-program expansions, "
-          f"{robot_expansions} robot-sink expansions, "
+          f"{robot_expansions} robot-sink expansions, {topology_expansions} topology-source expansions, "
           f"{defconfigs} defconfigs with no refused ask)")
     return 0
 
