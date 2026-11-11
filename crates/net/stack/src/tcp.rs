@@ -4005,7 +4005,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             // The third leg of a cookie handshake (RFC 4987 §3.6): the slot is
             // made now, and this segment then goes through it as the first one
             // of the connection, data and all.
-            if cookies_allowed() && flags & TCP_SYN == 0
+            if cookies_allowed() && flags & TCP_SYN == 0 && cookie_budget_allows(now)
                 && cookie_accept(&ip, src_ip, dst_port, src_port, seq, ack_num, peer_win,
                                  ts_in, now).is_some()
             {
@@ -4043,6 +4043,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             if cookies_allowed()
                 && (half_open >= MAX_HALF_OPEN_PER_LISTENER || !TCP.lock().has_inbound_slot())
             {
+                if !cookie_budget_allows(now) { return; }
                 let peer_opts = parse_syn_options(data, off);
                 cookie_synack(&mac, &ip, src_ip, dst_port, src_port, seq, flags, &peer_opts, now);
                 return;
@@ -6033,6 +6034,38 @@ fn rst_budget_allows(now: u64) -> bool {
         return true;
     }
     RST_SENT_IN_WINDOW.fetch_add(1, Ordering::Relaxed) < RST_BUDGET_PER_WINDOW
+}
+
+/// Cookie SYN-ACKs and cookie checks we will do per [`RST_WINDOW_TICKS`], at
+/// most: each costs an HMAC-SHA256 or two for a packet nobody has
+/// authenticated, in the poller that also serves the companion link.
+pub const COOKIE_BUDGET_PER_WINDOW: u32 = 20;
+
+static COOKIE_WINDOW_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static COOKIE_DONE_IN_WINDOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Whether one more cookie operation fits the window `now` is in. Harts can
+/// race a few over; the bound only has to hold in order of magnitude.
+fn cookie_budget_allows(now: u64) -> bool {
+    use core::sync::atomic::Ordering;
+    if cfg!(feature = "tcp-cookie-unbudgeted-canary") {
+        return true;
+    }
+    let start = COOKIE_WINDOW_START.load(Ordering::Relaxed);
+    if now.wrapping_sub(start) >= RST_WINDOW_TICKS {
+        COOKIE_WINDOW_START.store(now, Ordering::Relaxed);
+        COOKIE_DONE_IN_WINDOW.store(1, Ordering::Relaxed);
+        return true;
+    }
+    COOKIE_DONE_IN_WINDOW.fetch_add(1, Ordering::Relaxed) < COOKIE_BUDGET_PER_WINDOW
+}
+
+/// Host tests: start a window with nothing spent.
+#[doc(hidden)]
+pub fn reset_cookie_budget() {
+    use core::sync::atomic::Ordering;
+    COOKIE_WINDOW_START.store(0, Ordering::Relaxed);
+    COOKIE_DONE_IN_WINDOW.store(0, Ordering::Relaxed);
 }
 
 /// Host tests: start a window with nothing spent. The budget is global, and the

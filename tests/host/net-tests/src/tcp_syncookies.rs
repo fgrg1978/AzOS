@@ -37,6 +37,7 @@ impl Drop for Run {
 fn begin_with(seeded: bool) -> Run {
     let g = tcp_rx_begin();
     tcp::reset_isn_secret();
+    tcp::reset_cookie_budget();
     *super::random::SOURCE.lock().unwrap() = if seeded { Some(seeded_pool) } else { None };
     Run(g)
 }
@@ -223,4 +224,26 @@ fn a_pool_seeded_after_init_rekeys_the_isn_and_enables_cookies() {
     let synack = syn(7712, 42712, 0x7400_0000, &mss(1460));
     flood_intact(7712, &f);
     let _ = synack;
+}
+
+/// A flood of SYNs at a full listener is answered with cookies only up to
+/// the window's budget: each is an HMAC for a packet nobody authenticated.
+/// The next window has its budget again.
+#[test]
+fn cookie_work_is_budgeted_per_window() {
+    let _g = begin();
+    flood(7713, 41830);
+    wire::clear_sent();
+    let answered = |from: u16, n: u16| {
+        let before = sent().iter().filter(|o| o.flags & (SYN | ACK) == SYN | ACK).count();
+        for i in 0..n {
+            deliver(&seg(from + i, 7713, 0x7500_0000 + i as u32, 0, SYN, WIN, &mss(1460), &[]));
+        }
+        sent().iter().filter(|o| o.flags & (SYN | ACK) == SYN | ACK).count() - before
+    };
+    let budget = tcp::COOKIE_BUDGET_PER_WINDOW as usize;
+    assert_eq!(answered(43000, 3 * budget as u16), budget, "a window's SYN cookies are capped");
+    let now = azos_drv_sys::timebase::now();
+    azos_drv_irqchip::clint::set_test_time(now + TICKS_PER_S);
+    assert_eq!(answered(44000, 1), 1, "the next window has its budget again");
 }

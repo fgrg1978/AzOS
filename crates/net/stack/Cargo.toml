@@ -88,6 +88,9 @@ egress-level-cache-canary = []
 # Canary (host suite `net-tests`): `accept` hands a connection over without
 # asking the egress gate. Never in a real build.
 accept-ungated-canary = []
+# Canary (host suite `net-tests`): cookie SYN-ACKs and cookie checks are not
+# budgeted. Never in a real build.
+tcp-cookie-unbudgeted-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []
