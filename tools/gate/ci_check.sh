@@ -13824,6 +13824,16 @@ host_job host_canary_row "swap: kernel ring refused canary" syscall-tests swappa
     a_swappable_object_is_refused_as_a_kernel_ring_and_recorded
 host_job host_canary_row "decisions: memory kill canary" decisions-tests mem-kill-unrecorded-canary \
     a_memory_kill_is_a_record_of_its_victim
+# The durable receipt keeps every number whole (the first two saturated to 32 bits
+# and the third cut to 40 before the versioned layout), and a refusal the
+# recorder cannot take is counted by rule and reported, a safety one admitted
+# into the reserve.
+host_job host_canary_row "decisions: compact receipt canary" decisions-tests compact-saturate-canary \
+    every_rule_survives_the_compact_round_trip
+host_job host_canary_row "decisions: sink drop silent canary" actuation-tests decision-sink-drop-silent \
+    a_refusal_the_recorder_cannot_take_is_counted_and_reported
+host_job host_canary_row "decisions: safety receipt reserve canary" actuation-tests decision-refusal-ordinary-canary \
+    a_safety_refusal_uses_the_reserve_with_the_queue_at_its_limit
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back

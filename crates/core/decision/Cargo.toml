@@ -28,3 +28,7 @@ canary-no-security-copy = []
 # records' bucket is the whole's alone (no subject share, no reserve,
 # microphone unpaced).
 canary-global-security-bucket = []
+# Host canary (decisions-tests), never in a real build: the compact receipt
+# saturates the first two numbers to 32 bits and cuts the third to 40 (the
+# layout before version 2).
+compact-saturate-canary = []

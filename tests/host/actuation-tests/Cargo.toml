@@ -51,6 +51,11 @@ durable-stall-cap-canary = []
 durable-full-mask-canary = []
 # logger.rs's telemetry gate canary: a known value, never enabled here (the canary row is in behavior-tests).
 telemetry-ring-canary = []
+# logger.rs's decision-sink gate canary: a refusal the recorder cannot take is
+# dropped silently (no per-rule count, no report).
+decision-sink-drop-silent = []
+# logger.rs's decision-sink admission canary: every receipt is an ordinary record.
+decision-refusal-ordinary-canary = []
 # estop.rs's unrecorded-release gate canary: a known value, never enabled by default.
 estop-unrecorded-canary = []
 # estop_line.rs's gate canary: a known value, never enabled by default.

@@ -905,11 +905,13 @@ topology row, the node, the image hash prefix, the session, and the kernel clock
 in TAI-based nanoseconds (time since boot until the offset is set). It has a
 104-byte little-endian wire form (`to_bytes`), a 13-word form the journal stores
 and the `Decisions` interface carries (`to_words`), and a compact form that fits
-the flight recorder's 20-byte payload as two records: a base (the receipt: rule,
-verdict, subject and the numbers, the first two saturated to 32 bits and the
-third kept to 40) and an extension (the image hash prefix and the topology
-row). The compact form does not carry the capability references, the
-node, the session or the id; they exist in the full form only. A field that a
+the flight recorder's 20-byte payload as four records pushed together (five with
+an image hash), layout version 2: every payload carries the rule, the verdict
+and the receipt id's low half, and together they hold the subject, the three
+numbers whole, the id, the boot (the log file serial the boot opened, in
+`session_id`), the clock, the topology row and the image hash prefix. The
+compact form does not carry the capability references or the node; they exist
+in the full form only. A field that a
 record's call site does not supply is 0. For the warrant rules (`CapDerive`,
 `CapRevoke`) the widening of a ring record moves the first two numbers into
 `cap_slot` and `parent_cap`.

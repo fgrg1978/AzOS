@@ -76,9 +76,10 @@ time since boot until PTP or NTP has set an offset).
 record plus the fields that say who and what the decision was about. It exists
 in three forms: the full form for readers on the host, a 13-word form that the
 journal stores and the `Decisions` interface carries, and a compact form for the
-durable receipt (20-byte flight-recorder payloads, two of them: a base with
-rule, verdict, subject and the numbers, and an extension, written only when it has
-something to say, with the image hash prefix and the topology row id). Which
+durable receipt (20-byte flight-recorder payloads, four pushed together and a
+fifth with the image hash prefix: every number whole, the receipt id, the boot,
+the clock and the topology row; a refusal the recorder cannot take is counted
+by rule and reported by a `refusal-limited` record). Which
 fields are filled:
 
 | Field | State |
@@ -639,7 +640,7 @@ perfetto_export.py --self-test
 
 | Input | Format |
 |-------|--------|
-| `--recorder` | A flight-recorder file; the timestamps are raw timebase ticks, so `--hz` places them. Safety records are named by violation code; durable decision receipts (codes `0x1B` base, `0x1C` extension) are decoded to rule, verdict, subject and numbers. |
+| `--recorder` | A flight-recorder file; the timestamps are raw timebase ticks, so `--hz` places them. Safety records are named by violation code; durable decision receipts (codes `0x1B` head, `0x1C` parts, layout version 2) are decoded to rule, verdict, subject, numbers, receipt id, boot, clock and row. |
 | `--decisions` | `why list` saved as text, or the records raw (104-byte records back to back, as `decisions/records/<n>` of the admin region holds them; file name ends `.bin`); placed by the record's clock |
 | `--trace` | `tracectl stream` text output, placed by its own clock |
 

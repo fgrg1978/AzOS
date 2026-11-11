@@ -1732,6 +1732,10 @@ mod decision_receipts {
     use super::log_storage_mock as fsmock;
     use super::logger::*;
 
+    /// Records one refusal with no image takes on the recorder: the four parts
+    /// of the compact receipt (`azos_decision::prov`).
+    const PARTS: usize = 4;
+
     fn rt_yes() -> bool { true }
     fn rt_no() -> bool { false }
 
@@ -1745,12 +1749,12 @@ mod decision_receipts {
     }
 
     /// A non-RT caller's refusal is on the storage when the sink returns, as
-    /// ONE `SAFETY_VIOLATION` record that decodes back to the rule, the
-    /// subject and the three numbers.
+    /// the `SAFETY_VIOLATION` records of ONE receipt that decode back to the
+    /// rule, the subject and the three numbers, whole.
     ///
-    /// **Canary.** Make `log_decision_refusal_durable` skip `push_durable`:
-    /// no record, red. Swap two payload fields in `decision_refusal_payload`:
-    /// the decode assertions go red.
+    /// **Canary.** Make `log_decision_provenance_durable` skip
+    /// `push_durable_group`: no record, red. Swap two fields in
+    /// `ProvenanceRecord::to_compact`: the decode assertions go red.
     #[test]
     fn a_refusal_is_one_record_on_the_storage_with_its_numbers() {
         let _g = flight_recorder::begin(0);
@@ -1758,15 +1762,17 @@ mod decision_receipts {
         logger_init().expect("mount succeeds");
         // rule 0 (deadline admission), verdict 1 (refuse), tid 7; asked
         // 5000/10000 us, 2000 us available, reason 2 packed above bit 32.
-        decision_refusal_sink(&azos_decision::ProvenanceRecord::new(0, 1, 7, [5_000, 10_000, 2_000 | 2u64 << 32]));
+        let day = 86_400_000_000_000u64;
+        let n = [5_000, day, 2_000 | 2u64 << 32];
+        decision_refusal_sink(&azos_decision::ProvenanceRecord::new(0, 1, 7, n));
         let recs = on_disk();
-        assert_eq!(recs.len(), 1, "exactly one record per refusal");
-        let r = &recs[0];
-        assert_eq!(r.kind, LOG_EVT_SAFETY_VIOLATION);
-        let u = |a: usize| u32::from_le_bytes(r.payload[a..a + 4].try_into().unwrap());
-        assert_eq!((r.payload[0], r.payload[1], r.payload[2], r.payload[3]),
-                   (SAFETY_DECISION_REFUSED, 0, 1, 2));
-        assert_eq!((u(4), u(8), u(12), u(16)), (7, 5_000, 10_000, 2_000));
+        assert_eq!(recs.len(), PARTS, "one receipt, its parts together");
+        assert!(recs.iter().all(|r| r.kind == LOG_EVT_SAFETY_VIOLATION));
+        assert_eq!((recs[0].payload[0], recs[0].payload[1], recs[0].payload[2]), (SAFETY_DECISION_REFUSED, 0, 1));
+        let parts: Vec<&[u8]> = recs.iter().map(|r| &r.payload[..]).collect();
+        let q = azos_decision::ProvenanceRecord::from_compact(&parts).unwrap();
+        assert_eq!((q.rule, q.verdict, q.subject, q.n), (0, 1, 7, n));
+        assert_ne!(q.session_id, 0, "the receipt names its boot");
         logger_shutdown();
     }
 
@@ -1784,10 +1790,10 @@ mod decision_receipts {
         logger_set_rt_probe(rt_no);
         assert_eq!(fsmock::file_bytes(0).len(), LOG_FILE_HEADER_BYTES,
                    "the RT caller wrote to the storage itself");
-        assert_eq!(logger_ring_len(), 1, "the refusal was not queued");
+        assert_eq!(logger_ring_len(), PARTS, "the refusal was not queued");
         logger_flush().expect("the flusher's flush");
         let recs = on_disk();
-        assert_eq!(recs.len(), 1);
+        assert_eq!(recs.len(), PARTS);
         assert_eq!(recs[0].payload[0], SAFETY_DECISION_REFUSED);
         logger_shutdown();
     }
@@ -1809,22 +1815,22 @@ mod decision_receipts {
         decision_refusal_sink(&azos_decision::ProvenanceRecord::new(0, 1, 7, [1, 2, 3]));
         assert_eq!(fsmock::file_bytes(0).len(), LOG_FILE_HEADER_BYTES,
                    "the caller wrote to the storage holding a SpinLock");
-        assert_eq!(logger_ring_len(), 1, "the refusal was not queued");
+        assert_eq!(logger_ring_len(), PARTS, "the refusal was not queued");
         assert!(durable_record_pending(), "the record is owed to the medium");
         drop(locked);
         logger_flusher_pass();
-        assert_eq!(on_disk().len(), 1, "the flusher wrote it");
+        assert_eq!(on_disk().len(), PARTS, "the flusher wrote it");
         assert!(!durable_record_pending());
 
         decision_refusal_sink(&azos_decision::ProvenanceRecord::new(0, 1, 7, [1, 2, 3]));
-        assert_eq!(on_disk().len(), 2, "out of the section the caller writes");
+        assert_eq!(on_disk().len(), 2 * PARTS, "out of the section the caller writes");
 
         logger_canary_atomic_flush(true);
         let locked = LOCK.lock();
         decision_refusal_sink(&azos_decision::ProvenanceRecord::new(0, 1, 7, [1, 2, 3]));
         drop(locked);
         logger_canary_atomic_flush(false);
-        assert_eq!(on_disk().len(), 3, "the canary did not put the old behaviour back");
+        assert_eq!(on_disk().len(), 3 * PARTS, "the canary did not put the old behaviour back");
         azos_sync::waitqueue::set_caller_tid(u32::MAX);
         logger_shutdown();
     }
@@ -1893,7 +1899,7 @@ mod decision_receipts {
         assert!(!logger_drain(&|| looks.get() >= 3, &|| looks.set(looks.get() + 1)));
         assert_eq!(fsmock::file_bytes(0).len(), LOG_FILE_HEADER_BYTES);
         assert!(logger_drain(&|| false, &|| { logger_flusher_pass(); }));
-        assert_eq!(on_disk().len(), 1, "the drain ended with the record on the storage");
+        assert_eq!(on_disk().len(), PARTS, "the drain ended with the record on the storage");
         logger_shutdown();
     }
 
@@ -1912,32 +1918,32 @@ mod decision_receipts {
         logger_flusher_pass();
         assert_eq!(fsmock::file_bytes(0).len(), LOG_FILE_HEADER_BYTES, "a held flusher wrote");
         assert!(logger_drain(&|| false, &|| { logger_flusher_pass(); }));
-        assert_eq!(on_disk().len(), 1);
+        assert_eq!(on_disk().len(), PARTS);
         logger_shutdown();
     }
 
-    /// A refusal that has a subject image and a topology row is TWO records
-    /// on the storage, the base and the provenance extension, and they decode
-    /// back through `azos_decision` to the same fields. One with neither is
-    /// one record: the extension is not written to say nothing.
+    /// A refusal that has a subject image and a topology row is five records
+    /// on the storage, the four parts and the image's, and they decode back
+    /// through `azos_decision` to the same fields. One with no image is four:
+    /// the image part is not written to say nothing.
     ///
-    /// **Canary.** Skip the `compact_ext` push in
-    /// `log_decision_provenance_durable`: the count goes red. Write the row at
-    /// payload bytes 12..16 in `compact_ext`: the decoded row goes red.
+    /// **Canary.** Skip the image part in `to_compact`: the count goes red.
+    /// Write the row at bytes 12..16 of part 2: the decoded row goes red.
     #[test]
-    fn a_refusal_with_provenance_is_a_base_and_an_extension() {
+    fn a_refusal_with_provenance_is_its_parts_and_the_image() {
         let _g = flight_recorder::begin(0);
         logger_set_rt_probe(rt_no);
         logger_init().expect("mount succeeds");
         let mut p = azos_decision::ProvenanceRecord::new(2, 1, 9, [11, 22, 33]);
         p.image_hash_prefix = 0x0123_4567_89AB_CDEF;
         p.topology_row_id = 4;
-        p.cap_slot = [5, 6]; // not durable in v1
+        p.cap_slot = [5, 6]; // not durable
         decision_refusal_sink(&p);
         let recs = on_disk();
-        assert_eq!(recs.len(), 2, "base + extension");
+        assert_eq!(recs.len(), PARTS + 1, "four parts + the image");
         assert_eq!((recs[0].payload[0], recs[1].payload[0]), (SAFETY_DECISION_REFUSED, SAFETY_DECISION_PROVENANCE));
-        let q = azos_decision::ProvenanceRecord::from_compact(&recs[0].payload, Some(&recs[1].payload)).unwrap();
+        let parts: Vec<&[u8]> = recs.iter().map(|r| &r.payload[..]).collect();
+        let q = azos_decision::ProvenanceRecord::from_compact(&parts).unwrap();
         assert_eq!((q.rule, q.verdict, q.subject, q.n), (2, 1, 9, [11, 22, 33]));
         assert_eq!((q.image_hash_prefix, q.topology_row_id), (0x0123_4567_89AB_CDEF, 4));
         assert_eq!(q.cap_slot, [0, 0], "a 128-bit capability does not fit the durable form");
@@ -1946,23 +1952,8 @@ mod decision_receipts {
         let _g2 = flight_recorder::begin(0);
         logger_init().expect("mount succeeds");
         decision_refusal_sink(&azos_decision::ProvenanceRecord::new(2, 1, 9, [11, 22, 33]));
-        assert_eq!(on_disk().len(), 1, "an extension with nothing in it was written");
+        assert_eq!(on_disk().len(), PARTS, "an image part with nothing in it was written");
         logger_shutdown();
-    }
-
-    /// The payload packs what the layout table says and saturates the first
-    /// two numbers, never wrapping them.
-    #[test]
-    fn the_payload_layout_and_saturation() {
-        let p = decision_refusal_payload(3, 1, 0xAABB_CCDD, [5, u64::MAX, 0x1_2345_6789]);
-        assert_eq!(&p[0..4], &[SAFETY_DECISION_REFUSED, 3, 1, 1]);
-        assert_eq!(&p[4..8], &0xAABB_CCDDu32.to_le_bytes());
-        assert_eq!(&p[8..12], &5u32.to_le_bytes());
-        assert_eq!(&p[12..16], &u32::MAX.to_le_bytes());
-        assert_eq!(&p[16..20], &0x2345_6789u32.to_le_bytes());
-        let q = decision_refusal_payload(3, 1, 0, [1 << 32, 6, 0]);
-        assert_eq!(&q[8..12], &u32::MAX.to_le_bytes(), "the first number wrapped instead of saturating");
-        assert_eq!(&q[12..16], &6u32.to_le_bytes());
     }
 }
 

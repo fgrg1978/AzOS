@@ -82,8 +82,8 @@ pub mod receipt;
 
 mod prov;
 pub use prov::{
-    compact_base, compact_ext, warrant_ref, ProvError, ProvenanceRecord, COMPACT_BASE_CODE, COMPACT_BYTES,
-    COMPACT_EXT_CODE, SIZE as PROVENANCE_SIZE, WORDS as PROVENANCE_WORDS,
+    compact_key, warrant_ref, Compact, ProvError, ProvenanceRecord, COMPACT_BASE_CODE, COMPACT_BYTES,
+    COMPACT_EXT_CODE, COMPACT_PARTS_MAX, COMPACT_VERSION, SIZE as PROVENANCE_SIZE, WORDS as PROVENANCE_WORDS,
 };
 pub use query::{for_each_held, lookup, query, Filter};
 
@@ -430,6 +430,41 @@ pub enum Rule {
     Speculative,
 }
 
+/// The rules [`Rule::is_safety`] names.
+const SAFETY_RULES: [Rule; 11] = [
+    Rule::EffectDeadline,
+    Rule::SafeState,
+    Rule::Compensation,
+    Rule::EffectRecord,
+    Rule::EffectUnserved,
+    Rule::EnvelopeConfig,
+    Rule::EnvelopeRtTime,
+    Rule::EstopRelease,
+    Rule::SafetyLine,
+    Rule::Ring3Dma,
+    Rule::LineGrant,
+];
+
+/// [`Rule::is_safety`] for a rule's code in a record.
+pub fn rule_code_is_safety(code: u8) -> bool {
+    SAFETY_RULES.iter().any(|r| *r as u8 == code)
+}
+
+/// The third number of a [`Rule::RefusalLimited`] report of refusals the
+/// durable recorder could not take (a full queue the caller could not drain),
+/// where a bucket's report carries 0 or 1 (`started`). The first number is the
+/// rule, the second how many.
+pub const LIMITED_BY_RECORDER: u64 = u64::MAX;
+
+/// Write the report that the durable recorder could not take `count` refusals
+/// of the rule with index `rule`: a [`Rule::RefusalLimited`] record like the
+/// bucket's, with [`LIMITED_BY_RECORDER`] in its third number.
+pub fn report_recorder_loss(rule: u8, count: u32) {
+    record_full(
+        Rule::RefusalLimited, Verdict::Refuse, 0, 0, [rule as u64, count as u64, LIMITED_BY_RECORDER], Origin::default(),
+    );
+}
+
 /// The rules whose records are security records, and their class.
 const SECURITY_RULES: [(Rule, SecClass); 15] = [
     (Rule::AudioCapture, SecClass::Microphone),
@@ -465,6 +500,24 @@ impl Rule {
             i += 1;
         }
         None
+    }
+
+    /// Rules whose refusals are safety events (a physical effect held, a device
+    /// driven to its safe state, an e-stop clear refused, a safety line or a
+    /// DMA grant refused): the durable receipt of one is admitted into the
+    /// recorder's safety reserve and is never dropped for want of a slot an
+    /// ordinary record could take. A drop of any rule is counted and
+    /// reported ([`report_recorder_loss`]); for these the report is admitted
+    /// the same way.
+    pub const fn is_safety(self) -> bool {
+        let mut i = 0;
+        while i < SAFETY_RULES.len() {
+            if SAFETY_RULES[i] as u8 == self as u8 {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Rules whose records an unprivileged task can raise once per syscall:
@@ -1317,7 +1370,9 @@ pub const RULES: &[RuleInfo] = &[
     RuleInfo {
         // The subject is the Domain key (the task id where the site cannot
         // name the Domain). `started` is 1 when the run's first record was
-        // held back (that one is counted in `held`), 0 for the rest of it.
+        // held back (that one is counted in `held`), 0 for the rest of it;
+        // `u64::MAX` marks a report of refusals the durable recorder could not
+        // take (a full queue): subject 0, `rule` the rule, `held` the count.
         name: "refusal-limited",
         subject: "domain",
         fields: ["rule", "held", "started"],

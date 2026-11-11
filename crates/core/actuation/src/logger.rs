@@ -682,43 +682,59 @@ pub const SAFETY_DECISION_REFUSED: u8 = 0x1B;
 /// so a reader pairs them even when another record landed between the two.
 pub const SAFETY_DECISION_PROVENANCE: u8 = 0x1C;
 
-// The compact v1 form lives in `azos_decision` (it is the decoder's too); the
+// The compact form lives in `azos_decision` (it is the decoder's too); the
 // codes and the payload size must be the recorder's.
 const _: () = assert!(azos_decision::COMPACT_BASE_CODE == SAFETY_DECISION_REFUSED);
 const _: () = assert!(azos_decision::COMPACT_EXT_CODE == SAFETY_DECISION_PROVENANCE);
 const _: () = assert!(azos_decision::COMPACT_BYTES == LOG_PAYLOAD_BYTES);
+// A safety receipt (at most `COMPACT_PARTS_MAX` payloads) fits the reserve a
+// stop leaves to the refusals: with the queue at its ordinary limit, a unit of
+// the largest size still finds its slots.
+const _: () = assert!(QUEUE_SAFETY_RESERVE - STOP_KEEPS_FREE >= azos_decision::COMPACT_PARTS_MAX);
 
-/// The 20-byte payload of a [`SAFETY_DECISION_REFUSED`] record
-/// (`azos_decision::compact_base`; its table is the layout):
-/// code, rule, verdict, bits 32..39 of the third number, the subject, the
-/// first two numbers saturated to `u32::MAX`, the low 32 bits of the third.
-///
-/// The third number carries a packed field for the run-time reservation
-/// (`rt_core::refusal_numbers`: the budget still available in its low 32 bits,
-/// the refusal reason in bits 32..39), which is why it is cut, not saturated.
-pub const fn decision_refusal_payload(rule: u8, verdict: u8, subject: u32, n: [u64; 3]) -> [u8; LOG_PAYLOAD_BYTES] {
-    azos_decision::compact_base(rule, verdict, subject, n)
-}
+/// The boot's identity on the medium: the serial of the first log file this
+/// boot opened plus one (0: the recorder has not opened one). It is the
+/// `session_id` every receipt carries, so a receipt a caller holds names the
+/// boot, and the `/LOG` file the boot began in, after a reset.
+static BOOT_SESSION: AtomicU32 = AtomicU32::new(0);
+
+/// Refusals the recorder could not take, by rule (an index of
+/// `azos_decision::RULES`), since the last report that said so.
+static DECISION_LOST: [AtomicU32; azos_decision::RULES.len()] =
+    [const { AtomicU32::new(0) }; azos_decision::RULES.len()];
+/// Some slot of [`DECISION_LOST`] is not 0.
+static DECISION_LOST_ANY: AtomicBool = AtomicBool::new(false);
+/// Refusals the recorder could not take since boot, reported or not.
+static DECISION_LOST_TOTAL: AtomicU32 = AtomicU32::new(0);
 
 /// Record a refusal and push it toward the disk: the decision crate's durable
 /// sink (`azos_decision::set_durable_sink`, installed by the kernel).
 ///
-/// The base payload always; the provenance extension after it when the record
-/// has an `image_hash_prefix` or a `topology_row_id` (`cap_slot`,
-/// `parent_cap`, `node_id`, `session_id` and `seq` do not fit 20 bytes and are
-/// not durable in v1: see `azos_decision::ProvenanceRecord`).
+/// The receipt is the payloads of `p.to_compact()` (`azos_decision::prov` has
+/// the layout: every number whole, the receipt id, the boot, the clock, the
+/// row, the image), queued as ONE unit: all of them or none. A refusal of a
+/// safety-relevant rule (`azos_decision::Rule::is_safety`) is admitted into the
+/// safety reserve ([`Admit::Refusal`]); any other is an ordinary record.
 ///
 /// A real-time caller, and one that may not block, does not flush: the record
 /// is queued for the log flusher (`logger_flush`'s rule, through
-/// `push_durable`); only a queue at its limit drops it, and that is the `Err`.
-/// Any other caller flushes itself. Does not count
-/// as a safety violation (`LOG_SAFETY_COUNT` is the e-stop path's).
+/// `push_durable_group`); only a queue past its limit drops it, and that is the
+/// `Err`. Any other caller flushes itself. Does not count as a safety violation
+/// (`LOG_SAFETY_COUNT` is the e-stop path's).
 pub fn log_decision_provenance_durable(p: &azos_decision::ProvenanceRecord) -> Result<usize, LogStorageError> {
-    push_durable(decision_refusal_payload(p.rule, p.verdict, p.subject, p.n))?;
-    if let Some(ext) = p.compact_ext() {
-        push_durable(ext)?;
-    }
+    push_decision_receipt(p)?;
     logger_flush()
+}
+
+/// The queueing half of [`log_decision_provenance_durable`]: `Err` only when the
+/// recorder took none of the receipt.
+fn push_decision_receipt(p: &azos_decision::ProvenanceRecord) -> Result<Option<u64>, LogStorageError> {
+    let mut p = *p;
+    if p.session_id == 0 {
+        p.session_id = BOOT_SESSION.load(Ordering::Relaxed) as u64;
+    }
+    let admit = if p.is_safety() && !cfg!(feature = "decision-refusal-ordinary-canary") { Admit::Refusal } else { Admit::Ordinary };
+    push_durable_group(azos_decision::Compact::as_slice(&p.to_compact()), admit)
 }
 
 /// [`log_decision_provenance_durable`] for a refusal with no provenance beyond
@@ -729,10 +745,61 @@ pub fn log_decision_refusal_durable(
     log_decision_provenance_durable(&azos_decision::ProvenanceRecord::new(rule, verdict, subject, n))
 }
 
-/// [`log_decision_provenance_durable`] as `azos_decision`'s sink: best effort,
-/// the refusal itself has already been returned to its caller.
+/// [`log_decision_provenance_durable`] as `azos_decision`'s sink. The refusal
+/// itself has already been returned to its caller; what the recorder cannot
+/// take is not silent: it is counted by rule ([`DECISION_LOST`]) and the next
+/// refusal the recorder does take, or the flusher's next pass, writes a
+/// `Rule::RefusalLimited` report naming the rule and how many were lost
+/// ([`report_lost_refusals`]). The canary `decision-sink-drop-silent` keeps the
+/// drop and the report out.
 pub fn decision_refusal_sink(p: &azos_decision::ProvenanceRecord) {
-    let _ = log_decision_provenance_durable(p);
+    if push_decision_receipt(p).is_ok() {
+        // The flush is the caller's best effort: the receipt is queued.
+        let _ = logger_flush();
+        if DECISION_LOST_ANY.load(Ordering::Relaxed) {
+            report_lost_refusals();
+        }
+        return;
+    }
+    if cfg!(feature = "decision-sink-drop-silent") {
+        return;
+    }
+    // A failed report gives its count back to the rule it was about.
+    let (rule, n) = if p.is_recorder_loss_report() { (p.n[0] as usize, p.n[1].min(u32::MAX as u64) as u32) } else { (p.rule as usize, 1) };
+    DECISION_LOST_TOTAL.fetch_add(n, Ordering::Relaxed);
+    if rule < DECISION_LOST.len() {
+        DECISION_LOST[rule].fetch_add(n, Ordering::Relaxed);
+        DECISION_LOST_ANY.store(true, Ordering::Release);
+    }
+}
+
+/// Say, in the decision log, how many refusals of which rule the recorder
+/// could not take: one `Rule::RefusalLimited` record per rule with a count
+/// (`n = [rule, count, LIMITED_BY_RECORDER]`), written like any decision (the
+/// ring, the journal, the sink). A report the recorder cannot take either
+/// returns its count to the rule's slot.
+fn report_lost_refusals() {
+    if !DECISION_LOST_ANY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    for (rule, slot) in DECISION_LOST.iter().enumerate() {
+        // The report of a lost report is not written: its subject is the
+        // report itself, and the journal holds it.
+        let n = slot.swap(0, Ordering::AcqRel);
+        if n != 0 && rule != azos_decision::Rule::RefusalLimited as usize {
+            azos_decision::report_recorder_loss(rule as u8, n);
+        }
+    }
+}
+
+/// Refusals the recorder could not take, by rule, not yet reported.
+pub fn decision_lost(rule: u8) -> u32 {
+    DECISION_LOST.get(rule as usize).map_or(0, |s| s.load(Ordering::Relaxed))
+}
+
+/// Refusals the recorder could not take since boot, reported or not.
+pub fn decision_lost_total() -> u32 {
+    DECISION_LOST_TOTAL.load(Ordering::Relaxed)
 }
 
 /// The `detail` word of an [`RTWD_ACTION_REPEATS`] record.
@@ -978,6 +1045,13 @@ enum Admit {
     /// refused): it may take the reserve's slots down to the last
     /// [`STOP_KEEPS_FREE`]; past that it is lost and counted.
     Stop,
+    /// The receipt of a safety-relevant refusal (`azos_decision::Rule::is_safety`:
+    /// the effect gate on the motor path, a safe state held, a safety line, a
+    /// refused e-stop clear): admitted as a stop is, into the reserve down to the
+    /// last [`STOP_KEEPS_FREE`] slots, so a caller that may not flush still
+    /// finds room with the queue at its ordinary limit, and a flood of them
+    /// cannot take the slots the latching e-stop needs.
+    Refusal,
 }
 
 /// Slots of each queue only a safety record may use (Kconfig
@@ -1008,7 +1082,7 @@ impl Admit {
     const fn limit(self) -> usize {
         match self {
             Admit::Safety => LOG_QUEUE_CAPACITY,
-            Admit::Stop => LOG_QUEUE_CAPACITY - STOP_KEEPS_FREE,
+            Admit::Stop | Admit::Refusal => LOG_QUEUE_CAPACITY - STOP_KEEPS_FREE,
             Admit::Ordinary | Admit::Commit => ORDINARY_QUEUE_LIMIT,
         }
     }
@@ -1088,12 +1162,21 @@ static LOG_BUSY_WAITS: AtomicU64 = AtomicU64::new(0);
 /// handle is never a full queue: the push tries the other queues, and a
 /// safety, stop or effect record keeps going round them for [`BUSY_ROUNDS`].
 fn queue_push(rec: &LogRecord, admit: Admit) -> Result<Pushed, Refused> {
+    queue_push_n(core::slice::from_ref(rec), admit)
+}
+
+/// [`queue_push`] for records that must land together: one queue takes all of
+/// them or none (a receipt of several payloads is never half there). The
+/// numbers they take are consecutive for that queue's producer but other CPUs
+/// may take numbers in between, so a reader pairs them by their own key.
+/// `Pushed::seq` is the last one's number.
+fn queue_push_n(recs: &[LogRecord], admit: Admit) -> Result<Pushed, Refused> {
     // Interrupts off: a handler on this CPU cannot become a second writer of
     // the queue in the middle of the push, and the producer is not moved to
     // another CPU between the two.
     let _irq = azos_sync::scope::IrqOff::new();
     let home = home_queue();
-    let spill = matches!(admit, Admit::Safety | Admit::Stop) && !cfg!(feature = "durable-spill-canary");
+    let spill = matches!(admit, Admit::Safety | Admit::Stop | Admit::Refusal) && !cfg!(feature = "durable-spill-canary");
     let rounds = if admit == Admit::Ordinary || cfg!(feature = "durable-busy-canary") { 2 } else { BUSY_ROUNDS };
     let all = if LOG_QUEUES == 64 { u64::MAX } else { (1u64 << LOG_QUEUES) - 1 };
     let mut full = 0u64;
@@ -1107,7 +1190,7 @@ fn queue_push(rec: &LogRecord, admit: Admit) -> Result<Pushed, Refused> {
             if full & 1 << at != 0 {
                 continue;
             }
-            match push_into(at, rec, admit) {
+            match push_into(at, recs, admit) {
                 Into::Pushed(p) => return Ok(p),
                 Into::Busy => busy = true,
                 // Only the record's own queue decides a refusal, unless it
@@ -1180,34 +1263,42 @@ pub fn effect_room() -> EffectRoom {
 }
 
 /// Push into queue `at`, if its writer handle is free and it has room.
-fn push_into(at: usize, rec: &LogRecord, admit: Admit) -> Into {
+fn push_into(at: usize, recs: &[LogRecord], admit: Admit) -> Into {
     let q = &QUEUES[at];
     let Some(mut w) = q.producer() else { return Into::Busy };
     // The consumer only takes records out, so the room this sees stays.
     let queued = q.len();
-    if queued >= admit.limit() {
+    if queued + recs.len() > admit.limit() {
         if full_refuses() {
             return Into::Full(queued);
         }
         // Canary: the full queue takes a number and keeps nothing, and
         // answers as if it had the record.
-        return Into::Pushed(Pushed { seq: NEXT_SEQ.0.fetch_add(1, Ordering::SeqCst), queued });
+        return Into::Pushed(Pushed { seq: NEXT_SEQ.0.fetch_add(recs.len() as u64, Ordering::SeqCst), queued });
     }
     WRITING[at].0.store(true, Ordering::SeqCst);
-    let seq = NEXT_SEQ.0.fetch_add(1, Ordering::SeqCst);
-    #[cfg(test)]
-    if let Some(f) = PUSH_GAP_HOOK.take() {
-        f();
+    let mut last = 0;
+    let mut pushed = 0;
+    for rec in recs {
+        let seq = NEXT_SEQ.0.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(f) = PUSH_GAP_HOOK.take() {
+            f();
+        }
+        HELD.0.fetch_add(1, Ordering::AcqRel);
+        if matches!(w.push(Queued { seq, rec: *rec }), azos_rings::Push::Pushed) {
+            pushed += 1;
+            last = seq;
+        } else {
+            // Not reached: the room was checked with the one writer handle
+            // held. The number is a hole the flusher steps over.
+            HELD.0.fetch_sub(1, Ordering::AcqRel);
+        }
     }
-    HELD.0.fetch_add(1, Ordering::AcqRel);
-    let pushed = matches!(w.push(Queued { seq, rec: *rec }), azos_rings::Push::Pushed);
     WRITING[at].0.store(false, Ordering::SeqCst);
-    if pushed {
-        return Into::Pushed(Pushed { seq, queued: queued + 1 });
+    if pushed > 0 {
+        return Into::Pushed(Pushed { seq: last, queued: queued + pushed });
     }
-    // Not reached: the room was checked with the one writer handle held.
-    // The number is a hole the flusher steps over.
-    HELD.0.fetch_sub(1, Ordering::AcqRel);
     Into::Full(queued)
 }
 
@@ -1618,6 +1709,13 @@ pub fn logger_flusher_pass() -> u32 {
     {
         let _ = logger_flush_now();
     }
+    // The queues were just drained: say what the recorder could not take.
+    if DECISION_LOST_ANY.load(Ordering::Relaxed) && LOG_ACTIVE.load(Ordering::Acquire) {
+        report_lost_refusals();
+        if ring_len() > 0 && !LOG_FLUSHER_HELD.load(Ordering::Acquire) {
+            let _ = logger_flush_now();
+        }
+    }
     // A pass that ran before a durable call marked its latch record pending
     // may have written and synced it: say so now, not at an unrelated flush.
     announce_latch_durable();
@@ -1766,6 +1864,7 @@ pub fn logger_init() -> Result<(), LogStorageError> {
 
     let serial = LOG_SERIAL.fetch_add(1, Ordering::Relaxed);
     open_log_file(serial)?;
+    BOOT_SESSION.store(serial.wrapping_add(1), Ordering::Relaxed);
 
     LOG_INIT_TS.store(now_ticks(), Ordering::Relaxed);
     LOG_ACTIVE.store(true, Ordering::Release);
@@ -2521,12 +2620,17 @@ pub fn logger_carry_key_pin(fp: &[u8; OPERATOR_KEY_FP_BYTES]) {
 /// `verify_operator_release` refuses on `Err`). `Ok(None)`: the logger is
 /// off, as before (the flush reports it).
 fn push_durable(payload: [u8; LOG_PAYLOAD_BYTES]) -> Result<Option<u64>, LogStorageError> {
-    let admit = reserve_admit(&payload);
+    push_durable_group(&[payload], reserve_admit(&payload))
+}
+
+/// [`push_durable`] for the payloads of one receipt, queued as a unit: all of
+/// them or none, and the loss of the unit is one `Err`.
+fn push_durable_group(payloads: &[[u8; LOG_PAYLOAD_BYTES]], admit: Admit) -> Result<Option<u64>, LogStorageError> {
     let by = flush_by();
     // A caller that drains and pushes again counts only a record that is
     // still refused after the drain.
-    let first = if by == FlushBy::Caller { push_record } else { push_event_at };
-    let mut why = match first(LOG_EVT_SAFETY_VIOLATION, 0, payload, admit) {
+    let first = if by == FlushBy::Caller { push_group_uncounted } else { push_events_group };
+    let mut why = match first(LOG_EVT_SAFETY_VIOLATION, payloads, admit) {
         Ok(p) => {
             DURABLE_WANT.fetch_max(p + 1, Ordering::AcqRel);
             return Ok(Some(p));
@@ -2536,7 +2640,7 @@ fn push_durable(payload: [u8; LOG_PAYLOAD_BYTES]) -> Result<Option<u64>, LogStor
     };
     if by == FlushBy::Caller {
         let _ = logger_flush_now();
-        match push_event_at(LOG_EVT_SAFETY_VIOLATION, 0, payload, admit) {
+        match push_events_group(LOG_EVT_SAFETY_VIOLATION, payloads, admit) {
             Ok(p) => {
                 DURABLE_WANT.fetch_max(p + 1, Ordering::AcqRel);
                 return Ok(Some(p));
@@ -2545,7 +2649,7 @@ fn push_durable(payload: [u8; LOG_PAYLOAD_BYTES]) -> Result<Option<u64>, LogStor
             Err(Some(again)) => why = again,
         }
     }
-    note_latch_lost(&payload, why);
+    note_latch_lost(&payloads[0], why);
     // Dropped, not deferred: nothing of this call is queued.
     match by {
         FlushBy::Caller => {}
@@ -2553,6 +2657,20 @@ fn push_durable(payload: [u8; LOG_PAYLOAD_BYTES]) -> Result<Option<u64>, LogStor
         FlushBy::FlusherNextPass => { FLUSH_REQ.fetch_add(1, Ordering::SeqCst); }
     }
     Err(LogStorageError::Io)
+}
+
+/// [`push_events_group`] without counting a refusal.
+fn push_group_uncounted(kind: u8, payloads: &[[u8; LOG_PAYLOAD_BYTES]], admit: Admit) -> Result<u64, Option<Refused>> {
+    if !LOG_ACTIVE.load(Ordering::Acquire) { return Err(None); }
+    let ts = now_ticks();
+    let mut recs = [LogRecord::zeroed(); azos_decision::COMPACT_PARTS_MAX];
+    let n = payloads.len().min(recs.len());
+    for i in 0..n {
+        recs[i] = LogRecord { ts, kind, flags: 0, payload: payloads[i] };
+    }
+    let p = queue_push_n(&recs[..n], admit).map_err(Some)?;
+    nudge_flusher(p.queued);
+    Ok(p.seq)
 }
 
 /// Whether the logger is currently active (`logger_init` has succeeded and
@@ -2712,6 +2830,18 @@ fn push_event_at(kind: u8, flags: u8, payload: [u8; LOG_PAYLOAD_BYTES], admit: A
     let r = push_record(kind, flags, payload, admit);
     if let Err(Some(why)) = r {
         count_lost(why);
+    }
+    r
+}
+
+/// Push the payloads of one receipt as a unit ([`queue_push_n`]); counts every
+/// one of them lost when the unit is refused.
+fn push_events_group(kind: u8, payloads: &[[u8; LOG_PAYLOAD_BYTES]], admit: Admit) -> Result<u64, Option<Refused>> {
+    let r = push_group_uncounted(kind, payloads, admit);
+    if let Err(Some(why)) = r {
+        for _ in 0..payloads.len() {
+            count_lost(why);
+        }
     }
     r
 }

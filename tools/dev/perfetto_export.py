@@ -18,8 +18,9 @@ Inputs (any mix; every one optional, at least one needed):
                     ticks, so `--hz` is needed to place them (default
                     10 000 000, QEMU virt riscv64). A safety record is named by
                     its violation code; a durable decision receipt (codes 0x1B
-                    base, 0x1C extension) is decoded to its rule, verdict,
-                    subject and numbers.
+                    head, 0x1C parts; layout version 2) is decoded to its
+                    rule, verdict, subject, numbers, receipt id, boot, clock,
+                    row and image.
   --decisions FILE  the decisions the kernel holds, either `why list` saved as
                     text or the records raw (104-byte `ProvenanceRecord`
                     records back to back: the ring or the journal of durable
@@ -199,13 +200,46 @@ def decode_recorder(buf):
     return out
 
 
-def decode_receipt(payload):
-    """A durable decision receipt (`compact_base`): rule, verdict, subject, numbers."""
-    rule, verdict = payload[1], payload[2]
-    hi = payload[3]
-    subject = struct.unpack_from("<I", payload, 4)[0]
-    n0, n1, lo = struct.unpack_from("<III", payload, 8)
-    return rule, verdict, subject, (n0, n1, lo | hi << 32)
+COMPACT_VERSION = 2
+
+
+def decode_part(payload):
+    """One payload of a compact receipt (`ProvenanceRecord::to_compact`):
+    `((rule, verdict, receipt id low half), part, fields)`, or None when it is
+    not of this layout version."""
+    if payload[3] >> 4 != COMPACT_VERSION:
+        return None
+    part = payload[3] & 0xF
+    key = (payload[1], payload[2], struct.unpack_from("<I", payload, 4)[0])
+    if part == 0:
+        subject, n0 = struct.unpack_from("<IQ", payload, 8)
+        return key, part, {"subject": subject, "n0": n0}
+    lo, hi = struct.unpack_from("<QI", payload, 8)
+    return key, part, {1: {"n1": lo, "boot": hi}, 2: {"n2": lo, "row": hi},
+                       3: {"clock_ns": lo, "seq_hi": hi}, 4: {"image": lo}}.get(part, {})
+
+
+def assemble_receipts(parts):
+    """Group the parts by key: a list of `(key, fields or None)`; None is a
+    receipt cut by a reset (a required part is missing)."""
+    groups, order = {}, []
+    for key, part, f in parts:
+        if key not in groups:
+            groups[key] = {}
+            order.append(key)
+        groups[key][part] = f
+    out = []
+    for key in order:
+        g = groups[key]
+        if all(k in g for k in (0, 1, 2, 3)):
+            f = {}
+            for d in g.values():
+                f.update(d)
+            f["seq"] = f.pop("seq_hi") << 32 | key[2]
+            out.append((key, f))
+        else:
+            out.append((key, None))
+    return out
 
 
 def decode_trace(text):
@@ -256,25 +290,16 @@ def export(recorders=(), decisions=(), traces=(), hz=10_000_000, telemetry=()):
         ev.append(meta(PID_RECORDER, 0, "process_name", "flight recorder"))
         seen = set()
     for buf in recorders:
-        pending = None
+        receipts = []
         for ts, kind, flags, payload in decode_recorder(buf):
             us = ts * 1_000_000 / hz
             if kind == 3 and payload[0] in (DECISION_BASE, DECISION_EXT):
-                if payload[0] == DECISION_BASE:
-                    rule, verdict, subject, n = decode_receipt(payload)
-                    pending = (rule, verdict, subject)
-                    args = {"rule": rule_name(rule), "verdict": verdict_name(verdict), "subject": subject,
-                            **numbers(rule, verdict, n)}
-                    name = f"decision {rule_name(rule)} {verdict_name(verdict)}"
-                else:
-                    r, v, s = payload[1], payload[2], struct.unpack_from("<I", payload, 4)[0]
-                    image, row = struct.unpack_from("<QI", payload, 8)
-                    args = {"rule": rule_name(r), "verdict": verdict_name(v), "subject": s,
-                            "image_hash_prefix": f"{image:016x}", "topology_row": row,
-                            "belongs_to_previous": pending == (r, v, s)}
-                    name = "decision provenance"
-                tid = 100 + kind
-                cat = "decision-receipt"
+                # The parts of a receipt are collected; the event is emitted
+                # below, at the head's place, once every part of it is known.
+                d = decode_part(payload)
+                if d is not None:
+                    receipts.append((us, d))
+                continue
             elif kind == 3:
                 code = payload[0]
                 name = f"safety {SAFETY.get(code, hex(code))}"
@@ -296,6 +321,29 @@ def export(recorders=(), decisions=(), traces=(), hz=10_000_000, telemetry=()):
                 ev.append(meta(PID_RECORDER, tid, "thread_name", EVENTS.get(kind, f"event{kind}")))
             args["flags"] = flags
             ev.append(instant(name, cat, us, PID_RECORDER, tid, args))
+        heads = {}
+        for us, (key, part, _) in receipts:
+            if part == 0:
+                heads.setdefault(key, us)
+        done = {k: f for k, f in assemble_receipts([d for _, d in receipts])}
+        if receipts and 100 + 3 not in seen:
+            seen.add(103)
+            ev.append(meta(PID_RECORDER, 103, "thread_name", "safety_violation"))
+        for key, f in done.items():
+            rule, verdict = key[0], key[1]
+            us = heads.get(key, receipts[0][0])
+            if f is None:
+                ev.append(instant(f"decision {rule_name(rule)} {verdict_name(verdict)} (incomplete)",
+                                  "decision-receipt", us, PID_RECORDER, 103,
+                                  {"rule": rule_name(rule), "verdict": verdict_name(verdict), "receipt_id_low": key[2]}))
+                continue
+            args = {"rule": rule_name(rule), "verdict": verdict_name(verdict), "subject": f["subject"],
+                    "receipt_id": f["seq"], "boot": f["boot"], "clock_ns": f["clock_ns"], "topology_row": f["row"],
+                    **numbers(rule, verdict, (f["n0"], f["n1"], f["n2"]))}
+            if "image" in f:
+                args["image_hash_prefix"] = f"{f['image']:016x}"
+            ev.append(instant(f"decision {rule_name(rule)} {verdict_name(verdict)}", "decision-receipt", us,
+                              PID_RECORDER, 103, args))
     if decisions:
         ev.append(meta(PID_DECISIONS, 0, "process_name", "decisions"))
         for r in range(len(RULES)):
@@ -386,11 +434,17 @@ def prov_bytes(rule, verdict, subject, seq, n, clock, **kw):
                      kw.get("row", 0), 0, kw.get("image", 0), 0, *n, clock)
 
 
-def receipt(rule, verdict, subject, n):
-    """`azos_decision::compact_base`."""
-    sat = lambda v: min(v, 0xFFFFFFFF)
-    return bytes([DECISION_BASE, rule, verdict, (n[2] >> 32) & 0xFF]) + struct.pack(
-        "<IIII", subject, sat(n[0]), sat(n[1]), n[2] & 0xFFFFFFFF)
+def receipt(rule, verdict, subject, n, seq=1, boot=0, clock=0, row=0, image=0):
+    """`ProvenanceRecord::to_compact`: the payloads, head first."""
+    def hdr(code, part):
+        return bytes([code, rule, verdict, COMPACT_VERSION << 4 | part]) + struct.pack("<I", seq & 0xFFFFFFFF)
+    out = [hdr(DECISION_BASE, 0) + struct.pack("<IQ", subject, n[0]),
+           hdr(DECISION_EXT, 1) + struct.pack("<QI", n[1], boot),
+           hdr(DECISION_EXT, 2) + struct.pack("<QI", n[2], row),
+           hdr(DECISION_EXT, 3) + struct.pack("<QI", clock, seq >> 32)]
+    if image:
+        out.append(hdr(DECISION_EXT, 4) + struct.pack("<QI", image, 0))
+    return out
 
 
 def log_record(ts, kind, payload, flags=0):
@@ -429,15 +483,25 @@ def self_test(root=None):
     assert [e["args"]["id"] for e in d] == [1, 2] and d[1]["ts"] == 5.0 and d[0]["args"]["clock"] == "none", d
     assert d[1]["args"]["kind"] == "1" and d[1]["args"]["rejected"].startswith("grant"), d[1]
     # The recorder: a header, a safety record and a durable receipt with its extension.
-    base = receipt(0, 1, 7, (500, 1000, 2 << 32 | 40))
-    ext = bytes([DECISION_EXT, 0, 1, 0]) + struct.pack("<IQI", 7, 0xFEED, 3)
+    parts = receipt(0, 1, 7, (500, 1000, 2 << 32 | 40), seq=5, boot=3, clock=7_000_000_000, row=3, image=0xFEED)
     f = b"RBL1" + bytes(12) + log_record(20_000_000, 3, bytes([0x02, 1, 0, 0, 9, 0, 0, 0])) \
-        + log_record(30_000_000, 3, base) + log_record(30_000_001, 3, ext)
+        + b"".join(log_record(30_000_000 + i, 3, p) for i, p in enumerate(parts))
     t = export(recorders=[f], hz=10_000_000)
     r = [e for e in t["traceEvents"] if e["ph"] == "i"]
-    assert [e["name"] for e in r] == ["safety estop", "decision deadline-admission refuse", "decision provenance"], r
+    assert [e["name"] for e in r] == ["safety estop", "decision deadline-admission refuse"], r
     assert r[0]["ts"] == 2_000_000.0 and r[1]["args"]["runtime_us"] == 500, r
-    assert r[2]["args"]["belongs_to_previous"] and r[2]["args"]["topology_row"] == 3, r[2]
+    a = r[1]["args"]
+    assert (a["receipt_id"], a["boot"], a["clock_ns"], a["topology_row"], a["image_hash_prefix"]) == \
+        (5, 3, 7_000_000_000, 3, "000000000000feed"), a
+    # A time past 32 bits survives; a receipt cut by a reset is reported as such.
+    day = 86_400_000_000_000
+    parts = receipt(RULES.index("deadline-expired"), 1, 9, (day, day + 5, 2), seq=6)
+    f = b"RBL1" + bytes(12) + b"".join(log_record(1 + i, 3, p) for i, p in enumerate(parts))
+    a = [e for e in export(recorders=[f])["traceEvents"] if e["ph"] == "i"][0]["args"]
+    assert (a["deadline_ns"], a["now_ns"]) == (day, day + 5), a
+    f = b"RBL1" + bytes(12) + b"".join(log_record(1 + i, 3, p) for i, p in enumerate(parts[:2]))
+    r = [e for e in export(recorders=[f])["traceEvents"] if e["ph"] == "i"]
+    assert r[0]["name"].endswith("(incomplete)"), r
     # A write-ahead effect record is decoded as an effect, not as channel values.
     eff = struct.pack("<BBHIII", 1, 1, 1, 7, 3, 50)
     f = b"RBL1" + bytes(12) + log_record(40_000_000, 2, eff, FLAG_EFFECT)

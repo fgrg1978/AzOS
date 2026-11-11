@@ -19,6 +19,9 @@ pub mod bin;
 pub mod cli;
 
 #[cfg(test)]
+mod compact;
+
+#[cfg(test)]
 mod tests {
     use crate::bin::{BinSource, MAX};
     use crate::cli::{self, Cmd, Fail};

@@ -73,6 +73,13 @@ durable-resnap-canary = []
 durable-rotate-trust-canary = []
 durable-stall-cap-canary = []
 durable-full-mask-canary = []
+# Gate canary (host suite `actuation-tests`): the decision sink drops a refusal
+# the recorder cannot take without counting or reporting it (the code before
+# the per-rule loss report).
+decision-sink-drop-silent = []
+# Gate canary (host suite `actuation-tests`): every durable decision receipt is
+# admitted as an ordinary record, never into the safety reserve.
+decision-refusal-ordinary-canary = []
 # Gate canary only (host suite `behavior-tests`): the telemetry encoders push
 # into the flight recorder's queues instead of the record region's, so a flood of
 # telemetry takes the queues' room and the telemetry tests must go red.

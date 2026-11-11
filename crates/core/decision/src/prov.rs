@@ -12,19 +12,21 @@
 //!   [`ProvenanceRecord::from_words`]), what the journal stores and the
 //!   `Decisions` interface carries (its replies are seven words at most, so
 //!   the interface splits it in two);
-//! * the compact form of the durable refusal receipt, which has to fit the
-//!   flight recorder's 20-byte payload ([`compact_base`], [`compact_ext`],
+//! * the compact form of the durable refusal receipt, a group of 20-byte
+//!   flight-recorder payloads ([`ProvenanceRecord::to_compact`],
 //!   [`ProvenanceRecord::from_compact`]).
 //!
-//! **The split (asserted below and in the host tests).** The compact form is
-//! two payloads. The BASE (`COMPACT_BASE_CODE`, always written) is the
-//! receipt: rule, verdict, subject and
-//! the three numbers (the first two saturated, the third cut to 40 bits). The
-//! EXTENSION (`COMPACT_EXT_CODE`, written only when it has something to say)
-//! carries the rule/verdict/subject it belongs to, the
-//! `image_hash_prefix` and the `topology_row_id`. NOT durable, because
-//! 20 bytes cannot hold them: `cap_slot`, `parent_cap` (128 bits each),
-//! `node_id`, `session_id` and `seq`. They exist in the full form only.
+//! **The compact layout (version [`COMPACT_VERSION`], asserted below and in the
+//! host tests).** Four payloads, a fifth when the subject has an image hash,
+//! all pushed together. Every payload starts with its code, the rule, the
+//! verdict and `version << 4 | part`, then the receipt id (the low 32 bits of
+//! `seq`), so a reader pairs the parts of one decision whatever landed
+//! between them. Part 0 (code [`COMPACT_BASE_CODE`]) carries the subject and
+//! the first number, parts 1 and 2 the second and the third number (each whole,
+//! 64 bits) with the boot (`session_id`, low 32 bits) and the topology row,
+//! part 3 the clock and the high half of `seq`, and part 4 the
+//! `image_hash_prefix`. NOT durable, because there is no room: `cap_slot` and
+//! `parent_cap` (128 bits each), `node_id` and the high half of `session_id`.
 //!
 //! **Sources today.** `rule`, `verdict`, `subject` and `n` are
 //! real. `seq` is the decision's id (the sequence number every record
@@ -42,8 +44,16 @@ pub const SIZE: usize = 104;
 
 /// Flight-recorder payload code of the compact base (the receipt).
 pub const COMPACT_BASE_CODE: u8 = 0x1B;
-/// Flight-recorder payload code of the compact extension.
+/// Flight-recorder payload code of the compact parts after the first.
 pub const COMPACT_EXT_CODE: u8 = 0x1C;
+/// The compact layout's version, in the high nibble of every payload's byte 3.
+pub const COMPACT_VERSION: u8 = 2;
+/// Payloads of one compact receipt, at most (the image part is optional).
+pub const COMPACT_PARTS_MAX: usize = 5;
+const PART_N1: u8 = 1;
+const PART_N2: u8 = 2;
+const PART_CLOCK: u8 = 3;
+const PART_IMAGE: u8 = 4;
 /// The flight recorder's payload size (`azos_actuation::logger::LOG_PAYLOAD_BYTES`,
 /// asserted equal there).
 pub const COMPACT_BYTES: usize = 20;
@@ -97,10 +107,13 @@ const _: () = assert!(COMPACT_BYTES == 20);
 pub enum ProvError {
     /// Fewer bytes than the form needs.
     Short,
-    /// The compact payload's code byte is not the base / extension code.
+    /// The compact payload's code byte is not the base / extension code, or
+    /// its layout version is not [`COMPACT_VERSION`].
     Code(u8),
-    /// The extension belongs to another decision than the base.
+    /// A part belongs to another decision than the head.
     Mismatch,
+    /// A part the layout requires is missing (a receipt cut by a reset).
+    Incomplete,
 }
 
 // Wire offsets of the full form. Written out, not `offset_of!`, so a reader
@@ -254,44 +267,113 @@ impl ProvenanceRecord {
         })
     }
 
-    /// The extension payload this record needs, if it has anything the base
-    /// does not carry (`image_hash_prefix` or `topology_row_id` set).
-    pub fn compact_ext(&self) -> Option<[u8; COMPACT_BYTES]> {
-        if self.image_hash_prefix == 0 && self.topology_row_id == 0 {
-            return None;
-        }
-        Some(compact_ext(self.rule, self.verdict, self.subject, self.image_hash_prefix, self.topology_row_id))
+    /// Is this a safety refusal ([`crate::Rule::is_safety`]), or the report that
+    /// the recorder lost one? The recorder admits it into its safety reserve.
+    pub fn is_safety(&self) -> bool {
+        let lost = if self.is_recorder_loss_report() { self.n[0] as u8 } else { self.rule };
+        crate::rule_code_is_safety(lost)
     }
 
-    /// Decode the compact form: the base payload and, if it was written,
-    /// the extension that follows it. Fields the compact form does not carry
-    /// come back 0; the base's first two numbers are as saturated.
-    pub fn from_compact(base: &[u8], ext: Option<&[u8]>) -> Result<Self, ProvError> {
-        if base.len() < COMPACT_BYTES {
-            return Err(ProvError::Short);
+    /// Is this a [`crate::Rule::RefusalLimited`] report of refusals the
+    /// recorder could not take ([`crate::LIMITED_BY_RECORDER`])?
+    pub fn is_recorder_loss_report(&self) -> bool {
+        self.rule == crate::Rule::RefusalLimited as u8 && self.n[2] == crate::LIMITED_BY_RECORDER
+    }
+
+    /// The compact payloads of this record: four, and a fifth when it has an
+    /// `image_hash_prefix`. The recorder queues them as one unit.
+    pub fn to_compact(&self) -> Compact {
+        let mut c = Compact { len: 0, parts: [[0; COMPACT_BYTES]; COMPACT_PARTS_MAX] };
+        let (mut n0, mut n1, mut n2) = (self.n[0], self.n[1], self.n[2]);
+        if cfg!(feature = "compact-saturate-canary") {
+            n0 = n0.min(u32::MAX as u64);
+            n1 = n1.min(u32::MAX as u64);
+            n2 &= (1 << 40) - 1;
         }
-        if base[0] != COMPACT_BASE_CODE {
-            return Err(ProvError::Code(base[0]));
+        let key = self.seq as u32;
+        let mut head = part_header(COMPACT_BASE_CODE, self, 0, key);
+        put32(&mut head, 8, self.subject);
+        put64(&mut head, 12, n0);
+        c.push(head);
+        let mut p = part_header(COMPACT_EXT_CODE, self, PART_N1, key);
+        put64(&mut p, 8, n1);
+        put32(&mut p, 16, self.session_id as u32);
+        c.push(p);
+        let mut p = part_header(COMPACT_EXT_CODE, self, PART_N2, key);
+        put64(&mut p, 8, n2);
+        put32(&mut p, 16, self.topology_row_id);
+        c.push(p);
+        let mut p = part_header(COMPACT_EXT_CODE, self, PART_CLOCK, key);
+        put64(&mut p, 8, self.clock_ns);
+        put32(&mut p, 16, (self.seq >> 32) as u32);
+        c.push(p);
+        if self.image_hash_prefix != 0 {
+            let mut p = part_header(COMPACT_EXT_CODE, self, PART_IMAGE, key);
+            put64(&mut p, 8, self.image_hash_prefix);
+            c.push(p);
         }
-        let mut p = Self::new(
-            base[1],
-            base[2],
-            get32(base, 4),
-            [get32(base, 8) as u64, get32(base, 12) as u64, get32(base, 16) as u64 | (base[3] as u64) << 32],
-        );
-        if let Some(e) = ext {
-            if e.len() < COMPACT_BYTES {
+        c
+    }
+
+    /// Decode the compact form: the payloads of ONE receipt, in any order (the
+    /// first with [`COMPACT_BASE_CODE`] is the head). A payload that is not
+    /// that receipt's is [`ProvError::Mismatch`]; the head and parts 1..=3 are
+    /// required ([`ProvError::Incomplete`]), the image part is not. The
+    /// fields the compact form does not carry come back 0.
+    pub fn from_compact(parts: &[&[u8]]) -> Result<Self, ProvError> {
+        let mut head = None;
+        for b in parts {
+            if b.len() < COMPACT_BYTES {
                 return Err(ProvError::Short);
             }
-            if e[0] != COMPACT_EXT_CODE {
-                return Err(ProvError::Code(e[0]));
+            if b[0] != COMPACT_BASE_CODE && b[0] != COMPACT_EXT_CODE {
+                return Err(ProvError::Code(b[0]));
             }
-            if e[1] != p.rule || e[2] != p.verdict || get32(e, 4) != p.subject {
+            if b[3] >> 4 != COMPACT_VERSION {
+                return Err(ProvError::Code(b[0]));
+            }
+            if b[0] == COMPACT_BASE_CODE && head.is_none() {
+                head = Some(*b);
+            }
+        }
+        let head = head.ok_or(ProvError::Incomplete)?;
+        let (rule, verdict, key) = (head[1], head[2], get32(head, 4));
+        let mut p = Self::new(rule, verdict, get32(head, 8), [get64(head, 12), 0, 0]);
+        let mut seen = 0u8;
+        let mut seq_hi = 0u64;
+        for b in parts {
+            if b[0] == COMPACT_BASE_CODE {
+                if core::ptr::eq(b.as_ptr(), head.as_ptr()) {
+                    continue;
+                }
                 return Err(ProvError::Mismatch);
             }
-            p.image_hash_prefix = get64(e, 8);
-            p.topology_row_id = get32(e, 16);
+            if b[1] != rule || b[2] != verdict || get32(b, 4) != key {
+                return Err(ProvError::Mismatch);
+            }
+            let part = b[3] & 0xF;
+            match part {
+                PART_N1 => {
+                    p.n[1] = get64(b, 8);
+                    p.session_id = get32(b, 16) as u64;
+                }
+                PART_N2 => {
+                    p.n[2] = get64(b, 8);
+                    p.topology_row_id = get32(b, 16);
+                }
+                PART_CLOCK => {
+                    p.clock_ns = get64(b, 8);
+                    seq_hi = get32(b, 16) as u64;
+                }
+                PART_IMAGE => p.image_hash_prefix = get64(b, 8),
+                _ => return Err(ProvError::Code(b[0])),
+            }
+            seen |= 1 << part;
         }
+        if seen & 0b1110 != 0b1110 {
+            return Err(ProvError::Incomplete);
+        }
+        p.seq = seq_hi << 32 | key as u64;
         Ok(p)
     }
 
@@ -459,74 +541,43 @@ impl ProvenanceRecord {
     }
 }
 
-const fn sat(v: u64) -> u32 {
-    if v > u32::MAX as u64 { u32::MAX } else { v as u32 }
+/// The compact payloads of one receipt ([`ProvenanceRecord::to_compact`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compact {
+    len: usize,
+    parts: [[u8; COMPACT_BYTES]; COMPACT_PARTS_MAX],
 }
 
-/// The compact base: the durable refusal receipt.
-///
-/// | bytes  | field |
-/// |--------|-------|
-/// | 0      | [`COMPACT_BASE_CODE`] |
-/// | 1      | rule |
-/// | 2      | verdict |
-/// | 3      | bits 32..39 of the third number |
-/// | 4..8   | subject |
-/// | 8..12  | first number, saturated to `u32::MAX` |
-/// | 12..16 | second number, saturated to `u32::MAX` |
-/// | 16..20 | low 32 bits of the third number |
-pub const fn compact_base(rule: u8, verdict: u8, subject: u32, n: [u64; 3]) -> [u8; COMPACT_BYTES] {
-    let mut p = [0u8; COMPACT_BYTES];
-    p[0] = COMPACT_BASE_CODE;
-    p[1] = rule;
-    p[2] = verdict;
-    p[3] = (n[2] >> 32) as u8;
-    let s = subject.to_le_bytes();
-    let a = sat(n[0]).to_le_bytes();
-    let b = sat(n[1]).to_le_bytes();
-    let c = (n[2] as u32).to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        p[4 + i] = s[i];
-        p[8 + i] = a[i];
-        p[12 + i] = b[i];
-        p[16 + i] = c[i];
-        i += 1;
+impl Compact {
+    fn push(&mut self, p: [u8; COMPACT_BYTES]) {
+        self.parts[self.len] = p;
+        self.len += 1;
     }
-    p
+
+    /// The payloads, head first.
+    pub fn as_slice(&self) -> &[[u8; COMPACT_BYTES]] {
+        &self.parts[..self.len]
+    }
 }
 
-/// The compact extension.
-///
-/// | bytes  | field |
-/// |--------|-------|
-/// | 0      | [`COMPACT_EXT_CODE`] |
-/// | 1      | rule (of the base it follows) |
-/// | 2      | verdict (likewise) |
-/// | 3      | 0 |
-/// | 4..8   | subject (likewise) |
-/// | 8..16  | `image_hash_prefix` |
-/// | 16..20 | `topology_row_id` |
-pub const fn compact_ext(rule: u8, verdict: u8, subject: u32, image: u64, row: u32) -> [u8; COMPACT_BYTES] {
-    let mut p = [0u8; COMPACT_BYTES];
-    p[0] = COMPACT_EXT_CODE;
-    p[1] = rule;
-    p[2] = verdict;
-    let s = subject.to_le_bytes();
-    let im = image.to_le_bytes();
-    let r = row.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        p[4 + i] = s[i];
-        p[16 + i] = r[i];
-        i += 1;
+/// The key every payload of a compact receipt carries (rule, verdict, low half
+/// of the receipt id), for a reader that groups a recorder's records by it; the
+/// payload's part number. `None`: not a compact payload of this version.
+pub fn compact_key(b: &[u8]) -> Option<((u8, u8, u32), u8)> {
+    if b.len() < COMPACT_BYTES || (b[0] != COMPACT_BASE_CODE && b[0] != COMPACT_EXT_CODE) || b[3] >> 4 != COMPACT_VERSION {
+        return None;
     }
-    i = 0;
-    while i < 8 {
-        p[8 + i] = im[i];
-        i += 1;
-    }
-    p
+    Some(((b[1], b[2], get32(b, 4)), b[3] & 0xF))
+}
+
+fn part_header(code: u8, p: &ProvenanceRecord, part: u8, key: u32) -> [u8; COMPACT_BYTES] {
+    let mut b = [0u8; COMPACT_BYTES];
+    b[0] = code;
+    b[1] = p.rule;
+    b[2] = p.verdict;
+    b[3] = COMPACT_VERSION << 4 | part;
+    put32(&mut b, 4, key);
+    b
 }
 
 #[cfg(test)]
@@ -596,61 +647,81 @@ mod tests {
         assert_eq!(ProvenanceRecord::from_bytes(&[]), Err(ProvError::Short));
     }
 
+    fn slices(c: &Compact) -> std::vec::Vec<&[u8]> {
+        c.as_slice().iter().map(|p| &p[..]).collect()
+    }
+
     /// The split: what the compact form carries and what it drops.
-    /// **Canary.** Move `topology_row_id` to bytes 12..16 of the extension:
-    /// the round trip and the placement go red.
+    /// **Canary.** Move `topology_row_id` to bytes 12..16 of part 2: the
+    /// round trip goes red.
     #[test]
     fn the_compact_split() {
-        let p = full();
-        let base = compact_base(p.rule, p.verdict, p.subject, p.n);
-        let ext = p.compact_ext().expect("image and row are set");
-        assert_eq!(base[0], COMPACT_BASE_CODE);
-        assert_eq!(ext[0], COMPACT_EXT_CODE);
-        assert_eq!(&ext[8..16], &p.image_hash_prefix.to_le_bytes());
-        assert_eq!(&ext[16..20], &p.topology_row_id.to_le_bytes());
-        let q = ProvenanceRecord::from_compact(&base, Some(&ext)).unwrap();
-        // Carried:
-        assert_eq!((q.rule, q.verdict, q.subject), (4, 3, 0x0A0B_0C0D));
+        let mut p = full();
+        p.session_id = 0xBBBB; // a boot counter fits 32 bits
+        let c = p.to_compact();
+        assert_eq!(c.as_slice().len(), 5, "four parts and the image");
+        assert_eq!(c.as_slice()[0][0], COMPACT_BASE_CODE);
+        assert_eq!(c.as_slice()[1][0], COMPACT_EXT_CODE);
+        let q = ProvenanceRecord::from_compact(&slices(&c)).unwrap();
+        // Carried, every number whole:
+        assert_eq!((q.rule, q.verdict, q.subject, q.seq, q.clock_ns, q.session_id), (4, 3, 0x0A0B_0C0D, p.seq, 0xDDDD_EEEE, 0xBBBB));
         assert_eq!((q.image_hash_prefix, q.topology_row_id, q.n), (p.image_hash_prefix, 0x55, p.n));
         // Dropped, by design (do not fit 20 bytes):
-        assert_eq!((q.seq, q.cap_slot, q.parent_cap, q.node_id, q.session_id), (0, [0; 2], [0; 2], 0, 0));
+        assert_eq!((q.cap_slot, q.parent_cap, q.node_id), ([0; 2], [0; 2], 0));
     }
 
-    /// No extension when it would say nothing; the base alone decodes.
+    /// No image part when there is no image; the order of the parts does not
+    /// matter to the reader.
     #[test]
-    fn no_extension_without_image_or_row() {
+    fn no_image_part_without_an_image() {
         let mut p = ProvenanceRecord::new(1, 1, 7, [5, 6, 7]);
-        p.cap_slot = [9, 9]; // not durable: does not call for an extension
-        assert_eq!(p.compact_ext(), None);
-        p.topology_row_id = 3;
-        assert!(p.compact_ext().is_some());
-        let q = ProvenanceRecord::from_compact(&compact_base(1, 1, 7, [5, 6, 7]), None).unwrap();
-        assert_eq!((q.rule, q.verdict, q.subject, q.n), (1, 1, 7, [5, 6, 7]));
+        p.seq = 9;
+        let c = p.to_compact();
+        assert_eq!(c.as_slice().len(), 4);
+        let mut v = slices(&c);
+        v.reverse();
+        let q = ProvenanceRecord::from_compact(&v).unwrap();
+        assert_eq!((q.rule, q.verdict, q.subject, q.n, q.seq), (1, 1, 7, [5, 6, 7], 9));
     }
 
-    /// **Canary.** Drop the `Mismatch` test: an extension of another
-    /// decision attaches, red.
+    /// **Canary.** Drop the `Mismatch` test: a part of another decision
+    /// attaches, red. Drop the `Incomplete` test: a cut receipt decodes with
+    /// zeros for the numbers it lost.
     #[test]
     fn the_compact_decoder_refuses_what_does_not_belong() {
-        let base = compact_base(1, 1, 7, [1, 2, 3]);
-        let other = compact_ext(1, 1, 8, 5, 5);
-        assert_eq!(ProvenanceRecord::from_compact(&base, Some(&other)), Err(ProvError::Mismatch));
-        let mut e = compact_ext(1, 1, 7, 5, 5);
-        e[0] = COMPACT_BASE_CODE;
-        assert_eq!(ProvenanceRecord::from_compact(&base, Some(&e)), Err(ProvError::Code(COMPACT_BASE_CODE)));
-        let mut b = base;
-        b[0] = 0x1A;
-        assert_eq!(ProvenanceRecord::from_compact(&b, None), Err(ProvError::Code(0x1A)));
-        assert_eq!(ProvenanceRecord::from_compact(&base[..19], None), Err(ProvError::Short));
+        let mut a = ProvenanceRecord::new(1, 1, 7, [1, 2, 3]);
+        a.seq = 5;
+        let mut b = a;
+        b.seq = 6;
+        let (ca, cb) = (a.to_compact(), b.to_compact());
+        let mixed: std::vec::Vec<&[u8]> = std::vec![&ca.as_slice()[0][..], &ca.as_slice()[1][..], &cb.as_slice()[2][..], &ca.as_slice()[3][..]];
+        assert_eq!(ProvenanceRecord::from_compact(&mixed), Err(ProvError::Mismatch));
+        let cut: std::vec::Vec<&[u8]> = slices(&ca)[..3].to_vec();
+        assert_eq!(ProvenanceRecord::from_compact(&cut), Err(ProvError::Incomplete));
+        assert_eq!(ProvenanceRecord::from_compact(&slices(&ca)[1..]), Err(ProvError::Incomplete));
+        let mut bad = ca.as_slice()[0];
+        bad[0] = 0x1A;
+        assert_eq!(ProvenanceRecord::from_compact(&[&bad[..]]), Err(ProvError::Code(0x1A)));
+        let mut v1 = ca.as_slice()[0];
+        v1[3] = 1 << 4;
+        assert!(matches!(ProvenanceRecord::from_compact(&[&v1[..]]), Err(ProvError::Code(_))));
+        assert_eq!(ProvenanceRecord::from_compact(&[&ca.as_slice()[0][..19]]), Err(ProvError::Short));
     }
 
-    /// The third number is cut at 40 bits and the first two saturate.
+    /// The layout: the numbers sit whole at their bytes.
     #[test]
-    fn the_base_keeps_the_receipt_layout() {
-        let b = compact_base(3, 1, 0xAABB_CCDD, [5, u64::MAX, 0x1_2345_6789]);
-        assert_eq!(&b[0..4], &[COMPACT_BASE_CODE, 3, 1, 1]);
-        let q = ProvenanceRecord::from_compact(&b, None).unwrap();
-        assert_eq!(q.n, [5, u32::MAX as u64, 0x1_2345_6789]);
+    fn the_compact_layout() {
+        let mut p = ProvenanceRecord::new(3, 1, 0xAABB_CCDD, [u64::MAX, 0x1_0000_0001, 0x1_2345_6789]);
+        p.seq = 0x2_0000_0007;
+        let c = p.to_compact();
+        let b = c.as_slice();
+        assert_eq!(&b[0][0..8], &[COMPACT_BASE_CODE, 3, 1, COMPACT_VERSION << 4, 7, 0, 0, 0]);
+        assert_eq!(&b[0][8..12], &0xAABB_CCDDu32.to_le_bytes());
+        assert_eq!(&b[0][12..20], &u64::MAX.to_le_bytes());
+        assert_eq!(&b[1][8..16], &0x1_0000_0001u64.to_le_bytes());
+        assert_eq!(&b[2][8..16], &0x1_2345_6789u64.to_le_bytes());
+        assert_eq!(&b[3][16..20], &2u32.to_le_bytes(), "the high half of the receipt id");
+        assert_eq!(compact_key(&b[2]), Some(((3, 1, 7), 2)));
     }
 
     /// The line: unchanged for a record without provenance, longer with it.
