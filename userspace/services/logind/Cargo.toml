@@ -20,6 +20,7 @@ azos_inspect_lib = { path = "../../lib/inspect" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_login = { path = "../../lib/login" }
+azos_crypto = { path = "../../../crates/core/crypto" }
 
 [profile.release]
 opt-level = "s"

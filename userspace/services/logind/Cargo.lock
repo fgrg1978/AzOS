@@ -324,6 +324,7 @@ name = "logind"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_crypto",
  "azos_idl",
  "azos_inspect_lib",
  "azos_libsys",

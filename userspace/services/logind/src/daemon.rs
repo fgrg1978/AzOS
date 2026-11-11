@@ -82,14 +82,9 @@ impl<K: Kernel> Daemon<K> {
 
 /// Overwrite `words` so that the compiler cannot take the stores for dead.
 fn wipe(words: &mut [u64]) {
-    if cfg!(feature = "logind-keep-credential-canary") {
-        return;
+    if !cfg!(feature = "logind-keep-credential-canary") {
+        azos_crypto::ct::secure_zero(words);
     }
-    for w in words.iter_mut() {
-        // SAFETY: `w` is a live, aligned, uniquely borrowed element of `words`.
-        unsafe { core::ptr::write_volatile(w, 0) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 impl<K: Kernel> Daemon<K> {

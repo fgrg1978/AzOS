@@ -151,11 +151,7 @@ impl Kernel for Sys {
 
 /// Overwrite a message's inline words (a credential travels in them).
 fn wipe_msg(m: &mut MsgDesc) {
-    for w in m.words.iter_mut() {
-        // SAFETY: `w` is a live, aligned, uniquely borrowed element of the message.
-        unsafe { core::ptr::write_volatile(w, 0) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    azos_crypto::ct::secure_zero(&mut m.words);
 }
 
 static DAEMON: sys::Lock<Option<Daemon<Sys>>> = sys::Lock::new(None);
