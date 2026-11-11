@@ -273,7 +273,7 @@ pub trait Keys {
     /// the connection; `reason`: the record's reason (0 admitted, 1 wrong
     /// secret, 2 locked out, 3 the method is not allowed; a key exchange or
     /// request refusal is always 3); `user`: the login name the decision is
-    /// about (zero: none). The record names the `[login.NAME]` row of the
+    /// about (zero: none; a name that is no login name counts as none). The record names the `[login.NAME]` row of the
     /// signed topology when `user` is listed there (its topology row id), and
     /// nothing when it is not: a name a client made up is not recorded as
     /// one. An admitted key login also opens the caller's session of that

@@ -931,7 +931,9 @@ pub(crate) fn report_in(
     {
         return Out::err(outcome::BAD_ARGUMENT);
     }
-    let Some(owner) = name_row(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
+    // A name that is no login name (a client typed it) is about nobody: the
+    // refusal is recorded all the same, with no row.
+    let owner = name_row(rows, user).unwrap_or(0);
     let verdict = if admitted { Verdict::Admit } else { Verdict::Refuse };
     // A login admitted for a name the table does not list is the server's
     // mistake or a table that changed under it: refused, and recorded as the

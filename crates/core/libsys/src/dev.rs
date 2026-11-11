@@ -313,7 +313,9 @@ fn name_words(user: &[u8]) -> Option<[u64; keys::NAME_WORDS]> {
 /// ([`azos_devif::Keys::login_report`]): `kind` is one of
 /// [`keys::report_kind`], `user` the login name it is about (empty: none).
 pub fn keys_login_report(ep: u32, kind: u32, admitted: bool, attempt: u32, reason: u32, user: &[u8]) -> Result<(), u32> {
-    let user = name_words(user).ok_or(outcome::BAD_ARGUMENT)?;
+    // A name the interface cannot carry is about nobody: the decision is
+    // reported all the same.
+    let user = name_words(user).unwrap_or([0; keys::NAME_WORDS]);
     value(KeysClient::new(Ep(ep)).login_report(kind, admitted as u32, attempt, reason, user))
 }
 

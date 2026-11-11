@@ -1112,7 +1112,7 @@ fn the_ssh_servers_decisions_are_the_kernels_records() {
     assert_eq!(ssh.client().login_report(9, 0, 0, 3, none).unwrap(), Out::err(outcome::BAD_ARGUMENT), "no such kind");
     assert_eq!(ssh.client().login_report(KEX, 0, 0, 1, none).unwrap(), Out::err(outcome::BAD_ARGUMENT), "a key exchange is refused as not allowed");
     assert_eq!(ssh.client().login_report(KEX, 1, 0, 0, none).unwrap(), Out::err(outcome::BAD_ARGUMENT), "a key exchange is never admitted");
-    assert_eq!(ssh.client().login_report(KEY, 0, 0, 1, [!0, !0]).unwrap(), Out::err(outcome::BAD_ARGUMENT), "not a login name");
+    assert_eq!(ssh.client().login_report(KEY, 0, 0, 1, [!0, !0]).unwrap(), Out::ok(()), "not a login name: about nobody, recorded");
     // An admitted login of a name nobody listed: refused, and recorded as the refusal it is.
     assert_eq!(ssh.client().login_report(KEY, 1, 0, 0, name(b"mallory")).unwrap(), Out::err(outcome::DENIED));
     let recs = login_records(mark);
@@ -1122,6 +1122,7 @@ fn the_ssh_servers_decisions_are_the_kernels_records() {
             (REFUSE, ssh.tid, [2, 2, 1]),
             (REFUSE, ssh.tid, [6, 0, 3]),
             (REFUSE, ssh.tid, [7, 0, 3]),
+            (REFUSE, ssh.tid, [2, 0, 1]),
             (REFUSE, ssh.tid, [2, 0, 1]),
         ]
     );
@@ -1136,7 +1137,7 @@ fn the_ssh_servers_decisions_are_the_kernels_records() {
     assert_eq!(crate::keys::name_row(None, &name(b"bob")), Some(0), "no topology, no row");
     assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, KEY, true, 0, 0, &name(b"bob")), Out::ok(()));
     assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, REQUEST, false, 0, 3, &name(b"alice")), Out::ok(()));
-    assert_eq!(login_records(mark).len(), 6);
+    assert_eq!(login_records(mark).len(), 7);
     drop(ssh);
     let signer = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), SIGNER_OPS);
     assert!(signer.client().login_report(KEY, 1, 0, 0, none).is_err(), "the signer's mask has no report bit");
