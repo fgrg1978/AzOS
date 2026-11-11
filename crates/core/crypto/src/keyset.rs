@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The update key set (Kconfig `KEY_ROTATION`): the embedded key plus keys added
+//! by signed records, with a key epoch floor and revocation.
+//!
+//! A key verifies when it is not revoked and its epoch is at or above the
+//! floor. A record (`KSET`) adds a key, adds one and raises the floor (the
+//! rotation), revokes one by id, or raises the floor; it is signed by a key
+//! that verifies in the set it changes, carries the next sequence number, and
+//! can never leave the set with no verifying key. The design is
+//! `Documentation/design/key-rotation.md`; the wire layout is repeated here.
+//!
+//! ```text
+//!  0   4  magic "KSET"
+//!  4   2  algorithm id
+//!  6   2  sig_len
+//!  8  32  signer: key id of a verifying key
+//! 40   4  seq     previous + 1
+//! 44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
+//! 45   3  zero
+//! 48   4  epoch   ADD: the key's; ROTATE, RAISE: the new floor; REVOKE: 0
+//! 52   n  operand ADD, ROTATE: the public key; REVOKE: a key id; RAISE: none
+//! 52+n sig_len  signature over RECORD_DOMAIN || bytes 0 .. 52+n
+//! ```
+
+use crate::ct::ct_eq;
+use crate::sha256::Digest;
+use crate::sig::{key_id, SigAlg, TrustedKeys, KEY_LEN, SIG_LEN};
+
+/// `KSET`.
+pub const RECORD_MAGIC: [u8; 4] = *b"KSET";
+/// Bytes of a record before its operand.
+pub const RECORD_FIXED_LEN: usize = 52;
+/// Domain tag of the signed message: no other signature of the update key is one over a record.
+pub const RECORD_DOMAIN: [u8; 16] = *b"azos-kset-v1\0\0\0\0";
+/// The longest record of the configured algorithm.
+pub const RECORD_MAX_LEN: usize = RECORD_FIXED_LEN + KEY_LEN + SIG_LEN;
+/// Entries a set may hold at most (Kconfig `KEY_SET_MAX` ranges up to it).
+pub const KEY_SET_HARD_MAX: usize = 8;
+
+/// What a record does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Op {
+    /// Add a key at an epoch at or above the floor.
+    Add = 1,
+    /// Add a key and raise the floor to its epoch: the rotation.
+    Rotate = 2,
+    /// The key with this id no longer verifies.
+    Revoke = 3,
+    /// Raise the floor.
+    Raise = 4,
+}
+
+impl Op {
+    /// The op a record's byte names.
+    pub const fn from_u8(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Op::Add),
+            2 => Some(Op::Rotate),
+            3 => Some(Op::Revoke),
+            4 => Some(Op::Raise),
+            _ => None,
+        }
+    }
+
+    /// Bytes of the operand.
+    pub const fn operand_len(self) -> usize {
+        match self {
+            Op::Add | Op::Rotate => KEY_LEN,
+            Op::Revoke => 32,
+            Op::Raise => 0,
+        }
+    }
+}
+
+/// Why a record was refused. The set is unchanged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// Key rotation is not built in (Kconfig `KEY_ROTATION` off): the one embedded key is the trust.
+    Disabled = 1,
+    /// Not a record: magic, a reserved field, an unknown op, a signature length the algorithm lacks, trailing bytes.
+    Format = 2,
+    /// Cut short.
+    Truncated = 3,
+    /// An algorithm this device does not accept.
+    Algorithm = 4,
+    /// Not the next sequence number: a replay or a gap.
+    Sequence = 5,
+    /// Its signer is not a verifying key of the set.
+    Signer = 6,
+    /// The signature does not hold.
+    Signature = 7,
+    /// An epoch the op does not allow (below the floor, or not above it).
+    Epoch = 8,
+    /// The key is already in the set, revoked or not.
+    Duplicate = 9,
+    /// No free slot.
+    Full = 10,
+    /// The id is not in the set.
+    Unknown = 11,
+    /// The record would leave no verifying key.
+    LastKey = 12,
+    /// Another record is being applied.
+    Busy = 13,
+    /// The record chain could not be written (or would outgrow its file).
+    Storage = 14,
+}
+
+impl Refusal {
+    /// The number a decision record carries.
+    pub const fn code(self) -> u64 {
+        self as u64
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    key: [u8; KEY_LEN],
+    id: Digest,
+    epoch: u32,
+    revoked: bool,
+}
+
+/// What a record did, or why it did not: one decision record's worth.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Outcome {
+    /// The record's op byte (0 when it did not parse that far).
+    pub op: u8,
+    /// Its sequence number (0 when unknown).
+    pub seq: u32,
+    /// The first eight bytes of the key id it concerns (the added or revoked key; 0 for a raise).
+    pub key8: u64,
+    /// The floor after it (accepted), or in force (refused).
+    pub floor: u32,
+    /// Accepted, or why not.
+    pub result: Result<(), Refusal>,
+}
+
+impl Outcome {
+    /// The three numbers of the decision record: op, key, then the floor (accepted) or the refusal's code.
+    pub fn numbers(&self) -> [u64; 3] {
+        [u64::from(self.op), self.key8, self.result.map_or_else(Refusal::code, |()| u64::from(self.floor))]
+    }
+}
+
+/// A parsed record, borrowed.
+struct Record<'a> {
+    op: Op,
+    signer: &'a [u8; 32],
+    seq: u32,
+    epoch: u32,
+    operand: &'a [u8],
+    body: &'a [u8],
+    signature: &'a [u8],
+}
+
+impl<'a> Record<'a> {
+    fn parse(b: &'a [u8]) -> Result<Self, Refusal> {
+        let total = wire_len(b)?;
+        if b.len() < total {
+            return Err(Refusal::Truncated);
+        }
+        if b.len() > total {
+            return Err(Refusal::Format);
+        }
+        let op = Op::from_u8(b[44]).ok_or(Refusal::Format)?;
+        let body = RECORD_FIXED_LEN + op.operand_len();
+        Ok(Record {
+            op,
+            signer: b[8..40].try_into().map_err(|_| Refusal::Format)?,
+            seq: u32::from_le_bytes([b[40], b[41], b[42], b[43]]),
+            epoch: u32::from_le_bytes([b[48], b[49], b[50], b[51]]),
+            operand: &b[RECORD_FIXED_LEN..body],
+            body: &b[..body],
+            signature: &b[body..],
+        })
+    }
+}
+
+/// Bytes the record that starts `head` takes, from its first [`RECORD_FIXED_LEN`] bytes: where the
+/// next one starts in a chain.
+pub fn wire_len(head: &[u8]) -> Result<usize, Refusal> {
+    if head.len() < RECORD_FIXED_LEN {
+        return Err(Refusal::Truncated);
+    }
+    if head[..4] != RECORD_MAGIC || head[45..48] != [0, 0, 0] {
+        return Err(Refusal::Format);
+    }
+    let alg = SigAlg::accepted(u16::from_le_bytes([head[4], head[5]])).ok_or(Refusal::Algorithm)?;
+    if u16::from_le_bytes([head[6], head[7]]) as usize != alg.sig_len() {
+        return Err(Refusal::Format);
+    }
+    let op = Op::from_u8(head[44]).ok_or(Refusal::Format)?;
+    Ok(RECORD_FIXED_LEN + op.operand_len() + alg.sig_len())
+}
+
+/// The keys of a device that can rotate: at most `N` entries (live and revoked), the floor and the
+/// sequence number of the last record applied.
+#[derive(Clone, Copy)]
+pub struct KeySet<const N: usize> {
+    slots: [Option<Entry>; N],
+    floor: u32,
+    seq: u32,
+}
+
+impl<const N: usize> KeySet<N> {
+    const _CAP: () = assert!(N >= 1 && N <= KEY_SET_HARD_MAX);
+
+    /// A set that trusts nothing.
+    pub const fn empty() -> Self {
+        let () = Self::_CAP;
+        KeySet { slots: [None; N], floor: 0, seq: 0 }
+    }
+
+    /// The set of a device that has applied no record: the embedded key at epoch 0 (none, when it is all zero).
+    pub fn anchor(key: &[u8; KEY_LEN]) -> Self {
+        let mut s = Self::empty();
+        if !TrustedKeys::is_empty(key) {
+            s.slots[0] = Some(Entry { key: *key, id: key_id(SigAlg::CONFIGURED.id(), key), epoch: 0, revoked: false });
+        }
+        s
+    }
+
+    /// The key epoch floor.
+    pub const fn floor(&self) -> u32 {
+        self.floor
+    }
+
+    /// The sequence number of the last record applied.
+    pub const fn seq(&self) -> u32 {
+        self.seq
+    }
+
+    fn verifies(&self, e: &Entry) -> bool {
+        (!e.revoked || cfg!(feature = "keyset-canary-revoked-accepted"))
+            && (e.epoch >= self.floor || cfg!(feature = "keyset-canary-epoch-ignored"))
+    }
+
+    /// Keys that verify now.
+    pub fn verifying(&self) -> usize {
+        self.slots.iter().flatten().filter(|e| self.verifies(e)).count()
+    }
+
+    fn raise(&mut self, to: u32) {
+        self.floor = to;
+        for s in &mut self.slots {
+            if s.is_some_and(|e| e.epoch < to) && !cfg!(feature = "keyset-canary-epoch-ignored") {
+                *s = None;
+            }
+        }
+    }
+
+    /// Hold the floor at least at `stored`, the volume's raise-only `min_key_epoch`: a chain that was
+    /// cut cannot bring a retired key back. A key added at or above the floor before the cut still verifies.
+    pub fn lift_floor(&mut self, stored: u32) {
+        if stored > self.floor && !cfg!(feature = "keyset-canary-bootmeta-floor") {
+            self.raise(stored);
+        }
+    }
+
+    fn find(&self, id: &[u8; 32]) -> Option<usize> {
+        let mut at = None;
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.is_some_and(|e| ct_eq(&e.id, id)) && at.is_none() {
+                at = Some(i);
+            }
+        }
+        at
+    }
+
+    fn insert(&mut self, key: &[u8; KEY_LEN], epoch: u32) -> Result<(), Refusal> {
+        let id = key_id(SigAlg::CONFIGURED.id(), key);
+        let free = self.slots.iter().position(Option::is_none).ok_or(Refusal::Full)?;
+        self.slots[free] = Some(Entry { key: *key, id, epoch, revoked: false });
+        Ok(())
+    }
+
+    /// Apply one record. The set changes only when the result is `Ok`.
+    pub fn apply(&mut self, rec: &[u8]) -> Outcome {
+        let mut out = Outcome { op: 0, seq: 0, key8: 0, floor: self.floor, result: Ok(()) };
+        out.result = self.apply_inner(rec, &mut out);
+        out.floor = self.floor;
+        out
+    }
+
+    fn apply_inner(&mut self, rec: &[u8], out: &mut Outcome) -> Result<(), Refusal> {
+        let r = Record::parse(rec)?;
+        out.op = r.op as u8;
+        out.seq = r.seq;
+        out.key8 = match r.op {
+            Op::Add | Op::Rotate => id8(&key_id(SigAlg::CONFIGURED.id(), r.operand)),
+            Op::Revoke => id8(r.operand),
+            Op::Raise => 0,
+        };
+        if !cfg!(feature = "keyset-canary-seq-ignored") && r.seq != self.seq.wrapping_add(1) {
+            return Err(Refusal::Sequence);
+        }
+        let signer = self.find_verifying(r.signer).ok_or(Refusal::Signer)?;
+        let mut msg = [0u8; RECORD_DOMAIN.len() + RECORD_FIXED_LEN + KEY_LEN];
+        let n = RECORD_DOMAIN.len() + r.body.len();
+        msg[..RECORD_DOMAIN.len()].copy_from_slice(&RECORD_DOMAIN);
+        msg[RECORD_DOMAIN.len()..n].copy_from_slice(r.body);
+        if !cfg!(feature = "keyset-canary-record-signature") && !SigAlg::CONFIGURED.verify(&signer, &msg[..n], r.signature) {
+            return Err(Refusal::Signature);
+        }
+
+        let mut next = *self;
+        let key = |o: &[u8]| -> Result<[u8; KEY_LEN], Refusal> { o.try_into().map_err(|_| Refusal::Format) };
+        match r.op {
+            Op::Add | Op::Rotate => {
+                let k = key(r.operand)?;
+                let ok_epoch = if r.op == Op::Add { r.epoch >= next.floor } else { r.epoch > next.floor };
+                if !ok_epoch {
+                    return Err(Refusal::Epoch);
+                }
+                if next.find(&key_id(SigAlg::CONFIGURED.id(), &k)).is_some() {
+                    return Err(Refusal::Duplicate);
+                }
+                if r.op == Op::Rotate {
+                    next.raise(r.epoch);
+                }
+                next.insert(&k, r.epoch)?;
+            }
+            Op::Revoke => {
+                let id: [u8; 32] = r.operand.try_into().map_err(|_| Refusal::Format)?;
+                if r.epoch != 0 {
+                    return Err(Refusal::Epoch);
+                }
+                let at = next.find(&id).ok_or(Refusal::Unknown)?;
+                match next.slots[at].as_mut() {
+                    Some(e) if !e.revoked => e.revoked = true,
+                    _ => return Err(Refusal::Unknown),
+                }
+            }
+            Op::Raise => {
+                if r.epoch <= next.floor {
+                    return Err(Refusal::Epoch);
+                }
+                next.raise(r.epoch);
+            }
+        }
+        if next.verifying() == 0 && !cfg!(feature = "keyset-canary-last-key") {
+            return Err(Refusal::LastKey);
+        }
+        next.seq = r.seq;
+        *self = next;
+        Ok(())
+    }
+
+    fn find_verifying(&self, id: &[u8; 32]) -> Option<[u8; KEY_LEN]> {
+        TrustedKeys::key_by_id(self, id).copied()
+    }
+
+    /// The set a chain of records leads to from `anchor`, and how it ended: every record is
+    /// applied in order, the first refusal ends the replay (the set stands at the last good record).
+    /// `each` sees every outcome, the refusal too.
+    pub fn replay(anchor: &[u8; KEY_LEN], chain: &[u8], stored_floor: u32, mut each: impl FnMut(&Outcome)) -> Replay<N> {
+        let mut set = Self::anchor(anchor);
+        let (mut at, mut applied) = (0usize, 0u32);
+        let mut stopped = None;
+        while at < chain.len() {
+            let len = match wire_len(&chain[at..]) {
+                Ok(l) if at + l <= chain.len() => l,
+                Ok(_) | Err(Refusal::Truncated) => {
+                    let o = Outcome { op: 0, seq: 0, key8: 0, floor: set.floor, result: Err(Refusal::Truncated) };
+                    each(&o);
+                    stopped = Some((at, Refusal::Truncated));
+                    break;
+                }
+                Err(why) => {
+                    let o = Outcome { op: 0, seq: 0, key8: 0, floor: set.floor, result: Err(why) };
+                    each(&o);
+                    stopped = Some((at, why));
+                    break;
+                }
+            };
+            let o = set.apply(&chain[at..at + len]);
+            each(&o);
+            if let Err(why) = o.result {
+                stopped = Some((at, why));
+                break;
+            }
+            applied += 1;
+            at += len;
+        }
+        set.lift_floor(stored_floor);
+        Replay { set, applied, stopped }
+    }
+}
+
+/// The result of [`KeySet::replay`].
+#[derive(Clone, Copy)]
+pub struct Replay<const N: usize> {
+    /// The set the good records lead to, the volume's floor applied.
+    pub set: KeySet<N>,
+    /// Records applied.
+    pub applied: u32,
+    /// Where the chain stopped being good (byte offset) and why; `None` when all of it was.
+    pub stopped: Option<(usize, Refusal)>,
+}
+
+fn id8(id: &[u8]) -> u64 {
+    let mut b = [0u8; 8];
+    let n = id.len().min(8);
+    b[..n].copy_from_slice(&id[..n]);
+    u64::from_le_bytes(b)
+}
+
+impl<const N: usize> TrustedKeys for KeySet<N> {
+    fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]> {
+        let mut found = None;
+        for s in &self.slots {
+            if let Some(e) = s {
+                let hit = ct_eq(id, &e.id) & self.verifies(e);
+                if hit && found.is_none() {
+                    found = Some(&e.key);
+                }
+            }
+        }
+        found
+    }
+
+    fn verify_any(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool {
+        let mut ok = false;
+        for e in self.slots.iter().flatten() {
+            ok |= self.verifies(e) & alg.verify(&e.key, msg, sig);
+        }
+        ok
+    }
+
+    fn is_empty(&self) -> bool {
+        self.verifying() == 0
+    }
+}

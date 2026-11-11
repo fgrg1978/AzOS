@@ -18,6 +18,7 @@ pub mod x25519;
 pub mod secure_channel;
 pub mod ed25519;
 pub mod sig;
+pub mod keyset;
 pub mod entropy;
 pub mod hkdf;
 pub mod dice;

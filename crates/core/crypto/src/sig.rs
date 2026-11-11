@@ -153,6 +153,46 @@ pub fn key_id(alg_id: u16, key: &[u8]) -> Digest {
     h.finalize()
 }
 
+/// The keys a device trusts to sign its updates: the one embedded key (an array of
+/// [`KEY_LEN`] bytes, all zero for none), or, with Kconfig `KEY_ROTATION`, a
+/// [`crate::keyset::KeySet`]. What every verifier asks, so the rest of the
+/// code does not know which it holds.
+pub trait TrustedKeys {
+    /// The key a signature naming `id` must verify under, when one is trusted
+    /// now. The scan covers every key and does not stop at the first hit:
+    /// `!=` on the ids would leak a trusted key's id a byte per boot.
+    fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]>;
+    /// Is `sig` a valid signature over `msg` by any trusted key? For formats that
+    /// do not name their signer.
+    fn verify_any(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool;
+    /// Is no key trusted (the build embeds none)?
+    fn is_empty(&self) -> bool;
+}
+
+impl TrustedKeys for [u8; KEY_LEN] {
+    fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]> {
+        (!TrustedKeys::is_empty(self) && ct_eq(id, &key_id(SigAlg::CONFIGURED.id(), self))).then_some(self)
+    }
+    fn verify_any(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool {
+        !TrustedKeys::is_empty(self) && alg.verify(self, msg, sig)
+    }
+    fn is_empty(&self) -> bool {
+        self.iter().all(|&b| b == 0)
+    }
+}
+
+impl<T: TrustedKeys + ?Sized> TrustedKeys for &T {
+    fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]> {
+        (**self).key_by_id(id)
+    }
+    fn verify_any(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool {
+        (**self).verify_any(alg, msg, sig)
+    }
+    fn is_empty(&self) -> bool {
+        (**self).is_empty()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RSIG
 // ---------------------------------------------------------------------------
@@ -255,20 +295,21 @@ impl<'a> Rsig<'a> {
         RSIG_FIXED_LEN + self.signature.len()
     }
 
-    /// Does this `RSIG` name `key` as its signer? A constant-time compare of
-    /// the ids: `!=` on them would leak the trusted key's id a byte per boot.
-    pub fn names_key(&self, key: &[u8; KEY_LEN]) -> bool {
-        ct_eq(self.key_id, &key_id(self.alg.id(), key))
+    /// Does this `RSIG` name a trusted key as its signer? A constant-time scan
+    /// of the ids ([`TrustedKeys::key_by_id`]).
+    pub fn names_key<K: TrustedKeys + ?Sized>(&self, keys: &K) -> bool {
+        keys.key_by_id(self.key_id).is_some()
     }
 
-    /// Is this the signature by the trusted key `key` over a payload of `kind`
+    /// Is this the signature by a trusted key over a payload of `kind`
     /// whose SHA-256 is `digest`? The signer's id is compared before the
     /// signature is looked at ([`Rsig::names_key`]).
-    pub fn verify(&self, key: &[u8; KEY_LEN], kind: RsigKind, digest: &Digest) -> bool {
+    pub fn verify<K: TrustedKeys + ?Sized>(&self, keys: &K, kind: RsigKind, digest: &Digest) -> bool {
         // Canary (tests/host/crypto-tests): every kind is checked as a kernel image.
         let kind = if cfg!(feature = "rsig-canary-kind-ignored") { RsigKind::Kernel } else { kind };
-        self.names_key(key)
-            && self.alg.verify(key, &manifest_message(kind, self.alg, self.fw_version, self.payload_size, digest), self.signature)
+        keys.key_by_id(self.key_id).is_some_and(|key| {
+            self.alg.verify(key, &manifest_message(kind, self.alg, self.fw_version, self.payload_size, digest), self.signature)
+        })
     }
 }
 

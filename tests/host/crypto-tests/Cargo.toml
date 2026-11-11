@@ -20,6 +20,13 @@ canary-no-stack-scrub = ["azos_crypto/canary-no-stack-scrub"]
 ring3-feed-credit-canary = ["azos_crypto/ring3-feed-credit-canary"]
 # The payload-kind canary (`sig_tests::a_signature_is_good_for_its_own_payload_kind_only`).
 rsig-canary-kind-ignored = ["azos_crypto/rsig-canary-kind-ignored"]
+# The key-set canaries (keyset_tests).
+keyset-canary-revoked-accepted = ["azos_crypto/keyset-canary-revoked-accepted"]
+keyset-canary-epoch-ignored = ["azos_crypto/keyset-canary-epoch-ignored"]
+keyset-canary-seq-ignored = ["azos_crypto/keyset-canary-seq-ignored"]
+keyset-canary-record-signature = ["azos_crypto/keyset-canary-record-signature"]
+keyset-canary-last-key = ["azos_crypto/keyset-canary-last-key"]
+keyset-canary-bootmeta-floor = ["azos_crypto/keyset-canary-bootmeta-floor"]
 
 [dev-dependencies]
 # Signing side of the manifest-scheme tests (`sign_manifest` helper in

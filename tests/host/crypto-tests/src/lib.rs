@@ -19,6 +19,9 @@ mod entropy_tests;
 mod sig_tests;
 
 #[cfg(test)]
+mod keyset_tests;
+
+#[cfg(test)]
 mod keystore_tests;
 #[cfg(test)]
 mod hkdf_kat;

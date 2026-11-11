@@ -32,6 +32,20 @@ ring3-feed-credit-canary = []
 # Canary of tests/host/crypto-tests' signature-kind test: `Rsig::verify` checks
 # every payload kind as a kernel image. No kernel or ring-3 build enables it.
 rsig-canary-kind-ignored = []
+# Canaries of tests/host/crypto-tests/keyset_tests, each skipping one rule of
+# `keyset::KeySet`; no kernel or ring-3 build enables one.
+# a revoked key still verifies
+keyset-canary-revoked-accepted = []
+# the floor is not asked: a key below it still verifies
+keyset-canary-epoch-ignored = []
+# a record of any sequence number is applied (replay, gap)
+keyset-canary-seq-ignored = []
+# a record's signature is not checked (its signer only has to be named)
+keyset-canary-record-signature = []
+# a record may leave the set with no verifying key
+keyset-canary-last-key = []
+# the volume's min_key_epoch does not lift the floor of a cut chain
+keyset-canary-bootmeta-floor = []
 
 [dependencies]
 azos_common = { path = "../common" }
