@@ -39,6 +39,17 @@ default = []
 effect-leases = []
 # Gate canary only (host suite `topology-tests`): coast is admitted on a gravity axis.
 lease-coast-gravity-canary = []
+# Kconfig EFFECT_FRESHNESS (kernel `effect-freshness`): the device row keys
+# `max_age_us` and `cite` are read. Without it they are an unknown field: a bound
+# the build's effect gate does not hold is refused, not carried.
+effect-freshness = []
+# Gate canaries (host suite `topology-tests`, feature of the same name): the row
+# keys are read in a build without the feature; a zero `max_age_us` is accepted;
+# `cite` is accepted without a bound; the emitter drops both keys.
+freshness-off-accepts-canary = []
+freshness-zero-canary = ["effect-freshness"]
+freshness-cite-unbound-canary = ["effect-freshness"]
+freshness-emit-canary = ["effect-freshness"]
 # The QEMU machines' hardware bus rows (`builder::BUILTIN_DEVICE_ROWS`): the
 # virtio-mmio and virtio-pci devices, the NVMe controller and the xHCI host
 # controller the QEMU kernel's drivers bind. A board image lists its own hardware. The kernel's `qemu`

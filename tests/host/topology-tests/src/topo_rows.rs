@@ -155,6 +155,102 @@ fn a_device_failure_contract_round_trips() {
     assert_eq!(first_difference(&t, &other), Some("device failure contract"));
 }
 
+// ── device: max_age_us, cite (Kconfig EFFECT_FRESHNESS) ────────────────────
+
+#[cfg(feature = "effect-freshness")]
+const FRESH: &str = "[device.motor]\nmatch = \"dt:azos,motor\"\nmax_age_us = 50000\ncite = \"required\"\n";
+
+/// **Canary.** `freshness-off-accepts-canary`: a build without the feature reads
+/// the keys.
+#[cfg(not(feature = "effect-freshness"))]
+#[test]
+fn a_freshness_bound_is_refused_in_a_build_without_the_feature() {
+    for line in ["max_age_us = 50000", "cite = \"required\""] {
+        assert_eq!(
+            refused(&format!("[device.m]\nmatch = \"virtio:2\"\n{line}\n")),
+            ParseError::UnknownField,
+            "{line}"
+        );
+    }
+}
+
+/// **Canary.** Drop `max_age_us` or `cite` from `handle_device_kv`: red.
+#[cfg(feature = "effect-freshness")]
+#[test]
+fn a_device_row_declares_its_freshness_bound() {
+    let t = ok(FRESH);
+    let d = &t.devices()[0];
+    assert_eq!((d.max_age_us, d.cite_required), (50_000, true));
+    let t = ok("[device.m]\nmatch = \"virtio:2\"\nmax_age_us = 18446744073709551615\ncite = \"optional\"\n");
+    assert_eq!((t.devices()[0].max_age_us, t.devices()[0].cite_required), (u64::MAX, false));
+    // Nothing declared, nothing assumed.
+    let t = ok("[device.plain]\nmatch = \"virtio:2\"\n");
+    assert_eq!((t.devices()[0].max_age_us, t.devices()[0].cite_required), (0, false));
+}
+
+/// **Canary.** `freshness-zero-canary` (a zero bound is accepted),
+/// `freshness-cite-unbound-canary` (`cite` without a bound is accepted).
+#[cfg(feature = "effect-freshness")]
+#[test]
+fn a_malformed_freshness_bound_is_refused() {
+    let m = "[device.m]\nmatch = \"virtio:2\"\n";
+    for (line, want) in [
+        ("max_age_us = 0", ParseError::BadValue),
+        ("max_age_us = 18446744073709551616", ParseError::BadValue),
+        ("max_age_us = \"5\"", ParseError::BadValue),
+        ("max_age_us = -5", ParseError::BadValue),
+        ("max_age_us = 5 5", ParseError::BadValue),
+        ("cite = required", ParseError::BadValue),
+        ("cite = \"always\"", ParseError::UnknownEnumValue),
+        ("cite = \"\"", ParseError::UnknownEnumValue),
+    ] {
+        assert_eq!(refused(&format!("{m}{line}\n")), want, "{line}");
+    }
+}
+
+#[cfg(feature = "effect-freshness")]
+#[test]
+fn a_citation_requirement_needs_a_bound_and_a_device_that_is_bound() {
+    assert_eq!(
+        refused("[device.m]\nmatch = \"virtio:2\"\ncite = \"required\"\n"),
+        ParseError::Admission(AdmissionError::BadDevice),
+        "a citation against no bound"
+    );
+    for line in ["max_age_us = 5", "cite = \"required\"\nmax_age_us = 5"] {
+        assert_eq!(
+            refused(&format!("[device.m]\nmatch = \"virtio:2\"\nadmit = false\n{line}\n")),
+            ParseError::Admission(AdmissionError::BadDevice),
+            "a device the bus never binds is never commanded: {line}"
+        );
+    }
+    // `cite = "optional"` against a bound is the default spelled out.
+    assert!(!ok("[device.m]\nmatch = \"virtio:2\"\nmax_age_us = 5\ncite = \"optional\"\n").devices()[0].cite_required);
+}
+
+#[cfg(feature = "effect-freshness")]
+#[test]
+fn a_freshness_bound_is_refused_below_format_7() {
+    for line in ["max_age_us = 5", "cite = \"required\""] {
+        assert_eq!(
+            refused_in_6(&format!("[device.m]\nmatch = \"virtio:2\"\n{line}\n")),
+            ParseError::FieldNeedsFormat,
+            "{line}"
+        );
+    }
+}
+
+/// **Canary.** `freshness-emit-canary`: the emitter drops both keys.
+#[cfg(feature = "effect-freshness")]
+#[test]
+fn a_freshness_bound_round_trips() {
+    let t = ok(FRESH);
+    assert_eq!(round_trip(&t), None);
+    let other = ok(&FRESH.replace("50000", "50001"));
+    assert_eq!(first_difference(&t, &other), Some("device failure contract"));
+    let other = ok(&FRESH.replace("required", "optional"));
+    assert_eq!(first_difference(&t, &other), Some("device failure contract"));
+}
+
 // ── class: envelope, principal ─────────────────────────────────────────────
 
 fn sched_class(extra: &str) -> String {

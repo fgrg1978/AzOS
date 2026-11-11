@@ -92,6 +92,13 @@ sqpoll-bench = ["azos_topology/sqpoll-bench"]
 # GENERIC board and must hold no motor capability at all; the canary run
 # mirrors `qemu` and must hold the pair. See `crates/core/topology/Cargo.toml`.
 profile-actuation = ["azos_topology/profile-actuation"]
+# Kconfig EFFECT_FRESHNESS: the device row keys `max_age_us` and `cite`; the
+# canaries break one behaviour each (see crates/core/topology/Cargo.toml).
+effect-freshness = ["azos_topology/effect-freshness"]
+freshness-off-accepts-canary = ["azos_topology/freshness-off-accepts-canary"]
+freshness-zero-canary = ["effect-freshness", "azos_topology/freshness-zero-canary"]
+freshness-cite-unbound-canary = ["effect-freshness", "azos_topology/freshness-cite-unbound-canary"]
+freshness-emit-canary = ["effect-freshness", "azos_topology/freshness-emit-canary"]
 # Which rows the kernel starts at boot. Mirrors `qemu`; the plain run
 # is a board, where no row starts.
 ring3-driver-start = ["azos_topology/ring3-driver-start"]

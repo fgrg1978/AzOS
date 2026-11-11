@@ -246,6 +246,9 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if d.lease_period_us != 0 { writeln!(out, "lease_period_us = {}", d.lease_period_us)?; }
         if let Some(f) = d.lease_fallback { writeln!(out, "fallback = \"{}\"", f.as_str())?; }
         if let Some(a) = d.axis { writeln!(out, "axis = \"{}\"", a.as_str())?; }
+        #[cfg(not(feature = "freshness-emit-canary"))]
+        if d.max_age_us != 0 { writeln!(out, "max_age_us = {}", d.max_age_us)?; }
+        if d.cite_required { writeln!(out, "cite = \"required\"")?; }
     }
     for sg in topo.signers() {
         writeln!(out)?;
@@ -503,7 +506,8 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
             return Some("device row");
         }
         if x.safe_state != y.safe_state || x.commit_ns != y.commit_ns || x.compensate != y.compensate
-            || x.lease_period_us != y.lease_period_us || x.lease_fallback != y.lease_fallback || x.axis != y.axis {
+            || x.lease_period_us != y.lease_period_us || x.lease_fallback != y.lease_fallback || x.axis != y.axis
+            || x.max_age_us != y.max_age_us || x.cite_required != y.cite_required {
             return Some("device failure contract");
         }
     }

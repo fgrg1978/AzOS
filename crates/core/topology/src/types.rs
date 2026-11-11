@@ -1201,6 +1201,14 @@ pub struct DeviceSpec<'a> {
     pub lease_fallback: Option<LeaseFallback>,
     /// `axis = "linear" | "rotary" | "gravity"`. Present with the period.
     pub axis: Option<Axis>,
+    /// `max_age_us = N` (format 7, a build with Kconfig `EFFECT_FRESHNESS`
+    /// only): the oldest a sample an effect on this device cites may be, in
+    /// microseconds of the kernel's clock at its publication. `0`: none
+    /// declared, the effect is not checked for freshness.
+    pub max_age_us: u64,
+    /// `cite = "required"` (format 7, with `max_age_us`): an effect on this
+    /// device that is not a stop and cites no sample is refused.
+    pub cite_required: bool,
 }
 
 impl<'a> DeviceSpec<'a> {
@@ -1217,6 +1225,8 @@ impl<'a> DeviceSpec<'a> {
             lease_period_us: 0,
             lease_fallback: None,
             axis: None,
+            max_age_us: 0,
+            cite_required: false,
         }
     }
 }
@@ -3364,7 +3374,8 @@ impl<'a> Topology<'a> {
     /// name or a full table; `Err(BadDevice)` for a selector the hardware bus
     /// cannot read, a driver name that is empty-but-present or too long, an
     /// operation name (`safe_state`, `compensate`) outside the endpoint
-    /// alphabet, or a refused device that declares any of them or a commit time.
+    /// alphabet, or a refused device that declares any of them, a commit time or a
+    /// freshness bound, or `cite` without `max_age_us`.
     pub fn push_device(&mut self, spec: DeviceSpec<'a>) -> Result<(), AdmissionError> {
         let op_ok = |op: &MaybeStr<'_>| op.is_empty() || import_name_ok(op.as_bytes());
         if azos_hwbus::Pattern::parse(spec.select.as_str()).is_none()
@@ -3375,7 +3386,13 @@ impl<'a> Topology<'a> {
             // A refused device is never commanded: it has no safe state, no
             // commit time and nothing to compensate.
             || (!spec.admit
-                && (!spec.safe_state.is_empty() || spec.commit_ns != 0 || !spec.compensate.is_empty()))
+                && (!spec.safe_state.is_empty()
+                    || spec.commit_ns != 0
+                    || !spec.compensate.is_empty()
+                    || spec.max_age_us != 0
+                    || spec.cite_required))
+            // A citation is required against a bound, and there is none.
+            || (cfg!(not(feature = "freshness-cite-unbound-canary")) && spec.cite_required && spec.max_age_us == 0)
         {
             return Err(AdmissionError::BadDevice);
         }

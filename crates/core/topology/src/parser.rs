@@ -3464,6 +3464,31 @@ fn handle_device_kv<'a>(
             }
             Ok(())
         }
+        // Format 7, a build with Kconfig `EFFECT_FRESHNESS` only: without it
+        // the effect gate checks no citation, and a row that declares a bound
+        // would be one nothing holds, so the file is refused (`UnknownField`)
+        // as for any key this build does not have.
+        #[cfg(any(feature = "effect-freshness", feature = "freshness-off-accepts-canary"))]
+        b"max_age_us" | b"cite" => {
+            if format < 7 {
+                return Err(ParseError::FieldNeedsFormat);
+            }
+            if key == b"max_age_us" {
+                // A present bound is a bound: 0 would read as "none" and mean "always stale".
+                let us = uint_only(after, u64::MAX)?;
+                if us == 0 && cfg!(not(feature = "freshness-zero-canary")) {
+                    return Err(ParseError::BadValue);
+                }
+                spec.max_age_us = us;
+                return Ok(());
+            }
+            match quoted_only(after, 8)? {
+                b"required" => spec.cite_required = true,
+                b"optional" => spec.cite_required = false,
+                _ => return Err(ParseError::UnknownEnumValue),
+            }
+            Ok(())
+        }
         _ => Err(ParseError::UnknownField),
     }
 }
