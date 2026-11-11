@@ -35,7 +35,7 @@ Source: `crates/core/seclog/src/lib.rs`, `crates/core/seclog/src/chain.rs`,
   apply. The kernel does not replay it, so its own view is not affected, but
   the forensic reading of package history is as trustworthy as the volume.
 
-Source: `config/kernel/Kconfig.security`, `crates/core/decision/src/lib.rs`
+Source: `config/axes/Kconfig.security` (the presets), `config/kernel/Kconfig.trace` (`SEC_LOG`), `crates/core/decision/src/lib.rs`
 (`SECURITY_RULES`, `SAFETY_RULES`).
 
 ## Detailed design

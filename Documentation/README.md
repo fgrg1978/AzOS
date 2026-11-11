@@ -71,6 +71,7 @@ and its limits. Authors start from the two templates.
 | [design/TEMPLATE.md](design/TEMPLATE.md) | Template for a design note. |
 | [design/TEMPLATE-experiment.md](design/TEMPLATE-experiment.md) | Template for an experiment note. |
 | [design/capability-model.md](design/capability-model.md) | The capability model: tables, rights, derivation and revocation. |
+| [design/durable-record-integrity.md](design/durable-record-integrity.md) | Proposal: chaining the flight recorder's files and the journal under the seclog anchor. |
 | [design/user-shell.md](design/user-shell.md) | The ring-3 shell and how a command gets the authority of its topology row. |
 | [design/static-topology.md](design/static-topology.md) | The signed declarative topology: classes, task rows, budgets and grants. |
 | [design/supply-chain-tools.md](design/supply-chain-tools.md) | The local tools that answer what the build consumes and whether it repeats. |
