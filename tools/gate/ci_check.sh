@@ -14286,6 +14286,8 @@ host_job host_canary_row "ipc: deadline admission canary" syscall-tests ipc-admi
 # not ambiguous. The three-hop ktest is in the `ktest ipc canary` rows below.
 host_job host_canary_row "ipc: chain ceiling canary" syscall-tests ipc-chain-canary \
     a_nested_call_past_the_ceiling_is_refused
+host_job host_canary_row "ipc: hosted chain canary" syscall-tests ipc-hosted-chain-canary \
+    a_hosted_or_kernel_call_is_never_refused_by_the_chain
 host_job host_canary_row "ipc: chain inherit canary" syscall-tests ipc-chain-canary \
     a_nested_call_without_a_deadline_takes_the_ceiling
 host_job host_canary_row "ipc: ceiling stale canary" ipc-fast-tests ipc-ceiling-stale-canary \
