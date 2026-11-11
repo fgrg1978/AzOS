@@ -72,9 +72,9 @@ recorder's compact receipts carry the recorder's own timestamp. Each stored
 record is stamped with the kernel clock (`set_clock`; nanoseconds of monotonic
 time since boot until PTP or NTP has set an offset).
 
-**Provenance record.** `ProvenanceRecord` (104 bytes, little endian) is the
+**Provenance record.** `ProvenanceRecord` (112 bytes, little endian) is the
 record plus the fields that say who and what the decision was about. It exists
-in three forms: the full form for readers on the host, a 13-word form that the
+in three forms: the full form for readers on the host, a 14-word form that the
 journal stores and the `Decisions` interface carries, and a compact form for the
 durable receipt (20-byte flight-recorder payloads, four pushed together and a
 fifth with the image hash prefix: every number whole, the receipt id, the boot,
@@ -197,8 +197,8 @@ what `RuleInfo::fields` names.
 - `DECISD.ELF` serves the `Decisions` object (`userspace/lib/decisions`) over the
   `endpoint.decisions` endpoint to any row holding a call capability (`WRITE`) on
   it. `query` lists ids matching a `Filter` (rule, verdict, subject, an
-  exclusive `after` id) a page at a time; `get` returns one record in two parts
-  (a reply holds seven words and a record is thirteen), re-asked if the slot was
+  exclusive `after` id) a page at a time; `get` returns one record in three parts
+  (a reply holds seven words and a record is fourteen), re-asked if the slot was
   rewritten in between. On each request the server reads the records again;
   the kernel writes a record into the region before its caller goes on, so a
   request sees every decision made before it without waiting for a refresh.
@@ -650,7 +650,7 @@ perfetto_export.py --self-test
 | Input | Format |
 |-------|--------|
 | `--recorder` | A flight-recorder file; the timestamps are raw timebase ticks, so `--hz` places them. Safety records are named by violation code; durable decision receipts (codes `0x1B` head, `0x1C` parts, layout version 2) are decoded to rule, verdict, subject, numbers, receipt id, boot, clock and row. |
-| `--decisions` | `why list` saved as text, or the records raw (104-byte records back to back, as `decisions/records/<n>` of the admin region holds them; file name ends `.bin`); placed by the record's clock |
+| `--decisions` | `why list` saved as text, or the records raw (112-byte records back to back, as `decisions/records/<n>` of the admin region holds them; file name ends `.bin`); placed by the record's clock |
 | `--trace` | `tracectl stream` text output, placed by its own clock |
 
 Tracks: process 1 "kernel trace" (one thread per CPU), process 2 "decisions" (one

@@ -8,10 +8,9 @@
 //! Stored in the full form of the record ([`crate::ProvenanceRecord::slack`],
 //! with `slack_unit`) only with Kconfig `DECISION_SLACK` (cargo feature
 //! `decision-slack`); without it every [`Slack::of`] is [`Slack::NONE`]
-//! and the sites compile to the call they made before. The margin is
-//! saturated to 32 bits. A refusal's slack is never an input of the verdict:
-//! the replay tool recomputes it from the record's numbers and holds the
-//! stored one to it.
+//! and the sites compile to the call they made before. A refusal's slack is
+//! never an input of the verdict: the replay tool recomputes it from the
+//! record's numbers and holds the stored one to it.
 
 /// Built in (Kconfig `DECISION_SLACK`).
 pub const ON: bool = cfg!(feature = "decision-slack");
@@ -40,16 +39,16 @@ pub const fn unit_name(u: u8) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Slack {
     pub unit: u8,
-    pub margin: u32,
+    pub margin: u64,
 }
 
 impl Slack {
     pub const NONE: Slack = Slack { unit: unit::NONE, margin: 0 };
 
-    /// A slack of `margin` (saturated to 32 bits) in `unit`, whatever the
-    /// build: what the replay tool computes.
+    /// A slack of `margin` in `unit`, whatever the build: what the replay tool
+    /// computes.
     pub const fn new(unit: u8, margin: u64) -> Slack {
-        Slack { unit, margin: if margin > u32::MAX as u64 { u32::MAX } else { margin as u32 } }
+        Slack { unit, margin }
     }
 
     /// [`Slack::new`] where the build records slack, [`Slack::NONE`] where it

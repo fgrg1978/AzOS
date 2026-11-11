@@ -26,8 +26,8 @@
 //! 64 bits) with the boot (`session_id`, low 32 bits) and the topology row,
 //! part 3 the clock and the high half of `seq`, and part 4 the
 //! `image_hash_prefix`. NOT durable, because there is no room: `cap_slot` and
-//! `parent_cap` (128 bits each), the `slack` with its unit and the high half
-//! of `session_id`. The slack is derived from the numbers the receipt keeps
+//! `parent_cap` (128 bits each), `node_id`, the `slack` with its unit and the high
+//! half of `session_id`. The slack is derived from the numbers the receipt keeps
 //! whole, so a replay of a receipt recomputes it.
 //!
 //! **Versions.** Each byte form names its own layout: the full form in its byte
@@ -48,7 +48,7 @@
 use core::fmt;
 
 /// Size of the full form. Asserted.
-pub const SIZE: usize = 104;
+pub const SIZE: usize = 112;
 
 /// Flight-recorder payload code of the compact base (the receipt).
 pub const COMPACT_BASE_CODE: u8 = 0x1B;
@@ -95,13 +95,8 @@ pub struct ProvenanceRecord {
     pub parent_cap: [u64; 2],
     /// The topology row. 0 = none known (row ids are 1-based on the wire).
     pub topology_row_id: u32,
-    /// The margin of the decision, in [`Self::slack_unit`] (saturated): for a
-    /// refusal how much more the inputs would have had to give for it to be an
-    /// admission, for an admission how much worse they could have been
-    /// (`crate::slack`). 0 with `slack_unit` 0: none. Written only with
-    /// Kconfig `DECISION_SLACK`, and only on the durable path (the journal and
-    /// the sink's full form; neither the ring nor the compact receipt has room).
-    pub slack: u32,
+    /// The node of a distributed system (`azos_rpc`'s journal sets it).
+    pub node_id: u32,
     /// The first 8 bytes of the subject's image SHA-256, big-endian as a
     /// number. 0 = unknown (the kernel keeps none per task today).
     pub image_hash_prefix: u64,
@@ -113,6 +108,13 @@ pub struct ProvenanceRecord {
     /// time since boot until PTP or NTP has set the offset); 0 = no clock
     /// installed.
     pub clock_ns: u64,
+    /// The margin of the decision, in [`Self::slack_unit`]: for a refusal how
+    /// much more the inputs would have had to give for it to be an admission,
+    /// for an admission how much worse they could have been (`crate::slack`).
+    /// 0 with `slack_unit` 0: none. Written only with Kconfig
+    /// `DECISION_SLACK`, and only on the durable path (the journal and the
+    /// sink's full form; neither the ring nor the compact receipt has room).
+    pub slack: u64,
 }
 const _: () = assert!(core::mem::size_of::<ProvenanceRecord>() == SIZE);
 const _: () = assert!(core::mem::align_of::<ProvenanceRecord>() == 8);
@@ -145,11 +147,12 @@ pub const OFF_SEQ: usize = 8;
 pub const OFF_CAP_SLOT: usize = 16;
 pub const OFF_PARENT_CAP: usize = 32;
 pub const OFF_TOPOLOGY_ROW: usize = 48;
-pub const OFF_SLACK: usize = 52;
+pub const OFF_NODE: usize = 52;
 pub const OFF_IMAGE: usize = 56;
 pub const OFF_SESSION: usize = 64;
 pub const OFF_N: usize = 72;
 pub const OFF_CLOCK: usize = 96;
+pub const OFF_SLACK: usize = 104;
 
 /// The full form's version, byte [`OFF_VERSION`]: the layout of the other
 /// bytes. `from_bytes` refuses another, so a log written under a layout this
@@ -157,7 +160,7 @@ pub const OFF_CLOCK: usize = 96;
 pub const FULL_VERSION: u8 = 1;
 
 /// Words of the word form.
-pub const WORDS: usize = 13;
+pub const WORDS: usize = 14;
 
 fn put32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -186,11 +189,12 @@ impl ProvenanceRecord {
             cap_slot: [0; 2],
             parent_cap: [0; 2],
             topology_row_id: 0,
-            slack: 0,
+            node_id: 0,
             image_hash_prefix: 0,
             session_id: 0,
             n,
             clock_ns: 0,
+            slack: 0,
         }
     }
 
@@ -225,18 +229,19 @@ impl ProvenanceRecord {
             put64(&mut b, OFF_PARENT_CAP + 8 * i, self.parent_cap[i]);
         }
         put32(&mut b, OFF_TOPOLOGY_ROW, self.topology_row_id);
-        put32(&mut b, OFF_SLACK, self.slack);
+        put32(&mut b, OFF_NODE, self.node_id);
         put64(&mut b, OFF_IMAGE, self.image_hash_prefix);
         put64(&mut b, OFF_SESSION, self.session_id);
         for i in 0..3 {
             put64(&mut b, OFF_N + 8 * i, self.n[i]);
         }
         put64(&mut b, OFF_CLOCK, self.clock_ns);
+        put64(&mut b, OFF_SLACK, self.slack);
         b
     }
 
     /// The word form: `[rule | verdict << 8 | slack_unit << 16 | subject << 32,
-    /// seq, clock_ns, n0, n1, n2, image_hash_prefix, topology_row_id | slack << 32,
+    /// seq, clock_ns, n0, n1, n2, image_hash_prefix, topology_row_id | node_id << 32,
     /// session_id, cap_slot lo, hi, parent_cap lo, hi]`.
     pub const fn to_words(&self) -> [u64; WORDS] {
         [
@@ -247,12 +252,13 @@ impl ProvenanceRecord {
             self.n[1],
             self.n[2],
             self.image_hash_prefix,
-            self.topology_row_id as u64 | (self.slack as u64) << 32,
+            self.topology_row_id as u64 | (self.node_id as u64) << 32,
             self.session_id,
             self.cap_slot[0],
             self.cap_slot[1],
             self.parent_cap[0],
             self.parent_cap[1],
+            self.slack,
         ]
     }
 
@@ -266,8 +272,9 @@ impl ProvenanceRecord {
             seq: w[1],
             cap_slot: [w[9], w[10]],
             parent_cap: [w[11], w[12]],
+            slack: w[13],
             topology_row_id: w[7] as u32,
-            slack: (w[7] >> 32) as u32,
+            node_id: (w[7] >> 32) as u32,
             image_hash_prefix: w[6],
             session_id: w[8],
             n: [w[3], w[4], w[5]],
@@ -292,11 +299,12 @@ impl ProvenanceRecord {
             cap_slot: [get64(b, OFF_CAP_SLOT), get64(b, OFF_CAP_SLOT + 8)],
             parent_cap: [get64(b, OFF_PARENT_CAP), get64(b, OFF_PARENT_CAP + 8)],
             topology_row_id: get32(b, OFF_TOPOLOGY_ROW),
-            slack: get32(b, OFF_SLACK),
+            node_id: get32(b, OFF_NODE),
             image_hash_prefix: get64(b, OFF_IMAGE),
             session_id: get64(b, OFF_SESSION),
             n: [get64(b, OFF_N), get64(b, OFF_N + 8), get64(b, OFF_N + 16)],
             clock_ns: get64(b, OFF_CLOCK),
+            slack: get64(b, OFF_SLACK),
         })
     }
 
@@ -494,6 +502,9 @@ impl ProvenanceRecord {
         if self.image_hash_prefix != 0 {
             write!(w, " image={:016x}", self.image_hash_prefix)?;
         }
+        if self.node_id != 0 {
+            write!(w, " node={}", self.node_id)?;
+        }
         if self.slack_unit != 0 {
             write!(w, " slack={}{}", self.slack, crate::slack::unit_name(self.slack_unit))?;
         }
@@ -643,7 +654,8 @@ mod tests {
             cap_slot: [0x01, 0x02],
             parent_cap: [0x03, 0x04],
             topology_row_id: 0x55,
-            slack: 0x66,
+            node_id: 0x66,
+            slack: 0x1234_5678_9ABC,
             image_hash_prefix: 0x7777_8888_9999_AAAA,
             session_id: 0xBBBB,
             n: [0xC1, 0xC2, 0xC3],
@@ -670,7 +682,10 @@ mod tests {
         assert_eq!((get64(&b, OFF_CAP_SLOT), get64(&b, OFF_CAP_SLOT + 8)), (1, 2));
         assert_eq!((get64(&b, OFF_PARENT_CAP), get64(&b, OFF_PARENT_CAP + 8)), (3, 4));
         assert_eq!(get32(&b, OFF_TOPOLOGY_ROW), 0x55);
-        assert_eq!(get32(&b, OFF_SLACK), 0x66);
+        assert_eq!(get32(&b, OFF_NODE), 0x66);
+        assert_eq!(get64(&b, OFF_SLACK), 0x1234_5678_9ABC);
+        assert_eq!(b[OFF_VERSION], FORMAT_VERSION);
+        assert_eq!(b[OFF_SLACK_UNIT], 2);
         assert_eq!(get64(&b, OFF_IMAGE), 0x7777_8888_9999_AAAA);
         assert_eq!(get64(&b, OFF_SESSION), 0xBBBB);
         assert_eq!((get64(&b, OFF_N), get64(&b, OFF_N + 8), get64(&b, OFF_N + 16)), (0xC1, 0xC2, 0xC3));
@@ -683,6 +698,8 @@ mod tests {
         assert_eq!(core::mem::offset_of!(ProvenanceRecord, topology_row_id), OFF_TOPOLOGY_ROW);
         assert_eq!(core::mem::offset_of!(ProvenanceRecord, image_hash_prefix), OFF_IMAGE);
         assert_eq!(core::mem::offset_of!(ProvenanceRecord, n), OFF_N);
+        assert_eq!(core::mem::offset_of!(ProvenanceRecord, slack), OFF_SLACK);
+        assert_eq!(core::mem::offset_of!(ProvenanceRecord, node_id), OFF_NODE);
     }
 
     /// **Canary.** Drop the length test in `from_bytes`: the short inputs
@@ -715,7 +732,7 @@ mod tests {
         assert_eq!((q.rule, q.verdict, q.subject, q.seq, q.clock_ns, q.session_id), (4, 3, 0x0A0B_0C0D, p.seq, 0xDDDD_EEEE, 0xBBBB));
         assert_eq!((q.image_hash_prefix, q.topology_row_id, q.n), (p.image_hash_prefix, 0x55, p.n));
         // Dropped, by design (do not fit 20 bytes):
-        assert_eq!((q.cap_slot, q.parent_cap, q.slack, q.slack_unit), ([0; 2], [0; 2], 0, 0));
+        assert_eq!((q.cap_slot, q.parent_cap, q.node_id, q.slack, q.slack_unit), ([0; 2], [0; 2], 0, 0, 0));
     }
 
     /// No image part when there is no image; the order of the parts does not
@@ -781,7 +798,7 @@ mod tests {
         p.seq = 12;
         p.write_line(&mut s).unwrap();
         assert!(s.starts_with("12 cap-denial deny tid=9 kind=1 reason=2 rejected="), "{s}");
-        for k in [" cap=", " parent=", " row=", " image=", " slack=", " session="] {
+        for k in [" cap=", " parent=", " row=", " image=", " node=", " slack=", " session="] {
             assert!(!s.contains(k), "{k} printed for a record without it: {s}");
         }
         p.cap_slot = [0xAB, 0x1];

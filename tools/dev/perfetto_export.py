@@ -22,7 +22,7 @@ Inputs (any mix; every one optional, at least one needed):
                     rule, verdict, subject, numbers, receipt id, boot, clock,
                     row and image.
   --decisions FILE  the decisions the kernel holds, either `why list` saved as
-                    text or the records raw (104-byte `ProvenanceRecord`
+                    text or the records raw (112-byte `ProvenanceRecord`
                     records back to back: the ring or the journal of durable
                     decisions, as the admin introspection region's
                     `decisions/records/<n>` holds them and `inspect decisions`
@@ -111,10 +111,11 @@ EFFECT_CLASSES = {0: "safe", 1: "reversible", 2: "irreversible"}
 
 LOG_HEADER = 16
 LOG_RECORD = 32
-PROV_SIZE = 104
-# rule u8, verdict u8, pad, subject u32, seq u64, cap_slot 2xu64, parent_cap 2xu64,
-# topology_row u32, node u32, image_hash u64, session u64, n 3xu64, clock_ns u64.
-PROV = struct.Struct("<BBxxIQ2Q2QIIQQ3QQ")
+PROV_SIZE = 112
+PROV_VERSION = 1
+# rule u8, verdict u8, version u8, slack_unit u8, subject u32, seq u64, cap_slot 2xu64, parent_cap 2xu64,
+# topology_row u32, node u32, image_hash u64, session u64, n 3xu64, clock_ns u64, slack u64.
+PROV = struct.Struct("<BBBBIQ2Q2QIIQQ3QQQ")
 assert PROV.size == PROV_SIZE
 
 PID_TRACE, PID_DECISIONS, PID_RECORDER, PID_TELEMETRY = 1, 2, 3, 4
@@ -153,17 +154,20 @@ def numbers(rule, verdict, n):
 
 
 def decode_provenance(buf):
-    """The `ProvenanceRecord`s of a raw dump (104-byte records back to back)."""
+    """The `ProvenanceRecord`s of a raw dump (112-byte records back to back)."""
     out = []
     for off in range(0, len(buf) - PROV_SIZE + 1, PROV_SIZE):
-        (rule, verdict, subject, seq, c0, c1, p0, p1, row, node, image, session,
-         n0, n1, n2, clock) = PROV.unpack_from(buf, off)
+        (rule, verdict, version, slack_unit, subject, seq, c0, c1, p0, p1, row, node, image, session,
+         n0, n1, n2, clock, slack) = PROV.unpack_from(buf, off)
         if seq == 0:
             continue
+        if version != PROV_VERSION:
+            raise ExportError(f"record at {off}: format version {version}, this tool reads {PROV_VERSION}")
         out.append({"seq": seq, "rule": rule, "verdict": verdict, "subject": subject,
                     "n": (n0, n1, n2), "clock_ns": clock, "cap_slot": c1 << 64 | c0,
                     "parent_cap": p1 << 64 | p0, "topology_row": row, "node": node,
-                    "image_hash_prefix": image, "session": session})
+                    "image_hash_prefix": image, "session": session,
+                    "slack": slack, "slack_unit": slack_unit})
     return out
 
 
@@ -425,13 +429,15 @@ def check_tables(root):
         assert kinds.get(k) == n, f"event {k}: tool {n!r}, logger.rs {kinds.get(k)!r}"
     flag = re.search(r'pub const LOG_FLAG_EFFECT: u8 = (0x[0-9A-Fa-f]+);', log).group(1)
     assert int(flag, 16) == FLAG_EFFECT, f"effect flag: tool {FLAG_EFFECT:#x}, logger.rs {flag}"
-    assert f"pub const SIZE: usize = {PROV_SIZE};" in open(
-        os.path.join(root, "crates/core/decision/src/prov.rs")).read(), "ProvenanceRecord size differs"
+    prov = open(os.path.join(root, "crates/core/decision/src/prov.rs")).read()
+    assert f"pub const SIZE: usize = {PROV_SIZE};" in prov, "ProvenanceRecord size differs"
+    assert f"pub const FULL_VERSION: u8 = {PROV_VERSION};" in prov, "full-form version differs"
+    assert f"pub const COMPACT_VERSION: u8 = {COMPACT_VERSION};" in prov, "compact version differs"
 
 
 def prov_bytes(rule, verdict, subject, seq, n, clock, **kw):
-    return PROV.pack(rule, verdict, subject, seq, kw.get("cap", 0), 0, kw.get("parent", 0), 0,
-                     kw.get("row", 0), 0, kw.get("image", 0), 0, *n, clock)
+    return PROV.pack(rule, verdict, PROV_VERSION, 0, subject, seq, kw.get("cap", 0), 0, kw.get("parent", 0), 0,
+                     kw.get("row", 0), 0, kw.get("image", 0), 0, *n, clock, 0)
 
 
 def receipt(rule, verdict, subject, n, seq=1, boot=0, clock=0, row=0, image=0):

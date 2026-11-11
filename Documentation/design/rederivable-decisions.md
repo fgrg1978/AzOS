@@ -117,24 +117,24 @@ Source: `crates/core/decision/src/rederive.rs`.
 ### Log format
 
 The replay reads the full form of the record, `ProvenanceRecord::to_bytes`:
-`PROVENANCE_SIZE` (104) bytes, little-endian, records back to back. It is what
+`PROVENANCE_SIZE` (112) bytes, little-endian, records back to back. It is what
 the decision journal and the package installer's journal hold. Phase 1 changes
-the layout without changing its size or its word form:
+the layout:
 
 | Offset | Before | Now |
 |---|---|---|
 | 2 | padding | format version, `PROVENANCE_VERSION` (1); `from_bytes` refuses any other (`ProvError::Version`) |
 | 3 | padding | `slack_unit` |
-| 52 | `node_id` (reserved, always 0) | `slack` (u32, saturated) |
+| 104 | end of the record (104 bytes) | `slack`, a u64 |
 
-The word form (13 words, `to_words`) carries the unit in bits 16..24 of word 0
-and the slack in the high half of word 7. The `Decisions` interface sends a
-record as two replies of seven words; a fourteenth word would need a third part,
-so the slack takes `node_id`'s place. The node id returns when the distributed
-phase needs it, with a third part.
+The word form (`to_words`) goes from 13 to 14 words: the unit sits in bits
+16..24 of word 0 and the slack is word 13. The `Decisions` interface sends a
+record in replies of seven words (the first part seven words of the record, each
+later part the id and six more), so `PARTS` goes from 2 to 3: part 2 is the id
+and the last word. `fetch` asks for all three and joins them only when the ids
+agree.
 
 Units (`azos_decision::slack::unit`): pages, bytes, microseconds, nanoseconds.
-The margin is saturated to 32 bits (4 GiB, about 4.29 s in nanoseconds).
 
 The slack is on the durable path only: the full form in the journal, and what
 the durable sink is handed. The ring's 32-byte payload and the flight
@@ -147,7 +147,8 @@ A log produced by an older layout is refused by the version check, not read as
 the current one. A later change of layout bumps `PROVENANCE_VERSION`.
 
 Source: `crates/core/decision/src/prov.rs` (`FORMAT_VERSION`, `OFF_VERSION`,
-`OFF_SLACK_UNIT`, `OFF_SLACK`), `userspace/lib/decisions/src/lib.rs` (`PARTS`).
+`OFF_SLACK_UNIT`, `OFF_SLACK`), `userspace/lib/decisions/src/lib.rs` (`PARTS`,
+`pack_part`, `join_parts`).
 
 ### Slack
 
@@ -270,9 +271,11 @@ Source: `tools/forensic/decision_replay/src/main.rs`.
 
 ## Drawbacks
 
-The slack takes the node id's place in the full form, and the slack is not on
-the ring or the flight recorder, so the receipts an auditor most often holds
-after a reset do not carry it; the tool recomputes it where the numbers allow.
+Every record grows by eight bytes in the journal, in the admin region's rows
+and in the `get` exchange (a third call), whether or not `DECISION_SLACK` is on.
+The slack is not on the ring or the flight recorder, so the receipts an auditor
+most often holds after a reset do not carry it; the tool recomputes it where the
+numbers allow.
 A rule that is only `consistent` gives the auditor an invariant, not a proof:
 the replay cannot catch a refusal the numbers do not contradict.
 
@@ -287,10 +290,10 @@ Source: `crates/core/decision/src/prov.rs`, `crates/core/decision/src/rederive.r
 *A copy of each rule in the tool.* Rejected: a bug common to the site and its
 copy passes. Calling the functions the sites call is the check.
 
-*A fourteenth word for the slack.* Rejected for phase 1: the `Decisions`
-interface sends a record as two replies and asserts the word count, and the
-ring and the compact receipt cannot carry it either. The cost is `node_id`'s
-place.
+*Putting the slack in a field already in the record.* `node_id` and
+`session_id` are written by `azos_rpc`'s journal, and the 128-bit capability
+words are reserved for a raw slot, so none is free; a field of its own costs the
+eight bytes and the third part.
 
 *Slack computed by the tool only.* Possible, and phase 1 does it too. The
 stored slack is what a device states about its own refusal, and the check that
@@ -307,8 +310,11 @@ Source: `userspace/lib/decisions/src/lib.rs`.
 ## Interaction with other subsystems
 
 The record substrate (`azos_records`) and the decision ring are unchanged. The
-`Decisions` interface carries the same thirteen words. The package installer's
-journal files, which hold the full form, are written under the new version byte.
+`Decisions` interface carries the fourteen words in three parts, and the admin
+region's rows are `PROVENANCE_SIZE` bytes (`kernel/src/boot/inspect_views.rs`,
+`decisd`). The package installer's journal files, which hold the full form, are
+written under the new version byte, and `tools/dev/perfetto_export.py` reads the
+new layout.
 The records front's changes to the record format, when they land, rebase over
 the three bytes named in the table above.
 

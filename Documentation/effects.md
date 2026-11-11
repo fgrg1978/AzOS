@@ -930,7 +930,7 @@ The rules this document touches:
 and what it was about: the capability slot and its parent (128 bits each), the
 topology row, the node, the image hash prefix, the session, and the kernel clock
 in TAI-based nanoseconds (time since boot until the offset is set). It has a
-104-byte little-endian wire form (`to_bytes`), a 13-word form the journal stores
+112-byte little-endian wire form (`to_bytes`), a 14-word form the journal stores
 and the `Decisions` interface carries (`to_words`), and a compact form that fits
 the flight recorder's 20-byte payload as four records pushed together (five with
 an image hash), layout version 2: every payload carries the rule, the verdict

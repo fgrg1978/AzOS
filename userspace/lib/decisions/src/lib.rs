@@ -17,8 +17,8 @@
 //!   and subject, paged by the last id seen. Ids are the kernel's sequence
 //!   numbers: unique since boot, they restart at a reset.
 //! * [`Decisions::get`] returns one decision. A reply holds seven words and a
-//!   [`ProvenanceRecord`] is thirteen, so it comes in [`PARTS`] parts (the
-//!   Terminal's `line_chunk` pattern); [`fetch`] asks for both and joins them.
+//!   [`ProvenanceRecord`] is fourteen, so it comes in [`PARTS`] parts (the
+//!   Terminal's `line_chunk` pattern); [`fetch`] asks for all and joins them.
 //!
 //! * [`Decisions::sealed`] says whether a decision is in the sealed security
 //!   log (Kconfig `SEC_LOG`) and which seal of the boot committed it
@@ -44,6 +44,9 @@
 //!
 //! `sealed` request: the id. The reply is a [`Mark`] ([`Mark::pack`]); all
 //! zero is [`Mark::Unavailable`], what a server without the log answers.
+//! Part 1 is the id, then the next six words; part 2 the id, then the last
+//! word. A client that reads a part and finds another id than part 0's had the
+//! slot rewritten in between and asks again ([`fetch`]).
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -58,13 +61,14 @@ pub const QUERY_IDS: usize = 6;
 /// Words in one reply: the status takes the eighth.
 pub const REPLY_WORDS: usize = 7;
 /// Parts of a `get`.
-pub const PARTS: u32 = 2;
+pub const PARTS: u32 = 3;
 /// The endpoint a topology row declares for this object.
 pub const ENDPOINT: &str = "endpoint.decisions";
 
 const _: () = assert!(REPLY_WORDS == 1 + QUERY_IDS);
-// Part 0 takes seven words of the record, part 1 the id and the other six.
-const _: () = assert!(PROVENANCE_WORDS == REPLY_WORDS + (REPLY_WORDS - 1));
+// Part 0 takes seven words of the record, part 1 the id and six more, part 2
+// the id and the last one.
+const _: () = assert!(PROVENANCE_WORDS == REPLY_WORDS + (REPLY_WORDS - 1) + 1);
 
 /// The Decisions interface. A server holds the records; every op reads.
 #[azos_interface(id = 0x4445_4349, level = 1, words = 8)]
@@ -203,26 +207,31 @@ pub fn pack_part(p: &ProvenanceRecord, part: u32) -> Option<[u64; REPLY_WORDS]> 
         0 => out.copy_from_slice(&w[..REPLY_WORDS]),
         1 => {
             out[0] = p.seq;
-            out[1..].copy_from_slice(&w[REPLY_WORDS..]);
+            out[1..].copy_from_slice(&w[REPLY_WORDS..2 * REPLY_WORDS - 1]);
+        }
+        2 => {
+            out[0] = p.seq;
+            out[1] = w[2 * REPLY_WORDS - 1];
         }
         _ => return None,
     }
     Some(out)
 }
 
-/// The record two parts make, `None` if they are not of one decision (the
-/// ids differ, or part 0 says the decision is not held).
-pub fn join_parts(a: &[u64; REPLY_WORDS], b: &[u64; REPLY_WORDS]) -> Option<ProvenanceRecord> {
-    if a[1] == 0 || a[1] != b[0] {
+/// The record the three parts make, `None` if they are not of one decision
+/// (the ids differ, or part 0 says the decision is not held).
+pub fn join_parts(a: &[u64; REPLY_WORDS], b: &[u64; REPLY_WORDS], c: &[u64; REPLY_WORDS]) -> Option<ProvenanceRecord> {
+    if a[1] == 0 || a[1] != b[0] || a[1] != c[0] {
         return None;
     }
     let mut w = [0u64; PROVENANCE_WORDS];
     w[..REPLY_WORDS].copy_from_slice(a);
-    w[REPLY_WORDS..].copy_from_slice(&b[1..]);
+    w[REPLY_WORDS..2 * REPLY_WORDS - 1].copy_from_slice(&b[1..]);
+    w[2 * REPLY_WORDS - 1] = c[1];
     Some(ProvenanceRecord::from_words(&w))
 }
 
-/// Decision `id` from a server: both parts, joined. `Ok(None)`: not held (or
+/// Decision `id` from a server: every part, joined. `Ok(None)`: not held (or
 /// rewritten twice while asking).
 pub fn fetch<C: DecisionsCall>(c: &C, id: u64) -> Result<Option<ProvenanceRecord>, IdlError> {
     // A part read twice that disagrees means the server's slot was rewritten
@@ -234,7 +243,8 @@ pub fn fetch<C: DecisionsCall>(c: &C, id: u64) -> Result<Option<ProvenanceRecord
             return Ok(None);
         }
         let b = c.get(id, 1)?;
-        if let Some(p) = join_parts(&a, &b) {
+        let d = c.get(id, 2)?;
+        if let Some(p) = join_parts(&a, &b, &d) {
             return Ok(Some(p));
         }
     }

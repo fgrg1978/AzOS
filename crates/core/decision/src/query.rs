@@ -263,11 +263,12 @@ mod tests {
             cap_slot: [1, 2],
             parent_cap: [3, 4],
             topology_row_id: 0x55,
-            slack: 0x66,
+            node_id: 0x66,
             image_hash_prefix: 0x7777_8888_9999_AAAA,
             session_id: 0xBBBB,
             n: [0xC1, 0xC2, 0xC3],
             clock_ns: 0xDDDD,
+            slack: 0x99,
         };
         assert_eq!(ProvenanceRecord::from_words(&p.to_words()), p);
     }

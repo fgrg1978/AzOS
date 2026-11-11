@@ -75,11 +75,12 @@ mod tests {
             cap_slot: [1, 2],
             parent_cap: [3, 4],
             topology_row_id: 0x55,
-            slack: 0x66,
+            node_id: 0x66,
             image_hash_prefix: 0x7777_8888_9999_AAAA,
             session_id: 0xBBBB,
             n: [0xC1, 0xC2, 0xC3],
             clock_ns: 0xDDDD_EEEE,
+            slack: 0x99,
         }
     }
 
@@ -106,16 +107,17 @@ mod tests {
 
     // ── the codec ───────────────────────────────────────────────────────
 
-    /// Two parts carry the whole record. **Canary.** Send word 12 of the
-    /// record in neither part (shrink `PARTS` worth of words): the record
-    /// that comes back differs in `parent_cap`.
+    /// The parts carry the whole record. **Canary.** Send the last word of
+    /// the record in no part (shrink `PARTS` worth of words): the record that
+    /// comes back differs in `slack`.
     #[test]
-    fn two_parts_carry_every_field() {
+    fn the_parts_carry_every_field() {
         let p = full();
         let a = pack_part(&p, 0).unwrap();
         let b = pack_part(&p, 1).unwrap();
-        assert_eq!(join_parts(&a, &b), Some(p));
-        assert_eq!(pack_part(&p, 2), None);
+        let c = pack_part(&p, 2).unwrap();
+        assert_eq!(join_parts(&a, &b, &c), Some(p));
+        assert_eq!(pack_part(&p, 3), None);
     }
 
     /// Parts of two decisions do not join, and a part 0 that says "not held"
@@ -127,9 +129,11 @@ mod tests {
         q.seq = p.seq + 1;
         let a = pack_part(&p, 0).unwrap();
         let b = pack_part(&q, 1).unwrap();
-        assert_eq!(join_parts(&a, &b), None);
+        let c = pack_part(&p, 2).unwrap();
+        assert_eq!(join_parts(&a, &b, &c), None);
+        assert_eq!(join_parts(&a, &pack_part(&p, 1).unwrap(), &pack_part(&q, 2).unwrap()), None);
         p.seq = 0;
-        assert_eq!(join_parts(&pack_part(&p, 0).unwrap(), &pack_part(&p, 1).unwrap()), None);
+        assert_eq!(join_parts(&pack_part(&p, 0).unwrap(), &pack_part(&p, 1).unwrap(), &pack_part(&p, 2).unwrap()), None);
     }
 
     #[test]
@@ -222,7 +226,7 @@ mod tests {
         assert_eq!(s.total(), 0);
     }
 
-    /// A slot rewritten between the two parts: the client sees ids that
+    /// A slot rewritten between the parts: the client sees ids that
     /// differ and says "not held" instead of joining halves of two decisions.
     /// **Canary.** Skip the retry's id check in `fetch`: the halves join.
     #[test]
@@ -245,7 +249,7 @@ mod tests {
         }
         let c = Flaky(vec![rec(5, Rule::CapDenial, Verdict::Deny, 1, [1, 1, 1]), rec(6, Rule::CapDenial, Verdict::Deny, 2, [2, 2, 2])], Default::default());
         assert_eq!(fetch(&c, 5).unwrap(), None);
-        assert_eq!(c.1.get(), 4, "two tries, two parts each, then give up");
+        assert_eq!(c.1.get(), 6, "two tries, three parts each, then give up");
     }
 
     // ── the why tool ────────────────────────────────────────────────────
