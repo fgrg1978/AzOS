@@ -108,39 +108,28 @@ fn a_latch_after_a_release_on_another_cpu_survives_the_restart() {
 /// rounds, as an ordinary one does, and the first latch is lost (red).
 #[test]
 fn a_busy_writer_handle_is_waited_for_not_called_full() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     let _g = begin(0x0D0E_0003);
     logger_init().expect("mount succeeds");
     let (_, lost0, _) = logger_latch_stats();
     let a0 = logger_analytics();
-    let held = Arc::new(AtomicBool::new(false));
-    let h2 = held.clone();
-    let holder = std::thread::spawn(move || {
-        let writers = hold_writers_for_test();
-        h2.store(true, Ordering::SeqCst);
-        let t = std::time::Instant::now();
-        while logger_analytics().busy_waits == a0.busy_waits && t.elapsed() < std::time::Duration::from_secs(2) {
-            core::hint::spin_loop();
-        }
-        drop(writers);
-    });
-    while !held.load(Ordering::SeqCst) {
-        std::thread::yield_now();
-    }
+    hold_until_waited_for_all();
     let kept = log_safety_violation_admitted(SAFETY_ESTOP, 2, 0xB5);
-    holder.join().unwrap();
+    freeze_busy_clock_for_test(false);
+    set_busy_hook_for_test(None);
+    assert!(freed_by_the_push(), "the push never reached the round that frees the handles");
     assert!(kept, "a latching e-stop was lost to a busy writer handle");
     assert_eq!(logger_latch_stats().1, lost0);
     assert!(logger_analytics().busy_waits > a0.busy_waits, "the push never found a handle taken");
 
     // Held past the wait: lost as busy, not full.
+    freeze_busy_clock_for_test(true);
     let writers = hold_writers_for_test();
     let a1 = logger_analytics();
     assert!(!log_safety_violation_admitted(SAFETY_ESTOP, 2, 0xB6));
     let stop = commit_effect_record([0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], false);
     let effect = commit_effect_record([0xFE, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], true);
     drop(writers);
+    freeze_busy_clock_for_test(false);
     let a2 = logger_analytics();
     assert_eq!((stop, effect), (EffectCommit::Busy, EffectCommit::Busy));
     assert_eq!(logger_latch_stats().1, lost0 + 1);
@@ -219,14 +208,15 @@ fn a_record_written_twice_after_a_failed_sync_is_replayed_once() {
 static GAP_FLUSHER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
 /// Between a push's number and its publish: a flusher pass on another
-/// thread, held here until it waits for that number (bounded).
+/// thread, held here until it waits for that number or ends without having
+/// waited (a pass that steps over the number); no time bound, so a loaded host
+/// cannot let the push publish first.
 fn flush_inside_the_gap() {
     let w0 = gap_waits_for_test();
     let h = std::thread::spawn(|| {
         logger_flusher_pass();
     });
-    let t = std::time::Instant::now();
-    while gap_waits_for_test() == w0 && t.elapsed() < std::time::Duration::from_millis(500) {
+    while gap_waits_for_test() == w0 && !h.is_finished() {
         std::thread::yield_now();
     }
     *GAP_FLUSHER.lock().unwrap() = Some(h);
@@ -436,32 +426,46 @@ fn fill_every_queue() {
 }
 
 static HELD_BY_HOOK: std::sync::Mutex<Option<HeldWriters>> = std::sync::Mutex::new(None);
+static HELD_FOR_WAIT: std::sync::Mutex<Option<HeldWriters>> = std::sync::Mutex::new(None);
 
 fn take_the_full_queue(q: usize) {
     *HELD_BY_HOOK.lock().unwrap() = Some(hold_writer_for_test(q));
 }
 
-/// Hold queue `q`'s writer handle on another thread until a push waits for
-/// one (or 2 s).
-fn hold_until_waited_for(q: usize) -> std::thread::JoinHandle<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    let w0 = logger_analytics().busy_waits;
-    let held = Arc::new(AtomicBool::new(false));
-    let h2 = held.clone();
-    let t = std::thread::spawn(move || {
-        let w = hold_writer_for_test(q);
-        h2.store(true, Ordering::SeqCst);
-        let start = std::time::Instant::now();
-        while logger_analytics().busy_waits == w0 && start.elapsed() < std::time::Duration::from_secs(2) {
-            core::hint::spin_loop();
-        }
-        drop(w);
-    });
-    while !held.load(Ordering::SeqCst) {
-        std::thread::yield_now();
+/// Rounds the push waits before the holder lets go: past the two an ordinary
+/// record waits, so a safety record that gave up after two is told apart.
+const RELEASE_AT_ROUND: usize = 3;
+
+/// Free what `HELD_FOR_WAIT` holds: another CPU's push finishing, once the push
+/// has waited `RELEASE_AT_ROUND` rounds.
+fn release_held(round: usize) {
+    if round == RELEASE_AT_ROUND {
+        drop(HELD_FOR_WAIT.lock().unwrap().take());
     }
-    t
+}
+
+/// Whether the push's wait freed the handles; whatever it did not free is
+/// freed here, so a push that gave up early fails its test instead of
+/// hanging the next one.
+fn freed_by_the_push() -> bool {
+    HELD_FOR_WAIT.lock().unwrap().take().is_none()
+}
+
+/// Hold queue `q`'s writer handle (this thread) until the next push has waited
+/// `RELEASE_AT_ROUND` rounds for it, then free it. The wait's clock is frozen,
+/// so only the round count, not how long this thread was descheduled, bounds
+/// the push.
+fn hold_until_waited_for(q: usize) {
+    freeze_busy_clock_for_test(true);
+    *HELD_FOR_WAIT.lock().unwrap() = Some(hold_writer_for_test(q));
+    set_busy_hook_for_test(Some(release_held));
+}
+
+/// The same for every queue's handle.
+fn hold_until_waited_for_all() {
+    freeze_busy_clock_for_test(true);
+    *HELD_FOR_WAIT.lock().unwrap() = Some(hold_writers_for_test());
+    set_busy_hook_for_test(Some(release_held));
 }
 
 /// **A queue seen full stays full for the push.** Every queue at capacity;
@@ -479,13 +483,15 @@ fn a_queue_seen_full_is_not_waited_for() {
     fill_every_queue();
     let a0 = logger_analytics();
     let lost0 = logger_latch_stats().1;
-    let holder = hold_until_waited_for(0);
+    hold_until_waited_for(0);
     set_full_hook_for_test(Some(take_the_full_queue));
     cpu_for_test(Some(1));
     let kept = log_safety_violation_admitted(SAFETY_ESTOP, 2, 0xD1E);
     cpu_for_test(None);
     set_full_hook_for_test(None);
-    holder.join().unwrap();
+    freeze_busy_clock_for_test(false);
+    set_busy_hook_for_test(None);
+    assert!(freed_by_the_push(), "the push never waited for the held handle");
     drop(HELD_BY_HOOK.lock().unwrap().take());
     assert!(!kept);
     assert_eq!(logger_latch_stats().1, lost0 + 1);
@@ -508,11 +514,13 @@ fn an_effect_whose_queue_has_room_waits_for_it() {
     for i in 0..ORDINARY_QUEUE_LIMIT {
         log_skill_start(i as u16);
     }
-    let holder = hold_until_waited_for(0);
+    hold_until_waited_for(0);
     cpu_for_test(Some(0));
     let r = commit_effect_record([0xFE, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], true);
     cpu_for_test(None);
-    holder.join().unwrap();
+    freeze_busy_clock_for_test(false);
+    set_busy_hook_for_test(None);
+    assert!(freed_by_the_push(), "the effect never waited for the held handle");
     assert!(matches!(r, EffectCommit::Committed(_)), "an effect was refused by a queue that is not its own: {r:?}");
     let _ = logger_flush();
     logger_shutdown();

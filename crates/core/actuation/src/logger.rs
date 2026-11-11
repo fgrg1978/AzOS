@@ -1098,8 +1098,9 @@ fn queue_push(rec: &LogRecord, admit: Admit) -> Result<Pushed, Refused> {
     let all = if LOG_QUEUES == 64 { u64::MAX } else { (1u64 << LOG_QUEUES) - 1 };
     let mut full = 0u64;
     let mut home_queued = 0;
-    let start = now_ticks();
-    for _ in 0..rounds {
+    let start = busy_clock();
+    for round in 0..rounds {
+        let _ = round;
         let mut busy = false;
         for i in 0..LOG_QUEUES {
             let at = (home + i) % LOG_QUEUES;
@@ -1131,7 +1132,11 @@ fn queue_push(rec: &LogRecord, admit: Admit) -> Result<Pushed, Refused> {
         if full == all || (cfg!(feature = "durable-full-mask-canary") && !busy) {
             return Err(Refused::Full { queue: home, queued: home_queued });
         }
-        if now_ticks().wrapping_sub(start) > BUSY_WAIT_TICKS {
+        #[cfg(test)]
+        if let Some(f) = BUSY_HOOK.get() {
+            f(round);
+        }
+        if busy_clock().wrapping_sub(start) > BUSY_WAIT_TICKS {
             break;
         }
         LOG_BUSY_WAITS.fetch_add(1, Ordering::Relaxed);
@@ -2770,6 +2775,17 @@ fn now_ticks() -> u64 {
     azos_drv_sys::timebase::now()
 }
 
+/// The clock the busy wait's time bound reads. A host test can freeze it, so
+/// that only the round count ends the wait and a descheduled test thread
+/// cannot.
+fn busy_clock() -> u64 {
+    #[cfg(test)]
+    if BUSY_CLOCK_FROZEN.with(|f| f.get()) {
+        return 0;
+    }
+    now_ticks()
+}
+
 /// Build a path `/LOG/LOGNNNNN.BIN` for the given serial.
 ///
 /// Public so a [`LogStorage`] implementation can derive the same path this
@@ -3350,6 +3366,7 @@ pub fn set_serial_for_test(n: u32) {
 #[cfg(test)]
 std::thread_local! {
     static CPU_FOR_TEST: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+    static BUSY_CLOCK_FROZEN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// Run once by the next push, between taking its number and publishing the
@@ -3361,6 +3378,23 @@ static PUSH_GAP_HOOK: AtomicFn<fn()> = AtomicFn::new();
 #[cfg(test)]
 pub fn set_push_gap_hook_for_test(f: Option<fn()>) {
     PUSH_GAP_HOOK.set(f);
+}
+
+/// Run by a push after each round that found a writer handle taken, with the
+/// round's number (from 0): a test frees the handles in a chosen round, as the
+/// other CPUs finishing their pushes.
+#[cfg(test)]
+static BUSY_HOOK: AtomicFn<fn(usize)> = AtomicFn::new();
+
+#[cfg(test)]
+pub fn set_busy_hook_for_test(f: Option<fn(usize)>) {
+    BUSY_HOOK.set(f);
+}
+
+/// Freeze (or thaw) this thread's busy-wait clock.
+#[cfg(test)]
+pub fn freeze_busy_clock_for_test(frozen: bool) {
+    BUSY_CLOCK_FROZEN.with(|f| f.set(frozen));
 }
 
 /// Run once by the next push that finds a queue full (and spills), with that
