@@ -28,15 +28,25 @@ set -uo pipefail
 # bash reads a script while it runs it: an edit to this file during a run (a
 # row fixed in the same worktree, a checkout) moves what its next read finds,
 # and the run dies on a "syntax error" at a line that is fine (two fronts'
-# rows runs, after the robust-list rows). So the gate runs from a
-# copy taken as it starts; CI_CHECK_DIR is the checkout's tools/.
+# rows runs, after the robust-list rows). So the gate runs from a copy of its
+# whole source directory (the script, and rows/ and canaries/ once they exist)
+# taken as it starts, CI_GATE_SRC; CI_CHECK_DIR is the checkout's tools/. The
+# copy is removed by the EXIT trap; the traps below must keep calling it.
 if [ "${CI_CHECK_SNAP:-}" != "$0" ]; then
     CI_CHECK_DIR="$(cd "$(dirname "$0")/.." && pwd)"; export CI_CHECK_DIR
-    ci_snap="$(mktemp "${TMPDIR:-/tmp}/ci_check.XXXXXX")" && cp "$0" "$ci_snap" \
-        || { echo "ci_check: cannot copy $0 to run from"; exit 2; }
-    CI_CHECK_SNAP="$ci_snap" exec bash "$ci_snap" "$@"
+    ci_src="$(cd "$(dirname "$0")" && pwd)"
+    ci_snap="$(mktemp -d "${TMPDIR:-/tmp}/ci_check.XXXXXX")" || { echo "ci_check: cannot make a directory to run from"; exit 2; }
+    cp "$0" "$ci_snap/ci_check.sh" || { rm -rf "$ci_snap"; echo "ci_check: cannot copy $0 to run from"; exit 2; }
+    for ci_sub in rows canaries; do
+        [ -d "$ci_src/$ci_sub" ] || continue
+        cp -R "$ci_src/$ci_sub" "$ci_snap/$ci_sub" || { rm -rf "$ci_snap"; echo "ci_check: cannot copy $ci_src/$ci_sub to run from"; exit 2; }
+    done
+    CI_GATE_SRC="$ci_snap" CI_CHECK_SNAP="$ci_snap/ci_check.sh" exec bash "$ci_snap/ci_check.sh" "$@"
 fi
-rm -f "$0"; unset CI_CHECK_SNAP   # the copy: bash holds it open
+unset CI_CHECK_SNAP
+export CI_GATE_SRC
+ci_snap_cleanup() { case "${CI_GATE_SRC:-}" in */ci_check.??????) rm -rf "$CI_GATE_SRC" ;; esac; }
+trap ci_snap_cleanup EXIT   # the copy: bash holds the script open, and the rows are read as they run
 
 # qgrep: `grep -q` at the end of a pipe, made safe under pipefail. grep -q
 # exits on its first match; if the writer still has bytes to send it takes
@@ -1983,7 +1993,7 @@ par_exit() {
     # otherwise sit in the log dir until the next run.
     if [ -z "$PAR_JOB" ] && [ -n "${CI_LOG_ABS:-}" ]; then rm -rf "$CI_LOG_ABS/kcache"; fi
 }
-trap 'par_exit' EXIT
+trap 'par_exit; ci_snap_cleanup' EXIT
 trap 'exit 130' INT TERM
 # Print, in order, every finished job at the head of the queue.
 par_reap() {
@@ -14532,6 +14542,14 @@ if ci_row_begin "rr tools tests"; then
 printf "  %-26s" "rr tools tests..."
 if rrt_out="$(python3 "${REPO_ROOT}/tools/dev/test_rr.py" 2>&1)"; then ok
 else bad; printf '%s\n' "$rrt_out" | grep -E "^(FAIL|ERROR)" | sed 's/^/      /'; fi
+fi; ci_row_end
+# The row-keyed merge drivers (tools/dev/merge_gate_rows.py) through real `git merge` runs in a
+# scratch repo, and the gate-source list (azos_tools.gate_sources). The first test is the canary:
+# the same merge without the driver conflicts. No QEMU.
+if ci_row_begin "merge tools tests"; then
+printf "  %-26s" "merge tools tests..."
+if mgt_out="$(python3 "${REPO_ROOT}/tools/dev/merge_gate_rows.py" --selftest 2>&1 && python3 "${REPO_ROOT}/tools/dev/test_merge_tools.py" 2>&1)"; then ok
+else bad; printf '%s\n' "$mgt_out" | grep -E "^(FAIL|ERROR)" | sed 's/^/      /'; fi
 fi; ci_row_end
 # The generated "Userspace programs" menu (config/Kconfig.userspace): the
 # board defaults are the topology's images, a program directory added or
