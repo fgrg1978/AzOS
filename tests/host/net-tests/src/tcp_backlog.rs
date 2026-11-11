@@ -36,9 +36,8 @@ fn a_listener_holds_its_backlog_and_no_more() {
     assert_eq!(count_in(tcp::TcpState::Established), backlog);
     assert!(!syn_answered(port, 41500, 0x2000_0000), "a SYN past the backlog drew a SYN-ACK");
     assert_eq!(count_in(tcp::TcpState::SynRcvd), 0, "and took a slot");
-    let h = tcp::TcpHandle::accept(port).expect("a queued connection");
+    assert!(tcp::TcpHandle::accept(port).is_some(), "a queued connection");
     assert!(syn_answered(port, 41501, 0x2000_1000), "an accept frees a place in the queue");
-    drop(h);
 }
 
 #[test]
