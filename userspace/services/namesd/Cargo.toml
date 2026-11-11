@@ -15,6 +15,10 @@ azos_names = { path = "../../lib/names" }
 azos_srv = { path = "../../lib/srv", features = ["libsys"] }
 azos_inspect_lib = { path = "../../lib/inspect" }
 
+[features]
+# Host-suite canary (tests/host/names-tests), never built into the image: `decide` lets a name with a `/` through.
+names-slash-canary = []
+
 [profile.release]
 opt-level = "s"
 lto = true

@@ -13196,6 +13196,10 @@ host_job host_canary_row "network: TFTP forged bundle canary" pkg-tests update-c
     tftp_source::a_forged_bundle_fetched_over_tftp_is_refused
 host_job host_canary_row "network: TFTP tampered bundle canary" pkg-tests update-canary-hash \
     tftp_source::a_bundle_with_a_tampered_part_fetched_over_tftp_is_refused
+# names-slash-canary: the name server decides a name holding a `/` like any other,
+# and the lookup is lent (the name is spliced into a path of the kernel's view).
+host_job host_canary_row "names: slash in a name canary" names-tests names-slash-canary \
+    a_name_with_a_slash_is_refused
 # FAT32 below the root (fs-tests `subdirs`, `power_cut::subdirs_cut`): the entry
 # cache that ignores the directory answers a file of the same name in another
 # one; a rename across directories as two plain writes can leave both names on

@@ -13,6 +13,10 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_names = { path = "../../../userspace/lib/names" }
 
+[features]
+# Named by the name server's decision (included with #[path]): a name with a `/` is let through.
+names-slash-canary = []
+
 [profile.release]
 overflow-checks = true
 

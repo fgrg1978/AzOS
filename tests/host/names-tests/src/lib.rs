@@ -202,6 +202,24 @@ mod namesd {
         assert_eq!(l.svc.borrow().refusals().next().unwrap().why, Why::Malformed);
     }
 
+    /// **A name holding a `/` is refused, even when the row imports it and the
+    /// server holds it:** the name is spliced into a path of the kernel's view,
+    /// where the slash would read another node.
+    ///
+    /// **Canary** (`names-slash-canary`): `decide` lets such a name through and
+    /// the lookup below is lent.
+    #[test]
+    fn a_name_with_a_slash_is_refused() {
+        let w = world();
+        w.0.borrow_mut().view = b"export a/b 5 -\nallow 7 a/b\n".to_vec();
+        w.0.borrow_mut().handles = vec![(5, 0x5555)];
+        let l = lp(7, &w);
+        assert_eq!(NamesClient::new(&l).lookup(name("a/b")).unwrap().get(), None);
+        assert_eq!(l.last.borrow().n_caps, 0);
+        assert_eq!(l.svc.borrow().refusals().next().unwrap().why, Why::Malformed);
+        assert_eq!(NamesClient::new(&l).who_serves(name("a/b")).unwrap(), [0; 3]);
+    }
+
     /// The ring keeps the newest [`REFUSALS_KEPT`] and the count keeps going.
     #[test]
     fn the_refusal_ring_keeps_the_newest_and_the_count_keeps_going() {

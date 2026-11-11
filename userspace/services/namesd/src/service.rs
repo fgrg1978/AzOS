@@ -53,7 +53,7 @@ pub enum Why {
     NotImported,
     /// The row imports it, but this task holds no capability for it.
     NotHeld,
-    /// The name is not a name (empty, or not terminated).
+    /// The name is not a name (empty, or holding a `/`).
     Malformed,
 }
 
@@ -160,6 +160,11 @@ impl<H: Host> Service<H> {
         let n = unpack_name(name, &mut nb);
         if n == 0 {
             self.refuse(op, &nb[..0], Why::Malformed);
+            return Err(());
+        }
+        // The name is spliced into a path of the kernel's view: a `/` would read another node.
+        if nb[..n].contains(&b'/') && !cfg!(feature = "names-slash-canary") {
+            self.refuse(op, &nb[..n], Why::Malformed);
             return Err(());
         }
         if self.caller == 0 {
