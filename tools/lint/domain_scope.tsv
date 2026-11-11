@@ -1,0 +1,27 @@
+# Domain-restricted option families, read by tools/lint/domain_scope_lint.py.
+# family<TAB>symbol glob<TAB>domains the family may exist in<TAB>why
+# A glob is matched against the whole symbol name (fnmatch). A family may list
+# a glob that matches nothing yet: the lint prints it as a note, not a failure.
+# Domains are the names of Documentation/domain-matrix.md.
+estop	ESTOP*	robot	the e-stop latch and its ingress belong to the robot domain
+estop	*_ESTOP	robot	the e-stop latch and its ingress belong to the robot domain
+estop	*_ESTOP_*	robot	the e-stop latch and its ingress belong to the robot domain
+estop	AZES*	robot	the AZES e-stop frames
+estop	*UART_BRIDGE*	robot	the UART bridge of the e-stop
+estop	*DEADMAN*	robot	the dead-man
+estop	*DEAD_MAN*	robot	the dead-man
+estop	KILL_SWITCH_*	robot	the physical kill switch latches the e-stop
+actuation	EXT_ROBOT	robot	the robot extension links the actuation and motor crates
+actuation	USE_ROBOT	robot	USE_ROBOT follows EXT_ROBOT
+actuation	ROBOT_*	robot	the robot type and its envelope
+actuation	SAFETY_*	robot	the robot safety-layer timers
+actuation	MOTOR_*	robot	the motor control loop
+actuation	EFFECT_*	robot	the write-ahead receipts for motor effects
+actuation	RC_*	robot	the RC receiver feeds the safety path
+actuation	GEOFENCE*	robot	the geofence stops the actuators
+actuation	TOPOLOGY_DRIVETRAIN	robot	the topology grants the drivetrain motors
+actuation	FLIGHT_TOOL_DRIVETRAIN	robot	the drivetrain moves to FLIGHT.ELF
+flight	USERSPACE_FLIGHT	robot	FLIGHT.ELF arms the motors; flight is the robot/drone path
+flight	FLIGHT_*	robot	flight is the robot/drone path
+flight	ROBOT_DRONE	robot	the drone robot type
+flight	SAFETY_DRONE_*	robot	the drone safety timers
