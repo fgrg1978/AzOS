@@ -33,6 +33,8 @@ board (`config/axes/Kconfig.build`):
 | `TOPOLOGY_NEVERALLOW`, `TOPOLOGY_BIND_DEVICE`, `TOPOLOGY_COUNTER_FLOOR` | `y` | The topology admission checks named below |
 | `KASLR` | `probe`; `require` on `SECURITY_HARDENED` and certifiable builds | Kernel image randomization |
 
+`BUILD_TYPE_CERTIFIABLE` is the build posture shaped for safety-certification evidence (no certificate is claimed).
+
 `THREAT_PHYSICAL_ACCESS` (the default threat model of the separation-static
 and confidential postures) implies the first three `y`. The gate's canary
 builds (cargo features named `*-canary`, and on a development build with
