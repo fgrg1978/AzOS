@@ -25,7 +25,7 @@
 //!                    signed install path, in place of the staged one
 //! ```
 
-use crate::{id_words, name_words, standing, step, step_name, step_of, words_id, write_version, words_name, IdlError, PackagesCall, PkgMem, Cap};
+use crate::{id_words, name_words, standing, step, step_of, StepName, words_id, write_version, words_name, IdlError, PackagesCall, PkgMem, Cap};
 use core::fmt::Write;
 
 /// Usage line.
@@ -187,7 +187,7 @@ fn text(b: &[u8]) -> &str {
 fn refresh<C: PackagesCall>(client: &mut C, out: &mut impl Write) -> Result<Option<i32>, Fail> {
     let r = client.refresh().map_err(Fail::Call)?;
     if r[0] != 0 {
-        writeln!(out, "refused: {} (status {:#x})", step_name(r[0]), r[0])?;
+        writeln!(out, "refused: {} (status {:#x})", StepName(r[0]), r[0])?;
         return Ok(Some(1));
     }
     Ok(None)
@@ -253,7 +253,7 @@ fn upgrade_one<C: PackagesCall>(client: &mut C, out: &mut impl Write, name: &[u8
     let Some(w) = name_words(name) else { return Ok(false) };
     let r = client.upgrade(w).map_err(Fail::Call)?;
     if r[0] != 0 {
-        writeln!(out, "refused {}: {} (status {:#x})", text(name), step_name(r[0]), r[0])?;
+        writeln!(out, "refused {}: {} (status {:#x})", text(name), StepName(r[0]), r[0])?;
         return Ok(false);
     }
     write!(out, "upgraded {}", text(name))?;
@@ -280,7 +280,7 @@ pub fn run<C: PackagesCall, O: Opener>(
             let (cap, len) = files.open(f).ok_or(Fail::Open)?;
             let r = if install { client.install(cap, len) } else { client.admit(cap, len) }.map_err(Fail::Call)?;
             if r[0] != 0 {
-                writeln!(out, "refused: {} (status {:#x}, package {:016x})", step_name(r[0]), r[0], r[1])?;
+                writeln!(out, "refused: {} (status {:#x}, package {:016x})", StepName(r[0]), r[0], r[1])?;
                 return Ok(1);
             }
             let verb = if install { "installed" } else { "would install" };
@@ -290,7 +290,7 @@ pub fn run<C: PackagesCall, O: Opener>(
         Cmd::Fetch => {
             let r = client.fetch().map_err(Fail::Call)?;
             if r[0] != 0 {
-                writeln!(out, "refused: {} (status {:#x}, package {:016x})", step_name(r[0]), r[0], r[1])?;
+                writeln!(out, "refused: {} (status {:#x}, package {:016x})", StepName(r[0]), r[0], r[1])?;
                 return Ok(1);
             }
             writeln!(out, "installed: package {:016x}, {} row(s) from row {}", r[1], r[2], r[3])?;
@@ -306,7 +306,7 @@ pub fn run<C: PackagesCall, O: Opener>(
             }
             .map_err(Fail::Call)?;
             if r[0] != 0 {
-                writeln!(out, "refused: {} (status {:#x}, update {:016x})", step_name(r[0]), r[0], r[1])?;
+                writeln!(out, "refused: {} (status {:#x}, update {:016x})", StepName(r[0]), r[0], r[1])?;
                 return Ok(1);
             }
             let slot = if r[3] == 0 { 'A' } else { 'B' };
@@ -385,7 +385,7 @@ pub fn run<C: PackagesCall, O: Opener>(
         Cmd::Remove(id) => {
             let r = client.remove(id_words(id)).map_err(Fail::Call)?;
             if r[0] != 0 {
-                writeln!(out, "refused: {} (status {:#x})", step_name(r[0]), r[0])?;
+                writeln!(out, "refused: {} (status {:#x})", StepName(r[0]), r[0])?;
                 return Ok(1);
             }
             writeln!(out, "removed: package {:016x}", r[1])?;

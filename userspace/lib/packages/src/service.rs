@@ -638,8 +638,8 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
             Err(FetchErr::TooLarge) => {
                 // A bundle that does not fit is a bundle shorter than it says.
                 let code = update::Refusal::Length.code();
-                let _ = vol.append(JOURNAL, &update_refused(0, code, now).to_bytes());
-                return [code, 0, 0, 0];
+                let failed = vol.append(JOURNAL, &update_refused(0, code, now).to_bytes()).is_err();
+                return [code | recorded(failed), 0, 0, 0];
             }
             Err(e) => return failed(e),
         };
@@ -746,18 +746,25 @@ fn staged_at<'h, V: Volume>(vol: &mut V, head: &'h mut [u8], i: &mut usize) -> O
     Some((path, pk))
 }
 
+/// The status flag of a journal append that failed.
+const fn recorded(failed: bool) -> u64 {
+    if failed && !cfg!(feature = "pkg-unrecorded-canary") { crate::UNRECORDED } else { 0 }
+}
+
 fn pkg_status(r: &Refusal) -> u64 {
     r.code()
 }
 
 /// The reply of a refused package, journalled when it was an install.
 fn refuse<V: Volume>(vol: &mut V, mode: Mode, id: &[u8; 32], signer: u64, r: Refusal, now: u64) -> [u64; 4] {
+    let mut word = pkg_status(&r);
     if mode == Mode::Install {
         let rec = receipt::refused(id, signer, &r, now);
-        // The refusal is the answer whether or not it could be written down.
-        let _ = vol.append(JOURNAL, &rec.to_bytes());
+        // The refusal is the answer whether or not it could be written down;
+        // the reply says when it was not.
+        word |= recorded(vol.append(JOURNAL, &rec.to_bytes()).is_err());
     }
-    [pkg_status(&r), receipt::id_prefix(id), 0, signer]
+    [word, receipt::id_prefix(id), 0, signer]
 }
 
 /// The reply of an index refused, journalled.
@@ -1254,9 +1261,10 @@ fn stage_update<V: Volume, S: Source>(
         }
         Err(r) => {
             let id = if r.manifest_seen { work.upd.last_id() } else { 0 };
-            // The refusal is the answer whether or not it could be written down.
-            let _ = vol.append(JOURNAL, &update_refused(id, r.code, now).to_bytes());
-            [r.code, id, 0, 0]
+            // The refusal is the answer whether or not it could be written down;
+            // the reply says when it was not.
+            let failed = vol.append(JOURNAL, &update_refused(id, r.code, now).to_bytes()).is_err();
+            [r.code | recorded(failed), id, 0, 0]
         }
     }
 }

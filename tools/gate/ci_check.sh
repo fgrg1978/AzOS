@@ -13208,6 +13208,10 @@ host_job host_canary_row "pkg: update stage envelope canary" pkg-tests pkg-stage
 # badge, so the installer cannot tell what the caller's `ota` ceiling is.
 host_job host_canary_row "pkg: call grant ota badge canary" topology-tests packages-call-unbadged-canary \
     the_packages_call_grant_carries_the_rows_ota_badge
+# pkg-unrecorded-canary: a refusal whose journal append failed is answered as a plain
+# refusal, so the caller cannot tell the decision was not written down.
+host_job host_canary_row "pkg: unrecorded refusal canary" pkg-tests pkg-unrecorded-canary \
+    a_refusal_the_journal_could_not_record_is_flagged_unrecorded
 # FAT32 below the root (fs-tests `subdirs`, `power_cut::subdirs_cut`): the entry
 # cache that ignores the directory answers a file of the same name in another
 # one; a rename across directories as two plain writes can leave both names on

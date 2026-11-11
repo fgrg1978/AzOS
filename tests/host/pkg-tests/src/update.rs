@@ -203,6 +203,36 @@ fn an_update_the_journal_cannot_record_is_withdrawn() {
     assert!(!has_marker(&r, 'B'), "an unrecorded stage is not a stage");
 }
 
+/// **A refusal whose journal record could not be written says so**: the reply
+/// carries the `UNRECORDED` flag beside the same step, for an install and for an
+/// update; with the journal working it does not.
+///
+/// **Canary** (`pkg-unrecorded-canary`): the reply is a plain refusal and the
+/// flag never shows.
+#[test]
+fn a_refusal_the_journal_could_not_record_is_flagged_unrecorded() {
+    use azos_packages::{step_of, unrecorded};
+    let mut tampered = good(5);
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xFF;
+    for fail in [false, true] {
+        let mut r = rig();
+        r.vol.borrow_mut().fail_append = fail;
+        let (cap, len) = r.put(1, &tampered);
+        let reply = r.service().update(cap, len);
+        assert_ne!(reply[0], 0, "the tampered update is refused");
+        assert_eq!(unrecorded(reply[0]), fail, "update, journal failing: {fail}");
+        assert!(step_of(reply[0]) >= azos_packages::UPDATE_STEP_FIRST, "the step survives the flag: {}", step_name(reply[0]));
+
+        let mut r = rig();
+        r.vol.borrow_mut().fail_append = fail;
+        let (cap, len) = r.put(2, &build(&Spec::acme(), &stranger()));
+        let reply = r.service().install(cap, len);
+        assert_eq!(step_of(reply[0]), 3, "a signer the topology does not list");
+        assert_eq!(unrecorded(reply[0]), fail, "install, journal failing: {fail}");
+    }
+}
+
 #[test]
 fn a_volume_that_refuses_the_writes_refuses_the_update() {
     let mut r = rig();

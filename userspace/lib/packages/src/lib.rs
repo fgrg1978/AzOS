@@ -304,9 +304,31 @@ pub const fn status(step: u64, detail: u64) -> u64 {
     step << 24 | detail & 0xFF_FFFF
 }
 
+/// Set in the status of a refusal whose journal record could not be written:
+/// the refusal stands, but nothing durable says it happened.
+pub const UNRECORDED: u64 = 1 << 62;
+
+/// Was the decision this status answers left out of the journal?
+pub const fn unrecorded(status: u64) -> bool {
+    status & UNRECORDED != 0
+}
+
 /// The step of a status word.
 pub const fn step_of(status: u64) -> usize {
-    (status >> 24) as usize
+    ((status & !UNRECORDED) >> 24) as usize
+}
+
+/// A status word's step name, with a note when its decision was not recorded.
+pub struct StepName(pub u64);
+
+impl core::fmt::Display for StepName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(step_name(self.0))?;
+        if unrecorded(self.0) {
+            f.write_str(" (decision not recorded)")?;
+        }
+        Ok(())
+    }
 }
 
 /// The step number of the first refusal of an update (`update::STEP_FIRST`;

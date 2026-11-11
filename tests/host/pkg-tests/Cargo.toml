@@ -65,6 +65,8 @@ pkg-supersede-canary = ["azos_packages/pkg-supersede-canary"]
 pkg-park-canary = []
 # The installer's store (`pkgd/src/stage.rs`, included) asks no envelope: any caller stages.
 pkg-stage-gate-canary = []
+# A refusal whose journal record failed is answered as a plain refusal.
+pkg-unrecorded-canary = ["azos_packages/pkg-unrecorded-canary"]
 # The drivetrain exists: a motor grant parses and the rules refuse it.
 profile-actuation = ["azos_topology/profile-actuation"]
 
