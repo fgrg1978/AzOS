@@ -123,14 +123,14 @@ pub mod update;
 pub use pure::{
     BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, OtaHeader,
     StagedSet, SwitchRefusal, ota_install_refused_pure, ota_kernel_install_pure, ota_switch_pure, ota_update_allowed_pure,
-    OTA_FLAG_COMPRESSED, OTA_HEADER_SIZE, OTA_HEADER_VERSION, OTA_MAGIC,
+    OTA_FLAG_COMPRESSED, OTA_FLAG_SIGNED, OTA_HEADER_SIZE, OTA_HEADER_VERSION, OTA_MAGIC,
     OTA_PLATFORM_K1, OTA_PLATFORM_QEMU, OTA_PLATFORM_VF2,
     SLOT_A, SLOT_B, SLOT_R,
     OTA_DEFAULT_MAX_BOOT_ATTEMPTS,
     crc32, ota_boot_exhausted, ota_boot_validate_pure, ota_check_rollback_pure,
     ota_void_boot_pure, ota_confirm_boot_pure, ota_recv_allowed_pure, ota_running_slot_pure,
     ota_loader_slot_pure, ota_boot_floor_pure, ConfirmRefusal, RecvRefusal, RunningSlot, BootFloorRefusal,
-    ota_encode_header, ota_inactive_slot_pure,
+    ota_encode_header, ota_inactive_slot_pure, ota_sidecar_verdict, ota_split_stream, ota_stream_len, ota_stream_refused_pure, SidecarVerdict,
     ota_mark_boot_good_pure, ota_next_seq, ota_parse_header, ota_slot_char,
     ota_pick_boot_meta_record, ota_pick_meta_write_slot, ota_validate_header,
     parse_boot_meta, parse_boot_meta_record, serialize_boot_meta,
@@ -157,12 +157,16 @@ pub use pure::{
 pub const OTA_MAX_IMAGE_SIZE: usize = azos_limits::OTA_MAX_IMAGE_SIZE_BYTES;
 
 #[cfg(feature = "boot-slots")]
+/// Bytes of the signature file that follows an image on the wire (header flag
+/// [`OTA_FLAG_SIGNED`]).
+pub const OTA_SIDECAR_LEN: usize = azos_crypto::sig::RSIG_FILE_MAX;
+
 pub use secure_boot::{secure_boot_steer_to_recovery, RecoverySteer};
 
 pub use secure_boot::{
     BootTrust, BootTrustReason, SecureBootInfo,
     secure_boot_verify_slot, secure_boot_verify_slot_detailed, secure_boot_verify_slot_floored,
-    secure_boot_verify_staged_detailed, secure_boot_verify_image_detailed,
+    secure_boot_verify_staged_detailed, secure_boot_verify_staged_with_sidecar, secure_boot_verify_image_detailed,
     secure_boot_require_signature, secure_boot_enforced_at_compile_time,
     secure_boot_set_require_signature, secure_boot_info,
     secure_boot_sig_path, secure_boot_tmp_path,

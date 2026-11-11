@@ -31,6 +31,15 @@ update-canary-root-files = []
 # Skips the check of `KERN.SIG`'s signature when a set is verified (the staged
 # sidecar is only matched to the manifest by version and size).
 update-canary-kernel-sig = []
+# Takes a kernel-only stream that does not carry its signature where a signature
+# is required (`pure::ota_stream_refused_pure`).
+update-canary-recv-sidecar = []
+# Takes every byte of the stream for the image (the trailing signature file is
+# written and checksummed with it).
+update-canary-split-stream = []
+# Accepts a signature file that names the trusted key without checking its
+# signature over the image.
+update-canary-sidecar-verify = []
 # Skips the question the stager and the switch ask the store before they write
 # (`Store::may_apply`, the Domain's `ota` envelope row).
 update-canary-apply-gate = []

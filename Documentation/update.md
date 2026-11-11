@@ -73,7 +73,20 @@ firmware version, platform id, flags) followed by the raw kernel, at most
 version is checked against `min_fw_version` as an early refusal; the signed version decides at install.
 `tools/dev/ota_send.py` is the sender (to one robot, or with
 `--inventory` to a fleet in health-checked stages) and `tools/sign/sign_ota.py` makes the signature
-sidecar. The image is written to `KERN_<slot>.TMP` and verified
+sidecar.
+
+The signature travels with the image: header flag `SIGNED` (0x02) means the
+`RSIG` file (112 bytes on Ed25519) follows the image (`ota_send.py --sig`; the
+header's size and CRC stay the image's). A build that requires a signature
+(`SECURE_BOOT_ENFORCED`, `OTA_SIG_MANDATORY`) refuses a stream without it before
+taking a byte. The staged image is verified against the file that came with it
+(`secure_boot_verify_staged_with_sidecar`), not against the slot's live sidecar,
+which still describes the rollback target; the file is written as
+`KERN_<slot>.SIG` only after the image is promoted. A power cut between the two
+leaves the slot's image and sidecar apart, and the next boot's check brands it
+failed until the push is repeated. Without the flag (a build that does not
+require a signature) the staged image is checked against the live sidecar, as
+before. The image is written to `KERN_<slot>.TMP` and verified
 (`secure_boot_verify_staged_detailed`) before it replaces the slot: a present
 signature that fails is refused on every build, an image with no usable
 signature with `SECURE_BOOT_ENFORCED` or Kconfig `OTA_SIG_MANDATORY`; otherwise

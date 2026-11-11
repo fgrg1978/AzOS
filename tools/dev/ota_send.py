@@ -110,8 +110,15 @@ def crc32(data: bytes) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
+# Header flag SIGNED (pure.rs OTA_FLAG_SIGNED): the image is followed on the wire by its
+# RSIG file, OTA_SIDECAR_LEN bytes (azos_crypto::sig::RSIG_FILE_MAX). The header's size and CRC
+# are the image's alone. A build that requires a signature takes no stream without it.
+OTA_FLAG_SIGNED = 0x02
+OTA_SIDECAR_LEN = 48 + 64
+
+
 def build_header(image_size: int, image_crc32: int, fw_version: int,
-                 platform_id: int) -> bytes:
+                 platform_id: int, flags: int = 0) -> bytes:
     """Build a 24-byte OTA header."""
     return struct.pack(
         "<4sIIIIBBH",
@@ -121,23 +128,35 @@ def build_header(image_size: int, image_crc32: int, fw_version: int,
         image_crc32,
         fw_version,
         platform_id,
-        0,  # flags
+        flags,
         0,  # reserved
     )
 
 
-def load_image(path: str, version: int, platform: str):
-    """-> (header, payload, crc) of one OTA image; exits on an image the
-    receiver would refuse for its size."""
+def load_image(path: str, version: int, platform: str, sig_path=None):
+    """-> (header, wire bytes after the header, crc) of one OTA image; exits on an
+    image the receiver would refuse for its size. With `sig_path` (the image's
+    KERN_x.SIG from tools/sign/sign_ota.py) the signature file follows the image."""
     with open(path, "rb") as f:
         payload = f.read()
     if len(payload) > OTA_MAX_IMAGE_SIZE:
         print(f"ERROR: Kernel too large ({len(payload)} > {OTA_MAX_IMAGE_SIZE})")
         sys.exit(1)
     crc = crc32(payload)
-    header = build_header(len(payload), crc, version, PLATFORMS[platform])
+    flags = 0
+    wire = payload
+    if sig_path:
+        with open(sig_path, "rb") as f:
+            sig = f.read()
+        if len(sig) != OTA_SIDECAR_LEN or sig[:4] != b"RSIG":
+            print(f"ERROR: {sig_path} is not a signature file of this device's algorithm "
+                  f"({len(sig)} bytes, want {OTA_SIDECAR_LEN})")
+            sys.exit(1)
+        flags = OTA_FLAG_SIGNED
+        wire = payload + sig
+    header = build_header(len(payload), crc, version, PLATFORMS[platform], flags)
     assert len(header) == OTA_HEADER_SIZE
-    return header, payload, crc
+    return header, wire, crc
 
 
 def send_image(host: str, port: int, header: bytes, payload: bytes, timeout_s: int = 120, connected=None):
@@ -171,7 +190,7 @@ def send_image(host: str, port: int, header: bytes, payload: bytes, timeout_s: i
 
 
 def send_one(args):
-    header, payload, image_crc = load_image(args.kernel, args.version, args.platform)
+    header, payload, image_crc = load_image(args.kernel, args.version, args.platform, getattr(args, "sig", None))
     print(f"[OTA] Kernel: {args.kernel}")
     print(f"[OTA] Size:   {len(payload)} bytes")
     print(f"[OTA] CRC-32: {image_crc:#010x}")
@@ -206,7 +225,7 @@ def health_check(ip: str, port: int, timeout: int = 5) -> bool:
 
 
 def deploy(args) -> int:
-    header, payload, crc = load_image(args.kernel, args.version, args.platform)
+    header, payload, crc = load_image(args.kernel, args.version, args.platform, getattr(args, "sig", None))
     inventory = parse_inventory(args.inventory)
     if args.group:
         inventory = [r for r in inventory if r[3] == args.group]
@@ -324,6 +343,18 @@ def self_test() -> int:
         if got != [want]:
             fails.append("single send: the receiver did not get header + image")
 
+        # A signed image: the flag is set, the header's size and CRC stay the image's,
+        # and the signature file follows the image.
+        sig = os.path.join(d, "k.sig")
+        with open(sig, "wb") as f:
+            f.write(b"RSIG" + bytes(OTA_SIDECAR_LEN - 4))
+        port, got, t = receiver(1)
+        quiet(send_one, argparse.Namespace(**vars(ns), host="127.0.0.1", port=port, sig=sig))
+        t.join(10)
+        want_signed = build_header(len(payload), crc32(payload), 7, PLATFORMS["vf2"], OTA_FLAG_SIGNED) + payload + b"RSIG" + bytes(OTA_SIDECAR_LEN - 4)
+        if got != [want_signed]:
+            fails.append("signed send: the receiver did not get header (flag SIGNED) + image + signature")
+
         # A fleet of three, healthy: canary then two batches, every robot served.
         port, got, t = receiver(3)
         h = health(200)
@@ -364,6 +395,9 @@ def main():
                         choices=PLATFORMS.keys(), help="Target platform")
     parser.add_argument("--version", type=int, default=1,
                         help="Firmware version number (default: 1)")
+    parser.add_argument("--sig", metavar="KERN_x.SIG",
+                        help="the image's signature file (tools/sign/sign_ota.py): sent after the image, "
+                             "verified against it by the device and installed with it")
     parser.add_argument("--delta-from", metavar="RUNNING_BUNDLE",
                         help="send the new bundle as a patch against the bundle the device runs")
     parser.add_argument("--out", help="with --delta-from: where to write the patch")

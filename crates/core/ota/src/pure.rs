@@ -57,6 +57,11 @@ pub const OTA_PLATFORM_K1:      u8 = 2;
 // ── Flags ──────────────────────────────────────────────────────────────────
 
 pub const OTA_FLAG_COMPRESSED: u8 = 0x01;
+/// The image is followed on the wire by its own signature file (an `RSIG`,
+/// `azos_crypto::sig::RSIG_FILE_MAX` bytes), which is verified against the
+/// staged image and written as `KERN_<slot>.SIG` once the image is promoted.
+/// The header's size, CRC and CRC-covered bytes are the image's alone.
+pub const OTA_FLAG_SIGNED: u8 = 0x02;
 
 // ── Slot identifiers ───────────────────────────────────────────────────────
 
@@ -159,6 +164,82 @@ pub fn ota_validate_header(h: &OtaHeader, platform: u8, max_image_size: usize) -
     if h.image_size as usize > max_image_size { return false; }
     if h.flags & OTA_FLAG_COMPRESSED != 0 { return false; } // not yet supported
     true
+}
+
+/// Is a stream that does not carry its signature refused before any byte of it
+/// is taken? Where a signature is required (`sig_required`: the enforced
+/// build, Kconfig `OTA_SIG_MANDATORY`) the image's signature has to arrive with
+/// it: the only other place it could be is a sidecar already written over the
+/// inactive slot's live one, which leaves that slot mismatched (and branded
+/// failed at the next boot) whenever the push does not complete.
+/// **Canary:** `update-canary-recv-sidecar` takes every stream.
+#[must_use]
+pub const fn ota_stream_refused_pure(h: &OtaHeader, sig_required: bool) -> bool {
+    if cfg!(feature = "update-canary-recv-sidecar") {
+        return false;
+    }
+    sig_required && h.flags & OTA_FLAG_SIGNED == 0
+}
+
+/// Bytes the stream carries after the header: the image, then its signature
+/// file (`sidecar_len` bytes) when the header says so.
+#[must_use]
+pub const fn ota_stream_len(h: &OtaHeader, sidecar_len: usize) -> usize {
+    h.image_size as usize + if h.flags & OTA_FLAG_SIGNED != 0 { sidecar_len } else { 0 }
+}
+
+/// Split `got` freshly received bytes at the end of the image: `(for the
+/// file, for the signature)`, given how many bytes of the image are still to
+/// come. The CRC and the staged file see the first, the signature buffer the
+/// second.
+#[must_use]
+pub const fn ota_split_stream(image_left: usize, got: usize) -> (usize, usize) {
+    if cfg!(feature = "update-canary-split-stream") {
+        return (got, 0);
+    }
+    let image = if got < image_left { got } else { image_left };
+    (image, got - image)
+}
+
+/// What a signature file said of an image ([`ota_sidecar_verdict`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidecarVerdict {
+    /// The trusted key signed this image; the signed version.
+    Verified(u32),
+    /// Not an `RSIG` of the device's algorithm.
+    Malformed,
+    /// It names another signer than the trusted key.
+    KeyMismatch,
+    /// The image could not be read.
+    ImageUnreadable,
+    /// The image's length is not the signed `payload_size`.
+    SizeMismatch,
+    /// The signature does not hold over the image.
+    Invalid,
+}
+
+/// Judge `sig_bytes` against the kernel image `image` yields (its SHA-256 and
+/// length, `None` when unreadable), under the trusted `key`. The image is read
+/// only once the signature file has the right shape and names the key, and its
+/// length is checked before the signature so a cut file is reported as one.
+pub fn ota_sidecar_verdict(
+    sig_bytes: &[u8],
+    key: &[u8; azos_crypto::sig::KEY_LEN],
+    image: impl FnOnce() -> Option<(azos_crypto::sha256::Digest, u32)>,
+) -> SidecarVerdict {
+    let Some(sig) = azos_crypto::sig::Rsig::parse(sig_bytes) else { return SidecarVerdict::Malformed };
+    if !sig.names_key(key) {
+        return SidecarVerdict::KeyMismatch;
+    }
+    let Some((digest, len)) = image() else { return SidecarVerdict::ImageUnreadable };
+    if sig.payload_size != len {
+        return SidecarVerdict::SizeMismatch;
+    }
+    if cfg!(feature = "update-canary-sidecar-verify") || sig.verify(key, azos_crypto::sig::RsigKind::Kernel, &digest) {
+        SidecarVerdict::Verified(sig.fw_version)
+    } else {
+        SidecarVerdict::Invalid
+    }
 }
 
 /// Encode an OTA header into a 24-byte buffer.

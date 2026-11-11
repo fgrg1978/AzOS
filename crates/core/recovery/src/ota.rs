@@ -317,6 +317,20 @@ fn cmd_ota_recv(port: u16) {
             continue 'accept_loop;
         }
 
+        // Where a signature is required it travels with the image: the live
+        // sidecar of the inactive slot describes the rollback target, and
+        // writing the new one over it before the push completes would leave the
+        // slot mismatched whenever the push does not.
+        if azos_ota::ota_stream_refused_pure(&hdr, azos_ota::secure_boot_enforced_at_compile_time()
+            || azos_limits::OTA_SIG_MANDATORY)
+        {
+            azos_drv_sys::kconsoleln!(
+                "[OTA] REFUSED: this build requires the image's signature and the stream carries none \
+                 (tools/dev/ota_send.py --sig <KERN_x.SIG>) — nothing written");
+            azos_net::socket_close(cfd);
+            continue 'accept_loop;
+        }
+
         // OT03 anti-rollback — ADVISORY ONLY. Read the comment before
         // trusting this gate to do what its name says.
         //
@@ -377,8 +391,12 @@ fn cmd_ota_recv(port: u16) {
     static mut OTA_CHUNK: [u8; 4096] = [0u8; 4096];
     let chunk = unsafe { &mut *(&raw mut OTA_CHUNK) };
     let mut crc_state = azos_ota::Crc32State::new();
-    let mut remaining = header.image_size as usize;
+    // The image, then (header flag SIGNED) its signature file.
+    let mut remaining = azos_ota::ota_stream_len(&header, azos_ota::OTA_SIDECAR_LEN);
+    let mut image_left = header.image_size as usize;
     let mut total_written = 0usize;
+    let mut sidecar = [0u8; azos_ota::OTA_SIDECAR_LEN];
+    let mut sidecar_got = 0usize;
 
     azos_drv_sys::kconsoleln!("[OTA] Receiving {} bytes...", header.image_size);
 
@@ -404,8 +422,12 @@ fn cmd_ota_recv(port: u16) {
             // instead lets the CRC at the end reject the transfer, which is a
             // detected error rather than a robot that stops.
             let got = (n as usize).min(max_recv);
-            crc_state.update(&chunk[..got]);
-            if azos_fs::vfs_write(&mut fd_table, file_fd, chunk.as_ptr(), got) != got as i32 {
+            let (to_file, to_sidecar) = azos_ota::ota_split_stream(image_left, got);
+            sidecar[sidecar_got..sidecar_got + to_sidecar].copy_from_slice(&chunk[to_file..got]);
+            sidecar_got += to_sidecar;
+            image_left -= to_file;
+            crc_state.update(&chunk[..to_file]);
+            if azos_fs::vfs_write(&mut fd_table, file_fd, chunk.as_ptr(), to_file) != to_file as i32 {
                 azos_drv_sys::kconsoleln!("[OTA] Write to .TMP failed ({}/{} bytes received) — deleting partial .TMP",
                     total_written, header.image_size);
                 azos_fs::vfs_close(&mut fd_table, file_fd);
@@ -414,7 +436,7 @@ fn cmd_ota_recv(port: u16) {
                 continue 'session;
             }
             remaining -= got;
-            total_written += got;
+            total_written += to_file;
             idle_iters = 0;
             idle_deadline = azos_drv_sys::timebase::now()
                 + azos_drv_sys::timebase::TIMER_FREQ * OTA_PAYLOAD_IDLE_TIMEOUT_S;
@@ -497,9 +519,9 @@ fn cmd_ota_recv(port: u16) {
     //     halts at `loop { wfi() }` for anything that is not
     //     `BootTrust::Verified`. Flipping the boot slot to an image that
     //     gate will refuse is not a security failure, it is a brick — and it
-    //     would have happened on a perfectly legitimate update, because
-    //     nothing in this tree writes the `.SIG` sidecar yet. Refusing here
-    //     converts that brick into a recoverable "update rejected".
+    //     would have happened on a perfectly legitimate update whose sidecar
+    //     was not in place. Refusing here converts that brick into a
+    //     recoverable "update rejected".
     //
     // Policy deliberately mirrors the boot gate's, and for the same reason
     // it uses `secure_boot_enforced_at_compile_time()` rather than the
@@ -524,8 +546,12 @@ fn cmd_ota_recv(port: u16) {
     // returns the AUTHENTICATED `fw_version` alongside the trust verdict
     // (0 when not `Verified`). `header.fw_version` from here on is
     // DISPLAY ONLY — the anti-rollback decision uses `auth_fw_version`.
-    let (trust, trust_reason, auth_fw_version) =
-        azos_ota::secure_boot_verify_staged_detailed(target_slot);
+    let signed_stream = header.flags & azos_ota::OTA_FLAG_SIGNED != 0;
+    let (trust, trust_reason, auth_fw_version) = if signed_stream {
+        azos_ota::secure_boot_verify_staged_with_sidecar(target_slot, &sidecar[..sidecar_got])
+    } else {
+        azos_ota::secure_boot_verify_staged_detailed(target_slot)
+    };
     let enforced = azos_ota::secure_boot_enforced_at_compile_time();
     // Kconfig OTA_SIG_MANDATORY: an unsigned image is refused here even where
     // the boot gate would run it (the build validation keeps it on whenever
@@ -559,7 +585,7 @@ fn cmd_ota_recv(port: u16) {
             // renders as a list of decimal byte values — useless in a log.
             azos_drv_sys::kconsoleln!(
                 "[OTA] REFUSED: sign the image with tools/sign/sign_ota.py --fw-version <N> \
-                 and place the sidecar at /KERN_{}.SIG (FAT32 volume root) before retrying",
+                 and push it with tools/dev/ota_send.py --sig <KERN_{}.SIG>",
                 if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' });
             remove_staged(target_path);
             continue 'session;
@@ -626,6 +652,20 @@ fn cmd_ota_recv(port: u16) {
              (was: deleted here too, destroying the only verified copy — U11-3)",
             target_path);
         continue 'session;
+    }
+
+    // The sidecar goes down only now, with the image it describes: a refused
+    // or interrupted push never touched the slot's live one. A cut between the
+    // promotion and this write leaves the slot's image and sidecar apart, which
+    // the next boot's check brands failed until the push is repeated.
+    if signed_stream && trust == azos_ota::BootTrust::Verified {
+        if let Err(step) = azos_ota::ota_write_sidecar(target_slot, &sidecar[..sidecar_got]) {
+            azos_drv_sys::kconsoleln!(
+                "[OTA] REFUSED: the signature file of slot {} was not written ({}) — the slot stays \
+                 mismatched until the push is repeated; the record is not moved",
+                if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' }, step);
+            continue 'session;
+        }
     }
 
     azos_drv_sys::kconsoleln!("[OTA] CRC OK — {} bytes written to slot {}",

@@ -492,6 +492,14 @@ fn ota_sig_path(slot: u8) -> &'static [u8] {
     }
 }
 
+/// Write the signature file that arrived with a promoted kernel image as
+/// `KERN_<slot>.SIG`, the sidecar the boot gate reads. Written after the image
+/// is promoted: a cut between the two leaves the slot's image and sidecar
+/// mismatched, which the next boot's check brands failed until a push repeats.
+pub fn ota_write_sidecar(slot: u8, sig: &[u8]) -> Result<(), &'static str> {
+    fs_replace_file(ota_sig_path(slot), sig)
+}
+
 /// The FAT32 volume as the stager's and the switch's [`update::Store`].
 struct FatStore {
     fds: azos_fs::ScratchFds,

@@ -17,6 +17,10 @@ pub mod update;
 #[cfg(test)]
 mod update_tests;
 
+// The kernel-only receive's stream: the signature that travels with the image.
+#[cfg(test)]
+mod stream_tests;
+
 #[cfg(test)]
 mod boot_trust_tests;
 

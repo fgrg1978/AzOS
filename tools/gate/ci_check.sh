@@ -5164,7 +5164,7 @@ otae2e_wait() {
     done
     return 1
 }
-# otae2e_send <log> <ERE> <payload> <version>: send the payload to the guest's
+# otae2e_send <log> <ERE> <payload> <version> [signature file]: send the payload to the guest's
 # listener (OTAE2E_PORT) and wait for the guest to say <ERE> in <log>. A
 # transfer the guest does not finish in 90 s (measured under a loaded host, 17 on
 # 10 cores: the receive window stuck at 222 KB of 256) is dropped and sent
@@ -5172,10 +5172,10 @@ otae2e_wait() {
 # tests/host/net-tests: the window reopens on the first read) but the OTA task
 # stuck in the block layer under a host stall; see `net_rx_bulk_row`. The sender's own output is OTAE2E_SENT.
 otae2e_send() {
-    local log="$1" ere="$2" payload="$3" ver="$4" try spid
+    local log="$1" ere="$2" payload="$3" ver="$4" sig="${5:-}" try spid
     OTAE2E_SENT=""
     for try in 1 2 3; do
-        python3 tools/dev/ota_send.py "$payload" 127.0.0.1 --port "$OTAE2E_PORT" --version "$ver" >"$log.sender" 2>&1 &
+        python3 tools/dev/ota_send.py "$payload" 127.0.0.1 --port "$OTAE2E_PORT" --version "$ver" ${sig:+--sig "$sig"} >"$log.sender" 2>&1 &
         spid=$!
         otae2e_wait "$log" "$ere" 90
         local rc=$?
@@ -5320,8 +5320,9 @@ net_rx_bulk_row() { # net_rx_bulk_row <riscv64|aarch64>
 # good (`<isa>: OTA update, B confirmed`), three boots of one volume:
 #   1. A boots, listens, and marks itself good (30 s of real uptime,
 #      OTA_BOOT_GOOD_DELAY_S, not shortened). The host sends a 64 KiB payload,
-#      version 2, whose `KERN_B.SIG` sidecar is on the volume. The kernel says
-#      the signature is VERIFIED for fw=2, writes slot B, and moves BOOTMETA:
+#      version 2, which carries its own signature file (`ota_send.py --sig`). The kernel says
+#      the signature is VERIFIED for fw=2, writes slot B and its `KERN_B.SIG`,
+#      and moves BOOTMETA:
 #      `active_slot=b`, `boot_count=0`.
 #   2. B boots on trial: `count=1/3 last_good=A`, its CRC and signature are
 #      verified at the boot gate, and after 30 s it is confirmed (`slot=B`).
@@ -5375,9 +5376,11 @@ ota_update_row() { # ota_update_row <riscv64|aarch64> <good|forged>
     if [ "$mode" = forged ] && ! python3 tools/sign/corrupt_sig.py "$sidecar" "$sidecar.bad" >/dev/null 2>&1; then
         bad; echo "      could not corrupt the sidecar"; return
     fi
-    if ! otae2e_listen "$disk" \
-       || ! mcopy -o -i "$disk" "$( [ "$mode" = forged ] && echo "$sidecar.bad" || echo "$sidecar" )" ::KERN_B.SIG 2>/dev/null; then
-        bad; echo "      could not prepare the volume $disk (listener, sidecar)"; return
+    # The signature travels with the image (ota_send.py --sig): the volume carries
+    # no KERN_B.SIG until the install writes it.
+    if [ "$mode" = forged ]; then sidecar="$sidecar.bad"; fi
+    if ! otae2e_listen "$disk"; then
+        bad; echo "      could not prepare the volume $disk (listener)"; return
     fi
     par_ready
 
@@ -5399,7 +5402,7 @@ ota_update_row() { # ota_update_row <riscv64|aarch64> <good|forged>
         echo "      log kept: $log1"; return
     fi
     if [ "$mode" = forged ]; then
-        otae2e_send "$log1" '\[OTA\] REFUSED: staged image for slot B' "$payload" 2
+        otae2e_send "$log1" '\[OTA\] REFUSED: staged image for slot B' "$payload" 2 "$sidecar"
         sent="$OTAE2E_SENT"
         otae2e_stop
         if ! grep -aqE '\[OTA\] REFUSED: staged image for slot B is .*signature' "$log1" \
@@ -5413,7 +5416,7 @@ ota_update_row() { # ota_update_row <riscv64|aarch64> <good|forged>
         fi
         ok; rm -rf "$work"; return
     fi
-    otae2e_send "$log1" '\[OTA\] Active slot .* B \(fw=2\)' "$payload" 2
+    otae2e_send "$log1" '\[OTA\] Active slot .* B \(fw=2\)' "$payload" 2 "$sidecar"
     sent="$OTAE2E_SENT"
     otae2e_stop
     if ! grep -aqF "[OTA] Signature VERIFIED for staged slot B image (fw=2)" "$log1" \
@@ -13733,6 +13736,13 @@ host_job host_canary_row "ota: release key canary" ota-tests update-canary-relea
 # A staged set's KERN.SIG must be the trusted key's signature over the signed
 # kernel, not only match its version and size (a mis-signed sidecar would pass
 # the switch and halt an enforced build at the next boot).
+# The kernel-only receive carries the image's signature in the stream (header flag
+# SIGNED): a stream without it is refused where a signature is required, the
+# signature file is cut from the image however the segments fall, and the staged
+# image is judged by the file that came with it (ota-tests stream_tests).
+host_job host_canary_row "ota: stream sidecar canary" ota-tests update-canary-recv-sidecar a_stream_without_its_signature_is_refused_where_one_is_required
+host_job host_canary_row "ota: stream split canary" ota-tests update-canary-split-stream the_signature_file_is_split_from_the_image_however_the_chunks_fall
+host_job host_canary_row "ota: sidecar verdict canary" ota-tests update-canary-sidecar-verify the_staged_image_is_judged_by_the_signature_that_came_with_it
 host_job host_canary_row "ota: kernel sig canary" ota-tests update-canary-kernel-sig a_kernel_signature_that_does_not_verify_is_refused_at_staging_and_switch
 host_job host_canary_row "crypto: rsig kind canary" crypto-tests rsig-canary-kind-ignored a_signature_is_good_for_its_own_payload_kind_only
 # The companion link's task is given the two statics it needs (the kernel derives

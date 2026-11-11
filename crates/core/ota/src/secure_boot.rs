@@ -30,7 +30,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_crypto::sha256::Sha256;
-use azos_crypto::sig::{key_array, Rsig, RsigKind, KEY_LEN, RSIG_FILE_MAX};
+use azos_crypto::sig::{key_array, KEY_LEN, RSIG_FILE_MAX};
 
 // ───────────────────────────────────────────────────────────────────────────
 // Named constants — no magic numbers.
@@ -512,39 +512,38 @@ fn secure_boot_verify_image_detailed_ex(
         return (BootTrust::Unverified, BootTrustReason::SignatureAbsent, 0);
     }
 
-    let Some(sig) = Rsig::parse(&sig_buf[..n]) else {
-        return (BootTrust::Failed, BootTrustReason::SignatureMalformed, 0);
-    };
+    verify_sidecar(&sig_buf[..n], bin_path)
+}
 
-    // Trust check: the signature's signer id must be the trusted key's.
-    // Constant-time comparison (`Rsig::names_key`) — `!=` on byte arrays
-    // short-circuits on the first mismatching byte and leaks the trusted
-    // key's id bit-by-bit through observable timing/power side channels (one
-    // boot per byte recovered).
-    if !sig.names_key(&SECURE_BOOT_PUBKEY) {
-        return (BootTrust::Failed, BootTrustReason::PubkeyMismatch, 0);
+/// The signature file's bytes against the image at `bin_path`, under the
+/// trusted key: what the boot gate and the staged install both ask. The
+/// verdict's order (shape, signer, then the image's length, then the signature)
+/// is `pure::ota_sidecar_verdict`'s; the signer's id is compared in constant
+/// time (`Rsig::names_key`), since `!=` on byte arrays would leak the trusted
+/// key's id a byte per boot.
+fn verify_sidecar(sig: &[u8], bin_path: &[u8]) -> (BootTrust, BootTrustReason, u32) {
+    use crate::pure::{ota_sidecar_verdict, SidecarVerdict};
+    match ota_sidecar_verdict(sig, &SECURE_BOOT_PUBKEY, || hash_image_file(bin_path)) {
+        SidecarVerdict::Verified(fw) => (BootTrust::Verified, BootTrustReason::Verified, fw),
+        SidecarVerdict::Malformed => (BootTrust::Failed, BootTrustReason::SignatureMalformed, 0),
+        SidecarVerdict::KeyMismatch => (BootTrust::Failed, BootTrustReason::PubkeyMismatch, 0),
+        SidecarVerdict::ImageUnreadable => (BootTrust::Failed, BootTrustReason::ImageUnreadable, 0),
+        SidecarVerdict::SizeMismatch => (BootTrust::Failed, BootTrustReason::PayloadSizeMismatch, 0),
+        SidecarVerdict::Invalid => (BootTrust::Failed, BootTrustReason::SignatureInvalid, 0),
     }
+}
 
-    // Stream the image through SHA-256 in bounded chunks (see
-    // `hash_image_file` — no `.bss` megabyte buffer needed any more).
-    let Some((digest, actual_len)) = hash_image_file(bin_path) else {
-        return (BootTrust::Failed, BootTrustReason::ImageUnreadable, 0);
-    };
-
-    // The signed manifest binds `payload_size`; the bytes actually on disk
-    // must match it exactly, checked BEFORE the signature so a truncated or
-    // padded file is reported precisely instead of folded into "signature
-    // invalid" (which would send whoever debugs it looking for a key
-    // problem that doesn't exist).
-    if sig.payload_size != actual_len {
-        return (BootTrust::Failed, BootTrustReason::PayloadSizeMismatch, 0);
+/// Verify the staged image (`KERN_{A,B}.TMP`) against `sig`, the signature file
+/// that arrived with it, instead of the slot's live sidecar: the live one still
+/// describes the image the slot holds, which is the rollback target until the
+/// promotion. Same verdict and authenticated version as
+/// [`secure_boot_verify_staged_detailed`].
+#[must_use]
+pub fn secure_boot_verify_staged_with_sidecar(slot: u8, sig: &[u8]) -> (BootTrust, BootTrustReason, u32) {
+    if SECURE_BOOT_PUBKEY.iter().all(|b| *b == 0) {
+        return (BootTrust::Unverified, BootTrustReason::NoTrustedKey, 0);
     }
-
-    if sig.verify(&SECURE_BOOT_PUBKEY, RsigKind::Kernel, &digest) {
-        (BootTrust::Verified, BootTrustReason::Verified, sig.fw_version)
-    } else {
-        (BootTrust::Failed, BootTrustReason::SignatureInvalid, 0)
-    }
+    verify_sidecar(sig, secure_boot_tmp_path(slot))
 }
 
 /// Verify every slot the board is **not** running, so a slot that fails can be

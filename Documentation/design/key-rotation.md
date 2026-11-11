@@ -1,0 +1,143 @@
+# Rotation and revocation of the update key
+
+The update key (`SECURE_BOOT_PUBKEY`, embedded at build time from
+`tools/keys/prod_pub.bin`) signs kernel images, whole-system update manifests,
+livepatches and microcode. Without a way to replace it, a compromised or
+retired key means a reflash of every unit. Kconfig `KEY_ROTATION` (default n)
+adds a **key set**: the embedded key plus keys added by signed records, with
+key ids, a key epoch and revocation. Off, the device trusts the one embedded
+key, with no set, no record file and no extra code or RAM.
+
+Source: `crates/core/crypto/src/keyset.rs` (the set and the records, pure),
+`crates/core/ota/src/trust.rs` (the device's set, its replay and its file),
+`tools/sign/keyset_record.py` (the signer).
+
+## The set
+
+A set holds at most `KEY_SET_MAX` entries (Kconfig, 2 to 8). Each entry is a
+public key, its id (`sha256(alg || key)`, what an `RSIG` already names its
+signer by), the key epoch it joined at, and whether it is revoked. The set also
+holds the **key epoch floor** and the sequence number of the last record applied.
+
+The embedded key is the genesis entry: epoch 0, floor 0, sequence 0.
+
+A key **verifies** when it is not revoked and its epoch is at or above the
+floor. A signature names its key id; the verifier finds the entry by id and
+checks the signature with that key alone. The scan covers every entry and has
+no early exit, so the time does not depend on which entry matched.
+
+Formats that carry no key id (the `AZUM` update manifest) are tried against
+each verifying key in turn, at most `KEY_SET_MAX` verifications. A key id in the
+`AZUM` head is not done here: its head has no room, and it belongs with a
+`FORMAT` bump.
+
+Off, there is no set: the trust anchor is the embedded array, as before, and
+the verifiers take it through one small trait (`azos_crypto::sig::TrustedKeys`:
+find the verifying key by id, or try each) implemented by the array and by the
+set. On, the anchor is `KeySet<KEY_SET_MAX>` in `azos_ota`. The set, the replay
+and the record parser are compiled only with the feature.
+
+## The records
+
+A record is a signed change of the set. All integers are little endian.
+
+```text
+ 0   4  magic "KSET"
+ 4   2  algorithm id (the device's)
+ 6   2  sig_len
+ 8  32  signer: the key id of the verifying key that signed it
+40   4  seq     previous record's + 1 (the first is 1)
+44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
+45   3  zero
+48   4  epoch   ADD: the new key's epoch, at or above the floor
+                ROTATE, RAISE: the new floor, above the current one
+                REVOKE: zero
+52   n  operand ADD, ROTATE: the public key; REVOKE: the key id; RAISE: none
+52+n sig_len  signature over "azos-kset-v1\0\0\0\0" || bytes 0 .. 52+n
+```
+
+* **ADD**: the key joins at `epoch`. It must not already be in the set, revoked
+  or not, and the set must have a free slot.
+* **ROTATE**: ADD of the key at `epoch`, and the floor rises to `epoch` in the
+  same record. Every entry below the new floor leaves the set, the signer too
+  if it was one of them. This is the rotation: one signed update adds the new
+  key and retires the old.
+* **REVOKE**: the entry with that id stays as a tombstone and no longer
+  verifies; the key cannot be added again while the tombstone is in the set
+  (a floor above its epoch drops it, and a key below the floor cannot be added).
+* **RAISE**: the floor rises; entries below it leave the set. The two-step
+  rotation: ADD, move what the old key signed over (see below), then RAISE.
+
+Every record is checked in this order, and any refusal leaves the set as it was:
+shape and algorithm, the sequence number, the signer is a verifying key of the
+current set, its signature, then the op's own rules. A record can never leave
+the set with no verifying key.
+
+The signer is any verifying key. Rotation protects a **planned retirement**
+and a **revoke before use**: a key known compromised is revoked by another. It
+does not protect against a compromised verifying key that acts first: that key
+can ROTATE the owner out in one record (add its own key, raise the floor) and
+owns the set until someone with physical access reflashes. A separate offline
+root key that alone signs records is the next step and needs a decision.
+
+## Persistence and what rolls back
+
+The device's state is the record chain, `/fat/KEYSET.REC`: the records applied,
+back to back. The boot replays them from the genesis key (a pure function of
+the bytes, so the host tests run it; only the file read is the device's); a record that does
+not verify ends the replay (the set stands at the last good one) and is
+reported. Nothing but the chain is trusted state, so a forged file adds
+nothing.
+
+What a volume writer can do is **truncate or delete the chain**, which would
+bring a retired or revoked key back. BOOTMETA carries a raise-only
+`min_key_epoch` (written after the chain, when a record that raises the floor
+is accepted), and the floor in force is the higher of the chain's and
+BOOTMETA's, as `floor::lift` does for `min_sec_epoch`: a retired key stays
+retired when the chain is cut, a key added at or above the floor before the cut
+still verifies, and only when none does nothing verifies (an enforced build then
+steers to recovery or halts, as for any slot that does not verify). A benign
+loss of the file is therefore not a brick unless every key of the set is below
+the floor. A **revoke** that is truncated away is not caught by the floor; only
+a rotation or a raise is. This has the same weakness as `min_sec_epoch` on the
+BOOTMETA backend (CRC only, whoever can write the volume can lower it);
+extending the TPM NV floor to carry the key epoch is the fix and is **not done
+here**.
+
+The floor rises when the record is accepted, not when a boot is confirmed: a
+key change is independent of which slot runs, and a rolled-back slot must not
+get an old key back.
+
+## What the operator must know
+
+* The recovery slot `KERN_R` is signed at the factory by the genesis key.
+  A ROTATE or RAISE that retires that key makes slot R fail verification.
+  Rotate with ADD, re-sign R with the new key, then RAISE; or re-sign R first.
+* The topology key, the package signers and the index key are separate trust
+  anchors; they do not use the set. The type is generic and
+  `RsigKind`-agnostic, but only the update key is wired: `RSIG` of a kernel,
+  a livepatch and a microcode update, the `AZUM` manifest and the kernel-only
+  receive's signature file.
+
+## Decision records
+
+Every record accepted or refused, at the boot replay and when one is applied,
+is a `key-rotation` decision record (`azos_decision::Rule::KeyRotation`,
+security class `Update`): subject the sequence number, numbers the op, the
+first eight bytes of the key id it concerns, and the new floor (accept) or the
+refusal's code (refuse).
+
+## Kconfig
+
+* `KEY_ROTATION` (cargo feature `key-rotation`): default n; `default y if` the
+  release board and fleet presets, where a reflash of every unit is the cost it
+  avoids. Needs `BOOT_SLOTS` (the volume and BOOTMETA).
+* `KEY_SET_MAX`: entries the set holds, 2 to 8, default 4.
+
+## Tests
+
+Host tests (`tests/host/crypto-tests` `keyset_tests`) run the set on and off
+(`KeySet<1>` accepts no record): rotation, revocation, the floor, replay and
+reorder, a forged signer, the capacity and the last-key rule, constant-time
+lookup shape, and the chain replay with a truncated tail. Each rule has a
+canary feature that skips it.
