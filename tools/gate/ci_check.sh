@@ -12429,6 +12429,7 @@ host_job host_canary_row "payload: write-ahead canary" behavior-tests payload-un
 host_job host_canary_row "payload: effect record canary" actuation-tests effect-issue-before-commit-canary a_served_payload_or_esc_write_runs_after_its_record
 host_job host_canary_row "esc: wheel channel canary" behavior-tests esc-wheel-channel-canary a_throttle_on_a_wheels_channel_is_refused
 host_job host_canary_row "esc: disarm print canary" behavior-tests esc-disarm-print-canary the_disarm_the_latch_runs_takes_no_console_lock
+host_job host_canary_row "fence: breach stops providers canary" behavior-tests geofence-latch-only-canary a_breach_runs_the_providers_stops
 host_job host_canary_row "esc: halt rule canary" behavior-tests esc-halt-canary a_halted_throttle_is_zero_and_the_envelope_caps_the_rest
 host_job host_canary_row "esc: record step canary" behavior-tests esc-record-canary a_move_past_the_record_step_is_recorded_and_a_flutter_is_not
 host_job host_canary_row "motor: drivetrain half canary" syscall-tests drivetrain-half-canary a_stop_half_is_applied_when_its_partner_is_refused

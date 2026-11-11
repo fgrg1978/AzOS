@@ -863,6 +863,10 @@ pub fn geofence_status(state: &SensorState) -> GeofenceStatus {
 pub fn geofence_breach_latch(state: &SensorState) -> Option<u32> {
     if geofence_status(state) != GeofenceStatus::Outside { return None; }
     if estop_is_active() { return None; }
+    // The latch alone leaves a running pump and an armed ESC as they are.
+    #[cfg(not(feature = "geofence-latch-only-canary"))]
+    latch_and_stop();
+    #[cfg(feature = "geofence-latch-only-canary")]
     estop_activate();
     Some(geofence_overshoot_m(state.gps_lat_udeg, state.gps_lon_udeg).unwrap_or(0))
 }

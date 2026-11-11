@@ -774,6 +774,40 @@ mod geofence {
         reset();
     }
 
+    static BREACH_STOPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static BREACH_PROVIDER: azos_ext_api::Manifest = azos_ext_api::Manifest {
+        name: "breach",
+        api_level: azos_ext_api::API_LEVEL,
+        providers: &[azos_ext_api::Provider {
+            name: "breach actuators",
+            kinds: &[],
+            stop: || { BREACH_STOPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst); },
+            panic_stop: || {},
+            on_latch: None,
+            ready: None,
+        }],
+        hooks: &[],
+    };
+
+    /// **A breach stops the actuators, not only the latch.** The provider's
+    /// stop (the pump, the ESC, the wheels) runs once, after the latch is set.
+    /// Canary `geofence-latch-only-canary`: the latch alone, no stop.
+    #[test]
+    fn a_breach_runs_the_providers_stops() {
+        use std::sync::atomic::Ordering;
+        let _g = serial();
+        reset();
+        super::providers::clear_for_tests();
+        assert_eq!(super::providers::install(&BREACH_PROVIDER), Ok(()));
+        BREACH_STOPS.store(0, Ordering::SeqCst);
+        geofence_set(0, 0, 10);
+        assert!(geofence_breach_latch(&far_outside_fix()).is_some());
+        assert!(estop_is_active());
+        assert_eq!(BREACH_STOPS.load(Ordering::SeqCst), 1, "the latch ran no stop");
+        super::providers::clear_for_tests();
+        reset();
+    }
+
     /// One record per breach, not one per tick: the latch is the guard. A
     /// behaviour loop at 10 Hz would otherwise fill the recorder with the
     /// same breach and evict everything else in it.

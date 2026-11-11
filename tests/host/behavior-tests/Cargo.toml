@@ -27,6 +27,7 @@ wrap-tail-canary = []
 payload-panic-lock-canary = []
 # payload.rs: a payload write runs before its effect record is committed.
 payload-ungated-canary = []
+geofence-latch-only-canary = []
 # esc.rs: a throttle is written to a channel a wheel owns.
 esc-wheel-channel-canary = []
 # esc_rule.rs: the ESC clamp ignores the halt rule.
