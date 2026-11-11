@@ -673,14 +673,14 @@ a build with no topology, nothing is installed and nothing is held.
   switch is asked in the kernel under the calling task (the `Ota` interface's
   `switch`, the console's `ota switch`).
 
-  **The installer's staging is not held.** The whole-system stage that
-  `pkgd` (ring 3) writes into the inactive slot runs on a store that takes the
-  default `Store::may_apply`, which lets every step go, so a Domain whose `ota`
-  row is `slow` or `contained` can still stage a set through `pkgd` (the set is
-  verified again at the switch, which the row holds for the calls it makes
-  itself). The ring-3 program has no way to ask the gate for the requester: a
-  question from `pkgd` is about `pkgd`'s own Domain, not the caller's. The
-  `ota` row holds the switch and the kernel's own staging only.
+  **The installer's staging is held by the caller's row.** The whole-system
+  stage that `pkgd` (ring 3) writes into the inactive slot asks the `ota`
+  ceiling of the row that called it: the kernel stamps each row's call right on
+  `endpoint.packages` with that row's ceiling (`azos_common::envelope::ota_badge`),
+  and `pkgd` reads the badge of each call (`Store::may_apply`). A row whose
+  ceiling is `slow` or `contained`, or a call that carries no badge, is refused
+  `Envelope` before a file is written, and the refusal is journalled. The switch
+  is the kernel's and stays under the row of the task that calls it.
 * **RT time.** `rt::reserve` asks once per reservation (`rt_receipt::held_by_row`),
   before it masks anything or takes the admission lock, with the reservation's density in parts per
   million of a hart (`azos_common::envelope::RT_CEILING_PPM`); the row caps one
