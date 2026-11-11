@@ -67,6 +67,12 @@ nat-zero-checksum-canary = []
 # but under what remains is lowered to two hours (RFC 4862 §5.5.3 (e) read
 # wrong). Never in a real build.
 slaac-two-hours-canary = []
+# Canary (host suite `net-tests`): the ISN secret is drawn from the entropy pool
+# at `init` only, never when the pool is seeded later. Never in a real build.
+tcp-isn-static-canary = []
+# Canary (host suite `net-tests`): SYN cookies are made and accepted while the
+# secret is still the published default. Never in a real build.
+tcp-cookie-unseeded-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []

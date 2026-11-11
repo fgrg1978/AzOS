@@ -12872,6 +12872,10 @@ host_job host_canary_row "nat: all-zero echo canary" net-tests nat-zero-checksum
 host_job host_canary_row "ipv6: no DAD canary" net-tests slaac-no-dad-canary the_advertisement_slirp_sends_forms_its_address_through_duplicate_address_detection
 host_job host_canary_row "ipv6: claim ignored canary" net-tests slaac-no-dad-canary a_tentative_address_is_not_ours_and_an_advertisement_for_it_leaves_it_unassigned
 host_job host_canary_row "ipv6: two hours canary" net-tests slaac-two-hours-canary a_refresh_over_two_hours_is_taken_as_it_is_even_when_it_lowers_what_remains
+# The ISN/cookie secret (tcp.rs `isn_secret_ready`): drawn when the pool is seeded after init, and no
+# SYN cookie is made or accepted while it is still the published default.
+host_job host_canary_row "tcp: late-seeded ISN secret canary" net-tests tcp-isn-static-canary a_pool_seeded_after_init_rekeys_the_isn_and_enables_cookies
+host_job host_canary_row "tcp: unseeded cookie canary" net-tests tcp-cookie-unseeded-canary an_unseeded_listener_reaps_instead_of_minting_a_cookie
 host_job host_canary_row "estop: dead uart line canary" actuation-tests estop-line-dead-ready-canary \
     a_dead_uart_estop_line_latches_the_estop_and_an_absent_one_is_said
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops

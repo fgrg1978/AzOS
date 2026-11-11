@@ -320,7 +320,7 @@ const TCP_TIMESTAMPS: bool = azos_limits::TCP_TIMESTAMPS;
 /// which every later ISN for any 4-tuple is computable, turning a blind
 /// injection from a ~2^16 guess into a certainty. 32 bytes (256-bit)
 /// is the full HMAC-SHA256 key size, well past RFC 6528's 128-bit floor.
-static ISN_SECRET: SpinLock<[u8; 32]> = SpinLock::new([
+const ISN_SECRET_DEFAULT: [u8; 32] = [
     // Same role the old `0xA5F0_3C7B` constant played: a fixed, non-zero
     // default so an unseeded board is not predictable from an all-zero key.
     // `isn_secret_seed` XORs boot entropy over the first 4 bytes below, same
@@ -330,18 +330,65 @@ static ISN_SECRET: SpinLock<[u8; 32]> = SpinLock::new([
     0x58, 0xB3, 0x2A, 0xC7, 0xF1, 0x09, 0x84, 0xDE,
     0x33, 0x7A, 0xC1, 0x5E, 0x9B, 0x02, 0x6F, 0xD8,
     0x41, 0xBE, 0x77, 0x1C, 0xA9, 0x50, 0xE3, 0x8F,
-]);
+];
+
+static ISN_SECRET: SpinLock<[u8; 32]> = SpinLock::new(ISN_SECRET_DEFAULT);
+
+/// Whether the secret holds pool bytes. While it does not, it is the published
+/// default plus 32 bits of boot time: usable for ISNs (a counter floor), not
+/// as the key of anything an off-path peer can verify.
+static ISN_SECRET_DRAWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Bumped on every draw: a cookie made under an earlier key fails its MAC.
+static ISN_SECRET_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Replace the ISN secret with pool bytes through `crate::net_random_fill`.
 /// Returns `false`, and leaves the secret as it was, when no seeded source is
 /// installed.
 fn isn_secret_from_pool() -> bool {
+    use core::sync::atomic::Ordering::{Release};
     let mut s = [0u8; 32];
     if !crate::net_random_fill(&mut s) {
         return false;
     }
-    *ISN_SECRET.lock() = s;
+    {
+        let mut k = ISN_SECRET.lock();
+        *k = s;
+        ISN_SECRET_GEN.fetch_add(1, Release);
+        ISN_SECRET_DRAWN.store(true, Release);
+    }
     true
+}
+
+/// Whether the secret is pool-drawn, drawing it now if the pool has been
+/// seeded since `init` (the ring-3 entropy feed lands after the network is up).
+fn isn_secret_ready() -> bool {
+    use core::sync::atomic::Ordering::Acquire;
+    #[cfg(feature = "tcp-isn-static-canary")]
+    { return ISN_SECRET_DRAWN.load(Acquire); }
+    #[cfg(not(feature = "tcp-isn-static-canary"))]
+    { ISN_SECRET_DRAWN.load(Acquire) || isn_secret_from_pool() }
+}
+
+/// Whether SYN cookies may be used: configured, and keyed by pool bytes.
+fn cookies_allowed() -> bool {
+    TCP_SYNCOOKIES && (cfg!(feature = "tcp-cookie-unseeded-canary") || isn_secret_ready())
+}
+
+/// The key and its generation, read together.
+fn isn_key() -> ([u8; 32], u32) {
+    isn_secret_ready();
+    let k = ISN_SECRET.lock();
+    (*k, ISN_SECRET_GEN.load(core::sync::atomic::Ordering::Acquire))
+}
+
+/// Host tests: back to the state of a board whose pool was never seeded.
+#[doc(hidden)]
+pub fn reset_isn_secret() {
+    use core::sync::atomic::Ordering::Release;
+    let mut k = ISN_SECRET.lock();
+    *k = ISN_SECRET_DEFAULT;
+    ISN_SECRET_DRAWN.store(false, Release);
 }
 
 /// Seed the ISN secret from a runtime entropy source. Called once during
@@ -1756,7 +1803,7 @@ static TCP: TcpCell = TcpCell(SpinLock::new(TcpLayer::new()));
 fn generate_isn(src_ip: &IpAddr, dst_ip: &IpAddr, src_port: u16, dst_port: u16) -> (u32, u32) {
     let sp = src_port.to_be_bytes();
     let dp = dst_port.to_be_bytes();
-    let secret = *ISN_SECRET.lock();
+    let (secret, _) = isn_key();
     let mac = azos_crypto::hkdf::hmac_sha256(
         &secret,
         &[src_ip.octets(), &sp[..], dst_ip.octets(), &dp[..]],
@@ -1821,12 +1868,12 @@ fn cookie_period(now: u64) -> u32 {
 /// ISN, the period counter and the MSS index.
 fn cookie_mac(local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16,
               peer_isn: u32, period: u32, mss_idx: u32) -> u32 {
-    let secret = *ISN_SECRET.lock();
+    let (secret, key_gen) = isn_key();
     let mac = azos_crypto::hkdf::hmac_sha256(
         &secret,
         &[b"azos-tcp-syncookie", local.octets(), &lport.to_be_bytes(), remote.octets(),
           &rport.to_be_bytes(), &peer_isn.to_be_bytes(), &period.to_be_bytes(),
-          &[mss_idx as u8]],
+          &[mss_idx as u8], &key_gen.to_be_bytes()],
     );
     u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]) & COOKIE_MAC_MASK
 }
@@ -3916,7 +3963,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             // The third leg of a cookie handshake (RFC 4987 §3.6): the slot is
             // made now, and this segment then goes through it as the first one
             // of the connection, data and all.
-            if TCP_SYNCOOKIES && flags & TCP_SYN == 0
+            if cookies_allowed() && flags & TCP_SYN == 0
                 && cookie_accept(&ip, src_ip, dst_port, src_port, seq, ack_num, peer_win,
                                  ts_in, now).is_some()
             {
@@ -3947,7 +3994,9 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             };
             // Cookies: the half-open slots are all taken, or the table is
             // full. The SYN-ACK is stateless; the slot waits for the third leg.
-            if TCP_SYNCOOKIES
+            // Never while the key is the published default: a cookie anyone
+            // can compute is an accepted connection for any source address.
+            if cookies_allowed()
                 && (half_open >= MAX_HALF_OPEN_PER_LISTENER || !TCP.lock().has_free_slot())
             {
                 let peer_opts = parse_syn_options(data, off);

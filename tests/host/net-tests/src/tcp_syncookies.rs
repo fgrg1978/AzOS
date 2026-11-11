@@ -11,8 +11,39 @@
 
 use super::tcp_options::{last, mss, option, seg, sent, Seg, SACK_PERM, WSCALE};
 use super::tcp_rx::*;
+use super::tcp_rx::begin as tcp_rx_begin;
 use super::{tcp, wire};
 use azos_limits::TCP_MAX_CONNS;
+
+/// A pool seeded with bytes that are not a constant.
+fn seeded_pool(buf: &mut [u8]) -> bool {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(0x5B);
+    }
+    true
+}
+
+/// The serial guard of `tcp_rx::begin`, plus an entropy source that is seeded
+/// (cookies need a secret the pool drew); drops it again with the guard.
+struct Run(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        *super::random::SOURCE.lock().unwrap() = None;
+        tcp::reset_isn_secret();
+    }
+}
+
+fn begin_with(seeded: bool) -> Run {
+    let g = tcp_rx_begin();
+    tcp::reset_isn_secret();
+    *super::random::SOURCE.lock().unwrap() = if seeded { Some(seeded_pool) } else { None };
+    Run(g)
+}
+
+fn begin() -> Run {
+    begin_with(true)
+}
 
 const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
@@ -149,4 +180,47 @@ fn a_cookie_expires_after_two_periods() {
     deliver(&seg(42705, 7704, 0x7400_0001, second.seq.wrapping_add(1), ACK, WIN, &[], &[]));
     assert!(tcp::TcpHandle::accept(7704).is_none(), "200 s: expired");
     assert!(sent().iter().any(|o| o.flags & RST != 0));
+}
+
+/// While the pool has not been seeded the key is the published default: the
+/// listener at its cap reaps its oldest half-open slot instead of answering
+/// with a cookie anyone could compute, and no cookie third leg is accepted.
+#[test]
+fn an_unseeded_listener_reaps_instead_of_minting_a_cookie() {
+    let _g = begin_with(false);
+    let f = flood(7710, 41800);
+    let before = count_in(tcp::TcpState::Established);
+    wire::clear_sent();
+    deliver(&seg(42710, 7710, 0x7300_0000, 0, SYN, WIN, &mss(1460), &[]));
+    let sa = last();
+    assert_eq!(sa.flags & (SYN | ACK), SYN | ACK, "the reaped slot's SYN-ACK");
+    for (pp, isn, sa) in &f {
+        deliver(&seg(*pp, 7710, isn.wrapping_add(1), sa.seq.wrapping_add(1), ACK, WIN, &[], &[]));
+    }
+    assert_eq!(count_in(tcp::TcpState::Established), before + f.len() - 1,
+        "the oldest half-open slot is reaped, not answered with a cookie");
+}
+
+/// The pool is seeded after `init`: the next ISN is keyed by it, not by the
+/// default, and the listener now takes cookies.
+#[test]
+fn a_pool_seeded_after_init_rekeys_the_isn_and_enables_cookies() {
+    let _g = begin_with(false);
+    let dial = || {
+        for idx in 0..TCP_MAX_CONNS { tcp::close(idx); tcp::close(idx); }
+        wire::clear_sent();
+        assert!(tcp::connect(PEER_IP, 7711, 47711) >= 0);
+        sent().iter().find(|o| o.flags & SYN != 0).expect("a SYN").seq
+    };
+    let unseeded = dial();
+    *super::random::SOURCE.lock().unwrap() = Some(seeded_pool);
+    let late = dial();
+    tcp::reset_isn_secret();
+    let reference = dial();
+    assert_ne!(late, unseeded, "the ISN is still keyed by the default after the pool was seeded");
+    assert_eq!(late, reference, "the late draw is the same key an init-time draw gives");
+    let f = flood(7712, 41820);
+    let synack = syn(7712, 42712, 0x7400_0000, &mss(1460));
+    flood_intact(7712, &f);
+    let _ = synack;
 }
