@@ -1,0 +1,117 @@
+//! Kani harnesses over the shipped estop.rs (`cargo kani`, gate row
+//! "proof: e-stop latch"). The latch word is checked from ANY starting word;
+//! the bound is the number of operations in a run (`OPS`).
+
+use crate::model::{self, Op};
+use crate::estop::ReleaseTarget;
+
+/// Operations per run; a run is every sequence of this length.
+const OPS: usize = 3;
+
+fn any_op() -> Op {
+    match kani::any::<u8>() % 3 {
+        0 => Op::Activate,
+        1 => Op::ReleaseIf { seen: kani::any(), race: kani::any() },
+        _ => Op::Release,
+    }
+}
+
+/// The release stamps the clock; the proofs hold for any reading.
+#[allow(dead_code)]
+fn now_any() -> u64 {
+    kani::any()
+}
+
+fn any_target() -> ReleaseTarget {
+    if kani::any() {
+        ReleaseTarget::Latch
+    } else {
+        ReleaseTarget::Hold { kind: kani::any(), subject: kani::any() }
+    }
+}
+
+/// The signature check is abstracted to a coin: the proofs hold whether it
+/// accepts or refuses, which is every behaviour a peer can cause.
+#[allow(dead_code)]
+fn sig_verify_any(_key: &[u8; 32], _sig: &[u8; 64], _msg: &[u8]) -> bool {
+    kani::any()
+}
+
+// P1, P2, P3
+/// Any sequence of latch events and releases (with a raced latch event inside
+/// any release) from any starting word keeps every property of `model::step`.
+#[kani::proof]
+#[kani::stub(beh_test_drivers::timebase::now, now_any)]
+#[kani::unwind(5)]
+fn latch_holds_under_any_interleaving() {
+    model::start(kani::any());
+    for _ in 0..OPS {
+        model::step(any_op());
+    }
+}
+
+// P2
+/// A release for an older arming never clears a newer latch: read the word,
+/// let any number of latch events land, release with the old word.
+#[kani::proof]
+#[kani::stub(beh_test_drivers::timebase::now, now_any)]
+#[kani::unwind(5)]
+fn release_for_an_older_arming_is_refused() {
+    let start: u32 = kani::any();
+    model::start(start);
+    let seen = crate::estop::estop_state();
+    let landed: u8 = kani::any();
+    kani::assume(landed >= 1 && landed <= 3);
+    for _ in 0..landed {
+        model::step(Op::Activate);
+    }
+    model::step(Op::ReleaseIf { seen, race: false });
+    assert!(model::armed(crate::estop::estop_state()), "P2: the newer latch was cleared");
+}
+
+// P3
+/// The counter advances by exactly one per latch event, modulo 2^31, from any
+/// word: strictly up except the single wrap from 2^31-1 to 0.
+#[kani::proof]
+fn arming_counter_is_monotonic_modulo_2_31() {
+    let start: u32 = kani::any();
+    model::start(start);
+    crate::estop::estop_activate();
+    let after = crate::estop::estop_state();
+    let (c0, c1) = (model::counter(start), model::counter(after));
+    if c0 == (1 << model::COUNTER_BITS) - 1 {
+        assert_eq!(c1, 0, "P3: the wrap goes to 0");
+    } else {
+        assert_eq!(c1, c0 + 1, "P3: the counter is strictly monotonic");
+    }
+    assert!(model::armed(after));
+}
+
+// P4
+/// An accepted warrant is spent: a second one with a nonce not strictly newer
+/// is refused, for either target, with any signature.
+#[kani::proof]
+#[kani::stub(azos_crypto::ed25519::sig_verify, sig_verify_any)]
+#[kani::unwind(40)]
+fn an_accepted_warrant_cannot_be_replayed() {
+    model::provision_key(&[1u8; 32]);
+    model::replay_is_refused(any_target(), kani::any(), &kani::any(), any_target(), kani::any(), &kani::any());
+}
+
+// P4
+/// One nonce buys one release.
+#[kani::proof]
+#[kani::stub(azos_crypto::ed25519::sig_verify, sig_verify_any)]
+#[kani::unwind(40)]
+fn one_nonce_buys_one_release() {
+    model::provision_key(&[1u8; 32]);
+    model::one_nonce_buys_one_release(any_target(), any_target(), kani::any(), &kani::any());
+}
+
+// P4
+/// With no key provisioned, every release is refused.
+#[kani::proof]
+#[kani::unwind(40)]
+fn no_key_means_no_release() {
+    model::no_key_refuses_everything(any_target(), kani::any(), &kani::any());
+}
