@@ -1825,3 +1825,28 @@ fn a_wheel_wired_again_without_slot_ext_keeps_its_capabilities() {
     let pid = azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_PID_TARGET);
     assert!(crate::khost::admit(key::MOTOR, s.tid, old, pid).is_ok(), "the capability of a wheel wired again, with no stamp to tell");
 }
+
+/// Cost of `khost::admit` for a hosted call through a plain capability
+/// (`cargo test --release admit_cost -- --ignored --nocapture`): ns a call,
+/// best of five runs of 200,000.
+#[test]
+#[ignore]
+fn admit_cost() {
+    use azos_devif::ConfigIdl as C;
+    let _g = serial();
+    let s = scene();
+    let ep = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::CONFIG, 0).expect("grant").raw().0;
+    let motor = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant").raw().0;
+    let mh = azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_SPEED);
+    let mut best = [f64::MAX; 2];
+    for _ in 0..5 {
+        for (k, (key, ep, hdr)) in [(key::CONFIG, ep, config_hdr(C::OP_GET)), (key::MOTOR, motor, mh)].into_iter().enumerate() {
+            let t = std::time::Instant::now();
+            for _ in 0..200_000 {
+                std::hint::black_box(crate::khost::admit(key, s.tid, ep, std::hint::black_box(hdr)).is_ok());
+            }
+            best[k] = best[k].min(t.elapsed().as_nanos() as f64 / 200_000.0);
+        }
+    }
+    eprintln!("ADMIT_COST config.get {:.1} ns, motor.speed {:.1} ns", best[0], best[1]);
+}

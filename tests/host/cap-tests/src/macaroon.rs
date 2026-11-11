@@ -353,9 +353,9 @@ fn a_hosted_call_still_meets_every_other_caveat() {
     for _ in 0..3 {
         assert_eq!(hosted_resolve(&t, h), Ok(7), "the resolve charges nothing: the op is not known yet");
     }
-    assert_eq!(t.charge_hosted(h, false, false), Ok(()));
-    assert_eq!(t.charge_hosted(h, false, false), Ok(()));
-    assert_eq!(t.charge_hosted(h, false, false), Err(CapError::Revoked), "the third call is past the quota");
+    assert_eq!(t.charge_hosted(h, || false, || false), Ok(()));
+    assert_eq!(t.charge_hosted(h, || false, || false), Ok(()));
+    assert_eq!(t.charge_hosted(h, || false, || false), Err(CapError::Revoked), "the third call is past the quota");
     let (e, eh) = table_with(with_caveats(&[(caveat::OP_MASK, 0b10), (caveat::EXPIRY, 0)]));
     assert_eq!(hosted_resolve(&e, eh), Err(CapError::Revoked), "a lapsed deadline");
     let (n, nh) = table_with(with_caveats(&[(caveat::OP_MASK, 0b10), (caveat::NODE, 1)]));

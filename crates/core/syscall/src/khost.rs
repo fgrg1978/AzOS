@@ -278,16 +278,15 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
     let op = azos_idl::header_op(header);
     // One read of the table for the mask, the charge and the caller.
     let who = azos_ipc::cap_store::read_table(tid, |t| {
-        let ops = t.hosted_op_mask(h);
-        if ops != u64::MAX && (op == 0 || op >= 64 || ops >> op & 1 == 0) {
+        let v = t.hosted_view(h)?;
+        if v.ops != u64::MAX && (op == 0 || op >= 64 || v.ops >> op & 1 == 0) {
             return Some(Err(azos_ipc::cap::CapError::MissingPerms));
         }
-        let (_, rights, _) = t.peek_raw(h)?;
+        let ext = v.ext;
         // The device behind the badge is the one the capability was granted
-        // for: a wheel initialised again, a controller withdrawn and
-        // registered anew, is a new device (`azos_common::devgen`).
-        let ext = t.ext_of(h)?;
-        if device_moved(key, &ext) && !cfg!(feature = "device-gen-unchecked-canary") {
+        // for: a wheel initialised again is a new device
+        // (`azos_common::devgen`), asked only of the interfaces that have them.
+        if azos_common::devgen::tracked(key) && device_moved(key, &ext) && !cfg!(feature = "device-gen-unchecked-canary") {
             // A stop must still reach the wheel through a capability of the
             // wheel as it was: the ops that can be one pass, recorded, and the
             // effect gate refuses what is not toward rest (`device_stale`,
@@ -299,13 +298,16 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
         }
         // The quota is spent here, where the op is known: an op the IDL
         // declares idempotent takes nothing, and an interface whose effects
-        // are charged one by one (`per_effect`) takes nothing
-        // for the call. Everything else takes one use.
-        let idempotent = row(key).is_some_and(|r| (r.idempotent)(op));
-        if let Err(e) = t.charge_hosted(h, idempotent, per_effect(key, op)) {
-            return Some(Err(e));
+        // are charged one by one (`per_effect`) takes nothing for the call.
+        // Everything else takes one use. Asked only of a capability whose
+        // warrant has a gate, and the table row is looked up only then.
+        if v.gated {
+            let idempotent = || row(key).is_some_and(|r| (r.idempotent)(op));
+            if let Err(e) = t.charge_hosted_gated(h, idempotent, || per_effect(key, op)) {
+                return Some(Err(e));
+            }
         }
-        Some(Ok(Caller { tid, badge: ext.badge, rights, ep: ep_raw }))
+        Some(Ok(Caller { tid, badge: ext.badge, rights: v.rights, ep: ep_raw }))
     });
     let who = who.flatten().unwrap_or(Err(azos_ipc::cap::CapError::Stale));
     if let Err(e) = who {

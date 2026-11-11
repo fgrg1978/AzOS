@@ -36,6 +36,13 @@ pub const KEY_PWM: u16 = 10;
 /// The host key of the Motor interface (`azos_devif::key::MOTOR`).
 pub const KEY_MOTOR: u16 = 11;
 
+/// Is `key` an interface whose devices have a generation? A call through any
+/// other key never looks at the table.
+#[inline(always)]
+pub const fn tracked(key: u16) -> bool {
+    matches!(key, KEY_GPIO | KEY_PWM | KEY_MOTOR)
+}
+
 /// Devices the table can hold.
 pub const SLOTS: usize = 64;
 

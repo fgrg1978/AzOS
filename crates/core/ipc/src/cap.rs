@@ -1252,6 +1252,25 @@ pub mod quota {
     }
 }
 
+/// A closure that answers `b`, for the eager canary.
+#[inline(always)]
+fn alloc_free_bool(b: bool) -> impl FnOnce() -> bool {
+    move || b
+}
+
+/// What `khost::admit` reads of a capability ([`CapTable::hosted_view`]).
+#[derive(Clone, Copy, Debug)]
+pub struct HostedView {
+    /// The rights, as a use resolves them.
+    pub rights: CapPerms,
+    /// The extension word.
+    pub ext: CapExt,
+    /// The op mask: all ones when the warrant has none.
+    pub ops: u64,
+    /// The warrant has a deadline or a caveat (the slot word's gate flag).
+    pub gated: bool,
+}
+
 /// What a check of a slot's warrant is for.
 #[derive(Clone, Copy)]
 enum Probe {
@@ -2564,6 +2583,37 @@ impl CapTable {
         self.resolve(cap, need, Probe::Hosted, false)
     }
 
+    /// Everything `khost::admit` reads of the endpoint capability `handle`
+    /// names, from one load of its slot word: the rights, the extension word,
+    /// the op mask ([`hosted_op_mask`](Self::hosted_op_mask)) and whether the
+    /// warrant has a gate. `None` for a handle that is not live. The slot is
+    /// looked up once, where the three reads it replaces looked it up three
+    /// times.
+    #[inline(always)]
+    pub fn hosted_view(&self, handle: CapHandle) -> Option<HostedView> {
+        use core::sync::atomic::{fence, Ordering};
+        let i = handle.slot() as usize;
+        let cell = azos_limits::nospec::get(&self.slots, i)?;
+        let w = cell.word();
+        if !CapSlotCell::w_occupied(w) || CapSlotCell::w_generation(w) != handle.generation() {
+            return None;
+        }
+        let gated = CapSlotCell::w_expires(w);
+        let ext = match self.ext.get(i) {
+            None => CapExt::NONE,
+            Some(e) => {
+                let x = e.load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
+                if cell.word() != w {
+                    return None;
+                }
+                CapExt::decode(x)
+            }
+        };
+        let ops = if gated { self.hosted_op_mask(handle) } else { u64::MAX };
+        Some(HostedView { rights: CapSlotCell::w_perms(w), ext, ops, gated })
+    }
+
     /// The IDL ops (bit n = op n of the interface, counted from 1) a call
     /// through the endpoint capability `handle` may name: every `OP_MASK`
     /// caveat of its warrant, intersected. All ones for a capability with
@@ -3018,10 +3068,44 @@ impl CapTable {
     /// quota: it changes nothing a quota would be spent on. An interface whose
     /// effects are charged one by one ([`charge_effect`](Self::charge_effect))
     /// takes nothing here either (`per_effect`). Every other op takes one use.
-    #[inline]
-    pub fn charge_hosted(&self, handle: CapHandle, idempotent: bool, per_effect: bool) -> Result<(), CapError> {
+    #[inline(always)]
+    pub fn charge_hosted(
+        &self,
+        handle: CapHandle,
+        idempotent: impl FnOnce() -> bool,
+        per_effect: impl FnOnce() -> bool,
+    ) -> Result<(), CapError> {
+        // A capability with no warrant gate has no quota: one test of the slot
+        // word, and the two questions below are never asked.
+        // Canary `quota-hosted-eager-canary`: both are asked first, as when they
+        // were looked up for every call.
+        let (idempotent, per_effect) = if cfg!(feature = "quota-hosted-eager-canary") {
+            let (i, p) = (idempotent(), per_effect());
+            (alloc_free_bool(i), alloc_free_bool(p))
+        } else {
+            return if !CapSlotCell::w_expires(self.slot_word(handle)) {
+                Ok(())
+            } else {
+                self.charge_hosted_gated(handle, idempotent, per_effect)
+            };
+        };
+        if !CapSlotCell::w_expires(self.slot_word(handle)) {
+            return Ok(());
+        }
+        self.charge_hosted_gated(handle, idempotent, per_effect)
+    }
+
+    /// [`charge_hosted`](Self::charge_hosted) for a capability the caller has
+    /// seen carries the gate flag ([`HostedView::gated`]).
+    #[inline(always)]
+    pub fn charge_hosted_gated(
+        &self,
+        handle: CapHandle,
+        idempotent: impl FnOnce() -> bool,
+        per_effect: impl FnOnce() -> bool,
+    ) -> Result<(), CapError> {
         // Canary `quota-idempotent-charged-canary`: a query is charged like any op.
-        if (idempotent && !cfg!(feature = "quota-idempotent-charged-canary")) || per_effect {
+        if (idempotent() && !cfg!(feature = "quota-idempotent-charged-canary")) || per_effect() {
             return Ok(());
         }
         self.charge_use(handle)

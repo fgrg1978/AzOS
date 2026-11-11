@@ -159,12 +159,12 @@ fn an_idempotent_op_is_not_charged() {
     let _g = wguard();
     let (t, h) = table_with(&[(caveat::QUOTA, quota::count(1))]);
     for _ in 0..10 {
-        assert_eq!(t.charge_hosted(h, true, false), Ok(()), "a query takes nothing");
+        assert_eq!(t.charge_hosted(h, || true, || false), Ok(()), "a query takes nothing");
     }
-    assert_eq!(t.charge_hosted(h, false, true), Ok(()), "per-effect interface: the call is free");
-    assert_eq!(t.charge_hosted(h, false, false), Ok(()), "the one use is still there");
-    assert_eq!(t.charge_hosted(h, false, false), Err(CapError::Revoked));
-    assert_eq!(t.charge_hosted(h, true, false), Ok(()), "a query is not refused by a spent quota either");
+    assert_eq!(t.charge_hosted(h, || false, || true), Ok(()), "per-effect interface: the call is free");
+    assert_eq!(t.charge_hosted(h, || false, || false), Ok(()), "the one use is still there");
+    assert_eq!(t.charge_hosted(h, || false, || false), Err(CapError::Revoked));
+    assert_eq!(t.charge_hosted(h, || true, || false), Ok(()), "a query is not refused by a spent quota either");
 }
 
 /// The first resolve of a call (`get_call`) neither charges nor refuses a
@@ -289,4 +289,25 @@ fn a_badged_mint_takes_the_sources_quota() {
     assert_eq!((arg(m), arg(h)), (5, 0));
     assert_eq!(t.mint_badged_issued(1, h, 8, CapPerms::WRITE, 0, &Caveats::NONE, 0), Err(CapError::Revoked));
     let _ = Cap::<Endpoint>::from_raw(m);
+}
+
+/// What a hosted call asks of a capability with no warrant gate is one test of
+/// its slot word: the two questions `charge_hosted` carries as closures (is the
+/// op idempotent, is it charged per effect) are never asked, and
+/// `hosted_view` reads what `admit` needs from one slot lookup, equal to the
+/// three reads it replaces.
+/// **Canary** (`quota-hosted-eager-canary`): both are asked first.
+#[test]
+fn a_call_through_a_capability_with_no_gate_asks_nothing() {
+    let _g = wguard();
+    let (plain, ph) = table_with(&[]);
+    assert_eq!(plain.charge_hosted(ph, || panic!("asked"), || panic!("asked")), Ok(()));
+    let v = plain.hosted_view(ph).expect("live");
+    assert_eq!((v.gated, v.ops, Some(v.ext)), (false, u64::MAX, plain.ext_of(ph)));
+    assert_eq!(Some((v.rights, v.ext)), plain.peek_raw(ph).map(|(_, p, _)| p).zip(plain.ext_of(ph)));
+    let (gated, gh) = table_with(&[(caveat::OP_MASK, 0b110), (caveat::QUOTA, quota::count(1))]);
+    let g = gated.hosted_view(gh).expect("live");
+    assert_eq!((g.gated, g.ops), (true, gated.hosted_op_mask(gh)));
+    assert_eq!(g.ops, 0b110);
+    assert_eq!(gated.hosted_view(CapHandle::pack(ty::PORT, 9, 200)).map(|v| v.gated), None, "not live");
 }
