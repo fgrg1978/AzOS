@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # tools/lint/lx_limits.py: the ceilings of Documentation/lx-limits.md, <name><TAB><ceiling>.
 # Raising one is a reviewed change. emul_lines: all files under crates/drivers/lx/emul/src;
-# host_abi_symbols: symbols of crates/drivers/lx/HOST_ABI; server_lines: lxsrv/src plus lxrt/src.
+# host_abi_symbols: symbols of crates/drivers/lx/HOST_ABI;
+# glue_exports: EXPORT_SYMBOL* lines of crates/drivers/lx/glue (what lxbase.ko exports); server_lines: lxsrv/src plus lxrt/src.
 emul_lines	9860
 host_abi_symbols	8
+glue_exports	10
 server_lines	1915

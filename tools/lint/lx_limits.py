@@ -7,6 +7,9 @@ Documentation/lx-limits.md.
   * line ceilings: crates/drivers/lx/emul/src, and userspace/services/lxsrv/src
     plus userspace/services/lxrt/src, against tools/lint/lx_limits.tsv;
   * the number of symbols in crates/drivers/lx/HOST_ABI against its ceiling;
+  * the number of symbols lxbase.ko exports (the `EXPORT_SYMBOL*` lines of the
+    glue Kbuild builds, crates/drivers/lx/glue, bench modules apart), which with
+    HOST_ABI is the whole surface a module sees, against its ceiling;
   * the server's `host_abi` table (lxsrv main.rs) names exactly the HOST_ABI
     symbols, and no emul source names an `lxh_` symbol HOST_ABI lacks. (The emul
     crate is Rust and does not import C symbols, so `lxh_` is the only
@@ -28,8 +31,12 @@ REPO = azos_tools.ROOT
 TSV = "tools/lint/lx_limits.tsv"
 HOST_ABI = "crates/drivers/lx/HOST_ABI"
 EMUL = "crates/drivers/lx/emul/src"
+GLUE = "crates/drivers/lx/glue"
+GLUE_SKIP = ("bench",)
 SERVER = ("userspace/services/lxsrv/src", "userspace/services/lxrt/src")
 TABLE = "userspace/services/lxsrv/src/main.rs"
+EXPORT = re.compile(r"^[ \t]*EXPORT_SYMBOL(?:_GPL|_NS|_NS_GPL)?[ \t]*\(", re.M)
+C_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 LXH = re.compile(r"\blxh_[A-Za-z0-9_]+")
 ARM = re.compile(r'\bb"([A-Za-z0-9_]+)"\s*=>')
 
@@ -48,6 +55,18 @@ def read(path):
 
 def line_count(repo, roots):
     return sum(read(p).count("\n") for r in roots for p in rs_files(repo, r))
+
+
+def glue_exports(repo):
+    """Symbols lxbase.ko exports: one per EXPORT_SYMBOL* line of the glue's C, comments dropped."""
+    n = 0
+    for dirpath, dirs, names in os.walk(os.path.join(repo, GLUE)):
+        if dirpath == os.path.join(repo, GLUE):
+            dirs[:] = [d for d in dirs if d not in GLUE_SKIP]
+        for name in names:
+            if name.endswith((".c", ".h")):
+                n += len(EXPORT.findall(C_COMMENT.sub("", read(os.path.join(dirpath, name)))))
+    return n
 
 
 def host_abi(repo):
@@ -70,6 +89,7 @@ def check(repo, ceilings):
     measured = {
         "emul_lines": line_count(repo, [EMUL]),
         "host_abi_symbols": len(abi),
+        "glue_exports": glue_exports(repo),
         "server_lines": line_count(repo, SERVER),
     }
     for name, got in measured.items():
@@ -111,7 +131,14 @@ def self_test():
         emul = os.path.join(tmp, EMUL, "x.rs")
         with open(emul, "w") as f:
             f.write("// lxh_ghost in a comment\nfn f() { lxh_a(); }\n")
-        ok = {"emul_lines": 10, "host_abi_symbols": 2, "server_lines": 10}
+        os.makedirs(os.path.join(tmp, GLUE, "bench"))
+        glue = os.path.join(tmp, GLUE, "lxbase.c")
+        with open(glue, "w") as f:
+            f.write("/* EXPORT_SYMBOL(in_a_comment); */\n// EXPORT_SYMBOL(also_not);\n"
+                    "EXPORT_SYMBOL(kfree);\nEXPORT_SYMBOL_GPL(crc32_le);\nint x; EXPORT_SYMBOL(not_at_line_start);\n")
+        with open(os.path.join(tmp, GLUE, "bench", "b.c"), "w") as f:
+            f.write("EXPORT_SYMBOL(a_bench_module);\n")
+        ok = {"emul_lines": 10, "host_abi_symbols": 2, "glue_exports": 2, "server_lines": 10}
         errors, m = check(tmp, ok)
         if errors:
             return f"a tree inside its ceilings failed: {errors}"
@@ -121,6 +148,19 @@ def self_test():
         errors, _ = check(tmp, {**ok, "host_abi_symbols": 1})
         if not any("host_abi_symbols" in e for e in errors):
             return f"a lowered symbol ceiling passed: {errors}"
+        errors, m = check(tmp, ok)
+        if m["glue_exports"] != 2:
+            return f"the glue count is {m['glue_exports']}, want 2 (comments and bench modules do not count)"
+        errors, _ = check(tmp, {**ok, "glue_exports": 1})
+        if not any("glue_exports" in e and "over" in e for e in errors):
+            return f"a lowered glue ceiling passed: {errors}"
+        with open(glue, "a") as f:
+            f.write("EXPORT_SYMBOL(one_more);\n")
+        errors, _ = check(tmp, ok)
+        if not any("glue_exports" in e and "over" in e for e in errors):
+            return f"an export added past the ceiling passed: {errors}"
+        with open(glue, "w") as f:
+            f.write("EXPORT_SYMBOL(kfree);\nEXPORT_SYMBOL_GPL(crc32_le);\n")
         errors, _ = check(tmp, {**ok, "server_lines": 0})
         if not any("server_lines" in e for e in errors):
             return f"a lowered server ceiling passed: {errors}"
@@ -145,7 +185,7 @@ def main():
         if why:
             print(f"lx_limits self-test FAILED: {why}")
             return 1
-        print("lx_limits self-test: ok (lowered ceilings, unlisted lxh_ symbol and table drift flagged)")
+        print("lx_limits self-test: ok (lowered ceilings, an export past the glue ceiling, unlisted lxh_ symbol and table drift flagged)")
         return 0
     errors, m = check(REPO, load_ceilings(os.path.join(REPO, TSV)))
     for e in errors:

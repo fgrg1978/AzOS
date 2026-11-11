@@ -28,6 +28,13 @@ commit message. The server's `host_abi` table in
 `userspace/services/lxsrv/src/main.rs` must list exactly the same names, and no
 emul source may name an `lxh_` symbol that HOST_ABI lacks.
 
+What a module sees is the host ABI plus everything `lxbase.ko` exports: the Linux
+symbols of the glue (`crates/drivers/lx/glue`, built by Kbuild). The lint counts the
+`EXPORT_SYMBOL`, `EXPORT_SYMBOL_GPL` and `_NS` lines of the glue's C (comments
+and the `bench/` modules apart) as `glue_exports`, so the emulated Linux surface
+cannot grow behind the seven host-ABI names. A new export is a reviewed change
+that names the driver that needs it.
+
 ## Ceilings
 
 Measured on 2026-11-11, ceiling = measured plus about 15 %:
@@ -36,6 +43,7 @@ Measured on 2026-11-11, ceiling = measured plus about 15 %:
 | --- | --- | --- |
 | Lines of `crates/drivers/lx/emul/src` (all files) | 8573 | 9860 |
 | Symbols in `crates/drivers/lx/HOST_ABI` | 7 | 8 |
+| `EXPORT_SYMBOL*` lines of `crates/drivers/lx/glue` (what `lxbase.ko` exports) | 9 | 10 |
 | Lines of `userspace/services/lxsrv/src` and `userspace/services/lxrt/src` | 1664 | 1915 |
 
 Raising a ceiling is a reviewed change that says what the new lines buy and which
