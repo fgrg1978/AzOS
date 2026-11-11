@@ -56,6 +56,8 @@ telemetry-ring-canary = []
 decision-sink-drop-silent = []
 # logger.rs's decision-sink admission canary: every receipt is an ordinary record.
 decision-refusal-ordinary-canary = []
+# Gate canary (host suite `actuation-tests`): a refused e-stop clear leaves no decision record per refusal (only the metered flight record).
+estop-refusal-metered-canary = []
 # estop.rs's unrecorded-release gate canary: a known value, never enabled by default.
 estop-unrecorded-canary = []
 # estop_line.rs's gate canary: a known value, never enabled by default.

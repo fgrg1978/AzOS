@@ -13834,6 +13834,8 @@ host_job host_canary_row "decisions: sink drop silent canary" actuation-tests de
     a_refusal_the_recorder_cannot_take_is_counted_and_reported
 host_job host_canary_row "decisions: safety receipt reserve canary" actuation-tests decision-refusal-ordinary-canary \
     a_safety_refusal_uses_the_reserve_with_the_queue_at_its_limit
+host_job host_canary_row "estop: refused clears are records canary" actuation-tests estop-refusal-metered-canary \
+    every_refused_clear_is_a_decision_record
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back

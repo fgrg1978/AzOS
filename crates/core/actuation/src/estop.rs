@@ -134,7 +134,25 @@ static ESTOP_REFUSED_CLEARS: core::sync::atomic::AtomicU32 =
 /// the reasoning.
 pub fn note_refused_estop_clear() -> Option<u32> {
     let prior = ESTOP_REFUSED_CLEARS.fetch_add(1, Ordering::Relaxed);
+    // Every refusal is a decision record, so `why` lists each one (the ring);
+    // the metered one below is also the durable receipt. The recorder's own
+    // metering (1, 10, 100, ...) is about the flight record, not about what the
+    // operator can ask afterwards. The cause stays off the wire.
+    if !cfg!(feature = "estop-refusal-metered-canary") {
+        azos_decision::record(
+            azos_decision::Rule::EstopRelease,
+            azos_decision::Verdict::Deny,
+            0,
+            [RELEASE_CAUSE_REFUSED_CLEAR, prior.saturating_add(1) as u64, 0],
+        );
+    }
     if refusal_is_worth_recording(prior) {
+        azos_decision::record_receipt(
+            azos_decision::Rule::EstopRelease,
+            azos_decision::Verdict::Refuse,
+            0,
+            [RELEASE_CAUSE_REFUSED_CLEAR, prior.saturating_add(1) as u64, 0],
+        );
         Some(prior.saturating_add(1))
     } else {
         None
@@ -358,6 +376,10 @@ pub const RELAX_MSG_LEN: usize = RELAX_CONTEXT.len() + RELEASE_DEVICE_ID_BYTES +
 /// `Rule::EstopRelease` cause: a relaxation came without a valid warrant. The
 /// receipt's two words are the frame kind and its first body byte.
 pub const RELEASE_CAUSE_UNSIGNED_RELAX: u64 = 5;
+/// `Rule::EstopRelease` cause: a PKT_MODE did not clear the latch (no valid
+/// proof, or not the reset id). The receipt's words are the cause, the
+/// refusal's ordinal since the latch armed (the floor field) and 0.
+pub const RELEASE_CAUSE_REFUSED_CLEAR: u64 = 6;
 
 /// Ed25519 signature length, re-exported so callers (the two `crates/domains/robot/safety-core/src/frames.rs`
 /// dispatch sites) do not need to depend on `azos_crypto` directly just

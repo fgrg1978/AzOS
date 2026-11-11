@@ -67,6 +67,8 @@ mod deadline;
 #[cfg(test)]
 mod decision_sink;
 #[cfg(test)]
+mod estop_refusal;
+#[cfg(test)]
 mod soc_kinds;
 
 // Receipt index (B3), fed by the effect gate.

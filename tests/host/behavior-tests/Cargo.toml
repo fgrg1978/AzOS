@@ -14,6 +14,8 @@ rt-flush-canary = []
 # logger.rs's decision-sink gate canary: a known value, never enabled here (the canary row is in actuation-tests).
 decision-sink-drop-silent = []
 decision-refusal-ordinary-canary = []
+# Gate canary (host suite `actuation-tests`): a refused e-stop clear leaves no decision record per refusal (only the metered flight record).
+estop-refusal-metered-canary = []
 # Gate canaries only (host suite `behavior-tests`): the replay does not end its
 # walk at a file's state records; a rotation leaves the latch out of the new
 # file's state records; the replay takes the last name, not the newest serial,

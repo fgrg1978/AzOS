@@ -80,6 +80,8 @@ decision-sink-drop-silent = []
 # Gate canary (host suite `actuation-tests`): every durable decision receipt is
 # admitted as an ordinary record, never into the safety reserve.
 decision-refusal-ordinary-canary = []
+# Gate canary (host suite `actuation-tests`): a refused e-stop clear leaves no decision record per refusal (only the metered flight record).
+estop-refusal-metered-canary = []
 # Gate canary only (host suite `behavior-tests`): the telemetry encoders push
 # into the flight recorder's queues instead of the record region's, so a flood of
 # telemetry takes the queues' room and the telemetry tests must go red.
