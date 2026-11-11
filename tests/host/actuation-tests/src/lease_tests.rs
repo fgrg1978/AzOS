@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Effect leases (`crates/core/actuation/src/lease.rs`): the table alone, no gate.
 //! Canary `lease-never-expires-canary`: a lapsed lease is never fired, so
 //! `a_lease_lapses_one_tick_after_its_period` must go red.
