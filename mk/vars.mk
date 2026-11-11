@@ -829,6 +829,14 @@ define require_board_key
 	@$(BOARD_KEYCHECK) key "$(BOARD_TOPOLOGY_KEY)" tools/keys/test_pub.bin || { echo "[$(1)] refusing: a board image is a BUILD_TYPE_RELEASE build and BUILD_TYPE_RELEASE refuses the TEST signing key; TOPOLOGY_PUBKEY_PATH names the TEST key (tools/keys/test_pub.bin or a copy of it). Name the fleet's own public key, or build the vf2 development image with BUILD_TYPE=DEV."; exit 1; }
 endef
 
+# A release board kernel trusts the fleet's update key (crates/core/ota/build.rs
+# embeds PROD_PUBKEY_PATH, default tools/keys/prod_pub.bin): it must be there,
+# 32 bytes and not zero (tools/sign/check_prod_key.sh), or the image would trust
+# nothing without saying so. A development image (BUILD_TYPE=DEV) is not asked.
+define require_prod_key
+	$(if $(BOARD_DEV),,@bash tools/sign/check_prod_key.sh "$(or $(PROD_PUBKEY_PATH),tools/keys/prod_pub.bin)" >/dev/null || { echo "[$(1)] refusing: no usable fleet update key (PROD_PUBKEY_PATH, default tools/keys/prod_pub.bin); build the development image with BUILD_TYPE=DEV."; exit 1; })
+endef
+
 # The board volume is SIGNED, so it also needs the private half:
 # TOPOLOGY_PRIVKEY_PATH (a 32-byte Ed25519 seed). It signs CONFIG.SIG and the
 # ML data files' .SIG sidecars. Refused when it is missing, is not the private

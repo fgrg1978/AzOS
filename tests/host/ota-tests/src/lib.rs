@@ -20,6 +20,13 @@ mod update_tests;
 #[cfg(test)]
 mod boot_trust_tests;
 
+// The release-key policy of the build scripts (`crates/core/ota/release_key.rs`).
+#[path = "../../../../crates/core/ota/release_key.rs"]
+pub mod release_key;
+
+#[cfg(test)]
+mod release_key_tests;
+
 // The hardware floor backend (Kconfig OTA_FLOOR_TPM_NV): pure, same pattern.
 #[path = "../../../../crates/core/ota/src/floor.rs"]
 pub mod floor;

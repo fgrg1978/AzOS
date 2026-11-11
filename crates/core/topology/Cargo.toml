@@ -22,6 +22,9 @@ azos_energy = { workspace = true, optional = true }
 # host without writing the decision record. The host test
 # `a_move_leaves_exactly_one_record` must go red.
 placement-norecord-canary = []
+# The release-key policy `build.rs` includes from azos_ota (`release_key.rs`); the host
+# suite of the policy is tests/host/ota-tests.
+update-canary-release-key = []
 # L0: the `LXSRV.ELF` row (start = true, READ on the entropy pool only). Off by
 # default: the default topology names no Linux server.
 lx-server = []

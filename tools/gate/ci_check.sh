@@ -95,7 +95,9 @@ export TOPOLOGY_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_pub.bin"
 # also when its path is given (crates/core/topology/build.rs compares the
 # bytes). A throwaway, non-test Ed25519 pair, kept under build/ (gitignored)
 # so the release kernels stay cached between runs and made once per worktree;
-# never a key from tools/keys. Dev builds keep the test key above. The release
+# never a key from tools/keys. It is also the fleet update key (PROD_PUBKEY_PATH)
+# those builds name: a release image without one is refused (crates/core/ota/build.rs).
+# Dev builds keep the test key above. The release
 # boot rows sign their volumes with the private half (`product_gatekey_disk`).
 GATE_RELEASE_PRIV="$AZOS_OUT/build/gate-keys/release_priv.bin"
 GATE_RELEASE_PUB="$AZOS_OUT/build/gate-keys/release_pub.bin"
@@ -467,7 +469,7 @@ build_board() { # build_board <label> <board> [<rustflags>] [<target> <linker>]
     if [ -n "$target" ]; then
         tflags=(--target "$target" -p azos_kernel); tenv=("CARGO_TARGET_DIR=$AZOS_OUT/target/board-${feat}")
     fi
-    out="$(env ${tenv[@]+"${tenv[@]}"} TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$AZOS_OUT/target/board-${feat}/${feat}.config" \
+    out="$(env ${tenv[@]+"${tenv[@]}"} TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$AZOS_OUT/target/board-${feat}/${feat}.config" \
            RUSTFLAGS="-C link-arg=-T$ld $isa" "$CARGO" build --release ${tflags[@]+"${tflags[@]}"} \
            --config "build.rustflags=['-C','link-arg=-T$ld']" 2>&1)"; rc=$?
     # The exit status counts here too, as in `build`. Warnings do too, as of
@@ -12064,7 +12066,7 @@ build_board "rpi5 (+linker)"      rpi5 "$RPI5_ISA" aarch64-unknown-none-softfloa
 # `fleet_config` for why it does not use `make build-fleet`.
 if fleet_config; then
     fail_before=$FAIL
-    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$FLEET_CONFIG" CARGO_TARGET_DIR="$FLEET_DIR" RUSTFLAGS="$FLEET_RUSTFLAGS" \
+    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$FLEET_CONFIG" CARGO_TARGET_DIR="$FLEET_DIR" RUSTFLAGS="$FLEET_RUSTFLAGS" \
         build "fleet (+linker)" --release
     fleet_config_applied
     # A skipped row (CI_TIER=rows) leaves FAIL alone too: only a build that
@@ -12076,7 +12078,7 @@ else
 fi
 if embedded_config; then
     fail_before=$FAIL
-    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$EMBEDDED_CONFIG" CARGO_TARGET_DIR="$EMBEDDED_DIR" RUSTFLAGS="$EMBEDDED_RUSTFLAGS" \
+    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$EMBEDDED_CONFIG" CARGO_TARGET_DIR="$EMBEDDED_DIR" RUSTFLAGS="$EMBEDDED_RUSTFLAGS" \
         build "embedded (+linker)" --release
     if [ "$FAIL" -eq "$fail_before" ] && embedded_config_applied \
        && ci_wants "embedded (+linker)" && ci_wants "embedded config applied"; then EMBEDDED_BUILT=1; fi
@@ -12118,7 +12120,7 @@ linkrel_config() {
 if linkrel_config; then
     fail_before=$FAIL
     # shellcheck disable=SC2046
-    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$LINKREL_CONFIG" CARGO_TARGET_DIR="$LINKREL_DIR" \
+    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$LINKREL_CONFIG" CARGO_TARGET_DIR="$LINKREL_DIR" \
         build "link release (qemu)" --release $(python3 "${REPO_ROOT}/tools/build/kconfig_to_cargo.py" "$LINKREL_CONFIG")
     if [ "$FAIL" -eq "$fail_before" ] && ci_wants "link release (qemu)"; then LINKREL_BUILT=1; fi
 else
@@ -12227,6 +12229,73 @@ release_testkey_row() {
     if [ -z "$why" ]; then ok; else bad; echo "      $why"; fi
 }
 ci_row "topology key: release refuses test" release_testkey_row
+# ── A release image trusts the fleet's update key and nothing else ──
+#
+# `crates/core/ota/build.rs` (the policy is `crates/core/ota/release_key.rs`, run
+# by the host suite of tests/host/ota-tests): a bare-metal build whose
+# KCONFIG_CONFIG selects BUILD_TYPE_RELEASE refuses the key it would embed when
+# it is missing or zero, or equals any tools/keys/*_pub.bin but prod_pub.bin.
+# Observed on the crate itself, bare target, in a target dir of its own:
+#   (a) the fleet config + the TEST key named by PROD_PUBKEY_PATH: refused;
+#   (b) the same with a byte-for-byte copy of it: refused;
+#   (c) the same with no key at all (skipped where tools/keys/prod_pub.bin
+#       exists, which then is the key): refused, on the line that asks for one;
+#   (d) the gate's throwaway release key: builds (so (a)-(c) cannot pass on an
+#       unrelated compile error);
+#   (e) the dev (primary) config + the TEST key: builds.
+# Canary (by hand): `update-canary-release-key` in the host suite (rows below);
+# drop the `refuse_unfit_key_in_release` call in build.rs and (a)-(c) go red.
+release_otakey_row() {
+    printf "  %-26s" "ota key: release refuses unfit..."
+    local tdir="$AZOS_OUT/target/releasekey-ota" tgt=riscv64imac-unknown-none-elf out rc why="" copy k
+    copy="$(mktemp)"; cp "$REPO_ROOT/tools/keys/test_pub.bin" "$copy"
+    if ! fleet_config; then why="could not expand the fleet config"; fi
+    for k in "$REPO_ROOT/tools/keys/test_pub.bin" "$copy"; do
+        [ -z "$why" ] || break
+        out="$(PROD_PUBKEY_PATH="$k" KCONFIG_CONFIG="$FLEET_CONFIG" CARGO_TARGET_DIR="$tdir" \
+               "$CARGO" build --release -p azos_ota --target "$tgt" 2>&1)"; rc=$?
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | qgrep -q "azos_ota: BUILD_TYPE_RELEASE .* refuses this key"; then
+            why="(a/b) the release build did not refuse the TEST key $k (rc=$rc)"
+        fi
+    done
+    if [ -z "$why" ] && [ ! -f "$REPO_ROOT/tools/keys/prod_pub.bin" ]; then
+        out="$(env -u PROD_PUBKEY_PATH KCONFIG_CONFIG="$FLEET_CONFIG" CARGO_TARGET_DIR="$tdir" \
+               "$CARGO" build --release -p azos_ota --target "$tgt" 2>&1)"; rc=$?
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | qgrep -q "needs the fleet's public key"; then
+            why="(c) the release build with no key did not refuse (rc=$rc)"
+        fi
+    fi
+    if [ -z "$why" ]; then
+        out="$(PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$FLEET_CONFIG" CARGO_TARGET_DIR="$tdir" \
+               "$CARGO" build --release -p azos_ota --target "$tgt" 2>&1)" \
+            || why="(d) the release build with the gate's release key failed: $(printf '%s\n' "$out" | grep -m1 -E '^error|error:')"
+    fi
+    if [ -z "$why" ]; then
+        out="$(PROD_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_pub.bin" KCONFIG_CONFIG="$PRIMARY_CONFIG" CARGO_TARGET_DIR="$tdir" \
+               "$CARGO" build --release -p azos_ota --target "$tgt" 2>&1)" \
+            || why="(e) the dev build with the TEST key failed: $(printf '%s\n' "$out" | grep -m1 -E '^error|error:')"
+    fi
+    rm -f "$copy"
+    if [ -z "$why" ]; then ok; else bad; echo "      $why"; fi
+}
+ci_row "ota key: release refuses unfit" release_otakey_row
+# tools/sign/check_prod_key.sh, which `make vf2/k1/rpi5/build-fleet` run on the
+# fleet update key of a release image: a usable key passes; a missing file, a
+# short one and the all-zero key are each refused. The row is wired to nothing
+# else, so it fails when the script stops telling them apart.
+prod_key_script_row() {
+    printf "  %-26s" "ota key: check_prod_key.sh..."
+    local d why="" f; d="$(mktemp -d)"
+    python3 -c "import os,sys; open(sys.argv[1],'wb').write(os.urandom(32)); open(sys.argv[2],'wb').write(bytes(32)); open(sys.argv[3],'wb').write(b'abc')" "$d/good" "$d/zero" "$d/short"
+    bash "$REPO_ROOT/tools/sign/check_prod_key.sh" "$d/good" >/dev/null 2>&1 || why="a usable key was refused"
+    for f in zero short missing; do
+        [ -z "$why" ] || break
+        if bash "$REPO_ROOT/tools/sign/check_prod_key.sh" "$d/$f" >/dev/null 2>&1; then why="the $f key was accepted"; fi
+    done
+    rm -rf "$d"
+    if [ -z "$why" ]; then ok; else bad; echo "      $why"; fi
+}
+ci_row "ota key: check_prod_key.sh" prod_key_script_row
 # ── current_cpu_id() against the hardware id, BOTH ISAs ─────────────────────
 #
 # Closes the "current_cpu_id() may have lied" finding. The probe
@@ -12835,6 +12904,7 @@ host_job host_canary_row "ota: recv unconfirmed canary" ota-tests update-canary-
 host_job host_canary_row "ota: loader slot canary" ota-tests update-canary-running-slot a_boot_the_loader_ran_elsewhere_is_not_confirmed
 host_job host_canary_row "ota: boot floor canary" ota-tests update-canary-boot-floor an_older_signed_slot_put_back_is_refused_at_boot
 host_job host_canary_row "ota: hardware floor canary" ota-tests update-canary-boot-floor a_rolled_back_record_does_not_lower_the_floor_the_boot_asks --test=boot_floor_hardware
+host_job host_canary_row "ota: release key canary" ota-tests update-canary-release-key a_release_build_refuses_the_test_and_the_development_key
 # The companion link's task is given the two statics it needs (the kernel derives
 # them), not the board key they and every identity derive from. The canary hands
 # the key out; the named test, alone, must go red.

@@ -135,7 +135,6 @@ INCOMING = {
 # tools that had no caller were wired, merged, moved out or deleted).
 NO_CALLER = {
     "merge_generated.py": "settles a merge's conflicts in the regenerated files and the budget baselines: run by hand in a stopped merge",
-    "check_prod_key.sh": "checks the production public key before a release build: only on the machine that holds it",
     "coverage.sh": "host-suite region coverage: an occasional measurement, minutes of instrumented builds",
     "dev_dfu_recovery.sh": "USB DFU recovery of a VF2/K1 held in its boot ROM: needs the board (kept until it)",
     "dev_uart.py": "relays a board's serial console to a person: needs the board (kept until it)",

@@ -34,6 +34,8 @@ update-canary-confirm-slot = []
 update-canary-recv-guards = []
 update-canary-running-slot = []
 update-canary-boot-floor = []
+# The release-key policy of the build scripts (`release_key.rs`).
+update-canary-release-key = []
 
 [dependencies]
 azos_common = { workspace = true }

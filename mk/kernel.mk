@@ -54,6 +54,7 @@ build-rvv: $(IMAGE_HASHES) $(QEMU_DEV_KCONFIG)
 # >= 1 GiB RAM.  Not part of the default `build` target — opt-in.
 build-fleet: $(IMAGE_HASHES_BOARD) $(OUT_BUILD)/disk-board-fleet.img
 	$(call require_board_key,FLEET)
+	$(call require_prod_key,FLEET)
 	$(call check_board_priv_if_given,FLEET)
 	@$(MAKE) defconfig-generic-server-riscv64+board-generic
 	$(call kernel_select,.config,board-image,$(OUT_BUILD)/fleet-image.config); \
@@ -123,6 +124,7 @@ VF2_SELECT := board-image$(if $(filter pstore,$(VF2_TEST)),$(comma)pstore-smoke)
 # `make vf2 BUILD_TYPE=DEV` is the development image (see BUILD_TYPE above).
 vf2: $(IMAGE_HASHES_BOARD) $(VF2_KCONFIG) $(VF2_DISK)
 	$(call require_board_key,VF2)
+	$(call require_prod_key,VF2)
 	$(call check_board_priv_if_given,VF2)
 	$(call kernel_select,$(VF2_KCONFIG),$(VF2_SELECT),$(VF2_KCONFIG:.config=-image.config)); \
 	TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" \
@@ -201,6 +203,7 @@ $(K1_KCONFIG): config/defconfigs/robot-sbc-riscv64+k1.config \
 # not in conflict with it.
 k1: $(IMAGE_HASHES_BOARD) $(K1_KCONFIG) $(OUT_BUILD)/disk-board-k1.img
 	$(call require_board_key,K1)
+	$(call require_prod_key,K1)
 	$(call check_board_priv_if_given,K1)
 	$(call kernel_select,$(K1_KCONFIG),board-image,$(K1_KCONFIG:.config=-image.config)); \
 	TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" \
@@ -445,6 +448,7 @@ $(RPI5_KCONFIG): config/defconfigs/robot-sbc-aarch64+rpi5.config $(OUT_BUILD)/rp
 
 rpi5-key:
 	$(call require_board_key,RPI5)
+	$(call require_prod_key,RPI5)
 
 rpi5: rpi5-key $(KCONFIG_CONFIG) $(RPI5_KCONFIG) $(IMAGE_HASHES_AARCH64)
 	TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" env -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(RPI5_KCONFIG)" $(AARCH64_KTARGET_ENV) \

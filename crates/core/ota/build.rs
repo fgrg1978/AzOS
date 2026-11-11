@@ -49,10 +49,10 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=PROD_PUBKEY_PATH");
 
-    // Quiet fallback to no key — typical for dev builds. The kernel logs
-    // "[SEC] WARNING: dev key embedded" at runtime.
+    // Quiet fallback to no key — typical for dev builds; a release build refuses
+    // it below. The kernel logs "[SEC] WARNING: dev key embedded" at runtime.
     let bytes = fs::read(&key_path).unwrap_or_default();
-    refuse_test_key_in_release(&manifest_dir, &bytes);
+    refuse_unfit_key_in_release(&manifest_dir, &bytes);
     if !bytes.is_empty() {
         println!("cargo:warning=secure_boot: embedding prod pubkey from {}", key_path.display());
     }
@@ -67,11 +67,12 @@ fn main() {
     writeln!(out, "];").unwrap();
 }
 
-/// A release or certifiable image never trusts the TEST key (Kconfig
-/// BUILD_TYPE), however the file is named: compared by content with
-/// tools/keys/test_pub.bin, as azos_topology does for its own key. Host builds
-/// are not images.
-fn refuse_test_key_in_release(manifest_dir: &str, key: &[u8]) {
+include!("release_key.rs");
+
+/// A release or certifiable image trusts the fleet's key and nothing else
+/// (Kconfig BUILD_TYPE): `release_key_refusal`, by content, so a copy under
+/// another name is refused too. Host builds are not images.
+fn refuse_unfit_key_in_release(manifest_dir: &str, key: &[u8]) {
     println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
     let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
     let Ok(config) = env::var("KCONFIG_CONFIG").map(PathBuf::from) else { return };
@@ -82,14 +83,13 @@ fn refuse_test_key_in_release(manifest_dir: &str, key: &[u8]) {
             l == "CONFIG_BUILD_TYPE_RELEASE=y" || l == "CONFIG_BUILD_TYPE_CERTIFIABLE=y"
         }))
         .unwrap_or(false);
-    if !(bare && release) || key.is_empty() {
+    if !(bare && release) {
         return;
     }
-    let test_pub = PathBuf::from(manifest_dir).join("../../../tools/keys/test_pub.bin");
-    if fs::read(&test_pub).map(|t| t[..] == *key).unwrap_or(false) {
-        eprintln!("error: azos_ota: BUILD_TYPE_RELEASE (as BUILD_TYPE_CERTIFIABLE) refuses the TEST key: \
-                   PROD_PUBKEY_PATH names a key whose bytes equal tools/keys/test_pub.bin; \
-                   set it to the fleet's public key, or select BUILD_TYPE_DEV");
+    let keys_dir = PathBuf::from(manifest_dir).join("../../../tools/keys");
+    println!("cargo:rerun-if-changed={}", keys_dir.display());
+    if let Some(why) = release_key_refusal(key, &keys_dir, true) {
+        eprintln!("error: azos_ota: BUILD_TYPE_RELEASE (as BUILD_TYPE_CERTIFIABLE) refuses this key: {why}");
         std::process::exit(1);
     }
 }

@@ -531,9 +531,15 @@ def test_the_ota_crate_embeds_a_key_only_a_dev_build_may_trust() -> None:
                 f"azos_ota rebuilt with nothing changed and no prod_pub.bin:\n{again.stderr[-600:]}"
             )
         refused = build(release, test_pub)
-        assert refused.returncode != 0 and "refuses the TEST key" in refused.stderr, (
+        assert refused.returncode != 0 and "refuses this key" in refused.stderr \
+            and "tools/keys/test_pub.bin" in refused.stderr, (
             f"a release build embedded the TEST key:\n{refused.stderr[-600:]}"
         )
+        if not (REPO_ROOT / "tools" / "keys" / "prod_pub.bin").exists():
+            unkeyed = build(release, None)
+            assert unkeyed.returncode != 0 and "needs the fleet's public key" in unkeyed.stderr, (
+                f"a release build with no key embedded the zero key:\n{unkeyed.stderr[-600:]}"
+            )
         for config, key, what in ((server, test_pub, "a dev build with the TEST key"),
                                   (release, other, "a release build with another key")):
             built = build(config, key)

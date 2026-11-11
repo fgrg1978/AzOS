@@ -47,6 +47,8 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
+include!("../ota/release_key.rs");
+
 fn main() {
     emit_target_cfgs();
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
@@ -80,19 +82,20 @@ fn main() {
               `build-fleet`), or select BUILD_TYPE_DEV");
     }
     // The same refusal by CONTENT for a key named explicitly: a release image
-    // never embeds the TEST key whatever path (or copy) TOPOLOGY_PUBKEY_PATH
-    // names. The TEST key is tools/keys/test_pub.bin (generated per clone, so
-    // there is no constant to compare against); absent, there is no test key
-    // to confuse it with.
+    // never embeds the TEST or the development key whatever path (or copy)
+    // TOPOLOGY_PUBKEY_PATH names (`release_key_refusal`, the policy of azos_ota's
+    // build script too). Those keys are generated per clone, so there is no
+    // constant to compare against; absent, there is none to confuse it with.
+    let keys_dir = default_path.parent().map(PathBuf::from).unwrap_or_default();
     let refuse_test_key = |bytes: &[u8]| {
-        println!("cargo:rerun-if-changed={}", default_path.display());
-        if explicit_given && release
-            && fs::read(&default_path).map(|t| t[..] == *bytes).unwrap_or(false)
-        {
-            fail("BUILD_TYPE_RELEASE (Kconfig BUILD_TYPE, as BUILD_TYPE_CERTIFIABLE) refuses the TEST signing key: \
-                  TOPOLOGY_PUBKEY_PATH names a key whose bytes equal tools/keys/test_pub.bin; \
-                  set TOPOLOGY_PUBKEY_PATH to the fleet's own public key, or select \
-                  BUILD_TYPE_DEV");
+        println!("cargo:rerun-if-changed={}", keys_dir.display());
+        if explicit_given && release {
+            if let Some(why) = release_key_refusal(bytes, &keys_dir, false) {
+                fail(&format!(
+                    "BUILD_TYPE_RELEASE (Kconfig BUILD_TYPE, as BUILD_TYPE_CERTIFIABLE) refuses the TEST signing key: \
+                     TOPOLOGY_PUBKEY_PATH names a key that is not the fleet's: {why}; \
+                     set TOPOLOGY_PUBKEY_PATH to the fleet's own public key, or select BUILD_TYPE_DEV"));
+            }
         }
     };
 
