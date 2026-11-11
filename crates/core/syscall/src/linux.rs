@@ -425,13 +425,19 @@ fn is_dir(path: &[u8]) -> Result<bool, i64> {
 
 /// Where a call whose filter word is 0 arrives. A Linux task's
 /// calls go to [`dispatch`]; anything else (no task current, a native slot
-/// whose word was not published) gets the native verdict and handler.
+/// whose word was not published) gets the native verdict and handler. A task
+/// hosted by the ring-3 runtime never gets here (its entry word is the runtime's
+/// or the native one): a word-0 trap of one is a breach, not a native call under
+/// a Linux number.
 #[allow(clippy::too_many_arguments)]
 pub fn entry(
     num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
     sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
     out: &mut crate::SyscallOut,
 ) -> i64 {
+    if azos_sched::scheduler::current_is_foreign() && !azos_sched::scheduler::current_is_linux() {
+        crate::handlers::seccomp_deny_kill(num)
+    }
     match azos_sched::scheduler::zero_word_native_verdict(num) {
         None => dispatch(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out),
         Some(v) => {
