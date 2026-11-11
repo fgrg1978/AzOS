@@ -571,6 +571,9 @@ pub(crate) const NAMES: &[&str] = &[
     // attribute for the wait graph, as before (ktest
     // `a_power_read_of_a_hung_host_is_bounded`).
     "pi-donation-base-key",
+    // scheduler/mod.rs `ring_doorbell`: a wake of a task on another hart rings
+    // no doorbell (ktest `a_cross_hart_wake_reaches_an_idle_hart_at_once`).
+    "wake-no-ipi",
     // crates/core/sched/src/classes.rs `dl_boost_for`: a DL waiter's boost is
     // the band's top level only, so a later-deadline reservation out-ranks
     // the owner (ktest `waitgraph_dl_boost_competes_by_deadline`).

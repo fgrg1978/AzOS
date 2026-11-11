@@ -394,6 +394,9 @@ pub(crate) fn install_sched_hooks() {
     if canary!("hotplug-stale-wake-stays") {
         azos_sched::scheduler::canary_stopped_wake_stays();
     }
+    if canary!("wake-no-ipi") {
+        azos_sched::scheduler::canary_wake_no_ipi();
+    }
     if canary!("pi-donation-base-key") {
         azos_sched::classes::canary_pi_donation_base_key();
     }

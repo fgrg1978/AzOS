@@ -18348,6 +18348,11 @@ CPU 5 lacks hwcap bits"
     # call task's attribute, so the call lends the server nothing.
     par "ktest call task lend reaches the server canary (rv)" ktest_row "ktest call task lend reaches the server canary (rv)" rv "" "a_power_read_of_a_hung_host_is_bounded" "canary=pi-donation-base-key"
     par "ktest call task lend reaches the server canary (arm)" ktest_row "ktest call task lend reaches the server canary (arm)" arm "" "a_power_read_of_a_hung_host_is_bounded" "canary=pi-donation-base-key"
+    # wake-no-ipi: a wake of an idle hart rings no doorbell, so its task runs a
+    # tick-order time later. Under -icount, where the delay is virtual time.
+    ktest_wake_ipi_row() { KTEST_QEMU_EXTRA="-icount shift=0,sleep=off" ktest_row "$@"; }
+    par "ktest cross-hart wake canary, -icount (rv)" ktest_wake_ipi_row "ktest cross-hart wake canary, -icount (rv)" rv "" "a_cross_hart_wake_reaches_an_idle_hart_at_once" "canary=wake-no-ipi"
+    par "ktest cross-hart wake canary, -icount (arm)" ktest_wake_ipi_row "ktest cross-hart wake canary, -icount (arm)" arm "" "a_cross_hart_wake_reaches_an_idle_hart_at_once" "canary=wake-no-ipi"
     # arm-tpidr-all-tasks: only a Linux task's TPIDR_EL0 is kept, not a
     # native task's, the old rule (aarch64 only; riscv64's `tp` is in the trap
     # frame, x86_64's FS base is not EL0-writable).

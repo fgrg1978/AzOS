@@ -1575,6 +1575,24 @@ fn nohz_tick_hook() -> bool {
     stop
 }
 
+/// Runtime canary `wake-no-ipi`: a wake of the CPU a ktest names
+/// ([`wake_ipi_probe`]) rings no doorbell (ktest
+/// `a_cross_hart_wake_reaches_an_idle_hart_at_once`). Only that CPU, only while
+/// the probe holds it: the rest of the boot's wakes still ring.
+static CANARY_WAKE_NO_IPI: AtomicBool = AtomicBool::new(false);
+static WAKE_IPI_PROBE_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// ktest: the CPU whose doorbell the canary withholds (`None`: none).
+#[cfg(feature = "ktest")]
+pub fn wake_ipi_probe(cpu: Option<usize>) {
+    WAKE_IPI_PROBE_CPU.store(cpu.unwrap_or(usize::MAX), Ordering::Relaxed);
+}
+
+/// Arm [`CANARY_WAKE_NO_IPI`].
+pub fn canary_wake_no_ipi() {
+    CANARY_WAKE_NO_IPI.store(true, Ordering::Relaxed);
+}
+
 /// The K-C15 doorbell of [`cpu_enqueue_locked`], shared with the deferred
 /// remote wake (`SCHED_REMOTE_WAKE_DEFER`, [`remote_wake_try`]).
 #[inline(always)]
@@ -1608,7 +1626,7 @@ unsafe fn ring_doorbell(cpu: usize, idx: usize, appended: bool) {
     // Only ring the doorbell when this call actually made the hart's queue
     // longer. A refused enqueue (K-C12: the task was already queued) has
     // nothing new to announce.
-    if appended && cpu != current_cpu_id() {
+    if appended && cpu != current_cpu_id() && !(azos_limits::CANARY_RUNTIME && CANARY_WAKE_NO_IPI.load(Ordering::Relaxed) && WAKE_IPI_PROBE_CPU.load(Ordering::Relaxed) == cpu) {
         // The task went behind a CPU that stopped after this waker placed it.
         // One load on a path about to send an IPI, so the wake paths need none.
         if azos_limits::CPU_HOTPLUG && crate::smp::cpu_is_stopped(cpu) && stopped_cpu_wake(cpu) {

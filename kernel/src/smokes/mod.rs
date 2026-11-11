@@ -193,6 +193,9 @@ pub(crate) mod ipc_handover;
 pub(crate) mod irqoff_bounds;
 #[cfg(feature = "ktest")]
 pub(crate) mod ipc_fastpath;
+// A wake of a task on another hart rings that hart.
+#[cfg(feature = "ktest")]
+pub(crate) mod wake_ipi;
 // The futex requeue wakes one waiter, not the herd.
 #[cfg(feature = "ktest")]
 pub(crate) mod futex_requeue;
