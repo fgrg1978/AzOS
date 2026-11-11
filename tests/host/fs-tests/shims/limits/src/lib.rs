@@ -67,6 +67,8 @@ pub const FS_MAX_HOLE_KB: usize = 1024;
 /// tests drive with either member.
 pub const FS_CHECK_FAILED_READ_ONLY: bool = true;
 pub const FS_CHECK_FAILED_REFUSE: bool = false;
+/// Kconfig `USB_VOLUME_REPAIR`: off, as every preset ships it.
+pub const USB_VOLUME_REPAIR: bool = false;
 /// Kconfig `FAT32_SECTOR_CLAIM_SLOTS` (fat32.rs's FAT-sector claims): the
 /// shipped default on every profile.
 pub const FAT32_SECTOR_CLAIM_SLOTS: usize = 64;

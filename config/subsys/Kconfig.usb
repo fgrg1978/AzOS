@@ -100,6 +100,22 @@ config USB_MSC_MEDIUM_CHANGE
       card slot) turn it on; the embedded, wearable, firmware, IoT and microvm
       presets have no removable volume to protect.
 
+config USB_VOLUME_REPAIR
+    bool "USB volume: repair a dirty stick at plug"
+    default n
+    depends on USB_STORAGE_VOLUME
+    help
+      crates/fs/src/fat32.rs (`mount_repairs`). A stick pulled from another
+      machine without an eject is dirty, and every mount of a dirty volume
+      runs the volume check. n: the check on a removable volume only reads
+      and reports (a stick with damage mounts read-only, FS_CHECK_FAILED);
+      nothing is written to a medium nobody asked to repair, and the plug
+      costs reads only. y: the check also gives lost clusters back and makes
+      the FAT copies agree, writing to the stick from ring 0 during the scan,
+      which is one device command per sector and can run for minutes on a
+      large stick. The internal volume is always repaired. No preset turns it
+      on: repairing foreign media is an operator's choice.
+
 config USB_HOST
     # cargo-feature: usb-host
     bool "USB host stack (core, hubs, class-driver interface)"

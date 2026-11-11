@@ -241,6 +241,9 @@ fat-dirty-bit-canary = []
 fat-dirty-unordered-canary = []
 fat-clean-early-canary = []
 fat-no-repair-canary = []
+# The mount check of a removable volume writes its repairs although
+# USB_VOLUME_REPAIR is off (fs-tests `usb_volume`).
+fat-removable-repair-canary = []
 fat-check-no-mark-canary = []
 mkdir-unordered-canary = []
 replace-in-place-canary = []

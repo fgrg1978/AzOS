@@ -2682,7 +2682,8 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
     let mut rep = MountReport::new();
     (rep.unclean, rep.hard_error) = volume_state(v);
     if rep.unclean || rep.hard_error || journal_busy {
-        check_volume(v, &mut rep, true);
+        let removable = matches!(v.sector_cache, VolCache::Removable(_));
+        check_volume(v, &mut rep, mount_repairs(removable, REMOVABLE_REPAIR.load(core::sync::atomic::Ordering::Relaxed)));
         if v.knobs.writeback && v.sector_cache.lock().dirty_count() != 0 {
             let _ = device_flush(v);
         }
@@ -2748,6 +2749,23 @@ const FAT_STATE_NO_HARD_ERROR: u32 = 0x0400_0000;
 /// Kconfig `FS_CHECK_FAILED`: refuse (rather than serve read-only) a volume
 /// whose check found damage.
 const CHECK_FAILED_REFUSE: bool = azos_limits::FS_CHECK_FAILED_REFUSE;
+
+/// Kconfig `USB_VOLUME_REPAIR`. Host tests flip it.
+static REMOVABLE_REPAIR: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(azos_limits::USB_VOLUME_REPAIR);
+
+/// Override Kconfig `USB_VOLUME_REPAIR` (host tests run both).
+pub fn set_removable_repair(on: bool) {
+    REMOVABLE_REPAIR.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Does the check an unclean mount runs also write its repairs? The internal
+/// volume's does; a removable medium nobody asked AzOS to repair is checked
+/// and reported only (damage mounts it read-only, `check_verdict`) unless
+/// `USB_VOLUME_REPAIR`. Gate canary `fat-removable-repair-canary`: always.
+pub fn mount_repairs(removable: bool, knob: bool) -> bool {
+    !removable || knob || cfg!(feature = "fat-removable-repair-canary")
+}
 /// Boot sector byte `BS_Reserved1` of a FAT32 volume (offset 0x41), bit 0: dirty.
 const BS_STATE_OFF: usize = 0x41;
 const BS_STATE_DIRTY: u8 = 0x01;

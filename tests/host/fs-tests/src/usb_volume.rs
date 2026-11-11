@@ -340,3 +340,51 @@ fn a_stick_without_a_fat32_volume_is_not_mounted() {
     assert!(usbvol::mount(good, AT).is_ok());
     no_stick();
 }
+
+/// The FAT entry of `cluster` in the stick's first FAT copy.
+fn fat_entry(img: &[u8], cluster: usize) -> u32 {
+    let at = (2048 + Geom::default().rsvd as usize) * SECTOR + cluster * 4;
+    u32::from_le_bytes(img[at..at + 4].try_into().unwrap()) & 0x0FFF_FFFF
+}
+
+/// A stick pulled without an eject (dirty flag clear) holding a lost cluster
+/// (9: allocated, no entry reaches it).
+fn dirty_stick_with_a_lost_cluster() -> Vec<u8> {
+    const BASE: usize = 2048;
+    let g = Geom::default();
+    let mut img = stick_image();
+    let vol = &mut img[BASE * SECTOR..];
+    let fat1 = u32::from_le_bytes(vol[g.rsvd as usize * SECTOR + 4..g.rsvd as usize * SECTOR + 8].try_into().unwrap());
+    set_fat(vol, &g, 1, fat1 & !0x0800_0000);
+    set_fat(vol, &g, 9, 0x0FFF_FFFF);
+    img
+}
+
+/// **A dirty stick is checked and reported, not repaired.** The plug of a
+/// stick that was never ejected runs the volume check; on a removable medium
+/// nobody asked AzOS to repair, the check reads and reports (the lost cluster
+/// is counted and stays on the stick) unless `USB_VOLUME_REPAIR` says to give
+/// it back. The boot volume's mount check (the rows of `fat_lows`) always
+/// repairs.
+///
+/// **Canary.** `fat-removable-repair-canary`: the check repairs the stick
+/// with the option off: the lost cluster is reclaimed.
+#[test]
+fn a_dirty_stick_is_checked_but_repaired_only_when_the_option_is_on() {
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    for repair in [false, true] {
+        fat32::set_removable_repair(repair);
+        let stick = Stick::leak(dirty_stick_with_a_lost_cluster());
+        assert!(usbvol::mount(stick, AT).is_ok());
+        let rep = fat32::fat32_mount_report_on(&usbvol::USB);
+        assert!(rep.checked && rep.unclean, "the dirty stick was checked");
+        assert_eq!(rep.lost_clusters, 1);
+        let held = fat_entry(&stick.image(), 9) != 0;
+        assert_eq!(held, !repair, "option {repair}: the lost cluster is {}", if repair { "given back" } else { "left alone" });
+        assert_eq!(rep.reclaimed, u32::from(repair));
+        no_stick();
+    }
+    fat32::set_removable_repair(azos_limits::USB_VOLUME_REPAIR);
+}
