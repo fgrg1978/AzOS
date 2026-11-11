@@ -243,6 +243,8 @@ pub struct Stats {
     pub refused: u32,
     /// Devices their class driver reported for breaking its contract.
     pub misbehaved: u32,
+    /// The newest interface the admission rows refused.
+    pub last_refusal: Option<Refusal>,
 }
 
 /// The newest interface the admission rows refused.
@@ -283,9 +285,6 @@ pub struct Usb<'q, R: Regs, M: Memory, C: Clock> {
     pub(crate) stats: Stats,
     admission: Admission,
     budget: budget::PortBudget,
-    /// Whether [`Usb::device_misbehaved`] counts (Kconfig `USB_FAULT_BAN`).
-    fault_ban: bool,
-    last_refusal: Option<Refusal>,
 }
 
 /// Bytes of `ctl` the core uses for the data stage of its control transfers.
@@ -403,8 +402,6 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             core::ptr::addr_of_mut!((*p).stats).write(Stats::default());
             core::ptr::addr_of_mut!((*p).admission).write(Admission::build());
             core::ptr::addr_of_mut!((*p).budget).write(budget::PortBudget::new());
-            core::ptr::addr_of_mut!((*p).fault_ban).write(azos_limits::USB_FAULT_BAN);
-            core::ptr::addr_of_mut!((*p).last_refusal).write(None);
             &mut *p
         };
         u.look_at_connected_ports();
@@ -426,12 +423,12 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
     /// Whether a device reported as misbehaving counts against its port
     /// (until set, Kconfig `USB_FAULT_BAN`).
     pub fn set_fault_ban(&mut self, on: bool) {
-        self.fault_ban = on;
+        self.budget.fault_ban = on;
     }
 
     /// The newest interface the admission rows refused.
     pub fn last_refusal(&self) -> Option<Refusal> {
-        self.last_refusal
+        self.stats.last_refusal
     }
 
     /// The class driver holding `claim` says its device broke the driver's
@@ -448,7 +445,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             let d = self.claim_device(claim)?;
             (d.root_port, d.route)
         };
-        if !self.fault_ban {
+        if !self.budget.fault_ban {
             return Some(false);
         }
         self.stats.misbehaved = self.stats.misbehaved.saturating_add(1);

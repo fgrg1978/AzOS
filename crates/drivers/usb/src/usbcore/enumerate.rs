@@ -5,7 +5,7 @@
 //! reverse.
 
 use super::desc::{self, Setup, DT_BOS, DT_CONFIG, DT_DEVICE, DT_STRING};
-use super::{Device, Text, Usb, UsbError, MAX_TIERS};
+use super::{Device, Refusal, Text, Usb, UsbError, MAX_TIERS};
 use super::budget;
 use crate::admit;
 use crate::class::{Claim, Registry, Scope, WHOLE_DEVICE};
@@ -304,9 +304,10 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             for (ix, i) in d.config.interfaces().iter().enumerate() {
                 let triple = (i.class as u32) << 16 | (i.subclass as u32) << 8 | i.protocol as u32;
                 let reason = self.admission.decide(d.root_port, (d.vid_pid() >> 16) as u16, d.vid_pid() as u16, i.class);
-                admit::record(d.root_port, d.vid_pid(), triple, reason);
+                let receipt = admit::record(d.root_port, d.vid_pid(), triple, reason);
                 if !reason.admitted() {
                     self.stats.refused = self.stats.refused.saturating_add(1);
+                    self.stats.last_refusal = Some(Refusal { root_port: d.root_port, vid_pid: d.vid_pid(), triple, receipt });
                     continue;
                 }
                 for e in reg.iter_mut() {

@@ -97,6 +97,9 @@ usb-default-rows-canary = []
 # Gate row `usb: unadmitted stick is refused`, never in a real build: the development
 # topology ends its `[usb.*]` rows with a deny-all instead of an allow-all.
 usb-deny-test = []
+# Gate row `usb: a listed device is admitted, an unlisted one refused and recorded`, never in
+# a real build: a row admitting mass-storage interfaces comes before the deny-all.
+usb-listed-test = []
 topo-replay-canary = []
 emit-target-riscv64 = []
 emit-target-aarch64 = []

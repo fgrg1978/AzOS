@@ -13585,6 +13585,12 @@ host_job host_canary_row "usb: endpoint 0 as data canary" usb-tests canary-ep0-d
     an_endpoint_numbered_0_is_not_a_data_endpoint
 host_job host_canary_row "usb: claim generation canary" usb-tests canary-gen-u16 \
     a_claim_whose_generation_differs_above_bit_16_names_nothing
+host_job host_canary_row "usb: no strike canary" usb-tests canary-no-strike \
+    a_device_its_driver_gave_up_on_is_not_admitted_again_at_once
+host_job host_canary_row "usb: strikes cleared by a plug canary" usb-tests canary-strike-cleared-on-success \
+    a_device_its_driver_gave_up_on_is_not_admitted_again_at_once
+host_job host_canary_row "usb-hid: given-up interface not charged canary" usb-hid-tests canary-no-charge \
+    an_interface_given_up_on_is_charged_to_its_port
 host_job host_canary_row "usb: port failure budget canary" usb-tests canary-port-no-budget \
     a_port_that_keeps_failing_is_left_alone_for_a_while
 host_job host_canary_row "usb: hub status length canary" usb-tests canary-hub-mps \
@@ -27667,6 +27673,27 @@ cat /usb/HELLO.TXT" 150 \
             "[USB] admission refused an interface"
         rm -rf "$dir"
     }
+    # A listed device is admitted and an unlisted one refused, in one boot: the
+    # topology names mass-storage interfaces (`usb-listed-test`) and ends with a
+    # deny-all (`usb-deny-test`), the xHCI carries a stick and a keyboard. The
+    # stick mounts; the keyboard's interface is refused and the console names
+    # the device, its class and the decision record's receipt (never 0: the
+    # record was stored). The canary (`usb-admit-all-canary`) admits every
+    # interface whatever the rows say: no refusal is told.
+    usb_listed_row() { # usb_listed_row <label> <rv|arm> <features> <PASS|FAIL>
+        local dir="$CI_LOG_DIR/usb-listed-$2-$4" stick
+        rm -rf "$dir"; mkdir -p "$dir/files"; stick="$dir/stick.img"
+        printf 'stick says hello\n' >"$dir/files/HELLO.TXT"
+        if ! usb_stick_image "$stick" "$dir/files/HELLO.TXT"; then printf "  %-26s" "$1..."; bad; echo "      the stick image did not build"; return; fi
+        USH_QEMU_EXTRA="$(usb_stick_args "$stick") -device usb-kbd,bus=xhci.0" \
+            USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|volume not mounted|admission refused an interface: 46f4:0001" \
+            ushell_row "$1" "$2" "$3" "$4" \
+            "#wait \[USB\] volume (mounted|not mounted)
+cat /usb/HELLO.TXT" 150 \
+            "[USB] mass storage" "[USB] volume mounted at /usb: FAT32 at LBA 2048 (1 partition(s))" "stick says hello" \
+            "re:\[USB\] admission refused an interface: 0627:0001 class 03:01:01 on root port [0-9]+: .*receipt #[1-9][0-9]*"
+        rm -rf "$dir"
+    }
     # Crash-log export: the shell copies CRASH.LOG and CRASH.OLD to the stick
     # through its /usb write tree; the orderly power-off ejects the volume.
     # Then, on the host: the two files are on the stick with their bytes and
@@ -27813,6 +27840,8 @@ args vk1 'vk 2'" 40 \
         # The USB features are not `base` ones: a gate build names them.
         par_row usb_mount_row "usb: stick volume mounted beside /fat ($ush_isa)" "$ush_isa" "$ush_feat,pci,usb-xhci,usb-storage-volume"
         par_row usb_deny_row "usb: stick refused by the topology rows ($ush_isa)" "$ush_isa" "$ush_feat,pci,usb-xhci,usb-storage-volume,usb-deny-test"
+        par_row usb_listed_row "usb: a listed device is admitted, an unlisted one refused and recorded ($ush_isa)" "$ush_isa" "$ush_feat,pci,usb-xhci,usb-storage-volume,usb-listed-test,usb-deny-test" PASS
+        par_row usb_listed_row "usb: listed and unlisted devices canary ($ush_isa)" "$ush_isa" "$ush_feat,pci,usb-xhci,usb-storage-volume,usb-listed-test,usb-deny-test,usb-admit-all-canary" FAIL
         par "usb: crash log exported to the stick ($ush_isa)" usb_export_row \
             "usb: crash log exported to the stick ($ush_isa)" "usb: exported log on the stick, volume clean ($ush_isa)" \
             "$ush_isa" "$ush_feat,pci,usb-xhci,usb-storage-volume"

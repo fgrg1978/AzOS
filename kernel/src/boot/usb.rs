@@ -1245,7 +1245,19 @@ mod host {
         let refused = st.usb.stats().refused;
         let seen = REFUSED_SEEN.swap(refused, core::sync::atomic::Ordering::Relaxed);
         if refused > seen && seen < REFUSED_LOGGED_MAX {
-            kprintln!("[USB] admission refused an interface: no [usb.*] row admits it (decision record usb-authorize)");
+            match st.usb.last_refusal() {
+                Some(r) => kprintln!(
+                    "[USB] admission refused an interface: {:04x}:{:04x} class {:02x}:{:02x}:{:02x} on root port {}: no [usb.*] row admits it (decision record usb-authorize, receipt #{})",
+                    r.vid_pid >> 16,
+                    r.vid_pid & 0xffff,
+                    r.triple >> 16,
+                    (r.triple >> 8) & 0xff,
+                    r.triple & 0xff,
+                    r.root_port,
+                    r.receipt
+                ),
+                None => kprintln!("[USB] admission refused an interface: no [usb.*] row admits it (decision record usb-authorize)"),
+            }
         }
         // The class drivers' second half: what needs the core, after its turn.
         #[cfg(feature = "usb-uvc")]

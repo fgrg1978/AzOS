@@ -126,8 +126,8 @@ impl Admission {
 }
 
 /// Write the decision record: `triple` is the interface's class, subclass and
-/// protocol.
-pub fn record(root_port: u8, vid_pid: u32, triple: u32, reason: Reason) {
+/// protocol. Returns the record's id (0 when it was stored nowhere).
+pub fn record(root_port: u8, vid_pid: u32, triple: u32, reason: Reason) -> u64 {
     let verdict = if reason.admitted() { Verdict::Admit } else { Verdict::Refuse };
-    azos_decision::record(Rule::UsbAuthorize, verdict, root_port as u32, [vid_pid as u64, triple as u64, reason as u64]);
+    azos_decision::record_receipt(Rule::UsbAuthorize, verdict, root_port as u32, [vid_pid as u64, triple as u64, reason as u64])
 }

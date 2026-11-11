@@ -48,6 +48,8 @@ pub struct PortBudget {
     entries: [Entry; ENTRIES],
     /// Round-robin cursor of the canary victim choice.
     next: usize,
+    /// Whether strikes count (Kconfig `USB_FAULT_BAN`).
+    pub fault_ban: bool,
 }
 
 pub const fn key(root_port: u8, route: u32) -> u64 {
@@ -56,7 +58,7 @@ pub const fn key(root_port: u8, route: u32) -> u64 {
 
 impl PortBudget {
     pub const fn new() -> Self {
-        Self { entries: [Entry { key: 0, failures: 0, until_us: 0, strikes: 0, last_strike_us: 0, used: false }; ENTRIES], next: 0 }
+        Self { entries: [Entry { key: 0, failures: 0, until_us: 0, strikes: 0, last_strike_us: 0, used: false }; ENTRIES], next: 0, fault_ban: azos_limits::USB_FAULT_BAN }
     }
 
     fn find(&mut self, key: u64) -> Option<&mut Entry> {

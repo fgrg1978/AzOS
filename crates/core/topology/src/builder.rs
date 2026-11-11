@@ -2355,6 +2355,11 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             .expect("default_minimal_topology: usb row push failed");
         }
         if azos_limits::USB_ADMIT_WITHOUT_ROWS {
+            // The gate's listed-device row: one device class is named before the end.
+            if cfg!(feature = "usb-listed-test") {
+                topo.push_usb(UsbSpec { name: MaybeStr::from_bytes(b"dev-storage"), class: Some(8), authorize: UsbAuthorize::Allow, ..UsbSpec::empty() })
+                    .expect("default_minimal_topology: usb row push failed");
+            }
             // The gate's refusal row: the list ends with a deny-all instead.
             let authorize = if cfg!(feature = "usb-deny-test") { UsbAuthorize::Deny } else { UsbAuthorize::Allow };
             topo.push_usb(UsbSpec { name: MaybeStr::from_bytes(b"dev-open"), authorize, ..UsbSpec::empty() })
