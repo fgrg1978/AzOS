@@ -581,6 +581,9 @@ pub(crate) const NAMES: &[&str] = &[
     // scheduler/mod.rs `ring_doorbell`: a wake of a task on another hart rings
     // no doorbell (ktest `a_cross_hart_wake_reaches_an_idle_hart_at_once`).
     "wake-no-ipi",
+    // Not a fault: the boot is under `-icount`, so ktest
+    // `a_cross_hart_wake_reaches_an_idle_hart_at_once` may judge its bound.
+    "wake-ipi-virtual-time",
     // crates/core/sched/src/classes.rs `dl_boost_for`: a DL waiter's boost is
     // the band's top level only, so a later-deadline reservation out-ranks
     // the owner (ktest `waitgraph_dl_boost_competes_by_deadline`).

@@ -18359,11 +18359,14 @@ CPU 5 lacks hwcap bits"
     ktest_lend_rows pi-donation-base-key "a_power_read_of_a_hung_host_is_bounded a_lent_priority_reaches_the_host_in_its_own_class a_lent_priority_follows_the_lenders_that_remain"
     ktest_lend_rows pi-lent-keeps-class "a_lent_priority_reaches_the_host_in_its_own_class"
     ktest_lend_rows pi-lent-sticky "a_power_read_of_a_hung_host_is_bounded a_lent_priority_reaches_the_host_in_its_own_class a_lent_priority_follows_the_lenders_that_remain"
-    # wake-no-ipi: a wake of an idle hart rings no doorbell, so its task runs a
-    # tick-order time later. Under -icount, where the delay is virtual time.
+    # wake-no-ipi: a wake of an idle hart rings no doorbell, so its task does not
+    # run. Judged under -icount (canary=wake-ipi-virtual-time), where the delay is
+    # virtual time; the plain sweeps skip the test.
     ktest_wake_ipi_row() { KTEST_QEMU_EXTRA="-icount shift=0,sleep=off" ktest_row "$@"; }
-    par "ktest cross-hart wake canary, -icount (rv)" ktest_wake_ipi_row "ktest cross-hart wake canary, -icount (rv)" rv "" "a_cross_hart_wake_reaches_an_idle_hart_at_once" "canary=wake-no-ipi"
-    par "ktest cross-hart wake canary, -icount (arm)" ktest_wake_ipi_row "ktest cross-hart wake canary, -icount (arm)" arm "" "a_cross_hart_wake_reaches_an_idle_hart_at_once" "canary=wake-no-ipi"
+    for isa in rv arm; do
+        par "ktest cross-hart wake, -icount ($isa)" ktest_wake_ipi_row "ktest cross-hart wake, -icount ($isa)" "$isa" "" "" "canary=wake-ipi-virtual-time"
+        par "ktest cross-hart wake canary, -icount ($isa)" ktest_wake_ipi_row "ktest cross-hart wake canary, -icount ($isa)" "$isa" "" "a_cross_hart_wake_reaches_an_idle_hart_at_once" "canary=wake-ipi-virtual-time,wake-no-ipi"
+    done
     # arm-tpidr-all-tasks: only a Linux task's TPIDR_EL0 is kept, not a
     # native task's, the old rule (aarch64 only; riscv64's `tp` is in the trap
     # frame, x86_64's FS base is not EL0-writable).

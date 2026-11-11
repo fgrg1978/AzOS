@@ -6,13 +6,18 @@
 //! task made `Ready` on its queue runs only when the hart is woken: the
 //! enqueue rings its doorbell (`scheduler::ring_doorbell`, one IPI per wake
 //! that appended to another hart's queue). `a_cross_hart_wake_reaches_an_idle_hart_at_once`
-//! parks a task on another hart, wakes it from this one and reads the delay until it
-//! runs: the median of nine wakes is under a tenth of a scheduler tick (a
-//! tick is `SCHED_HZ`). Without the doorbell the idle hart wakes at its next
-//! timer, the tick or the waiter's own deadline, so the delay is of the
-//! tick's order. Canary `canary=wake-no-ipi`: the doorbell is not rung. The
-//! gate row boots it under `-icount`, where the delay is virtual time and
-//! the host's load does not move it.
+//! parks a task on another hart, wakes it from this one and reads the delay
+//! until it runs: the median of nine wakes is under a tenth of a scheduler tick
+//! (a tick is `SCHED_HZ`). The bound is only meaningful in virtual time: the
+//! host's load moves a wall-clock delay by more than that, so the test runs
+//! only when the boot says it is under `-icount` (`canary=wake-ipi-virtual-time`,
+//! the gate rows') and skips in every other boot.
+//!
+//! Canary `canary=wake-no-ipi` withholds the doorbell of the probed hart while
+//! the test holds it. The woken task then runs only when the idle hart wakes for
+//! something else (its own deadline, two seconds on): the test fails with "a wake
+//! never ran its task" when that is past its wait, or with the tick-order delay
+//! otherwise. It does not pass.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -73,6 +78,9 @@ fn waker(_: usize) {
 
 azos_ktest::ktest_late! {
     fn a_cross_hart_wake_reaches_an_idle_hart_at_once() {
+        if !canary!("wake-ipi-virtual-time") {
+            return azos_ktest::skip!("wall-clock boot: the bound is judged under -icount (canary=wake-ipi-virtual-time)");
+        }
         if azos_percpu::nr_cpu_ids() < 2 {
             return azos_ktest::skip!("needs two harts");
         }

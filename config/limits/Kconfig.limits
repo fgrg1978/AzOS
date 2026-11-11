@@ -2162,7 +2162,7 @@ config MAX_MMIO_REGIONS
 config CANARY_RUNTIME_MAX
     int "Runtime gate canaries: most names the armed set holds"
     range 64 256
-    default 192
+    default 256
     help
       The size of the armed set of the runtime gate canaries
       (CANARY_RUNTIME): kernel/src/canary_rt.rs NAMES may list at most
