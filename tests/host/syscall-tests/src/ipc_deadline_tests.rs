@@ -10,7 +10,7 @@
 
 use super::harness::serial;
 use crate::ipc_deadline::{
-    admit, admit_rule, budget_record, chain, check, hosted_left, hosted_scope, ring_expired, check_caps, check_proxy, effective, is_late, late, refused_desc, Alt, Chain, Lent,
+    admit, admit_rule, budget_record, chain, check, for_hosted, for_kernel, hosted_left, hosted_scope, check_caps, check_proxy, effective, is_late, late, refused_desc, Alt, Chain, Lent,
     Refused, ServerSc, ALT_BUDGET, ALT_CEILING, ALT_DEADLINE, ALT_LATE, DENIAL_REALTIME_ON_PROXY, REFUSED_WORDS,
 };
 use azos_abi::error::Status;
@@ -469,23 +469,37 @@ fn a_hosted_calls_deadline_is_the_tasks_for_the_length_of_its_scope() {
     assert_eq!(hosted_left(a, 100 * MS), None, "the scope ended");
 }
 
-/// **An io_ring pass whose deadline has passed is refused with one record**,
-/// the receipt of the entry's window: at or before now, a `deadline-expired`
-/// record with the deadline, the instant and the owner; ahead, or none, nothing.
-///
-/// **Canary** (by hand): compare `<` for `<=`: the entry that starts at the
-/// instant of its deadline runs.
+/// **A call to a kernel-hosted interface, or the kernel's own call by name, is
+/// never refused by the chain**: under an expired ceiling the hosted call carries the
+/// ceiling (so the gate sees nothing left, refuses an effect, lands a stop), an
+/// inflated deadline is cut to it, and the kernel's call binds to a live ceiling and
+/// to none that has passed. Canary `ipc-hosted-chain-canary`: both are refused.
 #[test]
-fn a_ring_pass_deadline_at_or_before_now_is_refused_with_a_receipt() {
+fn a_hosted_or_kernel_call_is_never_refused_by_the_chain() {
     let _g = serial();
-    let owner = 0xD6_0001u32;
-    assert_eq!(ring_expired(0, 100 * MS, owner), Ok(()), "no deadline");
-    assert_eq!(ring_expired(101 * MS, 100 * MS, owner), Ok(()), "ahead");
-    assert!(records_for(owner).is_empty(), "nothing is written for an entry that may run");
-    let Err(receipt) = ring_expired(100 * MS, 100 * MS, owner) else { panic!("the instant of the deadline has passed") };
-    let rec = azos_decision::get(receipt).expect("the receipt names a record in the ring");
-    assert_eq!((rec.rule, rec.verdict, rec.subject), (Rule::DeadlineExpired as u8, Verdict::Refuse as u8, owner));
-    assert_eq!(rec.n, [100 * MS, 100 * MS, 0]);
-    assert!(ring_expired(99 * MS, 100 * MS, owner).is_err());
-    assert_eq!(records_for(owner).len(), 2);
+    let (c, srv, now) = (0xD7_0001u32, 0xD7_0002u32, 100 * MS);
+    let past = 99 * MS;
+    assert_eq!(for_hosted(now, 0, past, c, srv), Ok(past), "an expired ceiling travels to the gate");
+    assert_eq!(for_hosted(now, 150 * MS, 110 * MS, c, srv), Ok(110 * MS), "an inflated deadline is cut, not refused");
+    assert_eq!(for_hosted(now, 105 * MS, 110 * MS, c, srv), Ok(105 * MS));
+    assert_eq!(for_kernel(now, 0, past, c, srv), Ok(0), "a ceiling already past binds no kernel call");
+    assert_eq!(for_kernel(now, 0, 110 * MS, c, srv), Ok(110 * MS));
+    assert_eq!(for_kernel(now, 150 * MS, 110 * MS, c, srv), Ok(110 * MS));
+    assert!(records_for(c).is_empty() && admissions_for(c).is_empty(), "nothing was refused, so nothing is recorded");
+}
+
+/// **A stop under a chain with nothing left carries no deadline (the gate never
+/// refuses it); a drive is held to 1 ns, which its placement and commit cannot
+/// meet.** The timing a motor op reaches the gate with is `MotorTiming::under_chain`.
+///
+/// **Canary** (by hand): return the timing unchanged for `Some(0)`: the drive keeps
+/// its 2 ms and the last assertion goes red.
+#[test]
+fn a_stop_under_a_spent_chain_has_no_deadline_and_a_drive_one_ns() {
+    use crate::motor_host::MotorTiming;
+    let drive = MotorTiming { deadline_ns: 2 * MS, placement_ns: 200_000, commit_ns: 500_000, safe_op: 1, compensate_op: 0 };
+    assert_eq!(MotorTiming::NONE.under_chain(Some(0)), MotorTiming::NONE, "a stop is never held to a deadline");
+    assert_eq!(drive.under_chain(Some(0)).deadline_ns, 1);
+    assert_eq!(drive.under_chain(None).deadline_ns, 2 * MS);
+    assert_eq!(drive.under_chain(Some(600_000)).deadline_ns, 600_000);
 }

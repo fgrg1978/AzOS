@@ -282,6 +282,9 @@ ipc-chain-canary = []
 # answer is late. The host test `an_answer_after_the_ceiling_is_late_and_recorded`
 # must go red.
 ipc-late-canary = []
+# Hosted/kernel calls go through the refusing chain rule (a stop under an expired
+# ceiling is refused): `a_hosted_or_kernel_call_is_never_refused_by_the_chain` goes red.
+ipc-hosted-chain-canary = []
 # Partition scope canary, never in a real build: `block_host::scope` adds the
 # partition's start but drops the end check, so a `block` endpoint reaches
 # every sector past its partition. The host tests

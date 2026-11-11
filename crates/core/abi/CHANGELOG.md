@@ -26,9 +26,9 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 - `syscall_nr::PORT_SRC_STOP` (10), reserved for the stop notice.
 - `io_ring`: the layout is version 5 (`IO_RING_VERSION`): `DEADLINE` (3608),
   an 8-byte word after `VERSION`, holds the absolute deadline (`MONO` ns, 0 =
-  none) the entries of a pass are held to. An `OP_CALL` entry that finds it
-  expired completes `Deadline` with `CQE_F_REFUSED` and a receipt in its window
-  (`CALL_REFUSED_WORDS`); the data buffer is unchanged.
+  none) the entries of a pass carry to the interface they call, so an effect is
+  held to what is left of it; a refusal with a receipt leaves it in the entry's
+  window (`CALL_REFUSED_WORDS`). The data buffer is unchanged.
 
 - `cap::CapRef::from_raw` and `from_raw_unchecked`: a view of a handle word
   that no `Cap` holds, checked against `T`'s type tag (or not, for a word

@@ -250,7 +250,16 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     // A server working on a call that carries a deadline holds a ceiling: a
     // call it makes meanwhile is held to it (`ipc_deadline` module doc). A
     // task that holds none pays one load.
-    let eff = match chain_deadline(now, d.deadline, caller_idx, caller_tid, dest.owner) {
+    // A kernel-hosted destination is never refused by the chain: the deadline it
+    // is held to travels to the effect gate, which refuses what no longer fits and
+    // lands a stop (`chain_deadline_hosted`).
+    let hosted = azos_ipc::endpoint::host_key(dest.owner).is_some();
+    let chained = if hosted {
+        chain_deadline_soft(now, d.deadline, caller_idx, caller_tid, dest.owner, true)
+    } else {
+        chain_deadline(now, d.deadline, caller_idx, caller_tid, dest.owner)
+    };
+    let eff = match chained {
         Ok(e) => e,
         Err(Chain::Expired) => return Status::Deadline.to_syscall_ret(),
         Err(Chain::Over(r)) => {
@@ -258,7 +267,7 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
             return ADMISSION;
         }
     };
-    if eff != 0 && azos_ipc::endpoint::host_key(dest.owner).is_none() {
+    if eff != 0 && !hosted {
         if let Err(r) = admit_call(now, eff, caller_idx, caller_tid, dest.owner) {
             *out = crate::ipc_deadline::refused_desc(d, r);
             return ADMISSION;
@@ -314,7 +323,9 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
     if azos_ipc::endpoint::is_proxy(&dest) {
         return REFUSED;
     }
-    let eff = match chain_deadline(now, d.deadline, caller_idx, caller_tid, owner) {
+    // The kernel's own call is never refused by the chain (a stop, a sensor read):
+    // it takes the ceiling if one is live, and none past it.
+    let eff = match chain_deadline_soft(now, d.deadline, caller_idx, caller_tid, owner, false) {
         Ok(e) => e,
         Err(Chain::Expired) => return Status::Deadline.to_syscall_ret(),
         Err(Chain::Over(r)) => {
@@ -474,6 +485,25 @@ fn chain_deadline(now: u64, asked: u64, caller_idx: usize, caller_tid: u32, serv
     match fastcall::held(caller_idx, caller_tid) {
         Held::Live { ceiling, .. } if !CANARY_CHAIN_OFF.load(core::sync::atomic::Ordering::Relaxed) => {
             crate::ipc_deadline::chain(now, asked, ceiling, caller_tid, server)
+        }
+        _ => Ok(asked),
+    }
+}
+
+/// [`chain_deadline`] for a call to a kernel-hosted interface
+/// (`ipc_deadline::for_hosted`) or the kernel's own call by name (`for_kernel`):
+/// never refused by the chain.
+#[inline(always)]
+fn chain_deadline_soft(
+    now: u64, asked: u64, caller_idx: usize, caller_tid: u32, server: u32, hosted: bool,
+) -> Result<u64, Chain> {
+    match fastcall::held(caller_idx, caller_tid) {
+        Held::Live { ceiling, .. } if !CANARY_CHAIN_OFF.load(core::sync::atomic::Ordering::Relaxed) => {
+            if hosted {
+                crate::ipc_deadline::for_hosted(now, asked, ceiling, caller_tid, server)
+            } else {
+                crate::ipc_deadline::for_kernel(now, asked, ceiling, caller_tid, server)
+            }
         }
         _ => Ok(asked),
     }

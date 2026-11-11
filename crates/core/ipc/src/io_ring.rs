@@ -6578,8 +6578,9 @@ mod tests {
     }
 
     /// **The header deadline reaches every `OP_CALL` entry of the pass, once
-    /// read, and the entries that find it expired are refused one by one with a
-    /// receipt in their window**: 8 entries under one deadline, the test clock
+    /// read, and a refusal the endpoint makes with a receipt (here the test
+    /// endpoint stands in for one that finds the deadline spent; the kernel's
+    /// own refuses nothing for it) lands in the entry's window**: 8 entries under one deadline, the test clock
     /// lets 5 start in time, so 3 complete `-EDEADLINE` with `CQE_F_REFUSED`, the
     /// receipt, kind 0 and the deadline in their windows (the replies of the
     /// other 5 are in theirs). Each entry is one compare of the pass's word; the

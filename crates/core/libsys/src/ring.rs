@@ -219,9 +219,8 @@ impl Ring {
     /// Hold the entries of the next pass to the absolute deadline `ns`
     /// (nanoseconds on `ClockId::MONO`; 0 = none): the page's `DEADLINE` word,
     /// which the kernel reads once per pass. Write it before the entries are
-    /// published. An `OP_CALL` entry that starts at or after it completes
-    /// `Deadline` with the receipt in its window, and the effect an entry
-    /// causes is held to what is left of it.
+    /// published. The effect an `OP_CALL` entry causes is held to what is left of it;
+    /// the entry is never refused for it.
     #[inline(always)]
     pub fn set_deadline(&self, ns: u64) {
         // SAFETY: `va` is the ring page, mapped user RW while the handle

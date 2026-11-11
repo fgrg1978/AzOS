@@ -265,23 +265,20 @@ longer does.
 **A deadline over a batch of entries.** An `OP_CALL` entry cannot carry a deadline
 of its own (the entry has no free 8 bytes), so the page does: `DEADLINE` is
 written before `sq_tail` and read once per pass, and every `OP_CALL` entry of the
-pass is held to it. An entry that starts at or after it completes `-EDEADLINE`
-with `CQE_F_REFUSED` before the interface runs, and its window carries the
-receipt instead of being left alone: word 0 the id of the `deadline-expired`
-record (`why` resolves it), word 1 the kind (0), word 2 the deadline
-(`CALL_REFUSED_WORDS`); an entry that runs carries the deadline in the
-descriptor its interface reads, so the effect it causes is held to what is left
-of it (below). This is O(1) per entry: nothing is summed over the batch, and the
-kernel keeps no batch state. How many of N entries fit is read off the
-completions in user space, "k of N": without `SQE_F_LINK` every entry is
-answered, so the client counts the refused ones; with it the chain stops at the
-first refusal and the rest complete `-ECANCELED`, all or nothing in order. For
-effects a client can ask before it submits: the dry run of the effect gate
-(`dry_drive` of the speculation interface, when the build has it) gives the
-gate's real answer for each of N effects with nothing changed, the client picks
-the k that fit, holds those and commits them in order, and admission decides
-again at each commit. The ring serves kernel-hosted endpoints only, as `OP_CALL`
-always did: a call to a task-served endpoint blocks and is not a ring entry.
+pass carries it in the descriptor its interface reads. The kernel never refuses an
+entry for it: an interface that is an effect holds it to what is left of the
+deadline (below), so the effect gate refuses what no longer fits and a stop lands.
+A refusal that has a receipt leaves it in the entry's window (word 0 the record
+id, word 1 its kind, word 2 its value, `CALL_REFUSED_WORDS`); one with none leaves
+the window as ring 3 wrote it. Nothing is summed over the batch and the kernel
+keeps no batch state: how many of N entries fit is read off the completions in
+user space, "k of N" (without `SQE_F_LINK` every entry is answered; with it the
+chain stops at the first refusal and the rest complete `-ECANCELED`). For effects
+a client can ask before it submits: the dry run of the effect gate (the
+speculation interface's, where a build provides it) gives the gate's real answer
+for each of N effects with nothing changed. The ring serves kernel-hosted
+endpoints only, as `OP_CALL` always did. With `IPC_DEADLINE_CHAIN` off the word is
+ignored.
 
 **The effect gate sees the chain's deadline.** A kernel-hosted op runs on its
 caller's stack. When the call carries a deadline, the one it was made with or
@@ -292,7 +289,7 @@ ns, never to "none"). The gate is unchanged: an effect whose placement and
 commit no longer fit is refused with `Rule::EffectDeadline` and the numbers
 `[effect, the deadline it was held to, needed]`, so the end-to-end contract
 reaches the wheel. A stop is never refused: a stop under an expired ceiling
-still lands.
+still lands. A call to a kernel-hosted interface, and the kernel's own call by name, is never refused by the chain (`-EDEADLINE` and `-EADMIT` are for task-served endpoints): it carries the deadline, even a passed one, to the gate.
 
 The ceiling and the warrant a task works under are kernel state in `.bss`
 (`crates/core/ipc/src/ep_queue.rs`), valid by the generation of the call

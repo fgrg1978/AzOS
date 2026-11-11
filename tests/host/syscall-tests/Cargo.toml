@@ -338,6 +338,9 @@ ipc-chain-canary = []
 # Mirrors azos_syscall's late answer canary in the pulled-in ipc_deadline.rs:
 # no answer is late. Off: the real behaviour.
 ipc-late-canary = []
+# Hosted/kernel calls go through the refusing chain rule (a stop under an expired
+# ceiling is refused): `a_hosted_or_kernel_call_is_never_refused_by_the_chain` goes red.
+ipc-hosted-chain-canary = []
 # Mirrors azos_syscall's partition scope canary in the pulled-in
 # block_host.rs: the end of the partition is not checked. Off: the real behaviour.
 block-scope-canary = []

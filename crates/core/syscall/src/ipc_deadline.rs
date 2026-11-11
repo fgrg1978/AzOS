@@ -447,18 +447,28 @@ pub fn hosted_left(slot: usize, now: u64) -> Option<u64> {
     (d != 0).then(|| d.saturating_sub(now))
 }
 
-/// The `-EDEADLINE` of an io_ring entry whose pass carries `deadline`
-/// (`IoRing::deadline`, 0 = none): `Err(receipt)` with the id of the one
-/// `deadline-expired` record when the deadline is at or before `now`.
-pub fn ring_expired(deadline: u64, now: u64, owner_tid: u32) -> Result<(), u64> {
-    if deadline == 0 || deadline > now {
-        return Ok(());
+/// The deadline a call to a kernel-hosted interface (`for_hosted`) or the kernel's
+/// own call by name (`for_kernel`) carries when its caller works under a ceiling:
+/// never refused. A hosted call takes the sooner of its own deadline and the
+/// ceiling even when the ceiling has passed, so the effect gate sees "nothing left"
+/// and refuses an effect that needs time while a stop lands; a call by name binds
+/// to a ceiling that has not passed and to none that has (the kernel's work is not
+/// the chain's). Canary `ipc-hosted-chain-canary`: both go through [`chain`], so a
+/// stop under an expired ceiling is refused `-EDEADLINE` before the gate.
+pub fn for_hosted(now: u64, asked: u64, ceiling: u64, caller_tid: u32, server_tid: u32) -> Result<u64, Chain> {
+    if cfg!(feature = "ipc-hosted-chain-canary") {
+        return chain(now, asked, ceiling, caller_tid, server_tid);
     }
-    Err(azos_decision::record_keyed(
-        Rule::DeadlineExpired,
-        Verdict::Refuse,
-        owner_tid,
-        crate::handlers::durable_bucket(owner_tid),
-        [deadline, now, 0],
-    ))
+    Ok(effective(asked, ceiling).unwrap_or(ceiling))
+}
+
+/// See [`for_hosted`].
+pub fn for_kernel(now: u64, asked: u64, ceiling: u64, caller_tid: u32, server_tid: u32) -> Result<u64, Chain> {
+    if cfg!(feature = "ipc-hosted-chain-canary") {
+        return chain(now, asked, ceiling, caller_tid, server_tid);
+    }
+    if ceiling <= now {
+        return Ok(asked);
+    }
+    Ok(effective(asked, ceiling).unwrap_or(ceiling))
 }

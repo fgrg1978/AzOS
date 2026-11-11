@@ -217,13 +217,12 @@ fn write_contained() -> bool {
 /// seam's queue, and a suspend or a DNS nap there would hold every ring's
 /// file entries behind it.
 ///
-/// The pass's `deadline` (`IoRing::deadline`, 0 = none) is the call's: an entry
-/// that finds it at or before now is refused `-EDEADLINE` before the interface
-/// runs, with the id of the `deadline-expired` record, kind 0 and the deadline
-/// in the first words of `rep` (`azos_abi::io_ring::CALL_REFUSED_WORDS`), and an
-/// entry that runs carries it in the descriptor the interface reads, so the
-/// effect it causes is held to what is left of it (`khost::serve_admitted`).
-/// The check is one compare per entry, no sum over the batch.
+/// The pass's `deadline` (`IoRing::deadline`, 0 = none; ignored with Kconfig
+/// `IPC_DEADLINE_CHAIN` off) is the call's: the descriptor the interface reads
+/// carries it, so the effect it causes is held to what is left of it
+/// (`khost::serve_admitted`). The entry itself is never refused for it: an
+/// expired deadline leaves the gate to refuse an effect that needs time, and a
+/// stop lands.
 fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline: u64, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
     use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
     let dest = match azos_sched::current_task_slot() {
@@ -244,13 +243,9 @@ fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline
     if !iface_allowed(owner_tid, key) {
         return Err(errno(Status::Refused));
     }
-    if deadline != 0 {
-        let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
-        if let Err(receipt) = crate::ipc_deadline::ring_expired(deadline, now, owner_tid) {
-            rep[..azos_abi::io_ring::CALL_REFUSED_WORDS].copy_from_slice(&[receipt, 0, deadline]);
-            return Err(errno(Errno::EDEADLINE));
-        }
-    }
+    // The pass's deadline is the call's, whatever its state: never a reason to refuse
+    // here (a stop must land); the effect gate holds an effect to what is left.
+    let deadline = if azos_limits::IPC_DEADLINE_CHAIN { deadline } else { 0 };
     let mut d = MsgDesc { version: MSG_VERSION, n_words: n as u8, deadline, ..MsgDesc::default() };
     d.words[..n].copy_from_slice(&req[..n]);
     let mut out = MsgDesc::default();
