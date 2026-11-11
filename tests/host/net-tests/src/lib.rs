@@ -2054,6 +2054,26 @@ mod tcp_teardown_bounds {
              is a slot leak wearing a timer's clothes", st(tcp::conn_state(idx)));
     }
 
+    /// A retransmitted segment that carries data and the FIN is the peer's own
+    /// FIN: its FIN sits after the text. **Canary** `tcp-timewait-raw-seq-canary`.
+    #[test]
+    fn a_retransmitted_data_and_fin_in_time_wait_is_acknowledged_again() {
+        let _g = begin();
+        azos_drv_irqchip::clint::set_test_time(T0);
+        let (idx, _ours, theirs) = establish(7605, 44105, 0x6700_0000);
+        tcp::close(idx);
+        let fin_seq = last_seq();
+        deliver(&segment(44105, 7605, theirs, fin_seq.wrapping_add(1), ACK, 4096, &[]));
+        deliver(&segment(44105, 7605, theirs, fin_seq.wrapping_add(1), FIN | ACK, 4096, b"tail"));
+        assert!(tcp::conn_state(idx) == tcp::TcpState::TimeWait,
+            "precondition: expected TimeWait, got {}", st(tcp::conn_state(idx)));
+        wire::clear_sent();
+        deliver(&segment(44105, 7605, theirs, fin_seq.wrapping_add(1), FIN | ACK, 4096, b"tail"));
+        let out = outbound();
+        assert_eq!(out.len(), 1, "the retransmitted data+FIN drew no reply");
+        assert_eq!(out[0].ack, theirs.wrapping_add(5), "and covers the text and the FIN");
+    }
+
     /// Only the peer's own FIN is re-acknowledged and restarts the timer: a FIN
     /// at any other sequence is not a retransmission of it, and answering it
     /// would let anyone who knows the 4-tuple pin the slot.

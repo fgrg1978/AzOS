@@ -12881,6 +12881,7 @@ host_job host_canary_row "tcp: accept backlog canary" net-tests tcp-accept-backl
 host_job host_canary_row "tcp: outbound reserve canary" net-tests tcp-outbound-reserve-canary a_flood_of_inbound_handshakes_leaves_a_slot_for_a_dial
 host_job host_canary_row "tcp: cookie budget canary" net-tests tcp-cookie-unbudgeted-canary cookie_work_is_budgeted_per_window
 host_job host_canary_row "tcp: time-wait FIN canary" net-tests tcp-timewait-any-fin-canary a_fin_at_another_sequence_in_time_wait_draws_nothing_and_pins_nothing
+host_job host_canary_row "tcp: time-wait data+FIN canary" net-tests tcp-timewait-raw-seq-canary a_retransmitted_data_and_fin_in_time_wait_is_acknowledged_again
 # A UDP socket's peer and family (udp.rs `from_peer`, `bind6`): connected means that peer only, and an IPv6 datagram
 # does not land on an IPv4 socket.
 host_job host_canary_row "udp: connected peer canary" net-tests udp-any-source-canary a_connected_udp_socket_takes_datagrams_only_from_its_peer

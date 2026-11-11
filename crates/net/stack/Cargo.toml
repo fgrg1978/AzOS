@@ -97,6 +97,10 @@ forward-ip-options-canary = []
 # Canary (host suite `net-tests`): TIME-WAIT acknowledges a FIN at any
 # sequence and restarts its timer on it. Never in a real build.
 tcp-timewait-any-fin-canary = []
+# Canary (host suite `net-tests`): TIME-WAIT compares the raw segment sequence
+# with RCV.NXT - 1, so a retransmitted data+FIN is not acknowledged. Never in a
+# real build.
+tcp-timewait-raw-seq-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []
