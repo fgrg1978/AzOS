@@ -29,6 +29,9 @@
 //! - `effect_spec` (feature `effect-spec`, Kconfig `EFFECT_SPECULATION`;
 //!   innovation R6): a dry run of the gate's admission, and a bounded chain of
 //!   held effects a Domain commits through the gate again or aborts.
+//! - `lease` (feature `effect-leases`, Kconfig `EFFECT_LEASES`): the table of
+//!   effect leases, a non-Safe effect that falls back to a Safe op when its
+//!   holder stops renewing (`Documentation/design/effect-leases.md`).
 //! - [`logger`]: the flight recorder (per-CPU queues + durable FAT32 log) every safety
 //!   record goes to, and the boot replay of the latch.
 //! - [`boot_latch`], [`sys_wdt`], [`watchdog`]: the boot latch replay, the
@@ -62,6 +65,8 @@ pub mod estop_line;
 pub mod estop_pin;
 pub mod gate;
 pub mod kind;
+#[cfg(feature = "effect-leases")]
+pub mod lease;
 pub mod liveness;
 pub mod logger;
 pub mod providers;

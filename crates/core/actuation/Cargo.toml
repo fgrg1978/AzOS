@@ -39,6 +39,12 @@ wrap-tail-canary = []
 # is issued by the effect gate (`effect_gate.rs`), after its record is on the
 # flight recorder's queue. Off: the gate is not linked or installed.
 effect-gate = []
+# Kconfig EFFECT_LEASES (kernel feature `effect-leases`): the effect lease
+# table (`lease.rs`), a non-Safe effect that falls back to a Safe op when its
+# holder stops renewing. Off: the module is not built.
+effect-leases = []
+# Gate canary only (host suite `actuation-tests`): a lapsed lease never fires.
+lease-never-expires-canary = []
 # Gate canary only (host suite `actuation-tests`): the effect gate issues the
 # device op BEFORE committing its record, so the write-ahead tests must go red.
 effect-issue-before-commit-canary = []

@@ -61,6 +61,12 @@ mod safe_state;
 #[allow(dead_code)]
 #[path = "../../../../crates/core/actuation/src/effect_spec.rs"]
 mod effect_spec;
+#[cfg(feature = "effect-leases")]
+#[allow(dead_code)]
+#[path = "../../../../crates/core/actuation/src/lease.rs"]
+mod lease;
+#[cfg(all(test, feature = "effect-leases"))]
+mod lease_tests;
 
 #[cfg(test)]
 mod deadline;

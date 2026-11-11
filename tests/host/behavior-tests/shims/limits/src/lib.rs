@@ -48,6 +48,8 @@ pub const EFFECT_SPEC_DOMAINS: usize = 4;
 pub const EFFECT_SPEC_WINDOW_MS: usize = 1_000;
 /// Kconfig `B2_HOLD_MIN_MS` (B2), at its default.
 pub const B2_HOLD_MIN_MS: usize = 500;
+/// Kconfig `EFFECT_LEASE_MAX` (effect leases), at its default.
+pub const EFFECT_LEASE_MAX: usize = 16;
 
 /// Kconfig `COMPANION_TX_STALL_MS`, at its default.
 pub const COMPANION_TX_STALL_MS: u64 = 2_000;

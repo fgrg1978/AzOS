@@ -242,7 +242,10 @@ trades availability for a stricter guarantee.
    has one, `lease::arm` (first command) or `lease::renew` with the call's
    deadline. A full table refuses with a new `Why::NoLease` in the style of
    `Why::NoWatch` (fail closed: an effect that cannot be leased is not issued).
-   Cancelled with the watch if the record cannot be committed.
+   Cancelled with the watch if the record cannot be committed. The lookup is
+   `lease::touch` (find, then renew or arm): a scan of at most
+   `EFFECT_LEASE_MAX` slots; if that measures badly the handle moves into the
+   holder's per-kind state.
 2. `issue`, `Class::Safe` arm: renew only (a stop never arms, never refuses).
 3. `sys_wdt`/timer tick: the sweep call, `lease::expire_check(now, |fire|
    ...)`, whose closure drives `safe_state`'s driver and writes the receipt.
