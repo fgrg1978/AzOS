@@ -229,7 +229,7 @@ fn gate_pair(e: &azos_syscall::motor_host::MotorEffect) -> (azos_actuation::effe
 /// the gate's own seams.
 #[cfg(feature = "effect-gate")]
 fn wire_motor_effects() {
-    use azos_actuation::effect_gate::{issue, KIND_MOTOR};
+    use azos_actuation::effect_gate::{issue, Class, Effect, KIND_MOTOR};
     // Through a hook: `crates/core/syscall` cannot depend on the actuation
     // core. A stop, brake or coast is `Class::Safe` (never refused), any
     // other motion `Class::Reversible`.
