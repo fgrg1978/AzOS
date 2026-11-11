@@ -50,6 +50,8 @@
 
 #[cfg(test)]
 mod record;
+#[cfg(test)]
+mod stamp;
 
 #[cfg(test)]
 mod tests {

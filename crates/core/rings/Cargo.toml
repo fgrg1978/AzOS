@@ -9,6 +9,14 @@ description = "The ring shapes: Queue (SPSC, backpressured, every item consumed 
 [dependencies]
 
 [features]
+# Kconfig EFFECT_FRESHNESS: the kernel's stamp on a published sample (`stamp.rs`,
+# `BytesProducer::push_stamped`). Off: neither is compiled.
+stamp = []
+# The stamp book hands back the entry of whichever sample shares the slot, not
+# the one asked for (rings-tests).
+canary-stamp-no-seq-check = ["stamp"]
+# The producer stamps an item it dropped as if it had published it (rings-tests).
+canary-stamp-dropped = ["stamp"]
 # Canaries for tests/host/rings-tests: each breaks one check on purpose so the
 # test that guards it must go red. Never enabled in a kernel build.
 canary-no-recheck = []

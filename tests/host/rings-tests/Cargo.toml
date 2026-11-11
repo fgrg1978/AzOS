@@ -10,7 +10,7 @@ description = "Host-side tests for azos_rings (Queue and Log). Excluded from the
 [workspace]
 
 [dependencies]
-azos_rings = { path = "../../../crates/core/rings", features = ["test-hook"] }
+azos_rings = { path = "../../../crates/core/rings", features = ["test-hook", "stamp"] }
 
 [features]
 canary-hook-any-region = ["azos_rings/canary-hook-any-region"]
@@ -23,3 +23,5 @@ canary-record-stale = ["azos_rings/canary-record-stale"]
 canary-record-unordered = ["azos_rings/canary-record-unordered"]
 canary-record-pending-empty = ["azos_rings/canary-record-pending-empty"]
 canary-record-renumber = ["azos_rings/canary-record-renumber"]
+canary-stamp-no-seq-check = ["azos_rings/canary-stamp-no-seq-check"]
+canary-stamp-dropped = ["azos_rings/canary-stamp-dropped"]

@@ -230,6 +230,17 @@ impl BytesProducer {
     /// blocks: a full ring drops this item (`Publish::Dropped`, `fill` not
     /// called).
     pub fn push_with(&mut self, acq_ns: u64, fill: impl FnOnce(*mut u8, usize) -> usize) -> Publish {
+        self.push_inner(acq_ns, fill, |_| {})
+    }
+
+    /// [`BytesProducer::push_with`] that calls `before_publish(seq)` once the
+    /// slot is written and before it becomes visible, and not at all for a drop.
+    fn push_inner(
+        &mut self,
+        acq_ns: u64,
+        fill: impl FnOnce(*mut u8, usize) -> usize,
+        before_publish: impl FnOnce(u32),
+    ) -> Publish {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         // The tail is the consumer's word: untrusted. Anything at or past
@@ -238,6 +249,9 @@ impl BytesProducer {
         if self.head.wrapping_sub(tail) >= self.ring.cap {
             self.drops = self.drops.wrapping_add(1);
             ring_word(self.ring.base, RING_DROPS).store(self.drops, Ordering::Relaxed);
+            // Canary: a dropped item is stamped as if it had been published.
+            #[cfg(feature = "canary-stamp-dropped")]
+            before_publish(seq);
             return Publish::Dropped;
         }
         let s = self.ring.slot(self.head);
@@ -251,6 +265,7 @@ impl BytesProducer {
             core::ptr::write_volatile((s + 4) as *mut u32, seq);
             core::ptr::write_volatile((s + 8) as *mut u64, acq_ns);
         }
+        before_publish(seq);
         let h = self.head;
         self.head = h.wrapping_add(1);
         match ring_push_publish(self.ring.base, h) {
@@ -297,6 +312,31 @@ impl BytesProducer {
             }
             a + b
         })
+    }
+
+    /// [`BytesProducer::push`] that also stamps the sample in `book` with the
+    /// device generation `gen` and the kernel clock `now_ns`, before the slot is
+    /// published: the kernel's stamp, which the producer's own `acq_ns` is not
+    /// (Kconfig `EFFECT_FRESHNESS`). A dropped item gets no stamp.
+    #[cfg(feature = "stamp")]
+    pub fn push_stamped<const K: usize>(
+        &mut self,
+        book: &crate::StampBook<K>,
+        gen: u32,
+        now_ns: u64,
+        acq_ns: u64,
+        src: &[u8],
+    ) -> Publish {
+        self.push_inner(
+            acq_ns,
+            |dst, room| {
+                let n = src.len().min(room);
+                // SAFETY: `dst` has `room` bytes inside the slot.
+                unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n) };
+                n
+            },
+            |seq| book.record(crate::Stamp { gen, seq, ts_ns: now_ns }),
+        )
     }
 
     /// [`BytesProducer::push_with`] copying `src` (truncated to the slot).

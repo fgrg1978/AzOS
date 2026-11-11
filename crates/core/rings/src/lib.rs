@@ -47,9 +47,13 @@
 mod log;
 mod queue;
 pub mod region;
+#[cfg(feature = "stamp")]
+mod stamp;
 
 pub use log::{Log, Next, Reader, Writer};
 pub use queue::{Consumer, Full, Producer, Push, Queue};
+#[cfg(feature = "stamp")]
+pub use stamp::{GenCounter, Stamp, StampBook};
 
 /// Called after every head advance, with the new head (items published so
 /// far). The hook for "wake the other side"; it must not block.
