@@ -185,7 +185,9 @@ pub fn check_binding(b: &Binding, sched: &[u8], ctx: &DeviceContext) -> Result<O
     }
     if !cfg!(feature = "topo-device-canary") {
         match (b.device, ctx.device_id) {
-            (Some(_), None) if ctx.bind_device => return Err(SignedRefusal::Unprovisioned),
+            (Some(_), None) if ctx.bind_device || !cfg!(feature = "topo-lax-unprovisioned-canary") => {
+                return Err(SignedRefusal::Unprovisioned)
+            }
             (Some(want), Some(have)) if want != have => return Err(SignedRefusal::WrongDevice),
             _ => {}
         }

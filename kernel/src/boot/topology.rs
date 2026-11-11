@@ -251,6 +251,13 @@ fn signed_source(
     let (candidate, caps_len, sched_len, counter) = signed_candidate(num_cpus, &ctx);
     let ticks = azos_drv_sys::timebase::now().wrapping_sub(t0);
     let ns = ticks_to_ns(ticks);
+    // A set that is judged by a floor nothing could read.
+    if !matches!(candidate, azos_topology::signed::Candidate::Absent)
+        && azos_limits::TOPOLOGY_COUNTER_FLOOR
+        && !super::config_auth::tail_writable()
+    {
+        floor_unreadable();
+    }
     let action = decide(policy, candidate);
     match action {
         SourceAction::Signed => {
@@ -278,7 +285,7 @@ fn signed_source(
         }
         SourceAction::FallbackInvalid(r) => {
             azos_drv_sys::kerr!("[TOPO] REFUSED: the signed topology on the volume: {:?} — the built-in \
-                       topology is installed ({} ticks, {} ns)", r, ticks, ns);
+                       topology is installed ({} ticks, {} ns){}", r, ticks, ns, tail_note(&r));
             record(azos_actuation::logger::TOPO_ACTION_FALLBACK_INVALID, r.code());
         }
         SourceAction::HaltMissing => {
@@ -288,11 +295,22 @@ fn signed_source(
         }
         SourceAction::HaltInvalid(r) => {
             azos_drv_sys::kerr!("[TOPO] REFUSED: the signed topology on the volume: {:?} — the policy \
-                       halts ({} ticks)", r, ticks);
+                       halts ({} ticks){}", r, ticks, tail_note(&r));
             record(azos_actuation::logger::TOPO_ACTION_HALT_INVALID, r.code());
         }
     }
     action
+}
+
+/// What explains an `Unprovisioned` refusal: the device record is read from
+/// the reserved tail, which is used only when no filesystem or partition
+/// reaches it (`reserved_tail::verdict`).
+fn tail_note(r: &azos_topology::signed::SignedRefusal) -> alloc::string::String {
+    use azos_topology::signed::SignedRefusal;
+    if !matches!(r, SignedRefusal::Unprovisioned) {
+        return alloc::string::String::new();
+    }
+    alloc::format!("; reserved tail: {:?}", crate::reserved_tail::verdict())
 }
 
 /// Timebase ticks to nanoseconds (`TIMER_FREQ` is per board).
@@ -330,6 +348,24 @@ fn read_topo_floor() -> u64 {
         return 0;
     }
     azos_topology::device_record::topo_floor_decode(&sector).unwrap_or(0)
+}
+
+/// `Rule::Durability` `flush` of a floor that could not be read at all.
+const FLOOR_UNREADABLE: u64 = 2;
+
+/// The counter floor is enforced but the reserved tail is not ours (a
+/// partition or the filesystem reaches it, or its layout is unknown): the
+/// floor is 0 for this boot, which accepts any older validly signed set.
+/// Said on the console with the tail's verdict and recorded, so the symptom
+/// is diagnosable.
+fn floor_unreadable() {
+    let why = crate::reserved_tail::verdict();
+    azos_drv_sys::kwarn!("[TOPO] WARNING: topology counter floor unreadable (reserved tail: {:?}); \
+               the floor is 0 for this boot: an older signed topology is accepted", why);
+    azos_decision::record(
+        azos_decision::Rule::Durability, azos_decision::Verdict::Refuse,
+        super::config_auth::FLOOR_RECORD_TOPOLOGY, [0, 0, FLOOR_UNREADABLE],
+    );
 }
 
 /// Raise the floor to the counter of the topology just installed, and flush.

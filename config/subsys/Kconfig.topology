@@ -128,7 +128,8 @@ config TOPOLOGY_BIND_DEVICE
       signed for another device is refused (SAFETY_TOPO_SOURCE detail step
       8), a file with no `device` key too (step 10), and so is any file on a
       device with no record (step 11). With n, `device` is optional, and
-      still checked when present.
+      still checked when present: a file that names a device is refused on a
+      device with no record (or whose reserved tail is not ours) even then.
 
       Default y for every profile: `make` writes the image's own id into the
       files it signs (QEMU images and board volumes alike). Cost: a 16-byte

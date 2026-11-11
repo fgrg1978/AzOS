@@ -5496,6 +5496,23 @@ mod signed_topology_tests {
         assert_eq!(load(&caps, &sched, &unprov), Err(SignedRefusal::Unprovisioned));
     }
 
+    /// **A file that names a device never boots on one with no record,
+    /// whatever the binding policy.** With `TOPOLOGY_BIND_DEVICE` off the
+    /// `device` key is optional but "still checked when present": a device
+    /// that cannot say who it is (no record, or the reserved tail judged
+    /// not ours) cannot satisfy it. A file with no `device` key still loads.
+    ///
+    /// **Canary.** `topo-lax-unprovisioned-canary` (the old asymmetry): the
+    /// bound file loads on the unprovisioned device.
+    #[test]
+    fn a_bound_file_is_refused_on_an_unprovisioned_device_even_when_the_policy_does_not_bind() {
+        let lax_unprov = DeviceContext { device_id: None, bind_device: false, enforce_floor: false, ..ctx(0) };
+        let (caps, sched) = emitted(&builtin());
+        assert_eq!(load(&caps, &sched, &lax_unprov), Err(SignedRefusal::Unprovisioned));
+        let (caps, sched) = emitted_bound(&builtin(), None, None);
+        assert_eq!(load(&caps, &sched, &lax_unprov), Ok(None));
+    }
+
     #[test]
     fn binding_keys_need_format_4_once_and_well_formed() {
         let h = "0".repeat(64);

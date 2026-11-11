@@ -87,6 +87,9 @@ topo-verify-skip-canary = []
 # turn its gate row red. Never in a shipped build.
 topo-sched-hash-canary = []
 topo-device-canary = []
+# Host canary: a file that names a device is accepted on a device with no
+# record when TOPOLOGY_BIND_DEVICE is off.
+topo-lax-unprovisioned-canary = []
 # Host canary, never in a real build: a `[usb.*]` row's `port` selector matches every port.
 usb-port-ignored-canary = []
 # Host canary, never in a real build: the default topology carries no `[usb.*]` row.

@@ -1227,8 +1227,10 @@ pub const RULES: &[RuleInfo] = &[
     RuleInfo {
         // The subject is the record: 1 the topology counter floor, 2 the
         // CONFIG.SIG counter floor. `from` and `to` are the floor before and
-        // the one written; `flush` 1 is the device's `Unsupported`. Only
-        // `refuse` is recorded: the floor stays the old one for this boot.
+        // the one written; `flush` 1 is the device's `Unsupported`, 2 the
+        // floor could not be read (the reserved tail is not ours: `from` and
+        // `to` are 0 and the floor is 0 for the boot). Only `refuse` is
+        // recorded: the floor stays the old one for this boot.
         name: "durability",
         subject: "record",
         fields: ["from", "to", "flush"],
