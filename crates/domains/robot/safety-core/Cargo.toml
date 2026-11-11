@@ -70,7 +70,6 @@ azos_sched    = { workspace = true }
 azos_ipc      = { workspace = true }
 azos_syscall  = { workspace = true }
 azos_actuation = { workspace = true }
-azos_decision = { workspace = true }
 azos_ext_api = { workspace = true }
 azos_behavior = { workspace = true }
 azos_robot_sensors = { workspace = true }

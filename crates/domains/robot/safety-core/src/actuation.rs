@@ -281,7 +281,6 @@ fn wire_speculative_effects() {
     use azos_actuation::effect_gate::{self, Class};
     use azos_actuation::effect_spec::{self, HoldError, Replay};
     use azos_actuation::{effect, kind::KIND_MOTOR};
-    use azos_decision::{Rule, Verdict};
     use azos_syscall::motor_host::{self as host, Ended, HoldReply, MotorEffect, MotorTiming, Receipt, Replayed};
 
     fn domain_of(tid: u32) -> u32 {
@@ -292,11 +291,11 @@ fn wire_speculative_effects() {
     }
     fn dry(e: &MotorEffect, halted: bool) -> Receipt {
         let (effect, t) = gate_pair(e);
-        if let Err(n) = effect::dry_kind(KIND_MOTOR, effect.class, e.wheel) {
-            return Receipt { rule: Rule::EffectUnserved as u8, verdict: Verdict::Refuse as u8, n };
+        if let Err((rule, n)) = effect::dry_kind(KIND_MOTOR, effect.class, e.wheel) {
+            return Receipt { rule, verdict: effect::VERDICT_REFUSE, n };
         }
         if halted {
-            return Receipt { rule: host::RULE_NONE, verdict: Verdict::Refuse as u8, n: [0; 3] };
+            return Receipt { rule: host::RULE_NONE, verdict: effect::VERDICT_REFUSE, n: [0; 3] };
         }
         let r = effect_gate::dry_run(&effect, &t);
         Receipt { rule: r.rule as u8, verdict: r.verdict as u8, n: r.numbers }

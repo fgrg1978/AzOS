@@ -15,14 +15,17 @@ use crate::kind::Class;
 /// (`Rule::EffectUnserved`; 0 when decision records are off in this build)
 /// when none does. `device` is the effect's subject.
 pub fn admit_kind(kind: u8, class: Class, device: u32, tid: u32) -> Result<(), u64> {
-    dry_kind(kind, class, device).map_err(|n| record_receipt(Rule::EffectUnserved, Verdict::Refuse, tid, n))
+    dry_kind(kind, class, device).map_err(|(_, n)| record_receipt(Rule::EffectUnserved, Verdict::Refuse, tid, n))
 }
 
-/// [`admit_kind`] without the record: `Err` with the numbers the refusal's
-/// record would carry.
-pub fn dry_kind(kind: u8, class: Class, device: u32) -> Result<(), [u64; 3]> {
+/// The verdict number of a refusal, for a receipt that names no [`Verdict`].
+pub const VERDICT_REFUSE: u8 = Verdict::Refuse as u8;
+
+/// [`admit_kind`] without the record: `Err` with the rule's number and the
+/// numbers the refusal's record would carry.
+pub fn dry_kind(kind: u8, class: Class, device: u32) -> Result<(), (u8, [u64; 3])> {
     if crate::providers::serves(kind) {
         return Ok(());
     }
-    Err([(kind as u64) << 8 | class as u64, device as u64, 0])
+    Err((Rule::EffectUnserved as u8, [(kind as u64) << 8 | class as u64, device as u64, 0]))
 }
