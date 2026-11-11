@@ -3395,19 +3395,20 @@ azos_ktest::ktest_late! {
 // Canary `budget-exec-zeroes-canary`: the reset keeps nothing.
 azos_ktest::ktest_late! {
     fn budget_exec_keeps_the_object_pages() {
-        use azos_ipc::memobj::{memobj_create_spec, memobj_release, MemPerms, MemSpec};
+        use azos_ipc::memobj::{memobj_create_spec, memobj_release_ref, MemPerms, MemSpec};
         let Some(key) = azos_sched::scheduler::current_domain() else { return Err("no Domain") };
         let tid = azos_sched::scheduler::current_task_tid();
         let before = azos_sched::domain::used_limit(key).0;
         let held = azos_ipc::memobj::memobj_charged_pages(key);
         let id = memobj_create_spec(tid, 4, &MemSpec::anon(MemPerms::ReadWrite)).map_err(|_| "no object")?;
         if azos_sched::domain::used_limit(key).0 != before + 4 {
-            let _ = memobj_release(tid, id);
+            let _ = memobj_release_ref(tid, id);
             return Err("the object was not charged to the Domain");
         }
         azos_sched::domain::reset_budget(key);
         let kept = azos_sched::domain::used_limit(key).0;
-        let released = memobj_release(tid, id);
+        // `id` is the packed reference `memobj_create_spec` answers, not a table index.
+        let released = memobj_release_ref(tid, id).is_ok();
         let after = azos_sched::domain::used_limit(key).0;
         // Put the count back where this test found it.
         azos_sched::domain::charge_unrefused(key, before.saturating_sub(after));

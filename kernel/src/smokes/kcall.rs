@@ -422,6 +422,8 @@ azos_ktest::ktest_late! {
         if HUNG_SERVER[1].load(Ordering::Acquire) != 1 {
             return Err("the call reached the host without a deadline, so nothing was lent to it");
         }
+        azos_drv_sys::kprintln!("# hung host: the host held the call at priority {} (reader {}, its own {})",
+            HUNG_SERVER[0].load(Ordering::Acquire), PRIO, azos_sched::DEFAULT_PRIORITY);
         if HUNG_SERVER[0].load(Ordering::Acquire) != PRIO {
             return Err("the host did not run at the waiting reader's priority");
         }
