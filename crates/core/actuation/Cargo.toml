@@ -140,6 +140,8 @@ dry-run-skips-judge-canary = []
 dry-run-records-canary = []
 # estop.rs: the release checks the arming, then drops the bit with a plain store.
 estop-latch-store-canary = []
+# estop.rs: a release warrant does not bind the arming; it releases whichever is current.
+estop-warrant-arming-canary = []
 
 [dependencies]
 azos_arch     = { workspace = true }

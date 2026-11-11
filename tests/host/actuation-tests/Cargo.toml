@@ -112,6 +112,8 @@ spec-no-abort-canary = []
 spec-commit-drops-late-canary = []
 # estop.rs: the release checks the arming, then drops the bit with a plain store.
 estop-latch-store-canary = []
+# estop.rs: a release warrant does not bind the arming; it releases whichever is current.
+estop-warrant-arming-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

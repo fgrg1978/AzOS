@@ -13,28 +13,43 @@
 //! robot extension's effect provider (`crate::providers`) makes the companion's
 //! cached remote action the stop when the latch arms (see [`estop_activate`]).
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use azos_sync::SpinLock;
 use crate::logger::OPERATOR_KEY_FP_BYTES;
 
 // ---------------------------------------------------------------------------
 // Remote emergency stop (set by PKT_ESTOP, cleared by MODE_CMD)
 // ---------------------------------------------------------------------------
-/// Bit 0: the latch is armed. The rest counts armings (every latch event, also
-/// while armed), so a release can be bound to the arming it answers
-/// ([`estop_state`], [`estop_release_if`]).
-static ESTOP_STATE: AtomicU32 = AtomicU32::new(0);
+/// Bit 0: the latch is armed. The other 63 bits count armings (every latch
+/// event, also while armed): a release names the arming it answers
+/// ([`ReleaseAuthority`], [`estop_release_if`]) and clears exactly that one. A
+/// 63-bit count does not wrap in the life of a device.
+static ESTOP_STATE: AtomicU64 = AtomicU64::new(0);
 
 /// Put the latch word in an arbitrary state: the proofs start from any word.
 #[cfg(any(test, kani))]
-pub fn proof_set_state(word: u32) {
+pub fn proof_set_state(word: u64) {
     ESTOP_STATE.store(word, Ordering::SeqCst);
 }
 
-/// The latch word, to read BEFORE verifying a release and hand to
-/// [`estop_release_if`]. Bit 0 is the armed bit.
-pub fn estop_state() -> u32 {
+/// The latch word: bit 0 is the armed bit, the rest is [`arming_of`].
+pub fn estop_state() -> u64 {
     ESTOP_STATE.load(Ordering::Acquire)
+}
+
+/// The arming number of a latch word: how many latch events have landed. The
+/// operator signs the number of the arming being released.
+pub const fn arming_of(word: u64) -> u64 {
+    word >> 1
+}
+
+/// Bits of the arming number: the latch word's other bit is the armed bit. A
+/// number of 2^63 or more names no arming.
+pub const ARMING_BITS: u32 = 63;
+
+/// The latch word of the arming numbered `arming` (below 2^[`ARMING_BITS`]).
+const fn armed_word(arming: u64) -> u64 {
+    (arming << 1) | 1
 }
 
 // REQ: SC-ESTOP-001
@@ -181,7 +196,7 @@ pub fn note_refused_estop_clear() -> Option<u32> {
 /// latch, so the unchecked clear itself must not be reachable from outside
 /// this module. Body unchanged from the earlier `pub fn
 /// estop_deactivate`.
-fn estop_deactivate_unchecked(seen: Option<u32>) -> bool {
+fn estop_deactivate_unchecked(seen: Option<u64>) -> bool {
     // Stamp before the latch bit drops, so the drivetrain loop that sees the
     // clear also sees the stamp; a release that fails gives the old stamp back.
     // `max(1)`: zero is "never cleared".
@@ -305,7 +320,7 @@ pub fn estop_cleared_at() -> u64 {
 /// now the ONLY way to clear [`ESTOP_STATE`] — there is no `pub` path to
 /// [`estop_deactivate_unchecked`] left in the kernel.
 #[derive(Debug)]
-pub struct ReleaseAuthority(());
+pub struct ReleaseAuthority(Option<u64>);
 
 #[cfg(any(test, kani))]
 impl ReleaseAuthority {
@@ -317,7 +332,12 @@ impl ReleaseAuthority {
     /// deliberately not a `pub` bypass: the canary in the gate row greps the
     /// kernel binary for the symbol and expects it ABSENT.
     pub fn for_test() -> Self {
-        ReleaseAuthority(())
+        ReleaseAuthority(None)
+    }
+
+    /// Test-only proof of a warrant for the arming numbered `arming`.
+    pub fn for_test_arming(arming: u64) -> Self {
+        ReleaseAuthority(Some(arming))
     }
 }
 
@@ -335,11 +355,15 @@ pub fn estop_release(_proof: ReleaseAuthority) {
 }
 
 // REQ: SC-ESTOP-004
-/// [`estop_release`] for the arming `seen` ([`estop_state`], read before the
-/// proof was verified): `false`, with the latch untouched, when a latch event
-/// has landed since, because the operator signed for an earlier arming.
-pub fn estop_release_if(_proof: ReleaseAuthority, seen: u32) -> bool {
-    estop_deactivate_unchecked(Some(seen))
+/// Release the arming the warrant names, and only that one: `false`, with the
+/// latch untouched, when the latch is not armed at that arming (a later latch
+/// event landed, or it was released already). A warrant for a target other than
+/// the latch names no arming and releases nothing.
+pub fn estop_release_if(proof: ReleaseAuthority) -> bool {
+    match proof.0 {
+        Some(arming) if arming < 1 << ARMING_BITS => estop_deactivate_unchecked(Some(armed_word(arming))),
+        _ => false,
+    }
 }
 
 /// Fixed context that opens every operator-release message, so a signature
@@ -347,8 +371,9 @@ pub fn estop_release_if(_proof: ReleaseAuthority, seen: u32) -> bool {
 /// cannot be replayed here even under the same key. v2: the message also
 /// names what is released and on which robot ([`ReleaseTarget`],
 /// [`release_device_init`]); a v1 signature (context and nonce only) is no
-/// warrant.
-pub const RELEASE_CONTEXT: &[u8] = b"AZOS-RELEASE-v2";
+/// warrant. v3: a latch release also names the arming it releases
+/// ([`ReleaseTarget::Latch`]); a v2 signature is no warrant.
+pub const RELEASE_CONTEXT: &[u8] = b"AZOS-RELEASE-v3";
 
 /// What a warrant releases. It is part of the signed message, so a warrant for
 /// one target is no warrant for another: a hold release of one wheel does not
@@ -356,8 +381,9 @@ pub const RELEASE_CONTEXT: &[u8] = b"AZOS-RELEASE-v2";
 /// lifts no hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseTarget {
-    /// The e-stop latch ([`estop_release`]).
-    Latch,
+    /// The e-stop latch, at the arming numbered `arming` ([`arming_of`]): the
+    /// warrant releases that arming and no later one.
+    Latch { arming: u64 },
     /// A device the kernel holds in its safe state (
     /// `safe_state::release`): its kind and subject.
     Hold { kind: u8, subject: u16 },
@@ -384,9 +410,10 @@ pub const RELEASE_DEVICE_ID_BYTES: usize = 16;
 ///   16  device id (this robot's device record)
 ///   1   kind      (0 for the latch)
 ///   2   subject, big-endian (0 for the latch)
+///   8   arming, big-endian (the latch's arming number; 0 for a hold)
 ///   8   nonce, big-endian
 /// ```
-pub const RELEASE_MSG_LEN: usize = RELEASE_CONTEXT.len() + 1 + RELEASE_DEVICE_ID_BYTES + 3 + 8;
+pub const RELEASE_MSG_LEN: usize = RELEASE_CONTEXT.len() + 1 + RELEASE_DEVICE_ID_BYTES + 3 + 8 + 8;
 
 /// The context of a signed relaxation (the operator's warrant to make the
 /// machine less restricted: clear degraded mode, lower the semantic level, a
@@ -425,6 +452,11 @@ pub const RELEASE_SIG_BYTES: usize = azos_crypto::ed25519::ED25519_SIGNATURE_SIZ
 /// (1 byte, `crate::companion_protocol`) is — and remains — a bare request; only
 /// a payload at least this much LONGER can carry a proof.
 pub const RELEASE_PROOF_BYTES: usize = 8 + RELEASE_SIG_BYTES;
+
+/// Wire length of the proof of a LATCH release: the arming it releases
+/// (8 bytes, big-endian) ahead of the nonce and signature. A hold release
+/// carries [`RELEASE_PROOF_BYTES`].
+pub const LATCH_PROOF_BYTES: usize = 8 + RELEASE_PROOF_BYTES;
 
 /// The operator authority's Ed25519 public key, or `None` if never
 /// provisioned. `None` is the fail-closed default: with no key, every release
@@ -698,9 +730,9 @@ pub const RELEASE_CAUSE_KEY_NOT_DURABLE: u64 = 4;
 /// Build the exact bytes an operator signs to authorise one release of
 /// `target` on the robot `device` names ([`RELEASE_MSG_LEN`] has the layout).
 fn release_message(target: ReleaseTarget, device: &[u8; RELEASE_DEVICE_ID_BYTES], nonce: u64) -> [u8; RELEASE_MSG_LEN] {
-    let (purpose, kind, subject) = match target {
-        ReleaseTarget::Latch => (RELEASE_PURPOSE_LATCH, 0, 0),
-        ReleaseTarget::Hold { kind, subject } => (RELEASE_PURPOSE_HOLD, kind, subject),
+    let (purpose, kind, subject, arming) = match target {
+        ReleaseTarget::Latch { arming } => (RELEASE_PURPOSE_LATCH, 0, 0, arming),
+        ReleaseTarget::Hold { kind, subject } => (RELEASE_PURPOSE_HOLD, kind, subject, 0),
     };
     let c = RELEASE_CONTEXT.len();
     let d = c + 1 + RELEASE_DEVICE_ID_BYTES;
@@ -710,7 +742,8 @@ fn release_message(target: ReleaseTarget, device: &[u8; RELEASE_DEVICE_ID_BYTES]
     msg[c + 1..d].copy_from_slice(device);
     msg[d] = kind;
     msg[d + 1..d + 3].copy_from_slice(&subject.to_be_bytes());
-    msg[d + 3..].copy_from_slice(&nonce.to_be_bytes());
+    msg[d + 3..d + 11].copy_from_slice(&arming.to_be_bytes());
+    msg[d + 11..].copy_from_slice(&nonce.to_be_bytes());
     msg
 }
 
@@ -822,10 +855,11 @@ pub const ESTOP_ACTION_REFUSED_MIRROR: u8 = 4;
 /// attacker without the key never reaches it, so cannot fill the decision
 /// ring with receipts.
 pub fn verify_operator_release(
+    arming: u64,
     nonce: u64,
     sig: &[u8; RELEASE_SIG_BYTES],
 ) -> Result<ReleaseAuthority, ReleaseDenial> {
-    verify_operator_release_of(ReleaseTarget::Latch, nonce, sig)
+    verify_operator_release_of(ReleaseTarget::Latch { arming }, nonce, sig)
 }
 
 /// [`verify_operator_release`] of any target: the warrant must have been
@@ -855,8 +889,21 @@ pub fn verify_operator_release_for(
 ) -> Result<ReleaseAuthority, ReleaseDenial> {
     let key = operator_pubkey().ok_or(ReleaseDenial::NoAuthorityKey)?;
     let device = device_for(dev_build)?;
+    // Canary: the signature does not cover the arming, and the warrant
+    // releases whichever arming is current when it is checked.
+    #[cfg(feature = "estop-warrant-arming-canary")]
+    let target = match target {
+        ReleaseTarget::Latch { .. } => ReleaseTarget::Latch { arming: 0 },
+        hold => hold,
+    };
     accept_signed(dev_build, &key, &release_message(target, &device, nonce), nonce, sig)?;
-    Ok(ReleaseAuthority(()))
+    Ok(ReleaseAuthority(match target {
+        #[cfg(not(feature = "estop-warrant-arming-canary"))]
+        ReleaseTarget::Latch { arming } => Some(arming),
+        #[cfg(feature = "estop-warrant-arming-canary")]
+        ReleaseTarget::Latch { .. } => Some(arming_of(estop_state())),
+        ReleaseTarget::Hold { .. } => None,
+    }))
 }
 
 /// This robot's identity for a warrant: its device record's id, or in a
@@ -1004,7 +1051,7 @@ pub const ESTOP_ACTION_FLIGHT_FAILSAFE: u8 = 17;
 
 /// `SAFETY_ESTOP` action code of an operator release that was refused because a
 /// latch landed while its warrant was being verified (`estop_release_if`).
-/// `detail` is the latch word the release was checked against. The latch holds,
+/// `detail` is the low 32 bits of the arming the warrant named. The latch holds,
 /// so it latches like every code but the release and the neutral ones.
 pub const ESTOP_ACTION_RELEASE_RACED: u8 = {
     #[cfg(not(feature = "release-race-code-canary"))]

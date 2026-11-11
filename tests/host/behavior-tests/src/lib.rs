@@ -3407,11 +3407,11 @@ mod estop_release_race {
         let _g = super::flight_recorder::begin(0);
         estop_release(ReleaseAuthority::for_test());
         estop_activate();
-        let seen = estop_state();
+        let seen = arming_of(estop_state());
         azos_drv_sys::clint::set_test_time(424_242);
         *PROBED.lock().unwrap() = None;
         super::estop::RELEASE_PROBE.set(probe);
-        assert!(estop_release_if(ReleaseAuthority::for_test(), seen));
+        assert!(estop_release_if(ReleaseAuthority::for_test_arming(seen)));
         super::estop::RELEASE_PROBE.clear_for_tests();
         azos_drv_sys::clint::clear_test_time();
         assert_eq!(*PROBED.lock().unwrap(), Some((true, 424_242)),
@@ -3429,13 +3429,13 @@ mod estop_release_race {
         let _g = super::flight_recorder::begin(0);
         estop_release(ReleaseAuthority::for_test());
         estop_activate();
-        let seen = estop_state();
+        let seen = arming_of(estop_state());
         let racer = std::thread::spawn(estop_activate);
         racer.join().unwrap();
-        assert!(!estop_release_if(ReleaseAuthority::for_test(), seen), "the release cleared a newer latch");
+        assert!(!estop_release_if(ReleaseAuthority::for_test_arming(seen)), "the release cleared a newer latch");
         assert!(estop_is_active(), "the latch taken inside the verify window was lost");
-        let now = estop_state();
-        assert!(estop_release_if(ReleaseAuthority::for_test(), now), "a release of the current arming works");
+        let now = arming_of(estop_state());
+        assert!(estop_release_if(ReleaseAuthority::for_test_arming(now)), "a release of the current arming works");
         assert!(!estop_is_active());
     }
 }

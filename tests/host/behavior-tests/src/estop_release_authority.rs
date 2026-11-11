@@ -61,9 +61,9 @@ const DEVICE: [u8; RELEASE_DEVICE_ID_BYTES] = *b"robot-under-test";
 /// `release_message`, so this pins the wire contract rather than the
 /// implementation.
 fn message_for(device: &[u8; RELEASE_DEVICE_ID_BYTES], target: ReleaseTarget, nonce: u64) -> [u8; RELEASE_MSG_LEN] {
-    let (purpose, kind, subject) = match target {
-        ReleaseTarget::Latch => (RELEASE_PURPOSE_LATCH, 0u8, 0u16),
-        ReleaseTarget::Hold { kind, subject } => (RELEASE_PURPOSE_HOLD, kind, subject),
+    let (purpose, kind, subject, arming) = match target {
+        ReleaseTarget::Latch { arming } => (RELEASE_PURPOSE_LATCH, 0u8, 0u16, arming),
+        ReleaseTarget::Hold { kind, subject } => (RELEASE_PURPOSE_HOLD, kind, subject, 0),
     };
     let c = RELEASE_CONTEXT.len();
     let mut msg = [0u8; RELEASE_MSG_LEN];
@@ -72,13 +72,17 @@ fn message_for(device: &[u8; RELEASE_DEVICE_ID_BYTES], target: ReleaseTarget, no
     msg[c + 1..c + 17].copy_from_slice(device);
     msg[c + 17] = kind;
     msg[c + 18..c + 20].copy_from_slice(&subject.to_be_bytes());
-    msg[c + 20..].copy_from_slice(&nonce.to_be_bytes());
+    msg[c + 20..c + 28].copy_from_slice(&arming.to_be_bytes());
+    msg[c + 28..].copy_from_slice(&nonce.to_be_bytes());
     msg
 }
 
+/// The arming number the tests' warrants name: the first latch event of a test.
+const ARMING: u64 = 1;
+
 /// The e-stop latch's release on this robot.
 fn wire_message(nonce: u64) -> [u8; RELEASE_MSG_LEN] {
-    message_for(&DEVICE, ReleaseTarget::Latch, nonce)
+    message_for(&DEVICE, ReleaseTarget::Latch { arming: ARMING }, nonce)
 }
 
 fn sign(key: &SigningKey, nonce: u64) -> [u8; RELEASE_SIG_BYTES] {
@@ -153,7 +157,7 @@ fn a_valid_operator_signature_releases_the_latch() {
 
     let nonce = 1u64;
     let sig = sign(&signing, nonce);
-    let proof = verify_operator_release(nonce, &sig)
+    let proof = verify_operator_release(ARMING, nonce, &sig)
         .expect("a correctly-signed, fresh-nonce proof must verify");
     estop_release(proof);
     assert!(!estop_is_active(), "a verified operator proof must clear the latch");
@@ -173,7 +177,7 @@ fn no_provisioned_key_means_every_release_is_refused() {
     let (signing, _unused_pubkey) = operator_keypair();
     let nonce = 1u64;
     let sig = sign(&signing, nonce);
-    let err = verify_operator_release(nonce, &sig)
+    let err = verify_operator_release(ARMING, nonce, &sig)
         .expect_err("no key provisioned must refuse regardless of the signature offered");
     assert_eq!(err, ReleaseDenial::NoAuthorityKey);
 }
@@ -207,7 +211,7 @@ fn a_forged_signature_is_refused() {
     let attacker = attacker_keypair();
     let nonce = 1u64;
     let sig = sign(&attacker, nonce); // valid signature, WRONG key
-    let err = verify_operator_release(nonce, &sig)
+    let err = verify_operator_release(ARMING, nonce, &sig)
         .expect_err("a signature from an unprovisioned key must be refused");
     assert_eq!(err, ReleaseDenial::BadOrReplayedProof);
     assert!(estop_is_active(), "a refused proof must not clear the latch");
@@ -224,7 +228,7 @@ fn a_signature_for_a_different_nonce_is_refused() {
     estop_activate();
 
     let sig_for_2 = sign(&signing, 2); // signed nonce 2, claiming nonce 1
-    let err = verify_operator_release(1, &sig_for_2)
+    let err = verify_operator_release(ARMING, 1, &sig_for_2)
         .expect_err("a signature for a different nonce must not verify");
     assert_eq!(err, ReleaseDenial::BadOrReplayedProof);
 }
@@ -243,13 +247,13 @@ fn a_replayed_release_is_refused() {
     estop_activate();
     let nonce = 5u64;
     let sig = sign(&signing, nonce);
-    let proof = verify_operator_release(nonce, &sig).expect("first use must verify");
+    let proof = verify_operator_release(ARMING, nonce, &sig).expect("first use must verify");
     estop_release(proof);
     assert!(!estop_is_active(), "precondition for the replay check: it actually cleared");
 
     // Re-arm and replay the SAME proof.
     estop_activate();
-    let err = verify_operator_release(nonce, &sig)
+    let err = verify_operator_release(ARMING, nonce, &sig)
         .expect_err("the same (nonce, signature) must not verify a second time");
     assert_eq!(err, ReleaseDenial::BadOrReplayedProof);
     assert!(estop_is_active(), "a replayed proof must not clear the latch");
@@ -266,11 +270,11 @@ fn a_nonce_older_than_the_floor_is_refused() {
     assert!(operator_authority_init(&pubkey));
 
     estop_activate();
-    let proof = verify_operator_release(10, &sign(&signing, 10)).expect("nonce 10 must verify");
+    let proof = verify_operator_release(ARMING, 10, &sign(&signing, 10)).expect("nonce 10 must verify");
     estop_release(proof);
 
     estop_activate();
-    let err = verify_operator_release(3, &sign(&signing, 3))
+    let err = verify_operator_release(ARMING, 3, &sign(&signing, 3))
         .expect_err("nonce 3 is older than the floor (10) and must be refused");
     assert_eq!(err, ReleaseDenial::BadOrReplayedProof);
 }
@@ -315,7 +319,7 @@ impl super::logger::LogReplaySource for Replay {
 /// `release_nonce_floor_seed(replay.release_nonce_floor)` line (i.e.
 /// leaving "boot 2" with whatever `test_reset_operator_authority` left the
 /// floor at — `0`, matching a real reboot's fresh process): `boot 2`'s
-/// `verify_operator_release(7, &sign(&signing, 7))` then VERIFIES, because
+/// `verify_operator_release(ARMING, 7, &sign(&signing, 7))` then VERIFIES, because
 /// nothing told it nonce 7 was already spent. See the agent report for the
 /// captured `Ok(_)` this produced.
 #[test]
@@ -327,7 +331,7 @@ fn a_nonce_accepted_in_a_prior_session_is_rejected_after_a_simulated_reboot() {
     // ---- "boot 1": a recorder IS active, and a release is accepted ----
     super::logger::logger_init().expect("boot 1: mock storage always mounts");
     estop_activate();
-    let proof = verify_operator_release(7, &sign(&signing, 7))
+    let proof = verify_operator_release(ARMING, 7, &sign(&signing, 7))
         .expect("a fresh nonce with a recorder active must verify and persist");
     estop_release(proof);
     super::logger::logger_shutdown();
@@ -347,7 +351,7 @@ fn a_nonce_accepted_in_a_prior_session_is_rejected_after_a_simulated_reboot() {
 
     // ---- "boot 2": the SAME captured proof must not verify again ----
     estop_activate();
-    let err = verify_operator_release(7, &sign(&signing, 7))
+    let err = verify_operator_release(ARMING, 7, &sign(&signing, 7))
         .expect_err("nonce 7 was already accepted and durably recorded in the previous session");
     assert_eq!(err, ReleaseDenial::BadOrReplayedProof);
     assert!(estop_is_active(), "a replayed proof from a prior session must not clear the latch");
@@ -385,7 +389,7 @@ fn a_release_build_with_no_recorder_refuses_and_keeps_the_latch() {
     estop_activate();
     let before = azos_decision::total();
 
-    let err = verify_operator_release_for(false, ReleaseTarget::Latch, 5, &sign(&signing, 5))
+    let err = verify_operator_release_for(false, ReleaseTarget::Latch { arming: ARMING }, 5, &sign(&signing, 5))
         .err()
         .expect("a release with no durable recorder must be refused on a release build");
     assert_eq!(err, ReleaseDenial::NoDurableRecorder);
@@ -409,9 +413,9 @@ fn a_refused_unrecorded_release_does_not_spend_the_nonce() {
     estop_activate();
     let sig = sign(&signing, 5);
 
-    assert!(verify_operator_release_for(false, ReleaseTarget::Latch, 5, &sig).is_err());
+    assert!(verify_operator_release_for(false, ReleaseTarget::Latch { arming: ARMING }, 5, &sig).is_err());
     super::logger::logger_init().expect("the mock storage always mounts");
-    let proof = verify_operator_release_for(false, ReleaseTarget::Latch, 5, &sig)
+    let proof = verify_operator_release_for(false, ReleaseTarget::Latch { arming: ARMING }, 5, &sig)
         .ok()
         .expect("the same proof must verify once a recorder is active");
     estop_release(proof);
@@ -430,7 +434,7 @@ fn a_dev_build_with_no_recorder_still_proceeds() {
     estop_activate();
     let before = azos_decision::total();
 
-    let proof = verify_operator_release_for(true, ReleaseTarget::Latch, 5, &sign(&signing, 5))
+    let proof = verify_operator_release_for(true, ReleaseTarget::Latch { arming: ARMING }, 5, &sign(&signing, 5))
         .ok()
         .expect("a development build proceeds without a recorder");
     estop_release(proof);
@@ -439,7 +443,7 @@ fn a_dev_build_with_no_recorder_still_proceeds() {
     // The floor moved in memory: the same proof is a replay now.
     estop_activate();
     assert_eq!(
-        verify_operator_release_for(true, ReleaseTarget::Latch, 5, &sign(&signing, 5)).err(),
+        verify_operator_release_for(true, ReleaseTarget::Latch { arming: ARMING }, 5, &sign(&signing, 5)).err(),
         Some(ReleaseDenial::BadOrReplayedProof)
     );
 }
@@ -455,7 +459,7 @@ fn a_release_build_with_a_recorder_releases_as_before() {
     estop_activate();
     let before = azos_decision::total();
 
-    let proof = verify_operator_release_for(false, ReleaseTarget::Latch, 9, &sign(&signing, 9))
+    let proof = verify_operator_release_for(false, ReleaseTarget::Latch { arming: ARMING }, 9, &sign(&signing, 9))
         .ok()
         .expect("a recorder is active: the release verifies on a release build too");
     estop_release(proof);
@@ -478,7 +482,7 @@ fn an_active_recorder_that_fails_the_write_refuses_with_a_receipt() {
         estop_activate();
         let before = azos_decision::total();
 
-        let err = verify_operator_release_for(dev, ReleaseTarget::Latch, 3, &sign(&signing, 3)).err();
+        let err = verify_operator_release_for(dev, ReleaseTarget::Latch { arming: ARMING }, 3, &sign(&signing, 3)).err();
         assert_eq!(err, Some(ReleaseDenial::NonceNotDurable), "dev={dev}");
         assert!(estop_is_active());
         let rec = receipt_since(before).expect("a receipt");
@@ -498,7 +502,7 @@ fn a_forged_proof_on_a_release_build_writes_no_receipt() {
     estop_activate();
     let before = azos_decision::total();
 
-    let err = verify_operator_release_for(false, ReleaseTarget::Latch, 5, &sign(&attacker_keypair(), 5)).err();
+    let err = verify_operator_release_for(false, ReleaseTarget::Latch { arming: ARMING }, 5, &sign(&attacker_keypair(), 5)).err();
     assert_eq!(err, Some(ReleaseDenial::BadOrReplayedProof));
     assert_eq!(azos_decision::total(), before);
 }
@@ -553,14 +557,14 @@ fn a_changed_topology_key_is_refused_and_recorded() {
     assert_eq!(rec.n[2], u64::from_le_bytes(operator_key_fp(&pub_b)[..8].try_into().unwrap()));
     estop_activate();
     assert_eq!(
-        verify_operator_release_for(true, ReleaseTarget::Latch, 1, &sign(&signing_b, 1)).err(),
+        verify_operator_release_for(true, ReleaseTarget::Latch { arming: ARMING }, 1, &sign(&signing_b, 1)).err(),
         Some(ReleaseDenial::NoAuthorityKey),
         "the refused key's owner cannot release",
     );
 
     reboot_and_seed_pin();
     assert_eq!(operator_key_pin_install(&pub_a), KeyPin::Installed, "the pinned key still installs");
-    assert!(verify_operator_release_for(true, ReleaseTarget::Latch, 1, &sign(&signing_a, 1)).is_ok());
+    assert!(verify_operator_release_for(true, ReleaseTarget::Latch { arming: ARMING }, 1, &sign(&signing_a, 1)).is_ok());
 }
 
 /// The first key a robot sees installs, with a pin written; with no recorder
@@ -771,18 +775,18 @@ fn a_warrant_for_another_robot_is_refused_and_spends_nothing() {
     estop_activate();
 
     let elsewhere = *b"another-robot-id";
-    let theirs = signing.sign(&message_for(&elsewhere, ReleaseTarget::Latch, 4)).to_bytes();
-    assert_eq!(verify_operator_release(4, &theirs).err(), Some(ReleaseDenial::BadOrReplayedProof));
+    let theirs = signing.sign(&message_for(&elsewhere, ReleaseTarget::Latch { arming: ARMING }, 4)).to_bytes();
+    assert_eq!(verify_operator_release(ARMING, 4, &theirs).err(), Some(ReleaseDenial::BadOrReplayedProof));
     assert!(estop_is_active());
 
     let mut old = [0u8; 21 + 8];
     old[..21].copy_from_slice(b"AZOS-ESTOP-RELEASE-v1");
     old[21..].copy_from_slice(&4u64.to_be_bytes());
     let v1 = signing.sign(&old).to_bytes();
-    assert_eq!(verify_operator_release(4, &v1).err(), Some(ReleaseDenial::BadOrReplayedProof),
+    assert_eq!(verify_operator_release(ARMING, 4, &v1).err(), Some(ReleaseDenial::BadOrReplayedProof),
                "the unbound v1 message is not a warrant");
 
-    let proof = verify_operator_release(4, &sign(&signing, 4)).expect("this robot's warrant, nonce 4");
+    let proof = verify_operator_release(ARMING, 4, &sign(&signing, 4)).expect("this robot's warrant, nonce 4");
     estop_release(proof);
     assert!(!estop_is_active());
 }
@@ -803,7 +807,7 @@ fn a_warrant_releases_only_its_own_target() {
     let hold1 = signing.sign(&message_for(&DEVICE, wheel(1), 6)).to_bytes();
     let latch = sign(&signing, 6);
 
-    assert_eq!(verify_operator_release(6, &hold1).err(), Some(ReleaseDenial::BadOrReplayedProof),
+    assert_eq!(verify_operator_release(ARMING, 6, &hold1).err(), Some(ReleaseDenial::BadOrReplayedProof),
                "a hold warrant released the e-stop latch");
     assert_eq!(verify_operator_release_of(wheel(0), 6, &hold1).err(), Some(ReleaseDenial::BadOrReplayedProof),
                "wheel 1's warrant released wheel 0");
@@ -812,7 +816,7 @@ fn a_warrant_releases_only_its_own_target() {
     assert_eq!(verify_operator_release_of(wheel(1), 6, &latch).err(), Some(ReleaseDenial::BadOrReplayedProof),
                "a latch warrant released a hold");
     assert!(verify_operator_release_of(wheel(1), 6, &hold1).is_ok(), "the hold's own warrant");
-    assert_eq!(verify_operator_release(6, &latch).err(), Some(ReleaseDenial::BadOrReplayedProof),
+    assert_eq!(verify_operator_release(ARMING, 6, &latch).err(), Some(ReleaseDenial::BadOrReplayedProof),
                "nonce 6 is spent for every target");
 }
 
@@ -832,11 +836,11 @@ fn no_device_identity_fails_closed_outside_a_development_build() {
     let before = azos_decision::total();
 
     let zero = [0u8; RELEASE_DEVICE_ID_BYTES];
-    let sig = signing.sign(&message_for(&zero, ReleaseTarget::Latch, 8)).to_bytes();
-    assert_eq!(verify_operator_release_for(false, ReleaseTarget::Latch, 8, &sig).err(),
+    let sig = signing.sign(&message_for(&zero, ReleaseTarget::Latch { arming: ARMING }, 8)).to_bytes();
+    assert_eq!(verify_operator_release_for(false, ReleaseTarget::Latch { arming: ARMING }, 8, &sig).err(),
                Some(ReleaseDenial::NoDeviceIdentity));
     assert_eq!(azos_decision::total(), before, "no receipt for a missing identity");
-    assert!(verify_operator_release_for(true, ReleaseTarget::Latch, 8, &sig).is_ok(),
+    assert!(verify_operator_release_for(true, ReleaseTarget::Latch { arming: ARMING }, 8, &sig).is_ok(),
             "a development build binds the zero id");
     super::logger::logger_shutdown();
 }

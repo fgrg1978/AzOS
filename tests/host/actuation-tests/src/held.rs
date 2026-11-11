@@ -107,7 +107,7 @@ fn sign_for(key: &SigningKey, purpose: u8, nonce: u64) -> [u8; RELEASE_SIG_BYTES
     msg[c] = purpose;
     msg[c + 17] = kind;
     msg[c + 18..c + 20].copy_from_slice(&subject.to_be_bytes());
-    msg[c + 20..].copy_from_slice(&nonce.to_be_bytes());
+    msg[c + 28..].copy_from_slice(&nonce.to_be_bytes());
     key.sign(&msg).to_bytes()
 }
 
@@ -247,7 +247,7 @@ fn a_release_without_a_valid_warrant_is_refused() {
     // A replayed warrant: its nonce already released something (here the
     // e-stop latch, which shares the floor), so it is not good again.
     let sig = sign(&s.key, 5);
-    estop::verify_operator_release(5, &sign_for(&s.key, RELEASE_PURPOSE_LATCH, 5))
+    estop::verify_operator_release(0, 5, &sign_for(&s.key, RELEASE_PURPOSE_LATCH, 5))
         .expect("the e-stop release spends nonce 5");
     assert_eq!(
         safe_state::release(KIND_MOTOR, 1, 5, &sig),

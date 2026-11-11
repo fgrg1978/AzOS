@@ -71,7 +71,7 @@ MODE_ID_ESTOP_RESET = 0xFF
 # nonce (8, BE)`: what is released (the e-stop latch, or one held device) and
 # on which robot (the id of its device record), so a warrant replays neither
 # on another robot under a shared key nor for another purpose.
-RELEASE_CONTEXT = b"AZOS-RELEASE-v2"
+RELEASE_CONTEXT = b"AZOS-RELEASE-v3"
 RELEASE_PURPOSE_LATCH = 1
 RELEASE_PURPOSE_HOLD = 2
 DEVICE_ID_BYTES = 16
@@ -425,14 +425,15 @@ def mode_request_payload(mode_id: int = MODE_ID_ESTOP_RESET) -> bytes:
 
 
 def release_message(device_id: bytes, nonce: int, purpose: int = RELEASE_PURPOSE_LATCH,
-                    kind: int = 0, subject: int = 0) -> bytes:
+                    kind: int = 0, subject: int = 0, arming: int = 0) -> bytes:
     """The bytes an operator signs: `estop::release_message`'s contract,
     restated from its `pub` constants (this process has no Rust to import
-    from). The e-stop latch has kind and subject 0."""
+    from). The e-stop latch has kind and subject 0 and names the arming it
+    releases (the number the kernel logs on a refused request); a hold names 0."""
     if len(device_id) != DEVICE_ID_BYTES:
         raise ValueError(f"device id must be {DEVICE_ID_BYTES} bytes, got {len(device_id)}")
     return (RELEASE_CONTEXT + bytes([purpose]) + device_id + bytes([kind])
-            + subject.to_bytes(2, "big") + nonce.to_bytes(8, "big"))
+            + subject.to_bytes(2, "big") + arming.to_bytes(8, "big") + nonce.to_bytes(8, "big"))
 
 
 def load_device_id(image: str = None) -> bytes:
@@ -451,11 +452,12 @@ def load_device_id(image: str = None) -> bytes:
 
 
 def mode_release_payload(priv_key_path, nonce: int, device_id: bytes,
-                         mode_id: int = MODE_ID_ESTOP_RESET) -> bytes:
+                         mode_id: int = MODE_ID_ESTOP_RESET, arming: int = 1) -> bytes:
     """The LONGER `PKT_MODE` payload that carries an operator-signed release
     proof of the e-stop latch of the robot `device_id` names:
-    `mode_id (1) || nonce (8, big-endian) || Ed25519 signature (64)`, matching
-    `estop::RELEASE_PROOF_BYTES`. The signature is over [`release_message`].
+    `mode_id (1) || arming (8, big-endian) || nonce (8, big-endian) ||
+    Ed25519 signature (64)`, matching `estop::LATCH_PROOF_BYTES`. The warrant
+    releases the arming it names and no later one. The signature is over [`release_message`].
     """
     try:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -468,9 +470,9 @@ def mode_release_payload(priv_key_path, nonce: int, device_id: bytes,
         raise ValueError(f"operator private key must be 32 bytes, got {len(priv_raw)}")
     priv = Ed25519PrivateKey.from_private_bytes(priv_raw)
     nonce_be = nonce.to_bytes(8, "big")
-    sig = priv.sign(release_message(device_id, nonce))
+    sig = priv.sign(release_message(device_id, nonce, arming=arming))
     assert len(sig) == 64, sig
-    return bytes([mode_id]) + nonce_be + sig
+    return bytes([mode_id]) + arming.to_bytes(8, "big") + nonce_be + sig
 
 
 RELAX_CONTEXT = b"AZOS-RELAX-v1"
@@ -543,7 +545,7 @@ def contained_clear(host: str, port: int, wait: float, gap: float,
 
 
 def kernel_estop_release(host: str, port: int, duration: float, gap: float,
-                         operator_priv, psk: bytes, device_id: bytes) -> int:
+                         operator_priv, psk: bytes, device_id: bytes, arming: int = 1) -> int:
     """Drive / latch / REQUEST (must not clear) / RELEASE (must clear).
 
     Proves that rule end to end over the same TCP companion
@@ -579,7 +581,7 @@ def kernel_estop_release(host: str, port: int, duration: float, gap: float,
     estop = build_packet(PKT_ESTOP, bytes([0]))
     request = build_packet(PKT_MODE, mode_request_payload())
     try:
-        release = build_packet(PKT_MODE, mode_release_payload(operator_priv, 1, device_id))
+        release = build_packet(PKT_MODE, mode_release_payload(operator_priv, 1, device_id, arming=arming))
     except (OSError, ValueError) as e:
         print(f"[fake-companion] FAIL could not build the release proof: {e}", flush=True)
         return 4
@@ -701,23 +703,25 @@ def selftest() -> int:
             rel = mode_release_payload(priv_path, 0x1122334455667788, dev)
         finally:
             _os.unlink(priv_path)
-        assert len(rel) == 1 + 8 + 64, f"release payload must be 73 bytes, got {len(rel)}"
+        assert len(rel) == 1 + 8 + 8 + 64, f"release payload must be 81 bytes, got {len(rel)}"
         assert rel[0] == 0xFF, "mode_id must be unchanged inside the longer payload"
-        assert rel[1:9] == (0x1122334455667788).to_bytes(8, "big"), "nonce must be big-endian"
+        assert rel[1:9] == (1).to_bytes(8, "big"), "the arming comes first, big-endian"
+        assert rel[9:17] == (0x1122334455667788).to_bytes(8, "big"), "nonce must be big-endian"
         pub = Ed25519PrivateKey.from_private_bytes(seed).public_key()
-        msg = RELEASE_CONTEXT + bytes([RELEASE_PURPOSE_LATCH]) + dev + bytes(3) + rel[1:9]
-        assert len(msg) == len(RELEASE_CONTEXT) + 1 + 16 + 3 + 8
-        pub.verify(rel[9:], msg)  # raises if wrong
+        msg = RELEASE_CONTEXT + bytes([RELEASE_PURPOSE_LATCH]) + dev + bytes(3) + rel[1:9] + rel[9:17]
+        assert len(msg) == len(RELEASE_CONTEXT) + 1 + 16 + 3 + 8 + 8
+        pub.verify(rel[17:], msg)  # raises if wrong
         # Another robot's id, or the hold-release purpose, is another message.
-        for other in (release_message(bytes(16), 0x1122334455667788),
-                      release_message(dev, 0x1122334455667788, RELEASE_PURPOSE_HOLD, 1, 0)):
+        for other in (release_message(bytes(16), 0x1122334455667788, arming=1),
+                      release_message(dev, 0x1122334455667788, RELEASE_PURPOSE_HOLD, 1, 0),
+                      release_message(dev, 0x1122334455667788, arming=2)):
             try:
-                pub.verify(rel[9:], other)
+                pub.verify(rel[17:], other)
             except Exception:
                 continue
-            raise AssertionError("a latch warrant verified as another robot's or another purpose's")
+            raise AssertionError("a latch warrant verified as another robot's, another purpose's or another arming's")
         rm = build_packet(PKT_MODE, rel)
-        assert rm[2] == PKT_MODE and rm[3] == 73 and rm[4] == 0
+        assert rm[2] == PKT_MODE and rm[3] == 81 and rm[4] == 0
         assert rm[-1] == crc8(rm[:-1])
     except ImportError:
         print("[fake-companion] selftest: 'cryptography' not installed, skipping "
@@ -1024,6 +1028,10 @@ def main() -> int:
     ap.add_argument("--kernel-estop", action="store_true",
                     help="drive the KERNEL companion link, send PKT_ESTOP, then "
                          "keep driving -- the third phase is the assertion")
+    ap.add_argument("--arming", type=int, default=1,
+                    help="--kernel-estop-release: the arming number the release "
+                         "warrant names (the number the kernel logs on a refused "
+                         "request; the first latch event of a boot is 1)")
     ap.add_argument("--kernel-estop-release", action="store_true",
                     help="drive / latch / bare ESTOP_RESET (must NOT clear) / "
                          "operator-signed ESTOP_RESET (must clear) -- the "
@@ -1081,7 +1089,7 @@ def main() -> int:
             return 1
         return kernel_estop_release(args.host, args.port, args.duration,
                                     args.gap, args.operator_priv, psk,
-                                    load_device_id(args.image))
+                                    load_device_id(args.image), args.arming)
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

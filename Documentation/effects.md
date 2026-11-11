@@ -198,7 +198,15 @@ shared by every domain with an actuator.
   same cap and the envelope.
 - Releasing the latch needs the operator's signed release proof
   (`estop::verify_operator_release`): an Ed25519 signature over a message that
-  includes a nonce, which must be strictly newer than the last accepted one. The
+  names the target, the robot, the **arming number** being released and a
+  nonce, which must be strictly newer than the last accepted one. The warrant
+  releases that arming and no later one: the latch word is a 64-bit atomic
+  (bit 0 armed, 63 bits of arming count) and the release is one compare and
+  swap against exactly the signed arming, so an undelivered warrant cannot
+  release a newer latch. The operator reads the arming number from the
+  kernel's log line for a refused request. Wire: a `PKT_MODE` payload of
+  `0xFF || arming (8, big-endian) || nonce (8, big-endian) || signature (64)`
+  (`LATCH_PROOF_BYTES` after the mode id); a shorter payload is a bare request. The
   nonce floor is written to the flight recorder before the in-memory floor
   moves, so a proof captured before a reset cannot be replayed after it. With no
   durable recorder active the release **fails closed**: it is refused with a
@@ -412,9 +420,10 @@ names the device (`safe_state::release_from_frame`): a body of exactly
 the device kind and the big-endian subject). Any other body length is not this
 frame, and the warrant's nonce is spent by whichever release accepts it first,
 so one warrant cannot both release a hold and the e-stop latch. The signed
-message is the e-stop release's (a fixed context and the nonce): it names
-neither the device nor the purpose, so a warrant taken off the wire before it
-is used can be spent on another held device or on the latch.
+message is the release message (`estop::release_message`): a fixed context,
+the purpose, the robot, the device's kind and subject, the arming (0 for a
+hold) and the nonce, so a warrant taken off the wire is good for that one
+device and nothing else.
 
 **Compensation.** An op that reports failure (the device did not take the
 effect) is undone by the row's `compensate` op, run by the kernel
