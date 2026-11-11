@@ -18,6 +18,8 @@ static BOOT_SET_REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::At
 /// slot, whose own set is intact.
 pub(crate) fn install_boot_set() {
     use azos_ota::BootSetOutcome;
+    #[cfg(feature = "key-rotation")]
+    load_key_set();
     match azos_ota::ota_install_boot_set() {
         BootSetOutcome::RootFiles => {}
         BootSetOutcome::Set { slot, sec_epoch, files } => {
@@ -31,6 +33,18 @@ pub(crate) fn install_boot_set() {
                        hold it ({:?}): the root files are not this kernel's -- boot will not be confirmed",
                 azos_ota::ota_slot_char(slot), why);
         }
+    }
+}
+
+/// Replay the update key set's record chain (Kconfig `KEY_ROTATION`) before the
+/// first thing it verifies: the system set, the slots, the livepatches.
+#[cfg(feature = "key-rotation")]
+fn load_key_set() {
+    let s = azos_ota::key_set_load(&mut |o| azos_recovery::key_rotation_record(o));
+    kprintln!("[KEYS] update key set: {} record(s) applied, key epoch floor {}, {} verifying key(s)",
+        s.applied, s.floor, s.verifying);
+    if let Some((at, why)) = s.stopped {
+        azos_drv_sys::kwarn!("[KEYS] the record chain stops at byte {}: {:?}", at, why);
     }
 }
 

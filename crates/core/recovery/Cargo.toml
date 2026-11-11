@@ -18,6 +18,8 @@ use-robot = [
 # family's bodies (`src/ota.rs`, `families::ota`). Without it they are not
 # built and the Ota interface answers ENOSYS.
 boot-slots = ["azos_ota/boot-slots"]
+# Kconfig KEY_ROTATION: the console's `keys` command.
+key-rotation = ["azos_ota/key-rotation"]
 
 # Kconfig DRIVER_SWAP: the `swap` command. Without it the console says the
 # image was built without it (`src/unbuilt.rs`).

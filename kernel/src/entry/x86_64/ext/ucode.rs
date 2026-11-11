@@ -118,8 +118,9 @@ fn find_image() -> Option<(u64, &'static [u8])> {
 fn verified(image: &[u8]) -> Option<&[u8]> {
     let sig = azos_crypto::sig::Rsig::parse(image)?;
     let payload = &image[sig.wire_len()..];
+    // Before the volume is mounted: the embedded key, whatever the key set holds.
     let key = &azos_ota::SECURE_BOOT_PUBKEY;
-    let ok = key.iter().any(|&b| b != 0)
+    let ok = !azos_crypto::sig::TrustedKeys::is_empty(key)
         && sig.payload_size as usize == payload.len()
         && sig.verify(key, azos_crypto::sig::RsigKind::Microcode, &azos_crypto::sha256::sha256(payload));
     ok.then_some(payload)

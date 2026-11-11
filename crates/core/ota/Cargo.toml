@@ -11,6 +11,11 @@ publish = false
 # epoch floor rises) and the update's switch. Without it BOOTMETA is read for
 # its floor only (`ota_floor`).
 boot-slots = []
+# Kconfig KEY_ROTATION: the update key set (`src/keyset_dev.rs`, `src/trust.rs`): keys added
+# by signed records, a key epoch floor, revocation. Off, the embedded key is the whole trust.
+key-rotation = ["boot-slots"]
+# Canary of tests/host/ota-tests (the off build's tests): rotation reads as built in.
+trust-canary-off-applies = []
 # Kconfig OTA_LOADER_ATTESTS_SLOT: the loader always names the slot it loaded
 # (`azos.slot=`); a boot that does not hear it is judged like a mismatch.
 loader-attests-slot = []

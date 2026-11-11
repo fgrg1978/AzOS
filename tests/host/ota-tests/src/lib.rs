@@ -15,7 +15,7 @@ pub mod pure;
 pub mod update;
 
 #[cfg(test)]
-mod update_tests;
+pub(crate) mod update_tests;
 
 // The kernel-only receive's stream: the signature that travels with the image.
 #[cfg(test)]
@@ -30,6 +30,13 @@ pub mod release_key;
 
 #[cfg(test)]
 mod release_key_tests;
+
+// The update key set's pure side (Kconfig KEY_ROTATION): on and off.
+#[path = "../../../../crates/core/ota/src/trust.rs"]
+pub mod trust;
+
+#[cfg(test)]
+mod trust_tests;
 
 // The hardware floor backend (Kconfig OTA_FLOOR_TPM_NV): pure, same pattern.
 #[path = "../../../../crates/core/ota/src/floor.rs"]
@@ -420,6 +427,7 @@ mod tests {
             sec_epoch_a: 7,
             sec_epoch_b: 0,
             min_sec_epoch: 6,
+            min_key_epoch: 3,
             bad_slots:    1 << SLOT_R,
         };
 
@@ -545,7 +553,7 @@ mod tests {
                 min_fw_version: 1,
                 authenticated_fw_version_a: 1,
                 authenticated_fw_version_b: 0,
-                sec_epoch_a: 8, sec_epoch_b: 9, min_sec_epoch: 8,
+                sec_epoch_a: 8, sec_epoch_b: 9, min_sec_epoch: 8, min_key_epoch: 0,
                 bad_slots: 1 << SLOT_B,
             },
             seq: 42,

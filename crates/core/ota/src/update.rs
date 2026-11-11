@@ -86,7 +86,7 @@
 #![allow(clippy::indexing_slicing)]
 
 use azos_crypto::sha256::{Digest, Sha256};
-use azos_crypto::sig::{Rsig, RsigKind, SigAlg, KEY_LEN, RSIG_FILE_MAX};
+use azos_crypto::sig::{Rsig, RsigKind, SigAlg, TrustedKeys, RSIG_FILE_MAX};
 
 use crate::pure::{
     ota_update_allowed_pure, BootMeta, Crc32State, StagedSet, SwitchRefusal, SLOT_A, SLOT_B,
@@ -382,7 +382,7 @@ impl<'a> Manifest<'a> {
     /// Verify `bytes` (exactly one manifest) under `key` and parse it. The
     /// signature is checked before any field but the head is interpreted.
     /// `msg` is scratch for the signed message.
-    pub fn parse(bytes: &'a [u8], key: &[u8; KEY_LEN], msg: &mut [u8; MSG_MAX]) -> Result<Self, Refusal> {
+    pub fn parse(bytes: &'a [u8], key: &impl TrustedKeys, msg: &mut [u8; MSG_MAX]) -> Result<Self, Refusal> {
         if bytes.len() < HEAD_LEN + SIG_LEN {
             return Err(Refusal::Truncated);
         }
@@ -406,7 +406,7 @@ impl<'a> Manifest<'a> {
 
         msg[..DOMAIN.len()].copy_from_slice(DOMAIN);
         msg[DOMAIN.len()..DOMAIN.len() + body].copy_from_slice(&bytes[..body]);
-        if !cfg!(feature = "update-canary-sig") && !alg.verify(key, &msg[..DOMAIN.len() + body], &bytes[body..]) {
+        if !cfg!(feature = "update-canary-sig") && !key.verify_any(alg, &msg[..DOMAIN.len() + body], &bytes[body..]) {
             return Err(Refusal::Signature);
         }
 
@@ -779,7 +779,7 @@ pub fn stage<S: Store, R: Source>(
     store: &mut S,
     src: &mut R,
     dev: &Device,
-    key: &[u8; KEY_LEN],
+    key: &impl TrustedKeys,
     w: &mut Work,
     buf: &mut [u8],
 ) -> Result<Verified, Refusal> {
@@ -935,7 +935,7 @@ fn read_marker<S: Store>(store: &mut S, dir: &[u8], mb: &mut [u8; MANIFEST_MAX +
 pub fn verify_set<S: Store>(
     store: &mut S,
     slot: u8,
-    key: &[u8; KEY_LEN],
+    key: &impl TrustedKeys,
     w: &mut Work,
     buf: &mut [u8],
 ) -> Result<Verified, Refusal> {
@@ -1054,7 +1054,7 @@ impl BootSet {
 /// `Ok(None)`: the slot has no set, the boot uses the volume's root files.
 /// `Err`: it should have one and the directory does not hold it. The caller
 /// must not let this boot pass for a confirmed one.
-pub fn boot_set<S: Store>(store: &mut S, meta: &BootMeta, key: &[u8; KEY_LEN], w: &mut Work) -> Result<Option<BootSet>, Refusal> {
+pub fn boot_set<S: Store>(store: &mut S, meta: &BootMeta, key: &impl TrustedKeys, w: &mut Work) -> Result<Option<BootSet>, Refusal> {
     let slot = meta.active_slot;
     let epoch = meta.slot_sec_epoch(slot);
     let Some(dir) = set_dir(slot).filter(|_| epoch != 0 && !cfg!(feature = "update-canary-root-files")) else {
@@ -1104,7 +1104,7 @@ pub enum SwitchError {
 pub fn switch<S: Store>(
     store: &mut S,
     dev: &Device,
-    key: &[u8; KEY_LEN],
+    key: &impl TrustedKeys,
     boot: &BootPaths<'_>,
     w: &mut Work,
     buf: &mut [u8],

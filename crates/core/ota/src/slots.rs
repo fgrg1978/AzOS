@@ -57,7 +57,7 @@ pub fn ota_active_slot() -> u8 {
 /// create reports. The result is diagnostic only: every caller's decision
 /// still rests on reading the record back (`secure_boot_steer_to_recovery`),
 /// because a successful close is not proof that the record parses.
-fn fs_replace_file(path: &[u8], bytes: &[u8]) -> Result<(), &'static str> {
+pub(crate) fn fs_replace_file(path: &[u8], bytes: &[u8]) -> Result<(), &'static str> {
     let mut fd_table = azos_fs::ScratchFds::new();
     let fd = azos_fs::vfs_open(&mut fd_table, path,
         azos_fs::O_WRONLY | azos_fs::O_CREAT | azos_fs::O_TRUNC);
@@ -163,6 +163,20 @@ impl Drop for MetaRmw {
     fn drop(&mut self) {
         META_RMW.store(false, Ordering::Release);
     }
+}
+
+/// Hold BOOTMETA's raise-only `min_key_epoch` at least at `to` (a floor of the
+/// update key set), and return what it holds. Under the lock the confirmation
+/// takes: the record is read, raised and written as one step.
+#[cfg(feature = "key-rotation")]
+pub(crate) fn ota_raise_min_key_epoch(to: u32) -> u32 {
+    let _g = MetaRmw::take();
+    let mut meta = ota_read_boot_meta();
+    if to > meta.min_key_epoch {
+        meta.min_key_epoch = to;
+        ota_write_boot_meta(&meta);
+    }
+    meta.min_key_epoch
 }
 
 /// What [`ota_void_unconfirmed_boot`] did.
@@ -655,7 +669,7 @@ static UPDATE_WORK: azos_sync::claim::Claim<update::Work> = azos_sync::claim::Cl
 /// Whoever calls this holds the authority to change the boot record; the
 /// installer service in ring 3 does not, and only stages.
 pub fn ota_update_switch() -> Result<update::Verified, UpdateError> {
-    if SECURE_BOOT_PUBKEY.iter().all(|&b| b == 0) {
+    if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {
         return Err(UpdateError::NoKey);
     }
     let mut work = UPDATE_WORK.try_acquire().ok_or(UpdateError::Busy)?;
@@ -677,7 +691,7 @@ pub fn ota_update_switch() -> Result<update::Verified, UpdateError> {
 
     let mut store = FatStore::new();
     let mut buf = [0u8; OTA_RECV_BUF_SIZE];
-    let v = update::switch(&mut store, &dev, &SECURE_BOOT_PUBKEY, &boot, &mut work, &mut buf)
+    let v = update::switch(&mut store, &dev, &crate::trusted_keys(), &boot, &mut work, &mut buf)
         .map_err(UpdateError::Switch)?;
 
     // The record: read again under the lock, and decided again. If the record
@@ -740,7 +754,7 @@ pub fn ota_install_boot_set() -> BootSetOutcome {
         return BootSetOutcome::Refused { slot: meta.active_slot, why: update::Refusal::Io(update::Io::Read) };
     };
     let mut store = FatStore::new();
-    match update::boot_set(&mut store, &meta, &SECURE_BOOT_PUBKEY, &mut work) {
+    match update::boot_set(&mut store, &meta, &crate::trusted_keys(), &mut work) {
         Ok(None) => BootSetOutcome::RootFiles,
         Ok(Some(set)) => {
             let files = set.names().count();

@@ -98,6 +98,19 @@ floor check against the signed version runs only for a verified image. A
 kernel-only install zeroes the slot's epoch and withdraws any signed set of that
 slot, so the slot boots the volume's root files.
 
+**Key rotation.** With Kconfig `KEY_ROTATION` the update key is a key set
+(`azos_crypto::keyset`, design in [design/key-rotation.md](design/key-rotation.md)):
+the embedded key plus keys added by signed records (`tools/sign/keyset_record.py`),
+kept in `/KEYSET.REC` and replayed at boot, with a key epoch floor (also held,
+raise-only, in BOOTMETA as `min_key_epoch`) and revocation by key id. A signature
+names its key id; a key verifies while it is not revoked and at or above the floor.
+`ota keys` on the recovery console shows the set and `ota keys apply <path>` applies a
+record file; every record accepted or refused is a `key-rotation` decision record.
+It covers kernel images, update manifests and livepatches (microcode is
+applied before the volume is mounted, so it keeps the embedded key). The recovery slot
+is signed by the key it was flashed with: re-sign it before raising the floor above
+that key's epoch. Off (the default), the embedded key is the only trust.
+
 **Boot-time verification.** The signature of the active slot's file on the
 volume is checked before SMP bring-up and printed on every build; only
 `SECURE_BOOT_ENFORCED` refuses to go on without `Verified`. The kernel checks the

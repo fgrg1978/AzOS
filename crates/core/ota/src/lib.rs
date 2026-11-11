@@ -110,6 +110,13 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 pub mod floor;
 pub mod pure;
+pub mod trust;
+#[cfg(feature = "key-rotation")]
+mod keyset_dev;
+#[cfg(feature = "key-rotation")]
+pub use azos_crypto::keyset::{Outcome as KeySetOutcome, Refusal as KeySetRefusal, RECORD_MAX_LEN as KEY_RECORD_MAX_LEN};
+#[cfg(feature = "key-rotation")]
+pub use keyset_dev::{key_set_apply, key_set_load, key_set_status, KeySetStatus, KEY_SET_N};
 #[cfg(feature = "boot-slots")]
 pub mod recovery;
 pub mod secure_boot;
@@ -159,6 +166,16 @@ pub const OTA_MAX_IMAGE_SIZE: usize = azos_limits::OTA_MAX_IMAGE_SIZE_BYTES;
 /// Bytes of the signature file that follows an image on the wire (header flag
 /// [`OTA_FLAG_SIGNED`]).
 pub const OTA_SIDECAR_LEN: usize = azos_crypto::sig::RSIG_FILE_MAX;
+
+/// The keys that may sign this device's updates now: the embedded key, or with
+/// Kconfig `KEY_ROTATION` the set the record chain leads to.
+#[cfg(not(feature = "key-rotation"))]
+#[must_use]
+pub fn trusted_keys() -> &'static [u8; azos_crypto::sig::KEY_LEN] {
+    &SECURE_BOOT_PUBKEY
+}
+#[cfg(feature = "key-rotation")]
+pub use keyset_dev::trusted_keys;
 
 #[cfg(feature = "boot-slots")]
 pub use secure_boot::{secure_boot_steer_to_recovery, RecoverySteer};

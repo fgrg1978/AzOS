@@ -86,6 +86,52 @@ config OTA_SIG_MANDATORY
       starts on only for the SECURITY postures but general; a
       BUILD_TYPE_CERTIFIABLE build has it on and cannot turn it off.
 
+config KEY_ROTATION
+    # cargo-feature: key-rotation
+    bool "Update key rotation and revocation (a key set with a key epoch)"
+    depends on BOOT_SLOTS && OTA_SIG_MANDATORY
+    default y if !BUILD_TYPE_DEV && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_IOT_HMI || PRESET_WEARABLE)
+    default n
+    help
+      Off, the update key (tools/keys/prod_pub.bin, embedded at build time)
+      is the only key the device ever trusts, and replacing it is a reflash of
+      every unit. On, the device keeps a key set: the embedded key plus keys
+      added by signed records (tools/sign/keyset_record.py) kept in
+      /KEYSET.REC on the FAT volume. Each signature names its key id; a key
+      verifies while it is not revoked and its key epoch is at or above the
+      floor. A record adds a key, adds one and raises the floor (a rotation),
+      revokes a key id, or raises the floor; it is signed by a key that
+      verifies, carries the next sequence number, and cannot leave the set with
+      no verifying key. The floor is also held in BOOTMETA (min_key_epoch,
+      raise-only), so a chain cut from the volume does not bring a retired key
+      back; like the BOOTMETA epoch floor it is CRC-only, and the TPM backend
+      does not carry it. Every record accepted or refused is a `key-rotation`
+      decision record. The signer is any verifying key: rotation protects a
+      planned retirement and a revoke before use, not a compromised key that
+      acts first.
+      Wired for the update key only: kernel images, update manifests,
+      livepatches. Microcode is applied before the volume is mounted and
+      keeps the embedded key; the topology, package and index keys are
+      separate. The recovery slot is signed by the key it was flashed with:
+      re-sign it before raising the floor above that key's epoch.
+      The release builds of the presets whose units sit in a fleet or out of
+      reach (robot, industrial, automotive, gateway, IoT/HMI, wearable) start
+      it on, because a reflash of every unit is what it avoids; a development
+      build and the other presets leave it off. Cost off: none. On: the key
+      set (KEY_SET_MAX entries) and its record parser.
+
+config KEY_SET_MAX
+    int "Keys the update key set holds (live and revoked)" if KEY_ROTATION
+    range 2 8
+    default 4
+    help
+      Entries of the key set, the embedded key included: a revoked key keeps
+      its entry until the floor rises above its epoch, and a rotation frees
+      the slots of the keys it retires. Four holds the embedded key, a
+      successor, one spare and a tombstone. Each entry costs about 70 bytes
+      of RAM. Read by azos_ota as `azos_limits::KEY_SET_MAX` only with
+      KEY_ROTATION; off it is not used.
+
 choice
     prompt "OTA anti-rollback floor (min_sec_epoch) backend"
     default OTA_FLOOR_BOOTMETA

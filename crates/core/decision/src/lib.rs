@@ -467,6 +467,10 @@ pub enum Rule {
     /// (`azos_actuation::estop::estop_stop`): the arming moved on, so a release prepared for the
     /// previous one is refused.
     EstopRestop,
+    /// A record that changes the update key set (add, rotate, revoke, raise the
+    /// key epoch floor) was applied, or refused (`azos_crypto::keyset`, Kconfig
+    /// `KEY_ROTATION`): at the boot's replay of the chain and when one is applied.
+    KeyRotation,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -1655,6 +1659,16 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["arming", "reason", "-"],
         rejected_if_yes: "-",
         rejected_if_no: "keep the arming: a release signed before this stop would still clear the latch",
+    },
+    RuleInfo {
+        // `op` 1 add, 2 rotate, 3 revoke, 4 raise (0: the record did not parse that far), `key` the first eight
+        // bytes of the key id it concerns, `result` the key epoch floor after it (admitted) or the refusal's code
+        // (`azos_crypto::keyset::Refusal`).
+        name: "key-rotation",
+        subject: "seq",
+        fields: ["op", "key", "result"],
+        rejected_if_yes: "-",
+        rejected_if_no: "keep the key set as it was: a record that does not hold changes no key",
     },
 ];
 

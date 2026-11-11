@@ -114,10 +114,16 @@ get an old key back.
   A ROTATE or RAISE that retires that key makes slot R fail verification.
   Rotate with ADD, re-sign R with the new key, then RAISE; or re-sign R first.
 * The topology key, the package signers and the index key are separate trust
-  anchors; they do not use the set. The type is generic and
-  `RsigKind`-agnostic, but only the update key is wired: `RSIG` of a kernel,
-  a livepatch and a microcode update, the `AZUM` manifest and the kernel-only
+  anchors; they do not use the set. Only the update key is wired: `RSIG` of a
+  kernel and of a livepatch, the `AZUM` manifest and the kernel-only
   receive's signature file.
+* Microcode is applied before the volume is mounted, so it is checked against
+  the embedded key alone: a retired or revoked key still signs microcode
+  until the unit is reflashed.
+* Revocation is permanent only while the tombstone stands: a floor above the
+  revoked key's epoch drops it, and any verifying signer can then add the same
+  key bytes at a new epoch. Only a verifying signer can, so it is not an attack,
+  but a key that must never return should be revoked, not left to the floor.
 
 ## Decision records
 
@@ -138,6 +144,6 @@ refusal's code (refuse).
 
 Host tests (`tests/host/crypto-tests` `keyset_tests`) run the set on and off
 (`KeySet<1>` accepts no record): rotation, revocation, the floor, replay and
-reorder, a forged signer, the capacity and the last-key rule, constant-time
-lookup shape, and the chain replay with a truncated tail. Each rule has a
+reorder, a forged signer, the capacity and the last-key rule, the lookup among
+several keys, and the chain replay with a truncated tail. Each rule has a
 canary feature that skips it.

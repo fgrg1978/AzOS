@@ -221,6 +221,7 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   with `SHM_ATTR_VOLATILE` on one object is refused (`-EINVAL`); it was accepted.
 - A `QUOTA` caveat is charged: a count of uses, or with bit 63 of its argument set a budget of effects per window (`left` 16 bits, `limit` 16, window length `2^shift` ms 6, window index 25); a refusal is the decision rule `cap-quota` (99). `Warrant::quota` and `DeriveSpec::quota` are gone: a quota is the caveat. No syscall number or capability kind is added.
 - A device capability carries the generation of its device in bits 32..48 of the slot's extension word; a call through one whose device was initialised again is `-ECAPSTALE` (`azos_common::devgen`). The wheel is the first producer (`motor_init`, from its second call). No syscall number or capability kind is added.
+- Decision rule `key-rotation` (100) is added: a record that changes the update key set was applied or refused.
 - Decision rules `mem-kill` (94), `swappable-ring` (95), `reclaim-skip` (96) and `pin-restore` (97) are
   added; a kill for want of memory is `mem-kill`.
 - The GPS sensor record is 14 bytes (latitude and longitude in degrees x 1e7, altitude in mm, fix quality, satellites; the two pad bytes are gone), and a sensor with

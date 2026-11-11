@@ -788,6 +788,7 @@ mod tests {
             (Rule::PinRestore, 97, "pin-restore"),
             (Rule::EstopIngress, 100, "estop-ingress"),
             (Rule::EstopRestop, 101, "estop-restop"),
+            (Rule::KeyRotation, 102, "key-rotation"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {
@@ -1153,6 +1154,7 @@ mod login_lines {
             (Rule::MeasuredBoot, C::ImageLoad),
             (Rule::EnvelopeOta, C::Update),
             (Rule::PackageInstall, C::Update),
+            (Rule::KeyRotation, C::Update),
             (Rule::Login, C::Login),
             (Rule::UsbAuthorize, C::Usb),
             (Rule::HardeningFallback, C::Hardening),

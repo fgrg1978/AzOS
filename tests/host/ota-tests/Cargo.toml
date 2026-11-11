@@ -37,6 +37,9 @@ azos_crypto = { path = "../../../crates/core/crypto" }
 #   cargo test --features update-canary-recv-sidecar
 #   cargo test --features update-canary-split-stream
 #   cargo test --features update-canary-sidecar-verify
+#   cargo test --features key-rotation                          (the on build)
+#   cargo test --features trust-canary-off-applies
+#   cargo test --features key-rotation,keyset-canary-bootmeta-floor
 #   cargo test --features update-canary-apply-gate
 [features]
 update-canary-sig = []
@@ -48,6 +51,11 @@ update-canary-kernel-sig = []
 update-canary-recv-sidecar = []
 update-canary-split-stream = []
 update-canary-sidecar-verify = []
+# Key rotation (crates/core/ota/src/trust.rs): the tests of the on build, and the canaries
+# of the on and the off build.
+key-rotation = []
+trust-canary-off-applies = []
+keyset-canary-bootmeta-floor = ["azos_crypto/keyset-canary-bootmeta-floor"]
 update-canary-apply-gate = []
 # Boot confirmation, the kernel-only receive's guards, the loader's slot attestation and
 # the boot's anti-rollback floors (`src/pure.rs`).

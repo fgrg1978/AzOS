@@ -1176,3 +1176,62 @@ fn a_domain_held_from_nothing_installs_as_before() {
     assert_eq!(st.asked, vec![(Apply::Stage, SLOT_B), (Apply::Switch, SLOT_B)]);
     assert_eq!(meta.active_slot, SLOT_B);
 }
+
+// ── The update key set ──────────────────────────────────────────────────────
+
+/// A set that holds `A` (the fixtures' signer) and the keys the records add.
+fn key_set(records: &[Vec<u8>]) -> azos_crypto::keyset::KeySet<4> {
+    let mut set = azos_crypto::keyset::KeySet::<4>::anchor(&pubkey());
+    for r in records {
+        assert_eq!(set.apply(r).result, Ok(()));
+    }
+    set
+}
+
+/// The stager and the switch take any trusted keys: a manifest signed by a key
+/// a record added is staged, one signed by a key the floor retired is refused
+/// (`Signature`), and so is a kernel signature of a retired key (`KernelSig`).
+pub(crate) fn staging_follows_the_key_set() {
+    use crate::trust_tests::{pk, record, A, B};
+    use azos_crypto::keyset::Op;
+    let new_key = SigningKey::from_bytes(&[B; 32]);
+    let stage_with = |keys: &azos_crypto::keyset::KeySet<4>, bundle: Vec<u8>| {
+        let mut st = Mem::default();
+        let mut buf = [0u8; 1024];
+        let r = stage(&mut st, &mut Bytes(bundle), &dev(BootMeta::default()), keys, &mut Work::new(), &mut buf);
+        (st, r)
+    };
+    let s = spec(2, 2);
+    // Added: both keys sign sets, and the genesis-only array does not know the new one.
+    let both = key_set(&[record(A, 1, Op::Add, 0, &pk(B))]);
+    let by_new = bundle_with(&s, &new_key);
+    assert!(stage_with(&both, by_new.clone()).1.is_ok(), "a manifest by the added key");
+    assert!(stage_with(&both, bundle(&s)).1.is_ok(), "a manifest by the genesis key");
+    let mut st = Mem::default();
+    let mut buf = [0u8; 1024];
+    assert_eq!(
+        stage(&mut st, &mut Bytes(by_new), &dev(BootMeta::default()), &pubkey(), &mut Work::new(), &mut buf).unwrap_err(),
+        Refusal::Signature,
+        "without the set the new key is unknown"
+    );
+    // Rotated: the genesis key is retired.
+    let only_new = key_set(&[record(A, 1, Op::Rotate, 1, &pk(B))]);
+    assert_eq!(stage_with(&only_new, bundle(&s)).1.unwrap_err(), Refusal::Signature, "a manifest by the retired key");
+    assert_eq!(
+        stage_with(&only_new, bundle_with(&s, &new_key)).1.unwrap_err(),
+        Refusal::KernelSig,
+        "the kernel signature in the set is the retired key's"
+    );
+    let mut resigned = s.clone();
+    let kernel = resigned.parts[0].bytes.clone();
+    let msg = manifest_message(RsigKind::Kernel, SigAlg::Ed25519, 2, kernel.len() as u32, &sha256(&kernel));
+    let mut sig = b"RSIG".to_vec();
+    sig.extend_from_slice(&1u16.to_le_bytes());
+    sig.extend_from_slice(&64u16.to_le_bytes());
+    sig.extend_from_slice(&key_id(1, &new_key.verifying_key().to_bytes()));
+    sig.extend_from_slice(&(kernel.len() as u32).to_le_bytes());
+    sig.extend_from_slice(&2u32.to_le_bytes());
+    sig.extend_from_slice(&new_key.sign(&msg).to_bytes());
+    resigned.parts[1].bytes = sig;
+    assert!(stage_with(&only_new, bundle_with(&resigned, &new_key)).1.is_ok(), "the rotated-in key signs the whole set");
+}

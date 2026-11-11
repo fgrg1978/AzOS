@@ -688,6 +688,8 @@ fw-device-tree = []
 # (the slot validation, the boot counter, safe mode, the boot-good mark), and
 # the recovery console's `ota` command and receive task.
 boot-slots = ["azos_ota/boot-slots", "azos_recovery/boot-slots"]
+# Kconfig KEY_ROTATION: the update key set (azos_ota keyset_dev.rs; the recovery console's `keys` command).
+key-rotation = ["boot-slots", "azos_ota/key-rotation", "azos_recovery/key-rotation"]
 loader-attests-slot = ["azos_ota/loader-attests-slot"]
 # Kconfig DRIVER_SWAP: the live update of a supervised server (`drv_supervisor.rs`
 # `swap`) and the recovery console's `swap` command.

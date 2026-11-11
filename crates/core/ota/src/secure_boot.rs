@@ -502,7 +502,7 @@ fn secure_boot_verify_image_detailed_ex(
     sig_path: &[u8],
 ) -> (BootTrust, BootTrustReason, u32) {
     // Dev early-out: all-zero pubkey means no trusted key yet.
-    if SECURE_BOOT_PUBKEY.iter().all(|b| *b == 0) {
+    if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {
         return (BootTrust::Unverified, BootTrustReason::NoTrustedKey, 0);
     }
 
@@ -523,7 +523,7 @@ fn secure_boot_verify_image_detailed_ex(
 /// key's id a byte per boot.
 fn verify_sidecar(sig: &[u8], bin_path: &[u8]) -> (BootTrust, BootTrustReason, u32) {
     use crate::pure::{ota_sidecar_verdict, SidecarVerdict};
-    match ota_sidecar_verdict(sig, &SECURE_BOOT_PUBKEY, || hash_image_file(bin_path)) {
+    match ota_sidecar_verdict(sig, &crate::trusted_keys(), || hash_image_file(bin_path)) {
         SidecarVerdict::Verified(fw) => (BootTrust::Verified, BootTrustReason::Verified, fw),
         SidecarVerdict::Malformed => (BootTrust::Failed, BootTrustReason::SignatureMalformed, 0),
         SidecarVerdict::KeyMismatch => (BootTrust::Failed, BootTrustReason::PubkeyMismatch, 0),
@@ -540,7 +540,7 @@ fn verify_sidecar(sig: &[u8], bin_path: &[u8]) -> (BootTrust, BootTrustReason, u
 /// [`secure_boot_verify_staged_detailed`].
 #[must_use]
 pub fn secure_boot_verify_staged_with_sidecar(slot: u8, sig: &[u8]) -> (BootTrust, BootTrustReason, u32) {
-    if SECURE_BOOT_PUBKEY.iter().all(|b| *b == 0) {
+    if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {
         return (BootTrust::Unverified, BootTrustReason::NoTrustedKey, 0);
     }
     verify_sidecar(sig, secure_boot_tmp_path(slot))
@@ -585,7 +585,7 @@ pub fn secure_boot_verify_other_slots(
     active_slot: u8,
 ) -> [Option<(BootTrust, BootTrustReason)>; 3] {
     let mut out = [None, None, None];
-    if SECURE_BOOT_PUBKEY.iter().all(|b| *b == 0) {
+    if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {
         return out;
     }
     for (i, entry) in out.iter_mut().enumerate() {

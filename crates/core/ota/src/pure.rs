@@ -224,7 +224,7 @@ pub enum SidecarVerdict {
 /// length is checked before the signature so a cut file is reported as one.
 pub fn ota_sidecar_verdict(
     sig_bytes: &[u8],
-    key: &[u8; azos_crypto::sig::KEY_LEN],
+    key: &impl azos_crypto::sig::TrustedKeys,
     image: impl FnOnce() -> Option<(azos_crypto::sha256::Digest, u32)>,
 ) -> SidecarVerdict {
     let Some(sig) = azos_crypto::sig::Rsig::parse(sig_bytes) else { return SidecarVerdict::Malformed };
@@ -328,6 +328,11 @@ pub struct BootMeta {
     /// booted well must not pin the floor, or one bad update that was rolled
     /// back would also forbid the good one that follows it.
     pub min_sec_epoch: u32,
+    /// The key epoch floor of the update key set (Kconfig `KEY_ROTATION`),
+    /// raise-only: the floor in force is the higher of this and the record
+    /// chain's, so a chain that was cut cannot bring a retired key back. Zero,
+    /// and not written, until a record raises the floor.
+    pub min_key_epoch: u32,
     /// Slots that failed **secure-boot
     /// verification** and must therefore never be *selected*. One bit per
     /// slot, `1 << SLOT_x`.
@@ -378,6 +383,7 @@ impl BootMeta {
             sec_epoch_a: 0,
             sec_epoch_b: 0,
             min_sec_epoch: 0,
+            min_key_epoch: 0,
             bad_slots:    0,
         }
     }
@@ -1373,6 +1379,8 @@ pub fn parse_boot_meta(data: &[u8]) -> BootMeta {
             meta.sec_epoch_b = parse_u32_simple(val);
         } else if key == b"min_sec_epoch" {
             meta.min_sec_epoch = parse_u32_simple(val);
+        } else if key == b"min_key_epoch" {
+            meta.min_key_epoch = parse_u32_simple(val);
         } else if key == b"bad_slots" {
             // `parse_u32_simple` saturates at u32::MAX rather than rejecting,
             // so truncate to the low byte instead of `as u8` on a saturated
@@ -1409,6 +1417,9 @@ pub fn serialize_boot_meta(meta: &BootMeta, buf: &mut [u8]) -> usize {
     pos += write_kv_u32(buf, pos, b"sec_epoch_a=", meta.sec_epoch_a);
     pos += write_kv_u32(buf, pos, b"sec_epoch_b=", meta.sec_epoch_b);
     pos += write_kv_u32(buf, pos, b"min_sec_epoch=", meta.min_sec_epoch);
+    if meta.min_key_epoch != 0 {
+        pos += write_kv_u32(buf, pos, b"min_key_epoch=", meta.min_key_epoch);
+    }
     pos += write_kv_u32(buf, pos, b"bad_slots=", u32::from(meta.bad_slots));
 
     pos
@@ -1832,7 +1843,7 @@ impl<S: Store> SetBase<S> {
     pub fn open(
         mut store: S,
         slot: u8,
-        key: &[u8; azos_crypto::sig::KEY_LEN],
+        key: &impl azos_crypto::sig::TrustedKeys,
         mb: &mut [u8; MANIFEST_MAX],
         msg: &mut [u8; MSG_MAX],
     ) -> Result<Self, Refusal> {
