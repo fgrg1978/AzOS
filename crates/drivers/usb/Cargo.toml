@@ -71,6 +71,10 @@ canary-xhci-hse-latches = []
 canary-xhci-reset-event-ring = []
 # Mass storage: a transport error fails the disk, no Reset Recovery.
 canary-msc-no-recovery = []
+# A medium change under an I/O is retried like a reset (USB_MSC_MEDIUM_CHANGE is ignored).
+canary-msc-medium-retried = []
+# A ready disk that fails or re-identifies retires nothing.
+canary-msc-look-ignores-failure = []
 # A DWC3 whose dr_mode is not `host` is taken for a host anyway.
 canary-dr-mode = []
 # An arena page zeroed by the CPU is not cleaned for a non-coherent controller.

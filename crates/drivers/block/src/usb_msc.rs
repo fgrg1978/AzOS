@@ -37,12 +37,12 @@
 //! [`HwQueue::claim`] answers `Busy` while one is held; the request layer
 //! merges adjacent requests into one command of up to `USB_MSC_XFER_KB`.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use azos_drv_api::block::DeviceWait;
 use azos_drv_sys::kprintln;
 use azos_sync::kmutex::Mutex;
-use azos_usb::class::msc::{Fail, IoStatus, Msc, State, Take};
+use azos_usb::class::msc::{look, state_code, Fail, IoStatus, Look, Msc, State, Take};
 use azos_usb::class::UsbClass;
 use azos_usb::hw::{Clock, Memory, Regs};
 use azos_usb::usbcore::Usb;
@@ -86,6 +86,9 @@ pub enum Event {
     /// The disk that was there (ready, failed, or still coming up) went away:
     /// what was mounted from it is to be retired.
     Gone,
+    /// The medium changed and the unit was identified again between two looks:
+    /// [`Event::Gone`] and then [`Event::Ready`] for the same disk.
+    Swapped,
 }
 
 /// One USB mass-storage disk.
@@ -100,11 +103,13 @@ pub struct UsbDisk<'q, M: Memory, C: Clock> {
     progress: AtomicBool,
     /// The state last reported, as a code.
     shown: AtomicU8,
+    /// The class driver's medium-change count last looked at.
+    medium_gen: AtomicU32,
 }
 
 impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
     pub fn new(msc: Msc<'q, M, C>) -> Self {
-        UsbDisk { msc: Mutex::new(msc), rq: ReqQueue::new(), waiter: DeviceWait::new(), progress: AtomicBool::new(false), shown: AtomicU8::new(0) }
+        UsbDisk { msc: Mutex::new(msc), rq: ReqQueue::new(), waiter: DeviceWait::new(), progress: AtomicBool::new(false), shown: AtomicU8::new(0), medium_gen: AtomicU32::new(0) }
     }
 
     /// [`UsbDisk::new`] in place. The request queue is `HARTS` x `DEPTH`
@@ -122,6 +127,7 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
             core::ptr::addr_of_mut!((*p).waiter).write(DeviceWait::new());
             core::ptr::addr_of_mut!((*p).progress).write(AtomicBool::new(false));
             core::ptr::addr_of_mut!((*p).shown).write(AtomicU8::new(0));
+            core::ptr::addr_of_mut!((*p).medium_gen).write(AtomicU32::new(0));
             &mut *p
         }
     }
@@ -141,44 +147,34 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
     /// stick the core handed over, advance the protocol, report a change,
     /// wake the task waiting for the disk.
     pub fn drive<R: Regs, M2: Memory, C2: Clock>(&self, usb: &mut Usb<'_, R, M2, C2>) -> Event {
-        let (state, id, sectors) = {
+        let (state, id, sectors, medium_gen) = {
             let mut m = self.msc.lock();
             if let Some(claim) = m.session_wanted() {
                 let mut session = usb.session(claim);
                 m.open(&mut session);
             }
             m.service();
-            (m.state(), m.identity(), m.caps().map_or(0, |c| c.sectors))
+            (m.state(), m.identity(), m.caps().map_or(0, |c| c.sectors), m.medium_gen())
         };
+        let medium_moved = self.medium_gen.swap(medium_gen, Ordering::AcqRel) != medium_gen;
         let code = state_code(state);
         let was = self.shown.swap(code, Ordering::AcqRel);
-        let event = if was != code {
-            match (state, id) {
-                (State::Ready, Some(id)) => {
-                    kprintln!(
-                        "[USB] mass storage {:04x}:{:04x} {} {}: {} sectors",
-                        id.vid_pid >> 16,
-                        id.vid_pid & 0xffff,
-                        text(&id.inquiry.vendor),
-                        text(&id.inquiry.product),
-                        sectors
-                    );
-                    Event::Ready
-                }
-                // The unplug's turn often cleans up at once (`Idle`, not
-                // `Failed(Gone)` first): any state but idle before it was a disk.
-                (State::Failed(Fail::Gone), _) | (State::Idle, _) => {
-                    if was != state_code(State::Idle) { Event::Gone } else { Event::None }
-                }
-                (State::Failed(f), _) => {
+        if was != code {
+            if let State::Failed(f) = state {
+                if f != Fail::Gone {
                     kprintln!("[USB] mass storage not used: {:?}", f);
-                    Event::None
                 }
-                _ => Event::None,
             }
-        } else {
-            Event::None
+        }
+        let event = match look(was, state, medium_moved) {
+            Look::Ready => Event::Ready,
+            Look::Swapped => Event::Swapped,
+            Look::Gone => Event::Gone,
+            Look::Nothing => Event::None,
         };
+        if let (Event::Ready | Event::Swapped, Some(id)) = (event, id) {
+            ready_line(&id, sectors);
+        }
         self.wake();
         event
     }
@@ -218,15 +214,15 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
     }
 }
 
-fn state_code(s: State) -> u8 {
-    match s {
-        State::Idle => 0,
-        State::Claimed => 1,
-        State::Probing => 2,
-        State::Ready => 3,
-        State::Failed(Fail::Gone) => 4,
-        State::Failed(_) => 5,
-    }
+fn ready_line(id: &azos_usb::class::msc::Identity, sectors: u64) {
+    kprintln!(
+        "[USB] mass storage {:04x}:{:04x} {} {}: {} sectors",
+        id.vid_pid >> 16,
+        id.vid_pid & 0xffff,
+        text(&id.inquiry.vendor),
+        text(&id.inquiry.product),
+        sectors
+    );
 }
 
 /// An INQUIRY string without its padding (ASCII; anything else is a `?`).
@@ -240,6 +236,9 @@ pub struct DiskClass<'a, 'q, M: Memory, C: Clock>(&'a UsbDisk<'q, M, C>);
 impl<M: Memory + Send, C: Clock + Send> UsbClass for DiskClass<'_, '_, M, C> {
     fn attach(&mut self, claim: u32, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         let r = self.0.msc.lock().attach(claim, vid_pid, triple, speed_port);
+        // A death of this disk's queue is reported once per disk, not once
+        // per boot.
+        self.0.rq.rearm();
         r
     }
     fn detach(&mut self, claim: u32) -> Out<u32> {

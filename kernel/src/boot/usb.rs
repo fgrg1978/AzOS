@@ -1239,13 +1239,15 @@ mod host {
         #[cfg(feature = "usb-storage")]
         match disk.map_or(Event::None, |d| d.drive(&mut st.usb)) {
             #[cfg(not(feature = "usb-storage-volume"))]
-            Event::Ready => {
+            Event::Ready | Event::Swapped => {
                 azos_sched::task_create("usb-msc", sector0_task, 0, azos_sched::DEFAULT_PRIORITY);
             }
             #[cfg(feature = "usb-storage-volume")]
             Event::Ready => stick::note(stick::READY),
             #[cfg(feature = "usb-storage-volume")]
             Event::Gone => stick::note(stick::GONE),
+            #[cfg(feature = "usb-storage-volume")]
+            Event::Swapped => stick::note(stick::GONE | stick::READY),
             _ => {}
         }
         let turn = Turn {

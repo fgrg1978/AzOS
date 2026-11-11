@@ -230,6 +230,11 @@ mod tests {
         f[7] = 10;
         f[12] = 0x29;
         assert!(parse_sense(&f).unwrap().is_unit_attention());
+        // 29h is a reset, not a medium change; 28h is, and so is "no medium".
+        assert!(!parse_sense(&f).unwrap().is_medium_change());
+        f[12] = 0x28;
+        assert!(parse_sense(&f).unwrap().is_medium_change());
+        assert!(s.is_medium_change());
         assert_eq!(parse_sense(&f[..13]), None, "too short for the qualifier");
         assert_eq!(parse_sense(&[0x00; 18]), None, "not a sense response code");
         assert_eq!(parse_sense(&[]), None);

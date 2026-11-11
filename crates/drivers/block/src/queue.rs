@@ -569,6 +569,11 @@ pub struct ReqQueue {
 }
 
 impl ReqQueue {
+    /// A new device is behind this queue: its next death is reported again.
+    pub fn rearm(&self) {
+        self.offline.store(false, Ordering::SeqCst);
+    }
+
     /// A queue under the scheduler Kconfig `BLK_IOSCHED` chose.
     pub const fn new() -> Self {
         Self::with_sched(Sched::CONFIGURED)

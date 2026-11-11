@@ -214,6 +214,12 @@ impl Sense {
     pub const fn is_unit_attention(&self) -> bool {
         self.key == 0x06
     }
+    /// The medium is not the one the host last saw: UNIT ATTENTION 28h
+    /// (not-ready to ready, medium may have changed), or NOT READY 3Ah
+    /// (medium not present). A reset (29h) is not one.
+    pub const fn is_medium_change(&self) -> bool {
+        (self.key == 0x06 && self.asc == 0x28) || (self.key == 0x02 && self.asc == 0x3A)
+    }
     /// ILLEGAL REQUEST / INVALID COMMAND OPERATION CODE: the device does not
     /// implement the command.
     pub const fn is_invalid_opcode(&self) -> bool {

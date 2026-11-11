@@ -63,6 +63,9 @@ struct Stick {
     phase_error: u32,
     /// Bulk-Only Mass Storage Resets seen (each forgets a half-done command).
     resets: usize,
+    /// The next READ(10) finds another medium here: it becomes the store (and
+    /// the capacity) and the READ reports UNIT ATTENTION 28h.
+    swap_on_next_io: Option<Vec<u8>>,
 }
 
 impl Stick {
@@ -89,6 +92,7 @@ impl Stick {
             bad_tag: false,
             phase_error: 0,
             resets: 0,
+            swap_on_next_io: None,
         }
     }
 
@@ -154,7 +158,12 @@ impl Stick {
         // first command after power-up that is not INQUIRY / REQUEST SENSE),
         // or an injected medium error on a data command.
         let mut failure = None;
-        if self.unit_attention && op != SCSI_OP_REQUEST_SENSE && op != SCSI_OP_INQUIRY {
+        if op == SCSI_OP_READ_10 && self.swap_on_next_io.is_some() {
+            let new = self.swap_on_next_io.take().unwrap();
+            self.last_lba = Some((new.len() / BLOCK_SIZE) as u32 - 1);
+            self.store = new;
+            failure = Some(Sense { key: 6, asc: 0x28, ascq: 0 });
+        } else if self.unit_attention && op != SCSI_OP_REQUEST_SENSE && op != SCSI_OP_INQUIRY {
             self.unit_attention = false;
             failure = Some(Sense { key: 6, asc: 0x29, ascq: 0 });
         } else if matches!(op, SCSI_OP_READ_10 | SCSI_OP_WRITE_10) && self.fail_io > 0 {
@@ -638,6 +647,76 @@ fn a_unit_attention_is_retried_once() {
     assert_eq!(st, IoStatus::Ok, "the retry succeeded");
     assert_eq!(data, b.stick.store[2 * BLOCK_SIZE..3 * BLOCK_SIZE]);
     assert_eq!(b.stick.count(SCSI_OP_READ_10), 2);
+}
+
+fn other_medium() -> Vec<u8> {
+    (0..(SECTORS as usize / 2) * BLOCK_SIZE).map(|i| 0xA5 ^ (i as u8)).collect()
+}
+
+/// **A card swapped under an enumerated unit is not served through the old
+/// card's geometry.** The READ that finds the new medium (UNIT ATTENTION 28h)
+/// fails instead of being retried, the capacity is forgotten, the unit is
+/// identified again, and the next READ answers the new card's bytes under
+/// the new card's size.
+///
+/// **Canary.** `canary-msc-medium-retried`: the attention is retried like a
+/// reset: the READ succeeds under the old capacity and nothing is re-probed.
+#[test]
+fn a_medium_change_under_an_io_re_identifies_the_unit() {
+    let mut b = Bench::new();
+    b.drv().set_medium_change(true);
+    let new = other_medium();
+    b.stick.swap_on_next_io = Some(new.clone());
+    let (st, _) = b.read(2, 1);
+    assert_eq!(st, IoStatus::Io, "the command that found the new medium fails");
+    assert_eq!(b.drv().medium_gen(), 1);
+    assert_eq!(b.drv().caps(), None, "no capacity until the new medium is read");
+    assert_eq!(b.drv().take(), Take::Busy);
+    assert!(b.until(|b| b.drv().state() == State::Ready, 5000));
+    assert_eq!(b.drv().caps().unwrap().sectors, SECTORS as u64 / 2);
+    assert_eq!(b.stick.count(SCSI_OP_READ_CAPACITY_10), 2);
+    let (st, data) = b.read(2, 1);
+    assert_eq!(st, IoStatus::Ok);
+    assert_eq!(data, new[2 * BLOCK_SIZE..3 * BLOCK_SIZE]);
+    assert_eq!(b.drv().take(), Take::Granted);
+    assert!(b.drv().start_read(SECTORS as u64 / 2, 1).is_err(), "past the new card's end");
+    b.drv().release();
+}
+
+/// **Without `USB_MSC_MEDIUM_CHANGE` the attention is retried through**
+/// (the behaviour the option replaces): the READ succeeds, the capacity is
+/// the old card's, and nothing is re-identified.
+#[test]
+fn without_the_option_a_medium_change_is_retried_through() {
+    let mut b = Bench::new();
+    b.drv().set_medium_change(false);
+    b.stick.swap_on_next_io = Some(other_medium());
+    assert_eq!(b.read(2, 1).0, IoStatus::Ok);
+    assert_eq!(b.drv().medium_gen(), 0);
+    assert_eq!(b.drv().caps().unwrap().sectors, SECTORS as u64);
+    assert_eq!(b.stick.count(SCSI_OP_READ_CAPACITY_10), 1);
+}
+
+/// **What a look at the state means for the mount.** A disk that was ready
+/// and is not (re-identifying after a medium change, or failed without an
+/// unplug) retires the volume; a change that completed between two looks is
+/// a retire and a mount; a disk that never was ready retires nothing.
+///
+/// **Canary.** `canary-msc-look-ignores-failure` (the old behaviour: only an
+/// unplug retires): the first two assertions fail.
+#[test]
+fn a_disk_that_stops_being_ready_retires_its_volume() {
+    use azos_usb::class::msc::{look, state_code, Look};
+    let ready = state_code(State::Ready);
+    assert_eq!(look(ready, State::Probing, true), Look::Gone);
+    assert_eq!(look(ready, State::Failed(azos_usb::class::msc::Fail::Timeout), false), Look::Gone);
+    assert_eq!(look(ready, State::Failed(azos_usb::class::msc::Fail::Gone), false), Look::Gone);
+    assert_eq!(look(ready, State::Idle, false), Look::Gone);
+    assert_eq!(look(ready, State::Ready, true), Look::Swapped);
+    assert_eq!(look(ready, State::Ready, false), Look::Nothing);
+    assert_eq!(look(state_code(State::Probing), State::Ready, true), Look::Ready);
+    assert_eq!(look(state_code(State::Probing), State::Failed(azos_usb::class::msc::Fail::NotReady), false), Look::Nothing);
+    assert_eq!(look(state_code(State::Idle), State::Idle, false), Look::Nothing);
 }
 
 #[test]

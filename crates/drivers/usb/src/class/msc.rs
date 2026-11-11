@@ -38,8 +38,11 @@
 //!   control pipe) and the CSW is read; the command then fails.
 //! - A CSW that STALLs: cleared and read once more; a second stall fails.
 //! - CSW status 1 (command failed): REQUEST SENSE, then the command fails; a
-//!   UNIT ATTENTION is retried once (a reset or a medium change is reported to
-//!   the first command after it, then cleared).
+//!   UNIT ATTENTION is retried once (a reset is reported to the first command
+//!   after it, then cleared). A medium change (UNIT ATTENTION 28h, NOT READY
+//!   3Ah; Kconfig `USB_MSC_MEDIUM_CHANGE`) is not retried: the command fails,
+//!   the capacity is forgotten and the unit is identified again, so what was
+//!   mounted from the old medium is retired and the new one mounted afresh.
 //! - Anything else, an invalid or unmatched CSW, a phase error (status 2), a
 //!   transfer that fails otherwise, or a command that outlives
 //!   `USB_MSC_TIMEOUT_MS`: **Reset Recovery** (§5.3.4). The bulk pipes are
@@ -184,6 +187,48 @@ pub enum State {
     Probing,
     Ready,
     Failed(Fail),
+}
+
+/// The state as the code the caller remembers between two looks.
+pub const fn state_code(s: State) -> u8 {
+    match s {
+        State::Idle => 0,
+        State::Claimed => 1,
+        State::Probing => 2,
+        State::Ready => 3,
+        State::Failed(Fail::Gone) => 4,
+        State::Failed(_) => 5,
+    }
+}
+
+/// What a look at the unit's state ([`state_code`] of the last look, the state
+/// now, whether the medium-change count moved) means for what was made of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Nothing,
+    /// The unit became ready.
+    Ready,
+    /// A disk that was there stopped being usable: what was mounted from it
+    /// is retired. An unplug, a failure that is not one, or a medium change
+    /// that identifies the unit again all end a ready disk.
+    Gone,
+    /// The medium changed and the unit was ready again before the next look:
+    /// [`Look::Gone`] then [`Look::Ready`].
+    Swapped,
+}
+
+/// See [`Look`]. The unplug's turn often cleans up at once (`Idle`, not
+/// `Failed(Gone)` first): any state but idle before it was a disk.
+pub const fn look(was: u8, now: State, medium_moved: bool) -> Look {
+    let code = state_code(now);
+    if was == code {
+        return if medium_moved && matches!(now, State::Ready) { Look::Swapped } else { Look::Nothing };
+    }
+    match now {
+        State::Ready => Look::Ready,
+        State::Failed(Fail::Gone) | State::Idle => if was != 0 { Look::Gone } else { Look::Nothing },
+        _ => if was == 3 && !cfg!(feature = "canary-msc-look-ignores-failure") { Look::Gone } else { Look::Nothing },
+    }
 }
 
 /// The unit's identity, from INQUIRY.
@@ -343,6 +388,12 @@ pub struct Msc<'q, M: Memory, C: Clock> {
     next_try_us: u64,
     uas_declined: u32,
     busy_declined: u32,
+    /// Kconfig `USB_MSC_MEDIUM_CHANGE`: a medium change reported under an I/O
+    /// re-probes the unit instead of being retried through.
+    medium_change: bool,
+    /// Medium changes seen; a change that completes between two looks at the
+    /// state is still visible as a different number.
+    medium_gen: u32,
     /// A transfer went into a pipe since [`Msc::take_submitted`] last asked.
     submitted: bool,
     /// Reset Recovery waits for a session to reopen the bulk pipes in, and
@@ -378,6 +429,8 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
             next_try_us: 0,
             uas_declined: 0,
             busy_declined: 0,
+            medium_change: azos_limits::USB_MSC_MEDIUM_CHANGE,
+            medium_gen: 0,
             submitted: false,
             reopen: None,
             recoveries: 0,
@@ -547,6 +600,17 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
     /// The disk's size, once it is ready.
     pub fn caps(&self) -> Option<Caps> {
         self.caps
+    }
+
+    /// Medium changes reported since the device was claimed (see
+    /// `USB_MSC_MEDIUM_CHANGE`).
+    pub fn medium_gen(&self) -> u32 {
+        self.medium_gen
+    }
+
+    /// Override Kconfig `USB_MSC_MEDIUM_CHANGE` (the host tests run both).
+    pub fn set_medium_change(&mut self, on: bool) {
+        self.medium_change = on;
     }
 
     /// Take the command slot.
@@ -840,6 +904,9 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
             (Step::SenseAfterIo, _) => {
                 let sense = self.sense(out).unwrap_or(Sense::NONE);
                 let Some(io) = self.io else { return };
+                if self.medium_change && !cfg!(feature = "canary-msc-medium-retried") && sense.is_medium_change() {
+                    return self.medium_changed();
+                }
                 if sense.is_unit_attention() && !io.retried {
                     self.io = Some(Io { retried: true, ..io });
                     return self.begin_io();
@@ -870,6 +937,21 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
             return self.begin(Step::SyncAfterWrite, Cdb::synchronize_cache_10(), Data::None);
         }
         self.finish_io(IoStatus::Ok);
+    }
+
+    /// The unit says the medium is not the one the geometry came from. The
+    /// command that found out fails (never retried under the old capacity),
+    /// the capacity is forgotten, and the unit is identified again: the
+    /// block layer sees no disk until READ CAPACITY of the new medium.
+    fn medium_changed(&mut self) {
+        self.medium_gen = self.medium_gen.wrapping_add(1);
+        self.caps = None;
+        self.run = None;
+        self.finish_io(IoStatus::Io);
+        self.state = State::Probing;
+        let now = self.clock.now_us();
+        self.ready_by_us = now + TIMEOUT_US;
+        self.next_try_us = now;
     }
 
     fn finish_io(&mut self, s: IoStatus) {

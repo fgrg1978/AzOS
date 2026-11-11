@@ -79,6 +79,27 @@ config USB_MSC_TIMEOUT_MS
       take to become ready (spinning up, or reporting a medium change) before
       it is given up on at plug time. Only with USB_HOST.
 
+config USB_MSC_MEDIUM_CHANGE
+    bool "USB mass storage: a medium change retires the mount and re-identifies the unit"
+    default y if USB_STORAGE && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER)
+    default n
+    depends on USB_STORAGE
+    help
+      crates/drivers/usb/src/class/msc.rs, crates/drivers/block/src/usb_msc.rs.
+      y: a command that is answered UNIT ATTENTION 28h (medium may have
+      changed) or NOT READY 3Ah (no medium) is failed, never retried, and the
+      unit is identified again from TEST UNIT READY on: the volume mounted
+      from the old medium is retired (its sector cache, its page cache and
+      every verified-image digest and kept frame taken from it go, and a
+      record says so) and the new medium is mounted afresh. A card reader
+      whose bridge keeps the unit enumerated across a card swap is the case;
+      without this its new card is served through the old card's geometry,
+      mount and cached sectors. n: such an attention is retried once like a
+      reset (29h always is), as before. The presets that mount removable
+      volumes (a robot's log stick, an installer stick, a gateway or desktop
+      card slot) turn it on; the embedded, wearable, firmware, IoT and microvm
+      presets have no removable volume to protect.
+
 config USB_HOST
     # cargo-feature: usb-host
     bool "USB host stack (core, hubs, class-driver interface)"
