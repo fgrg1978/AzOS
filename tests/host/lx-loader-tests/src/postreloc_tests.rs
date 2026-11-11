@@ -54,8 +54,7 @@ fn the_digest_is_the_relocated_text_at_the_window_address() {
 
 /// A module relocated, one byte of its text flipped (any byte: the first, the
 /// last of the code, and one in the zero padding of the last page), then
-/// mapped: the kernel's compare refuses each. Canary `lx-postreloc-canary`
-/// (the compare says "match"): the first assertion goes red.
+/// mapped: the kernel's compare refuses each.
 #[test]
 fn a_flipped_byte_after_relocation_is_refused() {
     for isa in [Isa::Riscv64, Isa::Aarch64] {
@@ -136,4 +135,21 @@ fn the_server_image_defines_every_host_abi_symbol() {
         assert!(syms.get(n.as_bytes()).is_some_and(|&a| a != 0), "{n} has no address in lxsrv.elf");
     }
     assert!(elf_symbols(b"not an elf").is_err());
+}
+
+/// The same refusal on text that needs no built module, so the gate's canary
+/// row (feature `lx-postreloc-canary`: the compare says "match") needs no
+/// fixture: the first assertion goes red with it.
+#[test]
+fn a_flipped_byte_of_any_text_is_refused() {
+    let mut text = vec![0x13u8; 2 * PAGE as usize];
+    let t: [Row; 1] = [("X.KO", WIN_BASE, text.len() as u64, crate::module_postreloc::digest(text.chunks(PAGE as usize)))];
+    for at in [0, PAGE as usize, text.len() - 1] {
+        text[at] ^= 1;
+        let got = crate::module_postreloc::digest(text.chunks(PAGE as usize));
+        assert_eq!(judge(&t, b"X.KO", &got), Verdict::Tampered, "a flip at text+{at:#x} was mapped");
+        text[at] ^= 1;
+    }
+    let got = crate::module_postreloc::digest(text.chunks(PAGE as usize));
+    assert_eq!(judge(&t, b"X.KO", &got), Verdict::Match);
 }

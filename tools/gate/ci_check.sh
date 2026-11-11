@@ -13395,6 +13395,11 @@ host_job host_canary_row "perm: vdso mprotect canary (host)" syscall-tests vdso-
 # A Linux module loads only from the signed build-time digest table: the
 # verdict refuses a name with no row (module_tokens::verdict). The canary
 # admits such a name, as a second root of trust would, and the test must fail.
+# MAP_X binds the relocated text (Kconfig LX_MODULE_POSTRELOC_DIGEST): the
+# canary makes the compare say "match", so text with one flipped byte is
+# admitted and the test must fail alone.
+host_job host_canary_row "lx: post-relocation digest canary (host)" lx-loader-tests lx-postreloc-canary \
+    a_flipped_byte_of_any_text_is_refused
 host_job host_canary_row "lx: unlisted module canary (host)" syscall-tests module-unlisted-canary \
     a_ko_outside_the_table_is_refused
 # POSIX pipe (azos_bytepipe): each canary breaks one of the four emulation
@@ -15390,11 +15395,6 @@ if ! ci_wants "lx-loader-tests"; then
     ci_skip_rows "lx-loader-tests"
 elif make lx-modules >/dev/null 2>&1; then
     test_host "lx-loader-tests" "${REPO_ROOT}/tests/host/lx-loader-tests"
-    # MAP_X binds the relocated text (Kconfig LX_MODULE_POSTRELOC_DIGEST): the
-    # canary makes the compare say "match", so a text with one flipped byte
-    # is admitted and the test must fail alone.
-    ci_row "lx: post-relocation digest canary (host)" host_canary_row "lx: post-relocation digest canary (host)" \
-        lx-loader-tests lx-postreloc-canary a_flipped_byte_after_relocation_is_refused
 else
     printf "  %-26s" "lx-loader-tests..."; bad; echo "      make lx-modules failed (LX_CC=${LX_CC:-clang})"
 fi
