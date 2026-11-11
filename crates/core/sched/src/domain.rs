@@ -1032,7 +1032,17 @@ fn charge_with(key: Key, class: KmemClass, bytes: u64, verdict: Verdict) -> bool
     match d.kmem.charge(class, bytes) {
         Ok(()) => true,
         Err(r) => {
-            azos_decision::record(Rule::KmemCharge, verdict, key, [r.bytes, r.used, r.limit]);
+            azos_decision::record_slack(
+                Rule::KmemCharge,
+                verdict,
+                key,
+                key,
+                [r.bytes, r.used, r.limit],
+                azos_decision::Slack::of(
+                    azos_decision::slack::unit::BYTES,
+                    azos_decision::rederive::kmem_over_by(r.used, r.bytes, r.limit),
+                ),
+            );
             false
         }
     }

@@ -79,12 +79,16 @@ mod deny;
 mod journal;
 mod query;
 pub mod receipt;
+pub mod rederive;
+pub mod slack;
 
 mod prov;
 pub use prov::{
     compact_key, warrant_ref, Compact, ProvError, ProvenanceRecord, COMPACT_BASE_CODE, COMPACT_BYTES,
-    COMPACT_EXT_CODE, COMPACT_PARTS_MAX, COMPACT_VERSION, SIZE as PROVENANCE_SIZE, WORDS as PROVENANCE_WORDS,
+    COMPACT_EXT_CODE, COMPACT_PARTS_MAX, COMPACT_VERSION, FULL_VERSION as PROVENANCE_VERSION, SIZE as PROVENANCE_SIZE,
+    WORDS as PROVENANCE_WORDS,
 };
+pub use slack::Slack;
 pub use query::{for_each_held, lookup, query, Filter};
 
 #[cfg(feature = "security")]
@@ -1960,6 +1964,16 @@ pub fn record_keyed_with(rule: Rule, verdict: Verdict, subject: u32, bucket: u32
 pub struct Origin {
     pub topology_row_id: u32,
     pub image_hash_prefix: u64,
+    /// The decision's margin ([`Slack::of`]); [`Slack::NONE`] is none.
+    pub slack: Slack,
+}
+
+/// [`record_keyed`] with the decision's [`Slack`]: the durable full form
+/// keeps it. A site passes `Slack::of(..)`, which is none in a build without
+/// Kconfig `DECISION_SLACK`.
+#[inline(always)]
+pub fn record_slack(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64; 3], slack: Slack) -> u64 {
+    record_full(rule, verdict, subject, bucket, n, Origin { slack, ..Origin::default() })
 }
 
 /// [`record`] with the subject's [`Origin`]: a package install names the
@@ -2040,6 +2054,10 @@ fn durable(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3], seq: u64, or
     p.seq = seq;
     p.topology_row_id = origin.topology_row_id;
     p.image_hash_prefix = origin.image_hash_prefix;
+    if !cfg!(feature = "canary-slack-dropped") {
+        p.slack_unit = origin.slack.unit;
+        p.slack = origin.slack.margin;
+    }
     // A placement's subject is its topology row's index; the wire's row ids
     // are 1-based (`ProvenanceRecord::topology_row_id`).
     if rule == Rule::Placement {

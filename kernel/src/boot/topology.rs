@@ -626,7 +626,18 @@ fn admit(
                 AdmissionError::Memory(MemoryRefusal::Overcommit { need, .. }) => need,
                 _ => 0,
             };
-            record(Rule::MemoryAdmission, Verdict::Refuse, rows as u32, [need, free, reserve as u64]);
+            azos_decision::record_slack(
+                Rule::MemoryAdmission,
+                Verdict::Refuse,
+                rows as u32,
+                rows as u32,
+                [need, free, reserve as u64],
+                if azos_decision::rederive::mem_overcommits(need, free) {
+                    azos_decision::Slack::of(azos_decision::slack::unit::PAGES, azos_decision::rederive::mem_over_by(need, free))
+                } else {
+                    azos_decision::Slack::NONE
+                },
+            );
             if mode == Mode::Final {
                 halt_refused(format_args!("[TOPO] Memory admission REFUSED: {:?}", e));
             }

@@ -67,6 +67,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_decision"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_limits",
+ "azos_records",
+ "azos_seclog",
+]
+
+[[package]]
 name = "azos_limits"
 version = "0.1.0"
 dependencies = [
@@ -82,6 +92,7 @@ dependencies = [
  "azos_chaos",
  "azos_common",
  "azos_crypto",
+ "azos_decision",
  "azos_limits",
  "cap_test_sync",
  "mm_test_arch",
@@ -92,6 +103,26 @@ name = "azos_percpu"
 version = "0.1.0"
 dependencies = [
  "azos_limits",
+]
+
+[[package]]
+name = "azos_records"
+version = "0.1.0"
+dependencies = [
+ "azos_limits",
+ "azos_rings",
+ "azos_seclog",
+]
+
+[[package]]
+name = "azos_rings"
+version = "0.1.0"
+
+[[package]]
+name = "azos_seclog"
+version = "0.1.0"
+dependencies = [
+ "azos_rings",
 ]
 
 [[package]]

@@ -26,7 +26,15 @@
 //! 64 bits) with the boot (`session_id`, low 32 bits) and the topology row,
 //! part 3 the clock and the high half of `seq`, and part 4 the
 //! `image_hash_prefix`. NOT durable, because there is no room: `cap_slot` and
-//! `parent_cap` (128 bits each), `node_id` and the high half of `session_id`.
+//! `parent_cap` (128 bits each), the `slack` with its unit and the high half
+//! of `session_id`. The slack is derived from the numbers the receipt keeps
+//! whole, so a replay of a receipt recomputes it.
+//!
+//! **Versions.** Each byte form names its own layout: the full form in its byte
+//! [`OFF_VERSION`] ([`FULL_VERSION`]), the compact form in every payload's
+//! high nibble ([`COMPACT_VERSION`]). They change apart (a full-form field the
+//! compact form does not carry leaves the receipt as it was), and a reader of
+//! either refuses a version it does not know.
 //!
 //! **Sources today.** `rule`, `verdict`, `subject` and `n` are
 //! real. `seq` is the decision's id (the sequence number every record
@@ -72,6 +80,9 @@ pub const fn warrant_ref(domain_key: u32, slot: u16, generation: u16) -> u64 {
 pub struct ProvenanceRecord {
     pub rule: u8,
     pub verdict: u8,
+    /// What [`Self::slack`] counts ([`crate::slack::unit`]); 0 = the record
+    /// carries no slack.
+    pub slack_unit: u8,
     /// The task id, or a CPU/row count: per rule (`RuleInfo::subject`).
     pub subject: u32,
     /// The decision's id: the sequence number it claimed when it was written
@@ -84,8 +95,13 @@ pub struct ProvenanceRecord {
     pub parent_cap: [u64; 2],
     /// The topology row. 0 = none known (row ids are 1-based on the wire).
     pub topology_row_id: u32,
-    /// The node of a distributed system. Reserved until Phase 9: 0.
-    pub node_id: u32,
+    /// The margin of the decision, in [`Self::slack_unit`] (saturated): for a
+    /// refusal how much more the inputs would have had to give for it to be an
+    /// admission, for an admission how much worse they could have been
+    /// (`crate::slack`). 0 with `slack_unit` 0: none. Written only with
+    /// Kconfig `DECISION_SLACK`, and only on the durable path (the journal and
+    /// the sink's full form; neither the ring nor the compact receipt has room).
+    pub slack: u32,
     /// The first 8 bytes of the subject's image SHA-256, big-endian as a
     /// number. 0 = unknown (the kernel keeps none per task today).
     pub image_hash_prefix: u64,
@@ -107,6 +123,8 @@ const _: () = assert!(COMPACT_BYTES == 20);
 pub enum ProvError {
     /// Fewer bytes than the form needs.
     Short,
+    /// The full form's version byte is not [`FULL_VERSION`].
+    Version(u8),
     /// The compact payload's code byte is not the base / extension code, or
     /// its layout version is not [`COMPACT_VERSION`].
     Code(u8),
@@ -120,16 +138,23 @@ pub enum ProvError {
 // in another language has them; the test checks them against the struct.
 pub const OFF_RULE: usize = 0;
 pub const OFF_VERDICT: usize = 1;
+pub const OFF_VERSION: usize = 2;
+pub const OFF_SLACK_UNIT: usize = 3;
 pub const OFF_SUBJECT: usize = 4;
 pub const OFF_SEQ: usize = 8;
 pub const OFF_CAP_SLOT: usize = 16;
 pub const OFF_PARENT_CAP: usize = 32;
 pub const OFF_TOPOLOGY_ROW: usize = 48;
-pub const OFF_NODE: usize = 52;
+pub const OFF_SLACK: usize = 52;
 pub const OFF_IMAGE: usize = 56;
 pub const OFF_SESSION: usize = 64;
 pub const OFF_N: usize = 72;
 pub const OFF_CLOCK: usize = 96;
+
+/// The full form's version, byte [`OFF_VERSION`]: the layout of the other
+/// bytes. `from_bytes` refuses another, so a log written under a layout this
+/// reader does not know is never read as the current one.
+pub const FULL_VERSION: u8 = 1;
 
 /// Words of the word form.
 pub const WORDS: usize = 13;
@@ -155,12 +180,13 @@ impl ProvenanceRecord {
         Self {
             rule,
             verdict,
+            slack_unit: 0,
             subject,
             seq: 0,
             cap_slot: [0; 2],
             parent_cap: [0; 2],
             topology_row_id: 0,
-            node_id: 0,
+            slack: 0,
             image_hash_prefix: 0,
             session_id: 0,
             n,
@@ -190,6 +216,8 @@ impl ProvenanceRecord {
         let mut b = [0u8; SIZE];
         b[OFF_RULE] = self.rule;
         b[OFF_VERDICT] = self.verdict;
+        b[OFF_VERSION] = FULL_VERSION;
+        b[OFF_SLACK_UNIT] = self.slack_unit;
         put32(&mut b, OFF_SUBJECT, self.subject);
         put64(&mut b, OFF_SEQ, self.seq);
         for i in 0..2 {
@@ -197,7 +225,7 @@ impl ProvenanceRecord {
             put64(&mut b, OFF_PARENT_CAP + 8 * i, self.parent_cap[i]);
         }
         put32(&mut b, OFF_TOPOLOGY_ROW, self.topology_row_id);
-        put32(&mut b, OFF_NODE, self.node_id);
+        put32(&mut b, OFF_SLACK, self.slack);
         put64(&mut b, OFF_IMAGE, self.image_hash_prefix);
         put64(&mut b, OFF_SESSION, self.session_id);
         for i in 0..3 {
@@ -207,19 +235,19 @@ impl ProvenanceRecord {
         b
     }
 
-    /// The word form: `[rule | verdict << 8 | subject << 32, seq, clock_ns,
-    /// n0, n1, n2, image_hash_prefix, topology_row_id | node_id << 32,
+    /// The word form: `[rule | verdict << 8 | slack_unit << 16 | subject << 32,
+    /// seq, clock_ns, n0, n1, n2, image_hash_prefix, topology_row_id | slack << 32,
     /// session_id, cap_slot lo, hi, parent_cap lo, hi]`.
     pub const fn to_words(&self) -> [u64; WORDS] {
         [
-            self.rule as u64 | (self.verdict as u64) << 8 | (self.subject as u64) << 32,
+            self.rule as u64 | (self.verdict as u64) << 8 | (self.slack_unit as u64) << 16 | (self.subject as u64) << 32,
             self.seq,
             self.clock_ns,
             self.n[0],
             self.n[1],
             self.n[2],
             self.image_hash_prefix,
-            self.topology_row_id as u64 | (self.node_id as u64) << 32,
+            self.topology_row_id as u64 | (self.slack as u64) << 32,
             self.session_id,
             self.cap_slot[0],
             self.cap_slot[1],
@@ -233,12 +261,13 @@ impl ProvenanceRecord {
         Self {
             rule: w[0] as u8,
             verdict: (w[0] >> 8) as u8,
+            slack_unit: (w[0] >> 16) as u8,
             subject: (w[0] >> 32) as u32,
             seq: w[1],
             cap_slot: [w[9], w[10]],
             parent_cap: [w[11], w[12]],
             topology_row_id: w[7] as u32,
-            node_id: (w[7] >> 32) as u32,
+            slack: (w[7] >> 32) as u32,
             image_hash_prefix: w[6],
             session_id: w[8],
             n: [w[3], w[4], w[5]],
@@ -251,15 +280,19 @@ impl ProvenanceRecord {
         if b.len() < SIZE {
             return Err(ProvError::Short);
         }
+        if b[OFF_VERSION] != FULL_VERSION {
+            return Err(ProvError::Version(b[OFF_VERSION]));
+        }
         Ok(Self {
             rule: b[OFF_RULE],
             verdict: b[OFF_VERDICT],
+            slack_unit: b[OFF_SLACK_UNIT],
             subject: get32(b, OFF_SUBJECT),
             seq: get64(b, OFF_SEQ),
             cap_slot: [get64(b, OFF_CAP_SLOT), get64(b, OFF_CAP_SLOT + 8)],
             parent_cap: [get64(b, OFF_PARENT_CAP), get64(b, OFF_PARENT_CAP + 8)],
             topology_row_id: get32(b, OFF_TOPOLOGY_ROW),
-            node_id: get32(b, OFF_NODE),
+            slack: get32(b, OFF_SLACK),
             image_hash_prefix: get64(b, OFF_IMAGE),
             session_id: get64(b, OFF_SESSION),
             n: [get64(b, OFF_N), get64(b, OFF_N + 8), get64(b, OFF_N + 16)],
@@ -461,8 +494,8 @@ impl ProvenanceRecord {
         if self.image_hash_prefix != 0 {
             write!(w, " image={:016x}", self.image_hash_prefix)?;
         }
-        if self.node_id != 0 {
-            write!(w, " node={}", self.node_id)?;
+        if self.slack_unit != 0 {
+            write!(w, " slack={}{}", self.slack, crate::slack::unit_name(self.slack_unit))?;
         }
         if self.session_id != 0 {
             write!(w, " session={}", self.session_id)?;
@@ -604,12 +637,13 @@ mod tests {
         ProvenanceRecord {
             rule: 4,
             verdict: 3,
+            slack_unit: 2,
             subject: 0x0A0B_0C0D,
             seq: 0x1111_2222_3333_4444,
             cap_slot: [0x01, 0x02],
             parent_cap: [0x03, 0x04],
             topology_row_id: 0x55,
-            node_id: 0x66,
+            slack: 0x66,
             image_hash_prefix: 0x7777_8888_9999_AAAA,
             session_id: 0xBBBB,
             n: [0xC1, 0xC2, 0xC3],
@@ -636,7 +670,7 @@ mod tests {
         assert_eq!((get64(&b, OFF_CAP_SLOT), get64(&b, OFF_CAP_SLOT + 8)), (1, 2));
         assert_eq!((get64(&b, OFF_PARENT_CAP), get64(&b, OFF_PARENT_CAP + 8)), (3, 4));
         assert_eq!(get32(&b, OFF_TOPOLOGY_ROW), 0x55);
-        assert_eq!(get32(&b, OFF_NODE), 0x66);
+        assert_eq!(get32(&b, OFF_SLACK), 0x66);
         assert_eq!(get64(&b, OFF_IMAGE), 0x7777_8888_9999_AAAA);
         assert_eq!(get64(&b, OFF_SESSION), 0xBBBB);
         assert_eq!((get64(&b, OFF_N), get64(&b, OFF_N + 8), get64(&b, OFF_N + 16)), (0xC1, 0xC2, 0xC3));
@@ -681,7 +715,7 @@ mod tests {
         assert_eq!((q.rule, q.verdict, q.subject, q.seq, q.clock_ns, q.session_id), (4, 3, 0x0A0B_0C0D, p.seq, 0xDDDD_EEEE, 0xBBBB));
         assert_eq!((q.image_hash_prefix, q.topology_row_id, q.n), (p.image_hash_prefix, 0x55, p.n));
         // Dropped, by design (do not fit 20 bytes):
-        assert_eq!((q.cap_slot, q.parent_cap, q.node_id), ([0; 2], [0; 2], 0));
+        assert_eq!((q.cap_slot, q.parent_cap, q.slack, q.slack_unit), ([0; 2], [0; 2], 0, 0));
     }
 
     /// No image part when there is no image; the order of the parts does not
@@ -747,7 +781,7 @@ mod tests {
         p.seq = 12;
         p.write_line(&mut s).unwrap();
         assert!(s.starts_with("12 cap-denial deny tid=9 kind=1 reason=2 rejected="), "{s}");
-        for k in [" cap=", " parent=", " row=", " image=", " node=", " session="] {
+        for k in [" cap=", " parent=", " row=", " image=", " slack=", " session="] {
             assert!(!s.contains(k), "{k} printed for a record without it: {s}");
         }
         p.cap_slot = [0xAB, 0x1];

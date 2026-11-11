@@ -69,12 +69,13 @@ mod tests {
         ProvenanceRecord {
             rule: Rule::CapDerive as u8,
             verdict: Verdict::Admit as u8,
+            slack_unit: 2,
             subject: 0x0A0B_0C0D,
             seq: 0x1111_2222_3333,
             cap_slot: [1, 2],
             parent_cap: [3, 4],
             topology_row_id: 0x55,
-            node_id: 0x66,
+            slack: 0x66,
             image_hash_prefix: 0x7777_8888_9999_AAAA,
             session_id: 0xBBBB,
             n: [0xC1, 0xC2, 0xC3],
@@ -507,7 +508,7 @@ mod tests {
     #[test]
     fn a_package_refusal_keeps_its_image_and_row() {
         let _g = guard();
-        let origin = azos_decision::Origin { topology_row_id: 12, image_hash_prefix: 0x1122_3344_5566_7788 };
+        let origin = azos_decision::Origin { topology_row_id: 12, image_hash_prefix: 0x1122_3344_5566_7788, ..Default::default() };
         let id = azos_decision::record_with(Rule::PackageInstall, Verdict::Refuse, 0, [0, 2, 3], origin);
         assert_ne!(id, 0, "a refusal is a receipt");
         let p = azos_decision::lookup(id).expect("the refusal is in the journal");

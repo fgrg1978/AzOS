@@ -23,3 +23,7 @@ kmem-class-wrap-canary = []
 kmem-racy-charge-canary = []
 pressure-flap-canary = []
 budget-restore-refused-canary = []
+
+[dependencies]
+# The comparison the pulled budget.rs shares with the decision replay.
+azos_decision = { path = "../../../../../crates/core/decision" }

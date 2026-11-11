@@ -23,6 +23,12 @@ durable = []
 # it): the record substrate and the sealed log, both on 64-bit atomics. The
 # kernel always builds it; AzOS-micro, through azos_topology, never does.
 security = ["dep:azos_records", "dep:azos_seclog"]
+# Kernel feature `decision-slack` (Kconfig DECISION_SLACK): a decision site that
+# computes a margin stores it in the record's full form (`Slack::of`).
+decision-slack = []
+# Host canary (decision-replay-tests `slack_`), never in a real build: the
+# journal drops the slack the site passed.
+canary-slack-dropped = []
 # Host canary (decisions-tests), never in a real build: a memory kill writes no record.
 mem-kill-unrecorded-canary = []
 # Host canary (decisions-tests `seclog`), never in a real build: no record is

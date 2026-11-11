@@ -65,13 +65,14 @@ pub(crate) fn sys_cap_derive(ep_raw: u64, rights: u64, badge: u64, expiry_ns: u6
     // A copy born expired is refused before anything is minted (the rule of a
     // capability entry of a message: `ipc_deadline::check_caps`).
     let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
-    if expiry_ns != 0 && expiry_ns <= now {
-        azos_decision::record_keyed(
+    if azos_decision::rederive::expired(expiry_ns, now) {
+        azos_decision::record_slack(
             azos_decision::Rule::DeadlineExpired,
             azos_decision::Verdict::Refuse,
             tid,
             crate::handlers::durable_bucket(tid),
             [expiry_ns, now, ep_raw],
+            crate::ipc_deadline::expired_slack(expiry_ns, now),
         );
         return Status::Deadline.to_syscall_ret();
     }

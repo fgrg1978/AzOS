@@ -79,6 +79,30 @@ config DECISION_REFUSALS_DURABLE
       refusal or admitted denial. Maps to the kernel cargo feature
       `decisions-durable`.
 
+config DECISION_SLACK
+    # cargo-feature: decision-slack
+    bool "Explainable decision records: the slack of a refusal"
+    depends on DECISION_REFUSALS_DURABLE
+    default n
+    help
+      A refusal's record also carries its slack: the smallest change in one
+      input that would have flipped the outcome, with its unit (the
+      `ProvenanceRecord` fields `slack` and `slack_unit`, shown by `why` as
+      `slack=<n><unit>`): bytes over a Domain's kernel-memory quota
+      (`kmem-charge`), nanoseconds past the deadline of a call or a derived
+      capability (`deadline-expired`), microseconds of budget short of a
+      run-time reservation (`deadline-admission`) and pages short at boot
+      memory admission (`memory-admission`). The host replay tool
+      (tools/forensic/decision_replay) recomputes the slack from the record's
+      numbers and holds the stored one to it.
+
+      The slack lives in the full form of the record, which the decision
+      journal and the durable sink's callers hold; the ring's 32-byte payload
+      and the flight recorder's compact receipt have no room for it, so a
+      record read from either is replayed without it. Off in every preset: it
+      costs one saturating subtraction per refusal, and nothing on an
+      admission. Maps to the kernel cargo feature `decision-slack`.
+
 config DECISION_DENY_DURABLE_PER_SEC
     int "Explainable decision records: durable caller-paced records per second, per Domain and rule"
     range 0 1000

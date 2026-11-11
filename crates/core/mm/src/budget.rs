@@ -859,14 +859,14 @@ impl KmemBudget {
             // Canary `kmem-racy-charge-canary`: the limit is tested and the sum
             // stored in two steps, so two harts can both pass the same headroom.
             if cfg!(feature = "kmem-racy-charge-canary") {
-                if limit != 0 && next > limit {
+                if azos_decision::rederive::kmem_refuses(cur, bytes, limit) {
                     return Err(KmemRefusal { class, bytes, used: cur, limit });
                 }
                 self.used.store(self.used.load(Ordering::Relaxed).saturating_add(bytes), Ordering::Release);
                 self.by_class[class as usize].fetch_add(bytes, Ordering::AcqRel);
                 return Ok(());
             }
-            if limit != 0 && next > limit {
+            if azos_decision::rederive::kmem_refuses(cur, bytes, limit) {
                 return Err(KmemRefusal { class, bytes, used: cur, limit });
             }
             match self.used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {

@@ -314,7 +314,7 @@ impl<'a> Topology<'a> {
             }
         }
         r.need = r.locked_pages + r.ceiling_pages + r.cow_pages + r.reserve_pages;
-        if r.need > free_pages {
+        if azos_decision::rederive::mem_overcommits(r.need, free_pages) {
             return Err(AdmissionError::Memory(MemoryRefusal::Overcommit { need: r.need, free: free_pages }));
         }
         r.headroom = free_pages - r.need;

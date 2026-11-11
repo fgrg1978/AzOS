@@ -62,20 +62,27 @@
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::MsgDesc;
 use azos_abi::time::ClockId;
-use azos_decision::{Rule, Verdict};
+use azos_decision::{rederive, Rule, Slack, Verdict};
+
+/// How long past its deadline a refused call was ([`Rule::DeadlineExpired`]'s
+/// margin).
+pub fn expired_slack(deadline_ns: u64, now_ns: u64) -> Slack {
+    Slack::of(azos_decision::slack::unit::NS, rederive::expired_by_ns(deadline_ns, now_ns))
+}
 
 /// `Ok` when the call may proceed, else the negative code to return.
 pub fn check(d: &MsgDesc, now_mono_ns: u64, caller_tid: u32) -> Result<(), i64> {
     if d.label & !azos_abi::ipc_msg::LABEL_KNOWN != 0 || !ClockId(d.clock_id).is_mono() {
         return Err(Status::Invalid.to_syscall_ret());
     }
-    if d.deadline != 0 && d.deadline <= now_mono_ns {
-        azos_decision::record_keyed(
+    if rederive::expired(d.deadline, now_mono_ns) {
+        azos_decision::record_slack(
             Rule::DeadlineExpired,
             Verdict::Refuse,
             caller_tid,
             crate::handlers::durable_bucket(caller_tid),
             [d.deadline, now_mono_ns, d.clock_id as u64],
+            expired_slack(d.deadline, now_mono_ns),
         );
         return Err(Status::Deadline.to_syscall_ret());
     }
@@ -113,13 +120,14 @@ pub fn check_proxy(is_proxy: bool, class_raw: impl FnOnce() -> u8, caller_tid: u
 /// one `decision` record. Only the first `d.n_caps` entries are read.
 pub fn check_caps(d: &MsgDesc, now_mono_ns: u64, sender_tid: u32) -> Result<(), i64> {
     for c in d.caps.iter().take(d.n_caps as usize) {
-        if c.expiry_ns != 0 && c.expiry_ns <= now_mono_ns {
-            azos_decision::record_keyed(
+        if rederive::expired(c.expiry_ns, now_mono_ns) {
+            azos_decision::record_slack(
                 Rule::DeadlineExpired,
                 Verdict::Refuse,
                 sender_tid,
                 crate::handlers::durable_bucket(sender_tid),
                 [c.expiry_ns, now_mono_ns, c.handle as u64],
+                expired_slack(c.expiry_ns, now_mono_ns),
             );
             return Err(Status::Deadline.to_syscall_ret());
         }

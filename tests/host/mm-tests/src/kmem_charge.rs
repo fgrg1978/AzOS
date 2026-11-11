@@ -192,3 +192,24 @@ fn concurrent_charges_never_pass_the_limit_together() {
     assert_eq!(b.used(), u64::from(LIMIT_KIB) * KIB);
     assert_eq!(KmemClass::ALL.iter().map(|&c| b.used_of(c)).sum::<u64>(), b.used());
 }
+
+/// The ledger refuses exactly when the comparison the decision replay applies to
+/// a `kmem-charge` record says so, and the refusal's numbers are that record's.
+#[test]
+fn a_charge_is_refused_exactly_when_the_replayed_comparison_says_so() {
+    for limit_kib in [0u32, 1, 4] {
+        for used in [0u64, 1, 1023, 1024, 4096] {
+            for bytes in [0u64, 1, 1023, 1024, 1025, 4096, u64::MAX] {
+                let b = KmemBudget::new();
+                b.set_limit_kib(limit_kib);
+                b.charge_unrefused(KmemClass::CapTable, used);
+                let (limit, held) = (b.limit(), b.used());
+                let r = b.charge(KmemClass::CapTable, bytes);
+                assert_eq!(r.is_err(), azos_decision::rederive::kmem_refuses(held, bytes, limit), "{limit_kib} KiB, {used} + {bytes}");
+                if let Err(e) = r {
+                    assert_eq!((e.bytes, e.used, e.limit), (bytes, held, limit));
+                }
+            }
+        }
+    }
+}

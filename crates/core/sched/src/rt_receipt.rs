@@ -40,10 +40,10 @@ pub fn record_refusal(tid: u32, why: Refusal, ask: Ask, loads: &[HartLoad], mask
     if why == Refusal::Envelope {
         return;
     }
-    azos_decision::record(
-        azos_decision::Rule::DeadlineAdmission,
-        azos_decision::Verdict::Refuse,
-        tid,
-        refusal_numbers(why, ask, loads, mask, band_limit_ppm),
-    );
+    let n = refusal_numbers(why, ask, loads, mask, band_limit_ppm);
+    let slack = match azos_decision::rederive::rt_short_by_us(n) {
+        Some(us) => azos_decision::Slack::of(azos_decision::slack::unit::US, us),
+        None => azos_decision::Slack::NONE,
+    };
+    azos_decision::record_slack(azos_decision::Rule::DeadlineAdmission, azos_decision::Verdict::Refuse, tid, tid, n, slack);
 }

@@ -179,6 +179,9 @@ dependencies = [
 [[package]]
 name = "sched_wake_test_mm"
 version = "0.1.0"
+dependencies = [
+ "azos_decision",
+]
 
 [[package]]
 name = "sched_wake_test_sync"
