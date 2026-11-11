@@ -287,7 +287,7 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
         // for: a wheel initialised again, a controller withdrawn and
         // registered anew, is a new device (`azos_common::devgen`).
         let ext = t.ext_of(h)?;
-        if ext.gen != azos_common::devgen::current(key, ext.badge) && !cfg!(feature = "device-gen-unchecked-canary") {
+        if device_moved(key, &ext) && !cfg!(feature = "device-gen-unchecked-canary") {
             // A stop must still reach the wheel through a capability of the
             // wheel as it was: the ops that can be one pass, recorded, and the
             // effect gate refuses what is not toward rest (`device_stale`,
@@ -312,6 +312,16 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
         crate::handlers::note_typed_denial_for(tid, azos_abi::cap::ty::ENDPOINT, e);
     }
     who
+}
+
+/// Is the device `ext` names, of interface `key`, past the generation `ext`
+/// carries? Only a build with Kconfig CAP_SLOT_EXT has a stamp to compare: a
+/// capability reads as generation 0 without it, and comparing that with a
+/// bumped device would refuse every capability of the wheel for good.
+/// Canary `device-gen-without-ext-canary`: compared without the stamp.
+fn device_moved(key: u16, ext: &azos_ipc::cap::CapExt) -> bool {
+    (azos_ipc::cap::SLOT_EXT || cfg!(feature = "device-gen-without-ext-canary"))
+        && ext.gen != azos_common::devgen::current(key, ext.badge)
 }
 
 /// Can op `op` of interface `key` be a stop, which a capability of a device as
@@ -340,7 +350,7 @@ fn note_stale_stop(tid: u32) {
 /// caller asks for an effect that is not a stop.
 pub fn device_stale(key: u16, tid: u32, ep: u32) -> bool {
     azos_ipc::cap_store::read_table(tid, |t| {
-        t.ext_of(azos_abi::cap::CapHandle(ep)).is_some_and(|e| e.gen != azos_common::devgen::current(key, e.badge))
+        t.ext_of(azos_abi::cap::CapHandle(ep)).is_some_and(|e| device_moved(key, &e))
     })
     .unwrap_or(false)
 }

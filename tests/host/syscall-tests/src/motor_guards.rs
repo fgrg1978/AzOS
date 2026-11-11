@@ -1803,3 +1803,25 @@ fn a_stale_wheel_capability_still_stops_the_wheel_and_does_nothing_else() {
         assert_eq!(crate::khost::admit(key::MOTOR, s.tid, old, hdr(op)).err(), Some(CapError::Stale), "op {op}");
     }
 }
+
+/// **Without CAP_SLOT_EXT there is no stamp, so nothing is stale.** The default
+/// build has no extension word: a capability reads as generation 0, and a wheel
+/// wired again must not refuse every capability of it for good. (Under
+/// CAP_SLOT_EXT the stale case is `a_wheel_initialised_again_makes_...`.)
+///
+/// **Canary** (`device-gen-without-ext-canary`, run on a configuration without
+/// CAP_SLOT_EXT): the generation is compared anyway, and the old capability is
+/// refused.
+#[test]
+fn a_wheel_wired_again_without_slot_ext_keeps_its_capabilities() {
+    let _g = serial();
+    let s = scene();
+    if azos_ipc::cap::SLOT_EXT {
+        return;
+    }
+    let old = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant").raw().0;
+    let (ch, a, b) = WHEELS[0];
+    assert_eq!(azos_robot::motor_init(0, ch, a, b), 0);
+    let pid = azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_PID_TARGET);
+    assert!(crate::khost::admit(key::MOTOR, s.tid, old, pid).is_ok(), "the capability of a wheel wired again, with no stamp to tell");
+}

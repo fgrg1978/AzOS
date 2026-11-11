@@ -14373,6 +14373,33 @@ host_job host_canary_row "cap: quota wheel stop refused canary" syscall-tests qu
 # A wheel initialised again stales the capabilities of the old one (devgen).
 host_job host_canary_row "cap: device generation refuses a stop canary" syscall-tests device-gen-stop-refused-canary \
     a_stale_wheel_capability_still_stops_the_wheel_and_does_nothing_else
+# CAP_SLOT_EXT off (the default of most configs): no capability carries a device
+# stamp, so a wheel wired again must not stale them. The plain row and its canary.
+noext_host_cfg() { # noext_host_cfg <file>
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    echo '# CONFIG_CAP_SLOT_EXT is not set' >>"$1"
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) && grep -q '^# CONFIG_CAP_SLOT_EXT is not set$' "$1"
+}
+noext_host_row() { # <label> <test fn>
+    local out cfg="$AZOS_OUT/build/noext-host.config"
+    ci_tier_skips "$1" && return 0
+    printf "  %-26s" "${1}..."
+    noext_host_cfg "$cfg" || { bad; echo "      $cfg kept CAP_SLOT_EXT"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-noext" \
+        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- "$2"
+    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+noext_host_canary_row() { # <label> <feature> <test fn>
+    local cfg="$AZOS_OUT/build/noext-host-canary.config"
+    ci_tier_skips "$1" && return 0
+    noext_host_cfg "$cfg" || { printf "  %-26s" "${1}..."; bad; echo "      $cfg kept CAP_SLOT_EXT"; return; }
+    KCONFIG_CONFIG="$cfg" host_canary_row "$1" syscall-tests "$2" "$3"
+}
+host_job noext_host_row "cap: wheel wired again, no CAP_SLOT_EXT" a_wheel_wired_again_without_slot_ext_keeps_its_capabilities
+host_job noext_host_canary_row "cap: device generation compared without CAP_SLOT_EXT canary" device-gen-without-ext-canary a_wheel_wired_again_without_slot_ext_keeps_its_capabilities
 host_job host_canary_row "cap: device generation unchecked canary" syscall-tests device-gen-unchecked-canary \
     a_wheel_initialised_again_makes_its_old_capabilities_stale
 host_job host_canary_row "memobj: delete revokes canary" ipc-tests delete-revokes-canary \
