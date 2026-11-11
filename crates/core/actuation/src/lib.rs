@@ -32,6 +32,10 @@
 //! - `lease` (feature `effect-leases`, Kconfig `EFFECT_LEASES`): the table of
 //!   effect leases, a non-Safe effect that falls back to a Safe op when its
 //!   holder stops renewing (`Documentation/design/effect-leases.md`).
+//! - `freshness` (feature `effect-freshness`, Kconfig `EFFECT_FRESHNESS`): the
+//!   check that the samples an effect cites are recent and of the device's
+//!   current generation; it checks freshness, not that the command was computed
+//!   from them.
 //! - [`logger`]: the flight recorder (per-CPU queues + durable FAT32 log) every safety
 //!   record goes to, and the boot replay of the latch.
 //! - [`boot_latch`], [`sys_wdt`], [`watchdog`]: the boot latch replay, the
@@ -60,6 +64,8 @@ mod envelope;
 #[cfg(feature = "effect-gate")]
 pub use envelope::delete_gate;
 pub mod enforce;
+#[cfg(feature = "effect-freshness")]
+pub mod freshness;
 pub mod estop;
 pub mod estop_line;
 pub mod estop_pin;

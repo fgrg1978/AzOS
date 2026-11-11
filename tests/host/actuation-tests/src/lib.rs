@@ -67,6 +67,12 @@ mod effect_spec;
 mod lease;
 #[cfg(all(test, feature = "effect-leases"))]
 mod lease_tests;
+// The freshness check (Kconfig `EFFECT_FRESHNESS`), pure and independent of the gate.
+#[allow(dead_code)]
+#[path = "../../../../crates/core/actuation/src/freshness.rs"]
+mod freshness;
+#[cfg(test)]
+mod freshness_tests;
 
 #[cfg(test)]
 mod deadline;

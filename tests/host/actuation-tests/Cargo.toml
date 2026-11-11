@@ -26,6 +26,10 @@ effect-issue-before-commit-canary = []
 # effect_gate.rs's envelope gate canary: the Domain's `delete` and `egress`
 # rows are ignored. A known value here, off unless the canary row builds with it.
 envelope-row-canary = []
+# freshness.rs: a cited sample is never held to the age bound; a sample of
+# another device generation is judged on its age alone.
+freshness-age-canary = []
+freshness-gen-canary = []
 # providers.rs: the devices phase is not ordered with the others
 # (`each_boot_phase_runs_once_and_in_order` goes red).
 devices-phase-canary = []
@@ -124,7 +128,7 @@ azos_degrade_policy = { path = "../../../crates/domains/robot/degrade-policy" }
 # Real: the receipt of a refusal is one of its records.
 azos_records = { path = "../../../crates/core/records" }
 # Real: the per-CPU queues the flight recorder keeps its records in.
-azos_rings = { path = "../../../crates/core/rings" }
+azos_rings = { path = "../../../crates/core/rings", features = ["stamp"] }
 azos_decision = { path = "../../../crates/core/decision", features = ["on", "durable"] }
 
 # Reproduce the kernel's release profile (see behavior-tests).

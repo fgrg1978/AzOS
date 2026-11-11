@@ -45,6 +45,15 @@ effect-gate = []
 effect-leases = []
 # Gate canary only (host suite `actuation-tests`): a lapsed lease never fires.
 lease-never-expires-canary = []
+# Kconfig EFFECT_FRESHNESS (kernel feature `effect-freshness`): freshness.rs, the
+# check of the samples an effect cites; the kernel stamps each published sample
+# (azos_rings `stamp`). Needs the gate.
+effect-freshness = ["effect-gate", "azos_rings/stamp"]
+# Gate canaries only (host suite `actuation-tests`): a cited sample is never held
+# to the row's age bound; a sample of another device generation is judged on its
+# age alone.
+freshness-age-canary = ["effect-freshness"]
+freshness-gen-canary = ["effect-freshness"]
 # Gate canary only (host suite `actuation-tests`): the effect gate issues the
 # device op BEFORE committing its record, so the write-ahead tests must go red.
 effect-issue-before-commit-canary = []
