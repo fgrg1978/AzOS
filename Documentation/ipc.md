@@ -146,32 +146,31 @@ Source: `crates/core/abi/src/syscall_nr.rs`, `crates/core/abi/src/ipc_msg.rs`,
 ### Measuring the call family
 
 vsbench prices the descriptor-form call beside the register form
-(`userspace/bench/vsbench`, lane filter `ipc` and `chain`; every number below is
-instructions per operation on riscv64 under `-icount shift=0,sleep=off` at one
-hart, the bench-minimal kernel of the robot cell, `tools/bench/vsbench_compare.sh`):
+(`userspace/bench/vsbench`, lane filter `ipc` and `chain`; instructions per operation
+under `-icount shift=0,sleep=off` at one hart, the bench-minimal kernel of the robot
+cell, `tools/bench/vsbench_aarch64.sh` for both ISAs; before = the lanes' commit, after
+= this series):
 
-| Lane | What it is | Before the chain | With it |
-|---|---|---:|---:|
-| `syscall-floor` | the control | 306 | 306 |
-| `ipc-roundtrip` | register-form call, `SYS_IPC_REPLY_ACCEPT` | 3,414 | 3,414 |
-| `ipc-call-v2` | `SYS_IPC_CALL` with a `MsgDesc`, no deadline; the server accepts with the descriptor form and replies with `SYS_IPC_REPLY` | 12,751 | 12,861 |
-| `ipc-call-v2-dl` | the same, deadline one millisecond ahead, the server declaring a per-call budget | 13,085 | 13,347 |
+| Lane | riscv64 before | riscv64 after | aarch64 before | aarch64 after |
+|---|---:|---:|---:|---:|
+| `syscall-floor` (control) | 305 | 305 | 262 | 262 |
+| `ipc-roundtrip` (register form, `SYS_IPC_REPLY_ACCEPT`) | 3,412 | 3,412 | 3,081 | 3,081 |
+| `ipc-call-v2` (`MsgDesc`, no deadline; descriptor accept, `SYS_IPC_REPLY`) | 12,748 | 12,830 (+82) | 10,742 | 10,792 (+50) |
+| `ipc-call-v2-dl` (the same, a deadline 1 ms ahead, a server with a call budget) | 13,082 | 13,320 (+238) | 11,020 | 11,199 (+179) |
 
-The register-form lane is bit-identical: the fast path (`fastpath.rs`,
-`ep_queue::fast_call`, `fast_reply`) is not touched, and a call with a deadline
-never takes it. The descriptor-form call pays about a hundred instructions per
-round trip for the ceiling lookup, the late test and the flag word of the
-message, and a call with a deadline about two hundred and fifty more for the
-warrant it holds from its accept to its reply and the re-arming of the timer
-(`rt::call_began`, only on a hart with reservations). Linux has no call that
-carries a deadline; the pair is `SCHED_DEADLINE` on a pipe ping-pong: its
-`ipc-call-v2` and `ipc-call-v2-dl` lanes carry the same labels
-(`tools/bench/chain_linux.sh`, not run by the AzOS gate). `ipc-chain-3` prints
-that the three-server chain has no number on AzOS (it needs two more server
-images); the chain is measured by the `ipc_chain_demonstrator` ktest and, as
-processes and pipes on both sides, by `pipe-chain-3` and Linux's `chain-late`.
-The `ipc-roundtrip-port` lane does not finish on this configuration with or
-without these changes; the descriptor-form lanes run before it.
+The register-form lane is bit-identical on both: the fast path (`fastpath.rs`,
+`ep_queue::fast_call`, `fast_reply`) is not touched, and a call with a deadline never
+takes it. The descriptor-form deltas are unprofiled. x86_64 was not measured.
+Linux has no call that carries a deadline; the pair is `SCHED_DEADLINE` on a pipe
+ping-pong: its `ipc-call-v2` and `ipc-call-v2-dl` lanes carry the same labels
+(`tools/bench/chain_linux.sh`, not run by the AzOS gate). `ipc-chain-3` prints that the
+three-server chain has no number on AzOS (it needs two more server images); the chain is
+measured by the `ipc_chain_demonstrator` ktest and, as processes and pipes on both
+sides, by `pipe-chain-3` and Linux's `chain-late`. The `ipc-roundtrip-port` lane does not
+finish on riscv64 on this configuration with or without these changes; the
+descriptor-form lanes run before it. The sched-rt smoke rows (`band/edf/cbs/admit/ring3`)
+pass with `IPC_CALL_BUDGET_ENFORCE` on and off under `-icount` at one hart (riscv64): the
+EDF and CBS jobs miss nothing in either, the worst response differs by 0.3 % at most.
 
 ## Deadline chains
 

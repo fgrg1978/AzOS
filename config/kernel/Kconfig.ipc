@@ -30,10 +30,11 @@ config IPC_FASTPATH
       (the ordinary path, canary ipc-force-slow: 2,427 / 2,148 / 2,232).
       With the class dispatch as well (and resume
       points): 2,416 -> 1,852, 2,223 -> 1,592, 2,274 -> 1,782.
-      The deadline chain (IPC_DEADLINE_CHAIN) leaves this path alone: riscv64
-      robot cell, bench-minimal, one CPU, -icount: ipc-roundtrip 3,414 before
-      and after; the descriptor-form lanes (not this path) 12,751 -> 12,861
-      (ipc-call-v2) and 13,085 -> 13,347 (ipc-call-v2-dl).
+      The deadline chain (IPC_DEADLINE_CHAIN) leaves this path alone: robot cell,
+      bench-minimal, one CPU, -icount, ipc-roundtrip 3,412 (riscv64) and 3,081
+      (aarch64) before and after; the descriptor-form lanes (not this path)
+      ipc-call-v2 12,748 -> 12,830 and 10,742 -> 10,792, ipc-call-v2-dl 13,082 ->
+      13,320 and 11,020 -> 11,199.
 
 config IPC_FASTPATH_RESUME
     bool "IPC fast path: finish a parked peer's syscall and start it at its exit"
