@@ -247,7 +247,6 @@ pub(super) fn on_slot_reset(idx: usize, prio: u32) {
 pub(super) fn on_slot_graph_reset(idx: usize) {
     if idx < MAX_TASKS {
         PI_PRIO[idx].store(u32::MAX, Ordering::Relaxed);
-        DONATED[idx].store(u32::MAX, Ordering::Relaxed);
         DL_BOOST[idx].store(u64::MAX, Ordering::Relaxed);
         // Detach only: the new task is not running, and an owner-died hook
         // (client lock, wake) is the exit path's (N7c).
@@ -568,54 +567,175 @@ pub fn quiet_key(idx: usize) -> u32 {
     QUIET_KEY.get(idx).map_or(waitgraph::QUIET_DL, |k| k.load(Ordering::Relaxed))
 }
 
-/// Per slot: the most urgent priority a lender donated to the task and that is
-/// still lent (`u32::MAX`: none), kept by the donation cell under its lock
-/// ([`crate::donation::DonationCell::set_donated`]). It is a part of the task's
-/// own attribute for the wait graph: a task that waits on a call runs, and
-/// lends, at the priority lent to it, not only at its base. Apart from
-/// `priority`, which the graph's own boost also writes: a graph boost read as
-/// base would never be taken back.
-static DONATED: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(u32::MAX) }; MAX_TASKS];
+/// Lenders per task slot the wait graph tracks exactly: the clients waiting
+/// on the call task at once. Past it the lender is counted and the slot keeps
+/// the most urgent of those lent past it until all of them are back
+/// (over-boosted, never under).
+const LENDERS: usize = 8;
+
+/// Per slot: the priorities lent to the task through [`lent_add`] and not yet
+/// returned (`u32::MAX`: an empty entry), its count past [`LENDERS`], and the
+/// most urgent of them all, which the graph reads. A task that waits on a
+/// call runs, and lends, at the priority lent to it, not only at its base. Kept
+/// apart from `priority`, which the graph's own boost also writes: a graph
+/// boost read as base would never be taken back.
+///
+/// Stored as `prio + 1` (0: none, `u32::MAX` read back), so the tables are
+/// zero-filled `.bss`, not initialised `.data`.
+static LENT: [[AtomicU32; LENDERS]; MAX_TASKS] = [const { [const { AtomicU32::new(0) }; LENDERS] }; MAX_TASKS];
+static LENT_OVER: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
+static LENT_OVER_MIN: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
+static LENT_MIN: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
+
+#[inline(always)]
+const fn lent_enc(p: u32) -> u32 {
+    p.wrapping_add(1)
+}
+
+#[inline(always)]
+const fn lent_dec(e: u32) -> u32 {
+    e.wrapping_sub(1)
+}
+static LENT_LOCK: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
 
 static CANARY_PI_DONATION_BASE: AtomicBool = AtomicBool::new(false);
+static CANARY_PI_LENT_CLASS: AtomicBool = AtomicBool::new(false);
+static CANARY_PI_LENT_STICKY: AtomicBool = AtomicBool::new(false);
 
 /// Runtime canary `pi-donation-base-key`: the graph reads a lent priority as
-/// no part of its waiter's attribute, as before (ktest
-/// `a_power_read_of_a_hung_host_is_bounded`).
+/// no part of its waiter's attribute (ktest `a_lent_priority_reaches_the_host`).
 pub fn canary_pi_donation_base_key() {
     CANARY_PI_DONATION_BASE.store(true, Ordering::Relaxed);
 }
 
-/// `idx`'s base priority as the wait graph reads it: its own, or the lent one
-/// when that is more urgent.
+/// Runtime canary `pi-lent-keeps-class`: the lent number is read in the lent-to
+/// task's own class, so an RT client lends a fair priority.
+pub fn canary_pi_lent_class() {
+    CANARY_PI_LENT_CLASS.store(true, Ordering::Relaxed);
+}
+
+/// Runtime canary `pi-lent-sticky`: a returned lender stays in the set.
+pub fn canary_pi_lent_sticky() {
+    CANARY_PI_LENT_STICKY.store(true, Ordering::Relaxed);
+}
+
+/// The most urgent priority lent to `idx` and not yet returned.
 #[inline(always)]
-fn graph_base(idx: usize) -> u32 {
-    let base = unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed);
+fn lent_min(idx: usize) -> u32 {
     if CANARY_PI_DONATION_BASE.load(Ordering::Relaxed) {
-        return base;
+        return u32::MAX;
     }
-    base.min(DONATED.get(idx).map_or(u32::MAX, |d| d.load(Ordering::Relaxed)))
+    LENT_MIN.get(idx).map_or(u32::MAX, |d| lent_dec(d.load(Ordering::Relaxed)))
 }
 
-/// Written by the donation cell, under the target's donation lock.
-pub(super) fn donated_store(idx: usize, p: Option<u32>) {
-    if let Some(d) = DONATED.get(idx) {
-        d.store(p.unwrap_or(u32::MAX), Ordering::Relaxed);
+/// `idx`'s class and priority number as the wait graph reads them: its own, or
+/// the lent number in the class that number belongs to when it is more urgent
+/// (a client at RT 5 lends RT 5 to a fair task). A reservation or stop task
+/// keeps its own.
+#[inline(always)]
+fn lent_adjust(idx: usize, class: Option<Class>, base: u32) -> (Option<Class>, u32) {
+    let lent = lent_min(idx);
+    if lent >= base || matches!(class, Some(Class::Dl | Class::Stop | Class::Idle)) {
+        return (class, base);
+    }
+    if CANARY_PI_LENT_CLASS.load(Ordering::Relaxed) {
+        return (class, lent);
+    }
+    let c = if lent < RT_THRESHOLD { Class::Rt } else { class.unwrap_or(Class::Fair) };
+    (Some(c), lent)
+}
+
+/// `idx`'s class and priority the graph reads, base priority included.
+#[inline(always)]
+fn graph_class(idx: usize) -> (Option<Class>, u32) {
+    lent_adjust(idx, class_of(idx), own_base(idx))
+}
+
+#[inline(always)]
+fn own_base(idx: usize) -> u32 {
+    unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed)
+}
+
+struct LentGuard(usize);
+impl LentGuard {
+    fn take(idx: usize) -> Option<Self> {
+        let l = LENT_LOCK.get(idx)?;
+        while l.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        Some(Self(idx))
+    }
+}
+impl Drop for LentGuard {
+    fn drop(&mut self) {
+        LENT_LOCK[self.0].store(false, Ordering::Release);
     }
 }
 
-pub(super) fn donated_load(idx: usize) -> Option<u32> {
-    DONATED.get(idx).map(|d| d.load(Ordering::Relaxed)).filter(|&d| d != u32::MAX)
+fn lent_refresh(idx: usize) {
+    let mut m = lent_dec(LENT_OVER_MIN[idx].load(Ordering::Relaxed));
+    for e in &LENT[idx] {
+        m = m.min(lent_dec(e.load(Ordering::Relaxed)));
+    }
+    LENT_MIN[idx].store(lent_enc(m), Ordering::Relaxed);
 }
 
-/// The lent priority of `idx` changed: its quiet key follows and the graph
-/// re-sorts it. After the cell's lock is released.
-pub(super) fn donated_changed(idx: usize) {
+/// A client lends `prio` to `idx`.
+pub(super) fn lent_add(idx: usize, prio: u32) {
+    let Some(_g) = LentGuard::take(idx) else { return };
+    match LENT[idx].iter().find(|e| e.load(Ordering::Relaxed) == 0) {
+        Some(e) => e.store(lent_enc(prio), Ordering::Relaxed),
+        None => {
+            LENT_OVER[idx].fetch_add(1, Ordering::Relaxed);
+            let cur = lent_dec(LENT_OVER_MIN[idx].load(Ordering::Relaxed));
+            LENT_OVER_MIN[idx].store(lent_enc(cur.min(prio)), Ordering::Relaxed);
+        }
+    }
+    lent_refresh(idx);
+}
+
+/// A client takes back the `prio` it lent to `idx`.
+pub(super) fn lent_remove(idx: usize, prio: u32) {
+    if CANARY_PI_LENT_STICKY.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(_g) = LentGuard::take(idx) else { return };
+    match LENT[idx].iter().find(|e| e.load(Ordering::Relaxed) == lent_enc(prio)) {
+        Some(e) => e.store(0, Ordering::Relaxed),
+        None => {
+            if LENT_OVER[idx].load(Ordering::Relaxed) > 0 && LENT_OVER[idx].fetch_sub(1, Ordering::Relaxed) == 1 {
+                LENT_OVER_MIN[idx].store(0, Ordering::Relaxed);
+            }
+        }
+    }
+    lent_refresh(idx);
+}
+
+/// A new occupant of slot `idx`: nothing is lent to it. Under its donation lock.
+pub(super) fn lent_clear(idx: usize) {
     if idx >= MAX_TASKS {
         return;
     }
-    if let (Some(k), Some(cls)) = (QUIET_KEY.get(idx), class_of(idx)) {
-        k.store(quiet_key_of(cls, graph_base(idx)), Ordering::Relaxed);
+    let Some(_g) = LentGuard::take(idx) else { return };
+    for e in &LENT[idx] {
+        e.store(0, Ordering::Relaxed);
+    }
+    LENT_OVER[idx].store(0, Ordering::Relaxed);
+    LENT_OVER_MIN[idx].store(0, Ordering::Relaxed);
+    LENT_MIN[idx].store(0, Ordering::Relaxed);
+}
+
+/// The lent set of `idx` changed: its quiet key follows and the graph re-sorts
+/// it. No lock held.
+pub(super) fn lent_changed(idx: usize) {
+    if idx >= MAX_TASKS {
+        return;
+    }
+    if let Some(k) = QUIET_KEY.get(idx) {
+        let (cls, base) = graph_class(idx);
+        if let Some(cls) = cls {
+            k.store(quiet_key_of(cls, base), Ordering::Relaxed);
+        }
     }
     pi_attr_changed(idx);
 }
@@ -630,7 +750,8 @@ fn store_class(sc: &SchedContext, idx: usize, class: Class, prio: Option<u32>, b
         None => sc.class.store(class as u8, Ordering::Relaxed),
     }
     if let Some(k) = QUIET_KEY.get(idx) {
-        k.store(quiet_key_of(class, base), Ordering::Relaxed);
+        let (c, b) = lent_adjust(idx, Some(class), base);
+        k.store(quiet_key_of(c.unwrap_or(class), b), Ordering::Relaxed);
     }
 }
 
@@ -682,6 +803,11 @@ impl ClassPi {
         if idx >= MAX_TASKS {
             return;
         }
+        // A floor equal to the task's own (lent) attribute is no graph boost: the
+        // donation cell reads the floor as part of its base, and would then
+        // return to the lent priority, not to the base.
+        let own = graph_class(idx).1;
+        let p = if own < own_base(idx) && p >= own { u32::MAX } else { p };
         let floored = graph_floored(idx, p);
         if floored != u32::MAX {
             super::note_pi_boost(idx, floored != p);
@@ -728,9 +854,9 @@ impl SchedPi for ClassPi {
         if idx >= MAX_TASKS {
             return PiAttr::Idle;
         }
-        let base = graph_base(idx);
+        let (class, base) = graph_class(idx);
         let rt = PiAttr::Rt { prio: base.min(u8::MAX as u32) as u8 };
-        match class_of(idx) {
+        match class {
             Some(Class::Stop) => PiAttr::Stop,
             Some(Class::Dl) => {
                 // The absolute deadline is the reservation's hart's owner
@@ -789,15 +915,10 @@ impl SchedPi for ClassPiInline {
     #[inline(always)]
     fn base_attr(&self, t: TaskId) -> PiAttr {
         let idx = t as usize;
-        match class_of(idx) {
-            Some(Class::Fair) => {
-                let base = graph_base(idx);
-                PiAttr::Fair { prio: base.min(u8::MAX as u32) as u8 }
-            }
-            Some(Class::Rt) => {
-                let base = graph_base(idx);
-                PiAttr::Rt { prio: base.min(u8::MAX as u32) as u8 }
-            }
+        let (class, base) = graph_class(idx);
+        match class {
+            Some(Class::Fair) => PiAttr::Fair { prio: base.min(u8::MAX as u32) as u8 },
+            Some(Class::Rt) => PiAttr::Rt { prio: base.min(u8::MAX as u32) as u8 },
             Some(Class::Idle) => PiAttr::Idle,
             Some(Class::Stop) => PiAttr::Stop,
             Some(Class::Dl) | None => PI.base_attr(t),

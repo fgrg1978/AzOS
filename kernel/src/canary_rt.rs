@@ -571,6 +571,13 @@ pub(crate) const NAMES: &[&str] = &[
     // attribute for the wait graph, as before (ktest
     // `a_power_read_of_a_hung_host_is_bounded`).
     "pi-donation-base-key",
+    // classes.rs `lent_adjust`: a lent number is read in the lent-to task's own
+    // class, so an RT client lends a fair priority (ktest
+    // `a_lent_priority_reaches_the_host_in_its_own_class`).
+    "pi-lent-keeps-class",
+    // classes.rs `lent_remove`: a returned lender stays lent (ktest
+    // `a_lent_priority_follows_the_lenders_that_remain`).
+    "pi-lent-sticky",
     // scheduler/mod.rs `ring_doorbell`: a wake of a task on another hart rings
     // no doorbell (ktest `a_cross_hart_wake_reaches_an_idle_hart_at_once`).
     "wake-no-ipi",

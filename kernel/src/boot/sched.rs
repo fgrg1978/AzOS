@@ -397,6 +397,12 @@ pub(crate) fn install_sched_hooks() {
     if canary!("wake-no-ipi") {
         azos_sched::scheduler::canary_wake_no_ipi();
     }
+    if canary!("pi-lent-keeps-class") {
+        azos_sched::classes::canary_pi_lent_class();
+    }
+    if canary!("pi-lent-sticky") {
+        azos_sched::classes::canary_pi_lent_sticky();
+    }
     if canary!("pi-donation-base-key") {
         azos_sched::classes::canary_pi_donation_base_key();
     }

@@ -18344,10 +18344,21 @@ CPU 5 lacks hwcap bits"
     # call-no-lend: a waiting reader lends the call task no priority.
     par "ktest powermon no lend canary (rv)" ktest_row "ktest powermon no lend canary (rv)" rv "" "a_power_read_of_a_hung_host_is_bounded" "canary=call-no-lend"
     par "ktest powermon no lend canary (arm)" ktest_row "ktest powermon no lend canary (arm)" arm "" "a_power_read_of_a_hung_host_is_bounded" "canary=call-no-lend"
-    # pi-donation-base-key: the wait graph reads a lent priority as no part of the
-    # call task's attribute, so the call lends the server nothing.
-    par "ktest call task lend reaches the server canary (rv)" ktest_row "ktest call task lend reaches the server canary (rv)" rv "" "a_power_read_of_a_hung_host_is_bounded" "canary=pi-donation-base-key"
-    par "ktest call task lend reaches the server canary (arm)" ktest_row "ktest call task lend reaches the server canary (arm)" arm "" "a_power_read_of_a_hung_host_is_bounded" "canary=pi-donation-base-key"
+    # A priority lent to the call task is part of its attribute for the wait
+    # graph (kernel/src/call_task.rs, classes.rs `lent_*`): each canary takes
+    # one rule out.
+    #   pi-donation-base-key: the graph reads no lent priority at all.
+    #   pi-lent-keeps-class: the lent number is read in the call task's class.
+    #   pi-lent-sticky: a returned lender stays lent.
+    ktest_lend_rows() { # <canary> <expected names>
+        local isa
+        for isa in rv arm; do
+            par "ktest lent priority canary $1 ($isa)" ktest_row "ktest lent priority canary $1 ($isa)" "$isa" "" "$2" "canary=$1"
+        done
+    }
+    ktest_lend_rows pi-donation-base-key "a_power_read_of_a_hung_host_is_bounded a_lent_priority_reaches_the_host_in_its_own_class a_lent_priority_follows_the_lenders_that_remain"
+    ktest_lend_rows pi-lent-keeps-class "a_lent_priority_reaches_the_host_in_its_own_class"
+    ktest_lend_rows pi-lent-sticky "a_power_read_of_a_hung_host_is_bounded a_lent_priority_reaches_the_host_in_its_own_class a_lent_priority_follows_the_lenders_that_remain"
     # wake-no-ipi: a wake of an idle hart rings no doorbell, so its task runs a
     # tick-order time later. Under -icount, where the delay is virtual time.
     ktest_wake_ipi_row() { KTEST_QEMU_EXTRA="-icount shift=0,sleep=off" ktest_row "$@"; }

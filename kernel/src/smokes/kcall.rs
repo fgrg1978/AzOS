@@ -310,7 +310,7 @@ static HUNG_PRIO: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 /// The host's own priority while it holds the call, and the deadline the call
 /// carried to it.
 #[cfg(feature = "board-io")]
-static HUNG_SERVER: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static HUNG_SERVER: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 /// When the read began (timebase ticks), and how long after it the host took
 /// the call (ms).
 #[cfg(feature = "board-io")]
@@ -366,6 +366,8 @@ fn hung_host(_: usize) {
     }
     let _ = crate::ktest::until_for(3_000, || !waiting());
     HUNG_PRIO[2].store(prio(), Ordering::Release);
+    // The reader has left, its lent priority is back: the host is at its own.
+    HUNG_SERVER[2].store(azos_sched::task_priority(me).unwrap_or(u32::MAX), Ordering::Release);
     let rep = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
     let _ = dispatch(SYS_IPC_REPLY, [h as u64, &rep as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
 }
@@ -430,7 +432,140 @@ azos_ktest::ktest_late! {
         if HUNG_PRIO[2].load(Ordering::Acquire) != azos_sched::DEFAULT_PRIORITY {
             return Err("the call task kept the reader's priority after the read ended");
         }
+        if HUNG_SERVER[2].load(Ordering::Acquire) != azos_sched::DEFAULT_PRIORITY {
+            return Err("the host kept the reader's priority after the read ended");
+        }
         Ok(())
+    }
+}
+
+// ── A lent priority reaches the host in its own class, and follows the lenders ─
+//
+// A client more urgent than the call task lends it its priority, and the wait
+// graph carries it on to the host the call task waits on. Two scenes, each
+// with a host that never answers until released: (1) an RT host (8) and one RT
+// reader (5): the host runs at 5, the lent number read in RT, not in the call
+// task's fair class (canary `pi-lent-keeps-class`); (2) a fair host (16) and
+// two readers (5, then 10 once the host has the call): the host runs at 5, at
+// 10 once the first reader is gone and the second still waits (canary
+// `pi-lent-sticky`: it stays at 5), and at its own once both are. Canary
+// `pi-donation-base-key` lends nothing.
+#[cfg(feature = "board-io")]
+static LEND_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "board-io")]
+static LEND_TOOK: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "board-io")]
+static LEND_STOP: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "board-io")]
+static LEND_HOST_DONE: AtomicBool = AtomicBool::new(false);
+/// The host's priority, sampled every millisecond while it holds the call.
+#[cfg(feature = "board-io")]
+static LEND_PRIO: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "board-io")]
+static LEND_READER_DONE: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
+#[cfg(feature = "board-io")]
+fn lend_host(_: usize) {
+    let me = azos_sched::current_task_tid();
+    let name = azos_devif::powermon::ENDPOINT_NAME.as_bytes();
+    if azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, name).is_none() {
+        return;
+    }
+    let owner = azos_ipc::endpoint::endpoint_ref_by_name(name).map(azos_ipc::endpoint::endpoint_owner_ref);
+    if owner != Some(Ok(me)) {
+        return;
+    }
+    LEND_READY.store(true, Ordering::Release);
+    let mut out = SyscallOut::new();
+    let h = loop {
+        let mut req = MsgDesc::default();
+        let h = dispatch(SYS_IPC_ACCEPT, [&mut req as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+        if h >= 0 {
+            break h;
+        }
+    };
+    LEND_TOOK.store(true, Ordering::Release);
+    while !LEND_STOP.load(Ordering::Acquire) {
+        LEND_PRIO.store(azos_sched::task_priority(me).unwrap_or(u32::MAX), Ordering::Release);
+        azos_syscall::sleep::sleep_ms(1);
+    }
+    let rep = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
+    let _ = dispatch(SYS_IPC_REPLY, [h as u64, &rep as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    LEND_HOST_DONE.store(true, Ordering::Release);
+}
+
+#[cfg(feature = "board-io")]
+fn lend_reader(k: usize) {
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+    let _ = crate::powermon::endpoint_call(&mut m);
+    LEND_READER_DONE[k].store(true, Ordering::Release);
+}
+
+/// The host holds at `want` within a bound, and the reader `still` waits then.
+#[cfg(feature = "board-io")]
+fn lend_holds(want: u32, still: usize, why: &'static str) -> Result<(), &'static str> {
+    if !crate::ktest::until_for(150, || LEND_PRIO.load(Ordering::Acquire) == want) {
+        return Err(why);
+    }
+    if LEND_READER_DONE[still].load(Ordering::Acquire) {
+        return Err("the reader left before the host's priority could be judged");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "board-io")]
+fn lend_scene(host_prio: u32, readers: &[(u32, u64)], judge: impl FnOnce() -> Result<(), &'static str>) -> Result<(), &'static str> {
+    for f in [&LEND_READY, &LEND_TOOK, &LEND_STOP, &LEND_HOST_DONE, &LEND_READER_DONE[0], &LEND_READER_DONE[1]] {
+        f.store(false, Ordering::Release);
+    }
+    LEND_PRIO.store(0, Ordering::Release);
+    crate::powermon::start_call_task();
+    azos_sched::task_create_affinity("kcall-lhost", lend_host, 0, host_prio, -1);
+    crate::ktest::wait("the test could not serve endpoint.powermon itself", || LEND_READY.load(Ordering::Acquire))?;
+    for (k, &(prio, after_ms)) in readers.iter().enumerate() {
+        if k > 0 {
+            crate::ktest::wait("the host never took the call", || LEND_TOOK.load(Ordering::Acquire))?;
+            azos_syscall::sleep::sleep_ms(after_ms);
+        }
+        azos_sched::task_create_affinity("kcall-lread", lend_reader, k, prio, -1);
+    }
+    crate::ktest::wait("the host never took the call", || LEND_TOOK.load(Ordering::Acquire))?;
+    let verdict = judge();
+    LEND_STOP.store(true, Ordering::Release);
+    let _ = crate::ktest::until(|| LEND_HOST_DONE.load(Ordering::Acquire));
+    verdict
+}
+
+#[cfg(feature = "board-io")]
+azos_ktest::ktest_late! {
+    fn a_lent_priority_reaches_the_host_in_its_own_class() {
+        // An RT host at 8, one RT reader at 5.
+        lend_scene(8, &[(5, 0)], || {
+            lend_holds(5, 0, "an RT reader at 5 did not lift the RT host at 8: the lent number was read in the call task's class")?;
+            // The reader is gone: the host is at its own again.
+            crate::ktest::wait("the reader never left", || LEND_READER_DONE[0].load(Ordering::Acquire))?;
+            if !crate::ktest::until_for(150, || LEND_PRIO.load(Ordering::Acquire) == 8) {
+                return Err("the host kept the reader's priority after the reader left");
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(feature = "board-io")]
+azos_ktest::ktest_late! {
+    fn a_lent_priority_follows_the_lenders_that_remain() {
+        // A fair host at 16; readers at 5 and, 50 ms later, at 10.
+        lend_scene(azos_sched::DEFAULT_PRIORITY, &[(5, 0), (10, 50)], || {
+            lend_holds(5, 1, "two readers did not lend the host the more urgent of them")?;
+            crate::ktest::wait("the first reader never left", || LEND_READER_DONE[0].load(Ordering::Acquire))?;
+            lend_holds(10, 1, "the host stayed at the first reader's priority after it left")?;
+            crate::ktest::wait("the second reader never left", || LEND_READER_DONE[1].load(Ordering::Acquire))?;
+            if !crate::ktest::until_for(150, || LEND_PRIO.load(Ordering::Acquire) == azos_sched::DEFAULT_PRIORITY) {
+                return Err("the host kept a lent priority after every reader left");
+            }
+            Ok(())
+        })
     }
 }
 

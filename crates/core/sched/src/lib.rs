@@ -83,7 +83,7 @@ pub use scheduler::{
     current_user_pt, current_aspace, kernel_task_satp, current_proc_tid, current_task_satp,
     task_domain, domain_shared, task_adopt_domain,
     stack_canary_check, MAX_CPUS, STACK_CANARY,
-    boost_ready_task, restore_ready_task, task_priority,
+    boost_ready_task, lend_ready_task, restore_ready_task, task_priority, unlend_ready_task,
     task_cpu_affinity,
     set_pi_floor_recorder,
     task_running_on_other_hart,

@@ -166,7 +166,7 @@ impl<const C: usize, const W: usize> CallTask<C, W> {
 /// counted: the task's base priority comes back when the last lender leaves).
 /// Only a client more urgent than the task's own lends. Runtime canary
 /// `call-no-lend`: nobody lends.
-struct Lent(u32);
+struct Lent(u32, u32);
 
 impl Lent {
     fn to(task: u32, client: u32) -> Option<Lent> {
@@ -174,13 +174,13 @@ impl Lent {
         if task == 0 || prio >= azos_sched::DEFAULT_PRIORITY || canary!("call-no-lend") {
             return None;
         }
-        azos_sched::boost_ready_task(task, prio);
-        Some(Lent(task))
+        azos_sched::lend_ready_task(task, prio);
+        Some(Lent(task, prio))
     }
 }
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        azos_sched::restore_ready_task(self.0);
+        azos_sched::unlend_ready_task(self.0, self.1);
     }
 }

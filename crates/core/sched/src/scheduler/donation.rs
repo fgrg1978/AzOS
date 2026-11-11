@@ -58,12 +58,6 @@ impl crate::donation::DonationCell for TaskDonation {
         let b = unsafe { task_mut(self.idx).base_priority.load(Ordering::Relaxed) };
         b.min(classes::pi_floor(self.idx))
     }
-    fn set_donated(&self, p: Option<u32>) {
-        classes::donated_store(self.idx, p);
-    }
-    fn donated(&self) -> Option<u32> {
-        classes::donated_load(self.idx)
-    }
     fn apply_prio(&self, p: u32) {
         unsafe {
             let idx = self.idx;
@@ -178,7 +172,26 @@ pub fn boost_ready_task(tid: u32, new_prio: u32) {
     // the target's donation lock (`donation::boost_locked`).
     if let Some(idx) = idx_for_tid(tid) {
         crate::donation::boost_locked(&TaskDonation::new(idx, tid), new_prio);
-        classes::donated_changed(idx);
+    }
+}
+
+/// [`boost_ready_task`] for a lender the wait graph is to see: a client that
+/// waits on `tid`'s call lends `prio`, and the graph reads `prio` as part of
+/// `tid`'s own attribute until [`unlend_ready_task`].
+pub fn lend_ready_task(tid: u32, prio: u32) {
+    if let Some(idx) = idx_for_tid(tid) {
+        classes::lent_add(idx, prio);
+        crate::donation::boost_locked(&TaskDonation::new(idx, tid), prio);
+        classes::lent_changed(idx);
+    }
+}
+
+/// The return of [`lend_ready_task`]`(tid, prio)`.
+pub fn unlend_ready_task(tid: u32, prio: u32) {
+    if let Some(idx) = idx_for_tid(tid) {
+        classes::lent_remove(idx, prio);
+        crate::donation::restore_locked(&TaskDonation::new(idx, tid), || {});
+        classes::lent_changed(idx);
     }
 }
 
@@ -247,6 +260,5 @@ pub fn restore_ready_task(tid: u32) {
     // land between the count reaching 0 and the base being written.
     if let Some(idx) = idx_for_tid(tid) {
         crate::donation::restore_locked(&TaskDonation::new(idx, tid), || {});
-        classes::donated_changed(idx);
     }
 }

@@ -565,6 +565,7 @@ pub fn try_task_create_init(
                     // Pool slots are reused: a stale count from the previous
                     // occupant would keep this task permanently "donated to".
                     task.donation_count.store(0, Ordering::Relaxed);
+                    crate::classes::lent_clear(idx);
                     crate::donation::DonationCell::unlock(&dc);
                     // Same slot-reuse hazard for the other cross-hart flags.
                     // A stale `wake_pending` (a wake that raced the previous

@@ -74,13 +74,6 @@ pub trait DonationCell {
     /// Write the live priority, moving the task between ready buckets if it
     /// is queued (and waking the hart it is queued on).
     fn apply_prio(&self, p: u32);
-    /// The most urgent priority lent and not yet returned (`None`: none), as
-    /// the wait graph reads it as part of the target's own attribute. Written
-    /// under the lock; the host cells keep none.
-    fn set_donated(&self, _p: Option<u32>) {}
-    fn donated(&self) -> Option<u32> {
-        None
-    }
 }
 
 /// A boost of `c` to `donated`, under the target's lock. Counted even when
@@ -96,7 +89,6 @@ pub fn boost_locked<C: DonationCell>(c: &C, donated: u32) {
     if let Some(p) = p {
         c.apply_prio(p);
     }
-    c.set_donated(Some(c.donated().map_or(donated, |d| d.min(donated))));
     c.unlock();
 }
 
@@ -118,9 +110,6 @@ pub fn restore_locked<C: DonationCell>(c: &C, between: impl FnOnce()) {
     between();
     if back && c.prio() != c.base() {
         c.apply_prio(c.base());
-    }
-    if back {
-        c.set_donated(None);
     }
     c.unlock();
 }
