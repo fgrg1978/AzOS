@@ -51,7 +51,12 @@ use crate::module_tokens::Verdict;
 include!(concat!(env!("AZOS_OUT"), "/build/module_hashes.rs")); // missing? run `make $AZOS_OUT/build/module_hashes.rs` in the repo root
 #[cfg(target_arch = "aarch64")]
 include!(concat!(env!("AZOS_OUT"), "/build/module_hashes_aarch64.rs")); // missing? run `make $AZOS_OUT/build/module_hashes_aarch64.rs`
-#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
+// The x86_64 kernel has no table yet (no `lxtest-x86_64.ko` is hashed): an empty
+// one lists no module, so the loader fails closed instead of listing the
+// riscv64 digests for code of another ISA.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub const MODULE_SHA256: &[(&str, [u8; 32])] = &[];
+#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", all(target_arch = "x86_64", target_os = "none"))))]
 include!(concat!(env!("AZOS_OUT"), "/build/module_hashes.rs")); // host builds: the riscv64 table
 
 /// Longest 8.3 module name (`NAME1234.KO` is 11; one spare).
