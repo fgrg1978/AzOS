@@ -404,3 +404,31 @@ fn each_enforcer_is_listed_once_in_hook_order_and_no_phase_runs_it() {
     providers::each_enforcer(|e| seen.push(e.name));
     assert_eq!(seen, vec!["link-loss", "fence"]);
 }
+
+static FLAG_SEEN: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+static FATAL: Manifest = Manifest {
+    name: "fatal",
+    api_level: API_LEVEL,
+    providers: &[Provider {
+        name: "fatal actuators",
+        kinds: &[],
+        stop: || {},
+        panic_stop: || FLAG_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(azos_common::is_panicked()),
+        on_latch: None,
+        ready: None,
+    }],
+    hooks: &[],
+};
+
+/// **The fatal trap tail stops the actuators itself, flag first.** Run alone
+/// in its own process (the gate row): the flag is never cleared.
+/// Canary `fatal-stop-order-canary`: the stops run before the flag is set.
+#[test]
+fn the_fatal_stop_sets_the_flag_then_runs_the_panic_stops() {
+    let _g = fresh();
+    install(&FATAL);
+    FLAG_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    providers::fatal_stop_all();
+    assert_eq!(*FLAG_SEEN.lock().unwrap(), vec![true], "the stop ran once, with the panicked flag already set");
+}

@@ -407,6 +407,10 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
     }
 
     fn stop_actuators() {
+        // The panicked flag and the providers' lock-free stops, here: the
+        // other harts' next tick is not the only thing that stops the wheels,
+        // the ESC and the pump.
+        azos_actuation::gate::run_fatal_stops();
         #[cfg(feature = "use-robot")]
         azos_robot::motor_cmd_zero();
     }

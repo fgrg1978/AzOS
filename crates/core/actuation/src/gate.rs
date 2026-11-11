@@ -21,6 +21,12 @@ pub fn run_panic_stops() {
     crate::providers::panic_stop_all();
 }
 
+/// The stop of a fatal trap, on the trapping hart: [`run_panic_stops`] after
+/// the panicked flag is set. Lock-free.
+pub fn run_fatal_stops() {
+    crate::providers::fatal_stop_all();
+}
+
 pub use crate::estop::latch_and_stop;
 
 /// Set by [`install`]; read by [`gate_installed`].

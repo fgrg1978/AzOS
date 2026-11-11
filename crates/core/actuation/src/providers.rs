@@ -206,6 +206,22 @@ pub(crate) fn panic_stop_all() {
     each(|p| (p.panic_stop)());
 }
 
+/// The fatal trap tail's stop: the panicked flag first, which every write path
+/// honours, then every provider's lock-free stop. The trapping hart runs it
+/// itself rather than leaving the stop to another hart's next tick.
+pub(crate) fn fatal_stop_all() {
+    #[cfg(not(feature = "fatal-stop-order-canary"))]
+    {
+        azos_common::set_panicked();
+        panic_stop_all();
+    }
+    #[cfg(feature = "fatal-stop-order-canary")]
+    {
+        panic_stop_all();
+        azos_common::set_panicked();
+    }
+}
+
 /// Every provider's latch work.
 pub(crate) fn on_latch_all() {
     each(|p| {

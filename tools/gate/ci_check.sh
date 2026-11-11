@@ -12729,6 +12729,7 @@ host_job host_canary_row "ipv6: claim ignored canary" net-tests slaac-no-dad-can
 host_job host_canary_row "ipv6: two hours canary" net-tests slaac-two-hours-canary a_refresh_over_two_hours_is_taken_as_it_is_even_when_it_lowers_what_remains
 host_job host_canary_row "estop: dead uart line canary" actuation-tests estop-line-dead-ready-canary \
     a_dead_uart_estop_line_latches_the_estop_and_an_absent_one_is_said
+host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops
 host_job host_canary_row "effect gate: op before record canary" actuation-tests effect-issue-before-commit-canary the_op_runs_only_after_its_record_is_committed
 host_job host_canary_row "effect gate: device barrier canary" actuation-tests effect-wmb-canary a_reversible_op_runs_after_the_gate_fenced_its_record
 host_job host_canary_row "effect gate: power cut canary" actuation-tests effect-issue-before-commit-canary a_power_cut_never_leaves_an_effect_without_its_record
