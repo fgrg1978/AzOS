@@ -299,6 +299,14 @@ fn cmd_ota_recv(port: u16) {
             continue 'accept_loop;
         }
 
+        // The switch's guards: a trial in progress, or a boot not yet confirmed,
+        // is not replaced from under its confirmation.
+        if let Err(why) = azos_ota::ota_recv_guard() {
+            azos_drv_sys::kconsoleln!("[OTA] REFUSED: {:?} — nothing written", why);
+            azos_net::socket_close(cfd);
+            continue 'accept_loop;
+        }
+
         // OT03 anti-rollback — ADVISORY ONLY. Read the comment before
         // trusting this gate to do what its name says.
         //
@@ -387,7 +395,14 @@ fn cmd_ota_recv(port: u16) {
             // detected error rather than a robot that stops.
             let got = (n as usize).min(max_recv);
             crc_state.update(&chunk[..got]);
-            azos_fs::vfs_write(&mut fd_table, file_fd, chunk.as_ptr(), got);
+            if azos_fs::vfs_write(&mut fd_table, file_fd, chunk.as_ptr(), got) != got as i32 {
+                azos_drv_sys::kconsoleln!("[OTA] Write to .TMP failed ({}/{} bytes received) — deleting partial .TMP",
+                    total_written, header.image_size);
+                azos_fs::vfs_close(&mut fd_table, file_fd);
+                azos_net::socket_close(client_fd);
+                let _ = azos_fs::fat32_unlink_path(target_path);
+                continue 'session;
+            }
             remaining -= got;
             total_written += got;
             idle_iters = 0;
@@ -589,6 +604,11 @@ fn cmd_ota_recv(port: u16) {
     // partway — closing that needs a real rename (or write-then-swap)
     // primitive in the FAT32 driver, not something achievable from the
     // shell side of this seam.
+    if let Err(why) = azos_ota::ota_recv_guard() {
+        azos_drv_sys::kconsoleln!("[OTA] REFUSED: {:?} — live slot left untouched, deleting .TMP", why);
+        let _ = azos_fs::fat32_unlink_path(target_path);
+        continue 'session;
+    }
     let promote_ok = ota_promote_tmp_to_bin(target_path, final_path);
     if !promote_ok {
         azos_drv_sys::kconsoleln!(
@@ -607,7 +627,6 @@ fn cmd_ota_recv(port: u16) {
     // authoritative rollback check above, or is an `Unverified` install on
     // a build that has explicitly not opted into enforcement (and screamed
     // about it above). Only now is `active_slot` allowed to move.
-    let mut meta = azos_ota::ota_read_boot_meta();
     // This install puts a kernel into the slot and no set: a signed set the slot
     // held belongs to the kernel it replaces, so its marker is withdrawn BEFORE
     // the record moves (a cut in between leaves a slot nobody boots), and the
@@ -624,12 +643,14 @@ fn cmd_ota_recv(port: u16) {
     // `Unverified`/dev install leaves the slot's as whatever it last verified
     // to (0 if never), so it can NEVER pin the floor no matter what
     // `header.fw_version` claims.
-    azos_ota::ota_kernel_install_pure(
-        &mut meta, target_slot, header.fw_version,
+    if let Err(why) = azos_ota::ota_commit_kernel_install(
+        target_slot, header.fw_version,
         (trust == azos_ota::BootTrust::Verified).then_some(auth_fw_version),
-        header.image_size, header.image_crc32);
-    azos_ota::ota_write_boot_meta(&meta);
-    azos_ota::ota_apply_meta(&meta);
+        header.image_size, header.image_crc32)
+    {
+        azos_drv_sys::kconsoleln!("[OTA] REFUSED: {:?} — BOOTMETA left as it was", why);
+        continue 'session;
+    }
 
     azos_drv_sys::kconsoleln!("[OTA] Active slot → {} (fw={}). Reboot to apply.",
         if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' },

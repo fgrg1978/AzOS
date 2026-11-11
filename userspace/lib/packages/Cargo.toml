@@ -34,6 +34,12 @@ update-canary-hash = []
 update-canary-stale-epoch = []
 update-canary-root-files = []
 update-canary-apply-gate = []
+# Boot confirmation, the kernel-only receive's guards, the loader's slot attestation and
+# the boot's anti-rollback floors (`src/pure.rs`).
+update-canary-confirm-slot = []
+update-canary-recv-guards = []
+update-canary-running-slot = []
+update-canary-boot-floor = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

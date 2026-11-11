@@ -291,6 +291,9 @@ pub enum BootTrustReason {
     PayloadSizeMismatch,
     /// Signature verification failed against the image contents.
     SignatureInvalid,
+    /// The signature holds, but the slot's signed version (or its set's epoch)
+    /// is below an anti-rollback floor: an older image put back on the volume.
+    BelowFloor,
 }
 
 impl BootTrustReason {
@@ -306,6 +309,7 @@ impl BootTrustReason {
             BootTrustReason::PayloadSizeMismatch  =>
                 "image size on disk does not match the signed manifest's payload_size",
             BootTrustReason::SignatureInvalid     => "signature invalid for image contents",
+            BootTrustReason::BelowFloor           => "signed version or epoch below the anti-rollback floor",
         }
     }
 }
@@ -418,6 +422,30 @@ pub fn secure_boot_verify_slot_detailed(slot: u8) -> (BootTrust, BootTrustReason
         secure_boot_sig_path(slot),
     );
     (t, r)
+}
+
+/// As [`secure_boot_verify_slot_detailed`], and a slot that verifies must also
+/// clear the anti-rollback floors of `meta` (`pure::ota_boot_floor_pure`): the
+/// install paths ask them, but a signed older image put back on the volume
+/// skips every install. A refusal is `Failed`/`BelowFloor`, as a bad signature.
+#[must_use]
+pub fn secure_boot_verify_slot_floored(
+    slot: u8,
+    meta: &crate::BootMeta,
+) -> (BootTrust, BootTrustReason, Option<crate::pure::BootFloorRefusal>) {
+    let (t, r, fw) = secure_boot_verify_image_detailed_ex(
+        secure_boot_bin_path(slot),
+        secure_boot_sig_path(slot),
+    );
+    if t != BootTrust::Verified {
+        return (t, r, None);
+    }
+    match crate::pure::ota_boot_floor_pure(
+        slot, fw, meta.slot_sec_epoch(slot), meta.min_fw_version, meta.min_sec_epoch,
+    ) {
+        Ok(()) => (t, r, None),
+        Err(why) => (BootTrust::Failed, BootTrustReason::BelowFloor, Some(why)),
+    }
 }
 
 /// Verify a *staged* OTA image (`KERN_{A,B}.TMP`) against the signature

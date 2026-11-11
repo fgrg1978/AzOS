@@ -91,6 +91,24 @@ volume is checked before SMP bring-up and printed on every build; only
 file, not the image U-Boot already loaded from the slot the plain `BOOTMETA`
 named. See "Secure boot and signed artefacts" in [security.md](security.md).
 
+A slot that verifies must also clear both floors (`ota_boot_floor_pure`): its
+signed `fw_version` against `min_fw_version`, and, when it holds a signed set,
+the set's epoch against `min_sec_epoch` as the backend lifts it. Below either, it
+is refused as a bad signature is (`BelowFloor`); the recovery slot is exempt.
+`min_fw_version` lives in BOOTMETA alone: no backend holds it.
+
+**The slot that ran.** `boot.cmd` appends `azos.slot=a|b|r` to the kernel command
+line for the slot it loads. The boot compares it with the record's
+`active_slot`: a disagreement is judged as the slot the loader ran, and that
+boot confirms nothing. A boot with no `azos.slot=` (a direct kernel boot) says so
+and takes the record, as before. The boot-good mark is a compare-and-confirm
+against the mark this boot wrote: if an install moved the record in between,
+nothing is confirmed.
+
+The kernel-only receive keeps the switch's guards: it refuses while the active
+slot is on trial, and while this boot is unconfirmed unless its attempts are
+exhausted (safe mode, where the install is the way out).
+
 ## Whole-system update
 
 Source: `crates/core/ota/src/update.rs`, `crates/core/ota/src/pure.rs`,

@@ -48,7 +48,7 @@ crates/core/ota	0	0	0	0	0	0
 crates/core/percpu	2	4	1	0	0	74
 crates/core/pkg	0	0	0	0	1	0
 crates/core/records	8	1	1	0	0	100
-crates/core/recovery	5	0	0	0	0	55
+crates/core/recovery	5	0	0	0	0	56
 crates/core/rings	45	14	8	0	0	99
 crates/core/sched	421	160	14	3	0	67
 crates/core/seclog	0	0	0	0	1	0

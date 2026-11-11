@@ -11,6 +11,11 @@
 # `booti` takes the flat KERN_*.BIN because its `_start` opens with the
 # Linux RISC-V Image header (kernel/src/entry/riscv64/asm/boot.S).
 
+# Each booti below tells the kernel which slot it loaded (`azos.slot=` in
+# /chosen/bootargs): the kernel judges the running image by that, not by the
+# BOOTMETA this script read, which can disagree with it.
+setenv base_bootargs "${bootargs}"
+
 echo "[ROTA] Reading boot metadata..."
 if fatload mmc 0:1 ${loadaddr} BOOTMETA 2>/dev/null; then
     env import -t ${loadaddr} ${filesize}
@@ -23,10 +28,12 @@ fi
 if test "${active_slot}" = "b"; then
     echo "[ROTA] Booting slot B (KERN_B.BIN)"
     if fatload mmc 0:1 ${kernel_addr_r} KERN_B.BIN; then
+        setenv bootargs "${base_bootargs} azos.slot=b"
         booti ${kernel_addr_r} - ${fdt_addr}
     fi
     echo "[ROTA] Slot B failed to load — trying slot A"
     if fatload mmc 0:1 ${kernel_addr_r} KERN_A.BIN; then
+        setenv bootargs "${base_bootargs} azos.slot=a"
         booti ${kernel_addr_r} - ${fdt_addr}
     fi
 elif test "${active_slot}" = "r"; then
@@ -36,19 +43,23 @@ elif test "${active_slot}" = "r"; then
     # would silently default to A for any unrecognized active_slot value.
     echo "[ROTA] Booting recovery slot (KERN_R.BIN)"
     if fatload mmc 0:1 ${kernel_addr_r} KERN_R.BIN; then
+        setenv bootargs "${base_bootargs} azos.slot=r"
         booti ${kernel_addr_r} - ${fdt_addr}
     fi
     echo "[ROTA] Recovery slot failed to load — trying slot A"
     if fatload mmc 0:1 ${kernel_addr_r} KERN_A.BIN; then
+        setenv bootargs "${base_bootargs} azos.slot=a"
         booti ${kernel_addr_r} - ${fdt_addr}
     fi
 else
     echo "[ROTA] Booting slot A (KERN_A.BIN)"
     if fatload mmc 0:1 ${kernel_addr_r} KERN_A.BIN; then
+        setenv bootargs "${base_bootargs} azos.slot=a"
         booti ${kernel_addr_r} - ${fdt_addr}
     fi
     echo "[ROTA] Slot A failed to load — trying slot B"
     if fatload mmc 0:1 ${kernel_addr_r} KERN_B.BIN; then
+        setenv bootargs "${base_bootargs} azos.slot=b"
         booti ${kernel_addr_r} - ${fdt_addr}
     fi
 fi
@@ -56,6 +67,7 @@ fi
 # OT04 — last resort: immutable recovery slot.
 echo "[ROTA] Both A and B failed — booting recovery slot (KERN_R.BIN)"
 if fatload mmc 0:1 ${kernel_addr_r} KERN_R.BIN; then
+    setenv bootargs "${base_bootargs} azos.slot=r"
     booti ${kernel_addr_r} - ${fdt_addr}
 fi
 

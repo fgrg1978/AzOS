@@ -121,6 +121,10 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // Kconfig CHAOS / DECISION_RECORDS_DEV: `chaos=` held until boot init is
     // done, and both subsystems' runtime canaries.
     crate::boot::chaos::arm_from_cmdline(|out| a.kernel_cmdline(fw_table, out));
+    // The slot the loader says it loaded (`azos.slot=`): the boot's own
+    // account of which image runs, before any record is read.
+    #[cfg(feature = "boot-slots")]
+    crate::boot::ota::note_loader_slot(|out| a.kernel_cmdline(fw_table, out));
     // Kconfig LOCKDEP + KTEST: `canary=lockdep-early-abba` plants an ABBA
     // inversion here, before the scheduler (ktest `lockdep_boot_phase_clean`).
     #[cfg(feature = "ktest")]

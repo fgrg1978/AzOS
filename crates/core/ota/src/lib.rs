@@ -128,7 +128,8 @@ pub use pure::{
     SLOT_A, SLOT_B, SLOT_R,
     OTA_DEFAULT_MAX_BOOT_ATTEMPTS,
     crc32, ota_boot_exhausted, ota_boot_validate_pure, ota_check_rollback_pure,
-    ota_void_boot_pure,
+    ota_void_boot_pure, ota_confirm_boot_pure, ota_recv_allowed_pure, ota_running_slot_pure,
+    ota_loader_slot_pure, ota_boot_floor_pure, ConfirmRefusal, RecvRefusal, RunningSlot, BootFloorRefusal,
     ota_encode_header, ota_inactive_slot_pure,
     ota_mark_boot_good_pure, ota_next_seq, ota_parse_header, ota_slot_char,
     ota_pick_boot_meta_record, ota_pick_meta_write_slot, ota_validate_header,
@@ -160,7 +161,7 @@ pub use secure_boot::{secure_boot_steer_to_recovery, RecoverySteer};
 
 pub use secure_boot::{
     BootTrust, BootTrustReason, SecureBootInfo,
-    secure_boot_verify_slot, secure_boot_verify_slot_detailed,
+    secure_boot_verify_slot, secure_boot_verify_slot_detailed, secure_boot_verify_slot_floored,
     secure_boot_verify_staged_detailed, secure_boot_verify_image_detailed,
     secure_boot_require_signature, secure_boot_enforced_at_compile_time,
     secure_boot_set_require_signature, secure_boot_info,

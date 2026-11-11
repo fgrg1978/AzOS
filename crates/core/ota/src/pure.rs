@@ -621,6 +621,163 @@ pub fn ota_mark_boot_good_pure(meta: &mut BootMeta) {
     }
 }
 
+/// Why a boot was not confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmRefusal {
+    /// The record no longer says what this boot wrote (an install switched the
+    /// slot or reset the count): confirming would bless a slot that has not run.
+    RecordMoved,
+    /// The slot that ran is not the one the record names active.
+    WrongSlot { running: u8, record: u8 },
+    /// Nothing says which slot ran.
+    UnknownRunning,
+}
+
+// REQ-014
+/// Confirm THIS boot — compare-and-confirm, the counterpart of
+/// [`ota_void_boot_pure`]. `recorded` is the `(slot, count)` this boot wrote
+/// when it counted itself; `running` is the slot that ran, used when no mark
+/// could be written. Only a record that still names that slot (and count) is
+/// confirmed; otherwise `meta` is left untouched.
+pub fn ota_confirm_boot_pure(
+    meta: &mut BootMeta,
+    recorded: Option<(u8, u32)>,
+    running: Option<u8>,
+) -> Result<(), ConfirmRefusal> {
+    if !cfg!(feature = "update-canary-confirm-slot") {
+        match (recorded, running) {
+            (Some((slot, count)), _) => {
+                if meta.active_slot != slot || meta.boot_count != count {
+                    return Err(ConfirmRefusal::RecordMoved);
+                }
+            }
+            (None, Some(r)) => {
+                if meta.active_slot != r {
+                    return Err(ConfirmRefusal::WrongSlot { running: r, record: meta.active_slot });
+                }
+            }
+            (None, None) => return Err(ConfirmRefusal::UnknownRunning),
+        }
+    }
+    ota_mark_boot_good_pure(meta);
+    Ok(())
+}
+
+/// Why the kernel-only receive was refused before it touched the inactive slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecvRefusal {
+    /// The active slot is on trial: the inactive one is what a rollback returns to.
+    TrialPending,
+    /// This boot has not been confirmed and still may be: the install would
+    /// move the record under the confirmation that is yet to come.
+    BootUnconfirmed,
+}
+
+/// May the kernel-only receive replace the inactive slot now? The guards of the
+/// whole-system switch ([`ota_update_allowed_pure`] and `BootUnconfirmed`),
+/// minus the floors the receive judges from the signed image. A boot whose
+/// attempts are exhausted (safe mode) never confirms, so its unconfirmed mark
+/// is no reason to refuse: the install is what takes the device out of it.
+pub fn ota_recv_allowed_pure(
+    meta: &BootMeta,
+    boot_unconfirmed: bool,
+    max_attempts: u32,
+) -> Result<(), RecvRefusal> {
+    if cfg!(feature = "update-canary-recv-guards") {
+        return Ok(());
+    }
+    if meta.active_slot != meta.last_good {
+        return Err(RecvRefusal::TrialPending);
+    }
+    if boot_unconfirmed && !ota_boot_exhausted(meta, max_attempts) {
+        return Err(RecvRefusal::BootUnconfirmed);
+    }
+    Ok(())
+}
+
+/// What a boot's slot attestation says about the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunningSlot {
+    /// The loader named the slot and the record agrees.
+    Attested(u8),
+    /// The loader named a slot the record does not: the record is not what ran.
+    Mismatch { loader: u8, record: u8 },
+    /// The loader named nothing (a direct kernel boot, a loader that predates
+    /// the argument): the record is all there is.
+    Unattested(u8),
+}
+
+impl RunningSlot {
+    /// The slot whose image ran.
+    #[must_use]
+    pub fn slot(self) -> u8 {
+        match self {
+            RunningSlot::Attested(s) | RunningSlot::Unattested(s) => s,
+            RunningSlot::Mismatch { loader, .. } => loader,
+        }
+    }
+}
+
+/// Compare the slot the loader says it loaded with the record's `active_slot`.
+#[must_use]
+pub fn ota_running_slot_pure(record_active: u8, loader: Option<u8>) -> RunningSlot {
+    match loader {
+        None => RunningSlot::Unattested(record_active),
+        Some(l) if l == record_active || cfg!(feature = "update-canary-running-slot") => RunningSlot::Attested(record_active),
+        Some(l) => RunningSlot::Mismatch { loader: l, record: record_active },
+    }
+}
+
+/// `azos.slot=a|b|r` on the kernel command line, the slot the loader says it
+/// loaded. The last occurrence wins; anything else is no answer.
+#[must_use]
+pub fn ota_loader_slot_pure(cmdline: &[u8]) -> Option<u8> {
+    let mut found = None;
+    for w in cmdline.split(|&b| b == b' ') {
+        if let Some(v) = w.strip_prefix(b"azos.slot=") {
+            found = match v {
+                b"a" => Some(SLOT_A),
+                b"b" => Some(SLOT_B),
+                b"r" => Some(SLOT_R),
+                _ => None,
+            };
+        }
+    }
+    found
+}
+
+/// Why a verified slot is refused at boot although its signature holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootFloorRefusal {
+    /// The kernel's signed `fw_version` is below `min_fw_version`.
+    FwBelowFloor { fw_version: u32, floor: u32 },
+    /// The slot's signed set has an epoch below `min_sec_epoch`.
+    EpochBelowFloor { epoch: u32, floor: u32 },
+}
+
+/// The anti-rollback floors, asked at boot of the slot that verified. The
+/// install paths ask them too, but a volume writer can put an older signed slot
+/// back without installing it. `slot_epoch` is 0 for a slot with no signed set;
+/// the recovery slot is exempt (it is immutable and may be older than any floor).
+pub fn ota_boot_floor_pure(
+    slot: u8,
+    fw_version: u32,
+    slot_epoch: u32,
+    min_fw_version: u32,
+    min_sec_epoch: u32,
+) -> Result<(), BootFloorRefusal> {
+    if slot == SLOT_R || cfg!(feature = "update-canary-boot-floor") {
+        return Ok(());
+    }
+    if !ota_check_rollback_pure(fw_version, min_fw_version) {
+        return Err(BootFloorRefusal::FwBelowFloor { fw_version, floor: min_fw_version });
+    }
+    if slot_epoch != 0 && !ota_check_rollback_pure(slot_epoch, min_sec_epoch) {
+        return Err(BootFloorRefusal::EpochBelowFloor { epoch: slot_epoch, floor: min_sec_epoch });
+    }
+    Ok(())
+}
+
 // REQ-014
 /// The epoch of the set that is being confirmed: the one value
 /// `ota_mark_boot_good` hands to the hardware floor (`crate::floor::commit`).

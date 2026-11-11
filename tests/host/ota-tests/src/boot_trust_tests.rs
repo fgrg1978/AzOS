@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The decisions of the boot's trust in the slot it runs: what a boot-good mark
+//! may confirm, what the kernel-only receive may replace, which slot the loader
+//! says ran, and the anti-rollback floors asked at boot. Each has a canary
+//! (`update-canary-confirm-slot`, `-recv-guards`, `-running-slot`,
+//! `-boot-floor`) that skips its check, and the test named in the gate row
+//! goes red alone.
+
+use crate::pure::*;
+
+/// Slot A confirmed and running its first unconfirmed boot (count 1).
+fn booted_a() -> BootMeta {
+    let mut m = BootMeta::default();
+    m.active_slot = SLOT_A;
+    m.last_good = SLOT_A;
+    m.boot_count = 1;
+    m.authenticated_fw_version_a = 3;
+    m.authenticated_fw_version_b = 9;
+    m
+}
+
+#[test]
+fn a_mark_after_a_kernel_install_confirms_nothing() {
+    let mut meta = booted_a();
+    // A LAN push lands in B before the 30 s mark: B active, count 0.
+    ota_kernel_install_pure(&mut meta, SLOT_B, 9, Some(9), 1024, 0x1234);
+    let before = meta;
+    assert_eq!(
+        ota_confirm_boot_pure(&mut meta, Some((SLOT_A, 1)), Some(SLOT_A)),
+        Err(ConfirmRefusal::RecordMoved)
+    );
+    assert_eq!(meta, before, "a refused mark leaves the record alone");
+    assert_eq!(meta.last_good, SLOT_A, "B never ran: it is not last_good");
+    assert_eq!(meta.min_fw_version, 0, "and its version is not the floor");
+}
+
+#[test]
+fn a_boot_that_wrote_the_mark_is_confirmed_while_the_record_holds_it() {
+    let mut meta = booted_a();
+    assert_eq!(ota_confirm_boot_pure(&mut meta, Some((SLOT_A, 1)), Some(SLOT_A)), Ok(()));
+    assert_eq!((meta.last_good, meta.boot_count, meta.min_fw_version), (SLOT_A, 0, 3));
+}
+
+#[test]
+fn an_unrecorded_boot_is_confirmed_only_for_the_slot_that_ran() {
+    let mut on_b = booted_a();
+    on_b.active_slot = SLOT_B;
+    assert_eq!(
+        ota_confirm_boot_pure(&mut on_b, None, Some(SLOT_A)),
+        Err(ConfirmRefusal::WrongSlot { running: SLOT_A, record: SLOT_B })
+    );
+    assert_eq!(on_b.last_good, SLOT_A);
+    assert_eq!(ota_confirm_boot_pure(&mut on_b, None, None), Err(ConfirmRefusal::UnknownRunning));
+    assert_eq!(ota_confirm_boot_pure(&mut on_b, None, Some(SLOT_B)), Ok(()));
+    assert_eq!(on_b.last_good, SLOT_B);
+}
+
+#[test]
+fn a_receive_during_a_trial_is_refused() {
+    let mut meta = booted_a();
+    meta.active_slot = SLOT_B; // B on trial, A (the inactive one) is last_good
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3), Err(RecvRefusal::TrialPending));
+    meta.last_good = SLOT_B;
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3), Ok(()));
+}
+
+#[test]
+fn a_receive_before_the_boot_is_confirmed_is_refused() {
+    let meta = booted_a();
+    assert_eq!(ota_recv_allowed_pure(&meta, true, 3), Err(RecvRefusal::BootUnconfirmed));
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3), Ok(()));
+}
+
+#[test]
+fn a_receive_in_safe_mode_is_allowed() {
+    // Attempts spent: the boot never confirms, and the install is the way out.
+    let mut meta = booted_a();
+    meta.boot_count = 4;
+    assert!(ota_boot_exhausted(&meta, 3));
+    assert_eq!(ota_recv_allowed_pure(&meta, true, 3), Ok(()));
+}
+
+#[test]
+fn the_loader_slot_is_read_from_the_command_line() {
+    assert_eq!(ota_loader_slot_pure(b"console=ttyS0 azos.slot=b quiet"), Some(SLOT_B));
+    assert_eq!(ota_loader_slot_pure(b"azos.slot=r"), Some(SLOT_R));
+    assert_eq!(ota_loader_slot_pure(b"azos.slot=a azos.slot=b"), Some(SLOT_B), "the last one wins");
+    for none in [&b""[..], b"console=ttyS0", b"azos.slot=", b"azos.slot=c", b"azos.slot=ab", b"xazos.slot=a"] {
+        assert_eq!(ota_loader_slot_pure(none), None, "{:?}", core::str::from_utf8(none));
+    }
+}
+
+#[test]
+fn a_loader_that_ran_another_slot_is_a_mismatch() {
+    assert_eq!(ota_running_slot_pure(SLOT_B, Some(SLOT_B)), RunningSlot::Attested(SLOT_B));
+    assert_eq!(ota_running_slot_pure(SLOT_B, None), RunningSlot::Unattested(SLOT_B));
+    assert_eq!(
+        ota_running_slot_pure(SLOT_B, Some(SLOT_A)),
+        RunningSlot::Mismatch { loader: SLOT_A, record: SLOT_B }
+    );
+}
+
+#[test]
+fn a_boot_the_loader_ran_elsewhere_is_not_confirmed() {
+    // The record names B (a switch whose plain BOOTMETA write failed); U-Boot
+    // loaded A. The boot is A's, and B's confirmation is refused.
+    let mut meta = booted_a();
+    meta.active_slot = SLOT_B;
+    meta.boot_count = 1;
+    let ran = ota_running_slot_pure(meta.active_slot, Some(SLOT_A)).slot();
+    assert_eq!(ran, SLOT_A);
+    assert!(ota_confirm_boot_pure(&mut meta, None, Some(ran)).is_err());
+    assert_eq!((meta.last_good, meta.min_fw_version), (SLOT_A, 0));
+}
+
+#[test]
+fn an_older_signed_slot_put_back_is_refused_at_boot() {
+    // Floors fw 5 / epoch 4 (from a confirmed newer system).
+    assert_eq!(
+        ota_boot_floor_pure(SLOT_B, 3, 0, 5, 4),
+        Err(BootFloorRefusal::FwBelowFloor { fw_version: 3, floor: 5 })
+    );
+    assert_eq!(
+        ota_boot_floor_pure(SLOT_B, 5, 2, 5, 4),
+        Err(BootFloorRefusal::EpochBelowFloor { epoch: 2, floor: 4 })
+    );
+    assert_eq!(ota_boot_floor_pure(SLOT_B, 5, 4, 5, 4), Ok(()), "at the floor is allowed");
+    assert_eq!(ota_boot_floor_pure(SLOT_A, 6, 0, 5, 4), Ok(()), "a kernel-only slot carries no epoch");
+    assert_eq!(ota_boot_floor_pure(SLOT_R, 0, 0, 5, 4), Ok(()), "the recovery slot is exempt");
+}

@@ -34,6 +34,16 @@ pub(crate) fn install_boot_set() {
     }
 }
 
+/// `azos.slot=` of the kernel command line into the OTA state, once at boot.
+/// U-Boot's `boot.cmd` sets it on the slot it loads; a direct kernel boot
+/// (QEMU `-kernel`) has none, and the boot then says the record is all it has.
+#[inline(never)]
+pub(crate) fn note_loader_slot(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
+    let mut line = [0u8; azos_limits::KERNEL_CMDLINE_MAX as usize];
+    let n = read(&mut line).unwrap_or(0).min(line.len());
+    azos_ota::ota_set_loader_slot(azos_ota::ota_loader_slot_pure(&line[..n]));
+}
+
 /// U05-5, unified: BOOTMETA's `boot_count` is the crash counter. Load the
 /// consecutive unconfirmed boots `ota_boot_validate` read into
 /// `wdt::CRASH_COUNTER` and hand the same number to the recovery-mode
@@ -273,8 +283,11 @@ pub(crate) fn boot_validate_and_verify_slots() {
     // that bring-up and before any `task_create`. Moving either call
     // site past SMP bring-up breaks that invariant, so don't.
     let slot_char = azos_ota::ota_slot_char(active_slot);
-    let (boot_trust, boot_trust_reason) =
-        azos_ota::secure_boot_verify_slot_detailed(active_slot);
+    let (boot_trust, boot_trust_reason, floor_refusal) =
+        azos_ota::secure_boot_verify_slot_floored(active_slot, &boot_meta);
+    if let Some(why) = floor_refusal {
+        azos_drv_sys::kerr!("[SECURE-BOOT] slot {} is signed but refused: {:?}", slot_char, why);
+    }
     kprintln!("[SECURE-BOOT] Slot {} signature: {} ({})",
         slot_char, boot_trust.as_str(), boot_trust_reason.as_str());
 

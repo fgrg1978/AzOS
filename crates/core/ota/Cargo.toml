@@ -28,6 +28,12 @@ update-canary-root-files = []
 # Skips the question the stager and the switch ask the store before they write
 # (`Store::may_apply`, the Domain's `ota` envelope row).
 update-canary-apply-gate = []
+# Boot confirmation, the kernel-only receive's guards, the loader's slot attestation and
+# the boot's anti-rollback floors (`src/pure.rs`).
+update-canary-confirm-slot = []
+update-canary-recv-guards = []
+update-canary-running-slot = []
+update-canary-boot-floor = []
 
 [dependencies]
 azos_common = { workspace = true }

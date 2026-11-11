@@ -5245,6 +5245,10 @@ net_rx_bulk_row() { # net_rx_bulk_row <riscv64|aarch64>
         grep -a "OTA\]\|NET\]\|PANIC" "$work/boot.log" | tr -d '\r' | sed -n '1,12p' | sed 's/^/        /'
         echo "      log kept: $work/boot.log"; return
     fi
+    # Not before the boot is confirmed: the receive refuses a push until then.
+    if ! otae2e_wait "$work/boot.log" '\[OTA\] Boot marked good' 150; then
+        otae2e_stop; bad; echo "      the boot never confirmed itself (log kept: $work/boot.log)"; return
+    fi
     python3 tools/dev/ota_send.py "$payload" 127.0.0.1 --port "$OTAE2E_PORT" --version 2 >"$work/sender.log" 2>&1 &
     spid=$!
     t0=$SECONDS
@@ -5348,7 +5352,9 @@ ota_update_row() { # ota_update_row <riscv64|aarch64> <good|forged>
         grep -a "OTA\]\|NET\]\|SECURE-BOOT\]\|PANIC" "$log1" | tr -d '\r' | sed -n '1,12p' | sed 's/^/        /'
         echo "      log kept: $log1"; return
     fi
-    if [ "$mode" = good ] && ! otae2e_wait "$log1" '\[OTA\] Boot marked good \(slot=A\)' 150; then
+    # The receive refuses a push until this boot is confirmed (`ota_recv_allowed_pure`),
+    # the forged one too: it must reach the signature check to be refused for it.
+    if ! otae2e_wait "$log1" '\[OTA\] Boot marked good \(slot=A\)' 150; then
         otae2e_stop; bad; echo "      boot 1: slot A never confirmed itself, so the system is not healthy:"
         grep -a "OTA\]\|WDT\]" "$log1" | tr -d '\r' | sed -n '1,12p' | sed 's/^/        /'
         echo "      log kept: $log1"; return
@@ -5643,6 +5649,12 @@ ota_rollback_row() { # ota_rollback_row <riscv64|aarch64>
     if ! otae2e_wait "$work/boot1.log" '\[OTA\] Listening on port 8080' 150; then
         otae2e_stop; bad; echo "      boot 1: the OTA listener never came up:"
         grep -a "OTA\]\|NET\]\|PANIC" "$work/boot1.log" | tr -d '\r' | sed -n '1,12p' | sed 's/^/        /'
+        echo "      log kept: $work/boot1.log"; return
+    fi
+    # Not before the boot is confirmed: the receive refuses a push until then.
+    if ! otae2e_wait "$work/boot1.log" '\[OTA\] Boot marked good \(slot=A\)' 150; then
+        otae2e_stop; bad; echo "      boot 1: slot A never confirmed itself:"
+        grep -a "OTA\]\|WDT\]" "$work/boot1.log" | tr -d '\r' | sed -n '1,12p' | sed 's/^/        /'
         echo "      log kept: $work/boot1.log"; return
     fi
     otae2e_send "$work/boot1.log" '\[OTA\] Active slot .* B \(fw=2\)' "$payload" 2
@@ -12811,6 +12823,18 @@ host_job host_canary_row "sched: proxy execution canary" sched-policy-tests rt-p
     a_passive_server_runs_on_the_reservation_of_the_call_it_serves
 host_job host_canary_row "envelope: stage canary" ota-tests update-canary-apply-gate a_held_stage_writes_nothing_and_asks_once
 host_job host_canary_row "envelope: switch canary" ota-tests update-canary-apply-gate a_held_switch_promotes_nothing
+# What the boot trusts of the slot it runs (tests/host/ota-tests/src/boot_trust_tests.rs):
+# the mark confirms only the slot whose unconfirmed record this boot wrote, the
+# kernel-only receive keeps the switch's guards, the slot the loader says it
+# loaded is compared with the record, and the anti-rollback floors (the hardware
+# one's included) are asked at boot. Each canary skips one check; the named
+# test, alone, must go red.
+host_job host_canary_row "ota: confirm slot canary" ota-tests update-canary-confirm-slot a_mark_after_a_kernel_install_confirms_nothing
+host_job host_canary_row "ota: recv trial canary" ota-tests update-canary-recv-guards a_receive_during_a_trial_is_refused
+host_job host_canary_row "ota: recv unconfirmed canary" ota-tests update-canary-recv-guards a_receive_before_the_boot_is_confirmed_is_refused
+host_job host_canary_row "ota: loader slot canary" ota-tests update-canary-running-slot a_boot_the_loader_ran_elsewhere_is_not_confirmed
+host_job host_canary_row "ota: boot floor canary" ota-tests update-canary-boot-floor an_older_signed_slot_put_back_is_refused_at_boot
+host_job host_canary_row "ota: hardware floor canary" ota-tests update-canary-boot-floor a_rolled_back_record_does_not_lower_the_floor_the_boot_asks --test=boot_floor_hardware
 # The installer's development package source (Kconfig PKG_FETCH_TFTP;
 # userspace/services/pkgd/src/tftp.rs, included unchanged by tests/host/pkg-tests):
 # `pkg fetch` over TFTP, the real installer behind it. It replaces the kernel's
