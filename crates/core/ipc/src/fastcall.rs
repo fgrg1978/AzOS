@@ -623,11 +623,43 @@ pub fn call_v2_msg(
     msg: &Payload, fits_regs: bool,
 ) -> Option<u64> {
     ep_queue::stamp_msg(caller_idx, msg, fits_regs);
+    let held_to = msg.deadline != 0;
+    if held_to {
+        ep_queue::stamp_ceiling(caller_idx, msg.deadline);
+    }
     let h = call_v2(caller_idx, caller_tid, dest, words, moved_cap, donate, badge);
     if h.is_none() {
         ep_queue::unstamp_msg(caller_idx);
+        if held_to {
+            ep_queue::unstamp_ceiling(caller_idx);
+        }
     }
     h
+}
+
+pub use crate::ep_queue::{ceiling_of, Held};
+
+/// The deadline warrant the task in slot `slot` (TID `holder`) works under:
+/// what a call it makes is held to (`azos_syscall::ipc_deadline`).
+#[inline(always)]
+pub fn held(slot: usize, holder: u32) -> Held {
+    ep_queue::held(slot, holder)
+}
+
+/// `holder` (slot `slot`) accepted the deadline call `handle` with the
+/// descriptor form: it works under that warrant.
+pub fn hold(slot: usize, holder: u32, handle: u64) {
+    ep_queue::hold(slot, holder, handle)
+}
+
+/// `holder` (slot `slot`) answered a deadline call with the descriptor form.
+pub fn unhold(slot: usize) {
+    ep_queue::unhold(slot)
+}
+
+/// The warrant `handle` moved from slot `from` to slot `to` (TID `to_tid`).
+pub fn move_hold(from: usize, to: usize, to_tid: u32, handle: u64) {
+    ep_queue::move_hold(from, to, to_tid, handle)
 }
 
 /// The v2 request of `handle`, just accepted by `holder`; `None` for v1.

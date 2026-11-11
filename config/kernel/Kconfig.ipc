@@ -74,6 +74,27 @@ config IPC_RESOLVE_CACHE
       resolution, with its denial recording. Cleared at task exit and exec.
       Cost: 32 B of RAM per task slot (MAX_TASKS), 2,048 B at 64 tasks.
 
+config IPC_DEADLINE_CHAIN
+    bool "IPC: a call made while serving a call with a deadline is held to that deadline"
+    default y
+    help
+      crates/core/syscall/src/ipc_deadline.rs (chain), crates/core/ipc/src/ep_queue.rs
+      (ceiling and holding). A task that accepts a call with a deadline works
+      under that call's reply warrant until it answers. A call it makes
+      meanwhile is held to the warrant's ceiling, the deadline the kernel keeps
+      for it: with no deadline it takes the ceiling (and lends the first
+      caller's reservation on to the next server), with a later one it is
+      refused -EADMIT with the ceiling as the counter-offer and a decision
+      record, with an earlier one it keeps its own. A ceiling already past is
+      -EDEADLINE. A task that holds several live warrants at once, or none, is
+      treated as the first caller of a chain: its own deadline, as before.
+      Off: no ceiling is kept, a call carries only the deadline its caller
+      wrote, and the accept, reply and delegate hooks compile to nothing.
+      Runtime canary `canary=ipc-chain-canary` ignores the ceiling for one boot.
+      Cost: 25 B of RAM per task slot (MAX_TASKS: the ceiling and its
+      generation, the warrant a task works under, and the count), 1,600 B at
+      64 tasks. No instruction on the register-form call path.
+
 config IPC_LABELS
     bool "IPC: provenance labels, and the effect gate's meet over them"
     default y if !HWCLASS_EMBEDDED

@@ -10,8 +10,8 @@
 
 use super::harness::serial;
 use crate::ipc_deadline::{
-    admit, admit_rule, check, check_caps, check_proxy, refused_desc, Alt, Lent, Refused, ServerSc, ALT_BUDGET,
-    ALT_DEADLINE, DENIAL_REALTIME_ON_PROXY, REFUSED_WORDS,
+    admit, admit_rule, chain, check, check_caps, check_proxy, effective, refused_desc, Alt, Chain, Lent, Refused,
+    ServerSc, ALT_BUDGET, ALT_CEILING, ALT_DEADLINE, DENIAL_REALTIME_ON_PROXY, REFUSED_WORDS,
 };
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, MSG_VERSION};
@@ -293,4 +293,111 @@ fn no_deadline_or_no_promise_is_admitted_without_a_record() {
     assert_eq!(admit(10 * MS, 0, tight, None, tid, 1), Ok(()));
     assert_eq!(admit(10 * MS, 11 * MS, ServerSc::None, None, tid, 1), Ok(()));
     assert!(admissions_for(tid).is_empty());
+}
+
+// ── The deadline chain: a call made under a ceiling ───────────────────────
+
+/// **A server that inflates the deadline of a call it makes is refused**,
+/// before anything is queued, with the ceiling as the counter-offer and a
+/// receipt that says so.
+///
+/// The server holds a warrant whose call is held to 10 ms; it calls on asking
+/// 12 ms. The call is refused (`Alt::Ceiling(10 ms)`), one `call-admission`
+/// record names the asked deadline, the ceiling and the server, and the
+/// descriptor the server reads back carries kind [`ALT_CEILING`], the ceiling
+/// in the value word and in the deadline field: a server that takes the offer
+/// calls again with it, and is let through.
+///
+/// **Canary** `ipc-chain-canary`: the ceiling is ignored, the inflated
+/// deadline passes and this goes red.
+#[test]
+fn a_nested_call_past_the_ceiling_is_refused() {
+    let _g = serial();
+    let (s1, s2) = (0xD3_0001u32, 0xD3_0002u32);
+    let (now, ceiling) = (100 * MS, 110 * MS);
+    assert_eq!(effective(112 * MS, ceiling), Err(Alt::Ceiling(ceiling)));
+    let r = chain(now, 112 * MS, ceiling, s1, s2);
+    let Err(Chain::Over(Refused { receipt, alt })) = r else { panic!("inflated deadline passed: {r:?}") };
+    assert_eq!(alt, Alt::Ceiling(ceiling));
+    let rec = azos_decision::get(receipt).expect("the receipt names a record in the ring");
+    assert_eq!((rec.rule, rec.verdict, rec.subject), (Rule::CallAdmission as u8, Verdict::Refuse as u8, s1));
+    assert_eq!(rec.n, [112 * MS, ceiling, ALT_CEILING << 32 | s2 as u64]);
+    assert_eq!(admissions_for(s1).len(), 1, "one record per refusal");
+    let out = refused_desc(&desc(112 * MS, ClockId::MONO), Refused { receipt, alt });
+    assert_eq!(&out.words[..3], &[receipt, ALT_CEILING, ceiling]);
+    assert_eq!(out.deadline, ceiling, "the offer is in the descriptor's own field");
+    assert_eq!(chain(now, ceiling, ceiling, s1, s2), Ok(ceiling), "taking the offer is let through");
+    assert_eq!(admissions_for(s1).len(), 1, "an admitted hop writes nothing");
+}
+
+/// **A server that makes a call with no deadline inherits the ceiling**, and
+/// one that asks for less keeps it: tighter is the server's right.
+///
+/// **Canary** `ipc-chain-canary`: the call keeps whatever it asked, so the
+/// chain's tail runs with no deadline and the first assertion goes red.
+#[test]
+fn a_nested_call_without_a_deadline_takes_the_ceiling() {
+    let _g = serial();
+    let ceiling = 110 * MS;
+    assert_eq!(effective(0, ceiling), Ok(ceiling));
+    assert_eq!(effective(105 * MS, ceiling), Ok(105 * MS));
+    assert_eq!(effective(ceiling, ceiling), Ok(ceiling), "exactly the ceiling");
+    assert_eq!(chain(100 * MS, 0, ceiling, 0xD3_0010, 0xD3_0011), Ok(ceiling));
+}
+
+/// No ceiling is no constraint: a task that holds no live warrant is a root.
+#[test]
+fn a_zero_ceiling_holds_nothing() {
+    let _g = serial();
+    assert_eq!(effective(0, 0), Ok(0));
+    assert_eq!(effective(7 * MS, 0), Ok(7 * MS));
+}
+
+/// **A ceiling at or before now ends the chain with `-EDEADLINE`, not with a
+/// counter-offer**: no offer could fit, and checking the ceiling first means a
+/// hop that asks nothing (and would inherit a past deadline) and one that asks
+/// too much both get the same answer in one call, instead of an offer that
+/// points past the ceiling.
+#[test]
+fn a_ceiling_already_past_is_deadline_expired_for_every_nested_call() {
+    let _g = serial();
+    let (s1, s2) = (0xD3_0020u32, 0xD3_0021u32);
+    let (now, ceiling) = (100 * MS, 99 * MS);
+    for asked in [0, 98 * MS, 150 * MS] {
+        assert_eq!(chain(now, asked, ceiling, s1, s2), Err(Chain::Expired), "asked {asked}");
+    }
+    assert_eq!(chain(now, 0, now, s1, s2), Err(Chain::Expired), "a ceiling equal to now has passed");
+    let mut rs = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.rule == Rule::DeadlineExpired as u8 && r.subject == s1 {
+            rs.push(*r);
+        }
+    });
+    assert_eq!(rs.len(), 4);
+    assert_eq!(rs[0].n, [ceiling, now, 0]);
+    assert!(admissions_for(s1).is_empty(), "no counter-offer was made");
+}
+
+/// **The ceiling and the server's own admission compose**: a hop is held to
+/// the earlier of the two. The ceiling gives the deadline, rule 4 asks the
+/// next server's scheduling context about it; when that server's offer is later
+/// than the ceiling, taking it is refused by the ceiling, so the chain ends at
+/// that hop with the receipt it was given.
+#[test]
+fn the_ceiling_and_rule_4_compose() {
+    let _g = serial();
+    let (s1, s2) = (0xD3_0030u32, 0xD3_0031u32);
+    let now = 100 * MS;
+    let ceiling = now + 2 * MS;
+    let passive = ServerSc::Passive { call_budget: 4 * MS };
+    // No deadline asked: inherits the ceiling, which the next server cannot meet.
+    let eff = chain(now, 0, ceiling, s1, s2).unwrap();
+    assert_eq!(eff, ceiling);
+    let Err(offer) = admit_rule(now, eff, passive, None) else { panic!("admitted") };
+    assert_eq!(offer, Alt::Deadline(now + 4 * MS), "the server's own offer");
+    // Taking the offer asks past the ceiling: the chain stops here.
+    let Alt::Deadline(took) = offer else { unreachable!() };
+    assert!(matches!(chain(now, took, ceiling, s1, s2), Err(Chain::Over(_))));
+    // A server that can meet the ceiling is admitted.
+    assert_eq!(admit_rule(now, eff, ServerSc::Passive { call_budget: MS }, None), Ok(()));
 }

@@ -35,6 +35,18 @@
 //! is admitted by the next server against the time left then, so a chain of
 //! calls is refused at the first hop that cannot finish in time.
 //!
+//! # The ceiling (a chain of calls)
+//!
+//! A server working on a call that carries a deadline holds a *ceiling*: the
+//! deadline the kernel keeps for that call's reply warrant
+//! (`azos_ipc::ep_queue`, [`chain`]). A call it makes meanwhile is held to
+//! it: with no deadline it takes the ceiling (and so lends the caller's
+//! reservation on, `ipc_v2::call_task_served`), with a later one it is refused
+//! (`-EADMIT`, [`ALT_CEILING`], the ceiling as the counter-offer), with an
+//! earlier one it keeps its own. A ceiling already at or before `now` is
+//! `-EDEADLINE`: the chain is over for this hop and no offer could fit.
+//! Canary `ipc-chain-canary`: the ceiling is ignored.
+//!
 //! # Admission against the server's SC (rule 4)
 //!
 //! What the server's scheduling context promises a call ([`ServerSc`]):
@@ -164,14 +176,19 @@ pub enum Alt {
     Deadline(u64),
     /// A budget the caller must lend, nanoseconds.
     Budget(u64),
+    /// The ceiling of the call the caller works on, nanoseconds on `MONO`:
+    /// the latest deadline a call it makes may carry.
+    Ceiling(u64),
 }
 
 impl Alt {
-    /// The kind word of the descriptor and the record: 1 deadline, 2 budget.
+    /// The kind word of the descriptor and the record: 1 deadline, 2 budget,
+    /// 3 ceiling.
     pub const fn kind(self) -> u64 {
         match self {
             Alt::Deadline(_) => ALT_DEADLINE,
             Alt::Budget(_) => ALT_BUDGET,
+            Alt::Ceiling(_) => ALT_CEILING,
         }
     }
 
@@ -179,7 +196,7 @@ impl Alt {
     /// unit of the row it is compared with, `call_budget_us`).
     pub const fn value(self) -> u64 {
         match self {
-            Alt::Deadline(ns) => ns,
+            Alt::Deadline(ns) | Alt::Ceiling(ns) => ns,
             Alt::Budget(ns) => ns.div_ceil(1_000),
         }
     }
@@ -189,6 +206,9 @@ impl Alt {
 pub const ALT_DEADLINE: u64 = 1;
 /// [`Alt::kind`] of a budget offer.
 pub const ALT_BUDGET: u64 = 2;
+/// [`Alt::kind`] of a refusal for a deadline past the ceiling of the call the
+/// caller works on.
+pub const ALT_CEILING: u64 = 3;
 
 /// A refused call: the receipt (the `call-admission` record's id, 0 when
 /// this build stores records nowhere) and the counter-offer.
@@ -264,8 +284,68 @@ pub fn refused_desc(d: &MsgDesc, r: Refused) -> MsgDesc {
     out.words[0] = r.receipt;
     out.words[1] = r.alt.kind();
     out.words[2] = r.alt.value();
-    if let Alt::Deadline(ns) = r.alt {
+    if let Alt::Deadline(ns) | Alt::Ceiling(ns) = r.alt {
         out.deadline = ns;
     }
     out
+}
+
+/// Canary `ipc-chain-canary`: a call made under a ceiling is not held to it.
+const CHAIN_ON: bool = azos_limits::IPC_DEADLINE_CHAIN && !cfg!(feature = "ipc-chain-canary");
+
+/// The deadline a call that asks `asked` (0 = none) carries when its caller
+/// works on a call held to `ceiling`: `asked` when it is at or before the
+/// ceiling, the ceiling when it asks none, else the ceiling as a counter-offer.
+/// A `ceiling` of 0 is no ceiling.
+pub const fn effective(asked: u64, ceiling: u64) -> Result<u64, Alt> {
+    if ceiling == 0 || !CHAIN_ON {
+        return Ok(asked);
+    }
+    if asked == 0 {
+        Ok(ceiling)
+    } else if asked <= ceiling {
+        Ok(asked)
+    } else {
+        Err(Alt::Ceiling(ceiling))
+    }
+}
+
+/// Why a call made under a ceiling went no further.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chain {
+    /// The ceiling is at or before `now`: `-EDEADLINE`, one record.
+    Expired,
+    /// The call asks a deadline past the ceiling: `-EADMIT`, the ceiling as
+    /// the counter-offer, one record.
+    Over(Refused),
+}
+
+/// [`effective`] for the call `caller_tid` makes at `now` to the task
+/// `server_tid`, with its records: a ceiling already past is
+/// `Rule::DeadlineExpired` (numbers `[ceiling, now, 0]`), a deadline past it
+/// `Rule::CallAdmission` (numbers `[asked, ceiling, ALT_CEILING << 32 |
+/// server_tid]`). Checked in that order, so no counter-offer points past the
+/// ceiling. Nothing moved before either: the caller is the one that answers
+/// its own caller with the receipt.
+pub fn chain(now: u64, asked: u64, ceiling: u64, caller_tid: u32, server_tid: u32) -> Result<u64, Chain> {
+    if CHAIN_ON && ceiling != 0 && ceiling <= now {
+        azos_decision::record_keyed(
+            Rule::DeadlineExpired,
+            Verdict::Refuse,
+            caller_tid,
+            crate::handlers::durable_bucket(caller_tid),
+            [ceiling, now, 0],
+        );
+        return Err(Chain::Expired);
+    }
+    effective(asked, ceiling).map_err(|alt| {
+        let receipt = azos_decision::record_keyed(
+            Rule::CallAdmission,
+            Verdict::Refuse,
+            caller_tid,
+            crate::handlers::durable_bucket(caller_tid),
+            [asked, ceiling, alt.kind() << 32 | server_tid as u64],
+        );
+        Chain::Over(Refused { receipt, alt })
+    })
 }

@@ -283,6 +283,11 @@ pub(crate) fn install_sched_hooks() {
     if canary!("ipc-desc-as-regs") {
         azos_syscall::ipc_v2::canary_desc_as_regs();
     }
+    // Runtime canary: a nested call is not held to the ceiling of the call it
+    // works on.
+    if canary!("ipc-chain-canary") {
+        azos_syscall::ipc_v2::canary_chain_off();
+    }
     // The kernel's call by name is made under containment whatever it does.
     if canary!("kcall-contain-skip") {
         azos_syscall::ipc_v2::canary_contain_skip();

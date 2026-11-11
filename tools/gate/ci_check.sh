@@ -14278,6 +14278,20 @@ host_job host_canary_row "subtree: creation gate canary" syscall-tests subtree-g
 # two-hop call whose second server cannot finish in the time left is queued.
 host_job host_canary_row "ipc: deadline admission canary" syscall-tests ipc-admit-canary \
     a_two_hop_call_is_refused_at_the_hop_that_cannot_finish
+# The deadline chain (`ipc_deadline::effective`, crates/core/ipc/src/ep_queue.rs
+# ceiling and holding): a nested call is held to the ceiling of the call its
+# server works on. `ipc-chain-canary` ignores the ceiling: the inflated deadline
+# passes (first row), a call with none takes none (second). The ep_queue canaries:
+# a ceiling that outlives its call, and a server with two live warrants that is
+# not ambiguous. The three-hop ktest is in the `ktest ipc canary` rows below.
+host_job host_canary_row "ipc: chain ceiling canary" syscall-tests ipc-chain-canary \
+    a_nested_call_past_the_ceiling_is_refused
+host_job host_canary_row "ipc: chain inherit canary" syscall-tests ipc-chain-canary \
+    a_nested_call_without_a_deadline_takes_the_ceiling
+host_job host_canary_row "ipc: ceiling stale canary" ipc-fast-tests ipc-ceiling-stale-canary \
+    a_ceiling_is_the_ceiling_of_its_call_only
+host_job host_canary_row "ipc: hold count canary" ipc-fast-tests ipc-hold-count-canary \
+    two_live_deadline_warrants_are_ambiguous
 # The partition-scoped `block` endpoint (`block_host::scope`): the partition's
 # start is added and its end is not checked, so a ring-3 holder reaches every
 # sector past its partition, by the synchronous entry and by the queued one.
@@ -20155,8 +20169,11 @@ CPU 5 lacks hwcap bits"
     # The server runtime's one wait: `canary=port-calls-none` (a call signals no port:
     # port_serves_a_call_and_an_irq_on_one_wait and
     # port_serves_calls_and_a_doorbell_on_one_wait time out).
-    KTEST_IPC_CANARIES="canary=ipc-no-peer-died,ipc-no-senders-wipe,port-no-vanish,ipc-reply-twice,ipc-desc-as-regs,ipc-v1-takes-v2,ipc-force-slow,port-calls-none"
-    KTEST_IPC_CANARIED="ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server"
+    # The deadline chain (kernel/src/smokes/ipc_chain.rs): `canary=ipc-chain-canary`
+    # (a nested call is not held to the ceiling of the call its server works on:
+    # ipc_chain_holds_a_nested_call_to_the_ceiling).
+    KTEST_IPC_CANARIES="canary=ipc-no-peer-died,ipc-no-senders-wipe,port-no-vanish,ipc-reply-twice,ipc-desc-as-regs,ipc-v1-takes-v2,ipc-force-slow,port-calls-none,ipc-chain-canary"
+    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server"
     KTEST_IPC_RESUME_CANARIES="canary=ipc-resume-off,ipc-resume-stale"
     KTEST_IPC_RESUME_CANARIED="ipc_fastpath_resumes_at_the_point ipc_fastpath_resume_point_kill ipc_fastpath_resume_point_drain ipc_fastpath_resume_point_ordinary_call"
     par "ktest ipc canary (rv)" ktest_row "ktest ipc canary (rv)" rv "" "$KTEST_IPC_CANARIED" "$KTEST_IPC_CANARIES"

@@ -108,7 +108,13 @@ pub fn sys_ipc_reply_delegate(handle: u64, thread: u64) -> i64 {
         Err(e) => return e,
     };
     match fastcall::delegate(handle, tid, to) {
-        Delegated::Moved => 0,
+        Delegated::Moved => {
+            // The thread that now holds the warrant works under it.
+            if let (Some((from_idx, _)), Some(to_idx)) = (azos_sched::current_task_slot(), azos_sched::idx_for_tid(to)) {
+                fastcall::move_hold(from_idx, to_idx, to, handle);
+            }
+            0
+        }
         Delegated::Stale => Status::Over.to_syscall_ret(),
         Delegated::Refused => Status::NotOwner.to_syscall_ret(),
         Delegated::Gone => Status::PeerDied.to_syscall_ret(),

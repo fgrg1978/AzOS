@@ -332,6 +332,9 @@ subtree-gate-canary = []
 # Mirrors azos_syscall's deadline admission canary in the pulled-in
 # ipc_deadline.rs: every call is admitted. Off: the real behaviour.
 ipc-admit-canary = []
+# Mirrors azos_syscall's deadline chain canary in the pulled-in
+# ipc_deadline.rs: the ceiling is ignored. Off: the real behaviour.
+ipc-chain-canary = []
 # Mirrors azos_syscall's partition scope canary in the pulled-in
 # block_host.rs: the end of the partition is not checked. Off: the real behaviour.
 block-scope-canary = []

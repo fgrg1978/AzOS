@@ -22,7 +22,8 @@ use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, LABEL_KNOWN, MSG_BADGED, MSG_KEEP, MSG_VERSION};
 use azos_ipc::cap_store::{self, CapXfer};
-use azos_ipc::fastcall::{self, Collected, Payload, V2_CAPS, V2_WORDS, WORDS};
+use azos_ipc::fastcall::{self, Collected, Held, Payload, V2_CAPS, V2_WORDS, WORDS};
+use crate::ipc_deadline::Chain;
 
 /// One code for every refusal that would otherwise report on a table the
 /// caller does not hold (same rule as the register-form call).
@@ -245,8 +246,19 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     // with a counter-offer before anything moves (`ipc_deadline` rule 4). Only
     // a call that carries a deadline is asked, and only of a task-served
     // endpoint (a kernel-hosted interface runs on the caller's own stack).
-    if d.deadline != 0 && azos_ipc::endpoint::host_key(dest.owner).is_none() {
-        if let Err(r) = admit_call(now, d.deadline, caller_idx, caller_tid, dest.owner) {
+    // A server working on a call that carries a deadline holds a ceiling: a
+    // call it makes meanwhile is held to it (`ipc_deadline` module doc). A
+    // task that holds none pays one load.
+    let eff = match chain_deadline(now, d.deadline, caller_idx, caller_tid, dest.owner) {
+        Ok(e) => e,
+        Err(Chain::Expired) => return Status::Deadline.to_syscall_ret(),
+        Err(Chain::Over(r)) => {
+            *out = crate::ipc_deadline::refused_desc(d, r);
+            return ADMISSION;
+        }
+    };
+    if eff != 0 && azos_ipc::endpoint::host_key(dest.owner).is_none() {
+        if let Err(r) = admit_call(now, eff, caller_idx, caller_tid, dest.owner) {
             *out = crate::ipc_deadline::refused_desc(d, r);
             return ADMISSION;
         }
@@ -263,7 +275,7 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     if let Some(key) = azos_ipc::endpoint::host_key(dest.owner) {
         return call_kernel_hosted(key, caller_tid, ep_raw, d, label, nx, out);
     }
-    call_task_served(caller_idx, caller_tid, dest, &xs[..nx], badge, label, d, out)
+    call_task_served(caller_idx, caller_tid, dest, &xs[..nx], badge, label, d, eff, out)
 }
 
 /// The kernel's own call to the task-served endpoint `r` (a packed
@@ -301,14 +313,22 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
     if azos_ipc::endpoint::is_proxy(&dest) {
         return REFUSED;
     }
-    if d.deadline != 0 {
-        if let Err(rf) = admit_call(now, d.deadline, caller_idx, caller_tid, owner) {
+    let eff = match chain_deadline(now, d.deadline, caller_idx, caller_tid, owner) {
+        Ok(e) => e,
+        Err(Chain::Expired) => return Status::Deadline.to_syscall_ret(),
+        Err(Chain::Over(r)) => {
+            *out = crate::ipc_deadline::refused_desc(d, r);
+            return ADMISSION;
+        }
+    };
+    if eff != 0 {
+        if let Err(rf) = admit_call(now, eff, caller_idx, caller_tid, owner) {
             *out = crate::ipc_deadline::refused_desc(d, rf);
             return ADMISSION;
         }
     }
     let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label);
-    call_task_served(caller_idx, caller_tid, dest, &[], 0, label, d, out)
+    call_task_served(caller_idx, caller_tid, dest, &[], 0, label, d, eff, out)
 }
 
 /// May the kernel make a call by name while containment is `contained`? Only
@@ -327,11 +347,13 @@ pub fn canary_contain_skip() {
 }
 
 /// [`call_v2`] past the resolution: queue the call on the task serving
-/// `dest`, moving `xs`, and wait for the answer.
+/// `dest`, moving `xs`, and wait for the answer. `eff` is the deadline the
+/// call carries: the caller's own, or the ceiling it inherits
+/// ([`chain_deadline`]).
 #[allow(clippy::too_many_arguments)]
 fn call_task_served(
     caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, xs: &[CapXfer], badge: u32, label: u32,
-    d: &MsgDesc, out: &mut MsgDesc,
+    d: &MsgDesc, eff: u64, out: &mut MsgDesc,
 ) -> i64 {
     let nx = xs.len();
     let server = dest.owner;
@@ -359,7 +381,7 @@ fn call_task_served(
     let mut p = payload_of(d, got, label);
     // The deadline travels with the message: the server reads it in the
     // descriptor it receives (inheritance).
-    p.deadline = d.deadline;
+    p.deadline = eff;
     p.clock_id = d.clock_id;
     // The first capability fills the v1 record's `moved_cap`, which the exit
     // and drain paths revoke, and which a register-form accept delivers in
@@ -368,12 +390,12 @@ fn call_task_served(
     // accept enters the caller's scope, `label::accepted`, which is the rest
     // of the label). Any other call it refuses (N11c).
     let moved_cap = got.first().map_or(0, |h| h.0);
-    let fits_regs = usize::from(d.n_words) <= WORDS && d.n_caps <= 1 && d.deadline == 0 && d.label & label_mask() == 0;
+    let fits_regs = usize::from(d.n_words) <= WORDS && d.n_caps <= 1 && eff == 0 && d.label & label_mask() == 0;
     // A call with a deadline lends the caller to its server (the wait-graph
     // call edge): the server runs at the caller's urgency and, as a passive
     // server, on the caller's reservation (`azos_sched::rt` proxy execution).
     // One without a deadline lends nothing, as before.
-    let lend = d.deadline != 0;
+    let lend = eff != 0;
     let Some(handle) =
         fastcall::call_v2_msg(caller_idx, caller_tid, dest, first_words(&p), moved_cap, lend, badge, &p, fits_regs)
     else {
@@ -437,6 +459,30 @@ fn call_task_served(
         }
     }
     result
+}
+
+/// The deadline the call `caller_tid` (slot `caller_idx`) makes at `now` to the
+/// task `server` carries, asking `asked`: its own, or, when the caller works on a
+/// call that carries a deadline, held to that call's ceiling
+/// (`ipc_deadline::chain`). A caller that holds no live warrant, or holds
+/// several (which one it works under is not known), is a root: its own deadline,
+/// as before. One load for a task that never accepted a deadline call.
+/// Runtime canary `ipc-chain-canary`: no call is held to a ceiling.
+#[inline(always)]
+fn chain_deadline(now: u64, asked: u64, caller_idx: usize, caller_tid: u32, server: u32) -> Result<u64, Chain> {
+    match fastcall::held(caller_idx, caller_tid) {
+        Held::Live { ceiling, .. } if !CANARY_CHAIN_OFF.load(core::sync::atomic::Ordering::Relaxed) => {
+            crate::ipc_deadline::chain(now, asked, ceiling, caller_tid, server)
+        }
+        _ => Ok(asked),
+    }
+}
+
+static CANARY_CHAIN_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `ipc-chain-canary` canary (boot only).
+pub fn canary_chain_off() {
+    CANARY_CHAIN_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// `ipc_deadline` rule 4 for the call `caller_tid` (slot `caller_idx`, the
@@ -509,6 +555,11 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
     } else {
         fastcall::accept_msg(handle, tid)
     };
+    // A call that carries a deadline: the server works under its warrant until
+    // it answers, and a call it makes meanwhile is held to its ceiling.
+    if v2.as_ref().is_some_and(|p| p.deadline != 0) {
+        fastcall::hold(idx, tid, handle);
+    }
     let d = match v2 {
         Some(p) => desc_of(&p, Some(fastcall::accept_badge(handle, tid).unwrap_or(0))),
         // A v1 call: `o` holds (caller, four words, moved capability). It has
@@ -536,6 +587,9 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
         Err(e) => return e,
     };
     let Some((caller, v2)) = fastcall::warrant_peer(handle, tid) else { return NOT_HOLDER };
+    // The ceiling of a call that carried a deadline, read before the reply is
+    // published: this reply ends the warrant the server worked under.
+    let held_to = fastcall::ceiling_of(handle).is_some();
     // A v1 caller collects four words and no capability.
     if !v2 && (nx > 0 || d.n_words as usize > WORDS) {
         return einval();
@@ -567,6 +621,11 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     match fastcall::reply_warrant(handle, tid, first_words(&p)) {
         azos_ipc::FastIpcReply::Woke { caller_tid, .. } => {
             azos_ipc::endpoint::label::enter(tid, 0);
+            if held_to {
+                if let Some((idx, _)) = azos_sched::current_task_slot() {
+                    fastcall::unhold(idx);
+                }
+            }
             azos_sched::wait::wake_fast_ipc_client_tid(caller_tid, handle);
             0
         }

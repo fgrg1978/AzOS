@@ -483,6 +483,10 @@ pub(crate) const NAMES: &[&str] = &[
     // read as v1 (no badge, four words, one capability) (ktest
     // `ipc_v2_call_carries_caps_words_and_badge`).
     "ipc-desc-as-regs",
+    // crates/core/syscall/src/ipc_v2.rs `chain_deadline`: a call made by a server
+    // working on a deadline call is not held to that call's ceiling (ktest
+    // `ipc_chain_holds_a_nested_call_to_the_ceiling`).
+    "ipc-chain-canary",
     // ipc_v2.rs `kernel_call_admitted`: a call by name that acts is made under
     // containment (ktest `kernel_named_act_call_is_refused_under_containment`).
     "kcall-contain-skip",

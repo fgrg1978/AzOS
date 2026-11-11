@@ -41,7 +41,7 @@
 //! behind the `target_os = "none"` switch, so `tests/host/ipc-fast-tests`
 //! runs its tests on the host with the substitutes at the bottom.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::port_link::{LinkSet, PortLink};
 
@@ -1656,6 +1656,175 @@ pub fn reply_warrant(handle: u64, holder: u32, words: [u64; WORDS]) -> Reply {
     out
 }
 
+// ── The deadline chain: ceiling and holding ────────────────
+
+/// Per record, beside [`BADGES`]: the absolute deadline (MONO ns) the call is
+/// held to, valid only while `gen` is the record tag's generation (a call
+/// without a deadline never writes it, and so never reads as one that has
+/// one). For a call made from outside a chain it is the deadline asked; for
+/// one made by a server working on another call it is the earlier of the
+/// deadline asked and the ceiling of that call (`azos_syscall::ipc_deadline`
+/// `effective`). Written while the record is free and published by [`call`]'s
+/// hold of the queue lock, as the badge is.
+struct Ceiling {
+    deadline: AtomicU64,
+    gen: AtomicU64,
+}
+
+static CEILINGS: [Ceiling; RECS] = [const { Ceiling { deadline: AtomicU64::new(0), gen: AtomicU64::new(NO_BADGE_GEN) } }; RECS];
+
+/// Before a v2 call by the task in slot `caller_idx` that carries a deadline:
+/// the call is held to `deadline`. [`unstamp_ceiling`] takes it back when the
+/// call is refused.
+pub fn stamp_ceiling(caller_idx: usize, deadline: u64) {
+    if !CHAIN {
+        return;
+    }
+    let (Some(r), Some(c)) = (RECORDS.get(caller_idx), CEILINGS.get(caller_idx)) else { return };
+    c.deadline.store(deadline, Ordering::Relaxed);
+    c.gen.store(tag_gen(r.tag.load(Ordering::Relaxed)), Ordering::Relaxed);
+}
+
+/// A call stamped with [`stamp_ceiling`] was refused: unstamp.
+pub fn unstamp_ceiling(caller_idx: usize) {
+    if let Some(c) = CEILINGS.get(caller_idx) {
+        c.gen.store(NO_BADGE_GEN, Ordering::Relaxed);
+    }
+}
+
+/// The ceiling of the call `handle` names: `None` for a call that carried no
+/// deadline or whose handle is stale.
+pub fn ceiling_of(handle: u64) -> Option<u64> {
+    let i = handle_rec(handle)?;
+    let c = &CEILINGS[i];
+    let g = handle_gen(handle);
+    let live = cfg!(feature = "ipc-ceiling-stale-canary") || tag_gen(rec(i).tag.load(Ordering::Acquire)) == g;
+    (c.gen.load(Ordering::Relaxed) == g && live).then(|| c.deadline.load(Ordering::Relaxed))
+}
+
+/// Kconfig `IPC_DEADLINE_CHAIN`. The host build keeps it on.
+#[cfg(target_os = "none")]
+const CHAIN: bool = azos_limits::IPC_DEADLINE_CHAIN;
+#[cfg(not(target_os = "none"))]
+const CHAIN: bool = true;
+
+/// No warrant held.
+const NO_HOLD: u64 = u64::MAX;
+
+/// Per task slot: the handle of the deadline warrant the task is working
+/// under, the last one it accepted with the descriptor form, or [`NO_HOLD`].
+/// Written by the task's own accept (and by a delegate for the thread that
+/// receives the warrant); never cleared: a handle whose generation moved on
+/// is not live, so the register-form reply path needs no store.
+static HOLDING: [AtomicU64; RECS] = [const { AtomicU64::new(NO_HOLD) }; RECS];
+
+/// Per task slot: how many deadline warrants the task holds, as a hint. It
+/// is exact when a task accepts, replies and delegates only through the
+/// descriptor form; a call that ends another way (the register-form reply, a
+/// withdrawn caller) leaves it high, and a count above one is then checked
+/// against the records ([`live_warrants`]) before it decides anything.
+static HOLDING_N: [AtomicU8; RECS] = [const { AtomicU8::new(0) }; RECS];
+
+/// What [`held`] found. Canaries: `ipc-ceiling-stale-canary` ([`ceiling_of`]
+/// does not look at the record's current generation) and
+/// `ipc-hold-count-canary` ([`held`] does not count the warrants).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Held {
+    /// The task works under no live deadline warrant.
+    None,
+    /// It holds more than one: no ceiling is safe to inherit.
+    Ambiguous,
+    /// It works under the warrant `handle`, whose call is held to `ceiling`.
+    Live { handle: u64, ceiling: u64 },
+}
+
+/// Is `handle` an unanswered call whose reply warrant `holder` holds?
+#[inline(always)]
+fn warrant_held_by(handle: u64, holder: u32) -> bool {
+    let Some(i) = handle_rec(handle) else { return false };
+    let r = rec(i);
+    let t = r.tag.load(Ordering::Acquire);
+    tag_state(t) == S_ACCEPTED && tag_gen(t) == handle_gen(handle) && r.server.load(Ordering::Relaxed) == holder
+}
+
+/// How many unanswered calls with a ceiling `holder` holds the warrant of.
+/// A pass over the records; asked only when the hint says more than one.
+#[cold]
+fn live_warrants(holder: u32) -> u8 {
+    let mut n = 0u8;
+    for (i, r) in RECORDS.iter().enumerate() {
+        let t = r.tag.load(Ordering::Acquire);
+        if tag_state(t) == S_ACCEPTED
+            && r.server.load(Ordering::Relaxed) == holder
+            && CEILINGS[i].gen.load(Ordering::Relaxed) == tag_gen(t)
+        {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+/// The task in slot `slot` (TID `holder`) accepted the call `handle` with the
+/// descriptor form, and it carries a deadline: it works under that warrant
+/// from now on.
+pub fn hold(slot: usize, holder: u32, handle: u64) {
+    if !CHAIN {
+        return;
+    }
+    let (Some(h), Some(n)) = (HOLDING.get(slot), HOLDING_N.get(slot)) else { return };
+    let was = n.load(Ordering::Relaxed);
+    h.store(handle, Ordering::Release);
+    n.store(if was == 0 { 1 } else { live_warrants(holder).max(1) }, Ordering::Relaxed);
+}
+
+/// The task in slot `slot` answered a deadline call through the descriptor
+/// form: one warrant fewer.
+pub fn unhold(slot: usize) {
+    if let Some(n) = HOLDING_N.get(slot) {
+        let _ = n.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+    }
+}
+
+/// The warrant `handle` moved from the task in slot `from` to the one in
+/// slot `to` (TID `to_tid`): `to` works under it now.
+pub fn move_hold(from: usize, to: usize, to_tid: u32, handle: u64) {
+    if ceiling_of(handle).is_none() {
+        return;
+    }
+    unhold(from);
+    hold(to, to_tid, handle);
+}
+
+/// The warrant the task in slot `slot` (TID `holder`) works under: what a
+/// call it makes is held to. One load when it never accepted a deadline call.
+#[inline(always)]
+pub fn held(slot: usize, holder: u32) -> Held {
+    if !CHAIN {
+        return Held::None;
+    }
+    match HOLDING.get(slot) {
+        Some(h) if h.load(Ordering::Acquire) != NO_HOLD => held_slow(slot, holder),
+        _ => Held::None,
+    }
+}
+
+#[inline(never)]
+fn held_slow(slot: usize, holder: u32) -> Held {
+    let handle = HOLDING[slot].load(Ordering::Acquire);
+    if !warrant_held_by(handle, holder) {
+        return Held::None;
+    }
+    let Some(ceiling) = ceiling_of(handle) else { return Held::None };
+    if HOLDING_N[slot].load(Ordering::Relaxed) > 1 && !cfg!(feature = "ipc-hold-count-canary") {
+        let n = live_warrants(holder);
+        HOLDING_N[slot].store(n, Ordering::Relaxed);
+        if n > 1 {
+            return Held::Ambiguous;
+        }
+    }
+    Held::Live { handle, ceiling }
+}
+
 // ── The v2 message beyond the record's four words ────────────
 
 /// Kconfig `IPC_MSG_INLINE_WORDS`: inline words one v2 message carries.
@@ -1993,6 +2162,15 @@ mod tests {
         }
         for d in DEPOSIT.iter() {
             d.store(NO_DEPOSIT, Ordering::Relaxed);
+        }
+        for h in HOLDING.iter() {
+            h.store(NO_HOLD, Ordering::Relaxed);
+        }
+        for n in HOLDING_N.iter() {
+            n.store(0, Ordering::Relaxed);
+        }
+        for c in CEILINGS.iter() {
+            c.gen.store(NO_BADGE_GEN, Ordering::Relaxed);
         }
         CANARY_NO_PEER_DIED.store(false, Ordering::Relaxed);
         CANARY_REPLY_TWICE.store(false, Ordering::Relaxed);
@@ -2403,6 +2581,129 @@ mod tests {
         assert_eq!(delegate(h, OTHER, WORKER, |_| true, |_| {}), Delegated::Refused, "an answered call takes no delegate");
         assert_eq!(DELEGATED.load(Ordering::Relaxed), 0);
         assert_eq!(collect(h, tid), Collected::Reply(RSP, NO_DONEE));
+    }
+
+    // ── The deadline chain: ceiling and holding ───────────────
+
+    const D1: u64 = 5_000_000;
+    const D2: u64 = 7_000_000;
+    const WORKER_IDX: usize = 12;
+
+    /// A deadline call by client `i`: stamped with `ceiling`, queued, accepted
+    /// with the descriptor form and held, as `ipc_v2` does. Its handle.
+    fn deadline_call(i: usize, ceiling: u64) -> u64 {
+        let (idx, tid) = client(i);
+        stamp_ceiling(idx, ceiling);
+        let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, SERVER).unwrap();
+        let a = accept_v2(SERVER_IDX, SERVER).unwrap();
+        assert_eq!(a.0, h);
+        hold(SERVER_IDX, SERVER, h);
+        h
+    }
+
+    /// **The ceiling belongs to its call**: readable by the handle while the
+    /// call is open, gone when the record moves to the next call, and never
+    /// there for a call that carried no deadline.
+    ///
+    /// **Canary.** Make `ceiling_of` skip the generation test: the second and
+    /// the third assertion go red.
+    #[test]
+    fn a_ceiling_is_the_ceiling_of_its_call_only() {
+        let _e = env();
+        let (idx, tid) = client(0);
+        let h = deadline_call(0, D1);
+        assert_eq!(ceiling_of(h), Some(D1));
+        assert!(matches!(reply_warrant(h, SERVER, RSP), Reply::Woke { .. }));
+        assert_eq!(collect(h, tid), Collected::Reply(RSP, NO_DONEE));
+        assert_eq!(ceiling_of(h), None, "the record was freed: the handle is stale");
+        let h2 = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, SERVER).unwrap();
+        let _ = accept_v2(SERVER_IDX, SERVER).unwrap();
+        assert_eq!(ceiling_of(h2), None, "a call with no deadline has no ceiling, not the last one's");
+        // A refused call is unstamped.
+        stamp_ceiling(idx, D2);
+        unstamp_ceiling(idx);
+        assert!(matches!(reply_warrant(h2, SERVER, RSP), Reply::Woke { .. }));
+        assert_eq!(collect(h2, tid), Collected::Reply(RSP, NO_DONEE));
+        let h3 = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, SERVER).unwrap();
+        assert_eq!(ceiling_of(h3), None);
+    }
+
+    /// **A server works under the last deadline warrant it accepted, while it
+    /// is unanswered**; after its answer the warrant is not held, though
+    /// nothing cleared the slot.
+    ///
+    /// **Canary.** Make `warrant_held_by` ignore the record's state: `held`
+    /// still reports the answered call.
+    #[test]
+    fn a_server_works_under_its_unanswered_deadline_warrant() {
+        let _e = env();
+        assert_eq!(held(SERVER_IDX, SERVER), Held::None, "nothing accepted yet");
+        let h = deadline_call(0, D1);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: h, ceiling: D1 });
+        assert_eq!(held(SERVER_IDX, SERVER + 1), Held::None, "another task does not hold it");
+        assert!(matches!(reply_warrant(h, SERVER, RSP), Reply::Woke { .. }));
+        assert_eq!(held(SERVER_IDX, SERVER), Held::None, "answered: the slot is stale by itself");
+    }
+
+    /// **Two live deadline warrants make the server ambiguous**: neither
+    /// ceiling may be inherited. One answered, the other is the one.
+    ///
+    /// **Canary.** Make `held_slow` skip the count: the first assertion reports
+    /// the second warrant's ceiling for work that may belong to the first.
+    #[test]
+    fn two_live_deadline_warrants_are_ambiguous() {
+        let _e = env();
+        let a = deadline_call(0, D1);
+        let b = deadline_call(1, D2);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Ambiguous);
+        assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
+        unhold(SERVER_IDX);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D2 });
+    }
+
+    /// **The count is a hint, not the truth**: a call that ended without a
+    /// descriptor reply (the register-form reply, a withdrawn caller) leaves it
+    /// high, and the records decide.
+    #[test]
+    fn a_count_left_high_is_checked_against_the_records() {
+        let _e = env();
+        let a = deadline_call(0, D1);
+        // Answered through the register form: no `unhold`.
+        assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
+        let b = deadline_call(1, D2);
+        assert_eq!(HOLDING_N[SERVER_IDX].load(Ordering::Relaxed), 1, "the dead warrant is not counted at the hold");
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D2 });
+    }
+
+    /// **A warrant delegated to a worker is held by the worker**, not by the
+    /// server that gave it away.
+    ///
+    /// **Canary.** Skip the `hold` in `move_hold`: the worker works under
+    /// nothing.
+    #[test]
+    fn a_delegated_deadline_warrant_is_held_by_the_worker() {
+        let _e = env();
+        let h = deadline_call(0, D1);
+        assert_eq!(delegate(h, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
+        move_hold(SERVER_IDX, WORKER_IDX, WORKER, h);
+        assert_eq!(held(WORKER_IDX, WORKER), Held::Live { handle: h, ceiling: D1 });
+        assert_eq!(held(SERVER_IDX, SERVER), Held::None, "the server no longer holds the warrant");
+        assert!(matches!(reply_warrant(h, WORKER, RSP), Reply::Woke { .. }));
+        assert_eq!(held(WORKER_IDX, WORKER), Held::None);
+    }
+
+    /// **A holder that dies releases the warrant**: its caller is completed
+    /// `-EPEERDIED` and no live warrant is left for a task that reuses the slot.
+    #[test]
+    fn a_dead_holders_warrant_is_not_live() {
+        let _e = env();
+        let (_, tid) = client(0);
+        let h = deadline_call(0, D1);
+        assert_eq!(delegate(h, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
+        move_hold(SERVER_IDX, WORKER_IDX, WORKER, h);
+        assert_eq!(release_holder(WORKER, |_| {}), 1);
+        assert_eq!(held(WORKER_IDX, WORKER), Held::None);
+        assert_eq!(collect(h, tid), Collected::Done(PEER_DIED, NO_DONEE));
     }
 
     #[test]

@@ -273,6 +273,11 @@ subtree-gate-canary = []
 # admits every call, so no server's scheduling context is asked. The host test
 # `a_two_hop_call_is_refused_at_the_hop_that_cannot_finish` must go red.
 ipc-admit-canary = []
+# Deadline chain canary, never in a real build: `ipc_deadline::effective`
+# ignores the ceiling, so a nested call keeps whatever deadline it asks. The host
+# tests `a_nested_call_past_the_ceiling_is_refused` and
+# `a_nested_call_without_a_deadline_takes_the_ceiling` must go red.
+ipc-chain-canary = []
 # Partition scope canary, never in a real build: `block_host::scope` adds the
 # partition's start but drops the end check, so a `block` endpoint reaches
 # every sector past its partition. The host tests

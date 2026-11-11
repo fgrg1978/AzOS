@@ -118,6 +118,13 @@ Errors of `SYS_IPC_CALL`:
 | `Deadline` | the descriptor's deadline is at or before now; refused before queueing, nothing moved |
 | `RtProxy` | the caller is a real-time task and the endpoint is a proxy |
 | `Fault` | the descriptor is unreadable |
+| `-EPEERDIED`, `-EREVOKED` | the call completed without an answer |
+| `-EMSGFORM` | the server took the call with a register-form accept and the call carried more than it names; the server sees nothing and every capability the call carried is back in the caller's table |
+| `-EINVAL` | a descriptor the kernel refuses: unknown version, counts above its limits, a mode other than MOVE/DUP, flag bits other than `MSG_KEEP`, a reserved label bit, or a `clock_id` other than `ClockId::MONO` |
+| `-EDEADLINE` | the descriptor's deadline is at or before now, or, for a call a server makes while it works on a call with a deadline, the deadline of that call is; refused before queueing, nothing moved |
+| `-EADMIT` | the server's scheduling context cannot meet the deadline, or a server asked a deadline later than the call it works on; the descriptor read back holds a receipt and a counter-offer ([Deadline chains](#deadline-chains)). Refused before queueing, nothing moved |
+| `-ERTPROXY` | the caller is a real-time task and the endpoint is a proxy |
+| `-EFAULT` | the descriptor is unreadable |
 | `-1` | the capability or a transfer is refused (one code on purpose, so the refusal does not reveal which); also when the wait ran out and the call was withdrawn |
 
 The descriptor-form `SYS_IPC_REPLY` answers once, as the holder of the call's
@@ -135,6 +142,63 @@ leaves its process.
 Source: `crates/core/abi/src/syscall_nr.rs`, `crates/core/abi/src/ipc_msg.rs`,
 `crates/core/syscall/src/dispatch.rs`, `crates/core/syscall/src/ipc_v2.rs`, `crates/core/syscall/src/thread_cap.rs`,
 `crates/core/ipc/src/fastcall.rs`, `crates/core/ipc/src/ep_queue.rs`.
+
+## Deadline chains
+
+A call can carry an absolute deadline (`MsgDesc::deadline`, on `ClockId::MONO`).
+A server that is asked for work on a deadline, and needs another server for
+part of it, is the middle of a chain. The kernel makes three promises about the
+chain; each is checked before anything is queued or moved, so a refusal costs
+the caller nothing but the answer.
+
+**Admission at every hop.** The server's scheduling context decides whether it
+can finish in the time left: a server with its own reservation by its relative
+deadline, a passive server (one with a per-call budget, `call_budget_us` of its
+topology row) by that budget against the budget the caller's reservation has
+left. A refused call returns `-EADMIT` with a receipt (the id of the
+`call-admission` decision record, which `why` resolves) and a counter-offer in
+the descriptor it reads back: word 0 the receipt, word 1 the kind of the offer,
+word 2 its value, and `deadline` the deadline offered. A caller that takes the
+offer copies it into its request and calls again.
+
+| Kind | Offer |
+|---:|---|
+| 1 | a later deadline, absolute nanoseconds |
+| 2 | a budget the caller must lend, microseconds |
+| 3 | the ceiling of the call the caller is working on, absolute nanoseconds |
+
+**One deadline for the whole chain.** A task that accepts a call with a deadline
+(with the descriptor form of the accept; the register form refuses such a call)
+works under that call's reply warrant until it answers, and the kernel keeps a
+*ceiling* for the warrant: the deadline of the call. A call the task makes
+meanwhile is held to it:
+
+* with no deadline it takes the ceiling, so the next server reads the first
+  caller's deadline in the descriptor it accepts, and the call lends the first
+  caller's reservation on (the wait graph's call edge), so the chain is
+  scheduled by the one deadline;
+* with a deadline at or before the ceiling it keeps its own: a server may be
+  tighter than the call it works on;
+* with a later one it is refused, `-EADMIT` with kind 3 and the ceiling as the
+  offer. A server that takes the offer calls again; one that cannot answers
+  its own caller with its own `-EADMIT`, carrying the receipt it was given, so
+  the chain ends at the first hop that cannot finish;
+* if the ceiling itself is at or before now, the call is `-EDEADLINE`: the
+  chain is over for this hop and no offer could fit.
+
+A server forgetting to pass the deadline on is therefore safe, and one that
+inflates it is refused. The rule needs to know which warrant a task works
+under. A task that holds one live warrant with a deadline is held to its
+ceiling; one that holds none, or holds several at once (a server that accepted
+a second call before answering the first), is treated as the first caller of a
+chain: its own deadline, as before. An explicit "under this warrant" selector for
+such servers is not built; there is no server that needs it yet.
+
+The ceiling and the warrant a task works under are kernel state in `.bss`
+(`crates/core/ipc/src/ep_queue.rs`), valid by the generation of the call
+record, so a call that ends in any way leaves nothing to clean up. Kconfig
+`IPC_DEADLINE_CHAIN` switches the rule off. The register-form call and reply
+carry no deadline and are not touched.
 
 ## Derived capabilities and caveats
 

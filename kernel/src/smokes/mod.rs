@@ -169,6 +169,10 @@ mod durable_queue;
 // callers on one endpoint, the grace period before a slot is reused.
 #[cfg(feature = "ktest")]
 pub(crate) mod ipc_endpoint;
+// The deadline chain: a nested call is held to the ceiling of the call it
+// works on, three hops down.
+#[cfg(feature = "ktest")]
+pub(crate) mod ipc_chain;
 // A capability slot past its last generation.
 #[cfg(feature = "ktest")]
 pub(crate) mod cap_generation;
