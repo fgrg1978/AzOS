@@ -1925,7 +1925,6 @@ struct V2Msg {
     deadline: AtomicU64,
     clock_id: AtomicU32,
     label: AtomicU32,
-    flags: AtomicU32,
 }
 
 static V2MSGS: [V2Msg; RECS] = [const {
@@ -1937,7 +1936,6 @@ static V2MSGS: [V2Msg; RECS] = [const {
         deadline: AtomicU64::new(0),
         clock_id: AtomicU32::new(0),
         label: AtomicU32::new(0),
-        flags: AtomicU32::new(0),
     }
 }; RECS];
 
@@ -1947,6 +1945,11 @@ const REPLY_MARK: u64 = 1 << 63;
 /// [`V2Msg::counts`] bit: a register-form accept may take this request (it
 /// fits the registers: see [`stamp_msg`]).
 const FITS_REGS: u32 = 1 << 16;
+
+/// [`V2Msg::counts`] bit: the message is an answer given after its ceiling. It is
+/// `MSG_LATE` (bit 29 of the descriptor's flags, `KERNEL_FLAG_SHIFT`) in `Payload::flags`.
+const LATE_BIT: u32 = 17;
+const KERNEL_FLAG_SHIFT: u32 = 29;
 
 fn put_msg(m: &V2Msg, p: &Payload, gen: u64) {
     let nw = (p.n_words as usize).min(V2_WORDS);
@@ -1960,8 +1963,10 @@ fn put_msg(m: &V2Msg, p: &Payload, gen: u64) {
     m.deadline.store(p.deadline, Ordering::Relaxed);
     m.clock_id.store(p.clock_id, Ordering::Relaxed);
     m.label.store(p.label, Ordering::Relaxed);
-    m.flags.store(if cfg!(feature = "ipc-flag-drop-canary") { 0 } else { p.flags }, Ordering::Relaxed);
-    m.counts.store(nw as u32 | (nc as u32) << 8, Ordering::Relaxed);
+    // The one kernel flag a message carries (`MSG_LATE`, bit 29) rides in a spare bit
+    // of `counts`, so a message costs no word more.
+    let late = if cfg!(feature = "ipc-flag-drop-canary") { 0 } else { (p.flags >> KERNEL_FLAG_SHIFT) & 1 };
+    m.counts.store(nw as u32 | (nc as u32) << 8 | late << LATE_BIT, Ordering::Relaxed);
     m.gen.store(gen, Ordering::Relaxed);
 }
 
@@ -1971,7 +1976,7 @@ fn get_msg(m: &V2Msg) -> Payload {
     p.deadline = m.deadline.load(Ordering::Relaxed);
     p.clock_id = m.clock_id.load(Ordering::Relaxed);
     p.label = m.label.load(Ordering::Relaxed);
-    p.flags = m.flags.load(Ordering::Relaxed);
+    p.flags = ((c >> LATE_BIT) & 1) << KERNEL_FLAG_SHIFT;
     p.n_words = ((c & 0xff) as usize).min(V2_WORDS) as u8;
     p.n_caps = (((c >> 8) & 0xff) as usize).min(V2_CAPS) as u8;
     for (d, s) in p.words.iter_mut().zip(m.words.iter()).take(p.n_words as usize) {
