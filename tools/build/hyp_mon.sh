@@ -9,6 +9,8 @@
 # the kernel's hole is one extent and the monitor needs no runtime bss clear.
 #
 # Usage: hyp_mon.sh <isa> <out.bin> [feature,feature,...]
+# CONFIG_HYP_MON_DEVICE_GIBS (the board's Device gigabytes) is read from the
+# KCONFIG_CONFIG file when it holds it, else it is the symbol's default in Kconfig.virt.
 # Only aarch64 is implemented; riscv64 and x86_64 keep their layout and build
 # nothing until their monitor lands (ARCH_HAS_HYP_MONITOR unset there).
 set -euo pipefail
@@ -24,6 +26,14 @@ fi
 TARGET=aarch64-unknown-none-softfloat
 TGTDIR="${HYP_MON_TARGET_DIR:-${AZOS_OUT:?AZOS_OUT}/hyp-mon}"
 ELF="$TGTDIR/$TARGET/release/hyp-mon"
+GIBS=""
+if [ -n "${KCONFIG_CONFIG:-}" ] && [ -f "$KCONFIG_CONFIG" ]; then
+    GIBS="$(sed -n 's/^CONFIG_HYP_MON_DEVICE_GIBS=//p' "$KCONFIG_CONFIG")"
+fi
+# A config without the symbol has no monitor selected (a compile-only build): the symbol's own default.
+[ -n "$GIBS" ] || GIBS="$(sed -n '/^config HYP_MON_DEVICE_GIBS$/,/^config /{s/^ *default \(0x[0-9a-fA-F]*\)$/\1/p;}' config/axes/Kconfig.virt)"
+[ -n "$GIBS" ] || { echo "hyp_mon.sh: no HYP_MON_DEVICE_GIBS: Kconfig.virt has no plain default"; exit 1; }
+export AZOS_HYP_MON_DEVICE_GIBS="$GIBS"
 sel=()
 [ -n "$FEATS" ] && sel=(--features "$FEATS")
 

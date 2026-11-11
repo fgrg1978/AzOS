@@ -120,10 +120,64 @@ pub const SMMU_NESTED: u64 = 2;
 /// Streams the monitor's stream table holds (a bound, not a detected count).
 pub const SMMU_STREAMS_MAX: u64 = 256;
 /// Register window the unit needs (two 64 KiB pages) and the most the monitor
-/// maps; the unit lies below 1 GiB, where the monitor's own map is Device.
+/// maps; the unit lies in a gigabyte the monitor's own map types Device (`in_device_map`).
 pub const SMMU_WINDOW_MIN: u64 = 0x2_0000;
 pub const SMMU_WINDOW_MAX: u64 = 0x10_0000;
-pub const SMMU_DEVICE_TOP: u64 = 1 << 30;
+
+/// Gigabytes the monitor's own EL2 identity map covers: 512 blocks of 1 GiB.
+pub const IDENTITY_GIBS: u64 = 512;
+
+/// Is `[lo, hi)` wholly in gigabytes the monitor's EL2 map types Device?
+/// `device_gibs` is the build's mask (bit i: gigabyte i is Device; from
+/// `CONFIG_HYP_MON_DEVICE_GIBS`); every other gigabyte is Normal, and a gigabyte
+/// past the mask's 64 is Normal. An empty range is in no gigabyte.
+pub const fn in_device_map(lo: u64, hi: u64, device_gibs: u64) -> bool {
+    if cfg!(feature = "canary-device-map-open") { return hi <= 1 << 30; }
+    if hi <= lo { return false; }
+    let (first, last) = (lo >> 30, (hi - 1) >> 30);
+    if last >= 64 { return false; }
+    let mut g = first;
+    while g <= last {
+        if device_gibs >> g & 1 == 0 { return false; }
+        g += 1;
+    }
+    true
+}
+
+/// The level-1 block descriptor of gigabyte `gib` of the identity map: Device
+/// (`AttrIndx0`) where `device_gibs` says so, otherwise Normal write-back
+/// inner-shareable (`AttrIndx1`), which the monitor's own image and its
+/// exclusives need.
+pub const fn identity_block(gib: u64, device_gibs: u64) -> u64 {
+    let pa = gib << 30;
+    let device = if cfg!(feature = "canary-device-map-open") { gib == 0 } else { gib < 64 && device_gibs >> gib & 1 != 0 };
+    if device {
+        pa | 1 << 10 | 0b01
+    } else {
+        pa | 1 << 10 | 3 << 8 | 1 << 2 | 0b01
+    }
+}
+
+/// `CONFIG_HYP_MON_DEVICE_GIBS` as the build passes it: decimal or `0x` hex.
+/// A build-time constant: a malformed value fails the compile.
+pub const fn parse_gib_mask(s: &str) -> u64 {
+    let b = s.as_bytes();
+    let (mut i, radix) = if b.len() > 2 && b[0] == b'0' && (b[1] == b'x' || b[1] == b'X') { (2, 16) } else { (0, 10) };
+    assert!(i < b.len(), "empty HYP_MON_DEVICE_GIBS");
+    let mut v = 0u64;
+    while i < b.len() {
+        let d = match b[i] {
+            c @ b'0'..=b'9' => (c - b'0') as u64,
+            c @ b'a'..=b'f' => (c - b'a') as u64 + 10,
+            c @ b'A'..=b'F' => (c - b'A') as u64 + 10,
+            _ => panic!("HYP_MON_DEVICE_GIBS is not a number"),
+        };
+        assert!(d < radix, "HYP_MON_DEVICE_GIBS is not a number");
+        v = v * radix + d;
+        i += 1;
+    }
+    v
+}
 
 /// The pin is armed by `HFGWTR_EL2` (FEAT_FGT): `TTBR0_EL1` is not trapped.
 pub const PIN_FGT: u64 = 1;
@@ -601,11 +655,11 @@ pub fn words_to_out(w: [u64; 4]) -> [u8; KEY_LEN] {
 /// big enough for the unit and no bigger than the monitor maps, inside the
 /// Device gigabyte of the monitor's map, clear of the monitor itself; and
 /// streams the stream table holds.
-pub fn smmu_init_error(base: u64, size: u64, max_sid: u64, hole: u64, hole_end: u64) -> Option<&'static str> {
+pub fn smmu_init_error(base: u64, size: u64, max_sid: u64, hole: u64, hole_end: u64, device_gibs: u64) -> Option<&'static str> {
     if base % 4096 != 0 || size % 4096 != 0 { return Some("window not page-aligned"); }
     if !(SMMU_WINDOW_MIN..=SMMU_WINDOW_MAX).contains(&size) { return Some("window size"); }
     let Some(end) = base.checked_add(size) else { return Some("wraps") };
-    if end > SMMU_DEVICE_TOP { return Some("window not in the monitor's Device map"); }
+    if !in_device_map(base, end, device_gibs) { return Some("window not in the monitor's Device map"); }
     if base < hole_end && hole < end { return Some("window over the monitor"); }
     if max_sid >= SMMU_STREAMS_MAX { return Some("too many streams"); }
     None
@@ -642,15 +696,15 @@ pub fn smmu_attach_error(
 /// Why `its_init(its_base, rd_base, rd_stride | ncpu << 32)` is refused: 64 KiB
 /// frames on 64 KiB boundaries, redistributors a whole number of frames apart
 /// (an RD frame and its SGI frame at least), a handful of them, all below
-/// the monitor's Device gigabyte and clear of the monitor.
-pub fn its_init_error(its_base: u64, rd_base: u64, rd_stride: u64, ncpu: u64, hole: u64, hole_end: u64) -> Option<&'static str> {
+/// the monitor's Device gigabytes and clear of the monitor.
+pub fn its_init_error(its_base: u64, rd_base: u64, rd_stride: u64, ncpu: u64, hole: u64, hole_end: u64, device_gibs: u64) -> Option<&'static str> {
     const FRAME: u64 = 0x1_0000;
     if its_base % FRAME != 0 || rd_base % FRAME != 0 { return Some("frame not 64 KiB-aligned"); }
     if rd_stride < 2 * FRAME || rd_stride % FRAME != 0 { return Some("redistributor stride"); }
     if ncpu == 0 || ncpu > 64 { return Some("redistributor count"); }
     let Some(rd_end) = ncpu.checked_mul(rd_stride).and_then(|n| rd_base.checked_add(n)) else { return Some("wraps") };
     let Some(its_end) = its_base.checked_add(2 * FRAME) else { return Some("wraps") };
-    if rd_end > SMMU_DEVICE_TOP || its_end > SMMU_DEVICE_TOP { return Some("not in the monitor's Device map"); }
+    if !in_device_map(rd_base, rd_end, device_gibs) || !in_device_map(its_base, its_end, device_gibs) { return Some("not in the monitor's Device map"); }
     for (lo, hi) in [(its_base, its_end), (rd_base, rd_end)] {
         if lo < hole_end && hole < hi { return Some("window over the monitor"); }
     }
@@ -679,15 +733,33 @@ pub const fn mmio_store(esr: u64) -> Option<(u8, u8)> {
     Some((1 << ((esr >> 22) & 3), ((esr >> 16) & 0x1f) as u8))
 }
 
-/// A write of `value` the host aims at `offset` of redistributor `rd`'s first
-/// frame. `GICR_PROPBASER` and `GICR_PENDBASER` (0x70..0x7f) are never the
+/// The frame of a redistributor that holds the GICv4 virtual-LPI registers
+/// (`RD_base`, `SGI_base`, `VLPI_base`): present when the stride is four frames.
+pub const RD_VLPI_FRAME: u64 = 2;
+pub const RD_FRAME_SHIFT: u64 = 16;
+
+/// Does a redistributor `stride` apart hold a VLPI frame (GICv4 layout)?
+pub const fn rd_has_vlpi_frame(stride: u64) -> bool {
+    stride >= 4 << RD_FRAME_SHIFT
+}
+
+/// A write of `value` the host aims at `offset` bytes into redistributor `rd`
+/// (a frame number in the high bits, the register in the low 16). In the first
+/// frame `GICR_PROPBASER` and `GICR_PENDBASER` (0x70..0x7f) are never the
 /// host's to write. Only redistributor 0 has the tables the monitor
 /// programmed, so on any other the host may not turn LPIs on (`GICR_CTLR`
 /// bit 0) or use the DirectLPI registers (`SETLPIR` and `CLRLPIR` at 0x40..0x4f, `INVLPIR` and
 /// `INVALLR` at 0xa0..0xbf): the redistributor would read or write a pending
-/// table the monitor never checked.
+/// table the monitor never checked. In the VLPI frame `GICR_VPROPBASER` and
+/// `GICR_VPENDBASER` (0x70..0x7f) are no one's to write: the monitor never
+/// programs a virtual table, and the redistributor would read the address.
 pub const fn rd_write_refused(rd: u64, offset: u64, value: u64) -> bool {
     let off = offset & 0xffff;
+    let frame = offset >> RD_FRAME_SHIFT;
+    if frame == RD_VLPI_FRAME {
+        return !cfg!(feature = "canary-rd-vlpi-open") && matches!(off, 0x70..=0x7f);
+    }
+    if frame != 0 { return false; }
     if matches!(off, 0x70..=0x7f) { return true; }
     if cfg!(feature = "canary-rd-lpi-open") || rd == 0 { return false; }
     (off == 0 && value & 1 != 0) || matches!(off, 0x40..=0x4f | 0xa0..=0xbf)

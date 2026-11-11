@@ -112,6 +112,22 @@ config HYP_MONITOR
       the `.hyp` section). Derived from VIRT_SPLIT, never asked; selectable
       only where ARCH_HAS_HYP_MONITOR is set.
 
+config HYP_MON_DEVICE_GIBS
+    hex "Gigabytes of the monitor's EL2 map that are Device (bit i: gigabyte i)"
+    depends on HYP_MONITOR
+    default 0x1
+    help
+      The monitor maps physical memory 1:1 in 1 GiB blocks and types each as
+      Device or Normal. Its own image, stacks and tables, and its atomics,
+      need Normal memory; the SMMU, ITS and redistributor windows it programs
+      need Device (`smmu_init` and `its_init` refuse a window in a Normal
+      gigabyte). This is the board's memory map: 0x1 types gigabyte 0 Device
+      (QEMU virt: MMIO below 1 GiB, RAM from 1 GiB), which is where the SBC
+      SoCs put their peripherals too. A board with RAM in gigabyte 0 clears
+      bit 0 and sets the bits of the gigabytes its GIC and IOMMU lie in. A
+      gigabyte that holds both RAM and registers (the Raspberry Pi 3) cannot be
+      described by one 1 GiB block: that needs a finer map, not a mask.
+
 config HV_REQUIRE
     bool "Refuse to boot when the CPU cannot host the guests"
     depends on HV || HYP_MONITOR

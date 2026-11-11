@@ -142,7 +142,7 @@ fn ste_ptr(sid: u64) -> *mut u64 {
 /// `smmu_init`: before the lock, once.
 pub fn init(base: u64, size: u64, max_sid: u64) -> Result<u64, i64> {
     let (hole, hole_end) = super::s2::monitor_range();
-    if smmu_init_error(base, size, max_sid, hole, hole_end).is_some() {
+    if smmu_init_error(base, size, max_sid, hole, hole_end, super::mmu::DEVICE_GIBS).is_some() {
         return Err(INVALID);
     }
     LOCK.lock();

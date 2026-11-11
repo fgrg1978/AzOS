@@ -13214,6 +13214,32 @@ host_job host_canary_row "hyp: L-2 HCRX on every HCX core canary" hv-tests hyp-h
     hcrx_is_written_on_every_core_that_has_it
 host_job host_canary_row "hyp: L-1 reflection by aborted EL canary" hv-tests hyp-reflect-el1h-canary \
     a_stage2_abort_is_reflected_to_the_vector_of_the_aborted_el
+# L-3: the board's Device gigabytes (CONFIG_HYP_MON_DEVICE_GIBS) reach the
+# monitor's identity map. Two builds, mask 0x1 and 0x0: gigabyte 0's descriptor
+# in the image (IDENTITY_L1[0]) is Device (0x401) and Normal (0x705).
+hyp_device_mask_row() {
+    local label="hyp: L-3 device gigabytes reach the identity map (build)" d nm elf addr w1 w0
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    d="$AZOS_OUT/build/hyp-device-mask"; mkdir -p "$d"
+    nm="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-nm"
+    elf="$AZOS_OUT/target/hyp-device-mask/aarch64-unknown-none-softfloat/release/hyp-mon"
+    for m in 1 0; do
+        printf 'CONFIG_HYP_MON_DEVICE_GIBS=0x%s\n' "$m" >"$d/m$m.config"
+        KCONFIG_CONFIG="$d/m$m.config" HYP_MON_TARGET_DIR="$AZOS_OUT/target/hyp-device-mask" \
+            bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$d/m$m.bin" >/dev/null 2>&1 \
+            || { bad; echo "      the monitor did not build with mask 0x$m"; return; }
+        addr="$("$nm" "$elf" | awk '$3 == "IDENTITY_L1" { print $1 }')"
+        eval "w$m=\$(python3 -I -c 'import sys; print(hex(int.from_bytes(open(sys.argv[1], \"rb\").read()[int(sys.argv[2], 16):][:8], \"little\")))' \"$d/m$m.bin\" \"$addr\")"
+    done
+    if [ "$w1" = 0x401 ] && [ "$w0" = 0x705 ]; then ok
+    else bad; echo "      IDENTITY_L1[0] is $w1 with mask 0x1 (want 0x401) and $w0 with 0x0 (want 0x705)"; fi
+}
+host_job hyp_device_mask_row
+host_job host_canary_row "hyp: L-3 device map canary" hv-tests canary-device-map-open \
+    the_device_gigabytes_come_from_the_boards_mask_not_from_the_monitor
+host_job host_canary_row "hyp: L-4 VLPI frame pointers canary" hv-tests canary-rd-vlpi-open \
+    the_vlpi_frame_of_a_gicv4_redistributor_has_no_table_pointer_the_host_may_write
 host_job host_canary_row "perm: vdso mprotect canary (host)" syscall-tests vdso-write-canary \
     mprotect_never_makes_the_vdso_writable
 # A Linux module loads only from the signed build-time digest table: the

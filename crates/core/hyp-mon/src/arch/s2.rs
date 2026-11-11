@@ -16,7 +16,7 @@ use crate::state::{SpinLock, HYP};
 use azos_hyp_api::{
     bump_tables, cause, guard_error, latch_after, lock_desc_error, text_site_error, Guarded, Kind, LockDesc, TextSite, DENIED,
     GUARD_RANGES_MAX, INVALID, INV_EL1_EXEC_TEXT_ONLY, INV_GUARDED, INV_HOST_S2, INV_IMAGE_RO, INV_RO_DATA,
-    LOCK_RAM_MAX, NOT_SUPPORTED, OK, TEXT_SITES_MAX,
+    LOCK_RAM_MAX, NOT_SUPPORTED, OK, RD_FRAME_SHIFT, RD_VLPI_FRAME, TEXT_SITES_MAX, rd_has_vlpi_frame,
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 use stage2::{ExecOnly, MemType, S2Attrs, Stage2, TableMem, VtcrConfig};
@@ -189,7 +189,7 @@ fn install(vttbr: u64, vtcr: u64) {
 const TEXT: S2Attrs = S2Attrs { read: true, write: cfg!(feature = "hyp-text-rw-canary"), exec: true, mem: MemType::NormalWb, only: ExecOnly::El1 };
 const RODATA: S2Attrs = S2Attrs { read: true, write: false, exec: false, mem: MemType::NormalWb, only: ExecOnly::Both };
 const USER_RAM: S2Attrs = S2Attrs { read: true, write: true, exec: true, mem: MemType::NormalWb, only: ExecOnly::El0 };
-/// A redistributor's first frame: readable, a write traps to `its::rd_write`.
+/// A redistributor's first frame (and its GICv4 VLPI frame): readable, a write traps to `its::rd_write`.
 const RD_RO: S2Attrs = S2Attrs { read: true, write: false, exec: false, mem: MemType::DeviceNgnre, only: ExecOnly::Both };
 const RO_DATA_RW: S2Attrs = S2Attrs { read: true, write: true, exec: false, mem: MemType::NormalWb, only: ExecOnly::Both };
 
@@ -287,7 +287,7 @@ fn lock_locked(desc_pa: u64) -> i64 {
         }
     }
     // The ITS is the monitor's alone: its control frame goes, and each
-    // redistributor's first frame is read-only (`its::rd_write` carries out a
+    // redistributor's first frame (and VLPI frame, on a GICv4 layout) is read-only (`its::rd_write` carries out a
     // write that is not an LPI table pointer).
     let (ilo, ihi) = super::its::ctl_window();
     let (rd, stride, ncpu) = super::its::rd_frames();
@@ -300,10 +300,15 @@ fn lock_locked(desc_pa: u64) -> i64 {
     }
     if !cfg!(feature = "hyp-rd-open-canary") {
         for cpu in 0..ncpu {
-            let mut q = rd + cpu * stride;
-            while q < rd + cpu * stride + 0x1_0000 {
-                if s2.split_to_page(q, &mut |_| ()).is_err() || s2.set_page_attrs(q, RD_RO).is_err() { return fail(cause::LOCK_RD_FRAMES); }
-                q += stage2::S2_PAGE;
+            let first = rd + cpu * stride;
+            let vlpi = first + (RD_VLPI_FRAME << RD_FRAME_SHIFT);
+            for base in [first, vlpi] {
+                if base == vlpi && !rd_has_vlpi_frame(stride) { continue; }
+                let mut q = base;
+                while q < base + 0x1_0000 {
+                    if s2.split_to_page(q, &mut |_| ()).is_err() || s2.set_page_attrs(q, RD_RO).is_err() { return fail(cause::LOCK_RD_FRAMES); }
+                    q += stage2::S2_PAGE;
+                }
             }
         }
     }

@@ -20,7 +20,7 @@ mod fmt;
 
 use crate::state::{SpinLock, HYP};
 use azos_hyp_api::{
-    its_init_error, its_vector_error, mmio_store, rd_write_refused, Kind, DENIED, INVALID, INV_ITS, ITS_DEVICES_MAX,
+    its_init_error, its_vector_error, mmio_store, rd_has_vlpi_frame, rd_write_refused, RD_FRAME_SHIFT, RD_VLPI_FRAME, Kind, DENIED, INVALID, INV_ITS, ITS_DEVICES_MAX,
     ITS_EVENTS_MAX, NOT_SUPPORTED, OK,
 };
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -122,7 +122,7 @@ fn drain(st: &mut State) -> bool {
 pub fn init(its_base: u64, rd_base: u64, a3: u64) -> i64 {
     let (stride, ncpu) = (a3 & 0xffff_ffff, a3 >> 32);
     let (hole, hole_end) = super::s2::monitor_range();
-    if its_init_error(its_base, rd_base, stride, ncpu, hole, hole_end).is_some() {
+    if its_init_error(its_base, rd_base, stride, ncpu, hole, hole_end, super::mmu::DEVICE_GIBS).is_some() {
         return INVALID;
     }
     LOCK.lock();
@@ -264,7 +264,7 @@ pub fn ctl_window() -> (u64, u64) {
     (its, its + FRAME)
 }
 
-/// The redistributors' first frames the lock makes read-only: base, stride, count.
+/// The redistributors' first frames (and, with a GICv4 stride, their VLPI frames) the lock makes read-only: base, stride, count.
 pub fn rd_frames() -> (u64, u64, u64) {
     if UP.load(Ordering::Acquire) == 0 {
         return (0, 0, 0);
@@ -290,9 +290,10 @@ pub fn rd_write(regs: *mut u64, esr: u64, ipa: u64) -> bool {
     }
     // SAFETY: written once, before `UP`.
     let st = unsafe { &*core::ptr::addr_of!(ST) };
-    let in_frame = ipa >= st.rd
-        && (ipa - st.rd) / st.stride < st.ncpu
-        && (ipa - st.rd) % st.stride < FRAME;
+    let in_frame = ipa >= st.rd && (ipa - st.rd) / st.stride < st.ncpu && {
+        let frame = (ipa - st.rd) % st.stride >> RD_FRAME_SHIFT;
+        frame == 0 || (frame == RD_VLPI_FRAME && rd_has_vlpi_frame(st.stride))
+    };
     let Some((size, rt)) = mmio_store(esr).filter(|_| in_frame) else { return false };
     // SAFETY: `regs` holds x0..x30 as the vector saved them; Rt 31 is XZR.
     let value = if rt == 31 { 0 } else { unsafe { *regs.add(rt as usize) } };

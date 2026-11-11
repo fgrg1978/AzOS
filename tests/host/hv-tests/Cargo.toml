@@ -62,6 +62,8 @@ canary-latch-first = ["azos_hyp_api/canary-latch-first"]
 canary-missing-inv = ["azos_hyp_api/canary-missing-inv"]
 canary-rd-lpi-open = ["azos_hyp_api/canary-rd-lpi-open"]
 canary-pool-unaligned = ["azos_hyp_api/canary-pool-unaligned"]
+canary-device-map-open = ["azos_hyp_api/canary-device-map-open"]
+canary-rd-vlpi-open = ["azos_hyp_api/canary-rd-vlpi-open"]
 
 [profile.release]
 overflow-checks = true

@@ -4,9 +4,9 @@
 //!
 //! The identity map is one level-1 table of 512 × 1 GiB blocks, baked into the
 //! image as a `const`: a 1:1 map's descriptors do not depend on the load
-//! address, so no PE has to build it and no pre-MMU atomic is needed. Index 0
-//! (the device gigabyte on QEMU virt and the SBC SoCs) is Device, the rest
-//! Normal write-back inner-shareable. The entry stub (`entry.rs`) loads it and
+//! address, so no PE has to build it and no pre-MMU atomic is needed. The
+//! gigabytes `DEVICE_GIBS` names (the build's board memory map; gigabyte 0 on
+//! QEMU virt) are Device, the rest Normal write-back inner-shareable. The entry stub (`entry.rs`) loads it and
 //! turns the MMU on; this module grants EL1 back to the kernel.
 
 use super::ptcheck::PeSlots;
@@ -18,16 +18,17 @@ use azos_hyp_api::{INV_EL2_MMU, INV_HOST_S2, INV_PSCI};
 pub const TCR_EL2: u64 =
     25 | (1 << 8) | (1 << 10) | (3 << 12) | (0 << 14) | (2 << 16) | (1 << 23) | (1 << 31);
 
+/// Which gigabytes of the identity map are Device: the build's
+/// `CONFIG_HYP_MON_DEVICE_GIBS` (tools/build/hyp_mon.sh passes it), a property
+/// of the board's memory map. A gigabyte the monitor itself runs in must not be
+/// one: its exclusives need Normal memory.
+pub const DEVICE_GIBS: u64 = azos_hyp_api::parse_gib_mask(env!("AZOS_HYP_MON_DEVICE_GIBS"));
+
 const fn identity() -> [u64; 512] {
     let mut t = [0u64; 512];
     let mut i = 0usize;
     while i < 512 {
-        let pa = (i as u64) << 30;
-        t[i] = if i == 0 {
-            pa | (1 << 10) | 0b01 // AF, AttrIndx0 (Device), block
-        } else {
-            pa | (1 << 10) | (3 << 8) | (1 << 2) | 0b01 // AF, SH inner, AttrIndx1 (Normal), block
-        };
+        t[i] = azos_hyp_api::identity_block(i as u64, DEVICE_GIBS);
         i += 1;
     }
     t

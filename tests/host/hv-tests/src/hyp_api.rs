@@ -201,7 +201,7 @@ fn every_invariant_has_its_own_bit_and_a_name() {
 #[test]
 fn an_smmu_window_is_whole_pages_in_the_monitors_device_map_clear_of_it() {
     let (hole, hole_end) = (0x4060_0000, 0x4080_0000);
-    let e = |base, size, max_sid| smmu_init_error(base, size, max_sid, hole, hole_end);
+    let e = |base, size, max_sid| smmu_init_error(base, size, max_sid, hole, hole_end, 1);
     assert_eq!(e(0x0905_0000, 0x2_0000, 255), None, "QEMU virt's unit");
     assert_eq!(e(0x0905_0000, 0x10_0000, 0), None);
     assert!(e(0x0905_0800, 0x2_0000, 1).is_some(), "unaligned");
@@ -211,7 +211,7 @@ fn an_smmu_window_is_whole_pages_in_the_monitors_device_map_clear_of_it() {
     assert!(e(u64::MAX - 0xfff, 0x2_0000, 1).is_some(), "wrapping");
     assert!(e(0x0905_0000, 0x2_0000, SMMU_STREAMS_MAX).is_some(), "a stream the table cannot hold");
     // Inside the Device gigabyte nothing of the monitor's can be: a hole there is refused.
-    assert!(smmu_init_error(0x0905_0000, 0x2_0000, 1, 0x0906_0000, 0x0907_0000).is_some());
+    assert!(smmu_init_error(0x0905_0000, 0x2_0000, 1, 0x0906_0000, 0x0907_0000, 1).is_some());
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn a_stream_attach_names_a_stream_a_mode_and_for_stage_one_a_descriptor_in_ordin
 #[test]
 fn an_its_and_its_redistributors_are_frames_below_the_device_gigabyte_clear_of_the_monitor() {
     let (hole, hole_end) = (0x4060_0000, 0x4080_0000);
-    let e = |its, rd, stride, n| its_init_error(its, rd, stride, n, hole, hole_end);
+    let e = |its, rd, stride, n| its_init_error(its, rd, stride, n, hole, hole_end, 1);
     assert_eq!(e(0x0808_0000, 0x080a_0000, 0x2_0000, 4), None, "QEMU virt's");
     assert_eq!(e(0x0808_0000, 0x080a_0000, 0x4_0000, 64), None, "a GICv4 stride");
     assert!(e(0x0808_8000, 0x080a_0000, 0x2_0000, 4).is_some(), "ITS unaligned");
@@ -250,7 +250,7 @@ fn an_its_and_its_redistributors_are_frames_below_the_device_gigabyte_clear_of_t
     assert!(e(0x0808_0000, 0x3ffe_0000, 0x2_0000, 4).is_some(), "past the Device gigabyte");
     assert!(e(0x0808_0000, 0x0808_0000, 0x2_0000, 4).is_some(), "the ITS over the redistributors");
     assert!(e(u64::MAX - 0xffff, 0x080a_0000, 0x2_0000, 4).is_some(), "wrapping");
-    assert!(its_init_error(0x0808_0000, 0x080a_0000, 0x2_0000, 4, 0x0809_0000, 0x080b_0000).is_some(), "over the monitor");
+    assert!(its_init_error(0x0808_0000, 0x080a_0000, 0x2_0000, 4, 0x0809_0000, 0x080b_0000, 1).is_some(), "over the monitor");
 }
 
 #[test]
@@ -358,4 +358,59 @@ fn every_run_of_tables_the_pool_hands_out_is_aligned_to_its_size() {
 fn a_setup_failure_has_its_own_record_kind() {
     assert_eq!(Kind::from_u32(8), Some(Kind::SetupFailed));
     assert_eq!(Kind::from_u32(9), None);
+}
+
+#[test]
+fn the_device_gigabytes_come_from_the_boards_mask_not_from_the_monitor() {
+    // QEMU virt: MMIO in gigabyte 0, RAM from gigabyte 1.
+    assert!(in_device_map(0x0905_0000, 0x0907_0000, 0x1));
+    assert!(!in_device_map(0x3fff_0000, 0x4000_0000 + 1, 0x1), "a window that spills into a Normal gigabyte");
+    assert!(!in_device_map(0, 0, 0x1), "empty");
+    // A board with RAM at 0 and its GIC in gigabyte 8: gigabyte 0 is Normal, 8 is Device.
+    assert!(!in_device_map(0x0905_0000, 0x0907_0000, 1 << 8), "a window in a Normal gigabyte");
+    assert!(in_device_map(8 << 30, (8 << 30) + 0x20_0000, 1 << 8));
+    assert!(in_device_map(0, 2 << 30, 0b11), "several gigabytes");
+    assert!(!in_device_map(0, 2 << 30, 0b10));
+    assert!(!in_device_map(64 << 30, (64 << 30) + 0x1000, u64::MAX), "past the mask");
+    let e = |its, rd, mask| its_init_error(its, rd, 0x2_0000, 4, 0x8000_0000, 0x8010_0000, mask);
+    assert_eq!(e(0x0808_0000, 0x080a_0000, 0x1), None);
+    assert!(e(0x0808_0000, 0x080a_0000, 0x0).is_some(), "RAM at 0: not Device");
+    assert_eq!(e((8 << 30) + 0x8_0000, (8 << 30) + 0xa_0000, 1 << 8), None, "a GIC above 1 GiB");
+    assert!(smmu_init_error((8 << 30) + 0x5_0000, 0x2_0000, 1, 0x8000_0000, 0x8010_0000, 0x1).is_some());
+}
+
+#[test]
+fn the_identity_map_types_a_gigabyte_by_the_mask() {
+    const DEVICE: u64 = 1 << 10 | 0b01;
+    const NORMAL: u64 = 1 << 10 | 3 << 8 | 1 << 2 | 0b01;
+    assert_eq!(identity_block(0, 0x1), DEVICE);
+    assert_eq!(identity_block(1, 0x1), (1 << 30) | NORMAL);
+    assert_eq!(identity_block(0, 0x0), NORMAL, "RAM at 0: the monitor's own gigabyte is Normal");
+    assert_eq!(identity_block(8, 1 << 8), (8 << 30) | DEVICE);
+    assert_eq!(identity_block(70, u64::MAX), (70 << 30) | NORMAL);
+}
+
+#[test]
+fn the_mask_the_build_passes_is_parsed_whole() {
+    assert_eq!(parse_gib_mask("0x1"), 1);
+    assert_eq!(parse_gib_mask("0x101"), 0x101);
+    assert_eq!(parse_gib_mask("0XfF"), 0xff);
+    assert_eq!(parse_gib_mask("3"), 3);
+    assert_eq!(parse_gib_mask("0"), 0);
+}
+
+#[test]
+fn the_vlpi_frame_of_a_gicv4_redistributor_has_no_table_pointer_the_host_may_write() {
+    assert!(!rd_has_vlpi_frame(0x2_0000), "GICv3: RD and SGI frames only");
+    assert!(rd_has_vlpi_frame(0x4_0000), "GICv4: RD, SGI, VLPI and a reserved frame");
+    let vlpi = RD_VLPI_FRAME << RD_FRAME_SHIFT;
+    for rd in [0, 1, 7] {
+        for off in [0x70, 0x78, 0x7f] {
+            assert!(rd_write_refused(rd, vlpi | off, 1), "GICR_VPROPBASER / VPENDBASER at {off:#x} on RD {rd}");
+        }
+        for off in [0x0, 0x6c, 0x80, 0xffff] {
+            assert!(!rd_write_refused(rd, vlpi | off, 1), "the rest of the VLPI frame at {off:#x}");
+        }
+        assert!(!rd_write_refused(rd, 1 << RD_FRAME_SHIFT | 0x70, 1), "the SGI frame is not the monitor's");
+    }
 }
