@@ -45,6 +45,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         socket::clear_egress_gate_for_test();
         socket::clear_egress_level_probe_for_test();
+        socket::clear_egress_exempt_probe_for_test();
     }
 }
 
@@ -294,4 +295,43 @@ fn an_accepted_connection_is_held_to_the_owners_envelope() {
     handshake(7740, 41741, 0x4000_1000, &mss(1460), 4096);
     assert_eq!(socket::socket_accept_owned(lfd, TASK), EGRESS_REFUSED, "accept_is_refused");
     assert!(tcp::TcpHandle::accept(7740).is_none(), "the refused connection is not left to be accepted");
+}
+
+/// An IPv6 datagram socket cleared at one level is asked again when the level
+/// tightens, as an IPv4 one is. **Canary** `egress-level-cache-canary`.
+#[test]
+fn a_tighter_level_asks_again_for_an_ipv6_peer_too() {
+    let _s = begin(0);
+    let fd = socket::socket_create_owned(AF_INET6, SOCK_DGRAM, 0, TASK);
+    assert!(fd >= 0);
+    let mut a = [0u8; 16];
+    a[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    a[15] = 1;
+    let dst = socket::SockAddr6 { port: 443, addr: a };
+    assert_eq!(socket::socket_connect6_with_yield(fd, &dst, 0, || {}), 0);
+    assert_ne!(socket::socket_send(fd, b"x"), EGRESS_REFUSED);
+    let before = asked();
+    assert_ne!(socket::socket_send(fd, b"x"), EGRESS_REFUSED);
+    assert_eq!(asked(), before, "a cleared peer at the same level asks nothing");
+    *LEVEL.lock().unwrap() = 1;
+    assert_eq!(socket::socket_send(fd, b"x"), EGRESS_REFUSED, "v6_level_tightened");
+}
+
+fn exempt_everything(_fd: i32) -> bool {
+    true
+}
+
+/// The companion link's send is not cut by a level that tightens mid-stream:
+/// the probe the syscall layer installs says so. **Canary**
+/// `egress-exempt-canary`: the probe is ignored, red.
+#[test]
+fn an_exempt_socket_keeps_sending_when_the_level_tightens() {
+    let _s = begin(0);
+    let fd = udp_sock(TASK);
+    assert_eq!(socket::socket_connect(fd, &to(PRIVATE, 9), 0), 0);
+    assert_ne!(socket::socket_send(fd, b"x"), EGRESS_REFUSED);
+    *LEVEL.lock().unwrap() = 2;
+    assert_eq!(socket::socket_send(fd, b"x"), EGRESS_REFUSED, "control: not exempt, refused");
+    socket::set_egress_exempt_probe(exempt_everything);
+    assert_ne!(socket::socket_send(fd, b"x"), EGRESS_REFUSED, "the exempt link was cut");
 }

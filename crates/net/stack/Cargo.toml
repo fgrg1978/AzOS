@@ -104,6 +104,9 @@ tcp-timewait-raw-seq-canary = []
 # Canary (host suite `net-tests`): `connect` draws the ISN key with the
 # connection table held. Never in a real build.
 tcp-isn-draw-under-lock-canary = []
+# Canary (host suite `net-tests`): the companion link's exemption probe is
+# ignored, so a tighter level cuts it. Never in a real build.
+egress-exempt-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []

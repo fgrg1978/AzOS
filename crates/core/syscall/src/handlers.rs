@@ -877,7 +877,7 @@ fn companion_link_exempt(holds_grant: bool, dest: Option<V4Peer>, peer: Option<V
 
 /// May the caller write socket `fd` (a stream socket it owns) although
 /// containment is armed? Only to the companion it is connected to.
-fn contained_send_exempt(fd: u64) -> bool {
+pub fn contained_send_exempt(fd: u64) -> bool {
     holds_companion_link_grant()
         && companion_link_exempt(true, azos_net::socket::socket_peer_v4(fd as i32), companion_peer())
 }

@@ -307,6 +307,26 @@ pub fn clear_egress_level_probe_for_test() {
     EGRESS_LEVEL.clear_for_tests();
 }
 
+/// Whether the send on socket `fd` is one the syscall layer lets through
+/// whatever the envelope says: the companion link, which carries the
+/// operator's clear and must not be cut by a level that rises mid-stream.
+pub type EgressExempt = fn(fd: i32) -> bool;
+
+azos_common::ro_hook! {
+    static EGRESS_EXEMPT: EgressExempt;
+}
+
+/// Install the exemption probe (boot, once). Unset, no send is exempt.
+pub fn set_egress_exempt_probe(f: EgressExempt) {
+    EGRESS_EXEMPT.set(f);
+}
+
+/// Host tests: forget the installed exemption probe.
+#[cfg(not(target_os = "none"))]
+pub fn clear_egress_exempt_probe_for_test() {
+    EGRESS_EXEMPT.clear_for_tests();
+}
+
 fn egress_level_of(owner: u32) -> u8 {
     EGRESS_LEVEL.get().map_or(0, |f| f(owner))
 }
@@ -358,28 +378,39 @@ fn egress_ask(fd: usize, owner: u32, class: DestClass, word: u32, port: u16, cac
     if !gate(owner, class, word, port) {
         return false;
     }
-    if let Some(a) = cache {
-        let mut t = SOCKS.lock();
-        if t.sockets[fd].owner == owner {
-            t.sockets[fd].egress_to = a;
-            t.sockets[fd].egress_level = level;
-        }
+    let mut t = SOCKS.lock();
+    if t.sockets[fd].owner == owner {
+        if let Some(a) = cache { t.sockets[fd].egress_to = a; }
+        t.sockets[fd].egress_level = level;
     }
     true
 }
 
 /// The peer of a connected socket is still within what its owner's envelope
 /// reaches: the gate is asked again when the level is tighter than when the
-/// peer was cleared. A stream over IPv6 is asked at its connect only.
+/// peer was cleared. The companion link is exempt (see [`EgressExempt`]).
 fn egress_still_admitted(fd: usize) -> bool {
     if !EGRESS_GATE.is_set() {
         return true;
     }
-    let (peer, v6) = {
+    if !cfg!(feature = "egress-exempt-canary") && EGRESS_EXEMPT.get().is_some_and(|f| f(fd as i32)) {
+        return true;
+    }
+    let (peer, peer6, v6, owner, cleared_at) = {
         let t = SOCKS.lock();
-        (t.sockets[fd].remote, t.sockets[fd].v6)
+        let s = &t.sockets[fd];
+        (s.remote, s.remote6, s.v6, s.owner, s.egress_level)
     };
-    v6 || peer.port == 0 || egress_admitted_v4(fd, &peer)
+    if !v6 {
+        return peer.port == 0 || egress_admitted_v4(fd, &peer);
+    }
+    if peer6.port == 0 || owner == SOCK_OWNER_KERNEL || owner == SOCK_OWNER_NONE
+        || cfg!(feature = "egress-level-cache-canary")
+        || egress_level_of(owner) <= cleared_at
+    {
+        return true;
+    }
+    egress_admitted_v6(fd, &peer6)
 }
 
 /// May socket `fd` start talking to the IPv4 destination `dst`? Loopback and
@@ -641,8 +672,10 @@ pub fn socket_accept_owned(fd: i32, owner: u32) -> i32 {
             t.sockets[i].mcast      = [NO_GROUP; MAX_MCAST_PER_SOCKET];
             t.sockets[i].egress_to  = [0; 4];
             t.sockets[i].egress_level = 0;
-            if let Some((tcp::IpAddr::V4(a), p)) = peer {
-                t.sockets[i].remote = SockAddr { family: 2, port: p, addr: a };
+            match peer {
+                Some((tcp::IpAddr::V4(a), p)) => t.sockets[i].remote = SockAddr { family: 2, port: p, addr: a },
+                Some((tcp::IpAddr::V6(a), p)) => t.sockets[i].remote6 = SockAddr6 { port: p, addr: a },
+                None => {}
             }
             drop(t);
             // A connection a peer opened is held to the owner's envelope as a
@@ -871,6 +904,7 @@ pub fn socket_connect6_with_yield<F: FnMut()>(
     let mut t = SOCKS.lock();
     t.sockets[fd].slot = h.slot() as i32;
     t.sockets[fd].tcp  = Some(h);
+    t.sockets[fd].remote6 = *addr;
     0
 }
 

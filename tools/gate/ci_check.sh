@@ -12894,6 +12894,8 @@ host_job host_canary_row "ip: forwarded options canary" net-tests forward-ip-opt
 host_job host_canary_row "envelope: level change canary" net-tests egress-level-cache-canary a_tighter_envelope_level_asks_the_gate_again
 host_job host_canary_row "envelope: accept canary" net-tests accept-ungated-canary an_accepted_connection_is_held_to_the_owners_envelope
 host_job host_canary_row "envelope: refused accept errno canary" syscall-tests accept-refusal-canary a_refused_accept_is_eacces_not_eagain
+host_job host_canary_row "envelope: ipv6 level change canary" net-tests egress-level-cache-canary a_tighter_level_asks_again_for_an_ipv6_peer_too
+host_job host_canary_row "envelope: exempt link canary" net-tests egress-exempt-canary an_exempt_socket_keeps_sending_when_the_level_tightens
 host_job host_canary_row "estop: dead uart line canary" actuation-tests estop-line-dead-ready-canary \
     a_dead_uart_estop_line_latches_the_estop_and_an_absent_one_is_said
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops

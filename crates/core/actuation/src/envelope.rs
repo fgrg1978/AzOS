@@ -134,6 +134,12 @@ fn ask_gate(ask: Ask) -> bool {
     effect_gate::record(&e).is_ok()
 }
 
+/// The companion link's sends stay out of the envelope re-check: a level that
+/// rises mid-stream must not cut the link that carries the operator's clear.
+fn link_send_exempt(fd: i32) -> bool {
+    azos_syscall::handlers::contained_send_exempt(fd as u64)
+}
+
 /// The level the gate holds `owner`'s packets to.
 fn egress_level(owner: u32) -> u8 {
     effect_gate::level_of(owner, KIND_NET_EGRESS)
@@ -145,5 +151,6 @@ pub(crate) fn install() {
     effect_gate::set_envelope_probe(level);
     azos_net::socket::set_egress_gate(egress_gate);
     azos_net::socket::set_egress_level_probe(egress_level);
+    azos_net::socket::set_egress_exempt_probe(link_send_exempt);
     azos_common::envelope::set_ask_gate(ask_gate);
 }
