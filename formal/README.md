@@ -6,7 +6,7 @@ kinds, and they live in different places.
 | What | Where | Tool | Run by the gate |
 |---|---|---|---|
 | Bounded proofs over Rust source | inline in `crates/core/ipc/src/cap.rs` and `crates/core/ipc/src/objref.rs`, under `#[cfg(kani)]` | Kani | yes, when `cargo kani` is installed |
-| State-machine specs | `formal/tla/` | TLA+ / TLC | no |
+| State-machine specs | `formal/tla/` | TLA+ / TLC | `mm` in the gate; `cap_table`, `topology_load` by hand |
 
 The system-wide list of guarantees, with the code that enforces each one and
 the test or proof that checks it, is `formal/INVARIANTS.md`.
@@ -92,18 +92,15 @@ How each model relates to the code:
   user-space spawn is accepted before a topology is published.
 - `mm.tla` models user pages: the slot word as the only truth, the PTE and TLB
   as caches, flat COW by refcount, frames released only after the shootdown,
-  and the lock order. Its header maps each invariant to the numbered list in
-  `rfcs/c1-mm-one-model-design.md`. The `Mutant` constant injects one defect;
+  and the lock order. Its header lists each invariant (the memory model is described in
+  `Documentation/memory.md`). The `Mutant` constant injects one defect;
   each `mm_mut_*.cfg` names the invariant TLC must report on its `expect:`
-  line. The kernel-memory invariants (slab, magazines, stacks) and liveness
-  are not modelled, and `mm.tla` has no code counterpart yet, so it has no
-  rows in `INVARIANTS.md`.
+  line.
 
 The gate's `formal: TLC mm` row runs `mm.cfg` and every `mm_mut_*.cfg` when TLC
 is available: `tlc` on `PATH`, or `java -jar` on the jar named by
-`TLA2TOOLS_JAR`. Without either it prints `skip: no TLC`. The other two specs
-are not in the gate, so a change to their code counterparts is not checked
-against them automatically. To run a spec, use TLC from
+`TLA2TOOLS_JAR`. Without either it prints `skip: no TLC`. `cap_table` and
+`topology_load` are run with TLC as below. To run a spec, use TLC from
 `tla2tools.jar` (any recent TLA+ tools release; it needs a Java runtime) from
 inside `formal/tla/`:
 

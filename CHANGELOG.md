@@ -1,8 +1,8 @@
 # AzOS changelog
 
 All notable changes to AzOS are recorded here, in the format of
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged
-releases yet. The ABI crate keeps its own file,
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Releases are not
+tagged; this file records changes on the main branch. The ABI crate keeps its own file,
 [`crates/core/abi/CHANGELOG.md`](crates/core/abi/CHANGELOG.md).
 
 ## [Unreleased]
