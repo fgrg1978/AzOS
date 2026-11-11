@@ -224,6 +224,9 @@ block-bounce-plain-on-rt-canary = []
 # zero slot. The host test `a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain`,
 # run without `use-robot`, must go red.
 vdso-bind-canary = []
+# Gate canary, never in a real build: `drivetrain_command` leaves a stop half
+# unapplied when its partner wheel is refused.
+drivetrain-half-canary = []
 # Gate canary, never in a real build: a port a thread
 # creates is booked to the thread instead of its process, so the thread's
 # exit frees it under its siblings.

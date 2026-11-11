@@ -36,6 +36,14 @@ pub mod robot {
     pub fn motor_cmd_publish(_speed_l: i32, _speed_r: i32) {}
     pub fn motor_cmd_zero() {}
 
+    /// A drivetrain command as the robot crate reads it back.
+    #[derive(Clone, Copy)]
+    pub struct MotorCmd {
+        pub speed_l: i32,
+        pub speed_r: i32,
+    }
+    pub fn motor_cmd_read() -> MotorCmd { MotorCmd { speed_l: 0, speed_r: 0 } }
+
     /// No motors, nothing to halt.
     pub fn motor_halted() -> bool { false }
 

@@ -1053,7 +1053,7 @@ fn a_refused_drivetrain_effect_publishes_nothing() {
     let _ = azos_robot::shim_take_motor_cmds();
     let _right = holding(&s, 1, CapPerms::RW);
     let mut left = holding(&s, 0, CapPerms::RW);
-    assert_eq!(left.command(0, 30).code, outcome::REFUSED);
+    assert_eq!(left.command(30, 30).code, outcome::REFUSED);
     assert_eq!(azos_robot::shim_take_motor_cmds(), vec![]);
     assert_eq!(left.command(0, 0), Out::ok(()));
     assert_eq!(azos_robot::shim_take_motor_cmds(), vec![Some((0, 0))]);
@@ -1092,6 +1092,46 @@ fn a_refused_right_wheel_compensates_nothing() {
     assert_eq!(left.command(30, 30).code, outcome::REFUSED);
     assert_eq!(*LANDED.lock().unwrap(), vec![(0, true)]);
     assert_eq!(azos_robot::shim_take_motor_cmds(), vec![]);
+}
+
+/// A gate that refuses the left wheel's motion and admits everything else.
+fn refuse_left_gate(e: &MotorEffect, op: &mut dyn FnMut() -> bool) -> bool {
+    if e.wheel == 0 && !e.toward_safe {
+        return false;
+    }
+    op()
+}
+
+/// **Each half stands on its own record.** The wheel that is refused leaves
+/// the other wheel's stop applied: the stop half is published with the
+/// partner's last command unchanged, whichever side the refusal is on.
+///
+/// **Canary** (`drivetrain-half-canary`): the left stop is published only
+/// inside the right wheel's op, so a refused right leaves it unapplied.
+#[test]
+fn a_stop_half_is_applied_when_its_partner_is_refused() {
+    let _g = serial();
+    let s = scene();
+    let _right = holding(&s, 1, CapPerms::RW);
+    let mut left = holding(&s, 0, CapPerms::RW);
+
+    set_effect_gate(refuse_right_gate);
+    let _ = azos_robot::shim_take_motor_cmds();
+    assert_eq!(left.command(20, 40).code, outcome::REFUSED);
+    assert_eq!(azos_robot::shim_take_motor_cmds(), vec![]);
+    azos_robot::motor_cmd_publish(20, 40);
+    let _ = azos_robot::shim_take_motor_cmds();
+    azos_robot::motor_cmd_publish(20, 40);
+    assert_eq!(left.command(0, 30).code, outcome::REFUSED);
+    assert_eq!(azos_robot::shim_take_motor_cmds(), vec![Some((20, 40)), Some((0, 40))],
+               "the left stop must be applied with the right's last command kept");
+
+    set_effect_gate(refuse_left_gate);
+    let _ = azos_robot::shim_take_motor_cmds();
+    azos_robot::motor_cmd_publish(20, 40);
+    assert_eq!(left.command(30, 0).code, outcome::REFUSED);
+    assert_eq!(azos_robot::shim_take_motor_cmds(), vec![Some((20, 40)), Some((20, 0))],
+               "the right stop must be applied with the left's last command kept");
 }
 
 /// **One wheel is not the drivetrain**, and a percentage past 100 is refused,

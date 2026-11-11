@@ -269,6 +269,8 @@ block-bounce-plain-on-rt-canary = []
 # Mirrors azos_syscall's vdso-bind-canary in the pulled-in sensor_host.rs: a robot
 # sensor binds without the Robot domain. Off: the real behaviour.
 vdso-bind-canary = []
+# Mirrors azos_syscall's drivetrain-half-canary in the pulled-in motor_host.rs.
+drivetrain-half-canary = []
 # Mirrors azos_syscall's canary of the same name (the pulled-in
 # module_tokens.rs): a dead task's module tokens are kept.
 module-token-leak-canary = []

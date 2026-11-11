@@ -317,9 +317,12 @@ pub fn wheel_speed(id: u32, tid: u32, pct: u32) -> Result<(i32, Option<u32>), Un
 /// stops them. Neither op can fail once admitted (the loop applies the
 /// command later, under its own envelope and halt rule), so the gate never
 /// compensates, and a wheel's inverse never puts a hold on it for a command
-/// that moved nothing. A right wheel refused after the left's record leaves
-/// that record without an effect, which is harmless. The halt rule is the
-/// caller's.
+/// that moved nothing. The halt rule is the caller's.
+///
+/// Each half stands on its own record: a stop half (`toward_safe`) whose
+/// partner is refused is still published, with the partner's last command
+/// left as it was, so a refusal on one wheel never leaves the other's
+/// committed stop unapplied.
 pub fn drivetrain_command(left: i32, right: i32, tid: u32) -> Result<(), Unissued> {
     let effect = |wheel: u32, v: i32| {
         let (dir, pct) = if v < 0 { (DIR_BACKWARD, v.unsigned_abs()) } else { (DIR_FORWARD, v as u32) };
@@ -328,14 +331,32 @@ pub fn drivetrain_command(left: i32, right: i32, tid: u32) -> Result<(), Unissue
                       timing: timing_of(safe, wheel, azos_devif::motor::MotorIdl::OP_COMMAND) }
     };
     let (l, r) = (effect(0, left), effect(1, right));
-    through_gate(&l, || ((), true))?;
-    through_gate(&r, || {
-        azos_robot::motor_cmd_publish(left, right);
-        ((), true)
-    })?;
-    crate::motor_commander::note(0, tid, Some(l.pct));
-    crate::motor_commander::note(1, tid, Some(r.pct));
-    Ok(())
+    let l_res = through_gate(&l, || ((), true));
+    let r_res = match &l_res {
+        Ok(()) => through_gate(&r, || {
+            azos_robot::motor_cmd_publish(left, right);
+            ((), true)
+        }),
+        Err(e) if r.toward_safe => {
+            let _ = through_gate(&r, || {
+                azos_robot::motor_cmd_publish(azos_robot::motor_cmd_read().speed_l, right);
+                ((), true)
+            });
+            Err(*e)
+        }
+        Err(e) => Err(*e),
+    };
+    if l_res.is_ok() && r_res.is_err() && l.toward_safe {
+        #[cfg(not(feature = "drivetrain-half-canary"))]
+        azos_robot::motor_cmd_publish(left, azos_robot::motor_cmd_read().speed_r);
+    }
+    if l_res.is_ok() && (r_res.is_ok() || l.toward_safe) {
+        crate::motor_commander::note(0, tid, Some(l.pct));
+    }
+    if r_res.is_ok() || (l_res.is_err() && r.toward_safe) {
+        crate::motor_commander::note(1, tid, Some(r.pct));
+    }
+    l_res.and(r_res)
 }
 
 /// May an io_ring pass serve a `Motor` call? A wheel is a PWM duty and the

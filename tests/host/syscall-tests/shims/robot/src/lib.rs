@@ -79,16 +79,33 @@ pub fn shim_encoder_reads() -> u64 {
 /// (`crates/domains/robot/robot/src/lib.rs`); a test reads what reached it.
 static MOTOR_CMDS: std::sync::Mutex<Vec<Option<(i32, i32)>>> = std::sync::Mutex::new(Vec::new());
 
+/// The last command published, which `motor_cmd_read` answers.
+static LAST_CMD: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
+#[derive(Clone, Copy)]
+pub struct MotorCmd {
+    pub speed_l: i32,
+    pub speed_r: i32,
+}
+
+pub fn motor_cmd_read() -> MotorCmd {
+    let (speed_l, speed_r) = LAST_CMD.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or((0, 0));
+    MotorCmd { speed_l, speed_r }
+}
+
 pub fn motor_cmd_publish(speed_l: i32, speed_r: i32) {
+    LAST_CMD.lock().unwrap_or_else(|e| e.into_inner()).replace((speed_l, speed_r));
     MOTOR_CMDS.lock().unwrap_or_else(|e| e.into_inner()).push(Some((speed_l, speed_r)));
 }
 
 pub fn motor_cmd_zero() {
+    LAST_CMD.lock().unwrap_or_else(|e| e.into_inner()).replace((0, 0));
     MOTOR_CMDS.lock().unwrap_or_else(|e| e.into_inner()).push(None);
 }
 
 /// Test-only: take what reached the drivetrain's command channel.
 pub fn shim_take_motor_cmds() -> Vec<Option<(i32, i32)>> {
+    *LAST_CMD.lock().unwrap_or_else(|e| e.into_inner()) = None;
     core::mem::take(&mut *MOTOR_CMDS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
