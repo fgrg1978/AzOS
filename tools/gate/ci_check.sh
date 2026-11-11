@@ -20198,16 +20198,30 @@ CPU 5 lacks hwcap bits"
     # The deadline chain (kernel/src/smokes/ipc_chain.rs): `canary=ipc-chain-canary`
     # (a nested call is not held to the ceiling of the call its server works on:
     # ipc_chain_holds_a_nested_call_to_the_ceiling).
-    # The demonstrator (`ipc_chain_demonstrator`: loop -> filter -> actuator with a
-    # flood) is red under `canary=ipc-chain-canary` too: the actuator reads no
-    # deadline.
+    # `canary=ipc-hosted-chain-canary` (a call to a kernel-hosted endpoint or a ring call is
+    # refused by the chain again: ipc_chain_stop_lands_under_an_expired_ceiling).
+    # `canary=ipc-reg-reply-canary` (the register reply answers a call that carries a
+    # deadline: ipc_chain_register_reply_of_a_deadline_call_is_refused).
+    # `canary=ipc-cancel-notice-canary` (a withdrawn call's server is not told:
+    # ipc_chain_cancel_notice_reaches_the_server).
     # `canary=ipc-no-peer-died` also turns `ipc_chain_server_death_ends_the_warrant`
     # red (the dead server's call stays in service).
+    # The timing tests (`ipc_late_answer_says_so`, `ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget`,
+    # `ipc_chain_demonstrator`) report a skip with more than one hart: their rows run at one hart
+    # under `-icount shift=0,sleep=off` (`ktest ipc timing ...` below).
+    # The timing tests, at one hart on a deterministic clock (the timer runs on the instruction
+    # count, so the margins do not depend on the host's load). The plain row: only the tests that
+    # need a second CPU answer not ok. The canary row: the demonstrator needs the actuator to read
+    # the deadline (ipc-chain-canary), the late answer says so (ipc-late-canary), the call budget
+    # is enforced (ipc-budget-canary).
+    # Two reds at one hart that are not this feature's: a_power_read_of_a_hung_host_is_bounded (a
+    # priority-inheritance gap, fixed on f/wake-pi) and budget_exec_keeps_the_object_pages (a test
+    # bug, fixed on f/port-lane-fix). Drop the names when those branches land.
     # `canary=ipc-late-canary` (no answer is late: ipc_late_answer_says_so).
     # `canary=ipc-budget-canary` (a server's budget per call is not enforced:
     # ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget).
-    KTEST_IPC_CANARIES="canary=ipc-no-peer-died,ipc-no-senders-wipe,port-no-vanish,ipc-reply-twice,ipc-desc-as-regs,ipc-v1-takes-v2,ipc-force-slow,port-calls-none,ipc-chain-canary,ipc-late-canary,ipc-budget-canary"
-    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server ipc_late_answer_says_so ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget ipc_chain_demonstrator ipc_chain_server_death_ends_the_warrant"
+    KTEST_IPC_CANARIES="canary=ipc-no-peer-died,ipc-no-senders-wipe,port-no-vanish,ipc-reply-twice,ipc-desc-as-regs,ipc-v1-takes-v2,ipc-force-slow,port-calls-none,ipc-chain-canary,ipc-late-canary,ipc-budget-canary,ipc-hosted-chain-canary,ipc-reg-reply-canary,ipc-cancel-notice-canary"
+    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server ipc_late_answer_says_so ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget ipc_chain_demonstrator ipc_chain_server_death_ends_the_warrant ipc_chain_stop_lands_under_an_expired_ceiling ipc_chain_register_reply_of_a_deadline_call_is_refused ipc_chain_cancel_notice_reaches_the_server"
     KTEST_IPC_RESUME_CANARIES="canary=ipc-resume-off,ipc-resume-stale"
     KTEST_IPC_RESUME_CANARIED="ipc_fastpath_resumes_at_the_point ipc_fastpath_resume_point_kill ipc_fastpath_resume_point_drain ipc_fastpath_resume_point_ordinary_call"
     par "ktest ipc canary (rv)" ktest_row "ktest ipc canary (rv)" rv "" "$KTEST_IPC_CANARIED" "$KTEST_IPC_CANARIES"
@@ -21992,6 +22006,10 @@ CPU 5 lacks hwcap bits"
     # see `ktest ipc canary (rv)`.
     par "ktest ipc canary (x86)" x86_ktest_row "ktest ipc canary (x86)" "" \
         "$KTEST_IPC_CANARIED" "$KTEST_IPC_CANARIES"
+    # the timing tests at one hart on a deterministic clock: see `ktest ipc timing, -icount (rv)`.
+    par "ktest ipc timing, -icount (x86)" x86_ktest_icount_row "ktest ipc timing, -icount (x86)" "" "$KTEST_HOLD_SMP1_X86 $KTEST_IPC_TIMING_KNOWN"
+    par "ktest ipc timing canary, -icount (x86)" x86_ktest_icount_row "ktest ipc timing canary, -icount (x86)" "" \
+        "$KTEST_HOLD_SMP1_X86 $KTEST_IPC_TIMING_KNOWN $KTEST_IPC_TIMING_CANARIED" "canary=ipc-chain-canary,ipc-late-canary,ipc-budget-canary"
     # see `ktest futex canary (rv)`.
     par "ktest futex canary (x86)" x86_ktest_row "ktest futex canary (x86)" "" \
         "$KTEST_FUTEX_CANARIED" "$KTEST_FUTEX_CANARIES"
