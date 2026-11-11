@@ -39,6 +39,7 @@ fn receipts_on_the_medium() -> Vec<(u8, u8, [u64; 3])> {
     }
     let mut out = Vec::new();
     let mut keys: Vec<_> = parts.iter().filter_map(|p| azos_decision::compact_key(p).map(|(k, _)| k)).collect();
+    keys.sort();
     keys.dedup();
     for k in keys {
         let mine: Vec<&[u8]> =
