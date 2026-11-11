@@ -30,7 +30,7 @@ struct Cmds {
 }
 
 impl Runner for Cmds {
-    fn spawn(&mut self, argv: &[Vec<u8>]) -> Result<(), &'static str> {
+    fn spawn(&mut self, argv: &[Vec<u8>], _user: &[u8]) -> Result<(), &'static str> {
         *self = Cmds { started: true, ..Cmds::default() };
         match &argv[0][..] {
             b"echo" => {
@@ -106,7 +106,7 @@ fn serve_one(listener: &TcpListener, authorized: Vec<AuthKey>) -> Vec<Decision> 
         }
         while let Some(ev) = srv.pop_event() {
             match ev {
-                Event::Authenticated { .. } => sess = Some(Session::new(Cmds::default())),
+                Event::Authenticated { user, .. } => sess = Some(Session::new(Cmds::default(), user)),
                 Event::Pty { cols, rows, .. } => sess.as_mut().unwrap().on_pty(cols, rows),
                 Event::Resize { cols, rows } => sess.as_mut().unwrap().on_resize(cols, rows),
                 Event::Shell => sess.as_mut().unwrap().on_shell(),

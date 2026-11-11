@@ -86,6 +86,9 @@ device-gen-stop-refused-canary = []
 # Gate canary (syscall-tests `motor_guards`): every Motor op is charged per effect,
 # so the PID ops take no use in `khost::admit`.
 quota-motor-all-per-effect-canary = []
+# Gate canary (syscall-tests `keys_guards`): the grant to start a command as an SSH
+# user is armed with no key session open for that user.
+login-session-canary = []
 # Gate canary (syscall-tests `fs_tree_caps`): a stat, listing or statfs through a directory
 # capability does not tell the filesystem the directory's root.
 beneath-root-canary = []

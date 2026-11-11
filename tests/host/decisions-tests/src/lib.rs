@@ -429,6 +429,20 @@ mod tests {
         assert_eq!((p.rule, p.topology_row_id, p.image_hash_prefix, p.n), (Rule::PackageInstall as u8, 12, 0x1122_3344_5566_7788, [0, 2, 3]));
     }
 
+    /// The SSH server's report of a decision names the `[login.NAME]` row of
+    /// the user in the journal's record (`record_keyed_with`), under the
+    /// caller's rate-cap share, and the sealed copy carries it.
+    /// **Canary.** `canary-keyed-origin`: the origin is dropped, red.
+    #[test]
+    fn a_keyed_login_record_keeps_the_users_row() {
+        let _g = guard();
+        let origin = azos_decision::Origin { topology_row_id: 2, image_hash_prefix: 0 };
+        let id = azos_decision::record_keyed_with(Rule::Login, Verdict::Refuse, 9, 9, [6, 0, 3], origin);
+        assert_ne!(id, 0, "a login record is always kept");
+        let p = azos_decision::lookup(id).expect("the record is in the journal");
+        assert_eq!((p.rule, p.subject, p.topology_row_id, p.n), (Rule::Login as u8, 9, 2, [6, 0, 3]));
+    }
+
     /// A driver's move is a receipt: it is kept whole (with its topology
     /// row) and `why` explains it, while a move that is only an admission
     /// of another rule is not. **Canary.** Drop `Rule::Placement` from the

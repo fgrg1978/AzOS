@@ -43,6 +43,11 @@
 //! * **Commands** are the images the row may start: `TOOLBOX.ELF`'s applets,
 //!   and `COREUTIL.ELF`'s only with Kconfig `SSHD_COREUTIL_EXEC` (its row can
 //!   rewrite the volume).
+//! * **Commands run as the user who logged in** with Kconfig
+//!   `SSHD_USER_SESSION`: the server asks the kernel to arm the one-shot grant
+//!   for that user before each spawn (`keys_login_grant`) and starts the image
+//!   with `SPAWN_F_USER`, so the command's Domain is the user's. `USER=` is in
+//!   the environment either way.
 //! * **Sessions** are the principal `User` (`principal = "user"` on the row of
 //!   `SSHD.ELF`, inherited by the images it starts), so what a login does is
 //!   held to the envelope of a human's session and not a system service's.
@@ -355,9 +360,15 @@ impl Env for Host {
     }
 
     fn decision(&mut self, d: Decision) {
-        // A login is the kernel's record too: in the sealed security log.
-        if let (Rule::Login, Some(r)) = (d.rule, &d.report) {
-            let _ = sys::dev::keys_login_report(self.keys, d.verdict == Verdict::Admit, r.attempt, r.reason);
+        // A decision with a report is the kernel's record too: in the sealed
+        // security log.
+        if let Some(r) = &d.report {
+            let kind = match d.rule {
+                Rule::Login => sys::dev::keys::report_kind::KEY,
+                Rule::Kex => sys::dev::keys::report_kind::KEX,
+                Rule::Session => sys::dev::keys::report_kind::REQUEST,
+            };
+            let _ = sys::dev::keys_login_report(self.keys, kind, d.verdict == Verdict::Admit, r.attempt, r.reason, &r.user);
         }
         self.log(&d.line());
     }
@@ -462,6 +473,8 @@ fn load_keys() -> auth::Parsed {
 // ── Commands: the Runner over SYS_SPAWN_EX and two pipes ────────────────────
 
 struct Spawner {
+    /// The kernel's `keys` endpoint, which arms the grant to start a command as the user.
+    keys: u32,
     tid: u32,
     /// The pipe ends this task keeps: the command's stdin (write) and
     /// stdout/stderr (read).
@@ -476,8 +489,8 @@ struct Spawner {
 }
 
 impl Spawner {
-    const fn new() -> Self {
-        Self { tid: 0, stdin: None, stdout: None, held: [None; 2], status: None }
+    const fn new(keys: u32) -> Self {
+        Self { keys, tid: 0, stdin: None, stdout: None, held: [None; 2], status: None }
     }
 
     /// Give up the ends the command is done with. Its output end stays: what
@@ -528,7 +541,7 @@ impl Spawner {
 }
 
 impl Runner for Spawner {
-    fn spawn(&mut self, argv: &[Vec<u8>]) -> Result<(), &'static str> {
+    fn spawn(&mut self, argv: &[Vec<u8>], user: &[u8]) -> Result<(), &'static str> {
         let mut image = [0u8; path::PATH_MAX + 1];
         let il = Self::image(&argv[0], &mut image)?;
         let mut rb = ReqBuilder::new();
@@ -538,6 +551,12 @@ impl Runner for Spawner {
             }
         }
         let _ = rb.env(b"PATH=/fat");
+        let mut who = Vec::with_capacity(5 + user.len());
+        who.extend_from_slice(b"USER=");
+        who.extend_from_slice(user);
+        if !rb.env(&who) {
+            return Err("user name too long");
+        }
         rb.cwd(CWD);
         let stdin = sys::pipe::create().map_err(|_| "no pipe available")?;
         let stdout = match sys::pipe::create() {
@@ -560,9 +579,25 @@ impl Runner for Spawner {
         rb.fd(0, Fd::Handle(cap_in));
         rb.fd(1, Fd::Handle(cap_out));
         rb.fd(2, Fd::Handle(cap_out));
-        let r = rb.finish(sys::SPAWN_F_DIE_WITH_PARENT);
+        // The command is the user's session (its Domain is the user's before it
+        // runs): the kernel arms the one-shot grant for the user this task let
+        // in, and the spawn spends it.
+        let user_session = azos_limits::SSHD_USER_SESSION;
+        let mut flags = sys::SPAWN_F_DIE_WITH_PARENT;
+        if user_session {
+            if sys::dev::keys_login_grant(self.keys, user).is_err() {
+                close_all();
+                return Err("the kernel would not start a session for this user");
+            }
+            flags |= azos_abi::ushell::SPAWN_F_USER;
+        }
+        let r = rb.finish(flags);
         let tid = sys::spawn_ex(&image[..il + 1], Some(&r));
         if tid <= 0 {
+            if user_session {
+                // The grant is spent only once the spawn gets that far.
+                let _ = sys::dev::keys_login_drop(self.keys, false);
+            }
             close_all();
             return Err(match tid {
                 -13 => "not permitted (no launch grant for this image)",
@@ -707,7 +742,7 @@ fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {
             moved = true;
             match ev {
                 // The login is already a decision record (the server wrote it).
-                Event::Authenticated { .. } => sess = Some(Session::new(Spawner::new())),
+                Event::Authenticated { user, .. } => sess = Some(Session::new(Spawner::new(host.keys), user)),
                 Event::Pty { cols, rows, .. } => {
                     if let Some(s) = &mut sess {
                         s.on_pty(cols, rows);
@@ -812,10 +847,12 @@ fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {
             sys::sleep(if idle > 50 { IDLE_MS } else { BUSY_MS });
         }
     }
-    // Everything the session started goes with the connection.
+    // Everything the session started goes with the connection, and so does the
+    // kernel's record of whose session it was.
     if let Some(s) = &mut sess {
         s.on_close();
     }
+    let _ = sys::dev::keys_login_drop(host.keys, true);
     // The refusals held back are written once the connection is over.
     host.refusals_flush(sys::vdso_uptime_ms());
 }
@@ -884,6 +921,7 @@ fn main() -> ! {
     let mut cfg = Config::new(host_public, keys.keys);
     cfg.require_strict_kex = azos_limits::SSHD_REQUIRE_STRICT_KEX;
     cfg.aggregate_probes = azos_limits::SSHD_PROBE_WINDOW_MS != 0;
+    cfg.seal_refusals = azos_limits::SSHD_SEALED_REFUSALS;
     put(&format!(
         "[sshd] host key {}\n",
         lossy(&kex::fingerprint(&cfg.host_public))

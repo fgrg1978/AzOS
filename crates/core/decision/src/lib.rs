@@ -1023,7 +1023,9 @@ pub const RULES: &[RuleInfo] = &[
     RuleInfo {
         // The subject is the session the attempt was for (0 before one exists; for a session, its user root).
         // `method` is 1 password, 2 key, 3 token, 4 local console, 5 the companion link (its pre-shared link key,
-        // checked at boot: a keyless boot is refused, subject 0), `attempt` how many failed in a row, `reason`
+        // checked at boot: a keyless boot is refused, subject 0), 6 an SSH key exchange the server refused, 7 an
+        // SSH request it refused after a login (both reason 3; the record's topology row is the user's
+        // `[login.NAME]` row when one is named), `attempt` how many failed in a row, `reason`
         // 0 admitted, 1 wrong secret, 2 locked out, 3 the method is not allowed on this transport, 4 the board
         // holds no root to verify with, 5 no signed topology is loaded (no table of accounts to check). No secret is ever a number here.
         name: "login",
@@ -1902,6 +1904,14 @@ pub fn record_receipt(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -
 #[inline(always)]
 pub fn record_keyed(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64; 3]) -> u64 {
     record_full(rule, verdict, subject, bucket, n, Origin::default())
+}
+
+/// [`record_keyed`] with the subject's [`Origin`]: the SSH server's report of
+/// a login names the `[login.NAME]` row of the user it is about.
+#[inline(always)]
+pub fn record_keyed_with(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64; 3], origin: Origin) -> u64 {
+    let origin = if cfg!(feature = "canary-keyed-origin") { Origin::default() } else { origin };
+    record_full(rule, verdict, subject, bucket, n, origin)
 }
 
 /// What a caller knows of a decision's subject beyond its number: the

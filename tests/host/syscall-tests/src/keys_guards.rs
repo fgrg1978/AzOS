@@ -1086,30 +1086,130 @@ fn the_login_op_needs_exec_and_its_mask_bit() {
     tidy();
 }
 
-/// The SSH server's report of a login it decided by key: the kernel's own
-/// `login` record (method 2 key, the caller as subject), so it reaches the
-/// sealed security log. It needs `WRITE` and the mask's bit, and takes only
-/// the reasons a key login has.
+/// The SSH server's report of a decision it took: the kernel's own `login`
+/// record (method 2 key, 6 a key exchange refused, 7 a request refused, the
+/// caller as subject), so it reaches the sealed security log. It needs `WRITE`
+/// and the mask's bit, takes only the kinds and reasons the server has, and
+/// the record names the `[login.NAME]` row of the user it is about (the topology
+/// row id), none for a name the table does not list.
 ///
-/// **Canary.** Drop the record in `login_report`: no record, red.
+/// **Canary.** Drop the record in `report_in`: no record, red. Leave the row
+/// out of the origin: the row ids are red.
 #[test]
-fn the_ssh_servers_logins_are_the_kernels_records() {
+fn the_ssh_servers_decisions_are_the_kernels_records() {
+    use azos_devif::keys::report_kind::{KEX, KEY, REQUEST};
     let _g = serial();
     reset();
     let mark = azos_decision::total();
     let ssh = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), wire::SSH_OPS);
-    assert_eq!(ssh.client().login_report(1, 0, 0).unwrap(), Out::ok(()));
-    assert_eq!(ssh.client().login_report(0, 2, 1).unwrap(), Out::ok(()));
-    assert_eq!(ssh.client().login_report(1, 0, 1).unwrap(), Out::err(outcome::BAD_ARGUMENT), "admitted with a refusal's reason");
-    assert_eq!(ssh.client().login_report(0, 0, 9).unwrap(), Out::err(outcome::BAD_ARGUMENT));
+    let none = name(b"");
+    // No topology is loaded in this suite: a refusal needs none, and names no row.
+    assert_eq!(ssh.client().login_report(KEY, 0, 2, 1, none).unwrap(), Out::ok(()));
+    assert_eq!(ssh.client().login_report(KEX, 0, 0, 3, none).unwrap(), Out::ok(()));
+    assert_eq!(ssh.client().login_report(REQUEST, 0, 0, 3, name(b"alice")).unwrap(), Out::ok(()));
+    assert_eq!(ssh.client().login_report(KEY, 1, 0, 1, none).unwrap(), Out::err(outcome::BAD_ARGUMENT), "admitted with a refusal's reason");
+    assert_eq!(ssh.client().login_report(KEY, 0, 0, 9, none).unwrap(), Out::err(outcome::BAD_ARGUMENT));
+    assert_eq!(ssh.client().login_report(9, 0, 0, 3, none).unwrap(), Out::err(outcome::BAD_ARGUMENT), "no such kind");
+    assert_eq!(ssh.client().login_report(KEX, 0, 0, 1, none).unwrap(), Out::err(outcome::BAD_ARGUMENT), "a key exchange is refused as not allowed");
+    assert_eq!(ssh.client().login_report(KEX, 1, 0, 0, none).unwrap(), Out::err(outcome::BAD_ARGUMENT), "a key exchange is never admitted");
+    assert_eq!(ssh.client().login_report(KEY, 0, 0, 1, [!0, !0]).unwrap(), Out::err(outcome::BAD_ARGUMENT), "not a login name");
+    // An admitted login of a name nobody listed: refused, and recorded as the refusal it is.
+    assert_eq!(ssh.client().login_report(KEY, 1, 0, 0, name(b"mallory")).unwrap(), Out::err(outcome::DENIED));
     let recs = login_records(mark);
-    assert_eq!(recs, vec![(Verdict::Admit as u8, ssh.tid, [2, 0, 0]), (Verdict::Refuse as u8, ssh.tid, [2, 2, 1])]);
+    assert_eq!(
+        recs,
+        vec![
+            (REFUSE, ssh.tid, [2, 2, 1]),
+            (REFUSE, ssh.tid, [6, 0, 3]),
+            (REFUSE, ssh.tid, [7, 0, 3]),
+            (REFUSE, ssh.tid, [2, 0, 1]),
+        ]
+    );
+    // With the table: the report names the user's row (the topology row id the
+    // record carries; `azos_decision`'s own tests hold that the origin reaches
+    // the sealed copy).
+    let rows = table();
+    assert_eq!(crate::keys::name_row(Some(&rows), &name(b"bob")), Some(2), "bob's row");
+    assert_eq!(crate::keys::name_row(Some(&rows), &name(b"alice")), Some(1), "alice's row");
+    assert_eq!(crate::keys::name_row(Some(&rows), &name(b"mallory")), Some(0), "nobody's");
+    assert_eq!(crate::keys::name_row(Some(&rows), &name(b"")), Some(0), "no user, no row");
+    assert_eq!(crate::keys::name_row(None, &name(b"bob")), Some(0), "no topology, no row");
+    assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, KEY, true, 0, 0, &name(b"bob")), Out::ok(()));
+    assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, REQUEST, false, 0, 3, &name(b"alice")), Out::ok(()));
+    assert_eq!(login_records(mark).len(), 6);
     drop(ssh);
     let signer = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), SIGNER_OPS);
-    assert!(signer.client().login_report(1, 0, 0).is_err(), "the signer's mask has no report bit");
+    assert!(signer.client().login_report(KEY, 1, 0, 0, none).is_err(), "the signer's mask has no report bit");
     drop(signer);
     let ro = Holder::new(0, IMAGE_X, 44, CapPerms::READ, wire::SSH_OPS);
-    assert_eq!(ro.client().login_report(1, 0, 0).unwrap(), Out::err(outcome::DENIED), "READ is not WRITE");
+    assert_eq!(ro.client().login_report(KEY, 1, 0, 0, none).unwrap(), Out::err(outcome::DENIED), "READ is not WRITE");
+    tidy();
+}
+
+/// **A key login arms the grant to start a command as that user, for the task
+/// that reported it and for no other user; the grant is spent once, asked for
+/// again before each command, and dropped with the session.**
+///
+/// **Canary.** `login-session-canary`: the grant is armed with no session open.
+#[test]
+fn a_key_login_arms_a_grant_for_its_own_user_once_per_command() {
+    use azos_devif::keys::report_kind::KEY;
+    let _g = serial();
+    reset();
+    at_second(100);
+    let rows = table();
+    let ssh = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), wire::SSH_OPS);
+    let grant = |tid: u32, who: &[u8]| {
+        azos_sched::set_current_task_tid(tid);
+        crate::keys::grant_in(Some(&rows), tid, &name(who))
+    };
+    assert_eq!(grant(ssh.tid, b"alice"), Out::err(outcome::DENIED), "no key session is open");
+    assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, KEY, true, 0, 0, &name(b"alice")), Out::ok(()));
+    assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1));
+    assert_eq!(crate::keys::take_login_grant(ssh.tid), Some(1));
+    assert_eq!(crate::keys::take_login_grant(ssh.tid), None, "a grant starts one command");
+    assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1), "the next command asks again");
+    assert_eq!(grant(ssh.tid, b"bob"), Out::err(outcome::DENIED), "another user's session is not this one");
+    assert_eq!(grant(ssh.tid, b"mallory"), Out::err(outcome::DENIED));
+    assert_eq!(grant(ssh.tid, b"bad name!"), Out::err(outcome::BAD_ARGUMENT));
+    let other = Holder::new(0, IMAGE_X, 45, CapPerms::READ.union(CapPerms::WRITE), wire::SSH_OPS);
+    assert_eq!(grant(other.tid, b"alice"), Out::err(outcome::DENIED), "another task never reported it");
+    // Dropped: the armed grant is gone and the session stays (a command that
+    // failed to start is not the end of the login); ended, the session goes too.
+    assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1));
+    crate::keys::drop_in(ssh.tid, false);
+    assert_eq!(crate::keys::take_login_grant(ssh.tid), None, "the armed grant was dropped");
+    assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1), "the session is still open");
+    crate::keys::drop_in(ssh.tid, true);
+    assert_eq!(grant(ssh.tid, b"alice"), Out::err(outcome::DENIED), "the session was ended");
+    drop(other);
+    at_second(0);
+    tidy();
+}
+
+/// `login_grant` needs `WRITE` and its mask bit (the SSH server's, not the
+/// signer's or the login service's); `login_drop` needs `WRITE` or `EXEC` and
+/// is in the SSH server's mask and the login service's.
+///
+/// **Canary.** Drop the right check in `login_drop`: the `READ` holder is served.
+#[test]
+fn the_grant_and_drop_ops_need_their_right_and_mask_bit() {
+    let _g = serial();
+    reset();
+    let ssh = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), wire::SSH_OPS);
+    assert_eq!(ssh.client().login_drop(1).unwrap(), Out::ok(()));
+    assert_eq!(ssh.client().login_grant(name(b"alice")).unwrap(), Out::err(outcome::DENIED), "no session (none loaded)");
+    drop(ssh);
+    let logind = Holder::new(0, IMAGE_X, 44, CapPerms::EXEC, wire::LOGIN_OPS);
+    assert_eq!(logind.client().login_drop(0).unwrap(), Out::ok(()), "the login service drops its grant");
+    assert!(logind.client().login_grant(name(b"alice")).is_err(), "the login service's mask has no grant bit");
+    drop(logind);
+    let signer = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), SIGNER_OPS);
+    assert!(signer.client().login_drop(0).is_err() && signer.client().login_grant(name(b"alice")).is_err());
+    drop(signer);
+    let ro = Holder::new(0, IMAGE_X, 44, CapPerms::READ, wire::SSH_OPS);
+    assert_eq!(ro.client().login_drop(0).unwrap(), Out::err(outcome::DENIED), "READ is neither WRITE nor EXEC");
+    assert_eq!(ro.client().login_grant(name(b"alice")).unwrap(), Out::err(outcome::DENIED));
     tidy();
 }
 

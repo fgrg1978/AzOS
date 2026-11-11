@@ -997,8 +997,19 @@ was made `wrappable`).
   against the signed topology and arms a grant. See "Console login" below.
 - **An SSH login** is `login_report` (the twelfth, `WRITE`): the SSH server says what it
   decided by public key and the kernel writes the `login` record (method 2, the server
-  as subject), so it is in the sealed security log. It grants nothing; a reason a key
-  login cannot have is `BAD_ARGUMENT`.
+  as subject), so it is in the sealed security log. The report names the user, and the
+  record names that user's `[login.NAME]` row (its topology row id; none for a name the
+  topology does not list). A key exchange the server refused (method 6) and a request it
+  refused after a login (method 7) are `login` records too (reason 3), with
+  Kconfig `SSHD_SEALED_REFUSALS`. A reason a key login cannot have is `BAD_ARGUMENT`.
+- **An SSH command runs as the user who logged in** with Kconfig `SSHD_USER_SESSION`:
+  an admitted key login also opens the server's key session of that user, and
+  `login_grant` (the thirteenth, `WRITE`) arms the one-shot grant of the server's Domain
+  for that user's root before each command, which `SPAWN_F_USER` spends as the console
+  login's does. `login_drop` (the fourteenth, `WRITE` or `EXEC`; the login service holds it
+  too) drops the armed grant and the session: at the end of a connection and for a spawn
+  that failed. The kernel checks that the user is the one of the session the same task
+  reported; it does not check the signature, which is the server's.
 - **The first user** is the SSH server: its host key is the named key `sshd.host`,
   bound to its image and derived from the board seed. The file `/fat/SSHHOST.KEY` and
   the sealing in ring 3 are gone; a compromised server can sign key exchanges (as it

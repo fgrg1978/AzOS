@@ -28,6 +28,8 @@ mem-kill-unrecorded-canary = []
 # Host canary (decisions-tests `seclog`), never in a real build: no record is
 # copied to the security ring.
 canary-no-security-copy = []
+# Gate canary (decisions-tests): `record_keyed_with` drops the origin it is given.
+canary-keyed-origin = []
 # Host canary (decisions-tests `seclog`), never in a real build: the security
 # records' bucket is the whole's alone (no subject share, no reserve,
 # microphone unpaced).

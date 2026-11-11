@@ -49,9 +49,10 @@ pub enum Read {
 
 /// The process side of a session.
 pub trait Runner {
-    /// Start the command `argv` with stdin and stdout/stderr pipes. `Err` is
-    /// the message for the client (not found, not permitted, no pipe).
-    fn spawn(&mut self, argv: &[Vec<u8>]) -> Result<(), &'static str>;
+    /// Start the command `argv` for the user `user` (the login name the client
+    /// authenticated as) with stdin and stdout/stderr pipes. `Err` is the
+    /// message for the client (not found, not permitted, no pipe).
+    fn spawn(&mut self, argv: &[Vec<u8>], user: &[u8]) -> Result<(), &'static str>;
     /// Write to the command's stdin without blocking; the bytes taken.
     fn write_stdin(&mut self, data: &[u8]) -> usize;
     /// The client's input is over: the command reads end of file.
@@ -78,6 +79,8 @@ enum State {
 /// One session.
 pub struct Session<R: Runner> {
     runner: R,
+    /// The login name the client authenticated as, handed to every command.
+    user: Vec<u8>,
     /// On the heap: the discipline holds the history and the type-ahead (about
     /// 10 KiB), and a ring-3 stack is 16 KiB.
     disc: Box<Discipline>,
@@ -158,9 +161,10 @@ fn parse(line: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
 }
 
 impl<R: Runner> Session<R> {
-    pub fn new(runner: R) -> Self {
+    pub fn new(runner: R, user: Vec<u8>) -> Self {
         Self {
             runner,
+            user,
             disc: Box::new(const { Discipline::new() }),
             state: State::Idle,
             pty: false,
@@ -387,7 +391,8 @@ impl<R: Runner> Session<R> {
         if args.is_empty() {
             return Err(("", 0));
         }
-        self.runner.spawn(&args).map_err(|m| (m, 127))?;
+        let user: &[u8] = if cfg!(feature = "sshd-user-canary") { b"" } else { &self.user };
+        self.runner.spawn(&args, user).map_err(|m| (m, 127))?;
         self.stdin.clear();
         self.cmd_eof = false;
         if self.pty {

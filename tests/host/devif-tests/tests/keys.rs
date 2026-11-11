@@ -40,6 +40,8 @@ fn the_op_constants_are_the_traits_order() {
         ("destroy", op::DESTROY),
         ("login", op::LOGIN),
         ("login_report", op::LOGIN_REPORT),
+        ("login_grant", op::LOGIN_GRANT),
+        ("login_drop", op::LOGIN_DROP),
     ];
     assert_eq!(KeysIdl::OPS.len(), want.len());
     for (name, n) in want {
@@ -80,13 +82,13 @@ fn the_ops_fit_the_message_and_only_sign_carries_a_capability() {
     assert_eq!((by("unwrap").req_words, by("wrap").rep_words), (8, 8));
 }
 
-/// The login service's mask admits `login` and nothing else: it makes, uses,
-/// wraps and destroys no key.
+/// The login service's mask admits `login` and the drop of its grant and
+/// nothing else: it makes, uses, wraps and destroys no key.
 ///
 /// **Canary.** Add an op to `LOGIN_OPS`: red.
 #[test]
 fn the_login_mask_is_login_alone() {
-    assert_eq!(LOGIN_OPS, 1u64 << op::LOGIN);
+    assert_eq!(LOGIN_OPS, 1u64 << op::LOGIN | 1u64 << op::LOGIN_DROP);
     assert_eq!(LOGIN_OPS & SIGNER_OPS, 0, "the signer cannot log anyone in, the login service cannot sign");
     // header + the user's name (2 words) + the credential (4 words) = 7 words;
     // status + outcome + the root.

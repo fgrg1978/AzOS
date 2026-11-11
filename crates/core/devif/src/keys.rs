@@ -263,15 +263,42 @@ pub trait Keys {
     /// Needs `EXEC`.
     fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u32>;
 
-    /// A login over SSH that the caller decided by public key (the SSH
-    /// server: the signature verified against an authorized key, or not):
-    /// written as the kernel's own `login` decision record (`Rule::Login`,
-    /// method 2 key, the caller as subject), so it is in the sealed security
-    /// log like the console's. `admitted` non-zero: admitted; `attempt`: the
-    /// refusals in a row before it; `reason`: the record's reason (0
-    /// admitted, 1 wrong secret, 2 locked out, 3 the method is not allowed);
-    /// another reason is `BAD_ARGUMENT`. Grants nothing. Needs `WRITE`.
-    fn login_report(&mut self, admitted: u32, attempt: u32, reason: u32) -> Out<()>;
+    /// A decision the SSH server took that the kernel records as its own
+    /// `login` decision record (`Rule::Login`), so it is in the sealed
+    /// security log like the console's: `kind` is [`report_kind::KEY`] (a login
+    /// decided by public key: the signature verified against an authorized
+    /// key, or not), [`report_kind::KEX`] (a key exchange refused) or
+    /// [`report_kind::REQUEST`] (a request refused). `admitted` non-zero:
+    /// admitted (only a key login can be); `attempt`: the refusals before it on
+    /// the connection; `reason`: the record's reason (0 admitted, 1 wrong
+    /// secret, 2 locked out, 3 the method is not allowed; a key exchange or
+    /// request refusal is always 3); `user`: the login name the decision is
+    /// about (zero: none). The record names the `[login.NAME]` row of the
+    /// signed topology when `user` is listed there (its topology row id), and
+    /// nothing when it is not: a name a client made up is not recorded as
+    /// one. An admitted key login also opens the caller's session of that
+    /// user ([`Keys::login_grant`]). Another kind or reason, or an admitted
+    /// login of a name the topology does not list, is refused. Grants
+    /// nothing by itself. Needs `WRITE`.
+    fn login_report(&mut self, kind: u32, admitted: u32, attempt: u32, reason: u32, user: [u64; NAME_WORDS]) -> Out<()>;
+
+    /// Arm the one-shot grant of the caller's Domain for the user `user`, the
+    /// user of the caller's open key session ([`Keys::login_report`] admitted):
+    /// the next `SYS_SPAWN_EX` with `SPAWN_F_USER` starts an image as that
+    /// user's session and spends it, as the console login's does. The answer is
+    /// the user's root. One command, one grant: a caller that starts one image
+    /// per command asks before each. `DENIED`: no session is open for that
+    /// user (never reported admitted, another user's, dropped, or opened by
+    /// another task). `BAD_ARGUMENT`: a name that is not a login name.
+    /// `NOT_READY`: the Domain cannot hold a grant. Needs `WRITE`.
+    fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u32>;
+
+    /// Drop what the caller holds of a login: the grant of its Domain, armed
+    /// and not spent (a spawn that failed after the credential was admitted
+    /// must not leave it for a later spawn to find), and, when `end_session`
+    /// is non-zero, its open key session too (the end of a connection). Always
+    /// answers `ok` to a caller that holds `WRITE` or `EXEC`.
+    fn login_drop(&mut self, end_session: u32) -> Out<()>;
 }
 
 /// The op numbers, counted from 1 as the trait lists them: what an `OP_MASK`
@@ -289,17 +316,30 @@ pub mod op {
     pub const DESTROY: u64 = 10;
     pub const LOGIN: u64 = 11;
     pub const LOGIN_REPORT: u64 = 12;
+    pub const LOGIN_GRANT: u64 = 13;
+    pub const LOGIN_DROP: u64 = 14;
+}
+
+/// The `kind`s of [`Keys::login_report`].
+pub mod report_kind {
+    /// A login decided by public key.
+    pub const KEY: u32 = 0;
+    /// A key exchange the server refused.
+    pub const KEX: u32 = 1;
+    /// A request (channel, forwarding, subsystem) the server refused.
+    pub const REQUEST: u32 = 2;
 }
 
 /// The `OP_MASK` of a holder that opens a named key, reads its public part
 /// and signs, and does nothing else (the SSH server's host key). Bit n is op n.
 pub const SIGNER_OPS: u64 = 1 << op::GENERATE | 1 << op::PUBLIC | 1 << op::SIGN;
 
-/// The `OP_MASK` of the SSH server: the signer's ops, and the report of the
-/// logins it decides.
-pub const SSH_OPS: u64 = SIGNER_OPS | 1 << op::LOGIN_REPORT;
+/// The `OP_MASK` of the SSH server: the signer's ops, the report of the
+/// decisions it takes, the grant to start a command as the user it let in, and
+/// the drop of both.
+pub const SSH_OPS: u64 = SIGNER_OPS | 1 << op::LOGIN_REPORT | 1 << op::LOGIN_GRANT | 1 << op::LOGIN_DROP;
 
-/// The `OP_MASK` of the login service (`LOGIND.ELF`): `login` and nothing
-/// else. It holds `EXEC` on `keys` with this mask, so it cannot make, use,
+/// The `OP_MASK` of the login service (`LOGIND.ELF`): `login`, and the drop of
+/// its grant when the shell did not start, and nothing else. It holds `EXEC` on `keys` with this mask, so it cannot make, use,
 /// wrap or destroy any key.
-pub const LOGIN_OPS: u64 = 1 << op::LOGIN;
+pub const LOGIN_OPS: u64 = 1 << op::LOGIN | 1 << op::LOGIN_DROP;

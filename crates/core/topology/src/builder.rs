@@ -438,10 +438,12 @@ const RESOURCE_KEYS:       &[u8] = b"keys";
 /// crate does not depend on `azos_devif`; `tests/host/topology-tests` holds it to
 /// `azos_devif::keys::SIGNER_OPS`.
 pub const KEYS_SIGNER_OPS: u64 = 1 << 1 | 1 << 4 | 1 << 5;
-/// The SSH server's ops: the signer's, and `login_report`, the twelfth (the
-/// logins it decides, as the kernel's records). `tests/host/topology-tests`
-/// holds it to `azos_devif::keys::SSH_OPS`.
-pub const KEYS_SSH_OPS: u64 = KEYS_SIGNER_OPS | 1 << 12;
+/// The SSH server's ops: the signer's, `login_report`, the twelfth (the
+/// decisions it takes, as the kernel's records), `login_grant`, the thirteenth
+/// (the grant to start a command as the user it let in) and `login_drop`, the
+/// fourteenth. `tests/host/topology-tests` holds it to
+/// `azos_devif::keys::SSH_OPS`.
+pub const KEYS_SSH_OPS: u64 = KEYS_SIGNER_OPS | 1 << 12 | 1 << 13 | 1 << 14;
 /// The grant of a task that signs with a key the kernel keeps (`SSHD.ELF`: its
 /// host key): `READ` (the public part, the signature) and `WRITE` (to open the
 /// key) on `keys`, with an op mask that lists those three ops and
@@ -457,11 +459,11 @@ const KEYS_SIGNER: CapSpec = CapSpec {
     perms: CapPerms::RW,
     target: MaybeStr::from_bytes(RESOURCE_KEYS), transfer: false, ops: KEYS_SSH_OPS,
 };
-/// The one op of `keys` the login service may call: `login`, the eleventh op
-/// of the interface (bit n = op n, counted from 1). Restated here because this
+/// The ops of `keys` the login service may call: `login`, the eleventh op
+/// of the interface, and `login_drop`, the fourteenth (bit n = op n, counted from 1). Restated here because this
 /// crate does not depend on `azos_devif`; `tests/host/topology-tests` holds it
 /// to `azos_devif::keys::LOGIN_OPS`.
-pub const KEYS_LOGIN_OPS: u64 = 1 << 11;
+pub const KEYS_LOGIN_OPS: u64 = 1 << 11 | 1 << 14;
 /// The grant of the login service on `keys`: `EXEC` (the right `login` needs)
 /// with an op mask that lists `login` and nothing else. The task cannot make,
 /// use, wrap or destroy a key: the kernel holds every call through the

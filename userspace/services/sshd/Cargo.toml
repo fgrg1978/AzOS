@@ -21,6 +21,9 @@ sshd-log-latch-canary = []
 # server.rs `Config::refusal_report`: key exchange and session refusals carry no report
 # for the sealed log (tests/host/sshd-tests); never in a build.
 sshd-seal-canary = []
+# session.rs: a command is started for no user, not the one who logged in
+# (tests/host/sshd-tests); never in a build.
+sshd-user-canary = []
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }

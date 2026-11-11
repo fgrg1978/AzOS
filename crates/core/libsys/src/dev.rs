@@ -299,11 +299,37 @@ pub fn frame_close(ep: u32) -> Result<(), u32> {
     value(FrameClient::new(Ep(ep)).close())
 }
 
-/// Report a login the caller decided by public key to the kernel-hosted
-/// `keys` endpoint `ep` (`WRITE`), which writes its `login` record
-/// ([`azos_devif::Keys::login_report`]).
-pub fn keys_login_report(ep: u32, admitted: bool, attempt: u32, reason: u32) -> Result<(), u32> {
-    value(KeysClient::new(Ep(ep)).login_report(admitted as u32, attempt, reason))
+/// A login name in the keystore interface's words: its bytes, NUL-padded.
+/// `None` for one longer than the interface carries.
+fn name_words(user: &[u8]) -> Option<[u64; keys::NAME_WORDS]> {
+    let mut b = [0u8; 8 * keys::NAME_WORDS];
+    b.get_mut(..user.len())?.copy_from_slice(user);
+    let w = |i: usize| u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
+    Some([w(0), w(8)])
+}
+
+/// Report a decision the caller took to the kernel-hosted `keys` endpoint `ep`
+/// (`WRITE`), which writes its `login` record
+/// ([`azos_devif::Keys::login_report`]): `kind` is one of
+/// [`keys::report_kind`], `user` the login name it is about (empty: none).
+pub fn keys_login_report(ep: u32, kind: u32, admitted: bool, attempt: u32, reason: u32, user: &[u8]) -> Result<(), u32> {
+    let user = name_words(user).ok_or(outcome::BAD_ARGUMENT)?;
+    value(KeysClient::new(Ep(ep)).login_report(kind, admitted as u32, attempt, reason, user))
+}
+
+/// Arm the one-shot grant of this task's Domain for `user`, whose key login
+/// this task reported admitted ([`azos_devif::Keys::login_grant`]): the next
+/// `SPAWN_F_USER` spawn starts an image as that user's session. The root of the
+/// user.
+pub fn keys_login_grant(ep: u32, user: &[u8]) -> Result<u32, u32> {
+    let user = name_words(user).ok_or(outcome::BAD_ARGUMENT)?;
+    value(KeysClient::new(Ep(ep)).login_grant(user))
+}
+
+/// Drop this task's armed grant, and with `end_session` its open key session
+/// too ([`azos_devif::Keys::login_drop`]).
+pub fn keys_login_drop(ep: u32, end_session: bool) -> Result<(), u32> {
+    value(KeysClient::new(Ep(ep)).login_drop(end_session as u32))
 }
 
 /// Sign `msg` (1..=[`keys::SIGN_MSG_MAX`] bytes) with the key `key` of the

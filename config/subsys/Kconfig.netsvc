@@ -431,6 +431,43 @@ config SSHD_LOG_RETRY
 
       On in the presets that build the server.
 
+config SSHD_SEALED_REFUSALS
+    bool "SSH server: key exchange and session refusals go to the kernel's sealed log" if SSHD
+    depends on SSHD
+    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    help
+      The logins the server decides are the kernel's own `login` records
+      (the keys interface's login_report) and so are in the sealed security
+      log. The refusals before a login (a key exchange the server does not
+      offer, a client that does not offer strict key exchange) and the
+      requests it refuses after one (forwarding, subsystems, agent) were only
+      on the console and in the volume's log, which a session of the server
+      could change. With this option they are `login` records too (the
+      method is not allowed on this transport) and name the login row of the
+      user who asked, if any.
+
+      On in the presets that build the server.
+
+config SSHD_USER_SESSION
+    bool "SSH server: a command runs as the user who logged in (a session of that user's Domain)" if SSHD
+    depends on SSHD
+    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    help
+      Every key the signed topology lists logs in under a user name, but the
+      server's row is one principal: without this option a command started
+      by `guest` and one started by `admin` run in the server's own Domain
+      and cannot be told apart, and the kernel's sealed record of the login
+      is all there is of who it was. With it the server asks the kernel, once
+      for each command, to arm the one-shot grant for the user it let in and
+      starts the image with SPAWN_F_USER, as the console login does for the
+      shell: the command's Domain belongs to that user's root before it runs
+      one instruction. The kernel arms the grant only for the user of the
+      login this very task reported admitted and still has open, and the
+      grant lapses with LOGIN_GRANT_TTL_S. The command also has USER=name in
+      its environment, with or without this option.
+
+      On in the presets that build the server.
+
 config SSHD_COREUTIL_EXEC
     bool "SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...)" if SSHD
     depends on SSHD

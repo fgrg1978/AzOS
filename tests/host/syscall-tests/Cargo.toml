@@ -26,6 +26,9 @@ cap-denial-needs-recorder-canary = []
 # Gate canary (syscall-tests `exec_grant_tests`): a Linux module refused a place in the
 # executable space leaves no decision record.
 module-refusal-silent-canary = []
+# Mirrors azos_syscall's (the pulled-in keys.rs `grant_in`): no key session is asked for, so
+# `a_key_login_arms_a_grant_for_its_own_user_once_per_command` goes red.
+login-session-canary = []
 # Gate canary (syscall-tests `fs_tree_caps`): a stat, listing or statfs through a directory
 # capability does not tell the filesystem the directory's root.
 beneath-root-canary = []

@@ -361,6 +361,10 @@ fn bindable(who: &Principal, policy: &ks::Policy) -> bool {
 const LOGIN_METHOD_CONSOLE: u64 = 4;
 /// `Rule::Login` method 2: a key (the SSH server's report).
 const LOGIN_METHOD_KEY: u64 = 2;
+/// `Rule::Login` method 6: a key exchange the SSH server refused.
+const LOGIN_METHOD_SSH_KEX: u64 = 6;
+/// `Rule::Login` method 7: a request the SSH server refused after a login.
+const LOGIN_METHOD_SSH_REQUEST: u64 = 7;
 /// `Rule::Login` reasons (the record's table in `azos_decision`).
 const LOGIN_ADMITTED: u64 = 0;
 const LOGIN_WRONG: u64 = 1;
@@ -372,6 +376,25 @@ const LOGIN_NO_ROOT: u64 = 4;
 /// No signed topology is loaded: there is no table of accounts to say who is
 /// enrolled, which is not the same as a table with nobody in it.
 const LOGIN_NO_TOPOLOGY: u64 = 5;
+
+/// The key session the SSH server reported open: its task and the user's root.
+/// One connection is served at a time, so one is open at a time; the next
+/// admitted report replaces it, and [`Keys::login_drop`] closes it. A grant is
+/// armed only for the user of the open session, by the task that reported it.
+static KEY_SESSION: SpinLock<Option<(u32, u32)>> = SpinLock::new(None);
+
+/// The login name in the interface's words, and the row it names in `rows`
+/// (the account's place in the signed topology, 0 for none: an empty or
+/// unlisted name). `None`: not a login name.
+pub(crate) fn name_row(rows: Option<&[azos_topology::LoginSpec<'_>]>, user: &[u64; NAME_WORDS]) -> Option<u32> {
+    let name: [u8; ks::NAME_LEN] = bytes_of(user);
+    let len = name.iter().position(|&b| b == 0).unwrap_or(LOGIN_NAME_MAX);
+    if name[len..].iter().any(|&b| b != 0) || !login_name_ok(&name[..len]) {
+        return None;
+    }
+    let row = (len != 0).then(|| rows.and_then(|r| r.iter().position(|l| l.name.as_bytes() == &name[..len]))).flatten();
+    Some(row.map_or(0, |i| i as u32 + 1))
+}
 
 /// The refusals in a row of one account. The last counter is every name the
 /// topology does not list, together.
@@ -849,24 +872,113 @@ impl azos_devif::Keys for Server {
         r
     }
 
-    /// In order: the right (`WRITE`); the reason, one a key login can have.
-    fn login_report(&mut self, admitted: u32, attempt: u32, reason: u32) -> Out<()> {
+    /// In order: the right (`WRITE`); the kind and the reason (one a key login
+    /// can have, or a key exchange or request refusal's); the name; the record,
+    /// which names the user's row; the key session, for an admitted login.
+    fn login_report(&mut self, kind: u32, admitted: u32, attempt: u32, reason: u32, user: [u64; NAME_WORDS]) -> Out<()> {
         if !self.0.holds(CapPerms::WRITE) {
             self.0.deny(CapPerms::WRITE);
             return Out::err(outcome::DENIED);
         }
-        let reason = u64::from(reason);
-        let admitted = admitted != 0;
-        if reason > LOGIN_NOT_ALLOWED || admitted != (reason == LOGIN_ADMITTED) {
-            return Out::err(outcome::BAD_ARGUMENT);
+        let rows = azos_topology::get().map(|t| t.logins());
+        report_in(rows, self.0.tid, kind, admitted != 0, attempt, u64::from(reason), &user)
+    }
+
+    /// In order: the right (`WRITE`); the name; the open key session of this
+    /// task and user; the Domain's grant.
+    fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u32> {
+        if !self.0.holds(CapPerms::WRITE) {
+            self.0.deny(CapPerms::WRITE);
+            return Out::err(outcome::DENIED);
         }
-        let verdict = if admitted { Verdict::Admit } else { Verdict::Refuse };
-        // The rate cap's share is the caller's root Domain's (`NONE` for a
-        // task already gone, which no live Domain is).
-        let domain = azos_sched::idx_for_tid(self.0.tid)
-            .map_or(azos_sched::domain::NONE, |i| azos_sched::domain::root_of(azos_sched::task_domain(i)));
-        azos_decision::record_keyed(Rule::Login, verdict, self.0.tid, domain, [LOGIN_METHOD_KEY, u64::from(attempt), reason]);
+        let rows = azos_topology::get().map(|t| t.logins());
+        grant_in(rows, self.0.tid, &user)
+    }
+
+    fn login_drop(&mut self, end_session: u32) -> Out<()> {
+        if !self.0.holds(CapPerms::WRITE) && !self.0.holds(CapPerms::EXEC) {
+            self.0.deny(CapPerms::EXEC);
+            return Out::err(outcome::DENIED);
+        }
+        drop_in(self.0.tid, end_session != 0);
         Out::ok(())
+    }
+}
+
+/// The body of [`Keys::login_report`](azos_devif::Keys::login_report) once the
+/// right is known, against the accounts `rows` (the signed topology's, or a
+/// test's).
+pub(crate) fn report_in(
+    rows: Option<&[azos_topology::LoginSpec<'_>]>,
+    tid: u32,
+    kind: u32,
+    admitted: bool,
+    attempt: u32,
+    reason: u64,
+    user: &[u64; NAME_WORDS],
+) -> Out<()> {
+    use azos_devif::keys::report_kind;
+    let method = match kind {
+        report_kind::KEY => LOGIN_METHOD_KEY,
+        report_kind::KEX => LOGIN_METHOD_SSH_KEX,
+        report_kind::REQUEST => LOGIN_METHOD_SSH_REQUEST,
+        _ => return Out::err(outcome::BAD_ARGUMENT),
+    };
+    let refusal_only = kind != report_kind::KEY;
+    if reason > LOGIN_NOT_ALLOWED
+        || admitted != (reason == LOGIN_ADMITTED)
+        || (refusal_only && reason != LOGIN_NOT_ALLOWED)
+    {
+        return Out::err(outcome::BAD_ARGUMENT);
+    }
+    let Some(owner) = name_row(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
+    let verdict = if admitted { Verdict::Admit } else { Verdict::Refuse };
+    // A login admitted for a name the table does not list is the server's
+    // mistake or a table that changed under it: refused, and recorded as the
+    // refusal it is.
+    let unlisted = admitted && owner == 0;
+    let (verdict, reason) = if unlisted { (Verdict::Refuse, LOGIN_WRONG) } else { (verdict, reason) };
+    // The rate cap's share is the caller's root Domain's (`NONE` for a task
+    // already gone, which no live Domain is).
+    let domain = azos_sched::idx_for_tid(tid)
+        .map_or(azos_sched::domain::NONE, |i| azos_sched::domain::root_of(azos_sched::task_domain(i)));
+    let origin = azos_decision::Origin { topology_row_id: owner, image_hash_prefix: 0 };
+    azos_decision::record_keyed_with(Rule::Login, verdict, tid, domain, [method, u64::from(attempt), reason], origin);
+    if unlisted {
+        return Out::err(outcome::DENIED);
+    }
+    if admitted && !cfg!(feature = "login-session-canary") {
+        *KEY_SESSION.lock() = Some((tid, owner));
+    }
+    Out::ok(())
+}
+
+/// The body of [`Keys::login_grant`](azos_devif::Keys::login_grant) once the
+/// right is known.
+pub(crate) fn grant_in(rows: Option<&[azos_topology::LoginSpec<'_>]>, tid: u32, user: &[u64; NAME_WORDS]) -> Out<u32> {
+    let Some(owner) = name_row(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
+    let open = *KEY_SESSION.lock();
+    let session_ok = matches!(open, Some((t, o)) if t == tid && o == owner && owner != 0) || cfg!(feature = "login-session-canary");
+    if !session_ok {
+        return Out::err(outcome::DENIED);
+    }
+    let Some(dom) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else {
+        return Out::err(outcome::NOT_READY);
+    };
+    let until = now_s() + azos_limits::LOGIN_GRANT_TTL_S as u64;
+    if azos_sched::domain::arm_login_grant(dom, owner, until) { Out::ok(owner) } else { Out::err(outcome::NOT_READY) }
+}
+
+/// The body of [`Keys::login_drop`](azos_devif::Keys::login_drop): the grant of
+/// `tid`'s Domain, and with `end_session` the key session if it is `tid`'s.
+pub(crate) fn drop_in(tid: u32, end_session: bool) {
+    let _ = take_login_grant(tid);
+    if !end_session {
+        return;
+    }
+    let mut s = KEY_SESSION.lock();
+    if matches!(*s, Some((t, _)) if t == tid) {
+        *s = None;
     }
 }
 

@@ -7613,7 +7613,10 @@ mod mcp_row_tests {
         let bit = |name: &str| azos_devif::KeysIdl::OPS.iter().find(|o| o.name == name).map(|o| 1u64 << o.op).expect("an op of that name");
         assert_eq!(azos_devif::keys::SIGNER_OPS, bit("generate") | bit("public") | bit("sign"));
         assert_eq!(azos_topology::builder::KEYS_SSH_OPS, azos_devif::keys::SSH_OPS);
-        assert_eq!(azos_devif::keys::SSH_OPS, azos_devif::keys::SIGNER_OPS | bit("login_report"));
+        assert_eq!(
+            azos_devif::keys::SSH_OPS,
+            azos_devif::keys::SIGNER_OPS | bit("login_report") | bit("login_grant") | bit("login_drop")
+        );
     }
 
     /// **The builder's copy of the login mask is the interface's**: one op,
@@ -7624,7 +7627,7 @@ mod mcp_row_tests {
     fn the_builders_login_mask_is_the_interfaces() {
         assert_eq!(azos_topology::builder::KEYS_LOGIN_OPS, azos_devif::keys::LOGIN_OPS);
         let bit = |name: &str| azos_devif::KeysIdl::OPS.iter().find(|o| o.name == name).map(|o| 1u64 << o.op).expect("an op of that name");
-        assert_eq!(azos_devif::keys::LOGIN_OPS, bit("login"));
+        assert_eq!(azos_devif::keys::LOGIN_OPS, bit("login") | bit("login_drop"));
         assert_eq!(azos_devif::keys::LOGIN_OPS & azos_devif::keys::SIGNER_OPS, 0);
     }
 

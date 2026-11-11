@@ -11,6 +11,8 @@ use std::rc::Rc;
 #[derive(Default)]
 struct World {
     spawned: Vec<Vec<Vec<u8>>>,
+    /// The user each command was started for.
+    users: Vec<Vec<u8>>,
     stdin: Vec<u8>,
     stdin_closed: bool,
     output: VecDeque<u8>,
@@ -32,9 +34,10 @@ struct World {
 struct Fake(Rc<RefCell<World>>);
 
 impl Runner for Fake {
-    fn spawn(&mut self, argv: &[Vec<u8>]) -> Result<(), &'static str> {
+    fn spawn(&mut self, argv: &[Vec<u8>], user: &[u8]) -> Result<(), &'static str> {
         let mut w = self.0.borrow_mut();
         w.spawned.push(argv.to_vec());
+        w.users.push(user.to_vec());
         let name = argv[0].clone();
         w.stdin.clear();
         w.stdin_closed = false;
@@ -116,7 +119,7 @@ impl Runner for Fake {
 
 fn session() -> (Session<Fake>, Fake) {
     let f = Fake::default();
-    (Session::new(f.clone()), f)
+    (Session::new(f.clone(), b"root".to_vec()), f)
 }
 
 /// Run the session until it stops moving; everything it wants to send.
@@ -488,4 +491,22 @@ fn lines_typed_ahead_run_when_the_command_ends() {
     assert_eq!(spawned.len(), 2, "{spawned:?}");
     assert_eq!(spawned[1][1], b"b");
     assert_eq!(s.finished(), None);
+}
+
+/// Every command is started for the user who logged in: the session hands the
+/// login name to the runner on each spawn, a command at a prompt as much as
+/// an `exec`.
+///
+/// **Canary.** `sshd-user-canary`: the session hands the runner no name.
+#[test]
+fn every_command_is_started_for_the_user_who_logged_in() {
+    let (mut s, f) = session();
+    s.on_exec(b"echo one", 0);
+    settle(&mut s, 0);
+    let (mut s2, f2) = session();
+    s2.on_shell();
+    s2.on_data(b"echo a\necho b\n", 0);
+    settle(&mut s2, 0);
+    assert_eq!(f.0.borrow().users, vec![b"root".to_vec()]);
+    assert_eq!(f2.0.borrow().users, vec![b"root".to_vec(), b"root".to_vec()]);
 }
