@@ -401,6 +401,12 @@ pub enum Extensions {
     Unenforceable,
 }
 
+/// `HCRX_EL2` exists (`ID_AA64MMFR1_EL1.HCX`, bits 43:40), whatever else the CPU
+/// has: its reset value is UNKNOWN, so it is written whole on every such PE.
+pub fn has_hcrx(mmfr1: u64) -> bool {
+    !cfg!(feature = "hyp-hcrx-skip-canary") && (mmfr1 >> 40) & 0xf != 0
+}
+
 /// `ID_AA64MMFR1_EL1.HCX` (bits 43:40) and `ID_AA64MMFR3_EL1.TCRX` (3:0), `S1PIE` (11:8), `S1POE` (19:16).
 pub fn extensions(mmfr1: u64, mmfr3: u64) -> Extensions {
     if mmfr3 & (0xf | 0xf << 8 | 0xf << 16) == 0 { return Extensions::None; }

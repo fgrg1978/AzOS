@@ -51,6 +51,9 @@ hyp-secondary-s2-canary = []
 hyp-cpu-on-leak-canary = []
 hyp-pe-seq-canary = []
 hyp-pe-aff0-canary = []
+hyp-sctlr-or-canary = []
+hyp-hcrx-skip-canary = []
+hyp-reflect-el1h-canary = []
 # Read by the shared ct.rs (azos_crypto's stack-scrub canary); never set here.
 canary-no-stack-scrub = []
 

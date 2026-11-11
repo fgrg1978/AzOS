@@ -372,6 +372,15 @@ fn the_extensions_that_reread_a_descriptor_are_trapped_or_the_lock_is_refused() 
     }
 }
 
+#[test]
+fn hcrx_is_written_on_every_core_that_has_it() {
+    let hcx = 1 << 40;
+    assert!(has_hcrx(hcx), "HCX without TCRX, S1PIE or S1POE: reset leaves HCRX_EL2 unknown");
+    assert!(has_hcrx(hcx | 1 << 8));
+    assert!(!has_hcrx(0), "no HCX: the register does not exist");
+    assert!(!has_hcrx(1 << 44), "other MMFR1 fields are not HCX");
+}
+
 // ── the EL2 stack and resume-context slots (power cycles, DynamIQ, resume of the boot PE) ──
 
 const PRIMARY: u64 = 0x8000_0000;

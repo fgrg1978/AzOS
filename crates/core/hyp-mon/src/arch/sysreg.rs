@@ -127,3 +127,43 @@ pub const fn has_fgt(mmfr0: u64) -> bool {
 pub const TTBR0_WRITE_ESR: u64 = 0x18 << 26 | 1 << 25 | 3 << 20 | 2 << 10;
 /// `ESR_EL2.ISS.Rt`.
 pub const RT_MASK: u64 = 0x1f << 5;
+
+/// `SCTLR_EL2` for the monitor, written whole: the RES1 bits of a nVHE EL2
+/// (4, 5, 11, 16, 18, 22, 23, 28, 29) plus M, C and I. EE, WXN and A are
+/// clear (the identity map is one RWX attribute, so WXN would make the
+/// monitor's own text XN); reset leaves them UNKNOWN or IMPLEMENTATION DEFINED.
+pub const SCTLR_EL2_INIT: u64 = if cfg!(feature = "hyp-sctlr-or-canary") {
+    0
+} else {
+    SCTLR_EL2_RES1 | SCTLR_M | SCTLR_C | SCTLR_I
+};
+pub const SCTLR_EL2_RES1: u64 = 1 << 4 | 1 << 5 | 1 << 11 | 1 << 16 | 1 << 18 | 1 << 22 | 1 << 23 | 1 << 28 | 1 << 29;
+pub const SCTLR_M: u64 = 1 << 0;
+pub const SCTLR_C: u64 = 1 << 2;
+pub const SCTLR_I: u64 = 1 << 12;
+
+/// Where a stage-2 abort is reflected, from `SPSR_EL2` of the aborted context:
+/// the offset in `VBAR_EL1`'s table of the vector that EL would have taken a
+/// synchronous abort to, and the `ESR_EL1` of that abort (instruction or data
+/// abort, from a lower EL or the same EL, a permission fault, far valid). EL1t
+/// takes `0x000`, EL1h `0x200`, a lower AArch64 EL `0x400`, a lower AArch32 EL
+/// `0x600`.
+pub const fn reflect_target(spsr: u64, is_instr: bool) -> (u64, u64) {
+    let aarch32 = spsr & 0x10 != 0;
+    let mode = spsr & 0xf;
+    let lower = if cfg!(feature = "hyp-reflect-el1h-canary") { false } else { aarch32 || mode == 0 };
+    let offset = if lower {
+        if aarch32 { 0x600 } else { 0x400 }
+    } else if mode == 0b0100 && !cfg!(feature = "hyp-reflect-el1h-canary") {
+        0x000
+    } else {
+        0x200
+    };
+    let ec: u64 = match (lower, is_instr) {
+        (true, true) => 0x20,
+        (true, false) => 0x24,
+        (false, true) => 0x21,
+        (false, false) => 0x25,
+    };
+    (offset, ec << 26 | 0b001111)
+}

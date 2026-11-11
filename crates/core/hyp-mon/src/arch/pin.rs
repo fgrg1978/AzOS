@@ -11,7 +11,7 @@
 //! while it comes up, and a secondary does so after the lock. Canary
 //! `hyp-pin-off-canary`: the call succeeds and arms nothing.
 
-use super::ptcheck::{affinity, extensions, write_allowed, Extensions, Locked, PinTable, Vm};
+use super::ptcheck::{affinity, extensions, has_hcrx, write_allowed, Extensions, Locked, PinTable, Vm};
 use super::sysreg::*;
 use crate::state::HYP;
 use azos_hyp_api::{Kind, DENIED, INV_PINNED, OK, PIN_FGT, PIN_TVM};
@@ -76,17 +76,23 @@ pub fn init_pe() {
     }
 }
 
+/// `HCRX_EL2` is UNKNOWN out of reset, so a core that has it gets 0 (no EL1
+/// access to its registers trapped by a stray bit, none of its features on).
 /// `TCR2_EL1` and `PIR_EL1` change what a checked descriptor means (the indirect
-/// permissions), and the monitor checks the direct bits. Where the CPU has them
-/// the monitor zeroes `TCR2_EL1` (indirection off) and clears the `HCRX_EL2`
-/// enables, so any EL1 access to them traps and is recorded as unexpected, never
-/// carried out. Without `HCRX_EL2` to trap them the pool lock is refused.
+/// permissions), and the monitor checks the direct bits: where the CPU has them
+/// the monitor zeroes `TCR2_EL1` (indirection off) and the cleared `HCRX_EL2`
+/// enables make any EL1 access to them trap and be recorded as unexpected,
+/// never carried out. Without `HCRX_EL2` to trap them the pool lock is refused.
 fn hold_translation_extensions() {
     // SAFETY: ID registers.
     let (mmfr1, mmfr3) = unsafe { id_mmfr1_mmfr3() };
+    if has_hcrx(mmfr1) {
+        // SAFETY: FEAT_HCX is implemented (checked above); this PE's register.
+        unsafe { core::arch::asm!("msr S3_4_C1_C2_2, xzr", "isb") };
+    }
     if extensions(mmfr1, mmfr3) == Extensions::Trap {
-        // SAFETY: FEAT_HCX and FEAT_TCRX or FEAT_S1PIE are implemented (checked above); this PE's registers.
-        unsafe { core::arch::asm!("msr S3_4_C1_C2_2, xzr", "msr S3_0_C2_C0_3, xzr", "isb") };
+        // SAFETY: FEAT_TCRX or FEAT_S1PIE is implemented (checked above); this PE's register.
+        unsafe { core::arch::asm!("msr S3_0_C2_C0_3, xzr", "isb") };
     }
 }
 

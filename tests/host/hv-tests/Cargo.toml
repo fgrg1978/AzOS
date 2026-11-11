@@ -50,6 +50,10 @@ hyp-kdf-salt-canary = []
 # `crates/core/hyp-mon/src/arch/ptcheck.rs` (pulled in by path): the PE slot table.
 hyp-pe-seq-canary = []
 hyp-pe-aff0-canary = []
+# `crates/core/hyp-mon/src/arch/{sysreg,ptcheck}.rs` (pulled in by path): the EL2 register hygiene and the abort reflection.
+hyp-sctlr-or-canary = []
+hyp-hcrx-skip-canary = []
+hyp-reflect-el1h-canary = []
 
 # `crates/core/hyp-api`'s pure checks: one rule removed each.
 canary-guard-pool = ["azos_hyp_api/canary-guard-pool"]

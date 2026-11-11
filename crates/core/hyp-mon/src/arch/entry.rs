@@ -35,10 +35,7 @@ core::arch::global_asm!(
     tlbi    alle2
     dsb     nsh
     isb
-    mrs     x11, SCTLR_EL2
-    orr     x11, x11, #(1 << 0)          // M
-    orr     x11, x11, #(1 << 2)          // C
-    orr     x11, x11, #(1 << 12)         // I
+    ldr     x11, ={sctlr}                // whole: reset leaves EE, WXN, A unknown
     msr     SCTLR_EL2, x11
     isb
 .endif
@@ -46,6 +43,7 @@ core::arch::global_asm!(
 
 .globl _azos_monitor_enter
 _azos_monitor_enter:
+    msr     SPSel, #1                    // EL2 runs on SP_EL2 whatever the entry state was
     mov     x28, lr                      // EL1 return (callee-saved across the body)
     HYP_MMU_ON
     mov     x0, #0                       // the primary holds slot 0
@@ -321,6 +319,7 @@ _hyp_el2_fault:
     stack_hi = const (STACK_SIZE >> 16),
     mmu = const (!cfg!(feature = "hyp-mmu-off-canary")) as u32,
     tcr = const super::mmu::TCR_EL2,
+    sctlr = const super::sysreg::SCTLR_EL2_INIT,
     rt_mask = const super::sysreg::RT_MASK,
     ttbr0_lo = const super::sysreg::TTBR0_WRITE_ESR & 0xffff,
     ttbr0_hi = const super::sysreg::TTBR0_WRITE_ESR >> 16,

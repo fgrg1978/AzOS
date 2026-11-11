@@ -590,13 +590,11 @@ pub fn fault(regs: *mut u64, esr: u64, is_instr: bool) {
 }
 
 /// Reflect the abort into EL1: set EL1's fault registers and redirect the
-/// `eret` to EL1's own synchronous vector (`VBAR_EL1 + 0x200`, current EL with
-/// SPx). The kernel then takes an ordinary EL1 abort at the offending PC.
+/// `eret` to the synchronous vector EL1 would have taken the abort to from the
+/// aborted context (`sysreg::reflect_target`), so the kernel's abort handler
+/// sees a user fault as a user fault.
 fn reflect_to_el1(elr: u64, spsr: u64, far: u64, is_instr: bool) {
-    // ESR_EL1 for a stage-1-looking abort: EC = IABORT/DABORT at current EL,
-    // a permission fault (DFSC/IFSC = 0b001111), far valid.
-    let ec: u64 = if is_instr { 0x21 } else { 0x25 };
-    let esr_el1 = (ec << 26) | 0b001111;
+    let (offset, esr_el1) = super::sysreg::reflect_target(spsr, is_instr);
     let vbar: u64;
     unsafe {
         core::arch::asm!("mrs {}, VBAR_EL1", out(reg) vbar);
@@ -604,8 +602,8 @@ fn reflect_to_el1(elr: u64, spsr: u64, far: u64, is_instr: bool) {
         core::arch::asm!("msr ESR_EL1, {}", in(reg) esr_el1);
         core::arch::asm!("msr ELR_EL1, {}", in(reg) elr);
         core::arch::asm!("msr SPSR_EL1, {}", in(reg) spsr);
-        // Redirect this eret: resume EL1 at its sync-SPx vector, EL1h/DAIF masked.
-        core::arch::asm!("msr ELR_EL2, {}", in(reg) vbar + 0x200);
+        // Redirect this eret: resume EL1 at that vector, EL1h/DAIF masked.
+        core::arch::asm!("msr ELR_EL2, {}", in(reg) vbar + offset);
         core::arch::asm!("msr SPSR_EL2, {}", in(reg) 0x3C5u64);
     }
 }

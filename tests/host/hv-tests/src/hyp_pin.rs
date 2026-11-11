@@ -154,3 +154,30 @@ fn a_neighbouring_field_opens_nothing() {
     // PMUVer (bits 11:8) of DFR0, MTE (11:8) of PFR1, S1POE's neighbour in MMFR3.
     assert_eq!(open_for(0xf << 8, 0xf << 8, 0xf << 20), open_for(0, 0, 0));
 }
+
+#[test]
+fn the_el2_sctlr_is_written_whole_with_its_res1_bits_and_the_three_enables() {
+    // Linux's SCTLR_EL2_RES1 for E2H=0, plus M, C and I.
+    assert_eq!(SCTLR_EL2_RES1, 0x30c5_0830);
+    assert_eq!(SCTLR_EL2_INIT, 0x30c5_0830 | 1 | 1 << 2 | 1 << 12);
+    for (name, bit) in [("EE", 25), ("WXN", 19), ("A", 1), ("SA", 3)] {
+        assert_eq!(SCTLR_EL2_INIT & 1 << bit, 0, "{name} stays clear: reset leaves it unknown");
+    }
+}
+
+fn reflected(spsr: u64, is_instr: bool) -> (u64, u64) {
+    let (off, esr) = reflect_target(spsr, is_instr);
+    (off, esr >> 26)
+}
+
+#[test]
+fn a_stage2_abort_is_reflected_to_the_vector_of_the_aborted_el() {
+    // M[3:0]: 0 = EL0t, 4 = EL1t, 5 = EL1h; M[4] = AArch32.
+    assert_eq!(reflected(0b0_0101, false), (0x200, 0x25), "EL1h data abort: current EL, SPx");
+    assert_eq!(reflected(0b0_0101, true), (0x200, 0x21));
+    assert_eq!(reflected(0b0_0100, false), (0x000, 0x25), "EL1t: current EL, SP0");
+    assert_eq!(reflected(0b0_0000, false), (0x400, 0x24), "EL0 data abort: lower EL, AArch64");
+    assert_eq!(reflected(0b0_0000, true), (0x400, 0x20), "EL0 instruction abort");
+    assert_eq!(reflected(0b1_0000, false), (0x600, 0x24), "EL0 AArch32");
+    assert_eq!(reflect_target(0, false).1 & 0x3f, 0b001111, "a permission fault");
+}

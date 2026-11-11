@@ -13208,6 +13208,12 @@ host_job host_canary_row "hyp: M-2 power-cycle slots canary" hv-tests hyp-pe-seq
     a_core_that_cycles_power_keeps_its_slot
 host_job host_canary_row "hyp: M-2 affinity key canary" hv-tests hyp-pe-aff0-canary \
     a_dynamiq_core_is_told_apart_by_its_whole_affinity
+host_job host_canary_row "hyp: L-2 SCTLR whole-write canary" hv-tests hyp-sctlr-or-canary \
+    the_el2_sctlr_is_written_whole_with_its_res1_bits_and_the_three_enables
+host_job host_canary_row "hyp: L-2 HCRX on every HCX core canary" hv-tests hyp-hcrx-skip-canary \
+    hcrx_is_written_on_every_core_that_has_it
+host_job host_canary_row "hyp: L-1 reflection by aborted EL canary" hv-tests hyp-reflect-el1h-canary \
+    a_stage2_abort_is_reflected_to_the_vector_of_the_aborted_el
 host_job host_canary_row "perm: vdso mprotect canary (host)" syscall-tests vdso-write-canary \
     mprotect_never_makes_the_vdso_writable
 # A Linux module loads only from the signed build-time digest table: the
