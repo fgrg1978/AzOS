@@ -144,8 +144,8 @@ tools; `make build` never downloads (see
 [`Documentation/building.md`](Documentation/building.md)).
 
 `make build` prints where the kernel, the system volume and the SDK target are.
-Work in a checkout outside a synced folder: in a path with spaces (iCloud
-Drive's "Mobile Documents") make runs `config`, `defconfig-*` and `help` only
+Work in a checkout whose path has no spaces and is not inside a file-syncing
+folder: in such a path make runs `config`, `defconfig-*` and `help` only
 and refuses every goal that builds or runs. Every output (kernels, images, ELFs, cargo target directories) goes to
 `$AZOS_OUT`, by default `~/azos-out/<checkout name>-<hash>`
 (`python3 tools/lib/out_dir.py` prints it), never into the checkout. To run a bare

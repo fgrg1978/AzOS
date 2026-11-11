@@ -213,7 +213,7 @@ Nothing of relibc is stored in the repository except what AzOS adds to it:
 | Path | What |
 |---|---|
 | `third_party/relibc` | A gitlink (`.gitmodules`, `update = none`): the upstream commit. |
-| `tools/build/third_party_fetch.sh relibc` | Shallow-fetches that commit (and its `dlmalloc-rs` submodule) into `third_party/relibc`, in a checkout outside iCloud Drive. |
+| `tools/build/third_party_fetch.sh relibc` | Shallow-fetches that commit (and its `dlmalloc-rs` submodule) into `third_party/relibc`, in a checkout outside a file-syncing folder. |
 | `userspace/lib/relibc-azos/patches/` | The changes to upstream files. |
 | `userspace/lib/relibc-azos/overlay/` | AzOS's own files: the `azos` platform module, three target specs, three linker scripts. |
 | `tools/build/relibc_build.sh` | Copies the checkout, applies the patches and the overlay, builds `libc.a` and C programs. |
