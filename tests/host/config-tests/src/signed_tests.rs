@@ -47,7 +47,10 @@ fn fail_closed_disarms_every_dangerous_key() {
     let hostile: &[u8] = b"estop_gpio_pin=5\n\
                             bench_boot=1\n\
                             ota_auto_recv_port=4444\n\
-                            autorun=/fat/HIJACK.ELF\n";
+                            autorun=/fat/HIJACK.ELF\n\
+                            behavior_server_ip=6.6.6.6\n\
+                            behavior_server_port=6666\n";
+    let companion_before = (azos_config::BEHAVIOR_SERVER_PORT.load(Ordering::Relaxed), azos_config::behavior_server_ip_bytes());
 
     let outcome = cfg_load_verified(hostile, false);
     assert_eq!(outcome, ConfigTrust::FailClosed);
@@ -71,6 +74,11 @@ fn fail_closed_disarms_every_dangerous_key() {
         cfg_get(b"autorun"),
         None,
         "autorun must be refused — the drivetrain goes to nobody, not to HIJACK.ELF"
+    );
+    assert_eq!(
+        (azos_config::BEHAVIOR_SERVER_PORT.load(Ordering::Relaxed), azos_config::behavior_server_ip_bytes()),
+        companion_before,
+        "the companion's address is the one peer containment lets a socket reach: an unverified file must not re-point it"
     );
 }
 

@@ -59,10 +59,12 @@
 //! the key), `CFG_BENCH_BOOT` (no halt-on-boot: same shape, default
 //! `false`), and `autorun` ([`crate::cfg_get`]`(b"autorun")` → `None`,
 //! since `cfg_defaults` never sets it either) all fall out of the SAME
-//! reset for the SAME reason — verified by
+//! reset for the SAME reason — as do `behavior_server_ip` and
+//! `behavior_server_port`, the one peer a contained robot's socket may
+//! still reach — verified by
 //! [`fail_closed_disarms_every_dangerous_key`] below, which is the
-//! module's RED→GREEN proof: construct an INI that tries to set all four
-//! to their most dangerous values, load it with `sig_ok = false`, and
+//! module's RED→GREEN proof: construct an INI that tries to set every one
+//! of them to its most dangerous value, load it with `sig_ok = false`, and
 //! assert every one of them reads back at its safe value.
 
 use core::sync::atomic::Ordering;
