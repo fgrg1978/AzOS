@@ -7492,7 +7492,9 @@ mod mcp_row_tests {
         assert_eq!(row.is_some(), azos_topology::builder::SSHD_ROW, "a row exactly when Kconfig SSHD");
         let Some(row) = row else { return };
         let caps = t.caps_of(row);
-        assert_eq!(caps.len(), 7, "entropy, the keystore, the volume, the two tool launches, the root directory, the logins view");
+        let coreutil = azos_limits::SSHD_COREUTIL_EXEC;
+        let n = 6 + coreutil as usize;
+        assert_eq!(caps.len(), n, "entropy, the keystore, the volume, the tool launch(es), the root directory, the logins view");
         assert_eq!((caps[0].kind, caps[0].perms, caps[0].target.as_bytes()), (CapKind::Endpoint, CapPerms::READ, &b"entropy"[..]));
         assert_eq!(
             (caps[1].kind, caps[1].perms, caps[1].target.as_bytes(), caps[1].transfer, caps[1].ops),
@@ -7505,14 +7507,16 @@ mod mcp_row_tests {
         );
         assert_eq!((caps[2].kind, caps[2].perms, caps[2].target.as_bytes()), (CapKind::Node, CapPerms::RW, &b"/fat"[..]));
         assert_eq!((caps[3].kind, caps[3].perms, caps[3].target.as_bytes()), (CapKind::Node, CapPerms::EXEC, &b"TOOLBOX.ELF"[..]));
-        assert_eq!((caps[4].kind, caps[4].perms, caps[4].target.as_bytes()), (CapKind::Node, CapPerms::EXEC, &b"COREUTIL.ELF"[..]));
-        assert_eq!((caps[5].kind, caps[5].perms, caps[5].target.as_bytes()), (CapKind::Node, CapPerms::READ, &b"/"[..]));
+        if coreutil {
+            assert_eq!((caps[4].kind, caps[4].perms, caps[4].target.as_bytes()), (CapKind::Node, CapPerms::EXEC, &b"COREUTIL.ELF"[..]));
+        }
+        assert_eq!((caps[n - 2].kind, caps[n - 2].perms, caps[n - 2].target.as_bytes()), (CapKind::Node, CapPerms::READ, &b"/"[..]));
         assert_eq!(
-            (caps[6].kind, caps[6].perms, caps[6].target.as_bytes()),
+            (caps[n - 1].kind, caps[n - 1].perms, caps[n - 1].target.as_bytes()),
             (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), &b"inspect.logins"[..])
         );
         let launches: Vec<_> = caps.iter().filter(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC).collect();
-        assert_eq!(launches.len(), 2, "a login starts the two tool images and no privileged one");
+        assert_eq!(launches.len(), 1 + coreutil as usize, "a login starts the read-only tool image, and the write one only by Kconfig");
         assert!(caps.iter().all(|c| !c.transfer), "nothing it holds can be passed on");
         assert!(row.start, "the kernel starts it with the row");
         assert!(t.exports_of(row).is_empty());
@@ -7548,6 +7552,24 @@ mod mcp_row_tests {
                 assert_eq!((c.kind, c.perms, c.transfer), (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), false));
             }
         }
+    }
+
+    /// **A login does not start `COREUTIL.ELF` unless Kconfig says so**: that
+    /// image's row is the shell's write authority over the whole volume. The
+    /// row builder, asked both ways, grants the right to start it exactly when
+    /// told to, and in neither case anything else.
+    ///
+    /// **Canary.** `sshd-coreutil-canary`: the row starts it whatever the
+    /// option says.
+    #[test]
+    fn the_ssh_row_starts_the_write_tools_only_when_the_option_says_so() {
+        let is_exec = |c: &azos_topology::CapSpec<'_>, img: &[u8]| c.kind == CapKind::Node && c.perms == CapPerms::EXEC && c.target.as_bytes() == img;
+        let off = azos_topology::builder::sshd_caps(false);
+        assert!(off.iter().any(|c| is_exec(c, b"TOOLBOX.ELF")));
+        assert!(!off.iter().any(|c| is_exec(c, b"COREUTIL.ELF")), "a login can start the tool whose row writes the volume");
+        let on = azos_topology::builder::sshd_caps(true);
+        assert!(on.iter().any(|c| is_exec(c, b"COREUTIL.ELF")));
+        assert_eq!(on.len(), off.len() + 1, "the option adds the one launch grant and nothing else");
     }
 
     /// The grant of a task that needs its own node identity and nothing else of

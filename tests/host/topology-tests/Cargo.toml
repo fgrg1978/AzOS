@@ -136,6 +136,8 @@ toolbox-write-canary = ["azos_topology/toolbox-write-canary"]
 coreutil-grant-canary = ["azos_topology/coreutil-grant-canary"]
 ext4d-grant-canary = ["azos_topology/ext4d-grant-canary"]
 coreutil-write-canary = ["azos_topology/coreutil-write-canary"]
+# `SSHD.ELF` may start `COREUTIL.ELF` with SSHD_COREUTIL_EXEC off: the row test must turn red.
+sshd-coreutil-canary = ["azos_topology/sshd-coreutil-canary"]
 # The family tools without capabilities, and the drivetrain moved to
 # FLIGHT.ELF (gate rows).
 family-cap-canary = ["azos_topology/family-cap-canary"]

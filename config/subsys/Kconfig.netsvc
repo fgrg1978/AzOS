@@ -431,6 +431,23 @@ config SSHD_LOG_RETRY
 
       On in the presets that build the server.
 
+config SSHD_COREUTIL_EXEC
+    bool "SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...)" if SSHD
+    depends on SSHD
+    default n
+    help
+      The row of SSHD.ELF grants the right to start TOOLBOX.ELF (the read-only
+      applets: cat, ls, ps, wc ...). With this option it also grants the right
+      to start COREUTIL.ELF, whose own row holds the shell's write authority
+      over the whole volume: a session could then remove the server's log of
+      its refusals, the installer's index and snapshot-delete state and the
+      source it fetches from, or rewrite them. Every user whose key the signed
+      topology lists would hold that authority, whatever their account.
+
+      Off in every preset: a remote session reads, and files are changed from
+      the console. Turn it on by hand for a development node where the one
+      key listed is the developer's.
+
 config SSHD_PORT
     int "TCP port the SSH server listens on" if SSHD
     range 1 65535

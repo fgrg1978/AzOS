@@ -13866,6 +13866,11 @@ host_job host_canary_row "cap: fork copy across a revoke canary" cap-tests fork-
 # sshd-backlog-canary: the server reads the peer whatever replies it has queued.
 host_job host_canary_row "sshd: unread replies canary" sshd-tests sshd-backlog-canary \
     a_client_that_does_not_read_is_not_read_from_without_bound
+# The row of SSHD.ELF: without SSHD_COREUTIL_EXEC (the suite's own cell) a login
+# starts only the read-only tool image; with it, the write one too.
+host_job opt_host_row "sshd: row with COREUTIL launch on" topology-tests CONFIG_SSHD_COREUTIL_EXEC=y the_ssh_row
+host_job host_canary_row "sshd: COREUTIL launch canary" topology-tests sshd-coreutil-canary \
+    the_ssh_row_starts_the_write_tools_only_when_the_option_says_so
 # sshd-strict-kex-canary: a client that does not offer strict key exchange is let in
 # although the server is told to require it.
 host_job host_canary_row "sshd: strict kex canary" sshd-tests sshd-strict-kex-canary \
@@ -13918,6 +13923,27 @@ host_job host_canary_row "tlbi: no ceiling canary" arch-tests tlbi-no-ceiling-ca
 host_job host_canary_row "module map: reclaim held off canary" syscall-tests exec-reclaim-canary module_map_x_waits_out_a_store_in_flight
 host_job host_canary_row "vdso: cpu time of the last CPU canary" syscall-tests vdso-8cpu-canary tick_interval_covers_every_cpu
 host_job host_canary_row "munmap: stack batch canary" syscall-tests unmap-stack-batch-canary a_release_unmaps_a_region_with_one_shootdown_per_batch
+# A host suite's tests that read one Kconfig option, run with the option set to
+# the line given (the suites' robot cell has it at its default). The row fails
+# when the line does not survive `olddefconfig` (a symbol that depends on
+# something the cell does not have), so it never passes on the default.
+opt_host_row() { # <label> <suite> <CONFIG_X=val> <test filter> [extra cargo test flag]
+    local label="$1" suite="$2" opt="$3" filt="$4" out name cfg
+    name="${opt%%=*}"
+    cfg="$AZOS_OUT/build/opt-host-${suite}-${name}.config"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
+    echo "$opt" >>"$cfg"
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
+        && grep -qx "$opt" "$cfg" || { bad; echo "      $cfg lost $opt"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${name}" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
 # The suite's thp_vmm tests pass without testing anything on a cell with MM_THP_RESV off,
 # which the host suites' robot cell is: these rows run them with it on.
 thp_host_cfg() { # thp_host_cfg <file>

@@ -2225,7 +2225,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // The network is its seccomp profile's. Pushed after the MCP bridge, so no
     // index another test pins moves.
     if SSHD_ROW {
-        topo.push_task(MaybeStr::from_bytes(TASK_SSHD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, SSHD_CAPS)
+        topo.push_task(MaybeStr::from_bytes(TASK_SSHD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, sshd_caps(azos_limits::SSHD_COREUTIL_EXEC))
             .expect("default_minimal_topology: SSHD.ELF push failed");
         topo.set_last_task_mem_pages(SSHD_MEM_PAGES);
         // A login is a human's session: the server and, by inheritance at the
@@ -3560,9 +3560,17 @@ const SSHD_MEM_PAGES: u32 = 192;
 /// on this board, which the task never holds; it has no `linkkey` grant, so
 /// neither the raw board seed nor the node key reaches the one task that faces
 /// the network), the `/fat` tree read-write ([`FAT_RW`]),
-/// the right to start the tool image a command runs as, the read-only root
-/// directory ([`ROOT_RO`]) and the kernel's view of the signed topology's
-/// logins ([`INSPECT_LOGINS_CAP`]).
+/// the right to start the tool image a command runs as (`TOOLBOX.ELF`; with
+/// Kconfig `SSHD_COREUTIL_EXEC` also `COREUTIL.ELF`, see [`sshd_caps`]), the
+/// read-only root directory ([`ROOT_RO`]) and the kernel's view of the signed
+/// topology's logins ([`INSPECT_LOGINS_CAP`]).
+///
+/// **A login does not start `COREUTIL.ELF`**, because that image's row is the
+/// shell's write authority (`FAT_RW`, reaching every directory of the volume
+/// through `open_at` and `unlink_at`) and a launch grant is the right to run an
+/// image, not the part of it a login needs: `rm`, `cp` and `mv` over SSH would
+/// reach the log the server keeps of its own refusals and the installer's
+/// state. The tools a remote session runs are the read-only applets.
 ///
 /// **The write tree is wider than the server needs, and that is the file
 /// layer's limit, not a choice.** The server writes one file, the log of its
@@ -3580,10 +3588,24 @@ const SSHD_CAPS: &[CapSpec] = &[
     KEYS_SIGNER,
     FAT_RW,
     CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, ops: 0 },
+    ROOT_RO,
+    INSPECT_LOGINS_CAP,
+];
+/// [`SSHD_CAPS`] with the right to start `COREUTIL.ELF` (Kconfig `SSHD_COREUTIL_EXEC`).
+const SSHD_CAPS_COREUTIL: &[CapSpec] = &[
+    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::READ, target: MaybeStr::from_bytes(RESOURCE_ENTROPY), transfer: false, ops: 0 },
+    KEYS_SIGNER,
+    FAT_RW,
+    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, ops: 0 },
     CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_COREUTIL_IMAGE), transfer: false, ops: 0 },
     ROOT_RO,
     INSPECT_LOGINS_CAP,
 ];
+
+/// The row of `SSHD.ELF`, with or without the right to start `COREUTIL.ELF`.
+pub const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>] {
+    if coreutil_exec || cfg!(feature = "sshd-coreutil-canary") { SSHD_CAPS_COREUTIL } else { SSHD_CAPS }
+}
 
 /// The name server's image (`userspace/services/namesd`): the Names object.
 pub const TASK_NAMESD_IMAGE: &[u8] = b"NAMESD.ELF";

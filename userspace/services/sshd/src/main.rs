@@ -40,6 +40,9 @@
 //!   not measure, the keystore derives nothing; the host key is then a random
 //!   key of this boot only (the keystore draws it from the entropy pool). Its
 //!   fingerprint is printed on the console at every start.
+//! * **Commands** are the images the row may start: `TOOLBOX.ELF`'s applets,
+//!   and `COREUTIL.ELF`'s only with Kconfig `SSHD_COREUTIL_EXEC` (its row can
+//!   rewrite the volume).
 //! * **Sessions** are the principal `User` (`principal = "user"` on the row of
 //!   `SSHD.ELF`, inherited by the images it starts), so what a login does is
 //!   held to the envelope of a human's session and not a system service's.
@@ -498,6 +501,9 @@ impl Spawner {
     /// The image `name` runs as, and whether the volume has it.
     fn image(name: &[u8], out: &mut [u8; path::PATH_MAX + 1]) -> Result<usize, &'static str> {
         if let Some(img) = path::applet_image(name) {
+            if img == path::COREUTIL && !azos_limits::SSHD_COREUTIL_EXEC {
+                return Err("not offered over ssh (the server's row does not start COREUTIL.ELF)");
+            }
             out[..img.len()].copy_from_slice(img);
             out[img.len()] = 0;
             return Ok(img.len());
