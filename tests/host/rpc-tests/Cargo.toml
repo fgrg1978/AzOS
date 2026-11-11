@@ -22,6 +22,8 @@ rpc-hello-floor-canary = ["azos_rpc/rpc-hello-floor-canary"]
 rpc-hello-short-canary = ["azos_rpc/rpc-hello-short-canary"]
 rpc-hello-rate-canary = ["azos_rpc/rpc-hello-rate-canary"]
 rpc-hello-log-canary = ["azos_rpc/rpc-hello-log-canary"]
+rpc-quota-resend-canary = ["azos_rpc/rpc-quota-resend-canary"]
+rpc-warrant-seq-canary = ["azos_rpc/rpc-warrant-seq-canary"]
 
 [profile.release]
 overflow-checks = true

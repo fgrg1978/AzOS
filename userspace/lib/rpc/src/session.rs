@@ -9,7 +9,7 @@
 use crate::chan::Channel;
 use crate::policy::Name;
 use crate::wire::{cav, Caveat, Token, CAVEATS_MAX, HELLO_MAX, SIG_BYTES};
-use crate::{NodeId, DEDUPE_CAP, IFACES_MAX, MINTED_CAP, QUOTAS_MAX, REPLY_KEEP, WARRANTS_MAX};
+use crate::{NodeId, PAID_KEPT, DEDUPE_CAP, IFACES_MAX, MINTED_CAP, QUOTAS_MAX, REPLY_KEEP, WARRANTS_MAX};
 
 /// Where a session is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -284,6 +284,10 @@ pub struct Session {
     pub warrants: [Warrant; WARRANTS_MAX],
     /// The budgets the peer's tokens have spent from, by lineage.
     pub quotas: [Quota; QUOTAS_MAX],
+    /// The numbers of the last calls whose budgets were spent: a resend of one
+    /// runs again (an idempotent op) without taking another use.
+    pub paid: [u64; PAID_KEPT],
+    pub paid_at: u8,
     pub minted: [Minted; MINTED_CAP],
     /// The keys of the session: every frame after the handshake is sealed
     /// with them.
@@ -387,6 +391,8 @@ impl Session {
             dedupe: Dedupe::new(0),
             warrants: [Warrant { live: false, iface: 0, caveats: [Caveat::new(0, 0); CAVEATS_MAX], n_caveats: 0, handle: 0, expiry_ns: 0 }; WARRANTS_MAX],
             quotas: [Quota { live: false, lineage: [0; SIG_BYTES], left: 0 }; QUOTAS_MAX],
+            paid: [0; PAID_KEPT],
+            paid_at: 0,
             minted: [Minted { live: false, handle: 0, expiry_ns: 0 }; MINTED_CAP],
             chan: Channel::idle(),
             eph: [0; 32],
@@ -407,6 +413,18 @@ impl Session {
     /// earlier token verifies in it).
     pub fn reset_quotas(&mut self) {
         self.quotas.iter_mut().for_each(|q| q.live = false);
+        self.paid = [0; PAID_KEPT];
+    }
+
+    /// Were the budgets of call `seq` already spent? (Call numbers start at 1.)
+    pub fn has_paid(&self, seq: u64) -> bool {
+        seq != 0 && self.paid.contains(&seq)
+    }
+
+    /// Note that the budgets of call `seq` were spent.
+    pub fn note_paid(&mut self, seq: u64) {
+        self.paid[self.paid_at as usize % PAID_KEPT] = seq;
+        self.paid_at = self.paid_at.wrapping_add(1);
     }
 
     /// Take one use from each of `budgets`, all or none: false (nothing taken)

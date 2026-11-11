@@ -720,7 +720,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
     /// is closed. The token's `QUOTA`s are not the warrant's: they are counted
     /// by the session ([`Session::spend`]), so a warrant evicted, renewed or
     /// derived again never renews a count.
-    fn warrant(&mut self, si: usize, iface: u32, ep: u32, now: u64, g: &Remint) -> Option<u32> {
+    fn warrant(&mut self, si: usize, iface: u32, ep: u32, now: u64, seq: u64, g: &Remint) -> Option<u32> {
         let ttl = self.cfg.warrant_ttl_ns;
         if let Some(k) = self.warrant_slot(si, iface, g) {
             let w = self.sessions[si].warrants[k];
@@ -758,7 +758,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         };
         self.sessions[si].warrants[k] =
             Warrant { live: true, iface, caveats: g.caveats, n_caveats: g.n_caveats, handle: h, expiry_ns: g.expiry_ns };
-        self.journal.derive(now, peer, id, 0, id, h, ep, [iface as u64, g.n_caveats as u64, g.expiry_ns]);
+        self.journal.derive(now, peer, id, if cfg!(feature = "rpc-warrant-seq-canary") { 0 } else { seq }, id, h, ep, [iface as u64, g.n_caveats as u64, g.expiry_ns]);
         Some(h)
     }
 
@@ -1138,12 +1138,19 @@ impl<H: Host, L: Link> Rpc<H, L> {
 
         // A use of every `QUOTA` the token carries, counted here and per
         // lineage: all of them or none, and the call refused when one is spent.
-        if !self.sessions[si].spend(grant.budget_list()) {
-            for c in desc.caps.iter().take(made) {
-                self.release_minted(si, c.handle);
+        // A resend of a call that already paid (the answer was lost, an
+        // idempotent op runs again) takes nothing more.
+        let budgets = grant.budget_list();
+        let paid = self.sessions[si].has_paid(h.seq) && !cfg!(feature = "rpc-quota-resend-canary");
+        if !budgets.is_empty() && !paid {
+            if !self.sessions[si].spend(budgets) {
+                for c in desc.caps.iter().take(made) {
+                    self.release_minted(si, c.handle);
+                }
+                self.journal.refuse(now, peer, session, h.seq, session, refuse_n);
+                return self.reply_status(si, h, IdlError::Refused, false);
             }
-            self.journal.refuse(now, peer, session, h.seq, session, refuse_n);
-            return self.reply_status(si, h, IdlError::Refused, false);
+            self.sessions[si].note_paid(h.seq);
         }
 
         // The call, through the peer's warrant, with the deadline the caller has left.
@@ -1156,7 +1163,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         // server's principal to the call.
         desc.label = 0;
         let saved = desc;
-        let mut rc = match self.warrant(si, id, ep, now, &grant) {
+        let mut rc = match self.warrant(si, id, ep, now, h.seq, &grant) {
             Some(w) => self.host.call(w, &mut desc),
             None => Errno::EPERM.to_syscall_ret(),
         };
@@ -1167,7 +1174,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 self.host.close(self.sessions[si].warrants[k].handle);
                 self.sessions[si].warrants[k].live = false;
             }
-            if let Some(w) = self.warrant(si, id, ep, now, &grant) {
+            if let Some(w) = self.warrant(si, id, ep, now, h.seq, &grant) {
                 desc = saved;
                 rc = self.host.call(w, &mut desc);
             }

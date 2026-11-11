@@ -21,6 +21,8 @@ rpc-hello-floor-canary = []
 rpc-hello-short-canary = []
 rpc-hello-rate-canary = []
 rpc-hello-log-canary = []
+rpc-quota-resend-canary = []
+rpc-warrant-seq-canary = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

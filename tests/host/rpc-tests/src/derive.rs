@@ -261,3 +261,41 @@ fn a_full_cache_closes_the_warrant_that_lapses_first() {
     assert_eq!(st.warrants().len(), WARRANTS_MAX, "one closed to make room");
     assert!(st.closed.contains(&st.derives[0].0), "the oldest, which lapses first");
 }
+
+/// **A resend of a call that already took its `QUOTA` use takes no second one**:
+/// an idempotent op whose answer was lost runs again under the same call
+/// number. A token of two uses serves call 10 twice (the resend) and call 11,
+/// and refuses call 12.
+///
+/// **Canary** (`rpc-quota-resend-canary`): the resend spends again and call 11
+/// is refused.
+#[test]
+fn a_resent_call_does_not_spend_its_quota_twice() {
+    let (mut w, mut f) = session();
+    let q = [Caveat::new(cav::QUOTA, 2)];
+    assert_eq!(read(&mut w, &mut f, 10, &q), 0);
+    assert_eq!(read(&mut w, &mut f, 10, &q), 0, "the resend");
+    assert_eq!(read(&mut w, &mut f, 11, &q), 0, "a second use is left");
+    assert_eq!(read(&mut w, &mut f, 12, &q), IdlError::Refused.status(), "two uses in all");
+}
+
+/// **The warrant's provenance record carries the number of the call that made
+/// it**, so the warrant can be joined to the call: one derive record for the
+/// warrant, whose `seq` is the call's.
+///
+/// **Canary** (`rpc-warrant-seq-canary`): the record's `seq` is 0.
+#[test]
+fn the_warrant_record_names_the_call_that_minted_it() {
+    use azos_decision::Rule;
+    let (mut w, mut f) = session();
+    assert_eq!(read(&mut w, &mut f, 42, &[RECEIPT_X]), 0);
+    let derives: Vec<u64> = w
+        .b
+        .rpc
+        .journal()
+        .iter()
+        .filter(|r| r.rule == Rule::CapDerive as u8 && r.n[1] == 1 && r.cap_slot[0] != 0 && r.parent_cap[0] != 0)
+        .map(|r| r.seq)
+        .collect();
+    assert_eq!(derives, vec![42]);
+}

@@ -115,6 +115,10 @@ pub const QUOTAS_MAX: usize = 16;
 /// Objects re-minted over a session that are held at once; the oldest is
 /// closed (its lent copy revoked) to make room.
 pub const MINTED_CAP: usize = 16;
+/// Calls a session remembers having charged their `QUOTA` budgets for: one
+/// call is outstanding at a time and a resend follows its first try within
+/// the caller's patience, so a few are enough.
+pub const PAID_KEPT: usize = 8;
 /// Records of the provenance journal.
 pub const JOURNAL_CAP: usize = 32;
 

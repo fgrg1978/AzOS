@@ -13222,6 +13222,12 @@ host_job host_canary_row "rpc: hello log canary" rpc-tests rpc-hello-log-canary 
     refused_hellos_are_logged_once_per_window_with_a_count
 host_job host_canary_row "rpc: hello floor canary" rpc-tests rpc-hello-floor-canary \
     an_older_hello_of_the_same_boot_does_not_replace_a_pending_handshake
+# rpc-quota-resend-canary: a resent call spends its QUOTA use again.
+host_job host_canary_row "rpc: quota resend canary" rpc-tests rpc-quota-resend-canary \
+    a_resent_call_does_not_spend_its_quota_twice
+# rpc-warrant-seq-canary: the warrant's provenance record carries seq 0.
+host_job host_canary_row "rpc: warrant record seq canary" rpc-tests rpc-warrant-seq-canary \
+    the_warrant_record_names_the_call_that_minted_it
 # FAT32 below the root (fs-tests `subdirs`, `power_cut::subdirs_cut`): the entry
 # cache that ignores the directory answers a file of the same name in another
 # one; a rename across directories as two plain writes can leave both names on
