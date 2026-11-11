@@ -13871,6 +13871,14 @@ host_job host_canary_row "sshd: unread replies canary" sshd-tests sshd-backlog-c
 host_job opt_host_row "sshd: row with COREUTIL launch on" topology-tests CONFIG_SSHD_COREUTIL_EXEC=y the_ssh_row
 host_job host_canary_row "sshd: COREUTIL launch canary" topology-tests sshd-coreutil-canary \
     the_ssh_row_starts_the_write_tools_only_when_the_option_says_so
+# The installer's subtree (/fat/PKG) is changed only by a tree rooted there
+# (FS_PKG_DIR_RESERVED): the suite's own cell has it on; off, a wide tree covers it.
+host_job opt_host_row "fs: /fat/PKG not reserved" syscall-tests CONFIG_FS_PKG_DIR_RESERVED=n only_a_tree_rooted_at_the_installers_subtree_changes_it
+host_job host_canary_row "fs: /fat/PKG reserved canary" syscall-tests reserved-subtree-canary \
+    only_a_tree_rooted_at_the_installers_subtree_changes_it
+# canary-tls12: a client asked for TLS 1.3 only speaks 1.2 to a server that has no 1.3.
+host_job host_canary_row "tls: 1.3 only canary" tls-tests canary-tls12 a_client_limited_to_tls13_refuses_a_tls12_only_server
+host_job host_canary_row "tls: package source 1.3 only canary" tls-tests canary-tls12 the_package_source_speaks_tls13_only_when_asked_to
 # sshd-strict-kex-canary: a client that does not offer strict key exchange is let in
 # although the server is told to require it.
 host_job host_canary_row "sshd: strict kex canary" sshd-tests sshd-strict-kex-canary \
@@ -13881,6 +13889,22 @@ host_job host_canary_row "sshd: key query flood canary" sshd-tests sshd-probe-ca
 # sshd-log-latch-canary: a log whose write failed stays stopped for the life of the process.
 host_job host_canary_row "sshd: log retry canary" sshd-tests sshd-log-latch-canary \
     a_log_that_failed_is_tried_again_at_the_next_connection
+# sshd-user-canary: a command is started for no user, not the one who logged in.
+host_job host_canary_row "sshd: command user canary" sshd-tests sshd-user-canary \
+    every_command_is_started_for_the_user_who_logged_in
+# login-session-canary: the grant to start a command as an SSH user is armed with no key
+# session open for that user.
+host_job host_canary_row "keys: ssh session grant canary" syscall-tests login-session-canary \
+    a_key_login_arms_a_grant_for_its_own_user_once_per_command
+# canary-keyed-origin: the SSH server's login record loses the user's row.
+host_job host_canary_row "decisions: keyed login row canary" decisions-tests canary-keyed-origin \
+    a_keyed_login_record_keeps_the_users_row
+# logind: the credential is not overwritten after the kernel judged it; a grant the shell did
+# not spend stays armed.
+host_job host_canary_row "logind: credential kept canary" logind-tests logind-keep-credential-canary \
+    the_credential_is_overwritten_whatever_the_verdict
+host_job host_canary_row "logind: grant kept canary" logind-tests logind-keep-grant-canary \
+    a_shell_that_does_not_start_leaves_no_grant_armed
 # sshd-seal-canary: a refused key exchange or request carries no report for the sealed log.
 host_job host_canary_row "sshd: sealed refusals canary" sshd-tests sshd-seal-canary \
     key_exchange_and_session_refusals_are_reported_for_the_sealed_log
@@ -13933,10 +13957,12 @@ opt_host_row() { # <label> <suite> <CONFIG_X=val> <test filter> [extra cargo tes
     cfg="$AZOS_OUT/build/opt-host-${suite}-${name}.config"
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
+    local want="$opt"
+    case "$opt" in *=n) want="# ${name} is not set" ;; esac
     cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
-    echo "$opt" >>"$cfg"
+    echo "$want" >>"$cfg"
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
-        && grep -qx "$opt" "$cfg" || { bad; echo "      $cfg lost $opt"; return; }
+        && grep -qxF "$want" "$cfg" || { bad; echo "      $cfg lost $opt"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${name}" \
         host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
