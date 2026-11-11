@@ -110,3 +110,31 @@ fn a_safety_refusal_uses_the_reserve_with_the_queue_at_its_limit() {
     logger_flush().expect("flush");
     assert!(receipts_on_the_medium().iter().any(|r| r.0 == Rule::EffectDeadline as u8 && r.2 == [1 << 36, 1 << 37, 3]));
 }
+
+/// **A refusal flood cannot cost a stop its record.** With the queue at its
+/// ordinary limit, a loop of safety refusals from a caller that may not flush
+/// takes at most one receipt past it on the home queue; the record of a stop
+/// that follows is kept (stops are never refused).
+///
+/// **Canary** `refusal-shares-stop-band-canary`: the receipts take the stop's
+/// band and the stop's record is lost.
+#[test]
+fn a_refusal_flood_does_not_cost_a_stop_its_record() {
+    let _g = fresh();
+    // Every queue at its ordinary limit, so a receipt cannot spill to a free one.
+    for cpu in 0..LOG_QUEUES {
+        cpu_for_test(Some(cpu));
+        fill_to_the_ordinary_limit();
+    }
+    cpu_for_test(Some(0));
+    logger_set_rt_probe(rt_yes);
+    for i in 0..6 {
+        decision_refusal_sink(&ProvenanceRecord::new(Rule::EffectDeadline as u8, Verdict::Refuse as u8, 7, [i, 2, 3]));
+    }
+    let dropped = logger_analytics().events_dropped;
+    let e = Effect { kind: KIND_MOTOR, class: Class::Safe, subject: 1, tid: 7, a0: 0, a1: 0 };
+    effect_gate::issue(&e, &Timing::NONE, || ((), true)).expect("a stop is never refused");
+    assert_eq!(logger_analytics().events_dropped, dropped, "the stop's record was lost behind the refusal flood");
+    logger_set_rt_probe(rt_no);
+    cpu_for_test(None);
+}

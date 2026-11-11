@@ -1588,7 +1588,7 @@ config LOG_QUEUES
 
 config LOG_QUEUE_ENTRIES
     int "Flight-recorder durable queue entries per CPU (power of two)"
-    range 16 4096
+    range 32 4096
     default 64 if HWCLASS_EMBEDDED
     default 128
     help
@@ -1607,7 +1607,7 @@ config LOG_QUEUE_ENTRIES
 
 config LOG_QUEUE_SAFETY_RESERVE
     int "Flight-recorder queue slots kept for safety records"
-    range 10 32
+    range 12 32
     default 16
     help
       crates/core/actuation/src/logger.rs: of each queue's
@@ -1631,10 +1631,11 @@ config LOG_QUEUE_SAFETY_RESERVE
       The durable receipt of a safety refusal (the effect gate on the motor
       path, a safe state held, a safety line, a refused e-stop clear) is
       admitted the same way, as one unit of up to five records, so half the
-      reserve must hold five: the least is 10. With the default 16 and the
-      default 128-entry queue, a queue already at its ordinary limit (112) takes
-      exactly one such receipt (up to 120): raise the reserve when a flood of
-      safety refusals is reported lost by a `refusal-limited` record.
+      reserve must hold five and leave the stops more than that: the least is
+      12. With the default 16 and the default 128-entry queue, a queue already
+      at its ordinary limit (112) takes one such receipt (up to 117), and the
+      stops keep 117 to 120: raise the reserve when a flood of safety refusals
+      is reported lost by a `refusal-limited` record.
 
       Cost: none in RAM or instructions (a limit read at compile time); a
       queue holds this many fewer ordinary records. Raise it if records of

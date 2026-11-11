@@ -687,10 +687,13 @@ pub const SAFETY_DECISION_PROVENANCE: u8 = 0x1C;
 const _: () = assert!(azos_decision::COMPACT_BASE_CODE == SAFETY_DECISION_REFUSED);
 const _: () = assert!(azos_decision::COMPACT_EXT_CODE == SAFETY_DECISION_PROVENANCE);
 const _: () = assert!(azos_decision::COMPACT_BYTES == LOG_PAYLOAD_BYTES);
-// A safety receipt (at most `COMPACT_PARTS_MAX` payloads) fits the reserve a
-// stop leaves to the refusals: with the queue at its ordinary limit, a unit of
-// the largest size still finds its slots.
-const _: () = assert!(QUEUE_SAFETY_RESERVE - STOP_KEEPS_FREE >= azos_decision::COMPACT_PARTS_MAX);
+// A safety receipt (at most `COMPACT_PARTS_MAX` payloads) is admitted one unit
+// past the ordinary limit, and that stays below the stop's limit, so a stop's
+// record always has the slots a refusal flood could not take.
+#[cfg(not(feature = "ring-reserve-canary"))]
+const _: () = assert!(
+    LOG_QUEUE_CAPACITY - STOP_KEEPS_FREE > ORDINARY_QUEUE_LIMIT + azos_decision::COMPACT_PARTS_MAX
+);
 
 /// The boot's identity on the medium: the serial of the first log file this
 /// boot opened plus one (0: the recorder has not opened one). It is the
@@ -1082,7 +1085,12 @@ impl Admit {
     const fn limit(self) -> usize {
         match self {
             Admit::Safety => LOG_QUEUE_CAPACITY,
-            Admit::Stop | Admit::Refusal => LOG_QUEUE_CAPACITY - STOP_KEEPS_FREE,
+            Admit::Stop => LOG_QUEUE_CAPACITY - STOP_KEEPS_FREE,
+            // One receipt past the ordinary limit, never into the stop band:
+            // a refusal loop on the motor path cannot cost a stop its record.
+            // Canary `refusal-shares-stop-band-canary`: the stop's limit.
+            Admit::Refusal if cfg!(feature = "refusal-shares-stop-band-canary") => LOG_QUEUE_CAPACITY - STOP_KEEPS_FREE,
+            Admit::Refusal => ORDINARY_QUEUE_LIMIT + azos_decision::COMPACT_PARTS_MAX,
             Admit::Ordinary | Admit::Commit => ORDINARY_QUEUE_LIMIT,
         }
     }
