@@ -301,6 +301,22 @@ fn a_contained_config_row_refuses_every_key_with_a_receipt() {
     assert_eq!(ran.load(Ordering::SeqCst), 3);
 }
 
+/// The companion's address is the one peer containment lets a socket reach, so
+/// writing it is as heavy as opening a way in: only a `full` row may.
+/// **Canary.** `config-companion-tune-canary`: the keys tune, red.
+#[test]
+fn the_companion_address_is_an_open_config_key() {
+    let _g = fresh();
+    effect_gate::set_envelope_probe(probe);
+    let ran = AtomicU32::new(0);
+    for key in [&b"behavior_server_ip"[..], b"behavior_server_port"] {
+        assert_eq!(ConfigOp::of_key(key), ConfigOp::Open, "{key:?}");
+        assert!(run(&config(CAUTIOUS, key), &ran).is_err(), "{key:?} written under a cautious row");
+        assert!(run(&config(SLOW, key), &ran).is_err());
+        assert!(run(&config(DEV, key), &ran).is_ok());
+    }
+}
+
 /// `cautious` lets a Domain stage an update and not switch to it; `slow` and
 /// `contained` neither. A refusal is `Rule::EnvelopeOta` `[step, slot, level]`.
 /// **Canary.** `envelope-row-canary`: red.

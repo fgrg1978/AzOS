@@ -179,7 +179,7 @@ pub enum ConfigOp {
     /// panic reboot.
     Arm = 2,
     /// A key that opens a way in or changes what boots: the OTA listener, the
-    /// bench halt, the autorun image. These are the keys a signed `CONFIG.INI`
+    /// bench halt, the autorun image, the companion's address. These are the keys a signed `CONFIG.INI`
     /// protects first (`azos_config::signed`).
     Open = 3,
 }
@@ -199,6 +199,9 @@ impl ConfigOp {
     pub fn of_key(key: &[u8]) -> ConfigOp {
         match key {
             b"ota_auto_recv_port" | b"bench_boot" | b"autorun" => ConfigOp::Open,
+            // The only peer the containment exemption lets a socket reach.
+            b"behavior_server_ip" | b"behavior_server_port"
+                if !cfg!(feature = "config-companion-tune-canary") => ConfigOp::Open,
             b"estop_gpio_pin" | b"watchdog_ms" | b"panic_reboot_ms" => ConfigOp::Arm,
             _ => ConfigOp::Tune,
         }

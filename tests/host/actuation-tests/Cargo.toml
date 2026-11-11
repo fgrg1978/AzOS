@@ -11,6 +11,8 @@ description = "Host-side tests for write-ahead receipts (innovation B1): the eff
 #            (the two write-ahead tests must FAIL; see src/lib.rs)
 
 [features]
+# common's envelope.rs canary: the companion-link keys are `Tune` again.
+config-companion-tune-canary = ["azos_common/config-companion-tune-canary"]
 # effect_gate.rs's gate canary: the device op is issued before its record is
 # committed. A known value here, off unless the canary row builds with it.
 effect-issue-before-commit-canary = []

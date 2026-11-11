@@ -12905,6 +12905,7 @@ host_job host_canary_row "envelope: egress row canary" actuation-tests envelope-
 # (a Domain held from `config set`, from `ota switch`, from a reservation) wait
 # for the testing week.
 host_job host_canary_row "envelope: config row canary" actuation-tests envelope-row-canary a_contained_config_row_refuses_every_key_with_a_receipt
+host_job host_canary_row "envelope: companion key canary" actuation-tests config-companion-tune-canary the_companion_address_is_an_open_config_key
 host_job host_canary_row "envelope: ota row canary" actuation-tests envelope-row-canary an_ota_row_stops_a_domain_at_the_step_its_level_reaches
 host_job host_canary_row "envelope: rt_time row canary" actuation-tests envelope-row-canary an_rt_time_row_caps_what_one_reservation_may_take
 # R6: the dry run and the speculative chain (crates/core/actuation effect_spec.rs;

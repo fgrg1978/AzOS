@@ -5,7 +5,12 @@ edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
+[features]
+# Canary (host suite `actuation-tests`): the companion-link keys are ordinary
+# tuning again. Never in a real build.
+config-companion-tune-canary = []
+
 [dependencies]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))', 'cfg(feature, values("config-companion-tune-canary"))'] }
