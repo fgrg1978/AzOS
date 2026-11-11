@@ -12498,7 +12498,7 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          shell-tests sh-tests term-tests input-tests inputd-tests audiod-tests names-tests coreutils-tests devif-tests panic-policy-tests energy-tests thermal-tests power-tests linux-abi-tests linux-rt-tests ualloc-tests
          fuzz-replay percpu-tests trace-tests iommu-tests pci-tests dma-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests micro-tests hwbus-tests
-         logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests
+         logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof
          usb-tests usb-hid-tests relibc-azos-tests rpc-tests tpm-tests soc-tests compmgr-tests compose-tests compositor-tests cfi-tests zenohd-tests tls-tests ptpd-tests quic-tests mcpd-tests sshd-tests ethercat-tests infsrv-tests usb-cdc-tests usb-uvc-tests srv-tests ext4-tests"
 # The same hole, one suite at a time: percpu-tests and four suites
 # from b6d74c00 were never in the list above. Every tracked suite is now either
@@ -12518,6 +12518,66 @@ for c in $HOST_SUITES; do
         *) host_job test_host "$c" "${REPO_ROOT}/tests/host/${c}" ;;
     esac
 done
+# ── proof: the e-stop latch (Documentation/design/proofs.md) ───────────────
+#
+# Kani over the real estop.rs (tests/host/latch-proof/src/proofs.rs): every
+# harness must be verified. Without Kani the row runs the same statements as a
+# bounded enumeration (src/bounded.rs) and says so. The canary builds the
+# suite with `estop-latch-store-canary` (the release drops the bit with a plain
+# store): Kani must fail a harness, or, without Kani, the enumeration must.
+# Kani runs from a directory outside the tree, as the cap-tests row does; the
+# signature check and the clock are stubbed, hence `-Z stubbing`.
+proof_latch_row() {
+    local label="proof: e-stop latch" suite="${REPO_ROOT}/tests/host/latch-proof" out want kcwd
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    if "$CI_REAL_CARGO" kani --version >/dev/null 2>&1; then
+        want="$(grep -c '#\[kani::proof\]' "$suite/src/proofs.rs")"
+        kcwd="$(mktemp -d)"
+        CARGO_TARGET_DIR="$AZOS_OUT/target/kani-latch" \
+            host_cargo out "$kcwd" kani -Z stubbing --manifest-path "$suite/Cargo.toml"
+        rmdir "$kcwd" 2>/dev/null
+        if [ "${want:-0}" -gt 0 ] \
+           && echo "$out" | qgrep -qF "Complete - ${want} successfully verified harnesses, 0 failures, ${want} total." ; then
+            ok; echo "      Kani: ${want} harnesses verified"
+        else
+            bad; echo "      expected ${want:-?} verified harnesses; Kani said:"
+            echo "$out" | grep -E "^Checking harness|^VERIFICATION|^Complete|^error|Status: FAILURE" | sed -n 1,20p | sed 's/^/        /'
+        fi
+    else
+        touch "$suite/src/lib.rs" 2>/dev/null || true
+        CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/latch-proof-bounded" \
+            host_cargo out "$suite" test --release bounded::
+        if echo "$out" | qgrep -qE "test result: ok\. [0-9]+ passed; 0 failed" \
+           && ! echo "$out" | qgrep -qE "^warning: "; then
+            ok; echo "      Kani not installed: bounded host check only (cargo install --locked kani-verifier && cargo kani setup)"
+        else
+            bad; echo "$out" | grep -m6 -E "^error|^warning|test result|panicked at" | sed 's/^/      /'
+        fi
+    fi
+}
+host_job proof_latch_row "proof: e-stop latch"
+proof_latch_canary_row() {
+    local label="proof: e-stop latch canary" suite="${REPO_ROOT}/tests/host/latch-proof" out kcwd
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    if "$CI_REAL_CARGO" kani --version >/dev/null 2>&1; then
+        kcwd="$(mktemp -d)"
+        CARGO_TARGET_DIR="$AZOS_OUT/target/kani-latch-canary" \
+            host_cargo out "$kcwd" kani -Z stubbing --features estop-latch-store-canary --manifest-path "$suite/Cargo.toml"
+        rmdir "$kcwd" 2>/dev/null
+        if echo "$out" | qgrep -qE "^VERIFICATION:- FAILED" && echo "$out" | qgrep -qE "Description: \"\"?P[123]"; then
+            ok; echo "$out" | grep -m1 -E "Description: \"\"?P[123]" | sed 's/^[[:space:]]*- /      canary caught: /' | cut -c1-200
+        else
+            bad; echo "      Kani did not fail a harness with estop-latch-store-canary"
+        fi
+    else
+        echo "SKIP (Kani not installed; the bounded canary row below covers it)"
+    fi
+}
+host_job proof_latch_canary_row "proof: e-stop latch canary"
+host_job host_canary_row "proof: e-stop latch bounded canary" latch-proof estop-latch-store-canary the_latch_holds_under_every_bounded_interleaving
+
 # ── VA: user-page permission canaries, host side ──────────────────
 #
 # A permission fix's host test is in its suite above; its canary is a gate
