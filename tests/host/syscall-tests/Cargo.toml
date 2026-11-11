@@ -277,6 +277,7 @@ quota-stop-refused-canary = ["azos_ipc/quota-stop-refused-canary"]
 quota-racy-canary = ["azos_ipc/quota-racy-canary"]
 quota-copy-no-debit-canary = ["azos_ipc/quota-copy-no-debit-canary"]
 device-gen-unchecked-canary = []
+quota-motor-all-per-effect-canary = []
 quota-idempotent-charged-canary = ["azos_ipc/quota-idempotent-charged-canary"]
 move-lifts-depth-canary = ["azos_ipc/move-lifts-depth-canary"]
 # SUBTREE-POLICY: mirrors azos_syscall's gate canary in the pulled-in

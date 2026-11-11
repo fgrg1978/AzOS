@@ -1747,3 +1747,28 @@ fn a_wheel_initialised_again_makes_its_old_capabilities_stale() {
     assert!(crate::khost::admit(key::MOTOR, s.tid, old1, motor_hdr()).is_ok(), "the other wheel was not initialised again");
     assert!(crate::khost::admit(key::MOTOR, s.tid, grant(0), motor_hdr()).is_ok(), "a capability granted after it");
 }
+
+/// **Only the effect ops are charged per effect.** A wheel's capability with a
+/// quota of 2 uses: a PID op (`pid_target`, which moves both wheels through the
+/// motor PID loop and never reaches the effect gate) takes one use in `admit`,
+/// the third is refused; the effect ops (`speed`) and the idempotent `angle`
+/// take none there.
+///
+/// **Canary** (`quota-motor-all-per-effect-canary`): every Motor op is treated
+/// as an effect, and the PID op is free.
+#[test]
+fn a_motor_pid_op_takes_a_use_and_the_effect_ops_do_not() {
+    use azos_devif::MotorIdl as M;
+    let _g = serial();
+    let s = scene();
+    let ep = caveated(&s, key::MOTOR, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::count(2))]);
+    let hdr = |op| azos_idl::header(M::ID, M::LEVEL, op);
+    let call = |op| crate::khost::admit(key::MOTOR, s.tid, ep, hdr(op)).is_ok();
+    for _ in 0..3 {
+        assert!(call(M::OP_SPEED) && call(M::OP_ANGLE), "an effect op and a query are free in admit");
+    }
+    assert!(call(M::OP_PID_TARGET));
+    assert!(call(M::OP_PID_ENABLE));
+    assert!(!call(M::OP_PID_GAINS), "the third use is past the quota");
+    assert!(!call(M::OP_PID_RESET));
+}

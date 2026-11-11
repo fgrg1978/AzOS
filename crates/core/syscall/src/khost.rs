@@ -292,10 +292,10 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
         }
         // The quota is spent here, where the op is known: an op the IDL
         // declares idempotent takes nothing, and an interface whose effects
-        // are charged one by one (`motor_host::through_gate`) takes nothing
+        // are charged one by one (`per_effect`) takes nothing
         // for the call. Everything else takes one use.
         let idempotent = row(key).is_some_and(|r| (r.idempotent)(op));
-        if let Err(e) = t.charge_hosted(h, idempotent, EFFECT_KEYS.contains(&key)) {
+        if let Err(e) = t.charge_hosted(h, idempotent, per_effect(key, op)) {
             return Some(Err(e));
         }
         Some(Ok(Caller { tid, badge: ext.badge, rights, ep: ep_raw }))
@@ -324,10 +324,19 @@ const _: () = {
     assert!(azos_common::devgen::KEY_MOTOR == azos_devif::key::MOTOR);
 };
 
-/// The hosted interfaces whose effects pass the effect gate, and so charge a
-/// capability's `QUOTA` one effect at a time (`motor_host::through_gate`), a
-/// stop never.
-const EFFECT_KEYS: &[u16] = &[azos_devif::key::MOTOR];
+/// Is op `op` of interface `key` an effect behind the effect gate, so that
+/// its quota is charged one effect at a time (`motor_host::through_gate`: a
+/// reversible effect takes one, a stop none) and `admit` charges nothing for
+/// the call? Only the four ops of `Motor` that reach the gate; every other
+/// non-idempotent op, the PID ops included, takes one use in `admit`.
+/// Canary `quota-motor-all-per-effect-canary`: every `Motor` op, as the key
+/// was treated before.
+fn per_effect(key: u16, op: u16) -> bool {
+    use azos_devif::MotorIdl as M;
+    key == azos_devif::key::MOTOR
+        && (cfg!(feature = "quota-motor-all-per-effect-canary")
+            || matches!(op, M::OP_SPEED | M::OP_DRIVE | M::OP_DIRECTION | M::OP_COMMAND))
+}
 
 /// One hosted interface: its host key, whether its requests may carry
 /// capability entries (derived from the IDL: some op takes a `Cap` or a

@@ -74,6 +74,9 @@ module-refusal-silent-canary = []
 # Gate canary (syscall-tests `motor_guards`): `khost::admit` does not compare the
 # device generation stamped in the capability with the device's current one.
 device-gen-unchecked-canary = []
+# Gate canary (syscall-tests `motor_guards`): every Motor op is charged per effect,
+# so the PID ops take no use in `khost::admit`.
+quota-motor-all-per-effect-canary = []
 # Gate canary (syscall-tests `fs_tree_caps`): a stat, listing or statfs through a directory
 # capability does not tell the filesystem the directory's root.
 beneath-root-canary = []

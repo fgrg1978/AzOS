@@ -14364,6 +14364,8 @@ host_job host_canary_row "cap: quota charges a query canary" cap-tests quota-ide
     an_idempotent_op_is_not_charged
 host_job host_canary_row "cap: quota hosted query charged canary" syscall-tests quota-idempotent-charged-canary \
     a_hosted_call_takes_one_use_and_a_query_takes_none
+host_job host_canary_row "cap: quota motor pid free canary" syscall-tests quota-motor-all-per-effect-canary \
+    a_motor_pid_op_takes_a_use_and_the_effect_ops_do_not
 host_job host_canary_row "cap: quota wheel stop refused canary" syscall-tests quota-stop-refused-canary \
     a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop
 # A wheel initialised again stales the capabilities of the old one (devgen).
