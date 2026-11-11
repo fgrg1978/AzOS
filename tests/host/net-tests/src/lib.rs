@@ -8680,11 +8680,12 @@ mod connect_handshake_deadline {
     }
 }
 
-/// Entry points for `tests/fuzz/net-fuzz` (cargo-fuzz). Compiled only under the
-/// `--cfg fuzzing` cargo-fuzz passes to every crate it builds; it lives here
+/// Entry points for `tests/fuzz/net-fuzz` (cargo-fuzz). Compiled under the
+/// `--cfg fuzzing` cargo-fuzz passes to every crate it builds, and in this
+/// crate's tests (`fuzz_replay` runs the checked-in inputs); it lives here
 /// to reuse this crate's shims (inbound queue, raw TX capture, netcfg) and the
 /// real `crates/net/stack` modules it already pulls in.
-#[cfg(fuzzing)]
+#[cfg(any(fuzzing, test))]
 pub mod fuzz_entry {
     use super::{arp, dhcp, dns, inbound, ip, ipv6, net_get_ip, net_get_mac, net_poll, raw, tcp, udp};
     use azos_limits::TCP_MAX_CONNS;
@@ -8803,7 +8804,11 @@ pub mod fuzz_entry {
     fn set_ack(f: &mut [u8], ack: u32) {
         if f.len() < 14 + 20 || f[12..14] != [0x08, 0x00] || f[23] != 6 { return; }
         let l4 = 14 + usize::from(f[14] & 0x0F) * 4;
-        if f.len() >= l4 + 12 { f[l4 + 8..l4 + 12].copy_from_slice(&ack.to_be_bytes()); }
+        if f.len() >= l4 + 12 { set_seg_ack(&mut f[l4..], ack); }
+    }
+
+    fn set_seg_ack(seg: &mut [u8], ack: u32) {
+        if seg.len() >= 12 { seg[8..12].copy_from_slice(&ack.to_be_bytes()); }
     }
 
     /// A sequence of Ethernet frames through `net_poll`, the kernel's RX
@@ -8877,6 +8882,175 @@ pub mod fuzz_entry {
             let _ = dns::parse_response(data, id);
             let _ = dns::parse_response(data, id ^ 1);
         }
+    }
+
+    const SEG_PORT: u16 = 80;
+    const SEG_PEER_PORT: u16 = 40000;
+    const SEG_PEER_ISN: u32 = 0x1000;
+    const SEG_PEER_IP: [u8; 4] = [10, 0, 0, 9];
+
+    /// What a run of [`tcp_segments`] did to the connection it prepared.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SegOutcome {
+        /// A connection of the port was in ESTABLISHED when the segments began.
+        pub established: bool,
+        /// Bytes the application read from it after the segments.
+        pub delivered: usize,
+    }
+
+    fn seg_bytes(sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut s = Vec::with_capacity(20 + payload.len());
+        s.extend_from_slice(&sport.to_be_bytes());
+        s.extend_from_slice(&dport.to_be_bytes());
+        s.extend_from_slice(&seq.to_be_bytes());
+        s.extend_from_slice(&ack.to_be_bytes());
+        s.extend_from_slice(&[5 << 4, flags, 0x10, 0x00, 0, 0, 0, 0]);
+        s.extend_from_slice(payload);
+        seg_checksum(&mut s);
+        s
+    }
+
+    fn seg_checksum(s: &mut [u8]) {
+        if s.len() < 18 { return; }
+        s[16] = 0; s[17] = 0;
+        let pseudo = ip::pseudo_checksum(&SEG_PEER_IP, &net_get_ip(), 6, s.len() as u16);
+        let ck = tcp::tcp_checksum(pseudo, s);
+        s[16..18].copy_from_slice(&ck.to_be_bytes());
+    }
+
+    fn seg_deliver(s: &[u8], ce: bool) {
+        tcp::handle_checked_ce(&SEG_PEER_IP, &net_get_ip(), s, ce);
+        if tcp::TCP_DELACK_PASS_FLUSH { tcp::flush_held_acks(false); }
+    }
+
+    /// Every TCP segment this stack sent carries a checksum that verifies.
+    fn assert_tx_checksums() {
+        for f in raw::all() {
+            if f.len() < 14 + 20 || f[12..14] != [0x08, 0x00] || f[23] != 6 { continue; }
+            let l4 = 14 + usize::from(f[14] & 0x0F) * 4;
+            let end = (14 + usize::from(u16::from_be_bytes([f[16], f[17]]))).min(f.len());
+            if end < l4 + 20 { continue; }
+            let (src, dst) = ([f[26], f[27], f[28], f[29]], [f[30], f[31], f[32], f[33]]);
+            let acc = sum16(&dst, sum16(&src, 6 + (end - l4) as u32));
+            assert_eq!(fold(sum16(&f[l4..end], acc)), 0, "a segment left with a bad checksum");
+        }
+    }
+
+    fn abort_all() {
+        for idx in 0..TCP_MAX_CONNS {
+            tcp::abort(idx);
+            tcp::close(idx);
+        }
+    }
+
+    /// TCP segments into the receive path of one prepared connection
+    /// (`tcp::handle_checked_ce`, below IP and its checksums). Input: a state
+    /// byte (`% 5`: 0 a bare listener; 1 ESTABLISHED; 2 ESTABLISHED with data in
+    /// flight; 3 our FIN sent; 4 the peer's FIN taken), then repeated
+    /// `[flags, len_hi, len_lo, segment...]`. `flags & 1` fixes the checksum,
+    /// `& 2` sets the acknowledgment to what this stack last sent, `& 4` the
+    /// sequence to the peer's next, `& 8` the ports to the connection's, `& 16`
+    /// delivers it with the IPv4 CE mark. Afterwards: a TCP tick, a read of what
+    /// was delivered, every connection aborted so the next input starts clean.
+    pub fn tcp_segments(data: &[u8]) -> SegOutcome {
+        tcp::init(net_get_mac(), net_get_ip());
+        abort_all();
+        arp::cache_reset_for_test();
+        ip::arp_txq_reset_for_test();
+        arp::insert(SEG_PEER_IP, [0x02, 0, 0, 0, 0, 0x09]);
+        raw::reset();
+        let (state, mut rest) = data.split_first().map_or((0, &[][..]), |(s, r)| (s % 5, r));
+        assert!(tcp::listen(SEG_PORT) >= 0, "listen");
+        let mut peer_next = SEG_PEER_ISN.wrapping_add(1);
+        let mut conn = None;
+        if state > 0 {
+            seg_deliver(&seg_bytes(SEG_PEER_PORT, SEG_PORT, SEG_PEER_ISN, 0, 0x02, &[]), false);
+            let ours = next_seq_we_sent().expect("a SYN to a listener is answered");
+            seg_deliver(&seg_bytes(SEG_PEER_PORT, SEG_PORT, peer_next, ours, 0x10, &[]), false);
+            let c = tcp::accept(SEG_PORT);
+            assert!(c >= 0, "the handshake did not establish");
+            conn = Some(c as usize);
+            assert!(tcp::conn_state(c as usize) == tcp::TcpState::Established, "not established");
+            match state {
+                2 => { tcp::send_data(c as usize, &[0x41; 700]); }
+                3 => tcp::close(c as usize),
+                4 => {
+                    seg_deliver(&seg_bytes(SEG_PEER_PORT, SEG_PORT, peer_next, ours, 0x11, &[]), false);
+                    peer_next = peer_next.wrapping_add(1);
+                }
+                _ => {}
+            }
+        }
+        let established = conn.is_some();
+        let mut n = 0;
+        while rest.len() >= 3 && n < 16 {
+            let flags = rest[0];
+            let len = usize::from(u16::from_be_bytes([rest[1], rest[2]])).min(rest.len() - 3).min(1500);
+            let mut s = rest[3..3 + len].to_vec();
+            rest = &rest[3 + len..];
+            if flags & 2 != 0 {
+                if let Some(a) = next_seq_we_sent() { set_seg_ack(&mut s, a); }
+            }
+            if flags & 4 != 0 && s.len() >= 8 { s[4..8].copy_from_slice(&peer_next.to_be_bytes()); }
+            if flags & 8 != 0 && s.len() >= 4 {
+                s[0..2].copy_from_slice(&SEG_PEER_PORT.to_be_bytes());
+                s[2..4].copy_from_slice(&SEG_PORT.to_be_bytes());
+            }
+            if flags & 1 != 0 { seg_checksum(&mut s); }
+            seg_deliver(&s, flags & 16 != 0);
+            n += 1;
+        }
+        tcp::tcp_tick();
+        let mut delivered = 0;
+        if let Some(c) = conn {
+            let mut buf = [0u8; 2048];
+            loop {
+                let r = tcp::recv(c, &mut buf);
+                if r <= 0 { break; }
+                delivered += r as usize;
+            }
+        }
+        assert_tx_checksums();
+        abort_all();
+        raw::reset();
+        SegOutcome { established, delivered }
+    }
+}
+
+/// The checked-in inputs of `tests/fuzz/net-fuzz`'s `tcp_segment` target, run
+/// without the fuzzer.
+#[cfg(test)]
+mod fuzz_replay {
+    use super::fuzz_entry::tcp_segments;
+    use super::NET_SERIAL as SERIAL;
+
+    const DIR: &str = env!("CARGO_MANIFEST_DIR");
+
+    #[test]
+    fn the_checked_in_tcp_segments_replay_clean() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let n = azos_fuzz_replay::replay(DIR, "net", "tcp_segment", |b| {
+            tcp_segments(b);
+        });
+        assert!(n >= 3, "{n} inputs");
+    }
+
+    /// Each seed does what its name says to the connection it prepares. The
+    /// payload seeds are red under `tcp-no-ack-canary` (the segment without the
+    /// ACK bit is delivered) and `tcp-closewait-data-canary` (text after the
+    /// peer's FIN is taken).
+    #[test]
+    fn the_seeds_hold_what_the_state_machine_refuses_and_takes() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let seeds = azos_fuzz_replay::inputs(DIR, "net", "tcp_segment");
+        let run = |n: &str| tcp_segments(&seeds.iter().find(|(p, _)| p.ends_with(n)).unwrap_or_else(|| panic!("no seed {n}")).1);
+        assert!(!run("syn_cold").established);
+        let o = run("data_then_fin");
+        assert!(o.established);
+        assert_eq!(o.delivered, 18, "the request reaches the application");
+        assert_eq!(run("data_without_ack").delivered, 0, "a segment without the ACK bit carries no data");
+        assert_eq!(run("data_after_peer_fin").delivered, 0, "no text after the peer's FIN");
+        assert_eq!(run("rst_in_window").delivered, 0);
     }
 }
 
