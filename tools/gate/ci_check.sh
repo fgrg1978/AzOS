@@ -12890,6 +12890,7 @@ host_job host_canary_row "ip: forwarded options canary" net-tests forward-ip-opt
 # cleared, and for a connection a peer opened (socket.rs `egress_owner`, `socket_accept_owned`).
 host_job host_canary_row "envelope: level change canary" net-tests egress-level-cache-canary a_tighter_envelope_level_asks_the_gate_again
 host_job host_canary_row "envelope: accept canary" net-tests accept-ungated-canary an_accepted_connection_is_held_to_the_owners_envelope
+host_job host_canary_row "envelope: refused accept errno canary" syscall-tests accept-refusal-canary a_refused_accept_is_eacces_not_eagain
 host_job host_canary_row "estop: dead uart line canary" actuation-tests estop-line-dead-ready-canary \
     a_dead_uart_estop_line_latches_the_estop_and_an_absent_one_is_said
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops

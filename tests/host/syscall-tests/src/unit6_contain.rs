@@ -1124,6 +1124,16 @@ fn grant_link(tid: u32) {
     );
 }
 
+/// An accept the egress gate refused answers `EACCES`, not `EAGAIN`: ring 3
+/// retries on `EAGAIN`, and each retry would close the next queued connection.
+/// **Canary** `accept-refusal-canary`.
+#[test]
+fn a_refused_accept_is_eacces_not_eagain() {
+    use azos_abi::error::Errno;
+    assert_eq!(accept_failure(azos_net::socket::EGRESS_REFUSED), Errno::EACCES.to_syscall_ret());
+    assert_eq!(accept_failure(-1), Errno::EAGAIN.to_syscall_ret());
+}
+
 /// The exemption's predicate: the grant, a destination, and that destination
 /// being the configured peer, all three.
 ///

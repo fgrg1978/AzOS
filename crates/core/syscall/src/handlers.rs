@@ -882,6 +882,16 @@ fn contained_send_exempt(fd: u64) -> bool {
         && companion_link_exempt(true, azos_net::socket::socket_peer_v4(fd as i32), companion_peer())
 }
 
+/// What a failed `accept` answers: `EACCES` for a connection the egress gate
+/// refused (a retry would only take the next queued one), `EAGAIN` otherwise.
+pub(crate) fn accept_failure(conn: i32) -> i64 {
+    if conn == azos_net::socket::EGRESS_REFUSED && !cfg!(feature = "accept-refusal-canary") {
+        azos_abi::error::Errno::EACCES.to_syscall_ret()
+    } else {
+        azos_abi::error::Errno::EAGAIN.to_syscall_ret()
+    }
+}
+
 /// Permission denied error code.
 pub(crate) const E_PERM: i64 = -99;
 
@@ -3239,7 +3249,7 @@ pub fn sys_accept_typed(cap_raw: u64) -> i64 {
     let Some(owner) = socket_owner_for_caller() else { return -1 };
     let conn = azos_net::socket_accept_owned(fd as i32, owner);
     if conn < 0 {
-        return Errno::EAGAIN.to_syscall_ret();
+        return accept_failure(conn);
     }
     let tid = azos_sched::current_task_tid();
     match azos_ipc::cap_store::grant::<Socket>(tid, CapPerms::RW_DELEGATE, conn as u32) {
