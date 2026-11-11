@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Review records for changes inside the safety core's boundary (tools/lint/safety_core.tsv),
+# read by `python3 tools/lint/safety_core_trace.py --reviews`. One row per review:
+#
+#   <commit><TAB><files><TAB><reviewer><TAB><YYYY-MM-DD>
+#
+# commit    a hash prefix of 7 or more characters
+# files     `*` for every boundary file the commit touches, or a comma-separated list of the ones reviewed
+# reviewer  who reviewed it
+# date      the day of the review
+#
+# The report lists commits that touch a boundary file and are not fully covered by rows here.
+# It does not fail the gate; `--enforce` makes it do so.
