@@ -102,7 +102,17 @@ is then physically bounded tighter (`SAFETY_LOW_CONFIDENCE_CAP_PCT`) than a
 deterministic one.
 
 The signal can only tighten the envelope. The companion cannot use it to loosen
-anything.
+anything, and the cap is not lifted by a later normal command: it is lifted only
+by clearing degraded mode (`DEGRADE_CLEAR`), which needs the operator's signed
+warrant ([degrade-levels.md](degrade-levels.md)).
+
+Where it runs: the companion's frames arrive at the ring-3 behaviour engine,
+which hands the ones that ask for authority to the kernel through the
+`Authority` interface; the kernel records the flag when it decodes an actuator
+frame (`authority_frame` in `frames.rs`), and `motor_envelope` reads it at the
+single point where a motor command becomes a duty. Because that is the same
+chokepoint as the base envelope, the confidence cap cannot be bypassed any more
+than the base cap can. The cost is one atomic load and one `min`.
 
 ## Why a runtime gate
 
@@ -128,12 +138,11 @@ Source: `crates/domains/robot/behavior/src/safety.rs`, `crates/domains/robot/beh
 
 * The speed unit is a duty percentage per wheel. The envelope does not know
   the robot's real velocity, mass or stopping distance.
-* The confidence input is binary and coarse. The flag tracks the most recent
-  actuator command, not a tag carried through the engine, and a low-confidence
-  command keeps the cap low until a normal command clears it. That is the
-  conservative direction, and the motor-command watchdog (500 ms) safe-stops on
-  link loss regardless. A graded confidence needs a confidence byte on the
-  command.
+* The confidence input is binary and coarse. The flag is one system-wide state,
+  not a tag carried through the engine, and once set it holds the cap low until
+  degraded mode is cleared with the operator's warrant. That is the conservative
+  direction, and the motor-command watchdog (500 ms) safe-stops on link loss
+  regardless. A graded confidence needs a confidence byte on the command.
 * No acceleration or jerk limit (it needs the previous output as state), and no
   check of the commanded motion against a geofence.
 * Types other than wheeled and Ackermann get no per-type magnitude cap in this

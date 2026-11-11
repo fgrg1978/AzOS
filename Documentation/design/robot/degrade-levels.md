@@ -5,9 +5,10 @@ end of the link) restrict what the machine may do without stopping it
 outright. The companion selects one of four ordered levels. Each level caps motor
 speed, and the most restrictive one also denies write and actuation
 capabilities to user tasks. The kernel decides what each level means; the
-companion can raise or lower the level on the wire, but a level can only deny or
-slow and never grants anything, and an unrecognised or malformed input resolves
-to the most restrictive level.
+companion can raise the level on the wire at any time, lowering it needs the
+operator's signed warrant, a level can only deny or slow and never grants
+anything, and an unrecognised or malformed input resolves to the most
+restrictive level.
 
 This is one use of the general kernel: the level state lives in the capability
 core, the speed mapping lives in a robot-domain leaf crate, and the enforcement
@@ -93,13 +94,23 @@ byte arms containment with `DEGRADE_REASON_MALFORMED` (0xFF); it does not clear.
 the graded level, with the invariant that `degraded_active()` is true exactly
 when the level is CONTAINED. The one-bit and four-level views cannot disagree.
 
+**Relaxing needs the operator.** A frame that tightens the machine is always
+admitted: it can only stop or slow it. A frame that relaxes it is admitted only
+with the operator's signed warrant appended (a nonce and an Ed25519 signature
+over the frame's kind and body), which the kernel verifies before it acts
+(`relax_body_len`, `warranted`). Relaxing is clearing degraded mode, lowering the
+semantic level, and, while the machine is contained, a payload or configuration
+frame that turns something on or moves it (turning spray, the buzzer or camera
+power off tightens, and needs none). A relaxing frame without a valid warrant is
+refused and recorded. A `DEGRADE_CLEAR` that passes lifts containment and the
+low-confidence cap together.
+
 **Clearing from a mode command.** A `PKT_MODE` command clears containment only
 when its mode id is `MODE_ID_ESTOP_RESET` (0xFF), the same reserved value that
-clears an emergency stop (`mode_clears_containment`). Any other mode id leaves
-the level as it was and, while containment is active, is recorded as a refusal
-(`mode_degrade_record`). Unlike the e-stop, whose clear needs the operator's
-signed release proof in the same frame, containment is cleared by the bare
-reset id: the level is the companion's to set, not the operator's.
+clears an emergency stop (`mode_clears_containment`), and, like every relaxing
+frame, only with the operator's warrant. Any other mode id leaves the level as
+it was and, while containment is active, is recorded as a refusal
+(`mode_degrade_record`).
 
 **Sticky.** A level holds until the companion sends another. There is no timeout on
 the level: it is a standing constraint, not a heartbeat. Loss of the link is a
@@ -107,7 +118,8 @@ separate failure, handled by the 500 ms motor-command watchdog in
 `crates/domains/robot/safety-core/src/rt_motor.rs`, which safe-stops at any level.
 
 **Global.** The level is one system-wide value, set at packet ingest and read
-at each enforcement point. It is coarse by design. The level is one system-wide value by design.
+at each enforcement point. It is coarse by design: the level is not per task
+and does not decay.
 
 ## Companion loss
 
@@ -194,12 +206,11 @@ because the other covers it is wrong.
 
 Source: `crates/core/ipc/src/cap.rs`
 
-A level can only deny or slow. It grants nothing. A companion that is wrong,
-compromised or hallucinating can over-contain, or can return the level to FULL,
-which is the unrestricted baseline; it cannot widen access beyond that baseline
-through this path. The emergency stop and
-the in-kernel envelope remain the authority on physical motion regardless of
-the companion.
+A level can only deny or slow. It grants nothing. A companion that is wrong
+or hallucinating can over-contain, which fails safe; it cannot lower a level or
+widen access through this path, because lowering needs the operator's warrant.
+The emergency stop and the in-kernel envelope remain the authority on physical
+motion regardless of the companion.
 
 ## Flight recorder
 
@@ -264,6 +275,43 @@ the companion's kind.
 report carrying a level from the topology's `[degrade.NAME]` rows
 (`report_battery` in `crates/core/energy/src/policy.rs`). Each keeps its own
 level and records its changes.
+
+## Design rationale
+
+Source: `crates/core/ipc/src/cap.rs`, `crates/domains/robot/behavior/src/safety.rs`
+
+**Why the trigger is the companion.** Two kinds of hazard reach the kernel. The
+kernel derives physical ones from its own sensors (an obstacle, a tilt, a flat
+battery) and answers them locally. A situational hazard (the planner has gone
+blind, its sensors disagree, something it cannot model) is knowledge only the
+companion has. The level is the channel for that knowledge, and it only ever
+constrains. Per-command doubt is a different signal: the confidence flag in
+[motor-envelope.md](motor-envelope.md) says "trust this one command less",
+the level says "I cannot assess the world".
+
+**Why policy sits at the capability chokepoint.** A minimal capability system
+keeps policy out of its dereference path (mechanism and policy are separate, and
+every line there is trusted base). Here the check is one atomic load and one
+compare after every forgery check, so it cannot change the outcome of those
+checks, and containment cannot be bypassed by any path that dereferences a
+capability. That is what a blunt stop cannot express: freeze the blast radius of
+untrusted user-space activity (no message sends, no socket or file writes, no
+actuation calls) while the kernel's own control loop keeps the machine safe.
+
+**Why every write is frozen, not a class of capabilities.** Exempting a
+"safety-critical" capability class from the freeze would keep the safe-stop path
+usable, but the safe-stop path in the kernel does not dereference capabilities,
+so the exemption would protect a path the capability layer does not gate. Worse,
+exempting the actuation capabilities would let a compromised user task keep
+actuating while contained. Freezing all user-task writes is simpler and strictly
+more restraining. The few operations that must stay live are named and resolved
+on separate paths, as in [Enforcement](#enforcement): releasing an object the
+caller holds, and wheel commands, which the motor layer halts by its own rule.
+
+**Why a graded level and not a bit.** Four ordered levels compose with the other
+ceilings by taking a minimum, and the unknown resolves to the tightest. A
+single containment bit is the degenerate case, and the one-bit packet is kept
+as such.
 
 ## Limitations
 
