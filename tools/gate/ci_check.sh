@@ -12496,7 +12496,7 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          fs-tests arch-tests drivers-tests mm-tests libsys-tests behavior-tests
          net-tests seccomp-tests syscall-tests trap-tests sync-tests flight-tests
          shell-tests sh-tests term-tests input-tests inputd-tests audiod-tests names-tests coreutils-tests devif-tests panic-policy-tests energy-tests thermal-tests power-tests linux-abi-tests linux-rt-tests ualloc-tests
-         percpu-tests trace-tests iommu-tests pci-tests dma-tests
+         fuzz-replay percpu-tests trace-tests iommu-tests pci-tests dma-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests micro-tests hwbus-tests
          logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests
          usb-tests usb-hid-tests relibc-azos-tests rpc-tests tpm-tests soc-tests compmgr-tests compose-tests compositor-tests cfi-tests zenohd-tests tls-tests ptpd-tests quic-tests mcpd-tests sshd-tests ethercat-tests infsrv-tests usb-cdc-tests usb-uvc-tests srv-tests ext4-tests"
@@ -13300,6 +13300,23 @@ host_job host_canary_row "pipe: no lock recovery canary" bytepipe-tests canary-n
 # address handed to a 32-bit controller, a ring cycle bit, an unplug that leaves
 # the device, a DWC3 gadget port driven as a host, ...) and requires exactly its
 # test to fail (tests/host/usb-tests, table in src/lib.rs).
+# Corpus replay of the fuzz targets (tests/fuzz/<crate>-fuzz/corpus): each host
+# suite replays its seeds without the fuzzer, and the seeds that stand for a
+# refusal or a verdict go red under the parser's canary.
+host_job host_canary_row "fuzz: usb descriptor replay canary" usb-tests canary-ep0-data-endpoint \
+    the_checked_in_usb_descriptors_replay_clean
+host_job host_canary_row "fuzz: seclog replay chain canary" seclog-tests canary-no-chain-check \
+    the_seeds_keep_the_verdicts_of_what_they_are
+host_job host_canary_row "fuzz: seclog replay anchor canary" seclog-tests canary-no-external-check \
+    the_seeds_keep_the_verdicts_of_what_they_are
+host_job host_canary_row "fuzz: azpkg replay bounds canary" pkg-tests pkg-parse-bounds-canary \
+    the_seeds_are_what_their_names_say
+host_job host_canary_row "fuzz: tcp replay no-ACK canary" net-tests tcp-no-ack-canary \
+    the_seeds_hold_what_the_state_machine_refuses_and_takes
+host_job host_canary_row "fuzz: tcp replay CLOSE-WAIT canary" net-tests tcp-closewait-data-canary \
+    the_seeds_hold_what_the_state_machine_refuses_and_takes
+host_job host_canary_row "fuzz: invoke replay caps canary" syscall-tests invoke-desc-caps-canary \
+    the_seeds_split_refused_descriptors_from_served_ones
 host_job host_canary_row "usb: ac64 canary" usb-tests canary-ac64 \
     controller_without_ac64_gets_low_memory
 host_job host_canary_row "usb: 64-byte contexts canary" usb-tests canary-csz \
@@ -30905,8 +30922,9 @@ a64_kbuild "qemu" >/dev/null 2>&1 || true
 #
 # cargo-fuzz (libFuzzer + AddressSanitizer) over the parsers that take bytes
 # from outside the kernel: the DTB firmware hands over, FAT32 volumes,
-# CONFIG.INI, SCHED/CAPS.TOML, POLICY.GGF, ELF images, the encrypted link, and
-# network frames. Each row builds its target, replays every checked-in input
+# CONFIG.INI, SCHED/CAPS.TOML, POLICY.GGF, ELF images, the encrypted link,
+# network frames and TCP segments, USB descriptors, .azpkg packages, the sealed
+# security log's export and SYS_INVOKE descriptors. Each row builds its target, replays every checked-in input
 # (`corpus/` seeds and `regressions/`, the inputs that once failed), then
 # fuzzes from them for FUZZ_SECS (default 30) seconds; see tools/gate/fuzz.sh. New
 # inputs go to target/fuzz-work, never into the tree. A missing cargo-fuzz is a
