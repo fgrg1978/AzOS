@@ -141,12 +141,26 @@ config LOG_FLUSHER_PRIORITY
       ISA. Lower it (a larger number) only if logging must yield to
       every other normal task.
 
+config KILL_SWITCH
+    # cargo-feature: kill-switch
+    bool "Physical kill switch: a GPIO line whose press latches the e-stop"
+    depends on (USE_ROBOT || USE_INDUSTRIAL) && BOARD_IO
+    default y if USE_ROBOT
+    help
+      Kernel feature `kill-switch`: links crates/drivers/kill-switch and
+      installs it as a provider through the extension contract. CONFIG.INI's
+      `estop_gpio_pin` names the line; a press latches the e-stop and stops
+      the actuators. A physical e-stop is what machinery needs (ISO 13850,
+      IEC 60204-1), so it exists in the robot domain (on by default) and the
+      industrial one (off by default), and nowhere else; an image without it
+      reports a configured pin at boot as NOT armed and records it.
+
 config KILL_SWITCH_PRIORITY
-    int "Kill-switch task priority (real-time band: 1..11)" if BOARD_IO
+    int "Kill-switch task priority (real-time band: 1..11)" if KILL_SWITCH
     range 1 11
     default 7
     help
-      crates/drivers/kill-switch (BOARD_IO), `kill-switch`: the kernel task
+      crates/drivers/kill-switch (KILL_SWITCH), `kill-switch`: the kernel task
       the physical kill switch's GPIO edge interrupt wakes. It samples the
       line and, on a press, latches the e-stop and stops the actuators, so
       the edge-to-stop time is the interrupt handler plus this task's wake.
@@ -155,7 +169,7 @@ config KILL_SWITCH_PRIORITY
       KILL_SWITCH_RECHECK_MS, so its share of the band is negligible.
 
 config KILL_SWITCH_RECHECK_MS
-    int "Kill-switch re-check period (ms)" if BOARD_IO
+    int "Kill-switch re-check period (ms)" if KILL_SWITCH
     range 10 1000
     default 500
     help

@@ -1097,9 +1097,9 @@ pub(crate) fn install_ring3_seams() {
     // one-shot stop plus a flag only the RT task reads. Nothing re-stopped it.
     #[cfg(feature = "use-robot")]
     azos_safety_core::actuation::install();
-    // The board's physical kill switch (Kconfig BOARD_IO): its report and
+    // The physical kill switch (Kconfig KILL_SWITCH): its report and
     // its task run from the provider table's boot phases.
-    #[cfg(feature = "board-io")]
+    #[cfg(feature = "kill-switch")]
     if let Err(e) = azos_actuation::providers::install(&azos_kill_switch::KILL_SWITCH) {
         panic!("the kill switch was refused by the provider table: {:?}", e);
     }

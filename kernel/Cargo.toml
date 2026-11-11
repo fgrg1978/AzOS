@@ -38,13 +38,15 @@ use-robot = [
     "dep:azos_imu", "dep:azos_baro", "dep:azos_ahrs",
     "dep:azos_telemetry", "dep:azos_robot_bench",
     "dep:azos_camera", "dep:azos_robot_drivers", "dep:azos_cam_ring",
-    "azos_recovery/use-robot", "azos_syscall/use-robot", "board-io",
+    "azos_recovery/use-robot", "azos_syscall/use-robot", "board-io", "kill-switch",
 ]
 # Kconfig BOARD_IO: the board's sensors (crates/drivers/sensor), its actuators
 # (crates/drivers/actuator: PWM, the motor PID loop, the buzzer) and the kernel
 # side that serves them (`azos_syscall/board-io`, `tasks/ina219_host.rs`,
 # `buzzer.rs`).
-board-io = ["dep:azos_drv_sensor", "dep:azos_drv_actuator", "dep:azos_kill_switch", "azos_syscall/board-io"]
+board-io = ["dep:azos_drv_sensor", "dep:azos_drv_actuator", "azos_syscall/board-io"]
+# Kconfig KILL_SWITCH: the physical kill switch, a base provider of the robot and industrial domains.
+kill-switch = ["dep:azos_kill_switch"]
 # config/subsys/Kconfig.robot RC_INPUT, GEOFENCE (robot
 # domain default y, off = compiled out). `rc-input`: the RC receiver feeds the
 # safety path (link loss / kill switch latch the e-stop, the sticks drive
@@ -1497,7 +1499,7 @@ azos_drv_net       = { workspace = true }
 azos_drv_sensor    = { workspace = true, optional = true }
 azos_cam_ring      = { workspace = true, optional = true }
 azos_drv_actuator  = { workspace = true, optional = true }
-# The physical kill switch, a base provider of the board's I/O (`board-io`).
+# The physical kill switch, a provider of the robot and industrial domains (`kill-switch`).
 azos_kill_switch   = { workspace = true, optional = true }
 azos_drv_power     = { workspace = true }
 azos_robot_drivers = { workspace = true, optional = true }

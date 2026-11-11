@@ -47,10 +47,10 @@ azos_ktest::ktest! {
 
 azos_ktest::ktest! {
     fn ext_the_kill_switch_is_installed_beside_the_robot() {
-        // The robot's kernel feature turns on the board's I/O, whose GPIO kill
-        // switch is a base provider: its report and its task run from the
-        // table's boot phases, so a robot image without it has no kill switch.
-        let want = 1 + cfg!(feature = "board-io") as usize;
+        // The robot's kernel feature turns on the kill switch, a provider whose
+        // report and task run from the table's boot phases, so a robot image
+        // without it has no kill switch.
+        let want = 1 + cfg!(feature = "kill-switch") as usize;
         if providers::manifests() != want {
             return Err("the provider table does not hold the robot's and the kill switch's manifests");
         }
