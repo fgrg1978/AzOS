@@ -46,7 +46,13 @@
 //! refused (`DENIED`). The badge is chosen by the holder, so two cooperating
 //! clients are told apart and two hostile ones are not (a client that learns
 //! another's badge can stop its stream): the audio endpoint is for the
-//! principals a row trusts to share a speaker.
+//! principals a row trusts to share a speaker. The same holds for the table:
+//! slots are global up to `max_streams`, one per badge, and a client holding a
+//! right it may derive from (`transfer`) mints as many badges as there are
+//! slots and takes them all, each with an arena of up to `arena_bytes_max`
+//! mapped here. Accepted for a row that shares a speaker; an endpoint opened to
+//! a less trusted row needs its badges stamped by the kernel (as the input
+//! server's trusted badge is) and a quota per row.
 //!
 //! A stream whose client died is found by what it does not do: a running
 //! stream that gives the mixer nothing for [`STALL_NS`] is closed, and a
@@ -932,7 +938,8 @@ impl<E: Env> Server<E> {
         if self.slot_of(self.caller).is_some() || self.lease_of_caller() {
             return out_err(outcome::BUSY);
         }
-        let Some(slot) = self.streams.iter().take(self.limits.max_streams.min(STREAMS_MAX)).position(Option::is_none) else {
+        let table = if cfg!(feature = "canary-audiod-no-slot-limit") { STREAMS_MAX } else { self.limits.max_streams.min(STREAMS_MAX) };
+        let Some(slot) = self.streams.iter().take(table).position(Option::is_none) else {
             return out_err(outcome::BUSY);
         };
         let (Some(r), Some(d), Some(a)) = (self.env.map(caps[0]), self.env.map(caps[1]), self.env.map(caps[2])) else {

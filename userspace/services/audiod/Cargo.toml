@@ -15,6 +15,10 @@ azos_rings = { path = "../../../crates/core/rings" }
 azos_limits = { path = "../../../crates/core/limits" }
 azos_srv = { path = "../../../userspace/lib/srv", features = ["libsys"] }
 
+[features]
+# Canary of tests/host/audiod-tests: the stream table's size is not looked at.
+canary-audiod-no-slot-limit = []
+
 [profile.release]
 opt-level = "s"
 lto = true

@@ -154,6 +154,30 @@ mod streams {
         o.value
     }
 
+    /// A client that mints a badge for every stream takes every slot, and the
+    /// table still ends at `max_streams`: the open that finds it full is
+    /// refused `BUSY` and gives back only its own objects. (Badges are the
+    /// holder's choice, so one client can hold the whole table: accepted for a row
+    /// that shares a speaker, see the module doc of the server.)
+    ///
+    /// **Canary.** Size the search by the table's capacity instead of
+    /// `max_streams` (`canary-audiod-no-slot-limit`): the fifth open is accepted
+    /// and the assertion goes red.
+    #[test]
+    fn one_client_minting_badges_takes_the_table_and_no_more_than_the_table() {
+        let (mut srv, w) = server();
+        for b in 30..34u32 {
+            let n = b * 10;
+            let c = Client::new(&w, b, [n, n + 1, n + 2], &params());
+            ok(c.open(&mut srv, params()));
+        }
+        assert_eq!(srv.open_streams(), 4);
+        let c = Client::new(&w, 40, [400, 401, 402], &params());
+        assert_eq!(c.open(&mut srv, params()).code, outcome::BUSY, "a fresh badge finds the table full");
+        assert_eq!(std::mem::take(&mut w.borrow_mut().released), [400, 401, 402], "only the refused objects go back");
+        assert_eq!(srv.open_streams(), 4);
+    }
+
     /// A queue the client made read-only is refused, not mapped and used: the
     /// server writes both queues (the consumer moves the tail), so it would
     /// fault on the first period. A read-only arena is fine: it is only read.

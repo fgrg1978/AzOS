@@ -13494,6 +13494,10 @@ host_job host_canary_row "vmmd: limited view canary" vmmd-tests canary-vmmd-limi
     a_queue_past_the_guests_memory_is_not_ready_through_the_limited_view
 host_job host_canary_row "vmmd: window without model canary" vmmd-tests canary-vmmd-window-without-model \
     a_row_backend_with_no_model_gets_no_window
+# The audio server's stream table (tests/host/audiod-tests): badges are the holder's
+# choice, so the table is the bound.
+host_job host_canary_row "audiod: stream table canary" audiod-tests canary-audiod-no-slot-limit \
+    one_client_minting_badges_takes_the_table_and_no_more_than_the_table
 # The hypervisor core (tests/host/hv-tests): a vCPU never runs on a real-time
 # hart, a failed stage-2 map leaves nothing mapped, and the envelope's ceiling
 # on a guest's reach holds.

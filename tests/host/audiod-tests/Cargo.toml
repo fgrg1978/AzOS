@@ -8,6 +8,10 @@ description = "Host-side tests for the audio server (userspace/services/audiod):
 
 # Run with:  cd tests/host/audiod-tests && cargo test --release
 
+[features]
+# Canary of the stream table (tools/gate/ci_check.sh, row audiod-tests).
+canary-audiod-no-slot-limit = []
+
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
