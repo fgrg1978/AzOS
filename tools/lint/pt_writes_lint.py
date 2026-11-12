@@ -41,7 +41,7 @@ REPO = azos_tools.ROOT
 BASELINE = "tools/lint/pt_writes.tsv"
 FUNNEL = "crates/core/mm/src/pt.rs"
 MM = "crates/core/mm/src"
-EXTRA_MM = {"crates/core/mm/src/pte_install.rs"}
+EXTRA_MM = {"crates/core/mm/src/pte_install.rs", "crates/core/mm/src/pager.rs", "crates/core/mm/src/pager_reclaim.rs"}
 ARCH_TABLES = (
     "arch/aarch64/src/mmu/setup.rs",
     "arch/riscv*/src/mmu.rs",

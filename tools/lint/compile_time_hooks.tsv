@@ -50,7 +50,7 @@ console-splice-smoke	hot	a site on kernel/src/entry/aarch64/irq.rs, kernel/src/e
 console-tx-sync	pending	
 cow-reuse-canary	hot	crates/core/mm/src/cow.rs: the copy-on-write fault
 cow-ro-canary	hot	crates/core/mm/src/cow.rs: the copy-on-write fault
-cow-shared-write-canary	host-shared	crates/core/mm/src/pager.rs: syscall-tests builds the same source with this feature
+cow-shared-write-canary	host-shared	crates/core/mm/src/pager_ops.rs: syscall-tests builds the same source with this feature
 cow-spurious-canary	hot	crates/core/mm/src/cow.rs: the copy-on-write fault
 cpuid-probe	pending	
 cpuid-probe-canary	pending	
@@ -308,7 +308,7 @@ swap-pinned-canary	host-shared	crates/core/mm/src/swap.rs: mm-tests builds the s
 swap-plain-canary	host-shared	crates/core/mm/src/swap.rs: mm-tests builds the same source
 udf-lean-canary	const	kernel/src/entry/<isa>/asm.rs: a `const` operand of the trap-entry asm (udf_lean_canary)
 syscall-abi-canary	const	kernel/src/entry/<isa>/asm.rs: a `const` operand of the trap-entry asm (syscall_abi_canary)
-table-refusable-canary	host-shared	crates/core/mm/src/pager.rs: syscall-tests builds the same source with the same feature
+table-refusable-canary	host-shared	crates/core/mm/src/pager_fault.rs: syscall-tests builds the same source with the same feature
 tail-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
 task-view-stale-canary	pending	
 thermal-floor-canary	pending	
