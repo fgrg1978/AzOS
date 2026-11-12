@@ -635,11 +635,12 @@ fn dm_filter(_: usize) {
 }
 
 /// A fair-class client that calls the filter with deadlines it cannot afford,
-/// takes the counter-offer of each refusal, and calls again with it.
+/// takes the counter-offer of each refusal, and calls again with it. It stops
+/// with the loop: on one hart it outranks the test runner and would starve it.
 fn dm_flood(_: usize) {
     let Some(ep) = client_cap(DM_FILTER) else { return };
     let mut out = SyscallOut::new();
-    while !DM_STOP.load(Ordering::Acquire) {
+    while !DM_STOP.load(Ordering::Acquire) && !DM_LOOP_DONE.load(Ordering::Acquire) {
         let asked_at = now_ns();
         let mut m = desc(1, asked_at + DM_FLOOD_NS);
         let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
