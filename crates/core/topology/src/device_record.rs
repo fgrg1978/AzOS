@@ -119,3 +119,60 @@ pub fn topo_floor_decode(sector: &[u8]) -> Option<u64> {
     f.copy_from_slice(&sector[5..TOPO_BODY]);
     Some(u64::from_le_bytes(f))
 }
+
+// ── The boot counter ───────────────────────────────────────────────
+//
+// How many times this device has booted, kept in the device record's sector
+// past the record (the record's own bytes are not touched by it, and it is not
+// touched by the record's writers, which go through `device_sector`):
+//
+//   64  4   magic "KBTC"
+//   68  8   count, u64 little-endian
+//   76  4   first 4 bytes of SHA-256(bytes 64..76)
+//
+// It only goes up. The RPC server's boot epoch is it, so a Hello of an older
+// boot is refused by comparison.
+
+/// Where the boot counter starts in the device record's sector.
+pub const BOOT_COUNT_AT: usize = 64;
+const BOOT_COUNT_BODY: usize = BOOT_COUNT_AT + 12;
+const BOOT_COUNT_END: usize = BOOT_COUNT_BODY + 4;
+const BOOT_MAGIC: [u8; 4] = *b"KBTC";
+
+/// The boot count in `sector`, `None` when there is none (a sector of a device
+/// that never kept one, or a torn one).
+pub fn boot_count_get(sector: &[u8]) -> Option<u64> {
+    if sector.len() < BOOT_COUNT_END || sector[BOOT_COUNT_AT..BOOT_COUNT_AT + 4] != BOOT_MAGIC {
+        return None;
+    }
+    if sector[BOOT_COUNT_BODY..BOOT_COUNT_END] != sha256(&sector[BOOT_COUNT_AT..BOOT_COUNT_BODY])[..4] {
+        return None;
+    }
+    let mut c = [0u8; 8];
+    c.copy_from_slice(&sector[BOOT_COUNT_AT + 4..BOOT_COUNT_BODY]);
+    Some(u64::from_le_bytes(c))
+}
+
+/// Write `count` into `sector` and nothing else of it.
+pub fn boot_count_put(sector: &mut [u8], count: u64) {
+    sector[BOOT_COUNT_AT..BOOT_COUNT_AT + 4].copy_from_slice(&BOOT_MAGIC);
+    sector[BOOT_COUNT_AT + 4..BOOT_COUNT_BODY].copy_from_slice(&count.to_le_bytes());
+    let tag = sha256(&sector[BOOT_COUNT_AT..BOOT_COUNT_BODY]);
+    sector[BOOT_COUNT_BODY..BOOT_COUNT_END].copy_from_slice(&tag[..4]);
+}
+
+/// The device sector as it goes on the medium: `old` (what the sector holds
+/// now, or zeros) with the record `rec` written over its first bytes, the boot
+/// counter and the rest left as they were.
+pub fn device_sector(old: &[u8; 512], rec: &DeviceRecord) -> [u8; 512] {
+    let mut out = if cfg!(feature = "boot-count-wipe-canary") { [0u8; 512] } else { *old };
+    out[..DEVICE_RECORD_LEN].copy_from_slice(&rec.encode());
+    out
+}
+
+/// The sector with the boot count `count`, the rest as in `old`.
+pub fn bump_boot_count(old: &[u8; 512], count: u64) -> [u8; 512] {
+    let mut out = *old;
+    boot_count_put(&mut out, count);
+    out
+}

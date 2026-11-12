@@ -4505,6 +4505,31 @@ mod config_sig_v2_tests {
         assert_eq!(DeviceRecord::decode(&seed), None);
         assert_eq!(DeviceRecord::decode(&sector[..DEVICE_RECORD_LEN - 1]), None);
     }
+
+    /// **The boot counter lives beside the device record and neither disturbs
+    /// the other:** it round-trips, a torn or absent one reads as none, and
+    /// raising the floor (a rewrite of the record) keeps the count.
+    ///
+    /// **Canary** (`boot-count-wipe-canary`): the record's writer clears the
+    /// rest of the sector and the count is gone.
+    #[test]
+    fn the_boot_counter_survives_a_rewrite_of_the_device_record() {
+        use azos_topology::device_record::{boot_count_get, bump_boot_count, device_sector, BOOT_COUNT_AT};
+        let blank = [0u8; 512];
+        assert_eq!(boot_count_get(&blank), None);
+        let s = bump_boot_count(&blank, 41);
+        assert_eq!(boot_count_get(&s), Some(41));
+        assert_eq!(DeviceRecord::decode(&s), None, "the record is not the counter");
+        let rec = DeviceRecord { device_id: DEVICE, floor: 7 };
+        let s = device_sector(&s, &rec);
+        assert_eq!(DeviceRecord::decode(&s), Some(rec));
+        assert_eq!(boot_count_get(&s), Some(41), "the floor was raised, the count stays");
+        let s = bump_boot_count(&s, 42);
+        assert_eq!(DeviceRecord::decode(&s), Some(rec), "a boot leaves the record");
+        let mut torn = s;
+        torn[BOOT_COUNT_AT + 4] ^= 1;
+        assert_eq!(boot_count_get(&torn), None);
+    }
 }
 
 // `kind = "launch"`, target an image name, perm `x` —
