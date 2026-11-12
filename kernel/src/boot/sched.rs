@@ -545,11 +545,13 @@ pub(crate) fn install_sched_hooks() {
     if canary!("console-drop") {
         azos_drv_sys::uart::set_console_wait_veto(console_drop_veto);
     }
-    // A synchronous I2C transfer sleeps between the
-    // controller steps of its own transaction (DesignWare, K1).
     // The flight recorder asks the same question: an RT caller of
-    // `logger_flush` hands the flush to the `log-flush` task.
-    azos_actuation::logger::logger_set_rt_probe(current_task_is_rt);
+    // `logger_flush` hands the flush to the `log-flush` task. Runtime gate
+    // canary `canary=rt-probe-skip`: the probe is never installed (ktest
+    // `logger_rt_probe_installed`).
+    if !canary!("rt-probe-skip") {
+        azos_actuation::logger::logger_set_rt_probe(current_task_is_rt);
+    }
     // Kconfig BLK_IOSCHED_RT_DEADLINE: which block requests are of the
     // real-time class.
     azos_drv_block::queue::set_rt_class_source(block_request_serves_record);

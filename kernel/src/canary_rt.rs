@@ -583,6 +583,10 @@ pub(crate) const NAMES: &[&str] = &[
     // for the console, so its line is dropped into the full deferred buffer
     // as before XC (ktest `console_task_line_waits_never_drops`).
     "console-drop",
+    // boot/sched.rs `install_sched_hooks`: the flight recorder's RT-caller
+    // probe is never installed, so an RT caller of `logger_flush` flushes
+    // itself (ktest `logger_rt_probe_installed`).
+    "rt-probe-skip",
     // crates/core/sched/src/classes.rs `dl_above_band`: a reservation is
     // ranked by its level again, so DL runs above the band only inside its
     // level (ktest `sched_dl_above_rt`).

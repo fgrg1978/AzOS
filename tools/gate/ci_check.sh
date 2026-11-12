@@ -20299,6 +20299,17 @@ PY
     # slow-path branch (`a64_pan_sites_patched`).
     par "ktest canaries (arm)" ktest_row "ktest canaries (arm)" arm "$KTEST_CANARIES" \
         "$KTEST_CANARIED a64_pan_sites_patched spin_sites_patched" "$KTEST_BOOT_CANARIES"
+    # The flight recorder's RT-caller probe (`logger_rt_probe_installed`, in every
+    # ktest row). NOT RUN YET: its canary rows, written without a QEMU run;
+    # `CI_RTPROBE=1` includes them. A boot of their own: with the probe missing an
+    # RT task that flushes the log does the block I/O itself, which other tests
+    # of the boot may see, so only this one is required to fail.
+    if [ "${CI_RTPROBE:-0}" = 1 ]; then
+        par "ktest RT-probe canary (rv)" ktest_row "ktest RT-probe canary (rv)" rv "" \
+            "+logger_rt_probe_installed" "canary=rt-probe-skip"
+        par "ktest RT-probe canary (arm)" ktest_row "ktest RT-probe canary (arm)" arm "" \
+            "+logger_rt_probe_installed" "canary=rt-probe-skip"
+    fi
     # DECISION_REFUSALS_DURABLE=n: no refusal leaves a receipt, so `why` has
     # nothing to resolve. `ktest_row` builds `$KTEST_FEATS`; this builds the
     # kernel without `decisions-durable` and expects the one row red.

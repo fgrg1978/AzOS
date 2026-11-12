@@ -469,6 +469,19 @@ azos_ktest::ktest! {
     }
 }
 
+// The flight recorder's RT-caller probe is installed by the scheduler's
+// bring-up on every build: without it an RT caller of `logger_flush` does the
+// block I/O itself. Canary `canary=rt-probe-skip` (the boot skips the install).
+azos_ktest::ktest! {
+    fn logger_rt_probe_installed() {
+        if azos_actuation::logger::logger_rt_probe_installed() {
+            Ok(())
+        } else {
+            Err("the boot never installed the logger's RT-caller probe")
+        }
+    }
+}
+
 // PT_PROTECTION with the ISA's key (X86_PKS, A64_POE): on a CPU with the key the
 // boot has tagged every page of the pool, this CPU denies writes to it, and a
 // write window lifts the denial and restores it. A CPU without the key holds

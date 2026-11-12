@@ -1622,6 +1622,12 @@ pub fn logger_set_rt_probe(f: fn() -> bool) {
     RT_CALLER_FN.set(f);
 }
 
+/// Has the kernel registered the RT-caller probe? Without it every RT caller
+/// of [`logger_flush`] flushes itself.
+pub fn logger_rt_probe_installed() -> bool {
+    RT_CALLER_FN.is_set()
+}
+
 fn rt_caller() -> bool {
     if cfg!(feature = "rt-flush-canary") {
         return false;
