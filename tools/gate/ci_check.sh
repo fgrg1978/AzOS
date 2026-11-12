@@ -13859,6 +13859,11 @@ host_job host_canary_row "lx: post-relocation digest canary (host)" lx-loader-te
 # restart): the canary returns an error code instead and the test must fail alone.
 host_job host_canary_row "lx: mismatch ends the server canary (host)" lx-loader-tests lx-postreloc-eperm-canary \
     a_digest_mismatch_ends_the_server_task
+# The Linux driver server keeps its loaded modules in its data: as a stack local
+# they overflowed its stack once a module past the test one loaded. The canary
+# puts the local back into the source the check reads.
+host_job host_canary_row "lx: server modules off the stack canary (host)" lx-loader-tests lxsrv-stack-mods-canary \
+    the_servers_loaded_modules_are_not_a_stack_local
 host_job host_canary_row "lx: unlisted module canary (host)" syscall-tests module-unlisted-canary \
     a_ko_outside_the_table_is_refused
 # VERIFY also asks what the hardware present justifies (Kconfig

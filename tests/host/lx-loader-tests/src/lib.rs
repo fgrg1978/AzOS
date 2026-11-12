@@ -27,6 +27,7 @@ mod window;
 mod module_postreloc;
 mod postreloc;
 mod postreloc_tests;
+mod lxsrv_stack_tests;
 
 // ── fixtures ────────────────────────────────────────────────────────────────
 

@@ -710,12 +710,16 @@ fn probe_unlisted(list: &[Listed]) {
     line(&[b"[LXSRV] probe unlisted module ", UNLISTED_PROBE, b": rc ", dec(rc as i64, &mut [0u8; 21])]);
 }
 
+/// The modules `run_linux` loaded, in list order. About 2 KiB a module: a local
+/// of that size overflows the server's stack, so it lives in the server's data.
+static MODS: sys::Lock<[Option<LxModule>; MAX_LIST]> = sys::Lock::new([const { None }; MAX_LIST]);
+
 /// Load every listed module but the test one, in the kernel's order (what a
 /// module needs comes before it); a module that fails stops the ones that
 /// depend on it and nothing else. Then the decompression test, when the base and
 /// `XZ_DEC.KO` are both up.
 fn run_linux(list: &[Listed]) {
-    let mut mods: [Option<LxModule>; MAX_LIST] = core::array::from_fn(|_| None);
+    let mut mods = MODS.lock();
     let mut wanted = 0;
     for (i, l) in list.iter().enumerate().filter(|(_, l)| l.name() != TEST_MODULE) {
         wanted += 1;
