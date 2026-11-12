@@ -952,7 +952,7 @@ endchoice
 
 config DECISD_SEAL_MARK
     bool "Sealed security log: why says whether a decision is sealed"
-    depends on SEC_LOG && USERSPACE_DECISD
+    depends on SEC_LOG && USERSPACE_DECISD && INSPECT
     # A seal is worth what its owner can check: where the build seals, the
     # tool that explains a decision says which seal holds it.
     default y if SEC_LOG
@@ -965,8 +965,9 @@ config DECISD_SEAL_MARK
       chain with `sealed`: in which seal of this boot and to which backend
       (or advisory), not yet, never (a rule the log does not carry), or
       unknown (the ring no longer holds the record; the exported log does).
-      Off: the row holds no record region and `why` says the server reads
-      no sealed log.
+      Needs INSPECT: the server reads the decisions it marks from the
+      introspection tree's admin region. Off: the row holds no record region
+      and `why` says the server reads no sealed log.
 
 config WCET
     # cargo-feature: wcet
