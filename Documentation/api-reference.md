@@ -201,7 +201,11 @@ The interfaces only a ring-3 task serves, which have no `IFACES` row:
 | `VmCtl` | `vmctl` | `VMMD.ELF`, on `endpoint.vmctl` |
 | `Infer` | `infer` | the inference service, on `endpoint.infer` |
 | `Input` | `input` | `INPUTD.ELF`, on `endpoint.input` |
-| `Node`, `Dir` | `fs` | the file servers: an open file and a directory |
+
+`fs` holds the file protocol, `Node` (an open file) and `Dir` (a directory).
+The kernel serves its ops as the `SYS_INVOKE` ops of a `Cap<File>` and a
+`Cap<Dir>`; a file system served from ring 3, such as `ext4d`, answers the
+same interface on an endpoint.
 
 `outcome` holds the outcome codes an op answers with (`outcome::REFUSED`,
 `outcome::NOT_READY`, ...), and `call_slot` the state of a kernel call task.
