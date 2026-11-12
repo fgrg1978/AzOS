@@ -6,16 +6,13 @@ machine that moves is a physical event, and because bounded, allocation-free
 code is the code that can be reasoned about and checked.
 
 This page says what each rule requires, why, and what checks it. Most rules
-are checked in review, not by a tool; the table at the end is the honest
-list.
-
+are checked in review rather than by a tool; the table at the end says which
+are which.
 
 ## Scope
 
-Source: this page. `CONTRIBUTING.md` states two of the rules (the `// SAFETY:`
-comment and no panic on outside input) for the whole tree.
-
-The rules apply to:
+`CONTRIBUTING.md` states two of the rules (the `// SAFETY:` comment and no
+panic on outside input) for the whole tree. All ten apply to:
 
 - `crates/core/ipc`, `crates/core/sched`, `crates/core/mm`,
   `crates/core/ota`, `crates/core/crypto`, `crates/core/abi`,
@@ -49,8 +46,6 @@ kernel heap (`GlobalAlloc` in `crates/core/mm/src/kheap.rs`) and the page
 allocators, which is the one place the rule cannot hold.
 
 ## SC-2: all loops are bounded
-
-Source: this page.
 
 **Rule.** Every loop has a bound that can be read off the code. Prefer
 `for _ in 0..N` with a constant or a value fixed before the loop, and
@@ -86,7 +81,7 @@ in the panic handler (`kernel/src/panic.rs`), not in unwinding.
 
 ## SC-4: no recursion
 
-Source: this page; `tools/lint/stack_chain.py`.
+Source: `tools/lint/stack_chain.py`.
 
 **Rule.** No recursive functions and no recursive types in safety crates.
 Traverse trees with an explicit fixed-size stack.
@@ -101,17 +96,16 @@ and counted, not measured.
 
 ## SC-5: every `unsafe` has a `// SAFETY:` comment
 
-Source: `crates/core/ota/src/lib.rs`, `crates/core/abi/src/lib.rs`,
-`tools/lint/unsafe_budget.py`.
+Source: `crates/core/ipc/src/cap_store.rs`, `crates/core/ota/src/lib.rs`,
+`crates/core/abi/src/lib.rs`, `tools/lint/unsafe_budget.py`.
 
 **Rule.** Every `unsafe` block and every `unsafe fn` body carries a
 `// SAFETY:` comment immediately before it, stating the contract that makes
 it sound.
 
 ```rust
-// SAFETY: the only reference to `UPDATE_WORK`, handed out while the
-// `UpdateBusy` it is borrowed under is held.
-unsafe { &mut *core::ptr::addr_of_mut!(UPDATE_WORK) }
+// SAFETY: a published cell is never freed.
+if p.is_null() { None } else { Some(unsafe { &*p }) }
 ```
 
 **State.** `crates/core/ota/src/lib.rs` enables `clippy::undocumented_unsafe_blocks`
@@ -119,12 +113,14 @@ and `clippy::missing_safety_doc` (at `warn`) together with `clippy::pedantic`,
 `clippy::unwrap_used`, `clippy::expect_used` and `clippy::panic`; it lists
 `clippy::indexing_slicing` too, then allows it in the same file. No other
 safety crate enables a clippy lint, and neither the gate nor `make check0`
-runs clippy, so the comment is a review rule everywhere. `crates/core/abi`
-is `#![forbid(unsafe_code)]`, which the compiler enforces. The amount of
-`unsafe` is held by the unsafe budget (`tools/lint/unsafe_budget.py`, a row of the
-gate and of `make check0`): a crate whose count of unsafe blocks, functions,
-impls and attributes differs from `tools/lint/unsafe_budget.tsv` fails until the
-baseline is updated in the same change. It does not look at the comment.
+runs clippy, so the comment is a review rule everywhere. `crates/core/ota`
+itself has no `unsafe`. `crates/core/abi` is `#![forbid(unsafe_code)]`, which
+the compiler enforces. The amount of `unsafe` is held by the unsafe budget
+(`tools/lint/unsafe_budget.py`, a row of the gate and of `make check0`): a
+crate whose count of unsafe blocks, functions, impls and attributes differs
+from `tools/lint/unsafe_budget.tsv`, or that loses its
+`#![forbid(unsafe_code)]`, fails until the baseline is updated in the same
+change. It does not look at the comment.
 `CONTRIBUTING.md` asks for the comment on every new `unsafe` block anywhere
 in the tree.
 
