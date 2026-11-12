@@ -972,6 +972,13 @@ pub fn endpoint_target<'a>(c: &CapSpec<'a>) -> Option<&'a [u8]> {
     c.target.as_bytes().strip_prefix(b"endpoint.")
 }
 
+/// The longest `[login.NAME]`: the width of the keystore's name field, which
+/// the `keys` interface carries a login name in (the console login, the SSH
+/// server's reports and grants). A longer name could be listed and then never
+/// be named to the kernel.
+pub const LOGIN_NAME_MAX: usize = 16;
+const _: () = assert!(LOGIN_NAME_MAX == azos_crypto::keystore::NAME_LEN);
+
 /// A name a row imports: 1..=`ENDPOINT_NAME_MAX` bytes of `[A-Za-z0-9_-]`,
 /// the alphabet of an endpoint name (`cap_seed::parse_endpoint_name`), so an
 /// import can only ever name something a grant could.
@@ -3664,7 +3671,8 @@ impl<'a> Topology<'a> {
     /// repeated name, a key that any login (or this one) already lists, or a
     /// full table.
     pub fn push_login(&mut self, name: MaybeStr<'a>, keys: &[[u8; 32]]) -> Result<(), AdmissionError> {
-        if !import_name_ok(name.as_bytes()) || keys.is_empty() || keys.len() > LOGIN_KEYS || keys.contains(&[0u8; 32]) {
+        let too_long = name.as_bytes().len() > LOGIN_NAME_MAX && !cfg!(feature = "login-name-width-canary");
+        if too_long || !import_name_ok(name.as_bytes()) || keys.is_empty() || keys.len() > LOGIN_KEYS || keys.contains(&[0u8; 32]) {
             return Err(AdmissionError::BadRow(RowKind::Login));
         }
         if self.logins_len as usize >= MAX_LOGINS

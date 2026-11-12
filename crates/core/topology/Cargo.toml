@@ -232,6 +232,8 @@ power-cap-canary = []
 toolbox-write-canary = []
 coreutil-grant-canary = []
 coreutil-write-canary = []
+# Canary: a `[login.NAME]` wider than the keystore's name field is admitted.
+login-name-width-canary = []
 # Canary: `SSHD.ELF`'s row holds the right to start `COREUTIL.ELF` although Kconfig
 # SSHD_COREUTIL_EXEC is off, so an SSH login would hold the shell's write tree.
 # Never in a real build.

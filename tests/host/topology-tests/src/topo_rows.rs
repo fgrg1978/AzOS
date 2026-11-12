@@ -1683,6 +1683,21 @@ fn a_malformed_login_row_is_refused() {
     assert_eq!(refused(&many), dup_row, "one past the table");
 }
 
+/// A login name is at most the width the keys interface carries (16 bytes):
+/// a longer one would authenticate over SSH and never be named to the kernel.
+///
+/// **Canary.** `login-name-width-canary`: the 17-byte name is admitted.
+#[test]
+fn a_login_name_wider_than_the_keys_interface_is_refused() {
+    let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Login));
+    let k = hex_key(1);
+    assert_eq!(azos_topology::types::LOGIN_NAME_MAX, azos_crypto::keystore::NAME_LEN);
+    let sixteen = "a".repeat(16);
+    assert!(ok(&format!("[login.{sixteen}]\nssh_key = [\"{k}\"]\n")).logins().len() == 1);
+    assert_eq!(refused(&format!("[login.{}]\nssh_key = [\"{k}\"]\n", "a".repeat(17))), bad_row);
+    assert_eq!(refused(&format!("[login.{}]\nssh_key = [\"{k}\"]\n", "a".repeat(24))), bad_row);
+}
+
 // ── task: principal ────────────────────────────────────────────────────────
 
 /// **Canary.** Drop `principal` from `TaskExt::commit`: the first assertion
