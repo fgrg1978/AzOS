@@ -82,12 +82,16 @@ impl Kernel for Sys {
         any || r.is_err()
     }
 
-    fn verify(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS]) -> Result<u32, u32> {
+    fn verify(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS]) -> Result<u32, u32> {
         // Spelled out, not imported: the seccomp tests' scanner reads a `use`
         // of a `sys::dev` item as a libsys function.
         use sys::dev::KeysCall;
         let mut c = sys::dev::KeysClient::new(sys::dev::Ep(self.keys));
-        sys::dev::value(c.login(user, credential))
+        // The call's message is built from this copy, which is overwritten after.
+        let mut copy = *credential;
+        let r = sys::dev::value(c.login(user, copy));
+        azos_crypto::ct::secure_zero(&mut copy);
+        r
     }
 
     fn start_session(&mut self, name: &[u8]) -> Result<u32, isize> {

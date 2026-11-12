@@ -10,7 +10,10 @@
 //!
 //! One session at a time. The service keeps its TID and nothing else about it:
 //! no name, no credential, no root (the kernel's Domain has those). The
-//! credential it is handed is overwritten once the kernel has judged it.
+//! credential it is handed is overwritten once the kernel has judged it, the
+//! copy that builds the call's message too, and the stack the call used is
+//! scrubbed; the copy the IDL dispatch unpacked is the request's, wiped by the
+//! caller. A host test sees the daemon's own copy only.
 
 use azos_login::{ended, state, status, unpack_name, Login, NAME_MAX, NAME_WORDS, CREDENTIAL_WORDS};
 
@@ -30,7 +33,7 @@ pub trait Kernel {
     /// The kernel's `login` op of `keys`: `Ok(owner_root)` when the credential
     /// verifies (and the one-shot grant is armed), else the interface's
     /// outcome code.
-    fn verify(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS]) -> Result<u32, u32>;
+    fn verify(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS]) -> Result<u32, u32>;
     /// Start the shell for the user `name` as a session (`SPAWN_F_USER`,
     /// spending the grant): the shell's TID, else a negative errno.
     fn start_session(&mut self, name: &[u8]) -> Result<u32, isize>;
@@ -65,7 +68,7 @@ impl<K: Kernel> Daemon<K> {
             k.say("[logind] users are enrolled: the console waits for a secure-attention login\n");
         } else {
             k.say("[logind] nobody is enrolled: the console session is the system's\n");
-            let _ = k.verify([0; NAME_WORDS], [0; CREDENTIAL_WORDS]);
+            let _ = k.verify([0; NAME_WORDS], &[0; CREDENTIAL_WORDS]);
         }
         Self { k, enrolled, session: None }
     }
@@ -98,8 +101,12 @@ impl<K: Kernel> Daemon<K> {
             wipe(credential);
             return status::NOT_NOW;
         }
-        let verdict = self.k.verify(user, *credential);
+        let verdict = self.k.verify(user, credential);
         wipe(credential);
+        // The frames the verdict's call used held copies of the words.
+        if !cfg!(feature = "logind-keep-credential-canary") {
+            azos_crypto::ct::scrub_stack();
+        }
         let mut name = [0u8; NAME_MAX];
         let len = unpack_name(&user, &mut name);
         match verdict {

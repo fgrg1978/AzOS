@@ -152,8 +152,8 @@ mod service {
         fn enrolled(&mut self) -> bool {
             self.enrolled
         }
-        fn verify(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS]) -> Result<u32, u32> {
-            self.verified.push((user, credential));
+        fn verify(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS]) -> Result<u32, u32> {
+            self.verified.push((user, *credential));
             if self.locked == Some(user) {
                 return Err(1);
             }
