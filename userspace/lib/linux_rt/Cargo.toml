@@ -15,6 +15,7 @@ canary-no-futex = []
 canary-no-kill = []
 canary-no-threads = []
 canary-no-execve = []
+canary-alert-how-both = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

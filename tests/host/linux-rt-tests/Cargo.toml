@@ -8,6 +8,10 @@ description = "Host-side tests for the Linux personality's ring-3 runtime (users
 
 # Run with:  cd tests/host/linux-rt-tests && cargo test --release
 
+[features]
+# Gate canary: the stop asked of the kernel carries both `how` bits again.
+canary-alert-how-both = ["azos_linux_rt/canary-alert-how-both"]
+
 [dependencies]
 azos_linux_rt = { path = "../../../userspace/lib/linux_rt" }
 azos_linux_abi = { path = "../../../crates/core/linux-abi" }

@@ -317,8 +317,9 @@ pub trait Native {
     fn thread_pointer(&self) -> u64;
     /// `SYS_SPAWN_EX` for `execve`: the child's id or a negative native code.
     fn spawn_image(&self, img: &SpawnImage) -> i64;
-    /// `SYS_ALERT` on the descendant `tid`: it ends with `128 + signo`.
-    fn alert(&self, tid: u32, signo: u32) -> i64;
+    /// `SYS_ALERT` on the descendant `tid` with one `how` (`alert_how`): it
+    /// ends with `128 + signo`.
+    fn alert(&self, tid: u32, how: u64, signo: u32) -> i64;
     /// The address of code that issues `rt_sigreturn` (a handler's return
     /// address when the program gave no `SA_RESTORER`).
     fn sigreturn_code(&self) -> u64;
@@ -2025,7 +2026,7 @@ impl<N: Native> Runtime<N> {
         if sig > 31 {
             return self.unanswered(nr::KILL);
         }
-        match self.native.alert(pid, sig as u32) {
+        match self.native.alert(pid, alert_how(sig), sig as u32) {
             r if r > 0 => 0,
             r => lx::errno_from_native(r, le::ESRCH),
         }
@@ -2422,5 +2423,18 @@ impl core::ops::Deref for DecBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.b[self.from..]
+    }
+}
+
+/// The stop `SYS_ALERT` takes for a Linux signal: `SIGKILL` cannot be
+/// caught, so it forces; every other terminating signal asks.
+pub fn alert_how(sig: u64) -> u64 {
+    if cfg!(feature = "canary-alert-how-both") {
+        return azos_abi::ushell::KILL_REQUEST | azos_abi::ushell::KILL_FORCE;
+    }
+    if sig == lx::sig::SIGKILL {
+        azos_abi::ushell::KILL_FORCE
+    } else {
+        azos_abi::ushell::KILL_REQUEST
     }
 }

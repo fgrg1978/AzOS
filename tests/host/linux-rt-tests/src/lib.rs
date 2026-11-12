@@ -80,8 +80,8 @@ mod tests {
         late_after: usize,
         /// Sleeping waits for a child (`wait_block`).
         blocks: usize,
-        /// `alert` calls (tid, signo).
-        alerts: Vec<(u32, u32)>,
+        /// `alert` calls (tid, how, signo).
+        alerts: Vec<(u32, u64, u32)>,
         /// The write ends of the model's pipes (a pipe's handles are otherwise alike).
         write_ends: Vec<u32>,
         /// The pipes whose other end is gone.
@@ -347,12 +347,15 @@ mod tests {
             self.0.borrow_mut().pi_unlocks.push(addr);
             0
         }
-        fn alert(&self, tid: u32, signo: u32) -> i64 {
+        fn alert(&self, tid: u32, how: u64, signo: u32) -> i64 {
             let mut m = self.0.borrow_mut();
+            if how != azos_abi::ushell::KILL_REQUEST && how != azos_abi::ushell::KILL_FORCE {
+                return -22;
+            }
             if !m.kids.contains(&tid) {
                 return -3;
             }
-            m.alerts.push((tid, signo));
+            m.alerts.push((tid, how, signo));
             1
         }
         fn sigreturn_code(&self) -> u64 {
@@ -954,9 +957,22 @@ mod tests {
         assert_eq!(call(&r, nr::KILL, [77, 17, 0, 0, 0, 0]), 0);
         assert_eq!(call(&r, nr::KILL, [78, 17, 0, 0, 0, 0]), -le::ESRCH);
         assert_eq!(call(&r, nr::KILL, [78, 9, 0, 0, 0, 0]), -le::ESRCH);
-        assert_eq!(r.native().0.borrow().alerts, vec![(77, 9), (77, 15)]);
+        assert_eq!(r.native().0.borrow().alerts, vec![(77, 2, 9), (77, 1, 15)]);
         // A thread of another process: tgkill wants the same id twice.
         assert_eq!(call(&r, nr::TGKILL, [77, 78, 9, 0, 0, 0]), -le::ESRCH);
+    }
+
+    #[test]
+    fn kill_signals_reach_the_alert_with_one_valid_how() {
+        use azos_abi::ushell::{KILL_FORCE, KILL_REQUEST};
+        let r = rt();
+        r.native().0.borrow_mut().fork_result = 77;
+        r.native().0.borrow_mut().kids.push(77);
+        assert_eq!(call(&r, nr::CLONE, [17, 0, 0, 0, 0, 0]), 77);
+        for (sig, how) in [(1, KILL_REQUEST), (2, KILL_REQUEST), (3, KILL_REQUEST), (15, KILL_REQUEST), (9, KILL_FORCE)] {
+            assert_eq!(call(&r, nr::KILL, [77, sig, 0, 0, 0, 0]), 0, "kill({sig}) must be accepted by the alert");
+            assert_eq!(r.native().0.borrow().alerts.last(), Some(&(77, how, sig as u32)));
+        }
     }
 
     #[test]

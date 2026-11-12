@@ -185,7 +185,7 @@ impl Native for Sys {
     fn futex_unlock_pi(&self, addr: u64) -> i64 {
         sys::futex_unlock_pi_addr(addr as usize) as i64
     }
-    fn alert(&self, tid: u32, signo: u32) -> i64 {
+    fn alert(&self, tid: u32, how: u64, signo: u32) -> i64 {
         let known = CHILDREN.lock().iter().find(|c| c.0 == tid).map(|c| c.1);
         let handle = match known {
             Some(h) => h,
@@ -199,7 +199,7 @@ impl Native for Sys {
                 h as u32
             }
         };
-        sys::domain_alert(handle, azos_abi::ushell::KILL_REQUEST | azos_abi::ushell::KILL_FORCE, u64::from(signo), 0) as i64
+        sys::domain_alert(handle, how, u64::from(signo), 0) as i64
     }
     fn sigreturn_code(&self) -> u64 {
         lxrt_sigreturn as *const () as usize as u64
