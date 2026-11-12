@@ -1079,6 +1079,11 @@ pub const ESTOP_ACTION_RELEASED: u8 = 3;
 /// transport << 8 | the frame's reason byte. It latches.
 pub const ESTOP_ACTION_REMOTE_FRAME: u8 = 19;
 
+/// `SAFETY_ESTOP` action code of a stop the ingress's dead-man latched: the
+/// operator's heartbeats stopped for longer than Kconfig
+/// `ESTOP_DEADMAN_TIMEOUT_MS`. `detail` is the silence in ms. It latches.
+pub const ESTOP_ACTION_DEADMAN: u8 = 20;
+
 /// Does a hung-task stop latch? Not while the latch already holds.
 pub const fn hang_needs_latch(latched: bool) -> bool {
     #[cfg(not(feature = "stack-latch-once-canary"))]

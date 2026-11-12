@@ -172,6 +172,11 @@ fn link_state(body: &[u8]) {
 
 /// A session reported up that stopped being reported: the engine is gone.
 pub fn link_tick(now: u64) {
+    // The e-stop ingress's dead-man, once armed, owns the operator's silence.
+    #[cfg(feature = "estop-ingress")]
+    if crate::estop_in::deadman_owns_silence() {
+        return;
+    }
     let silence = azos_behavior::containment::LINK_SILENCE_MS * azos_drv_sys::timebase::TIMER_FREQ / 1000;
     if let Some(loss) = azos_behavior::link_watch::LINK.tick(now, silence) {
         companion_lost(loss, now);
@@ -182,6 +187,13 @@ pub fn link_tick(now: u64) {
 /// (`azos_behavior::containment`). An unknown type is contained as a ground
 /// robot.
 fn companion_lost(loss: azos_behavior::link_watch::Loss, now: u64) {
+    contain(now);
+    azos_drv_sys::kwarn!("[COMPANION] link lost ({:?}): containment armed", loss);
+    logger::log_safety_violation(logger::SAFETY_DEGRADE, 1, DEGRADE_REASON_COMPANION_LOST as u32);
+}
+
+/// Arm the robot type's containment: what a lost operator means for it.
+pub(crate) fn contain(now: u64) {
     use azos_behavior::containment::Profile;
     let fx = Profile::from_id(safety::safety_robot_type()).unwrap_or(Profile::Wheeled).effects();
     if fx.flight_handoff {
@@ -193,8 +205,6 @@ fn companion_lost(loss: azos_behavior::link_watch::Loss, now: u64) {
     if fx.stop_drive {
         azos_ipc::cap::degraded_set(true);
     }
-    azos_drv_sys::kwarn!("[COMPANION] link lost ({:?}): containment armed", loss);
-    logger::log_safety_violation(logger::SAFETY_DEGRADE, 1, DEGRADE_REASON_COMPANION_LOST as u32);
 }
 
 /// The humanoid's posture hold. No posture code exists: the hold stops the

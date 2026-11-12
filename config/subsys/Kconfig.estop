@@ -156,10 +156,69 @@ config ESTOP_INGRESS_STATUS_HZ
     range 1 50
     default 10
     help
-      The robot's STATUS frame, on every transport it has: the boot id the
-      station's frames must carry, the arming a release must name, and the
-      latch flag. Also sent at once when the latch changes.
+      The robot's STATUS frame, on every transport it has: the boot id and
+      challenge the station's frames must carry, the arming a release must
+      name, and the latch and dead-man flags. Also sent at once when the
+      latch changes.
 
       Cost: one 48-byte frame and one HMAC per transport per period.
+
+config ESTOP_DEADMAN_CHALLENGE_MS
+    int "Challenge rotation (ms)"
+    range 10 10000
+    default 100
+    help
+      The robot draws a new challenge from the entropy pool this often; a
+      HEARTBEAT must echo the current or the previous one. A captured or
+      delayed heartbeat is dead within two rotations, with no clock shared
+      with the station.
+
+      Cost: one entropy draw per rotation.
+
+choice
+    prompt "Dead-man: what silence of the operator does"
+    default ESTOP_DEADMAN_OFF
+    help
+      The dead-man arms on the first heartbeat that echoed a current
+      challenge (not at power-up, so a bench boot is not stopped) and fires
+      when no such heartbeat came for ESTOP_DEADMAN_TIMEOUT_MS. A flood of
+      junk does not feed it: junk fails its tag.
+
+    config ESTOP_DEADMAN_OFF
+        bool "Off: silence does nothing"
+        help
+          Heartbeats are taken and nothing fires on their absence: a bench,
+          or a deployment with only the physical stop.
+
+    config ESTOP_DEADMAN_LATCH
+        bool "Latch the e-stop"
+        help
+          Silence latches the e-stop (`SAFETY_ESTOP` action 20); the
+          operator's signed release, over the same ingress once the link is
+          back, lifts it. The choice for a ground robot.
+
+    config ESTOP_DEADMAN_CONTAIN
+        bool "Arm the robot type's containment"
+        help
+          Silence arms what a lost companion link arms for the robot type
+          (`azos_behavior::containment`): degraded mode for a ground robot,
+          the flight failsafe for a drone (a motor cut in the air is not the
+          safe action), the posture hold for a humanoid. The signed degrade
+          clear lifts it.
+
+endchoice
+
+config ESTOP_DEADMAN_TIMEOUT_MS
+    int "Dead-man timeout (ms)"
+    range 20 60000
+    default 500
+    help
+      Silence longer than this fires the dead-man (ESTOP_DEADMAN_LATCH or
+      _CONTAIN); a build assertion keeps it at least two challenge
+      rotations. While the dead-man is armed the companion link's own
+      silence check (`frames::link_tick`) stands down, so one timer owns
+      "the operator went quiet".
+
+      Cost: none.
 
 endif

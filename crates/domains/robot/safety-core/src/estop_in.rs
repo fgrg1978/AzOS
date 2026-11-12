@@ -10,10 +10,13 @@
 //! judges what is there, STOP frames first, and acts after its locks are
 //! dropped: `latch_and_stop` takes locks of its own. A verified STOP latches;
 //! a RELEASE candidate goes to the operator's signed release, at most one per
-//! gap; STATUS goes out on every transport. A refusal is a
+//! gap; silence after a heartbeat fires the dead-man (Kconfig
+//! `ESTOP_DEADMAN_*`); STATUS goes out on every transport. A refusal is a
 //! `Rule::EstopIngress` record, the 1st, 10th, 100th... of each code.
 
-use azos_actuation::estop_ingress::{self as az, refusal, Action, DropLog, Ingress, ReleaseGap, View};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use azos_actuation::estop_ingress::{self as az, refusal, Action, Deadman, DropLog, Ingress, ReleaseGap, View};
 use azos_sync::SpinLock;
 
 /// The pass's period.
@@ -21,9 +24,14 @@ pub const PERIOD_MS: u32 = azos_limits::ESTOP_INGRESS_POLL_MS as u32;
 const PASS: usize = azos_limits::ESTOP_INGRESS_PASS_FRAMES as usize;
 const MAC_BUDGET: u32 = azos_limits::ESTOP_INGRESS_MAC_BUDGET as u32;
 const STATUS_HZ: u64 = azos_limits::ESTOP_INGRESS_STATUS_HZ as u64;
+const CHALLENGE_MS: u64 = azos_limits::ESTOP_DEADMAN_CHALLENGE_MS as u64;
+const DEADMAN_TIMEOUT_MS: u64 = azos_limits::ESTOP_DEADMAN_TIMEOUT_MS as u64;
 const RELEASE_GAP_MS: u64 = azos_limits::ESTOP_INGRESS_RELEASE_GAP_MS as u64;
+const DEADMAN_ON: bool = azos_limits::ESTOP_DEADMAN_LATCH || azos_limits::ESTOP_DEADMAN_CONTAIN;
 
 const _: () = assert!(PASS > 0 && MAC_BUDGET > 0 && STATUS_HZ > 0, "an ingress bound of 0");
+const _: () = assert!(DEADMAN_TIMEOUT_MS >= 2 * CHALLENGE_MS,
+    "ESTOP_DEADMAN_TIMEOUT_MS below two challenge rotations: a delayed heartbeat would still feed the dead-man");
 
 pub static INGRESS_ENFORCER: azos_ext_api::Enforcer = azos_ext_api::Enforcer {
     name: "estop-ingress",
@@ -101,9 +109,12 @@ struct State {
     ingress: Option<Ingress>,
     /// What [`provision`] derived; `None` until it ran.
     keyed: Option<Option<([u8; az::KEY_BYTES], [u8; az::DEVICE_ID_BYTES])>>,
+    deadman: Deadman,
+    fired: bool,
     gap: ReleaseGap,
     drops: DropLog,
     next_status: u64,
+    next_challenge: u64,
     latched: bool,
     eth_peer: Option<(u8, [u8; 6])>,
     udp_peer: Option<([u8; 4], u16)>,
@@ -114,15 +125,26 @@ struct State {
 static STATE: SpinLock<State> = SpinLock::new(State {
     ingress: None,
     keyed: None,
+    deadman: Deadman::new(u64::MAX),
+    fired: false,
     gap: ReleaseGap::new(0),
     drops: DropLog::new(),
     next_status: 0,
+    next_challenge: 0,
     latched: false,
     eth_peer: None,
     udp_peer: None,
     #[cfg(feature = "estop-ingress-uart")]
     line: az::Assembler::new(),
 });
+
+/// Armed dead-man: `frames::link_tick` stands down while it owns the silence.
+static DEADMAN_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Does the ingress's dead-man own "the operator went quiet" now?
+pub fn deadman_owns_silence() -> bool {
+    DEADMAN_ON && DEADMAN_ARMED.load(Ordering::Acquire)
+}
 
 fn ticks(ms: u64) -> u64 {
     (azos_drv_sys::timebase::freq() * ms / 1000).max(1)
@@ -139,6 +161,7 @@ pub fn provision() {
     }
     let mut st = STATE.lock();
     st.keyed = Some(keyed);
+    st.deadman = Deadman::new(ticks(DEADMAN_TIMEOUT_MS));
     st.gap = ReleaseGap::new(ticks(RELEASE_GAP_MS));
 }
 
@@ -166,13 +189,14 @@ const MAX_RECORDS: usize = 8;
 struct Out {
     stop: Option<(Src, u8)>,
     release: Option<(Src, az::Release)>,
+    deadman: bool,
     records: [(u32, u8, u32, u64); MAX_RECORDS],
     nrec: usize,
 }
 
 impl Out {
     const fn new() -> Self {
-        Out { stop: None, release: None, records: [(0, 0, 0, 0); MAX_RECORDS], nrec: 0 }
+        Out { stop: None, release: None, deadman: false, records: [(0, 0, 0, 0); MAX_RECORDS], nrec: 0 }
     }
 }
 
@@ -209,6 +233,7 @@ impl State {
             }
             Action::Heartbeat => {
                 self.verified_from(src);
+                self.deadman.feed(now);
                 true
             }
             Action::ReleaseCandidate(r) => {
@@ -294,7 +319,8 @@ fn tick(now: u64) {
         if st.ingress.is_none() {
             if let (Some(Some((key, device))), Some(boot)) = (st.keyed, draw_u32()) {
                 st.ingress = Ingress::new(key, device, boot, MAC_BUDGET);
-                azos_drv_sys::kprintln!("[ESTOP-IN] armed: boot id {:08x}, {} ms pass", boot, PERIOD_MS);
+                azos_drv_sys::kprintln!("[ESTOP-IN] armed: boot id {:08x}, {} ms pass, dead-man {}", boot, PERIOD_MS,
+                    if azos_limits::ESTOP_DEADMAN_LATCH { "latch" } else if azos_limits::ESTOP_DEADMAN_CONTAIN { "contain" } else { "off" });
             }
         }
         let st = &mut *st;
@@ -320,10 +346,27 @@ fn tick(now: u64) {
                 read_line(st);
                 judge_line(st, &view, latched, now, &mut out);
             }
+            if DEADMAN_ON && st.deadman.expired(now) {
+                out.deadman = true;
+                st.fired = true;
+            }
+            DEADMAN_ARMED.store(st.deadman.armed(), Ordering::Release);
+            if now >= st.next_challenge {
+                if let (Some(c), Some(ing)) = (draw_u32(), st.ingress.as_mut()) {
+                    ing.rotate_challenge(c);
+                }
+                st.next_challenge = now + ticks(CHALLENGE_MS);
+            }
             if now >= st.next_status || latched != st.latched {
                 let mut flags = 0;
                 if latched {
                     flags |= az::status::LATCHED;
+                }
+                if st.deadman.armed() {
+                    flags |= az::status::DEADMAN_ARMED;
+                }
+                if st.fired {
+                    flags |= az::status::DEADMAN_FIRED;
                 }
                 status = st.ingress.as_mut().map(|i| i.status(word >> 1, flags));
                 st.latched = latched;
@@ -332,13 +375,13 @@ fn tick(now: u64) {
             }
         }
     }
-    act(&out, word);
+    act(&out, word, now);
     if let Some(frame) = status {
         send_status(&frame, peers);
     }
 }
 
-fn act(out: &Out, seen: u32) {
+fn act(out: &Out, seen: u32, now: u64) {
     use azos_actuation::logger::{log_safety_violation_durable, SAFETY_ESTOP};
     use azos_actuation::estop as e;
     if let Some((src, reason)) = out.stop {
@@ -347,6 +390,20 @@ fn act(out: &Out, seen: u32) {
             azos_drv_sys::kwarn!("[ESTOP-IN] STOP frame verified ({:?}) — motors stopped", src);
             let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_REMOTE_FRAME,
                 (src.transport() << 8) | reason as u32);
+        }
+    }
+    if out.deadman {
+        if azos_limits::ESTOP_DEADMAN_LATCH {
+            if e::estop_is_active() {
+                azos_drv_sys::kwarn!("[ESTOP-IN] dead-man: no heartbeat for {} ms; the latch already holds", DEADMAN_TIMEOUT_MS);
+            } else {
+                crate::actuation::latch_and_stop();
+                azos_drv_sys::kwarn!("[ESTOP-IN] dead-man: no heartbeat for {} ms — motors stopped", DEADMAN_TIMEOUT_MS);
+                let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_DEADMAN, DEADMAN_TIMEOUT_MS as u32);
+            }
+        } else if azos_limits::ESTOP_DEADMAN_CONTAIN {
+            azos_drv_sys::kwarn!("[ESTOP-IN] dead-man: no heartbeat for {} ms — containment armed", DEADMAN_TIMEOUT_MS);
+            crate::frames::contain(now);
         }
     }
     let mut late = Out::new();

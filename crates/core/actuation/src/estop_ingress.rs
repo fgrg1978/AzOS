@@ -342,6 +342,8 @@ pub const KIND_STATUS: u8 = 0x81;
 /// The flags byte of a STATUS frame.
 pub mod status {
     pub const LATCHED: u8 = 1;
+    pub const DEADMAN_ARMED: u8 = 2;
+    pub const DEADMAN_FIRED: u8 = 4;
 }
 
 /// The HKDF salt of the stop key, derived from a keystore root with the
@@ -524,6 +526,43 @@ impl<S: Copy, const N: usize> Inbox<S, N> {
             }
         }
         (n, core::mem::take(&mut self.full), core::mem::take(&mut self.oversize))
+    }
+}
+
+/// The dead-man: armed by a heartbeat that answered a current challenge,
+/// fired by silence longer than its timeout. It fires once and stays disarmed
+/// until the next such heartbeat, so a link that comes back arms it again.
+pub struct Deadman {
+    timeout: u64,
+    last: Option<u64>,
+}
+
+impl Deadman {
+    /// `timeout` in the caller's ticks.
+    pub const fn new(timeout: u64) -> Self {
+        Self { timeout, last: None }
+    }
+
+    pub fn feed(&mut self, now: u64) {
+        self.last = Some(now);
+    }
+
+    pub fn armed(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// True once when the silence since the last heartbeat passed the timeout.
+    pub fn expired(&mut self, now: u64) -> bool {
+        if cfg!(feature = "estop-deadman-off-canary") {
+            return false;
+        }
+        match self.last {
+            Some(t) if now.saturating_sub(t) > self.timeout => {
+                self.last = None;
+                true
+            }
+            _ => false,
+        }
     }
 }
 

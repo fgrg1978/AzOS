@@ -377,18 +377,19 @@ mod with_option {
                 assert!(block.contains("depends on USE_ROBOT"), "{name} does not name the robot domain");
             }
         }
+        assert!(rest.contains("default ESTOP_DEADMAN_OFF"));
     }
 
     #[test]
     fn the_status_frame_names_boot_challenge_and_arming_under_the_stop_key() {
         let mut i = fresh();
-        let f = i.status(7, status::LATCHED);
+        let f = i.status(7, status::LATCHED | status::DEADMAN_ARMED);
         assert_eq!(&f[..4], &[b'A', b'E', 1, 0x81]);
         assert_eq!(&f[4..8], &dev_tag(&DEVICE));
         assert_eq!(&f[8..12], &BOOT.to_be_bytes());
         assert_eq!(&f[12..20], &1u64.to_be_bytes());
         assert_eq!(&f[20..24], &0x2222u32.to_be_bytes());
-        assert_eq!(f[24], status::LATCHED);
+        assert_eq!(f[24], 3);
         assert_eq!(&f[25..29], &7u32.to_be_bytes());
         assert!(f[29..32].iter().all(|&b| b == 0));
         assert_eq!(&f[32..], &tag16(&KEY, &DEVICE, &f[..32]));
@@ -469,6 +470,31 @@ mod with_option {
         assert!(b.frame().is_none());
         b.push(&r[100..]);
         assert_eq!(b.frame().map(|f| f.len()), Some(RELEASE_LEN));
+    }
+
+    #[test]
+    fn the_deadman_arms_on_a_heartbeat_and_fires_once_on_silence() {
+        let mut d = Deadman::new(500);
+        assert!(!d.armed());
+        assert!(!d.expired(10_000), "no heartbeat yet: a bench boot is not stopped");
+        d.feed(1_000);
+        assert!(d.armed());
+        assert!(!d.expired(1_500));
+        assert!(d.expired(1_501));
+        assert!(!d.armed());
+        assert!(!d.expired(5_000), "it fires once");
+        d.feed(6_000);
+        assert!(d.expired(6_501), "a link that came back arms it again");
+    }
+
+    #[test]
+    fn a_stale_heartbeat_does_not_feed_the_deadman() {
+        let mut i = fresh();
+        let mut d = Deadman::new(500);
+        if i.step(&heartbeat(1, 0x9999), &VIEW) == Action::Heartbeat {
+            d.feed(0);
+        }
+        assert!(!d.armed());
     }
 
     #[test]

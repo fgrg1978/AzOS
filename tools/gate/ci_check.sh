@@ -13151,6 +13151,7 @@ host_job host_canary_row "estop ingress: other boot canary" actuation-tests esto
 host_job host_canary_row "estop ingress: other device canary" actuation-tests estop-ingress-no-device-canary a_frame_for_another_device_is_refused_before_a_tag_is_computed
 host_job host_canary_row "estop ingress: frame length canary" actuation-tests estop-ingress-length-canary a_truncated_or_extended_frame_is_refused_at_every_length
 host_job host_canary_row "estop ingress: reserved field canary" actuation-tests estop-ingress-reserved-canary a_reserved_field_set_under_a_valid_tag_is_refused
+host_job host_canary_row "estop ingress: dead-man off canary" actuation-tests estop-deadman-off-canary the_deadman_arms_on_a_heartbeat_and_fires_once_on_silence
 host_job host_canary_row "estop ingress: release gap canary" actuation-tests estop-ingress-release-gap-canary a_second_release_verification_inside_the_gap_is_refused
 host_job host_canary_row "estop ingress: status challenge canary" actuation-tests estop-status-challenge-canary a_heartbeat_formed_from_the_status_frame_is_taken
 host_job host_canary_row "estop ingress: line resync canary" actuation-tests estop-line-skip-whole-canary a_frame_after_a_forged_one_that_holds_its_start_is_still_found
@@ -24915,6 +24916,80 @@ PYEOF
     if [ "${CI_A64_LATCH_FLUSH:-0}" = 1 ]; then
         par "aarch64: latch record flushed" latch_flush_scenario arm
     fi
+
+    # The e-stop ingress over raw Ethernet (Kconfig ESTOP_INGRESS, ESTOP_INGRESS_ETH,
+    # ESTOP_DEADMAN_LATCH; crates/domains/robot/safety-core/src/estop_in.rs). The
+    # robot's virtio-net is a QEMU `-netdev dgram` channel, one datagram per frame;
+    # tools/gate/estop_inject.py is the station on its other end, with the board
+    # seed this row writes into the image (the stop key derives from it). TCP is
+    # linked and idle: no connection is made. The station waits for the robot's
+    # STATUS, sends a STOP with a bad tag (no latch), a valid STOP (latched,
+    # `SAFETY_ESTOP` action 19), heartbeats on the current challenge (the dead-man
+    # arms) and then on a stale one only (the dead-man fires). Canary, run by hand:
+    # `estop-ingress-no-mac-canary` on azos_actuation latches on the bad tag.
+    estop_ingress_eth_scenario() {
+        local label="aarch64: e-stop ingress over raw Ethernet" tag=estop-in-eth
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        local log="$CI_LOG_DIR/${tag}.log" slog="$CI_LOG_DIR/${tag}-station.log" img="$CI_LOG_DIR/${tag}.img"
+        local seed="$CI_LOG_DIR/${tag}.seed" cfg="$CI_LOG_DIR/${tag}.config" kern="$CI_LOG_DIR/kernel-${tag}.img"
+        local fatal="panic|\[FATAL\]|AARCH64-TRAP\] unhandled" pid spid qport sport i dev
+        rm -f "$log" "$slog" "$img" "$seed" "$kern"
+        { cat "$ROBOT_AARCH64_CONFIG"
+          printf '%s\n' CONFIG_ESTOP_INGRESS=y CONFIG_ESTOP_INGRESS_ETH=y CONFIG_ESTOP_DEADMAN_LATCH=y; } >"$cfg.tmp" \
+            && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg.tmp" python3 -m olddefconfig >/dev/null 2>&1) \
+            && grep -q '^CONFIG_ESTOP_INGRESS_ETH=y' "$cfg.tmp" && grep -q '^CONFIG_ESTOP_DEADMAN_LATCH=y' "$cfg.tmp" \
+            && mv "$cfg.tmp" "$cfg" || { rm -f "$cfg.tmp"; bad; echo "      could not make a config with the ingress on"; return; }
+        AARCH64_CONFIG="$cfg" a64_kbuild "qemu" || { bad; echo "      the aarch64 kernel with the ingress did not build"; return; }
+        cp "$A64_IMG" "$kern"
+        if [ ! -f "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" ]; then
+            rm -f "$AZOS_OUT/build/disk-aarch64-drvbase.img" "$AZOS_OUT/build/disk-aarch64-sh.img"
+            make_disk "$AZOS_OUT/build/disk-aarch64-sh.img"
+        fi
+        cp "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" "$img"
+        dd if=/dev/urandom of="$seed" bs=32 count=1 2>/dev/null \
+            && python3 tools/sign/link_key_provision.py "$img" "$seed" >/dev/null \
+            || { bad; echo "      could not write a board seed into the image"; return; }
+        # The stop key names the device: the image's device record, or none (the zero id).
+        dev="$(python3 tools/sign/device_provision.py --show --id-only "$img" 2>/dev/null)"
+        case "$dev" in [0-9a-f][0-9a-f]*) ;; *) dev="$(printf '0%.0s' $(seq 1 32))" ;; esac
+        qport="$(python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+        sport="$(python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+        python3 tools/gate/estop_inject.py --seed "$seed" --device-id "$dev" --listen "$sport" --qemu "$qport" >"$slog" 2>&1 &
+        spid=$!
+        par_ready
+        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kern" \
+            -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
+            -device virtio-blk-device,drive=hd0 -device virtio-rng-device \
+            -netdev "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$qport,remote.type=inet,remote.host=127.0.0.1,remote.port=$sport" \
+            -device virtio-net-device,netdev=n0 </dev/null >"$log" 2>&1 &
+        pid=$!; i=0
+        while [ "$i" -lt 1200 ] && kill -0 "$spid" 2>/dev/null; do
+            grep -aqiE "$fatal" "$log" 2>/dev/null && break
+            kill -0 "$pid" 2>/dev/null || break
+            i=$((i + 1)); sleep 0.25
+        done
+        kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
+        kill "$pid" 2>/dev/null
+        for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        if grep -aqiE "$fatal" "$log" 2>/dev/null; then
+            bad; echo "      kernel panic or fatal exception:"; grep -aiE -m3 "$fatal" "$log" | sed "s|^|      |"
+            echo "      logs kept: $log $slog"; return
+        fi
+        if ! grep -aqF "estop-inject: PASS" "$slog" \
+           || ! grep -aqF "[ESTOP-IN] armed" "$log" \
+           || ! grep -aqF "[ESTOP-IN] STOP frame verified" "$log" \
+           || ! grep -aqF "[ESTOP-IN] dead-man: no heartbeat" "$log"; then
+            bad; echo "      the station or the kernel did not see every step:"
+            grep -a "estop-inject" "$slog" | sed "s|^|        |"
+            grep -a "ESTOP-IN\]" "$log" | tr -d '\r' | sed "s|^|        |"
+            echo "      logs kept: $log $slog"; return
+        fi
+        ok; rm -f "$log" "$slog" "$img" "$seed" "$kern"
+    }
+    par "aarch64: e-stop ingress over raw Ethernet" estop_ingress_eth_scenario
 
     # FAT32 journal barriers under a power cut that REORDERS (STOR).
     #
