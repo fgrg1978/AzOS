@@ -307,23 +307,27 @@ pub const CAP_INFO_ENDPOINT: u64 = 3;
 /// digest resolves to. A request block adds: argv, environment and a working
 /// directory written into the child as a `StartupBlock` whose address the
 /// child receives in `a1` (`x1`) — not `a0`, which the spawn hand-off zeroes
-/// as fork's does; a move list (at most 8) that MOVES the caller's
-/// `Cap<File>` descriptors into the child as its fds 0..7 (a
-/// `Cap<Shm>`, a POSIX pipe's region, is shared instead: the caller keeps its
-/// own), rights kept or lowered, never raised; an entry of kind
-/// `MOVE_KIND_ENDPOINT` MOVES a badged endpoint call capability the caller
-/// holds with `TRANSFER` (and without `READ`), its badge one a server derived
-/// (never one the kernel stamped at seeding), into the child with the call
-/// right alone, after every other entry, the badge and the place in the warrant tree kept, into a row
-/// whose `receives` list names the endpoint (otherwise `Denied`, or the entry
-/// is skipped when `MOVE_F_OFFER` is set); `SPAWN_F_DIE_WITH_PARENT`. Returns the
+/// as fork's does; a lend list (at most 8 entries, one per `Role`) that
+/// MOVES the caller's `Cap<File>` descriptors into the child under the roles
+/// it names (`In`, `Out`, `Log`, `Grant(n)`; a `Cap<Shm>`, a POSIX pipe's
+/// region, is shared instead: the caller keeps its own), rights kept or
+/// lowered, never raised, or lends the console (`Role::Console`, no handle);
+/// an entry of kind `MOVE_KIND_ENDPOINT` MOVES a badged endpoint call
+/// capability the caller holds with `TRANSFER` (and without `READ`), its
+/// badge one a server derived (never one the kernel stamped at seeding),
+/// into the child with the call right alone, after every other entry, the
+/// badge and the place in the warrant tree kept, into a row whose
+/// `receives` list names the endpoint (otherwise `Denied`, or the entry is
+/// skipped when `MOVE_F_OFFER` is set); `SPAWN_F_DIE_WITH_PARENT`. The child
+/// reads a role by its name; only the Linux personality numbers them
+/// (`Role::linux_fd`). Returns the
 /// child's TID, or `Denied` (no profile, no row, no launch grant, a required
 /// endpoint the row does not receive),
 /// `CapKind`, `CapPerms`, `CapStale`, `TableFull`, `Invalid` (version,
-/// limits, unknown flag), `Fault`, `-1` for an unreadable path. Nothing moves
-/// unless the child is released: a spawn refused after the moves puts the
-/// descriptors back and destroys a handed endpoint copy (its server lends
-/// another).
+/// limits, unknown flag, a role twice), `Fault`, `-1` for an unreadable
+/// path. Nothing moves unless the child is released: a spawn refused after
+/// the moves puts the descriptors back and destroys a handed endpoint copy
+/// (its server lends another).
 ///
 /// Foundational case 1 (authority: creates a protection domain).
 pub const SYS_SPAWN_EX: u64 = 5;

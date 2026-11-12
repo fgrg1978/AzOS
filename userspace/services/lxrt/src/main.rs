@@ -242,12 +242,12 @@ impl Native for Sys {
         tp
     }
     // The pipe ends are shared (the region's capability goes in the list, the
-    // kernel counts the end the image's fd position names: a read end only on
-    // fd 0, a write end on 1..), the files are moved.
+    // kernel counts the end the role names: a read end only as `In`, a write
+    // end as any other role), the files are moved. The console on descriptor
+    // 0 is console input lent (`SPAWN_F_CONSOLE_IN`), on 1 or 2 the console
+    // lent (`Role::Console`): the personality's numbering, undone here.
     fn spawn_image(&self, img: &azos_linux_rt::SpawnImage) -> i64 {
-        use azos_abi::ushell::{
-            Move, SpawnReq, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION,
-        };
+        use azos_abi::ushell::{Move, Role, SpawnReq, SPAWN_F_CONSOLE_IN, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION};
         let mut req = SpawnReq {
             version: SPAWN_REQ_VERSION,
             // A signal that ends this process (it is the pid the caller's parent
@@ -262,14 +262,22 @@ impl Native for Sys {
             cwd_ptr: img.cwd.as_ptr() as u64,
             ..SpawnReq::default()
         };
+        let mut console = false;
         for (fd, f) in img.fds.iter().enumerate() {
+            let Some(role) = Role::from_linux_fd(fd) else { continue };
             let handle = match *f {
                 azos_linux_rt::ExecFd::Closed => continue,
-                azos_linux_rt::ExecFd::Console => MOVE_CONSOLE,
+                azos_linux_rt::ExecFd::Console => {
+                    match role {
+                        Role::In => req.flags |= SPAWN_F_CONSOLE_IN,
+                        _ => console = true,
+                    }
+                    continue;
+                }
                 azos_linux_rt::ExecFd::File(h) => h,
                 azos_linux_rt::ExecFd::Pipe(tok) => {
-                    match (sys::pipe::end_of(tok), fd) {
-                        (Some(sys::pipe::End::Read), 0) | (Some(sys::pipe::End::Write), 1..) => {}
+                    match (sys::pipe::end_of(tok), role.reads()) {
+                        (Some(sys::pipe::End::Read), true) | (Some(sys::pipe::End::Write), false) => {}
                         _ => return azos_abi::error::Status::Invalid.to_syscall_ret(),
                     }
                     match sys::pipe::region_of(tok) {
@@ -279,7 +287,15 @@ impl Native for Sys {
                 }
             };
             let n = req.nmoves as usize;
-            req.moves[n] = Move { child_fd: fd as u32, handle, perms: 0, kind: MOVE_KIND_FD };
+            req.moves[n] = Move::handle(role, handle);
+            req.nmoves += 1;
+        }
+        if console {
+            let n = req.nmoves as usize;
+            if n == req.moves.len() {
+                return azos_abi::error::Status::TableFull.to_syscall_ret();
+            }
+            req.moves[n] = Move::console();
             req.nmoves += 1;
         }
         let tid = sys::spawn_ex(img.path, Some(&mut req));
@@ -600,10 +616,10 @@ unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
         _ => &[][..],
     };
     // A pipe end the spawn shared arrives as a region: map it as the end its
-    // fd position names (`azos_libsys::pipe::adopt_startup`).
-    let mut fds = block.as_ref().map_or([azos_abi::ushell::StartupFd::default(); azos_abi::ushell::STARTUP_FDS], |b| b.fds);
-    sys::pipe::adopt_startup(&mut fds);
-    let given = block.as_ref().map(|_| Startup { fds: &fds, cwd });
+    // role names (`azos_libsys::pipe::adopt_startup`).
+    let mut roles = block.as_ref().map_or([azos_abi::ushell::RoleEntry::default(); azos_abi::ushell::STARTUP_ROLES], |b| b.roles);
+    sys::pipe::adopt_startup(&mut roles);
+    let given = block.as_ref().map(|b| Startup { roles: &roles, flags: b.flags, cwd });
     RT.init(&name[..n], given.as_ref());
     if sys::foreign_entry(lxrt_trap_entry as *const () as usize as u64) != 0 {
         sys::exit(126);

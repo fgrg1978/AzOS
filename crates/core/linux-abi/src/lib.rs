@@ -487,6 +487,9 @@ pub mod signal;
 /// Signals as native stops (`SYS_STOP`'s how and reason), and back.
 pub mod stop;
 
+/// The descriptors 0..=7 of a Linux task from the roles its spawn lent.
+pub mod startup;
+
 /// A native exit note as Linux sees it: the signal, `128 + n`, the wait status.
 pub mod exit_status;
 

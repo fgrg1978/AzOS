@@ -9,21 +9,18 @@
 //! result against `SpawnReq::check_shape`, the kernel's own check.
 
 use azos_abi::ushell::{
-    Move, SpawnReq, MOVE_CONSOLE, MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_FD, SPAWN_ARGC_MAX, SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENVC_MAX,
-    SPAWN_ENV_MAX, SPAWN_MAX_MOVES, SPAWN_REQ_VERSION,
+    Move, Role, SpawnReq, SPAWN_ARGC_MAX, SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENVC_MAX, SPAWN_ENV_MAX, SPAWN_MAX_MOVES,
+    SPAWN_REQ_VERSION,
 };
 
-/// What a child fd will be.
+/// What a role lends the child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fd {
-    /// Not open in the child.
-    Closed,
-    /// The console.
-    Console,
-    /// A handle of the caller's, moved to the child.
+pub enum Lend {
+    /// A handle of the caller's, moved to the child (a pipe's region: shared).
     Handle(u32),
     /// A terminal call right of the caller's, offered to the child: moved
-    /// when the child's row receives `term`, else the fd is closed.
+    /// when the child's row receives `term`, else the child starts without
+    /// the role.
     Terminal(u32),
 }
 
@@ -37,7 +34,9 @@ pub struct ReqBuilder {
     envc: usize,
     cwd: [u8; SPAWN_CWD_MAX + 1],
     cwd_len: usize,
-    fds: [Fd; SPAWN_MAX_MOVES],
+    lends: [(Role, Lend); SPAWN_MAX_MOVES],
+    nlends: usize,
+    console: bool,
 }
 
 fn push(buf: &mut [u8], len: &mut usize, s: &[u8]) -> bool {
@@ -51,7 +50,7 @@ fn push(buf: &mut [u8], len: &mut usize, s: &[u8]) -> bool {
 }
 
 impl ReqBuilder {
-    /// An empty request: no arguments, no environment, every fd closed.
+    /// An empty request: no arguments, no environment, nothing lent.
     pub const fn new() -> Self {
         Self {
             argv: [0; SPAWN_ARGV_MAX],
@@ -62,7 +61,9 @@ impl ReqBuilder {
             envc: 0,
             cwd: [0; SPAWN_CWD_MAX + 1],
             cwd_len: 0,
-            fds: [Fd::Closed; SPAWN_MAX_MOVES],
+            lends: [(Role::Console, Lend::Handle(0)); SPAWN_MAX_MOVES],
+            nlends: 0,
+            console: false,
         }
     }
 
@@ -91,11 +92,29 @@ impl ReqBuilder {
         self.cwd_len = n;
     }
 
-    /// Set child fd `fd` (0..=7).
-    pub fn fd(&mut self, fd: usize, what: Fd) {
-        if fd < SPAWN_MAX_MOVES {
-            self.fds[fd] = what;
+    /// Lend `what` as `role` (over an earlier lend of the role). `false`
+    /// when the list is full.
+    pub fn role(&mut self, role: Role, what: Lend) -> bool {
+        if let Some(e) = self.lends[..self.nlends].iter_mut().find(|(r, _)| *r == role) {
+            e.1 = what;
+            return true;
         }
+        if self.nlends + usize::from(self.console) >= SPAWN_MAX_MOVES {
+            return false;
+        }
+        self.lends[self.nlends] = (role, what);
+        self.nlends += 1;
+        true
+    }
+
+    /// Lend the console: the child's `Out` and `Log` where no handle is lent.
+    /// `false` when the list is full.
+    pub fn console(&mut self) -> bool {
+        if !self.console && self.nlends >= SPAWN_MAX_MOVES {
+            return false;
+        }
+        self.console = true;
+        true
     }
 
     /// The argv strings as laid out.
@@ -107,14 +126,15 @@ impl ReqBuilder {
     pub fn finish(&self, flags: u32) -> SpawnReq {
         let mut moves = [Move::default(); SPAWN_MAX_MOVES];
         let mut n = 0;
-        for (fd, what) in self.fds.iter().enumerate() {
-            let (handle, kind) = match *what {
-                Fd::Closed => continue,
-                Fd::Console => (MOVE_CONSOLE, MOVE_KIND_FD),
-                Fd::Handle(h) => (h, MOVE_KIND_FD),
-                Fd::Terminal(h) => (h, MOVE_KIND_ENDPOINT | MOVE_F_OFFER),
+        for &(role, what) in &self.lends[..self.nlends] {
+            moves[n] = match what {
+                Lend::Handle(h) => Move::handle(role, h),
+                Lend::Terminal(h) => Move::endpoint(role, h, true),
             };
-            moves[n] = Move { child_fd: fd as u32, handle, perms: 0, kind };
+            n += 1;
+        }
+        if self.console {
+            moves[n] = Move::console();
             n += 1;
         }
         SpawnReq {

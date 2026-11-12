@@ -12,6 +12,7 @@ description = "Host-side tests for azos_bytepipe. Excluded from the kernel works
 [dependencies]
 azos_bytepipe = { path = "../../../crates/core/bytepipe" }
 azos_rings = { path = "../../../crates/core/rings" }
+azos_abi = { path = "../../../crates/core/abi" }
 
 [features]
 # Each forwards a canary of azos_bytepipe; the guarded test must go red.

@@ -597,7 +597,7 @@ mod spsc_bytes {
 #[cfg(test)]
 mod fd_table {
     use super::libsys::{cstr_at, env_lookup, FdEntry, FdTable};
-    use azos_abi::ushell::{StartupFd, FD_CONSOLE, FD_HANDLE};
+    use azos_abi::ushell::{Role, RoleEntry, STARTUP_ROLES};
 
     #[test]
     fn without_a_startup_block_one_and_two_are_the_console() {
@@ -608,21 +608,54 @@ mod fd_table {
         assert_eq!(t.fd_slot(99), FdEntry::Closed);
     }
 
+    /// The table a startup block's roles give: `In` 0, `Out` 1, `Log` 2,
+    /// `Grant(n)` 3 + n; the console on 1 and 2 only where it was lent and no
+    /// handle took the role; one handle under two roles aliased.
     #[test]
-    fn a_startup_block_sets_every_fd_and_aliases_one_handle() {
-        let mut fds = [StartupFd::default(); 8];
-        fds[0] = StartupFd { kind: FD_HANDLE, handle: 0x55 };
-        fds[1] = StartupFd { kind: FD_HANDLE, handle: 0x77 };
-        fds[2] = StartupFd { kind: FD_HANDLE, handle: 0x77 };
-        fds[3] = StartupFd { kind: FD_CONSOLE, handle: 0 };
-        let mut t = FdTable::fd_table_from_startup(&fds);
-        assert_eq!(t.fd_slot(1), FdEntry::Handle(0x77));
-        assert_eq!(t.fd_slot(3), FdEntry::Console);
+    fn the_roles_set_every_fd_and_alias_one_handle() {
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::In, 0x55);
+        roles[1] = RoleEntry::new(Role::Out, 0x77);
+        roles[2] = RoleEntry::new(Role::Log, 0x77);
+        roles[3] = RoleEntry::new(Role::Grant(2), 0x99);
+        roles[4] = RoleEntry::new(Role::Console, 0);
+        let mut t = FdTable::fd_table_from_roles(&roles);
+        assert_eq!(t.fd_slot(0), FdEntry::Handle(0x55));
+        assert_eq!(t.fd_slot(1), FdEntry::Handle(0x77), "a lent Out is not the console");
+        assert_eq!(t.fd_slot(5), FdEntry::Handle(0x99));
+        assert_eq!((t.fd_slot(3), t.fd_slot(4)), (FdEntry::Closed, FdEntry::Closed));
         // `> f 2>&1`: one handle, two fds. Only the last close reaches the
         // kernel.
         assert_eq!(t.fd_release(1), None);
         assert_eq!(t.fd_release(2), Some(0x77));
         assert_eq!(t.fd_release(2), None, "closing a closed fd closes nothing");
+        // The console lent, nothing else: 1 and 2; never 0 (no console read).
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::Console, 0);
+        let t = FdTable::fd_table_from_roles(&roles);
+        assert_eq!((t.fd_slot(0), t.fd_slot(1), t.fd_slot(2)), (FdEntry::Closed, FdEntry::Console, FdEntry::Console));
+        // Nothing lent: everything closed (the spawner withheld the console).
+        let t = FdTable::fd_table_from_roles(&[RoleEntry::default(); STARTUP_ROLES]);
+        assert!((0..8).all(|fd| t.fd_slot(fd) == FdEntry::Closed));
+    }
+
+    /// **The table follows the roles, not the slots.** The kernel lays the
+    /// roles out in the lend list's order; a table that read slot `n` as fd
+    /// `n` would hand a program the shell's `Out` as its input whenever the
+    /// list named `Out` first.
+    ///
+    /// **Canary.** `role-index-as-fd-canary`: `role_entry` reads the slot the
+    /// role's word indexes, and fd 0 comes up closed.
+    #[test]
+    fn the_table_follows_the_roles_not_the_slots() {
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::Out, 0x20);
+        roles[1] = RoleEntry::new(Role::In, 0x10);
+        roles[7] = RoleEntry::new(Role::Log, 0x30);
+        let t = FdTable::fd_table_from_roles(&roles);
+        assert_eq!(t.fd_slot(0), FdEntry::Handle(0x10));
+        assert_eq!(t.fd_slot(1), FdEntry::Handle(0x20));
+        assert_eq!(t.fd_slot(2), FdEntry::Handle(0x30));
     }
 
     /// **Canary.** Make `fd_release` return the handle on every close: the

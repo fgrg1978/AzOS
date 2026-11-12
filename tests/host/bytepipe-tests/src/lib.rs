@@ -874,3 +874,29 @@ mod tests {
         assert!(Scatter::new(4096, &[]).is_none() && Scatter::new(4000, &addrs).is_none());
     }
 }
+
+/// The end of a pipe a spawn's role names: `In` is the read end, any other
+/// role the write end (`azos_abi::ushell::Role::reads`), the one rule the
+/// kernel counts a child's ends by (`spawn_handoff::pipe_end_of_role`) and
+/// `libsys` adopts a lent region by (`pipe::adopt_startup`).
+#[cfg(test)]
+mod role_ends {
+    use azos_abi::ushell::Role;
+    use azos_bytepipe::End;
+
+    fn end_of(role: Role) -> End {
+        if role.reads() { End::Read } else { End::Write }
+    }
+
+    /// **Canary.** Make `Role::reads` true for `Out` (a `|` whose writer
+    /// counted as a reader): the second assertion goes red.
+    #[test]
+    fn in_reads_and_every_other_role_writes() {
+        assert_eq!(end_of(Role::In), End::Read);
+        assert_eq!(end_of(Role::Out), End::Write);
+        assert_eq!(end_of(Role::Log), End::Write);
+        for n in 0..8 {
+            assert_eq!(end_of(Role::Grant(n)), End::Write);
+        }
+    }
+}

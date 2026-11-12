@@ -32,8 +32,8 @@
 //! counts nothing itself. A received region is [`adopt`]ed into an end: the
 //! sender made it.
 //!
-//! In a spawn's move list the read end goes to child fd 0 and the write end
-//! to any other fd: a received region carries no role, the position says it
+//! In a spawn's lend list the read end goes as the child's `In` and the write
+//! end as any other role: a received region carries no end, the role says it
 //! (the kernel counts the ends by the same rule).
 //!
 //! A forked process (the Linux runtime's `fork`) calls [`forked`] first thing
@@ -234,17 +234,19 @@ pub fn adopt(handle: u32, end: End) -> Option<u32> {
     Some(token(i, end))
 }
 
-/// Turn the pipe ends of a startup block's fd list into tokens: a `Cap<Shm>`
-/// at fd 0 is a read end, at any other fd a write end (two fds naming one
-/// region and end share a token, as `2>&1` aliases a handle). A region that is
-/// not a pipe closes the fd. Other entries are left as they are.
-pub fn adopt_startup(fds: &mut [azos_abi::ushell::StartupFd; azos_abi::ushell::STARTUP_FDS]) {
-    use azos_abi::{cap::{ty, CapHandle}, ushell::{FD_CLOSED, FD_HANDLE}};
-    for (fd, f) in fds.iter_mut().enumerate() {
-        if f.kind == FD_HANDLE && CapHandle::from_raw(f.handle).kind() == ty::SHM.raw() {
-            match adopt(f.handle, if fd == 0 { End::Read } else { End::Write }) {
-                Some(t) => f.handle = t,
-                None => *f = azos_abi::ushell::StartupFd { kind: FD_CLOSED, handle: 0 },
+/// Turn the pipe ends among a startup block's roles into tokens: a `Cap<Shm>`
+/// lent as `In` is a read end, as any other role a write end (`Role::reads`;
+/// two roles naming one region and end share a token, as `2>&1` aliases a
+/// handle). A region that is not a pipe empties the role. Other entries are
+/// left as they are.
+pub fn adopt_startup(roles: &mut [azos_abi::ushell::RoleEntry; azos_abi::ushell::STARTUP_ROLES]) {
+    use azos_abi::{cap::{ty, CapHandle}, ushell::RoleEntry};
+    for r in roles.iter_mut() {
+        let Some(role) = r.role() else { continue };
+        if CapHandle::from_raw(r.handle).kind() == ty::SHM.raw() {
+            match adopt(r.handle, if role.reads() { End::Read } else { End::Write }) {
+                Some(t) => r.handle = t,
+                None => *r = RoleEntry::default(),
             }
         }
     }

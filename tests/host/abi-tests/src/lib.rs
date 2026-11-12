@@ -878,18 +878,19 @@ mod ushell_blocks {
     use azos_abi::cap::CapPerms;
     use azos_abi::ushell::*;
 
-    fn fds() -> [StartupFd; STARTUP_FDS] {
-        let mut f = [StartupFd::default(); STARTUP_FDS];
-        f[1] = StartupFd { kind: FD_CONSOLE, handle: 0 };
-        f[2] = StartupFd { kind: FD_HANDLE, handle: 0xABCD };
-        f
+    fn roles() -> [RoleEntry; STARTUP_ROLES] {
+        let mut r = [RoleEntry::default(); STARTUP_ROLES];
+        r[0] = RoleEntry::new(Role::Console, 0);
+        r[1] = RoleEntry { shape: SHAPE_RECORDS, ..RoleEntry::new(Role::Log, 0xABCD) };
+        r[2] = RoleEntry::new(Role::Grant(3), 0x77);
+        r
     }
 
     #[test]
     fn a_laid_out_block_decodes_to_what_was_written() {
         let mut out = [0u8; 512];
         let base = 0x7fff_f000u64;
-        let n = layout_startup(&mut out, base, b"args\0x y\0", 2, b"FOO=bar\0", 1, b"/fat", 0, &fds())
+        let n = layout_startup(&mut out, base, b"args\0x y\0", 2, b"FOO=bar\0", 1, b"/fat", 0, &roles())
             .expect("fits");
         let b = StartupBlock::from_bytes(&out).unwrap();
         assert!(b.validate());
@@ -898,7 +899,7 @@ mod ushell_blocks {
         assert_eq!(&out[off(b.argv)..off(b.argv) + b.argv_bytes as usize], b"args\0x y\0");
         assert_eq!(&out[off(b.env)..off(b.env) + b.env_bytes as usize], b"FOO=bar\0");
         assert_eq!(&out[off(b.cwd)..off(b.cwd) + 5], b"/fat\0");
-        assert_eq!(b.fds, fds());
+        assert_eq!(b.roles, roles());
         assert!(n <= out.len() && off(b.cwd) + 5 == n);
         assert_eq!(b.argv % 8, 0);
         assert_eq!(b.env % 8, 0);
@@ -907,36 +908,121 @@ mod ushell_blocks {
     #[test]
     fn layout_refuses_mismatched_counts_and_bad_strings() {
         let mut out = [0u8; 512];
-        assert!(layout_startup(&mut out, 0x1000, b"a\0b\0", 1, b"", 0, b"", 0, &fds()).is_none());
-        assert!(layout_startup(&mut out, 0x1000, b"a", 1, b"", 0, b"", 0, &fds()).is_none(),
+        assert!(layout_startup(&mut out, 0x1000, b"a\0b\0", 1, b"", 0, b"", 0, &roles()).is_none());
+        assert!(layout_startup(&mut out, 0x1000, b"a", 1, b"", 0, b"", 0, &roles()).is_none(),
                 "a blob must end with a NUL");
-        assert!(layout_startup(&mut out, 0x1008, b"a\0", 1, b"", 0, b"", 0, &fds()).is_none(),
+        assert!(layout_startup(&mut out, 0x1008, b"a\0", 1, b"", 0, b"", 0, &roles()).is_none(),
                 "misaligned base");
-        assert!(layout_startup(&mut out[..64], 0x1000, b"a\0", 1, b"", 0, b"", 0, &fds()).is_none(),
+        assert!(layout_startup(&mut out[..64], 0x1000, b"a\0", 1, b"", 0, b"", 0, &roles()).is_none(),
                 "does not fit");
-        assert!(layout_startup(&mut out, 0x1000, b"", 0, b"", 0, b"", 0, &fds()).is_some(),
+        assert!(layout_startup(&mut out, 0x1000, b"", 0, b"", 0, b"", 0, &roles()).is_some(),
                 "no arguments at all is a valid block");
     }
 
     #[test]
     fn an_empty_blob_has_a_null_pointer() {
         let mut out = [0u8; 256];
-        layout_startup(&mut out, 0x2000, b"", 0, b"", 0, b"", 0, &fds()).unwrap();
+        layout_startup(&mut out, 0x2000, b"", 0, b"", 0, b"", 0, &roles()).unwrap();
         let b = StartupBlock::from_bytes(&out).unwrap();
         assert_eq!((b.argv, b.env, b.cwd), (0, 0, 0));
     }
 
+    /// A block validates only as this ABI writes it: the magic, a known role
+    /// with a known shape in every taken slot, no padding, a handle exactly
+    /// where the role carries one, and no role twice.
     #[test]
-    fn a_block_with_a_wrong_magic_or_kind_does_not_validate() {
+    fn a_block_with_a_wrong_magic_or_role_does_not_validate() {
         let mut out = [0u8; 256];
-        layout_startup(&mut out, 0x2000, b"", 0, b"", 0, b"", 0, &fds()).unwrap();
-        let mut b = StartupBlock::from_bytes(&out).unwrap();
+        layout_startup(&mut out, 0x2000, b"", 0, b"", 0, b"", 0, &roles()).unwrap();
+        let fresh = || StartupBlock::from_bytes(&out).unwrap();
+        let mut b = fresh();
         b.magic ^= 1;
         assert!(!b.validate());
-        let mut b = StartupBlock::from_bytes(&out).unwrap();
-        b.fds[3].kind = 3;
-        assert!(!b.validate());
-        assert_eq!(STARTUP_MAGIC.to_le_bytes(), *b"KSB1");
+        let bad = |f: &dyn Fn(&mut StartupBlock)| {
+            let mut b = fresh();
+            f(&mut b);
+            !b.validate()
+        };
+        assert!(bad(&|b| b.roles[3].role = 9), "an unknown role");
+        assert!(bad(&|b| b.roles[3] = RoleEntry::new(Role::Grant(ROLE_GRANTS), 5)), "a grant past the table");
+        assert!(bad(&|b| b.roles[1].shape = 2), "an unknown shape");
+        assert!(bad(&|b| b.roles[1].pad = 1), "padding");
+        assert!(bad(&|b| b.roles[0].handle = 5), "the console carries no handle");
+        assert!(bad(&|b| b.roles[1].handle = 0), "a lent role carries one");
+        assert!(bad(&|b| b.roles[3] = RoleEntry::new(Role::Log, 0x11)), "a role twice");
+        assert!(bad(&|b| b.roles[3].handle = 1), "an empty slot is all zero");
+        assert!(!bad(&|b| b.roles[3] = RoleEntry::new(Role::In, 0x11)));
+        assert_eq!(STARTUP_MAGIC.to_le_bytes(), *b"KSB2");
+        assert_eq!(STARTUP_VERSION, 2);
+    }
+
+    /// **A role is found by its word, wherever the slot sits.** The kernel
+    /// lays the roles out in lend-list order and promises nothing about it;
+    /// a child that read slot `n` as role `n` would take the shell's `Out`
+    /// for its `In` whenever the list named them the other way round.
+    ///
+    /// **Canary.** `role-index-as-fd-canary`: `role_entry` reads the slot the
+    /// role's word indexes; `Out` at slot 0 is then not found as `Out`.
+    #[test]
+    fn a_role_is_found_by_its_word_wherever_it_sits() {
+        let mut r = [RoleEntry::default(); STARTUP_ROLES];
+        r[0] = RoleEntry::new(Role::Out, 0x20);
+        r[1] = RoleEntry::new(Role::In, 0x10);
+        r[7] = RoleEntry::new(Role::Grant(0), 0x30);
+        assert_eq!(role_entry(&r, Role::In).map(|e| e.handle), Some(0x10));
+        assert_eq!(role_entry(&r, Role::Out).map(|e| e.handle), Some(0x20));
+        assert_eq!(role_entry(&r, Role::Grant(0)).map(|e| e.handle), Some(0x30));
+        assert_eq!(role_entry(&r, Role::Log), None);
+        assert_eq!(role_entry(&r, Role::Console), None);
+        let mut out = [0u8; 256];
+        layout_startup(&mut out, 0x2000, b"", 0, b"", 0, b"", 0, &r).unwrap();
+        let b = StartupBlock::from_bytes(&out).unwrap();
+        assert!(b.validate());
+        assert_eq!(b.role(Role::In), Some(r[1]));
+    }
+
+    /// `role_set` replaces the slot of a role already there, else takes the
+    /// first empty one, and says when none is left.
+    #[test]
+    fn a_role_is_set_over_its_own_slot_or_in_an_empty_one() {
+        let mut r = [RoleEntry::default(); STARTUP_ROLES];
+        assert!(role_set(&mut r, RoleEntry::new(Role::Out, 1)));
+        assert!(role_set(&mut r, RoleEntry::new(Role::In, 2)));
+        assert!(role_set(&mut r, RoleEntry::new(Role::Out, 3)), "over its own slot");
+        assert_eq!((r[0].handle, r[1].handle, r[2].role), (3, 2, ROLE_NONE));
+        for n in 0..6 {
+            assert!(role_set(&mut r, RoleEntry::new(Role::Grant(n), 10 + n as u32)));
+        }
+        assert!(!role_set(&mut r, RoleEntry::new(Role::Log, 9)), "no slot left");
+        assert!(role_set(&mut r, RoleEntry::new(Role::In, 4)), "a held role still sets");
+    }
+
+    /// The role words, their round trip, and the Linux personality's numbering
+    /// (the one place a role is a number).
+    #[test]
+    fn the_role_words_and_the_linux_numbering() {
+        let all = [Role::In, Role::Out, Role::Log, Role::Console, Role::Grant(0), Role::Grant(7)];
+        for r in all {
+            assert_eq!(Role::from_word(r.word()), Some(r));
+        }
+        assert_eq!((ROLE_IN, ROLE_OUT, ROLE_LOG, ROLE_CONSOLE, ROLE_GRANT, ROLE_GRANTS), (1, 2, 3, 4, 0x10, 8));
+        assert_eq!(Role::Grant(3).word(), 0x13);
+        for bad in [ROLE_NONE, 5, 0xf, 0x18, u16::MAX] {
+            assert_eq!(Role::from_word(bad), None, "{bad:#x}");
+        }
+        assert_eq!(Role::In.linux_fd(), Some(0));
+        assert_eq!(Role::Out.linux_fd(), Some(1));
+        assert_eq!(Role::Log.linux_fd(), Some(2));
+        assert_eq!(Role::Console.linux_fd(), None);
+        assert_eq!(Role::Grant(4).linux_fd(), Some(7));
+        for fd in 0..11 {
+            assert_eq!(Role::from_linux_fd(fd).and_then(Role::linux_fd), Some(fd).filter(|&f| f < 11));
+        }
+        assert_eq!(Role::from_linux_fd(11), None);
+        assert!(Role::In.reads() && !Role::Out.reads() && !Role::Log.reads() && !Role::Grant(0).reads());
+        assert_eq!((Shape::Bytes.word(), Shape::Records.word()), (SHAPE_BYTES, SHAPE_RECORDS));
+        assert_eq!(Shape::from_word(2), None);
+        assert_eq!(Shape::default(), Shape::Bytes);
     }
 
     fn req() -> SpawnReq {
@@ -953,7 +1039,8 @@ mod ushell_blocks {
         };
         assert!(bad(&|r| r.version = 1), "version 1 had no entry kind");
         assert!(bad(&|r| r.version = 2), "version 2 had no out word");
-        assert!(bad(&|r| r.version = 4));
+        assert!(bad(&|r| r.version = 3), "version 3 numbered the child's descriptors");
+        assert!(bad(&|r| r.version = 5));
         assert!(bad(&|r| r.domain_cap = 1), "the out word is zero on the way in");
         assert!(bad(&|r| r.flags = SPAWN_F_MAP_TASK_PAGE), "the vDSO flag is reserved, refused");
         assert!(!bad(&|r| r.flags = SPAWN_F_CONSOLE_IN), "wave 13: the console lend is a known flag");
@@ -964,42 +1051,73 @@ mod ushell_blocks {
         assert!(bad(&|r| { r.argv_ptr = 8; r.argv_bytes = 1025; }));
         assert!(bad(&|r| r.argv_bytes = 4), "bytes without a pointer");
         assert!(bad(&|r| r.nmoves = 9));
-        assert!(bad(&|r| { r.nmoves = 1; r.moves[0].child_fd = 8; }));
-        assert!(bad(&|r| { r.nmoves = 2; r.moves[1].child_fd = 0; }), "fd 0 named twice");
-        assert!(bad(&|r| { r.nmoves = 1; r.moves[0].perms = 0x40; }), "a seventh right is not one");
-        assert!(!bad(&|r| { r.nmoves = 1; r.moves[0].perms = 0x3f; }), "the six rights are");
+        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].role = 9; }), "an unknown role");
+        assert!(bad(&|r| r.nmoves = 1), "a zero entry lends nothing: no role");
+        assert!(bad(&|r| { r.nmoves = 2; r.moves[0] = Move::handle(Role::In, 5); r.moves[1] = Move::handle(Role::In, 6); }), "In named twice");
+        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].perms = 0x40; }), "a seventh right is not one");
+        assert!(!bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].perms = 0x3f; }), "the six rights are");
+        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].shape = 2; }), "an unknown shape");
+        assert!(!bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].shape = SHAPE_RECORDS; }));
+        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].pad = 1; }), "padding");
+        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 0); }), "a lent role carries a handle");
+        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::Console, 5); }), "the console carries none");
+        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::console(); r.moves[0].perms = 1; }), "nor rights");
+        assert!(!bad(&|r| { r.nmoves = 1; r.moves[0] = Move::console(); }));
         assert!(!bad(&|r| r.flags = SPAWN_F_DIE_WITH_PARENT));
-        assert!(!bad(&|r| { r.nmoves = 2; r.moves[1].child_fd = 1; r.moves[1].handle = MOVE_CONSOLE; }));
+        assert!(!bad(&|r| {
+            r.nmoves = 3;
+            r.moves[0] = Move::handle(Role::Out, 7);
+            r.moves[1] = Move::handle(Role::Log, 7);
+            r.moves[2] = Move::console();
+        }), "`2>&1`: one handle, two roles");
     }
 
-    /// Version 2's entry kind: a descriptor (0), an endpoint call capability,
-    /// required or offered; nothing else, no flag on a descriptor, and an
-    /// endpoint entry that names the console or asks for more than the call
+    /// Version 4's entry kind: a handle (0), an endpoint call capability,
+    /// required or offered; nothing else, no flag on a handle entry, and an
+    /// endpoint entry that lends the console or asks for more than the call
     /// right is malformed.
     ///
     /// **Canary.** Let `check_shape` accept any `kind` (drop `kind_known`):
-    /// the unknown kind and the flagged descriptor pass.
+    /// the unknown kind and the flagged handle pass.
     #[test]
-    fn the_entry_kind_of_version_2() {
-        let one = |kind: u32, handle: u32, perms: u32| {
+    fn the_entry_kind_of_version_4() {
+        let one = |kind: u32, role: Role, handle: u32, perms: u32| {
             let mut r = req();
             r.nmoves = 1;
-            r.moves[0] = Move { child_fd: 0, handle, perms, kind };
+            r.moves[0] = Move { role: role.word(), shape: 0, pad: 0, handle, perms, kind };
             r.check_shape().is_ok()
         };
-        assert!(one(MOVE_KIND_FD, 5, 0));
-        assert!(one(MOVE_KIND_ENDPOINT, 5, 0));
-        assert!(one(MOVE_KIND_ENDPOINT | MOVE_F_OFFER, 5, 0));
-        assert!(one(MOVE_KIND_ENDPOINT, 5, CapPerms::WRITE.bits() as u32), "the call right alone");
-        assert!(!one(MOVE_KIND_ENDPOINT, 5, CapPerms::RW.bits() as u32), "an endpoint entry gives no READ");
-        assert!(!one(MOVE_KIND_ENDPOINT, MOVE_CONSOLE, 0), "the console is no endpoint");
-        assert!(!one(MOVE_KIND_FD | MOVE_F_OFFER, 5, 0), "a descriptor is never offered");
-        assert!(!one(2, 5, 0), "no third kind");
-        assert!(!one(MOVE_KIND_ENDPOINT | 1 << 9, 5, 0), "no other flag");
-        let m = Move { child_fd: 0, handle: 5, perms: 0, kind: MOVE_KIND_ENDPOINT | MOVE_F_OFFER };
+        assert!(one(MOVE_KIND_HANDLE, Role::In, 5, 0));
+        assert!(one(MOVE_KIND_ENDPOINT, Role::In, 5, 0));
+        assert!(one(MOVE_KIND_ENDPOINT | MOVE_F_OFFER, Role::In, 5, 0));
+        assert!(one(MOVE_KIND_ENDPOINT, Role::In, 5, CapPerms::WRITE.bits() as u32), "the call right alone");
+        assert!(!one(MOVE_KIND_ENDPOINT, Role::In, 5, CapPerms::RW.bits() as u32), "an endpoint entry gives no READ");
+        assert!(!one(MOVE_KIND_ENDPOINT, Role::Console, 0, 0), "the console is no endpoint");
+        assert!(!one(MOVE_KIND_HANDLE | MOVE_F_OFFER, Role::In, 5, 0), "a handle is never offered");
+        assert!(!one(2, Role::In, 5, 0), "no third kind");
+        assert!(!one(MOVE_KIND_ENDPOINT | 1 << 9, Role::In, 5, 0), "no other flag");
+        let m = Move::endpoint(Role::In, 5, true);
         assert!(m.is_endpoint() && m.offered());
-        assert!(!Move::default().is_endpoint());
-        assert_eq!(core::mem::offset_of!(Move, kind), 12);
+        assert_eq!(m.role(), Some(Role::In));
+        assert!(!Move::handle(Role::Grant(1), 5).is_endpoint());
+        assert_eq!(Move::console(), Move { role: ROLE_CONSOLE, shape: 0, pad: 0, handle: 0, perms: 0, kind: MOVE_KIND_HANDLE });
+    }
+
+    /// The two blocks' layouts, as the kernel's `Pod` copy and the child's
+    /// decode read them.
+    #[test]
+    fn the_layouts_of_the_blocks() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(size_of::<Move>(), 16);
+        assert_eq!((offset_of!(Move, role), offset_of!(Move, shape), offset_of!(Move, pad)), (0, 2, 3));
+        assert_eq!((offset_of!(Move, handle), offset_of!(Move, perms), offset_of!(Move, kind)), (4, 8, 12));
+        assert_eq!(size_of::<SpawnReq>(), SPAWN_REQ_SIZE);
+        assert_eq!((SPAWN_REQ_SIZE, SPAWN_REQ_DOMAIN_CAP_OFFSET, offset_of!(SpawnReq, moves)), (184, 52, 56));
+        assert_eq!(size_of::<RoleEntry>(), 8);
+        assert_eq!((offset_of!(RoleEntry, role), offset_of!(RoleEntry, shape), offset_of!(RoleEntry, pad), offset_of!(RoleEntry, handle)), (0, 2, 3, 4));
+        assert_eq!(size_of::<StartupBlock>(), STARTUP_BLOCK_SIZE);
+        assert_eq!((STARTUP_BLOCK_SIZE, offset_of!(StartupBlock, flags), offset_of!(StartupBlock, roles)), (120, 52, 56));
+        assert_eq!(STARTUP_ROLES, SPAWN_MAX_MOVES);
     }
 
     #[test]
@@ -1057,8 +1175,7 @@ mod ushell_blocks {
 
     #[test]
     fn flag_and_limit_values() {
-        assert_eq!(MOVE_CONSOLE, u32::MAX);
-        assert_eq!((MOVE_KIND_FD, MOVE_KIND_ENDPOINT, MOVE_F_OFFER, SPAWN_REQ_VERSION), (0, 1, 0x100, 3));
+        assert_eq!((MOVE_KIND_HANDLE, MOVE_KIND_ENDPOINT, MOVE_F_OFFER, SPAWN_REQ_VERSION), (0, 1, 0x100, 4));
         assert_eq!((KILL_REQUEST, KILL_FORCE, KILL_SUBTREE), (1, 2, 1));
         assert_eq!(KILL_MAX_ANCESTRY, 8);
         assert_eq!((SPAWN_F_DIE_WITH_PARENT, SPAWN_F_MAP_TASK_PAGE, SPAWN_F_USER), (1, 2, 8));

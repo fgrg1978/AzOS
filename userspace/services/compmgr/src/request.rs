@@ -15,9 +15,7 @@
 //! it): the kernel restarts the manager, which starts the rows again;
 //! children orphaned and left running would collide with those starts.
 
-use azos_abi::ushell::{
-    Move, SpawnReq, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION,
-};
+use azos_abi::ushell::{Move, SpawnReq, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION};
 
 /// The request that starts one child.
 pub fn child_request() -> SpawnReq {
@@ -25,13 +23,11 @@ pub fn child_request() -> SpawnReq {
         version: SPAWN_REQ_VERSION,
         // The Domain handle is what `stop` ends a child with.
         flags: SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP,
-        nmoves: 2,
+        nmoves: 1,
         ..SpawnReq::default()
     };
-    // stdout and stderr; stdin stays closed (console input is the terminal
-    // server's alone).
-    for (slot, fd) in [1u32, 2].into_iter().enumerate() {
-        req.moves[slot] = Move { child_fd: fd, handle: MOVE_CONSOLE, perms: 0, kind: MOVE_KIND_FD };
-    }
+    // The console for its output and diagnostics; no input (console input is
+    // the terminal server's alone).
+    req.moves[0] = Move::console();
     req
 }

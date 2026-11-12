@@ -20,8 +20,8 @@
 //! umask, the signal actions, mask and pending set, and
 //! the image's path. A fork copies it with the address space. A spawn hands
 //! the first three over: the descriptors and working directory the spawn
-//! request asked for arrive in the startup block a native child gets
-//! (`azos_abi::ushell::StartupBlock`), and [`Runtime::init`] builds the
+//! request asked for arrive, as roles, in the startup block a native child
+//! gets (`azos_abi::ushell::StartupBlock`), and [`Runtime::init`] builds the
 //! table from it.
 //!
 //! # What it asks of the kernel
@@ -91,7 +91,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 
 use azos_abi::foreign::{ForeignFrame, REG_NUMBER, REG_RESULT, REG_SP};
 use azos_abi::time::{ClockError, ClockId};
-use azos_abi::ushell::{StartupFd, FD_CONSOLE as SFD_CONSOLE, FD_HANDLE as SFD_HANDLE, STARTUP_FDS};
+use azos_abi::ushell::{RoleEntry, STARTUP_ROLES};
 use azos_abi::syscall_nr::{STAT_BYTES, STAT_OFF_ATIME, STAT_OFF_CTIME, STAT_OFF_MODE, STAT_OFF_MTIME, STAT_OFF_NLINK, STAT_OFF_SIZE, STAT_S_IFDIR, STAT_S_IFMT};
 use azos_linux_abi as lx;
 use azos_linux_abi::errno as le;
@@ -368,13 +368,15 @@ impl<T> Lock<T> {
 
 // ── The spawn's hand-over ───────────────────────────────────────────────────
 
-/// What a spawn hands the process: the descriptors 0..=7 and the working
-/// directory of the request (`azos_abi::ushell::StartupBlock`, read by the
-/// image from the address the kernel passes in the second argument register).
+/// What a spawn hands the process: the roles and the working directory of
+/// the request (`azos_abi::ushell::StartupBlock`, read by the image from the
+/// address the kernel passes in the second argument register).
 pub struct Startup<'a> {
-    /// Child descriptors 0..=7: closed, the console, or a handle moved into
-    /// this process's capability table.
-    pub fds: &'a [StartupFd; STARTUP_FDS],
+    /// The roles lent: handles moved into this process's capability table,
+    /// a pipe's region already adopted into its token, the console.
+    pub roles: &'a [RoleEntry; STARTUP_ROLES],
+    /// The request's `SPAWN_F_*` flags (console input lent, or not).
+    pub flags: u32,
     /// The working directory, absolute; empty (or too long for the
     /// runtime's `CWD_MAX`) keeps `/`.
     pub cwd: &'a [u8],
@@ -555,22 +557,23 @@ impl<N: Native> Runtime<N> {
                     s.fds[2] = FD_CONSOLE;
                 }
                 Some(st) => {
-                    for (fd, f) in st.fds.iter().enumerate() {
-                        s.fds[fd] = match f.kind {
-                            SFD_CONSOLE => FD_CONSOLE,
+                    use azos_linux_abi::startup::FdSource;
+                    for (fd, f) in azos_linux_abi::startup::fds_from_roles(st.roles, st.flags).iter().enumerate() {
+                        s.fds[fd] = match *f {
+                            FdSource::Console => FD_CONSOLE,
                             // The kind is in the handle's own bits: the
                             // native read, write and close calls serve both.
-                            SFD_HANDLE => FdEnt {
-                                kind: if self.native.handle_is_pipe(f.handle) {
+                            FdSource::Handle(h) => FdEnt {
+                                kind: if self.native.handle_is_pipe(h) {
                                     Kind::Pipe
                                 } else {
                                     Kind::File
                                 },
-                                handle: f.handle,
+                                handle: h,
                                 accmode: 2,
                                 ..FD_CLOSED
                             },
-                            _ => FD_CLOSED,
+                            FdSource::Closed => FD_CLOSED,
                         };
                     }
                     if st.cwd.first() == Some(&b'/') && st.cwd.len() <= CWD_MAX {

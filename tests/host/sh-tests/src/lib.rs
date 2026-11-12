@@ -294,8 +294,8 @@ mod paths {
 
 #[cfg(test)]
 mod request_block {
-    use crate::req::{Fd, ReqBuilder};
-    use azos_abi::ushell::{SpawnReq, MOVE_CONSOLE, SPAWN_F_DIE_WITH_PARENT};
+    use crate::req::{Lend, ReqBuilder};
+    use azos_abi::ushell::{Move, Role, SpawnReq, SPAWN_F_DIE_WITH_PARENT};
 
     #[test]
     fn the_builder_produces_a_block_the_kernel_shape_check_accepts() {
@@ -304,15 +304,17 @@ mod request_block {
         assert!(b.arg(b"one"));
         assert!(b.env(b"FOO=bar"));
         b.cwd(b"/fat");
-        b.fd(1, Fd::Console);
-        b.fd(2, Fd::Handle(0x1234));
-        b.fd(0, Fd::Handle(0x55));
+        assert!(b.console());
+        assert!(b.role(Role::Log, Lend::Handle(0x1234)));
+        assert!(b.role(Role::In, Lend::Handle(0x55)));
         let r: SpawnReq = b.finish(SPAWN_F_DIE_WITH_PARENT);
         assert_eq!(r.check_shape(), Ok(()));
         assert_eq!(r.argc, 2);
         assert_eq!(r.envc, 1);
         assert_eq!(r.nmoves, 3);
-        assert!(r.moves[..3].iter().any(|m| m.child_fd == 1 && m.handle == MOVE_CONSOLE));
+        assert!(r.moves[..3].contains(&Move::console()));
+        assert!(r.moves[..3].contains(&Move::handle(Role::Log, 0x1234)));
+        assert!(r.moves[..3].contains(&Move::handle(Role::In, 0x55)));
         assert_eq!(&b.argv_blob()[..], b"args\0one\0");
     }
 
@@ -331,37 +333,52 @@ mod request_block {
         assert_eq!(r.check_shape(), Ok(()));
     }
 
-    /// The terminal a job is lent goes as an offered endpoint entry at fd 0
-    /// (moved only into a row that receives `term`), every other fd as a
-    /// descriptor entry; the kernel's shape check takes both.
+    /// The terminal a job is lent goes as an offered endpoint entry under
+    /// `In` (moved only into a row that receives `term`), every other role as
+    /// a handle entry; the kernel's shape check takes both.
     ///
-    /// **Canary.** Build the terminal as a descriptor entry (`MOVE_KIND_FD`):
+    /// **Canary.** Build the terminal as a handle entry (`Lend::Handle`):
     /// the kind assertion goes red (and the kernel would refuse the
     /// endpoint with `CapKind`).
     #[test]
     fn the_lent_terminal_is_an_offered_endpoint_entry() {
-        use azos_abi::ushell::{MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_FD};
+        use azos_abi::ushell::{MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_HANDLE};
         let mut b = ReqBuilder::new();
         b.arg(b"kibi");
-        b.fd(0, Fd::Terminal(0x77));
-        b.fd(1, Fd::Console);
+        b.role(Role::In, Lend::Terminal(0x77));
+        b.console();
         let r = b.finish(0);
         assert_eq!(r.check_shape(), Ok(()));
-        let t = r.moves[..2].iter().find(|m| m.child_fd == 0).unwrap();
+        let t = r.moves[..2].iter().find(|m| m.role() == Some(Role::In)).unwrap();
         assert_eq!((t.handle, t.kind), (0x77, MOVE_KIND_ENDPOINT | MOVE_F_OFFER));
         assert!(t.is_endpoint() && t.offered());
-        let c = r.moves[..2].iter().find(|m| m.child_fd == 1).unwrap();
-        assert_eq!(c.kind, MOVE_KIND_FD);
+        let c = r.moves[..2].iter().find(|m| m.role() == Some(Role::Console)).unwrap();
+        assert_eq!(c.kind, MOVE_KIND_HANDLE);
     }
 
+    /// A role lent twice is lent once, as the last lend said (`2>&1` after
+    /// `2> f`); the console is lent once however often it is asked for; and
+    /// the list holds eight lends, the console among them.
     #[test]
-    fn a_closed_fd_is_not_a_move() {
+    fn a_role_is_lent_once_and_the_list_is_bounded() {
         let mut b = ReqBuilder::new();
         b.arg(b"x");
-        b.fd(0, Fd::Closed);
-        b.fd(1, Fd::Console);
+        assert!(b.role(Role::Log, Lend::Handle(0x10)));
+        assert!(b.role(Role::Log, Lend::Handle(0x20)));
+        assert!(b.console());
+        assert!(b.console());
         let r = b.finish(0);
-        assert_eq!(r.nmoves, 1);
+        assert_eq!(r.nmoves, 2);
+        assert!(r.moves[..2].contains(&Move::handle(Role::Log, 0x20)));
+        assert_eq!(r.check_shape(), Ok(()));
+        let mut b = ReqBuilder::new();
+        for n in 0..7 {
+            assert!(b.role(Role::Grant(n), Lend::Handle(1 + n as u32)));
+        }
+        assert!(b.console(), "the eighth lend");
+        assert!(!b.role(Role::In, Lend::Handle(9)), "a ninth is refused");
+        assert!(b.role(Role::Grant(0), Lend::Handle(9)), "over a held role still");
+        assert_eq!(b.finish(0).check_shape(), Ok(()));
     }
 }
 

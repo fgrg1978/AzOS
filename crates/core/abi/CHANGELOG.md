@@ -7,6 +7,21 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- `ushell`: `SpawnReq` is version 4 (`SPAWN_REQ_VERSION`): a lend-list entry
+  (`Move`) names the `Role` the child reads the handle by (`In`, `Out`,
+  `Log`, `Console`, `Grant(n)`; words `ROLE_*`) and the `Shape` of what flows
+  through it (`Bytes`, `Records`), never a child descriptor number; the
+  console is lent as `Role::Console` with no handle (`Move::console()`), and
+  `MOVE_CONSOLE`, `MOVE_KIND_FD` and `child_fd` are gone (`MOVE_KIND_HANDLE`
+  is the handle kind). A role named twice is malformed. The `StartupBlock` is
+  version 2 (magic `KSB2`): `roles: [RoleEntry; 8]` (`role`, `shape`,
+  `handle`) replaces the fd list, found by word (`role_entry`, never by slot;
+  `role_set`); `StartupFd` and `FD_*` are gone. Sizes and offsets are
+  unchanged (184 and 120 bytes). `Role::linux_fd`/`from_linux_fd` is the
+  Linux personality's numbering, the one place a role is a number.
+
 ### Added
 
 - `cap::CapRef::from_raw` and `from_raw_unchecked`: a view of a handle word

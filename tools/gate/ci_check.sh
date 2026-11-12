@@ -12757,6 +12757,12 @@ host_job host_canary_row "abi: a typed handle that copies canary" abi-tests cap-
 # The exit note: a fault never reads as an exit, natively or in the Linux personality's wait4.
 host_job host_canary_row "exit note: faulted reads as exited canary" abi-tests faulted-reads-as-exited-canary a_fault_never_reads_as_an_exit
 host_job host_canary_row "exit note: wait4 codes canary" linux-abi-tests faulted-reads-as-exited-canary notes_read_as_the_linux_codes
+# The startup roles: a child finds a role by its word, never by the slot it sits in; the
+# canary indexes the slot by the word, and the three readers (the ABI, libsys's table, the
+# Linux personality's numbering) go red.
+host_job host_canary_row "roles: slot index as the role canary" abi-tests role-index-as-fd-canary a_role_is_found_by_its_word_wherever_it_sits
+host_job host_canary_row "roles: libsys table by slot canary" libsys-tests role-index-as-fd-canary the_table_follows_the_roles_not_the_slots
+host_job host_canary_row "roles: linux numbering by slot canary" linux-abi-tests role-index-as-fd-canary the_roles_number_as_linux_reads_them
 # The seccomp derivation sees every shape of a typed call and of a held Cap (turbofish, azos_abi paths, prelude).
 host_job host_canary_row "seccomp: scanner shapes narrow canary" seccomp-tests scan-shapes-narrow-canary every_shape_of_a_held_cap_and_a_typed_call_is_seen
 # The call families' typed errors (azos_abi::call_error): the canary decodes the

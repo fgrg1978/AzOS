@@ -38,7 +38,8 @@ use azos_term::{
     Transport, CHUNK_BYTES, LINE_MAX, PROMPT_WORDS, WAIT_FOREVER,
 };
 use parse::{parse, Pipeline, Redir, Vars};
-use req::{Fd, ReqBuilder};
+use req::{Lend, ReqBuilder};
+use sys::Role;
 
 /// The prompt. Distinct from the kernel recovery console's `<preset>> `.
 const PROMPT: &[u8] = b"azos$ ";
@@ -1016,19 +1017,19 @@ impl Shell {
             }
             rb.cwd(self.cwd());
 
-            // fd 0: the previous stage's pipe, `< f`, or closed.
+            // `In`: the previous stage's pipe, `< f`, or nothing.
             let mut opened: [Option<u32>; 3] = [None; 3];
             // The pipe ends this stage is given (shared with it, not moved:
             // the kernel counts them for the child in the spawn, the shell
-            // keeps its own and closes them once the child runs) and what fd 1
-            // names, for `2>&1`.
+            // keeps its own and closes them once the child runs) and what
+            // `Out` names, for `2>&1`.
             let mut shared_in: Option<u32> = None;
             let mut shared_out: Option<u32> = None;
             let mut stdout_h: Option<u32> = None;
             if let Some(r) = prev_read.take() {
                 match sys::pipe::region_of(r) {
                     Ok((cap, _)) => {
-                        rb.fd(0, Fd::Handle(cap));
+                        rb.role(Role::In, Lend::Handle(cap));
                         shared_in = Some(r);
                     }
                     Err(_) => {
@@ -1044,7 +1045,7 @@ impl Shell {
                 pb[..w.len()].copy_from_slice(w);
                 match self.open_redirect(&pb[..w.len()], false, false) {
                     Ok(h) => {
-                        rb.fd(0, Fd::Handle(h));
+                        rb.role(Role::In, Lend::Handle(h));
                         opened[0] = Some(h);
                     }
                     Err(_) => {
@@ -1054,7 +1055,7 @@ impl Shell {
                     }
                 }
             }
-            // fd 1: the next stage's pipe, `> f`, or the console.
+            // `Out`: the next stage's pipe, `> f`, or the console.
             let mut next_read = None;
             if s + 1 < n {
                 let ends = match sys::pipe::create() {
@@ -1073,7 +1074,7 @@ impl Shell {
                 };
                 match sys::pipe::region_of(ends[1]) {
                     Ok((cap, _)) => {
-                        rb.fd(1, Fd::Handle(cap));
+                        rb.role(Role::Out, Lend::Handle(cap));
                         stdout_h = Some(cap);
                         shared_out = Some(ends[1]);
                     }
@@ -1098,7 +1099,7 @@ impl Shell {
                 pb[..w.len()].copy_from_slice(w);
                 match self.open_redirect(&pb[..w.len()], true, append) {
                     Ok(h) => {
-                        rb.fd(1, Fd::Handle(h));
+                        rb.role(Role::Out, Lend::Handle(h));
                         opened[1] = Some(h);
                         stdout_h = Some(h);
                     }
@@ -1115,45 +1116,49 @@ impl Shell {
                     }
                 }
             } else {
-                rb.fd(1, Fd::Console);
+                rb.console();
             }
-            // fd 2: `2>&1`, `2> f`, or the console.
+            // `Log`: `2>&1`, `2> f`, or the console.
             match c.stderr {
-                Redir::ToStdout => match stdout_h {
-                    Some(h) => rb.fd(2, Fd::Handle(h)),
-                    None => rb.fd(2, Fd::Console),
-                },
+                Redir::ToStdout => {
+                    match stdout_h {
+                        Some(h) => rb.role(Role::Log, Lend::Handle(h)),
+                        None => rb.console(),
+                    };
+                }
                 Redir::File { path: sp, append } => {
                     let mut pb = [0u8; path::PATH_MAX];
                     let w = self.line.word(sp);
                     pb[..w.len()].copy_from_slice(w);
                     match self.open_redirect(&pb[..w.len()], true, append) {
                         Ok(h) => {
-                            rb.fd(2, Fd::Handle(h));
+                            rb.role(Role::Log, Lend::Handle(h));
                             opened[2] = Some(h);
                         }
                         Err(_) => {
                             err_line(w, b"cannot open for writing");
-                            rb.fd(2, Fd::Console);
+                            rb.console();
                         }
                     }
                 }
-                Redir::None => rb.fd(2, Fd::Console),
+                Redir::None => {
+                    rb.console();
+                }
             }
 
             // The first stage of a foreground job with no input
             // redirection reads the terminal: the console is lent to it (the
             // kernel does so only for a Linux image) until it exits.
             let console_in = !self.line.background && spawned == 0 && c.stdin.is_none();
-            // And a native one is offered a terminal of its own as fd 0: a
+            // And a native one is offered a terminal of its own as `In`: a
             // call right badged with the job, which the kernel moves only into
-            // a row that receives `term` (any other starts with fd 0 closed,
+            // a row that receives `term` (any other starts without `In`,
             // and the shell's copy dies with the lend). The focus is the
             // job's before it runs, so its first call is answered; when the
             // focus comes back the terminal server revokes it wherever it is.
             if console_in {
                 if let Some(t) = self.term.lend_job(id).ok().and_then(|l| l.get()) {
-                    rb.fd(0, Fd::Terminal(t.raw()));
+                    rb.role(Role::In, Lend::Terminal(t.raw()));
                     let _ = self.term.set_foreground(id);
                 }
             }

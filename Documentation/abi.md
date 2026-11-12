@@ -713,7 +713,7 @@ ring-3 users share:
 
 | Module | What it defines |
 |---|---|
-| `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` version 3, 184 bytes, `SPAWN_F_*`, the move list and its entry kinds `MOVE_KIND_FD`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (120 bytes) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
+| `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` version 4, 184 bytes, `SPAWN_F_*`, the lend list: one entry per `Role` (`In`, `Out`, `Log`, `Console`, `Grant(n)`) with its `Shape` and its entry kind `MOVE_KIND_HANDLE`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (120 bytes, version 2: the roles lent, found by word, never by slot) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
 | `io_ring` | The io_ring page as ring 3 sees it: offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
 | `foreign` | `ForeignFrame`, its alignment and red zone, the user flags mask, and the window the ring-3 runtime is mapped in (`RUNTIME_BASE`..`RUNTIME_LIMIT`, above the vDSO). |
 | `exit_note` | How a task ended (`ExitNote`, one 32-bit word: `Exited(code)` · `Stopped { forced, reason }` · `Faulted(kind)` · `Breach { kind, what }` · `Limit(what)`), the word `DOMAIN_WAIT`'s status, the death notice's `source_id` and the exit record carry; `Exited(0)` is 0. The Linux faces of a note (`128 + n`, the `wait4` status) are `azos_linux_abi::exit_status`'s. |

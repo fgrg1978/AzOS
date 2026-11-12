@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "azos_abi"
+version = "1.0.0"
+
+[[package]]
 name = "azos_bytepipe"
 version = "0.1.0"
 dependencies = [
@@ -13,6 +17,7 @@ dependencies = [
 name = "azos_bytepipe_tests"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_bytepipe",
  "azos_rings",
 ]

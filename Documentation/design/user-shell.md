@@ -73,25 +73,28 @@ without one the call is refused with `-EACCES`.
 
 ### 3.1 The request block
 
-`SpawnReq` is a little-endian `repr(C)` structure of 184 bytes (version 1).
+`SpawnReq` is a little-endian `repr(C)` structure of 184 bytes (version 4).
 
 | Field | Meaning | Limit |
 |---|---|---|
-| `flags` | `SPAWN_F_DIE_WITH_PARENT` (1), `SPAWN_F_CONSOLE_IN` (4), `SPAWN_F_USER` (8) | other bits, including 2, are `-EINVAL` |
+| `flags` | `SPAWN_F_DIE_WITH_PARENT` (1), `SPAWN_F_CONSOLE_IN` (4), `SPAWN_F_USER` (8), `SPAWN_F_DOMAIN_CAP` (16) | other bits, including 2, are `-EINVAL` |
 | `argv_ptr`, `argv_bytes`, `argc` | NUL-separated arguments | 1024 bytes, 16 strings |
 | `env_ptr`, `env_bytes`, `envc` | NUL-separated `KEY=VALUE` strings | 1024 bytes, 16 strings |
 | `cwd_ptr` | NUL-terminated working directory, or 0 | 64 bytes |
-| `nmoves`, `moves[8]` | The move list | 8 entries, child fds 0 to 7, each named once |
+| `nmoves`, `moves[8]` | The lend list | 8 entries, one per role |
 
 `check_shape` validates everything that needs no user memory or capability
 table. The kernel copies the block and what it points at before it looks at a
 handle.
 
-### 3.2 The move list
+### 3.2 The lend list
 
-The move list is what replaces `dup2` for a child. An entry names a
-`child_fd`, a `handle` the caller holds and the `perms` the child gets (0 keeps
-the caller's). Three kinds of handle are accepted:
+The lend list is what replaces `dup2` for a child: nothing in it is a
+descriptor number. An entry names the **role** the child reads the handle by
+(`Role`: `In`, `Out`, `Log`, `Console`, `Grant(n)` for n below 8), the
+`shape` of what flows through it (`Bytes`, or `Records` for a record ring),
+a `handle` the caller holds and the `perms` the child gets (0 keeps the
+caller's). Three kinds of entry are accepted:
 
 - A **file descriptor** (`Cap<File>`, not a directory tree). It is **moved**:
   the caller needs `TRANSFER` on it, the caller's handle goes stale, and the
@@ -99,35 +102,51 @@ the caller's). Three kinds of handle are accepted:
   not refused.
 - A **pipe region** (`Cap<Shm>`, section 5). It is **shared**: the child gets a
   derived copy, the caller keeps its handle and mapping, and the caller needs
-  `DUP` and `TRANSFER`.
-- `MOVE_CONSOLE` (`0xFFFF_FFFF`) as the handle. It moves nothing; the child's
-  fd is the console.
+  `DUP` and `TRANSFER`. Lent as `In` it is the child's read end; as any other
+  role, its write end (`Role::reads`): the kernel counts the ends by that rule
+  and `libsys` adopts the region by it.
+- The **console** (`Role::Console`, `Move::console()`): no handle, no rights.
+  The child's `Out` and `Log` go to the console where no handle took the role;
+  a spawner withholds the console by leaving the entry out.
+
+An endpoint entry (`MOVE_KIND_ENDPOINT`) hands a badged call right under a
+role (the shell lends a job its terminal as `In`), moved only into a row that
+receives the endpoint, or skipped when offered (`MOVE_F_OFFER`).
 
 Anything else is `-ECAPKIND`. Rights may be kept or lowered, never raised
-(`-ECAPPERMS`). One handle named by two fds (`> f 2>&1`) is moved once. A stale
-handle is `-ECAPSTALE`. All entries are validated before the first one moves.
-If a later step fails, what already moved is returned to the caller and the
-child is not released.
+(`-ECAPPERMS`). One handle lent as two roles (`> f 2>&1`: `Out` and `Log`) is
+moved once. A role named twice, a console entry with a handle, or any other
+role without one is `-EINVAL`. A stale handle is `-ECAPSTALE`. All entries
+are validated before the first one moves. If a later step fails, what already
+moved is returned to the caller and the child is not released.
 
 ### 3.3 The startup block
 
 Before the child runs, the kernel writes a `StartupBlock` and the argument,
 environment and directory strings at the top of its user stack, and passes the
 block's address in the **second argument register** (`a1` on riscv64, `x1` on
-aarch64, `rsi` on x86_64); the first register is zeroed by the spawn hand-off. The block is 120
-bytes, begins with the magic `"KSB1"` and describes each of the eight child
-fds as closed, the console, or a handle in the child's own table.
+aarch64, `rsi` on x86_64); the first register is zeroed by the spawn hand-off.
+The block is 120 bytes, begins with the magic `"KSB2"` and carries up to eight
+`RoleEntry` slots (`role`, `shape`, `handle`): the roles lent, in lend-list
+order, which the child never relies on. A role is found by its word
+(`role_entry`), wherever its slot sits; the console's slot carries no handle.
 `azos_libsys::startup_init` validates it and builds the process state behind
-`argv`, `getenv`, `cwd` and the descriptors. A program that never reads the
-register is unaffected.
+`argv`, `getenv`, `cwd` and `roles::role`. A program that never reads the
+register is unaffected. The console program the kernel starts gets the
+console lent and `SPAWN_F_CONSOLE_IN` in the block's flags.
 
-### 3.4 Descriptors in user space
+### 3.4 Roles in user space
 
-`libsys` keeps a table of eight small descriptors over capability handles. `dup`
-and `dup2` alias one handle in that table with no trap, and only the last
-close of a handle reaches the kernel (`SYS_CAP_CLOSE`). Without a startup block
-fds 1 and 2 are the console and the rest are closed. The kernel never sees an
-alias.
+A native program asks `azos_libsys::roles::role(Role)` for what it was lent:
+the console, a pipe end (adopted into its token) or a handle, with its shape.
+Nothing is numbered. The Linux personality alone turns roles into
+descriptors (`Role::linux_fd`: `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n;
+`azos_linux_abi::startup::fds_from_roles` gives 1 and 2 the console where it
+was lent and no handle took the role, and 0 the console when input was
+lent), in the in-kernel personality, the ring-3 runtime and relibc. The
+fd-numbered calls `libsys` still offers read the same numbering from the
+roles until they leave the crate for the C runtime; without a startup block
+fds 1 and 2 are the console and the rest are closed.
 
 ### 3.5 Flags
 
@@ -147,11 +166,13 @@ alias.
   beneath it) is owned by the user's root (`owner_root`). Without a live grant
   the spawn is refused with `-EACCES` and nothing starts.
 
-Source: `crates/core/abi/src/ushell.rs` (`SpawnReq`, `Move`, `StartupBlock`,
-`layout_startup`, `MOVE_CONSOLE`, `SPAWN_F_*`), `crates/core/abi/src/syscall_nr.rs`
+Source: `crates/core/abi/src/ushell.rs` (`SpawnReq`, `Move`, `Role`, `Shape`,
+`StartupBlock`, `RoleEntry`, `role_entry`, `layout_startup`, `SPAWN_F_*`),
+`crates/core/linux-abi/src/startup.rs`, `crates/core/abi/src/syscall_nr.rs`
 (`SYS_SPAWN_EX`), `crates/core/syscall/src/ushell.rs`
 (`sys_spawn_ex`, `console_lender`), `crates/core/libsys/src/lib.rs`
-(`startup_init`, `dup`, `dup2`, `getenv`, `cwd`), `crates/core/libsys-macros/src/lib.rs`,
+(`startup_init`, `dup`, `dup2`, `getenv`, `cwd`), `crates/core/libsys/src/roles.rs`,
+`crates/core/libsys-macros/src/lib.rs`,
 `crates/core/sched/src/scheduler/lifecycle.rs` (`set_die_with_parent`,
 `stop_die_with_parent_children`).
 

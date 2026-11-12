@@ -4,7 +4,7 @@
 //!
 //! The kernel starts an image at its ELF entry, [`_azos_entry`], with the
 //! startup block of `SYS_SPAWN_EX` (arguments, environment, working
-//! directory, fds 0..7 as handles) addressed by the second argument register
+//! directory, the roles lent) addressed by the second argument register
 //! (`a1`, `x1`, `rsi`), or 0 when the spawner gave none. The entry runs
 //! [`azos_start`]: it reads the block, calls the C `main` that `rustc`
 //! generates for a Rust `fn main` (which goes through `std`'s `lang_start`),
@@ -122,7 +122,7 @@ fn init(a1: usize) {
     let Some(sb) = StartupBlock::from_bytes(raw).filter(|b| b.validate()) else { return };
     // SAFETY: before `main`; see `Cell`.
     let st = unsafe { &mut *STATE.0.get() };
-    st.fds = FdTable::fd_table_from_startup(&sb.fds);
+    st.fds = FdTable::fd_table_from_roles(&sb.roles);
     st.block = Some(sb);
 }
 

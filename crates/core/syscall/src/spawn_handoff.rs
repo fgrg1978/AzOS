@@ -28,16 +28,16 @@
 //! handed to a child narrowed to WRITE, it would still say what the row was
 //! granted.
 //!
-//! The move list as a whole is planned here too ([`plan`], [`Plan`]): every
+//! The lend list as a whole is planned here too ([`plan`], [`Plan`]): every
 //! entry checked against the caller's table before anything moves, the rows
 //! asked once the child's is known, the endpoint entries moved last, and the
-//! child's descriptors laid out from what landed. `ushell.rs` does the moves
+//! child's roles laid out from what landed. `ushell.rs` does the moves
 //! of the other kinds; `tests/host/syscall-tests` pulls this file in with
 //! `#[path]` and drives the plan over the real tables and topology slot.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms, CapType};
 use azos_abi::error::Status;
-use azos_abi::ushell::{Move, StartupFd, FD_CONSOLE, FD_HANDLE, MOVE_CONSOLE, SPAWN_MAX_MOVES, STARTUP_FDS};
+use azos_abi::ushell::{role_set, Move, Role, RoleEntry, SPAWN_MAX_MOVES, STARTUP_ROLES};
 
 /// The rights the child's copy carries: the call right, nothing to pass on.
 pub const HANDED_RIGHTS: CapPerms = CapPerms::WRITE;
@@ -107,10 +107,10 @@ pub fn holds_client_right(tid: u32, owner: u32) -> bool {
         .any(|h| azos_ipc::endpoint::endpoint_dest_for(tid, h.as_raw()) == Ok(owner))
 }
 
-/// The end of a POSIX pipe a child's `fd` names (fd 0 reads, any other fd
-/// writes; `azos_bytepipe`'s rule, the one `libsys` adopts the region by).
-fn pipe_end_of_fd(fd: usize) -> u8 {
-    if fd == 0 { azos_ipc::memobj::PIPE_END_READ } else { azos_ipc::memobj::PIPE_END_WRITE }
+/// The end of a POSIX pipe a child's `role` names (`In` reads, any other
+/// role writes; `Role::reads`, the rule `libsys` adopts the region by).
+fn pipe_end_of_role(role: Role) -> u8 {
+    if role.reads() { azos_ipc::memobj::PIPE_END_READ } else { azos_ipc::memobj::PIPE_END_WRITE }
 }
 
 /// One distinct handle of a move list, validated.
@@ -124,12 +124,12 @@ pub struct Moving {
     pub resource: u32,
     /// The handle it takes in the child's table, once moved (0 before).
     pub moved: u32,
-    /// For a pipe's region: the ends the child holds, by the fds it takes it at.
+    /// For a pipe's region: the ends the child holds, by the roles it takes it as.
     pub ends: u8,
     /// An endpoint entry the child may go without (`MOVE_F_OFFER`).
     pub offered: bool,
     /// An offered endpoint the child's row does not receive: it stays with the
-    /// caller and the child's fd is closed.
+    /// caller and the child is started without the role.
     pub skipped: bool,
     /// Every step of its move landed (for a file, its owner too).
     pub landed: bool,
@@ -140,29 +140,40 @@ const NOT_MOVING: Moving = Moving {
     skipped: false, landed: false,
 };
 
-/// A move list, checked: what moves, and which child fd each names.
+/// One role of the lend list: the entry it names, with its shape.
+#[derive(Clone, Copy)]
+struct Slot {
+    role: Role,
+    shape: u8,
+    moving: usize,
+}
+
+/// A lend list, checked: what moves, and which role each entry lends as.
 pub struct Plan {
     pub moving: [Moving; SPAWN_MAX_MOVES],
     pub n: usize,
-    console: [bool; STARTUP_FDS],
-    fd_slot: [usize; STARTUP_FDS],
+    console: bool,
+    slots: [Slot; SPAWN_MAX_MOVES],
+    nslots: usize,
 }
 
-/// Check the move list `moves` against `me`'s table, whole, before anything
-/// moves: each distinct handle once (a descriptor named at two fds, `2>&1`,
-/// with the same rights; an endpoint at one), a non-tree `Cap<File>` (moved,
+/// Check the lend list `moves` against `me`'s table, whole, before anything
+/// moves: each distinct handle once (a descriptor lent as two roles, `2>&1`,
+/// with the same rights; an endpoint as one), a non-tree `Cap<File>` (moved,
 /// `TRANSFER`), a pipe's `Cap<Shm>` (shared, `DUP` and `TRANSFER`), rights
 /// kept or lowered; or an endpoint entry ([`check_held`]). `CapStale` for a
 /// handle `me` does not hold, `CapKind` for a kind its entry may not carry,
 /// `CapPerms` for missing rights, `Invalid` for a repeat that disagrees.
 pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
-    let mut p = Plan { moving: [NOT_MOVING; SPAWN_MAX_MOVES], n: 0, console: [false; STARTUP_FDS], fd_slot: [usize::MAX; STARTUP_FDS] };
+    const NO_SLOT: Slot = Slot { role: Role::Console, shape: 0, moving: 0 };
+    let mut p = Plan { moving: [NOT_MOVING; SPAWN_MAX_MOVES], n: 0, console: false, slots: [NO_SLOT; SPAWN_MAX_MOVES], nslots: 0 };
     for m in moves {
-        let fd = m.child_fd as usize;
-        if m.handle == MOVE_CONSOLE {
-            p.console[fd] = true;
+        let Some(role) = m.role() else { return Err(Status::Invalid) };
+        if role == Role::Console {
+            p.console = true;
             continue;
         }
+        let slot = |moving: usize| Slot { role, shape: m.shape, moving };
         if let Some(i) = p.moving[..p.n].iter().position(|x| x.handle == m.handle) {
             if m.is_endpoint() || p.moving[i].kind == ty::ENDPOINT {
                 return Err(Status::Invalid);
@@ -175,8 +186,9 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
             if want != p.moving[i].rights {
                 return Err(Status::Invalid);
             }
-            p.fd_slot[fd] = i;
-            p.moving[i].ends |= pipe_end_of_fd(fd);
+            p.slots[p.nslots] = slot(i);
+            p.nslots += 1;
+            p.moving[i].ends |= pipe_end_of_role(role);
             continue;
         }
         let h = CapHandle::from_raw(m.handle);
@@ -205,10 +217,11 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
             if !held.contains(needs) || !held.contains(want) {
                 return Err(Status::CapPerms);
             }
-            Moving { handle: m.handle, kind, rights: want, resource, ends: pipe_end_of_fd(fd), ..NOT_MOVING }
+            Moving { handle: m.handle, kind, rights: want, resource, ends: pipe_end_of_role(role), ..NOT_MOVING }
         };
         p.moving[p.n] = entry;
-        p.fd_slot[fd] = p.n;
+        p.slots[p.nslots] = slot(p.n);
+        p.nslots += 1;
         p.n += 1;
     }
     Ok(p)
@@ -277,16 +290,17 @@ impl Plan {
         }
     }
 
-    /// The child's descriptors: the console where the list said so, the
-    /// handle each moved entry took in the child's table, and nothing (closed)
-    /// for a skipped one.
-    pub fn startup_fds(&self, fds: &mut [StartupFd; STARTUP_FDS]) {
-        for fd in 0..STARTUP_FDS {
-            if self.console[fd] {
-                fds[fd] = StartupFd { kind: FD_CONSOLE, handle: 0 };
-            }
-            if let Some(m) = self.moving.get(self.fd_slot[fd]).filter(|m| !m.skipped && m.moved != 0) {
-                fds[fd] = StartupFd { kind: FD_HANDLE, handle: m.moved };
+    /// The child's roles: the console when the list lent it, each landed
+    /// entry under the role it was lent as, nothing for a skipped one. Slots
+    /// are taken in list order; a child reads a role by its word, not by
+    /// where it sits.
+    pub fn startup_roles(&self, roles: &mut [RoleEntry; STARTUP_ROLES]) {
+        if self.console {
+            role_set(roles, RoleEntry::new(Role::Console, 0));
+        }
+        for s in &self.slots[..self.nslots] {
+            if let Some(m) = self.moving.get(s.moving).filter(|m| !m.skipped && m.moved != 0) {
+                role_set(roles, RoleEntry { shape: s.shape, ..RoleEntry::new(s.role, m.moved) });
             }
         }
     }

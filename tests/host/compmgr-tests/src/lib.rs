@@ -857,34 +857,27 @@ mod tests {
         assert_eq!(w.stopped, [sh]);
     }
 
-    /// **A child gets the console on stdout and stderr.** The kernel closes
-    /// every startup fd the request does not name, and a `std` child (the
-    /// package installer) prints through that fd table: the request the
-    /// manager sent with no descriptor left its banner and every diagnostic
-    /// nowhere, and a gate row waiting for the banner failed on a healthy
-    /// boot. The request is well formed, lends no handle, and does not open
-    /// stdin (console input is the terminal server's).
+    /// **A child is lent the console.** The kernel lends a child nothing the
+    /// request does not name, and a `std` child (the package installer)
+    /// prints through its `Out` and `Log`, which fall to the console only
+    /// when it was lent: the request the manager sent with no entry left its
+    /// banner and every diagnostic nowhere, and a gate row waiting for the
+    /// banner failed on a healthy boot. The request is well formed, lends no
+    /// handle, and no `In` (console input is the terminal server's).
     ///
     /// **Canary.** A request with `nmoves = 0` (what the manager sent):
-    /// fds 1 and 2 are absent from the lend list.
+    /// the console is absent from the lend list.
     #[test]
-    fn a_child_is_started_with_the_console_on_stdout_and_stderr() {
+    fn a_child_is_started_with_the_console_lent() {
         use crate::request;
-        use azos_abi::ushell::{FD_CONSOLE, FD_CLOSED, MOVE_CONSOLE, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, StartupFd, STARTUP_FDS};
+        use azos_abi::ushell::{Move, Role, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP};
         let req = request::child_request();
         assert_eq!(req.check_shape(), Ok(()));
         assert_eq!(req.flags, SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP, "the child's Domain handle is what a stop uses");
         assert_eq!((req.argv_ptr, req.env_ptr, req.cwd_ptr), (0, 0, 0));
-        // The fd table the kernel lays out from the move list
-        // (`sys_spawn_ex`: a MOVE_CONSOLE entry is a console fd).
-        let mut fds = [StartupFd::default(); STARTUP_FDS];
-        for m in &req.moves[..req.nmoves as usize] {
-            assert_eq!(m.handle, MOVE_CONSOLE, "no handle is lent");
-            fds[m.child_fd as usize] = StartupFd { kind: FD_CONSOLE, handle: 0 };
-        }
-        assert_eq!(fds[0].kind, FD_CLOSED, "stdin stays closed");
-        assert_eq!(fds[1].kind, FD_CONSOLE, "stdout");
-        assert_eq!(fds[2].kind, FD_CONSOLE, "stderr");
-        assert!(fds[3..].iter().all(|f| f.kind == FD_CLOSED));
+        let lent = &req.moves[..req.nmoves as usize];
+        assert!(lent.iter().any(|m| *m == Move::console()), "the console is lent");
+        assert!(lent.iter().all(|m| m.handle == 0), "no handle is lent");
+        assert!(!lent.iter().any(|m| m.role() == Some(Role::In)), "no input");
     }
 }

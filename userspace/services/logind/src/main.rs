@@ -26,7 +26,7 @@
 
 mod daemon;
 
-use azos_abi::ushell::{Move, SpawnReq, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_F_USER, SPAWN_REQ_VERSION};
+use azos_abi::ushell::{Move, SpawnReq, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_F_USER, SPAWN_REQ_VERSION};
 use azos_inspect_lib::{Inspector, Source};
 use azos_libsys as sys;
 use azos_login::{LoginIdl, MsgDesc, CREDENTIAL_WORDS, NAME_WORDS};
@@ -107,12 +107,10 @@ impl Kernel for Sys {
             env_ptr: env.as_ptr() as u64,
             env_bytes: env_len as u32,
             envc: 1,
-            nmoves: 2,
+            nmoves: 1,
             ..SpawnReq::default()
         };
-        for (slot, fd) in [1u32, 2].into_iter().enumerate() {
-            req.moves[slot] = Move { child_fd: fd, handle: MOVE_CONSOLE, perms: 0, kind: MOVE_KIND_FD };
-        }
+        req.moves[0] = Move::console();
         match sys::domain::spawn(SHELL, Some(&mut req)) {
             Ok(shell) => {
                 let id = shell.id;

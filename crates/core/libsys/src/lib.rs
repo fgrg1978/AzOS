@@ -111,6 +111,8 @@ mod lock;
 #[cfg(not(target_arch = "riscv32"))]
 mod fds;
 #[cfg(not(target_arch = "riscv32"))]
+pub mod roles;
+#[cfg(not(target_arch = "riscv32"))]
 pub use lock::{Lock, LockGuard};
 #[cfg(not(target_arch = "riscv32"))]
 use fds::SharedFds;
@@ -2693,7 +2695,7 @@ pub(crate) fn shm_end_drop_typed(cap: u32, ends: u64) -> isize {
 // ===========================================================================
 
 pub use azos_abi::ushell::{
-    SpawnReq, Move, StartupBlock, StartupFd, MOVE_CONSOLE, MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_FD,
+    SpawnReq, Move, Role, RoleEntry, Shape, StartupBlock, MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_HANDLE,
     SPAWN_F_DIE_WITH_PARENT, SPAWN_F_CONSOLE_IN, SPAWN_F_DOMAIN_CAP,
     KILL_REQUEST, KILL_FORCE, KILL_SUBTREE, StopReason, CONSOLE_WAIT_FOREVER, SPAWN_REQ_VERSION,
 };
@@ -2725,8 +2727,8 @@ fn fd_entry(fd: u64) -> FdEntry {
 
 /// Read the startup block `SYS_SPAWN_EX` left for this process. Call it
 /// first thing in `_start(_a0, a1)` with `a1` (`x1`); 0, or a block that
-/// does not validate, leaves the defaults (no arguments; fd 1 and 2 the
-/// console). Returns whether a block was taken.
+/// does not validate, leaves the defaults (no arguments, no roles; fd 1 and
+/// 2 the console). Returns whether a block was taken.
 pub fn startup_init(a1: usize) -> bool {
     if a1 == 0 || a1 % 8 != 0 {
         return false;
@@ -2736,12 +2738,12 @@ pub fn startup_init(a1: usize) -> bool {
     let raw = unsafe { core::slice::from_raw_parts(a1 as *const u8, azos_abi::ushell::STARTUP_BLOCK_SIZE) };
     let Some(sb) = StartupBlock::from_bytes(raw).filter(|b| b.validate()) else { return false };
     let p = proc_state();
-    // A pipe end arrives as a `Cap<Shm>`: it becomes a token (the fd's
-    // position says which end).
-    let mut fds = sb.fds;
-    pipe::adopt_startup(&mut fds);
-    FDS.replace(FdTable::fd_table_from_startup(&fds));
-    p.startup = Some(sb);
+    // A pipe end arrives as a `Cap<Shm>`: it becomes a token (the role says
+    // which end).
+    let mut roles = sb.roles;
+    pipe::adopt_startup(&mut roles);
+    FDS.replace(FdTable::fd_table_from_roles(&roles));
+    p.startup = Some(StartupBlock { roles, ..sb });
     true
 }
 
@@ -2789,6 +2791,12 @@ pub fn cwd() -> &'static [u8] {
 /// What small fd `fd` is.
 pub fn fd_get(fd: u64) -> FdEntry {
     fd_entry(fd)
+}
+
+/// The slot the spawner lent this process as `role` (a pipe's region already
+/// adopted into its token), `None` without one.
+pub(crate) fn startup_role(role: Role) -> Option<RoleEntry> {
+    proc_state().startup?.role(role)
 }
 
 /// `dup`: the lowest closed small fd now names what `fd` names. No trap.

@@ -21,9 +21,9 @@ use azos_abi::cap::ty;
 use azos_abi::cap::CapHandle;
 use azos_abi::error::Status;
 use azos_abi::ushell::{
-    layout_startup, count_cstrs, SpawnReq, StartupFd, CONSOLE_WAIT_FOREVER, FD_CONSOLE,
+    layout_startup, count_cstrs, role_set, Role, RoleEntry, SpawnReq, CONSOLE_WAIT_FOREVER,
     SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENV_MAX, SPAWN_F_CONSOLE_IN, SPAWN_F_DIE_WITH_PARENT,
-    SPAWN_F_USER, STARTUP_FDS,
+    SPAWN_F_USER, STARTUP_ROLES,
 };
 use azos_drv_sys::timebase::{now, TIMER_FREQ};
 use azos_sched::WaitReason;
@@ -33,8 +33,6 @@ use azos_sched::WaitReason;
 /// (`crate::spawn::SPAWN_REFUSED_ACTION_NO_ROW`).
 pub const SPAWN_REFUSED_ACTION_NO_LAUNCH: u8 = crate::exec_grant::ACTION_NO_LAUNCH;
 
-/// `StartupFd::kind` of a closed descriptor.
-const FD_CLOSED_KIND: u32 = azos_abi::ushell::FD_CLOSED;
 /// Console bytes one `LOG_CONSOLE_WAIT` returns at most: the RX ring's size.
 const CONSOLE_CHUNK: usize = 256;
 
@@ -214,12 +212,13 @@ const CONSOLE_CWD: &[u8] = b"/fat";
 /// component manager) is starting the console program, the child gets what a
 /// terminal's program needs, whatever the request says: a Linux row (`abi =
 /// "linux"`, e.g. BusyBox `sh`) gets the initial stack with the hook's
-/// arguments, descriptors 0-2 on the console and working directory `/fat`,
-/// and console input claimed for it and lent to it (its reads go through the
-/// line discipline, `^C` is SIGINT to it and its children; its exit releases
-/// input, which is what tells the console mode it is gone); a native row
-/// claims input itself (`LOG_CONSOLE_WAIT`), and with arguments also gets
-/// the startup block carrying them and descriptors 0-2 on the console.
+/// arguments, the console lent (`Role::Console`, with `SPAWN_F_CONSOLE_IN`
+/// in the block: descriptors 0-2 on the console) and working directory
+/// `/fat`, and console input claimed for it and lent to it (its reads go
+/// through the line discipline, `^C` is SIGINT to it and its children; its
+/// exit releases input, which is what tells the console mode it is gone); a
+/// native row claims input itself (`LOG_CONSOLE_WAIT`), and with arguments
+/// also gets the startup block carrying them and the console lent.
 pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
     if path_ptr == 0 {
         return err(Status::Fault);
@@ -279,7 +278,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
         }
     }
 
-    // The move list, validated whole before anything moves: each distinct
+    // The lend list, validated whole before anything moves: each distinct
     // handle once, a File descriptor, a Pipe end or a pipe's region (shared,
     // not moved), rights kept or lowered; or an endpoint call capability
     // (`crate::spawn_handoff`), whose row check waits for the child's row.
@@ -289,7 +288,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
         hook.and_then(|f| f(&path_buf[..path_len], me))
     };
     let console_block = console_args.map(|a| azos_abi::ushell::console_argv(&path_buf[..path_len], a));
-    let mut fds = [StartupFd::default(); STARTUP_FDS];
+    let mut roles = [RoleEntry::default(); STARTUP_ROLES];
     let mut plan = match crate::spawn_handoff::plan(me, &req.moves[..req.nmoves as usize]) {
         Ok(p) => p,
         Err(e) => return err(e),
@@ -378,7 +377,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
                             // now on: the caller may release its own the
                             // moment this returns, before the child has run
                             // to map it, and the region must outlive that.
-                            // And, if the region is a pipe, the ends its fds
+                            // And, if the region is a pipe, the ends its roles
                             // name, counted here, in the same step: nothing
                             // the child does or suffers can leave them
                             // uncounted or counted twice.
@@ -398,45 +397,47 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
                     return false;
                 }
             }
-            plan.startup_fds(&mut fds);
+            plan.startup_roles(&mut roles);
             // The console program (see above): a Linux or hosted child, or a
             // native one with arguments.
             let console = console_block
                 .as_ref()
                 .filter(|_| child.is_linux() || child.is_hosted() || console_args.is_some_and(|a| !a.is_empty()));
+            // The console program is lent the console whatever the request
+            // said; a list that left no slot for it is refused, not started
+            // with its output going nowhere.
+            if console.is_some() && !role_set(&mut roles, RoleEntry::new(Role::Console, 0)) {
+                plan.undo(me, ctid);
+                refusal.set(err(Status::Invalid));
+                return false;
+            }
             let (argv, al, argc, cwd): (&[u8], usize, usize, &[u8]) = match console {
-                Some((b, l, c)) => {
-                    for f in fds.iter_mut().take(3) {
-                        *f = StartupFd { kind: FD_CONSOLE, handle: 0 };
-                    }
-                    (&b[..], *l, *c, CONSOLE_CWD)
-                }
+                Some((b, l, c)) => (&b[..], *l, *c, CONSOLE_CWD),
                 None => (&argv[..], al, req.argc as usize, &cwd[..cl]),
             };
-            // A Linux child the console is lent to reads it on
-            // descriptor 0 when the request left that closed (no pipe, no
-            // redirection: a terminal's foreground job).
-            if child.is_linux() && flags & SPAWN_F_CONSOLE_IN != 0 && fds[0].kind == FD_CLOSED_KIND {
-                fds[0] = StartupFd { kind: FD_CONSOLE, handle: 0 };
-            }
+            // The block's flags: the request's, and console input for the
+            // console program, which the kernel lends it below (a Linux
+            // child reads the console as `In` when input is lent and no
+            // handle took the role: `azos_linux_abi::startup`).
+            let block_flags = flags | if console.is_some() { SPAWN_F_CONSOLE_IN } else { 0 };
             // Three kinds of child. One hosted by the ring-3 runtime gets the
-            // startup block a native child gets (its descriptors and working
+            // startup block a native child gets (its roles and working
             // directory, the runtime keeps them) below the initial stack a
             // Linux binary reads. One under the in-kernel personality has its
             // descriptors and working directory put in the personality's
             // table. A native one gets the startup block alone.
             let write_native = |child: &mut azos_sched::spawn::SpawnPrepared| {
                 child.write_startup(azos_abi::ushell::STARTUP_BLOCK_SIZE + al + el + cwd.len() + 32, &mut |base, out| {
-                    layout_startup(out, base, &argv[..al], argc as u32, &env[..el], req.envc, cwd, flags, &fds)
+                    layout_startup(out, base, &argv[..al], argc as u32, &env[..el], req.envc, cwd, block_flags, &roles)
                 })
             };
             #[cfg(feature = "linux-abi")]
             let wrote = if child.is_hosted() {
                 write_hosted(
-                    child, &argv[..al], argc, &env[..el], req.envc as usize, cwd, flags, &fds,
+                    child, &argv[..al], argc, &env[..el], req.envc as usize, cwd, block_flags, &roles,
                 )
             } else if child.is_linux() {
-                crate::linux::proc_set_startup(ctid, &fds, cwd)
+                crate::linux::proc_set_startup(ctid, &roles, block_flags, cwd)
                     && child.write_linux_stack(
                         &argv[..al], argc, &env[..el], req.envc as usize,
                         &crate::linux::random16(),
@@ -523,10 +524,10 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
 }
 
 /// A child hosted by the ring-3 runtime (Kconfig LINUX_RUNTIME,
-/// `crate::foreign`): the startup block of a native child, with the
-/// descriptors and the working directory and no strings, then the Linux
-/// initial stack below it. `a1` carries the block's address at the runtime's
-/// first instruction, where the runtime builds its descriptor table from it
+/// `crate::foreign`): the startup block of a native child, with the roles
+/// and the working directory and no strings, then the Linux initial stack
+/// below it. `a1` carries the block's address at the runtime's first
+/// instruction, where the runtime builds its descriptor table from it
 /// (`azos_linux_rt::Runtime::init`); the Linux program never sees it.
 #[cfg(feature = "linux-abi")]
 #[allow(clippy::too_many_arguments)]
@@ -538,12 +539,12 @@ fn write_hosted(
     envc: usize,
     cwd: &[u8],
     flags: u32,
-    fds: &[StartupFd; STARTUP_FDS],
+    roles: &[RoleEntry; STARTUP_ROLES],
 ) -> bool {
     // `hosted-startup-canary`: no block, the runtime starts on its defaults.
     (cfg!(feature = "hosted-startup-canary")
         || child.write_startup(azos_abi::ushell::STARTUP_BLOCK_SIZE + cwd.len() + 8, &mut |base, out| {
-            layout_startup(out, base, &[], 0, &[], 0, cwd, flags, fds)
+            layout_startup(out, base, &[], 0, &[], 0, cwd, flags, roles)
         }))
         && child.write_linux_stack(argv, argc, env, envc, &crate::linux::random16())
 }

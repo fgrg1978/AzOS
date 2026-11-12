@@ -1672,3 +1672,46 @@ mod unanswered_tally {
         assert_eq!(lines, vec![1, 2, 4, 8, 16, 32]);
     }
 }
+
+/// `azos_linux_abi::startup`: where a role becomes a descriptor. The
+/// in-kernel personality and the ring-3 runtime build their tables from it.
+#[cfg(test)]
+mod startup_fds {
+    use azos_abi::ushell::{Role, RoleEntry, SPAWN_F_CONSOLE_IN, STARTUP_ROLES};
+    use azos_linux_abi::startup::{fds_from_roles, FdSource};
+
+    /// `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n, whatever slot the role
+    /// sits in; the console on 1 and 2 where it was lent and no handle took
+    /// the role, on 0 only when console input was lent.
+    ///
+    /// **Canary.** `role-index-as-fd-canary` (`azos_abi`): `Out` at slot 0
+    /// is not found, and fd 1 falls to the console.
+    #[test]
+    fn the_roles_number_as_linux_reads_them() {
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::Out, 0x20);
+        roles[1] = RoleEntry::new(Role::Console, 0);
+        roles[2] = RoleEntry::new(Role::Grant(4), 0x70);
+        roles[5] = RoleEntry::new(Role::In, 0x10);
+        let fds = fds_from_roles(&roles, 0);
+        assert_eq!(fds[0], FdSource::Handle(0x10));
+        assert_eq!(fds[1], FdSource::Handle(0x20), "a lent Out is not the console");
+        assert_eq!(fds[2], FdSource::Console, "the console, lent, takes the Log no handle took");
+        assert_eq!(fds[7], FdSource::Handle(0x70));
+        assert!(fds[3..7].iter().all(|f| *f == FdSource::Closed));
+        // Console input lent, no `In`: 0 is the console; without the console
+        // role, 1 and 2 stay closed.
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::Out, 0x20);
+        let fds = fds_from_roles(&roles, SPAWN_F_CONSOLE_IN);
+        assert_eq!((fds[0], fds[1], fds[2]), (FdSource::Console, FdSource::Handle(0x20), FdSource::Closed));
+        // The console program: the console lent and input lent, 0..=2 the console.
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::Console, 0);
+        let fds = fds_from_roles(&roles, SPAWN_F_CONSOLE_IN);
+        assert!(fds[..3].iter().all(|f| *f == FdSource::Console));
+        assert!(fds[3..].iter().all(|f| *f == FdSource::Closed));
+        // Nothing lent, nothing flagged: everything closed.
+        assert!(fds_from_roles(&[RoleEntry::default(); STARTUP_ROLES], 0).iter().all(|f| *f == FdSource::Closed));
+    }
+}

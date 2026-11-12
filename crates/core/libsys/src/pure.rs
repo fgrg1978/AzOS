@@ -159,15 +159,21 @@ impl FdTable {
         Self { fds }
     }
 
-    /// From a startup block's fd list (`azos_abi::ushell::FD_*`).
-    pub fn fd_table_from_startup(fds: &[azos_abi::ushell::StartupFd; FD_TABLE_LEN]) -> Self {
-        use azos_abi::ushell::{FD_CONSOLE, FD_HANDLE};
+    /// From a startup block's roles: the Linux numbering (`Role::linux_fd`:
+    /// `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n), the console on 1 and 2
+    /// when it was lent and no handle took the role. What the fd-numbered
+    /// calls of this crate read until they leave it for the C runtime.
+    pub fn fd_table_from_roles(roles: &[azos_abi::ushell::RoleEntry; azos_abi::ushell::STARTUP_ROLES]) -> Self {
+        use azos_abi::ushell::{role_entry, Role};
+        let console = role_entry(roles, Role::Console).is_some();
         let mut t = Self { fds: [FdEntry::Closed; FD_TABLE_LEN] };
-        for (i, f) in fds.iter().enumerate() {
-            t.fds[i] = match f.kind {
-                FD_CONSOLE => FdEntry::Console,
-                FD_HANDLE if f.handle != 0 => FdEntry::Handle(f.handle),
-                _ => FdEntry::Closed,
+        for (fd, slot) in t.fds.iter_mut().enumerate() {
+            let Some(role) = Role::from_linux_fd(fd) else { continue };
+            *slot = match role_entry(roles, role) {
+                Some(e) if e.handle != 0 => FdEntry::Handle(e.handle),
+                Some(_) => FdEntry::Closed,
+                None if console && matches!(role, Role::Out | Role::Log) => FdEntry::Console,
+                None => FdEntry::Closed,
             };
         }
         t

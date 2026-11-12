@@ -225,31 +225,32 @@ pub fn proc_init(tid: u32, row: &str, exe: &[u8]) -> bool {
     true
 }
 
-/// The descriptors a `SYS_SPAWN_EX` move list gave
-/// Linux child `tid` (console or a moved handle per fd 0..=7), and its
-/// working directory. `false` when it has no entry.
+/// The descriptors the roles a `SYS_SPAWN_EX` lend list gave Linux child
+/// `tid` (`azos_linux_abi::startup::fds_from_roles`), and its working
+/// directory. `false` when it has no entry.
 pub fn proc_set_startup(
     tid: u32,
-    fds: &[azos_abi::ushell::StartupFd; azos_abi::ushell::STARTUP_FDS],
+    roles: &[azos_abi::ushell::RoleEntry; azos_abi::ushell::STARTUP_ROLES],
+    flags: u32,
     cwd: &[u8],
 ) -> bool {
-    use azos_abi::ushell::{FD_CONSOLE as SFD_CONSOLE, FD_HANDLE as SFD_HANDLE};
+    use azos_linux_abi::startup::FdSource;
     let mut t = TABLE.lock();
     let Some(p) = t.iter_mut().find(|p| p.tid == tid && tid != 0) else { return false };
-    for (i, f) in fds.iter().enumerate() {
-        p.fds[i] = match f.kind {
-            SFD_CONSOLE => FD_CONSOLE,
+    for (i, f) in azos_linux_abi::startup::fds_from_roles(roles, flags).iter().enumerate() {
+        p.fds[i] = match *f {
+            FdSource::Console => FD_CONSOLE,
             // A pipe's region (the shell's, a parent's; a native pipe is an
-            // `Anon` region, which the kernel views page by page): fd 0
-            // reads, any other fd writes (`azos_bytepipe`'s rule, the one the
+            // `Anon` region, which the kernel views page by page): `In`
+            // reads, any other role writes (`Role::reads`, the rule the
             // kernel counted the child's ends by). A region that is no pipe,
             // or that the child holds without both rights, answers `EBADF`
             // on its first read or write (`pipe_open`).
-            SFD_HANDLE if CapHandle::from_raw(f.handle).kind() == ty::SHM.raw() => {
-                FdEnt { kind: Kind::Pipe, handle: f.handle, accmode: (i != 0) as u8, ..FD_CLOSED }
+            FdSource::Handle(h) if CapHandle::from_raw(h).kind() == ty::SHM.raw() => {
+                FdEnt { kind: Kind::Pipe, handle: h, accmode: (i != 0) as u8, ..FD_CLOSED }
             }
-            SFD_HANDLE => FdEnt { kind: Kind::Handle, handle: f.handle, accmode: 2, ..FD_CLOSED },
-            _ => FD_CLOSED,
+            FdSource::Handle(h) => FdEnt { kind: Kind::Handle, handle: h, accmode: 2, ..FD_CLOSED },
+            FdSource::Closed => FD_CLOSED,
         };
     }
     if !cwd.is_empty() && cwd[0] == b'/' && cwd.len() <= CWD_MAX {

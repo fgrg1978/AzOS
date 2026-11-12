@@ -99,7 +99,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use azos_inspect_lib::{str_in, Inspector, Source};
 use azos_libsys as sys;
 use azos_ualloc::UserAlloc;
-use req::{Fd, ReqBuilder};
+use req::{Lend, ReqBuilder};
 use server::{Config, Decision, Env, Event, Rule, Server, Verdict};
 use session::{Read, Runner, Session};
 
@@ -622,9 +622,9 @@ impl Runner for Spawner {
             close_all();
             return Err("cannot share the pipes with the command");
         };
-        rb.fd(0, Fd::Handle(cap_in));
-        rb.fd(1, Fd::Handle(cap_out));
-        rb.fd(2, Fd::Handle(cap_out));
+        rb.role(sys::Role::In, Lend::Handle(cap_in));
+        rb.role(sys::Role::Out, Lend::Handle(cap_out));
+        rb.role(sys::Role::Log, Lend::Handle(cap_out));
         // The command is the user's session (its Domain is the user's before it
         // runs): the kernel arms the one-shot grant for the user this task let
         // in, and the spawn spends it.

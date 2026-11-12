@@ -17,7 +17,7 @@ use crate::spawn_handoff::{
 };
 use azos_abi::cap::{ty, CapHandle, CapPerms, CapType};
 use azos_abi::error::Status;
-use azos_abi::ushell::{Move, StartupFd, FD_CLOSED, FD_CONSOLE, FD_HANDLE, MOVE_CONSOLE, MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_FD, STARTUP_FDS};
+use azos_abi::ushell::{Move, Role, RoleEntry, ROLE_NONE, STARTUP_ROLES};
 use azos_ipc::cap_store::{self, CapXfer};
 use azos_ipc::endpoint::{endpoint_named_cap, endpoint_release_all};
 
@@ -206,9 +206,9 @@ fn a_hand_off_undone_leaves_the_child_and_the_shell_nothing() {
     teardown();
 }
 
-/// An endpoint entry at `fd`.
-fn entry(fd: u32, handle: CapHandle, offered: bool) -> Move {
-    Move { child_fd: fd, handle: handle.as_raw(), perms: 0, kind: MOVE_KIND_ENDPOINT | if offered { MOVE_F_OFFER } else { 0 } }
+/// An endpoint entry lent as `In`.
+fn entry(handle: CapHandle, offered: bool) -> Move {
+    Move::endpoint(Role::In, handle.as_raw(), offered)
 }
 
 /// **A badge the kernel stamped at seeding is never handed on**, nor any copy
@@ -227,7 +227,7 @@ fn a_kernel_stamped_badge_and_its_copies_are_refused() {
     let seeded = cap_store::grant_badged::<azos_ipc::cap::targets::Endpoint>(SHELL, rights, s.resource, 5)
         .expect("a seeded badged grant")
         .raw();
-    assert_eq!(plan(SHELL, &[entry(0, seeded, false)]).err(), Some(Status::CapPerms), "a seeded badge was handed on");
+    assert_eq!(plan(SHELL, &[entry(seeded, false)]).err(), Some(Status::CapPerms), "a seeded badge was handed on");
     // The same stamp, DUPed to the shell by a peer through a message.
     let peer_seeded = cap_store::grant_badged::<azos_ipc::cap::targets::Endpoint>(CHILD, rights, s.resource, 6).unwrap().raw();
     let mut x = CapXfer::new(peer_seeded, true);
@@ -235,52 +235,54 @@ fn a_kernel_stamped_badge_and_its_copies_are_refused() {
     let mut out = [CapHandle::from_raw(0); 1];
     // A stamped badge cannot be DUPed through a message at all, so no copy exists to hand on.
     assert!(cap_store::move_caps(CHILD, SHELL, &[x], true, &mut out).is_err(), "a stamped badge was DUPed through a message");
-    assert!(plan(SHELL, &[entry(0, s.lent, false)]).is_ok(), "the server's derived badge is refused");
+    assert!(plan(SHELL, &[entry(s.lent, false)]).is_ok(), "the server's derived badge is refused");
     teardown();
 }
 
-/// **`sys_spawn_ex`'s plan of a move list**, as it runs it: the caller's
+/// **`sys_spawn_ex`'s plan of a lend list**, as it runs it: the caller's
 /// table checked entry by entry (`check_held` on an endpoint entry, the kind
-/// an fd entry may carry), the rows asked once the child's is known, a skipped
-/// entry out of the moves and its fd closed, a moved one at its fd.
+/// a handle entry may carry), the rows asked once the child's is known, a
+/// skipped entry out of the moves and its role left empty, a moved one under
+/// its role.
 ///
 /// **Canaries.** Take the `check_held` call out of `plan`: the unbadged entry
 /// is planned. Let `decide_rows` keep going past a refusal (`.unwrap_or(true)`):
 /// the required entry is not refused. Let `order` keep a skipped entry: it is
 /// in the moves.
 #[test]
-fn the_spawn_plan_checks_entries_asks_the_row_and_closes_a_skipped_fd() {
+fn the_spawn_plan_checks_entries_asks_the_row_and_leaves_a_skipped_role_empty() {
     let _g = serial();
     let s = scene(CapPerms::WRITE.union(CapPerms::TRANSFER));
     let (job, plainr) = (row(b"HOJOB.ELF"), row(b"PLAIN.ELF"));
-    // An endpoint given as a descriptor entry, and a stale handle.
-    let as_fd = Move { child_fd: 0, handle: s.lent.as_raw(), perms: 0, kind: MOVE_KIND_FD };
-    assert_eq!(plan(SHELL, &[as_fd]).err(), Some(Status::CapKind));
-    assert_eq!(plan(SHELL, &[entry(0, CapHandle::from_raw(0x7777), false)]).err(), Some(Status::CapStale));
+    // An endpoint given as a handle entry, and a stale handle.
+    let as_handle = Move::handle(Role::In, s.lent.as_raw());
+    assert_eq!(plan(SHELL, &[as_handle]).err(), Some(Status::CapKind));
+    assert_eq!(plan(SHELL, &[entry(CapHandle::from_raw(0x7777), false)]).err(), Some(Status::CapStale));
     // An unbadged call right (the shell's own) is refused by the plan itself.
     let own = azos_ipc::endpoint::endpoint_named_cap(SHELL, CapPerms::WRITE.union(CapPerms::DELEGATE), b"ho_term").unwrap().raw();
-    assert_eq!(plan(SHELL, &[entry(0, own, false)]).err(), Some(Status::CapPerms), "an unbadged right was planned");
+    assert_eq!(plan(SHELL, &[entry(own, false)]).err(), Some(Status::CapPerms), "an unbadged right was planned");
     // Required, into a row that does not receive it: refused.
-    let mut p = plan(SHELL, &[entry(0, s.lent, false)]).unwrap();
+    let mut p = plan(SHELL, &[entry(s.lent, false)]).unwrap();
     assert_eq!(p.decide_rows(plainr), Err(Status::Denied));
-    // Offered, into that row: skipped, out of the moves, fd 0 closed.
-    let console = Move { child_fd: 1, handle: MOVE_CONSOLE, perms: 0, kind: MOVE_KIND_FD };
-    let mut p = plan(SHELL, &[entry(0, s.lent, true), console]).unwrap();
+    // Offered, into that row: skipped, out of the moves, no `In`; the
+    // console lent beside it is there.
+    let mut p = plan(SHELL, &[entry(s.lent, true), Move::console()]).unwrap();
     assert_eq!(p.decide_rows(plainr), Ok(()));
     assert_eq!(p.order().1, 0, "a skipped entry is moved");
-    let mut fds = [StartupFd::default(); STARTUP_FDS];
-    p.startup_fds(&mut fds);
-    assert_eq!((fds[0].kind, fds[1].kind), (FD_CLOSED, FD_CONSOLE));
-    // Into the row that receives it: moved, at its fd.
-    let mut p = plan(SHELL, &[entry(0, s.lent, true)]).unwrap();
+    let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+    p.startup_roles(&mut roles);
+    assert_eq!(roles[0], RoleEntry::new(Role::Console, 0));
+    assert!(roles[1..].iter().all(|r| r.role == ROLE_NONE), "a skipped role was laid out");
+    // Into the row that receives it: moved, under its role.
+    let mut p = plan(SHELL, &[entry(s.lent, true)]).unwrap();
     assert_eq!(p.decide_rows(job), Ok(()));
     let (o, n) = p.order();
     assert_eq!(n, 1);
     let c = hand(SHELL, CHILD, CapHandle::from_raw(p.moving[o[0]].handle)).unwrap();
     p.moving[o[0]].moved = c.as_raw();
-    let mut fds = [StartupFd::default(); STARTUP_FDS];
-    p.startup_fds(&mut fds);
-    assert_eq!(fds[0], StartupFd { kind: FD_HANDLE, handle: c.as_raw() });
+    let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+    p.startup_roles(&mut roles);
+    assert_eq!(roles[0], RoleEntry::new(Role::In, c.as_raw()));
     teardown();
 }
 
@@ -390,8 +392,7 @@ fn the_undo_puts_back_what_moved_at_each_failure_point() {
     OWNERS.lock().unwrap().clear();
     let file = cap_store::grant::<File>(SHELL, CapPerms::RW.union(CapPerms::TRANSFER), FD).unwrap().raw();
     let shm = cap_store::grant::<Shm>(SHELL, CapPerms::RW.union(CapPerms::DELEGATE), 44).unwrap().raw();
-    let fd_entry = |fd: u32, h: CapHandle| Move { child_fd: fd, handle: h.as_raw(), perms: 0, kind: MOVE_KIND_FD };
-    let mut p = plan(SHELL, &[entry(0, s.lent, false), fd_entry(1, file), fd_entry(2, shm)]).unwrap();
+    let mut p = plan(SHELL, &[entry(s.lent, false), Move::handle(Role::Out, file.as_raw()), Move::handle(Role::Log, shm.as_raw())]).unwrap();
     assert_eq!(p.decide_rows(row(b"HOJOB.ELF")), Ok(()));
     let (o, n) = p.order();
     assert_eq!(n, 3);
@@ -434,13 +435,13 @@ fn the_undo_puts_back_what_moved_at_each_failure_point() {
     // not move: left.
     OWNERS.lock().unwrap().clear();
     let file = back.unwrap();
-    let mut p = plan(SHELL, &[fd_entry(1, file)]).unwrap();
+    let mut p = plan(SHELL, &[Move::handle(Role::Out, file.as_raw())]).unwrap();
     p.moving[0].moved = cap_store::move_cap(SHELL, CHILD, file, None).unwrap().as_raw();
     p.undo(SHELL, CHILD);
     assert!(OWNERS.lock().unwrap().is_empty(), "the owner of a file it never got was moved back");
     assert_eq!(cap_store::occupied(CHILD), 0);
     let file = cap_store::read_table(SHELL, |t| t.lookup(ty::FILE, FD)).flatten().unwrap();
-    let mut p = plan(SHELL, &[fd_entry(1, file)]).unwrap();
+    let mut p = plan(SHELL, &[Move::handle(Role::Out, file.as_raw())]).unwrap();
     p.undo(SHELL, CHILD);
     assert!(held(SHELL, file).is_some(), "an entry that never moved was touched");
     crate::file_ops::__file_ops_clear_for_tests();
