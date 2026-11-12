@@ -245,6 +245,24 @@ impl Cbs {
         self.budget == 0
     }
 
+    /// Charge `ran` ticks of a task that was running up to `now`, and
+    /// exhaust the budget if it ran out. Returns `(ran_out, exhausted)`:
+    /// `exhausted` is true once per overrun, because a throttled
+    /// reservation owes its period and is charged nothing, so the several
+    /// accounting points between its overrun and its switch-out (tick, pick,
+    /// dispatch tail) count and announce it only the first time.
+    #[inline]
+    pub fn charge_running(&mut self, ran: u64, now: u64) -> (bool, bool) {
+        if self.throttled && !cfg!(feature = "cbs-recount-canary") {
+            return (true, false);
+        }
+        let out = self.charge(ran);
+        if out {
+            self.exhaust(now);
+        }
+        (out, out)
+    }
+
     /// The budget ran out while the task was running at `now`: count the
     /// overrun, then throttle (hard) or postpone (soft).
     #[inline]

@@ -29,6 +29,9 @@ qos-rt-slack-canary = []
 rt-proxy-canary = []
 # The shared rt_core.rs names the CPU-mask canary in a `cfg!`; declared, never enabled.
 rt-mask32-canary = []
+# Gate canary of `rt_core.rs`, never in a build: a throttled reservation is
+# exhausted again by each accounting point (`cbs_overrun_is_counted_once`).
+cbs-recount-canary = []
 
 [dependencies]
 azos_abi = { path = "../crates/core/abi" }

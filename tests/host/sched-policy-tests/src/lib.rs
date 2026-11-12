@@ -751,6 +751,32 @@ mod rt_core_tests {
         assert_eq!(single_class(true, 1u64 << 3 | 1 << 40, |c| (c >= 32) as u8), Err(Refusal::CoreClass));
     }
 
+    /// A hard reservation that ran out is exhausted once, however many
+    /// accounting points (tick, pick, dispatch tail) charge it before the
+    /// task is switched out; a soft one, which refills, is exhausted each time
+    /// its budget runs out again.
+    #[test]
+    fn cbs_overrun_is_counted_once() {
+        let mut hard = Cbs::new(10, 100, 100, true, 0, 100_000);
+        hard.release(0);
+        assert_eq!(hard.charge_running(10, 10), (true, true));
+        assert!(hard.throttled);
+        assert_eq!(hard.charge_running(3, 13), (true, false), "the pick charges it again");
+        assert_eq!(hard.charge_running(2, 15), (true, false), "so does the dispatch tail");
+        assert_eq!(hard.overruns, 1);
+        assert!(hard.replenish_if_due(100));
+        assert_eq!(hard.charge_running(10, 110), (true, true));
+        assert_eq!(hard.overruns, 2, "a new period's overrun counts");
+
+        let mut soft = Cbs::new(10, 100, 100, false, 0, 100_000);
+        soft.release(0);
+        assert_eq!(soft.charge_running(10, 10), (true, true));
+        assert_eq!(soft.charge_running(4, 14), (false, false), "refilled: not out");
+        assert_eq!(soft.overruns, 1);
+        assert_eq!(soft.charge_running(6, 20), (true, true));
+        assert_eq!(soft.overruns, 2);
+    }
+
     #[test]
     fn edf_orders_by_level_then_deadline_and_ties_keep_the_incumbent() {
         assert!(edf_before(4, 900, 5, 10));

@@ -62,6 +62,9 @@ kill-reblock-canary = []
 rt-proxy-canary = []
 # The shared rt_core.rs names the CPU-mask canary in a `cfg!`; declared, never enabled.
 rt-mask32-canary = []
+# Gate canary of `rt_core.rs`, never in a build: a throttled reservation is
+# exhausted again by each accounting point (`cbs_overrun_is_counted_once`).
+cbs-recount-canary = []
 # Canary of the pulled-in `stop_policy.rs` (forced-stop accounting).
 forced-seal-skip-canary = []
 # `elf_bounds.rs` (pulled by path): the gate's canary build accepts a page

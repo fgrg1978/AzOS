@@ -517,8 +517,12 @@ unsafe fn charge_cur(cpu: usize, o: &mut Owner, now: u64, running: bool) -> bool
     let r = unsafe { res(cpu, o.cur_slot) };
     let out = CBS_ON && r.charge(now.saturating_sub(o.cur_since));
     o.cur_since = now;
-    if out && running {
-        r.exhaust(now);
+    let (out, exhausted) = match (CBS_ON, running) {
+        (false, _) => (false, false),
+        (true, true) => r.charge_running(ran, now),
+        (true, false) => (r.charge(ran), false),
+    };
+    if exhausted {
         CBS_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
         if r.throttled {
             irq_sc_changed(o.cur, true);

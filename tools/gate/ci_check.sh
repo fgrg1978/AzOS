@@ -13185,6 +13185,9 @@ host_job host_canary_row "freshness: cite without bound canary" topology-tests f
 host_job host_canary_row "freshness: row round trip canary" topology-tests freshness-emit-canary a_freshness_bound_round_trips
 host_job host_canary_row "envelope: reserve canary" sched-policy-tests rt-envelope-canary a_reservation_the_row_holds_is_refused_and_leaves_one_record
 host_job host_canary_row "rt: CPU mask 32-bit canary" sched-policy-tests rt-mask32-canary a_reservation_lands_on_cpu_40
+# A hard reservation that ran out is exhausted once, not at every accounting
+# point before its switch-out.
+host_job host_canary_row "rt: CBS overrun recount canary" sched-policy-tests cbs-recount-canary cbs_overrun_is_counted_once
 # The flight recorder's boot replay is bounded by the newest file, not the
 # history: a file opens with the latch, nonce floor and key pin as of its open,
 # the walk ends there, and once the names have wrapped the newest file is found
