@@ -33,6 +33,8 @@ azos_decision = { path = "../../../../../crates/core/decision" }
 azos_common = { path = "../../../../../crates/core/common" }
 
 [features]
+# Mirrors azos_sched's (domain.rs is pulled in).
+pledge-per-tid-canary = []
 # Canary (host row, sched-wake-tests): an exec admits its image without counting what the objects keep.
 exec-admit-ignores-objects-canary = []
 fresh-reset-walks-hook-canary = []

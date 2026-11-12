@@ -334,6 +334,8 @@ fn an_exempt_socket_keeps_sending_when_the_level_tightens() {
     assert_eq!(socket::socket_send(fd, b"x"), EGRESS_REFUSED, "control: not exempt, refused");
     socket::set_egress_exempt_probe(exempt_everything);
     assert_ne!(socket::socket_send(fd, b"x"), EGRESS_REFUSED, "the exempt link was cut");
+}
+
 /// With no egress gate installed a Domain-owned socket's traffic is admitted
 /// (today's behaviour), and an `EnvelopeEgress` admission says once that nothing
 /// was asked: the owner, level `EGRESS_GATE_UNSET`. A second send writes none.
