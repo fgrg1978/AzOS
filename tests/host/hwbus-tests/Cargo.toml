@@ -10,6 +10,7 @@ description = "Host-side tests for crates/drivers/hwbus (patterns, match tables,
 #            cargo test --features policy-canary   (the policy rows must FAIL)
 #            cargo test --features leak-canary     (the unbind/rebind rows must FAIL)
 #            cargo test --features unbind-canary   (the leaked-unbind row must FAIL)
+#            cargo test --features module-set-canary (the per-class module set row must FAIL)
 
 [dependencies]
 azos_hwbus = { path = "../../../crates/drivers/hwbus" }
@@ -22,6 +23,7 @@ dt-unknown-peripheral-canary = ["azos_hwbus/dt-unknown-peripheral-canary"]
 dt-bare-token-canary = ["azos_hwbus/dt-bare-token-canary"]
 dt-fallback-canary = ["azos_hwbus/dt-fallback-canary"]
 window-overlap-canary = ["azos_hwbus/window-overlap-canary"]
+module-set-canary = ["azos_hwbus/module-set-canary"]
 dt-lossy-compatible-canary = ["azos_hwbus/dt-lossy-compatible-canary"]
 dt-inherited-coherent-canary = ["azos_hwbus/dt-inherited-coherent-canary"]
 ports-claim-canary = ["azos_hwbus/ports-claim-canary"]

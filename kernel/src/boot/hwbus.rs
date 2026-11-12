@@ -631,7 +631,7 @@ impl Sink for Console {
                 "[HWBUS] {} {} base={:#x} irq={} unmatched (no driver names it)",
                 dev.name.as_str(), Ident(dev), dev.base, dev.irq),
             Event::Unbound { dev, was, .. } => kprintln!(
-                "[HWBUS] {} {} unbound ({})", dev.name.as_str(), Ident(dev), binding_name(was)),
+                "[HWBUS] {} {} unbound ({})", dev.name.as_str(), Ident(dev), BindingName(was)),
             Event::UnbindRefused { dev, driver, .. } => kprintln!(
                 "[HWBUS] {} {} stays bound: {} cannot release it", dev.name.as_str(), Ident(dev), driver),
             Event::UnbindLeaked { dev, driver, held, .. } => azos_drv_sys::kerr!(
@@ -644,11 +644,16 @@ impl Sink for Console {
     }
 }
 
-fn binding_name(b: &Binding) -> &str {
-    match b {
-        Binding::None => "-",
-        Binding::Native(n) => n.as_str(),
-        Binding::Linux { class } => class.as_str(),
+/// The text of a binding: the native driver, or `linux/<class>/<module>`.
+struct BindingName<'a>(&'a Binding);
+
+impl core::fmt::Display for BindingName<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Binding::None => f.write_str("-"),
+            Binding::Native(n) => f.write_str(n.as_str()),
+            Binding::Linux { class, module } => write!(f, "linux/{}/{}", class.as_str(), module.as_str()),
+        }
     }
 }
 
@@ -1248,7 +1253,7 @@ pub(crate) fn inspect_build(
         b.string(node, "name", d.name.n.max(1), d.name.as_str())?;
         b.string(node, "identity", d.ident.n.max(1), d.ident.as_str())?;
         let state = b.string(node, "state", 12, "")?;
-        let driver = b.string(node, "driver", 24, "")?;
+        let driver = b.string(node, "driver", 40, "")?;
         b.u64(node, "base", d.base)?;
         b.u64(node, "size", d.size)?;
         b.u64(node, "irq", d.irq as u64)?;
@@ -1269,7 +1274,7 @@ pub(crate) fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
     for i in 0..hwbus::MAX_DEVICES {
         let Some((h, state, driver)) = TREE.lock_irqsave()[i] else { break };
         let Some((st, drv)) =
-            hwbus::with(|bus| bus.get(hwbus::Handle(h)).map(|s| (state_name(s.state), Short::of(binding_name(&s.binding)))))
+            hwbus::with(|bus| bus.get(hwbus::Handle(h)).map(|s| (state_name(s.state), Short::of(BindingName(&s.binding)))))
         else {
             continue;
         };

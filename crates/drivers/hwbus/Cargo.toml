@@ -33,6 +33,9 @@ dt-bare-token-canary = []
 dt-fallback-canary = []
 # Canary: a window overlapping RAM, the kernel image, an interrupt controller or an IOMMU is still ring 3's.
 window-overlap-canary = []
+# Gate canary only: the set of modules a Linux class may load is every bound Linux
+# module on the bus, not the class's own.
+module-set-canary = []
 # Canary: a cut or non-UTF-8 compatible string is ignored, so the kept strings alone classify the node.
 dt-lossy-compatible-canary = []
 # Canary: a dma-coherent inherited from a bus above the node makes it a bus master.

@@ -15313,6 +15313,10 @@ host_job host_canary_row "hwbus: unbind taken on the driver's word canary" hwbus
     a_record_whose_unbind_leaves_the_irq_bound_keeps_its_device_and_the_rebind_fails
 host_job host_canary_row "hwbus: unbind leaves the line bound canary" hwbus-tests leak-canary \
     unbind_and_rebind_each_bound_driver_once_and_the_device_is_driven_after
+# `module-set-canary`: the set of modules a Linux class may load is every bound
+# Linux module of the bus, so the per-class row sees another class's leaf.
+host_job host_canary_row "hwbus: module set per class canary" hwbus-tests module-set-canary \
+    a_class_wants_the_leaves_of_its_admitted_devices_once_each
 # Ring-3 device authority (crates/core/ipc, crates/drivers/hwbus, crates/drivers/iommu):
 # each canary puts one gap back and requires its test to fail alone.
 host_job host_canary_row "ring-3: irq selector shared line canary" topology-tests irq-selector-shared-canary \

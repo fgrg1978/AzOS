@@ -76,7 +76,9 @@ pub enum State {
 pub enum Binding {
     None,
     Native(Name),
-    Linux { class: Name },
+    /// `module` is the leaf the matched id came from: the set a class
+    /// server may load is the leaves of its bound devices ([`Bus::linux_modules_wanted`]).
+    Linux { class: Name, module: Name },
 }
 
 /// One slot.
@@ -437,8 +439,31 @@ impl Bus {
     /// a class none of whose ids matched starts nothing.
     pub fn linux_class_wanted(&self, class: &str) -> bool {
         self.iter().any(|(_, s)| {
-            s.state == State::Bound && matches!(s.binding, Binding::Linux { class: c } if c.as_str() == class)
+            s.state == State::Bound && matches!(s.binding, Binding::Linux { class: c, .. } if c.as_str() == class)
         })
+    }
+
+    /// The leaf modules of `class` that an admitted device justifies, each
+    /// once, in bind order, written to `out`; how many were written. A device
+    /// that matched but was not admitted adds none, and a full `out` drops the
+    /// rest (a module left out is a module refused, never one admitted).
+    pub fn linux_modules_wanted(&self, class: &str, out: &mut [Name]) -> usize {
+        let mut n = 0;
+        for (_, s) in self.iter() {
+            let Binding::Linux { class: c, module } = s.binding else { continue };
+            // Gate canary: the set is every bound Linux module of the bus, not
+            // the class's own.
+            let class_ok = cfg!(feature = "module-set-canary") || c.as_str() == class;
+            if s.state != State::Bound || !class_ok || out[..n].contains(&module) {
+                continue;
+            }
+            if n == out.len() {
+                break;
+            }
+            out[n] = module;
+            n += 1;
+        }
+        n
     }
 
     fn take_seq(&mut self) -> u32 {
@@ -521,11 +546,11 @@ impl Bus {
                 self.settle(h, State::Probing);
                 Plan::Probe { dev, name }
             }
-            Choice::Linux { class, .. } => {
+            Choice::Linux { class, module } => {
                 let seq = self.take_seq();
                 if let Some(s) = self.slot_mut(h) {
                     s.state = State::Bound;
-                    s.binding = Binding::Linux { class: Name::new(class) };
+                    s.binding = Binding::Linux { class: Name::new(class), module: Name::new(module) };
                     s.seq = seq;
                 }
                 Plan::Done(Outcome::Bound { dev, choice })
@@ -716,8 +741,8 @@ pub trait Access {
                 let verdict = decide(&s.dev, rules.native, rules.linux, rules.rows, rules.policy);
                 let same = match (verdict, s.state, s.binding) {
                     (Verdict::Bind(Choice::Native(n)), State::Bound, Binding::Native(b)) => b.as_str() == n,
-                    (Verdict::Bind(Choice::Linux { class, .. }), State::Bound, Binding::Linux { class: b }) => {
-                        b.as_str() == class
+                    (Verdict::Bind(Choice::Linux { class, module }), State::Bound, Binding::Linux { class: b, module: m }) => {
+                        b.as_str() == class && m.as_str() == module
                     }
                     (Verdict::NotAdmitted { .. }, State::NotAdmitted, _) => true,
                     (Verdict::Unmatched, State::Unmatched, _) => true,

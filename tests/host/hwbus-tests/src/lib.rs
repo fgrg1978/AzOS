@@ -9,7 +9,8 @@
 //! check finds it, so the check is shown to bite. The driver-record rows
 //! (`records.rs`) fail with `--features leak-canary` (a record whose unbind
 //! leaves the interrupt line bound) and `--features unbind-canary` (the bus
-//! takes an unbind on the driver's word).
+//! takes an unbind on the driver's word). The per-class module-set row fails
+//! with `--features module-set-canary` (the set is the whole bus's).
 
 #![cfg(test)]
 
@@ -32,6 +33,7 @@ pub(crate) const LINUX_FIX: &[LinuxEntry] = &[
     LinuxEntry { pattern: Pattern::pci(0x8086, 0x1234), class: "net", module: "e1000x" },
     LinuxEntry { pattern: Pattern::pci_class(0x0c0330, 0xffffff), class: "usb", module: "xhci-pci" },
     LinuxEntry { pattern: Pattern::Dt("vendor,sensor-a"), class: "iio", module: "sensor-a" },
+    LinuxEntry { pattern: Pattern::Dt("vendor,sensor-b"), class: "iio", module: "sensor-b" },
 ];
 
 fn pci(vendor: u16, device: u16, class: u32, slot: u8) -> Device {
@@ -512,14 +514,62 @@ fn bind_all_in_auto_mode_binds_native_then_linux_and_reports_the_rest() {
     bus.bind_all(&rules(&[], Policy::Auto), &mut drv, &mut rec);
     assert_eq!(bus.get(hs[0]).unwrap().state, State::Bound);
     assert_eq!(bus.get(hs[1]).unwrap().binding, Binding::Native(Name::new("virtio-blk")));
-    assert!(matches!(bus.get(hs[3]).unwrap().binding, Binding::Linux { class } if class.as_str() == "net"));
-    assert!(matches!(bus.get(hs[4]).unwrap().binding, Binding::Linux { class } if class.as_str() == "usb"));
+    assert!(matches!(bus.get(hs[3]).unwrap().binding, Binding::Linux { class, .. } if class.as_str() == "net"));
+    assert!(matches!(bus.get(hs[4]).unwrap().binding, Binding::Linux { class, .. } if class.as_str() == "usb"));
     assert_eq!(bus.get(hs[5]).unwrap().state, State::Unmatched);
     // Only the native drivers were probed, once each.
     assert_eq!(drv.probed.len(), 3);
     assert!(bus.linux_class_wanted("usb") && bus.linux_class_wanted("net"));
     assert!(!bus.linux_class_wanted("iio"), "no id of the iio class matched a device");
     assert!(rec.lines.iter().any(|l| l == "unmatched rtc@101000"));
+}
+
+fn wanted(bus: &Bus, class: &str) -> Vec<String> {
+    let mut out = [Name::EMPTY; 8];
+    let n = bus.linux_modules_wanted(class, &mut out);
+    out[..n].iter().map(|m| m.as_str().to_string()).collect()
+}
+
+#[test]
+fn a_class_wants_the_leaves_of_its_admitted_devices_once_each() {
+    let (mut bus, mut rec, _) = populated();
+    let a = bus.add(dt(b"vendor,sensor-a\0", "sensor@1"), &mut rec).unwrap();
+    let b = bus.add(dt(b"vendor,sensor-b\0", "sensor@2"), &mut rec).unwrap();
+    let again = bus.add(pci(0x8086, 0x1234, 0x020000, 9), &mut rec).unwrap();
+    let mut drv = Fake::with(ALL);
+    bus.bind_all(&rules(&[], Policy::Auto), &mut drv, &mut rec);
+    assert_eq!(wanted(&bus, "iio"), ["sensor-a", "sensor-b"], "two devices of one class, two leaves, in bind order");
+    assert_eq!(wanted(&bus, "net"), ["e1000x"], "two devices of one leaf want it once");
+    assert_eq!(wanted(&bus, "usb"), ["xhci-pci"]);
+    assert!(wanted(&bus, "media").is_empty(), "no id of the class matched");
+    assert!(matches!(bus.get(a).unwrap().binding, Binding::Linux { module, .. } if module.as_str() == "sensor-a"));
+    assert!(matches!(bus.get(b).unwrap().binding, Binding::Linux { module, .. } if module.as_str() == "sensor-b"));
+    assert!(matches!(bus.get(again).unwrap().binding, Binding::Linux { class, .. } if class.as_str() == "net"));
+}
+
+#[test]
+fn a_device_the_rows_do_not_admit_adds_no_leaf() {
+    let (mut bus, mut rec, _) = populated();
+    bus.add(dt(b"vendor,sensor-a\0", "sensor@1"), &mut rec).unwrap();
+    bus.add(dt(b"vendor,sensor-b\0", "sensor@2"), &mut rec).unwrap();
+    let mut drv = Fake::with(ALL);
+    let rows = [Row { select: Pattern::Dt("vendor,sensor-a"), admit: true, driver: None }];
+    bus.bind_all(&rules(&rows, Policy::TopologyOnly), &mut drv, &mut rec);
+    assert_eq!(wanted(&bus, "iio"), ["sensor-a"], "the refused leaf is not wanted");
+    assert!(wanted(&bus, "usb").is_empty());
+}
+
+#[test]
+fn a_leaf_that_changes_inside_one_class_is_rebound_by_reconcile() {
+    let (mut bus, mut rec, hs) = populated();
+    let mut drv = Fake::with(ALL);
+    bus.bind_all(&rules(&[], Policy::Auto), &mut drv, &mut rec);
+    assert_eq!(wanted(&bus, "net"), ["e1000x"]);
+    const OTHER: &[LinuxEntry] = &[LinuxEntry { pattern: Pattern::pci(0x8086, 0x1234), class: "net", module: "e1000y" }];
+    let r = Rules { native: NATIVE_FIX, linux: OTHER, rows: &[], policy: Policy::Auto };
+    bus.reconcile(&r, &mut drv, &mut rec);
+    assert_eq!(wanted(&bus, "net"), ["e1000y"], "same class, new leaf: the binding follows the table");
+    assert!(matches!(bus.get(hs[3]).unwrap().state, State::Bound));
 }
 
 #[test]
