@@ -13,7 +13,11 @@ loaded only as a dependency). The dependencies are the module's `depends=`
 volume names `lx_device_table.py` uses.
 
 The build fails (SystemExit) on a dependency that is no module of the set, on
-a dependency cycle, on a module in two classes, on a module with no row in
+a dependency cycle, on a module in two classes, on a leaf that needs another
+class's leaf (it would make that leaf loadable by the wrong server), on a
+module that imports a symbol another module of the set exports while its
+`depends=` does not name that module (modpost wrote no edge: it was built
+without that module's exports), on a module with no row in
 the digest table, on a map longer than the kernel's `module_map::MAX_MODULES`,
 and on a class whose leaves, with everything they need, are more modules than
 one server is handed (Kconfig `LX_MODULES_PER_SERVER`): every list the kernel
@@ -33,6 +37,9 @@ import os
 import re
 import struct
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lint"))
+import lx_license_lint  # noqa: E402  (the .ko symbol readers K3 uses)
 
 NAME_RE = re.compile(r"^[A-Z0-9_]{1,8}\.KO$")
 SHARED = "-"
@@ -132,6 +139,31 @@ def class_closures(rows):
     return out
 
 
+def check_classes(rows):
+    """A leaf may need shared modules and leaves of its own class only."""
+    cls = {n: c for n, c, _ds in rows}
+    for c, need in sorted(class_closures(rows).items()):
+        other = sorted(m for m in need if cls[m] not in (SHARED, c))
+        if other:
+            raise MapError(f"a leaf of class {c} needs {other[0]}, a leaf of class {cls[other[0]]}: a leaf may "
+                           "depend only on shared modules and on leaves of its own class")
+
+
+def check_imports(deps, symbols):
+    """Every import another module of the set exports is a `depends=` edge."""
+    owners = {}
+    for n, (_imports, exports) in symbols.items():
+        for sym in exports:
+            owners.setdefault(sym, set()).add(n)
+    for n, (imports, _exports) in sorted(symbols.items()):
+        for sym in sorted(imports):
+            froms = owners.get(sym, set()) - {n}
+            if froms and not froms & set(deps.get(n, [])):
+                y = sorted(froms)[0]
+                raise MapError(f"{n} imports {sym.decode()} from {y}, but its depends= does not name {y}: modpost "
+                               f"did not see {y}'s exports (build {n} with {y}'s Module.symvers in KBUILD_EXTRA_SYMBOLS)")
+
+
 def check_caps(rows, limit, rows_max):
     """Refuse a map the kernel would have to cut: more rows than its closure
     holds, or a class whose whole list is more than one server is handed."""
@@ -143,11 +175,13 @@ def check_caps(rows, limit, rows_max):
                            f"server is handed (Kconfig LX_MODULES_PER_SERVER={limit})")
 
 
-def build_map(table_lines, deps, digest_names, note=lambda s: None, ignore_depends=False, caps=None):
+def build_map(table_lines, deps, digest_names, note=lambda s: None, ignore_depends=False, caps=None, symbols=None):
     """`[(name, class, [dep, ...])]` in load order, from the table's lines, the
     dependencies of every built module (`deps`: name -> [name], in build order)
     and the names the digest table lists. `caps` is `(LX_MODULES_PER_SERVER,
-    MAX_MODULES)`, checked by `check_caps`; `None` checks nothing.
+    MAX_MODULES)`, checked by `check_caps`; `None` checks nothing. `symbols`
+    (name -> (imports, exports), `read_symbols`) checks the dependencies
+    against what each module imports.
     `ignore_depends` is the self-test canary: a generator that does not read
     the dependencies."""
     cls = classes_of(table_lines)
@@ -173,9 +207,23 @@ def build_map(table_lines, deps, digest_names, note=lambda s: None, ignore_depen
         order.append(ready[0])
         done.add(ready[0])
     rows = [(n, cls.get(n, SHARED), graph[n]) for n in order]
+    check_classes(rows)
+    if symbols is not None and not ignore_depends:
+        check_imports(deps, symbols)
     if caps is not None:
         check_caps(rows, *caps)
     return rows
+
+
+def read_symbols(pairs):
+    """`NAME=path` pairs -> name -> (imported symbols, exported symbols)."""
+    out = {}
+    for pair in pairs:
+        name, _, path = pair.partition("=")
+        with open(path, "rb") as f:
+            data = f.read()
+        out[name] = (lx_license_lint.ko_imports(data), lx_license_lint.ko_exports(data))
+    return out
 
 
 def read_modules(pairs):
@@ -190,17 +238,30 @@ def read_modules(pairs):
     return deps
 
 
-def _elf(records: bytes) -> bytes:
-    """A minimal relocatable ELF64 with one `.modinfo` section holding `records`."""
-    shstr = b"\0.modinfo\0.shstrtab\0"
+def _elf(records: bytes, imports=(), exports=()) -> bytes:
+    """A minimal relocatable ELF64 with one `.modinfo` section holding `records`
+    and a `.symtab` that imports `imports` and exports `exports` (each as its
+    `__ksymtab_<name>` symbol, the way Kbuild's module writes it)."""
+    shstr = b"\0.modinfo\0.shstrtab\0.symtab\0.strtab\0"
+    names = [s.encode() for s in imports] + [b"__ksymtab_" + s.encode() for s in exports]
+    strtab = b"\0" + b"".join(n + b"\0" for n in names)
+    syms, at = bytes(24), 1
+    for i, n in enumerate(names):
+        syms += struct.pack("<IBBHQQ", at, 0x10, 0, 0 if i < len(imports) else 1, 0, 0)
+        at += len(n) + 1
     body_off = 0x40
     str_off = body_off + len(records)
-    sh_off = (str_off + len(shstr) + 7) & ~7
+    sym_off = (str_off + len(shstr) + 7) & ~7
+    strtab_off = sym_off + len(syms)
+    sh_off = (strtab_off + len(strtab) + 7) & ~7
     hdr = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
-    hdr += struct.pack("<HHIQQQIHHHHHH", 1, 0xF3, 1, 0, 0, sh_off, 0, 0x40, 0, 0, 0x40, 3, 2)
-    sec = lambda n, t, off, size: struct.pack("<IIQQQQIIQQ", n, t, 0, 0, off, size, 0, 0, 1, 0)
-    sh = sec(0, 0, 0, 0) + sec(1, 1, body_off, len(records)) + sec(10, 3, str_off, len(shstr))
-    return hdr + records + shstr + bytes(sh_off - str_off - len(shstr)) + sh
+    hdr += struct.pack("<HHIQQQIHHHHHH", 1, 0xF3, 1, 0, 0, sh_off, 0, 0x40, 0, 0, 0x40, 5, 2)
+    sec = lambda n, t, off, size, link=0, ent=0: struct.pack("<IIQQQQIIQQ", n, t, 0, 0, off, size, link, 0, 1, ent)
+    sh = (sec(0, 0, 0, 0) + sec(1, 1, body_off, len(records)) + sec(10, 3, str_off, len(shstr))
+          + sec(20, 2, sym_off, len(syms), 4, 24) + sec(28, 3, strtab_off, len(strtab)))
+    body = records + shstr
+    body += bytes(sym_off - str_off - len(shstr)) + syms + strtab
+    return hdr + body + bytes(sh_off - strtab_off - len(strtab)) + sh
 
 
 def self_test(ignore_depends=False, ignore_caps=False):
@@ -235,6 +296,33 @@ def self_test(ignore_depends=False, ignore_caps=False):
     refused("a module with no digest row", lambda: build_map([], {"A.KO": []}, set(), **kw))
     refused("a leaf in two classes", lambda: build_map(["a s module=A.KO", "b s module=A.KO"], {"A.KO": []}, {"A.KO"}, **kw))
     refused("a name that is not 8.3", lambda: name83("much_too_long_a_name"))
+    # A leaf that needs another class's leaf, directly or through a library,
+    # would make that leaf loadable by the wrong server.
+    cross = ["usb s module=HID_X.KO", "net t module=NET_A.KO"]
+    refused("a leaf that needs another class's leaf",
+            lambda: build_map(cross, {"NET_A.KO": [], "HID_X.KO": ["NET_A.KO"]}, {"HID_X.KO", "NET_A.KO"}))
+    refused("a leaf that needs another class's leaf through a library",
+            lambda: build_map(cross, {"NET_A.KO": [], "LIB.KO": ["NET_A.KO"], "HID_X.KO": ["LIB.KO"]},
+                              {"HID_X.KO", "NET_A.KO", "LIB.KO"}))
+    # A leaf over another leaf of its class: ordered after it, and its depends=
+    # must say so. One built without the other's exports has no such edge, and
+    # the build says which import gave it away.
+    with_dep = modinfo(_elf(b"depends=hid_y\0", imports=["hid_core_x"]))
+    assert depends_of(with_dep) == ["HID_Y.KO"]
+    rows = build_map(table, {"HID_Y.KO": [], "HID_X.KO": ["HID_Y.KO"]}, {"HID_X.KO", "HID_Y.KO"},
+                     symbols={"HID_Y.KO": (set(), {b"hid_core_x"}), "HID_X.KO": ({b"hid_core_x"}, set())}, **kw)
+    assert [r[0] for r in rows] == ["HID_Y.KO", "HID_X.KO"], rows
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        for name, obj in (("HID_Y.KO", _elf(b"depends=\0", exports=["hid_core_x"])),
+                          ("HID_X.KO", _elf(b"depends=\0", imports=["hid_core_x", "lxh_alloc"]))):
+            with open(os.path.join(d, name), "wb") as f:
+                f.write(obj)
+        pairs = [f"{n}={os.path.join(d, n)}" for n in ("HID_Y.KO", "HID_X.KO")]
+        syms = read_symbols(pairs)
+        assert syms["HID_X.KO"] == ({b"hid_core_x", b"lxh_alloc"}, set()) and syms["HID_Y.KO"] == (set(), {b"hid_core_x"}), syms
+        refused("a leaf whose import from another leaf has no depends= edge",
+                lambda: build_map(table, read_modules(pairs), {"HID_X.KO", "HID_Y.KO"}, symbols=syms, **kw))
     # A leaf the table names and nobody built is left out, and says so.
     notes = []
     rows = build_map(["usb s module=ABSENT.KO"], {"LXBASE.KO": []}, {"LXBASE.KO"}, notes.append, **kw)
@@ -269,7 +357,8 @@ def main(argv):
             lines = [l for l in f.read().splitlines() if l.strip()]
         deps = read_modules(argv[3:])
         caps = (per_server(), max_modules())
-        for n, c, ds in build_map(lines, deps, set(deps), lambda s: print(s, file=sys.stderr), caps=caps):
+        syms = read_symbols(argv[3:])
+        for n, c, ds in build_map(lines, deps, set(deps), lambda s: print(s, file=sys.stderr), caps=caps, symbols=syms):
             print(n, c, ",".join(ds) or "-")
     except (MapError, OSError) as e:
         print(f"lx_module_map: {e}", file=sys.stderr)
