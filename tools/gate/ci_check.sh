@@ -13756,6 +13756,7 @@ host_job host_canary_row "keyset: revoked canary" crypto-tests keyset-canary-rev
 host_job host_canary_row "keyset: epoch canary" crypto-tests keyset-canary-epoch-ignored a_rotation_adds_the_new_key_and_retires_the_old
 host_job host_canary_row "keyset: sequence canary" crypto-tests keyset-canary-seq-ignored a_record_is_the_next_in_sequence_and_signed_by_a_verifying_key
 host_job host_canary_row "keyset: record signature canary" crypto-tests keyset-canary-record-signature a_replay_stops_at_the_first_bad_record_and_says_where_and_why
+host_job host_canary_row "keyset: root-only canary" crypto-tests keyset-canary-root-only a_verifying_key_cannot_sign_a_record
 host_job host_canary_row "keyset: last key canary" crypto-tests keyset-canary-last-key a_record_can_never_leave_no_verifying_key
 host_job host_canary_row "keyset: cut chain canary" crypto-tests keyset-canary-bootmeta-floor a_cut_chain_keeps_the_floor_the_volume_remembers
 # The kernel with the key set built in (Kconfig KEY_ROTATION: the set, its chain file, the

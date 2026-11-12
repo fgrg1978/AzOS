@@ -6,6 +6,7 @@
 Writes:
   tools/keys/test_priv.bin   (32-byte raw seed — gitignored, NEVER committed)
   tools/keys/test_pub.bin    (32-byte raw public key — also gitignored)
+  tools/keys/test_root_priv.bin, test_root_pub.bin   (the test root key of the key set)
 
 # Why this exists at all, and why it generates instead of shipping a key
 
@@ -67,38 +68,40 @@ except ImportError:
 SEED_LEN = 32
 
 KEY_DIR = Path(azos_tools.ROOT) / "tools/keys"
-PRIV_PATH = KEY_DIR / "test_priv.bin"
-PUB_PATH = KEY_DIR / "test_pub.bin"
-
 KEY_DIR.mkdir(exist_ok=True, parents=True)
 
-# Reuse an existing seed when it is intact. Rewriting it on every invocation
-# would change the embedded public key, and `crates/core/ota/build.rs` has a
-# `rerun-if-changed` on that file — every CI run would rebuild the ota crate
-# and everything downstream of it, kernel included, for no benefit.
-if PRIV_PATH.exists() and PRIV_PATH.stat().st_size == SEED_LEN:
-    priv = Ed25519PrivateKey.from_private_bytes(PRIV_PATH.read_bytes())
-    reused = True
-else:
-    priv = Ed25519PrivateKey.generate()
-    PRIV_PATH.write_bytes(priv.private_bytes(
+
+def make(stem: str, tag: str) -> None:
+    """Reuse an intact seed (rewriting it would change the embedded public key and
+    rebuild the ota crate and the kernel on every run); always re-derive the public half."""
+    priv_path = KEY_DIR / f"{stem}_priv.bin"
+    pub_path = KEY_DIR / f"{stem}_pub.bin"
+    if priv_path.exists() and priv_path.stat().st_size == SEED_LEN:
+        priv = Ed25519PrivateKey.from_private_bytes(priv_path.read_bytes())
+        reused = True
+    else:
+        priv = Ed25519PrivateKey.generate()
+        priv_path.write_bytes(priv.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        ))
+        os.chmod(priv_path, 0o600)
+        reused = False
+    pub_raw = priv.public_key().public_bytes(
         encoding=serialization.Encoding.Raw,
-        format=serialization.PrivateFormat.Raw,
-        encryption_algorithm=serialization.NoEncryption(),
-    ))
-    os.chmod(PRIV_PATH, 0o600)
-    reused = False
+        format=serialization.PublicFormat.Raw,
+    )
+    if not (pub_path.exists() and pub_path.read_bytes() == pub_raw):
+        pub_path.write_bytes(pub_raw)
+    print(f"[{tag}] private: {priv_path} ({'reused' if reused else 'generated'}, mode 0600)")
+    print(f"[{tag}] public : {pub_path} ({pub_raw[:4].hex()}...)")
 
-pub_raw = priv.public_key().public_bytes(
-    encoding=serialization.Encoding.Raw,
-    format=serialization.PublicFormat.Raw,
-)
 
-# Always rewrite the public half — see "Self-healing" above. Skip the write
-# when the bytes already match so the file mtime stays put and cargo does not
-# rebuild the ota crate for an identical key.
-if not (PUB_PATH.exists() and PUB_PATH.read_bytes() == pub_raw):
-    PUB_PATH.write_bytes(pub_raw)
-
-print(f"[TESTKEY] private: {PRIV_PATH} ({'reused' if reused else 'generated'}, mode 0600)")
-print(f"[TESTKEY] public : {PUB_PATH} ({pub_raw[:4].hex()}...)")
+make("test", "TESTKEY")
+# The TEST root key of the update key set (Kconfig KEY_ROTATION): the one a test or
+# development build embeds (ROOT_PUBKEY_PATH=tools/keys/test_root_pub.bin) and
+# tools/sign/keyset_record.py signs records with. Separate from the update key above.
+# A production root is never made here: its public half goes to tools/keys/root_pub.bin
+# (or ROOT_PUBKEY_PATH) and its private half stays with the fleet's owner, offline.
+make("test_root", "TESTROOT")

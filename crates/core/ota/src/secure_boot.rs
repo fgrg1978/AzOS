@@ -165,6 +165,12 @@ pub const SECURE_BOOT_READ_CHUNK_SIZE: usize = 4096;
 
 include!(concat!(env!("OUT_DIR"), "/secure_boot_pubkey.rs"));
 
+/// The root key of the update key set (Kconfig `KEY_ROTATION`): the only key a
+/// record that changes the set may be signed by. Embedded from `ROOT_PUBKEY_PATH`
+/// or `tools/keys/root_pub.bin`; all zeros (no record accepted) when absent.
+#[cfg(feature = "key-rotation")]
+pub static ROOT_PUBKEY: [u8; SECURE_BOOT_PUBKEY_LEN] = key_array(ROOT_PUBKEY_BYTES);
+
 /// Trusted public key. Override at link time or via OTP in production.
 #[no_mangle]
 #[link_section = ".secure_boot_pubkey"]

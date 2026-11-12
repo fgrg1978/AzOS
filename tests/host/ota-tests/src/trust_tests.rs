@@ -27,20 +27,22 @@ pub(crate) fn pk(n: u8) -> [u8; KEY_LEN] {
 
 pub(crate) const A: u8 = 0x42;
 pub(crate) const B: u8 = 0x44;
+/// The root key: the only signer of records.
+pub(crate) const R: u8 = 0x52;
 
-/// A signed record of `signer`.
-pub(crate) fn record(signer: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
+/// A record signed by the root key (`_signer` names who the test thinks of as the author).
+pub(crate) fn record(_signer: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
     let mut v = b"KSET".to_vec();
     v.extend_from_slice(&1u16.to_le_bytes());
     v.extend_from_slice(&64u16.to_le_bytes());
-    v.extend_from_slice(&key_id(1, &pk(signer)));
+    v.extend_from_slice(&key_id(1, &pk(R)));
     v.extend_from_slice(&seq.to_le_bytes());
     v.extend_from_slice(&[op as u8, 0, 0, 0]);
     v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(operand);
     let mut msg = RECORD_DOMAIN.to_vec();
     msg.extend_from_slice(&v);
-    v.extend_from_slice(&sk(signer).sign(&msg).to_bytes());
+    v.extend_from_slice(&sk(R).sign(&msg).to_bytes());
     v
 }
 
@@ -67,17 +69,17 @@ fn the_volumes_key_epoch_is_a_bootmeta_field_written_only_once_raised() {
 fn with_rotation_off_a_chain_is_ignored_and_a_record_is_refused() {
     let chain = record(A, 1, Op::Rotate, 1, &pk(B));
     let mut seen = 0;
-    let r = trust::replay::<4>(&pk(A), &chain, 3, |_| seen += 1);
+    let r = trust::replay::<4>(&pk(A), &pk(R), &chain, 3, |_| seen += 1);
     assert_eq!((r.applied, seen), (0, 0), "nothing of the chain is read");
     assert_eq!(r.stopped, Some((0, Refusal::Disabled)), "and it is said to be ignored");
     assert!(can_sign(&r.set, A) && !can_sign(&r.set, B), "the genesis key stands, the volume's floor does not retire it");
     assert_eq!(r.set.floor(), 0);
-    let mut set = KeySet::<4>::anchor(&pk(A));
+    let mut set = KeySet::<4>::anchor(&pk(A), &pk(R));
     let o = trust::apply(&mut set, &chain);
     assert_eq!(o.result, Err(Refusal::Disabled));
     assert!(can_sign(&set, A) && !can_sign(&set, B) && set.seq() == 0);
     // No chain, nothing to say.
-    assert_eq!(trust::replay::<4>(&pk(A), &[], 0, |_| {}).stopped, None);
+    assert_eq!(trust::replay::<4>(&pk(A), &pk(R), &[], 0, |_| {}).stopped, None);
     assert!(!trust::ROTATION);
 }
 
@@ -88,23 +90,23 @@ fn with_rotation_off_a_chain_is_ignored_and_a_record_is_refused() {
 fn with_rotation_on_the_chain_leads_to_the_set_and_the_volumes_floor_holds() {
     assert!(trust::ROTATION);
     let chain = record(A, 1, Op::Rotate, 1, &pk(B));
-    let r = trust::replay::<4>(&pk(A), &chain, 0, |_| {});
+    let r = trust::replay::<4>(&pk(A), &pk(R), &chain, 0, |_| {});
     assert_eq!((r.applied, r.stopped), (1, None));
     assert!(can_sign(&r.set, B) && !can_sign(&r.set, A), "rotated: the new key signs, the old does not");
     assert_eq!(r.set.floor(), 1);
     // The chain is lost, the volume remembers the floor the rotation raised it to.
-    let r = trust::replay::<4>(&pk(A), &[], 1, |_| {});
+    let r = trust::replay::<4>(&pk(A), &pk(R), &[], 1, |_| {});
     assert!(!can_sign(&r.set, A), "a retired key stays retired when the chain is gone");
     assert!(r.set.is_empty(), "and the device trusts nothing until a chain that holds a current key returns");
     // Without a memory of it the genesis key would be back.
-    assert!(can_sign(&trust::replay::<4>(&pk(A), &[], 0, |_| {}).set, A));
+    assert!(can_sign(&trust::replay::<4>(&pk(A), &pk(R), &[], 0, |_| {}).set, A));
 }
 
 #[cfg(feature = "key-rotation")]
 #[test]
 fn with_rotation_on_a_record_is_applied_and_the_chain_file_is_bounded() {
     use crate::trust::CHAIN_MAX;
-    let mut set = KeySet::<4>::anchor(&pk(A));
+    let mut set = KeySet::<4>::anchor(&pk(A), &pk(R));
     let o = trust::apply(&mut set, &record(A, 1, Op::Add, 0, &pk(B)));
     assert_eq!(o.result, Ok(()));
     assert!(can_sign(&set, A) && can_sign(&set, B));

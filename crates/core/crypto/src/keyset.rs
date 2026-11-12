@@ -3,6 +3,10 @@
 //! The update key set (Kconfig `KEY_ROTATION`): the embedded key plus keys added
 //! by signed records, with a key epoch floor and revocation.
 //!
+//! Records are signed by the **root key** alone: an offline key embedded in the
+//! build beside the update key and never used to sign an update. A verifying
+//! key cannot change the set; a build with no root key accepts no record.
+//!
 //! A key verifies when it is not revoked and its epoch is at or above the
 //! floor. A record (`KSET`) adds a key, adds one and raises the floor (the
 //! rotation), revokes one by id, or raises the floor; it is signed by a key
@@ -14,7 +18,7 @@
 //!  0   4  magic "KSET"
 //!  4   2  algorithm id
 //!  6   2  sig_len
-//!  8  32  signer: key id of a verifying key
+//!  8  32  signer: the key id of the root key
 //! 40   4  seq     previous + 1
 //! 44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
 //! 45   3  zero
@@ -202,6 +206,8 @@ pub struct KeySet<const N: usize> {
     slots: [Option<Entry>; N],
     floor: u32,
     seq: u32,
+    /// The only key a record may be signed by (all zero: none, no record is accepted).
+    root: [u8; KEY_LEN],
 }
 
 impl<const N: usize> KeySet<N> {
@@ -210,12 +216,13 @@ impl<const N: usize> KeySet<N> {
     /// A set that trusts nothing.
     pub const fn empty() -> Self {
         let () = Self::_CAP;
-        KeySet { slots: [None; N], floor: 0, seq: 0 }
+        KeySet { slots: [None; N], floor: 0, seq: 0, root: [0; KEY_LEN] }
     }
 
     /// The set of a device that has applied no record: the embedded key at epoch 0 (none, when it is all zero).
-    pub fn anchor(key: &[u8; KEY_LEN]) -> Self {
+    pub fn anchor(key: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Self {
         let mut s = Self::empty();
+        s.root = *root;
         if !TrustedKeys::is_empty(key) {
             s.slots[0] = Some(Entry { key: *key, id: key_id(SigAlg::CONFIGURED.id(), key), epoch: 0, revoked: false });
         }
@@ -296,7 +303,14 @@ impl<const N: usize> KeySet<N> {
         if !cfg!(feature = "keyset-canary-seq-ignored") && r.seq != self.seq.wrapping_add(1) {
             return Err(Refusal::Sequence);
         }
-        let signer = self.find_verifying(r.signer).ok_or(Refusal::Signer)?;
+        // Canary: a verifying key may sign records too (the state before the root key).
+        let signer = if !TrustedKeys::is_empty(&self.root) && ct_eq(r.signer, &key_id(SigAlg::CONFIGURED.id(), &self.root)) {
+            self.root
+        } else if cfg!(feature = "keyset-canary-root-only") {
+            self.find_verifying(r.signer).ok_or(Refusal::Signer)?
+        } else {
+            return Err(Refusal::Signer);
+        };
         let mut msg = [0u8; RECORD_DOMAIN.len() + RECORD_FIXED_LEN + KEY_LEN];
         let n = RECORD_DOMAIN.len() + r.body.len();
         msg[..RECORD_DOMAIN.len()].copy_from_slice(&RECORD_DOMAIN);
@@ -355,8 +369,8 @@ impl<const N: usize> KeySet<N> {
     /// The set a chain of records leads to from `anchor`, and how it ended: every record is
     /// applied in order, the first refusal ends the replay (the set stands at the last good record).
     /// `each` sees every outcome, the refusal too.
-    pub fn replay(anchor: &[u8; KEY_LEN], chain: &[u8], stored_floor: u32, mut each: impl FnMut(&Outcome)) -> Replay<N> {
-        let mut set = Self::anchor(anchor);
+    pub fn replay(anchor: &[u8; KEY_LEN], root: &[u8; KEY_LEN], chain: &[u8], stored_floor: u32, mut each: impl FnMut(&Outcome)) -> Replay<N> {
+        let mut set = Self::anchor(anchor, root);
         let (mut at, mut applied) = (0usize, 0u32);
         let mut stopped = None;
         while at < chain.len() {

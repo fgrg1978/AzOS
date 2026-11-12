@@ -46,7 +46,7 @@ A record is a signed change of the set. All integers are little endian.
  0   4  magic "KSET"
  4   2  algorithm id (the device's)
  6   2  sig_len
- 8  32  signer: the key id of the verifying key that signed it
+ 8  32  signer: the key id of the root key
 40   4  seq     previous record's + 1 (the first is 1)
 44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
 45   3  zero
@@ -70,16 +70,29 @@ A record is a signed change of the set. All integers are little endian.
   rotation: ADD, move what the old key signed over (see below), then RAISE.
 
 Every record is checked in this order, and any refusal leaves the set as it was:
-shape and algorithm, the sequence number, the signer is a verifying key of the
-current set, its signature, then the op's own rules. A record can never leave
+shape and algorithm, the sequence number, the signer is the root key, its signature, then the op's own rules. A record can never leave
 the set with no verifying key.
 
-The signer is any verifying key. Rotation protects a **planned retirement**
-and a **revoke before use**: a key known compromised is revoked by another. It
-does not protect against a compromised verifying key that acts first: that key
-can ROTATE the owner out in one record (add its own key, raise the floor) and
-owns the set until someone with physical access reflashes. A separate offline
-root key that alone signs records is the next step and needs a decision.
+## The root key
+
+Records are signed by one **root key**, offline and separate from the update
+keys: it signs records and nothing else, and no verifying key (the embedded
+genesis key included) can change the set. The device embeds the root public
+key the way it embeds the update key: `ROOT_PUBKEY_PATH`, else
+`tools/keys/root_pub.bin`. With no root key embedded (the file is absent: all
+zeros) no record is accepted and the set stays the embedded key. A test or
+development build names `tools/keys/test_root_pub.bin`, which
+`tools/sign/gen_test_key.py` generates beside the test keys (git-ignored, the gate
+runs it); a production root is made and kept by the fleet's owner and its
+public half goes in `root_pub.bin`. This tree never holds one.
+
+What it buys: a compromised update key can no longer rotate the owner out, add
+its own successor or revoke the others; it can still sign updates until the
+root revokes it. What it costs: the root's private half must be reachable
+whenever a rotation or revocation is needed, and losing it means the set is
+frozen at what the chain holds. The root key itself cannot be rotated by a
+record (a new root is a reflash). The embedded root is not in the set, so it
+is not subject to the floor or to revocation.
 
 ## Persistence and what rolls back
 
@@ -122,9 +135,9 @@ get an old key back.
   the embedded key alone: a retired or revoked key still signs microcode
   until the unit is reflashed.
 * Revocation is permanent only while the tombstone stands: a floor above the
-  revoked key's epoch drops it, and any verifying signer can then add the same
-  key bytes at a new epoch. Only a verifying signer can, so it is not an attack,
-  but a key that must never return should be revoked, not left to the floor.
+  revoked key's epoch drops it, and the root can then add the same key bytes
+  at a new epoch. Only the root can, so it is not an attack, but a key that must
+  never return should be revoked, not left to the floor.
 
 ## Decision records
 

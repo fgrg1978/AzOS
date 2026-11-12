@@ -100,15 +100,16 @@ config KEY_ROTATION
       /KEYSET.REC on the FAT volume. Each signature names its key id; a key
       verifies while it is not revoked and its key epoch is at or above the
       floor. A record adds a key, adds one and raises the floor (a rotation),
-      revokes a key id, or raises the floor; it is signed by a key that
-      verifies, carries the next sequence number, and cannot leave the set with
+      revokes a key id, or raises the floor; it is signed by the ROOT key
+      alone (an offline key, separate from the update keys, embedded from
+      ROOT_PUBKEY_PATH or tools/keys/root_pub.bin; none embedded, no record is
+      accepted), carries the next sequence number, and cannot leave the set with
       no verifying key. The floor is also held in BOOTMETA (min_key_epoch,
       raise-only), so a chain cut from the volume does not bring a retired key
       back; like the BOOTMETA epoch floor it is CRC-only, and the TPM backend
       does not carry it. Every record accepted or refused is a `key-rotation`
-      decision record. The signer is any verifying key: rotation protects a
-      planned retirement and a revoke before use, not a compromised key that
-      acts first.
+      decision record. A compromised update key cannot change the set; it
+      signs updates until the root revokes it.
       Wired for the update key only: kernel images, update manifests,
       livepatches. Microcode is applied before the volume is mounted and
       keeps the embedded key; the topology, package and index keys are

@@ -26,6 +26,7 @@ keyset-canary-epoch-ignored = ["azos_crypto/keyset-canary-epoch-ignored"]
 keyset-canary-seq-ignored = ["azos_crypto/keyset-canary-seq-ignored"]
 keyset-canary-record-signature = ["azos_crypto/keyset-canary-record-signature"]
 keyset-canary-last-key = ["azos_crypto/keyset-canary-last-key"]
+keyset-canary-root-only = ["azos_crypto/keyset-canary-root-only"]
 keyset-canary-bootmeta-floor = ["azos_crypto/keyset-canary-bootmeta-floor"]
 
 [dev-dependencies]

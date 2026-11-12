@@ -22,15 +22,15 @@ pub const CHAIN_MAX: usize = 4096;
 
 /// The set `chain` leads to from the embedded `anchor`, with the volume's raise-only
 /// `min_key_epoch` applied. Off: the anchor alone, and a chain that is there is reported as ignored.
-pub fn replay<const N: usize>(anchor: &[u8; KEY_LEN], chain: &[u8], stored_floor: u32, each: impl FnMut(&Outcome)) -> Replay<N> {
+pub fn replay<const N: usize>(anchor: &[u8; KEY_LEN], root: &[u8; KEY_LEN], chain: &[u8], stored_floor: u32, each: impl FnMut(&Outcome)) -> Replay<N> {
     if !ROTATION {
         return Replay {
-            set: KeySet::anchor(anchor),
+            set: KeySet::anchor(anchor, root),
             applied: 0,
             stopped: (!chain.is_empty()).then_some((0, Refusal::Disabled)),
         };
     }
-    KeySet::replay(anchor, chain, stored_floor, each)
+    KeySet::replay(anchor, root, chain, stored_floor, each)
 }
 
 /// Apply one record to `set`. Off: refused.

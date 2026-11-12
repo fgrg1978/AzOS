@@ -1181,7 +1181,7 @@ fn a_domain_held_from_nothing_installs_as_before() {
 
 /// A set that holds `A` (the fixtures' signer) and the keys the records add.
 fn key_set(records: &[Vec<u8>]) -> azos_crypto::keyset::KeySet<4> {
-    let mut set = azos_crypto::keyset::KeySet::<4>::anchor(&pubkey());
+    let mut set = azos_crypto::keyset::KeySet::<4>::anchor(&pubkey(), &crate::trust_tests::pk(crate::trust_tests::R));
     for r in records {
         assert_eq!(set.apply(r).result, Ok(()));
     }

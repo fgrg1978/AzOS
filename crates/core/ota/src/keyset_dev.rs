@@ -14,7 +14,7 @@
 //! Every outcome goes to the caller's `each`, which writes the decision record
 //! (this crate does not link the decision log).
 
-use crate::secure_boot::SECURE_BOOT_PUBKEY;
+use crate::secure_boot::{ROOT_PUBKEY, SECURE_BOOT_PUBKEY};
 use crate::trust::{self, CHAIN_MAX};
 use azos_crypto::keyset::{KeySet, Outcome, Refusal};
 use azos_sync::claim::Claim;
@@ -40,7 +40,7 @@ static CHAIN: Claim<[u8; CHAIN_MAX]> = Claim::new([0; CHAIN_MAX]);
 #[must_use]
 pub fn trusted_keys() -> impl azos_crypto::sig::TrustedKeys {
     let held = *SET.lock();
-    held.unwrap_or_else(|| Set::anchor(&SECURE_BOOT_PUBKEY))
+    held.unwrap_or_else(|| Set::anchor(&SECURE_BOOT_PUBKEY, &ROOT_PUBKEY))
 }
 
 /// The chain file's bytes into `out`: how many, `0` for none or no volume.
@@ -82,11 +82,11 @@ fn status_of(set: &Set, applied: u32, stopped: Option<(usize, Refusal)>) -> KeyS
 /// Runs at boot before the first verification; `each` sees every record's outcome.
 pub fn key_set_load(each: &mut dyn FnMut(&Outcome)) -> KeySetStatus {
     let Some(mut chain) = CHAIN.try_acquire() else {
-        return status_of(&Set::anchor(&SECURE_BOOT_PUBKEY), 0, Some((0, Refusal::Busy)));
+        return status_of(&Set::anchor(&SECURE_BOOT_PUBKEY, &ROOT_PUBKEY), 0, Some((0, Refusal::Busy)));
     };
     let n = read_chain(&mut chain[..]);
     let stored = crate::ota_read_boot_meta().min_key_epoch;
-    let r = trust::replay::<KEY_SET_N>(&SECURE_BOOT_PUBKEY, &chain[..n], stored, |o| each(o));
+    let r = trust::replay::<KEY_SET_N>(&SECURE_BOOT_PUBKEY, &ROOT_PUBKEY, &chain[..n], stored, |o| each(o));
     *SET.lock() = Some(r.set);
     status_of(&r.set, r.applied, r.stopped)
 }
@@ -95,13 +95,13 @@ pub fn key_set_load(each: &mut dyn FnMut(&Outcome)) -> KeySetStatus {
 #[must_use]
 pub fn key_set_status() -> KeySetStatus {
     let held = *SET.lock();
-    status_of(&held.unwrap_or_else(|| Set::anchor(&SECURE_BOOT_PUBKEY)), 0, None)
+    status_of(&held.unwrap_or_else(|| Set::anchor(&SECURE_BOOT_PUBKEY, &ROOT_PUBKEY)), 0, None)
 }
 
 /// Apply one record to the set in force and make it durable. The outcome says
 /// what happened; the set and the files change only when it is `Ok`.
 pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Outcome)) -> Outcome {
-    let mut set = { let held = *SET.lock(); held.unwrap_or_else(|| Set::anchor(&SECURE_BOOT_PUBKEY)) };
+    let mut set = { let held = *SET.lock(); held.unwrap_or_else(|| Set::anchor(&SECURE_BOOT_PUBKEY, &ROOT_PUBKEY)) };
     let refuse = |why: Refusal, set: &Set| Outcome { op: 0, seq: 0, key8: 0, floor: set.floor(), result: Err(why) };
     let Some(mut chain) = CHAIN.try_acquire() else {
         let o = refuse(Refusal::Busy, &set);

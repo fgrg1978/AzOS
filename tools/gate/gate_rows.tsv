@@ -811,6 +811,7 @@ keyset: revoked canary	n1	crates/core/topology/** crates/core/ota/** crates/core
 keyset: epoch canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
 keyset: sequence canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
 keyset: record signature canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
+keyset: root-only canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
 keyset: last key canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
 keyset: cut chain canary	n1	crates/fs/** crates/drivers/block/** kernel/src/pstore.rs crates/core/mm/** crates/core/percpu/** crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
 key rotation: kernel check (riscv64)	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**

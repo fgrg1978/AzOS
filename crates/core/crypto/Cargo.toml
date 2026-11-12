@@ -44,6 +44,8 @@ keyset-canary-seq-ignored = []
 keyset-canary-record-signature = []
 # a record may leave the set with no verifying key
 keyset-canary-last-key = []
+# a verifying key may sign records too, not only the root key
+keyset-canary-root-only = []
 # the volume's min_key_epoch does not lift the floor of a cut chain
 keyset-canary-bootmeta-floor = []
 

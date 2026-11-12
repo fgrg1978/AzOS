@@ -65,6 +65,25 @@ fn main() {
         write!(out, "0x{:02x}", b).unwrap();
     }
     writeln!(out, "];").unwrap();
+
+    // The root key of the update key set: ROOT_PUBKEY_PATH, else tools/keys/root_pub.bin
+    // (a production fleet's offline root; absent here, so no record is accepted). Dev and
+    // test builds name tools/keys/test_root_pub.bin.
+    let root_path = env::var("ROOT_PUBKEY_PATH").map(PathBuf::from).unwrap_or_else(|_| {
+        PathBuf::from(&manifest_dir).join("..").join("..").join("..").join("tools").join("keys").join("root_pub.bin")
+    });
+    println!("cargo:rerun-if-env-changed=ROOT_PUBKEY_PATH");
+    let root_watched = if root_path.exists() { Some(root_path.as_path()) } else { root_path.parent() };
+    if let Some(p) = root_watched {
+        println!("cargo:rerun-if-changed={}", p.display());
+    }
+    let root = fs::read(&root_path).unwrap_or_default();
+    write!(out, "#[allow(dead_code)]\npub(crate) const ROOT_PUBKEY_BYTES: &[u8] = &[").unwrap();
+    for (i, b) in root.iter().enumerate() {
+        if i > 0 { write!(out, ", ").unwrap(); }
+        write!(out, "0x{:02x}", b).unwrap();
+    }
+    writeln!(out, "];").unwrap();
 }
 
 include!("release_key.rs");

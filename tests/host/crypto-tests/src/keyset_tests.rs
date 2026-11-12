@@ -25,6 +25,14 @@ const A: u8 = 0x41;
 const B: u8 = 0x42;
 const C: u8 = 0x43;
 const EVIL: u8 = 0x66;
+/// The root key: the only signer of records.
+const R: u8 = 0x52;
+
+/// Who signs a record the test means to be valid: the root, whatever signer the
+/// call names (the tests keep the names for what a record is about); a stranger stays one.
+fn who(s: u8) -> u8 {
+    if s == EVIL { s } else { R }
+}
 
 /// A record signed by `signer`, naming `named` as its signer in the head.
 fn record_as(signer: u8, named: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
@@ -43,7 +51,7 @@ fn record_as(signer: u8, named: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]
 }
 
 fn record(signer: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
-    record_as(signer, signer, seq, op, epoch, operand)
+    record_as(who(signer), who(signer), seq, op, epoch, operand)
 }
 
 fn add(signer: u8, seq: u32, key: u8, epoch: u32) -> Vec<u8> {
@@ -82,7 +90,7 @@ fn trusts<K: TrustedKeys>(keys: &K, who: u8) -> bool {
 }
 
 fn set<const N: usize>() -> KeySet<N> {
-    KeySet::anchor(&pk(A))
+    KeySet::anchor(&pk(A), &pk(R))
 }
 
 fn applied<const N: usize>(s: &mut KeySet<N>, rec: &[u8]) {
@@ -101,7 +109,7 @@ fn the_anchor_is_the_embedded_key_at_epoch_zero() {
     let s = set::<4>();
     assert!(trusts(&s, A) && !trusts(&s, B));
     assert_eq!((s.floor(), s.seq(), s.verifying()), (0, 0, 1));
-    assert!(KeySet::<4>::anchor(&[0; KEY_LEN]).is_empty(), "no embedded key, no trust");
+    assert!(KeySet::<4>::anchor(&[0; KEY_LEN], &pk(R)).is_empty(), "no embedded key, no trust");
     // The array anchor (rotation off) answers the same questions.
     assert!(trusts(&pk(A), A) && !trusts(&pk(A), B) && !trusts(&[0u8; KEY_LEN], A));
 }
@@ -117,8 +125,8 @@ fn a_rotation_adds_the_new_key_and_retires_the_old() {
     assert!(!trusts(&s, A), "the old key is below the floor");
     assert_eq!((s.floor(), s.seq(), s.verifying()), (1, 1, 1));
     // The retired key can no longer change the set.
-    refused(&mut s, &add(A, 2, C, 1), Refusal::Signer);
-    applied(&mut s, &add(B, 2, C, 1));
+    refused(&mut s, &record_as(A, A, 2, Op::Add, 1, &pk(C)), Refusal::Signer);
+    applied(&mut s, &add(A, 2, C, 1));
     assert!(trusts(&s, C));
 }
 
@@ -149,7 +157,7 @@ fn a_revoked_key_verifies_no_more_and_cannot_be_added_back() {
     refused(&mut s, &revoke(A, 3, B), Refusal::Unknown);
     refused(&mut s, &revoke(A, 3, EVIL), Refusal::Unknown);
     // A revoked key does not sign records.
-    refused(&mut s, &add(B, 3, C, 0), Refusal::Signer);
+    refused(&mut s, &record_as(B, B, 3, Op::Add, 0, &pk(C)), Refusal::Signer);
 }
 
 /// Records apply in sequence and only by a verifying key that signed them.
@@ -165,13 +173,30 @@ fn a_record_is_the_next_in_sequence_and_signed_by_a_verifying_key() {
     refused(&mut s, &add(A, 0, C, 0), Refusal::Sequence);
     // A stranger naming itself, and a stranger naming the owner.
     refused(&mut s, &add(EVIL, 2, C, 0), Refusal::Signer);
-    refused(&mut s, &record_as(EVIL, A, 2, Op::Add, 0, &pk(C)), Refusal::Signature);
+    refused(&mut s, &record_as(EVIL, R, 2, Op::Add, 0, &pk(C)), Refusal::Signature);
     // One bit of the signature.
     let mut bad = add(A, 2, C, 0);
     let n = bad.len();
     bad[n - 1] ^= 1;
     refused(&mut s, &bad, Refusal::Signature);
     applied(&mut s, &add(A, 2, C, 0));
+}
+
+/// Only the root key signs records: a key that verifies updates, the genesis key
+/// included, cannot change the set, and a build with no root key accepts none.
+/// **Canary:** `keyset-canary-root-only`.
+#[test]
+fn a_verifying_key_cannot_sign_a_record() {
+    let mut s = set::<4>();
+    refused(&mut s, &record_as(A, A, 1, Op::Add, 0, &pk(B)), Refusal::Signer);
+    refused(&mut s, &record_as(A, A, 1, Op::Rotate, 1, &pk(B)), Refusal::Signer);
+    applied(&mut s, &add(A, 1, B, 0));
+    refused(&mut s, &record_as(B, B, 2, Op::Revoke, 0, &id(A)), Refusal::Signer);
+    // The root's id with a verifying key's signature.
+    refused(&mut s, &record_as(A, R, 2, Op::Raise, 1, &[]), Refusal::Signature);
+    // No root embedded: nothing is accepted, not even a record signed by the key a root would be.
+    let mut none = KeySet::<4>::anchor(&pk(A), &[0; KEY_LEN]);
+    refused(&mut none, &record_as(R, R, 1, Op::Add, 0, &pk(B)), Refusal::Signer);
 }
 
 /// The set is never left empty. **Canary:** `keyset-canary-last-key`.
@@ -261,7 +286,7 @@ fn chain(recs: &[Vec<u8>]) -> Vec<u8> {
 fn a_chain_replays_to_the_set_its_records_lead_to() {
     let c = chain(&[add(A, 1, B, 1), rotate(B, 2, C, 2)]);
     let mut seen = Vec::new();
-    let r = KeySet::<4>::replay(&pk(A), &c, 0, |o| seen.push(*o));
+    let r = KeySet::<4>::replay(&pk(A), &pk(R), &c, 0, |o| seen.push(*o));
     assert_eq!((r.applied, r.stopped), (2, None));
     assert!(trusts(&r.set, C) && !trusts(&r.set, A) && !trusts(&r.set, B));
     assert_eq!((r.set.floor(), r.set.seq()), (2, 2));
@@ -282,38 +307,38 @@ fn a_cut_chain_keeps_the_floor_the_volume_remembers() {
     let full = chain(&[add(A, 1, B, 1), rotate(B, 2, C, 2)]);
     let cut = &full[..add(A, 1, B, 1).len()];
     // Nothing remembered: the cut chain is all the device has, and the genesis key is back.
-    let r = KeySet::<4>::replay(&pk(A), cut, 0, |_| {});
+    let r = KeySet::<4>::replay(&pk(A), &pk(R), cut, 0, |_| {});
     assert!(trusts(&r.set, A) && trusts(&r.set, B));
     // The volume remembers floor 2: both keys of the cut chain are below it.
-    let r = KeySet::<4>::replay(&pk(A), cut, 2, |_| {});
+    let r = KeySet::<4>::replay(&pk(A), &pk(R), cut, 2, |_| {});
     assert!(r.set.is_empty(), "no key of the cut chain is at the floor the volume holds");
     assert!(!trusts(&r.set, A) && !trusts(&r.set, B));
     // And the whole chain, with the same memory, is unaffected.
-    let r = KeySet::<4>::replay(&pk(A), &full, 2, |_| {});
+    let r = KeySet::<4>::replay(&pk(A), &pk(R), &full, 2, |_| {});
     assert!(trusts(&r.set, C));
     // A key added at or above the floor before the cut still verifies.
     let c = chain(&[add(A, 1, B, 1), add(A, 2, C, 2)]);
-    let r = KeySet::<4>::replay(&pk(A), &c, 2, |_| {});
+    let r = KeySet::<4>::replay(&pk(A), &pk(R), &c, 2, |_| {});
     assert!(trusts(&r.set, C) && !trusts(&r.set, A) && !trusts(&r.set, B));
 }
 
 #[test]
 fn a_replay_stops_at_the_first_bad_record_and_says_where_and_why() {
     let first = add(A, 1, B, 1);
-    let forged = record_as(EVIL, A, 2, Op::Add, 1, &pk(C));
+    let forged = record_as(EVIL, R, 2, Op::Add, 1, &pk(C));
     let c = chain(&[first.clone(), forged, add(A, 3, C, 1)]);
     let mut last = None;
-    let r = KeySet::<4>::replay(&pk(A), &c, 0, |o| last = Some(*o));
+    let r = KeySet::<4>::replay(&pk(A), &pk(R), &c, 0, |o| last = Some(*o));
     assert_eq!((r.applied, r.stopped), (1, Some((first.len(), Refusal::Signature))));
     assert!(trusts(&r.set, A) && trusts(&r.set, B) && !trusts(&r.set, C), "the later record is not applied");
     assert_eq!(last.unwrap().result, Err(Refusal::Signature));
     assert_eq!(last.unwrap().numbers()[2], Refusal::Signature.code());
 
     let tail = chain(&[first.clone(), vec![1, 2, 3]]);
-    assert_eq!(KeySet::<4>::replay(&pk(A), &tail, 0, |_| {}).stopped, Some((first.len(), Refusal::Truncated)));
+    assert_eq!(KeySet::<4>::replay(&pk(A), &pk(R), &tail, 0, |_| {}).stopped, Some((first.len(), Refusal::Truncated)));
     let junk = chain(&[first.clone(), vec![0; 64]]);
-    assert_eq!(KeySet::<4>::replay(&pk(A), &junk, 0, |_| {}).stopped, Some((first.len(), Refusal::Format)));
-    assert_eq!(KeySet::<4>::replay(&pk(A), &[], 0, |_| {}).applied, 0);
+    assert_eq!(KeySet::<4>::replay(&pk(A), &pk(R), &junk, 0, |_| {}).stopped, Some((first.len(), Refusal::Format)));
+    assert_eq!(KeySet::<4>::replay(&pk(A), &pk(R), &[], 0, |_| {}).applied, 0);
 }
 
 /// The record tool (`tools/sign/keyset_record.py`) writes what the device parses:

@@ -4,20 +4,21 @@
 """keyset_record.py: sign a record that changes the update key set (Kconfig
 KEY_ROTATION), the other half of `crates/core/crypto/src/keyset.rs`.
 
-    keyset_record.py add    --signer-priv P --seq N --key PUB --epoch E --out F
-    keyset_record.py rotate --signer-priv P --seq N --key PUB --epoch E --out F
-    keyset_record.py revoke --signer-priv P --seq N --key PUB            --out F
-    keyset_record.py raise  --signer-priv P --seq N --epoch E            --out F
+    keyset_record.py add    --root-priv P --seq N --key PUB --epoch E --out F
+    keyset_record.py rotate --root-priv P --seq N --key PUB --epoch E --out F
+    keyset_record.py revoke --root-priv P --seq N --key PUB            --out F
+    keyset_record.py raise  --root-priv P --seq N --epoch E            --out F
     keyset_record.py --self-test
 
-`--signer-priv` is the raw seed of a key that verifies in the device's set (the
-fleet key at first); `--seq` is the last record's number plus one (the device's
+`--root-priv` is the raw seed of the ROOT key, the one the device embeds as its
+root public key (ROOT_PUBKEY_PATH, tools/keys/root_pub.bin): it signs records and
+nothing else, and is kept offline, apart from the update key. `--seq` is the last record's number plus one (the device's
 `ota keys` prints it); `--key` is the raw public key file of the key added or
 revoked. The record file goes to the device (`ota keys apply <path>` on the
 recovery console), which appends it to /KEYSET.REC. ROTATE retires every key
 below its epoch: re-sign the recovery slot first (see
-Documentation/design/key-rotation.md). The fleet's private key is never read
-by anything but its owner's invocation: use tools/keys/test_priv.bin to try it.
+Documentation/design/key-rotation.md). Try it with tools/keys/test_root_priv.bin (tools/sign/gen_test_root_key.py);
+a production root is made and kept by its owner, never in this tree.
 """
 
 import argparse
@@ -58,7 +59,7 @@ def _read_pub(path: str) -> bytes:
 
 def self_test() -> int:
     fixture = Path(__file__).resolve().parents[2] / "tests/host/crypto-tests/fixtures/keyset_record.hex"
-    a, b = sigalg.Signer(bytes([0x41]) * 32), sigalg.Signer(bytes([0x42]) * 32)
+    a, b = sigalg.Signer(bytes([0x52]) * 32), sigalg.Signer(bytes([0x42]) * 32)
     want = bytes.fromhex(fixture.read_text().strip())
     got = record(a, 1, "add", 1, b.public)
     fails = []
@@ -80,13 +81,13 @@ def main() -> int:
         return self_test()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("op", choices=sorted(OPS))
-    p.add_argument("--signer-priv", required=True, help="raw seed of a key that verifies in the device's set")
+    p.add_argument("--root-priv", required=True, help="raw seed of the root key")
     p.add_argument("--seq", type=int, required=True, help="the last record's number plus one")
     p.add_argument("--key", help="public key file: the key added, or revoked")
     p.add_argument("--epoch", type=int, default=0, help="add: the key's epoch; rotate, raise: the new floor")
     p.add_argument("--out", required=True)
     a = p.parse_args()
-    signer = sigalg.signer(Path(a.signer_priv))
+    signer = sigalg.signer(Path(a.root_priv))
     alg_id = sigalg.info(signer.alg)[0]
     if a.op in ("add", "rotate", "revoke") and not a.key:
         p.error(f"{a.op} needs --key")
