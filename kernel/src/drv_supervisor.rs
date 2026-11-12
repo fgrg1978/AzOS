@@ -639,11 +639,23 @@ fn swap(slot: usize) {
         give_up("a task of the swap ended", new);
         return;
     };
+    // What the successor made or took since its start (its init's shared
+    // memory, a pipe) is its own Domain's, which ends with the flip: it becomes
+    // the joined Domain's. An object both already hold cannot become one row.
+    let (Some(own), Some(joined)) = (azos_sched::tid_domain(new), azos_sched::tid_domain(old)) else {
+        give_up("a task of the swap ended", new);
+        return;
+    };
+    if azos_ipc::memobj::memobj_domains_share(own, joined) {
+        give_up("the successor holds a memory object the old server holds", new);
+        return;
+    }
     azos_ipc::cap_store::reset(new);
     if !azos_sched::task_adopt_domain(new, old) {
         give_up("the successor could not join the old server's domain", new);
         return;
     }
+    azos_ipc::memobj::memobj_rekey(own, joined);
     azos_ipc::endpoint::resolve_cache::clear(oi);
     azos_ipc::endpoint::resolve_cache::clear(ni);
     match endpoint_rebind_all(old, new) {

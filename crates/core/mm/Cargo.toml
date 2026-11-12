@@ -322,6 +322,8 @@ memobj-kernel-view-any-owner-canary = []
 memobj-write-first-frame-canary = []
 memobj-refcount-wrap-canary = []
 memobj-holder-per-thread-canary = []
+# Gate canary (ipc-tests memobj): a swap successor's rows keep the key of the Domain it left (memobj_rekey), and nobody's exit releases them.
+memobj-rekey-skipped-canary = []
 # Gate canary (ipc-tests memobj, syscall-tests swap): no Domain is asked whether it pins its memory (pinning_holder), so a real-time holder's object is taken.
 memobj-pin-not-asked-canary = []
 # Gate canary (ipc-tests memobj): the last member forgets another member's record without unmapping it (memobj_release_all).

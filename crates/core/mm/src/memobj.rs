@@ -2792,6 +2792,58 @@ pub fn memobj_exec(tid: u32, old_root: usize) {
     forget_space(key, old_root);
 }
 
+/// Does the Domain `from` hold a reference to an object the Domain `to` holds
+/// too? A live-update swap asks before its successor (`from`) joins the old
+/// server's Domain (`to`): such a pair of holder rows cannot become one (each
+/// may record a mapping, each may count pipe ends), so the swap is refused.
+pub fn memobj_domains_share(from: u32, to: u32) -> bool {
+    let regions = MEMOBJS.lock();
+    regions.regions.iter().filter(|r| r.active).any(|r| {
+        let holds = |k: u32| r.holders.iter().any(|h| h.refs > 0 && h.key == k);
+        holds(from) && holds(to)
+    })
+}
+
+/// The Domain `from` was left for `to` by its only member (a live-update
+/// swap's successor joining the old server's Domain): what it holds, owns and
+/// is charged for becomes `to`'s, mapping records and their spaces included,
+/// so the joined Domain's last member releases it. Without this the rows keep
+/// a key whose Domain has ended and nobody's exit finds them. A row of an
+/// object `to` holds too is left as it is ([`memobj_domains_share`] refuses
+/// that swap first). The object metadata `from`'s ledger carried is charged to
+/// `to`'s, best effort, as the frames are (`task_adopt_domain`).
+///
+/// Canary `memobj-rekey-skipped-canary`: nothing is moved.
+pub fn memobj_rekey(from: u32, to: u32) {
+    if from == to || from == 0 || to == 0 || cfg!(feature = "memobj-rekey-skipped-canary") {
+        return;
+    }
+    let mut charged = 0u32;
+    {
+        let mut regions = MEMOBJS.lock();
+        for r in regions.regions.iter_mut().filter(|r| r.active) {
+            if r.owner_key == from {
+                r.owner_key = to;
+            }
+            if r.charge_key == from {
+                r.charge_key = to;
+                charged += 1;
+            }
+            if r.holders.iter().any(|h| h.refs > 0 && h.key == to) {
+                continue;
+            }
+            for h in r.holders.iter_mut().filter(|h| h.refs > 0 && h.key == from) {
+                h.key = to;
+            }
+        }
+        // Cached answers name the old key.
+        regions.map_epoch += 1;
+    }
+    for _ in 0..charged {
+        let _ = host().meta_charge(to, MEMOBJ_KMEM_BYTES);
+    }
+}
+
 /// Frames the objects charged to the Domain `key` hold now: the pages of each
 /// active region it is charged for, less the pages that are out or in transit
 /// (a page leaves the count when the storm takes it, before it is out). What an
@@ -8272,5 +8324,39 @@ mod tests {
         assert!(candidate(), "nothing of the Domain pins: the storm's");
         memobj_release_all(A);
         assert_eq!(refs(LAYOUT.idx(r)), None);
+    }
+
+    /// **A swap's successor brings what it holds into the Domain it joins.** B,
+    /// in a Domain of its own, makes and maps an object before the flip; the
+    /// rekey makes the object, its row and its record (B's space) the joined
+    /// Domain's, so B still names its mapping there and the Domain's last
+    /// member releases the object. An object both Domains hold is reported
+    /// first, and the swap refuses it.
+    ///
+    /// **Canary.** `memobj-rekey-skipped-canary`: the rows keep the ended
+    /// Domain's key, B no longer finds its mapping and the last member's exit
+    /// leaves the object behind.
+    #[test]
+    fn a_swap_successors_objects_become_the_joined_domains() {
+        let _g = setup();
+        let _h = Hooks::install();
+        azos_sched::shim_set_space(B, ROOT_B);
+        let (from, to) = (holder_key(B).unwrap(), holder_key(A).unwrap());
+        let r = memobj_create_ref(B, 1, MemPerms::ReadWrite).expect("create");
+        assert_eq!(memobj_note_mapping_ref(B, r, sp(ROOT_B), VA, 1, MapAccess::RW), Ok(true));
+        let shared = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+        assert!(!memobj_domains_share(from, to), "nothing both hold yet");
+        memobj_acquire_ref(B, shared).expect("acquire");
+        assert!(memobj_domains_share(from, to), "an object both hold");
+        while memobj_release_ref(B, shared).is_ok() {}
+        memobj_rekey(from, to);
+        let _d = TwoSpaces::new();
+        assert_eq!(memobj_owner(LAYOUT.idx(r)), Some(to), "the joined Domain owns it");
+        assert_eq!(memobj_has_mapping_ref(B, r), Ok(true), "B's record, in B's space, is the Domain's");
+        azos_sched::shim_set_shared(A, Some(true));
+        memobj_release_all(A);
+        azos_sched::shim_set_shared(B, Some(false));
+        memobj_release_all(B);
+        assert_eq!((refs(LAYOUT.idx(r)), refs(LAYOUT.idx(shared))), (None, None), "the last member released both");
     }
 }

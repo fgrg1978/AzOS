@@ -14410,6 +14410,8 @@ host_job host_canary_row "memobj: last release no unmap canary" ipc-tests memobj
     the_last_member_unmaps_a_live_members_mapping_before_the_frames_go
 host_job host_canary_row "memobj: pin not asked canary" ipc-tests memobj-pin-not-asked-canary \
     a_pin_is_the_domains_and_outlives_the_thread_that_took_the_reference
+host_job host_canary_row "memobj: swap rekey skipped canary" ipc-tests memobj-rekey-skipped-canary \
+    a_swap_successors_objects_become_the_joined_domains
 # The exit hook runs for every thread; a Domain's references and charge go with
 # its last member. memobj-release-at-thread-exit-canary: every exit releases them.
 host_job host_canary_row "memobj: release at thread exit canary" ipc-tests memobj-release-at-thread-exit-canary \
