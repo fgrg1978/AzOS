@@ -121,9 +121,10 @@ pub use fastcall::{FastIpcReply, FastIpcWait};
 ///    indexed, and pool slots are recycled — so from that change on, an
 ///    un-reset table is a live inheritance path from a dead task to the next
 ///    occupant of its slot. F4 and F7 are one fix, not two.
-///  * **Shared-memory references.** W3-F1 books shm references per task, so a
-///    task that dies holding one pins the region — and its physical pages —
-///    for the life of the board unless the exit path gives them back.
+///  * **Shared-memory references.** W3-F1 books shm references per Domain, so a
+///    Domain that dies holding one pins the region — and its physical pages —
+///    for the life of the board unless the exit path gives them back, at the
+///    exit of its last member.
 ///
 /// Ordering: the hook fires from `scheduler::task_exit` *before* the task is
 /// marked `Zombie` and long before `do_schedule` frees its pool slot, so
@@ -164,7 +165,8 @@ fn release_all(tid: u32, keep_named_endpoints: bool) {
 
     // Typed Cap<T> table for this task's pool slot.
     cap_store::reset(tid);
-    // Shared-memory references booked against this task.
+    // Shared-memory references booked against this task's Domain: given back
+    // by its last member only.
     memobj::memobj_release_all(tid);
     // Event ports owned by this task (safe now that its IRQ bindings are gone).
     port::port_release_all(tid);

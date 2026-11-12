@@ -14396,6 +14396,12 @@ host_job host_canary_row "memobj: MOVE to a thread canary" ipc-tests memobj-hold
     the_move_receiver_is_the_domain
 host_job host_canary_row "memobj: thread quota canary" ipc-tests memobj-holder-per-thread-canary \
     the_object_quota_is_the_domains
+# The exit hook runs for every thread; a Domain's references and charge go with
+# its last member. memobj-release-at-thread-exit-canary: every exit releases them.
+host_job host_canary_row "memobj: release at thread exit canary" ipc-tests memobj-release-at-thread-exit-canary \
+    a_threads_exit_keeps_the_domains_reference
+host_job host_canary_row "memobj: charge at thread exit canary" ipc-tests memobj-release-at-thread-exit-canary \
+    the_domains_charge_comes_back_once_at_the_last_member
 # The revoke of a MemObj share (cap_store SweptHook -> memobj_warrant_swept).
 # memobj-sweep-no-hook-canary: the sweep does not call the hook, as if boot had not
 # registered it. memobj-sweep-every-domain-canary: the hook takes the holders of

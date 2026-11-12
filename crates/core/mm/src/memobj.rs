@@ -2658,8 +2658,10 @@ impl Reclaim {
 /// there is no live execution context left that could reach those PTEs.
 pub fn memobj_release_all(tid: u32) {
     let key = holder_key(tid);
-    // A Domain's references go with its last member, never with a thread's exit.
-    if host().domain_shared(tid) {
+    // A Domain's references go with its last member, never with a thread's
+    // exit. Canary `memobj-release-at-thread-exit-canary`: every exit gives
+    // them back.
+    if host().domain_shared(tid) && !cfg!(feature = "memobj-release-at-thread-exit-canary") {
         return;
     }
     // A pipe's ends the Domain still holds go first: its peers must see end of
@@ -5185,6 +5187,28 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), Some(2), "a thread's exit released the Domain's references");
         drop(t);
         memobj_release_all(A);
+        assert_eq!(refs(LAYOUT.idx(r)), None);
+    }
+
+    /// **The Domain's charge comes back once, with its last member.** A makes a
+    /// two-page object and B, a thread of its Domain, takes a reference. B's exit
+    /// returns nothing; A's, the last, returns the two frames, once.
+    ///
+    /// **Canary.** `memobj-release-at-thread-exit-canary`: B's exit releases the
+    /// Domain's references and the frames go back while A still holds the object.
+    #[test]
+    fn the_domains_charge_comes_back_once_at_the_last_member() {
+        let _g = setup();
+        let before = azos_sched::shim_charged(A);
+        let r = memobj_create_ref(A, 2, MemPerms::ReadWrite).expect("create");
+        assert_eq!(azos_sched::shim_charged(A), before + 2, "the frames are the Domain's");
+        let t = Thread::of(B, A);
+        memobj_acquire_ref(B, r).expect("acquire");
+        memobj_release_all(B);
+        assert_eq!(azos_sched::shim_charged(A), before + 2, "a thread's exit gave the charge back");
+        drop(t);
+        memobj_release_all(A);
+        assert_eq!(azos_sched::shim_charged(A), before, "the last member returns it, once");
         assert_eq!(refs(LAYOUT.idx(r)), None);
     }
 
