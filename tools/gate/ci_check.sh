@@ -14916,6 +14916,14 @@ host_job host_canary_row "decisions: receipt builder origin canary" decisions-te
     receipt_builder_keeps_the_image_and_the_row
 host_job host_canary_row "decisions: receipt wrapper canary" decisions-tests receipt-wrapper-diverges-canary \
     receipt_wrappers_write_what_the_builder_writes
+# The package install records name their signer and writer with RECEIPT_PROVENANCE
+# on (receipt-package-skip-fill-canary: they name neither) and leave them clear
+# with it off (receipt-package-leak-canary: named anyway).
+host_job host_feature_row "pkg: receipt provenance on" pkg-tests receipt-provenance receipt_package
+host_job host_canary_row "pkg: receipt signer canary" pkg-tests receipt-provenance,receipt-package-skip-fill-canary \
+    receipt_package_names_its_signer_and_writer
+host_job host_canary_row "pkg: receipt provenance off canary" pkg-tests receipt-package-leak-canary \
+    receipt_package_leaves_signer_and_writer_clear_when_off
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back

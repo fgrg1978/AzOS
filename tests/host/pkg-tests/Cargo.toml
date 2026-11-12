@@ -48,6 +48,9 @@ pkg-mark-canary = ["azos_pkg/pkg-mark-canary"]
 pkg-bank-canary = ["azos_pkg/pkg-bank-canary"]
 pkg-unreadable-canary = ["azos_pkg/pkg-unreadable-canary"]
 pkg-floor-forget-canary = ["azos_pkg/pkg-floor-forget-canary"]
+receipt-provenance = ["azos_pkg/receipt-provenance"]
+receipt-package-skip-fill-canary = ["azos_pkg/receipt-package-skip-fill-canary"]
+receipt-package-leak-canary = ["azos_pkg/receipt-package-leak-canary"]
 neverallow-canary = ["azos_topology/neverallow-canary"]
 # The whole-system update's own canaries (included from the OTA crate by
 # `azos_packages`): the signature / a part's hash is not checked, and the

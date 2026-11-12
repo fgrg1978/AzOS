@@ -19,6 +19,21 @@ use crate::admit::Admitted;
 use crate::verify::Verified;
 use crate::Refusal;
 
+/// Package install records' writer sites (`ProvenanceRecord::site`).
+const SITE_INSTALL: u8 = 1;
+const SITE_INDEX: u8 = 2;
+
+/// The signer (1-based topology index, 0 none) and the writer of a package
+/// record, when the build captures them (Kconfig `RECEIPT_PROVENANCE`).
+fn name_signer(p: &mut ProvenanceRecord, signer: u64, site: u8) {
+    if (azos_decision::PROVENANCE && !cfg!(feature = "receipt-package-skip-fill-canary")) || cfg!(feature = "receipt-package-leak-canary") {
+        if signer != 0 {
+            p.set_row(p.topology_row_id, signer as u16);
+        }
+        p.set_site(site);
+    }
+}
+
 /// The record of package `id` admitted: `rows` rows from `images` images,
 /// signer `signer_index` of the topology.
 pub fn admitted(v: &Verified<'_, '_>, a: &Admitted, clock_ns: u64) -> ProvenanceRecord {
@@ -28,9 +43,10 @@ pub fn admitted(v: &Verified<'_, '_>, a: &Admitted, clock_ns: u64) -> Provenance
         a.rows as u32,
         [v.meta.images().len() as u64, v.signer_index as u64 + 1, 0],
     );
-    p.image_hash_prefix = id_prefix(&v.id);
-    p.topology_row_id = a.first_row as u32 + 1;
-    p.clock_ns = clock_ns;
+    p.set_image(id_prefix(&v.id));
+    p.set_row(a.first_row as u32 + 1, 0);
+    p.set_clock(clock_ns);
+    name_signer(&mut p, v.signer_index as u64 + 1, SITE_INSTALL);
     p
 }
 
@@ -39,8 +55,9 @@ pub fn admitted(v: &Verified<'_, '_>, a: &Admitted, clock_ns: u64) -> Provenance
 /// topology index plus one of the signer that matched, 0 for none.
 pub fn refused(id: &[u8; 32], signer: u64, r: &Refusal, clock_ns: u64) -> ProvenanceRecord {
     let mut p = ProvenanceRecord::new(Rule::PackageInstall as u8, Verdict::Refuse as u8, 0, [0, signer, r.code()]);
-    p.image_hash_prefix = id_prefix(id);
-    p.clock_ns = clock_ns;
+    p.set_image(id_prefix(id));
+    p.set_clock(clock_ns);
+    name_signer(&mut p, signer, SITE_INSTALL);
     p
 }
 
@@ -61,8 +78,9 @@ pub fn index_accepted(ix: &crate::index::Index<'_, '_>, clock_ns: u64) -> Proven
         ix.signer_index as u32 + 1,
         [ix.entries as u64, ix.serial as u64, 0],
     );
-    p.image_hash_prefix = id_prefix(&ix.digest);
-    p.clock_ns = clock_ns;
+    p.set_image(id_prefix(&ix.digest));
+    p.set_clock(clock_ns);
+    name_signer(&mut p, ix.signer_index as u64 + 1, SITE_INDEX);
     p
 }
 
@@ -90,6 +108,7 @@ pub fn index_recovered(ix: &crate::index::Index<'_, '_>, clock_ns: u64) -> Prove
 /// index's serial (0: none).
 pub fn index_event(signer: u32, detail: u64, serial: u32, event: crate::index::MarkEvent, clock_ns: u64) -> ProvenanceRecord {
     let mut p = ProvenanceRecord::new(Rule::PackageIndex as u8, Verdict::Refuse as u8, signer, [detail, serial as u64, event as u64]);
-    p.clock_ns = clock_ns;
+    p.set_clock(clock_ns);
+    name_signer(&mut p, signer as u64, SITE_INDEX);
     p
 }
