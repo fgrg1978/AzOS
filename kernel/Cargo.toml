@@ -466,6 +466,9 @@ canary-runtime = ["azos_syscall/canary-runtime"]
 lx-postreloc = ["lx-server", "azos_syscall/lx-postreloc"]
 # Kconfig LX_MODULE_MAP_PER_ID: VERIFY admits only what an admitted device justifies.
 lx-map-per-id = ["lx-server", "azos_syscall/lx-map-per-id"]
+# Gate canary only: with the option on, a module the map lists is admitted whatever
+# the admitted devices want; the row that must refuse an unjustified leaf goes red.
+lx-unjustified-canary = ["lx-map-per-id", "azos_syscall/module-unjustified-canary"]
 # Gate canary only: the same kernel with `DOMAIN_MODULE_VERIFY` granting a
 # token for ANY bytes under a listed name (the digest compare skipped). The
 # tamper row must fail with it: `lx: module tamper refused` passes only if

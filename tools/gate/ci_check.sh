@@ -13861,6 +13861,11 @@ host_job host_canary_row "lx: mismatch ends the server canary (host)" lx-loader-
     a_digest_mismatch_ends_the_server_task
 host_job host_canary_row "lx: unlisted module canary (host)" syscall-tests module-unlisted-canary \
     a_ko_outside_the_table_is_refused
+# VERIFY also asks what the hardware present justifies (Kconfig
+# LX_MODULE_MAP_PER_ID): the canary admits a listed module whatever the admitted
+# devices want, so the refusal of a leaf no device wants must fail alone.
+host_job host_canary_row "lx: unjustified module canary (host)" syscall-tests module-unjustified-canary \
+    a_module_no_admitted_device_justifies_is_refused
 # POSIX pipe (azos_bytepipe): each canary breaks one of the four emulation
 # points, or the recovery of a lock a dying process owned, and requires exactly
 # its test to fail.

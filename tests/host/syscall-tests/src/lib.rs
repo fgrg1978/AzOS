@@ -208,6 +208,10 @@ pub mod trace_ctl;
 // file, and its exit release.
 #[path = "../../../../crates/core/syscall/src/module_tokens.rs"]
 pub mod module_tokens;
+// The pure justification `DOMAIN_MODULE_VERIFY` adds with Kconfig
+// `LX_MODULE_MAP_PER_ID`, the real file.
+#[path = "../../../../crates/core/syscall/src/module_map.rs"]
+pub mod module_map;
 // The module window (`SYS_MO_MAP` with `MAP_FIXED_NOREPLACE`), the real
 // file: `handlers.rs` names `crate::module_window`.
 #[path = "../../../../crates/core/syscall/src/module_window.rs"]
@@ -317,6 +321,66 @@ mod module_table_tests {
         let mut flipped = B;
         flipped[31] ^= 1;
         assert_eq!(verdict(TABLE, b"XZ_DEC.KO", &flipped), Verdict::DigestNotInTable);
+    }
+}
+
+#[cfg(test)]
+mod module_map_tests {
+    use crate::module_map::{justified, Row};
+
+    /// The shape `tools/build/module_hashes.py` writes, dependencies first: two
+    /// USB leaves sharing a library over the base, a net leaf over the base, a
+    /// test leaf with no dependency, and a module nobody names.
+    const MAP: &[Row] = &[
+        ("LXBASE.KO", "-", &[]),
+        ("LIB.KO", "-", &["LXBASE.KO"]),
+        ("HID_X.KO", "usb", &["LIB.KO"]),
+        ("HID_Y.KO", "usb", &["LXBASE.KO"]),
+        ("NET_A.KO", "net", &["LXBASE.KO"]),
+        ("LXTEST.KO", "lxskel", &[]),
+        ("STRAY.KO", "-", &[]),
+    ];
+
+    /// A leaf an admitted device wants, and what it needs, are admitted; a
+    /// leaf nothing wants, another class's leaf, a module nobody names and a
+    /// name the map does not list are not. Canary `module-unjustified-canary`
+    /// (a listed module is admitted whatever the devices say): the refusals
+    /// below go red.
+    #[test]
+    fn a_module_no_admitted_device_justifies_is_refused() {
+        assert!(justified(MAP, "usb", &["HID_X.KO"], "HID_X.KO"), "the wanted leaf");
+        assert!(!justified(MAP, "usb", &["HID_X.KO"], "HID_Y.KO"), "a leaf of the class no device wants was admitted");
+        assert!(!justified(MAP, "usb", &[], "HID_X.KO"), "with no admitted device nothing is justified");
+        assert!(!justified(MAP, "usb", &["NET_A.KO"], "NET_A.KO"), "a leaf of another class counts for this one");
+        assert!(!justified(MAP, "usb", &["HID_X.KO"], "STRAY.KO"), "a module no leaf needs was admitted");
+        assert!(!justified(MAP, "usb", &["HID_X.KO"], "GONE.KO"), "a name outside the map was admitted");
+        assert!(!justified(MAP, "usb", &["GONE.KO"], "GONE.KO"));
+        assert!(!justified(MAP, "net", &["HID_X.KO"], "HID_X.KO"), "a leaf wanted under the wrong class was admitted");
+    }
+
+    /// What a wanted leaf needs is admitted, through any number of levels,
+    /// and nothing it does not need.
+    #[test]
+    fn what_a_wanted_leaf_needs_is_admitted_through_every_level() {
+        for dep in ["LIB.KO", "LXBASE.KO"] {
+            assert!(justified(MAP, "usb", &["HID_X.KO"], dep), "{dep} is a dependency of HID_X.KO");
+        }
+        assert!(justified(MAP, "usb", &["HID_Y.KO"], "LXBASE.KO"));
+        assert!(!justified(MAP, "usb", &["HID_Y.KO"], "LIB.KO"), "HID_Y.KO does not need LIB.KO");
+        assert!(justified(MAP, "usb", &["HID_X.KO", "HID_Y.KO"], "HID_Y.KO"), "two devices, two leaves");
+        assert!(justified(MAP, "lxskel", &["LXTEST.KO"], "LXTEST.KO"), "a leaf with no dependency");
+    }
+
+    /// A dependency cycle the build refuses must still terminate, and a map
+    /// longer than the closure's table justifies nothing.
+    #[test]
+    fn a_cycle_ends_and_an_oversized_map_admits_nothing() {
+        const CYCLE: &[Row] = &[("A.KO", "x", &["B.KO"]), ("B.KO", "-", &["A.KO"])];
+        assert!(justified(CYCLE, "x", &["A.KO"], "B.KO"));
+        assert!(!justified(CYCLE, "y", &["A.KO"], "B.KO"));
+        let names: Vec<&'static str> = (0..crate::module_map::MAX_MODULES + 1).map(|i| &*Box::leak(format!("M{i}.KO").into_boxed_str())).collect();
+        let big: Vec<Row> = names.iter().map(|n| (*n, "x", &[] as &[&str])).collect();
+        assert!(!justified(&big, "x", &[names[0]], names[0]), "an oversized map admitted a module");
     }
 }
 

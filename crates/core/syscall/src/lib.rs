@@ -131,6 +131,9 @@ pub mod module_tokens;
 /// The build-time digest of a module's relocated text (host-tested).
 #[cfg(feature = "lx-loader")]
 pub mod module_postreloc;
+/// Which modules an admitted device justifies (host-tested).
+#[cfg(feature = "lx-map-per-id")]
+pub mod module_map;
 // Without the Robot domain: what the motor and robot-sensor syscalls see in
 // place of the robot crates (see the module doc).
 #[cfg(not(feature = "use-robot"))]

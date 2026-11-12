@@ -41,6 +41,14 @@
 //!    (`module_postreloc::outcome`; the supervisor decides about a restart). No thread can run a byte of it before
 //!    the digest has matched.
 //!
+//! 4. With Kconfig `LX_MODULE_MAP_PER_ID` VERIFY also asks what the hardware
+//!    present justifies. A class server may verify a leaf of its class that
+//!    an admitted device of that class matched (`Bus::linux_modules_wanted`),
+//!    and what those leaves depend on (`MODULE_MAP`, `module_map.rs`); any
+//!    other module, listed or not, is refused with a recorded refusal. The
+//!    caller's class is its topology row's `lx_class`: a task with none
+//!    justifies nothing.
+//!
 //! **Residual risk with the option off.** The digest covers the input bytes,
 //! not the relocated text: a server that is already compromised can write any
 //! code into the range between steps 1 and 2, bounded to one module's worth
@@ -57,6 +65,8 @@ use azos_abi::syscall_nr::MODULE_MAX_BYTES;
 use azos_drv_sys::kprintln;
 use azos_arch::{ArchPlatform, ARCH};
 
+#[cfg(feature = "lx-map-per-id")]
+use crate::module_map;
 use crate::module_postreloc::{self, Outcome, Verdict as Reloc};
 use crate::module_tokens::Verdict;
 
@@ -80,6 +90,11 @@ compile_error!("lx-loader: no module digest table for this ISA (tools/build/modu
 include!(concat!(env!("AZOS_OUT"), "/build/module_hashes.rs"));
 
 // `MODULE_POSTRELOC: &[module_postreloc::Row]`, in the same generated file.
+
+/// Most leaves one class server's admitted devices may want at once; more are
+/// not justified (a module left out is a module refused).
+#[cfg(feature = "lx-map-per-id")]
+const MAX_LEAVES: usize = 16;
 
 /// Kconfig `LX_MODULE_POSTRELOC_DIGEST` (cargo feature `lx-postreloc`).
 const POSTRELOC: bool = cfg!(feature = "lx-postreloc");
@@ -158,6 +173,26 @@ pub fn caller_holds_token() -> bool {
     TOKENS.lock().live_of(azos_sched::current_task_tid()) > 0
 }
 
+/// Does an admitted device justify `name` for the class server `tid` is
+/// (Kconfig `LX_MODULE_MAP_PER_ID`)? A task whose row names no class is
+/// justified for nothing.
+#[cfg(feature = "lx-map-per-id")]
+fn device_justifies(tid: u32, name: &[u8]) -> bool {
+    let row = crate::natfork::row_of(tid);
+    let class = row.zip(azos_topology::get()).and_then(|(r, t)| t.tasks().get(r)).map_or("", |t| t.lx_class.as_str());
+    let Ok(name) = core::str::from_utf8(name) else { return false };
+    if class.is_empty() {
+        return false;
+    }
+    let mut wanted = [azos_drv_bus::hwbus::Name::EMPTY; MAX_LEAVES];
+    let n = azos_drv_bus::hwbus::with(|b| b.linux_modules_wanted(class, &mut wanted));
+    let mut leaves = [""; MAX_LEAVES];
+    for (l, w) in leaves.iter_mut().zip(&wanted[..n]) {
+        *l = w.as_str();
+    }
+    module_map::justified(MODULE_MAP, class, &leaves[..n], name)
+}
+
 /// `DOMAIN_MODULE_VERIFY`: see `azos_abi::syscall_nr::DOMAIN_MODULE_VERIFY`.
 pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i64 {
     if len == 0 || len > MODULE_MAX_BYTES || name_len == 0 || name_len as usize > NAME_MAX {
@@ -212,6 +247,18 @@ pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i6
             }
             return err(Status::Refused);
         }
+    }
+
+    #[cfg(feature = "lx-map-per-id")]
+    if !device_justifies(tid, name) {
+        let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
+        if prior < 8 {
+            azos_drv_sys::kwarn!(
+                "[LX] module verify REFUSED: tid {} {} no admitted device of the caller's class justifies it (refusal {} RECORDED)",
+                tid, core::str::from_utf8(name).unwrap_or("?"), prior + 1
+            );
+        }
+        return err(Errno::EPERM);
     }
 
     let page = azos_arch::PAGE_SIZE as u64;
