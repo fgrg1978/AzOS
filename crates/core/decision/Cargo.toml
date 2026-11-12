@@ -9,16 +9,20 @@ description = "Explainable decision records (Kconfig DECISION_RECORDS_DEV, DECIS
 [dependencies]
 azos_common = { workspace = true }
 azos_limits = { workspace = true }
-azos_records = { workspace = true }
-azos_seclog = { workspace = true }
+azos_records = { workspace = true, optional = true }
+azos_seclog = { workspace = true, optional = true }
 
 [features]
 # Kernel feature `decisions` (Kconfig DECISION_RECORDS_DEV): the ring.
-on = []
+on = ["dep:azos_records"]
 # Kernel feature `decisions-durable` (Kconfig DECISION_REFUSALS_DURABLE): a
 # refusal also goes to the durable sink. Independent of `on`. Neither feature:
 # `record` compiles to nothing.
 durable = []
+# The security copy (Kconfig SEC_LOG decides at run time whether a ring takes
+# it): the record substrate and the sealed log, both on 64-bit atomics. The
+# kernel always builds it; AzOS-micro, through azos_topology, never does.
+security = ["dep:azos_records", "dep:azos_seclog"]
 # Host canary (decisions-tests), never in a real build: a memory kill writes no record.
 mem-kill-unrecorded-canary = []
 # Host canary (decisions-tests `seclog`), never in a real build: no record is

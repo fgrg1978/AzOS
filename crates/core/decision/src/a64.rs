@@ -5,8 +5,8 @@
 //! Targets with 64-bit atomics use the core type, unchanged. AzOS-micro
 //! (riscv32imac) has none, so there the same three operations the ring, the
 //! journal and the counters use (`load`, `store`, `fetch_add`) run
-//! under one spin flag. The micro image builds this crate without `on` and
-//! `durable`, so no path of it takes the flag in interrupt context; the flag
+//! under one spin flag. The micro image builds this crate without `on`,
+//! `durable` and `security`, so no path of it takes the flag in interrupt context; the flag
 //! only keeps the type honest (a 64-bit read is never torn).
 
 #[cfg(target_has_atomic = "64")]

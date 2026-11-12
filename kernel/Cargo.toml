@@ -1477,7 +1477,7 @@ azos_robot_bench = { workspace = true, optional = true }
 azos_trace     = { workspace = true }
 azos_ktest     = { workspace = true, optional = true }
 azos_chaos     = { workspace = true }
-azos_decision  = { workspace = true }
+azos_decision  = { workspace = true, features = ["security"] }
 azos_inspect   = { workspace = true, optional = true }
 azos_tpm       = { workspace = true, optional = true }
 azos_rtc       = { workspace = true, optional = true }

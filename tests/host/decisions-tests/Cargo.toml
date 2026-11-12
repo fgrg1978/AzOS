@@ -11,8 +11,9 @@ description = "Host-side tests for the Decisions object: the interface and its c
 [dependencies]
 azos_idl = { path = "../../../crates/core/idl" }
 azos_decisions = { path = "../../../userspace/lib/decisions" }
-# `durable`: the refusals under test go down the durable path, as in every preset.
-azos_decision = { path = "../../../crates/core/decision", features = ["durable"] }
+# `durable`: the refusals under test go down the durable path, as in every preset;
+# `security`: the security copy, which every kernel build has.
+azos_decision = { path = "../../../crates/core/decision", features = ["durable", "security"] }
 # The substrate the ring is (read back by `ring_` tests).
 azos_records = { path = "../../../crates/core/records", optional = true }
 azos_seclog = { path = "../../../crates/core/seclog", optional = true, default-features = false }
