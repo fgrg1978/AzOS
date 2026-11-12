@@ -18,6 +18,10 @@ canary-phase = ["azos_nvme/canary-phase"]
 canary-prp = ["azos_nvme/canary-prp"]
 canary-nlb = ["azos_nvme/canary-nlb"]
 canary-full = ["azos_nvme/canary-full"]
+canary-vwc-flush = ["azos_nvme/canary-vwc-flush"]
+canary-free-before-rdy = ["azos_nvme/canary-free-before-rdy"]
+canary-copy-span = ["azos_nvme/canary-copy-span"]
+canary-ring-while-resetting = ["azos_nvme/canary-ring-while-resetting"]
 
 [profile.release]
 overflow-checks = true

@@ -29,3 +29,12 @@ canary-prp = []
 canary-nlb = []
 # Full and empty confused: `sq_full` is `tail == head`.
 canary-full = []
+# A Flush answered Invalid Opcode is "nothing to flush" even when the
+# controller declared a volatile write cache.
+canary-vwc-flush = []
+# The pages are given back without waiting for `CSTS.RDY` to drop.
+canary-free-before-rdy = []
+# `copy_out` does not check that the span lies inside the slot.
+canary-copy-span = []
+# A submission rings its doorbell while the controller is being reset.
+canary-ring-while-resetting = []

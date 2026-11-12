@@ -14,6 +14,7 @@ azos_dma = { path = "../../../crates/drivers/dma" }
 [features]
 map-failed-frees-canary = ["azos_dma/map-failed-frees-canary"]
 ir-assumed-canary = ["azos_dma/ir-assumed-canary"]
+write-no-sync-canary = ["azos_dma/write-no-sync-canary"]
 
 [profile.release]
 overflow-checks = true

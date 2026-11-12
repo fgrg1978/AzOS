@@ -188,3 +188,34 @@ pub unsafe fn sync_for_device(domain: &dyn DmaDomain, va: usize, len: usize, dir
 pub unsafe fn sync_for_cpu(domain: &dyn DmaDomain, va: usize, len: usize, dir: Direction) {
     unsafe { sync_for_cpu_with(&Installed, domain, va, len, dir) }
 }
+
+/// [`write_for_device`] over `m`.
+///
+/// # Safety
+/// `[va, va + len)` must be mapped kernel memory.
+pub unsafe fn write_for_device_with(
+    m: &dyn Maintain,
+    domain: &dyn DmaDomain,
+    va: usize,
+    len: usize,
+    dir: Direction,
+    write: impl FnOnce(),
+) {
+    write();
+    if cfg!(feature = "write-no-sync-canary") {
+        return;
+    }
+    unsafe { sync_for_device_with(m, domain, va, len, dir) }
+}
+
+/// The CPU stores into `[va, va + len)` (`write`) and hands it to the device
+/// of `domain` for a transfer of `dir`, as one step: on a non-coherent domain
+/// the stores sit in the CPU's cache as dirty lines, and a later eviction
+/// would write them over what the device stored there. For a buffer the CPU
+/// clears before the device is started (a queue page, again after a reset).
+///
+/// # Safety
+/// `[va, va + len)` must be mapped kernel memory.
+pub unsafe fn write_for_device(domain: &dyn DmaDomain, va: usize, len: usize, dir: Direction, write: impl FnOnce()) {
+    unsafe { write_for_device_with(&Installed, domain, va, len, dir, write) }
+}

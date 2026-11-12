@@ -452,3 +452,74 @@ fn shutdown_timeout_is_rtd3e_clamped() {
     assert_eq!(shutdown_timeout_ms(u32::MAX, 5_000), RTD3E_CAP_MS, "never past the cap");
     assert_eq!(shutdown_timeout_ms(u32::MAX, 90_000), 90_000, "a floor above the cap stands");
 }
+
+// ── Driver policy ───────────────────────────────────────────────────────
+
+/// **Discriminates.** NVME-L1. Canary: `canary-vwc-flush`.
+#[test]
+fn a_flush_answered_invalid_opcode_is_nothing_to_flush_only_without_a_volatile_cache() {
+    assert!(!answers_none(CmdKind::Flush, STATUS_INVALID_OPCODE, true), "a cache that was declared must be flushed");
+    assert!(answers_none(CmdKind::Flush, STATUS_INVALID_OPCODE, false));
+    assert!(answers_none(CmdKind::Discard, STATUS_INVALID_OPCODE, true), "Dataset Management is optional");
+    assert!(!answers_none(CmdKind::Data, STATUS_INVALID_OPCODE, false));
+    assert!(!answers_none(CmdKind::Flush, 0x004, false), "another status is not the opcode answer");
+}
+
+/// A controller whose `RDY` drops after `after` polls.
+struct Ctrl<'a> {
+    rdy: &'a std::cell::Cell<bool>,
+    polls: u32,
+    after: u32,
+    budget: u32,
+}
+
+impl Quiesce for Ctrl<'_> {
+    fn disable(&mut self) {}
+    fn stopped(&mut self) -> bool {
+        for _ in 0..self.budget {
+            self.polls += 1;
+            if self.polls >= self.after {
+                self.rdy.set(false);
+            }
+            if !self.rdy.get() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// **Discriminates.** NVME-M1: the pages go back only after `RDY` is 0; a
+/// controller that never confirms keeps them. Canary: `canary-free-before-rdy`.
+#[test]
+fn pages_are_freed_only_after_rdy_dropped() {
+    let rdy = std::cell::Cell::new(true);
+    let mut c = Ctrl { rdy: &rdy, polls: 0, after: 5, budget: 10 };
+    let mut freed_while_ready = None;
+    let ok = quiesce_then_free(&mut c, || freed_while_ready = Some(rdy.get()));
+    assert!(ok);
+    assert_eq!(freed_while_ready, Some(false), "no free before RDY==0");
+
+    let rdy = std::cell::Cell::new(true);
+    let mut stuck = Ctrl { rdy: &rdy, polls: 0, after: 50, budget: 10 };
+    let mut freed = false;
+    assert!(!quiesce_then_free(&mut stuck, || freed = true));
+    assert!(!freed, "a controller that did not confirm may still write the pages: leak them");
+}
+
+/// **Discriminates.** NVME-L3. Canary: `canary-copy-span`.
+#[test]
+fn a_copy_out_span_must_lie_inside_the_slot() {
+    assert!(span_fits(0, 4096, 4096));
+    assert!(span_fits(4096, 0, 8192));
+    assert!(!span_fits(4096, 1, 4096));
+    assert!(!span_fits(usize::MAX, 2, 4096), "off + len overflows");
+}
+
+/// **Discriminates.** NVME-L2. Canary: `canary-ring-while-resetting`.
+#[test]
+fn no_doorbell_is_rung_while_the_controller_is_being_reset() {
+    assert!(may_ring(false, true));
+    assert!(!may_ring(true, true));
+    assert!(!may_ring(false, false));
+}

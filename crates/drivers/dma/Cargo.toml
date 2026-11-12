@@ -31,3 +31,5 @@ park-drop-canary = []
 map-failed-frees-canary = []
 # Host canary (tests/host/dma-tests): interrupts count as confined without remapping.
 ir-assumed-canary = []
+# Host canary (tests/host/dma-tests): the CPU's stores into a buffer it hands to the device are not synced.
+write-no-sync-canary = []

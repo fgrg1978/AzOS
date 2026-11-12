@@ -71,9 +71,11 @@
 //!   never reused.
 //! * **FUA, Flush, Dataset Management.** Force Unit Access is a bit of the
 //!   Write command, so it is native. A Flush the controller answers
-//!   `Invalid Opcode` (no volatile cache) is reported `Unsupported`, which the
-//!   layer treats as nothing-to-flush for a `PREFLUSH` and refuses to call
-//!   durable for an explicit flush. Discard is a Dataset Management
+//!   `Invalid Opcode` is reported `Unsupported` only when it declared no
+//!   volatile write cache (`azos_nvme::answers_none`): the layer treats that
+//!   as nothing-to-flush for a `PREFLUSH` and refuses to call it durable for
+//!   an explicit flush; from a controller that declared a cache it is an I/O
+//!   error. Discard is a Dataset Management
 //!   deallocate of one range, offered only where `ONCS` says the controller
 //!   has the command.
 //!
@@ -421,16 +423,27 @@ fn alloc_page(dma: &dyn DmaDomain, dma_mask: u64) -> Result<(usize, u64), NvmeEr
     // SAFETY: a page the allocator just handed out, mapped in the kernel's
     // direct map; nothing else refers to it.
     unsafe {
-        core::ptr::write_bytes(va as *mut u8, 0, PAGE);
         if ALLOCATED_N < MAX_PAGES {
             ALLOCATED[ALLOCATED_N] = pa;
             ALLOCATED_N += 1;
         }
     }
-    // The zeroes reach RAM and no line of the page stays in the cache: a
-    // dirty one evicted later would overwrite what the controller wrote.
-    for_device(dma, va, PAGE, Direction::Bidirectional);
+    zero_for_device(dma, va);
     Ok((va, pa as u64))
+}
+
+/// Clear the queue page at `va` and hand it to the controller: the zeroes
+/// reach RAM and no line of the page stays in the cache, since a dirty one
+/// evicted later would overwrite what the controller wrote. Also for a page
+/// cleared again by a reset.
+fn zero_for_device(dma: &dyn DmaDomain, va: usize) {
+    // SAFETY: a page `alloc_page` took, mapped in the direct map for as long
+    // as the driver is up, and the controller is not touching it.
+    unsafe {
+        azos_dma::cache::write_for_device(dma, va, PAGE, Direction::Bidirectional, || {
+            core::ptr::write_bytes(va as *mut u8, 0, PAGE)
+        })
+    }
 }
 
 /// Hand `[va, va + len)` of a page [`alloc_page`] took to the controller for a
@@ -598,17 +611,31 @@ pub fn attach<C: ConfigSpace, R: QueueRoute>(
     }
     let r = attach_inner(cfg, info, window, route, dma_mask, cpus);
     if r.is_err() {
-        // SAFETY: bring-up is single-threaded; stop the controller before
-        // its queue pages go back to the allocator.
-        unsafe {
-            if DEV.bar != 0 {
-                wr32(DEV.bar, proto::REG_CC, 0);
-            }
-        }
         READY.store(false, Ordering::Release);
-        free_pages();
+        // SAFETY: bring-up is single-threaded.
+        let (bar, ready_ms) = unsafe { (DEV.bar, DEV.ready_ms) };
+        if bar == 0 {
+            free_pages();
+        } else if !proto::quiesce_then_free(&mut Stop { bar, ready_ms }, free_pages) {
+            kprintln!("[NVME] the controller did not confirm it stopped: its queue and staging pages are not given back");
+        }
     }
     r
+}
+
+/// A controller as bring-up's failure path stops it.
+struct Stop {
+    bar: usize,
+    ready_ms: u64,
+}
+
+impl proto::Quiesce for Stop {
+    fn disable(&mut self) {
+        wr32(self.bar, proto::REG_CC, 0);
+    }
+    fn stopped(&mut self) -> bool {
+        wait_ready(self.bar, false, self.ready_ms).is_ok()
+    }
 }
 
 fn attach_inner<C: ConfigSpace, R: QueueRoute>(
@@ -976,11 +1003,15 @@ fn bring_up_again(dev: &Dev, late: u32) -> Result<(), NvmeError> {
     let mut a = *dev;
     a.a_tail = 0;
     a.a_cq = proto::CqCursor::new();
-    // SAFETY: the controller is disabled; the admin pages are the driver's.
-    unsafe {
-        core::ptr::write_bytes(a.asq as *mut u8, 0, PAGE);
-        core::ptr::write_bytes(a.acq as *mut u8, 0, PAGE);
+    // A `submit` that looked at the policy before the reset began and holds
+    // its queue's lock still rings the doorbell of a queue that exists;
+    // waiting each lock out here, before the controller is enabled, means
+    // every later `submit` sees the reset and rings nothing (`submit`).
+    for qi in 0..dev.queues {
+        drop(QLOCK[qi].lock());
     }
+    zero_for_device(a.dma, a.asq);
+    zero_for_device(a.dma, a.acq);
     wr32(a.bar, proto::REG_AQA, proto::aqa(ADMIN_DEPTH as u32, ADMIN_DEPTH as u32));
     wr64(a.bar, proto::REG_ASQ, a.asq_pa);
     wr64(a.bar, proto::REG_ACQ, a.acq_pa);
@@ -1005,11 +1036,8 @@ fn bring_up_again(dev: &Dev, late: u32) -> Result<(), NvmeError> {
             // SAFETY: queue `qi` is under its lock; the controller has no
             // I/O queue yet, so it touches neither page.
             let q = unsafe { &mut (*(&raw mut QUEUES))[qi] };
-            // SAFETY: as above.
-            unsafe {
-                core::ptr::write_bytes(q.sq as *mut u8, 0, PAGE);
-                core::ptr::write_bytes(q.cq as *mut u8, 0, PAGE);
-            }
+            zero_for_device(dev.dma, q.sq);
+            zero_for_device(dev.dma, q.cq);
             *q = Queue { sq: q.sq, cq: q.cq, sq_pa: q.sq_pa, cq_pa: q.cq_pa, ..QUEUE_ZERO };
             for slot in (qi..SLOTS).step_by(queues) {
                 if SLOT_INFLIGHT[slot].load(Ordering::Acquire) && !SLOT_DONE[slot].load(Ordering::Acquire) {
@@ -1048,6 +1076,14 @@ fn submit(dev: &Dev, qi: usize, q: &mut Queue, slot: usize, sqe: &proto::Sqe) ->
     sqe_write(dev.dma, q.sq, q.tail, sqe);
     q.tail = proto::ring_next(q.tail, IO_DEPTH);
     azos_dma::order::io_wmb();
+    // Looked at once more under the queue's lock, right before the doorbell:
+    // a submit preempted since the first look may have a whole reset behind
+    // it, and the reset waits for this lock before it enables the controller
+    // again (`bring_up_again`), so a doorbell rung past this look is rung for
+    // a queue that exists. The command is ended `Reset` by the reset.
+    if !proto::may_ring(RECOVERY.resetting(), RECOVERY.live()) {
+        return Ok(());
+    }
     // SAFETY: the SQ tail doorbell of queue `qi` of a mapped controller.
     unsafe { azos_arch_api::mmio::write32(dev.sq_doorbell(qid_of(qi)), q.tail as u32) };
     Ok(())
@@ -1145,12 +1181,18 @@ struct Nvme;
 static NVME: Nvme = Nvme;
 
 /// Map a completion status of a command of kind `op` to what the request
-/// layer is told. An Invalid Command Opcode (generic status `0x001`) from a
-/// Flush or a Dataset Management is the controller saying it has none.
-fn hw_status(op: u8, st: u16) -> HwStatus {
+/// layer is told. An Invalid Command Opcode from a Dataset Management, or from
+/// a Flush of a controller with no volatile cache, is the controller saying it
+/// has none (`azos_nvme::answers_none`).
+fn hw_status(op: u8, st: u16, vwc: bool) -> HwStatus {
+    let kind = match op {
+        OP_FLUSH => proto::CmdKind::Flush,
+        OP_DISCARD => proto::CmdKind::Discard,
+        _ => proto::CmdKind::Data,
+    };
     match st {
         0 => HwStatus::Ok,
-        0x001 if op != OP_DATA => HwStatus::Unsupported,
+        _ if proto::answers_none(kind, st, vwc) => HwStatus::Unsupported,
         ST_TIMEOUT => HwStatus::Timeout,
         ST_RESET => HwStatus::Reset,
         _ => {
@@ -1279,7 +1321,7 @@ impl HwQueue for Nvme {
                     continue;
                 }
                 let status = if SLOT_DONE[slot].load(Ordering::Acquire) {
-                    hw_status(SLOT_OP[slot].load(Ordering::Relaxed), SLOT_STATUS[slot].load(Ordering::Relaxed))
+                    hw_status(SLOT_OP[slot].load(Ordering::Relaxed), SLOT_STATUS[slot].load(Ordering::Relaxed), dev.vwc)
                 } else if dead {
                     // The device died with this command in it: no data to trust.
                     HwStatus::Io
@@ -1296,6 +1338,9 @@ impl HwQueue for Nvme {
 
     fn copy_out(&self, tag: u8, mut off: usize, dst: &mut [u8]) {
         let slot = tag as usize;
+        if slot >= SLOTS || !proto::span_fits(off, dst.len(), SLOT_PAGES * PAGE) {
+            return;
+        }
         let mut done = 0;
         while done < dst.len() {
             let n = (dst.len() - done).min(PAGE - off % PAGE);

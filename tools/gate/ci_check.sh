@@ -15027,6 +15027,16 @@ host_job host_canary_row "ring-3: attach at settle canary" iommu-tests attach-as
     settle_notes_a_refused_block_as_nothing_and_a_translating_function_as_translate
 host_job host_canary_row "ring-3: translate noted before enable canary" iommu-tests translate-assumed-canary \
     a_domain_is_noted_translating_only_once_the_unit_took_it
+host_job host_canary_row "nvme: a flush with a declared cache is not nothing canary" nvme-tests canary-vwc-flush \
+    a_flush_answered_invalid_opcode_is_nothing_to_flush_only_without_a_volatile_cache
+host_job host_canary_row "nvme: pages freed before RDY drops canary" nvme-tests canary-free-before-rdy \
+    pages_are_freed_only_after_rdy_dropped
+host_job host_canary_row "nvme: copy_out span canary" nvme-tests canary-copy-span \
+    a_copy_out_span_must_lie_inside_the_slot
+host_job host_canary_row "nvme: doorbell during a reset canary" nvme-tests canary-ring-while-resetting \
+    no_doorbell_is_rung_while_the_controller_is_being_reset
+host_job host_canary_row "dma: a cleared queue page is synced canary" dma-tests write-no-sync-canary \
+    a_page_the_cpu_clears_is_synced_before_the_device_writes_it
 host_job host_canary_row "dma: failed map frees unconfirmed block canary" dma-tests map-failed-frees-canary \
     a_block_whose_map_may_have_landed_stays_allocated_and_counted
 # `elf-mixed-page-canary` accepts a page shared by two

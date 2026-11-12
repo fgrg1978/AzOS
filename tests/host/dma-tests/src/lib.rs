@@ -325,6 +325,39 @@ fn a_non_coherent_master_hands_the_cpu_its_data_only_after_the_invalidate() {
     assert!(!receive(&m, &Lossy::losing(&m, 0), &domain), "dropping the flush before must be caught");
 }
 
+/// **Discriminates.** NVME-M2: a queue page the CPU zeroes while the
+/// controller is down (a reset) is written back before the controller is
+/// enabled again, so the CPU's dirty zeroes are not evicted over the
+/// completion the controller then posts. Canary: `write-no-sync-canary`.
+#[test]
+fn a_page_the_cpu_clears_is_synced_before_the_device_writes_it() {
+    let domain = IdentityDomain::new(false);
+    let m = Machine::new(false);
+    for i in 0..LEN {
+        m.device_write(BUF + i, 0xAA);
+    }
+    // The CPU holds the page (it read the controller's old completions) and
+    // clears it with plain stores.
+    m.cpu_read(BUF);
+    unsafe {
+        azos_dma::cache::write_for_device_with(&m, &domain, BUF, LEN, Direction::Bidirectional, || {
+            for i in 0..LEN {
+                m.cpu_write(BUF + i, 0);
+            }
+        })
+    };
+    assert!((0..LEN).all(|i| m.device_read(BUF + i) == 0), "the controller reads the cleared page");
+    // The controller posts a completion; the CPU's later eviction of its lines
+    // must not undo it, and the CPU must read it.
+    for i in 0..LEN {
+        m.device_write(BUF + i, (i as u8) | 1);
+    }
+    unsafe { sync_for_cpu_with(&m, &domain, BUF, LEN, Direction::FromDevice) };
+    assert!((0..LEN).all(|i| m.cpu_read(BUF + i) == (i as u8) | 1));
+    unsafe { <Machine as Maintain>::clean(&m, BUF, LEN) };
+    assert!((0..LEN).all(|i| m.device_read(BUF + i) == (i as u8) | 1), "no dirty line is written over the completion");
+}
+
 /// The SiFive cache controller as the kernel installs it: no clean-only
 /// operation, so both halves of the pair are the same line-by-line flush.
 struct CcacheOps<'a>(&'a Machine);

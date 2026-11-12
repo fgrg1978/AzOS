@@ -552,3 +552,73 @@ pub fn decode_namespace(id: &[u8; 4096]) -> Namespace {
 pub const fn granted_queues(dw0: u32) -> (u16, u16) {
     ((dw0 as u16).wrapping_add(1), ((dw0 >> 16) as u16).wrapping_add(1))
 }
+
+// ---------------------------------------------------------------------
+// What the driver decides (the policy `nvme.rs` runs, host-tested here)
+// ---------------------------------------------------------------------
+
+/// What a command of the I/O queue is, for reading its completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmdKind {
+    Data,
+    Flush,
+    Discard,
+}
+
+/// Generic status 0x001: Invalid Command Opcode.
+pub const STATUS_INVALID_OPCODE: u16 = 0x001;
+
+/// Does `status` of a command of kind `kind` mean the controller has no such
+/// command, so there is nothing to do and nothing to wait for? Dataset
+/// Management is optional (`ONCS`). Flush is mandatory in the NVM command
+/// set: a controller that declared a volatile write cache and answers it
+/// Invalid Opcode is broken, not cache-less, and its flush must not be taken
+/// for "nothing to flush".
+pub const fn answers_none(kind: CmdKind, status: u16, volatile_cache: bool) -> bool {
+    if status != STATUS_INVALID_OPCODE {
+        return false;
+    }
+    match kind {
+        CmdKind::Data => false,
+        CmdKind::Flush => !volatile_cache || cfg!(feature = "canary-vwc-flush"),
+        CmdKind::Discard => true,
+    }
+}
+
+/// A controller the driver is about to give pages back to the allocator
+/// behind.
+pub trait Quiesce {
+    /// Ask the controller to stop (`CC.EN = 0`).
+    fn disable(&mut self);
+    /// Wait, bounded, until `CSTS.RDY` is 0. `false`: it did not drop in time
+    /// (or the controller reports a fatal status).
+    fn stopped(&mut self) -> bool;
+}
+
+/// Stop the controller and, only once it confirmed it (section 7.6.1: the
+/// controller stops its DMA when `RDY` drops, not when `EN` is cleared), run
+/// `free`, which gives back the pages it may have been writing. `false`: it
+/// never confirmed and `free` did not run: the pages are leaked on purpose.
+pub fn quiesce_then_free<Q: Quiesce>(c: &mut Q, free: impl FnOnce()) -> bool {
+    c.disable();
+    if c.stopped() || cfg!(feature = "canary-free-before-rdy") {
+        free();
+        return true;
+    }
+    false
+}
+
+/// Does `len` bytes from byte `off` lie inside a region of `total` bytes?
+pub const fn span_fits(off: usize, len: usize, total: usize) -> bool {
+    match off.checked_add(len) {
+        Some(end) => end <= total || cfg!(feature = "canary-copy-span"),
+        None => false,
+    }
+}
+
+/// May a submission ring its queue's doorbell? Not while the controller is
+/// being reset: it may be enabled again with only the admin queue, and a
+/// doorbell of a queue it has not been told to create is undefined.
+pub const fn may_ring(resetting: bool, live: bool) -> bool {
+    live && (!resetting || cfg!(feature = "canary-ring-while-resetting"))
+}
