@@ -52,6 +52,8 @@ compile_error!("libsys: the full API has no branch for this 64-bit ISA");
 mod rv32;
 #[cfg(target_arch = "riscv32")]
 pub use rv32::*;
+#[cfg(target_arch = "riscv32")]
+use rv32::{has_nul, invoke_desc, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 macro_rules! word64 {
     ($($item:item)*) => { $( #[cfg(not(target_arch = "riscv32"))] $item )* };
@@ -132,8 +134,6 @@ pub mod port;
 pub mod ring;
 pub mod sched;
 pub mod time;
-#[cfg(target_arch = "riscv32")]
-use rv32::{has_nul, invoke_desc, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 pub use azos_abi::call_error;
 pub use azos_abi::cap::{targets, Cap, CapPerms, CapRef, CapTarget};
 
