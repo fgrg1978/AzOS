@@ -285,7 +285,12 @@ fn post_one_between(tid: u32, sig: u32, sender: u32, process: Option<u32>, betwe
         return Posted::Discarded;
     }
     if sig == SIGKILL {
-        return if super::task_stop(tid, true, azos_linux_abi::stop::reason_of(SIGKILL as u64)) { Posted::Killed } else { Posted::NotLinux };
+        // Without the personality no task is Linux (`slot_of` found none).
+        #[cfg(feature = "linux-abi")]
+        let reason = azos_linux_abi::stop::reason_of(SIGKILL as u64);
+        #[cfg(not(feature = "linux-abi"))]
+        let reason = super::StopReason::OPERATOR;
+        return if super::task_stop(tid, true, reason) { Posted::Killed } else { Posted::NotLinux };
     }
     {
         // Preemption off for the window: [`quiesce`] spins until it closes,

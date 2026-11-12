@@ -3010,6 +3010,7 @@ pub fn task_stop(tid: u32, force: bool, reason: StopReason) -> bool {
     // A request to a thread of a Linux process is its process's signal,
     // posted once: a subtree stop names the process and each of its threads,
     // and only the process (its leader) posts.
+    #[cfg(feature = "linux-abi")]
     if !force && azos_limits::LINUX_ABI {
         let p = crate::group::proc_tid(tid);
         let sig = azos_linux_abi::stop::signal_of(reason, false);
