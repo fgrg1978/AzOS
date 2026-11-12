@@ -50,6 +50,7 @@ indication of where the mismatch came from.
 Requires the `cryptography` Python package: pip install cryptography
 """
 
+import argparse
 import os
 import sys
 from pathlib import Path
@@ -68,14 +69,14 @@ except ImportError:
 SEED_LEN = 32
 
 KEY_DIR = Path(azos_tools.ROOT) / "tools/keys"
-KEY_DIR.mkdir(exist_ok=True, parents=True)
 
 
-def make(stem: str, tag: str) -> None:
+def make(stem: str, tag: str, key_dir: Path = KEY_DIR) -> None:
     """Reuse an intact seed (rewriting it would change the embedded public key and
     rebuild the ota crate and the kernel on every run); always re-derive the public half."""
-    priv_path = KEY_DIR / f"{stem}_priv.bin"
-    pub_path = KEY_DIR / f"{stem}_pub.bin"
+    key_dir.mkdir(exist_ok=True, parents=True)
+    priv_path = key_dir / f"{stem}_priv.bin"
+    pub_path = key_dir / f"{stem}_pub.bin"
     if priv_path.exists() and priv_path.stat().st_size == SEED_LEN:
         priv = Ed25519PrivateKey.from_private_bytes(priv_path.read_bytes())
         reused = True
@@ -98,10 +99,22 @@ def make(stem: str, tag: str) -> None:
     print(f"[{tag}] public : {pub_path} ({pub_raw[:4].hex()}...)")
 
 
-make("test", "TESTKEY")
-# The TEST root key of the update key set (Kconfig KEY_ROTATION): the one a test or
-# development build embeds (ROOT_PUBKEY_PATH=tools/keys/test_root_pub.bin) and
-# tools/sign/keyset_record.py signs records with. Separate from the update key above.
-# A production root is never made here: its public half goes to tools/keys/root_pub.bin
-# (or ROOT_PUBKEY_PATH) and its private half stays with the fleet's owner, offline.
-make("test_root", "TESTROOT")
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Generate the TEST key pairs (tools/keys/test_*, test_root_*).")
+    ap.add_argument("--dir", type=Path, help="write one extra pair, <stem>_priv.bin and <stem>_pub.bin, here instead")
+    ap.add_argument("--stem", default="extra", help="the extra pair's file stem (with --dir)")
+    args = ap.parse_args()
+    if args.dir is not None:
+        make(args.stem, "TESTKEY", args.dir)
+        return
+    make("test", "TESTKEY")
+    # The TEST root key of the update key set (Kconfig KEY_ROTATION): the one a test or
+    # development build embeds (ROOT_PUBKEY_PATH=tools/keys/test_root_pub.bin) and
+    # tools/sign/keyset_record.py signs records with. Separate from the update key above.
+    # A production root is never made here: its public half goes to tools/keys/root_pub.bin
+    # (or ROOT_PUBKEY_PATH) and its private half stays with the fleet's owner, offline.
+    make("test_root", "TESTROOT")
+
+
+if __name__ == "__main__":
+    main()

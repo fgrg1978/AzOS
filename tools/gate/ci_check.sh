@@ -5344,7 +5344,8 @@ net_rx_bulk_row() { # net_rx_bulk_row <riscv64|aarch64>
 # refused cleanly" with BOOTMETA `active_slot=b` (riscv64).
 # Key set across boots (Kconfig KEY_ROTATION; docs/design key-rotation.md). A kernel with the
 # key set on and the test root embedded boots a volume that holds a two-record chain
-# (KEYSET.A, signed by tools/keys/test_root_priv.bin through keyset_record.py): the boot
+# (KEYSET.A, signed by tools/keys/test_root_priv.bin through keyset_record.py: two ADDs, of a
+# key generated for the run and of the test root's public half): the boot
 # replays both ("2 record(s) applied") and BOOTMETA holds min_key_seq=2. Then the volume's
 # chain is cut to its first record (what a volume writer, or a lost write, leaves): the
 # next boot says the chain is shorter than BOOTMETA remembers and applies nothing more.
@@ -5374,8 +5375,12 @@ key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
         make_disk $AZOS_OUT/build/disk-aarch64.img $AZOS_OUT/build/disk-aarch64-signed.img
         cp $AZOS_OUT/build/disk-aarch64-signed.img "$disk"
     fi
+    # Record 1 adds a second test key made for this run (the embedded one is already the set's
+    # genesis entry, an ADD of it is Duplicate). Not a ROTATE: KERN_A.SIG is signed by the
+    # embedded key, and an enforced boot with that key retired has nothing that verifies slot A.
     local root="$REPO_ROOT/tools/keys/test_root_priv.bin"
-    if ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --anchor-key "$OTAE2E_KEY" --key "$OTAE2E_KEY" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
+    if ! python3 tools/sign/gen_test_key.py --dir "$work" --stem second >/dev/null 2>&1 \
+       || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --anchor-key "$OTAE2E_KEY" --key "$work/second_pub.bin" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
        || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 2 --prev-record "$work/r1" --key "$REPO_ROOT/tools/keys/test_root_pub.bin" --epoch 1 --out "$work/r2" >/dev/null 2>&1 \
        || ! cat "$work/r1" "$work/r2" >"$work/KEYSET.A" \
        || ! mcopy -o -i "$disk" "$work/KEYSET.A" ::KEYSET.A 2>/dev/null; then
