@@ -1067,7 +1067,12 @@ mod image_profiles {
     /// or a `Spawned` that holds one)? Its holder closes it on drop.
     fn typed_returns_cap(module: &str, name: &str) -> bool {
         let src = LIBSYS_MODULES.iter().find(|m| m.0 == module).map(|m| lex(m.1, false)).unwrap_or_default();
-        let at = src.find(&format!("pub fn {name}")).unwrap_or_else(|| panic!("libsys {module}::{name} has no definition"));
+        let head = format!("pub fn {name}");
+        let at = src
+            .match_indices(&head)
+            .map(|(i, _)| i)
+            .find(|&i| matches!(src.as_bytes().get(i + head.len()), Some(b'(' | b'<')))
+            .unwrap_or_else(|| panic!("libsys {module}::{name} has no definition"));
         let sig = &src[at..at + src[at..].find('{').unwrap_or(0)];
         let ret = sig.rsplit_once("->").map_or("", |r| r.1);
         ret.contains("Cap<") || ret.contains("Spawned")
@@ -2222,7 +2227,7 @@ mod image_profiles {
             let mut dev_transports: Vec<&str> = Vec::new();
             // A program that holds a `Cap<T>` closes it when it drops it
             // (`azos_cap_close`, `SYS_CAP_CLOSE`).
-            let mut holds_cap = ["sys::Cap", "azos_libsys::Cap"].iter().any(|q| code.contains(q));
+            let mut holds_cap = ["sys::Cap<", "sys::Cap::", "azos_libsys::Cap<", "azos_libsys::Cap::"].iter().any(|q| code.contains(q));
             for prefix in ["use sys::", "use azos_libsys::"] {
                 for (at, _) in code.match_indices(prefix) {
                     let tail = &code[at + prefix.len()..];
@@ -2241,6 +2246,7 @@ mod image_profiles {
                     let list = dev_list.unwrap_or(list);
                     assert!(!list.contains('*'), "{path}: glob import from libsys");
                     for (at, id) in idents(list) {
+                        holds_cap |= id == "Cap";
                         // A module on the way to a type (`use sys::domain::Stop`).
                         if is_libsys_module(id) && list[at + id.len()..].starts_with("::") {
                             continue;
