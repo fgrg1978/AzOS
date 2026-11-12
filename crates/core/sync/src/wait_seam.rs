@@ -33,7 +33,10 @@ azos_common::ro_hook! {
 
 /// What the scheduler offers to a sleeper and to its waker.
 pub trait WaitSeam {
-    /// The calling task's id, 0 when the caller is not a task.
+    /// The calling task's id, 0 when the caller is not a task. In an
+    /// interrupt handler it is the interrupted task's id: a sleep from there
+    /// is refused by [`block_until`](WaitSeam::block_until)'s interrupts-off
+    /// check, not by the id. The one "my tid" word of every seam user.
     fn current() -> u32;
     /// Block the caller until a [`wake`](WaitSeam::wake) of its id or the
     /// absolute `deadline_ticks`; `true` at once when the deadline has
@@ -65,7 +68,8 @@ pub fn installed() -> bool {
 }
 
 /// The calling task's id, 0 when the caller is not a task or nothing is
-/// installed.
+/// installed; in an interrupt handler, the interrupted task's
+/// ([`WaitSeam::current`]).
 #[inline]
 pub fn current() -> u32 {
     match CURRENT.get() {

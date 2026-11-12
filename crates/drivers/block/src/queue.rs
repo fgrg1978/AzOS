@@ -278,8 +278,8 @@ impl Sleepers {
     /// `changed()` already true then is a wake that did not come within the
     /// slice, the evidence of a lost wake at this site.
     fn sleep(&self, slice_ns: u64, changed: impl Fn() -> bool) {
-        let tid = azos_sync::waitqueue::caller_tid();
-        let can_block = tid != 0 && tid != u32::MAX && azos_sync::wait_seam::installed();
+        let tid = azos_sync::wait_seam::current();
+        let can_block = tid != 0 && azos_sync::wait_seam::installed();
         let slot = if can_block {
             self.tids.iter().position(|s| s.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst).is_ok())
         } else {

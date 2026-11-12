@@ -1418,8 +1418,8 @@ impl HwQueue for Nvme {
         if !irq_mode() {
             return false;
         }
-        let tid = azos_sync::waitqueue::caller_tid();
-        if tid == 0 || tid == u32::MAX {
+        let tid = azos_sync::wait_seam::current();
+        if tid == 0 {
             return false;
         }
         // Re-check after listing the waiter: a completion posted before the

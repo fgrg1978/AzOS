@@ -797,8 +797,8 @@ impl Ctl {
             if now >= deadline {
                 return None;
             }
-            let tid = azos_sync::waitqueue::caller_tid();
-            if tid == 0 || tid == u32::MAX || !SLEEP_ON.load(Ordering::Acquire) {
+            let tid = azos_sync::wait_seam::current();
+            if tid == 0 || !SLEEP_ON.load(Ordering::Acquire) {
                 core::hint::spin_loop();
                 continue;
             };

@@ -2106,7 +2106,7 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
             return false;
         }
         let tid = azos_sync::wait_seam::current();
-        if tid == 0 || tid == u32::MAX {
+        if tid == 0 {
             return false;
         }
         // Re-check after listing the waiter: a completion whose interrupt

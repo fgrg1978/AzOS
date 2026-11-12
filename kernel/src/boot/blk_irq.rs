@@ -22,8 +22,7 @@ use crate::kprintln;
 /// a task cannot block (before the scheduler, not a task, interrupts or
 /// preemption off), `Some(true)` when the deadline has passed, `None` to block.
 fn sleep_precheck(deadline: u64) -> Option<bool> {
-    let tid = azos_sync::waitqueue::caller_tid();
-    if tid == 0 || tid == u32::MAX
+    if azos_sched::current_task_tid() == 0
         || !azos_sync::preempt::irqs_enabled()
         || azos_sync::preempt::disabled()
     {

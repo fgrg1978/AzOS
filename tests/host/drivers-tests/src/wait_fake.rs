@@ -17,7 +17,15 @@ pub struct Seam;
 
 impl WaitSeam for Seam {
     fn current() -> u32 {
-        if ahci_tests::harness_active() { ahci_tests::h_tid() } else { azos_sync::waitqueue::caller_tid() }
+        if ahci_tests::harness_active() {
+            ahci_tests::h_tid()
+        } else {
+            // The shim's "no scheduler" is `u32::MAX`; the seam's "not a task" is 0.
+            match azos_sync::waitqueue::caller_tid() {
+                u32::MAX => 0,
+                t => t,
+            }
+        }
     }
     fn block_until(deadline: u64) -> bool {
         if ahci_tests::harness_active() { ahci_tests::h_block(deadline) } else { sleep_model::block_until(deadline) }

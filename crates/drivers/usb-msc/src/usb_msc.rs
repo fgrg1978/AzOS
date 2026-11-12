@@ -321,8 +321,8 @@ impl<M: Memory + Send, C: Clock + Send> HwQueue for UsbDisk<'_, M, C> {
     }
 
     fn wait(&self, until_ns: u64) -> bool {
-        let tid = azos_sync::waitqueue::caller_tid();
-        if tid == 0 || tid == u32::MAX || !SLEEP_ON.load(Ordering::Acquire) {
+        let tid = azos_sync::wait_seam::current();
+        if tid == 0 || !SLEEP_ON.load(Ordering::Acquire) {
             return false;
         }
         // Re-check after listing: the `usb` task's wake before the listing
