@@ -30,5 +30,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("qemu"))',
 # Mirror azos_net's (socket.rs is pulled in).
 egress-gate-unset-silent-canary = []
 egress-gate-unset-global-canary = []
+# Kconfig ESTOP_INGRESS_UDP (udp.rs): never on here, so the e-stop ingress's
+# port is an ordinary one.
+estop-ingress-udp = []
 # `tcp.rs` gates its ARP timing prints on this. Declared, not silenced.
 arp-timing = []

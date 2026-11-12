@@ -807,6 +807,17 @@ pub fn record_unsigned_relax(kind: u8, first: u8) {
     );
 }
 
+/// Record a frame or a release the e-stop ingress refused (`Rule::EstopIngress`):
+/// the transport, the refusal's code, its ordinal since boot and a detail.
+pub fn record_ingress_refusal(transport: u32, why: u8, ordinal: u32, detail: u64) {
+    azos_decision::record_receipt(
+        azos_decision::Rule::EstopIngress,
+        azos_decision::Verdict::Refuse,
+        transport,
+        [why as u64, ordinal as u64, detail],
+    );
+}
+
 /// Mirrors `companion_protocol::mode_estop_record`'s refusal action code (4,
 /// "refused MODE clear"). That function already returns this exact value for
 /// "wrong mode id, still armed"; the two `crates/domains/robot/safety-core/src/frames.rs` `PKT_MODE`

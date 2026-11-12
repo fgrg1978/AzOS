@@ -685,6 +685,7 @@ mod kani_proofs {
             prev_challenge: kani::any(),
             mac_budget,
             mac_left,
+            tx_seq: kani::any(),
         }
     }
 

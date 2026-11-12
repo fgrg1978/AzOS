@@ -83,7 +83,6 @@ azos_robot    = { workspace = true }
 azos_config   = { workspace = true }
 azos_limits   = { workspace = true }
 azos_crypto   = { workspace = true }
-azos_decision = { workspace = true }
 azos_flight   = { workspace = true }
 azos_ahrs     = { workspace = true }
 azos_imu      = { workspace = true }

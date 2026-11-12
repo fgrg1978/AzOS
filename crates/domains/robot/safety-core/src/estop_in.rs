@@ -427,8 +427,7 @@ fn act(out: &Out, seen: u32, now: u64) {
         }
     }
     for &(transport, why, ordinal, detail) in out.records[..out.nrec].iter().chain(late.records[..late.nrec].iter()) {
-        azos_decision::record_receipt(azos_decision::Rule::EstopIngress, azos_decision::Verdict::Refuse, transport,
-            [why as u64, ordinal as u64, detail]);
+        azos_actuation::estop::record_ingress_refusal(transport, why, ordinal, detail);
     }
 }
 

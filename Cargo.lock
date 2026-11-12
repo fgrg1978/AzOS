@@ -1009,7 +1009,6 @@ dependencies = [
  "azos_common",
  "azos_config",
  "azos_crypto",
- "azos_decision",
  "azos_drv_actuator",
  "azos_drv_base",
  "azos_drv_bus",
