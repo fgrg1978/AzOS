@@ -811,7 +811,7 @@ fn a_hello_whose_header_was_edited_fails_the_handshake() {
         let mut f = vec![0u8; HEADER_BYTES + n];
         put_header(&Header::new(Kind::Hello, 0, nonce, A, epoch), &mut f);
         f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
-        w.b.rpc.on_frame(&mut w.b.asm, &f);
+        w.b.rpc.on_frame(&mut w.b.asm, &addr(A), &f);
     };
     // One key agreement per peer per `rto`: each try waits for the last one's window.
     send(&mut w, 10, 77);
@@ -857,7 +857,7 @@ fn a_forged_answer_does_not_end_the_dial() {
     let mut f = vec![0u8; HEADER_BYTES + 81];
     put_header(&Header::new(Kind::HelloAck, 5, nonce, B, 1), &mut f);
     f[HEADER_BYTES..].fill(0x33);
-    w.a.rpc.on_frame(&mut w.a.asm, &f);
+    w.a.rpc.on_frame(&mut w.a.asm, &addr(B), &f);
     assert_eq!(w.a.rpc.session_with(B).unwrap().state, State::Dialing);
     assert!(w.a.st.borrow().log.contains("hello answer refused"));
     w.net.borrow_mut().q[1].clear();
@@ -918,8 +918,8 @@ fn a_captured_request_replayed_is_refused() {
     assert_eq!(wb.b.svc.borrow().reads, 1);
     let sent = wb.net.borrow().raw.len();
     let World { a, b, .. } = &mut *wb;
-    b.rpc.on_frame(&mut b.asm, &req);
-    a.rpc.on_frame(&mut a.asm, &rep);
+    b.rpc.on_frame(&mut b.asm, &addr(A), &req);
+    a.rpc.on_frame(&mut a.asm, &addr(B), &rep);
     assert_eq!(wb.b.svc.borrow().reads, 1, "not run again");
     assert_eq!(wb.net.borrow().raw.len(), sent, "and not answered again");
 }
@@ -1002,7 +1002,7 @@ fn a_hello_replayed_after_the_session_is_up_changes_nothing() {
     {
         let mut wb = w.borrow_mut();
         let World { b, .. } = &mut *wb;
-        b.rpc.on_frame(&mut b.asm, &hello);
+        b.rpc.on_frame(&mut b.asm, &addr(A), &hello);
         wb.pump();
         wb.run_for(2_500 * MS);
     }
@@ -1038,7 +1038,7 @@ fn an_old_hello_replayed_cannot_replace_a_live_session() {
     {
         let mut wb = w.borrow_mut();
         let World { b, .. } = &mut *wb;
-        b.rpc.on_frame(&mut b.asm, &old_hello);
+        b.rpc.on_frame(&mut b.asm, &addr(A), &old_hello);
     }
     w.borrow_mut().net.borrow_mut().q[0].clear(); // the answer goes to a node that never asked
     assert_eq!(sid(&w), id, "the session that was up is still the one");
@@ -1089,7 +1089,7 @@ fn a_forged_bye_does_not_break_a_session() {
     for tag in [0x00u8, 0xFF] {
         let mut bye = vec![tag; HEADER_BYTES + TAG_BYTES];
         put_header(&Header::new(Kind::Bye, id, 0, A, 1), &mut bye);
-        b.rpc.on_frame(&mut b.asm, &bye);
+        b.rpc.on_frame(&mut b.asm, &addr(A), &bye);
     }
     assert!(b.rpc.session_with(A).is_some_and(|s| s.state == State::Up && s.id == id));
 }
@@ -1116,7 +1116,7 @@ fn an_oversized_last_fragment_from_anyone_is_dropped() {
     f[HEADER_BYTES..].copy_from_slice(&body);
     let before = wb.net.borrow().log.len();
     let World { b, .. } = &mut *wb;
-    b.rpc.on_frame(&mut b.asm, &f);
+    b.rpc.on_frame(&mut b.asm, &addr(A), &f);
     assert_eq!(wb.net.borrow().log.len(), before, "not answered");
     assert!(wb.b.rpc.session_with(A).is_some_and(|s| s.state == State::Up), "the session is untouched");
 }
@@ -1347,7 +1347,7 @@ fn junk_hello(nonce: u64) -> Vec<u8> {
 }
 
 fn to_b(w: &mut World, frame: &[u8]) {
-    w.b.rpc.on_frame(&mut w.b.asm, frame);
+    w.b.rpc.on_frame(&mut w.b.asm, &addr(A), frame);
 }
 
 /// **Key agreements are bounded per `rto`.** Fifty forged Hellos naming node 1, one

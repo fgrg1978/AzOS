@@ -28,6 +28,8 @@ use azos_rpc::{Config, Host, Link, NodeId, Policy, Rpc, Service, Started, State}
 const A: NodeId = 1;
 const B: NodeId = 2;
 const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+/// Where the engine's frames come from: the relay, as in `rpcsrv` with `RPC_QUIC`.
+const RELAY: &[u8] = &[2, 0, 0x1E, 0x15, 127, 0, 0, 1];
 /// The pool index of B's `echo` endpoint, as B's `inspect.rpc` view names it.
 const ECHO_INDEX: u32 = 7;
 
@@ -251,7 +253,7 @@ impl Node {
             p.drive(Duration::from_millis(1)).unwrap();
             while let Some(ev) = p.pop() {
                 match ev {
-                    Event::Frame(f) => self.rpc.on_frame(&mut self.asm, &f),
+                    Event::Frame(f) => self.rpc.on_frame(&mut self.asm, RELAY, &f),
                     Event::Up => self.ups += 1,
                     Event::Down => self.downs += 1,
                 }

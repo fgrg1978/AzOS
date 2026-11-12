@@ -1000,13 +1000,15 @@ impl<H: Host, L: Link> Rpc<H, L> {
 
     // ── frames in ───────────────────────────────────────────────────────
 
-    /// A datagram arrived. `asm` is the reassembly state of the thread that
+    /// A datagram arrived from `src`, the link's source address of it as the
+    /// transport gives it (bytes this node compares, never parses). `asm` is
+    /// the reassembly state of the thread that
     /// reads the link. A Hello and its answer are the handshake; every other
     /// frame must open under the keys of the session it names (or of a
     /// pending handshake, which it then confirms): a frame that does not, a
     /// repeat of one that did, or one for a session this node does not have is
     /// dropped without a word.
-    pub fn on_frame(&mut self, asm: &mut Asm, frame: &[u8]) {
+    pub fn on_frame(&mut self, asm: &mut Asm, _src: &[u8], frame: &[u8]) {
         let Some((h, rest)) = get_header(frame) else { return };
         if h.node == 0 || h.node == self.cfg.node {
             return;

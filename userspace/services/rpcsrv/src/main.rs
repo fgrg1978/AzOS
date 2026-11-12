@@ -323,7 +323,7 @@ extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
             if from[..8] == peer[..8] {
                 // SAFETY: only this thread uses `ASM`.
                 let asm = unsafe { &mut *ASM.0.get() };
-                with(|r| r.on_frame(asm, &buf[..n as usize]));
+                with(|r| r.on_frame(asm, &from[..8], &buf[..n as usize]));
             }
             continue;
         }

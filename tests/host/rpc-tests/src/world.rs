@@ -28,6 +28,11 @@ pub fn pk(n: NodeId) -> [u8; 32] {
     chan::static_public_key(&sk(n))
 }
 
+/// Node `n`'s address on the link (what a datagram from it carries as its source).
+pub fn addr(n: NodeId) -> [u8; 8] {
+    [2, 0, 0x1E, 0x14, 10, 0, 2, n as u8]
+}
+
 pub fn pk_hex(n: NodeId) -> String {
     pk(n).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -639,10 +644,10 @@ impl World {
                 return;
             }
             if let Some(f) = fa {
-                self.a.rpc.on_frame(&mut self.a.asm, &f);
+                self.a.rpc.on_frame(&mut self.a.asm, &addr(B), &f);
             }
             if let Some(f) = fb {
-                self.b.rpc.on_frame(&mut self.b.asm, &f);
+                self.b.rpc.on_frame(&mut self.b.asm, &addr(A), &f);
             }
         }
         panic!("the link never went quiet");
@@ -778,7 +783,7 @@ impl Forger {
         let mut f = vec![0u8; HEADER_BYTES + n];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, epoch), &mut f);
         f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
-        w.b.rpc.on_frame(&mut w.b.asm, &f);
+        w.b.rpc.on_frame(&mut w.b.asm, &addr(node), &f);
         let ack = w.net.borrow_mut().q[0].pop_front()?;
         let (h, body) = get_header(&ack)?;
         if h.kind != Kind::HelloAck {
@@ -827,7 +832,7 @@ impl Forger {
     /// Deliver `frames` to B.
     pub fn send(&mut self, w: &mut World, frames: &[Vec<u8>]) {
         for f in frames {
-            w.b.rpc.on_frame(&mut w.b.asm, f);
+            w.b.rpc.on_frame(&mut w.b.asm, &addr(self.node), f);
         }
     }
 
