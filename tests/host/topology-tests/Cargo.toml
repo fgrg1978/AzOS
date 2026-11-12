@@ -28,6 +28,8 @@ topo-lax-unprovisioned-canary = ["azos_topology/topo-lax-unprovisioned-canary"]
 # Writing the device record wipes the boot counter beside it.
 device-view-canary = ["azos_topology/device-view-canary"]
 boot-count-wipe-canary = ["azos_topology/boot-count-wipe-canary"]
+boot-count-torn-canary = ["azos_topology/boot-count-torn-canary"]
+floor-write-blind-canary = ["azos_topology/floor-write-blind-canary"]
 # Named by `cap_seed.rs` (included): the call grant on `endpoint.packages` is minted without the row's `ota` badge.
 packages-call-unbadged-canary = []
 # Host canary: a `[usb.*]` row's `port` selector matches every port.

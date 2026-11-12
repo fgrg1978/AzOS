@@ -13226,6 +13226,12 @@ host_job host_canary_row "rpc: hello log canary" rpc-tests rpc-hello-log-canary 
 # boot-count-wipe-canary: the device record's writer clears the boot counter beside it.
 host_job host_canary_row "boot counter: record rewrite canary" topology-tests boot-count-wipe-canary \
     the_boot_counter_survives_a_rewrite_of_the_device_record
+# boot-count-torn-canary: a torn boot counter starts again at 1.
+host_job host_canary_row "boot counter: torn count canary" topology-tests boot-count-torn-canary \
+    a_torn_boot_counter_is_not_restarted_at_one
+# floor-write-blind-canary: a floor write whose sector read failed rebuilds the sector from zeros.
+host_job host_canary_row "boot counter: blind floor write canary" topology-tests floor-write-blind-canary \
+    a_floor_write_that_could_not_read_the_sector_is_refused
 # device-view-canary: the name server's row holds the device view (id, floor, boot count) too.
 host_job host_canary_row "inspect: device view holders canary" topology-tests device-view-canary \
     the_device_view_goes_to_the_installer_and_the_rpc_server_only

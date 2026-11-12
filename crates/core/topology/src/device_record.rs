@@ -131,7 +131,10 @@ pub fn topo_floor_decode(sector: &[u8]) -> Option<u64> {
 //   76  4   first 4 bytes of SHA-256(bytes 64..76)
 //
 // It only goes up. The RPC server's boot epoch is it, so a Hello of an older
-// boot is refused by comparison.
+// boot is refused by comparison. A torn count is not restarted at 1 (below what
+// the peers saw, so they would refuse this node until they reboot): the device
+// keeps no count from then on, and its peers judge each boot within its own
+// epoch. A reflash that clears the sector does restart it, with that cost.
 
 /// Where the boot counter starts in the device record's sector.
 pub const BOOT_COUNT_AT: usize = 64;
@@ -153,6 +156,17 @@ pub fn boot_count_get(sector: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(c))
 }
 
+/// The count this boot takes from the device sector as read: one past the count
+/// kept, or 1 on a sector that never kept one. `None` when the count is torn
+/// (the magic is there, the tag does not match) or would overflow.
+pub fn next_boot_count(sector: &[u8; 512]) -> Option<u64> {
+    match boot_count_get(sector) {
+        Some(n) => n.checked_add(1),
+        None if sector[BOOT_COUNT_AT..BOOT_COUNT_AT + 4] != BOOT_MAGIC || cfg!(feature = "boot-count-torn-canary") => Some(1),
+        None => None,
+    }
+}
+
 /// Write `count` into `sector` and nothing else of it.
 pub fn boot_count_put(sector: &mut [u8], count: u64) {
     sector[BOOT_COUNT_AT..BOOT_COUNT_AT + 4].copy_from_slice(&BOOT_MAGIC);
@@ -168,6 +182,17 @@ pub fn device_sector(old: &[u8; 512], rec: &DeviceRecord) -> [u8; 512] {
     let mut out = if cfg!(feature = "boot-count-wipe-canary") { [0u8; 512] } else { *old };
     out[..DEVICE_RECORD_LEN].copy_from_slice(&rec.encode());
     out
+}
+
+/// The device sector to write for the record `rec`, from the sector as read
+/// (`None`: the read failed). `None` without one: the write is refused rather
+/// than rebuild the sector from zeros, which would clear the boot count.
+pub fn floor_sector(old: Option<&[u8; 512]>, rec: &DeviceRecord) -> Option<[u8; 512]> {
+    match old {
+        Some(old) => Some(device_sector(old, rec)),
+        None if cfg!(feature = "floor-write-blind-canary") => Some(device_sector(&[0u8; 512], rec)),
+        None => None,
+    }
 }
 
 /// The sector with the boot count `count`, the rest as in `old`.

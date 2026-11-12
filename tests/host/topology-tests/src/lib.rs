@@ -4530,6 +4530,39 @@ mod config_sig_v2_tests {
         torn[BOOT_COUNT_AT + 4] ^= 1;
         assert_eq!(boot_count_get(&torn), None);
     }
+
+    /// **A torn boot counter is not started again at 1:** the boot after one that
+    /// kept count 41 takes 42, a sector that never kept one takes 1, and a torn
+    /// count takes none.
+    ///
+    /// **Canary** (`boot-count-torn-canary`): the torn count reads as absent and the
+    /// next boot is number 1.
+    #[test]
+    fn a_torn_boot_counter_is_not_restarted_at_one() {
+        use azos_topology::device_record::{bump_boot_count, next_boot_count, BOOT_COUNT_AT};
+        let blank = [0u8; 512];
+        assert_eq!(next_boot_count(&blank), Some(1));
+        let s = bump_boot_count(&blank, 41);
+        assert_eq!(next_boot_count(&s), Some(42));
+        let mut torn = s;
+        torn[BOOT_COUNT_AT + 5] ^= 1;
+        assert_eq!(next_boot_count(&torn), None, "a torn count is kept by nobody");
+        assert_eq!(next_boot_count(&bump_boot_count(&blank, u64::MAX)), None);
+    }
+
+    /// **A floor write whose sector read failed is refused**, so it cannot clear
+    /// the boot count beside the record; with the sector read, the count stays.
+    ///
+    /// **Canary** (`floor-write-blind-canary`): the sector is rebuilt from zeros and
+    /// written.
+    #[test]
+    fn a_floor_write_that_could_not_read_the_sector_is_refused() {
+        use azos_topology::device_record::{boot_count_get, bump_boot_count, floor_sector};
+        let rec = DeviceRecord { device_id: DEVICE, floor: 9 };
+        assert!(floor_sector(None, &rec).is_none(), "no sector read, no write");
+        let s = floor_sector(Some(&bump_boot_count(&[0u8; 512], 7)), &rec).unwrap();
+        assert_eq!((DeviceRecord::decode(&s), boot_count_get(&s)), (Some(rec), Some(7)));
+    }
 }
 
 // `kind = "launch"`, target an image name, perm `x` —

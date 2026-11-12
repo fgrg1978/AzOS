@@ -20,6 +20,10 @@ azos_energy = { workspace = true, optional = true }
 [features]
 # Host canary (tests/host/topology-tests): writing the device record wipes the boot counter beside it.
 boot-count-wipe-canary = []
+# Host canary: a torn boot counter starts again at 1.
+boot-count-torn-canary = []
+# Host canary: a floor write whose sector read failed rebuilds the sector from zeros.
+floor-write-blind-canary = []
 # Host canary (tests/host/topology-tests): the name server's row holds the device view too.
 device-view-canary = []
 # Gate canary, never in a real build: `placement::Elastic::commit` changes the

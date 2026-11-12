@@ -74,8 +74,8 @@ fn read_device_sector() -> Option<[u8; 512]> {
 
 /// This boot's number, counted from 1 over the life of the device: the count
 /// the device sector kept plus one, written and flushed the first time it is
-/// asked. 0 when the device keeps none (no usable tail, or the write was not
-/// made durable): a caller then has no ordering of boots to rely on.
+/// asked. 0 when the device keeps none (no usable tail, a torn count, or the
+/// write was not made durable): a caller then has no ordering of boots to rely on.
 pub(crate) fn boot_count() -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -84,7 +84,10 @@ pub(crate) fn boot_count() -> u64 {
         return COUNT.load(Ordering::Acquire);
     }
     let Some(old) = read_device_sector() else { return 0 };
-    let n = azos_topology::device_record::boot_count_get(&old).unwrap_or(0).saturating_add(1);
+    let Some(n) = azos_topology::device_record::next_boot_count(&old) else {
+        azos_drv_sys::kwarn!("[CFG] boot counter in the device sector is torn: this boot keeps no count");
+        return 0;
+    };
     let sector = azos_topology::device_record::bump_boot_count(&old, n);
     let durable = crate::reserved_tail::write(crate::reserved_tail::DEVICE, &sector).is_ok()
         && azos_drv_api::block::Durability::of(true, azos_drv_block::blkdev::flush())
@@ -133,9 +136,9 @@ pub(crate) fn floor_unconfirmed(record: u32, what: &str, from: u64, to: u64) {
 fn write_floor(rec: DeviceRecord, counter: u64) {
     use azos_drv_api::block::Durability;
     let new = DeviceRecord { floor: counter, ..rec };
-    let old = read_device_sector().unwrap_or([0u8; 512]);
-    let sector = azos_topology::device_record::device_sector(&old, &new);
-    let wrote = crate::reserved_tail::write(crate::reserved_tail::DEVICE, &sector).is_ok();
+    let old = read_device_sector();
+    let wrote = azos_topology::device_record::floor_sector(old.as_ref(), &new)
+        .is_some_and(|sector| crate::reserved_tail::write(crate::reserved_tail::DEVICE, &sector).is_ok());
     let verdict = if wrote { Durability::of(true, azos_drv_block::blkdev::flush()) } else { Durability::Failed };
     match verdict {
         Durability::Durable => {
@@ -145,7 +148,7 @@ fn write_floor(rec: DeviceRecord, counter: u64) {
         }
         Durability::Unconfirmed => floor_unconfirmed(FLOOR_RECORD_CONFIG, "[CFG] config", rec.floor, counter),
         Durability::Failed => azos_drv_sys::kerr!("[CFG] WARNING: config counter floor NOT raised ({} -> {}): \
-                   the device record write failed; an older signed CONFIG.INI stays acceptable", rec.floor, counter),
+                   the device sector could not be read or written; an older signed CONFIG.INI stays acceptable", rec.floor, counter),
     }
 }
 
