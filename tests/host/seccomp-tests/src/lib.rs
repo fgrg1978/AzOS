@@ -1851,6 +1851,85 @@ mod image_profiles {
         b.get(at).copied()
     }
 
+    /// Is the path that ends at `end` called: `(` next, or a turbofish
+    /// (`::<..>`, generics nested) and then `(`? Canary
+    /// `scan-shapes-narrow-canary`: a turbofish hides the call.
+    fn called_at(code: &str, end: usize) -> bool {
+        let b = code.as_bytes();
+        let skip = |mut i: usize| {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            i
+        };
+        let mut i = skip(end);
+        if !cfg!(feature = "scan-shapes-narrow-canary") && code[i..].starts_with("::") {
+            let j = skip(i + 2);
+            if b.get(j) == Some(&b'<') {
+                let mut depth = 0usize;
+                let mut k = j;
+                while k < b.len() {
+                    match b[k] {
+                        b'<' => depth += 1,
+                        b'>' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                i = skip(k + 1);
+            }
+        }
+        b.get(i) == Some(&b'(')
+    }
+
+    /// Does `code` (lexed) name the `Cap` handle type of `azos_abi`, whichever
+    /// path it takes to it: `Cap` right after `sys::`, `azos_libsys::`,
+    /// `cap::` or `prelude::` (the re-exports and the `azos_abi::cap` and
+    /// `azos_abi::prelude` paths, in a path or a grouped `use`), `Cap` in a
+    /// `use` list of `sys`, `azos_libsys` or `azos_abi` (renamed or not), or a
+    /// glob of `azos_abi::prelude`, which brings it in unnamed. A holder closes
+    /// the handle on drop. Another crate's `Cap` (`azos_idl::Cap`, a plain
+    /// word with no drop) is not it. Canary `scan-shapes-narrow-canary`: only
+    /// `sys::Cap` and `azos_libsys::Cap` count.
+    fn names_cap(code: &str) -> bool {
+        if cfg!(feature = "scan-shapes-narrow-canary") {
+            return ["sys::Cap<", "sys::Cap::", "azos_libsys::Cap<", "azos_libsys::Cap::"].iter().any(|q| code.contains(q));
+        }
+        let compact = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let all = compact(code);
+        if all.contains("useazos_abi::prelude::*") || all.contains("useazos_abi::prelude::{*") {
+            return true;
+        }
+        let b = code.as_bytes();
+        idents(code).into_iter().filter(|&(_, id)| id == "Cap").any(|(at, _)| {
+            // The path segment before it: `<ident> ::` Cap.
+            let head = code[..at].trim_end();
+            if let Some(h) = head.strip_suffix("::") {
+                let h = h.trim_end();
+                let seg = &h[h.bytes().rposition(|c| !is_ident(c)).map_or(0, |i| i + 1)..];
+                if ["sys", "azos_libsys", "cap", "prelude"].contains(&seg) {
+                    return true;
+                }
+            }
+            // Inside a `use` item of libsys or the ABI: the nearest `use`
+            // before it, with no `;` between.
+            code[..at]
+                .match_indices("use")
+                .filter(|&(u, _)| (u == 0 || !is_ident(b[u - 1])) && b.get(u + 3).is_some_and(|c| c.is_ascii_whitespace()))
+                .last()
+                .is_some_and(|(u, _)| {
+                    let item = compact(&code[u..at]);
+                    !item.contains(';')
+                        && ["usesys::", "useazos_libsys::", "useazos_abi::"].iter().any(|p| item.starts_with(p))
+                })
+        })
+    }
+
     fn prev_non_ws(code: &str, at: usize) -> Option<u8> {
         code.as_bytes()[..at].iter().rev().find(|c| !c.is_ascii_whitespace()).copied()
     }
@@ -2264,7 +2343,7 @@ mod image_profiles {
             let mut dev_transports: Vec<&str> = Vec::new();
             // A program that holds a `Cap<T>` closes it when it drops it
             // (`azos_cap_close`, `SYS_CAP_CLOSE`).
-            let mut holds_cap = ["sys::Cap<", "sys::Cap::", "azos_libsys::Cap<", "azos_libsys::Cap::"].iter().any(|q| code.contains(q));
+            let mut holds_cap = names_cap(&code);
             for prefix in ["use sys::", "use azos_libsys::"] {
                 for (at, _) in code.match_indices(prefix) {
                     let tail = &code[at + prefix.len()..];
@@ -2312,7 +2391,7 @@ mod image_profiles {
                     dev_transports.push(id);
                     continue;
                 }
-                if dev && next_non_ws(&code, at + id.len()) == Some(b'(') {
+                if dev && called_at(&code, at + id.len()) {
                     let reach = DEV_REACH
                         .iter()
                         .find(|r| r.0 == id)
@@ -2330,7 +2409,7 @@ mod image_profiles {
                     })
                 });
                 if let Some(m) = typed {
-                    if next_non_ws(&code, at + id.len()) != Some(b'(') {
+                    if !called_at(&code, at + id.len()) {
                         continue; // a type or a const of the module
                     }
                     let key = format!("{m}::{id}");
@@ -2349,7 +2428,7 @@ mod image_profiles {
                 let pipe = ["azos_libsys::pipe::", "sys::pipe::"].iter().any(|q| {
                     before.strip_suffix(q).is_some_and(|rest| rest.as_bytes().last().is_none_or(|&c| !is_ident(c)))
                 });
-                if pipe && next_non_ws(&code, at + id.len()) == Some(b'(') {
+                if pipe && called_at(&code, at + id.len()) {
                     // A `const fn` on the handle's bits: the kernel is not asked.
                     if id == "is_token" {
                         continue;
@@ -2385,7 +2464,7 @@ mod image_profiles {
                 // by name is issued by whoever calls it, so it counts as a call.
                 let next = next_non_ws(&code, at + id.len());
                 let by_name = fns.contains_key(id) && !matches!(next, Some(b'!' | b':'));
-                if !qualified || (next != Some(b'(') && !by_name) {
+                if !qualified || (!called_at(&code, at + id.len()) && !by_name) {
                     continue; // not a call: a const, a type, a macro (`sys::cstr!`)
                 }
                 // `#[sys::main(panic_exit = 70)]`: an attribute macro, whose
@@ -2646,6 +2725,50 @@ mod image_profiles {
         let src = "fn h(c: &mut sys::Cap<sys::targets::Endpoint>) { let _ = sys::caps::revoke(c); }";
         let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
         assert_eq!(calls, set(&[nr::SYS_CAP_REVOKE, nr::SYS_CAP_CLOSE]));
+    }
+
+    /// **Every shape of a held handle and of a typed call is seen:** a
+    /// turbofish call (`sys::caps::lookup::<T>(..)`, generics nested) issues
+    /// what the function issues and, as it hands back a handle, the close of
+    /// its drop; `Cap` named through `azos_abi::cap::`, `azos_abi::prelude`
+    /// (by name, renamed or by glob) or a `use` list is held. A word that only
+    /// contains the letters (`capacity`, `Capture`) is not.
+    ///
+    /// **Canary.** `scan-shapes-narrow-canary` restores the scanner that saw
+    /// only `sys::Cap` and `(` right after the name: red.
+    #[test]
+    fn every_shape_of_a_held_cap_and_a_typed_call_is_seen() {
+        use azos_abi::syscall_nr as nr;
+        let set = |v: &[u64]| v.iter().map(|&n| n as u16).collect::<BTreeSet<u16>>();
+        let lookup_and_close = set(&[nr::SYS_CAP_INFO, nr::SYS_CAP_CLOSE]);
+        for src in [
+            "fn f() { let e = sys::caps::lookup::<sys::targets::Endpoint>(3); }",
+            "fn f() { let e = sys::caps::lookup :: < azos_abi::cap::targets::Endpoint > (3); }",
+            "fn f() { let e = azos_libsys::caps::lookup::<Wrap<Cap<Endpoint>>>(3); }",
+        ] {
+            let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+            assert_eq!(calls, lookup_and_close, "{src}");
+        }
+        let held = set(&[nr::SYS_CAP_CLOSE]);
+        for src in [
+            "fn f(c: azos_abi::cap::Cap<Endpoint>) {}",
+            "fn f() { let c = azos_abi::cap::Cap::<Endpoint>::from_raw(h); }",
+            "use azos_abi::cap::{targets, Cap};\nfn f(c: Cap<targets::Endpoint>) {}",
+            "use azos_abi::prelude::{Cap, CapPerms};\nfn f(c: Cap<E>) {}",
+            "use azos_abi::prelude::*;\nfn f(c: Handle) {}",
+            "use azos_abi::cap::Cap as Handle;\nfn f(c: Handle<E>) {}",
+            "use sys::{Cap, targets::Port};\nfn f(p: Cap<Port>) {}",
+        ] {
+            let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+            assert_eq!(calls, held, "{src}");
+        }
+        for src in [
+            "fn f() { let capacity = 3; struct Capture; let x = Caps::new(); }",
+            "use azos_idl::Cap;\nfn f() { let m = Cap::<sys::dev::memctl::VolatileMem>::from_raw(3); }",
+        ] {
+            let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+            assert!(calls.is_empty(), "{src}: {calls:?}");
+        }
     }
 
     /// A call under a typed module's prefix that libsys does not define stops
