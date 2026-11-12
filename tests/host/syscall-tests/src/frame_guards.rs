@@ -113,8 +113,9 @@ impl Task {
 impl Drop for Task {
     fn drop(&mut self) {
         crate::frame_host::release_all(self.tid);
-        ipc_task_pool::shim_kill(self.tid);
+        // The exit hook runs while the task is still there (its Domain's objects).
         azos_ipc::memobj::memobj_release_all(self.tid);
+        ipc_task_pool::shim_kill(self.tid);
     }
 }
 

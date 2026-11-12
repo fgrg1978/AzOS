@@ -206,9 +206,11 @@ impl Holder {
 
 impl Drop for Holder {
     fn drop(&mut self) {
+        // The exit hook runs while the task is still there: its objects are
+        // its Domain's, found through the live task.
+        azos_ipc::memobj::memobj_release_all(self.tid);
         ipc_task_pool::shim_kill(self.tid);
         azos_sched::shim_unbind_domains();
-        azos_ipc::memobj::memobj_release_all(self.tid);
         for &dom in self.doms.iter().rev() {
             azos_sched::domain::leave(dom);
         }

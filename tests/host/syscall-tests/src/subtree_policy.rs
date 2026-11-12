@@ -108,6 +108,11 @@ impl Scene {
     /// capability table, in the Domain `dom` (`None`: in no Domain, as a
     /// kernel task).
     fn task_in(&mut self, dom: Option<Key>) {
+        // The task before leaves the one slot they share: its exit hook runs
+        // while it still holds the slot, and gives its Domain's objects back.
+        if let Some(&prev) = self.tids.last() {
+            azos_ipc::memobj::memobj_release_all(prev);
+        }
         let tid = fresh_tid();
         self.tids.push(tid);
         ipc_task_pool::shim_bind(tid, SLOT);
@@ -127,10 +132,14 @@ impl Drop for Scene {
         azos_sched::set_current_user_pt(0);
         azos_sched::set_current_task_tid(0);
         azos_sched::set_current_proc_tid(0);
+        // The exit hook runs while the task is still in its Domain: the objects
+        // are the Domain's, found through the live task.
+        for &t in &self.tids {
+            azos_ipc::memobj::memobj_release_all(t);
+        }
         azos_sched::shim_unbind_domains();
         for &t in &self.tids {
             azos_ipc::port::port_release_all(t);
-            azos_ipc::memobj::memobj_release_all(t);
             azos_ipc::cap_store::reset(t);
         }
         for &k in self.doms.iter().rev() {
