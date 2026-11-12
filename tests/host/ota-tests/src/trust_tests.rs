@@ -241,6 +241,25 @@ mod chain {
         assert_eq!(floors_to_hold(&m.replay.set), (1, 1));
     }
 
+    /// After a boot that found the chain claimed, nothing verifies and a record is refused as `Busy`, the
+    /// reason, not as the `Storage` an empty set and the mirrors' set disagreeing would read as.
+    /// **Canary:** `trust-canary-busy-storage`.
+    #[test]
+    fn after_a_busy_boot_a_record_is_refused_as_busy() {
+        use crate::trust::{refused_before_apply, InForce};
+        use azos_crypto::keyset::Refusal;
+        let chain = record(A, 1, Op::Add, 0, &pk(B));
+        let m = mirrors([&chain, &[]], 0, 0);
+        let none = mirrors([&[], &[]], 0, 0);
+        assert_eq!(refused_before_apply(&InForce::Busy, &m), Some(Refusal::Busy));
+        assert_eq!(refused_before_apply(&InForce::Busy, &none), Some(Refusal::Busy));
+        assert!(InForce::<4>::Busy.keys(|| m.replay.set).is_empty());
+        assert_eq!(refused_before_apply(&InForce::Unloaded, &m), None);
+        assert_eq!(refused_before_apply(&InForce::Set(m.replay.set), &m), None);
+        assert_eq!(refused_before_apply(&InForce::Set(none.replay.set), &m), Some(Refusal::Storage));
+        assert_eq!(refused_before_apply(&InForce::Set(m.replay.set), &mirrors([&chain, &[]], 0, 2)), Some(Refusal::Cut));
+    }
+
     /// A record that would leave the recovery slot's key retired is refused. **Canary:** `trust-canary-recovery-key`.
     #[test]
     fn a_record_cannot_retire_the_key_the_recovery_slot_is_signed_with() {

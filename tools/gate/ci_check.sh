@@ -13842,7 +13842,8 @@ host_job key_rotation_check_row "key rotation: kernel check (x86_64)" x86_64
 # so a cut at any byte of it leaves a chain that verifies; a partial tail is dropped; a chain shorter than BOOTMETA
 # remembers is cut; the boot holds the floors the chain reaches; a record cannot retire the recovery slot's key, at the
 # console or in a chain copied to the volume, and a record BOOTMETA already remembers is not judged again; without a
-# recovery signature to tell which key to keep, an enforced build refuses a record that retires any key.
+# recovery signature to tell which key to keep, an enforced build refuses a record that retires any key; after a boot
+# that found the chain claimed, a record is refused as Busy.
 host_job host_canary_row "keyset: persist cut canary" ota-tests key-rotation,trust-canary-truncating-persist a_cut_at_every_byte_of_a_persist_leaves_a_chain_that_verifies
 host_job host_canary_row "keyset: partial tail canary" ota-tests key-rotation,trust-canary-tail-append a_partial_tail_is_not_built_on
 host_job host_canary_row "keyset: cut chain (boot) canary" ota-tests key-rotation,trust-canary-cut-chain a_chain_shorter_than_the_volume_remembers_is_cut
@@ -13853,6 +13854,8 @@ host_job host_canary_row "keyset: replay recovery canary" ota-tests key-rotation
 host_job host_canary_row "keyset: recovery rejudged canary" ota-tests key-rotation,trust-canary-recovery-rejudged a_rotation_the_device_already_runs_on_is_not_judged_again
 host_job host_feature_row "ota: no recovery sig, enforced refuses" ota-tests key-rotation without_a_recovery_signature_an_enforced_build_refuses_a_record_that_retires_a_key
 host_job host_canary_row "keyset: unknown recovery sig canary" ota-tests key-rotation,trust-canary-recovery-unknown without_a_recovery_signature_an_enforced_build_refuses_a_record_that_retires_a_key
+host_job host_feature_row "ota: busy boot, apply says Busy" ota-tests key-rotation after_a_busy_boot_a_record_is_refused_as_busy
+host_job host_canary_row "keyset: busy boot canary" ota-tests key-rotation,trust-canary-busy-storage after_a_busy_boot_a_record_is_refused_as_busy
 host_job host_canary_row "keyset: rotate order canary" crypto-tests keyset-canary-rotate-order a_rotation_can_re_add_a_key_its_floor_drops_the_tombstone_of
 host_job host_canary_row "keyset: spliced record canary" crypto-tests keyset-canary-prev-ignored a_record_spliced_from_another_chain_is_refused
 host_job host_canary_row "keyset: reordered chain canary" crypto-tests keyset-canary-prev-ignored a_reordered_chain_is_refused

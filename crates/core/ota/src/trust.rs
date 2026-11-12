@@ -95,6 +95,44 @@ pub fn replay_mirrors<const N: usize>(
     Mirrors { replay: r, source, good_len, cut }
 }
 
+/// The set in force, as the boot's replay left it.
+#[derive(Clone, Copy)]
+pub enum InForce<const N: usize> {
+    /// Not replayed yet: the embedded key alone.
+    Unloaded,
+    /// The boot found the chain claimed: nothing verifies until a boot replays it.
+    Busy,
+    /// What the chain led to, or the last record applied since.
+    Set(KeySet<N>),
+}
+
+impl<const N: usize> InForce<N> {
+    /// The keys that verify; `anchor` is the embedded key's set.
+    pub fn keys(&self, anchor: impl FnOnce() -> KeySet<N>) -> KeySet<N> {
+        match self {
+            InForce::Unloaded => anchor(),
+            InForce::Busy => KeySet::empty(),
+            InForce::Set(s) => *s,
+        }
+    }
+}
+
+/// Why a record is refused before it is read: the boot could not load the set (`Busy`), the chain was cut
+/// (`Cut`), or the set in force is not what the mirrors lead to (`Storage`). **Canary:**
+/// `trust-canary-busy-storage` holds a busy boot's set as an empty one, which the mirrors call `Storage`.
+pub fn refused_before_apply<const N: usize>(held: &InForce<N>, m: &Mirrors<N>) -> Option<Refusal> {
+    let held = match held {
+        InForce::Busy if cfg!(feature = "trust-canary-busy-storage") => InForce::Set(KeySet::empty()),
+        h => *h,
+    };
+    match held {
+        InForce::Busy => Some(Refusal::Busy),
+        _ if m.cut => Some(Refusal::Cut),
+        InForce::Set(h) if h.seq() != m.replay.set.seq() => Some(Refusal::Storage),
+        _ => None,
+    }
+}
+
 /// Where the next record is written: the mirror that was NOT kept, whole, as the kept one's good bytes and the
 /// record. The kept mirror is never opened for writing, so no cut can touch it. `None`: no room.
 /// **Canary:** `trust-canary-truncating-persist` rewrites the kept mirror in place.

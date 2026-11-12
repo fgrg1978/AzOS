@@ -15,7 +15,7 @@
 //! (this crate does not link the decision log).
 
 use crate::secure_boot::{ROOT_PUBKEY, SECURE_BOOT_PUBKEY};
-use crate::trust::{self, CHAIN_MAX};
+use crate::trust::{self, InForce, CHAIN_MAX};
 use azos_crypto::keyset::{KeySet, Outcome, Refusal};
 use azos_sync::claim::Claim;
 use azos_sync::spinlock::SpinLock;
@@ -32,9 +32,8 @@ const CHAIN_VFS_PATHS: [&[u8]; 2] = [b"/fat/KEYSET.A", b"/fat/KEYSET.B"];
 /// The recovery slot's signature file.
 const RECOVERY_SIG_PATH: &[u8] = b"/KERN_R.SIG";
 
-/// The set in force; `None` until the boot has replayed the chain, in which
-/// case the embedded key alone is trusted.
-static SET: SpinLock<Option<Set>> = SpinLock::new(None);
+/// The set in force; the embedded key alone until the boot has replayed the chain.
+static SET: SpinLock<InForce<KEY_SET_N>> = SpinLock::new(InForce::Unloaded);
 /// The mirrors' bytes while they are read or written: one user at a time, refused
 /// rather than waited for.
 static CHAIN: Claim<[[u8; CHAIN_MAX]; 2]> = Claim::new([[0; CHAIN_MAX]; 2]);
@@ -47,7 +46,7 @@ fn anchor() -> Set {
 #[must_use]
 pub fn trusted_keys() -> impl azos_crypto::sig::TrustedKeys {
     let held = *SET.lock();
-    held.unwrap_or_else(anchor)
+    held.keys(anchor)
 }
 
 /// The file at `path` (a root-relative name) into `out`: how many bytes, `0` for none or no volume.
@@ -114,12 +113,12 @@ fn replay_both<T>(
 /// verifies), not the embedded key. The floors the chain reaches are held in BOOTMETA.
 pub fn key_set_load(each: &mut dyn FnMut(&Outcome)) -> KeySetStatus {
     let Some(mut chain) = CHAIN.try_acquire() else {
-        *SET.lock() = Some(Set::empty());
+        *SET.lock() = InForce::Busy;
         return status_of(&Set::empty(), 0, Some((0, Refusal::Busy)), false);
     };
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
     let m = replay_both(&chain, lens, |o| each(o), |m, _| m);
-    *SET.lock() = Some(m.replay.set);
+    *SET.lock() = InForce::Set(m.replay.set);
     if m.cut {
         each(&Outcome { op: 0, seq: m.replay.set.seq(), key8: 0, floor: m.replay.set.floor(), result: Err(Refusal::Cut) });
     } else {
@@ -133,13 +132,13 @@ pub fn key_set_load(each: &mut dyn FnMut(&Outcome)) -> KeySetStatus {
 #[must_use]
 pub fn key_set_status() -> KeySetStatus {
     let held = *SET.lock();
-    status_of(&held.unwrap_or_else(anchor), 0, None, false)
+    status_of(&held.keys(anchor), 0, None, false)
 }
 
 /// Apply one record to the set in force and make it durable. The outcome says what happened; the set
 /// and the files change only when it is `Ok`. Under the claim: the set is read after it is taken, the
 /// mirrors are replayed and the set in force must be what they lead to (a volume that changed under us is
-/// `Storage`), a cut chain takes nothing, and the recovery slot's rule judges the record as the replay does.
+/// `Storage`; a boot that could not load the set is `Busy`), a cut chain takes nothing, and the recovery slot's rule judges the record as the replay does.
 pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Outcome)) -> Outcome {
     let refuse = |why: Refusal, set: &Set| Outcome { op: 0, seq: 0, key8: 0, floor: set.floor(), result: Err(why) };
     let Some(mut chain) = CHAIN.try_acquire() else {
@@ -151,12 +150,9 @@ pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Outcome)) -> Outcome {
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
     let (m, set, mut o) = replay_both(&chain, lens, |_| {}, |m, rule| {
         let mut set = m.replay.set;
-        let o = if m.cut {
-            refuse(Refusal::Cut, &set)
-        } else if held.is_some_and(|h| h.seq() != set.seq()) {
-            refuse(Refusal::Storage, &set)
-        } else {
-            trust::apply(&mut set, rec, rule)
+        let o = match trust::refused_before_apply(&held, &m) {
+            Some(why) => refuse(why, &set),
+            None => trust::apply(&mut set, rec, rule),
         };
         (m, set, o)
     });
@@ -166,7 +162,7 @@ pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Outcome)) -> Outcome {
     if o.result.is_ok() {
         // In force as soon as the chain holds it: a floor that cannot be written below leaves the
         // chain ahead of BOOTMETA, the safe direction.
-        *SET.lock() = Some(set);
+        *SET.lock() = InForce::Set(set);
         let (epoch, seq) = trust::floors_to_hold(&set);
         let (held_epoch, held_seq) = crate::slots::ota_raise_key_floors(epoch, seq);
         if held_epoch < epoch || held_seq < seq {
