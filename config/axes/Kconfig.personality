@@ -122,6 +122,27 @@ config LX_MODULE_MAP_PER_ID
       can run, at the price of one fixed slot per module of the class in
       the module window (the ext4 set takes under 2 MiB of the 32 MiB).
 
+config LX_SERVER_PER_DEVICE
+    # cargo-feature: lx-server-per-device
+    bool "One Linux server per device, not one per driver class"
+    depends on LX_MODULE_MAP_PER_ID
+    default y if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default n
+    help
+      By default one server process hosts every module of a driver class:
+      the modules of two devices of the class share an address space, so a
+      fault or a compromise in one driver reaches the other device's driver.
+      With this on a server serves ONE device: the kernel pins the first leaf
+      module a server verifies, refuses a second one, and hands the server of a
+      class the module list of the first bound device of the class alone.
+
+      Cost: the other devices of the class are not served, and a server's
+      ~160 pages are paid for each device that has one. Default y only where
+      the threat model is an attacker with the device in hand or a workload
+      kept apart from the host (SECURITY_SEPARATION_STATIC,
+      SECURITY_CONFIDENTIAL): there a driver bug must not cross from one
+      peripheral to another. Generic default n.
+
 endif # LINUX_DRIVERS
 
 config LX_MODULE_TOKENS

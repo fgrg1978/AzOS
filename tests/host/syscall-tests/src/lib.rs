@@ -326,7 +326,7 @@ mod module_table_tests {
 
 #[cfg(test)]
 mod module_map_tests {
-    use crate::module_map::{justified, Row};
+    use crate::module_map::{justified, load_order, Pins, Row};
 
     /// The shape `tools/build/module_hashes.py` writes, dependencies first: two
     /// USB leaves sharing a library over the base, a net leaf over the base, a
@@ -369,6 +369,54 @@ mod module_map_tests {
         assert!(!justified(MAP, "usb", &["HID_Y.KO"], "LIB.KO"), "HID_Y.KO does not need LIB.KO");
         assert!(justified(MAP, "usb", &["HID_X.KO", "HID_Y.KO"], "HID_Y.KO"), "two devices, two leaves");
         assert!(justified(MAP, "lxskel", &["LXTEST.KO"], "LXTEST.KO"), "a leaf with no dependency");
+    }
+
+    /// The list a server loads: dependencies first, the admitted devices' leaves
+    /// only, or with no device list the whole class.
+    #[test]
+    fn the_load_order_is_dependencies_first_for_the_wanted_leaves_or_the_whole_class() {
+        let mut out = [""; 16];
+        let n = load_order(MAP, "usb", Some(&["HID_X.KO"]), &mut out);
+        assert_eq!(&out[..n], ["LXBASE.KO", "LIB.KO", "HID_X.KO"], "one leaf and what it needs");
+        let n = load_order(MAP, "usb", Some(&["HID_Y.KO", "HID_X.KO"]), &mut out);
+        assert_eq!(&out[..n], ["LXBASE.KO", "LIB.KO", "HID_X.KO", "HID_Y.KO"], "map order, each once");
+        assert_eq!(load_order(MAP, "usb", Some(&[]), &mut out), 0, "no admitted device, no module");
+        let n = load_order(MAP, "usb", None, &mut out);
+        assert_eq!(&out[..n], ["LXBASE.KO", "LIB.KO", "HID_X.KO", "HID_Y.KO"], "the whole class, without STRAY.KO");
+        let n = load_order(MAP, "lxskel", None, &mut out);
+        assert_eq!(&out[..n], ["LXTEST.KO"]);
+        let mut small = [""; 2];
+        assert_eq!(load_order(MAP, "usb", None, &mut small), 2, "a module that does not fit is left out, never wrapped");
+    }
+
+    /// With the per-device option a task serves one leaf: the second is refused
+    /// whatever the devices want, what the first needs stays admitted, and the
+    /// pin goes with the task. Without it (`justified` alone) both load.
+    /// Canary `module-pin-canary` (the pin is not kept): the refusal goes red.
+    #[test]
+    fn a_server_serves_one_device_and_the_pin_goes_with_the_task() {
+        let both = ["HID_X.KO", "HID_Y.KO"];
+        let mut pins = Pins::<4>::new();
+        assert!(pins.permit(7, MAP, "usb", &both, "LXBASE.KO"), "a dependency pins nothing");
+        assert!(pins.permit(7, MAP, "usb", &both, "HID_Y.KO"), "the first leaf");
+        assert!(!pins.permit(7, MAP, "usb", &both, "HID_X.KO"), "a second leaf for one server");
+        assert!(!pins.permit(7, MAP, "usb", &both, "LIB.KO"), "what only the other leaf needs");
+        assert!(pins.permit(7, MAP, "usb", &both, "LXBASE.KO"), "what the pinned leaf needs");
+        assert!(pins.permit(8, MAP, "usb", &both, "HID_X.KO"), "another server, another device");
+        pins.release(7);
+        assert!(pins.permit(7, MAP, "usb", &both, "HID_X.KO"), "a task that exited left its pin behind");
+        assert!(!pins.permit(9, MAP, "usb", &both, "STRAY.KO"), "justification still applies");
+        // Without the option every wanted leaf loads: the rule is `justified` alone.
+        assert!(justified(MAP, "usb", &both, "HID_X.KO") && justified(MAP, "usb", &both, "HID_Y.KO"));
+    }
+
+    /// A pin table with no free slot refuses a new leaf, never admits it.
+    #[test]
+    fn a_full_pin_table_refuses_a_new_leaf() {
+        let mut pins = Pins::<1>::new();
+        assert!(pins.permit(1, MAP, "usb", &["HID_X.KO"], "HID_X.KO"));
+        assert!(!pins.permit(2, MAP, "usb", &["HID_Y.KO"], "HID_Y.KO"));
+        assert!(pins.permit(2, MAP, "usb", &["HID_Y.KO"], "LXBASE.KO"));
     }
 
     /// A dependency cycle the build refuses must still terminate, and a map

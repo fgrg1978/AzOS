@@ -857,6 +857,19 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
     #[cfg(feature = "gpio-soft-expander")]
     add(Device::dt("gpio-soft", b"azos,soft-gpio", 0, 0, 0));
 
+    // The skeleton server's test leaves (`crates/drivers/lx/FIXTURE_IDS`): one
+    // node per leaf, which the bus matches to the leaf's module and class. A
+    // server's module list is what the bus admitted, so without the second node
+    // (gate canary `lx-skel-xz-absent`) the base and its decompression test are
+    // neither handed to the server nor verified for it.
+    #[cfg(feature = "lx-server")]
+    {
+        add(Device::dt("lx-test", b"azos,lx-test", 0, 0, 0));
+        if !canary!("lx-skel-xz-absent") {
+            add(Device::dt("lx-xz", b"azos,lx-xz", 0, 0, 0));
+        }
+    }
+
     // The kernel's own hardware among them is bound now: it was brought up
     // before this point.
     run_stage(&super::driver_records::pinned, KernelEnv::plain());

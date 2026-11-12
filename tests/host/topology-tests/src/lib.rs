@@ -834,7 +834,7 @@ mod compmgr_view {
     }
 
     impl Host for World {
-        fn spawn(&mut self, _dir: &[u8], image: &[u8]) -> Result<u32, i32> {
+        fn spawn(&mut self, _dir: &[u8], image: &[u8], _args: &[u8]) -> Result<u32, i32> {
             self.next += 1;
             self.spawned.push((String::from_utf8(image.to_vec()).unwrap(), self.next));
             Ok(self.next)
@@ -884,6 +884,7 @@ mod compmgr_view {
                     serves: f[2].as_bytes(),
                     needs: f[3].as_bytes(),
                     dir: f.get(4).copied().unwrap_or("").as_bytes(),
+                    args: b"",
                 }
             })
             .collect()
@@ -938,11 +939,11 @@ mod compmgr_view {
     struct Refusing<'a>(World, &'a str);
 
     impl Host for Refusing<'_> {
-        fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32> {
+        fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
             if image == self.1.as_bytes() {
                 return Err(-13);
             }
-            self.0.spawn(dir, image)
+            self.0.spawn(dir, image, args)
         }
         fn stop(&mut self, tid: u32) {
             self.0.stop(tid)
@@ -5321,6 +5322,24 @@ mod launch_cap_tests {
                     "{} writes {}", row.name.as_str(), c.target.as_str());
             }
         }
+    }
+
+    /// The skeleton server serves the class of the test leaves
+    /// (`crates/drivers/lx/FIXTURE_IDS`), so it starts when the soft test
+    /// nodes are admitted and waits for them otherwise. A class the file and
+    /// the row disagree on would leave the server waiting for ever.
+    #[test]
+    fn the_linux_server_row_serves_the_class_of_the_fixture_ids() {
+        let ids = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/drivers/lx/FIXTURE_IDS")).unwrap();
+        let classes: Vec<&str> = ids.lines().map(|l| l.split('#').next().unwrap()).filter_map(|l| l.split_whitespace().next()).collect();
+        assert!(!classes.is_empty(), "no fixture ids");
+        let topo = default_minimal();
+        let Some(lx) = topo.find_task(&MaybeStr::from_bytes(b"LXSRV.ELF")) else {
+            assert!(!cfg!(feature = "lx-server"));
+            return;
+        };
+        assert!(classes.iter().all(|c| *c == lx.lx_class.as_str()), "classes {classes:?}, row {:?}", lx.lx_class.as_str());
+        assert!(topo.tasks().iter().filter(|t| t.name.as_bytes() != b"LXSRV.ELF").all(|t| t.lx_class.is_empty()));
     }
 
     #[test]

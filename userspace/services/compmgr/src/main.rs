@@ -46,7 +46,7 @@ use azos_idl::OnFailure;
 use azos_libsys as sys;
 use core::fmt::Write as _;
 use azos_inspect_lib::{str_in, u64_in, Error, Inspector, Source, Str, Value};
-use tree::{Event, EventKind, Host, Intensity, Row, Tree, DIR_MAX, MAX_COMPONENTS, NAME_MAX};
+use tree::{Event, EventKind, Host, Intensity, Row, Tree, ARGS_MAX, DIR_MAX, MAX_COMPONENTS, NAME_MAX};
 
 /// How long the loop sleeps when no restart is due: the latency of noticing
 /// a child's end.
@@ -125,6 +125,7 @@ struct PlanRow {
     serves: Str,
     needs: Str,
     dir: Str,
+    modules: Str,
 }
 
 /// The plan as read: its rows, and whether it was whole.
@@ -158,7 +159,7 @@ fn read_plan(plan: &mut Plan) -> Result<(), NoPlan> {
                     return Ok(None);
                 }
                 let s = |p| str_in(r, info.id, p).map(|v| v.unwrap_or(Str::EMPTY));
-                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")? }))
+                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules: s("modules")? }))
             })();
             match row {
                 Ok(Some(row)) if plan.n < MAX_COMPONENTS => {
@@ -187,10 +188,10 @@ enum NoPlan {
     Tree(Error),
 }
 
-const _: () = assert!(NAME_MAX <= 128 && DIR_MAX <= 128);
+const _: () = assert!(NAME_MAX <= 128 && DIR_MAX <= 128 && ARGS_MAX <= 128);
 
 impl Host for Kernel {
-    fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32> {
+    fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
         let mut path = [0u8; PATH_MAX];
         let dir: &[u8] = if dir.is_empty() { b"/fat" } else { dir };
         let n = dir.len() + 1 + image.len();
@@ -201,6 +202,12 @@ impl Host for Kernel {
         path[dir.len()] = b'/';
         path[dir.len() + 1..n].copy_from_slice(image);
         let mut req = request::child_request();
+        let mut argv = [0u8; azos_abi::ushell::SPAWN_ARGV_MAX];
+        if !args.is_empty() {
+            let (bytes, argc) =
+                request::argv_block(image, args, &mut argv).ok_or(-(sys::Status::Invalid as i32))?;
+            (req.argv_ptr, req.argv_bytes, req.argc) = (argv.as_ptr() as u64, bytes, argc);
+        }
         match sys::domain::spawn(&path[..n + 1], Some(&mut req)) {
             Ok(child) => {
                 self.hold(child.id, child.task);
@@ -339,7 +346,7 @@ fn main() -> ! {
         let _ = sys::console_write(sys::STDOUT, line.bytes());
         sys::exit(NO_VIEW_EXIT);
     }
-    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"" }; MAX_COMPONENTS];
+    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", args: b"" }; MAX_COMPONENTS];
     for (r, p) in rows.iter_mut().zip(plan.rows.iter().flatten()) {
         *r = Row {
             image: p.image.as_bytes(),
@@ -347,6 +354,7 @@ fn main() -> ! {
             serves: p.serves.as_bytes(),
             needs: p.needs.as_bytes(),
             dir: p.dir.as_bytes(),
+            args: p.modules.as_bytes(),
         };
     }
     // The one reference, for the life of the program.

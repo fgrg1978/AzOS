@@ -139,6 +139,14 @@ The cost is that every new or changed `.ko` needs a kernel rebuild and an image 
 
 `tests/host/syscall-tests` holds the verdict to that (`a_ko_outside_the_table_is_refused`, with the gate canary `module-unlisted-canary`, which admits an unlisted name and must turn the test red), and the gate's QEMU rows hold the kernel path: a tampered `LXTEST.KO` or `XZ_DEC.KO` is refused and recorded, and the `lx-verify-canary` kernel, which skips the digest compare for a listed name, turns the tamper row red.
 
+### Modules follow the hardware present
+
+With `LX_MODULE_MAP_PER_ID` a class server loads only what an admitted device justifies. The build writes a module map next to the digest table (`tools/build/lx_module_map.py`, through `module_hashes.py`): each module's class (the hardware bus's Linux match table gives it for a leaf) and its `depends=` from `.modinfo`, dependencies first; a dependency cycle, a dependency that is no module of the set and a built module with no digest row fail the build. The bus keeps, per bound device, the leaf module its id came from (`Bus::linux_modules_wanted`). The kernel works out the server's list (the admitted devices' leaves and what they need, in map order) and the component manager passes it as the server's arguments, each module with its slot.
+
+Every module has a fixed slot in the module window, planned once over the whole set, so a module's relocated text depends only on its own slot and its dependencies' and the post-relocation digest holds for any subset. `DOMAIN_MODULE_VERIFY` refuses, with a recorded refusal, a module that no admitted device of the caller's class justifies (the caller's class is its topology row's `lx_class`) and that is no dependency of one. With `LX_SERVER_PER_DEVICE` a server also serves one device: the first leaf it verifies pins it. Without the option a server loads its class's whole list in map order and the kernel judges the digest and, with the post-relocation digest, the placement.
+
+There is no unload: a module lives as long as its server, and a server's exit is the unload. A module still needs its row in the build-time table, so this narrows what a compromised class server can run; it adds no way to admit a module.
+
 ### Module set and symbol discipline
 
 `lxbase.ko` is built first and every other module after it. The rules, in `tools/lint/lx_license_lint.py --ko DIR` over the Kbuild output:

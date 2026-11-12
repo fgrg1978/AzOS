@@ -37,6 +37,13 @@ pub(crate) const NAMES: &[&str] = &[
     // syscall/module_ops.rs: the post-relocation compare is not made (gate row
     // `lx: post-relocation canary (no digest)`).
     "lx-postreloc-skip",
+    // syscall/module_ops.rs: DOMAIN_MODULE_VERIFY does not ask what the admitted
+    // devices justify (gate row `lx: unlisted module canary (rv)`).
+    "lx-unjustified",
+    // boot/hwbus.rs: the skeleton's decompression test node is not added, so
+    // the server's module list is the test leaf alone (gate rows `lx: unlisted
+    // module refused`).
+    "lx-skel-xz-absent",
     // boot/early.rs: no task stack gets its guard page
     // (ktest `sched_stack_guards_unmapped`).
     "stack-guard-skip",
@@ -784,6 +791,7 @@ pub(crate) fn arm_from_cmdline(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
             canary!("lx-postreloc-tamper"),
             canary!("lx-postreloc-skip"),
             canary!("lx-postreloc-commit-first"),
+            canary!("lx-unjustified"),
         );
     }
 }

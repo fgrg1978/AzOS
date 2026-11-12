@@ -13866,6 +13866,14 @@ host_job host_canary_row "lx: unlisted module canary (host)" syscall-tests modul
 # devices want, so the refusal of a leaf no device wants must fail alone.
 host_job host_canary_row "lx: unjustified module canary (host)" syscall-tests module-unjustified-canary \
     a_module_no_admitted_device_justifies_is_refused
+# One server per device (Kconfig LX_SERVER_PER_DEVICE): a task that verified a leaf
+# may not verify another; the canary keeps no pin.
+host_job host_canary_row "lx: one leaf per server canary (host)" syscall-tests module-pin-canary \
+    a_server_serves_one_device_and_the_pin_goes_with_the_task
+# The manager hands a row's module list to the server as its arguments; the
+# canary drops them at the spawn.
+host_job host_canary_row "lx: server arguments canary (host)" compmgr-tests compmgr-args-canary \
+    a_server_is_started_with_the_modules_its_row_carries
 # POSIX pipe (azos_bytepipe): each canary breaks one of the four emulation
 # points, or the recovery of a lock a dying process owned, and requires exactly
 # its test to fail.
@@ -31717,11 +31725,11 @@ par -h -s "hv: riscv64 guest enters (h=on)" hv_guest_enter_rv
 # so the load row goes red) and `lx-server` under `off` (the server starts).
 # A canary that "passes" means the property it guards is not what the row
 # measures. Boots copies of the kernel and the disk (one image per QEMU).
-lx_module_row() { # <label> <isa: rv|arm> <features> <mode: load|tamper|reloc-tamper|off|linux|linux-tamper|linux-other|tasks|tasks-canary> <expect: PASS|FAIL> [runtime canaries, comma-separated]
+lx_module_row() { # <label> <isa: rv|arm> <features> <mode: load|tamper|reloc-tamper|off|linux|linux-tamper|linux-other|tasks|tasks-canary|unlisted|whole-class> <expect: PASS|FAIL> [runtime canaries, comma-separated]
     local label="$1" isa="$2" feats="$3" mode="$4" expect="$5" rtc="${6:-}"
     local append=""; [ -n "$rtc" ] && append="canary=$rtc"
     local kdir="$AZOS_OUT/build/lx/kbuild/riscv64"; [ "$isa" = arm ] && kdir="$AZOS_OUT/build/lx/kbuild/aarch64"
-    case "$mode" in linux*|hwcap*|zknh)
+    case "$mode" in linux*|hwcap*|zknh|unlisted|whole-class)
         if [ ! -f "$kdir/xz_dec.ko" ]; then
             SKIP=$((SKIP + 1))
             printf "  %-26s%s\n" "${label}..." "SKIP (no Kbuild modules: see the 'lx: Kbuild modules' row)"; return 0
@@ -31798,7 +31806,7 @@ PY
         grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
         kill -0 "$pid" 2>/dev/null || break
         case "$mode" in
-            load|tamper|reloc-tamper|linux*|hwcap*|zknh) grep -aqE "\[LXSRV\] (idle|.*FAIL)|\[LX\] module map_x TERMINATED" "$log" 2>/dev/null && break ;;
+            load|tamper|reloc-tamper|linux*|hwcap*|zknh|unlisted|whole-class) grep -aqE "\[LXSRV\] (idle|.*FAIL)|\[LX\] module map_x TERMINATED" "$log" 2>/dev/null && break ;;
             tasks*) grep -aqE "\[LXSRV\] (tasks: |idle|.*FAIL)" "$log" 2>/dev/null && break ;;
             off) if grep -aqF "[compmgr] AzOS component manager" "$log" 2>/dev/null; then
                      # The launcher walks every row in one pass; give a started
@@ -31821,6 +31829,28 @@ PY
                && grep -aqE "\[LX\] module text mapped RX: .* W\^X read back" "$log" \
                && ! grep -aqE "\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then v=PASS
             else why="no init PASS with a W^X read-back (or a FAIL/VIOLATED line)"; fi ;;
+        # The kernel lists the modules the bus's admitted devices justify, and a
+        # module outside the list is refused (Kconfig LX_MODULE_MAP_PER_ID). The
+        # skeleton's second test node is absent (canary `lx-skel-xz-absent`) or the
+        # server serves one device (`LX_SERVER_PER_DEVICE`), so the list is
+        # LXTEST.KO alone: the base and XZ_DEC.KO are neither handed over nor
+        # loaded, and the server's own probe for XZ_DEC.KO, which a compromised
+        # server could make, is refused and recorded. A kernel that admits what
+        # the map lists (canary `lx-unjustified`) answers the probe with a token.
+        unlisted)
+            if grep -aqE "\[LXSRV\] module lxtest init=.* refused: PASS" "$log" \
+               && ! grep -aqE "\[LX\] module (LXBASE|XZ_DEC)\.KO license=" "$log" \
+               && grep -aqE "\[LXSRV\] probe unlisted module XZ_DEC\.KO: rc -1" "$log" \
+               && grep -aqE "\[LX\] module verify REFUSED: tid [0-9]+ XZ_DEC\.KO no admitted device .* RECORDED" "$log" \
+               && ! grep -aqE "\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then v=PASS
+            else why="the list was not LXTEST.KO alone, or the probe for an unlisted module was not refused and recorded"; fi ;;
+        # Without the option the kernel lists the whole class, whichever nodes are
+        # there: the base and the decompression test load and pass.
+        whole-class)
+            if grep -aqE "\[LX\] module XZ_DEC\.KO license=.*kernel-verified, mapped RX" "$log" \
+               && grep -aqE "\[LX\] xz_dec\.ko decompressed XZTEST\.XZ: .*: PASS" "$log" \
+               && ! grep -aqE "\[LXSRV\] probe unlisted|\[LX\] module verify REFUSED|\[LXSRV\] .*FAIL" "$log"; then v=PASS
+            else why="the whole class list was not loaded with the option off"; fi ;;
         reloc-tamper)
             if grep -aqE "\[LX\] module text frozen read-only, not executable: tid [0-9]+ LXTEST\.KO" "$log" \
                && grep -aqE "\[LX\] module map_x REFUSED: tid [0-9]+ LXTEST\.KO: .*relocated text.* RECORDED" "$log" \
@@ -31943,6 +31973,21 @@ par_row lx_module_row "lx: post-relocation canary (no digest)" rv  "qemu,CONFIG_
 par_row lx_module_row "lx: post-relocation commit-first canary"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
 par_row lx_module_row "lx: post-relocation option off loads"   rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
 par_row lx_module_row "lx: post-relocation option-off canary"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
+# Device-justified loading (Kconfig LX_MODULE_MAP_PER_ID, on by default with
+# LINUX_DRIVERS): with the second test node absent only the test leaf is listed,
+# loaded and admitted; the option off lists the whole class; one server per
+# device (LX_SERVER_PER_DEVICE) lists the first device's leaf. The canary admits
+# what the map lists, so the probe gets a token. Rows that need the Kbuild
+# modules skip without them.
+par_row lx_module_row "lx: unlisted module refused (rv)"          rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted PASS lx-skel-xz-absent
+par_row lx_module_row "lx: unlisted module canary (rv)"           rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
+par_row lx_module_row "lx: option off lists the whole class (rv)" rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
+par_row lx_module_row "lx: option-off canary (rv)"                rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server,lx-map-per-id" whole-class FAIL lx-skel-xz-absent
+par_row lx_module_row "lx: one server per device (rv)"            rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" unlisted PASS
+par_row lx_module_row "lx: per-id off loads (rv)"                 rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" load PASS
+par_row lx_module_row "aarch64 lx: unlisted module refused"       arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted PASS lx-skel-xz-absent
+par_row lx_module_row "aarch64 lx: unlisted module canary"        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
+par_row lx_module_row "aarch64 lx: option off lists the whole class" arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
 par_row lx_module_row "aarch64 lx: module loads and runs"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        load   PASS
 par_row lx_module_row "aarch64 lx: module tamper refused"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tamper PASS
 par_row lx_module_row "aarch64 lx: tamper canary"             arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-verify-canary" tamper FAIL

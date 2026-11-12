@@ -338,9 +338,9 @@ lx-postreloc = ["lx-loader"]
 # Kconfig LX_MODULE_MAP_PER_ID: `DOMAIN_MODULE_VERIFY` refuses a module that no
 # admitted device of the caller's class justifies (`module_map.rs`).
 lx-map-per-id = ["lx-loader"]
-# Gate canary only (kernel `lx-unjustified-canary`): a module the map lists is
-# admitted whatever the admitted devices want. Never in a real build.
-module-unjustified-canary = ["lx-map-per-id"]
+# Kconfig LX_SERVER_PER_DEVICE: a class server serves one device, so a task that
+# verified one leaf may not verify another.
+lx-server-per-device = ["lx-map-per-id"]
 # Canary, never in a real build: a task's module tokens are not
 # dropped at its exit (`tests/host/syscall-tests`, `module_tokens`).
 module-token-leak-canary = ["lx-loader"]

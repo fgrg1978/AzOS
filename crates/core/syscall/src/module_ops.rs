@@ -47,7 +47,8 @@
 //!    and what those leaves depend on (`MODULE_MAP`, `module_map.rs`); any
 //!    other module, listed or not, is refused with a recorded refusal. The
 //!    caller's class is its topology row's `lx_class`: a task with none
-//!    justifies nothing.
+//!    justifies nothing. With `LX_SERVER_PER_DEVICE` a server also serves one
+//!    leaf: the first it verifies pins it, and a second is refused.
 //!
 //! **Residual risk with the option off.** The digest covers the input bytes,
 //! not the relocated text: a server that is already compromised can write any
@@ -58,6 +59,7 @@
 //! in the kernel instead would put a relocation engine that parses untrusted input in S-mode, which the driver
 //! placement rules rule out.
 
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_abi::error::Status;
@@ -65,7 +67,6 @@ use azos_abi::syscall_nr::MODULE_MAX_BYTES;
 use azos_drv_sys::kprintln;
 use azos_arch::{ArchPlatform, ARCH};
 
-#[cfg(feature = "lx-map-per-id")]
 use crate::module_map;
 use crate::module_postreloc::{self, Outcome, Verdict as Reloc};
 use crate::module_tokens::Verdict;
@@ -108,6 +109,9 @@ const SLOTS: usize = azos_limits::LX_MODULE_TOKENS;
 
 static TOKENS: azos_sync::SpinLock<crate::module_tokens::Tokens<SLOTS>> =
     azos_sync::SpinLock::new(crate::module_tokens::Tokens::new());
+/// The leaf each server has verified first (Kconfig `LX_SERVER_PER_DEVICE`).
+#[cfg(feature = "lx-server-per-device")]
+static PINS: azos_sync::SpinLock<module_map::Pins<SLOTS>> = azos_sync::SpinLock::new(module_map::Pins::new());
 static NONCE: AtomicU32 = AtomicU32::new(0x4c58_0001);
 static REFUSALS: AtomicU32 = AtomicU32::new(0);
 /// Kconfig `CANARY_RUNTIME` (cargo feature `canary-runtime`): the gate
@@ -122,6 +126,7 @@ mod canaries {
     pub const TAMPER: u32 = 1;
     pub const SKIP: u32 = 2;
     pub const COMMIT_FIRST: u32 = 4;
+    pub const UNJUSTIFIED: u32 = 8;
     static ARMED: AtomicU32 = AtomicU32::new(0);
 
     pub fn arm(bits: u32) {
@@ -137,6 +142,7 @@ mod canaries {
     pub const TAMPER: u32 = 1;
     pub const SKIP: u32 = 2;
     pub const COMMIT_FIRST: u32 = 4;
+    pub const UNJUSTIFIED: u32 = 8;
     pub fn on(_: u32) -> bool {
         false
     }
@@ -146,19 +152,24 @@ fn canary(bit: u32) -> bool {
     canaries::on(bit)
 }
 
-/// Arm the post-relocation gate canaries for this boot (kernel runtime names
-/// `lx-postreloc-tamper`, `lx-postreloc-skip` and `lx-postreloc-commit-first`,
-/// `kernel/src/canary_rt.rs`).
+/// Arm the module-loader gate canaries for this boot (kernel runtime names
+/// `lx-postreloc-tamper`, `lx-postreloc-skip`, `lx-postreloc-commit-first` and
+/// `lx-unjustified`, `kernel/src/canary_rt.rs`).
 #[cfg(feature = "canary-runtime")]
-pub fn arm_postreloc_canaries(tamper: bool, skip: bool, commit_first: bool) {
+pub fn arm_postreloc_canaries(tamper: bool, skip: bool, commit_first: bool, unjustified: bool) {
     canaries::arm(
-        u32::from(tamper) * canaries::TAMPER | u32::from(skip) * canaries::SKIP | u32::from(commit_first) * canaries::COMMIT_FIRST,
+        u32::from(tamper) * canaries::TAMPER
+            | u32::from(skip) * canaries::SKIP
+            | u32::from(commit_first) * canaries::COMMIT_FIRST
+            | u32::from(unjustified) * canaries::UNJUSTIFIED,
     );
 }
 
 /// Task `tid` has exited: its unused tokens go with it (the exit hook,
 /// `kernel/src/boot/sched.rs`). Returns how many were dropped.
 pub fn module_tokens_release(tid: u32) -> usize {
+    #[cfg(feature = "lx-server-per-device")]
+    PINS.lock().release(tid);
     TOKENS.lock().release_all(tid)
 }
 
@@ -184,13 +195,79 @@ fn device_justifies(tid: u32, name: &[u8]) -> bool {
     if class.is_empty() {
         return false;
     }
+    with_wanted(class, |leaves| {
+        #[cfg(feature = "lx-server-per-device")]
+        return PINS.lock().permit(tid, MODULE_MAP, class, leaves, name);
+        #[cfg(not(feature = "lx-server-per-device"))]
+        module_map::justified(MODULE_MAP, class, leaves, name)
+    })
+}
+
+/// Run `f` on the leaf modules the bus's admitted devices of `class` want.
+#[cfg(feature = "lx-map-per-id")]
+fn with_wanted<R>(class: &str, f: impl FnOnce(&[&str]) -> R) -> R {
     let mut wanted = [azos_drv_bus::hwbus::Name::EMPTY; MAX_LEAVES];
     let n = azos_drv_bus::hwbus::with(|b| b.linux_modules_wanted(class, &mut wanted));
     let mut leaves = [""; MAX_LEAVES];
     for (l, w) in leaves.iter_mut().zip(&wanted[..n]) {
         *l = w.as_str();
     }
-    module_map::justified(MODULE_MAP, class, &leaves[..n], name)
+    f(&leaves[..n])
+}
+
+/// The arguments of the server of `class`, written to `out`: the modules it
+/// loads, in load order, space separated, and how many bytes. With Kconfig
+/// `LX_MODULE_MAP_PER_ID` they are the leaves of the admitted devices and what
+/// those need (with `LX_SERVER_PER_DEVICE`, the first device's leaf alone),
+/// each as `NAME:<text>:<data>`, the module's slots in pages from the window
+/// base, hex; without it every module of the class, each as `NAME`, placed
+/// one after the other. A module whose token does not fit is left out, and
+/// so is every one after it: a server never gets half a token.
+pub fn class_args(class: &str, out: &mut [u8]) -> usize {
+    let mut mods = [""; module_map::MAX_MODULES];
+    #[cfg(feature = "lx-map-per-id")]
+    let n = with_wanted(class, |leaves| {
+        let leaves = if cfg!(feature = "lx-server-per-device") { &leaves[..leaves.len().min(1)] } else { leaves };
+        module_map::load_order(MODULE_MAP, class, Some(leaves), &mut mods)
+    });
+    #[cfg(not(feature = "lx-map-per-id"))]
+    let n = module_map::load_order(MODULE_MAP, class, None, &mut mods);
+    let (base, shift) = (azos_limits::LX_MODULE_WINDOW_BASE as u64, azos_limits::PAGE_SHIFT);
+    let mut at = 0;
+    for name in &mods[..n] {
+        let mut tok = [0u8; NAME_MAX + 2 * 17 + 2];
+        let mut w = Tok { b: &mut tok, n: 0 };
+        let _ = match MODULE_SLOTS.iter().find(|s| s.0 == *name) {
+            Some(s) => write!(w, "{}:{:x}:{:x}", name, (s.1 - base) >> shift, (s.3 - base) >> shift),
+            None => write!(w, "{}", name),
+        };
+        let len = w.n;
+        let sep = usize::from(at != 0);
+        if at + sep + len > out.len() {
+            break;
+        }
+        if sep == 1 {
+            out[at] = b' ';
+        }
+        out[at + sep..at + sep + len].copy_from_slice(&tok[..len]);
+        at += sep + len;
+    }
+    at
+}
+
+/// A token's bytes, written in place.
+struct Tok<'a> {
+    b: &'a mut [u8],
+    n: usize,
+}
+
+impl core::fmt::Write for Tok<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.n + s.len();
+        self.b.get_mut(self.n..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.n = end;
+        Ok(())
+    }
 }
 
 /// `DOMAIN_MODULE_VERIFY`: see `azos_abi::syscall_nr::DOMAIN_MODULE_VERIFY`.
@@ -249,8 +326,10 @@ pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i6
         }
     }
 
+    // Gate canary (`lx-unjustified`): a listed module is admitted whatever the
+    // admitted devices want.
     #[cfg(feature = "lx-map-per-id")]
-    if !device_justifies(tid, name) {
+    if !(CANARY_RT && canary(canaries::UNJUSTIFIED)) && !device_justifies(tid, name) {
         let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
         if prior < 8 {
             azos_drv_sys::kwarn!(

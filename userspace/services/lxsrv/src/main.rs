@@ -39,6 +39,16 @@
 //! This image still links no Linux object: the GPL code exists only inside
 //! those `.ko` files, mapped at run time (`tools/lint/lx_license_lint.py`).
 //!
+//! The modules it loads are its arguments: the kernel works out, from the devices
+//! the bus admitted, the leaves of this server's class and what they depend on,
+//! in dependency order, and the component manager passes the list
+//! (`NAME.KO:<text slot>:<data slot>` with Kconfig `LX_MODULE_MAP_PER_ID`, so a
+//! module sits at the same address whatever else is loaded). A module's
+//! imports resolve against the exports of the modules its `depends=` names,
+//! then the host ABI. The server never chooses: asking the kernel to verify a
+//! module that no admitted device justifies is refused, and `probe_unlisted`
+//! shows it. Unload is the server's exit.
+
 //! Its topology row (`lx-server` kernels only) grants one capability, READ on
 //! the kernel entropy pool, which keys and randomizes its allocator
 //! (`azos_ualloc`, Kconfig `USER_ALLOC_*`): a Linux server never holds an
@@ -207,19 +217,29 @@ unsafe impl Sync for Win {}
 static WINDOW: Win = Win(UnsafeCell::new(None));
 
 /// Where the module window puts a module's text and data (Kconfig
-/// `LX_MODULE_WINDOW_*`). Planned BEFORE the kernel is asked to verify the
-/// module, and the slot is taken whatever the verdict: the build hashed every
-/// module at the address its position in the load order gives it
-/// (`MODULE_POSTRELOC`), so a refused or absent module must not shift the ones
-/// after it.
-fn plan_module(l: &Layout) -> Option<Placement> {
+/// `LX_MODULE_WINDOW_*`). With a `slot` (Kconfig `LX_MODULE_MAP_PER_ID`: the
+/// text and data base the kernel's map gave the module) it is that slot, the
+/// same whatever else is loaded; without one the next free place. Planned
+/// BEFORE the kernel is asked to verify the module, and a free place is taken
+/// whatever the verdict: the build hashed every module at the address its
+/// position in the load order gives it (`MODULE_POSTRELOC`), so a refused or
+/// absent module must not shift the ones after it.
+fn plan_module(l: &Layout, slot: Option<(u64, u64)>) -> Option<Placement> {
     // SAFETY: see `Win`.
     let w = unsafe { &mut *WINDOW.0.get() };
     let w = match w {
         Some(w) => w,
         None => w.insert(Window::new(azos_limits::LX_MODULE_WINDOW_BASE as u64, azos_limits::LX_MODULE_WINDOW_SIZE as u64, PAGE).ok()?),
     };
-    w.place(l).ok()
+    match slot {
+        // The slot's lengths are bounded by the data base and the window's end:
+        // the module must fit before its data and inside the window.
+        Some((text, data)) => {
+            let end = azos_limits::LX_MODULE_WINDOW_BASE as u64 + azos_limits::LX_MODULE_WINDOW_SIZE as u64;
+            w.place_in(&Placement { text_base: text, text_len: data.saturating_sub(text), data_base: data, data_len: end.saturating_sub(data) }, l).ok()
+        }
+        None => w.place(l).ok(),
+    }
 }
 
 /// Map the regions of a planned placement at their exact addresses
@@ -230,6 +250,75 @@ fn map_module(p: &Placement) -> bool {
     [(p.text_base, p.text_len), (p.data_base, p.data_len)]
         .iter()
         .all(|&(at, len)| len == 0 || sys::mmap(at, len, sys::Prot::READ_WRITE, sys::MapFlags::EXACT, sys::MAP_ANON_FD, 0) == at as isize)
+}
+
+// ── the module list the kernel hands the server ─────────────────────────────
+
+/// Modules a server is handed at most (the manager's argument budget).
+const MAX_LIST: usize = 12;
+/// A volume name (`NAME1234.KO`).
+const NAME_MAX: usize = 12;
+/// Modules one module may depend on (`depends=`).
+const MAX_DEPS: usize = 8;
+
+/// One module of the list: its volume name and, with Kconfig
+/// `LX_MODULE_MAP_PER_ID`, its slot (text and data base).
+#[derive(Clone, Copy)]
+struct Listed {
+    name: [u8; NAME_MAX],
+    len: usize,
+    slot: Option<(u64, u64)>,
+}
+
+impl Listed {
+    const EMPTY: Listed = Listed { name: [0; NAME_MAX], len: 0, slot: None };
+
+    fn name(&self) -> &[u8] {
+        &self.name[..self.len]
+    }
+}
+
+fn hex_pages(s: &[u8]) -> Option<u64> {
+    if s.is_empty() || s.len() > 8 {
+        return None;
+    }
+    s.iter().try_fold(0u64, |a, &c| Some(a << 4 | (c as char).to_digit(16)? as u64))
+}
+
+/// `NAME.KO` or `NAME.KO:<text>:<data>` (slots in pages from the window base,
+/// hex): the form `module_ops::class_args` writes.
+fn parse_listed(tok: &[u8]) -> Option<Listed> {
+    let mut it = tok.split(|&c| c == b':');
+    let name = it.next().filter(|n| !n.is_empty() && n.len() <= NAME_MAX)?;
+    let slot = match (it.next(), it.next(), it.next()) {
+        (None, ..) => None,
+        (Some(t), Some(d), None) => {
+            let base = azos_limits::LX_MODULE_WINDOW_BASE as u64;
+            Some((base + (hex_pages(t)? << azos_limits::PAGE_SHIFT), base + (hex_pages(d)? << azos_limits::PAGE_SHIFT)))
+        }
+        _ => return None,
+    };
+    let mut l = Listed { name: [0; NAME_MAX], len: name.len(), slot };
+    l.name[..name.len()].copy_from_slice(name);
+    Some(l)
+}
+
+/// The modules the kernel says this server loads, in load order: its
+/// arguments after the program's name. A token that is not a module is
+/// reported and not loaded.
+fn read_list(out: &mut [Listed; MAX_LIST]) -> usize {
+    let mut n = 0;
+    for i in 1..sys::argc() {
+        let Some(tok) = sys::arg(i) else { break };
+        match parse_listed(tok) {
+            Some(l) if n < MAX_LIST => {
+                out[n] = l;
+                n += 1;
+            }
+            _ => line(&[b"[LXSRV] module list: ignoring '", tok, b"'"]),
+        }
+    }
+    n
 }
 
 // ── the module path ─────────────────────────────────────────────────────────
@@ -388,9 +477,11 @@ fn counter_hz() -> u64 {
     return sys::vdso_timebase_hz();
 }
 
-/// A Linux module loaded and mapped: the object (for its tables) and its
-/// data region (where its relocated `__ksymtab` lives).
+/// A Linux module loaded and mapped: the object (for its tables), its
+/// data region (where its relocated `__ksymtab` lives) and the name it was
+/// loaded under, which a later module's `depends=` names.
 struct LxModule {
+    name: Listed,
     loaded: azos_lx_loader::Loaded<'static>,
     data: &'static [u8],
 }
@@ -401,9 +492,29 @@ impl LxModule {
     }
 }
 
-/// Read, admit, verify, place, resolve, relocate and map one module. Prints
-/// one `[LX] module` line on success, one `FAIL`/`REFUSED` line otherwise.
-fn lx_load(path: &[u8], name: &[u8], resolve: &mut dyn FnMut(&[u8]) -> Option<u64>) -> Option<LxModule> {
+/// The volume name a `depends=` entry names (`xz_dec` is `XZ_DEC.KO`).
+fn dependency_name(dep: &[u8], out: &mut [u8; NAME_MAX]) -> Option<usize> {
+    const EXT: &[u8] = b".KO";
+    if dep.is_empty() || dep.len() + EXT.len() > NAME_MAX {
+        return None;
+    }
+    for (o, &c) in out.iter_mut().zip(dep) {
+        *o = if c == b'-' { b'_' } else { c.to_ascii_uppercase() };
+    }
+    out[dep.len()..dep.len() + EXT.len()].copy_from_slice(EXT);
+    Some(dep.len() + EXT.len())
+}
+
+/// Read, admit, verify, place, resolve, relocate and map the module `listed`.
+/// An import resolves against the exports of the modules its `depends=` names,
+/// which must be in `loaded`, then the host ABI. Prints one `[LX] module` line
+/// on success, one `FAIL`/`REFUSED` line otherwise.
+fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
+    let name = listed.name();
+    let mut path = [0u8; 6 + NAME_MAX];
+    path[..5].copy_from_slice(b"/fat/");
+    path[5..5 + name.len()].copy_from_slice(name);
+    let path = &path[..6 + name.len()];
     let mut d = [0u8; 21];
     let Some(file) = read_static(path) else {
         line(&[b"[LX] module ", name, b" FAIL: not readable"]);
@@ -429,10 +540,27 @@ fn lx_load(path: &[u8], name: &[u8], resolve: &mut dyn FnMut(&[u8]) -> Option<u6
     }
     let t_admit = counter();
     let layout = m.layout().ok()?;
-    let Some(placed) = plan_module(&layout) else {
+    let Some(placed) = plan_module(&layout, listed.slot) else {
         line(&[b"[LX] module ", name, b" FAIL: no room for the regions in the module window"]);
         return None;
     };
+    // The modules this one needs, found among those already loaded.
+    let mut needs: [Option<&LxModule>; MAX_DEPS] = [None; MAX_DEPS];
+    let mut n_needs = 0;
+    for dep in m.modinfo(b"depends").unwrap_or(b"").split(|&c| c == b',').filter(|d| !d.is_empty()) {
+        let mut want = [0u8; NAME_MAX];
+        let found = dependency_name(dep, &mut want).and_then(|l| loaded.iter().flatten().find(|x| x.name.name() == &want[..l]));
+        match found {
+            Some(x) if n_needs < MAX_DEPS => {
+                needs[n_needs] = Some(x);
+                n_needs += 1;
+            }
+            _ => {
+                line(&[b"[LX] module ", name, b" FAIL: it depends on '", dep, b"', which is not loaded"]);
+                return None;
+            }
+        }
+    }
     let token = sys::module_verify(file, name);
     if token <= 0 {
         line(&[b"[LX] module ", name, b" verify REFUSED by the kernel: rc ", dec(token as i64, &mut d)]);
@@ -458,7 +586,7 @@ fn lx_load(path: &[u8], name: &[u8], resolve: &mut dyn FnMut(&[u8]) -> Option<u6
     let t_touch = counter();
     let mut missing: &[u8] = b"";
     let loaded = match m.load(text, tb, data, db, &mut |s: &[u8]| {
-        let r = resolve(s);
+        let r = needs[..n_needs].iter().flatten().find_map(|x| x.export(s)).or_else(|| host_abi(s));
         if r.is_none() && missing.is_empty() {
             // SAFETY: `s` borrows the module file, which is 'static.
             missing = unsafe { core::slice::from_raw_parts(s.as_ptr(), s.len()) };
@@ -508,7 +636,7 @@ fn lx_load(path: &[u8], name: &[u8], resolve: &mut dyn FnMut(&[u8]) -> Option<u6
     line(&[b"[LX] module ", name, b" license=", m.modinfo(b"license").unwrap_or(b"?"), b" vermagic='", vermagic,
            b"' imports ", dec(imports as i64, &mut d), b" exports ", dec(exports as i64, &mut [0u8; 21]),
            b": kernel-verified, mapped RX"]);
-    Some(LxModule { loaded, data })
+    Some(LxModule { name: *listed, loaded, data })
 }
 
 /// The plaintext of `XZTEST.XZ`, regenerated here independently of the
@@ -552,13 +680,45 @@ struct XzBuf {
 const XZ_SINGLE: u32 = 0;
 const XZ_STREAM_END: u32 = 1;
 
-fn run_linux() {
-    let Some(_) = read_file(b"/fat/LXBASE.KO\0", &mut [0u8; 1]) else {
-        line(&[b"[LX] no Kbuild modules on the volume (make lx-kbuild): Linux path skipped"]);
+/// The module the loader self-test (`run`) is about.
+const TEST_MODULE: &[u8] = b"LXTEST.KO";
+
+/// A module the volume carries that no device justifies when the kernel's list
+/// leaves it out: the server asks the kernel to verify it anyway, as a
+/// compromised server would, and prints the verdict. A kernel that judges by
+/// the admitted devices (Kconfig `LX_MODULE_MAP_PER_ID`) refuses it.
+const UNLISTED_PROBE: &[u8] = b"XZ_DEC.KO";
+
+fn probe_unlisted(list: &[Listed]) {
+    if list.iter().any(|l| l.name() == UNLISTED_PROBE) {
         return;
-    };
-    let Some(base) = lx_load(b"/fat/LXBASE.KO\0", b"LXBASE.KO", &mut host_abi) else { return };
-    {
+    }
+    let mut path = [0u8; 6 + NAME_MAX];
+    path[..5].copy_from_slice(b"/fat/");
+    path[5..5 + UNLISTED_PROBE.len()].copy_from_slice(UNLISTED_PROBE);
+    let Some(file) = read_static(&path[..6 + UNLISTED_PROBE.len()]) else { return };
+    let rc = sys::module_verify(file, UNLISTED_PROBE);
+    line(&[b"[LXSRV] probe unlisted module ", UNLISTED_PROBE, b": rc ", dec(rc as i64, &mut [0u8; 21])]);
+}
+
+/// Load every listed module but the test one, in the kernel's order (what a
+/// module needs comes before it); a module that fails stops the ones that
+/// depend on it and nothing else. Then the decompression test, when the base and
+/// `XZ_DEC.KO` are both up.
+fn run_linux(list: &[Listed]) {
+    let mut mods: [Option<LxModule>; MAX_LIST] = core::array::from_fn(|_| None);
+    let mut wanted = 0;
+    for (i, l) in list.iter().enumerate().filter(|(_, l)| l.name() != TEST_MODULE) {
+        wanted += 1;
+        let (done, rest) = mods.split_at_mut(i);
+        rest[0] = lx_load(l, done);
+    }
+    if wanted == 0 {
+        line(&[b"[LX] no Kbuild modules in the kernel's list (make lx-kbuild): Linux path skipped"]);
+        return;
+    }
+    let find = |n: &[u8]| mods.iter().flatten().find(|m| m.name.name() == n);
+    if let Some(base) = find(b"LXBASE.KO") {
         let mut h = [0u8; 18];
         // SAFETY: `lxbase_crc32_impl` is an exported `int` in the base's
         // data region, written only by its init, which has returned.
@@ -571,9 +731,12 @@ fn run_linux() {
         };
         line(&[b"[LX] vdso hwcap ", hex(sys::vdso_hwcap(), &mut h), b"; lxbase crc32_le: ", what]);
     }
-    let Some(xz) = lx_load(b"/fat/XZ_DEC.KO\0", b"XZ_DEC.KO", &mut |n: &[u8]| base.export(n).or_else(|| host_abi(n))) else {
-        return;
-    };
+    if let (Some(base), Some(xz)) = (find(b"LXBASE.KO"), find(b"XZ_DEC.KO")) {
+        xz_selftest(base, xz);
+    }
+}
+
+fn xz_selftest(base: &LxModule, xz: &LxModule) {
     let (Some(init), Some(run), Some(end)) = (xz.export(b"xz_dec_init"), xz.export(b"xz_dec_run"), xz.export(b"xz_dec_end")) else {
         line(&[b"[LX] XZ_DEC.KO FAIL: xz_dec_init/run/end not exported"]);
         return;
@@ -666,8 +829,7 @@ fn run_linux() {
            dec(h.frees as i64, d5), if ok { b": PASS" } else { b": FAIL" }]);
 }
 
-fn run() {
-    line(&[b"[LXSRV] up: Linux driver server skeleton, no Linux object linked"]);
+fn run(test: &Listed) {
     // SAFETY: `KO` is used only here, and this process is single-threaded.
     let ko: &mut [u8; KO_MAX] = unsafe { &mut *KO.0.get() };
     let Some(len) = read_module(ko) else {
@@ -703,7 +865,7 @@ fn run() {
         line(&[b"[LXSRV] module LXTEST.KO FAIL: layout"]);
         return;
     };
-    let Some(placed) = plan_module(&layout) else {
+    let Some(placed) = plan_module(&layout, test.slot) else {
         line(&[b"[LXSRV] module LXTEST.KO FAIL: no room for the regions in the module window"]);
         return;
     };
@@ -770,8 +932,20 @@ fn run() {
 pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
     sys::startup_init(a1);
     tasks::run_scene();
-    run();
-    run_linux();
+    line(&[b"[LXSRV] up: Linux driver server skeleton, no Linux object linked"]);
+    let mut list = [Listed::EMPTY; MAX_LIST];
+    let n = read_list(&mut list);
+    let list = &list[..n];
+    if list.is_empty() {
+        line(&[b"[LXSRV] the kernel listed no module for this server: idle"]);
+        idle()
+    }
+    match list.iter().find(|l| l.name() == TEST_MODULE) {
+        Some(test) => run(test),
+        None => line(&[b"[LXSRV] LXTEST.KO is not in the kernel's list: loader self-test not run"]),
+    }
+    run_linux(list);
+    probe_unlisted(list);
     line(&[b"[LXSRV] idle"]);
     idle()
 }

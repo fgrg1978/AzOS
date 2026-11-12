@@ -410,6 +410,9 @@ fn build_components(
             #[cfg(not(feature = "pkg-boot-apply"))]
             let dir_s = "";
             text(b, d, "dir", dir_s)?;
+            let mut args = [0u8; azos_inspect::STR_MAX];
+            let args = lx_args(row, &mut args);
+            text(b, d, "modules", args)?;
             ids.starts.push((b.u64(d, "start", super::row_startable(i) as u64)?, i));
             n += 1;
             Ok(())
@@ -418,6 +421,20 @@ fn build_components(
     r?;
     b.u64(dir, "rows", n as u64)?;
     Ok(())
+}
+
+/// The modules the row's server loads (`modules` of its component): for a row
+/// that serves a Linux driver class, the list the kernel works out from the
+/// devices the bus admitted (`azos_syscall::module_ops::class_args`), which the
+/// manager hands the server as its arguments; empty for any other row.
+fn lx_args<'a>(row: &azos_topology::TaskSpec<'_>, out: &'a mut [u8]) -> &'a str {
+    #[cfg(feature = "lx-server")]
+    if !row.lx_class.is_empty() {
+        let n = azos_syscall::module_ops::class_args(row.lx_class.as_str(), out);
+        return core::str::from_utf8(&out[..n]).unwrap_or("");
+    }
+    let _ = (row, out);
+    ""
 }
 
 /// The `restart` word of `row` in the view. **Gate canaries only:**

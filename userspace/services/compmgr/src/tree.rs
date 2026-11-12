@@ -80,6 +80,8 @@ pub const MAX_COMPONENTS: usize = 24;
 pub const NAME_MAX: usize = 16;
 /// Longest image directory kept (`/pkg/APPS` is 9).
 pub const DIR_MAX: usize = 16;
+/// Longest argument list a row may carry (a view string's capacity).
+pub const ARGS_MAX: usize = 128;
 /// Largest `burst` an [`Intensity`] may name.
 pub const BURST_MAX: usize = 16;
 
@@ -194,7 +196,11 @@ pub trait Host {
     /// Start the image named `image`, found in `dir` (empty: `/fat`)
     /// (`SYS_SPAWN_EX`); its TID, or a negative errno. The row of the image
     /// grants everything the child holds: the manager passes no handle.
-    fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32>;
+    ///
+    /// `args` are the arguments the row carries, space separated, after the
+    /// image's own name (empty: none): for a Linux driver server, the modules
+    /// the kernel works out it loads.
+    fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32>;
     /// Ask the task `tid` to stop (`SYS_STOP`, forced).
     fn stop(&mut self, tid: u32);
     /// The monotonic clock, nanoseconds.
@@ -213,6 +219,8 @@ struct Comp {
     name_len: u8,
     dir: [u8; DIR_MAX],
     dir_len: u8,
+    args: [u8; ARGS_MAX],
+    args_len: u8,
     restart: Restart,
     strategy: Strategy,
     contract: Option<OnFailure>,
@@ -243,6 +251,8 @@ impl Comp {
             name_len: 0,
             dir: [0; DIR_MAX],
             dir_len: 0,
+            args: [0; ARGS_MAX],
+            args_len: 0,
             restart: Restart::OnFailure,
             strategy: Strategy::OneForOne,
             contract: None,
@@ -291,13 +301,15 @@ pub struct Row<'a> {
     pub needs: &'a [u8],
     /// The directory of the image; empty for `/fat`.
     pub dir: &'a [u8],
+    /// The arguments to start it with, space separated (`modules` of the view).
+    pub args: &'a [u8],
 }
 
 /// A row that is a component: its restart key, or `None`.
 fn valid(r: &Row<'_>) -> Option<Restart> {
     let restart = Restart::parse(r.restart)?;
     let dir_ok = r.dir.len() <= DIR_MAX && (r.dir.is_empty() || r.dir[0] == b'/');
-    (!r.image.is_empty() && r.image.len() <= NAME_MAX && dir_ok).then_some(restart)
+    (!r.image.is_empty() && r.image.len() <= NAME_MAX && dir_ok && r.args.len() <= ARGS_MAX).then_some(restart)
 }
 
 /// The tree.
@@ -353,6 +365,8 @@ impl Tree {
             c.name_len = r.image.len() as u8;
             c.dir[..r.dir.len()].copy_from_slice(r.dir);
             c.dir_len = r.dir.len() as u8;
+            c.args[..r.args.len()].copy_from_slice(r.args);
+            c.args_len = r.args.len() as u8;
             c.restart = restart;
             for ep in split_list(r.serves) {
                 if let Some(f) = host.contract(ep) {
@@ -453,10 +467,15 @@ impl Tree {
         }
     }
 
+    // The canary feature is the host suite's (`tests/host/compmgr-tests`); no crate
+    // that ships declares it.
+    #[allow(unexpected_cfgs)]
     fn launch(&mut self, i: usize, host: &mut impl Host) {
-        let (name, dir) = (self.comps[i].name, self.comps[i].dir);
+        let (name, dir, args) = (self.comps[i].name, self.comps[i].dir, self.comps[i].args);
         let name = &name[..self.comps[i].name_len as usize];
-        match host.spawn(&dir[..self.comps[i].dir_len as usize], name) {
+        // Gate canary: the arguments of the row are not passed.
+        let args = if cfg!(feature = "compmgr-args-canary") { &[][..] } else { &args[..self.comps[i].args_len as usize] };
+        match host.spawn(&dir[..self.comps[i].dir_len as usize], name, args) {
             Ok(tid) => {
                 let c = &mut self.comps[i];
                 c.tid = tid;

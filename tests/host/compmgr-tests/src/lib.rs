@@ -40,6 +40,8 @@ mod tests {
         spawned: Vec<(String, u32)>,
         /// The directory each spawn was given, in order ("" for /fat).
         dirs: Vec<String>,
+        /// The arguments each spawn was given, in order.
+        args: Vec<String>,
         stopped: Vec<u32>,
         /// Every record, as (kind, name, tid, code, attempt).
         log: Vec<(EventKind, String, u32, i32, u8)>,
@@ -57,6 +59,7 @@ mod tests {
                 refuse: HashMap::new(),
                 spawned: Vec::new(),
                 dirs: Vec::new(),
+                args: Vec::new(),
                 stopped: Vec::new(),
                 log: Vec::new(),
                 contracts: HashMap::new(),
@@ -82,8 +85,9 @@ mod tests {
     }
 
     impl Host for World {
-        fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32> {
+        fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
             self.dirs.push(String::from_utf8(dir.to_vec()).unwrap());
+            self.args.push(String::from_utf8(args.to_vec()).unwrap());
             let name = String::from_utf8(image.to_vec()).unwrap();
             if let Some(rc) = self.refuse.get(name.as_str()) {
                 return Err(*rc);
@@ -143,7 +147,7 @@ mod tests {
             .map(|l| {
                 let f: Vec<&str> = l.split(' ').filter(|x| !x.is_empty()).collect();
                 if f.len() < 4 || f.len() > 5 {
-                    return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"" };
+                    return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", args: b"" };
                 }
                 Row {
                     image: f[0].as_bytes(),
@@ -151,6 +155,7 @@ mod tests {
                     serves: f[2].as_bytes(),
                     needs: f[3].as_bytes(),
                     dir: f.get(4).copied().unwrap_or("").as_bytes(),
+                    args: b"",
                 }
             })
             .collect();
@@ -879,5 +884,42 @@ mod tests {
         assert!(lent.iter().any(|m| *m == Move::console()), "the console is lent");
         assert!(lent.iter().all(|m| m.handle == 0), "no handle is lent");
         assert!(!lent.iter().any(|m| m.role() == Some(Role::In)), "no input");
+    }
+
+    /// **A server is started with the module list its row carries.** The kernel
+    /// works out the modules a Linux driver server loads (`modules` of its
+    /// component: the leaves of the admitted devices, dependencies first,
+    /// each with its slot); the manager hands them on as the child's
+    /// arguments, the child's own name first. A row with none starts with
+    /// no argument at all, as every other component does, and a restart gets
+    /// the same list again.
+    ///
+    /// **Canary** `compmgr-args-canary`: the row's arguments are dropped at
+    /// the spawn, so the server is told nothing.
+    #[test]
+    fn a_server_is_started_with_the_modules_its_row_carries() {
+        use crate::request::argv_block;
+        use azos_abi::ushell::SPAWN_ARGV_MAX;
+        let rows = [
+            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: b"LXBASE.KO:0:2 XZ_DEC.KO:3:5" },
+            Row { image: b"OTHER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: b"" },
+        ];
+        let mut w = World::new();
+        let mut t = Tree::new(intensity(3));
+        t.load(&rows, true, &mut w);
+        t.tick(&mut w);
+        assert_eq!(w.spawned_names(), ["LXSRV.ELF", "OTHER.ELF"]);
+        assert_eq!(w.args, ["LXBASE.KO:0:2 XZ_DEC.KO:3:5", ""], "the module list is the row's, and only the row's");
+        t.exit(w.tid_of("LXSRV.ELF"), 1, &mut w);
+        assert_eq!(w.args.last().unwrap(), "LXBASE.KO:0:2 XZ_DEC.KO:3:5", "a restart lost the list");
+        // The block the kernel takes: the image's name and each module, NUL-ended.
+        let mut buf = [0u8; SPAWN_ARGV_MAX];
+        let (bytes, argc) = argv_block(b"LXSRV.ELF", rows[0].args, &mut buf).unwrap();
+        assert_eq!((bytes, argc), (10 + 14 + 14, 3));
+        assert_eq!(&buf[..bytes as usize], b"LXSRV.ELF\0LXBASE.KO:0:2\0XZ_DEC.KO:3:5\0");
+        // A list too long for the kernel is refused, never cut.
+        let long = vec![b'A'; 600].into_iter().chain([b' ']).chain(vec![b'B'; 600]).collect::<Vec<u8>>();
+        assert_eq!(argv_block(b"X.ELF", &long, &mut buf), None);
+        assert_eq!(argv_block(b"X.ELF", "A ".repeat(16).as_bytes(), &mut buf), None, "more arguments than the kernel takes");
     }
 }

@@ -11,6 +11,9 @@
 //! class server may make executable a leaf of its class that a device wants,
 //! and the modules those leaves depend on, directly or not; nothing else.
 //!
+//! With Kconfig `LX_SERVER_PER_DEVICE` a server serves ONE device: [`Pins`]
+//! pins the first leaf a task verifies, and a second leaf is refused.
+//!
 //! No lock and no kernel call, so `tests/host/syscall-tests` pulls this file in
 //! with `#[path]`.
 
@@ -41,6 +44,11 @@ fn closure(map: &[Row], class: &str, leaves: &[&str]) -> Option<[bool; MAX_MODUL
             need[i] = true;
         }
     }
+    close(map, need)
+}
+
+/// `need` and everything it depends on, until nothing is added.
+fn close(map: &[Row], mut need: [bool; MAX_MODULES]) -> Option<[bool; MAX_MODULES]> {
     loop {
         let mut grew = false;
         for i in 0..map.len() {
@@ -75,5 +83,79 @@ pub fn justified(map: &[Row], class: &str, leaves: &[&str], name: &str) -> bool 
     match (closure(map, class, leaves), index(map, name)) {
         (Some(need), Some(i)) => need[i],
         _ => false,
+    }
+}
+
+/// The modules a class server loads, in map order (dependencies first), written
+/// to `out`; how many. With `leaves` the ones those leaves need (the
+/// admitted devices'); with `None` every module of the class and what they need
+/// (the whole list, with Kconfig `LX_MODULE_MAP_PER_ID` off). A module that does
+/// not fit `out` is left out, and so refused later.
+pub fn load_order<'m>(map: &'m [Row], class: &str, leaves: Option<&[&str]>, out: &mut [&'m str]) -> usize {
+    let need = match leaves {
+        Some(l) => closure(map, class, l),
+        None => {
+            let mut all = [false; MAX_MODULES];
+            for (i, r) in map.iter().enumerate().take(MAX_MODULES) {
+                all[i] = r.1 == class;
+            }
+            if map.len() > MAX_MODULES { None } else { close(map, all) }
+        }
+    };
+    let Some(need) = need else { return 0 };
+    let mut n = 0;
+    for (i, row) in map.iter().enumerate() {
+        if need[i] && n < out.len() {
+            out[n] = row.0;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The leaf each task has verified first (Kconfig `LX_SERVER_PER_DEVICE`):
+/// `N` slots of `(tid, row index + 1)`.
+pub struct Pins<const N: usize> {
+    slots: [(u32, usize); N],
+}
+
+impl<const N: usize> Pins<N> {
+    pub const fn new() -> Self {
+        Self { slots: [(0, 0); N] }
+    }
+
+    /// May task `tid`, the server of `class` whose admitted devices want
+    /// `leaves`, verify `name`? Like [`justified`], and once the task has
+    /// verified a leaf, only what that leaf needs: a server serves one
+    /// device. A leaf pins the task; a module that is only a dependency does
+    /// not. With no free slot a new leaf is refused.
+    // The canary feature is the host suite's; no crate that ships declares it.
+    #[allow(unexpected_cfgs)]
+    pub fn permit(&mut self, tid: u32, map: &[Row], class: &str, leaves: &[&str], name: &str) -> bool {
+        if !justified(map, class, leaves, name) {
+            return false;
+        }
+        // Host canary, never in a real build: the pin is not kept.
+        if cfg!(feature = "module-pin-canary") {
+            return true;
+        }
+        if let Some(&(_, row)) = self.slots.iter().find(|s| s.0 == tid && s.1 != 0) {
+            return justified(map, class, &[map[row - 1].0], name);
+        }
+        let Some(i) = index(map, name).filter(|_| leaves.contains(&name)) else { return true };
+        match self.slots.iter_mut().find(|s| s.1 == 0) {
+            Some(free) => {
+                *free = (tid, i + 1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Task `tid` has exited: its pin goes with it.
+    pub fn release(&mut self, tid: u32) {
+        for s in self.slots.iter_mut().filter(|s| s.0 == tid) {
+            *s = (0, 0);
+        }
     }
 }

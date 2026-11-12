@@ -7,6 +7,7 @@ publish = false
 description = "Host-side tests for the component manager (userspace/services/compmgr): the supervision tree (start order by the dependencies the rows' endpoints imply, one_for_one and rest_for_one restarts, the restart intensity, escalation) and the failure contracts the IDL declares. Excluded from workspace."
 
 # Run with:  cd tests/host/compmgr-tests && cargo test --release
+#            cargo test --features compmgr-args-canary   (the module-list row must FAIL)
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
@@ -18,6 +19,11 @@ azos_login = { path = "../../../userspace/lib/login" }
 azos_decisions = { path = "../../../userspace/lib/decisions" }
 azos_packages = { path = "../../../userspace/lib/packages" }
 azos_compositor = { path = "../../../userspace/lib/compositor" }
+
+[features]
+# Host canary, never in a real build: the manager drops the arguments a row
+# carries when it spawns the component (`tree.rs`, `launch`).
+compmgr-args-canary = []
 
 [profile.release]
 overflow-checks = true

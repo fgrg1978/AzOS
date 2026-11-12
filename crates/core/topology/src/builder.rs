@@ -1980,12 +1980,14 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // a Linux server; at [`SERVICE_PRIORITY`], the native drivers' number,
     // above the interactive session. `start = true`, so a volume that carries
     // LXSRV.ELF starts it; only the gate's `$AZOS_OUT/build/disk-lx.img` does.
+    // It serves the test class (`LXSRV_CLASS`): it waits for a device of it.
     #[cfg(feature = "lx-server")]
     {
         topo.push_task(MaybeStr::from_bytes(TASK_LXSRV_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, LXSRV_CAPS)
             .expect("default_minimal_topology: LXSRV.ELF push failed");
         topo.set_last_task_mem_pages(LXSRV_MEM_PAGES);
         topo.set_last_task_start(true);
+        topo.set_last_task_lx_class(MaybeStr::from_bytes(LXSRV_CLASS)).expect("default_minimal_topology: LXSRV.ELF lx_class");
     }
     // Hypervisor H1 (Kconfig HV, `userspace/services/vmmd`): the ring-3 device
     // models of a guest. The guest holds no warrant; this row does, so the
@@ -2592,6 +2594,12 @@ const LXSRV_CAPS: &[CapSpec] = &[
     },
     ROOT_RO,
 ];
+
+/// The driver class the skeleton server answers to: the class of the test leaves
+/// of `crates/drivers/lx/FIXTURE_IDS`. The row starts only once the bus has
+/// admitted a device of this class (the soft test nodes a `lx-server` kernel adds).
+#[cfg(feature = "lx-server")]
+pub const LXSRV_CLASS: &[u8] = b"lxskel";
 
 /// Does the built-in topology carry the `VMMD.ELF` row? Wherever the
 /// hypervisor core is built (Kconfig `HV`, derived from `VIRT`).
