@@ -29,6 +29,13 @@ mmc-poll-canary = ["mmc-pci"]
 mmc-no-abort-canary = []
 # A line reset that never completes is not noticed.
 mmc-reset-unchecked-canary = []
+# The ACMD41 loop counts iterations and goes on past a command the controller
+# does not complete; CMD2, CMD16, ACMD6 and the data clock are not checked.
+mmc-init-unchecked-canary = []
+# The card's capacity is a constant and a request is not checked against it.
+mmc-hardcoded-capacity-canary = []
+# A controller that reports no base clock is given 50 MHz.
+mmc-base-clock-default-canary = []
 
 # Kconfig DRV_NVME: the native NVMe driver (nvme.rs) over PCI + MSI-X, which
 # reuse the virtio crate's BAR mapping and MSI route (its `pci` feature).

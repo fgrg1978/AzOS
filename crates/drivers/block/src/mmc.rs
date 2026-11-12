@@ -19,7 +19,8 @@
 //
 // Boot flow (SD card, SDHC):
 //   mmc_init → SW-reset → power-on → clock@400kHz → CMD0 → CMD8 → ACMD41 ×N
-//             → CMD2 → CMD3(RCA) → CMD7(select) → ACMD6(4-bit) → clock@25MHz
+//             → CMD2 → CMD3(RCA) → CMD9(CSD: the card's size) → CMD7(select)
+//             → ACMD6(4-bit) → clock@25MHz
 //
 // Data path. `mmc_read`/`mmc_write` move up to `MAX_XFER_BLOCKS` sectors per
 // command (CMD17/24, or CMD18/25 with Auto CMD12) through ADMA2: the host
@@ -57,6 +58,7 @@ use azos_drvkit::{Mmio, Window};
 use azos_dma::Direction;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::dev_queue::{DevQueue, Turn};
+use crate::sd_csd::{csd_from_sdhci, csd_sectors};
 
 #[cfg(feature = "k1")]
 use azos_drv_base::platform::hw::{MMC0_BASE, MMC1_BASE};
@@ -155,6 +157,7 @@ const CMDTYPE_ABORT: u16 = 0xC0;
 const CMD_GO_IDLE:        u16 = 0;
 const CMD_ALL_SEND_CID:   u16 = 2;
 const CMD_SEND_RCA:       u16 = 3;
+const CMD_SEND_CSD:       u16 = 9;
 const CMD_SELECT:         u16 = 7;
 const CMD_SEND_IF_COND:   u16 = 8;
 const CMD_STOP_TRANSMISSION: u16 = 12;
@@ -199,6 +202,8 @@ const INHIBIT_TIMEOUT_US: u64 = 250_000;
 const XFER_TIMEOUT_US: u64 = 4_000_000;
 /// An R1b command's busy release (Transfer Complete without data).
 const BUSY_TIMEOUT_US: u64 = 4_000_000;
+/// ACMD41 until the card says it is powered up: the SD spec allows one second.
+const POWER_UP_TIMEOUT_US: u64 = 1_000_000;
 /// `mmc_flush` waiting for the card to leave `prg`: sized for an SD card's
 /// garbage collection after a batch of writes (250 ms per block write per
 /// the SD spec), not measured on any board.
@@ -242,6 +247,19 @@ fn slot_state(idx: usize) -> SlotState {
 /// `mmc_flush` reports it (`Err(Io)`) and clears it, so a flush never
 /// confirms a batch that lost a write whose error the card has already
 /// reported and forgotten.
+/// The rate in Hz of the clock the card clock is divided from, as the platform
+/// says it, for a controller whose CAPABILITIES leave the base clock field 0
+/// (`mmc_set_base_clock`); 0: not given.
+static BASE_CLOCK_HZ: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Tell the driver the base clock of `slot`'s controller when its
+/// CAPABILITIES do not (call before `mmc_init`). The SDHCI field is in MHz and
+/// 0 means "see the platform": with neither the card clock cannot be derived,
+/// and the slot is not initialised.
+pub fn mmc_set_base_clock(slot: MmcSlot, hz: u32) {
+    BASE_CLOCK_HZ[slot as usize].store(hz, Ordering::Release);
+}
+
 static WRITE_FAULT: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 /// A line reset the controller did not complete: it cannot be trusted with
@@ -623,10 +641,11 @@ fn bounce_out(idx: usize, dst: &mut [u8]) {
 // ── Clock setup ───────────────────────────────────────────────────────────────
 /// Set SDCLK to the highest frequency ≤ `target_hz`.
 ///
-/// Reads the base clock from CAPABILITIES[15:8] (MHz).
+/// Reads the base clock from CAPABILITIES[15:8] (MHz), or the platform's
+/// ([`mmc_set_base_clock`]) where that field is 0.
 /// Uses the SDHCI v3 10-bit divider: SDCLK = base / (2 × N), N = 0 → bypass.
 /// Returns `false` if the internal clock never becomes stable.
-fn mmc_set_clock<R: Mmio>(r: &R, target_hz: u32) -> bool {
+fn mmc_set_clock<R: Mmio>(r: &R, idx: usize, target_hz: u32) -> bool {
     // Preserve timeout byte; disable SD clock first.
     let timeout = r.read8(SDHCI_TIMEOUT);
     r.write16(SDHCI_CLOCK_CONTROL, 0);
@@ -634,7 +653,17 @@ fn mmc_set_clock<R: Mmio>(r: &R, target_hz: u32) -> bool {
     // Base clock from capabilities [15:8] in MHz (8-bit field in SDHCI v3).
     let caps     = r.read32(SDHCI_CAPABILITIES);
     let base_mhz = ((caps >> 8) & 0xFF) as u32;
-    let base_hz  = if base_mhz > 0 { base_mhz * 1_000_000 } else { 50_000_000 };
+    let platform = BASE_CLOCK_HZ[idx].load(Ordering::Acquire);
+    let base_hz  = match (base_mhz, platform) {
+        (m, _) if m > 0 => m * 1_000_000,
+        (_, hz) if hz > 0 => hz,
+        // No 50 MHz guess: the divider would be wrong and so would every clock.
+        _ if cfg!(feature = "mmc-base-clock-default-canary") => 50_000_000,
+        _ => {
+            azos_drv_sys::kerr!("[MMC] slot {}: no base clock (CAPABILITIES say 0 and the platform gave none)", idx);
+            return false;
+        }
+    };
 
     // Divider N: SDCLK = base / (2N).  N=0 → divide-by-1 on some controllers.
     let n: u32 = if target_hz >= base_hz {
@@ -912,7 +941,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
     r.write8(SDHCI_POWER_CONTROL, PWR_33V_ON);
 
     // ── 3. SD clock at 400 kHz (card identification frequency) ───────────────
-    if !mmc_set_clock(r, 400_000) {
+    if !mmc_set_clock(r, idx, 400_000) {
         azos_drv_sys::kerr!("[MMC] slot {}: clock setup failed", idx);
         return false;
     }
@@ -943,15 +972,26 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
 
     // ── 8. ACMD41 — SD_SEND_OP_COND, repeat until power-up bit set ───────────
     // HCS=1 if sdhc_hint (tells card we support high capacity).
-    // Voltage window: 3.0-3.6 V (0xFF8000).
+    // Voltage window: 3.0-3.6 V (0xFF8000). Bounded by time, and given up on at
+    // the first command the controller does not complete.
     let acmd41_arg = if sdhc_hint { 0x4000_0000u32 } else { 0 } | 0x00FF_8000;
+    let checked = !cfg!(feature = "mmc-init-unchecked-canary");
+    let deadline = deadline_after_us(POWER_UP_TIMEOUT_US);
     let mut ocr = 0u32;
-    for _ in 0..1_000u32 {
-        send_cmd(r, idx, CMD_APP_CMD, 0, RESP_R1); // CMD55 prefix
-        if let Some(resp) = send_cmd(r, idx, ACMD_SD_SEND_OP, acmd41_arg, RESP_R3) {
+    let mut tries = 0u32;
+    loop {
+        let prefix = send_cmd(r, idx, CMD_APP_CMD, 0, RESP_R1); // CMD55 prefix
+        let op = send_cmd(r, idx, ACMD_SD_SEND_OP, acmd41_arg, RESP_R3);
+        if checked && (prefix.is_none() || op.is_none()) {
+            azos_drv_sys::kerr!("[MMC] slot {}: ACMD41: the controller did not complete a command", idx);
+            return false;
+        }
+        if let Some(resp) = op {
             ocr = resp[0];
             if ocr >> 31 != 0 { break; } // power-up complete
         }
+        tries += 1;
+        if if checked { now() >= deadline } else { tries >= 1_000 } { break; }
         for _ in 0..5_000u32 { core::hint::spin_loop(); }
     }
     if ocr >> 31 == 0 {
@@ -961,7 +1001,10 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
     let is_sdhc = (ocr >> 30) & 1 != 0; // CCS bit: 1 = SDHC/SDXC block-addressed
 
     // ── 9. CMD2 — ALL_SEND_CID ────────────────────────────────────────────────
-    send_cmd(r, idx, CMD_ALL_SEND_CID, 0, RESP_R2);
+    if send_cmd(r, idx, CMD_ALL_SEND_CID, 0, RESP_R2).is_none() && checked {
+        azos_drv_sys::kerr!("[MMC] slot {}: CMD2 (CID) failed", idx);
+        return false;
+    }
 
     // ── 10. CMD3 — SEND_RELATIVE_ADDR → get RCA ───────────────────────────────
     let rca = match send_cmd(r, idx, CMD_SEND_RCA, 0, RESP_R6) {
@@ -972,37 +1015,47 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         }
     };
 
-    // ── 11. CMD7 — SELECT card (tran state); R1b: done when DAT0 is released ─
+    // ── 11. CMD9 — SEND_CSD (the card's size), in stand-by, before it is selected
+    let capacity = if cfg!(feature = "mmc-hardcoded-capacity-canary") {
+        if is_sdhc { 0x100_0000 } else { 0x40_0000 }
+    } else {
+        let Some(csd) = send_cmd(r, idx, CMD_SEND_CSD, rca << 16, RESP_R2) else {
+            azos_drv_sys::kerr!("[MMC] slot {}: CMD9 (CSD) failed", idx);
+            return false;
+        };
+        let Some(sectors) = csd_sectors(&csd_from_sdhci(&csd)) else {
+            azos_drv_sys::kerr!("[MMC] slot {}: CSD {:08x}{:08x}{:08x}{:08x}: structure not supported", idx, csd[3], csd[2], csd[1], csd[0]);
+            return false;
+        };
+        sectors
+    };
+
+    // ── 12. CMD7 — SELECT card (tran state); R1b: done when DAT0 is released ─
     if send_cmd(r, idx, CMD_SELECT, rca << 16, RESP_R1B).is_none() {
         azos_drv_sys::kerr!("[MMC] slot {}: CMD7 (select) failed", idx);
         return false;
     }
 
-    // ── 12. CMD16 — SET_BLOCKLEN 512 B (SDSC only; SDHC ignores it) ──────────
-    if !is_sdhc {
-        send_cmd(r, idx, CMD_SET_BLOCKLEN, 512, RESP_R1);
+    // ── 13. CMD16 — SET_BLOCKLEN 512 B (SDSC only; SDHC ignores it) ──────────
+    if !is_sdhc && send_cmd(r, idx, CMD_SET_BLOCKLEN, 512, RESP_R1).is_none() && checked {
+        azos_drv_sys::kerr!("[MMC] slot {}: CMD16 failed", idx);
+        return false;
     }
 
-    // ── 13. ACMD6 — SET_BUS_WIDTH 4-bit; the host's DMA is ADMA2 ─────────────
-    send_cmd(r, idx, CMD_APP_CMD, rca << 16, RESP_R1);
-    send_cmd(r, idx, ACMD_SET_BUS_WIDTH, 2, RESP_R1); // 2 = 4-bit
+    // ── 14. ACMD6 — SET_BUS_WIDTH 4-bit; the host's DMA is ADMA2 ─────────────
+    let acmd6 = send_cmd(r, idx, CMD_APP_CMD, rca << 16, RESP_R1)
+        .and_then(|_| send_cmd(r, idx, ACMD_SET_BUS_WIDTH, 2, RESP_R1)); // 2 = 4-bit
+    if acmd6.is_none() && checked {
+        azos_drv_sys::kerr!("[MMC] slot {}: ACMD6 (bus width) failed", idx);
+        return false;
+    }
     r.write8(SDHCI_HOST_CONTROL, HC_4BIT_BUS | HC_DMA_ADMA2_32);
 
-    // ── 14. Raise clock to 25 MHz (data transfer frequency) ──────────────────
-    mmc_set_clock(r, 25_000_000);
-
-    // Capacity: SDHC cards report in 512-byte blocks.
-    // **U05-8: hardcoded, not read from the card.** `0x100_0000` sectors is
-    // exactly 8 GiB; any SDHC card that is not exactly that size (larger OR
-    // smaller) gets the wrong bound here — `mmc_capacity` and any caller
-    // that trusts it (bounds-checking a read/write against "the card's
-    // size") is wrong for every other capacity. CMD9 (SEND_CSD) + CSD
-    // register parsing is the real fix and was not attempted this pass —
-    // not a small addition (CSD version 1.0 vs 2.0 have different capacity
-    // encodings), so left as the same honest "future refinement" the
-    // previous comment called it, now with the concrete failure mode
-    // spelled out instead of just a TODO.
-    let capacity: u64 = if is_sdhc { 0x100_0000 } else { 0x40_0000 };
+    // ── 15. Raise clock to 25 MHz (data transfer frequency) ──────────────────
+    if !mmc_set_clock(r, idx, 25_000_000) && checked {
+        azos_drv_sys::kerr!("[MMC] slot {}: data clock setup failed", idx);
+        return false;
+    }
 
     // ── Store slot state ──────────────────────────────────────────────────────
     // SAFETY: boot-time, before any request of this slot.
@@ -1027,8 +1080,18 @@ pub fn mmc_capacity(slot: MmcSlot) -> u64 {
 
 /// The card address of sector `lba`: block-addressed on SDHC, byte-addressed
 /// on SDSC.
-fn card_addr(is_sdhc: bool, lba: u64) -> u32 {
-    if is_sdhc { lba as u32 } else { (lba * 512) as u32 }
+fn card_addr(is_sdhc: bool, lba: u64) -> Option<u32> {
+    if is_sdhc { u32::try_from(lba).ok() } else { lba.checked_mul(512).and_then(|a| u32::try_from(a).ok()) }
+}
+
+/// `count` sectors from `lba` lie inside the card (and, on an SDSC card, their
+/// byte addresses fit the command argument).
+fn in_range(st: &SlotState, lba: u64, count: u32) -> bool {
+    if cfg!(feature = "mmc-hardcoded-capacity-canary") {
+        return true;
+    }
+    let Some(end) = lba.checked_add(count as u64) else { return false };
+    end <= st.capacity && card_addr(st.is_sdhc, end.saturating_sub(1)).is_some()
 }
 
 /// Read `count` 512-byte sectors starting at `lba` into `buf` (ADMA2).
@@ -1046,10 +1109,15 @@ pub fn read_on<R: Mmio>(r: &R, slot: MmcSlot, lba: u64, count: u32, buf: &mut [u
     let st   = slot_state(idx);
     if !usable(idx) { return Err(()); }
 
+    if !in_range(&st, lba, count) {
+        azos_drv_sys::kerr!("[MMC] slot {}: read of {} sectors at {} is past the card's {} sectors", idx, count, lba, st.capacity);
+        return Err(());
+    }
     let mut done = 0u32;
     while done < count {
         let n = (count - done).min(MAX_XFER_BLOCKS);
-        xfer_chunk(r, idx, &turn, false, card_addr(st.is_sdhc, lba + done as u64), n)?;
+        let addr = card_addr(st.is_sdhc, lba + done as u64).ok_or(())?;
+        xfer_chunk(r, idx, &turn, false, addr, n)?;
         bounce_out(idx, &mut buf[done as usize * 512..(done + n) as usize * 512]);
         done += n;
     }
@@ -1082,11 +1150,16 @@ fn write_chunks<R: Mmio>(r: &R, slot: MmcSlot, turn: &Turn<'_>, lba: u64, count:
     let st  = slot_state(idx);
     if !usable(idx) { return Err(()); }
 
+    if !in_range(&st, lba, count) {
+        azos_drv_sys::kerr!("[MMC] slot {}: write of {} sectors at {} is past the card's {} sectors", idx, count, lba, st.capacity);
+        return Err(());
+    }
     let mut done = 0u32;
     while done < count {
         let n = (count - done).min(MAX_XFER_BLOCKS);
         bounce_in(idx, &buf[done as usize * 512..(done + n) as usize * 512]);
-        let r1 = xfer_chunk(r, idx, turn, true, card_addr(st.is_sdhc, lba + done as u64), n)?;
+        let addr = card_addr(st.is_sdhc, lba + done as u64).ok_or(())?;
+        let r1 = xfer_chunk(r, idx, turn, true, addr, n)?;
         // The data phase ran to its end (the controller had committed to it;
         // abandoning it mid-way would leave DAT inhibit set for the next
         // command); the card's verdict decides the request.

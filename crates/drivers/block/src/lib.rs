@@ -15,6 +15,10 @@ pub mod dev_queue;
 // facade for a device bound to it (NVMe today).
 pub mod queue;
 
+// The SD card's CSD register, which both SD host drivers read the size from.
+#[cfg(any(feature = "vf2", feature = "k1", feature = "mmc-pci"))]
+pub mod sd_csd;
+
 // SDHCI SD/eMMC driver: the SpacemiT K1's MMC blocks (`spacemit,k1-sdhci`);
 // on QEMU only under `mmc-pci`, which binds it to a `sdhci-pci` BAR for the
 // MMC flush row.

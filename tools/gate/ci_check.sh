@@ -13019,6 +13019,15 @@ host_job host_canary_row "ahci: 48-bit capacity canary" drivers-tests ahci-no-gu
 host_job host_canary_row "mmc: abort of a failed transfer canary" drivers-tests mmc-no-abort-canary a_failed_multi_block_transfer_is_stopped_with_cmd12_and_the_card_works_again
 host_job host_canary_row "mmc: request after an ADMA error canary" drivers-tests mmc-no-abort-canary an_adma_error_fails_the_request_resets_the_lines_and_the_next_request_works
 host_job host_canary_row "mmc: stuck line reset canary" drivers-tests mmc-reset-unchecked-canary a_line_reset_that_never_completes_disables_the_slot_until_it_is_initialised_again
+# The card's size is its CSD (CMD9) and a request is checked against it; the
+# ACMD41 loop is bounded by time and stops at the first command the controller
+# does not complete; CMD2, CMD16, ACMD6 and the data clock are checked; a
+# controller with no base clock needs the platform's.
+host_job host_canary_row "mmc: capacity from the CSD canary" drivers-tests mmc-hardcoded-capacity-canary the_capacity_is_the_cards_csd_and_a_request_past_it_is_refused
+host_job host_canary_row "mmc: late power-up canary" drivers-tests mmc-init-unchecked-canary a_card_that_powers_up_late_is_initialised_and_the_loop_is_bounded_by_time
+host_job host_canary_row "mmc: silent controller canary" drivers-tests mmc-init-unchecked-canary init_gives_up_at_the_first_command_the_controller_does_not_complete
+host_job host_canary_row "mmc: init results canary" drivers-tests mmc-init-unchecked-canary init_fails_where_the_card_does_not_answer_cmd2_cmd16_or_acmd6
+host_job host_canary_row "mmc: base clock canary" drivers-tests mmc-base-clock-default-canary a_controller_with_no_base_clock_needs_the_platforms
 host_job host_canary_row "gpio: unbound falls to board canary" syscall-tests gpio-unbound-falls-to-board-canary a_controller_not_bound_is_no_resource_and_a_pin_past_its_last_is_bad_argument
 host_job host_canary_row "gpio: safety line canary" syscall-tests gpio-safety-guard-canary the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint
 # The same line through the io_ring: the SQ poller's `OP_CALL Gpio::set_dir`.

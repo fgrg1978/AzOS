@@ -90,6 +90,8 @@ struct Inner {
     rca: u32,
     app: bool,
     acmd41_polls: u32,
+    /// ACMD41 polls before the card says it is powered up.
+    acmd41_after: u32,
     prg_left: u32,
     // knobs
     adma2: bool,
@@ -220,7 +222,7 @@ impl Inner {
             (true, 41) => {
                 // Powered up after a few polls, like a real card.
                 self.acmd41_polls += 1;
-                let up = if self.acmd41_polls >= 3 { 1u32 << 31 } else { 0 };
+                let up = if self.acmd41_polls >= self.acmd41_after { 1u32 << 31 } else { 0 };
                 resp[0] = up | 0x00FF_8000 | if self.sdhc { 1 << 30 } else { 0 };
                 if up != 0 { self.state = ST_READY; }
             }
@@ -408,6 +410,7 @@ impl Mock {
             rca: 0,
             app: false,
             acmd41_polls: 0,
+            acmd41_after: 3,
             prg_left: 0,
             adma2: true,
             latency: 2,
@@ -569,12 +572,20 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// A fresh model with the card initialised through the driver, polled. The
 /// driver's state is process-wide, so the tests run one at a time.
 fn setup(sdhc: bool) -> (MutexGuard<'static, ()>, Arc<Mock>) {
+    let (guard, m) = fresh(sdhc);
+    assert!(mmc::init_on(&*m, SLOT), "card initialisation");
+    (guard, m)
+}
+
+/// A fresh model, not yet initialised: the test sets what the card and the
+/// controller are like, then calls `mmc::init_on`.
+fn fresh(sdhc: bool) -> (MutexGuard<'static, ()>, Arc<Mock>) {
     let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     azos_mm::pmm::use_low_phys(true);
+    mmc::mmc_set_base_clock(SLOT, 0);
     let m = Arc::new(Mock::new(sdhc));
     mmc::irq_off_on(&*m, SLOT);
     *CUR.lock().unwrap() = Some(m.clone());
-    assert!(mmc::init_on(&*m, SLOT), "card initialisation");
     (guard, m)
 }
 
@@ -837,6 +848,87 @@ fn a_line_reset_that_never_completes_disables_the_slot_until_it_is_initialised_a
     m.with(|i| i.reset_stuck = false);
     assert!(mmc::init_on(&*m, SLOT), "the slot is initialised again");
     mmc::read_on(&*m, SLOT, 3, 1, &mut buf).expect("and works");
+}
+
+/// **Discriminates.** The capacity is the card's CSD (CMD9), not a constant:
+/// a 32 GiB SDHC card (CSD 2.0) and a 1 GiB SDSC card (CSD 1.0) are sized as
+/// they say, a request that ends past the card is refused with no command
+/// sent, and a start so far out that `lba + count` would overflow is refused,
+/// not a panic. Canary `mmc-hardcoded-capacity-canary`.
+#[test]
+fn the_capacity_is_the_cards_csd_and_a_request_past_it_is_refused() {
+    for (sdhc, sectors) in [(true, 1usize << 26), (false, 1 << 21)] {
+        let (_g, m) = fresh(sdhc);
+        m.with(|i| i.csd = Some(csd_for(sdhc, sectors)));
+        assert!(mmc::init_on(&*m, SLOT));
+        assert_eq!(mmc::mmc_capacity(SLOT), sectors as u64);
+        m.with(|i| i.data_cmds.clear());
+        let mut buf = vec![0u8; 2 * 512];
+        assert!(mmc::read_on(&*m, SLOT, sectors as u64 - 1, 2, &mut buf).is_err(), "a read over the end");
+        assert!(mmc::write_on(&*m, SLOT, sectors as u64 - 1, 2, &buf).is_err(), "a write over the end");
+        assert!(mmc::read_on(&*m, SLOT, u64::MAX, 2, &mut buf).is_err(), "lba + count overflows");
+        assert!(mmc::read_on(&*m, SLOT, u64::MAX / 512 + 1, 1, &mut buf).is_err(), "lba * 512 overflows");
+        m.with(|i| assert!(i.data_cmds.is_empty(), "a request past the card reached it: {:?}", i.data_cmds));
+        assert!(mmc::flush_on(&*m, SLOT).is_err(), "the refused write is reported by the flush");
+        mmc::read_on(&*m, SLOT, 100, 2, &mut buf).expect("a request inside the card");
+        clean(&m);
+    }
+}
+
+/// **Discriminates.** The ACMD41 loop is bounded by time, not by a count of
+/// iterations: a card that powers up only after thousands of polls (still well
+/// inside the SD spec's second on this model) is initialised. Canary
+/// `mmc-init-unchecked-canary` (1000 iterations).
+#[test]
+fn a_card_that_powers_up_late_is_initialised_and_the_loop_is_bounded_by_time() {
+    let (_g, m) = fresh(true);
+    m.with(|i| i.acmd41_after = 4000);
+    assert!(mmc::init_on(&*m, SLOT), "ACMD41 was given up on after a count of iterations");
+    clean(&m);
+}
+
+/// **Discriminates.** A controller that completes no command costs one command
+/// timeout, not a thousand: ACMD41's loop stops at the first command the
+/// controller does not complete (it did two per iteration, for 200 s). The
+/// model answers CMD55 with a command timeout. Canary
+/// `mmc-init-unchecked-canary`.
+#[test]
+fn init_gives_up_at_the_first_command_the_controller_does_not_complete() {
+    let (_g, m) = fresh(true);
+    m.with(|i| i.mute = vec![55]);
+    let t = std::time::Instant::now();
+    assert!(!mmc::init_on(&*m, SLOT));
+    assert!(t.elapsed() < std::time::Duration::from_secs(1), "init took {:?}", t.elapsed());
+    m.with(|i| assert_eq!(i.cmds.iter().filter(|&&c| c == 55).count(), 1, "{:?}", i.cmds.len()));
+}
+
+/// **Discriminates.** CMD2, CMD16 (a standard-capacity card), ACMD6 and the
+/// data clock are checked: a card that does not answer one is not initialised
+/// (the driver went on and served a card in the wrong bus width). Canary
+/// `mmc-init-unchecked-canary`.
+#[test]
+fn init_fails_where_the_card_does_not_answer_cmd2_cmd16_or_acmd6() {
+    for (sdhc, mute) in [(true, 2u16), (false, 16), (true, 6)] {
+        let (_g, m) = fresh(sdhc);
+        m.with(|i| i.mute = vec![mute]);
+        assert!(!mmc::init_on(&*m, SLOT), "initialised without CMD{mute}");
+    }
+}
+
+/// **Discriminates.** A controller that reports no base clock (CAPABILITIES
+/// [15:8] = 0) and was told none is not initialised (no 50 MHz guess); told
+/// the platform's rate it derives its dividers from it. Canary
+/// `mmc-base-clock-default-canary`.
+#[test]
+fn a_controller_with_no_base_clock_needs_the_platforms() {
+    let (_g, m) = fresh(true);
+    m.with(|i| i.base_mhz = 0);
+    assert!(!mmc::init_on(&*m, SLOT), "a base clock was assumed");
+    mmc::mmc_set_base_clock(SLOT, 200_000_000);
+    assert!(mmc::init_on(&*m, SLOT));
+    // 25 MHz from 200 MHz: SDCLK = base / (2N), N = 4, in CLOCK_CONTROL [15:8].
+    m.with(|i| assert_eq!(i.get16(R_CLOCK) >> 8, 4));
+    mmc::mmc_set_base_clock(SLOT, 0);
 }
 
 #[test]

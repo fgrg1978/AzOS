@@ -62,6 +62,8 @@
 // very same functions over a register model of the controller and a card.
 
 use crate::dev_queue::{DevQueue, IrqHooks, Turn};
+use crate::sd_csd::csd_bits;
+pub use crate::sd_csd::csd_sectors;
 use azos_dma::Direction;
 use azos_drv_api::block::{DeviceWait, FlushError};
 use azos_drvkit::{Mmio, Window};
@@ -1072,31 +1074,6 @@ fn xfer_chunk<R: Mmio>(r: &R, turn: &Turn<'_>, write: bool, addr: u32, nblk: u32
 }
 
 // ── Card init ────────────────────────────────────────────────────────────────
-/// A field of the 128-bit CSD/CID response `v`: bits `hi..=lo`.
-fn csd_bits(v: &[u32; 4], hi: u32, lo: u32) -> u32 {
-    let w = (v[0] as u128) << 96 | (v[1] as u128) << 64 | (v[2] as u128) << 32 | v[3] as u128;
-    ((w >> lo) & ((1u128 << (hi - lo + 1)) - 1)) as u32
-}
-
-/// The card's size in 512-byte sectors from its CSD (SD Physical Layer spec,
-/// CSD version 1.0 and 2.0). `None` for a structure this driver does not know
-/// (SDUC).
-pub fn csd_sectors(csd: &[u32; 4]) -> Option<u64> {
-    match csd_bits(csd, 127, 126) {
-        0 => {
-            let read_bl_len = csd_bits(csd, 83, 80);
-            let c_size = csd_bits(csd, 73, 62) as u64;
-            let mult = csd_bits(csd, 49, 47);
-            if read_bl_len < 9 || read_bl_len > 11 {
-                return None;
-            }
-            Some(((c_size + 1) << (mult + 2)) * (1u64 << read_bl_len) / 512)
-        }
-        1 => Some((csd_bits(csd, 69, 48) as u64 + 1) * 1024),
-        _ => None,
-    }
-}
-
 /// Switch the card to high speed (CMD6 in two steps, the second one only when
 /// the first said the function is there) and run the clock at 50 MHz.
 /// `false` leaves the card at the default speed.

@@ -4840,6 +4840,10 @@ mod i2c_sim_queued {
 #[path = "../../../../crates/drivers/block/src/dev_queue.rs"]
 mod dev_queue;
 
+// The SD card's CSD register, read by both SD host drivers.
+#[path = "../../../../crates/drivers/block/src/sd_csd.rs"]
+pub mod sd_csd;
+
 // The SDHCI host driver itself (ADMA2 data path, interrupt completion), run
 // over a register-level model of the controller and the card
 // (`mmc_tests.rs`). It reaches the registers through the `Regs` trait, so the

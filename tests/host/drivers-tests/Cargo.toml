@@ -116,6 +116,9 @@ mmc-flush-canary = []
 mmc-poll-canary = []
 mmc-no-abort-canary = []
 mmc-reset-unchecked-canary = []
+mmc-init-unchecked-canary = []
+mmc-hardcoded-capacity-canary = []
+mmc-base-clock-default-canary = []
 # ahci.rs's canaries (see crates/drivers/block/Cargo.toml): each puts back the
 # behaviour one finding of the block audit removed.
 ahci-no-link-reset-canary = []
