@@ -1169,7 +1169,7 @@ pub const fn lease_fallback_ok(axis: Axis, fallback: LeaseFallback) -> bool {
 pub struct DeviceSpec<'a> {
     /// Row name, unique in the topology.
     pub name: MaybeStr<'a>,
-    /// `match`: the selector text (`azos_hwbus::Pattern::parse`).
+    /// `match`: the selector text (`azos_hwbus_match::Pattern::parse`).
     pub select: MaybeStr<'a>,
     /// `admit`: `false` refuses the device (it is detected and never bound).
     pub admit: bool,
@@ -3410,7 +3410,7 @@ impl<'a> Topology<'a> {
     /// freshness bound, or `cite` without `max_age_us`.
     pub fn push_device(&mut self, spec: DeviceSpec<'a>) -> Result<(), AdmissionError> {
         let op_ok = |op: &MaybeStr<'_>| op.is_empty() || import_name_ok(op.as_bytes());
-        if azos_hwbus::Pattern::parse(spec.select.as_str()).is_none()
+        if azos_hwbus_match::Pattern::parse(spec.select.as_str()).is_none()
             || spec.driver.len() > DEVICE_DRIVER_MAX
             || (!spec.admit && !spec.driver.is_empty())
             || !op_ok(&spec.safe_state)

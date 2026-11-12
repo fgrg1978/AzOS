@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[allow(dead_code)]
-#[path = "src/pattern.rs"]
+#[path = "../../core/hwbus-match/src/pattern.rs"]
 mod pattern;
 use pattern::{first_overlap, Pattern, ANY};
 

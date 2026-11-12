@@ -3,7 +3,7 @@
 //! What a driver's identity looks like: a PCI id or class, a device-tree
 //! `compatible`, a virtio device id.
 //!
-//! This file is compiled twice, as a module of the crate and by `build.rs`
+//! This file is compiled twice, as a module of the crate and by azos_hwbus's `build.rs`
 //! (`#[path]`), which checks the two generated tables against each other with
 //! the same [`Pattern::overlaps`] the crate's tests use. It names only `core`.
 //!

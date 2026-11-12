@@ -33,12 +33,43 @@ name = "azos_abi"
 version = "1.0.0"
 
 [[package]]
+name = "azos_arch"
+version = "0.1.0"
+dependencies = [
+ "azos_arch_aarch64",
+ "azos_arch_riscv64",
+ "azos_arch_x86_64",
+]
+
+[[package]]
+name = "azos_arch_aarch64"
+version = "0.1.0"
+dependencies = [
+ "azos_arch_api",
+ "azos_common",
+ "azos_limits",
+ "azos_percpu",
+ "bitflags",
+]
+
+[[package]]
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
  "azos_common",
  "azos_limits",
  "azos_percpu",
+]
+
+[[package]]
+name = "azos_arch_riscv64"
+version = "0.1.0"
+dependencies = [
+ "azos_arch_api",
+ "azos_common",
+ "azos_limits",
+ "azos_percpu",
+ "bitflags",
 ]
 
 [[package]]
@@ -166,8 +197,13 @@ name = "azos_hwbus"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_hwbus_match",
  "azos_limits",
 ]
+
+[[package]]
+name = "azos_hwbus_match"
+version = "0.1.0"
 
 [[package]]
 name = "azos_idl"
@@ -272,7 +308,7 @@ dependencies = [
  "azos_abi",
  "azos_crypto",
  "azos_decision",
- "azos_hwbus",
+ "azos_hwbus_match",
  "azos_limits",
  "azos_rings",
  "azos_safety_list",
@@ -283,7 +319,8 @@ name = "azos_trace"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
- "azos_arch_x86_64",
+ "azos_arch",
+ "azos_arch_api",
  "azos_limits",
  "azos_percpu",
  "azos_rings",

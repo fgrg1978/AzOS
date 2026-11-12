@@ -38,7 +38,6 @@
 pub mod bus;
 pub mod device;
 pub mod masters;
-pub mod pattern;
 pub mod policy;
 pub mod record;
 pub mod tables;
@@ -50,6 +49,7 @@ pub use bus::{
 pub use record::{Env, Held, Host, Op, Ops, Power, Record, Records, Unbind};
 pub use masters::{dt_role, DtRole};
 pub use device::{BusKind, Device, Name, PciId, COMPAT_LEN, IO_BARS, NAME_LEN};
+pub use azos_hwbus_match::pattern;
 pub use pattern::{Pattern, ANY};
 pub use policy::{decide, natural, Choice, Policy, Refusal, Row, Verdict};
 pub use tables::{first_conflict, DriverIds, LinuxEntry, NativeEntry, DRIVERS, LINUX, NATIVE};

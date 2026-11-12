@@ -623,8 +623,13 @@ name = "azos_hwbus"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_hwbus_match",
  "azos_limits",
 ]
+
+[[package]]
+name = "azos_hwbus_match"
+version = "0.1.0"
 
 [[package]]
 name = "azos_hyp_api"
@@ -1255,7 +1260,7 @@ dependencies = [
  "azos_crypto",
  "azos_decision",
  "azos_energy",
- "azos_hwbus",
+ "azos_hwbus_match",
  "azos_limits",
  "azos_rings",
  "azos_safety_list",

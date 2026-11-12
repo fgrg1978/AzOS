@@ -413,6 +413,7 @@ members = [
     "arch/facade",
     "crates/core/sync",
     "crates/core/percpu",
+    "crates/core/hwbus-match",
     "crates/drivers/base",
     "crates/drivers/sys",
     "crates/drivers/gpio",
@@ -583,6 +584,7 @@ azos_drv_gpio = { path = "crates/drivers/gpio" }
 azos_kill_switch = { path = "crates/drivers/kill-switch" }
 azos_drv_bus = { path = "crates/drivers/bus" }
 azos_hwbus = { path = "crates/drivers/hwbus" }
+azos_hwbus_match = { path = "crates/core/hwbus-match" }
 azos_drv_input = { path = "crates/drivers/input" }
 azos_input_wire = { path = "crates/drivers/input/wire" }
 azos_drv_virtio = { path = "crates/drivers/virtio" }

@@ -42,7 +42,7 @@ A `Device` record is fixed-size: a `Name`; the `kind`; a `PciId` (bus/device/fun
 
 ### Selectors
 
-One spelling serves the driver id files, the topology's `[device.*]` rows and `mmio.<selector>` grants (`Pattern` in `crates/drivers/hwbus/src/pattern.rs`):
+One spelling serves the driver id files, the topology's `[device.*]` rows and `mmio.<selector>` grants (`Pattern` in `crates/core/hwbus-match/src/pattern.rs`):
 
 | Form | Matches |
 |---|---|

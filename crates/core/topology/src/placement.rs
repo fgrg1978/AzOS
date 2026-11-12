@@ -38,10 +38,10 @@ pub use azos_safety_list::{safety_read, DriverRow, Host, PlaceSpec, BUZZER, SAFE
 /// [`SAFETY_READ_IDS`]; `None` for any other device and for text that is no
 /// selector.
 pub fn safety_read_device(selector: &str) -> Option<&'static str> {
-    let p = azos_hwbus::Pattern::parse(selector)?;
+    let p = azos_hwbus_match::Pattern::parse(selector)?;
     SAFETY_READ_IDS
         .iter()
-        .find(|(s, _)| azos_hwbus::Pattern::parse(s).is_some_and(|q| q.overlaps(&p)))
+        .find(|(s, _)| azos_hwbus_match::Pattern::parse(s).is_some_and(|q| q.overlaps(&p)))
         .map(|&(_, driver)| driver)
 }
 

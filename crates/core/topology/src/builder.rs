@@ -2428,7 +2428,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
 }
 
 /// The `[device.NAME]` rows of the built-in topology: `(name, selector)`, each
-/// admitting what it selects (`azos_hwbus::Pattern::parse` reads the selector).
+/// admitting what it selects (`azos_hwbus_match::Pattern::parse` reads the selector).
 ///
 /// They are what lets an image whose Kconfig `HWBUS_AUTOBIND` is
 /// topology-only boot at all: the boot disk the signed topology is read from

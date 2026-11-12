@@ -9,6 +9,7 @@ build = "build.rs"
 
 [dependencies]
 azos_limits = { workspace = true }
+azos_hwbus_match = { workspace = true }
 
 [build-dependencies]
 # Host-only, used by build.rs to read `.config` (the native table keeps the

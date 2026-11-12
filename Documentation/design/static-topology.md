@@ -515,7 +515,7 @@ compensation or a freshness bound. At most `TOPOLOGY_MAX_DEVICE_ROWS` rows; name
 
 Source: `crates/core/topology/src/parser.rs` (`handle_device_kv`),
 `crates/core/topology/src/types.rs` (`DeviceSpec`, `Topology::push_device`),
-`crates/drivers/hwbus/src/pattern.rs`, `kernel/src/boot/hwbus.rs`,
+`crates/core/hwbus-match/src/pattern.rs`, `kernel/src/boot/hwbus.rs`,
 `crates/core/devhost/src/motor_host.rs`.
 
 #### `[signer.NAME]` (format 6)
