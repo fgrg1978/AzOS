@@ -298,49 +298,15 @@ impl Ingress {
 }
 
 // Bounded proofs (`cargo kani`, tests/host/estop-ingress-tests). HMAC-SHA256 is
-// replaced by a function the prover picks freely: each proof then holds for
-// every tag function, and what it checks about the stub's call (key, device,
-// body) is what ties the verdict to the frame's own bytes.
+// replaced by a function the prover picks freely (`kani_stub` of that crate,
+// which keeps what it saw): each proof then holds for every tag function, and
+// what it checks about the stub's call (key, device, body) is what ties the
+// verdict to the frame's own bytes.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
-    static mut CALLS: u32 = 0;
-    static mut OUT: [u8; KEY_BYTES] = [0; KEY_BYTES];
-    static mut SEEN_KEY: [u8; KEY_BYTES] = [0; KEY_BYTES];
-    static mut SEEN_DEVICE: [u8; DEVICE_ID_BYTES] = [0; DEVICE_ID_BYTES];
-    static mut SEEN_BODY: [u8; RELEASE_LEN] = [0; RELEASE_LEN];
-    static mut SEEN_BODY_LEN: usize = 0;
-    static mut SEEN_SHAPE: bool = false;
-
-    fn hmac_stub(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-        let out: [u8; 32] = kani::any();
-        // SAFETY: the proofs run one thread.
-        unsafe {
-            CALLS += 1;
-            OUT = out;
-            SEEN_SHAPE = key.len() == KEY_BYTES
-                && parts.len() == 3
-                && parts[0] == TAG_CONTEXT
-                && parts[1].len() == DEVICE_ID_BYTES
-                && parts[2].len() <= RELEASE_LEN;
-            if SEEN_SHAPE {
-                core::ptr::copy_nonoverlapping(key.as_ptr(), core::ptr::addr_of_mut!(SEEN_KEY) as *mut u8, KEY_BYTES);
-                core::ptr::copy_nonoverlapping(
-                    parts[1].as_ptr(),
-                    core::ptr::addr_of_mut!(SEEN_DEVICE) as *mut u8,
-                    DEVICE_ID_BYTES,
-                );
-                SEEN_BODY_LEN = parts[2].len();
-                core::ptr::copy_nonoverlapping(
-                    parts[2].as_ptr(),
-                    core::ptr::addr_of_mut!(SEEN_BODY) as *mut u8,
-                    parts[2].len(),
-                );
-            }
-        }
-        out
-    }
+    use crate::kani_stub::{hmac_stub, reset, seen};
 
     fn ingress() -> Ingress {
         let mac_budget: u32 = kani::any();
@@ -373,25 +339,18 @@ mod kani_proofs {
             _ => return false,
         };
         let body = need - TAG_LEN;
-        // SAFETY: the proofs run one thread.
-        let (calls, shape, key, device, seen_len, seen_body, out) =
-            unsafe { (CALLS, SEEN_SHAPE, SEEN_KEY, SEEN_DEVICE, SEEN_BODY_LEN, SEEN_BODY, OUT) };
-        calls == 1
-            && shape
-            && key == ing.key
-            && device == ing.device
-            && seen_len == body
-            && seen_body[..body] == frame[..body]
-            && frame[body..] == out[..TAG_LEN]
+        let s = seen();
+        s.calls == 1
+            && s.shape
+            && s.key == ing.key
+            && s.device == ing.device
+            && s.body_len == body
+            && s.body[..body] == frame[..body]
+            && frame[body..] == s.out[..TAG_LEN]
     }
 
     fn seq_of(frame: &[u8]) -> u64 {
         be64(frame, OFF_SEQ)
-    }
-
-    fn reset() {
-        // SAFETY: the proofs run one thread.
-        unsafe { CALLS = 0 }
     }
 
     /// `parse` is total over every byte string up to the largest a transport

@@ -6,6 +6,9 @@
 
 pub mod fuzz_entry;
 
+#[cfg(kani)]
+pub mod kani_stub;
+
 /// The one item of `crate::estop` the module names.
 #[allow(dead_code)]
 mod estop {
