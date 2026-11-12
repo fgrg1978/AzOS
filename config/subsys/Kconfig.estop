@@ -37,7 +37,12 @@ config ESTOP_INGRESS
       record (the 1st, 10th, 100th... of each kind). The stop key is derived
       from the keystore's board root (the BOOTMETA seed) and the device id:
       no key is built into the image, and without a root the ingress says so
-      at boot and refuses every frame.
+      at boot and refuses every frame. The station derives the same key, so
+      it holds the board seed: that seed is also the root of the companion
+      link's key and of every key the keystore keeps for this board, so a
+      station whose store leaks gives away the link as well, not just the
+      ability to stop the robot. A stop key of its own, provisioned with the
+      signed topology, would keep the two apart; it is not built.
 
       Pick at least one transport below; the robot sends its STATUS frame
       (boot id, challenge, arming) on each one it has.
