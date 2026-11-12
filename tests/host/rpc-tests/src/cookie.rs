@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The cookie a node under load answers a Hello with (`azos_rpc::cookie`,
-//! Kconfig `RPC_COOKIE`), with the option on and off.
+//! Kconfig `RPC_COOKIE`) and the mac1 every Hello carries (`RPC_HELLO_MAC1`),
+//! each with its option on and off. The cookie's tests load B with forged
+//! Hellos, which only reach a key agreement when B checks no mac1.
 //!
 //! B's key agreements are counted by the entropy it draws (`ents`): one per
 //! agreement, and the cookie draws none.
 
 use crate::world::*;
 use azos_rpc::cookie::{mac2, pair_key, reply_tag, COOKIE_BYTES, REPLY_BYTES};
-use azos_rpc::wire::{get_header, put_header, Header, Kind, HEADER_BYTES, HELLO_MAX, MAC2_BYTES};
+use azos_rpc::wire::{get_header, put_header, Header, Kind, HEADER_BYTES, HELLO_MAX, MAC1_BYTES, MAC2_BYTES};
 use azos_rpc::State;
 
 /// A host on the link that is not node 1.
@@ -18,13 +20,22 @@ fn to_b_from(w: &mut World, src: &[u8], frame: &[u8]) {
     w.b.rpc.on_frame(&mut w.b.asm, src, frame);
 }
 
+/// A world whose B checks no mac1 (`RPC_HELLO_MAC1` off): forged Hellos reach
+/// the key agreement, which is what puts a node under load without it.
+fn no_mac1(tweak: impl Fn(&mut azos_rpc::Config)) -> World {
+    World::with_cfg(&policy_a(), &policy_b(), |c| {
+        c.mac1 = false;
+        tweak(c);
+    })
+}
+
 fn ents(w: &World) -> u64 {
     w.b.st.borrow().ents
 }
 
 /// A Hello naming node 1 of the right size that is no handshake.
 fn junk(nonce: u64) -> Vec<u8> {
-    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN + 8 + MAC2_BYTES];
+    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN + 8 + MAC1_BYTES + MAC2_BYTES];
     put_header(&Header::new(Kind::Hello, 0, nonce, A, 9), &mut f);
     f
 }
@@ -37,7 +48,7 @@ fn load_b(w: &mut World, src: &[u8], first: u64) {
     w.net.borrow_mut().q[0].clear();
 }
 
-/// Node 1's real Hello for B with nonce `nonce`, its mac2 made with `cookie`
+/// Node 1's real Hello for B with nonce `nonce`, with its mac1, its mac2 made with `cookie`
 /// under the pair key `key` (zeros without a cookie).
 fn hello(nonce: u64, cookie: Option<&[u8]>, key: &[u8; 32]) -> Vec<u8> {
     let pro = azos_rpc::chan::prologue(A, B, 9, nonce);
@@ -45,9 +56,10 @@ fn hello(nonce: u64, cookie: Option<&[u8]>, key: &[u8; 32]) -> Vec<u8> {
     eph[..8].copy_from_slice(&nonce.to_le_bytes());
     let mut msg = [0u8; HELLO_MAX];
     let (_, n) = azos_rpc::chan::dial(&sk(A), &pk(B), &pro, &eph, &[0u8], &mut msg).unwrap();
-    let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
+    let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
     put_header(&Header::new(Kind::Hello, 0, nonce, A, 9), &mut f);
     f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&msg[..n]);
+    put_mac1(&mut f, &sk(A));
     if let Some(c) = cookie {
         sign(&mut f, c, key);
     }
@@ -105,7 +117,7 @@ fn both_up(w: &World) -> bool {
 /// under load whatever its mac2; node 1 gets no session.
 #[test]
 fn a_flood_of_forged_hellos_does_not_starve_a_genuine_peer() {
-    let mut w = World::new();
+    let mut w = no_mac1(|_| {});
     for n in 0..50 {
         to_b_from(&mut w, &addr(A), &junk(1000 + n));
     }
@@ -130,7 +142,10 @@ fn a_flood_of_forged_hellos_does_not_starve_a_genuine_peer() {
 /// **Canary** (`rpc-hello-rate-canary`): no budget; node 1 is answered at once.
 #[test]
 fn without_the_cookie_a_flood_delays_every_peer_by_a_window() {
-    let mut w = World::with_cfgs(&policy_a(), &policy_b(), |c| c.cookie = false, |c| c.cookie = false);
+    let mut w = World::with_cfgs(&policy_a(), &policy_b(), |c| c.cookie = false, |c| {
+        c.cookie = false;
+        c.mac1 = false;
+    });
     for n in 0..50 {
         to_b_from(&mut w, &addr(A), &junk(1000 + n));
     }
@@ -154,7 +169,7 @@ fn without_the_cookie_a_flood_delays_every_peer_by_a_window() {
 /// the Hello from elsewhere runs the key agreement.
 #[test]
 fn a_cookie_from_another_address_is_refused() {
-    let mut w = World::new();
+    let mut w = no_mac1(|_| {});
     load_b(&mut w, &ELSEWHERE, 10);
     to_b_from(&mut w, &addr(A), &hello(100, None, &a_key()));
     let c = cookie_of(&mut w);
@@ -175,7 +190,7 @@ fn a_cookie_from_another_address_is_refused() {
 /// cookie is answered.
 #[test]
 fn a_stale_cookie_after_rotation_is_refused() {
-    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.cookie_rotate_ns = 1_000 * MS);
+    let mut w = no_mac1(|c| c.cookie_rotate_ns = 1_000 * MS);
     load_b(&mut w, &ELSEWHERE, 10);
     to_b_from(&mut w, &addr(A), &hello(100, None, &a_key()));
     let old = cookie_of(&mut w);
@@ -218,7 +233,7 @@ fn nothing_changes_when_not_under_load() {
 /// forged Hello reaches the key agreement.
 #[test]
 fn a_cookie_read_off_the_link_is_of_no_use_without_the_peers_key() {
-    let mut w = World::new();
+    let mut w = no_mac1(|_| {});
     load_b(&mut w, &ELSEWHERE, 10);
     to_b_from(&mut w, &addr(A), &hello(100, None, &a_key()));
     let c = cookie_of(&mut w);
@@ -240,7 +255,7 @@ fn a_cookie_read_off_the_link_is_of_no_use_without_the_peers_key() {
 /// Hello is answered at once.
 #[test]
 fn a_failure_behind_a_valid_mac2_is_charged_to_its_peer() {
-    let mut w = World::new();
+    let mut w = no_mac1(|_| {});
     load_b(&mut w, &ELSEWHERE, 10);
     to_b_from(&mut w, &addr(A), &hello(100, None, &a_key()));
     let c = cookie_of(&mut w);
@@ -305,7 +320,10 @@ fn a_dialer_takes_a_cookie_only_from_the_node_it_dials() {
 /// and node 1 takes one.
 #[test]
 fn without_the_cookie_none_is_sent_or_taken() {
-    let mut w = World::with_cfgs(&policy_a(), &policy_b(), |c| c.cookie = false, |c| c.cookie = false);
+    let mut w = World::with_cfgs(&policy_a(), &policy_b(), |c| c.cookie = false, |c| {
+        c.cookie = false;
+        c.mac1 = false;
+    });
     load_b(&mut w, &ELSEWHERE, 10);
     for n in 0..8 {
         to_b_from(&mut w, &addr(A), &junk(100 + n));
@@ -316,4 +334,85 @@ fn without_the_cookie_none_is_sent_or_taken() {
     let (nonce, _) = last_hello_of_a(&w);
     w.a.rpc.on_frame(&mut w.a.asm, &addr(B), &reply(nonce, &[7; COOKIE_BYTES], &pair_key(&sk(B), &pk(A)).unwrap()));
     assert_eq!(w.sent(A, Kind::Hello), 1, "the reply is not taken");
+}
+
+// ── mac1 ────────────────────────────────────────────────────────────────
+
+/// Node 1's real Hello with its mac1 altered.
+fn bad_mac1(nonce: u64) -> Vec<u8> {
+    let mut f = hello(nonce, None, &a_key());
+    let n = f.len() - MAC2_BYTES - 1;
+    f[n] ^= 1;
+    f
+}
+
+/// **A Hello with a bad mac1 costs no key agreement, under load or not.** B is
+/// idle: a forged Hello and node 1's own Hello with its mac1 altered are refused
+/// without a key agreement or an answer; the Hello as node 1 made it is answered.
+///
+/// **Canary** (`rpc-hello-mac1-canary`): mac1 is not checked; the forged Hello
+/// runs a key agreement.
+#[test]
+fn a_hello_with_a_bad_mac1_costs_no_key_agreement() {
+    let mut w = World::new();
+    to_b_from(&mut w, &addr(A), &junk(10));
+    to_b_from(&mut w, &addr(A), &bad_mac1(11));
+    assert_eq!(ents(&w), 0, "one MAC each, no key agreement");
+    assert!(from_b(&mut w).is_empty());
+    to_b_from(&mut w, &addr(A), &hello(12, None, &a_key()));
+    assert_eq!(kinds(&from_b(&mut w)), [Kind::HelloAck]);
+    assert_eq!(ents(&w), 1);
+}
+
+/// **With mac1 a flood never puts B under load.** A hundred forged Hellos naming
+/// node 1 cost no key agreement and no cookie, and node 1's engine is answered at
+/// its first Hello, with no cookie round trip.
+///
+/// **Canary** (`rpc-hello-mac1-load-canary`): a refused mac1 counts as load, and
+/// node 1 is sent a cookie.
+#[test]
+fn with_mac1_a_flood_never_enters_the_cookie_path() {
+    let mut w = World::new();
+    for n in 0..50 {
+        to_b_from(&mut w, &addr(A), &junk(1000 + n));
+        to_b_from(&mut w, &addr(A), &bad_mac1(2000 + n));
+    }
+    assert_eq!(ents(&w), 0);
+    assert_eq!(w.sent(B, Kind::CookieReply), 0);
+    w.tick();
+    w.pump();
+    assert!(both_up(&w));
+    assert_eq!((w.sent(A, Kind::Hello), w.sent(B, Kind::CookieReply), ents(&w)), (1, 0, 1), "one Hello, no cookie, one key agreement");
+}
+
+/// **Without mac1** (`RPC_HELLO_MAC1` off) B judges a Hello as before: a forged
+/// one reaches the key agreement and fails it, and a Hello whose mac1 is zeros is
+/// answered.
+///
+/// **Canary** (`rpc-hello-mac1-off-canary`): mac1 is checked with the option off;
+/// the Hello without one is refused.
+#[test]
+fn without_mac1_a_hello_is_judged_as_before() {
+    let mut w = no_mac1(|_| {});
+    to_b_from(&mut w, &addr(A), &junk(10));
+    assert_eq!(ents(&w), 1, "the forged Hello costs its key agreement");
+    let mut plain = hello(11, None, &a_key());
+    let n = plain.len() - MAC2_BYTES - MAC1_BYTES;
+    plain[n..].fill(0);
+    to_b_from(&mut w, &addr(A), &plain);
+    assert_eq!(kinds(&from_b(&mut w)), [Kind::HelloAck], "no mac1 needed");
+}
+
+/// **A dialer under load gets through with mac1 on**: B is under load from its
+/// first Hello (a threshold of no key agreement), node 1 is sent a cookie, and
+/// its Hello again, with mac1 and the cookie's mac2 over it, is answered.
+///
+/// **Canary** (`rpc-cookie-starve-canary`): a valid mac2 still gets a cookie.
+#[test]
+fn with_mac1_a_dialer_under_load_gets_through_with_its_cookie() {
+    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.cookie_load = 0);
+    w.tick();
+    w.pump();
+    assert!(both_up(&w));
+    assert_eq!((w.sent(A, Kind::Hello), w.sent(B, Kind::CookieReply), ents(&w)), (2, 1, 1));
 }

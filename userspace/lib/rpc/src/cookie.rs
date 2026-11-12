@@ -19,7 +19,12 @@
 //!   tag under the **pair key**, so the dialer takes a cookie only from the
 //!   node it dials.
 //! * The dialer's next Hello ends in **mac2**, a MAC under the pair key over the
-//!   cookie and the whole Hello (header and Noise message).
+//!   cookie and the whole Hello before it (header, Noise message, mac1).
+//!
+//! Every Hello also carries **mac1** (Kconfig `RPC_HELLO_MAC1`), a MAC under the
+//! pair key over its header and Noise message, checked before anything else: a
+//! Hello not made by the node it names costs one MAC, under load or not. The
+//! cookie then binds what mac1 cannot: the source address and the period.
 //!
 //! The pair key is derived from the X25519 of the two nodes' static keys,
 //! which only those two can compute; each computes it once per peer, never per
@@ -89,15 +94,21 @@ pub fn reply_tag(pair: &[u8; 32], head: &[u8], cookie: &[u8]) -> [u8; TAG_BYTES]
     first16(&hmac_sha256(pair, &[b"azos-rpc cookie reply", head, cookie]))
 }
 
-/// The mac2 of the Hello whose header is `head` and whose Noise message is
-/// `noise`.
-pub fn mac2(pair: &[u8; 32], cookie: &[u8], head: &[u8], noise: &[u8]) -> [u8; crate::wire::MAC2_BYTES] {
+/// The mac1 of the Hello whose header is `head` and whose Noise message is
+/// `noise`: proof, for one MAC, that it comes from a holder of the pair key.
+pub fn mac1(pair: &[u8; 32], head: &[u8], noise: &[u8]) -> [u8; crate::wire::MAC1_BYTES] {
+    first16(&hmac_sha256(pair, &[b"azos-rpc mac1", head, noise]))
+}
+
+/// The mac2 of the Hello whose header is `head` and whose body up to mac2
+/// (Noise message and mac1) is `rest`.
+pub fn mac2(pair: &[u8; 32], cookie: &[u8], head: &[u8], rest: &[u8]) -> [u8; crate::wire::MAC2_BYTES] {
     let mut key = *pair;
     if cfg!(feature = "rpc-cookie-key-canary") {
         key = [0; 32];
         key[..cookie.len()].copy_from_slice(cookie);
     }
-    let m = first16(&hmac_sha256(&key, &[b"azos-rpc mac2", cookie, head, noise]));
+    let m = first16(&hmac_sha256(&key, &[b"azos-rpc mac2", cookie, head, rest]));
     secure_zero(&mut key);
     m
 }

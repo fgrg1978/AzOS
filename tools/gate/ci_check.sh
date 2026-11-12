@@ -13429,6 +13429,16 @@ host_job host_canary_row "rpc: cookie off canary" rpc-tests rpc-cookie-off-canar
     without_the_cookie_none_is_sent_or_taken
 host_job host_canary_row "rpc: cookie failure charge canary" rpc-tests rpc-cookie-charge-canary \
     a_failure_behind_a_valid_mac2_is_charged_to_its_peer
+host_job host_canary_row "rpc: cookie over mac1 canary" rpc-tests rpc-cookie-starve-canary \
+    with_mac1_a_dialer_under_load_gets_through_with_its_cookie
+# rpc-hello-mac1-*-canary: the mac1 every Hello carries (RPC_HELLO_MAC1) is not checked, a
+# refused one counts as load, or it is checked with the option off.
+host_job host_canary_row "rpc: hello mac1 canary" rpc-tests rpc-hello-mac1-canary \
+    a_hello_with_a_bad_mac1_costs_no_key_agreement
+host_job host_canary_row "rpc: hello mac1 load canary" rpc-tests rpc-hello-mac1-load-canary \
+    with_mac1_a_flood_never_enters_the_cookie_path
+host_job host_canary_row "rpc: hello mac1 off canary" rpc-tests rpc-hello-mac1-off-canary \
+    without_mac1_a_hello_is_judged_as_before
 # FAT32 below the root (fs-tests `subdirs`, `power_cut::subdirs_cut`): the entry
 # cache that ignores the directory answers a file of the same name in another
 # one; a rename across directories as two plain writes can leave both names on

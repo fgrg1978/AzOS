@@ -173,6 +173,9 @@ pub struct Config {
     pub ping_ns: u64,
     /// Unanswered probes or calls in a row after which a session is broken.
     pub miss_limit: u8,
+    /// Make and check every Hello's mac1, under the pair key of the two nodes
+    /// ([`crate::cookie::mac1`]), before anything else is done with it.
+    pub mac1: bool,
     /// Under load, answer a Hello without a valid mac2 with a cookie instead
     /// of a key agreement ([`crate::cookie`]), and take a peer's cookie when dialing.
     pub cookie: bool,

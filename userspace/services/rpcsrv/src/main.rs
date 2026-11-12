@@ -197,6 +197,7 @@ fn config(epoch: u32) -> Config {
         rto_ns: azos_limits::RPC_RTO_MS as u64 * 1_000_000,
         ping_ns: azos_limits::RPC_PING_MS as u64 * 1_000_000,
         miss_limit: azos_limits::RPC_MISS_LIMIT as u8,
+        mac1: azos_limits::RPC_HELLO_MAC1,
         cookie: azos_limits::RPC_COOKIE,
         cookie_rotate_ns: azos_limits::RPC_COOKIE_ROTATE_S as u64 * 1_000_000_000,
         cookie_load: azos_limits::RPC_COOKIE_LOAD as u8,

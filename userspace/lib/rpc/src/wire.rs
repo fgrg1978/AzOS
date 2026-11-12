@@ -27,8 +27,8 @@
 //! takes the counter from the packet and refuses a repeat with a replay
 //! window ([`crate::chan`]). A [`Kind::Hello`] and a [`Kind::HelloAck`] carry the
 //! two messages of the Noise IK handshake instead, in one frame each; a Hello's
-//! ends in [`MAC2_BYTES`] of mac2 ([`crate::cookie`]), zeros when it carries no
-//! cookie. A [`Kind::CookieReply`] is the cookie and its tag, also unsealed.
+//! ends in [`MAC1_BYTES`] of mac1 and [`MAC2_BYTES`] of mac2 ([`crate::cookie`]),
+//! zeros for a mac the sender does not make. A [`Kind::CookieReply`] is the cookie and its tag, also unsealed.
 //!
 //! ```text
 //! frame  = header (48 bytes) + a fragment of the message body + tag (16)
@@ -51,7 +51,7 @@ use azos_crypto::hkdf::hmac_sha256;
 /// The first two bytes of a frame ("RZ").
 pub const MAGIC: u16 = 0x5A52;
 /// The format version.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 /// The largest frame, header included: what a UDP datagram carries in one
 /// Ethernet frame with room to spare.
 pub const FRAME_MAX: usize = 1200;
@@ -61,9 +61,11 @@ pub const HEADER_BYTES: usize = 48;
 pub const TAG_BYTES: usize = 16;
 /// Bytes of message body in a full fragment.
 pub const FRAG_BODY: usize = FRAME_MAX - HEADER_BYTES - TAG_BYTES;
-/// The largest body of a Hello (one Noise IK message and mac2), a HelloAck or
-/// a CookieReply.
-pub const HELLO_MAX: usize = 160;
+/// The largest body of a Hello (one Noise IK message, mac1 and mac2), a
+/// HelloAck or a CookieReply.
+pub const HELLO_MAX: usize = 176;
+/// Bytes of mac1, after a Hello's Noise message.
+pub const MAC1_BYTES: usize = 16;
 /// Bytes of mac2, the last of a Hello's body.
 pub const MAC2_BYTES: usize = 16;
 /// The largest message body the engine puts together or sends: a descriptor

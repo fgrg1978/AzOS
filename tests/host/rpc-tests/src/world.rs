@@ -7,7 +7,7 @@ use azos_abi::error::Errno;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, MSG_VERSION};
 use azos_idl::{azos_interface, Cap, IdlError, Lent, Transport};
 use azos_rpc::chan::{self, Channel};
-use azos_rpc::wire::{cav, frags_for, get_header, put_header, Asm, Caveat, Header, Kind, CAVEATS_MAX, FRAG_BODY, HEADER_BYTES, HELLO_MAX, MAC2_BYTES};
+use azos_rpc::wire::{cav, frags_for, get_header, put_header, Asm, Caveat, Header, Kind, CAVEATS_MAX, FRAG_BODY, HEADER_BYTES, HELLO_MAX, MAC1_BYTES, MAC2_BYTES};
 use azos_rpc::{Config, Host, Link, NodeId, Policy, Rpc, Service, Started};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -31,6 +31,16 @@ pub fn pk(n: NodeId) -> [u8; 32] {
 /// Node `n`'s address on the link (what a datagram from it carries as its source).
 pub fn addr(n: NodeId) -> [u8; 8] {
     [2, 0, 0x1E, 0x14, 10, 0, 2, n as u8]
+}
+
+/// Make the mac1 of the Hello frame `f` (its Noise message, then mac1 and mac2)
+/// as the holder of static key `key` makes it for B.
+pub fn put_mac1(f: &mut [u8], key: &[u8; 32]) {
+    let n = f.len() - MAC1_BYTES - MAC2_BYTES;
+    if let Some(pair) = azos_rpc::cookie::pair_key(key, &pk(B)) {
+        let m = azos_rpc::cookie::mac1(&pair, &f[..HEADER_BYTES], &f[HEADER_BYTES..n]);
+        f[n..n + MAC1_BYTES].copy_from_slice(&m);
+    }
 }
 
 pub fn pk_hex(n: NodeId) -> String {
@@ -548,6 +558,7 @@ pub fn cfg(node: NodeId, epoch: u32) -> Config {
         rto_ns: 100 * MS,
         ping_ns: 1_000 * MS,
         miss_limit: 3,
+        mac1: true,
         cookie: true,
         cookie_rotate_ns: 120_000 * MS,
         cookie_load: 32,
@@ -790,9 +801,10 @@ impl Forger {
         eph[..8].copy_from_slice(&nonce.to_le_bytes());
         let mut hello = [0u8; HELLO_MAX];
         let (hs, n) = chan::dial(&key, &pk(B), &pro, &eph, &[0u8], &mut hello)?;
-        let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
+        let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, epoch), &mut f);
         f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
+        put_mac1(&mut f, &key);
         w.b.rpc.on_frame(&mut w.b.asm, &addr(node), &f);
         let ack = w.net.borrow_mut().q[0].pop_front()?;
         let (h, body) = get_header(&ack)?;

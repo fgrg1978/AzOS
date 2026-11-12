@@ -34,7 +34,7 @@ fn a_header_round_trips_at_its_documented_offsets() {
     let h = hdr(Kind::Req);
     let f = frame(&h, b"xyz");
     assert_eq!(&f[0..2], b"RZ");
-    assert_eq!((f[2], f[3]), (3, 3), "version, kind");
+    assert_eq!((f[2], f[3]), (4, 3), "version, kind");
     assert_eq!(u32::from_le_bytes(f[4..8].try_into().unwrap()), 9, "session");
     assert_eq!(u64::from_le_bytes(f[8..16].try_into().unwrap()), 0x0102_0304_0506_0708, "seq");
     assert_eq!(u64::from_le_bytes(f[16..24].try_into().unwrap()), 5, "remaining ns");
@@ -58,7 +58,7 @@ fn a_frame_that_is_not_one_is_refused() {
     f[0] ^= 1;
     assert!(get_header(&f).is_none(), "magic");
     let mut f = good.clone();
-    f[2] = 2;
+    f[2] = 3;
     assert!(get_header(&f).is_none(), "version");
     for k in [0u8, 11, 255] {
         let mut f = good.clone();

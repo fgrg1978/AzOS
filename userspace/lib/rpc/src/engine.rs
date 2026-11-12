@@ -34,7 +34,7 @@ use crate::policy::{self, Name, Policy, Service};
 use crate::session::{HelloFloor, Minted, Pending, Remint, Seen, Session, State, Warrant};
 use crate::wire::{
     cav, frags_for, get_data, get_desc, get_header, get_token, is_hello, put_desc, put_header, put_token, Asm, Caveat,
-    Header, Kind, FRAGS_MAX, FRAG_BODY, FRAME_MAX, HEADER_BYTES, HELLO_MAX, MAC2_BYTES, MSG_CAP,
+    Header, Kind, FRAGS_MAX, FRAG_BODY, FRAME_MAX, HEADER_BYTES, HELLO_MAX, MAC1_BYTES, MAC2_BYTES, MSG_CAP,
 };
 use crate::policy::PEERS_MAX;
 use crate::{Config, Host, Link, NodeId, IFACES_MAX, MAX_SESSIONS, MINTED_CAP, WARRANTS_MAX};
@@ -43,7 +43,7 @@ use crate::{Config, Host, Link, NodeId, IFACES_MAX, MAX_SESSIONS, MINTED_CAP, WA
 /// a Hello needs a cookie (or, without `RPC_COOKIE`, waits for the next window).
 const DH_FAIL_BUDGET: u8 = 4;
 
-const _: () = assert!(chan::HELLO_MIN + 1 + 4 * IFACES_MAX + MAC2_BYTES <= HELLO_MAX, "the largest Hello and its mac2 fit");
+const _: () = assert!(chan::HELLO_MIN + 1 + 4 * IFACES_MAX + MAC1_BYTES + MAC2_BYTES <= HELLO_MAX, "the largest Hello and its macs fit");
 
 const RW: u16 = CapPerms::RW.bits() as u16;
 const WRITE: u16 = CapPerms::WRITE.bits() as u16;
@@ -239,6 +239,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 rto_ns: 0,
                 ping_ns: 0,
                 miss_limit: 0,
+                mac1: false,
                 cookie: false,
                 cookie_rotate_ns: 0,
                 cookie_load: 0,
@@ -279,13 +280,13 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.cfg = cfg;
     }
 
-    /// Replace the policy (the server's view of the topology). With the cookie,
-    /// the cookie key of every pinned peer is computed here, so that no Hello
-    /// costs a key agreement for it.
+    /// Replace the policy (the server's view of the topology). With mac1 or the
+    /// cookie, the pair key of every pinned peer is computed here, so that no
+    /// Hello costs a key agreement for it.
     pub fn set_policy(&mut self, p: Policy) {
         self.policy = p;
         self.pairs = [cookie::Pair::NONE; PEERS_MAX];
-        if self.cfg.cookie {
+        if self.cfg.cookie || self.cfg.mac1 {
             let mut peers = [(0, [0u8; 32]); PEERS_MAX];
             let mut n = 0;
             for node in self.policy.nodes() {
@@ -410,8 +411,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.send_hello(si);
     }
 
-    /// Send (or resend) the Hello of the dialing session in slot `si`, its
-    /// mac2 made with the answerer's cookie when it sent one.
+    /// Send (or resend) the Hello of the dialing session in slot `si`: its mac1
+    /// under the peer's pair key (`RPC_HELLO_MAC1`), and its mac2 made with the
+    /// answerer's cookie when it sent one; zeros for either it does not carry.
     fn send_hello(&mut self, si: usize) {
         let (peer, nonce, n, has_cookie, cookie) = {
             let s = &self.sessions[si];
@@ -420,14 +422,20 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let h = Header::new(Kind::Hello, 0, nonce, self.cfg.node, self.cfg.epoch);
         put_header(&h, &mut self.tx);
         self.tx[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&self.sessions[si].hello[..n]);
-        let pair = if has_cookie { self.policy.noise_pk(peer).copied().and_then(|pk| self.pair(peer, &pk)) } else { None };
-        let mac = match pair {
-            Some(k) => cookie::mac2(&k, &cookie, &self.tx[..HEADER_BYTES], &self.tx[HEADER_BYTES..HEADER_BYTES + n]),
-            None => [0; MAC2_BYTES],
+        let pair = if has_cookie || self.cfg.mac1 { self.policy.noise_pk(peer).copied().and_then(|pk| self.pair(peer, &pk)) } else { None };
+        let m1 = HEADER_BYTES + n;
+        let mac1 = match pair {
+            Some(k) if self.cfg.mac1 => cookie::mac1(&k, &self.tx[..HEADER_BYTES], &self.tx[HEADER_BYTES..m1]),
+            _ => [0; MAC1_BYTES],
         };
-        let end = HEADER_BYTES + n + MAC2_BYTES;
-        self.tx[HEADER_BYTES + n..end].copy_from_slice(&mac);
-        self.link.send(peer, &self.tx[..end]);
+        self.tx[m1..m1 + MAC1_BYTES].copy_from_slice(&mac1);
+        let m2 = m1 + MAC1_BYTES;
+        let mac2 = match pair {
+            Some(k) if has_cookie => cookie::mac2(&k, &cookie, &self.tx[..HEADER_BYTES], &self.tx[HEADER_BYTES..m2]),
+            _ => [0; MAC2_BYTES],
+        };
+        self.tx[m2..m2 + MAC2_BYTES].copy_from_slice(&mac2);
+        self.link.send(peer, &self.tx[..m2 + MAC2_BYTES]);
     }
 
     /// The cookie key shared with `peer`, whose static key the topology pins
@@ -462,14 +470,14 @@ impl<H: Host, L: Link> Rpc<H, L> {
         Some(cookie::cookie(&self.cookie_root, self.cfg.epoch, period, src, node))
     }
 
-    /// Does `mac2` prove the Hello (`head`, `noise`) was made with the cookie
+    /// Does `mac2` prove the Hello (`head`, and `rest` up to mac2) was made with the cookie
     /// of its source address, by the holder of the static key `pk` pins?
-    fn mac2_holds(&mut self, src: &[u8], head: &[u8], noise: &[u8], mac2: &[u8], node: NodeId, pk: &[u8; 32], now: u64) -> bool {
+    fn mac2_holds(&mut self, src: &[u8], head: &[u8], rest: &[u8], mac2: &[u8], node: NodeId, pk: &[u8; 32], now: u64) -> bool {
         if mac2.iter().all(|&b| b == 0) {
             return false;
         }
         let (Some(key), Some(c)) = (self.pair(node, pk), self.cookie_for(src, node, now)) else { return false };
-        ct_eq(&cookie::mac2(&key, &c, head, noise), mac2)
+        ct_eq(&cookie::mac2(&key, &c, head, rest), mac2)
     }
 
     /// Answer the Hello `h` from `src` with the cookie of its address.
@@ -503,7 +511,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
     /// session already up is left alone.
     ///
     /// Anyone can send a Hello, so what runs before the key agreement is cheap
-    /// and bounded: a Hello of a node no class lists, one too short to be a
+    /// and bounded: with `RPC_HELLO_MAC1`, a Hello whose mac1 does not hold under
+    /// the pair key of the node it names, first; then a Hello of a node no class
+    /// lists, one too short to be a
     /// handshake message, one the peer's floor covers (a captured Hello
     /// replayed) and any Hello while the peer's last key agreement is younger
     /// than `rto` are dropped without it. Past the load of an `rto` window a
@@ -519,6 +529,21 @@ impl<H: Host, L: Link> Rpc<H, L> {
             return;
         };
         let Some(pk) = self.policy.noise_pk(h.node).copied() else { return };
+        let Some(split) = body.len().checked_sub(MAC1_BYTES + MAC2_BYTES) else { return };
+        let (noise, macs) = body.split_at(split);
+        let (mac1, mac2) = macs.split_at(MAC1_BYTES);
+        // mac1 is keyed by the pair key, which only the node the Hello names
+        // shares with this one: a forged Hello costs this one MAC, whatever the load.
+        if (self.cfg.mac1 || cfg!(feature = "rpc-hello-mac1-off-canary")) && !cfg!(feature = "rpc-hello-mac1-canary") {
+            let holds = self.pair(h.node, &pk).is_some_and(|k| ct_eq(&cookie::mac1(&k, &frame[..HEADER_BYTES], noise), mac1));
+            if !holds {
+                if cfg!(feature = "rpc-hello-mac1-load-canary") {
+                    self.load_ns = self.host.now_ns().max(1);
+                }
+                self.hello_note(b"[rpcsrv] hello refused: its mac1 does not hold for that node");
+                return;
+            }
+        }
         // A Hello this node already answered (the answer was lost) is answered
         // again with the same bytes, which runs no handshake; one the session
         // up now came from, or an older one, is a repeat and is ignored.
@@ -545,11 +570,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 return;
             }
         }
-        let Some(split) = body.len().checked_sub(MAC2_BYTES) else { return };
         if split < chan::HELLO_MIN && !cfg!(feature = "rpc-hello-short-canary") {
             return;
         }
-        let (noise, mac2) = body.split_at(split);
         // The key agreements this costs are bounded without keying anything by the
         // frame's plaintext claims: one per peer per `rto` after a handshake that
         // verified (a captured Hello replayed), and past the load of an `rto` window
@@ -579,7 +602,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
         let mut vouched = false;
         if loaded {
-            if cfg!(feature = "rpc-cookie-starve-canary") || !self.mac2_holds(src, &frame[..HEADER_BYTES], noise, mac2, h.node, &pk, now) {
+            if cfg!(feature = "rpc-cookie-starve-canary") || !self.mac2_holds(src, &frame[..HEADER_BYTES], &body[..split + MAC1_BYTES], mac2, h.node, &pk, now) {
                 self.send_cookie(src, h, &pk, now);
                 self.hello_note(b"[rpcsrv] hello answered with a cookie: key agreements over budget for this window");
                 return;

@@ -10,7 +10,7 @@ use azos_abi::cap::CapPerms;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP};
 use azos_decision::{ProvenanceRecord, Rule};
 use azos_idl::{header_id, Cap, IdlError};
-use azos_rpc::wire::{frags_for, get_header, put_desc, put_header, put_token, Header, Kind, FRAG_BODY, HEADER_BYTES, MAC2_BYTES, TAG_BYTES};
+use azos_rpc::wire::{frags_for, get_header, put_desc, put_header, put_token, Header, Kind, FRAG_BODY, HEADER_BYTES, MAC1_BYTES, MAC2_BYTES, TAG_BYTES};
 use azos_rpc::{ordered_epoch, unordered_epoch, NodeId, State, EPOCH_ORDERED};
 use std::cell::RefCell;
 
@@ -802,13 +802,13 @@ fn a_node_id_without_the_pinned_key_is_refused() {
 /// **Canary.** Build the prologue from constants: the edited Hello is answered.
 #[test]
 fn a_hello_whose_header_was_edited_fails_the_handshake() {
-    let mut w = World::new();
+    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.mac1 = false);
     let pro = azos_rpc::chan::prologue(A, B, 9, 77);
     let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
     let eph = [0xE1u8; 32];
     let (_, n) = azos_rpc::chan::dial(&sk(A), &pk(B), &pro, &eph, &[0u8], &mut hello).unwrap();
     let send = |w: &mut World, epoch: u32, nonce: u64| {
-        let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
+        let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, A, epoch), &mut f);
         f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
         w.b.rpc.on_frame(&mut w.b.asm, &addr(A), &f);
@@ -1333,15 +1333,16 @@ fn hello_from_a(epoch: u32, nonce: u64) -> (azos_crypto::noise::HandshakeState, 
     eph[..8].copy_from_slice(&nonce.to_le_bytes());
     let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
     let (hs, n) = azos_rpc::chan::dial(&sk(A), &pk(B), &pro, &eph, &[0u8], &mut hello).unwrap();
-    let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
+    let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
     put_header(&Header::new(Kind::Hello, 0, nonce, A, epoch), &mut f);
     f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
+    put_mac1(&mut f, &sk(A));
     (hs, f)
 }
 
 /// A Hello of the right size that is no handshake: the key agreement refuses it.
 fn junk_hello(nonce: u64) -> Vec<u8> {
-    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN + 8 + MAC2_BYTES];
+    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN + 8 + MAC1_BYTES + MAC2_BYTES];
     put_header(&Header::new(Kind::Hello, 0, nonce, A, 9), &mut f);
     f
 }
@@ -1360,7 +1361,10 @@ fn to_b(w: &mut World, frame: &[u8]) {
 /// the count reads fifty.
 #[test]
 fn a_stream_of_forged_hellos_costs_a_few_key_agreements_per_rto() {
-    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.cookie = false);
+    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| {
+        c.cookie = false;
+        c.mac1 = false;
+    });
     for n in 0..50 {
         to_b(&mut w, &junk_hello(1000 + n));
     }
@@ -1382,7 +1386,7 @@ fn a_stream_of_forged_hellos_costs_a_few_key_agreements_per_rto() {
 /// the key agreement and the real Hello is dropped.
 #[test]
 fn a_forged_hello_does_not_starve_the_peer_it_names() {
-    let mut w = World::new();
+    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.mac1 = false);
     to_b(&mut w, &junk_hello(10));
     let (_, real) = hello_from_a(9, 100);
     to_b(&mut w, &real);
@@ -1404,8 +1408,8 @@ fn a_forged_hello_does_not_starve_the_peer_it_names() {
 /// Hello reaches the key agreement.
 #[test]
 fn a_hello_too_short_to_be_a_handshake_costs_no_key_agreement() {
-    let mut w = World::new();
-    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN - 1 + MAC2_BYTES];
+    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.mac1 = false);
+    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN - 1 + MAC1_BYTES + MAC2_BYTES];
     put_header(&Header::new(Kind::Hello, 0, 77, A, 9), &mut f);
     to_b(&mut w, &f);
     assert_eq!(w.b.st.borrow().ents, 0);
@@ -1421,7 +1425,7 @@ fn a_hello_too_short_to_be_a_handshake_costs_no_key_agreement() {
 /// **Canary** (`rpc-hello-log-canary`): every refusal is a console line.
 #[test]
 fn refused_hellos_are_logged_once_per_window_with_a_count() {
-    let mut w = World::new();
+    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.mac1 = false);
     let lines = |w: &World| w.b.st.borrow().log.matches("hello refused").count();
     for n in 0..8 {
         to_b(&mut w, &junk_hello(10 + n));
@@ -1570,9 +1574,10 @@ fn a_mixed_fleet_is_answered_on_every_boot() {
         let pro = azos_rpc::chan::prologue(node, 20, epoch, nonce);
         let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
         let (_, n) = azos_rpc::chan::dial(&sk(node), &pk(B), &pro, &[0xE4u8; 32], &[0u8], &mut hello).unwrap();
-        let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
+        let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, epoch), &mut f);
         f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
+        put_mac1(&mut f, &sk(node));
         f
     };
     let c = |n: u32| ordered_epoch(n).unwrap();
@@ -1607,7 +1612,7 @@ fn a_mixed_fleet_is_answered_on_every_boot() {
 /// edited Hellos are answered.
 #[test]
 fn a_hello_whose_ordered_bit_was_flipped_fails_the_handshake() {
-    let mut w = World::new();
+    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.mac1 = false);
     let (_, counted) = hello_from_a(ordered_epoch(5).unwrap(), 77);
     let (_, loose) = hello_from_a(unordered_epoch(0x4000_0003), 78);
     for f in [&counted, &loose] {
@@ -1641,9 +1646,10 @@ fn every_listed_peer_keeps_its_hello_floor() {
         let pro = azos_rpc::chan::prologue(node, 20, 9, nonce);
         let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
         let (_, n) = azos_rpc::chan::dial(&sk(node), &pk(B), &pro, &[0xE3u8; 32], &[0u8], &mut hello).unwrap();
-        let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
+        let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, 9), &mut f);
         f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
+        put_mac1(&mut f, &sk(node));
         f
     };
     for n in [1u32, 3, 4, 5, 6] {

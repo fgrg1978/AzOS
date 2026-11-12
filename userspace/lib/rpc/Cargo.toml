@@ -39,6 +39,9 @@ rpc-cookie-key-canary = []
 rpc-cookie-tag-canary = []
 rpc-cookie-off-canary = []
 rpc-cookie-charge-canary = []
+rpc-hello-mac1-canary = []
+rpc-hello-mac1-load-canary = []
+rpc-hello-mac1-off-canary = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]
