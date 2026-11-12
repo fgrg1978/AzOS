@@ -585,15 +585,32 @@ impl TaskAbi {
     }
 }
 
-/// The interfaces of the registry (`azos_devif::IFACES`) an `lx_class` row may
-/// be granted, without `WRITE`: they read the world and move nothing
-/// (entropy, a sensor, the clocks).
-const LX_SERVER_READ_IFACES: [&str; 4] = ["entropy", "sensor", "clock", "time"];
+/// The sensor types a `sensor.<n>` target names (`azos_devif::sensor::TYPES`).
+pub const LX_SERVER_SENSOR_TYPES: u32 = 10;
+
+/// Is `target` an interface of the registry an `lx_class` row may be granted
+/// without `WRITE`, spelled as the registry spells it? Those read the world and
+/// move nothing: `entropy`, `sensor.<n>`, `clock` and `time`. Restated from
+/// `azos_devif` (`IFACES`, `parse_target`), which this crate does not depend
+/// on: its shared-region words need 64-bit atomics and AzOS-micro links this
+/// crate. `tests/host/topology-tests` holds it to `azos_devif::parse_target`.
+pub fn lx_server_reads(target: &str) -> bool {
+    let (name, rest) = target.split_once('.').unwrap_or((target, ""));
+    match name {
+        "entropy" | "clock" | "time" => rest.is_empty(),
+        "sensor" => match rest.strip_prefix("0x") {
+            Some(h) => u32::from_str_radix(h, 16),
+            None => rest.parse(),
+        }
+        .is_ok_and(|n| n < LX_SERVER_SENSOR_TYPES),
+        _ => false,
+    }
+}
 
 /// May a Linux driver server's row hold `c`? An allowlist: a directory tree
 /// (a node whose target starts with `/`, which is how the parser tells a file
-/// grant from a launch grant), and a read-only grant of one of
-/// [`LX_SERVER_READ_IFACES`]. Everything else is an effect or an authority the
+/// grant from a launch grant), and a read-only grant of an interface
+/// [`lx_server_reads`] names. Everything else is an effect or an authority the
 /// server, which hosts third-party module code, must not hold: any other
 /// interface or task endpoint, a launch grant, a device register or line, a
 /// queue, port or memory object.
@@ -602,7 +619,7 @@ fn lx_server_may_hold(c: &CapSpec<'_>) -> bool {
         CapKind::Node => c.target.as_bytes().starts_with(b"/"),
         CapKind::Endpoint => {
             !c.perms.contains(CapPerms::WRITE)
-                && azos_devif::parse_target(c.target.as_str()).is_some_and(|(i, _)| LX_SERVER_READ_IFACES.contains(&i.name))
+                && lx_server_reads(c.target.as_str())
         }
         _ => false,
     }

@@ -15,7 +15,6 @@ azos_crypto = { workspace = true }
 azos_limits = { workspace = true }
 azos_decision = { workspace = true }
 azos_hwbus = { workspace = true }
-azos_devif = { workspace = true }
 azos_energy = { workspace = true, optional = true }
 
 [features]

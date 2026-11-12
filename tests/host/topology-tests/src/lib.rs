@@ -6317,6 +6317,31 @@ mod device_rows_tests {
         assert_eq!(first_difference(&t, &changed), Some("device row"));
     }
 
+    /// The read-only interfaces an `lx_class` row may hold, restated in the
+    /// topology crate (`types::lx_server_reads`), are the registry's: every
+    /// interface name, with resource spellings on both sides of the sensor
+    /// limit, names a read-only interface there exactly when it does here.
+    /// Discriminates: a sensor type added to `azos_devif::sensor::TYPES`, or an
+    /// interface renamed, turns it red.
+    #[test]
+    fn lx_server_reads_is_the_registry() {
+        use azos_topology::types::{lx_server_reads, LX_SERVER_SENSOR_TYPES};
+        assert_eq!(LX_SERVER_SENSOR_TYPES, azos_devif::sensor::TYPES);
+        let read = ["entropy", "sensor", "clock", "time"];
+        let last = format!("{}", azos_devif::sensor::TYPES - 1);
+        let past = format!("{}", azos_devif::sensor::TYPES);
+        let rests = ["", "0", "1", last.as_str(), past.as_str(), "0x1", "0xa", "0x", "x", "-1", "+1", "1.0", ".", "4294967296"];
+        let mut names: Vec<&str> = azos_devif::IFACES.iter().map(|i| i.name).collect();
+        names.extend(["endpoint", "sensors", "Clock", ""]);
+        for name in names {
+            for rest in rests {
+                let t = if rest.is_empty() { name.to_string() } else { format!("{name}.{rest}") };
+                let want = azos_devif::parse_target(&t).is_some_and(|(i, _)| read.contains(&i.name));
+                assert_eq!(lx_server_reads(&t), want, "{t:?}");
+            }
+        }
+    }
+
     /// The row of a Linux driver server holds no effect: an actuator endpoint,
     /// a launch grant or a device register or line refuses the whole topology,
     /// wherever the row sits and whatever order its keys are in; directory trees
