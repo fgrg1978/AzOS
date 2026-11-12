@@ -85,6 +85,43 @@ config LX_MODULE_POSTRELOC_DIGEST
       enables LINUX_DRIVERS turns it on, because the digest is what makes the
       loader safe against a compromised server.
 
+config LX_MODULE_MAP_PER_ID
+    # cargo-feature: lx-map-per-id
+    bool "A Linux class server loads only what its admitted devices need"
+    depends on LX_SERVER_SKELETON
+    default y if LINUX_DRIVERS
+    default n
+    help
+      The build already knows, for every Linux device id, the leaf module
+      that lists it (the hardware bus's Linux match table) and, from each
+      module's `depends=`, the modules it needs. With this on:
+
+        * the build writes a module map: per module its class and its
+          dependencies, in an order where dependencies come first, and a
+          fixed window slot for every module of the class. A build fails on
+          a dependency cycle, on a dependency that is no module of the
+          set, and on a module the digest table does not list;
+        * a class server is told the modules to load (the leaves of its
+          admitted devices, with their dependencies, in that order) and
+          places each at its slot, so a module's relocated text is the same
+          for any subset and the post-relocation digest holds for each;
+        * DOMAIN_MODULE_VERIFY refuses a module that no admitted device of
+          the caller's class justifies and that is no dependency of one,
+          and records the refusal like a digest mismatch.
+
+      A compromised class server can then make executable only code the
+      hardware present and the signed topology rows justify; Linux's
+      modprobe loads whatever it is asked for. Unload is the server's exit:
+      there is no rmmod.
+
+      Off: a server loads its class's whole module list in map order and
+      the kernel judges only the digest (and, with the post-relocation
+      digest, the placement) as before. Generic default n (no Linux driver
+      code exists in a default kernel); every selection that enables
+      LINUX_DRIVERS turns it on because it narrows what a compromised server
+      can run, at the price of one fixed slot per module of the class in
+      the module window (the ext4 set takes under 2 MiB of the 32 MiB).
+
 endif # LINUX_DRIVERS
 
 config LX_MODULE_TOKENS

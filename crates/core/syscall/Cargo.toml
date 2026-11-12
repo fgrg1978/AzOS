@@ -335,6 +335,9 @@ lx-verify-canary = ["lx-loader"]
 # Kconfig CANARY_RUNTIME: the module loader's runtime gate canaries exist.
 canary-runtime = []
 lx-postreloc = ["lx-loader"]
+# Kconfig LX_MODULE_MAP_PER_ID: `DOMAIN_MODULE_VERIFY` refuses a module that no
+# admitted device of the caller's class justifies (`module_map.rs`).
+lx-map-per-id = ["lx-loader"]
 # Canary, never in a real build: a task's module tokens are not
 # dropped at its exit (`tests/host/syscall-tests`, `module_tokens`).
 module-token-leak-canary = ["lx-loader"]

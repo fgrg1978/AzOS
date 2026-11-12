@@ -7,19 +7,25 @@ Reads the Linux leaf drivers listed in crates/drivers/lx/DEVICE_SOURCES, finds t
 MODULE_DEVICE_TABLE(pci|of|virtio, ...) arrays in the pinned tree
 (third_party/linux) and prints one line per id:
 
-    <class> <selector> module=<name>
+    <class> <selector> module=<NAME.KO>
 
-where <selector> is the hwbus selector text (crates/drivers/hwbus/src/pattern.rs):
+where <NAME.KO> is the module's 8.3 name on the boot volume (the source's
+file stem, upper-case, `-` read `_`; a name that does not fit, or two sources
+that make the same one, is an error), and <selector> is the hwbus selector text (crates/drivers/hwbus/src/pattern.rs):
 pci:VVVV:DDDD, pciclass:CCCCCC:MMMMMM, dt:<compatible>, virtio:<id>. The
 output is read by crates/drivers/hwbus/build.rs, which refuses an id that a
 native driver also declares.
 
 crates/drivers/lx/DEVICE_SOURCES: one `<class> <path under third_party/linux>` per line, `#`
 comments. No file or an empty list prints nothing; so does a tree that is not
-checked out (tools/build/third_party_fetch.sh linux fetches it): the table is then empty and
-no Linux class server is ever wanted. A listed file that is missing from a
+checked out (tools/build/third_party_fetch.sh linux fetches it): the table then
+holds only the fixture ids. A listed file that is missing from a
 checked-out tree, or an id this reader cannot resolve, is an error: a dropped
 id would let the native/Linux collision check pass on an incomplete table.
+
+crates/drivers/lx/FIXTURE_IDS: `<class> <selector> <NAME.KO>` for the leaves
+that are this project's own test modules, which have no MODULE_DEVICE_TABLE;
+printed whether or not the tree is checked out.
 
 Usage: lx_device_table.py [REPO_ROOT]
        lx_device_table.py --self-test
@@ -36,6 +42,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import azos_tools  # noqa: E402
 
 PCI_ANY = "*"
+MODULE_RE = re.compile(r"^[A-Z0-9_]{1,8}\.KO$")
 
 
 class TableError(Exception):
@@ -210,13 +217,38 @@ def read_sources(root: Path) -> list[tuple[str, str]]:
     return rows
 
 
+def module83(stem: str) -> str:
+    """The 8.3 volume name of the module built from a source with this stem."""
+    name = stem.upper().replace("-", "_") + ".KO"
+    if not MODULE_RE.match(name):
+        raise TableError(f"{stem!r}: {name!r} is not an 8.3 .KO name (at most 8 of A-Z 0-9 _)")
+    return name
+
+
+def read_fixtures(root: Path) -> list[str]:
+    lst = root / "crates/drivers/lx/FIXTURE_IDS"
+    if not lst.is_file():
+        return []
+    out = []
+    for n, line in enumerate(lst.read_text().splitlines(), 1):
+        parts = line.split("#", 1)[0].split()
+        if not parts:
+            continue
+        if len(parts) != 3 or not MODULE_RE.match(parts[2]):
+            raise TableError(f"crates/drivers/lx/FIXTURE_IDS:{n}: want `<class> <selector> <NAME.KO>`")
+        out.append(f"{parts[0]} {parts[1]} module={parts[2]}")
+    return out
+
+
 def generate(root: Path) -> list[str]:
+    fixtures = read_fixtures(root)
     rows = read_sources(root)
     tree = root / "third_party/linux"
     if not rows or not (tree / "Makefile").is_file():
-        return []
+        return fixtures
     h = Headers(tree)
     lines = []
+    owner: dict[str, str] = {}
     for cls, rel in rows:
         f = tree / rel
         if not f.is_file():
@@ -224,10 +256,12 @@ def generate(root: Path) -> list[str]:
             # already in its pack, so a re-run checks it out without a download.
             raise TableError(f"crates/drivers/lx/DEVICE_SOURCES names {rel}, not in third_party/linux "
                              "(re-run tools/build/third_party_fetch.sh linux to apply the sparse set)")
-        module = f.stem
+        module = module83(f.stem)
+        if owner.setdefault(module, rel) != rel:
+            raise TableError(f"{rel} and {owner[module]} both build {module}")
         for sel in ids_of_source(f.read_text(errors="replace"), h):
             lines.append(f"{cls} {sel} module={module}")
-    return lines
+    return lines + fixtures
 
 
 def self_test() -> None:
@@ -275,6 +309,40 @@ def self_test() -> None:
         pass
     else:
         raise AssertionError("a table without its array was accepted")
+    # The volume name: upper-case, `-` read `_`, at most 8 characters.
+    assert module83("imx219") == "IMX219.KO" and module83("xhci-pci") == "XHCI_PCI.KO"
+    for bad in ("longer-than-8", "a.b", ""):
+        try:
+            module83(bad)
+        except TableError:
+            continue
+        raise AssertionError(f"{bad!r} became a module name")
+    # Two sources that make one name are refused, not merged.
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "crates/drivers/lx").mkdir(parents=True)
+        (root / "third_party/linux/drivers").mkdir(parents=True)
+        (root / "third_party/linux/Makefile").write_text("")
+        for n in ("a-b.c", "a_b.c"):
+            (root / "third_party/linux/drivers" / n).write_text("")
+        (root / "crates/drivers/lx/DEVICE_SOURCES").write_text("x drivers/a-b.c\nx drivers/a_b.c\n")
+        try:
+            generate(root)
+        except TableError:
+            pass
+        else:
+            raise AssertionError("two sources with one 8.3 name were accepted")
+        (root / "crates/drivers/lx/DEVICE_SOURCES").write_text("")
+        (root / "crates/drivers/lx/FIXTURE_IDS").write_text("# c\nskel dt:azos,t LXTEST.KO\n")
+        assert generate(root) == ["skel dt:azos,t module=LXTEST.KO"], "a fixture id is printed with no source"
+        (root / "crates/drivers/lx/FIXTURE_IDS").write_text("skel dt:azos,t lxtest\n")
+        try:
+            generate(root)
+        except TableError:
+            pass
+        else:
+            raise AssertionError("a fixture with a bad module name was accepted")
     print("lx_device_table: self-test ok")
 
 

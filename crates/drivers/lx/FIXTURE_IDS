@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+#
+# The ids of this project's own test leaves (one per line):
+#
+#   <class> <selector> <NAME.KO>
+#
+# tools/build/lx_device_table.py prints them with the ids of DEVICE_SOURCES.
+# A test leaf is not a Linux driver and has no MODULE_DEVICE_TABLE. Its
+# selector names a node nothing in a real machine has: only a kernel built with
+# LX_SERVER_SKELETON adds those nodes (kernel/src/boot/hwbus.rs), so a table
+# line here matches no hardware.
+
+# The skeleton server's loader self-test, and the base's decompression test.
+lxskel dt:azos,lx-test LXTEST.KO
+lxskel dt:azos,lx-xz XZ_DEC.KO

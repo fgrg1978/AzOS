@@ -15700,6 +15700,23 @@ if lx_out="$(python3 "${REPO_ROOT}/tools/build/lx_device_table.py" --self-test 2
 else bad; printf '%s\n' "$lx_out" | sed -n 1,6p | sed 's/^/      /'; fi
 fi; ci_row_end
 
+# The module map the kernel and the class servers share (`depends=` of each
+# module and the class of each leaf): dependencies first, a cycle, an unknown
+# dependency, a module with no digest row and a leaf in two classes refused.
+if ci_row_begin "lx_module_map"; then
+printf "  %-26s" "lx_module_map..."
+if lm_out="$(python3 "${REPO_ROOT}/tools/build/lx_module_map.py" --self-test 2>&1)"; then ok
+else bad; printf '%s\n' "$lm_out" | sed -n 1,6p | sed 's/^/      /'; fi
+fi; ci_row_end
+# Its canary: a generator that does not read `depends=` must fail the same
+# self-test (a module before what it needs, a cycle accepted).
+if ci_row_begin "lx_module_map canary"; then
+printf "  %-26s" "lx_module_map canary..."
+if lm_out="$(python3 "${REPO_ROOT}/tools/build/lx_module_map.py" --self-test --ignore-depends 2>&1)"; then
+    bad; echo "      the self-test passed with depends= ignored"
+else ok; fi
+fi; ci_row_end
+
 # The Perfetto export of the recorder, decision and trace records: its tables
 # against the kernel's sources (rules, verdicts, safety codes) and every
 # decoder on records built in the test.

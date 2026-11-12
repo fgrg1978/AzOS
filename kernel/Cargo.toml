@@ -464,6 +464,8 @@ lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server"]
 # (azos_syscall's module loader) compile its switch only with it.
 canary-runtime = ["azos_syscall/canary-runtime"]
 lx-postreloc = ["lx-server", "azos_syscall/lx-postreloc"]
+# Kconfig LX_MODULE_MAP_PER_ID: VERIFY admits only what an admitted device justifies.
+lx-map-per-id = ["lx-server", "azos_syscall/lx-map-per-id"]
 # Gate canary only: the same kernel with `DOMAIN_MODULE_VERIFY` granting a
 # token for ANY bytes under a listed name (the digest compare skipped). The
 # tamper row must fail with it: `lx: module tamper refused` passes only if

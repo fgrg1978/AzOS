@@ -631,6 +631,7 @@ Options and choices: 924. Defconfigs: 27.
 | `LINUX_ABI` | Linux syscall personality (static Linux binaries) | n | n | n | y | n | n | y | n | n | y | n | n | n | n | n | n | n | y | y | n | n | y | y | y | y | y | n |
 | `LINUX_DRIVERS` | Linux driver support (ring-3 servers) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `LINUX_RUNTIME` | Host the Linux personality in a ring-3 runtime (trap reflect) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `LX_SERVER_SKELETON` | Server skeleton only (development) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `PERSONALITY_FOREIGN` | Foreign-ABI family: a ring-3 runtime hosts another system's calls (provisional) | n | n | n | y | n | n | y | n | n | y | n | n | n | n | n | n | n | y | y | n | n | y | y | y | y | y | n |

@@ -20,6 +20,11 @@ and its placement order). Kconfig `LX_MODULE_POSTRELOC_DIGEST` makes
 `DOMAIN_MODULE_MAP_X` compare against it. The pairs must be in the order the
 server loads the modules. Without the flag the table is empty.
 
+The table also carries `MODULE_MAP` (tools/build/lx_module_map.py): per module its
+class (the hwbus Linux table's) and its `depends=`, dependencies first. The
+kernel builds the list a class server loads from it, and, with Kconfig
+`LX_MODULE_MAP_PER_ID`, judges `DOMAIN_MODULE_VERIFY` by it.
+
 The file is rewritten only when its contents change (same rule as
 userspace/image_hashes.py), so a `make` that rebuilt nothing does not make
 cargo recompile the kernel. With `--check`, exits non-zero unless every
@@ -36,8 +41,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import azos_tools  # noqa: E402
 import out_dir  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lx_device_table  # noqa: E402
+import lx_module_map  # noqa: E402
+
 REPO = azos_tools.ROOT
 HOST_ABI = os.path.join(REPO, "crates", "drivers", "lx", "HOST_ABI")
+REPO_PATH = lx_device_table.Path(REPO).resolve()
 
 NAME_RE = re.compile(r"^[A-Z0-9_]{1,8}\.KO$")
 
@@ -89,6 +99,16 @@ def postreloc(isa, server, rows):
     return [(f[0], int(f[1]), int(f[2]), f[3]) for f in (l.split() for l in done.stdout.splitlines())]
 
 
+def module_map(rows):
+    """The dependency-ordered `(name, class, deps)` of the modules in `rows`."""
+    try:
+        table = lx_device_table.generate(REPO_PATH)
+        deps = lx_module_map.read_modules([f"{n}={p}" for n, p in rows])
+        return lx_module_map.build_map(table, deps, set(deps), lambda m: print(m, file=sys.stderr))
+    except (lx_device_table.TableError, lx_module_map.MapError, OSError) as e:
+        sys.exit(f"module_hashes.py: {e}")
+
+
 def main(argv):
     if len(argv) >= 2 and argv[1] == "--check":
         if len(argv) < 4:
@@ -132,6 +152,15 @@ def main(argv):
         for name, addr, size, hexd in postreloc(reloc[0], os.path.abspath(reloc[1]), parse_pairs(argv[2:])):
             body = ", ".join(f"0x{hexd[i:i + 2]}" for i in range(0, 64, 2))
             lines.append(f'    ("{name}", {addr:#x}, {size:#x}, [{body}]),')
+    lines.append("];")
+    lines += [
+        "",
+        "/// `(8.3 name, class (\"-\": no device names it), dependencies)`, dependencies first:",
+        "/// the order a class server loads in (`module_map::Row`).",
+        "pub const MODULE_MAP: &[(&str, &str, &[&str])] = &[",
+    ]
+    for name, cls, deps in module_map(parse_pairs(argv[2:])):
+        lines.append(f'    ("{name}", "{cls}", &[{", ".join(chr(34) + d + chr(34) for d in deps)}]),')
     lines.append("];")
     text = "\n".join(lines) + "\n"
     if os.path.exists(out) and open(out, encoding="utf-8").read() == text:
