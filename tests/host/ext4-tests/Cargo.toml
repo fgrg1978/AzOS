@@ -39,6 +39,12 @@ escape-canary = ["azos_ext4/escape-canary"]
 #   hole-walk-canary: a hole in a directory is walked one block at a time
 #     (`sparse::a_directory_that_claims_the_partition_but_maps_little_ends_in_a_few_steps`)
 seen-resolve-canary = []
+#   seen-budget-canary: resolving a listed entry starts a new step allowance, so one
+#     request may spend two (`protocol::one_directory_request_spends_one_step_allowance`)
+seen-budget-canary = []
+#   symlink-blocks-canary: a block-mapped symlink under 60 bytes is read as a fast one
+#     (`refuse::a_slow_symlink_under_sixty_bytes_is_not_read_as_a_fast_one`)
+symlink-blocks-canary = ["azos_ext4/symlink-blocks-canary"]
 hole-walk-canary = ["azos_ext4/hole-walk-canary"]
 
 [dependencies]

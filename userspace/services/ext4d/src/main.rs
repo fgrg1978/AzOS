@@ -186,6 +186,9 @@ impl Host for Kernel {
         // open of the run before it was numbered from its own start.
         (sys::vdso_now_ns() / 1_000_000) as u32
     }
+    fn call_steps(&mut self) -> u32 {
+        BLOCK_WAIT_MS as u32
+    }
 }
 
 /// The partition this row was granted: the first `block.part.<n>` it holds.

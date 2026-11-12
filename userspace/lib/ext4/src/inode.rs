@@ -40,6 +40,9 @@ pub struct Inode {
     pub(crate) block: [u8; 60],
     /// The seed of the checksums of the blocks this inode owns.
     pub(crate) csum_seed: u32,
+    /// 512-byte sectors the inode owns for its data: `i_blocks` less the block
+    /// of extended attributes it may have.
+    pub(crate) data_sectors: u64,
 }
 
 impl Inode {
@@ -54,7 +57,10 @@ impl Inode {
     }
     /// A symlink whose target is in the inode itself.
     pub(crate) fn fast_symlink(&self) -> bool {
-        self.is_symlink() && self.size < 60 && self.flags & FL_EXTENTS == 0
+        self.is_symlink()
+            && self.size < 60
+            && self.flags & FL_EXTENTS == 0
+            && (self.data_sectors == 0 || cfg!(feature = "symlink-blocks-canary"))
     }
     pub(crate) fn inline_target(&self) -> &[u8] {
         &self.block[..(self.size as usize).min(60)]
@@ -111,6 +117,9 @@ impl<S: BlockSource> Volume<S> {
         }
         let mut block = [0u8; 60];
         block.copy_from_slice(raw.get(0x28..0x64).ok_or(Corrupt::Truncated)?);
+        let sectors = le32(raw, 0x1C)? as u64 | (le16(raw, 0x74)? as u64) << 32;
+        let acl = le32(raw, 0x68)? | le16(raw, 0x76)? as u32;
+        let ea_sectors = if acl != 0 { bs / 512 } else { 0 };
         Ok(Inode {
             ino,
             mode,
@@ -124,6 +133,7 @@ impl<S: BlockSource> Volume<S> {
             mtime: le32(raw, 0x10)?,
             block,
             csum_seed: seed,
+            data_sectors: sectors.saturating_sub(ea_sectors),
         })
     }
 }

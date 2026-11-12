@@ -200,3 +200,33 @@ fn a_dot_after_a_file_is_not_a_directory() {
     assert_eq!(v.resolve(b"hello.txt/.", true).err(), Some(Error::NotDir));
     assert_eq!(v.resolve(b"hello.txt/", true).map(|i| i.is_file()), Ok(true), "a trailing slash alone is the file");
 }
+
+/// **Discriminates.** A symlink under 60 bytes whose inode owns a block (an
+/// ext2-style volume) keeps its target in that block, not in `i_block`: the
+/// block number is not the target.
+///
+/// **Canary.** `symlink-blocks-canary`: `i_blocks` is not looked at.
+#[test]
+fn a_slow_symlink_under_sixty_bytes_is_not_read_as_a_fast_one() {
+    let mut img = image(&dir(), &PLAIN);
+    // The inode's `i_block` is preceded by its `osd1` word, zero for a link;
+    // `../deep/a`, another link's target, is not.
+    let mut pattern = vec![0u8; 4];
+    pattern.extend_from_slice(b"deep/a");
+    pattern.resize(64, 0);
+    let block_at = find(&img, &pattern) + 4;
+    let inode = block_at - 0x28;
+    let flags = u32::from_le_bytes(img[inode + 0x20..inode + 0x24].try_into().unwrap());
+    assert_eq!(flags & 0x8_0000, 0, "a fast symlink has no extents");
+    let data_block = 2047u32;
+    img[inode + 0x1C..inode + 0x20].copy_from_slice(&8u32.to_le_bytes());
+    img[block_at..block_at + 60].fill(0);
+    img[block_at..block_at + 4].copy_from_slice(&data_block.to_le_bytes());
+    let at = data_block as usize * 4096;
+    img[at..at + 6].copy_from_slice(b"deep/a");
+    let mut v = mount(img).unwrap();
+    let link = v.resolve(b"dirlink", false).unwrap();
+    let mut t = [0u8; 64];
+    let n = v.readlink(&link, &mut t).unwrap();
+    assert_eq!(&t[..n], b"deep/a");
+}

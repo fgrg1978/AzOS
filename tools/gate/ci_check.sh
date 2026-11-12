@@ -14967,6 +14967,10 @@ host_job host_canary_row "virtio-blk: a short used length canary" drivers-tests 
     a_read_the_device_finished_short_is_an_io_error_not_the_old_staging_bytes
 host_job host_canary_row "block queue: a tag nobody holds canary" drivers-tests queue-foreign-tag-canary \
     a_completion_for_a_tag_nobody_holds_cuts_the_device_off
+host_job host_canary_row "ext4: one allowance per directory request canary" ext4-tests seen-budget-canary \
+    one_directory_request_spends_one_step_allowance --test=protocol
+host_job host_canary_row "ext4: a slow short symlink canary" ext4-tests symlink-blocks-canary \
+    a_slow_symlink_under_sixty_bytes_is_not_read_as_a_fast_one --test=refuse
 host_job host_canary_row "ext4: a hole in a directory is walked per block canary" ext4-tests hole-walk-canary \
     a_directory_that_claims_the_partition_but_maps_little_ends_in_a_few_steps
 host_job host_canary_row "ext4: a listed entry is resolved by path canary" ext4-tests seen-resolve-canary \

@@ -56,6 +56,9 @@ impl Host for TestHost {
     fn incarnation(&mut self) -> u32 {
         self.incarnation
     }
+    fn call_steps(&mut self) -> u32 {
+        2000
+    }
 }
 
 /// The badge a handle the service lent carries.
@@ -466,4 +469,37 @@ fn listing_a_directory_costs_steps_linear_in_its_entries() {
     assert_eq!(count, 300);
     let steps = s.borrow().vol.work() - before;
     assert!(steps <= 20 * (count + 1), "{steps} directory steps for {count} entries");
+}
+
+/// **Discriminates.** One directory request spends one step allowance, however
+/// many paths it resolves: the walk to an entry and the resolving of the link
+/// the entry is share it, so a request cannot hold the single-threaded server
+/// for twice the budget the client waits.
+///
+/// **Canary.** `seen-budget-canary`: resolving a listed entry starts a new
+/// allowance.
+#[test]
+fn one_directory_request_spends_one_step_allowance() {
+    let s = service();
+    let mut dir = DirClient::new(Loop(&s, DIR_BADGE));
+    let out = Extent { off: OUT, len: READDIR_NAME_BYTES as u32 };
+    let index = (0..)
+        .find(|&i| {
+            let n = name(&s, "");
+            assert!(outcome::served(dir.readdir(n, 0, i, out)).unwrap().present, "the root lists \"slow\"");
+            let r = &s.borrow().host.region[OUT as usize..OUT as usize + 4];
+            r == b"slow"
+        })
+        .unwrap();
+    let before = s.borrow().vol.work();
+    let n = name(&s, "");
+    outcome::served(dir.readdir(n, 0, index, out)).unwrap();
+    let spent = (s.borrow().vol.work() - before) as u32;
+    assert!(spent >= 3, "the walk and the link's path take steps: {spent}");
+    s.borrow_mut().call_steps = spent;
+    let n = name(&s, "");
+    assert!(outcome::served(dir.readdir(n, 0, index, out)).is_ok(), "an allowance of what it spends is enough");
+    s.borrow_mut().call_steps = spent - 1;
+    let n = name(&s, "");
+    assert_eq!(outcome::served(dir.readdir(n, 0, index, out)).map(|_| ()), Err(outcome::BUSY));
 }

@@ -44,10 +44,6 @@ pub const NODES: usize = 32;
 const SLOT_BITS: u32 = 5;
 const _: () = assert!(NODES == 1 << SLOT_BITS);
 /// The `statfs` type of an ext4 volume (`azos_abi::syscall_nr::STATFS_BYTES`).
-/// Directory steps (blocks walked, holes skipped) one request may spend before
-/// it answers busy: one request cannot hold the single-threaded server.
-pub const CALL_STEPS: u32 = 1 << 16;
-
 pub const STATFS_TYPE_EXT4: u32 = 6;
 /// What an opener is lent: the call right on the endpoint (`CapPerms::WRITE`).
 pub const NODE_RIGHTS: u16 = azos_abi::cap::CapPerms::WRITE.bits() as u16;
@@ -67,6 +63,13 @@ pub trait Host {
     /// A number this run of the server has and the previous one had not:
     /// where its open sequence starts.
     fn incarnation(&mut self) -> u32;
+    /// Directory steps (blocks walked, holes skipped) one request may spend
+    /// before it answers busy: one request cannot hold the single-threaded
+    /// server. A step is a block read through the ring, which takes at least
+    /// a millisecond, so this is the client's reply budget in milliseconds:
+    /// the client stops waiting at that budget, and the server must not still
+    /// be walking.
+    fn call_steps(&mut self) -> u32;
 }
 
 #[derive(Clone, Copy)]
@@ -124,6 +127,8 @@ pub struct Service<S: BlockSource, H: Host> {
     /// Where the last listing stopped: directory, index of the next entry,
     /// its position.
     cursor: Option<(u32, u32, u64)>,
+    /// Directory steps one request may spend ([`Host::call_steps`]).
+    pub call_steps: u32,
 }
 
 /// The parser's refusal as the protocol's code.
@@ -192,7 +197,8 @@ fn components_end(name: &[u8], n: usize) -> Option<usize> {
 impl<S: BlockSource, H: Host> Service<S, H> {
     pub fn new(vol: Volume<S>, mut host: H) -> Self {
         let seq = host.incarnation();
-        Service { vol, host, nodes: [Slot::Free; NODES], badge: 0, seq, clock: 0, cursor: None }
+        let call_steps = host.call_steps();
+        Service { vol, host, nodes: [Slot::Free; NODES], badge: 0, seq, clock: 0, cursor: None, call_steps }
     }
 
     /// The next badge for `slot`: never [`DIR_BADGE`], never 0.
@@ -219,13 +225,18 @@ impl<S: BlockSource, H: Host> Service<S, H> {
         }
         let mut buf = [0u8; PATH_MAX];
         let n = name_of(self.host.region(), e, &mut buf)?;
+        self.vol.begin_call(self.call_steps);
         self.resolve_path(&buf[..n], floor, true).map_err(code)
     }
 
     /// The inode `name` names, rooted at the directory its first `floor`
     /// components make (the volume's root for 0).
+    /// Spends the allowance the request began with: a request that resolves
+    /// several paths shares one.
     fn resolve_path(&mut self, name: &[u8], floor: u32, follow_last: bool) -> Result<Inode, Error> {
-        self.vol.begin_call(CALL_STEPS);
+        if cfg!(feature = "seen-budget-canary") {
+            self.vol.begin_call(self.call_steps);
+        }
         if floor == 0 {
             return self.vol.resolve(name, follow_last);
         }
@@ -305,8 +316,11 @@ impl<S: BlockSource, H: Host> Service<S, H> {
             p[..dir.len()].copy_from_slice(dir);
             p[dir.len()] = b'/';
             p[dir.len() + 1..n].copy_from_slice(e.name());
-            if let Ok(i) = self.resolve_path(&p[..n], floor, true) {
-                return Ok(i);
+            match self.resolve_path(&p[..n], floor, true) {
+                Ok(i) => return Ok(i),
+                // Out of allowance is not "the link names nothing".
+                Err(Error::Busy) => return Err(Error::Busy),
+                Err(_) => {}
             }
         }
         Ok(own)
@@ -388,6 +402,7 @@ impl<S: BlockSource, H: Host> Dir for Service<S, H> {
             }
             let mut path = [0u8; PATH_MAX];
             let pn = name_of(self.host.region(), name, &mut path)?;
+            self.vol.begin_call(self.call_steps);
             let dir = self.resolve_path(&path[..pn], floor, true).map_err(code)?;
             if !dir.is_dir() {
                 return Err(NOT_DIR);
