@@ -533,7 +533,7 @@ pub(crate) fn install_sched_hooks() {
     // A task that waits for a block request sleeps on a timer and is woken by
     // TID: the same pair the disk's completion interrupt uses, so no wait in
     // the request layer is unbounded.
-    azos_drv_block::queue::set_sleep_hooks(super::blk_block_until, super::blk_wake);
+    azos_sync::wait_seam::install::<super::blk_irq::KernelWait>();
     // ... and the bytes of every write the device completes to its ledger.
     azos_drv_block::write_observer::set_account(azos_sched::domain::add_written);
     // Owner rule: an RT caller of the kernel log only appends
@@ -547,12 +547,6 @@ pub(crate) fn install_sched_hooks() {
     }
     // A synchronous I2C transfer sleeps between the
     // controller steps of its own transaction (DesignWare, K1).
-    #[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
-    azos_drv_bus::i2c::set_sleep_hook(i2c_sleep_us);
-    // A SPI transfer sleeps for the wire between its steps, the lock released
-    // (Kconfig SPI_CLOCK_FLOOR).
-    #[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
-    azos_drv_bus::spi::set_sleep_hook(i2c_sleep_us);
     // The flight recorder asks the same question: an RT caller of
     // `logger_flush` hands the flush to the `log-flush` task.
     azos_actuation::logger::logger_set_rt_probe(current_task_is_rt);
@@ -1084,24 +1078,17 @@ pub(crate) fn create_ioring_worker_task() {
     kprintln!("[SCHED] Created ioring-wk task (prio {})", azos_limits::IORING_WORKER_PRIORITY);
 }
 
-/// A grace-period waiter's sleep (`qsbr::set_sleep_hook`): a timer block.
-fn rcu_sleep_ms(ms: u64) {
-    azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::deadline_after_ms(ms)));
-}
-
 fn rcu_callback_task(_: usize) {
     azos_sync::qsbr::callback_task()
 }
 
-/// Kconfig RCU_QSBR: the sleep of grace-period
-/// waiters, and the callback task, pinned to the lowest CPU outside
+/// Kconfig RCU_QSBR: the callback task, pinned to the lowest CPU outside
 /// RCU_NOCBS_CPUS (every ISA). Arms the `rcu-free-no-grace` runtime canary.
 pub(crate) fn create_rcu_callback_task() {
     if !azos_sync::qsbr::ON { return; }
     if canary!("rcu-free-no-grace") {
         azos_sync::qsbr::canary_free_without_grace();
     }
-    azos_sync::qsbr::set_sleep_hook(rcu_sleep_ms);
     let (cpu, inside_rt_set) = azos_sync::qsbr::callback_placement();
     let rt = azos_sync::qsbr::rt_cpus();
     // A boot with one CPU has no choice to record.
@@ -1172,24 +1159,6 @@ fn rt_console_wire_check() {
             azos_sched::current_task_tid(), azos_sched::current_task_name(),
             azos_sched::scheduler::current_task_base_priority());
     }
-}
-
-/// A synchronous I2C or SPI transfer's wait between controller steps: sleep `us`
-/// if this context may sleep (a task, preemption on, interrupts on), else
-/// return `false` and the caller steps again at once (early boot, a caller
-/// under a spinlock).
-#[cfg(any(feature = "i2c-dw", feature = "spacemit", feature = "spi-pl022", feature = "spi-dw"))]
-fn i2c_sleep_us(us: u64) -> bool {
-    use azos_arch::Interrupts;
-    if azos_sched::current_task_tid() == 0
-        || azos_sync::preempt::depth() != 0
-        || !azos_arch::ARCH.interrupts_enabled()
-    {
-        return false;
-    }
-    let ticks = (azos_drv_sys::timebase::TIMER_FREQ * us / 1_000_000).max(1);
-    azos_sched::task_block(azos_sched::WaitReason::Timer(azos_drv_sys::timebase::now() + ticks));
-    true
 }
 
 /// Kconfig `RT_BLOCK_IO_CHECK`: the block layer's entry check. A task whose

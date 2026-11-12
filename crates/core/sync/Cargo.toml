@@ -16,6 +16,9 @@ azos_sched_core = { workspace = true }
 azos_time = { workspace = true }
 
 [features]
+# Gate canary (tests/host/sync-tests/tests/wait_seam.rs): `wait_seam::wake` drops
+# the wake, so a sleeper ends at its deadline.
+wait-seam-wake-canary = []
 # Masked-window tracer hooks on the preemption counter and the spinlock
 # guards (Kconfig `LAT_TRACE`). Off: no hook, no extra guard field.
 lat-trace = ["azos_arch/lat-trace"]

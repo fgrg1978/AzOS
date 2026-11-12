@@ -404,6 +404,7 @@ dependencies = [
  "azos_hwbus",
  "azos_limits",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]

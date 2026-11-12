@@ -1440,10 +1440,10 @@ fn completed_writes_are_accounted_to_their_owner() {
 // the task has not blocked yet. The model below is that, per test thread: a
 // stamp per TID, a block that ends on a stamp or on the deadline.
 
-mod sleep_model {
+pub(crate) mod sleep_model {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Condvar, Mutex, Once};
+    use std::sync::{Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     pub static WAKES: AtomicBool = AtomicBool::new(true);
@@ -1460,9 +1460,8 @@ mod sleep_model {
 
     static STAMPS: Mutex<Option<HashMap<u32, bool>>> = Mutex::new(None);
     static CV: Condvar = Condvar::new();
-    static INSTALL: Once = Once::new();
 
-    fn block_until(deadline: u64) -> bool {
+    pub fn block_until(deadline: u64) -> bool {
         let tid = azos_sync::waitqueue::caller_tid();
         let now = azos_drv_sys::timebase::now();
         let ask_ns = (deadline.saturating_sub(now) as u128 * 1_000_000_000 / azos_drv_sys::timebase::TIMER_FREQ as u128) as usize;
@@ -1494,7 +1493,7 @@ mod sleep_model {
         }
     }
 
-    fn wake(tid: u32) {
+    pub fn wake(tid: u32) {
         WAKE_CALLS.fetch_add(1, Ordering::SeqCst);
         if !WAKES.load(Ordering::SeqCst) {
             return;
@@ -1506,7 +1505,7 @@ mod sleep_model {
     /// Install the hooks (once per process) and reset the knobs.
     pub fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        INSTALL.call_once(|| super::set_sleep_hooks(block_until, wake));
+        crate::wait_fake::install();
         WAKES.store(true, Ordering::SeqCst);
         IGNORE_DEADLINE.store(false, Ordering::SeqCst);
         BLOCKS.store(0, Ordering::SeqCst);

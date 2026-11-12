@@ -109,6 +109,11 @@ pub mod isr_depth;
 #[path = "../../../../crates/core/sync/src/qsbr_core.rs"]
 pub mod qsbr_core;
 
+// The sleep and wake seam the drivers and the network stack share
+// (tests/wait_seam.rs).
+#[path = "../../../../crates/core/sync/src/wait_seam.rs"]
+pub mod wait_seam;
+
 // The interfaces of the wait graph, the kernel mutex,
 // and the PI futex seam. Stubs: only their
 // fixed, already-implemented parts are tested here (the attribute order,

@@ -10764,8 +10764,8 @@ fi
 # behavior in `azos_net::wait::ARP_WAITERS` and blocks until the reply's
 # `arp::handle` wakes it or the budget ends, so a wait no reply ends is ONE
 # block: measured 1 1 1 on both ISAs. The bound is now 3.
-# Canary, by hand: the poller's `azos_net::wait::set_hooks` call removed (no
-# hooks, every wait is the 1 ms sleep again): 300-313 (riscv64) and 278-304
+# Canary, by hand: the poller's `azos_net::wait::enable` call removed (seam
+# off, every wait is the 1 ms sleep again): 300-313 (riscv64) and 278-304
 # (aarch64) polls, FAIL.
 behavior_arp_sleep_row() { # behavior_arp_sleep_row rv|a64
     local isa="$1" label log kern disk pid i
@@ -15214,6 +15214,7 @@ host_job host_canary_row "wait graph: heap shape canary" sync-tests pi-heap-no-s
     heap_matches_a_sorted_model_and_keeps_its_spine_logarithmic --test=waitgraph_heaps
 host_job host_canary_row "timer heap: rank canary" sched-wake-tests timer-rank-canary wake_due_pops_the_urgent_class_first
 host_job host_canary_row "time: deadline rounds up canary" time-tests deadline-floor-canary a_deadline_is_never_reached_early
+host_job host_canary_row "wait seam: dropped wake canary" sync-tests wait-seam-wake-canary one_installer_routes_every_call --test=wait_seam
 host_job host_canary_row "tlbi: no ceiling canary" arch-tests tlbi-no-ceiling-canary a_shootdown_past_the_ceiling_is_one_flush
 # The PLIC's per-CPU S-mode context comes from the device tree's map: dropped,
 # the VisionFive 2's U74 harts take QEMU virt's odd contexts.

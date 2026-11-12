@@ -103,8 +103,8 @@ Tasks that wait for a network event (a handshake, an ARP reply, a DNS answer,
 a send window) register in a `wait::WaitQueue` slot before testing their
 condition and block until their deadline. The code that makes the condition
 true calls `WaitQueue::notify` after dropping its lock. The crate does not
-link the scheduler; the kernel installs the blocking and wake hooks with
-`wait::set_hooks`. With no hooks installed, the caller's own yield function is
+link the scheduler; it waits on the `azos_sync::wait_seam` the kernel installs,
+and `wait::enable` opens it. With the seam off, the caller's own yield function is
 the wait.
 
 ## Interfaces and routes

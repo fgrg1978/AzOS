@@ -733,21 +733,13 @@ impl Data {
 
 // ── The control queue ────────────────────────────────────────────────────
 
-azos_common::ro_hook! {
-    /// The kernel's hook: block the caller until woken or the deadline
-    /// (timebase ticks); `false` when it cannot block.
-    static BLOCK_FN: fn(u64) -> bool;
-}
-azos_common::ro_hook! {
-    /// The kernel's hook: wake task `tid` (interrupt context).
-    static WAKE_FN: fn(u32);
-}
+/// Control waits sleep and the interrupt wakes them ([`enable_sleep`]).
+static SLEEP_ON: AtomicBool = AtomicBool::new(false);
 
-/// Supply the kernel's block and wake (once). Until then a control request is
-/// waited for by polling.
-pub fn set_hooks(block_until: fn(u64) -> bool, wake: fn(u32)) {
-    BLOCK_FN.set(block_until);
-    WAKE_FN.set(wake);
+/// Let a control request sleep through the wait seam instead of polling (once
+/// the scheduler exists).
+pub fn enable_sleep() {
+    SLEEP_ON.store(true, Ordering::Release);
 }
 
 /// The task asleep in a control request (the lock lets one at a time in).
@@ -806,7 +798,7 @@ impl Ctl {
                 return None;
             }
             let tid = azos_sync::waitqueue::caller_tid();
-            let Some(block) = BLOCK_FN.get().filter(|_| tid != 0 && tid != u32::MAX) else {
+            if tid == 0 || tid == u32::MAX || !SLEEP_ON.load(Ordering::Acquire) {
                 core::hint::spin_loop();
                 continue;
             };
@@ -817,7 +809,7 @@ impl Ctl {
             // Re-check after listing: a completion before the listing raised
             // its interrupt when nobody could be woken.
             // SAFETY: as above, read only.
-            WAITER.park(tid, || unsafe { virtq_has_used(vq) }, || block(until));
+            WAITER.park(tid, || unsafe { virtq_has_used(vq) }, || azos_sync::wait_seam::block_until(until));
         }
     }
 
@@ -1386,10 +1378,10 @@ pub fn irq_line_off() {
 /// is open).
 fn on_interrupt() -> bool {
     IRQS.fetch_add(1, Ordering::Relaxed);
-    if let Some(wake) = WAKE_FN.get() {
+    if SLEEP_ON.load(Ordering::Acquire) {
         let tid = WAITER.sleeper();
         if tid != 0 {
-            wake(tid);
+            azos_sync::wait_seam::wake(tid);
         }
     }
     OPEN_STREAMS.load(Ordering::Acquire) != 0
@@ -2538,11 +2530,25 @@ mod tests {
     #[test]
     fn a_sleeping_control_wait_is_woken_by_the_interrupt() {
         static WOKEN: AtomicU32 = AtomicU32::new(0);
-        fn wake(tid: u32) {
-            WOKEN.store(tid, Ordering::SeqCst);
+        struct Fake;
+        impl azos_sync::wait_seam::WaitSeam for Fake {
+            fn current() -> u32 {
+                41
+            }
+            fn block_until(_deadline_ticks: u64) -> bool {
+                true
+            }
+            fn block_until_killable(_deadline_ticks: u64) -> bool {
+                true
+            }
+            fn wake(tid: u32) {
+                WOKEN.store(tid, Ordering::SeqCst);
+            }
+            fn kick() {}
         }
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        WAKE_FN.set(wake);
+        azos_sync::wait_seam::install::<Fake>();
+        enable_sleep();
         let tid = 41;
         let slept = WAITER.park(tid, || false, || {
             // The interrupt arrives while the task is listed, before it blocks.

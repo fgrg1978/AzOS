@@ -255,6 +255,10 @@ pub mod waitstat;
 #[path = "../../../../../../crates/core/sync/src/once_obj.rs"]
 pub mod once_obj;
 
+/// The sleep and wake seam, verbatim: a host suite installs a fake.
+#[path = "../../../../../../crates/core/sync/src/wait_seam.rs"]
+pub mod wait_seam;
+
 /// The real `WaitQueue`'s `wait_if`/`wake_all` surface. The host has no
 /// scheduler to block on, so `wait_if` yields the thread when the condition
 /// still holds (the caller re-checks in a loop, exactly as it must against

@@ -881,21 +881,13 @@ static IRQ_SLEPT: AtomicU32 = AtomicU32::new(0);
 /// The task asleep in [`HwQueue::wait`] (0: none). The request layer lets one
 /// task at a time in there; the others sleep on its own wait queue.
 static WAITER: DeviceWait = DeviceWait::new();
-azos_common::ro_hook! {
-    /// The kernel's hook: block the caller until woken or `deadline`
-    /// (timebase ticks), `false` when it cannot block.
-    static BLOCK_FN: fn(u64) -> bool;
-}
-azos_common::ro_hook! {
-    /// The kernel's hook: wake task `tid`.
-    static WAKE_FN: fn(u32);
-}
+/// Waiters may sleep ([`enable_irq_sleep`]).
+static IRQ_SLEEP: AtomicBool = AtomicBool::new(false);
 
-/// Let waiters sleep instead of spin: call once the scheduler exists. A
-/// no-op where the controller has no MSI-X route.
-pub fn set_irq_hooks(block_until: fn(u64) -> bool, wake: fn(u32)) {
-    BLOCK_FN.set(block_until);
-    WAKE_FN.set(wake);
+/// Let waiters sleep instead of spin, through the wait seam: call once the
+/// scheduler exists. A no-op where the controller has no MSI-X route.
+pub fn enable_irq_sleep() {
+    IRQ_SLEEP.store(true, Ordering::Release);
 }
 
 /// `true` once completions are taken by interrupt and waiters may sleep.
@@ -903,7 +895,7 @@ pub fn irq_mode() -> bool {
     // SAFETY: `irq` is written once in bring-up, before `ACTIVE`.
     ACTIVE.load(Ordering::Acquire)
         && unsafe { DEV.irq }
-        && BLOCK_FN.is_set()
+        && IRQ_SLEEP.load(Ordering::Acquire)
 }
 
 /// `(interrupts taken, waits that slept)`.
@@ -925,12 +917,12 @@ pub fn msi_irq(token: u32) -> Option<bool> {
         return Some(false);
     }
     IRQ_TAKEN.fetch_add(1, Ordering::Relaxed);
-    let Some(wake) = WAKE_FN.get() else {
+    if !IRQ_SLEEP.load(Ordering::Acquire) {
         return Some(false);
-    };
+    }
     let tid = WAITER.sleeper();
     if tid != 0 {
-        wake(tid);
+        azos_sync::wait_seam::wake(tid);
         return Some(true);
     }
     Some(false)
@@ -1427,9 +1419,9 @@ impl HwQueue for Nvme {
             return false;
         }
         let tid = azos_sync::waitqueue::caller_tid();
-        let Some(f) = BLOCK_FN.get().filter(|_| tid != 0 && tid != u32::MAX) else {
+        if tid == 0 || tid == u32::MAX {
             return false;
-        };
+        }
         // Re-check after listing the waiter: a completion posted before the
         // listing raised its interrupt before anyone could be woken.
         // SAFETY: bring-up wrote `DEV`.
@@ -1446,7 +1438,7 @@ impl HwQueue for Nvme {
                     })
             },
             || {
-                let s = f(ns_to_ticks(until_ns));
+                let s = azos_sync::wait_seam::block_until(ns_to_ticks(until_ns));
                 if s {
                     IRQ_SLEPT.fetch_add(1, Ordering::Relaxed);
                 }

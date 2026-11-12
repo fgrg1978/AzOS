@@ -51,26 +51,13 @@ use azos_devif::Out;
 
 use azos_drv_block::queue::{Claim, Failure, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, ReqQueue, HW_TAGS_MAX};
 
-azos_common::ro_hook! {
-    /// The kernel's hook: block the caller until woken or `deadline`
-    /// (timebase ticks), `false` when it cannot block.
-    static BLOCK_FN: fn(u64) -> bool;
-}
-azos_common::ro_hook! {
-    /// The kernel's hook: wake task `tid`.
-    static WAKE_FN: fn(u32);
-}
-azos_common::ro_hook! {
-    /// The kernel's hook: wake the `usb` task now (a transfer was queued).
-    static KICK_FN: fn();
-}
+/// Waiters sleep and a queued transfer wakes the `usb` task ([`enable_sleep`]).
+static SLEEP_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Let waiters sleep instead of spin and let a queued transfer wake the `usb`
-/// task: call once the scheduler exists.
-pub fn set_hooks(block_until: fn(u64) -> bool, wake: fn(u32), kick: fn()) {
-    BLOCK_FN.set(block_until);
-    WAKE_FN.set(wake);
-    KICK_FN.set(kick);
+/// task, through the wait seam: call once the scheduler exists.
+pub fn enable_sleep() {
+    SLEEP_ON.store(true, core::sync::atomic::Ordering::Release);
 }
 
 fn ns_to_ticks(ns: u64) -> u64 {
@@ -189,8 +176,8 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
         self.progress.store(true, Ordering::SeqCst);
         let tid = self.waiter.sleeper();
         if tid != 0 {
-            if let Some(w) = WAKE_FN.get() {
-                w(tid);
+            if SLEEP_ON.load(Ordering::Acquire) {
+                azos_sync::wait_seam::wake(tid);
             }
         }
     }
@@ -328,19 +315,19 @@ impl<M: Memory + Send, C: Clock + Send> HwQueue for UsbDisk<'_, M, C> {
 
     fn wait(&self, until_ns: u64) -> bool {
         let tid = azos_sync::waitqueue::caller_tid();
-        let Some(block) = BLOCK_FN.get().filter(|_| tid != 0 && tid != u32::MAX) else {
+        if tid == 0 || tid == u32::MAX || !SLEEP_ON.load(Ordering::Acquire) {
             return false;
-        };
+        }
         // Re-check after listing: the `usb` task's wake before the listing
         // reached nobody (this was the whole slice lost per stage).
-        self.waiter.park(tid, || self.progress.load(Ordering::SeqCst), || block(ns_to_ticks(until_ns)))
+        self.waiter.park(tid, || self.progress.load(Ordering::SeqCst), || azos_sync::wait_seam::block_until(ns_to_ticks(until_ns)))
     }
 }
 
 impl<M: Memory + Send, C: Clock + Send> UsbDisk<'_, M, C> {
     fn kick(&self) {
-        if let Some(k) = KICK_FN.get() {
-            k();
+        if SLEEP_ON.load(Ordering::Acquire) {
+            azos_sync::wait_seam::kick();
         }
     }
 }

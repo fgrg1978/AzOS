@@ -113,7 +113,7 @@ use azos_drvkit::Mmio;
 use azos_drv_api::block::{DeviceWait, StallClock, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Recovery, Verdict};
 use azos_sync::kmutex::Mutex;
-use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 
 // ---- Registers (AHCI 1.3.1, section 3) ----
 
@@ -668,16 +668,6 @@ impl Budgets {
     };
 }
 
-/// What the kernel gives the driver to sleep and wake with: the caller's
-/// TID, "block the caller until a TID wake or `deadline` (timebase ticks)"
-/// (`false` where a task cannot block: before the scheduler, with interrupts
-/// or preemption off; the waiter then spins), and "wake task `tid`".
-pub struct Hooks {
-    pub tid: fn() -> u32,
-    pub block_until: fn(u64) -> bool,
-    pub wake: fn(u32),
-}
-
 /// Staging memory comes from the page allocator, below the controller's DMA
 /// limit.
 struct Pmm;
@@ -908,7 +898,8 @@ pub struct Ahci<R: Mmio> {
     restarting: AtomicBool,
     stall: StallClock,
     waiter: DeviceWait,
-    hooks: AtomicPtr<Hooks>,
+    /// Waiters may sleep ([`Ahci::enable_sleep`]).
+    sleep: AtomicBool,
     taken: AtomicU32,
     slept: AtomicU32,
     /// Most commands in the device at once since bring-up, and the FUA
@@ -1017,7 +1008,7 @@ impl<R: Mmio> Ahci<R> {
             restarting: AtomicBool::new(false),
             stall: StallClock::new(),
             waiter: DeviceWait::new(),
-            hooks: AtomicPtr::new(core::ptr::null_mut()),
+            sleep: AtomicBool::new(false),
             taken: AtomicU32::new(0),
             slept: AtomicU32::new(0),
             deepest: AtomicU32::new(0),
@@ -1338,29 +1329,24 @@ impl<R: Mmio> Ahci<R> {
         if tid == 0 {
             return false;
         }
-        match self.hooks() {
-            Some(h) => {
-                (h.wake)(tid);
-                true
-            }
-            None => false,
+        if self.sleep.load(Ordering::Acquire) {
+            azos_sync::wait_seam::wake(tid);
+            true
+        } else {
+            false
         }
     }
 
-    fn hooks(&self) -> Option<&'static Hooks> {
-        // SAFETY: only `set_hooks` stores here, and it stores a `&'static Hooks`.
-        unsafe { self.hooks.load(Ordering::Acquire).as_ref() }
-    }
-
-    /// Let waiters sleep instead of spin: call once the scheduler exists. A
-    /// no-op for the sleeping where the HBA has no MSI route.
-    pub fn set_hooks(&self, hooks: &'static Hooks) {
-        self.hooks.store(hooks as *const Hooks as *mut Hooks, Ordering::Release);
+    /// Let waiters sleep instead of spin, through the wait seam: call once the
+    /// scheduler exists. A no-op for the sleeping where the HBA has no MSI
+    /// route.
+    pub fn enable_sleep(&self) {
+        self.sleep.store(true, Ordering::Release);
     }
 
     /// Completions are taken by interrupt and waiters may sleep.
     pub fn irq_mode(&self) -> bool {
-        self.irq && self.hooks().is_some()
+        self.irq && self.sleep.load(Ordering::Acquire)
     }
 
     /// `(interrupts taken, waits that slept)`.
@@ -2116,8 +2102,10 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
         if !self.irq {
             return false;
         }
-        let Some(h) = self.hooks() else { return false };
-        let tid = (h.tid)();
+        if !self.sleep.load(Ordering::Acquire) {
+            return false;
+        }
+        let tid = azos_sync::wait_seam::current();
         if tid == 0 || tid == u32::MAX {
             return false;
         }
@@ -2136,7 +2124,7 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
                     || (q != 0 && p.rd(P_SACT) & q != q)
             },
             || {
-                let s = (h.block_until)(ns_to_ticks(until_ns));
+                let s = azos_sync::wait_seam::block_until(ns_to_ticks(until_ns));
                 if s {
                     self.slept.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2244,9 +2232,9 @@ pub fn active() -> bool {
 /// Let the waiters sleep: call once the scheduler exists. A no-op without a
 /// controller.
 #[cfg(feature = "ahci")]
-pub fn set_irq_hooks(hooks: &'static Hooks) {
+pub fn enable_irq_sleep() {
     if let Some(c) = controller() {
-        c.set_hooks(hooks);
+        c.enable_sleep();
     }
 }
 

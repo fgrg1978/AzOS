@@ -9,6 +9,13 @@ description = "Host stand-in for azos_sync, used only by tests/host/cap-tests. N
 [dependencies]
 # `waitstat.rs` is the real file (pulled in with #[path]); it reads Kconfig `WAIT_SLICE_US`.
 azos_limits = { path = "../../../../../crates/core/limits" }
+# `wait_seam.rs` (pulled via #[path]) declares its hooks with `ro_hook!`.
+azos_common = { path = "../../../../../crates/core/common" }
+
+[features]
+# `wait_seam.rs` (pulled via #[path]) carries this canary's cfg; never on here
+# (tests/host/sync-tests runs it).
+wait-seam-wake-canary = []
 
 # Kani runs the proofs single-threaded: `SpinLock` is a plain cell there (tests/host/latch-proof).
 [lints.rust]

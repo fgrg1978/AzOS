@@ -42,6 +42,33 @@ pub(crate) fn blk_wake(tid: u32) {
     azos_sched::scheduler::wake_task_by_tid(tid, &|r| matches!(r, azos_sched::WaitReason::Timer(_)));
 }
 
+/// The scheduler's side of `azos_sync::wait_seam`: what a driver, the network
+/// stack or RCU sleeps and is woken with. Installed once from the scheduler
+/// bring-up.
+pub(crate) struct KernelWait;
+
+impl azos_sync::wait_seam::WaitSeam for KernelWait {
+    fn current() -> u32 {
+        azos_sched::current_task_tid()
+    }
+    fn block_until(deadline: u64) -> bool {
+        blk_block_until(deadline)
+    }
+    /// A wait a kill ends: the network's. `task_block_killable` refuses where
+    /// the task cannot block.
+    fn block_until_killable(deadline: u64) -> bool {
+        azos_sched::task_block_killable(azos_sched::WaitReason::Timer(deadline))
+            != azos_sched::BlockOutcome::Refused
+    }
+    fn wake(tid: u32) {
+        blk_wake(tid);
+    }
+    fn kick() {
+        #[cfg(all(feature = "usb-hc", any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc")))]
+        super::usb::usb_kick();
+    }
+}
+
 // Two reapers at one slot, the second run while the first is between its check
 // and its set, and only if nothing keeps it out. If it reports, the layer
 // releases the slot and starts the next command, which the first then ends

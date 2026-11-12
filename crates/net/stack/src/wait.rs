@@ -27,32 +27,22 @@
 //! one of the two sees the other. `arm` and `notify` are the only places that
 //! carry them, and every caller keeps the arm-then-check order.
 //!
-//! **Scheduler-agnostic.** This crate does not link the scheduler: the kernel
-//! registers three hooks ([`set_hooks`]). With none registered (host tests,
-//! a boot before the scheduler) and when every slot of a kind is held by other
+//! **Scheduler-agnostic.** This crate does not link the scheduler: it waits on
+//! the wait seam the kernel installs ([`enable`] opens it). With none (host
+//! tests, a boot before the scheduler) and when every slot of a kind is held by other
 //! waiters, the caller's own `yield_fn` is the wait, exactly as before.
 
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-azos_common::ro_hook! {
-    static CURRENT_TID: fn() -> u32;
-}
-azos_common::ro_hook! {
-    static BLOCK_UNTIL: fn(u64) -> bool;
-}
-azos_common::ro_hook! {
-    static WAKE: fn(u32);
-}
+/// The kernel has wired the network's waits ([`enable`]).
+static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Register the kernel's side: the caller's TID (0 = not a task), "block the
-/// caller until this tick or a wake, `false` if it could not block", and
-/// "wake this TID if it is blocked on a timer". `wake` runs in the receive
-/// path with no network lock held.
-pub fn set_hooks(current_tid: fn() -> u32, block_until: fn(u64) -> bool, wake: fn(u32)) {
-    CURRENT_TID.set(current_tid);
-    WAKE.set(wake);
-    // Last: `arm` reads this one first, so a waiter never sees half the set.
-    BLOCK_UNTIL.set(block_until);
+/// Let the network's waiters block on the wait seam (`azos_sync::wait_seam`:
+/// the caller's TID, a killable timer block, the TID wake): call at boot, once
+/// the seam is installed. `wake` runs in the receive path with no network lock
+/// held.
+pub fn enable() {
+    ENABLED.store(true, Ordering::Release);
 }
 
 /// The net-poll task is running: it is the receive path's consumer.
@@ -72,10 +62,8 @@ pub fn poller_started() -> bool {
 /// Unregister the hooks: every wait is the caller's `yield_fn` again. For
 /// host tests that install fakes and must leave the next test as it found it.
 #[cfg(not(target_os = "none"))]
-pub fn clear_hooks() {
-    BLOCK_UNTIL.clear_for_tests();
-    WAKE.clear_for_tests();
-    CURRENT_TID.clear_for_tests();
+pub fn disable() {
+    ENABLED.store(false, Ordering::Release);
 }
 
 /// Wait statistics: `[waits that blocked on an armed slot, waits that fell
@@ -111,11 +99,11 @@ impl<const N: usize> WaitQueue<N> {
     pub fn notify(&self) {
         fence(Ordering::SeqCst);
         if self.armed.load(Ordering::Acquire) == 0 { return; }
-        let Some(wake) = WAKE.get() else { return; };
+        if !ENABLED.load(Ordering::Acquire) { return; }
         for s in &self.slots {
             let tid = s.load(Ordering::Acquire);
             if tid != 0 {
-                wake(tid);
+                azos_sync::wait_seam::wake(tid);
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -126,9 +114,9 @@ impl<const N: usize> WaitQueue<N> {
     /// wait) when no hooks are registered, the caller is not a task, or every
     /// slot is taken.
     pub fn arm(&self) -> Armed<'_> {
-        let none = Armed { slot: None, armed: &self.armed, tid: 0, block: None };
-        let (Some(block), Some(cur)) = (BLOCK_UNTIL.get(), CURRENT_TID.get()) else { return none; };
-        let tid = cur();
+        let none = Armed { slot: None, armed: &self.armed, tid: 0 };
+        if !ENABLED.load(Ordering::Acquire) { return none; }
+        let tid = azos_sync::wait_seam::current();
         if tid == 0 { return none; }
         for s in &self.slots {
             if s.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire).is_ok() {
@@ -138,7 +126,7 @@ impl<const N: usize> WaitQueue<N> {
                 // satisfied ahead of it (module docs, store-buffer pair).
                 self.armed.fetch_add(1, Ordering::AcqRel);
                 fence(Ordering::SeqCst);
-                return Armed { slot: Some(s), armed: &self.armed, tid, block: Some(block) };
+                return Armed { slot: Some(s), armed: &self.armed, tid };
             }
         }
         none
@@ -150,7 +138,6 @@ pub struct Armed<'a> {
     slot: Option<&'a AtomicU32>,
     armed: &'a AtomicU32,
     tid: u32,
-    block: Option<fn(u64) -> bool>,
 }
 
 impl Armed<'_> {
@@ -158,8 +145,8 @@ impl Armed<'_> {
     /// first; unarmed, or if the task cannot block, run `fallback` once.
     /// The caller re-checks its condition and its deadline either way.
     pub fn wait<F: FnMut()>(&self, deadline: u64, fallback: &mut F) {
-        if let (Some(_), Some(block)) = (self.slot, self.block) {
-            if block(deadline) {
+        if self.slot.is_some() {
+            if azos_sync::wait_seam::block_until_killable(deadline) {
                 STATS[0].fetch_add(1, Ordering::Relaxed);
                 return;
             }

@@ -109,18 +109,12 @@ pub(crate) fn ahci_queue_selftest() {
     );
 }
 
-static HOOKS: azos_drv_block::ahci::Hooks = azos_drv_block::ahci::Hooks {
-    tid: azos_sync::waitqueue::caller_tid,
-    block_until: super::blk_block_until,
-    wake: super::blk_wake,
-};
-
 /// Let the AHCI driver's waiters sleep. A no-op without a controller.
 pub(crate) fn wire_ahci_irq() {
     if !azos_drv_block::ahci::active() {
         return;
     }
-    azos_drv_block::ahci::set_irq_hooks(&HOOKS);
+    azos_drv_block::ahci::enable_irq_sleep();
     kprintln!("[AHCI] completions by {}",
         if azos_drv_block::ahci::irq_mode() { "interrupt" } else { "polling (no MSI route)" });
 }

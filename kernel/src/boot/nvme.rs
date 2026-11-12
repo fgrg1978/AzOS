@@ -42,7 +42,7 @@ pub(crate) fn wire_nvme_irq() {
     if !azos_drv_block::nvme::active() {
         return;
     }
-    azos_drv_block::nvme::set_irq_hooks(super::blk_block_until, super::blk_wake);
+    azos_drv_block::nvme::enable_irq_sleep();
     kprintln!("[NVME] completions by {}",
         if azos_drv_block::nvme::irq_mode() { "interrupt" } else { "polling (no MSI-X route)" });
 }

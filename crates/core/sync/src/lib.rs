@@ -10,6 +10,8 @@ pub mod held;
 pub mod claim;
 pub mod once_obj;
 pub mod waitqueue;
+/// How drivers and the network stack sleep until a deadline and are woken.
+pub mod wait_seam;
 /// Counters of bounded sleeps that ended by expiry with no wake (lost-wake evidence).
 pub mod waitstat;
 /// Pure decision logic behind `preempt`. Host-tested in `tests/host/sync-tests`.

@@ -646,7 +646,7 @@ mod host {
             Disk::init(&mut slot, msc);
             // SAFETY: `init` wrote every field.
             let disk: &'static Disk = alloc::boxed::Box::leak(unsafe { slot.assume_init() });
-            azos_usb_msc::set_hooks(crate::boot::blk_block_until, crate::boot::blk_wake, usb_kick);
+            azos_usb_msc::enable_sleep();
             *DISK.lock_irqsave() = Some(disk);
             #[cfg(feature = "usb-storage-volume")]
             stick::start();
@@ -694,7 +694,7 @@ mod host {
     /// Wake the `usb` task: a class driver queued a transfer, which the core
     /// moves to the controller on its next turn.
     #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
-    fn usb_kick() {
+    pub(crate) fn usb_kick() {
         let tid = USB_TID.load(core::sync::atomic::Ordering::Acquire);
         if tid != 0 {
             crate::boot::blk_wake(tid);

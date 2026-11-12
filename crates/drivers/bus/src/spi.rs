@@ -291,21 +291,12 @@ mod board {
         "SPI_MIN_SCLK_HZ must lie between the interface's slowest clock and the default clock"
     );
 
-    azos_common::ro_hook! {
-        /// The kernel's "sleep `us` if this context may sleep" (registered at
-        /// boot); returns whether it slept. Unset: a transfer polls.
-        static SLEEP_HOOK: fn(u64) -> bool;
-    }
-
-    /// Register the sleep a transfer waits for the wire with.
-    pub fn set_sleep_hook(f: fn(u64) -> bool) {
-        SLEEP_HOOK.set(f);
-    }
-
     /// Wait for the wire with the controller's lock released: sleep when the
     /// wait is at least a hold long and the context may, else poll.
     fn pause(wait_us: u64) {
-        if wait_us >= POLICY.hold_us && matches!(SLEEP_HOOK.get(), Some(f) if f(wait_us)) {
+        if wait_us >= POLICY.hold_us
+            && azos_sync::wait_seam::block_until(azos_time::deadline_after_ns(wait_us * 1_000))
+        {
             return;
         }
         core::hint::spin_loop();

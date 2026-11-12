@@ -371,6 +371,8 @@ mod ahci;
 
 #[cfg(test)]
 mod ahci_tests;
+#[cfg(test)]
+mod wait_fake;
 
 /// What the device timeout policy (`azos_drv_api::recovery`) reported, per
 /// test thread: one sink for every driver under test here (the hook is one

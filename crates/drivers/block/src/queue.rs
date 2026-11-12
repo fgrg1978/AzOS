@@ -247,34 +247,13 @@ pub fn set_timeout_sink(f: fn(TimeoutAction, u64, u64)) {
     TIMEOUT_SINK.set(f);
 }
 
-azos_common::ro_hook! {
-    /// The kernel's sleep: block the caller until a TID wake or `deadline`
-    /// (timebase ticks); `false` when the caller cannot block. Unset (before
-    /// the scheduler): a waiter spins.
-    static SLEEP_BLOCK: fn(u64) -> bool;
-}
-azos_common::ro_hook! {
-    /// The kernel's wake of a task asleep in [`SLEEP_BLOCK`], by TID. It
-    /// leaves a stamp when the task has not blocked yet, so a wake between a
-    /// sleeper's last look and its block is not lost.
-    static SLEEP_WAKE: fn(u32);
-}
-
-/// Register how a waiter sleeps and is woken (the kernel, at boot):
-/// `block_until(deadline)` and `wake(tid)`, the pair the device drivers use for
-/// their completion interrupt.
-pub fn set_sleep_hooks(block_until: fn(u64) -> bool, wake: fn(u32)) {
-    SLEEP_BLOCK.set(block_until);
-    SLEEP_WAKE.set(wake);
-}
-
 /// The tasks asleep for "something changed" on one queue, by TID.
 ///
 /// **Why not a `WaitQueue`.** A `WaitQueue` sleep has no deadline, and one
 /// hang is on record (an OTA receive with QEMU paused, 20-10: the waiter
 /// asleep, the queue empty, `done_epoch` 300 signals on) whose cause is not
 /// found; `WaitQueue::wait_if` lists what it fixed and what is still open. A
-/// sleeper here blocks on a timer ([`SLEEP_BLOCK`]) for at most a slice, so
+/// sleeper here blocks on a timer ([`azos_sync::wait_seam::block_until`]) for at most a slice, so
 /// whatever drops a wake costs the slice, and the waiter looks again. This
 /// bounds the hang, it does not explain it.
 ///
@@ -300,23 +279,25 @@ impl Sleepers {
     /// slice, the evidence of a lost wake at this site.
     fn sleep(&self, slice_ns: u64, changed: impl Fn() -> bool) {
         let tid = azos_sync::waitqueue::caller_tid();
-        let block = SLEEP_BLOCK.get().filter(|_| tid != 0 && tid != u32::MAX);
-        let slot = block.and_then(|_| {
+        let can_block = tid != 0 && tid != u32::MAX && azos_sync::wait_seam::installed();
+        let slot = if can_block {
             self.tids.iter().position(|s| s.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst).is_ok())
-        });
-        let blocked = match block {
-            Some(block) if !changed() => {
-                let f = azos_time::TIMER_FREQ;
-                let deadline = azos_time::now().saturating_add(slice_ns.saturating_mul(f) / 1_000_000_000);
-                let blocked = block(deadline);
-                if blocked && azos_time::now() >= deadline {
-                    azos_sync::waitstat::note_expiry(self.site, changed());
-                }
-                blocked
-            }
+        } else {
+            None
+        };
+        let blocked = if !can_block {
+            false
+        } else if changed() {
             // Nothing to wait for any more.
-            Some(_) => true,
-            None => false,
+            true
+        } else {
+            let f = azos_time::TIMER_FREQ;
+            let deadline = azos_time::now().saturating_add(slice_ns.saturating_mul(f) / 1_000_000_000);
+            let blocked = azos_sync::wait_seam::block_until(deadline);
+            if blocked && azos_time::now() >= deadline {
+                azos_sync::waitstat::note_expiry(self.site, changed());
+            }
+            blocked
         };
         if let Some(i) = slot {
             self.tids[i].store(0, Ordering::SeqCst);
@@ -329,11 +310,10 @@ impl Sleepers {
 
     /// Wake every registered sleeper (after the epoch they re-check moved).
     fn wake_all(&self) {
-        let Some(wake) = SLEEP_WAKE.get() else { return };
         for s in &self.tids {
             let tid = s.load(Ordering::SeqCst);
             if tid != 0 {
-                wake(tid);
+                azos_sync::wait_seam::wake(tid);
             }
         }
     }

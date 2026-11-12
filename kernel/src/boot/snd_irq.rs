@@ -28,7 +28,7 @@ pub(crate) fn wire_virtio_snd_irq() {
     if snd::caps().is_none() {
         return;
     }
-    snd::set_hooks(crate::boot::blk_block_until, crate::boot::blk_wake);
+    snd::enable_sleep();
     let Some(base) = snd::mmio_window() else { return };
     use azos_drv_virtio::virtio::{VIRTIO_MMIO_BASE, VIRTIO_MMIO_STRIDE};
     let Some(slot) = base.checked_sub(VIRTIO_MMIO_BASE).map(|off| off / VIRTIO_MMIO_STRIDE) else {

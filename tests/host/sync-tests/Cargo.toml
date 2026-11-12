@@ -37,6 +37,8 @@ azos_decision = { path = "../../../crates/core/decision", features = ["on"] }
 # `#[cfg(feature = "lat-trace")]` hooks. Declared here only so this crate's
 # `unexpected_cfgs` lint recognizes the name; nothing here turns it on.
 [features]
+# `wait_seam.rs` (tests/wait_seam.rs): the wake is dropped.
+wait-seam-wake-canary = []
 lat-trace = []
 # `held.rs`'s diagnostic lock-address trace (PI); off here.
 pi-held-trace = []

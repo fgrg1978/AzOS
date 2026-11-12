@@ -328,7 +328,7 @@ resets once` must see one reset and the disk serve the rest of the boot,
 request or for a free slot registers its TID on a small list and sleeps on a
 timer for at most a slice (Kconfig `WAIT_SLICE_US`, default 1 ms; 10 slices for a free slot), through the same
 `block_until` / TID wake pair the completion interrupt uses
-(`queue::set_sleep_hooks`). The completing task bumps an epoch and wakes the
+(`azos_sync::wait_seam`). The completing task bumps an epoch and wakes the
 list; a sleeper registers first and reads the epoch second, so one of the two
 sees the other and a wake cannot fall between the look and the sleep. If a wake
 still does not reach a sleeper (a stamp lost, a TID that is not the sleeper's)

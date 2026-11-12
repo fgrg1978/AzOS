@@ -510,7 +510,7 @@ mod board {
     /// A synchronous transfer: the transaction goes on the
     /// bus queue like a queued one, on the caller's own buffers, and the
     /// caller waits for its completion SLEEPING between service steps
-    /// (`set_sleep_hook`). Preemption is off only inside each step (the bus
+    /// (the wait seam). Preemption is off only inside each step (the bus
     /// lock: a few register accesses, bounded by the FIFO depth on the
     /// DesignWare, one byte on the K1), never across wire time. A context
     /// that may not sleep (before the scheduler, under a spinlock, in an
@@ -622,22 +622,10 @@ mod board {
         ctl::step(&regs(base), slot, &mut qg, azos_drv_sys::timebase::now(), xfer_timeout())
     }
 
-    azos_common::ro_hook! {
-        /// The kernel's "sleep `us` if this context may sleep" (registered at
-        /// boot); returns whether it slept. Unset: nothing registered (early boot).
-        static SLEEP_HOOK: fn(u64) -> bool;
-    }
-
-    /// Register the sleep a synchronous transfer waits with.
-    pub fn set_sleep_hook(f: fn(u64) -> bool) {
-        SLEEP_HOOK.set(f);
-    }
-
+    /// Sleep one service poll on a timer through the wait seam, if this context
+    /// may sleep; returns whether it slept. Nothing installed (early boot): no.
     fn sleep_between_steps() -> bool {
-        match SLEEP_HOOK.get() {
-            Some(f) => f(azos_limits::I2C_SERVICE_POLL_US as u64),
-            None => false,
-        }
+        azos_sync::wait_seam::block_until(azos_time::deadline_after_ns(azos_limits::I2C_SERVICE_POLL_US as u64 * 1_000))
     }
 }
 

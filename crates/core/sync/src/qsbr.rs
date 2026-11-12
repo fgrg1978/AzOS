@@ -133,10 +133,6 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 static INVOKED: AtomicU64 = AtomicU64::new(0);
 static INVOKED_ON: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 static NO_GRACE: AtomicBool = AtomicBool::new(false);
-azos_common::ro_hook! {
-    /// The kernel's sleep (`set_sleep_hook`).
-    static SLEEP_MS: fn(u64);
-}
 /// The callback task waits here for work.
 static WORK: WaitQueue = WaitQueue::new();
 /// Lockdep's class of a read section (a held entry, never ordered).
@@ -530,21 +526,15 @@ impl Gp {
     }
 }
 
-/// The kernel's sleep, for [`synchronize_rcu`] and the callback task. Boot,
-/// once. (The CPU id is just `ARCH.hart_id()` and the clock `azos_time`: no
-/// hook to install.)
-pub fn set_sleep_hook(sleep_ms: fn(u64)) {
-    SLEEP_MS.set(sleep_ms);
-}
-
 fn now_ms() -> u64 {
     azos_time::now_ms()
 }
 
+/// Sleep `ms` on a timer through the wait seam; spin where the caller cannot
+/// block.
 fn sleep_ms(ms: u64) {
-    match SLEEP_MS.get() {
-        Some(f) => f(ms),
-        None => core::hint::spin_loop(),
+    if !crate::wait_seam::block_until(azos_time::deadline_after_ms(ms)) {
+        core::hint::spin_loop();
     }
 }
 

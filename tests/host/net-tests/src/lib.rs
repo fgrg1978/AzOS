@@ -9143,7 +9143,7 @@ mod fuzz_replay {
 /// a task waiting on the network is woken by the segment that
 /// changes what it waits for, instead of sleeping 1 ms and looking again.
 ///
-/// The kernel's hooks are replaced by fakes: "block until the deadline" is
+/// The kernel's seam is replaced by a fake: "block until the deadline" is
 /// where the receive path runs (the peer's ACK is delivered from inside it,
 /// as `net_poll` would deliver it while the sender sleeps), and "wake" records
 /// whom the receive path woke. A block that ends with no wake recorded is a
@@ -9184,17 +9184,31 @@ mod net_wait {
         true
     }
 
-    /// Hooks off again even if an assertion fails, so no later test sees them.
+    /// The seam the receive path's waiters run against.
+    struct Fake;
+    impl azos_sync::wait_seam::WaitSeam for Fake {
+        fn current() -> u32 { current() }
+        fn block_until(deadline: u64) -> bool { block(deadline) }
+        fn block_until_killable(deadline: u64) -> bool { block(deadline) }
+        fn wake(tid: u32) { wake(tid) }
+        fn kick() {}
+    }
+
+    /// The seam off again even if an assertion fails, so no later test sees it.
     struct Hooks;
     impl Hooks {
         fn install() -> Self {
             for c in [&BLOCKS, &WOKEN_IN_BLOCK, &WAKES] { c.store(0, Ordering::SeqCst); }
-            wait::set_hooks(current, block, wake);
+            azos_sync::wait_seam::install::<Fake>();
+            wait::enable();
             Hooks
         }
     }
     impl Drop for Hooks {
-        fn drop(&mut self) { wait::clear_hooks(); }
+        fn drop(&mut self) {
+            wait::disable();
+            azos_sync::wait_seam::clear_for_tests();
+        }
     }
 
     /// `send_all_until` (the companion link's sender) blocked on a closed window:
@@ -9258,6 +9272,16 @@ mod net_wait {
     }
     fn litmus_block(_deadline: u64) -> bool { true }
 
+    /// The litmus's seam: a block that ends at once and a wake that is recorded.
+    struct Litmus;
+    impl azos_sync::wait_seam::WaitSeam for Litmus {
+        fn current() -> u32 { current() }
+        fn block_until(deadline: u64) -> bool { litmus_block(deadline) }
+        fn block_until_killable(deadline: u64) -> bool { litmus_block(deadline) }
+        fn wake(tid: u32) { litmus_wake(tid) }
+        fn kick() {}
+    }
+
     /// The store-buffer (Dekker) pair of `arm` / `notify`, over many rounds.
     /// The waiter arms and then reads its condition; the notifier stores the
     /// event (a `Release` store, as releasing the stack's spinlock after
@@ -9281,7 +9305,7 @@ mod net_wait {
         const ROUNDS: usize = 300_000;
         let _g = begin();
         let _h = Hooks::install();
-        wait::set_hooks(current, litmus_block, litmus_wake);
+        azos_sync::wait_seam::install::<Litmus>();
         let q = wait::WaitQueue::<1>::new();
         let event = AtomicBool::new(false);
         let saw = AtomicBool::new(false);

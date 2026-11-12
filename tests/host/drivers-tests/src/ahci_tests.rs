@@ -39,7 +39,7 @@
 //! makes the model's device progress (`latency` reads of `PxCI` per command);
 //! once the driver has turned the interrupt on (`GHC.IE` and `PxIE`), reads
 //! no longer advance it and the only thing that does is the driver sleeping
-//! (`Hooks::block_until` -> `step`), after which the model raises its line
+//! (`h_block` -> `step`, through the wait seam), after which the model raises its line
 //! and the "interrupt controller" calls the handler (`Ahci::irq`), which wakes
 //! the sleeper. A driver that polled in interrupt mode would never see its
 //! command complete.
@@ -2581,18 +2581,24 @@ thread_local! {
     static BLOCKED: Cell<u32> = const { Cell::new(0) };
 }
 
-fn h_tid() -> u32 {
+pub(crate) fn h_tid() -> u32 {
     7
 }
 
-fn h_wake(tid: u32) {
+/// Whether the calling test thread runs an AHCI model: the shared seam
+/// (`wait_fake`) then answers as the controller's interrupt harness.
+pub(crate) fn harness_active() -> bool {
+    HARNESS.with(|h| h.borrow().is_some())
+}
+
+pub(crate) fn h_wake(tid: u32) {
     assert_eq!(tid, 7);
     WOKEN.with(|w| w.set(w.get() + 1));
 }
 
 /// The driver sleeps: the device makes progress, and if its line is then
 /// asserted the interrupt controller runs the handler.
-fn h_block(_deadline: u64) -> bool {
+pub(crate) fn h_block(_deadline: u64) -> bool {
     BLOCKED.with(|b| b.set(b.get() + 1));
     HARNESS.with(|h| {
         let h = h.borrow();
@@ -2604,8 +2610,6 @@ fn h_block(_deadline: u64) -> bool {
     });
     true
 }
-
-static HOOKS: Hooks = Hooks { tid: h_tid, block_until: h_block, wake: h_wake };
 
 /// **Discriminates.** With the interrupt on, a command's completion is only
 /// seen after the driver slept and the handler ran: the model does not
@@ -2623,8 +2627,9 @@ fn with_the_interrupt_on_the_driver_sleeps_and_the_handler_wakes_it() {
         assert_eq!(m.ports[0].ie & IS_TFES, IS_TFES);
         assert_ne!(m.ghc & GHC_IE, 0);
     });
-    assert!(!hw.irq_mode(), "no hooks yet: the waiter spins");
-    hw.set_hooks(&HOOKS);
+    assert!(!hw.irq_mode(), "sleeping not enabled yet: the waiter spins");
+    crate::wait_fake::install();
+    hw.enable_sleep();
     assert!(hw.irq_mode());
     HARNESS.with(|h| *h.borrow_mut() = Some((m.clone(), &hw as *const Ahci<Mock> as usize)));
     WOKEN.with(|w| w.set(0));
@@ -2651,7 +2656,8 @@ fn with_the_interrupt_on_the_driver_sleeps_and_the_handler_wakes_it() {
 fn a_port_error_raised_by_interrupt_is_not_lost() {
     let m = Mock::new(1, 0, 64);
     let hw = new_ahci(&m, true);
-    hw.set_hooks(&HOOKS);
+    crate::wait_fake::install();
+    hw.enable_sleep();
     HARNESS.with(|h| *h.borrow_mut() = Some((m.clone(), &hw as *const Ahci<Mock> as usize)));
     m.with(|m| m.fault = Fault::TaskFile);
     assert_eq!(read(&hw, 0, 2).0, HwStatus::Io);
@@ -2675,7 +2681,8 @@ fn ncq_by_interrupt_and_its_error_recovery() {
     }
     let m = Mock::ncq(1, 0, 2048, 32);
     let hw: &'static Ahci<Mock> = Box::leak(Box::new(new_ahci(&m, true)));
-    hw.set_hooks(&HOOKS);
+    crate::wait_fake::install();
+    hw.enable_sleep();
     HARNESS.with(|h| *h.borrow_mut() = Some((m.clone(), hw as *const Ahci<Mock> as usize)));
     WOKEN.with(|w| w.set(0));
     let q: &'static ReqQueue = Box::leak(Box::new(ReqQueue::new()));

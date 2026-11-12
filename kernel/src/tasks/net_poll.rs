@@ -222,7 +222,7 @@ pub(crate) fn net_msi_wake() -> bool {
 /// its wake kicks it (`tcp::poll_sleep_until`), on every NIC mode.
 #[cfg(feature = "net")]
 pub(crate) fn install_net_hooks() {
-    azos_net::wait::set_hooks(<azos_sched::Current as azos_percpu::CurrentTask>::tid, net_wait_block, net_wait_wake);
+    azos_net::wait::enable();
     azos_net::tcp::set_timer_kick(net_timer_kick);
     // A NIC queue a ring-3 program took (`QUEUE_NICQ_ATTACH`): its frames go
     // to the program's ring, and the queue the link peer's route leaves by is
@@ -295,23 +295,6 @@ pub(crate) fn net_rx_kick() {
         let _ = azos_sched::scheduler::wake_task_by_tid(
             tid, &|r| matches!(r, azos_sched::WaitReason::Timer(_)));
     }
-}
-
-/// `azos_net::wait` block hook: sleep until `deadline` or a wake from the
-/// receive path. `false` when the scheduler refused to block (K-C29: a
-/// critical section is open), so the caller falls back to its own wait.
-#[cfg(feature = "net")]
-fn net_wait_block(deadline: u64) -> bool {
-    azos_sched::task_block_killable(azos_sched::WaitReason::Timer(deadline))
-        != azos_sched::BlockOutcome::Refused
-}
-
-/// `azos_net::wait` wake hook: the event a waiter registered for landed.
-/// Same wake as [`net_msi_wake`]: stamped if the waiter has not blocked yet.
-#[cfg(feature = "net")]
-fn net_wait_wake(tid: u32) {
-    let _ = azos_sched::scheduler::wake_task_by_tid(
-        tid, &|r| matches!(r, azos_sched::WaitReason::Timer(_)));
 }
 
 /// [`net_timer_kick`] calls that dispatched the poller.
