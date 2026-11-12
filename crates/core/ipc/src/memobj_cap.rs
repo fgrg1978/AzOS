@@ -50,10 +50,12 @@ impl Host for Up {
     ///
     /// Canary `swap-group-leader-only-canary`: only the leader is asked.
     fn pins_memory(&self, proc: u32) -> bool {
+        // `proc` is whichever thread last took the reference: its group is asked.
+        let leader = azos_sched::group::proc_tid(proc);
         if cfg!(feature = "swap-group-leader-only-canary") {
-            return azos_sched::thread_pins_memory(proc);
+            return azos_sched::thread_pins_memory(leader);
         }
-        azos_sched::group::any_member(proc, azos_sched::thread_pins_memory)
+        azos_sched::group::any_member(leader, azos_sched::thread_pins_memory)
     }
 }
 
