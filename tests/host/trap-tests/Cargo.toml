@@ -32,6 +32,8 @@ narrow-widens-canary = []
 death-notice-on-thread-exit-canary = []
 # Gate canary (sched-wake-tests `domain_death`): the last member is the one that reads `live == 1` (`depart`), so two members exiting together are both told another remains.
 domain-last-member-snapshot-canary = []
+# Gate canary (sched-wake-tests `domain_death`): the exit code is read only while the Domain has a member (`exit_code`), so a binder after the last leave hears nothing.
+domain-exit-code-through-get-canary = []
 fresh-reset-walks-hook-canary = []
 kmem-default-off-canary = []
 # Mirrors the kernel's `linux-abi` (Kconfig LINUX_ABI): on, because the tests drive the

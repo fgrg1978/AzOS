@@ -726,11 +726,24 @@ pub fn end_member(key: Key, last: bool, code: i32) {
 }
 
 /// The exit code of the Domain `key` names once its end was told
-/// ([`end_member`]); `None` while it has not, and for a key that names no live
-/// Domain. A binder that finds a Domain already told reports it itself.
+/// ([`end_member`]); `None` while it has not, and once its slot holds another
+/// Domain. Read by generation, not through the live check: a binder that
+/// passed its handle's check before the last member's end and `leave` reports
+/// the end itself, after the Domain has no member left.
+///
+/// Canary `domain-exit-code-through-get-canary`: the code is read only while
+/// the Domain has a member.
 pub fn exit_code(key: Key) -> Option<i32> {
-    let d = get(key)?;
-    d.ended.load(Ordering::Acquire).then(|| d.exit.load(Ordering::Relaxed))
+    if cfg!(feature = "domain-exit-code-through-get-canary") {
+        let d = get(key)?;
+        return d.ended.load(Ordering::Acquire).then(|| d.exit.load(Ordering::Relaxed));
+    }
+    if key == NONE {
+        return None;
+    }
+    let d = DOMAINS.get(index(key))?;
+    let told = d.ended.load(Ordering::Acquire) && d.gen.load(Ordering::Acquire) == gen_of(key);
+    told.then(|| d.exit.load(Ordering::Relaxed))
 }
 
 /// Live members of the domain `key` names (0 for none).

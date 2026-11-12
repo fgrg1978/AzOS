@@ -11,6 +11,9 @@
 //! `domain-last-member-snapshot-canary`: the last member is decided on the
 //! member count as read, and
 //! `two_members_exiting_at_once_are_one_last_member_and_one_notice` goes red.
+//! `domain-exit-code-through-get-canary`: the code is read through the live
+//! check, and `the_exit_code_outlives_the_last_leave_until_the_slot_is_taken_again`
+//! goes red.
 
 use crate::domain::{self, Key};
 use crate::domain_tests::serial;
@@ -56,7 +59,29 @@ fn a_domains_end_is_told_once_and_a_threads_exit_is_not() {
     assert_eq!(told(), vec![], "told once");
     assert_eq!(domain::exit_code(k), Some(3));
     assert!(domain::leave_departed(k));
-    assert_eq!(domain::exit_code(k), None, "an ended Domain's key names nobody");
+}
+
+/// **The end is still told after the last `leave`.** A binder checks its handle
+/// while the Domain lives, and the last member's end and `leave` both land
+/// before its bind looks for the end: the code is there by generation, so the
+/// binder reports it, until the slot holds another Domain.
+///
+/// **Canary.** `domain-exit-code-through-get-canary`: the code is read through
+/// the live check, and the binder after the leave hears nothing.
+#[test]
+fn the_exit_code_outlives_the_last_leave_until_the_slot_is_taken_again() {
+    let _s = serial();
+    armed();
+    let k = domain::create().unwrap();
+    assert!(domain::held(k), "the binder's check");
+    assert!(exit(k, 12));
+    assert!(domain::leave_departed(k));
+    assert!(!domain::held(k), "the handle answers stale from now on");
+    assert_eq!(domain::exit_code(k), Some(12), "the bind that passed its check still learns the end");
+    let next = domain::create().unwrap();
+    assert_eq!(domain::index(next), domain::index(k));
+    assert_eq!(domain::exit_code(k), None, "the slot's next Domain is not the one that ended");
+    domain::leave(next);
 }
 
 /// **Two processes of one Domain exit at once** (a live-update swap's old

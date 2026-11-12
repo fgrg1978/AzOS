@@ -14296,6 +14296,8 @@ host_job domain_host_canary_row "domain death: thread exit notice canary" sched-
     a_domains_end_is_told_once_and_a_threads_exit_is_not
 host_job domain_host_canary_row "domain death: last member snapshot canary" sched-wake-tests domain-last-member-snapshot-canary \
     two_members_exiting_at_once_are_one_last_member_and_one_notice
+host_job domain_host_canary_row "domain death: exit code through get canary" sched-wake-tests domain-exit-code-through-get-canary \
+    the_exit_code_outlives_the_last_leave_until_the_slot_is_taken_again
 host_job domain_host_row "domain death: port slot, DOMAIN_DEATH_NOTICE on" ipc-tests on port::tests::a_domain
 host_job domain_host_row "domain death: port slot, DOMAIN_DEATH_NOTICE off" ipc-tests death-off port::tests::a_domain
 host_job domain_host_canary_row "domain death: queued notice canary" ipc-tests domain-gone-queued-canary \
