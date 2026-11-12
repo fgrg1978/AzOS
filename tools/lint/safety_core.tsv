@@ -44,6 +44,7 @@ core	crates/core/actuation/src/envelope.rs	envelope levels the gate applies
 core	crates/core/actuation/src/estop.rs	the e-stop latch and the release authority
 core	crates/core/actuation/src/estop_line.rs	the e-stop line liveness
 core	crates/core/actuation/src/estop_pin.rs	the e-stop input pin
+core	crates/core/actuation/src/freshness.rs	freshness at actuation: a non-Safe effect citing a stale sample is refused
 core	crates/core/actuation/src/gate.rs	the actuation gate
 core	crates/core/actuation/src/kind.rs	effect kinds
 core	crates/core/actuation/src/lease.rs	effect leases: the fallback to a Safe op when a holder stops renewing

@@ -142,7 +142,7 @@ The bound sits on the actuator, not the sensor, because an effect is what the
 gate sees and a device row is what it already reads for `commit_ns`. The cost is
 one bound for every sensor a motor cites; a per-input-class bound
 (`sample_max_age_us` on the sensor's row, the effective bound the smaller of the
-two) is the extension if one bound proves too coarse, and is not built.
+two) is the extension if one bound proves too coarse.
 
 The unit is microseconds in the row and nanoseconds in the check
 (`Bound::from_row` multiplies, saturating).
