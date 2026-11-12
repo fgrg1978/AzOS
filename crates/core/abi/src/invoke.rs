@@ -456,8 +456,9 @@ pub const DOMAIN_INFO_F_SECURITY_BOUNDARY: u64 = 1;
 /// lose): `w0` the `DOMAIN_NARROW_*` bits to forbid, `w1` the largest MemObj
 /// it may create in 4 KiB pages (0: leave it), `w2` the frame page limit it is
 /// held to (0: leave it). The creation limits bind the Domain and every Domain
-/// beneath it, and survive an exec of the child; the page limit is the
-/// Domain's own and an exec's row cannot raise it again. `-EACCES` for a
+/// beneath it, and survive an exec of the child; the page limit holds the
+/// Domain and each Domain created beneath it afterwards (each on its own, not
+/// their sum), and an exec's row cannot raise it again. `-EACCES` for a
 /// ceiling or a limit above the one in force (nothing is changed), `-EINVAL`
 /// for a bit that names nothing or a word past 32 bits, `-ECAPSTALE` once the
 /// Domain has ended. Needs `WRITE`. Returns 0.

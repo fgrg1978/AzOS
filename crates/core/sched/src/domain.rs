@@ -567,7 +567,15 @@ pub fn create_child(parent: Key) -> Option<Key> {
         *d.pressure_port.lock() = None;
         *d.login_grant.lock() = None;
         d.flags.store(0, Ordering::Relaxed);
-        d.page_cap.store(0, Ordering::Relaxed);
+        // A narrowed page limit binds every Domain created beneath (each on
+        // its own, not their sum). Canary `narrow-cap-not-inherited-canary`:
+        // a child starts without it.
+        let cap = if cfg!(feature = "narrow-cap-not-inherited-canary") {
+            0
+        } else {
+            get(parent).map_or(0, |p| p.page_cap.load(Ordering::Relaxed))
+        };
+        d.page_cap.store(cap, Ordering::Relaxed);
         d.exit.store(0, Ordering::Relaxed);
         d.ended.store(false, Ordering::Relaxed);
         d.departing.store(0, Ordering::Relaxed);
@@ -898,8 +906,11 @@ pub fn reset_budget_fresh(key: Key) {
     }
 }
 
-/// Declare the budget limit, in 4 KiB pages (0 = none).
+/// Declare the budget limit, in 4 KiB pages (0 = none). Under [`LIFECYCLE`],
+/// so a [`narrow`] lands before or after it, never between the cap's read and
+/// the store.
 pub fn set_limit(key: Key, limit: u32) {
+    let _g = LIFECYCLE.lock();
     if let Some(d) = get(key) {
         let limit = d.capped(limit);
         // The row's limit is also where reclaim starts and stops: the high and
@@ -912,6 +923,7 @@ pub fn set_limit(key: Key, limit: u32) {
 /// `mem_pages_max`; at or below the limit: never). After [`set_limit`], which
 /// drops it.
 pub fn set_ceiling(key: Key, ceiling: u32) {
+    let _g = LIFECYCLE.lock();
     if let Some(d) = get(key) {
         d.budget.set_ceiling(d.capped_ceiling(ceiling));
     }
@@ -1140,7 +1152,8 @@ pub enum NarrowError {
 /// Narrow the Domain `key` names, one way. The creation limits go into its
 /// `floor` word, the one a [`set_policy`] (the next exec's rows) leaves alone
 /// and every Domain beneath it is held to; the page limit becomes the Domain's
-/// cap, so a row's limit set afterwards is held to it ([`set_limit`]). A
+/// cap, so a row's limit set afterwards is held to it ([`set_limit`]), and each
+/// Domain created beneath it afterwards starts with the same cap. A
 /// ceiling, or a page limit, above what is in force is refused with nothing
 /// changed. Canary `narrow-widens-canary`: nothing is refused.
 pub fn narrow(key: Key, n: Narrow) -> Result<(), NarrowError> {
@@ -1148,7 +1161,9 @@ pub fn narrow(key: Key, n: Narrow) -> Result<(), NarrowError> {
     let d = get(key).ok_or(NarrowError::NoDomain)?;
     let floor = Limits::unpack(d.floor.load(Ordering::Acquire));
     let in_force = Limits::unpack(d.own.load(Ordering::Acquire)).narrow(floor);
-    let limit = d.capped(d.budget.base());
+    // The limit in force, growth included: a page limit between the declared
+    // base and a grown limit still narrows.
+    let limit = d.capped(d.budget.limit());
     let widens = (n.memobj_max_pages != 0
         && in_force.memobj_max_pages != 0
         && n.memobj_max_pages > in_force.memobj_max_pages)

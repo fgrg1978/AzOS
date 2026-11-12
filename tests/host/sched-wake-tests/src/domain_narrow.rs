@@ -6,8 +6,11 @@
 //! exec's `set_policy`) does not lift them and every Domain beneath the child
 //! is held to them; the page limit is a cap on what a row's limit may be.
 //!
-//! **Canary** `narrow-widens-canary`: a widening is accepted, and
+//! **Canaries.** `narrow-widens-canary`: a widening is accepted, and
 //! `a_widening_is_refused_and_changes_nothing` goes red.
+//! `narrow-cap-not-inherited-canary`: a Domain created beneath a narrowed one
+//! starts without its page limit, and
+//! `the_page_limit_binds_each_domain_created_beneath` goes red.
 
 use crate::domain::{self, Create, Key, Limits, Narrow, NarrowError};
 use crate::domain_tests::serial;
@@ -107,4 +110,48 @@ fn a_domain_that_ended_cannot_be_narrowed_and_its_slots_next_occupant_starts_fre
     domain::set_limit(next, 100);
     assert_eq!(domain::base(next), 100);
     domain::leave(next);
+}
+
+/// **The page limit binds each Domain created beneath.** A child narrowed to
+/// 40 pages spawns a grandchild whose row declares 100: the grandchild is held
+/// to 40 (its own, not a share of the child's), and so is the Domain beneath
+/// it. A sibling of the child is untouched.
+#[test]
+fn the_page_limit_binds_each_domain_created_beneath() {
+    let _s = serial();
+    let parent = domain::create().unwrap();
+    let child = domain::create_child(parent).unwrap();
+    assert_eq!(domain::narrow(child, Narrow { pages: 40, ..NONE_NARROWED }), Ok(()));
+    let grandchild = domain::create_child(child).unwrap();
+    domain::set_limit(grandchild, 100);
+    assert_eq!(domain::base(grandchild), 40, "the grandchild's row is held to the cap");
+    let below = domain::create_child(grandchild).unwrap();
+    domain::set_limit(below, 0);
+    assert_eq!(domain::base(below), 40, "and so is every Domain beneath");
+    let sibling = domain::create_child(parent).unwrap();
+    domain::set_limit(sibling, 100);
+    assert_eq!(domain::base(sibling), 100, "the sibling is not beneath it");
+    for k in [below, grandchild, sibling, child, parent] {
+        domain::leave(k);
+    }
+}
+
+/// **A narrow between the declared limit and a grown one narrows.** A Domain
+/// declared at 8 pages that grew to 12 is narrowed to 10: that lowers the limit
+/// in force, so it is accepted, and 14 is a widening.
+#[test]
+fn a_narrow_below_a_grown_limit_is_a_narrow() {
+    let _s = serial();
+    let k = domain::create().unwrap();
+    domain::set_limit(k, 8);
+    domain::set_ceiling(k, 16);
+    azos_mm::budget::set_growth_pool(4);
+    assert!(matches!(domain::charge_request(k, 12, true), Some(Ok((azos_mm::budget::Granted::Grew(4), 12)))));
+    assert_eq!(domain::used_limit(k).1, 12, "grown past its base");
+    assert_eq!(domain::narrow(k, Narrow { pages: 14, ..NONE_NARROWED }), Err(NarrowError::Widen));
+    assert_eq!(domain::narrow(k, Narrow { pages: 10, ..NONE_NARROWED }), Ok(()), "it lowers the limit in force");
+    assert_eq!(domain::used_limit(k).1, 10);
+    domain::discharge(k, 12);
+    domain::leave(k);
+    azos_mm::budget::set_growth_pool(0);
 }

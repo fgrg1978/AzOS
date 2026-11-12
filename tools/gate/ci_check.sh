@@ -14287,6 +14287,8 @@ host_job domain_host_row "domain narrow: limits, DOMAIN_CAP on" sched-wake-tests
 host_job domain_host_row "domain narrow: limits, DOMAIN_CAP off" sched-wake-tests cap-off domain_narrow::
 host_job domain_host_canary_row "domain narrow: widens canary" sched-wake-tests narrow-widens-canary \
     a_widening_is_refused_and_changes_nothing
+host_job domain_host_canary_row "domain narrow: cap not inherited canary" sched-wake-tests narrow-cap-not-inherited-canary \
+    the_page_limit_binds_each_domain_created_beneath
 host_job domain_host_canary_row "domain narrow: op widens canary" syscall-tests narrow-widens-canary \
     a_parent_narrows_a_child_and_never_widens_it
 # The death notice: the hook, the slot, the handle's revoke and the bind, each with its option on and off.
