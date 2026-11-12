@@ -485,11 +485,6 @@ MICRO_ELF      := $(OUT_BUILD)/micro/azos-micro.elf
 MICRO_FEATURES ?= dev-key
 MICRO_PRIV     ?= $(TEST_PRIV_KEY)
 MICRO_ENV       = KCONFIG_CONFIG="$(abspath $(MICRO_CONFIG))" MICRO_TOPOLOGY_DIR="$(abspath $(MICRO_TOPO_DIR))"
-MICRO_SRC      := $(wildcard micro/src/*.rs micro/src/tasks/*.rs) micro/Cargo.toml micro/build.rs micro/link.ld \
-                  userspace/tests/captest/src/abi_cases.rs \
-                  crates/core/sched/src/sc.rs crates/core/sched/src/rt_core.rs \
-                  crates/core/sync/src/pi_attr.rs \
-                  crates/core/libsys/Cargo.toml crates/core/libsys/src/rv32.rs
 
 .PHONY: micro-config micro-topology micro-check micro micro-test micro-qemu
 micro-config: $(MICRO_CONFIG)
@@ -509,7 +504,10 @@ micro-check: $(MICRO_CONFIG) $(MICRO_TOPO_DIR)/CAPS.SIG
 	cd micro && CARGO_TARGET_DIR="$(OUT_TGT)/micro" $(MICRO_ENV) $(CARGO) check --release --features "$(MICRO_FEATURES)" --lib --bins
 
 micro: $(MICRO_ELF)
-$(MICRO_ELF): $(MICRO_CONFIG) $(MICRO_TOPO_DIR)/CAPS.SIG $(MICRO_SRC)
+# Cargo decides whether the image is stale: it links crates from all over the
+# tree (azos_topology and what it reaches), and a list of them here would let
+# an ELF built before a change in one of them pass for a fresh build.
+$(MICRO_ELF): $(MICRO_CONFIG) $(MICRO_TOPO_DIR)/CAPS.SIG FORCE
 	cd micro && CARGO_TARGET_DIR="$(OUT_TGT)/micro" $(MICRO_ENV) $(BUILDQ_BIN) $(CARGO) build --release --features "$(MICRO_FEATURES)" --bin azos_micro
 	@mkdir -p $(@D)
 	cp $(OUT_TGT)/micro/riscv32imac-unknown-none-elf/release/azos_micro $@
