@@ -1107,9 +1107,9 @@ Options and choices: 914. Defconfigs: 27.
 | `DMA_RING3_WITHOUT_IOMMU` | Let ring 3 master the bus without an IOMMU (kernel-trust) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `IOMMU_AMDVI` | AMD-Vi: confine PCI DMA | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | n |
 | `IOMMU_BYPASS` | IOMMU in pass-through: do NOT confine any device's DMA | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
-| `IOMMU_RISCV` | RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | n | n | n | n | n | n |
+| `IOMMU_RISCV` | RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `IOMMU_SMMUV3` | Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | n | n | n | n | n | n | n | n | n | n |
-| `IOMMU_STORAGE_TRANSLATE` | Translate NVMe and AHCI DMA through the IOMMU (a storage controller reaches only the pages its driver mapped) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | n | n | n | y | n | n | n | n | y | n |
+| `IOMMU_STORAGE_TRANSLATE` | Translate NVMe and AHCI DMA through the IOMMU (a storage controller reaches only the pages its driver mapped) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | n | n | n | n | n | n | n | n | y | n |
 | `IOMMU_VTD` | Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | n |
 | choice | DMA domain of a device with no IOMMU in front of it | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT | SOFT |
 

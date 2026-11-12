@@ -1261,7 +1261,10 @@ config DMA_NONCOHERENT
 config IOMMU_RISCV
     # cargo-feature: iommu-riscv
     bool "RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA"
-    default y
+    # The JH7110 (BOARD_VF2) has no IOMMU unit: the flavour would only log
+    # its pass-through on every boot, and its DMA stays with the per-device
+    # windows of the default domain (DMA_DOMAIN_*).
+    default y if !BOARD_VF2
     depends on DRV_PCI && ARCH_RISCV64
     help
       Kernel feature `iommu-riscv` (crates/drivers/iommu/src/riscv.rs).
@@ -1276,6 +1279,7 @@ config IOMMU_RISCV
       binds it. From then on a DMA to a
       page the driver did not map is refused and the fault is logged
       (`[IOMMU]`). A machine without the function runs without an IOMMU.
+      Off by default on the VisionFive 2, whose SoC has no IOMMU.
       n: no IOMMU is driven.
 
 config IOMMU_SMMUV3

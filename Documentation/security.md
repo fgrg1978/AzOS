@@ -470,7 +470,8 @@ Source: `kernel/src/boot/dma.rs`, `crates/drivers/iommu/src`,
 A bus-mastering device is not confined by the capability model. The IOMMU
 drivers (`IOMMU_RISCV`, `IOMMU_SMMUV3`, `IOMMU_VTD`, `IOMMU_AMDVI`) are on by
 default where the ISA has PCI and the firmware describes a unit
-(`IOMMU_BYPASS` opts out). The boot gives each function whose driver maps all
+(`IOMMU_BYPASS` opts out); `IOMMU_RISCV` is off on the VisionFive 2, whose
+JH7110 has no unit. The boot gives each function whose driver maps all
 its DMA through its domain (virtio-net/gpu/snd over PCI, e1000e, igc, xHCI) a
 translating domain of its own, with its own cache tag; NVMe maps its fixed
 pages through its function's domain too (`IOMMU_STORAGE_TRANSLATE`, on wherever

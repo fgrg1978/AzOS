@@ -122,7 +122,7 @@ DEFCONFIG_EXPECTATIONS: list[tuple[str, str, set[str], set[str]]] = [
         "robot-sbc-riscv64+vf2",
         "riscv64imac-unknown-none-elf",
         {"vf2", "soc", "soc-jh7110"},       # SOC_FRAMEWORKS / SOC_JH7110, the board's frameworks
-        {"k1", "soc-k1"},
+        {"k1", "soc-k1", "iommu-riscv"},    # the JH7110 has no IOMMU unit
     ),
     # k1 — must emit k1 feature, and the K1 providers of the SoC frameworks
     (
@@ -719,6 +719,29 @@ def test_driver_switches_follow_their_board() -> None:
         _expand(["CONFIG_DRV_DISPLAY_HDMI=y"], t, "h.config")
         _t, feats = parse_output(run_bridge(t / "h.config"))
         assert "hdmi" not in feats, f"hdmi emitted on QEMU: {feats}"
+
+
+def test_the_vf2_drives_no_iommu() -> None:
+    """The JH7110 has no IOMMU unit: the VF2 defconfig builds neither the
+    RISC-V IOMMU nor storage translation through it, while a riscv64 PCI
+    machine still gets both, and a hand-set IOMMU_RISCV on the VF2 is kept."""
+    import tempfile
+
+    def on(out: list[str], sym: str) -> bool:
+        return f"CONFIG_{sym}=y" in out
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        vf2 = (DEFCONFIGS_DIR / "robot-sbc-riscv64+vf2.config").read_text(encoding="utf-8").splitlines()
+        out = _expand(vf2, t, "vf2.config")
+        assert on(out, "BOARD_VF2") and on(out, "DRV_PCI"), "the VF2 defconfig lost its board or PCI"
+        for sym in ("IOMMU_RISCV", "IOMMU_STORAGE_TRANSLATE"):
+            assert not on(out, sym), f"the VF2 defconfig enables {sym}"
+        out = _expand(["CONFIG_ARCH_RISCV64=y", "CONFIG_DRV_PCI=y"], t, "rv.config")
+        for sym in ("IOMMU_RISCV", "IOMMU_STORAGE_TRANSLATE"):
+            assert on(out, sym), f"a riscv64 PCI machine lost {sym}"
+        out = _expand(vf2 + ["CONFIG_IOMMU_RISCV=y"], t, "vf2-hand.config")
+        assert on(out, "IOMMU_RISCV"), "a hand-set IOMMU_RISCV on the VF2 was dropped"
 
 
 def test_no_defconfig_enables_unimplemented_options() -> None:
@@ -1620,6 +1643,7 @@ def _run_all_tests() -> int:
         test_threat_profile_implies_never_forces,
         test_companion_link_fails_closed_outside_dev,
         test_driver_switches_follow_their_board,
+        test_the_vf2_drives_no_iommu,
         test_no_defconfig_enables_unimplemented_options,
         test_page_size_reaches_the_build,
         test_isa_level_and_require_reach_the_codegen,

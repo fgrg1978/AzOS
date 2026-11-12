@@ -893,7 +893,10 @@ pub(crate) fn add_pci(funcs: &[Option<azos_pci::FunctionInfo>], window: &azos_pc
 /// PCI ids are written is `crates/drivers/*/hwbus.ids`, so the diagnostics
 /// and the IOMMU setup that need "the NIC" or "a function with no driver"
 /// ask the table rather than repeat `0x1af4:0x1041`.
-#[cfg(feature = "pci")]
+#[cfg(all(
+    feature = "pci",
+    any(feature = "boot-selftests", feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi")
+))]
 pub(crate) fn driver_of(f: &azos_pci::FunctionInfo) -> Option<&'static str> {
     let d = Device::pci(hwbus::PciId {
         bus: f.bdf.bus,
