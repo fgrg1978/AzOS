@@ -116,8 +116,9 @@ config KEY_ROTATION
       signs updates until the root revokes it.
       Wired for the update key only: kernel images, update manifests,
       livepatches. Microcode is applied before the volume is mounted, against
-      the embedded key; once the set is replayed, a signer it no longer trusts
-      is reported and recorded (the next boot refuses it). The ring-3 stager
+      the embedded key at every boot; once the set is replayed, a signer it no
+      longer trusts is reported and recorded, not stopped: a retired key still
+      signs microcode a booting unit applies until it is reflashed. The ring-3 stager
       (pkgd, `pkg update`) verifies update bundles with its own embedded key,
       not the set: after a rotation it stages nothing signed by the new key
       (the kernel's switch is the gate that matters and does follow the set); the topology, package and index keys are
