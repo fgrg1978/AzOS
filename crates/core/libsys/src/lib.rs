@@ -43,10 +43,10 @@ compile_error!("libsys: no syscall instruction for this ISA (riscv32, riscv64, a
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64", target_pointer_width = "32")))]
 compile_error!("libsys: the full API has no branch for this 64-bit ISA");
 
-// riscv32 (AzOS-micro) has the small API of `rv32` and none of the rest: the
-// rest is written in 64-bit words (the rings need 64-bit atomics, the syscall
-// wrappers take `u64`), and truncating those silently is worse than not
-// compiling. `word64!` wraps every item of that API; it is the one cfg for
+// riscv32 (AzOS-micro) has the small API of `rv32`, the typed modules, and
+// none of the rest: the rest is written in 64-bit words (the rings need
+// 64-bit atomics, the syscall wrappers take `u64`), and truncating those
+// silently is worse than not compiling. `word64!` wraps every item of that API; it is the one cfg for
 // the whole of it.
 #[cfg(target_arch = "riscv32")]
 mod rv32;
@@ -117,28 +117,24 @@ use fds::SharedFds;
 pub mod dev;
 
 // The typed calls: free functions over `Cap<T>` that answer `Result<_, E>`
-// with E the call's family error (`azos_abi::call_error`).
-#[cfg(not(target_arch = "riscv32"))]
+// with E the call's family error (`azos_abi::call_error`). One source on every
+// ISA; riscv32 gives them its word layer (`rv32.rs`).
 pub mod caps;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod device;
-#[cfg(not(target_arch = "riscv32"))]
 pub mod domain;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod ipc;
-#[cfg(not(target_arch = "riscv32"))]
 pub mod mem;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod port;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod ring;
-#[cfg(not(target_arch = "riscv32"))]
 pub mod sched;
-#[cfg(not(target_arch = "riscv32"))]
 pub mod time;
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(target_arch = "riscv32")]
+use rv32::{has_nul, invoke_desc, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 pub use azos_abi::call_error;
-#[cfg(not(target_arch = "riscv32"))]
 pub use azos_abi::cap::{targets, Cap, CapPerms, CapRef, CapTarget};
 
 word64! {

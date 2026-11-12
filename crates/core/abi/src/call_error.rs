@@ -44,6 +44,15 @@ const CAP_PERMS: u16 = Status::CapPerms as u16;
 const TABLE_FULL: u16 = Status::TableFull as u16;
 const AGAIN: u16 = Status::Again as u16;
 
+/// Is the word a call answered a failure: a negative status, `-1..=-65535`?
+/// Anything else is the call's value. A handle or an address is a value even
+/// where it reads as negative: on a 32-bit ISA a handle of a type numbered 32
+/// or more, or an address in the upper half, has its top bit set.
+#[inline(always)]
+pub const fn is_error_word(w: isize) -> bool {
+    status_of(w).is_some()
+}
+
 #[inline(always)]
 const fn status_of(w: isize) -> Option<NonZeroU16> {
     if w >= 0 || w < -(u16::MAX as isize) {

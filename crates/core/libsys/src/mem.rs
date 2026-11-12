@@ -5,7 +5,7 @@
 
 use core::ptr::NonNull;
 
-use azos_abi::call_error::MemError;
+use azos_abi::call_error::{is_error_word, MemError};
 use azos_abi::cap::{targets::Shm, Cap};
 use azos_abi::invoke::{DOMAIN_MPROTECT, DOMAIN_SELF, MEMOBJ_RESTORE};
 use azos_abi::syscall_nr::{SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP};
@@ -50,7 +50,7 @@ pub fn protect(at: NonNull<u8>, len: usize, prot: Prot) -> Result<(), MemError> 
 #[inline(always)]
 pub fn create(pages: u64, perms: u64) -> Result<Cap<Shm>, MemError> {
     let r = unsafe { syscall2(SYS_MO_CREATE, pages, perms) };
-    if r > 0 {
+    if r != 0 && !is_error_word(r) {
         Ok(unsafe { Cap::from_raw_unchecked(r as u32) })
     } else {
         Err(mem_error(r))
@@ -78,7 +78,7 @@ pub fn restore(shm: &Cap<Shm>) -> Result<(), MemError> {
 #[inline(always)]
 fn address(r: isize) -> Result<NonNull<u8>, MemError> {
     match NonNull::new(r as usize as *mut u8) {
-        Some(p) if r > 0 => Ok(p),
+        Some(p) if !is_error_word(r) => Ok(p),
         _ => Err(mem_error(r)),
     }
 }

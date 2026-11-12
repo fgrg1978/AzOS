@@ -4,13 +4,17 @@
 //! derive a narrower copy, revoke what was derived, ask what a handle is,
 //! close one.
 
-use azos_abi::call_error::TableError;
-use azos_abi::cap::{targets::Endpoint, Cap, CapPerms, CapRef, CapTarget};
+use azos_abi::call_error::{is_error_word, TableError};
+use azos_abi::cap::{targets::Endpoint, Cap, CapPerms, CapTarget};
+#[cfg(not(target_arch = "riscv32"))]
+use azos_abi::cap::CapRef;
 use azos_abi::invoke::{ENDPOINT_DERIVE, ENDPOINT_DERIVE_CAVEATS_MAX};
 use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
 use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LOOKUP, SYS_CAP_CLOSE, SYS_CAP_DERIVE, SYS_CAP_REVOKE, SYS_CAP_INFO};
 
-use super::{cap_info, invoke_desc, syscall1, syscall4, CapInfo};
+use super::{invoke_desc, syscall1, syscall4};
+#[cfg(not(target_arch = "riscv32"))]
+use super::{cap_info, CapInfo};
 
 /// The handle of the `T` capability on `resource` that the caller holds.
 /// It is the table's own slot, not a copy: a second lookup answers the same
@@ -74,7 +78,9 @@ pub fn revoke<T: CapTarget>(cap: &mut Cap<T>) -> Result<(), TableError> {
     Ok(())
 }
 
-/// What `cap` is: its type, rights, badge and expiry.
+/// What `cap` is: its type, rights, badge and expiry. Not on riscv32: its
+/// kernel answers no query, and the 64-bit expiry does not fit its reply word.
+#[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
 pub fn info<T: CapTarget>(cap: CapRef<'_, T>) -> Result<CapInfo, TableError> {
     cap_info(cap.raw()).map_err(table_error)
@@ -94,7 +100,7 @@ pub fn close<T: CapTarget>(cap: Cap<T>) -> Result<(), TableError> {
 
 #[inline(always)]
 fn handle<T: CapTarget>(r: isize) -> Result<Cap<T>, TableError> {
-    if r > 0 {
+    if r != 0 && !is_error_word(r) {
         Ok(unsafe { Cap::from_raw_unchecked(r as u32) })
     } else {
         Err(table_error(r))

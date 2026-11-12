@@ -3017,6 +3017,20 @@ fi
 # fails the row as it fails the kernel builds. It boots nowhere here (the QEMU
 # rv32+PMP row is the testing week's); micro-tests, below, run the kernel's
 # decisions on the host.
+# The typed libsys modules build on riscv32 too (one API for every domain).
+if ci_row_begin "micro: libsys typed on rv32"; then
+printf "  %-26s" "micro: libsys typed on rv32..."
+if rv32_out="$(make libsys-rv32-check 2>&1)"; then
+    if printf '%s\n' "$rv32_out" | grep -E "^warning:" | qgrep -qvE "^warning: [A-Za-z0-9_-]+@[0-9]"; then
+        bad; printf '%s\n' "$rv32_out" | grep -E "^warning:" -A4 | sed -n 1,20p | sed 's/^/      /'
+    else
+        ok
+    fi
+else
+    bad; printf '%s\n' "$rv32_out" | grep -A6 '^error' | sed -n 1,40p | sed 's/^/      /'
+fi
+fi; ci_row_end
+
 if ci_row_begin "micro: make micro"; then
 printf "  %-26s" "micro: make micro..."
 if micro_out="$(make micro 2>&1)"; then

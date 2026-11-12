@@ -30,6 +30,7 @@ Build
   micro-config           Expand config/defconfigs/generic-embedded-riscv64-dev+board-generic+micro.config into $AZOS_OUT/build/micro.config (AzOS-micro, the MCU kernel).
   micro-topology         Write and sign the micro kernel's topology ($AZOS_OUT/build/micro/topology).
   micro-check            Type-check the micro kernel (riscv32, built from source).
+  libsys-rv32-check      Type-check libsys, typed modules included, on riscv32.
   micro                  Build the micro kernel: $AZOS_OUT/build/micro/azos-micro.elf (riscv32imac, M-mode, PMP).
   micro-test             Run the micro kernel's host suite.
   micro-qemu             Boot the micro kernel on QEMU virt rv32 (PMP on).

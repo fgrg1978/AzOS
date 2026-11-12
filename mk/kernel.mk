@@ -486,7 +486,7 @@ MICRO_FEATURES ?= dev-key
 MICRO_PRIV     ?= $(TEST_PRIV_KEY)
 MICRO_ENV       = KCONFIG_CONFIG="$(abspath $(MICRO_CONFIG))" MICRO_TOPOLOGY_DIR="$(abspath $(MICRO_TOPO_DIR))"
 
-.PHONY: micro-config micro-topology micro-check micro micro-test micro-qemu
+.PHONY: micro-config micro-topology micro-check libsys-rv32-check micro micro-test micro-qemu
 micro-config: $(MICRO_CONFIG)
 # Every Kconfig file: a symbol added to any of them (config/limits/Kconfig.limits) must reach
 # micro.config, or azos_limits refuses the stale file in micro-tests.
@@ -502,6 +502,11 @@ $(MICRO_TOPO_DIR)/CAPS.SIG: micro/topology/CAPS.in micro/topology/SCHED.TOM tool
 
 micro-check: $(MICRO_CONFIG) $(MICRO_TOPO_DIR)/CAPS.SIG
 	cd micro && CARGO_TARGET_DIR="$(OUT_TGT)/micro" $(MICRO_ENV) $(CARGO) check --release --features "$(MICRO_FEATURES)" --lib --bins
+
+# The typed libsys API on riscv32: the same caps/domain/mem/sched/time
+# modules as on the 64-bit ISAs, over the rv32 word layer (crates/core/libsys/src/rv32.rs).
+libsys-rv32-check: $(MICRO_CONFIG)
+	cd micro && CARGO_TARGET_DIR="$(OUT_TGT)/micro" $(MICRO_ENV) $(CARGO) check --release -p azos_libsys
 
 micro: $(MICRO_ELF)
 # Cargo decides whether the image is stale: it links crates from all over the

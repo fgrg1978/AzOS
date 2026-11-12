@@ -13,6 +13,9 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   that no `Cap` holds, checked against `T`'s type tag (or not, for a word
   checked once), for the layers that still keep handles as words. It closes
   nothing.
+- `call_error::is_error_word`: a word is a failure only as a negative status
+  (`-1..=-65535`), so a handle or an address with its top bit set on a 32-bit
+  ISA decodes as the value it is.
 - `call_error`: one error enum per call family (`TableError`, `SpawnError`,
   `StopError`, `WaitError`, `SleepError`, `SchedError`, `MemError`, `FsError`,
   `IoError`, `NetError`, `IpcError`, `RingError`, `PortError`, `DeviceError`,

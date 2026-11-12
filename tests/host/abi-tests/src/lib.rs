@@ -1600,3 +1600,23 @@ mod exit_note {
         }
     }
 }
+
+/// The failure test the typed wrappers decode by (`call_error::is_error_word`).
+#[cfg(test)]
+mod error_word {
+    use azos_abi::call_error::is_error_word;
+
+    /// **A failure is a negative errno and nothing else:** a handle or an
+    /// address whose top bit is set on a 32-bit ISA (a handle of type 32 or
+    /// more, an upper-half address) is the call's value, not an error.
+    #[test]
+    fn only_a_negative_errno_is_a_failure() {
+        for w in [-1isize, -2, -202, -65535] {
+            assert!(is_error_word(w), "{w}");
+        }
+        let handle_top_bit = 0x8000_0041u32 as i32 as isize;
+        for w in [0isize, 1, 0x7fff_ffff, -65536, handle_top_bit, isize::MIN] {
+            assert!(!is_error_word(w), "{w:#x}");
+        }
+    }
+}

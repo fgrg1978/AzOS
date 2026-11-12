@@ -7,14 +7,23 @@
 //! Every call is one trap; a failure is decoded once, out of line, into the
 //! call's family error.
 
-use azos_abi::call_error::{DomainError, SpawnError, StopError, WaitError};
+use azos_abi::call_error::{DomainError, SpawnError, WaitError};
+#[cfg(not(target_arch = "riscv32"))]
+use azos_abi::call_error::StopError;
 use azos_abi::exit_note::ExitNote;
 use azos_abi::cap::{targets::Domain, Cap};
 use azos_abi::invoke::{DOMAIN_EXIT_STATS, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_WAIT};
-use azos_abi::syscall_nr::{SYS_STOP, SYS_SPAWN_EX};
-use azos_abi::ushell::{SpawnReq, StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION};
+use azos_abi::syscall_nr::SYS_SPAWN_EX;
+use azos_abi::ushell::SpawnReq;
+#[cfg(not(target_arch = "riscv32"))]
+use azos_abi::{
+    syscall_nr::SYS_STOP,
+    ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION},
+};
 
-use super::{has_nul, invoke, syscall2, syscall4};
+use super::{has_nul, invoke, syscall2};
+#[cfg(not(target_arch = "riscv32"))]
+use super::syscall4;
 
 /// A started task: the handle to its Domain and the kernel's id for it.
 #[must_use = "dropping it closes the handle to the task's Domain"]
@@ -31,8 +40,29 @@ pub struct Spawned {
 /// environment, working directory, move list; `None`: none). The child's
 /// Domain handle is always asked for, so `req.flags` gains
 /// `SPAWN_F_DOMAIN_CAP` and `req.domain_cap` is the kernel's to write.
+/// On riscv32 (AzOS-micro) there are no Domain handles: `req` goes as given
+/// (micro takes none) and `task` is `None`.
 #[inline(always)]
 pub fn spawn(path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnError> {
+    #[cfg(target_arch = "riscv32")]
+    {
+        if !has_nul(path) {
+            return Err(SpawnError::Invalid);
+        }
+        let block = req.map_or(0, |r| r as *mut SpawnReq as u64);
+        let r = unsafe { syscall2(SYS_SPAWN_EX, path.as_ptr() as u64, block) };
+        if r <= 0 {
+            return Err(spawn_error(r));
+        }
+        return Ok(Spawned { task: None, id: r as u32 });
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    spawn_with_domain(path, req)
+}
+
+#[cfg(not(target_arch = "riscv32"))]
+#[inline(always)]
+fn spawn_with_domain(path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnError> {
     if !has_nul(path) {
         return Err(SpawnError::Invalid);
     }
@@ -54,7 +84,10 @@ pub fn spawn(path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnEr
     Ok(Spawned { task, id: r as u32 })
 }
 
-/// How [`stop`] ends a Domain, and why.
+/// How [`stop`] ends a Domain, and why. Not on riscv32: AzOS-micro has no
+/// Domain handles to stop through (its component manager stops a task by the
+/// topology).
+#[cfg(not(target_arch = "riscv32"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stop {
     how: u64,
@@ -62,6 +95,7 @@ pub struct Stop {
     flags: u64,
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 impl Stop {
     /// Ask the tasks to stop: their interruptible waits end with `Interrupted`.
     #[inline(always)]
@@ -84,6 +118,7 @@ impl Stop {
 
 /// Stop the Domain `task` names (it needs `WRITE`), for the reason `how`
 /// carries, which the kernel records: the number of tasks told.
+#[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
 pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
     let r = unsafe { syscall4(SYS_STOP, task.raw() as u64, how.how, u64::from(how.reason.word()), how.flags) };
@@ -149,6 +184,7 @@ fn spawn_error(w: isize) -> SpawnError {
     SpawnError::from_word(w)
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 #[cold]
 #[inline(never)]
 fn stop_error(w: isize) -> StopError {
