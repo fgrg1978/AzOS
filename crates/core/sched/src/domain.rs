@@ -371,6 +371,8 @@ struct Domain {
     /// The hardware resource partition its tasks run under ([`set_partition`]).
     /// Atomic: the context-switch path of any hart reads it ([`partition_of`]).
     partition: AtomicU16,
+    /// `FLAG_*` bits.
+    flags: AtomicU32,
     state: UnsafeCell<State>,
 }
 
@@ -399,6 +401,7 @@ impl Domain {
             pressure_port: SpinLock::new(None),
             login_grant: SpinLock::new(None),
             partition: AtomicU16::new(0),
+            flags: AtomicU32::new(0),
             state: UnsafeCell::new(State::new()),
         }
     }
@@ -432,6 +435,11 @@ static WAKES_ENDED: AtomicU64 = AtomicU64::new(0);
 
 /// Serialises create, join and leave.
 static LIFECYCLE: SpinLock<()> = SpinLock::new(());
+
+/// [`Domain::flags`]: the row declared the Domain a security boundary
+/// (`TaskSpec::security_boundary`). Stored and reported; the kernel acts on it
+/// nowhere yet.
+const FLAG_SECURITY_BOUNDARY: u32 = 1;
 
 /// Table index of `key` (what the capability store indexes its tables by).
 #[inline(always)]
@@ -529,6 +537,7 @@ pub fn create_child(parent: Key) -> Option<Key> {
         d.partition.store(get(parent).map_or(0, |p| p.partition.load(Ordering::Relaxed)), Ordering::Relaxed);
         *d.pressure_port.lock() = None;
         *d.login_grant.lock() = None;
+        d.flags.store(0, Ordering::Relaxed);
         d.parent.store(NONE, Ordering::Relaxed);
         d.depth.store(0, Ordering::Relaxed);
         if let Some(p) = get(parent) {
@@ -1241,6 +1250,7 @@ pub struct Info {
     pub depth: u8,
     pub owner_root: u32,
     pub partition_id: u16,
+    pub security_boundary: bool,
     pub vm: Option<u32>,
     pub measurement: [u8; 32],
 }
@@ -1253,6 +1263,7 @@ pub fn info(key: Key) -> Option<Info> {
         depth: d.depth.load(Ordering::Acquire),
         owner_root: s.owner_root,
         partition_id: d.partition.load(Ordering::Relaxed),
+        security_boundary: d.flags.load(Ordering::Relaxed) & FLAG_SECURITY_BOUNDARY != 0,
         vm: s.vm,
         measurement: s.measurement,
     })
@@ -1306,6 +1317,34 @@ pub fn partition_of(key: Key) -> u16 {
         return 0;
     }
     DOMAINS.get(index(key)).map_or(0, |d| d.partition.load(Ordering::Relaxed))
+}
+
+/// Mark the domain `key` names as a security boundary (or not), from its row.
+pub fn set_security_boundary(key: Key, on: bool) {
+    if let Some(d) = get(key) {
+        if on {
+            d.flags.fetch_or(FLAG_SECURITY_BOUNDARY, Ordering::Relaxed);
+        } else {
+            d.flags.fetch_and(!FLAG_SECURITY_BOUNDARY, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Is `key` a Domain a `Cap<Domain>` may still name? The key's generation
+/// is compared, so a handle to a Domain that ended answers `false`, and so
+/// does one whose slot another Domain has taken since.
+pub fn held(key: Key) -> bool {
+    get(key).is_some()
+}
+
+/// The key of the live Domain in table slot `index`, [`NONE`] for a free one:
+/// what a resolver that ignored the generation would take a handle to name
+/// (canary `domain-cap-no-gen-check-canary`, `azos_syscall::domain_cap`).
+#[cfg(feature = "domain-cap-no-gen-check-canary")]
+pub fn key_at(index: usize) -> Key {
+    DOMAINS.get(index).filter(|d| d.live.load(Ordering::Acquire) != 0).map_or(NONE, |d| {
+        (d.gen.load(Ordering::Acquire) << INDEX_BITS) | index as u32
+    })
 }
 
 /// Record the DICE measurement of the image a domain started from.

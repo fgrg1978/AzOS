@@ -44,12 +44,13 @@ mod cap_tests {
     ];
 
     /// Every named type (kind and class) the kernel's tables hold.
-    const ALL_TYPES: [CapType; 11] = [
+    const ALL_TYPES: [CapType; 12] = [
         ty::ENDPOINT,
         ty::PORT,
         ty::SHM,
         ty::IORING,
         ty::TASK,
+        ty::DOMAIN,
         ty::FILE,
         ty::LAUNCH,
         ty::SOCKET,
@@ -909,7 +910,9 @@ mod ushell_blocks {
             r.check_shape().is_err()
         };
         assert!(bad(&|r| r.version = 1), "version 1 had no entry kind");
-        assert!(bad(&|r| r.version = 3));
+        assert!(bad(&|r| r.version = 2), "version 2 had no out word");
+        assert!(bad(&|r| r.version = 4));
+        assert!(bad(&|r| r.domain_cap = 1), "the out word is zero on the way in");
         assert!(bad(&|r| r.flags = SPAWN_F_MAP_TASK_PAGE), "the vDSO flag is reserved, refused");
         assert!(!bad(&|r| r.flags = SPAWN_F_CONSOLE_IN), "wave 13: the console lend is a known flag");
         assert!(!bad(&|r| r.flags = SPAWN_F_USER), "console login: the user session is a known flag");
@@ -991,7 +994,7 @@ mod ushell_blocks {
     #[test]
     fn flag_and_limit_values() {
         assert_eq!(MOVE_CONSOLE, u32::MAX);
-        assert_eq!((MOVE_KIND_FD, MOVE_KIND_ENDPOINT, MOVE_F_OFFER, SPAWN_REQ_VERSION), (0, 1, 0x100, 2));
+        assert_eq!((MOVE_KIND_FD, MOVE_KIND_ENDPOINT, MOVE_F_OFFER, SPAWN_REQ_VERSION), (0, 1, 0x100, 3));
         assert_eq!((KILL_REQUEST, KILL_FORCE, KILL_SUBTREE), (1, 2, 1));
         assert_eq!(KILL_MAX_ANCESTRY, 8);
         assert_eq!((SPAWN_F_DIE_WITH_PARENT, SPAWN_F_MAP_TASK_PAGE, SPAWN_F_USER), (1, 2, 8));

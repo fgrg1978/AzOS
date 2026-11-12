@@ -45,6 +45,9 @@ spec-end-any-wheel-canary = []
 spec-replay-holder-canary = []
 # The kernel's ring-3 IOMMU reuse rule broken to empty-only
 # (`behind_an_iommu_a_binding_ends_freed_and_the_device_binds_again` goes red).
+# `domain.rs` (pulled by the sched shim) resolves a Domain handle by its slot alone
+# (`domain_cap.rs`: `a_handle_does_not_outlive_its_domain_or_name_the_next` goes red).
+domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
 ring3-reuse-canary = ["azos_dma/ring3-reuse-canary"]
 # `dma_bind.rs`'s canary: a device no IOMMU confines is given memory anyway
 # (`an_unconfined_device_is_refused_without_the_acceptance` goes red).

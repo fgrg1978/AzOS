@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! `Cap<Domain>`: the handle a spawn gives its caller for the child's Domain
+//! (`ty::DOMAIN`, Kconfig `DOMAIN_CAP`) and the ops behind it.
+//!
+//! The handle's resource is the Domain's key, so it resolves only while that
+//! Domain is the one the key names ([`azos_sched::domain::held`]): a Domain
+//! that ended answers `Stale`, and so does a slot another Domain has taken
+//! since. Holding the handle with the right rights is the whole authority: no
+//! ancestry is looked at.
+
+use azos_abi::cap::{ty, CapHandle, CapPerms};
+use azos_abi::error::Errno;
+use azos_abi::invoke::{DOMAIN_INFO, DOMAIN_INFO_F_SECURITY_BOUNDARY};
+use azos_ipc::cap::{targets, Cap, CapError};
+use azos_sched::domain::{self, Key};
+
+use crate::invoke::{errno_cap, Call};
+
+/// Give `me` a handle to the Domain of the task `child` (`READ | WRITE`, no
+/// `DUP`, no `TRANSFER`: a handle is lent by a derive the parent chooses to
+/// make). `None` when the build has no Domain handles, `child` has no Domain
+/// or `me`'s table is full.
+pub(crate) fn mint(me: u32, child: u32) -> Option<CapHandle> {
+    if !azos_limits::DOMAIN_CAP {
+        return None;
+    }
+    let key = azos_sched::idx_for_tid(child).map_or(domain::NONE, azos_sched::task_domain);
+    if key == domain::NONE {
+        return None;
+    }
+    azos_ipc::cap_store::grant::<targets::Domain>(me, CapPerms::RW, key).map(|c| c.raw())
+}
+
+/// The Domain the handle `raw` names in `tid`'s table, with `need` rights, for
+/// the op `op`. The refusal is the errno, recorded as a typed denial.
+pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key, i64> {
+    let cap: Cap<targets::Domain> = Cap::from_raw(CapHandle::from_raw(raw));
+    let r = azos_ipc::cap_store::read_table(tid, |t| t.get_op(cap, need, op)).unwrap_or(Err(CapError::Stale));
+    // Canary `domain-cap-no-gen-check-canary`: the handle names its slot, whoever holds it now.
+    #[cfg(feature = "domain-cap-no-gen-check-canary")]
+    let r = r.map(|key| domain::key_at(domain::index(key)));
+    let e = match r {
+        Ok(key) if domain::held(key) => return Ok(key),
+        Ok(_) => CapError::Stale,
+        Err(e) => e,
+    };
+    crate::handlers::note_typed_denial_for(tid, ty::DOMAIN, e);
+    Err(errno_cap(e))
+}
+
+/// `SYS_CAP_CLOSE` of a Domain handle: the slot is let go. The Domain itself
+/// is untouched (closing is not stopping), and a handle to a Domain that has
+/// ended is closed like any other.
+pub(crate) fn close(raw: CapHandle) -> i64 {
+    let tid = azos_sched::current_task_tid();
+    let closed = azos_ipc::cap_store::with_table(tid, |t| {
+        t.peek_stored(raw).is_some_and(|(kind, _, _)| kind == ty::DOMAIN) && t.delete_raw(raw)
+    });
+    if closed == Some(true) {
+        return 0;
+    }
+    crate::handlers::note_typed_denial_for(tid, ty::DOMAIN, CapError::Stale);
+    Errno::ECAPSTALE.to_syscall_ret()
+}
+
+/// The ops on a `ty::DOMAIN` handle.
+pub(crate) fn domain_op(c: &mut Call) -> i64 {
+    if !azos_limits::DOMAIN_CAP {
+        return Errno::ENOSYS.to_syscall_ret();
+    }
+    let need = match c.op {
+        DOMAIN_INFO => CapPerms::READ,
+        _ => return Errno::EINVAL.to_syscall_ret(),
+    };
+    let key = match resolve(c.tid, c.handle, need, c.op) {
+        Ok(k) => k,
+        Err(e) => return e,
+    };
+    let Some(i) = domain::info(key) else { return Errno::ECAPSTALE.to_syscall_ret() };
+    let (used, limit) = domain::used_limit(key);
+    let flags = if i.security_boundary { DOMAIN_INFO_F_SECURITY_BOUNDARY } else { 0 };
+    c.rep[..4].copy_from_slice(&[
+        u64::from(i.live) | u64::from(i.depth) << 32,
+        u64::from(used) | u64::from(limit) << 32,
+        flags | u64::from(i.partition_id) << 32,
+        u64::from(i.owner_root),
+    ]);
+    c.nrep = 4;
+    0
+}

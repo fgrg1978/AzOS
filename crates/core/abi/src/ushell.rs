@@ -12,8 +12,10 @@
 // ── SYS_SPAWN_EX ──────────────────────────────────────────────────────
 
 /// The one `SpawnReq` version this kernel accepts. Version 2: a move-list
-/// entry says what it hands over ([`Move::kind`]).
-pub const SPAWN_REQ_VERSION: u32 = 2;
+/// entry says what it hands over ([`Move::kind`]). Version 3: the block is
+/// in/out, the kernel writes the child's Domain handle into
+/// [`SpawnReq::domain_cap`].
+pub const SPAWN_REQ_VERSION: u32 = 3;
 
 /// `SpawnReq::flags`: when the caller exits, the kernel force-stops this child
 /// (signal 1) by the same path `SYS_ALERT` takes.
@@ -114,7 +116,7 @@ impl Move {
     }
 }
 
-/// The `SYS_SPAWN_EX` request block (version 2).
+/// The `SYS_SPAWN_EX` request block (version 3).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpawnReq {
@@ -138,8 +140,12 @@ pub struct SpawnReq {
     pub cwd_ptr: u64,
     /// Entries used in `moves`.
     pub nmoves: u32,
-    /// Zero.
-    pub _pad: u32,
+    /// Zero in; out, the handle of the child's Domain (`ty::DOMAIN`, `READ |
+    /// WRITE`) when the spawn started a child and the kernel has Kconfig
+    /// DOMAIN_CAP, else 0. The kernel writes it before the child runs, so the
+    /// block must be writable memory: a read-only block is `-EFAULT` and
+    /// nothing is created.
+    pub domain_cap: u32,
     /// The move list.
     pub moves: [Move; SPAWN_MAX_MOVES],
 }
@@ -152,6 +158,9 @@ const _: () = assert!(core::mem::offset_of!(SpawnReq, argv_ptr) == 8);
 const _: () = assert!(core::mem::offset_of!(SpawnReq, env_ptr) == 24);
 const _: () = assert!(core::mem::offset_of!(SpawnReq, cwd_ptr) == 40);
 const _: () = assert!(core::mem::offset_of!(SpawnReq, nmoves) == 48);
+/// Byte offset of [`SpawnReq::domain_cap`], the one word the kernel writes back.
+pub const SPAWN_REQ_DOMAIN_CAP_OFFSET: usize = 52;
+const _: () = assert!(core::mem::offset_of!(SpawnReq, domain_cap) == SPAWN_REQ_DOMAIN_CAP_OFFSET);
 const _: () = assert!(core::mem::offset_of!(SpawnReq, moves) == 56);
 
 /// Why a [`SpawnReq`] is malformed, before any handle or file is looked at.
@@ -168,7 +177,7 @@ impl SpawnReq {
     /// Check everything that does not need user memory or a capability table.
     pub fn check_shape(&self) -> Result<(), SpawnReqError> {
         let e = Err(SpawnReqError::Invalid);
-        if self.version != SPAWN_REQ_VERSION || self._pad != 0 {
+        if self.version != SPAWN_REQ_VERSION || self.domain_cap != 0 {
             return e;
         }
         if self.flags & !SPAWN_F_KNOWN != 0 {

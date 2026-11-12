@@ -247,6 +247,16 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
     if req.check_shape().is_err() {
         return err(Errno::EINVAL);
     }
+    // The kernel writes the child's Domain handle back (zero when the build
+    // mints none): a block that cannot be written is refused before anything
+    // is created.
+    if req_ptr != 0
+        && azos_sched::UserPtr::<u32>::new(req_ptr + azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET as u64)
+            .write(&0)
+            .is_err()
+    {
+        return err(Errno::EFAULT);
+    }
     let mut argv = [0u8; SPAWN_ARGV_MAX];
     let mut env = [0u8; SPAWN_ENV_MAX];
     let (al, el) = (req.argv_bytes as usize, req.env_bytes as usize);
@@ -303,6 +313,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
         None
     };
     let refusal = core::cell::Cell::new(0i64);
+    let domain_cap = core::cell::Cell::new(0u32);
     let rc = crate::spawn::spawn_path_ex(
         &path_buf[..path_len],
         &mut |image: &str, digest: &[u8; 32]| {
@@ -450,6 +461,18 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
             if spawned_by_manager(me) {
                 azos_sched::scheduler::set_managed(ctid, me);
             }
+            // The child's Domain handle, last: nothing above can refuse after
+            // it is minted, so a spawn refused late mints nothing.
+            if req_ptr != 0 && azos_limits::DOMAIN_CAP {
+                match crate::domain_cap::mint(me, ctid) {
+                    Some(h) => domain_cap.set(h.as_raw()),
+                    None => {
+                        plan.undo(me, ctid);
+                        refusal.set(err(Errno::EMFILE));
+                        return false;
+                    }
+                }
+            }
             // The console program, Linux: it reads the console, so console
             // input is claimed for it and lent to it before it runs.
             if console.is_some() && child.is_linux() {
@@ -466,19 +489,37 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
             true
         },
     );
+    let hand_over = |started: bool| {
+        let h = domain_cap.get();
+        if h == 0 {
+            return;
+        }
+        let at = req_ptr + azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET as u64;
+        if !started || azos_sched::UserPtr::<u32>::new(at).write(&h).is_err() {
+            let _ = crate::domain_cap::close(CapHandle::from_raw(h));
+        }
+    };
     match rc {
         crate::spawn::SpawnEx::Started(tid) => {
+            hand_over(true);
             if let Some(f) = SPAWN_EX_HOOK.get() {
                 f(&path_buf[..path_len], tid as u32);
             }
             tid as i64
         }
         crate::spawn::SpawnEx::Refused => {
+            hand_over(false);
             crate::handlers::record_exec_refused(SPAWN_REFUSED_ACTION_NO_LAUNCH, 0);
             refusal.get()
         }
-        crate::spawn::SpawnEx::Aborted => refusal.get(),
-        crate::spawn::SpawnEx::Failed(e) => e,
+        crate::spawn::SpawnEx::Aborted => {
+            hand_over(false);
+            refusal.get()
+        }
+        crate::spawn::SpawnEx::Failed(e) => {
+            hand_over(false);
+            e
+        }
     }
 }
 

@@ -55,6 +55,8 @@ azos_crypto = { workspace = true }
 # A descriptor that carries capability entries is served by an op, which takes words only
 # (host row: syscall-tests fuzz_invoke replay).
 invoke-desc-caps-canary = []
+# Gate canary (syscall-tests `domain_cap`): a Domain handle resolves by the Domain's slot alone.
+domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
 # Gate canary (syscall-tests `unit6_contain`): no write is exempt from
 # containment, the companion link's included
 # (`a_contained_engine_writes_only_its_companion_socket` goes red).

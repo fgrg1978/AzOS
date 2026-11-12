@@ -209,3 +209,51 @@ config CAP_WEAK
 
       n: no weak warrant is ever published and a shadow row is seeded with
       no capabilities at all (it cannot run strong).
+
+config DOMAIN_CAP
+    bool "A spawn mints a Cap<Domain> for the child: alert and narrow by handle"
+    default y if !MICRO
+    default n
+    help
+      SYS_SPAWN_EX (SpawnReq version 3) puts a handle to the child's Domain
+      (ty::DOMAIN, READ | WRITE) in the caller's capability table and writes it
+      to SpawnReq::domain_cap before the child runs. The handle is the
+      authority over that Domain and over nothing else: SYS_ALERT takes it
+      instead of a task id (the caller's ancestry is no longer the proof),
+      DOMAIN_INFO describes the Domain and DOMAIN_NARROW lowers its creation
+      limits and its frame page limit, one way, for it and every Domain beneath
+      it. A handle names a Domain by index and generation, so it answers
+      -ECAPSTALE once the Domain has ended and never names the next one that
+      takes its slot. The parent can revoke the handle it lent, and the
+      Domain's death can be watched (DOMAIN_DEATH_NOTICE).
+
+      n: spawn writes 0 into domain_cap and mints nothing, every op on class 2
+      of the Domain kind answers -ENOSYS, and so does SYS_ALERT (a build with
+      no Domain handle has no way to name a Domain to stop).
+
+      Cost: one capability slot of the caller per spawn that passes a request
+      block (closed by SYS_CAP_CLOSE, or at the caller's exit), one slot-table
+      store and a user-memory write on the spawn path; 4 B of flags per Domain
+      (MAX_TASKS). Not on AzOS-micro, which has one capability table per task
+      and no spawn.
+
+config DOMAIN_DEATH_NOTICE
+    bool "A Domain's end is a port source (PORT_SRC_DOMAIN)"
+    depends on IPC_PORT_NOTICES && DOMAIN_CAP
+    default y
+    help
+      A holder of a Cap<Domain> with READ binds it to an event port
+      (PORT_BIND, source PORT_SRC_DOMAIN) and gets one PORT_EVENT_SOURCE_GONE
+      event, code EPEERDIED, with the Domain's exit code as the event's
+      source_id, when the last member of the Domain ends. A thread's exit is not
+      the Domain's end. The event rides in the binding's own slot of the port's
+      table: it is never dropped for a full queue. Revoking or closing the
+      handle drops the binding with it. The component manager waits on the
+      port instead of polling DOMAIN_WAIT.
+
+      n: PORT_BIND of that source answers -EINVAL and the Domain's last exit
+      posts nothing.
+
+      Cost: one atomic load on the exit of a Domain's last member when nothing
+      is bound; with a binding, one scan of the port table (MAX_PORTS x
+      MAX_PORT_SOURCES slots) under its lock.

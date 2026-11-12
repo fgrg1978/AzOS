@@ -174,6 +174,7 @@ fn dispatch(c: &mut Call) -> i64 {
         t if t == ty::MMIO => crate::mmio::device_op(c),
         t if t == ty::IOPORT => crate::ioport::ioport_op(c),
         t if t == ty::NIC_QUEUE => crate::nicq::nicq_op(c),
+        t if t == ty::DOMAIN => crate::domain_cap::domain_op(c),
         t if t == ty::ENDPOINT => endpoint_op(c),
         t if t == ty::FILE || t == ty::SOCKET => node_op(c),
         t if t == ty::SHM => memobj_op(c),

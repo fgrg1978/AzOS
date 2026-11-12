@@ -14235,6 +14235,46 @@ host_job hv_host_row "mmap: many records, hv-host" a_munmap_over_more_records_th
 host_job hv_host_canary_row "mmap: many records canary" release-one-pass-canary \
     a_munmap_over_more_records_than_one_pass_cuts_takes_them_all
 host_job zpool_host_row "aspace: late store, pool on" a_store_that_outlives_its_space_leaves_the_next_space_page_alone
+# Phase 4 Domain handles (Kconfig DOMAIN_CAP, DOMAIN_DEATH_NOTICE): each behaviour runs
+# with its option on and off. The suites' own cell (SBC) has both on, so "off" is
+# the cell with the symbol cleared; a symbol the first one switches off takes its
+# dependants with it, and the row checks that the line it is about holds.
+domain_host_cfg() { # domain_host_cfg <file> <on|cap-off|death-off>
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    case "$2" in
+        cap-off) echo '# CONFIG_DOMAIN_CAP is not set' >>"$1" ;;
+        death-off) echo '# CONFIG_DOMAIN_DEATH_NOTICE is not set' >>"$1" ;;
+    esac
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) || return 1
+    case "$2" in
+        on) grep -q '^CONFIG_DOMAIN_CAP=y$' "$1" && grep -q '^CONFIG_DOMAIN_DEATH_NOTICE=y$' "$1" ;;
+        cap-off) grep -q '^# CONFIG_DOMAIN_CAP is not set$' "$1" && ! grep -q '^CONFIG_DOMAIN_DEATH_NOTICE=y$' "$1" ;;
+        death-off) grep -q '^CONFIG_DOMAIN_CAP=y$' "$1" && grep -q '^# CONFIG_DOMAIN_DEATH_NOTICE is not set$' "$1" ;;
+    esac
+}
+domain_host_row() { # <label> <suite> <on|cap-off|death-off> <test filter>
+    local out cfg="$AZOS_OUT/build/domain-host-$3.config"
+    ci_tier_skips "$1" && return 0
+    printf "  %-26s" "${1}..."
+    domain_host_cfg "$cfg" "$3" || { bad; echo "      $cfg lost its $3 line"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$2-domain-$3" \
+        host_cargo out "${REPO_ROOT}/tests/host/$2" test --release -- "$4"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "      $2 (DOMAIN $3): $4 did not pass"
+        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+domain_host_canary_row() { # <label> <suite> <feature> <test fn> [on|cap-off|death-off]
+    local cfg="$AZOS_OUT/build/domain-host-canary-${5:-on}.config"
+    ci_tier_skips "$1" && return 0
+    domain_host_cfg "$cfg" "${5:-on}" || { printf "  %-26s" "${1}..."; bad; echo "      $cfg lost its ${5:-on} line"; return; }
+    KCONFIG_CONFIG="$cfg" host_canary_row "$1" "$2" "$3" "$4"
+}
+host_job domain_host_row "domain cap: handle, DOMAIN_CAP on" syscall-tests on domain_cap::
+host_job domain_host_row "domain cap: handle, DOMAIN_CAP off" syscall-tests cap-off domain_cap::
+host_job domain_host_canary_row "domain cap: no generation check canary" syscall-tests domain-cap-no-gen-check-canary \
+    a_handle_does_not_outlive_its_domain_or_name_the_next
 host_job zpool_host_canary_row "aspace: late store key canary" as-key-no-gen-canary \
     a_store_that_outlives_its_space_leaves_the_next_space_page_alone
 # A private anonymous page's state is its object's slot and its leaf a cache of

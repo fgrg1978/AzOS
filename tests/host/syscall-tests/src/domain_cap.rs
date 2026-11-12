@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+// `Cap<Domain>` (`crates/core/syscall/src/domain_cap.rs`, Kconfig DOMAIN_CAP):
+// the handle a spawn mints for the child's Domain, and the ops behind it,
+// through `SYS_INVOKE` with the real Domain table
+// (`crates/core/sched/src/domain.rs`, which the sched shim pulls) and the real
+// capability store. `SYS_SPAWN_EX` itself is not hosted here: `mint` is what
+// its `before_release` hook calls.
+//
+// Every test states what the build without DOMAIN_CAP does and runs under both:
+// the gate has a row for each.
+//
+// **Canary.** `domain-cap-no-gen-check-canary` resolves a handle by the
+// Domain's slot alone: `a_handle_does_not_outlive_its_domain_or_name_the_next`
+// goes red.
+
+use super::harness::serial;
+use crate::dispatch::SyscallOut;
+use crate::invoke::sys_invoke;
+use azos_abi::cap::{ty, CapHandle, CapPerms};
+use azos_abi::error::Errno;
+use azos_abi::invoke::*;
+use azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET;
+use azos_ipc::cap::{targets::Domain as DomainTarget, Cap};
+use azos_sched::domain::{self, Key};
+use azos_sched::filter::SyscallFilter;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const SLOT_PARENT: usize = 52;
+const SLOT_OTHER: usize = 53;
+static NEXT_TID: AtomicU32 = AtomicU32::new(0x7b40_0001);
+
+/// A fresh task in the Domain `dom`, made the calling one.
+fn task_in(slot: usize, dom: Key) -> u32 {
+    let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
+    ipc_task_pool::shim_bind(tid, slot);
+    azos_ipc::cap_store::reset(tid);
+    azos_sched::set_current_task_tid(tid);
+    azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
+    azos_sched::shim_bind_domain(tid, dom);
+    tid
+}
+
+/// A task that exists in the Domain `dom` but is not the caller (the child).
+fn child_in(dom: Key) -> u32 {
+    let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
+    azos_sched::shim_bind_domain(tid, dom);
+    tid
+}
+
+fn done(tids: &[u32], doms: &[Key]) {
+    azos_sched::set_current_task_tid(0);
+    azos_sched::shim_unbind_domains();
+    for &t in tids {
+        azos_ipc::cap_store::reset(t);
+    }
+    for &k in doms.iter().rev() {
+        domain::leave(k);
+    }
+}
+
+fn errno(e: Errno) -> i64 {
+    e.to_syscall_ret()
+}
+
+/// `DOMAIN_INFO` on `h`: the return and the four reply words.
+fn info(h: CapHandle) -> (i64, [u64; 4]) {
+    let mut out = SyscallOut::new();
+    let rc = sys_invoke(u64::from(h.as_raw()), INVOKE_REGS | u64::from(DOMAIN_INFO), 0, 0, 0, 0, &mut out);
+    (rc, [out.regs[0], out.regs[1], out.regs[2], out.regs[3]])
+}
+
+/// **A spawn's mint puts a handle to the child's Domain in the caller's table,
+/// `READ | WRITE`, and `DOMAIN_INFO` describes that Domain.** Without
+/// DOMAIN_CAP nothing is minted and the op answers `-ENOSYS`.
+#[test]
+fn a_spawn_mints_a_handle_to_the_childs_domain_that_describes_it() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create_child(domain::NONE).unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let child = child_in(cd);
+    domain::set_security_boundary(cd, true);
+    domain::set_partition(cd, 7);
+    let Some(h) = crate::domain_cap::mint(me, child) else {
+        assert!(!azos_limits::DOMAIN_CAP, "the build mints a handle");
+        // A handle the build never minted is refused as the ENOSYS it is.
+        let forged = CapHandle::pack(ty::DOMAIN, 1, 0);
+        assert_eq!(info(forged).0, errno(Errno::ENOSYS));
+        done(&[me], &[pd, cd]);
+        return;
+    };
+    assert!(azos_limits::DOMAIN_CAP);
+    assert_eq!(CapType_of(h), ty::DOMAIN, "class 2 of the Domain kind");
+    let (rc, w) = info(h);
+    assert_eq!(rc, 0);
+    assert_eq!(w[0] & 0xFFFF_FFFF, 1, "one member");
+    assert_eq!(w[0] >> 32, 0, "a root");
+    assert_eq!(w[2] & DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_INFO_F_SECURITY_BOUNDARY, "the row's boundary bit");
+    assert_eq!(w[2] >> 32, 7, "the partition");
+    // The slot is the caller's, with the rights a parent gets and no more.
+    let perms = azos_ipc::cap_store::read_table(me, |t| t.peek_raw(h)).flatten().map(|(_, p, _)| p);
+    assert_eq!(perms, Some(CapPerms::RW));
+    done(&[me], &[pd, cd]);
+}
+
+#[allow(non_snake_case)]
+fn CapType_of(h: CapHandle) -> azos_abi::cap::CapType {
+    azos_abi::cap::CapType::from_raw(h.kind()).unwrap()
+}
+
+/// **A handle does not outlive its Domain, and the Domain that takes its slot
+/// is not the one it names.** A task with no such handle cannot describe the
+/// Domain by guessing the word.
+#[test]
+fn a_handle_does_not_outlive_its_domain_or_name_the_next() {
+    if !azos_limits::DOMAIN_CAP {
+        return;
+    }
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let child = child_in(cd);
+    let h = crate::domain_cap::mint(me, child).unwrap();
+    assert_eq!(info(h).0, 0);
+    // The Domain ends.
+    assert!(domain::leave(cd));
+    assert_eq!(info(h).0, errno(Errno::ECAPSTALE), "its Domain has ended");
+    // Another Domain takes the slot: the old handle still names the old one.
+    let next = domain::create().unwrap();
+    assert_eq!(domain::index(next), domain::index(cd), "the slot is reused");
+    assert_ne!(next, cd, "under another generation");
+    assert_eq!(info(h).0, errno(Errno::ECAPSTALE), "and the handle does not name it");
+    // A sibling that was never given the handle.
+    let other = task_in(SLOT_OTHER, next);
+    assert_eq!(info(h).0, errno(Errno::ECAPSTALE), "a task without the slot has nothing at the word");
+    azos_sched::set_current_task_tid(me);
+    // Closing a handle to a Domain that ended works like any close.
+    assert_eq!(crate::handlers::sys_close_typed(u64::from(h.as_raw())), 0);
+    assert_eq!(crate::handlers::sys_close_typed(u64::from(h.as_raw())), errno(Errno::ECAPSTALE), "and once");
+    done(&[me, other], &[pd, next]);
+}
+
+/// **The rights are the authority:** a handle without `READ` cannot describe
+/// the Domain, and closing a handle leaves the Domain alone.
+#[test]
+fn describing_a_domain_needs_read_and_closing_the_handle_leaves_it_running() {
+    if !azos_limits::DOMAIN_CAP {
+        return;
+    }
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let write_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::WRITE, cd).unwrap();
+    assert_eq!(info(write_only.raw()).0, errno(Errno::ECAPPERMS));
+    let both = crate::domain_cap::mint(me, child_in(cd)).unwrap();
+    assert_eq!(crate::handlers::sys_close_typed(u64::from(both.as_raw())), 0);
+    assert_eq!(domain::live(cd), 1, "closing is not stopping");
+    // An op the Domain kind's class 2 does not have.
+    let mut out = SyscallOut::new();
+    let other = op(azos_abi::cap::CapKind::Domain, CLASS_READ, 60);
+    assert_eq!(
+        sys_invoke(u64::from(write_only.raw().as_raw()), INVOKE_REGS | u64::from(other), 0, 0, 0, 0, &mut out),
+        errno(Errno::EINVAL)
+    );
+    done(&[me], &[pd, cd]);
+}
+
+/// **The out word the kernel writes is at the offset the ABI names, in a block
+/// a caller can write:** the offset is the one `SpawnReq` asserts.
+#[test]
+fn the_out_word_is_at_the_offset_the_block_names() {
+    let req = azos_abi::ushell::SpawnReq { domain_cap: 0xABCD, ..Default::default() };
+    let bytes: [u8; core::mem::size_of::<azos_abi::ushell::SpawnReq>()] = unsafe { core::mem::transmute(req) };
+    assert_eq!(&bytes[SPAWN_REQ_DOMAIN_CAP_OFFSET..SPAWN_REQ_DOMAIN_CAP_OFFSET + 4], &0xABCDu32.to_ne_bytes());
+}

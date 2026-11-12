@@ -390,6 +390,10 @@ pub mod invoke;
 // The `QUEUE_NICQ_*` ops `invoke` dispatches a `ty::NIC_QUEUE` handle to.
 #[path = "../../../../crates/core/syscall/src/nicq.rs"]
 pub mod nicq;
+// `mint` is called by `sys_spawn_ex`, which is not hosted here: the tests call it.
+#[path = "../../../../crates/core/syscall/src/domain_cap.rs"]
+#[allow(dead_code)]
+pub mod domain_cap;
 
 // `handlers.rs`'s `sys_fork` names `crate::natfork`. The real file
 // needs the topology and the cap store; the sched shim's
@@ -789,6 +793,12 @@ mod handlers {
     mod pledge {
         use super::*;
         include!("pledge.rs");
+    }
+
+    #[cfg(test)]
+    mod domain_cap {
+        use super::*;
+        include!("domain_cap.rs");
     }
 
     #[cfg(all(test, feature = "use-robot"))]

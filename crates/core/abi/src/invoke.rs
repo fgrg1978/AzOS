@@ -440,6 +440,18 @@ pub const DOMAIN_MPROTECT: u16 = op(CapKind::Domain, CLASS_CTL, 49);
 /// thread of a program). `-EINVAL` for an unaligned address.
 pub const DOMAIN_SET_CLEAR_TID: u16 = op(CapKind::Domain, CLASS_CTL, 50);
 
+// ── Domain: a child the caller holds (`ty::DOMAIN`) ─────────────────────────
+
+/// Describe the child Domain: four reply words. `w0` the live members (low 32
+/// bits) and the levels below its root (bits 32..40); `w1` the frame pages used
+/// (low 32) and the page limit, 0 for none (bits 32..64); `w2` the
+/// `DOMAIN_INFO_F_*` flags (low 32) and the resource partition (bits 32..48);
+/// `w3` the user root's warrant id (0: the system's). Needs `READ`.
+/// `-ECAPSTALE` once the Domain has ended.
+pub const DOMAIN_INFO: u16 = op(CapKind::Domain, CLASS_READ, 52);
+/// [`DOMAIN_INFO`]'s `w2` flag: the row declared the Domain a security boundary.
+pub const DOMAIN_INFO_F_SECURITY_BOUNDARY: u64 = 1;
+
 // ── Node: a file or a socket the caller holds ─────────────────────────────
 
 /// Read into the user buffer `w0` of `w1` bytes (clamped to 4096) from the file.

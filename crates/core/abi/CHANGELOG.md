@@ -21,6 +21,14 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Changed
 
+- Decision 6.2 of the Phase 4 design (D0 reads these as field values, not as
+  new kinds or syscall numbers): `ty::DOMAIN` is class 2 of kind `Domain`, a
+  handle to a child Domain whose resource is the Domain's key.
+  `SpawnReq` is version 3 (`SPAWN_REQ_VERSION`): the padding word is
+  `domain_cap`, zero in and out, the handle (`READ | WRITE`) the kernel mints
+  for the child; the block must be writable. Op `DOMAIN_INFO` (`READ` 52).
+  The op answers `-ENOSYS` and the word is written 0 without Kconfig
+  DOMAIN_CAP. No syscall number or capability kind is added.
 - `SpawnReq` is version 2 (`SPAWN_REQ_VERSION`): the last word of a move-list
   entry, padding before, is `Move::kind`. `MOVE_KIND_FD` (0) is the entry it
   was; `MOVE_KIND_ENDPOINT` (1) hands the child a badged endpoint call

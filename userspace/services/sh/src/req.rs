@@ -128,7 +128,7 @@ impl ReqBuilder {
             envc: self.envc as u32,
             cwd_ptr: if self.cwd_len == 0 { 0 } else { self.cwd.as_ptr() as u64 },
             nmoves: n as u32,
-            _pad: 0,
+            domain_cap: 0,
             moves,
         }
     }

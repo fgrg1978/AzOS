@@ -322,8 +322,9 @@ pub enum CapKind {
     Queue = 3,
     /// An event port.
     Port = 4,
-    /// A task: the right to see every task (class `TASK`, resource 0, `READ`),
-    /// not authority over one.
+    /// A Domain: the right to see every task (class `TASK`, resource 0, `READ`),
+    /// or a child Domain the holder created (class `DOMAIN`, resource the
+    /// Domain's key), whose rights are the authority over it.
     Domain = 5,
     /// A node of the name space: a file or a directory tree (`FILE`), a socket
     /// (`SOCKET`) or the right to start one image (`LAUNCH`).
@@ -466,6 +467,14 @@ pub mod ty {
     /// `READ`, resource `0`: the warrant of the admin introspection
     /// region.
     pub const TASK: CapType = CapType::new(CapKind::Domain, 0);
+    /// A child Domain, held by the Domain that created it (`SYS_SPAWN_EX`
+    /// mints it, `SpawnReq::domain_cap`). The resource is the Domain's key
+    /// (index and generation), so a handle outlives neither its Domain nor
+    /// the reuse of its slot. `WRITE` is the authority to stop it
+    /// (`SYS_ALERT`) and to narrow its limits (`DOMAIN_NARROW`), `READ` to
+    /// describe it (`DOMAIN_INFO`) and to watch it end (`PORT_SRC_DOMAIN`).
+    /// Class 1 of the kind is the caller's own Domain (`DOMAIN_SELF`).
+    pub const DOMAIN: CapType = CapType::new(CapKind::Domain, 2);
     /// A file descriptor (FAT32 / tmpfs / azvol) or a directory tree.
     pub const FILE: CapType = CapType::new(CapKind::Node, 0);
     /// The right to start one image with `SYS_SPAWN_EX`:

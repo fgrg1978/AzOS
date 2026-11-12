@@ -94,6 +94,8 @@ pub mod power_assert;
 pub mod devices;
 // The `QUEUE_NICQ_*` ops: a NIC queue run from ring 3 on a pair of rings.
 pub mod nicq;
+/// `Cap<Domain>`: the handle a spawn gives for the child's Domain, and its ops.
+pub mod domain_cap;
 /// Hypervisor step H1 (Kconfig HV): the `Vm` and `Vcpu` interfaces the kernel hosts.
 #[cfg(feature = "hv")]
 pub mod vm;

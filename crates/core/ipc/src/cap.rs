@@ -248,6 +248,7 @@ pub mod targets {
     target!(File,       FILE,       "File descriptor.");
     target!(Socket,     SOCKET,     "Socket descriptor.");
     target!(Task,       TASK,       "Process / task handle.");
+    target!(Domain,     DOMAIN,     "A child Domain: the authority to describe, stop, narrow and watch it.");
     // A marker type is inert on its own — it is what a `Cap<T>` is
     // parameterised by, not a grant.
     // Seeded from the topology word `"nicq.eth<N>.<queue>"` (`cap_seed`); the
