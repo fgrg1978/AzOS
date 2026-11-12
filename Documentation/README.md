@@ -74,6 +74,7 @@ and its limits. Authors start from the two templates.
 | [design/capability-model.md](design/capability-model.md) | The capability model: tables, rights, derivation and revocation. |
 | [design/durable-record-integrity.md](design/durable-record-integrity.md) | Proposal: chaining the flight recorder's files and the journal under the seclog anchor. |
 | [design/user-shell.md](design/user-shell.md) | The ring-3 shell and how a command gets the authority of its topology row. |
+| [design/actuation-freshness.md](design/actuation-freshness.md) | How a command's age is bounded before it reaches an actuator. |
 | [design/static-topology.md](design/static-topology.md) | The signed declarative topology: classes, task rows, budgets and grants. |
 | [design/supply-chain-tools.md](design/supply-chain-tools.md) | The local tools that answer what the build consumes and whether it repeats. |
 | [design/safety-coding-standard.md](design/safety-coding-standard.md) | Rules SC-1 to SC-10 for the safety and control path. |
