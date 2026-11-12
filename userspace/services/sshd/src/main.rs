@@ -516,6 +516,9 @@ struct Spawner {
     /// The kernel's `keys` endpoint, which arms the grant to start a command as the user.
     keys: u32,
     tid: u32,
+    /// The command's Domain handle (`SYS_ALERT` stops a Domain), closed once
+    /// the command is over; 0 for none.
+    domain: u32,
     /// The pipe ends this task keeps: the command's stdin (write) and
     /// stdout/stderr (read).
     stdin: Option<u32>,
@@ -530,12 +533,16 @@ struct Spawner {
 
 impl Spawner {
     const fn new(keys: u32) -> Self {
-        Self { keys, tid: 0, stdin: None, stdout: None, held: [None; 2], status: None }
+        Self { keys, tid: 0, domain: 0, stdin: None, stdout: None, held: [None; 2], status: None }
     }
 
     /// Give up the ends the command is done with. Its output end stays: what
     /// it wrote before it exited is still to be read.
     fn release_input(&mut self) {
+        if self.domain != 0 {
+            let _ = sys::close_typed(self.domain);
+            self.domain = 0;
+        }
         for t in self.held.iter_mut().chain([&mut self.stdin]) {
             if let Some(t) = t.take() {
                 let _ = sys::pipe::close(t);
@@ -623,7 +630,7 @@ impl Runner for Spawner {
         // runs): the kernel arms the one-shot grant for the user this task let
         // in, and the spawn spends it.
         let user_session = azos_limits::SSHD_USER_SESSION;
-        let mut flags = sys::SPAWN_F_DIE_WITH_PARENT;
+        let mut flags = sys::SPAWN_F_DIE_WITH_PARENT | sys::SPAWN_F_DOMAIN_CAP;
         if user_session {
             if sys::dev::keys_login_grant(self.keys, user).is_err() {
                 close_all();
@@ -631,8 +638,8 @@ impl Runner for Spawner {
             }
             flags |= azos_abi::ushell::SPAWN_F_USER;
         }
-        let r = rb.finish(flags);
-        let tid = sys::spawn_ex(&image[..il + 1], Some(&r));
+        let mut r = rb.finish(flags);
+        let tid = sys::spawn_ex(&image[..il + 1], Some(&mut r));
         if tid <= 0 {
             if user_session {
                 // The grant is spent only once the spawn gets that far.
@@ -648,6 +655,7 @@ impl Runner for Spawner {
         let _ = sys::pipe::set_nonblock(stdout[0], true);
         self.release();
         self.tid = tid as u32;
+        self.domain = r.domain_cap;
         self.stdin = Some(stdin[1]);
         self.stdout = Some(stdout[0]);
         self.held = [Some(stdin[0]), Some(stdout[1])];
@@ -702,7 +710,7 @@ impl Runner for Spawner {
     fn stop(&mut self, force: bool) {
         if self.tid != 0 && self.status.is_none() {
             let how = if force { sys::KILL_FORCE } else { sys::KILL_REQUEST };
-            let _ = sys::task_kill(self.tid, how, SIGINT, sys::KILL_SUBTREE);
+            let _ = sys::domain_alert(self.domain, how, SIGINT, sys::KILL_SUBTREE);
         }
     }
 }

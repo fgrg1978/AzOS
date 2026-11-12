@@ -2811,9 +2811,12 @@ fn k_kill_blocked(block: fn()) -> isize {
         return -2;
     }
     sys::sleep(K_SETTLE_MS);
-    if sys::task_kill(pid as u32, sys::KILL_FORCE, K_SIGNO, 0) < 0 {
+    // A forked child has no handle from its spawn: the parent is given one.
+    let dom = sys::domain_child_cap(pid as u32);
+    if dom < 0 || sys::domain_alert(dom as u32, sys::KILL_FORCE, K_SIGNO, 0) < 0 {
         return -3;
     }
+    let _ = sys::close_typed(dom as u32);
     match reap_within(pid as u32, K_REAP_MS) {
         Some(st) => st as isize,
         None => -1,

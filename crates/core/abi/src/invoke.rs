@@ -452,6 +452,17 @@ pub const DOMAIN_INFO: u16 = op(CapKind::Domain, CLASS_READ, 52);
 /// [`DOMAIN_INFO`]'s `w2` flag: the row declared the Domain a security boundary.
 pub const DOMAIN_INFO_F_SECURITY_BOUNDARY: u64 = 1;
 
+/// Mint a handle (`ty::DOMAIN`, `READ | WRITE`) to the Domain of the task `w0`,
+/// a descendant of the caller (its parent chain, at most 8 steps) that no
+/// `SPAWN_F_DOMAIN_CAP` spawn gave a handle for: a child it forked, an orphan
+/// it adopted. Returns the handle. The relationship is the authority to be
+/// given the handle once; `SYS_ALERT` and the Domain ops then take the
+/// handle, which can be closed, revoked and lent narrower like any other. A
+/// task that is not a live descendant of another Domain is `-ESRCH`, so a task
+/// cannot probe TIDs; `-EMFILE` when the table is full; `-ENOSYS` without
+/// Kconfig `DOMAIN_CAP`. On the caller's own Domain handle (`DOMAIN_SELF`).
+pub const DOMAIN_CHILD_CAP: u16 = op(CapKind::Domain, CLASS_CTL, 54);
+
 // ── Node: a file or a socket the caller holds ─────────────────────────────
 
 /// Read into the user buffer `w0` of `w1` bytes (clamped to 4096) from the file.

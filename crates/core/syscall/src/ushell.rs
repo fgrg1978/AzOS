@@ -247,10 +247,11 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
     if req.check_shape().is_err() {
         return err(Errno::EINVAL);
     }
-    // The kernel writes the child's Domain handle back (zero when the build
-    // mints none): a block that cannot be written is refused before anything
-    // is created.
+    // A request for the child's Domain handle is answered in the block (zero
+    // when the build mints none): a block that cannot be written is refused
+    // before anything is created.
     if req_ptr != 0
+        && req.flags & azos_abi::ushell::SPAWN_F_DOMAIN_CAP != 0
         && azos_sched::UserPtr::<u32>::new(req_ptr + azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET as u64)
             .write(&0)
             .is_err()
@@ -463,7 +464,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
             }
             // The child's Domain handle, last: nothing above can refuse after
             // it is minted, so a spawn refused late mints nothing.
-            if req_ptr != 0 && azos_limits::DOMAIN_CAP {
+            if flags & azos_abi::ushell::SPAWN_F_DOMAIN_CAP != 0 && azos_limits::DOMAIN_CAP {
                 match crate::domain_cap::mint(me, ctid) {
                     Some(h) => domain_cap.set(h.as_raw()),
                     None => {
@@ -575,37 +576,21 @@ fn console_lender(me: u32) -> Option<u32> {
 
 // ── SYS_ALERT ─────────────────────────────────────────────────────
 
-/// `SYS_ALERT`: see `azos_abi::syscall_nr::SYS_ALERT`.
-pub fn sys_task_kill(tid: u64, how: u64, signo: u64, flags: u64) -> i64 {
+/// `SYS_ALERT`: see `azos_abi::syscall_nr::SYS_ALERT`. The first argument is a
+/// `ty::DOMAIN` handle with `WRITE`; the caller's ancestry is not looked at.
+pub fn sys_task_kill(handle: u64, how: u64, signo: u64, flags: u64) -> i64 {
     if (how != KILL_REQUEST && how != KILL_FORCE) || signo == 0 || signo > KILL_SIGNO_MAX
         || flags & !KILL_SUBTREE != 0
     {
         return err(Errno::EINVAL);
     }
-    let Ok(target) = u32::try_from(tid) else { return err(Errno::ESRCH) };
     let me = azos_sched::current_task_tid();
-    if target == me {
-        return err(Errno::EINVAL);
-    }
-    // Absent and not-a-descendant answer alike: a task cannot probe TIDs.
-    if !azos_sched::scheduler::task_is_ancestor(me, target) {
-        return err(Errno::ESRCH);
-    }
-    let force = how == KILL_FORCE;
-    let mut n = 0i64;
-    if flags & KILL_SUBTREE != 0 {
-        let mut below = [0u32; 32];
-        let found = azos_sched::scheduler::descendants_of(target, &mut below);
-        for &t in &below[..found.min(below.len())] {
-            if azos_sched::scheduler::task_stop(t, force, signo as u8) {
-                n += 1;
-            }
-        }
-    }
-    if azos_sched::scheduler::task_stop(target, force, signo as u8) {
-        n += 1;
-    }
-    if n == 0 { err(Errno::ESRCH) } else { n }
+    let key = match crate::domain_cap::resolve_alert(me, handle) {
+        Ok(k) => k,
+        Err(e) => return e,
+    };
+    let n = azos_sched::scheduler::domain_stop(key, flags & KILL_SUBTREE != 0, how == KILL_FORCE, signo as u8);
+    if n == 0 { err(Errno::ESRCH) } else { n as i64 }
 }
 
 /// Is `tid` the component manager (the task of its topology row)?

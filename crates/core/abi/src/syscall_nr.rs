@@ -367,15 +367,18 @@ pub const SYS_THREAD_EXIT: u64 = 7;
 /// Foundational case 1 (protection: only the kernel can tear a domain down).
 pub const SYS_EXIT: u64 = 8;
 
-/// `SYS_ALERT` — `a0 = tid`, `a1 = how` (`KILL_REQUEST` | `KILL_FORCE`),
-/// `a2 = signo` (1..=31), `a3 = flags` (`KILL_SUBTREE`). Tell a task of the
-/// caller's own descendants to stop. The caller must be an ANCESTOR of `tid`
-/// (parent chain, at most 8 steps); anything else, absent included, is
-/// `-ESRCH`; self is `-EINVAL`. A request wakes the target's interruptible
-/// waits with `-EINTR`; force also ends it at its next return to user mode (or
-/// at that wake) with exit code `128 + signo`, by the path a user-mode fault
-/// takes, never inside a syscall. Returns how many tasks were signalled (at
-/// least 1).
+/// `SYS_ALERT` — `a0 = domain` (a `ty::DOMAIN` handle with `WRITE`, the one
+/// `SpawnReq::domain_cap` gives), `a1 = how` (`KILL_REQUEST` | `KILL_FORCE`),
+/// `a2 = signo` (1..=31), `a3 = flags` (`KILL_SUBTREE`). Tell every task of
+/// that Domain to stop (with `KILL_SUBTREE`, of every Domain beneath it too).
+/// Holding the handle is the whole authority: no ancestry is looked at. A word
+/// that is no live handle of the caller is `-ECAPSTALE`, a handle without
+/// `WRITE` `-ECAPPERMS`, the caller's own Domain `-EINVAL`, a Domain with no
+/// task to stop `-ESRCH`, and a build without Kconfig `DOMAIN_CAP` `-ENOSYS`.
+/// A request wakes the targets' interruptible waits with `-EINTR`; force also
+/// ends each at its next return to user mode (or at that wake) with exit code
+/// `128 + signo`, by the path a user-mode fault takes, never inside a
+/// syscall. Returns how many tasks were signalled (at least 1).
 ///
 /// Foundational case 1 (authority: a forced kill of another task).
 pub const SYS_ALERT: u64 = 9;

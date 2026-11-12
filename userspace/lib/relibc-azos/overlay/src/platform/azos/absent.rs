@@ -33,10 +33,10 @@ impl PalSignal for Sys {
         nosys()
     }
 
-    /// A signal is a stop request to a descendant: `SYS_ALERT` asks it to stop
-    /// (`KILL_REQUEST`, the signal number riding along) and `SIGKILL` forces
-    /// it. The alert has no probe form, so signal 0 and process groups are
-    /// refused.
+    /// A signal is a stop request to a child this process spawned: `SYS_ALERT`
+    /// asks its Domain to stop (`KILL_REQUEST`, the signal number riding along)
+    /// and `SIGKILL` forces it. The alert has no probe form, so signal 0 and
+    /// process groups are refused.
     fn kill(pid: pid_t, sig: c_int) -> Result<()> {
         let how = match sig {
             s if s == SIGKILL as c_int => azos_libsys::KILL_FORCE,
@@ -46,7 +46,9 @@ impl PalSignal for Sys {
         if pid <= 0 {
             return nosys();
         }
-        match check(azos_libsys::task_kill(pid as u32, how, sig as u64, 0))? {
+        // Only a child this process spawned and has not reaped has a handle.
+        let Some(domain) = super::proc::child_domain(pid) else { return Err(Errno(ESRCH)) };
+        match check(azos_libsys::domain_alert(domain, how, sig as u64, 0))? {
             0 => Err(Errno(ESRCH)),
             _ => Ok(()),
         }

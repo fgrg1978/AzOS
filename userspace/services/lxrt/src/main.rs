@@ -146,10 +146,18 @@ impl Native for Sys {
         r
     }
     fn waitpid(&self, tid: u32, code: &mut i32) -> i64 {
-        sys::waitpid(tid, code as *mut i32) as i64
+        let r = sys::waitpid(tid, code as *mut i32);
+        if r > 0 {
+            forget_child(r as u32);
+        }
+        r as i64
     }
     fn wait_block(&self, tid: u32, code: &mut i32) -> i64 {
-        sys::wait_for(tid, code as *mut i32, azos_abi::invoke::WAIT_FOREVER) as i64
+        let r = sys::wait_for(tid, code as *mut i32, azos_abi::invoke::WAIT_FOREVER);
+        if r > 0 {
+            forget_child(r as u32);
+        }
+        r as i64
     }
     fn exit(&self, code: i32) -> ! {
         sys::exit(code)
@@ -178,7 +186,20 @@ impl Native for Sys {
         sys::futex_unlock_pi_addr(addr as usize) as i64
     }
     fn alert(&self, tid: u32, signo: u32) -> i64 {
-        sys::task_kill(tid, azos_abi::ushell::KILL_REQUEST | azos_abi::ushell::KILL_FORCE, u64::from(signo), 0) as i64
+        let known = CHILDREN.lock().iter().find(|c| c.0 == tid).map(|c| c.1);
+        let handle = match known {
+            Some(h) => h,
+            // A child this process forked: no spawn gave a handle for it.
+            None => {
+                let h = sys::domain_child_cap(tid);
+                if h < 0 {
+                    return h as i64;
+                }
+                hold_child(tid, h as u32);
+                h as u32
+            }
+        };
+        sys::domain_alert(handle, azos_abi::ushell::KILL_REQUEST | azos_abi::ushell::KILL_FORCE, u64::from(signo), 0) as i64
     }
     fn sigreturn_code(&self) -> u64 {
         lxrt_sigreturn as *const () as usize as u64
@@ -224,12 +245,14 @@ impl Native for Sys {
     // kernel counts the end the image's fd position names: a read end only on
     // fd 0, a write end on 1..), the files are moved.
     fn spawn_image(&self, img: &azos_linux_rt::SpawnImage) -> i64 {
-        use azos_abi::ushell::{Move, SpawnReq, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_F_DIE_WITH_PARENT, SPAWN_REQ_VERSION};
+        use azos_abi::ushell::{
+            Move, SpawnReq, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION,
+        };
         let mut req = SpawnReq {
             version: SPAWN_REQ_VERSION,
             // A signal that ends this process (it is the pid the caller's parent
             // knows) ends the image with it.
-            flags: SPAWN_F_DIE_WITH_PARENT,
+            flags: SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP,
             argv_ptr: if img.argv.is_empty() { 0 } else { img.argv.as_ptr() as u64 },
             argv_bytes: img.argv.len() as u32,
             argc: img.argc,
@@ -259,7 +282,11 @@ impl Native for Sys {
             req.moves[n] = Move { child_fd: fd as u32, handle, perms: 0, kind: MOVE_KIND_FD };
             req.nmoves += 1;
         }
-        sys::spawn_ex(img.path, Some(&req)) as i64
+        let tid = sys::spawn_ex(img.path, Some(&mut req));
+        if tid > 0 && req.domain_cap != 0 {
+            hold_child(tid as u32, req.domain_cap);
+        }
+        tid as i64
     }
     fn resume_with_thread_pointer(&self, frame: &ForeignFrame, tp: u64) -> i64 {
         #[cfg(target_arch = "x86_64")]
@@ -399,6 +426,35 @@ extern "C" fn lxrt_thread_start(_zero: u64, _stack: u64, start: u64) -> ! {
 }
 
 static RT: Runtime<Sys> = Runtime::new(Sys);
+
+/// The Domain handle of each child this process spawned or forked and has not
+/// reaped, by TID: a stop (`SYS_ALERT`) names a Domain. A forked child's is
+/// asked for at the first stop. A full table remembers none, and the next stop
+/// asks again.
+static CHILDREN: sys::Lock<[(u32, u32); 16]> = sys::Lock::new([(0, 0); 16]);
+
+/// Remember the handle of the child `tid`.
+fn hold_child(tid: u32, handle: u32) {
+    let mut t = CHILDREN.lock();
+    match t.iter_mut().find(|c| c.0 == 0) {
+        Some(slot) => *slot = (tid, handle),
+        None => {
+            drop(t);
+            let _ = sys::close_typed(handle);
+        }
+    }
+}
+
+/// The child `tid` was reaped: its handle is let go.
+fn forget_child(tid: u32) {
+    let mut t = CHILDREN.lock();
+    if let Some(slot) = t.iter_mut().find(|c| c.0 == tid) {
+        let handle = slot.1;
+        *slot = (0, 0);
+        drop(t);
+        let _ = sys::close_typed(handle);
+    }
+}
 
 // The two entries. `_start`: the kernel starts the process here, `sp` at the
 // Linux initial stack. `lxrt_trap_entry`: the kernel reflects a trap here with

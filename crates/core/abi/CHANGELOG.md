@@ -25,10 +25,16 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   new kinds or syscall numbers): `ty::DOMAIN` is class 2 of kind `Domain`, a
   handle to a child Domain whose resource is the Domain's key.
   `SpawnReq` is version 3 (`SPAWN_REQ_VERSION`): the padding word is
-  `domain_cap`, zero in and out, the handle (`READ | WRITE`) the kernel mints
-  for the child; the block must be writable. Op `DOMAIN_INFO` (`READ` 52).
+  `domain_cap`, zero in; with the new flag `SPAWN_F_DOMAIN_CAP` (16) it is
+  the handle (`READ | WRITE`) the kernel mints for the child, and the block
+  must be writable. Op `DOMAIN_INFO` (`READ` 52).
   The op answers `-ENOSYS` and the word is written 0 without Kconfig
-  DOMAIN_CAP. No syscall number or capability kind is added.
+  DOMAIN_CAP. `SYS_ALERT`'s first argument is a `ty::DOMAIN` handle (`WRITE`)
+  instead of a task id: the TID form is removed for native callers, and
+  `libsys::task_kill` is `domain_alert`. Op `DOMAIN_CHILD_CAP` (`CTL` 54, on
+  `DOMAIN_SELF`) gives a parent a handle to a descendant it did not spawn with
+  one (a forked child, an adopted orphan), by the ancestry rule the TID form
+  used. No syscall number or capability kind is added.
 - `SpawnReq` is version 2 (`SPAWN_REQ_VERSION`): the last word of a move-list
   entry, padding before, is `Move::kind`. `MOVE_KIND_FD` (0) is the entry it
   was; `MOVE_KIND_ENDPOINT` (1) hands the child a badged endpoint call

@@ -2943,6 +2943,24 @@ pub fn descendants_of(root: u32, out: &mut [u32]) -> usize {
     n
 }
 
+/// Ask every live task of the Domain `key` names to stop ([`task_stop`]), and
+/// with `subtree` every task of every Domain beneath it; the tasks of the
+/// caller's own Domain are never stopped by it. Returns how many tasks were
+/// signalled. A bounded scan of the task table.
+pub fn domain_stop(key: crate::domain::Key, subtree: bool, force: bool, signo: u8) -> usize {
+    let own = task_domain(idx_for_tid(current_task_tid()).unwrap_or(usize::MAX));
+    let mut n = 0;
+    for idx in 0..MAX_TASKS {
+        let Some(tid) = tid_for_idx(idx) else { continue };
+        let dom = task_domain(idx);
+        let hit = if subtree { crate::domain::within(dom, key) } else { dom == key };
+        if hit && dom != own && task_stop(tid, force, signo) {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// End a child its creator refused before it ran a user instruction (a fork
 /// whose setup failed): it is stopped, and it leaves no exit notice, so no
 /// `wait` of its parent presents it.

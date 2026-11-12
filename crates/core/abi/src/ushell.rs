@@ -13,8 +13,8 @@
 
 /// The one `SpawnReq` version this kernel accepts. Version 2: a move-list
 /// entry says what it hands over ([`Move::kind`]). Version 3: the block is
-/// in/out, the kernel writes the child's Domain handle into
-/// [`SpawnReq::domain_cap`].
+/// in/out for a request with [`SPAWN_F_DOMAIN_CAP`]: the kernel writes
+/// the child's Domain handle into [`SpawnReq::domain_cap`].
 pub const SPAWN_REQ_VERSION: u32 = 3;
 
 /// `SpawnReq::flags`: when the caller exits, the kernel force-stops this child
@@ -40,8 +40,14 @@ pub const SPAWN_F_CONSOLE_IN: u32 = 4;
 /// user's root (`owner_root`). Without a live grant the spawn is refused with
 /// `-EACCES` and nothing starts.
 pub const SPAWN_F_USER: u32 = 8;
+/// `SpawnReq::flags`: put a handle to the child's Domain (`ty::DOMAIN`, `READ |
+/// WRITE`) in the caller's table and write it to [`SpawnReq::domain_cap`]
+/// before the child runs. It is a capability slot of the caller until the
+/// caller closes it, so a spawner asks for one only when it will stop, narrow
+/// or watch the child. Without Kconfig `DOMAIN_CAP` the word is written 0.
+pub const SPAWN_F_DOMAIN_CAP: u32 = 16;
 /// Every flag this kernel implements.
-pub const SPAWN_F_KNOWN: u32 = SPAWN_F_DIE_WITH_PARENT | SPAWN_F_CONSOLE_IN | SPAWN_F_USER;
+pub const SPAWN_F_KNOWN: u32 = SPAWN_F_DIE_WITH_PARENT | SPAWN_F_CONSOLE_IN | SPAWN_F_USER | SPAWN_F_DOMAIN_CAP;
 
 /// `Move::handle` value meaning "the child's fd is the console". It moves
 /// nothing.
@@ -140,11 +146,11 @@ pub struct SpawnReq {
     pub cwd_ptr: u64,
     /// Entries used in `moves`.
     pub nmoves: u32,
-    /// Zero in; out, the handle of the child's Domain (`ty::DOMAIN`, `READ |
-    /// WRITE`) when the spawn started a child and the kernel has Kconfig
-    /// DOMAIN_CAP, else 0. The kernel writes it before the child runs, so the
-    /// block must be writable memory: a read-only block is `-EFAULT` and
-    /// nothing is created.
+    /// Zero in. With [`SPAWN_F_DOMAIN_CAP`], out: the handle of the child's
+    /// Domain (`ty::DOMAIN`, `READ | WRITE`) when the spawn started a child
+    /// and the kernel has Kconfig DOMAIN_CAP, else 0. The kernel writes it
+    /// before the child runs, so a block that asks must be writable memory: a
+    /// read-only one is `-EFAULT` and nothing is created.
     pub domain_cap: u32,
     /// The move list.
     pub moves: [Move; SPAWN_MAX_MOVES],

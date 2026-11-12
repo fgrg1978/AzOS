@@ -14275,6 +14275,8 @@ host_job domain_host_row "domain cap: handle, DOMAIN_CAP on" syscall-tests on do
 host_job domain_host_row "domain cap: handle, DOMAIN_CAP off" syscall-tests cap-off domain_cap::
 host_job domain_host_canary_row "domain cap: no generation check canary" syscall-tests domain-cap-no-gen-check-canary \
     a_handle_does_not_outlive_its_domain_or_name_the_next
+host_job domain_host_canary_row "domain cap: alert any domain canary" syscall-tests alert-any-domain-canary \
+    an_alert_needs_write_on_the_domain_handle
 host_job zpool_host_canary_row "aspace: late store key canary" as-key-no-gen-canary \
     a_store_that_outlives_its_space_leaves_the_next_space_page_alone
 # A private anonymous page's state is its object's slot and its leaf a cache of

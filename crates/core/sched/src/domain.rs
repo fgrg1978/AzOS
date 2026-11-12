@@ -1319,6 +1319,20 @@ pub fn partition_of(key: Key) -> u16 {
     DOMAINS.get(index(key)).map_or(0, |d| d.partition.load(Ordering::Relaxed))
 }
 
+/// Is the Domain `key` names `top` itself or beneath it (its `parent` chain,
+/// at most [`WALK_MAX`] steps)? `false` for a key that names no live Domain.
+pub fn within(key: Key, top: Key) -> bool {
+    let mut k = key;
+    for _ in 0..=WALK_MAX {
+        if k == top {
+            return get(k).is_some();
+        }
+        let Some(d) = get(k) else { return false };
+        k = d.parent.load(Ordering::Acquire);
+    }
+    false
+}
+
 /// Mark the domain `key` names as a security boundary (or not), from its row.
 pub fn set_security_boundary(key: Key, on: bool) {
     if let Some(d) = get(key) {

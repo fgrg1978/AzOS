@@ -233,6 +233,10 @@ struct Job {
     /// the terminal it is lent.
     id: u32,
     tids: [u32; parse::MAX_STAGES],
+    /// The Domain handle of each stage (`SYS_ALERT` takes it, not the TID); 0
+    /// once the stage is reaped and the handle closed, or in a build with no
+    /// Domain handles.
+    doms: [u32; parse::MAX_STAGES],
     done: [bool; parse::MAX_STAGES],
     n: usize,
     /// The last stage's exit code, once it is reaped.
@@ -240,7 +244,15 @@ struct Job {
 }
 
 const NO_JOB: Job =
-    Job { used: false, id: 0, tids: [0; parse::MAX_STAGES], done: [false; parse::MAX_STAGES], n: 0, status: 0 };
+    Job {
+        used: false,
+        id: 0,
+        tids: [0; parse::MAX_STAGES],
+        doms: [0; parse::MAX_STAGES],
+        done: [false; parse::MAX_STAGES],
+        n: 0,
+        status: 0,
+    };
 
 impl Job {
     fn finished(&self) -> bool {
@@ -259,6 +271,10 @@ impl Job {
             if r > 0 || r == -10 {
                 // -ECHILD: already gone (reaped elsewhere); count it done.
                 self.done[i] = true;
+                if self.doms[i] != 0 {
+                    let _ = sys::close_typed(self.doms[i]);
+                    self.doms[i] = 0;
+                }
                 if i == self.n - 1 {
                     self.status = if r > 0 { st } else { 127 };
                 }
@@ -270,9 +286,9 @@ impl Job {
 
     fn stop(&self, force: bool) {
         for i in 0..self.n {
-            if !self.done[i] {
+            if !self.done[i] && self.doms[i] != 0 {
                 let how = if force { sys::KILL_FORCE } else { sys::KILL_REQUEST };
-                let _ = sys::task_kill(self.tids[i], how, SIGINT, sys::KILL_SUBTREE);
+                let _ = sys::domain_alert(self.doms[i], how, SIGINT, sys::KILL_SUBTREE);
             }
         }
     }
@@ -831,6 +847,14 @@ impl Shell {
         }
     }
 
+    /// The Domain handle of the stage of a live job whose TID is `tid`: the
+    /// shell can stop only what it spawned and has not reaped.
+    fn domain_of(&self, tid: u32) -> Option<u32> {
+        self.jobs.iter().filter(|j| j.used).find_map(|j| {
+            (0..j.n).find(|&i| !j.done[i] && j.tids[i] == tid).map(|i| j.doms[i]).filter(|&d| d != 0)
+        })
+    }
+
     fn kill_builtin(&mut self) -> i32 {
         let argc = self.line.cmds[0].argc;
         let mut force = false;
@@ -856,7 +880,8 @@ impl Shell {
                 Some(t) if t > 0 => {
                     let how = if force { sys::KILL_FORCE } else { sys::KILL_REQUEST };
                     let sig = if force { 9 } else { 15 };
-                    if sys::task_kill(t as u32, how, sig, sys::KILL_SUBTREE) < 0 {
+                    let stopped = self.domain_of(t as u32).map(|d| sys::domain_alert(d, how, sig, sys::KILL_SUBTREE));
+                    if stopped.is_none_or(|n| n < 0) {
                         err_line(a, b"no such descendant (only the shell's own children can be stopped)");
                         st = 1;
                     }
@@ -893,6 +918,7 @@ impl Shell {
         let n = self.line.n;
         let id = self.job_id();
         let mut tids = [0u32; parse::MAX_STAGES];
+        let mut doms = [0u32; parse::MAX_STAGES];
         let mut spawned = 0usize;
         // The read end (a pipe token) the next stage takes as fd 0.
         let mut prev_read: Option<u32> = None;
@@ -1083,8 +1109,10 @@ impl Shell {
                     let _ = self.term.set_foreground(id);
                 }
             }
-            let r = rb.finish(sys::SPAWN_F_DIE_WITH_PARENT | if console_in { sys::SPAWN_F_CONSOLE_IN } else { 0 });
-            let tid = sys::spawn_ex(&image[..il + 1], Some(&r));
+            let mut r = rb.finish(
+                sys::SPAWN_F_DIE_WITH_PARENT | sys::SPAWN_F_DOMAIN_CAP | if console_in { sys::SPAWN_F_CONSOLE_IN } else { 0 },
+            );
+            let tid = sys::spawn_ex(&image[..il + 1], Some(&mut r));
             if tid <= 0 {
                 spawn_error(name, tid);
                 failure = match tid {
@@ -1110,6 +1138,7 @@ impl Shell {
                 let _ = sys::pipe::close(t);
             }
             tids[spawned] = tid as u32;
+            doms[spawned] = r.domain_cap;
             spawned += 1;
             prev_read = next_read;
         }
@@ -1121,6 +1150,7 @@ impl Shell {
         job.id = id;
         job.n = spawned;
         job.tids = tids;
+        job.doms = doms;
         if failure != 0 {
             // Stop what did start: its peers are not coming.
             job.stop(true);

@@ -916,7 +916,8 @@ mod ushell_blocks {
         assert!(bad(&|r| r.flags = SPAWN_F_MAP_TASK_PAGE), "the vDSO flag is reserved, refused");
         assert!(!bad(&|r| r.flags = SPAWN_F_CONSOLE_IN), "wave 13: the console lend is a known flag");
         assert!(!bad(&|r| r.flags = SPAWN_F_USER), "console login: the user session is a known flag");
-        assert!(bad(&|r| r.flags = 16));
+        assert!(!bad(&|r| r.flags = SPAWN_F_DOMAIN_CAP), "the child's Domain handle is a known flag");
+        assert!(bad(&|r| r.flags = 32));
         assert!(bad(&|r| r.argc = 17));
         assert!(bad(&|r| { r.argv_ptr = 8; r.argv_bytes = 1025; }));
         assert!(bad(&|r| r.argv_bytes = 4), "bytes without a pointer");
@@ -998,6 +999,7 @@ mod ushell_blocks {
         assert_eq!((KILL_REQUEST, KILL_FORCE, KILL_SUBTREE), (1, 2, 1));
         assert_eq!(KILL_MAX_ANCESTRY, 8);
         assert_eq!((SPAWN_F_DIE_WITH_PARENT, SPAWN_F_MAP_TASK_PAGE, SPAWN_F_USER), (1, 2, 8));
+        assert_eq!(SPAWN_F_DOMAIN_CAP, 16);
         assert_eq!((SPAWN_ARGV_MAX, SPAWN_ENV_MAX, SPAWN_ARGC_MAX, SPAWN_ENVC_MAX, SPAWN_CWD_MAX, SPAWN_MAX_MOVES),
                    (1024, 1024, 16, 16, 64, 8));
     }

@@ -149,6 +149,7 @@ pub const RUNTIME_OPS: &[u16] = &[
     azos_abi::invoke::NODE_SEEK,
     azos_abi::invoke::DOMAIN_MPROTECT,
     azos_abi::invoke::DOMAIN_SET_CLEAR_TID,
+    azos_abi::invoke::DOMAIN_CHILD_CAP,
 ];
 
 /// A descriptor as `execve` hands it to the image it starts.

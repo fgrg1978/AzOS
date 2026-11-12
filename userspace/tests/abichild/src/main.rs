@@ -388,7 +388,9 @@ fn subreaper() -> ! {
     if orphan == 0 { bad |= 8; }
     if orphan != 0 {
         // Listed: let it go.
-        if sys::task_kill(orphan, sys::KILL_REQUEST, 1, 0) < 1 { bad |= 128; }
+        let dom = sys::domain_child_cap(orphan);
+        if dom < 0 || sys::domain_alert(dom as u32, sys::KILL_REQUEST, 1, 0) < 1 { bad |= 128; }
+        if dom >= 0 { let _ = sys::close_typed(dom as u32); }
         let (got, st) = reap_by_tid(orphan as isize);
         if got != orphan as isize { bad |= 16; }
         if st != ORPHAN_ADOPTED { bad |= 32; }

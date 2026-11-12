@@ -349,14 +349,14 @@ fn fork_gate() {
 
 impl Shell for AzosAbi {
     fn spawn_wait(&self) -> Result<(), i64> {
-        let req = sys::SpawnReq {
+        let mut req = sys::SpawnReq {
             version: sys::SPAWN_REQ_VERSION,
             argv_ptr: SPAWN_ARGV.as_ptr() as u64,
             argv_bytes: SPAWN_ARGV.len() as u32,
             argc: 1,
             ..sys::SpawnReq::default()
         };
-        let child = sys::spawn_ex(SPAWN_IMAGE, Some(&req));
+        let child = sys::spawn_ex(SPAWN_IMAGE, Some(&mut req));
         if child <= 0 {
             return Err(child as i64);
         }

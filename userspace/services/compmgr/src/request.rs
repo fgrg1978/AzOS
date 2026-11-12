@@ -15,13 +15,16 @@
 //! it): the kernel restarts the manager, which starts the rows again;
 //! children orphaned and left running would collide with those starts.
 
-use azos_abi::ushell::{Move, SpawnReq, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_F_DIE_WITH_PARENT, SPAWN_REQ_VERSION};
+use azos_abi::ushell::{
+    Move, SpawnReq, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION,
+};
 
 /// The request that starts one child.
 pub fn child_request() -> SpawnReq {
     let mut req = SpawnReq {
         version: SPAWN_REQ_VERSION,
-        flags: SPAWN_F_DIE_WITH_PARENT,
+        // The Domain handle is what `stop` ends a child with.
+        flags: SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP,
         nmoves: 2,
         ..SpawnReq::default()
     };

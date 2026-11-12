@@ -1000,6 +1000,30 @@ pub mod scheduler {
     /// A waiter for any child is told `ECHILD` when it has none.
     pub fn has_reapable_child(_parent: u32) -> bool { true }
 
+    /// Test-only: `child`'s parent task is `parent`.
+    pub fn shim_set_parent(child: u32, parent: u32) {
+        let mut t = PARENTS.lock().unwrap_or_else(|e| e.into_inner());
+        t.retain(|(c, _)| *c != child);
+        t.push((child, parent));
+    }
+
+    static PARENTS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Mirrors `scheduler::task_is_ancestor` over the parents a test set with
+    /// [`shim_set_parent`] (at most 8 steps).
+    pub fn task_is_ancestor(caller: u32, target: u32) -> bool {
+        let t = PARENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut at = target;
+        for _ in 0..8 {
+            let Some(&(_, p)) = t.iter().find(|(c, _)| *c == at) else { return false };
+            if p == caller {
+                return true;
+            }
+            at = p;
+        }
+        false
+    }
+
     use crate::filter::SyscallFilter;
     use std::sync::Mutex;
 

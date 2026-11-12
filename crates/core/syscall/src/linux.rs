@@ -1990,7 +1990,8 @@ fn sys_nanosleep(req: u64, rem: u64) -> i64 {
 // user mode ([`on_return_to_user`], called by the trap paths when the
 // scheduler's one-load check says there is work).
 //
-// Authority (who may signal whom): `SYS_ALERT`'s, unchanged. A task
+// Authority (who may signal whom): the ancestry rule `SYS_ALERT` had before it
+// took a Domain handle, kept here as the personality's own, POSIX-shaped one. A task
 // signals itself freely; another task only if it is that task's ANCESTOR
 // (`stop_policy::is_ancestor`, at most 8 steps), and only if its row's
 // profile lists `SYS_ALERT` (the native number `kill` reaches). Anything

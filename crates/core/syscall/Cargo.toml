@@ -57,6 +57,8 @@ azos_crypto = { workspace = true }
 invoke-desc-caps-canary = []
 # Gate canary (syscall-tests `domain_cap`): a Domain handle resolves by the Domain's slot alone.
 domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
+# Gate canary (syscall-tests `domain_cap`): `SYS_ALERT` does not ask the Domain handle for `WRITE`.
+alert-any-domain-canary = []
 # Gate canary (syscall-tests `unit6_contain`): no write is exempt from
 # containment, the companion link's included
 # (`a_contained_engine_writes_only_its_companion_socket` goes red).

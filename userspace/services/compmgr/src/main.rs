@@ -61,7 +61,35 @@ const NO_VIEW_EXIT: i32 = 66;
 /// A directory, "/", an 8.3 name and the NUL.
 const PATH_MAX: usize = tree::DIR_MAX + 1 + 12 + 1;
 
-struct Kernel;
+/// The manager's kernel: the Domain handle of each child it started and has not
+/// seen end, by TID (`SYS_ALERT` stops a Domain, not a TID).
+struct Kernel {
+    held: [(u32, u32); MAX_COMPONENTS],
+}
+
+impl Kernel {
+    const fn new() -> Self {
+        Self { held: [(0, 0); MAX_COMPONENTS] }
+    }
+
+    /// Remember the handle of the child `tid`; a full table keeps none, and
+    /// that child cannot be stopped.
+    fn hold(&mut self, tid: u32, handle: u32) {
+        if handle != 0 {
+            if let Some(slot) = self.held.iter_mut().find(|h| h.0 == 0) {
+                *slot = (tid, handle);
+            }
+        }
+    }
+
+    /// The child `tid` ended: its handle is let go.
+    fn release(&mut self, tid: u32) {
+        if let Some(slot) = self.held.iter_mut().find(|h| h.0 == tid) {
+            let _ = sys::close_typed(slot.1);
+            *slot = (0, 0);
+        }
+    }
+}
 
 /// One row of the plan, copied out of the tree.
 #[derive(Clone, Copy)]
@@ -146,16 +174,23 @@ impl Host for Kernel {
         path[..dir.len()].copy_from_slice(dir);
         path[dir.len()] = b'/';
         path[dir.len() + 1..n].copy_from_slice(image);
-        let req = request::child_request();
-        let tid = sys::spawn_ex(&path[..n + 1], Some(&req));
-        if tid > 0 { Ok(tid as u32) } else { Err(tid as i32) }
+        let mut req = request::child_request();
+        let tid = sys::spawn_ex(&path[..n + 1], Some(&mut req));
+        if tid > 0 {
+            self.hold(tid as u32, req.domain_cap);
+            Ok(tid as u32)
+        } else {
+            Err(tid as i32)
+        }
     }
 
     fn stop(&mut self, tid: u32) {
         // A signal number of 0 is refused (`EINVAL`) by `SYS_ALERT`, which
         // left every stop of a dependent undelivered; 9 is what a forced
         // stop is recorded as (exit code 137).
-        let _ = sys::task_kill(tid, sys::KILL_FORCE, SIGKILL, 0);
+        if let Some(&(_, handle)) = self.held.iter().find(|h| h.0 == tid) {
+            let _ = sys::domain_alert(handle, sys::KILL_FORCE, SIGKILL, 0);
+        }
     }
 
     fn now_ns(&mut self) -> u64 {
@@ -261,7 +296,7 @@ static PLAN: sys::Lock<Plan> = sys::Lock::new(Plan { rows: [None; MAX_COMPONENTS
 
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
-    let mut host = Kernel;
+    let mut host = Kernel::new();
     // The one reference, for the life of the program.
     let plan = PLAN.lock().leak();
     let got = read_plan(plan);
@@ -300,6 +335,7 @@ fn main() -> ! {
             if tid <= 0 {
                 break;
             }
+            host.release(tid as u32);
             tree.on_exit(tid as u32, code, &mut host);
         }
         tree.tick(&mut host);

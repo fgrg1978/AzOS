@@ -3426,7 +3426,7 @@ pub fn ioring_destroy_typed(cap: u32) -> isize {
 
 pub use azos_abi::ushell::{
     SpawnReq, Move, StartupBlock, StartupFd, MOVE_CONSOLE, MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_FD,
-    SPAWN_F_DIE_WITH_PARENT, SPAWN_F_CONSOLE_IN,
+    SPAWN_F_DIE_WITH_PARENT, SPAWN_F_CONSOLE_IN, SPAWN_F_DOMAIN_CAP,
     KILL_REQUEST, KILL_FORCE, KILL_SUBTREE, CONSOLE_WAIT_FOREVER, SPAWN_REQ_VERSION,
 };
 
@@ -3553,13 +3553,15 @@ pub fn fd_install(fd: u64, h: u32) {
 
 /// Start the image at `path` (`SYS_SPAWN_EX`). `req`: arguments,
 /// environment, working directory and move list, or `None` for none. The
-/// pointers in `req` must stay valid for the call. Returns the child's TID or
-/// a negative errno.
-pub fn spawn_ex(path: &[u8], req: Option<&SpawnReq>) -> isize {
+/// pointers in `req` must stay valid for the call. The block is in/out: with
+/// `SPAWN_F_DOMAIN_CAP` the kernel writes the child's Domain handle into
+/// `req.domain_cap` (the caller closes it with `close_typed` when it is done
+/// with the child). Returns the child's TID or a negative errno.
+pub fn spawn_ex(path: &[u8], req: Option<&mut SpawnReq>) -> isize {
     if !has_nul(path) {
         return E_INVAL;
     }
-    let r = req.map_or(0, |r| r as *const SpawnReq as u64);
+    let r = req.map_or(0, |r| r as *mut SpawnReq as u64);
     unsafe { syscall2(SYS_SPAWN_EX, path.as_ptr() as u64, r) }
 }
 
@@ -3575,11 +3577,22 @@ pub fn console_wait(buf: &mut [u8], timeout_ns: u64) -> isize {
     invoke(h as u32, invoke_abi::LOG_CONSOLE_WAIT, [buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ns, 0]).0
 }
 
-/// Ask descendant `tid` to stop (`SYS_ALERT`): `how` is `KILL_REQUEST` or
-/// `KILL_FORCE`, `flags` `KILL_SUBTREE` or 0. Tasks signalled, or a negative
-/// errno (`-ESRCH` for anything not a descendant).
-pub fn task_kill(tid: u32, how: u64, signo: u64, flags: u64) -> isize {
-    unsafe { syscall4(SYS_ALERT, tid as u64, how, signo, flags) }
+/// Ask the Domain `domain` (a handle with `WRITE`, the `SpawnReq::domain_cap`
+/// of a spawn with `SPAWN_F_DOMAIN_CAP`) to stop (`SYS_ALERT`): `how` is
+/// `KILL_REQUEST` or `KILL_FORCE`, `flags` `KILL_SUBTREE` or 0. Tasks signalled,
+/// or a negative errno (`-ECAPSTALE` for a Domain that ended, `-ENOSYS` in a
+/// build without Domain handles).
+pub fn domain_alert(domain: u32, how: u64, signo: u64, flags: u64) -> isize {
+    unsafe { syscall4(SYS_ALERT, domain as u64, how, signo, flags) }
+}
+
+/// Ask for a handle to the Domain of the descendant `tid` (`DOMAIN_CHILD_CAP`):
+/// a child the caller forked or an orphan it adopted, which no spawn gave a
+/// handle for. The handle (`READ | WRITE`) or a negative errno (`-ESRCH` for a
+/// task that is not a live descendant, `-ENOSYS` in a build without Domain
+/// handles). The caller closes it with [`close_typed`].
+pub fn domain_child_cap(tid: u32) -> isize {
+    domain_op(invoke_abi::DOMAIN_CHILD_CAP, [tid as u64, 0, 0, 0])
 }
 
 /// The power family's operations and limits (`POWER_OP_*`).

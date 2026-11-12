@@ -10,9 +10,10 @@
 // Every test states what the build without DOMAIN_CAP does and runs under both:
 // the gate has a row for each.
 //
-// **Canary.** `domain-cap-no-gen-check-canary` resolves a handle by the
+// **Canaries.** `domain-cap-no-gen-check-canary` resolves a handle by the
 // Domain's slot alone: `a_handle_does_not_outlive_its_domain_or_name_the_next`
-// goes red.
+// goes red. `alert-any-domain-canary` stops asking the handle for `WRITE`:
+// `an_alert_needs_write_on_the_domain_handle` goes red.
 
 use super::harness::serial;
 use crate::dispatch::SyscallOut;
@@ -172,4 +173,80 @@ fn the_out_word_is_at_the_offset_the_block_names() {
     let req = azos_abi::ushell::SpawnReq { domain_cap: 0xABCD, ..Default::default() };
     let bytes: [u8; core::mem::size_of::<azos_abi::ushell::SpawnReq>()] = unsafe { core::mem::transmute(req) };
     assert_eq!(&bytes[SPAWN_REQ_DOMAIN_CAP_OFFSET..SPAWN_REQ_DOMAIN_CAP_OFFSET + 4], &0xABCDu32.to_ne_bytes());
+}
+
+/// **`SYS_ALERT` takes a Domain handle with `WRITE` and nothing else:** a
+/// read-only handle is `-ECAPPERMS`, a word that is no handle of the caller's
+/// is `-ECAPSTALE`, a Domain that ended is `-ECAPSTALE`, and the caller's own
+/// Domain is `-EINVAL`. Without DOMAIN_CAP the call is `-ENOSYS`.
+#[test]
+fn an_alert_needs_write_on_the_domain_handle() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let child = child_in(cd);
+    if !azos_limits::DOMAIN_CAP {
+        assert_eq!(crate::domain_cap::resolve_alert(me, 1), Err(errno(Errno::ENOSYS)));
+        done(&[me], &[pd, cd]);
+        return;
+    }
+    let both = crate::domain_cap::mint(me, child).unwrap();
+    assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(both.as_raw())), Ok(cd), "the child's Domain");
+    let read_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, cd).unwrap();
+    assert_eq!(
+        crate::domain_cap::resolve_alert(me, u64::from(read_only.raw().as_raw())),
+        Err(errno(Errno::ECAPPERMS)),
+        "READ does not stop a Domain"
+    );
+    assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(child)), Err(errno(Errno::ECAPSTALE)), "a TID is no handle");
+    assert_eq!(crate::domain_cap::resolve_alert(me, 1 << 33), Err(errno(Errno::ECAPSTALE)), "not even 32 bits");
+    let own: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::RW, pd).unwrap();
+    assert_eq!(
+        crate::domain_cap::resolve_alert(me, u64::from(own.raw().as_raw())),
+        Err(errno(Errno::EINVAL)),
+        "a task does not stop its own Domain"
+    );
+    assert!(domain::leave(cd));
+    assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(both.as_raw())), Err(errno(Errno::ECAPSTALE)), "it ended");
+    done(&[me], &[pd]);
+}
+
+/// **A parent is given a handle to a descendant it did not spawn with one (a
+/// fork's child, an orphan it adopted), once, by the relationship;** a task
+/// that is not its descendant, or is in its own Domain, is `-ESRCH`, and the
+/// handle is then like any other.
+#[test]
+fn a_parent_is_given_a_handle_to_a_descendant_by_the_relationship() {
+    let _g = serial();
+    let (pd, cd, xd) = (domain::create().unwrap(), domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let (child, stranger) = (child_in(cd), child_in(xd));
+    azos_sched::scheduler::shim_set_parent(child, me);
+    let ask = |tid: u32| {
+        let mut out = SyscallOut::new();
+        sys_invoke(
+            u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw()),
+            INVOKE_REGS | u64::from(DOMAIN_CHILD_CAP),
+            u64::from(tid),
+            0,
+            0,
+            0,
+            &mut out,
+        )
+    };
+    if !azos_limits::DOMAIN_CAP {
+        assert_eq!(ask(child), errno(Errno::ENOSYS));
+        done(&[me], &[pd, cd, xd]);
+        return;
+    }
+    assert_eq!(ask(stranger), errno(Errno::ESRCH), "not a descendant");
+    assert_eq!(ask(me), errno(Errno::ESRCH), "not itself");
+    assert_eq!(ask(0x7fff_0000), errno(Errno::ESRCH), "no such task");
+    let h = ask(child);
+    assert!(h > 0, "a handle: {h}");
+    let h = CapHandle::from_raw(h as u32);
+    assert_eq!(CapType_of(h), ty::DOMAIN);
+    assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(h.as_raw())), Ok(cd));
+    assert_eq!(info(h).0, 0);
+    done(&[me], &[pd, cd, xd]);
 }

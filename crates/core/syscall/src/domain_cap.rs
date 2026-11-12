@@ -11,11 +11,11 @@
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Errno;
-use azos_abi::invoke::{DOMAIN_INFO, DOMAIN_INFO_F_SECURITY_BOUNDARY};
+use azos_abi::invoke::{DOMAIN_INFO, DOMAIN_INFO_F_SECURITY_BOUNDARY, CLASS_CTL};
 use azos_ipc::cap::{targets, Cap, CapError};
 use azos_sched::domain::{self, Key};
 
-use crate::invoke::{errno_cap, Call};
+use crate::invoke::{class_op, errno_cap, Call};
 
 /// Give `me` a handle to the Domain of the task `child` (`READ | WRITE`, no
 /// `DUP`, no `TRANSFER`: a handle is lent by a derive the parent chooses to
@@ -47,6 +47,44 @@ pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key
     };
     crate::handlers::note_typed_denial_for(tid, ty::DOMAIN, e);
     Err(errno_cap(e))
+}
+
+/// `DOMAIN_CHILD_CAP`: a handle to the Domain of the descendant `tid` of
+/// `me`. Absent, not a descendant, and a task of the caller's own Domain
+/// answer alike (`-ESRCH`).
+pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
+    if !azos_limits::DOMAIN_CAP {
+        return Errno::ENOSYS.to_syscall_ret();
+    }
+    let esrch = Errno::ESRCH.to_syscall_ret();
+    let Ok(tid) = u32::try_from(tid) else { return esrch };
+    let own = azos_sched::idx_for_tid(me).map(azos_sched::task_domain);
+    let theirs = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain);
+    if tid == me || theirs.is_none() || theirs == own || !azos_sched::scheduler::task_is_ancestor(me, tid) {
+        return esrch;
+    }
+    match mint(me, tid) {
+        Some(h) => i64::from(h.as_raw()),
+        None => Errno::EMFILE.to_syscall_ret(),
+    }
+}
+
+/// The Domain `SYS_ALERT` is asked to stop: the handle `handle` names in
+/// `tid`'s table, which must carry `WRITE`. A handle to the caller's own
+/// Domain is `-EINVAL` (a task does not stop itself this way), a word that is
+/// no handle `-ECAPSTALE`, and without Kconfig DOMAIN_CAP the call is
+/// `-ENOSYS`. Canary `alert-any-domain-canary`: the rights are not asked.
+pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
+    if !azos_limits::DOMAIN_CAP {
+        return Err(Errno::ENOSYS.to_syscall_ret());
+    }
+    let Ok(raw) = u32::try_from(handle) else { return Err(Errno::ECAPSTALE.to_syscall_ret()) };
+    let need = if cfg!(feature = "alert-any-domain-canary") { CapPerms::NONE } else { CapPerms::WRITE };
+    let key = resolve(tid, raw, need, class_op(ty::DOMAIN, CLASS_CTL))?;
+    if azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) == Some(key) {
+        return Err(Errno::EINVAL.to_syscall_ret());
+    }
+    Ok(key)
 }
 
 /// `SYS_CAP_CLOSE` of a Domain handle: the slot is let go. The Domain itself

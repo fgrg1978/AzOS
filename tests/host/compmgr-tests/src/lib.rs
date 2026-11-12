@@ -870,10 +870,10 @@ mod tests {
     #[test]
     fn a_child_is_started_with_the_console_on_stdout_and_stderr() {
         use crate::request;
-        use azos_abi::ushell::{FD_CONSOLE, FD_CLOSED, MOVE_CONSOLE, SPAWN_F_DIE_WITH_PARENT, StartupFd, STARTUP_FDS};
+        use azos_abi::ushell::{FD_CONSOLE, FD_CLOSED, MOVE_CONSOLE, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, StartupFd, STARTUP_FDS};
         let req = request::child_request();
         assert_eq!(req.check_shape(), Ok(()));
-        assert_eq!(req.flags, SPAWN_F_DIE_WITH_PARENT);
+        assert_eq!(req.flags, SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP, "the child's Domain handle is what a stop uses");
         assert_eq!((req.argv_ptr, req.env_ptr, req.cwd_ptr), (0, 0, 0));
         // The fd table the kernel lays out from the move list
         // (`sys_spawn_ex`: a MOVE_CONSOLE entry is a console fd).

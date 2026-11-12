@@ -14,7 +14,7 @@ use core::sync::atomic::AtomicU32;
 use azos_abi::{
     ushell::{
         Move, SpawnReq, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_ARGC_MAX, SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENVC_MAX,
-        SPAWN_ENV_MAX, SPAWN_MAX_MOVES, SPAWN_REQ_VERSION, STARTUP_FDS,
+        SPAWN_ENV_MAX, SPAWN_F_DOMAIN_CAP, SPAWN_MAX_MOVES, SPAWN_REQ_VERSION, STARTUP_FDS,
     },
 };
 
@@ -40,6 +40,7 @@ use crate::{
         environ_iter,
         types::{c_char, c_int, pid_t},
     },
+    sync::Mutex,
 };
 
 // ── futex ────────────────────────────────────────────────────────────────────
@@ -113,6 +114,29 @@ unsafe fn thread_pointer_for(stack: *mut usize) -> u64 {
     }
 }
 
+// ── children ─────────────────────────────────────────────────────────────────
+
+/// The Domain handle of each child this process spawned and has not reaped, by
+/// pid. The native stop call takes the handle, not a pid (`SYS_ALERT`): `kill`
+/// finds it here, and `waitpid` closes it when the child is reaped.
+static CHILDREN: Mutex<Vec<(pid_t, u32)>> = Mutex::new(Vec::new());
+
+/// The Domain handle of the child `pid`, if this process spawned it and has not
+/// reaped it.
+pub(crate) fn child_domain(pid: pid_t) -> Option<u32> {
+    CHILDREN.lock().iter().find(|(p, _)| *p == pid).map(|&(_, h)| h)
+}
+
+/// The child `pid` was reaped: its handle is let go.
+fn forget_child(pid: pid_t) {
+    let mut kids = CHILDREN.lock();
+    if let Some(i) = kids.iter().position(|(p, _)| *p == pid) {
+        let (_, handle) = kids.swap_remove(i);
+        drop(kids);
+        let _ = azos_libsys::close_typed(handle);
+    }
+}
+
 // ── wait ─────────────────────────────────────────────────────────────────────
 
 pub(crate) fn waitpid(pid: pid_t, stat_loc: Option<crate::out::Out<c_int>>, options: c_int) -> Result<pid_t> {
@@ -133,6 +157,7 @@ pub(crate) fn waitpid(pid: pid_t, stat_loc: Option<crate::out::Out<c_int>>, opti
             -1 => azos_libsys::sleep(1),
             r if r < 0 => return Err(errno_of(r)),
             tid => {
+                forget_child(tid as pid_t);
                 if let Some(s) = stat_loc.as_mut() {
                     s.write(pure::wait_status(code));
                 }
@@ -212,6 +237,7 @@ pub(crate) unsafe fn spawn(
         env_bytes: env_blob.len() as u32,
         envc,
         cwd_ptr: cwd.as_ptr() as u64,
+        flags: SPAWN_F_DOMAIN_CAP,
         ..SpawnReq::default()
     };
     let mut moved: Vec<Arc<OpenFile>> = Vec::new();
@@ -258,7 +284,12 @@ pub(crate) unsafe fn spawn(
         }
     }
 
-    let tid = check(azos_libsys::spawn_ex(&image, Some(&req)))?;
+    let tid = check(azos_libsys::spawn_ex(&image, Some(&mut req)))?;
+    // The child's Domain handle is what `kill` stops it with (0: a build
+    // with no Domain handles, where nothing can).
+    if req.domain_cap != 0 {
+        CHILDREN.lock().push((tid as pid_t, req.domain_cap));
+    }
     // The files' handles were moved: they are the child's now. A pipe end was
     // shared and stays this process's.
     for f in moved {

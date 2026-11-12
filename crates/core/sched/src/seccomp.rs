@@ -333,7 +333,7 @@ const CONSOLE_OPS: &[u16] = inv_ops![LOG_CONSOLE_WRITE];
 const LINUX_RT_OPS: &[u16] = inv_ops![
     LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, NODE_STATAT, NODE_READDIR, DOMAIN_UPTIME,
     DOMAIN_WAIT, MEMOBJ_ACQUIRE, MEMOBJ_END_DROP, NODE_SEEK, DOMAIN_MPROTECT,
-    DOMAIN_SET_CLEAR_TID,
+    DOMAIN_SET_CLEAR_TID, DOMAIN_CHILD_CAP,
 ];
 
 /// No kernel-hosted endpoint: the row of a binary that calls none.
@@ -463,13 +463,14 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_CAP_INFO, SYS_SPAWN_EX, SYS_MO_MAP, SYS_CAP_CLOSE,
             // The orphan tests: an adopted orphan sleeps on a futex word until
             // its adopter, having listed it, asks it to stop (`SYS_ALERT`,
-            // a request, which ends the wait; the adopter is its ancestor).
+            // a request, which ends the wait; the adopter is given a handle to the
+            // orphan's Domain, `DOMAIN_CHILD_CAP`, as its ancestor).
             SYS_FUTEX_WAIT, SYS_ALERT,
             SYS_THREAD_CREATE, SYS_THREAD_EXIT,
             SYS_FOREIGN_ENTRY, SYS_FOREIGN_RESUME,
         ],
         audit: false,
-        ops: inv_ops![MEMOBJ_ACQUIRE, NODE_OPENAT, NODE_READ, DOMAIN_SUBREAPER, DOMAIN_SOCKET, NODE_RECVFROM, NODE_SENDTO, DOMAIN_WAIT, DEVICE_IOPORT_ENABLE],
+        ops: inv_ops![MEMOBJ_ACQUIRE, NODE_OPENAT, NODE_READ, DOMAIN_SUBREAPER, DOMAIN_SOCKET, NODE_RECVFROM, NODE_SENDTO, DOMAIN_WAIT, DEVICE_IOPORT_ENABLE, DOMAIN_CHILD_CAP],
         ifaces: NO_IFACES,
     },
     // The benchmark's server, `endpoint.bench`.
@@ -792,7 +793,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     ImageProfile {
         image: "COMPMGR.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_CAP_INFO, SYS_SLEEP_UNTIL, 
+            SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL,
             SYS_SPAWN_EX, SYS_ALERT, SYS_YIELD,
         ],
         audit: false,
@@ -1498,7 +1499,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // (`SYS_IPC_ACCEPT`, `SYS_IPC_REPLY`); asks the kernel's `keys`
     // interface to verify a credential (`SYS_IPC_CALL`, the one interface in
     // its row, found by `SYS_CAP_INFO`); starts the user's shell
-    // (`SYS_SPAWN_EX`) and stops it with its jobs (`SYS_ALERT`), reaping it
+    // (`SYS_SPAWN_EX`) and stops it with its jobs (`SYS_ALERT` on the Domain handle
+    // the spawn returned, closed with `SYS_CAP_CLOSE` once the shell is reaped), reaping it
     // (`DOMAIN_WAIT`) between sleeps (`SYS_SLEEP_UNTIL`, and `DOMAIN_UPTIME` for the
     // deadline where the time register is not readable: a forced stop takes
     // effect when the shell next runs, which on a busy machine is not within
@@ -1510,7 +1512,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_CAP_INFO, SYS_YIELD, SYS_SLEEP_UNTIL,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL,
-            SYS_SPAWN_EX, SYS_ALERT,
+            SYS_SPAWN_EX, SYS_ALERT, SYS_CAP_CLOSE,
         ],
         audit: false,
         ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_WAIT, DOMAIN_UPTIME],

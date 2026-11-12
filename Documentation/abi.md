@@ -100,7 +100,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). At most `GROUP_THREADS_MAX` (16) threads per process and `GROUPS_MAX` (8) multi-thread processes. |
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
 | 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`. Does not return. |
-| 9 | `SYS_ALERT` | domain | A | Ask a descendant to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`) with a signal number. The caller must be an ancestor (parent chain of at most 8 steps), else `-ESRCH`. |
+| 9 | `SYS_ALERT` | domain | A | Ask every task of a Domain to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`) with a signal number; `a0` is the `ty::DOMAIN` handle (`WRITE`) a spawn with `SPAWN_F_DOMAIN_CAP` returned, and `KILL_SUBTREE` takes the Domains beneath it too. The handle is the authority; no ancestry is asked. `-ENOSYS` without Kconfig `DOMAIN_CAP`. |
 | 10 | `SYS_GETPID` | domain | A | The caller's process id. Answered before the dispatch table. |
 | 11 | `SYS_YIELD` | time, sched | B | Give the hart to another ready task of the same or higher priority. Answered before the dispatch table. |
 | 12 | `SYS_SLEEP_UNTIL` | time, sched | B | Block until an absolute deadline in nanoseconds (or, with `SLEEP_RELATIVE` in `a1`, for a duration). Returns 0 after blocking, 1 if the deadline had already passed. |
@@ -338,6 +338,7 @@ where the source states them.
 | `NODE_MMAP` | 0x630D | CTL | Map a file (shared or private) from the page cache; `PROT_EXEC` is never allowed. |
 | `DOMAIN_SET_CLEAR_TID` | 0x5332 | CTL | Name the 32-bit word (`w0`, 4-aligned, 0: none) the calling thread's end clears and futex-wakes, as `SYS_THREAD_CREATE`'s `ctid` does for a new thread. |
 | `DOMAIN_INFO` | 0x5034 | READ | Describe a child Domain held as `ty::DOMAIN`: members and depth, pages used and limit, flags (`DOMAIN_INFO_F_SECURITY_BOUNDARY`) and partition, user root. Needs `READ`; `-ECAPSTALE` once the Domain ended; `-ENOSYS` without Kconfig `DOMAIN_CAP`. |
+| `DOMAIN_CHILD_CAP` | 0x5336 | CTL | On `DOMAIN_SELF`: a `ty::DOMAIN` handle (`READ \| WRITE`) to the Domain of the descendant task `w0` (parent chain of at most 8 steps) that no `SPAWN_F_DOMAIN_CAP` spawn gave a handle for: a forked child, an adopted orphan. `-ESRCH` for anything else; `-ENOSYS` without Kconfig `DOMAIN_CAP`. |
 | `NODE_SEEK` | 0x6010 | READ | Reposition the file's open description (`w0` offset, `w1` whence 0/1/2); returns the new offset. Any permission. |
 | `NODE_STATAT` | 0x6011 | READ | The record of a name beneath a directory handle into a `STAT_BYTES` (64) buffer. |
 | `NODE_READDIR` | 0x6012 | READ | Entry `w1` of the directory named `w0`: the name into a `READDIR_NAME_BYTES` (256) buffer, the size, is-directory flag and name-cut flag as reply words; 1 an entry, 0 past the last. |

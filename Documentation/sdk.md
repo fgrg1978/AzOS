@@ -169,7 +169,7 @@ programs enter at `_azos_entry`, which aligns the stack and calls `_start`.
 
 | Family | Functions (all in `azos_libsys`) |
 |---|---|
-| Process and thread | `exit`, `getpid`, `yield_now`, `spawn_ex`, `task_kill`, `wait_status`, `waitpid`, `thread_create`, `thread_exit`, `futex_wait`, `futex_wake`, `schedctl`, `qos_hint`, `task_subreaper` |
+| Process and thread | `exit`, `getpid`, `yield_now`, `spawn_ex`, `domain_alert`, `domain_child_cap`, `wait_status`, `waitpid`, `thread_create`, `thread_exit`, `futex_wait`, `futex_wake`, `schedctl`, `qos_hint`, `task_subreaper` |
 | Confinement | `seccomp` (`DOMAIN_SET_FILTER`), `pledge` (`DOMAIN_PLEDGE`); both one way |
 | Time | `vdso_now_ns`, `vdso_uptime_ms`, `clock_now`, `sleep`, `sleep_until_ns`; `SleepResult` |
 | vDSO and ABI | `vdso_hwcap`, `vdso_hwcap2`, `vdso_task_map`, `vdso_task_counters`, `vdso_sensor_read`, `abi_matches` |

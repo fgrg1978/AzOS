@@ -48,6 +48,8 @@ spec-replay-holder-canary = []
 # `domain.rs` (pulled by the sched shim) resolves a Domain handle by its slot alone
 # (`domain_cap.rs`: `a_handle_does_not_outlive_its_domain_or_name_the_next` goes red).
 domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
+# `domain_cap.rs`'s: `SYS_ALERT` does not ask the Domain handle for `WRITE` (`an_alert_needs_write_on_the_domain_handle` goes red).
+alert-any-domain-canary = []
 ring3-reuse-canary = ["azos_dma/ring3-reuse-canary"]
 # `dma_bind.rs`'s canary: a device no IOMMU confines is given memory anyway
 # (`an_unconfined_device_is_refused_without_the_acceptance` goes red).

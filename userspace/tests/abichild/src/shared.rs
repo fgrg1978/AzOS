@@ -195,14 +195,14 @@ pub fn spawn_child(args: &[&[u8]]) -> isize {
     for a in args {
         if !put(a) { return sys::E_INVAL; }
     }
-    let req = sys::SpawnReq {
+    let mut req = sys::SpawnReq {
         version: sys::SPAWN_REQ_VERSION,
         argv_ptr: argv.as_ptr() as u64,
         argv_bytes: len as u32,
         argc: (args.len() + 1) as u32,
         ..sys::SpawnReq::default()
     };
-    sys::spawn_ex(CHILD_IMAGE, Some(&req))
+    sys::spawn_ex(CHILD_IMAGE, Some(&mut req))
 }
 
 /// `n` as decimal text in `buf`; the digits.
