@@ -678,6 +678,32 @@ mod profiles {
         assert!(!lx.audit, "the Linux server's row is enforcing, not audit");
     }
 
+    /// The Linux runtime (`userspace/services/lxrt`) has no row of its own: it
+    /// runs inside the Linux image's process, under that image's row. Every
+    /// Linux image's row lists what it calls for a child's handle and its
+    /// close (`DOMAIN_CHILD_CAP`, `SYS_CAP_CLOSE`), and the rows of the images
+    /// that signal a child (`kill`: LXHELLO, BUSYBOX's ash) list `SYS_ALERT`.
+    /// `LXTHR.ELF` signals only itself (`kill(getpid())`, answered in ring 3).
+    ///
+    /// **Canary.** Drop `SYS_ALERT` from `BUSYBOX.ELF`'s row: red, naming it.
+    #[test]
+    fn the_linux_images_rows_list_what_the_runtime_calls_for_a_child() {
+        use azos_abi::invoke::DOMAIN_CHILD_CAP;
+        use azos_abi::syscall_nr as nr;
+        let (k, c) = (op_kind(DOMAIN_CHILD_CAP), op_class(DOMAIN_CHILD_CAP));
+        let row = |img: &str| {
+            IMAGE_PROFILES.iter().chain(THIRDPARTY_PROFILES).find(|p| p.image == img).unwrap_or_else(|| panic!("{img} row"))
+        };
+        for img in ["LXHELLO.ELF", "BUSYBOX.ELF", "LXTHR.ELF"] {
+            let f = image_filter(row(img));
+            assert!(f.op_listed(k, c), "{img} lists DOMAIN_CHILD_CAP");
+            assert!(f.is_allowed(nr::SYS_CAP_CLOSE as u16), "{img} lists SYS_CAP_CLOSE");
+        }
+        for img in ["LXHELLO.ELF", "BUSYBOX.ELF"] {
+            assert!(image_filter(row(img)).is_allowed(nr::SYS_ALERT as u16), "{img} lists SYS_ALERT");
+        }
+    }
+
     /// The shell holds no hardware authority by profile either —
     /// no device, network, power, fork/exec or raw console call.
     #[test]
