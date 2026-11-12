@@ -2,7 +2,7 @@
 
 The public Rust crates are documented with rustdoc. `make doc` builds that
 documentation from the doc comments in the source; nothing generated is kept in
-the repository.
+the repository. This page says what each crate is for and where to read more.
 
 Source: `mk/host.mk` (the `doc` target), `crates/core/*/src/lib.rs`.
 
@@ -23,24 +23,20 @@ make doc ARCH=x86_64     # the x86_64 build of the same crates
 | Target | the triple `tools/build/kconfig_to_cargo.py` derives from the `ARCH` defconfig |
 | Rustdoc flags | `-D warnings`, plus the ISA's baseline codegen flags from `tools/build/kconfig_to_cargo.py --rustflags` |
 
-The target builds `core` and `alloc` from source (`build-std` in `.cargo/config.toml`), so no
-cross target has to be installed. Each ISA documents the items compiled for
-that ISA: `azos_libsys`, for one, selects its trap instruction with
+`core` and `alloc` are built from source (`build-std` in `.cargo/config.toml`),
+so no cross target has to be installed. Each ISA documents the items compiled
+for that ISA: `azos_libsys`, for one, selects its trap instruction with
 `#[cfg(target_arch = ...)]`.
 
-Source: `mk/host.mk`, `tools/lib/out_dir.py`, `tools/build/kconfig_to_cargo.py`,
-`rust-toolchain.toml`, `.cargo/config.toml`.
-
-## Browse
-
-The output is static HTML. Open the index of any crate in a browser:
+The output is static HTML. All crates of one run share one search box and one
+crate list. There is no top-level `index.html`; start from a crate's index:
 
 ```sh
 open "$AZOS_OUT/doc/azos_abi/index.html"
 ```
 
-All crates of one run share one search box and one crate list in the sidebar.
-There is no top-level `index.html`; start from the index of a crate.
+Source: `mk/host.mk`, `tools/lib/out_dir.py`, `tools/build/kconfig_to_cargo.py`,
+`rust-toolchain.toml`, `.cargo/config.toml`.
 
 ## Warnings are errors
 
@@ -59,33 +55,33 @@ one of the crates below fails the build. The usual causes:
   `azos_stdrt` that exist only on `target_os = "azos"`). Name such an item in a
   plain code span instead.
 
-Source: `mk/host.mk`.
-
 ## Crates
 
-| Crate | Package | Path | Provides |
-|-------|---------|------|----------|
-| `azos_abi` | `azos_abi` | `crates/core/abi` | Syscall numbers, error codes and the `repr(C)` types that cross the user/kernel boundary |
-| `azos_libsys` | `azos_libsys` | `crates/core/libsys` | Syscall wrappers for ring-3 programs |
-| `azos_idl` | `azos_idl` | `crates/core/idl` | The interface definition language: `#[azos_interface]` and its runtime |
-| `azos_devif` | `azos_devif` | `crates/core/devif` | The interfaces of kernel-hosted services and driver endpoints |
-| `azos_rings` | `azos_rings` | `crates/core/rings` | `Queue` and `Log`, in process and over a shared-memory region |
-| `azos_bytepipe` | `azos_bytepipe` | `crates/core/bytepipe` | The POSIX byte pipe over a byte ring |
-| `azos_arch_api` | `azos_arch_api` | `arch/api` | The cross-ISA trait surface |
-| `azos_stdrt` | `azos_stdrt` | `crates/core/stdrt` | The layer under Rust's `std` on `*-unknown-azos` |
+| Crate | Path | Provides |
+|-------|------|----------|
+| `azos_abi` | `crates/core/abi` | Syscall numbers, error codes and the `repr(C)` types that cross the user/kernel boundary |
+| `azos_libsys` | `crates/core/libsys` | Syscall wrappers for ring-3 programs |
+| `azos_idl` | `crates/core/idl` | The interface definition language: `#[azos_interface]` and its runtime |
+| `azos_devif` | `crates/core/devif` | The interfaces of kernel-hosted services and driver endpoints |
+| `azos_rings` | `crates/core/rings` | `Queue` and `Log`, in process and over a shared-memory region |
+| `azos_bytepipe` | `crates/core/bytepipe` | The POSIX byte pipe over a byte ring |
+| `azos_arch_api` | `arch/api` | The cross-ISA trait surface |
+| `azos_stdrt` | `crates/core/stdrt` | The layer under Rust's `std` on `*-unknown-azos` |
 
-All eight are `no_std`. `azos_abi`, `azos_libsys`, `azos_devif`, `azos_rings`,
-`azos_bytepipe` and `azos_arch_api` are members of the root Cargo workspace.
-`azos_idl` and `azos_stdrt` each carry their own `[workspace]` table, so
-`make doc` documents them from their own directory into the same Cargo target
-dir; that is why one run still yields one index and one search.
+Each package has the same name as its crate, and all eight are `no_std`.
+`azos_idl` and `azos_stdrt` each carry their own `[workspace]` table; the
+other six are members of the root workspace. `make doc` documents the two
+standalone crates from their own directory into the same Cargo target dir,
+which is why one run still yields one index and one search.
 
 Source: `Cargo.toml`, `crates/core/*/Cargo.toml`, `mk/host.mk`.
 
 ### azos_abi
 
 The single definition of everything that crosses the user/kernel boundary. The
-kernel, `azos_libsys` and the userspace images all read these definitions.
+kernel, `azos_libsys` and the userspace images all read these definitions. The
+syscall table and the `SYS_INVOKE` op tables are described in
+[abi.md](abi.md).
 
 | Module | Contents |
 |--------|----------|
@@ -96,8 +92,10 @@ kernel, `azos_libsys` and the userspace images all read these definitions.
 | `types` | Frozen `#[repr(C)]` types |
 | `ipc_msg` | The message descriptor of the v2 call (`MsgDesc`, `CapDesc`) |
 | `io_ring` | The io_ring page as ring 3 sees it: offsets, sizes, opcodes, flags |
+| `nic_queue` | The descriptor and slot format of the ring-3 packet rings on a NIC queue |
 | `vdso` | The vDSO page's fixed user-space address, field offsets and layout version, the per-ISA `hwcap` bits and the per-task page offsets |
 | `time` | `ClockId`, the clock offsets (`ClockWords`), and nanosecond and counter-tick conversions |
+| `fault` | The kind of access that faulted (`Access`) |
 | `exit_status` | The exit statuses the kernel assigns when it kills a task |
 | `families` | Operation selectors of the flight, behavior, config and OTA families |
 | `foreign` | The two calls that let a ring-3 runtime host another system-call ABI |
@@ -113,13 +111,14 @@ Source: `crates/core/abi/src/lib.rs` and the module files beside it.
 ### azos_libsys
 
 Safe wrappers around the kernel's trap, so that a `no_std` program issues
-syscalls without writing assembly. The trap instruction is selected per ISA
-(`ecall` on riscv64, `svc #0` on aarch64; x86_64 is the third `target_arch`
-branch). The result register carries an `i64`; a negative value is an error.
+syscalls without writing assembly. The trap instruction is selected per ISA:
+`ecall` on riscv64 (and riscv32), `svc #0` on aarch64, `syscall` on x86_64.
+The result register carries an `i64`; a negative value is an error. How to
+write a program against it is in [sdk.md](sdk.md#libsys).
 
 | Module | Contents |
 |--------|----------|
-| crate root | The syscall wrappers, the `invoke` entry, the typed capability calls, fast IPC, the vDSO clock |
+| crate root | The syscall wrappers, the `invoke` entry, the typed capability calls, fast IPC, the vDSO clock, `Lock` |
 | `hwcap` | The bits of the vDSO hardware-capability word, per ISA |
 | `ioring` | Ring-3 view of an io_ring page and a producer/consumer over it (`Ring`) |
 | `pipe` | The POSIX pipe ends a process holds, over `azos_bytepipe` |
@@ -135,20 +134,15 @@ Source: `crates/core/libsys/src/lib.rs`, `ioring.rs`, `pipe.rs`, `dev.rs`,
 ### azos_idl
 
 An interface is a Rust trait annotated `#[azos_interface(id = N, level = L)]`.
-One interface generates, from one op table:
-
-| Generated item | Role |
-|----------------|------|
-| `<Name>Client<T: Transport>` | The endpoint-call stub: packs arguments into a `MsgDesc`, calls the `Transport`, unpacks the reply |
-| `<Name>Idl::dispatch` | The server dispatcher: decodes a request, calls the implementation, encodes the reply |
-| `<Name>Direct<S>` | The direct-call stub: the same call in process, with no message |
-| `<Name>Call` | The caller's trait, implemented by both stubs |
-| `<Name>Idl::OPS` | The op table, one `OpInfo` per method |
+From one op table the attribute generates the server dispatcher, an
+endpoint-call stub, a direct-call stub and the caller's trait that both stubs
+implement. [idl.md](idl.md#generated-items) lists every generated item and the
+wire form.
 
 The attribute itself is a proc macro in `crates/core/idl-macros`
-(`azos_idl_macros`, built for the host); `azos_idl` re-exports it. The crate also
-holds `Transport`, `Wire`, `Cap<T>`, `IdlError` and the support the generated
-stubs call.
+(`azos_idl_macros`, built for the host); `azos_idl` re-exports it. The crate
+also holds `Transport`, `Wire`, `Cap<T>`, `IdlError` and the support the
+generated stubs call.
 
 Source: `crates/core/idl/src/lib.rs`, `crates/core/idl/src/lint.rs`,
 `crates/core/idl-macros`.
@@ -163,9 +157,11 @@ endpoint names the resource; the rights are the op classes the holder may use
 (`READ` observes, `WRITE` acts, `EXEC` controls).
 
 Each interface module exports the trait, `<Name>Call`, `<Name>Client`,
-`<Name>Idl` and an `<NAME>_ID` constant; `time` holds only `TIME_ID`. The registry `IFACES` maps a topology
-target `<iface>[.<resource>]` to an interface and a badge (`parse_target`,
-`by_name`, `by_key`).
+`<Name>Idl` and an `<NAME>_ID` constant; `time` holds only `TIME_ID`. The
+registry `IFACES` maps a topology target `<iface>[.<resource>]` to an
+interface and a badge (`parse_target`, `by_name`, `by_key`); its fields are
+described in [idl.md](idl.md#interface-ids-and-the-registry). The interfaces
+the kernel can host, which are the rows of `IFACES`:
 
 | Interface | Module | Resource spelling |
 |-----------|--------|-------------------|
@@ -173,6 +169,8 @@ target `<iface>[.<resource>]` to an interface and a badge (`parse_target`,
 | `LinkKey` | `linkkey` | none |
 | `Keys` | `keys` | none |
 | `Power` | `power` | none |
+| `PowerAssert` | `power_assert` | none (target `powerassert`) |
+| `Authority` | `authority` | none |
 | `Flight`, `Behavior`, `Config`, `Ota` | `families` | none |
 | `Gpio` | `gpio` | `gpio.<controller>.<pin>`, `gpio.<pin>` (controller 0) |
 | `I2c` | `i2c` | `i2c.<bus>.<address>` |
@@ -193,13 +191,20 @@ target `<iface>[.<resource>]` to an interface and a badge (`parse_target`,
 | `Volume` | `volume` | `volume.<n>` (0 the boot volume, `p` the row on partition `p`) |
 | `Frame` | `frame` | `frame.<camera>` |
 | `time` endpoint | `time` | none |
-| `Buzzer` | `buzzer` | not in `IFACES` |
-| `VmCtl` | `vmctl` | not in `IFACES` |
-| `Infer` | `infer` | not in `IFACES`; served by the ring-3 inference service |
-| `Input` | `input` | not in `IFACES`; served by `INPUTD.ELF` on `endpoint.input` |
+
+The interfaces only a ring-3 task serves, which have no `IFACES` row:
+
+| Interface | Module | Served by |
+|-----------|--------|-----------|
+| `Buzzer` | `buzzer` | the buzzer driver, on `endpoint.buzzer` |
+| `PowerMon` | `powermon` | the INA219 driver, on `endpoint.powermon` |
+| `VmCtl` | `vmctl` | `VMMD.ELF`, on `endpoint.vmctl` |
+| `Infer` | `infer` | the inference service, on `endpoint.infer` |
+| `Input` | `input` | `INPUTD.ELF`, on `endpoint.input` |
+| `Node`, `Dir` | `fs` | the file servers: an open file and a directory |
 
 `outcome` holds the outcome codes an op answers with (`outcome::REFUSED`,
-`outcome::NOT_READY`, ...).
+`outcome::NOT_READY`, ...), and `call_slot` the state of a kernel call task.
 
 Source: `crates/core/devif/src/lib.rs` and the module files beside it.
 
@@ -213,13 +218,16 @@ region.
 | `Queue` | SPSC and backpressured; every item is consumed once. A full ring hands the item back or drops and counts it, chosen by `Full` |
 | `Log` | One writer, sequence-numbered slots, overwrite-oldest, any number of readers each with a private cursor; a reader that falls behind is told how many items it lost |
 
-The `region` module holds the shared-memory forms over one SPSC index protocol:
-`SpscRing` (one `u64` per slot) and `SpscSlots` (`W` words per slot), `SpscBytes` (byte slots with
-variable-length payloads), `SpscStream` (a byte stream) and `trace` (per-CPU
-trace record rings). The doorbell is a trait; the ring is pure `no_std`.
+The `region` module holds the shared-memory forms over one SPSC index
+protocol: `SpscRing` (one `u64` per slot), `SpscSlots` (`W` words per slot),
+`SpscBytes` (byte slots with variable-length payloads) and `SpscStream` (a
+byte stream). Beside them, `trace` holds the per-CPU trace record rings and
+`record` the record substrate: one overwrite ring per record source, every
+record behind the same `Envelope`, and one reader, `Merge`, that takes them
+all in time order. The doorbell is a trait; the ring is pure `no_std`.
 
 Source: `crates/core/rings/src/lib.rs`, `queue.rs`, `log.rs`,
-`crates/core/rings/src/region/mod.rs`.
+`crates/core/rings/src/region/mod.rs`, `crates/core/rings/src/region/record.rs`.
 
 ### azos_bytepipe
 
@@ -234,52 +242,39 @@ Source: `crates/core/bytepipe/src/lib.rs`.
 
 ### azos_arch_api
 
-What the kernel needs from an architecture, not how an architecture provides it.
-Every ISA crate (`azos_arch_riscv64`, `azos_arch_aarch64`, `azos_arch_x86_64`) implements this
-surface.
-
-| Item | Captures |
-|------|----------|
-| `Cpu` | Hart id, wait-for-interrupt, halt |
-| `Interrupts` | Enable and disable, timer deadline, IPI send |
-| `Mmu` | Page size, map and unmap, page-table switch, TLB shootdown |
-| `Boot` | Shutdown, reboot, hart start |
-| `Vector` | Optional SIMD kernels |
-| `Pmu` | The cycle, instruction and event counters, with `PmuCaps` |
-| `Hypervisor` | The guest-control surface, with `Exit`, `GuestCtx`, `Stage2Root`; `StageTableMem` (where stage-2 table pages live) and `HypercallHost` (what a hypercall is written against) |
-| `ArchPlatform`, `ArchEntry` | The rest of the contract: required methods an ISA must provide, and the kernel's boot hooks (`FirmwareMemory`, `LineHooks`) |
+What the kernel needs from an architecture, not how an architecture provides
+it. Every ISA crate (`azos_arch_riscv64`, `azos_arch_aarch64`,
+`azos_arch_x86_64`) implements this surface. The traits (`Cpu`, `Interrupts`,
+`Mmu`, `Boot`, `Vector`, `Pmu`, `Hypervisor`, and the platform contract
+`ArchPlatform` and `ArchEntry`) and most helper modules are described in
+[hal.md](hal.md#the-azos_arch_api-contract). Three helper modules are not
+listed there:
 
 | Module | Contents |
 |--------|----------|
-| `isa` | Baseline level and the per-extension `n` / `probe` / `require` policy |
-| `spin` | `SpinWait` and `CasOrder`: spin-wait hints and compare-and-swap |
-| `contig` | Contiguous runs of level-0 leaves |
-| `tlb_gen` | Per-hart TLB generation for retained translations |
-| `entropy` | The CPU's entropy instruction as a seed source |
-| `aging` | The Accessed-bit walk behind `Mmu::harvest_accessed` (page aging) |
-| `pmu` | The performance-counter seam behind `Pmu` |
-| `kaslr` | Virtual KASLR (the Kconfig choice `KASLR_NEVER` / `KASLR_PROBE` / `KASLR_REQUIRE`): policy, slide choice, relocation walk and device-tree seed |
-| `lat` | Masked-window tracer (cargo feature `lat-trace`) |
+| `clock_scale` | A hardware counter's rate converted to Kconfig `TIMER_FREQ` and back |
+| `ioport` | Ring-3 port I/O: the ports a thread has open (`PortGrant`) and the ISA mechanism that enforces them (`IoPorts`) |
+| `mmio` | Device registers: the one way the tree reads and writes MMIO, in the kernel and in a ring-3 driver |
 
-Source: `arch/api/src/lib.rs`, `contract.rs`, `isa.rs`, `spin.rs`,
-`contig.rs`, `tlb_gen.rs`, `entropy.rs`, `aging.rs`, `pmu.rs`, `kaslr.rs`,
-`lat.rs`.
+Source: `arch/api/src/lib.rs`, `contract.rs`, `clock_scale.rs`, `ioport.rs`,
+`mmio.rs`.
 
 ### azos_stdrt
 
 The functions that `library/std/src/sys/*/azos.rs` calls: traps, handles, the
 vDSO clock, threads over `thread_create`, futexes, the hardened allocator, the
 console and the startup block, with no `errno` and no POSIX. It is linked into
-`std` through its `rustc-dep-of-std` feature (`tools/build/sdk_std.py`) and is not used
-by a program directly.
+`std` through its `rustc-dep-of-std` feature (`tools/build/sdk_std.py`) and is
+not used by a program directly. What each part of `std` maps to is in
+[sdk.md](sdk.md#what-the-port-maps-to).
 
-| Module | Contents | Rendered by `make doc` |
-|--------|----------|------------------------|
-| `pure`, `tls`, `netpure`, `entropy` | Code that issues no trap | yes |
-| `sys`, `start`, `time`, `mem`, `alloc`, `thread`, `futex`, `console`, `net` | The trap, startup, clock, memory, threads, locks, streams, sockets | no |
+| Modules | Compiled | Rendered by `make doc` |
+|---------|----------|------------------------|
+| `pure`, `fspure`, `netpure`, `tls`, `entropy`, `terminal` | on every target | yes |
+| `sys`, `start`, `time`, `mem`, `alloc`, `thread`, `futex`, `console`, `fs`, `net` | only on `target_os = "azos"` | no |
 
-The modules in the second row exist only on `target_os = "azos"`, which `make
-doc` does not build for; read their module documentation in
-`crates/core/stdrt/src/<module>.rs`. The `std` overlay itself is in `sdk/std`.
+`make doc` does not build for `target_os = "azos"`, so read the second row's
+module documentation in `crates/core/stdrt/src/<module>.rs`. The `std` overlay
+itself is in `sdk/std`.
 
 Source: `crates/core/stdrt/src/lib.rs`, `sdk/std`, `tools/build/sdk_std.py`.
