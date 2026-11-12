@@ -503,6 +503,31 @@ mod with_option {
     }
 
     #[test]
+    fn the_companions_silence_and_the_operators_each_fire_on_their_own() {
+        use crate::containment::LINK_UP;
+        use crate::link_watch::LinkWatch;
+        let link = LinkWatch::new();
+        let mut d = Deadman::new(500);
+        link.report(&[LINK_UP], 1);
+        d.feed(1);
+        let (mut contained, mut latched) = (0, 0);
+        for now in (10..=3_000).step_by(10) {
+            if now < 1_000 {
+                d.feed(now);
+            }
+            contained += link.tick(now, 100).is_some() as u32;
+            latched += d.expired(now) as u32;
+            if now == 200 {
+                assert_eq!((contained, latched), (1, 0), "the engine went quiet while the operator's heartbeats flow");
+            }
+        }
+        assert_eq!((contained, latched), (1, 1), "each fires once, on its own silence");
+        let frames = include_str!("../../../../crates/domains/robot/safety-core/src/frames.rs");
+        let tick = frames.split("pub fn link_tick").nth(1).and_then(|r| r.split("\n}\n").next()).unwrap();
+        assert!(!tick.contains("estop_in"), "the companion's silence check stands down for nothing");
+    }
+
+    #[test]
     fn a_second_release_verification_inside_the_gap_is_refused() {
         let mut g = ReleaseGap::new(1_000);
         assert!(g.take(5_000));

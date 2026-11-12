@@ -235,9 +235,11 @@ config ESTOP_DEADMAN_TIMEOUT_MS
     help
       Silence longer than this fires the dead-man (ESTOP_DEADMAN_LATCH or
       _CONTAIN); a build assertion keeps it at least two challenge
-      rotations. While the dead-man is armed the companion link's own
-      silence check (`frames::link_tick`) stands down, so one timer owns
-      "the operator went quiet".
+      rotations. The companion link's own silence check
+      (`frames::link_tick`) keeps running beside it: the operator going
+      quiet and the behaviour engine going quiet are different facts, and
+      either one firing first acts. The latch is taken once, and
+      containment armed twice is armed once.
 
       Cost: none.
 

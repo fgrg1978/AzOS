@@ -172,11 +172,6 @@ fn link_state(body: &[u8]) {
 
 /// A session reported up that stopped being reported: the engine is gone.
 pub fn link_tick(now: u64) {
-    // The e-stop ingress's dead-man, once armed, owns the operator's silence.
-    #[cfg(feature = "estop-ingress")]
-    if crate::estop_in::deadman_owns_silence() {
-        return;
-    }
     let silence = azos_behavior::containment::LINK_SILENCE_MS * azos_drv_sys::timebase::TIMER_FREQ / 1000;
     if let Some(loss) = azos_behavior::link_watch::LINK.tick(now, silence) {
         companion_lost(loss, now);

@@ -135,6 +135,13 @@ mod estop_line;
 mod estop_ingress;
 #[cfg(test)]
 mod estop_ingress_tests;
+// The companion link's silence watch, beside the ingress's dead-man.
+#[allow(dead_code)]
+#[path = "../../../../crates/domains/robot/behavior/src/containment.rs"]
+mod containment;
+#[allow(dead_code)]
+#[path = "../../../../crates/domains/robot/behavior/src/link_watch.rs"]
+mod link_watch;
 #[cfg(test)]
 mod unserved;
 

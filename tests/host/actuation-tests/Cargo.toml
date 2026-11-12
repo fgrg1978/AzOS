@@ -49,6 +49,11 @@ estop-release-v2-canary = ["estop-ingress"]
 estop-ingress-no-push-filter-canary = ["estop-ingress"]
 estop-ingress-no-peer-slot-canary = ["estop-ingress"]
 estop-ingress-one-lane-canary = ["estop-ingress"]
+# containment.rs and link_watch.rs (crates/domains/robot/behavior)'s canaries, beside the dead-man.
+link-silence-canary = []
+reconnect-any-beat-canary = []
+drone-cut-canary = []
+ground-drives-canary = []
 # effect_gate.rs's gate canary: the device op is issued before its record is
 # committed. A known value here, off unless the canary row builds with it.
 effect-issue-before-commit-canary = []

@@ -14,8 +14,6 @@
 //! (Kconfig `ESTOP_DEADMAN_*`); STATUS goes out on every transport. A refusal
 //! is a `Rule::EstopIngress` record, the 1st, 10th, 100th... of each code.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use azos_actuation::estop_ingress::{self as az, Ingress, Judge, Verdicts, View};
 use azos_sync::SpinLock;
 
@@ -139,14 +137,6 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     #[cfg(feature = "estop-ingress-uart")]
     line: az::Assembler::new(),
 });
-
-/// Armed dead-man: `frames::link_tick` stands down while it owns the silence.
-static DEADMAN_ARMED: AtomicBool = AtomicBool::new(false);
-
-/// Does the ingress's dead-man own "the operator went quiet" now?
-pub fn deadman_owns_silence() -> bool {
-    DEADMAN_ON && DEADMAN_ARMED.load(Ordering::Acquire)
-}
 
 fn ticks(ms: u64) -> u64 {
     (azos_drv_sys::timebase::freq() * ms / 1000).max(1)
@@ -300,7 +290,6 @@ fn tick(now: u64) {
                 deadman = true;
                 st.fired = true;
             }
-            DEADMAN_ARMED.store(st.judge.deadman.armed(), Ordering::Release);
             if now >= st.next_challenge {
                 if let (Some(c), Some(ing)) = (draw_u32(), st.ingress.as_mut()) {
                     ing.rotate_challenge(c);
