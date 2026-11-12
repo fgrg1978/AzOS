@@ -83,6 +83,8 @@ pci = []
 blk-poll-canary = []
 blk-stall-canary = []
 blk-discard-unmap-canary = []
+blk-short-len-canary = []
+queue-foreign-tag-canary = []
 # virtio/blk.rs's F1 probe and its canary: known values, never enabled.
 blk-wait-probe = []
 blk-lock-wait-canary = []

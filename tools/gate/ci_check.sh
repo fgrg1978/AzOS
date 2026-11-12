@@ -14963,6 +14963,10 @@ host_job host_canary_row "ring-3: dt lossy compatible canary" hwbus-tests dt-los
     a_truncated_or_non_utf8_compatible_is_never_a_listed_peripheral
 host_job host_canary_row "ring-3: window overlap canary" hwbus-tests window-overlap-canary \
     a_window_over_ram_the_kernel_or_a_core_block_is_refused
+host_job host_canary_row "virtio-blk: a short used length canary" drivers-tests blk-short-len-canary \
+    a_read_the_device_finished_short_is_an_io_error_not_the_old_staging_bytes
+host_job host_canary_row "block queue: a tag nobody holds canary" drivers-tests queue-foreign-tag-canary \
+    a_completion_for_a_tag_nobody_holds_cuts_the_device_off
 host_job host_canary_row "ext4: a hole in a directory is walked per block canary" ext4-tests hole-walk-canary \
     a_directory_that_claims_the_partition_but_maps_little_ends_in_a_few_steps
 host_job host_canary_row "ext4: a listed entry is resolved by path canary" ext4-tests seen-resolve-canary \

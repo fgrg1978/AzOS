@@ -74,6 +74,8 @@ struct Fake {
     /// The next command is abandoned by a reset of the device (another
     /// command's budget ran out): `HwStatus::Reset`, the device alive.
     abandon: AtomicBool,
+    /// The next reap that reports a command also reports a tag no command holds.
+    ghost: AtomicBool,
     /// Flush answers.
     flush_status: Mutex<HwStatus>,
     /// Discard answers.
@@ -109,6 +111,7 @@ impl Fake {
             stuck: Mutex::new(Vec::new()),
             fail_write: AtomicBool::new(false),
             abandon: AtomicBool::new(false),
+            ghost: AtomicBool::new(false),
             flush_status: Mutex::new(HwStatus::Ok),
             discard_status: Mutex::new(HwStatus::Ok),
             starts: AtomicUsize::new(0),
@@ -277,6 +280,10 @@ impl HwQueue for Fake {
             n += 1;
             false
         });
+        if n > 0 && self.ghost.swap(false, Ordering::SeqCst) {
+            out[n] = HwDone { tag: (HW_TAGS_MAX - 1) as u8, status: HwStatus::Ok };
+            n += 1;
+        }
         n
     }
 
@@ -1062,6 +1069,19 @@ fn a_dead_device_ends_the_request_instead_of_hanging_it() {
     assert_eq!(write(q, &hw, 4, 4, 0, 1), Err(Failure::Ended(Outcome::Io)));
     assert_eq!(read(q, &hw, 4, 4).unwrap_err(), Failure::Ended(Outcome::Io));
     assert_eq!(q.flush(&hw, 7), Err(Failure::Ended(Outcome::Io)));
+}
+
+/// **Discriminates.** A device that reports a tag the layer holds no command
+/// for has lost its slot bookkeeping: the request in flight still completes,
+/// and nothing more is started on it. Canary (`queue-foreign-tag-canary`):
+/// the report is dropped and the layer goes on starting commands.
+#[test]
+fn a_completion_for_a_tag_nobody_holds_cuts_the_device_off() {
+    let (q, hw) = (queue(), Fake::new(64, 8, 2));
+    hw.ghost.store(true, Ordering::SeqCst);
+    assert_eq!(write(q, &hw, 4, 4, 0, 1), Ok(()), "the command the device really finished");
+    assert_eq!(write(q, &hw, 8, 4, 0, 1), Err(Failure::Ended(Outcome::Io)), "nothing is started on a device that lies about tags");
+    assert_eq!(hw.starts.load(Ordering::SeqCst), 1);
 }
 
 #[test]

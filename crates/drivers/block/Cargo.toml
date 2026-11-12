@@ -41,6 +41,10 @@ mmc-status-unchecked-canary = []
 # `mmc_flush` polls CMD13 back to back.
 mmc-no-poll-pause-canary = []
 
+# Gate canary only: the request layer drops a completion for a tag it holds no
+# command for instead of cutting the device off.
+queue-foreign-tag-canary = []
+
 # Kconfig DRV_NVME: the native NVMe driver (nvme.rs) over PCI + MSI-X, which
 # reuse the virtio crate's BAR mapping and MSI route (its `pci` feature).
 nvme = ["azos_drv_virtio/pci", "dep:azos_pci", "dep:azos_nvme", "dep:azos_mm", "dep:azos_dma", "dep:azos_arch", "dep:azos_percpu"]

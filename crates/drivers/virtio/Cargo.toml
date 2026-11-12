@@ -20,6 +20,9 @@ blk-stall-canary = []
 blk-discard-unmap-canary = []
 # Gate canary only: a keyboard's key bytes are dropped instead of queued in the
 # console ring (`input::irq`); the `sh: virtio keyboard` row must then fail.
+# Gate canary only: a used entry's length is ignored again, so a read the device
+# finished short is taken for its whole data.
+blk-short-len-canary = []
 input-rx-canary = []
 # Gate canary only: the NIC's TX staging buffers are not mapped through its DMA
 # domain; behind an IOMMU the first frame's read is refused and the fault task

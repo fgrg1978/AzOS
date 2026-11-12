@@ -61,7 +61,7 @@ use super::{
 };
 use super::{mmio_read, mmio_write, probe, reset_confirmed, unmap_all, virtq_init, virtq_remap, virtq_reprogram, virtq_unmap,
             Release, RESET_WAIT_US,
-            virtq_alloc_desc, virtq_free_desc, virtq_submit, virtq_poll,
+            virtq_alloc_desc, virtq_free_desc, virtq_submit, virtq_poll_with_len,
             read_config32, read_config64};
 use azos_dma::Direction;
 use azos_drv_api::block::{Claim, DeviceWait, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, StallClock, HW_TAGS_MAX, STALL_GAP_US, STALL_SAY_EVERY_US};
@@ -1004,7 +1004,7 @@ fn reprogram(dev: &BlkDev, late: u32) -> bool {
 unsafe fn drain(q: usize) {
     let dev = &*(&raw const BLK_DEV);
     let vq = &mut (*(&raw mut VQS))[q];
-    while let Some(id) = virtq_poll(vq) {
+    while let Some((id, written)) = virtq_poll_with_len(vq) {
         let found = (0..dev.slots).find(|&t| {
             proto::queue_of(t, dev.queues) == q
                 && SLOT_INFLIGHT[t].load(Ordering::Relaxed)
@@ -1029,7 +1029,7 @@ unsafe fn drain(q: usize) {
         // so the sentinel store at submit cannot be constant-propagated into
         // the comparison. (Ordering: the acquire fence in `virtq_poll` sits
         // between observing the used index and this read.)
-        let st = core::ptr::read_volatile(&raw const BLK_STATUS[t].0);
+        let st = proto::status_for_written(core::ptr::read_volatile(&raw const BLK_STATUS[t].0), ch.read_len, written);
         SLOT_STATUS[t].store(st, Ordering::Relaxed);
         SLOT_DONE[t].store(true, Ordering::Release);
     }

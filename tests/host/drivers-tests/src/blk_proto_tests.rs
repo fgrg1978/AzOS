@@ -246,3 +246,17 @@ mod stall {
         assert_eq!(c.look(20_000, GAP, SAY, true), Some(StallNote { ticks: 15_990, held: 2 }));
     }
 }
+
+#[test]
+fn a_read_the_device_finished_short_is_an_io_error_not_the_old_staging_bytes() {
+    let read = 4096;
+    assert_eq!(status_for_written(S_OK, read, read + 1), S_OK);
+    assert_eq!(status_for_written(S_OK, read, 1), azos_virtio_proto::blk::S_IOERR, "status byte only");
+    assert_eq!(status_for_written(S_OK, read, read), azos_virtio_proto::blk::S_IOERR, "data without the status byte");
+    assert_eq!(status_for_written(S_OK, read, 0), azos_virtio_proto::blk::S_IOERR);
+    // A write or a flush owes the status byte alone.
+    assert_eq!(status_for_written(S_OK, 0, 1), S_OK);
+    assert_eq!(status_for_written(S_OK, 0, 0), azos_virtio_proto::blk::S_IOERR);
+    // A status the device already failed is not turned into another one.
+    assert_eq!(status_for_written(S_UNSUPP, 0, 1), S_UNSUPP);
+}

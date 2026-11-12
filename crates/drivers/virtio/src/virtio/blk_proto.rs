@@ -136,3 +136,19 @@ pub fn status_of(data: bool, status: u8) -> HwStatus {
         _ => HwStatus::Io,
     }
 }
+
+/// The status of a command whose used entry says the device wrote `written`
+/// bytes of its device-writable buffers: a read owes `read_len` data bytes
+/// and the status byte. A device that finishes with less left part of the
+/// staging buffer as an earlier command left it, which the reader would take
+/// for its data, so an `S_OK` it did not earn is an I/O error.
+pub fn status_for_written(status: u8, read_len: usize, written: usize) -> u8 {
+    if cfg!(feature = "blk-short-len-canary") {
+        return status;
+    }
+    if status == S_OK && written < read_len.saturating_add(1) {
+        wire::S_IOERR
+    } else {
+        status
+    }
+}

@@ -555,6 +555,9 @@ pub struct ReqQueue {
     preflush_busy: AtomicBool,
     /// The device answered [`Claim::Dead`]: reported once.
     offline: AtomicBool,
+    /// The device reported a tag the layer holds no command for: its slot
+    /// bookkeeping cannot be trusted, so nothing more is started on it.
+    broken: AtomicBool,
     /// The task that sleeps in the device for everyone.
     reaper: AtomicBool,
     /// Bumped before every wake of `done` / `space`: a sleeper registers,
@@ -592,6 +595,7 @@ impl ReqQueue {
             pending: AtomicBool::new(false),
             preflush_busy: AtomicBool::new(false),
             offline: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
             reaper: AtomicBool::new(false),
             done_epoch: AtomicU32::new(0),
             space_epoch: AtomicU32::new(0),
@@ -824,6 +828,12 @@ impl ReqQueue {
         let n = hw.reap(&mut out);
         for d in &out[..n.min(HW_TAGS_MAX)] {
             let Some(g) = self.inflight.lock().get_mut(d.tag as usize).and_then(|s| s.take()) else {
+                // Releasing the tag could free one a submitter claimed and has
+                // not started yet, so it stays as it is and the device is cut off.
+                if !cfg!(feature = "queue-foreign-tag-canary") {
+                    self.broken.store(true, Ordering::SeqCst);
+                }
+                azos_drv_sys::kerr!("[BLOCK] the device completed tag {} that no command holds: no more commands are started on it", d.tag);
                 continue;
             };
             self.complete(hw, d.tag, g, d.status);
@@ -930,7 +940,7 @@ impl ReqQueue {
         let caps = hw.caps();
         loop {
             let Pick::Group(mut g) = self.pick(&caps) else { return };
-            let tag = match hw.claim() {
+            let tag = match if self.broken.load(Ordering::SeqCst) { Claim::Dead } else { hw.claim() } {
                 Claim::Tag(t) if (t as usize) < HW_TAGS_MAX => t,
                 Claim::Tag(_) => {
                     // A device offering more tags than the layer tracks
@@ -1371,6 +1381,7 @@ pub fn bind(hw: &'static dyn HwQueue) {
 pub fn rebound(hw: &'static dyn HwQueue) {
     if BOUND.lock().is_some_and(|b| core::ptr::addr_eq(b as *const dyn HwQueue, hw as *const dyn HwQueue)) {
         GLOBAL.offline.store(false, Ordering::SeqCst);
+        GLOBAL.broken.store(false, Ordering::SeqCst);
     }
 }
 
