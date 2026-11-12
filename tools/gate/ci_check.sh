@@ -12498,7 +12498,7 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          shell-tests sh-tests term-tests input-tests inputd-tests audiod-tests names-tests coreutils-tests devif-tests panic-policy-tests energy-tests thermal-tests power-tests linux-abi-tests linux-rt-tests ualloc-tests
          fuzz-replay percpu-tests trace-tests iommu-tests pci-tests dma-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests micro-tests hwbus-tests
-         logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof
+         logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof estop-ingress-tests
          usb-tests usb-hid-tests relibc-azos-tests rpc-tests tpm-tests soc-tests compmgr-tests compose-tests compositor-tests cfi-tests zenohd-tests tls-tests ptpd-tests quic-tests mcpd-tests sshd-tests ethercat-tests infsrv-tests usb-cdc-tests usb-uvc-tests srv-tests ext4-tests"
 # The same hole, one suite at a time: percpu-tests and four suites
 # from b6d74c00 were never in the list above. Every tracked suite is now either
@@ -31761,6 +31761,61 @@ else
     fi
 fi
 fi; ci_row_end
+
+# Kani: the e-stop ingress's harnesses (crates/core/actuation/src/estop_ingress.rs, through
+# tests/host/estop-ingress-tests): parse and step total over a 208-byte buffer, no Stop without
+# a verified tag, the sequence floor moves only after one, and the step never releases. Same
+# conditions as the row above: a directory outside the tree, every harness the file declares
+# verified, Kani absent is a SKIP.
+if ci_row_begin "formal: Kani estop ingress"; then
+printf "  %-26s" "formal: Kani estop ingress..."
+if ! "$CARGO" kani --version >/dev/null 2>&1; then
+    echo "SKIP (cargo kani not installed: nothing was verified)"
+else
+    kani_want="$(grep -c '#\[kani::proof\]' "${REPO_ROOT}/crates/core/actuation/src/estop_ingress.rs")"
+    kani_cwd="$(mktemp -d)"
+    kani_out="$(cd "$kani_cwd" && "$CARGO" kani -Z stubbing \
+        --manifest-path "${REPO_ROOT}/tests/host/estop-ingress-tests/Cargo.toml" \
+        --target-dir "$AZOS_OUT/target/kani-estop" 2>&1)"
+    rmdir "$kani_cwd" 2>/dev/null
+    if [ -n "$kani_want" ] && [ "$kani_want" -gt 0 ] \
+       && printf '%s\n' "$kani_out" | qgrep -qF "Complete - ${kani_want} successfully verified harnesses, 0 failures, ${kani_want} total."; then
+        ok
+    else
+        bad; echo "      expected ${kani_want:-?} verified harnesses; Kani said:"
+        printf '%s\n' "$kani_out" | grep -E "^Checking harness|VERIFICATION|^Complete|^error|FAILURE" \
+            | sed -n 1,20p | sed 's/^/        /'
+    fi
+fi
+fi; ci_row_end
+
+# Each canary puts one check of the ingress back and must turn exactly its harness red (the
+# harness fails, and Kani names the failed check). A target dir per canary.
+kani_estop_canary_row() { # <label> <feature> <harness>
+    ci_tier_skips "$1" && return 0
+    printf "  %-26s" "${1}..."
+    if ! "$CARGO" kani --version >/dev/null 2>&1; then
+        echo "SKIP (cargo kani not installed: nothing was verified)"
+        return 0
+    fi
+    local cwd out
+    cwd="$(mktemp -d)"
+    out="$(cd "$cwd" && "$CARGO" kani -Z stubbing \
+        --manifest-path "${REPO_ROOT}/tests/host/estop-ingress-tests/Cargo.toml" \
+        --target-dir "$AZOS_OUT/target/kani-estop-$2" --features "$2" --harness "$3" 2>&1)"
+    rmdir "$cwd" 2>/dev/null
+    if printf '%s\n' "$out" | qgrep -qF "VERIFICATION:- FAILED" \
+       && printf '%s\n' "$out" | qgrep -qF "Complete - 0 successfully verified harnesses, 1 failures, 1 total."; then
+        ok; printf '%s\n' "$out" | grep -m1 "^Failed Checks" | cut -c1-200 | sed 's/^/      canary caught: /'
+    else
+        bad; echo "      $2: harness $3 did not fail alone"
+        printf '%s\n' "$out" | grep -E "VERIFICATION|^Complete|^error" | sed -n 1,6p | sed 's/^/        /'
+    fi
+}
+host_job kani_estop_canary_row "kani estop canary: any tag" estop-ingress-no-mac-canary no_stop_without_a_verified_tag
+host_job kani_estop_canary_row "kani estop canary: floor first" estop-ingress-floor-before-mac-canary the_sequence_floor_moves_only_after_a_verified_tag
+host_job kani_estop_canary_row "kani estop canary: arming" estop-ingress-no-arming-canary the_step_never_releases
+host_job kani_estop_canary_row "kani estop canary: length" estop-ingress-length-canary parse_is_total_over_a_fixed_buffer
 
 # TLC: the TLA+ memory-model spec (formal/tla/mm.tla) must pass its config, and every
 # mm_mut_*.cfg (one injected defect each) must be rejected for the invariant named on its

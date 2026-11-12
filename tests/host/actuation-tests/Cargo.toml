@@ -11,6 +11,7 @@ description = "Host-side tests for write-ahead receipts (innovation B1): the eff
 #            (the two write-ahead tests must FAIL; see src/lib.rs)
 
 # estop.rs carries `#[cfg(kani)]` (the proof hooks); declared so the build does not warn.
+# estop_ingress.rs carries `#[cfg(kani)]` proof harnesses (run from tests/host/estop-ingress-tests).
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 

@@ -1,0 +1,33 @@
+[package]
+name = "azos_estop_ingress_tests"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The AZES v1 ingress parser (crates/core/actuation/src/estop_ingress.rs) under the Kani harnesses the module carries. Excluded from workspace."
+
+# Kani:  cd "$(mktemp -d)" && cargo kani -Z stubbing --manifest-path <repo>/tests/host/estop-ingress-tests/Cargo.toml
+# Canary: add `--features estop-ingress-no-mac-canary --harness no_stop_without_a_verified_tag`: the harness fails.
+
+# estop_ingress.rs carries `#[cfg(kani)]` proof harnesses.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[features]
+# estop_ingress.rs's canaries (crates/core/actuation/Cargo.toml): known values, off unless a canary row builds with them.
+estop-ingress-no-mac-canary = []
+estop-ingress-no-arming-canary = []
+estop-ingress-nonce-floor-canary = []
+estop-ingress-replay-canary = []
+estop-ingress-stale-challenge-canary = []
+estop-ingress-no-budget-canary = []
+estop-ingress-floor-before-mac-canary = []
+estop-ingress-no-boot-canary = []
+estop-ingress-no-device-canary = []
+estop-ingress-length-canary = []
+estop-ingress-reserved-canary = []
+
+[dependencies]
+azos_crypto = { path = "../../../crates/core/crypto" }
+
+[workspace]

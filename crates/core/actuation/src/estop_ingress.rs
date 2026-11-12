@@ -296,3 +296,212 @@ impl Ingress {
         }
     }
 }
+
+// Bounded proofs (`cargo kani`, tests/host/estop-ingress-tests). HMAC-SHA256 is
+// replaced by a function the prover picks freely: each proof then holds for
+// every tag function, and what it checks about the stub's call (key, device,
+// body) is what ties the verdict to the frame's own bytes.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    static mut CALLS: u32 = 0;
+    static mut OUT: [u8; KEY_BYTES] = [0; KEY_BYTES];
+    static mut SEEN_KEY: [u8; KEY_BYTES] = [0; KEY_BYTES];
+    static mut SEEN_DEVICE: [u8; DEVICE_ID_BYTES] = [0; DEVICE_ID_BYTES];
+    static mut SEEN_BODY: [u8; RELEASE_LEN] = [0; RELEASE_LEN];
+    static mut SEEN_BODY_LEN: usize = 0;
+    static mut SEEN_SHAPE: bool = false;
+
+    fn hmac_stub(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+        let out: [u8; 32] = kani::any();
+        // SAFETY: the proofs run one thread.
+        unsafe {
+            CALLS += 1;
+            OUT = out;
+            SEEN_SHAPE = key.len() == KEY_BYTES
+                && parts.len() == 3
+                && parts[0] == TAG_CONTEXT
+                && parts[1].len() == DEVICE_ID_BYTES
+                && parts[2].len() <= RELEASE_LEN;
+            if SEEN_SHAPE {
+                core::ptr::copy_nonoverlapping(key.as_ptr(), core::ptr::addr_of_mut!(SEEN_KEY) as *mut u8, KEY_BYTES);
+                core::ptr::copy_nonoverlapping(
+                    parts[1].as_ptr(),
+                    core::ptr::addr_of_mut!(SEEN_DEVICE) as *mut u8,
+                    DEVICE_ID_BYTES,
+                );
+                SEEN_BODY_LEN = parts[2].len();
+                core::ptr::copy_nonoverlapping(
+                    parts[2].as_ptr(),
+                    core::ptr::addr_of_mut!(SEEN_BODY) as *mut u8,
+                    parts[2].len(),
+                );
+            }
+        }
+        out
+    }
+
+    fn ingress() -> Ingress {
+        let mac_budget: u32 = kani::any();
+        kani::assume(mac_budget > 0);
+        let mac_left: u32 = kani::any();
+        kani::assume(mac_left <= mac_budget);
+        Ingress {
+            key: kani::any(),
+            device: kani::any(),
+            dev: kani::any(),
+            boot: kani::any(),
+            seq_floor: kani::any(),
+            challenge: kani::any(),
+            prev_challenge: kani::any(),
+            mac_budget,
+            mac_left,
+        }
+    }
+
+    fn view() -> View {
+        View { arming: kani::any(), nonce_floor: kani::any() }
+    }
+
+    /// The tag check the step ran, as the stub saw it: one call, over this
+    /// ingress's key and device and this frame's bytes before the tag, and the
+    /// frame's tag is the stub's answer.
+    fn tag_was_verified(ing: &Ingress, frame: &[u8]) -> bool {
+        let need = match frame.get(OFF_KIND).and_then(|&k| len_of(k)) {
+            Some(n) if n == frame.len() => n,
+            _ => return false,
+        };
+        let body = need - TAG_LEN;
+        // SAFETY: the proofs run one thread.
+        let (calls, shape, key, device, seen_len, seen_body, out) =
+            unsafe { (CALLS, SEEN_SHAPE, SEEN_KEY, SEEN_DEVICE, SEEN_BODY_LEN, SEEN_BODY, OUT) };
+        calls == 1
+            && shape
+            && key == ing.key
+            && device == ing.device
+            && seen_len == body
+            && seen_body[..body] == frame[..body]
+            && frame[body..] == out[..TAG_LEN]
+    }
+
+    fn seq_of(frame: &[u8]) -> u64 {
+        be64(frame, OFF_SEQ)
+    }
+
+    fn reset() {
+        // SAFETY: the proofs run one thread.
+        unsafe { CALLS = 0 }
+    }
+
+    /// `parse` is total over every byte string up to the largest a transport
+    /// buffer holds, and what it accepts has the exact length of its kind.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn parse_is_total_over_a_fixed_buffer() {
+        let buf: [u8; 208] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+        let frame = &buf[..n];
+        if let Ok(f) = parse(frame) {
+            let need = len_of(frame[OFF_KIND]).unwrap();
+            assert!(n == need);
+            assert!(f.body.len() + f.tag.len() == need);
+            assert!(f.tag.len() == TAG_LEN);
+            assert!(matches!(f.kind, Kind::Release) == (frame[OFF_KIND] == KIND_RELEASE));
+            assert!(f.sig.len() == if matches!(f.kind, Kind::Release) { SIG_LEN } else { 0 });
+        }
+    }
+
+    /// `step` is total over every frame up to 208 bytes and any state.
+    #[kani::proof]
+    #[kani::unwind(100)]
+    #[kani::stub(hmac_sha256, hmac_stub)]
+    fn step_is_total_over_a_fixed_buffer() {
+        let buf: [u8; 208] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+        let mut ing = ingress();
+        reset();
+        let _ = ing.step(&buf[..n], &view());
+        assert!(ing.mac_left <= ing.mac_budget);
+    }
+
+    /// No `Stop` (and no heartbeat, no release candidate) unless the frame's
+    /// tag was checked against its own bytes and matched.
+    #[kani::proof]
+    #[kani::unwind(100)]
+    #[kani::stub(hmac_sha256, hmac_stub)]
+    fn no_stop_without_a_verified_tag() {
+        let buf: [u8; RELEASE_LEN] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+        let frame = &buf[..n];
+        let mut ing = ingress();
+        reset();
+        match ing.step(frame, &view()) {
+            Action::Stop { .. } => {
+                assert!(n > OFF_KIND && frame[OFF_KIND] == KIND_STOP);
+                assert!(tag_was_verified(&ing, frame));
+            }
+            Action::Heartbeat => {
+                assert!(n > OFF_KIND && frame[OFF_KIND] == KIND_HEARTBEAT);
+                assert!(tag_was_verified(&ing, frame));
+            }
+            Action::ReleaseCandidate(_) => assert!(tag_was_verified(&ing, frame)),
+            Action::Drop(_) => {}
+        }
+    }
+
+    /// The sequence floor never goes down, and moves only to the `seq` of a
+    /// frame whose tag verified and which was above it.
+    #[kani::proof]
+    #[kani::unwind(100)]
+    #[kani::stub(hmac_sha256, hmac_stub)]
+    fn the_sequence_floor_moves_only_after_a_verified_tag() {
+        let buf: [u8; RELEASE_LEN] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+        let frame = &buf[..n];
+        let mut ing = ingress();
+        let before = ing.seq_floor;
+        reset();
+        let _ = ing.step(frame, &view());
+        assert!(ing.seq_floor >= before);
+        if ing.seq_floor != before {
+            assert!(tag_was_verified(&ing, frame));
+            assert!(ing.seq_floor == seq_of(frame));
+            assert!(ing.seq_floor > before);
+        }
+    }
+
+    /// The step never releases: a RELEASE frame yields at most a candidate for
+    /// the signature check, and only under a verified tag, the current arming
+    /// and a nonce above the floor; every other kind yields none. `Action` has
+    /// no variant that clears the latch (the match below is exhaustive).
+    #[kani::proof]
+    #[kani::unwind(100)]
+    #[kani::stub(hmac_sha256, hmac_stub)]
+    fn the_step_never_releases() {
+        let buf: [u8; RELEASE_LEN] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+        let frame = &buf[..n];
+        let v = view();
+        let mut ing = ingress();
+        reset();
+        match ing.step(frame, &v) {
+            Action::ReleaseCandidate(r) => {
+                assert!(n == RELEASE_LEN && frame[OFF_KIND] == KIND_RELEASE);
+                assert!(tag_was_verified(&ing, frame));
+                assert!(r.arming == v.arming && be32(frame, OFF_CTX) == v.arming);
+                assert!(r.nonce > v.nonce_floor && be64(frame, OFF_NONCE) == r.nonce);
+                assert!(r.sig[..] == frame[OFF_SIG..OFF_SIG + SIG_LEN]);
+            }
+            Action::Stop { .. } | Action::Heartbeat => {
+                assert!(n >= OFF_KIND + 1 && frame[OFF_KIND] != KIND_RELEASE);
+            }
+            Action::Drop(_) => {}
+        }
+    }
+}
