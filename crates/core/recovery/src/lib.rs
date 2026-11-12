@@ -31,7 +31,9 @@ pub mod unbuilt;
 #[cfg(feature = "boot-slots")]
 mod ota;
 #[cfg(feature = "key-rotation")]
-pub use ota::key_rotation_record;
+mod keys;
+#[cfg(feature = "key-rotation")]
+pub use keys::key_rotation_record;
 #[cfg(feature = "boot-slots")]
 pub use ota::ota_recv_task_entry;
 #[cfg(feature = "boot-slots")]

@@ -31,7 +31,7 @@ pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
         cmd_ota_rollback();
     } else if args[1] == b"keys" {
         #[cfg(feature = "key-rotation")]
-        cmd_ota_keys(args, argc);
+        crate::keys::cmd_ota_keys(args, argc);
         #[cfg(not(feature = "key-rotation"))]
         azos_drv_sys::kconsoleln!("[OTA] 'ota keys' needs key rotation (KEY_ROTATION); this image was built without it");
     } else if args[1] == b"recv" {
@@ -47,49 +47,6 @@ pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
         cmd_ota_recv(port);
     } else {
         azos_drv_sys::kconsoleln!("[OTA] Unknown subcommand. Use: recv, status, verify, rollback");
-    }
-}
-
-/// One `key-rotation` decision record for an outcome of the update key set
-/// (the boot's replay and an applied record alike).
-#[cfg(feature = "key-rotation")]
-pub fn key_rotation_record(o: &azos_ota::KeySetOutcome) {
-    let verdict = if o.result.is_ok() { azos_decision::Verdict::Admit } else { azos_decision::Verdict::Refuse };
-    azos_decision::record(azos_decision::Rule::KeyRotation, verdict, o.seq, o.numbers());
-    match o.result {
-        Ok(()) => azos_drv_sys::kconsoleln!("[KEYS] record {} (op {}) applied: key epoch floor {}", o.seq, o.op, o.floor),
-        Err(why) => azos_drv_sys::kconsoleln!("[KEYS] record {} (op {}) REFUSED: {:?}", o.seq, o.op, why),
-    }
-}
-
-#[cfg(feature = "key-rotation")]
-fn cmd_ota_keys(args: &[&[u8]; MAX_ARGS], argc: usize) {
-    if argc >= 4 && args[2] == b"apply" {
-        let mut fd_table = azos_fs::ScratchFds::new();
-        let fd = azos_fs::vfs_open(&mut fd_table, args[3], azos_fs::O_RDONLY);
-        if fd < 0 {
-            azos_drv_sys::kconsoleln!("[KEYS] cannot open the record file");
-            return;
-        }
-        let mut rec = [0u8; azos_ota::KEY_RECORD_MAX_LEN + 1];
-        let mut n = 0usize;
-        while n < rec.len() {
-            let k = azos_fs::vfs_read(&mut fd_table, fd, rec[n..].as_mut_ptr(), rec.len() - n);
-            if k <= 0 {
-                break;
-            }
-            n += k as usize;
-        }
-        azos_fs::vfs_close(&mut fd_table, fd);
-        // The outcome is printed and recorded by `key_rotation_record`.
-        azos_ota::key_set_apply(&rec[..n], &mut |o| key_rotation_record(o));
-    } else if argc == 2 {
-        let s = azos_ota::key_set_status();
-        azos_drv_sys::kconsoleln!(
-            "[KEYS] {} verifying key(s) of at most {}, key epoch floor {}, last record {}",
-            s.verifying, azos_ota::KEY_SET_N, s.floor, s.seq);
-    } else {
-        azos_drv_sys::kconsoleln!("Usage: ota keys [apply <path>]");
     }
 }
 
