@@ -127,6 +127,13 @@ impl Cpu for Aarch64 {
         crate::timer::now_ticks()
     }
 
+    /// `CNTFRQ_EL0`: `now_ticks` is scaled to `TIMER_FREQ`, the raw
+    /// `CNTVCT_EL0` runs at this.
+    #[inline]
+    fn counter_freq(&self) -> u64 {
+        crate::cpu::timer_freq_hw()
+    }
+
     #[inline(always)]
     fn percpu_base(&self) -> usize {
         let b: usize;

@@ -157,6 +157,19 @@ pub trait Cpu: Send + Sync {
     fn clock_calibrated(&self) -> bool {
         true
     }
+    /// Ticks per second of [`Self::now_ticks`]: Kconfig `TIMER_FREQ` on every
+    /// ISA (aarch64 and x86_64 scale their counters to it).
+    #[inline]
+    fn timer_freq(&self) -> u64 {
+        azos_limits::TIMER_FREQ as u64
+    }
+    /// Ticks per second of the raw hardware counter, for what reads it
+    /// unscaled (the tracer's stamps, a device clocked by it): `CNTFRQ_EL0` on
+    /// aarch64, [`Self::timer_freq`] where the counter is not scaled.
+    #[inline]
+    fn counter_freq(&self) -> u64 {
+        self.timer_freq()
+    }
 
     // ── Per-CPU base register (NRCPUS) ─────────────────────────
     //

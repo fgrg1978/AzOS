@@ -39,7 +39,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use azos_arch::Cpu as _;
+use azos_arch::ARCH;
+use azos_arch_api::{Cpu, Interrupts};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub mod nohz;
@@ -60,16 +61,15 @@ pub const SOURCE: ArchTime = ArchTime;
 impl TimeSource for ArchTime {
     #[inline(always)]
     fn hz(&self) -> u64 {
-        TIMER_FREQ
+        ARCH.timer_freq()
     }
     #[inline(always)]
     fn now_ticks(&self) -> u64 {
-        azos_arch::ARCH.now_ticks()
+        ARCH.now_ticks()
     }
     #[inline(always)]
     fn arm(&self, deadline_ticks: u64) {
-        use azos_arch::Interrupts;
-        azos_arch::ARCH.set_timer_deadline(deadline_ticks);
+        ARCH.set_timer_deadline(deadline_ticks);
     }
 }
 
@@ -77,7 +77,7 @@ impl TimeSource for ArchTime {
 /// the TSC is calibrated, when its stamps run fast.
 #[inline]
 pub fn calibrated() -> bool {
-    azos_arch::ARCH.clock_calibrated()
+    ARCH.clock_calibrated()
 }
 
 /// Read the monotonic tick counter.
@@ -143,21 +143,14 @@ impl azos_drvkit::Ticks for Timebase {
 /// (`ArchEntry::timebase_hz`).
 #[inline(always)]
 pub fn freq() -> u64 {
-    TIMER_FREQ
+    SOURCE.hz()
 }
 
 /// The rate of the raw hardware counter, for what reads it unscaled: the
-/// tracer's stamps, a device clocked by it. `CNTFRQ_EL0` on aarch64.
+/// tracer's stamps, a device clocked by it (`Cpu::counter_freq`).
 #[inline(always)]
 pub fn counter_freq() -> u64 {
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    {
-        azos_arch::cpu::timer_freq_hw()
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
-    {
-        TIMER_FREQ
-    }
+    ARCH.counter_freq()
 }
 
 // ── Scheduler tick rate ────────────────────────────────────────────────────
@@ -267,13 +260,12 @@ fn set_timer(_hart: u32, time: u64) {
 /// `false`, so any ordinary re-arm ends the stop.
 #[inline]
 fn program(next: u64, stopped: bool) {
-    use azos_arch::Interrupts;
     // Masked BEFORE the hart is read: the comparator written below is the
     // executing hart's, and the records are indexed by the id, so a tick
     // between the two (a task context) would record this hart's write under
     // another hart's slot.
-    let prev = azos_arch::ARCH.disable_all();
-    let cpu = azos_arch::ARCH.hart_id();
+    let prev = ARCH.disable_all();
+    let cpu = ARCH.hart_id();
     if let Some(flag) = STOPPED.get(cpu) {
         flag.store(stopped, Ordering::Relaxed);
     }
@@ -286,7 +278,7 @@ fn program(next: u64, stopped: bool) {
         }
         None => set_timer(cpu as u32, next),
     }
-    azos_arch::ARCH.restore(prev);
+    ARCH.restore(prev);
 }
 
 /// A task on this hart is about to block until `deadline`: program the
@@ -308,20 +300,19 @@ fn program(next: u64, stopped: bool) {
 /// would have to mask around the call.
 #[inline]
 pub fn arm_if_earlier(deadline: u64) -> bool {
-    use azos_arch::Interrupts;
     // percpu-hint: contract: every caller runs with interrupts masked (the dispatch, the tick handlers, the wake commit), so the hart cannot change; the record read is not a hint
-    let cpu = azos_arch::ARCH.hart_id();
+    let cpu = ARCH.hart_id();
     let Some(slot) = record(cpu) else { return false };
     if !timer_arm::earlier_than_programmed(slot.load(Ordering::Relaxed), deadline) {
         return false;
     }
-    let prev = azos_arch::ARCH.disable_all();
+    let prev = ARCH.disable_all();
     let wrote = timer_arm::earlier_than_programmed(slot.load(Ordering::Relaxed), deadline);
     if wrote {
         set_timer(cpu as u32, deadline);
         slot.store(deadline, Ordering::Relaxed);
     }
-    azos_arch::ARCH.restore(prev);
+    ARCH.restore(prev);
     wrote
 }
 
@@ -342,7 +333,7 @@ pub fn program_at(_hart: u32, next: u64) {
 /// never).
 pub fn programmed() -> u64 {
     // percpu-hint: read for a decision its callers take masked (dispatch, tick, idle)
-    record(azos_arch::ARCH.hart_id())
+    record(ARCH.hart_id())
         .map_or(timer_arm::NOT_ARMED, |s| s.load(Ordering::Relaxed))
 }
 
@@ -380,7 +371,7 @@ pub fn set_tick_stop_hook(f: fn() -> bool) {
 #[inline(always)]
 pub fn tick_stopped() -> bool {
     // percpu-hint: its callers are masked (tick_restart masks, the dispatch and the tick handlers run with interrupts off)
-    STOPPED.get(azos_arch::ARCH.hart_id()).is_some_and(|f| f.load(Ordering::Relaxed))
+    STOPPED.get(ARCH.hart_id()).is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
 /// Does the hook say the calling hart's tick may stop? Note the hook advances
@@ -404,7 +395,7 @@ fn stop_wanted() -> bool {
 #[inline]
 fn stop_bound() -> u64 {
     // percpu-hint: only called by the callers of program(), which are masked (tick handlers, dispatch)
-    let keepalive = if azos_arch::ARCH.hart_id() == 0 { idle_keepalive_ticks() } else { None };
+    let keepalive = if ARCH.hart_id() == 0 { idle_keepalive_ticks() } else { None };
     let poll = if idle_poll_wanted() {
         Some(TIMER_FREQ.saturating_mul(IDLE_POLL_US) / 1_000_000)
     } else {
@@ -427,14 +418,13 @@ fn stop_bound() -> u64 {
 pub fn tick_restart() {
     // Masked: the flag, the record and the write are this hart's, and a task
     // context (a wake on the CPU it runs on) can be moved between them.
-    use azos_arch::Interrupts;
-    let prev = azos_arch::ARCH.disable_all();
+    let prev = ARCH.disable_all();
     if tick_stopped() {
         let period_end = now().saturating_add(TIMER_FREQ / sched_hz_get());
         let held = programmed();
         program(if held != timer_arm::NOT_ARMED && held < period_end { held } else { period_end }, false);
     }
-    azos_arch::ARCH.restore(prev);
+    ARCH.restore(prev);
 }
 
 /// Schedule the next periodic tick at the configured rate (default 100 Hz).
