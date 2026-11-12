@@ -13850,6 +13850,8 @@ host_job host_canary_row "linux module: refusal decision canary" syscall-tests m
     a_refused_module_is_a_decision_record
 host_job host_canary_row "net: gate unset record canary" net-tests egress-gate-unset-silent-canary \
     a_domain_sending_with_no_gate_leaves_one_record_that_nothing_was_asked
+host_job host_canary_row "net: gate unset per socket canary" net-tests egress-gate-unset-global-canary \
+    two_domains_sending_with_no_gate_each_leave_a_record
 host_job host_canary_row "pledge: refusals past the first durable canary" sched-policy-tests pledge-unpaced-canary \
     a_pledge_refusal_flood_is_durable_to_the_burst_and_reported
 host_job host_canary_row "pledge: bucket per Domain canary" trap-tests pledge-per-tid-canary \

@@ -173,6 +173,9 @@ struct Socket {
     /// The envelope level of the owner when the gate cleared `egress_to`: a
     /// tighter level asks again.
     egress_level: u8,
+    /// The "no egress gate" admission was recorded for this socket
+    /// ([`EGRESS_GATE_UNSET`]); cleared when the slot is made again.
+    egress_unset_noted: bool,
 }
 
 impl Socket {
@@ -189,6 +192,7 @@ impl Socket {
             mcast:  [NO_GROUP; MAX_MCAST_PER_SOCKET],
             egress_to: [0; 4],
             egress_level: 0,
+            egress_unset_noted: false,
         }
     }
 }
@@ -335,7 +339,6 @@ fn egress_level_of(owner: u32) -> u8 {
 #[cfg(not(target_os = "none"))]
 pub fn clear_egress_gate_for_test() {
     EGRESS_GATE.clear_for_tests();
-    GATE_UNSET_NOTED.store(false, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// The third number (`level`) of the `EnvelopeEgress` admission written once,
@@ -344,7 +347,9 @@ pub fn clear_egress_gate_for_test() {
 /// the thing missing); the subject is the owner.
 pub const EGRESS_GATE_UNSET: u64 = u64::MAX;
 
-static GATE_UNSET_NOTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Canary `egress-gate-unset-global-canary`: one flag for the whole boot.
+static GATE_UNSET_NOTED_GLOBAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 
 /// What `connect` and `sendto` answer for a destination the gate refused:
 /// `-EACCES`.
@@ -365,15 +370,22 @@ fn egress_owner(fd: usize, cache: Option<[u8; 4]>) -> Option<u32> {
         // Admitted, and said once that nothing was asked: a build or a boot
         // phase with no gate lets a Domain's traffic out unexamined, and the
         // record is what tells it from one that was examined and allowed.
+        // Once per socket, decided under the table lock; the record is written
+        // with no lock held.
         let owner = {
-            let t = SOCKS.lock();
-            let s = &t.sockets[fd];
-            (s.owner != SOCK_OWNER_KERNEL && s.owner != SOCK_OWNER_NONE).then_some(s.owner)
+            let mut t = SOCKS.lock();
+            let s = &mut t.sockets[fd];
+            let domain_owned = s.owner != SOCK_OWNER_KERNEL && s.owner != SOCK_OWNER_NONE;
+            let first = if cfg!(feature = "egress-gate-unset-global-canary") {
+                domain_owned && !GATE_UNSET_NOTED_GLOBAL.swap(true, core::sync::atomic::Ordering::Relaxed)
+            } else {
+                domain_owned && !s.egress_unset_noted
+            };
+            s.egress_unset_noted |= domain_owned;
+            first.then_some(s.owner)
         };
         if let Some(owner) = owner {
-            if !cfg!(feature = "egress-gate-unset-silent-canary")
-                && !GATE_UNSET_NOTED.swap(true, core::sync::atomic::Ordering::Relaxed)
-            {
+            if !cfg!(feature = "egress-gate-unset-silent-canary") {
                 azos_decision::record(
                     azos_decision::Rule::EnvelopeEgress,
                     azos_decision::Verdict::Admit,
@@ -532,6 +544,7 @@ pub fn socket_create_owned(domain: u32, sock_type: u32, proto: u32, owner: u32) 
     t.sockets[idx].mcast  = [NO_GROUP; MAX_MCAST_PER_SOCKET];
     t.sockets[idx].egress_to = [0; 4];
     t.sockets[idx].egress_level = 0;
+    t.sockets[idx].egress_unset_noted = false;
     idx as i32
 }
 
@@ -704,6 +717,7 @@ pub fn socket_accept_owned(fd: i32, owner: u32) -> i32 {
             t.sockets[i].mcast      = [NO_GROUP; MAX_MCAST_PER_SOCKET];
             t.sockets[i].egress_to  = [0; 4];
             t.sockets[i].egress_level = 0;
+            t.sockets[i].egress_unset_noted = false;
             match peer {
                 Some((tcp::IpAddr::V4(a), p)) => t.sockets[i].remote = SockAddr { family: 2, port: p, addr: a },
                 Some((tcp::IpAddr::V6(a), p)) => t.sockets[i].remote6 = SockAddr6 { port: p, addr: a },

@@ -355,3 +355,27 @@ fn a_domain_sending_with_no_gate_leaves_one_record_that_nothing_was_asked() {
     });
     assert_eq!(got, vec![(azos_decision::Verdict::Admit as u8, TASK, [0, 0, socket::EGRESS_GATE_UNSET])]);
 }
+
+/// The "gate unset" admission is once per socket, not once per boot: two Domains
+/// each send and each leaves a record naming its owner.
+///
+/// **Canary** `egress-gate-unset-global-canary`: the flag is one for the boot, so
+/// only the first Domain's send is recorded.
+#[test]
+fn two_domains_sending_with_no_gate_each_leave_a_record() {
+    let _s = begin(0);
+    socket::clear_egress_gate_for_test();
+    let since = azos_decision::total();
+    let (a, b) = (udp_sock(TASK), udp_sock(TASK + 1));
+    for fd in [a, b] {
+        assert_eq!(socket::socket_sendto(fd, b"x", &to(PUBLIC, 53)), 1);
+        assert_eq!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), 1);
+    }
+    let mut owners = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.seq > since && r.rule == azos_decision::Rule::EnvelopeEgress as u8 {
+            owners.push(r.subject);
+        }
+    });
+    assert_eq!(owners, vec![TASK, TASK + 1]);
+}

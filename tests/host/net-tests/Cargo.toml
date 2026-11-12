@@ -13,6 +13,7 @@ description = "Host-side tests for crates/net/stack: TCP, UDP, IP, ARP, IGMP, DH
 envelope-egress-canary = []
 # Gate canary (crates/net/stack): no record that the egress gate was unset.
 egress-gate-unset-silent-canary = []
+egress-gate-unset-global-canary = []
 # Gate canary (crates/net/stack): IPv6 skips the packet filter at both hooks.
 fw-ipv6-canary = []
 # Gate canary (crates/net/stack): the receive pass ignores a taken NIC queue.
