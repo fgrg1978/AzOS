@@ -118,8 +118,8 @@ impl<S: BlockSource> Volume<S> {
         let mut block = [0u8; 60];
         block.copy_from_slice(raw.get(0x28..0x64).ok_or(Corrupt::Truncated)?);
         let sectors = le32(raw, 0x1C)? as u64 | (le16(raw, 0x74)? as u64) << 32;
-        let acl = le32(raw, 0x68)? | le16(raw, 0x76)? as u32;
-        let ea_sectors = if acl != 0 { bs / 512 } else { 0 };
+        let has_acl = le32(raw, 0x68)? != 0 || le16(raw, 0x76)? != 0;
+        let ea_sectors = if has_acl { bs / 512 } else { 0 };
         Ok(Inode {
             ino,
             mode,

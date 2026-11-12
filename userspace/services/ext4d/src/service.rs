@@ -65,10 +65,11 @@ pub trait Host {
     fn incarnation(&mut self) -> u32;
     /// Directory steps (blocks walked, holes skipped) one request may spend
     /// before it answers busy: one request cannot hold the single-threaded
-    /// server. A step is a block read through the ring, which takes at least
-    /// a millisecond, so this is the client's reply budget in milliseconds:
-    /// the client stops waiting at that budget, and the server must not still
-    /// be walking.
+    /// server. A step that has to read a block through the ring costs about a
+    /// millisecond (the server polls it at that grain), so the client's reply
+    /// budget in milliseconds is the allowance that keeps the server from
+    /// still walking long after the client stopped waiting; steps served from
+    /// the metadata cache are cheaper. An estimate, not a deadline.
     fn call_steps(&mut self) -> u32;
 }
 
