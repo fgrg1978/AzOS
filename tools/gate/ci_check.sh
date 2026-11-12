@@ -13231,9 +13231,19 @@ host_job host_canary_row "inspect: device view holders canary" topology-tests de
     the_device_view_goes_to_the_installer_and_the_rpc_server_only
 host_job host_canary_row "rpc: hello floor canary" rpc-tests rpc-hello-floor-canary \
     an_older_hello_of_the_same_boot_does_not_replace_a_pending_handshake
-# rpc-epoch-floor-canary: a Hello of an older boot is judged only within its own epoch.
+# rpc-epoch-floor-canary: the ordered bit is ignored; a Hello of an older counted boot is
+# judged only within its own epoch.
 host_job host_canary_row "rpc: boot epoch order canary" rpc-tests rpc-epoch-floor-canary \
     a_hello_of_an_older_boot_is_refused_by_comparison
+# rpc-epoch-mixed-canary: a Hello is judged by order whenever the kept epoch is a boot
+# count, whatever the Hello's own epoch says.
+host_job host_canary_row "rpc: uncounted boot canary" rpc-tests rpc-epoch-mixed-canary \
+    a_boot_that_kept_no_count_neither_blocks_nor_is_blocked_by_counted_boots
+host_job host_canary_row "rpc: mixed fleet canary" rpc-tests rpc-epoch-mixed-canary \
+    a_mixed_fleet_is_answered_on_every_boot
+# rpc-epoch-bit-canary: the handshake prologue leaves the epoch's ordered bit out.
+host_job host_canary_row "rpc: epoch bit bound canary" rpc-tests rpc-epoch-bit-canary \
+    a_hello_whose_ordered_bit_was_flipped_fails_the_handshake
 # rpc-hello-charge-early-canary: a forged frame closes the window of the listed peer it names.
 host_job host_canary_row "rpc: forged hello window canary" rpc-tests rpc-hello-charge-early-canary \
     a_forged_hello_does_not_starve_the_peer_it_names

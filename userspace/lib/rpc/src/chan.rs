@@ -51,6 +51,7 @@ pub fn prologue(dialer: NodeId, answerer: NodeId, epoch: u32, nonce: u64) -> [u8
     p[..10].copy_from_slice(b"azos-rpc/2");
     p[10..14].copy_from_slice(&dialer.to_le_bytes());
     p[14..18].copy_from_slice(&answerer.to_le_bytes());
+    let epoch = if cfg!(feature = "rpc-epoch-bit-canary") { epoch & !crate::EPOCH_ORDERED } else { epoch };
     p[18..22].copy_from_slice(&epoch.to_le_bytes());
     p[22..30].copy_from_slice(&nonce.to_le_bytes());
     p

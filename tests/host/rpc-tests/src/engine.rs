@@ -11,7 +11,7 @@ use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP};
 use azos_decision::{ProvenanceRecord, Rule};
 use azos_idl::{header_id, Cap, IdlError};
 use azos_rpc::wire::{frags_for, get_header, put_desc, put_header, put_token, Header, Kind, FRAG_BODY, HEADER_BYTES, TAG_BYTES};
-use azos_rpc::{NodeId, State};
+use azos_rpc::{ordered_epoch, unordered_epoch, NodeId, State, EPOCH_ORDERED};
 use std::cell::RefCell;
 
 fn up() -> RefCell<World> {
@@ -1459,32 +1459,32 @@ fn an_older_hello_of_the_same_boot_does_not_replace_a_pending_handshake() {
     assert!(w.b.rpc.session_with(A).is_some_and(|s| s.state == State::Up), "the pending handshake survived");
 }
 
-/// **With ordered epochs a Hello of an older boot is refused whatever its
-/// nonce.** Node 1's Hello of boot 5 is answered; a captured Hello of boot 3
+/// **A Hello of an older counted boot is refused whatever its nonce.** Node 1's Hello of boot 5 is answered; a captured Hello of boot 3
 /// (a nonce far above the live one) is dropped without a key agreement and
 /// without an answer, and a Hello of boot 6 (a restart) is still answered.
 ///
-/// **Canary** (`rpc-epoch-floor-canary`): only a Hello of the same epoch is
-/// judged by the floor, and the older boot's Hello is answered.
+/// **Canary** (`rpc-epoch-floor-canary`): the ordered bit is ignored, every Hello is
+/// judged within its own epoch, and the older boot's Hello is answered.
 #[test]
 fn a_hello_of_an_older_boot_is_refused_by_comparison() {
+    let boot = |n: u32| ordered_epoch(n).unwrap();
     let mut w = World::new();
-    let (_, now) = hello_from_a(5, 100);
+    let (_, now) = hello_from_a(boot(5), 100);
     to_b(&mut w, &now);
     assert_eq!(w.sent(B, Kind::HelloAck), 1);
     let ents = w.b.st.borrow().ents;
     w.advance(110 * MS);
-    let (_, old) = hello_from_a(3, 9_000_000);
+    let (_, old) = hello_from_a(boot(3), 9_000_000);
     to_b(&mut w, &old);
     assert_eq!(w.sent(B, Kind::HelloAck), 1, "no answer to the older boot");
     assert_eq!(w.b.st.borrow().ents, ents, "and no key agreement for it");
     w.advance(110 * MS);
-    let (_, restart) = hello_from_a(6, 1);
+    let (_, restart) = hello_from_a(boot(6), 1);
     to_b(&mut w, &restart);
     assert_eq!(w.sent(B, Kind::HelloAck), 2, "a newer boot is answered");
     // Two boots: the captured Hellos of boots 5 and 3 both stay refused after boot 6.
     w.advance(110 * MS);
-    let (_, five) = hello_from_a(5, 1_000_000);
+    let (_, five) = hello_from_a(boot(5), 1_000_000);
     to_b(&mut w, &five);
     assert_eq!(w.sent(B, Kind::HelloAck), 2, "boot 5 is older than boot 6");
     assert_eq!(w.b.st.borrow().ents, ents + 1, "and costs no key agreement");
@@ -1499,7 +1499,7 @@ fn a_hello_of_an_older_boot_is_refused_by_comparison() {
 /// replay of the earlier boot's Hello is looked at again and answered.
 #[test]
 fn two_captured_boots_do_not_alternate_past_the_floor() {
-    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.epoch_ordered = false);
+    let mut w = World::new();
     let (_, four) = hello_from_a(4, 500);
     let (_, seven) = hello_from_a(7, 300);
     to_b(&mut w, &four);
@@ -1514,6 +1514,111 @@ fn two_captured_boots_do_not_alternate_past_the_floor() {
         to_b(&mut w, &seven);
     }
     assert_eq!(w.b.st.borrow().ents, ents, "no replay costs a key agreement");
+}
+
+/// **A boot that kept no count neither blocks nor is blocked by the counted
+/// boots of the same peer.** Node 1 dials from boot 5 (counted), then from a boot
+/// whose count was not durable (unordered epoch), then from boot 6: each is
+/// answered and confirmed, while a replay of each earlier boot's Hello is not.
+/// The same with the unordered boot first.
+///
+/// **Canary** (`rpc-epoch-mixed-canary`): a Hello is judged by order whenever what
+/// B kept is a boot count, whatever the Hello's own epoch says, and the boot that
+/// kept no count is refused.
+#[test]
+fn a_boot_that_kept_no_count_neither_blocks_nor_is_blocked_by_counted_boots() {
+    let (five, six, loose) = (ordered_epoch(5).unwrap(), ordered_epoch(6).unwrap(), unordered_epoch(0x9234_5678));
+    assert_eq!(loose & EPOCH_ORDERED, 0);
+    let mut w = World::new();
+    assert!(Forger::try_dial(&mut w, A, sk(A), five, 100).is_some(), "boot 5");
+    assert!(Forger::try_dial(&mut w, A, sk(A), loose, 50).is_some(), "a boot that kept no count");
+    assert!(Forger::try_dial(&mut w, A, sk(A), six, 10).is_some(), "the next counted boot");
+    let ents = w.b.st.borrow().ents;
+    for (epoch, nonce) in [(five, 200), (loose, 50)] {
+        w.advance(110 * MS);
+        let (_, old) = hello_from_a(epoch, nonce);
+        to_b(&mut w, &old);
+    }
+    assert_eq!(w.b.st.borrow().ents, ents, "the replays cost no key agreement");
+
+    let mut w = World::new();
+    assert!(Forger::try_dial(&mut w, A, sk(A), loose, 50).is_some(), "no count first");
+    assert!(Forger::try_dial(&mut w, A, sk(A), five, 1).is_some(), "then boot 5");
+    let ents = w.b.st.borrow().ents;
+    w.advance(110 * MS);
+    let (_, old) = hello_from_a(loose, 50);
+    to_b(&mut w, &old);
+    assert_eq!(w.b.st.borrow().ents, ents, "the replay of the boot with no count is refused");
+}
+
+/// **A fleet of nodes with and without a boot count is answered on every boot.**
+/// B (node 20) lists node 1 (every boot counted), node 3 (none counted) and node 4
+/// (its count not durable on one boot). Each boot of each is answered; afterwards
+/// a replay of any earlier boot's Hello costs no key agreement.
+///
+/// **Canary** (`rpc-epoch-mixed-canary`): node 4's boot without a count is refused.
+#[test]
+fn a_mixed_fleet_is_answered_on_every_boot() {
+    let mut pol = String::new();
+    for n in [1u32, 3, 4] {
+        pol += &peer(&format!("fleet{n}"), n, n);
+    }
+    pol += "export probe 7 fleet\n";
+    let mut w = World::with_cfg(&policy_a(), &pol, |c| c.node = 20);
+    let from = |node: u32, epoch: u32, nonce: u64| {
+        let pro = azos_rpc::chan::prologue(node, 20, epoch, nonce);
+        let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
+        let (_, n) = azos_rpc::chan::dial(&sk(node), &pk(B), &pro, &[0xE4u8; 32], &[0u8], &mut hello).unwrap();
+        let mut f = vec![0u8; HEADER_BYTES + n];
+        put_header(&Header::new(Kind::Hello, 0, nonce, node, epoch), &mut f);
+        f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
+        f
+    };
+    let c = |n: u32| ordered_epoch(n).unwrap();
+    let boots: [[(u32, u32, u64); 3]; 3] = [
+        [(1, c(7), 900), (3, unordered_epoch(0x0BAD_0001), 900), (4, c(2), 900)],
+        [(1, c(8), 5), (3, unordered_epoch(0x7EE1_0003), 5), (4, unordered_epoch(0xF00D_0005), 5)],
+        [(1, c(9), 3), (3, unordered_epoch(0x1111_0007), 3), (4, c(3), 3)],
+    ];
+    let mut answered = 0;
+    for round in &boots {
+        for &(node, epoch, nonce) in round {
+            to_b(&mut w, &from(node, epoch, nonce));
+            answered += 1;
+            assert_eq!(w.b.st.borrow().ents, answered, "node {node} epoch {epoch:#x}: {}", w.b.st.borrow().log);
+            w.advance(110 * MS);
+        }
+    }
+    for round in &boots[..2] {
+        for &(node, epoch, nonce) in round {
+            to_b(&mut w, &from(node, epoch, nonce));
+            w.advance(110 * MS);
+        }
+    }
+    assert_eq!(w.b.st.borrow().ents, answered, "no replay of an earlier boot costs a key agreement");
+}
+
+/// **The ordered bit of a Hello's epoch cannot be changed on the way.** A counted
+/// boot's Hello with the bit cleared, and an uncounted one's with it set, fail the
+/// handshake; the Hello as written is answered.
+///
+/// **Canary** (`rpc-epoch-bit-canary`): the prologue leaves the bit out and the
+/// edited Hellos are answered.
+#[test]
+fn a_hello_whose_ordered_bit_was_flipped_fails_the_handshake() {
+    let mut w = World::new();
+    let (_, counted) = hello_from_a(ordered_epoch(5).unwrap(), 77);
+    let (_, loose) = hello_from_a(unordered_epoch(0x4000_0003), 78);
+    for f in [&counted, &loose] {
+        let mut edited = f.clone();
+        edited[31] ^= 0x80;
+        assert_eq!(get_header(&edited).unwrap().0.epoch ^ get_header(f).unwrap().0.epoch, EPOCH_ORDERED);
+        to_b(&mut w, &edited);
+        w.advance(110 * MS);
+    }
+    assert_eq!(w.sent(B, Kind::HelloAck), 0, "the ordered bit changed in flight");
+    to_b(&mut w, &counted);
+    assert_eq!(w.sent(B, Kind::HelloAck), 1, "the Hello as written");
 }
 
 /// **A fifth listed peer does not evict the floor of the first.** B (node 20)

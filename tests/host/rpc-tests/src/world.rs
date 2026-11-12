@@ -537,7 +537,6 @@ pub fn cfg(node: NodeId, epoch: u32) -> Config {
     Config {
         node,
         epoch,
-        epoch_ordered: true,
         warrant_ttl_ns: 10_000 * MS,
         dedupe_window: 4,
         retries: 3,

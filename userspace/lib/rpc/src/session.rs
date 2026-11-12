@@ -367,13 +367,15 @@ impl HelloFloor {
         HelloFloor { used: false, peer: 0, have: false, top: (0, 0), seen: [(0, 0); SEEN_EPOCHS], seen_at: 0, dh_ns: 0 };
 
     /// Is a Hello of `(epoch, nonce)` one this floor has answered or passed?
-    /// With ordered epochs: no newer than the highest answered. Else: at or
-    /// below the highest nonce answered in that same epoch, for any epoch kept.
-    pub fn covers(&self, ordered: bool, epoch: u32, nonce: u64) -> bool {
+    /// When it and the highest answered are boot counts ([`crate::by_order`]):
+    /// no newer than that. Else: at or below the highest nonce answered in that
+    /// same epoch, for any epoch kept. An ordered epoch sorts above every
+    /// unordered one, so `top` is a boot count once one was answered.
+    pub fn covers(&self, epoch: u32, nonce: u64) -> bool {
         if !self.have {
             return false;
         }
-        if ordered {
+        if crate::by_order(self.top.0, epoch) {
             (epoch, nonce) <= self.top
         } else if cfg!(feature = "rpc-hello-seen-canary") {
             self.top.0 == epoch && nonce <= self.top.1

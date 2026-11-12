@@ -219,7 +219,6 @@ impl<H: Host, L: Link> Rpc<H, L> {
             cfg: Config {
                 node: 0,
                 epoch: 0,
-                epoch_ordered: false,
                 warrant_ttl_ns: 0,
                 dedupe_window: 0,
                 retries: 0,
@@ -408,7 +407,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
         if let Some(si) = self.si_by_peer(h.node) {
             let s = &self.sessions[si];
-            let covered = if self.cfg.epoch_ordered {
+            let covered = if crate::by_order(s.peer_epoch, h.epoch) {
                 (h.epoch, h.seq) <= (s.peer_epoch, s.nonce)
             } else {
                 h.epoch == s.peer_epoch && h.seq <= s.nonce
@@ -418,10 +417,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
             }
         }
         let now = self.host.now_ns();
-        let ordered = self.cfg.epoch_ordered && !cfg!(feature = "rpc-epoch-floor-canary");
         let fi = self.floor_find(h.node);
         if let Some(fi) = fi {
-            if self.floors[fi].covers(ordered, h.epoch, h.seq) && !cfg!(feature = "rpc-hello-floor-canary") {
+            if self.floors[fi].covers(h.epoch, h.seq) && !cfg!(feature = "rpc-hello-floor-canary") {
                 return;
             }
         }

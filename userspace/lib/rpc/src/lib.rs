@@ -94,6 +94,34 @@ pub use session::State;
 /// `[peer.NAME]` lists.
 pub type NodeId = u32;
 
+/// The bit of a boot epoch that says the rest is the device's boot count, which
+/// only goes up. It travels in the Hello's header, which the handshake prologue
+/// binds, so a Hello cannot change what its epoch claims.
+pub const EPOCH_ORDERED: u32 = 1 << 31;
+
+/// The epoch of boot number `count`; `None` for 0 or a count past the bit.
+pub const fn ordered_epoch(count: u32) -> Option<u32> {
+    if count == 0 || count >= EPOCH_ORDERED { None } else { Some(count | EPOCH_ORDERED) }
+}
+
+/// An epoch that tells this boot from the others and claims no order, from
+/// any `raw` value (a clock, a pid).
+pub const fn unordered_epoch(raw: u32) -> u32 {
+    (raw & !EPOCH_ORDERED) | 1
+}
+
+/// Is a Hello of epoch `hello` judged by order against the epoch `kept` of what
+/// this node answered or holds? Only when both are boot counts: a peer's boot
+/// that kept no count is judged within its own epoch, so it neither blocks nor
+/// is blocked by that peer's counted boots.
+pub fn by_order(kept: u32, hello: u32) -> bool {
+    if cfg!(feature = "rpc-epoch-floor-canary") {
+        return false;
+    }
+    let hello = if cfg!(feature = "rpc-epoch-mixed-canary") { EPOCH_ORDERED } else { hello };
+    kept & hello & EPOCH_ORDERED != 0
+}
+
 /// Sessions at once (one per peer node).
 pub const MAX_SESSIONS: usize = 4;
 /// The most entries a session's dedupe window has (Kconfig `RPC_DEDUPE_WINDOW`
@@ -127,13 +155,10 @@ pub const JOURNAL_CAP: usize = 32;
 pub struct Config {
     /// This node's id.
     pub node: NodeId,
-    /// This boot's epoch: a different one under the same node id tells the peer
-    /// the sessions it had with the old one are gone.
+    /// This boot's epoch ([`ordered_epoch`] or [`unordered_epoch`]): a different
+    /// one under the same node id tells the peer the sessions it had with the
+    /// old one are gone.
     pub epoch: u32,
-    /// `epoch` is this device's boot count (it only goes up, on every node of the
-    /// fleet), so a Hello of an older boot is refused by comparison. Unset, the
-    /// epochs are only told apart, and a Hello is judged within its own epoch.
-    pub epoch_ordered: bool,
     /// How long a warrant, or a lent copy of a re-minted object, lives.
     pub warrant_ttl_ns: u64,
     /// Entries of a session's dedupe window (1 to [`DEDUPE_CAP`]).

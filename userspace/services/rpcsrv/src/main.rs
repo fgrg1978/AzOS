@@ -187,11 +187,10 @@ struct Shared {
 unsafe impl Sync for Shared {}
 
 /// The settings, with this boot's `epoch`.
-fn config(epoch: u32, epoch_ordered: bool) -> Config {
+fn config(epoch: u32) -> Config {
     Config {
         node: azos_limits::RPC_NODE_ID as NodeId,
         epoch,
-        epoch_ordered,
         warrant_ttl_ns: azos_limits::RPC_WARRANT_TTL_MS as u64 * 1_000_000,
         dedupe_window: azos_limits::RPC_DEDUPE_WINDOW as usize,
         retries: azos_limits::RPC_RETRIES as u8,
@@ -336,13 +335,12 @@ extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
 pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
     sys::startup_init(a1);
     put(b"[rpcsrv] AzOS RPC server\n");
-    // The boot epoch is this device's boot count, which only goes up: a Hello of an
-    // older boot is refused by comparison. A device that keeps none (the view says 0
-    // or is not granted) takes an epoch that tells boots apart and no more.
-    let (epoch, ordered) = match boot_count() {
-        Some(n) => (n, true),
-        None => ((sys::vdso_now_ns() as u32 ^ (sys::getpid() as u32).rotate_left(16)) | 1, false),
-    };
+    // The boot epoch is this device's boot count, which only goes up: a peer refuses a
+    // Hello of an older counted boot by comparison. A device that keeps none (the view
+    // says 0 or is not granted) takes an epoch that tells boots apart and no more.
+    let epoch = boot_count().and_then(azos_rpc::ordered_epoch).unwrap_or_else(|| {
+        azos_rpc::unordered_epoch(sys::vdso_now_ns() as u32 ^ (sys::getpid() as u32).rotate_left(16))
+    });
     // The identity: the DICE static key of this image, and the entropy for the
     // ephemeral keys. Without either no session can be authenticated,
     // and the server does not run unauthenticated.
@@ -405,7 +403,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         sys::exit(2);
     }
     with(|r| {
-        r.configure(config(epoch, ordered));
+        r.configure(config(epoch));
         r.set_revoke_bound(azos_limits::RPC_REVOKE_BOUND_MS as u64 * 1_000_000);
         r.host.entropy_ep = entropy_ep;
         r.host.static_sk = sk;

@@ -1122,7 +1122,13 @@ row), sends its own encrypted in the first message, and the answerer accepts
 only if that key is the one its topology pins for the node id the hello states.
 Both static keys are the signed topology's. The node ids, the dialer's boot
 epoch and a nonce are mixed into the Noise prologue, so an edited header makes
-the handshake fail. The transport uses the Noise cipher states with an explicit
+the handshake fail. The epoch is the device's boot count with its top bit set
+when the kernel made this boot's count durable, else a value that tells boots
+apart with the bit clear. A Hello is judged by order (an older counted boot is
+refused whatever its nonce) only when both its epoch and the highest one
+answered for that peer carry the bit; otherwise it is judged against the
+nonces answered in the last four epochs of that peer, so a boot whose count was
+not durable is still answered and does not block the next counted one. The transport uses the Noise cipher states with an explicit
 counter from the packet header, and a receiver refuses a counter it has seen, or
 one that fell out of a 64-packet window, before decrypting anything. The
 transport underneath (plain datagrams or QUIC, [network.md](network.md)) does not
