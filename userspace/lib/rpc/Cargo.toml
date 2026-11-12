@@ -16,7 +16,8 @@ azos_crypto = { path = "../../../crates/core/crypto" }
 
 [features]
 # Host-suite canaries (tests/host/rpc-tests), never in a shipped build. Each leaves out one
-# check of `Rpc::on_hello` or one bound of its log, and the test of that check goes red.
+# check of the Hello handling (`Rpc::on_hello`, the cookie) or one bound of its log, and the
+# test of that check goes red.
 rpc-hello-floor-canary = []
 rpc-hello-short-canary = []
 rpc-hello-rate-canary = []
@@ -30,6 +31,13 @@ rpc-quota-rerun-canary = []
 rpc-hello-floors-small-canary = []
 rpc-quota-resend-canary = []
 rpc-warrant-seq-canary = []
+rpc-cookie-starve-canary = []
+rpc-cookie-addr-canary = []
+rpc-cookie-rotate-canary = []
+rpc-cookie-always-canary = []
+rpc-cookie-key-canary = []
+rpc-cookie-tag-canary = []
+rpc-cookie-off-canary = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

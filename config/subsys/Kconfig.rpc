@@ -198,6 +198,57 @@ config RPC_MISS_LIMIT
       told NoConnection, and the peer is sent a Bye so it revokes its side.
       Any frame from the peer resets the count.
 
+config RPC_COOKIE
+    bool "Answer Hellos with a cookie under load, not a key agreement"
+    default y if USERSPACE_RPCSRV
+    help
+      A Hello that fails costs its receiver a key agreement, and the node id
+      it names is not proven until that agreement verifies. With this option,
+      a node whose key agreements of one RPC_RTO_MS window passed
+      RPC_COOKIE_LOAD, or failed four times, runs one only for a Hello whose
+      mac2 proves that its sender received the cookie this node sent to that
+      node id, at that source address, in this rotation period
+      (RPC_COOKIE_ROTATE_S); any other Hello is answered with a fresh cookie
+      for a few MACs and no key agreement. The cookie's MAC is keyed by the
+      key agreement of the two nodes' static keys, made once per peer, so a
+      cookie read off the link is of no use to anyone but that node. A
+      genuine peer pays one round trip more and is answered; the node stays
+      under load for one RPC_RTO_MS after the last Hello that needed a
+      cookie. Below the load nothing changes: no cookie, no extra round trip.
+      The dialer takes a cookie only with this option.
+
+      Off: past the four failed agreements of a window every Hello is
+      dropped until the window ends, the genuine ones too.
+
+      On by default wherever the RPC server is in the image
+      (USERSPACE_RPCSRV): a few forged Hellos per window must not keep
+      every peer from a session. Cost: a key agreement per pinned peer when
+      the policy is read, 72 B of RAM for each of 16 peers, 16 bytes of mac2
+      in every Hello; the same on every ISA.
+
+config RPC_COOKIE_ROTATE_S
+    int "Rotation period of the RPC cookie secret (s)"
+    range 1 3600
+    default 120
+    help
+      A cookie is valid in the period it was made in: past it the secret is
+      another and a Hello with the old cookie's mac2 is answered with a new
+      cookie. Shorter bounds how long a cookie captured with its address
+      stays useful; each period costs a peer under load one round trip. No
+      effect when RPC_COOKIE is off. No RAM cost.
+
+config RPC_COOKIE_LOAD
+    int "Key agreements per RPC_RTO_MS window after which a Hello needs a cookie"
+    range 1 255
+    default 32
+    help
+      Hellos that run a key agreement, over every peer, in one RPC_RTO_MS
+      window, past which the node answers Hellos without a valid mac2 with a
+      cookie. Four failed agreements in a window put the node under load
+      whatever this says. Above the 16 peers a topology can list, so a whole
+      fleet rebooting at once pays no cookie round trip. No effect when
+      RPC_COOKIE is off. No RAM cost.
+
 config RPC_REVOKE_BOUND_MS
     int "Bound on a revocation reaching a peer (ms)"
     range RPC_RTO_MS 60000

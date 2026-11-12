@@ -34,7 +34,7 @@ fn a_header_round_trips_at_its_documented_offsets() {
     let h = hdr(Kind::Req);
     let f = frame(&h, b"xyz");
     assert_eq!(&f[0..2], b"RZ");
-    assert_eq!((f[2], f[3]), (2, 3), "version, kind");
+    assert_eq!((f[2], f[3]), (3, 3), "version, kind");
     assert_eq!(u32::from_le_bytes(f[4..8].try_into().unwrap()), 9, "session");
     assert_eq!(u64::from_le_bytes(f[8..16].try_into().unwrap()), 0x0102_0304_0506_0708, "seq");
     assert_eq!(u64::from_le_bytes(f[16..24].try_into().unwrap()), 5, "remaining ns");
@@ -58,9 +58,9 @@ fn a_frame_that_is_not_one_is_refused() {
     f[0] ^= 1;
     assert!(get_header(&f).is_none(), "magic");
     let mut f = good.clone();
-    f[2] = 1;
+    f[2] = 2;
     assert!(get_header(&f).is_none(), "version");
-    for k in [0u8, 10, 255] {
+    for k in [0u8, 11, 255] {
         let mut f = good.clone();
         f[3] = k;
         assert!(get_header(&f).is_none(), "kind {k}");
@@ -82,11 +82,11 @@ fn a_frame_that_is_not_one_is_refused() {
     assert_eq!(FRAG_BODY + TAG_BYTES + HEADER_BYTES, FRAME_MAX, "a full fragment fills the frame");
 }
 
-/// A Hello and its answer are one Noise message each, in one frame: not
-/// fragmented, not sealed, not larger than a Noise IK message can be.
+/// A Hello, its answer and a cookie reply are one frame each: not
+/// fragmented, not sealed, not larger than a Noise IK message and its mac2.
 #[test]
 fn a_handshake_frame_is_one_unsealed_message() {
-    for kind in [Kind::Hello, Kind::HelloAck] {
+    for kind in [Kind::Hello, Kind::HelloAck, Kind::CookieReply] {
         let h = Header { ctr: 0, ..hdr(kind) };
         let f = frame(&h, &[7; 100]);
         let (g, msg) = get_header(&f).unwrap();

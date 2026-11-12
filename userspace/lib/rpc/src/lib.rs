@@ -78,6 +78,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chan;
+pub mod cookie;
 pub mod engine;
 pub mod journal;
 pub mod keys;
@@ -172,6 +173,14 @@ pub struct Config {
     pub ping_ns: u64,
     /// Unanswered probes or calls in a row after which a session is broken.
     pub miss_limit: u8,
+    /// Under load, answer a Hello without a valid mac2 with a cookie instead
+    /// of a key agreement ([`crate::cookie`]), and take a peer's cookie when dialing.
+    pub cookie: bool,
+    /// How long one secret makes the same cookies.
+    pub cookie_rotate_ns: u64,
+    /// Key agreements begun in one `rto` window, over every peer, after which
+    /// a Hello needs a cookie (a few failed ones are enough on their own).
+    pub cookie_load: u8,
 }
 
 /// The host the server runs on: the clock, the capability and memory calls.

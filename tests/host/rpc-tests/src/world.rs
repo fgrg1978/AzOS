@@ -7,7 +7,7 @@ use azos_abi::error::Errno;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, MSG_VERSION};
 use azos_idl::{azos_interface, Cap, IdlError, Lent, Transport};
 use azos_rpc::chan::{self, Channel};
-use azos_rpc::wire::{cav, frags_for, get_header, put_header, Asm, Caveat, Header, Kind, CAVEATS_MAX, FRAG_BODY, HEADER_BYTES, HELLO_MAX};
+use azos_rpc::wire::{cav, frags_for, get_header, put_header, Asm, Caveat, Header, Kind, CAVEATS_MAX, FRAG_BODY, HEADER_BYTES, HELLO_MAX, MAC2_BYTES};
 use azos_rpc::{Config, Host, Link, NodeId, Policy, Rpc, Service, Started};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -548,6 +548,9 @@ pub fn cfg(node: NodeId, epoch: u32) -> Config {
         rto_ns: 100 * MS,
         ping_ns: 1_000 * MS,
         miss_limit: 3,
+        cookie: true,
+        cookie_rotate_ns: 120_000 * MS,
+        cookie_load: 32,
     }
 }
 
@@ -613,6 +616,11 @@ impl World {
 
     /// [`World::with`], with B's settings adjusted by `tweak`.
     pub fn with_cfg(policy_a: &str, policy_b: &str, tweak: impl Fn(&mut Config)) -> World {
+        World::with_cfgs(policy_a, policy_b, |_| {}, tweak)
+    }
+
+    /// [`World::with`], with A's settings adjusted by `tweak_a` and B's by `tweak_b`.
+    pub fn with_cfgs(policy_a: &str, policy_b: &str, tweak_a: impl Fn(&mut Config), tweak_b: impl Fn(&mut Config)) -> World {
         let clock = Rc::new(Cell::new(5_000_000_000));
         let net = Rc::new(RefCell::new(Net {
             q: [VecDeque::new(), VecDeque::new()],
@@ -620,9 +628,11 @@ impl World {
             raw: vec![],
             rule: Box::new(|_| Fate::Deliver),
         }));
+        let mut ca = cfg(A, 1);
+        tweak_a(&mut ca);
         let mut cb = cfg(B, 1);
-        tweak(&mut cb);
-        let a = side(A, cfg(A, 1), 0, &clock, &net, policy_a, false);
+        tweak_b(&mut cb);
+        let a = side(A, ca, 0, &clock, &net, policy_a, false);
         let b = side(B, cb, SKEW_NS, &clock, &net, policy_b, true);
         World { clock, net, a, b }
     }
@@ -780,9 +790,9 @@ impl Forger {
         eph[..8].copy_from_slice(&nonce.to_le_bytes());
         let mut hello = [0u8; HELLO_MAX];
         let (hs, n) = chan::dial(&key, &pk(B), &pro, &eph, &[0u8], &mut hello)?;
-        let mut f = vec![0u8; HEADER_BYTES + n];
+        let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, epoch), &mut f);
-        f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
+        f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
         w.b.rpc.on_frame(&mut w.b.asm, &addr(node), &f);
         let ack = w.net.borrow_mut().q[0].pop_front()?;
         let (h, body) = get_header(&ack)?;

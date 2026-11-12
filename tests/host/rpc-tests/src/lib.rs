@@ -22,6 +22,8 @@
 #[cfg(test)]
 mod codec;
 #[cfg(test)]
+mod cookie;
+#[cfg(test)]
 mod derive;
 #[cfg(test)]
 mod engine;

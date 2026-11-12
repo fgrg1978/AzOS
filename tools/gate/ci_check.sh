@@ -13407,6 +13407,26 @@ host_job host_canary_row "rpc: quota resend canary" rpc-tests rpc-quota-resend-c
 # rpc-warrant-seq-canary: the warrant's provenance record carries seq 0.
 host_job host_canary_row "rpc: warrant record seq canary" rpc-tests rpc-warrant-seq-canary \
     the_warrant_record_names_the_call_that_minted_it
+# rpc-cookie-*-canary: the cookie a node under load answers a Hello with (RPC_COOKIE) loses
+# one property: a valid mac2 still gets a cookie; the address, the rotation period or the
+# pair key is left out of it; the dialer skips the reply's tag; the node is always under
+# load; the option is not read.
+host_job host_canary_row "rpc: cookie flood canary" rpc-tests rpc-cookie-starve-canary \
+    a_flood_of_forged_hellos_does_not_starve_a_genuine_peer
+host_job host_canary_row "rpc: no cookie budget canary" rpc-tests rpc-hello-rate-canary \
+    without_the_cookie_a_flood_delays_every_peer_by_a_window
+host_job host_canary_row "rpc: cookie address canary" rpc-tests rpc-cookie-addr-canary \
+    a_cookie_from_another_address_is_refused
+host_job host_canary_row "rpc: cookie rotation canary" rpc-tests rpc-cookie-rotate-canary \
+    a_stale_cookie_after_rotation_is_refused
+host_job host_canary_row "rpc: cookie idle canary" rpc-tests rpc-cookie-always-canary \
+    nothing_changes_when_not_under_load
+host_job host_canary_row "rpc: cookie pair key canary" rpc-tests rpc-cookie-key-canary \
+    a_cookie_read_off_the_link_is_of_no_use_without_the_peers_key
+host_job host_canary_row "rpc: cookie reply tag canary" rpc-tests rpc-cookie-tag-canary \
+    a_dialer_takes_a_cookie_only_from_the_node_it_dials
+host_job host_canary_row "rpc: cookie off canary" rpc-tests rpc-cookie-off-canary \
+    without_the_cookie_none_is_sent_or_taken
 # FAT32 below the root (fs-tests `subdirs`, `power_cut::subdirs_cut`): the entry
 # cache that ignores the directory answers a file of the same name in another
 # one; a rename across directories as two plain writes can leave both names on

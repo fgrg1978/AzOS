@@ -7,6 +7,7 @@
 //! is closed.
 
 use crate::chan::Channel;
+use crate::cookie::COOKIE_BYTES;
 use crate::policy::Name;
 use crate::wire::{cav, Caveat, Token, CAVEATS_MAX, HELLO_MAX, SIG_BYTES};
 use crate::{NodeId, PAID_KEPT, DEDUPE_CAP, IFACES_MAX, MINTED_CAP, QUOTAS_MAX, REPLY_KEEP, WARRANTS_MAX};
@@ -298,6 +299,10 @@ pub struct Session {
     /// While dialing: the Hello as sent, for the resends.
     pub hello: [u8; HELLO_MAX],
     pub hello_len: u8,
+    /// While dialing: the cookie the answerer sent, which the Hello's mac2 is
+    /// made with.
+    pub cookie: [u8; COOKIE_BYTES],
+    pub has_cookie: bool,
     /// Whether a sealed frame of the peer has opened under these keys. The
     /// dialer's first Ping is what confirms the session to the answerer; until
     /// one comes back it is resent every `rto`.
@@ -451,6 +456,8 @@ impl Session {
             eph: [0; 32],
             hello: [0; HELLO_MAX],
             hello_len: 0,
+            cookie: [0; COOKIE_BYTES],
+            has_cookie: false,
             confirmed: false,
         }
     }

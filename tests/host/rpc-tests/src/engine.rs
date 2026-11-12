@@ -10,7 +10,7 @@ use azos_abi::cap::CapPerms;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP};
 use azos_decision::{ProvenanceRecord, Rule};
 use azos_idl::{header_id, Cap, IdlError};
-use azos_rpc::wire::{frags_for, get_header, put_desc, put_header, put_token, Header, Kind, FRAG_BODY, HEADER_BYTES, TAG_BYTES};
+use azos_rpc::wire::{frags_for, get_header, put_desc, put_header, put_token, Header, Kind, FRAG_BODY, HEADER_BYTES, MAC2_BYTES, TAG_BYTES};
 use azos_rpc::{ordered_epoch, unordered_epoch, NodeId, State, EPOCH_ORDERED};
 use std::cell::RefCell;
 
@@ -808,9 +808,9 @@ fn a_hello_whose_header_was_edited_fails_the_handshake() {
     let eph = [0xE1u8; 32];
     let (_, n) = azos_rpc::chan::dial(&sk(A), &pk(B), &pro, &eph, &[0u8], &mut hello).unwrap();
     let send = |w: &mut World, epoch: u32, nonce: u64| {
-        let mut f = vec![0u8; HEADER_BYTES + n];
+        let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, A, epoch), &mut f);
-        f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
+        f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
         w.b.rpc.on_frame(&mut w.b.asm, &addr(A), &f);
     };
     // One key agreement per peer per `rto`: each try waits for the last one's window.
@@ -1333,15 +1333,15 @@ fn hello_from_a(epoch: u32, nonce: u64) -> (azos_crypto::noise::HandshakeState, 
     eph[..8].copy_from_slice(&nonce.to_le_bytes());
     let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
     let (hs, n) = azos_rpc::chan::dial(&sk(A), &pk(B), &pro, &eph, &[0u8], &mut hello).unwrap();
-    let mut f = vec![0u8; HEADER_BYTES + n];
+    let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
     put_header(&Header::new(Kind::Hello, 0, nonce, A, epoch), &mut f);
-    f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
+    f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
     (hs, f)
 }
 
 /// A Hello of the right size that is no handshake: the key agreement refuses it.
 fn junk_hello(nonce: u64) -> Vec<u8> {
-    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN + 8];
+    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN + 8 + MAC2_BYTES];
     put_header(&Header::new(Kind::Hello, 0, nonce, A, 9), &mut f);
     f
 }
@@ -1350,16 +1350,17 @@ fn to_b(w: &mut World, frame: &[u8]) {
     w.b.rpc.on_frame(&mut w.b.asm, &addr(A), frame);
 }
 
-/// **Key agreements are bounded per `rto`.** Fifty forged Hellos naming node 1, one
-/// after the other (what a host that can spoof the peer's address sends): B runs
-/// at most `DH_FAIL_BUDGET` (4) key agreements for them and answers none. After
-/// an `rto` the next one is looked at, and the real node 1 is still answered.
+/// **Key agreements are bounded per `rto`, without the cookie** (`RPC_COOKIE` off).
+/// Fifty forged Hellos naming node 1, one after the other (what a host that can
+/// spoof the peer's address sends): B runs at most `DH_FAIL_BUDGET` (4) key
+/// agreements for them and answers none. After an `rto` the next one is looked at,
+/// and the real node 1 is answered then, not before.
 ///
 /// **Canary** (`rpc-hello-rate-canary`): every Hello runs the key agreement and
 /// the count reads fifty.
 #[test]
 fn a_stream_of_forged_hellos_costs_a_few_key_agreements_per_rto() {
-    let mut w = World::new();
+    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.cookie = false);
     for n in 0..50 {
         to_b(&mut w, &junk_hello(1000 + n));
     }
@@ -1404,7 +1405,7 @@ fn a_forged_hello_does_not_starve_the_peer_it_names() {
 #[test]
 fn a_hello_too_short_to_be_a_handshake_costs_no_key_agreement() {
     let mut w = World::new();
-    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN - 1];
+    let mut f = vec![0x5Au8; HEADER_BYTES + azos_rpc::chan::HELLO_MIN - 1 + MAC2_BYTES];
     put_header(&Header::new(Kind::Hello, 0, 77, A, 9), &mut f);
     to_b(&mut w, &f);
     assert_eq!(w.b.st.borrow().ents, 0);
@@ -1569,9 +1570,9 @@ fn a_mixed_fleet_is_answered_on_every_boot() {
         let pro = azos_rpc::chan::prologue(node, 20, epoch, nonce);
         let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
         let (_, n) = azos_rpc::chan::dial(&sk(node), &pk(B), &pro, &[0xE4u8; 32], &[0u8], &mut hello).unwrap();
-        let mut f = vec![0u8; HEADER_BYTES + n];
+        let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, epoch), &mut f);
-        f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
+        f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
         f
     };
     let c = |n: u32| ordered_epoch(n).unwrap();
@@ -1640,9 +1641,9 @@ fn every_listed_peer_keeps_its_hello_floor() {
         let pro = azos_rpc::chan::prologue(node, 20, 9, nonce);
         let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
         let (_, n) = azos_rpc::chan::dial(&sk(node), &pk(B), &pro, &[0xE3u8; 32], &[0u8], &mut hello).unwrap();
-        let mut f = vec![0u8; HEADER_BYTES + n];
+        let mut f = vec![0u8; HEADER_BYTES + n + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, 9), &mut f);
-        f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
+        f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
         f
     };
     for n in [1u32, 3, 4, 5, 6] {

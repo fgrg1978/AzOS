@@ -26,7 +26,9 @@
 //! Noise nonce): datagrams are lost, repeated and reordered, so the receiver
 //! takes the counter from the packet and refuses a repeat with a replay
 //! window ([`crate::chan`]). A [`Kind::Hello`] and a [`Kind::HelloAck`] carry the
-//! two messages of the Noise IK handshake instead, in one frame each.
+//! two messages of the Noise IK handshake instead, in one frame each; a Hello's
+//! ends in [`MAC2_BYTES`] of mac2 ([`crate::cookie`]), zeros when it carries no
+//! cookie. A [`Kind::CookieReply`] is the cookie and its tag, also unsealed.
 //!
 //! ```text
 //! frame  = header (48 bytes) + a fragment of the message body + tag (16)
@@ -49,7 +51,7 @@ use azos_crypto::hkdf::hmac_sha256;
 /// The first two bytes of a frame ("RZ").
 pub const MAGIC: u16 = 0x5A52;
 /// The format version.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 /// The largest frame, header included: what a UDP datagram carries in one
 /// Ethernet frame with room to spare.
 pub const FRAME_MAX: usize = 1200;
@@ -59,8 +61,11 @@ pub const HEADER_BYTES: usize = 48;
 pub const TAG_BYTES: usize = 16;
 /// Bytes of message body in a full fragment.
 pub const FRAG_BODY: usize = FRAME_MAX - HEADER_BYTES - TAG_BYTES;
-/// The largest body of a Hello or a HelloAck (one Noise IK message).
+/// The largest body of a Hello (one Noise IK message and mac2), a HelloAck or
+/// a CookieReply.
 pub const HELLO_MAX: usize = 160;
+/// Bytes of mac2, the last of a Hello's body.
+pub const MAC2_BYTES: usize = 16;
 /// The largest message body the engine puts together or sends: a descriptor
 /// and 16 KiB of MemObj.
 pub const MSG_CAP: usize = 16 * 1024 + 1024;
@@ -98,6 +103,10 @@ pub enum Kind {
     /// interface id (u32). From the instant the sender hears this, no effect
     /// of the withdrawn authority happens on the receiver.
     RevokeAck = 9,
+    /// The answer to a Hello the receiver was under too much load to run a key
+    /// agreement for: a cookie the dialer proves it received with the mac2 of
+    /// its next Hello ([`crate::cookie`]). `seq` is the Hello's nonce.
+    CookieReply = 10,
 }
 
 impl Kind {
@@ -112,6 +121,7 @@ impl Kind {
             7 => Kind::Bye,
             8 => Kind::Revoke,
             9 => Kind::RevokeAck,
+            10 => Kind::CookieReply,
             _ => return None,
         })
     }
@@ -179,9 +189,9 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-/// Does a frame of `kind` carry a handshake message (not sealed)?
+/// Does a frame of `kind` belong to the handshake (not sealed)?
 pub const fn is_hello(kind: Kind) -> bool {
-    matches!(kind, Kind::Hello | Kind::HelloAck)
+    matches!(kind, Kind::Hello | Kind::HelloAck | Kind::CookieReply)
 }
 
 /// Read a frame: its header and what follows it, the sealed fragment (or, for
