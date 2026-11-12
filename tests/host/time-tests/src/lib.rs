@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The clock contract of `crates/core/time`, over a fake counter.
+//!
+//! `source.rs` and `timer_arm.rs` have no hardware in them, so the suite pulls
+//! them whole and drives them with a counter it controls.
+
+#[path = "../../../../crates/core/time/src/source.rs"]
+pub mod source;
+#[path = "../../../../crates/core/time/src/timer_arm.rs"]
+pub mod timer_arm;
+
+#[cfg(test)]
+mod tests {
+    use super::source::*;
+    use super::timer_arm::*;
+    use std::cell::Cell;
+
+    /// A counter that advances only when the test says so, and records the
+    /// comparator writes.
+    struct Fake {
+        hz: u64,
+        now: Cell<u64>,
+        armed: Cell<Option<u64>>,
+        writes: Cell<u32>,
+    }
+
+    impl Fake {
+        fn new(hz: u64) -> Self {
+            Fake { hz, now: Cell::new(0), armed: Cell::new(None), writes: Cell::new(0) }
+        }
+        fn advance(&self, ticks: u64) {
+            self.now.set(self.now.get() + ticks);
+        }
+    }
+
+    impl TimeSource for Fake {
+        fn hz(&self) -> u64 {
+            self.hz
+        }
+        fn now_ticks(&self) -> u64 {
+            self.now.get()
+        }
+        fn arm(&self, deadline_ticks: u64) {
+            self.armed.set(Some(deadline_ticks));
+            self.writes.set(self.writes.get() + 1);
+        }
+    }
+
+    /// **Discriminates.** A deadline taken for `ns` nanoseconds is not reached
+    /// before `ns` nanoseconds have passed, at rates that do not divide a
+    /// second (a 24 MHz crystal, a 19.2 MHz one, a 32.768 kHz one). Canary
+    /// `deadline-floor-canary` converts rounding down: one tick early at
+    /// every rate that leaves a remainder.
+    #[test]
+    fn a_deadline_is_never_reached_early() {
+        for hz in [10_000_000u64, 24_000_000, 19_200_000, 32_768, 62_500_000] {
+            for ns in [1u64, 999, 1_000, 33_333, 1_000_001, 7_777_777] {
+                let s = Fake::new(hz);
+                s.advance(12_345);
+                let start = s.now_ticks();
+                let d = deadline_after_ns(&s, ns);
+                let elapsed_ns = |t: u64| (u128::from(t - start) * 1_000_000_000 / u128::from(hz)) as u64;
+                if d > start {
+                    assert!(
+                        u128::from(d - start) * 1_000_000_000 >= u128::from(ns) * u128::from(hz),
+                        "hz {hz}: {ns} ns became {} ticks, under the time asked",
+                        d - start
+                    );
+                }
+                s.advance(d - start - 1);
+                assert!(elapsed_ns(s.now_ticks()) <= ns || d == start, "hz {hz} ns {ns}");
+                assert!(d == start || !reached(&s, d), "hz {hz} ns {ns}: reached one tick before its time");
+                s.advance(1);
+                assert!(reached(&s, d));
+            }
+        }
+    }
+
+    /// The counter never goes backwards through the helpers: two reads in a
+    /// row are ordered, and milliseconds follow ticks.
+    #[test]
+    fn the_clock_is_monotonic_and_milliseconds_follow_ticks() {
+        let s = Fake::new(10_000_000);
+        let mut last = 0;
+        for step in [1u64, 0, 9_999, 1, 10_000_000] {
+            s.advance(step);
+            let ms = now_ms(&s);
+            assert!(ms >= last);
+            last = ms;
+        }
+        assert_eq!(now_ms(&s), s.now_ticks() / 10_000);
+    }
+
+    /// A rate below 1 kHz does not divide by zero in the millisecond clock.
+    #[test]
+    fn a_slow_counter_has_a_millisecond_clock() {
+        let s = Fake::new(100);
+        s.advance(500);
+        assert_eq!(now_ms(&s), 500);
+    }
+
+    /// A deadline past the end of the counter saturates, it does not wrap to
+    /// the past.
+    #[test]
+    fn a_far_deadline_saturates() {
+        let s = Fake::new(10_000_000);
+        s.advance(u64::MAX - 5);
+        assert_eq!(deadline_after_ms(&s, 1_000), u64::MAX);
+        assert!(!reached(&s, u64::MAX));
+    }
+
+    /// The comparator is written once for an instant and an equal or later
+    /// deadline does not move it: arming is idempotent under the rule the
+    /// block path applies.
+    #[test]
+    fn arming_for_an_equal_or_later_deadline_writes_nothing() {
+        let s = Fake::new(10_000_000);
+        let arm_if_earlier = |programmed: &Cell<u64>, deadline: u64| {
+            if earlier_than_programmed(programmed.get(), deadline) {
+                s.arm(deadline);
+                programmed.set(deadline);
+            }
+        };
+        let programmed = Cell::new(NOT_ARMED);
+        arm_if_earlier(&programmed, 500);
+        assert_eq!(s.writes.get(), 0, "an unarmed hart is the boot's to arm");
+        programmed.set(1_000);
+        arm_if_earlier(&programmed, 1_000);
+        arm_if_earlier(&programmed, 2_000);
+        assert_eq!(s.writes.get(), 0);
+        arm_if_earlier(&programmed, 400);
+        arm_if_earlier(&programmed, 400);
+        assert_eq!((s.writes.get(), s.armed.get()), (1, Some(400)));
+    }
+
+    /// The next timer event folds the nearest sleeper into the cap: a busy
+    /// hart never sleeps past its period, an idle one past its ceiling.
+    #[test]
+    fn the_next_event_is_the_earlier_of_the_sleeper_and_the_cap() {
+        assert_eq!(next_event(100, None, Cap::Busy, 10, 0, 0), 110);
+        assert_eq!(next_event(100, Some(105), Cap::Busy, 10, 0, 0), 105);
+        assert_eq!(next_event(100, Some(500), Cap::Busy, 10, 0, 0), 110);
+        assert_eq!(next_event(100, None, Cap::IdleCeiling, 10, 0, 1_000), 1_100);
+        assert_eq!(next_event(100, Some(500), Cap::IdleCeiling, 10, 0, 1_000), 500);
+        assert_eq!(next_event(u64::MAX - 1, None, Cap::Busy, 10, 0, 0), u64::MAX);
+    }
+}

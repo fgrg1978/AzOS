@@ -197,7 +197,7 @@ pub(crate) const NAMES: &[&str] = &[
     // (ktest `exec_without_a_grant_is_refused_with_a_record`; gate rows
     // `linux: execve launch canary`).
     "exec-grant-skip",
-    // drivers/sys/src/timebase.rs `record`: a CPU id from 16 up has no comparator
+    // core/time/src/lib.rs `record`: a CPU id from 16 up has no comparator
     // record (ktest `timer_record_on_the_last_cpu`; the row needs -smp 17).
     "timer-record-16",
     // arch/x86_64/src/tlb.rs `remote`: the shootdown request lock is held with

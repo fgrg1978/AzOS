@@ -1,0 +1,24 @@
+[package]
+name = "azos_time_tests"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Host-side tests for the clock contract of crates/core/time: the deadline rules over a fake counter and the timer-arm arithmetic. Excluded from the kernel workspace."
+
+# Run with:  cd tests/host/time-tests && cargo test --release
+
+# Its own workspace root, like sync-tests: the contract files are pulled with
+# #[path] and need nothing of the ISA.
+[workspace]
+
+[dependencies]
+azos_abi = { path = "../../../crates/core/abi" }
+
+[features]
+# Gate canary (crates/core/time/src/source.rs): a deadline is converted
+# rounding down, so a wait can end before its time.
+deadline-floor-canary = []
+
+[profile.release]
+overflow-checks = true

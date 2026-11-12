@@ -55,7 +55,7 @@ const FNV_OFFSET_BASIS: u32 = 0x811C_9DC5;
 const FNV_PRIME:        u32 = 0x0100_0193;
 
 /// DNS cache entry TTL in CLINT ticks (5 minutes).
-const DNS_CACHE_TTL_TICKS: u64 = 5 * 60 * azos_drv_sys::timebase::TIMER_FREQ;
+const DNS_CACHE_TTL_TICKS: u64 = 5 * 60 * azos_time::TIMER_FREQ;
 
 // ---------------------------------------------------------------------------
 // DNS header flags
@@ -249,7 +249,7 @@ fn runtime_entropy() -> u32 {
         return u32::from_le_bytes(pool);
     }
     let cycles = azos_drv_sys::wcet::read_cycles();
-    let mtime  = azos_drv_sys::timebase::now();
+    let mtime  = azos_time::now();
     let seq    = DNS_TX_SEQ.fetch_add(1, Ordering::Relaxed);
 
     // All arithmetic explicitly wrapping: release builds run with
@@ -353,24 +353,24 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
     }
 
     let timeout_ticks = azos_limits::NET_DNS_TIMEOUT_MS as u64
-        * azos_drv_sys::timebase::TIMER_FREQ / 1000;
+        * azos_time::TIMER_FREQ / 1000;
 
-    if let Some(ip) = cached(hostname, qtype, azos_drv_sys::timebase::now()) {
+    if let Some(ip) = cached(hostname, qtype, azos_time::now()) {
         return Some(ip);
     }
 
     // One query in flight: `DNS_QUERY` is one slot. A caller that finds it
     // taken waits its turn, for as long as a query of its own would wait.
     let mut yield_fn = yield_fn;
-    let gate_deadline = azos_drv_sys::timebase::now() + timeout_ticks;
+    let gate_deadline = azos_time::now() + timeout_ticks;
     let _gate = loop {
         if let Some(g) = DnsGate::take() { break g; }
-        if azos_drv_sys::timebase::now() >= gate_deadline { return None; }
+        if azos_time::now() >= gate_deadline { return None; }
         yield_fn();
     };
 
     // The caller ahead of us may have asked the same question.
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     if let Some(ip) = cached(hostname, qtype, now) {
         return Some(ip);
     }
@@ -427,7 +427,7 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
     let mut result: Option<[u8; 16]> = None;
     // N7: the answer's `handle_response` wakes this task (see `crate::wait`).
     let armed = crate::wait::DNS_WAITERS.arm();
-    while azos_drv_sys::timebase::now() < deadline {
+    while azos_time::now() < deadline {
         super::net_poll();
         {
             // Parsing under the lock is fine — it is a pure function that

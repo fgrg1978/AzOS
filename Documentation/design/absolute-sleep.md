@@ -33,7 +33,7 @@ already passed also needs a defined answer, which is the return value `1`.
 
 ## Clock and unit
 
-Source: `crates/core/abi/src/time.rs`, `crates/drivers/sys/src/timebase.rs`,
+Source: `crates/core/abi/src/time.rs`, `crates/core/time/src/lib.rs`,
 `crates/core/libsys/src/lib.rs` (`vdso_now_ns`, `vdso_timebase_hz`).
 
 - The clock is the architecture's free-running monotonic counter, read through
@@ -61,7 +61,7 @@ Source: `crates/core/abi/src/time.rs`, `crates/drivers/sys/src/timebase.rs`,
 
 Source: `crates/core/syscall/src/sleep.rs` (`block_until`),
 `crates/core/sched/src/wait.rs` (`wake_expired_timers`),
-`crates/drivers/sys/src/timebase.rs` (`set_next_tick_smart`).
+`crates/core/time/src/lib.rs` (`set_next_tick_smart`).
 
 - The task blocks on `WaitReason::Timer(deadline)`, the same reason kernel tasks
   sleep on, so a sleeping task does not occupy its hart.
@@ -116,7 +116,7 @@ Source: `crates/core/syscall/src/sleep.rs`, `crates/core/ipc/src/io_ring.rs`.
 
 ## Limitations
 
-Source: `crates/drivers/sys/src/timebase.rs`, `crates/core/abi/src/time.rs`.
+Source: `crates/core/time/src/lib.rs`, `crates/core/abi/src/time.rs`.
 
 - Wake-up precision is bounded by the timer interrupt: a deadline nearer than
   the already-programmed interrupt is served by that interrupt.

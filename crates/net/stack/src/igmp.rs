@@ -225,7 +225,7 @@ pub fn build_message(kind: u8, max_resp: u8, group: &[u8; 4]) -> [u8; 8] {
 }
 
 /// Version 1 Router Present Timeout (RFC 2236 §8.11): 400 seconds.
-pub const V1_ROUTER_PRESENT_TIMEOUT_TICKS: u64 = 400 * azos_drv_sys::timebase::TIMER_FREQ;
+pub const V1_ROUTER_PRESENT_TIMEOUT_TICKS: u64 = 400 * azos_time::TIMER_FREQ;
 
 /// Until when (CLINT ticks) an IGMPv1 querier counts as present on the link;
 /// 0 when none has been heard.
@@ -246,7 +246,7 @@ static V1_QUERIER_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 /// [`V1_ROUTER_PRESENT_TIMEOUT_TICKS`].
 pub fn v1_querier_present() -> bool {
     let until = V1_QUERIER_UNTIL.load(Ordering::Relaxed);
-    until != 0 && azos_drv_sys::timebase::now() < until
+    until != 0 && azos_time::now() < until
 }
 
 /// Send a Membership Report **to the group itself** (RFC 2236 §2.9): the
@@ -312,7 +312,7 @@ pub fn handle(data: &[u8]) {
     //
     // Recorded BEFORE answering, so the reply to this very query is a v1 report.
     if data.len() == 8 && data[1] == 0 {
-        let until = azos_drv_sys::timebase::now()
+        let until = azos_time::now()
             .saturating_add(V1_ROUTER_PRESENT_TIMEOUT_TICKS);
         V1_QUERIER_UNTIL.store(until, Ordering::Relaxed);
     }

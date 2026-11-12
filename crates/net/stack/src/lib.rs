@@ -188,7 +188,7 @@ pub fn net_init() {
     // replaces this seed outright with real entropy once a seeded source is
     // installed (`net_random_fill`) — this call stays the floor for boards
     // that never get one.
-    let boot_time = azos_drv_sys::timebase::now();
+    let boot_time = azos_time::now();
     let seed = (boot_time as u32) ^ ((boot_time >> 32) as u32);
     tcp::isn_secret_seed(seed);
 
@@ -521,7 +521,7 @@ pub fn net_info() {
     azos_drv_sys::kconsoleln!("[NET]       rx passes: {} contended, {} frames in {} cycles ({} per frame)",
         rx_pass_contended(), fr, cy, if fr != 0 { cy / fr } else { 0 });
     let (fired, late) = tcp::timer_lateness();
-    let tpus = (azos_drv_sys::timebase::TIMER_FREQ / 1_000_000).max(1);
+    let tpus = (azos_time::TIMER_FREQ / 1_000_000).max(1);
     azos_drv_sys::kconsoleln!("[NET]       tcp timers: {} fired, latest {} us past its deadline",
         fired, late / tpus);
 }

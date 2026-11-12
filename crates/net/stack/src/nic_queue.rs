@@ -179,7 +179,7 @@ pub fn stack_may_send(ifindex: IfIndex) -> bool {
 /// monotonic clock.
 #[inline]
 pub fn stamp_now() -> u64 {
-    azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ)
+    azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
 
 /// The receive pass's turn on `ifindex`: when its queue is taken, drain up to

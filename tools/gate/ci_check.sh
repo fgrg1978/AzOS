@@ -12898,7 +12898,7 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          fs-tests arch-tests drivers-tests mm-tests libsys-tests behavior-tests
          net-tests seccomp-tests syscall-tests trap-tests sync-tests flight-tests
          shell-tests sh-tests term-tests input-tests inputd-tests audiod-tests names-tests coreutils-tests devif-tests devhost-tests panic-policy-tests energy-tests thermal-tests power-tests linux-abi-tests linux-rt-tests personality-tests ualloc-tests
-         fuzz-replay percpu-tests trace-tests iommu-tests pci-tests dma-tests
+         fuzz-replay percpu-tests trace-tests time-tests iommu-tests pci-tests dma-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests micro-tests hwbus-tests
          logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof estop-ingress-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests decision-replay-tests micro-tests hwbus-tests
@@ -15213,6 +15213,7 @@ host_job host_canary_row "futex: look spins on MEMOBJS canary" syscall-tests mem
 host_job host_canary_row "wait graph: heap shape canary" sync-tests pi-heap-no-swap-canary \
     heap_matches_a_sorted_model_and_keeps_its_spine_logarithmic --test=waitgraph_heaps
 host_job host_canary_row "timer heap: rank canary" sched-wake-tests timer-rank-canary wake_due_pops_the_urgent_class_first
+host_job host_canary_row "time: deadline rounds up canary" time-tests deadline-floor-canary a_deadline_is_never_reached_early
 host_job host_canary_row "tlbi: no ceiling canary" arch-tests tlbi-no-ceiling-canary a_shootdown_past_the_ceiling_is_one_flush
 # The PLIC's per-CPU S-mode context comes from the device tree's map: dropped,
 # the VisionFive 2's U74 harts take QEMU virt's odd contexts.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/drivers/sys/src/nohz.rs`: when a busy CPU stops its periodic tick
+//! `crates/core/time/src/nohz.rs`: when a busy CPU stops its periodic tick
 //! (Kconfig NOHZ_FULL), on a model of one hart's comparator.
 //!
 //! What is the kernel's own code here: the decisions (`lone_rt`, `observe`,
@@ -13,9 +13,9 @@
 //!
 //! Registered in `lib.rs` by `#[cfg(test)] mod nohz;`.
 
-#[path = "../../../../crates/drivers/sys/src/nohz.rs"]
+#[path = "../../../../crates/core/time/src/nohz.rs"]
 mod subject;
-#[path = "../../../../crates/drivers/sys/src/timer_arm.rs"]
+#[path = "../../../../crates/core/time/src/timer_arm.rs"]
 #[allow(dead_code)]
 mod timer_arm;
 

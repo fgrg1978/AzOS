@@ -154,7 +154,7 @@ impl Entry {
             _ if self.embryonic() => azos_limits::NAT_TCP_TRANSIENT_S,
             _ => azos_limits::NAT_TCP_TIMEOUT_S,
         };
-        (secs as u64).saturating_mul(azos_drv_sys::timebase::TIMER_FREQ)
+        (secs as u64).saturating_mul(azos_time::TIMER_FREQ)
     }
 }
 
@@ -279,7 +279,7 @@ impl Inner {
         if self.seed == 0 {
             let mut key = [0u8; 8];
             if !crate::net_random_fill(&mut key) {
-                key = azos_drv_sys::timebase::now().to_le_bytes();
+                key = azos_time::now().to_le_bytes();
             }
             self.seed = u64::from_le_bytes(key) | 1;
         }

@@ -290,6 +290,7 @@ exclude = [
     "tests/host/trap-tests/shims/mm",
     "tests/host/trap-tests/shims/sync",
     "tests/host/sync-tests",
+    "tests/host/time-tests",
     "tests/host/sync-tests/shims/arch",
     # pci-tests / dma-tests / iommu-tests — host-side tests for the new
     # crates (crates/drivers/pci, crates/drivers/dma, crates/drivers/iommu),
@@ -414,6 +415,7 @@ members = [
     "crates/core/sync",
     "crates/core/percpu",
     "crates/core/hwbus-match",
+    "crates/core/time",
     "crates/drivers/base",
     "crates/drivers/sys",
     "crates/drivers/gpio",
@@ -578,6 +580,7 @@ azos_common = { path = "crates/core/common" }
 azos_arch = { path = "arch/facade" }
 azos_sync = { path = "crates/core/sync" }
 azos_percpu = { path = "crates/core/percpu" }
+azos_time = { path = "crates/core/time" }
 azos_drv_base = { path = "crates/drivers/base" }
 azos_drv_sys = { path = "crates/drivers/sys" }
 azos_drv_gpio = { path = "crates/drivers/gpio" }

@@ -80,7 +80,7 @@ const NTP_TIMEOUT_TICKS: u64 = 20_000_000;
 const NTP_MAX_RETRIES: u32 = 3;
 
 /// Backoff multiplier between retries (ticks added per retry).
-const NTP_RETRY_BACKOFF_TICKS: u64 = azos_drv_sys::timebase::TIMER_FREQ; // +1 second per retry
+const NTP_RETRY_BACKOFF_TICKS: u64 = azos_time::TIMER_FREQ; // +1 second per retry
 
 // ── State ────────────────────────────────────────────────────────────────────
 
@@ -154,7 +154,7 @@ fn new_tx_nonce() -> [u8; NTP_TS_LEN] {
         return pool;
     }
     let cycles = azos_drv_sys::wcet::read_cycles();
-    let mtime  = azos_drv_sys::timebase::now();
+    let mtime  = azos_time::now();
     let seq    = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
 
     // Explicitly wrapping throughout: release builds run with
@@ -314,7 +314,7 @@ pub fn status() -> Status {
         synced: n.valid,
         last_unix_sec: n.synced_unix_sec,
         age_ticks: if n.valid {
-            azos_drv_sys::timebase::now().saturating_sub(n.synced_clint_ticks)
+            azos_time::now().saturating_sub(n.synced_clint_ticks)
         } else {
             0
         },
@@ -360,7 +360,7 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
 
         // Send NTP request; T1 is read as late as it can be, just before the
         // frame is handed to the stack.
-        let t1_ticks = azos_drv_sys::timebase::now();
+        let t1_ticks = azos_time::now();
         udp::send_raw(&mac, &our_ip, &server,
                       NTP_CLIENT_PORT, NTP_PORT, &pkt);
 
@@ -369,7 +369,7 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
         let deadline = t1_ticks + timeout;
 
         loop {
-            let now = azos_drv_sys::timebase::now();
+            let now = azos_time::now();
             if now >= deadline { break; }
 
             super::net_poll();
@@ -424,7 +424,7 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
                     // When the reply was taken out of the stack, not the
                     // loop's `now` from before `net_poll` ran: that one is
                     // older by however long the poll took.
-                    ntp.synced_clint_ticks = azos_drv_sys::timebase::now();
+                    ntp.synced_clint_ticks = azos_time::now();
                     ntp.valid = true;
                     ntp.exchanges = ntp.exchanges.wrapping_add(1);
                 }
@@ -447,8 +447,8 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
                     let rx = ntp_ts(&buf, NTP_RECEIVE_TS_OFFSET);
                     let hold_q32 = if rx == 0 { 0 } else { ntp_ts(&buf, NTP_TRANSMIT_TS_OFFSET).wrapping_sub(rx) as i64 };
                     let hold_ns = ((hold_q32 as i128 * azos_abi::time::NS_PER_SEC as i128) >> 32) as i64;
-                    let at = azos_drv_sys::timebase::now();
-                    let to_ns = |t| azos_abi::time::ticks_to_ns(t, azos_drv_sys::timebase::TIMER_FREQ);
+                    let at = azos_time::now();
+                    let to_ns = |t| azos_abi::time::ticks_to_ns(t, azos_time::TIMER_FREQ);
                     deliver(&Exchange {
                         t1_mono_ns: to_ns(t1_ticks),
                         t4_mono_ns: to_ns(at),

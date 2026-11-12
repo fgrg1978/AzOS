@@ -898,18 +898,16 @@ static DEFER: DeferCell = DeferCell(core::cell::UnsafeCell::new(
 /// loop can test it with one relaxed load and no lock
 /// ([`console_idle_drain`]). A stale read costs one idle pass of delay, or
 /// one drain attempt that finds nothing.
-static STRANDED: AtomicBool = AtomicBool::new(false);
-
 #[inline]
 pub(super) fn publish(st: &crate::console_defer::ConsoleDefer<DEFER_BYTES>) {
-    STRANDED.store(st.stranded(), Ordering::Relaxed);
+    azos_time::set_console_stranded(st.stranded());
 }
 
 /// Whether a console residual is stranded (one relaxed load): an idle hart
 /// must then not sleep to its ceiling (`timebase::set_next_tick_tickless`).
 #[inline]
 pub fn console_stranded() -> bool {
-    STRANDED.load(Ordering::Relaxed)
+    azos_time::console_stranded()
 }
 
 /// Idle loop, every pass (task context, no lock held): drain a residual that
@@ -918,7 +916,7 @@ pub fn console_stranded() -> bool {
 /// when nothing is stranded.
 #[inline]
 pub fn console_idle_drain() {
-    let stranded = STRANDED.load(Ordering::Relaxed);
+    let stranded = azos_time::console_stranded();
     if !stranded {
         return;
     }

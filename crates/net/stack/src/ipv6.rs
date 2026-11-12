@@ -195,7 +195,7 @@ const LIFETIME_INFINITE: u32 = 0xFFFF_FFFF;
 
 fn secs_to_expiry(now: u64, secs: u32) -> u64 {
     if secs == LIFETIME_INFINITE { return u64::MAX; }
-    now.saturating_add((secs as u64).saturating_mul(azos_drv_sys::timebase::TIMER_FREQ))
+    now.saturating_add((secs as u64).saturating_mul(azos_time::TIMER_FREQ))
 }
 
 // ── Header layout ─────────────────────────────────────────────────────────────
@@ -282,7 +282,7 @@ pub fn ipv6_ready() -> bool { IPV6_READY.load(Ordering::Acquire) }
 pub fn ipv6_global() -> Option<[u8; 16]> {
     let s = SLAAC.lock();
     if s.global == [0u8; 16] { return None; }
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     if now >= s.global_expiry { return None; }
     match s.dad {
         Dad::Duplicate => None,
@@ -878,7 +878,7 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
         i += octets;
     }
 
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let mut st = SLAAC.lock();
 
     if router_lifetime == 0 {
@@ -916,7 +916,7 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
             st.dad = Dad::Assigned;
         } else {
             let until = now.saturating_add(
-                retrans_ms as u64 * azos_drv_sys::timebase::TIMER_FREQ / 1000).max(now + 1);
+                retrans_ms as u64 * azos_time::TIMER_FREQ / 1000).max(now + 1);
             st.dad = Dad::Tentative(until);
             DAD_DUE.store(until, Ordering::Release);
             probe = true;
@@ -929,7 +929,7 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
         // remain. Canary (host suite `net-tests`): any valid lifetime up to
         // what remains is lowered to two hours, a three-hour one included.
         let remaining_s = if st.global_expiry == u64::MAX { u64::MAX } else {
-            (st.global_expiry - now) / azos_drv_sys::timebase::TIMER_FREQ
+            (st.global_expiry - now) / azos_time::TIMER_FREQ
         };
         let over_two_hours = valid as u64 > SLAAC_TWO_HOURS_S
             && !cfg!(feature = "slaac-two-hours-canary");
@@ -974,7 +974,7 @@ fn dad_probe(target: &[u8; 16]) {
 
 /// `addr` is our global address and still tentative.
 fn dad_tentative(addr: &[u8; 16]) -> bool {
-    SLAAC.lock().tentative(addr, azos_drv_sys::timebase::now())
+    SLAAC.lock().tentative(addr, azos_time::now())
 }
 
 /// Another node claimed `addr` while it was tentative (RFC 4862 §5.4.5): it
@@ -983,7 +983,7 @@ fn dad_tentative(addr: &[u8; 16]) -> bool {
 fn dad_duplicate(addr: &[u8; 16]) {
     {
         let mut st = SLAAC.lock();
-        if !st.tentative(addr, azos_drv_sys::timebase::now()) { return; }
+        if !st.tentative(addr, azos_time::now()) { return; }
         st.dad = Dad::Duplicate;
         DAD_DUE.store(0, Ordering::Release);
     }
@@ -1014,7 +1014,7 @@ pub fn next_deadline() -> Option<u64> {
 pub fn ipv6_tick() {
     let due = DAD_DUE.load(Ordering::Acquire);
     if due == 0 { return; }
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     if now < due { return; }
     let addr = {
         let mut st = SLAAC.lock();
@@ -1043,7 +1043,7 @@ pub fn ipv6_tick() {
 fn next_hop_mac(dst: &[u8; 16]) -> Option<[u8; 6]> {
     if is_multicast(dst) || is_link_local(dst) { return None; }
     let st = SLAAC.lock();
-    if st.router_expiry == 0 || azos_drv_sys::timebase::now() >= st.router_expiry {
+    if st.router_expiry == 0 || azos_time::now() >= st.router_expiry {
         return None;
     }
     if st.onlink && dst[..8] == st.global[..8] { return None; }

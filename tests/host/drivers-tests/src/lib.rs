@@ -27,6 +27,7 @@
 extern crate self as azos_drv_base;
 extern crate self as azos_drv_irqchip;
 extern crate self as azos_drv_sys;
+extern crate self as azos_time;
 extern crate self as azos_drv_virtio;
 extern crate self as azos_drv_input;
 extern crate self as azos_drv_block;
@@ -70,6 +71,9 @@ pub mod timebase {
         TIMER_FREQ
     }
 }
+
+/// The `azos_time` stand-in: the clock the shim already pins.
+pub use timebase::{now, TIMER_FREQ};
 
 /// Stand-in for the console RX ring's second producer, which
 /// `virtio/input.rs` and `azos_drv_input::ps2` feed key bytes (`azos_drv_sys::uart::rx_push`). The host
@@ -3681,7 +3685,7 @@ mod ratelimit_tests {
 // must program the nearest sleeper when it is earlier than the next tick (the
 // aarch64 handler programmed `now + period` unconditionally).
 #[allow(dead_code)] // only the test module calls it
-#[path = "../../../../crates/drivers/sys/src/timer_arm.rs"]
+#[path = "../../../../crates/core/time/src/timer_arm.rs"]
 mod timer_arm;
 
 #[cfg(test)]

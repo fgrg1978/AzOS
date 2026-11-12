@@ -818,7 +818,7 @@ fn ephemeral_port() -> u16 {
 }
 
 /// How long a blocking connect waits for the three-way handshake, in µs of
-/// counter time (`timebase::now()`), before it answers -1.
+/// counter time (`azos_time::now()`), before it answers -1.
 ///
 /// It was 2,000,000 `yield_fn` calls: a count, whose duration depended on
 /// what else was runnable and on how much CPU the host gave the guest.
@@ -973,7 +973,7 @@ fn handshake_end(start: u64, deadline: u64) -> u64 {
         return deadline;
     }
     let budget_ticks = CONNECT_HANDSHAKE_BUDGET_US
-        .saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000;
+        .saturating_mul(azos_time::TIMER_FREQ) / 1_000_000;
     start.saturating_add(budget_ticks)
 }
 
@@ -986,7 +986,7 @@ pub const NO_DEADLINE: u64 = u64::MAX;
 /// [`CONNECT_TIMED_OUT`] at the deadline. The connection is given up on
 /// either failure: an unreachable peer must not look connected.
 fn await_handshake<F: FnMut()>(h: tcp::TcpHandle, deadline: u64, yield_fn: &mut F) -> i32 {
-    let start = azos_drv_sys::timebase::now();
+    let start = azos_time::now();
     let end = handshake_end(start, deadline);
     let mut yields: u32 = 0;
     // N7: the SYN-ACK (or the RST) wakes this task (see `crate::wait`).
@@ -997,7 +997,7 @@ fn await_handshake<F: FnMut()>(h: tcp::TcpHandle, deadline: u64, yield_fn: &mut 
             tcp::TcpState::SynSent => {}
             _ => { h.close(); return -1; }
         }
-        let timed_out = azos_drv_sys::timebase::now() >= end;
+        let timed_out = azos_time::now() >= end;
         if timed_out || yields >= CONNECT_HANDSHAKE_SPIN_CAP {
             // Nobody holds the connection after this: give its slot back now
             // instead of leaving it to the SYN retry timer.

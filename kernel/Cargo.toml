@@ -1489,6 +1489,7 @@ azos_arch = { workspace = true }
 azos_hyp_api = { workspace = true, optional = true }
 azos_arch_api = { workspace = true }
 azos_sync = { workspace = true }
+azos_time = { workspace = true }
 azos_percpu = { workspace = true }
 azos_drv_base      = { workspace = true }
 azos_irq           = { workspace = true }

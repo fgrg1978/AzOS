@@ -270,6 +270,9 @@ pub mod timebase {
     }
 }
 
+/// The `azos_time` stand-in: the clock the shim already pins.
+pub use timebase::{now, TIMER_FREQ};
+
 /// `azos_drv_base`'s sensor class, verbatim: the sensor bus reads its streams.
 #[path = "../../../../../../crates/drivers/base/src/instances.rs"]
 pub mod instances;

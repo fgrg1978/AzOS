@@ -122,7 +122,7 @@ Source: `crates/core/sched-core/src/rt_core.rs`, `crates/core/sched/src/rt.rs`, 
 
 Priorities `0..12` form the band. Dispatch inside it is strict priority, FIFO within a level, with no time slicing; a ready task of a more urgent level preempts (`rt_core`, and `must_preempt` at wake-up). The band is bounded by a per-hart budget (`rt_core::Band`): in each window of `RT_BAND_WINDOW_MS`, while a task outside the band is ready on the hart, the band may run at most `RT_BAND_CAP_PCT` percent. Past it, the pick skips the band levels until the window ends (`rt_core::band_throttled`). With nothing else ready the band keeps the CPU, and the overshoot is charged. A cap of 100 disables the budget. Enforcement instants (budget exhaustion, window end, reservation budget, replenishment) are armed with `timebase::arm_if_earlier`, which only writes the comparator when the instant is earlier than what the hart already has programmed.
 
-Source: `crates/core/sched-core/src/rt_core.rs` (`Band`, `band_cap_ticks`), `crates/core/sched/src/rt.rs` (`pick`, `tick`), `crates/drivers/sys/src/timebase.rs` (`arm_if_earlier`), `config/kernel/Kconfig.sched` (`RT_BAND_WINDOW_MS`, `RT_BAND_CAP_PCT`).
+Source: `crates/core/sched-core/src/rt_core.rs` (`Band`, `band_cap_ticks`), `crates/core/sched/src/rt.rs` (`pick`, `tick`), `crates/core/time/src/lib.rs` (`arm_if_earlier`), `config/kernel/Kconfig.sched` (`RT_BAND_WINDOW_MS`, `RT_BAND_CAP_PCT`).
 
 ## Fair class: EEVDF
 
@@ -265,7 +265,7 @@ A CPU of the topology's `[sched] isolcpus` that runs exactly one real-time task,
 * The tick returns on an enqueue on the CPU (`timebase::tick_restart`), on a switch off the task, or when the stopped tick's own interrupt finds the CPU no longer alone.
 * An isolated CPU's user mode is an extended quiescent state for RCU (`azos_sync::qsbr::set_tickless_cpus`), so no grace period waits for a tick it does not take.
 
-Source: `crates/drivers/sys/src/nohz.rs`, `crates/drivers/sys/src/timebase.rs` (`set_tick_stop_hook`, `tick_stopped`, `tick_restart`), `crates/core/sched/src/scheduler/mod.rs` (`nohz_publish`, `nohz_tick_hook`), `crates/core/sync/src/qsbr.rs`, `config/kernel/Kconfig.sched` (`NOHZ_FULL`, `NOHZ_FULL_RESIDUAL_MS`).
+Source: `crates/core/time/src/nohz.rs`, `crates/core/time/src/lib.rs` (`set_tick_stop_hook`, `tick_stopped`, `tick_restart`), `crates/core/sched/src/scheduler/mod.rs` (`nohz_publish`, `nohz_tick_hook`), `crates/core/sync/src/qsbr.rs`, `config/kernel/Kconfig.sched` (`NOHZ_FULL`, `NOHZ_FULL_RESIDUAL_MS`).
 
 ## Timer sleepers
 

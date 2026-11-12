@@ -556,7 +556,7 @@ const FIN_WAIT2_TIMEOUT_MS: u64 = 60_000;
 /// (`TIMER_FREQ = platform::hw::TIMER_FREQ`, ticks computed from it) and
 /// `motor_pid`, `wcet` and `bench` already used it. All of `crates/net/stack` did
 /// not.
-const TICKS_PER_MS: u64 = azos_drv_sys::timebase::TIMER_FREQ / 1_000;
+const TICKS_PER_MS: u64 = azos_time::TIMER_FREQ / 1_000;
 
 /// The Timestamps clock: milliseconds since boot (RFC 7323 §5.4 asks for a
 /// tick between 1 ms and 1 s). Each connection adds its own offset
@@ -567,7 +567,7 @@ fn ts_clock(now: u64) -> u32 {
 
 /// RFC 7323 §5.5: a TS.Recent taken this long ago, 24 days, is no longer
 /// compared against: the peer's clock may have wrapped past it meanwhile.
-const PAWS_IDLE_TICKS: u64 = 24 * 86_400 * azos_drv_sys::timebase::TIMER_FREQ;
+const PAWS_IDLE_TICKS: u64 = 24 * 86_400 * azos_time::TIMER_FREQ;
 
 // ---------------------------------------------------------------------------
 // Delayed acknowledgements (RFC 1122 §4.2.3.2, RFC 5681 §4.2)
@@ -635,7 +635,7 @@ pub const fn delack_ticks() -> u64 { TCP_DELACK_TICKS }
 /// 30 real seconds on every board (`platform.rs`: 10 MHz QEMU, 4 MHz VF2,
 /// 24 MHz K1, 1 GHz aarch64 — a hard-coded tick count would silently be
 /// the wrong duration on three of those four).
-const KEEPALIVE_INTERVAL_TICKS: u64 = 30 * azos_drv_sys::timebase::TIMER_FREQ;
+const KEEPALIVE_INTERVAL_TICKS: u64 = 30 * azos_time::TIMER_FREQ;
 
 /// Maximum keep-alive probes before declaring connection dead.
 const KEEPALIVE_MAX_PROBES: u8 = 3;
@@ -746,7 +746,7 @@ const PMTU_ICMP_BUDGET_PER_WINDOW: u32 = 10;
 
 /// 100 ms, as for resets. A genuine drop in path MTU draws one message per
 /// oversized segment in flight, a handful; a flood gets ten a window.
-const PMTU_ICMP_WINDOW_TICKS: u64 = azos_drv_sys::timebase::TIMER_FREQ / 10;
+const PMTU_ICMP_WINDOW_TICKS: u64 = azos_time::TIMER_FREQ / 10;
 
 // ---------------------------------------------------------------------------
 // Out-of-order reassembly (F01)
@@ -1168,7 +1168,7 @@ impl TcpConn {
     /// *now* rather than 0 for exactly that reason — a zero would read as
     /// "sent at boot" and make the first tick retransmit immediately.
     fn reset_conn_state(&mut self) {
-        self.retx_time        = azos_drv_sys::timebase::now();
+        self.retx_time        = azos_time::now();
         self.rto_ticks        = RTO_INITIAL_MS * TICKS_PER_MS;
         self.srtt             = 0;
         self.rttvar           = 0;
@@ -1177,7 +1177,7 @@ impl TcpConn {
         self.tx_head          = 0;
         self.clear_send_queue();
         self.last_invalid_ack = 0;
-        self.last_activity    = azos_drv_sys::timebase::now();
+        self.last_activity    = azos_time::now();
         self.keepalive_probes = 0;
         self.persist_time     = 0;
         self.persist_ticks    = 0;
@@ -1447,7 +1447,7 @@ fn put_ts(out: &mut [u8], tsval: u32, tsecr: u32) -> usize {
 pub fn flush_held_acks(due_only: bool) -> usize {
     use core::sync::atomic::Ordering;
     if !ACK_HELD.swap(false, Ordering::AcqRel) { return 0; }
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     const BATCH: usize = 4;
     let mut sent = 0usize;
     let mut still_held = false;
@@ -1844,7 +1844,7 @@ fn generate_isn(src_ip: &IpAddr, dst_ip: &IpAddr, src_port: u16, dst_port: u16) 
 
     // Add time component for uniqueness across reboots and so an ISN never
     // repeats for the same 4-tuple within one boot even if F() ever did.
-    let ticks = azos_drv_sys::timebase::now();
+    let ticks = azos_time::now();
     (h.wrapping_add(ticks as u32), ts_off)
 }
 
@@ -1894,7 +1894,7 @@ const OUTBOUND_RESERVE: usize = azos_limits::TCP_OUTBOUND_RESERVE as usize;
 /// A cookie's clock period: 64 s, Linux's. A cookie is valid in the period it
 /// was made and the next one, 64 to 128 s, a SYN-ACK retransmission budget
 /// with room to spare (`SYN_MAX_RETRIES` x `SYN_RETRY_INTERVAL_MS`).
-const COOKIE_PERIOD_TICKS: u64 = 64 * azos_drv_sys::timebase::TIMER_FREQ;
+const COOKIE_PERIOD_TICKS: u64 = 64 * azos_time::TIMER_FREQ;
 
 /// The MSS a cookie can say, by its two-bit index: the common values, Linux's
 /// table with 1220 for the IPv6 minimum MTU. The peer's MSS is rounded down to
@@ -2484,7 +2484,7 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
     t.conns[idx].reset_conn_state();
     t.conns[idx].set_iss(seq);
     t.conns[idx].ts_off = ts_off;
-    let tsval = t.conns[idx].ts_val(azos_drv_sys::timebase::now());
+    let tsval = t.conns[idx].ts_val(azos_time::now());
 
     // Send SYN with MSS, Window Scale, SACK-Permitted and Timestamps
     send_syn_segment(&mac, &ip, &dst_ip, src_port, dst_port, ECN_SETUP_SYN, seq, 0,
@@ -2667,21 +2667,21 @@ fn resolve_peer_mac<F: FnMut()>(
     let armed = crate::wait::ARP_WAITERS.arm();
     crate::arp::send_request(our_mac, our_ip, dst_ip);
 
-    let freq = azos_drv_sys::timebase::TIMER_FREQ;
+    let freq = azos_time::TIMER_FREQ;
     let deadline_ticks = budget_us.saturating_mul(freq) / 1_000_000;
-    let start = azos_drv_sys::timebase::now();
+    let start = azos_time::now();
     let mut spins: u32 = 0;
     loop {
         if crate::arp::lookup_solicited_verified(our_mac, our_ip, dst_ip).is_some() {
             #[cfg(feature = "arp-timing")]
             {
-                let el = azos_drv_sys::timebase::now().wrapping_sub(start);
+                let el = azos_time::now().wrapping_sub(start);
                 azos_drv_sys::kprintln!("[ARPTIME] resolved in {} us ({} spins)",
                     el.saturating_mul(1_000_000) / freq, spins);
             }
             return true;
         }
-        if azos_drv_sys::timebase::now().wrapping_sub(start) >= deadline_ticks {
+        if azos_time::now().wrapping_sub(start) >= deadline_ticks {
             #[cfg(feature = "arp-timing")]
             azos_drv_sys::kprintln!("[ARPTIME] gave up after {} us ({} spins)",
                 budget_us, spins);
@@ -2718,7 +2718,7 @@ pub(crate) fn send_data(r: impl Into<Ref>, data: &[u8]) -> i32 {
 
 fn send_data_inner(r: Ref, data: &[u8]) -> i32 {
     let idx = r.idx;
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     // Reserve the range and copy it into the send ring under ONE lock hold:
     // two senders on one connection (a kernel task and a ring-3 socket on
     // another hart) must not both be handed the same SND.NXT.
@@ -2949,7 +2949,7 @@ pub const SEND_ALL_UNTIL_SPIN_CAP: u32 = 5_000_000;
 /// a duration only for one cost per call: a yield is tens of µs on a board
 /// and grows with host load under QEMU, and a sleeping callback turns the
 /// same 10,000 into tens of seconds. Here the caller states how long a closed
-/// window may hold it (`budget_us`, read against `timebase::now()`), so
+/// window may hold it (`budget_us`, read against `azos_time::now()`), so
 /// `wait_fn` can SLEEP between attempts — which a caller at a high priority
 /// must do: a yield hands the hart only to tasks at its own priority or
 /// above, never to the lower ones sharing it.
@@ -2964,9 +2964,9 @@ pub(crate) fn send_all_until<F: FnMut()>(
     mut wait_fn: F,
 ) -> usize {
     let r = r.into();
-    let freq = azos_drv_sys::timebase::TIMER_FREQ;
+    let freq = azos_time::TIMER_FREQ;
     let budget_ticks = budget_us.saturating_mul(freq) / 1_000_000;
-    let start = azos_drv_sys::timebase::now();
+    let start = azos_time::now();
     let mut sent_total: usize = 0;
     let mut waits: u32 = 0;
     // an ACK that opens the window wakes this task (see `crate::wait`).
@@ -2979,7 +2979,7 @@ pub(crate) fn send_all_until<F: FnMut()>(
             break;
         }
         if n == 0 {
-            if azos_drv_sys::timebase::now().wrapping_sub(start) >= budget_ticks
+            if azos_time::now().wrapping_sub(start) >= budget_ticks
                 || waits >= SEND_ALL_UNTIL_SPIN_CAP
             {
                 break;
@@ -3048,12 +3048,12 @@ fn recv_inner(r: Ref, buf: &mut [u8]) -> i32 {
             || (n > 0 && c.ack_pending && c.ack_pushed && c.rx_available() == 0);
         let mut kick = false;
         let params   = if urgent {
-            let a = c.take_ack(azos_drv_sys::timebase::now());
+            let a = c.take_ack(azos_time::now());
             Some((t.our_mac, a))
         } else {
             if opened {
                 kick = !c.ack_pending;
-                c.hold_ack(azos_drv_sys::timebase::now(), false, false);
+                c.hold_ack(azos_time::now(), false, false);
             }
             None
         };
@@ -3120,7 +3120,7 @@ fn send_fin_and_advance(r: Ref) -> bool {
         if !t.live(r) { return false; }
         let mac = t.our_mac;
         let c = &mut t.conns[idx];
-        let opts = c.seg_opts(azos_drv_sys::timebase::now(), false);
+        let opts = c.seg_opts(azos_time::now(), false);
         (mac, c.local_ip, c.state, c.seq, c.ack, c.remote_ip, c.local_port, c.remote_port,
          c.advertise(), opts)
     };
@@ -3151,7 +3151,7 @@ fn send_fin_and_advance(r: Ref) -> bool {
     // retries. The FIN's timer starts instead when the last of that data is
     // acknowledged: `process_ack` stamps both fields then.
     if t.conns[idx].flight() == 0 {
-        t.conns[idx].retx_time  = azos_drv_sys::timebase::now();
+        t.conns[idx].retx_time  = azos_time::now();
         t.conns[idx].retx_count = 0;
     }
     true
@@ -3435,7 +3435,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
         let t = TCP.lock();
         (t.our_mac, if dst_ip.is_v6() { *dst_ip } else { IpAddr::V4(t.our_ip) })
     };
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
 
     // Find an existing connection
     let idx_opt = { TCP.lock().find_conn(dst_port, src_ip, src_port) };
@@ -4600,7 +4600,7 @@ fn retransmit(idx: usize, mac: &[u8; 6], ip: &IpAddr, resend: Resend) {
                 }
             }
             c.rtt_on = false;
-            let opts = c.seg_opts(azos_drv_sys::timebase::now(), false);
+            let opts = c.seg_opts(azos_time::now(), false);
             (s, len, c.ack, c.remote_ip, c.local_port, c.remote_port, c.advertise(), opts)
         };
         // Live window, same reason as `send_data`: a retransmission carrying
@@ -5324,7 +5324,7 @@ pub fn next_deadline() -> Option<u64> {
 /// the ring in time (`net_queue::reap_tx`).
 pub fn note_tx_sent(look: u64) {
     let w = POLL_WAKE_AT.load(core::sync::atomic::Ordering::SeqCst);
-    if w != 0 && w > azos_drv_sys::timebase::now().saturating_add(look) {
+    if w != 0 && w > azos_time::now().saturating_add(look) {
         timer_kick();
     }
 }
@@ -5390,7 +5390,7 @@ pub fn tcp_tick() {
 }
 
 fn tcp_timers() {
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let mac = { let t = TCP.lock(); t.our_mac };
 
     for idx in 0..TCP_MAX_CONNS {
@@ -6064,7 +6064,7 @@ fn send_rst(
     seg_len:  u32,
 ) {
     if in_flags & TCP_RST != 0 { return; }
-    if !rst_budget_allows(azos_drv_sys::timebase::now()) { return; }
+    if !rst_budget_allows(azos_time::now()) { return; }
 
     let (flags, seq, ack) = if in_flags & TCP_ACK != 0 {
         (TCP_RST, in_ack, 0)
@@ -6080,7 +6080,7 @@ fn send_rst(
 const RST_BUDGET_PER_WINDOW: u32 = 10;
 /// 100 ms: the budget is 100 resets a second, far above anything a working
 /// peer provokes and far below what a flood of spoofed segments asks for.
-const RST_WINDOW_TICKS: u64 = azos_drv_sys::timebase::TIMER_FREQ / 10;
+const RST_WINDOW_TICKS: u64 = azos_time::TIMER_FREQ / 10;
 
 static RST_WINDOW_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static RST_SENT_IN_WINDOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -6249,7 +6249,7 @@ fn pmtu_budget_allows(now: u64) -> bool {
 pub fn icmp_frag_needed(msg: &[u8], our_ip: &[u8; 4]) {
     use core::sync::atomic::Ordering::Relaxed;
     let s = &PMTU_STATS;
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     if !pmtu_budget_allows(now) {
         s.over_budget.fetch_add(1, Relaxed);
         return;

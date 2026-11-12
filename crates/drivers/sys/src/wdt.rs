@@ -437,21 +437,18 @@ pub fn wdt_init(timeout_ms: u32) {
     // keepalive follows.
     let timeout_ms = found().map_or(timeout_ms, |w| (w.arm)(timeout_ms));
     if wdt_has_hardware() || cfg!(feature = "wdt-sim") {
-        ARMED_MS.store(timeout_ms, Ordering::Release);
+        azos_time::set_watchdog_armed_ms(timeout_ms);
     }
 }
 
 /// The timeout of the armed watchdog, ms; 0 while none is armed (QEMU, K1,
-/// before [`wdt_init`], after [`wdt_disable`]). `timebase` derives hart 0's
+/// before [`wdt_init`], after [`wdt_disable`]). `azos_time` derives hart 0's
 /// idle keepalive from it: with nothing armed an idle hart 0 takes no
 /// periodic interrupt. Feature `wdt-sim` (gate row only) records the timeout
 /// on a machine with no watchdog, so QEMU can show the keepalive.
-static ARMED_MS: AtomicU32 = AtomicU32::new(0);
-
-/// See [`ARMED_MS`].
 #[inline]
 pub fn armed_timeout_ms() -> u32 {
-    ARMED_MS.load(Ordering::Acquire)
+    azos_time::watchdog_armed_ms()
 }
 
 /// Kick (restart) the watchdog counter.
@@ -473,7 +470,7 @@ pub fn wdt_disable() {
     if let Some(w) = found() {
         (w.disarm)();
     }
-    ARMED_MS.store(0, Ordering::Release);
+    azos_time::set_watchdog_armed_ms(0);
 }
 
 /// Returns true if the platform has a hardware watchdog this driver can

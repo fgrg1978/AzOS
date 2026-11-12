@@ -622,7 +622,7 @@ fn hb_hold() -> Option<sys::ipc::Request> {
 /// **This replaced a hardcoded `10_000`, documented as "CLINT ticks per
 /// millisecond on QEMU virt (`mtime` runs at 10 MHz)" — true for riscv64's
 /// CLINT, which really is a fixed 10 MHz
-/// (`crates/drivers/sys/src/timebase.rs`: `TIMER_FREQ`), and silently wrong for
+/// (`crates/core/time/src/lib.rs`: `TIMER_FREQ`), and silently wrong for
 /// aarch64.** `sys::uptime()` there is `CNTVCT_EL0`
 /// (`arch/aarch64/src/timer.rs::now_ticks`), ticking at whatever
 /// `CNTFRQ_EL0` reads LIVE at boot

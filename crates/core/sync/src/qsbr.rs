@@ -134,11 +134,7 @@ static INVOKED: AtomicU64 = AtomicU64::new(0);
 static INVOKED_ON: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 static NO_GRACE: AtomicBool = AtomicBool::new(false);
 azos_common::ro_hook! {
-    /// The kernel's clock (`set_hooks`).
-    static NOW_MS: fn() -> u64;
-}
-azos_common::ro_hook! {
-    /// The kernel's sleep (`set_hooks`).
+    /// The kernel's sleep (`set_sleep_hook`).
     static SLEEP_MS: fn(u64);
 }
 /// The callback task waits here for work.
@@ -534,19 +530,15 @@ impl Gp {
     }
 }
 
-/// The kernel's millisecond clock and sleep, for [`synchronize_rcu`] and the
-/// callback task. Boot, once. (The CPU id is just `ARCH.hart_id()`: no hook to
-/// install.)
-pub fn set_hooks(now_ms: fn() -> u64, sleep_ms: fn(u64)) {
-    NOW_MS.set(now_ms);
+/// The kernel's sleep, for [`synchronize_rcu`] and the callback task. Boot,
+/// once. (The CPU id is just `ARCH.hart_id()` and the clock `azos_time`: no
+/// hook to install.)
+pub fn set_sleep_hook(sleep_ms: fn(u64)) {
     SLEEP_MS.set(sleep_ms);
 }
 
 fn now_ms() -> u64 {
-    match NOW_MS.get() {
-        Some(f) => f(),
-        None => 0,
-    }
+    azos_time::now_ms()
 }
 
 fn sleep_ms(ms: u64) {

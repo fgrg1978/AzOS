@@ -299,7 +299,7 @@ fn in_order(b: &str, marks: &[&str]) {
 
 #[test]
 fn timebase_program_masks_before_it_reads_the_hart() {
-    let s = read("crates/drivers/sys/src/timebase.rs");
+    let s = read("crates/core/time/src/lib.rs");
     in_order(&body(&s, "fn program("), &["disable_all()", "hart_id()", "set_timer(", "restore("]);
     in_order(&body(&s, "pub fn tick_restart("), &["disable_all()", "tick_stopped()", "programmed()", "program(", "restore("]);
 }

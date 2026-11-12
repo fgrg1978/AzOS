@@ -44,7 +44,7 @@ const ARP_PENDING_SIZE: usize = azos_limits::ARP_PENDING_SIZE;
 /// (tens of µs on hardware, low ms under QEMU TCG) and still short enough that
 /// the window is closed long before an attacker can react to seeing the
 /// request on the wire.
-const ARP_PENDING_TTL_TICKS: u64 = 5 * azos_drv_sys::timebase::TIMER_FREQ;
+const ARP_PENDING_TTL_TICKS: u64 = 5 * azos_time::TIMER_FREQ;
 
 const ARP_HARDWARE_ETHERNET: u16 = 1;
 const ARP_PROTO_IP:          u16 = 0x0800;
@@ -107,7 +107,7 @@ impl ArpEntry {
 /// mid-flow — it is used (Linux's STALE state: still reachable-looking) and
 /// re-verified in the background at the same time, on the theory that most
 /// robots reuse the same companion/gateway for a session far longer than this.
-const ARP_REACHABLE_TICKS: u64 = 30 * azos_drv_sys::timebase::TIMER_FREQ;
+const ARP_REACHABLE_TICKS: u64 = 30 * azos_time::TIMER_FREQ;
 
 /// The ARP cache as a data structure, independent of the machine's live one.
 ///
@@ -195,7 +195,7 @@ impl ArpCache {
         // which reads as "ancient" against any nonzero clock, the safe
         // direction: a fresh test cache re-verifies on first use rather
         // than skipping verification because 0 looked recent.
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         if let Some(i) = self.find(&ip) {
             self.entries[i].mac = mac;
             self.entries[i].age = self.tick;
@@ -469,7 +469,7 @@ pub fn lookup_solicited_verified(
     our_mac: &[u8; 6], our_ip: &[u8; 4], ip: &[u8; 4],
 ) -> Option<[u8; 6]> {
     let (ifindex, our_mac, our_ip) = question_link(our_mac, our_ip, ip)?;
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let found = table(ifindex)?.lock().get_solicited_with_age(ip, now);
     if let Some((mac, stale)) = found {
         if stale && !pending_is_fresh(ifindex, ip, now) {
@@ -495,7 +495,7 @@ pub fn lookup_solicited_verified(
 fn send_request_unicast(
     ifindex: IfIndex, our_mac: &[u8; 6], our_ip: &[u8; 4], target_ip: &[u8; 4], dst_mac: &[u8; 6],
 ) {
-    record_pending(ifindex, target_ip, azos_drv_sys::timebase::now());
+    record_pending(ifindex, target_ip, azos_time::now());
 
     let mut arp_buf = [0u8; ARP_PKT_SIZE];
     let pkt = unsafe { &mut *(arp_buf.as_mut_ptr() as *mut ArpPkt) };
@@ -642,7 +642,7 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     } else if is_reply_to_us {
         // `take_pending` also retires the request, so the same answer cannot
         // be replayed later to overwrite the entry.
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         if take_pending(ifindex, spa, now) {
             cache.lock().insert(*spa, *sha);
             learned = Some((*spa, *sha));
@@ -664,7 +664,7 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     // and only that answer may change the binding. Not re-asked while an
     // earlier question is still fresh, so repeating the conflict costs the
     // sender a frame per frame and the robot one request per TTL.
-    if verify && !pending_is_fresh(ifindex, spa, azos_drv_sys::timebase::now()) {
+    if verify && !pending_is_fresh(ifindex, spa, azos_time::now()) {
         send_request_on(ifindex, our_mac, our_ip, spa);
     }
 
@@ -689,7 +689,7 @@ pub fn send_request(our_mac: &[u8; 6], our_ip: &[u8; 4], target_ip: &[u8; 4]) {
 /// [`send_request`] on link `ifindex`, whose MAC and address are `our_mac`
 /// and `our_ip`.
 pub fn send_request_on(ifindex: IfIndex, our_mac: &[u8; 6], our_ip: &[u8; 4], target_ip: &[u8; 4]) {
-    record_pending(ifindex, target_ip, azos_drv_sys::timebase::now());
+    record_pending(ifindex, target_ip, azos_time::now());
 
     let mut arp_buf = [0u8; ARP_PKT_SIZE];
     let pkt = unsafe { &mut *(arp_buf.as_mut_ptr() as *mut ArpPkt) };

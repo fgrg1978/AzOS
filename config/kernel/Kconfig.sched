@@ -22,7 +22,7 @@ config SCHED_HZ
       WDT kick, and tickless-idle `set_next_tick_smart`.
       Higher SCHED_HZ reduces task-switch latency but increases ISR
       overhead.  QEMU TCG amplifies ISR cost ~5× — keep it lower there.
-      Current codebase: 100 Hz (crates/drivers/sys/src/timebase.rs AtomicU32).
+      Current codebase: 100 Hz (crates/core/time/src/lib.rs AtomicU32).
 
 config SCHED_HZ_FLOOR
     int

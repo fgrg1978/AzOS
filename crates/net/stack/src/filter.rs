@@ -298,7 +298,7 @@ impl Bucket {
     /// Admit one event at `now` under `per_sec` with `burst`: `Some(owed)` (the
     /// events held back since the last admit), or `None` when this one is.
     fn admit(&mut self, now: u64, per_sec: u64, burst: u64) -> Option<u64> {
-        let cost = (azos_drv_sys::timebase::TIMER_FREQ / per_sec.max(1)).max(1);
+        let cost = (azos_time::TIMER_FREQ / per_sec.max(1)).max(1);
         let cap = cost.saturating_mul(burst.max(1));
         if !self.primed {
             self.primed = true;
@@ -391,7 +391,7 @@ fn refused(hook: Hook, v: Verdict, pkt: &PacketView) {
 /// of each address the record carries.
 pub fn refused_flow(hook: Hook, v: Verdict, proto: u8, v6: bool, src: u32, dst: u32, sport: u16, dport: u16) {
     REFUSED.fetch_add(1, Ordering::Relaxed);
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let owed = RECORD_BUCKET.lock().admit(now, RECORDS_PER_SEC, RECORD_BURST);
     let Some(owed) = owed else {
         RECORD_HELD.fetch_add(1, Ordering::Relaxed);
@@ -569,7 +569,7 @@ fn may_answer_v6(view: &PacketView) -> bool {
 
 /// Is there a token for one more rejection? Counts the one held back.
 fn admit_reply() -> bool {
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     if REPLY_BUCKET.lock().admit(now, REPLIES_PER_SEC, REPLY_BURST).is_none() {
         REPLY_HELD.fetch_add(1, Ordering::Relaxed);
         return false;
@@ -772,7 +772,7 @@ impl Flow {
         } else {
             azos_limits::FIREWALL_TCP_TIMEOUT_S as u64
         };
-        secs.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ)
+        secs.saturating_mul(azos_time::TIMER_FREQ)
     }
 }
 
@@ -969,6 +969,6 @@ impl Firewall {
 
 impl PacketFilter for Firewall {
     fn check(&self, hook: Hook, pkt: &PacketView, _conn: Option<&ConnState>) -> Verdict {
-        self.inner.lock().judge(hook, pkt, azos_drv_sys::timebase::now())
+        self.inner.lock().judge(hook, pkt, azos_time::now())
     }
 }

@@ -33,13 +33,21 @@ pub mod console_rx;
 
 
 
-/// The monotonic clock under an ISA-neutral name — see the module docs for
-/// why 129 call sites used to read it as `clint::get_time()`.
-pub mod timebase;
+/// The monotonic clock moved to `azos_time` (rank 1); this module keeps the old
+/// path for the call sites not yet migrated, plus the one item that needs the
+/// record layer.
+pub mod timebase {
+    pub use azos_time::*;
 
-/// The next-timer-event arithmetic `timebase` programs, with no hardware in
-/// it (host-tested in `tests/host/drivers-tests`).
-pub mod timer_arm;
+    /// The `flags` a record stamped now carries: [`azos_records::FLAG_CLOCK_UNCALIBRATED`]
+    /// while [`now`] does not yet run at `TIMER_FREQ` (x86_64 before `timer_probe`).
+    #[inline]
+    pub fn stamp_flags() -> u8 {
+        if azos_time::calibrated() { 0 } else { azos_records::FLAG_CLOCK_UNCALIBRATED }
+    }
+}
+
+pub use azos_time::timer_arm;
 
 /// Rate limit for a console report (`printk_ratelimit`'s shape), with no
 /// hardware in it (host-tested in `tests/host/drivers-tests`).

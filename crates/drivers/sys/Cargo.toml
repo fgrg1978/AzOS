@@ -63,6 +63,7 @@ azos_common = { workspace = true }
 azos_abi           = { workspace = true }
 azos_arch          = { workspace = true }
 azos_sync          = { workspace = true }
+azos_time          = { workspace = true }
 azos_rings         = { workspace = true }
 azos_records       = { workspace = true }
 azos_limits        = { workspace = true }

@@ -31,7 +31,7 @@ On x86_64 the clock is the TSC scaled: `ticks = base_ticks + ((tsc - base_tsc) *
 
 `azos_abi::time` converts between nanoseconds and ticks with two functions both sides use: `ns_to_ticks_ceil(ns, freq)` rounds up, so a deadline converted here is never reached early; `ticks_to_ns(ticks, freq)` rounds down and returns 0 for a zero frequency. Both split the value at the second to avoid wide intermediates and saturate rather than wrap.
 
-Source: `crates/drivers/sys/src/timebase.rs`, `arch/api/src/lib.rs` (`Cpu::now_ticks`, `Interrupts::set_timer_deadline`), `arch/riscv/src/api_impl.rs`, `arch/aarch64/src/api_impl.rs`, `arch/x86_64/src/lib.rs`, `arch/x86_64/src/timer.rs` (`now_ticks`, `calibrate`), `crates/core/abi/src/time.rs`, `config/arch/Kconfig.platform` (`TIMER_FREQ`, `X86_*`), `config/arch/Kconfig.isa` (`RV_SSTC_*`, `X86_TSC_DEADLINE_*`).
+Source: `crates/core/time/src/lib.rs`, `arch/api/src/lib.rs` (`Cpu::now_ticks`, `Interrupts::set_timer_deadline`), `arch/riscv/src/api_impl.rs`, `arch/aarch64/src/api_impl.rs`, `arch/x86_64/src/lib.rs`, `arch/x86_64/src/timer.rs` (`now_ticks`, `calibrate`), `crates/core/abi/src/time.rs`, `config/arch/Kconfig.platform` (`TIMER_FREQ`, `X86_*`), `config/arch/Kconfig.isa` (`RV_SSTC_*`, `X86_TSC_DEADLINE_*`).
 
 ## Programming the timer interrupt
 
@@ -45,7 +45,7 @@ Source: `crates/drivers/sys/src/timebase.rs`, `arch/api/src/lib.rs` (`Cpu::now_t
 
 A task that blocks on a timer deadline moves the comparator only when the deadline is earlier than what the hart already has programmed (`timebase::arm_if_earlier`, `timer_arm::earlier_than_programmed`); otherwise nothing is written. A CPU that stops its tick under `NOHZ_FULL` uses `IdleKeepalive` with the stop bound as the cap (see [scheduler.md](scheduler.md)).
 
-Source: `crates/drivers/sys/src/timer_arm.rs`, `crates/drivers/sys/src/timebase.rs` (`set_next_tick_smart`, `set_next_tick_tickless`, `arm_if_earlier`), `config/kernel/Kconfig.sched` (`SCHED_HZ`).
+Source: `crates/core/time/src/timer_arm.rs`, `crates/core/time/src/lib.rs` (`set_next_tick_smart`, `set_next_tick_tickless`, `arm_if_earlier`), `config/kernel/Kconfig.sched` (`SCHED_HZ`).
 
 ## Clock ids
 
@@ -201,4 +201,4 @@ Source: `userspace/services/ptpd/src/main.rs`, `userspace/services/ptpd/src/port
 * **Message deadlines.** A call carries `MsgDesc::deadline` and `MsgDesc::clock_id`. The kernel serves one clock there: any `clock_id` other than `ClockId::MONO`, or a label bit outside `LABEL_KNOWN`, is refused with `-EINVAL`. A non-zero deadline at or before now is refused with `-EDEADLINE` and a `Rule::DeadlineExpired` decision record, before the call is queued.
 * **Tick rate.** `timebase::sched_hz_get` is the scheduler tick rate (Kconfig `SCHED_HZ`); the comparator is programmed at the earlier of the next tick and the nearest timer deadline, so a sleeper wakes on time between ticks (see [scheduler.md](scheduler.md)).
 
-Source: `crates/core/syscall/src/sleep.rs`, `crates/core/abi/src/syscall_nr.rs` (`SYS_SLEEP_UNTIL`, `SLEEP_RELATIVE`), `crates/core/syscall/src/ipc_deadline.rs`, `crates/core/abi/src/ipc_msg.rs` (`MsgDesc`), `crates/drivers/sys/src/timebase.rs`.
+Source: `crates/core/syscall/src/sleep.rs`, `crates/core/abi/src/syscall_nr.rs` (`SYS_SLEEP_UNTIL`, `SLEEP_RELATIVE`), `crates/core/syscall/src/ipc_deadline.rs`, `crates/core/abi/src/ipc_msg.rs` (`MsgDesc`), `crates/core/time/src/lib.rs`.

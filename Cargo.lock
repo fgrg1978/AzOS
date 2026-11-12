@@ -386,6 +386,7 @@ dependencies = [
  "azos_pci",
  "azos_percpu",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
@@ -492,6 +493,7 @@ dependencies = [
  "azos_records",
  "azos_rings",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
@@ -806,6 +808,7 @@ dependencies = [
  "azos_syscall",
  "azos_telemetry",
  "azos_thermal",
+ "azos_time",
  "azos_topology",
  "azos_tpm",
  "azos_trace",
@@ -927,6 +930,7 @@ dependencies = [
  "azos_limits",
  "azos_rings",
  "azos_sync",
+ "azos_time",
  "wcet-macro",
 ]
 
@@ -1182,6 +1186,7 @@ dependencies = [
  "azos_limits",
  "azos_percpu",
  "azos_sched_core",
+ "azos_time",
 ]
 
 [[package]]
@@ -1250,6 +1255,16 @@ dependencies = [
  "azos_energy",
  "azos_firmware",
  "azos_soc",
+]
+
+[[package]]
+name = "azos_time"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_arch",
+ "azos_common",
+ "azos_limits",
 ]
 
 [[package]]

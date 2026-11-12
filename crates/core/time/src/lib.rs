@@ -18,9 +18,9 @@
 //! and [`now`] delegates straight to it — the implementation IS arch's, on both
 //! ISAs.
 //!
-//! What stays here is the **test seam**. Four test crates
+//! What stays here is the **test seam**. Test crates
 //! (`behavior-tests`, `fs-tests`, `syscall-tests`, `topology-tests`) shim
-//! `azos_drv_sys` and pin this clock so the flight recorder's records
+//! `azos_drv_sys` and `azos_time` and pin this clock so the flight recorder's records
 //! decode reproducibly — a wall-clock stamp would make the bytes a test
 //! asserts on different every run. Pointing the call sites at
 //! `azos_arch::ARCH.now_ticks()` directly would have needed three NEW arch
@@ -36,27 +36,72 @@
 //! platform-defined (`TIMER_FREQ` converts; a raw tick count is a per-board
 //! number, not a duration).
 
+#![no_std]
+#![forbid(unsafe_code)]
+
 use azos_arch::Cpu as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use crate::timer_arm;
-
-/// When a busy CPU may stop its tick: the pure decisions (Kconfig
-/// NOHZ_FULL). A child of this file so the host suite pulls it by path.
-#[path = "nohz.rs"]
 pub mod nohz;
+pub mod source;
+pub mod timer_arm;
 
-/// The `flags` a record stamped now carries: [`azos_records::FLAG_CLOCK_UNCALIBRATED`]
-/// while [`now`] does not yet run at `TIMER_FREQ` (x86_64 before `timer_probe`).
+pub use source::TimeSource;
+
+/// The kernel's clock: the ISA's counter and comparator behind
+/// [`TimeSource`], a zero-sized type so every call inlines to the read.
+#[derive(Clone, Copy)]
+pub struct ArchTime;
+
+/// The installed source. A `const`, not a hook: there is one per ISA and it is
+/// chosen at compile time.
+pub const SOURCE: ArchTime = ArchTime;
+
+impl TimeSource for ArchTime {
+    #[inline(always)]
+    fn hz(&self) -> u64 {
+        TIMER_FREQ
+    }
+    #[inline(always)]
+    fn now_ticks(&self) -> u64 {
+        azos_arch::ARCH.now_ticks()
+    }
+    #[inline(always)]
+    fn arm(&self, deadline_ticks: u64) {
+        use azos_arch::Interrupts;
+        azos_arch::ARCH.set_timer_deadline(deadline_ticks);
+    }
+}
+
+/// Does [`now`] already run at [`TIMER_FREQ`]? False only on x86_64 before
+/// the TSC is calibrated, when its stamps run fast.
 #[inline]
-pub fn stamp_flags() -> u8 {
-    if azos_arch::ARCH.clock_calibrated() { 0 } else { azos_records::FLAG_CLOCK_UNCALIBRATED }
+pub fn calibrated() -> bool {
+    azos_arch::ARCH.clock_calibrated()
 }
 
 /// Read the monotonic tick counter.
 #[inline(always)]
 pub fn now() -> u64 {
-    azos_arch::ARCH.now_ticks()
+    SOURCE.now_ticks()
+}
+
+/// The instant `ns` nanoseconds from now, rounded up.
+#[inline]
+pub fn deadline_after_ns(ns: u64) -> u64 {
+    source::deadline_after_ns(&SOURCE, ns)
+}
+
+/// The instant `ms` milliseconds from now, rounded up.
+#[inline]
+pub fn deadline_after_ms(ms: u64) -> u64 {
+    source::deadline_after_ms(&SOURCE, ms)
+}
+
+/// Milliseconds since reset.
+#[inline]
+pub fn now_ms() -> u64 {
+    source::now_ms(&SOURCE)
 }
 
 /// An acquisition stamp in [`now`] ticks as the vDSO clock's nanoseconds, the
@@ -120,10 +165,10 @@ pub fn counter_freq() -> u64 {
 // This has **no ISA content whatsoever**: a `u32` between 10 and 10_000 that
 // says how often the kernel wants to be interrupted.
 //
-// It stays in `azos_drv_sys` rather than moving to `azos_sched`, which
-// is where it conceptually belongs, because `set_next_tick` reads it to
-// compute the next deadline and `drivers` does not depend on `sched` (the edge
-// runs the other way). Moving it would invert that for a single integer.
+// It stays here rather than in `azos_sched`, which is where it conceptually
+// belongs, because `set_next_tick` reads it to compute the next deadline and
+// this crate sits below `sched`. Moving it would invert that for a single
+// integer.
 
 static SCHED_HZ: AtomicU32 = AtomicU32::new(100);
 
@@ -212,8 +257,7 @@ static PROGRAMMED: [AtomicU64; ARM_HARTS] = [const { AtomicU64::new(timer_arm::N
 /// on a timer deadline then skips a write it needed.
 #[inline(always)]
 fn set_timer(_hart: u32, time: u64) {
-    use azos_arch::Interrupts;
-    azos_arch::ARCH.set_timer_deadline(time);
+    SOURCE.arm(time);
 }
 
 /// Program the calling hart's comparator for `next` and record it. A value
@@ -455,7 +499,7 @@ pub fn set_next_tick_smart(_hart: u32, nearest_deadline: Option<u64>) {
 /// (`azos_actuation::watchdog::feed_from_timer_tick`, gated
 /// `hart_id() == 0`), so an idle hart 0 must still take a timer interrupt
 /// often enough to feed it — **but only while a watchdog is armed**
-/// ([`crate::wdt::armed_timeout_ms`]). The period is the armed timeout over
+/// ([`watchdog_armed_ms`]). The period is the armed timeout over
 /// [`timer_arm::KEEPALIVES_PER_TIMEOUT`] (4): 125 ms for the 500 ms default
 /// `watchdog_ms`, so three consecutive keepalives can be lost or late before
 /// the watchdog fires. With none armed (QEMU, K1: no watchdog node) an idle
@@ -471,8 +515,42 @@ pub fn set_next_tick_smart(_hart: u32, nearest_deadline: Option<u64>) {
 ///   [`IDLE_POLL_US`] out, the old keepalive's bound.
 #[inline]
 fn idle_keepalive_ticks() -> Option<u64> {
-    timer_arm::keepalive_us(crate::wdt::armed_timeout_ms())
+    timer_arm::keepalive_us(watchdog_armed_ms())
         .map(|us| TIMER_FREQ.saturating_mul(us) / 1_000_000)
+}
+
+/// The armed hardware watchdog's timeout in ms, 0 with none armed: the watchdog
+/// driver publishes it ([`set_watchdog_armed_ms`]) and an idle hart 0 sizes its
+/// keepalive from it.
+static WATCHDOG_ARMED_MS: AtomicU32 = AtomicU32::new(0);
+
+/// A console residual is stranded (a budget-limited release with no later
+/// writer): an idle hart must not sleep to its ceiling. Published by the
+/// console ([`set_console_stranded`]).
+static CONSOLE_STRANDED: AtomicBool = AtomicBool::new(false);
+
+/// Publish the armed watchdog's timeout, 0 when it is disarmed.
+#[inline]
+pub fn set_watchdog_armed_ms(ms: u32) {
+    WATCHDOG_ARMED_MS.store(ms, Ordering::Release);
+}
+
+/// The armed watchdog's timeout in ms, 0 with none armed.
+#[inline]
+pub fn watchdog_armed_ms() -> u32 {
+    WATCHDOG_ARMED_MS.load(Ordering::Acquire)
+}
+
+/// Publish whether the console holds a stranded residual.
+#[inline]
+pub fn set_console_stranded(stranded: bool) {
+    CONSOLE_STRANDED.store(stranded, Ordering::Relaxed);
+}
+
+/// Whether the console holds a stranded residual (one relaxed load).
+#[inline]
+pub fn console_stranded() -> bool {
+    CONSOLE_STRANDED.load(Ordering::Relaxed)
 }
 
 /// While the idle-poll hook answers `true`, an idle hart sleeps at most this
@@ -493,7 +571,7 @@ pub fn set_idle_poll_hook(f: fn() -> bool) {
 
 #[inline]
 fn idle_poll_wanted() -> bool {
-    if crate::uart::console_stranded() {
+    if CONSOLE_STRANDED.load(Ordering::Relaxed) {
         return true;
     }
     match IDLE_POLL_HOOK.get() {
@@ -505,7 +583,7 @@ fn idle_poll_wanted() -> bool {
 /// Hart 0's idle keepalive period in microseconds, `None` with no watchdog
 /// armed (for the boot log).
 pub fn idle_keepalive_us() -> Option<u64> {
-    timer_arm::keepalive_us(crate::wdt::armed_timeout_ms())
+    timer_arm::keepalive_us(watchdog_armed_ms())
 }
 
 /// Ceiling on how long a genuinely idle NON-hart-0 hart may go without its

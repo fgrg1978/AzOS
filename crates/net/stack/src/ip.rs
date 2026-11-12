@@ -890,7 +890,7 @@ pub const ARP_TXQ_SIZE: usize = 4;
 /// outlive the question it is waiting on, or a reply that arrives after the
 /// anti-spoof window closed would find a frame still queued for it and send a
 /// datagram nobody is expecting any more.
-pub const ARP_TXQ_TTL_TICKS: u64 = 5 * azos_drv_sys::timebase::TIMER_FREQ;
+pub const ARP_TXQ_TTL_TICKS: u64 = 5 * azos_time::TIMER_FREQ;
 
 #[derive(Clone, Copy)]
 struct QueuedFrame {
@@ -964,7 +964,7 @@ fn enqueue_for_arp(ifindex: IfIndex, our_mac: &[u8; 6], dst_ip: &[u8; 4], ip_pay
     let frame_len = ethernet::EthHdr::SIZE + ip_payload.len();
     if frame_len > ethernet::ETH_FRAME_MAX { return -1; }
 
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let mut q = ARP_TXQ.lock();
 
     // Sweep first, so a queue full of dead frames does not refuse a live one.
@@ -1000,7 +1000,7 @@ fn enqueue_for_arp(ifindex: IfIndex, our_mac: &[u8; 6], dst_ip: &[u8; 4], ip_pay
 /// out through `net_raw_send` and nothing here may run under another net lock.
 /// Same discipline as `channel_destroy` releasing the pool before orphaning.
 pub fn arp_resolved(ifindex: IfIndex, ip: &[u8; 4], mac: &[u8; 6]) {
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     loop {
         // One frame per pass, and the lock is DROPPED before the send: holding
         // the queue across `net_raw_send` would put the driver's lock under
@@ -1120,8 +1120,8 @@ fn icmp_error(ing: &Iface, typ: u8, code: u8, rest: [u8; 4], offender: &[u8]) {
     {
         return;
     }
-    let now = azos_drv_sys::timebase::now();
-    if now.wrapping_sub(ICMP_ERR_WINDOW.load(Ordering::Relaxed)) >= azos_drv_sys::timebase::TIMER_FREQ {
+    let now = azos_time::now();
+    if now.wrapping_sub(ICMP_ERR_WINDOW.load(Ordering::Relaxed)) >= azos_time::TIMER_FREQ {
         ICMP_ERR_WINDOW.store(now, Ordering::Relaxed);
         ICMP_ERR_SENT.store(0, Ordering::Relaxed);
     }
@@ -1210,7 +1210,7 @@ fn forward(pkt: &[u8], in_mac: &[u8; 6], answer: bool) {
         icmp_error(&ing, ICMP_TIME_EXCEEDED, 0, [0; 4], pkt);
         return;
     }
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let mut frame = [0u8; ethernet::ETH_FRAME_MAX];
     if ETH_HDR + total > frame.len() { return; }
     let ip = &mut frame[ETH_HDR..ETH_HDR + total];
@@ -1324,7 +1324,7 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     // (hairpin), and with the masquerade off this costs one load.
     if nat::masquerading() && dst == *our_ip && *our_ip != [0, 0, 0, 0] {
         if let Some(in_if) = iface_by_mac(our_mac) {
-            let now = azos_drv_sys::timebase::now();
+            let now = azos_time::now();
             if nat::matches_inbound(&payload[..total], ihl, in_if, now) {
                 forward(&payload[..total], our_mac, true);
                 return;

@@ -70,7 +70,7 @@ const MAX_OPTIONS: usize = 64;
 /// interval to the client; 10 s matches the deadline-in-ticks pattern
 /// `dns::resolve_with_yield` and `ntp_sync_with_yield` already use instead of
 /// an iteration count.
-const DHCP_PHASE_TIMEOUT_TICKS: u64 = 10 * azos_drv_sys::timebase::TIMER_FREQ;
+const DHCP_PHASE_TIMEOUT_TICKS: u64 = 10 * azos_time::TIMER_FREQ;
 
 /// UDP header size (bytes).
 const UDP_HDR_SIZE: usize = 8;
@@ -136,7 +136,7 @@ fn new_xid() -> u32 {
 ///
 /// Entropy honesty: **these are counters, not a TRNG.**  The value is derived from
 /// the RISC-V `rdcycle` CSR (`wcet::read_cycles`), the CLINT `mtime` counter
-/// (`timebase::now`) and a per-boot sequence counter, avalanched so the few
+/// (`azos_time::now`) and a per-boot sequence counter, avalanched so the few
 /// live bits are spread across all 32.  Both counters advance at runtime, so
 /// the XID is *not* recoverable by reading the binary — which is exactly the
 /// bar that blind off-path forgery has to clear, and the reason the old fixed
@@ -151,7 +151,7 @@ fn new_xid() -> u32 {
 /// infeasible.  [`new_xid`] takes the pool instead whenever one is seeded.
 fn counter_xid() -> u32 {
     let cycles = azos_drv_sys::wcet::read_cycles();
-    let mtime  = azos_drv_sys::timebase::now();
+    let mtime  = azos_time::now();
     let seq    = XID_SEQ.fetch_add(1, Ordering::Relaxed);
 
     // FNV-1a over the three sources.  All arithmetic is explicitly wrapping:
@@ -662,7 +662,7 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
             info.ntp[0], info.ntp[1], info.ntp[2], info.ntp[3],
         );
     }
-    let lease = Lease::from_ack(&info, azos_drv_sys::timebase::now());
+    let lease = Lease::from_ack(&info, azos_time::now());
     *LEASE.lock() = Some(lease);
     set_dhcp_state(DhcpState::Bound);
     azos_drv_sys::kprintln!(
@@ -714,7 +714,7 @@ impl Lease {
     /// not in order (T1 <= T2 <= lease). A lease time of all ones, or none, is
     /// a lease that does not end.
     fn from_ack(info: &DhcpInfo, now: u64) -> Lease {
-        let f = azos_drv_sys::timebase::TIMER_FREQ;
+        let f = azos_time::TIMER_FREQ;
         let at = |s: u32| now.saturating_add((s as u64).saturating_mul(f));
         let secs = match info.lease_s {
             None | Some(LEASE_INFINITE) => None,
@@ -774,8 +774,8 @@ fn lease_exchange(l: &Lease, rebinding: bool, yield_fn: fn()) -> Reply {
     let mut buf = [0u8; super::ip::ETH_MTU];
     let (mut src_ip, mut src_port) = ([0u8; 4], 0u16);
     let mut reply = Reply::Nothing;
-    let deadline = azos_drv_sys::timebase::now() + DHCP_PHASE_TIMEOUT_TICKS;
-    while azos_drv_sys::timebase::now() < deadline {
+    let deadline = azos_time::now() + DHCP_PHASE_TIMEOUT_TICKS;
+    while azos_time::now() < deadline {
         yield_fn();
         crate::net_poll();
         let n = udp::recvfrom(sock, &mut buf, &mut src_ip, &mut src_port);
@@ -808,7 +808,7 @@ fn lease_lost(l: &Lease, why: &str, yield_fn: fn()) {
 /// [`RETRY_MIN_S`] at least. `yield_fn` is called while an exchange waits,
 /// as for `dhcp_start`. Nothing to do before the deadline, or with no lease.
 pub fn dhcp_maintain(yield_fn: fn()) {
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let Some(l) = *LEASE.lock() else { return };
     if now < l.next { return; }
     if now >= l.end {
@@ -822,10 +822,10 @@ pub fn dhcp_maintain(yield_fn: fn()) {
         Reply::Ack => {}
         Reply::Nak => lease_lost(&l, "refused (NAK)", yield_fn),
         Reply::Nothing => {
-            let now = azos_drv_sys::timebase::now();
+            let now = azos_time::now();
             let limit = if rebinding { l.end } else { l.t2 };
             let wait = (limit.saturating_sub(now) / 2)
-                .max(RETRY_MIN_S * azos_drv_sys::timebase::TIMER_FREQ);
+                .max(RETRY_MIN_S * azos_time::TIMER_FREQ);
             if let Some(cur) = LEASE.lock().as_mut() {
                 cur.next = now.saturating_add(wait).min(limit);
             }
@@ -857,8 +857,8 @@ pub fn dhcp_start(yield_fn: fn()) -> bool {
     let mut offered_ip = [0u8; 4];
     let mut server_ip  = [0u8; 4];
 
-    let deadline = azos_drv_sys::timebase::now() + DHCP_PHASE_TIMEOUT_TICKS;
-    while azos_drv_sys::timebase::now() < deadline {
+    let deadline = azos_time::now() + DHCP_PHASE_TIMEOUT_TICKS;
+    while azos_time::now() < deadline {
         yield_fn();
         crate::net_poll();
         let n = udp::recvfrom(sock, &mut buf, &mut src_ip, &mut src_port);
@@ -884,8 +884,8 @@ pub fn dhcp_start(yield_fn: fn()) -> bool {
 
     // Wait for ACK, same deadline shape as the OFFER phase.
     let mut got_ack = false;
-    let deadline = azos_drv_sys::timebase::now() + DHCP_PHASE_TIMEOUT_TICKS;
-    while azos_drv_sys::timebase::now() < deadline {
+    let deadline = azos_time::now() + DHCP_PHASE_TIMEOUT_TICKS;
+    while azos_time::now() < deadline {
         yield_fn();
         crate::net_poll();
         let n = udp::recvfrom(sock, &mut buf, &mut src_ip, &mut src_port);

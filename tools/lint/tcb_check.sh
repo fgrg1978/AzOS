@@ -111,7 +111,7 @@ crypto
 actuation channel ext-api
 config topology dtb
 linux-abi personality
-percpu trace
+percpu trace time
 chaos decision
 hv
 hwbus input nvme bytepipe devif idl

@@ -306,10 +306,10 @@ impl Sleepers {
         });
         let blocked = match block {
             Some(block) if !changed() => {
-                let f = azos_drv_sys::timebase::TIMER_FREQ;
-                let deadline = azos_drv_sys::timebase::now().saturating_add(slice_ns.saturating_mul(f) / 1_000_000_000);
+                let f = azos_time::TIMER_FREQ;
+                let deadline = azos_time::now().saturating_add(slice_ns.saturating_mul(f) / 1_000_000_000);
                 let blocked = block(deadline);
-                if blocked && azos_drv_sys::timebase::now() >= deadline {
+                if blocked && azos_time::now() >= deadline {
                     azos_sync::waitstat::note_expiry(self.site, changed());
                 }
                 blocked
@@ -883,8 +883,8 @@ impl ReqQueue {
             }
         }
         if status == HwStatus::Timeout {
-            let waited = azos_drv_sys::timebase::now().saturating_sub(g.started);
-            let ms = waited.saturating_mul(1000) / azos_drv_sys::timebase::TIMER_FREQ.max(1);
+            let waited = azos_time::now().saturating_sub(g.started);
+            let ms = waited.saturating_mul(1000) / azos_time::TIMER_FREQ.max(1);
             report(TimeoutAction::Failed, g.lba, ms);
         }
     }
@@ -961,7 +961,7 @@ impl ReqQueue {
                     continue;
                 }
             };
-            g.started = azos_drv_sys::timebase::now();
+            g.started = azos_time::now();
             self.inflight.lock()[tag as usize] = Some(g);
             if !self.start(hw, tag, &g) {
                 self.inflight.lock()[tag as usize] = None;
@@ -1478,7 +1478,7 @@ fn report(action: TimeoutAction, sector: u64, waited_ms: u64) {
 
 /// Monotonic nanoseconds.
 fn now_ns() -> u64 {
-    let t = azos_drv_sys::timebase::now();
-    let f = azos_drv_sys::timebase::TIMER_FREQ;
+    let t = azos_time::now();
+    let f = azos_time::TIMER_FREQ;
     (t / f).saturating_mul(1_000_000_000).saturating_add((t % f) * 1_000_000_000 / f)
 }

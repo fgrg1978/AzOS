@@ -1084,22 +1084,16 @@ pub(crate) fn create_ioring_worker_task() {
     kprintln!("[SCHED] Created ioring-wk task (prio {})", azos_limits::IORING_WORKER_PRIORITY);
 }
 
-fn rcu_now_ms() -> u64 {
-    azos_drv_sys::timebase::now() / (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1)
-}
-
-/// A grace-period waiter's sleep (`qsbr::set_hooks`): a timer block.
+/// A grace-period waiter's sleep (`qsbr::set_sleep_hook`): a timer block.
 fn rcu_sleep_ms(ms: u64) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let due = azos_drv_sys::timebase::now().saturating_add(ms.saturating_mul(per_ms));
-    azos_sched::task_block(azos_sched::WaitReason::Timer(due));
+    azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::deadline_after_ms(ms)));
 }
 
 fn rcu_callback_task(_: usize) {
     azos_sync::qsbr::callback_task()
 }
 
-/// Kconfig RCU_QSBR: the clock and sleep of grace-period
+/// Kconfig RCU_QSBR: the sleep of grace-period
 /// waiters, and the callback task, pinned to the lowest CPU outside
 /// RCU_NOCBS_CPUS (every ISA). Arms the `rcu-free-no-grace` runtime canary.
 pub(crate) fn create_rcu_callback_task() {
@@ -1107,7 +1101,7 @@ pub(crate) fn create_rcu_callback_task() {
     if canary!("rcu-free-no-grace") {
         azos_sync::qsbr::canary_free_without_grace();
     }
-    azos_sync::qsbr::set_hooks(rcu_now_ms, rcu_sleep_ms);
+    azos_sync::qsbr::set_sleep_hook(rcu_sleep_ms);
     let (cpu, inside_rt_set) = azos_sync::qsbr::callback_placement();
     let rt = azos_sync::qsbr::rt_cpus();
     // A boot with one CPU has no choice to record.
