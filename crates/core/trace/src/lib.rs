@@ -235,20 +235,22 @@ mod isa {
             unsafe { core::arch::asm!("sti", options(nostack)) };
         }
     }
-    /// The dense CPU id at `%gs:0` (`azos_arch_x86_64::cpu::percpu_id`).
+    use azos_arch::ARCH;
+    use azos_arch_api::Cpu;
+    /// The dense CPU id (`Cpu::hart_id`, at `%gs:0`).
     #[inline(always)]
     pub fn cpu() -> usize {
-        azos_arch_x86_64::cpu::percpu_id()
+        ARCH.hart_id()
     }
-    /// The TSC, or the clock it is scaled to (`timer::now_ticks`, at the
+    /// The TSC, or the clock it is scaled to (`Cpu::now_ticks`, at the
     /// `TIMER_FREQ` the region publishes and the vDSO reads): a raw TSC is
     /// not the timebase a reader converts with.
     #[inline(always)]
     pub fn ts() -> u64 {
         if super::TS_IS_CYCLES {
-            azos_arch_x86_64::cpu::rdtsc()
+            unsafe { core::arch::x86_64::_rdtsc() }
         } else {
-            azos_arch_x86_64::timer::now_ticks()
+            ARCH.now_ticks()
         }
     }
     /// See the riscv64 twin.

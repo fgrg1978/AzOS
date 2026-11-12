@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "The kernel event tracer (Kconfig KTRACE): per-CPU lock-free record rings in one shared region, a runtime class mask and the tracepoints. Below sched, ipc and syscall: depends only on the ring layout, the ABI, the Kconfig constants and, on an x86_64 kernel, the arch crate (the CPU id and the scaled TSC clock)."
+description = "The kernel event tracer (Kconfig KTRACE): per-CPU lock-free record rings in one shared region, a runtime class mask and the tracepoints. Below sched, ipc and syscall: depends only on the ring layout, the ABI, the Kconfig constants and, on an x86_64 kernel, the arch facade (the CPU id and the scaled TSC clock)."
 
 [dependencies]
 azos_abi    = { workspace = true }
@@ -12,9 +12,11 @@ azos_rings  = { workspace = true }
 azos_limits = { workspace = true }
 azos_percpu = { workspace = true }
 
-# x86_64's CPU id (`%gs:0`) and clock (the TSC scaled to TIMER_FREQ).
+# x86_64's CPU id (`Cpu::hart_id`) and clock (`Cpu::now_ticks`, the TSC scaled
+# to TIMER_FREQ), through the facade's `ARCH`.
 [target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
-azos_arch_x86_64 = { path = "../../../arch/x86_64" }
+azos_arch     = { workspace = true }
+azos_arch_api = { workspace = true }
 
 [features]
 # Gate canary: the producer never advances its head, so every record lands
