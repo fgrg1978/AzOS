@@ -770,9 +770,10 @@ config RT_DL_CAP_PCT
       sched_rt_period_us). 100 admits a hart to full density, the earlier
       behaviour.
 
-      Binds run-time admission (SYS_SCHEDCTL and kernel callers) and the
-      headroom a refusal reports; the static topology's boot admission
-      keeps its own 100 % per-CPU limit.
+      Binds run-time admission (SYS_SCHEDCTL and kernel callers), the
+      static topology's boot admission (a topology whose reservations sum
+      past the cap on every CPU its tasks may use is refused at boot) and
+      the headroom a refusal reports.
 
       Surfaces as `azos_limits::RT_DL_CAP_PCT`. No cost on any hot path:
       admission arithmetic only.

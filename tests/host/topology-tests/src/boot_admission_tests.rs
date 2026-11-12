@@ -88,14 +88,14 @@ fn nothing_profiled_writes_no_band_record() {
     assert_eq!(receipts(&t, 4), [rc(Rule::DeadlineAdmission, Verdict::Admit, 4, [0, 2, 0])]);
 }
 
-/// A row that fits its CPU's density bound but not the band cap: the
+/// A row that fits its CPU's density cap but not the band cap: the
 /// deadline record admits, the band record refuses and names the row (row 0
 /// plus one).
 #[test]
 fn a_row_over_the_band_cap_is_admitted_by_deadline_and_refused_by_the_band() {
     let cap = azos_limits::RT_BAND_CAP_PCT as u32;
-    if cap >= 100 {
-        return; // RT_BAND_CAP_PCT = 100: no band budget to exceed.
+    if cap >= azos_limits::RT_DL_CAP_PCT as u32 {
+        return; // the CPU's own cap refuses first: no band budget to exceed.
     }
     let t = topo(row("a", (cap + 1) * 100, 1));
     assert_eq!(receipts(&t, 1), [

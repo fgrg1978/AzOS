@@ -3455,7 +3455,7 @@ mod mmio_cap_tests {
 #[cfg(test)]
 mod deadline_admission_tests {
     use azos_topology::deadline::{
-        admit, DeadlineRefusal, Item, LevelOrder, ProfileFault, SchedProfile, MAX_ADMISSION_CPUS, PPM,
+        admit, DeadlineRefusal, Item, LevelOrder, ProfileFault, SchedProfile, MAX_ADMISSION_CPUS, DL_CAP_PPM, PPM,
     };
     use azos_topology::{parse_caps, parse_sched, AdmissionError, ParseError, Topology, MAX_CLASSES};
 
@@ -3560,23 +3560,24 @@ priority_range      = [0, 11]
     // ── the bound itself ───────────────────────────────────────────────────
 
     #[test]
-    fn exactly_one_hundred_percent_fits_and_one_microsecond_more_does_not() {
-        let full = task("a", "rt", "period_us = 10000\nruntime_us = 5000\ncpu_mask = 1")
-            + &task("b", "rt", "period_us = 10000\nruntime_us = 5000\ncpu_mask = 1");
-        assert!(topo(leak(full.clone())).unwrap().admission_check().is_ok(), "50% + 50% is 100% and must be admitted");
-        let over = full + &task("c", "rt", "period_us = 10000\nruntime_us = 1\ncpu_mask = 1");
-        assert!(topo(leak(over)).unwrap().admission_check().is_err(), "100% + 0.001% must be refused");
+    fn exactly_the_cap_fits_and_one_microsecond_more_does_not() {
+        let cap = DL_CAP_PPM;
+        let row = |name, runtime: u32| task(name, "rt", &format!("period_us = 1000000\nruntime_us = {runtime}\ncpu_mask = 1"));
+        let full = row("a", cap / 2) + &row("b", cap - cap / 2);
+        assert!(topo(leak(full.clone())).unwrap().admission_check().is_ok(), "the cap's share must be admitted");
+        let over = full + &row("c", 1);
+        assert!(topo(leak(over)).unwrap().admission_check().is_err(), "the cap + 0.0001% must be refused");
     }
 
     /// Density is runtime / min(deadline, period). Utilisation would call these
-    /// 20% each and admit all three; they are 50% each.
+    /// 19% each and admit all three; they are 47.5% each.
     #[test]
     fn a_constrained_deadline_is_charged_by_density_not_utilisation() {
-        let two = task("a", "rt", "period_us = 10000\nruntime_us = 2000\ndeadline_us = 4000\ncpu_mask = 1")
-            + &task("b", "rt", "period_us = 10000\nruntime_us = 2000\ndeadline_us = 4000\ncpu_mask = 1");
-        assert!(topo(leak(two.clone())).unwrap().admission_check().is_ok(), "50% + 50%");
-        let three = two + &task("c", "rt", "period_us = 10000\nruntime_us = 2000\ndeadline_us = 4000\ncpu_mask = 1");
-        assert!(topo(leak(three)).unwrap().admission_check().is_err(), "three 50% tasks on one CPU are infeasible");
+        let row = |name| task(name, "rt", "period_us = 10000\nruntime_us = 1900\ndeadline_us = 4000\ncpu_mask = 1");
+        let two = row("a") + &row("b");
+        assert!(topo(leak(two.clone())).unwrap().admission_check().is_ok(), "47.5% + 47.5%");
+        let three = two + &row("c");
+        assert!(topo(leak(three)).unwrap().admission_check().is_err(), "three 47.5% tasks on one CPU are infeasible");
     }
 
     /// Division rounds UP. 1/3 is 333,334 ppm, so two are 666,668 (the exact 2/3
@@ -3661,9 +3662,28 @@ priority_range      = [0, 11]
                 sum[cpu] += d;
                 items.push(Item { task: i as u16, class: 0, level: 0, profile: SchedProfile { period_us: period, runtime_us: runtime, deadline_us: 0, cpu_mask: 1 << cpu, core_class: None } });
             }
-            let want = (0..ncpus).all(|c| sum[c] <= PPM as u64);
+            let want = (0..ncpus).all(|c| sum[c] <= DL_CAP_PPM as u64);
             assert_eq!(admit(&items, ncpus, &budget, LevelOrder::Edf).is_ok(), want, "round {round}: sums {:?}", &sum[..ncpus]);
         }
+    }
+
+    /// Boot admission stops at `RT_DL_CAP_PCT` of a CPU like the run-time one:
+    /// a set exactly at the cap is placed, one part per million over is refused.
+    /// Canary `rt-dl-cap-canary`: admission fills the CPU to 100 %, red.
+    #[test]
+    fn boot_admission_stops_at_the_dl_cap() {
+        let budget = [PPM; MAX_CLASSES];
+        let item = |runtime_us| Item {
+            task: 0,
+            class: 0,
+            level: 0,
+            profile: SchedProfile { period_us: 1_000_000, runtime_us, deadline_us: 0, cpu_mask: 1, core_class: None },
+        };
+        let at_cap = DL_CAP_PPM;
+        assert!(at_cap < PPM, "the cap must leave the fair class a share");
+        assert!(admit(&[item(at_cap)], 1, &budget, LevelOrder::Edf).is_ok());
+        let over = admit(&[item(at_cap + 1)], 1, &budget, LevelOrder::Edf);
+        assert!(matches!(over, Err(DeadlineRefusal::NoCpuFits { .. })), "{over:?}");
     }
 
     /// A profile naming CPU 40 is placed there on a 64-CPU machine (the mask was
@@ -3739,13 +3759,13 @@ priority_range      = [0, 11]
     fn band_reservations_past_the_band_cap_are_refused() {
         use azos_topology::deadline::profile_density;
         let t = topo(leak(
-            task("a", "rt", "period_us = 10000\nruntime_us = 6000\ncpu_mask = 1")
-                + &task("b", "rt", "period_us = 10000\nruntime_us = 4000\ncpu_mask = 1"),
+            task("a", "rt", "period_us = 10000\nruntime_us = 2500\ncpu_mask = 1")
+                + &task("b", "rt", "period_us = 10000\nruntime_us = 2500\ncpu_mask = 1"),
         )).unwrap();
-        let r = t.deadline_admission(1, LevelOrder::Edf).expect("60 % + 40 % fit one CPU");
+        let r = t.deadline_admission(1, LevelOrder::Edf).expect("25 % + 25 % fit one CPU");
         let density = |task: u16| profile_density(&t.tasks()[task as usize].profile).unwrap();
-        assert_eq!(r.band_check(|_| true, density, 950_000), Err(DeadlineRefusal::BandCap { task: 1 }));
-        assert_eq!(r.band_check(|task| task == 0, density, 950_000), Ok(()), "only `a` in the band");
+        assert_eq!(r.band_check(|_| true, density, 400_000), Err(DeadlineRefusal::BandCap { task: 1 }));
+        assert_eq!(r.band_check(|task| task == 0, density, 400_000), Ok(()), "only `a` in the band");
         assert_eq!(r.band_check(|_| true, density, 1_000_000), Ok(()), "no cap");
     }
 

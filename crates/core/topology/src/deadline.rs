@@ -58,6 +58,11 @@ pub use azos_abi::rt_levels::LevelOrder;
 /// through `azos_abi::rt_levels`).
 pub const PPM: u32 = azos_abi::rt_levels::PPM as u32;
 
+/// The most one CPU's reservations may sum to at boot, the run-time
+/// admission's cap (Kconfig `RT_DL_CAP_PCT`).
+pub const DL_CAP_PPM: u32 =
+    if cfg!(feature = "rt-dl-cap-canary") { PPM } else { azos_limits::RT_DL_CAP_PCT as u32 * (PPM / 100) };
+
 /// Highest priority level a row's reservation runs at: the scheduler's
 /// `MAX_TASK_PRIORITY` (`IDLE_PRIORITY - 1`). `azos_syscall::topo_sched`
 /// asserts the two are equal at compile time, like [`RT_BAND_THRESHOLD`].
@@ -430,7 +435,7 @@ pub fn admit(
             if mask & (1u64 << cpu) == 0 {
                 continue;
             }
-            if cpu_load[cpu].saturating_add(d) > PPM {
+            if cpu_load[cpu].saturating_add(d) > DL_CAP_PPM {
                 continue;
             }
             had_room_on_a_cpu = true;

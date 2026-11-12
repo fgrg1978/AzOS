@@ -33,6 +33,9 @@ placement-norecord-canary = []
 # The release-key policy `build.rs` includes from azos_ota (`release_key.rs`); the host
 # suite of the policy is tests/host/ota-tests.
 update-canary-release-key = []
+# Gate canary, never in a real build: boot admission ignores `RT_DL_CAP_PCT`
+# and admits a CPU to full density (`boot_admission_stops_at_the_dl_cap`).
+rt-dl-cap-canary = []
 # L0: the `LXSRV.ELF` row (start = true, READ on the entropy pool only). Off by
 # default: the default topology names no Linux server.
 lx-server = []

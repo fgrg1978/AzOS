@@ -35,6 +35,8 @@ floor-write-blind-canary = ["azos_topology/floor-write-blind-canary"]
 # Named by `cap_seed.rs` (included): the call grant on `endpoint.packages` is minted without the row's `ota` badge.
 packages-call-unbadged-canary = []
 # Host canary: a `[usb.*]` row's `port` selector matches every port.
+# Host canary: boot admission ignores `RT_DL_CAP_PCT` (`boot_admission_stops_at_the_dl_cap`).
+rt-dl-cap-canary = ["azos_topology/rt-dl-cap-canary"]
 usb-port-ignored-canary = ["azos_topology/usb-port-ignored-canary"]
 # Host canary: an `lx_class` row is admitted with any capability.
 lx-row-caps-canary = ["azos_topology/lx-row-caps-canary"]
