@@ -30,3 +30,5 @@ canary-hw-latch = []
 canary-extend-readback = []
 # A sink loss is declared as if the sink had stopped, whatever its heartbeat.
 canary-sink-claim-unmarked = []
+# Every receipt reads as chained, whatever the chain holds.
+canary-receipts-all-chained = []

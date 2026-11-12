@@ -430,6 +430,29 @@ mod tests {
         }
     }
 
+    /// The sealed log's reader of a durable receipt (`azos_seclog::receipt`)
+    /// reads what `compact_base` writes, saturated numbers included, and
+    /// matches it to the event it was written for and to no other.
+    ///
+    /// **Canary.** Change a width in `Receipt::is_of` (or the layout in
+    /// `Receipt::from_payload`): red.
+    #[test]
+    fn a_receipt_matches_the_sealed_event_it_was_written_for() {
+        use azos_seclog::receipt::{Receipt, Seal, BASE_CODE, BASE_LEN};
+        use azos_seclog::{Class, Event};
+        assert_eq!((BASE_CODE, BASE_LEN), (azos_decision::COMPACT_BASE_CODE, azos_decision::COMPACT_BYTES));
+        let n = [u64::MAX, 7, 0x12_3456_789A_BCDE];
+        let e = Event { id: 1, subject: 77, rule: Rule::EstopRelease as u8, verdict: Verdict::Refuse as u8, class: Class::Safety, n, image_hash_prefix: 0, topology_row_id: 0 };
+        let p = azos_decision::compact_base(e.rule, e.verdict, e.subject, e.n);
+        let r = Receipt::from_payload(&p).expect("a receipt");
+        assert_eq!(r.seal(&[e]), Seal::Chained);
+        for other in [Event { subject: 78, ..e }, Event { verdict: Verdict::Admit as u8, ..e }, Event { rule: Rule::SafeState as u8, ..e }, Event { n: [u64::MAX, 8, n[2]], ..e }, Event { n: [u64::MAX, 7, n[2] + 1], ..e }] {
+            assert_eq!(r.seal(&[other]), Seal::Unverified, "{other:?}");
+        }
+        assert_eq!(r.seal(&[]), Seal::Unverified);
+        assert_eq!(Receipt::from_payload(&azos_decision::compact_ext(e.rule, e.verdict, e.subject, 1, 2)), None);
+    }
+
     /// A package refusal recorded with its origin keeps the package's id
     /// prefix and its first row in the journal (the receipt `why` reads).
     /// **Canary.** Leave `durable` building the record from the numbers alone

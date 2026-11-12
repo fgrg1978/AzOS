@@ -305,3 +305,51 @@ fn write_fuzz_seeds() {
     other.extend_from_slice(b"1000 0 1 @security v4 7 1 0 0 0 0 aa\n");
     put("other_format_version", input(None, None, &[other]));
 }
+
+/// A recorder file: its header, then one 32-byte record per payload.
+fn recorder(payloads: &[[u8; 20]]) -> Vec<u8> {
+    let mut f = vec![0u8; seclog_verify::RECORDER_HEADER];
+    for p in payloads {
+        let mut r = [0u8; seclog_verify::RECORDER_RECORD];
+        r[12..].copy_from_slice(p);
+        f.extend_from_slice(&r);
+    }
+    f
+}
+
+/// A receipt of rule 4, verdict 3, subject `subject`, numbers 1 2 3.
+fn receipt(subject: u32) -> [u8; 20] {
+    let mut p = [0u8; 20];
+    (p[0], p[1], p[2]) = (azos_seclog::receipt::BASE_CODE, 4, 3);
+    p[4..8].copy_from_slice(&subject.to_le_bytes());
+    p[8..12].copy_from_slice(&1u32.to_le_bytes());
+    p[12..16].copy_from_slice(&2u32.to_le_bytes());
+    p[16..20].copy_from_slice(&3u32.to_le_bytes());
+    p
+}
+
+/// A receipt the chain holds is chained; one a volume writer appended, with
+/// the same rule and verdict but a subject no sealed event has, is unverified.
+///
+/// **Canary.** `canary-receipts-all-chained`: every receipt reads as chained.
+#[test]
+fn tool_a_receipt_the_chain_lacks_is_marked_unverified() {
+    let mut b = tpm_boot([0; 32], 1);
+    b.event(Class::Safety, 7);
+    b.seal();
+    let r = verify(&[file(1, &b.lines())], &Options::default());
+    let recs = seclog_verify::recorder_receipts(&recorder(&[receipt(7), receipt(99), [0x1C; 20]]));
+    assert_eq!(recs.len(), 2, "a payload that is no receipt is not one");
+    let checked = seclog_verify::check_receipts(&r, &recs);
+    assert_eq!(checked.iter().map(|c| c.1).collect::<Vec<_>>(), vec![azos_seclog::receipt::Seal::Chained, azos_seclog::receipt::Seal::Unverified]);
+    let text = seclog_verify::render_receipts(&checked);
+    assert!(text.contains("subject 99") && text.contains("receipts 2: 1 chained, 1 unverified"), "{text}");
+}
+
+/// With the chain empty (`SEC_LOG` off: no security records) no receipt is chained.
+#[test]
+fn tool_without_a_chain_every_receipt_is_unverified() {
+    let r = verify(&[file(1, &[])], &Options::default());
+    let recs = seclog_verify::recorder_receipts(&recorder(&[receipt(7)]));
+    assert_eq!(seclog_verify::check_receipts(&r, &recs)[0].1, azos_seclog::receipt::Seal::Unverified);
+}

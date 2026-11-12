@@ -23,6 +23,8 @@ azos_seclog = { path = "../../../crates/core/seclog" }
 # Canary of tests/host/seclog-tests: the off-device checks (the live TPM
 # anchor, the console's seals) are skipped. Never in a real build.
 canary-no-external-check = []
+# Every receipt reads as chained (azos_seclog's canary of the same name).
+canary-receipts-all-chained = ["azos_seclog/canary-receipts-all-chained"]
 
 # Own workspace root: not a member of the kernel workspace.
 [workspace]

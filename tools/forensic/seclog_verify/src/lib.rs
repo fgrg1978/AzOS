@@ -27,7 +27,8 @@
 
 use azos_seclog::text::{self, Parsed};
 use azos_seclog::verify::{By, Finding, Live, Summary, Verifier};
-use azos_seclog::{kind, Hash, Seal};
+use azos_seclog::receipt::{self, Receipt};
+use azos_seclog::{kind, Event, Hash, Seal};
 use std::fmt::Write as _;
 
 #[allow(dead_code)]
@@ -81,6 +82,8 @@ pub struct Report {
     pub summary: Summary,
     pub verdict: Verdict,
     pub anchored: bool,
+    /// The security events the export holds, in order: what a receipt is checked against.
+    pub events: Vec<Event>,
 }
 
 pub fn hex32(s: &str) -> Option<Hash> {
@@ -139,6 +142,7 @@ pub fn verify(files: &[Vec<u8>], opts: &Options) -> Report {
     let mut findings = Vec::new();
     let mut seals: Vec<Seal> = Vec::new();
     let mut unsupported: Vec<u8> = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     for f in order {
         for line in f.split(|&b| b == b'\n') {
             let Some(l) = wire::parse(line) else { continue };
@@ -156,6 +160,9 @@ pub fn verify(files: &[Vec<u8>], opts: &Options) -> Report {
                 Some(Parsed::Record { env, payload }) if security => {
                     if env.kind == kind::SEAL {
                         seals.extend(Seal::decode(&payload[..env.len as usize]));
+                    }
+                    if env.kind == kind::EVENT {
+                        events.extend(Event::decode(&payload[..env.len as usize]));
                     }
                     v.record(&env, &payload, &mut |x| findings.push(x));
                 }
@@ -204,7 +211,40 @@ pub fn verify(files: &[Vec<u8>], opts: &Options) -> Report {
     } else {
         Verdict::Intact
     };
-    Report { findings, external, notes, summary, verdict, anchored }
+    Report { findings, external, notes, summary, verdict, anchored, events }
+}
+
+/// Bytes of a recorder file's header and of one of its records
+/// (`azos_actuation::logger::LOG_FILE_HEADER_BYTES`, `LOG_RECORD_SIZE`, and the
+/// payload at 12: pinned by a host test of `decisions-tests`).
+pub const RECORDER_HEADER: usize = 16;
+pub const RECORDER_RECORD: usize = 32;
+const RECORDER_PAYLOAD: usize = 12;
+
+/// The receipts a recorder file (`/LOG/LOGnnnnn.BIN`) holds.
+pub fn recorder_receipts(file: &[u8]) -> Vec<Receipt> {
+    file.get(RECORDER_HEADER..)
+        .unwrap_or_default()
+        .chunks_exact(RECORDER_RECORD)
+        .filter_map(|r| Receipt::from_payload(&r[RECORDER_PAYLOAD..]))
+        .collect()
+}
+
+/// Each receipt against the export's chain.
+pub fn check_receipts(r: &Report, receipts: &[Receipt]) -> Vec<(Receipt, receipt::Seal)> {
+    receipts.iter().map(|x| (*x, x.seal(&r.events))).collect()
+}
+
+/// The receipts as text: how many the chain holds, and each one it does not,
+/// which a reader must not take for the kernel's.
+pub fn render_receipts(checked: &[(Receipt, receipt::Seal)]) -> String {
+    let mut o = String::new();
+    let bad: Vec<_> = checked.iter().filter(|c| c.1 == receipt::Seal::Unverified).collect();
+    for (x, _) in &bad {
+        let _ = writeln!(o, "unverified receipt: rule {} verdict {} subject {} numbers {:?}: no sealed record says it", x.rule, x.verdict, x.subject, x.n);
+    }
+    let _ = writeln!(o, "receipts {}: {} chained, {} unverified", checked.len(), checked.len() - bad.len(), bad.len());
+    o
 }
 
 fn class_name(c: u8) -> &'static str {

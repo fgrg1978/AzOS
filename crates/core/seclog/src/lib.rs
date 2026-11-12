@@ -61,6 +61,7 @@ pub mod ack;
 pub mod chain;
 #[cfg(feature = "chain")]
 pub mod pass;
+pub mod receipt;
 pub mod text;
 #[cfg(feature = "chain")]
 pub mod verify;

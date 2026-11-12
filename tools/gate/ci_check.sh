@@ -12840,6 +12840,7 @@ host_job host_canary_row "seclog: tpm readback canary" seclog-tests canary-exten
 host_job host_canary_row "seclog: reordered pair canary" seclog-tests canary-no-order-check a_reordered_pair_is_reported
 host_job host_canary_row "seclog: forged head canary" seclog-tests canary-no-anchor-check a_forged_head_breaks_the_link_to_the_next_boot
 host_job host_canary_row "seclog: live anchor canary" seclog-tests canary-no-external-check tool_a_forgery_consistent_with_itself_is_refuted_by_the_live_tpm
+host_job host_canary_row "seclog: unverified receipt canary" seclog-tests canary-receipts-all-chained tool_a_receipt_the_chain_lacks_is_marked_unverified
 host_job host_canary_row "logd: security resume canary" libsys-tests canary-logd-resume-one-file a_security_line_in_an_older_file_is_found
 host_job host_canary_row "logd: stalled record canary" libsys-tests canary-logd-stall-polls-only a_record_the_ring_left_behind_is_given_up_at_once
 host_job host_canary_row "logd: quiet ring stall canary" libsys-tests canary-logd-stall-polls-only a_quiet_rings_stalled_record_does_not_hold_a_busy_ring_to_be_lapped
@@ -14520,6 +14521,8 @@ host_job host_canary_row "pledge: bucket per Domain canary" trap-tests pledge-pe
     threads_of_one_domain_share_the_pledge_refusal_burst
 host_job host_canary_row "pledge: first refusal never paced canary" trap-tests pledge-refuse-paced-canary \
     the_first_refusal_of_a_new_bit_is_durable_after_a_flood
+host_job host_canary_row "decisions: receipt match canary" decisions-tests canary-receipts-all-chained \
+    a_receipt_matches_the_sealed_event_it_was_written_for
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back
@@ -15593,6 +15596,27 @@ else
         bad; echo "$ds_out" | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'; ci_debug_dump "decisions-seclog" "$ds_out"
     fi
 fi
+fi; ci_row_end
+
+# The sealed security log follows the preset: the robot and industrial presets
+# have SEC_LOG (and KLOG under HWCLASS_EMBEDDED, which it needs); another preset
+# has neither, and a hand-set `n` wins over the preset. Canary: the generic
+# preset and the hand-set `n` resolve to off, so a row that reads every config
+# as on is red.
+if ci_row_begin "kconfig(sec_log presets)"; then
+printf "  %-26s" "kconfig(sec_log presets)..."
+sl_dir="$CI_LOG_DIR/sec-log-presets"; mkdir -p "$sl_dir"; sl_bad=""
+sl_resolve() { # sl_resolve <name> <preset> <extra line>; prints the resolved SEC_LOG and KLOG
+    local c="$sl_dir/$1.config"
+    printf 'CONFIG_%s=y\nCONFIG_HWCLASS_EMBEDDED=y\nCONFIG_RAM_SIZE=64\nCONFIG_ARCH_RISCV64=y\nCONFIG_BOARD_GENERIC=y\n%s\n' "$2" "$3" >"$c"
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$c" python3 -m olddefconfig >/dev/null 2>&1) || { echo "unresolved"; return; }
+    echo "SEC_LOG=$(grep -c '^CONFIG_SEC_LOG=y$' "$c") KLOG=$(grep -c '^CONFIG_KLOG=y$' "$c")"
+}
+[ "$(sl_resolve robot PRESET_ROBOT '')" = "SEC_LOG=1 KLOG=1" ] || sl_bad="$sl_bad robot"
+[ "$(sl_resolve industrial PRESET_INDUSTRIAL '')" = "SEC_LOG=1 KLOG=1" ] || sl_bad="$sl_bad industrial"
+[ "$(sl_resolve generic PRESET_GENERIC '')" = "SEC_LOG=0 KLOG=0" ] || sl_bad="$sl_bad generic-on"
+[ "$(sl_resolve robot-off PRESET_ROBOT '# CONFIG_SEC_LOG is not set')" = "SEC_LOG=0 KLOG=1" ] || sl_bad="$sl_bad hand-set-off"
+if [ -z "$sl_bad" ]; then ok; else bad; echo "      resolved wrongly:$sl_bad"; fi
 fi; ci_row_end
 
 # Thermal framework: heat never lowers a clock below the real-time deadline
