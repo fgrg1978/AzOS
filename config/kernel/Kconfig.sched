@@ -755,6 +755,28 @@ config RT_BAND_CAP_PCT
       ipc-roundtrip +20 (aarch64) / -2 (riscv64), syscall-floor 0 / -2.
       Surfaces as `azos_limits::RT_BAND_CAP_PCT`.
 
+config RT_DL_CAP_PCT
+    int "EDF+CBS admission: share of one hart its reservations may sum to (%)"
+    range 50 100
+    default 95
+    help
+      Admission refuses a reservation when the densities (budget over
+      deadline) already admitted on a hart plus its own would exceed this
+      share of the hart. The rest is left to the fair class: reservations
+      outrank every priority band, so a set admitted to 100 % that uses its
+      whole budget starves the hart's fair tasks (logging, network polling,
+      ring-3 services). 95 (default) leaves them 5 %, the share Linux's
+      SCHED_DEADLINE admission leaves (sched_rt_runtime_us over
+      sched_rt_period_us). 100 admits a hart to full density, the earlier
+      behaviour.
+
+      Binds run-time admission (SYS_SCHEDCTL and kernel callers) and the
+      headroom a refusal reports; the static topology's boot admission
+      keeps its own 100 % per-CPU limit.
+
+      Surfaces as `azos_limits::RT_DL_CAP_PCT`. No cost on any hot path:
+      admission arithmetic only.
+
 # The safety comms timeouts (now in seconds) and PID_DT_MS are in the Robot
 # menu (config/subsys/Kconfig.robot, "Safety layer and motor control").
 config SCHED_SWITCH_COUNTERS

@@ -128,7 +128,7 @@ fn density_admits(set: &[Srv]) -> bool {
     let mut load = HartLoad::default();
     for v in set {
         let Ok(dens) = density_ppm(v.q, v.t, v.d) else { return false };
-        if fits(load, dens, false, PPM as u32).is_err() {
+        if fits_cap(load, dens, false, PPM as u32, PPM).is_err() {
             return false;
         }
         load.total_ppm += dens;
@@ -337,12 +337,14 @@ fn headroom_is_the_largest_density_fits_accepts() {
     for l in loads {
         for band in [false, true] {
             let h = headroom(l, band, CAP);
-            assert_eq!(fits(l, h, band, CAP), Ok(()), "{l:?} band={band}: headroom {h} does not fit");
+            if h > 0 {
+                assert_eq!(fits(l, h, band, CAP), Ok(()), "{l:?} band={band}: headroom {h} does not fit");
+            }
             assert!(fits(l, h + 1, band, CAP).is_err(), "{l:?} band={band}: more than headroom {h} fits");
         }
     }
-    assert_eq!(headroom(irq_load(), true, CAP), 850_000);
-    assert_eq!(headroom(irq_load(), false, CAP), 900_000);
+    assert_eq!(headroom(irq_load(), true, CAP), (DL_CAP_PPM as u32 - irq_load().total_ppm).min(850_000));
+    assert_eq!(headroom(irq_load(), false, CAP), (DL_CAP_PPM as u32 - irq_load().total_ppm).min(900_000));
 }
 
 /// A budget from `ppm_of_us` never has a density above the ppm it was sized

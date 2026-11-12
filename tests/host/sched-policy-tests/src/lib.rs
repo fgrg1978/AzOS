@@ -777,6 +777,34 @@ mod rt_core_tests {
         assert_eq!(soft.overruns, 2);
     }
 
+    /// Admission stops at the cap: `cap` itself fits, one part per million
+    /// more does not, with the hart empty or loaded; a cap of 100 % is the
+    /// full hart.
+    #[test]
+    fn admission_stops_at_the_dl_cap() {
+        let empty = HartLoad::default();
+        let half = HartLoad { total_ppm: 500_000, band_ppm: 0 };
+        for cap in [950_000u64, 900_000, 1_000_000] {
+            assert_eq!(fits_cap(empty, cap as u32, false, 1_000_000, cap), Ok(()), "at the cap {cap}");
+            assert_eq!(fits_cap(empty, cap as u32 + 1, false, 1_000_000, cap), Err(Refusal::NoRoom), "over {cap}");
+            let rest = (cap - 500_000) as u32;
+            assert_eq!(fits_cap(half, rest, false, 1_000_000, cap), Ok(()));
+            assert_eq!(fits_cap(half, rest + 1, false, 1_000_000, cap), Err(Refusal::NoRoom));
+            assert_eq!(headroom_cap(half, false, 1_000_000, cap), rest);
+            assert_eq!(headroom_cap(HartLoad { total_ppm: cap as u32 + 5, band_ppm: 0 }, false, 1_000_000, cap), 0);
+        }
+        // The Kconfig value is what `fits` applies: 96 % of an empty hart is
+        // refused under the default 95, taken at 100 (today's behaviour).
+        assert_eq!(DL_CAP_PPM, azos_limits::RT_DL_CAP_PCT as u64 * 10_000);
+        let at = DL_CAP_PPM as u32;
+        assert_eq!(fits(empty, at, false, 1_000_000), Ok(()));
+        assert_eq!(fits(empty, at + 1, false, 1_000_000), Err(Refusal::NoRoom));
+        assert_eq!(headroom(empty, false, 1_000_000), at);
+        let loads = [HartLoad { total_ppm: at, band_ppm: 0 }, empty];
+        assert_eq!(first_fit(&loads, 0b11, 1, false, 1_000_000), Ok(1), "a hart at the cap is skipped");
+        assert_eq!(first_fit(&loads, 0b01, 1, false, 1_000_000), Err(Refusal::NoRoom));
+    }
+
     #[test]
     fn edf_orders_by_level_then_deadline_and_ties_keep_the_incumbent() {
         assert!(edf_before(4, 900, 5, 10));
@@ -877,8 +905,8 @@ mod rt_core_tests {
         l.total_ppm = 600_000;
         l.band_ppm = 600_000;
         assert_eq!(fits(l, 400_000, true, band_limit), Err(Refusal::BandCap));
-        assert_eq!(fits(l, 400_000, false, band_limit), Ok(()));
-        assert_eq!(fits(l, 400_001, false, band_limit), Err(Refusal::NoRoom));
+        assert_eq!(fits_cap(l, 400_000, false, band_limit, PPM), Ok(()));
+        assert_eq!(fits_cap(l, 400_001, false, band_limit, PPM), Err(Refusal::NoRoom));
     }
 
     #[test]
@@ -1631,7 +1659,7 @@ mod refusal_receipts {
     #[test]
     fn a_refused_reserve_leaves_exactly_one_durable_record() {
         let _g = GUARD.lock().unwrap();
-        let loads = [HartLoad { total_ppm: 800_000, band_ppm: 0 }, HartLoad { total_ppm: 900_000, band_ppm: 0 }];
+        let loads = [HartLoad { total_ppm: DL_CAP_PPM as u32 - 200_000, band_ppm: 0 }, HartLoad { total_ppm: DL_CAP_PPM as u32 - 100_000, band_ppm: 0 }];
         let (res, got, _) = reserve_model(41, ASK, &loads, 0b11);
         assert_eq!(res, Err(Refusal::NoRoom));
         expect_one(&got, 41, [300_000, 1_000_000, 200_000 | 2 << 32]);
@@ -1704,7 +1732,7 @@ mod refusal_receipts {
     fn a_refused_reserve_resolves_through_the_query() {
         use azos_decision::{Filter, Rule, Verdict};
         let _g = GUARD.lock().unwrap();
-        let loads = [HartLoad { total_ppm: 800_000, band_ppm: 0 }];
+        let loads = [HartLoad { total_ppm: DL_CAP_PPM as u32 - 200_000, band_ppm: 0 }];
         let before = azos_decision::total();
         let (res, _, _) = reserve_model(46, ASK, &loads, 0b1);
         assert_eq!(res, Err(Refusal::NoRoom));

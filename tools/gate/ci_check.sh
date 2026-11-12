@@ -13186,8 +13186,9 @@ host_job host_canary_row "freshness: row round trip canary" topology-tests fresh
 host_job host_canary_row "envelope: reserve canary" sched-policy-tests rt-envelope-canary a_reservation_the_row_holds_is_refused_and_leaves_one_record
 host_job host_canary_row "rt: CPU mask 32-bit canary" sched-policy-tests rt-mask32-canary a_reservation_lands_on_cpu_40
 # A hard reservation that ran out is exhausted once, not at every accounting
-# point before its switch-out.
+# point before its switch-out; admission stops at RT_DL_CAP_PCT of a hart.
 host_job host_canary_row "rt: CBS overrun recount canary" sched-policy-tests cbs-recount-canary cbs_overrun_is_counted_once
+host_job host_canary_row "rt: DL admission cap canary" sched-policy-tests rt-dl-cap-canary admission_stops_at_the_dl_cap
 # The flight recorder's boot replay is bounded by the newest file, not the
 # history: a file opens with the latch, nonce floor and key pin as of its open,
 # the walk ends there, and once the names have wrapped the newest file is found
@@ -30962,17 +30963,17 @@ echo after-lx" 150 \
 echo after-lx" 150 \
             "lx: robust: a thread's exit releases the robust locks it held ok"
     done
-    a64_kbuild "qemu" >/dev/null 2>&1 || true
-
-    kbuild "qemu"
-fi
-
     # `stage_udf` canary: the aarch64 lean slot trusts the tag alone, so a
     # Linux task's `udf` runs as a syscall and the child never ends.
     USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: udf kills the task canary (arm)" arm "qemu,linux-abi-test,udf-lean-canary" FAIL \
         "lxhello
 echo after-lx" 150 \
         "lx: udf: an undefined instruction in a Linux task kills it with SIGILL ok"
+    a64_kbuild "qemu" >/dev/null 2>&1 || true
+
+    kbuild "qemu"
+fi
+
 # ── hv: AzOS inside AzOS (the judge of tools/dev/run_guest.sh) ───────────────────
 #
 # `make ARCH=<isa> azos-guest` + `tools/dev/run_guest.sh <isa>` boot the hypervisor

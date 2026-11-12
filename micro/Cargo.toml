@@ -32,6 +32,9 @@ rt-mask32-canary = []
 # Gate canary of `rt_core.rs`, never in a build: a throttled reservation is
 # exhausted again by each accounting point (`cbs_overrun_is_counted_once`).
 cbs-recount-canary = []
+# Gate canary of `rt_core.rs`, never in a build: admission ignores
+# `RT_DL_CAP_PCT` (`admission_stops_at_the_dl_cap`).
+rt-dl-cap-canary = []
 
 [dependencies]
 azos_abi = { path = "../crates/core/abi" }

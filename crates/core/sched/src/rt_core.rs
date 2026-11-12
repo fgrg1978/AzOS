@@ -493,25 +493,49 @@ pub struct HartLoad {
     pub band_ppm: u32,
 }
 
+/// The share of a hart its reservations may sum to, parts per million
+/// (Kconfig `RT_DL_CAP_PCT`).
+pub const DL_CAP_PPM: u64 =
+    if cfg!(feature = "rt-dl-cap-canary") { PPM } else { azos_limits::RT_DL_CAP_PCT as u64 * (PPM / 100) };
+
 /// Can a reservation of `density` (a band task's when `band`) be added to
-/// `load`, with the band limited to `band_limit_ppm`?
+/// `load`, with the band limited to `band_limit_ppm` and every reservation
+/// to [`DL_CAP_PPM`]?
 #[inline]
 pub fn fits(load: HartLoad, density: u32, band: bool, band_limit_ppm: u32) -> Result<(), Refusal> {
-    if (load.total_ppm as u64) + (density as u64) > PPM {
+    fits_cap(load, density, band, band_limit_ppm, DL_CAP_PPM)
+}
+
+/// [`fits`] with the total capped at `cap_ppm`.
+#[inline]
+pub fn fits_cap(load: HartLoad, density: u32, band: bool, band_limit_ppm: u32, cap_ppm: u64) -> Result<(), Refusal> {
+    let total = (load.total_ppm as u64) + (density as u64);
+    if total > PPM {
         return Err(Refusal::NoRoom);
     }
+    // Before the cap: with the cap at the band's limit a band request over
+    // either is the band's refusal, which is the one its caller can act on.
     if band && (load.band_ppm as u64) + (density as u64) > band_limit_ppm as u64 {
         return Err(Refusal::BandCap);
+    }
+    if total > cap_ppm {
+        return Err(Refusal::NoRoom);
     }
     Ok(())
 }
 
 /// The largest density [`fits`] still accepts on `load` (a band task's when
-/// `band`): the room under 100 % and, for a band task, under
+/// `band`): the room under [`DL_CAP_PPM`] and, for a band task, under
 /// `band_limit_ppm`.
 #[inline]
 pub fn headroom(load: HartLoad, band: bool, band_limit_ppm: u32) -> u32 {
-    let mut room = PPM.saturating_sub(load.total_ppm as u64);
+    headroom_cap(load, band, band_limit_ppm, DL_CAP_PPM)
+}
+
+/// [`headroom`] with the total capped at `cap_ppm`.
+#[inline]
+pub fn headroom_cap(load: HartLoad, band: bool, band_limit_ppm: u32, cap_ppm: u64) -> u32 {
+    let mut room = cap_ppm.saturating_sub(load.total_ppm as u64);
     if band {
         room = room.min((band_limit_ppm as u64).saturating_sub(load.band_ppm as u64));
     }

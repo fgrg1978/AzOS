@@ -1095,6 +1095,7 @@ The index lists every declared option: 1360.
 | `RT_BAND_WINDOW_MS` | `config/kernel/Kconfig.sched` | RT band budget: window (ms) |
 | `RT_BLOCK_IO_CHECK` | `config/kernel/Kconfig.trace` | Panic when a real-time task enters the block layer |
 | `RT_CONSOLE_WIRE_CHECK` | `config/kernel/Kconfig.trace` | Panic when a real-time task waits for the console wire |
+| `RT_DL_CAP_PCT` | `config/kernel/Kconfig.sched` | EDF+CBS admission: share of one hart its reservations may sum to (%) |
 | `RT_HARD` | `config/axes/Kconfig.rt` | Hard |
 | `RT_MIXED` | `config/axes/Kconfig.rt` | Mixed (a hard cluster beside a general cluster) |
 | `RT_SOFT` | `config/axes/Kconfig.rt` | None or soft |
