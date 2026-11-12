@@ -119,11 +119,13 @@ pub static X86_64_ARCH: X86_64 = X86_64;
 impl Cpu for X86_64 {
     /// This CPU's index: the LAPIC/x2APIC ID mapped to a dense CPU number
     /// (`CPUID.0BH`/`1FH`, or the GS-relative per-CPU slot once it exists).
+    #[inline]
     fn hart_id(&self) -> usize {
         on_x86!(cpu::percpu_id(), "x86_64: hart_id: the dense CPU id at %gs:0 (cpu::PerCpu)")
     }
     /// `hlt`, with interrupts in the state the caller left them: with them
     /// masked nothing but an NMI ends it, the panic path's final stop.
+    #[inline]
     fn wait_for_interrupt(&self) {
         on_x86!(cpu::hlt(), "x86_64: wfi: hlt (mwait where the idle governor allows)")
     }
@@ -134,6 +136,7 @@ impl Cpu for X86_64 {
     /// ladder (a model with no table, a hypervisor without `mwait`) or `IF`
     /// clear is `hlt` at every depth. The clock is `timer::now_ticks`, in
     /// `TIMER_FREQ` ticks.
+    #[inline]
     fn cpu_idle(&self, _depth: u8) -> u64 {
         on_x86!({
             let t0 = timer::now_ticks();
@@ -151,14 +154,17 @@ impl Cpu for X86_64 {
         }, "x86_64: cpu_idle: hlt, or mwait at the depth the idle governor picked")
     }
     /// `cli; hlt` forever.
+    #[inline]
     fn halt(&self) -> ! {
         on_x86!(cpu::halt_forever(), "x86_64: halt: cli; hlt loop")
     }
     /// Invariant TSC (`rdtsc`, `CPUID.80000007H:EDX[8]`), frequency from
     /// `CPUID.15H` or calibrated against the HPET/PIT.
+    #[inline]
     fn now_ticks(&self) -> u64 {
         on_x86!(timer::now_ticks(), "x86_64: now_ticks: invariant TSC via rdtsc")
     }
+    #[inline]
     fn clock_calibrated(&self) -> bool {
         on_x86!(timer::tsc_hz() != 0, "x86_64: clock_calibrated")
     }
@@ -170,6 +176,7 @@ impl Cpu for X86_64 {
         on_x86!(cpu::percpu_id(), "x86_64: percpu_base: the CPU id at %gs:0")
     }
     /// `wrmsr IA32_GS_BASE` = CPU `_base`'s `PerCpu`, stamped with the id.
+    #[inline(always)]
     fn set_percpu_base(&self, _base: usize) {
         on_x86!(cpu::set_percpu(_base), "x86_64: set_percpu_base: IA32_GS_BASE = &PerCpu[id]")
     }
