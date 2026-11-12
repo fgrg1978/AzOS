@@ -547,6 +547,15 @@ fn only_a_tree_rooted_at_the_installers_subtree_changes_it() {
     assert_eq!(open(b"fat/PKG/SOURCE.CFG", O_WRONLY | O_TRUNC), want_open(reserved));
     assert_eq!(open(b"fat/PKG/NEW.PKG", O_RDWR | O_CREAT), want_open(reserved));
     assert_eq!(open(b"fat/PKG/SOURCE.CFG", 0), FS_ANSWER, "reading is not restricted");
+    // The volume folds case and a trailing dot: the same directory, other spellings.
+    for alias in [&b"fat/pkg/JOURNAL.BIN"[..], b"fat/Pkg/X", b"fat/PKG./SNAPDEL.REQ", b"fat/pkg./X"] {
+        let (x, y) = paths(page, alias, b"fat/PKG/Y");
+        assert_eq!(unlinkat(root, x), want(reserved), "{}", String::from_utf8_lossy(alias));
+        assert_eq!(renameat(root, y, x), want(reserved), "{}", String::from_utf8_lossy(alias));
+        assert_eq!(open(alias, O_WRONLY | O_TRUNC), want_open(reserved), "{}", String::from_utf8_lossy(alias));
+    }
+    let (x, _) = paths(page, b"fat/pkg", b"");
+    assert_eq!(rmdirat(root, x), want(reserved), "the directory under another spelling");
     // Everything else of the volume is the wide tree's, as before.
     let (c, e) = paths(page, b"fat/A.TXT", b"fat/PKGX/B.TXT");
     assert_eq!(unlinkat(root, c), FS_ANSWER);

@@ -205,6 +205,29 @@ pub fn trees_covering(path: &[u8], strict: bool) -> u32 {
 /// pins. The installer's row grants a tree rooted exactly here.
 pub const PKG_STAGE_ROOT: &[u8] = b"/fat/PKG";
 
+/// Are two path components the same name on the FAT volume? The volume names an
+/// entry by its 8.3 key: ASCII-uppercased, and a trailing dot with an empty
+/// extension dropped (`crates/fs/src/fat32.rs` `component_to_83`), so `pkg`,
+/// `Pkg` and `PKG.` are `PKG`.
+fn same_fat_name(a: &[u8], b: &[u8]) -> bool {
+    let trim = |c: &[u8]| -> usize { if c.last() == Some(&b'.') { c.len() - 1 } else { c.len() } };
+    a[..trim(a)].eq_ignore_ascii_case(&b[..trim(b)])
+}
+
+/// [`tree_covers_path`] for a root and a path on the FAT volume, whose names
+/// the volume folds ([`same_fat_name`]).
+fn fat_tree_covers_path(root: &[u8], path: &[u8]) -> bool {
+    let (Some(mut r), Some(mut p)) = (components(root), components(path)) else { return false };
+    loop {
+        match (r.next(), p.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(a), Some(b)) if same_fat_name(a, b) => {}
+            _ => return false,
+        }
+    }
+}
+
 /// [`trees_covering`] for an op that changes the tree. With Kconfig
 /// `FS_PKG_DIR_RESERVED` a change at or beneath [`PKG_STAGE_ROOT`] is covered
 /// only by a tree rooted there or deeper: a wider tree of another row (`/fat`,
@@ -215,14 +238,14 @@ pub fn trees_covering_for_write(path: &[u8], strict: bool) -> u32 {
     let mut mask = trees_covering(path, strict);
     if !azos_limits::FS_PKG_DIR_RESERVED
         || cfg!(feature = "reserved-subtree-canary")
-        || !tree_covers_path(PKG_STAGE_ROOT, path, false)
+        || !fat_tree_covers_path(PKG_STAGE_ROOT, path)
     {
         return mask;
     }
     let t = TREES.lock();
     for i in 0..t.count {
         let n = t.lens[i] as usize;
-        if mask & (1 << i) != 0 && !tree_covers_path(PKG_STAGE_ROOT, &t.paths[i][..n], false) {
+        if mask & (1 << i) != 0 && !fat_tree_covers_path(PKG_STAGE_ROOT, &t.paths[i][..n]) {
             mask &= !(1 << i);
         }
     }
