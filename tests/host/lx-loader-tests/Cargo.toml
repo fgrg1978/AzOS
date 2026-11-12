@@ -24,6 +24,9 @@ test = false
 # Host canary, never in a real build: the post-relocation compare says "match"
 # (crates/core/syscall/src/module_postreloc.rs).
 lx-postreloc-canary = []
+# Host canary, never in a real build: a digest mismatch is an error code, not the
+# end of the server (crates/core/syscall/src/module_postreloc.rs).
+lx-postreloc-eperm-canary = []
 
 [profile.release]
 overflow-checks = true

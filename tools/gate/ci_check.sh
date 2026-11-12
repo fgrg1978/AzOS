@@ -13400,6 +13400,10 @@ host_job host_canary_row "perm: vdso mprotect canary (host)" syscall-tests vdso-
 # admitted and the test must fail alone.
 host_job host_canary_row "lx: post-relocation digest canary (host)" lx-loader-tests lx-postreloc-canary \
     a_flipped_byte_of_any_text_is_refused
+# A digest mismatch ends the server task (the supervisor decides about a
+# restart): the canary returns an error code instead and the test must fail alone.
+host_job host_canary_row "lx: mismatch ends the server canary (host)" lx-loader-tests lx-postreloc-eperm-canary \
+    a_digest_mismatch_ends_the_server_task
 host_job host_canary_row "lx: unlisted module canary (host)" syscall-tests module-unlisted-canary \
     a_ko_outside_the_table_is_refused
 # POSIX pipe (azos_bytepipe): each canary breaks one of the four emulation
@@ -30760,7 +30764,8 @@ par -h -s "hv: riscv64 guest enters (h=on)" hv_guest_enter_rv
 #           the module text after the flip to read-execute (kernel feature
 #           runtime canary `lx-postreloc-tamper`, what a server writing after relocation
 #           leaves): PASS = `map_x REFUSED ... RECORDED` for LXTEST.KO, the
-#           server's refusal line, and no executable mapping or init;
+#           kernel's `map_x TERMINATED the server` line (the server task ends,
+#           the supervisor decides), and no executable mapping or init;
 #   off     the default `qemu` kernel on the same volume: PASS = the boot
 #           reaches the topology launcher and no `[LXSRV]`/`[LX] module`
 #           line ever appears (no row, 630/631 unassigned).
@@ -30877,7 +30882,7 @@ PY
         grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
         kill -0 "$pid" 2>/dev/null || break
         case "$mode" in
-            load|tamper|reloc-tamper|linux*|hwcap*|zknh) grep -aqE "\[LXSRV\] (idle|.*FAIL)" "$log" 2>/dev/null && break ;;
+            load|tamper|reloc-tamper|linux*|hwcap*|zknh) grep -aqE "\[LXSRV\] (idle|.*FAIL)|\[LX\] module map_x TERMINATED" "$log" 2>/dev/null && break ;;
             tasks*) grep -aqE "\[LXSRV\] (tasks: |idle|.*FAIL)" "$log" 2>/dev/null && break ;;
             off) if grep -aqF "[compmgr] AzOS component manager" "$log" 2>/dev/null; then
                      # The launcher walks every row in one pass; give a started
@@ -30903,9 +30908,9 @@ PY
         reloc-tamper)
             if grep -aqE "\[LX\] module text frozen read-only, not executable: tid [0-9]+ LXTEST\.KO" "$log" \
                && grep -aqE "\[LX\] module map_x REFUSED: tid [0-9]+ LXTEST\.KO: .*relocated text.* RECORDED" "$log" \
-               && grep -aqF "[LXSRV] module LXTEST.KO FAIL: map_x refused" "$log" \
+               && grep -aqE "\[LX\] module map_x TERMINATED the server: tid [0-9]+ LXTEST\.KO" "$log" \
                && ! grep -aqE "\[LX\] module text mapped RX|\[LXSRV\] module lxtest init=" "$log"; then v=PASS
-            else why="the text was not frozen before its digest, or the flipped text was mapped or run, or its refusal was not recorded"; fi ;;
+            else why="the text was not frozen before its digest, or the flipped text was mapped or run, or its refusal was not recorded, or the server was not ended"; fi ;;
         tamper)
             # Since L1 the server goes on to the Kbuild modules (when the
             # volume has them), each mapped once: every `text mapped RX` must

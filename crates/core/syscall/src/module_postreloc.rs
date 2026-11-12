@@ -69,3 +69,37 @@ pub fn judge(table: &[Row], name: &[u8], got: &[u8; 32]) -> Verdict {
         Some(_) => Verdict::Tampered,
     }
 }
+
+/// What `DOMAIN_MODULE_MAP_X` does about a verdict on the bytes it hashed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Make the range read-execute.
+    Admit,
+    /// Unmap the range and return `EPERM`; the server goes on.
+    Refuse,
+    /// Unmap the range and end the calling task: text that is not the one the
+    /// build computed was written by whoever holds the server, so the server
+    /// does not go on. The refusal is recorded first and the supervisor
+    /// decides about a restart.
+    Terminate,
+}
+
+/// Exit status of a task ended for [`Outcome::Terminate`], read by the
+/// supervisor from the exit record.
+pub const TAMPER_EXIT_STATUS: i32 = 128 + 31;
+
+/// The consequence of the verdict on the hashed text. Only a digest mismatch
+/// ends the task: a missing row or a wrong placement is a build or planning
+/// fault, refused.
+// The canary feature is the host suite's (`tests/host/lx-loader-tests` declares
+// it); no crate that ships declares it.
+#[allow(unexpected_cfgs)]
+pub fn outcome(v: Verdict) -> Outcome {
+    match v {
+        Verdict::Match => Outcome::Admit,
+        // Host canary, never in a real build: the old behaviour, an error code.
+        Verdict::Tampered if cfg!(feature = "lx-postreloc-eperm-canary") => Outcome::Refuse,
+        Verdict::Tampered => Outcome::Terminate,
+        Verdict::Placed | Verdict::NoRow | Verdict::Misplaced => Outcome::Refuse,
+    }
+}

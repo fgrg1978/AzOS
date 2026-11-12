@@ -4,7 +4,7 @@
 //! `LX_MODULE_POSTRELOC_DIGEST`): the text the build hashes is the text the
 //! loader produces, and one flipped byte of it is refused.
 
-use crate::module_postreloc::{judge, placement, Row, Verdict};
+use crate::module_postreloc::{judge, outcome, placement, Outcome, Row, Verdict, TAMPER_EXIT_STATUS};
 use crate::postreloc::{build, elf_symbols, Built, PAGE};
 use azos_lx_loader::Isa;
 use std::collections::BTreeMap;
@@ -152,4 +152,26 @@ fn a_flipped_byte_of_any_text_is_refused() {
     }
     let got = crate::module_postreloc::digest(text.chunks(PAGE as usize));
     assert_eq!(judge(&t, b"X.KO", &got), Verdict::Match);
+}
+
+/// A digest mismatch after relocation ends the server task (the refusal is
+/// recorded and the supervisor decides about a restart); it is not an error
+/// code the server can ignore and retry. A missing row or a wrong placement
+/// stays a refusal, and a match is admitted.
+///
+/// Canary `lx-postreloc-eperm-canary`: a mismatch is refused with an error
+/// code, as before, and the first assertion goes red.
+#[test]
+fn a_digest_mismatch_ends_the_server_task() {
+    let text = vec![0x13u8; PAGE as usize];
+    let good = crate::module_postreloc::digest(text.chunks(PAGE as usize));
+    let t: [Row; 1] = [("X.KO", WIN_BASE, PAGE, good)];
+    let mut bad = text.clone();
+    bad[7] ^= 1;
+    let got = crate::module_postreloc::digest(bad.chunks(PAGE as usize));
+    assert_eq!(outcome(judge(&t, b"X.KO", &got)), Outcome::Terminate, "a tampered text left the server running");
+    assert!(TAMPER_EXIT_STATUS > 128, "the exit status does not read as an abnormal end");
+    assert_eq!(outcome(judge(&t, b"X.KO", &good)), Outcome::Admit);
+    assert_eq!(outcome(judge(&t, b"Y.KO", &good)), Outcome::Refuse, "a module with no row ends the server");
+    assert_eq!(outcome(placement(&t, b"X.KO", WIN_BASE + PAGE, PAGE)), Outcome::Refuse, "a misplaced range ends the server");
 }
