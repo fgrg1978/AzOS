@@ -86,8 +86,7 @@ pub fn authority_frame(kind: u8, payload: &[u8]) {
             }
         }
         PKT_ESTOP => {
-            if !safety::estop_is_active() {
-                crate::actuation::latch_and_stop();
+            if azos_actuation::estop::estop_stop(0, 0) {
                 azos_drv_sys::kwarn!("[COMPANION] ESTOP received — motors stopped");
                 let _ = logger::log_safety_violation_durable(logger::SAFETY_ESTOP, 0, 0);
             }

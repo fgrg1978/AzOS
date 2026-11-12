@@ -176,44 +176,9 @@ pub fn install() {
     // on `crates/domains/robot/behavior` (cycle), and the latch, the recorder and the
     // ESC all live above it.
     fn ring3_estop() {
-        // ALREADY LATCHED IS ALREADY DONE — and this guard is the fix
-        // for a real audit finding, not a micro-optimisation.
-        //
-        // Without it every call repeated the whole body, including
-        // `log_safety_violation_durable`: a SYNCHRONOUS disk write. A
-        // ring-3 loop therefore had an unmetered path to evict the real
-        // e-stop record from the flight recorder with copies of itself —
-        // destroying the only evidence of why the machine stopped — plus
-        // flash wear at syscall rate and a console-lock stall per call.
-        // The attacker pays nothing: the machine is already stopped, so
-        // nothing it gives up matters to it.
-        //
-        // Returning without redoing the work is the truth rather than a
-        // shortcut, and BOTH reasons were checked rather than assumed:
-        //   · `motor_envelope` opens with `if estop_is_active() { (0,0) }`,
-        //     so no wheel can have restarted while the latch held;
-        //   · the only `esc_arm()` in the tree is an operator shell
-        //     command, so no control loop can have undone the disarm.
-        //
-        // Re-latching after an operator `MODE_ID_ESTOP_RESET` still works:
-        // the flag is false again by then, and the record below says the stop
-        // undid a clear. And the check lives HERE rather
-        // than in `MotorServer::estop` because `crates/core/syscall` cannot reach
-        // `crates/domains/robot/behavior` — the same cycle that put this behind a hook.
-        if crate::estop::estop_is_active() { return; }
-
         // The operator's clear, read BEFORE the latch: arming spends the
-        // stamp (`estop_activate`), and the record is written after the latch.
+        // stamp (`estop_activate`).
         let cleared_at = crate::estop::estop_cleared_at();
-        // Latch and stop, in the one place that sequence lives. The order
-        // (latch before wheels) and why motors 0 and 1 are all of them are
-        // documented on `latch_and_stop`.
-        latch_and_stop();
-        azos_drv_sys::kwarn!("[SAFETY] ESTOP from ring 3 — motors stopped, envelope latched");
-        // Durable, same rationale as the other three: an e-stop is the
-        // event most likely to be followed by the reset that would erase
-        // an unflushed record.
-        //
         // Attributable: the tid of the program that latched (this hook runs
         // on its syscall), and whether it did so within seconds of an
         // operator clearing the latch — `ring3_estop_record` has the format
@@ -221,6 +186,17 @@ pub fn install() {
         let (action, detail) = crate::estop::ring3_estop_record(
             azos_sched::current_task_tid(), cleared_at,
             azos_drv_sys::timebase::now());
+        // The one stop rule (`estop_stop`). On a latch that already holds it
+        // arms again and writes a ring record, never the durable one below: a
+        // ring-3 loop must not evict the real e-stop record from the flight
+        // recorder with copies of itself, nor write the medium at syscall rate.
+        if !crate::estop::estop_stop(action, detail) {
+            return;
+        }
+        azos_drv_sys::kwarn!("[SAFETY] ESTOP from ring 3 — motors stopped, envelope latched");
+        // Durable, same rationale as the other three: an e-stop is the
+        // event most likely to be followed by the reset that would erase
+        // an unflushed record.
         let _ = crate::logger::log_safety_violation_durable(
             crate::logger::SAFETY_ESTOP, action, detail);
     }

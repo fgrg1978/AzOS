@@ -823,3 +823,91 @@ fn the_ingress_is_not_built_when_its_option_is_off() {
     let lib = include_str!("../../../../crates/core/actuation/src/lib.rs");
     assert!(lib.contains("#[cfg(feature = \"estop-ingress\")]\npub mod estop_ingress;"));
 }
+
+/// The one stop rule (`estop::estop_stop`): a stop on a latch that already
+/// holds arms it again and records who stopped and why, for every source.
+/// Canary: `estop-restop-no-bump-canary` (a stop on a held latch does nothing).
+mod restop {
+    use crate::estop;
+    use azos_decision::{Record, Rule, Verdict};
+
+    fn restops(base: u64) -> Vec<Record> {
+        let mut out = Vec::new();
+        azos_decision::for_each(|r| {
+            if r.seq > base && r.rule == Rule::EstopRestop as u8 {
+                out.push(*r);
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn a_stop_on_a_held_latch_arms_it_again_and_records_its_source() {
+        let _g = crate::ext_conformance::fresh();
+        let base = azos_decision::total();
+        assert!(estop::estop_stop(estop::ESTOP_ACTION_REMOTE_FRAME, 0x133), "the first stop latches");
+        let first = estop::estop_state();
+        assert!(restops(base).is_empty(), "a first latch is its source's own durable record");
+        assert!(!estop::estop_stop(estop::ESTOP_ACTION_DEADMAN, 500));
+        let second = estop::estop_state();
+        assert_eq!(second & 1, 1);
+        assert_eq!(second >> 1, (first >> 1) + 1, "the second stop arms the latch again");
+        let recs = restops(base);
+        assert_eq!(recs.len(), 1);
+        assert_eq!((recs[0].subject, recs[0].verdict, recs[0].n), (estop::ESTOP_ACTION_DEADMAN as u32, Verdict::Admit as u8,
+                   [(second >> 1) as u64, 500, 0]));
+        assert!(!estop::estop_release_if(estop::ReleaseAuthority::for_test(), first),
+                "a release prepared before the second stop does not clear the latch");
+        assert!(estop::estop_is_active());
+    }
+
+    #[cfg(feature = "estop-ingress")]
+    #[test]
+    fn a_release_frame_for_the_arming_before_a_second_stop_is_stale() {
+        use crate::estop_ingress::*;
+        let _g = crate::ext_conformance::fresh();
+        let key = [0x5a; 32];
+        let device = *b"azos-robot-00001";
+        let mut i = Ingress::new(key, device, 1, 8).unwrap();
+        assert!(estop::estop_stop(0, 0));
+        let before = estop::estop_state() >> 1;
+        assert!(!estop::estop_stop(0, 0));
+        let view = View { arming: estop::estop_state() >> 1, nonce_floor: 0 };
+        let d = azos_crypto::sha256::sha256(&device);
+        let mut f = vec![0u8; RELEASE_LEN];
+        f[..4].copy_from_slice(&[b'A', b'E', 1, KIND_RELEASE]);
+        f[4..8].copy_from_slice(&d[..4]);
+        f[8..12].copy_from_slice(&1u32.to_be_bytes());
+        f[12..20].copy_from_slice(&1u64.to_be_bytes());
+        f[20..24].copy_from_slice(&before.to_be_bytes());
+        f[24..32].copy_from_slice(&5u64.to_be_bytes());
+        let t = azos_crypto::hkdf::hmac_sha256(&key, &[TAG_CONTEXT, &device, &f[..96]]);
+        f[96..].copy_from_slice(&t[..16]);
+        assert_eq!(i.step(&f, &view), Action::Drop(Why::StaleArming));
+    }
+
+    #[test]
+    fn every_operator_stop_source_goes_through_the_one_rule() {
+        let ingress = include_str!("../../../../crates/domains/robot/safety-core/src/estop_in.rs");
+        let frames = include_str!("../../../../crates/domains/robot/safety-core/src/frames.rs");
+        let enforce = include_str!("../../../../crates/domains/robot/safety-core/src/enforce.rs");
+        let gate = include_str!("../../../../crates/core/actuation/src/gate.rs");
+        let switch = include_str!("../../../../crates/drivers/kill-switch/src/lib.rs");
+        for (what, src, call) in [
+            ("an AZES STOP on any transport", ingress, "e::estop_stop(e::ESTOP_ACTION_REMOTE_FRAME, detail)"),
+            ("the dead-man", ingress, "e::estop_stop(e::ESTOP_ACTION_DEADMAN,"),
+            ("the companion's PKT_ESTOP (TCP and the UART line)", frames, "PKT_ESTOP => {\n            if azos_actuation::estop::estop_stop(0, 0)"),
+            ("ring 3", gate, "crate::estop::estop_stop(action, detail)"),
+            ("the GPIO kill switch", switch, "azos_actuation::estop::estop_stop(2, a.pin)"),
+        ] {
+            assert!(src.contains(call), "{what} does not stop through estop_stop");
+        }
+        assert_eq!(enforce.matches("authority_frame(azos_behavior::companion_protocol::PKT_ESTOP").count(), 2,
+                   "the UART line's legacy readers hand PKT_ESTOP to the companion's handler");
+        for (what, src) in [("estop_in.rs", ingress), ("frames.rs", frames), ("kill-switch", switch)] {
+            assert!(!src.contains("latch_and_stop();"), "{what} latches around the one rule");
+        }
+        let ring3 = gate.split("fn ring3_estop()").nth(1).and_then(|b| b.split("\n    }\n").next()).unwrap();
+        assert!(!ring3.contains("latch_and_stop()") && !ring3.contains("estop_is_active()"));
+    }
+}

@@ -30,6 +30,9 @@ spec-commit-drops-late-canary = []
 # of the TCP-independent e-stop ingress (`estop_ingress.rs`). Off: the module is
 # not linked.
 estop-ingress = []
+# Gate canary only (host suites `actuation-tests`, `behavior-tests`): a stop on a
+# held latch neither arms it again nor records (estop.rs `estop_stop`).
+estop-restop-no-bump-canary = []
 # Gate canaries only (host suite `actuation-tests`), each one puts one check of
 # the ingress back: any tag is accepted; the release ignores the arming; the
 # release nonce floor is not enforced; the sequence floor is not enforced; a

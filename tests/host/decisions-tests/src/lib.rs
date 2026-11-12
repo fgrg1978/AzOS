@@ -757,6 +757,7 @@ mod tests {
             (Rule::ReclaimSkip, 96, "reclaim-skip"),
             (Rule::PinRestore, 97, "pin-restore"),
             (Rule::EstopIngress, 99, "estop-ingress"),
+            (Rule::EstopRestop, 100, "estop-restop"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {

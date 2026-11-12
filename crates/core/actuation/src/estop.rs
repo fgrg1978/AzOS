@@ -144,6 +144,29 @@ pub fn latch_and_stop() {
     crate::providers::stop_all();
 }
 
+/// A stop source asks for the stop: the one rule every operator stop follows
+/// (the AZES ingress on each transport, the dead-man, the companion link's
+/// `PKT_ESTOP` over TCP or the UART line, ring 3, the GPIO kill switch).
+/// The latch is taken and the stop work runs, and a stop on a latch that
+/// already holds arms it again: the arming moves on, so a release prepared
+/// before this stop no longer matches ([`estop_release_if`], the ingress's
+/// arming check), and a `Rule::EstopRestop` record says who stopped again
+/// and why. `source` is the `SAFETY_ESTOP` action code the source writes
+/// when it latches first, `reason` that record's detail. `true` when the
+/// latch was not held: the caller writes its own durable record then.
+pub fn estop_stop(source: u8, reason: u32) -> bool {
+    let held = ESTOP_STATE.load(Ordering::Acquire) & 1 != 0;
+    if held && cfg!(feature = "estop-restop-no-bump-canary") {
+        return false;
+    }
+    latch_and_stop();
+    if held {
+        azos_decision::record(azos_decision::Rule::EstopRestop, azos_decision::Verdict::Admit, source as u32,
+                              [(ESTOP_STATE.load(Ordering::Acquire) >> 1) as u64, reason as u64, 0]);
+    }
+    !held
+}
+
 /// Refused e-stop clears since the latch last armed — see
 /// [`note_refused_estop_clear`].
 static ESTOP_REFUSED_CLEARS: core::sync::atomic::AtomicU32 =

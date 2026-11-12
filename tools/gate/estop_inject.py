@@ -27,7 +27,9 @@ record, `--device-id`; the all-zero id of a development image without one).
      receive slots: STOP frames for another boot id, and STOP frames that pass
      every check before the tag and fail the tag. The station keeps its
      heartbeats and sends its STOP into the flood: STATUS must turn latched
-     with the dead-man not fired.
+     with the dead-man not fired;
+  3. STOPs on the held latch: STATUS must show the arming moved on (a
+     release for the previous arming is no longer valid).
 
 Exit 0 and `estop-inject: PASS` only when every step saw what it waits for.
 Frame layout: rfcs/design-estop-without-tcp.md section 3; the kernel side is
@@ -222,6 +224,15 @@ def flood(st, fail, fresh_heartbeat):
         return fail("the robot latched, but by its dead-man, not by the station's STOP")
     print(f"estop-inject: the station's STOP latched behind a flood of {sent} frames, "
           f"{(time.monotonic() - first_stop) * 1000:.0f} ms after its first STOP")
+    held = st.status["arming"]
+    end = time.monotonic() + 3.0
+    while time.monotonic() < end and st.status["arming"] == held:
+        st.send(st.frame(STOP, held, reason=0x34))
+        fresh_heartbeat()
+        st.poll(time.monotonic() + 0.3)
+    if st.status["arming"] <= held:
+        return fail(f"a STOP on the held latch did not arm it again (arming {held} -> {st.status['arming']})")
+    print(f"estop-inject: a STOP on the held latch armed it again ({held} -> {st.status['arming']})")
     print("estop-inject: PASS")
     return 0
 

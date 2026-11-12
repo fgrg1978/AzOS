@@ -25,6 +25,8 @@ default = ["effect-leases", "estop-ingress"]
 effect-leases = []
 # lease.rs: a lapsed lease is never fired. A known value, off unless the canary row builds with it.
 lease-never-expires-canary = []
+# estop.rs: a stop on a held latch neither arms it again nor records.
+estop-restop-no-bump-canary = []
 # Kconfig ESTOP_INGRESS: the AZES parser (estop_ingress.rs). On by default so the
 # suite covers it; `--no-default-features` is the build without the option.
 estop-ingress = []

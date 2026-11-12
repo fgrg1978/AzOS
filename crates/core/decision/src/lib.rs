@@ -440,6 +440,10 @@ pub enum Rule {
     /// latched, denied by the operator's warrant or raced by a new latch, or refused until the v3
     /// warrant signs the arming; a full receive ring, no key, no entropy for the boot id.
     EstopIngress,
+    /// A stop source stopped again while the e-stop latch already held
+    /// (`azos_actuation::estop::estop_stop`): the arming moved on, so a release prepared for the
+    /// previous one is refused.
+    EstopRestop,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -1613,6 +1617,16 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["why", "ordinal", "detail"],
         rejected_if_yes: "-",
         rejected_if_no: "act on it: an unauthenticated, replayed or stale frame would stop or release the machine",
+    },
+    RuleInfo {
+        // The subject is the source's `SAFETY_ESTOP` action code (0 the companion's PKT_ESTOP, 2 the
+        // GPIO kill switch, the ring-3 code, 19 an AZES frame, 20 the dead-man); `arming` the latch's
+        // arming after the stop, `reason` that source's detail.
+        name: "estop-restop",
+        subject: "source",
+        fields: ["arming", "reason", "-"],
+        rejected_if_yes: "-",
+        rejected_if_no: "keep the arming: a release signed before this stop would still clear the latch",
     },
 ];
 
