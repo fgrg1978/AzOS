@@ -40,9 +40,10 @@ Source: `crates/domains/robot/safety-core/src/txn.rs`, `crates/domains/robot/saf
 
 **Checkpoint.** One slot holds the armed task's id, a stack pointer and a
 program counter. It belongs to the task, not to a CPU: a fault of any other
-task is never restarted on the control task's stack. `rt_motor_task` arms it at the top of the task, before its loop, with
-`txn_arm(azos_sched::current_task_stack_top(), rt_motor_task as usize)`: the
-task's clean stack top and its own entry address.
+task is never restarted on the control task's stack. `rt_motor_task` arms it
+at the top of the task, before its loop, with `txn_arm`, passing the task's
+clean stack top (`azos_sched::current_task_stack_top()`) and its own entry
+address.
 
 **Rollback.** The ISA's trap entry calls `txn_try_rollback` before its generic
 policy. If the fault is whitelisted, was taken by the armed task in kernel mode
@@ -60,8 +61,9 @@ restart: a `[TXN]` console line and a `SAFETY_TXN_ROLLBACK` record, written
 from task context (the trap writes none).
 
 **Stopping.** `motor_cmd_zero` is one atomic `fetch_max` of a timestamp
-(`MOTOR_ZERO_AT`, in `crates/domains/robot/robot/src/lib.rs`); a command published after it overrides it, and the reader
-(`motor_cmd_read`) resolves the two. It takes no lock, so it is safe from trap
+(`MOTOR_ZERO_AT`, in `crates/domains/robot/robot/src/lib.rs`); a command
+published after it overrides it, and the reader (`motor_cmd_read`) resolves
+the two. It takes no lock, so it is safe from trap
 context on any hart. The stop takes effect on the next control tick of the
 restarted task. A duty already written to the PWM peripheral by an earlier
 command stays on the wire until then. There is no tick-local staging of the
@@ -102,7 +104,7 @@ computation (`TICK_STATE` and `PID_CONTROLLERS` in
 is held would leak the guard, and the next acquire would deadlock. This is safe
 only because the whitelist is misaligned load and store alone and the tick
 touches only aligned, typed data, so no whitelisted fault is reachable inside a
-locked region.  This
+locked region. This
 is a precondition, not a property the mechanism checks. Widening the whitelist,
 or adding a raw unaligned access to the tick, requires auditing every lock held
 in the armed region.
@@ -116,10 +118,8 @@ Source: `crates/domains/robot/safety-core/src/txn.rs`, `crates/domains/robot/saf
 * The recoverable set is a policy, and getting it wrong in either direction has
   a cost: too narrow and a survivable fault halts the machine, too wide and a
   real defect is hidden. Illegal instruction and page faults are outside it.
-* Only the motor control task is covered. The flight control task has no
-  checkpoint.
-* The checkpoint table has `MAX_TXN_HARTS` (8) slots. On a hart with a higher
-  index `txn_arm` stores nothing and a fault takes the fatal path.
+* The checkpoint is one slot, so one task is covered: the motor control task.
+  The flight control task has no checkpoint.
 * The trap-handler hook is permanent surface in the most safety-critical code.
   It is reachable only with the checkpoint armed and a whitelisted cause, and
   with the option off it is compiled out.
