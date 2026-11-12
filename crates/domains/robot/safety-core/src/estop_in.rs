@@ -14,6 +14,8 @@
 //! (Kconfig `ESTOP_DEADMAN_*`); STATUS goes out on every transport. A refusal
 //! is a `Rule::EstopIngress` record, the 1st, 10th, 100th... of each code.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use azos_actuation::estop_ingress::{self as az, refusal, Ingress, Judge, Verdicts, View};
 use azos_sync::SpinLock;
 
@@ -339,13 +341,17 @@ fn tick(now: u64) {
         rx.lane(0).publish(filter, lane_peers.0);
         rx.lane(1).publish(filter, lane_peers.1);
     }
-    act(&out, deadman, now);
+    act(&out, deadman, word >> 1, now);
     if let Some(frame) = status {
         send_status(&frame, peers);
     }
 }
 
-fn act(out: &Verdicts<Src>, deadman: bool, now: u64) {
+/// The arming a verified STOP on a held latch was last said for: once per
+/// arming, so a stream of them is not a stream of lines.
+static HELD_SAID: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn act(out: &Verdicts<Src>, deadman: bool, arming: u32, now: u64) {
     use azos_actuation::logger::{log_safety_violation_durable, SAFETY_ESTOP};
     use azos_actuation::estop as e;
     if let Some((src, reason)) = out.stop {
@@ -354,6 +360,8 @@ fn act(out: &Verdicts<Src>, deadman: bool, now: u64) {
             azos_drv_sys::kwarn!("[ESTOP-IN] STOP frame verified ({:?}) — motors stopped", src);
             let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_REMOTE_FRAME,
                 (az::Source::transport(&src) << 8) | reason as u32);
+        } else if HELD_SAID.swap(arming, Ordering::Relaxed) != arming {
+            azos_drv_sys::kwarn!("[ESTOP-IN] STOP frame verified ({:?}); the latch already holds", src);
         }
     }
     if deadman {
