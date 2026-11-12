@@ -483,9 +483,9 @@ azos_ktest::ktest_late! {
         // The server runs above the test runner (and every fair task) once it is no
         // longer on the root's reservation: at the runner's priority it would wait for
         // the runner's sleep.
-        azos_sched::task_create_affinity("r1-bud-srv", bud_server, 0, BUD_SERVER_PRIO, 0);
+        azos_sched::task_create_affinity("r1-bud-srv", bud_server, 0, BUD_SERVER_PRIO, -1);
         crate::ktest::wait("the server never claimed its endpoint", || BUD_READY.load(Ordering::Acquire))?;
-        azos_sched::task_create_affinity("r1-bud-root", bud_root, 0, PRIO, 0);
+        azos_sched::task_create_affinity("r1-bud-root", bud_root, 0, PRIO, -1);
         crate::ktest::wait("the call was never answered", || BUD_RC.load(Ordering::Acquire) != NOT_YET)?;
         match BUD_RC.load(Ordering::Acquire) {
             0 => {}
@@ -714,12 +714,12 @@ fn dm_loop(_: usize) {
 azos_ktest::ktest_late! {
     fn ipc_chain_demonstrator() {
         deterministic_clock()?;
-        azos_sched::task_create_affinity("r1-dm-act", dm_act, 0, BUD_SERVER_PRIO, 0);
+        azos_sched::task_create_affinity("r1-dm-act", dm_act, 0, BUD_SERVER_PRIO, -1);
         crate::ktest::wait("the actuator never claimed its endpoint", || DM_ACT_READY.load(Ordering::Acquire))?;
-        azos_sched::task_create_affinity("r1-dm-filter", dm_filter, 0, BUD_SERVER_PRIO, 0);
+        azos_sched::task_create_affinity("r1-dm-filter", dm_filter, 0, BUD_SERVER_PRIO, -1);
         crate::ktest::wait("the filter never claimed its endpoint", || DM_FILTER_READY.load(Ordering::Acquire))?;
-        azos_sched::task_create_affinity("r1-dm-flood", dm_flood, 0, PRIO + 2, 0);
-        azos_sched::task_create_affinity("r1-dm-loop", dm_loop, 0, PRIO, 0);
+        azos_sched::task_create_affinity("r1-dm-flood", dm_flood, 0, PRIO + 2, -1);
+        azos_sched::task_create_affinity("r1-dm-loop", dm_loop, 0, PRIO, -1);
         crate::ktest::wait("the loop never finished its periods", || DM_LOOP_DONE.load(Ordering::Acquire))?;
         DM_STOP.store(true, Ordering::Release);
         match DM_LOOP_RC.load(Ordering::Acquire) {
