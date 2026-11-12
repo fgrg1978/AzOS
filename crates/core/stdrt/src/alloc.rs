@@ -32,8 +32,8 @@ impl Sys for NativeSys {
     }
 
     fn note(&mut self, msg: &[u8]) {
-        let _ = crate::console::write(2, msg);
-        let _ = crate::console::write(2, b"\n");
+        let _ = crate::console::write(crate::start::Role::Log, msg);
+        let _ = crate::console::write(crate::start::Role::Log, b"\n");
     }
 
     fn fault(&mut self, kind: Fault, addr: usize) -> ! {

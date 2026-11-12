@@ -2,11 +2,41 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The parts of the platform layer that are arithmetic on bytes: path
 //! normalisation, the wait status of an exit code, `dirent` records, the string
-//! blobs of a spawn request, the futex timeout and the errno of a native status.
-//! No relibc type and no call, so the host tests (tests/host/relibc-azos-tests)
-//! include this file as it is.
+//! blobs and the lend roles of a spawn request, the futex timeout and the errno
+//! of a native status. No relibc type and no call, so the host tests
+//! (tests/host/relibc-azos-tests) include this file as it is.
 
 use alloc::{boxed::Box, vec::Vec};
+use azos_abi::ushell::Role;
+
+// ── a child's descriptors ────────────────────────────────────────────────────
+
+/// What a child's descriptor `fd` becomes in a spawn's lend list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildFd {
+    /// A handle on it is lent as this role (`Role::from_linux_fd`).
+    Role(Role),
+    /// The console on 0: console input lent (`SPAWN_F_CONSOLE_IN`).
+    ConsoleIn,
+    /// The console on 1 or 2, or beyond: the console lent (`Role::Console`),
+    /// once however many descriptors it is on.
+    Console,
+}
+
+/// The lend entry the child's descriptor `fd` asks for, `console` saying
+/// whether it is the console; `None` past the descriptors a spawn can hand
+/// over (a `Grant` for every one above 2).
+pub fn child_fd(fd: usize, console: bool) -> Option<ChildFd> {
+    let role = Role::from_linux_fd(fd)?;
+    Some(match (console, role) {
+        (false, r) => ChildFd::Role(r),
+        (true, Role::In) => ChildFd::ConsoleIn,
+        (true, _) => ChildFd::Console,
+    })
+}
+
+/// How many descriptors a spawn can hand a child: 0..=2 and the grants.
+pub const CHILD_FDS: usize = 3 + azos_abi::ushell::ROLE_GRANTS as usize;
 
 // ── paths ────────────────────────────────────────────────────────────────────
 

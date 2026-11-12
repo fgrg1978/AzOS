@@ -6,15 +6,17 @@
 //!
 //! There is no `fork` and no `exec` on the native ABI: a program is created by
 //! spawning an image, which `SpawnReq` describes completely (arguments,
-//! environment, working directory and the descriptors the child starts with).
+//! environment, working directory and what the child is lent, by role: the
+//! descriptors a C child starts with are `pure::child_fd`'s roles, numbered
+//! back by the child's runtime).
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicU32;
 
 use azos_abi::{
     ushell::{
-        Move, SpawnReq, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_ARGC_MAX, SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENVC_MAX,
-        SPAWN_ENV_MAX, SPAWN_F_DOMAIN_CAP, SPAWN_MAX_MOVES, SPAWN_REQ_VERSION, STARTUP_FDS,
+        Move, SpawnReq, SPAWN_ARGC_MAX, SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENVC_MAX, SPAWN_ENV_MAX,
+        SPAWN_F_CONSOLE_IN, SPAWN_F_DOMAIN_CAP, SPAWN_MAX_MOVES, SPAWN_REQ_VERSION,
     },
 };
 
@@ -212,7 +214,7 @@ pub(crate) unsafe fn spawn(
                     // one is the caller's (the child inherits those too, but
                     // only 0..=7 can be handed over).
                     let file = match usize::try_from(from) {
-                        Ok(f) if f < STARTUP_FDS => child[f].clone().ok_or(Errno(EBADF))?,
+                        Ok(f) if f < child.len() => child[f].clone().ok_or(Errno(EBADF))?,
                         _ => fdtab::get(from)?,
                     };
                     child[to] = Some(file);
@@ -241,22 +243,38 @@ pub(crate) unsafe fn spawn(
         ..SpawnReq::default()
     };
     let mut moved: Vec<Arc<OpenFile>> = Vec::new();
-    // The pipe ends the child gets, with the region capability the move list
+    // The pipe ends the child gets, with the region capability the lend list
     // names (the kernel counts the ends for the child in the spawn).
     let mut pipes: Vec<(Arc<OpenFile>, u32)> = Vec::new();
+    let mut console = false;
     for (fd, f) in child.iter().enumerate() {
         let Some(f) = f else { continue };
+        // A directory is a path here, not a handle a child can be given.
+        if f.kind == Kind::Dir {
+            continue;
+        }
+        let role = match pure::child_fd(fd, f.kind == Kind::Console) {
+            Some(pure::ChildFd::Role(r)) => r,
+            Some(pure::ChildFd::ConsoleIn) => {
+                req.flags |= SPAWN_F_CONSOLE_IN;
+                continue;
+            }
+            Some(pure::ChildFd::Console) => {
+                console = true;
+                continue;
+            }
+            None => continue,
+        };
         let handle = match f.kind {
-            Kind::Console => MOVE_CONSOLE,
             Kind::File => f.handle,
             // A pipe end is shared, not moved: the region's capability goes in
             // the list (the kernel derives a copy) and this process keeps its
-            // own end. The child's position names the end it gets, so a read
-            // end may only go to fd 0 and a write end to the others.
+            // own end. The role names the end it gets (`Role::reads`), so a
+            // read end may only go as `In` and a write end as the others.
             Kind::Pipe => {
                 use azos_libsys::pipe::End;
-                match (azos_libsys::pipe::end_of(f.handle), fd) {
-                    (Some(End::Read), 0) | (Some(End::Write), 1..) => {}
+                match (azos_libsys::pipe::end_of(f.handle), role.reads()) {
+                    (Some(End::Read), true) | (Some(End::Write), false) => {}
                     (Some(_), _) => return Err(Errno(EINVAL)),
                     (None, _) => return Err(Errno(EBADF)),
                 }
@@ -271,17 +289,23 @@ pub(crate) unsafe fn spawn(
                     },
                 }
             }
-            // A directory is a path here, not a handle a child can be given.
-            Kind::Dir => continue,
+            Kind::Console | Kind::Dir => continue,
         };
         if req.nmoves as usize == SPAWN_MAX_MOVES {
             return Err(Errno(EMFILE));
         }
-        req.moves[req.nmoves as usize] = Move { child_fd: fd as u32, handle, perms: 0, kind: MOVE_KIND_FD };
+        req.moves[req.nmoves as usize] = Move::handle(role, handle);
         req.nmoves += 1;
-        if handle != MOVE_CONSOLE && f.kind == Kind::File && !moved.iter().any(|m| Arc::ptr_eq(m, f)) {
+        if f.kind == Kind::File && !moved.iter().any(|m| Arc::ptr_eq(m, f)) {
             moved.push(f.clone());
         }
+    }
+    if console {
+        if req.nmoves as usize == SPAWN_MAX_MOVES {
+            return Err(Errno(EMFILE));
+        }
+        req.moves[req.nmoves as usize] = Move::console();
+        req.nmoves += 1;
     }
 
     let tid = check(azos_libsys::spawn_ex(&image, Some(&mut req)))?;
@@ -298,7 +322,7 @@ pub(crate) unsafe fn spawn(
     Ok(tid as pid_t)
 }
 
-/// The child fd a file action names: only 0..=7 reach a child.
+/// The child fd a file action names: only the ones a role numbers reach a child.
 fn child_slot(fd: c_int) -> Result<usize> {
-    usize::try_from(fd).ok().filter(|&f| f < STARTUP_FDS).ok_or(Errno(EMFILE))
+    usize::try_from(fd).ok().filter(|&f| f < pure::CHILD_FDS).ok_or(Errno(EMFILE))
 }

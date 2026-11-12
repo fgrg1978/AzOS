@@ -145,8 +145,9 @@ descriptors (`Role::linux_fd`: `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n;
 was lent and no handle took the role, and 0 the console when input was
 lent), in the in-kernel personality, the ring-3 runtime and relibc. The
 fd-numbered calls `libsys` still offers read the same numbering from the
-roles until they leave the crate for the C runtime; without a startup block
-fds 1 and 2 are the console and the rest are closed.
+roles until they leave the crate for the C runtime. Without a startup block
+(a program the kernel starts with no request) the console alone is lent, in
+`libsys` (fds 1 and 2) and in `stdrt` (`start::role`) alike.
 
 ### 3.5 Flags
 

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The standard streams: fds 0..2 of the startup block, which are the console
-//! or handles the spawner passed. A closed stream reads as the end of input and
-//! swallows output, as an unconnected one does elsewhere.
+//! The standard streams: the `In`, `Out` and `Log` roles of the startup block,
+//! handles the spawner lent or the console. A stream not lent reads as the end
+//! of input and swallows output, as an unconnected one does elsewhere.
 
 use crate::io;
 use crate::sys::map_native_error;
 use azos_stdrt::console::{self, E_BADF};
+use azos_stdrt::start::Role;
 
 pub const STDIN_BUF_SIZE: usize = crate::sys::io::DEFAULT_BUF_SIZE;
 
@@ -32,8 +33,8 @@ impl Stderr {
     }
 }
 
-fn write_fd(fd: u64, buf: &[u8]) -> io::Result<usize> {
-    match console::write(fd, buf) {
+fn write_role(out: Role, buf: &[u8]) -> io::Result<usize> {
+    match console::write(out, buf) {
         n if n >= 0 => Ok(n as usize),
         E_BADF => Ok(buf.len()),
         e => Err(map_native_error(e)),
@@ -42,7 +43,7 @@ fn write_fd(fd: u64, buf: &[u8]) -> io::Result<usize> {
 
 impl io::Read for Stdin {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match console::read(0, buf) {
+        match console::read(buf) {
             n if n >= 0 => Ok(n as usize),
             E_BADF => Ok(0),
             e => Err(map_native_error(e)),
@@ -52,7 +53,7 @@ impl io::Read for Stdin {
 
 impl io::Write for Stdout {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        write_fd(1, buf)
+        write_role(Role::Out, buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -62,7 +63,7 @@ impl io::Write for Stdout {
 
 impl io::Write for Stderr {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        write_fd(2, buf)
+        write_role(Role::Log, buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {

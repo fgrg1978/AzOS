@@ -303,3 +303,32 @@ mod tests {
         assert_eq!(azos_linux_abi::read_from_native(Status::Eof.to_syscall_ret(), 5), 0);
     }
 }
+
+/// The lend list a C child's descriptors ask for: where the C runtime's
+/// numbers become roles (and back, in `fdtab::init_stdio`).
+#[cfg(test)]
+mod child_roles {
+    use crate::pure::{child_fd, ChildFd, CHILD_FDS};
+    use azos_abi::ushell::Role;
+
+    /// **Canary.** Map descriptor 0 with the console to `Console` instead of
+    /// `ConsoleIn`: a child that should read the terminal gets only the
+    /// console's write streams, and the first assertion goes red.
+    #[test]
+    fn descriptors_become_roles_and_the_console_becomes_a_lend_or_a_flag() {
+        assert_eq!(child_fd(0, true), Some(ChildFd::ConsoleIn));
+        assert_eq!(child_fd(1, true), Some(ChildFd::Console));
+        assert_eq!(child_fd(2, true), Some(ChildFd::Console));
+        assert_eq!(child_fd(5, true), Some(ChildFd::Console));
+        assert_eq!(child_fd(0, false), Some(ChildFd::Role(Role::In)));
+        assert_eq!(child_fd(1, false), Some(ChildFd::Role(Role::Out)));
+        assert_eq!(child_fd(2, false), Some(ChildFd::Role(Role::Log)));
+        assert_eq!(child_fd(3, false), Some(ChildFd::Role(Role::Grant(0))));
+        assert_eq!(child_fd(CHILD_FDS - 1, false), Some(ChildFd::Role(Role::Grant(7))));
+        assert_eq!(child_fd(CHILD_FDS, false), None, "past the last grant nothing is handed over");
+        for fd in 0..CHILD_FDS {
+            let Some(ChildFd::Role(r)) = child_fd(fd, false) else { panic!("fd {fd}") };
+            assert_eq!(r.linux_fd(), Some(fd), "the runtime numbers it back");
+        }
+    }
+}

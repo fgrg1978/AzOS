@@ -15,10 +15,11 @@ compile_error!("stdrt start: no entry stub for this ISA: a new ISA names its `_a
 
 use core::cell::UnsafeCell;
 
-use crate::pure::{cstr_at, env_lookup, FdEntry, FdTable};
+use crate::pure::{cstr_at, env_lookup};
 use crate::sys::{self, syscall6};
 use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, SYS_CAP_INFO, SYS_EXIT, SYS_GETPID};
 use azos_abi::ushell::{StartupBlock, STARTUP_BLOCK_SIZE};
+pub use azos_abi::ushell::Role;
 
 // The kernel starts an x86_64 image with rsp 16-byte aligned, and a function
 // expects rsp + 8 aligned (a `call` pushed its return address): realign and
@@ -77,7 +78,6 @@ static ABI_NOTE: AbiNote = AbiNote {
 };
 
 struct State {
-    fds: FdTable,
     block: Option<StartupBlock>,
 }
 
@@ -86,7 +86,7 @@ struct Cell(UnsafeCell<State>);
 // thread exists; read-only afterwards.
 unsafe impl Sync for Cell {}
 
-static STATE: Cell = Cell(UnsafeCell::new(State { fds: FdTable::new(), block: None }));
+static STATE: Cell = Cell(UnsafeCell::new(State { block: None }));
 
 fn state() -> &'static State {
     // SAFETY: see `Cell`.
@@ -111,7 +111,7 @@ extern "C" fn azos_start(_a0: usize, a1: usize) -> ! {
 }
 
 /// Read the startup block at `a1`; 0, or a block that does not validate,
-/// leaves the defaults (no arguments; fds 1 and 2 the console).
+/// leaves the defaults (no arguments, nothing lent).
 fn init(a1: usize) {
     if a1 == 0 || a1 % 8 != 0 {
         return;
@@ -122,7 +122,6 @@ fn init(a1: usize) {
     let Some(sb) = StartupBlock::from_bytes(raw).filter(|b| b.validate()) else { return };
     // SAFETY: before `main`; see `Cell`.
     let st = unsafe { &mut *STATE.0.get() };
-    st.fds = FdTable::fd_table_from_roles(&sb.roles);
     st.block = Some(sb);
 }
 
@@ -183,9 +182,25 @@ pub fn cwd() -> &'static [u8] {
     }
 }
 
-/// What small fd `fd` (0..8) is.
-pub fn fd(fd: u64) -> FdEntry {
-    state().fds.fd_slot(fd)
+/// What the spawner lent this program as a role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lent {
+    /// The console ([`Role::Console`]): no handle, the row's console.
+    Console,
+    /// A capability handle in this program's table (a file, a pipe's region,
+    /// the terminal the shell lent the job).
+    Handle(u32),
+}
+
+/// What was lent as `role`, by its word, wherever the block's slot sits;
+/// `None` for a role not lent. Without a block (a program the kernel starts
+/// with no request) the console alone is lent: the rule `libsys` keeps.
+pub fn role(role: Role) -> Option<Lent> {
+    let Some(b) = state().block else {
+        return (role == Role::Console).then_some(Lent::Console);
+    };
+    let e = b.role(role)?;
+    Some(if e.handle == 0 { Lent::Console } else { Lent::Handle(e.handle) })
 }
 
 /// This task's handle of kind `kind` (`azos_abi::cap::ty`), resource index

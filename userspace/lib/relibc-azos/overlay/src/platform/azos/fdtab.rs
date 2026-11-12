@@ -14,7 +14,7 @@
 //! reaches the kernel (`SYS_CAP_CLOSE`), because the kernel has no `dup` of a
 //! file handle.
 //!
-//! A handle moved into a spawned child (`SYS_SPAWN_EX`'s move list) is gone
+//! A handle moved into a spawned child (`SYS_SPAWN_EX`'s lend list) is gone
 //! from this process: the `OpenFile` is marked `gone` and never closes it.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -238,62 +238,61 @@ pub(crate) fn pipe2(mut fildes: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
     Ok(())
 }
 
-/// Fill descriptors 0..8 from what the spawner gave (`libsys` read the startup
-/// block): the console, or a handle of a file, or a pipe end (a token: `libsys`
-/// adopted the region the spawner shared). Without a block fd 1 and 2 are the
-/// console, as for every native program. Two fds naming one handle (`2>&1`)
-/// share one description, so closing one does not close what the other uses.
+/// Fill the descriptors from the roles the spawner lent (`libsys` read the
+/// startup block): `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n, each a handle
+/// of a file or a pipe end (a token: `libsys` adopted the region the spawner
+/// shared); 1 and 2 the console where it was lent and no handle took the
+/// role. 0 is never the console: a C program reads its input from what it
+/// was lent as `In`, or has none. Two roles naming one handle (`2>&1`) share
+/// one description, so closing one does not close what the other uses.
 pub(crate) fn init_stdio() {
-    use azos_libsys::{cap_info, fd_get, pipe, FdEntry, STDERR, STDOUT};
+    use azos_libsys::roles::{role, Lent, Role};
+    use azos_libsys::{cap_info, pipe, STDERR, STDOUT};
+    let console = role(Role::Console).is_some();
     let mut seen: Vec<(u32, Arc<OpenFile>)> = Vec::new();
-    for fd in 0..azos_libsys::FD_TABLE_LEN as u64 {
-        let file = match fd_get(fd) {
-            FdEntry::Closed => continue,
-            FdEntry::Console => {
-                // The console has no read (`libsys`): input is its wait op,
-                // taken only on fd 0.
-                let (stream, status) = match fd {
-                    0 => (STDIN_STREAM, O_RDONLY),
-                    2 => (STDERR as u32, O_WRONLY),
-                    _ => (STDOUT as u32, O_WRONLY),
-                };
-                OpenFile::new(Kind::Console, stream, None, status)
+    for fd in 0..super::pure::CHILD_FDS {
+        let Some(r) = Role::from_linux_fd(fd) else { continue };
+        let file = match role(r).map(|l| l.what) {
+            None if console && matches!(r, Role::Out | Role::Log) => {
+                // The console has no read (`libsys`): its streams are writes.
+                let stream = if r == Role::Log { STDERR } else { STDOUT };
+                OpenFile::new(Kind::Console, stream as u32, None, O_WRONLY)
             }
-            FdEntry::Handle(h) => {
+            None | Some(Lent::Console) => continue,
+            Some(Lent::Pipe(tok)) => {
+                let status = match pipe::end_of(tok) {
+                    Some(azos_libsys::pipe::End::Read) => O_RDONLY,
+                    _ => O_WRONLY,
+                };
+                OpenFile::new(Kind::Pipe, tok, None, status)
+            }
+            Some(Lent::Handle(h)) => {
                 if let Some((_, f)) = seen.iter().find(|(k, _)| *k == h) {
                     f.clone()
                 } else {
-                    let f = if pipe::is_token(h) {
-                        let status = match pipe::end_of(h) {
-                            Some(azos_libsys::pipe::End::Read) => O_RDONLY,
-                            _ => O_WRONLY,
-                        };
-                        OpenFile::new(Kind::Pipe, h, None, status)
-                    } else {
-                        let Ok(info) = cap_info(h) else { continue };
-                        let read = info.rights & 1 != 0;
-                        let write = info.rights & 2 != 0;
-                        let status = match (read, write) {
-                            (true, true) => O_RDWR,
-                            (false, true) => O_WRONLY,
-                            _ => O_RDONLY,
-                        };
-                        OpenFile::new(Kind::File, h, None, status)
+                    let Ok(info) = cap_info(h) else { continue };
+                    let read = info.rights & 1 != 0;
+                    let write = info.rights & 2 != 0;
+                    let status = match (read, write) {
+                        (true, true) => O_RDWR,
+                        (false, true) => O_WRONLY,
+                        _ => O_RDONLY,
                     };
+                    let f = OpenFile::new(Kind::File, h, None, status);
                     seen.push((h, f.clone()));
                     f
                 }
             }
         };
-        TABLE.lock()[fd as usize] = Some(Slot { file, cloexec: false });
+        TABLE.lock()[fd] = Some(Slot { file, cloexec: false });
     }
 }
 
-/// The child's view of this table for a spawn: for each of fds 0..8 the
-/// description it would inherit (an entry without `FD_CLOEXEC`).
+/// The child's view of this table for a spawn: for each descriptor a role
+/// numbers, the description it would inherit (an entry without `FD_CLOEXEC`).
 pub(crate) fn inheritable() -> Vec<Option<Arc<OpenFile>>> {
     let t = TABLE.lock();
-    (0..azos_libsys::FD_TABLE_LEN)
+    (0..super::pure::CHILD_FDS)
         .map(|i| t[i].as_ref().filter(|s| !s.cloexec).map(|s| s.file.clone()))
         .collect()
 }
