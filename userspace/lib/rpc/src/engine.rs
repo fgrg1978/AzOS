@@ -384,9 +384,10 @@ impl<H: Host, L: Link> Rpc<H, L> {
     ///
     /// Anyone can send a Hello, so what runs before the key agreement is cheap
     /// and bounded: a Hello of a node no class lists, one too short to be a
-    /// handshake message, one at or below the nonce already answered for the
-    /// same boot epoch (a captured Hello replayed), and any Hello while the
-    /// peer's last key agreement is younger than `rto` are dropped without it.
+    /// handshake message, one the peer's floor covers (a captured Hello
+    /// replayed), any Hello while the peer's last key agreement is younger than
+    /// `rto`, and every Hello once [`DH_FAIL_BUDGET`] agreements failed in this
+    /// `rto` are dropped without it.
     fn on_hello(&mut self, h: &Header, body: &[u8]) {
         // The higher node answers; a Hello from a higher node is not for us.
         if self.cfg.node <= h.node {
@@ -429,7 +430,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
         // The key agreements this costs are bounded without keying anything by the
         // frame's plaintext claims: one per peer per `rto` after a handshake that
         // verified (a captured Hello replayed), and a few per `rto` over every peer
-        // for the ones that did not. A forged frame never closes a listed peer's window.
+        // for the ones that did not. A forged frame does not close the window of the
+        // peer it names, but past the shared budget every Hello waits for the next
+        // `rto`, the genuine ones too.
         let window = self.cfg.rto_ns;
         let canary = cfg!(feature = "rpc-hello-rate-canary");
         let peer_busy = fi.is_some_and(|fi| {
