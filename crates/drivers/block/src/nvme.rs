@@ -131,6 +131,10 @@ const ADMIN_DEPTH: u16 = 8;
 const _: () = assert!(SLOTS >= 1 && SLOTS <= HW_TAGS_MAX && SLOTS < IO_DEPTH as usize);
 const _: () = assert!(MAXQ >= 1 && MAXQ <= 8);
 const _: () = assert!(SLOT_PAGES >= 1 && SLOT_PAGES <= 32);
+// Every page is one mapping in the function's DMA domain, which holds
+// `DMA_MAP_ENTRIES` of them (Kconfig; the default domain shares them with the
+// virtio devices): the whole set must fit, or bring-up ends with no disk.
+const _: () = assert!(MAX_PAGES <= azos_limits::DMA_MAP_ENTRIES as usize, "NVMe pages exceed DMA_MAP_ENTRIES");
 // One 4 KiB page holds the whole submission queue (64 B entries).
 const _: () = assert!(IO_DEPTH as usize * proto::SQE_BYTES <= PAGE);
 // A PRP list page holds PAGE / 8 entries; a slot needs SLOT_PAGES - 1.

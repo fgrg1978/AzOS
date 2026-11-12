@@ -1193,13 +1193,21 @@ endchoice
 config DMA_MAP_ENTRIES
     int "Live DMA mappings per domain"
     range 8 1024
+    default 512 if DRV_NVME && !HWCLASS_EMBEDDED
     default 128
     help
       Each static buffer a driver hands to a device is one mapping for the
       life of the kernel: virtio-blk takes 3 (headers, status bytes, staging
       buffers) plus its ring, virtio-net 3 plus 2 rings, rng and input about
-      2 each. The software-checked domain and every IOMMU domain keep this
-      many records. Cost: 24 bytes of .bss per record per domain.
+      2 each. NVMe maps every page it owns, one record each: 2 for the admin
+      queues, 2 per I/O queue pair (NVME_QUEUES) and, per command slot
+      (NVME_INFLIGHT), NVME_SLOT_KB / 4 bounce pages and a PRP list; the
+      defaults come to 78 and the largest settings to 282, which is why the
+      default is 512 with DRV_NVME (the build refuses a smaller value than
+      the driver needs). The software-checked domain, which every virtio-mmio
+      device and every function without a domain of its own shares, and every
+      IOMMU domain keep this many records. Cost: 24 bytes of .bss per record
+      per domain.
 
 config DMA_RING3_WITHOUT_IOMMU
     bool "Let ring 3 master the bus without an IOMMU (kernel-trust)"
