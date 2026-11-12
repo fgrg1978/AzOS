@@ -122,8 +122,14 @@ impl Host for Sys {
         // warrant's does: the ring is charged to this Domain for as long as any
         // copy lives, so a copy the holder keeps must not outlive its grant.
         // The replacement handle is the one given back.
-        let r = sys::cap_revoke(ring.handle);
-        let _ = sys::shm_release_typed(if r > 0 { r as u32 } else { ring.handle });
+        let left = match sys::Cap::<sys::targets::Shm>::from_raw(ring.handle) {
+            Some(mut c) => {
+                let _ = sys::caps::revoke(&mut c);
+                c.into_raw()
+            }
+            None => ring.handle,
+        };
+        let _ = sys::shm_release_typed(left);
     }
 
     fn derive_warrant(&mut self, generation: u32) -> Option<u32> {
@@ -133,9 +139,10 @@ impl Host for Sys {
 
     fn revoke(&mut self, warrant: u32) {
         // Everything derived from it is gone (the holder's copy); the
-        // replacement handle is not wanted either.
-        let r = sys::cap_revoke(warrant);
-        let _ = sys::close_typed(if r > 0 { r as u32 } else { warrant });
+        // replacement handle is not wanted either, and the drop closes it.
+        if let Some(mut w) = sys::Cap::<sys::targets::Endpoint>::from_raw(warrant) {
+            let _ = sys::caps::revoke(&mut w);
+        }
     }
 
     fn trusted_page(&mut self) -> Option<u32> {

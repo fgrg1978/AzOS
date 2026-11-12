@@ -177,7 +177,7 @@ pub extern "C" fn _start() -> ! {
             3 => sys::println(b"[rngdrv] fed the pool 3 times"),
             _ => {}
         }
-        let _ = sys::sleep_until_ns(sys::vdso_now_ns().saturating_add(period_ns));
+        let _ = sys::time::sleep_until(sys::vdso_now_ns().saturating_add(period_ns));
     }
 }
 

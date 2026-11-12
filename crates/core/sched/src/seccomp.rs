@@ -1375,14 +1375,15 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // (`SYS_THREAD_CREATE`, parked on a futex word the main thread bumps; the
     // ring doorbells are woken with `SYS_FUTEX_WAKE`) and the clock it paces
     // the pump with (`SYS_SLEEP_UNTIL`), and the pump's own deadline
-    // reservation (`SYS_SCHEDCTL`, on the row's `time` warrant). The two threads
+    // reservation (`SYS_SCHEDCTL`, on the row's `time` warrant, which it holds
+    // as a `Cap` and so may close: `SYS_CAP_CLOSE`). The two threads
     // share one lock, a futex word the one that finds it held sleeps on: no
     // `SYS_YIELD`, so no spin. No file, no network, no spawn, no console input.
     ImageProfile {
         image: "AUDIOD.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
-            SYS_CAP_INFO,
+            SYS_CAP_INFO, SYS_CAP_CLOSE,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL,
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
             SYS_THREAD_CREATE, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_SCHEDCTL,

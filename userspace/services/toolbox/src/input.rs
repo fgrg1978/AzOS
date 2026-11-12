@@ -211,8 +211,8 @@ fn watch(c: &mut Client) -> i32 {
             text(1, &[b"input: focus lost\n"]);
             return code;
         }
-        if let sys::SleepResult::Refused(rc) = sys::sleep_until_ns(sys::vdso_now_ns() + POLL_MS * 1_000_000) {
-            code = if rc == sys::E_INTR { 130 } else { 1 };
+        if sys::time::sleep_until(sys::vdso_now_ns() + POLL_MS * 1_000_000).is_err() {
+            code = 1;
             break;
         }
     }

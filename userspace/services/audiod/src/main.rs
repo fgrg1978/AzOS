@@ -288,15 +288,19 @@ fn say(parts: &[&[u8]]) {
 /// row's `time` warrant: 0, or the kernel's refusal (a negative errno; -1
 /// when the row grants no warrant).
 fn reserve_mixer_time() -> i64 {
-    let Some(warrant) = sys::dev::lookup(sys::dev::key::TIME, 0) else { return -1 };
-    sys::schedctl(
-        0,
-        sys::SCHEDCTL_CLASS_DL,
-        azos_limits::AUDIOD_PUMP_LEVEL as u32,
-        azos_limits::AUDIOD_PUMP_RUNTIME_US as u64,
-        azos_limits::AUDIOD_PUMP_PERIOD_US as u64,
-        warrant,
-    )
+    let Some(warrant) = sys::dev::lookup(sys::dev::key::TIME, 0).and_then(sys::Cap::<sys::targets::Endpoint>::from_raw)
+    else {
+        return -1;
+    };
+    let r = sys::sched::schedule(sys::sched::Class::Deadline {
+        prio: azos_limits::AUDIOD_PUMP_LEVEL as u32,
+        runtime_us: azos_limits::AUDIOD_PUMP_RUNTIME_US as u64,
+        period_us: azos_limits::AUDIOD_PUMP_PERIOD_US as u64,
+        warrant: warrant.as_ref(),
+    });
+    // The warrant stays in the table: the reservation is held under it.
+    let _ = warrant.into_raw();
+    r.map_or_else(|e| -i64::from(e.errno()), |()| 0)
 }
 
 /// The pump thread's stack.
@@ -332,7 +336,7 @@ extern "C" fn pump_thread(_: u64, _: u64, _: u64) -> ! {
             s.busy()
         });
         if busy {
-            let _ = sys::sleep_until_ns(sys::vdso_now_ns() + TICK_NS);
+            let _ = sys::time::sleep_until(sys::vdso_now_ns() + TICK_NS);
         } else {
             let _ = sys::futex_wait(&CHANGED, seen, IDLE_PARK_NS);
         }

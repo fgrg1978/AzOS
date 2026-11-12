@@ -249,7 +249,7 @@ pub fn run_scene() -> bool {
         match env.run_once(now) {
             None => break,
             Some(t) if !cfg!(feature = "tasks-clock-canary") && t > now => {
-                let _ = sys::sleep_until_ns(t.min(start + BUDGET_NS));
+                let _ = sys::time::sleep_until(t.min(start + BUDGET_NS));
             }
             Some(_) => {}
         }

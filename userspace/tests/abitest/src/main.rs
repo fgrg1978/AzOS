@@ -1269,11 +1269,16 @@ fn voluntary_switches() -> u64 {
     u64::from_le_bytes([ti[16], ti[17], ti[18], ti[19], ti[20], ti[21], ti[22], ti[23]])
 }
 
-fn sleep_rc(r: sys::SleepResult) -> isize {
+/// One exit-path counter, or its refusal as the negative errno the rows compare.
+fn exit_stat(which: u64) -> isize {
+    sys::domain::exit_stat(which).map_or_else(|e| -(e.errno() as isize), |n| n as isize)
+}
+
+fn sleep_rc(r: Result<sys::time::Sleep, sys::call_error::SleepError>) -> isize {
     match r {
-        sys::SleepResult::Slept => 0,
-        sys::SleepResult::Overrun => 1,
-        sys::SleepResult::Refused(rc) => rc,
+        Ok(sys::time::Sleep::Slept) => 0,
+        Ok(sys::time::Sleep::Overrun) => 1,
+        Err(e) => -(e.errno() as isize),
     }
 }
 
@@ -1326,9 +1331,9 @@ fn check_sleep_blocks() {
 
     // A deadline long past answers Overrun, without blocking.
     let v2 = voluntary_switches();
-    let r = sys::sleep_until_ns(1);
+    let r = sys::time::sleep_until(1);
     let v3 = voluntary_switches();
-    report(b"sleep_until_ns(past) -> Overrun (1)", r == sys::SleepResult::Overrun, sleep_rc(r));
+    report(b"sleep_until_ns(past) -> Overrun (1)", r == Ok(sys::time::Sleep::Overrun), sleep_rc(r));
     report(b"sleep_until_ns(past) did not block: 0 voluntary switches",
            v3 == v2, v3.saturating_sub(v2) as isize);
 
@@ -1346,21 +1351,21 @@ fn check_sleep_blocks() {
     let v4 = voluntary_switches();
     let mut next = sys::vdso_now_ns().saturating_add(PERIOD_NS);
     for _ in 0..PERIODS {
-        let r = sys::sleep_until_ns(next);
+        let r = sys::time::sleep_until(next);
         let now = sys::vdso_now_ns();
-        last = (r == sys::SleepResult::Slept, now >= next);
+        last = (r == Ok(sys::time::Sleep::Slept), now >= next);
         let late = now.saturating_sub(next);
         if now < next {
             early += 1;
         }
         match r {
-            sys::SleepResult::Slept => {
+            Ok(sys::time::Sleep::Slept) => {
                 slept += 1;
                 last_wake_late = late;
             }
-            sys::SleepResult::Overrun => overrun += 1,
-            sys::SleepResult::Refused(rc) => {
-                refused = rc;
+            Ok(sys::time::Sleep::Overrun) => overrun += 1,
+            Err(e) => {
+                refused = -(e.errno() as isize);
                 break;
             }
         }
@@ -1374,9 +1379,9 @@ fn check_sleep_blocks() {
     // sleep itself is broken.
     if refused == 0 {
         let fresh = sys::vdso_now_ns().saturating_add(PERIOD_NS);
-        let r = sys::sleep_until_ns(fresh);
+        let r = sys::time::sleep_until(fresh);
         let now = sys::vdso_now_ns();
-        last = (r == sys::SleepResult::Slept, now >= fresh);
+        last = (r == Ok(sys::time::Sleep::Slept), now >= fresh);
         last_wake_late = now.saturating_sub(fresh);
     }
     let v5 = voluntary_switches();
@@ -1931,12 +1936,12 @@ fn storm_child(code: i32) -> (isize, isize, i32) {
 /// are non-zero.
 fn check_exit_storm() {
     use sys::{EXIT_STAT_EARLY_NOTICES, EXIT_STAT_EXIT_TEARDOWNS, EXIT_STAT_REUSE_TEARDOWNS};
-    let exits0 = sys::exit_stats(EXIT_STAT_EXIT_TEARDOWNS);
-    let reuse0 = sys::exit_stats(EXIT_STAT_REUSE_TEARDOWNS);
-    let early0 = sys::exit_stats(EXIT_STAT_EARLY_NOTICES);
+    let exits0 = exit_stat(EXIT_STAT_EXIT_TEARDOWNS);
+    let reuse0 = exit_stat(EXIT_STAT_REUSE_TEARDOWNS);
+    let early0 = exit_stat(EXIT_STAT_EARLY_NOTICES);
     expect_true(b"exit storm: DOMAIN_EXIT_STATS answers its three selectors",
                 exits0 >= 0 && reuse0 >= 0 && early0 >= 0);
-    expect_eq(b"exit storm: DOMAIN_EXIT_STATS(99) -> EINVAL", sys::exit_stats(99), -22);
+    expect_eq(b"exit storm: DOMAIN_EXIT_STATS(99) -> EINVAL", exit_stat(99), -22);
 
     // The first child of the image fills what stays resident after it (the
     // image's cached pages): that is not a leak, and it would show as a
@@ -1965,9 +1970,9 @@ fn check_exit_storm() {
         reaped += 1;
     }
 
-    let exits = sys::exit_stats(EXIT_STAT_EXIT_TEARDOWNS) - exits0;
-    let reuse = sys::exit_stats(EXIT_STAT_REUSE_TEARDOWNS) - reuse0;
-    let early = sys::exit_stats(EXIT_STAT_EARLY_NOTICES) - early0;
+    let exits = exit_stat(EXIT_STAT_EXIT_TEARDOWNS) - exits0;
+    let reuse = exit_stat(EXIT_STAT_REUSE_TEARDOWNS) - reuse0;
+    let early = exit_stat(EXIT_STAT_EARLY_NOTICES) - early0;
     out(b"[ABITEST] exit storm: spawns=");
     print_i(spawned as isize);
     out(b" reaped=");
@@ -2015,8 +2020,8 @@ const ZOMBIE_SPAWNS_MAX: usize = 512;
 /// oldest beyond that.
 fn check_unreaped_children_are_kept() {
     use sys::{EXIT_STAT_NOTICE_DROPS, EXIT_STAT_NOTICE_REFUSALS};
-    let drops0 = sys::exit_stats(EXIT_STAT_NOTICE_DROPS);
-    let refusals0 = sys::exit_stats(EXIT_STAT_NOTICE_REFUSALS);
+    let drops0 = exit_stat(EXIT_STAT_NOTICE_DROPS);
+    let refusals0 = exit_stat(EXIT_STAT_NOTICE_REFUSALS);
     let mut kids = [0u32; ZOMBIE_SPAWNS_MAX];
     let mut n = 0usize;
     let mut refused = false;
@@ -2063,8 +2068,8 @@ fn check_unreaped_children_are_kept() {
             sys::sleep(1);
         }
     }
-    let drops = sys::exit_stats(EXIT_STAT_NOTICE_DROPS) - drops0;
-    let refusals = sys::exit_stats(EXIT_STAT_NOTICE_REFUSALS) - refusals0;
+    let drops = exit_stat(EXIT_STAT_NOTICE_DROPS) - drops0;
+    let refusals = exit_stat(EXIT_STAT_NOTICE_REFUSALS) - refusals0;
     out(b"[ABITEST] zombies: spawned=");
     print_i(n as isize);
     out(b" refused=");

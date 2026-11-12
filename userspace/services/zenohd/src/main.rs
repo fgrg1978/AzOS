@@ -245,7 +245,7 @@ fn main() -> ! {
         me: sys::getpid() as u32,
     };
     // Setup is over; a failure leaves the call set as wide as it was.
-    if sys::pledge(STEADY) < 0 {
+    if sys::domain::pledge(STEADY).is_err() {
         put("[zenohd] cannot narrow to the steady state: running with the full call set\n");
     }
     let mut kernel = Kernel { handles: Vec::new(), decisions: decisions as u32 };

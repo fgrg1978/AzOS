@@ -334,8 +334,14 @@ static HELD: Single<Held> = Single::new(Held { caps: [0; HELD_MAX], n: 0 });
 /// and a tool that never drops its copy cannot starve the next `create` of its
 /// trap page or NIC region.
 fn revoke_lent(cap: u32) {
-    let r = sys::cap_revoke(cap);
-    let _ = sys::shm_release_typed(if r > 0 { r as u32 } else { cap });
+    let left = match sys::Cap::<sys::targets::Shm>::from_raw(cap) {
+        Some(mut c) => {
+            let _ = sys::caps::revoke(&mut c);
+            c.into_raw()
+        }
+        None => cap,
+    };
+    let _ = sys::shm_release_typed(left);
 }
 
 /// Create a region of `bytes`, map it and say its capability and address:

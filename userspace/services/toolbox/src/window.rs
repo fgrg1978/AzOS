@@ -186,11 +186,11 @@ fn show(c: &mut Client) -> i32 {
         text(1, &[b"window: frame "]);
         put_num(1, f + 1);
         text(1, &[b" drawn\n"]);
-        if let sys::SleepResult::Refused(_) = sys::sleep_until_ns(sys::vdso_now_ns() + FRAME_MS * 1_000_000) {
+        if sys::time::sleep_until(sys::vdso_now_ns() + FRAME_MS * 1_000_000).is_err() {
             break;
         }
     }
-    let _ = sys::sleep_until_ns(sys::vdso_now_ns() + HOLD_MS * 1_000_000);
+    let _ = sys::time::sleep_until(sys::vdso_now_ns() + HOLD_MS * 1_000_000);
     let status = c.status().ok().filter(|o| o.is_ok()).map(|o| o.value);
     // Through the window's own right: the plain one cannot take it down.
     let mut w = CompositorClient::new(Ep(right.raw()));

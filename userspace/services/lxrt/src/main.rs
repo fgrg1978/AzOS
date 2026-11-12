@@ -129,7 +129,7 @@ impl Native for Sys {
         sys::munmap(addr, len) as i64
     }
     fn sleep_until_ns(&self, deadline_ns: u64) {
-        let _ = sys::sleep_until_ns(deadline_ns);
+        let _ = sys::time::sleep_until(deadline_ns);
     }
     fn yield_now(&self) {
         sys::yield_now();

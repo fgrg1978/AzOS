@@ -117,9 +117,11 @@ impl Console for Uart {
 
     fn revoke_job(&mut self, handle: u32) {
         // Everything derived from it goes (the job's copy, wherever the shell
-        // moved it); the replacement handle is not wanted either.
-        let r = sys::cap_revoke(handle);
-        let _ = sys::close_typed(if r > 0 { r as u32 } else { handle });
+        // moved it); the replacement handle is not wanted either, and the drop
+        // closes it.
+        if let Some(mut h) = sys::Cap::<sys::targets::Endpoint>::from_raw(handle) {
+            let _ = sys::caps::revoke(&mut h);
+        }
     }
 }
 

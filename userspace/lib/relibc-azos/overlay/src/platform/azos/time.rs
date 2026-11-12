@@ -90,10 +90,9 @@ pub(crate) unsafe fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> Re
     }
     let ns = (rq.tv_sec as u64).saturating_mul(NS_PER_SEC).saturating_add(rq.tv_nsec as u64);
     if ns > 0 {
-        match azos_libsys::sleep_until_ns(now_ns().saturating_add(ns)) {
-            azos_libsys::SleepResult::Refused(rc) => return Err(errno_of(rc)),
-            // Slept, or the deadline was already behind us: either way it is over.
-            _ => {}
+        // Slept, or the deadline was already behind us: either way it is over.
+        if let Err(e) = azos_libsys::time::sleep_until(now_ns().saturating_add(ns)) {
+            return Err(errno_of(-(e.errno() as isize)));
         }
     }
     if let Some(rm) = unsafe { rmtp.as_mut() } {

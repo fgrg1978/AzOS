@@ -2816,7 +2816,7 @@ fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     // Syscall twins, per operation.
     let mut twin_bad = 0u32;
     let t_tmr = batch(N_IORING_OPS, || {
-        if sys::sleep_until_ns(0) != sys::SleepResult::Overrun { twin_bad += 1; }
+        if sys::time::sleep_until(0) != Ok(sys::time::Sleep::Overrun) { twin_bad += 1; }
     });
     if twin_bad != 0 {
         fail(b"twins", twin_bad, -1);
@@ -3205,7 +3205,7 @@ fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
 
     // Idle: past the 20 ms idle time the poller parks and says so on the page;
     // one kicked entry then costs one wake-up submit.
-    let _ = sys::sleep_until_ns(sys::vdso_now_ns().saturating_add(60_000_000));
+    let _ = sys::time::sleep_until(sys::vdso_now_ns().saturating_add(60_000_000));
     let flags = unsafe { core::ptr::read_volatile((ring.va + sys::ioring::SQ_FLAGS) as *const u32) };
     abi.write(b"[VSBENCH] sqpoll: parked after idle = ");
     abi.write(if flags & sys::ioring::SQ_F_NEED_WAKEUP != 0 { b"yes" } else { b"no" });
@@ -3537,7 +3537,7 @@ fn timer_now_ns(_abi: &impl Vdso) -> u64 {
 }
 #[cfg(feature = "azos")]
 fn timer_sleep_until_ns(deadline: u64) {
-    let _ = azos_libsys::sleep_until_ns(deadline);
+    let _ = azos_libsys::time::sleep_until(deadline);
 }
 #[cfg(feature = "linux")]
 fn timer_now_ns(abi: &impl Vdso) -> u64 {

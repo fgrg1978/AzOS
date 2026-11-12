@@ -146,9 +146,10 @@ impl Host for Sys {
 
     fn revoke(&mut self, right: u32) {
         // Everything derived from it is gone (the client's copy); the replacement
-        // handle is not wanted either.
-        let r = sys::cap_revoke(right);
-        let _ = sys::close_typed(if r > 0 { r as u32 } else { right });
+        // handle is not wanted either, and the drop closes it.
+        if let Some(mut r) = sys::Cap::<sys::targets::Endpoint>::from_raw(right) {
+            let _ = sys::caps::revoke(&mut r);
+        }
     }
 
     fn log(&mut self, line: &[u8]) {

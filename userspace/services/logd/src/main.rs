@@ -596,7 +596,7 @@ fn run() -> i32 {
         if let Some(p) = sink.ack {
             p.beat.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
-        let _ = sys::sleep_until_ns(next);
+        let _ = sys::time::sleep_until(next);
         next = next.max(sys::vdso_now_ns()) + period_ns;
     }
 }

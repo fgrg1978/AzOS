@@ -477,7 +477,7 @@ fn apply_cmd(serve: bool) -> i32 {
     // period late to share another sleeper's wake-up (its row,
     // `timer_slack = true`, lets that apply where the product opts rows in).
     // A hint, not a request that can fail the server: the answer is ignored.
-    let _ = sys::qos_hint(sys::QOS_BACKGROUND);
+    let _ = sys::sched::qos(sys::sched::Qos::Background);
     loop {
         sys::sleep(SERVE_PERIOD_MS);
         // The battery first: a new level changes the plan the rest follows.

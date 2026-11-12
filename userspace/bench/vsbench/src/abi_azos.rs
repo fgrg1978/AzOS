@@ -371,7 +371,7 @@ impl Shell for AzosAbi {
             if r == -10 {
                 return Err(-2003);
             }
-            let _ = sys::sleep_until_ns(sys::vdso_now_ns() + SPAWN_NAP_NS);
+            let _ = sys::time::sleep_until(sys::vdso_now_ns() + SPAWN_NAP_NS);
         }
         Err(-2002)
     }

@@ -162,7 +162,7 @@ impl BlockSource for Disk {
 struct Kernel {
     region: &'static mut [u8],
     /// `READ` + the lendable call right on `endpoint.ext4`.
-    source: u32,
+    source: sys::Cap<sys::targets::Endpoint>,
 }
 
 impl Host for Kernel {
@@ -172,14 +172,14 @@ impl Host for Kernel {
     fn derive(&mut self, badge: u32) -> Option<u32> {
         // The server's copy keeps `DELEGATE`, which lending it needs; the
         // opener gets the call right alone (`NODE_RIGHTS`).
-        let rights = CapPerms::WRITE.union(CapPerms::DELEGATE).bits();
-        let h = sys::endpoint_derive(self.source, rights, badge, 0, &[]);
-        (h > 0).then_some(h as u32)
+        let rights = CapPerms::WRITE.union(CapPerms::DELEGATE);
+        sys::caps::derive_with(&self.source, rights, badge, 0, &[]).ok().map(sys::Cap::into_raw)
     }
     fn revoke(&mut self, handle: u32) -> bool {
-        let r = sys::cap_revoke(handle);
-        let _ = sys::close_typed(if r > 0 { r as u32 } else { handle });
-        r > 0
+        // The replacement handle is not wanted: the drop closes it (or the
+        // old one, when the revoke failed).
+        let Some(mut h) = sys::Cap::<sys::targets::Endpoint>::from_raw(handle) else { return false };
+        sys::caps::revoke(&mut h).is_ok()
     }
     fn incarnation(&mut self) -> u32 {
         // The clock in milliseconds: a restart comes later than the last
@@ -246,15 +246,15 @@ fn main() -> ! {
         data: WINDOWS_MEM.lock().leak(),
         clock: 0,
     };
-    let source = sys::cap_lookup_endpoint(b"ext4", CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::DELEGATE).bits(), 0);
+    let source = sys::caps::lookup_endpoint(b"ext4", CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::DELEGATE), CapPerms::NONE);
     let Some(region) = map_share() else {
         log(b"[EXT4D] no shared region: nothing to serve\n");
         sys::exit(0);
     };
-    if source <= 0 {
+    let Ok(source) = source else {
         log(b"[EXT4D] no endpoint to serve\n");
         sys::exit(0);
-    }
+    };
     let vol = match Volume::mount(disk) {
         Ok(v) => v,
         Err(e) => {
@@ -266,7 +266,7 @@ fn main() -> ! {
     };
     log(b"[EXT4D] serving a read-only ext4 volume on endpoint.ext4\n");
     let svc = SERVICE.lock().leak();
-    *svc = Some(Service::new(vol, Kernel { region, source: source as u32 }));
+    *svc = Some(Service::new(vol, Kernel { region, source }));
     let Some(svc) = svc.as_mut() else { sys::exit(1) };
     Server::calls_only(Calls).run(&mut Fs(svc))
 }

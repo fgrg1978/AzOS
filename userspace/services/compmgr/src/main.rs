@@ -54,7 +54,7 @@ const POLL_NS: u64 = 20_000_000;
 /// The pause between two restarts of one component inside its window.
 const COOLDOWN_NS: u64 = 1_000_000_000;
 /// The signal number a forced stop carries (`SYS_ALERT` takes 1..=31).
-const SIGKILL: u64 = 9;
+const SIGKILL: u8 = 9;
 /// The exit code when the plan cannot be read (sysexits `EX_NOINPUT`); a
 /// panic exits with 70.
 const NO_VIEW_EXIT: i32 = 66;
@@ -65,7 +65,7 @@ const PATH_MAX: usize = tree::DIR_MAX + 1 + 12 + 1;
 /// seen end, by TID (`SYS_ALERT` stops a Domain, not a TID).
 struct Kernel {
     /// `(tid, handle, the port reports its end)`.
-    held: [(u32, u32, bool); MAX_COMPONENTS],
+    held: [(u32, Option<sys::Cap<sys::targets::Domain>>, bool); MAX_COMPONENTS],
     /// A port the children's ends are reported on (0: none, or no build that
     /// reports them): the loop sleeps on it, so an exit is seen when it
     /// happens and not at the next poll.
@@ -76,7 +76,7 @@ struct Kernel {
 
 impl Kernel {
     const fn new() -> Self {
-        Self { held: [(0, 0, false); MAX_COMPONENTS], port: 0, watched: 0 }
+        Self { held: [const { (0, None, false) }; MAX_COMPONENTS], port: 0, watched: 0 }
     }
 
     /// Open the port the ends are reported on; without one the loop polls.
@@ -96,16 +96,16 @@ impl Kernel {
                 return;
             }
         }
-        let _ = sys::sleep_until_ns(until);
+        let _ = sys::time::sleep_until(until);
     }
 
     /// Remember the handle of the child `tid`; a full table keeps none, and
     /// that child cannot be stopped.
-    fn hold(&mut self, tid: u32, handle: u32) {
-        if handle != 0 {
+    fn hold(&mut self, tid: u32, handle: Option<sys::Cap<sys::targets::Domain>>) {
+        if let Some(handle) = handle {
             if let Some(slot) = self.held.iter_mut().find(|h| h.0 == 0) {
-                let watched = self.port != 0 && sys::port_bind_domain(self.port, handle, u64::from(tid)) == 0;
-                *slot = (tid, handle, watched);
+                let watched = self.port != 0 && sys::port_bind_domain(self.port, handle.raw(), u64::from(tid)) == 0;
+                *slot = (tid, Some(handle), watched);
                 self.watched += u32::from(watched);
             }
         }
@@ -114,9 +114,8 @@ impl Kernel {
     /// The child `tid` ended: its handle is let go.
     fn release(&mut self, tid: u32) {
         if let Some(slot) = self.held.iter_mut().find(|h| h.0 == tid) {
-            let _ = sys::close_typed(slot.1);
             self.watched -= u32::from(slot.2);
-            *slot = (0, 0, false);
+            *slot = (0, None, false);
         }
     }
 }
@@ -205,12 +204,12 @@ impl Host for Kernel {
         path[dir.len()] = b'/';
         path[dir.len() + 1..n].copy_from_slice(image);
         let mut req = request::child_request();
-        let tid = sys::spawn_ex(&path[..n + 1], Some(&mut req));
-        if tid > 0 {
-            self.hold(tid as u32, req.domain_cap);
-            Ok(tid as u32)
-        } else {
-            Err(tid as i32)
+        match sys::domain::spawn(&path[..n + 1], Some(&mut req)) {
+            Ok(child) => {
+                self.hold(child.id, child.task);
+                Ok(child.id)
+            }
+            Err(e) => Err(-i32::from(e.errno())),
         }
     }
 
@@ -218,8 +217,8 @@ impl Host for Kernel {
         // A signal number of 0 is refused (`EINVAL`) by `SYS_ALERT`, which
         // left every stop of a dependent undelivered; 9 is what a forced
         // stop is recorded as (exit code 137).
-        if let Some(&(_, handle, _)) = self.held.iter().find(|h| h.0 == tid) {
-            let _ = sys::domain_alert(handle, sys::KILL_FORCE, SIGKILL, 0);
+        if let Some((_, Some(handle), _)) = self.held.iter().find(|h| h.0 == tid) {
+            let _ = sys::domain::stop(handle, sys::domain::Stop::force(SIGKILL));
         }
     }
 

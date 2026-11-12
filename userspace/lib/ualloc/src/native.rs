@@ -28,9 +28,14 @@ pub struct NativeSys {
 
 const MAP_ATTEMPTS: usize = 4;
 
-fn mmap(len: usize, prot: u64) -> Option<usize> {
-    let r = sys::mmap(0, len as u64, prot, 0, sys::MAP_ANON_FD, 0);
-    (r > 0).then_some(r as usize)
+fn mmap(len: usize, prot: sys::mem::Prot) -> Option<usize> {
+    sys::mem::map_anon(len, prot).ok().map(|p| p.as_ptr() as usize)
+}
+
+fn munmap(base: usize, len: usize) {
+    if let Some(at) = core::ptr::NonNull::new(base as *mut u8) {
+        let _ = sys::mem::unmap_anon(at, len);
+    }
 }
 
 impl Sys for NativeSys {
@@ -38,16 +43,16 @@ impl Sys for NativeSys {
 
     fn map(&mut self, len: usize, guards: bool) -> Option<usize> {
         if !guards {
-            return mmap(len, sys::PROT_READ | sys::PROT_WRITE);
+            return mmap(len, sys::mem::Prot::READ_WRITE);
         }
         for _ in 0..MAP_ATTEMPTS {
-            let before = mmap(Self::PAGE, 0);
-            let body = mmap(len, sys::PROT_READ | sys::PROT_WRITE);
-            let after = mmap(Self::PAGE, 0);
+            let before = mmap(Self::PAGE, sys::mem::Prot::NONE);
+            let body = mmap(len, sys::mem::Prot::READ_WRITE);
+            let after = mmap(Self::PAGE, sys::mem::Prot::NONE);
             match (before, body, after) {
                 (Some(g0), Some(b), Some(g1)) if b == g0 + Self::PAGE && g1 == b + len => return Some(b),
                 (_, Some(b), _) => {
-                    sys::munmap(b as u64, len as u64);
+                    munmap(b, len);
                 }
                 _ => return None,
             }
@@ -57,7 +62,7 @@ impl Sys for NativeSys {
 
     fn unmap(&mut self, base: usize, len: usize, _guards: bool) {
         // The guards hold no page; only the body is unmapped.
-        sys::munmap(base as u64, len as u64);
+        munmap(base, len);
     }
 
     fn entropy(&mut self, out: &mut [u8]) -> bool {

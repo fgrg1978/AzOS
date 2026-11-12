@@ -267,7 +267,7 @@ fn main() -> ! {
     // Setup is over: the program holds its queue or its sockets, its endpoint
     // and its console. Narrow to the steady state; a failure leaves it as wide
     // as it was.
-    if sys::pledge(STEADY) < 0 {
+    if sys::domain::pledge(STEADY).is_err() {
         say(format_args!("[ptpd] cannot narrow to the steady state: running with the full call set"));
     }
     loop {

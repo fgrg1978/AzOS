@@ -158,7 +158,7 @@ use azos_abi::syscall_nr::{
     SYS_EXIT, SYS_INVOKE,
     SYS_GETPID, SYS_YIELD,
     SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
-    SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_CAP_DERIVE, SYS_CAP_REVOKE,
+    SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_CAP_DERIVE,
     SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY,
     SYS_MO_CREATE, SYS_MO_UNMAP,
     SYS_RING_SETUP, SYS_RING_ENTER,
@@ -168,7 +168,6 @@ use azos_abi::syscall_nr::{
     SYS_PORT_WAIT,
     SYS_SPAWN_EX, SYS_ALERT,
     SYS_IPC_REPLY_DELEGATE,
-    SYS_SCHEDCTL,
     SYS_FOREIGN_ENTRY, SYS_FOREIGN_RESUME, SYS_FOREIGN_FORK,
 };
 
@@ -192,27 +191,10 @@ pub const SENSOR_TYPE_POWER: u64 = azos_abi::sensor_sample::instance::POWER as u
 // `crates/core/abi/src/syscall_nr.rs` via the `use` above — no longer mirrored
 // or independently diffed here.
 
-/// Security profile IDs for seccomp().
+/// The filter profiles of [`domain::filter`].
 pub const PROFILE_UNRESTRICTED: u64 = 0;
 pub const PROFILE_NET: u64 = 1;
 pub const PROFILE_MINIMAL: u64 = 2;
-
-/// Activate a syscall filter profile (one-way — cannot be undone).
-/// After this call, only syscalls in the profile whitelist are allowed.
-pub fn seccomp(profile_id: u64) -> isize {
-    invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_SET_FILTER, [profile_id, 0, 0, 0]).0
-}
-
-/// Narrow what this Domain may ask of the kernel to `mask` (`azos_abi::invoke`'s
-/// `PLEDGE_*` bits: [`invoke_abi::pledge_case`], [`invoke_abi::pledge_class`]),
-/// one way: nothing a Domain narrows is widened again, and the Domains it
-/// creates afterwards start narrowed. A program calls it once its setup is
-/// done. Returns the mask now in force; `-EINVAL` for a bit that names nothing,
-/// `-EACCES` for a mask wider than the one in force. A call outside the mask is
-/// answered `-EACCES` without running.
-pub fn pledge(mask: u32) -> isize {
-    invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_PLEDGE, [mask as u64, 0, 0, 0]).0
-}
 
 // ---------------------------------------------------------------------------
 // vDSO — zero-ecall kernel time queries
@@ -1354,38 +1336,6 @@ pub fn sleep(ms: u64) {
     unsafe { syscall2(SYS_SLEEP_UNTIL, ms.saturating_mul(1_000_000), SLEEP_RELATIVE); }
 }
 
-/// What [`sleep_until_ns`] did.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SleepResult {
-    /// The caller blocked until the deadline.
-    Slept,
-    /// The deadline had already passed; the caller did not block.
-    Overrun,
-    /// The kernel refused the call (the image's profile does not list it).
-    Refused(isize),
-}
-
-/// Block until `deadline_ns` on the clock [`vdso_now_ns`] reads.
-///
-/// A periodic loop keeps its deadline and adds the period each time, so no
-/// drift accumulates:
-///
-/// ```ignore
-/// let mut next = sys::vdso_now_ns() + PERIOD_NS;
-/// loop {
-///     work();
-///     if sys::sleep_until_ns(next) == sys::SleepResult::Overrun { missed += 1; }
-///     next += PERIOD_NS;
-/// }
-/// ```
-pub fn sleep_until_ns(deadline_ns: u64) -> SleepResult {
-    match unsafe { syscall2(SYS_SLEEP_UNTIL, deadline_ns, 0) } {
-        0 => SleepResult::Slept,
-        1 => SleepResult::Overrun,
-        rc => SleepResult::Refused(rc),
-    }
-}
-
 /// A thread's entry ([`thread_create`]): it is called with
 /// `(0, stack, arg)` and must end with [`thread_exit`] (or [`exit`], which
 /// ends the whole process).
@@ -1488,14 +1438,6 @@ pub fn wait_for(child_tid: u32, status: *mut i32, timeout_ns: u64) -> isize {
     domain_op(invoke_abi::DOMAIN_WAIT, [child_tid as u64, status as u64, timeout_ns, 0])
 }
 
-/// Read one exit-path counter (the exit-stats op): `which` is a
-/// `azos_abi::syscall_nr::EXIT_STAT_*` selector. Returns the count, a
-/// total since boot over every task, or `-EINVAL` (-22) for an unknown
-/// selector.
-pub fn exit_stats(which: u64) -> isize {
-    invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_EXIT_STATS, [which, 0, 0, 0]).0
-}
-
 /// The caller's child-subreaper mark (the subreaper op): `op` is
 /// `azos_abi::syscall_nr::SUBREAPER_{GET,SET,CLEAR}`. Returns the mark
 /// afterwards (0 or 1), or `-EINVAL` (-22) for another `op`. A marked task
@@ -1510,7 +1452,7 @@ pub use azos_abi::syscall_nr::{SUBREAPER_CLEAR, SUBREAPER_GET, SUBREAPER_SET};
 /// callee-saved bit on the native syscall exit (abitest's `sysabi:` check).
 pub use azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1;
 
-/// The [`exit_stats`] selectors.
+/// The [`domain::exit_stat`] selectors.
 pub use azos_abi::syscall_nr::{
     EXIT_STAT_EARLY_NOTICES, EXIT_STAT_EXIT_TEARDOWNS,
     EXIT_STAT_NOTICE_DROPS, EXIT_STAT_NOTICE_REFUSALS,
@@ -3637,30 +3579,6 @@ pub use azos_abi::power;
 /// The kernel tracer's operations, classes and event ids.
 pub use azos_abi::trace as trace_abi;
 
-/// Set task `tid`'s dispatch class (`SYS_SCHEDCTL`; `tid` 0 = the
-/// caller): `class` is `SCHEDCTL_CLASS_{FAIR,RT,DL}`, `prio` the base
-/// priority, `runtime_us`/`period_us` the DL reservation (0 otherwise),
-/// `warrant` a `time` endpoint capability (needed for RT and DL). Returns 0
-/// or a negative errno.
-pub fn schedctl(tid: u32, class: u64, prio: u32, runtime_us: u64, period_us: u64, warrant: u32) -> i64 {
-    unsafe { syscall6(SYS_SCHEDCTL, tid as u64, class, prio as u64, runtime_us, period_us, warrant as u64) as i64 }
-}
-
-pub use azos_abi::syscall_nr::{
-    QOS_BACKGROUND, QOS_DEFAULT, QOS_LATENCY, QOS_THROUGHPUT, SCHEDCTL_CLASS_DL, SCHEDCTL_CLASS_FAIR,
-    SCHEDCTL_CLASS_RT, SCHEDCTL_HINT_QOS,
-};
-
-/// Tell the scheduler what this task wants (`SYS_SCHEDCTL`'s QoS hint):
-/// `QOS_DEFAULT` 0, `QOS_LATENCY` 1, `QOS_THROUGHPUT` 2, `QOS_BACKGROUND` 3. A
-/// hint only; it changes no class and no priority. A task that says
-/// throughput or background lets the kernel fire its timers late and share
-/// wake-ups with other sleepers (never a real-time or deadline task's).
-/// `-EINVAL` above 3.
-pub fn qos_hint(level: u32) -> i64 {
-    schedctl(0, SCHEDCTL_HINT_QOS, level, 0, 0, 0)
-}
-
 /// The kernel tracer's control: operation `op`
 /// (`azos_abi::invoke::LOG_TRACE_*`) with argument `arg`, on the `Log` handle
 /// `cap` of the tracer. The operation's value (`LOG_TRACE_MAP`: the region's
@@ -3737,13 +3655,6 @@ pub fn endpoint_derive(ep: u32, rights: u8, badge: u32, expiry_ns: u64, caveats:
         d.words[3 + i] = arg;
     }
     invoke_desc(ep, invoke_abi::ENDPOINT_DERIVE, &mut d)
-}
-
-/// Revoke everything derived from `handle` and keep it (`SYS_CAP_REVOKE`):
-/// the replacement handle, the old one now stale, or a negative capability
-/// error.
-pub fn cap_revoke(handle: u32) -> isize {
-    unsafe { syscall1(SYS_CAP_REVOKE, handle as u64) }
 }
 
 /// What a held handle is (`SYS_CAP_INFO`, `CAP_INFO_QUERY`): its type, rights,

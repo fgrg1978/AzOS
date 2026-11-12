@@ -26,7 +26,7 @@
 
 mod daemon;
 
-use azos_abi::ushell::{Move, SpawnReq, KILL_FORCE, KILL_SUBTREE, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_F_USER, SPAWN_REQ_VERSION};
+use azos_abi::ushell::{Move, SpawnReq, MOVE_CONSOLE, MOVE_KIND_FD, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_F_USER, SPAWN_REQ_VERSION};
 use azos_inspect_lib::{Inspector, Source};
 use azos_libsys as sys;
 use azos_login::{LoginIdl, MsgDesc, CREDENTIAL_WORDS, NAME_WORDS};
@@ -34,8 +34,8 @@ use daemon::{Daemon, Kernel};
 
 /// The shell a session runs.
 const SHELL: &[u8] = b"/fat/SH.ELF\0";
-/// SIGKILL: the signal a forced stop reports.
-const SIGKILL: u64 = 9;
+/// SIGKILL: the code a forced stop records.
+const SIGKILL: u8 = 9;
 /// How long a stopped shell is waited for before the service gives up reaping
 /// it. A forced stop takes effect when the shell next runs (at its next
 /// syscall, or its next timer tick), so the wait is in time, not in yields: a
@@ -43,16 +43,14 @@ const SIGKILL: u64 = 9;
 const REAP_WAIT_NS: u64 = 5_000_000_000;
 /// Pause between two looks for the stopped shell.
 const REAP_STEP_MS: u64 = 2;
-/// `-ECHILD`.
-const ECHILD: isize = -10;
 
 struct Sys {
     keys: u32,
     /// The logins view, mapped at the first look (a region maps once per task).
     logins: Option<Inspector<'static>>,
-    /// The handle of the open session's Domain (0: none), what a forced stop
-    /// takes; closed when the shell is reaped.
-    session: u32,
+    /// The open session's shell: its Domain handle, what a forced stop takes,
+    /// closed when the shell is reaped.
+    session: Option<sys::domain::Spawned>,
 }
 
 /// Print a line on the console.
@@ -117,12 +115,13 @@ impl Kernel for Sys {
         for (slot, fd) in [1u32, 2].into_iter().enumerate() {
             req.moves[slot] = Move { child_fd: fd, handle: MOVE_CONSOLE, perms: 0, kind: MOVE_KIND_FD };
         }
-        match sys::spawn_ex(SHELL, Some(&mut req)) {
-            tid if tid > 0 => {
-                self.session = req.domain_cap;
-                Ok(tid as u32)
+        match sys::domain::spawn(SHELL, Some(&mut req)) {
+            Ok(shell) => {
+                let id = shell.id;
+                self.session = Some(shell);
+                Ok(id)
             }
-            rc => Err(rc),
+            Err(e) => Err(-(e.errno() as isize)),
         }
     }
 
@@ -133,7 +132,9 @@ impl Kernel for Sys {
     }
 
     fn stop_session(&mut self, tid: u32) -> bool {
-        let _ = sys::domain_alert(self.session, KILL_FORCE, SIGKILL, KILL_SUBTREE);
+        if let Some(task) = self.session.as_ref().and_then(|s| s.task.as_ref()) {
+            let _ = sys::domain::stop(task, sys::domain::Stop::force(SIGKILL).subtree());
+        }
         let deadline = sys::vdso_now_ns().saturating_add(REAP_WAIT_NS);
         loop {
             if self.session_gone(tid) {
@@ -149,12 +150,15 @@ impl Kernel for Sys {
     }
 
     fn session_gone(&mut self, tid: u32) -> bool {
-        // -1: still running. The TID, or -ECHILD (reaped, or never ours): gone.
-        let r = sys::waitpid(tid, core::ptr::null_mut());
-        let gone = r >= 0 || r == ECHILD;
-        if gone && self.session != 0 {
-            let _ = sys::close_typed(self.session);
-            self.session = 0;
+        // Pending: still running. Reaped now, or not ours to reap: gone.
+        let gone = match &self.session {
+            Some(s) if s.id == tid => {
+                matches!(sys::domain::wait(s, 0), Ok(_) | Err(sys::call_error::WaitError::NotHeld))
+            }
+            _ => true,
+        };
+        if gone {
+            self.session = None;
         }
         gone
     }
@@ -179,7 +183,7 @@ fn main() -> ! {
     };
     // The one reference, for the life of the program.
     let slot = DAEMON.lock().leak();
-    let svc = slot.insert(Daemon::new(Sys { keys, logins: None, session: 0 }));
+    let svc = slot.insert(Daemon::new(Sys { keys, logins: None, session: None }));
     say("[logind] AzOS login service (Login on endpoint.login)\n");
 
     loop {

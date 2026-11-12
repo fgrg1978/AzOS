@@ -169,13 +169,13 @@ programs enter at `_azos_entry`, which aligns the stack and calls `_start`.
 
 | Family | Functions (all in `azos_libsys`) |
 |---|---|
-| Process and thread | `exit`, `getpid`, `yield_now`, `spawn_ex`, `domain_alert`, `domain_child_cap`, `wait_status`, `waitpid`, `thread_create`, `thread_exit`, `futex_wait`, `futex_wake`, `schedctl`, `qos_hint`, `task_subreaper` |
-| Confinement | `seccomp` (`DOMAIN_SET_FILTER`), `pledge` (`DOMAIN_PLEDGE`); both one way |
-| Time | `vdso_now_ns`, `vdso_uptime_ms`, `clock_now`, `sleep`, `sleep_until_ns`; `SleepResult` |
+| Process and thread | `exit`, `getpid`, `yield_now`, `spawn_ex`, `domain_alert`, `domain_child_cap`, `wait_status`, `waitpid`, `thread_create`, `thread_exit`, `futex_wait`, `futex_wake`, `task_subreaper` |
+| Typed (`Result<_, E>` with the call family's error, `azos_abi::call_error`) | `domain::{spawn, stop, wait, pledge, filter, exit_stat}` (`Spawned` holds the child's `Cap<Domain>`), `time::{sleep_until, sleep_for}`, `sched::{schedule, qos}`, `caps::{lookup, lookup_endpoint, derive, derive_with, revoke, info, close}`, `mem::{map_anon, unmap_anon, protect, create, map}`; `pledge` and `filter` are one way |
+| Time | `vdso_now_ns`, `vdso_uptime_ms`, `clock_now`, `sleep` |
 | vDSO and ABI | `vdso_hwcap`, `vdso_hwcap2`, `vdso_task_map`, `vdso_task_counters`, `vdso_sensor_read`, `abi_matches` |
 | Startup block | `startup_init`, `argc`, `arg`, `getenv`, `env_at`, `cwd`, `fd_get`, `dup`, `dup2`, `fd_install` |
 | Memory | `mmap`, `munmap`, `shm_create_typed`, `shm_map_typed`, `shm_release_typed`, `shm_acquire_typed`, `shm_end_drop_typed` |
-| Capabilities | `cap_info`, `cap_lookup`, `cap_derive`, `endpoint_derive`, `cap_revoke`, `close_typed`; `CapInfo`, `ty` |
+| Capabilities | `cap_info`, `cap_lookup`, `cap_derive`, `endpoint_derive`, `close_typed`; `Cap`, `CapRef`, `CapInfo`, `ty`, `targets` |
 | IPC | `invoke`, `invoke_desc`, `ipc_call_v2`, `ipc_accept_v2`, `ipc_reply_v2`, `ipc_reply_delegate`, `fast_ipc_call_ep`, `fast_ipc_accept`, `fast_ipc_reply`, `fast_ipc_reply_accept` |
 | Ports | `port_create_typed`, `endpoint_create_typed`, `port_bind_typed`, `port_bind_timer`, `port_bind_pressure`, `port_unbind_typed`, `port_wait_typed`, `port_wait_until_typed`, `port_poll_typed`, `port_destroy_typed` |
 | Files | `root_dir`, `open_at`, `open_root`, `read`, `write`, `file_read_typed`, `file_write_typed`, `stat`, `statfs`, `readdir`, `mkdir`, `unlink`, `rmdir`, `rename`, `truncate`, `fsync_typed`, `close`, `console_write`, `print`, `println` |
