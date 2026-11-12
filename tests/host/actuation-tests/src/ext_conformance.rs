@@ -47,7 +47,6 @@ enum Ev {
 static EVENTS: Mutex<Vec<Ev>> = Mutex::new(Vec::new());
 /// The lock a provider's ordinary stop may take.
 static STOP_LOCK: Mutex<()> = Mutex::new(());
-static SERIAL: Mutex<()> = Mutex::new(());
 
 fn note(e: Ev) {
     EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(e);
@@ -210,12 +209,11 @@ fn hooks_at(m: &Manifest, phase: fn(&BootHook) -> bool) -> Vec<Ev> {
     take()
 }
 
-/// The provider table and the latch as a fresh boot has them, under the lock
-/// every test of the table holds.
+/// The provider table and the latch as a fresh boot has them, on a fresh
+/// recorder, under the one lock every test that touches process state holds.
 pub(crate) fn fresh() -> std::sync::MutexGuard<'static, ()> {
-    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    providers::clear_for_tests();
-    estop::estop_release(estop::ReleaseAuthority::for_test());
+    let g = crate::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    crate::tests::fresh_in_place();
     take();
     g
 }

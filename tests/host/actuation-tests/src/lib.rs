@@ -248,8 +248,10 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
 
-    /// The logger, the ring, the gate's counters and the medium are process
-    /// state: one test at a time.
+    /// The logger, the ring, the decision recorder's counters, the provider
+    /// table, the latch and the medium are process state: one test at a time.
+    /// Every test that touches them takes this lock, through `fresh` here or
+    /// in `ext_conformance`.
     pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
     fn rt_yes() -> bool { true }
@@ -264,13 +266,17 @@ pub(crate) mod tests {
     }
 
     /// [`fresh`] for a caller that already holds the lock.
-    fn fresh_in_place() {
+    pub(crate) fn fresh_in_place() {
         // This recorder's tests generate their ordinary records with the telemetry encoders.
         telemetry_on_ring_for_test(true);
         cpu_for_test(None);
+        crate::providers::clear_for_tests();
+        crate::estop::estop_release(crate::estop::ReleaseAuthority::for_test());
         // No device is held in its safe state by an earlier test.
         crate::safe_state::clear_holds_for_test();
         logger_set_rt_probe(rt_no);
+        azos_decision::set_durable_sink(|_| {});
+        decision_lost_reset_for_test();
         logger_set_storage(&medium::MEDIUM);
         // Close what the previous test left open on its medium, then drain
         // what it left on the ring into a throwaway one.
@@ -1175,11 +1181,10 @@ pub(crate) mod tests {
         hooks: &[],
     };
 
-    fn served() -> (std::sync::MutexGuard<'static, ()>, std::sync::MutexGuard<'static, ()>) {
-        let a = fresh();
-        let b = crate::ext_conformance::fresh();
+    fn served() -> std::sync::MutexGuard<'static, ()> {
+        let g = crate::ext_conformance::fresh();
         crate::ext_conformance::install(&ROBOT_KINDS);
-        (a, b)
+        g
     }
 
     fn device(kind: u8, class: Class, tag: u32) -> Effect {
@@ -1248,8 +1253,7 @@ pub(crate) mod tests {
     /// still records and runs. Canary `unserved-safe-canary`: it is refused.
     #[test]
     fn a_safe_payload_effect_runs_even_when_no_provider_serves_its_kind() {
-        let _g = fresh();
-        let _h = crate::ext_conformance::fresh();
+        let _g = crate::ext_conformance::fresh();
         let ran = AtomicU32::new(0);
         let issued = effect_gate::issue_served(&device(effect_gate::KIND_PAYLOAD, Class::Safe, 5), &mut || {
             ran.fetch_add(1, Ordering::Relaxed);
@@ -1261,8 +1265,7 @@ pub(crate) mod tests {
     /// An effect of a kind no provider serves is refused, its write not run.
     #[test]
     fn a_payload_effect_is_refused_without_a_provider_for_its_kind() {
-        let _g = fresh();
-        let _h = crate::ext_conformance::fresh();
+        let _g = crate::ext_conformance::fresh();
         let ran = AtomicU32::new(0);
         let issued = effect_gate::issue_served(&device(effect_gate::KIND_PAYLOAD, Class::Reversible, 4), &mut || {
             ran.fetch_add(1, Ordering::Relaxed);

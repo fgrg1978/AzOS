@@ -815,6 +815,20 @@ fn report_lost_refusals() {
     }
 }
 
+/// Host suites: forget the refusals the recorder could not take, so a test
+/// counts only its own.
+#[cfg(test)]
+pub fn decision_lost_reset_for_test() {
+    for slot in DECISION_LOST.iter() {
+        slot.store(0, Ordering::Relaxed);
+    }
+    for slot in DECISION_LOST_WINDOW.iter() {
+        slot.store(0, Ordering::Relaxed);
+    }
+    DECISION_LOST_ANY.store(false, Ordering::Release);
+    DECISION_LOST_TOTAL.store(0, Ordering::Relaxed);
+}
+
 /// Window reports the recorder could not take for denial kind `kind`, not yet
 /// written again.
 pub fn decision_lost_window(kind: u8) -> u32 {
