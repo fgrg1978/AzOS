@@ -114,9 +114,11 @@ pub mod trust;
 #[cfg(feature = "key-rotation")]
 mod keyset_dev;
 #[cfg(feature = "key-rotation")]
-pub use azos_crypto::keyset::{Outcome as KeySetOutcome, Refusal as KeySetRefusal, RECORD_MAX_LEN as KEY_RECORD_MAX_LEN};
+pub use azos_crypto::keyset::RECORD_MAX_LEN as KEY_RECORD_MAX_LEN;
 #[cfg(feature = "key-rotation")]
 pub use keyset_dev::{key_set_apply, key_set_load, key_set_status, KeySetStatus, KEY_SET_N};
+#[cfg(feature = "key-rotation")]
+pub use trust::Judged as KeySetDecision;
 #[cfg(feature = "boot-slots")]
 pub mod recovery;
 pub mod secure_boot;

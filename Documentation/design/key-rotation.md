@@ -136,7 +136,8 @@ When `KERN_R.SIG` is missing, does not parse or names a key the set trusts neith
 before nor after the record, the rule cannot tell which key to keep: a record that
 retires no key (an ADD) passes, one that retires any is refused in a build that
 enforces secure boot, and passes with `[KEYS] no recovery signature to protect` in
-one that does not.
+one that does not; its `key-rotation` decision record then carries 0x100 in `op`
+(applied unchecked against the recovery slot).
 
 **Rollback.** What a volume writer can do is truncate or delete the chain.
 BOOTMETA carries two raise-only numbers, written after the chain, at every accepted

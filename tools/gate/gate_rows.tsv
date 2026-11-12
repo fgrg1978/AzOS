@@ -831,6 +831,8 @@ ota: no recovery sig, enforced refuses	n1	crates/core/topology/** crates/core/ot
 keyset: unknown recovery sig canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/ota-tests/**
 ota: busy boot, apply says Busy	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**
 keyset: busy boot canary	n1	crates/fs/** crates/drivers/block/** kernel/src/pstore.rs crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/ota-tests/**
+ota: unchecked recovery recorded	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**
+keyset: unchecked unrecorded canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/ota-tests/**
 keyset: rotate order canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
 keyset: spliced record canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
 keyset: reordered chain canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**

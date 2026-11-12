@@ -17,6 +17,7 @@
 use crate::secure_boot::{ROOT_PUBKEY, SECURE_BOOT_PUBKEY};
 use crate::trust::{self, InForce, CHAIN_MAX};
 use azos_crypto::keyset::{KeySet, Outcome, Refusal};
+use crate::trust::Judged;
 use azos_sync::claim::Claim;
 use azos_sync::spinlock::SpinLock;
 
@@ -90,7 +91,7 @@ fn status_of(set: &Set, applied: u32, stopped: Option<(usize, Refusal)>, cut: bo
 fn replay_both<T>(
     chain: &[[u8; CHAIN_MAX]; 2],
     lens: [usize; 2],
-    each: impl FnMut(&Outcome),
+    each: impl FnMut(&Judged),
     with: impl FnOnce(trust::Mirrors<KEY_SET_N>, &trust::RecoveryRule<'_>) -> T,
 ) -> T {
     let meta = crate::ota_read_boot_meta();
@@ -111,7 +112,7 @@ fn replay_both<T>(
 /// Replay the chain from the embedded key and make the result the set in force. Runs at boot before the
 /// first verification; `each` sees every record's outcome. A busy claim leaves the EMPTY set (nothing
 /// verifies), not the embedded key. The floors the chain reaches are held in BOOTMETA.
-pub fn key_set_load(each: &mut dyn FnMut(&Outcome)) -> KeySetStatus {
+pub fn key_set_load(each: &mut dyn FnMut(&Judged)) -> KeySetStatus {
     let Some(mut chain) = CHAIN.try_acquire() else {
         *SET.lock() = InForce::Busy;
         return status_of(&Set::empty(), 0, Some((0, Refusal::Busy)), false);
@@ -120,7 +121,7 @@ pub fn key_set_load(each: &mut dyn FnMut(&Outcome)) -> KeySetStatus {
     let m = replay_both(&chain, lens, |o| each(o), |m, _| m);
     *SET.lock() = InForce::Set(m.replay.set);
     if m.cut {
-        each(&Outcome { op: 0, seq: m.replay.set.seq(), key8: 0, floor: m.replay.set.floor(), result: Err(Refusal::Cut) });
+        each(&Judged::plain(Outcome { op: 0, seq: m.replay.set.seq(), key8: 0, floor: m.replay.set.floor(), result: Err(Refusal::Cut) }));
     } else {
         let (epoch, seq) = trust::floors_to_hold(&m.replay.set);
         crate::slots::ota_raise_key_floors(epoch, seq);
@@ -139,22 +140,22 @@ pub fn key_set_status() -> KeySetStatus {
 /// and the files change only when it is `Ok`. Under the claim: the set is read after it is taken, the
 /// mirrors are replayed and the set in force must be what they lead to (a volume that changed under us is
 /// `Storage`; a boot that could not load the set is `Busy`), a cut chain takes nothing, and the recovery slot's rule judges the record as the replay does.
-pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Outcome)) -> Outcome {
+pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Judged)) -> Outcome {
     let refuse = |why: Refusal, set: &Set| Outcome { op: 0, seq: 0, key8: 0, floor: set.floor(), result: Err(why) };
     let Some(mut chain) = CHAIN.try_acquire() else {
         let o = refuse(Refusal::Busy, &anchor());
-        each(&o);
+        each(&Judged::plain(o));
         return o;
     };
     let held = *SET.lock();
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
-    let (m, set, mut o) = replay_both(&chain, lens, |_| {}, |m, rule| {
+    let (m, set, mut o, unchecked) = replay_both(&chain, lens, |_| {}, |m, rule| {
         let mut set = m.replay.set;
         let o = match trust::refused_before_apply(&held, &m) {
             Some(why) => refuse(why, &set),
             None => trust::apply(&mut set, rec, rule),
         };
-        (m, set, o)
+        (m, set, o, rule.judged(o).recovery_unchecked)
     });
     if o.result.is_ok() {
         o.result = persist(&mut chain, &m, rec);
@@ -170,7 +171,7 @@ pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Outcome)) -> Outcome {
         }
     }
     o.floor = if o.result.is_ok() { set.floor() } else { o.floor };
-    each(&o);
+    each(&Judged { outcome: o, recovery_unchecked: unchecked && o.result.is_ok() });
     o
 }
 

@@ -6,10 +6,14 @@ use crate::MAX_ARGS;
 
 /// One `key-rotation` decision record for an outcome of the update key set
 /// (the boot's replay and an applied record alike).
-pub fn key_rotation_record(o: &azos_ota::KeySetOutcome) {
+pub fn key_rotation_record(d: &azos_ota::KeySetDecision) {
+    let o = &d.outcome;
     let verdict = if o.result.is_ok() { azos_decision::Verdict::Admit } else { azos_decision::Verdict::Refuse };
-    azos_decision::record(azos_decision::Rule::KeyRotation, verdict, o.seq, o.numbers());
+    azos_decision::record(azos_decision::Rule::KeyRotation, verdict, o.seq, d.numbers());
     match o.result {
+        Ok(()) if d.recovery_unchecked => azos_drv_sys::kconsoleln!(
+            "[KEYS] record {} (op {}) applied UNCHECKED against the recovery slot (no recovery signature): key epoch floor {}",
+            o.seq, o.op, o.floor),
         Ok(()) => azos_drv_sys::kconsoleln!("[KEYS] record {} (op {}) applied: key epoch floor {}", o.seq, o.op, o.floor),
         Err(why) => azos_drv_sys::kconsoleln!("[KEYS] record {} (op {}) REFUSED: {:?}", o.seq, o.op, why),
     }

@@ -241,6 +241,37 @@ mod chain {
         assert_eq!(floors_to_hold(&m.replay.set), (1, 1));
     }
 
+    /// A record that retires a key, admitted in a build that does not enforce secure boot with no recovery
+    /// signature to check it against, says so in its decision record (`op` carries `RECOVERY_UNCHECKED`), at
+    /// the boot's replay and at the console; an ADD, which retires nothing, does not.
+    /// **Canary:** `trust-canary-unchecked-unrecorded`.
+    #[test]
+    fn a_record_admitted_without_a_recovery_check_says_so_in_its_decision_record() {
+        use crate::trust::{Judged, RECOVERY_UNCHECKED};
+        let add = record(A, 1, Op::Add, 0, &pk(0x43));
+        let rotate = record(A, 2, Op::Rotate, 1, &pk(B));
+        let mut file = add.clone();
+        file.extend_from_slice(&rotate);
+        let dev = RecoveryRule::new(&[], 0, false);
+        let mut seen: Vec<Judged> = Vec::new();
+        let m = replay_mirrors::<4>(&pk(A), &pk(R), [&file, &[]], 0, 0, &dev, |j| seen.push(*j));
+        assert_eq!((m.replay.set.seq(), seen.len()), (2, 2));
+        assert!(!seen[0].recovery_unchecked && seen[0].numbers()[0] == 1, "an ADD retires nothing");
+        assert!(seen[1].recovery_unchecked, "the rotation was admitted unchecked");
+        assert_eq!(seen[1].numbers()[0], 2 | RECOVERY_UNCHECKED);
+        assert_eq!(seen[1].outcome.result, Ok(()));
+        // The console: the same record applied to the set before it.
+        let dev = RecoveryRule::new(&[], 0, false);
+        let mut set = mirrors([&add, &[]], 0, 0).replay.set;
+        let o = trust::apply(&mut set, &rotate, &dev);
+        assert!(dev.judged(o).recovery_unchecked);
+        // Enforced, the same record is refused, and a refusal carries no mark.
+        let enforced = RecoveryRule::new(&[], 0, true);
+        let mut set = mirrors([&add, &[]], 0, 0).replay.set;
+        let j = enforced.judged(trust::apply(&mut set, &rotate, &enforced));
+        assert!(j.outcome.result.is_err() && !j.recovery_unchecked);
+    }
+
     /// After a boot that found the chain claimed, nothing verifies and a record is refused as `Busy`, the
     /// reason, not as the `Storage` an empty set and the mirrors' set disagreeing would read as.
     /// **Canary:** `trust-canary-busy-storage`.

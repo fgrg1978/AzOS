@@ -1661,9 +1661,10 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "keep the arming: a release signed before this stop would still clear the latch",
     },
     RuleInfo {
-        // `op` 1 add, 2 rotate, 3 revoke, 4 raise (0: the record did not parse that far), `key` the first eight
-        // bytes of the key id it concerns, `result` the key epoch floor after it (admitted) or the refusal's code
-        // (`azos_crypto::keyset::Refusal`).
+        // `op` 1 add, 2 rotate, 3 revoke, 4 raise (0: the record did not parse that far), plus 0x100 when it
+        // retires a key and was admitted with no recovery signature to check it against (a build that does not
+        // enforce secure boot); `key` the first eight bytes of the key id it concerns, `result` the key epoch
+        // floor after it (admitted) or the refusal's code (`azos_crypto::keyset::Refusal`).
         name: "key-rotation",
         subject: "seq",
         fields: ["op", "key", "result"],

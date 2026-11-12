@@ -76,7 +76,8 @@ pub struct Mirrors<const N: usize> {
 
 /// Replay both mirrors and keep the one that reaches the higher sequence number (the first on a tie). A
 /// write that was cut leaves the other mirror whole, so a cut loses at most the record being written.
-/// `each` sees the outcomes of the mirror kept. `stored_seq` is BOOTMETA's raise-only `min_key_seq`.
+/// `each` sees the outcomes of the mirror kept, as their decision records hold them. `stored_seq` is BOOTMETA's
+/// raise-only `min_key_seq`.
 pub fn replay_mirrors<const N: usize>(
     anchor: &[u8; KEY_LEN],
     root: &[u8; KEY_LEN],
@@ -84,12 +85,13 @@ pub fn replay_mirrors<const N: usize>(
     stored_floor: u32,
     stored_seq: u32,
     rule: &RecoveryRule<'_>,
-    each: impl FnMut(&Outcome),
+    mut each: impl FnMut(&Judged),
 ) -> Mirrors<N> {
     let a = replay::<N>(anchor, root, files[0], stored_floor, rule, |_| {});
     let b = replay::<N>(anchor, root, files[1], stored_floor, rule, |_| {});
     let source = usize::from(b.set.seq() > a.set.seq());
-    let r = replay::<N>(anchor, root, files[source], stored_floor, rule, each);
+    rule.pending.set(false);
+    let r = replay::<N>(anchor, root, files[source], stored_floor, rule, |o| each(&rule.judged(*o)));
     let good_len = if cfg!(feature = "trust-canary-tail-append") { files[source].len() } else { r.stopped.map_or(files[source].len(), |s| s.0) };
     let cut = ROTATION && !cfg!(feature = "trust-canary-cut-chain") && r.set.seq() < stored_seq;
     Mirrors { replay: r, source, good_len, cut }
@@ -159,6 +161,37 @@ pub struct RecoveryRule<'a> {
     admitted_seq: u32,
     enforced: bool,
     unprotected: core::cell::Cell<bool>,
+    /// The record just judged passed without a recovery signature: its outcome's decision record says so.
+    pending: core::cell::Cell<bool>,
+}
+
+/// The bit of a `key-rotation` decision record's `op` that says the record retires a key and was admitted
+/// without a recovery signature to check it against (a build that does not enforce secure boot).
+pub const RECOVERY_UNCHECKED: u64 = 0x100;
+
+/// One outcome of the key set as its decision record holds it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Judged {
+    /// What the record did, or why it did not.
+    pub outcome: Outcome,
+    /// It retires a key and was admitted with no recovery signature to protect.
+    pub recovery_unchecked: bool,
+}
+
+impl Judged {
+    /// An outcome the recovery slot's rule had no say in (a refusal before the record was read).
+    pub const fn plain(outcome: Outcome) -> Self {
+        Judged { outcome, recovery_unchecked: false }
+    }
+
+    /// The three numbers of the decision record: [`Outcome::numbers`], `op` carrying [`RECOVERY_UNCHECKED`].
+    pub fn numbers(&self) -> [u64; 3] {
+        let mut n = self.outcome.numbers();
+        if self.recovery_unchecked {
+            n[0] |= RECOVERY_UNCHECKED;
+        }
+        n
+    }
 }
 
 impl<'a> RecoveryRule<'a> {
@@ -167,7 +200,14 @@ impl<'a> RecoveryRule<'a> {
     /// damaged since cannot undo a rotation the device already runs on (**canary:**
     /// `trust-canary-recovery-rejudged` judges them again). `enforced`: secure boot is enforced in this build.
     pub const fn new(r_sig: &'a [u8], admitted_seq: u32, enforced: bool) -> Self {
-        RecoveryRule { r_sig, admitted_seq, enforced, unprotected: core::cell::Cell::new(false) }
+        RecoveryRule { r_sig, admitted_seq, enforced, unprotected: core::cell::Cell::new(false), pending: core::cell::Cell::new(false) }
+    }
+
+    /// `o`, the outcome of the record this rule judged last, as its decision record holds it. **Canary:**
+    /// `trust-canary-unchecked-unrecorded` drops the mark.
+    pub fn judged(&self, o: Outcome) -> Judged {
+        let unchecked = self.pending.replace(false) && o.result.is_ok();
+        Judged { outcome: o, recovery_unchecked: unchecked && !cfg!(feature = "trust-canary-unchecked-unrecorded") }
     }
 
     /// A record that retires a key was admitted without a recovery signature to protect.
@@ -194,6 +234,7 @@ impl<'a> RecoveryRule<'a> {
             None if self.enforced && !cfg!(feature = "trust-canary-recovery-unknown") => Err(Refusal::RecoverySlot),
             None => {
                 self.unprotected.set(true);
+                self.pending.set(true);
                 Ok(())
             }
         }
