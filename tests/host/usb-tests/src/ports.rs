@@ -10,6 +10,11 @@ use crate::devices::*;
 use crate::harness::Rig;
 
 const ENABLE_SLOT: u8 = 9;
+/// The limits as the Kconfig gives them, read here and not from the core that
+/// is under test.
+const STRIKES: usize = azos_limits::USB_FAULT_STRIKES;
+const WINDOW_US: u64 = azos_limits::USB_FAULT_WINDOW_S as u64 * 1_000_000;
+const BAN_US: u64 = azos_limits::USB_FAULT_BAN_S as u64 * 1_000_000;
 /// GET_DESCRIPTOR to the device.
 const DEVICE_GET: (u8, u8) = (0x80, REQ_GET_DESCRIPTOR);
 
@@ -194,17 +199,18 @@ fn a_device_its_driver_gave_up_on_is_not_admitted_again_at_once() {
     let mut rig = Rig::new();
     rig.add_driver(azos_usb::class::Match::interface_class(3), true);
     rig.usb.set_fault_ban(true);
-    assert_eq!(plug_and_wear_out(&mut rig), 0);
-    assert_eq!(plug_and_wear_out(&mut rig), 0);
-    assert_eq!(plug_and_wear_out(&mut rig), 1, "the third strike ignores the port");
+    for _ in 1..STRIKES {
+        assert_eq!(plug_and_wear_out(&mut rig), 0);
+    }
+    assert_eq!(plug_and_wear_out(&mut rig), 1, "the last strike ignores the port");
     let before = enable_slots(&rig);
     rig.hw.attach_root(1, keyboard());
-    rig.run(20_000);
+    rig.run(BAN_US as u32 / 1000 * 2 / 3);
     assert_eq!(enable_slots(&rig), before, "no attempt while the port is ignored");
     assert_eq!(rig.usb.devices().count(), 0);
-    rig.run(15_000);
+    rig.run(BAN_US as u32 / 1000 / 2);
     assert_eq!(rig.usb.devices().count(), 1, "the port is tried again after the ban");
-    assert_eq!(rig.usb.stats().misbehaved, 3);
+    assert_eq!(rig.usb.stats().misbehaved, STRIKES as u32);
 }
 
 #[test]
@@ -235,10 +241,45 @@ fn a_watcher_cannot_charge_a_port() {
 }
 
 #[test]
-fn strikes_are_forgotten_after_ten_minutes() {
-    use azos_usb::usbcore::budget::{key, Failed, PortBudget, STRIKE_MEMORY_US};
+fn the_limits_are_the_configured_ones() {
+    use azos_usb::usbcore::budget;
+    assert_eq!(budget::STRIKES as usize, STRIKES);
+    assert_eq!(budget::STRIKE_MEMORY_US, WINDOW_US);
+    assert_eq!(budget::BAN_US, BAN_US);
+}
+
+#[test]
+fn the_strike_that_reaches_the_limit_bans_for_the_configured_time() {
+    use azos_usb::usbcore::budget::{key, Failed, PortBudget};
     let mut b = PortBudget::new();
-    assert_eq!(b.strike(key(1, 0), 0), Failed::Retry);
-    assert_eq!(b.strike(key(1, 0), 1), Failed::Retry);
-    assert_eq!(b.strike(key(1, 0), 2 + STRIKE_MEMORY_US), Failed::Retry, "the two old strikes are gone");
+    let k = key(1, 0);
+    for i in 1..STRIKES as u64 {
+        assert_eq!(b.strike(k, i), Failed::Retry, "strike {i} of {STRIKES}");
+        assert!(b.allowed(k, i as u64), "a port with strikes left is tried");
+    }
+    let at = STRIKES as u64;
+    assert_eq!(b.strike(k, at), Failed::Ignored);
+    assert!(!b.allowed(k, at + BAN_US - 1));
+    assert!(b.allowed(k, at + BAN_US), "the ban ends after USB_FAULT_BAN_S");
+}
+
+#[test]
+fn a_strike_is_remembered_for_the_configured_window_and_no_longer() {
+    use azos_usb::usbcore::budget::{key, Failed, PortBudget};
+    if STRIKES < 2 {
+        return;
+    }
+    let k = key(1, 0);
+    let series = |b: &mut PortBudget| {
+        for i in 0..STRIKES as u64 - 1 {
+            assert_eq!(b.strike(k, i), Failed::Retry);
+        }
+        STRIKES as u64 - 2
+    };
+    let mut b = PortBudget::new();
+    let prev = series(&mut b);
+    assert_eq!(b.strike(k, prev + WINDOW_US), Failed::Ignored, "a strike exactly one window later still counts");
+    let mut b = PortBudget::new();
+    let prev = series(&mut b);
+    assert_eq!(b.strike(k, prev + WINDOW_US + 1), Failed::Retry, "later than the window: the earlier ones are forgotten");
 }

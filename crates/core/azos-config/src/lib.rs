@@ -305,6 +305,10 @@ pub struct KconfigSymbol {
     /// `depends on` of its own and no `if` on its prompt. kconfiglib writes
     /// such a symbol to every `.config` (a bool as `=y` or `is not set`).
     pub always_written: bool,
+    /// The entry is an `int`.
+    pub is_int: bool,
+    /// The literal of its first unconditional `default`, for an `int`.
+    pub int_default: Option<String>,
 }
 
 /// Read the Kconfig tree rooted at `root_dir/kconfig`, following `source`
@@ -379,6 +383,8 @@ fn read_one(
                     name: rest.to_string(),
                     is_bool: false,
                     always_written: false,
+                    is_int: false,
+                    int_default: None,
                 });
                 cur_cond = stack.iter().any(|c| *c);
                 cur_prompt = false;
@@ -411,10 +417,22 @@ fn read_one(
                     }
                 }
             }
+"default" => {
+                if let Some(s) = cur.as_mut() {
+                    let lit = rest.split_whitespace().next().unwrap_or("");
+                    let plain = rest.split_whitespace().nth(1).is_none();
+                    if s.is_int && s.int_default.is_none() && plain && !lit.is_empty() && lit.bytes().all(|b| b.is_ascii_digit()) {
+                        s.int_default = Some(lit.to_string());
+                    }
+                }
+            }
             "bool" | "def_bool" | "int" | "hex" | "string" | "tristate" | "prompt" => {
                 if let Some(s) = cur.as_mut() {
                     if word == "bool" || word == "def_bool" {
                         s.is_bool = true;
+                    }
+                    if word == "int" {
+                        s.is_int = true;
                     }
                     // A quoted prompt on the type line, or a `prompt` line.
                     if (word == "prompt" || rest.starts_with('"')) && word != "def_bool" {
@@ -447,6 +465,21 @@ pub fn hidden_bools(syms: &[KconfigSymbol]) -> Vec<String> {
         .iter()
         .filter(|s| s.is_bool && !s.always_written)
         .map(|s| s.name.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Every declared `int` that a `.config` leaves out when something hides it
+/// (a `depends on` that is n), with its literal default. A crate that is
+/// compiled either way reads the const and gets the value the symbol would
+/// have had; an int with no such default is not listed.
+pub fn hidden_int_defaults(syms: &[KconfigSymbol]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = syms
+        .iter()
+        .filter(|s| s.is_int && !s.always_written)
+        .filter_map(|s| s.int_default.clone().map(|d| (s.name.clone(), d)))
         .collect();
     out.sort();
     out.dedup();
@@ -647,6 +680,21 @@ mod tests {
         }
         // an int is never in the bool list, wherever it is
         assert!(!hidden.iter().any(|n| n == "INT_IN_VISIBLE_IF"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hidden_ints_keep_their_literal_default() {
+        let dir = tree(&[
+            ("Kconfig", "mainmenu \"t\"\nconfig TOP\n    bool \"top\"\n    default y\nsource \"config/Kconfig.a\"\n"),
+            ("config/Kconfig.a", concat!(
+                "config SHOWN\n    int \"s\"\n    default 7\n",
+                "config HIDDEN\n    int \"h\"\n    range 1 9\n    default 3\n    depends on TOP\n",
+                "config COND\n    int \"c\"\n    default 5 if TOP\n    depends on TOP\n",
+            )),
+        ]);
+        let (syms, _) = read_kconfig_tree(&dir, "Kconfig").unwrap();
+        assert_eq!(hidden_int_defaults(&syms), vec![("HIDDEN".to_string(), "3".to_string())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

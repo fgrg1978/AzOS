@@ -38,14 +38,54 @@ config USB_FAULT_BAN
     help
       crates/drivers/usb/src/usbcore/budget.rs. A class driver that gives up on
       its device because the device keeps failing it (the HID driver after 16
-      consecutive failed interrupt transfers) tells the USB core, which keeps
-      a strike against the physical port. Unplugging the device and plugging
-      it back does not clear the strikes; the third within ten minutes makes
-      the core ignore the port for 30 seconds (decision record `usb-authorize`,
-      reason 9). n: no memory across plugs, a device can wear its driver out
-      and be admitted again at once. The robot and industrial presets turn it
-      on: nobody is at the port to notice a device that misbehaves on purpose.
+      consecutive failed interrupt transfers or a setup stage that never
+      answers, mass storage after a failed transport or a unit that never
+      becomes ready, CDC serial and network and SMSC95xx after a failed
+      setup request, a timeout or a run of failed bulk transfers, the camera
+      after a failed negotiation or a stream that never delivers a frame)
+      tells the USB core, which keeps a strike against the physical port.
+      Unplugging the device and plugging it back does not clear the strikes;
+      USB_FAULT_STRIKES of them within USB_FAULT_WINDOW_S make the core ignore
+      the port for USB_FAULT_BAN_S (decision record `usb-authorize`, reason 9).
+      n: no memory across plugs, a device can wear its driver out and be
+      admitted again at once. The robot and industrial presets turn it on:
+      nobody is at the port to notice a device that misbehaves on purpose.
       Only with USB_HOST.
+
+config USB_FAULT_STRIKES
+    int "USB: strikes against a port that ban it"
+    range 1 100
+    default 3
+    depends on USB_FAULT_BAN
+    help
+      crates/drivers/usb/src/usbcore/budget.rs. How many times a class driver
+      may give up on a device on the same physical port, within
+      USB_FAULT_WINDOW_S of the previous strike, before the port is ignored
+      for USB_FAULT_BAN_S. 1 bans on the first. Only with USB_FAULT_BAN.
+
+config USB_FAULT_WINDOW_S
+    int "USB: seconds a strike against a port is remembered"
+    range 1 86400
+    default 600
+    depends on USB_FAULT_BAN
+    help
+      crates/drivers/usb/src/usbcore/budget.rs. A strike is forgotten when the
+      port's next one comes later than this after it, so devices that fail
+      once a day never add up. Longer remembers a slow offender, at the cost
+      of banning a port that failed for unrelated reasons weeks apart.
+      Only with USB_FAULT_BAN.
+
+config USB_FAULT_BAN_S
+    int "USB: seconds a banned port is ignored"
+    range 1 86400
+    default 30
+    depends on USB_FAULT_BAN
+    help
+      crates/drivers/usb/src/usbcore/budget.rs. How long the core does not
+      enumerate anything on a port that used its strikes; afterwards it gets
+      a clean budget. It is also the time a port is ignored after it used up
+      its enumeration attempts (a device or hub that never answers). Only with
+      USB_FAULT_BAN.
 
 config USB_HID_REPEAT_DELAY_MS
     int "USB keyboard: milliseconds a key is held before it repeats"

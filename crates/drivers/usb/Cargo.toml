@@ -75,6 +75,8 @@ canary-msc-no-recovery = []
 canary-msc-medium-retried = []
 # A ready disk that fails or re-identifies retires nothing.
 canary-msc-look-ignores-failure = []
+# The strike, window and ban limits are the constants of the default Kconfig.
+canary-limits-fixed = []
 # A DWC3 whose dr_mode is not `host` is taken for a host anyway.
 canary-dr-mode = []
 # An arena page zeroed by the CPU is not cleaned for a non-coherent controller.

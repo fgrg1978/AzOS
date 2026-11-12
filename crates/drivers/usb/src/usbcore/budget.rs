@@ -21,10 +21,14 @@
 pub const BUDGET: u8 = 3;
 /// The wait after the first failure; each further failure doubles it.
 pub const BACKOFF_US: u64 = 1_000_000;
-/// How long a port that used its budget is ignored.
-pub const BAN_US: u64 = 30_000_000;
-/// How long a strike is remembered.
-pub const STRIKE_MEMORY_US: u64 = 600_000_000;
+/// How long a port that used its budget or its strikes is ignored (Kconfig
+/// `USB_FAULT_BAN_S`).
+pub const BAN_US: u64 = if cfg!(feature = "canary-limits-fixed") { 30_000_000 } else { azos_limits::USB_FAULT_BAN_S as u64 * 1_000_000 };
+/// How long a strike is remembered (Kconfig `USB_FAULT_WINDOW_S`).
+pub const STRIKE_MEMORY_US: u64 =
+    if cfg!(feature = "canary-limits-fixed") { 600_000_000 } else { azos_limits::USB_FAULT_WINDOW_S as u64 * 1_000_000 };
+/// Strikes that ban a port (Kconfig `USB_FAULT_STRIKES`).
+pub const STRIKES: u8 = if cfg!(feature = "canary-limits-fixed") { 3 } else { azos_limits::USB_FAULT_STRIKES as u8 };
 const ENTRIES: usize = 16;
 
 #[derive(Clone, Copy)]
@@ -144,7 +148,7 @@ impl PortBudget {
         }
         e.strikes = e.strikes.saturating_add(1);
         e.last_strike_us = now_us;
-        if e.strikes >= BUDGET {
+        if e.strikes >= STRIKES {
             e.strikes = 0;
             e.failures = BUDGET;
             e.until_us = now_us.saturating_add(BAN_US);

@@ -13591,6 +13591,44 @@ host_job host_canary_row "usb: strikes cleared by a plug canary" usb-tests canar
     a_device_its_driver_gave_up_on_is_not_admitted_again_at_once
 host_job host_canary_row "usb-hid: given-up interface not charged canary" usb-hid-tests canary-no-charge \
     an_interface_given_up_on_is_charged_to_its_port
+# The strike, window and ban limits are Kconfig ints (USB_FAULT_STRIKES,
+# USB_FAULT_WINDOW_S, USB_FAULT_BAN_S). The host suites run with their defaults,
+# which the constants of the core also are, so these rows run the limit tests with
+# values that are not: 2 strikes, 100 s, 5 s.
+usb_limits_cfg() { # usb_limits_cfg <file>
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    printf 'CONFIG_USB_FAULT_STRIKES=2\nCONFIG_USB_FAULT_WINDOW_S=100\nCONFIG_USB_FAULT_BAN_S=5\n' >>"$1"
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
+        && grep -q '^CONFIG_USB_FAULT_BAN=y$' "$1" && grep -q '^CONFIG_USB_FAULT_STRIKES=2$' "$1" \
+        && grep -q '^CONFIG_USB_FAULT_WINDOW_S=100$' "$1" && grep -q '^CONFIG_USB_FAULT_BAN_S=5$' "$1"
+}
+usb_limits_row() { # <label>
+    local out cfg="$AZOS_OUT/build/usb-limits-host.config"
+    ci_tier_skips "$1" && return 0
+    printf "  %-26s" "${1}..."
+    usb_limits_cfg "$cfg" || { bad; echo "      $cfg lost the USB_FAULT limits"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/usb-tests-limits" \
+        host_cargo out "${REPO_ROOT}/tests/host/usb-tests" test --release -- configured a_device_its_driver_gave_up
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+usb_limits_canary_row() { # <label>
+    local out cfg="$AZOS_OUT/build/usb-limits-host-canary.config"
+    ci_tier_skips "$1" && return 0
+    printf "  %-26s" "${1}..."
+    usb_limits_cfg "$cfg" || { bad; echo "      $cfg lost the USB_FAULT limits"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/usb-tests-limits-canary" \
+        host_cargo out "${REPO_ROOT}/tests/host/usb-tests" test --release --features canary-limits-fixed -- configured a_device_its_driver_gave_up
+    if echo "$out" | qgrep -qE "test result: FAILED\. [0-9]+ passed; [1-9][0-9]* failed"; then ok
+    else
+        bad; echo "      canary-limits-fixed: the limit tests did not fail with constants"
+        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job usb_limits_row "usb: strike, window and ban limits from Kconfig"
+host_job usb_limits_canary_row "usb: fixed limits canary"
 host_job host_canary_row "usb: port failure budget canary" usb-tests canary-port-no-budget \
     a_port_that_keeps_failing_is_left_alone_for_a_while
 host_job host_canary_row "usb: hub status length canary" usb-tests canary-hub-mps \
