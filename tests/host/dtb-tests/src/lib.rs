@@ -2159,6 +2159,92 @@ mod tests {
         }
     }
 
+
+    // ── The /memory claim against the device windows (`dtb_mem_windows`) ──
+
+    /// `/ { memory@<base> { reg = <base size> } soc { <nodes> } }`, 2 cells each.
+    fn memory_and_devices(mem: (u64, u64), nodes: &[(&str, &str, u64, u64)]) -> Vec<u8> {
+        let mut f = Fdt::new();
+        f.begin("").prop("#address-cells", &be32(2)).prop("#size-cells", &be32(2));
+        f.begin("memory@0").prop("device_type", &cstr("memory"))
+            .prop("reg", &[be64(mem.0), be64(mem.1)].concat()).end();
+        f.begin("soc").prop("#address-cells", &be32(2)).prop("#size-cells", &be32(2))
+            .prop("ranges", &[]);
+        for &(name, compat, base, size) in nodes {
+            f.begin(name).prop("compatible", &cstr(compat))
+                .prop("reg", &[be64(base), be64(size)].concat()).end();
+        }
+        f.end().end().blob()
+    }
+
+    fn windows_in(blob: &[u8], lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        let mut out = [(0u64, 0u64); 8];
+        let n = unsafe { azos_dtb::dtb_mem_windows(blob.as_ptr(), lo, hi, &mut out) }.expect("walks");
+        out[..n.min(8)].to_vec()
+    }
+
+    /// The parser reports a hostile `/memory` as claimed; bounding it is the
+    /// boot's (`pmm::vet_range`).
+    #[test]
+    fn fw_mem_huge_claim_is_read_as_claimed() {
+        let b = memory_and_devices((0x8000_0000, 1 << 40), &[]);
+        let info = unsafe { azos_dtb::dtb_parse(b.as_ptr()) }.expect("parses");
+        assert_eq!((info.mem_base, info.mem_size), (0x8000_0000, 1 << 40));
+    }
+
+    /// A UART whose `reg` lies inside `/memory` is a window to cut out; one
+    /// outside is not listed. Canary: drop the `base < hi` test in
+    /// `dtb_mem_windows` and the outside one is listed too.
+    #[test]
+    fn fw_mem_device_inside_the_claim_is_a_window_and_one_outside_is_not() {
+        let b = memory_and_devices((0x8000_0000, 0x1000_0000), &[
+            ("uart@10000000", "ns16550a", 0x1000_0000, 0x100),
+            ("uart@80100000", "ns16550a", 0x8010_0000, 0x100),
+        ]);
+        assert_eq!(windows_in(&b, 0x8000_0000, 0x9000_0000), [(0x8010_0000, 0x100)]);
+        assert_eq!(windows_in(&b, 0x8000_0000, 0x8010_0000), [], "ends where the window starts");
+        assert_eq!(windows_in(&b, 0x8010_0100, 0x9000_0000), [], "starts where the window ends");
+    }
+
+    /// The host bridge's ECAM and `ranges` windows count.
+    /// Canary: leave the `[h.io, h.mem32, h.mem64]` loop out of `dtb_mem_windows`.
+    #[test]
+    fn fw_mem_pci_host_windows_are_windows() {
+        let b = riscv_virt_pci(false);
+        let w = windows_in(&b, 0x4000_0000, 0x5000_0000);
+        assert!(w.contains(&(0x4000_0000, 0x4000_0000)), "the 32-bit memory window: {w:x?}");
+        let w = windows_in(&b, 0x3000_0000, 0x3000_1000);
+        assert!(w.contains(&(0x3000_0000, 0x1000_0000)), "the ECAM: {w:x?}");
+        assert_eq!(windows_in(&b, 0x8000_0000, 0x9000_0000), []);
+    }
+
+    /// Nodes that describe RAM are carve-outs, not windows.
+    /// Canary: empty `RAM_BACKED`; the pool and the framebuffer are listed.
+    #[test]
+    fn fw_mem_nodes_that_describe_ram_are_not_windows() {
+        let b = memory_and_devices((0x8000_0000, 0x1000_0000), &[
+            ("pool@80400000", "shared-dma-pool", 0x8040_0000, 0x40_0000),
+            ("framebuffer@8f000000", "simple-framebuffer", 0x8f00_0000, 0x12_0000),
+            ("ram@8e000000", "ramoops", 0x8e00_0000, 0x1000),
+        ]);
+        assert_eq!(windows_in(&b, 0x8000_0000, 0x9000_0000), []);
+    }
+
+    /// More windows than the caller has room for are counted, so the boot can
+    /// refuse instead of missing the one that did not fit.
+    /// Canary: count only the windows stored.
+    #[test]
+    fn fw_mem_windows_past_the_buffer_are_counted() {
+        let names: Vec<String> = (0..12).map(|i| format!("uart@{:x}", 0x8010_0000u64 + i * 0x1000)).collect();
+        let nodes: Vec<(&str, &str, u64, u64)> = names.iter().enumerate()
+            .map(|(i, n)| (n.as_str(), "ns16550a", 0x8010_0000 + i as u64 * 0x1000, 0x100)).collect();
+        let b = memory_and_devices((0x8000_0000, 0x1000_0000), &nodes);
+        let mut out = [(0u64, 0u64); 8];
+        let n = unsafe { azos_dtb::dtb_mem_windows(b.as_ptr(), 0x8000_0000, 0x9000_0000, &mut out) };
+        assert_eq!(n, Some(12));
+        assert_eq!(out[7], (0x8010_7000, 0x100));
+    }
+
 }
 
 // ── The hardware bus: device nodes ──────────────────────────────────────────

@@ -3375,6 +3375,51 @@ pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> O
     }
 }
 
+/// Nodes whose `reg` lies in RAM by design: carve-outs of `/memory`, not
+/// device windows.
+const RAM_BACKED: [&[u8]; 4] =
+    [b"shared-dma-pool", b"restricted-dma-pool", b"simple-framebuffer", b"ramoops"];
+
+/// The device windows that overlap `[lo, hi)`, written to `out`: every
+/// device node's `reg` (both entries) and the PCI host's ECAM and `ranges`
+/// windows. Returns how many there were, which may exceed `out.len()` (the
+/// rest were not stored); `None` for a blob [`dtb_devices`] refuses. Nodes
+/// that describe RAM ([`RAM_BACKED`]) are not windows.
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+pub unsafe fn dtb_mem_windows(ptr: *const u8, lo: u64, hi: u64, out: &mut [(u64, u64)]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut note = |base: u64, size: u64| {
+        if size != 0 && base < hi && base.saturating_add(size) > lo {
+            if let Some(slot) = out.get_mut(n) {
+                *slot = (base, size);
+            }
+            n += 1;
+        }
+    };
+    // SAFETY: the caller's precondition.
+    let walked = unsafe {
+        dtb_devices(ptr, &mut |d| {
+            if d.compatible.split(|&b| b == 0).any(|c| RAM_BACKED.contains(&c)) {
+                return;
+            }
+            note(d.base, d.size);
+            if let Some((b, s)) = d.reg2 {
+                note(b, s);
+            }
+        })
+    };
+    // SAFETY: as above.
+    if let Some(h) = unsafe { dtb_pci_host(ptr) } {
+        note(h.ecam_base, h.ecam_size);
+        for w in [h.io, h.mem32, h.mem64].into_iter().flatten() {
+            note(w.cpu_base, w.size);
+        }
+    }
+    walked.map(|_| n)
+}
+
 // ---------------------------------------------------------------
 // SPI slaves (nodes the device list cannot report)
 // ---------------------------------------------------------------
