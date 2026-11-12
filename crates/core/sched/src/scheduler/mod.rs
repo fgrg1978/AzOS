@@ -3151,6 +3151,21 @@ pub fn thread_pins_memory(tid: u32) -> bool {
     idx_for_tid(tid).is_some_and(|idx| crate::domain::mem_locked(task_domain(idx))) || thread_is_realtime(tid)
 }
 
+/// A live task of the Domain `key` whose memory reclaim leaves alone
+/// ([`thread_pins_memory`]): its TID. Asked of the Domain, so a pin does not
+/// end with whichever thread took a reference. A scan of the task table.
+pub fn domain_pinning_task(key: crate::domain::Key) -> Option<u32> {
+    if key == crate::domain::NONE {
+        return None;
+    }
+    (0..MAX_TASKS)
+        // SAFETY: reads of the slot table, as `idx_for_tid`'s scan makes them;
+        // a slot freed meanwhile answers a TID that names no task, or 0.
+        .filter(|&i| unsafe { TASK_VALID[i].load(Ordering::Acquire) } && task_domain(i) == key)
+        .map(|i| TASKS[i].tid)
+        .find(|&tid| tid != 0 && thread_pins_memory(tid))
+}
+
 /// Is the thread `tid` a real-time one: a real-time class, or a base priority
 /// in the real-time band? A priority inheritance boost does not count, nor
 /// does service on a donated scheduling context (IPC): they come and go

@@ -397,9 +397,6 @@ pub struct MemHolder {
     /// The Domain holding the references ([`holder_key`]); the table's own
     /// owner for the kernel's references. Meaningful only when `refs > 0`.
     pub key: u32,
-    /// The process id the Domain's most recent acquire came from: whose group
-    /// reclaim asks whether its memory is pinned ([`Host::pins_memory`]).
-    pub proc: u32,
     /// References this task currently holds (create counts as one, each
     /// successful `memobj_acquire_ref` counts as one). `0` ⇒ free holder slot.
     ///
@@ -458,7 +455,7 @@ pub struct MemHolder {
 
 impl MemHolder {
     pub const fn empty() -> Self {
-        Self { key: 0, proc: 0, refs: 0, map_va: 0, map_pages: 0, map_off: 0, pinned: false, map_space: None, map_write: false, map_max_write: false, ends: 0, building: false, build_write: false }
+        Self { key: 0, refs: 0, map_va: 0, map_pages: 0, map_off: 0, pinned: false, map_space: None, map_write: false, map_max_write: false, ends: 0, building: false, build_write: false }
     }
 
     /// Are leaves of this holder in flight, which the record does not name?
@@ -943,9 +940,11 @@ pub trait Host: Sync {
     /// Frames of the Domain `key`, for a page restored: never refused, the page is
     /// already in memory.
     fn charge_restore(&self, key: u32);
-    /// Is the process `tid` one whose memory reclaim leaves alone: a thread of its
-    /// group has a Domain on a `mem = "locked"` row, or is a real-time task?
-    fn pins_memory(&self, tid: u32) -> bool;
+    /// A live task of the Domain `key` whose memory reclaim leaves alone (its
+    /// Domain is on a `mem = "locked"` row, or it is real-time): its TID. Asked
+    /// of the Domain that holds the references, so a pin does not end with the
+    /// thread that took them.
+    fn pins_memory(&self, key: u32) -> Option<u32>;
 }
 
 /// A thin pointer to the [`Host`], which the hook cell can hold.
@@ -1300,7 +1299,7 @@ fn create_core(
         }
     }
 
-    let r = claim_slot(owner_key, owner_task, &pages[..page_count], spec, key);
+    let r = claim_slot(owner_key, &pages[..page_count], spec, key);
     if r.is_none() {
         // Refused at claim time (quota or table filled since the pre-check):
         // the pages were never published, so they go straight back.
@@ -1388,15 +1387,14 @@ fn free_frames(pages: &[usize]) {
 
 /// Claim a slot for the already-allocated, already-zeroed `pages` and publish
 /// them. `None` leaves `pages` owned by the caller.
-fn claim_slot(owner_key: u32, owner_task: u32, pages: &[usize], spec: &MemSpec, charge_key: u32) -> Option<u32> {
-    claim_slot_cow(owner_key, owner_task, pages, spec, charge_key, 0, None)
+fn claim_slot(owner_key: u32, pages: &[usize], spec: &MemSpec, charge_key: u32) -> Option<u32> {
+    claim_slot_cow(owner_key, pages, spec, charge_key, 0, None)
 }
 
 /// [`claim_slot`] for pages whose frames another object shares: bit `i` of
 /// `cow_shared` is page `i`.
 fn claim_slot_cow(
     owner_key: u32,
-    owner_task: u32,
     pages: &[usize],
     spec: &MemSpec,
     charge_key: u32,
@@ -1452,7 +1450,7 @@ fn claim_slot_cow(
         region.ident = LAYOUT.pack(slot as u32, gen);
         // The creator's initial reference is booked against *it*, so its own
         // later `memobj_release` is the only thing that can give it back.
-        region.holders[0] = MemHolder { key: owner_key, proc: owner_task, refs: 1, ..MemHolder::empty() };
+        region.holders[0] = MemHolder { key: owner_key, refs: 1, ..MemHolder::empty() };
 
         return Some(LAYOUT.pack(slot as u32, gen));
     }
@@ -1531,11 +1529,11 @@ pub fn memobj_acquire_ref(tid: u32, r: u32) -> Result<(usize, MemPerms), MemObjE
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let key = holder_key(tid).ok_or(MemObjError::Closed)?;
-    acquire_locked(&mut regions[i], key, tid).ok_or(MemObjError::Closed)
+    acquire_locked(&mut regions[i], key).ok_or(MemObjError::Closed)
 }
 
 /// The acquire body, on an active region with the table lock held.
-fn acquire_locked(region: &mut MemObj, key: u32, proc: u32) -> Option<(usize, MemPerms)> {
+fn acquire_locked(region: &mut MemObj, key: u32) -> Option<(usize, MemPerms)> {
     let (idx, existing) = holder_slot(region, key)?;
     // `checked_add`: `refs` is driven by an unprivileged syscall loop, and
     // with `overflow-checks = true` a bare `+= 1` at u32::MAX would panic —
@@ -1544,9 +1542,8 @@ fn acquire_locked(region: &mut MemObj, key: u32, proc: u32) -> Option<(usize, Me
     let next = region.holders[idx].refs.checked_add(1)?;
     if existing {
         region.holders[idx].refs = next;
-        region.holders[idx].proc = proc;
     } else {
-        region.holders[idx] = MemHolder { key, proc, refs: 1, ..MemHolder::empty() };
+        region.holders[idx] = MemHolder { key, refs: 1, ..MemHolder::empty() };
     }
     Some((region.page_count, region.perms))
 }
@@ -2415,7 +2412,7 @@ pub fn memobj_write_pin(r: u32, bytes: usize, out: &mut [usize]) -> Result<Optio
     if region.purge == PurgeState::Purged {
         return Err(MemObjError::Purged);
     }
-    acquire_locked(region, MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
+    acquire_locked(region, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     for (k, slot) in out[..pages].iter_mut().enumerate() {
         #[cfg(not(feature = "memobj-write-first-frame-canary"))]
         let pa = region.frame(k).unwrap_or(0);
@@ -3106,7 +3103,7 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
             uncharge();
             return Err(MemObjError::Busy);
         }
-        if acquire_locked(&mut regions[i], holder, tid).is_none() {
+        if acquire_locked(&mut regions[i], holder).is_none() {
             drop(regions);
             uncharge();
             return Err(MemObjError::Closed);
@@ -3140,13 +3137,13 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
 
     let result = if lazy {
         let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-        claim_slot_cow(owner_key, owner_task, &pages[..n], &spec, key, mask, None).ok_or(MemObjError::NoMem).inspect_err(|_| {
+        claim_slot_cow(owner_key, &pages[..n], &spec, key, mask, None).ok_or(MemObjError::NoMem).inspect_err(|_| {
             for &p in &pages[..n] {
                 let _ = crate::cow::page_decref(p);
             }
         })
     } else {
-        copy_into_new(&pages[..n], owner_key, owner_task, &spec, key)
+        copy_into_new(&pages[..n], owner_key, &spec, key)
     };
     // The temporary reference goes back whichever way it ended. `tid` may
     // have had none before (then its holder entry goes with it) or others.
@@ -3169,7 +3166,7 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
 
 /// The eager half of [`memobj_clone`]: a fresh frame per page of `src_pages`
 /// holding the same bytes, published as a new object.
-fn copy_into_new(src_pages: &[usize], owner_key: u32, owner_task: u32, spec: &MemSpec, key: u32) -> Result<u32, MemObjError> {
+fn copy_into_new(src_pages: &[usize], owner_key: u32, spec: &MemSpec, key: u32) -> Result<u32, MemObjError> {
     let mut fresh = [0usize; MAX_MEMOBJ_PAGES];
     for (k, &sp) in src_pages.iter().enumerate() {
         match crate::pmm::alloc_page() {
@@ -3191,7 +3188,7 @@ fn copy_into_new(src_pages: &[usize], owner_key: u32, owner_task: u32, spec: &Me
             }
         }
     }
-    claim_slot(owner_key, owner_task, &fresh[..src_pages.len()], spec, key).ok_or_else(|| {
+    claim_slot(owner_key, &fresh[..src_pages.len()], spec, key).ok_or_else(|| {
         free_frames(&fresh[..src_pages.len()]);
         MemObjError::NoMem
     })
@@ -3491,7 +3488,7 @@ pub fn memobj_move(from_tid: u32, to_tid: u32, r: u32) -> Result<Moved, MemObjEr
     if existing {
         regions[i].holders[ti].refs = total;
     } else {
-        regions[i].holders[ti] = MemHolder { key: to, proc: to_tid, refs: total, ..MemHolder::empty() };
+        regions[i].holders[ti] = MemHolder { key: to, refs: total, ..MemHolder::empty() };
     }
     // A pipe's ends go with the references (counted once per holding task).
     ends_merge_locked(&mut regions[i], sender.ends, ti);
@@ -3748,7 +3745,7 @@ pub fn memobj_frames_pin(r: u32, out: &mut [usize]) -> Result<usize, MemObjError
     if region.purge == PurgeState::Purged {
         return Err(MemObjError::Purged);
     }
-    acquire_locked(region, MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
+    acquire_locked(region, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     for (k, slot) in out.iter_mut().enumerate().take(region.page_count) {
         *slot = crate::addr::phys_to_virt(region.frame(k).unwrap_or(0));
     }
@@ -3773,7 +3770,7 @@ pub fn memobj_dma_pin(r: u32) -> Result<(u64, usize), MemObjError> {
     {
         return Err(MemObjError::BadArg);
     }
-    acquire_locked(region, MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
+    acquire_locked(region, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     Ok((region.frame(0).unwrap_or(0) as u64, region.page_count * azos_arch::PAGE_SIZE))
 }
 
@@ -3941,7 +3938,7 @@ pub fn memobj_create_paged(
     }
     let spec = MemSpec { kind: MemKind::Paged, perms, attrs: 0, device_visible: false };
     let st = PagedState { backing, key, first: first_page, size: file_size, dirty: 0, flushing: 0, users: 0, maps: 0 };
-    claim_slot_cow(MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER, &[0usize; MAX_MEMOBJ_PAGES][..pages], &spec, 0, 0, Some(st))
+    claim_slot_cow(MEMOBJ_KERNEL_OWNER, &[0usize; MAX_MEMOBJ_PAGES][..pages], &spec, 0, 0, Some(st))
         .ok_or(MemObjError::NoMem)
 }
 
@@ -4580,7 +4577,7 @@ pub fn memobj_pin_for_map(r: u32) -> Result<bool, MemObjError> {
     if o.purge == PurgeState::Purged {
         return Err(MemObjError::Purged);
     }
-    acquire_locked(o, MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
+    acquire_locked(o, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     Ok(true)
 }
 
@@ -4698,20 +4695,22 @@ fn swap_eligible(o: &MemObj, key: u32) -> bool {
         && o.cow_shared == 0
 }
 
-/// A holder that keeps the object's memory in place: the kernel, or a process
-/// that pins its memory ([`Host::pins_memory`]). The holder's tid.
+/// A holder that keeps the object's memory in place: the kernel
+/// ([`MEMOBJ_KERNEL_OWNER`]), or a Domain with a task that pins its memory
+/// ([`Host::pins_memory`]), whose TID is answered.
 ///
 /// Canary `object-mapper-pin-canary`: only the object's owner is asked whether
-/// its memory is pinned, not each mapper.
+/// its memory is pinned, not each holder. Canary `memobj-pin-not-asked-canary`:
+/// no Domain is asked, so a real-time holder's object is taken.
 fn pinning_holder(o: &MemObj) -> Option<u32> {
-    o.holders
-        .iter()
-        .find(|h| {
-            h.refs > 0
-                && (h.key == MEMOBJ_KERNEL_OWNER
-                    || ((!cfg!(feature = "object-mapper-pin-canary") || h.key == o.owner_key) && host().pins_memory(h.proc)))
-        })
-        .map(|h| if h.key == MEMOBJ_KERNEL_OWNER { h.key } else { h.proc })
+    o.holders.iter().filter(|h| h.refs > 0).find_map(|h| {
+        if h.key == MEMOBJ_KERNEL_OWNER {
+            return Some(h.key);
+        }
+        let asked = (!cfg!(feature = "object-mapper-pin-canary") || h.key == o.owner_key)
+            && !cfg!(feature = "memobj-pin-not-asked-canary");
+        if asked { host().pins_memory(h.key) } else { None }
+    })
 }
 
 /// Is nothing in flight on the object that a reclaimer's unmap could miss?
@@ -4988,10 +4987,10 @@ pub fn memobj_claim_restore(r: u32, idx: usize) -> RestoreClaim {
     RestoreClaim::Claimed
 }
 
-/// Does reclaim leave the memory of the process `tid` alone ([`Host::pins_memory`])?
+/// Does reclaim leave the memory of `tid`'s Domain alone ([`Host::pins_memory`])?
 /// What `MEMOBJ_RESTORE` asks before it restores for the caller.
 pub fn memobj_holder_pins(tid: u32) -> bool {
-    host().pins_memory(tid)
+    holder_key(tid).and_then(|k| host().pins_memory(k)).is_some()
 }
 
 /// The packed reference and page count of the first swappable object at or after
@@ -5025,9 +5024,10 @@ fn out_object(from: usize, holds: impl Fn(&MemHolder) -> bool) -> Option<(usize,
 /// moment the holder's reference exists no take reaches the object, so a
 /// `false` stays true for as long as the process pins.
 pub fn memobj_pins_with_pages_away(tid: u32, r: u32) -> Result<bool, MemObjError> {
+    let pins = memobj_holder_pins(tid);
     let regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    Ok(away_pages(&regions[i]) != 0 && host().pins_memory(tid))
+    Ok(away_pages(&regions[i]) != 0 && pins)
 }
 
 /// End the hold a [`memobj_fault_look`] `Frame` answer put on `r`.
@@ -5150,7 +5150,7 @@ pub fn __memobj_set_refs_for_tests(shm_id: u32, tid: u32, refs: u32) {
     let region = &mut regions[shm_id as usize];
     let key = holder_key(tid).expect("a live tid");
     let (idx, _) = holder_slot(region, key).expect("a holder slot");
-    region.holders[idx] = MemHolder { key, proc: tid, refs, ..MemHolder::empty() };
+    region.holders[idx] = MemHolder { key, refs, ..MemHolder::empty() };
 }
 
 /// A space over `root` for a host test's mapping record.
@@ -8241,6 +8241,35 @@ mod tests {
         assert!(!memobj_books_ref(r, ROOT_A, VA), "A's exec forgets it");
         assert!(UNMAPS.lock().unwrap().is_empty(), "an exec unmaps nothing");
         azos_sched::shim_set_shared(A, Some(false));
+        memobj_release_all(A);
+        assert_eq!(refs(LAYOUT.idx(r)), None);
+    }
+
+    /// **A pin is the Domain's, not the acquiring thread's.** A real-time
+    /// Domain makes a swappable object; B, a thread of it, takes a reference and
+    /// exits. The Domain still has a task that pins its memory, so the object is
+    /// no storm's, whoever took the reference last; once no task of the Domain
+    /// pins, it is.
+    ///
+    /// **Canary.** `memobj-pin-not-asked-canary`: no Domain is asked, and the
+    /// real-time Domain's object is taken.
+    #[test]
+    fn a_pin_is_the_domains_and_outlives_the_thread_that_took_the_reference() {
+        let _g = setup();
+        let key = holder_key(A).unwrap();
+        let r = memobj_create_spec(A, 1, &MemSpec { attrs: ATTR_SWAPPABLE, ..MemSpec::anon(MemPerms::ReadWrite) }).expect("create");
+        let t = Thread::of(B, A);
+        memobj_acquire_ref(B, r).expect("the thread takes a reference");
+        drop(t);
+        azos_sched::shim_pin_domain(key, A);
+        let candidate = || {
+            let regions = MEMOBJS.lock();
+            let i = live_index(&regions, r).unwrap();
+            swap_candidate(&regions[i], regions[i].charge_key)
+        };
+        assert!(!candidate(), "the Domain pins it after the acquiring thread is gone");
+        azos_sched::shim_pin_domain(key, 0);
+        assert!(candidate(), "nothing of the Domain pins: the storm's");
         memobj_release_all(A);
         assert_eq!(refs(LAYOUT.idx(r)), None);
     }

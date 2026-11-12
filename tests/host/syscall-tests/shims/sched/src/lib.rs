@@ -467,6 +467,13 @@ pub fn thread_pins_memory(tid: u32) -> bool {
 
 static REALTIME_TASKS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
+/// Every task [`thread_pins_memory`] answers for: the pinned and the real-time.
+pub fn shim_pinning_tasks() -> Vec<u32> {
+    let mut v = PINNED_TASKS.lock().unwrap().clone();
+    v.extend(REALTIME_TASKS.lock().unwrap().iter().copied());
+    v
+}
+
 /// Test-only control surface: make `tid` a real-time thread
 /// (`scheduler::thread_is_realtime`), which also pins its memory.
 pub fn shim_set_realtime(tid: u32, rt: bool) {
@@ -1553,6 +1560,10 @@ pub mod group {
         if leader != 0 {
             v.push((tid, leader));
         }
+    }
+    /// The process a thread [`shim_join_group`] joined belongs to.
+    pub fn shim_leader_of(tid: u32) -> Option<u32> {
+        THREADS.lock().unwrap().iter().find(|&&(t, _)| t == tid).map(|&(_, l)| l)
     }
     /// `f` of the process itself, or of any thread joined to it.
     pub fn any_member(leader: u32, f: impl Fn(u32) -> bool) -> bool {

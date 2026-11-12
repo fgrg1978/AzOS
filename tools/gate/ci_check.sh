@@ -14408,6 +14408,8 @@ host_job host_canary_row "memobj: space kept at exit canary" ipc-tests memobj-sp
     a_members_exit_takes_its_spaces_records_and_the_successor_maps
 host_job host_canary_row "memobj: last release no unmap canary" ipc-tests memobj-last-release-no-unmap-canary \
     the_last_member_unmaps_a_live_members_mapping_before_the_frames_go
+host_job host_canary_row "memobj: pin not asked canary" ipc-tests memobj-pin-not-asked-canary \
+    a_pin_is_the_domains_and_outlives_the_thread_that_took_the_reference
 # The exit hook runs for every thread; a Domain's references and charge go with
 # its last member. memobj-release-at-thread-exit-canary: every exit releases them.
 host_job host_canary_row "memobj: release at thread exit canary" ipc-tests memobj-release-at-thread-exit-canary \
@@ -14960,15 +14962,15 @@ host_job zpool_host_canary_row "swap: fork with a page out canary" swap-inherit-
 host_job zpool_host_row "age: slots name the resident pages" aging_tracks_the_pages_the_slots_name_resident
 host_job zpool_host_canary_row "age: slots canary" age-slots-ignored-canary \
     aging_tracks_the_pages_the_slots_name_resident
-# A real-time thread anywhere in a process pins what the process maps
-# (swap-group-leader-only-canary: only the leader is asked); a storm that leaves
+# A real-time thread anywhere in a Domain pins what the Domain holds
+# (memobj-pin-not-asked-canary: no Domain is asked); a storm that leaves
 # a pinned mapper's object alone records it once per object
 # (swap-skip-unrecorded-canary: no record; swap-skip-every-page-canary: one per
 # page); a swappable object is refused as a kernel ring and the refusal is
 # recorded (swappable-ring-allowed-canary); a memory kill is a decision record
 # (decisions-tests, mem-kill-unrecorded-canary).
 host_job zpool_host_row "swap: RT thread in a plain group" a_real_time_thread_in_a_plain_group_pins_the_groups_mappings
-host_job zpool_host_canary_row "swap: RT thread in a group canary" swap-group-leader-only-canary \
+host_job zpool_host_canary_row "swap: RT thread in a group canary" memobj-pin-not-asked-canary \
     a_real_time_thread_in_a_plain_group_pins_the_groups_mappings
 host_job zpool_host_row "swap: pinned skip recorded" a_skipped_pinned_object_is_recorded_once_per_storm
 host_job zpool_host_canary_row "swap: pinned skip record canary" swap-skip-unrecorded-canary \

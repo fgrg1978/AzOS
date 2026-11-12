@@ -87,6 +87,8 @@ memobj-no-kernel-map-canary = ["azos_mm/memobj-no-kernel-map-canary"]
 memobj-write-first-frame-canary = ["azos_mm/memobj-write-first-frame-canary"]
 memobj-refcount-wrap-canary = ["azos_mm/memobj-refcount-wrap-canary"]
 memobj-holder-per-thread-canary = ["azos_mm/memobj-holder-per-thread-canary"]
+# Gate canary (ipc-tests memobj, syscall-tests swap): no Domain is asked whether it pins its memory (pinning_holder), so a real-time holder's object is taken.
+memobj-pin-not-asked-canary = ["azos_mm/memobj-pin-not-asked-canary"]
 # Gate canary (ipc-tests memobj): the last member forgets another member's record without unmapping it (memobj_release_all).
 memobj-last-release-no-unmap-canary = ["azos_mm/memobj-last-release-no-unmap-canary"]
 # Gate canary (ipc-tests memobj): a shared Domain's member that exits leaves its records naming the space it frees (memobj_release_all).
@@ -107,7 +109,6 @@ memobj-sweep-every-domain-canary = ["azos_mm/memobj-sweep-every-domain-canary"]
 memobj-purge-held-canary = ["azos_mm/memobj-purge-held-canary"]
 memobj-purge-kernel-held-canary = ["azos_mm/memobj-purge-kernel-held-canary"]
 memobj-purge-locked-canary = ["azos_mm/memobj-purge-locked-canary"]
-swap-group-leader-only-canary = []
 swappable-ignored-canary = ["azos_mm/swappable-ignored-canary"]
 object-mapper-pin-canary = ["azos_mm/object-mapper-pin-canary"]
 swap-rmap-skip-canary = ["azos_mm/swap-rmap-skip-canary"]

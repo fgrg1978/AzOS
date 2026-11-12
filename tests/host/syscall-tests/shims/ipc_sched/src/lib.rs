@@ -256,6 +256,15 @@ pub fn tid_domain(tid: u32) -> Option<u32> {
     ))
 }
 
+/// A task of the Domain `key` that pins its memory: one the scheduler shim
+/// pins, whose Domain (its process's, for a thread joined to a group) is `key`.
+pub fn domain_pinning_task(key: u32) -> Option<u32> {
+    syscall_test_sched::shim_pinning_tasks().into_iter().find(|&t| {
+        let proc = syscall_test_sched::group::shim_leader_of(t).unwrap_or(t);
+        tid_domain(proc) == Some(key)
+    })
+}
+
 /// No task's address space is known to the object table here: a mapping
 /// record is matched by its Domain alone.
 pub fn task_space_root(_tid: u32) -> usize {

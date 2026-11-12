@@ -91,6 +91,22 @@ pub fn shim_set_shared(tid: u32, shared: Option<bool>) {
     });
 }
 
+static PINNING: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+/// The Domain `key` has the task `tid` that pins its memory (`tid == 0`: none).
+pub fn shim_pin_domain(key: u32, tid: u32) {
+    let mut v = PINNING.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|&(k, _)| k != key);
+    if tid != 0 {
+        v.push((key, tid));
+    }
+}
+
+/// A task of the Domain `key` that pins its memory ([`shim_pin_domain`]).
+pub fn domain_pinning_task(key: u32) -> Option<u32> {
+    PINNING.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|&&(k, _)| k == key).map(|&(_, t)| t)
+}
+
 /// The Domain of live task `tid`, `None` for a TID that names no task.
 pub fn tid_domain(tid: u32) -> Option<u32> {
     idx_for_tid(tid).map(task_domain)

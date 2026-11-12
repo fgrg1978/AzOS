@@ -3252,11 +3252,11 @@ mod swap_rows {
         azos_mm::vmm::destroy_user_pagetable(child);
     }
 
-    /// **A real-time thread anywhere in a process pins what the process maps.**
+    /// **A real-time thread anywhere in a Domain pins what the Domain holds.**
     /// B's leader is an ordinary task and a thread of B's group is real-time:
     /// the object B maps is left alone, and taken once the thread leaves.
     ///
-    /// **Canary.** `swap-group-leader-only-canary`: only the leader is asked.
+    /// **Canary.** `memobj-pin-not-asked-canary`: no Domain is asked.
     #[test]
     fn a_real_time_thread_in_a_plain_group_pins_the_groups_mappings() {
         if !azos_mm::zpool::ENABLED {
