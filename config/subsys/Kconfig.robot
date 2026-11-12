@@ -249,7 +249,7 @@ config EFFECT_WRITE_AHEAD
 
 config EFFECT_IRREVERSIBLE_DURABLE
     # cargo-feature: effect-irreversible-durable
-    bool "Durable record before an irreversible effect (unlink, truncate, OTA switch)"
+    bool "Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch)"
     depends on EFFECT_WRITE_AHEAD
     default y if PRESET_ROBOT
     default n
@@ -258,8 +258,8 @@ config EFFECT_IRREVERSIBLE_DURABLE
       goes or the hardware watchdog bites before the flusher's next pass
       (the flush interval; Documentation/effects.md, D1). That is fine for a
       motor duty, which a later effect undoes, and not for an effect nothing
-      undoes. With this option an unlink, a truncate to below a file's size
-      and the OTA slot switch are `Class::Irreversible`
+      undoes. With this option an unlink, a truncate to below a file's size,
+      a rename over an existing file, a snapshot drop and the OTA slot switch are `Class::Irreversible`
       (crates/core/actuation/src/effect_gate.rs): the gate queues the record,
       then the calling task flushes the flight recorder and waits for the
       fsync that covers it, and only then runs the effect. It does so on
@@ -274,7 +274,7 @@ config EFFECT_IRREVERSIBLE_DURABLE
       unrecorded, as before.
 
       Cost: one flush and one fsync per such effect, in the calling task and
-      only for those three effects. Nothing for any other effect, and nothing
+      only for those five effects. Nothing for any other effect, and nothing
       on a motor path.
 
       Off: the three effects are reversible, as before: held to their

@@ -28,7 +28,8 @@
 //!   queue, so a committed record leaves RAM only when the flusher wrote it.
 //!   Durability is the flusher's, a flush interval later.
 //! * [`Class::Irreversible`] (Kconfig `EFFECT_IRREVERSIBLE_DURABLE`): an
-//!   unlink, a cut below a file's size and the OTA slot switch, which no later
+//!   unlink, a cut below a file's size, a rename over an existing file, a
+//!   snapshot drop and the OTA slot switch, which no later
 //!   effect undoes. Its record is made DURABLE before the op: queued as a
 //!   reversible one is, then the caller flushes and waits for the fsync that
 //!   covers it ([`logger::commit_effect_record_durable`]). It is recorded on
@@ -126,7 +127,7 @@
 //! **Cost.** A delete or egress held by no envelope (level `full`, no meet)
 //! adds the probe and nothing else: no record, no queue slot, so a full queue
 //! cannot refuse an unlink on a dev image. The exception is an effect of
-//! [`Class::Irreversible`] (an unlink, a cut, the OTA switch, with
+//! [`Class::Irreversible`] (every delete op, the OTA switch, with
 //! `EFFECT_IRREVERSIBLE_DURABLE`): it is recorded durably under every row. An
 //! effect held by a restriction
 //! that the restriction lets through takes the ordinary reversible path: its
@@ -296,14 +297,19 @@ const fn irreversible_durable() -> bool {
 }
 
 /// The class of an effect of `kind` with `subject` as its op: [`Class::Irreversible`]
-/// for an unlink, a cut below a file's size and the OTA slot switch when the
-/// build has `EFFECT_IRREVERSIBLE_DURABLE`, [`Class::Reversible`] for every
+/// for an unlink, a cut below a file's size, a rename over an existing file,
+/// a snapshot drop and the OTA slot switch when the build has `EFFECT_IRREVERSIBLE_DURABLE`, [`Class::Reversible`] for every
 /// other effect the envelope rows hold. (A stop is [`Class::Safe`], the
 /// caller's call.)
 pub const fn class_of(kind: u8, subject: u16) -> Class {
     use azos_common::envelope::{DeleteOp, OtaOp};
     let irreversible = match kind {
-        KIND_STORAGE_DELETE => subject == DeleteOp::Unlink as u16 || subject == DeleteOp::Truncate as u16,
+        KIND_STORAGE_DELETE => {
+            subject == DeleteOp::Unlink as u16
+                || subject == DeleteOp::Truncate as u16
+                || subject == DeleteOp::Replace as u16
+                || subject == DeleteOp::SnapshotDrop as u16
+        }
         KIND_OTA_APPLY => subject == OtaOp::Switch as u16,
         _ => false,
     };

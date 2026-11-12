@@ -77,12 +77,12 @@ recorder stores.
 |--------------|--------------------------------------------------------------------|------------------------------------|
 | `Safe`       | moves a device toward its safe state (stop, brake, coast, gate a clock, assert a reset, cut a rail, power a domain off) | never |
 | `Reversible` | any other effect; a later effect can undo it                       | yes, with a receipt                |
-| `Irreversible` | an unlink, a cut below a file's size and the OTA slot switch, with `EFFECT_IRREVERSIBLE_DURABLE`; no later effect undoes it | yes, with a receipt, when its record cannot be made durable first |
+| `Irreversible` | an unlink, a cut below a file's size, a rename over an existing file (`Replace`), a snapshot drop (`SnapshotDrop`) and the OTA slot switch, with `EFFECT_IRREVERSIBLE_DURABLE`; no later effect undoes it | yes, with a receipt, when its record cannot be made durable first |
 
 An `Irreversible` effect's record is on the medium before its op runs
 (`logger::commit_effect_record_durable`: queued as a reversible one is, then the
 calling task flushes and waits for the fsync that covers it), on every envelope
-row, `full` included. It is refused (`Why::RingFull`, `RecorderBusy` or
+row, `full` included. A snapshot drop asks the gate before the azvol engine opens its transaction, from the volume's `Claim` (no spinlock, so preemption stays enabled and the caller may block); a caller inside a spinlock or with interrupts masked gets `NotDurable` like any other irreversible effect. It is refused (`Why::RingFull`, `RecorderBusy` or
 `NotDurable`) when the queue stays full after the caller's own drain, the flush
 or its fsync fails, or the caller may not block; the op does not run and the
 medium is untouched. With the option off these three effects are `Reversible`:

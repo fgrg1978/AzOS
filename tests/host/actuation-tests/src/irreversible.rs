@@ -86,14 +86,14 @@ mod on {
         3
     }
 
-    /// Which effects are irreversible: an unlink, a cut, the OTA switch.
+    /// Which effects are irreversible: every delete op and the OTA switch.
     #[test]
-    fn an_unlink_a_cut_and_the_ota_switch_are_irreversible_and_nothing_else_is() {
+    fn every_delete_op_and_the_ota_switch_are_irreversible_and_nothing_else_is() {
         assert_eq!(class_of(KIND_STORAGE_DELETE, DeleteOp::Unlink as u16), Class::Irreversible);
         assert_eq!(class_of(KIND_STORAGE_DELETE, DeleteOp::Truncate as u16), Class::Irreversible);
         assert_eq!(class_of(KIND_OTA_APPLY, OtaOp::Switch as u16), Class::Irreversible);
-        assert_eq!(class_of(KIND_STORAGE_DELETE, DeleteOp::Replace as u16), Class::Reversible);
-        assert_eq!(class_of(KIND_STORAGE_DELETE, DeleteOp::SnapshotDrop as u16), Class::Reversible);
+        assert_eq!(class_of(KIND_STORAGE_DELETE, DeleteOp::Replace as u16), Class::Irreversible);
+        assert_eq!(class_of(KIND_STORAGE_DELETE, DeleteOp::SnapshotDrop as u16), Class::Irreversible);
         assert_eq!(class_of(KIND_OTA_APPLY, OtaOp::Stage as u16), Class::Reversible);
         assert_eq!(class_of(KIND_NET_EGRESS, 0), Class::Reversible);
     }
@@ -170,6 +170,31 @@ mod on {
         assert!(!ran.get());
     }
 
+    /// A rename over a file and a snapshot drop are held to the same rule as an
+    /// unlink: a caller that may not block gets `NotDurable`, and the op does
+    /// not run. Canary `irreversible-ignores-failure-canary`: the op runs anyway.
+    #[test]
+    fn a_replace_and_a_snapshot_drop_do_not_run_when_their_record_cannot_be_made_durable() {
+        let _g = fresh();
+        effect_gate::clear_envelope_probe_for_test();
+        fn rt_yes() -> bool { true }
+        logger_set_rt_probe(rt_yes);
+        for op in [DeleteOp::Replace, DeleteOp::SnapshotDrop] {
+            let e = Effect {
+                kind: KIND_STORAGE_DELETE,
+                class: class_of(KIND_STORAGE_DELETE, op as u16),
+                subject: op as u16,
+                tid: 9,
+                a0: 1,
+                a1: 0,
+            };
+            let ran = Cell::new(false);
+            let r = issue(&e, || ran.set(true));
+            assert_eq!(r.map_err(|f| f.why), Err(Why::NotDurable));
+            assert!(!ran.get());
+        }
+    }
+
     /// A queue at its limit is drained by the caller, so a dev image's unlink
     /// is not refused for a full recorder; when the medium fails the drain
     /// makes room but the record is not durable, and the op does not run.
@@ -233,6 +258,8 @@ mod off {
         for (kind, op) in [
             (KIND_STORAGE_DELETE, DeleteOp::Unlink as u16),
             (KIND_STORAGE_DELETE, DeleteOp::Truncate as u16),
+            (KIND_STORAGE_DELETE, DeleteOp::Replace as u16),
+            (KIND_STORAGE_DELETE, DeleteOp::SnapshotDrop as u16),
             (KIND_OTA_APPLY, OtaOp::Switch as u16),
         ] {
             assert_eq!(class_of(kind, op), Class::Reversible);
