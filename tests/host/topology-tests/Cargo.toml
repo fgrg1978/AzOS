@@ -52,6 +52,8 @@ calls-any-binder-canary = []
 io-ring-exit-keeps-charge-canary = []
 # Pulled-in source declares it (cap_store.rs `grant_like`); only cap-tests uses it.
 fork-revoke-canary = []
+# Named by cap_store.rs (included): see cap-tests.
+stamped-move-canary = []
 # Pulled-in source declares it (cap_store.rs cell source); only the kernel uses it.
 cap-table-cross-type-canary = []
 # Declared for the pulled `cap_store.rs`.

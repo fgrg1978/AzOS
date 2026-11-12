@@ -2021,6 +2021,11 @@ fn move_caps_locked(
     let mut blocks = 0;
     for (i, x) in xs.iter().enumerate() {
         let plan = xfer_plan(sender, from_key, x, need_transfer)?;
+        // A badge the kernel stamped at seeding says whose row the capability is: it does not
+        // travel by message (the spawn handoff refuses it the same way).
+        if need_transfer && plan.5.flags & Warrant::STAMPED != 0 && !cfg!(feature = "stamped-move-canary") {
+            return Err(CapError::MissingPerms);
+        }
         if need_transfer && arrives_beside_msi_slot(receiver, to_idx, to_tid, plan.0, plan.2) {
             *receiver_fault = true;
             return Err(CapError::MissingPerms);

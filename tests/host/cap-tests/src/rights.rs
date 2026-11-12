@@ -168,3 +168,18 @@ fn map_is_its_own_bit_at_the_table() {
     assert_eq!(mapped(both), Ok(13));
     assert_eq!(cap_store::get(a.tid, ch(rw), CapPerms::READ), Ok(11), "READ still resolves for what is not a map");
 }
+
+/// **A capability whose badge the kernel stamped does not travel by message**,
+/// even with `TRANSFER`: the badge says whose row it is. An unbadged one with
+/// the same rights moves.
+///
+/// **Canary** (`stamped-move-canary`): the stamped capability moves and the
+/// first assertion goes red.
+#[test]
+fn a_stamped_badge_is_not_moved_by_a_message() {
+    let _g = wguard();
+    let (a, b) = (wtask(46), wtask(47));
+    let stamped: Cap<Port> = cap_store::grant_badged(a.tid, RW_T, 3, 9).unwrap();
+    assert_eq!(mv(&a, &b, stamped.raw()), Err(CapError::MissingPerms), "the stamped badge stays with its row");
+    assert!(mv(&a, &b, root(&a, RW_T, 4)).is_ok(), "an unbadged capability moves");
+}

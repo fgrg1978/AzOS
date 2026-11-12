@@ -48,6 +48,8 @@ io-ring-exit-keeps-charge-canary = []
 cap-table-cross-type-canary = []
 # Pulled-in source declares it (cap_store.rs `grant_like`); only cap-tests uses it.
 fork-revoke-canary = []
+# Named by cap_store.rs (included): see cap-tests.
+stamped-move-canary = []
 # `crates/core/ipc/src/irq_bind.rs` gates its in-kernel-test hooks on
 # `any(test, feature = "ktest")`; declared so that cfg is a known one here.
 ktest = []
