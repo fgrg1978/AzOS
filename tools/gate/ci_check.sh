@@ -12735,6 +12735,9 @@ host_job host_canary_row "fs: a change by name drops the floor canary" fs-tests 
 host_job host_canary_row "fs: the tree ops do not tell the root canary (syscall)" syscall-tests beneath-root-canary the_ops_that_change_the_tree_name_the_directory_they_are_rooted_at
 host_job host_canary_row "containment: the companion link exempt canary (syscall)" syscall-tests link-exempt-canary a_contained_engine_writes_only_its_companion_socket
 host_job host_canary_row "linux: the personality's stat and listing ask no tree canary (syscall)" syscall-tests linux-path-unfloored-canary the_personality_stats_and_lists_beneath_the_covering_tree
+# The ring-3 typed handle (azos_abi::cap::Cap): the canary makes it Copy, so
+# two holders close one slot; the abi-tests probe must go red.
+host_job host_canary_row "abi: a typed handle that copies canary" abi-tests cap-is-copy-canary a_cap_is_not_copy_and_its_view_is
 host_job host_canary_row "linux: stat of a huge size canary (linux-abi)" linux-abi-tests stat-size-wrap-canary a_huge_size_does_not_overflow_stat
 host_job host_canary_row "linux: sigreturn pc canary (linux-abi)" linux-abi-tests sigreturn-pc-unbounded-canary a_frame_with_a_kernel_pc_is_not_restored
 host_job host_canary_row "linux: unanswered tally canary (linux-abi)" linux-abi-tests tally-unrecorded-canary the_tally_counts_each_number

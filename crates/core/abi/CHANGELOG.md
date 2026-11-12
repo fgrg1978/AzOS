@@ -9,6 +9,14 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Added
 
+- `cap::Cap<T>`, the typed handle ring 3 holds: `#[repr(transparent)]` over
+  a non-zero `u32` (`Option<Cap<T>>` is one word), not `Copy`, closed on drop
+  through `azos_cap_close`, which `libsys` defines (`SYS_CAP_CLOSE`);
+  `from_raw` checks the type tag, `into_raw` gives the word up unclosed.
+  `cap::CapRef<'_, T>` is its `Copy` view. `cap::CapTarget` (sealed) and the
+  markers of `cap::targets` moved here from `azos_ipc::cap`, which re-exports
+  them; `MmioRegion` is `Mmio`, and `Dir` is new (wire type `ty::FILE`). No
+  wire word changes.
 - `Motor` ops `dry_drive` (a receipt for a drive without issuing it or taking a QUOTA use), `hold_drive`
   and `spec_end` (a held chain of drives, committed through the gate or dropped),
   appended after `command`; `UNSUPPORTED` unless Kconfig `EFFECT_SPECULATION`.

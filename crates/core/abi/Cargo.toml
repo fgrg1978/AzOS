@@ -23,3 +23,6 @@ rustc-dep-of-std = ["core"]
 # rule binds under EDF across levels too, or never binds.
 rt-levels-always-canary = []
 rt-levels-never-canary = []
+# Canary of the typed handle, never in a build (`abi-tests` enables it): a
+# `Cap<T>` that is `Copy` and closes nothing on drop.
+cap-is-copy-canary = []

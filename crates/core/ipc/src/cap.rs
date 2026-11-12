@@ -59,7 +59,7 @@ use azos_abi::invoke::op_class;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-pub use azos_abi::cap::{slot_word, ty, CapHandle, CapKind, CapPerms, CapType, CAP_NULL};
+pub use azos_abi::cap::{slot_word, targets, ty, CapHandle, CapKind, CapPerms, CapTarget, CapType, CAP_NULL};
 use wcet_macro::wcet;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -150,19 +150,9 @@ pub fn degraded_active() -> bool {
 // Cap<T> — typed handle
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Marker trait implemented by every capability target type. Carries the
-/// `CapType` (kind and class) at compile time.
-///
-/// New targets are added as zero-sized marker types in [`mod targets`].
-pub trait CapTarget: 'static {
-    /// The type (kind and class) this target type stands for.
-    const TYPE: CapType;
-}
-
-/// A typed capability handle.
-///
-/// `Cap<T>` is `#[repr(transparent)]` over [`CapHandle`] so that it has
-/// the same ABI as the wire format. The `PhantomData<T>` is zero-sized.
+/// A typed capability handle, the kernel's form: `Copy`, a key into a
+/// table, never closed by a drop. Ring 3's is `azos_abi::cap::Cap`; both are
+/// `#[repr(transparent)]` over [`CapHandle`] and take the same [`targets`].
 #[repr(transparent)]
 pub struct Cap<T: CapTarget> {
     raw: CapHandle,
@@ -219,55 +209,6 @@ impl<T: CapTarget> core::fmt::Debug for Cap<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Cap<{}>({:?})", core::any::type_name::<T>(), self.raw)
     }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// Marker types for each capability target
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Zero-sized marker types used as the `T` in `Cap<T>`.
-pub mod targets {
-    use super::{ty, CapTarget, CapType};
-
-    macro_rules! target {
-        ($name:ident, $ty:ident, $doc:literal) => {
-            #[doc = $doc]
-            pub struct $name;
-            impl CapTarget for $name {
-                const TYPE: CapType = ty::$ty;
-            }
-        };
-    }
-
-    target!(Shm,        SHM,        "Shared memory region.");
-    target!(Port,       PORT,       "Event port.");
-    target!(Irq,        IRQ,        "Hardware IRQ binding.");
-    target!(MmioRegion, MMIO, "A hardware-bus device's register window.");
-    target!(IoPorts,    IOPORT,     "A range of I/O ports.");
-    target!(IoRing,     IORING,     "IO ring.");
-    target!(File,       FILE,       "File descriptor.");
-    target!(Socket,     SOCKET,     "Socket descriptor.");
-    target!(Task,       TASK,       "Process / task handle.");
-    target!(Domain,     DOMAIN,     "A child Domain: the authority to describe, stop, narrow and watch it.");
-    // A marker type is inert on its own — it is what a `Cap<T>` is
-    // parameterised by, not a grant.
-    // Seeded from the topology word `"nicq.eth<N>.<queue>"` (`cap_seed`); the
-    // resource is `azos_abi::nic_queue::resource`.
-    target!(NicQueue,   NIC_QUEUE,  "One queue of a NIC the kernel drives, to run from ring 3 on a pair of rings.");
-    // Unlike the five above, this one is minted
-    // from the start (`crate::endpoint`): an endpoint capability that nothing
-    // can hold would close no hole, and a kind declared but never minted is
-    // exactly the trap `ty::TASK` fell into — nameable in
-    // `CAPS.TOML`, silently granting nothing.
-    target!(Endpoint,   ENDPOINT,   "Fast-IPC endpoint: the right to send a request to the service listening on it.");
-    // Seeded from the topology word `"launch"`; the
-    // resource is an interned image name (`crate::launch_cap`).
-    target!(Launch,     LAUNCH,     "The right to start one image with SYS_SPAWN_EX.");
-    // Seeded from the topology word `"trace"`; resource 0.
-    target!(Trace,      TRACE,      "The kernel tracer: map its rings, read and set its class mask.");
-    // D6. Seeded into every task at admission (`cap_seed::seed_console`), never
-    // by a topology row; resource 0.
-    target!(Console,    CONSOLE,    "The console: WRITE puts bytes on it, READ waits for input on it.");
 }
 
 // ──────────────────────────────────────────────────────────────────────────

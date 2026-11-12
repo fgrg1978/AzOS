@@ -1788,6 +1788,14 @@ pub fn close_typed(cap: u32) -> isize {
     unsafe { syscall1(SYS_CAP_CLOSE, cap as u64) }
 }
 
+/// The close a dropped `azos_abi::cap::Cap` makes (`SYS_CAP_CLOSE`). A `Cap`
+/// is never a pipe token, so this is the bare call; the answer is dropped with
+/// the handle (a stale word answers `-ECAPSTALE` and closes nothing).
+#[no_mangle]
+pub extern "Rust" fn azos_cap_close(raw: u32) {
+    unsafe { syscall1(SYS_CAP_CLOSE, raw as u64) };
+}
+
 // `lseek` was here. `SYS_LSEEK` (24) is retired: it took a DESCRIPTOR, and
 // since `open_at` returns a `Cap<File>` there was no longer a way to name one.
 // No profile granted it and no binary called it, so removing the wrapper

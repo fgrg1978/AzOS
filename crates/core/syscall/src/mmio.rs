@@ -87,7 +87,7 @@ pub(crate) fn device_op(c: &mut crate::invoke::Call) -> i64 {
     if c.w[0] > u32::MAX as u64 {
         return Errno::ECAPSTALE.to_syscall_ret();
     }
-    let dev: Cap<targets::MmioRegion> = Cap::from_raw(CapHandle::from_raw(c.handle));
+    let dev: Cap<targets::Mmio> = Cap::from_raw(CapHandle::from_raw(c.handle));
     let obj: Cap<targets::Shm> = Cap::from_raw(CapHandle::from_raw(c.w[0] as u32));
     let op = c.op;
     // A map gives a device a way to write memory: containment refuses it. The

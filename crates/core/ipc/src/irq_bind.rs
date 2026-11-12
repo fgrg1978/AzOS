@@ -1934,7 +1934,7 @@ mod tests {
         msi_ops_installed();
         let slot = irq_grant_msi_cap(holder, 5, CapPerms::READ).expect("the slot");
         let _ = slot;
-        let give = || cap_store::grant::<targets::MmioRegion>(giver, CapPerms::RW.union(CapPerms::TRANSFER), 7).expect("registers").raw();
+        let give = || cap_store::grant::<targets::Mmio>(giver, CapPerms::RW.union(CapPerms::TRANSFER), 7).expect("registers").raw();
         let h = give();
         assert!(cap_store::move_cap(giver, holder, h, None).is_err(), "a move beside a slot");
         assert_eq!(records(Rule::MsiVector, Verdict::Refuse, holder, 3), 1, "the refusal is a record");
@@ -1944,7 +1944,7 @@ mod tests {
         let ports = cap_store::grant::<targets::IoPorts>(giver, CapPerms::RW.union(CapPerms::TRANSFER), 0x300).expect("ports").raw();
         assert!(cap_store::move_cap(giver, holder, ports, None).is_err(), "ports beside a slot");
         assert!(cap_store::move_cap(giver, plain, h, None).is_ok(), "a task with no slot takes registers");
-        let own = cap_store::grant::<targets::MmioRegion>(holder, CapPerms::RW, 8);
+        let own = cap_store::grant::<targets::Mmio>(holder, CapPerms::RW, 8);
         assert!(own.is_some(), "a slot holder keeps the registers it was granted");
     }
 
@@ -1971,7 +1971,7 @@ mod tests {
         let port = port::port_create_ref(holder as usize).expect("create");
         bind(MSI_LINE | 6, holder, port, 1, Route::Cpu(0), false).expect("bound");
         cap_store::revoke(holder, slot);
-        let give = || cap_store::grant::<targets::MmioRegion>(giver, CapPerms::RW.union(CapPerms::TRANSFER), 7).expect("registers").raw();
+        let give = || cap_store::grant::<targets::Mmio>(giver, CapPerms::RW.union(CapPerms::TRANSFER), 7).expect("registers").raw();
         let h = give();
         assert!(cap_store::move_cap(giver, holder, h, None).is_err(), "the capability is gone and the binding is not");
         irq_release_for_new_row(holder);

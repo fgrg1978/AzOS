@@ -120,7 +120,7 @@ pub fn mmio_grant_cap(
     tid: u32,
     selector: &str,
     perms: CapPerms,
-) -> Option<Cap<targets::MmioRegion>> {
+) -> Option<Cap<targets::Mmio>> {
     if !grant_fits(perms) {
         return None;
     }
@@ -129,7 +129,7 @@ pub fn mmio_grant_cap(
     if !writable_ok(handle, tid, perms) {
         return None;
     }
-    crate::cap_store::grant::<targets::MmioRegion>(tid, perms, handle)
+    crate::cap_store::grant::<targets::Mmio>(tid, perms, handle)
 }
 
 /// The interrupt line of the device `selector` names, for a topology row

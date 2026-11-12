@@ -10,3 +10,6 @@ description = "Host-side tests for the abi crate's #[cfg(test)] suites. Excluded
 azos_abi = { path = "../../../crates/core/abi" }
 
 [dev-dependencies]
+
+[features]
+cap-is-copy-canary = ["azos_abi/cap-is-copy-canary"]

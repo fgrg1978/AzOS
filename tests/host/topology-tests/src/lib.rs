@@ -3316,9 +3316,9 @@ mod mmio_cap_tests {
             .expect("READ on the RTC mints");
         let rw = seed_one_cap(tid, CapKind::Device, CapPerms::RW, "mmio.dt:spacemit,k1-gpio")
             .expect("RW on a twin mints");
-        assert_eq!(cap_store::get(tid, Cap::<targets::MmioRegion>::from_raw(ro), CapPerms::READ), Ok(rtc));
+        assert_eq!(cap_store::get(tid, Cap::<targets::Mmio>::from_raw(ro), CapPerms::READ), Ok(rtc));
         assert_eq!(
-            cap_store::get(tid, Cap::<targets::MmioRegion>::from_raw(rw), CapPerms::WRITE),
+            cap_store::get(tid, Cap::<targets::Mmio>::from_raw(rw), CapPerms::WRITE),
             Ok(handle("dt:spacemit,k1-gpio"))
         );
         let held = cap_store::with_table(tid, |t| {
@@ -3342,7 +3342,7 @@ mod mmio_cap_tests {
         assert_eq!(hwbus::user_window(a), Some((0x2000_0000, 0x1000)));
         assert_eq!(hwbus::user_window(b), Some((0x2000_1000, 0x1000)));
         let h = seed_one_cap(tid, CapKind::Device, CapPerms::READ, "mmio.dt:spacemit,k1-gpio#1").unwrap();
-        assert_eq!(cap_store::get(tid, Cap::<targets::MmioRegion>::from_raw(h), CapPerms::READ), Ok(b));
+        assert_eq!(cap_store::get(tid, Cap::<targets::Mmio>::from_raw(h), CapPerms::READ), Ok(b));
         assert!(hwbus::resolve("dt:spacemit,k1-gpio#2").is_none());
         assert!(seed_one_cap(tid, CapKind::Device, CapPerms::READ, "mmio.dt:spacemit,k1-gpio#2").is_none());
     }

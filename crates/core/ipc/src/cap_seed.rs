@@ -105,7 +105,7 @@ use crate::cap::{CapHandle, CapKind, CapPerms};
 /// match is simply un-mintable. Naming them is what stops "absent" from being
 /// read as "handled":
 ///
-///   - (`MmioRegion` was here until native spawn landed; it now has a minter — see
+///   - (`Mmio` was here until native spawn landed; it now has a minter — see
 ///     `crates/core/ipc/src/mmio_cap.rs`.)
 ///   - (`Irq` was here once; it now has a minter — see the
 ///     `CapKind::Device` arm below. This bullet used to still list it after

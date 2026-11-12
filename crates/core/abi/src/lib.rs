@@ -31,7 +31,9 @@
 //!
 //! # Design notes
 //!
-//! - Pure types only — no kernel internals, no `unsafe`, no allocator.
+//! - Pure types only — no kernel internals, no allocator, no system call.
+//!   `unsafe` only in `cap.rs`: a typed handle's unchecked constructor and
+//!   the close its drop calls (`libsys` defines it).
 //! - `no_std` everywhere.
 //! - Constants are `u64` to match the syscall-arg width on RV64 / aarch64 /
 //!   x86_64.
@@ -40,7 +42,7 @@
 
 #![no_std]
 #![deny(missing_docs)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod cap;
 pub mod error;
@@ -90,7 +92,7 @@ pub const ABI_NOTE_NAME: &[u8; 5] = b"AZOS\0";
 
 /// Re-exports for the most-used items.
 pub mod prelude {
-    pub use crate::cap::{CapHandle, CapKind, CapPerms, CAP_NULL};
+    pub use crate::cap::{Cap, CapHandle, CapKind, CapPerms, CapRef, CAP_NULL};
     pub use crate::error::Errno;
     pub use crate::ABI_VERSION;
 }

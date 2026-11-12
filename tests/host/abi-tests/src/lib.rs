@@ -1229,3 +1229,88 @@ mod word_width_tests {
         assert_eq!(slot_word::ty(0xFF), CapType::NULL);
     }
 }
+
+/// The ring-3 typed handle (`azos_abi::cap::Cap`): one word, moved and not
+/// copied, closed exactly once by its drop, never by `into_raw`.
+#[cfg(test)]
+mod typed_handle {
+    use azos_abi::cap::targets::{Dir, File, Socket};
+    use azos_abi::cap::{ty, Cap, CapHandle, CapRef, CapTarget};
+    use core::marker::PhantomData;
+    use core::mem::{align_of, size_of};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CLOSED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
+
+    // What `libsys` defines on the target: here it records the word.
+    #[no_mangle]
+    extern "Rust" fn azos_cap_close(raw: u32) {
+        CLOSED.with(|c| c.borrow_mut().push(raw));
+    }
+
+    fn closed() -> Vec<u32> {
+        CLOSED.with(|c| core::mem::take(&mut *c.borrow_mut()))
+    }
+
+    fn word<T: CapTarget>(slot: u16) -> u32 {
+        CapHandle::pack(T::TYPE, 1, slot).as_raw()
+    }
+
+    // An inherent const shadows the trait's only when its bound holds.
+    struct Probe<X: ?Sized>(PhantomData<X>);
+    trait NotCopy {
+        const IS_COPY: bool = false;
+    }
+    impl<X: ?Sized> NotCopy for Probe<X> {}
+    impl<X: Copy> Probe<X> {
+        const IS_COPY: bool = true;
+    }
+
+    #[test]
+    fn a_handle_is_one_word_and_none_is_the_null_handle() {
+        assert_eq!(size_of::<Cap<File>>(), 4);
+        assert_eq!(align_of::<Cap<File>>(), align_of::<u32>());
+        assert_eq!(size_of::<Option<Cap<File>>>(), 4);
+        assert_eq!(size_of::<CapRef<'_, File>>(), 4);
+        assert_eq!(size_of::<Option<CapRef<'_, File>>>(), 4);
+        assert!(Cap::<File>::from_raw(0).is_none());
+    }
+
+    #[test]
+    fn a_cap_is_not_copy_and_its_view_is() {
+        assert!(!Probe::<String>::IS_COPY && Probe::<u32>::IS_COPY, "the probe tells the two apart");
+        assert!(!Probe::<Cap<File>>::IS_COPY, "a Cap<T> that copies closes one slot twice");
+        assert!(Probe::<CapRef<'static, File>>::IS_COPY);
+    }
+
+    #[test]
+    fn from_raw_checks_the_type_tag() {
+        let w = word::<File>(5);
+        let f = Cap::<File>::from_raw(w).expect("a file word");
+        assert_eq!(f.raw(), w);
+        assert!(Cap::<Socket>::from_raw(w).is_none());
+        assert_eq!(f.into_raw(), w);
+        assert_eq!(Dir::TYPE, ty::FILE);
+        assert_eq!(Cap::<Dir>::from_raw(w).map(Cap::into_raw), Some(w));
+        assert!(closed().is_empty());
+    }
+
+    #[test]
+    fn a_drop_closes_once_and_into_raw_never() {
+        let w = word::<File>(9);
+        {
+            let f = unsafe { Cap::<File>::from_raw_unchecked(w) };
+            assert_eq!(f.as_ref().raw(), w);
+        }
+        assert_eq!(closed(), vec![w]);
+        let kept = Cap::<File>::from_raw(w).unwrap().into_raw();
+        assert_eq!(kept, w);
+        assert!(closed().is_empty());
+        {
+            let _held = Some(Cap::<Socket>::from_raw(word::<Socket>(3)).unwrap());
+        }
+        assert_eq!(closed(), vec![word::<Socket>(3)]);
+    }
+}

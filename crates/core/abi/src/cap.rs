@@ -14,10 +14,10 @@
 //! ignores. The rights are not here, they are the slot's; a holder asks with
 //! `CAP_INFO_QUERY`.
 //!
-//! The kernel-internal `Cap<T>` typed wrapper (`crates/core/ipc/src/cap.rs`,
-//! capability IPC) is built on top of this representation, adding compile-time
-//! kind safety. Both forms encode identically; only the kernel sees the
-//! typed form.
+//! Two typed forms are built on this word, both parameterised by the markers
+//! of [`targets`]: [`Cap<T>`] here, the handle ring 3 holds (moved, closed on
+//! drop), and the kernel's `azos_ipc::cap::Cap<T>` (`Copy`, a table key). Both
+//! encode identically.
 //!
 //! ## Persistence and transmission (checked before widening the kind field)
 //!
@@ -75,6 +75,7 @@
 //! warrant reference to it, so what can recur is a domain's private name for
 //! something it holds, never a reference between domains.
 
+use core::marker::PhantomData;
 use core::num::NonZeroU32;
 
 /// Wire-format capability handle.
@@ -1070,3 +1071,183 @@ impl CapError {
         !matches!(self, CapError::Contained)
     }
 }
+
+// ──────────────────────────────────────────────────────────────────────────
+// Cap<T>: the typed handle ring 3 holds
+// ──────────────────────────────────────────────────────────────────────────
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// What a typed handle is a handle to: one of the zero-sized [`targets`].
+/// Sealed, so ring 3 and the kernel (`azos_ipc::cap` re-exports the markers)
+/// name the same set.
+pub trait CapTarget: sealed::Sealed + 'static {
+    /// The wire type the kernel checks on every use. A marker may be stricter
+    /// than the wire (`Dir` and `File` are both [`ty::FILE`]), never looser.
+    const TYPE: CapType;
+}
+
+/// The zero-sized markers a [`Cap`] (and the kernel's `azos_ipc::cap::Cap`)
+/// is parameterised by. A marker is inert on its own: it names a type, it
+/// grants nothing.
+pub mod targets {
+    use super::{sealed::Sealed, ty, CapTarget, CapType};
+
+    macro_rules! target {
+        ($name:ident, $ty:ident, $doc:literal) => {
+            #[doc = $doc]
+            pub struct $name;
+            impl Sealed for $name {}
+            impl CapTarget for $name {
+                const TYPE: CapType = ty::$ty;
+            }
+        };
+    }
+
+    target!(Shm, SHM, "A shared-memory region.");
+    target!(Port, PORT, "An event port.");
+    target!(Irq, IRQ, "A hardware interrupt line.");
+    target!(Mmio, MMIO, "A hardware-bus device's register window.");
+    target!(IoPorts, IOPORT, "A range of I/O ports.");
+    target!(IoRing, IORING, "An io_ring.");
+    target!(File, FILE, "An open file.");
+    target!(Dir, FILE, "A directory tree, the base of a `NODE_OPENAT` (the wire type of a file).");
+    target!(Socket, SOCKET, "A socket.");
+    target!(Task, TASK, "The task view: the right to see every task.");
+    target!(Domain, DOMAIN, "A child Domain: the authority to describe, stop, narrow and watch it.");
+    target!(NicQueue, NIC_QUEUE, "One queue of a NIC the kernel drives, to run from ring 3 on a pair of rings.");
+    target!(Endpoint, ENDPOINT, "A fast-IPC endpoint: the right to send a request to the service listening on it.");
+    target!(Launch, LAUNCH, "The right to start one image with `SYS_SPAWN_EX`.");
+    target!(Trace, TRACE, "The kernel tracer: map its rings, read and set its class mask.");
+    target!(Console, CONSOLE, "The console: `WRITE` puts bytes on it, `READ` waits for input on it.");
+}
+
+/// A capability handle held by ring 3: moved, never copied, and closed
+/// (`SYS_CAP_CLOSE`) when dropped.
+///
+/// The word is the wire [`CapHandle`], so `Option<Cap<T>>` is one word with
+/// [`CAP_NULL`] as its `None`. Rights are the slot's, not the type's: an op
+/// that needs a right the slot lacks answers `ECAPPERMS`. A handle the kernel
+/// consumes (a spawn's move list, a destroy that revokes) leaves through
+/// [`into_raw`](Self::into_raw).
+#[must_use = "a dropped handle is closed; pass it on or keep it"]
+#[repr(transparent)]
+pub struct Cap<T: CapTarget>(NonZeroU32, PhantomData<fn() -> T>);
+
+/// A `Copy` view of a [`Cap`] for the data path (a ring entry, a port bind, a
+/// fast call): it borrows the handle, so what names it cannot outlive it.
+#[repr(transparent)]
+pub struct CapRef<'a, T: CapTarget>(NonZeroU32, PhantomData<&'a Cap<T>>);
+
+impl<T: CapTarget> Cap<T> {
+    /// The wire word.
+    #[inline(always)]
+    pub const fn raw(&self) -> u32 {
+        self.0.get()
+    }
+
+    /// The handle a word names, without checking its type tag: for the word
+    /// a call that mints a `T` has just returned.
+    ///
+    /// # Safety
+    ///
+    /// `w` is not zero. A word of another type is not unsound (the kernel
+    /// checks type and generation on every use and answers `ECAPKIND` or
+    /// `ECAPSTALE`), but the `Cap` then closes a slot it does not stand for.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub const unsafe fn from_raw_unchecked(w: u32) -> Self {
+        // SAFETY: the caller guarantees `w != 0`.
+        Self(unsafe { NonZeroU32::new_unchecked(w) }, PhantomData)
+    }
+
+    /// The handle a word names, if its type tag is `T`'s; `None` for another
+    /// type or [`CAP_NULL`]. It takes over the word: the drop closes it.
+    #[inline(always)]
+    pub const fn from_raw(w: u32) -> Option<Self> {
+        match NonZeroU32::new(w) {
+            Some(n) if CapHandle(w).kind() == T::TYPE.raw() => Some(Self(n, PhantomData)),
+            _ => None,
+        }
+    }
+
+    /// Gives the word up without closing it.
+    #[inline(always)]
+    pub fn into_raw(self) -> u32 {
+        core::mem::ManuallyDrop::new(self).0.get()
+    }
+
+    /// The `Copy` view of this handle.
+    #[inline(always)]
+    pub const fn as_ref(&self) -> CapRef<'_, T> {
+        CapRef(self.0, PhantomData)
+    }
+}
+
+impl<T: CapTarget> CapRef<'_, T> {
+    /// The wire word.
+    #[inline(always)]
+    pub const fn raw(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl<T: CapTarget> Clone for CapRef<'_, T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: CapTarget> Copy for CapRef<'_, T> {}
+
+impl<T: CapTarget> core::fmt::Debug for Cap<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        CapHandle(self.raw()).fmt(f)
+    }
+}
+
+// The close is a system call, which this crate does not make: `libsys`
+// defines the symbol. A program that drops a handle without it fails to link
+// rather than leaking the slot, and a direct call is the whole cost.
+#[cfg(not(feature = "cap-is-copy-canary"))]
+extern "Rust" {
+    fn azos_cap_close(raw: u32);
+}
+
+#[cfg(not(feature = "cap-is-copy-canary"))]
+impl<T: CapTarget> Drop for Cap<T> {
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the definition takes any word; the kernel checks it.
+        unsafe { azos_cap_close(self.0.get()) }
+    }
+}
+
+// Canary only: a handle that copies, so two holders close one slot.
+#[cfg(feature = "cap-is-copy-canary")]
+impl<T: CapTarget> Clone for Cap<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+#[cfg(feature = "cap-is-copy-canary")]
+impl<T: CapTarget> Copy for Cap<T> {}
+
+const _: () = assert!(core::mem::size_of::<Option<Cap<targets::File>>>() == 4);
+const _: () = assert!(core::mem::size_of::<Option<CapRef<'static, targets::File>>>() == 4);
+
+// `Cap<T>` is not `Copy`: with a `Copy` impl the call below is ambiguous
+// between the two impls and the crate does not build.
+#[cfg(not(feature = "cap-is-copy-canary"))]
+const _: () = {
+    trait AmbiguousIfCopy<A> {
+        fn probe() {}
+    }
+    impl<X: ?Sized> AmbiguousIfCopy<()> for X {}
+    struct IsCopy;
+    impl<X: ?Sized + Copy> AmbiguousIfCopy<IsCopy> for X {}
+    let _ = <Cap<targets::File> as AmbiguousIfCopy<_>>::probe;
+};

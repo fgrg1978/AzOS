@@ -453,7 +453,7 @@ mod dma {
 
     /// The handle of a capability on device `dev` with `perms`.
     fn device(dev: u32, perms: CapPerms) -> u64 {
-        azos_ipc::cap_store::grant::<azos_ipc::cap::targets::MmioRegion>(TID, perms, dev)
+        azos_ipc::cap_store::grant::<azos_ipc::cap::targets::Mmio>(TID, perms, dev)
             .expect("cap table full")
             .raw()
             .as_raw() as u64

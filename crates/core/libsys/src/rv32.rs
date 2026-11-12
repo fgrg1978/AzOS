@@ -26,7 +26,7 @@ use core::arch::asm;
 use azos_abi::cap::ty;
 use azos_abi::invoke::{join_words, DOMAIN_SELF, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
 use azos_abi::syscall_nr::{
-    CAP_INFO_LOOKUP, SLEEP_RELATIVE, SYS_CAP_INFO, SYS_EXIT, SYS_INVOKE, SYS_IPC_ACCEPT, SYS_IPC_CALL,
+    CAP_INFO_LOOKUP, SLEEP_RELATIVE, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_EXIT, SYS_INVOKE, SYS_IPC_ACCEPT, SYS_IPC_CALL,
     SYS_IPC_REPLY_ACCEPT, SYS_SLEEP_UNTIL,
 };
 
@@ -54,6 +54,13 @@ pub fn syscall(nr: u64, a: [usize; 6]) -> isize {
         );
     }
     ret
+}
+
+/// The close a dropped `azos_abi::cap::Cap` makes (`SYS_CAP_CLOSE`), as the
+/// 64-bit `libsys` defines it.
+#[no_mangle]
+pub extern "Rust" fn azos_cap_close(raw: u32) {
+    syscall(SYS_CAP_CLOSE, [raw as usize, 0, 0, 0, 0, 0]);
 }
 
 /// Terminate the calling task with `code`.
