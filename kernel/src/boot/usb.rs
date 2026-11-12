@@ -646,7 +646,7 @@ mod host {
             Disk::init(&mut slot, msc);
             // SAFETY: `init` wrote every field.
             let disk: &'static Disk = alloc::boxed::Box::leak(unsafe { slot.assume_init() });
-            azos_usb_msc::enable_sleep();
+            azos_usb_msc::enable_sleep(usb_kick);
             *DISK.lock_irqsave() = Some(disk);
             #[cfg(feature = "usb-storage-volume")]
             stick::start();

@@ -21,7 +21,6 @@ static ME: AtomicU32 = AtomicU32::new(7);
 static CAN_BLOCK: AtomicU32 = AtomicU32::new(1);
 static BLOCKS: AtomicU32 = AtomicU32::new(0);
 static KILLABLE_BLOCKS: AtomicU32 = AtomicU32::new(0);
-static KICKS: AtomicU32 = AtomicU32::new(0);
 static STAMPS: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
 
 struct Fake;
@@ -49,9 +48,6 @@ impl WaitSeam for Fake {
     fn wake(tid: u32) {
         STAMPS.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid, 1);
     }
-    fn kick() {
-        KICKS.fetch_add(1, Ordering::SeqCst);
-    }
 }
 
 fn begin() -> MutexGuard<'static, ()> {
@@ -62,7 +58,7 @@ fn begin() -> MutexGuard<'static, ()> {
     }
     ME.store(7, Ordering::SeqCst);
     CAN_BLOCK.store(1, Ordering::SeqCst);
-    for a in [&BLOCKS, &KILLABLE_BLOCKS, &KICKS] {
+    for a in [&BLOCKS, &KILLABLE_BLOCKS] {
         a.store(0, Ordering::SeqCst);
     }
     *STAMPS.lock().unwrap() = None;
@@ -79,12 +75,11 @@ fn nothing_installed_is_the_poll_path() {
     assert!(!wait_seam::block_until_killable(100));
     assert_eq!(wait_seam::current(), 0);
     wait_seam::wake(7);
-    wait_seam::kick();
-    assert_eq!((BLOCKS.load(Ordering::SeqCst), KICKS.load(Ordering::SeqCst)), (0, 0));
+    assert_eq!(BLOCKS.load(Ordering::SeqCst), 0);
     assert!(STAMPS.lock().unwrap().is_none());
 }
 
-/// **Discriminates.** One installer routes all five operations, the plain and
+/// **Discriminates.** One installer routes all four operations, the plain and
 /// the killable block apart. Canary `wait-seam-wake-canary`: `wake` drops the
 /// call, so the stamp is missing and the sleeper runs to its deadline.
 #[test]
@@ -95,8 +90,6 @@ fn one_installer_routes_every_call() {
     assert_eq!(wait_seam::current(), 7);
     wait_seam::wake(7);
     assert!(STAMPS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&7)), "the wake was not delivered");
-    wait_seam::kick();
-    assert_eq!(KICKS.load(Ordering::SeqCst), 1);
     assert!(wait_seam::block_until(500));
     assert!(wait_seam::block_until_killable(900));
     assert_eq!((BLOCKS.load(Ordering::SeqCst), KILLABLE_BLOCKS.load(Ordering::SeqCst)), (2, 1));

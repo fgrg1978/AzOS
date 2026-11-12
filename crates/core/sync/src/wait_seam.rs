@@ -12,8 +12,8 @@
 //! methods as function pointers.
 //!
 //! Nothing installed is "no scheduler yet": [`block_until`] answers `false`
-//! (the caller spins or polls, as for a task that cannot block), [`wake`] and
-//! [`kick`] do nothing, [`current`] is 0.
+//! (the caller spins or polls, as for a task that cannot block), [`wake`]
+//! does nothing, [`current`] is 0.
 //!
 //! Self-contained (it needs only `azos_common`) so a host suite can pull it
 //! with `#[path]` and install a fake.
@@ -30,9 +30,6 @@ azos_common::ro_hook! {
 azos_common::ro_hook! {
     static WAKE: fn(u32);
 }
-azos_common::ro_hook! {
-    static KICK: fn();
-}
 
 /// What the scheduler offers to a sleeper and to its waker.
 pub trait WaitSeam {
@@ -48,15 +45,12 @@ pub trait WaitSeam {
     /// Wake task `tid` if it is blocked on a timer; when it has not blocked
     /// yet, leave a stamp so its next block returns at once. Interrupt-safe.
     fn wake(tid: u32);
-    /// Ask the scheduler to run the USB service task now.
-    fn kick();
 }
 
 /// Install the kernel's seam, once at boot. Hosted builds replace it.
 pub fn install<S: WaitSeam>() {
     CURRENT.set(S::current);
     WAKE.set(S::wake);
-    KICK.set(S::kick);
     BLOCK_UNTIL_KILLABLE.set(S::block_until_killable);
     // Last: a reader that sees a block sees every other function.
     BLOCK_UNTIL.set(S::block_until);
@@ -107,14 +101,6 @@ pub fn wake(tid: u32) {
     }
 }
 
-/// See [`WaitSeam::kick`]; nothing when nothing is installed.
-#[inline]
-pub fn kick() {
-    if let Some(f) = KICK.get() {
-        f();
-    }
-}
-
 /// Forget the installed seam: host-test hygiene (hooks are process-wide
 /// there). Hosted builds only.
 #[cfg(not(target_os = "none"))]
@@ -123,5 +109,4 @@ pub fn clear_for_tests() {
     BLOCK_UNTIL.clear_for_tests();
     BLOCK_UNTIL_KILLABLE.clear_for_tests();
     WAKE.clear_for_tests();
-    KICK.clear_for_tests();
 }

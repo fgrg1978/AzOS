@@ -63,10 +63,6 @@ impl azos_sync::wait_seam::WaitSeam for KernelWait {
     fn wake(tid: u32) {
         blk_wake(tid);
     }
-    fn kick() {
-        #[cfg(all(feature = "usb-hc", any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc")))]
-        super::usb::usb_kick();
-    }
 }
 
 // Two reapers at one slot, the second run while the first is between its check

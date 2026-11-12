@@ -2544,7 +2544,6 @@ mod tests {
             fn wake(tid: u32) {
                 WOKEN.store(tid, Ordering::SeqCst);
             }
-            fn kick() {}
         }
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         azos_sync::wait_seam::install::<Fake>();

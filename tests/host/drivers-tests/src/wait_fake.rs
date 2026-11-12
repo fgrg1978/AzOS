@@ -28,7 +28,6 @@ impl WaitSeam for Seam {
     fn wake(tid: u32) {
         if ahci_tests::harness_active() { ahci_tests::h_wake(tid) } else { sleep_model::wake(tid) }
     }
-    fn kick() {}
 }
 
 /// Install [`Seam`] (once per process).

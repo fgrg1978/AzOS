@@ -9191,7 +9191,6 @@ mod net_wait {
         fn block_until(deadline: u64) -> bool { block(deadline) }
         fn block_until_killable(deadline: u64) -> bool { block(deadline) }
         fn wake(tid: u32) { wake(tid) }
-        fn kick() {}
     }
 
     /// The seam off again even if an assertion fails, so no later test sees it.
@@ -9279,7 +9278,6 @@ mod net_wait {
         fn block_until(deadline: u64) -> bool { litmus_block(deadline) }
         fn block_until_killable(deadline: u64) -> bool { litmus_block(deadline) }
         fn wake(tid: u32) { litmus_wake(tid) }
-        fn kick() {}
     }
 
     /// The store-buffer (Dekker) pair of `arm` / `notify`, over many rounds.

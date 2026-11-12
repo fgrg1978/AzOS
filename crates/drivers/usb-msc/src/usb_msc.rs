@@ -26,7 +26,7 @@
 //! - a task doing block I/O: [`HwQueue::start`] puts the command's CBW into
 //!   the bulk-OUT ring, [`HwQueue::reap`] takes the completions and puts the
 //!   next stage in. Each time something went into a ring the `usb` task is
-//!   woken ([`set_hooks`]'s `kick`), so a stage costs the controller's time,
+//!   woken (the `kick` given to [`enable_sleep`]), so a stage costs the controller's time,
 //!   not `USB_POLL_MS`.
 //!
 //! The disk is **not** the boot block device: [`UsbDisk`] owns a request layer
@@ -54,9 +54,16 @@ use azos_drv_block::queue::{Claim, Failure, HwCaps, HwCmd, HwDone, HwOp, HwQueue
 /// Waiters sleep and a queued transfer wakes the `usb` task ([`enable_sleep`]).
 static SLEEP_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Let waiters sleep instead of spin and let a queued transfer wake the `usb`
-/// task, through the wait seam: call once the scheduler exists.
-pub fn enable_sleep() {
+azos_common::ro_hook! {
+    /// Run the `usb` task now (a transfer was queued).
+    static KICK_FN: fn();
+}
+
+/// Let waiters sleep (through the wait seam) instead of spin, and let a queued
+/// transfer run the `usb` task at once with `kick`: call once the scheduler
+/// exists.
+pub fn enable_sleep(kick: fn()) {
+    KICK_FN.set(kick);
     SLEEP_ON.store(true, core::sync::atomic::Ordering::Release);
 }
 
@@ -327,7 +334,9 @@ impl<M: Memory + Send, C: Clock + Send> HwQueue for UsbDisk<'_, M, C> {
 impl<M: Memory + Send, C: Clock + Send> UsbDisk<'_, M, C> {
     fn kick(&self) {
         if SLEEP_ON.load(Ordering::Acquire) {
-            azos_sync::wait_seam::kick();
+            if let Some(k) = KICK_FN.get() {
+                k();
+            }
         }
     }
 }
