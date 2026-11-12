@@ -18,8 +18,8 @@ fn a_flood_of_refusals_is_one_record_per_window() {
     assert_eq!(r.refused(11_000), Some(1_001));
     assert_eq!(r.refused(11_001), None);
     // At the end of the connection the rest is written, once.
-    assert_eq!(r.take_pending(12_000), Some(1));
-    assert_eq!(r.take_pending(12_001), None);
+    assert_eq!(r.flush_due(21_001), Some(1));
+    assert_eq!(r.flush_due(21_002), None);
 }
 
 /// The events a port holds, as the probe drains it.
@@ -143,7 +143,30 @@ fn a_flood_of_key_queries_costs_one_record_a_window() {
             counted += n;
         }
     }
-    counted += r.take_pending(10_000).unwrap_or(0);
+    counted += r.flush_due(20_000).unwrap_or(0);
     assert_eq!(records, 1);
     assert_eq!(counted, 10_000, "every query is in a count");
+}
+
+/// A peer that raises one refusal per connection costs one record a window:
+/// what a connection holds back stays held across the connection's end until
+/// the window is over.
+///
+/// **Canary.** `sshd-flush-canary`: every connection's end records it.
+#[test]
+fn one_refusal_per_connection_costs_one_record_a_window() {
+    let mut r = Refusals::new(10_000);
+    let (mut records, mut counted) = (0u32, 0u32);
+    for i in 0..100u64 {
+        let now = 1_000 + i * 50;
+        for n in [r.refused(now), r.flush_due(now + 10)].into_iter().flatten() {
+            records += 1;
+            counted += n;
+        }
+    }
+    assert_eq!(records, 1, "the first refusal is recorded at once and the rest held");
+    // The window is over: the held count is recorded, whatever the next event is.
+    let due = r.flush_due(12_000).expect("due");
+    assert_eq!(counted + due, 100);
+    assert_eq!(r.flush_due(12_001), None);
 }

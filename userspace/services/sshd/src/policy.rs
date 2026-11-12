@@ -33,9 +33,15 @@ impl Refusals {
         Some(core::mem::take(&mut self.pending))
     }
 
-    /// Held back and not yet recorded: written when the connection ends.
-    pub fn take_pending(&mut self, now: u64) -> Option<u32> {
+    /// Held back and due: a window has passed since the last record, so what
+    /// is pending is recorded now. The count survives a connection that ends
+    /// inside the window and is recorded when the window is over, so a peer
+    /// that sends one refusal per connection costs one record a window too.
+    pub fn flush_due(&mut self, now: u64) -> Option<u32> {
         if self.pending == 0 {
+            return None;
+        }
+        if !cfg!(feature = "sshd-flush-canary") && self.last.is_some_and(|t| now.saturating_sub(t) < self.window_ms) {
             return None;
         }
         self.last = Some(now);

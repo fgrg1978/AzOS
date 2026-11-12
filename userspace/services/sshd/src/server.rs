@@ -64,6 +64,13 @@ pub trait Env {
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]>;
     /// A decision the server took (a login or a session refused, or let in).
     fn decision(&mut self, d: Decision);
+    /// A login the server is about to let in. False: it could not be recorded
+    /// where the kernel keeps its record (the kernel refused the report), and
+    /// the server does not let the client in.
+    fn admit(&mut self, d: Decision) -> bool {
+        self.decision(d);
+        true
+    }
     /// A query for a key that is not authorized, with no signature: not a
     /// failed login, and anyone can repeat it for nothing. With
     /// [`Config::aggregate_probes`] the server reports it here and not as a
@@ -779,9 +786,7 @@ impl<'c> Server<'c> {
                 if !auth::signature_ok(&sid, &req, &key) {
                     return refuse(self, env, Some(key), "signature does not verify", true);
                 }
-                self.authed = true;
-                self.user = user.clone();
-                env.decision(Decision {
+                let recorded = env.admit(Decision {
                     rule: Rule::Login,
                     verdict: Verdict::Admit,
                     subject: user.clone(),
@@ -789,6 +794,11 @@ impl<'c> Server<'c> {
                     why: "authorized key, signature verifies",
                     report: Some(Report { reason: 0, attempt: self.failures, user: user.clone() }),
                 });
+                if !recorded && !cfg!(feature = "sshd-admit-canary") {
+                    return Err((DISCONNECT_NO_MORE_AUTH_METHODS, "login refused by the kernel"));
+                }
+                self.authed = true;
+                self.user = user.clone();
                 self.send(&[MSG_USERAUTH_SUCCESS]);
                 self.events.push_back(Event::Authenticated { user, key });
                 Ok(())

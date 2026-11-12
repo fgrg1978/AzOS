@@ -429,3 +429,21 @@ fn unsigned_key_queries_are_one_decision_each_when_they_are_not_aggregated() {
     assert_eq!(refused(&env).len(), 3);
     assert!(env.probes.is_empty());
 }
+
+/// A login the kernel refuses to record is not let in: no success message, no
+/// session event, the connection ends.
+///
+/// **Canary.** `sshd-admit-canary`: the server lets the client in anyway.
+#[test]
+fn a_login_the_kernel_refused_to_record_is_not_let_in() {
+    let cfg = config();
+    let mut env = TestEnv { refuse_admit: true, ..TestEnv::default() };
+    let (mut srv, mut cl) = at_service(&cfg, &mut env);
+    cl.auth_publickey(b"root", &user_seed(), true);
+    exchange(&mut cl, &mut srv, &mut env);
+    assert!(!srv.is_authenticated());
+    assert!(srv.is_closed(), "the connection ends");
+    assert_eq!(srv.pop_event(), None, "no session");
+    assert!(cl.got.iter().all(|p| p[0] != MSG_USERAUTH_SUCCESS), "no success was sent");
+    assert!(cl.disconnected.is_some(), "the client was told");
+}

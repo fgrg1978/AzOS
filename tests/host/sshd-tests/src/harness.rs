@@ -88,6 +88,8 @@ pub struct TestEnv {
     /// `probe_refused`: the user and the key.
     pub probes: Vec<(Vec<u8>, [u8; 32])>,
     pub no_host_key: bool,
+    /// The kernel refuses the report of an admitted login.
+    pub refuse_admit: bool,
 }
 
 impl Env for TestEnv {
@@ -101,6 +103,11 @@ impl Env for TestEnv {
 
     fn decision(&mut self, d: Decision) {
         self.decisions.push(d);
+    }
+
+    fn admit(&mut self, d: Decision) -> bool {
+        self.decisions.push(d);
+        !self.refuse_admit
     }
 
     fn probe_refused(&mut self, user: &[u8], key: [u8; 32]) {

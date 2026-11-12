@@ -257,6 +257,9 @@ struct Host {
     host_key: u32,
     trail: policy::Trail,
     refusals: policy::Refusals,
+    /// Key exchanges refused (a peer raises one per connection before any
+    /// work): one sealed record a window, with the count.
+    kex_refusals: policy::Refusals,
     /// Unsigned queries for unauthorized keys, counted per window.
     probes: policy::Refusals,
 }
@@ -311,14 +314,39 @@ impl Host {
         }
     }
 
-    /// The refusals held back, recorded (when the connection ends).
+    /// The refusals held back, recorded once their window is over (at the end
+    /// of a connection, and while the server waits for the next).
     fn refusals_flush(&mut self, now: u64) {
-        if let Some(n) = self.refusals.take_pending(now) {
+        if let Some(n) = self.refusals.flush_due(now) {
             self.refusals_record(n);
         }
-        if let Some(n) = self.probes.take_pending(now) {
+        if let Some(n) = self.probes.flush_due(now) {
             self.probes_record(n);
         }
+        if let Some(n) = self.kex_refusals.flush_due(now) {
+            let d = Decision {
+                rule: server::Rule::Kex,
+                verdict: server::Verdict::Refuse,
+                subject: format!("{n} key exchange(s)").into_bytes(),
+                key: None,
+                why: "key exchange refused (counted)",
+                report: Some(server::Report { reason: 3, attempt: n, user: Vec::new() }).filter(|_| azos_limits::SSHD_SEALED_REFUSALS),
+            };
+            let _ = self.report(&d);
+            self.log(&d.line());
+        }
+    }
+
+    /// Report `d` to the kernel's record, if it has a report: true unless the
+    /// kernel refused it.
+    fn report(&mut self, d: &Decision) -> bool {
+        let Some(r) = &d.report else { return true };
+        let kind = match d.rule {
+            Rule::Login => sys::dev::keys::report_kind::KEY,
+            Rule::Kex => sys::dev::keys::report_kind::KEX,
+            Rule::Session => sys::dev::keys::report_kind::REQUEST,
+        };
+        sys::dev::keys_login_report(self.keys, kind, d.verdict == Verdict::Admit, r.attempt, r.reason, &r.user).is_ok()
     }
 
     fn probes_record(&mut self, n: u32) {
@@ -359,18 +387,30 @@ impl Env for Host {
         sys::dev::keys_sign(self.keys, self.host_key, msg).ok()
     }
 
-    fn decision(&mut self, d: Decision) {
+    fn decision(&mut self, mut d: Decision) {
+        // A key exchange refused is raised by anyone who can connect, before
+        // any work: one record a window (the rest counted), here and in the
+        // kernel's.
+        if d.rule == Rule::Kex && d.verdict == Verdict::Refuse {
+            match self.kex_refusals.refused(sys::vdso_uptime_ms()) {
+                None => return,
+                Some(n) => {
+                    if let Some(r) = &mut d.report {
+                        r.attempt = n;
+                    }
+                }
+            }
+        }
         // A decision with a report is the kernel's record too: in the sealed
         // security log.
-        if let Some(r) = &d.report {
-            let kind = match d.rule {
-                Rule::Login => sys::dev::keys::report_kind::KEY,
-                Rule::Kex => sys::dev::keys::report_kind::KEX,
-                Rule::Session => sys::dev::keys::report_kind::REQUEST,
-            };
-            let _ = sys::dev::keys_login_report(self.keys, kind, d.verdict == Verdict::Admit, r.attempt, r.reason, &r.user);
-        }
+        let _ = self.report(&d);
         self.log(&d.line());
+    }
+
+    fn admit(&mut self, d: Decision) -> bool {
+        let recorded = self.report(&d);
+        self.log(&d.line());
+        recorded
     }
 }
 
@@ -910,6 +950,7 @@ fn main() -> ! {
         host_key,
         trail: policy::Trail::new(LOG_MAX, azos_limits::SSHD_LOG_RETRY),
         refusals: policy::Refusals::new(REFUSAL_WINDOW_MS),
+        kex_refusals: policy::Refusals::new(REFUSAL_WINDOW_MS),
         probes: policy::Refusals::new(azos_limits::SSHD_PROBE_WINDOW_MS as u64),
     };
     // The log, as it stands: it is cut when it grows past its limit.
@@ -940,6 +981,7 @@ fn main() -> ! {
     loop {
         let c = sys::accept_typed(listener);
         if c < 0 {
+            host.refusals_flush(sys::vdso_uptime_ms());
             sys::sleep(LISTEN_MS);
             continue;
         }

@@ -24,6 +24,11 @@ sshd-seal-canary = []
 # session.rs: a command is started for no user, not the one who logged in
 # (tests/host/sshd-tests); never in a build.
 sshd-user-canary = []
+# server.rs / policy.rs (tests/host/sshd-tests); never in a build:
+# `sshd-admit-canary`: a login the kernel refused to record is let in;
+# `sshd-flush-canary`: held-back refusals are recorded at the end of every connection.
+sshd-admit-canary = []
+sshd-flush-canary = []
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
