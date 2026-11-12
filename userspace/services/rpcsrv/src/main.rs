@@ -187,10 +187,11 @@ struct Shared {
 unsafe impl Sync for Shared {}
 
 /// The settings, with this boot's `epoch`.
-fn config(epoch: u32) -> Config {
+fn config(epoch: u32, epoch_ordered: bool) -> Config {
     Config {
         node: azos_limits::RPC_NODE_ID as NodeId,
         epoch,
+        epoch_ordered,
         warrant_ttl_ns: azos_limits::RPC_WARRANT_TTL_MS as u64 * 1_000_000,
         dedupe_window: azos_limits::RPC_DEDUPE_WINDOW as usize,
         retries: azos_limits::RPC_RETRIES as u8,
@@ -232,6 +233,18 @@ struct Stack(UnsafeCell<[u8; 16 * 1024]>);
 // SAFETY: handed to the one thread that runs on it.
 unsafe impl Sync for Stack {}
 static LINK_STACK: Stack = Stack(UnsafeCell::new([0; 16 * 1024]));
+
+/// This device's boot count from the view region its row grants (`MemObj
+/// inspect.device`), `None` when it is not granted, unreadable, 0 (the device
+/// keeps no count) or past a boot epoch's width.
+fn boot_count() -> Option<u32> {
+    let m = sys::inspect_map(azos_abi::cap::SHM_INSPECT_DEVICE).ok()?;
+    // SAFETY: the mapping lives as long as the task, read-only, and the kernel
+    // writes it only with aligned 64-bit stores.
+    let mut view = unsafe { Inspector::from_mapped(m, None) }.ok()?;
+    let n = view.read_u64("device/boot_count").ok()??;
+    u32::try_from(n).ok().filter(|&n| n != 0)
+}
 
 /// The signed topology's peer classes and the exports of the endpoints this
 /// task holds, from the view region its row grants (`MemObj inspect.rpc`:
@@ -323,7 +336,13 @@ extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
 pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
     sys::startup_init(a1);
     put(b"[rpcsrv] AzOS RPC server\n");
-    let epoch = (sys::vdso_now_ns() as u32 ^ (sys::getpid() as u32).rotate_left(16)) | 1;
+    // The boot epoch is this device's boot count, which only goes up: a Hello of an
+    // older boot is refused by comparison. A device that keeps none (the view says 0
+    // or is not granted) takes an epoch that tells boots apart and no more.
+    let (epoch, ordered) = match boot_count() {
+        Some(n) => (n, true),
+        None => ((sys::vdso_now_ns() as u32 ^ (sys::getpid() as u32).rotate_left(16)) | 1, false),
+    };
     // The identity: the DICE static key of this image, and the entropy for the
     // ephemeral keys. Without either no session can be authenticated,
     // and the server does not run unauthenticated.
@@ -386,7 +405,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         sys::exit(2);
     }
     with(|r| {
-        r.configure(config(epoch));
+        r.configure(config(epoch, ordered));
         r.set_revoke_bound(azos_limits::RPC_REVOKE_BOUND_MS as u64 * 1_000_000);
         r.host.entropy_ep = entropy_ep;
         r.host.static_sk = sk;

@@ -212,6 +212,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             cfg: Config {
                 node: 0,
                 epoch: 0,
+                epoch_ordered: false,
                 warrant_ttl_ns: 0,
                 dedupe_window: 0,
                 retries: 0,
@@ -398,14 +399,14 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
         if let Some(si) = self.si_by_peer(h.node) {
             let s = &self.sessions[si];
-            if s.peer_epoch == h.epoch && h.seq <= s.nonce {
+            if self.not_newer(s.peer_epoch, s.nonce, h) {
                 return;
             }
         }
         let now = self.host.now_ns();
         let fi = self.floor_of(h.node);
         let f = self.floors[fi];
-        if f.have && f.epoch == h.epoch && h.seq <= f.nonce && !cfg!(feature = "rpc-hello-floor-canary") {
+        if f.have && self.not_newer(f.epoch, f.nonce, h) && !cfg!(feature = "rpc-hello-floor-canary") {
             return;
         }
         if body.len() < chan::HELLO_MIN && !cfg!(feature = "rpc-hello-short-canary") {
@@ -469,6 +470,17 @@ impl<H: Host, L: Link> Rpc<H, L> {
         p.ack_len = an as u8;
         let rh = Header::new(Kind::HelloAck, id, h.seq, self.cfg.node, self.cfg.epoch);
         send_hello_frame(&mut self.link, &mut self.tx, h.node, &rh, &ack[..an]);
+    }
+
+    /// Is Hello `h` no newer than the one answered at (`epoch`, `nonce`)? With
+    /// ordered epochs an older boot is older whatever its nonce; else only a
+    /// Hello of the same epoch is judged, by its nonce.
+    fn not_newer(&self, epoch: u32, nonce: u64, h: &Header) -> bool {
+        if self.cfg.epoch_ordered && !cfg!(feature = "rpc-epoch-floor-canary") {
+            (h.epoch, h.seq) <= (epoch, nonce)
+        } else {
+            h.epoch == epoch && h.seq <= nonce
+        }
     }
 
     /// The slot of `peer`'s Hello floor, a free one (or the one whose key

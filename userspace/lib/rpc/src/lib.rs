@@ -130,6 +130,10 @@ pub struct Config {
     /// This boot's epoch: a different one under the same node id tells the peer
     /// the sessions it had with the old one are gone.
     pub epoch: u32,
+    /// `epoch` is this device's boot count (it only goes up, on every node of the
+    /// fleet), so a Hello of an older boot is refused by comparison. Unset, the
+    /// epochs are only told apart, and a Hello is judged within its own epoch.
+    pub epoch_ordered: bool,
     /// How long a warrant, or a lent copy of a re-minted object, lives.
     pub warrant_ttl_ns: u64,
     /// Entries of a session's dedupe window (1 to [`DEDUPE_CAP`]).

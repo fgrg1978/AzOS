@@ -13228,6 +13228,9 @@ host_job host_canary_row "inspect: device view holders canary" topology-tests de
     the_device_view_goes_to_the_installer_and_the_rpc_server_only
 host_job host_canary_row "rpc: hello floor canary" rpc-tests rpc-hello-floor-canary \
     an_older_hello_of_the_same_boot_does_not_replace_a_pending_handshake
+# rpc-epoch-floor-canary: a Hello of an older boot is judged only within its own epoch.
+host_job host_canary_row "rpc: boot epoch order canary" rpc-tests rpc-epoch-floor-canary \
+    a_hello_of_an_older_boot_is_refused_by_comparison
 # rpc-quota-resend-canary: a resent call spends its QUOTA use again.
 host_job host_canary_row "rpc: quota resend canary" rpc-tests rpc-quota-resend-canary \
     a_resent_call_does_not_spend_its_quota_twice

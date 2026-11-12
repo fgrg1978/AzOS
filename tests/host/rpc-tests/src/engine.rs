@@ -1433,3 +1433,28 @@ fn an_older_hello_of_the_same_boot_does_not_replace_a_pending_handshake() {
     f.send(&mut w, &ping);
     assert!(w.b.rpc.session_with(A).is_some_and(|s| s.state == State::Up), "the pending handshake survived");
 }
+
+/// **With ordered epochs a Hello of an older boot is refused whatever its
+/// nonce.** Node 1's Hello of boot 5 is answered; a captured Hello of boot 3
+/// (a nonce far above the live one) is dropped without a key agreement and
+/// without an answer, and a Hello of boot 6 (a restart) is still answered.
+///
+/// **Canary** (`rpc-epoch-floor-canary`): only a Hello of the same epoch is
+/// judged by the floor, and the older boot's Hello is answered.
+#[test]
+fn a_hello_of_an_older_boot_is_refused_by_comparison() {
+    let mut w = World::new();
+    let (_, now) = hello_from_a(5, 100);
+    to_b(&mut w, &now);
+    assert_eq!(w.sent(B, Kind::HelloAck), 1);
+    let ents = w.b.st.borrow().ents;
+    w.advance(110 * MS);
+    let (_, old) = hello_from_a(3, 9_000_000);
+    to_b(&mut w, &old);
+    assert_eq!(w.sent(B, Kind::HelloAck), 1, "no answer to the older boot");
+    assert_eq!(w.b.st.borrow().ents, ents, "and no key agreement for it");
+    w.advance(110 * MS);
+    let (_, restart) = hello_from_a(6, 1);
+    to_b(&mut w, &restart);
+    assert_eq!(w.sent(B, Kind::HelloAck), 2, "a newer boot is answered");
+}
