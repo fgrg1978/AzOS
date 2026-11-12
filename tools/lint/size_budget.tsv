@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	2983420
-aarch64-microvm	.rodata	367624
+aarch64-microvm	.text	2986652
+aarch64-microvm	.rodata	367680
 aarch64-microvm	.data	500808
 aarch64-microvm	.bss	1078824
-aarch64-microvm	reason	rebase over main: f/audit-network
+aarch64-microvm	reason	rebase over main: f/wake-pi
 riscv64-qemu	.text	2982256
 riscv64-qemu	.rodata	503440
 riscv64-qemu	.data	525552
 riscv64-qemu	.bss	2285288
 riscv64-qemu	reason	rebase over main: f/audit-network
-x86_64-microvm	.text	2834633
+x86_64-microvm	.text	2838441
 x86_64-microvm	.rodata	184440
-x86_64-microvm	.data	664472
-x86_64-microvm	.bss	1060944
-x86_64-microvm	reason	rebase over main: f/audit-network
+x86_64-microvm	.data	664792
+x86_64-microvm	.bss	1065040
+x86_64-microvm	reason	rebase over main: f/wake-pi
