@@ -291,8 +291,7 @@ impl Sleepers {
             // Nothing to wait for any more.
             true
         } else {
-            let f = azos_time::TIMER_FREQ;
-            let deadline = azos_time::now().saturating_add(slice_ns.saturating_mul(f) / 1_000_000_000);
+            let deadline = azos_time::deadline_after_ns(slice_ns);
             let blocked = azos_sync::wait_seam::block_until(deadline);
             if blocked && azos_time::now() >= deadline {
                 azos_sync::waitstat::note_expiry(self.site, changed());

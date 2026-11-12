@@ -72,8 +72,29 @@ pub mod timebase {
     }
 }
 
-/// The `azos_time` stand-in: the clock the shim already pins.
+/// The `azos_time` stand-in: the clock the shim already pins, and the real
+/// contract's deadline rounding over it.
 pub use timebase::{now, TIMER_FREQ};
+
+#[path = "../../../../crates/core/time/src/source.rs"]
+pub mod time_source;
+
+pub struct HostClock;
+
+impl time_source::TimeSource for HostClock {
+    fn hz(&self) -> u64 {
+        TIMER_FREQ
+    }
+    fn now_ticks(&self) -> u64 {
+        now()
+    }
+    fn arm(&self, _deadline_ticks: u64) {}
+}
+
+/// `azos_time::deadline_after_ns`: the instant `ns` from now, rounded up.
+pub fn deadline_after_ns(ns: u64) -> u64 {
+    time_source::deadline_after_ns(&HostClock, ns)
+}
 
 /// Stand-in for the console RX ring's second producer, which
 /// `virtio/input.rs` and `azos_drv_input::ps2` feed key bytes (`azos_drv_sys::uart::rx_push`). The host
