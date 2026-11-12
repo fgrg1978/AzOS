@@ -119,7 +119,9 @@
 //! ([`set_envelope_probe`]) answers [`ENVELOPE_FULL`] for a Domain with no
 //! row, a task seeded from no row, or no topology, so the kernel's own work
 //! (OTA, package apply, the log's rotation) and every image whose rows say
-//! `full` behave as before.
+//! `full` behave as before, except that an irreversible effect
+//! ([`Class::Irreversible`]) is recorded durably under `full` too, the
+//! kernel's own unlinks and OTA switch included.
 //!
 //! **Cost.** A delete or egress held by no envelope (level `full`, no meet)
 //! adds the probe and nothing else: no record, no queue slot, so a full queue
