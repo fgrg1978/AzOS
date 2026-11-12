@@ -589,6 +589,7 @@ mod handlers {
         pub(super) use azos_abi::syscall_nr::SUBREAPER_GET;
         pub(super) const SELF: u64 = DOMAIN_SELF.as_raw() as u64;
     }
+    #[cfg(any(test, fuzzing))]
     pub mod fuzz_invoke {
         use super::*;
         include!("fuzz_invoke.rs");
