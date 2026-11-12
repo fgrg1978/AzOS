@@ -6,11 +6,11 @@
 //! hashes the result into the kernel's `MODULE_POSTRELOC` table (Kconfig
 //! `LX_MODULE_POSTRELOC_DIGEST`); the tests below the same crate tamper with it.
 //!
-//! The resolution order is the server's: LXTEST.KO resolves only the server's
-//! two test exports, the first Kbuild module (LXBASE.KO) only the host ABI, a
-//! later one the earlier Kbuild modules' `__ksymtab` and then the host ABI.
+//! The resolution is the server's: LXTEST.KO resolves only the server's two
+//! test exports, any other module the `__ksymtab` of the modules its
+//! `depends=` names and then the host ABI.
 
-use azos_lx_loader::{Isa, Loaded, Module, Window};
+use azos_lx_loader::{Isa, Loaded, Module, Placement, Window};
 use std::collections::BTreeMap;
 
 /// The page the kernel flips and the server maps by: Kconfig `PAGE_SHIFT`.
@@ -24,6 +24,8 @@ pub struct Built {
     pub text_base: u64,
     /// Page-rounded, as the server passes it to MAP_X.
     pub text_len: u64,
+    pub data_base: u64,
+    pub data_len: u64,
     pub text: Vec<u8>,
 }
 
@@ -87,9 +89,38 @@ pub fn elf_symbols(b: &[u8]) -> Result<BTreeMap<Vec<u8>, u64>, String> {
     Ok(out)
 }
 
+/// The volume name of the module a `depends=` entry names: `xz_dec` is
+/// `XZ_DEC.KO` (`tools/build/lx_module_map.py` reads them the same way).
+pub fn dependency_name(dep: &str) -> String {
+    format!("{}.KO", dep.to_ascii_uppercase().replace('-', "_"))
+}
+
+/// The modules a module's `depends=` names, as volume names.
+pub fn dependencies(m: &Module) -> Vec<String> {
+    let all = m.modinfo(b"depends").map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default();
+    all.split(',').filter(|d| !d.is_empty()).map(dependency_name).collect()
+}
+
+/// One slot per module of `mods`, in order, by the planner's rule: where a
+/// module goes whatever subset of the set a server loads
+/// ([`azos_lx_loader::Window::place_in`]).
+pub fn plan_slots(isa: Isa, win_base: u64, win_size: u64, mods: &[(String, Vec<u8>)]) -> Result<Vec<(String, Placement)>, String> {
+    let mut window = Window::new(win_base, win_size, PAGE).map_err(|e| format!("window: {e:?}"))?;
+    let mut out = Vec::new();
+    for (name, obj) in mods {
+        let m = Module::parse(obj, Some(isa)).map_err(|e| format!("{name}: {e:?}"))?;
+        let at = window.place(&m.layout().map_err(|e| format!("{name}: {e:?}"))?).map_err(|e| format!("{name}: {e:?}"))?;
+        out.push((name.clone(), at));
+    }
+    Ok(out)
+}
+
 /// Load `mods` (name, object) in the server's order into the module window
 /// `[win_base, win_base + win_size)`, resolving against `server` (the
-/// server image's symbols) and `host_abi` (the names HOST_ABI lists).
+/// server image's symbols) and `host_abi` (the names HOST_ABI lists). Each
+/// module takes its slot from `slots` when given, else the next free place.
+/// An import resolves against the exports of the modules the module's
+/// `depends=` names (which must be loaded before it), then the host ABI.
 pub fn build(
     isa: Isa,
     win_base: u64,
@@ -97,28 +128,38 @@ pub fn build(
     mods: &[(String, Vec<u8>)],
     server: &BTreeMap<Vec<u8>, u64>,
     host_abi: &[String],
+    slots: Option<&[(String, Placement)]>,
 ) -> Result<Vec<Built>, String> {
     let sym = |n: &[u8]| server.get(n).copied();
     let abi = |n: &[u8]| host_abi.iter().any(|h| h.as_bytes() == n).then(|| sym(n)).flatten();
     let mut window = Window::new(win_base, win_size, PAGE).map_err(|e| format!("window: {e:?}"))?;
     let mut out = Vec::new();
-    // The first Kbuild module's loaded form and data: later modules resolve against its exports.
-    let mut base: Option<(Loaded, Vec<u8>)> = None;
+    let mut loaded: BTreeMap<String, (Loaded, Vec<u8>)> = BTreeMap::new();
     for (name, obj) in mods {
         let m = Module::parse(obj, Some(isa)).map_err(|e| format!("{name}: {e:?}"))?;
-        let p = window.place(&m.layout().map_err(|e| format!("{name}: {e:?}"))?).map_err(|e| format!("{name}: {e:?}"))?;
+        let layout = m.layout().map_err(|e| format!("{name}: {e:?}"))?;
+        let p = match slots {
+            Some(s) => {
+                let slot = s.iter().find(|(n, _)| n == name).ok_or(format!("{name}: no slot"))?;
+                window.place_in(&slot.1, &layout)
+            }
+            None => window.place(&layout),
+        }
+        .map_err(|e| format!("{name}: {e:?}"))?;
+        let deps = dependencies(&m);
+        if let Some(d) = deps.iter().find(|d| !loaded.contains_key(*d)) {
+            return Err(format!("{name} depends on {d}, which is not loaded before it"));
+        }
         let (mut text, mut data) = (vec![0u8; p.text_len as usize], vec![0u8; p.data_len as usize]);
         let resolve = &mut |n: &[u8]| -> Option<u64> {
             if name == TEST_MODULE {
                 return TEST_EXPORTS.iter().any(|t| t.as_bytes() == n).then(|| sym(n)).flatten();
             }
-            base.as_ref().and_then(|(l, d)| l.export(d, n)).or_else(|| abi(n))
+            deps.iter().find_map(|d| loaded.get(d).and_then(|(l, bytes)| l.export(bytes, n))).or_else(|| abi(n))
         };
-        let loaded = m.load(&mut text, p.text_base, &mut data, p.data_base, resolve).map_err(|e| format!("{name}: {e:?}"))?;
-        if name != TEST_MODULE && base.is_none() {
-            base = Some((loaded, data));
-        }
-        out.push(Built { name: name.clone(), text_base: p.text_base, text_len: p.text_len, text });
+        let ld = m.load(&mut text, p.text_base, &mut data, p.data_base, resolve).map_err(|e| format!("{name}: {e:?}"))?;
+        loaded.insert(name.clone(), (ld, data));
+        out.push(Built { name: name.clone(), text_base: p.text_base, text_len: p.text_len, data_base: p.data_base, data_len: p.data_len, text });
     }
     Ok(out)
 }

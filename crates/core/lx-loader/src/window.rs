@@ -18,6 +18,13 @@
 //!   instead of reaching the next module's text.
 //!
 //! Addresses are never reused: a server loads its modules once, at start.
+//!
+//! The build can fix the addresses ahead: [`Window::place`] run once over a
+//! whole module set gives each module a **slot**, and a server then places
+//! the modules it loads with [`Window::place_in`], each at its own slot
+//! whatever subset it loads. A module's relocated text then depends only on its
+//! own slot and its dependencies' (themselves slotted), so the digest the
+//! build computed for it holds for any subset (Kconfig `LX_MODULE_MAP_PER_ID`).
 
 use crate::Layout;
 
@@ -42,11 +49,15 @@ pub enum WindowError {
     Misaligned,
     /// The module does not fit in what is left of the window.
     Full,
+    /// The slot is outside the window, misaligned for the module, or too
+    /// small for it.
+    Slot,
 }
 
 /// The module window and how much of it is taken.
 #[derive(Clone, Copy, Debug)]
 pub struct Window {
+    base: u64,
     end: u64,
     cursor: u64,
     page: u64,
@@ -63,7 +74,7 @@ impl Window {
             return Err(WindowError::Misaligned);
         }
         match base.checked_add(size) {
-            Some(end) => Ok(Window { end, cursor: base, page }),
+            Some(end) => Ok(Window { base, end, cursor: base, page }),
             None => Err(WindowError::Misaligned),
         }
     }
@@ -83,6 +94,27 @@ impl Window {
         }
         self.cursor = next.min(self.end);
         Ok(Placement { text_base, text_len, data_base, data_len })
+    }
+
+    /// Place a module of this layout at `slot`, a placement [`Window::place`]
+    /// gave a module of at least this size. The module takes the slot's bases
+    /// and its own page-rounded lengths; nothing else moves, so the result does
+    /// not depend on what else is placed.
+    pub fn place_in(&self, slot: &Placement, l: &Layout) -> Result<Placement, WindowError> {
+        let bad = WindowError::Slot;
+        let page = self.page;
+        let text_len = align_up(l.text_size, page).ok_or(bad)?;
+        let data_len = align_up(l.data_size, page).ok_or(bad)?.max(page);
+        let inside = |at: u64, len: u64| at >= self.base && at.checked_add(len).is_some_and(|e| e <= self.end);
+        let aligned = slot.text_base % l.text_align.max(page) == 0 && slot.data_base % l.data_align.max(page) == 0;
+        let ordered = slot.text_base.checked_add(slot.text_len).is_some_and(|e| e <= slot.data_base);
+        if !(aligned && ordered && text_len <= slot.text_len && data_len <= slot.data_len)
+            || !inside(slot.text_base, slot.text_len)
+            || !inside(slot.data_base, slot.data_len)
+        {
+            return Err(bad);
+        }
+        Ok(Placement { text_base: slot.text_base, text_len, data_base: slot.data_base, data_len })
     }
 
     /// The lowest address the next placement may use.

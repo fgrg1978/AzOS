@@ -27,6 +27,9 @@ lx-postreloc-canary = []
 # Host canary, never in a real build: a digest mismatch is an error code, not the
 # end of the server (crates/core/syscall/src/module_postreloc.rs).
 lx-postreloc-eperm-canary = []
+# Host canary, never in a real build: the modules take the next free place instead
+# of their slots, so a subset of the set no longer hashes as the whole.
+lx-slots-canary = []
 
 [profile.release]
 overflow-checks = true

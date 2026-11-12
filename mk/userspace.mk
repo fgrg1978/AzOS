@@ -93,7 +93,9 @@ lx-kbuild-repro:
 # the server leaves it, so they depend on the server image (its symbol
 # addresses), the loader and the module window.
 LX_POSTRELOC_SRC := $(wildcard crates/core/lx-loader/src/*.rs tests/host/lx-loader-tests/src/*.rs tests/host/lx-loader-tests/src/bin/*.rs) \
-                    crates/core/syscall/src/module_postreloc.rs crates/drivers/lx/HOST_ABI
+                    crates/core/syscall/src/module_postreloc.rs crates/drivers/lx/HOST_ABI \
+                    tools/build/lx_module_map.py tools/build/lx_device_table.py \
+                    crates/drivers/lx/DEVICE_SOURCES crates/drivers/lx/FIXTURE_IDS
 
 $(MODULE_HASHES): tools/build/module_hashes.py $(LXTEST_KO) $(LX_KO_RV) $(LXSRV_ELF) $(LX_POSTRELOC_SRC) $(KCONFIG_CONFIG)
 	KCONFIG_CONFIG=$(abspath $(KCONFIG_CONFIG)) python3 tools/build/module_hashes.py $@ --postreloc riscv64 $(LXSRV_ELF) LXTEST.KO=$(LXTEST_KO) --skip-missing \

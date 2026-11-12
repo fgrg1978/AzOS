@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `postreloc <riscv64|aarch64|x86_64> <server.elf> <HOST_ABI> NAME=module.ko ...`
+//! `postreloc [--slots] <riscv64|aarch64|x86_64> <server.elf> <HOST_ABI> NAME=module.ko ...`
 //!
-//! Prints one line per module with text: `NAME text-address text-bytes sha256`,
-//! the digest of its text after relocation and rewrite at the address the
-//! server places it (`tools/build/module_hashes.py` writes them into the
-//! kernel's `MODULE_POSTRELOC` table). The modules are given in the order the
-//! server loads them. The window is Kconfig `LX_MODULE_WINDOW_*`.
+//! Prints one line per module: `NAME text-address text-bytes data-address
+//! data-bytes sha256`, the digest of its text after relocation and rewrite at
+//! the address the server places it (`-` for a module without text;
+//! `tools/build/module_hashes.py` writes them into the kernel's
+//! `MODULE_POSTRELOC` and `MODULE_SLOTS` tables). The modules are given in the
+//! order the server loads them, dependencies first. With `--slots` each
+//! module takes the slot the planner gave it among the whole set (Kconfig
+//! `LX_MODULE_MAP_PER_ID`), else the next free place. The window is Kconfig
+//! `LX_MODULE_WINDOW_*`.
 
 // The kernel's own digest function and the planner; the tests of the library
 // use the rest of what these files hold.
@@ -20,9 +24,13 @@ mod postreloc;
 use azos_lx_loader::Isa;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let slots = args.first().is_some_and(|a| a == "--slots");
+    if slots {
+        args.remove(0);
+    }
     if args.len() < 4 {
-        eprintln!("usage: postreloc <riscv64|aarch64|x86_64> <server.elf> <HOST_ABI> NAME=module.ko ...");
+        eprintln!("usage: postreloc [--slots] <riscv64|aarch64|x86_64> <server.elf> <HOST_ABI> NAME=module.ko ...");
         std::process::exit(2);
     }
     let fail = |e: String| -> ! {
@@ -50,17 +58,11 @@ fn main() {
             (n.to_string(), rd(p))
         })
         .collect();
-    let built = postreloc::build(
-        isa,
-        azos_limits::LX_MODULE_WINDOW_BASE as u64,
-        azos_limits::LX_MODULE_WINDOW_SIZE as u64,
-        &mods,
-        &server,
-        &abi,
-    )
-    .unwrap_or_else(|e| fail(e));
-    for b in built.iter().filter(|b| b.text_len != 0) {
-        let hex: String = b.digest().iter().map(|x| format!("{x:02x}")).collect();
-        println!("{} {} {} {hex}", b.name, b.text_base, b.text_len);
+    let (base, size) = (azos_limits::LX_MODULE_WINDOW_BASE as u64, azos_limits::LX_MODULE_WINDOW_SIZE as u64);
+    let planned = slots.then(|| postreloc::plan_slots(isa, base, size, &mods).unwrap_or_else(|e| fail(e)));
+    let built = postreloc::build(isa, base, size, &mods, &server, &abi, planned.as_deref()).unwrap_or_else(|e| fail(e));
+    for b in &built {
+        let hex: String = if b.text_len == 0 { "-".into() } else { b.digest().iter().map(|x| format!("{x:02x}")).collect() };
+        println!("{} {} {} {} {} {hex}", b.name, b.text_base, b.text_len, b.data_base, b.data_len);
     }
 }

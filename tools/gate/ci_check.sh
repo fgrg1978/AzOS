@@ -15703,6 +15703,14 @@ fi; ci_row_end
 # The module map the kernel and the class servers share (`depends=` of each
 # module and the class of each leaf): dependencies first, a cycle, an unknown
 # dependency, a module with no digest row and a leaf in two classes refused.
+# The table writer's slot rows: the fixed slots only with LX_MODULE_MAP_PER_ID, and
+# the option read from the .config the build uses.
+if ci_row_begin "module_hashes"; then
+printf "  %-26s" "module_hashes..."
+if mh_out="$(python3 "${REPO_ROOT}/tools/build/module_hashes.py" --self-test 2>&1)"; then ok
+else bad; printf '%s\n' "$mh_out" | sed -n 1,6p | sed 's/^/      /'; fi
+fi; ci_row_end
+
 if ci_row_begin "lx_module_map"; then
 printf "  %-26s" "lx_module_map..."
 if lm_out="$(python3 "${REPO_ROOT}/tools/build/lx_module_map.py" --self-test 2>&1)"; then ok
@@ -16144,6 +16152,11 @@ if ! ci_wants "lx-loader-tests"; then
     ci_skip_rows "lx-loader-tests"
 elif make lx-modules >/dev/null 2>&1; then
     test_host "lx-loader-tests" "${REPO_ROOT}/tests/host/lx-loader-tests"
+    # Fixed slots (Kconfig LX_MODULE_MAP_PER_ID): the canary places each module at
+    # the next free place, so a subset of the set no longer hashes as the whole
+    # and the test must fail alone. It needs the built module, hence here.
+    host_canary_row "lx: fixed slots canary (host)" lx-loader-tests lx-slots-canary \
+        a_module_in_its_slot_has_the_same_text_digest_for_any_subset
 else
     printf "  %-26s" "lx-loader-tests..."; bad; echo "      make lx-modules failed (LX_CC=${LX_CC:-clang})"
 fi

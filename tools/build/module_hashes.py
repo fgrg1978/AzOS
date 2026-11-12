@@ -16,9 +16,11 @@ also carries `MODULE_POSTRELOC`: per module, the address and page-rounded
 length of its text in the module window and the SHA-256 of that text after
 relocation and the ring-3 rewrite (`tests/host/lx-loader-tests` `postreloc`,
 which runs the loader the server links with the server's own symbol addresses
-and its placement order). Kconfig `LX_MODULE_POSTRELOC_DIGEST` makes
-`DOMAIN_MODULE_MAP_X` compare against it. The pairs must be in the order the
-server loads the modules. Without the flag the table is empty.
+and its placement order, the order of `MODULE_MAP`: dependencies first).
+Kconfig `LX_MODULE_POSTRELOC_DIGEST` makes `DOMAIN_MODULE_MAP_X` compare
+against it. With Kconfig `LX_MODULE_MAP_PER_ID` every module sits at the fixed
+slot the whole set gave it (`MODULE_SLOTS`), so its digest holds for any
+subset a server loads. Without the flag the table is empty.
 
 The table also carries `MODULE_MAP` (tools/build/lx_module_map.py): per module its
 class (the hwbus Linux table's) and its `depends=`, dependencies first. The
@@ -83,20 +85,53 @@ def parse_pairs(pairs):
     return rows
 
 
-def postreloc(isa, server, rows):
-    """`(name, address, bytes, sha256 hex)` per module with text, from the host loader.
+def per_id():
+    """Is Kconfig `LX_MODULE_MAP_PER_ID` on in the .config the build reads?"""
+    path = os.environ.get("KCONFIG_CONFIG", os.path.join(REPO, ".config"))
+    try:
+        with open(path, encoding="utf-8") as f:
+            return "CONFIG_LX_MODULE_MAP_PER_ID=y" in f.read().splitlines()
+    except OSError:
+        return False
+
+
+def postreloc(isa, server, rows, slots):
+    """`(name, text address, text bytes, data address, data bytes, sha256 hex or None)`
+    per module, from the host loader. With `slots` each module is at the slot the
+    whole set gave it, else the next free place.
 
     Run from the tests directory, as the host suites are, so the repository's
     cross-compilation target does not apply; its own target directory keeps the
     host build out of the kernel's."""
-    cmd = ["cargo", "run", "--release", "--quiet", "--offline", "--bin", "postreloc", "--",
-           isa, server, HOST_ABI] + [f"{n}={os.path.abspath(p)}" for n, p in rows]
+    cmd = ["cargo", "run", "--release", "--quiet", "--offline", "--bin", "postreloc", "--"]
+    cmd += (["--slots"] if slots else []) + [isa, server, HOST_ABI] + [f"{n}={os.path.abspath(p)}" for n, p in rows]
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(out_dir.out_root(), "target", "postreloc"))
     done = subprocess.run(cmd, capture_output=True, text=True, env=env,
                           cwd=os.path.join(REPO, "tests/host/lx-loader-tests"))
     if done.returncode:
         sys.exit(f"module_hashes.py: postreloc failed: {done.stderr.strip()}")
-    return [(f[0], int(f[1]), int(f[2]), f[3]) for f in (l.split() for l in done.stdout.splitlines())]
+    return [(f[0], int(f[1]), int(f[2]), int(f[3]), int(f[4]), None if f[5] == "-" else f[5])
+            for f in (l.split() for l in done.stdout.splitlines())]
+
+
+def slot_lines(placed, on):
+    """The rows of `MODULE_SLOTS`: the fixed slots with Kconfig `LX_MODULE_MAP_PER_ID`, none without."""
+    return [f'    ("{n}", {a:#x}, {sz:#x}, {db:#x}, {dl:#x}),' for n, a, sz, db, dl, _ in placed] if on else []
+
+
+def self_test():
+    import tempfile
+    placed = [("A.KO", 0x4000000, 0x1000, 0x4001000, 0x1000, "00" * 32), ("B.KO", 0x4003000, 0, 0x4003000, 0x2000, None)]
+    assert len(slot_lines(placed, True)) == 2 and 'B.KO", 0x4003000, 0x0, 0x4003000, 0x2000' in slot_lines(placed, True)[1]
+    assert slot_lines(placed, False) == [], "slots written with the option off"
+    with tempfile.TemporaryDirectory() as d:
+        for text, want in (("CONFIG_LX_MODULE_MAP_PER_ID=y\n", True), ("# CONFIG_LX_MODULE_MAP_PER_ID is not set\n", False), ("", False)):
+            cfg = os.path.join(d, "c")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.environ["KCONFIG_CONFIG"] = cfg
+            assert per_id() is want, text
+    print("module_hashes: self-test ok")
 
 
 def module_map(rows):
@@ -110,6 +145,9 @@ def module_map(rows):
 
 
 def main(argv):
+    if argv[1:] == ["--self-test"]:
+        self_test()
+        return
     if len(argv) >= 2 and argv[1] == "--check":
         if len(argv) < 4:
             sys.exit("usage: module_hashes.py --check <table.rs> NAME=path ...")
@@ -148,8 +186,12 @@ def main(argv):
         "/// after relocation and rewrite)`, in `module_postreloc::Row` shape.",
         "pub const MODULE_POSTRELOC: &[(&str, u64, u64, [u8; 32])] = &[",
     ]
-    if reloc:
-        for name, addr, size, hexd in postreloc(reloc[0], os.path.abspath(reloc[1]), parse_pairs(argv[2:])):
+    mapped = module_map(parse_pairs(argv[2:]))
+    paths = dict(parse_pairs(argv[2:]))
+    ordered = [(n, paths[n]) for n, _, _ in mapped]
+    placed = postreloc(reloc[0], os.path.abspath(reloc[1]), ordered, per_id()) if reloc else []
+    for name, addr, size, _db, _dl, hexd in placed:
+        if hexd is not None:
             body = ", ".join(f"0x{hexd[i:i + 2]}" for i in range(0, 64, 2))
             lines.append(f'    ("{name}", {addr:#x}, {size:#x}, [{body}]),')
     lines.append("];")
@@ -159,8 +201,17 @@ def main(argv):
         "/// the order a class server loads in (`module_map::Row`).",
         "pub const MODULE_MAP: &[(&str, &str, &[&str])] = &[",
     ]
-    for name, cls, deps in module_map(parse_pairs(argv[2:])):
+    for name, cls, deps in mapped:
         lines.append(f'    ("{name}", "{cls}", &[{", ".join(chr(34) + d + chr(34) for d in deps)}]),')
+    lines.append("];")
+    lines += [
+        "",
+        "/// `(8.3 name, text address, page-rounded text bytes, data address, page-rounded data",
+        "/// bytes)`: each module's fixed slot of the module window, in `module_map` order.",
+        "/// Empty without Kconfig `LX_MODULE_MAP_PER_ID` (the modules take the next free place).",
+        "pub const MODULE_SLOTS: &[(&str, u64, u64, u64, u64)] = &[",
+    ]
+    lines += slot_lines(placed, per_id())
     lines.append("];")
     text = "\n".join(lines) + "\n"
     if os.path.exists(out) and open(out, encoding="utf-8").read() == text:

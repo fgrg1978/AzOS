@@ -128,3 +128,27 @@ fn a_window_past_an_aarch64_branch_of_the_image_refuses_the_aarch64_set() {
         assert_eq!(rv, Ok(()), "riscv64 reaches 2 GiB");
     }
 }
+
+#[test]
+fn a_slot_holds_its_module_whatever_else_is_placed_and_refuses_a_misfit() {
+    let mut planner = Window::new(0x400_0000, 0x10_0000, PAGE).unwrap();
+    let a = planner.place(&layout(5000, 100)).unwrap();
+    let b = planner.place(&layout(PAGE, PAGE)).unwrap();
+    // A fresh window places each at its own slot: nothing before it matters.
+    let w = Window::new(0x400_0000, 0x10_0000, PAGE).unwrap();
+    assert_eq!(w.place_in(&b, &layout(PAGE, PAGE)), Ok(b));
+    assert_eq!(w.place_in(&a, &layout(5000, 100)), Ok(a));
+    // A smaller module takes the slot's bases and its own lengths.
+    let small = w.place_in(&a, &layout(10, 10)).unwrap();
+    assert_eq!((small.text_base, small.text_len, small.data_base, small.data_len), (a.text_base, PAGE, a.data_base, PAGE));
+    // One that needs more than the slot, or a slot that is not where its alignment says, or is outside the window.
+    assert_eq!(w.place_in(&a, &layout(3 * PAGE, 100)), Err(WindowError::Slot));
+    assert_eq!(w.place_in(&a, &layout(10, 3 * PAGE)), Err(WindowError::Slot));
+    assert_eq!(w.place_in(&a, &Layout { text_size: 10, text_align: 0x1000_0000, data_size: 10, data_align: 8 }), Err(WindowError::Slot));
+    let outside = Placement { text_base: 0x300_0000, ..a };
+    assert_eq!(w.place_in(&outside, &layout(10, 10)), Err(WindowError::Slot));
+    let past = Placement { data_base: 0x400_0000 + 0x10_0000, ..a };
+    assert_eq!(w.place_in(&past, &layout(10, 10)), Err(WindowError::Slot));
+    let crossed = Placement { data_base: a.text_base, ..a };
+    assert_eq!(w.place_in(&crossed, &layout(10, 10)), Err(WindowError::Slot), "data under the text");
+}

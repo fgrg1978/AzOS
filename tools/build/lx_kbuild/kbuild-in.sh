@@ -124,7 +124,10 @@ quiet() {
     grep -v -E 'WARNING: modpost: "|modpost: suppressed|vmlinux.o is missing|Module.symvers is missing|Modules may not have|You may get many|KBUILD_MODPOST_WARN=1 to turn|proceed at your own risk' "$o/step.log" || true
 }
 quiet M="/work/glue-$arch" modules
-for m in "$@"; do quiet "${m#*=}"; done
+# The leaf modules are built against the base's exports (its Module.symvers),
+# so modpost writes `depends=lxbase` into each one that imports from it: the
+# build's module map and the server's loader read the dependencies from there.
+for m in "$@"; do quiet KBUILD_EXTRA_SYMBOLS="/work/glue-$arch/Module.symvers" "${m#*=}"; done
 # arm64: Linux 7.2 always compiles its atomics, load-acquire and per-CPU base
 # reads with run-time alternatives (LSE atomics, LDAPR, and TPIDR_EL1 vs
 # TPIDR_EL2 under VHE), so any module that takes a spinlock or touches a

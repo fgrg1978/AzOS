@@ -5,7 +5,7 @@
 //! loader produces, and one flipped byte of it is refused.
 
 use crate::module_postreloc::{judge, outcome, placement, Outcome, Row, Verdict, TAMPER_EXIT_STATUS};
-use crate::postreloc::{build, elf_symbols, Built, PAGE};
+use crate::postreloc::{build, dependency_name, elf_symbols, plan_slots, Built, PAGE};
 use azos_lx_loader::Isa;
 use std::collections::BTreeMap;
 
@@ -18,7 +18,7 @@ fn server() -> BTreeMap<Vec<u8>, u64> {
 
 fn lxtest(isa: Isa) -> Built {
     let mods = vec![("LXTEST.KO".to_string(), crate::ko(isa))];
-    build(isa, WIN_BASE, WIN_SIZE, &mods, &server(), &[]).unwrap().remove(0)
+    build(isa, WIN_BASE, WIN_SIZE, &mods, &server(), &[], None).unwrap().remove(0)
 }
 
 /// The table row the build would write for `b`.
@@ -43,7 +43,7 @@ fn the_digest_is_the_relocated_text_at_the_window_address() {
         assert_eq!(&b.text[..l.text.len()], &l.text[..], "{isa:?}: the planner's text is not the loader's");
         assert!(b.text[l.text.len()..].iter().all(|&x| x == 0), "{isa:?}: the page tail is not zero");
         // Another module address changes the bytes: the digest is bound to the placement.
-        let moved = build(isa, WIN_BASE + PAGE, WIN_SIZE - PAGE, &[("LXTEST.KO".to_string(), crate::ko(isa))], &server(), &[]).unwrap();
+        let moved = build(isa, WIN_BASE + PAGE, WIN_SIZE - PAGE, &[("LXTEST.KO".to_string(), crate::ko(isa))], &server(), &[], None).unwrap();
         assert_ne!(moved[0].digest(), b.digest(), "{isa:?}: the digest ignores the address");
         // The table verdict on the untouched text.
         let t = [row(&b)];
@@ -111,7 +111,7 @@ fn the_server_chain_places_and_resolves_in_order() {
             ("LXBASE.KO".to_string(), base),
             ("XZ_DEC.KO".to_string(), xz),
         ];
-        let built = build(isa, WIN_BASE, WIN_SIZE, &mods, &sym, &abi).unwrap();
+        let built = build(isa, WIN_BASE, WIN_SIZE, &mods, &sym, &abi, None).unwrap();
         assert_eq!(built.len(), 3);
         assert!(built.windows(2).all(|w| w[0].text_base + w[0].text_len < w[1].text_base), "{isa:?}: modules overlap");
         assert!(built.iter().all(|b| b.text_len != 0 && b.text_base >= WIN_BASE && b.text_base + b.text_len <= WIN_BASE + WIN_SIZE));
@@ -174,4 +174,71 @@ fn a_digest_mismatch_ends_the_server_task() {
     assert_eq!(outcome(judge(&t, b"X.KO", &good)), Outcome::Admit);
     assert_eq!(outcome(judge(&t, b"Y.KO", &good)), Outcome::Refuse, "a module with no row ends the server");
     assert_eq!(outcome(placement(&t, b"X.KO", WIN_BASE + PAGE, PAGE)), Outcome::Refuse, "a misplaced range ends the server");
+}
+
+// ── Fixed slots (Kconfig LX_MODULE_MAP_PER_ID) ──────────────────────────────
+
+/// Three modules from one object, under three names: each resolves its two
+/// imports against the server, so any subset loads.
+fn trio(isa: Isa) -> Vec<(String, Vec<u8>)> {
+    ["AAA.KO", "BBB.KO", "CCC.KO"].iter().map(|n| (n.to_string(), crate::ko(isa))).collect()
+}
+
+fn abi() -> Vec<String> {
+    vec!["lx_test_log".to_string(), "lx_test_mix".to_string()]
+}
+
+/// The digest of each module of `subset`, loaded alone or with others, with the
+/// slots the whole set got (or, under the canary, the next free place).
+fn digests_of(isa: Isa, all: &[(String, Vec<u8>)], subset: &[&str]) -> BTreeMap<String, [u8; 32]> {
+    let slots = plan_slots(isa, WIN_BASE, WIN_SIZE, all).unwrap();
+    let mods: Vec<_> = all.iter().filter(|(n, _)| subset.contains(&n.as_str())).cloned().collect();
+    let slots = if cfg!(feature = "lx-slots-canary") { None } else { Some(&slots[..]) };
+    build(isa, WIN_BASE, WIN_SIZE, &mods, &server(), &abi(), slots).unwrap().into_iter().map(|b| (b.name.clone(), b.digest())).collect()
+}
+
+#[test]
+fn a_module_in_its_slot_has_the_same_text_digest_for_any_subset() {
+    for isa in crate::ISAS {
+        let all = trio(isa);
+        let whole = digests_of(isa, &all, &["AAA.KO", "BBB.KO", "CCC.KO"]);
+        assert_eq!(whole.len(), 3);
+        for subset in [&["AAA.KO"][..], &["BBB.KO"], &["CCC.KO"], &["AAA.KO", "BBB.KO"], &["BBB.KO", "CCC.KO"], &["AAA.KO", "CCC.KO"]] {
+            for (name, d) in digests_of(isa, &all, subset) {
+                assert_eq!(d, whole[&name], "{isa:?}: {name} loaded with {subset:?} is not the text the build hashed");
+            }
+        }
+    }
+}
+
+#[test]
+fn slots_follow_the_planner_and_leave_a_guard_page() {
+    let all = trio(Isa::Riscv64);
+    let slots = plan_slots(Isa::Riscv64, WIN_BASE, WIN_SIZE, &all).unwrap();
+    assert_eq!(slots[0].1.text_base, WIN_BASE);
+    for w in slots.windows(2) {
+        let (a, b) = (&w[0].1, &w[1].1);
+        assert!(a.data_base + a.data_len + PAGE <= b.text_base, "{a:?} and {b:?} touch: no guard page");
+    }
+    // The planner's own placement of the whole set, one by one, is the slot table.
+    let built = build(Isa::Riscv64, WIN_BASE, WIN_SIZE, &all, &server(), &abi(), None).unwrap();
+    for (b, (_, slot)) in built.iter().zip(&slots) {
+        assert_eq!((b.text_base, b.data_base, b.data_len), (slot.text_base, slot.data_base, slot.data_len));
+    }
+}
+
+#[test]
+fn a_module_without_a_slot_or_outside_it_is_refused() {
+    let all = trio(Isa::Riscv64);
+    let slots = plan_slots(Isa::Riscv64, WIN_BASE, WIN_SIZE, &all).unwrap();
+    let two = &all[..2];
+    assert!(build(Isa::Riscv64, WIN_BASE, WIN_SIZE, two, &server(), &abi(), Some(&slots[2..])).is_err(), "no slot for AAA.KO");
+    // A window that does not hold the slot refuses the module.
+    assert!(build(Isa::Riscv64, WIN_BASE + 64 * PAGE, WIN_SIZE - 64 * PAGE, &all[..1], &server(), &abi(), Some(&slots)).is_err());
+}
+
+#[test]
+fn dependency_names_read_as_volume_names() {
+    assert_eq!(dependency_name("xz_dec"), "XZ_DEC.KO");
+    assert_eq!(dependency_name("xhci-pci"), "XHCI_PCI.KO");
 }
