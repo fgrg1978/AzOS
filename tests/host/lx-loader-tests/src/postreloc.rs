@@ -13,7 +13,8 @@
 use azos_lx_loader::{Isa, Loaded, Module, Window};
 use std::collections::BTreeMap;
 
-pub const PAGE: u64 = 4096;
+/// The page the kernel flips and the server maps by: Kconfig `PAGE_SHIFT`.
+pub const PAGE: u64 = 1 << azos_limits::PAGE_SHIFT;
 const TEST_EXPORTS: [&str; 2] = ["lx_test_log", "lx_test_mix"];
 const TEST_MODULE: &str = "LXTEST.KO";
 
@@ -32,7 +33,11 @@ impl Built {
     }
 }
 
-/// `.symtab` of an ELF64 little-endian executable: name -> value.
+/// The function and object symbols of an ELF64 little-endian executable's
+/// `.symtab`: name -> value. Mapping and section symbols are not what a module
+/// imports. A global or weak definition wins over locals (LTO makes a
+/// library's `memcpy` local), and a name defined at two addresses with
+/// nothing global to decide is refused rather than guessed.
 pub fn elf_symbols(b: &[u8]) -> Result<BTreeMap<Vec<u8>, u64>, String> {
     let rd = |o: usize, n: usize| -> Result<u64, String> {
         let s = b.get(o..o + n).ok_or("truncated ELF")?;
@@ -43,7 +48,7 @@ pub fn elf_symbols(b: &[u8]) -> Result<BTreeMap<Vec<u8>, u64>, String> {
     }
     let (shoff, shentsize, shnum) = (rd(0x28, 8)? as usize, rd(0x3a, 2)? as usize, rd(0x3c, 2)? as usize);
     let sh = |i: usize, off: usize, n: usize| rd(shoff + i * shentsize + off, n);
-    let mut out = BTreeMap::new();
+    let mut found: BTreeMap<Vec<u8>, (u64, bool, bool)> = BTreeMap::new(); // value, global, ambiguous
     for i in 0..shnum {
         if sh(i, 4, 4)? != 2 {
             continue;
@@ -55,10 +60,29 @@ pub fn elf_symbols(b: &[u8]) -> Result<BTreeMap<Vec<u8>, u64>, String> {
             let name_at = stroff + rd(e, 4)? as usize;
             let tail = b.get(name_at..).ok_or("bad symbol name")?;
             let len = tail.iter().position(|&c| c == 0).ok_or("unterminated symbol name")?;
-            if len > 0 && rd(e + 6, 2)? != 0 {
-                out.insert(tail[..len].to_vec(), rd(e + 8, 8)?);
+            let (kind, bind) = (b[e + 4] & 0xf, b[e + 4] >> 4);
+            if len == 0 || rd(e + 6, 2)? == 0 || !(kind == 1 || kind == 2) {
+                continue;
+            }
+            let (value, global) = (rd(e + 8, 8)?, bind == 1 || bind == 2);
+            let slot = found.entry(tail[..len].to_vec()).or_insert((value, global, false));
+            if *slot == (value, global, false) {
+                continue;
+            }
+            match (global, slot.1) {
+                (true, false) => *slot = (value, true, false),
+                (false, true) => {}
+                _ if slot.0 == value => {}
+                _ => slot.2 = true,
             }
         }
+    }
+    let mut out = BTreeMap::new();
+    for (name, (value, _, ambiguous)) in found {
+        if ambiguous {
+            return Err(format!("symbol {} is defined at two addresses", String::from_utf8_lossy(&name)));
+        }
+        out.insert(name, value);
     }
     Ok(out)
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `postreloc <riscv64|aarch64> <server.elf> <HOST_ABI> NAME=module.ko ...`
+//! `postreloc <riscv64|aarch64|x86_64> <server.elf> <HOST_ABI> NAME=module.ko ...`
 //!
 //! Prints one line per module with text: `NAME text-address text-bytes sha256`,
 //! the digest of its text after relocation and rewrite at the address the
@@ -22,7 +22,7 @@ use azos_lx_loader::Isa;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 4 {
-        eprintln!("usage: postreloc <riscv64|aarch64> <server.elf> <HOST_ABI> NAME=module.ko ...");
+        eprintln!("usage: postreloc <riscv64|aarch64|x86_64> <server.elf> <HOST_ABI> NAME=module.ko ...");
         std::process::exit(2);
     }
     let fail = |e: String| -> ! {
@@ -32,6 +32,7 @@ fn main() {
     let isa = match args[0].as_str() {
         "riscv64" => Isa::Riscv64,
         "aarch64" => Isa::Aarch64,
+        "x86_64" => Isa::X86_64,
         other => fail(format!("{other}: no module table for this ISA")),
     };
     let rd = |p: &str| std::fs::read(p).unwrap_or_else(|e| fail(format!("{p}: {e}")));

@@ -27,6 +27,7 @@ LXTEST_KO_AARCH64 := $(OUT_BUILD)/lx/lxtest-aarch64.ko
 LXTEST_KO_X86_64 := $(OUT_BUILD)/lx/lxtest-x86_64.ko
 MODULE_HASHES := $(OUT_BUILD)/module_hashes.rs
 MODULE_HASHES_AARCH64 := $(OUT_BUILD)/module_hashes_aarch64.rs
+MODULE_HASHES_X86_64 := $(OUT_BUILD)/module_hashes_x86_64.rs
 
 $(LXTEST_KO): $(LXMOD_SRC)
 	@mkdir -p $(OUT_BUILD)/lx
@@ -94,16 +95,21 @@ lx-kbuild-repro:
 LX_POSTRELOC_SRC := $(wildcard crates/core/lx-loader/src/*.rs tests/host/lx-loader-tests/src/*.rs tests/host/lx-loader-tests/src/bin/*.rs) \
                     crates/core/syscall/src/module_postreloc.rs crates/drivers/lx/HOST_ABI
 
-$(MODULE_HASHES): tools/build/module_hashes.py $(LXTEST_KO) $(LX_KO_RV) $(LXSRV_ELF) $(LX_POSTRELOC_SRC)
-	python3 tools/build/module_hashes.py $@ --postreloc riscv64 $(LXSRV_ELF) LXTEST.KO=$(LXTEST_KO) --skip-missing \
+$(MODULE_HASHES): tools/build/module_hashes.py $(LXTEST_KO) $(LX_KO_RV) $(LXSRV_ELF) $(LX_POSTRELOC_SRC) $(KCONFIG_CONFIG)
+	KCONFIG_CONFIG=$(abspath $(KCONFIG_CONFIG)) python3 tools/build/module_hashes.py $@ --postreloc riscv64 $(LXSRV_ELF) LXTEST.KO=$(LXTEST_KO) --skip-missing \
 		LXBASE.KO=$(LX_KBUILD_DIR)/riscv64/lxbase.ko XZ_DEC.KO=$(LX_KBUILD_DIR)/riscv64/xz_dec.ko
 
-$(MODULE_HASHES_AARCH64): tools/build/module_hashes.py $(LXTEST_KO_AARCH64) $(LX_KO_A64) $(LXSRV_ELF_AARCH64) $(LX_POSTRELOC_SRC)
-	python3 tools/build/module_hashes.py $@ --postreloc aarch64 $(LXSRV_ELF_AARCH64) LXTEST.KO=$(LXTEST_KO_AARCH64) --skip-missing \
+$(MODULE_HASHES_AARCH64): tools/build/module_hashes.py $(LXTEST_KO_AARCH64) $(LX_KO_A64) $(LXSRV_ELF_AARCH64) $(LX_POSTRELOC_SRC) $(KCONFIG_CONFIG)
+	KCONFIG_CONFIG=$(abspath $(KCONFIG_CONFIG)) python3 tools/build/module_hashes.py $@ --postreloc aarch64 $(LXSRV_ELF_AARCH64) LXTEST.KO=$(LXTEST_KO_AARCH64) --skip-missing \
 		LXBASE.KO=$(LX_KBUILD_DIR)/aarch64/lxbase.ko XZ_DEC.KO=$(LX_KBUILD_DIR)/aarch64/xz_dec.ko
 
+# x86_64: the Kbuild modules are built for riscv64 and aarch64 only, so the
+# table holds the test module.
+$(MODULE_HASHES_X86_64): tools/build/module_hashes.py $(LXTEST_KO_X86_64) $(LXSRV_ELF_X86_64) $(LX_POSTRELOC_SRC) $(KCONFIG_CONFIG)
+	KCONFIG_CONFIG=$(abspath $(KCONFIG_CONFIG)) python3 tools/build/module_hashes.py $@ --postreloc x86_64 $(LXSRV_ELF_X86_64) LXTEST.KO=$(LXTEST_KO_X86_64)
+
 .PHONY: lx-modules
-lx-modules: $(MODULE_HASHES) $(MODULE_HASHES_AARCH64) $(LXTEST_KO_X86_64)
+lx-modules: $(MODULE_HASHES) $(MODULE_HASHES_AARCH64) $(MODULE_HASHES_X86_64)
 
 userspace: $(IMAGE_ELF_PATHS_ON)
 
