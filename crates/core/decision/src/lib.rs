@@ -109,9 +109,11 @@ pub const ON: bool = cfg!(feature = "on");
 pub const DURABLE: bool = cfg!(feature = "durable");
 
 /// The authority, signer and site of a decision are captured
-/// (Kconfig `RECEIPT_PROVENANCE`); with it off the [`Receipt`] setters of those
-/// fields compile to nothing and their bytes and `present` bits stay 0.
-pub const PROVENANCE: bool = cfg!(feature = "receipt-provenance");
+/// (Kconfig `RECEIPT_PROVENANCE`, read from `azos_limits` so the kernel and the
+/// ring-3 writers of the same records agree); with it off the [`Receipt`]
+/// setters of those fields compile to nothing and their bytes and `present`
+/// bits stay 0.
+pub const PROVENANCE: bool = azos_limits::RECEIPT_PROVENANCE;
 
 /// Host canaries (decisions-tests): the off build stores the groups anyway;
 /// the authority setter stores nothing with the symbol on.

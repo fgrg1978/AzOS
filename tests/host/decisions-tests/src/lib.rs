@@ -49,7 +49,7 @@ mod tests {
 
     /// The lock, taken even after a test failed holding it: the next test then
     /// reports its own result, not a `PoisonError` for the first one's failure.
-    fn guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn guard() -> std::sync::MutexGuard<'static, ()> {
         GUARD.lock().unwrap_or_else(|e| e.into_inner())
     }
 

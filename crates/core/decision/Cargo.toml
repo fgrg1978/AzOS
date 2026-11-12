@@ -31,10 +31,6 @@ decision-slack = []
 canary-slack-dropped = []
 # Host canary (decisions-tests), never in a real build: a memory kill writes no record.
 mem-kill-unrecorded-canary = []
-# Kernel feature `receipt-provenance` (Kconfig RECEIPT_PROVENANCE): a decision
-# records the capability it was about and its parent, the signer of its row and
-# the writer's site; off, those setters compile to nothing.
-receipt-provenance = []
 # Host canaries (decisions-tests), never in a real build: the off build stores
 # the provenance groups anyway; the on build's authority setter stores nothing.
 receipt-provenance-leak-canary = []

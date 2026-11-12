@@ -715,6 +715,8 @@ impl ProvenanceRecord {
             write!(w, "  row       -\n")?;
         } else if self.signer == 0 {
             write!(w, "  row       {}\n", self.topology_row_id)?;
+        } else if self.topology_row_id == 0 {
+            write!(w, "  row       - signer {}\n", self.signer)?;
         } else {
             write!(w, "  row       {} signer {}\n", self.topology_row_id, self.signer)?;
         }

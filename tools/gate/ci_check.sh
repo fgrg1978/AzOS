@@ -12682,18 +12682,49 @@ host_job host_canary_row "proof: warrant arming bounded canary" latch-proof esto
 # requires exactly the named test to fail: if it passes, the test above
 # proves nothing. vdso-write-canary: mprotect(RW) makes the shared vDSO frame
 # writable (syscall-tests mmap_guards).
-# host_feature_row <label> <suite> <feature> <test filter>: the suite built with a
-# Kconfig-owned feature on (a target dir of its own), the tests the filter names
-# pass; the suite's own row builds the feature off.
-host_feature_row() {
-    local label="$1" suite="$2" feat="$3" filter="$4" out
+# receipt_host_cfg <on|off> <out>: the host configuration with RECEIPT_PROVENANCE
+# y or n, for the suites that read it through azos_limits.
+receipt_host_cfg() {
+    local want='^# CONFIG_RECEIPT_PROVENANCE is not set$'
+    cp "${KCONFIG_CONFIG:-$REPO_ROOT/.config}" "$2" 2>/dev/null || return 1
+    if [ "$1" = on ]; then
+        printf 'CONFIG_RECEIPT_PROVENANCE=y\n' >>"$2"; want='^CONFIG_RECEIPT_PROVENANCE=y$'
+    else
+        printf '# CONFIG_RECEIPT_PROVENANCE is not set\n' >>"$2"
+    fi
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$2" python3 -m olddefconfig >/dev/null 2>&1) || return 1
+    grep -q "$want" "$2"
+}
+# host_cfg_row <label> <suite> <on|off> <test filter>: the suite built with
+# RECEIPT_PROVENANCE on or off (a target dir of its own), the filtered tests pass.
+host_cfg_row() {
+    local label="$1" suite="$2" state="$3" filter="$4" out cfg="$CI_LOG_DIR/$2-receipt-$3.config"
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
-    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-feat" \
-        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feat" -- "$filter"
+    mkdir -p "$CI_LOG_DIR"
+    receipt_host_cfg "$state" "$cfg" || { bad; echo "      $cfg: olddefconfig lost RECEIPT_PROVENANCE=$state"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-receipt-$state" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release -- "$filter"
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "      $suite --features $feat: $filter did not pass"
+        bad; echo "      $suite (RECEIPT_PROVENANCE=$state): $filter did not pass"
+        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+# host_cfg_canary_row <label> <suite> <on|off> <feature> <test fn>: the same
+# build with a gate feature that breaks the behaviour; exactly the test fails.
+host_cfg_canary_row() {
+    local label="$1" suite="$2" state="$3" feat="$4" test="$5" out cfg="$CI_LOG_DIR/$2-receipt-$3.config"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    receipt_host_cfg "$state" "$cfg" || { bad; echo "      $cfg: olddefconfig lost RECEIPT_PROVENANCE=$state"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-receipt-$state-canary" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feat" -- "$test"
+    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
+       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then ok
+    else
+        bad; echo "      $suite (RECEIPT_PROVENANCE=$state) --features $feat: $test did not fail alone"
         echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
@@ -14901,17 +14932,20 @@ host_job host_canary_row "topology: record objects rows canary" topology-tests r
 # version byte takes a layout it cannot read (provenance-version-skip-canary).
 host_job host_canary_row "decisions: provenance version canary" decisions-tests provenance-version-skip-canary \
     receipt_decoder_refuses_another_version_and_reserved_bytes
-# RECEIPT_PROVENANCE on and off: the authority, signer and site a caller names
-# are captured with the symbol on (receipt-authority-skip-canary: the setter
-# stores nothing) and left clear with it off (receipt-provenance-leak-canary:
-# stored anyway); the image and row a caller names always reach the journal
+# RECEIPT_PROVENANCE on and off (the suite reads the symbol through azos_limits,
+# so each row builds it under its own configuration): the authority, signer and
+# site a caller names are captured with the symbol on (receipt-authority-skip-canary:
+# the setter stores nothing) and left clear with it off (receipt-provenance-leak-canary:
+# stored anyway).
+host_job host_cfg_row "decisions: receipt provenance on" decisions-tests on receipt_provenance_follows_the_symbol
+host_job host_cfg_row "decisions: receipt provenance off" decisions-tests off receipt_provenance_follows_the_symbol
+host_job host_cfg_canary_row "decisions: receipt authority canary" decisions-tests on receipt-authority-skip-canary \
+    receipt_provenance_follows_the_symbol
+host_job host_cfg_canary_row "decisions: receipt provenance off canary" decisions-tests off receipt-provenance-leak-canary \
+    receipt_provenance_follows_the_symbol
+# The image and row a caller names always reach the journal
 # (receipt-builder-drops-origin-canary), and the wrappers of the builder write
 # what it writes (receipt-wrapper-diverges-canary).
-host_job host_feature_row "decisions: receipt provenance on" decisions-tests receipt-provenance receipt_
-host_job host_canary_row "decisions: receipt authority canary" decisions-tests receipt-provenance,receipt-authority-skip-canary \
-    receipt_provenance_on_captures_authority_signer_and_site
-host_job host_canary_row "decisions: receipt provenance off canary" decisions-tests receipt-provenance-leak-canary \
-    receipt_provenance_off_leaves_authority_signer_and_site_clear
 host_job host_canary_row "decisions: receipt builder origin canary" decisions-tests receipt-builder-drops-origin-canary \
     receipt_builder_keeps_the_image_and_the_row
 host_job host_canary_row "decisions: receipt wrapper canary" decisions-tests receipt-wrapper-diverges-canary \
@@ -14919,11 +14953,12 @@ host_job host_canary_row "decisions: receipt wrapper canary" decisions-tests rec
 # The package install records name their signer and writer with RECEIPT_PROVENANCE
 # on (receipt-package-skip-fill-canary: they name neither) and leave them clear
 # with it off (receipt-package-leak-canary: named anyway).
-host_job host_feature_row "pkg: receipt provenance on" pkg-tests receipt-provenance receipt_package
-host_job host_canary_row "pkg: receipt signer canary" pkg-tests receipt-provenance,receipt-package-skip-fill-canary \
-    receipt_package_names_its_signer_and_writer
-host_job host_canary_row "pkg: receipt provenance off canary" pkg-tests receipt-package-leak-canary \
-    receipt_package_leaves_signer_and_writer_clear_when_off
+host_job host_cfg_row "pkg: receipt provenance on" pkg-tests on receipt_package
+host_job host_cfg_row "pkg: receipt provenance off" pkg-tests off receipt_package
+host_job host_cfg_canary_row "pkg: receipt signer canary" pkg-tests on receipt-package-skip-fill-canary \
+    receipt_package_names_its_signer_and_writer_as_the_symbol_says
+host_job host_cfg_canary_row "pkg: receipt provenance off canary" pkg-tests off receipt-package-leak-canary \
+    receipt_package_names_its_signer_and_writer_as_the_symbol_says
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back

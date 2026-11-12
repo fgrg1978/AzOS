@@ -417,42 +417,33 @@ fn the_receipt_records_the_decision_with_the_package_id() {
     }
 }
 
-/// RECEIPT_PROVENANCE on: an install record names the signer that signed the
-/// package (1-based) beside its first row, and the writer; a refusal names the
-/// signer that matched. **Canary** (`receipt-package-skip-fill-canary`): the
-/// records name neither.
-#[cfg(feature = "receipt-provenance")]
+/// RECEIPT_PROVENANCE decides whether a package record names its signer and
+/// writer. On: an install record names the signer that signed the package
+/// (1-based) beside its first row, and the writer, and a refusal the signer
+/// that matched. Off: the signer and the site are 0 with the bits clear, and
+/// the image, row and clock stay. The gate runs it under a configuration of
+/// each. **Canaries** (`receipt-package-skip-fill-canary`, symbol on: the
+/// records name neither; `receipt-package-leak-canary`, symbol off: named anyway).
 #[test]
-fn receipt_package_names_its_signer_and_writer() {
-    use azos_decision::{PRESENT_ROW, PRESENT_SITE};
+fn receipt_package_names_its_signer_and_writer_as_the_symbol_says() {
+    use azos_decision::{PRESENT_IMAGE, PRESENT_ROW, PRESENT_SITE};
     let d = dev();
     let bytes = build(&Spec::acme(), &author());
     let mut topo = d.topology();
     let v = verify(&bytes, &topo).unwrap();
     let a = admit(&v, v.pkg.rows, &mut topo, &device()).unwrap();
     let p = receipt::admitted(&v, &a, 77);
-    assert_eq!((p.signer as u64, p.site), (v.signer_index as u64 + 1, 1));
-    assert_eq!(p.topology_row_id as usize, a.first_row + 1, "the row stays beside the signer");
-    assert_eq!(p.present & (PRESENT_ROW | PRESENT_SITE), PRESENT_ROW | PRESENT_SITE);
     let r = receipt::refused(&v.id, 2, &Refusal::Signature, 5);
-    assert_eq!((r.signer, r.site, r.topology_row_id), (2, 1, 0));
-}
-
-/// RECEIPT_PROVENANCE off: the same records leave the signer and the site 0
-/// with the bits clear, and still carry the image, row and clock they did.
-#[cfg(not(feature = "receipt-provenance"))]
-#[test]
-fn receipt_package_leaves_signer_and_writer_clear_when_off() {
-    use azos_decision::{PRESENT_IMAGE, PRESENT_SITE};
-    let d = dev();
-    let bytes = build(&Spec::acme(), &author());
-    let mut topo = d.topology();
-    let v = verify(&bytes, &topo).unwrap();
-    let a = admit(&v, v.pkg.rows, &mut topo, &device()).unwrap();
-    let p = receipt::admitted(&v, &a, 77);
-    assert_eq!((p.signer, p.site, p.present & PRESENT_SITE), (0, 0, 0));
-    assert_eq!(p.present & PRESENT_IMAGE, PRESENT_IMAGE);
-    assert_eq!(p.topology_row_id as usize, a.first_row + 1);
+    assert_eq!(p.topology_row_id as usize, a.first_row + 1, "the row is not behind the symbol");
+    assert_eq!(p.present & (PRESENT_IMAGE | PRESENT_ROW), PRESENT_IMAGE | PRESENT_ROW);
+    if azos_decision::PROVENANCE {
+        assert_eq!((p.signer as u64, p.site), (v.signer_index as u64 + 1, 1));
+        assert_eq!(p.present & PRESENT_SITE, PRESENT_SITE);
+        assert_eq!((r.signer, r.site, r.topology_row_id), (2, 1, 0));
+    } else {
+        assert_eq!((p.signer, p.site, p.present & PRESENT_SITE), (0, 0, 0));
+        assert_eq!((r.signer, r.site), (0, 0));
+    }
 }
 
 /// The whole chain: the signers are in a CAPS.TOM the owner signed, so the

@@ -1221,9 +1221,6 @@ rtc-pcf8563 = ["rtc"]
 decisions-durable = ["azos_decision/durable"]
 # Kconfig DECISION_SLACK: a refusal's record carries its slack (azos_decision::slack).
 decision-slack = ["azos_decision/decision-slack"]
-# Kconfig RECEIPT_PROVENANCE: a durable decision names the capability it was
-# about, the signer of its row and its writer.
-receipt-provenance = ["azos_decision/receipt-provenance"]
 # Kconfig EFFECT_WRITE_AHEAD: a ring-3 motor op is issued by the effect gate
 # after its record is on the flight recorder's ring (crates/core/actuation
 # effect_gate.rs). A `base` tag: emitted unless the symbol is n.

@@ -152,13 +152,7 @@ fn receipt_setters_mark_their_group() {
 // ── the builder ─────────────────────────────────────────────────────────────
 
 use azos_decision::{Receipt, Rule, Verdict};
-use std::sync::Mutex;
-
-/// The decision crate's statics are the process's: one writer at a time.
-static GUARD: Mutex<()> = Mutex::new(());
-fn guard() -> std::sync::MutexGuard<'static, ()> {
-    GUARD.lock().unwrap_or_else(|e| e.into_inner())
-}
+use crate::tests::guard;
 
 fn held(id: u64) -> ProvenanceRecord {
     assert_ne!(id, 0, "a refusal is a receipt");
@@ -205,30 +199,25 @@ fn receipt_builder_keeps_the_image_and_the_row() {
     assert_eq!(bare.present & (PRESENT_ROW | PRESENT_IMAGE), 0, "a group the caller did not name is not captured");
 }
 
-/// RECEIPT_PROVENANCE on: the authority, the signer and the site a caller
-/// names are captured, with their bits. **Canary**
-/// (`receipt-authority-skip-canary`): the authority setter stores nothing.
-#[cfg(feature = "receipt-provenance")]
+/// RECEIPT_PROVENANCE decides what the setters keep. On: the authority, the
+/// signer and the site a caller names are captured, with their bits. Off: the
+/// same calls leave them 0 with the bits clear, and the row (which is not
+/// behind the symbol) stays. The gate runs it under a configuration of each.
+/// **Canaries** (`receipt-authority-skip-canary`, with the symbol on: the
+/// authority setter stores nothing; `receipt-provenance-leak-canary`, with it
+/// off: the setters store anyway).
 #[test]
-fn receipt_provenance_on_captures_authority_signer_and_site() {
+fn receipt_provenance_follows_the_symbol() {
     let _g = guard();
     let id = Receipt::new(Rule::EffectDeadline, Verdict::Refuse, 7, [1, 2, 3]).authority(0xAA, 0xBB).row(4, 2).site(3).write();
     let p = held(id);
-    assert_eq!((p.warrant, p.parent, p.topology_row_id, p.signer, p.site), (0xAA, 0xBB, 4, 2, 3));
-    assert_eq!(p.present & (PRESENT_AUTHORITY | PRESENT_ROW | PRESENT_SITE), PRESENT_AUTHORITY | PRESENT_ROW | PRESENT_SITE);
-}
-
-/// RECEIPT_PROVENANCE off: the same calls leave the authority, the signer and
-/// the site at 0 with their bits clear (the row, which is not behind the
-/// symbol, stays). **Canary** (`receipt-provenance-leak-canary`): the setters
-/// store anyway.
-#[cfg(not(feature = "receipt-provenance"))]
-#[test]
-fn receipt_provenance_off_leaves_authority_signer_and_site_clear() {
-    let _g = guard();
-    let id = Receipt::new(Rule::EffectDeadline, Verdict::Refuse, 7, [1, 2, 3]).authority(0xAA, 0xBB).row(4, 2).site(3).write();
-    let p = held(id);
-    assert_eq!((p.warrant, p.parent, p.signer, p.site), (0, 0, 0, 0));
-    assert_eq!(p.present & (PRESENT_AUTHORITY | PRESENT_SITE), 0);
-    assert_eq!((p.topology_row_id, p.present & PRESENT_ROW), (4, PRESENT_ROW));
+    let bits = PRESENT_AUTHORITY | PRESENT_SITE;
+    if azos_decision::PROVENANCE {
+        assert_eq!((p.warrant, p.parent, p.topology_row_id, p.signer, p.site), (0xAA, 0xBB, 4, 2, 3));
+        assert_eq!(p.present & (bits | PRESENT_ROW), bits | PRESENT_ROW);
+    } else {
+        assert_eq!((p.warrant, p.parent, p.signer, p.site), (0, 0, 0, 0));
+        assert_eq!(p.present & bits, 0);
+        assert_eq!((p.topology_row_id, p.present & PRESENT_ROW), (4, PRESENT_ROW));
+    }
 }

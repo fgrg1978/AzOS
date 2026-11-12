@@ -104,7 +104,6 @@ config DECISION_SLACK
       costs one saturating subtraction per refusal, and nothing on an
       admission. Maps to the kernel cargo feature `decision-slack`.
 config RECEIPT_PROVENANCE
-    # cargo-feature: receipt-provenance
     bool "Decision receipts: who held the authority, which row signed, which writer"
     depends on DECISION_REFUSALS_DURABLE
     default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
@@ -128,7 +127,9 @@ config RECEIPT_PROVENANCE
 
       Cost: a few loads and stores on a refusal's durable path (never on the
       issue path of an effect), no allocation, no extra recorder record in
-      this symbol alone. Maps to the kernel cargo feature `receipt-provenance`.
+      this symbol alone. Read through azos_limits (RECEIPT_PROVENANCE) by the
+      kernel and by the ring-3 installer alike, so a package record says the
+      same whoever wrote it.
 
 config DECISION_DENY_DURABLE_PER_SEC
     int "Explainable decision records: durable caller-paced records per second, per Domain and rule"
