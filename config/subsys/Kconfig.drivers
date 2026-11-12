@@ -1285,7 +1285,10 @@ config IOMMU_RISCV
 config IOMMU_SMMUV3
     # cargo-feature: iommu-smmuv3
     bool "Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA"
-    default y
+    # The BCM2712 (BOARD_RPI5) has no SMMUv3 (its IOMMUs are Broadcom's own,
+    # no `arm,smmu-v3` node): the flavour would only log its pass-through on
+    # every boot, and its DMA stays with the default domain's windows.
+    default y if !BOARD_RPI5
     depends on DRV_PCI && ARCH_AARCH64
     help
       Kernel feature `iommu-smmuv3` (crates/drivers/iommu/src/smmuv3.rs).
@@ -1294,7 +1297,8 @@ config IOMMU_SMMUV3
       table and polled command and event queues; the functions get their
       domains as with IOMMU_RISCV. The stream id is the PCI requester id
       (QEMU `virt` maps them one to one). A tree without the node runs
-      without an IOMMU. n: no IOMMU is driven.
+      without an IOMMU. Off by default on the Raspberry Pi 5, whose SoC has
+      no SMMUv3. n: no IOMMU is driven.
 
 config IOMMU_VTD
     # cargo-feature: iommu-vtd

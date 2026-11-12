@@ -744,6 +744,29 @@ def test_the_vf2_drives_no_iommu() -> None:
         assert on(out, "IOMMU_RISCV"), "a hand-set IOMMU_RISCV on the VF2 was dropped"
 
 
+def test_the_rpi5_drives_no_smmuv3() -> None:
+    """The BCM2712 has no SMMUv3: the Pi 5 defconfig builds neither the SMMUv3
+    flavour nor storage translation through it, while an aarch64 PCI machine
+    still gets both, and a hand-set IOMMU_SMMUV3 on the Pi 5 is kept."""
+    import tempfile
+
+    def on(out: list[str], sym: str) -> bool:
+        return f"CONFIG_{sym}=y" in out
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        rpi5 = (DEFCONFIGS_DIR / "robot-sbc-aarch64+rpi5.config").read_text(encoding="utf-8").splitlines()
+        out = _expand(rpi5, t, "rpi5.config")
+        assert on(out, "BOARD_RPI5") and on(out, "DRV_PCI"), "the Pi 5 defconfig lost its board or PCI"
+        for sym in ("IOMMU_SMMUV3", "IOMMU_STORAGE_TRANSLATE"):
+            assert not on(out, sym), f"the Pi 5 defconfig enables {sym}"
+        out = _expand(["CONFIG_ARCH_AARCH64=y", "CONFIG_DRV_PCI=y"], t, "a64.config")
+        for sym in ("IOMMU_SMMUV3", "IOMMU_STORAGE_TRANSLATE"):
+            assert on(out, sym), f"an aarch64 PCI machine lost {sym}"
+        out = _expand(rpi5 + ["CONFIG_IOMMU_SMMUV3=y"], t, "rpi5-hand.config")
+        assert on(out, "IOMMU_SMMUV3"), "a hand-set IOMMU_SMMUV3 on the Pi 5 was dropped"
+
+
 def test_no_defconfig_enables_unimplemented_options() -> None:
     """No shipped defconfig turns on a Linux-compatibility option (they fail
     the build in crates/core/limits/build.rs until their code exists)."""
@@ -1644,6 +1667,7 @@ def _run_all_tests() -> int:
         test_companion_link_fails_closed_outside_dev,
         test_driver_switches_follow_their_board,
         test_the_vf2_drives_no_iommu,
+        test_the_rpi5_drives_no_smmuv3,
         test_no_defconfig_enables_unimplemented_options,
         test_page_size_reaches_the_build,
         test_isa_level_and_require_reach_the_codegen,

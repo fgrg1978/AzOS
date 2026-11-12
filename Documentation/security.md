@@ -471,7 +471,8 @@ A bus-mastering device is not confined by the capability model. The IOMMU
 drivers (`IOMMU_RISCV`, `IOMMU_SMMUV3`, `IOMMU_VTD`, `IOMMU_AMDVI`) are on by
 default where the ISA has PCI and the firmware describes a unit
 (`IOMMU_BYPASS` opts out); `IOMMU_RISCV` is off on the VisionFive 2, whose
-JH7110 has no unit. The boot gives each function whose driver maps all
+JH7110 has no unit, and `IOMMU_SMMUV3` on the Raspberry Pi 5, whose BCM2712
+has no SMMUv3. The boot gives each function whose driver maps all
 its DMA through its domain (virtio-net/gpu/snd over PCI, e1000e, igc, xHCI) a
 translating domain of its own, with its own cache tag; NVMe maps its fixed
 pages through its function's domain too (`IOMMU_STORAGE_TRANSLATE`, on wherever
