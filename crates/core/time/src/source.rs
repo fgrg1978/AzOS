@@ -45,8 +45,11 @@ pub fn reached<S: TimeSource>(s: &S, deadline: u64) -> bool {
     s.now_ticks() >= deadline
 }
 
-/// Milliseconds since reset, truncated.
+/// Milliseconds since reset, truncated: `ticks * 1000 / hz` at any rate,
+/// 1 kHz or not. Split at whole seconds so the product never overflows and
+/// a constant rate divides with no 128-bit call.
 #[inline]
 pub fn now_ms<S: TimeSource>(s: &S) -> u64 {
-    s.now_ticks() / (s.hz() / 1000).max(1)
+    let (t, hz) = (s.now_ticks(), s.hz().max(1));
+    (t / hz).saturating_mul(1000) + (t % hz) * 1000 / hz
 }

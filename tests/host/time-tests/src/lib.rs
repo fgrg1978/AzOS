@@ -92,12 +92,13 @@ mod tests {
         assert_eq!(now_ms(&s), s.now_ticks() / 10_000);
     }
 
-    /// A rate below 1 kHz does not divide by zero in the millisecond clock.
+    /// A rate below 1 kHz still counts milliseconds: 500 ticks at 100 Hz are
+    /// 5 s.
     #[test]
     fn a_slow_counter_has_a_millisecond_clock() {
         let s = Fake::new(100);
         s.advance(500);
-        assert_eq!(now_ms(&s), 500);
+        assert_eq!(now_ms(&s), 5_000);
     }
 
     /// A deadline past the end of the counter saturates, it does not wrap to
