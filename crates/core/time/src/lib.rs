@@ -35,6 +35,19 @@
 //! no RTC — and comparing readings across a reboot is meaningless. Units are
 //! platform-defined (`TIMER_FREQ` converts; a raw tick count is a per-board
 //! number, not a duration).
+//!
+//! # Two mailboxes from above
+//!
+//! The idle-tick policy here ([`set_next_tick_tickless`], the idle keepalive)
+//! and the console's idle drain read two words that drivers above this crate
+//! publish; each has exactly one writer:
+//!
+//! - [`set_watchdog_armed_ms`]: `azos_drv_sys::wdt`, when it arms and disarms
+//!   the hardware watchdog (an idle hart 0 sizes its keepalive from it);
+//! - [`set_console_stranded`]: `azos_drv_sys::uart`, when a console residual is
+//!   stranded or drained (an idle hart must not sleep to its ceiling then).
+//!
+//! Nothing else may call either setter.
 
 #![no_std]
 #![forbid(unsafe_code)]
