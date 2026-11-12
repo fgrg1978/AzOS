@@ -108,7 +108,8 @@ struct Bench {
 
 impl Bench {
     fn new(dev: DevRef) -> Bench {
-        let rig = Rig::new();
+        let mut rig = Rig::new();
+        rig.usb.set_fault_ban(true);
         let nic = nic_over(&rig);
         rig.hw.attach_root(1, dev.clone());
         let mut b = Bench { rig, nic, dev, events: vec![] };
@@ -145,6 +146,30 @@ impl Bench {
             self.turn();
         }
     }
+}
+
+/// **A function the driver gives up on charges its port** through the
+/// adapter's turn: a setup request the device stalls. A function that is not
+/// what it says (a descriptor no CDC function has) is the driver's refusal, not
+/// the device misbehaving, and costs the port nothing.
+///
+/// **Canary** (`canary-give-up-uncharged`): the driver does not note the strike.
+#[test]
+fn a_function_given_up_on_is_charged_to_its_port_by_the_adapter() {
+    let d = ncm_device(8192, 8192);
+    d.borrow_mut().stall_requests.push(0x80);
+    let mut b = Bench::new(d);
+    assert!(b.nic.inspect(|f| matches!(f.state(), State::Failed(_))));
+    b.run(50);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1, "once, not once per turn");
+}
+
+#[test]
+fn a_function_with_a_descriptor_no_cdc_function_has_is_not_charged() {
+    let mut b = Bench::new(device(2, NetFn { mac_idx: 0, ..NetFn::ecm() }.bytes(), MAC));
+    assert!(b.nic.inspect(|f| matches!(f.state(), State::Failed(_))));
+    b.run(50);
+    assert_eq!(b.rig.usb.stats().misbehaved, 0);
 }
 
 #[test]

@@ -31,6 +31,7 @@ canary-tier = ["azos_usb_hid/canary-tier"]
 canary-composite = ["azos_usb_hid/canary-composite"]
 canary-no-record = ["azos_usb_hid/canary-no-record"]
 canary-no-charge = ["azos_usb_hid/canary-no-charge"]
+canary-no-stage-charge = ["azos_usb_hid/canary-no-stage-charge"]
 canary-admit-all = ["azos_usb/canary-admit-all"]
 canary-ep0-close-no-abort = ["azos_usb/canary-ep0-close-no-abort"]
 

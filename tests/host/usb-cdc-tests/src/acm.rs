@@ -11,7 +11,7 @@ use azos_devif::outcome::{BAD_ARGUMENT, BUSY, NOT_READY, OK, UNSUPPORTED};
 use azos_devif::uart::{self, Chunk, ChunkSink, ChunkSource};
 use azos_devif::{Cap, Out, Uart};
 use azos_usb::class::cdc::{CdcAcm, Fail, State};
-use azos_usb::class::{Registry, UsbClass, UsbClassDirect};
+use azos_usb::class::{Registry, UsbClass, UsbClassDirect, UsbDevice};
 use azos_usb::hw::Clock;
 use azos_usb_tests::devices::DevRef;
 use azos_usb_tests::harness::Rig;
@@ -65,7 +65,8 @@ struct Bench {
 
 impl Bench {
     fn new(dev: DevRef) -> Bench {
-        let rig = Rig::new();
+        let mut rig = Rig::new();
+        rig.usb.set_fault_ban(true);
         let acm = RefCell::new(CdcAcm::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]));
         rig.hw.attach_root(1, dev.clone());
         let mut b = Bench {
@@ -97,6 +98,10 @@ impl Bench {
             self.acm.borrow_mut().open(&mut s);
         }
         self.acm.borrow_mut().pump(&mut self.sink, &mut self.source);
+        let owed = self.acm.borrow_mut().strike_owed();
+        if let Some(c) = owed {
+            let _ = self.rig.usb.session(c).misbehaved();
+        }
         self.rig.hw.clock().delay_us(1_000);
     }
 
@@ -161,6 +166,29 @@ fn a_function_whose_union_names_another_data_interface_is_failed() {
     body[at + 4] = 5;
     let b = Bench::new(device(2, body, ""));
     assert_eq!(b.state(), State::Failed(Fail::Mismatch));
+}
+
+#[test]
+fn a_serial_function_given_up_on_is_charged_to_its_port() {
+    let d = device(2, AcmFn { alt: true, ..AcmFn::new() }.bytes(), "");
+    d.borrow_mut().stall_requests.push(11); // SET_INTERFACE
+    let mut b = Bench::new(d);
+    assert!(matches!(b.state(), State::Failed(Fail::Control(_))), "{:?}", b.state());
+    b.run(50);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1);
+}
+
+#[test]
+fn a_serial_function_that_is_not_what_it_says_is_not_charged() {
+    let mut f = AcmFn::new();
+    f.data = 1;
+    let mut body = f.bytes();
+    let at = body.windows(5).position(|w| w == [5, 0x24, 6, 0, 1]).unwrap();
+    body[at + 4] = 5;
+    let mut b = Bench::new(device(2, body, ""));
+    assert_eq!(b.state(), State::Failed(Fail::Mismatch));
+    b.run(50);
+    assert_eq!(b.rig.usb.stats().misbehaved, 0);
 }
 
 #[test]

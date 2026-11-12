@@ -27,6 +27,10 @@ pub trait NetFunction: UsbClass {
     fn rx_pending(&self) -> bool;
     /// A transfer went into a pipe since the last call.
     fn take_submitted(&mut self) -> bool;
+    /// The claim whose port is owed a strike because the driver gave up on
+    /// its device: the adapter charges it with that claim's session
+    /// ([`UsbDevice::misbehaved`]), once.
+    fn strike_owed(&mut self) -> Option<Claim>;
     /// The function's MAC address; all-zero while it is not ready.
     fn mac(&self) -> [u8; 6];
     /// Queue a whole Ethernet frame.

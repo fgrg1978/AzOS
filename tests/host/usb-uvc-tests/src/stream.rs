@@ -77,7 +77,8 @@ impl<const SZ: usize> Bench<SZ> {
     }
 
     pub fn with(cam: Cam, dev: DevRef, want: Want) -> Bench<SZ> {
-        let rig = Rig::new();
+        let mut rig = Rig::new();
+        rig.usb.set_fault_ban(true);
         let ring: &'static Ring<SZ> = Box::leak(Box::new(Ring::<SZ>::new(Policy::OverwriteOldest)));
         let buffers: Vec<usize> = (0..4).map(|_| Box::leak(vec![0u8; SZ].into_boxed_slice()).as_mut_ptr() as usize).collect();
         ring.install(&buffers).expect("buffers for the pool");
@@ -723,6 +724,48 @@ fn a_camera_that_stalls_probe_or_asks_for_no_payload_is_failed() {
     let mut b: Bench<8192> = Bench::answered(cam, 3, 0);
     b.negotiate();
     assert_eq!(b.state(), State::Failed(Fail::Negotiation));
+}
+
+/// **A camera the driver gives up on because it broke the negotiation or never
+/// streamed charges its port**, once. One whose descriptors the driver cannot
+/// drive (no format, no endpoint, more bandwidth than any setting) does not.
+///
+/// **Canary** (`canary-give-up-uncharged`): the driver does not note the strike.
+#[test]
+fn a_camera_that_stalls_probe_is_charged_to_its_port() {
+    let cam = Cam::new();
+    let dev = cam.device(3);
+    dev.borrow_mut().stall_requests.push(0x01);
+    let mut b: Bench<8192> = Bench::with(cam, dev, Want { width: 160, height: 120, fps: 10, max_frame: 8192, max_jpeg: 8192 });
+    b.negotiate();
+    assert_eq!(b.state(), State::Failed(Fail::Negotiation));
+    b.run(50);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1, "once, not once per turn");
+}
+
+#[test]
+fn a_stream_given_up_on_is_charged_to_its_port() {
+    let mut b = bench();
+    b.negotiate();
+    b.start();
+    assert!(b.until(|b| matches!(b.state(), State::Failed(_)), 40_000));
+    assert_eq!(b.state(), State::Failed(Fail::NoFrames));
+    assert_eq!(b.rig.usb.stats().misbehaved, 1);
+}
+
+#[test]
+fn a_camera_the_driver_cannot_drive_is_not_charged() {
+    let mut b: Bench<8192> = Bench::answered(Cam::new(), 3, 1025);
+    b.negotiate();
+    assert_eq!(b.state(), State::Failed(Fail::Bandwidth));
+    let mut cam = Cam::new();
+    cam.streaming = Streaming::Isoch(vec![]);
+    let mut c: Bench<8192> = Bench::answered(cam, 3, 400);
+    c.negotiate();
+    assert_eq!(c.state(), State::Failed(Fail::NoEndpoint));
+    b.run(50);
+    c.run(50);
+    assert_eq!(b.rig.usb.stats().misbehaved + c.rig.usb.stats().misbehaved, 0);
 }
 
 #[test]

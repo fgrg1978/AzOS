@@ -75,6 +75,8 @@ canary-msc-no-recovery = []
 canary-msc-medium-retried = []
 # A ready disk that fails or re-identifies retires nothing.
 canary-msc-look-ignores-failure = []
+# A class driver that gives up on its device does not charge the port.
+canary-give-up-uncharged = []
 # The strike, window and ban limits are the constants of the default Kconfig.
 canary-limits-fixed = []
 # A DWC3 whose dr_mode is not `host` is taken for a host anyway.

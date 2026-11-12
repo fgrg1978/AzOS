@@ -20,6 +20,7 @@ azos_limits = { path = "../../../crates/core/limits" }
 
 [features]
 canary-isoch-halt = ["azos_usb/canary-isoch-halt"]
+canary-give-up-uncharged = ["azos_usb/canary-give-up-uncharged"]
 canary-isoch-burst = ["azos_usb/canary-isoch-burst"]
 canary-uvc-err = ["azos_usb/canary-uvc-err"]
 canary-uvc-sync = ["azos_usb/canary-uvc-sync"]

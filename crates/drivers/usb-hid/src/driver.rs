@@ -292,7 +292,10 @@ impl<'q> HidClass<'q> {
                         }
                         None => ignore(usb, b),
                     },
-                    None => fail(usb, b),
+                    None => {
+                        charge(usb, b);
+                        fail(usb, b);
+                    }
                 }
             }
             State::Protocol => {
@@ -387,6 +390,7 @@ fn release(b: &mut Bind<'_>, dev: u8, sink: &mut dyn Sink) {
 
 fn timeout<R: Regs, M: Memory, C: Clock>(usb: &mut Usb<'_, R, M, C>, b: &mut Bind<'_>, now_ms: u64) {
     if now_ms.saturating_sub(b.since_ms) > STAGE_TIMEOUT_MS {
+        charge(usb, b);
         abandon(usb, b, State::Failed);
     }
 }
@@ -457,6 +461,14 @@ fn abandon<R: Regs, M: Memory, C: Clock>(usb: &mut Usb<'_, R, M, C>, b: &mut Bin
 
 fn ignore<R: Regs, M: Memory, C: Clock>(usb: &mut Usb<'_, R, M, C>, b: &mut Bind<'_>) {
     abandon(usb, b, State::Ignored);
+}
+
+/// A strike against the port of a device that stalled or garbled a setup stage
+/// and is given up on.
+fn charge<R: Regs, M: Memory, C: Clock>(usb: &mut Usb<'_, R, M, C>, b: &Bind<'_>) {
+    if !cfg!(feature = "canary-no-stage-charge") {
+        let _ = usb.session(b.claim).misbehaved();
+    }
 }
 
 fn fail<R: Regs, M: Memory, C: Clock>(usb: &mut Usb<'_, R, M, C>, b: &mut Bind<'_>) {

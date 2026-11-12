@@ -122,6 +122,35 @@ pub trait UsbDevice {
     fn misbehaved(&mut self) -> Out<u32>;
 }
 
+/// The strike a class driver owes the port of a device it gave up on
+/// ([`UsbDevice::misbehaved`]). The driver notes it where it abandons the
+/// device, which is usually where it holds no session; whoever runs the
+/// driver pays it with the session of the claim, on its next turn.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Owed(Option<Claim>);
+
+impl Owed {
+    pub const fn none() -> Self {
+        Owed(None)
+    }
+    /// The device behind `claim` broke the driver's contract.
+    pub fn note(&mut self, claim: Option<Claim>) {
+        if !cfg!(feature = "canary-give-up-uncharged") {
+            self.0 = claim;
+        }
+    }
+    /// The claim to charge, once.
+    pub fn take(&mut self) -> Option<Claim> {
+        self.0.take()
+    }
+    /// Charge the port of `dev`'s claim, if a strike is owed.
+    pub fn pay(&mut self, dev: &mut dyn UsbDevice) {
+        if self.0.take().is_some() {
+            let _ = dev.misbehaved();
+        }
+    }
+}
+
 /// Whether a rule concerns whole devices (a watcher: many may attach) or an
 /// interface (one driver owns it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

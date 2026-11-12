@@ -43,7 +43,7 @@ use azos_drv_api::block::DeviceWait;
 use azos_drv_sys::kprintln;
 use azos_sync::kmutex::Mutex;
 use azos_usb::class::msc::{look, state_code, Fail, IoStatus, Look, Msc, State, Take};
-use azos_usb::class::UsbClass;
+use azos_usb::class::{UsbClass, UsbDevice as _};
 use azos_usb::hw::{Clock, Memory, Regs};
 use azos_usb::usbcore::Usb;
 use azos_devif::Out;
@@ -154,6 +154,9 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
                 m.open(&mut session);
             }
             m.service();
+            if let Some(claim) = m.strike_owed() {
+                let _ = usb.session(claim).misbehaved();
+            }
             (m.state(), m.identity(), m.caps().map_or(0, |c| c.sectors), m.medium_gen())
         };
         let medium_moved = self.medium_gen.swap(medium_gen, Ordering::AcqRel) != medium_gen;

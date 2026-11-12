@@ -122,11 +122,13 @@ pub struct AcmFn {
     /// bmCapabilities of the ACM descriptor (`None`: no ACM descriptor).
     pub caps: Option<u8>,
     pub base: u8,
+    /// The bulk pair is in setting 1 of the data interface; setting 0 has none.
+    pub alt: bool,
 }
 
 impl AcmFn {
     pub fn new() -> AcmFn {
-        AcmFn { comm: 0, data: 1, caps: Some(0x02), base: 1 }
+        AcmFn { comm: 0, data: 1, caps: Some(0x02), base: 1, alt: false }
     }
 
     pub fn ep_in(&self) -> u8 {
@@ -146,7 +148,12 @@ impl AcmFn {
         }
         b.extend(cs(6, &[self.comm, self.data]));
         b.extend(ep(0x80 | (self.base + 2), 3, 16, 8));
-        b.extend(iface(self.data, 0, 2, 0x0a, 0));
+        if self.alt {
+            b.extend(iface(self.data, 0, 0, 0x0a, 0));
+            b.extend(iface(self.data, 1, 2, 0x0a, 0));
+        } else {
+            b.extend(iface(self.data, 0, 2, 0x0a, 0));
+        }
         b.extend(ep(self.ep_in(), 2, 512, 0));
         b.extend(ep(self.ep_out(), 2, 512, 0));
         b

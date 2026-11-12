@@ -98,7 +98,7 @@ use azos_scsi::initiator::{
 };
 use azos_scsi::target::{Sense, BLOCK_SIZE};
 
-use crate::class::{Claim, Match, Scope, UsbClass, UsbDevice};
+use crate::class::{Claim, Match, Owed, Scope, UsbClass, UsbDevice};
 use crate::hw::{Clock, DmaBuf, Memory, PAGE};
 use crate::usbcore::desc::{Setup, RT_RECIP_INTERFACE, RT_TYPE_CLASS};
 use crate::usbcore::pipe::{Completion, Dir, PipeEnd, PipeRings, Status, Transfer};
@@ -401,6 +401,7 @@ pub struct Msc<'q, M: Memory, C: Clock> {
     reopen: Option<Fail>,
     /// Reset Recoveries that brought the disk back.
     recoveries: u32,
+    owed: Owed,
 }
 
 impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
@@ -434,6 +435,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
             submitted: false,
             reopen: None,
             recoveries: 0,
+            owed: Owed::none(),
         }
     }
 
@@ -492,6 +494,12 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
     pub fn session_wanted(&self) -> Option<Claim> {
         let wanted = self.state == State::Claimed || (self.state == State::Ready && self.reopen.is_some());
         if wanted && !self.gone { self.claim } else { None }
+    }
+
+    /// The claim whose port is owed a strike: the unit failed its transport,
+    /// timed out or never became ready, and the driver gave up on it.
+    pub fn strike_owed(&mut self) -> Option<Claim> {
+        self.owed.take()
     }
 
     /// Through `dev` (the session of [`Msc::session_wanted`]): open the pipes
@@ -1112,6 +1120,9 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
     fn fail(&mut self, f: Fail) {
         self.run = None;
         self.reopen = None;
+        if !matches!(self.state, State::Failed(_)) && matches!(f, Fail::Transport | Fail::Timeout | Fail::NotReady) {
+            self.owed.note(self.claim);
+        }
         self.state = State::Failed(f);
         if matches!(self.slot, Slot::Running) {
             self.slot = Slot::Finished(IoStatus::Io);

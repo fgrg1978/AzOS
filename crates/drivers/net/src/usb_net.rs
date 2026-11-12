@@ -46,7 +46,7 @@ use azos_drv_api::net::{NetError, NetQueue, ETH_FRAME_MAX};
 use azos_sync::kmutex::Mutex;
 use azos_usb::class::cdc::SendError;
 use azos_usb::class::net::NetFunction;
-use azos_usb::class::UsbClass;
+use azos_usb::class::{UsbClass, UsbDevice as _};
 use azos_usb::hw::{Clock, Memory, Regs};
 use azos_usb::usbcore::Usb;
 
@@ -93,6 +93,9 @@ impl<F: NetFunction + Send> UsbNic<F> {
                 f.open(&mut session);
             }
             f.service();
+            if let Some(claim) = f.strike_owed() {
+                let _ = usb.session(claim).misbehaved();
+            }
             f.is_ready()
         };
         match (ready, self.up.swap(ready, Ordering::AcqRel)) {

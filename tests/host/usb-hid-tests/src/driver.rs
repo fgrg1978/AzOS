@@ -244,6 +244,52 @@ fn an_interface_given_up_on_is_charged_to_nothing_without_the_ban() {
     assert_eq!(wear_out_a_keyboard(false), 0);
 }
 
+/// **A setup stage the device never answers, or answers with a stall when it
+/// has no boot protocol to fall back on, is charged to the port** when the driver
+/// gives up.
+///
+/// **Canary** (`canary-no-stage-charge`): neither give-up notes the strike.
+#[test]
+fn a_setup_stage_that_never_answers_is_charged_to_the_port() {
+    let mut b = Bench::new(ADMIT);
+    b.rig.usb.set_fault_ban(true);
+    let kb = keyboard_with_descriptor(0x1111, 0x0009);
+    kb.borrow_mut().nak_requests.push((0x81, 6));
+    b.rig.hw.attach_root(1, kb.clone());
+    b.settle();
+    assert_eq!(b.hid.0.state(0), State::Descriptor);
+    assert_eq!(b.rig.usb.stats().misbehaved, 0, "still waiting");
+    b.run(5_100);
+    assert_eq!(b.hid.0.state(0), State::Failed);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1);
+    b.run(1_000);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1, "once");
+}
+
+#[test]
+fn a_device_with_no_usable_descriptor_and_no_boot_protocol_is_charged_to_the_port() {
+    let mut b = Bench::new(ADMIT);
+    b.rig.usb.set_fault_ban(true);
+    let d = device(0x1111, 0x000a, &[iface(0, 3, 0, 0, vec![ep(0x81, 3, 8, 10)])]);
+    b.rig.hw.attach_root(1, d.clone());
+    b.settle();
+    assert_eq!(b.hid.0.state(0), State::Failed);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1);
+}
+
+#[test]
+fn a_setup_stage_that_never_answers_is_charged_to_nothing_without_the_ban() {
+    let mut b = Bench::new(ADMIT);
+    b.rig.usb.set_fault_ban(false);
+    let kb = keyboard_with_descriptor(0x1111, 0x000b);
+    kb.borrow_mut().nak_requests.push((0x81, 6));
+    b.rig.hw.attach_root(1, kb.clone());
+    b.settle();
+    b.run(5_100);
+    assert_eq!(b.hid.0.state(0), State::Failed);
+    assert_eq!(b.rig.usb.stats().misbehaved, 0);
+}
+
 #[test]
 fn a_receiver_with_a_keyboard_a_mouse_and_a_vendor_interface_binds_the_first_two() {
     let mut b = Bench::new(ADMIT);

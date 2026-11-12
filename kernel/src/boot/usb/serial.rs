@@ -39,7 +39,7 @@ use azos_devif::{Cap, Out};
 use azos_sync::kmutex::Mutex;
 use azos_syscall::devices::SerialLine;
 use azos_usb::class::cdc::CdcAcm;
-use azos_usb::class::{Match, UsbClass};
+use azos_usb::class::{Match, UsbClass, UsbDevice as _};
 use azos_usb::hw::{Clock, Memory, Regs};
 use azos_usb::usbcore::Usb;
 
@@ -92,6 +92,9 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbSerial<'q, M, C> {
                 c.open(&mut session);
             }
             c.service();
+            if let Some(claim) = c.strike_owed() {
+                let _ = usb.session(claim).misbehaved();
+            }
             c.is_ready()
         };
         match (ready, self.up.swap(ready, Ordering::AcqRel)) {

@@ -122,7 +122,7 @@ use azos_devif::uart::{self as uart, Chunk, ChunkSink, ChunkSource, RxQueue, TxQ
 use azos_devif::{Cap, Out};
 use azos_rings::Push;
 
-use crate::class::{Claim, Match, UsbClass, UsbDevice};
+use crate::class::{Claim, Match, Owed, UsbClass, UsbDevice};
 use crate::hw::{Clock, DmaBuf, Memory, PAGE};
 use crate::usbcore::desc::{
     Setup, DT_CONFIG, DT_STRING, REQ_SET_INTERFACE, RT_DIR_IN, RT_RECIP_INTERFACE, RT_TYPE_CLASS, RT_TYPE_STANDARD,
@@ -253,6 +253,15 @@ pub enum Fail {
     Transport,
     /// The device was unplugged.
     Gone,
+}
+
+impl Fail {
+    /// The device is what failed (a request it answered wrongly or not at
+    /// all, a run of failed transfers), not a driver limit, a descriptor
+    /// this driver does not drive or an unplug.
+    pub fn is_the_devices(self) -> bool {
+        matches!(self, Fail::Control(_) | Fail::Timeout | Fail::Transport)
+    }
 }
 
 /// Where a function is in the life of one device.
@@ -1172,6 +1181,7 @@ pub struct CdcNet<'q, M: Memory, C: Clock> {
     halts: Halts,
     bad_run: u32,
     submitted: bool,
+    owed: Owed,
     stats: NetStats,
 }
 
@@ -1209,6 +1219,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
             halts: Halts::default(),
             bad_run: 0,
             submitted: false,
+            owed: Owed::none(),
             stats: NetStats::default(),
         }
     }
@@ -1256,6 +1267,12 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         core::mem::take(&mut self.submitted)
     }
 
+    /// The claim whose port is owed a strike: the function failed a setup
+    /// request, timed out or lost a run of transfers, and the driver gave up.
+    pub fn strike_owed(&mut self) -> Option<Claim> {
+        self.owed.take()
+    }
+
     /// Whether received buffers wait for the stack to take their frames (as of
     /// the last [`CdcNet::service`] or [`CdcNet::recv`]): the signal for whoever
     /// runs the stack's receive pass.
@@ -1301,6 +1318,9 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
     }
 
     fn fail(&mut self, f: Fail) {
+        if f.is_the_devices() && !matches!(self.state, State::Failed(_)) {
+            self.owed.note(self.bind.data.or(self.bind.comm));
+        }
         self.state = State::Failed(f);
     }
 
@@ -1824,6 +1844,9 @@ impl<M: Memory, C: Clock> super::net::NetFunction for CdcNet<'_, M, C> {
     fn take_submitted(&mut self) -> bool {
         CdcNet::take_submitted(self)
     }
+    fn strike_owed(&mut self) -> Option<Claim> {
+        CdcNet::strike_owed(self)
+    }
     fn mac(&self) -> [u8; 6] {
         CdcNet::mac(self)
     }
@@ -1956,6 +1979,7 @@ pub struct CdcAcm<'q, M: Memory, C: Clock> {
     bad_run: u32,
     gap: bool,
     submitted: bool,
+    owed: Owed,
     stats: AcmStats,
 }
 
@@ -1983,6 +2007,7 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
             bad_run: 0,
             gap: false,
             submitted: false,
+            owed: Owed::none(),
             stats: AcmStats::default(),
         }
     }
@@ -2047,6 +2072,11 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         core::mem::take(&mut self.submitted)
     }
 
+    /// As [`CdcNet::strike_owed`].
+    pub fn strike_owed(&mut self) -> Option<Claim> {
+        self.owed.take()
+    }
+
     pub fn session_wanted(&self) -> Option<Claim> {
         if self.state == State::Claimed { self.bind.wanted() } else { None }
     }
@@ -2069,6 +2099,9 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
     }
 
     fn fail(&mut self, f: Fail) {
+        if f.is_the_devices() && !matches!(self.state, State::Failed(_)) {
+            self.owed.note(self.bind.data.or(self.bind.comm));
+        }
         self.state = State::Failed(f);
     }
 

@@ -50,3 +50,6 @@ canary-composite = []
 # The authorization is decided and not recorded.
 canary-no-record = []
 canary-no-charge = []
+# A setup stage that never answers, or answers with a descriptor nobody can read,
+# is not charged to the port when the driver gives up.
+canary-no-stage-charge = []

@@ -65,7 +65,7 @@ use azos_rings::Push;
 
 use super::cdc::{open_one, Fail, NetStats, SendError, State, BUFS, CTL_TIMEOUT_US, FRAME_MAX, FRAME_MIN, MAX_BAD_RUN};
 use super::net::NetFunction;
-use crate::class::{Claim, Match, UsbClass, UsbDevice};
+use crate::class::{Claim, Match, Owed, UsbClass, UsbDevice};
 use crate::hw::{Clock, DmaBuf, Memory, PAGE};
 use crate::usbcore::desc::{Setup, RT_DIR_IN, RT_RECIP_DEVICE, RT_TYPE_VENDOR};
 use crate::usbcore::pipe::{Completion, Dir, PipeEnd, PipeRings, Status, Transfer};
@@ -346,6 +346,7 @@ pub struct Smsc95xx<'q, M: Memory, C: Clock> {
     clearing: bool,
     bad_run: u32,
     submitted: bool,
+    owed: Owed,
     stats: NetStats,
 }
 
@@ -389,6 +390,7 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
             clearing: false,
             bad_run: 0,
             submitted: false,
+            owed: Owed::none(),
             stats: NetStats::default(),
         }
     }
@@ -414,6 +416,9 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
     }
 
     fn fail(&mut self, f: Fail) {
+        if f.is_the_devices() && !matches!(self.state, State::Failed(_)) {
+            self.owed.note(self.claim);
+        }
         self.state = State::Failed(f);
     }
 
@@ -874,6 +879,9 @@ impl<M: Memory, C: Clock> NetFunction for Smsc95xx<'_, M, C> {
     }
     fn take_submitted(&mut self) -> bool {
         core::mem::take(&mut self.submitted)
+    }
+    fn strike_owed(&mut self) -> Option<Claim> {
+        self.owed.take()
     }
     fn mac(&self) -> [u8; 6] {
         if self.state == State::Ready { self.mac } else { [0; 6] }

@@ -31,6 +31,7 @@ canary-mismatch = ["azos_usb/canary-mismatch"]
 canary-ntb-input-size = ["azos_usb/canary-ntb-input-size"]
 canary-smsc-zlp = ["azos_usb/canary-smsc-zlp"]
 canary-smsc-rx-bounds = ["azos_usb/canary-smsc-rx-bounds"]
+canary-give-up-uncharged = ["azos_usb/canary-give-up-uncharged"]
 
 [profile.release]
 overflow-checks = true

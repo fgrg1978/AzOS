@@ -13591,6 +13591,25 @@ host_job host_canary_row "usb: strikes cleared by a plug canary" usb-tests canar
     a_device_its_driver_gave_up_on_is_not_admitted_again_at_once
 host_job host_canary_row "usb-hid: given-up interface not charged canary" usb-hid-tests canary-no-charge \
     an_interface_given_up_on_is_charged_to_its_port
+# Every class driver that gives up on its device charges the device's port
+# (UsbDevice::misbehaved); canary-give-up-uncharged is the shared canary and
+# each driver's test is the one that goes red.
+host_job host_canary_row "usb: mass storage give-up uncharged canary" usb-tests canary-give-up-uncharged \
+    a_disk_given_up_on_is_charged_to_its_port
+host_job host_canary_row "usb-cdc: network give-up uncharged canary" usb-cdc-tests canary-give-up-uncharged \
+    a_function_given_up_on_is_charged_to_its_port_by_the_adapter
+host_job host_canary_row "usb-cdc: serial give-up uncharged canary" usb-cdc-tests canary-give-up-uncharged \
+    a_serial_function_given_up_on_is_charged_to_its_port
+host_job host_canary_row "usb-cdc: LAN95xx give-up uncharged canary" usb-cdc-tests canary-give-up-uncharged \
+    a_lan95xx_given_up_on_is_charged_to_its_port
+host_job host_canary_row "usb-uvc: camera negotiation give-up uncharged canary" usb-uvc-tests canary-give-up-uncharged \
+    a_camera_that_stalls_probe_is_charged_to_its_port
+host_job host_canary_row "usb-uvc: camera stream give-up uncharged canary" usb-uvc-tests canary-give-up-uncharged \
+    a_stream_given_up_on_is_charged_to_its_port
+host_job host_canary_row "usb-hid: setup timeout uncharged canary" usb-hid-tests canary-no-stage-charge \
+    a_setup_stage_that_never_answers_is_charged_to_the_port
+host_job host_canary_row "usb-hid: unreadable descriptor uncharged canary" usb-hid-tests canary-no-stage-charge \
+    a_device_with_no_usable_descriptor_and_no_boot_protocol_is_charged_to_the_port
 # The strike, window and ban limits are Kconfig ints (USB_FAULT_STRIKES,
 # USB_FAULT_WINDOW_S, USB_FAULT_BAN_S). The host suites run with their defaults,
 # which the constants of the core also are, so these rows run the limit tests with

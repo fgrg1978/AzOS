@@ -76,7 +76,7 @@ use azos_devif::outcome::{BAD_ARGUMENT, BUSY, OK, UNSUPPORTED};
 use azos_devif::Out;
 use azos_rings::Push;
 
-use crate::class::{Claim, Match, Scope, UsbClass, UsbDevice};
+use crate::class::{Claim, Match, Owed, Scope, UsbClass, UsbDevice};
 use crate::hw::{Clock, DmaBuf, Memory, PAGE};
 use crate::usbcore::desc::{
     Setup, DT_CONFIG, DT_ENDPOINT, DT_INTERFACE, DT_SS_ENDPOINT_COMPANION, REQ_SET_INTERFACE, RT_DIR_IN,
@@ -562,6 +562,15 @@ pub enum Fail {
     Gone,
 }
 
+impl Fail {
+    /// The camera is what failed: it answered the negotiation wrongly, a step
+    /// outlived its deadline, a transfer failed or the stream never gave a
+    /// frame.
+    pub fn is_the_devices(self) -> bool {
+        matches!(self, Fail::Negotiation | Fail::Timeout | Fail::Transport | Fail::NoFrames)
+    }
+}
+
 /// Where the driver is in the life of one camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -652,6 +661,7 @@ pub struct Uvc<'q, M: Memory, C: Clock, S: FrameSink> {
     rings: &'q [PipeRings],
     sink: &'q S,
     want: Want,
+    owed: Owed,
     /// The clock the pool's stamps are in.
     stamp: fn() -> u64,
     state: State,
@@ -712,6 +722,7 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
             rings,
             sink,
             want,
+            owed: Owed::none(),
             stamp,
             state: State::Idle,
             claim: None,
@@ -830,6 +841,9 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         }
         if self.state == State::Stopping {
             self.stopping(reborrow(&mut dev));
+        }
+        if let Some(d) = reborrow(&mut dev) {
+            self.owed.pay(d);
         }
     }
 
@@ -1351,6 +1365,9 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
     fn fail(&mut self, f: Fail) {
         self.abort_frame();
         self.step = None;
+        if f.is_the_devices() && !matches!(self.state, State::Failed(_)) {
+            self.owed.note(self.claim);
+        }
         self.state = State::Failed(f);
     }
 

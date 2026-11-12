@@ -17,7 +17,7 @@ use azos_drv_api::net::NetQueue;
 use azos_usb::class::cdc::{Fail, SendError, State, FRAME_MAX};
 use azos_usb::class::net::NetFunction;
 use azos_usb::class::smsc95xx::*;
-use azos_usb::class::{Registry, UsbClass, UsbClassDirect};
+use azos_usb::class::{Registry, UsbClass, UsbClassDirect, UsbDevice};
 use azos_usb::hw::Clock;
 use azos_usb_tests::devices::{config_desc, device_desc, ep, iface, DevRef, MockDev};
 use azos_usb_tests::harness::Rig;
@@ -140,7 +140,8 @@ struct Bench {
 impl Bench {
     fn with(chip: Chip) -> Bench {
         let chip = Rc::new(RefCell::new(chip));
-        let rig = Rig::new();
+        let mut rig = Rig::new();
+        rig.usb.set_fault_ban(true);
         let net = RefCell::new(Smsc95xx::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..], MAC));
         let dev = lan9514(&chip);
         rig.hw.attach_root(1, dev.clone());
@@ -170,6 +171,10 @@ impl Bench {
             self.net.borrow_mut().open(&mut s);
         }
         self.net.borrow_mut().service();
+        let owed = self.net.borrow_mut().strike_owed();
+        if let Some(c) = owed {
+            let _ = self.rig.usb.session(c).misbehaved();
+        }
         self.rig.hw.clock().delay_us(1_000);
     }
 
@@ -279,6 +284,14 @@ fn a_register_the_chip_refuses_fails_the_function() {
     let b = Bench::with(Chip { stall: Some(LED_GPIO_CFG), ..Chip::default() });
     assert!(matches!(b.state(), State::Failed(Fail::Control(_))), "{:?}", b.state());
     assert_eq!(NetFunction::mac(&*b.net.borrow()), [0; 6]);
+}
+
+#[test]
+fn a_lan95xx_given_up_on_is_charged_to_its_port() {
+    let mut b = Bench::with(Chip { stall: Some(LED_GPIO_CFG), ..Chip::default() });
+    assert!(matches!(b.state(), State::Failed(Fail::Control(_))));
+    b.run(50);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1, "once, not once per turn");
 }
 
 #[test]

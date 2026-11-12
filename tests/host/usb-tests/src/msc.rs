@@ -17,7 +17,7 @@ use azos_scsi::target::{
     SCSI_OP_TEST_UNIT_READY, SCSI_OP_WRITE_10,
 };
 use azos_usb::class::msc::{Fail, IoStatus, Msc, State, Take};
-use azos_usb::class::{Registry, UsbClass, UsbClassDirect};
+use azos_usb::class::{Registry, UsbClass, UsbClassDirect, UsbDevice};
 use azos_usb::hw::Clock;
 use azos_usb::usbcore::desc::Setup;
 
@@ -307,7 +307,8 @@ impl Bench {
     }
 
     fn with(stick: Stick) -> Bench {
-        let rig = Rig::new();
+        let mut rig = Rig::new();
+        rig.usb.set_fault_ban(true);
         let msc = UsbClassDirect(Msc::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]));
         let dev = bot_device(0x50);
         rig.hw.attach_root(1, dev.clone());
@@ -331,8 +332,17 @@ impl Bench {
             self.msc.0.open(&mut s);
         }
         self.msc.0.service();
+        if let Some(c) = self.msc.0.strike_owed() {
+            let _ = self.rig.usb.session(c).misbehaved();
+        }
         self.stick.step(&self.rig.hw, &self.dev);
         self.rig.hw.clock().delay_us(1_000);
+    }
+
+    fn run_turns(&mut self, n: u32) {
+        for _ in 0..n {
+            self.turn();
+        }
     }
 
     fn until(&mut self, mut done: impl FnMut(&mut Bench) -> bool, max_turns: u32) -> bool {
@@ -434,6 +444,53 @@ fn a_unit_that_never_becomes_ready_is_given_up_on() {
     b.until(|b| matches!(b.msc.0.state(), State::Failed(_)), 20_000);
     assert_eq!(b.drv().state(), State::Failed(Fail::NotReady));
     assert_eq!(b.drv().take(), Take::Dead);
+}
+
+/// **A disk the driver gives up on charges its port**, once: a unit that never
+/// becomes ready, a transport that fails again after Reset Recovery, a command
+/// that stays unanswered. A device the driver cannot use (not a disk, a medium it
+/// does not drive) is nobody's misbehaviour and is not charged.
+///
+/// **Canary** (`canary-give-up-uncharged`): the driver does not note the strike.
+#[test]
+fn a_disk_given_up_on_is_charged_to_its_port() {
+    let mut s = Stick::new();
+    s.not_ready = u32::MAX;
+    let mut b = Bench::with(s);
+    b.until(|b| matches!(b.msc.0.state(), State::Failed(_)), 20_000);
+    assert_eq!(b.drv().state(), State::Failed(Fail::NotReady));
+    b.run_turns(50);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1, "once, not once per turn");
+
+    let mut b = Bench::new();
+    b.stick.phase_error = 2;
+    assert_eq!(b.read(0, 1).0, IoStatus::Io);
+    assert_eq!(b.drv().state(), State::Failed(Fail::Transport));
+    b.run_turns(50);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1);
+}
+
+#[test]
+fn a_command_that_goes_unanswered_charges_the_port() {
+    let mut b = Bench::new();
+    b.stick.mute = 2;
+    assert_eq!(b.drv().take(), Take::Granted);
+    b.drv().start_read(0, 1).unwrap();
+    b.until(|b| b.msc.0.reap().is_some(), 3 * azos_limits::USB_MSC_TIMEOUT_MS as u32);
+    assert_eq!(b.drv().state(), State::Failed(Fail::Timeout));
+    // The block layer reaps between the `usb` task's turns; the next turn pays.
+    b.run_turns(2);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1);
+}
+
+#[test]
+fn a_device_the_driver_cannot_use_is_not_charged() {
+    let mut s = Stick::new();
+    s.device_type = 5;
+    let mut b = Bench::with(s);
+    assert_eq!(b.drv().state(), State::Failed(Fail::NotBlockDevice));
+    b.run_turns(50);
+    assert_eq!(b.rig.usb.stats().misbehaved, 0);
 }
 
 #[test]
