@@ -1095,7 +1095,7 @@ fn move_ready_task(idx: usize, cpu: usize, prev_affinity: i8) -> Result<(), Refu
         }
     }
     if running_elsewhere(idx, cpu).is_some() {
-        release(idx);
+        unbook(idx, false);
         unsafe { task_ref(idx) }.set_affinity(prev_affinity);
         return Err(Refusal::Busy);
     }
@@ -1291,6 +1291,12 @@ pub(super) fn release(idx: usize) {
     if idx < MAX_TASKS {
         EXEMPT[idx].store(false, Ordering::Relaxed);
     }
+    unbook(idx, true);
+}
+
+/// [`release`]'s walk: `reset_class` also returns the task's scheduling class
+/// to fair; an admission taken back before `on_reserved` ran keeps its own.
+fn unbook(idx: usize, reset_class: bool) {
     // Only the CPUs this boot has: admission sets `F_RESV` below `ncpu()`
     // alone. Walking all `MAX_CPUS` (the Kconfig ceiling, 64 by default) on
     // every slot free and reuse cost thread create+join ~+700 instructions
@@ -1302,7 +1308,9 @@ pub(super) fn release(idx: usize) {
     for cpu in 0..ncpu() {
         let Some(k) = slot_of(cpu, idx) else { continue };
         set_of(cpu)[k].store(usize::MAX, Ordering::Release);
-        super::classes::on_released(idx);
+        if reset_class {
+            super::classes::on_released(idx);
+        }
         let r = unsafe { res(cpu, k) };
         load[cpu].total_ppm = load[cpu].total_ppm.saturating_sub(r.density_ppm);
         if r.band {
