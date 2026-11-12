@@ -70,7 +70,6 @@ dependencies = [
  "azos_common",
  "azos_limits",
  "azos_records",
- "azos_seclog",
 ]
 
 [[package]]
@@ -166,7 +165,6 @@ dependencies = [
  "azos_abi",
  "azos_crypto",
  "azos_decision",
- "azos_devif",
  "azos_hwbus",
  "azos_limits",
 ]
