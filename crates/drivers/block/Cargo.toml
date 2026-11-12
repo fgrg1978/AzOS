@@ -55,6 +55,8 @@ ahci-free-unstopped-canary = []
 ahci-tfd-first-canary = []
 # The interrupt handler reads `PxIS` while the HBA is being reset.
 ahci-irq-in-reset-canary = []
+# The command list, tables and staging pages are not synced for a non-coherent domain.
+ahci-no-sync-canary = []
 
 # Kconfig USB_STORAGE: a USB mass-storage disk behind the request layer
 # (usb_msc.rs), over the USB host's mass-storage class driver.

@@ -48,6 +48,7 @@
 //! turn it red.
 
 use super::ahci::*;
+use azos_dma::IdentityDomain;
 use super::queue::{Claim, Failure, HwCmd, HwDone, HwOp, HwQueue, HwStatus, ReqQueue, HW_TAGS_MAX};
 use azos_devif::block::FLAG_FUA;
 use azos_drv_api::recovery::{Action, Class};
@@ -101,6 +102,9 @@ const TFD_OK: u32 = 0x50;
 
 const SECTOR: usize = 512;
 
+/// The DMA domain of a controller coherent with the CPU's caches.
+static COHERENT: IdentityDomain = IdentityDomain::new(true);
+
 /// Budgets the model's time fits in: every wait that succeeds does so in a
 /// handful of polls; the ones that must expire do so in tens of milliseconds.
 const BUDGETS: Budgets = Budgets {
@@ -144,6 +148,9 @@ struct Logged {
     /// The FIS's Features byte (7:0) and Device register.
     features: u8,
     device: u8,
+    /// The slot's header and its command table, in the driver's memory.
+    hdr: u64,
+    ctba: u64,
 }
 
 struct Pending {
@@ -642,7 +649,7 @@ impl Inner {
             }
             prds.push((dba, (dbc & 0x3F_FFFF) as usize + 1));
         }
-        let log = Logged { cmd, slot: k, lba, count, prds, write, queued, features: fis[3], device: fis[7] };
+        let log = Logged { cmd, slot: k, lba, count, prds, write, queued, features: fis[3], device: fis[7], hdr, ctba };
         self.log.push(log.clone());
         // What the HBA and the disk refuse.
         let (sact, others) = (self.ports[n].sact, self.ports[n].pending.len());
@@ -1095,7 +1102,7 @@ fn pattern(sector: u64) -> u8 {
 }
 
 fn new_ahci(m: &Mock, irq: bool) -> Ahci<Mock> {
-    Ahci::attach(m.clone(), u64::MAX, irq, BUDGETS).expect("attach")
+    Ahci::attach(m.clone(), u64::MAX, &COHERENT, irq, BUDGETS).expect("attach")
 }
 
 fn data_cmd(op: HwOp, lba: u64, sectors: u32, segs: &[&[u8]]) -> HwCmd<'static> {
@@ -1325,7 +1332,7 @@ fn a_controller_with_no_disk_is_not_used() {
         m.ports[1].present = true;
         m.ports[1].atapi = true;
     });
-    assert!(matches!(Ahci::attach(m.clone(), u64::MAX, false, BUDGETS), Err(AhciError::NoDisk)));
+    assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::NoDisk)));
     m.with(|m| assert!(m.ports.iter().all(|p| !p.running && p.cmd & CMD_FRE == 0)));
     expect(&m, 0);
 }
@@ -1336,7 +1343,7 @@ fn a_controller_with_no_disk_is_not_used() {
 fn a_disk_the_driver_cannot_drive_stops_the_port_again() {
     let m = Mock::new(1, 0, 16);
     m.with(|m| m.lba48 = false);
-    assert!(matches!(Ahci::attach(m.clone(), u64::MAX, false, BUDGETS), Err(AhciError::Format(_))));
+    assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::Format(_))));
     m.with(|m| {
         assert!(!m.ports[0].running, "the port was left running");
         assert_eq!(m.resets, 2, "bring-up reset, then teardown reset");
@@ -1361,7 +1368,7 @@ fn a_failed_bring_up_keeps_its_pages_when_the_hba_did_not_stop() {
             m.hr_stuck_after = stuck.then_some(1);
         });
         let before = azos_mm::pmm::freed_pages().len();
-        assert!(matches!(Ahci::attach(m.clone(), u64::MAX, false, BUDGETS), Err(AhciError::Identify(_))));
+        assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::Identify(_))));
         azos_mm::pmm::freed_pages().len() - before
     };
     assert!(hang(false) > 0, "a stopped HBA's pages were not given back");
@@ -1374,7 +1381,7 @@ fn a_failed_bring_up_keeps_its_pages_when_the_hba_did_not_stop() {
             m.stop_stuck = stuck;
         });
         let before = azos_mm::pmm::freed_pages().len();
-        assert!(matches!(Ahci::attach(m.clone(), u64::MAX, false, BUDGETS), Err(AhciError::NoDisk)));
+        assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::NoDisk)));
         azos_mm::pmm::freed_pages().len() - before
     };
     assert_eq!(empty(false), 1, "the command list page was not given back");
@@ -1402,7 +1409,7 @@ fn the_hba_is_taken_from_the_firmware_before_it_is_reset() {
         m.bohc = 1;
         m.handoff_polls = u32::MAX;
     });
-    assert!(matches!(Ahci::attach(m.clone(), u64::MAX, false, BUDGETS), Err(AhciError::Handoff)));
+    assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::Handoff)));
     m.with(|m| assert_eq!(m.resets, 0));
 }
 
@@ -1419,13 +1426,13 @@ fn an_hba_without_64bit_addressing_is_given_memory_below_4gib() {
         let m = Mock::new(1, 0, 16);
         m.with(|m| m.cap &= !CAP_S64A);
         azos_mm::pmm::use_low_phys(false);
-        let r = Ahci::attach(m.clone(), u64::MAX, false, BUDGETS);
+        let r = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS);
         assert!(matches!(r, Err(AhciError::NoMemory)), "a 32-bit HBA was given pages above 4 GiB");
 
         azos_mm::pmm::use_low_phys(true);
         let m = Mock::new(1, 0, 16);
         m.with(|m| m.cap &= !CAP_S64A);
-        let hw = Ahci::attach(m.clone(), u64::MAX, false, BUDGETS).expect("low pages");
+        let hw = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS).expect("low pages");
         azos_mm::pmm::use_low_phys(false);
         m.with(|m| {
             let p = &m.ports[0];
@@ -1713,7 +1720,7 @@ fn a_second_timeout_latches_the_driver_dead_and_says_so() {
 
     crate::recovery_records::listen();
     let m = Mock::new(1, 0, 64);
-    let hw = Ahci::attach(m.clone(), u64::MAX, false, Budgets { resets: 0, ..BUDGETS }).expect("attach");
+    let hw = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, Budgets { resets: 0, ..BUDGETS }).expect("attach");
     m.with(|m| m.fault = Fault::Hang);
     assert_eq!(read(&hw, 2, 1).0, HwStatus::Timeout);
     assert!(hw.is_dead(), "with no reset to give, the first timeout must latch");
@@ -2222,6 +2229,76 @@ fn the_interrupt_handler_does_not_read_the_port_while_it_is_reset() {
     m.with(|m| m.fault = Fault::Hang);
     assert_eq!(read(hw, 5, 1).0, HwStatus::Timeout);
     assert_eq!(*kept.lock().unwrap(), Some(true), "the handler cleared the cause the reset's IDENTIFY looks for");
+}
+
+// ── DMA coherence ───────────────────────────────────────────────────────
+
+mod noncoherent {
+    use super::*;
+
+    static NONCOHERENT: IdentityDomain = IdentityDomain::new(false);
+    static CALLS: Mutex<Vec<(&'static str, usize, usize)>> = Mutex::new(Vec::new());
+
+    unsafe fn clean_fn(va: usize, len: usize) {
+        CALLS.lock().unwrap().push(("clean", va, len));
+    }
+    unsafe fn flush_fn(va: usize, len: usize) {
+        CALLS.lock().unwrap().push(("flush", va, len));
+    }
+    fn issued() {
+        CALLS.lock().unwrap().push(("issue", 0, 0));
+    }
+
+    /// Is `[at, at + len)` inside the union of the `kind` maintenance calls?
+    fn covered(calls: &[(&'static str, usize, usize)], kind: &str, at: usize, len: usize) -> bool {
+        (at..at + len).all(|b| calls.iter().any(|c| c.0 == kind && c.1 <= b && b < c.1 + c.2))
+    }
+
+    /// **Discriminates.** A controller whose DMA is not coherent (the domain
+    /// says so) sees RAM, not the CPU's caches: before `PxCI` the slot's
+    /// header, its command table (FIS and PRDT) and the data of a write are
+    /// written back, a read's pages are dropped from the cache; once the
+    /// command is over the header (the byte count) and a read's pages are
+    /// dropped again, so the CPU reads what the HBA wrote. The model names
+    /// the memory of each command and splits the maintenance calls at the
+    /// moment the HBA starts it. Canary `ahci-no-sync-canary`: no call.
+    #[test]
+    fn a_non_coherent_controller_gets_cache_maintenance_around_each_command() {
+        let _h = crate::dwmshc_tests::CACHE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        azos_dma::cache::install(clean_fn, flush_fn);
+        let m = Mock::new(1, 0, 64);
+        let hw = Ahci::attach(m.clone(), u64::MAX, &NONCOHERENT, false, BUDGETS).expect("attach");
+        m.with(|m| m.on_issue = Some(issued));
+        let split = |m: &Mock| {
+            let calls: Vec<_> = CALLS.lock().unwrap().drain(..).collect();
+            let at = calls.iter().position(|c| c.0 == "issue").expect("the HBA was never told");
+            let l = m.log().last().unwrap().clone();
+            (calls[..at].to_vec(), calls[at + 1..].to_vec(), l)
+        };
+
+        CALLS.lock().unwrap().clear();
+        let data: Vec<u8> = (0..2 * SECTOR).map(|i| i as u8).collect();
+        assert_eq!(run(&hw, &data_cmd(HwOp::Write, 8, 2, &[&data])).0, HwStatus::Ok);
+        let (before, _, l) = split(&m);
+        let prdt_end = l.ctba as usize + 0x80 + 16 * l.prds.len();
+        assert!(covered(&before, "clean", l.hdr as usize, 32), "header: {before:?}");
+        assert!(covered(&before, "clean", l.ctba as usize, prdt_end - l.ctba as usize), "table: {before:?}");
+        for &(pa, len) in &l.prds {
+            assert!(covered(&before, "clean", pa as usize, len), "write data: {before:?}");
+        }
+
+        CALLS.lock().unwrap().clear();
+        let (st, got) = read(&hw, 8, 2);
+        assert_eq!((st, got), (HwStatus::Ok, data));
+        let (before, after, l) = split(&m);
+        assert!(covered(&before, "clean", l.hdr as usize, 32), "header: {before:?}");
+        for &(pa, len) in &l.prds {
+            assert!(covered(&before, "flush", pa as usize, len), "read pages before: {before:?}");
+            assert!(covered(&after, "flush", pa as usize, len), "read pages after: {after:?}");
+        }
+        assert!(covered(&after, "flush", l.hdr as usize, 32), "the byte count: {after:?}");
+        expect(&m, 0);
+    }
 }
 
 /// **Discriminates.** The reset compares the whole IDENTIFY record, not

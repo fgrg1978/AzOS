@@ -124,6 +124,7 @@ ahci-flush-lie-canary = []
 ahci-free-unstopped-canary = []
 ahci-tfd-first-canary = []
 ahci-irq-in-reset-canary = []
+ahci-no-sync-canary = []
 # S2 canary: the pipelined ADS1115 read is the blocking one again.
 ads1115-pipeline-canary = []
 # S2 canary: an ADS1115 unit runs outside the device queue.

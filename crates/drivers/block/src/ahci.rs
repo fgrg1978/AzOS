@@ -100,9 +100,15 @@
 //!   drain as a flush does. A disk that aborts it has no TRIM after all
 //!   ([`HwStatus::Unsupported`]: FAT32 stops asking until the next mount).
 //!
-//! DMA coherence is assumed (the PCs this driver is for), as for NVMe.
+//! DMA coherence is the controller's DMA domain's answer (`DmaDomain::coherent`,
+//! as for NVMe): where the domain is not coherent the command list, the
+//! tables, the staging pages and the internal buffer are written back before
+//! `PxCI` is written and dropped from the CPU's caches around what the HBA
+//! writes (the header's byte count, a read's data, IDENTIFY and the NCQ error
+//! log).
 
 use crate::queue::{Claim, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, HW_TAGS_MAX};
+use azos_dma::{Direction, DmaDomain};
 use azos_drvkit::Mmio;
 use azos_drv_api::block::{DeviceWait, StallClock, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Recovery, Verdict};
@@ -678,13 +684,37 @@ impl azos_dma::PageSource for Pmm {
 
 /// One zeroed page the controller can reach (`mask`: the highest address its
 /// DMA gets to): `(CPU address, bus address)`.
-fn alloc_page(mask: u64) -> Option<(usize, u64)> {
+fn alloc_page(dma: &dyn DmaDomain, mask: u64) -> Option<(usize, u64)> {
     let pa = azos_dma::alloc_below(&Pmm, mask, PAGE).ok()?;
     let va = azos_mm::addr::phys_to_virt(pa as usize);
     // SAFETY: a page the allocator just handed out, mapped in the kernel's
     // direct map; nothing else refers to it.
     unsafe { core::ptr::write_bytes(va as *mut u8, 0, PAGE) };
+    // The zeroes reach RAM and no line of the page stays dirty in the cache:
+    // one evicted later would overwrite what the HBA wrote.
+    sync_for_device(dma, va, PAGE, Direction::Bidirectional);
     Some((va, pa))
+}
+
+/// Hand `[va, va + len)` of one of the driver's pages to the HBA for a
+/// transfer of `dir` (written back, and dropped when the HBA writes it); a
+/// no-op for a coherent domain.
+fn sync_for_device(dma: &dyn DmaDomain, va: usize, len: usize, dir: Direction) {
+    if cfg!(feature = "ahci-no-sync-canary") {
+        return;
+    }
+    // SAFETY: every caller passes a range of a page `alloc_page` took, mapped
+    // in the direct map for as long as the driver is up.
+    unsafe { azos_dma::cache::sync_for_device(dma, va, len, dir) }
+}
+
+/// Take `[va, va + len)` back from the HBA after a transfer of `dir`.
+fn sync_for_cpu(dma: &dyn DmaDomain, va: usize, len: usize, dir: Direction) {
+    if cfg!(feature = "ahci-no-sync-canary") {
+        return;
+    }
+    // SAFETY: as `sync_for_device`.
+    unsafe { azos_dma::cache::sync_for_cpu(dma, va, len, dir) }
 }
 
 fn free_page(pa: u64) {
@@ -836,6 +866,7 @@ pub struct Ahci<R: Mmio> {
     slots: usize,
     ncq: bool,
     irq: bool,
+    dma: &'static dyn DmaDomain,
     /// The first page: command list, received FIS, the internal command, the
     /// first command tables.
     cl_va: usize,
@@ -884,8 +915,10 @@ impl<R: Mmio> Ahci<R> {
 
     /// Bring the HBA behind `r` up with the first ATA disk it has. `dma_mask`
     /// is the highest bus address the controller reaches (`u64::MAX`: no
-    /// limit); `irq`: its MSI is routed, so interrupts are enabled in the HBA.
-    pub fn attach(r: R, dma_mask: u64, irq: bool, b: Budgets) -> Result<Self, AhciError> {
+    /// limit); `dma`: the controller's DMA domain, which says whether its DMA
+    /// is coherent with the CPU's caches; `irq`: its MSI is routed, so
+    /// interrupts are enabled in the HBA.
+    pub fn attach(r: R, dma_mask: u64, dma: &'static dyn DmaDomain, irq: bool, b: Budgets) -> Result<Self, AhciError> {
         // The HBA speaks AHCI, not the legacy register set.
         r.write32(REG_GHC, r.read32(REG_GHC) | GHC_AE);
         bios_handoff(&r, &b)?;
@@ -903,7 +936,7 @@ impl<R: Mmio> Ahci<R> {
         // looked at: a device's signature reaches the port only through the
         // received-FIS area, so a port is probed with its command list and
         // FIS area in place and the FIS receiver on.
-        let (cl_va, cl_pa) = alloc_page(mask).ok_or(AhciError::NoMemory)?;
+        let (cl_va, cl_pa) = alloc_page(dma, mask).ok_or(AhciError::NoMemory)?;
 
         // The first port with an ATA disk behind it (one at a time: every
         // probed port leaves its engine stopped, and the winner's structures
@@ -945,6 +978,7 @@ impl<R: Mmio> Ahci<R> {
             slots: 0,
             ncq: false,
             irq,
+            dma,
             cl_va,
             cl_pa,
             ct_page_pa: [0; CT_PAGES],
@@ -1080,7 +1114,7 @@ impl<R: Mmio> Ahci<R> {
             } else {
                 let (page, at) = ((k - CT_FIRST) / CT_PER_PAGE, (k - CT_FIRST) % CT_PER_PAGE);
                 if at == 0 {
-                    match alloc_page(mask) {
+                    match alloc_page(self.dma, mask) {
                         Some((_, pa)) => self.ct_page_pa[page] = pa,
                         None => return k,
                     }
@@ -1089,7 +1123,7 @@ impl<R: Mmio> Ahci<R> {
                 (azos_mm::addr::phys_to_virt(pa as usize), pa)
             };
             for i in 0..XFER_PAGES {
-                match alloc_page(mask) {
+                match alloc_page(self.dma, mask) {
                     Some((va, pa)) => {
                         self.bounce_va[k][i] = va;
                         self.bounce_pa[k][i] = pa;
@@ -1140,8 +1174,7 @@ impl<R: Mmio> Ahci<R> {
     fn exec_polled(&self, fis: &[u8; 20], timeout_us: u64) -> Result<(), AhciError> {
         self.build_internal(fis);
         let p = self.port_regs();
-        azos_dma::order::io_wmb();
-        p.wr(P_CI, 1);
+        self.issue_internal();
         let deadline = deadline_after_us(timeout_us);
         loop {
             if p.rd(P_IS) & IS_FATAL != 0 {
@@ -1149,6 +1182,7 @@ impl<R: Mmio> Ahci<R> {
             }
             if p.rd(P_CI) & 1 == 0 {
                 fence(Ordering::Acquire);
+                self.internal_for_cpu();
                 if p.rd(P_TFD) & (TFD_ERR | TFD_DF) != 0 {
                     return Err(AhciError::Identify("the disk refused the command"));
                 }
@@ -1190,6 +1224,51 @@ impl<R: Mmio> Ahci<R> {
             put32(ct + CT_PRDT + 4 * j, *d);
         }
         self.put_header(0, cmd_header(false, 1, self.cl_pa + IT_OFF as u64));
+    }
+
+    /// The internal command built by [`Ahci::build_internal`] goes to the HBA:
+    /// its header, table and buffer written back, then `PxCI`.
+    fn issue_internal(&self) {
+        let dma = self.dma;
+        sync_for_device(dma, self.cl_va + CL_OFF, HDR_BYTES, Direction::ToDevice);
+        sync_for_device(dma, self.cl_va + IT_OFF, CT_PRDT + PRD_BYTES, Direction::ToDevice);
+        sync_for_device(dma, self.cl_va + IB_OFF, SECTOR_SIZE, Direction::FromDevice);
+        azos_dma::order::io_wmb();
+        self.port_regs().wr(P_CI, 1);
+    }
+
+    /// The internal command is over: its header (the byte count) and buffer
+    /// are what the HBA wrote.
+    fn internal_for_cpu(&self) {
+        sync_for_cpu(self.dma, self.cl_va + CL_OFF, HDR_BYTES, Direction::FromDevice);
+        sync_for_cpu(self.dma, self.cl_va + IB_OFF, SECTOR_SIZE, Direction::FromDevice);
+    }
+
+    /// Slot `k`'s command `c` goes to the HBA: header and table written back,
+    /// the data of a write written back and the pages of a read dropped from
+    /// the cache (a dirty line evicted over the HBA's data would undo it).
+    fn slot_for_device(&self, k: usize, c: &Cmd) {
+        let dma = self.dma;
+        sync_for_device(dma, self.cl_va + CL_OFF + k * HDR_BYTES, HDR_BYTES, Direction::ToDevice);
+        sync_for_device(dma, self.ct_va[k], CT_PRDT + c.prdtl as usize * PRD_BYTES, Direction::ToDevice);
+        let dir = if c.write { Direction::ToDevice } else { Direction::FromDevice };
+        for i in 0..(c.bytes as usize).div_ceil(PAGE) {
+            sync_for_device(dma, self.bounce_va[k][i], (c.bytes as usize - i * PAGE).min(PAGE), dir);
+        }
+    }
+
+    /// Slot `k`'s command `c` is over: the byte count the HBA wrote into its
+    /// header (a command that is not queued) and, for a read, the data.
+    fn slot_for_cpu(&self, k: usize, c: &Cmd) {
+        let dma = self.dma;
+        if !c.queued {
+            sync_for_cpu(dma, self.cl_va + CL_OFF + k * HDR_BYTES, HDR_BYTES, Direction::FromDevice);
+        }
+        if !c.write {
+            for i in 0..(c.bytes as usize).div_ceil(PAGE) {
+                sync_for_cpu(dma, self.bounce_va[k][i], (c.bytes as usize - i * PAGE).min(PAGE), Direction::FromDevice);
+            }
+        }
     }
 
     /// Slot `k`'s command table: the FIS, and a PRDT of `bytes` over its
@@ -1522,6 +1601,7 @@ impl<R: Mmio> Ahci<R> {
             st.deadline[k] = deadline_after_us(c.budget_us);
             st.armed &= !bit;
             let p = self.port_regs();
+            self.slot_for_device(k, &c);
             azos_dma::order::io_wmb();
             if c.queued {
                 // The slot's `PxSACT` bit before its `PxCI` bit (AHCI 1.3
@@ -1567,6 +1647,9 @@ impl<R: Mmio> Ahci<R> {
             let fin = st.queued & !p.rd(P_SACT);
             if fin != 0 {
                 fence(Ordering::Acquire);
+                for k in bits(fin) {
+                    self.slot_for_cpu(k, &st.cmd[k]);
+                }
                 self.count_ok(st, fin);
                 st.end(fin, HwStatus::Ok);
                 st.queued &= !fin;
@@ -1617,6 +1700,7 @@ impl<R: Mmio> Ahci<R> {
             fence(Ordering::Acquire);
             let k = st.single.trailing_zeros() as usize;
             let c = st.cmd[k];
+            self.slot_for_cpu(k, &c);
             let status = if tfd & (TFD_ERR | TFD_DF) != 0 {
                 azos_drv_sys::kerr!("[AHCI] port {}: command ended with task file {:#06x}", self.port, tfd & 0xFFFF);
                 if c.optional && (tfd >> 8) & ATA_ERR_ABRT != 0 { HwStatus::Unsupported } else { HwStatus::Io }
@@ -1659,8 +1743,7 @@ impl<R: Mmio> Ahci<R> {
         self.build_internal(&read_log_fis(LOG_NCQ_ERROR, 1));
         self.watch(st);
         st.log = Some(LogRead { held, deadline: deadline_after_us(self.b.identify_us), credit: self.stall.credit() });
-        azos_dma::order::io_wmb();
-        self.port_regs().wr(P_CI, 1);
+        self.issue_internal();
     }
 
     /// The NCQ error log's READ LOG EXT: once it is over, the command the log
@@ -1675,6 +1758,10 @@ impl<R: Mmio> Ahci<R> {
         let ci = p.rd(P_CI);
         let tfd = p.rd(P_TFD);
         let over = ci & 1 == 0;
+        if over {
+            fence(Ordering::Acquire);
+            self.internal_for_cpu();
+        }
         if ev & IS_FATAL != 0 || (over && (tfd & (TFD_ERR | TFD_DF) != 0 || get32(self.cl_va + CL_OFF + 4) as usize != SECTOR_SIZE)) {
             st.log = None;
             azos_drv_sys::kerr!("[AHCI] port {}: NCQ error, and its log could not be read (task file {:#06x}): {} command(s) failed",
@@ -2076,9 +2163,11 @@ static TOKEN: AtomicU32 = AtomicU32::new(u32::MAX);
 /// highest physical address the controller's DMA reaches (the hardware bus's
 /// record of the device, `u64::MAX` for none); `msi_token` the number the
 /// interrupt path will pass to [`msi_irq`] for the controller's MSI, `None`
-/// where the machine routes none (the controller is polled).
+/// where the machine routes none (the controller is polled). `requester_id`:
+/// the function's PCI requester ID, which names its DMA domain (whether its
+/// DMA is coherent with the CPU's caches).
 #[cfg(feature = "ahci")]
-pub fn attach(abar: usize, dma_mask: u64, msi_token: Option<u32>) -> Result<(), AhciError> {
+pub fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_token: Option<u32>) -> Result<(), AhciError> {
     if crate::queue::bound().is_some() || CLAIMED.swap(true, Ordering::AcqRel) {
         return Err(AhciError::Taken);
     }
@@ -2087,7 +2176,11 @@ pub fn attach(abar: usize, dma_mask: u64, msi_token: Option<u32>) -> Result<(), 
     // SAFETY: `abar` is the HBA's ABAR, mapped by the kernel's PCI bring-up;
     // every register offset the driver names is inside the window.
     let window = unsafe { azos_drvkit::Window::new(abar) };
-    match Ahci::attach(window, dma_mask, msi_token.is_some(), Budgets::DEFAULT) {
+    let dma = azos_dma::registry::domain_for(requester_id);
+    if !dma.coherent() {
+        azos_drv_sys::kprintln!("[AHCI] DMA is not cache-coherent: the command structures and staging pages are synced around every command");
+    }
+    match Ahci::attach(window, dma_mask, dma, msi_token.is_some(), Budgets::DEFAULT) {
         Ok(a) => {
             // SAFETY: `CLAIMED` makes this the only write, and `UP` is
             // published after it; every reader checks `UP` first.
