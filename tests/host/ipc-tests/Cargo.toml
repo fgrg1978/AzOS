@@ -96,6 +96,8 @@ port-revoke-canary = []
 # `crates/core/ipc/src/port.rs`'s doorbell canary: no wake reaches a doorbell
 # source (`a_doorbell_reaches_the_ports_bound_to_its_word` goes red).
 port-doorbell-canary = []
+# Gate canary (ipc-tests `port`): a Domain's end is queued on the port's bounded queue, where a full one drops it, not kept in the binding's slot.
+domain-gone-queued-canary = []
 # `port.rs`'s doorbell accounting canaries: a freed doorbell leaves its count
 # in the filter (`a_freed_doorbell_leaves_the_filter_with_nothing_to_look_up`),
 # and the machine shares one port's worth of doorbells

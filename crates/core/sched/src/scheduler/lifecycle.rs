@@ -1632,6 +1632,7 @@ unsafe fn member_exit(idx: usize, tid: u32, lead: u32, code: i32) -> ! {
             f(tid);
         }
     }
+    crate::domain::end_member(task_domain(idx), code);
     // Off the shared root, never destroying it: a slot reused with
     // `aspace` still set would tear the group's address space down
     // (K-C22(B)).
@@ -1832,6 +1833,10 @@ pub fn task_exit_with_code(code: i32) -> ! {
             let t_ph = crate::prof::t();
             note_exit(idx, code);
             crate::prof::add(14, t_ph);
+            // The process's end is told to the ports bound to its Domain after its
+            // exit notice, so a watcher that wakes finds the exit to reap, and in
+            // the task's own context (a wake is not safe where the slot is reaped).
+            crate::domain::end_member(task_domain(idx), code);
 
             // the wait graph forgets the task here, with interrupts on.
             classes::on_task_exit(idx);

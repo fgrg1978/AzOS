@@ -14277,6 +14277,22 @@ host_job domain_host_canary_row "domain cap: no generation check canary" syscall
     a_handle_does_not_outlive_its_domain_or_name_the_next
 host_job domain_host_canary_row "domain cap: alert any domain canary" syscall-tests alert-any-domain-canary \
     an_alert_needs_write_on_the_domain_handle
+# The death notice: the hook, the slot, the handle's revoke and the bind, each with its option on and off.
+host_job domain_host_row "domain death: hook, DOMAIN_DEATH_NOTICE on" sched-wake-tests on domain_death::
+host_job domain_host_row "domain death: hook, DOMAIN_DEATH_NOTICE off" sched-wake-tests death-off domain_death::
+host_job domain_host_canary_row "domain death: thread exit notice canary" sched-wake-tests death-notice-on-thread-exit-canary \
+    a_domains_end_is_told_once_and_a_threads_exit_is_not
+host_job domain_host_row "domain death: port slot, DOMAIN_DEATH_NOTICE on" ipc-tests on port::tests::a_domain
+host_job domain_host_row "domain death: port slot, DOMAIN_DEATH_NOTICE off" ipc-tests death-off port::tests::a_domain
+host_job domain_host_canary_row "domain death: queued notice canary" ipc-tests domain-gone-queued-canary \
+    a_domains_end_is_one_event_in_the_bindings_slot_that_a_full_queue_cannot_drop
+host_job domain_host_canary_row "domain death: binding survives revoke canary" ipc-tests port-revoke-canary \
+    a_domain_binding_dies_with_the_handle_that_bound_it
+host_job domain_host_row "domain death: PORT_BIND source, DOMAIN_DEATH_NOTICE on" syscall-tests on a_domain_bind_reports
+host_job domain_host_row "domain death: PORT_BIND source, DOMAIN_DEATH_NOTICE off" syscall-tests death-off a_domain_bind_reports
+host_job domain_host_row "domain death: PORT_BIND source, DOMAIN_CAP off" syscall-tests cap-off a_domain_bind_reports
+host_job domain_host_canary_row "domain death: bind ignores option canary" syscall-tests domain-bind-ignores-option-canary \
+    a_domain_bind_reports_the_domains_end_once_and_follows_its_handle death-off
 host_job zpool_host_canary_row "aspace: late store key canary" as-key-no-gen-canary \
     a_store_that_outlives_its_space_leaves_the_next_space_page_alone
 # A private anonymous page's state is its object's slot and its leaf a cache of

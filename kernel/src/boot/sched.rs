@@ -123,6 +123,10 @@ pub(crate) fn install_sched_hooks() {
     azos_sched::set_task_exec_hook(azos_ipc::memobj::memobj_exec);
     // An exec keeps the frames the Domain's MemObjs and io_rings hold in its budget.
     azos_sched::domain::set_retained_hook(azos_ipc::exec_retained_pages);
+    // A Domain's end is told to the ports bound to it (`PORT_SRC_DOMAIN`).
+    if azos_limits::DOMAIN_DEATH_NOTICE {
+        azos_sched::domain::set_death_hook(azos_ipc::port::port_domain_gone);
+    }
     // What must wait for the dying task's address space to
     // go — the driver supervisor's wake.
     azos_sched::set_task_exit_late_hook(crate::drv_supervisor::exit_after_teardown);

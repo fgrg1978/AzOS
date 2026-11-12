@@ -17,7 +17,8 @@ use crate::ipc_handlers::*;
 use azos_abi::cap::{CapHandle, CapKind, CapPerms, ty, CapType};
 use azos_abi::error::Errno;
 use azos_abi::syscall_nr::{
-    SCHEDCTL_CLASS_RT, PORT_BIND_F_REMOVE, PORT_SRC_CALLS, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER,
+    SCHEDCTL_CLASS_RT, PORT_BIND_F_REMOVE, PORT_SRC_CALLS, PORT_SRC_CAPS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT,
+    PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER,
 };
 use azos_arch_api::PagePerms;
 use azos_ipc::cap::objref::PORT;
@@ -795,7 +796,8 @@ fn a_typed_bind_refuses_in_its_documented_order() {
     assert_eq!(sys_port_bind_typed(0, PORT_SRC_ENDPOINT, irq, 1, 0), errno(Errno::ECAPSTALE), "a forged port handle first");
     assert_eq!(sys_port_bind_typed(ro_port, PORT_SRC_RING, irq, 1, 0), errno(Errno::ECAPPERMS), "a READ-only port");
     assert_eq!(sys_port_bind_typed(irq, PORT_SRC_RING, irq, 1, 0), errno(Errno::ECAPKIND), "an IRQ handle as the port");
-    assert_eq!(sys_port_bind_typed(port, PORT_SRC_DOORBELL + 1, irq, 1, 0), errno(Errno::EINVAL), "an unknown source type");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CAPS + 1, irq, 1, 0), errno(Errno::EINVAL), "an unknown source type");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CAPS, irq, 1, 0), errno(Errno::EINVAL), "the revocation notices have no source yet");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_RING, irq, 1, 4), errno(Errno::EINVAL), "an offset is a doorbell's");
     assert_eq!(sys_port_bind_typed(port, u64::MAX, irq, 1, 0), errno(Errno::EINVAL));
     // A ring and an endpoint take their own capability, a
@@ -805,6 +807,9 @@ fn a_typed_bind_refuses_in_its_documented_order() {
     let mut typed_sources = vec![PORT_SRC_RING, PORT_SRC_ENDPOINT, PORT_SRC_CALLS];
     if azos_limits::FUTEX_SHARED {
         typed_sources.push(PORT_SRC_DOORBELL);
+    }
+    if azos_limits::DOMAIN_DEATH_NOTICE {
+        typed_sources.push(PORT_SRC_DOMAIN);
     }
     for typed in typed_sources {
         assert_eq!(sys_port_bind_typed(port, typed, 0, 1, 0), errno(Errno::ECAPSTALE), "source type {typed}, forged");
@@ -872,6 +877,72 @@ fn a_pressure_bind_stores_the_port_on_the_callers_domain() {
     let now = domain::pressure_port(key).unwrap();
     assert!(domain::clear_pressure_port(key, |b| *b == now));
     domain::leave(key);
+}
+
+/// **A child Domain's end is a port source (`PORT_SRC_DOMAIN`):** the bind takes
+/// a `Cap<Domain>` with `READ` to a live Domain, reports one `SOURCE_GONE`
+/// (`EPEERDIED`, the exit code as `source_id`) when its last member ends and
+/// none for a thread's exit, and can be removed by its key. Without Kconfig DOMAIN_DEATH_NOTICE the bind is
+/// `-EINVAL`.
+///
+/// **Canaries.** `domain-bind-ignores-option-canary` (the off row): the bind is
+/// known whatever the option says. `death-notice-on-thread-exit-canary`
+/// (sched-wake-tests) and `domain-gone-queued-canary` (ipc-tests) cover the
+/// hook and the slot.
+#[test]
+fn a_domain_bind_reports_the_domains_end_once_and_follows_its_handle() {
+    use azos_ipc::cap::targets::Domain as DomainCap;
+    use azos_sched::domain;
+    use azos_ipc::port::port_poll_ref;
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    let port = handle(sys_port_create_typed());
+    let r = resource_of::<Port>(a, port);
+    let cd = domain::create().unwrap();
+    let dom = held::<DomainCap>(a, CapPerms::READ, cd);
+    let bind = |h: u64, key: u64| sys_port_bind_typed(port, PORT_SRC_DOMAIN, h, key, 0);
+    if !azos_limits::DOMAIN_DEATH_NOTICE {
+        assert_eq!(bind(dom, 1), errno(Errno::EINVAL), "no death notice in this build");
+        domain::leave(cd);
+        return;
+    }
+    HOOK.call_once(|| domain::set_death_hook(azos_ipc::port::port_domain_gone));
+    let irq = held::<Irq>(a, CapPerms::READ, IRQ);
+    let write_only = held::<DomainCap>(a, CapPerms::WRITE, cd);
+    assert_eq!(bind(0, 1), errno(Errno::ECAPSTALE), "a forged handle");
+    assert_eq!(bind(irq, 1), errno(Errno::ECAPKIND), "an IRQ handle");
+    assert_eq!(bind(write_only, 1), errno(Errno::ECAPPERMS), "WRITE is not READ");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_DOMAIN, dom, 1, 4), errno(Errno::EINVAL), "an offset is a doorbell's");
+
+    assert_eq!(bind(dom, 0xD0), 0);
+    assert_eq!(port_poll_ref(r), Err(azos_ipc::port::PortCapError::Empty), "it lives");
+    assert!(domain::join(cd));
+    domain::end_member(cd, 9);
+    assert_eq!(port_poll_ref(r), Err(azos_ipc::port::PortCapError::Empty), "a thread's exit is not the Domain's end");
+    assert!(!domain::leave(cd));
+    domain::end_member(cd, 3);
+    let e = port_poll_ref(r).expect("the end");
+    assert_eq!(
+        (e.source_type, e.key, e.source_id, e.code),
+        (azos_ipc::port::PORT_EVENT_SOURCE_GONE, 0xD0, 3, Errno::EPEERDIED as u16)
+    );
+    assert_eq!(port_poll_ref(r), Err(azos_ipc::port::PortCapError::Empty), "once");
+    assert!(domain::leave(cd));
+    assert_eq!(bind(dom, 0xD1), errno(Errno::ECAPSTALE), "a handle to an ended Domain");
+
+    // Removal by key (the handle's revoke is `ipc-tests`: the capability event
+    // hook is one per process and another suite of this crate owns it).
+    let d2 = domain::create().unwrap();
+    assert_eq!(bind(held::<DomainCap>(a, CapPerms::READ, d2), 0xE2), 0);
+    let remove = PORT_SRC_DOMAIN | PORT_BIND_F_REMOVE;
+    assert_eq!(sys_port_bind_typed(port, remove, 0, 0xE2, 0), 0);
+    assert_eq!(sys_port_bind_typed(port, remove, 0, 0xE2, 0), errno(Errno::ENOENT));
+    domain::end_member(d2, 1);
+    domain::leave(d2);
+    assert_eq!(port_poll_ref(r), Err(azos_ipc::port::PortCapError::Empty), "a removed binding is silent");
 }
 
 // ═════════════════════════════════════════════════════════════════════════

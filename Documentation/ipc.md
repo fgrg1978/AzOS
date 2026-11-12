@@ -383,6 +383,8 @@ The port handle needs `WRITE`.
 | interrupt line | 7 | a `ty::IRQ` handle with `READ`, `w3` the CPU (`DEVICE_IRQ_CPU_ANY`: the kernel chooses); mask-until-ACK (`DEVICE_IRQ_ACK`); an `msi.<k>` slot replies its message in `a1`..`a3`; the image's profile must list the line's op class (`DRIVER` of a `Device`) too; remove unbinds the caller's line and posts `PORT_EVENT_SOURCE_GONE` (`EREVOKED`) | `PORT_EVENT_IRQ` (3) |
 | queued calls | 5 | a `Cap<Endpoint>` with `READ`, held by the serving task (`-EPERM` otherwise); one port per endpoint | `PORT_EVENT_CALLS` (9) |
 | doorbell | 6 | a `Cap<Shm>` with `READ`, `w3` the byte offset of a 4-aligned word in the region; only with Kconfig `FUTEX_SHARED` | `PORT_EVENT_DOORBELL` (10) |
+| child Domain's end | 8 | a `ty::DOMAIN` handle with `READ` to a live Domain; only with Kconfig `DOMAIN_DEATH_NOTICE` (a bind is `-EINVAL` otherwise); a revoked handle takes the binding | `PORT_EVENT_SOURCE_GONE` (6), code `EPEERDIED`, the exit code as `source_id`, once, when the last member ends |
+| revocation notices | 9 | taken for a later front (`CAP_REVOKE_NOTICES`); a bind is `-EINVAL` | none yet |
 
 Events from rings are edge-triggered and coalesced: one event stands for at
 least one completion since the last event, so the receiver drains the

@@ -75,6 +75,14 @@
 //!   level through [`port_queue_event_bound`], before it opens a storm of that
 //!   Domain. A full queue drops the newest.
 //!
+//! - **Domain** (`PORT_SRC_DOMAIN`): a slot with no `pending` bit, bound
+//!   through a `Cap<Domain>` with `READ` (a revoked or wiped handle takes the
+//!   binding with it, like every capability-made one). The last member of the
+//!   Domain to leave ([`port_domain_gone`], the sched crate's death hook) marks
+//!   every such slot gone with `EPEERDIED` and the exit code as the event's
+//!   `source_id`; a count of bindings keeps that to one atomic load when none
+//!   exists. Never dropped: the event rides in the slot.
+//!
 //! Queued (IRQ) events and table sources alternate when both are ready, so a
 //! storm on one class does not starve the other; the table is scanned
 //! round-robin from the slot after the last one delivered.
@@ -150,6 +158,10 @@ pub enum PortSourceKind {
     /// A doorbell word: a shm region's packed reference and the word's byte
     /// offset in it (the futex key `Key::Shared`).
     Doorbell { obj: u32, offset: u32 },
+    /// A child Domain's end, by its key (`azos_sched::domain::Key`: index and
+    /// generation): pending never, gone when its last member ends
+    /// ([`port_domain_gone`]).
+    Domain(u32),
 }
 
 impl PortSourceKind {
@@ -163,6 +175,8 @@ impl PortSourceKind {
             PortSourceKind::Endpoint(_) => PORT_EVENT_NO_SENDERS,
             PortSourceKind::Calls(_) => PORT_EVENT_CALLS,
             PortSourceKind::Doorbell { .. } => PORT_EVENT_DOORBELL,
+            // Its one event is the gone slot's: the source is no more.
+            PortSourceKind::Domain(_) => PORT_EVENT_SOURCE_GONE,
         }
     }
 }
@@ -270,6 +284,11 @@ const EMPTY_SRC: PortSource = PortSource {
 /// wipe (each task exit) — return without walking the table when no binding
 /// was made through a capability.
 static CAP_BOUND: AtomicUsize = AtomicUsize::new(0);
+
+/// Sources of kind [`PortSourceKind::Domain`], machine-wide; changed only with
+/// `PORTS` held. A Domain's end ([`port_domain_gone`]) returns on one load of
+/// it when no binding exists.
+static DOMAIN_BOUND: AtomicUsize = AtomicUsize::new(0);
 // `PortSource::binder` is a cap-table slot + 1 in a `u16`.
 const _: () = assert!(MAX_TASKS < u16::MAX as usize);
 
@@ -287,6 +306,9 @@ fn clear_port_locked(t: &mut PortTable, i: usize) {
     for s in 0..PORT_MAX_SOURCES {
         let kind = t[i].sources[s].kind;
         count_bell_locked(&mut t[i], kind, false);
+        if let PortSourceKind::Domain(_) = kind {
+            DOMAIN_BOUND.fetch_sub(1, Ordering::Relaxed);
+        }
     }
     // A live port gives its record back to the Domain it was charged to (atomic
     // subtractions, safe under the table lock).
@@ -783,6 +805,13 @@ fn insert_source_locked(port: &mut Port, kind: PortSourceKind, user_key: u64, ha
         CAP_BOUND.fetch_add(1, Ordering::Relaxed);
     }
     count_bell_locked(port, kind, true);
+    if let PortSourceKind::Domain(_) = kind {
+        DOMAIN_BOUND.fetch_add(1, Ordering::Relaxed);
+        // Before the binder looks at whether the Domain was told already
+        // (`azos_sched::domain::exit_code`): the exiting member stores that
+        // and then reads this count, as `count_bell_locked` orders a bell.
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
     Some(s)
 }
 
@@ -794,6 +823,9 @@ fn free_source_locked(port: &mut Port, s: usize) {
         }
         let kind = port.sources[s].kind;
         count_bell_locked(port, kind, false);
+        if let PortSourceKind::Domain(_) = kind {
+            DOMAIN_BOUND.fetch_sub(1, Ordering::Relaxed);
+        }
         port.sources[s] = EMPTY_SRC;
         port.source_count -= 1;
     }
@@ -886,6 +918,7 @@ pub fn port_cap_event(e: crate::cap_store::CapEvent) {
         Ring(u32),
         Endpoint(u32),
         Region(u32),
+        Domain(u32),
     }
     impl Object {
         fn names(self, k: PortSourceKind) -> bool {
@@ -893,6 +926,7 @@ pub fn port_cap_event(e: crate::cap_store::CapEvent) {
                 (Object::Ring(r), PortSourceKind::Ring(x)) => r == x,
                 (Object::Endpoint(r), PortSourceKind::Endpoint(x) | PortSourceKind::Calls(x)) => r == x,
                 (Object::Region(r), PortSourceKind::Doorbell { obj, .. }) => r == obj,
+                (Object::Domain(k), PortSourceKind::Domain(x)) => k == x,
                 _ => false,
             }
         }
@@ -901,6 +935,7 @@ pub fn port_cap_event(e: crate::cap_store::CapEvent) {
         ty::IORING => Some(Object::Ring(resource)),
         ty::ENDPOINT => Some(Object::Endpoint(resource)),
         ty::SHM => Some(Object::Region(resource)),
+        ty::DOMAIN => Some(Object::Domain(resource)),
         _ => None,
     };
     let tag = |slot: usize| (slot as u16).wrapping_add(1);
@@ -1147,6 +1182,85 @@ pub fn port_bind_doorbell(
     Ok(())
 }
 
+/// Bind the end of the Domain `domain` to the port `r` names, with `user_key`,
+/// through the capability `handle` held in cap-table slot `binder`: a slot of
+/// the port's own table. A Domain already bound to this port gets the new key
+/// and handle. `Stale` for another incarnation of the port, `Full` when the
+/// port's table has no room.
+pub fn port_bind_domain(
+    r: u32, domain: u32, handle: u32, user_key: u64, binder: Option<usize>,
+) -> Result<(), PortCapError> {
+    let kind = PortSourceKind::Domain(domain);
+    let binder = binder.map_or(0u16, |b| (b as u16).wrapping_add(1));
+    let mut t = PORTS.lock_irqsave();
+    let i = live_index(&t, r)?;
+    if let Some(s) = t[i].sources.iter().position(|src| src.kind == kind && src.gone == 0) {
+        let old = t[i].sources[s].binder;
+        if old != 0 && binder == 0 {
+            CAP_BOUND.fetch_sub(1, Ordering::Relaxed);
+        } else if old == 0 && binder != 0 {
+            CAP_BOUND.fetch_add(1, Ordering::Relaxed);
+        }
+        let src = &mut t[i].sources[s];
+        src.user_key = user_key;
+        src.handle = handle;
+        src.binder = binder;
+        return Ok(());
+    }
+    insert_source_locked(&mut t[i], kind, user_key, handle, binder).ok_or(PortCapError::Full)?;
+    Ok(())
+}
+
+/// The Domain `domain` has ended with exit code `code` (the sched crate's death
+/// hook): every port source bound to it is marked gone, `EPEERDIED`, with the
+/// code as the event's `source_id`, and its port's waiters are woken. Each
+/// binding reports once. One atomic load when no Domain is bound anywhere.
+/// Interrupt context is safe (`PORTS` is taken with interrupts masked and
+/// nothing sleeps). Canary `port-no-vanish`: nothing is marked.
+pub fn port_domain_gone(domain: u32, code: i32) {
+    if !azos_limits::DOMAIN_DEATH_NOTICE
+        || DOMAIN_BOUND.load(Ordering::Relaxed) == 0
+        || CANARY_NO_VANISH.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let kind = PortSourceKind::Domain(domain);
+    let mut from = 0;
+    loop {
+        let (r, woken) = {
+            let mut t = PORTS.lock_irqsave();
+            let Some(i) = (from..MAX_PORTS)
+                .find(|&i| t[i].active && t[i].sources.iter().any(|src| src.kind == kind && src.gone == 0))
+            else {
+                return;
+            };
+            from = i + 1;
+            let port = &mut t[i];
+            for s in 0..PORT_MAX_SOURCES {
+                let src = port.sources[s];
+                if src.kind != kind || src.gone != 0 {
+                    continue;
+                }
+                let epeerdied = azos_abi::error::Errno::EPEERDIED as u16;
+                if cfg!(feature = "domain-gone-queued-canary") {
+                    // The notice joins the bounded queue, where a full one drops it.
+                    let event = PortEvent {
+                        key: src.user_key, source_type: PORT_EVENT_SOURCE_GONE, source_id: code as u32,
+                        code: epeerdied, cpu: 0,
+                    };
+                    queue_locked(port, event);
+                    free_source_locked(port, s);
+                } else {
+                    port.sources[s].gone = epeerdied;
+                    port.sources[s].handle = code as u32;
+                }
+            }
+            (LAYOUT.pack(i as u32, t[i].generation), detach_waiters_locked(&mut t, i, WaiterState::Woken))
+        };
+        woken.wake(r);
+    }
+}
+
 /// Could a wake of a word of the region `obj` reach a doorbell? `false`: no
 /// doorbell names a region of its bucket, and a ring takes no lock.
 pub fn port_doorbell_bucket_live(obj: u32) -> bool {
@@ -1259,7 +1373,7 @@ fn take_source_locked(port: &mut Port, now_ns: u64) -> Option<PortEvent> {
             | PortSourceKind::Calls(_)
             | PortSourceKind::Doorbell { .. } => src.pending,
             PortSourceKind::Timer(d) => d <= now_ns,
-            PortSourceKind::Irq(_) | PortSourceKind::None => false,
+            PortSourceKind::Irq(_) | PortSourceKind::Domain(_) | PortSourceKind::None => false,
         };
         if !ready {
             continue;
@@ -1831,6 +1945,7 @@ pub fn port_destroy_cap(
 pub fn __port_reset_for_tests() {
     let mut ports = PORTS.lock_irqsave();
     CAP_BOUND.store(0, Ordering::Relaxed);
+    DOMAIN_BOUND.store(0, Ordering::Relaxed);
     for i in 0..MAX_PORTS {
         ports[i] = Port::empty();
         ports.next_gen[i] = 1;
@@ -3150,5 +3265,80 @@ mod tests {
         });
         port_ring_doorbell(0x0066, 0);
         assert_eq!(port_poll_ref(r), Err(PortCapError::Empty));
+    }
+
+    /// A Domain's end is one event in the binding's own slot: the key it was
+    /// bound with, the exit code as `source_id`, `EPEERDIED`; it is not lost to
+    /// a full queue of other events and it is reported once. Without Kconfig
+    /// DOMAIN_DEATH_NOTICE nothing reports. **Canary** `domain-gone-queued-canary`:
+    /// the notice joins the bounded queue and a full one drops it.
+    #[test]
+    fn a_domains_end_is_one_event_in_the_bindings_slot_that_a_full_queue_cannot_drop() {
+        let _g = setup();
+        let r = port_create_ref(1).unwrap();
+        let dom = 0x0007_0003;
+        port_bind_domain(r, dom, 5, 0xD0, None).unwrap();
+        {
+            let mut t = PORTS.lock_irqsave();
+            let i = live_index(&t, r).unwrap();
+            for n in 0..PORT_MAX_SOURCES {
+                queue_locked(&mut t[i], PortEvent { key: n as u64, source_type: PORT_EVENT_IRQ, source_id: 0, code: 0, cpu: 0 });
+            }
+        }
+        port_domain_gone(dom, 3);
+        let mut taken = Vec::new();
+        while let Ok(e) = port_poll_ref(r) {
+            taken.push(e);
+        }
+        let gone: Vec<_> = taken.iter().filter(|e| e.source_type == PORT_EVENT_SOURCE_GONE).collect();
+        if !azos_limits::DOMAIN_DEATH_NOTICE {
+            assert!(gone.is_empty(), "no death notice in this build");
+            return;
+        }
+        assert_eq!(taken.len(), PORT_MAX_SOURCES + 1, "the full queue and the notice");
+        assert_eq!(gone.len(), 1);
+        assert_eq!((gone[0].key, gone[0].source_id, gone[0].code), (0xD0, 3, azos_abi::error::Errno::EPEERDIED as u16));
+        port_domain_gone(dom, 4);
+        assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "one end, one event");
+    }
+
+    /// The end of a Domain reaches every port bound to it and no port bound to
+    /// another Domain.
+    #[test]
+    fn a_domains_end_reaches_every_port_bound_to_it_and_no_other() {
+        if !azos_limits::DOMAIN_DEATH_NOTICE {
+            return;
+        }
+        let _g = setup();
+        let (a, b, c) = (port_create_ref(1).unwrap(), port_create_ref(2).unwrap(), port_create_ref(3).unwrap());
+        port_bind_domain(a, 0x0001_0001, 1, 0xA, None).unwrap();
+        port_bind_domain(b, 0x0001_0001, 1, 0xB, None).unwrap();
+        port_bind_domain(c, 0x0002_0001, 1, 0xC, None).unwrap();
+        port_domain_gone(0x0001_0001, -9);
+        let (ea, eb) = (port_poll_ref(a).unwrap(), port_poll_ref(b).unwrap());
+        assert_eq!((ea.key, ea.source_id), (0xA, (-9i32) as u32));
+        assert_eq!(eb.key, 0xB);
+        assert_eq!(port_poll_ref(c), Err(PortCapError::Empty), "another Domain's port hears nothing");
+    }
+
+    /// A revoked Domain handle takes its binding with it, and the count that
+    /// keeps a Domain's end to one load goes back to what it was. **Canary**
+    /// `port-revoke-canary`: nothing follows or dies with the capability.
+    #[test]
+    fn a_domain_binding_dies_with_the_handle_that_bound_it() {
+        let _g = setup();
+        let before = DOMAIN_BOUND.load(Ordering::Relaxed);
+        let r = port_create_ref(1).unwrap();
+        port_bind_domain(r, 0x0009_0001, 1, 0xE, Some(7)).unwrap();
+        assert_eq!(DOMAIN_BOUND.load(Ordering::Relaxed), before + 1);
+        port_cap_event(crate::cap_store::CapEvent::Revoked {
+            slot: 7,
+            kind: ty::DOMAIN,
+            perms: CapPerms::READ,
+            resource: 0x0009_0001,
+        });
+        port_domain_gone(0x0009_0001, 0);
+        assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "nobody is told what nobody watches");
+        assert_eq!(DOMAIN_BOUND.load(Ordering::Relaxed), before, "and the count is exact");
     }
 }

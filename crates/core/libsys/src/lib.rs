@@ -2581,8 +2581,8 @@ fn console_cap() -> isize {
 pub use azos_abi::syscall_nr::{
     PORT_EVENT_CALLS, PORT_EVENT_CALL_NOTICE, PORT_EVENT_CODE_OFFSET, PORT_EVENT_DOORBELL, PORT_EVENT_IRQ,
     PORT_EVENT_NO_SENDERS, PORT_EVENT_RING, PORT_EVENT_PRESSURE, PORT_EVENT_SOURCE_GONE, PORT_EVENT_TIMER,
-    PORT_SRC_CALLS, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_IRQ, PORT_SRC_PRESSURE, PORT_SRC_RING,
-    PORT_SRC_TIMER,
+    PORT_SRC_CALLS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_IRQ, PORT_SRC_PRESSURE,
+    PORT_SRC_RING, PORT_SRC_TIMER,
 };
 /// [`port_bind_typed`] flag, or-ed into the source type: remove the sources
 /// of that type bound with the key instead of binding one.
@@ -3192,6 +3192,16 @@ pub fn port_poll_typed(cap: u32, out: &mut [u8]) -> isize {
 /// The full contract is `azos_abi::syscall_nr::PORT_BIND`'s.
 pub fn port_bind_typed(port: u32, source_type: u64, source_cap: u32, key: u64) -> isize {
     invoke(port, invoke_abi::PORT_BIND, [source_type, source_cap as u64, key, 0]).0
+}
+
+/// Have the port behind `port` report the end of the child Domain `domain` (a
+/// `ty::DOMAIN` handle with `READ`, `PORT_BIND` with [`PORT_SRC_DOMAIN`]): one
+/// [`PORT_EVENT_SOURCE_GONE`] event with `key`, code `EPEERDIED` and the Domain's
+/// exit code as the event's `source_id`, when its last member ends. 0, or
+/// [`port_bind_typed`]'s refusals (`-EINVAL` when the build has no death
+/// notice, `-ECAPSTALE` for a Domain that has ended).
+pub fn port_bind_domain(port: u32, domain: u32, key: u64) -> isize {
+    port_bind_typed(port, PORT_SRC_DOMAIN, domain, key)
 }
 
 /// Have the port behind `port` report the calls queued on the endpoint

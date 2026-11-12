@@ -50,6 +50,8 @@ spec-replay-holder-canary = []
 domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
 # `domain_cap.rs`'s: `SYS_ALERT` does not ask the Domain handle for `WRITE` (`an_alert_needs_write_on_the_domain_handle` goes red).
 alert-any-domain-canary = []
+# Gate canary (syscall-tests `typed_ipc`): `PORT_BIND` knows `PORT_SRC_DOMAIN` whether or not Kconfig DOMAIN_DEATH_NOTICE is on.
+domain-bind-ignores-option-canary = []
 ring3-reuse-canary = ["azos_dma/ring3-reuse-canary"]
 # `dma_bind.rs`'s canary: a device no IOMMU confines is given memory anyway
 # (`an_unconfined_device_is_refused_without_the_acceptance` goes red).

@@ -64,12 +64,39 @@ const PATH_MAX: usize = tree::DIR_MAX + 1 + 12 + 1;
 /// The manager's kernel: the Domain handle of each child it started and has not
 /// seen end, by TID (`SYS_ALERT` stops a Domain, not a TID).
 struct Kernel {
-    held: [(u32, u32); MAX_COMPONENTS],
+    /// `(tid, handle, the port reports its end)`.
+    held: [(u32, u32, bool); MAX_COMPONENTS],
+    /// A port the children's ends are reported on (0: none, or no build that
+    /// reports them): the loop sleeps on it, so an exit is seen when it
+    /// happens and not at the next poll.
+    port: u32,
+    /// Children whose end the port was bound to report.
+    watched: u32,
 }
 
 impl Kernel {
     const fn new() -> Self {
-        Self { held: [(0, 0); MAX_COMPONENTS] }
+        Self { held: [(0, 0, false); MAX_COMPONENTS], port: 0, watched: 0 }
+    }
+
+    /// Open the port the ends are reported on; without one the loop polls.
+    fn open_port(&mut self) {
+        let p = sys::port_create_typed();
+        if p > 0 {
+            self.port = p as u32;
+        }
+    }
+
+    /// Sleep until `until` (absolute, ns), or until a child's end is reported
+    /// when any is watched.
+    fn sleep_until(&mut self, until: u64) {
+        if self.port != 0 && self.watched != 0 {
+            let mut ev = [0u8; sys::PORT_EVENT_BYTES];
+            if sys::port_wait_until_typed(self.port, &mut ev, until) >= 0 {
+                return;
+            }
+        }
+        let _ = sys::sleep_until_ns(until);
     }
 
     /// Remember the handle of the child `tid`; a full table keeps none, and
@@ -77,7 +104,9 @@ impl Kernel {
     fn hold(&mut self, tid: u32, handle: u32) {
         if handle != 0 {
             if let Some(slot) = self.held.iter_mut().find(|h| h.0 == 0) {
-                *slot = (tid, handle);
+                let watched = self.port != 0 && sys::port_bind_domain(self.port, handle, u64::from(tid)) == 0;
+                *slot = (tid, handle, watched);
+                self.watched += u32::from(watched);
             }
         }
     }
@@ -86,7 +115,8 @@ impl Kernel {
     fn release(&mut self, tid: u32) {
         if let Some(slot) = self.held.iter_mut().find(|h| h.0 == tid) {
             let _ = sys::close_typed(slot.1);
-            *slot = (0, 0);
+            self.watched -= u32::from(slot.2);
+            *slot = (0, 0, false);
         }
     }
 }
@@ -188,7 +218,7 @@ impl Host for Kernel {
         // A signal number of 0 is refused (`EINVAL`) by `SYS_ALERT`, which
         // left every stop of a dependent undelivered; 9 is what a forced
         // stop is recorded as (exit code 137).
-        if let Some(&(_, handle)) = self.held.iter().find(|h| h.0 == tid) {
+        if let Some(&(_, handle, _)) = self.held.iter().find(|h| h.0 == tid) {
             let _ = sys::domain_alert(handle, sys::KILL_FORCE, SIGKILL, 0);
         }
     }
@@ -297,6 +327,7 @@ static PLAN: sys::Lock<Plan> = sys::Lock::new(Plan { rows: [None; MAX_COMPONENTS
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
     let mut host = Kernel::new();
+    host.open_port();
     // The one reference, for the life of the program.
     let plan = PLAN.lock().leak();
     let got = read_plan(plan);
@@ -341,6 +372,6 @@ fn main() -> ! {
         tree.tick(&mut host);
         let now = sys::vdso_now_ns();
         let until = tree.wake_at().map_or(now + POLL_NS, |t| t.clamp(now, now + POLL_NS));
-        let _ = sys::sleep_until_ns(until);
+        host.sleep_until(until);
     }
 }

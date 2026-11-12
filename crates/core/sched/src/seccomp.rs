@@ -787,17 +787,22 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // of a restarted component with `SYS_ALERT`, sleeps until the next restart
     // is due, writes one console line per start, restart or give-up, and
     // hands a give-up to the kernel (`DOMAIN_SUP_GIVE_UP`, which releases the
-    // row's held endpoints and records it). No
+    // row's held endpoints and records it), and sleeps on a port the children's
+    // Domain handles report their ends to (`DOMAIN_CREATE_PORT`, `PORT_BIND`,
+    // `SYS_PORT_WAIT`) so an exit is seen when it happens. No
     // device, network, file write or console-input call: it holds no
     // capability of its own; what a child may do is its own row.
     ImageProfile {
         image: "COMPMGR.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL,
-            SYS_SPAWN_EX, SYS_ALERT, SYS_YIELD,
+            SYS_SPAWN_EX, SYS_ALERT, SYS_YIELD, SYS_PORT_WAIT,
         ],
         audit: false,
-        ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_UPTIME, DOMAIN_WAIT, DOMAIN_SUP_GIVE_UP],
+        ops: inv_ops![
+            MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_UPTIME, DOMAIN_WAIT, DOMAIN_SUP_GIVE_UP, DOMAIN_CREATE_PORT,
+            PORT_BIND
+        ],
         ifaces: NO_IFACES,
     },
     // The user shell. The profile that lists

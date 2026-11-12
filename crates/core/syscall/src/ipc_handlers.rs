@@ -173,7 +173,8 @@ pub fn sys_port_destroy_typed(cap_raw: u64) -> i64 {
 
 /// Port source types in `SYS_PORT_BIND`'s (512) encoding, which 575 keeps.
 use azos_abi::syscall_nr::{
-    PORT_SRC_CALLS, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER,
+    PORT_SRC_CALLS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_PRESSURE, PORT_SRC_RING,
+    PORT_SRC_TIMER,
 };
 
 /// The time counter in nanoseconds: the clock a port's timer sources and
@@ -314,6 +315,9 @@ fn doorbell_word(offset: u64, bytes: u64) -> Option<u32> {
 ///   offset (4-aligned, inside the region; `port_bind_doorbell`). Every other
 ///   source takes `offset` 0.
 ///
+/// - 8: a child Domain's end (`PORT_SRC_DOMAIN`): a `Cap<Domain>` with `READ`
+///   whose Domain is live (`port_bind_domain`); reports once, when the last member
+///   ends, and the binding follows the handle (a revoke or a close drops it);
 /// - 7: an interrupt line (`PORT_SRC_IRQ`) is bound by the op's own arm
 ///   (`invoke::port_bind_irq`), which replies the message of an MSI slot;
 ///   it never reaches this function.
@@ -325,7 +329,8 @@ fn doorbell_word(offset: u64, bytes: u64) -> Option<u32> {
 /// In order:
 /// - `-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS` / `-EAGAIN` for the port
 ///   capability, recorded under `Port`;
-/// - `-EINVAL` for a source type above 6 or 0, or an unknown flag bit, or for
+/// - `-EINVAL` for a source type this build does not have (0, 9 and above,
+///   [`PORT_SRC_DOMAIN`] without Kconfig `DOMAIN_DEATH_NOTICE`), or an unknown flag bit, or for
 ///   [`PORT_SRC_PRESSURE`] with a source word other than `DOMAIN_SELF`, or an
 ///   `offset` that is not a doorbell's (not 0 for another source; for a
 ///   doorbell misaligned or past the region);
@@ -340,7 +345,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_abi::error::Errno;
     use azos_abi::syscall_nr::PORT_BIND_F_REMOVE;
-    use azos_ipc::cap::{targets::{Endpoint, IoRing, Port, Shm}, Cap, CapError};
+    use azos_ipc::cap::{targets::{Domain, Endpoint, IoRing, Port, Shm}, Cap, CapError};
     use azos_ipc::port::{self, PortCapError, PortSourceKind};
 
     enum Refusal {
@@ -353,6 +358,8 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         Endpoint(u32),
         Calls(u32),
         Doorbell(u32),
+        /// The key of a child Domain.
+        Domain(u32),
         Timer(u64),
         Pressure,
         Remove(u8),
@@ -375,6 +382,8 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             PORT_SRC_PRESSURE => azos_limits::MM_RECLAIM_COMPRESS,
             // A doorbell is a shared futex word: none without shared keys.
             PORT_SRC_DOORBELL => azos_sched::futex_table::SHARED,
+            // A child Domain's end: the death notice needs the handle for it.
+            PORT_SRC_DOMAIN => azos_limits::DOMAIN_DEATH_NOTICE || cfg!(feature = "domain-bind-ignores-option-canary"),
             _ => false,
         };
         if !known || flags & !PORT_BIND_F_REMOVE != 0 || (ty != PORT_SRC_DOORBELL && offset != 0) {
@@ -388,6 +397,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 PORT_SRC_CALLS => port::PORT_EVENT_CALLS,
                 PORT_SRC_DOORBELL => port::PORT_EVENT_DOORBELL,
                 PORT_SRC_PRESSURE => port::PORT_EVENT_PRESSURE,
+                PORT_SRC_DOMAIN => port::PORT_EVENT_SOURCE_GONE,
                 _ => return Err(Refusal::Errno(Errno::EINVAL)),
             };
             return Ok((r, Source::Remove(ev)));
@@ -405,6 +415,14 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             PORT_SRC_DOORBELL => {
                 let c: Cap<Shm> = Cap::from_raw(handle);
                 Source::Doorbell(table.get_op(c, CapPerms::READ, bind_op(ty::SHM)).map_err(|e| Refusal::Source(ty::SHM, e))?)
+            }
+            PORT_SRC_DOMAIN => {
+                let c: Cap<Domain> = Cap::from_raw(handle);
+                let key = table.get_op(c, CapPerms::READ, bind_op(ty::DOMAIN)).map_err(|e| Refusal::Source(ty::DOMAIN, e))?;
+                if !azos_sched::domain::held(key) {
+                    return Err(Refusal::Source(ty::DOMAIN, CapError::Stale));
+                }
+                Source::Domain(key)
             }
             // The Domain's own budget: nothing to resolve, only to name.
             PORT_SRC_PRESSURE if source == u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw()) => Source::Pressure,
@@ -485,6 +503,26 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 }
                 Err(e) => errno_for_port_err(e),
             }
+        }
+        Source::Domain(dom) => {
+            let bound = port::port_bind_domain(r, dom, source as u32, key, binder);
+            if let Err(e) = bound {
+                return errno_for_port_err(e);
+            }
+            let held = azos_ipc::cap_store::with_table(tid, |t| {
+                t.get_op(Cap::<Domain>::from_raw(handle), CapPerms::READ, bind_op(ty::DOMAIN)) == Ok(dom)
+            }) == Some(true);
+            if !held {
+                port::port_unbind_kind(r, PortSourceKind::Domain(dom));
+                return Errno::ECAPSTALE.to_syscall_ret();
+            }
+            // The Domain's end was told between the resolve and the bind: the
+            // hook found no binding, so the end is reported here, with the code
+            // it kept.
+            if let Some(code) = azos_sched::domain::exit_code(dom) {
+                port::port_domain_gone(dom, code);
+            }
+            0
         }
         Source::Pressure => {
             // A port destroyed (or its slot reused) after the epoch is read is

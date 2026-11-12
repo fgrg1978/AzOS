@@ -38,6 +38,8 @@ pledge-per-tid-canary = []
 # Canary (host row, sched-wake-tests): an exec admits its image without counting what the objects keep.
 exec-admit-ignores-objects-canary = []
 domain-cap-no-gen-check-canary = []
+# Gate canary (sched-wake-tests `domain_death`): every member's exit tells the death hook (`end_member`), not only the last member's.
+death-notice-on-thread-exit-canary = []
 fresh-reset-walks-hook-canary = []
 kmem-default-off-canary = []
 # The real futex_table.rs is pulled in by `#[path]`: its canary must be a known

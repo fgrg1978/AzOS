@@ -51,6 +51,8 @@ fresh-reset-walks-hook-canary = []
 kmem-default-off-canary = []
 # Gate canary (sched-wake-tests `domain_cap`): a Cap<Domain> resolves by the slot alone, not the key's generation.
 domain-cap-no-gen-check-canary = []
+# Gate canary (sched-wake-tests `domain_death`): every member's exit tells the death hook (`end_member`), not only the last member's.
+death-notice-on-thread-exit-canary = []
 # `timer_heap.rs` (pulled by path): every slot gets one rank.
 timer-rank-canary = []
 # `domain::leave` gives a dead Domain's growth back to the pool (`PageBudget::release_growth`); the canary keeps it.

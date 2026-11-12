@@ -147,7 +147,7 @@
 //! `tests/host/sched-wake-tests` compiles it unchanged.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use azos_abi::invoke::{PLEDGE_ALL, PLEDGE_ALWAYS};
 use azos_abi::syscall_nr::CASES;
@@ -373,6 +373,10 @@ struct Domain {
     partition: AtomicU16,
     /// `FLAG_*` bits.
     flags: AtomicU32,
+    /// The exit code the Domain's last member ended with ([`exit_code`]).
+    exit: AtomicI32,
+    /// The Domain's end was told ([`end_member`]); `exit` holds the code.
+    ended: AtomicBool,
     state: UnsafeCell<State>,
 }
 
@@ -402,6 +406,8 @@ impl Domain {
             login_grant: SpinLock::new(None),
             partition: AtomicU16::new(0),
             flags: AtomicU32::new(0),
+            exit: AtomicI32::new(0),
+            ended: AtomicBool::new(false),
             state: UnsafeCell::new(State::new()),
         }
     }
@@ -538,6 +544,8 @@ pub fn create_child(parent: Key) -> Option<Key> {
         *d.pressure_port.lock() = None;
         *d.login_grant.lock() = None;
         d.flags.store(0, Ordering::Relaxed);
+        d.exit.store(0, Ordering::Relaxed);
+        d.ended.store(false, Ordering::Relaxed);
         d.parent.store(NONE, Ordering::Relaxed);
         d.depth.store(0, Ordering::Relaxed);
         if let Some(p) = get(parent) {
@@ -615,6 +623,49 @@ fn detach(key: Key, d: &Domain) {
         u.kids.fetch_add(kids, Ordering::Relaxed);
         u.kids.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+azos_common::ro_hook! {
+    /// The Domain `key` is ending with exit code `code`: its last member is
+    /// exiting ([`end_member`]). Set once at boot by `azos_ipc` (Kconfig
+    /// `DOMAIN_DEATH_NOTICE`), which tells the ports bound to the Domain. Called
+    /// in the exiting member's own context, with no lock of this module held;
+    /// unset, nobody is told.
+    pub static DEATH_HOOK: fn(Key, i32);
+}
+
+/// Register the [`DEATH_HOOK`]. Call once, during boot.
+pub fn set_death_hook(f: fn(Key, i32)) {
+    DEATH_HOOK.set(f);
+}
+
+/// A member of the Domain `key` names is exiting with exit code `code`, in its
+/// own context (the exit path, before its slot is reaped). When it is the last
+/// member, the Domain's end is told to the [`DEATH_HOOK`], once, and the code is
+/// kept for [`exit_code`]; a thread that exits while others remain tells
+/// nobody. Canary `death-notice-on-thread-exit-canary`: every member's exit tells.
+pub fn end_member(key: Key, code: i32) {
+    let Some(d) = get(key) else { return };
+    let every_exit = cfg!(feature = "death-notice-on-thread-exit-canary");
+    if !every_exit && (d.live.load(Ordering::Acquire) != 1 || d.ended.load(Ordering::Acquire)) {
+        return;
+    }
+    d.exit.store(code, Ordering::Relaxed);
+    d.ended.store(true, Ordering::Release);
+    // The count of bindings a bind raises is read after this store, and the
+    // binder reads `ended` after its raise: one of them sees the other.
+    fence(Ordering::SeqCst);
+    if let Some(f) = DEATH_HOOK.get() {
+        f(key, code);
+    }
+}
+
+/// The exit code of the Domain `key` names once its end was told
+/// ([`end_member`]); `None` while it has not, and for a key that names no live
+/// Domain. A binder that finds a Domain already told reports it itself.
+pub fn exit_code(key: Key) -> Option<i32> {
+    let d = get(key)?;
+    d.ended.load(Ordering::Acquire).then(|| d.exit.load(Ordering::Relaxed))
 }
 
 /// Live members of the domain `key` names (0 for none).

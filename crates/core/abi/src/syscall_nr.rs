@@ -901,6 +901,22 @@ pub const PORT_SRC_DOORBELL: u64 = 6;
 /// contract is `azos_abi::invoke::PORT_BIND`'s.
 pub const PORT_SRC_IRQ: u64 = 7;
 
+/// Port source: a child Domain's end (`ty::DOMAIN` with `READ`, the handle
+/// `SpawnReq::domain_cap` gives; Kconfig `DOMAIN_DEATH_NOTICE`). When the last
+/// member of the Domain ends the port reports one [`PORT_EVENT_SOURCE_GONE`]
+/// event with code `EPEERDIED`, the bind's key, and the Domain's exit code as
+/// `source_id`. A thread's exit is not the Domain's end. The event rides in the
+/// binding's own slot of the port's table, so it is never dropped for a full
+/// queue. Revoking or closing the handle drops the binding with it.
+/// `PORT_BIND_F_REMOVE` removes the bindings made with the key in `a3`.
+pub const PORT_SRC_DOMAIN: u64 = 8;
+
+/// Port source: the revocation notices of a capability table (front A4,
+/// Kconfig `CAP_REVOKE_NOTICES`). The number is taken here so that it is added
+/// once, with [`PORT_SRC_DOMAIN`]; `PORT_BIND` answers `-EINVAL` for it until
+/// that front lands.
+pub const PORT_SRC_CAPS: u64 = 9;
+
 /// Event source type: an io_ring has completions.
 pub const PORT_EVENT_RING: u8 = 2;
 

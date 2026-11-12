@@ -35,6 +35,11 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   `DOMAIN_SELF`) gives a parent a handle to a descendant it did not spawn with
   one (a forked child, an adopted orphan), by the ancestry rule the TID form
   used. No syscall number or capability kind is added.
+- `PORT_BIND` has two more source values (D0: field values of the call):
+  `PORT_SRC_DOMAIN` (8), a child Domain's end, reported as `PORT_EVENT_SOURCE_GONE`
+  (code `EPEERDIED`, the exit code as `source_id`), `-EINVAL` without Kconfig
+  `DOMAIN_DEATH_NOTICE`; and `PORT_SRC_CAPS` (9), taken for the revocation
+  notices of a later front and refused until then.
 - `SpawnReq` is version 2 (`SPAWN_REQ_VERSION`): the last word of a move-list
   entry, padding before, is `Move::kind`. `MOVE_KIND_FD` (0) is the entry it
   was; `MOVE_KIND_ENDPOINT` (1) hands the child a badged endpoint call
