@@ -619,6 +619,11 @@ pub fn release_device_init(id: &[u8; RELEASE_DEVICE_ID_BYTES]) {
     *RELEASE_DEVICE_ID.lock() = Some(*id);
 }
 
+/// The id every release warrant must name, once the boot read the device record.
+pub fn release_device_id() -> Option<[u8; RELEASE_DEVICE_ID_BYTES]> {
+    *RELEASE_DEVICE_ID.lock()
+}
+
 /// Whether an operator authority key is currently provisioned.
 pub fn operator_authority_provisioned() -> bool {
     OPERATOR_PUBKEY.lock().is_some()
@@ -663,6 +668,11 @@ fn operator_pubkey() -> Option<[u8; 32]> {
 /// `crates/domains/robot/safety-core::boot_latch` for the call, made before
 /// `operator_authority_init` can accept a key.
 static RELEASE_NONCE_FLOOR: AtomicU64 = AtomicU64::new(0);
+
+/// The release nonce floor: a warrant must carry a larger nonce.
+pub fn release_nonce_floor() -> u64 {
+    RELEASE_NONCE_FLOOR.load(Ordering::Acquire)
+}
 
 /// Raise [`RELEASE_NONCE_FLOOR`] to at least `floor`, never lowering it.
 ///
@@ -1059,6 +1069,15 @@ pub const ESTOP_ACTION_RELEASE_RACED: u8 = {
     #[cfg(feature = "release-race-code-canary")]
     { ESTOP_ACTION_REFUSED_MIRROR }
 };
+
+/// `SAFETY_ESTOP` action code of an operator release that cleared the latch;
+/// boot replay reads it as released (`logger::estop_action_latches`).
+pub const ESTOP_ACTION_RELEASED: u8 = 3;
+
+/// `SAFETY_ESTOP` action code of a stop the e-stop ingress latched for a
+/// tag-verified AZES STOP frame (Kconfig `ESTOP_INGRESS`). `detail` is the
+/// transport << 8 | the frame's reason byte. It latches.
+pub const ESTOP_ACTION_REMOTE_FRAME: u8 = 19;
 
 /// Does a hung-task stop latch? Not while the latch already holds.
 pub const fn hang_needs_latch(latched: bool) -> bool {

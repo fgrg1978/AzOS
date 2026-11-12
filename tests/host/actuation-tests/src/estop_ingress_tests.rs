@@ -357,11 +357,172 @@ mod with_option {
         assert!(lib.contains("#[cfg(feature = \"estop-ingress\")]\npub mod estop_ingress;"));
         let kconfig = include_str!("../../../../config/subsys/Kconfig.estop");
         let sym = kconfig.split("config ESTOP_INGRESS").nth(1).expect("symbol");
-        assert!(sym.contains("depends on USE_ROBOT || USE_INDUSTRIAL"));
+        assert!(sym.contains("depends on USE_ROBOT\n"));
         assert!(sym.contains("default n"));
         assert!(!sym.contains("default y"));
         let kernel = include_str!("../../../../kernel/Cargo.toml");
-        assert!(kernel.contains("estop-ingress = [\"azos_actuation/estop-ingress\"]"));
+        assert!(kernel.contains("estop-ingress = [\"use-robot\", \"azos_actuation/estop-ingress\""));
+    }
+
+    #[test]
+    fn every_ingress_symbol_belongs_to_the_robot_domain_and_is_off_unless_chosen() {
+        let kconfig = include_str!("../../../../config/subsys/Kconfig.estop");
+        let (head, rest) = kconfig.split_once("\nif ESTOP_INGRESS\n").expect("the option's block");
+        assert!(rest.trim_end().ends_with("endif"), "every other symbol sits inside `if ESTOP_INGRESS`");
+        assert_eq!(head.matches("\nconfig ").count(), 1, "only ESTOP_INGRESS stands outside the block");
+        for block in rest.split("\nconfig ").skip(1) {
+            let name = block.split_whitespace().next().unwrap();
+            assert!(!block.contains("default y"), "{name} is on by default");
+            if block.lines().nth(1).is_some_and(|l| l.contains("cargo-feature")) {
+                assert!(block.contains("depends on USE_ROBOT"), "{name} does not name the robot domain");
+            }
+        }
+    }
+
+    #[test]
+    fn the_status_frame_names_boot_challenge_and_arming_under_the_stop_key() {
+        let mut i = fresh();
+        let f = i.status(7, status::LATCHED);
+        assert_eq!(&f[..4], &[b'A', b'E', 1, 0x81]);
+        assert_eq!(&f[4..8], &dev_tag(&DEVICE));
+        assert_eq!(&f[8..12], &BOOT.to_be_bytes());
+        assert_eq!(&f[12..20], &1u64.to_be_bytes());
+        assert_eq!(&f[20..24], &0x2222u32.to_be_bytes());
+        assert_eq!(f[24], status::LATCHED);
+        assert_eq!(&f[25..29], &7u32.to_be_bytes());
+        assert!(f[29..32].iter().all(|&b| b == 0));
+        assert_eq!(&f[32..], &tag16(&KEY, &DEVICE, &f[..32]));
+        let g = i.status(7, 0);
+        assert_eq!(&g[12..20], &2u64.to_be_bytes(), "every STATUS carries a new counter");
+        assert_eq!(i.step(&f, &VIEW), Action::Drop(Why::Kind), "a reflected STATUS is no frame of the operator's");
+        assert_eq!(i.macs_spent(), 0);
+    }
+
+    #[test]
+    fn a_heartbeat_formed_from_the_status_frame_is_taken() {
+        let mut i = fresh();
+        let st = i.status(0, 0);
+        let mut challenge = [0u8; 4];
+        challenge.copy_from_slice(&st[20..24]);
+        assert_eq!(i.step(&heartbeat(1, u32::from_be_bytes(challenge)), &VIEW), Action::Heartbeat);
+        assert_eq!(i.boot(), BOOT);
+        assert_eq!(i.challenge(), Some(0x2222));
+    }
+
+    #[test]
+    fn the_line_yields_whole_frames_across_reads_after_junk_and_a_false_magic() {
+        let mut a = Assembler::new();
+        let s1 = stop(1, 9);
+        let mut stream = b"xxAEjunk\x00A".to_vec();
+        stream.extend_from_slice(&s1);
+        let (first, second) = stream.split_at(20);
+        assert_eq!(a.push(first), first.len());
+        let mut i = fresh();
+        let mut got = Vec::new();
+        for chunk in [&[][..], second] {
+            a.push(chunk);
+            while let Some(f) = a.frame() {
+                let f = f.to_vec();
+                let act = i.step(&f, &VIEW);
+                let verified = !matches!(act, Action::Drop(_));
+                if verified {
+                    got.push(act);
+                }
+                a.settle(f.len(), verified);
+            }
+        }
+        assert_eq!(got, vec![Action::Stop { reason: 9 }]);
+        assert!(a.is_empty());
+    }
+
+    #[test]
+    fn a_frame_after_a_forged_one_that_holds_its_start_is_still_found() {
+        // A forged STOP whose tail carries the start of the real frame: dropping the
+        // forged frame whole would swallow the real one.
+        let real = stop(5, 1);
+        let mut forged = header(1, &DEVICE, BOOT, 4, 48);
+        forged[30..48].copy_from_slice(&real[..18]);
+        let mut a = Assembler::new();
+        a.push(&forged);
+        a.push(&real[18..]);
+        let mut i = fresh();
+        let mut stops = 0;
+        for _ in 0..LINE_BYTES {
+            let Some(f) = a.frame() else { break };
+            let f = f.to_vec();
+            let act = i.step(&f, &VIEW);
+            stops += matches!(act, Action::Stop { .. }) as u32;
+            a.settle(f.len(), !matches!(act, Action::Drop(_)));
+        }
+        assert_eq!(stops, 1);
+    }
+
+    #[test]
+    fn a_full_line_buffer_takes_no_more_and_never_offers_a_partial_frame() {
+        let mut a = Assembler::new();
+        assert_eq!(a.push(&[0x41; LINE_BYTES + 10]), LINE_BYTES);
+        assert_eq!(a.room().len(), 0);
+        assert!(a.frame().is_none());
+        let mut b = Assembler::new();
+        let r = release(1, 7, 11);
+        b.push(&r[..100]);
+        assert!(b.frame().is_none());
+        b.push(&r[100..]);
+        assert_eq!(b.frame().map(|f| f.len()), Some(RELEASE_LEN));
+    }
+
+    #[test]
+    fn a_second_release_verification_inside_the_gap_is_refused() {
+        let mut g = ReleaseGap::new(1_000);
+        assert!(g.take(5_000));
+        assert!(!g.take(5_999));
+        assert!(g.take(6_000));
+        assert!(!g.take(6_500));
+    }
+
+    #[test]
+    fn the_refusal_codes_are_distinct_and_counted() {
+        let all = [Why::Magic, Why::Version, Why::Kind, Why::Length, Why::Reserved, Why::Device, Why::Boot,
+            Why::Replay, Why::Budget, Why::BadTag, Why::StaleChallenge, Why::StaleArming, Why::NonceAtFloor];
+        let mut codes: Vec<u8> = all.iter().map(|&w| why_code(w)).collect();
+        codes.extend([refusal::RELEASE_GAP, refusal::RELEASE_NOT_LATCHED, refusal::RELEASE_DENIED,
+            refusal::RELEASE_RACED, refusal::RING_FULL, refusal::NO_KEY]);
+        let n = codes.len();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), n);
+        assert!(codes.iter().all(|&c| (c as usize) < refusal::CODES && c != 0));
+        let mut log = DropLog::new();
+        assert_eq!(log.note(10), 0);
+        assert_eq!(log.note(10), 1);
+        assert_eq!(log.count(10), 2);
+        assert_eq!(log.note(200), u32::MAX);
+    }
+
+    #[test]
+    fn a_stop_is_handed_out_first_and_kept_by_a_full_inbox() {
+        let mut inbox: Inbox<u8, 3> = Inbox::new(0);
+        inbox.push(1, &heartbeat(1, 0x2222));
+        inbox.push(2, &release(2, 7, 11));
+        inbox.push(3, &heartbeat(3, 0x2222));
+        inbox.push(4, &stop(4, 0));
+        inbox.push(5, &heartbeat(5, 0x2222));
+        inbox.push(6, &[0u8; RELEASE_LEN + 1]);
+        let mut out = [Received::empty(0u8); 3];
+        let (n, full, oversize) = inbox.take(&mut out);
+        assert_eq!((n, full, oversize), (3, 2, 1));
+        assert_eq!(out[0].src, 4, "the STOP that came on a full inbox is judged first");
+        assert!(is_stop(out[0].frame()));
+        assert_eq!(out[0].frame(), &stop(4, 0)[..]);
+        assert_eq!(inbox.take(&mut out), (0, 0, 0));
+    }
+
+    #[test]
+    fn only_a_stop_is_a_stop_candidate() {
+        assert!(is_stop(&stop(1, 0)));
+        assert!(!is_stop(&heartbeat(1, 0)));
+        assert!(!is_stop(&release(1, 0, 0)));
+        assert!(!is_stop(b"AE"));
     }
 }
 

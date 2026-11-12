@@ -26,6 +26,10 @@ estop-ingress-no-boot-canary = []
 estop-ingress-no-device-canary = []
 estop-ingress-length-canary = []
 estop-ingress-reserved-canary = []
+estop-ingress-release-gap-canary = []
+estop-status-challenge-canary = []
+estop-line-skip-whole-canary = []
+estop-ingress-arrival-order-canary = []
 
 [dependencies]
 azos_crypto = { path = "../../../crates/core/crypto" }

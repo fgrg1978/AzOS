@@ -1219,9 +1219,13 @@ effect-leases = ["effect-gate", "azos_actuation/effect-leases", "azos_topology/e
 # stamped stream, and the device row's `max_age_us` and `cite` are read
 # (phase 1: the stamp, the check and the row; the gate does not call the check yet).
 effect-freshness = ["effect-gate", "azos_actuation/effect-freshness", "azos_topology/effect-freshness", "azos_rings/stamp"]
-# Kconfig ESTOP_INGRESS: the AZES frame parser of the e-stop ingress
-# (crates/core/actuation estop_ingress.rs). Off by default.
-estop-ingress = ["azos_actuation/estop-ingress"]
+# Kconfig ESTOP_INGRESS: the e-stop ingress (the AZES parser in crates/core/actuation
+# estop_ingress.rs, its enforcer in crates/domains/robot/safety-core estop_in.rs) and
+# its transports ESTOP_INGRESS_ETH (the stack's tap, azos_net estop_tap.rs) and _UART.
+# Off by default.
+estop-ingress = ["use-robot", "azos_actuation/estop-ingress", "azos_safety_core?/estop-ingress"]
+estop-ingress-eth = ["estop-ingress", "net", "azos_net/estop-ingress-eth", "azos_safety_core?/estop-ingress-eth"]
+estop-ingress-uart = ["estop-ingress", "azos_safety_core?/estop-ingress-uart"]
 # Kconfig SOC_FRAMEWORKS: the clock, reset, regulator and power-domain managers
 # built from the device tree at boot (kernel/src/boot/soc.rs). Every change is
 # an effect of the write-ahead gate, so it needs `effect-gate`.

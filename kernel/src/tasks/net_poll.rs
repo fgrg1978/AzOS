@@ -228,6 +228,21 @@ pub(crate) fn install_net_hooks() {
     // to the program's ring, and the queue the link peer's route leaves by is
     // never handed over.
     azos_net::nic_queue::set_hooks(azos_syscall::nicq::rx_sink, azos_syscall::nicq::rx_end, link_peer);
+    // Kconfig ESTOP_INGRESS_ETH: the e-stop ingress's frames, below ARP and
+    // IP, and its STATUS back out.
+    #[cfg(feature = "estop-ingress-eth")]
+    {
+        azos_net::estop_tap::set_receiver(azos_safety_core::estop_in::eth_rx);
+        azos_safety_core::estop_in::set_eth_tx(estop_eth_tx);
+    }
+}
+
+/// The e-stop ingress's STATUS on Ethernet: to the last verified sender, else
+/// the primary interface's broadcast.
+#[cfg(feature = "estop-ingress-eth")]
+fn estop_eth_tx(to: Option<(u8, [u8; 6])>, frame: &[u8]) -> bool {
+    let (ifindex, mac) = to.unwrap_or((azos_net::ip::PRIMARY_IF, azos_net::ethernet::MAC_BROADCAST));
+    azos_net::estop_tap::send_eth(ifindex, &mac, frame)
 }
 
 /// The node's link peer, for `azos_net::nic_queue`: the companion the behaviour

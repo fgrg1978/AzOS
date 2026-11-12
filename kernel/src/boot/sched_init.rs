@@ -59,6 +59,9 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     // The roots the keystore derives persistent keys from (the TPM's secret,
     // the volume's), now that the mounts and the entropy pool exist.
     boot::keys::install_keystore_roots();
+    // Kconfig ESTOP_INGRESS: its stop key, from the board root just installed.
+    #[cfg(feature = "estop-ingress")]
+    azos_safety_core::estop_in::provision();
     // The topology's rows (a signed file's, when there is one) replace the
     // built-in ones: bring every device to what they say.
     boot::hwbus::reconcile();

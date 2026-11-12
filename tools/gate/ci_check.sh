@@ -13151,6 +13151,10 @@ host_job host_canary_row "estop ingress: other boot canary" actuation-tests esto
 host_job host_canary_row "estop ingress: other device canary" actuation-tests estop-ingress-no-device-canary a_frame_for_another_device_is_refused_before_a_tag_is_computed
 host_job host_canary_row "estop ingress: frame length canary" actuation-tests estop-ingress-length-canary a_truncated_or_extended_frame_is_refused_at_every_length
 host_job host_canary_row "estop ingress: reserved field canary" actuation-tests estop-ingress-reserved-canary a_reserved_field_set_under_a_valid_tag_is_refused
+host_job host_canary_row "estop ingress: release gap canary" actuation-tests estop-ingress-release-gap-canary a_second_release_verification_inside_the_gap_is_refused
+host_job host_canary_row "estop ingress: status challenge canary" actuation-tests estop-status-challenge-canary a_heartbeat_formed_from_the_status_frame_is_taken
+host_job host_canary_row "estop ingress: line resync canary" actuation-tests estop-line-skip-whole-canary a_frame_after_a_forged_one_that_holds_its_start_is_still_found
+host_job host_canary_row "estop ingress: stop first canary" actuation-tests estop-ingress-arrival-order-canary a_stop_is_handed_out_first_and_kept_by_a_full_inbox
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops
 host_job host_canary_row "effect gate: op before record canary" actuation-tests effect-issue-before-commit-canary the_op_runs_only_after_its_record_is_committed
 host_job host_canary_row "effect gate: device barrier canary" actuation-tests effect-wmb-canary a_reversible_op_runs_after_the_gate_fenced_its_record

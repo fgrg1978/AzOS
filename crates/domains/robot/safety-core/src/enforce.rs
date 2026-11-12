@@ -195,11 +195,12 @@ fn fence_tick(state: &SensorState) {
 /// line is the kernel's from `actuation::install` on and carries nothing else
 /// on a robot: polled at the enforcer's period, its receive ring holds many
 /// e-stop frames between two reads, and each read drains it.
+/// With Kconfig `ESTOP_INGRESS_UART` the e-stop ingress reads the line at its
+/// own period and hands the bytes here ([`legacy_estop_bytes`]).
 fn bridge_estop() {
     use azos_drv_bus::uart_bridge as bridge;
     use azos_behavior::companion_protocol::take_estop_frames;
-    static LINE: azos_sync::SpinLock<([u8; 256], usize)> = azos_sync::SpinLock::new(([0; 256], 0));
-    if !bridge::bridge_is_ready() {
+    if cfg!(feature = "estop-ingress-uart") || !bridge::bridge_is_ready() {
         return;
     }
     let estops = {
@@ -215,6 +216,35 @@ fn bridge_estop() {
             estops += found;
             *len = keep;
             if n < room {
+                break;
+            }
+        }
+        estops
+    };
+    if estops > 0 {
+        crate::frames::authority_frame(azos_behavior::companion_protocol::PKT_ESTOP, &[]);
+    }
+}
+
+/// The UART line's receive buffer of the CRC8 `PKT_ESTOP` reader.
+static LINE: azos_sync::SpinLock<([u8; 256], usize)> = azos_sync::SpinLock::new(([0; 256], 0));
+
+/// The CRC8 `PKT_ESTOP` reader over bytes the e-stop ingress read off the line.
+#[cfg(feature = "estop-ingress-uart")]
+pub(crate) fn legacy_estop_bytes(mut bytes: &[u8]) {
+    use azos_behavior::companion_protocol::take_estop_frames;
+    let estops = {
+        let mut g = LINE.lock();
+        let (buf, len) = &mut *g;
+        let mut estops = 0;
+        while !bytes.is_empty() {
+            let n = bytes.len().min(buf.len() - *len);
+            buf[*len..*len + n].copy_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+            let (found, keep) = take_estop_frames(buf, *len + n);
+            estops += found;
+            *len = keep;
+            if n == 0 {
                 break;
             }
         }

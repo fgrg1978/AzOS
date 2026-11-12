@@ -194,6 +194,7 @@ pub struct Ingress {
     prev_challenge: Option<u32>,
     mac_budget: u32,
     mac_left: u32,
+    tx_seq: u64,
 }
 
 impl Ingress {
@@ -212,6 +213,7 @@ impl Ingress {
             prev_challenge: None,
             mac_budget,
             mac_left: mac_budget,
+            tx_seq: 0,
         })
     }
 
@@ -228,6 +230,16 @@ impl Ingress {
     /// The highest `seq` of a frame whose tag verified.
     pub fn seq_floor(&self) -> u64 {
         self.seq_floor
+    }
+
+    /// The boot id this robot announces and every frame must carry.
+    pub fn boot(&self) -> u32 {
+        self.boot
+    }
+
+    /// The challenge a heartbeat must echo now (the previous one is still taken).
+    pub fn challenge(&self) -> Option<u32> {
+        self.challenge
     }
 
     /// The robot announces a new challenge; the last one stays acceptable.
@@ -294,6 +306,317 @@ impl Ingress {
                 Action::ReleaseCandidate(Release { arming: f.ctx, nonce: f.nonce, sig })
             }
         }
+    }
+}
+
+impl Ingress {
+    /// The robot's STATUS frame: how the station learns the boot id, the
+    /// challenge its heartbeats must echo and the arming a release must name.
+    /// The SHORT_LEN layout under the same tag, with kind [`KIND_STATUS`]
+    /// (never accepted as input), its own counter, the challenge as `ctx`,
+    /// the [`status`] flags at the reason byte and the arming after them.
+    pub fn status(&mut self, arming: u32, flags: u8) -> [u8; SHORT_LEN] {
+        self.tx_seq += 1;
+        let mut f = [0u8; SHORT_LEN];
+        f[..2].copy_from_slice(&MAGIC);
+        f[2] = VERSION;
+        f[OFF_KIND] = KIND_STATUS;
+        f[OFF_DEV..OFF_DEV + 4].copy_from_slice(&self.dev);
+        f[OFF_BOOT..OFF_BOOT + 4].copy_from_slice(&self.boot.to_be_bytes());
+        f[OFF_SEQ..OFF_SEQ + 8].copy_from_slice(&self.tx_seq.to_be_bytes());
+        let challenge = if cfg!(feature = "estop-status-challenge-canary") { 0 } else { self.challenge.unwrap_or(0) };
+        f[OFF_CTX..OFF_CTX + 4].copy_from_slice(&challenge.to_be_bytes());
+        f[OFF_REASON] = flags;
+        f[OFF_RSV..OFF_RSV + 4].copy_from_slice(&arming.to_be_bytes());
+        let body = SHORT_LEN - TAG_LEN;
+        let full = hmac_sha256(&self.key, &[TAG_CONTEXT, &self.device, &f[..body]]);
+        f[body..].copy_from_slice(&full[..TAG_LEN]);
+        f
+    }
+}
+
+/// The robot -> station frame kind. `parse` refuses it, so a STATUS reflected
+/// back at the robot is not a frame of the operator's.
+pub const KIND_STATUS: u8 = 0x81;
+
+/// The flags byte of a STATUS frame.
+pub mod status {
+    pub const LATCHED: u8 = 1;
+}
+
+/// The HKDF salt of the stop key, derived from a keystore root with the
+/// robot's device id as the info. No keystore handle is derived under it, so
+/// no ring-3 holder of `keys` can name the stop key.
+pub const KEY_CONTEXT: &[u8] = b"AZOS-ESTOP-KEY-v1";
+
+/// Is `frame` a STOP by its kind byte? The cheap look a pass takes to judge
+/// stops before the rest of its frames.
+pub fn is_stop(frame: &[u8]) -> bool {
+    frame.len() > OFF_KIND && frame[..2] == MAGIC && frame[OFF_KIND] == KIND_STOP
+}
+
+/// Bytes the serial line keeps between two reads.
+pub const LINE_BYTES: usize = 256;
+
+/// AZES frames out of a byte stream (the UART line): the head is moved to the
+/// next magic, a frame is offered once all of its bytes are in, and the
+/// caller consumes it whole when its tag verified or one byte otherwise, so a
+/// magic inside a forged frame cannot hide a real one behind it. Every loop
+/// is bounded by [`LINE_BYTES`].
+pub struct Assembler {
+    buf: [u8; LINE_BYTES],
+    len: usize,
+}
+
+impl Default for Assembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Assembler {
+    pub const fn new() -> Self {
+        Self { buf: [0; LINE_BYTES], len: 0 }
+    }
+
+    /// The free tail, to read the line straight into; then [`Self::commit`].
+    pub fn room(&mut self) -> &mut [u8] {
+        &mut self.buf[self.len..]
+    }
+
+    pub fn commit(&mut self, n: usize) {
+        self.len = (self.len + n).min(LINE_BYTES);
+    }
+
+    /// Copy what fits of `bytes`; how many were taken.
+    pub fn push(&mut self, bytes: &[u8]) -> usize {
+        let n = bytes.len().min(LINE_BYTES - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        n
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Done with the frame of `len` bytes [`Self::frame`] offered: consumed
+    /// whole when its tag verified, else one byte, so a frame whose tail holds
+    /// the start of a real one does not swallow it.
+    pub fn settle(&mut self, len: usize, verified: bool) {
+        let whole = verified || cfg!(feature = "estop-line-skip-whole-canary");
+        self.consume(if whole { len } else { 1 });
+    }
+
+    /// Drop the first `n` bytes.
+    pub fn consume(&mut self, n: usize) {
+        let n = n.min(self.len);
+        self.buf.copy_within(n..self.len, 0);
+        self.len -= n;
+    }
+
+    /// Drop the bytes before the next magic (a lone first magic byte at the
+    /// end is kept: the rest of it may come with the next read).
+    fn skip_to_magic(&mut self) {
+        let mut at = 0;
+        while at < self.len {
+            if self.buf[at] == MAGIC[0] && (at + 1 == self.len || self.buf[at + 1] == MAGIC[1]) {
+                break;
+            }
+            at += 1;
+        }
+        self.consume(at);
+    }
+
+    /// The whole frame at the head, after the bytes before the next magic are
+    /// dropped; `None` while it is not all in.
+    pub fn frame(&mut self) -> Option<&[u8]> {
+        // Each turn drops at least one byte or leaves.
+        let need = loop {
+            self.skip_to_magic();
+            if self.len <= OFF_KIND {
+                return None;
+            }
+            match len_of(self.buf[OFF_KIND]) {
+                Some(need) if self.len >= need => break need,
+                Some(_) => return None,
+                None => self.consume(1),
+            }
+        };
+        Some(&self.buf[..need])
+    }
+}
+
+/// One received frame and where it came from (`S`, the transport's own).
+#[derive(Clone, Copy)]
+pub struct Received<S: Copy> {
+    pub src: S,
+    len: u8,
+    buf: [u8; RELEASE_LEN],
+}
+
+impl<S: Copy> Received<S> {
+    /// A slot that holds no frame.
+    pub const fn empty(src: S) -> Self {
+        Self { src, len: 0, buf: [0; RELEASE_LEN] }
+    }
+
+    pub fn frame(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+}
+
+/// The frames the transports received since the last pass, at most `N`:
+/// copied whole, never longer than a RELEASE (counted instead). A full inbox
+/// drops the newcomer, except a STOP, which takes the place of a frame of
+/// another kind; [`Self::take`] hands STOPs out first, so a pass judges them
+/// before its tag budget is spent on the rest.
+pub struct Inbox<S: Copy, const N: usize> {
+    slots: [Received<S>; N],
+    n: usize,
+    full: u32,
+    oversize: u32,
+}
+
+impl<S: Copy, const N: usize> Inbox<S, N> {
+    /// `nobody` fills the empty slots.
+    pub const fn new(nobody: S) -> Self {
+        Self { slots: [Received::empty(nobody); N], n: 0, full: 0, oversize: 0 }
+    }
+
+    pub fn push(&mut self, src: S, payload: &[u8]) {
+        if payload.len() > RELEASE_LEN {
+            self.oversize = self.oversize.saturating_add(1);
+            return;
+        }
+        let mut r = Received { src, len: payload.len() as u8, buf: [0; RELEASE_LEN] };
+        r.buf[..payload.len()].copy_from_slice(payload);
+        if self.n < N {
+            self.slots[self.n] = r;
+            self.n += 1;
+            return;
+        }
+        self.full = self.full.saturating_add(1);
+        if is_stop(payload) && !cfg!(feature = "estop-ingress-arrival-order-canary") {
+            if let Some(i) = self.slots.iter().position(|s| !is_stop(s.frame())) {
+                self.slots[i] = r;
+            }
+        }
+    }
+
+    /// Move the frames to `out`, STOPs first: (how many, dropped on a full
+    /// inbox, dropped as too long), and the inbox is empty again.
+    pub fn take(&mut self, out: &mut [Received<S>; N]) -> (usize, u32, u32) {
+        let n = core::mem::take(&mut self.n);
+        if cfg!(feature = "estop-ingress-arrival-order-canary") {
+            out[..n].copy_from_slice(&self.slots[..n]);
+        } else {
+            let mut k = 0;
+            for want_stop in [true, false] {
+                for s in self.slots[..n].iter().filter(|s| is_stop(s.frame()) == want_stop) {
+                    out[k] = *s;
+                    k += 1;
+                }
+            }
+        }
+        (n, core::mem::take(&mut self.full), core::mem::take(&mut self.oversize))
+    }
+}
+
+/// At most one Ed25519 verification per `gap` ticks: a tag-valid flood of
+/// releases (a stolen stop key) cannot hold the task in signature checks.
+pub struct ReleaseGap {
+    gap: u64,
+    last: Option<u64>,
+}
+
+impl ReleaseGap {
+    pub const fn new(gap: u64) -> Self {
+        Self { gap, last: None }
+    }
+
+    /// May a verification run at `now`? Taking it starts the next gap.
+    pub fn take(&mut self, now: u64) -> bool {
+        let free = match self.last {
+            Some(t) => now.saturating_sub(t) >= self.gap || cfg!(feature = "estop-ingress-release-gap-canary"),
+            None => true,
+        };
+        if free {
+            self.last = Some(now);
+        }
+        free
+    }
+}
+
+/// Why the ingress refused something, as `Rule::EstopIngress` records it:
+/// the frame's [`Why`] (1..=13), then what the kernel refused after the step.
+pub mod refusal {
+    pub const RELEASE_GAP: u8 = 14;
+    pub const RELEASE_NOT_LATCHED: u8 = 15;
+    pub const RELEASE_DENIED: u8 = 16;
+    pub const RELEASE_RACED: u8 = 17;
+    pub const RING_FULL: u8 = 18;
+    pub const NO_KEY: u8 = 19;
+    /// Codes [`super::DropLog`] counts.
+    pub const CODES: usize = 20;
+}
+
+/// The record code of a dropped frame.
+pub const fn why_code(w: Why) -> u8 {
+    match w {
+        Why::Magic => 1,
+        Why::Version => 2,
+        Why::Kind => 3,
+        Why::Length => 4,
+        Why::Reserved => 5,
+        Why::Device => 6,
+        Why::Boot => 7,
+        Why::Replay => 8,
+        Why::Budget => 9,
+        Why::BadTag => 10,
+        Why::StaleChallenge => 11,
+        Why::StaleArming => 12,
+        Why::NonceAtFloor => 13,
+    }
+}
+
+/// Refusals counted by code since boot. The caller writes the ones
+/// `estop::refusal_is_worth_recording` picks (the 1st, 10th, 100th... of a
+/// code, with the ordinal), so a flood costs a handful of records and the
+/// record still says how large it was.
+pub struct DropLog {
+    counts: [u32; refusal::CODES],
+}
+
+impl Default for DropLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DropLog {
+    pub const fn new() -> Self {
+        Self { counts: [0; refusal::CODES] }
+    }
+
+    /// Count one refusal of `code`: how many there were before it.
+    pub fn note(&mut self, code: u8) -> u32 {
+        match self.counts.get_mut(code as usize) {
+            Some(c) => {
+                let prior = *c;
+                *c = c.saturating_add(1);
+                prior
+            }
+            None => u32::MAX,
+        }
+    }
+
+    pub fn count(&self, code: u8) -> u32 {
+        self.counts.get(code as usize).copied().unwrap_or(0)
     }
 }
 

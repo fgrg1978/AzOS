@@ -435,6 +435,10 @@ pub enum Rule {
     /// was spent (a count of uses, or the effects of a window), or a stop went
     /// through a spent one (`azos_ipc::cap`, `CapTable::gate` and `charge_effect`).
     CapQuota,
+    /// The e-stop ingress refused a frame or a release (`azos_actuation::estop_ingress`, Kconfig
+    /// `ESTOP_INGRESS`): a frame that failed its filters or its tag, a release out of its gap, not
+    /// latched, denied by the operator's warrant or raced by a new latch, a full receive ring, no key.
+    EstopIngress,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -1597,6 +1601,17 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["what", "left", "limit"],
         rejected_if_yes: "let the stop through: a stop is never refused by a quota, the overrun is the record",
         rejected_if_no: "refuse the use: the capability's quota is spent, and every refusal must name the caveat",
+    },
+    RuleInfo {
+        // The subject is the transport (1 Ethernet, 2 UDP, 3 the serial line, 0 none). `why` is
+        // `estop_ingress::why_code` (1-13) or an `estop_ingress::refusal` code; `ordinal` counts that
+        // code since boot (only the 1st, 10th, 100th... are written); `detail` the frame's counter,
+        // the release's nonce, or 0.
+        name: "estop-ingress",
+        subject: "transport",
+        fields: ["why", "ordinal", "detail"],
+        rejected_if_yes: "-",
+        rejected_if_no: "act on it: an unauthenticated, replayed or stale frame would stop or release the machine",
     },
 ];
 

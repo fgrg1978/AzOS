@@ -466,7 +466,8 @@ impl<const N: usize> Keystore<N> {
 
 // ── The roots and the derivations ───────────────────────────────────────────
 
-const ROOT_INFO: &[u8] = b"azos keystore key v1";
+/// The salt every handle's persistent key is derived under ([`derive_persistent`]).
+pub const ROOT_INFO: &[u8] = b"azos keystore key v1";
 const CHILD_INFO: &[u8] = b"azos keystore derive v1";
 
 /// What a backend's root answers: `HKDF-SHA256` with the root as the input key

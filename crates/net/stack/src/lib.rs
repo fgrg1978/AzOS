@@ -15,6 +15,8 @@ pub mod filter;
 pub mod ipv6;
 pub mod igmp;
 pub mod udp;
+#[cfg(feature = "estop-ingress-eth")]
+pub mod estop_tap;
 // Pure sequence arithmetic, split out of tcp.rs so a host suite can reach it.
 pub mod seq;
 pub mod tcp;
@@ -358,6 +360,9 @@ fn net_poll_pass() -> bool {
                     // no stack to go to.
                     ethernet::ETH_TYPE_IPV6 if ifindex == PRIMARY_IF =>
                         ipv6::ipv6_rx(payload, payload.len()),
+                    // Kconfig ESTOP_INGRESS_ETH: the e-stop ingress, below ARP and IP.
+                    #[cfg(feature = "estop-ingress-eth")]
+                    estop_tap::ETH_TYPE_AZES => estop_tap::eth_rx(ifindex, hdr, payload),
                     _                       => {}
                 }
             }

@@ -257,6 +257,23 @@ fn root_for(backend: Backend) -> Option<Root> {
     slot.map(|s| s.root(i))
 }
 
+/// A key the kernel keeps for itself: `HKDF-SHA256(salt, ikm = the root of
+/// `backend`, info)`. The salt of the handles' keys is refused, so no keystore
+/// handle can name a key made here. `None` while the backend has no root.
+pub fn derive_kernel_key(backend: Backend, salt: &[u8], info: &[u8]) -> Option<[u8; ks::KEY_LEN]> {
+    if salt == ks::ROOT_INFO {
+        return None;
+    }
+    let root = root_for(backend)?;
+    let mut out = [0u8; ks::KEY_LEN];
+    if ks::RootKdf::kdf(&root, salt, info, &mut out) {
+        Some(out)
+    } else {
+        secure_zero(&mut out);
+        None
+    }
+}
+
 /// What [`install_volume_root`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeRoot {

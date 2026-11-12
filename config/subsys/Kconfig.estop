@@ -2,31 +2,137 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # config/subsys/Kconfig.estop — the remote e-stop ingress that does not go through TCP
 #
-# Shown for USE_ROBOT and USE_INDUSTRIAL (config/Kconfig): the e-stop exists
-# only in those domains. Design: rfcs/design-estop-without-tcp.md.
+# Robot domain only: every symbol here depends on USE_ROBOT (the ingress
+# lives in the robot extension, crates/domains/robot/safety-core).
+# Design: rfcs/design-estop-without-tcp.md.
 
 config ESTOP_INGRESS
     # cargo-feature: estop-ingress
     bool "Remote e-stop ingress: authenticated AZES stop frames, not through TCP"
-    depends on USE_ROBOT || USE_INDUSTRIAL
+    depends on USE_ROBOT
     default n
     help
-      Builds the AZES v1 frame parser and its `step` function
+      The AZES v1 frame parser and its `step` function
       (crates/core/actuation/src/estop_ingress.rs): a 48-byte STOP or
       HEARTBEAT frame and a 112-byte RELEASE frame, each carrying a 4-byte
       device filter, the boot id the robot announced, a strictly increasing
       sequence number and a 16-byte HMAC-SHA256 tag under the robot's stop
-      key (the primitives of crates/core/crypto; nothing new). The parser
-      judges a frame and returns an action: a bad tag, another robot, another
-      boot, a replayed or older sequence number, a wrong length or a set
-      reserved field is dropped, and a flood is bounded by a per-pass budget
-      of tag verifications. A stop key can only stop the machine; a RELEASE
-      frame is never a release by itself (the operator's signed release
-      still decides).
+      key (the primitives of crates/core/crypto; nothing new). A bad tag,
+      another robot, another boot, a replayed or older sequence number, a
+      wrong length or a set reserved field is dropped, and a flood is bounded
+      by a per-pass budget of tag verifications.
 
-      This option builds the parser only. The ingress task, the UART and
-      Ethernet transports, the key provisioning and the dead-man are later
-      work, so with this option on nothing in the kernel calls it yet.
+      The ingress runs as an enforcer of the robot extension
+      (crates/domains/robot/safety-core/src/estop_in.rs), in the enforcement
+      task's real-time band, every ESTOP_INGRESS_POLL_MS. A verified STOP
+      latches the e-stop (`SAFETY_ESTOP` action 19); a RELEASE frame with
+      the current arming and a fresh nonce goes to the operator's signed
+      release (`verify_operator_release`), at most one per
+      ESTOP_INGRESS_RELEASE_GAP_MS. A refusal is a `Rule::EstopIngress`
+      record (the 1st, 10th, 100th... of each kind). The stop key is derived
+      from the keystore's board root (the BOOTMETA seed) and the device id:
+      no key is built into the image, and without a root the ingress says so
+      at boot and refuses every frame.
 
-      Cost: about 1 KiB of code; no RAM until a task owns an `Ingress`.
-      Off: the module is not linked.
+      Pick at least one transport below; the robot sends its STATUS frame
+      (boot id, challenge, arming) on each one it has.
+
+      Cost: about 4 KiB of code and 2 KiB of RAM (the receive ring and the
+      serial line's buffer); one enforcer pass every ESTOP_INGRESS_POLL_MS.
+      Off: neither the module nor the enforcer is linked.
+
+if ESTOP_INGRESS
+
+config ESTOP_INGRESS_ETH
+    # cargo-feature: estop-ingress-eth
+    bool "Transport: raw Ethernet frames (EtherType 0x88B5)"
+    depends on USE_ROBOT && NET
+    default n
+    help
+      The stack's receive pass hands every frame of EtherType 0x88B5 (IEEE
+      802 local experimental) to the ingress before ARP and IP see anything
+      (crates/net/stack/src/lib.rs, `net_poll_pass`): no IP, ARP or TCP
+      code is in the path. STATUS goes out the same way, to
+      ff:ff:ff:ff:ff:ff until a frame's tag verified, then to its sender.
+      The station must share the L2 segment or reach it through a bridge.
+
+      Cost: one EtherType compare per received frame. Off: the arm is not
+      compiled and 0x88B5 frames go nowhere.
+
+config ESTOP_INGRESS_UART
+    # cargo-feature: estop-ingress-uart
+    bool "Transport: the UART e-stop line"
+    depends on USE_ROBOT
+    default n
+    help
+      The ingress reads the UART bridge line (`azos_drv_bus::uart_bridge`,
+      the line `bridge_claim_for_estop` gives the kernel) at its own period
+      instead of the robot enforcer's, takes the AZES frames out of it
+      (resync one byte after a frame that did not verify) and still hands
+      the bytes to the CRC8 `PKT_ESTOP` reader. STATUS goes out on the line.
+      Only the VF2 has the bridge today; elsewhere the line is absent and
+      this transport reads nothing.
+
+      Cost: a 256-byte line buffer. Off: the robot enforcer reads the line
+      for `PKT_ESTOP` alone, as before.
+
+config ESTOP_INGRESS_POLL_MS
+    int "Ingress period (ms)"
+    range 1 100
+    default 10
+    help
+      How often the enforcement task runs the ingress: the frames received
+      since the last pass are judged, the challenge rotated and STATUS sent
+      when due. A frame waits at most this long once the stack or the line
+      delivered it: the term of the wire-to-latch bound the ingress adds.
+
+      Cost: one enforcer pass per period (a few hundred instructions with
+      nothing received).
+
+config ESTOP_INGRESS_PASS_FRAMES
+    int "Frames judged per pass"
+    range 1 64
+    default 16
+    help
+      The receive ring's slots: the most frames one pass judges. A frame
+      that arrives on a full ring is dropped (a STOP takes the place of
+      another kind) and counted. STOP frames are judged before the others.
+
+      Cost: 120 bytes of RAM per slot.
+
+config ESTOP_INGRESS_MAC_BUDGET
+    int "Tag verifications per pass"
+    range 1 64
+    default 8
+    help
+      The most HMAC-SHA256 tags one pass computes (two SHA-256 blocks each,
+      after the cheap filters): a flood of frames that pass the filters
+      costs at most this much per period. Frames past it are dropped and
+      counted.
+
+      Cost: none in RAM; bounds the pass at about this many tag checks.
+
+config ESTOP_INGRESS_RELEASE_GAP_MS
+    int "Least time between two release verifications (ms)"
+    range 1 60000
+    default 1000
+    help
+      A RELEASE frame that passed its tag, its arming and its nonce floor
+      costs an Ed25519 verification (milliseconds in software); another
+      within this gap is refused and recorded without one, so a stolen stop
+      key cannot keep the enforcement task in signature checks.
+
+      Cost: none.
+
+config ESTOP_INGRESS_STATUS_HZ
+    int "STATUS frames per second"
+    range 1 50
+    default 10
+    help
+      The robot's STATUS frame, on every transport it has: the boot id the
+      station's frames must carry, the arming a release must name, and the
+      latch flag. Also sent at once when the latch changes.
+
+      Cost: one 48-byte frame and one HMAC per transport per period.
+
+endif
