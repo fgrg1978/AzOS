@@ -1,10 +1,9 @@
 # Prior art: HongMeng and Fuchsia
 
-This page records design points of two other systems, the HongMeng
-microkernel (as described in its OSDI paper) and the Fuchsia platform (as
-described in its public documentation and RFCs). Every item was checked
-against the primary source named in its section. The page is not a
-comparison and makes no claim about this tree.
+Design points of two other systems: the HongMeng microkernel, as its OSDI
+paper describes it, and the Fuchsia platform, as its public documentation and
+RFCs describe it. Each section names its primary source. The page describes
+the other systems only and makes no claim about this tree.
 
 ## HongMeng: a general-purpose multi-server microkernel
 

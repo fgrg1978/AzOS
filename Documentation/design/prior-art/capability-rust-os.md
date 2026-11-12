@@ -1,10 +1,9 @@
 # Prior art: capability, microkernel and Rust operating systems
 
-This page records design points of several open capability-oriented,
-microkernel and Rust operating-system projects, limited to what each project
-states in its own public pages or papers. The URL is given per section. The
-page describes other projects as they describe themselves. It is not a
-comparison and makes no claim about this tree.
+Design points of several open capability-oriented, microkernel and Rust
+operating systems, as each project states them in its own pages or papers;
+the source is given per section. The page describes the other projects only
+and makes no claim about this tree.
 
 ## seL4: verification roadmap and system frameworks
 
@@ -32,8 +31,8 @@ Items it lists include client-budgeted DMA buffer allocation, power and
 thermal management in the `base-hw` kernel, a dynamically reconfigurable
 virtual file system with GUI access as a virtual file system, pre-boot
 platform discovery, IPv6 for native components, and USB access control at
-interface granularity. The page presents these as roadmap items and does not state their delivery
-status.
+interface granularity. The page presents these as roadmap items and does not
+state their delivery status.
 
 Source: https://genode.org/about/road-map
 
@@ -57,8 +56,8 @@ Asterinas is a Rust kernel built on a "framekernel" design. The whole kernel
 runs in one address space, split into a privileged framework, OSTD (the
 `ostd` crate), which may use `unsafe`, and unprivileged services, which must
 be safe Rust. The project states that all `unsafe` code is confined to OSTD
-and that the rest, device drivers included, is safe Rust, so the kernel's memory safety
-rests on the framework. It aims to run Linux applications
+and that the rest, device drivers included, is safe Rust, so the kernel's
+memory safety rests on the framework. It aims to run Linux applications
 unmodified.
 
 The USENIX ATC paper describes the framekernel and its Linux-compatible

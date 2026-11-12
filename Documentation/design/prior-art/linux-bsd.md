@@ -1,10 +1,9 @@
 # Prior art: Linux and BSD kernel mechanisms
 
-This page records a small set of mechanisms in the Linux and BSD kernels that
-are relevant to the design of this kernel. Every item was checked against the
-upstream project's own documentation; the URL is given per section. The page
-describes other projects as their documentation states them. It is not a
-comparison and makes no claim about this tree.
+A small set of mechanisms in the Linux and BSD kernels that bear on the
+design of this kernel, as the upstream documentation states them; the source
+is given per section. The page describes the other kernels only and makes no
+claim about this tree.
 
 ## sched_ext: scheduling policy loaded as BPF
 
@@ -12,8 +11,8 @@ sched_ext is a Linux scheduler class whose behaviour is defined by a BPF
 program implementing `struct sched_ext_ops`. The program can be loaded and
 unloaded at runtime. If the BPF scheduler misbehaves (an error or a stall),
 the kernel reverts the affected tasks to the default fair scheduling class.
-Example schedulers live in the `sched_ext` directory under `tools` in the Linux tree, and the
-feature is selected with `CONFIG_SCHED_CLASS_EXT`. The release notes for
+Example schedulers live in the `sched_ext` directory under `tools` in the
+Linux tree, and the feature is selected with `CONFIG_SCHED_CLASS_EXT`. The release notes for
 Linux 6.12 list the first pieces of sched_ext as part of that release.
 
 Source: https://docs.kernel.org/scheduler/sched-ext.html and

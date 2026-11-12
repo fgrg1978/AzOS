@@ -6,15 +6,6 @@ state. This note records why, which windows that rule closes on aarch64, and
 what was ruled out. riscv64 has the same hazard and solves it by CSR ordering;
 this note covers only aarch64.
 
-## Contents
-
-1. The rule
-2. The hazard
-3. The window, step by step
-4. Where the mask sits
-5. Ruled out
-6. Regression probe
-
 ## 1. The rule
 
 Every path that returns to EL0 masks all four DAIF classes with
