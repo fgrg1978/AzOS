@@ -57,6 +57,9 @@ pub fn digest<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
 
 /// The verdict on text whose bytes hash to `got`. Only the module's own row
 /// is compared: another module's digest does not admit this one.
+// The canary feature is the host suite's (`tests/host/lx-loader-tests` declares
+// it); no crate that ships declares it.
+#[allow(unexpected_cfgs)]
 pub fn judge(table: &[Row], name: &[u8], got: &[u8; 32]) -> Verdict {
     match row(table, name) {
         None => Verdict::NoRow,

@@ -441,6 +441,9 @@ linux-runtime = []
 # executable (630/631 unassigned).
 lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server"]
 # Kconfig LX_MODULE_POSTRELOC_DIGEST: MAP_X binds the relocated text.
+# Kconfig CANARY_RUNTIME: crates that hold a runtime gate canary of their own
+# (azos_syscall's module loader) compile its switch only with it.
+canary-runtime = ["azos_syscall/canary-runtime"]
 lx-postreloc = ["lx-server", "azos_syscall/lx-postreloc"]
 # Gate canary only: the same kernel with `DOMAIN_MODULE_VERIFY` granting a
 # token for ANY bytes under a listed name (the digest compare skipped). The

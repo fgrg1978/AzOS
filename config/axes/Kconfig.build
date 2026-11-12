@@ -267,6 +267,7 @@ config KTEST_LATE_TIMEOUT_MS
       fail a hung run sooner. Read only when KTEST is on; no cost otherwise.
 
 config CANARY_RUNTIME
+    # cargo-feature: canary-runtime
     bool "Runtime gate canaries: canary=<name>[,<name>] on the kernel command line"
     default y if LOG_LEVEL_DEBUG
     default n

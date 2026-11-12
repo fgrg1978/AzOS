@@ -1841,6 +1841,12 @@ pub fn user_write_would_be_permitted(pt_phys: usize, vaddr: usize) -> bool {
     }
 }
 
+/// Does a valid user leaf at `vaddr` carry execute? A page not mapped answers
+/// `false`. [`freeze_user_range`]'s readback: nothing of a frozen range may.
+pub fn user_exec_is_set(pt_phys: usize, vaddr: usize) -> bool {
+    user_leaf(pt_phys, vaddr).is_some_and(|(pte, _)| ARCH.pte_perms(pte).exec)
+}
+
 #[cold]
 #[inline(never)]
 fn reserved_write_permitted(pt_phys: usize, vaddr: usize) -> bool {
@@ -4444,10 +4450,31 @@ pub fn set_user_range_write(pt_phys: usize, start: usize, end: usize, write: boo
 }
 
 /// Flip every 4 KiB USER leaf in `[start, end)` from read-write to
-/// read-execute, ALL OR NOTHING, then shoot the range down on every hart.
-/// `DOMAIN_MODULE_MAP_X`, the only path in the tree that
-/// turns ring-3 data into ring-3 code. Returns the number of pages flipped,
-/// or `Err` with nothing changed.
+/// read-execute, ALL OR NOTHING, then shoot the range down on every hart:
+/// [`freeze_user_range`] and [`ExecFreeze::commit`] with nothing between.
+/// Returns the number of pages flipped, or `Err` with nothing changed.
+pub fn set_user_range_exec(pt_phys: usize, start: usize, end: usize) -> KResult<usize> {
+    Ok(freeze_user_range(pt_phys, start, end)?.commit())
+}
+
+/// A user range made read-only and not executable by [`freeze_user_range`],
+/// the reclaimer held off it until [`ExecFreeze::commit`] or
+/// [`ExecFreeze::abort`] consumes this. Nothing in the range can be written
+/// or executed while it lives, and no page of it is taken by the reclaimer.
+#[must_use = "a frozen range stays read-only until it is committed or aborted"]
+pub struct ExecFreeze {
+    pt: usize,
+    start: usize,
+    end: usize,
+    _reclaim: Option<crate::pager::ReclaimPause>,
+}
+
+/// Phase one of the only path that turns ring-3 data into ring-3 code
+/// (`DOMAIN_MODULE_MAP_X`): every 4 KiB USER leaf in `[start, end)` goes from
+/// read-write to **read-only, not executable**, ALL OR NOTHING, and the range
+/// is shot down on every hart (kernel copies in flight through the page
+/// finish first), so the caller can look at bytes no thread can change and
+/// none can run, then [`ExecFreeze::commit`] or [`ExecFreeze::abort`].
 ///
 /// Every page must be, before anything is written:
 ///
@@ -4463,10 +4490,10 @@ pub fn set_user_range_write(pt_phys: usize, start: usize, end: usize, write: boo
 ///   another owner's and carry no count, so only the record says another
 ///   writer reaches them.
 ///
-/// The write permission is removed in the same PTE update that adds execute,
-/// so no instant exists where the page is both (W^X). Instruction-cache
-/// synchronisation is the caller's (`DOMAIN_MODULE_MAP_X`), after this returns.
-pub fn set_user_range_exec(pt_phys: usize, start: usize, end: usize) -> KResult<usize> {
+/// The space's records are held from the look at them to the last store; the
+/// reclaim pause is returned in the guard, so a page cannot be swapped out
+/// and come back writable and not executable before the commit.
+pub fn freeze_user_range(pt_phys: usize, start: usize, end: usize) -> KResult<ExecFreeze> {
     if start & (PAGE_SIZE - 1) != 0 || end <= start || end & (PAGE_SIZE - 1) != 0 {
         return Err(KernelError::InvalidArg);
     }
@@ -4489,7 +4516,7 @@ pub fn set_user_range_exec(pt_phys: usize, start: usize, end: usize) -> KResult<
     if space.is_none() && !cfg!(feature = "exec-no-space-canary") {
         return Err(KernelError::InvalidArg);
     }
-    let _reclaim_off = if cfg!(feature = "exec-reclaim-canary") {
+    let reclaim = if cfg!(feature = "exec-reclaim-canary") {
         None
     } else {
         space.and_then(crate::pager::reclaim_pause)
@@ -4520,25 +4547,59 @@ pub fn set_user_range_exec(pt_phys: usize, start: usize, end: usize) -> KResult<
         va += PAGE_SIZE;
     }
     exec_hook();
-    let mut changed = 0usize;
     va = start;
     while va < end {
         if let Some(l0_ptr) = user_l0_leaf(pt_phys, va) {
             let pte: u64 = unsafe { core::ptr::read_volatile(l0_ptr) };
             let f = ARCH.pte_perms(pte);
-            // Gate canary only (`lx-wx-canary`): leave the page writable as
-            // well, so the readback in `DOMAIN_MODULE_MAP_X` must catch it.
-            let rx = PagePerms { write: cfg!(feature = "lx-wx-canary"), exec: true, ..f };
-            let word = ARCH.pte_make_leaf(ARCH.pte_phys(pte), rx, 0).map_err(mmu_error_to_kernel_error)?;
+            // Host canary `exec-freeze-executable-canary`: executable already.
+            let ro = PagePerms { write: false, exec: cfg!(feature = "exec-freeze-executable-canary"), ..f };
+            let word = ARCH.pte_make_leaf(ARCH.pte_phys(pte), ro, 0).map_err(mmu_error_to_kernel_error)?;
             unsafe { crate::pt::pt_set(l0_ptr, word) };
-            changed += 1;
         }
         va += PAGE_SIZE;
     }
     drop(records);
     user_shootdown(pt_phys, start, end - start);
-    Ok(changed)
+    Ok(ExecFreeze { pt: pt_phys, start, end, _reclaim: reclaim })
 }
+
+impl ExecFreeze {
+    /// Phase two: every page of the range goes from read-only to
+    /// read-execute, in one PTE update per page, and the range is shot down
+    /// again. Instruction-cache synchronisation is the caller's. Returns the
+    /// pages flipped.
+    pub fn commit(self) -> usize {
+        let mut changed = 0usize;
+        let mut va = self.start;
+        while va < self.end {
+            if let Some(l0_ptr) = user_l0_leaf(self.pt, va) {
+                let pte: u64 = unsafe { core::ptr::read_volatile(l0_ptr) };
+                let f = ARCH.pte_perms(pte);
+                // Gate canary only (`lx-wx-canary`): leave the page writable as
+                // well, so the readback in `DOMAIN_MODULE_MAP_X` must catch it.
+                let rx = PagePerms { write: cfg!(feature = "lx-wx-canary"), exec: true, ..f };
+                if let Ok(word) = ARCH.pte_make_leaf(ARCH.pte_phys(pte), rx, 0) {
+                    unsafe { crate::pt::pt_set(l0_ptr, word) };
+                    changed += 1;
+                }
+            }
+            va += PAGE_SIZE;
+        }
+        user_shootdown(self.pt, self.start, self.end - self.start);
+        changed
+    }
+
+    /// The range is not what its owner promised: unmap it and free its
+    /// frames. They are the caller's own, held by no other task (proven at
+    /// the freeze) and never executed.
+    pub fn abort(self) {
+        let (pt, start, end) = (self.pt, self.start, self.end);
+        drop(self);
+        unmap_user_range_and_free(pt, start, end);
+    }
+}
+
 
 /// Host suites only: run once between [`set_user_range_exec`]'s checks and its
 /// flips, where a sibling thread of the caller would act.

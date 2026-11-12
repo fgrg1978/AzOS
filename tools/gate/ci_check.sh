@@ -14370,6 +14370,8 @@ host_job host_canary_row "shm: moved address returns canary" syscall-tests stale
     a_moved_mappings_address_comes_back_to_its_sender
 host_job host_canary_row "shm: exec flip atomic canary" syscall-tests exec-flip-unlocked-canary \
     the_flip_to_executable_holds_the_spaces_records_until_it_is_done
+host_job host_canary_row "lx: freeze-before-execute canary (host)" syscall-tests exec-freeze-executable-canary \
+    module_text_is_not_executable_between_the_freeze_and_the_commit
 host_job host_canary_row "module: placement over a record canary" syscall-tests module-fixed-record-canary \
     a_placement_over_a_record_without_leaves_is_eexist
 host_job host_canary_row "shm: partial map leaves nothing canary" syscall-tests shm-partial-map-kept-canary \
@@ -30899,20 +30901,25 @@ PY
                && ! grep -aqE "\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then v=PASS
             else why="no init PASS with a W^X read-back (or a FAIL/VIOLATED line)"; fi ;;
         reloc-tamper)
-            if grep -aqE "\[LX\] module map_x REFUSED: tid [0-9]+ LXTEST\.KO: .*relocated text.* RECORDED" "$log" \
+            if grep -aqE "\[LX\] module text frozen read-only, not executable: tid [0-9]+ LXTEST\.KO" "$log" \
+               && grep -aqE "\[LX\] module map_x REFUSED: tid [0-9]+ LXTEST\.KO: .*relocated text.* RECORDED" "$log" \
                && grep -aqF "[LXSRV] module LXTEST.KO FAIL: map_x refused" "$log" \
                && ! grep -aqE "\[LX\] module text mapped RX|\[LXSRV\] module lxtest init=" "$log"; then v=PASS
-            else why="the relocated text with one flipped bit was mapped or run, or its refusal was not recorded"; fi ;;
+            else why="the text was not frozen before its digest, or the flipped text was mapped or run, or its refusal was not recorded"; fi ;;
         tamper)
             # Since L1 the server goes on to the Kbuild modules (when the
             # volume has them), each mapped once: every `text mapped RX` must
             # be one of theirs, none LXTEST.KO's.
-            local maps lxm
+            # A refused LXTEST.KO still takes its slot of the module window, so
+            # the Kbuild set (two modules, when built) must still map at the
+            # addresses the build hashed them at.
+            local maps lxm want=0
+            [ -f "$kdir/xz_dec.ko" ] && want=2
             maps="$(grep -acF "[LX] module text mapped RX" "$log")"
             lxm="$(grep -acE "\[LX\] module (LXBASE|XZ_DEC)\.KO license=" "$log")"
             if grep -aqE "\[LX\] module verify REFUSED: tid [0-9]+ LXTEST\.KO .*RECORDED" "$log" \
                && grep -aqF "[LXSRV] module LXTEST.KO verify REFUSED by the kernel" "$log" \
-               && [ "${maps:-x}" = "${lxm:-y}" ] \
+               && [ "${maps:-x}" = "${lxm:-y}" ] && [ "$maps" = "$want" ] \
                && ! grep -aqE "\[LXSRV\] module lxtest init=" "$log"; then v=PASS
             else why="the tampered module was not refused and recorded (or it was mapped/run)"; fi ;;
         off)
@@ -31012,6 +31019,7 @@ par_row lx_module_row "lx: default kernel, no server"    rv  "qemu"             
 par_row lx_module_row "lx: default-off canary"           rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        off    FAIL
 par_row lx_module_row "lx: post-relocation tamper refused"     rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
 par_row lx_module_row "lx: post-relocation canary (no digest)" rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
+par_row lx_module_row "lx: post-relocation commit-first canary"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
 par_row lx_module_row "lx: post-relocation option off loads"   rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
 par_row lx_module_row "lx: post-relocation option-off canary"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
 par_row lx_module_row "aarch64 lx: module loads and runs"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        load   PASS
@@ -31020,6 +31028,7 @@ par_row lx_module_row "aarch64 lx: tamper canary"             arm "qemu,CONFIG_L
 par_row lx_module_row "aarch64 lx: W^X canary"                arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-wx-canary"     load   FAIL
 par_row lx_module_row "aarch64 lx: post-relocation tamper refused"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
 par_row lx_module_row "aarch64 lx: post-relocation canary (no digest)" arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
+par_row lx_module_row "aarch64 lx: post-relocation commit-first canary"  arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
 par_row lx_module_row "aarch64 lx: post-relocation option off loads"   arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
 par_row lx_module_row "aarch64 lx: post-relocation option-off canary"  arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
 par_row lx_module_row "aarch64 lx: cooperative tasks"         arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tasks        PASS

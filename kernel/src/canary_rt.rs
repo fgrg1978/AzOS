@@ -30,6 +30,10 @@ pub(crate) const NAMES: &[&str] = &[
     // syscall/module_ops.rs: one bit of a module's text is flipped after the
     // flip to read-execute (gate row `lx: post-relocation tamper refused`).
     "lx-postreloc-tamper",
+    // syscall/module_ops.rs: the module text is made executable before its
+    // digest is taken, as a one-phase flip would (gate row `lx: post-relocation
+    // commit-first canary`).
+    "lx-postreloc-commit-first",
     // syscall/module_ops.rs: the post-relocation compare is not made (gate row
     // `lx: post-relocation canary (no digest)`).
     "lx-postreloc-skip",
@@ -772,8 +776,12 @@ macro_rules! canary {
 pub(crate) fn arm_from_cmdline(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
     if ON {
         arm(read);
-        #[cfg(feature = "lx-server")]
-        azos_syscall::module_ops::arm_postreloc_canaries(canary!("lx-postreloc-tamper"), canary!("lx-postreloc-skip"));
+        #[cfg(all(feature = "lx-server", feature = "canary-runtime"))]
+        azos_syscall::module_ops::arm_postreloc_canaries(
+            canary!("lx-postreloc-tamper"),
+            canary!("lx-postreloc-skip"),
+            canary!("lx-postreloc-commit-first"),
+        );
     }
 }
 

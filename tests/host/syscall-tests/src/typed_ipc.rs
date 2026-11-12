@@ -2053,6 +2053,40 @@ fn the_flip_to_executable_holds_the_spaces_records_until_it_is_done() {
     assert!(EXEC_SIBLING_DONE.load(std::sync::atomic::Ordering::SeqCst), "and gets in after it");
 }
 
+/// **Module text is not executable until its digest has matched.**
+/// `freeze_user_range` (phase one of `DOMAIN_MODULE_MAP_X`) leaves the page
+/// read-only and not executable, which is when the kernel hashes it; only
+/// `commit` adds execute; `abort` unmaps and frees it, executed never.
+///
+/// **Canary.** `exec-freeze-executable-canary`: the freeze leaves the page
+/// executable, as a one-phase flip would, and the first assertion goes red.
+#[test]
+fn module_text_is_not_executable_between_the_freeze_and_the_commit() {
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    let pt = ring3(a, SLOT_A);
+    let space = azos_sched::shim_space(pt);
+    let page = azos_arch::mmu::PAGE_SIZE;
+    let va = sys_mmap(0, 2 * page as u64, 3, 0, u64::MAX, 0);
+    assert!(va > 0);
+    let va = va as usize;
+    for p in [va, va + page] {
+        assert!(azos_mm::vmm::handle_demand_fault(space, p).is_ok(), "the page is there");
+    }
+    let frozen = azos_mm::vmm::freeze_user_range(pt, va, va + page).expect("a private page freezes");
+    assert!(!azos_mm::vmm::user_exec_is_set(pt, va), "the frozen page can be executed while it is hashed");
+    assert!(!azos_mm::vmm::user_write_would_be_permitted(pt, va), "the frozen page can still be written");
+    assert_eq!(frozen.commit(), 1);
+    assert!(azos_mm::vmm::user_exec_is_set(pt, va), "the commit did not add execute");
+    assert!(!azos_mm::vmm::user_write_would_be_permitted(pt, va), "committed text is writable");
+
+    let second = azos_mm::vmm::freeze_user_range(pt, va + page, va + 2 * page).expect("a second page freezes");
+    second.abort();
+    assert!(!azos_mm::vmm::user_exec_is_set(pt, va + page), "an aborted range was ever executable");
+    assert!(azos_mm::vmm::translate_user(pt, va + page, false).is_none(), "an aborted range is still mapped");
+}
+
 // ── Reclaim of named objects (ATTR_SWAPPABLE) ───────────────────────────────
 
 mod swap_rows {

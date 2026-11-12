@@ -808,11 +808,14 @@ fn zpool_dup(parent: usize, child: usize) -> Result<(), zpool::Error> {
 // ── The reclaimer's victims ──────────────────────────────────────────────────
 
 /// Is `w` a leaf whose page the reclaimer may take: a valid 4 KiB user leaf,
-/// not shared copy-on-write and not one of a contiguous run (one member of a
-/// run cannot change on its own).
+/// not shared copy-on-write, not one of a contiguous run (one member of a
+/// run cannot change on its own) and not executable: a page of module text
+/// (`DOMAIN_MODULE_MAP_X`) is pinned, since it would come back writable and
+/// not executable.
 #[inline]
 fn victim_leaf(w: u64) -> bool {
-    ARCH.pte_is_valid(w) && ARCH.pte_is_leaf(w, 0) && ARCH.pte_perms(w).user && !ARCH.pte_is_cow(w) && !ARCH.pte_is_contig(w)
+    let p = ARCH.pte_perms(w);
+    ARCH.pte_is_valid(w) && ARCH.pte_is_leaf(w, 0) && p.user && !p.exec && !ARCH.pte_is_cow(w) && !ARCH.pte_is_contig(w)
 }
 
 /// A page the reclaimer may take: where it is.

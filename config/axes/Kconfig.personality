@@ -66,8 +66,10 @@ config LX_MODULE_POSTRELOC_DIGEST
     help
       DOMAIN_MODULE_MAP_X refuses to make a range executable unless it is the
       text the build computed for that module at its exact address of the
-      module window, and hashes the pages once they are read-execute: a
-      mismatch unmaps the range, refuses the call and records the refusal.
+      module window. The range is first frozen read-only and not executable,
+      hashed, and made read-execute only on a match; a mismatch unmaps and
+      frees it, refuses the call and records the refusal. No thread can run a
+      byte of the text before its digest has matched.
       Without it the kernel binds only the module FILE (DOMAIN_MODULE_VERIFY),
       so a compromised server could write any code into the range between
       relocating and the flip.
