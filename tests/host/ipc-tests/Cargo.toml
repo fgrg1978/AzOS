@@ -125,6 +125,8 @@ memobj-kernel-view-any-owner-canary = []
 memobj-write-first-frame-canary = []
 memobj-refcount-wrap-canary = []
 memobj-holder-per-thread-canary = []
+# Gate canary (ipc-tests memobj): a TID that names no live task keys its own row again (holder_key), where it can equal a live Domain's key.
+memobj-holder-tid-fallback-canary = []
 memobj-release-at-thread-exit-canary = []
 memobj-sweep-no-hook-canary = []
 revoke-parks-loses-cap-canary = []

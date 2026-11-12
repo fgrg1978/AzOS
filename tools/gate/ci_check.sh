@@ -14396,6 +14396,8 @@ host_job host_canary_row "memobj: MOVE to a thread canary" ipc-tests memobj-hold
     the_move_receiver_is_the_domain
 host_job host_canary_row "memobj: thread quota canary" ipc-tests memobj-holder-per-thread-canary \
     the_object_quota_is_the_domains
+host_job host_canary_row "memobj: dead TID fallback canary" ipc-tests memobj-holder-tid-fallback-canary \
+    a_tid_that_names_no_task_books_nothing
 # The exit hook runs for every thread; a Domain's references and charge go with
 # its last member. memobj-release-at-thread-exit-canary: every exit releases them.
 host_job host_canary_row "memobj: release at thread exit canary" ipc-tests memobj-release-at-thread-exit-canary \

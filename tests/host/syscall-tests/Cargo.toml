@@ -261,6 +261,8 @@ memobj-no-kernel-map-canary = ["azos_ipc/memobj-no-kernel-map-canary"]
 memobj-write-first-frame-canary = ["azos_ipc/memobj-write-first-frame-canary"]
 memobj-refcount-wrap-canary = ["azos_ipc/memobj-refcount-wrap-canary"]
 memobj-holder-per-thread-canary = ["azos_ipc/memobj-holder-per-thread-canary"]
+# Gate canary (ipc-tests memobj): a TID that names no live task keys its own row again (holder_key), where it can equal a live Domain's key.
+memobj-holder-tid-fallback-canary = ["azos_ipc/memobj-holder-tid-fallback-canary"]
 memobj-release-at-thread-exit-canary = ["azos_ipc/memobj-release-at-thread-exit-canary"]
 memobj-sweep-no-hook-canary = ["azos_ipc/memobj-sweep-no-hook-canary"]
 revoke-parks-loses-cap-canary = []
