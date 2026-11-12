@@ -17,10 +17,10 @@
 //! TIDs are **monotone**: `scheduler.rs` does
 //! `NEXT_TID = NEXT_TID.wrapping_add(1)` and never reissues a low value until
 //! it has wrapped 2^32, while `MAX_TASKS` is small. A table indexed by TID
-//! would run out of index space at the `MAX_TASKS`-th task creation, which an
-//! unprivileged `fork()` loop reaches, and every typed-cap call would answer
-//! `Invalid` from then on (fail-closed, but the capability path would be dead
-//! on any long-running system).
+//! would run out of index space at the `MAX_TASKS`-th task creation, which any
+//! long-running system reaches through ordinary task churn, and every typed-cap
+//! call would answer `Invalid` from then on (fail-closed, but the capability
+//! path would be dead).
 //!
 //! The domain slot index (`0..MAX_TASKS`) is the quantity that is actually
 //! bounded by `MAX_TASKS`, so that is what indexes the array. The cost is a

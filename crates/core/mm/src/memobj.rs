@@ -284,8 +284,7 @@ pub const MAX_MEMOBJ_PAGES: usize = 64;
 /// this is the bound of the mapping list a revoke and a page drop
 /// walk ([`memobj_warrant_swept`], [`memobj_paged_drop_clean`])
 /// instead of scanning page tables. A mapper beyond it is refused at the
-/// acquire. Kconfig symbol `MEMOBJ_MAX_HOLDERS` (default 8) once `config/`
-/// carries it; until then this constant is the default.
+/// acquire. Kconfig symbol `MAX_MEMOBJ_HOLDERS` (default 8).
 ///
 /// WHY a bound exists at all: references are now tracked *per task*
 /// (see [`MemHolder`]), which needs somewhere to put the per-task counter.
