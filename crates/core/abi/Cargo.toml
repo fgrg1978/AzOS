@@ -26,3 +26,6 @@ rt-levels-never-canary = []
 # Canary of the typed handle, never in a build (`abi-tests` enables it): a
 # `Cap<T>` that is `Copy` and closes nothing on drop.
 cap-is-copy-canary = []
+# Canary of the call families (`abi-tests` enables it): the first errno each
+# family names decodes to `Other`.
+other-is-documented-canary = []

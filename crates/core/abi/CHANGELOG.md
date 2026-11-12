@@ -9,6 +9,14 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Added
 
+- `call_error`: one error enum per call family (`TableError`, `SpawnError`,
+  `StopError`, `WaitError`, `SleepError`, `SchedError`, `MemError`, `FsError`,
+  `IoError`, `NetError`, `IpcError`, `RingError`, `PortError`, `DeviceError`,
+  `ModuleError`), each with `from_word` (the failing call's `-(Errno)` word)
+  and `errno`. Each is one 32-bit word: `Cap(cap::CapError)`, the shared
+  `Invalid`/`Fault`/`NoMemory`/`Unsupported`, the errnos its calls answer by
+  name, and `Other(NonZeroU16)`; `Result<Cap<T>, E>` is at most 8 bytes.
+  `Errno::ALL` lists every code. No wire word changes.
 - `cap::Cap<T>`, the typed handle ring 3 holds: `#[repr(transparent)]` over
   a non-zero `u32` (`Option<Cap<T>>` is one word), not `Copy`, closed on drop
   through `azos_cap_close`, which `libsys` defines (`SYS_CAP_CLOSE`);

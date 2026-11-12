@@ -45,6 +45,8 @@
 #![deny(unsafe_code)]
 
 pub mod cap;
+/// The typed errors of the native calls, one enum per call family.
+pub mod call_error;
 pub mod error;
 pub mod foreign;
 pub mod exit_status;

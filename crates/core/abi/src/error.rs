@@ -189,6 +189,58 @@ pub enum Errno {
 }
 
 impl Errno {
+    /// Every code, in declaration order. A new code grows the length, which is
+    /// written out so that the table cannot silently keep the old set.
+    pub const ALL: [Errno; 47] = [
+        Errno::EPERM,
+        Errno::ENOENT,
+        Errno::ESRCH,
+        Errno::EINTR,
+        Errno::EIO,
+        Errno::EBADF,
+        Errno::ECHILD,
+        Errno::EAGAIN,
+        Errno::ENOMEM,
+        Errno::EACCES,
+        Errno::EFAULT,
+        Errno::EBUSY,
+        Errno::EEXIST,
+        Errno::ENODEV,
+        Errno::ENOTDIR,
+        Errno::EISDIR,
+        Errno::EINVAL,
+        Errno::EMFILE,
+        Errno::ENOSPC,
+        Errno::EROFS,
+        Errno::EPIPE,
+        Errno::ENOSYS,
+        Errno::ENAMETOOLONG,
+        Errno::ENOTEMPTY,
+        Errno::ETIMEDOUT,
+        Errno::ECANCELED,
+        Errno::ENOTOWNER,
+        Errno::ECAPKIND,
+        Errno::ECAPPERMS,
+        Errno::ECAPSTALE,
+        Errno::ETOPOLOGY,
+        Errno::ESAFETY,
+        Errno::EAUTH,
+        Errno::EREPLAY,
+        Errno::EOTASIG,
+        Errno::EROLLBACK,
+        Errno::EQUOTA,
+        Errno::EABIVERSION,
+        Errno::EPEERDIED,
+        Errno::EREVOKED,
+        Errno::ENOSENDERS,
+        Errno::EMSGFORM,
+        Errno::EDEADLINE,
+        Errno::ERTPROXY,
+        Errno::EEOF,
+        Errno::EPURGED,
+        Errno::EADMIT,
+    ];
+
     /// Returns the negative `i64` syscall return value for this error.
     #[inline]
     pub const fn to_syscall_ret(self) -> i64 {

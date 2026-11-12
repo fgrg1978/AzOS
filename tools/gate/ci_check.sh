@@ -12738,6 +12738,9 @@ host_job host_canary_row "linux: the personality's stat and listing ask no tree 
 # The ring-3 typed handle (azos_abi::cap::Cap): the canary makes it Copy, so
 # two holders close one slot; the abi-tests probe must go red.
 host_job host_canary_row "abi: a typed handle that copies canary" abi-tests cap-is-copy-canary a_cap_is_not_copy_and_its_view_is
+# The call families' typed errors (azos_abi::call_error): the canary decodes the
+# first errno each family names to Other, which the table must catch.
+host_job host_canary_row "abi: a named errno decodes to Other canary" abi-tests other-is-documented-canary every_errno_decodes_to_its_documented_variant
 host_job host_canary_row "linux: stat of a huge size canary (linux-abi)" linux-abi-tests stat-size-wrap-canary a_huge_size_does_not_overflow_stat
 host_job host_canary_row "linux: sigreturn pc canary (linux-abi)" linux-abi-tests sigreturn-pc-unbounded-canary a_frame_with_a_kernel_pc_is_not_restored
 host_job host_canary_row "linux: unanswered tally canary (linux-abi)" linux-abi-tests tally-unrecorded-canary the_tally_counts_each_number

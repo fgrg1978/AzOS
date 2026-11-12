@@ -1314,3 +1314,137 @@ mod typed_handle {
         assert_eq!(closed(), vec![word::<Socket>(3)]);
     }
 }
+
+/// The call families' typed errors (`azos_abi::call_error`): each `Errno`
+/// word decodes to the variant this table names for it, in every family, and
+/// to `Other` carrying its number where the family does not name it; every
+/// `Errno` is named by some family.
+#[cfg(test)]
+mod errors {
+    use azos_abi::call_error::*;
+    use azos_abi::cap::{targets::File, Cap, CapError};
+    use azos_abi::error::Errno::{self, *};
+    use core::mem::size_of;
+    use core::num::NonZeroU16;
+    use std::collections::BTreeSet;
+
+    fn errno(e: Errno) -> u16 {
+        -e.to_syscall_ret() as u16
+    }
+
+    // One family's expected table: the frame every family shares, then its
+    // own names. Checks every Errno against it and returns the errnos named.
+    macro_rules! family {
+        ($f:ident { $($e:ident => $v:ident,)* }) => {{
+            let table: &[(Errno, $f)] = &[
+                (ECAPSTALE, $f::Cap(CapError::Stale)),
+                (ECAPKIND, $f::Cap(CapError::WrongKind)),
+                (ECAPPERMS, $f::Cap(CapError::MissingPerms)),
+                (EMFILE, $f::Cap(CapError::NoSpace)),
+                (EINVAL, $f::Invalid),
+                (EFAULT, $f::Fault),
+                (ENOMEM, $f::NoMemory),
+                (ENOSYS, $f::Unsupported),
+                $(($e, $f::$v),)*
+            ];
+            for &e in Errno::ALL.iter() {
+                let got = $f::from_word(e.to_syscall_ret() as isize);
+                let want = table.iter().find(|(n, _)| *n == e).map(|&(_, v)| v)
+                    .unwrap_or($f::Other(NonZeroU16::new(errno(e)).unwrap()));
+                assert_eq!(got, want, "{}::from_word({:?})", stringify!($f), e);
+                assert_eq!(got.errno(), errno(e), "{}: {:?} does not round-trip", stringify!($f), e);
+            }
+            table.iter().map(|&(e, _)| e).collect::<Vec<_>>()
+        }};
+    }
+
+    fn every_family() -> BTreeSet<u16> {
+        let mut named = BTreeSet::new();
+        let mut add = |v: Vec<Errno>| named.extend(v.into_iter().map(errno));
+        add(family!(TableError { EPERM => Refused, ENOENT => NotFound, EDEADLINE => Expired, }));
+        add(family!(SpawnError {
+            EPERM => Refused, EACCES => NoGrant, ENOENT => NoImage, EIO => Unreadable, EBUSY => Busy,
+        }));
+        add(family!(StopError { EPERM => Refused, ESRCH => NoTask, }));
+        add(family!(WaitError { EPERM => Pending, ECHILD => NotHeld, EINTR => Interrupted, }));
+        add(family!(SleepError { EPERM => Refused, }));
+        add(family!(SchedError { EPERM => Refused, EBUSY => Busy, EADMIT => Admission, }));
+        add(family!(MemError {
+            EPERM => Refused, EACCES => Denied, EBUSY => Busy, EQUOTA => Quota, EPURGED => Purged,
+        }));
+        add(family!(FsError {
+            EPERM => Refused, ENOENT => NotFound, EEXIST => Exists, ENOTDIR => NotDir, EISDIR => IsDir,
+            EACCES => Denied, EROFS => ReadOnly, ENOSPC => NoSpace, ENAMETOOLONG => NameTooLong,
+            ENOTEMPTY => NotEmpty, EBUSY => Busy, EIO => Io,
+        }));
+        add(family!(IoError {
+            EPERM => Refused, EEOF => Eof, EINTR => Interrupted, EAGAIN => Again, EIO => Io,
+            ENOSPC => NoSpace, EROFS => ReadOnly, EPIPE => BrokenPipe, ECANCELED => Canceled, EBADF => BadHandle,
+        }));
+        add(family!(NetError {
+            EPERM => Refused, EEOF => Eof, EAGAIN => WouldBlock, ETIMEDOUT => Timeout, EBUSY => Busy,
+            ENOTOWNER => NotOwner, EACCES => Denied, EAUTH => Auth, EREPLAY => Replay,
+        }));
+        add(family!(IpcError {
+            EPERM => Refused, EPEERDIED => PeerDied, EREVOKED => Revoked, ENOSENDERS => NoSenders,
+            EMSGFORM => Form, EDEADLINE => Deadline, EADMIT => Admission, ERTPROXY => RtProxy,
+            ETIMEDOUT => Timeout, ECANCELED => Canceled, EBUSY => Busy, EAGAIN => Again,
+            EABIVERSION => Abi, EPURGED => Purged,
+        }));
+        add(family!(RingError { EPERM => Refused, EBUSY => Busy, EAGAIN => Again, EACCES => Denied, EIO => Io, }));
+        add(family!(PortError {
+            EPERM => Refused, EBUSY => Busy, EAGAIN => Empty, ETIMEDOUT => Timeout, EINTR => Interrupted,
+            ENOENT => NoSource,
+        }));
+        add(family!(DeviceError {
+            EPERM => Refused, ENODEV => NoDevice, EBUSY => Taken, ENOENT => NotFound, ENOTOWNER => NotOwner,
+            EACCES => Denied, EIO => Io, ESAFETY => Safety, ETOPOLOGY => Topology,
+        }));
+        add(family!(ModuleError { EPERM => Refused, EEXIST => Exists, EOTASIG => Signature, EROLLBACK => Rollback, }));
+        named
+    }
+
+    #[test]
+    fn every_errno_decodes_to_its_documented_variant() {
+        every_family();
+    }
+
+    #[test]
+    fn every_errno_is_named_by_a_family() {
+        let named = every_family();
+        let missing: Vec<Errno> = Errno::ALL.iter().copied().filter(|&e| !named.contains(&errno(e))).collect();
+        assert!(missing.is_empty(), "named by no family: {missing:?}");
+    }
+
+    #[test]
+    fn errno_all_is_every_number_the_table_decodes() {
+        let all: BTreeSet<u16> = Errno::ALL.iter().map(|&e| errno(e)).collect();
+        assert_eq!(all.len(), Errno::ALL.len(), "Errno::ALL repeats a code");
+        let decoded: BTreeSet<u16> =
+            (1..=u16::MAX).filter(|&n| Errno::from_syscall_ret(-(n as i64)).is_some()).collect();
+        assert_eq!(all, decoded);
+    }
+
+    #[test]
+    fn a_word_that_is_not_an_errno_decodes_to_other() {
+        for w in [0, 1, 7, isize::MAX, -(u16::MAX as isize) - 1, isize::MIN] {
+            assert_eq!(FsError::from_word(w), FsError::Other(NOT_AN_ERRNO), "word {w}");
+        }
+        assert_eq!(IpcError::from_word(-300), IpcError::Other(NonZeroU16::new(300).unwrap()));
+        assert_eq!(IpcError::from_word(-300).errno(), 300);
+    }
+
+    #[test]
+    fn layout_an_error_is_one_word_and_a_handle_result_two() {
+        macro_rules! sizes {
+            ($($f:ident),*) => {$(
+                assert_eq!(size_of::<$f>(), 4, stringify!($f));
+                assert_eq!(size_of::<Result<(), $f>>(), 4, stringify!($f));
+                assert!(size_of::<Result<Cap<File>, $f>>() <= 8, stringify!($f));
+                assert!(size_of::<Result<u32, $f>>() <= 8, stringify!($f));
+            )*};
+        }
+        sizes!(TableError, SpawnError, StopError, WaitError, SleepError, SchedError, MemError, FsError,
+               IoError, NetError, IpcError, RingError, PortError, DeviceError, ModuleError);
+    }
+}
