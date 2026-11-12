@@ -5,7 +5,7 @@
 
 ## Summary
 
-Three slices of the Linux driver layer ([linux.md](../linux.md#path-2-the-linux-kernel-driver-slice-lx)) need the module set to run in ring 3: ext4 (the Linux module set is for journaled read-write ext4; a read-only ext4 volume is already served natively from ring 3, see [storage.md](../storage.md#ext4-served-from-ring-3)), the URB adapter for the HID quirk drivers, and the IMX219 sensor pilot. This note lists the Linux sources each one needs at the pinned tag, and specifies what running the ext4 module set in a ring-3 server needs on all three ISAs, with no GPL code in ring 0: a fixed low window for module memory, a virtual interrupt flag, and per-CPU state and `current` without privileged registers. On the module set as built, interrupt state needs no kernel mechanism on any ISA, and per-CPU state needs none on riscv64 and x86_64 while a server runs its Linux code on one thread. The kernel side is the window, the aarch64 thread pointer kept per task for a Linux class server, and a per-thread base register once a server runs more than one thread.
+Three slices of the Linux driver layer ([linux.md](../linux.md#path-2-the-linux-kernel-driver-slice-cratesdriverslx)) need the module set to run in ring 3: ext4 (the Linux module set is for journaled read-write ext4; a read-only ext4 volume is already served natively from ring 3, see [storage.md](../storage.md#ext4-served-from-ring-3)), the URB adapter for the HID quirk drivers, and the IMX219 sensor pilot. This note lists the Linux sources each one needs at the pinned tag, and specifies what running the ext4 module set in a ring-3 server needs on all three ISAs, with no GPL code in ring 0: a fixed low window for module memory, a virtual interrupt flag, and per-CPU state and `current` without privileged registers. On the module set as built, interrupt state needs no kernel mechanism on any ISA, and per-CPU state needs none on riscv64 and x86_64 while a server runs its Linux code on one thread. The kernel side is the window, the aarch64 thread pointer kept per task, and, once a server runs Linux code on more than one thread, a per-thread base register.
 
 Source: `crates/drivers/lx/FS_EXT4_UNRESOLVED`, `crates/drivers/lx/DEVICE_SOURCES`, `tools/build/third_party_fetch.sh linux`, `tools/build/lx_kbuild/`.
 
@@ -27,7 +27,7 @@ Every file below is part of the pinned commit, and `tools/build/third_party_fetc
 | URB adapter | `drivers/hid/{hid-core,hid-input,hid-quirks,hid-generic}.c` with `hid-ids.h` and `hid-haptic.h`, `drivers/hid/usbhid/`, and the leaves `hid-multitouch.c` and `hid-playstation.c` | `drivers/usb/core/{urb,message,driver,usb,hub}.c`, `drivers/input/{input,input-mt,ff-core,ff-memless}.c` | usb and hid ids, which are not a hwbus bus kind yet |
 | Sensor pilot | `drivers/media/i2c/imx219.c`, `drivers/media/v4l2-core/`, `drivers/media/mc/` | `drivers/i2c/i2c-core-base.c`, `drivers/regulator/{core,devres}.c`, `drivers/clk/clk.c`, `drivers/gpio/{gpiolib,gpiolib-devres}.c`, and `property.c`, `power/runtime.c` and `regmap/` under `drivers/base/` (already in the set) | `crates/drivers/lx/DEVICE_SOURCES`: `media drivers/media/i2c/imx219.c`, the selector `dt:sony,imx219` |
 
-For ext4, each symbol in `crates/drivers/lx/FS_EXT4_UNRESOLVED` was mapped to the file that holds its `EXPORT_SYMBOL` at the pinned commit. The mapping skips other architectures and the configurations the Kbuild does not use: `mm/nommu.c` (no MMU), and `rcu/tiny.c` and `locking/rtmutex_api.c` under the Linux `kernel/` directory (tiny RCU and PREEMPT_RT). 399 of the 401 symbols map directly. `get_random_u16` and `get_random_u32` are exported through a macro in `drivers/char/random.c`.
+For ext4, each symbol in `crates/drivers/lx/FS_EXT4_UNRESOLVED` was mapped to the file that holds its `EXPORT_SYMBOL` at the pinned commit. The mapping skips other architectures and the configurations the Kbuild does not use: `mm/nommu.c` (no MMU), and `rcu/tiny.c` and `locking/rtmutex_api.c` under the Linux `kernel/` directory (tiny RCU and PREEMPT_RT). Every symbol maps directly except `get_random_u16` and `get_random_u32`, which are exported through a macro in `drivers/char/random.c`.
 
 For the two leaves, the list holds the files that export the symbols their sources call by name. The exact import set is the one `tools/lint/lx_license_lint.py --ko` computes over the first Kbuild of each leaf. Each slice records that set the way the ext4 set is recorded.
 
@@ -50,18 +50,18 @@ Source: `tools/build/lx_kbuild/kbuild-in.sh` (`strip_opt_alts`), `tools/build/lx
 
 ### 1. A fixed low window for module memory
 
-Every user address today lies below `USER_STACK_TOP`, which is the board's `RAM_BASE`, or 2 GiB when `RAM_BASE` is 0. That keeps all user memory below 2 GiB on every board in `crates/drivers/base/src/platform.rs`, so each module's reach holds: x86_64 `R_X86_64_32S` absolutes, riscv64 `medany` (±2 GiB PC-relative) and aarch64 ADRP (±4 GiB). This holds only as a side effect of how the boards lay out memory, not as a rule anything enforces. Native `SYS_MO_MAP` ignores its address hint and places mappings above the break, and the Linux personality refuses `MAP_FIXED`. The loader refuses a relocation that does not reach instead of truncating it, so a layout change would cost a refused module, not corrupted code.
+Every user address lies below `USER_STACK_TOP`, which is the board's `RAM_BASE`, or 2 GiB when `RAM_BASE` is 0. That keeps all user memory below 2 GiB on every board in `crates/drivers/base/src/platform.rs`, so each module's reach holds: x86_64 `R_X86_64_32S` absolutes, riscv64 `medany` (±2 GiB PC-relative) and aarch64 ADRP (±4 GiB). Native `SYS_MO_MAP` places a mapping without a fixed address above the break, and the Linux personality refuses `MAP_FIXED`. The loader refuses a relocation that does not reach instead of truncating it, so a layout change costs a refused module, not corrupted code.
 
-The window makes the property explicit and checked:
+A fixed window turns that layout into a rule the build checks:
 
 - Kconfig `LX_MODULE_WINDOW_BASE` and `LX_MODULE_WINDOW_SIZE`, one default for the three ISAs (64 MiB to 96 MiB), because their user layouts agree there: the image and the break stay below 32 MiB (`USER_LOW_MAX`), the vDSO is at 512 MiB, and no native mapping is placed in between. The build (`crates/core/sched/src/process.rs`) refuses a window that is not page-aligned, that starts below `USER_LOW_MAX` (so the break, which stops there, never grows into it), that ends above the vDSO page, or whose end lies more than 128 MiB above the lowest user address. That last bound is the reach of an aarch64 direct branch (`CALL26`, `JUMP26`; the loader has no veneers), the shortest of the three ISAs; it also keeps riscv64's PC-relative pairs and x86_64's `PC32` and `32S` fields (2 GiB) in reach.
 - A fixed, no-replace placement flag on the existing `SYS_MO_MAP` (`MAP_FIXED_NOREPLACE`, Linux's value 0x100000), so no new syscall number (`crates/core/syscall/src/module_window.rs`). The kernel honours it only inside the window and only for a task that holds a live module token, that is, between its `DOMAIN_MODULE_VERIFY` and the `DOMAIN_MODULE_MAP_X` that consumes the token: only a Linux driver server, while it loads a module. This uses state the kernel already keeps instead of a per-task `lx_class` flag. It refuses an overlap with `EEXIST`, a page the kernel maps for itself (riscv64 shares the low gigabyte's tables with the kernel's device windows) with `EINVAL`, and commits the pages at once, never executable. The break and hint-less mappings never allocate inside the window.
 - `DOMAIN_MODULE_MAP_X` refuses a text range outside the window.
 - The server places each module with the loader's planner (`azos_lx_loader::Window`): text, then data from the next page, so no page is both, then one unmapped guard page.
 
-The server image, whose symbols the modules import, is linked low in every ISA's user layout (`sdk/ld/user_*.ld`: 0x10000 on aarch64 and x86_64, 0x200000 on riscv64). Both of its relocation reaches therefore hold: the x86_64 absolute range and the riscv64 and aarch64 PC-relative range.
+The server image, whose symbols the modules import, is linked low on every ISA, at the image base of the native user targets (`--image-base=0x200000` in `sdk/targets/<isa>-unknown-azos.json`). Both of its relocation reaches therefore hold: the x86_64 absolute range and the riscv64 and aarch64 PC-relative range.
 
-Source: `crates/core/sched/src/process.rs` (`USER_STACK_TOP`), `crates/core/syscall/src/handlers.rs` (`sys_mmap`), `crates/core/syscall/src/linux.rs` (`sys_mmap`), `crates/core/syscall/src/module_ops.rs` (`sys_module_map_x`).
+Source: `crates/core/sched/src/process.rs` (`USER_STACK_TOP`, the window checks), `config/axes/Kconfig.personality`, `crates/core/syscall/src/module_window.rs`, `crates/core/syscall/src/module_ops.rs` (`sys_module_map_x`), `crates/core/lx-loader/src/window.rs`, `sdk/targets`.
 
 ### 2. A virtual interrupt flag
 
@@ -133,15 +133,17 @@ The kernel's part is the window (a flag and its checks) and, on aarch64, `TPIDR_
 
 Source: `tools/lint/lx_license_lint.py` (T1 to T5, A1).
 
-### Work needed
+### Where each piece lives
 
-1. **lx-module-window** (kernel, three ISAs): the Kconfig window, the fixed no-replace flag on `SYS_MO_MAP` for a task that holds a live module token, the break kept out of the window by construction, the window check in `DOMAIN_MODULE_MAP_X`, and the loader's planner, which `lxsrv` uses. Host tests in `tests/host/syscall-tests` and `tests/host/lx-loader-tests`, each with a canary.
-2. **lx-insn-rewrite** (`crates/core/lx-loader`, ring 3): the riscv64 `sstatus` rewrites and the aarch64 `SP_EL0`/`TPIDR_EL1`/`TPIDR_EL2` rewrites, with a refusal for anything else privileged. Host tests in `tests/host/lx-loader-tests` over the built filesystem set: no privileged instruction is left, and the canary is a module with one other CSR.
-3. **lx-tpidr-el0**, then **arm-tpidr-all-tasks** (kernel, aarch64): `TPIDR_EL0` saved and restored per task for every task, not only for Linux-personality tasks (a native relibc task writes it too). Tested with ktests whose canary keeps only the Linux-personality slots.
-4. **lx-virtual-irq** (`crates/drivers/lx/emul`): `request_irq`, `request_threaded_irq`, `free_irq`, `enable_irq` and `disable_irq` over the kernel's mask-until-ACK line, with thread functions on their own tasks. The `irqsave` family over the emulated interrupt flag, with sleeping inside it refused and counted, was already in `crates/drivers/lx/emul/src/lock.rs`; the exported `_raw_spin_lock_irqsave` symbols are the ext4 slice's.
-5. **lx-percpu-single** (`crates/drivers/lx/emul`): the preemption count and the spinlock calls that raise it, the CPU number, and `current` as a word per task, installed at each task switch through the server's `CurrentOps`. The `lxsrv` side (the per-ISA install, the glue values above) comes with the ext4 slice.
-6. **ext4-lx-slice** itself: the symbols `crates/drivers/lx/FS_EXT4_UNRESOLVED` lists, over items 1 to 5.
-7. **Deferred until a multi-threaded server exists:** the x86_64 per-thread user GS base and the aarch64 per-thread `TPIDRRO_EL0`.
+| Piece | Where | Tests |
+|---|---|---|
+| The module window: the Kconfig range, the fixed no-replace flag on `SYS_MO_MAP` for a task that holds a live module token, the break kept below it, the window check in `DOMAIN_MODULE_MAP_X`, and the loader's planner | `crates/core/sched/src/process.rs`, `crates/core/syscall/src/module_window.rs`, `crates/core/lx-loader/src/window.rs`, `lxsrv` | `tests/host/syscall-tests`, `tests/host/lx-loader-tests` |
+| The instruction rewriter: the riscv64 `sstatus` rewrites and the aarch64 `SP_EL0`/`TPIDR_EL1`/`TPIDR_EL2` rewrites, with a refusal for anything else privileged | `crates/core/lx-loader/src/riscv64.rs`, `crates/core/lx-loader/src/aarch64.rs` | `tests/host/lx-loader-tests`, over the built filesystem set |
+| `TPIDR_EL0` saved and restored per task for every task (a native relibc task writes it too) | `crates/core/sched/src/fp.rs` | ktests in `kernel/src/boot/sched.rs` |
+| Interrupt lines: `request_irq`, `request_threaded_irq`, `free_irq`, `enable_irq` and `disable_irq` over the kernel's mask-until-ACK line, with thread functions on their own tasks; the `irqsave` family over the emulated interrupt flag | `crates/drivers/lx/emul/src/irq.rs`, `crates/drivers/lx/emul/src/lock.rs` | the crate's unit tests |
+| The preemption count, the spinlock calls that raise it, the CPU number, and `current` as a word per task, installed at each task switch through the server's `CurrentOps` | `crates/drivers/lx/emul/src/percpu.rs` | the crate's unit tests |
+
+The ext4 slice builds on these: it provides the symbols `crates/drivers/lx/FS_EXT4_UNRESOLVED` still lists, including the exported `_raw_spin_lock_irqsave` family, and the `lxsrv` side of the per-CPU design (the per-ISA install and the glue values above). The x86_64 per-thread user GS base and the aarch64 per-thread `TPIDRRO_EL0` wait for the first server that runs Linux code on more than one thread.
 
 ## Drawbacks
 
@@ -166,9 +168,9 @@ Source: `tools/lint/lx_license_lint.py` (T1 to T5, A1).
 ## Unresolved questions
 
 - Whether a later slice reads interrupt state, for example `irqs_disabled()` under lockdep. The Kbuild configuration has lockdep off.
-- Whether the module window's exact placement should also require the row's `lx_class` (the per-task flag lx-tpidr-el0 adds) on top of the live module token.
+- Whether the module window's exact placement should also require the topology row's `lx_class` on top of the live module token.
 
 ## Future possibilities
 
 - The usb and hid bus kinds in `tools/build/lx_device_table.py`, which turn the URB adapter's leaves into `crates/drivers/lx/DEVICE_SOURCES` lines.
-- Per-thread bases for multi-threaded servers, as listed under the work needed.
+- Per-thread bases for multi-threaded servers, as described under [What SMP would need](#what-smp-would-need).
