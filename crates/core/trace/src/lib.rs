@@ -236,19 +236,19 @@ mod isa {
         }
     }
     use azos_arch::ARCH;
-    use azos_arch_api::Cpu;
+    use azos_arch_api::{Cpu, Pmu};
     /// The dense CPU id (`Cpu::hart_id`, at `%gs:0`).
     #[inline(always)]
     pub fn cpu() -> usize {
         ARCH.hart_id()
     }
-    /// The TSC, or the clock it is scaled to (`Cpu::now_ticks`, at the
-    /// `TIMER_FREQ` the region publishes and the vDSO reads): a raw TSC is
-    /// not the timebase a reader converts with.
+    /// The core cycle counter (`Pmu::cycles`), or the TSC scaled to the
+    /// `TIMER_FREQ` the region publishes and the vDSO reads (`Cpu::now_ticks`):
+    /// a raw TSC is not the timebase a reader converts with.
     #[inline(always)]
     pub fn ts() -> u64 {
         if super::TS_IS_CYCLES {
-            unsafe { core::arch::x86_64::_rdtsc() }
+            ARCH.cycles()
         } else {
             ARCH.now_ticks()
         }
