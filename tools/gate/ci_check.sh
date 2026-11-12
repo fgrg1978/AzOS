@@ -13218,7 +13218,7 @@ host_job host_canary_row "pkg: unrecorded refusal canary" pkg-tests pkg-unrecord
 # rpc-hello-*-canary: `Rpc::on_hello` leaves out one of its checks before the key
 # agreement (rate per peer, size, the nonce already answered) or one bound of its log.
 host_job host_canary_row "rpc: hello rate canary" rpc-tests rpc-hello-rate-canary \
-    a_stream_of_hellos_costs_one_key_agreement_per_rto
+    a_stream_of_forged_hellos_costs_a_few_key_agreements_per_rto
 host_job host_canary_row "rpc: hello size canary" rpc-tests rpc-hello-short-canary \
     a_hello_too_short_to_be_a_handshake_costs_no_key_agreement
 host_job host_canary_row "rpc: hello log canary" rpc-tests rpc-hello-log-canary \
@@ -13234,6 +13234,18 @@ host_job host_canary_row "rpc: hello floor canary" rpc-tests rpc-hello-floor-can
 # rpc-epoch-floor-canary: a Hello of an older boot is judged only within its own epoch.
 host_job host_canary_row "rpc: boot epoch order canary" rpc-tests rpc-epoch-floor-canary \
     a_hello_of_an_older_boot_is_refused_by_comparison
+# rpc-hello-charge-early-canary: a forged frame closes the window of the listed peer it names.
+host_job host_canary_row "rpc: forged hello window canary" rpc-tests rpc-hello-charge-early-canary \
+    a_forged_hello_does_not_starve_the_peer_it_names
+# rpc-hello-seen-canary: only the last boot epoch's nonce is remembered per peer.
+host_job host_canary_row "rpc: two boots floor canary" rpc-tests rpc-hello-seen-canary \
+    two_captured_boots_do_not_alternate_past_the_floor
+# rpc-hello-floors-small-canary: four floor slots for every listed peer.
+host_job host_canary_row "rpc: peer floors canary" rpc-tests rpc-hello-floors-small-canary \
+    every_listed_peer_keeps_its_hello_floor
+# rpc-quota-rerun-canary: a paid call number reruns unpaid without bound.
+host_job host_canary_row "rpc: paid rerun bound canary" rpc-tests rpc-quota-rerun-canary \
+    a_paid_call_number_reruns_only_as_the_dialers_resends
 # rpc-quota-resend-canary: a resent call spends its QUOTA use again.
 host_job host_canary_row "rpc: quota resend canary" rpc-tests rpc-quota-resend-canary \
     a_resent_call_does_not_spend_its_quota_twice

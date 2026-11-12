@@ -299,3 +299,28 @@ fn the_warrant_record_names_the_call_that_minted_it() {
         .collect();
     assert_eq!(derives, vec![42]);
 }
+
+/// **A paid call number does not run unpaid without bound.** The dialer's own
+/// resends (at most `retries`, inside `rto * (retries + 1)`) are free; past
+/// either, the call pays again. A token of one use: call 10 runs, its three
+/// resends run, the fourth resend is refused; after the window a resend is
+/// refused too.
+///
+/// **Canary** (`rpc-quota-rerun-canary`): any of the last paid numbers runs
+/// unpaid however often, and the fourth resend runs.
+#[test]
+fn a_paid_call_number_reruns_only_as_the_dialers_resends() {
+    let (mut w, mut f) = session();
+    let refused = IdlError::Refused.status();
+    let q = [Caveat::new(cav::QUOTA, 1)];
+    assert_eq!(read(&mut w, &mut f, 10, &q), 0);
+    for k in 1..=3 {
+        assert_eq!(read(&mut w, &mut f, 10, &q), 0, "resend {k}");
+    }
+    assert_eq!(read(&mut w, &mut f, 10, &q), refused, "a fourth resend pays, and the use is gone");
+
+    let (mut w, mut f) = session();
+    assert_eq!(read(&mut w, &mut f, 10, &q), 0);
+    w.advance(500 * MS);
+    assert_eq!(read(&mut w, &mut f, 10, &q), refused, "a resend after the window pays again");
+}

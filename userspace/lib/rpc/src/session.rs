@@ -286,7 +286,7 @@ pub struct Session {
     pub quotas: [Quota; QUOTAS_MAX],
     /// The numbers of the last calls whose budgets were spent: a resend of one
     /// runs again (an idempotent op) without taking another use.
-    pub paid: [u64; PAID_KEPT],
+    pub paid: [Paid; PAID_KEPT],
     pub paid_at: u8,
     pub minted: [Minted; MINTED_CAP],
     /// The keys of the session: every frame after the handshake is sealed
@@ -329,22 +329,73 @@ pub struct Pending {
     pub ack_len: u8,
 }
 
-/// What a peer's authenticated Hellos have reached, and when a handshake
-/// last started for it: the state that outlives the pending slot.
+/// A call whose budgets were spent: when, and how often it ran again unpaid.
+#[derive(Clone, Copy)]
+pub struct Paid {
+    pub seq: u64,
+    pub first_ns: u64,
+    pub repeats: u8,
+}
+
+impl Paid {
+    pub const NONE: Paid = Paid { seq: 0, first_ns: 0, repeats: 0 };
+}
+
+/// Boot epochs of one peer a floor remembers.
+pub const SEEN_EPOCHS: usize = 4;
+
+/// What a peer's authenticated Hellos have reached: the state that outlives the
+/// pending slot, keyed by the peer's node id and written only after a key
+/// agreement with that peer's pinned key succeeded.
 #[derive(Clone, Copy)]
 pub struct HelloFloor {
     pub used: bool,
     pub peer: NodeId,
-    /// A Hello of `peer` has been answered: `epoch` and `nonce` are its.
+    /// The highest `(epoch, nonce)` answered (valid when `have`).
     pub have: bool,
-    pub epoch: u32,
-    pub nonce: u64,
-    /// When the last key agreement for `peer` began (0: none).
+    pub top: (u32, u64),
+    /// The highest nonce answered in each of the last few epochs, for epochs
+    /// that are not ordered: a Hello of any of them at or below that is a replay.
+    pub seen: [(u32, u64); SEEN_EPOCHS],
+    pub seen_at: u8,
+    /// When the last key agreement that succeeded for `peer` began (0: none).
     pub dh_ns: u64,
 }
 
 impl HelloFloor {
-    pub const NONE: HelloFloor = HelloFloor { used: false, peer: 0, have: false, epoch: 0, nonce: 0, dh_ns: 0 };
+    pub const NONE: HelloFloor =
+        HelloFloor { used: false, peer: 0, have: false, top: (0, 0), seen: [(0, 0); SEEN_EPOCHS], seen_at: 0, dh_ns: 0 };
+
+    /// Is a Hello of `(epoch, nonce)` one this floor has answered or passed?
+    /// With ordered epochs: no newer than the highest answered. Else: at or
+    /// below the highest nonce answered in that same epoch, for any epoch kept.
+    pub fn covers(&self, ordered: bool, epoch: u32, nonce: u64) -> bool {
+        if !self.have {
+            return false;
+        }
+        if ordered {
+            (epoch, nonce) <= self.top
+        } else if cfg!(feature = "rpc-hello-seen-canary") {
+            self.top.0 == epoch && nonce <= self.top.1
+        } else {
+            self.seen.iter().any(|&(e, n)| e == epoch && e != 0 && nonce <= n)
+        }
+    }
+
+    /// Note that a Hello of `(epoch, nonce)` was answered.
+    pub fn note(&mut self, epoch: u32, nonce: u64) {
+        if !self.have || (epoch, nonce) > self.top {
+            self.top = (epoch, nonce);
+        }
+        self.have = true;
+        match self.seen.iter_mut().find(|(e, _)| *e == epoch) {
+            Some(slot) => slot.1 = slot.1.max(nonce),
+            None => {
+                self.seen[self.seen_at as usize % SEEN_EPOCHS] = (epoch, nonce);
+                self.seen_at = self.seen_at.wrapping_add(1);
+            }
+        }
+    }
 }
 
 impl Pending {
@@ -391,7 +442,7 @@ impl Session {
             dedupe: Dedupe::new(0),
             warrants: [Warrant { live: false, iface: 0, caveats: [Caveat::new(0, 0); CAVEATS_MAX], n_caveats: 0, handle: 0, expiry_ns: 0 }; WARRANTS_MAX],
             quotas: [Quota { live: false, lineage: [0; SIG_BYTES], left: 0 }; QUOTAS_MAX],
-            paid: [0; PAID_KEPT],
+            paid: [Paid::NONE; PAID_KEPT],
             paid_at: 0,
             minted: [Minted { live: false, handle: 0, expiry_ns: 0 }; MINTED_CAP],
             chan: Channel::idle(),
@@ -413,18 +464,35 @@ impl Session {
     /// earlier token verifies in it).
     pub fn reset_quotas(&mut self) {
         self.quotas.iter_mut().for_each(|q| q.live = false);
-        self.paid = [0; PAID_KEPT];
+        self.paid = [Paid::NONE; PAID_KEPT];
     }
 
-    /// Were the budgets of call `seq` already spent? (Call numbers start at 1.)
-    pub fn has_paid(&self, seq: u64) -> bool {
-        seq != 0 && self.paid.contains(&seq)
+    /// May call `seq`, whose budgets were already spent, run again unpaid? Only
+    /// as the dialer's own resends: within `window_ns` of the first try and at
+    /// most `max_repeats` times; beyond that it pays again. (Call numbers
+    /// start at 1.)
+    pub fn rerun_unpaid(&mut self, seq: u64, now: u64, window_ns: u64, max_repeats: u8) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        let Some(p) = self.paid.iter_mut().find(|p| p.seq == seq) else { return false };
+        if now.saturating_sub(p.first_ns) > window_ns || p.repeats >= max_repeats {
+            return false;
+        }
+        p.repeats += 1;
+        true
     }
 
-    /// Note that the budgets of call `seq` were spent.
-    pub fn note_paid(&mut self, seq: u64) {
-        self.paid[self.paid_at as usize % PAID_KEPT] = seq;
-        self.paid_at = self.paid_at.wrapping_add(1);
+    /// Note that the budgets of call `seq` were spent at `now`.
+    pub fn note_paid(&mut self, seq: u64, now: u64) {
+        let at = match self.paid.iter().position(|p| p.seq == seq) {
+            Some(k) => k,
+            None => {
+                self.paid_at = self.paid_at.wrapping_add(1);
+                self.paid_at as usize % PAID_KEPT
+            }
+        };
+        self.paid[at] = Paid { seq, first_ns: now, repeats: 0 };
     }
 
     /// Take one use from each of `budgets`, all or none: false (nothing taken)

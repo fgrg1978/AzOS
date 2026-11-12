@@ -33,7 +33,11 @@ use crate::wire::{
     cav, frags_for, get_data, get_desc, get_header, get_token, is_hello, put_desc, put_header, put_token, Asm, Caveat,
     Header, Kind, FRAGS_MAX, FRAG_BODY, FRAME_MAX, HEADER_BYTES, HELLO_MAX, MSG_CAP,
 };
+use crate::policy::PEERS_MAX;
 use crate::{Config, Host, Link, NodeId, IFACES_MAX, MAX_SESSIONS, MINTED_CAP, WARRANTS_MAX};
+
+/// Key agreements that may fail in one `rto` window, over every peer.
+const DH_FAIL_BUDGET: u8 = 4;
 
 const RW: u16 = CapPerms::RW.bits() as u16;
 const WRITE: u16 = CapPerms::WRITE.bits() as u16;
@@ -101,7 +105,10 @@ pub struct Rpc<H: Host, L: Link> {
     /// Handshakes answered and not yet confirmed (see [`Pending`]).
     pending: [Pending; MAX_SESSIONS],
     /// Per peer: the newest Hello answered and when a key agreement last began.
-    floors: [HelloFloor; MAX_SESSIONS],
+    floors: [HelloFloor; PEERS_MAX],
+    /// The failed key agreements of the current `rto` window, over every peer.
+    dh_fail_ns: u64,
+    dh_fail_n: u8,
     /// Hellos refused or dropped before a session since the last line logged.
     hello_unlogged: u32,
     /// When that line was written (valid once `hello_logged`).
@@ -224,7 +231,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
             catalog,
             sessions: [Session::free(), Session::free(), Session::free(), Session::free()],
             pending: [Pending::free(), Pending::free(), Pending::free(), Pending::free()],
-            floors: [HelloFloor::NONE; MAX_SESSIONS],
+            floors: [HelloFloor::NONE; PEERS_MAX],
+            dh_fail_ns: 0,
+            dh_fail_n: 0,
             hello_unlogged: 0,
             hello_log_ns: 0,
             hello_logged: false,
@@ -399,24 +408,48 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
         if let Some(si) = self.si_by_peer(h.node) {
             let s = &self.sessions[si];
-            if self.not_newer(s.peer_epoch, s.nonce, h) {
+            let covered = if self.cfg.epoch_ordered {
+                (h.epoch, h.seq) <= (s.peer_epoch, s.nonce)
+            } else {
+                h.epoch == s.peer_epoch && h.seq <= s.nonce
+            };
+            if covered {
                 return;
             }
         }
         let now = self.host.now_ns();
-        let fi = self.floor_of(h.node);
-        let f = self.floors[fi];
-        if f.have && self.not_newer(f.epoch, f.nonce, h) && !cfg!(feature = "rpc-hello-floor-canary") {
-            return;
+        let ordered = self.cfg.epoch_ordered && !cfg!(feature = "rpc-epoch-floor-canary");
+        let fi = self.floor_find(h.node);
+        if let Some(fi) = fi {
+            if self.floors[fi].covers(ordered, h.epoch, h.seq) && !cfg!(feature = "rpc-hello-floor-canary") {
+                return;
+            }
         }
         if body.len() < chan::HELLO_MIN && !cfg!(feature = "rpc-hello-short-canary") {
             return;
         }
-        if f.dh_ns != 0 && now.saturating_sub(f.dh_ns) < self.cfg.rto_ns && !cfg!(feature = "rpc-hello-rate-canary") {
-            self.hello_unlogged = self.hello_unlogged.saturating_add(1);
+        // The key agreements this costs are bounded without keying anything by the
+        // frame's plaintext claims: one per peer per `rto` after a handshake that
+        // verified (a captured Hello replayed), and a few per `rto` over every peer
+        // for the ones that did not. A forged frame never closes a listed peer's window.
+        let window = self.cfg.rto_ns;
+        let canary = cfg!(feature = "rpc-hello-rate-canary");
+        let peer_busy = fi.is_some_and(|fi| {
+            let d = self.floors[fi].dh_ns;
+            d != 0 && now.saturating_sub(d) < window
+        });
+        if now.saturating_sub(self.dh_fail_ns) >= window {
+            self.dh_fail_ns = now;
+            self.dh_fail_n = 0;
+        }
+        if (peer_busy || self.dh_fail_n >= DH_FAIL_BUDGET) && !canary {
+            self.hello_note(b"[rpcsrv] hello dropped: key agreements over budget for this window");
             return;
         }
-        self.floors[fi].dh_ns = now.max(1);
+        if cfg!(feature = "rpc-hello-charge-early-canary") {
+            let i = self.floor_slot(h.node);
+            self.floors[i].dh_ns = now.max(1);
+        }
         let Some(mut sk) = self.host.static_key() else { return };
         let mut eph = [0u8; 32];
         if !self.host.entropy(&mut eph) {
@@ -438,14 +471,15 @@ impl<H: Host, L: Link> Rpc<H, L> {
         chan::wipe(&mut sk);
         chan::wipe(&mut eph);
         let Some((channel, an, pn)) = r else {
+            self.dh_fail_n = self.dh_fail_n.saturating_add(1);
             self.hello_note(b"[rpcsrv] hello refused: not the key the topology pins for that node");
             return;
         };
         let Some((offered, no)) = get_ids(&payload[..pn]) else { return };
+        let fi = self.floor_slot(h.node);
         let f = &mut self.floors[fi];
-        f.have = true;
-        f.epoch = h.epoch;
-        f.nonce = h.seq;
+        f.note(h.epoch, h.seq);
+        f.dh_ns = now.max(1);
         // One slot per peer; else a free one; else the oldest is replaced.
         let pi = self
             .pending
@@ -472,28 +506,29 @@ impl<H: Host, L: Link> Rpc<H, L> {
         send_hello_frame(&mut self.link, &mut self.tx, h.node, &rh, &ack[..an]);
     }
 
-    /// Is Hello `h` no newer than the one answered at (`epoch`, `nonce`)? With
-    /// ordered epochs an older boot is older whatever its nonce; else only a
-    /// Hello of the same epoch is judged, by its nonce.
-    fn not_newer(&self, epoch: u32, nonce: u64, h: &Header) -> bool {
-        if self.cfg.epoch_ordered && !cfg!(feature = "rpc-epoch-floor-canary") {
-            (h.epoch, h.seq) <= (epoch, nonce)
-        } else {
-            h.epoch == epoch && h.seq <= nonce
-        }
+    /// The slot of `peer`'s Hello floor, if it has one.
+    fn floor_find(&self, peer: NodeId) -> Option<usize> {
+        self.floors.iter().take(self.floor_slots()).position(|f| f.used && f.peer == peer)
     }
 
-    /// The slot of `peer`'s Hello floor, a free one (or the one whose key
-    /// agreement is oldest) for a peer without one.
-    fn floor_of(&mut self, peer: NodeId) -> usize {
-        if let Some(i) = self.floors.iter().position(|f| f.used && f.peer == peer) {
+    fn floor_slots(&self) -> usize {
+        if cfg!(feature = "rpc-hello-floors-small-canary") { MAX_SESSIONS } else { PEERS_MAX }
+    }
+
+    /// The slot of `peer`'s Hello floor, made for a peer that has none: a free
+    /// slot, or (past [`PEERS_MAX`] listed peers, which the policy cannot
+    /// have) the one whose last agreement is oldest.
+    fn floor_slot(&mut self, peer: NodeId) -> usize {
+        if let Some(i) = self.floor_find(peer) {
             return i;
         }
+        let n = self.floor_slots();
         let i = self
             .floors
             .iter()
+            .take(n)
             .position(|f| !f.used)
-            .unwrap_or_else(|| (0..MAX_SESSIONS).min_by_key(|&k| self.floors[k].dh_ns).unwrap_or(0));
+            .unwrap_or_else(|| (0..n).min_by_key(|&k| self.floors[k].dh_ns).unwrap_or(0));
         self.floors[i] = HelloFloor { used: true, peer, ..HelloFloor::NONE };
         i
     }
@@ -1153,7 +1188,14 @@ impl<H: Host, L: Link> Rpc<H, L> {
         // A resend of a call that already paid (the answer was lost, an
         // idempotent op runs again) takes nothing more.
         let budgets = grant.budget_list();
-        let paid = self.sessions[si].has_paid(h.seq) && !cfg!(feature = "rpc-quota-resend-canary");
+        let rerun = self.cfg.rto_ns.saturating_mul(u64::from(self.cfg.retries) + 1);
+        let paid = if cfg!(feature = "rpc-quota-resend-canary") {
+            false
+        } else if cfg!(feature = "rpc-quota-rerun-canary") {
+            self.sessions[si].paid.iter().any(|p| p.seq == h.seq && p.seq != 0)
+        } else {
+            self.sessions[si].rerun_unpaid(h.seq, now, rerun, self.cfg.retries)
+        };
         if !budgets.is_empty() && !paid {
             if !self.sessions[si].spend(budgets) {
                 for c in desc.caps.iter().take(made) {
@@ -1162,7 +1204,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 self.journal.refuse(now, peer, session, h.seq, session, refuse_n);
                 return self.reply_status(si, h, IdlError::Refused, false);
             }
-            self.sessions[si].note_paid(h.seq);
+            self.sessions[si].note_paid(h.seq, now);
         }
 
         // The call, through the peer's warrant, with the deadline the caller has left.

@@ -1350,25 +1350,50 @@ fn to_b(w: &mut World, frame: &[u8]) {
     w.b.rpc.on_frame(&mut w.b.asm, frame);
 }
 
-/// **One key agreement per peer per `rto`.** Fifty Hellos naming node 1, one
-/// after the other with rising nonces (what a host that can spoof the peer's
-/// address sends): B draws one ephemeral key and answers none. After an `rto`
-/// the next one is looked at, and the real node 1 is still answered.
+/// **Key agreements are bounded per `rto`.** Fifty forged Hellos naming node 1, one
+/// after the other (what a host that can spoof the peer's address sends): B runs
+/// at most `DH_FAIL_BUDGET` (4) key agreements for them and answers none. After
+/// an `rto` the next one is looked at, and the real node 1 is still answered.
 ///
 /// **Canary** (`rpc-hello-rate-canary`): every Hello runs the key agreement and
 /// the count reads fifty.
 #[test]
-fn a_stream_of_hellos_costs_one_key_agreement_per_rto() {
+fn a_stream_of_forged_hellos_costs_a_few_key_agreements_per_rto() {
     let mut w = World::new();
     for n in 0..50 {
         to_b(&mut w, &junk_hello(1000 + n));
     }
-    assert_eq!(w.b.st.borrow().ents, 1, "one key agreement for fifty Hellos");
+    assert_eq!(w.b.st.borrow().ents, 4, "four key agreements for fifty Hellos");
     assert_eq!(w.sent(B, Kind::HelloAck), 0);
+    assert!(w.b.st.borrow().log.contains("hello refused"), "{}", w.b.st.borrow().log);
     w.advance(110 * MS);
     to_b(&mut w, &junk_hello(2000));
-    assert_eq!(w.b.st.borrow().ents, 2, "the window passed: the next is looked at");
+    assert_eq!(w.b.st.borrow().ents, 5, "the window passed: the next is looked at");
     assert!(Forger::try_dial(&mut w, A, sk(A), 9, 0x3000_0001).is_some(), "the real node 1 is answered");
+}
+
+/// **A forged frame does not close a listed peer's window.** A frame that
+/// claims node 1 and fails the key agreement is followed at once by node 1's
+/// real Hello: it is answered. The drops that do happen (the window of a
+/// handshake that verified, the budget) are logged.
+///
+/// **Canary** (`rpc-hello-charge-early-canary`): the window is charged before
+/// the key agreement and the real Hello is dropped.
+#[test]
+fn a_forged_hello_does_not_starve_the_peer_it_names() {
+    let mut w = World::new();
+    to_b(&mut w, &junk_hello(10));
+    let (_, real) = hello_from_a(9, 100);
+    to_b(&mut w, &real);
+    assert_eq!(w.sent(B, Kind::HelloAck), 1, "the real Hello right after a forged one");
+    // A captured copy of a Hello that verified, replayed at once at a newer nonce, is inside
+    // the window of the verified one: dropped, and said so.
+    let (_, again) = hello_from_a(9, 101);
+    to_b(&mut w, &again);
+    assert_eq!(w.sent(B, Kind::HelloAck), 1);
+    w.advance(1_100 * MS);
+    to_b(&mut w, &junk_hello(5000));
+    assert!(w.b.st.borrow().log.contains("(+1 more)"), "the drop is counted into the next line: {}", w.b.st.borrow().log);
 }
 
 /// **A Hello too short to be a handshake message costs nothing**: no key
@@ -1457,4 +1482,70 @@ fn a_hello_of_an_older_boot_is_refused_by_comparison() {
     let (_, restart) = hello_from_a(6, 1);
     to_b(&mut w, &restart);
     assert_eq!(w.sent(B, Kind::HelloAck), 2, "a newer boot is answered");
+    // Two boots: the captured Hellos of boots 5 and 3 both stay refused after boot 6.
+    w.advance(110 * MS);
+    let (_, five) = hello_from_a(5, 1_000_000);
+    to_b(&mut w, &five);
+    assert_eq!(w.sent(B, Kind::HelloAck), 2, "boot 5 is older than boot 6");
+    assert_eq!(w.b.st.borrow().ents, ents + 1, "and costs no key agreement");
+}
+
+/// **With no ordered epoch, two captured Hellos of two boots do not alternate past
+/// the floor.** B answered node 1 at boot 4 and at boot 7 (random epochs, no
+/// order); a replay of either, at a nonce at or below what B answered, is dropped
+/// without a key agreement however often they alternate.
+///
+/// **Canary** (`rpc-hello-seen-canary`): only the last epoch is remembered, so the
+/// replay of the earlier boot's Hello is looked at again and answered.
+#[test]
+fn two_captured_boots_do_not_alternate_past_the_floor() {
+    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.epoch_ordered = false);
+    let (_, four) = hello_from_a(4, 500);
+    let (_, seven) = hello_from_a(7, 300);
+    to_b(&mut w, &four);
+    w.advance(110 * MS);
+    to_b(&mut w, &seven);
+    assert_eq!(w.sent(B, Kind::HelloAck), 2);
+    let ents = w.b.st.borrow().ents;
+    for _ in 0..3 {
+        w.advance(110 * MS);
+        to_b(&mut w, &four);
+        w.advance(110 * MS);
+        to_b(&mut w, &seven);
+    }
+    assert_eq!(w.b.st.borrow().ents, ents, "no replay costs a key agreement");
+}
+
+/// **A fifth listed peer does not evict the floor of the first.** B (node 20)
+/// lists five lower nodes; each is answered once; the first's captured older
+/// Hello is still dropped.
+///
+/// **Canary** (`rpc-hello-floors-small-canary`): the floors are sized by the sessions
+/// again (4 slots), the first peer's floor is evicted and its replay is looked at.
+#[test]
+fn every_listed_peer_keeps_its_hello_floor() {
+    let mut pol = String::new();
+    for n in [1u32, 3, 4, 5, 6] {
+        pol += &peer(&format!("fleet{n}"), n, n);
+    }
+    pol += "export probe 7 fleet
+";
+    let mut w = World::with_cfg(&policy_a(), &pol, |c| c.node = 20);
+    let from = |node: u32, nonce: u64| {
+        let pro = azos_rpc::chan::prologue(node, 20, 9, nonce);
+        let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
+        let (_, n) = azos_rpc::chan::dial(&sk(node), &pk(B), &pro, &[0xE3u8; 32], &[0u8], &mut hello).unwrap();
+        let mut f = vec![0u8; HEADER_BYTES + n];
+        put_header(&Header::new(Kind::Hello, 0, nonce, node, 9), &mut f);
+        f[HEADER_BYTES..].copy_from_slice(&hello[..n]);
+        f
+    };
+    for n in [1u32, 3, 4, 5, 6] {
+        to_b(&mut w, &from(n, 100));
+        w.advance(110 * MS);
+    }
+    assert_eq!(w.b.st.borrow().ents, 5, "each listed peer is answered: {}", w.b.st.borrow().log);
+    let ents = w.b.st.borrow().ents;
+    to_b(&mut w, &from(1, 50));
+    assert_eq!(w.b.st.borrow().ents, ents, "the first peer's older Hello is dropped before the key agreement");
 }
