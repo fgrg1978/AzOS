@@ -11,7 +11,7 @@
 
 use crate::pure::{parse_boot_meta, serialize_boot_meta, BootMeta};
 use crate::trust;
-use azos_crypto::keyset::{KeySet, Op, RECORD_DOMAIN};
+use azos_crypto::keyset::{genesis, record_hash, KeySet, Op, RECORD_DOMAIN};
 #[cfg(not(feature = "key-rotation"))]
 use azos_crypto::keyset::Refusal;
 use azos_crypto::sig::{key_id, TrustedKeys, KEY_LEN};
@@ -30,8 +30,19 @@ pub(crate) const B: u8 = 0x44;
 /// The root key: the only signer of records.
 pub(crate) const R: u8 = 0x52;
 
-/// A record signed by the root key (`_signer` names who the test thinks of as the author).
+thread_local! {
+    /// The hash of the record the test built last for each sequence number: what the next number links to.
+    static BUILT: std::cell::RefCell<std::collections::HashMap<u32, [u8; 32]>> = Default::default();
+}
+
+/// A record signed by the root key (`_signer` names who the test thinks of as the author), linked
+/// to the record the test built before it (the genesis value for the first).
 pub(crate) fn record(_signer: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
+    let prev = if seq == 1 {
+        genesis(&pk(A), &pk(R))
+    } else {
+        BUILT.with(|b| b.borrow().get(&(seq - 1)).copied().unwrap_or([0; 32]))
+    };
     let mut v = b"KSET".to_vec();
     v.extend_from_slice(&1u16.to_le_bytes());
     v.extend_from_slice(&64u16.to_le_bytes());
@@ -39,10 +50,12 @@ pub(crate) fn record(_signer: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) 
     v.extend_from_slice(&seq.to_le_bytes());
     v.extend_from_slice(&[op as u8, 0, 0, 0]);
     v.extend_from_slice(&epoch.to_le_bytes());
+    v.extend_from_slice(&prev);
     v.extend_from_slice(operand);
     let mut msg = RECORD_DOMAIN.to_vec();
     msg.extend_from_slice(&v);
     v.extend_from_slice(&sk(R).sign(&msg).to_bytes());
+    BUILT.with(|b| b.borrow_mut().insert(seq, record_hash(&v)));
     v
 }
 
@@ -169,6 +182,27 @@ mod chain {
             let want = if k == content.len() { 2 } else { 1 };
             assert_eq!(m.replay.set.seq(), want, "cut at {k}");
         }
+    }
+
+    /// A record from another chain, appended to a volume's chain file, is not applied: the replay stops
+    /// at the last record that links, the file's good length ends there, and applying it is refused.
+    /// **Canary:** `keyset-canary-prev-ignored`.
+    #[test]
+    fn a_record_from_another_chain_in_the_file_is_not_applied() {
+        use azos_crypto::keyset::Refusal;
+        let first = record(A, 1, Op::Add, 0, &pk(B));
+        let own_second = record(A, 2, Op::Add, 0, &pk(0x43));
+        // The other chain's second record: the root signed it, its number is the next, it links elsewhere.
+        let _other_first = record(A, 1, Op::Add, 0, &pk(0x45));
+        let foreign = record(A, 2, Op::Add, 0, &pk(0x66));
+        let mut file = first.clone();
+        file.extend_from_slice(&foreign);
+        let m = mirrors([&file, &[]], 0, 0);
+        assert_eq!((m.replay.set.seq(), m.good_len, m.replay.stopped), (1, first.len(), Some((first.len(), Refusal::Prev))));
+        assert!(!can_sign(&m.replay.set, 0x66));
+        let mut set = m.replay.set;
+        assert_eq!(trust::apply(&mut set, &foreign).result, Err(Refusal::Prev));
+        assert_eq!(trust::apply(&mut set, &own_second).result, Ok(()));
     }
 
     /// A partial tail is dropped, not built on: the next record goes where the good bytes end.

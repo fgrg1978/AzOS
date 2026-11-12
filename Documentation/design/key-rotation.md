@@ -53,9 +53,22 @@ A record is a signed change of the set. All integers are little endian.
 48   4  epoch   ADD: the new key's epoch, at or above the floor
                 ROTATE, RAISE: the new floor, above the current one
                 REVOKE: zero
-52   n  operand ADD, ROTATE: the public key; REVOKE: the key id; RAISE: none
-52+n sig_len  signature over "azos-kset-v1\0\0\0\0" || bytes 0 .. 52+n
+52  32  prev    SHA-256 of the whole previous record (signature included);
+                the first record carries the genesis value
+84   n  operand ADD, ROTATE: the public key; REVOKE: the key id; RAISE: none
+84+n sig_len  signature over "azos-kset-v1\0\0\0\0" || bytes 0 .. 84+n
 ```
+
+**The chain is hash-linked.** `prev` is signed with the rest of the record, so a
+record belongs to one place in one chain. The genesis value, the `prev` of the
+first record, is SHA-256 of `"azos-kset-gen-v1" || algorithm id (2, LE) ||
+embedded update key || root public key` (`keyset::genesis`): a record signed for
+a device with another embedded key or another root is not that device's first
+record. A record from another chain, one moved to another place in the chain,
+and records reordered carry a `prev` that is not the hash of the last record
+applied, and are refused (`Refusal::Prev`, code 17; a record with the wrong
+number is refused earlier, as `Sequence`). The format changed from the first
+draft (no `prev`, 52 fixed bytes); nothing was in production.
 
 * **ADD**: the key joins at `epoch`. It must not already be in the set, revoked
   or not, and the set must have a free slot.
@@ -70,7 +83,7 @@ A record is a signed change of the set. All integers are little endian.
   rotation: ADD, move what the old key signed over (see below), then RAISE.
 
 Every record is checked in this order, and any refusal leaves the set as it was:
-shape and algorithm, the sequence number, the signer is the root key, its signature, then the op's own rules. A record can never leave
+shape and algorithm, the sequence number, the signer is the root key, its signature, `prev` is the hash of the last record applied, then the op's own rules. A record can never leave
 the set with no verifying key.
 
 ## The root key
@@ -156,10 +169,12 @@ get an old key back.
   kernel's switch, which does follow the set, is the gate. Giving pkgd the set
   needs the update anchor, the root and the BOOTMETA floors in ring 3 (or a
   read-only interface of the kernel): not done.
-* A record is bound to its sequence number only, not to its predecessor or a fleet:
-  a record signed for another device with the right number splices into a chain a
-  volume writer can rewrite. A hash of the previous record in the signed body
-  closes it and is a `FORMAT` change: not done.
+* The genesis value binds the embedded key and the root key, not a per-device id: two units
+  built with the same embedded key and root share a genesis, so a record chain valid for one is
+  valid for the other (the fleet shares one chain by design). The device record's id (the
+  topology's `DEVICE_ID`) is read after the key set is replayed, so it cannot be an input of
+  the replay today; mixing it into `genesis` is one more argument when the id is available at
+  that point.
 * Revocation is permanent only while the tombstone stands: a floor above the
   revoked key's epoch drops it, and the root can then add the same key bytes
   at a new epoch. Only the root can, so it is not an attack, but a key that must
@@ -186,7 +201,7 @@ refusal's code (refuse).
 
 Host tests. `tests/host/crypto-tests` `keyset_tests` run the set: rotation,
 revocation, the floor, replay and reorder, a forged signer, the capacity and the
-last-key rule, the lookup among several keys, the chain replay with a truncated
+last-key rule, a record spliced from another chain or another device and a reordered chain, the lookup among several keys, the chain replay with a truncated
 tail, and the signing tool's record against the device's layout. Each rule has a
 canary feature that skips it. `tests/host/ota-tests` `trust_tests` run what the
 device does with it, with rotation off (the default `cargo test`: the chain is

@@ -102,7 +102,7 @@ slot, so the slot boots the volume's root files.
 (`azos_crypto::keyset`, design in [design/key-rotation.md](design/key-rotation.md)):
 the embedded key plus keys added by signed records (`tools/sign/keyset_record.py`),
 kept in the mirrors `/KEYSET.A` and `/KEYSET.B` and replayed at boot, with a key epoch floor (also held,
-raise-only, in BOOTMETA as `min_key_epoch`) and revocation by key id. A signature
+raise-only, in BOOTMETA as `min_key_epoch`) and revocation by key id. Each record signs the hash of the one before it, so a chain cannot be spliced or reordered. A signature
 names its key id; a key verifies while it is not revoked and at or above the floor.
 `ota keys` on the recovery console shows the set and `ota keys apply <path>` applies a
 record file; every record accepted or refused is a `key-rotation` decision record.

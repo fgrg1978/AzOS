@@ -4,11 +4,16 @@
 """keyset_record.py: sign a record that changes the update key set (Kconfig
 KEY_ROTATION), the other half of `crates/core/crypto/src/keyset.rs`.
 
-    keyset_record.py add    --root-priv P --seq N --key PUB --epoch E --out F
-    keyset_record.py rotate --root-priv P --seq N --key PUB --epoch E --out F
-    keyset_record.py revoke --root-priv P --seq N --key PUB            --out F
-    keyset_record.py raise  --root-priv P --seq N --epoch E            --out F
+    keyset_record.py add    --root-priv P --seq N LINK --key PUB --epoch E --out F
+    keyset_record.py rotate --root-priv P --seq N LINK --key PUB --epoch E --out F
+    keyset_record.py revoke --root-priv P --seq N LINK --key PUB            --out F
+    keyset_record.py raise  --root-priv P --seq N LINK --epoch E            --out F
     keyset_record.py --self-test
+
+LINK says which record this one follows, whose hash it signs (`prev`): `--prev-record F`
+is the previous record's file; for the first record (`--seq 1`) `--anchor-key PUB` is the
+update public key the device embeds (the record then binds the genesis value of that key
+and the root).
 
 `--root-priv` is the raw seed of the ROOT key, the one the device embeds as its
 root public key (ROOT_PUBKEY_PATH, tools/keys/root_pub.bin): it signs records and
@@ -31,18 +36,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sigalg  # noqa: E402
 
 MAGIC = b"KSET"
-FIXED_LEN = 52
+FIXED_LEN = 84
 DOMAIN = b"azos-kset-v1\0\0\0\0"
+GENESIS_DOMAIN = b"azos-kset-gen-v1"
 OPS = {"add": 1, "rotate": 2, "revoke": 3, "raise": 4}
 
 
-def record(signer: "sigalg.Signer", seq: int, op: str, epoch: int, operand: bytes) -> bytes:
-    """One signed record, `keyset::Record`'s layout byte for byte."""
+def genesis(alg_id: int, anchor: bytes, root: bytes) -> bytes:
+    """`keyset::genesis`: the `prev` of the first record."""
+    return hashlib.sha256(GENESIS_DOMAIN + struct.pack("<H", alg_id) + anchor + root).digest()
+
+
+def record(signer: "sigalg.Signer", seq: int, op: str, epoch: int, operand: bytes, prev: bytes) -> bytes:
+    """One signed record, `keyset::Record`'s layout byte for byte; `prev` is the hash of the
+    record before it (SHA-256 of its bytes) or the genesis value."""
     alg_id, key_len, sig_len = sigalg.info(signer.alg)
     want = {"add": key_len, "rotate": key_len, "revoke": 32, "raise": 0}[op]
     assert len(operand) == want, f"{op}: operand of {len(operand)} bytes, want {want}"
     head = (MAGIC + struct.pack("<HH", alg_id, sig_len) + sigalg.key_id(alg_id, signer.public)
-            + struct.pack("<IB3xI", seq, OPS[op], epoch))
+            + struct.pack("<IB3xI", seq, OPS[op], epoch) + prev)
     assert len(head) == FIXED_LEN
     body = head + operand
     sig = signer.sign(DOMAIN + body)
@@ -61,14 +73,19 @@ def self_test() -> int:
     fixture = Path(__file__).resolve().parents[2] / "tests/host/crypto-tests/fixtures/keyset_record.hex"
     a, b = sigalg.Signer(bytes([0x52]) * 32), sigalg.Signer(bytes([0x42]) * 32)
     want = bytes.fromhex(fixture.read_text().strip())
-    got = record(a, 1, "add", 1, b.public)
+    anchor = sigalg.Signer(bytes([0x41]) * 32).public
+    first = genesis(sigalg.info(a.alg)[0], anchor, a.public)
+    got = record(a, 1, "add", 1, b.public, first)
     fails = []
     if got != want:
         fails.append("the ADD record differs from the fixture the device's tests read")
-    for op, epoch, operand, n in (("rotate", 2, b.public, 148), ("revoke", 0, sigalg.key_id(1, b.public), 148), ("raise", 3, b"", 116)):
-        r = record(a, 2, op, epoch, operand)
-        if len(r) != n or r[:4] != MAGIC or r[44] != OPS[op]:
-            fails.append(f"{op}: wrong length or head ({len(r)} bytes)")
+    link = hashlib.sha256(got).digest()
+    for op, epoch, operand, n in (("rotate", 2, b.public, 180), ("revoke", 0, sigalg.key_id(1, b.public), 180), ("raise", 3, b"", 148)):
+        r = record(a, 2, op, epoch, operand, link)
+        if len(r) != n or r[:4] != MAGIC or r[44] != OPS[op] or r[52:84] != link:
+            fails.append(f"{op}: wrong length, head or link ({len(r)} bytes)")
+    if record(a, 1, "add", 1, b.public, genesis(1, b.public, a.public)) == want:
+        fails.append("the genesis value does not depend on the embedded key")
     if fails:
         print("keyset_record self-test FAILED:\n  " + "\n  ".join(fails))
         return 1
@@ -85,6 +102,8 @@ def main() -> int:
     p.add_argument("--seq", type=int, required=True, help="the last record's number plus one")
     p.add_argument("--key", help="public key file: the key added, or revoked")
     p.add_argument("--epoch", type=int, default=0, help="add: the key's epoch; rotate, raise: the new floor")
+    p.add_argument("--prev-record", help="file of the record this one follows (seq 2 and up)")
+    p.add_argument("--anchor-key", help="the embedded update public key (the first record, seq 1)")
     p.add_argument("--out", required=True)
     a = p.parse_args()
     signer = sigalg.signer(Path(a.root_priv))
@@ -93,9 +112,17 @@ def main() -> int:
         p.error(f"{a.op} needs --key")
     if a.op in ("rotate", "raise") and a.epoch < 1:
         p.error(f"{a.op} needs --epoch above the current floor")
+    if a.seq == 1:
+        if not a.anchor_key or a.prev_record:
+            p.error("the first record (--seq 1) needs --anchor-key and no --prev-record")
+        prev = genesis(alg_id, _read_pub(a.anchor_key), signer.public)
+    else:
+        if not a.prev_record or a.anchor_key:
+            p.error("a later record needs --prev-record (the file of record seq-1) and no --anchor-key")
+        prev = hashlib.sha256(Path(a.prev_record).read_bytes()).digest()
     operand = {"add": lambda: _read_pub(a.key), "rotate": lambda: _read_pub(a.key),
                "revoke": lambda: sigalg.key_id(alg_id, _read_pub(a.key)), "raise": lambda: b""}[a.op]()
-    Path(a.out).write_bytes(record(signer, a.seq, a.op, 0 if a.op == "revoke" else a.epoch, operand))
+    Path(a.out).write_bytes(record(signer, a.seq, a.op, 0 if a.op == "revoke" else a.epoch, operand, prev))
     print(f"{a.out}: {a.op} record {a.seq}, signed by {hashlib.sha256(signer.public).hexdigest()[:8]}...")
     return 0
 

@@ -5375,8 +5375,8 @@ key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
         cp $AZOS_OUT/build/disk-aarch64-signed.img "$disk"
     fi
     local root="$REPO_ROOT/tools/keys/test_root_priv.bin"
-    if ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --key "$OTAE2E_KEY" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
-       || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 2 --key "$REPO_ROOT/tools/keys/test_root_pub.bin" --epoch 1 --out "$work/r2" >/dev/null 2>&1 \
+    if ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --anchor-key "$OTAE2E_KEY" --key "$OTAE2E_KEY" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
+       || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 2 --prev-record "$work/r1" --key "$REPO_ROOT/tools/keys/test_root_pub.bin" --epoch 1 --out "$work/r2" >/dev/null 2>&1 \
        || ! cat "$work/r1" "$work/r2" >"$work/KEYSET.A" \
        || ! mcopy -o -i "$disk" "$work/KEYSET.A" ::KEYSET.A 2>/dev/null; then
         bad; echo "      could not make the record chain"; return
@@ -13847,6 +13847,16 @@ host_job host_canary_row "keyset: cut chain (boot) canary" ota-tests key-rotatio
 host_job host_canary_row "keyset: load floors canary" ota-tests key-rotation,trust-canary-load-floors the_floors_a_chain_reaches_are_held
 host_job host_canary_row "keyset: recovery key canary" ota-tests key-rotation,trust-canary-recovery-key a_record_cannot_retire_the_key_the_recovery_slot_is_signed_with
 host_job host_canary_row "keyset: rotate order canary" crypto-tests keyset-canary-rotate-order a_rotation_can_re_add_a_key_its_floor_drops_the_tombstone_of
+host_job host_canary_row "keyset: spliced record canary" crypto-tests keyset-canary-prev-ignored a_record_spliced_from_another_chain_is_refused
+host_job host_canary_row "keyset: reordered chain canary" crypto-tests keyset-canary-prev-ignored a_reordered_chain_is_refused
+host_job host_canary_row "keyset: chain file splice canary" ota-tests key-rotation,keyset-canary-prev-ignored a_record_from_another_chain_in_the_file_is_not_applied
+host_job host_feature_row "ota: chain file splice refused" ota-tests key-rotation a_record_from_another_chain_in_the_file_is_not_applied
+# The record tool writes the layout the device reads, the hash link included (it checks the fixture crypto-tests reads).
+if ci_row_begin "keyset: record tool layout"; then
+printf "  %-26s" "keyset: record tool layout..."
+if kt_out="$(python3 "${REPO_ROOT}/tools/sign/keyset_record.py" --self-test 2>&1)"; then ok
+else bad; printf '%s\n' "$kt_out" | sed 's/^/      /'; fi
+fi; ci_row_end
 host_job host_feature_row "ota: key rotation on (chain)" ota-tests key-rotation with_rotation_on_the_chain_leads_to_the_set_and_the_volumes_floor_holds
 host_job host_feature_row "ota: key rotation on (record)" ota-tests key-rotation with_rotation_on_a_record_is_applied_and_the_chain_file_is_bounded
 host_job host_feature_row "ota: key rotation on (update paths)" ota-tests key-rotation the_update_paths_follow_the_set

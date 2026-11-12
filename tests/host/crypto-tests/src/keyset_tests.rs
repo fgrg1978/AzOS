@@ -4,7 +4,7 @@
 //! this crate that skips exactly it (`keyset-canary-*`), and the test that
 //! states the rule goes red.
 
-use azos_crypto::keyset::{wire_len, KeySet, Op, Refusal, RECORD_DOMAIN, RECORD_FIXED_LEN};
+use azos_crypto::keyset::{genesis, record_hash, wire_len, KeySet, Op, Refusal, RECORD_DOMAIN, RECORD_FIXED_LEN};
 use azos_crypto::sha256::sha256;
 use azos_crypto::sig::{key_id, manifest_message, Rsig, RsigKind, SigAlg, TrustedKeys, KEY_LEN};
 use ed25519_dalek::{Signer, SigningKey};
@@ -34,8 +34,30 @@ fn who(s: u8) -> u8 {
     if s == EVIL { s } else { R }
 }
 
-/// A record signed by `signer`, naming `named` as its signer in the head.
+thread_local! {
+    /// The hash of the record the test built last for each sequence number: what the next number links to.
+    static BUILT: std::cell::RefCell<std::collections::HashMap<u32, [u8; 32]>> = Default::default();
+}
+
+/// The `prev` of the record numbered `seq` in the chain this test is building from anchor `A`
+/// (the hash of the record it built at `seq - 1`; zero when it built none).
+fn prev_of(seq: u32) -> [u8; 32] {
+    if seq == 1 {
+        return genesis(&pk(A), &pk(R));
+    }
+    BUILT.with(|b| b.borrow().get(&seq.wrapping_sub(1)).copied().unwrap_or([0; 32]))
+}
+
+/// A record signed by `signer`, naming `named` as its signer in the head, linked to the record the
+/// test built before it.
 fn record_as(signer: u8, named: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
+    let rec = record_linked(signer, named, &prev_of(seq), seq, op, epoch, operand);
+    BUILT.with(|b| b.borrow_mut().insert(seq, record_hash(&rec)));
+    rec
+}
+
+/// A record with an explicit `prev`.
+fn record_linked(signer: u8, named: u8, prev: &[u8; 32], seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
     let mut v = b"KSET".to_vec();
     v.extend_from_slice(&1u16.to_le_bytes());
     v.extend_from_slice(&64u16.to_le_bytes());
@@ -43,6 +65,7 @@ fn record_as(signer: u8, named: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]
     v.extend_from_slice(&seq.to_le_bytes());
     v.extend_from_slice(&[op as u8, 0, 0, 0]);
     v.extend_from_slice(&epoch.to_le_bytes());
+    v.extend_from_slice(prev);
     v.extend_from_slice(operand);
     let mut msg = RECORD_DOMAIN.to_vec();
     msg.extend_from_slice(&v);
@@ -239,6 +262,7 @@ fn a_record_that_is_not_one_is_refused_and_changes_nothing() {
     let good = add(A, 1, B, 0);
     assert_eq!(wire_len(&good), Ok(good.len()));
     assert_eq!(good.len(), RECORD_FIXED_LEN + 32 + 64);
+    assert_eq!(RECORD_FIXED_LEN, 84);
     let mut cases: Vec<(&str, Vec<u8>, Refusal)> = Vec::new();
     let mutate = |f: &dyn Fn(&mut Vec<u8>)| {
         let mut r = good.clone();
@@ -336,7 +360,7 @@ fn a_replay_stops_at_the_first_bad_record_and_says_where_and_why() {
 
     let tail = chain(&[first.clone(), vec![1, 2, 3]]);
     assert_eq!(KeySet::<4>::replay(&pk(A), &pk(R), &tail, 0, |_| {}).stopped, Some((first.len(), Refusal::Truncated)));
-    let junk = chain(&[first.clone(), vec![0; 64]]);
+    let junk = chain(&[first.clone(), vec![0; RECORD_FIXED_LEN + 8]]);
     assert_eq!(KeySet::<4>::replay(&pk(A), &pk(R), &junk, 0, |_| {}).stopped, Some((first.len(), Refusal::Format)));
     assert_eq!(KeySet::<4>::replay(&pk(A), &pk(R), &[], 0, |_| {}).applied, 0);
 }
@@ -363,4 +387,74 @@ fn a_rotation_can_re_add_a_key_its_floor_drops_the_tombstone_of() {
     refused(&mut s, &add(A, 3, B, 1), Refusal::Duplicate);
     applied(&mut s, &rotate(A, 3, B, 1));
     assert!(trusts(&s, B) && !trusts(&s, A));
+}
+
+/// A record is bound to its place in one chain: one signed for another chain (or another device's
+/// anchor) is refused even though the root signed it and its number is the next. **Canary:**
+/// `keyset-canary-prev-ignored` applies the spliced record.
+#[test]
+fn a_record_spliced_from_another_chain_is_refused() {
+    let mut s = set::<4>();
+    let first = add(A, 1, B, 1);
+    applied(&mut s, &first);
+    // Another chain's second record: right number, right signer, linked to some other first record.
+    let other_first = add(A, 1, C, 1);
+    assert_ne!(other_first, first);
+    let spliced = record_linked(R, R, &record_hash(&other_first), 2, Op::Add, 1, &pk(EVIL));
+    refused(&mut s, &spliced, Refusal::Prev);
+    assert!(!trusts(&s, EVIL));
+    // The genuine successor still applies.
+    applied(&mut s, &record_linked(R, R, &record_hash(&first), 2, Op::Add, 1, &pk(C)));
+
+    // Another device: a first record signed for an anchor that is not this one's.
+    let foreign = record_linked(R, R, &genesis(&pk(EVIL), &pk(R)), 1, Op::Add, 1, &pk(B));
+    refused(&mut set::<4>(), &foreign, Refusal::Prev);
+    let other_root = record_linked(R, R, &genesis(&pk(A), &pk(EVIL)), 1, Op::Add, 1, &pk(B));
+    refused(&mut set::<4>(), &other_root, Refusal::Prev);
+    // A first record that links to nothing (all zero) is not the genesis either.
+    refused(&mut set::<4>(), &record_linked(R, R, &[0; 32], 1, Op::Add, 1, &pk(B)), Refusal::Prev);
+    // And the hash covers the whole record: a record chained to another one's body is not the same link.
+    let mut tampered = first.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert_ne!(record_hash(&tampered), record_hash(&first));
+}
+
+/// A chain whose records are out of order stops where the order breaks, and a record moved out of
+/// its place does not apply: the sequence number catches a move across numbers, the hash a splice
+/// that keeps the number.
+#[test]
+fn a_reordered_chain_is_refused() {
+    let r1 = add(A, 1, B, 1);
+    let r2 = add(A, 2, C, 1);
+    let good = chain(&[r1.clone(), r2.clone()]);
+    let ok = KeySet::<4>::replay(&pk(A), &pk(R), &good, 0, |_| {});
+    assert_eq!((ok.applied, ok.stopped), (2, None));
+    let swapped = chain(&[r2.clone(), r1.clone()]);
+    let r = KeySet::<4>::replay(&pk(A), &pk(R), &swapped, 0, |_| {});
+    assert_eq!((r.applied, r.stopped), (0, Some((0, Refusal::Sequence))));
+    assert_eq!(r.set.seq(), 0);
+    // Two chains of the same length from the same anchor: the second records are exchanged.
+    let x1 = add(A, 1, B, 1);
+    let x2 = record_linked(R, R, &record_hash(&x1), 2, Op::Add, 1, &pk(C));
+    let y1 = add(A, 1, C, 1);
+    let y2 = record_linked(R, R, &record_hash(&y1), 2, Op::Add, 1, &pk(B));
+    let mixed = chain(&[x1.clone(), y2]);
+    let r = KeySet::<4>::replay(&pk(A), &pk(R), &mixed, 0, |_| {});
+    assert_eq!((r.applied, r.stopped), (1, Some((x1.len(), Refusal::Prev))));
+    let both = chain(&[x1, x2]);
+    assert_eq!(KeySet::<4>::replay(&pk(A), &pk(R), &both, 0, |_| {}).stopped, None);
+}
+
+/// A correct chain of every op passes, and the head after each record is the hash of that record.
+#[test]
+fn a_correct_chain_passes_and_its_head_is_the_last_records_hash() {
+    let recs = [add(A, 1, B, 1), revoke(A, 2, B), add(A, 3, C, 1), raise(A, 4, 1)];
+    let mut s = set::<4>();
+    assert_eq!(*s.head(), genesis(&pk(A), &pk(R)));
+    for r in &recs {
+        applied(&mut s, r);
+        assert_eq!(*s.head(), record_hash(r));
+    }
+    let r = KeySet::<4>::replay(&pk(A), &pk(R), &chain(&recs), 0, |_| {});
+    assert_eq!((r.applied, r.stopped, r.set.seq()), (4, None, 4));
 }

@@ -14,6 +14,12 @@
 //! can never leave the set with no verifying key. The design is
 //! `Documentation/design/key-rotation.md`; the wire layout is repeated here.
 //!
+//! Each record signs the hash of the one before it (`prev`: SHA-256 of the whole
+//! previous record, signature included; for the first record, [`genesis`], which
+//! binds the embedded key and the root key). A record is therefore bound to its
+//! place in one chain: it cannot be spliced into another device's or another
+//! chain's, and the records cannot be reordered.
+//!
 //! ```text
 //!  0   4  magic "KSET"
 //!  4   2  algorithm id
@@ -23,20 +29,23 @@
 //! 44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
 //! 45   3  zero
 //! 48   4  epoch   ADD: the key's; ROTATE, RAISE: the new floor; REVOKE: 0
-//! 52   n  operand ADD, ROTATE: the public key; REVOKE: a key id; RAISE: none
-//! 52+n sig_len  signature over RECORD_DOMAIN || bytes 0 .. 52+n
+//! 52  32  prev    hash of the previous record, or the genesis value
+//! 84   n  operand ADD, ROTATE: the public key; REVOKE: a key id; RAISE: none
+//! 84+n sig_len  signature over RECORD_DOMAIN || bytes 0 .. 84+n
 //! ```
 
 use crate::ct::ct_eq;
-use crate::sha256::Digest;
+use crate::sha256::{sha256, Digest, Sha256};
 use crate::sig::{key_id, SigAlg, TrustedKeys, KEY_LEN, SIG_LEN};
 
 /// `KSET`.
 pub const RECORD_MAGIC: [u8; 4] = *b"KSET";
 /// Bytes of a record before its operand.
-pub const RECORD_FIXED_LEN: usize = 52;
+pub const RECORD_FIXED_LEN: usize = 84;
 /// Domain tag of the signed message: no other signature of the update key is one over a record.
 pub const RECORD_DOMAIN: [u8; 16] = *b"azos-kset-v1\0\0\0\0";
+/// Domain tag of the genesis value a first record binds.
+pub const GENESIS_DOMAIN: [u8; 16] = *b"azos-kset-gen-v1";
 /// The longest record of the configured algorithm.
 pub const RECORD_MAX_LEN: usize = RECORD_FIXED_LEN + KEY_LEN + SIG_LEN;
 /// Entries a set may hold at most (Kconfig `KEY_SET_MAX` ranges up to it).
@@ -114,6 +123,9 @@ pub enum Refusal {
     Cut = 15,
     /// The recovery slot's signature names a key the record would retire: re-sign it first.
     RecoverySlot = 16,
+    /// Its `prev` is not the hash of the last record applied (or of the genesis value): it belongs
+    /// to another chain, or to another place in this one.
+    Prev = 17,
 }
 
 impl Refusal {
@@ -159,6 +171,7 @@ struct Record<'a> {
     signer: &'a [u8; 32],
     seq: u32,
     epoch: u32,
+    prev: &'a [u8; 32],
     operand: &'a [u8],
     body: &'a [u8],
     signature: &'a [u8],
@@ -180,11 +193,28 @@ impl<'a> Record<'a> {
             signer: b[8..40].try_into().map_err(|_| Refusal::Format)?,
             seq: u32::from_le_bytes([b[40], b[41], b[42], b[43]]),
             epoch: u32::from_le_bytes([b[48], b[49], b[50], b[51]]),
+            prev: b[52..84].try_into().map_err(|_| Refusal::Format)?,
             operand: &b[RECORD_FIXED_LEN..body],
             body: &b[..body],
             signature: &b[body..],
         })
     }
+}
+
+/// The `prev` of a chain's first record: it binds the embedded key and the root key, so a record
+/// signed for one device's anchor is not the first record of another's.
+pub fn genesis(anchor: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Digest {
+    let mut h = Sha256::new();
+    h.update(&GENESIS_DOMAIN);
+    h.update(&SigAlg::CONFIGURED.id().to_le_bytes());
+    h.update(anchor);
+    h.update(root);
+    h.finalize()
+}
+
+/// What the record after `rec` carries as its `prev`.
+pub fn record_hash(rec: &[u8]) -> Digest {
+    sha256(rec)
 }
 
 /// Bytes the record that starts `head` takes, from its first [`RECORD_FIXED_LEN`] bytes: where the
@@ -211,6 +241,8 @@ pub struct KeySet<const N: usize> {
     slots: [Option<Entry>; N],
     floor: u32,
     seq: u32,
+    /// What the next record's `prev` must be: the hash of the last record applied, the genesis value before any.
+    head: Digest,
     /// The only key a record may be signed by (all zero: none, no record is accepted).
     root: [u8; KEY_LEN],
 }
@@ -221,13 +253,14 @@ impl<const N: usize> KeySet<N> {
     /// A set that trusts nothing.
     pub const fn empty() -> Self {
         let () = Self::_CAP;
-        KeySet { slots: [None; N], floor: 0, seq: 0, root: [0; KEY_LEN] }
+        KeySet { slots: [None; N], floor: 0, seq: 0, head: [0; 32], root: [0; KEY_LEN] }
     }
 
     /// The set of a device that has applied no record: the embedded key at epoch 0 (none, when it is all zero).
     pub fn anchor(key: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Self {
         let mut s = Self::empty();
         s.root = *root;
+        s.head = genesis(key, root);
         if !TrustedKeys::is_empty(key) {
             s.slots[0] = Some(Entry { key: *key, id: key_id(SigAlg::CONFIGURED.id(), key), epoch: 0, revoked: false });
         }
@@ -242,6 +275,11 @@ impl<const N: usize> KeySet<N> {
     /// The sequence number of the last record applied.
     pub const fn seq(&self) -> u32 {
         self.seq
+    }
+
+    /// The `prev` the next record must carry.
+    pub const fn head(&self) -> &Digest {
+        &self.head
     }
 
     fn verifies(&self, e: &Entry) -> bool {
@@ -324,6 +362,10 @@ impl<const N: usize> KeySet<N> {
             return Err(Refusal::Signature);
         }
 
+        if !cfg!(feature = "keyset-canary-prev-ignored") && !ct_eq(r.prev, &self.head) {
+            return Err(Refusal::Prev);
+        }
+
         let mut next = *self;
         let key = |o: &[u8]| -> Result<[u8; KEY_LEN], Refusal> { o.try_into().map_err(|_| Refusal::Format) };
         match r.op {
@@ -368,6 +410,7 @@ impl<const N: usize> KeySet<N> {
             return Err(Refusal::LastKey);
         }
         next.seq = r.seq;
+        next.head = record_hash(rec);
         *self = next;
         Ok(())
     }

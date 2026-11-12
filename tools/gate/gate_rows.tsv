@@ -825,6 +825,10 @@ keyset: cut chain (boot) canary	n1	crates/fs/** crates/drivers/block/** kernel/s
 keyset: load floors canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/ota-tests/**
 keyset: recovery key canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/ota-tests/**
 keyset: rotate order canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
+keyset: spliced record canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
+keyset: reordered chain canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/crypto-tests/**
+keyset: chain file splice canary	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/common/** tests/host/ota-tests/**
+ota: chain file splice refused	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**
 ota: key rotation on (chain)	n1	crates/fs/** crates/drivers/block/** kernel/src/pstore.rs crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**
 ota: key rotation on (record)	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**
 ota: key rotation on (update paths)	n1	crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**
