@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+"""Ratchets for "the native system is not a Unix". Three counts, each held at
+its baseline (tools/lint/native_not_unix.tsv); a rise fails, a fall passes and
+asks for `--update`.
+
+  sym    symbols of the USERLAND_NATIVE kernel of each ISA (`llvm-nm -C`) whose
+         demangled name carries a Linux-personality or fork-engine marker.
+         `make native-not-unix` builds the three kernels; with no ELF found the
+         symbol part is skipped, unless --require-elf is given.
+  src    lines of crates/core/{abi,libsys,stdrt} (comments stripped, files whose
+         path names linux exempt) that spell a Unix concept: signal numbers,
+         uid/gid, mode bits, O_* flags, AF_*/SOCK_*, the `128 +` exit code.
+  doc    docs that say the native SDK has "no file descriptor numbers" or "no
+         errno, no signals" while KILL_SIGNO_MAX or FD_TABLE_LEN exist in the
+         tree (they count under `src`, rule doc_claim).
+  isize  `pub fn ... -> isize` in libsys: the errno-as-return-value shape.
+
+Usage: native_not_unix.py [--update] [--require-elf] [isa=ELF ...] | --self-test
+Environment: LLVM_BIN (directory of llvm-nm), AZOS_OUT (where the kernels are)."""
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
+from out_dir import out_root  # noqa: E402
+
+ROOT = azos_tools.ROOT
+BASELINE = os.path.join(ROOT, "tools/lint/native_not_unix.tsv")
+CRATES = ["crates/core/abi/src", "crates/core/libsys/src", "crates/core/stdrt/src"]
+LIBSYS = "crates/core/libsys/src"
+
+SYM_DENY = {
+    "signal_state": r"signal_state|lifecycle::signal::",
+    "natfork": r"natfork",
+    "sys_fork": r"sys_fork",
+    "fork_regions_to_child": r"fork_regions_to_child",
+    "write_linux_stack": r"write_linux_stack",
+    "sched::foreign": r"sched::foreign",
+    "devfs": r"devfs|DevFs",
+    "linux::": r"linux::|azos_linux_abi",
+}
+SYM_RE = {k: re.compile(v) for k, v in SYM_DENY.items()}
+
+SRC_RULES = {
+    "signal": r"\bsigno\b|\bSIG[A-Z0-9_]+\b",
+    "uid_gid": r"\b(?:e?uid|e?gid|UID|GID)\b",
+    "mode_bits": r"0o7777|\bS_I[A-Z]+\b",
+    "o_flags": r"\bO_[A-Z]+\b",
+    "af_sock": r"\bAF_[A-Z0-9]+\b|\bSOCK_[A-Z]+\b",
+    "exit_128": r"\b128\s*\+",
+}
+SRC_RE = {k: re.compile(v) for k, v in SRC_RULES.items()}
+ISIZE_RE = re.compile(r"\bpub\s+(?:unsafe\s+)?(?:extern\s+\"[^\"]*\"\s+)?fn\b[^{;]*?\)\s*->\s*isize\b", re.S)
+
+ISA_ELF = {
+    "riscv64": ("native-riscv64", "riscv64imac-unknown-none-elf"),
+    "x86_64": ("size-microvm/x86_64", "x86_64-unknown-none"),
+    "aarch64": ("size-microvm/aarch64", "aarch64-unknown-none-softfloat"),
+}
+
+
+def llvm_nm():
+    d = os.environ.get("LLVM_BIN")
+    if not d:
+        sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True,
+                                 text=True, cwd=ROOT).stdout.strip()
+        host = [l.split(": ", 1)[1] for l in subprocess.run(
+            ["rustc", "-vV"], check=True, capture_output=True, text=True, cwd=ROOT).stdout.splitlines()
+            if l.startswith("host: ")][0]
+        d = os.path.join(sysroot, "lib", "rustlib", host, "bin")
+    tool = os.path.join(d, "llvm-nm")
+    if not os.access(tool, os.X_OK):
+        raise SystemExit(f"native_not_unix: no llvm-nm in {d} (rustup component add llvm-tools-preview, or set LLVM_BIN)")
+    return tool
+
+
+def azos_out():
+    return os.environ.get("AZOS_OUT") or out_root(ROOT)
+
+
+def default_elfs():
+    OUT = azos_out()
+    return {isa: os.path.join(OUT, "target", d, t, "release", "kernel") for isa, (d, t) in ISA_ELF.items()}
+
+
+def sym_counts(nm_text):
+    """`llvm-nm -C --defined-only` lines -> {pattern: symbols whose name matches}."""
+    out = {k: 0 for k in SYM_DENY}
+    for line in nm_text.splitlines():
+        f = line.split(None, 2)
+        if len(f) < 3:
+            continue
+        for k, rx in SYM_RE.items():
+            if rx.search(f[2]):
+                out[k] += 1
+    return out
+
+
+def elf_sym_counts(elf):
+    r = subprocess.run([llvm_nm(), "-C", "--defined-only", elf], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(f"native_not_unix: llvm-nm {elf} failed: {r.stderr.strip()}")
+    return sym_counts(r.stdout)
+
+
+def strip_comment(line):
+    i = line.find("//")
+    return line if i < 0 else line[:i]
+
+
+def src_counts(root, crates=CRATES):
+    """{(file, rule): lines} over the crates' .rs files; linux-named paths are exempt."""
+    out = {}
+    for c in crates:
+        for d, _, files in os.walk(os.path.join(root, c)):
+            for f in sorted(files):
+                p = os.path.join(d, f)
+                rel = os.path.relpath(p, root)
+                if not f.endswith(".rs") or "linux" in rel.lower():
+                    continue
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        code = strip_comment(line)
+                        for k, rx in SRC_RE.items():
+                            if rx.search(code):
+                                out[(rel, k)] = out.get((rel, k), 0) + 1
+    return out
+
+
+DOC_RE = re.compile(r"[Nn]o file descriptor numbers|no `errno`, no signals")
+DOC_ROOTS = ["ARCHITECTURE.md", "README.md", "Documentation", "sdk"]
+DOC_FACTS = {"KILL_SIGNO_MAX": "crates/core/abi/src", "FD_TABLE_LEN": "crates/core/libsys/src"}
+
+
+def doc_counts(root, doc_roots=DOC_ROOTS, facts=DOC_FACTS):
+    """{(file, "doc_claim"): lines} while the facts that contradict the claim exist."""
+    def exists(name, d):
+        for dd, _, fs in os.walk(os.path.join(root, d)):
+            for f in fs:
+                if f.endswith(".rs") and name in open(os.path.join(dd, f), encoding="utf-8", errors="replace").read():
+                    return True
+        return False
+    if not any(exists(n, d) for n, d in facts.items()):
+        return {}
+    out = {}
+    for r in doc_roots:
+        p = os.path.join(root, r)
+        paths = [p] if os.path.isfile(p) else [os.path.join(d, f) for d, _, fs in os.walk(p) for f in fs]
+        for q in sorted(paths):
+            if q.endswith(".md"):
+                n = sum(1 for l in open(q, encoding="utf-8", errors="replace") if DOC_RE.search(l))
+                if n:
+                    out[(os.path.relpath(q, root), "doc_claim")] = n
+    return out
+
+
+def isize_count(root, libsys=LIBSYS):
+    n = 0
+    for d, _, files in os.walk(os.path.join(root, libsys)):
+        for f in files:
+            if f.endswith(".rs"):
+                with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                    text = "".join(strip_comment(l) + "\n" for l in fh.read().splitlines())
+                n += len(ISIZE_RE.findall(text))
+    return n
+
+
+def read_baseline(path=BASELINE):
+    sym, src, isz = {}, {}, None
+    if not os.path.exists(path):
+        return sym, src, isz
+    for line in open(path, encoding="utf-8"):
+        f = line.rstrip("\n").split("\t")
+        if line.startswith("#") or len(f) < 3:
+            continue
+        if f[0] == "sym" and len(f) == 4:
+            sym[(f[1], f[2])] = int(f[3])
+        elif f[0] == "src" and len(f) == 4:
+            src[(f[1], f[2])] = int(f[3])
+        elif f[0] == "isize":
+            isz = int(f[2])
+    return sym, src, isz
+
+
+HEADER = """# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Baseline of tools/lint/native_not_unix.py. Counts may only fall; after a fall,
+# `python3 tools/lint/native_not_unix.py --update [isa=ELF ...]` locks it in.
+# kind	key	key	count   (sym: isa, symbol marker | src: file, rule | isize: libsys, count)
+"""
+
+
+def write_baseline(sym, src, isz, path=BASELINE):
+    lines = [HEADER]
+    for (isa, k), n in sorted(sym.items()):
+        lines.append(f"sym\t{isa}\t{k}\t{n}\n")
+    for (f, k), n in sorted(src.items()):
+        lines.append(f"src\t{f}\t{k}\t{n}\n")
+    lines.append(f"isize\tlibsys\t{isz}\n")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("".join(lines))
+
+
+def compare(cur, base, what):
+    """-> (rises, falls) as message lists; a key absent from the baseline has baseline 0."""
+    rises, falls = [], []
+    for k in sorted(set(cur) | set(base)):
+        c, b = cur.get(k, 0), base.get(k, 0)
+        if c > b:
+            rises.append(f"{what} {' '.join(k)}: {b} -> {c}")
+        elif c < b:
+            falls.append(f"{what} {' '.join(k)}: {b} -> {c}")
+    return rises, falls
+
+
+def collect_syms(elfs, require):
+    cur, missing = {}, []
+    for isa, elf in sorted(elfs.items()):
+        if not os.path.exists(elf):
+            missing.append(isa)
+            continue
+        for k, n in elf_sym_counts(elf).items():
+            cur[(isa, k)] = n
+    return cur, missing
+
+
+def self_test():
+    import tempfile
+    bad = []
+    nm = "\n".join([
+        "0000000080001000 T azos_syscall::natfork::fork_task",
+        "0000000080001010 T azos_syscall::handlers::sys_fork",
+        "0000000080001020 T azos_syscall::handlers::fork_regions_to_child",
+        "0000000080001030 T azos_sched::spawn::write_linux_stack",
+        "0000000080001040 T azos_sched::foreign::step",
+        "0000000080001050 T azos_fs::devfs::lookup",
+        "0000000080001060 T azos_linux_abi::linux::dispatch",
+        "0000000080001070 b azos_sched::scheduler::lifecycle::signal::PENDING",
+        "0000000080001080 T azos_sched::signal_state::work_pending",
+        "0000000080001090 T azos_sched::scheduler::schedule",
+    ])
+    got = sym_counts(nm)
+    for k, n in got.items():
+        if n < 1:
+            bad.append(f"canary: marker {k} not found in a symbol that carries it")
+    if sym_counts("0000000080001090 T azos_sched::scheduler::schedule")["natfork"]:
+        bad.append("clean symbol counted")
+    with tempfile.TemporaryDirectory() as t:
+        for rel, text in {
+            "crates/core/abi/src/a.rs": "pub const SIGKILL: u32 = 9;\nlet x = 128 + signo; // uid here\nconst O_CREAT: u32 = 0o100;\n",
+            "crates/core/abi/src/linux_compat.rs": "pub const SIGTERM: u32 = 15;\n",
+            "crates/core/libsys/src/lib.rs": "pub fn a() -> isize { 0 }\npub unsafe fn b(\n    x: usize,\n) -> isize { 0 }\npub fn c() -> usize { 0 }\n// pub fn d() -> isize\n",
+            "crates/core/stdrt/src/n.rs": "let s = AF_INET; let m = S_IFREG | 0o7777;\nlet g = gid;\n",
+        }.items():
+            os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
+            open(os.path.join(t, rel), "w").write(text)
+        s = src_counts(t)
+        want = {("crates/core/abi/src/a.rs", "signal"): 2, ("crates/core/abi/src/a.rs", "exit_128"): 1,
+                ("crates/core/abi/src/a.rs", "o_flags"): 1, ("crates/core/stdrt/src/n.rs", "af_sock"): 1,
+                ("crates/core/stdrt/src/n.rs", "mode_bits"): 1, ("crates/core/stdrt/src/n.rs", "uid_gid"): 1}
+        if s != want:
+            bad.append(f"source lint: {s} != {want}")
+        if isize_count(t) != 2:
+            bad.append(f"isize count {isize_count(t)} != 2 (multi-line, unsafe, comment, other return)")
+    with tempfile.TemporaryDirectory() as t:
+        os.makedirs(os.path.join(t, "crates/core/abi/src"))
+        open(os.path.join(t, "crates/core/abi/src/u.rs"), "w").write("pub const KILL_SIGNO_MAX: u64 = 31;\n")
+        open(os.path.join(t, "ARCHITECTURE.md"), "w").write("There are no file descriptor numbers here.\nfine\n")
+        if doc_counts(t) != {("ARCHITECTURE.md", "doc_claim"): 1}:
+            bad.append(f"doc lint: {doc_counts(t)}")
+        open(os.path.join(t, "crates/core/abi/src/u.rs"), "w").write("\n")
+        if doc_counts(t):
+            bad.append("doc claim counted with no contradicting fact")
+    r, f = compare({("a", "x"): 3, ("b", "x"): 1}, {("a", "x"): 2, ("b", "x"): 2, ("c", "x"): 1}, "t")
+    if len(r) != 1 or len(f) != 2:
+        bad.append(f"ratchet: rises={r} falls={f}")
+    if bad:
+        print("native_not_unix self-test: " + "; ".join(bad))
+        return 1
+    return 0
+
+
+def main(argv):
+    if "--self-test" in argv:
+        return self_test()
+    update = "--update" in argv
+    require = "--require-elf" in argv
+    given = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-"))
+    elfs = given or default_elfs()
+    bsym, bsrc, bisz = read_baseline()
+    cur_sym, missing = collect_syms(elfs, require)
+    cur_src = src_counts(ROOT)
+    cur_src.update(doc_counts(ROOT))
+    cur_isz = isize_count(ROOT)
+    if update:
+        sym = {k: v for k, v in bsym.items() if k[0] in missing}
+        sym.update(cur_sym)
+        write_baseline(sym, cur_src, cur_isz)
+        print(f"native_not_unix: baseline written ({len(sym)} sym, {len(cur_src)} src, isize {cur_isz})")
+        return 0
+    rises, falls = [], []
+    r, f = compare(cur_src, bsrc, "src")
+    rises += r
+    falls += f
+    if cur_isz > (bisz or 0):
+        rises.append(f"isize libsys: {bisz} -> {cur_isz}")
+    elif bisz is not None and cur_isz < bisz:
+        falls.append(f"isize libsys: {bisz} -> {cur_isz}")
+    if missing and require:
+        rises.append("no native kernel ELF for " + ", ".join(missing) + " (make native-not-unix)")
+    r, f = compare(cur_sym, {k: v for k, v in bsym.items() if k[0] not in missing}, "sym")
+    rises += r
+    falls += f
+    if rises:
+        print("native_not_unix: the native system grew Unix-shaped:")
+        for m in rises:
+            print("  " + m)
+        return 1
+    note = f" (symbols skipped for {', '.join(missing)}: no kernel built)" if missing else ""
+    if falls:
+        print(f"native_not_unix: {len(falls)} count(s) fell; run --update to lock them in{note}")
+    else:
+        print("native_not_unix: ok" + note)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

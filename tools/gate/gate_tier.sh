@@ -255,6 +255,19 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# Native-not-Unix ratchets (tools/lint/native_not_unix.py): source, libsys and doc counts at their
+# baseline (tools/lint/native_not_unix.tsv); the kernel symbol part runs when `make native-not-unix` left its ELFs.
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "native not unix..."
+    if out="$(python3 tools/lint/native_not_unix.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/native_not_unix.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,8p | sed 's/^/      /'
+    fi
+fi
+
 # Kernel task placement (tools/lint/task_place_lint.py), as the gate's row does.
 if [ "$tier" = n0 ]; then
     printf "  %-26s" "task place lint..."
