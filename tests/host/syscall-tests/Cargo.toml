@@ -358,6 +358,9 @@ module-unjustified-canary = []
 # Host canary, never in a real build: `module_map::Pins` keeps no pin, so a second
 # leaf is admitted for one server.
 module-pin-canary = []
+# Host canary, never in a real build: `module_map::load_order` cuts a list that
+# does not fit instead of refusing it.
+module-list-cut-canary = []
 # ... and the pulled-in motor_commander.rs's gate canary (exercised by the
 # kernel ktest, declared here so the host build knows the name).
 commander-exit-nostop-canary = []

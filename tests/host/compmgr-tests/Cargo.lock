@@ -45,6 +45,7 @@ dependencies = [
  "azos_decisions",
  "azos_devif",
  "azos_idl",
+ "azos_limits",
  "azos_login",
  "azos_names",
  "azos_packages",

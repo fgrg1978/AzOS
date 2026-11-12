@@ -24,7 +24,8 @@ pub type Row = (&'static str, &'static str, &'static [&'static str]);
 pub const SHARED: &str = "-";
 
 /// Rows of `MODULE_MAP` the closure can hold; a longer map justifies nothing
-/// (the build refuses one: `tools/build/lx_module_map.py`).
+/// (the build refuses one: `tools/build/lx_module_map.py`, which reads this
+/// line).
 pub const MAX_MODULES: usize = 64;
 
 fn index(map: &[Row], name: &str) -> Option<usize> {
@@ -89,9 +90,15 @@ pub fn justified(map: &[Row], class: &str, leaves: &[&str], name: &str) -> bool 
 /// The modules a class server loads, in map order (dependencies first), written
 /// to `out`; how many. With `leaves` the ones those leaves need (the
 /// admitted devices'); with `None` every module of the class and what they need
-/// (the whole list, with Kconfig `LX_MODULE_MAP_PER_ID` off). A module that does
-/// not fit `out` is left out, and so refused later.
-pub fn load_order<'m>(map: &'m [Row], class: &str, leaves: Option<&[&str]>, out: &mut [&'m str]) -> usize {
+/// (the whole list, with Kconfig `LX_MODULE_MAP_PER_ID` off).
+///
+/// `None` when the list does not fit `out`, or the map is longer than
+/// [`MAX_MODULES`]: the list is refused whole, never cut. Dependencies come
+/// first, so a cut list would load a base and drop the leaf it is for.
+// The canary feature is the host suite's (`tests/host/syscall-tests`); no crate
+// that ships declares it.
+#[allow(unexpected_cfgs)]
+pub fn load_order<'m>(map: &'m [Row], class: &str, leaves: Option<&[&str]>, out: &mut [&'m str]) -> Option<usize> {
     let need = match leaves {
         Some(l) => closure(map, class, l),
         None => {
@@ -102,15 +109,20 @@ pub fn load_order<'m>(map: &'m [Row], class: &str, leaves: Option<&[&str]>, out:
             if map.len() > MAX_MODULES { None } else { close(map, all) }
         }
     };
-    let Some(need) = need else { return 0 };
+    let need = need?;
     let mut n = 0;
     for (i, row) in map.iter().enumerate() {
-        if need[i] && n < out.len() {
-            out[n] = row.0;
-            n += 1;
+        if !need[i] {
+            continue;
         }
+        if n == out.len() {
+            // Host canary, never in a real build: the list is cut where it is full.
+            return cfg!(feature = "module-list-cut-canary").then_some(n);
+        }
+        out[n] = row.0;
+        n += 1;
     }
-    n
+    Some(n)
 }
 
 /// The leaf each task has verified first (Kconfig `LX_SERVER_PER_DEVICE`):

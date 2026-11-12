@@ -449,6 +449,13 @@ pub const TASKINFO_BYTES: usize = 5 * 8;
 /// one call's kernel time bounded.
 pub const MODULE_MAX_BYTES: u64 = 4 << 20;
 
+/// Longest entry of the module list the kernel hands a Linux class server
+/// (`azos_syscall::module_ops::class_list`): an 8.3 name (11 bytes) and, with
+/// fixed slots, `:<text>:<data>`, each slot in pages from the window base as
+/// at most 8 hex digits. The kernel, the component manager and the server
+/// size the list by it and Kconfig `LX_MODULES_PER_SERVER`.
+pub const MODULE_ARG_MAX: usize = 11 + 2 * (1 + 8);
+
 
 // ── Time and scheduling ───────────────────────────────────────────────
 

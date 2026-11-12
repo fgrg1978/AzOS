@@ -11,6 +11,7 @@ description = "Host-side tests for the component manager (userspace/services/com
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
+azos_limits = { path = "../../../crates/core/limits" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_names = { path = "../../../userspace/lib/names" }

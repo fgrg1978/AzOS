@@ -922,4 +922,32 @@ mod tests {
         assert_eq!(argv_block(b"X.ELF", &long, &mut buf), None);
         assert_eq!(argv_block(b"X.ELF", "A ".repeat(16).as_bytes(), &mut buf), None, "more arguments than the kernel takes");
     }
+
+    /// **The longest module list the kernel hands a server fits every layer.**
+    /// Kconfig `LX_MODULES_PER_SERVER` entries of `MODULE_ARG_MAX` bytes each
+    /// are a row the manager keeps and a spawn the kernel takes, whole; a row
+    /// that carries more is no component, so it is never started with a cut list.
+    #[test]
+    fn the_longest_module_list_fits_every_layer() {
+        use crate::request::argv_block;
+        use azos_abi::syscall_nr::MODULE_ARG_MAX;
+        use azos_abi::ushell::SPAWN_ARGV_MAX;
+        let entry = |c: u8| [c; MODULE_ARG_MAX].to_vec();
+        let full: Vec<u8> = (0..azos_limits::LX_MODULES_PER_SERVER as u8).map(|i| entry(b'A' + i)).collect::<Vec<_>>().join(&b' ');
+        assert!(full.len() <= ARGS_MAX);
+        let mut buf = [0u8; SPAWN_ARGV_MAX];
+        let (_, argc) = argv_block(b"LXSRV.ELF", &full, &mut buf).expect("the longest list does not fit a spawn");
+        assert_eq!(argc as usize, azos_limits::LX_MODULES_PER_SERVER + 1);
+        let over = [&full[..], b" X"].concat();
+        let rows = [
+            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: &full },
+            Row { image: b"LXOVER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: &over },
+        ];
+        let mut w = World::new();
+        let mut t = Tree::new(intensity(3));
+        t.load(&rows, true, &mut w);
+        t.tick(&mut w);
+        assert_eq!(w.spawned_names(), ["LXSRV.ELF"], "a row over the limit was started");
+        assert_eq!(w.args, [String::from_utf8(full).unwrap()]);
+    }
 }

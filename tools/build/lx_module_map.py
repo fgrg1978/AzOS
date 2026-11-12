@@ -13,8 +13,11 @@ loaded only as a dependency). The dependencies are the module's `depends=`
 volume names `lx_device_table.py` uses.
 
 The build fails (SystemExit) on a dependency that is no module of the set, on
-a dependency cycle, on a module in two classes and on a module with no row in
-the digest table. A leaf of the table whose module was not built is left out,
+a dependency cycle, on a module in two classes, on a module with no row in
+the digest table, on a map longer than the kernel's `module_map::MAX_MODULES`,
+and on a class whose leaves, with everything they need, are more modules than
+one server is handed (Kconfig `LX_MODULES_PER_SERVER`): every list the kernel
+writes at run time is a part of that whole, so none is ever cut. A leaf of the table whose module was not built is left out,
 with a note on stderr, the way `module_hashes.py --skip-missing` leaves a
 module out of the digest table: a kernel without it simply never loads it.
 
@@ -23,6 +26,7 @@ module out of the digest table: a kernel without it simply never loads it.
 
     python3 tools/build/lx_module_map.py --self-test
     python3 tools/build/lx_module_map.py --self-test --ignore-depends   (must fail)
+    python3 tools/build/lx_module_map.py --self-test --ignore-caps      (must fail)
 """
 
 import os
@@ -32,6 +36,8 @@ import sys
 
 NAME_RE = re.compile(r"^[A-Z0-9_]{1,8}\.KO$")
 SHARED = "-"
+REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+MODULE_MAP_RS = os.path.join(REPO, "crates", "core", "syscall", "src", "module_map.rs")
 
 
 class MapError(Exception):
@@ -87,11 +93,63 @@ def classes_of(table_lines: list) -> dict:
     return out
 
 
-def build_map(table_lines, deps, digest_names, note=lambda s: None, ignore_depends=False):
+def max_modules():
+    """`module_map::MAX_MODULES`, the rows the kernel's closure holds."""
+    with open(MODULE_MAP_RS, encoding="utf-8") as f:
+        m = re.search(r"^pub const MAX_MODULES: usize = (\d+);", f.read(), re.M)
+    if not m:
+        raise MapError(f"{MODULE_MAP_RS}: no `pub const MAX_MODULES: usize = <n>;`")
+    return int(m.group(1))
+
+
+def per_server():
+    """Kconfig `LX_MODULES_PER_SERVER` of the .config the build reads."""
+    path = os.environ.get("KCONFIG_CONFIG", os.path.join(REPO, ".config"))
+    try:
+        with open(path, encoding="utf-8") as f:
+            m = re.search(r"^CONFIG_LX_MODULES_PER_SERVER=(\d+)$", f.read(), re.M)
+    except OSError as e:
+        raise MapError(f"cannot read {path}: {e}")
+    if not m:
+        raise MapError(f"{path} has no CONFIG_LX_MODULES_PER_SERVER (run olddefconfig)")
+    return int(m.group(1))
+
+
+def class_closures(rows):
+    """Class -> the modules its server would be handed with every one of its
+    leaves wanted (the leaves and what they need), from `build_map` rows."""
+    deps = {n: ds for n, _c, ds in rows}
+    out = {}
+    for n, c, _ds in rows:
+        if c == SHARED:
+            continue
+        need, todo = out.setdefault(c, set()), [n]
+        while todo:
+            m = todo.pop()
+            if m not in need:
+                need.add(m)
+                todo += deps.get(m, [])
+    return out
+
+
+def check_caps(rows, limit, rows_max):
+    """Refuse a map the kernel would have to cut: more rows than its closure
+    holds, or a class whose whole list is more than one server is handed."""
+    if len(rows) > rows_max:
+        raise MapError(f"{len(rows)} modules, more than the kernel's module_map::MAX_MODULES ({rows_max})")
+    for cls, need in sorted(class_closures(rows).items()):
+        if len(need) > limit:
+            raise MapError(f"class {cls} needs {len(need)} modules ({', '.join(sorted(need))}), more than one "
+                           f"server is handed (Kconfig LX_MODULES_PER_SERVER={limit})")
+
+
+def build_map(table_lines, deps, digest_names, note=lambda s: None, ignore_depends=False, caps=None):
     """`[(name, class, [dep, ...])]` in load order, from the table's lines, the
     dependencies of every built module (`deps`: name -> [name], in build order)
-    and the names the digest table lists. `ignore_depends` is the self-test
-    canary: a generator that does not read the dependencies."""
+    and the names the digest table lists. `caps` is `(LX_MODULES_PER_SERVER,
+    MAX_MODULES)`, checked by `check_caps`; `None` checks nothing.
+    `ignore_depends` is the self-test canary: a generator that does not read
+    the dependencies."""
     cls = classes_of(table_lines)
     for leaf in cls:
         if leaf not in deps:
@@ -114,7 +172,10 @@ def build_map(table_lines, deps, digest_names, note=lambda s: None, ignore_depen
             raise MapError("dependency cycle among " + ", ".join(left))
         order.append(ready[0])
         done.add(ready[0])
-    return [(n, cls.get(n, SHARED), graph[n]) for n in order]
+    rows = [(n, cls.get(n, SHARED), graph[n]) for n in order]
+    if caps is not None:
+        check_caps(rows, *caps)
+    return rows
 
 
 def read_modules(pairs):
@@ -142,8 +203,9 @@ def _elf(records: bytes) -> bytes:
     return hdr + records + shstr + bytes(sh_off - str_off - len(shstr)) + sh
 
 
-def self_test(ignore_depends=False):
+def self_test(ignore_depends=False, ignore_caps=False):
     kw = {"ignore_depends": ignore_depends}
+    caps = lambda limit, rows_max=64: None if ignore_caps else (limit, rows_max)
     # The reader: licence, vermagic and dependencies out of a real section layout.
     info = modinfo(_elf(b"license=GPL\0depends=lxbase,xz_dec\0vermagic=v\0"))
     assert info["license"] == ["GPL"] and depends_of(info) == ["LXBASE.KO", "XZ_DEC.KO"], info
@@ -177,13 +239,24 @@ def self_test(ignore_depends=False):
     notes = []
     rows = build_map(["usb s module=ABSENT.KO"], {"LXBASE.KO": []}, {"LXBASE.KO"}, notes.append, **kw)
     assert [r[0] for r in rows] == ["LXBASE.KO"] and any("ABSENT.KO" in n for n in notes)
+    # The caps: a class's whole list (both usb leaves, LIB.KO and LXBASE.KO) is
+    # four modules, so a server handed four takes any part of it, and one
+    # handed three would be cut: the build refuses it.
+    assert class_closures(build_map(table, deps, digests, **kw))["usb"] == {"HID_X.KO", "HID_Y.KO", "LIB.KO", "LXBASE.KO"} \
+        or ignore_depends
+    build_map(table, deps, digests, caps=caps(4), **kw)
+    refused("a class longer than a server's list", lambda: build_map(table, deps, digests, caps=caps(3), **kw))
+    many = {f"M{i}.KO": [] for i in range(65)}
+    build_map([], dict(list(many.items())[:64]), set(many), caps=caps(15), **kw)
+    refused("a map longer than the kernel's closure", lambda: build_map([], many, set(many), caps=caps(15), **kw))
+    assert max_modules() == 64, "module_map.rs MAX_MODULES is no longer 64: review the 8.3 rows above"
     print("lx_module_map: self-test ok")
 
 
 def main(argv):
     if "--self-test" in argv:
         try:
-            self_test(ignore_depends="--ignore-depends" in argv)
+            self_test(ignore_depends="--ignore-depends" in argv, ignore_caps="--ignore-caps" in argv)
         except (AssertionError, MapError) as e:
             print(f"lx_module_map: self-test FAILED: {e}", file=sys.stderr)
             return 1
@@ -195,7 +268,8 @@ def main(argv):
         with open(argv[2], encoding="utf-8") as f:
             lines = [l for l in f.read().splitlines() if l.strip()]
         deps = read_modules(argv[3:])
-        for n, c, ds in build_map(lines, deps, set(deps), lambda s: print(s, file=sys.stderr)):
+        caps = (per_server(), max_modules())
+        for n, c, ds in build_map(lines, deps, set(deps), lambda s: print(s, file=sys.stderr), caps=caps):
             print(n, c, ",".join(ds) or "-")
     except (MapError, OSError) as e:
         print(f"lx_module_map: {e}", file=sys.stderr)

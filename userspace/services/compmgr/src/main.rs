@@ -45,7 +45,7 @@ mod tree;
 use azos_idl::OnFailure;
 use azos_libsys as sys;
 use core::fmt::Write as _;
-use azos_inspect_lib::{str_in, u64_in, Error, Inspector, Source, Str, Value};
+use azos_inspect_lib::{str_in, u64_in, Error, Inspector, NodeId, Reader, Source, Str, Value};
 use tree::{Event, EventKind, Host, Intensity, Row, Tree, ARGS_MAX, DIR_MAX, MAX_COMPONENTS, NAME_MAX};
 
 /// How long the loop sleeps when no restart is due: the latency of noticing
@@ -125,7 +125,47 @@ struct PlanRow {
     serves: Str,
     needs: Str,
     dir: Str,
-    modules: Str,
+    modules: Args,
+}
+
+/// A row's arguments as the manager passes them: the `modules/<n>` strings of
+/// its component, space separated.
+#[derive(Clone, Copy)]
+struct Args {
+    b: [u8; ARGS_MAX],
+    n: usize,
+}
+
+impl Args {
+    const EMPTY: Args = Args { b: [0; ARGS_MAX], n: 0 };
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.b[..self.n]
+    }
+}
+
+/// The module list of the component at `dir`, or `None` when it is longer than
+/// a server is handed (Kconfig `LX_MODULES_PER_SERVER`): such a row is not
+/// started, rather than started with part of its list.
+fn read_modules(r: &Reader<'_>, dir: NodeId) -> Result<Option<Args>, Error> {
+    let mut a = Args::EMPTY;
+    for i in 0..=azos_limits::LX_MODULES_PER_SERVER {
+        let mut path = Line::new();
+        path.put(b"modules/");
+        path.num(i as i64);
+        let Some(m) = str_in(r, dir, core::str::from_utf8(path.bytes()).unwrap_or(""))? else { return Ok(Some(a)) };
+        let m = m.as_bytes();
+        let sep = usize::from(a.n != 0);
+        if i == azos_limits::LX_MODULES_PER_SERVER || a.n + sep + m.len() > ARGS_MAX {
+            return Ok(None);
+        }
+        if sep == 1 {
+            a.b[a.n] = b' ';
+        }
+        a.b[a.n + sep..a.n + sep + m.len()].copy_from_slice(m);
+        a.n += sep + m.len();
+    }
+    Ok(Some(a))
 }
 
 /// The plan as read: its rows, and whether it was whole.
@@ -159,7 +199,15 @@ fn read_plan(plan: &mut Plan) -> Result<(), NoPlan> {
                     return Ok(None);
                 }
                 let s = |p| str_in(r, info.id, p).map(|v| v.unwrap_or(Str::EMPTY));
-                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules: s("modules")? }))
+                let Some(modules) = read_modules(r, info.id)? else {
+                    let mut l = Line::new();
+                    l.put(b"[compmgr] ");
+                    l.put(s("image")?.as_bytes());
+                    l.put(b": module list longer than LX_MODULES_PER_SERVER: not started\n");
+                    let _ = sys::console_write(sys::STDOUT, l.bytes());
+                    return Ok(None);
+                };
+                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules }))
             })();
             match row {
                 Ok(Some(row)) if plan.n < MAX_COMPONENTS => {
@@ -188,7 +236,12 @@ enum NoPlan {
     Tree(Error),
 }
 
-const _: () = assert!(NAME_MAX <= 128 && DIR_MAX <= 128 && ARGS_MAX <= 128);
+const _: () = assert!(NAME_MAX <= 128 && DIR_MAX <= 128);
+// The longest module list, after the image's name, is one spawn's arguments.
+const _: () = assert!(
+    NAME_MAX + 1 + ARGS_MAX <= azos_abi::ushell::SPAWN_ARGV_MAX
+        && azos_limits::LX_MODULES_PER_SERVER < azos_abi::ushell::SPAWN_ARGC_MAX
+);
 
 impl Host for Kernel {
     fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {

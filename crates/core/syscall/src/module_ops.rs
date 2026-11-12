@@ -63,7 +63,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_abi::error::Status;
-use azos_abi::syscall_nr::MODULE_MAX_BYTES;
+use azos_abi::syscall_nr::{MODULE_ARG_MAX, MODULE_MAX_BYTES};
 use azos_drv_sys::kprintln;
 use azos_arch::{ArchPlatform, ARCH};
 
@@ -92,10 +92,13 @@ include!(concat!(env!("AZOS_OUT"), "/build/module_hashes.rs"));
 
 // `MODULE_POSTRELOC: &[module_postreloc::Row]`, in the same generated file.
 
-/// Most leaves one class server's admitted devices may want at once; more are
-/// not justified (a module left out is a module refused).
+/// Most modules one class server is handed (Kconfig `LX_MODULES_PER_SERVER`),
+/// and so most leaves its admitted devices may want at once: the build refuses
+/// a class whose whole list is longer (`tools/build/lx_module_map.py`).
+pub const PER_SERVER: usize = azos_limits::LX_MODULES_PER_SERVER;
+const _: () = assert!(PER_SERVER >= 1 && PER_SERVER < azos_abi::ushell::SPAWN_ARGC_MAX);
 #[cfg(feature = "lx-map-per-id")]
-const MAX_LEAVES: usize = 16;
+const MAX_LEAVES: usize = PER_SERVER;
 
 /// Kconfig `LX_MODULE_POSTRELOC_DIGEST` (cargo feature `lx-postreloc`).
 const POSTRELOC: bool = cfg!(feature = "lx-postreloc");
@@ -215,16 +218,39 @@ fn with_wanted<R>(class: &str, f: impl FnOnce(&[&str]) -> R) -> R {
     f(&leaves[..n])
 }
 
-/// The arguments of the server of `class`, written to `out`: the modules it
-/// loads, in load order, space separated, and how many bytes. With Kconfig
-/// `LX_MODULE_MAP_PER_ID` they are the leaves of the admitted devices and what
-/// those need (with `LX_SERVER_PER_DEVICE`, the first device's leaf alone),
-/// each as `NAME:<text>:<data>`, the module's slots in pages from the window
-/// base, hex; without it every module of the class, each as `NAME`, placed
-/// one after the other. A module whose token does not fit is left out, and
-/// so is every one after it: a server never gets half a token.
-pub fn class_args(class: &str, out: &mut [u8]) -> usize {
-    let mut mods = [""; module_map::MAX_MODULES];
+/// The modules the server of a class loads, in load order: each entry
+/// `NAME`, or with Kconfig `LX_MODULE_MAP_PER_ID` `NAME:<text>:<data>`, the
+/// module's slots in pages from the window base, hex ([`class_list`]).
+pub struct ModuleList {
+    toks: [[u8; MODULE_ARG_MAX]; PER_SERVER],
+    lens: [u8; PER_SERVER],
+    n: usize,
+}
+
+impl ModuleList {
+    pub const fn new() -> Self {
+        Self { toks: [[0; MODULE_ARG_MAX]; PER_SERVER], lens: [0; PER_SERVER], n: 0 }
+    }
+
+    /// The entries, in load order.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.toks[..self.n].iter().zip(&self.lens).map(|(t, &l)| core::str::from_utf8(&t[..l as usize]).unwrap_or(""))
+    }
+}
+
+/// The list the server of `class` is handed, written to `out`. With Kconfig
+/// `LX_MODULE_MAP_PER_ID` the leaves of the admitted devices and what those
+/// need (with `LX_SERVER_PER_DEVICE`, the first device's leaf alone); without
+/// it every module of the class, placed one after the other.
+///
+/// A list longer than [`PER_SERVER`], or an entry over `MODULE_ARG_MAX`, is
+/// refused whole (`false`, `out` empty), said on the console and counted with
+/// the verify refusals: the server is handed nothing and loads nothing. The
+/// build refuses a map in which that can happen, so it is the last line, not
+/// the rule.
+pub fn class_list(class: &str, out: &mut ModuleList) -> bool {
+    out.n = 0;
+    let mut mods = [""; PER_SERVER];
     #[cfg(feature = "lx-map-per-id")]
     let n = with_wanted(class, |leaves| {
         let leaves = if cfg!(feature = "lx-server-per-device") { &leaves[..leaves.len().min(1)] } else { leaves };
@@ -233,29 +259,30 @@ pub fn class_args(class: &str, out: &mut [u8]) -> usize {
     #[cfg(not(feature = "lx-map-per-id"))]
     let n = module_map::load_order(MODULE_MAP, class, None, &mut mods);
     let (base, shift) = (azos_limits::LX_MODULE_WINDOW_BASE as u64, azos_limits::PAGE_SHIFT);
-    let mut at = 0;
-    for name in &mods[..n] {
-        let mut tok = [0u8; NAME_MAX + 2 * 17 + 2];
-        let mut w = Tok { b: &mut tok, n: 0 };
-        let _ = match MODULE_SLOTS.iter().find(|s| s.0 == *name) {
-            Some(s) => write!(w, "{}:{:x}:{:x}", name, (s.1 - base) >> shift, (s.3 - base) >> shift),
-            None => write!(w, "{}", name),
-        };
-        let len = w.n;
-        let sep = usize::from(at != 0);
-        if at + sep + len > out.len() {
-            break;
-        }
-        if sep == 1 {
-            out[at] = b' ';
-        }
-        out[at + sep..at + sep + len].copy_from_slice(&tok[..len]);
-        at += sep + len;
+    let fits = n.is_some_and(|n| {
+        mods[..n].iter().zip(out.toks.iter_mut().zip(out.lens.iter_mut())).all(|(name, (tok, len))| {
+            let mut w = Tok { b: tok, n: 0 };
+            let ok = match MODULE_SLOTS.iter().find(|s| s.0 == *name) {
+                Some(s) => write!(w, "{}:{:x}:{:x}", name, (s.1 - base) >> shift, (s.3 - base) >> shift),
+                None => write!(w, "{}", name),
+            };
+            *len = w.n as u8;
+            ok.is_ok()
+        })
+    });
+    if !fits {
+        let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
+        azos_drv_sys::kwarn!(
+            "[LX] module list REFUSED: class {} needs more than {} modules or an entry over {} bytes: its server is handed none (refusal {} RECORDED)",
+            class, PER_SERVER, MODULE_ARG_MAX, prior + 1
+        );
+        return false;
     }
-    at
+    out.n = n.unwrap_or(0);
+    true
 }
 
-/// A token's bytes, written in place.
+/// A list entry's bytes, written in place; one that does not fit is an error.
 struct Tok<'a> {
     b: &'a mut [u8],
     n: usize,

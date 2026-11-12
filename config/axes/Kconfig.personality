@@ -162,6 +162,33 @@ config LX_MODULE_TOKENS
       Raise it only when more Linux driver servers than this start at once.
       Outside the LINUX_DRIVERS block so the constant always exists.
 
+config LX_MODULES_PER_SERVER
+    int "Modules one Linux class server is handed at most"
+    range 1 15
+    default 8
+    help
+      The longest module list the kernel works out for one Linux class
+      server (the leaves its admitted devices justify, with what they
+      depend on, or the whole class with LX_MODULE_MAP_PER_ID off). One
+      limit for every layer that carries the list: the kernel's list and
+      its count of wanted leaves, the component manager's argument block
+      and the server's own list. The range ends at 15 because a spawn
+      takes 16 arguments and the first is the program's name.
+
+      The list is never cut: the build refuses a module map in which any
+      class's whole list (every leaf of the class with everything it
+      needs) is longer than this, and every list the kernel writes at run
+      time is a part of that whole. Should a list still not fit, the
+      kernel hands the server nothing and says so, and the server loads
+      nothing; a leaf is never left out while its base loads.
+
+      Cost: the component manager keeps 30 bytes per module for each of
+      its 24 components twice (the plan it reads and the tree it runs;
+      about 11 KiB of .bss at the default), and the kernel's view one
+      string node per listed module. Raise it when a class needs
+      more modules than this (a media leaf with its V4L2 libraries).
+      Outside the LINUX_DRIVERS block so the constant always exists.
+
 config LX_MODULE_WINDOW_BASE
     hex "Module window of a Linux driver server: base address"
     default 0x04000000

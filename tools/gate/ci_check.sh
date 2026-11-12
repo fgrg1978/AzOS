@@ -13870,6 +13870,11 @@ host_job host_canary_row "lx: unjustified module canary (host)" syscall-tests mo
 # may not verify another; the canary keeps no pin.
 host_job host_canary_row "lx: one leaf per server canary (host)" syscall-tests module-pin-canary \
     a_server_serves_one_device_and_the_pin_goes_with_the_task
+# The module list a class server is handed is refused whole when it does not fit
+# (Kconfig LX_MODULES_PER_SERVER), never cut so that the leaf is dropped and its
+# base kept: the canary cuts it where it is full.
+host_job host_canary_row "lx: module list cut canary (host)" syscall-tests module-list-cut-canary \
+    a_module_list_that_does_not_fit_is_refused_whole
 # The manager hands a row's module list to the server as its arguments; the
 # canary drops them at the spawn.
 host_job host_canary_row "lx: server arguments canary (host)" compmgr-tests compmgr-args-canary \
@@ -15740,6 +15745,15 @@ if ci_row_begin "lx_module_map canary"; then
 printf "  %-26s" "lx_module_map canary..."
 if lm_out="$(python3 "${REPO_ROOT}/tools/build/lx_module_map.py" --self-test --ignore-depends 2>&1)"; then
     bad; echo "      the self-test passed with depends= ignored"
+else ok; fi
+fi; ci_row_end
+# The caps: the generator refuses a map with more rows than the kernel's closure
+# holds or a class whose whole list is longer than one server is handed (Kconfig
+# LX_MODULES_PER_SERVER); with them ignored the self-test must fail.
+if ci_row_begin "lx_module_map caps canary"; then
+printf "  %-26s" "lx_module_map caps canary..."
+if lm_out="$(python3 "${REPO_ROOT}/tools/build/lx_module_map.py" --self-test --ignore-caps 2>&1)"; then
+    bad; echo "      the self-test passed with the caps ignored"
 else ok; fi
 fi; ci_row_end
 

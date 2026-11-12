@@ -80,8 +80,10 @@ pub const MAX_COMPONENTS: usize = 24;
 pub const NAME_MAX: usize = 16;
 /// Longest image directory kept (`/pkg/APPS` is 9).
 pub const DIR_MAX: usize = 16;
-/// Longest argument list a row may carry (a view string's capacity).
-pub const ARGS_MAX: usize = 128;
+/// Most arguments a row may carry: a Linux class server's module list, Kconfig
+/// `LX_MODULES_PER_SERVER` entries of at most `MODULE_ARG_MAX` bytes, space
+/// separated.
+pub const ARGS_MAX: usize = azos_limits::LX_MODULES_PER_SERVER * (azos_abi::syscall_nr::MODULE_ARG_MAX + 1);
 /// Largest `burst` an [`Intensity`] may name.
 pub const BURST_MAX: usize = 16;
 
@@ -220,7 +222,7 @@ struct Comp {
     dir: [u8; DIR_MAX],
     dir_len: u8,
     args: [u8; ARGS_MAX],
-    args_len: u8,
+    args_len: u16,
     restart: Restart,
     strategy: Strategy,
     contract: Option<OnFailure>,
@@ -366,7 +368,7 @@ impl Tree {
             c.dir[..r.dir.len()].copy_from_slice(r.dir);
             c.dir_len = r.dir.len() as u8;
             c.args[..r.args.len()].copy_from_slice(r.args);
-            c.args_len = r.args.len() as u8;
+            c.args_len = r.args.len() as u16;
             c.restart = restart;
             for ep in split_list(r.serves) {
                 if let Some(f) = host.contract(ep) {

@@ -376,17 +376,33 @@ mod module_map_tests {
     #[test]
     fn the_load_order_is_dependencies_first_for_the_wanted_leaves_or_the_whole_class() {
         let mut out = [""; 16];
-        let n = load_order(MAP, "usb", Some(&["HID_X.KO"]), &mut out);
+        let n = load_order(MAP, "usb", Some(&["HID_X.KO"]), &mut out).unwrap();
         assert_eq!(&out[..n], ["LXBASE.KO", "LIB.KO", "HID_X.KO"], "one leaf and what it needs");
-        let n = load_order(MAP, "usb", Some(&["HID_Y.KO", "HID_X.KO"]), &mut out);
+        let n = load_order(MAP, "usb", Some(&["HID_Y.KO", "HID_X.KO"]), &mut out).unwrap();
         assert_eq!(&out[..n], ["LXBASE.KO", "LIB.KO", "HID_X.KO", "HID_Y.KO"], "map order, each once");
-        assert_eq!(load_order(MAP, "usb", Some(&[]), &mut out), 0, "no admitted device, no module");
-        let n = load_order(MAP, "usb", None, &mut out);
+        assert_eq!(load_order(MAP, "usb", Some(&[]), &mut out), Some(0), "no admitted device, no module");
+        let n = load_order(MAP, "usb", None, &mut out).unwrap();
         assert_eq!(&out[..n], ["LXBASE.KO", "LIB.KO", "HID_X.KO", "HID_Y.KO"], "the whole class, without STRAY.KO");
-        let n = load_order(MAP, "lxskel", None, &mut out);
+        let n = load_order(MAP, "lxskel", None, &mut out).unwrap();
         assert_eq!(&out[..n], ["LXTEST.KO"]);
-        let mut small = [""; 2];
-        assert_eq!(load_order(MAP, "usb", None, &mut small), 2, "a module that does not fit is left out, never wrapped");
+    }
+
+    /// A list that does not fit is refused whole: never the base without the
+    /// leaf it is for (dependencies come first, so a cut drops the leaf). A
+    /// list that fits exactly is whole. Canary `module-list-cut-canary` (the
+    /// list is cut where it is full): the refusals go red.
+    #[test]
+    fn a_module_list_that_does_not_fit_is_refused_whole() {
+        let mut three = [""; 3];
+        assert_eq!(load_order(MAP, "usb", Some(&["HID_X.KO"]), &mut three), Some(3), "exactly full is whole");
+        assert_eq!(three, ["LXBASE.KO", "LIB.KO", "HID_X.KO"]);
+        assert_eq!(load_order(MAP, "usb", None, &mut three), None, "four modules in three places were cut");
+        let mut two = [""; 2];
+        assert_eq!(load_order(MAP, "usb", Some(&["HID_X.KO"]), &mut two), None, "the leaf was dropped and its base kept");
+        let names: Vec<&'static str> = (0..crate::module_map::MAX_MODULES + 1).map(|i| &*Box::leak(format!("M{i}.KO").into_boxed_str())).collect();
+        let big: Vec<Row> = names.iter().map(|n| (*n, "x", &[] as &[&str])).collect();
+        let mut out = [""; 128];
+        assert_eq!(load_order(&big, "x", None, &mut out), None, "an oversized map listed modules");
     }
 
     /// With the per-device option a task serves one leaf: the second is refused

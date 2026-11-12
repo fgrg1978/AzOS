@@ -410,9 +410,7 @@ fn build_components(
             #[cfg(not(feature = "pkg-boot-apply"))]
             let dir_s = "";
             text(b, d, "dir", dir_s)?;
-            let mut args = [0u8; azos_inspect::STR_MAX];
-            let args = lx_args(row, &mut args);
-            text(b, d, "modules", args)?;
+            lx_modules(b, d, row)?;
             ids.starts.push((b.u64(d, "start", super::row_startable(i) as u64)?, i));
             n += 1;
             Ok(())
@@ -423,18 +421,25 @@ fn build_components(
     Ok(())
 }
 
-/// The modules the row's server loads (`modules` of its component): for a row
-/// that serves a Linux driver class, the list the kernel works out from the
-/// devices the bus admitted (`azos_syscall::module_ops::class_args`), which the
-/// manager hands the server as its arguments; empty for any other row.
-fn lx_args<'a>(row: &azos_topology::TaskSpec<'_>, out: &'a mut [u8]) -> &'a str {
+/// The modules the row's server loads (`modules/<n>` of its component, one
+/// string per module, in load order): for a row that serves a Linux driver
+/// class, the list the kernel works out from the devices the bus admitted
+/// (`azos_syscall::module_ops::class_list`), which the manager hands the
+/// server as its arguments. No `modules` for any other row, or for a list the
+/// kernel refused.
+fn lx_modules(b: &mut Builder<'_, '_>, d: NodeId, row: &azos_topology::TaskSpec<'_>) -> Result<(), Error> {
     #[cfg(feature = "lx-server")]
     if !row.lx_class.is_empty() {
-        let n = azos_syscall::module_ops::class_args(row.lx_class.as_str(), out);
-        return core::str::from_utf8(&out[..n]).unwrap_or("");
+        let mut list = azos_syscall::module_ops::ModuleList::new();
+        if azos_syscall::module_ops::class_list(row.lx_class.as_str(), &mut list) && list.iter().next().is_some() {
+            let dir = b.dir(d, "modules")?;
+            for (i, m) in list.iter().enumerate() {
+                text(b, dir, &Num::name("", i as u64), m)?;
+            }
+        }
     }
-    let _ = (row, out);
-    ""
+    let _ = (b, d, row);
+    Ok(())
 }
 
 /// The `restart` word of `row` in the view. **Gate canaries only:**

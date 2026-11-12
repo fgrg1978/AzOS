@@ -254,12 +254,13 @@ fn map_module(p: &Placement) -> bool {
 
 // ── the module list the kernel hands the server ─────────────────────────────
 
-/// Modules a server is handed at most (the manager's argument budget).
-const MAX_LIST: usize = 12;
+/// Modules a server is handed at most (Kconfig `LX_MODULES_PER_SERVER`, the
+/// kernel's and the manager's limit too).
+const MAX_LIST: usize = azos_limits::LX_MODULES_PER_SERVER;
 /// A volume name (`NAME1234.KO`).
 const NAME_MAX: usize = 12;
-/// Modules one module may depend on (`depends=`).
-const MAX_DEPS: usize = 8;
+/// Modules one module may depend on (`depends=`): the others of the list.
+const MAX_DEPS: usize = MAX_LIST - 1;
 
 /// One module of the list: its volume name and, with Kconfig
 /// `LX_MODULE_MAP_PER_ID`, its slot (text and data base).
@@ -286,7 +287,7 @@ fn hex_pages(s: &[u8]) -> Option<u64> {
 }
 
 /// `NAME.KO` or `NAME.KO:<text>:<data>` (slots in pages from the window base,
-/// hex): the form `module_ops::class_args` writes.
+/// hex): the form `module_ops::class_list` writes.
 fn parse_listed(tok: &[u8]) -> Option<Listed> {
     let mut it = tok.split(|&c| c == b':');
     let name = it.next().filter(|n| !n.is_empty() && n.len() <= NAME_MAX)?;
@@ -304,8 +305,9 @@ fn parse_listed(tok: &[u8]) -> Option<Listed> {
 }
 
 /// The modules the kernel says this server loads, in load order: its
-/// arguments after the program's name. A token that is not a module is
-/// reported and not loaded.
+/// arguments after the program's name. A list with a token that is not a
+/// module, or longer than [`MAX_LIST`], is refused whole (a FAIL, and nothing
+/// loads): dependencies come first, so part of it is a base without its leaf.
 fn read_list(out: &mut [Listed; MAX_LIST]) -> usize {
     let mut n = 0;
     for i in 1..sys::argc() {
@@ -315,7 +317,14 @@ fn read_list(out: &mut [Listed; MAX_LIST]) -> usize {
                 out[n] = l;
                 n += 1;
             }
-            _ => line(&[b"[LXSRV] module list: ignoring '", tok, b"'"]),
+            Some(_) => {
+                line(&[b"[LXSRV] FAIL: the module list is longer than LX_MODULES_PER_SERVER: none loaded"]);
+                return 0;
+            }
+            None => {
+                line(&[b"[LXSRV] FAIL: module list entry '", tok, b"' is not a module: none loaded"]);
+                return 0;
+            }
         }
     }
     n

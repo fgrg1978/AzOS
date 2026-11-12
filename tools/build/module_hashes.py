@@ -138,7 +138,8 @@ def module_map(rows):
     try:
         table = lx_device_table.generate(REPO_PATH)
         deps = lx_module_map.read_modules([f"{n}={p}" for n, p in rows])
-        return lx_module_map.build_map(table, deps, set(deps), lambda m: print(m, file=sys.stderr))
+        caps = (lx_module_map.per_server(), lx_module_map.max_modules())
+        return lx_module_map.build_map(table, deps, set(deps), lambda m: print(m, file=sys.stderr), caps=caps)
     except (lx_device_table.TableError, lx_module_map.MapError, OSError) as e:
         sys.exit(f"module_hashes.py: {e}")
 
