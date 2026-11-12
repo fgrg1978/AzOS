@@ -5340,6 +5340,11 @@ mod launch_cap_tests {
         };
         assert!(classes.iter().all(|c| *c == lx.lx_class.as_str()), "classes {classes:?}, row {:?}", lx.lx_class.as_str());
         assert!(topo.tasks().iter().filter(|t| t.name.as_bytes() != b"LXSRV.ELF").all(|t| t.lx_class.is_empty()));
+        // A topology-only bus admits a device only by a row: the fixture nodes have theirs.
+        let selects: Vec<&str> = ids.lines().map(|l| l.split('#').next().unwrap()).filter_map(|l| l.split_whitespace().nth(1)).collect();
+        for sel in selects {
+            assert!(topo.devices().iter().any(|d| d.admit && d.select.as_str() == sel), "no admit row for {sel}");
+        }
     }
 
     #[test]
@@ -6592,13 +6597,15 @@ mod device_rows_tests {
     fn the_builtin_topology_admits_the_qemu_devices_only_in_the_qemu_build() {
         use azos_topology::builder::{default_minimal, BUILTIN_DEVICE_ROWS};
         let t = default_minimal();
+        // The skeleton server's two test nodes have a row of their own under `lx-server`.
+        let lx = if cfg!(feature = "lx-server") { 2 } else { 0 };
         if cfg!(feature = "qemu-devices") {
-            assert_eq!(t.devices().len(), BUILTIN_DEVICE_ROWS.len());
+            assert_eq!(t.devices().len(), BUILTIN_DEVICE_ROWS.len() + lx);
             assert!(t.devices().iter().any(|d| d.select.as_str() == "virtio:2" && d.admit),
                     "the boot disk is admitted");
             assert!(t.devices().iter().all(|d| azos_hwbus::Pattern::parse(d.select.as_str()).is_some()));
         } else {
-            assert!(t.devices().is_empty() && BUILTIN_DEVICE_ROWS.is_empty());
+            assert!(t.devices().len() == lx && BUILTIN_DEVICE_ROWS.is_empty());
         }
     }
 }

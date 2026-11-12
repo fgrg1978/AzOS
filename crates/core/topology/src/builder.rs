@@ -1326,6 +1326,20 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         })
         .expect("default_minimal_topology: device row push failed");
     }
+    // The skeleton server's test nodes (`crates/drivers/lx/FIXTURE_IDS`): a
+    // topology-only bus admits only what a row names, and the server waits for
+    // a device of its class.
+    #[cfg(feature = "lx-server")]
+    for (name, select) in [(&b"lx-test"[..], &b"dt:azos,lx-test"[..]), (&b"lx-xz"[..], &b"dt:azos,lx-xz"[..])] {
+        topo.push_device(crate::types::DeviceSpec {
+            name: MaybeStr::from_bytes(name),
+            select: MaybeStr::from_bytes(select),
+            admit: true,
+            driver: MaybeStr::from_bytes(&[]),
+            ..crate::types::DeviceSpec::empty()
+        })
+        .expect("default_minimal_topology: lx test device row push failed");
+    }
 
     // Question 1 (assistant default, owner to confirm): the energy
     // mode is the topology's, and every built-in profile says `performance`,
