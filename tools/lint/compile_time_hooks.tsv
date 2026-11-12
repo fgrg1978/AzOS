@@ -300,6 +300,7 @@ supall-smoke	pending
 hung-smoke	pending	
 swap-pinned-canary	host-shared	crates/core/mm/src/swap.rs: mm-tests builds the same source with the same feature
 swap-plain-canary	host-shared	crates/core/mm/src/swap.rs: mm-tests builds the same source
+udf-lean-canary	const	kernel/src/entry/<isa>/asm.rs: a `const` operand of the trap-entry asm (udf_lean_canary)
 syscall-abi-canary	const	kernel/src/entry/<isa>/asm.rs: a `const` operand of the trap-entry asm (syscall_abi_canary)
 table-refusable-canary	host-shared	crates/core/mm/src/pager.rs: syscall-tests builds the same source with the same feature
 tail-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name

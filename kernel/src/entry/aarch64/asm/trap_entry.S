@@ -46,6 +46,7 @@
 .equ SYSCALL_LEAN,     {syscall_lean}
 .equ TF_OFF_TAG,       {tf_off_tag}
 .equ SYSCALL_ABI_CANARY, {syscall_abi_canary}
+.equ UDF_LEAN_CANARY,  {udf_lean_canary}
 .equ CANARY_A1_LO,     {syscall_abi_canary_a1_lo}
 .equ CANARY_A1_HI,     {syscall_abi_canary_a1_hi}
 .equ TASK_REAP_OFFSET, {task_reap_off}  // Task::reap_on_resume (Chain E commit 9)
@@ -286,8 +287,12 @@ _slot_sync_lower64:
     mrs     x0, ESR_EL1
     ldr     x1, [sp, #TF_OFF_TAG]
     cmp     x1, x0, lsr #26
+    b.ne    1f
+.if !UDF_LEAN_CANARY
+    cmp     x1, #0x15                       // EC 0 (udf) equals a foreign task's tag 0
+.endif
     b.eq    _svc_native
-    mov     x0, #VEC_SYNC_LO
+1:  mov     x0, #VEC_SYNC_LO
     b       _trap_common
 .else
 TRAP_SLOT_EL0 sync_lower64,  VEC_SYNC_LO

@@ -30943,7 +30943,7 @@ echo after-lx" 150 \
     # re-post; that is ktest `signal_retarget_on_thread_detach`, canary
     # `sig-exit-drop` in the `ktest sched canary` rows.
     for ush_isa in rv arm; do
-        USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE|lx: robust.* FAIL|lx: retarget.* FAIL|SECCOMP" par_row ushell_row "linux: robust list and signal retarget at a thread's exit ($ush_isa)" "$ush_isa" "qemu,linux-abi-test" PASS \
+        USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE|lx: robust.* FAIL|lx: retarget.* FAIL|lx: udf.* FAIL|SECCOMP" par_row ushell_row "linux: robust list and signal retarget at a thread's exit ($ush_isa)" "$ush_isa" "qemu,linux-abi-test" PASS \
             "lxhello
 echo after-lx" 150 \
             "lx: robust: set_robust_list takes only Linux's head length ok" \
@@ -30951,7 +30951,8 @@ echo after-lx" 150 \
             "lx: robust: a lock another thread holds is left alone ok" \
             "lx: robust: a cyclic list ends at the limit and the pending lock is handled ok" \
             "lx: robust: a thread's exit releases the robust locks it held ok" \
-            "lx: retarget: a process signal pending on a thread that ends stays the process's ok"
+            "lx: retarget: a process signal pending on a thread that ends stays the process's ok" \
+            "lx: udf: an undefined instruction in a Linux task kills it with SIGILL ok"
         USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: robust list canary ($ush_isa)" "$ush_isa" "qemu,linux-abi-test,robust-list-canary" FAIL \
             "lxhello
 echo after-lx" 150 \
@@ -30962,6 +30963,12 @@ echo after-lx" 150 \
     kbuild "qemu"
 fi
 
+    # `stage_udf` canary: the aarch64 lean slot trusts the tag alone, so a
+    # Linux task's `udf` runs as a syscall and the child never ends.
+    USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: udf kills the task canary (arm)" arm "qemu,linux-abi-test,udf-lean-canary" FAIL \
+        "lxhello
+echo after-lx" 150 \
+        "lx: udf: an undefined instruction in a Linux task kills it with SIGILL ok"
 # ── hv: AzOS inside AzOS (the judge of tools/dev/run_guest.sh) ───────────────────
 #
 # `make ARCH=<isa> azos-guest` + `tools/dev/run_guest.sh <isa>` boot the hypervisor

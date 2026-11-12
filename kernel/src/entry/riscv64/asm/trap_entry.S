@@ -70,6 +70,7 @@
 
 .equ SYSCALL_LEAN,     {syscall_lean}
 .equ TF_TAG,           {tf_tag}
+.equ UDF_LEAN_CANARY,  {udf_lean_canary}
 # Canary `syscall-abi-canary`: the native exit flips bit 0 of s3 when the
 # call's a1 was SYSCALL_ABI_CANARY_A1 (abitest's callee-saved check sets it).
 # Chain E cut 7 (Kconfig IPC_FASTPATH): the native path's branch for the two
@@ -574,6 +575,10 @@ trap_from_user:
     csrr a0, scause
     ld   a1, TF_TAG(sp)
     bne  a0, a1, trap_save_rest      # not a native task's syscall: full save
+.if !UDF_LEAN_CANARY
+    li   a1, 8                       # tag 0 (Linux task) equals scause 0: test the cause itself
+    bne  a0, a1, trap_save_rest
+.endif
 
     # a0 = scause, a1 = the tag; the user's own a0/a1 are in the frame.
     sd x1,   8(sp)    # ra

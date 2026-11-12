@@ -229,6 +229,9 @@ linux-abi-tag-canary = ["azos_sched/linux-abi-tag-canary", "azos_topology/linux-
 # `azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1`: abitest's `sysabi:` check
 # goes red. Never in a real build.
 syscall-abi-canary = []
+# Gate canary: the lean syscall slot trusts a frame's tag alone, so a Linux
+# task's undefined instruction (EC 0, tag 0) runs as a syscall.
+udf-lean-canary = ["linux-abi-test"]
 # Gate canary: an exec's new image enters with the old image's general-purpose
 # registers (the exec hand-off writes only pc/status/sp, as it did before):
 # abitest's `exec: the new image starts with every register zero` and

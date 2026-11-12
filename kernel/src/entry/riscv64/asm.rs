@@ -57,6 +57,7 @@ global_asm!(
     syscall_lean = const azos_limits::SYSCALL_LEAN_ENTRY as u32,
     tf_tag = const core::mem::offset_of!(TrapFrame, regs),
     syscall_abi_canary = const cfg!(feature = "syscall-abi-canary") as u32,
+    udf_lean_canary = const cfg!(feature = "udf-lean-canary") as u32,
     syscall_abi_canary_a1 = const azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1,
     // Chain E commit 9: the IPC fast path's resume stub reads the task's
     // `reap_on_resume` (Kconfig IPC_FASTPATH_RESUME).

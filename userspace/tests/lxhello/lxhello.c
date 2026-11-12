@@ -910,6 +910,41 @@ static void stage_sig_retarget(void)
           code == RETARGET_OK || (n == 1 && code == RETARGET_OK + 1), "status", code);
 }
 
+// ── An undefined instruction ends the task ─────────────────────────
+//
+// A Linux task's frame tag is 0, which equals ESR_EL1.EC of a `udf`: the
+// lean `svc` slot has to test the class itself, or the task runs the syscall
+// in x8 at the faulting PC forever. The child executes the undefined
+// instruction; it must be killed with SIGILL (1004; 132 if reported as an
+// exit code). A child still alive after 3 s is killed and reported as -1.
+// Canary `udf-lean-canary` (aarch64: the slot trusts the tag alone).
+static void stage_udf(void)
+{
+    i64 pid = lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+#if defined(__aarch64__)
+        __asm__ volatile("udf #0");
+#else
+        __asm__ volatile("unimp");
+#endif
+        lx_sc1(NR_exit_group, 0x5d);
+    }
+    int st = 0;
+    i64 w = 0, end = mono_ns() + 3000000000L;
+    while (pid > 0 && mono_ns() < end) {
+        w = lx_sc4(NR_wait4, pid, &st, 1 /* WNOHANG */, 0);
+        if (w == pid) break;
+        nap(5);
+    }
+    if (pid > 0 && w != pid) {
+        lx_sc2(NR_kill, pid, 9);
+        lx_sc4(NR_wait4, pid, &st, 0, 0);
+    }
+    int code = w != pid ? -1 : (st & 0x7f) ? 1000 + (st & 0x7f) : (st >> 8) & 0xff;
+    put("lx: udf: child status="); putn(code); flush();
+    check("udf: an undefined instruction in a Linux task kills it with SIGILL", code == 1004 || code == 132, "status", code);
+}
+
 static volatile u64 bench_hits;
 static void on_bench(int s, void *info, void *uc) { (void)s; (void)info; (void)uc; bench_hits++; }
 
@@ -1678,6 +1713,7 @@ static void run(i64 *sp)
     stage_exec_signals();
     stage_robust();
     stage_sig_retarget();
+    stage_udf();
     stage_orphans();
 
     put("lx: done failures="); putn(failures); flush();

@@ -75,6 +75,7 @@ global_asm!(
     syscall_lean    = const azos_limits::SYSCALL_LEAN_ENTRY as u32,
     tf_off_tag      = const core::mem::offset_of!(entry::aarch64::TrapFrame, syscall_tag),
     syscall_abi_canary = const cfg!(feature = "syscall-abi-canary") as u32,
+    udf_lean_canary = const cfg!(feature = "udf-lean-canary") as u32,
     syscall_abi_canary_a1_lo = const azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1 & 0xffff,
     syscall_abi_canary_a1_hi = const (azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1 >> 16) & 0xffff,
     // Chain E commit 9: the IPC fast path's resume stub reads the task's
