@@ -472,7 +472,7 @@ pub mod ty {
     /// mints it, `SpawnReq::domain_cap`). The resource is the Domain's key
     /// (index and generation), so a handle outlives neither its Domain nor
     /// the reuse of its slot. `WRITE` is the authority to stop it
-    /// (`SYS_ALERT`) and to narrow its limits (`DOMAIN_NARROW`), `READ` to
+    /// (`SYS_STOP`) and to narrow its limits (`DOMAIN_NARROW`), `READ` to
     /// describe it (`DOMAIN_INFO`) and to watch it end (`PORT_SRC_DOMAIN`).
     /// Class 1 of the kind is the caller's own Domain (`DOMAIN_SELF`).
     pub const DOMAIN: CapType = CapType::new(CapKind::Domain, 2);

@@ -720,7 +720,7 @@ pub const SECCOMP_KILL_EXIT_CODE: i32 = 159;
 // the attribute reshapes the caller (`dispatch`), not just this function.
 #[inline(never)]
 pub(crate) fn seccomp_deny_kill(num: u64) -> ! {
-    // A forced stop (`SYS_ALERT`) empties the target's filter so
+    // A forced stop (`SYS_STOP`) empties the target's filter so
     // that its next syscall lands here. That is a stop, not a profile breach:
     // it ends with the code the stop asked for (`128 + signo`) and says so,
     // instead of 159 and a `[SECCOMP]` line.

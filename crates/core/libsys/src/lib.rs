@@ -170,7 +170,7 @@ use azos_abi::syscall_nr::{
     SYS_MO_MAP,
     SYS_IPC_REPLY_ACCEPT,
     SYS_SLEEP_UNTIL, SLEEP_RELATIVE,
-    SYS_SPAWN_EX, SYS_ALERT,
+    SYS_SPAWN_EX, SYS_STOP,
     SYS_FOREIGN_ENTRY, SYS_FOREIGN_RESUME, SYS_FOREIGN_FORK,
 };
 
@@ -2699,7 +2699,7 @@ pub(crate) fn shm_end_drop_typed(cap: u32, ends: u64) -> isize {
 pub use azos_abi::ushell::{
     SpawnReq, Move, StartupBlock, StartupFd, MOVE_CONSOLE, MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_FD,
     SPAWN_F_DIE_WITH_PARENT, SPAWN_F_CONSOLE_IN, SPAWN_F_DOMAIN_CAP,
-    KILL_REQUEST, KILL_FORCE, KILL_SUBTREE, CONSOLE_WAIT_FOREVER, SPAWN_REQ_VERSION,
+    KILL_REQUEST, KILL_FORCE, KILL_SUBTREE, StopReason, CONSOLE_WAIT_FOREVER, SPAWN_REQ_VERSION,
 };
 
 /// What a process knows about itself: its startup block, if it was started
@@ -2850,12 +2850,12 @@ pub fn console_wait(buf: &mut [u8], timeout_ns: u64) -> isize {
 }
 
 /// Ask the Domain `domain` (a handle with `WRITE`, the `SpawnReq::domain_cap`
-/// of a spawn with `SPAWN_F_DOMAIN_CAP`) to stop (`SYS_ALERT`): `how` is
-/// `KILL_REQUEST` or `KILL_FORCE`, `flags` `KILL_SUBTREE` or 0. Tasks signalled,
-/// or a negative errno (`CapStale` for a Domain that ended, `Unsupported` in a
-/// build without Domain handles).
-pub fn domain_alert(domain: u32, how: u64, signo: u64, flags: u64) -> isize {
-    unsafe { syscall4(SYS_ALERT, domain as u64, how, signo, flags) }
+/// of a spawn with `SPAWN_F_DOMAIN_CAP`) to stop (`SYS_STOP`): `how` is
+/// `KILL_REQUEST` or `KILL_FORCE`, `reason` why (it goes into the stop record),
+/// `flags` `KILL_SUBTREE` or 0. Tasks told, or a negative errno (`CapStale`
+/// for a Domain that ended, `Unsupported` in a build without Domain handles).
+pub fn domain_stop(domain: u32, how: u64, reason: StopReason, flags: u64) -> isize {
+    unsafe { syscall4(SYS_STOP, domain as u64, how, u64::from(reason.word()), flags) }
 }
 
 /// Ask for a handle to the Domain of the descendant `tid` (`DOMAIN_CHILD_CAP`),

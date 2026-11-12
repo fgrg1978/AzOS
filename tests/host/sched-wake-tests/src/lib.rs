@@ -1651,7 +1651,7 @@ pub mod hart_set;
 #[path = "../../../../crates/core/sched/src/exit_note.rs"]
 pub mod exit_note;
 
-// Who may stop whom (`SYS_ALERT`), and the stop word.
+// Who may stop whom (`SYS_STOP`), and the stop word.
 #[path = "../../../../crates/core/sched/src/stop_policy.rs"]
 pub mod stop_policy;
 
@@ -2996,16 +2996,22 @@ mod stop_policy_tests {
         assert!(!is_ancestor(5, 1, cyc, MAX_ANCESTRY));
     }
 
+    /// **The stop record keeps the reason, the caller's tag included:** the
+    /// word round trips, force sticks, and the first reason stays.
     #[test]
     fn the_stop_word_round_trips_and_force_sticks() {
-        let s = Stop { force: false, signo: 2 };
+        use azos_abi::ushell::StopReason;
+        let s = Stop { force: false, reason: StopReason::OPERATOR.with_tag(2) };
         assert_eq!(Stop::decode(s.encode()), Some(s));
         assert_eq!(Stop::decode(0), None);
-        let f = Stop::merge(Some(s), Stop { force: true, signo: 9 });
-        assert_eq!(f, Stop { force: true, signo: 2 }, "force sticks; the first signal stays");
-        let r = Stop::merge(Some(f), Stop { force: false, signo: 15 });
+        let f = Stop::merge(Some(s), Stop { force: true, reason: StopReason::SUPERVISOR });
+        assert_eq!(f, Stop { force: true, reason: StopReason::OPERATOR.with_tag(2) }, "force sticks; the first reason stays");
+        let r = Stop::merge(Some(f), Stop { force: false, reason: StopReason::TEST });
         assert!(r.force, "a later request does not undo a force");
-        assert_eq!(Stop { force: true, signo: 2 }.exit_code(), 130);
+        for reason in [StopReason::OPERATOR, StopReason::PARENT_ENDED, StopReason::TEST.with_tag(0xff)] {
+            let w = Stop { force: true, reason };
+            assert_eq!(Stop::decode(w.encode()).map(|d| d.reason), Some(reason), "{reason:?}");
+        }
     }
 }
 

@@ -77,7 +77,7 @@ statuses! {
     Busy = 7, "busy";
     /// Interrupted wait. A blocking call
     /// (`LOG_CONSOLE_WAIT`, a pipe read or write) was ended by a stop request
-    /// from an ancestor (`SYS_ALERT`), or `LOG_CONSOLE_WAIT` has a child's
+    /// from an ancestor (`SYS_STOP`), or `LOG_CONSOLE_WAIT` has a child's
     /// exit notice pending for the caller.
     Interrupted = 8, "interrupted";
     /// A wait ran out: the futex wait, and the code of a

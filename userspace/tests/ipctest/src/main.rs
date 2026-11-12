@@ -2886,7 +2886,7 @@ pub extern "C" fn _start() -> ! {
 // its target blocked releases nothing. The kill used to wake only `Timer`
 // waits, and the notify, port, fast-IPC accept and sleep waits went back to
 // sleep. Each child below blocks where nothing will ever wake it and must be
-// reaped with `128 + K_SIGNO` within `K_REAP_MS`.
+// reaped with the forced stop's exit within `K_REAP_MS`.
 //
 // One line for the gate rows: `[IPCTEST] killed waits: notify=137 ...`, -1
 // for a child the kill never ended.
@@ -2895,8 +2895,6 @@ pub extern "C" fn _start() -> ! {
 // `kill-wake-timer-only-canary` -> port=-1 accept=-1;
 // `kill-reblock-canary` -> all four -1.
 
-/// The signal phase K's kills carry: the reaped status is `128 + K_SIGNO`.
-const K_SIGNO: u64 = 9;
 /// How long a killed child may take to be reaped.
 const K_REAP_MS: u32 = 3_000;
 /// How long the parent lets a child reach its wait before the kill.
@@ -2919,7 +2917,7 @@ fn k_kill_blocked(block: fn()) -> isize {
     sys::sleep(K_SETTLE_MS);
     // A forked child has no handle from its spawn: the parent is given one.
     let dom = sys::domain_child_cap(pid as u32);
-    if dom < 0 || sys::domain_alert(dom as u32, sys::KILL_FORCE, K_SIGNO, 0) < 0 {
+    if dom < 0 || sys::domain_stop(dom as u32, sys::KILL_FORCE, sys::StopReason::TEST, 0) < 0 {
         return -3;
     }
     let _ = sys::close_typed(dom as u32);
@@ -2952,7 +2950,7 @@ fn k_block_sleep() {
 }
 
 fn phase_k_killed_waits() {
-    let want = 128 + K_SIGNO as isize;
+    let want = azos_abi::exit_status::KILLED_KILL as isize;
     let notify = k_kill_blocked(k_block_notify);
     let port = k_kill_blocked(k_block_port);
     let accept = k_kill_blocked(k_block_accept);

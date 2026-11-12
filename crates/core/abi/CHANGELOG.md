@@ -75,6 +75,13 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   call answers `EINTR`). `IpcError`: `Over` (`-2`, the call is over) and
   `NotHolder` (`-3`, not the holder of the reply warrant), the words the
   replies and the delegation answer, and `Denied` (`EACCES`).
+
+- `SYS_ALERT` (9) is `SYS_STOP`, and its `a2` is a `ushell::StopReason` word
+  (a reason of the native table and an 8-bit caller tag) instead of a signal
+  number; `KILL_SIGNO_MAX` is gone. A reason outside the table is `Invalid`.
+  The reason goes into the target's stop record. The Linux personality maps
+  signals to reasons in `azos_linux_abi::stop`.
+
 - `call_error`: the families of the domain, time, scheduling, table and memory
   calls name what their handlers answer: `DomainError` (pledge, filter, exit
   counters, subreaper) is new; `Denied` (`EACCES`, the pledge refusal) joins

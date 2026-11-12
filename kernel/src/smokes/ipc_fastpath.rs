@@ -869,7 +869,7 @@ azos_ktest::ktest_late! {
         }
         pk_park(KILL)?;
         let p = &PK[KILL];
-        if !azos_sched::scheduler::task_stop(p.srv_tid.load(Ordering::Acquire), true, 9) {
+        if !azos_sched::scheduler::task_stop(p.srv_tid.load(Ordering::Acquire), true, azos_abi::ushell::StopReason::TEST) {
             return Err("the parked server could not be stopped");
         }
         pk_back_where_it_blocked(KILL)?;

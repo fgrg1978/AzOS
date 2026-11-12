@@ -40,9 +40,10 @@
 //! program's handler on a frame this runtime writes on the program's stack
 //! (`azos_linux_abi::signal`; the program's `rt_sigreturn` comes back here and
 //! restores the frame). The F/D/V state is not saved in the frame. A signal to
-//! a child goes over `SYS_ALERT`, which ends the target with `128 + signo`:
-//! the sender cannot see the target's handlers, so a signal whose default
-//! action ends a process ends it, and SIGKILL is exact. A handler in another
+//! a child goes over `SYS_STOP` (`lx::stop`: `SIGKILL` forces, any other
+//! signal asks, the signal in the reason's tag): the sender cannot see the
+//! target's handlers, so a signal whose default action ends a process asks it
+//! to end, and SIGKILL is exact. A handler in another
 //! process is not run, and a signal arriving from outside the process is not
 //! delivered: there is no upcall into a running program yet. x86-64 has no
 //! frame layout here, so a handler there is `-ENOSYS`.
@@ -317,9 +318,9 @@ pub trait Native {
     fn thread_pointer(&self) -> u64;
     /// `SYS_SPAWN_EX` for `execve`: the child's id or a negative native code.
     fn spawn_image(&self, img: &SpawnImage) -> i64;
-    /// `SYS_ALERT` on the descendant `tid` with one `how` (`alert_how`): it
-    /// ends with `128 + signo`.
-    fn alert(&self, tid: u32, how: u64, signo: u32) -> i64;
+    /// `SYS_STOP` on the descendant `tid` with one `how` (`alert_how`) and the
+    /// reason `lx::stop` maps the signal to.
+    fn alert(&self, tid: u32, how: u64, reason: azos_abi::ushell::StopReason) -> i64;
     /// The address of code that issues `rt_sigreturn` (a handler's return
     /// address when the program gave no `SA_RESTORER`).
     fn sigreturn_code(&self) -> u64;
@@ -2010,7 +2011,7 @@ impl<N: Native> Runtime<N> {
         0
     }
 
-    /// A signal to a child over `SYS_ALERT`, which ends it as the default
+    /// A signal to a child over `SYS_STOP`, which ends it as the default
     /// action does. A signal whose default action discards it, and signal 0,
     /// only check that the child exists.
     fn signal_child(&self, pid: u32, sig: u64) -> i64 {
@@ -2021,7 +2022,7 @@ impl<N: Native> Runtime<N> {
         if sig > 31 {
             return self.unanswered(nr::KILL);
         }
-        match self.native.alert(pid, alert_how(sig), sig as u32) {
+        match self.native.alert(pid, alert_how(sig), lx::stop::reason_of(sig)) {
             r if r > 0 => 0,
             r => lx::errno_from_native(r, le::ESRCH),
         }
@@ -2421,15 +2422,11 @@ impl core::ops::Deref for DecBuf {
     }
 }
 
-/// The stop `SYS_ALERT` takes for a Linux signal: `SIGKILL` cannot be
-/// caught, so it forces; every other terminating signal asks.
+/// The stop `SYS_STOP` takes for a Linux signal (`lx::stop::how_of`):
+/// `SIGKILL` cannot be caught, so it forces; every other terminating signal asks.
 pub fn alert_how(sig: u64) -> u64 {
     if cfg!(feature = "canary-alert-how-both") {
         return azos_abi::ushell::KILL_REQUEST | azos_abi::ushell::KILL_FORCE;
     }
-    if sig == lx::sig::SIGKILL {
-        azos_abi::ushell::KILL_FORCE
-    } else {
-        azos_abi::ushell::KILL_REQUEST
-    }
+    lx::stop::how_of(sig)
 }

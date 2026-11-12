@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The families of relibc's platform layer the native model has no object for:
-//! signals (a native task is stopped by `SYS_ALERT`, which is all `kill` maps
+//! signals (a native task is stopped by `SYS_STOP`, which is all `kill` maps
 //! to), sockets (they are warrants on a network interface, not yet served to
 //! this layer), `epoll` (a Port is the native wait object) and `ptrace` (a
 //! thread-control warrant). Each is answered with `ENOSYS` so a program sees
@@ -15,7 +15,7 @@ use crate::{
     header::{
         bits_sigset_t::sigset_t,
         errno::{ENOSYS, ESRCH},
-        signal::{sigaction, siginfo_t, sigval, stack_t, SIGCHLD, SIGCONT, SIGKILL, SIGURG, SIGWINCH},
+        signal::{sigaction, siginfo_t, sigval, stack_t, SIGCHLD, SIGCONT, SIGKILL, SIGTERM, SIGURG, SIGWINCH},
         sys_epoll::epoll_event,
         sys_socket::{msghdr, socklen_t},
         time::timespec,
@@ -33,14 +33,17 @@ impl PalSignal for Sys {
         nosys()
     }
 
-    /// A signal is a stop request to a child this process spawned: `SYS_ALERT`
-    /// asks its Domain to stop (`KILL_REQUEST`, the signal number riding along)
-    /// and `SIGKILL` forces it. The alert has no probe form, so signal 0 and
-    /// process groups are refused.
+    /// A signal is a stop request to a child this process spawned: `SYS_STOP`
+    /// asks its Domain to stop (`KILL_REQUEST`, an operator's stop with the
+    /// signal number in the reason's tag) and `SIGKILL` forces it, as the Linux
+    /// personality's table (`azos_linux_abi::stop`) maps them. The stop has no
+    /// probe form, so signal 0 and process groups are refused.
     fn kill(pid: pid_t, sig: c_int) -> Result<()> {
-        let how = match sig {
-            s if s == SIGKILL as c_int => azos_libsys::KILL_FORCE,
-            1..64 => azos_libsys::KILL_REQUEST,
+        use azos_libsys::StopReason;
+        let (how, reason) = match sig {
+            s if s == SIGKILL as c_int => (azos_libsys::KILL_FORCE, StopReason::OPERATOR),
+            s if s == SIGTERM as c_int => (azos_libsys::KILL_REQUEST, StopReason::OPERATOR),
+            1..64 => (azos_libsys::KILL_REQUEST, StopReason::OPERATOR.with_tag(sig as u8)),
             _ => return nosys(),
         };
         if pid <= 0 {
@@ -48,7 +51,7 @@ impl PalSignal for Sys {
         }
         // Only a child this process spawned and has not reaped has a handle.
         let Some(domain) = super::proc::child_domain(pid) else { return Err(Errno(ESRCH)) };
-        match check(azos_libsys::domain_alert(domain, how, sig as u64, 0))? {
+        match check(azos_libsys::domain_stop(domain, how, reason, 0))? {
             0 => Err(Errno(ESRCH)),
             _ => Ok(()),
         }

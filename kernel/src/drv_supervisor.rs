@@ -595,7 +595,7 @@ fn swap(slot: usize) {
         let _ = endpoint_swap_cancel(old);
         let succ = sup_swap_abort(slot);
         if new != 0 || succ != 0 {
-            azos_sched::scheduler::task_stop(if new != 0 { new } else { succ }, true, 9);
+            azos_sched::scheduler::task_stop(if new != 0 { new } else { succ }, true, azos_abi::ushell::StopReason::SUPERVISOR);
         }
         azos_drv_sys::kerr!("[SUP] swap of {} (tid={}) given up: {}; the old server serves on",
                   image_str(e.image()), old, why);
@@ -656,7 +656,7 @@ fn swap(slot: usize) {
                           image_str(e.image()), o, n2, n);
             }
             // 5) The old server is nobody's: its end is not a death.
-            azos_sched::scheduler::task_stop(old, true, 15);
+            azos_sched::scheduler::task_stop(old, true, azos_abi::ushell::StopReason::SUPERVISOR);
         }
         Err(err) => {
             azos_drv_sys::kerr!("[SUP] FAIL swap of {}: the rebind was refused after the successor joined the domain ({:?})",
@@ -1021,7 +1021,7 @@ mod smoke {
             kprintln!("[SUP] FAIL kill {}: no INA219 host to stop", step);
             return None;
         };
-        azos_sched::scheduler::task_stop(victim, true, 9);
+        azos_sched::scheduler::task_stop(victim, true, azos_abi::ushell::StopReason::SUPERVISOR);
         let t0 = now();
         while host() == Some(victim) {
             if ms_since(t0) > BACK_WITHIN_MS {
@@ -1191,7 +1191,7 @@ mod smoke {
             kprintln!("[SUP] FAIL manager: {} is not supervised by the kernel", image_str(&path[..n]));
             return None;
         };
-        azos_sched::scheduler::task_stop(old, true, 9);
+        azos_sched::scheduler::task_stop(old, true, azos_abi::ushell::StopReason::SUPERVISOR);
         let t0 = now();
         let back = loop {
             let mgr = current_tid(&path[..n]).filter(|&t| t != old);
@@ -1427,7 +1427,7 @@ mod supall {
             kprintln!("[SUPALL] FAIL buzzer kill {}: no driver to stop", step);
             return None;
         };
-        azos_sched::scheduler::task_stop(victim, true, 9);
+        azos_sched::scheduler::task_stop(victim, true, azos_abi::ushell::StopReason::SUPERVISOR);
         let t0 = now();
         loop {
             if crate::buzzer::driver_tid() != Some(victim) {
@@ -1529,7 +1529,7 @@ mod restart {
         kprintln!("[RESTART] buzzer tid={}", b0);
 
         // `no`: a kill is final.
-        azos_sched::scheduler::task_stop(b0, true, 9);
+        azos_sched::scheduler::task_stop(b0, true, azos_abi::ushell::StopReason::SUPERVISOR);
         let t1 = now();
         let mut refused = 0u32;
         // The dead TID can still own the endpoint until its release lands.

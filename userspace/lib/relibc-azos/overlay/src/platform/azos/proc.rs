@@ -117,7 +117,7 @@ unsafe fn thread_pointer_for(stack: *mut usize) -> u64 {
 // ── children ─────────────────────────────────────────────────────────────────
 
 /// The Domain handle of each child this process spawned and has not reaped, by
-/// pid. The native stop call takes the handle, not a pid (`SYS_ALERT`): `kill`
+/// pid. The native stop call takes the handle, not a pid (`SYS_STOP`): `kill`
 /// finds it here, and `waitpid` closes it when the child is reaped.
 static CHILDREN: Mutex<Vec<(pid_t, u32)>> = Mutex::new(Vec::new());
 

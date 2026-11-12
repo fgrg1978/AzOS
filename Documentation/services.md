@@ -193,7 +193,7 @@ asks `termd` for a line and for typed events. It runs each command as a child wi
 start only images its row holds an `X` (launch) grant for, and lends a child only the
 descriptors and pipe ends it moves to it (a pipe is a byte ring in a shared region,
 `azos_libsys::pipe`). Ctrl-C reaches it as a typed `Interrupt` event naming the foreground
-job; the shell asks the job to stop (`SYS_ALERT`) and forces it after a delay or on a
+job; the shell asks the job to stop (`SYS_STOP`) and forces it after a delay or on a
 second Ctrl-C. It has no heap. Under Kconfig `CONSOLE_LOCKDOWN` its row shrinks to launch
 rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, `/tmp` read-write and `ROOT_RO`.
 

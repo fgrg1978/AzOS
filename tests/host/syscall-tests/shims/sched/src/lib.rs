@@ -994,6 +994,37 @@ pub mod swcensus {
 }
 
 pub mod scheduler {
+    /// One `domain_stop` the shim was asked for: the Domain, subtree, force and
+    /// the reason the stop records.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ShimStop {
+        pub key: crate::domain::Key,
+        pub subtree: bool,
+        pub force: bool,
+        pub reason: azos_abi::ushell::StopReason,
+    }
+
+    static STOPS: std::sync::Mutex<Vec<ShimStop>> = std::sync::Mutex::new(Vec::new());
+    static STOP_TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+    /// Mirrors `scheduler::domain_stop`: records the stop, as the real one
+    /// records it in each target's stop word, and answers how many tasks were
+    /// told ([`shim_set_stop_told`], 1 unless a test sets another).
+    pub fn domain_stop(key: crate::domain::Key, subtree: bool, force: bool, reason: azos_abi::ushell::StopReason) -> usize {
+        STOPS.lock().unwrap_or_else(|e| e.into_inner()).push(ShimStop { key, subtree, force, reason });
+        STOP_TOLD.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Test-only: what [`domain_stop`] answers.
+    pub fn shim_set_stop_told(n: usize) {
+        STOP_TOLD.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: the stops recorded since the last call.
+    pub fn shim_take_stops() -> Vec<ShimStop> {
+        std::mem::take(&mut *STOPS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// `DOMAIN_WAIT`'s sleeping form marks its waiter; nothing wakes it here.
     pub fn set_current_waits_child(_on: bool) {}
 

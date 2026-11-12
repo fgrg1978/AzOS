@@ -185,7 +185,7 @@ impl Native for Sys {
     fn futex_unlock_pi(&self, addr: u64) -> i64 {
         sys::futex_unlock_pi_addr(addr as usize) as i64
     }
-    fn alert(&self, tid: u32, how: u64, signo: u32) -> i64 {
+    fn alert(&self, tid: u32, how: u64, reason: azos_abi::ushell::StopReason) -> i64 {
         let known = CHILDREN.lock().iter().find(|c| c.0 == tid).map(|c| c.1);
         let handle = match known {
             Some(h) => h,
@@ -199,7 +199,7 @@ impl Native for Sys {
                 h as u32
             }
         };
-        sys::domain_alert(handle, how, u64::from(signo), 0) as i64
+        sys::domain_stop(handle, how, reason, 0) as i64
     }
     fn sigreturn_code(&self) -> u64 {
         lxrt_sigreturn as *const () as usize as u64
@@ -428,7 +428,7 @@ extern "C" fn lxrt_thread_start(_zero: u64, _stack: u64, start: u64) -> ! {
 static RT: Runtime<Sys> = Runtime::new(Sys);
 
 /// The Domain handle of each child this process spawned or forked and has not
-/// reaped, by TID: a stop (`SYS_ALERT`) names a Domain. A forked child's is
+/// reaped, by TID: a stop (`SYS_STOP`) names a Domain. A forked child's is
 /// asked for at the first stop. A full table remembers none, and the next stop
 /// asks again.
 static CHILDREN: sys::Lock<[(u32, u32); 16]> = sys::Lock::new([(0, 0); 16]);

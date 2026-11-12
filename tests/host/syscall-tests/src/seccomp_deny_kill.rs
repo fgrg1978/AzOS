@@ -88,7 +88,7 @@ fn the_deny_arm_calls_seccomp_deny_kill_and_only_that() {
     );
 }
 
-/// A forced stop (`SYS_ALERT`) empties the target's filter, so
+/// A forced stop (`SYS_STOP`) empties the target's filter, so
 /// its next syscall reaches this function. That is the ancestor's stop, not a
 /// profile breach: the task ends with the code the stop asked for and no
 /// `0xDEAD` denial record is written.

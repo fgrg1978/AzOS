@@ -550,7 +550,7 @@ mod tests {
     fn signal_calls_reach_the_stop_call() {
         use azos_abi::syscall_nr as k;
         for n in [nr::KILL, nr::TKILL, nr::TGKILL] {
-            assert_eq!(native_reach(n), Some(&[k::SYS_ALERT as u16][..]));
+            assert_eq!(native_reach(n), Some(&[k::SYS_STOP as u16][..]));
         }
         for n in [nr::RT_SIGRETURN, nr::RT_SIGPENDING, nr::SIGALTSTACK] {
             assert_eq!(native_reach(n), Some(&[][..]));
@@ -560,7 +560,7 @@ mod tests {
 
     /// A child a signal ended reads back as glibc/musl's macros read
     /// it: `WIFSIGNALED`, `WTERMSIG` = the signal; an exit with 128 + n stays
-    /// `WIFEXITED` with that code (what a native-style exit looks like).
+    /// `WIFEXITED` with that code (an exit is an exit, whatever its code).
     #[test]
     fn wait_status_tells_killed_from_exited() {
         let wifexited = |s: i32| s & 0x7f == 0;
@@ -577,6 +577,40 @@ mod tests {
 
 /// The robust futex list walked at a Linux thread's exit
 /// (`crates/core/linux-abi/src/robust.rs`), over a sparse fake memory.
+/// Signals as native stops (`azos_linux_abi::stop`): the one table the
+/// in-kernel `kill` and the ring-3 runtime both read.
+#[cfg(test)]
+mod stop_mapping {
+    use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST};
+    use azos_linux_abi::sig::{SIGINT, SIGKILL, SIGTERM};
+    use azos_linux_abi::stop::{how_of, reason_of, signal_of};
+
+    /// **`SIGTERM` is the operator's request, `SIGKILL` its force, any other
+    /// signal a request with its number in the tag; and each comes back as the
+    /// signal it was.**
+    #[test]
+    fn a_signal_maps_to_one_stop_and_back() {
+        assert_eq!((how_of(SIGTERM), reason_of(SIGTERM)), (KILL_REQUEST, StopReason::OPERATOR));
+        assert_eq!((how_of(SIGKILL), reason_of(SIGKILL)), (KILL_FORCE, StopReason::OPERATOR));
+        assert_eq!((how_of(SIGINT), reason_of(SIGINT)), (KILL_REQUEST, StopReason::OPERATOR.with_tag(2)));
+        for sig in 1..=64u64 {
+            let r = reason_of(sig);
+            assert!(StopReason::from_word(u64::from(r.word())).is_some(), "{sig}: a word SYS_STOP takes");
+            assert_eq!(u64::from(signal_of(r, how_of(sig) == KILL_FORCE)), sig, "{sig} comes back");
+        }
+    }
+
+    /// **A native stop tells a Linux task `SIGTERM` when asked and `SIGKILL`
+    /// when forced, whatever native reason it carries.**
+    #[test]
+    fn a_native_reason_reads_as_term_or_kill() {
+        for r in [StopReason::SUPERVISOR, StopReason::SHUTDOWN, StopReason::PARENT_ENDED, StopReason::TEST] {
+            assert_eq!(u64::from(signal_of(r, false)), SIGTERM);
+            assert_eq!(u64::from(signal_of(r, true)), SIGKILL);
+        }
+    }
+}
+
 #[cfg(test)]
 mod robust_list {
     use azos_linux_abi::robust::*;

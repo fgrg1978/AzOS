@@ -48,8 +48,10 @@ spec-replay-holder-canary = []
 # `domain.rs` (pulled by the sched shim) resolves a Domain handle by its slot alone
 # (`domain_cap.rs`: `a_handle_does_not_outlive_its_domain_or_name_the_next` goes red).
 domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
-# `domain_cap.rs`'s: `SYS_ALERT` does not ask the Domain handle for `WRITE` (`an_alert_needs_write_on_the_domain_handle` goes red).
+# `domain_cap.rs`'s: `SYS_STOP` does not ask the Domain handle for `WRITE` (`an_alert_needs_write_on_the_domain_handle` goes red).
 alert-any-domain-canary = []
+# `domain_cap.rs`'s: `SYS_STOP` records every stop as `OPERATOR` (`stop_reason_goes_into_the_record` goes red).
+stop-reason-unrecorded-canary = []
 # `domain_cap.rs`'s: `DOMAIN_NARROW` accepts a widening (`a_parent_narrows_a_child_and_never_widens_it` goes red).
 narrow-widens-canary = ["azos_sched/narrow-widens-canary"]
 # Gate canary (syscall-tests `typed_ipc`): `PORT_BIND` knows `PORT_SRC_DOMAIN` whether or not Kconfig DOMAIN_DEATH_NOTICE is on.

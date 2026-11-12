@@ -10,8 +10,8 @@
 use azos_abi::call_error::{DomainError, SpawnError, StopError, WaitError};
 use azos_abi::cap::{targets::Domain, Cap};
 use azos_abi::invoke::{DOMAIN_EXIT_STATS, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_WAIT};
-use azos_abi::syscall_nr::{SYS_ALERT, SYS_SPAWN_EX};
-use azos_abi::ushell::{SpawnReq, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION};
+use azos_abi::syscall_nr::{SYS_STOP, SYS_SPAWN_EX};
+use azos_abi::ushell::{SpawnReq, StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION};
 
 use super::{has_nul, invoke, syscall2, syscall4};
 
@@ -53,26 +53,25 @@ pub fn spawn(path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnEr
     Ok(Spawned { task, id: r as u32 })
 }
 
-/// How [`stop`] ends a Domain.
+/// How [`stop`] ends a Domain, and why.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stop {
     how: u64,
-    code: u8,
+    reason: StopReason,
     flags: u64,
 }
 
 impl Stop {
     /// Ask the tasks to stop: their interruptible waits end with `Interrupted`.
-    /// `code` (1..=31) is the reason the stop records.
     #[inline(always)]
-    pub const fn request(code: u8) -> Self {
-        Self { how: KILL_REQUEST, code, flags: 0 }
+    pub const fn request(reason: StopReason) -> Self {
+        Self { how: KILL_REQUEST, reason, flags: 0 }
     }
 
-    /// End the tasks at their next return to user mode, with `code` recorded.
+    /// End the tasks at their next return to user mode.
     #[inline(always)]
-    pub const fn force(code: u8) -> Self {
-        Self { how: KILL_FORCE, code, flags: 0 }
+    pub const fn force(reason: StopReason) -> Self {
+        Self { how: KILL_FORCE, reason, flags: 0 }
     }
 
     /// The Domain and every Domain beneath it.
@@ -82,11 +81,11 @@ impl Stop {
     }
 }
 
-/// Stop the Domain `task` names (it needs `WRITE`): the number of tasks
-/// stopped.
+/// Stop the Domain `task` names (it needs `WRITE`), for the reason `how`
+/// carries, which the kernel records: the number of tasks told.
 #[inline(always)]
 pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
-    let r = unsafe { syscall4(SYS_ALERT, task.raw() as u64, how.how, how.code as u64, how.flags) };
+    let r = unsafe { syscall4(SYS_STOP, task.raw() as u64, how.how, u64::from(how.reason.word()), how.flags) };
     if r > 0 {
         Ok(r as u32)
     } else {

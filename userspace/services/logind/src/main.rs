@@ -34,8 +34,6 @@ use daemon::{Daemon, Kernel};
 
 /// The shell a session runs.
 const SHELL: &[u8] = b"/fat/SH.ELF\0";
-/// SIGKILL: the code a forced stop records.
-const SIGKILL: u8 = 9;
 /// How long a stopped shell is waited for before the service gives up reaping
 /// it. A forced stop takes effect when the shell next runs (at its next
 /// syscall, or its next timer tick), so the wait is in time, not in yields: a
@@ -133,7 +131,7 @@ impl Kernel for Sys {
 
     fn stop_session(&mut self, tid: u32) -> bool {
         if let Some(task) = self.session.as_ref().and_then(|s| s.task.as_ref()) {
-            let _ = sys::domain::stop(task, sys::domain::Stop::force(SIGKILL).subtree());
+            let _ = sys::domain::stop(task, sys::domain::Stop::force(sys::StopReason::SUPERVISOR).subtree());
         }
         let deadline = sys::vdso_now_ns().saturating_add(REAP_WAIT_NS);
         loop {

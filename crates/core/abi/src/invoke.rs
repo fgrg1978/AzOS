@@ -472,7 +472,7 @@ pub const DOMAIN_NARROW_NO_PORTS: u64 = 2;
 /// a descendant of the caller (its parent chain, at most 8 steps) that no
 /// `SPAWN_F_DOMAIN_CAP` spawn gave a handle for: a child it forked, an orphan
 /// it adopted. Returns the handle. The relationship is the authority to be
-/// given the handle once; `SYS_ALERT` and the Domain ops then take the
+/// given the handle once; `SYS_STOP` and the Domain ops then take the
 /// handle, which can be closed, revoked and lent narrower like any other. A
 /// task that is not a live descendant of another Domain is `NoTask`, so a task
 /// cannot probe TIDs; `TableFull` when the table is full; `Unsupported` without

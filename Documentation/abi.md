@@ -100,7 +100,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). At most `GROUP_THREADS_MAX` (16) threads per process and `GROUPS_MAX` (8) multi-thread processes. |
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
 | 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`. Does not return. |
-| 9 | `SYS_ALERT` | domain | A | Ask every task of a Domain to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`); `a0` is the `ty::DOMAIN` handle (`WRITE`) a spawn with `SPAWN_F_DOMAIN_CAP` returned, and `KILL_SUBTREE` takes the Domains beneath it too. The call carries a signal number (at most `KILL_SIGNO_MAX`) that the kernel records in the exit code (`128 + signo`) and does not deliver as a signal; the stop itself is the request or the force. The handle is the authority; no ancestry is asked. `Unsupported` without Kconfig `DOMAIN_CAP`. |
+| 9 | `SYS_STOP` | domain | A | Ask every task of a Domain to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`), for a reason (`a2`, a `StopReason` word: a reason of the native table `OPERATOR 1` `SUPERVISOR 2` `SHUTDOWN 3` `PARENT_ENDED 4` `DEADLINE 5` `RESOURCE 6` `TEST 7` in bits 0..16, the caller's tag in bits 16..24; any other word is `Invalid`) that goes into each target's stop record; `a0` is the `ty::DOMAIN` handle (`WRITE`) a spawn with `SPAWN_F_DOMAIN_CAP` returned, and `KILL_SUBTREE` takes the Domains beneath it too. The handle is the authority; no ancestry is asked. `Unsupported` without Kconfig `DOMAIN_CAP`. |
 | 10 | `SYS_GETPID` | domain | A | The caller's process id. Answered before the dispatch table. |
 | 11 | `SYS_YIELD` | time, sched | B | Give the hart to another ready task of the same or higher priority. Answered before the dispatch table. |
 | 12 | `SYS_SLEEP_UNTIL` | time, sched | B | Block until an absolute deadline in nanoseconds (or, with `SLEEP_RELATIVE` in `a1`, for a duration). Returns 0 after blocking, 1 if the deadline had already passed. |
@@ -713,7 +713,7 @@ ring-3 users share:
 
 | Module | What it defines |
 |---|---|
-| `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` version 3, 184 bytes, `SPAWN_F_*`, the move list and its entry kinds `MOVE_KIND_FD`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (120 bytes) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_ALERT` (`KILL_*`). |
+| `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` version 3, 184 bytes, `SPAWN_F_*`, the move list and its entry kinds `MOVE_KIND_FD`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (120 bytes) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
 | `io_ring` | The io_ring page as ring 3 sees it: offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
 | `foreign` | `ForeignFrame`, its alignment and red zone, the user flags mask, and the window the ring-3 runtime is mapped in (`RUNTIME_BASE`..`RUNTIME_LIMIT`, above the vDSO). |
 | `exit_status` | The exit statuses the kernel assigns when it kills a task (128 + the signal number). |

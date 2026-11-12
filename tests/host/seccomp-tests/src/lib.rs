@@ -447,7 +447,7 @@ mod profiles {
     /// Console input has ONE reader by authority as well
     /// as by the kernel's owner claim. `LOG_CONSOLE_WAIT` is in the
     /// shell's profile and in no other, so no tool, driver or test image can
-    /// even ask for console bytes; `SYS_SPAWN_EX` and `SYS_ALERT`
+    /// even ask for console bytes; `SYS_SPAWN_EX` and `SYS_STOP`
     /// (611) are the shell's too — and, for 608 only, `VSBENCH.ELF`'s
     /// (its `spawn+wait` lane; the call still needs a `Cap<Launch>`
     /// for the image, which only QEMU topologies grant it). No role profile
@@ -458,11 +458,11 @@ mod profiles {
     /// and its `read` and `kill` reach them. A Linux task cannot issue a
     /// native number itself: its 609 is a `read` of a console the shell LENT
     /// it (the kernel's lend is the authority), its 611 a `kill` of its own
-    /// descendants (the same ancestry `SYS_ALERT` checks).
+    /// descendants (the same ancestry `SYS_STOP` checks).
     ///
     /// Plan item 7: `IPCTEST.ELF` lists 611 too, for phase K, which
     /// force-kills its own fork children blocked in the waits it exercises
-    /// (the same ancestry check `SYS_ALERT` makes of the shell). A QEMU
+    /// (the same ancestry check `SYS_STOP` makes of the shell). A QEMU
     /// test image with an enforced row, like `VSBENCH.ELF`'s 608; the widest
     /// row (`ABITEST.ELF`) has no room for those waits.
     ///
@@ -482,8 +482,8 @@ mod profiles {
     /// **Canary.** Add `SYS_SPAWN_EX` to `TOOLBOX.ELF`'s row: red, naming it.
     #[test]
     fn only_the_shell_profile_lists_the_shell_calls() {
-        use azos_abi::syscall_nr::{SYS_SPAWN_EX, SYS_ALERT};
-        for n in [SYS_SPAWN_EX, SYS_ALERT] {
+        use azos_abi::syscall_nr::{SYS_SPAWN_EX, SYS_STOP};
+        for n in [SYS_SPAWN_EX, SYS_STOP] {
             let holders: &[&str] =
                 match n {
                     // LXHELLO.ELF: the ring-3 runtime's `execve` starts the image with it
@@ -521,7 +521,7 @@ mod profiles {
         }
         let pw = IMAGE_PROFILES.iter().find(|p| p.image == "POWER.ELF").expect("POWER.ELF row");
         let f = image_filter(pw);
-        for m in [nr::SYS_SPAWN_EX, nr::SYS_ALERT] {
+        for m in [nr::SYS_SPAWN_EX, nr::SYS_STOP] {
             assert!(!f.is_allowed(m as u16), "POWER.ELF lists {m}");
         }
         assert_no_process_ops(&f, "POWER.ELF");
@@ -582,7 +582,7 @@ mod profiles {
         // (`SYS_MO_MAP` is listed like every pipeline stage's: a pipe on its
         // stdout is a shared region it maps; the trace rings are mapped by
         // the `LOG_TRACE_MAP` op, not by it.)
-        for m in [nr::SYS_SPAWN_EX, nr::SYS_ALERT] {
+        for m in [nr::SYS_SPAWN_EX, nr::SYS_STOP] {
             assert!(!f.is_allowed(m as u16), "TRACECTL.ELF lists {m}");
         }
         assert_no_process_ops(&f, "TRACECTL.ELF");
@@ -634,7 +634,7 @@ mod profiles {
             let row = IMAGE_PROFILES.iter().find(|p| p.image == img).expect("tool row");
             assert_eq!(row.ifaces, &[k], "{img} lists exactly its own interface");
             let f = image_filter(row);
-            for m in [nr::SYS_SPAWN_EX, nr::SYS_ALERT] {
+            for m in [nr::SYS_SPAWN_EX, nr::SYS_STOP] {
                 assert!(!f.is_allowed(m as u16), "{img} lists {m}");
             }
             assert_no_process_ops(&f, img);
@@ -682,10 +682,10 @@ mod profiles {
     /// runs inside the Linux image's process, under that image's row. Every
     /// Linux image's row lists what it calls for a child's handle and its
     /// close (`DOMAIN_CHILD_CAP`, `SYS_CAP_CLOSE`), and the rows of the images
-    /// that signal a child (`kill`: LXHELLO, BUSYBOX's ash) list `SYS_ALERT`.
+    /// that signal a child (`kill`: LXHELLO, BUSYBOX's ash) list `SYS_STOP`.
     /// `LXTHR.ELF` signals only itself (`kill(getpid())`, answered in ring 3).
     ///
-    /// **Canary.** Drop `SYS_ALERT` from `BUSYBOX.ELF`'s row: red, naming it.
+    /// **Canary.** Drop `SYS_STOP` from `BUSYBOX.ELF`'s row: red, naming it.
     #[test]
     fn the_linux_images_rows_list_what_the_runtime_calls_for_a_child() {
         use azos_abi::invoke::DOMAIN_CHILD_CAP;
@@ -700,7 +700,7 @@ mod profiles {
             assert!(f.is_allowed(nr::SYS_CAP_CLOSE as u16), "{img} lists SYS_CAP_CLOSE");
         }
         for img in ["LXHELLO.ELF", "BUSYBOX.ELF"] {
-            assert!(image_filter(row(img)).is_allowed(nr::SYS_ALERT as u16), "{img} lists SYS_ALERT");
+            assert!(image_filter(row(img)).is_allowed(nr::SYS_STOP as u16), "{img} lists SYS_STOP");
         }
     }
 
@@ -1727,7 +1727,7 @@ mod image_profiles {
     /// call's own arm, which is the point.
     const AUDITED_LIVE_CALLS: &[(&str, u16, &str)] = &[
         ("ABITEST.ELF", 5, "SYS_SPAWN_EX with a bad version and no launch grant"),
-        ("ABITEST.ELF", 9, "SYS_ALERT on self and on a non-descendant"),
+        ("ABITEST.ELF", 9, "SYS_STOP on self and on a non-descendant"),
     ];
 
     /// Ops an audit-mode image invokes on purpose outside its row, to watch
@@ -4436,7 +4436,7 @@ mod package_images {
         for n in [nr::SYS_EXIT, nr::SYS_INVOKE, nr::SYS_MO_MAP, nr::SYS_IPC_CALL, nr::SYS_RING_ENTER, nr::SYS_FUTEX_WAIT] {
             assert_eq!(f.verdict(n as u16), FilterVerdict::Allow, "a service's call {n}");
         }
-        for n in [nr::SYS_SPAWN_EX, nr::SYS_ALERT, nr::SYS_SCHEDCTL, nr::SYS_FOREIGN_FORK, nr::SYS_FOREIGN_ENTRY] {
+        for n in [nr::SYS_SPAWN_EX, nr::SYS_STOP, nr::SYS_SCHEDCTL, nr::SYS_FOREIGN_FORK, nr::SYS_FOREIGN_ENTRY] {
             assert_eq!(f.verdict(n as u16), FilterVerdict::Deny, "call {n} starts, signals, schedules or translates");
         }
         assert!(f.iface_listed(key), "its row's endpoint is the interface it may call");

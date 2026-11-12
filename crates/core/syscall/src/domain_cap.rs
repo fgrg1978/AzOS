@@ -12,6 +12,7 @@
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
+use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE};
 use azos_abi::invoke::{
     CLASS_CTL, DOMAIN_INFO, DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_NARROW, DOMAIN_NARROW_NO_ENDPOINTS,
     DOMAIN_NARROW_NO_PORTS,
@@ -76,7 +77,7 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     }
 }
 
-/// The Domain `SYS_ALERT` is asked to stop: the handle `handle` names in
+/// The Domain `SYS_STOP` is asked to stop: the handle `handle` names in
 /// `tid`'s table, which must carry `WRITE`. A handle to the caller's own
 /// Domain is `Invalid` (a task does not stop itself this way), a word that is
 /// no handle `CapStale`, and without Kconfig DOMAIN_CAP the call is
@@ -92,6 +93,28 @@ pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
         return Err(Status::Invalid.to_syscall_ret());
     }
     Ok(key)
+}
+
+/// `SYS_STOP`: see `azos_abi::syscall_nr::SYS_STOP`. The reason is checked
+/// against the native table before the handle is looked at, and goes into every
+/// target's stop record. Canary `stop-reason-unrecorded-canary`: every stop is
+/// recorded as `OPERATOR`.
+pub fn sys_stop(handle: u64, how: u64, reason: u64, flags: u64) -> i64 {
+    let einval = Status::Invalid.to_syscall_ret();
+    let Some(reason) = StopReason::from_word(reason) else { return einval };
+    if (how != KILL_REQUEST && how != KILL_FORCE) || flags & !KILL_SUBTREE != 0 {
+        return einval;
+    }
+    let me = azos_sched::current_task_tid();
+    let key = match resolve_alert(me, handle) {
+        Ok(k) => k,
+        Err(e) => return e,
+    };
+    let reason = if cfg!(feature = "stop-reason-unrecorded-canary") { StopReason::OPERATOR } else { reason };
+    match azos_sched::scheduler::domain_stop(key, flags & KILL_SUBTREE != 0, how == KILL_FORCE, reason) {
+        0 => Status::NoTask.to_syscall_ret(),
+        n => n as i64,
+    }
 }
 
 /// `SYS_CAP_CLOSE` of a Domain handle: the slot is let go, and with the

@@ -961,10 +961,9 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         SYS_THREAD_EXIT   => crate::threads::sys_thread_exit(a0),
         SYS_FUTEX_WAIT    => crate::vdso_notify::sys_futex_wait(a0, a1, a2),
         SYS_FUTEX_WAKE    => crate::vdso_notify::sys_futex_wake(a0, a1),
-        // The user shell: pipes, spawn with a request block, the
-        // console wait, a stop request to a descendant.
+        // Spawn with a request block, and the stop of a Domain by its handle.
         SYS_SPAWN_EX     => crate::ushell::sys_spawn_ex(a0, a1),
-        SYS_ALERT    => crate::ushell::sys_task_kill(a0, a1, a2, a3),
+        SYS_STOP         => crate::domain_cap::sys_stop(a0, a1, a2, a3),
         // D6: the operations on a handle (`crate::invoke`).
         SYS_INVOKE => crate::invoke::sys_invoke(a0, a1, a2, a3, a4, a5, out),
         SYS_IPC_REPLY_DELEGATE => crate::ipc_v2::sys_ipc_reply_delegate(a0, a1),

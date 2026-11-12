@@ -191,8 +191,8 @@ azos_ktest::ktest_late! {
         let served = || SERVED_A.load(Ordering::Acquire) + SERVED_B.load(Ordering::Acquire);
         let _ = crate::ktest::wait("the servers' counts never caught up", || served() >= OK.load(Ordering::Acquire));
         STOP.store(true, Ordering::Release);
-        azos_sched::scheduler::task_stop(old, true, 9);
-        azos_sched::scheduler::task_stop(new, true, 9);
+        azos_sched::scheduler::task_stop(old, true, azos_abi::ushell::StopReason::TEST);
+        azos_sched::scheduler::task_stop(new, true, azos_abi::ushell::StopReason::TEST);
         if LOST.load(Ordering::Acquire) != 0 {
             return Err("a call was lost or ended -EPEERDIED across the handover");
         }
@@ -288,7 +288,7 @@ azos_ktest::ktest_late! {
         endpoint_swap_cancel(old);
         let answered = crate::ktest::wait("the old server never took the queued call", || AB_ANSWER.load(Ordering::Acquire) != 0);
         AB_STOP.store(true, Ordering::Release);
-        azos_sched::scheduler::task_stop(old, true, 9);
+        azos_sched::scheduler::task_stop(old, true, azos_abi::ushell::StopReason::TEST);
         answered?;
         if AB_ANSWER.load(Ordering::Acquire) != 0x78 {
             return Err("the queued call came back with a wrong answer");

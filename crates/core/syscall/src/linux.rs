@@ -1997,14 +1997,14 @@ fn sys_nanosleep(req: u64, rem: u64) -> i64 {
 // user mode ([`on_return_to_user`], called by the trap paths when the
 // scheduler's one-load check says there is work).
 //
-// Authority (who may signal whom): the ancestry rule `SYS_ALERT` had before it
+// Authority (who may signal whom): the ancestry rule `SYS_STOP` had before it
 // took a Domain handle, kept here as the personality's own, POSIX-shaped one. A task
 // signals itself freely; another task only if it is that task's ANCESTOR
 // (`stop_policy::is_ancestor`, at most 8 steps), and only if its row's
-// profile lists `SYS_ALERT` (the native number `kill` reaches). Anything
+// profile lists `SYS_STOP` (the native number `kill` reaches). Anything
 // else, absent included, is `-ESRCH`, so a task cannot probe TIDs. No
 // capability widens this today. A native target has no handlers (the native
-// ABI is signal-free): it gets the native stop request, forced for `SIGKILL`.
+// ABI is signal-free): it gets the native stop `lx::stop` maps the signal to.
 
 /// The signals a disposition table discards on arrival: `SIG_IGN`, and
 /// `SIG_DFL` where the default is not to end the task.
@@ -2164,10 +2164,11 @@ fn signal_one(me: u32, p: u32, thread: Option<u32>, s: u64) {
         Some(t) => sigst::post_thread(t, s as u32, me),
         None => sigst::post(p, s as u32, me),
     };
-    if r == sigst::Posted::NotLinux && s as u32 <= azos_sched::scheduler::stop_policy::SIGNO_MAX {
-        // A native task: the stop request its ABI has (forced for SIGKILL),
-        // exit code 128 + signo if it ends.
-        let _ = azos_sched::scheduler::task_stop(thread.unwrap_or(p), s == lx::sig::SIGKILL, s as u8);
+    if r == sigst::Posted::NotLinux {
+        // A native task: the stop its ABI has, by the one table (forced for
+        // `SIGKILL`, the signal in the reason's tag).
+        let force = lx::stop::how_of(s) == azos_abi::ushell::KILL_FORCE;
+        let _ = azos_sched::scheduler::task_stop(thread.unwrap_or(p), force, lx::stop::reason_of(s));
     }
     if p != me {
         azos_drv_sys::kprintln!("[SIGNAL] tid={} -> tid={} sig={} ({:?})", me, thread.unwrap_or(p), s, r);
@@ -2193,7 +2194,7 @@ fn sys_tkill(tgid: i64, tid: i64, s: u64) -> i64 {
         return 0;
     }
     if p != me {
-        reach(k::SYS_ALERT);
+        reach(k::SYS_STOP);
     }
     signal_one(me, p, Some(t), s);
     0
@@ -2261,7 +2262,7 @@ fn sys_kill(pid: i64, s: u64) -> i64 {
             continue;
         }
         if p != me && !reached {
-            reach(k::SYS_ALERT);
+            reach(k::SYS_STOP);
             reached = true;
         }
         signal_one(me, p, None, s);

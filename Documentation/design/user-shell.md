@@ -132,7 +132,7 @@ alias.
 ### 3.5 Flags
 
 - `SPAWN_F_DIE_WITH_PARENT`: when the spawner exits, the kernel force-stops the
-  child (signal 1) by the path `SYS_ALERT` takes. The shell sets it on every
+  child (`PARENT_ENDED`) by the path `SYS_STOP` takes. The shell sets it on every
   job, so a shell that dies leaves no orphan writing under the next prompt.
 - `SPAWN_F_CONSOLE_IN`: for a Linux-personality child only. The console's input
   owner (or a client of the owner, over a call capability on an endpoint the
@@ -331,30 +331,32 @@ Source: `crates/drivers/sys/src/console_rx.rs` (`RxOwner`),
 `userspace/lib/names/src/lib.rs`,
 `userspace/services/namesd`, `crates/core/topology/src/builder.rs` (`SH_IMPORTS`).
 
-## 7. Stopping a job: `SYS_ALERT`
+## 7. Stopping a job: `SYS_STOP`
 
-`SYS_ALERT` (syscall number 9) takes a task id, a *how* (`KILL_REQUEST` or
-`KILL_FORCE`), a signal number from 1 to 31 and a flags word (`KILL_SUBTREE`).
+`SYS_STOP` (syscall number 9) takes the job's Domain handle (`ty::DOMAIN`, with
+`WRITE`, the one its spawn returned), a *how* (`KILL_REQUEST` or `KILL_FORCE`), a
+reason (`StopReason`: the shell's is `OPERATOR`) and a flags word (`KILL_SUBTREE`).
 
-- **Authority is a relation, not a name.** The caller must be an *ancestor* of
-  the target, found by walking the parent chain at most `KILL_MAX_ANCESTRY` (8)
-  steps. Anything else, a task that does not exist included, answers `-ESRCH`,
-  so a task cannot probe task ids. Killing oneself is `-EINVAL`. A task the
-  shell did not start is therefore out of its reach.
+- **Authority is the handle.** Holding it with `WRITE` is the whole right to stop
+  the Domain; no ancestry is asked. A word that is no handle answers
+  `-ECAPSTALE`, and a reason outside the native table `-EINVAL`. A task the shell
+  did not start is out of its reach because the shell holds no handle to it.
+- **The reason is recorded** in each target's stop record, and a forced stop
+  ends the target with it.
 - **A request** sets a stop flag in the task and wakes any interruptible wait,
   which returns `-EINTR`. A program that blocks in a read, wait or sleep sees it
   with no setup; one that computes without ever blocking does not, and relies on
   force after a grace period.
 - **Force** marks the task to terminate and also wakes every wait it has. The
   end happens at the target's next return to user mode, or at that wake, by the
-  same path a user-mode fault takes, with exit code `128 + signo`. It is never
+  same path a user-mode fault takes, with the forced stop's exit. It is never
   applied inside a syscall: console output holds a line lock, and a task ended
   while holding it would leave the console wedged.
 - `KILL_SUBTREE` applies to the target and its descendants (a bounded walk).
   The call returns how many tasks were signalled.
 
 The shell uses it for `^C`: it asks, remembers the time, forces after a grace of
-300 ms or a second `^C`, and reports 130. Together with
+300 ms or a second `^C`. Together with
 `SPAWN_F_DIE_WITH_PARENT` this means a crashed shell leaves no runaway job.
 
 The shell is also a child **subreaper** (`DOMAIN_SUBREAPER`), so what a job
@@ -366,9 +368,9 @@ child exits either, so the shell asks the server for events with a timeout that
 starts at 1 ms and doubles to 32 ms while a foreground job runs, and looks at its
 jobs between calls.
 
-Source: `crates/core/abi/src/syscall_nr.rs` (`SYS_ALERT`),
-`crates/core/abi/src/ushell.rs` (`KILL_*`), `crates/core/syscall/src/ushell.rs`
-(`sys_task_kill`), `crates/core/abi/src/invoke.rs` (`DOMAIN_WAIT`,
+Source: `crates/core/abi/src/syscall_nr.rs` (`SYS_STOP`),
+`crates/core/abi/src/ushell.rs` (`KILL_*`, `StopReason`), `crates/core/syscall/src/domain_cap.rs`
+(`sys_stop`), `crates/core/abi/src/invoke.rs` (`DOMAIN_WAIT`,
 `DOMAIN_SUBREAPER`), `userspace/services/sh/src/main.rs` (`wait_job_inline`,
 `Job`).
 
@@ -503,7 +505,7 @@ prompt joins services other rows start; it does not become one.
 
 **The shell's seccomp profile** lists exactly the calls its source issues:
 `SYS_EXIT`, `SYS_INVOKE`, `SYS_SLEEP_UNTIL`, `SYS_CAP_CLOSE`, `SYS_CAP_INFO`,
-`SYS_SPAWN_EX`, `SYS_ALERT`, `SYS_IPC_CALL`, `SYS_MO_CREATE`, `SYS_MO_MAP`,
+`SYS_SPAWN_EX`, `SYS_STOP`, `SYS_IPC_CALL`, `SYS_MO_CREATE`, `SYS_MO_MAP`,
 `SYS_MO_UNMAP`, and the `SYS_INVOKE` ops for console write, the subreaper mark,
 stat, open beneath a directory, file read and write, wait, and
 `MEMOBJ_END_DROP`. It has no fork, no hardware or network call, and no console

@@ -649,7 +649,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_CAP_INFO,
             // Plan item 7, phase K: force-kill its own children blocked in
             // the waits above.
-            SYS_ALERT,
+            SYS_STOP,
             // D4/L6, phase R: the v2 call is how a `Cap<Shm>` is SHARED (a DUP
             // entry: the sender's capability needs `DUP` and `TRANSFER`) while
             // the sender keeps its mapping; a MOVE (it needs `TRANSFER`) through
@@ -785,7 +785,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // introspection tree (`SYS_CAP_INFO` finds it and the console and domain
     // handles, `MEMOBJ_ACQUIRE` reads its size, `SYS_MO_MAP` maps it), starts the rows with `SYS_SPAWN_EX` (no request block, so no
     // descriptor is moved), reaps them with `DOMAIN_WAIT`, stops a dependent
-    // of a restarted component with `SYS_ALERT`, sleeps until the next restart
+    // of a restarted component with `SYS_STOP`, sleeps until the next restart
     // is due, writes one console line per start, restart or give-up, and
     // hands a give-up to the kernel (`DOMAIN_SUP_GIVE_UP`, which releases the
     // row's held endpoints and records it), and sleeps on a port the children's
@@ -797,7 +797,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         image: "COMPMGR.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL,
-            SYS_SPAWN_EX, SYS_ALERT, SYS_YIELD, SYS_PORT_WAIT,
+            SYS_SPAWN_EX, SYS_STOP, SYS_YIELD, SYS_PORT_WAIT,
         ],
         audit: false,
         ops: inv_ops![
@@ -807,7 +807,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ifaces: NO_IFACES,
     },
     // The user shell. The profile that lists
-    // `SYS_SPAWN_EX` and `SYS_ALERT` besides the test images that start or
+    // `SYS_SPAWN_EX` and `SYS_STOP` besides the test images that start or
     // stop processes (`tests/host/seccomp-tests` holds the list). Since the
     // Terminal object it does NOT list the console `WAIT` op: console input is
     // the terminal server's (`TERMD.ELF`), and the shell asks it for lines and
@@ -827,7 +827,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
             SYS_CAP_CLOSE,
             SYS_CAP_INFO,
-            SYS_SPAWN_EX, SYS_ALERT, SYS_IPC_CALL,
+            SYS_SPAWN_EX, SYS_STOP, SYS_IPC_CALL,
             // A pipe is a byte ring in a shared region (`azos_bytepipe`): the
             // shell makes the region and maps it, shares it with the stages
             // in the move list, and gives its own ends up (`MEMOBJ_END_DROP`,
@@ -1472,7 +1472,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // byte ring in a shared region: `SYS_MO_CREATE`, `SYS_MO_MAP`,
     // `SYS_MO_UNMAP`, its ends given up with `MEMOBJ_END_DROP`, the doorbell
     // `SYS_FUTEX_WAKE`/`SYS_FUTEX_WAIT`), reaped with `DOMAIN_WAIT` and stopped
-    // with `SYS_ALERT`. `SYS_CAP_INFO` finds the entropy endpoint and
+    // with `SYS_STOP`. `SYS_CAP_INFO` finds the entropy endpoint and
     // `SYS_IPC_CALL` draws from it (the ephemeral keys, the allocator's
     // seed) and the same call asks the `keys` endpoint to open the host key
     // and for its public part, and to sign each key exchange's hash: the
@@ -1490,7 +1490,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL,
             SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_IPC_CALL,
-            SYS_SPAWN_EX, SYS_ALERT,
+            SYS_SPAWN_EX, SYS_STOP,
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
             SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_GETPID,
         ],
@@ -1507,7 +1507,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // (`SYS_IPC_ACCEPT`, `SYS_IPC_REPLY`); asks the kernel's `keys`
     // interface to verify a credential (`SYS_IPC_CALL`, the one interface in
     // its row, found by `SYS_CAP_INFO`); starts the user's shell
-    // (`SYS_SPAWN_EX`) and stops it with its jobs (`SYS_ALERT` on the Domain handle
+    // (`SYS_SPAWN_EX`) and stops it with its jobs (`SYS_STOP` on the Domain handle
     // the spawn returned, closed with `SYS_CAP_CLOSE` once the shell is reaped), reaping it
     // (`DOMAIN_WAIT`) between sleeps (`SYS_SLEEP_UNTIL`, and `DOMAIN_UPTIME` for the
     // deadline where the time register is not readable: a forced stop takes
@@ -1520,7 +1520,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_CAP_INFO, SYS_YIELD, SYS_SLEEP_UNTIL,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL,
-            SYS_SPAWN_EX, SYS_ALERT, SYS_CAP_CLOSE,
+            SYS_SPAWN_EX, SYS_STOP, SYS_CAP_CLOSE,
         ],
         audit: false,
         ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_WAIT, DOMAIN_UPTIME],
@@ -1605,7 +1605,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_FOREIGN_FORK,
             // `kill` of a child (the stop call's ancestry), and
             // `read` of a console lent to it.
-            SYS_ALERT,
+            SYS_STOP,
             // `clone` also reaches the thread create (derived from
             // the personality's table: LXHELLO itself forks only).
             SYS_THREAD_CREATE,
@@ -1778,7 +1778,7 @@ pub const THIRDPARTY_PROFILES: &[ImageProfile] = &[
             SYS_FOREIGN_FORK,
             // `kill` (ash's builtin, its children only) and the
             // console the shell lends its foreground job (interactive `sh`).
-            SYS_ALERT,
+            SYS_STOP,
             // x86_64 under the ring-3 runtime: musl's start sets its TLS with
             // `arch_prctl(ARCH_SET_FS)`, answered by a thread started with
             // the base (`azos_linux_rt`'s `resume_with_thread_pointer`).
@@ -1937,7 +1937,7 @@ pub fn image_for_digest(digest: &[u8; 32]) -> Option<&'static ImageProfile> {
 // reach. The profile is therefore the same for every package image: the calls
 // of an ordinary native service (memory objects, the IPC calls, the ring, the
 // futex, threads, capability handling), none that start, signal or schedule
-// other tasks (`SYS_SPAWN_EX`, `SYS_ALERT`, `SYS_SCHEDCTL`) or that belong to
+// other tasks (`SYS_SPAWN_EX`, `SYS_STOP`, `SYS_SCHEDCTL`) or that belong to
 // the Linux personality (`SYS_FOREIGN_*`), and the `SYS_INVOKE` ops every
 // service needs on handles it holds. Its `ifaces` are the kernel-hosted
 // interfaces its OWN row grants an endpoint of: the row is the only source.

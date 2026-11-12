@@ -58,7 +58,7 @@ Source: `tools/build/third_party_fetch.sh`, `tools/build/relibc_build.sh`, `conf
   thread builds the TCB and hands `main` to a second thread created with it as
   thread pointer.
 - **Refused with `ENOSYS`** (`absent.rs` and `mod.rs`): signals (`kill` is a stop
-  request, `SYS_ALERT`), sockets, `epoll`, `ptrace`, links, modes, owners, seek.
+  request, `SYS_STOP`), sockets, `epoll`, `ptrace`, links, modes, owners, seek.
 
 Source: `userspace/lib/relibc-azos/overlay/src/platform/azos/` (`mod.rs`,
 `fdtab.rs`, `fs.rs`, `proc.rs`, `mem.rs`, `time.rs`, `start.rs`, `absent.rs`).

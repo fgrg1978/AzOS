@@ -91,7 +91,7 @@ that merely moves data does not need the kernel at all.
 | Family | Calls |
 |---|---|
 | Handles | `SYS_CAP_INFO`, `SYS_CAP_CLOSE`, `SYS_CAP_DERIVE`, `SYS_CAP_REVOKE` |
-| Domain and threads | `SYS_SPAWN_EX`, `SYS_THREAD_CREATE`, `SYS_THREAD_EXIT`, `SYS_EXIT`, `SYS_ALERT`, `SYS_GETPID` |
+| Domain and threads | `SYS_SPAWN_EX`, `SYS_THREAD_CREATE`, `SYS_THREAD_EXIT`, `SYS_EXIT`, `SYS_STOP`, `SYS_GETPID` |
 | Time and scheduling | `SYS_YIELD`, `SYS_SLEEP_UNTIL`, `SYS_SCHEDCTL` |
 | Memory objects | `SYS_MO_CREATE`, `SYS_MO_MAP`, `SYS_MO_UNMAP` |
 | IPC | `SYS_IPC_CALL`, `SYS_IPC_ACCEPT`, `SYS_IPC_REPLY`, `SYS_IPC_REPLY_ACCEPT`, `SYS_IPC_REPLY_DELEGATE` |

@@ -6364,7 +6364,7 @@ par "aarch64: sdktest canary (64-page budget)" aarch64_sdktest_row "aarch64: sdk
 #
 # `sup-smoke` (`drv_supervisor::smoke`) on the drv disk: the ring-3 INA219 host
 # (`INADRV.ELF`, `endpoint.powermon`), a `start = true` row of the component
-# manager, is stopped by force (exit 137) SUP_RESTART_BURST + 1 times. Each of
+# manager, is stopped by force SUP_RESTART_BURST + 1 times. Each of
 # the first SUP_RESTART_BURST deaths must be served again by a new task within
 # 20 s, and a capability the smoke took before the first kill must reach every
 # successor (the kernel holds a dead child's named endpoint, slot and
@@ -14397,6 +14397,11 @@ host_job domain_host_canary_row "domain cap: no generation check canary" syscall
     a_handle_does_not_outlive_its_domain_or_name_the_next
 host_job domain_host_canary_row "domain cap: alert any domain canary" syscall-tests alert-any-domain-canary \
     an_alert_needs_write_on_the_domain_handle
+# SYS_STOP's reason: checked against the native table, recorded in the stop (on and off).
+host_job domain_host_row "stop: reason recorded, DOMAIN_CAP on" syscall-tests on stop_reason::
+host_job domain_host_row "stop: reason recorded, DOMAIN_CAP off" syscall-tests cap-off stop_reason::
+host_job domain_host_canary_row "stop: reason unrecorded canary" syscall-tests stop-reason-unrecorded-canary \
+    stop_reason_goes_into_the_record
 # DOMAIN_NARROW: the Domain's own narrowing has no option (the same in both cells), the op is
 # gated by DOMAIN_CAP (the syscall-tests rows above run it on and off).
 host_job domain_host_row "domain narrow: limits, DOMAIN_CAP on" sched-wake-tests on domain_narrow::
@@ -28866,7 +28871,7 @@ echo after-spin \$?
 #wait ^y
 ^C
 echo after-yes \$?" 180 \
-            "stopped by an ancestor" "after-spin 130" "after-yes 130"
+            "stopped by an ancestor" "after-spin 137" "after-yes 137"
         USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: kill reaches descendants only ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
             "kill 1
 kill 2" 120 \
@@ -28891,7 +28896,7 @@ kill 2" 120 \
 #wait spin: computing
 ^C
 echo after-spin \$?" 120 \
-            "row=TOOLBOX.ELF class=best_effort declared=27 applied=27" "stopped by an ancestor" "after-spin 130"
+            "row=TOOLBOX.ELF class=best_effort declared=27 applied=27" "stopped by an ancestor" "after-spin 137"
         # The power family's ring-3 form: `POWER.ELF`, through the
         # `power` endpoint its row grants. Rate read, set, read back;
         # suspend, which this image refuses with reason 1 (not built in): the
@@ -30473,8 +30478,8 @@ busybox sh -c 'x=box; echo bb-\$x-ok'
             if [ "$r" != 0 ]; then rds=$((rds + 1)); fails="$fails$SOAK_OUT"$'\n'; fi
         done
         local -a want=("$rounds $rounds $((2 * rounds))" "$iters $iters $((10 * iters))")
-        for ((i = 1; i <= rounds; i++)); do want+=("argv[1]=soak-$i" "after-spin-$i 130"); done
-        STALL_WATCH="after-spin-$rounds 130" USH_KERNEL="$ks" USH_IMG="$img" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" \
+        for ((i = 1; i <= rounds; i++)); do want+=("argv[1]=soak-$i" "after-spin-$i 137"); done
+        STALL_WATCH="after-spin-$rounds 137" USH_KERNEL="$ks" USH_IMG="$img" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" \
             soak_half ushell_row "$slug session" "$isa" "$feats" PASS "$(soak_session "$rounds")" \
             $((120 + rounds * 60)) "${want[@]}"
         r=$?; n=$((n + 1))

@@ -251,19 +251,21 @@ mod tests {
         assert!(closed().is_empty(), "a refused spawn holds nothing");
     }
 
-    /// The stop goes through the handle with the how, the code and the
+    /// The stop goes through the handle with the how, the reason word and the
     /// subtree flag; the kernel's refusals come back named.
     #[test]
     fn a_stop_names_the_domain_by_its_handle() {
+        use azos_abi::ushell::StopReason;
         let dom = Cap::<targets::Domain>::from_raw(word::<targets::Domain>(4)).unwrap();
         kernel(&[2, -(Status::Again as isize), -(Status::NoTask as isize), -(Status::CapStale as isize)]);
-        assert_eq!(domain::stop(&dom, domain::Stop::force(9).subtree()), Ok(2));
-        assert_eq!(domain::stop(&dom, domain::Stop::request(15)), Err(StopError::Contained));
-        assert_eq!(domain::stop(&dom, domain::Stop::request(15)), Err(StopError::NoTask));
-        assert_eq!(domain::stop(&dom, domain::Stop::request(15)), Err(StopError::Cap(CapError::Stale)));
+        assert_eq!(domain::stop(&dom, domain::Stop::force(StopReason::SUPERVISOR).subtree()), Ok(2));
+        let asked = StopReason::OPERATOR.with_tag(7);
+        assert_eq!(domain::stop(&dom, domain::Stop::request(asked)), Err(StopError::Contained));
+        assert_eq!(domain::stop(&dom, domain::Stop::request(asked)), Err(StopError::NoTask));
+        assert_eq!(domain::stop(&dom, domain::Stop::request(asked)), Err(StopError::Cap(CapError::Stale)));
         let c = calls();
-        assert_eq!(c[0], (SYS_ALERT, [dom.raw() as u64, KILL_FORCE, 9, KILL_SUBTREE, 0, 0]));
-        assert_eq!(c[1], (SYS_ALERT, [dom.raw() as u64, KILL_REQUEST, 15, 0, 0, 0]));
+        assert_eq!(c[0], (SYS_STOP, [dom.raw() as u64, KILL_FORCE, 2, KILL_SUBTREE, 0, 0]));
+        assert_eq!(c[1], (SYS_STOP, [dom.raw() as u64, KILL_REQUEST, 1 | 7 << 16, 0, 0, 0]));
         drop(dom);
         assert_eq!(closed().len(), 1);
     }

@@ -170,7 +170,7 @@ programs enter at `_azos_entry`, which aligns the stack and calls `_start`.
 
 | Family | Functions (all in `azos_libsys`) |
 |---|---|
-| Process and thread | `exit`, `getpid`, `yield_now`, `spawn_ex`, `domain_alert`, `domain_child_cap`, `wait_status`, `waitpid`, `thread_create`, `thread_exit`, `futex_wait`, `futex_wake`, `task_subreaper` |
+| Process and thread | `exit`, `getpid`, `yield_now`, `spawn_ex`, `domain_stop`, `domain_child_cap`, `wait_status`, `waitpid`, `thread_create`, `thread_exit`, `futex_wait`, `futex_wake`, `task_subreaper` |
 | Typed (`Result<_, E>` with the call family's error, `azos_abi::call_error`) | `domain::{spawn, stop, wait, pledge, filter, exit_stat}` (`Spawned` holds the child's `Cap<Domain>`), `time::{sleep_until, sleep_for}`, `sched::{schedule, qos}`, `caps::{lookup, lookup_endpoint, derive, derive_with, revoke, info, close}`, `mem::{map_anon, unmap_anon, protect, create, map, restore}`, `meminfo`, `taskinfo` and `vdso_task_map` (the caller's Domain, `DomainError`), `ipc::{create_endpoint, call, call_moving, call_sharing, call_msg, accept, reply, reply_accept, accept_msg, accept_msg_poll, reply_msg, reply_delegate}`, `port::{create, bind, unbind, poll, wait, destroy}` (a port is a `Cap<Port>`, destroyed on drop; the traps on it take a `CapRef`), `ring::{setup, enter, destroy}` (`Ring` closes on drop; its entry builders and `pop` trap nothing); `pledge` and `filter` are one way |
 | Time | `vdso_now_ns`, `vdso_uptime_ms`, `clock_now`, `sleep` |
 | vDSO and ABI | `vdso_hwcap`, `vdso_hwcap2`, `vdso_task_map`, `vdso_task_counters`, `vdso_sensor_read`, `abi_matches` |
@@ -232,7 +232,7 @@ The platform layer (`userspace/lib/relibc-azos/overlay/src/platform/azos/`) impl
 | Memory | Anonymous `mmap` over `SYS_MO_MAP`; the allocator is relibc's dlmalloc. |
 | Time | The vDSO clocks. `CLOCK_REALTIME`, `CLOCK_TAI` and `CLOCK_BOOTTIME` are the monotonic clock plus the offset the kernel publishes. |
 | Entry | `_azos_entry` (the entry the target spec names) reads the startup block and lays out the System V stack relibc expects. On x86_64 ring 3 cannot set its FS base, so the first thread builds the thread control block and hands `main` to a second thread created with it as thread pointer. |
-| Refused with `ENOSYS` | Signals (`kill` is a stop request, `SYS_ALERT`), sockets, `epoll`, `ptrace`, links, modes, owners, seek. |
+| Refused with `ENOSYS` | Signals (`kill` is a stop request, `SYS_STOP`), sockets, `epoll`, `ptrace`, links, modes, owners, seek. |
 
 Build a C program:
 

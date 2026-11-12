@@ -186,7 +186,7 @@ family! {
 }
 
 family! {
-    /// Stopping a task (`SYS_ALERT`).
+    /// Stopping a task (`SYS_STOP`).
     StopError {
         /// Refused without a more specific word (`-1`).
         Refused = Refused,

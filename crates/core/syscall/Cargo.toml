@@ -57,8 +57,10 @@ azos_crypto = { workspace = true }
 invoke-desc-caps-canary = []
 # Gate canary (syscall-tests `domain_cap`): a Domain handle resolves by the Domain's slot alone.
 domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
-# Gate canary (syscall-tests `domain_cap`): `SYS_ALERT` does not ask the Domain handle for `WRITE`.
+# Gate canary (syscall-tests `domain_cap`): `SYS_STOP` does not ask the Domain handle for `WRITE`.
 alert-any-domain-canary = []
+# Gate canary (syscall-tests `domain_cap`): `SYS_STOP` records every stop as `OPERATOR`, whatever reason it was given.
+stop-reason-unrecorded-canary = []
 # Gate canary (syscall-tests `domain_cap`): `DOMAIN_NARROW` accepts a widening.
 narrow-widens-canary = ["azos_sched/narrow-widens-canary"]
 # Gate canary (syscall-tests `typed_ipc`): `PORT_BIND` knows `PORT_SRC_DOMAIN` whether or not Kconfig DOMAIN_DEATH_NOTICE is on.

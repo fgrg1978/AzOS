@@ -6,6 +6,7 @@
 //! `scheduler/mod.rs` unchanged).
 
 use super::*;
+pub use azos_abi::ushell::StopReason;
 
 // ---- Public API ----
 
@@ -1412,7 +1413,7 @@ pub fn exec_end_other_threads() -> Result<u32, ExecDethreadError> {
     Ok(ended)
 }
 
-/// Force-stop (signal 9) whatever task holds slot `idx` now, checked and
+/// Force-stop whatever task holds slot `idx` now, checked and
 /// recorded under the pool lock, which [`exec_take_over`] also holds while
 /// it swaps two slots' TIDs: the stop lands on the slot it was meant for.
 fn stop_slot(idx: usize) {
@@ -1427,7 +1428,7 @@ fn stop_slot(idx: usize) {
             if tid == 0 {
                 return;
             }
-            let _ = record_stop(idx, tid, stop_policy::Stop { force: true, signo: 9 });
+            let _ = record_stop(idx, tid, stop_policy::Stop { force: true, reason: StopReason::SHUTDOWN });
             tid
         }
     };
@@ -1524,7 +1525,7 @@ unsafe fn group_exit(idx: usize, tid: u32, code: i32) -> i32 {
         let mut members = [0u32; crate::group::GROUP_THREADS_MAX as usize];
         let n = crate::group::members_of(lead, tid, &mut members).min(members.len());
         for &m in &members[..n] {
-            let _ = task_stop(m, true, 9);
+            let _ = task_stop(m, true, StopReason::SHUTDOWN);
         }
     }
     if lead != tid {
@@ -2978,15 +2979,15 @@ pub fn descendants_of(root: u32, out: &mut [u32]) -> usize {
 /// Ask every live task of the Domain `key` names to stop ([`task_stop`]), and
 /// with `subtree` every task of every Domain beneath it; the tasks of the
 /// caller's own Domain are never stopped by it. Returns how many tasks were
-/// signalled. A bounded scan of the task table.
-pub fn domain_stop(key: crate::domain::Key, subtree: bool, force: bool, signo: u8) -> usize {
+/// told. A bounded scan of the task table.
+pub fn domain_stop(key: crate::domain::Key, subtree: bool, force: bool, reason: StopReason) -> usize {
     let own = task_domain(idx_for_tid(current_task_tid()).unwrap_or(usize::MAX));
     let mut n = 0;
     for idx in 0..MAX_TASKS {
         let Some(tid) = tid_for_idx(idx) else { continue };
         let dom = task_domain(idx);
         let hit = if subtree { crate::domain::within(dom, key) } else { dom == key };
-        if hit && dom != own && task_stop(tid, force, signo) {
+        if hit && dom != own && task_stop(tid, force, reason) {
             n += 1;
         }
     }
@@ -3000,19 +3001,20 @@ pub fn task_abandon_unstarted(tid: u32) {
     if let Some(idx) = idx_for_tid(tid) {
         PARENT_TID[idx].store(0, Ordering::Relaxed);
     }
-    let _ = task_stop(tid, true, 9);
+    let _ = task_stop(tid, true, StopReason::RESOURCE);
 }
 
-/// Ask live task `tid` to stop (`force`: end it), with `signo`. Wakes any
+/// Ask live task `tid` to stop (`force`: end it), for `reason`, which goes into
+/// its stop record. Wakes any
 /// `Timer` wait it is parked in (the console, pipe and sleep waits), so a
 /// blocked target sees `Interrupted` or dies at the wake. A forced stop also
 /// empties the target's syscall filter: its next syscall is refused, and the
-/// refusal path (`seccomp_deny_kill`) ends it with `128 + signo` — the exit
-/// path a user-mode fault takes, at a syscall boundary, never inside a
-/// syscall. Returns `false` for a TID with no live task.
-pub fn task_stop(tid: u32, force: bool, signo: u8) -> bool {
+/// refusal path (`seccomp_deny_kill`) ends it — the exit path a user-mode
+/// fault takes, at a syscall boundary, never inside a syscall. Returns `false`
+/// for a TID with no live task.
+pub fn task_stop(tid: u32, force: bool, reason: StopReason) -> bool {
     let Some(idx) = idx_for_tid(tid) else { return false };
-    // A Linux task is asked by its signal, not by the sticky stop
+    // A Linux task is asked by the signal the reason maps to, not by the sticky stop
     // word: its handler (or default action) answers it, and a task that
     // handles `SIGINT` (an interactive shell) must not find every later
     // wait interrupted. A forced stop stays the forced path for both ABIs.
@@ -3021,15 +3023,16 @@ pub fn task_stop(tid: u32, force: bool, signo: u8) -> bool {
     // and only the process (its leader) posts.
     if !force && azos_limits::LINUX_ABI {
         let p = crate::group::proc_tid(tid);
-        if p != tid && signal::post(p, signo as u32, 0) != signal::Posted::NotLinux {
+        let sig = azos_linux_abi::stop::signal_of(reason, false);
+        if p != tid && signal::post(p, sig, 0) != signal::Posted::NotLinux {
             return true;
         }
-        match signal::post(tid, signo as u32, current_proc_tid()) {
+        match signal::post(tid, sig, current_proc_tid()) {
             signal::Posted::NotLinux => {}
             _ => return true,
         }
     }
-    if !record_stop(idx, tid, stop_policy::Stop { force, signo }) {
+    if !record_stop(idx, tid, stop_policy::Stop { force, reason }) {
         return false;
     }
     wake_stopped(tid, force);
@@ -3128,12 +3131,13 @@ pub fn forced_stop_pending() -> bool {
 /// a safe point: no lock held, not inside a syscall that holds the console
 /// (a return to user mode, a timer interrupt taken from user mode).
 pub fn exit_if_forced() {
+    let reason = current_stop_request().map(|s| s.reason.word());
     if let Some(code) = take_current_forced_exit() {
         // A thread group's member stopped because its group is
         // ending (`exit_group`, a fault) is not news.
         if !crate::group::current_group_ending() {
             azos_drv_sys::kprintln!(
-                "[KILL] tid={} stopped by an ancestor: exit {}", current_task_tid(), code,
+                "[KILL] tid={} stopped by an ancestor: reason {:#x} exit {}", current_task_tid(), reason.unwrap_or(0), code,
             );
             task_exit_by_signal(code);
         }
@@ -3200,7 +3204,7 @@ pub fn is_managed(tid: u32) -> bool {
     managed_by(tid).is_some()
 }
 
-/// `dead` is exiting: force-stop (signal 1) every live child of it that was
+/// `dead` is exiting: force-stop (`PARENT_ENDED`) every live child of it that was
 /// spawned with `SPAWN_F_DIE_WITH_PARENT`, each marked as stopped by `dead`
 /// ([`take_stopped_with_parent`]). Returns how many. Called from the exit
 /// hook, while `dead`'s slot is still valid.
@@ -3213,7 +3217,7 @@ pub fn stop_die_with_parent_children(dead: u32) -> usize {
         }
         let mark = (tid as u64) << 32 | dead as u64;
         DWP_STOPPED[idx].store(mark, Ordering::Release);
-        if task_stop(tid, true, 1) {
+        if task_stop(tid, true, StopReason::PARENT_ENDED) {
             n += 1;
         } else {
             let _ = DWP_STOPPED[idx].compare_exchange(mark, 0, Ordering::AcqRel, Ordering::Relaxed);

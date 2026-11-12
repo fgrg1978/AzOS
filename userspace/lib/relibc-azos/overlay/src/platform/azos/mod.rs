@@ -21,7 +21,7 @@
 //!
 //! Not native, so refused with `ENOSYS`: `fork` and `exec*` (a program is
 //! created by `posix_spawn` only), signals and job control (the native model has
-//! `SYS_ALERT` and death notices), sockets, `epoll`, `ptrace`, links, modes and
+//! `SYS_STOP` and death notices), sockets, `epoll`, `ptrace`, links, modes and
 //! owners. `absent.rs` holds those impls of the `Pal*` traits.
 //!
 //! Errors: the native calls return `-errno` (the numbers are Linux's below 200,
@@ -439,7 +439,7 @@ impl Pal for Sys {
     }
 
     unsafe fn rlct_kill(_os_tid: pthread::OsTid, _signal: usize) -> Result<()> {
-        // Cancellation by signal: a native thread is stopped with SYS_ALERT.
+        // Cancellation by signal: a native thread is stopped with SYS_STOP.
         nosys()
     }
 

@@ -297,7 +297,7 @@ The crate root (`lib.rs`) declares the model modules and re-exports the API. The
 | `scheduler::resident_histogram` | `src/resident_histogram.rs` | per-CPU, per-priority resident counts for wake placement |
 | `scheduler::ipc_direct` | `src/ipc_direct.rs` | eligibility rule of the fast-IPC same-hart direct switch (pure) |
 | `scheduler::tid_alloc`, `scheduler::slot_bitmap` | `src/tid_alloc.rs`, `src/slot_bitmap.rs` | TID candidate search, task-slot bitmap (pure) |
-| `scheduler::lifecycle::{exit_note, stop_policy, signal}` | `src/exit_note.rs`, `src/stop_policy.rs`, `src/signal_state.rs` | exit bookkeeping, who may stop whom (`SYS_ALERT`), per-task signal words |
+| `scheduler::lifecycle::{exit_note, stop_policy, signal}` | `src/exit_note.rs`, `src/stop_policy.rs`, `src/signal_state.rs` | exit bookkeeping, who may stop whom (`SYS_STOP`), per-task signal words |
 | `smp`, `wait`, `process`, `group`, `futex`, `futex_table`, `domain`, `spawn`, `task`, `asid` | `src/*.rs` | secondary CPU start and liveness, block API, processes, threads and futexes, task control block, address-space ids |
 | `spawn_policy`, `filter`, `seccomp` | `src/*.rs` | `SYS_SPAWN_EX` decisions before a task exists, task-policy types, syscall filter profiles |
 | `driver`, `supervisor` | `src/*.rs` | driver registry with heartbeat and crash bookkeeping, cold restart of what the kernel keeps up (the component manager, the ML service, kernel hosts) |

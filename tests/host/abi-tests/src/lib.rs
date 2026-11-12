@@ -1034,6 +1034,27 @@ mod ushell_blocks {
         assert_eq!((&b[..len], argc), (&b"ok\0"[..], 1));
     }
 
+    /// **The stop's reason word:** the native table is 1..=7, a tag rides in
+    /// bits 16..24, and a word outside the table or above the tag is refused.
+    #[test]
+    fn the_stop_reason_word() {
+        let all = [
+            StopReason::OPERATOR, StopReason::SUPERVISOR, StopReason::SHUTDOWN, StopReason::PARENT_ENDED,
+            StopReason::DEADLINE, StopReason::RESOURCE, StopReason::TEST,
+        ];
+        for (i, r) in all.iter().enumerate() {
+            assert_eq!((r.code(), r.tag()), (i as u16 + 1, 0));
+            assert_eq!(StopReason::from_word(u64::from(r.word())), Some(*r));
+        }
+        assert_eq!(StopReason::LAST, 7);
+        let tagged = StopReason::OPERATOR.with_tag(15);
+        assert_eq!((tagged.word(), tagged.code(), tagged.tag()), (0x000f_0001, 1, 15));
+        assert_eq!(StopReason::from_word(0x000f_0001), Some(tagged));
+        for bad in [0, 8, 0xffff, 1 << 24 | 1, u64::MAX] {
+            assert_eq!(StopReason::from_word(bad), None, "{bad:#x}");
+        }
+    }
+
     #[test]
     fn flag_and_limit_values() {
         assert_eq!(MOVE_CONSOLE, u32::MAX);

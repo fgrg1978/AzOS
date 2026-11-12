@@ -361,7 +361,7 @@ source file says which kind it needs and which class a profile must list.
 | Family | Calls |
 |---|---|
 | handles | `SYS_CAP_INFO`, `SYS_CAP_CLOSE`, `SYS_CAP_DERIVE`, `SYS_CAP_REVOKE` |
-| domain | `SYS_SPAWN_EX`, `SYS_THREAD_CREATE`, `SYS_THREAD_EXIT`, `SYS_EXIT`, `SYS_ALERT`, `SYS_GETPID` |
+| domain | `SYS_SPAWN_EX`, `SYS_THREAD_CREATE`, `SYS_THREAD_EXIT`, `SYS_EXIT`, `SYS_STOP`, `SYS_GETPID` |
 | time and scheduling | `SYS_YIELD`, `SYS_SLEEP_UNTIL`, `SYS_SCHEDCTL` |
 | memory | `SYS_MO_CREATE`, `SYS_MO_MAP`, `SYS_MO_UNMAP` |
 | IPC | the fast call, reply, accept and reply-accept; the v2 call, accept, reply and reply-delegate; `SYS_RING_SETUP`, `SYS_RING_ENTER`, `SYS_PORT_WAIT` |

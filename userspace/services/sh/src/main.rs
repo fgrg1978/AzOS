@@ -15,7 +15,7 @@
 //! in a shared region, `azos_libsys::pipe`; the stage gets the region in the
 //! move list, the end named by its fd). `^C` reaches the shell as a typed
 //! `Interrupt` event naming the foreground job; the shell asks the job to
-//! stop (`SYS_ALERT`, then force after 300 ms or a second `^C`).
+//! stop (`SYS_STOP`, then force after 300 ms or a second `^C`).
 //!
 //! Every syscall goes through `sys::name(..)`, so `tests/host/seccomp-tests`
 //! derives this image's exact profile from these sources.
@@ -49,8 +49,6 @@ const ENV_BYTES: usize = 1024;
 const JOBS: usize = 8;
 /// How long a stop request has before `^C` forces the job, in ms.
 const GRACE_MS: u64 = 300;
-/// The signal a `^C` carries (SIGINT): its exit code is 130.
-const SIGINT: u64 = 2;
 /// The terminal is polled this often while a foreground job runs: from the
 /// first to the last, doubling. A blocked call to the terminal server does
 /// not wake when a child exits, so the shell asks with a timeout and looks
@@ -233,13 +231,13 @@ struct Job {
     /// the terminal it is lent.
     id: u32,
     tids: [u32; parse::MAX_STAGES],
-    /// The Domain handle of each stage (`SYS_ALERT` takes it, not the TID); 0
+    /// The Domain handle of each stage (`SYS_STOP` takes it, not the TID); 0
     /// once the stage is reaped and the handle closed, or in a build with no
     /// Domain handles.
     doms: [u32; parse::MAX_STAGES],
     done: [bool; parse::MAX_STAGES],
     n: usize,
-    /// The last stage's exit code, once it is reaped.
+    /// The last stage's exit note, once it is reaped.
     status: i32,
 }
 
@@ -288,7 +286,7 @@ impl Job {
         for i in 0..self.n {
             if !self.done[i] && self.doms[i] != 0 {
                 let how = if force { sys::KILL_FORCE } else { sys::KILL_REQUEST };
-                let _ = sys::domain_alert(self.doms[i], how, SIGINT, sys::KILL_SUBTREE);
+                let _ = sys::domain_stop(self.doms[i], how, sys::StopReason::OPERATOR, sys::KILL_SUBTREE);
             }
         }
     }
@@ -876,8 +874,7 @@ impl Shell {
             match parse_num(a) {
                 Some(t) if t > 0 => {
                     let how = if force { sys::KILL_FORCE } else { sys::KILL_REQUEST };
-                    let sig = if force { 9 } else { 15 };
-                    let stopped = self.domain_of(t as u32).map(|d| sys::domain_alert(d, how, sig, sys::KILL_SUBTREE));
+                    let stopped = self.domain_of(t as u32).map(|d| sys::domain_stop(d, how, sys::StopReason::OPERATOR, sys::KILL_SUBTREE));
                     if stopped.is_none_or(|n| n < 0) {
                         err_line(a, b"no such descendant (only the shell's own children can be stopped)");
                         st = 1;

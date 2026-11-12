@@ -107,9 +107,9 @@ syscalls! {
     CLOCK_GETTIME = 113, "clock_gettime", Deferred, [], [], "Read from the vDSO clock; no native call.";
     SCHED_GETAFFINITY = 123, "sched_getaffinity", Deferred, [], [], "One CPU, the one the task runs on; another task's is answered only when the caller may signal it.";
     SCHED_YIELD = 124, "sched_yield", Needed, [SYS_YIELD], ["arm:SCHED_YIELD"], "";
-    KILL = 129, "kill", Needed, [SYS_ALERT], ["sys_kill"], "A signal to another task is the native stop call's authority (the caller's ancestry); a signal to itself reaches nothing.";
-    TKILL = 130, "tkill", Needed, [SYS_ALERT], ["sys_tkill"], "";
-    TGKILL = 131, "tgkill", Needed, [SYS_ALERT], ["sys_tkill"], "";
+    KILL = 129, "kill", Needed, [SYS_STOP], ["sys_kill"], "A signal to another task is the native stop call's authority (the caller's ancestry); a signal to itself reaches nothing.";
+    TKILL = 130, "tkill", Needed, [SYS_STOP], ["sys_tkill"], "";
+    TGKILL = 131, "tgkill", Needed, [SYS_STOP], ["sys_tkill"], "";
     SIGALTSTACK = 132, "sigaltstack", Deferred, [], [], "Only `SS_DISABLE` is answered: no alternate stack.";
     RT_SIGSUSPEND = 133, "rt_sigsuspend", Needed, [SYS_SLEEP_UNTIL], ["sys_rt_sigsuspend"], "Waits as `nanosleep` does, until a signal is delivered.";
     RT_SIGACTION = 134, "rt_sigaction", Needed, [], [], "";

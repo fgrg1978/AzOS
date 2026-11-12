@@ -19,7 +19,7 @@
 //! | Family      | Calls |
 //! |-------------|-------|
 //! | handles     | [`SYS_CAP_INFO`], [`SYS_CAP_CLOSE`], [`SYS_CAP_DERIVE`], [`SYS_CAP_REVOKE`] |
-//! | domain      | [`SYS_SPAWN_EX`], [`SYS_THREAD_CREATE`], [`SYS_THREAD_EXIT`], [`SYS_EXIT`], [`SYS_ALERT`], [`SYS_GETPID`] |
+//! | domain      | [`SYS_SPAWN_EX`], [`SYS_THREAD_CREATE`], [`SYS_THREAD_EXIT`], [`SYS_EXIT`], [`SYS_STOP`], [`SYS_GETPID`] |
 //! | time, sched | [`SYS_YIELD`], [`SYS_SLEEP_UNTIL`], [`SYS_SCHEDCTL`] |
 //! | memory      | [`SYS_MO_CREATE`], [`SYS_MO_MAP`], [`SYS_MO_UNMAP`] |
 //! | IPC         | [`SYS_IPC_CALL`], [`SYS_IPC_ACCEPT`], [`SYS_IPC_REPLY`], [`SYS_IPC_REPLY_ACCEPT`], [`SYS_IPC_REPLY_DELEGATE`], [`SYS_RING_SETUP`], [`SYS_RING_ENTER`], [`SYS_PORT_WAIT`] |
@@ -367,21 +367,24 @@ pub const SYS_THREAD_EXIT: u64 = 7;
 /// Foundational case 1 (protection: only the kernel can tear a domain down).
 pub const SYS_EXIT: u64 = 8;
 
-/// `SYS_ALERT` — `a0 = domain` (a `ty::DOMAIN` handle with `WRITE`, the one
+/// `SYS_STOP` — `a0 = domain` (a `ty::DOMAIN` handle with `WRITE`, the one
 /// `SpawnReq::domain_cap` gives), `a1 = how` (`KILL_REQUEST` | `KILL_FORCE`),
-/// `a2 = signo` (1..=31), `a3 = flags` (`KILL_SUBTREE`). Tell every task of
-/// that Domain to stop (with `KILL_SUBTREE`, of every Domain beneath it too).
-/// Holding the handle is the whole authority: no ancestry is looked at. A word
-/// that is no live handle of the caller is `CapStale`, a handle without
-/// `WRITE` `CapPerms`, the caller's own Domain `Invalid`, a Domain with no
-/// task to stop `NoTask`, and a build without Kconfig `DOMAIN_CAP` `Unsupported`.
-/// A request wakes the targets' interruptible waits with `Interrupted`; force also
-/// ends each at its next return to user mode (or at that wake) with exit code
-/// `128 + signo`, by the path a user-mode fault takes, never inside a
-/// syscall. Returns how many tasks were signalled (at least 1).
+/// `a2 = reason` (a `ushell::StopReason` word: a reason of the native table and
+/// the caller's tag), `a3 = flags` (`KILL_SUBTREE`). Tell every task of that
+/// Domain to stop (with `KILL_SUBTREE`, of every Domain beneath it too).
+/// Holding the handle is the whole authority: no ancestry is looked at. A
+/// reason outside the table is `Invalid`, a word that is no live handle of the
+/// caller `CapStale`, a handle without `WRITE` `CapPerms`, the caller's own
+/// Domain `Invalid`, a Domain with no task to stop `NoTask`, and a build
+/// without Kconfig `DOMAIN_CAP` `Unsupported`. The reason goes into each target's
+/// stop record. A request wakes the targets' interruptible waits with
+/// `Interrupted`; force also ends each at its next return to user mode (or at that
+/// wake) with the forced stop's exit code, by the path a
+/// user-mode fault takes, never inside a syscall. Returns how many tasks were
+/// told (at least 1).
 ///
-/// Foundational case 1 (authority: a forced kill of another task).
-pub const SYS_ALERT: u64 = 9;
+/// Foundational case 1 (authority: a forced stop of another task).
+pub const SYS_STOP: u64 = 9;
 
 /// `SYS_GETPID` — the process id of the caller (a thread's is its group
 /// leader's task id). The one call that does nothing else: it is answered
@@ -1270,7 +1273,7 @@ pub const SYSCALL_CASE: [u8; SYS_NR_RESERVED_UPPER as usize] = {
     t[SYS_THREAD_CREATE as usize] = CASE_AUTHORITY;
     t[SYS_THREAD_EXIT as usize] = CASE_AUTHORITY;
     t[SYS_EXIT as usize] = CASE_AUTHORITY;
-    t[SYS_ALERT as usize] = CASE_AUTHORITY;
+    t[SYS_STOP as usize] = CASE_AUTHORITY;
     t[SYS_GETPID as usize] = CASE_AUTHORITY;
     t[SYS_YIELD as usize] = CASE_BLOCK_WAKE;
     t[SYS_SLEEP_UNTIL as usize] = CASE_BLOCK_WAKE;

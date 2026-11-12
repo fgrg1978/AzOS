@@ -195,7 +195,7 @@ pub trait Host {
     /// (`SYS_SPAWN_EX`); its TID, or a negative errno. The row of the image
     /// grants everything the child holds: the manager passes no handle.
     fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32>;
-    /// Ask the task `tid` to stop (`SYS_ALERT`, forced).
+    /// Ask the task `tid` to stop (`SYS_STOP`, forced).
     fn stop(&mut self, tid: u32);
     /// The monotonic clock, nanoseconds.
     fn now_ns(&mut self) -> u64;

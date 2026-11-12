@@ -391,7 +391,7 @@ fn promote(r: Receipt) {
     };
     if !serving(Host::Kernel, START_WAIT_MS) {
         let _ = azos_sched::supervisor::sup_retire(host_tid);
-        azos_sched::scheduler::task_stop(host_tid, true, 15);
+        azos_sched::scheduler::task_stop(host_tid, true, azos_abi::ushell::StopReason::SUPERVISOR);
         azos_drv_actuator::buzzer::host_gone();
         fail_promotion(r, "the kernel host did not start");
         return;

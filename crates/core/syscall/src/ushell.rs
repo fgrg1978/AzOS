@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The user shell's syscalls: `SYS_SPAWN_EX`,
-//! `LOG_CONSOLE_WAIT` and `SYS_ALERT`.
+//! The user shell's syscalls: `SYS_SPAWN_EX` and `LOG_CONSOLE_WAIT`.
 //!
 //! The pure parts live elsewhere and are host-tested there: the request and
 //! startup blocks in `azos_abi::ushell`, the pipe ring in
@@ -23,7 +22,6 @@ use azos_abi::cap::CapHandle;
 use azos_abi::error::Status;
 use azos_abi::ushell::{
     layout_startup, count_cstrs, SpawnReq, StartupFd, CONSOLE_WAIT_FOREVER, FD_CONSOLE,
-    KILL_FORCE, KILL_REQUEST, KILL_SIGNO_MAX, KILL_SUBTREE,
     SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENV_MAX, SPAWN_F_CONSOLE_IN, SPAWN_F_DIE_WITH_PARENT,
     SPAWN_F_USER, STARTUP_FDS,
 };
@@ -54,7 +52,7 @@ pub(crate) fn park_until(deadline: u64) {
 }
 
 /// Should an interruptible wait end with `Interrupted` now? A stop request
-/// (`SYS_ALERT`), or, for a Linux task, a signal its mask does not block
+/// (`SYS_STOP`), or, for a Linux task, a signal its mask does not block
 /// (it is delivered at this call's return to user mode).
 pub(crate) fn stop_requested() -> bool {
     azos_sched::scheduler::current_stop_request().is_some()
@@ -572,25 +570,6 @@ fn console_lender(me: u32) -> Option<u32> {
     // The owner's own client only: a job holding the badged copy the owner
     // lent it is not one.
     crate::spawn_handoff::holds_client_right(me, owner).then_some(owner)
-}
-
-// ── SYS_ALERT ─────────────────────────────────────────────────────
-
-/// `SYS_ALERT`: see `azos_abi::syscall_nr::SYS_ALERT`. The first argument is a
-/// `ty::DOMAIN` handle with `WRITE`; the caller's ancestry is not looked at.
-pub fn sys_task_kill(handle: u64, how: u64, signo: u64, flags: u64) -> i64 {
-    if (how != KILL_REQUEST && how != KILL_FORCE) || signo == 0 || signo > KILL_SIGNO_MAX
-        || flags & !KILL_SUBTREE != 0
-    {
-        return err(Status::Invalid);
-    }
-    let me = azos_sched::current_task_tid();
-    let key = match crate::domain_cap::resolve_alert(me, handle) {
-        Ok(k) => k,
-        Err(e) => return e,
-    };
-    let n = azos_sched::scheduler::domain_stop(key, flags & KILL_SUBTREE != 0, how == KILL_FORCE, signo as u8);
-    if n == 0 { err(Status::NoTask) } else { n as i64 }
 }
 
 /// Is `tid` the component manager (the task of its topology row)?

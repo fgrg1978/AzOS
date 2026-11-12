@@ -484,6 +484,9 @@ pub fn utsname_bytes(arch: Arch, nodename: &[u8]) -> [u8; UTSNAME_SIZE] {
 /// discipline.
 pub mod signal;
 
+/// Signals as native stops (`SYS_STOP`'s how and reason), and back.
+pub mod stop;
+
 /// The robust futex list walked at a thread's exit.
 pub mod robust;
 

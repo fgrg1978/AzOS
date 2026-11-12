@@ -176,7 +176,7 @@ fn the_out_word_is_at_the_offset_the_block_names() {
     assert_eq!(&bytes[SPAWN_REQ_DOMAIN_CAP_OFFSET..SPAWN_REQ_DOMAIN_CAP_OFFSET + 4], &0xABCDu32.to_ne_bytes());
 }
 
-/// **`SYS_ALERT` takes a Domain handle with `WRITE` and nothing else:** a
+/// **`SYS_STOP` takes a Domain handle with `WRITE` and nothing else:** a
 /// read-only handle is `CapPerms`, a word that is no handle of the caller's
 /// is `CapStale`, a Domain that ended is `CapStale`, and the caller's own
 /// Domain is `Invalid`. Without DOMAIN_CAP the call is `Unsupported`.

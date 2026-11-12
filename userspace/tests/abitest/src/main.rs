@@ -2996,13 +2996,15 @@ fn check_user_shell_calls_refuse() {
     );
     // 611: a task id is no Domain handle, a task that is not a descendant (TID
     // 1, a kernel task) is given none, and an unknown `how`.
-    expect_true(b"task_kill(a TID) -> refused: it is no handle", issue_nr4(9, me, 1, 2, 0) < 0);
+    expect_true(b"stop(a TID) -> refused: it is no handle", issue_nr4(9, me, 1, 2, 0) < 0);
     // The op is the Linux personality's: ESRCH with it, EINVAL without.
     let child_cap = sys::domain_child_cap(1);
     expect_true(b"domain_child_cap(tid 1, not a descendant) -> ESRCH, or EINVAL without the personality",
                 child_cap == ESRCH || child_cap == EINVAL);
-    expect_eq(b"task_kill(how=3) -> EINVAL", issue_nr4(9, 1, 3, 2, 0), EINVAL);
-    expect_eq(b"task_kill(signo=0) -> EINVAL", issue_nr4(9, 1, 1, 0, 0), EINVAL);
+    expect_eq(b"stop(how=3) -> EINVAL", issue_nr4(9, 1, 3, 2, 0), EINVAL);
+    expect_eq(b"stop(reason=0) -> EINVAL", issue_nr4(9, 1, 1, 0, 0), EINVAL);
+    expect_eq(b"stop(a reason above the table) -> EINVAL",
+              issue_nr4(9, 1, 1, u64::from(sys::StopReason::LAST) + 1, 0), EINVAL);
     // 608: a request block of an unknown version, and an image this task holds
     // no launch grant for.
     let mut req = [0u8; 184];

@@ -801,6 +801,12 @@ mod handlers {
         include!("domain_cap.rs");
     }
 
+    #[cfg(test)]
+    mod stop_reason {
+        use super::*;
+        include!("stop_reason.rs");
+    }
+
     #[cfg(all(test, feature = "use-robot"))]
     mod ioring_ops_guards {
         use super::*;

@@ -80,7 +80,7 @@ mod tests {
         late_after: usize,
         /// Sleeping waits for a child (`wait_block`).
         blocks: usize,
-        /// `alert` calls (tid, how, signo).
+        /// `alert` calls (tid, how, the reason's word).
         alerts: Vec<(u32, u64, u32)>,
         /// The write ends of the model's pipes (a pipe's handles are otherwise alike).
         write_ends: Vec<u32>,
@@ -347,7 +347,7 @@ mod tests {
             self.0.borrow_mut().pi_unlocks.push(addr);
             0
         }
-        fn alert(&self, tid: u32, how: u64, signo: u32) -> i64 {
+        fn alert(&self, tid: u32, how: u64, reason: azos_abi::ushell::StopReason) -> i64 {
             let mut m = self.0.borrow_mut();
             if how != azos_abi::ushell::KILL_REQUEST && how != azos_abi::ushell::KILL_FORCE {
                 return -22;
@@ -355,7 +355,7 @@ mod tests {
             if !m.kids.contains(&tid) {
                 return -(azos_abi::error::Status::NoTask as i64);
             }
-            m.alerts.push((tid, how, signo));
+            m.alerts.push((tid, how, reason.word()));
             1
         }
         fn sigreturn_code(&self) -> u64 {
@@ -957,9 +957,26 @@ mod tests {
         assert_eq!(call(&r, nr::KILL, [77, 17, 0, 0, 0, 0]), 0);
         assert_eq!(call(&r, nr::KILL, [78, 17, 0, 0, 0, 0]), -le::ESRCH);
         assert_eq!(call(&r, nr::KILL, [78, 9, 0, 0, 0, 0]), -le::ESRCH);
-        assert_eq!(r.native().0.borrow().alerts, vec![(77, 2, 9), (77, 1, 15)]);
+        assert_eq!(r.native().0.borrow().alerts, vec![(77, 2, 1), (77, 1, 1)]);
         // A thread of another process: tgkill wants the same id twice.
         assert_eq!(call(&r, nr::TGKILL, [77, 78, 9, 0, 0, 0]), -le::ESRCH);
+    }
+
+    /// **A signal reaches the stop with one valid how and the reason of the
+    /// shared table:** `SIGKILL` forces, the others ask, and a signal other
+    /// than `SIGTERM`/`SIGKILL` rides in the reason's tag.
+    #[test]
+    fn kill_signals_reach_the_stop_with_one_how_and_the_tables_reason() {
+        use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST};
+        let r = rt();
+        r.native().0.borrow_mut().fork_result = 77;
+        r.native().0.borrow_mut().kids.push(77);
+        assert_eq!(call(&r, nr::CLONE, [17, 0, 0, 0, 0, 0]), 77);
+        let op = StopReason::OPERATOR;
+        for (sig, how, reason) in [(1, KILL_REQUEST, op.with_tag(1)), (2, KILL_REQUEST, op.with_tag(2)), (15, KILL_REQUEST, op), (9, KILL_FORCE, op)] {
+            assert_eq!(call(&r, nr::KILL, [77, sig, 0, 0, 0, 0]), 0, "kill({sig}) is accepted by the stop");
+            assert_eq!(r.native().0.borrow().alerts.last(), Some(&(77, how, reason.word())), "kill({sig})");
+        }
     }
 
     #[test]
@@ -971,7 +988,7 @@ mod tests {
         assert_eq!(call(&r, nr::CLONE, [17, 0, 0, 0, 0, 0]), 77);
         for (sig, how) in [(1, KILL_REQUEST), (2, KILL_REQUEST), (3, KILL_REQUEST), (15, KILL_REQUEST), (9, KILL_FORCE)] {
             assert_eq!(call(&r, nr::KILL, [77, sig, 0, 0, 0, 0]), 0, "kill({sig}) must be accepted by the alert");
-            assert_eq!(r.native().0.borrow().alerts.last(), Some(&(77, how, sig as u32)));
+            assert_eq!(r.native().0.borrow().alerts.last(), Some(&(77, how, lx::stop::reason_of(sig).word())));
         }
     }
 

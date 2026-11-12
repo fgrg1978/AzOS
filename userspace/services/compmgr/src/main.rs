@@ -53,8 +53,6 @@ use tree::{Event, EventKind, Host, Intensity, Row, Tree, DIR_MAX, MAX_COMPONENTS
 const POLL_NS: u64 = 20_000_000;
 /// The pause between two restarts of one component inside its window.
 const COOLDOWN_NS: u64 = 1_000_000_000;
-/// The signal number a forced stop carries (`SYS_ALERT` takes 1..=31).
-const SIGKILL: u8 = 9;
 /// The exit code when the plan cannot be read (sysexits `EX_NOINPUT`); a
 /// panic exits with 70.
 const NO_VIEW_EXIT: i32 = 66;
@@ -62,7 +60,7 @@ const NO_VIEW_EXIT: i32 = 66;
 const PATH_MAX: usize = tree::DIR_MAX + 1 + 12 + 1;
 
 /// The manager's kernel: the Domain handle of each child it started and has not
-/// seen end, by TID (`SYS_ALERT` stops a Domain, not a TID).
+/// seen end, by TID (`SYS_STOP` stops a Domain, not a TID).
 struct Kernel {
     /// `(tid, handle, the port reports its end)`.
     held: [(u32, Option<sys::Cap<sys::targets::Domain>>, bool); MAX_COMPONENTS],
@@ -213,11 +211,10 @@ impl Host for Kernel {
     }
 
     fn stop(&mut self, tid: u32) {
-        // A signal number of 0 is refused (`Invalid`) by `SYS_ALERT`, which
-        // left every stop of a dependent undelivered; 9 is what a forced
-        // stop is recorded as (exit code 137).
+        // The stop record names the manager's reason: a restart or a stop of a
+        // dependent is a supervisor's.
         if let Some((_, Some(handle), _)) = self.held.iter().find(|h| h.0 == tid) {
-            let _ = sys::domain::stop(handle, sys::domain::Stop::force(SIGKILL));
+            let _ = sys::domain::stop(handle, sys::domain::Stop::force(sys::StopReason::SUPERVISOR));
         }
     }
 

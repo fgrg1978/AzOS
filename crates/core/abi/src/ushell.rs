@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The user shell's ABI: the `SYS_SPAWN_EX` request block,
 //! the startup block a spawned child receives, and the flag values of
-//! `LOG_CONSOLE_WAIT` and `SYS_ALERT`.
+//! `LOG_CONSOLE_WAIT` and `SYS_STOP`.
 //!
 //! Everything here is little-endian `repr(C)` with its size and offsets
 //! asserted below, and pure: the kernel builds a startup block with
@@ -18,7 +18,7 @@
 pub const SPAWN_REQ_VERSION: u32 = 3;
 
 /// `SpawnReq::flags`: when the caller exits, the kernel force-stops this child
-/// (signal 1) by the same path `SYS_ALERT` takes.
+/// ([`StopReason::PARENT_ENDED`]) by the same path `SYS_STOP` takes.
 pub const SPAWN_F_DIE_WITH_PARENT: u32 = 1;
 /// `SpawnReq::flags`: reserved for mapping the per-task vDSO page
 /// (the stop word) before release. Not implemented: refused with `Invalid`.
@@ -447,16 +447,78 @@ pub fn layout_startup(
 /// `LOG_CONSOLE_WAIT` timeout: wait with no deadline.
 pub const CONSOLE_WAIT_FOREVER: u64 = u64::MAX;
 
-// ── SYS_ALERT ─────────────────────────────────────────────────────
+// ── SYS_STOP ──────────────────────────────────────────────────────
 
 /// `how`: ask the target to stop. Its interruptible waits end with `Interrupted`.
 pub const KILL_REQUEST: u64 = 1;
-/// `how`: stop the target at its next return to user mode (or wake), with
-/// exit code `128 + signo`.
+/// `how`: stop the target at its next return to user mode (or wake). It ends
+/// with the exit note `Stopped { forced, reason }`.
 pub const KILL_FORCE: u64 = 2;
 /// `flags`: the target and every descendant.
 pub const KILL_SUBTREE: u64 = 1;
 /// The parent chain a caller is looked for in, at most this many steps up.
 pub const KILL_MAX_ANCESTRY: usize = 8;
-/// Highest `signo`.
-pub const KILL_SIGNO_MAX: u64 = 31;
+
+/// Why a task is asked to stop: `SYS_STOP`'s `a2`, kept in the target's stop
+/// record and in the exit note a forced stop ends it with. Bits 0..16 are a
+/// reason of the native table (1..=[`StopReason::LAST`]), bits 16..24 a tag
+/// the caller chooses (the Linux personality puts the signal number there);
+/// a word with anything else is refused.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StopReason(u32);
+
+impl StopReason {
+    /// Someone at a console or a shell asked (`stop`, `^C`).
+    pub const OPERATOR: Self = Self(1);
+    /// A supervisor ends a component to restart or replace it.
+    pub const SUPERVISOR: Self = Self(2);
+    /// The system is going down.
+    pub const SHUTDOWN: Self = Self(3);
+    /// The task's parent ended and the task was started to die with it.
+    pub const PARENT_ENDED: Self = Self(4);
+    /// A grace period ran out; the original reason rides in the tag.
+    pub const DEADLINE: Self = Self(5);
+    /// The task held a resource it had to give back.
+    pub const RESOURCE: Self = Self(6);
+    /// A test ended it.
+    pub const TEST: Self = Self(7);
+    /// The highest reason of the table.
+    pub const LAST: u16 = 7;
+
+    const TAG_SHIFT: u32 = 16;
+
+    /// The same reason with `tag` in its tag byte.
+    #[inline(always)]
+    pub const fn with_tag(self, tag: u8) -> Self {
+        Self(self.0 & 0xffff | (tag as u32) << Self::TAG_SHIFT)
+    }
+
+    /// The reason of the table.
+    #[inline(always)]
+    pub const fn code(self) -> u16 {
+        self.0 as u16
+    }
+
+    /// The caller's tag (0: none).
+    #[inline(always)]
+    pub const fn tag(self) -> u8 {
+        (self.0 >> Self::TAG_SHIFT) as u8
+    }
+
+    /// The word `SYS_STOP` takes.
+    #[inline(always)]
+    pub const fn word(self) -> u32 {
+        self.0
+    }
+
+    /// The reason a `SYS_STOP` word names: `None` for a reason outside the
+    /// table or a bit above the tag.
+    pub const fn from_word(w: u64) -> Option<Self> {
+        let code = w & 0xffff;
+        if w >> 24 != 0 || code == 0 || code > Self::LAST as u64 {
+            return None;
+        }
+        Some(Self(w as u32))
+    }
+}

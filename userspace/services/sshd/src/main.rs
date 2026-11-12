@@ -182,8 +182,6 @@ const O_WRONLY: u64 = 1;
 const O_CREAT: u64 = 0x40;
 const O_TRUNC: u64 = 0x200;
 const O_APPEND: u64 = 0x400;
-/// `SIGINT`, the signal a stop request carries.
-const SIGINT: u64 = 2;
 
 fn put(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
@@ -517,7 +515,7 @@ struct Spawner {
     /// The kernel's `keys` endpoint, which arms the grant to start a command as the user.
     keys: u32,
     tid: u32,
-    /// The command's Domain handle (`SYS_ALERT` stops a Domain), closed once
+    /// The command's Domain handle (`SYS_STOP` stops a Domain), closed once
     /// the command is over; 0 for none.
     domain: u32,
     /// The pipe ends this task keeps: the command's stdin (write) and
@@ -711,7 +709,7 @@ impl Runner for Spawner {
     fn stop(&mut self, force: bool) {
         if self.tid != 0 && self.status.is_none() {
             let how = if force { sys::KILL_FORCE } else { sys::KILL_REQUEST };
-            let _ = sys::domain_alert(self.domain, how, SIGINT, sys::KILL_SUBTREE);
+            let _ = sys::domain_stop(self.domain, how, sys::StopReason::OPERATOR, sys::KILL_SUBTREE);
         }
     }
 }

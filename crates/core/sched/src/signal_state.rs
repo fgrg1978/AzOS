@@ -285,7 +285,7 @@ fn post_one_between(tid: u32, sig: u32, sender: u32, process: Option<u32>, betwe
         return Posted::Discarded;
     }
     if sig == SIGKILL {
-        return if super::task_stop(tid, true, SIGKILL as u8) { Posted::Killed } else { Posted::NotLinux };
+        return if super::task_stop(tid, true, azos_linux_abi::stop::reason_of(SIGKILL as u64)) { Posted::Killed } else { Posted::NotLinux };
     }
     {
         // Preemption off for the window: [`quiesce`] spins until it closes,
@@ -461,6 +461,9 @@ static SIGNALLED: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TAS
 /// carries the process's end (the first mark wins, as the group's exit code
 /// does).
 pub fn mark_current_signalled(sig: u32) {
+    if !azos_limits::LINUX_ABI {
+        return;
+    }
     let Some(idx) = current_slot() else { return };
     let _ = SIGNALLED[idx].compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire);
     let lead = crate::group::lead_of_idx(idx);

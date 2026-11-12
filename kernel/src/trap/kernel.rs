@@ -505,7 +505,7 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
 
     #[cfg_attr(not(feature = "linux-abi"), allow(unused_variables))]
     fn user_return_work(frame: &mut F) {
-        // A task told to stop (`SYS_ALERT` force) that computes
+        // A task told to stop (`SYS_STOP` force) that computes
         // without a syscall ends here, a safe point: it holds no kernel lock
         // and no console. One load when no forced stop is pending anywhere.
         if azos_sched::scheduler::forced_stop_pending() {

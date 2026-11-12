@@ -2561,7 +2561,7 @@ pub fn thread_create_impl(
     crate::group::set_clear_tid(child_idx, ctid);
     let refused = !before_release(child) || unlisted;
     if refused {
-        crate::scheduler::task_stop(child, true, 9);
+        crate::scheduler::task_stop(child, true, azos_abi::ushell::StopReason::RESOURCE);
     }
     crate::fp::fork_copy(child_idx);
     crate::foreign::inherit_from_current(child_idx);

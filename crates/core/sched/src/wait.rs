@@ -85,7 +85,7 @@ pub fn task_block_outcome(reason: WaitReason) -> BlockOutcome {
 }
 
 /// [`task_block_outcome`] for a wait a task makes in a syscall of its own:
-/// with a forced stop (`SYS_ALERT` force) pending for the caller it does
+/// with a forced stop (`SYS_STOP` force) pending for the caller it does
 /// not block at all and answers [`BlockOutcome::Refused`], which every caller
 /// already turns into "withdraw and return". The syscall then returns, and
 /// the task ends at its next syscall (its filter is empty) or tick.

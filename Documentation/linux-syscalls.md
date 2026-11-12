@@ -35,9 +35,9 @@ Class: `needed` is answered in full for what the measured binaries ask of it; `d
 | 113 | `clock_gettime` | deferred | none | Read from the vDSO clock; no native call. |
 | 123 | `sched_getaffinity` | deferred | none | One CPU, the one the task runs on; another task's is answered only when the caller may signal it. |
 | 124 | `sched_yield` | needed | `SYS_YIELD` |  |
-| 129 | `kill` | needed | `SYS_ALERT` | A signal to another task is the native stop call's authority (the caller's ancestry); a signal to itself reaches nothing. |
-| 130 | `tkill` | needed | `SYS_ALERT` |  |
-| 131 | `tgkill` | needed | `SYS_ALERT` |  |
+| 129 | `kill` | needed | `SYS_STOP` | A signal to another task is the native stop call's authority (the caller's ancestry); a signal to itself reaches nothing. |
+| 130 | `tkill` | needed | `SYS_STOP` |  |
+| 131 | `tgkill` | needed | `SYS_STOP` |  |
 | 132 | `sigaltstack` | deferred | none | Only `SS_DISABLE` is answered: no alternate stack. |
 | 133 | `rt_sigsuspend` | needed | `SYS_SLEEP_UNTIL` | Waits as `nanosleep` does, until a signal is delivered. |
 | 134 | `rt_sigaction` | needed | none |  |

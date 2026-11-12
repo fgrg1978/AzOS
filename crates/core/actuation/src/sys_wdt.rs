@@ -99,7 +99,7 @@ fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
             // A forced stop wakes the culprit out of its wait and ends it at its
             // next syscall or return to user mode: a ring-3 task. A kernel task
             // has neither, so it is left as it is.
-            Some(tid) if azos_sched::tid_holds_address_space(tid) && azos_sched::scheduler::task_stop(tid, true, 9) => {
+            Some(tid) if azos_sched::tid_holds_address_space(tid) && azos_sched::scheduler::task_stop(tid, true, azos_sched::scheduler::StopReason::SUPERVISOR) => {
                 HungAction::Restart
             }
             _ => HungAction::None,

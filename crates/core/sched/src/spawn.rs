@@ -214,12 +214,12 @@ pub fn write_linux_stack_into(
     Some(sp)
 }
 
-/// Release `child` so that it ends before running a user instruction, with
-/// exit code `128 + 9`: a spawn that failed after the child existed
+/// Release `child` so that it ends before running a user instruction, stopped
+/// by force: a spawn that failed after the child existed
 /// (the move list). It goes through the normal exit path, so
 /// whatever it was given is released.
 pub fn spawn_abort(child: SpawnPrepared) -> bool {
-    crate::scheduler::task_stop(child.tid, true, 9);
+    crate::scheduler::task_stop(child.tid, true, azos_abi::ushell::StopReason::RESOURCE);
     spawn_release(child)
 }
 
