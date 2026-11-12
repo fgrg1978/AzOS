@@ -20,9 +20,10 @@ root public key (ROOT_PUBKEY_PATH, tools/keys/root_pub.bin): it signs records an
 nothing else, and is kept offline, apart from the update key. `--seq` is the last record's number plus one (the device's
 `ota keys` prints it); `--key` is the raw public key file of the key added or
 revoked. The record file goes to the device (`ota keys apply <path>` on the
-recovery console), which appends it to /KEYSET.REC. ROTATE retires every key
+recovery console), which writes the chain and the record whole to whichever of
+/KEYSET.A and /KEYSET.B it is not running on. ROTATE retires every key
 below its epoch: re-sign the recovery slot first (see
-Documentation/design/key-rotation.md). Try it with tools/keys/test_root_priv.bin (tools/sign/gen_test_root_key.py);
+Documentation/design/key-rotation.md). Try it with tools/keys/test_root_priv.bin (tools/sign/gen_test_key.py);
 a production root is made and kept by its owner, never in this tree.
 """
 

@@ -6,8 +6,8 @@
 //! (replay, apply, the chain's bound) is `trust.rs`; the design is
 //! `Documentation/design/key-rotation.md`.
 //!
-//! The chain is `/KEYSET.REC` at the volume root: the records applied, back to
-//! back. The boot replays it ([`key_set_load`]) before anything is verified; a
+//! The chain is the records applied, back to back, in two mirrors at the volume
+//! root, `/KEYSET.A` and `/KEYSET.B`. The boot replays it ([`key_set_load`]) before anything is verified; a
 //! record applied later ([`key_set_apply`]) is checked against the set in force,
 //! written to the mirror of the chain that was not kept, then raises BOOTMETA's `min_key_epoch` and `min_key_seq`, in that order:
 //! a cut leaves the chain ahead of the floor, never the floor ahead of the chain.

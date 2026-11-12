@@ -176,8 +176,9 @@ get an old key back.
   changed. A revoked key therefore still signs microcode a booting unit accepts
   until the unit is reflashed or the embedded key is replaced; it is reported, not stopped.
 * The ring-3 stager (`pkgd`) verifies bundles with its own embedded key, not the
-  set. After a rotation `pkg update` stages nothing signed by the new key; the
-  kernel's switch, which does follow the set, is the gate. Giving pkgd the set
+  set. After a rotation `pkg update` stages nothing signed by the new key, and
+  still stages a bundle signed by the retired one; the kernel's switch, which
+  does follow the set, is the gate and refuses it. Giving pkgd the set
   needs the update anchor, the root and the BOOTMETA floors in ring 3 (or a
   read-only interface of the kernel): not done.
 * The genesis value binds the embedded key and the root key, not a per-device id: two units
@@ -219,4 +220,7 @@ device does with it, with rotation off (the default `cargo test`: the chain is
 ignored and a record refused) and on (`--features key-rotation`: the chain leads
 to the set and BOOTMETA's floor holds when it is cut), and the update stager
 takes the set. The kernel with the feature on type-checks on every ISA (a gate
-row each); it has not been booted with it on.
+row each). It boots with it on (`<isa>: key set chain, cut chain refused`,
+riscv64 and aarch64): a two-record chain on the volume is replayed and BOOTMETA
+holds `min_key_seq=2`; the chain cut to one record is then said to be shorter than
+BOOTMETA remembers and nothing more is applied.

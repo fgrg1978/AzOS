@@ -120,8 +120,9 @@ config KEY_ROTATION
       longer trusts is reported and recorded, not stopped: a retired key still
       signs microcode a booting unit applies until it is reflashed. The ring-3 stager
       (pkgd, `pkg update`) verifies update bundles with its own embedded key,
-      not the set: after a rotation it stages nothing signed by the new key
-      (the kernel's switch is the gate that matters and does follow the set); the topology, package and index keys are
+      not the set: after a rotation it stages nothing signed by the new key,
+      and still stages a bundle signed by the retired one, which the kernel's
+      switch (it follows the set) then refuses; the topology, package and index keys are
       separate. The recovery slot is signed by the key it was flashed with:
       re-sign it before raising the floor above that key's epoch.
       The release builds of the presets whose units sit in a fleet or out of
