@@ -920,17 +920,19 @@ fn a_domain_bind_reports_the_domains_end_once_and_follows_its_handle() {
     assert_eq!(bind(dom, 0xD0), 0);
     assert_eq!(port_poll_ref(r), Err(azos_ipc::port::PortCapError::Empty), "it lives");
     assert!(domain::join(cd));
-    domain::end_member(cd, 9);
+    let last = domain::depart(cd);
+    domain::end_member(cd, last, 9);
     assert_eq!(port_poll_ref(r), Err(azos_ipc::port::PortCapError::Empty), "a thread's exit is not the Domain's end");
-    assert!(!domain::leave(cd));
-    domain::end_member(cd, 3);
+    assert!(!domain::leave_departed(cd));
+    let last = domain::depart(cd);
+    domain::end_member(cd, last, 3);
     let e = port_poll_ref(r).expect("the end");
     assert_eq!(
         (e.source_type, e.key, e.source_id, e.code),
         (azos_ipc::port::PORT_EVENT_SOURCE_GONE, 0xD0, 3, Errno::EPEERDIED as u16)
     );
     assert_eq!(port_poll_ref(r), Err(azos_ipc::port::PortCapError::Empty), "once");
-    assert!(domain::leave(cd));
+    assert!(domain::leave_departed(cd));
     assert_eq!(bind(dom, 0xD1), errno(Errno::ECAPSTALE), "a handle to an ended Domain");
 
     // Removal by key (the handle's revoke is `ipc-tests`: the capability event
@@ -940,7 +942,7 @@ fn a_domain_bind_reports_the_domains_end_once_and_follows_its_handle() {
     let remove = PORT_SRC_DOMAIN | PORT_BIND_F_REMOVE;
     assert_eq!(sys_port_bind_typed(port, remove, 0, 0xE2, 0), 0);
     assert_eq!(sys_port_bind_typed(port, remove, 0, 0xE2, 0), errno(Errno::ENOENT));
-    domain::end_member(d2, 1);
+    domain::end_member(d2, true, 1);
     domain::leave(d2);
     assert_eq!(port_poll_ref(r), Err(azos_ipc::port::PortCapError::Empty), "a removed binding is silent");
 }

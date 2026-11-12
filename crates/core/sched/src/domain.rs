@@ -330,6 +330,8 @@ struct Domain {
     gen: AtomicU32,
     /// Live members; 0 = free.
     live: AtomicU32,
+    /// Members counted out by [`depart`] that have not [`leave`]n yet.
+    departing: AtomicU32,
     /// The frame budget: atomic, shared by every hart that charges the Domain.
     budget: PageBudget,
     /// The kernel-memory ledger: atomic, shared like `budget`.
@@ -393,6 +395,7 @@ impl Domain {
         Self {
             gen: AtomicU32::new(0),
             live: AtomicU32::new(0),
+            departing: AtomicU32::new(0),
             budget: PageBudget::new(),
             kmem: KmemBudget::new(),
             parent: AtomicU32::new(NONE),
@@ -567,6 +570,7 @@ pub fn create_child(parent: Key) -> Option<Key> {
         d.page_cap.store(0, Ordering::Relaxed);
         d.exit.store(0, Ordering::Relaxed);
         d.ended.store(false, Ordering::Relaxed);
+        d.departing.store(0, Ordering::Relaxed);
         d.parent.store(NONE, Ordering::Relaxed);
         d.depth.store(0, Ordering::Relaxed);
         if let Some(p) = get(parent) {
@@ -592,25 +596,41 @@ pub fn create_child(parent: Key) -> Option<Key> {
 }
 
 /// One more member in the domain `key` names (`thread_create`). `false`,
-/// nothing changed, when the key names no live domain.
+/// nothing changed, when the key names no live domain, or one whose every
+/// member is exiting ([`depart`]): its last member has been told it is the
+/// last, and its table and references are going.
 pub fn join(key: Key) -> bool {
     let _g = LIFECYCLE.lock();
     match get(key) {
-        Some(d) => {
+        Some(d) if d.departing.load(Ordering::Relaxed) < d.live.load(Ordering::Relaxed) => {
             d.live.fetch_add(1, Ordering::AcqRel);
             true
         }
-        None => false,
+        _ => false,
     }
 }
 
-/// A member of the domain `key` names has gone. `true` when it was the last:
+/// A member of the domain `key` names has gone without an exit (a creation
+/// refused, a swap's successor leaving its own). `true` when it was the last:
 /// the domain is then free and `key` names none. A key that names no live
 /// domain changes nothing and answers `false`.
 pub fn leave(key: Key) -> bool {
+    leave_as(key, false)
+}
+
+/// [`leave`] for a member whose exit counted it out first ([`depart`]).
+pub fn leave_departed(key: Key) -> bool {
+    leave_as(key, true)
+}
+
+fn leave_as(key: Key, departed: bool) -> bool {
     let _g = LIFECYCLE.lock();
     match get(key) {
         Some(d) => {
+            if departed {
+                let n = d.departing.load(Ordering::Relaxed);
+                d.departing.store(n.saturating_sub(1), Ordering::Relaxed);
+            }
             if d.live.load(Ordering::Relaxed) == 1 {
                 // Before the Domain is marked free, so a walk never sees a
                 // child whose limits are not yet its own.
@@ -660,15 +680,39 @@ pub fn set_death_hook(f: fn(Key, i32)) {
     DEATH_HOOK.set(f);
 }
 
+/// A member of the Domain `key` names begins its exit, before anything of it
+/// is released: it is counted out, and the answer is whether every member now
+/// is. Taken under [`LIFECYCLE`] with the count, so of members exiting at once
+/// on several harts exactly one is told it is the last, and whatever goes with
+/// the last member (the capability table, the MemObj references, the death
+/// notice) goes once. Its [`leave`] says it departed. A key that names no live
+/// Domain answers `true`: nobody shares it.
+///
+/// Canary `domain-last-member-snapshot-canary`: the answer is the member count
+/// as read (`live == 1`), so two members exiting together are both told
+/// another remains.
+pub fn depart(key: Key) -> bool {
+    let _g = LIFECYCLE.lock();
+    let Some(d) = get(key) else { return true };
+    let live = d.live.load(Ordering::Relaxed);
+    let out = d.departing.load(Ordering::Relaxed) + 1;
+    d.departing.store(out, Ordering::Relaxed);
+    if cfg!(feature = "domain-last-member-snapshot-canary") {
+        return live == 1;
+    }
+    out >= live
+}
+
 /// A member of the Domain `key` names is exiting with exit code `code`, in its
-/// own context (the exit path, before its slot is reaped). When it is the last
-/// member, the Domain's end is told to the [`DEATH_HOOK`], once, and the code is
-/// kept for [`exit_code`]; a thread that exits while others remain tells
-/// nobody. Canary `death-notice-on-thread-exit-canary`: every member's exit tells.
-pub fn end_member(key: Key, code: i32) {
+/// own context (the exit path, before its slot is reaped); `last` is what its
+/// [`depart`] answered. For the last member the Domain's end is told to the
+/// [`DEATH_HOOK`], once, and the code is kept for [`exit_code`]; a member that
+/// exits while others remain tells nobody. Canary
+/// `death-notice-on-thread-exit-canary`: every member's exit tells.
+pub fn end_member(key: Key, last: bool, code: i32) {
     let Some(d) = get(key) else { return };
     let every_exit = cfg!(feature = "death-notice-on-thread-exit-canary");
-    if !every_exit && (d.live.load(Ordering::Acquire) != 1 || d.ended.load(Ordering::Acquire)) {
+    if !every_exit && (!last || d.ended.load(Ordering::Acquire)) {
         return;
     }
     d.exit.store(code, Ordering::Relaxed);

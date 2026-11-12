@@ -55,6 +55,8 @@ domain-cap-no-gen-check-canary = []
 narrow-widens-canary = []
 # Gate canary (sched-wake-tests `domain_death`): every member's exit tells the death hook (`end_member`), not only the last member's.
 death-notice-on-thread-exit-canary = []
+# Gate canary (sched-wake-tests `domain_death`): the last member is the one that reads `live == 1` (`depart`), so two members exiting together are both told another remains.
+domain-last-member-snapshot-canary = []
 # `timer_heap.rs` (pulled by path): every slot gets one rank.
 timer-rank-canary = []
 # `domain::leave` gives a dead Domain's growth back to the pool (`PageBudget::release_growth`); the canary keeps it.

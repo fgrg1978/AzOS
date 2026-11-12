@@ -249,9 +249,15 @@ pub fn task_domain(idx: usize) -> crate::domain::Key {
 }
 
 /// Does live task `tid` share its domain with another task? Its capability
-/// table is then the domain's, and its exit must not release it.
+/// table is then the domain's, and its exit must not release it. For a task
+/// that is exiting, the answer its exit was given when it counted itself out
+/// (`crate::domain::depart`), so of members exiting at once exactly one is
+/// unshared.
 pub fn domain_shared(tid: u32) -> bool {
-    idx_for_tid(tid).is_some_and(|idx| crate::domain::shared(task_domain(idx)))
+    idx_for_tid(tid).is_some_and(|idx| match DOMAIN_DEPART[idx].load(Ordering::Acquire) {
+        DEPART_NONE => crate::domain::shared(task_domain(idx)),
+        d => d == DEPART_SHARED,
+    })
 }
 
 /// Live-update swap (handover Level 1): task `tid` leaves its own domain for

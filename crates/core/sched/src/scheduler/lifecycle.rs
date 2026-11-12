@@ -1624,6 +1624,7 @@ fn robust_list_exit(idx: usize, tid: u32, proc_id: u32) {
 /// [`group_exit`]). Never returns.
 unsafe fn member_exit(idx: usize, tid: u32, lead: u32, code: i32) -> ! {
     TASK_EXITING[idx].store(true, Ordering::Release);
+    let last = depart_domain(idx);
     robust_list_exit(idx, tid, lead);
     clear_tid_word(idx, lead);
     TASK_EXIT_CODE[idx].store(code, Ordering::Relaxed);
@@ -1632,7 +1633,7 @@ unsafe fn member_exit(idx: usize, tid: u32, lead: u32, code: i32) -> ! {
             f(tid);
         }
     }
-    crate::domain::end_member(task_domain(idx), code);
+    crate::domain::end_member(task_domain(idx), last, code);
     // Off the shared root, never destroying it: a slot reused with
     // `aspace` still set would tear the group's address space down
     // (K-C22(B)).
@@ -1664,7 +1665,7 @@ unsafe fn member_exit(idx: usize, tid: u32, lead: u32, code: i32) -> ! {
     }
     // D2: out of the domain BEFORE the leader can learn it is alone, so its
     // exit finds the domain unshared and takes the capability table with it.
-    crate::domain::leave(task_mut(idx).take_domain());
+    leave_domain(idx);
     let _ = crate::group::member_gone(lead, tid);
     wake_task_by_tid(lead, &|r| matches!(r, WaitReason::Timer(_)));
     // the wait graph forgets the task here, with interrupts on.
@@ -1746,6 +1747,7 @@ pub fn task_exit_with_code(code: i32) -> ! {
             );
             TASK_EXITING[idx].store(true, Ordering::Release);
         }
+        let last = idx != usize::MAX && depart_domain(idx);
         // Give back the row instance this task held,
         // BEFORE the exit notice: a parent woken by `note_exit` may spawn
         // again at once, and must find the count already returned.
@@ -1836,7 +1838,7 @@ pub fn task_exit_with_code(code: i32) -> ! {
             // The process's end is told to the ports bound to its Domain after its
             // exit notice, so a watcher that wakes finds the exit to reap, and in
             // the task's own context (a wake is not safe where the slot is reaped).
-            crate::domain::end_member(task_domain(idx), code);
+            crate::domain::end_member(task_domain(idx), last, code);
 
             // the wait graph forgets the task here, with interrupts on.
             classes::on_task_exit(idx);
@@ -2436,6 +2438,31 @@ pub(super) static PARENT_TID: [core::sync::atomic::AtomicU32; MAX_TASKS] =
 /// paired with `Acquire`.
 pub(super) static TASK_EXITING: [core::sync::atomic::AtomicBool; MAX_TASKS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; MAX_TASKS];
+
+/// What the exit of the task in this slot was told when it counted itself out
+/// of its Domain ([`crate::domain::depart`]): one answer per exit, read by
+/// everything that goes with the Domain's last member (`domain_shared`, the
+/// death notice) and given back at its `leave`.
+pub(super) static DOMAIN_DEPART: [core::sync::atomic::AtomicU8; MAX_TASKS] =
+    [const { core::sync::atomic::AtomicU8::new(DEPART_NONE) }; MAX_TASKS];
+pub(super) const DEPART_NONE: u8 = 0;
+pub(super) const DEPART_SHARED: u8 = 1;
+pub(super) const DEPART_LAST: u8 = 2;
+
+/// Count the exiting task in slot `idx` out of its Domain, before its exit
+/// hook: `true` when it is the Domain's last member.
+fn depart_domain(idx: usize) -> bool {
+    let last = crate::domain::depart(task_domain(idx));
+    DOMAIN_DEPART[idx].store(if last { DEPART_LAST } else { DEPART_SHARED }, Ordering::Release);
+    last
+}
+
+/// The exiting task in slot `idx` leaves its Domain (it departed first).
+fn leave_domain(idx: usize) {
+    DOMAIN_DEPART[idx].store(DEPART_NONE, Ordering::Release);
+    // SAFETY: the exiting task's own slot.
+    crate::domain::leave_departed(unsafe { task_mut(idx) }.take_domain());
+}
 
 /// The code the task in this slot is exiting with, stored by
 /// [`task_exit_with_code`] before the exit hook runs, so the hook (a
@@ -3826,7 +3853,9 @@ pub(super) unsafe fn reap_zombie_on_switch(old_idx: usize) {
     view_note(old_idx);
     // D2: the task's place in its domain ends with its slot (a thread left
     // it already, in `member_exit`); the last one out frees the domain.
-    crate::domain::leave(old.take_domain());
+    let departed = DOMAIN_DEPART[old_idx].swap(DEPART_NONE, Ordering::AcqRel) != DEPART_NONE;
+    let key = old.take_domain();
+    if departed { crate::domain::leave_departed(key) } else { crate::domain::leave(key) };
     // Sentinel protocol (see alloc_slot): unpublish, fence, clear the
     // tid, so a dead TID can never be matched against this slot's
     // next occupant by the lock-free `idx_for_tid` scan.

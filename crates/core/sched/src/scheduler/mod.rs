@@ -2119,6 +2119,7 @@ unsafe fn alloc_slot() -> Option<usize> {
             // fence as the tid clear, before `TASK_VALID` publishes the
             // slot.
             TASK_EXITING[i].store(false, Ordering::Relaxed);
+            DOMAIN_DEPART[i].store(DEPART_NONE, Ordering::Relaxed);
             SUBREAPER[i].store(false, Ordering::Relaxed);
             EXIT_REPARENTS[i].store(false, Ordering::Relaxed);
             // A forced stop its previous occupant left counted is settled.
