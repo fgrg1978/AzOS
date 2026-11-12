@@ -13478,6 +13478,22 @@ host_job host_canary_row "vmmd: control ceiling canary" vmmd-tests canary-ctl-no
     a_guest_cannot_be_given_more_than_its_row_declares
 host_job host_canary_row "vmmd: control image name canary" vmmd-tests canary-ctl-image-unchecked \
     an_image_name_that_climbs_or_is_absolute_is_refused_before_the_host_sees_it
+# One pass of the device models is bounded, a request's length fits its used entry,
+# the models see the guest's memory and a missing backend has no window.
+host_job host_canary_row "vmmd: console pass bytes canary" vmmd-tests canary-vmmd-pass-unbounded \
+    a_console_chain_aliasing_ram_is_sent_a_bounded_piece_per_pass
+host_job host_canary_row "vmmd: console pass chains canary" vmmd-tests canary-vmmd-pass-unbounded \
+    a_console_pass_ends_when_the_ring_has_been_served_once
+host_job host_canary_row "vmmd: block pass chains canary" vmmd-tests canary-vmmd-pass-unbounded \
+    a_block_pass_ends_when_the_ring_has_been_served_once
+host_job host_canary_row "vmmd: flush pacing canary" vmmd-tests canary-flush-unmetered \
+    a_flush_storm_is_paced_at_one_fsync_per_pass
+host_job host_canary_row "vmmd: used length canary" vmmd-tests canary-blk-len-truncates \
+    a_request_longer_than_the_used_length_can_say_is_refused
+host_job host_canary_row "vmmd: limited view canary" vmmd-tests canary-vmmd-limited-unbounded \
+    a_queue_past_the_guests_memory_is_not_ready_through_the_limited_view
+host_job host_canary_row "vmmd: window without model canary" vmmd-tests canary-vmmd-window-without-model \
+    a_row_backend_with_no_model_gets_no_window
 # The hypervisor core (tests/host/hv-tests): a vCPU never runs on a real-time
 # hart, a failed stage-2 map leaves nothing mapped, and the envelope's ceiling
 # on a guest's reach holds.

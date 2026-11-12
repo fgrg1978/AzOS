@@ -154,7 +154,21 @@ impl<S: BlockStore, L: Link, T: Term> Machine<S, L, T> {
     /// Windows to register with the VM: `(base, len, device index)`, for the
     /// devices of the row vmmd has a model for.
     pub fn windows(&self) -> impl Iterator<Item = (u64, u64, usize)> + '_ {
-        (0..MAX_DEVICES).filter(|&i| self.kinds[i].is_some()).map(|i| (window_base(i), WINDOW, i))
+        (0..MAX_DEVICES).filter(|&i| self.has_model(i)).map(|i| (window_base(i), WINDOW, i))
+    }
+
+    /// Does device `i` have a model instance behind its row? A blk row whose
+    /// disk file is missing has none and reads as an empty bus.
+    fn has_model(&self, i: usize) -> bool {
+        if cfg!(feature = "canary-vmmd-window-without-model") {
+            return self.kinds[i].is_some();
+        }
+        match self.kinds[i] {
+            Some(Kind::Console) => self.console.is_some(),
+            Some(Kind::Blk) => self.blk.is_some(),
+            Some(Kind::Net) => self.net.is_some(),
+            None => false,
+        }
     }
 
     fn locate(&self, gpa: u64) -> Option<(usize, u64)> {

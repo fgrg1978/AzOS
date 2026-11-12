@@ -36,6 +36,11 @@ canary-term-unlimited = []
 canary-elf-no-bounds = []
 canary-ctl-no-ceiling = []
 canary-ctl-image-unchecked = []
+canary-vmmd-pass-unbounded = []
+canary-flush-unmetered = []
+canary-blk-len-truncates = []
+canary-vmmd-window-without-model = []
+canary-vmmd-limited-unbounded = []
 
 [profile.release]
 opt-level = "s"

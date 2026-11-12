@@ -26,8 +26,16 @@
 
 use crate::guest::GuestMem;
 use crate::mmio::{Device, MAX_QUEUES};
-use crate::virtq::{Virtq, VqError};
+use crate::virtq::{Chain, Virtq, VqError};
 use azos_virtio_proto::{feature, VIRTIO_DEV_CONSOLE};
+
+/// Bytes one pass takes from the guest's chains. A chain may name up to
+/// `MAX_CHAIN` descriptors that alias all of RAM, so what a chain holds is not
+/// bounded by anything the guest has to pay for; the pass is. The console's
+/// token bucket keeps 2 KiB at a time, so a pass loses nothing the bucket would
+/// have kept. A chain that is not finished is parked and the loop comes back
+/// for it ([`Device::busy`]).
+pub const TX_PASS_BYTES: u64 = 32 * 1024;
 
 /// Bytes of a guest's write handed to the term at a time.
 const CHUNK: usize = 256;
@@ -191,6 +199,10 @@ pub struct Console<T: Term> {
     pend: [u8; CHUNK],
     pend_len: usize,
     pend_off: usize,
+    /// The chain being transmitted across passes and how far it got.
+    tx: Option<(Chain, u64)>,
+    /// A pass stopped at its budget with work possibly left.
+    more: bool,
     /// Bytes the guest wrote.
     pub out_bytes: u64,
     /// Bytes delivered to the guest.
@@ -199,21 +211,49 @@ pub struct Console<T: Term> {
 
 impl<T: Term> Console<T> {
     pub fn new(term: T) -> Self {
-        Console { term, pend: [0; CHUNK], pend_len: 0, pend_off: 0, out_bytes: 0, in_bytes: 0 }
+        Console { term, pend: [0; CHUNK], pend_len: 0, pend_off: 0, tx: None, more: false, out_bytes: 0, in_bytes: 0 }
     }
 
     fn transmit(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError> {
         let mut any = false;
         let mut buf = [0u8; CHUNK];
-        while let Some(chain) = vqs[1].pop(mem)? {
+        // A queue the driver turned off took its half-sent chain with it.
+        if !vqs[1].ready {
+            self.tx = None;
+        }
+        self.more = false;
+        let mut chains = if cfg!(feature = "canary-vmmd-pass-unbounded") { u32::MAX } else { vqs[1].num as u32 };
+        let mut bytes = if cfg!(feature = "canary-vmmd-pass-unbounded") { u64::MAX } else { TX_PASS_BYTES };
+        loop {
+            let (chain, mut off) = match self.tx.take() {
+                Some(parked) => parked,
+                None => {
+                    // What the ring can hold: a driver that published more, or a
+                    // second vCPU that keeps publishing, is served next pass.
+                    if chains == 0 {
+                        self.more = true;
+                        break;
+                    }
+                    chains -= 1;
+                    match vqs[1].pop(mem)? {
+                        Some(c) => (c, 0),
+                        None => break,
+                    }
+                }
+            };
             let total = chain.readable();
-            let mut off = 0u64;
             while off < total {
-                let n = (total - off).min(CHUNK as u64) as usize;
+                if bytes == 0 {
+                    self.tx = Some((chain, off));
+                    self.more = true;
+                    return Ok(any);
+                }
+                let n = (total - off).min(CHUNK as u64).min(bytes) as usize;
                 chain.read_at(mem, off, &mut buf[..n])?;
                 self.term.write(&buf[..n]);
                 self.out_bytes += n as u64;
                 off += n as u64;
+                bytes -= n as u64;
             }
             vqs[1].push_used(mem, &chain, 0)?;
             any = true;
@@ -270,6 +310,16 @@ impl<T: Term> Device for Console<T> {
     }
 
     fn poll(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError> {
-        self.receive(vqs, mem)
+        let sent = if self.more { self.transmit(vqs, mem)? } else { false };
+        Ok(self.receive(vqs, mem)? | sent)
+    }
+
+    fn busy(&self) -> bool {
+        self.more
+    }
+
+    fn reset(&mut self) {
+        self.tx = None;
+        self.more = false;
     }
 }

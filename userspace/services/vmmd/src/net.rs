@@ -41,6 +41,10 @@ pub struct Net<L: Link> {
     pub mac: [u8; 6],
     rx: [u8; FRAME_MAX],
     rx_len: usize,
+    /// A pass of the transmit or receive queue stopped at the queue's size with
+    /// chains possibly left.
+    more_tx: bool,
+    more_rx: bool,
     pub sent: u32,
     pub received: u32,
     /// Frames dropped on the way out: too large, too short or a foreign source.
@@ -51,13 +55,23 @@ pub struct Net<L: Link> {
 
 impl<L: Link> Net<L> {
     pub fn new(link: L, mac: [u8; 6]) -> Self {
-        Net { link, mac, rx: [0; FRAME_MAX], rx_len: 0, sent: 0, received: 0, dropped_tx: 0, dropped_rx: 0 }
+        Net { link, mac, rx: [0; FRAME_MAX], rx_len: 0, more_tx: false, more_rx: false, sent: 0, received: 0, dropped_tx: 0, dropped_rx: 0 }
     }
 
     fn transmit(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError> {
         let mut any = false;
         let mut buf = [0u8; HDR_BYTES + FRAME_MAX];
-        while let Some(chain) = vqs[1].pop(mem)? {
+        // At most what the ring holds per pass: a second vCPU that keeps
+        // publishing the same buffer is served next pass, not for ever.
+        let mut chains = if cfg!(feature = "canary-vmmd-pass-unbounded") { u32::MAX } else { vqs[1].num as u32 };
+        self.more_tx = false;
+        loop {
+            if chains == 0 {
+                self.more_tx = true;
+                break;
+            }
+            chains -= 1;
+            let Some(chain) = vqs[1].pop(mem)? else { break };
             let total = chain.readable();
             if total < (HDR_BYTES + 14) as u64 || total > buf.len() as u64 {
                 self.dropped_tx += 1;
@@ -82,7 +96,14 @@ impl<L: Link> Net<L> {
 
     fn receive(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError> {
         let mut any = false;
+        let mut chains = if cfg!(feature = "canary-vmmd-pass-unbounded") { u32::MAX } else { vqs[0].num as u32 };
+        self.more_rx = false;
         loop {
+            if chains == 0 {
+                self.more_rx = true;
+                break;
+            }
+            chains -= 1;
             if self.rx_len == 0 {
                 match self.link.recv(&mut self.rx) {
                     Some(n) if n > 0 && n <= FRAME_MAX => self.rx_len = n,
@@ -139,6 +160,16 @@ impl<L: Link> Device for Net<L> {
     }
 
     fn poll(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError> {
-        self.receive(vqs, mem)
+        let sent = if self.more_tx { self.transmit(vqs, mem)? } else { false };
+        Ok(self.receive(vqs, mem)? | sent)
+    }
+
+    fn busy(&self) -> bool {
+        self.more_tx || self.more_rx
+    }
+
+    fn reset(&mut self) {
+        self.more_tx = false;
+        self.more_rx = false;
     }
 }

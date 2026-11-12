@@ -473,6 +473,9 @@ struct Guest {
     entry: Option<Entry>,
     /// The region of the console ring a tool holds, if one does.
     console: Option<u32>,
+    /// The memory the guest was built with: the models see this much of the
+    /// RAM the row attaches, as the loader does.
+    mem_bytes: u64,
 }
 
 /// The guest's RAM as the models see it, and the guest itself (`None`: the
@@ -643,7 +646,15 @@ impl Host for Monitor<'_> {
                 log(b"[vmmd] a device window was refused\n");
             }
         }
-        *self.guest = Some(Guest { machine, rings: Some(rings), cpus: self.cpus, started: 0, entry: None, console: None });
+        *self.guest = Some(Guest {
+            machine,
+            rings: Some(rings),
+            cpus: self.cpus,
+            started: 0,
+            entry: None,
+            console: None,
+            mem_bytes: self.mem_mib << 20,
+        });
         Ok(())
     }
 
@@ -877,9 +888,10 @@ fn main() -> ! {
         let Monitor { ram, guest, vcpus, .. } = &mut mon;
         if let Some(g) = guest.as_mut() {
             g.machine.tick(sys::vdso_now_ns());
+            let mut view = Limited::new(&mut **ram, g.mem_bytes);
             let served = match g.rings.as_mut() {
-                Some(r) => g.machine.serve(r, &mut **ram),
-                None => model::Served { raised: g.machine.poll(&mut **ram), answered: 0 },
+                Some(r) => g.machine.serve(r, &mut view),
+                None => model::Served { raised: g.machine.poll(&mut view), answered: 0 },
             };
             // The vCPUs that were answered are waiting for it: wake them.
             for k in 0..g.cpus.min(VCPUS) {

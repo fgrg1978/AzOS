@@ -537,7 +537,7 @@ impl<'a> Limited<'a> {
 
 impl GuestMem for Limited<'_> {
     fn range(&self) -> (u64, u64) {
-        (self.inner.range().0, self.bytes)
+        (self.inner.range().0, if cfg!(feature = "canary-vmmd-limited-unbounded") { self.inner.range().1 } else { self.bytes })
     }
 
     fn read(&self, gpa: u64, out: &mut [u8]) -> Result<(), OutOfRam> {

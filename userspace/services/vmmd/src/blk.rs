@@ -91,6 +91,8 @@ pub trait BlockStore {
 #[derive(Clone, Copy)]
 struct Job {
     chain: Chain,
+    /// A flush: no data phase, one budgeted call to the store.
+    flush: bool,
     write: bool,
     sector: u64,
     bytes: u64,
@@ -106,16 +108,29 @@ pub struct Blk<S: BlockStore> {
     pub contained: u32,
     /// The request being worked on across passes, if any.
     job: Option<Job>,
+    /// A pass stopped at the queue's size with requests possibly left.
+    more: bool,
 }
 
 impl<S: BlockStore> Blk<S> {
     pub fn new(store: S) -> Self {
-        Blk { store, errors: 0, contained: 0, job: None }
+        Blk { store, errors: 0, contained: 0, job: None, more: false }
     }
 
     /// Run the data phase of `j` as far as the store's budget allows: the
     /// status when it is over, `None` when the store asked to be called again.
     fn advance(&mut self, j: &mut Job, mem: &mut dyn GuestMem) -> Option<u8> {
+        if j.flush {
+            return match self.store.flush() {
+                Ok(()) => Some(S_OK),
+                Err(IoError::Again) => None,
+                Err(IoError::Contained) => {
+                    self.contained += 1;
+                    Some(S_CONTAINED)
+                }
+                Err(_) => Some(S_IOERR),
+            };
+        }
         let mut buf = [0u8; CHUNK];
         while j.done < j.bytes {
             let n = (j.bytes - j.done).min(CHUNK as u64) as usize;
@@ -150,6 +165,13 @@ impl<S: BlockStore> Blk<S> {
         if bytes % SECTOR_SIZE as u64 != 0 {
             return Err(S_IOERR);
         }
+        // The used entry's length is 32 bits (the data and the status byte): a
+        // request of 4 GiB, which aliased descriptors can name on a big enough
+        // disk, would report a wrong length.
+        #[cfg(not(feature = "canary-blk-len-truncates"))]
+        if bytes > u32::MAX as u64 - 1 {
+            return Err(S_IOERR);
+        }
         let sectors = bytes / SECTOR_SIZE as u64;
         #[cfg(not(feature = "canary-blk-no-capacity-check"))]
         if sector.checked_add(sectors).map_or(true, |end| end > self.store.capacity()) {
@@ -159,7 +181,7 @@ impl<S: BlockStore> Blk<S> {
         if write && self.store.read_only() {
             return Err(S_IOERR);
         }
-        Ok(Job { chain, write, sector, bytes, done: 0 })
+        Ok(Job { chain, flush: false, write, sector, bytes, done: 0 })
     }
 
     /// Write the status byte; the length the used entry reports (the status
@@ -195,16 +217,11 @@ impl<S: BlockStore> Blk<S> {
         let (write, bytes) = match ty {
             T_IN => (false, wlen - 1),
             T_OUT => (true, c.readable() - REQ_HDR_BYTES as u64),
+            // One flush is a budget's worth of work, so a guest that posts them
+            // in a loop is paced at one per pass instead of one per request.
             T_FLUSH => {
-                let st = match self.store.flush() {
-                    Ok(()) => S_OK,
-                    Err(IoError::Contained) => {
-                        self.contained += 1;
-                        S_CONTAINED
-                    }
-                    Err(_) => S_IOERR,
-                };
-                return Some(self.finish(&c, mem, st, 0));
+                let j = Job { chain: c, flush: true, write: false, sector: 0, bytes: 0, done: 0 };
+                return self.run(j, mem);
             }
             T_GET_ID => {
                 let mut id = [0u8; 20];
@@ -250,14 +267,27 @@ impl<S: BlockStore> Blk<S> {
                 None => return Ok(false),
             }
         }
+        self.more = false;
+        // At most what the ring holds per pass: a second vCPU that keeps
+        // publishing the same buffer is served next pass, not for ever.
+        let mut chains = if cfg!(feature = "canary-vmmd-pass-unbounded") { u32::MAX } else { vqs[0].num as u32 };
         loop {
+            if chains == 0 {
+                self.more = true;
+                break;
+            }
+            chains -= 1;
             let Some(chain) = vqs[0].pop(mem)? else { break };
             match self.request(chain, mem) {
                 Some(n) => {
                     vqs[0].push_used(mem, &chain, n)?;
                     any = true;
                 }
-                None => break,
+                None => {
+                    // Parked: the next pass goes on with it, then the queue.
+                    self.more = true;
+                    break;
+                }
             }
         }
         Ok(any)
@@ -298,17 +328,18 @@ impl<S: BlockStore> Device for Blk<S> {
     /// Goes on with the parked request, and with the ones queued behind it
     /// (the driver kicked once for all of them).
     fn poll(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError> {
-        if self.job.is_none() {
+        if self.job.is_none() && !self.more {
             return Ok(false);
         }
         self.serve(vqs, mem)
     }
 
     fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.more
     }
 
     fn reset(&mut self) {
         self.job = None;
+        self.more = false;
     }
 }

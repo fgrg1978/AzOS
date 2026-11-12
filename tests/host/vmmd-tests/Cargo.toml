@@ -21,6 +21,11 @@ canary-term-unlimited = []
 canary-elf-no-bounds = []
 canary-ctl-no-ceiling = []
 canary-ctl-image-unchecked = []
+canary-vmmd-pass-unbounded = []
+canary-flush-unmetered = []
+canary-blk-len-truncates = []
+canary-vmmd-window-without-model = []
+canary-vmmd-limited-unbounded = []
 # monitor: the envelope's ceiling on a guest's reach lets every store through
 # (azos_hv::backend::allows).
 canary-egress-open = ["azos_hv/canary-egress-open"]

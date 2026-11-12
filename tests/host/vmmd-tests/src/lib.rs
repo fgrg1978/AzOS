@@ -72,6 +72,8 @@ mod harness;
 #[cfg(test)]
 mod blk_tests;
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
 mod console_tests;
 #[cfg(test)]
 mod ctl_tests;

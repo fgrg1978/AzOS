@@ -18,7 +18,8 @@
 //! device): when it runs out the call answers [`IoError::Again`] with the
 //! position kept where the work got to, and the same call made again goes on
 //! from there. A guest's seek is paid for over as many passes as it needs,
-//! and nothing else waits for more than one budget.
+//! and nothing else waits for more than one budget. A flush costs a whole
+//! budget.
 
 use crate::blk::{BlockStore, IoError};
 use azos_virtio_proto::blk::SECTOR_SIZE;
@@ -156,7 +157,11 @@ impl<F: SeqFile> BlockStore for SeqStore<F> {
         Ok(())
     }
 
+    /// A flush is the work of a whole budget (an `fsync` is the dearest call this
+    /// file makes): a guest that posts them in a loop is paced at one per pass.
     fn flush(&mut self) -> Result<(), IoError> {
+        #[cfg(not(feature = "canary-flush-unmetered"))]
+        self.spend(WORK_BYTES)?;
         self.file.sync()
     }
 }
