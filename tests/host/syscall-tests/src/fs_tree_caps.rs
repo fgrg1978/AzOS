@@ -650,6 +650,7 @@ fn a_writing_open_is_contained_while_degraded() {
 ///
 /// **Canary.** Cut the name by the root's byte length instead of its
 /// components (`rel_below`): `//fat//F.TXT` opens the name `t//F.TXT`.
+#[cfg(feature = "linux-abi")]
 #[test]
 fn the_personality_opens_beneath_the_covering_tree() {
     let _g = serial();
@@ -814,6 +815,7 @@ fn a_seam_without_the_root_serves_only_a_caller_rooted_at_slash() {
 ///
 /// **Canary.** `linux-path-unfloored-canary`: no tree is asked, every path
 /// is rooted at `/`, and `/etc/passwd` reaches the filesystem.
+#[cfg(feature = "linux-abi")]
 #[test]
 fn the_personality_stats_and_lists_beneath_the_covering_tree() {
     use azos_abi::invoke::{NODE_READDIR, NODE_STATAT};

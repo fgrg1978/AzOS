@@ -154,6 +154,22 @@ pub fn children_of(parent: u32) -> (usize, u32) {
     last
 }
 
+/// How many tasks the task list shows with parent `parent`, at this instant.
+pub fn child_count(parent: u32) -> usize {
+    let mut rows = [(0u32, 0u32, 0u8); 64];
+    let n = task_rows(&mut rows).unwrap_or(0).min(rows.len());
+    rows[..n].iter().filter(|r| r.1 == parent && r.0 != parent).count()
+}
+
+/// Let the adopted `orphan` go: start the sentinel the orphan waits for. The
+/// orphan sees a second child of its adopter in the task list and exits; the
+/// sentinel exits once the orphan is gone. The adopter reaps both. The tid of
+/// the sentinel, or the spawn's negative errno.
+pub fn release_orphan(orphan: u32) -> isize {
+    let mut dec_buf = [0u8; 20];
+    spawn_child(&[b"orphan-sentinel", dec(orphan as u64, &mut dec_buf)])
+}
+
 /// The only child the task list shows for `parent`; 0 for none or several.
 pub fn only_child_of(parent: u32) -> u32 {
     match children_of(parent) {

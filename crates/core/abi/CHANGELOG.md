@@ -35,7 +35,7 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   `libsys::task_kill` is `domain_alert`. Op `DOMAIN_CHILD_CAP` (`CTL` 54, on
   `DOMAIN_SELF`) gives a parent a handle to a descendant it did not spawn with
   one (a forked child, an adopted orphan), by the ancestry rule the TID form
-  used. No syscall number or capability kind is added.
+  used; only in a build with the Linux personality (`-EINVAL` without). No syscall number or capability kind is added.
 - `PORT_BIND` has two more source values (D0: field values of the call):
   `PORT_SRC_DOMAIN` (8), a child Domain's end, reported as `PORT_EVENT_SOURCE_GONE`
   (code `EPEERDIED`, the exit code as `source_id`), `-EINVAL` without Kconfig

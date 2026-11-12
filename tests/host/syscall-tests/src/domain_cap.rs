@@ -216,6 +216,7 @@ fn an_alert_needs_write_on_the_domain_handle() {
 /// fork's child, an orphan it adopted), once, by the relationship;** a task
 /// that is not its descendant, or is in its own Domain, is `-ESRCH`, and the
 /// handle is then like any other.
+#[cfg(feature = "linux-abi")]
 #[test]
 fn a_parent_is_given_a_handle_to_a_descendant_by_the_relationship() {
     let _g = serial();
@@ -250,6 +251,32 @@ fn a_parent_is_given_a_handle_to_a_descendant_by_the_relationship() {
     assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(h.as_raw())), Ok(cd));
     assert_eq!(info(h).0, 0);
     done(&[me], &[pd, cd, xd]);
+}
+
+/// **Without the Linux personality a Domain handle comes only from a spawn:**
+/// `DOMAIN_CHILD_CAP` is not an op of the build (`-EINVAL`), though the task
+/// asking is the descendant's parent. Canary `domain-child-cap-canary` serves it
+/// anyway and the test goes red.
+#[cfg(not(feature = "linux-abi"))]
+#[test]
+fn without_the_personality_a_domain_handle_comes_only_from_a_spawn() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let child = child_in(cd);
+    azos_sched::scheduler::shim_set_parent(child, me);
+    let mut out = SyscallOut::new();
+    let r = sys_invoke(
+        u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw()),
+        INVOKE_REGS | u64::from(DOMAIN_CHILD_CAP),
+        u64::from(child),
+        0,
+        0,
+        0,
+        &mut out,
+    );
+    assert_eq!(r, errno(Errno::EINVAL));
+    done(&[me], &[pd, cd]);
 }
 
 /// **`DOMAIN_NARROW` takes a handle with `WRITE` and only ever narrows:** the

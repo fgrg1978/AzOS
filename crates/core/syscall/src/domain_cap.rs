@@ -7,7 +7,8 @@
 //! Domain is the one the key names ([`azos_sched::domain::held`]): a Domain
 //! that ended answers `Stale`, and so does a slot another Domain has taken
 //! since. Holding the handle with the right rights is the whole authority: no
-//! ancestry is looked at.
+//! ancestry is looked at, except in `DOMAIN_CHILD_CAP`, which the Linux
+//! personality alone has.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Errno;
@@ -53,8 +54,11 @@ pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key
 }
 
 /// `DOMAIN_CHILD_CAP`: a handle to the Domain of the descendant `tid` of
-/// `me`. Absent, not a descendant, and a task of the caller's own Domain
+/// `me`. Only the Linux personality has it (its `fork` makes children no
+/// spawn gave a handle for); a native task holds only the handles a spawn
+/// minted, and a build without the personality answers `-EINVAL`. Absent, not a descendant, and a task of the caller's own Domain
 /// answer alike (`-ESRCH`).
+#[cfg(any(feature = "linux-abi", feature = "domain-child-cap-canary"))]
 pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     if !azos_limits::DOMAIN_CAP {
         return Errno::ENOSYS.to_syscall_ret();

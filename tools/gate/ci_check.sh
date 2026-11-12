@@ -14273,6 +14273,10 @@ domain_host_canary_row() { # <label> <suite> <feature> <test fn> [on|cap-off|dea
 }
 host_job domain_host_row "domain cap: handle, DOMAIN_CAP on" syscall-tests on domain_cap::
 host_job domain_host_row "domain cap: handle, DOMAIN_CAP off" syscall-tests cap-off domain_cap::
+# DOMAIN_CHILD_CAP is the Linux personality's: a build without it refuses the op.
+host_job host_generic_row "domain cap: child handle, no Linux personality" without_the_personality_a_domain_handle_comes_only_from_a_spawn virtio-snd,board-io
+host_job host_canary_row "domain cap: child handle served without the personality canary" syscall-tests virtio-snd,board-io,domain-child-cap-canary \
+    without_the_personality_a_domain_handle_comes_only_from_a_spawn --no-default-features
 host_job domain_host_canary_row "domain cap: no generation check canary" syscall-tests domain-cap-no-gen-check-canary \
     a_handle_does_not_outlive_its_domain_or_name_the_next
 host_job domain_host_canary_row "domain cap: alert any domain canary" syscall-tests alert-any-domain-canary \

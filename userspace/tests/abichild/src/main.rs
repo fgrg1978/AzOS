@@ -32,13 +32,14 @@
 //! * `udp-server IP PORT` - answers one datagram.
 //! * `foreign` - registers a foreign-ABI trap entry and runs a program that
 //!   traps three times.
-//! * `orphan-mid WANT`, `orphan-leaf WANT`, `subreaper` - the re-parenting of
-//!   orphans to init or to a subreaper. Once adopted, the orphan waits for its
-//!   adopter's stop request (`task_kill`, sent after it listed the orphan):
-//!   a request ends its futex wait with `-EINTR`. No capability carries the
-//!   release (one passed through the intermediate parent would be revoked
-//!   by that parent's exit) and no timing assumption stands in for "listed";
-//!   the wait's ceiling only ends a stuck adopter.
+//! * `orphan-mid WANT`, `orphan-leaf WANT`, `orphan-sentinel ORPHAN`,
+//!   `subreaper` - the re-parenting of orphans to init or to a subreaper. Once
+//!   adopted, the orphan waits until its adopter, having listed it, starts a
+//!   sentinel child: the orphan sees a second child of the adopter in the task
+//!   list and exits. No capability carries the release (the adopter holds
+//!   none for a grandchild: a Domain handle comes only from a spawn) and no
+//!   timing assumption stands in for "listed"; the wait's ceiling only ends a
+//!   stuck adopter.
 
 #![no_std]
 #![no_main]
@@ -114,6 +115,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
             sys::exit(if pid > 0 { 0 } else { 1 })
         }
         b"orphan-leaf" => orphan_leaf(num(2) as u32),
+        b"orphan-sentinel" => orphan_sentinel(num(2) as u32),
         b"subreaper" => subreaper(),
         b"ioport" => ioport(arg(2)),
         _ => sys::exit(99),
@@ -344,31 +346,43 @@ fn udp_server(ip: u32, port: u16) -> ! {
 
 // ── Orphans ─────────────────────────────────────────────────────────────────
 
-/// How long an adopted orphan waits for its adopter's stop request: a
-/// ceiling for a stuck adopter, never a wait the test needs.
-const ORPHAN_CEILING_NS: u64 = 30_000_000_000;
-
-/// The word the orphan waits on; nothing ever wakes or changes it, only the
-/// adopter's stop request ends the wait.
-static ORPHAN_GATE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// How long an adopted orphan waits for its adopter's release: a ceiling
+/// for a stuck adopter, never a wait the test needs.
+const ORPHAN_CEILING_MS: u64 = 30_000;
 
 /// The grandchild of an orphan test. It waits (clock deadline) until the
-/// task list shows its parent as `want`, then stays alive until the
-/// adopter has listed it and asked it to stop (see the header), and exits
-/// [`ORPHAN_ADOPTED`]; [`ORPHAN_NOT_ADOPTED`] at the deadline.
+/// task list shows its parent as `want`, then stays alive until the adopter
+/// has listed it and started the sentinel (a second child of `want`, see
+/// [`release_orphan`]), and exits [`ORPHAN_ADOPTED`]; [`ORPHAN_NOT_ADOPTED`]
+/// at the deadline.
 fn orphan_leaf(want: u32) -> ! {
     let me = sys::getpid() as u32;
     let mut deadline = Deadline::in_ms(5_000);
     while !deadline.expired() {
         if parent_of(me) == want {
-            // `-EINTR` once the adopter asked this task to stop (sticky, so a
-            // request that came before the wait is seen too).
-            let _ = sys::futex_wait(&ORPHAN_GATE, 0, ORPHAN_CEILING_NS);
+            let mut ceiling = Deadline::in_ms(ORPHAN_CEILING_MS);
+            while child_count(want) < 2 && !ceiling.expired() {
+                sys::sleep(5);
+            }
             sys::exit(ORPHAN_ADOPTED);
         }
         sys::sleep(5);
     }
     sys::exit(ORPHAN_NOT_ADOPTED)
+}
+
+/// The adopter's release of `orphan`: it stays a child of the adopter until
+/// the orphan has exited (the task list no longer shows it), so the orphan
+/// sees it. Exits 0, or 1 at the ceiling.
+fn orphan_sentinel(orphan: u32) -> ! {
+    let mut ceiling = Deadline::in_ms(ORPHAN_CEILING_MS);
+    while !task_exited(orphan) {
+        if ceiling.expired() {
+            sys::exit(1);
+        }
+        sys::sleep(5);
+    }
+    sys::exit(0)
 }
 
 /// A subreaper: marks itself, starts a child that starts the orphan and
@@ -388,12 +402,12 @@ fn subreaper() -> ! {
     if orphan == 0 { bad |= 8; }
     if orphan != 0 {
         // Listed: let it go.
-        let dom = sys::domain_child_cap(orphan);
-        if dom < 0 || sys::domain_alert(dom as u32, sys::KILL_REQUEST, 1, 0) < 1 { bad |= 128; }
-        if dom >= 0 { let _ = sys::close_typed(dom as u32); }
+        let sentinel = release_orphan(orphan);
+        if sentinel <= 0 { bad |= 128; }
         let (got, st) = reap_by_tid(orphan as isize);
         if got != orphan as isize { bad |= 16; }
         if st != ORPHAN_ADOPTED { bad |= 32; }
+        if sentinel > 0 && reap_by_tid(sentinel) != (sentinel, 0) { bad |= 128; }
     }
     if sys::task_subreaper(sys::SUBREAPER_CLEAR) != 0 { bad |= 64; }
     sys::exit(bad)

@@ -3596,8 +3596,9 @@ pub fn domain_alert(domain: u32, how: u64, signo: u64, flags: u64) -> isize {
     unsafe { syscall4(SYS_ALERT, domain as u64, how, signo, flags) }
 }
 
-/// Ask for a handle to the Domain of the descendant `tid` (`DOMAIN_CHILD_CAP`):
-/// a child the caller forked or an orphan it adopted, which no spawn gave a
+/// Ask for a handle to the Domain of the descendant `tid` (`DOMAIN_CHILD_CAP`),
+/// an op only the Linux personality has (`-EINVAL` in a build without it; a
+/// native task uses the handle its spawn gave it): a child the caller forked or an orphan it adopted, which no spawn gave a
 /// handle for. The handle (`READ | WRITE`) or a negative errno (`-ESRCH` for a
 /// task that is not a live descendant, `-ENOSYS` in a build without Domain
 /// handles). The caller closes it with [`close_typed`].

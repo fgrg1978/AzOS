@@ -61,7 +61,7 @@ use sys::dev::{MotorCall, MotorClient, Regs};
 #[allow(dead_code)]
 #[path = "../../abichild/src/shared.rs"]
 mod shared;
-use shared::{children_of, dec, reap_by_tid, spawn_child, task_rows, Deadline};
+use shared::{children_of, dec, reap_by_tid, release_orphan, spawn_child, task_rows, Deadline};
 
 static mut FAILURES: u32 = 0;
 static mut CHECKS: u32 = 0;
@@ -2599,14 +2599,14 @@ fn check_orphans() {
     outln(b"");
     expect_true(b"orphans: the task list shows the orphan as init's child", orphan != 0);
     if orphan != 0 {
-        let dom = sys::domain_child_cap(orphan);
-        expect_true(b"orphans: init is given a handle to the listed orphan", dom > 0);
-        expect_true(b"orphans: init asks the listed orphan to stop",
-                    dom > 0 && sys::domain_alert(dom as u32, sys::KILL_REQUEST, 1, 0) >= 1);
-        if dom > 0 { let _ = sys::close_typed(dom as u32); }
+        let sentinel = release_orphan(orphan);
+        expect_true(b"orphans: init releases the listed orphan (a sentinel child)", sentinel > 0);
         let (got, st) = reap_by_tid(orphan as isize);
         expect_eq(b"orphans: init reaps the orphan", got, orphan as isize);
         expect_eq(b"orphans: the orphan saw itself adopted by init", st as isize, ORPHAN_ADOPTED as isize);
+        if sentinel > 0 {
+            expect_eq(b"orphans: init reaps the sentinel", reap_by_tid(sentinel).0, sentinel);
+        }
     }
 
     // 2. A subreaper adopts, init does not.
@@ -2964,7 +2964,10 @@ fn check_user_shell_calls_refuse() {
     // 611: a task id is no Domain handle, a task that is not a descendant (TID
     // 1, a kernel task) is given none, and an unknown `how`.
     expect_true(b"task_kill(a TID) -> refused: it is no handle", issue_nr4(9, me, 1, 2, 0) < 0);
-    expect_eq(b"domain_child_cap(tid 1, not a descendant) -> ESRCH", sys::domain_child_cap(1), ESRCH);
+    // The op is the Linux personality's: ESRCH with it, EINVAL without.
+    let child_cap = sys::domain_child_cap(1);
+    expect_true(b"domain_child_cap(tid 1, not a descendant) -> ESRCH, or EINVAL without the personality",
+                child_cap == ESRCH || child_cap == EINVAL);
     expect_eq(b"task_kill(how=3) -> EINVAL", issue_nr4(9, 1, 3, 2, 0), EINVAL);
     expect_eq(b"task_kill(signo=0) -> EINVAL", issue_nr4(9, 1, 1, 0, 0), EINVAL);
     // 608: a request block of an unknown version, and an image this task holds

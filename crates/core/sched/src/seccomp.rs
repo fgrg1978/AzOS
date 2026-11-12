@@ -461,16 +461,11 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD, SYS_GETPID, 
             SYS_CAP_INFO, SYS_SPAWN_EX, SYS_MO_MAP, SYS_CAP_CLOSE,
-            // The orphan tests: an adopted orphan sleeps on a futex word until
-            // its adopter, having listed it, asks it to stop (`SYS_ALERT`,
-            // a request, which ends the wait; the adopter is given a handle to the
-            // orphan's Domain, `DOMAIN_CHILD_CAP`, as its ancestor).
-            SYS_FUTEX_WAIT, SYS_ALERT,
             SYS_THREAD_CREATE, SYS_THREAD_EXIT,
             SYS_FOREIGN_ENTRY, SYS_FOREIGN_RESUME,
         ],
         audit: false,
-        ops: inv_ops![MEMOBJ_ACQUIRE, NODE_OPENAT, NODE_READ, DOMAIN_SUBREAPER, DOMAIN_SOCKET, NODE_RECVFROM, NODE_SENDTO, DOMAIN_WAIT, DEVICE_IOPORT_ENABLE, DOMAIN_CHILD_CAP],
+        ops: inv_ops![MEMOBJ_ACQUIRE, NODE_OPENAT, NODE_READ, DOMAIN_SUBREAPER, DOMAIN_SOCKET, NODE_RECVFROM, NODE_SENDTO, DOMAIN_WAIT, DEVICE_IOPORT_ENABLE],
         ifaces: NO_IFACES,
     },
     // The benchmark's server, `endpoint.bench`.
