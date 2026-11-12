@@ -81,6 +81,12 @@ config ESTOP_INGRESS_ETH
       ff:ff:ff:ff:ff:ff until a frame's tag verified, then to its sender.
       The station must share the L2 segment or reach it through a bridge.
 
+      Covered: the primary interface, which is never handed to a ring-3
+      program. On another interface the stop is lost, without a word, while
+      a program holds that NIC (`QUEUE_NICQ_ATTACH`), because a taken
+      queue's frames never reach the stack (Documentation/network.md).
+      Ring-3 packet sockets see the frames; nothing in them is secret.
+
       Cost: one EtherType compare per received frame. Off: the arm is not
       compiled and 0x88B5 frames go nowhere.
 

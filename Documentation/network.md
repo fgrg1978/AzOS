@@ -593,6 +593,15 @@ shape (Kconfig `NET_NIC_QUEUES`):
   e-stop) leaves by. The attach is then
   refused with `-EPERM` and recorded (`Rule::NicQueue`). These checks run at
   the attach, not at the seed: a NIC can come and go, and a route can change.
+- **The e-stop ingress (Kconfig `ESTOP_INGRESS_ETH`).** Its AZES frames
+  (EtherType 0x88B5) are taken in the stack's receive pass, which a taken
+  queue's frames never reach. The remote stop is therefore guaranteed on the
+  primary interface, which is never handed over; a station on another
+  interface loses it, silently, the moment a ring-3 program takes that NIC.
+  Keep the station on the primary interface, or reach the robot by
+  `ESTOP_INGRESS_UDP` through an interface the stack keeps. The tap also runs after the packet sockets, so a
+  ring-3 packet socket sees AZES frames (their tags, the boot id, the
+  challenge): nothing in them is a secret, and none of it forges a frame.
 - **The attachment ends** with `QUEUE_NICQ_DETACH`, the owner's exit, or a
   ring's region going away, and the queue goes back to the stack.
 - **Who uses it.** The PTP daemon (`PTPD.ELF`, Kconfig `PTPD_NIC_QUEUE`):
