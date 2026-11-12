@@ -763,8 +763,10 @@ pub mod refusal {
     /// A release over AZES before the operator's warrant signs the arming
     /// (`AZOS-RELEASE-v3`): see [`super::Judge`].
     pub const RELEASE_V3_REQUIRED: u8 = 20;
+    /// The key is there and the entropy pool gave no boot id yet.
+    pub const NO_ENTROPY: u8 = 21;
     /// Codes [`super::DropLog`] counts.
-    pub const CODES: usize = 21;
+    pub const CODES: usize = 22;
 }
 
 /// The record code of a dropped frame.
@@ -933,9 +935,12 @@ impl Judge {
         self.drops.note_n(code, transport, 1, detail);
     }
 
-    /// Count what a transport refused since the last pass, one note per code.
-    pub fn refuse_drops(&mut self, transport: u32, drops: &Drops) {
+    /// Count what a transport refused since the last pass, one note per
+    /// code; what came before the ingress was armed counts as `unarmed`
+    /// ([`refusal::NO_KEY`] or [`refusal::NO_ENTROPY`]).
+    pub fn refuse_drops(&mut self, transport: u32, drops: &Drops, unarmed: u8) {
         for (code, n, detail) in drops.iter() {
+            let code = if code == refusal::NO_KEY { unarmed } else { code };
             self.drops.note_n(code, transport, n, detail);
         }
     }

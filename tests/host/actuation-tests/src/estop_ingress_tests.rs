@@ -581,7 +581,7 @@ mod with_option {
             Why::Replay, Why::Budget, Why::BadTag, Why::StaleChallenge, Why::StaleArming, Why::NonceAtFloor];
         let mut codes: Vec<u8> = all.iter().map(|&w| why_code(w)).collect();
         codes.extend([refusal::RELEASE_GAP, refusal::RELEASE_NOT_LATCHED, refusal::RELEASE_DENIED,
-            refusal::RELEASE_RACED, refusal::RING_FULL, refusal::NO_KEY, refusal::RELEASE_V3_REQUIRED]);
+            refusal::RELEASE_RACED, refusal::RING_FULL, refusal::NO_KEY, refusal::RELEASE_V3_REQUIRED, refusal::NO_ENTROPY]);
         let n = codes.len();
         codes.sort();
         codes.dedup();
@@ -621,7 +621,7 @@ mod with_option {
         for _ in 0..250 {
             drops.push(Via(2), &stop(1, 0));
         }
-        j.refuse_drops(2, &drops.take().drops);
+        j.refuse_drops(2, &drops.take().drops, refusal::NO_KEY);
         let mut ordinals = Vec::new();
         for _ in 0..4 {
             let mut out: Verdicts<Via> = Verdicts::new();
@@ -630,6 +630,10 @@ mod with_option {
         }
         assert_eq!(ordinals, [(2, refusal::NO_KEY, 1), (2, refusal::NO_KEY, 10), (2, refusal::NO_KEY, 100)]);
         assert_eq!(j.drops().count(refusal::NO_KEY), 250);
+        drops.push(Via(1), &stop(1, 0));
+        j.refuse_drops(1, &drops.take().drops, refusal::NO_ENTROPY);
+        assert_eq!((j.drops().count(refusal::NO_KEY), j.drops().count(refusal::NO_ENTROPY)), (250, 1),
+                   "a frame before the arming is counted under the cause the pass names");
     }
 
     /// A sender on a transport: `addr` stands for its MAC or address and port.
@@ -673,7 +677,7 @@ mod with_option {
         i.begin_pass();
         for lane in 0..L {
             let t = lanes.lane(lane).take();
-            j.refuse_drops(lane as u32 + 1, &t.drops);
+            j.refuse_drops(lane as u32 + 1, &t.drops, refusal::NO_KEY);
             for r in t.frames() {
                 j.judge(i, r.src, r.frame(), &VIEW, false, 0, &mut out);
             }

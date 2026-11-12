@@ -14,7 +14,7 @@
 //! (Kconfig `ESTOP_DEADMAN_*`); STATUS goes out on every transport. A refusal
 //! is a `Rule::EstopIngress` record, the 1st, 10th, 100th... of each code.
 
-use azos_actuation::estop_ingress::{self as az, Ingress, Judge, Verdicts, View};
+use azos_actuation::estop_ingress::{self as az, refusal, Ingress, Judge, Verdicts, View};
 use azos_sync::SpinLock;
 
 /// The pass's period.
@@ -115,6 +115,8 @@ struct State {
     keyed: Option<Option<([u8; az::KEY_BYTES], [u8; az::DEVICE_ID_BYTES])>>,
     judge: Judge,
     fired: bool,
+    /// A boot id was due and the entropy pool had none.
+    no_entropy: bool,
     next_status: u64,
     next_challenge: u64,
     latched: bool,
@@ -129,6 +131,7 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     keyed: None,
     judge: Judge::new(u64::MAX, 0),
     fired: false,
+    no_entropy: false,
     next_status: 0,
     next_challenge: 0,
     latched: false,
@@ -265,16 +268,26 @@ fn tick(now: u64) {
     let lane_peers;
     {
         let mut st = STATE.lock();
+        let unarmed = if st.no_entropy { refusal::NO_ENTROPY } else { refusal::NO_KEY };
         if st.ingress.is_none() {
-            if let (Some(Some((key, device))), Some(boot)) = (st.keyed, draw_u32()) {
-                st.ingress = Ingress::new(key, device, boot, MAC_BUDGET);
-                azos_drv_sys::kprintln!("[ESTOP-IN] armed: boot id {:08x}, {} ms pass, dead-man {}", boot, PERIOD_MS,
-                    if azos_limits::ESTOP_DEADMAN_LATCH { "latch" } else if azos_limits::ESTOP_DEADMAN_CONTAIN { "contain" } else { "off" });
+            if let Some(Some((key, device))) = st.keyed {
+                match draw_u32() {
+                    Some(boot) => {
+                        st.ingress = Ingress::new(key, device, boot, MAC_BUDGET);
+                        azos_drv_sys::kprintln!("[ESTOP-IN] armed: boot id {:08x}, {} ms pass, dead-man {}", boot, PERIOD_MS,
+                            if azos_limits::ESTOP_DEADMAN_LATCH { "latch" } else if azos_limits::ESTOP_DEADMAN_CONTAIN { "contain" } else { "off" });
+                    }
+                    None if !st.no_entropy => {
+                        st.no_entropy = true;
+                        azos_drv_sys::kwarn!("[ESTOP-IN] the entropy pool gives no boot id yet: every AZES frame is refused until it does");
+                    }
+                    None => {}
+                }
             }
         }
         let st = &mut *st;
         for (lane, t) in taken.iter().enumerate() {
-            st.judge.refuse_drops(lane as u32 + 1, &t.drops);
+            st.judge.refuse_drops(lane as u32 + 1, &t.drops, unarmed);
         }
         if st.ingress.is_some() {
             if let Some(ing) = st.ingress.as_mut() {
@@ -295,8 +308,8 @@ fn tick(now: u64) {
             if now >= st.next_challenge {
                 if let (Some(c), Some(ing)) = (draw_u32(), st.ingress.as_mut()) {
                     ing.rotate_challenge(c);
+                    st.next_challenge = now + ticks(CHALLENGE_MS);
                 }
-                st.next_challenge = now + ticks(CHALLENGE_MS);
             }
             if now >= st.next_status || latched != st.latched {
                 let mut flags = 0;

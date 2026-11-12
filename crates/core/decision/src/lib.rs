@@ -438,7 +438,7 @@ pub enum Rule {
     /// The e-stop ingress refused a frame or a release (`azos_actuation::estop_ingress`, Kconfig
     /// `ESTOP_INGRESS`): a frame that failed its filters or its tag, a release out of its gap, not
     /// latched, denied by the operator's warrant or raced by a new latch, or refused until the v3
-    /// warrant signs the arming; a full receive ring, no key.
+    /// warrant signs the arming; a full receive ring, no key, no entropy for the boot id.
     EstopIngress,
 }
 
