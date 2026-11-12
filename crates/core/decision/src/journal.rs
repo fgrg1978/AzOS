@@ -11,7 +11,7 @@
 //! a slot only if its sequence reads the same before and after the words),
 //! newest overwrites oldest. It is written from `durable` only, so it exists
 //! exactly when the durable sink does (Kconfig `DECISION_REFUSALS_DURABLE`)
-//! and costs `DECISION_JOURNAL_ENTRIES` x 112 bytes of `.bss` then; without
+//! and costs `DECISION_JOURNAL_ENTRIES` x 160 bytes of `.bss` then; without
 //! `durable` nothing refers to it and it is not linked.
 //!
 //! A record takes the slot of its place among the durable records

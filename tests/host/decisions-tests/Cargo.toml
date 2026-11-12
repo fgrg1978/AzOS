@@ -32,6 +32,7 @@ mem-kill-unrecorded-canary = ["azos_decision/mem-kill-unrecorded-canary"]
 seclog = ["dep:azos_records", "dep:azos_limits"]
 canary-no-security-copy = ["azos_decision/canary-no-security-copy"]
 canary-keyed-origin = ["azos_decision/canary-keyed-origin"]
+provenance-version-skip-canary = ["azos_decision/provenance-version-skip-canary"]
 canary-global-security-bucket = ["azos_decision/canary-global-security-bucket"]
 compact-saturate-canary = ["azos_decision/compact-saturate-canary"]
 # Host canary (decisions-tests), never in a real build: the compact receipt drops

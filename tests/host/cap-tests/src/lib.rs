@@ -1671,7 +1671,8 @@ mod cap_store_tests {
         let d = find(Rule::CapDerive, key(&b)).expect("the derive left a record");
         assert_eq!((d.n[0], d.n[1]), (rref(&b, b1), rref(&a, r)), "the copy and the warrant it came from");
         let p = ProvenanceRecord::from_record(&d);
-        assert_eq!((p.cap_slot[0], p.parent_cap[0]), (rref(&b, b1), rref(&a, r)));
+        assert_eq!((p.warrant, p.parent), (rref(&b, b1), rref(&a, r)));
+        assert_ne!(p.present & azos_decision::PRESENT_AUTHORITY, 0, "the fill says it captured the authority");
         let direct = find(Rule::CapRevoke, key(&a)).expect("the revoke left a record");
         assert_eq!((direct.n[0], direct.n[1], direct.n[2]), (rref(&a, r), 0, 0), "a root, revoked directly");
         let desc = find(Rule::CapRevoke, key(&b)).expect("so did the descendant it took");

@@ -9,7 +9,7 @@
 //! record's `image_hash_prefix`) and the first row it added.
 //!
 //! The installer (ring 3) cannot write the kernel's ring, so it keeps its
-//! records in the same 112-byte wire form (`ProvenanceRecord::to_bytes`) in an
+//! records in the same 152-byte wire form (`ProvenanceRecord::to_bytes`) in an
 //! append-only journal on the volume; the kernel writes the same record into
 //! its own ring when it applies or refuses the package at boot.
 

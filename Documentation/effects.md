@@ -927,10 +927,11 @@ The rules this document touches:
 | `RemoteRevoke`       | RPC server, withdrawn export                | node    | Domain, capability, epoch                           |
 
 **The full form.** `ProvenanceRecord` is the record plus the fields that say who
-and what it was about: the capability slot and its parent (128 bits each), the
-topology row, the node, the image hash prefix, the session, and the kernel clock
+and what it was about: the capability it was about and its parent (`warrant`, `parent`), the
+topology row and its signer, the writer site, the node, the image hash prefix, the session, the slack
+and up to two cited samples, a `present` mask of which of those were captured, and the kernel clock
 in TAI-based nanoseconds (time since boot until the offset is set). It has a
-112-byte little-endian wire form (`to_bytes`), a 14-word form the journal stores
+152-byte little-endian wire form, version 2 (`to_bytes`), a 19-word form the journal stores
 and the `Decisions` interface carries (`to_words`), and a compact form that fits
 the flight recorder's 20-byte payload as four records pushed together (five with
 an image hash), layout version 2: every payload carries the rule, the verdict
@@ -941,7 +942,7 @@ compact form does not carry the capability references or the node; they exist
 in the full form only. A field that a
 record's call site does not supply is 0. For the warrant rules (`CapDerive`,
 `CapRevoke`) the widening of a ring record moves the first two numbers into
-`cap_slot` and `parent_cap`.
+`warrant` and `parent`.
 
 **Asking why.** The query is two functions, `lookup` (one record by id) and
 `query` (ids that pass a `Filter` on rule, verdict and subject, paged by the last

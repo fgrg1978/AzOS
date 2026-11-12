@@ -14882,6 +14882,10 @@ host_job host_canary_row "topology: decisd seal mark grant canary" topology-test
 # too (canary record-objects-any-row-canary: a package row's klog.ring is admitted).
 host_job host_canary_row "topology: record objects rows canary" topology-tests record-objects-any-row-canary \
     the_record_objects_go_to_their_designated_rows_only
+# The universal receipt's full form is version 2: a decoder that accepts any
+# version byte takes a layout it cannot read (provenance-version-skip-canary).
+host_job host_canary_row "decisions: provenance version canary" decisions-tests provenance-version-skip-canary \
+    receipt_decoder_refuses_another_version_and_reserved_bytes
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back

@@ -254,22 +254,18 @@ mod tests {
     /// The word form is the record: every field through `to_words` and back.
     #[test]
     fn the_word_form_round_trips() {
-        let p = ProvenanceRecord {
-            rule: 4,
-            verdict: 3,
-            slack_unit: 2,
-            subject: 0x0A0B_0C0D,
-            seq: 0x1111_2222_3333_4444,
-            cap_slot: [1, 2],
-            parent_cap: [3, 4],
-            topology_row_id: 0x55,
-            node_id: 0x66,
-            image_hash_prefix: 0x7777_8888_9999_AAAA,
-            session_id: 0xBBBB,
-            n: [0xC1, 0xC2, 0xC3],
-            clock_ns: 0xDDDD,
-            slack: 0x99,
-        };
+        let mut p = ProvenanceRecord::new(4, 3, 0x0A0B_0C0D, [0xC1, 0xC2, 0xC3]);
+        p.seq = 0x1111_2222_3333_4444;
+        p.warrant = 1;
+        p.parent = 3;
+        p.topology_row_id = 0x55;
+        p.node_id = 0x66;
+        p.signer = 7;
+        p.site = 2;
+        p.image_hash_prefix = 0x7777_8888_9999_AAAA;
+        p.session_id = 0xBBBB;
+        p.clock_ns = 0xDDDD;
+        p.cites[1].ts_ns = 9;
         assert_eq!(ProvenanceRecord::from_words(&p.to_words()), p);
     }
 }

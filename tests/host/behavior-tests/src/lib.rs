@@ -1975,7 +1975,7 @@ mod decision_receipts {
         let mut p = azos_decision::ProvenanceRecord::new(2, 1, 9, [11, 22, 33]);
         p.image_hash_prefix = 0x0123_4567_89AB_CDEF;
         p.topology_row_id = 4;
-        p.cap_slot = [5, 6]; // not durable
+        p.set_authority(5, 6); // not durable in the compact form
         decision_refusal_sink(&p);
         let recs = on_disk();
         assert_eq!(recs.len(), PARTS + 1, "four parts + the image");
@@ -1984,7 +1984,7 @@ mod decision_receipts {
         let q = azos_decision::ProvenanceRecord::from_compact(&parts).unwrap();
         assert_eq!((q.rule, q.verdict, q.subject, q.n), (2, 1, 9, [11, 22, 33]));
         assert_eq!((q.image_hash_prefix, q.topology_row_id), (0x0123_4567_89AB_CDEF, 4));
-        assert_eq!(q.cap_slot, [0, 0], "a 128-bit capability does not fit the durable form");
+        assert_eq!((q.warrant, q.parent), (0, 0), "the authority does not fit the compact form");
         logger_shutdown();
         drop(_g);
         let _g2 = flight_recorder::begin(0);

@@ -72,9 +72,9 @@ recorder's compact receipts carry the recorder's own timestamp. Each stored
 record is stamped with the kernel clock (`set_clock`; nanoseconds of monotonic
 time since boot until PTP or NTP has set an offset).
 
-**Provenance record.** `ProvenanceRecord` (112 bytes, little endian) is the
+**Provenance record.** `ProvenanceRecord` (152 bytes, little endian, version 2) is the
 record plus the fields that say who and what the decision was about. It exists
-in three forms: the full form for readers on the host, a 14-word form that the
+in three forms: the full form for readers on the host, a 19-word form that the
 journal stores and the `Decisions` interface carries, and a compact form for the
 durable receipt (20-byte flight-recorder payloads, four pushed together and a
 fifth with the image hash prefix: every number whole, the receipt id, the boot,
@@ -86,8 +86,13 @@ fields are filled:
 |-------|-------|
 | `rule`, `verdict`, `subject`, `n[3]`, `seq`, `clock_ns` | Filled by every record |
 | `topology_row_id` | Filled by `placement` (the row's index plus one); 0 otherwise |
-| `slack`, `slack_unit` | With Kconfig `DECISION_SLACK`, the margin of a `kmem-charge`, `deadline-expired`, `deadline-admission` or `memory-admission` refusal, in the full form only (the journal and the durable sink); 0 otherwise |
-| `cap_slot`, `parent_cap`, `node_id`, `session_id`, `image_hash_prefix` | Part of the layout; no call site has the value, so they read 0 (the kernel keeps no image hash per task) |
+| `warrant`, `parent` | Filled by the warrant rules (`cap-derive`, `cap-revoke`) from their first two numbers; 0 otherwise |
+| `slack`, `slack_unit` | With Kconfig `DECISION_SLACK`, the margin of a `kmem-charge`, `deadline-expired`, `deadline-admission` or `memory-admission` refusal (`present` bit `PRESENT_SLACK`), in the full form only (the journal and the durable sink); 0 otherwise |
+| `signer`, `site`, `cite_count`, `cites`, `node_id`, `session_id`, `image_hash_prefix` | Part of the layout; no call site has the value, so they read 0 (the kernel keeps no image hash per task) |
+
+The `present` field says which groups of fields a writer captured, so a reader
+tells "not captured" from "captured as 0". A reader refuses a version byte it
+does not know.
 
 **Rules.** `Rule` has 66 variants (numbers 0 to 65); the first three numbers are
 what `RuleInfo::fields` names.
@@ -652,7 +657,7 @@ perfetto_export.py --self-test
 | Input | Format |
 |-------|--------|
 | `--recorder` | A flight-recorder file; the timestamps are raw timebase ticks, so `--hz` places them. Safety records are named by violation code; durable decision receipts (codes `0x1B` head, `0x1C` parts, layout version 2) are decoded to rule, verdict, subject, numbers, receipt id, boot, clock and row. |
-| `--decisions` | `why list` saved as text, or the records raw (112-byte records back to back, as `decisions/records/<n>` of the admin region holds them; file name ends `.bin`); placed by the record's clock |
+| `--decisions` | `why list` saved as text, or the records raw (152-byte records back to back, as `decisions/records/<n>` of the admin region holds them; file name ends `.bin`); placed by the record's clock |
 | `--trace` | `tracectl stream` text output, placed by its own clock |
 
 Tracks: process 1 "kernel trace" (one thread per CPU), process 2 "decisions" (one

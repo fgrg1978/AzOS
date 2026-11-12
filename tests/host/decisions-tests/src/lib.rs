@@ -38,7 +38,7 @@ mod compact;
 mod tests {
     use crate::bin::{BinSource, MAX};
     use crate::cli::{self, Cmd, Fail};
-    use azos_decision::{Rule, Verdict, PROVENANCE_SIZE};
+    use azos_decision::{Cite, Rule, Verdict, PROVENANCE_SIZE};
     use azos_decisions::*;
     use std::cell::RefCell;
     use std::sync::Mutex;
@@ -66,22 +66,21 @@ mod tests {
 
     /// A full record: every field set, to see each survive the wire.
     fn full() -> ProvenanceRecord {
-        ProvenanceRecord {
-            rule: Rule::CapDerive as u8,
-            verdict: Verdict::Admit as u8,
-            slack_unit: 2,
-            subject: 0x0A0B_0C0D,
-            seq: 0x1111_2222_3333,
-            cap_slot: [1, 2],
-            parent_cap: [3, 4],
-            topology_row_id: 0x55,
-            node_id: 0x66,
-            image_hash_prefix: 0x7777_8888_9999_AAAA,
-            session_id: 0xBBBB,
-            n: [0xC1, 0xC2, 0xC3],
-            clock_ns: 0xDDDD_EEEE,
-            slack: 0x99,
-        }
+        let mut p = ProvenanceRecord::new(Rule::CapDerive as u8, Verdict::Admit as u8, 0x0A0B_0C0D, [0xC1, 0xC2, 0xC3]);
+        p.seq = 0x1111_2222_3333;
+        p.slack_unit = 3;
+        p.slack = 0x51AC;
+        p.set_authority(1, 3);
+        p.set_row(0x55, 0x77);
+        p.node_id = 0x66;
+        p.set_image(0x7777_8888_9999_AAAA);
+        p.set_boot(0xBBBB);
+        p.set_site(5);
+        p.cite_count = 3;
+        p.cites[0] = Cite { stream: 1, pad0: 0, generation: 2, seq: 3, pad1: 0, ts_ns: 0xAAAA };
+        p.cites[1] = Cite { stream: 4, pad0: 0, generation: 5, seq: 6, pad1: 0, ts_ns: 0xBBBB };
+        p.set_clock(0xDDDD_EEEE);
+        p
     }
 
     /// The loopback: the request goes through the wire form to the server's
@@ -107,33 +106,35 @@ mod tests {
 
     // ── the codec ───────────────────────────────────────────────────────
 
-    /// The parts carry the whole record. **Canary.** Send the last word of
-    /// the record in no part (shrink `PARTS` worth of words): the record that
-    /// comes back differs in `slack`.
-    #[test]
-    fn the_parts_carry_every_field() {
-        let p = full();
-        let a = pack_part(&p, 0).unwrap();
-        let b = pack_part(&p, 1).unwrap();
-        let c = pack_part(&p, 2).unwrap();
-        assert_eq!(join_parts(&a, &b, &c), Some(p));
-        assert_eq!(pack_part(&p, 3), None);
+    fn all_parts(p: &ProvenanceRecord) -> [[u64; REPLY_WORDS]; PARTS as usize] {
+        [pack_part(p, 0).unwrap(), pack_part(p, 1).unwrap(), pack_part(p, 2).unwrap()]
     }
 
-    /// Parts of two decisions do not join, and a part 0 that says "not held"
-    /// joins nothing. **Canary.** Drop the id test in `join_parts`: the
-    /// mismatched pair joins, red.
+    /// Three parts carry the whole record, and no more than three. **Canary.**
+    /// Send word 18 of the record in no part (shrink `PARTS` worth of words):
+    /// the record that comes back differs in `cites[1]`.
+    #[test]
+    fn three_parts_carry_every_field() {
+        let p = full();
+        assert_eq!(PARTS, 3);
+        assert_eq!(join_parts(&all_parts(&p)), Some(p));
+        assert_eq!(pack_part(&p, PARTS), None);
+    }
+
+    /// Parts of two decisions do not join, in either later part, and a part 0
+    /// that says "not held" joins nothing. **Canary.** Drop the id test of one
+    /// part in `join_parts`: the mismatched set joins, red.
     #[test]
     fn parts_of_two_decisions_do_not_join() {
         let (mut p, mut q) = (full(), full());
         q.seq = p.seq + 1;
-        let a = pack_part(&p, 0).unwrap();
-        let b = pack_part(&q, 1).unwrap();
-        let c = pack_part(&p, 2).unwrap();
-        assert_eq!(join_parts(&a, &b, &c), None);
-        assert_eq!(join_parts(&a, &pack_part(&p, 1).unwrap(), &pack_part(&q, 2).unwrap()), None);
+        for bad in [1usize, 2] {
+            let mut parts = all_parts(&p);
+            parts[bad] = pack_part(&q, bad as u32).unwrap();
+            assert_eq!(join_parts(&parts), None, "part {bad} of another decision");
+        }
         p.seq = 0;
-        assert_eq!(join_parts(&pack_part(&p, 0).unwrap(), &pack_part(&p, 1).unwrap(), &pack_part(&p, 2).unwrap()), None);
+        assert_eq!(join_parts(&all_parts(&p)), None);
     }
 
     #[test]
@@ -226,7 +227,7 @@ mod tests {
         assert_eq!(s.total(), 0);
     }
 
-    /// A slot rewritten between the parts: the client sees ids that
+    /// A slot rewritten between the two parts: the client sees ids that
     /// differ and says "not held" instead of joining halves of two decisions.
     /// **Canary.** Skip the retry's id check in `fetch`: the halves join.
     #[test]
@@ -250,6 +251,23 @@ mod tests {
         let c = Flaky(vec![rec(5, Rule::CapDenial, Verdict::Deny, 1, [1, 1, 1]), rec(6, Rule::CapDenial, Verdict::Deny, 2, [2, 2, 2])], Default::default());
         assert_eq!(fetch(&c, 5).unwrap(), None);
         assert_eq!(c.1.get(), 6, "two tries, three parts each, then give up");
+    }
+
+    /// A slot rewritten between the second and the third part is not joined
+    /// either. **Canary.** Join without checking part 2's id: the halves join.
+    #[test]
+    fn a_rewrite_before_the_last_part_is_not_joined() {
+        struct Late(Vec<ProvenanceRecord>);
+        impl DecisionsCall for Late {
+            fn query(&self, _: [u64; 2]) -> azos_idl::Result<[u64; REPLY_WORDS]> {
+                Ok([0; REPLY_WORDS])
+            }
+            fn get(&self, _id: u64, part: u32) -> azos_idl::Result<[u64; REPLY_WORDS]> {
+                Ok(pack_part(&self.0[(part == 2) as usize], part).unwrap())
+            }
+        }
+        let c = Late(vec![rec(5, Rule::CapDenial, Verdict::Deny, 1, [1, 1, 1]), rec(6, Rule::CapDenial, Verdict::Deny, 2, [2, 2, 2])]);
+        assert_eq!(fetch(&c, 5).unwrap(), None);
     }
 
     // ── the why tool ────────────────────────────────────────────────────
@@ -512,7 +530,7 @@ mod tests {
     #[test]
     fn a_package_refusal_keeps_its_image_and_row() {
         let _g = guard();
-        let origin = azos_decision::Origin { topology_row_id: 12, image_hash_prefix: 0x1122_3344_5566_7788, ..Default::default() };
+        let origin = azos_decision::Origin { topology_row_id: 12, image_hash_prefix: 0x1122_3344_5566_7788 };
         let id = azos_decision::record_with(Rule::PackageInstall, Verdict::Refuse, 0, [0, 2, 3], origin);
         assert_ne!(id, 0, "a refusal is a receipt");
         let p = azos_decision::lookup(id).expect("the refusal is in the journal");
@@ -1080,6 +1098,9 @@ mod sealmark {
         assert!(why(&s, 5).ends_with("  sealed    unknown: the decision server reads no sealed log (Kconfig SEC_LOG, DECISD_SEAL_MARK)\n"));
     }
 }
+
+#[cfg(test)]
+mod receipt;
 
 #[cfg(test)]
 mod login_lines {

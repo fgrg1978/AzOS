@@ -25,30 +25,43 @@
 //! the first number, parts 1 and 2 the second and the third number (each whole,
 //! 64 bits) with the boot (`session_id`, low 32 bits) and the topology row,
 //! part 3 the clock and the high half of `seq`, and part 4 the
-//! `image_hash_prefix`. NOT durable, because there is no room: `cap_slot` and
-//! `parent_cap` (128 bits each), `node_id`, the `slack` with its unit and the high
-//! half of `session_id`. The slack is derived from the numbers the receipt keeps
-//! whole, so a replay of a receipt recomputes it.
+//! `image_hash_prefix`. NOT durable, because there is no room: `warrant`,
+//! `parent`, `signer`, `site`, `slack`, `cites`, `node_id`, `present` and the
+//! high half of `session_id`. The full form's version ([`FULL_VERSION`]) and the
+//! compact one change apart: a full-form field the receipt does not carry
+//! leaves the receipt as it was.
 //!
-//! **Versions.** Each byte form names its own layout: the full form in its byte
-//! [`OFF_VERSION`] ([`FULL_VERSION`]), the compact form in every payload's
-//! high nibble ([`COMPACT_VERSION`]). They change apart (a full-form field the
-//! compact form does not carry leaves the receipt as it was), and a reader of
-//! either refuses a version it does not know.
+//! **Absent is explicit.** `present` says which groups of fields a writer
+//! captured ([`PRESENT_CLOCK`] and the bits after it), so a reader tells "not
+//! captured" from "captured as 0". A field whose bit is clear is 0 in every
+//! form. `rule`, `verdict`, `subject`, `seq` and `n` are always real.
 //!
-//! **Sources today.** `rule`, `verdict`, `subject` and `n` are
-//! real. `seq` is the decision's id (the sequence number every record
-//! claims, ring on or off) and `clock_ns` the kernel clock when it was
-//! written (0 when no clock was installed). Every
-//! other field is reserved until L4 / Phase 9 and stays 0 until a call site
-//! has the value: the kernel keeps no image hash per task (it hashes at exec
-//! and keeps the profile), no durable refusal site holds a raw capability
-//! (`Rule::CapDenial` is a `Deny`, ring only) and none of the boot admissions
-//! names the offending topology row.
+//! **Version.** Byte 2 is [`FULL_VERSION`]. A reader refuses a layout it does not
+//! know ([`ProvError::Version`]); a writer emits one layout only.
 use core::fmt;
 
 /// Size of the full form. Asserted.
-pub const SIZE: usize = 112;
+pub const SIZE: usize = 152;
+
+/// The layout this build writes and reads (byte 2 of the full form).
+pub const FULL_VERSION: u8 = 2;
+
+/// `present` bits: which groups of fields the writer captured.
+pub const PRESENT_CLOCK: u16 = 1 << 0;
+/// `slack`, `slack_unit`.
+pub const PRESENT_SLACK: u16 = 1 << 1;
+/// `warrant`, `parent`.
+pub const PRESENT_AUTHORITY: u16 = 1 << 2;
+/// `topology_row_id`, `signer`.
+pub const PRESENT_ROW: u16 = 1 << 3;
+/// `image_hash_prefix`.
+pub const PRESENT_IMAGE: u16 = 1 << 4;
+/// `session_id`.
+pub const PRESENT_BOOT: u16 = 1 << 5;
+/// `cite_count`, `cites`.
+pub const PRESENT_CITES: u16 = 1 << 6;
+/// `site`.
+pub const PRESENT_SITE: u16 = 1 << 7;
 
 /// Flight-recorder payload code of the compact base (the receipt).
 pub const COMPACT_BASE_CODE: u8 = 0x1B;
@@ -74,60 +87,91 @@ pub const fn warrant_ref(domain_key: u32, slot: u16, generation: u16) -> u64 {
     (domain_key as u64) << 32 | (slot as u64) << 16 | generation as u64
 }
 
-/// One decision with its provenance.
+/// A cited input sample, as the kernel resolved it when the decision read it
+/// (not the issuer's reference: a stamp can be overwritten after the decision).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct Cite {
+    pub stream: u16,
+    pub pad0: u16,
+    pub generation: u32,
+    pub seq: u32,
+    pub pad1: u32,
+    pub ts_ns: u64,
+}
+/// Bytes of one [`Cite`] on the wire.
+pub const CITE_SIZE: usize = 24;
+const _: () = assert!(core::mem::size_of::<Cite>() == CITE_SIZE);
+
+/// One decision with its provenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct ProvenanceRecord {
     pub rule: u8,
     pub verdict: u8,
-    /// What [`Self::slack`] counts ([`crate::slack::unit`]); 0 = the record
-    /// carries no slack.
+    /// [`FULL_VERSION`].
+    pub version: u8,
+    /// The unit of `slack` ([`crate::slack::unit`]; 0 none).
     pub slack_unit: u8,
     /// The task id, or a CPU/row count: per rule (`RuleInfo::subject`).
     pub subject: u32,
     /// The decision's id: the sequence number it claimed when it was written
     /// (0: none, the record was never stored).
     pub seq: u64,
-    /// The raw 128-bit capability slot the decision was about, as two LE
-    /// words (low first). Reserved until L4 / Phase 9: 0.
-    pub cap_slot: [u64; 2],
-    /// The capability it was derived from. Reserved until L4 / Phase 9: 0.
-    pub parent_cap: [u64; 2],
-    /// The topology row. 0 = none known (row ids are 1-based on the wire).
-    pub topology_row_id: u32,
-    /// The node of a distributed system (`azos_rpc`'s journal sets it).
-    pub node_id: u32,
-    /// The first 8 bytes of the subject's image SHA-256, big-endian as a
-    /// number. 0 = unknown (the kernel keeps none per task today).
-    pub image_hash_prefix: u64,
-    /// The boot/session the record belongs to. Reserved until Phase 9: 0.
-    pub session_id: u64,
-    pub n: [u64; 3],
     /// The kernel clock when the decision was written, in nanoseconds of
     /// TAI-based monotonic time (`crate::set_clock` plus `crate::set_tai_offset`:
     /// time since boot until PTP or NTP has set the offset); 0 = no clock
     /// installed.
     pub clock_ns: u64,
-    /// The margin of the decision, in [`Self::slack_unit`]: for a refusal how
-    /// much more the inputs would have had to give for it to be an admission,
-    /// for an admission how much worse they could have been (`crate::slack`).
-    /// 0 with `slack_unit` 0: none. Written only with Kconfig
-    /// `DECISION_SLACK`, and only on the durable path (the journal and the
-    /// sink's full form). The ring and the compact receipt do not carry it: a
-    /// receipt keeps the numbers whole, so its slack is recomputed.
+    pub n: [u64; 3],
+    /// The margin of the comparison, in `slack_unit`: for a refusal how much
+    /// more the inputs would have had to give for it to be an admission
+    /// (`crate::slack`). Set with [`PRESENT_SLACK`] by the sites that compute
+    /// one, only with Kconfig `DECISION_SLACK`; the ring and the compact
+    /// receipt do not carry it (a receipt keeps the numbers whole, so its slack
+    /// is recomputed).
     pub slack: u64,
+    /// The capability the decision was about, as [`warrant_ref`]; 0 none.
+    pub warrant: u64,
+    /// The capability it was derived from, as [`warrant_ref`]; 0 a root or none.
+    pub parent: u64,
+    /// The first 8 bytes of the subject's image SHA-256, big-endian as a
+    /// number. 0 = unknown.
+    pub image_hash_prefix: u64,
+    /// The boot the record belongs to: the log file serial today, the boot
+    /// anchor's first bytes once the log is integrity-chained.
+    pub session_id: u64,
+    /// The topology row. 0 = none known (row ids are 1-based on the wire).
+    pub topology_row_id: u32,
+    /// The node of a distributed system. 0 = local.
+    pub node_id: u32,
+    /// The 1-based topology signer that signed the row or the package; 0 none.
+    pub signer: u16,
+    /// Which groups of fields were captured (`PRESENT_*`).
+    pub present: u16,
+    /// Cited samples the decision judged (all of them; two are kept).
+    pub cite_count: u8,
+    /// Which writer of the rule wrote this record; 0 none.
+    pub site: u8,
+    /// 0. A reader refuses another value in this version.
+    pub reserved: u16,
+    pub cites: [Cite; 2],
 }
 const _: () = assert!(core::mem::size_of::<ProvenanceRecord>() == SIZE);
 const _: () = assert!(core::mem::align_of::<ProvenanceRecord>() == 8);
 const _: () = assert!(COMPACT_BYTES == 20);
+
+impl Default for ProvenanceRecord {
+    fn default() -> Self {
+        Self::new(0, 0, 0, [0; 3])
+    }
+}
 
 /// Why a record did not decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProvError {
     /// Fewer bytes than the form needs.
     Short,
-    /// The full form's version byte is not [`FULL_VERSION`].
-    Version(u8),
     /// The compact payload's code byte is not the base / extension code, or
     /// its layout version is not [`COMPACT_VERSION`].
     Code(u8),
@@ -135,6 +179,10 @@ pub enum ProvError {
     Mismatch,
     /// A part the layout requires is missing (a receipt cut by a reset).
     Incomplete,
+    /// The full form's version byte is not [`FULL_VERSION`].
+    Version(u8),
+    /// The reserved bytes are not 0.
+    Reserved,
 }
 
 // Wire offsets of the full form. Written out, not `offset_of!`, so a reader
@@ -145,29 +193,37 @@ pub const OFF_VERSION: usize = 2;
 pub const OFF_SLACK_UNIT: usize = 3;
 pub const OFF_SUBJECT: usize = 4;
 pub const OFF_SEQ: usize = 8;
-pub const OFF_CAP_SLOT: usize = 16;
-pub const OFF_PARENT_CAP: usize = 32;
-pub const OFF_TOPOLOGY_ROW: usize = 48;
-pub const OFF_NODE: usize = 52;
-pub const OFF_IMAGE: usize = 56;
-pub const OFF_SESSION: usize = 64;
-pub const OFF_N: usize = 72;
-pub const OFF_CLOCK: usize = 96;
-pub const OFF_SLACK: usize = 104;
+pub const OFF_CLOCK: usize = 16;
+pub const OFF_N: usize = 24;
+pub const OFF_SLACK: usize = 48;
+pub const OFF_WARRANT: usize = 56;
+pub const OFF_PARENT: usize = 64;
+pub const OFF_IMAGE: usize = 72;
+pub const OFF_SESSION: usize = 80;
+pub const OFF_TOPOLOGY_ROW: usize = 88;
+pub const OFF_NODE: usize = 92;
+pub const OFF_SIGNER: usize = 96;
+pub const OFF_PRESENT: usize = 98;
+pub const OFF_CITE_COUNT: usize = 100;
+pub const OFF_SITE: usize = 101;
+pub const OFF_RESERVED: usize = 102;
+pub const OFF_CITES: usize = 104;
 
-/// The full form's version, byte [`OFF_VERSION`]: the layout of the other
-/// bytes. `from_bytes` refuses another, so a log written under a layout this
-/// reader does not know is never read as the current one.
-pub const FULL_VERSION: u8 = 1;
+/// Words of the word form: the full form's bytes as little-endian words.
+pub const WORDS: usize = SIZE / 8;
+const _: () = assert!(WORDS == 19 && SIZE % 8 == 0);
 
-/// Words of the word form.
-pub const WORDS: usize = 14;
-
+fn put16(b: &mut [u8], at: usize, v: u16) {
+    b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+}
 fn put32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 fn put64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn get16(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
 }
 fn get32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
@@ -178,135 +234,204 @@ fn get64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
+impl Cite {
+    fn put(&self, b: &mut [u8], at: usize) {
+        put16(b, at, self.stream);
+        put16(b, at + 2, self.pad0);
+        put32(b, at + 4, self.generation);
+        put32(b, at + 8, self.seq);
+        put32(b, at + 12, self.pad1);
+        put64(b, at + 16, self.ts_ns);
+    }
+    fn get(b: &[u8], at: usize) -> Self {
+        Self {
+            stream: get16(b, at),
+            pad0: get16(b, at + 2),
+            generation: get32(b, at + 4),
+            seq: get32(b, at + 8),
+            pad1: get32(b, at + 12),
+            ts_ns: get64(b, at + 16),
+        }
+    }
+}
+
 impl ProvenanceRecord {
-    /// A record with the reserved fields at 0.
+    /// A record with every group not captured.
     pub const fn new(rule: u8, verdict: u8, subject: u32, n: [u64; 3]) -> Self {
         Self {
             rule,
             verdict,
+            version: FULL_VERSION,
             slack_unit: 0,
             subject,
             seq: 0,
-            cap_slot: [0; 2],
-            parent_cap: [0; 2],
-            topology_row_id: 0,
-            node_id: 0,
+            clock_ns: 0,
+            n,
+            slack: 0,
+            warrant: 0,
+            parent: 0,
             image_hash_prefix: 0,
             session_id: 0,
-            n,
-            clock_ns: 0,
-            slack: 0,
+            topology_row_id: 0,
+            node_id: 0,
+            signer: 0,
+            present: 0,
+            cite_count: 0,
+            site: 0,
+            reserved: 0,
+            cites: [Cite { stream: 0, pad0: 0, generation: 0, seq: 0, pad1: 0, ts_ns: 0 }; 2],
         }
     }
 
     /// The ring's record, widened. The warrant rules (`Rule::CapDerive`,
     /// `Rule::CapRevoke`) carry the capability and its parent as packed
     /// references ([`warrant_ref`]) in their first two numbers; those become
-    /// `cap_slot` and `parent_cap` (low word) and leave `n[0]`, `n[1]` 0. Every
-    /// other provenance field is 0.
+    /// `warrant` and `parent` and leave `n[0]`, `n[1]` 0. Every other group
+    /// is not captured.
     pub fn from_record(r: &crate::Record) -> Self {
         let mut p = Self::new(r.rule, r.verdict, r.subject, r.n);
         p.seq = r.seq;
-        p.clock_ns = crate::ticks_to_tai_ns(r.ts);
+        p.set_clock(crate::ticks_to_tai_ns(r.ts));
         if r.rule == crate::Rule::CapDerive as u8 || r.rule == crate::Rule::CapRevoke as u8 {
-            p.cap_slot = [r.n[0], 0];
-            p.parent_cap = [r.n[1], 0];
+            p.set_authority(r.n[0], r.n[1]);
             p.n[0] = 0;
             p.n[1] = 0;
         }
         p
     }
 
+    /// Store the clock and mark it captured; 0 (no clock installed) is not.
+    pub fn set_clock(&mut self, ns: u64) {
+        self.clock_ns = ns;
+        if ns != 0 {
+            self.present |= PRESENT_CLOCK;
+        }
+    }
+
+    pub fn set_authority(&mut self, warrant: u64, parent: u64) {
+        self.warrant = warrant;
+        self.parent = parent;
+        self.present |= PRESENT_AUTHORITY;
+    }
+
+    pub fn set_row(&mut self, topology_row_id: u32, signer: u16) {
+        self.topology_row_id = topology_row_id;
+        self.signer = signer;
+        self.present |= PRESENT_ROW;
+    }
+
+    pub fn set_image(&mut self, prefix: u64) {
+        self.image_hash_prefix = prefix;
+        self.present |= PRESENT_IMAGE;
+    }
+
+    pub fn set_boot(&mut self, session_id: u64) {
+        self.session_id = session_id;
+        self.present |= PRESENT_BOOT;
+    }
+
+    pub fn set_site(&mut self, site: u8) {
+        self.site = site;
+        self.present |= PRESENT_SITE;
+    }
+
+    pub fn set_slack(&mut self, unit: u8, slack: u64) {
+        self.slack_unit = unit;
+        self.slack = slack;
+        self.present |= PRESENT_SLACK;
+    }
+
     pub fn to_bytes(&self) -> [u8; SIZE] {
         let mut b = [0u8; SIZE];
         b[OFF_RULE] = self.rule;
         b[OFF_VERDICT] = self.verdict;
-        b[OFF_VERSION] = FULL_VERSION;
+        b[OFF_VERSION] = self.version;
         b[OFF_SLACK_UNIT] = self.slack_unit;
         put32(&mut b, OFF_SUBJECT, self.subject);
         put64(&mut b, OFF_SEQ, self.seq);
-        for i in 0..2 {
-            put64(&mut b, OFF_CAP_SLOT + 8 * i, self.cap_slot[i]);
-            put64(&mut b, OFF_PARENT_CAP + 8 * i, self.parent_cap[i]);
-        }
-        put32(&mut b, OFF_TOPOLOGY_ROW, self.topology_row_id);
-        put32(&mut b, OFF_NODE, self.node_id);
-        put64(&mut b, OFF_IMAGE, self.image_hash_prefix);
-        put64(&mut b, OFF_SESSION, self.session_id);
+        put64(&mut b, OFF_CLOCK, self.clock_ns);
         for i in 0..3 {
             put64(&mut b, OFF_N + 8 * i, self.n[i]);
         }
-        put64(&mut b, OFF_CLOCK, self.clock_ns);
         put64(&mut b, OFF_SLACK, self.slack);
+        put64(&mut b, OFF_WARRANT, self.warrant);
+        put64(&mut b, OFF_PARENT, self.parent);
+        put64(&mut b, OFF_IMAGE, self.image_hash_prefix);
+        put64(&mut b, OFF_SESSION, self.session_id);
+        put32(&mut b, OFF_TOPOLOGY_ROW, self.topology_row_id);
+        put32(&mut b, OFF_NODE, self.node_id);
+        put16(&mut b, OFF_SIGNER, self.signer);
+        put16(&mut b, OFF_PRESENT, self.present);
+        b[OFF_CITE_COUNT] = self.cite_count;
+        b[OFF_SITE] = self.site;
+        put16(&mut b, OFF_RESERVED, self.reserved);
+        for i in 0..2 {
+            self.cites[i].put(&mut b, OFF_CITES + CITE_SIZE * i);
+        }
         b
     }
 
-    /// The word form: `[rule | verdict << 8 | slack_unit << 16 | subject << 32,
-    /// seq, clock_ns, n0, n1, n2, image_hash_prefix, topology_row_id | node_id << 32,
-    /// session_id, cap_slot lo, hi, parent_cap lo, hi, slack]`.
-    pub const fn to_words(&self) -> [u64; WORDS] {
-        [
-            self.rule as u64 | (self.verdict as u64) << 8 | (self.slack_unit as u64) << 16 | (self.subject as u64) << 32,
-            self.seq,
-            self.clock_ns,
-            self.n[0],
-            self.n[1],
-            self.n[2],
-            self.image_hash_prefix,
-            self.topology_row_id as u64 | (self.node_id as u64) << 32,
-            self.session_id,
-            self.cap_slot[0],
-            self.cap_slot[1],
-            self.parent_cap[0],
-            self.parent_cap[1],
-            self.slack,
-        ]
+    /// The word form: the full form's bytes as little-endian words, so word
+    /// `k` is bytes `8k..8k+8` of [`Self::to_bytes`].
+    pub fn to_words(&self) -> [u64; WORDS] {
+        let b = self.to_bytes();
+        let mut w = [0u64; WORDS];
+        for (k, v) in w.iter_mut().enumerate() {
+            *v = get64(&b, 8 * k);
+        }
+        w
     }
 
-    /// The record a word form means ([`Self::to_words`] undone).
-    pub const fn from_words(w: &[u64; WORDS]) -> Self {
+    /// The record a word form means ([`Self::to_words`] undone). Not
+    /// validated: the words are the journal's own, written by this build.
+    pub fn from_words(w: &[u64; WORDS]) -> Self {
+        let mut b = [0u8; SIZE];
+        for (k, v) in w.iter().enumerate() {
+            put64(&mut b, 8 * k, *v);
+        }
+        Self::decode(&b)
+    }
+
+    fn decode(b: &[u8]) -> Self {
         Self {
-            rule: w[0] as u8,
-            verdict: (w[0] >> 8) as u8,
-            slack_unit: (w[0] >> 16) as u8,
-            subject: (w[0] >> 32) as u32,
-            seq: w[1],
-            cap_slot: [w[9], w[10]],
-            parent_cap: [w[11], w[12]],
-            slack: w[13],
-            topology_row_id: w[7] as u32,
-            node_id: (w[7] >> 32) as u32,
-            image_hash_prefix: w[6],
-            session_id: w[8],
-            n: [w[3], w[4], w[5]],
-            clock_ns: w[2],
+            rule: b[OFF_RULE],
+            verdict: b[OFF_VERDICT],
+            version: b[OFF_VERSION],
+            slack_unit: b[OFF_SLACK_UNIT],
+            subject: get32(b, OFF_SUBJECT),
+            seq: get64(b, OFF_SEQ),
+            clock_ns: get64(b, OFF_CLOCK),
+            n: [get64(b, OFF_N), get64(b, OFF_N + 8), get64(b, OFF_N + 16)],
+            slack: get64(b, OFF_SLACK),
+            warrant: get64(b, OFF_WARRANT),
+            parent: get64(b, OFF_PARENT),
+            image_hash_prefix: get64(b, OFF_IMAGE),
+            session_id: get64(b, OFF_SESSION),
+            topology_row_id: get32(b, OFF_TOPOLOGY_ROW),
+            node_id: get32(b, OFF_NODE),
+            signer: get16(b, OFF_SIGNER),
+            present: get16(b, OFF_PRESENT),
+            cite_count: b[OFF_CITE_COUNT],
+            site: b[OFF_SITE],
+            reserved: get16(b, OFF_RESERVED),
+            cites: [Cite::get(b, OFF_CITES), Cite::get(b, OFF_CITES + CITE_SIZE)],
         }
     }
 
-    /// Decode the full form.
+    /// Decode the full form; a version this build does not write, or a
+    /// reserved field that is not 0, is refused.
     pub fn from_bytes(b: &[u8]) -> Result<Self, ProvError> {
         if b.len() < SIZE {
             return Err(ProvError::Short);
         }
-        if b[OFF_VERSION] != FULL_VERSION {
+        if b[OFF_VERSION] != FULL_VERSION && !cfg!(feature = "provenance-version-skip-canary") {
             return Err(ProvError::Version(b[OFF_VERSION]));
         }
-        Ok(Self {
-            rule: b[OFF_RULE],
-            verdict: b[OFF_VERDICT],
-            slack_unit: b[OFF_SLACK_UNIT],
-            subject: get32(b, OFF_SUBJECT),
-            seq: get64(b, OFF_SEQ),
-            cap_slot: [get64(b, OFF_CAP_SLOT), get64(b, OFF_CAP_SLOT + 8)],
-            parent_cap: [get64(b, OFF_PARENT_CAP), get64(b, OFF_PARENT_CAP + 8)],
-            topology_row_id: get32(b, OFF_TOPOLOGY_ROW),
-            node_id: get32(b, OFF_NODE),
-            image_hash_prefix: get64(b, OFF_IMAGE),
-            session_id: get64(b, OFF_SESSION),
-            n: [get64(b, OFF_N), get64(b, OFF_N + 8), get64(b, OFF_N + 16)],
-            clock_ns: get64(b, OFF_CLOCK),
-            slack: get64(b, OFF_SLACK),
-        })
+        let p = Self::decode(b);
+        if p.reserved != 0 {
+            return Err(ProvError::Reserved);
+        }
+        Ok(p)
     }
 
     /// Is this a safety refusal ([`crate::Rule::is_safety`]), or the report that
@@ -491,23 +616,26 @@ impl ProvenanceRecord {
                 }
             }
         }
-        if self.cap_slot != [0; 2] {
-            write!(w, " cap={:016x}{:016x}", self.cap_slot[1], self.cap_slot[0])?;
-        }
-        if self.parent_cap != [0; 2] {
-            write!(w, " parent={:016x}{:016x}", self.parent_cap[1], self.parent_cap[0])?;
+        if self.present & PRESENT_AUTHORITY != 0 {
+            write!(w, " warrant={:016x} parent={:016x}", self.warrant, self.parent)?;
         }
         if self.topology_row_id != 0 {
             write!(w, " row={}", self.topology_row_id)?;
+        }
+        if self.signer != 0 {
+            write!(w, " signer={}", self.signer)?;
+        }
+        if self.present & PRESENT_SITE != 0 {
+            write!(w, " site={}", self.site)?;
+        }
+        if self.present & PRESENT_SLACK != 0 {
+            write!(w, " slack={}{}", self.slack, crate::slack::unit_name(self.slack_unit))?;
         }
         if self.image_hash_prefix != 0 {
             write!(w, " image={:016x}", self.image_hash_prefix)?;
         }
         if self.node_id != 0 {
             write!(w, " node={}", self.node_id)?;
-        }
-        if self.slack_unit != 0 {
-            write!(w, " slack={}{}", self.slack, crate::slack::unit_name(self.slack_unit))?;
         }
         if self.session_id != 0 {
             write!(w, " session={}", self.session_id)?;
@@ -573,19 +701,32 @@ impl ProvenanceRecord {
         write!(w, "\n")?;
         let yes = self.verdict == crate::Verdict::Admit as u8 || self.verdict == crate::Verdict::Place as u8;
         write!(w, "  rejected  {}\n", if yes { info.rejected_if_yes } else { info.rejected_if_no })?;
-        let hex128 = |w: &mut dyn fmt::Write, name: &str, v: [u64; 2]| -> fmt::Result {
-            if v == [0; 2] {
-                write!(w, "  {:<9} -\n", name)
+        let hex = |w: &mut dyn fmt::Write, name: &str, on: bool, v: u64| -> fmt::Result {
+            if on {
+                write!(w, "  {:<9} {:016x}\n", name, v)
             } else {
-                write!(w, "  {:<9} {:016x}{:016x}\n", name, v[1], v[0])
+                write!(w, "  {:<9} -\n", name)
             }
         };
-        hex128(w, "cap", self.cap_slot)?;
-        hex128(w, "parent", self.parent_cap)?;
-        if self.topology_row_id == 0 {
+        let authority = self.present & PRESENT_AUTHORITY != 0;
+        hex(w, "warrant", authority, self.warrant)?;
+        hex(w, "parent", authority, self.parent)?;
+        if self.present & PRESENT_ROW == 0 && self.topology_row_id == 0 {
             write!(w, "  row       -\n")?;
-        } else {
+        } else if self.signer == 0 {
             write!(w, "  row       {}\n", self.topology_row_id)?;
+        } else {
+            write!(w, "  row       {} signer {}\n", self.topology_row_id, self.signer)?;
+        }
+        if self.present & PRESENT_SITE == 0 {
+            write!(w, "  site      -\n")?;
+        } else {
+            write!(w, "  site      {}\n", self.site)?;
+        }
+        if self.present & PRESENT_SLACK == 0 {
+            write!(w, "  slack     -\n")?;
+        } else {
+            write!(w, "  slack     {}{}\n", self.slack, crate::slack::unit_name(self.slack_unit))?;
         }
         if self.image_hash_prefix == 0 {
             write!(w, "  image     -\n")?;
@@ -646,22 +787,24 @@ mod tests {
     use std::string::String;
 
     fn full() -> ProvenanceRecord {
-        ProvenanceRecord {
-            rule: 4,
-            verdict: 3,
-            slack_unit: 2,
-            subject: 0x0A0B_0C0D,
-            seq: 0x1111_2222_3333_4444,
-            cap_slot: [0x01, 0x02],
-            parent_cap: [0x03, 0x04],
-            topology_row_id: 0x55,
-            node_id: 0x66,
-            slack: 0x1234_5678_9ABC,
-            image_hash_prefix: 0x7777_8888_9999_AAAA,
-            session_id: 0xBBBB,
-            n: [0xC1, 0xC2, 0xC3],
-            clock_ns: 0xDDDD_EEEE,
-        }
+        let mut p = ProvenanceRecord::new(4, 3, 0x0A0B_0C0D, [0xC1, 0xC2, 0xC3]);
+        p.seq = 0x1111_2222_3333_4444;
+        p.slack_unit = 2;
+        p.slack = 0x51AC;
+        p.warrant = 0x01;
+        p.parent = 0x03;
+        p.topology_row_id = 0x55;
+        p.node_id = 0x66;
+        p.signer = 0x77;
+        p.image_hash_prefix = 0x7777_8888_9999_AAAA;
+        p.session_id = 0xBBBB;
+        p.clock_ns = 0xDDDD_EEEE;
+        p.present = 0x00FF;
+        p.cite_count = 3;
+        p.site = 9;
+        p.cites[0] = Cite { stream: 1, pad0: 0, generation: 2, seq: 3, pad1: 0, ts_ns: 0xAAAA_BBBB_CCCC };
+        p.cites[1] = Cite { stream: 4, pad0: 0, generation: 5, seq: 6, pad1: 0, ts_ns: 0x1234 };
+        p
     }
 
     /// **Canary.** Change `SIZE` or add a field: the const assert does not
@@ -670,37 +813,51 @@ mod tests {
     fn round_trip_every_field() {
         let p = full();
         assert_eq!(ProvenanceRecord::from_bytes(&p.to_bytes()), Ok(p));
+        assert_eq!(ProvenanceRecord::from_words(&p.to_words()), p);
     }
 
-    /// Each field at its documented offset. **Canary.** Swap two `put*` calls
-    /// in `to_bytes`: the offset the assertion names goes red.
+    /// Each field at its documented offset (the table of the design). **Canary.**
+    /// Swap two `put*` calls in `to_bytes`: the offset the assertion names goes red.
     #[test]
     fn fields_sit_at_their_offsets() {
         let b = full().to_bytes();
-        assert_eq!((b[OFF_RULE], b[OFF_VERDICT]), (4, 3));
+        assert_eq!((b[OFF_RULE], b[OFF_VERDICT], b[OFF_VERSION], b[OFF_SLACK_UNIT]), (4, 3, FULL_VERSION, 2));
         assert_eq!(get32(&b, OFF_SUBJECT), 0x0A0B_0C0D);
         assert_eq!(get64(&b, OFF_SEQ), 0x1111_2222_3333_4444);
-        assert_eq!((get64(&b, OFF_CAP_SLOT), get64(&b, OFF_CAP_SLOT + 8)), (1, 2));
-        assert_eq!((get64(&b, OFF_PARENT_CAP), get64(&b, OFF_PARENT_CAP + 8)), (3, 4));
-        assert_eq!(get32(&b, OFF_TOPOLOGY_ROW), 0x55);
-        assert_eq!(get32(&b, OFF_NODE), 0x66);
-        assert_eq!(get64(&b, OFF_SLACK), 0x1234_5678_9ABC);
-        assert_eq!(b[OFF_VERSION], FULL_VERSION);
-        assert_eq!(b[OFF_SLACK_UNIT], 2);
+        assert_eq!(get64(&b, OFF_CLOCK), 0xDDDD_EEEE);
+        assert_eq!((get64(&b, OFF_N), get64(&b, OFF_N + 8), get64(&b, OFF_N + 16)), (0xC1, 0xC2, 0xC3));
+        assert_eq!(get64(&b, OFF_SLACK), 0x51AC);
+        assert_eq!((get64(&b, OFF_WARRANT), get64(&b, OFF_PARENT)), (1, 3));
         assert_eq!(get64(&b, OFF_IMAGE), 0x7777_8888_9999_AAAA);
         assert_eq!(get64(&b, OFF_SESSION), 0xBBBB);
-        assert_eq!((get64(&b, OFF_N), get64(&b, OFF_N + 8), get64(&b, OFF_N + 16)), (0xC1, 0xC2, 0xC3));
-        assert_eq!(get64(&b, OFF_CLOCK), 0xDDDD_EEEE);
-        assert_eq!(core::mem::offset_of!(ProvenanceRecord, clock_ns), OFF_CLOCK);
+        assert_eq!((get32(&b, OFF_TOPOLOGY_ROW), get32(&b, OFF_NODE)), (0x55, 0x66));
+        assert_eq!((get16(&b, OFF_SIGNER), get16(&b, OFF_PRESENT)), (0x77, 0xFF));
+        assert_eq!((b[OFF_CITE_COUNT], b[OFF_SITE], get16(&b, OFF_RESERVED)), (3, 9, 0));
+        assert_eq!((get16(&b, OFF_CITES), get32(&b, OFF_CITES + 4), get32(&b, OFF_CITES + 8)), (1, 2, 3));
+        assert_eq!(get64(&b, OFF_CITES + 16), 0xAAAA_BBBB_CCCC);
+        assert_eq!((get16(&b, OFF_CITES + CITE_SIZE), get64(&b, OFF_CITES + CITE_SIZE + 16)), (4, 0x1234));
+        assert_eq!(OFF_CITES + 2 * CITE_SIZE, SIZE);
         // The wire offsets are the struct's.
-        assert_eq!(core::mem::offset_of!(ProvenanceRecord, seq), OFF_SEQ);
-        assert_eq!(core::mem::offset_of!(ProvenanceRecord, cap_slot), OFF_CAP_SLOT);
-        assert_eq!(core::mem::offset_of!(ProvenanceRecord, parent_cap), OFF_PARENT_CAP);
-        assert_eq!(core::mem::offset_of!(ProvenanceRecord, topology_row_id), OFF_TOPOLOGY_ROW);
-        assert_eq!(core::mem::offset_of!(ProvenanceRecord, image_hash_prefix), OFF_IMAGE);
-        assert_eq!(core::mem::offset_of!(ProvenanceRecord, n), OFF_N);
-        assert_eq!(core::mem::offset_of!(ProvenanceRecord, slack), OFF_SLACK);
-        assert_eq!(core::mem::offset_of!(ProvenanceRecord, node_id), OFF_NODE);
+        let off = core::mem::offset_of;
+        assert_eq!(off!(ProvenanceRecord, version), OFF_VERSION);
+        assert_eq!(off!(ProvenanceRecord, slack_unit), OFF_SLACK_UNIT);
+        assert_eq!(off!(ProvenanceRecord, subject), OFF_SUBJECT);
+        assert_eq!(off!(ProvenanceRecord, seq), OFF_SEQ);
+        assert_eq!(off!(ProvenanceRecord, clock_ns), OFF_CLOCK);
+        assert_eq!(off!(ProvenanceRecord, n), OFF_N);
+        assert_eq!(off!(ProvenanceRecord, slack), OFF_SLACK);
+        assert_eq!(off!(ProvenanceRecord, warrant), OFF_WARRANT);
+        assert_eq!(off!(ProvenanceRecord, parent), OFF_PARENT);
+        assert_eq!(off!(ProvenanceRecord, image_hash_prefix), OFF_IMAGE);
+        assert_eq!(off!(ProvenanceRecord, session_id), OFF_SESSION);
+        assert_eq!(off!(ProvenanceRecord, topology_row_id), OFF_TOPOLOGY_ROW);
+        assert_eq!(off!(ProvenanceRecord, node_id), OFF_NODE);
+        assert_eq!(off!(ProvenanceRecord, signer), OFF_SIGNER);
+        assert_eq!(off!(ProvenanceRecord, present), OFF_PRESENT);
+        assert_eq!(off!(ProvenanceRecord, cite_count), OFF_CITE_COUNT);
+        assert_eq!(off!(ProvenanceRecord, site), OFF_SITE);
+        assert_eq!(off!(ProvenanceRecord, reserved), OFF_RESERVED);
+        assert_eq!(off!(ProvenanceRecord, cites), OFF_CITES);
     }
 
     /// **Canary.** Drop the length test in `from_bytes`: the short inputs
@@ -733,7 +890,7 @@ mod tests {
         assert_eq!((q.rule, q.verdict, q.subject, q.seq, q.clock_ns, q.session_id), (4, 3, 0x0A0B_0C0D, p.seq, 0xDDDD_EEEE, 0xBBBB));
         assert_eq!((q.image_hash_prefix, q.topology_row_id, q.n), (p.image_hash_prefix, 0x55, p.n));
         // Dropped, by design (do not fit 20 bytes):
-        assert_eq!((q.cap_slot, q.parent_cap, q.node_id, q.slack, q.slack_unit), ([0; 2], [0; 2], 0, 0, 0));
+        assert_eq!((q.warrant, q.parent, q.node_id, q.signer, q.site, q.slack, q.cite_count), (0, 0, 0, 0, 0, 0, 0));
     }
 
     /// No image part when there is no image; the order of the parts does not
@@ -742,6 +899,7 @@ mod tests {
     fn no_image_part_without_an_image() {
         let mut p = ProvenanceRecord::new(1, 1, 7, [5, 6, 7]);
         p.seq = 9;
+        p.warrant = 9; // not durable: does not call for a part
         let c = p.to_compact();
         assert_eq!(c.as_slice().len(), 4);
         let mut v = slices(&c);
@@ -799,15 +957,15 @@ mod tests {
         p.seq = 12;
         p.write_line(&mut s).unwrap();
         assert!(s.starts_with("12 cap-denial deny tid=9 kind=1 reason=2 rejected="), "{s}");
-        for k in [" cap=", " parent=", " row=", " image=", " node=", " slack=", " session="] {
+        for k in [" warrant=", " parent=", " row=", " signer=", " site=", " slack=", " image=", " node=", " session="] {
             assert!(!s.contains(k), "{k} printed for a record without it: {s}");
         }
-        p.cap_slot = [0xAB, 0x1];
+        p.set_authority(0xAB, 0x1);
         p.topology_row_id = 3;
         p.image_hash_prefix = 0xFEED;
         s.clear();
         p.write_line(&mut s).unwrap();
-        assert!(s.contains(" cap=0000000000000001") && s.contains("00000000000000ab"), "{s}");
+        assert!(s.contains(" warrant=00000000000000ab parent=0000000000000001"), "{s}");
         assert!(s.contains(" row=3 image=000000000000feed rejected="), "{s}");
         p.clock_ns = 1234;
         s.clear();
@@ -816,9 +974,9 @@ mod tests {
     }
 
     /// A warrant record widens into the provenance fields. **Canary.** Skip
-    /// the rule test in `from_record`: `cap_slot` stays 0 and this goes red.
+    /// the rule test in `from_record`: `warrant` stays 0 and this goes red.
     #[test]
-    fn a_warrant_record_fills_cap_slot_and_parent() {
+    fn a_warrant_record_fills_warrant_and_parent() {
         let r = crate::Record {
             seq: 3,
             rule: crate::Rule::CapDerive as u8,
@@ -828,12 +986,12 @@ mod tests {
             ts: 0,
         };
         let p = ProvenanceRecord::from_record(&r);
-        assert_eq!(p.cap_slot, [warrant_ref(9, 4, 2), 0]);
-        assert_eq!(p.parent_cap, [warrant_ref(7, 1, 5), 0]);
+        assert_eq!((p.warrant, p.parent), (warrant_ref(9, 4, 2), warrant_ref(7, 1, 5)));
+        assert_eq!(p.present & PRESENT_AUTHORITY, PRESENT_AUTHORITY);
         assert_eq!(p.n, [0, 0, 0]);
         let mut s = String::new();
         p.write_line(&mut s).unwrap();
-        assert!(s.contains(" cap=") && s.contains(" parent=") && s.contains("cap-derive admit domain=9"), "{s}");
+        assert!(s.contains(" warrant=") && s.contains(" parent=") && s.contains("cap-derive admit domain=9"), "{s}");
     }
 
     /// The chain of a refused run-time reservation names the rule, the numbers
@@ -854,9 +1012,11 @@ mod tests {
             "  subject   tid=7\n",
             "  numbers   runtime_us=500 period_us=1000 available_us=40 reason=2(no-room)\n",
             "  rejected  run the rows (or the task): some row cannot meet its deadline on these CPUs\n",
-            "  cap       -\n",
+            "  warrant   -\n",
             "  parent    -\n",
             "  row       -\n",
+            "  site      -\n",
+            "  slack     -\n",
             "  image     -\n",
             "  clock     3000001000 ns (3.000001 s)\n",
         ] {
@@ -881,14 +1041,13 @@ mod tests {
         assert!(s.contains("  numbers   placed=0 rows=5 row+1=4\n"), "{s}");
         s.clear();
         let mut p = ProvenanceRecord::new(crate::Rule::CapDerive as u8, crate::Verdict::Admit as u8, 9, [0, 0, 77]);
-        p.cap_slot = [0xAB, 0x1];
-        p.parent_cap = [0x5, 0];
-        p.topology_row_id = 3;
+        p.set_authority(0xAB, 0x5);
+        p.set_row(3, 2);
         p.image_hash_prefix = 0xFEED;
         p.write_chain(&mut s).unwrap();
-        assert!(s.contains("  cap       000000000000000100000000000000ab\n"), "{s}");
-        assert!(s.contains("  parent    00000000000000000000000000000005\n"), "{s}");
-        assert!(s.contains("  row       3\n") && s.contains("  image     000000000000feed\n"), "{s}");
+        assert!(s.contains("  warrant   00000000000000ab\n"), "{s}");
+        assert!(s.contains("  parent    0000000000000005\n"), "{s}");
+        assert!(s.contains("  row       3 signer 2\n") && s.contains("  image     000000000000feed\n"), "{s}");
         assert!(s.contains("  numbers   expiry_ns=77\n"), "{s}");
         s.clear();
         ProvenanceRecord::new(99, 0, 0, [0; 3]).write_chain(&mut s).unwrap();

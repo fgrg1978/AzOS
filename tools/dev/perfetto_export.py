@@ -22,7 +22,7 @@ Inputs (any mix; every one optional, at least one needed):
                     rule, verdict, subject, numbers, receipt id, boot, clock,
                     row and image.
   --decisions FILE  the decisions the kernel holds, either `why list` saved as
-                    text or the records raw (112-byte `ProvenanceRecord`
+                    text or the records raw (152-byte `ProvenanceRecord`
                     records back to back: the ring or the journal of durable
                     decisions, as the admin introspection region's
                     `decisions/records/<n>` holds them and `inspect decisions`
@@ -111,12 +111,15 @@ EFFECT_CLASSES = {0: "safe", 1: "reversible", 2: "irreversible"}
 
 LOG_HEADER = 16
 LOG_RECORD = 32
-PROV_SIZE = 112
-PROV_VERSION = 1
-# rule u8, verdict u8, version u8, slack_unit u8, subject u32, seq u64, cap_slot 2xu64, parent_cap 2xu64,
-# topology_row u32, node u32, image_hash u64, session u64, n 3xu64, clock_ns u64, slack u64.
-PROV = struct.Struct("<BBBBIQ2Q2QIIQQ3QQQ")
-assert PROV.size == PROV_SIZE
+PROV_SIZE = 152
+PROV_VERSION = 2
+# rule u8, verdict u8, version u8, slack_unit u8, subject u32, seq u64, clock_ns u64,
+# n 3xu64, slack u64, warrant u64, parent u64, image_hash u64, session u64,
+# topology_row u32, node u32, signer u16, present u16, cite_count u8, site u8,
+# reserved u16, then two cites: stream u16, pad u16, gen u32, seq u32, pad u32, ts_ns u64.
+CITE = struct.Struct("<HxxIIxxxxQ")
+PROV = struct.Struct("<BBBBIQQ3QQQQQQIIHHBBH")
+assert PROV.size + 2 * CITE.size == PROV_SIZE
 
 PID_TRACE, PID_DECISIONS, PID_RECORDER, PID_TELEMETRY = 1, 2, 3, 4
 
@@ -154,20 +157,23 @@ def numbers(rule, verdict, n):
 
 
 def decode_provenance(buf):
-    """The `ProvenanceRecord`s of a raw dump (112-byte records back to back)."""
+    """The `ProvenanceRecord`s of a raw dump (152-byte records back to back)."""
     out = []
     for off in range(0, len(buf) - PROV_SIZE + 1, PROV_SIZE):
-        (rule, verdict, version, slack_unit, subject, seq, c0, c1, p0, p1, row, node, image, session,
-         n0, n1, n2, clock, slack) = PROV.unpack_from(buf, off)
+        (rule, verdict, version, slack_unit, subject, seq, clock, n0, n1, n2, slack,
+         warrant, parent, image, session, row, node, signer, present, cite_count,
+         site, reserved) = PROV.unpack_from(buf, off)
         if seq == 0:
             continue
-        if version != PROV_VERSION:
-            raise ExportError(f"record at {off}: format version {version}, this tool reads {PROV_VERSION}")
+        if version != PROV_VERSION or reserved != 0:
+            raise ExportError(f"record at byte {off}: version {version}, reserved {reserved}: "
+                              f"this tool reads version {PROV_VERSION}")
         out.append({"seq": seq, "rule": rule, "verdict": verdict, "subject": subject,
-                    "n": (n0, n1, n2), "clock_ns": clock, "cap_slot": c1 << 64 | c0,
-                    "parent_cap": p1 << 64 | p0, "topology_row": row, "node": node,
-                    "image_hash_prefix": image, "session": session,
-                    "slack": slack, "slack_unit": slack_unit})
+                    "n": (n0, n1, n2), "clock_ns": clock, "warrant": warrant,
+                    "parent": parent, "topology_row": row, "node": node,
+                    "image_hash_prefix": image, "session": session, "signer": signer,
+                    "present": present, "site": site, "slack": slack,
+                    "slack_unit": slack_unit, "cite_count": cite_count})
     return out
 
 
@@ -358,10 +364,10 @@ def export(recorders=(), decisions=(), traces=(), hz=10_000_000, telemetry=()):
             args = {"id": d["seq"], "verdict": verdict_name(d["verdict"]), "subject": d["subject"]}
             if "n" in d:
                 args.update(numbers(d["rule"], d["verdict"], d["n"]))
-                for k in ("cap_slot", "parent_cap"):
+                for k in ("warrant", "parent"):
                     if d[k]:
-                        args[k] = f"{d[k]:032x}"
-                for k in ("topology_row", "node", "session"):
+                        args[k] = f"{d[k]:016x}"
+                for k in ("topology_row", "node", "session", "signer", "site"):
                     if d[k]:
                         args[k] = d[k]
                 if d["image_hash_prefix"]:
@@ -436,8 +442,10 @@ def check_tables(root):
 
 
 def prov_bytes(rule, verdict, subject, seq, n, clock, **kw):
-    return PROV.pack(rule, verdict, PROV_VERSION, 0, subject, seq, kw.get("cap", 0), 0, kw.get("parent", 0), 0,
-                     kw.get("row", 0), 0, kw.get("image", 0), 0, *n, clock, 0)
+    version = kw.get("version", PROV_VERSION)
+    head = PROV.pack(rule, verdict, version, 0, subject, seq, clock, *n, 0, kw.get("cap", 0),
+                     kw.get("parent", 0), kw.get("image", 0), 0, kw.get("row", 0), 0, 0, 0, 0, 0, 0)
+    return head + bytes(2 * CITE.size)
 
 
 def receipt(rule, verdict, subject, n, seq=1, boot=0, clock=0, row=0, image=0):
@@ -468,6 +476,12 @@ def self_test(root=None):
     assert len(d) == 1 and d[0]["ts"] == 3_000_000.0, d
     a = d[0]["args"]
     assert (a["id"], a["runtime_us"], a["period_us"], a["available_us"], a["reason"]) == (12, 500, 1000, 40, "no-room"), a
+    # A layout this tool does not know is refused, not decoded as the one it knows.
+    try:
+        decode_provenance(prov_bytes(0, 1, 7, 12, (1, 2, 3), 5, version=1))
+        raise AssertionError("a version 1 record was decoded")
+    except ExportError:
+        pass
     # A boot admission keeps its own names.
     t = export(decisions=[("d.bin", prov_bytes(0, 0, 4, 1, (2, 5, 0), 10_000))])
     a = [e for e in t["traceEvents"] if e["ph"] == "i"][0]["args"]

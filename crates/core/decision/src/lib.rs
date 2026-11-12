@@ -84,9 +84,10 @@ pub mod slack;
 
 mod prov;
 pub use prov::{
-    compact_key, warrant_ref, Compact, ProvError, ProvenanceRecord, COMPACT_BASE_CODE, COMPACT_BYTES,
-    COMPACT_EXT_CODE, COMPACT_PARTS_MAX, COMPACT_VERSION, FULL_VERSION as PROVENANCE_VERSION, SIZE as PROVENANCE_SIZE,
-    WORDS as PROVENANCE_WORDS,
+    compact_key, warrant_ref, Cite, Compact, ProvError, ProvenanceRecord, COMPACT_BASE_CODE, COMPACT_BYTES,
+    COMPACT_EXT_CODE, COMPACT_PARTS_MAX, COMPACT_VERSION, FULL_VERSION as PROVENANCE_VERSION, PRESENT_AUTHORITY,
+    PRESENT_BOOT, PRESENT_CITES, PRESENT_CLOCK, PRESENT_IMAGE, PRESENT_ROW, PRESENT_SITE, PRESENT_SLACK,
+    SIZE as PROVENANCE_SIZE, WORDS as PROVENANCE_WORDS,
 };
 pub use slack::Slack;
 pub use query::{for_each_held, lookup, query, Filter};
@@ -645,7 +646,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "let the task run: its locked access crosses a cache line, a bus lock that stalls every other core (RT jitter)",
     },
     RuleInfo {
-        // `cap_slot` / `parent_cap` are the packed warrant references
+        // `warrant` / `parent` are the packed warrant references
         // `domain_key << 32 | slot << 16 | generation`; the full-form record
         // carries them as the provenance fields (`prov::ProvenanceRecord`).
         name: "cap-derive",
@@ -2054,9 +2055,8 @@ fn durable(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3], seq: u64, or
     p.seq = seq;
     p.topology_row_id = origin.topology_row_id;
     p.image_hash_prefix = origin.image_hash_prefix;
-    if !cfg!(feature = "canary-slack-dropped") {
-        p.slack_unit = origin.slack.unit;
-        p.slack = origin.slack.margin;
+    if origin.slack.unit != 0 && !cfg!(feature = "canary-slack-dropped") {
+        p.set_slack(origin.slack.unit, origin.slack.margin);
     }
     // A placement's subject is its topology row's index; the wire's row ids
     // are 1-based (`ProvenanceRecord::topology_row_id`).

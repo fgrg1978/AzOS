@@ -702,7 +702,7 @@ fn provenance_is_appended_on_both_sides() {
     let rb = recs(w.b.rpc.journal(), Rule::CapDerive);
     assert_eq!(rb.len(), 1);
     assert_eq!((rb[0].node_id, rb[0].session_id), (A, id));
-    assert_eq!((rb[0].cap_slot[0], rb[0].parent_cap[0]), (h as u64, parent as u64));
+    assert_eq!((rb[0].warrant, rb[0].parent), (h as u64, parent as u64));
     assert_eq!(rb[0].n[2], expiry);
     assert_eq!(rb[0].clock_ns, b.now());
     let ra = recs(w.a.rpc.journal(), Rule::CapDerive);

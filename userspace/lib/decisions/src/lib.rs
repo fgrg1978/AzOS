@@ -17,7 +17,7 @@
 //!   and subject, paged by the last id seen. Ids are the kernel's sequence
 //!   numbers: unique since boot, they restart at a reset.
 //! * [`Decisions::get`] returns one decision. A reply holds seven words and a
-//!   [`ProvenanceRecord`] is fourteen, so it comes in [`PARTS`] parts (the
+//!   [`ProvenanceRecord`] is nineteen, so it comes in [`PARTS`] parts (the
 //!   Terminal's `line_chunk` pattern); [`fetch`] asks for all and joins them.
 //!
 //! * [`Decisions::sealed`] says whether a decision is in the sealed security
@@ -44,6 +44,9 @@
 //!
 //! `sealed` request: the id. The reply is a [`Mark`] ([`Mark::pack`]); all
 //! zero is [`Mark::Unavailable`], what a server without the log answers.
+//! Parts 1 and 2 are the id, then the next six words each. A client that reads
+//! a later part and finds another id than part 0's had the slot rewritten in
+//! between and asks again ([`fetch`]).
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -63,9 +66,9 @@ pub const PARTS: u32 = 3;
 pub const ENDPOINT: &str = "endpoint.decisions";
 
 const _: () = assert!(REPLY_WORDS == 1 + QUERY_IDS);
-// Part 0 takes seven words of the record, part 1 the id and six more, part 2
-// the id and the last one.
-const _: () = assert!(PROVENANCE_WORDS == REPLY_WORDS + (REPLY_WORDS - 1) + 1);
+// Part 0 takes seven words of the record, every later part the id and six more.
+// A twentieth word needs a fourth part.
+const _: () = assert!(PROVENANCE_WORDS == REPLY_WORDS + (PARTS as usize - 1) * (REPLY_WORDS - 1));
 
 /// The Decisions interface. A server holds the records; every op reads.
 #[azos_interface(id = 0x4445_4349, level = 1, words = 8)]
@@ -202,33 +205,33 @@ pub fn pack_part(p: &ProvenanceRecord, part: u32) -> Option<[u64; REPLY_WORDS]> 
     let mut out = [0u64; REPLY_WORDS];
     match part {
         0 => out.copy_from_slice(&w[..REPLY_WORDS]),
-        1 => {
+        k if k < PARTS => {
+            let from = REPLY_WORDS + (k as usize - 1) * (REPLY_WORDS - 1);
             out[0] = p.seq;
-            out[1..].copy_from_slice(&w[REPLY_WORDS..2 * REPLY_WORDS - 1]);
-        }
-        2 => {
-            out[0] = p.seq;
-            out[1] = w[2 * REPLY_WORDS - 1];
+            out[1..].copy_from_slice(&w[from..from + REPLY_WORDS - 1]);
         }
         _ => return None,
     }
     Some(out)
 }
 
-/// The record the three parts make, `None` if they are not of one decision
-/// (the ids differ, or part 0 says the decision is not held).
-pub fn join_parts(a: &[u64; REPLY_WORDS], b: &[u64; REPLY_WORDS], c: &[u64; REPLY_WORDS]) -> Option<ProvenanceRecord> {
-    if a[1] == 0 || a[1] != b[0] || a[1] != c[0] {
+/// The record the parts make, `None` if they are not of one decision (an id
+/// differs from part 0's, or part 0 says the decision is not held).
+pub fn join_parts(parts: &[[u64; REPLY_WORDS]; PARTS as usize]) -> Option<ProvenanceRecord> {
+    let id = parts[0][1];
+    if id == 0 || parts[1..].iter().any(|q| q[0] != id) {
         return None;
     }
     let mut w = [0u64; PROVENANCE_WORDS];
-    w[..REPLY_WORDS].copy_from_slice(a);
-    w[REPLY_WORDS..2 * REPLY_WORDS - 1].copy_from_slice(&b[1..]);
-    w[2 * REPLY_WORDS - 1] = c[1];
+    w[..REPLY_WORDS].copy_from_slice(&parts[0]);
+    for (k, q) in parts[1..].iter().enumerate() {
+        let from = REPLY_WORDS + k * (REPLY_WORDS - 1);
+        w[from..from + REPLY_WORDS - 1].copy_from_slice(&q[1..]);
+    }
     Some(ProvenanceRecord::from_words(&w))
 }
 
-/// Decision `id` from a server: every part, joined. `Ok(None)`: not held (or
+/// Decision `id` from a server: both parts, joined. `Ok(None)`: not held (or
 /// rewritten twice while asking).
 pub fn fetch<C: DecisionsCall>(c: &C, id: u64) -> Result<Option<ProvenanceRecord>, IdlError> {
     // A part read twice that disagrees means the server's slot was rewritten
@@ -239,9 +242,11 @@ pub fn fetch<C: DecisionsCall>(c: &C, id: u64) -> Result<Option<ProvenanceRecord
         if a[1] == 0 {
             return Ok(None);
         }
-        let b = c.get(id, 1)?;
-        let d = c.get(id, 2)?;
-        if let Some(p) = join_parts(&a, &b, &d) {
+        let mut parts = [a; PARTS as usize];
+        for (k, q) in parts.iter_mut().enumerate().skip(1) {
+            *q = c.get(id, k as u32)?;
+        }
+        if let Some(p) = join_parts(&parts) {
             return Ok(Some(p));
         }
     }
