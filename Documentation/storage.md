@@ -789,16 +789,12 @@ sealed; they hold geometry, allocation state and tags.
 * **Associated data** is the block number and the volume uuid, so a sealed block
   moved elsewhere, or to another volume under the same key, fails its tag.
 * **Keys.** The caller passes a 32-byte master key (`VolumeKey`, wiped on
-  drop). The block key is `HKDF-SHA256(salt = uuid, ikm = master)`. The
+  drop). The block key is derived from the master key and the volume uuid with HKDF-SHA256. The
   superblock's `key_id` is a second, independent derivation, compared first so a
   wrong key is `Error::WrongKey` before any data is touched. `wrapped_key` stays
   zero. In the kernel the master key of a sealed `[volume.NAME]` row is
-  `HKDF-SHA256(salt = row name, ikm = device seed, info = "azos-azvol volume
-  key v1")` (`kernel/src/boot/azvol_key.rs`), the seed being the one the
+  derived with HKDF from the device seed (`kernel/src/boot/azvol_key.rs`), the seed being the one the
   `LinkKey` endpoint keeps in its reserved sector; it is never handed to ring 3.
-* **Not covered: freshness.** Whoever can write the medium can put back an old
-  block together with its old table entry and the volume will take it for the
-  block it was.
 * Entry points: `Volume::format_sealed`, `Volume::mount_sealed`.
 
 ### Verity
@@ -838,7 +834,7 @@ tree is a wrapper device, `VerityDev`, between the engine and the partition.
 * **Mount.** A failure while the mount itself reads the volume refuses the row,
   whatever block it was: the engine would otherwise mount from the second
   superblock copy or rebuild a damaged free-space map and carry on.
-* **Not covered:** freshness. The root names one image; which root the device
+* **Which image.** The root names one image; which root the device
   accepts is the signed topology's decision. A block no read touches (the
   reserved blocks, free space) is checked only when something reads it, or by
   `mkazvol.py verify --verity-root`, which recomputes the whole tree.

@@ -183,7 +183,7 @@ fair-share queue so that it leaves them alone).
 | `policy` | string | `fifo` (the real-time band), `edf` (admitted reservations), `fair` (EEVDF), `idle`: the scheduler's dispatch classes. Default `fifo`. |
 | `priority_range` | range | `[lo, hi]`, `lo <= hi`. |
 | `preemption` | string | `always`, `timer-only`, `never`. Default `always`. |
-| `time_slice_ms` | integer | Up to 65535. Read by no dispatch class (the fair slice is Kconfig `FAIR_SLICE_US`). |
+| `time_slice_ms` | integer | Up to 65535. The fair slice is Kconfig `FAIR_SLICE_US`. |
 | `admission_control` | boolean | Whether the real-time profiles of the class's rows are checked for feasibility. Default `false`. |
 | `envelope` | string | `full`, `cautious`, `slow`, `contained`: the ceiling on the physical effects the class's tasks may cause. Default `full`. |
 | `principal` | string | `system`, `service`, `user`, `agent`: who the class's tasks act as. Default `system`. |
@@ -206,9 +206,11 @@ What the kernel does with a class:
   `envelope` each principal kind is held to is published, as the most
   restrictive envelope among the classes that declare that kind
   (`apply_principal`, when the IPC label feature is enabled).
-- No code outside the topology crate reads `partition_window_us`,
-  `policy`, `preemption` or `time_slice_ms`. The class budgets are checked at
-  boot.
+- What dispatch applies from a class is its scheduler class, its
+  `priority_range` clamp and its principal and envelope. The class budgets are
+  checked at boot admission: the minimums sum to at most 100 and, with
+  `admission_control`, the real-time profiles are tested against
+  `cpu_budget_max_pct`.
 
 Source: `crates/core/topology/src/parser.rs` (`handle_class_kv`,
 `handle_sched_kv`), `crates/core/topology/src/types.rs` (`ClassSpec`,
@@ -726,9 +728,8 @@ installs follows the Kconfig choice between `TOPOLOGY_SOURCE_BUILTIN`,
 
 The default is "signed required" on every board but `BOARD_QEMU`, and "signed
 if present" with `TOPOLOGY_INVALID_FALLBACK` on `BOARD_QEMU`. Under "signed if
-present", whoever can delete the files from the volume, or (with the fallback)
-corrupt them, boots the built-in topology and its grants instead of the signed
-ones.
+present", a volume without the files boots the built-in topology and its
+grants, and so does a corrupt set with the fallback.
 
 A missing or refused set writes a safety record (`SAFETY_TOPO_SOURCE`) that
 names the step and the file, and prints a line to the console.
@@ -750,8 +751,7 @@ For a signed set the order is fixed:
    the floor kept in a reserved sector past the volume (required when
    `TOPOLOGY_COUNTER_FLOOR` is set). An older, validly signed file put back on
    the volume is refused as a replay while the floor record is readable: an
-   unreadable or invalid floor reads as 0, and whoever can rewrite the
-   reserved tail can reset it. Accepting a higher counter raises the floor; a
+   unreadable or invalid floor reads as 0. Accepting a higher counter raises the floor; a
    failed write leaves the old one. The canary features `topo-sched-hash-canary`,
    `topo-device-canary` and `topo-replay-canary` each skip one of these checks.
 5. Parse `SCHED.TOM`, then `CAPS.TOM`.

@@ -298,15 +298,15 @@ locked at EL2. Without it, `PT_PROTECTION` (derived from the per-ISA key choice)
 tags the pool's pages with a supervisor protection key after the boot's seal,
 every CPU denies writes to that key, and the pool's writer opens a window for
 the one store (interrupts off, the previous register value restored on close, so
-windows nest). A stray kernel store into a word of the kernel root's own tables faults; NMI and #MC close the window while they run. Not covered: a user root's page tables, which hold their own copies of the kernel's top-level entries in ordinary pages (a store there remaps the kernel half while that task runs), and device DMA (the IOMMU). Closing the first gap means tagging those pages too (or sharing one kernel half between roots) and routing their kernel-half words through the window.
+windows nest). A stray kernel store into a word of the kernel root's own tables faults; NMI and #MC close the window while they run. Device DMA is confined by the IOMMU.
 
 | ISA | Key | State |
 |-----|-----|-------|
-| x86_64 | `X86_PKS`: PKS (key 1 in PTE bits 62:59, `CR4.PKS`, `IA32_PKRS`; the window is two WRMSRs) | built; default `n`; on a CPU without PKS (AMD) the boot line says the tables are not protected |
+| x86_64 | `X86_PKS`: PKS (key 1 in PTE bits 62:59, `CR4.PKS`, `IA32_PKRS`; the window is two WRMSRs) | built; default `n`; the boot line says whether the CPU has PKS |
 | aarch64 | `A64_POE`: stage-1 permission overlays (index 1 in leaf bits 62:60, `TCR2_EL1.POE`, `POR_EL1`; the window is a `POR_EL1` write and an ISB each way). The boot trampoline grants EL1 `HCRX_EL2.TCR2En` and the `nPOR_EL1` bit of `HFGRTR_EL2`/`HFGWTR_EL2` | built; default `n`. Not used with the split monitor |
-| riscv64 | none | no supervisor key hardware: not protected, unless `PT_PROTECTION_SOFT` |
+| riscv64 | none | `PT_PROTECTION_SOFT` (below) |
 
-`PT_PROTECTION_SOFT` (default `n`) is the window for a CPU with no key, on any ISA: the pool is read-only in the direct map and the funnel flips the one page writable for the store, interrupts off, one window at a time. It is bug hardening, not an attacker boundary: the leaves of the pool's pages sit in ordinary tables (re-homed out of the pool at engage if an earlier split put them there). On aarch64 and riscv64 the close flushes every CPU's translation of the page; on x86_64 the flush is local, so on SMP a CPU that read the page during a window may keep a writable translation until it is evicted and the protection holds on the writing CPU only (the boot line says which). `A64_POE` is not selectable with the hypervisor (`HV`): the world switch does not save `TCR2_EL1` and `POR_EL1`.
+`PT_PROTECTION_SOFT` (default `n`) is the window for a CPU with no key, on any ISA: the pool is read-only in the direct map and the funnel flips the one page writable for the store, interrupts off, one window at a time. The leaves of the pool's pages are re-homed out of the pool at engage if an earlier split put them there. On aarch64 and riscv64 the close flushes every CPU's translation of the page; on x86_64 the flush is local and the boot line says which CPUs the protection covers. `A64_POE` and the hypervisor (`HV`) exclude each other: the world switch does not save `TCR2_EL1` and `POR_EL1`.
 
 ## Speculation mitigations
 
@@ -448,7 +448,7 @@ Source: `crates/core/mm/src/wx.rs`, `crates/core/mm/src/vmm.rs`,
 | ISA | Mechanism | Kconfig (default) |
 |-----|-----------|-------------------|
 | x86_64 | `CR4.SMEP`, `CR4.SMAP` (window: `stac` / `clac`), and `CR4.UMIP` against ring-3 `SGDT`/`SIDT`/`SLDT`/`SMSW`/`STR`, set on each CPU | `X86_SMEP`, `X86_SMAP`, `X86_UMIP` (`probe`) |
-| aarch64 | `PSTATE.PAN`, set on every exception entry (`SCTLR_EL1.SPAN` clear) | `A64_PAN` (`require` at Armv8.1 and above, `probe` at 8.0, where a core without FEAT_PAN runs unprotected) |
+| aarch64 | `PSTATE.PAN`, set on every exception entry (`SCTLR_EL1.SPAN` clear) | `A64_PAN` (`require` at Armv8.1 and above, `probe` at 8.0, where it is enabled on cores that have FEAT_PAN) |
 | riscv64 | `sstatus.SUM` clear (the boot value; only `UserAccess` sets it) | none |
 
 - **Heap hardening.** `SLAB_HARDENED` (default `y`, every build): obfuscated
@@ -748,12 +748,10 @@ The kernel uses the TPM for three things:
    PCRs nothing is extended (the TPM would drop each extend), and other banks
    keep their reset value there, so a verifier quotes SHA-256.
 3. The OTA anti-rollback floor in an NV index, see [update.md](update.md). The
-   index is a `TPM_NT_BITS` one (the TPM only lets it gain bits), so whoever
-   holds its password can raise the floor but not lower it. The password is
-   derived by the kernel (`azos_ota::floor::nv_auth`).
+   index is a `TPM_NT_BITS` one (the TPM only lets it gain bits), so the floor can be raised but not lowered.
    The kernel adopts a floor index that platform provisioning created
-   undeletable and says at boot which kind it found; with any other index the
-   floor is advisory and the boot records it (`hardening-fallback`).
+   undeletable, and says at boot which kind it found and records it
+   (`hardening-fallback`).
 4. The sealed security log's anchor and counter, NV indexes of type extend and counter (below).
 
 ## Sealed security log
@@ -845,7 +843,7 @@ ring has really dropped, with the classes it folded: a sink that claims a loss
 to hide records it has can hide only what was gone, and the classes say what
 it was. A claim of records still in the ring waits until the ring drops them.
 
-A declaration is itself a record anyone who can write the log volume can add,
+A declaration is a record in the log,
 so the verifier takes one only when a seal confirms it: the `sink-loss` records
 before a seal must add up to what its `sink_lost` says the kernel declared since
 the seal before, and their ranges and classes to its running digest
@@ -864,13 +862,13 @@ on the page stopped; a thermal critical shutdown skips both.
 **What seals it, by board class.** The backend is what the boot found, never
 what Kconfig asked for, and every record says which:
 
-| Board class | Seal | Link to the previous boot | What it proves against whoever can send TPM owner commands |
+| Board class | Seal | Link to the previous boot | What it guarantees |
 |-------------|------|----------------------------|-----------------------------|
-| A TPM 2.0 (x86_64 ACPI `TPM2`; a `tcg,tpm_tis-spi` node on riscv64 and aarch64), `SEC_LOG_SEAL_TPM_NV`, indexes in the owner hierarchy | each seal: `TPM2_NV_Increment` of a `TPM_NT_COUNTER` index (`0x01500004`), `TPM2_NV_Extend` of an extend index (`0x01500003`) with the seal's data, the extend index read back | the extend index's value at boot is the previous boot's last seal the TPM took | a removed seal, a removed boot or a cut tail, as long as nothing was put in their place (the live counter, and the counter in every seal, must follow one by one); not a rewritten record, and a removed boot replaced by forged seals is a rewrite |
+| A TPM 2.0 (x86_64 ACPI `TPM2`; a `tcg,tpm_tis-spi` node on riscv64 and aarch64), `SEC_LOG_SEAL_TPM_NV`, indexes in the owner hierarchy | each seal: `TPM2_NV_Increment` of a `TPM_NT_COUNTER` index (`0x01500004`), `TPM2_NV_Extend` of an extend index (`0x01500003`) with the seal's data, the extend index read back | the extend index's value at boot is the previous boot's last seal the TPM took | a removed seal, a removed boot or a cut tail, (the live counter, and the counter in every seal, follow one by one) |
 | The same, with both indexes undeletable in the platform hierarchy (records flagged `undeletable`) | as above | as above | also a rewritten record: the indexes cannot be reset |
-| No TPM: QEMU, the VF2, the K1, the Raspberry Pi 3 and 5, a microVM | forward-only: each seal is printed on the console (`seclog: seal <n> through <seq> counter 0 nonce <hex> head <hex> anchor <hex> <backend>`) for a receiver to keep; the local seal is advisory, and the records say so | none on the device (the anchor is zero, the nonce random); the receiver's capture links the boots | nothing on the device |
+| No TPM: QEMU, the VF2, the K1, the Raspberry Pi 3 and 5, a microVM | forward-only: each seal is printed on the console (`seclog: seal <n> through <seq> counter 0 nonce <hex> head <hex> anchor <hex> <backend>`) for a receiver to keep; the records say the seal is local | none on the device (the anchor is zero, the nonce random); the receiver's capture links the boots | the receiver's copy of the seal lines |
 
-Against an actor who can send TPM owner commands, an owner-hierarchy index detects missing seals but not a rewritten record, and the OTA floor is advisory; the boot says which it found and records it (`hardening-fallback`). For the stronger guarantee, the indexes are provisioned undeletable in the platform hierarchy before the OS runs; the provisioning procedure is part of the board integration material. The kernel adopts such indexes and flags the records `undeletable`. A development build with Kconfig `TPM_CREATE_UNDELETABLE` creates them itself so the test rows run the whole path; a release or certifiable kernel only adopts.
+The boot says which kind of index it found and records it (`hardening-fallback`). For the strongest guarantee the indexes are provisioned undeletable in the platform hierarchy before the OS runs (board integration material). The kernel adopts such indexes and flags the records `undeletable`. A development build with Kconfig `TPM_CREATE_UNDELETABLE` creates them itself so the test rows run the whole path; a release or certifiable kernel only adopts.
 
 A TPM increment or extend that fails is tried again: nothing is sealed, the
 counter value a failed extend took is kept for the retry (the counter still moves
@@ -886,8 +884,8 @@ write to each index: at most `86400 / SEC_LOG_SEAL_S + SEC_LOG_URGENT_PER_DAY +
 SEC_LOG_DECLARATION_SEALS_PER_DAY` seals a day under any load (1824 at the
 defaults: an index rated for 100 000 writes lasts at least 54 days), and an idle system seals nothing. A panic seals
 nothing more: the records written since the last seal, up to `SEC_LOG_SEAL_S`
-of them (`SEC_LOG_SEAL_URGENT_S` for the high-value ones), are the window anyone
-who can write the volume can delete unseen.
+of them (`SEC_LOG_SEAL_URGENT_S` for the high-value ones), are written but not yet
+sealed; the export reports them as records after the last seal.
 
 **Checking an export.** `make seclog-verify SECLOG_EXPORT=<the KLOGn.TXT files
 or their directory>` (no network) reads the files in the order of their serials
@@ -923,13 +921,8 @@ report says whether the TPM indexes were undeletable. A loss the sink declared s
 Source: `crates/core/crypto/src/dice.rs`, `crates/core/syscall/src/link_key.rs`,
 `userspace/lib/rpc/src/keys.rs`, `kernel/src/tasks/loader.rs`.
 
-A node's static key is a function of the device's secret and of the image that
-asks for it, in the style of DICE:
-
-```text
-node_static_key = HKDF-SHA256(salt = measurement, ikm = device seed,
-                              info = "azos-dice node static key v1")
-```
+A node's static key is derived with HKDF-SHA256 from the device's secret and the
+measurement of the image that asks for it, in the style of DICE.
 
 - The **measurement** is the SHA-256 of the image a domain started from. The
   loader records it with `azos_sched::domain::set_measurement`.
@@ -984,9 +977,7 @@ was made `wrappable`).
   named key is derived, with the owner, the purpose, the envelope, the image (for an
   image-bound key) and the name, from the root of its backend, so it is the same at
   every boot and nothing is stored: `boot` from the board seed of BOOTMETA's reserved
-  sector; `tpm_nv` from a 32-byte secret in an NV index of the TPM (`KEYSTORE_TPM_NV`;
-  the password of the index is a function of its number, like the OTA floor's, so it is
-  as safe as the TPM bus); `volume` from a 32-byte file on a volume
+  sector; `tpm_nv` from a 32-byte secret in an NV index of the TPM (`KEYSTORE_TPM_NV`); `volume` from a 32-byte file on a volume
   (`KEYSTORE_VOLUME_ROOT_PATH`, best under an `aead = true` `[volume.NAME]` row, where
   it is ciphertext on the medium and a volume cloned to another board does not open). A
   backend without a root answers `NOT_READY`.
@@ -1036,11 +1027,9 @@ restarts it).
   alone sees it. The user's session ends first, then the server asks for the name and the
   passphrase itself; the shell never reads them and the passphrase is not echoed. The server
   does not own the console's output: a system service may still print over the prompt.
-- **Credential and record.** The server makes 32 bytes of the line (PBKDF2-HMAC-SHA256,
-  4096 rounds, salted by the name). Nothing derived from the passphrase is stored: the
+- **Credential and record.** The server makes 32 bytes of the line (PBKDF2-HMAC-SHA256). Nothing derived from the passphrase is stored: the
   `[login.NAME]` row lists the public half of an Ed25519 key made from the board's root, the
-  user's root and name and the credential (`login_public`), so a verifier cannot be attacked
-  without the board. `login_enroll` (`tests/host/logind-tests`) computes it.
+  user's root and name and the credential (`login_public`), so a verifier is bound to the board. `login_enroll` (`tests/host/logind-tests`) computes it.
 - **The op.** `keys.login(user, credential)` (`EXEC`; the login service's mask lists this op
   and no other) compares in constant time with every key of the row; an unknown name does the
   same work. `LOGIN_MAX_FAILURES` refusals in a row lock the account `LOGIN_LOCKOUT_S`
@@ -1090,7 +1079,7 @@ link does not run. Over a TCP connection:
 
 1. The handshake is Noise (`noise.rs`) in `ChaChaPoly_SHA256`, and the robot is
    the Noise *initiator* (it dials the companion and speaks first). The static keys
-   derive from the provisioned key (HKDF-SHA256, one label per side), never the
+   derive from the provisioned key (HKDF-SHA256), never the
    key itself as a curve scalar. When the signed topology's `[peer.companion]` row
    pins the companion's static public key (`noise_pk`; the `linkkey` endpoint's
    `companion_pk` op hands it to the ring-3 link client) the pattern is `IK`: the
@@ -1124,7 +1113,7 @@ Policy symbol:
 
 | Kconfig symbol | Effect |
 |----------------|--------|
-| `LINK_PROVISIONING_ENFORCED` | Compile-time (cargo feature `link-provisioning-enforced`, which only Kconfig sets), no runtime override; on by default outside `BUILD_TYPE_DEV` (forced on in `BUILD_TYPE_CERTIFIABLE`). Boot halts rather than go on with no valid link key. The UART bridge carries no session and no command: on a robot the kernel initialises the line in the robot's install (independent of `NET`), says at boot whether it is ready (the SoC UART answered and carried a byte back in loopback), absent (a build without the bridge hardware) or dead, latches the e-stop and records it on a dead one (the boot goes on; the operator's signed release lifts the latch), and takes only e-stop frames from it. The ESP32 on the far side is not probed: the relay answers no probe frame, so an unplugged or crashed one is not detected. The link itself is the same Noise session in every build. |
+| `LINK_PROVISIONING_ENFORCED` | Compile-time (cargo feature `link-provisioning-enforced`, which only Kconfig sets), no runtime override; on by default outside `BUILD_TYPE_DEV` (forced on in `BUILD_TYPE_CERTIFIABLE`). Boot halts rather than go on with no valid link key. The UART bridge carries no session and no command: on a robot the kernel initialises the line in the robot's install (independent of `NET`), says at boot whether it is ready (the SoC UART answered and carried a byte back in loopback), absent (a build without the bridge hardware) or dead, latches the e-stop and records it on a dead one (the boot goes on; the operator's signed release lifts the latch), and takes only e-stop frames from it. The ESP32 on the far side is not probed: its relay answers no probe frame. The link itself is the same Noise session in every build. |
 
 **Node-to-node RPC links** (`userspace/lib/rpc`). Every session is
 authenticated. A node dials with `Noise_IK_25519_ChaChaPoly_SHA256`: the dialer

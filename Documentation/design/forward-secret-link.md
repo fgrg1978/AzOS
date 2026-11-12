@@ -69,8 +69,7 @@ XX  1 robot -> companion  e                 2 companion -> robot  e, ee, s, es
 ```
 
 The static keys derive from the provisioned 32-byte link key with
-HKDF-SHA256, one label per side (`kernel_static_key`, `companion_static_key`);
-the link key is never used as a curve scalar.
+HKDF-SHA256; the link key is never used as a curve scalar.
 
 - **`IK`** when the signed topology's `[peer.companion]` row pins the companion's
   static public key (`noise_pk`; the first node of the class). The companion proves in message 2 that it holds the private half, so a leaked link

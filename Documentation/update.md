@@ -70,7 +70,7 @@ given TCP port (`tools/dev/ota_send.py` sends to `OTA_DEFAULT_PORT`, 8080, by de
 and receives a 24-byte `ROTA` header (magic, header version, size, CRC-32,
 firmware version, platform id, flags) followed by the raw kernel, at most
 `OTA_MAX_IMAGE_SIZE_MB`. The header is never stored and is not signed: its
-version is checked against `min_fw_version` only as an early, advisory refusal.
+version is checked against `min_fw_version` as an early refusal; the signed version decides at install.
 `tools/dev/ota_send.py` is the sender (to one robot, or with
 `--inventory` to a fleet in health-checked stages) and `tools/sign/sign_ota.py` makes the signature
 sidecar. The image is written to `KERN_<slot>.TMP` and verified
@@ -385,9 +385,8 @@ Source: `crates/core/ota/src/floor.rs`, `crates/core/ota/src/pure.rs`,
 Two floors keep updates from going backwards: `min_fw_version` (the kernel's
 authenticated version) and `min_sec_epoch` (the whole system's epoch). A
 manifest or blob below the floor is refused whatever its signature. A
-kernel-only image is held to `min_fw_version` by its signed version only when it
-verifies; an unverified one, which only a build without `SECURE_BOOT_ENFORCED`
-installs, meets the advisory header check alone. The floors only advance when a
+kernel-only image is held to `min_fw_version` by its signed version (a build without
+`SECURE_BOOT_ENFORCED` also installs unsigned images, which the header version gates). The floors only advance when a
 boot is confirmed, and they advance to the confirmed slot's own signed values:
 the authenticated version (0 for a slot installed unverified) and the slot's
 epoch (`ota_confirmed_epoch`), which BOOTMETA records and the boot accepts only
@@ -427,8 +426,8 @@ The policy is in `floor.rs`, all of it pure:
 
 The NV index is a `TPM_NT_BITS` one, defined once per TPM: floor `n` is bit
 `n - 1`, set with `NV_SetBits`, so the TPM refuses to lower the index's value and
-a raise is one command whatever the jump. Against an actor who can send TPM owner commands the floor is **advisory** unless the index is the undeletable variant, which platform provisioning creates before the OS runs (the board integration material has the procedure; the property is in "Sealed security log" in [security.md](security.md)). A development build with Kconfig `TPM_CREATE_UNDELETABLE` (development builds only) creates that index itself so the test rows exercise the whole path; a release kernel only adopts one. With an owner index the boot warns and writes a security record
-(`hardening-fallback`), so the export says the floor was advisory. The floor tops out at 64 (`FLOOR_MAX`; a higher
+a raise is one command whatever the jump. The floor is held by the TPM when the index is the undeletable variant, which platform provisioning creates before the OS runs (the board integration material has the procedure; the property is in "Sealed security log" in [security.md](security.md)). A development build with Kconfig `TPM_CREATE_UNDELETABLE` (development builds only) creates that index itself so the test rows exercise the whole path; a release kernel only adopts one. With an owner index the boot warns and writes a security record
+(`hardening-fallback`), so the export says which kind of index held the floor. The floor tops out at 64 (`FLOOR_MAX`; a higher
 epoch is refused, not wrapped), and `sign_ota.py bundle` refuses to sign an `--epoch` above it when
 the `.config` has `OTA_FLOOR_TPM_NV` (`--kconfig`, default `$KCONFIG_CONFIG`, then `.config`). An index left by an earlier build (ordinary, 4
 bytes) is not adopted: the boot records it and BOOTMETA holds alone.

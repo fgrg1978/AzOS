@@ -243,7 +243,7 @@ manager does not start `SH.ELF`: the shell is the login service's to start.
   keyboard, the byte `LOGIN_SAK_SERIAL_BYTE`, 29 by default, on a serial line) `termd` stops
   serving the shell, ends a live session (`Login::end`; it draws the prompt only when that
   succeeded) and reads the user name (echoed) and the passphrase (not echoed) itself. It turns
-  them into the credential, PBKDF2-HMAC-SHA256 salted by the user name, wipes the passphrase,
+  them into the credential, PBKDF2-HMAC-SHA256, wipes the passphrase,
   and calls `Login::login` on `endpoint.login`. The kernel mints `termd`'s call right only on
   a gated console (`login_call_withheld`), so a login service that is down cannot lock a
   console nobody can log in to; on a gated one an unreachable service keeps it locked.
@@ -541,9 +541,8 @@ It verifies a package against the signers of the device's signed topology, admit
 as a topology delta (with the `neverallow` rules), stages the package, and journals the
 decision on the native volume the topology mounts for it (`/pkg`, a `[volume.NAME]` row),
 the two together durable or not at all. The kernel applies packages from that volume only,
-so without it an install is refused rather than staged on the boot volume (`stage.rs`). Whoever can write the
-staging volume can stage a file without the installer, so the verdict is not a trust anchor:
-a consumer verifies again. It holds no authority over the boot record; `ota switch` and the
+so without it an install is refused rather than staged on the boot volume (`stage.rs`). The verdict is not a trust anchor:
+a consumer verifies the package again. It holds no authority over the boot record; `ota switch` and the
 kernel own the switch. `PKG.ELF` is its client (`pkg admit FILE`, `pkg install FILE`,
 `pkg fetch`, `pkg update FILE`, `pkg fetch-update`, `pkg list`, `pkg remove ID`,
 `pkg outdated`, `pkg upgrade [NAME | --all]`): it reads the file into a memory object, hands the installer
