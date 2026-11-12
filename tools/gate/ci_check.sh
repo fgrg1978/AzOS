@@ -13121,6 +13121,24 @@ host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-s
 host_job host_canary_row "effect gate: op before record canary" actuation-tests effect-issue-before-commit-canary the_op_runs_only_after_its_record_is_committed
 host_job host_canary_row "effect gate: device barrier canary" actuation-tests effect-wmb-canary a_reversible_op_runs_after_the_gate_fenced_its_record
 host_job host_canary_row "effect gate: power cut canary" actuation-tests effect-issue-before-commit-canary a_power_cut_never_leaves_an_effect_without_its_record
+# Kconfig EFFECT_IRREVERSIBLE_DURABLE: an unlink, a truncate and the OTA switch have a
+# durable record before they run. Each behaviour with the option on (the feature) and
+# off (the default build), and one canary per behaviour.
+host_job host_feature_row "irreversible: classes (option on)" actuation-tests effect-irreversible-durable an_unlink_a_cut_and_the_ota_switch_are_irreversible_and_nothing_else_is
+host_job host_feature_row "irreversible: durable on a full row (option on)" actuation-tests effect-irreversible-durable an_irreversible_record_is_durable_when_the_op_runs_on_a_full_row
+host_job host_feature_row "irreversible: power cut after the op (option on)" actuation-tests effect-irreversible-durable a_power_cut_after_the_op_keeps_an_irreversible_record
+host_job host_feature_row "irreversible: no durable record, no op (option on)" actuation-tests effect-irreversible-durable an_irreversible_op_does_not_run_when_its_record_cannot_be_made_durable
+host_job host_feature_row "irreversible: full queue drained (option on)" actuation-tests effect-irreversible-durable a_full_queue_is_drained_by_an_irreversible_caller_before_it_is_refused
+host_job host_feature_row "irreversible: contained row (option on)" actuation-tests effect-irreversible-durable a_contained_row_refuses_an_irreversible_effect_with_no_record
+host_job host_feature_row "irreversible: dry run route (option on)" actuation-tests effect-irreversible-durable a_dry_run_names_the_durable_route
+host_job host_feature_row "irreversible: classes (option off)" actuation-tests "" with_the_option_off_nothing_is_irreversible
+host_job host_feature_row "irreversible: full row records nothing (option off)" actuation-tests "" with_the_option_off_an_unlink_on_a_full_row_leaves_no_record
+host_job host_feature_row "irreversible: reversible record in RAM" actuation-tests "" a_reversible_record_is_in_ram_when_its_op_runs
+host_job host_canary_row "irreversible: record not waited for canary" actuation-tests effect-irreversible-durable,irreversible-no-wait-canary a_power_cut_after_the_op_keeps_an_irreversible_record
+host_job host_canary_row "irreversible: full row skips the record canary" actuation-tests effect-irreversible-durable,irreversible-full-row-canary an_irreversible_record_is_durable_when_the_op_runs_on_a_full_row
+host_job host_canary_row "irreversible: op runs without a durable record canary" actuation-tests effect-irreversible-durable,irreversible-ignores-failure-canary an_irreversible_op_does_not_run_when_its_record_cannot_be_made_durable
+host_job host_canary_row "irreversible: option off still irreversible canary" actuation-tests irreversible-off-canary with_the_option_off_nothing_is_irreversible
+host_job host_canary_row "irreversible: option off records a full row canary" actuation-tests irreversible-off-canary with_the_option_off_an_unlink_on_a_full_row_leaves_no_record
 host_job host_canary_row "envelope: delete row canary" actuation-tests envelope-row-canary a_contained_delete_row_refuses_every_delete_with_a_receipt
 host_job host_canary_row "envelope: egress row canary" actuation-tests envelope-row-canary an_egress_row_holds_a_domain_to_the_classes_its_level_reaches
 # The config, ota and rt_time kinds of the same gate (Documentation/effects.md,
