@@ -13,6 +13,11 @@ pub enum Class {
     Safe = 0,
     /// Undoable by a later effect; refused when it cannot be recorded.
     Reversible = 1,
+    /// No later effect undoes it (an unlink, a cut, the OTA slot switch);
+    /// refused when its record cannot be made durable first. Only with
+    /// Kconfig `EFFECT_IRREVERSIBLE_DURABLE`: [`crate::effect_gate::class_of`]
+    /// never answers it otherwise.
+    Irreversible = 2,
 }
 
 /// Effect kind: one wheel of the drivetrain (`motor_host.rs`).

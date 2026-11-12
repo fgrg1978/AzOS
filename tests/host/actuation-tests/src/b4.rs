@@ -206,10 +206,10 @@ fn only_the_reversible_class_is_in_the_meet() {
     }
     effect_gate::set_provenance_probe(contained);
     let ran = AtomicU32::new(0);
-    for class in [Class::Safe, Class::Reversible] {
+    for class in [Class::Safe, Class::Reversible, Class::Irreversible] {
         let in_the_meet = match class {
             Class::Safe => false,
-            Class::Reversible => true,
+            Class::Reversible | Class::Irreversible => true,
         };
         for kind in [KIND_MOTOR, KIND_CLOCK] {
             let e = Effect { kind, class, subject: if kind == KIND_MOTOR { WHEEL } else { CLOCK }, tid: 0xB4_0020, a0: 1, a1: 50 };

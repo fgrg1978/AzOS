@@ -107,7 +107,7 @@ DECISION_BASE, DECISION_EXT = 0x1B, 0x1C
 # [tid u32][a0 u32][a1 u32]`, not `log_actuator_cmd`'s channel values.
 FLAG_EFFECT = 0x01
 EFFECT_KINDS = {1: "motor"}
-EFFECT_CLASSES = {0: "safe", 1: "reversible"}
+EFFECT_CLASSES = {0: "safe", 1: "reversible", 2: "irreversible"}
 
 LOG_HEADER = 16
 LOG_RECORD = 32

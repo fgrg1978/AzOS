@@ -83,6 +83,8 @@ durable-resnap-canary = []
 durable-rotate-trust-canary = []
 durable-stall-cap-canary = []
 durable-full-mask-canary = []
+# logger.rs: an irreversible effect's record is queued, not waited for. A known value, never enabled here.
+irreversible-no-wait-canary = []
 # logger.rs's telemetry gate canary and the ring crate's: known values, never
 # enabled by default (the canary rows are in this suite).
 telemetry-ring-canary = []

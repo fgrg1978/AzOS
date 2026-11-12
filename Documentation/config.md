@@ -569,6 +569,7 @@ The index lists every declared option: 1359.
 | `EFFECT_SPEC_WINDOW_MS` | `config/subsys/Kconfig.robot` | Longest a chain may stay held (ms) |
 | `EFFECT_WATCH_SLOTS` | `config/subsys/Kconfig.robot` | In-flight effects the deadline watch holds |
 | `EFFECT_WRITE_AHEAD` | `config/subsys/Kconfig.robot` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel |
+| `EFFECT_IRREVERSIBLE_DURABLE` | `config/subsys/Kconfig.robot` | Durable record before an unlink, a truncate or the OTA slot switch (on in the robot preset) |
 | `ELF_REFUSE_EXEC_HEADERS` | `config/axes/Kconfig.security` | ELF loader: refuse an executable segment that maps the ELF headers |
 | `ENERGY` | `config/kernel/Kconfig.energy` | Energy-aware scheduling: utilisation tracking and the energy model |
 | `ENERGY_APPLY_DEADLINE_MS` | `config/kernel/Kconfig.sched` | Governor: longest wait for a choice to reach the clock (ms) |

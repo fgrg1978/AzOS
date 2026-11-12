@@ -1200,6 +1200,9 @@ decisions-durable = ["azos_decision/durable"]
 # after its record is on the flight recorder's ring (crates/core/actuation
 # effect_gate.rs). A `base` tag: emitted unless the symbol is n.
 effect-gate = ["azos_actuation/effect-gate", "azos_safety_core?/effect-gate"]
+# Kconfig EFFECT_IRREVERSIBLE_DURABLE: an unlink, a truncate and the OTA slot
+# switch have their record on the medium before they run (effect_gate.rs).
+effect-irreversible-durable = ["effect-gate", "azos_actuation/effect-irreversible-durable"]
 # Kconfig EFFECT_SPECULATION: the dry run and the held chain of effects behind
 # the Motor interface (crates/core/actuation effect_spec.rs). Off by default.
 effect-spec = ["effect-gate", "azos_actuation/effect-spec", "azos_safety_core?/effect-spec"]

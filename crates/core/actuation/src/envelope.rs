@@ -66,7 +66,7 @@ fn level(tid: u32, kind: u8) -> u8 {
 pub fn delete_gate(op: DeleteOp, volume: u64) -> bool {
     let e = Effect {
         kind: KIND_STORAGE_DELETE,
-        class: Class::Reversible,
+        class: effect_gate::class_of(KIND_STORAGE_DELETE, op as u16),
         subject: op as u16,
         tid: azos_sched::current_task_tid(),
         a0: volume as u32,
@@ -121,7 +121,7 @@ fn ask_gate(ask: Ask) -> bool {
         },
         Ask::Ota { op, slot } => Effect {
             kind: KIND_OTA_APPLY,
-            class: Class::Reversible,
+            class: effect_gate::class_of(KIND_OTA_APPLY, op as u16),
             subject: op as u16,
             tid: azos_sched::current_task_tid(),
             a0: slot as u32,

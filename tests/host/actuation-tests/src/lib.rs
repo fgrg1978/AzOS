@@ -90,6 +90,9 @@ mod receipt;
 mod b4;
 #[cfg(test)]
 mod envelope;
+// Class::Irreversible: the record is durable before the op.
+#[cfg(test)]
+mod irreversible;
 #[cfg(test)]
 mod held;
 // R6: dry run and speculative chains.

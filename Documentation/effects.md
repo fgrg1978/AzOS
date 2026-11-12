@@ -77,6 +77,17 @@ recorder stores.
 |--------------|--------------------------------------------------------------------|------------------------------------|
 | `Safe`       | moves a device toward its safe state (stop, brake, coast, gate a clock, assert a reset, cut a rail, power a domain off) | never |
 | `Reversible` | any other effect; a later effect can undo it                       | yes, with a receipt                |
+| `Irreversible` | an unlink, a cut below a file's size and the OTA slot switch, with `EFFECT_IRREVERSIBLE_DURABLE`; no later effect undoes it | yes, with a receipt, when its record cannot be made durable first |
+
+An `Irreversible` effect's record is on the medium before its op runs
+(`logger::commit_effect_record_durable`: queued as a reversible one is, then the
+calling task flushes and waits for the fsync that covers it), on every envelope
+row, `full` included. It is refused (`Why::RingFull`, `RecorderBusy` or
+`NotDurable`) when the queue stays full after the caller's own drain, the flush
+or its fsync fails, or the caller may not block; the op does not run and the
+medium is untouched. With the option off these three effects are `Reversible`:
+queued, not flushed, and not recorded at all under a `full` row. `class_of`
+chooses the class; the class byte 2 appears only in a build with the option.
 
 A task entitled to switch something on must always be able to switch it off, so
 the safe class is never refused. The SoC resource managers (`azos_soc`) hand
@@ -291,6 +302,7 @@ replay's restore record, the release nonce floor and the release-key pin
 |----------------------------|-----------------------|----------------------------------------------------------------|
 | Ordinary record            | queued                | refused, counted in `events_dropped`                           |
 | Reversible effect record   | committed             | refused: `Why::RingFull` (the receipt names the queue and its length), nothing counted |
+| Irreversible effect record | committed, then flushed before the op | the caller flushes once and pushes again; still full: refused as a reversible one |
 | Safe effect record (a stop)| committed             | uses the reserve, down to the last `STOP_KEEPS_FREE` slots (half the reserve); past that it goes to another queue's; with every queue past it, lost, counted dropped and unrecorded |
 | Safety record              | committed             | may take any free slot, the reserve included, then another queue's; lost (counted, a latch also in `logger_latch_stats` and on the console) only with every queue full |
 
@@ -332,7 +344,7 @@ What the recorder promises about its durable records, what carries each promise
 
 | # | Invariant | Carried by | Held by |
 |---|-----------|------------|---------|
-| D1 | A reversible effect's record is in RAM before its op runs; at the limit the effect is refused with a receipt, nothing evicted or counted | `Admit::Commit` at `ORDINARY_QUEUE_LIMIT` of the CPU's queue; another CPU's queue is not affected | actuation-tests `the_op_runs_only_after_…`, `a_ring_at_its_effect_limit_…`, `a_full_queue_refuses_its_cpus_effect_…` (`durable-full-canary`), `a_power_cut_never_leaves_…`; ktest `logger_a_full_queue_…` (`log-queue-full-drops`) |
+| D1 | A reversible effect's record is in RAM before its op runs, and durable only a flush interval later: a power cut or hardware-watchdog bite inside that window loses it (the model keeps the cache out of the medium and asserts this, `a_reversible_record_is_in_ram_when_its_op_runs`). An irreversible effect (`EFFECT_IRREVERSIBLE_DURABLE`) has its record durable before its op, so the cut after the op keeps it. At the limit the effect is refused with a receipt, nothing evicted or counted | `Admit::Commit` at `ORDINARY_QUEUE_LIMIT` of the CPU's queue; another CPU's queue is not affected | actuation-tests `the_op_runs_only_after_…`, `a_ring_at_its_effect_limit_…`, `a_full_queue_refuses_its_cpus_effect_…` (`durable-full-canary`), `a_power_cut_never_leaves_…`, `a_power_cut_after_the_op_keeps_an_irreversible_record` (`irreversible-no-wait-canary`), `an_irreversible_record_is_durable_when_the_op_runs_on_a_full_row` (`irreversible-full-row-canary`), `an_irreversible_op_does_not_run_when_its_record_cannot_be_made_durable` (`irreversible-ignores-failure-canary`), `with_the_option_off_…` (`irreversible-off-canary`); ktest `logger_a_full_queue_…` (`log-queue-full-drops`) |
 | D2 | A committed record leaves RAM only after the medium took it | nothing is evicted from a queue; the pin is gone | `committed_effect_records_are_never_evicted`, `no_committed_effect_is_ever_evicted_…` |
 | D3 | A stop is never refused; its record uses the reserve down to `STOP_KEEPS_FREE` | past the stop limit of its queue it goes to another queue; with every queue past it, lost, counted dropped and unrecorded: it no longer displaces an ordinary record | `a_stop_is_never_refused_…`, `a_loop_of_stops_cannot_take_…`, `a_full_queue_hands_a_stop_and_a_latch_to_another_queue_in_order` (`durable-spill-canary`) |
 | D4 | Only a latching or releasing e-stop, the nonce floor and the key pin use the reserve; such a record is lost only with the reserves full, and then counted (`LATCH_LOST`, a warning naming the cause) | each queue's reserve, then the other queues' (the number keeps the order); a busy writer handle is waited for, not taken for a full queue | `only_a_safety_record_may_use_the_reserve`, `release_restore_and_nonce_…`, `the_estop_is_recorded_when_…` (`ring-reserve-canary`), `a_busy_writer_handle_is_waited_for_not_called_full` (`durable-busy-canary`) |

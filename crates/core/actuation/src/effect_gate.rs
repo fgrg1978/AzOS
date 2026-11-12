@@ -27,6 +27,18 @@
 //!   the safety records (e-stop, release, latch). Nothing is evicted from a
 //!   queue, so a committed record leaves RAM only when the flusher wrote it.
 //!   Durability is the flusher's, a flush interval later.
+//! * [`Class::Irreversible`] (Kconfig `EFFECT_IRREVERSIBLE_DURABLE`): an
+//!   unlink, a cut below a file's size and the OTA slot switch, which no later
+//!   effect undoes. Its record is made DURABLE before the op: queued as a
+//!   reversible one is, then the caller flushes and waits for the fsync that
+//!   covers it ([`logger::commit_effect_record_durable`]). It is recorded on
+//!   every envelope row, `full` included, and is refused when the record
+//!   cannot be queued or made durable (a queue at its limit after the
+//!   caller's own drain, a flush that failed, a caller that may not block):
+//!   the caller of an unlink sees the refusal, the medium is untouched. Cost:
+//!   one flush and fsync per such effect, on the non-real-time path only.
+//!   With the option off nothing is irreversible: these effects are
+//!   reversible, held to their row and, on a `full` row, not recorded.
 //!
 //! # Deadline and safe state (innovation B2)
 //!
@@ -41,11 +53,8 @@
 //! row's `compensate` op (`Rule::Compensation`). A stop is never refused by
 //! any of this and is not watched.
 //!
-//! There is no irreversible class: no device behind the gate has an effect
-//! that cannot be undone by a later one (a motor op is a duty and a
-//! direction), so nothing would use the extra rule (wait for the medium's
-//! acknowledgement before the effect). It comes back with the first device
-//! that has one.
+//! No motor or SoC effect is irreversible (a duty, a direction, a clock): only
+//! the storage and update kinds [`class_of`] names are.
 //!
 //! With no recorder (the logger is off: no medium opened) a safe or reversible
 //! effect goes ahead and is counted as unrecorded: the boot says "console is
@@ -114,7 +123,10 @@
 //!
 //! **Cost.** A delete or egress held by no envelope (level `full`, no meet)
 //! adds the probe and nothing else: no record, no queue slot, so a full queue
-//! cannot refuse an unlink on a dev image. An effect held by a restriction
+//! cannot refuse an unlink on a dev image. The exception is an effect of
+//! [`Class::Irreversible`] (an unlink, a cut, the OTA switch, with
+//! `EFFECT_IRREVERSIBLE_DURABLE`): it is recorded durably under every row. An
+//! effect held by a restriction
 //! that the restriction lets through takes the ordinary reversible path: its
 //! record is committed first, and a queue at its limit refuses it
 //! ([`Why::RingFull`]), as for any reversible effect.
@@ -275,6 +287,31 @@ fn within(e: &Effect, meet: u8) -> bool {
     }
 }
 
+/// Kconfig `EFFECT_IRREVERSIBLE_DURABLE`. The canary turns it on in a build
+/// that has it off.
+const fn irreversible_durable() -> bool {
+    cfg!(feature = "effect-irreversible-durable") || cfg!(feature = "irreversible-off-canary")
+}
+
+/// The class of an effect of `kind` with `subject` as its op: [`Class::Irreversible`]
+/// for an unlink, a cut below a file's size and the OTA slot switch when the
+/// build has `EFFECT_IRREVERSIBLE_DURABLE`, [`Class::Reversible`] for every
+/// other effect the envelope rows hold. (A stop is [`Class::Safe`], the
+/// caller's call.)
+pub const fn class_of(kind: u8, subject: u16) -> Class {
+    use azos_common::envelope::{DeleteOp, OtaOp};
+    let irreversible = match kind {
+        KIND_STORAGE_DELETE => subject == DeleteOp::Unlink as u16 || subject == DeleteOp::Truncate as u16,
+        KIND_OTA_APPLY => subject == OtaOp::Switch as u16,
+        _ => false,
+    };
+    if irreversible && irreversible_durable() {
+        Class::Irreversible
+    } else {
+        Class::Reversible
+    }
+}
+
 /// One physical effect, as the record describes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Effect {
@@ -309,6 +346,7 @@ impl Effect {
         let class = match p[1] {
             0 => Class::Safe,
             1 => Class::Reversible,
+            2 => Class::Irreversible,
             _ => return None,
         };
         let word = |o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
@@ -384,6 +422,9 @@ pub enum Why {
     /// Every recorder queue's writer handle stayed held by other CPUs: the
     /// record could not be committed, though a queue may have had room.
     RecorderBusy = 7,
+    /// An irreversible effect's record could not be made durable: the caller
+    /// may not block, or the flush or its fsync failed.
+    NotDurable = 8,
 }
 
 /// A refused effect's receipt.
@@ -447,7 +488,7 @@ fn refusal_parts(e: &Effect, t: &Timing, why: Why, at: u64) -> (Rule, u32, [u64;
             (n.0, e.tid, n.1)
         }
         Why::NoWatch => (Rule::EffectRecord, e.tid, [effect, why as u64, logger::logger_ring_len() as u64]),
-        Why::RingFull | Why::RecorderBusy => (Rule::EffectRecord, e.tid, [effect, why as u64, at]),
+        Why::RingFull | Why::RecorderBusy | Why::NotDurable => (Rule::EffectRecord, e.tid, [effect, why as u64, at]),
     }
 }
 
@@ -583,6 +624,24 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                 let (r, _) = op();
                 Ok(r)
             }
+            Route::Durable => {
+                match logger::commit_effect_record_durable(payload) {
+                    logger::DurableCommit::Durable => {}
+                    logger::DurableCommit::Full { queue, queued } => {
+                        return Err(refuse(e, t, Why::RingFull, (queue as u64) << 32 | queued as u64));
+                    }
+                    logger::DurableCommit::Busy => return Err(refuse(e, t, Why::RecorderBusy, 0)),
+                    logger::DurableCommit::NotDurable => {
+                        if !cfg!(feature = "irreversible-ignores-failure-canary") {
+                            return Err(refuse(e, t, Why::NotDurable, 0));
+                        }
+                    }
+                    logger::DurableCommit::Inactive => unrecorded(e),
+                }
+                device_order();
+                let (r, _) = op();
+                Ok(r)
+            }
             Route::Recorded { watched } => {
                 let ticket = if watched {
                     match safe_state::arm(e, t.deadline_ns, t.safe_op) {
@@ -632,6 +691,9 @@ pub enum Route {
     /// A reversible effect: its record is queued first, and it is watched
     /// against its deadline when it declares one a safe state can serve.
     Recorded { watched: bool },
+    /// An irreversible effect: its record is on the medium before the op,
+    /// on every row.
+    Durable,
 }
 
 /// The admission rules, in order, with no side effect: the provenance meet
@@ -642,7 +704,7 @@ pub enum Route {
 fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
     match e.class {
         Class::Safe => Ok(Route::Safe),
-        Class::Reversible => {
+        Class::Reversible | Class::Irreversible => {
             let (_, meet) = provenance(e.tid);
             // The Domain's own row (storage delete, network egress) and
             // the data's provenance hold an effect together: the more
@@ -652,7 +714,11 @@ fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
             if level != 0 && !within(e, level) {
                 return Err(if meet >= row { Why::Provenance } else { Why::Envelope });
             }
-            if row_kind(e.kind) && level == ENVELOPE_FULL {
+            let irreversible = e.class == Class::Irreversible;
+            if row_kind(e.kind)
+                && level == ENVELOPE_FULL
+                && (!irreversible || cfg!(feature = "irreversible-full-row-canary"))
+            {
                 return Ok(Route::Bare);
             }
             if safe_state::held(e.kind, e.subject) {
@@ -660,6 +726,9 @@ fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
             }
             if t.deadline_ns != 0 && t.needed_ns() > t.deadline_ns {
                 return Err(Why::Deadline);
+            }
+            if irreversible {
+                return Ok(Route::Durable);
             }
             Ok(Route::Recorded { watched: t.watched() && safe_state::can_drive(e.kind) })
         }
@@ -678,7 +747,7 @@ pub struct Receipt {
 }
 
 /// The rule an admitted effect's receipt names: `numbers` are the effect, the
-/// route (0 stop, 1 bare, 2 recorded, 3 recorded and watched) and 0.
+/// route (0 stop, 1 bare, 2 recorded, 3 recorded and watched, 4 durable) and 0.
 pub const ADMIT_RULE: Rule = Rule::EffectRecord;
 
 /// "Would you admit this effect?": the receipt [`issue`] would give `e` right
@@ -720,5 +789,9 @@ pub fn dry_run(e: &Effect, t: &Timing) -> Receipt {
                 _ => admit(2 + watched as u64),
             }
         }
+        Ok(Route::Durable) => match logger::effect_room() {
+            logger::EffectRoom::Full { queue, queued } => refuse(Why::RingFull, (queue as u64) << 32 | queued as u64),
+            _ => admit(4),
+        },
     }
 }

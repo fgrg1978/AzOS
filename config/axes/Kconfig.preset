@@ -57,7 +57,9 @@ choice
           durable refusal receipt (DECISION_REFUSALS_DURABLE) is on in
           every preset. Write-ahead receipts for ring-3 motor ops
           (EFFECT_WRITE_AHEAD) are on in this preset, because USE is robot;
-          no other preset links the robot crates.
+          no other preset links the robot crates. A durable record before an
+          unlink, a truncate or the OTA slot switch (EFFECT_IRREVERSIBLE_DURABLE)
+          is on with it.
           Needs CAP_SLOT_EXT: the behavior loop reaches the ring-3 inference
           service through a badged endpoint capability, which a one-word
           capability slot cannot hold, so without it every cycle would end

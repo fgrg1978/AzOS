@@ -247,6 +247,44 @@ config EFFECT_WRITE_AHEAD
       A refusal is an `envelope-config`, `envelope-ota` or `envelope-rt-time`
       decision record with a receipt.
 
+config EFFECT_IRREVERSIBLE_DURABLE
+    # cargo-feature: effect-irreversible-durable
+    bool "Durable record before an irreversible effect (unlink, truncate, OTA switch)"
+    depends on EFFECT_WRITE_AHEAD
+    default y if PRESET_ROBOT
+    default n
+    help
+      An effect whose record is only queued is lost with RAM when the power
+      goes or the hardware watchdog bites before the flusher's next pass
+      (the flush interval; Documentation/effects.md, D1). That is fine for a
+      motor duty, which a later effect undoes, and not for an effect nothing
+      undoes. With this option an unlink, a truncate to below a file's size
+      and the OTA slot switch are `Class::Irreversible`
+      (crates/core/actuation/src/effect_gate.rs): the gate queues the record,
+      then the calling task flushes the flight recorder and waits for the
+      fsync that covers it, and only then runs the effect. It does so on
+      every envelope row, `full` included, where a delete used to leave no
+      record at all.
+
+      An effect whose record cannot be made durable does not run and is
+      refused with a receipt (the unlink answers EACCES): the recorder's
+      queue stays full after the caller's own drain, the flush or its fsync
+      fails, or the caller may not block (a real-time task). A volume with
+      no flight recorder (no medium opened) runs the effect and counts it
+      unrecorded, as before.
+
+      Cost: one flush and one fsync per such effect, in the calling task and
+      only for those three effects. Nothing for any other effect, and nothing
+      on a motor path.
+
+      Off: the three effects are reversible, as before: held to their
+      envelope row, queued (not flushed) when a row restricts them, and not
+      recorded at all under a `full` row; a power cut can leave an unlink with
+      no surviving record. On in the robot preset, which is the only one that
+      links the effect gate and whose image carries the durable flight
+      recorder (DECISION_REFUSALS_DURABLE is on in every preset). Maps to the
+      kernel cargo feature `effect-irreversible-durable`.
+
 config EFFECT_WATCH_SLOTS
     int "In-flight effects the deadline watch holds"
     range 1 32

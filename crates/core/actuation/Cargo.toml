@@ -58,6 +58,18 @@ effect-freshness = ["effect-gate", "azos_rings/stamp"]
 # age alone.
 freshness-age-canary = ["effect-freshness"]
 freshness-gen-canary = ["effect-freshness"]
+# Kconfig EFFECT_IRREVERSIBLE_DURABLE: an unlink, a truncate and the OTA slot
+# switch are `Class::Irreversible`: their record is flushed to the medium
+# before the effect runs, on every envelope row.
+effect-irreversible-durable = ["effect-gate"]
+# Gate canaries only (host suite `actuation-tests`): an irreversible effect's
+# record is queued but not waited for; the record of an irreversible effect
+# under a `full` row is skipped; the effect runs although its record is not
+# durable; the option off still makes the effects irreversible.
+irreversible-no-wait-canary = []
+irreversible-full-row-canary = []
+irreversible-ignores-failure-canary = []
+irreversible-off-canary = []
 # Gate canary only (host suite `actuation-tests`): the effect gate issues the
 # device op BEFORE committing its record, so the write-ahead tests must go red.
 effect-issue-before-commit-canary = []

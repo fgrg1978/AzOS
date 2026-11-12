@@ -2514,6 +2514,64 @@ pub fn commit_effect_record(payload: [u8; LOG_PAYLOAD_BYTES], refusable: bool) -
     }
 }
 
+/// How [`commit_effect_record_durable`] fared.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DurableCommit {
+    /// The record is on the medium, covered by an `Ok` fsync.
+    Durable,
+    /// Not queued, as [`EffectCommit::Full`] (after one drain by the caller).
+    Full { queue: u32, queued: u32 },
+    /// Not queued, as [`EffectCommit::Busy`].
+    Busy,
+    /// Queued but not known durable: the caller may not block (real-time or
+    /// atomic context), or the flush or its fsync failed. The record stays in
+    /// RAM for the flusher, and the effect it describes must not run.
+    NotDurable,
+    /// The logger is off: there is no medium to make it durable on.
+    Inactive,
+}
+
+/// Commit a write-ahead effect record and return only once it is on the
+/// medium, for an effect no later effect can undo (`Class::Irreversible`):
+/// the record is queued as [`commit_effect_record`] queues a reversible one,
+/// then the caller flushes and waits for the fsync that covers it, the
+/// machinery of a `*_durable` record. A queue at its limit is drained by the
+/// caller once before the push is refused.
+///
+/// Only a caller that may block can wait: a real-time or atomic one gets
+/// [`DurableCommit::NotDurable`] and no wait.
+pub fn commit_effect_record_durable(payload: [u8; LOG_PAYLOAD_BYTES]) -> DurableCommit {
+    if !LOG_ACTIVE.load(Ordering::Acquire) {
+        return DurableCommit::Inactive;
+    }
+    if flush_by() != FlushBy::Caller {
+        return DurableCommit::NotDurable;
+    }
+    let mut r = commit_effect_record(payload, true);
+    if matches!(r, EffectCommit::Full { .. } | EffectCommit::Busy) {
+        let _ = logger_flush_now();
+        r = commit_effect_record(payload, true);
+    }
+    let seq = match r {
+        EffectCommit::Committed(seq) => seq,
+        EffectCommit::Full { queue, queued } => return DurableCommit::Full { queue, queued },
+        EffectCommit::Busy => return DurableCommit::Busy,
+        EffectCommit::Inactive => return DurableCommit::Inactive,
+    };
+    DURABLE_WANT.fetch_max(seq + 1, Ordering::AcqRel);
+    if cfg!(feature = "irreversible-no-wait-canary") {
+        return DurableCommit::Durable;
+    }
+    // A pass that stepped over a number still being written leaves the mark
+    // below ours: ask once more.
+    for _ in 0..2 {
+        if logger_flush_now().is_ok() && DURABLE_POS.load(Ordering::Acquire) > seq {
+            return DurableCommit::Durable;
+        }
+    }
+    DurableCommit::NotDurable
+}
+
 /// What the latch will be once this record is on the medium: a stop latches,
 /// the operator clear releases, the rest leave it.
 fn latch_carry_note(violation_code: u8, action_code: u8) {
