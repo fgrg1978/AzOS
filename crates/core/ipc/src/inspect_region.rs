@@ -49,11 +49,14 @@ pub enum ViewKind {
     Components = 3,
     Logins = 4,
     Clock = 5,
+    Device = 6,
 }
 
 impl ViewKind {
-    pub const ALL: [ViewKind; 6] =
-        [ViewKind::Names, ViewKind::Rpc, ViewKind::Mcp, ViewKind::Components, ViewKind::Logins, ViewKind::Clock];
+    pub const ALL: [ViewKind; 7] = [
+        ViewKind::Names, ViewKind::Rpc, ViewKind::Mcp, ViewKind::Components, ViewKind::Logins, ViewKind::Clock,
+        ViewKind::Device,
+    ];
 
     /// The target a row names it by.
     pub const fn target(self) -> &'static str {
@@ -64,6 +67,7 @@ impl ViewKind {
             ViewKind::Components => "inspect.components",
             ViewKind::Logins => "inspect.logins",
             ViewKind::Clock => "inspect.clock",
+            ViewKind::Device => "inspect.device",
         }
     }
 
@@ -77,6 +81,7 @@ impl ViewKind {
             ViewKind::Components => SHM_INSPECT_COMPONENTS,
             ViewKind::Logins => SHM_INSPECT_LOGINS,
             ViewKind::Clock => SHM_INSPECT_CLOCK,
+            ViewKind::Device => SHM_INSPECT_DEVICE,
         }
     }
 

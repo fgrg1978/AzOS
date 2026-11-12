@@ -62,6 +62,40 @@ pub(crate) fn read_device_record() -> Option<DeviceRecord> {
     }
 }
 
+/// The whole device sector (the record and the boot counter beside it).
+fn read_device_sector() -> Option<[u8; 512]> {
+    if !tail_writable() {
+        return None;
+    }
+    let mut sector = [0u8; 512];
+    crate::reserved_tail::read(crate::reserved_tail::DEVICE, &mut sector).ok()?;
+    Some(sector)
+}
+
+/// This boot's number, counted from 1 over the life of the device: the count
+/// the device sector kept plus one, written and flushed the first time it is
+/// asked. 0 when the device keeps none (no usable tail, or the write was not
+/// made durable): a caller then has no ordering of boots to rely on.
+pub(crate) fn boot_count() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, Ordering::AcqRel) {
+        return COUNT.load(Ordering::Acquire);
+    }
+    let Some(old) = read_device_sector() else { return 0 };
+    let n = azos_topology::device_record::boot_count_get(&old).unwrap_or(0).saturating_add(1);
+    let sector = azos_topology::device_record::bump_boot_count(&old, n);
+    let durable = crate::reserved_tail::write(crate::reserved_tail::DEVICE, &sector).is_ok()
+        && azos_drv_api::block::Durability::of(true, azos_drv_block::blkdev::flush())
+            == azos_drv_api::block::Durability::Durable;
+    if !durable {
+        return 0;
+    }
+    COUNT.store(n, Ordering::Release);
+    n
+}
+
 /// The device record as read this boot (`None` until the first read).
 static mut DEVICE_RECORD: Option<Option<DeviceRecord>> = None;
 
@@ -99,7 +133,9 @@ pub(crate) fn floor_unconfirmed(record: u32, what: &str, from: u64, to: u64) {
 fn write_floor(rec: DeviceRecord, counter: u64) {
     use azos_drv_api::block::Durability;
     let new = DeviceRecord { floor: counter, ..rec };
-    let wrote = crate::reserved_tail::write(crate::reserved_tail::DEVICE, &new.encode()).is_ok();
+    let old = read_device_sector().unwrap_or([0u8; 512]);
+    let sector = azos_topology::device_record::device_sector(&old, &new);
+    let wrote = crate::reserved_tail::write(crate::reserved_tail::DEVICE, &sector).is_ok();
     let verdict = if wrote { Durability::of(true, azos_drv_block::blkdev::flush()) } else { Durability::Failed };
     match verdict {
         Durability::Durable => {

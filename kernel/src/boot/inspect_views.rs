@@ -31,6 +31,7 @@
 //! inspect.components  COMPMGR.ELF components/<n>/{image, restart, serves, needs, dir, start}, components/rows
 //! inspect.logins      SSHD.ELF, LOGIND.ELF   logins/<n>/{user, key}
 //! inspect.clock       PTPD.ELF    clock/ptp_domain
+//! inspect.device      PKGD.ELF, RPCSRV.ELF   device/{id, topology_floor, boot_count}
 //! ```
 //!
 //! A view's `endpoints/` lists what the rows declaring it hold, as the old
@@ -287,6 +288,15 @@ fn build_view(
                     n += 1;
                 }
             }
+            Ok(())
+        }
+        ViewKind::Device => {
+            let d = b.dir(root, "device")?;
+            if let Some(rec) = super::config_auth::read_device_record() {
+                b.bytes(d, "id", azos_topology::device_record::DEVICE_ID_LEN, &rec.device_id)?;
+            }
+            b.u64(d, "topology_floor", super::topology::read_topo_floor())?;
+            b.u64(d, "boot_count", super::config_auth::boot_count())?;
             Ok(())
         }
         ViewKind::Clock => {

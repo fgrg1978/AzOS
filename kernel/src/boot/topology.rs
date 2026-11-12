@@ -339,7 +339,7 @@ fn record(action: u8, detail: u32) {
 /// The topology counter floor (Kconfig `TOPOLOGY_FLOOR_SECTOR`): 0 when the
 /// tail is not usable or holds no valid record, as CONFIG.SIG v2 reads an
 /// absent device floor.
-fn read_topo_floor() -> u64 {
+pub(crate) fn read_topo_floor() -> u64 {
     if !azos_limits::TOPOLOGY_COUNTER_FLOOR || !super::config_auth::tail_writable() {
         return 0;
     }

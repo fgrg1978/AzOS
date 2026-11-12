@@ -7234,7 +7234,7 @@ mod rpc_row_tests {
         let ri = t.tasks().iter().position(|r| r.name.as_bytes() == RPC_IMAGE).expect("an RPCSRV.ELF row");
         let row = &t.tasks()[ri];
         let caps = t.caps_of(row);
-        assert_eq!(caps.len(), 5, "the proxy, the lend right, the two secrets, the root directory");
+        assert_eq!(caps.len(), 6, "the proxy, the lend right, the two secrets, the root directory, the topology view");
         let proxy = &caps[0];
         assert_eq!((proxy.kind, proxy.perms, proxy.transfer), (CapKind::Endpoint, CapPerms::READ, false));
         assert!(azos_topology::types::endpoint_target(proxy).unwrap().starts_with(PROXY_PREFIX), "the proxy is named as a proxy");
@@ -7249,6 +7249,11 @@ mod rpc_row_tests {
         assert_eq!(
             (caps[4].kind, caps[4].perms, caps[4].target.as_bytes()),
             (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), &b"inspect.rpc"[..])
+        );
+        assert_eq!(
+            (caps[5].kind, caps[5].perms, caps[5].target.as_bytes()),
+            (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), &b"inspect.device"[..]),
+            "this boot's number, the epoch the peers order Hellos by"
         );
         assert_eq!(row.start, azos_limits::RPC_PEER_NODE != 0);
         match azos_limits::RPC_PEER_NODE {
@@ -7481,6 +7486,35 @@ mod mcp_row_tests {
         // A login is a human's session: the row is a `User` whatever its class
         // says, and the images it starts inherit that at the spawn.
         assert_eq!(t.row_principal(azos_topology::builder::TASK_SSHD_IMAGE), Some(azos_topology::PrincipalKind::User));
+    }
+
+    /// **The device view (the device id, the topology counter floor, the boot
+    /// count) goes to the installer and the RPC server and to no other row**,
+    /// read-only (`READ|MAP`).
+    ///
+    /// **Canary** (`device-view-canary`): the name server's row holds it too.
+    #[test]
+    fn the_device_view_goes_to_the_installer_and_the_rpc_server_only() {
+        let t = default_minimal();
+        let holders: Vec<&[u8]> = t
+            .tasks()
+            .iter()
+            .filter(|r| t.caps_of(r).iter().any(|c| c.kind == CapKind::MemObj && c.target.as_bytes() == b"inspect.device"))
+            .map(|r| r.name.as_bytes())
+            .collect();
+        let mut expect: Vec<&[u8]> = vec![b"RPCSRV.ELF"];
+        if azos_topology::builder::PKGD_ROW {
+            expect.push(b"PKGD.ELF");
+        }
+        let mut got = holders.clone();
+        got.sort();
+        expect.sort();
+        assert_eq!(got, expect);
+        for r in t.tasks() {
+            for c in t.caps_of(r).iter().filter(|c| c.target.as_bytes() == b"inspect.device") {
+                assert_eq!((c.kind, c.perms, c.transfer), (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), false));
+            }
+        }
     }
 
     /// The grant of a task that needs its own node identity and nothing else of

@@ -20,6 +20,8 @@ azos_energy = { workspace = true, optional = true }
 [features]
 # Host canary (tests/host/topology-tests): writing the device record wipes the boot counter beside it.
 boot-count-wipe-canary = []
+# Host canary (tests/host/topology-tests): the name server's row holds the device view too.
+device-view-canary = []
 # Gate canary, never in a real build: `placement::Elastic::commit` changes the
 # host without writing the decision record. The host test
 # `a_move_leaves_exactly_one_record` must go red.

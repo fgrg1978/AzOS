@@ -2086,7 +2086,7 @@ fn check_unreaped_children_are_kept() {
 /// The introspection regions a row is granted are the ones it declares:
 /// `ABITEST.ELF`'s row (the autorun row) declares the public region, and the
 /// admin one against the task view it holds, and no view region. Each view
-/// key (`SHM_INSPECT_NAMES` .. `SHM_INSPECT_CLOCK`) finds no capability, and
+/// key (`SHM_INSPECT_NAMES` .. `SHM_INSPECT_DEVICE`) finds no capability, and
 /// the public region names no task (`sched/tasks` is the admin region's).
 /// The task list is read with no wait: a child is in it when the spawn
 /// returns, and gone when its reap does (the kernel writes a row where the
@@ -2103,6 +2103,7 @@ fn check_views() {
     let admin = sys::cap_lookup(sys::ty::SHM.raw(), SHM_INSPECT_ADMIN);
     let keys = [
         SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS, SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK,
+        SHM_INSPECT_DEVICE,
     ];
     let granted = keys.iter().filter(|&&k| sys::cap_lookup(sys::ty::SHM.raw(), k) > 0).count();
     out(b"[ABITEST] views: public=");
@@ -2121,6 +2122,7 @@ fn check_views() {
         b"views: inspect.components is not granted",
         b"views: inspect.logins is not granted",
         b"views: inspect.clock is not granted",
+        b"views: inspect.device is not granted",
     ]) {
         expect_true(name, sys::cap_lookup(sys::ty::SHM.raw(), *k) < 0);
     }

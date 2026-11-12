@@ -3616,6 +3616,9 @@ const VMCTL_LEND: CapSpec = CapSpec {
 /// row is the whole name space: there is no other. Plus its view of the
 /// topology ([`INSPECT_NAMES_CAP`]: the rows' imports, the pool index of each
 /// endpoint it holds).
+#[cfg(feature = "device-view-canary")]
+const NAMESD_CAPS: &[CapSpec] = &[NAMES_SERVE, TERM_LEND, INSPECT_NAMES_CAP, INSPECT_DEVICE_CAP];
+#[cfg(not(feature = "device-view-canary"))]
 const NAMESD_CAPS: &[CapSpec] = if VMMD_ROW {
     &[NAMES_SERVE, TERM_LEND, VMCTL_LEND, INSPECT_NAMES_CAP]
 } else {
@@ -3949,7 +3952,8 @@ const PKG_POWER_ASSERT: CapSpec =
 /// packages by path beneath the read-only root directory ([`ROOT_RO`]); the
 /// staging tree is its write authority. The network it dials for `fetch` is its
 /// seccomp profile's (the socket ops), as for the relay of the QUIC link.
-const PKGD_CAPS: &[CapSpec] = &[PACKAGES_SERVE, PKG_STAGE_TREE, PKG_OTA_STATUS, PKG_ENTROPY, ROOT_RO, PKG_POWER_ASSERT];
+const PKGD_CAPS: &[CapSpec] =
+    &[PACKAGES_SERVE, PKG_STAGE_TREE, PKG_OTA_STATUS, PKG_ENTROPY, ROOT_RO, PKG_POWER_ASSERT, INSPECT_DEVICE_CAP];
 
 /// The package tool's image (`userspace/services/pkg`).
 pub const TASK_PKG_IMAGE: &[u8] = b"PKG.ELF";
@@ -4022,6 +4026,8 @@ const RPCSRV_CAPS: &[CapSpec] = &[
     LINK_KEY_IDENTITY,
     // Its view of the topology: the peers, the exports of what it holds.
     INSPECT_RPC_CAP,
+    // This boot's number, the boot epoch the peers order Hellos by.
+    INSPECT_DEVICE_CAP,
 ];
 
 /// The relay's image (`userspace/services/rpcquic`): the QUIC leg of the RPC link.
@@ -4215,6 +4221,8 @@ const INSPECT_COMPONENTS_CAP: CapSpec = inspect_view(b"inspect.components");
 const INSPECT_LOGINS_CAP: CapSpec = inspect_view(b"inspect.logins");
 /// The topology's `[clock]` row.
 const INSPECT_CLOCK_CAP: CapSpec = inspect_view(b"inspect.clock");
+/// The device id, the topology counter floor and the boot count (`inspect.device`).
+const INSPECT_DEVICE_CAP: CapSpec = inspect_view(b"inspect.device");
 
 /// Under `CONSOLE_LOCKDOWN`: no task view and no introspection region, as
 /// before; the tools still read files, beneath the read-only root.

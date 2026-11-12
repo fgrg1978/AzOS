@@ -26,6 +26,7 @@ writable-master-canary = []
 # Host canary: a file that names a device boots on a device with no record under BIND_DEVICE=n.
 topo-lax-unprovisioned-canary = ["azos_topology/topo-lax-unprovisioned-canary"]
 # Writing the device record wipes the boot counter beside it.
+device-view-canary = ["azos_topology/device-view-canary"]
 boot-count-wipe-canary = ["azos_topology/boot-count-wipe-canary"]
 # Named by `cap_seed.rs` (included): the call grant on `endpoint.packages` is minted without the row's `ota` badge.
 packages-call-unbadged-canary = []
