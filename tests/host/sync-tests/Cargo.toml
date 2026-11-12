@@ -66,3 +66,8 @@ pi-foreign-as-native-canary = []
 pi-heap-no-swap-canary = []
 # The lazy owner scan joins every waiter in one hold (shared wait graph source).
 owner-scan-one-hold-canary = []
+
+# `wait_seam.rs` builds its test reset off `target_os = "none"` and `"azos"`,
+# as `azos_common::hook` does.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

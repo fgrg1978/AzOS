@@ -17,6 +17,8 @@ azos_common = { path = "../../../../../crates/core/common" }
 # (tests/host/sync-tests runs it).
 wait-seam-wake-canary = []
 
-# Kani runs the proofs single-threaded: `SpinLock` is a plain cell there (tests/host/latch-proof).
+# Kani runs the proofs single-threaded: `SpinLock` is a plain cell there
+# (tests/host/latch-proof). `wait_seam.rs` builds its test reset off
+# `target_os = "none"` and `"azos"`, as `azos_common::hook` does.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(target_os, values("azos"))'] }

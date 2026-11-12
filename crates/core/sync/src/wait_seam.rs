@@ -109,7 +109,7 @@ pub fn wake(tid: u32) {
 
 /// Forget the installed seam: host-test hygiene (hooks are process-wide
 /// there). Hosted builds only.
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", target_os = "azos")))]
 pub fn clear_for_tests() {
     CURRENT.clear_for_tests();
     BLOCK_UNTIL.clear_for_tests();

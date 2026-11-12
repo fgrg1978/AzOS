@@ -54,3 +54,8 @@ pi-tid-any-process-canary = []
 pi-name-first-for-all-canary = []
 pi-foreign-as-native-canary = []
 pi-keep-edge-canary = []
+
+# `wait_seam.rs` builds its test reset off `target_os = "none"` and `"azos"`,
+# as `azos_common::hook` does.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }
