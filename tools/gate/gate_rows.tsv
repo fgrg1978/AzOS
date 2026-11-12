@@ -407,6 +407,11 @@ ext4: the server's row holds one more partition canary	n2	crates/core/topology/*
 coreutils: uniq -c canary	n1	tests/host/coreutils-tests/** userspace/lib/coreutils/**
 mm: pool funnel (model)	n1	crates/core/mm/** crates/core/percpu/** crates/core/mm/src/memobj.rs
 mm: pool sizing (model)	n1	crates/core/mm/** crates/core/percpu/** crates/core/mm/src/memobj.rs
+mm: firmware RAM vet	n1	crates/core/mm/** crates/core/percpu/**
+mm: firmware RAM ceiling canary	n1	crates/core/mm/** crates/core/percpu/** arch/api/** arch/riscv/src/mmu.rs crates/core/azos-config/** crates/core/chaos/** crates/core/common/** crates/core/crypto/** crates/core/limits/** crates/core/sync/src/once_obj.rs crates/core/sync/src/waitstat.rs crates/drivers/block/src/partition.rs tests/host/cap-tests/shims/sync/** tests/host/mm-tests/** tests/host/mm-tests/shims/arch/**
+mm: firmware RAM window canary	n1	crates/core/mm/** crates/core/percpu/** arch/api/** arch/riscv/src/mmu.rs crates/core/azos-config/** crates/core/chaos/** crates/core/common/** crates/core/crypto/** crates/core/limits/** crates/core/sync/src/once_obj.rs crates/core/sync/src/waitstat.rs crates/drivers/block/src/partition.rs tests/host/cap-tests/shims/sync/** tests/host/mm-tests/** tests/host/mm-tests/shims/arch/**
+mm: firmware RAM image canary	n1	crates/core/mm/** crates/core/percpu/** arch/api/** arch/riscv/src/mmu.rs crates/core/azos-config/** crates/core/chaos/** crates/core/common/** crates/core/crypto/** crates/core/limits/** crates/core/sync/src/once_obj.rs crates/core/sync/src/waitstat.rs crates/drivers/block/src/partition.rs tests/host/cap-tests/shims/sync/** tests/host/mm-tests/** tests/host/mm-tests/shims/arch/**
+dtb: memory windows	n1	crates/core/mm/** crates/core/percpu/**
 trap: expected kernel fault (model)	n1	-
 mm: pt window (model)	n1	crates/core/mm/** crates/core/percpu/**
 mm: pt window lost race (model)	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/core/mm/** crates/core/percpu/**

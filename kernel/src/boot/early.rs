@@ -64,6 +64,48 @@ fn reserve_fdt(start: usize, end: usize) {
     kprintln!("[MM] DTB reserved: {:#x} - {:#x} ({} bytes)", dtb_start, dtb_end, end - start);
 }
 
+/// The firmware's RAM claim, cut to the Kconfig ceiling and (device tree)
+/// stripped of device windows, before `pmm::init` sizes its descriptor array
+/// from it; a claim that cannot hold the image halts.
+fn vet_firmware_ram(start: usize, size: usize, image: (usize, usize), fdt: bool, fw_table: usize)
+    -> (usize, usize)
+{
+    let ceiling = (azos_limits::FW_MEM_CEILING_MIB as u64) << 20;
+    let mut windows = [(0u64, 0u64); 64];
+    let mut found = 0;
+    if azos_limits::FW_MEM_VET && cfg!(feature = "fw-device-tree") && fdt {
+        let (lo, hi) = (start as u64, (start as u64).saturating_add(size as u64));
+        // SAFETY: the tree `early_main` parsed; every read is bounded by its header.
+        match unsafe { azos_dtb::dtb_mem_windows(fw_table as *const u8, lo, hi, &mut windows) } {
+            Some(n) => found = n,
+            None => azos_drv_sys::kwarn!("[MM] the device tree is damaged: the device windows read before it are used"),
+        }
+        if found > windows.len() {
+            azos_drv_sys::kerr!("[MM] FAILED: {} device windows overlap the firmware's RAM claim, more than the {} the boot checks",
+                                found, windows.len());
+            halt();
+        }
+    }
+    match azos_mm::pmm::vet_range(start, size, ceiling, image, azos_limits::FW_MEM_VET, &windows[..found]) {
+        Ok(v) => {
+            if v.clamped {
+                azos_drv_sys::kwarn!("[MM] firmware RAM {:#x} + {} MiB cut to the ceiling of {} MiB (FW_MEM_CEILING_MIB)",
+                                     start, size >> 20, azos_limits::FW_MEM_CEILING_MIB);
+            }
+            if v.trimmed {
+                azos_drv_sys::kwarn!("[MM] firmware RAM {:#x} + {} MiB overlaps {} device window(s): kept {:#x} + {} MiB",
+                                     start, size >> 20, found, v.base, v.size >> 20);
+            }
+            (v.base, v.size)
+        }
+        Err(why) => {
+            azos_drv_sys::kerr!("[MM] FAILED: refused firmware RAM {:#x} + {:#x}: {:?} (kernel image {:#x}..{:#x})",
+                                start, size, why, image.0, image.1);
+            halt();
+        }
+    }
+}
+
 /// Console, trap vector, firmware table, memory map, page tables (W^X/NX,
 /// guards), heap, then the ISA's interrupt controller, console interrupt,
 /// timer and self-tests. Returns what `kernel_main` needs past this point.
@@ -193,6 +235,11 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     let kernel_start_va = unsafe { &crate::_text_start as *const u8 as usize };
     let kernel_start_pa = azos_mm::addr::virt_to_phys(kernel_start_va);
     kprintln!("[MM] Kernel end:  {:#x} (aligned: {:#x})", kernel_end, kernel_end_aligned);
+    let (mem_start, mem_size) = if mem.from_firmware {
+        vet_firmware_ram(mem_start, mem_size, (kernel_start_pa, kernel_end_pa), fw_is_fdt, fw_table)
+    } else {
+        (mem_start, mem_size)
+    };
     if mem.from_firmware {
         kprintln!("[MM] RAM detected via {}: {:#x} - {:#x} ({} MiB)",
             if fw_is_fdt { "DTB" } else { "the firmware memory map" }, mem_start, crate::mem_range_end(mem_start, mem_size), mem_size >> 20);

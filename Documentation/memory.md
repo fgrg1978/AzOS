@@ -37,6 +37,12 @@ Every frame of RAM that firmware reported has one 32-byte descriptor,
 marks it reserved. Colour and memory node are not stored: colour is
 `pfn & (colours - 1)` and the node is a function of the address.
 
+The claim is vetted before `pmm::init` sizes the array from it (`pmm::vet_range`,
+`boot/early.rs`): Kconfig `FW_MEM_CEILING_MIB` cuts a claim longer than the
+board's RAM, and `FW_MEM_VET` cuts device-tree device windows (`reg` of device
+nodes, PCI ECAM and `ranges`) out of it, away from the kernel image, and halts
+on a claim that does not hold the image or a window that covers it.
+
 | `FrameDesc` field | Meaning |
 |-------------------|---------|
 | `refcount` | Copy-on-write share count. `0` means untracked (a single holder). An atomic updated only by compare-and-swap. |

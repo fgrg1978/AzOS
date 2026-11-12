@@ -665,6 +665,51 @@ config MM_PRELOAD_CACHES
       and industrial/automotive choices; without it the caches take their memory
       on first use.
 
+config FW_MEM_CEILING_MIB
+    int "Ceiling on the RAM the firmware may claim (MiB, 0 = none)"
+    range 0 65536
+    default RAM_SIZE if BOARD_QEMU || HWCLASS_EMBEDDED
+    default 0
+    help
+      The boot describes the RAM the device tree (or the firmware memory map)
+      claims with one 32-byte descriptor per 4 KiB frame, written just above
+      the kernel image before anything checks the claim against the board. A
+      claim larger than the RAM the board has puts that array past the end of
+      RAM: a bus fault with nothing on the console. With a ceiling, a claim
+      longer than this many MiB is cut to it, with a `[MM]` warning, before the
+      array is sized from it.
+
+      Defaults to RAM_SIZE where RAM_SIZE is exact: QEMU (`make qemu` passes
+      -m RAM_SIZE) and the embedded class (boards with 16 or 64 MiB, RAM_SIZE
+      their size). Elsewhere RAM_SIZE is only the RAM the board is expected to
+      have and a machine may carry more, so 0 (no ceiling) is the default; a
+      deployment that knows its RAM sets it.
+
+      Cost: none at run time; one comparison at boot.
+
+config FW_MEM_VET
+    bool "Refuse firmware RAM that overlaps device windows or lacks the kernel image"
+    default y if !SECURITY_GENERAL
+    help
+      A `/memory` range that overlaps a device window (the `reg` of a device
+      node, a PCI ECAM or `ranges` window) would be handed out as page frames
+      and let the allocator write over registers. With this on, the boot cuts
+      the windows out of the range, on the side away from the kernel image,
+      and says so (`[MM]` warning); a range that does not hold the kernel
+      image, or a window over the image, halts with a message instead of
+      booting on a map it cannot trust. Nodes that describe RAM
+      (shared-dma-pool, simple-framebuffer, ramoops) are not windows. Only a
+      device tree is read; the x86_64 memory map has no device nodes.
+
+      On by default for every SECURITY posture but general: a device tree is
+      the root of trust, and this is the only check on what its memory node
+      may claim. A tree that places a device inside RAM on purpose has no
+      reason to under this posture; SECURITY_GENERAL leaves the behaviour
+      as it was.
+
+      Cost: one walk of the device nodes at boot (the hwbus walks them
+      again later), 64 window slots on the boot stack (1 KiB).
+
 config PMM_TYPE_ZONES
     bool "Type-isolated physical frames (page tables and io_ring pages)"
     default y if !SECURITY_GENERAL

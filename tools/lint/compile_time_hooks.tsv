@@ -190,6 +190,9 @@ mem-locked-canary	pending
 mem-locked-refusal-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 mem-locked-smoke	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 mem-quota-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+mem-ceiling-skip-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests builds the same source (vet_range, boot only)
+mem-image-skip-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests builds the same source (vet_range, boot only)
+mem-window-skip-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests builds the same source (vet_range, boot only)
 memobj-hold-canary	pending	
 memobj-inherit-unmarked-canary	host-shared	crates/core/mm/src/memobj.rs: ipc-tests and syscall-tests build the same source
 memobj-map-unrecorded-canary	host-shared	crates/core/mm/src/memobj.rs: ipc-tests and syscall-tests build the same source

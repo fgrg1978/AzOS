@@ -12777,6 +12777,11 @@ host_group_row() { # <label> <suite> <filter>
 }
 host_job host_feature_row "mm: pool funnel (model)" mm-tests hyp-monitor words_in_the_armed_pool_go_to_the_monitor_and_nothing_else_does
 host_job host_feature_row "mm: pool sizing (model)" mm-tests hyp-monitor the_pool_is_sized_from_the_ram_the_stack_window_and_the_margin
+host_job host_group_row "mm: firmware RAM vet" mm-tests fw_ram_
+host_job host_canary_row "mm: firmware RAM ceiling canary" mm-tests mem-ceiling-skip-canary fw_ram_claim_past_the_ceiling_is_cut_before_the_array_is_sized_from_it
+host_job host_canary_row "mm: firmware RAM window canary" mm-tests mem-window-skip-canary fw_ram_device_window_inside_the_claim_is_cut_out_of_it
+host_job host_canary_row "mm: firmware RAM image canary" mm-tests mem-image-skip-canary fw_ram_window_over_the_image_or_a_claim_without_it_is_refused
+host_job host_group_row "dtb: memory windows" dtb-tests fw_mem_
 host_job host_feature_row "trap: expected kernel fault (model)" trap-tests ktest an_armed_kernel_fault_resumes_at_its_target_once
 host_job host_feature_row "mm: pt window (model)" mm-tests pt-protection the_store_is_made_inside_the_window_and_the_token_comes_back
 host_job host_feature_row "mm: pt window lost race (model)" mm-tests pt-protection a_lost_race_closes_the_window_and_reports_the_word_found
