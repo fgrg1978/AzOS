@@ -267,7 +267,7 @@ fn a_setup_stage_that_never_answers_is_charged_to_the_port() {
 }
 
 #[test]
-fn a_device_with_no_usable_descriptor_and_no_boot_protocol_is_charged_to_the_port() {
+fn a_device_that_stalls_its_descriptor_and_has_no_boot_protocol_is_charged_to_the_port() {
     let mut b = Bench::new(ADMIT);
     b.rig.usb.set_fault_ban(true);
     let d = device(0x1111, 0x000a, &[iface(0, 3, 0, 0, vec![ep(0x81, 3, 8, 10)])]);
@@ -275,6 +275,18 @@ fn a_device_with_no_usable_descriptor_and_no_boot_protocol_is_charged_to_the_por
     b.settle();
     assert_eq!(b.hid.0.state(0), State::Failed);
     assert_eq!(b.rig.usb.stats().misbehaved, 1);
+}
+
+#[test]
+fn a_descriptor_that_is_answered_and_not_understood_is_not_charged() {
+    let mut b = Bench::new(ADMIT);
+    b.rig.usb.set_fault_ban(true);
+    let d = device(0x1111, 0x000c, &[iface(0, 3, 0, 0, vec![ep(0x81, 3, 8, 10)])]);
+    d.borrow_mut().report_descs.push((0, vec![0x06]));
+    b.rig.hw.attach_root(1, d.clone());
+    b.settle();
+    assert_eq!(b.hid.0.state(0), State::Failed);
+    assert_eq!(b.rig.usb.stats().misbehaved, 0, "the parser's gap is not the device's misbehaviour");
 }
 
 #[test]

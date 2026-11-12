@@ -13609,7 +13609,7 @@ host_job host_canary_row "usb-uvc: camera stream give-up uncharged canary" usb-u
 host_job host_canary_row "usb-hid: setup timeout uncharged canary" usb-hid-tests canary-no-stage-charge \
     a_setup_stage_that_never_answers_is_charged_to_the_port
 host_job host_canary_row "usb-hid: unreadable descriptor uncharged canary" usb-hid-tests canary-no-stage-charge \
-    a_device_with_no_usable_descriptor_and_no_boot_protocol_is_charged_to_the_port
+    a_device_that_stalls_its_descriptor_and_has_no_boot_protocol_is_charged_to_the_port
 # The strike, window and ban limits are Kconfig ints (USB_FAULT_STRIKES,
 # USB_FAULT_WINDOW_S, USB_FAULT_BAN_S). The host suites run with their defaults,
 # which the constants of the core also are, so these rows run the limit tests with

@@ -267,6 +267,7 @@ impl<'q> HidClass<'q> {
                     timeout(usb, b, now_ms);
                     return;
                 };
+                let answered = c.status == Status::Ok;
                 let parsed = match (c.status, b.buf) {
                     (Status::Ok, Some(buf)) => {
                         let n = (c.actual as usize).min(DESC_MAX);
@@ -293,7 +294,11 @@ impl<'q> HidClass<'q> {
                         None => ignore(usb, b),
                     },
                     None => {
-                        charge(usb, b);
+                        // A stall or a failed transfer is the device's; a descriptor it
+                        // sent that the parser rejects may be the parser's gap.
+                        if !answered {
+                            charge(usb, b);
+                        }
                         fail(usb, b);
                     }
                 }
