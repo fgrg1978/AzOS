@@ -1054,23 +1054,24 @@ pub fn set_task_exit_hook(f: fn(u32)) {
 }
 
 azos_common::ro_hook! {
-    /// Called by an exec's commit with the process's tid, after the task has the
-    /// new image and before the old address space is destroyed: what other
-    /// crates keep for the process that names the old image's page tables
-    /// (`azos_ipc`'s shared-memory mapping records, which reclaim and revoke
-    /// reach through) is forgotten here. Registered by the kernel at boot, as
+    /// Called by an exec's commit with the process's tid and the page-table root
+    /// of the space it leaves (0: none), after the task has the new image and
+    /// before the old address space is destroyed: what other crates keep for
+    /// the process that names the old image's page tables (`azos_ipc`'s
+    /// shared-memory mapping records, which reclaim and revoke reach through)
+    /// is forgotten here. Registered by the kernel at boot, as
     /// [`TASK_EXIT_HOOK`].
-    static TASK_EXEC_HOOK: fn(u32);
+    static TASK_EXEC_HOOK: fn(u32, usize);
 }
 
 /// Register the [`TASK_EXEC_HOOK`]. Call once, during boot.
-pub fn set_task_exec_hook(f: fn(u32)) {
+pub fn set_task_exec_hook(f: fn(u32, usize)) {
     TASK_EXEC_HOOK.set(f);
 }
 
-pub(crate) fn invoke_task_exec_hook(tid: u32) {
+pub(crate) fn invoke_task_exec_hook(tid: u32, old_root: usize) {
     if let Some(f) = TASK_EXEC_HOOK.get() {
-        f(tid);
+        f(tid, old_root);
     }
 }
 

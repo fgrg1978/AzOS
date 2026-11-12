@@ -12,7 +12,7 @@ struct Up;
 
 impl Host for Up {
     fn domain_of(&self, tid: u32) -> Option<u32> {
-        azos_sched::idx_for_tid(tid).map(azos_sched::task_domain)
+        azos_sched::tid_domain(tid)
     }
     fn charge(&self, key: u32, pages: u32) -> bool {
         azos_sched::mm_charge_domain(key, pages)
@@ -37,6 +37,12 @@ impl Host for Up {
     }
     fn domain_shared(&self, tid: u32) -> bool {
         azos_sched::domain_shared(tid)
+    }
+    fn space_root(&self, tid: u32) -> usize {
+        azos_sched::task_space_root(tid)
+    }
+    fn exit_ends_space(&self, tid: u32) -> bool {
+        azos_sched::group::proc_tid(tid) == tid
     }
     fn wake_shared(&self, obj: u32, offset: u32) {
         let _ = azos_sched::futex::wake_key(azos_sched::futex::Key::Shared { obj, offset }, u32::MAX);

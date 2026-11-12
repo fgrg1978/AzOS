@@ -601,6 +601,12 @@ pub fn domain_shared(_tid: u32) -> bool {
     false
 }
 
+/// No task's address space is known to the object table here: a mapping
+/// record is matched by its Domain alone.
+pub fn task_space_root(_tid: u32) -> usize {
+    0
+}
+
 /// The priority a task created without one of its own gets
 /// (`azos_sched::DEFAULT_PRIORITY`).
 pub const DEFAULT_PRIORITY: u32 = 20;

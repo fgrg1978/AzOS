@@ -1471,7 +1471,7 @@ fn a_moved_capability_takes_the_senders_mapping_with_it() {
     let mut out = [CapHandle::from_raw(0); 1];
     azos_ipc::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
     assert!(translate_user(pt_a, va, false).is_none(), "MOVE left the sender's mapping");
-    assert_eq!(azos_ipc::memobj::memobj_owner(azos_ipc::cap::objref::SHM.idx(r)), Some(b), "the receiver owns it");
+    assert_eq!(azos_ipc::memobj::memobj_owner(azos_ipc::cap::objref::SHM.idx(r)), Some(azos_ipc::cap_store::domain_key_of(b)), "the receiver's Domain owns it");
     assert!(azos_ipc::memobj::memobj_has_mapping_ref(a, r) == Ok(false));
     // The sender's record is stale; its next shm call, `mmap` or `munmap` drops it.
     become_task(a, pt_a);
@@ -3497,7 +3497,7 @@ mod swap_rows {
         let _s = Scene::new(&[a, b]);
         let _h = hooks();
         let p = pair(a, b, 1);
-        mo::memobj_exec(b);
+        mo::memobj_exec(b, p.pt_b);
         let roots = std::cell::RefCell::new(Vec::new());
         let aged = mo::memobj_age_next(p.key, 0, &|root, _, _| {
             roots.borrow_mut().push(root);

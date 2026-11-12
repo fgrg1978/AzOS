@@ -142,6 +142,12 @@ memobj-no-kernel-map-canary = ["azos_mm/memobj-no-kernel-map-canary"]
 memobj-write-first-frame-canary = ["azos_mm/memobj-write-first-frame-canary"]
 memobj-refcount-wrap-canary = ["azos_mm/memobj-refcount-wrap-canary"]
 memobj-holder-per-thread-canary = ["azos_mm/memobj-holder-per-thread-canary"]
+# Gate canary (ipc-tests memobj): the last member forgets another member's record without unmapping it (memobj_release_all).
+memobj-last-release-no-unmap-canary = ["azos_mm/memobj-last-release-no-unmap-canary"]
+# Gate canary (ipc-tests memobj): a shared Domain's member that exits leaves its records naming the space it frees (memobj_release_all).
+memobj-space-kept-at-exit-canary = ["azos_mm/memobj-space-kept-at-exit-canary"]
+# Gate canary (ipc-tests memobj): a mapping record is the caller's whatever space it is in (Mapper), so one process of a Domain takes another's.
+memobj-mapping-by-domain-canary = ["azos_mm/memobj-mapping-by-domain-canary"]
 # Gate canary (ipc-tests memobj): a TID that names no live task keys its own row again (holder_key), where it can equal a live Domain's key.
 memobj-holder-tid-fallback-canary = ["azos_mm/memobj-holder-tid-fallback-canary"]
 memobj-release-at-thread-exit-canary = ["azos_mm/memobj-release-at-thread-exit-canary"]

@@ -153,9 +153,10 @@
 //! **Why the roots the holders name are alive.** The aging pass harvests the
 //! Accessed bits through each recorded mapping, and a take clears a leaf through
 //! it, both with the table locked and no lock of the address space. A holder's
-//! `map_space` is a live address space for as long as the record is set: a
-//! task's exit clears it in [`memobj_release_all`] (the exit hook, which runs
-//! before the task's address space is destroyed), an exec in [`memobj_exec`]
+//! `map_space` is a live address space for as long as the record is set: the
+//! exit that ends the space clears it in [`memobj_release_all`] (the exit hook,
+//! which runs before the address space is destroyed), whether or not the
+//! Domain holding the references lives on, an exec in [`memobj_exec`]
 //! (the exec hook of `exec_commit`, before the old space is destroyed), a MOVE,
 //! a revoke, a purge and an unmap in the same hold that removes the leaves. A
 //! fork child's record is made with its root already live.
@@ -790,6 +791,8 @@ const GAP: usize = if cfg!(feature = "memobj-resolve-one-answer-canary") { HIT }
 struct ResolveEntry {
     /// The holder's Domain (0: an empty entry; no Domain has key 0).
     key: u32,
+    /// The space the answer is for ([`Mapper`]).
+    root: usize,
     epoch: u64,
     lo: usize,
     hi: usize,
@@ -797,7 +800,7 @@ struct ResolveEntry {
 }
 
 impl ResolveEntry {
-    const EMPTY: ResolveEntry = ResolveEntry { key: 0, epoch: 0, lo: 0, hi: 0, hit: None };
+    const EMPTY: ResolveEntry = ResolveEntry { key: 0, root: 0, epoch: 0, lo: 0, hi: 0, hit: None };
 }
 
 const _: () = assert!(MAX_MEMOBJS <= u16::MAX as usize && MAX_MEMOBJ_HOLDERS <= u8::MAX as usize);
@@ -918,6 +921,12 @@ pub trait Host: Sync {
     /// Does the Domain of `tid` have a member besides it? Its references go with
     /// the last one.
     fn domain_shared(&self, tid: u32) -> bool;
+    /// The page-table root of `tid`'s address space, 0 for a task with none or a
+    /// TID that names no task: the space a mapping `tid` makes or names lives in.
+    fn space_root(&self, tid: u32) -> usize;
+    /// Does `tid`'s exit end its address space: it is its process's last
+    /// thread, not a thread whose group lives on?
+    fn exit_ends_space(&self, tid: u32) -> bool;
     /// Frames of the Domain `key`: all or nothing.
     fn charge(&self, key: u32, pages: u32) -> bool;
     fn discharge(&self, key: u32, pages: u32);
@@ -1135,6 +1144,34 @@ fn holder_key(tid: u32) -> Option<u32> {
     }
     // Canary `memobj-holder-tid-fallback-canary`: a dead TID keys its own row.
     host().domain_of(tid).filter(|&k| k != 0).or(cfg!(feature = "memobj-holder-tid-fallback-canary").then_some(tid))
+}
+
+/// Whose mapping record a call names: the Domain that holds the references
+/// and the address space the caller runs in. A Domain may span several spaces
+/// (a live-update swap's old server and its successor), and each record is
+/// one space's: a call finds only the record in its own, so one process's
+/// unmap, futex or protect never takes or reads another's. `root` 0, a task
+/// with no space of its own, finds the Domain's record wherever it is.
+#[derive(Clone, Copy)]
+struct Mapper {
+    key: u32,
+    root: usize,
+}
+
+impl Mapper {
+    fn of(tid: u32) -> Option<Self> {
+        let key = holder_key(tid)?;
+        // Canary `memobj-mapping-by-domain-canary`: the space is not asked, and
+        // any record of the Domain is the caller's.
+        let root = if cfg!(feature = "memobj-mapping-by-domain-canary") { 0 } else { host().space_root(tid) };
+        Some(Self { key, root })
+    }
+
+    /// Does `h` record a mapping of this Domain in this space?
+    #[inline]
+    fn maps(self, h: &MemHolder) -> bool {
+        h.refs > 0 && h.key == self.key && h.map_va != 0 && (self.root == 0 || h.root() == self.root)
+    }
 }
 
 /// The Domain `tid` charges: its task's, `0` for none (a kernel owner, a TID
@@ -1542,7 +1579,7 @@ fn total_refs(region: &MemObj) -> u64 {
 /// A second map by the same task is refused rather than silently creating an
 /// untracked alias to pages the refcount thinks it can free.
 pub fn memobj_has_mapping(tid: u32, shm_id: u32) -> bool {
-    let Some(key) = holder_key(tid) else { return false };
+    let Some(m) = Mapper::of(tid) else { return false };
     if shm_id as usize >= MAX_MEMOBJS {
         return false;
     }
@@ -1551,36 +1588,26 @@ pub fn memobj_has_mapping(tid: u32, shm_id: u32) -> bool {
     if !region.active {
         return false;
     }
-    has_mapping_locked(region, key)
+    region.holders.iter().any(|h| m.maps(h))
 }
 
 /// [`memobj_has_mapping`] through a packed reference.
 pub fn memobj_has_mapping_ref(tid: u32, r: u32) -> Result<bool, MemObjError> {
-    let key = holder_key(tid).ok_or(MemObjError::Closed)?;
+    let m = Mapper::of(tid).ok_or(MemObjError::Closed)?;
     let regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    Ok(has_mapping_locked(&regions[i], key))
-}
-
-fn has_mapping_locked(region: &MemObj, key: u32) -> bool {
-    for i in 0..MAX_MEMOBJ_HOLDERS {
-        let h = &region.holders[i];
-        if h.refs > 0 && h.key == key && h.map_va != 0 {
-            return true;
-        }
-    }
-    false
+    Ok(regions[i].holders.iter().any(|h| m.maps(h)))
 }
 
 /// `tid`'s recorded mapping of the region a packed reference names, as
 /// `(va, pages)`, without clearing it (a fork asks whether the parent maps a
 /// `Cap<Shm>` it hands the child, and where).
 pub fn memobj_mapping_of_ref(tid: u32, r: u32) -> Result<Option<(usize, usize)>, MemObjError> {
-    let key = holder_key(tid).ok_or(MemObjError::Closed)?;
+    let m = Mapper::of(tid).ok_or(MemObjError::Closed)?;
     let regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     Ok(regions[i].holders.iter()
-        .find(|h| h.refs > 0 && h.key == key && h.map_va != 0)
+        .find(|h| m.maps(h))
         .map(|h| (h.map_va, h.map_pages)))
 }
 
@@ -1715,14 +1742,14 @@ pub fn memobj_map_abandon_ref(tid: u32, r: u32) {
 /// [`memobj_take_mapping_ref`] for a caller that removes the leaves after this
 /// hold: they stay counted until [`memobj_unmap_end_ref`].
 pub fn memobj_unmap_begin_ref(tid: u32, r: u32) -> Result<Option<(usize, usize)>, MemObjError> {
-    let key = holder_key(tid).ok_or(MemObjError::Closed)?;
+    let m = Mapper::of(tid).ok_or(MemObjError::Closed)?;
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let region = &mut regions[i];
-    let write = region.holders.iter().any(|h| h.refs > 0 && h.key == key && h.map_va != 0 && h.map_write);
-    let taken = take_mapping_locked(region, key);
+    let write = region.holders.iter().any(|h| m.maps(h) && h.map_write);
+    let taken = take_mapping_locked(region, m);
     if taken.is_some() {
-        if let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.key == key) {
+        if let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.key == m.key) {
             h.building = true;
             h.build_write = write;
         }
@@ -1766,7 +1793,7 @@ pub fn memobj_inherit_ref(
     pages: usize,
     leaves: &mut impl ChildLeaves,
 ) -> Result<MapAccess, MemObjError> {
-    let (Some(parent), Some(child)) = (holder_key(parent), holder_key(child)) else {
+    let (Some(parent), Some(child)) = (Mapper::of(parent), holder_key(child)) else {
         return Err(MemObjError::Closed);
     };
     inherit_begin(parent, child, r, va, pages)?;
@@ -1780,11 +1807,11 @@ pub fn memobj_inherit_ref(
     })
 }
 
-fn inherit_begin(parent: u32, child: u32, r: u32, va: usize, pages: usize) -> Result<(), MemObjError> {
+fn inherit_begin(parent: Mapper, child: u32, r: u32, va: usize, pages: usize) -> Result<(), MemObjError> {
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let o = &mut regions[i];
-    if !o.holders.iter().any(|h| h.is_mapped() && h.key == parent && h.map_va == va && h.map_pages == pages) {
+    if !o.holders.iter().any(|h| parent.maps(h) && h.map_va == va && h.map_pages == pages) {
         return Err(MemObjError::Closed);
     }
     let h = o.holders.iter_mut().find(|h| h.refs > 0 && h.key == child).ok_or(MemObjError::Closed)?;
@@ -1798,7 +1825,7 @@ fn inherit_begin(parent: u32, child: u32, r: u32, va: usize, pages: usize) -> Re
 }
 
 fn inherit_commit(
-    parent: u32,
+    parent: Mapper,
     child: u32,
     r: u32,
     space: SpaceRef,
@@ -1815,7 +1842,7 @@ fn inherit_commit(
     let mut access = o
         .holders
         .iter()
-        .find(|h| h.is_mapped() && h.key == parent && h.map_va == va && h.map_pages == pages)
+        .find(|h| parent.maps(h) && h.map_va == va && h.map_pages == pages)
         .map(|h| MapAccess { write: h.map_write, max_write: h.map_max_write })
         .ok_or(MemObjError::Closed)?;
     if access.write && o.cow_shared != 0 {
@@ -1916,7 +1943,7 @@ fn note_mapping_locked(region: &mut MemObj, key: u32, space: SpaceRef, va: usize
 /// pointing into the region, so the refcount can never reach zero — and the
 /// pages can never return to the PMM — with a live user mapping outstanding.
 pub fn memobj_take_mapping(tid: u32, shm_id: u32) -> Option<(usize, usize)> {
-    let key = holder_key(tid)?;
+    let m = Mapper::of(tid)?;
     if shm_id as usize >= MAX_MEMOBJS {
         return None;
     }
@@ -1927,22 +1954,26 @@ pub fn memobj_take_mapping(tid: u32, shm_id: u32) -> Option<(usize, usize)> {
     }
     // A map or unmap the exiting task left in flight has no address space to
     // finish in: nothing remains that the marker protects.
-    if let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.key == key) {
+    if let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.key == m.key) {
         h.building = false;
     }
-    take_mapping_locked(region, key)
+    take_mapping_locked(region, m)
 }
 
 /// [`memobj_take_mapping`] through a packed reference.
 pub fn memobj_take_mapping_ref(tid: u32, r: u32) -> Result<Option<(usize, usize)>, MemObjError> {
-    let key = holder_key(tid).ok_or(MemObjError::Closed)?;
+    let m = Mapper::of(tid).ok_or(MemObjError::Closed)?;
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    Ok(take_mapping_locked(&mut regions[i], key))
+    Ok(take_mapping_locked(&mut regions[i], m))
 }
 
-fn take_mapping_locked(region: &mut MemObj, key: u32) -> Option<(usize, usize)> {
-    take_mapping_root_locked(region, key).map(|(_, va, pages)| (va, pages))
+/// Clear and return the mapping record `m` names: its Domain's, in its space.
+fn take_mapping_locked(region: &mut MemObj, m: Mapper) -> Option<(usize, usize)> {
+    let h = region.holders.iter_mut().find(|h| m.maps(h))?;
+    let out = (h.map_va, h.map_pages);
+    h.clear_mapping();
+    Some(out)
 }
 
 /// [`take_mapping_locked`] with the page-table root the mapping lives in.
@@ -1982,10 +2013,10 @@ fn take_mapping_root_locked(region: &mut MemObj, key: u32) -> Option<(usize, usi
 /// or the same gap between its mappings, before; else from one scan of the
 /// table, which fills the entry.
 pub fn memobj_resolve_mapped(tid: u32, va: usize) -> Option<(u32, usize)> {
-    let key = holder_key(tid)?;
+    let m = Mapper::of(tid)?;
     let mut regions = MEMOBJS.lock();
     hold_canary();
-    let w = resolve_mapped_locked(&mut regions, key, va)?;
+    let w = resolve_mapped_locked(&mut regions, m, va)?;
     Some((LAYOUT.pack(w.idx as u32, regions[w.idx].generation), w.off))
 }
 
@@ -2012,11 +2043,11 @@ pub fn memobj_resolve_mapped(tid: u32, va: usize) -> Option<(u32, usize)> {
 pub fn memobj_with_mapped_word<R>(
     tid: u32, va: usize, write: bool, f: impl FnOnce(u32, usize, &AtomicU32) -> R,
 ) -> Result<Option<R>, WordBusy> {
-    let Some(key) = holder_key(tid) else { return Ok(None) };
+    let Some(m) = Mapper::of(tid) else { return Ok(None) };
     if va % 4 != 0 {
         return Ok(None);
     }
-    with_mapped_word_locked(MEMOBJS.lock(), key, va, write, f)
+    with_mapped_word_locked(MEMOBJS.lock(), m, va, write, f)
 }
 
 /// Why a shm word cannot be read now. In both cases the caller lets go of what
@@ -2040,7 +2071,7 @@ pub enum WordBusy {
 pub fn memobj_try_with_mapped_word<R>(
     tid: u32, va: usize, write: bool, f: impl FnOnce(u32, usize, &AtomicU32) -> R,
 ) -> Result<Option<R>, WordBusy> {
-    let Some(key) = holder_key(tid) else { return Ok(None) };
+    let Some(m) = Mapper::of(tid) else { return Ok(None) };
     if va % 4 != 0 {
         return Ok(None);
     }
@@ -2049,7 +2080,7 @@ pub fn memobj_try_with_mapped_word<R>(
     } else {
         MEMOBJS.try_lock().ok_or(WordBusy::Table)?
     };
-    with_mapped_word_locked(regions, key, va, write, f)
+    with_mapped_word_locked(regions, m, va, write, f)
 }
 
 /// Until the holder that made a [`memobj_try_with_mapped_word`] answer
@@ -2059,11 +2090,11 @@ pub fn memobj_wait_unlocked() {
 }
 
 fn with_mapped_word_locked<R>(
-    mut regions: SpinLockGuard<'_, MemObjTable>, key: u32, va: usize, write: bool,
+    mut regions: SpinLockGuard<'_, MemObjTable>, m: Mapper, va: usize, write: bool,
     f: impl FnOnce(u32, usize, &AtomicU32) -> R,
 ) -> Result<Option<R>, WordBusy> {
     hold_canary();
-    let Some(w) = resolve_mapped_locked(&mut regions, key, va) else { return Ok(None) };
+    let Some(w) = resolve_mapped_locked(&mut regions, m, va) else { return Ok(None) };
     let region = &regions[w.idx];
     // A page that is out has no word to read.
     let Some(phys) = w.phys else { return Err(WordBusy::PageOut) };
@@ -2138,17 +2169,18 @@ struct MappedWord {
 /// [`memobj_resolve_mapped`] under the lock: from one of `tid`'s two cache
 /// entries when it answers for `va`, else by a scan that refills the entry of
 /// the answer's kind.
-fn resolve_mapped_locked(t: &mut MemObjTable, key: u32, va: usize) -> Option<MappedWord> {
+fn resolve_mapped_locked(t: &mut MemObjTable, m: Mapper, va: usize) -> Option<MappedWord> {
+    let key = m.key;
     let slot = key as usize % RESOLVE_WAYS;
     for e in &t.resolved[slot] {
-        if e.key != key || va < e.lo || va >= e.hi {
+        if e.key != key || e.root != m.root || va < e.lo || va >= e.hi {
             continue;
         }
         match e.hit {
             None if e.epoch == t.map_epoch => return None,
             None => {}
             Some((i, h)) => {
-                if let Ok(w) = mapped_word_locked(&t.regions[i as usize], i as usize, h as usize, key, va) {
+                if let Ok(w) = mapped_word_locked(&t.regions[i as usize], i as usize, h as usize, m, va) {
                     return w;
                 }
             }
@@ -2161,7 +2193,7 @@ fn resolve_mapped_locked(t: &mut MemObjTable, key: u32, va: usize) -> Option<Map
     let mut ineligible = false;
     for (i, region) in t.regions.iter().enumerate() {
         for (h, hd) in region.holders.iter().enumerate() {
-            if hd.key != key || hd.map_va == 0 {
+            if hd.key != key || hd.map_va == 0 || (m.root != 0 && hd.root() != m.root) {
                 continue;
             }
             let end = hd.map_va.saturating_add(hd.map_pages.saturating_mul(page));
@@ -2181,12 +2213,12 @@ fn resolve_mapped_locked(t: &mut MemObjTable, key: u32, va: usize) -> Option<Map
     match found {
         Some((i, h, end)) => {
             let lo = t.regions[i].holders[h].map_va;
-            t.resolved[slot][HIT] = ResolveEntry { key, epoch, lo, hi: end, hit: Some((i as u16, h as u8)) };
-            mapped_word_locked(&t.regions[i], i, h, key, va).ok().flatten()
+            t.resolved[slot][HIT] = ResolveEntry { key, root: m.root, epoch, lo, hi: end, hit: Some((i as u16, h as u8)) };
+            mapped_word_locked(&t.regions[i], i, h, m, va).ok().flatten()
         }
         None => {
             if !ineligible {
-                t.resolved[slot][GAP] = ResolveEntry { key, epoch, lo, hi, hit: None };
+                t.resolved[slot][GAP] = ResolveEntry { key, root: m.root, epoch, lo, hi, hit: None };
             }
             None
         }
@@ -2197,11 +2229,11 @@ fn resolve_mapped_locked(t: &mut MemObjTable, key: u32, va: usize) -> Option<Map
 /// `Err` when that holder no longer records a live mapping of `tid` that
 /// covers `va` (the caller scans), `Ok(None)` when it does but names no word
 /// (past a shrunk object's last page, or a Paged page out of the cache).
-fn mapped_word_locked(region: &MemObj, i: usize, h: usize, key: u32, va: usize) -> Result<Option<MappedWord>, ()> {
+fn mapped_word_locked(region: &MemObj, i: usize, h: usize, m: Mapper, va: usize) -> Result<Option<MappedWord>, ()> {
     let page = azos_arch::PAGE_SIZE;
     let hd = &region.holders[h];
     // The word is read and written by the kernel through the direct map.
-    if !region.active || region.attrs & ATTR_NO_KERNEL_MAP != 0 || hd.refs == 0 || hd.key != key || hd.map_va == 0 {
+    if !region.active || region.attrs & ATTR_NO_KERNEL_MAP != 0 || !m.maps(hd) {
         return Err(());
     }
     let span = (hd.map_off + hd.map_pages).min(region.page_count) * page;
@@ -2650,21 +2682,30 @@ impl Reclaim {
     }
 }
 
-/// Drop every reference `tid` holds across all regions — called from the
-/// task-exit hook.
+/// The exit of `tid`, called from the task-exit hook while its address space
+/// is still whole.
 ///
-/// **WHY the exit hook must do this (W3-F1):** per-task reference accounting
-/// means a dead task's references are otherwise never given back, so one
-/// crashed consumer pins a region (and its pages) for the life of the board.
-/// Freeing them here is safe precisely because the exiting task's address
-/// space stops being reachable: `task_exit` is the last thing that runs on
-/// that task, nothing will ever dispatch into its page table again, and the
-/// slot is only recycled by `do_schedule` after the context switch away.
+/// **The space goes first, whatever the Domain does.** When this exit ends
+/// `tid`'s address space (it is its process's last thread), every record of a
+/// mapping in that space is forgotten without an unmap: nothing will run in
+/// that page table again, and the teardown that follows frees it. A Domain may
+/// outlive the space (a live-update swap's old server leaves while its
+/// successor serves on in the same Domain), and a record left naming the freed
+/// root would be unmapped through by a later revoke, MOVE or reclaim, and
+/// would stop the successor's own map of the object.
 ///
-/// The mapping record is cleared without unmapping for the same reason —
-/// there is no live execution context left that could reach those PTEs.
+/// **The references go with the Domain's last member** (W3-F1: a dead holder's
+/// references are otherwise never given back). A record they still carry names
+/// another member's space, alive until that member's own exit forgets it under
+/// this lock: it is unmapped through, then the references go.
 pub fn memobj_release_all(tid: u32) {
     let Some(key) = holder_key(tid) else { return };
+    let root = host().space_root(tid);
+    // Canary `memobj-space-kept-at-exit-canary`: a shared Domain's member
+    // leaves its records naming the space it is about to free.
+    if root != 0 && host().exit_ends_space(tid) && !cfg!(feature = "memobj-space-kept-at-exit-canary") {
+        forget_space(key, root);
+    }
     // A Domain's references go with its last member, never with a thread's
     // exit. Canary `memobj-release-at-thread-exit-canary`: every exit gives
     // them back.
@@ -2691,9 +2732,8 @@ pub fn memobj_release_all(tid: u32) {
             continue;
         }
         loop {
-            // Clear the mapping record first so `memobj_release` will proceed;
-            // see the note above on why not unmapping is sound here.
-            let _ = memobj_take_mapping(tid, id as u32);
+            // The record goes first so `memobj_release` will proceed.
+            drop_last_mapping(id, key, root);
             if !memobj_release(tid, id as u32) {
                 break;
             }
@@ -2701,23 +2741,58 @@ pub fn memobj_release_all(tid: u32) {
     }
 }
 
-/// `tid` exec'd: its old address space is about to be freed by the exec
-/// hand-off, so every mapping record it holds names a root that is going away.
-/// They are forgotten (no unmap: the task is switching away from that root and
-/// nothing else runs in it), and the references stay; a MOVE or a protect that
-/// ran afterwards would otherwise edit a freed page table. Must run before the
-/// old root is freed.
+/// Forget every record of a mapping the Domain `key` has in the space rooted
+/// at `root`, which is ending: no unmap, the space's teardown takes the leaves.
+fn forget_space(key: u32, root: usize) {
+    let mut regions = MEMOBJS.lock();
+    for region in regions.regions.iter_mut().filter(|r| r.active) {
+        let any_space = cfg!(feature = "memobj-mapping-by-domain-canary");
+        for h in region.holders.iter_mut().filter(|h| h.refs > 0 && h.key == key && h.map_va != 0 && (any_space || h.root() == root)) {
+            h.clear_mapping();
+        }
+    }
+}
+
+/// The last member's release of object `id`: its record goes, unmapped through
+/// when it names a space other than `own` (another member's, still live), and
+/// any map or unmap left in flight is over. With no space of its own known
+/// (`own` 0) the record is forgotten as its own.
+///
+/// Canary `memobj-last-release-no-unmap-canary`: every record is forgotten
+/// without an unmap, and another member's leaves outlive the frames.
+fn drop_last_mapping(id: usize, key: u32, own: usize) {
+    let mut regions = MEMOBJS.lock();
+    let region = &mut regions[id];
+    if !region.active {
+        return;
+    }
+    let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.key == key) else { return };
+    h.building = false;
+    if h.map_va == 0 {
+        return;
+    }
+    let (root, va, pages) = (h.root(), h.map_va, h.map_pages);
+    h.clear_mapping();
+    if own != 0 && root != own && !cfg!(feature = "memobj-last-release-no-unmap-canary") {
+        unmap_range(root, va, pages);
+    }
+}
+
+/// `tid` exec'd: its old address space, rooted at `old_root`, is about to be
+/// freed by the exec hand-off, so every mapping record its Domain has there
+/// names a root that is going away. They are forgotten (no unmap: the task is
+/// switching away from that root and nothing else runs in it), and the
+/// references stay; a MOVE or a protect that ran afterwards would otherwise
+/// edit a freed page table. A record in another space of the Domain is not
+/// this exec's. Must run before the old root is freed.
 ///
 /// Canary `swap-exec-stale-canary`: the records stay, naming a root that is gone.
-pub fn memobj_exec(tid: u32) {
-    if cfg!(feature = "swap-exec-stale-canary") {
+pub fn memobj_exec(tid: u32, old_root: usize) {
+    if cfg!(feature = "swap-exec-stale-canary") || old_root == 0 {
         return;
     }
     let Some(key) = holder_key(tid) else { return };
-    let mut regions = MEMOBJS.lock();
-    for region in regions.regions.iter_mut().filter(|r| r.active) {
-        let _ = take_mapping_locked(region, key);
-    }
+    forget_space(key, old_root);
 }
 
 /// Frames the objects charged to the Domain `key` hold now: the pages of each
@@ -2837,7 +2912,7 @@ pub struct MapGrant {
 /// write the other object's memory. `Closed` when `tid` has no mapping of it.
 /// This is `SYS_MO_MAP` with its second argument set.
 pub fn memobj_protect_ref(tid: u32, r: u32, write: bool) -> Result<(), MemObjError> {
-    let key = holder_key(tid).ok_or(MemObjError::Closed)?;
+    let m = Mapper::of(tid).ok_or(MemObjError::Closed)?;
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let region = &mut regions[i];
@@ -2846,7 +2921,7 @@ pub fn memobj_protect_ref(tid: u32, r: u32, write: bool) -> Result<(), MemObjErr
     let h = region
         .holders
         .iter_mut()
-        .find(|h| h.refs > 0 && h.key == key && h.map_va != 0)
+        .find(|h| m.maps(h))
         .ok_or(MemObjError::Closed)?;
     // Canary `memobj-protect-max-canary`: any mapping may be made writable.
     if write && !h.map_max_write && !cfg!(feature = "memobj-protect-max-canary") {
@@ -8041,5 +8116,132 @@ mod tests {
             assert_eq!(purge_records_since(base), vec![(0, [1, (2 * page) as u64, 0])]);
         }
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
+    }
+
+    // ── A Domain over two address spaces (a live-update swap) ─────────────────
+
+    /// B is a process of A's Domain with a space of its own (the swap's
+    /// successor), A's space rooted at `ROOT_A`, B's at `ROOT_B`, until dropped.
+    struct TwoSpaces;
+    impl TwoSpaces {
+        fn new() -> Self {
+            azos_sched::shim_join_domain(B, A);
+            azos_sched::shim_set_space(A, ROOT_A);
+            azos_sched::shim_set_space(B, ROOT_B);
+            TwoSpaces
+        }
+    }
+    impl Drop for TwoSpaces {
+        fn drop(&mut self) {
+            for t in [A, B] {
+                azos_sched::shim_set_space(t, 0);
+                azos_sched::shim_set_shared(t, None);
+            }
+            azos_sched::shim_join_domain(B, 0);
+        }
+    }
+
+    /// **A record is its own space's.** A maps the object; B, a process of the
+    /// same Domain with another space, sees no mapping of its own, its unmap
+    /// takes nothing and a futex at A's address resolves nothing for it: A's
+    /// record and leaves are A's.
+    ///
+    /// **Canary.** `memobj-mapping-by-domain-canary`: the record is the
+    /// Domain's wherever it is, and B's unmap takes A's.
+    #[test]
+    fn one_process_of_a_domain_never_takes_another_spaces_record() {
+        let _g = setup();
+        let _h = Hooks::install();
+        let _d = TwoSpaces::new();
+        let r = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+        assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 1, MapAccess::RW), Ok(true));
+        assert_eq!(memobj_has_mapping_ref(B, r), Ok(false), "B maps nothing of its own");
+        assert_eq!(memobj_resolve_mapped(B, VA), None, "A's address names nothing in B's space");
+        assert_eq!(memobj_take_mapping_ref(B, r), Ok(None), "B's unmap takes nothing");
+        assert_eq!(memobj_has_mapping_ref(A, r), Ok(true), "A's record is still there");
+        assert_eq!(memobj_resolve_mapped(A, VA).map(|(_, off)| off), Some(0));
+        assert_eq!(memobj_take_mapping_ref(A, r), Ok(Some((VA, 1))));
+        azos_sched::shim_set_shared(A, Some(false));
+        memobj_release_all(A);
+        assert_eq!(refs(LAYOUT.idx(r)), None);
+    }
+
+    /// **A member's exit takes its space's records, whatever the Domain does.**
+    /// A maps the object and exits while B, the successor, is still in the
+    /// Domain: the reference stays, the record of A's space goes. B then maps
+    /// the object itself, and B's MOVE out of the Domain and the release of
+    /// the last reference unmap only through B's root: nothing reaches A's
+    /// freed one.
+    ///
+    /// **Canary.** `memobj-space-kept-at-exit-canary`: A's record stays naming
+    /// its freed root, and B's map is refused.
+    #[test]
+    fn a_members_exit_takes_its_spaces_records_and_the_successor_maps() {
+        let _g = setup();
+        let _h = Hooks::install();
+        let _d = TwoSpaces::new();
+        let cap = memobj_create_cap(A, 1, &MemSpec::anon(MemPerms::ReadWrite)).unwrap();
+        let r = cap_store::get(A, cap, CapPerms::READ).unwrap();
+        assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 1, MapAccess::RW), Ok(true));
+        azos_sched::shim_set_shared(A, Some(true));
+        memobj_release_all(A);
+        assert_eq!(refs(LAYOUT.idx(r)), Some(1), "the Domain's reference outlives A");
+        assert!(!memobj_books_ref(r, ROOT_A, VA), "the record of A's space went with it");
+        assert_eq!(memobj_note_mapping_ref(B, r, sp(ROOT_B), VA, 1, MapAccess::RW), Ok(true), "the successor maps it");
+        assert!(transfer(A, C, cap, false, None).is_ok(), "the capability leaves the Domain");
+        azos_sched::shim_set_shared(B, Some(false));
+        memobj_release_all(B);
+        memobj_release_all(C);
+        let unmaps = UNMAPS.lock().unwrap().clone();
+        assert!(unmaps.iter().all(|&(root, _, _)| root != ROOT_A), "nothing went through A's freed root: {unmaps:?}");
+        assert!(unmaps.contains(&(ROOT_B, VA, 1)), "B's mapping was taken through B's root");
+        assert_eq!(refs(LAYOUT.idx(r)), None);
+    }
+
+    /// **The last member unmaps a live member's mapping before the frames go.**
+    /// A and B exit together and B is told it is the last: A's record still
+    /// names A's space, which A's own exit has not torn down yet, so B's release
+    /// unmaps through it and only then gives the reference back. A's exit then
+    /// finds nothing to forget.
+    ///
+    /// **Canary.** `memobj-last-release-no-unmap-canary`: the record is
+    /// forgotten and A's leaves outlive the frames.
+    #[test]
+    fn the_last_member_unmaps_a_live_members_mapping_before_the_frames_go() {
+        let _g = setup();
+        let _h = Hooks::install();
+        let _d = TwoSpaces::new();
+        let r = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+        assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 1, MapAccess::RW), Ok(true));
+        azos_sched::shim_set_shared(A, Some(true));
+        azos_sched::shim_set_shared(B, Some(false));
+        memobj_release_all(B);
+        assert_eq!(UNMAPS.lock().unwrap().as_slice(), &[(ROOT_A, VA, 1)], "unmapped through A's live root");
+        assert_eq!(refs(LAYOUT.idx(r)), None, "then the reference went");
+        memobj_release_all(A);
+        assert_eq!(UNMAPS.lock().unwrap().len(), 1);
+    }
+
+    /// **An exec forgets its own space's records only.** A maps the object; B,
+    /// a process of the same Domain, execs: A's record stays. A's own exec
+    /// forgets it.
+    ///
+    /// **Canary.** `memobj-mapping-by-domain-canary`: B's exec forgets A's
+    /// record too, and A's leaves are named by nothing.
+    #[test]
+    fn an_exec_forgets_the_records_of_the_space_it_leaves_and_no_other() {
+        let _g = setup();
+        let _h = Hooks::install();
+        let _d = TwoSpaces::new();
+        let r = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+        assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 1, MapAccess::RW), Ok(true));
+        memobj_exec(B, ROOT_B);
+        assert!(memobj_books_ref(r, ROOT_A, VA), "B's exec leaves A's record alone");
+        memobj_exec(A, ROOT_A);
+        assert!(!memobj_books_ref(r, ROOT_A, VA), "A's exec forgets it");
+        assert!(UNMAPS.lock().unwrap().is_empty(), "an exec unmaps nothing");
+        azos_sched::shim_set_shared(A, Some(false));
+        memobj_release_all(A);
+        assert_eq!(refs(LAYOUT.idx(r)), None);
     }
 }

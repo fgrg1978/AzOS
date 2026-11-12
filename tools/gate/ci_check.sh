@@ -14398,6 +14398,16 @@ host_job host_canary_row "memobj: thread quota canary" ipc-tests memobj-holder-p
     the_object_quota_is_the_domains
 host_job host_canary_row "memobj: dead TID fallback canary" ipc-tests memobj-holder-tid-fallback-canary \
     a_tid_that_names_no_task_books_nothing
+# A Domain over two address spaces (a live-update swap): each mapping record is
+# its own space's, and the exit that ends a space takes its records.
+host_job host_canary_row "memobj: record by Domain canary" ipc-tests memobj-mapping-by-domain-canary \
+    one_process_of_a_domain_never_takes_another_spaces_record
+host_job host_canary_row "memobj: exec by Domain canary" ipc-tests memobj-mapping-by-domain-canary \
+    an_exec_forgets_the_records_of_the_space_it_leaves_and_no_other
+host_job host_canary_row "memobj: space kept at exit canary" ipc-tests memobj-space-kept-at-exit-canary \
+    a_members_exit_takes_its_spaces_records_and_the_successor_maps
+host_job host_canary_row "memobj: last release no unmap canary" ipc-tests memobj-last-release-no-unmap-canary \
+    the_last_member_unmaps_a_live_members_mapping_before_the_frames_go
 # The exit hook runs for every thread; a Domain's references and charge go with
 # its last member. memobj-release-at-thread-exit-canary: every exit releases them.
 host_job host_canary_row "memobj: release at thread exit canary" ipc-tests memobj-release-at-thread-exit-canary \

@@ -207,6 +207,17 @@ pub fn current_aspace() -> Option<azos_mm::aspace::SpaceRef> {
     if idx == usize::MAX { None } else { TASKS[idx].aspace.get_own() }
 }
 
+/// The Domain of live task `tid`, `None` for a TID that names no task.
+pub fn tid_domain(tid: u32) -> Option<crate::domain::Key> {
+    idx_for_tid(tid).map(task_domain).filter(|&k| k != crate::domain::NONE)
+}
+
+/// The page-table root of live task `tid`'s address space (its process's), 0
+/// for a task with none (a kernel task) or a TID that names no task.
+pub fn task_space_root(tid: u32) -> usize {
+    idx_for_tid(tid).map_or(0, |idx| TASKS[idx].aspace.root())
+}
+
 /// The address space of any task whose root is `root`: a scan of the task
 /// table, for a kernel write into a task that is not the running one
 /// (`azos_mm::aspace::with_root`).

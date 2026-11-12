@@ -66,7 +66,16 @@ pub fn mm_discharge_tid(tid: u32, pages: u32) {
 /// task's alone; a Domain of any other task has no budget here (a charge to it
 /// is not counted and never refused).
 fn is_current_domain(key: u32) -> bool {
-    cap_test_sched::idx_for_tid(syscall_test_sched::current_task_tid()).is_some_and(|i| task_domain(i) == key)
+    !is_unregistered(key)
+        && cap_test_sched::idx_for_tid(syscall_test_sched::current_task_tid()).is_some_and(|i| task_domain(i) == key)
+}
+
+/// The keys [`tid_domain`] made for TIDs no slot holds: they bill nothing, as a
+/// task outside the one budget stand-in.
+static UNREGISTERED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn is_unregistered(key: u32) -> bool {
+    UNREGISTERED.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
 }
 
 /// `azos_sched::thread_pins_memory`, over the scheduler shim's pinned set.
@@ -227,6 +236,30 @@ pub fn task_domain(idx: usize) -> u32 {
 /// D2: no task is the last of a shared domain in this world.
 pub fn domain_shared(_tid: u32) -> bool {
     false
+}
+
+/// The Domain of `tid`. A TID no slot holds is a task of its own Domain keyed
+/// by the TID itself: the tests of this world name tasks they never register.
+pub fn tid_domain(tid: u32) -> Option<u32> {
+    if tid == 0 {
+        return None;
+    }
+    Some(idx_for_tid(tid).map_or_else(
+        || {
+            let mut u = UNREGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+            if !u.contains(&tid) {
+                u.push(tid);
+            }
+            tid
+        },
+        task_domain,
+    ))
+}
+
+/// No task's address space is known to the object table here: a mapping
+/// record is matched by its Domain alone.
+pub fn task_space_root(_tid: u32) -> usize {
+    0
 }
 
 /// The slice of `azos_sched::domain` the capability store reads.

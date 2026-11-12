@@ -38,6 +38,11 @@ struct FakeSched {
     server_wakes: Vec<u32>,
     /// `(thread, leader)`: the thread is a member of the leader's Domain.
     joined: Vec<(u32, u32)>,
+    /// `(tid, root)`: the page-table root of the task's address space.
+    spaces: Vec<(u32, usize)>,
+    /// `(tid, shared)`: what `domain_shared` answers for the task, whatever
+    /// the joins say (an exit told it is or is not its Domain's last member).
+    shared: Vec<(u32, bool)>,
 }
 
 static SCHED: Mutex<Option<FakeSched>> = Mutex::new(None);
@@ -64,6 +69,36 @@ pub fn shim_join_domain(tid: u32, leader: u32) {
             s.joined.push((tid, leader));
         }
     });
+}
+
+/// `tid`'s address space is rooted at `root` (0: it has none).
+pub fn shim_set_space(tid: u32, root: usize) {
+    with(|s| {
+        s.spaces.retain(|&(t, _)| t != tid);
+        if root != 0 {
+            s.spaces.push((tid, root));
+        }
+    });
+}
+
+/// `domain_shared(tid)` answers `shared` (`None`: from the joins again).
+pub fn shim_set_shared(tid: u32, shared: Option<bool>) {
+    with(|s| {
+        s.shared.retain(|&(t, _)| t != tid);
+        if let Some(v) = shared {
+            s.shared.push((tid, v));
+        }
+    });
+}
+
+/// The Domain of live task `tid`, `None` for a TID that names no task.
+pub fn tid_domain(tid: u32) -> Option<u32> {
+    idx_for_tid(tid).map(task_domain)
+}
+
+/// The page-table root of `tid`'s address space ([`shim_set_space`]), 0 for none.
+pub fn task_space_root(tid: u32) -> usize {
+    with(|s| s.spaces.iter().find(|&&(t, _)| t == tid).map_or(0, |&(_, r)| r))
 }
 
 /// Pretend the given task is running. `user_pt == 0` means "kernel task",
@@ -376,6 +411,9 @@ fn leader_of(tid: u32) -> u32 {
 
 /// D2: does the Domain of `tid` have another member?
 pub fn domain_shared(tid: u32) -> bool {
+    if let Some(v) = with(|s| s.shared.iter().find(|&&(t, _)| t == tid).map(|&(_, v)| v)) {
+        return v;
+    }
     let lead = leader_of(tid);
     with(|s| s.joined.iter().filter(|&&(_, l)| l == lead).count() + 1 > 1)
 }
