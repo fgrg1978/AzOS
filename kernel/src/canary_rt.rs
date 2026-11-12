@@ -565,6 +565,9 @@ pub(crate) const NAMES: &[&str] = &[
     // signal pending on a non-leader thread is dropped with the thread
     // (ktest `signal_retarget_on_thread_detach`).
     "sig-exit-drop",
+    // crates/core/sched/src/rt.rs `running_elsewhere`: admission does not
+    // look where the task runs (ktest `reserve_refuses_a_task_running_elsewhere`).
+    "reserve-running-elsewhere",
     // crates/core/sched/src/signal_state.rs `quiesce`: a slot's signal words
     // are cleared without waiting for the posts already past their check
     // (ktest `signal_post_leaves_a_reused_slot_alone`).

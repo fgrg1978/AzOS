@@ -19526,9 +19526,10 @@ CPU 5 lacks hwcap bits"
     # the path since N9's EINTR), and FX12's `claim-no-donate` (a FAT32
     # claim waiter lends nothing: fat_claim_waiter_donates_to_owner), and N6b's
     # `sched-dl-in-level` (a reservation ranks by its level again:
-    # sched_dl_above_rt).
-    KTEST_SCHED_CANARIES="canary=sched-class-invert,pi-depth-1,schedctl-no-warrant,sig-exit-drop,sigsuspend-shared,claim-no-donate,sched-dl-in-level"
-    KTEST_SCHED_CANARIED="sched_class_precedence waitgraph_transitive_chain waitgraph_dl_donor_and_attr_changed waitgraph_depth_cap schedctl_self_promotion_refused signal_retarget_on_thread_detach sigsuspend_saves_the_mask_per_thread fat_claim_waiter_donates_to_owner sched_dl_above_rt"
+    # sched_dl_above_rt), and `reserve-running-elsewhere` (admission books a task
+    # that runs on another hart: reserve_refuses_a_task_running_elsewhere).
+    KTEST_SCHED_CANARIES="canary=sched-class-invert,pi-depth-1,schedctl-no-warrant,sig-exit-drop,sigsuspend-shared,claim-no-donate,sched-dl-in-level,reserve-running-elsewhere"
+    KTEST_SCHED_CANARIED="reserve_refuses_a_task_running_elsewhere sched_class_precedence waitgraph_transitive_chain waitgraph_dl_donor_and_attr_changed waitgraph_depth_cap schedctl_self_promotion_refused signal_retarget_on_thread_detach sigsuspend_saves_the_mask_per_thread fat_claim_waiter_donates_to_owner sched_dl_above_rt"
     par "ktest sched canary (rv)" ktest_row "ktest sched canary (rv)" rv "" "$KTEST_SCHED_CANARIED" "$KTEST_SCHED_CANARIES"
     par "ktest sched canary (arm)" ktest_row "ktest sched canary (arm)" arm "" "$KTEST_SCHED_CANARIED" "$KTEST_SCHED_CANARIES"
 

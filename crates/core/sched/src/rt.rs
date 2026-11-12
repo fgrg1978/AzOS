@@ -57,7 +57,7 @@
 //! never overwritten by a later one. A write happens only when the instant
 //! is earlier than what the hart already has.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::rt_core::{self, Band, Cbs, HartLoad, Refusal};
 use crate::sc::{Class, Step};
@@ -515,7 +515,7 @@ pub(super) unsafe fn rearm(cpu: usize) {
 #[inline]
 unsafe fn charge_cur(cpu: usize, o: &mut Owner, now: u64, running: bool) -> bool {
     let r = unsafe { res(cpu, o.cur_slot) };
-    let out = CBS_ON && r.charge(now.saturating_sub(o.cur_since));
+    let ran = now.saturating_sub(o.cur_since);
     o.cur_since = now;
     let (out, exhausted) = match (CBS_ON, running) {
         (false, _) => (false, false),
@@ -1064,6 +1064,44 @@ fn canary_class_skipped() -> bool {
     }
 }
 
+/// Runtime canary `reserve-running-elsewhere`: [`running_elsewhere`] finds
+/// nothing, so admission books a task that runs on another hart than the one
+/// it was placed on (ktest `reserve_refuses_a_task_running_elsewhere`).
+static CANARY_RUNNING_ELSEWHERE: AtomicBool = AtomicBool::new(false);
+
+/// Arm the `reserve-running-elsewhere` canary (boot only).
+pub fn canary_running_elsewhere() {
+    CANARY_RUNNING_ELSEWHERE.store(true, Ordering::Relaxed);
+}
+
+/// The hart other than `cpu` that is running task `idx` now, if any.
+fn running_elsewhere(idx: usize, cpu: usize) -> Option<usize> {
+    if CANARY_RUNNING_ELSEWHERE.load(Ordering::Relaxed) {
+        return None;
+    }
+    (0..ncpu()).filter(|&c| c != cpu).find(|&c| unsafe { PER_CPU[c].current_idx.load(Ordering::Relaxed) } == idx)
+}
+
+/// Task `idx` was just admitted on `cpu`, pinned there. A task already
+/// sitting in another hart's ready queue (an unpinned child created before its
+/// reservation) moves to `cpu`'s queue, after `ADMIT` is released (a CPU lock
+/// is never taken under it). If another hart took it off its queue before the
+/// move found it and runs it, its budget would be charged to nothing there:
+/// the admission is taken back and the request is `Busy`.
+fn move_ready_task(idx: usize, cpu: usize, prev_affinity: i8) -> Result<(), Refusal> {
+    if unsafe { task_ref(idx) }.state() == TaskState::Ready {
+        if unsafe { super::cpu_remove_anywhere(idx) }.is_some() {
+            unsafe { super::cpu_enqueue_locked(cpu, idx) };
+        }
+    }
+    if running_elsewhere(idx, cpu).is_some() {
+        release(idx);
+        unsafe { task_ref(idx) }.set_affinity(prev_affinity);
+        return Err(Refusal::Busy);
+    }
+    Ok(())
+}
+
 /// Run-time admission: give task `idx` the reservation `r`, on the first hart
 /// of its mask with room, and pin it there. Refusals are loud: a
 /// `[SCHED-RT] admission REFUSED` line names the task, the reason and the
@@ -1139,6 +1177,9 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
         } else {
             return Err(Refusal::NoRoom);
         };
+        if running_elsewhere(idx, cpu).is_some() {
+            return Err(Refusal::Busy);
+        }
         let k = set_of(cpu).iter().position(|s| s.load(Ordering::Relaxed) == usize::MAX)
             .ok_or(Refusal::Busy)?;
         let freq = azos_drv_sys::timebase::TIMER_FREQ;
@@ -1154,6 +1195,7 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
             res(cpu, k).band = r.band;
             res(cpu, k).level = cand.level;
         }
+        let prev_affinity = t.affinity();
         t.set_affinity(cpu as i8);
         load[cpu].total_ppm = load[cpu].total_ppm.saturating_add(density);
         if r.band {
@@ -1163,22 +1205,16 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
         ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
         set_of(cpu)[k].store(idx, Ordering::Release);
         FLAGS[cpu].fetch_or(F_RESV, Ordering::Release);
-        Ok((cpu, density, load[cpu]))
+        Ok((cpu, density, load[cpu], prev_affinity))
     })();
     // Pinned (or refused): the task may move again, to wherever its pin says.
     drop(admission);
+    let res_ = res_.and_then(|(cpu, density, load, prev_affinity)| {
+        move_ready_task(idx, cpu, prev_affinity)?;
+        Ok((cpu, density, load))
+    });
     match res_ {
         Ok((cpu, density, load)) => {
-            // Pinned now: a task already sitting in another hart's ready queue
-            // (an unpinned child created before its reservation) moves to the
-            // queue of the hart it was admitted on, after `ADMIT` is released
-            // (a CPU lock is never taken under it).
-            if unsafe { task_ref(idx) }.state() == TaskState::Ready {
-                if let Some(from) = unsafe { super::cpu_remove_anywhere(idx) } {
-                    let _ = from;
-                    unsafe { super::cpu_enqueue_locked(cpu, idx) };
-                }
-            }
             ADMITTED.fetch_add(1, Ordering::Relaxed);
             // The budget now binds to this class: a task the balancer had moved
             // before it asked can read here why its budget throttles.

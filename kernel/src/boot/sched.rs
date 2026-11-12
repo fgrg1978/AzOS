@@ -417,6 +417,10 @@ pub(crate) fn install_sched_hooks() {
     if canary!("ipc-call-no-edge") {
         azos_ipc::fastcall::canary_ipc_call_no_edge();
     }
+    // Runtime canary: admission books a task that runs on another hart.
+    if canary!("reserve-running-elsewhere") {
+        azos_sched::rt::canary_running_elsewhere();
+    }
     // Runtime canary: a thread's exit drops a process signal pending on it.
     if canary!("sig-exit-drop") {
         azos_sched::scheduler::signal::canary_exit_drop();
