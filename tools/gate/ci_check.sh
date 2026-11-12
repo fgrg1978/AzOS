@@ -13452,6 +13452,14 @@ host_job host_canary_row "rpc: ack mac header canary" rpc-tests rpc-ack-mac-head
     an_answer_edited_on_the_way_costs_the_dialer_no_key_agreement
 host_job host_canary_row "rpc: ack mac off canary" rpc-tests rpc-ack-mac-off-canary \
     without_mac1_a_hello_ack_is_judged_as_before
+# mac1 leaves the header out; a pinned key with no shared secret is computed again for every
+# Hello; a cookie'd Hello replayed within its period is not bounded by the peer's floor.
+host_job host_canary_row "rpc: hello mac1 header canary" rpc-tests rpc-hello-mac1-head-canary \
+    a_hello_whose_header_was_edited_costs_no_key_agreement
+host_job host_canary_row "rpc: pair refusal canary" rpc-tests rpc-pair-refusal-canary \
+    a_pinned_key_without_a_shared_secret_costs_one_key_agreement
+host_job host_canary_row "rpc: cookied replay floor canary" rpc-tests rpc-hello-floor-canary \
+    a_cookied_hello_replayed_in_the_period_is_bounded_by_the_floor
 # FAT32 below the root (fs-tests `subdirs`, `power_cut::subdirs_cut`): the entry
 # cache that ignores the directory answers a file of the same name in another
 # one; a rename across directories as two plain writes can leave both names on

@@ -239,7 +239,11 @@ config RPC_COOKIE
       mac2 proves that its sender received the cookie this node sent to that
       node id, at that source address, in this rotation period
       (RPC_COOKIE_ROTATE_S); any other Hello is answered with a fresh cookie
-      for a few MACs and no key agreement. The cookie's MAC is keyed by the
+      for a few MACs and no key agreement. The address is bound by the
+      engine, for a link with many peers: the RPC server takes datagrams
+      only from its one configured peer's address, so there every Hello
+      already comes from it and the cookie proves the node id and the
+      period. The cookie's MAC is keyed by the
       key agreement of the two nodes' static keys, made once per peer, so a
       cookie read off the link is of no use to anyone but that node. A
       genuine peer pays one round trip more and is answered; the node stays

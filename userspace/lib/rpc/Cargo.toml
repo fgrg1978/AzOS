@@ -47,6 +47,8 @@ rpc-ack-mac-canary = []
 rpc-ack-mac-head-canary = []
 rpc-ack-mac-unsent-canary = []
 rpc-ack-mac-off-canary = []
+rpc-pair-refusal-canary = []
+rpc-hello-mac1-head-canary = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

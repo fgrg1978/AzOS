@@ -25,7 +25,7 @@ use azos_abi::error::Errno;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_VERSION};
 use azos_idl::{header_id, header_op, Delivery, IdlError};
 
-use azos_crypto::ct::ct_eq;
+use azos_crypto::ct::{ct_eq, secure_zero};
 
 use crate::chan::{self, Channel};
 use crate::cookie;
@@ -279,6 +279,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
     /// Hello costs a key agreement for it.
     pub fn set_policy(&mut self, p: Policy) {
         self.policy = p;
+        for p in &mut self.pairs {
+            secure_zero(&mut p.key);
+        }
         self.pairs = [cookie::Pair::NONE; PEERS_MAX];
         if self.cfg.cookie || self.cfg.mac1 {
             let mut peers = [(0, [0u8; 32]); PEERS_MAX];
@@ -433,23 +436,27 @@ impl<H: Host, L: Link> Rpc<H, L> {
     }
 
     /// The cookie key shared with `peer`, whose static key the topology pins
-    /// as `pk`: computed once (a key agreement of the two static keys) and kept.
+    /// as `pk`: computed once (a key agreement of the two static keys) and kept,
+    /// and so is a `pk` that gives none.
     fn pair(&mut self, peer: NodeId, pk: &[u8; 32]) -> Option<[u8; 32]> {
         if let Some(p) = self.pairs.iter().find(|p| p.used && p.peer == peer && p.pk == *pk) {
-            return Some(p.key);
+            return p.key_ok.then_some(p.key);
         }
         let mut sk = self.host.static_key()?;
         let key = cookie::pair_key(&sk, pk);
         chan::wipe(&mut sk);
-        let key = key?;
+        if key.is_none() && cfg!(feature = "rpc-pair-refusal-canary") {
+            return None;
+        }
         let i = self
             .pairs
             .iter()
             .position(|p| p.used && p.peer == peer)
             .or_else(|| self.pairs.iter().position(|p| !p.used))
             .unwrap_or(0);
-        self.pairs[i] = cookie::Pair { used: true, peer, pk: *pk, key };
-        Some(key)
+        secure_zero(&mut self.pairs[i].key);
+        self.pairs[i] = cookie::Pair { used: true, key_ok: key.is_some(), peer, pk: *pk, key: key.unwrap_or([0; 32]) };
+        key
     }
 
     /// The cookie of a Hello from `src` naming `node`, now.
@@ -534,7 +541,11 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 if cfg!(feature = "rpc-hello-mac1-load-canary") {
                     self.load_ns = self.host.now_ns().max(1);
                 }
-                self.hello_note(b"[rpcsrv] hello refused: its mac1 does not hold for that node");
+                self.hello_note(if mac1.iter().all(|&b| b == 0) {
+                    &b"[rpcsrv] hello refused: no mac1, that node makes none (RPC_HELLO_MAC1 off there)"[..]
+                } else {
+                    b"[rpcsrv] hello refused: its mac1 does not hold for that node"
+                });
                 return;
             }
         }
@@ -788,7 +799,11 @@ impl<H: Host, L: Link> Rpc<H, L> {
         if (self.cfg.mac1 || cfg!(feature = "rpc-ack-mac-off-canary")) && !cfg!(feature = "rpc-ack-mac-canary") {
             let holds = self.pair(h.node, &pk).is_some_and(|k| ct_eq(&cookie::ack_mac(&k, &frame[..HEADER_BYTES], body), mac));
             if !holds {
-                self.hello_note(b"[rpcsrv] hello answer refused: its ack mac does not hold for that node");
+                self.hello_note(if mac.iter().all(|&b| b == 0) {
+                    &b"[rpcsrv] hello answer refused: no ack mac, that node makes none (RPC_HELLO_MAC1 off there)"[..]
+                } else {
+                    b"[rpcsrv] hello answer refused: its ack mac does not hold for that node"
+                });
                 return;
             }
         }

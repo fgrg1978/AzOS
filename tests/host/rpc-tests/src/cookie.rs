@@ -369,6 +369,84 @@ fn a_hello_with_a_bad_mac1_costs_no_key_agreement() {
     assert_eq!(ents(&w), 1);
 }
 
+/// **mac1 binds the header.** Node 1's own Hello with its nonce or its epoch
+/// edited on the way, mac1 left as it was, is refused for one MAC.
+///
+/// **Canary** (`rpc-hello-mac1-head-canary`): mac1 leaves the header out; each
+/// edited Hello runs a key agreement.
+#[test]
+fn a_hello_whose_header_was_edited_costs_no_key_agreement() {
+    let mut w = World::new();
+    for at in [8, 28] {
+        let mut f = hello(20, None, &a_key());
+        f[at] ^= 1;
+        to_b_from(&mut w, &addr(A), &f);
+    }
+    assert_eq!(ents(&w), 0, "one MAC each, no key agreement");
+    assert!(from_b(&mut w).is_empty());
+}
+
+/// **A node built without mac1 is told from a forger in the log.** Node 1 makes
+/// no mac1, B checks it: B's line says node 1 makes none. B makes no ack mac,
+/// node 1 checks it: node 1's line says B makes none. No session either way.
+#[test]
+fn a_peer_without_mac1_is_told_from_a_forgery_in_the_log() {
+    let mut w = World::with_cfgs(&policy_a(), &policy_b(), |c| c.mac1 = false, |_| {});
+    w.tick();
+    w.pump();
+    assert!(!both_up(&w));
+    assert!(w.b.st.borrow().log.contains("no mac1, that node makes none"));
+    let mut w = World::with_cfgs(&policy_a(), &policy_b(), |_| {}, |c| c.mac1 = false);
+    w.tick();
+    w.pump();
+    assert!(!both_up(&w));
+    assert!(w.a.st.borrow().log.contains("no ack mac, that node makes none"));
+}
+
+/// **A pinned key that gives no pair key costs one key agreement, once.** B's
+/// topology pins a low-order point for node 1: the refusal is kept when the
+/// topology is read, and the Hellos naming node 1 cost B nothing more (no pair
+/// key, so no mac1 holds).
+///
+/// **Canary** (`rpc-pair-refusal-canary`): the refusal is not kept; every Hello
+/// naming node 1 costs B a key agreement.
+#[test]
+fn a_pinned_key_without_a_shared_secret_costs_one_key_agreement() {
+    let low = policy_b().replace(&pk_hex(A), &format!("01{}", "00".repeat(31)));
+    let mut w = World::with(&policy_a(), &low);
+    let reads = w.b.st.borrow().key_reads;
+    for n in 0..10 {
+        to_b_from(&mut w, &addr(A), &hello(30 + n, None, &a_key()));
+    }
+    assert_eq!(w.b.st.borrow().key_reads, reads, "no key agreement per Hello");
+    assert!(from_b(&mut w).is_empty());
+}
+
+/// **A cookie'd Hello replayed within the period is bounded by the peer's
+/// floor.** B is under load from its first Hello; node 1 takes its cookie and
+/// B answers its Hello of nonce 100. An older Hello of node 1 with the same
+/// cookie, from node 1's address, replayed an `rto` later, costs no key
+/// agreement: the floor covers its nonce.
+///
+/// **Canary** (`rpc-hello-floor-canary`): the floor is not looked at; the
+/// replay's valid mac2 buys it a key agreement.
+#[test]
+fn a_cookied_hello_replayed_in_the_period_is_bounded_by_the_floor() {
+    let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.cookie_load = 0);
+    to_b_from(&mut w, &addr(A), &hello(50, None, &a_key()));
+    let c = cookie_of(&mut w);
+    let old = hello(50, Some(&c), &a_key());
+    to_b_from(&mut w, &addr(A), &hello(100, Some(&c), &a_key()));
+    assert_eq!(kinds(&from_b(&mut w)), [Kind::HelloAck]);
+    assert_eq!(ents(&w), 1);
+    for _ in 0..5 {
+        w.advance(cfg(B, 1).rto_ns + MS);
+        to_b_from(&mut w, &addr(A), &old);
+    }
+    assert_eq!(ents(&w), 1, "no key agreement for the replays");
+    assert!(from_b(&mut w).is_empty());
+}
+
 /// **With mac1 a flood never puts B under load.** A hundred forged Hellos naming
 /// node 1 cost no key agreement and no cookie, and node 1's engine is answered at
 /// its first Hello, with no cookie round trip.

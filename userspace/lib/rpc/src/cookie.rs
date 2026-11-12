@@ -47,16 +47,17 @@ pub const TAG_BYTES: usize = 16;
 pub const REPLY_BYTES: usize = COOKIE_BYTES + TAG_BYTES;
 
 /// The cookie key of a peer, kept for as long as the topology pins `pk` to it.
-#[derive(Clone, Copy)]
+/// `key_ok` false: `pk` gives no shared secret, and that answer is kept too.
 pub struct Pair {
     pub used: bool,
+    pub key_ok: bool,
     pub peer: NodeId,
     pub pk: [u8; 32],
     pub key: [u8; 32],
 }
 
 impl Pair {
-    pub const NONE: Pair = Pair { used: false, peer: 0, pk: [0; 32], key: [0; 32] };
+    pub const NONE: Pair = Pair { used: false, key_ok: false, peer: 0, pk: [0; 32], key: [0; 32] };
 }
 
 fn first16(d: &[u8; 32]) -> [u8; 16] {
@@ -99,6 +100,7 @@ pub fn reply_tag(pair: &[u8; 32], head: &[u8], cookie: &[u8]) -> [u8; TAG_BYTES]
 /// The mac1 of the Hello whose header is `head` and whose Noise message is
 /// `noise`: proof, for one MAC, that it comes from a holder of the pair key.
 pub fn mac1(pair: &[u8; 32], head: &[u8], noise: &[u8]) -> [u8; crate::wire::MAC1_BYTES] {
+    let head = if cfg!(feature = "rpc-hello-mac1-head-canary") { &[][..] } else { head };
     first16(&hmac_sha256(pair, &[b"azos-rpc mac1", head, noise]))
 }
 

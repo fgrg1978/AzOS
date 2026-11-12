@@ -47,6 +47,8 @@ rpc-ack-mac-canary = ["azos_rpc/rpc-ack-mac-canary"]
 rpc-ack-mac-head-canary = ["azos_rpc/rpc-ack-mac-head-canary"]
 rpc-ack-mac-unsent-canary = ["azos_rpc/rpc-ack-mac-unsent-canary"]
 rpc-ack-mac-off-canary = ["azos_rpc/rpc-ack-mac-off-canary"]
+rpc-pair-refusal-canary = ["azos_rpc/rpc-pair-refusal-canary"]
+rpc-hello-mac1-head-canary = ["azos_rpc/rpc-hello-mac1-head-canary"]
 
 [profile.release]
 overflow-checks = true

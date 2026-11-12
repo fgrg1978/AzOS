@@ -1164,7 +1164,10 @@ agreement only for a Hello whose mac2 proves the cookie it sent, and answers
 any other Hello with a cookie for a few MACs and no key agreement. The cookie is
 a MAC over the Hello's source address and node id under a secret of this boot
 and this rotation period (`RPC_COOKIE_ROTATE_S`), so it is kept nowhere and is
-worth nothing from another address or after the period. The reply's tag and
+worth nothing from another address or after the period. The address is bound
+by the engine, for a link with many peers; the RPC server takes datagrams only
+from its one configured peer's address, so there the cookie adds the proof of
+the node id and the period, not of the address. The reply's tag and
 mac2 are keyed by the key agreement of the two nodes' static keys, made once
 per pinned peer when the topology is read: only the peer the Hello names can
 use the cookie, wherever the reply is seen. Without mac1, a stream of forged
