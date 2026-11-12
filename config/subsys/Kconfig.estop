@@ -205,7 +205,7 @@ config ESTOP_INGRESS_STATUS_HZ
       The robot's STATUS frame, on every transport it has: the boot id and
       challenge the station's frames must carry, the arming a release must
       name, and the latch and dead-man flags. Also sent at once when the
-      latch changes.
+      latch changes and with every new challenge.
 
       Cost: one 48-byte frame and one HMAC per transport per period.
 
@@ -214,10 +214,11 @@ config ESTOP_DEADMAN_CHALLENGE_MS
     range 10 10000
     default 100
     help
-      The robot draws a new challenge from the entropy pool this often; a
-      HEARTBEAT must echo the current or the previous one. A captured or
-      delayed heartbeat is dead within two rotations, with no clock shared
-      with the station.
+      The robot draws a new challenge from the entropy pool this often and
+      sends STATUS with it at once; a HEARTBEAT must echo the current or the
+      previous one. A station therefore has between one and two rotations
+      from a STATUS to answer it, and a captured or delayed heartbeat is
+      dead within two, with no clock shared with the station.
 
       Cost: one entropy draw per rotation.
 

@@ -309,6 +309,7 @@ fn tick(now: u64) {
                 if let (Some(c), Some(ing)) = (draw_u32(), st.ingress.as_mut()) {
                     ing.rotate_challenge(c);
                     st.next_challenge = now + ticks(CHALLENGE_MS);
+                    st.next_status = now;
                 }
             }
             if now >= st.next_status || latched != st.latched {
