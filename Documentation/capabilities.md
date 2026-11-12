@@ -532,8 +532,9 @@ signed topology, and the grant is as narrow as the action.
   task list, the wake log, the decision records) is granted against. The
   built-in topology grants it as `TASK_VIEW_CAP`.
 - **The view regions.** `inspect.names`, `inspect.rpc`, `inspect.mcp`,
-  `inspect.components`, `inspect.logins` and `inspect.clock` carry the signed
-  topology's wiring one service needs; `inspect_region::seed_mint` grants a view
+  `inspect.components`, `inspect.logins`, `inspect.clock` and `inspect.device` (the
+  device id, the topology counter floor and the boot count, for the installer and
+  the RPC server) carry the signed topology's wiring one service needs; `inspect_region::seed_mint` grants a view
   only to a row that declares it (`READ|MAP`), and the kernel builds it for
   exactly those rows.
 - **The admin introspection region.** `inspect.admin` names other tasks, so
