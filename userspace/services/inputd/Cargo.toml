@@ -20,6 +20,7 @@ azos_srv = { path = "../../../userspace/lib/srv", features = ["libsys"] }
 # Canaries of tests/host/inputd-tests: each removes one check.
 canary-ring-not-revoked = []
 canary-no-spare-ring = []
+canary-focus-hold-ignored = []
 
 [profile.release]
 opt-level = "s"

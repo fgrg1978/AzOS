@@ -59,6 +59,13 @@
 //! off (`gated` false): a gate with nobody to open it would leave the focus
 //! unobtainable.
 //!
+//! **A holder keeps the focus for a while.** Any caller with the plain right can
+//! take the focus, with no gesture to tell a user's choice from a loop, so with
+//! `hold_ms` above 0 a plain `take_focus` less than that long after the holder's
+//! grant is refused (`DENIED`, recorded `NO_GRANT`). The trusted surface, the
+//! chord and the holder's own `release` are not held back, and a floor that
+//! expires cannot leave the keyboard with a holder that died.
+//!
 //! **State rebuilt from events can be wrong.** The server tracks the modifier
 //! keys and mouse buttons that are down, to hand a new holder the true state at
 //! the start of its ring ([`Service::take_focus`] replays them as presses). The
@@ -97,8 +104,9 @@ pub const PAGE_RIGHTS: CapPerms = CapPerms::READ.union(CapPerms::MAP);
 pub mod reason {
     /// The focus moved to a new holder.
     pub const MOVED: u8 = 0;
-    /// A call that needed the live warrant did not carry it, or a plain caller
-    /// asked for the focus while the Secure Attention Key's was pending.
+    /// A call that needed the live warrant did not carry it, a plain caller
+    /// asked for the focus while the Secure Attention Key's was pending, or
+    /// one asked before the holder's hold (`INPUTD_FOCUS_HOLD_MS`) was over.
     pub const NO_GRANT: u8 = 1;
     /// The Secure Attention Key took the focus. With a trusted surface in the
     /// build only it may take the focus next (see the module doc).
@@ -165,6 +173,8 @@ pub trait Host {
 
 #[derive(Clone, Copy)]
 struct Holder {
+    /// When the grant was made, nanoseconds on the server's clock.
+    since_ns: u64,
     generation: u32,
     warrant: u32,
     ring: Ring,
@@ -208,6 +218,9 @@ pub struct Service<H: Host> {
     /// Is there a trusted surface to open the gate the Secure Attention Key
     /// closes (Kconfig `COMPOSITOR`)? Without one the chord only revokes.
     gated: bool,
+    /// Nanoseconds a holder keeps the focus against a plain caller (Kconfig
+    /// `INPUTD_FOCUS_HOLD_MS`; 0: none).
+    hold_ns: u64,
     /// The Secure Attention Key took the focus and the trusted surface has not
     /// taken it since: no other caller is granted it.
     pending: bool,
@@ -233,11 +246,12 @@ pub struct Service<H: Host> {
 }
 
 impl<H: Host> Service<H> {
-    pub const fn new(host: H, gated: bool) -> Self {
+    pub const fn new(host: H, gated: bool, hold_ms: u32) -> Self {
         Self {
             host,
             caller: 0,
             gated,
+            hold_ns: hold_ms as u64 * 1_000_000,
             pending: false,
             holder: None,
             spare: None,
@@ -453,6 +467,17 @@ impl<H: Host> Input for Service<H> {
             self.refuse();
             return Out::err(outcome::DENIED);
         }
+        // A holder keeps the focus for its hold against a caller that is not the
+        // trusted surface: a loop of plain calls cannot take the keyboard back
+        // and forth between two keystrokes.
+        #[cfg(not(feature = "canary-focus-hold-ignored"))]
+        if !trusted && self.hold_ns != 0 {
+            let now = self.host.now_ns();
+            if self.holder.is_some_and(|h| now.saturating_sub(h.since_ns) < self.hold_ns) {
+                self.refuse();
+                return Out::err(outcome::DENIED);
+            }
+        }
         // The new grant is made whole before the old one is touched.
         let made = self.host.make_ring();
         #[cfg(not(feature = "canary-no-spare-ring"))]
@@ -477,7 +502,8 @@ impl<H: Host> Input for Service<H> {
         }
         // The new holder first, then the drivers' word, then the old holder
         // goes: no event is routed to the console in between.
-        let old = self.holder.replace(Holder { generation, warrant, ring });
+        let since_ns = self.host.now_ns();
+        let old = self.holder.replace(Holder { since_ns, generation, warrant, ring });
         if !opens_gate {
             self.host.set_focus(generation);
         }

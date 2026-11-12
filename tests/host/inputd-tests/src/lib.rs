@@ -188,8 +188,12 @@ mod inputd {
     }
 
     fn lp_gated(w: &Fake, gated: bool) -> Loop {
+        lp_held(w, gated, 0)
+    }
+
+    fn lp_held(w: &Fake, gated: bool, hold_ms: u32) -> Loop {
         w.0.borrow_mut().ring_cap = 64;
-        Loop { svc: RefCell::new(Service::new(w.clone(), gated)), badge: RefCell::new(3), last: RefCell::new(MsgDesc::default()) }
+        Loop { svc: RefCell::new(Service::new(w.clone(), gated, hold_ms)), badge: RefCell::new(3), last: RefCell::new(MsgDesc::default()) }
     }
 
     fn pump(l: &Loop) {
@@ -924,5 +928,53 @@ mod inputd {
         assert!(!l.svc.borrow().pending());
         *l.badge.borrow_mut() = 3;
         assert_eq!(InputClient::new(&l).take_focus().unwrap().code, outcome::BUSY, "a plain caller has no reserve");
+    }
+
+    /// **A holder keeps the focus for its hold against a plain caller.** With a
+    /// hold of one second a second plain caller that asks right after the grant is
+    /// refused `DENIED` and recorded, and the holder's ring is still open and
+    /// still the one events reach; once the hold has passed the same call
+    /// succeeds and the old ring is closed. The trusted surface is never held
+    /// back, and without a hold (0) the second caller takes the focus at once.
+    ///
+    /// **Canary.** Ignore the hold in `take_focus`: the second caller takes the
+    /// focus inside the hold and the first block goes red.
+    #[test]
+    fn a_holder_keeps_the_focus_for_its_hold_against_a_plain_caller() {
+        let w = Fake::default();
+        let l = lp_held(&w, true, 1000);
+        w.0.borrow_mut().now = 5_000_000;
+        let first = InputClient::new(&l).take_focus().unwrap().value.generation;
+        w.0.borrow_mut().now += 999_000_000;
+        let r = InputClient::new(&l).take_focus().unwrap();
+        assert_eq!(r.code, outcome::DENIED, "inside the hold");
+        assert_eq!(l.svc.borrow().holder(), first);
+        assert!(!w.0.borrow().rings[0].closed, "the holder's ring is still open");
+        let rec = *l.svc.borrow().records().next().unwrap();
+        assert_eq!((rec.reason, rec.from, rec.to), (reason::NO_GRANT, first, first));
+        // The trusted surface is not held back.
+        *l.badge.borrow_mut() = TRUSTED_BADGE;
+        assert!(InputClient::new(&l).take_focus().unwrap().is_ok());
+        *l.badge.borrow_mut() = 3;
+        let t = l.svc.borrow().holder();
+        // After the hold.
+        w.0.borrow_mut().now += 1_001_000_000;
+        let r = InputClient::new(&l).take_focus().unwrap();
+        assert!(r.is_ok(), "after the hold: {}", r.code);
+        assert_ne!(l.svc.borrow().holder(), t);
+        assert!(w.0.borrow().rings[1].closed, "and the previous holder's ring is closed");
+    }
+
+    /// **Without a hold the focus is taken at any time, as before.**
+    #[test]
+    fn without_a_hold_a_plain_caller_takes_the_focus_at_once() {
+        let w = Fake::default();
+        let l = lp_held(&w, true, 0);
+        let mut c = InputClient::new(&l);
+        let a = c.take_focus().unwrap().value.generation;
+        let b = c.take_focus().unwrap().value.generation;
+        assert_ne!(a, b);
+        assert_eq!(l.svc.borrow().holder(), b);
+        assert!(w.0.borrow().rings[0].closed);
     }
 }

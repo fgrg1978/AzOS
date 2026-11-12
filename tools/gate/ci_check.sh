@@ -12874,6 +12874,10 @@ host_job host_canary_row "inputd: ring revoke canary" inputd-tests canary-ring-n
     a_client_that_hoards_its_rings_cannot_exhaust_the_servers
 host_job host_canary_row "inputd: gate reserve canary" inputd-tests canary-no-spare-ring \
     the_trusted_surface_can_open_the_gate_when_the_plain_callers_took_every_frame
+# The focus hold (tests/host/inputd-tests, Kconfig INPUTD_FOCUS_HOLD_MS): a holder
+# keeps the focus against a plain caller for its hold.
+host_job host_canary_row "inputd: focus hold canary" inputd-tests canary-focus-hold-ignored \
+    a_holder_keeps_the_focus_for_its_hold_against_a_plain_caller
 # The storage-delete and network-egress envelopes (crates/core/actuation/src/effect_gate.rs
 # KIND_STORAGE_DELETE / KIND_NET_EGRESS; Documentation/effects.md): the suites
 # hold the refusal and its record, each canary removes the check (the gate is

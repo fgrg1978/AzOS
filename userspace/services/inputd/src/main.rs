@@ -264,7 +264,7 @@ fn main() -> ! {
         log(b"[inputd] no memory object for the trusted-path page\n");
         sys::exit(1);
     };
-    let mut svc = Service::new(Sys { region, focus, page, page_base, source }, azos_limits::COMPOSITOR);
+    let mut svc = Service::new(Sys { region, focus, page, page_base, source }, azos_limits::COMPOSITOR, azos_limits::INPUTD_FOCUS_HOLD_MS as u32);
     svc.attach();
     let Ok(port) = Port::create() else {
         log(b"[inputd] no event port\n");

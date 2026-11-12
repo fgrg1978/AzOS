@@ -116,6 +116,37 @@ config INPUTD
       a read of the focus word per event in the drivers' interrupt arms. n
       keeps the stream out of the drivers and the console owns the keyboard.
 
+config INPUTD_FOCUS_HOLD_MS
+    int "Input server: milliseconds a holder keeps the focus against a plain caller that asks for it"
+    depends on INPUTD
+    range 0 600000
+    default 10000 if PRESET_IOT_HMI || PRESET_WEARABLE
+    default 0
+    help
+      userspace/services/inputd. Every program started through the toolbox
+      holds the plain call right on endpoint.input, so any of them can take
+      the focus from the holder at any moment, with no user gesture (the
+      compositor routes no input yet to tell a click from a call). A program
+      that asks in a loop takes the keyboard between two keystrokes: the
+      user's typing goes to it and the application sees only a closed ring.
+      With a value above 0 a plain take_focus made less than this long after
+      the holder's grant is refused (DENIED, recorded as "refused: no
+      grant"); the holder, the Secure Attention Key and the trusted surface
+      still move the focus at once, and with nobody holding it the grant is
+      immediate. This is a rate limit, not an owner check: the server has no
+      death notice for a holder, so a floor that never expires would leave
+      the keyboard with a holder that is gone until the user presses the
+      chord. 0 keeps the old behaviour: any plain caller takes the focus at
+      any time.
+
+      Default 10000 on PRESET_IOT_HMI and PRESET_WEARABLE: a surface with
+      one foreground application the user does not switch between in a few
+      seconds, where a stray tool taking the keyboard is the failure to
+      prevent. Off (0) elsewhere: a desktop and the generic image switch
+      applications by launching them, and a floor would refuse the new
+      application the focus until a gesture-aware arbiter exists. A robot,
+      industrial or automotive image has no focus contention to arbitrate.
+
 config COMPOSITOR
     bool "Compositor (COMPSRV.ELF): the sole holder of the Display interface, the trusted path's banner"
     depends on INPUTD && FB_GENERIC

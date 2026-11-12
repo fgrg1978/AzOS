@@ -13,6 +13,7 @@ description = "Host-side tests for the Input object: the interface (crates/core/
 # (tools/gate/ci_check.sh, rows inputd-tests).
 canary-ring-not-revoked = []
 canary-no-spare-ring = []
+canary-focus-hold-ignored = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
