@@ -12988,6 +12988,12 @@ host_job host_canary_row "ahci: link reset after an interface error canary" driv
 host_job host_canary_row "ahci: link reset after the HBA reset canary" drivers-tests ahci-no-hr-comreset-canary a_timeout_reset_resets_the_disk_where_the_hba_reset_does_not
 host_job host_canary_row "ahci: idle engine error canary" drivers-tests ahci-idle-error-canary an_error_that_halted_the_engine_while_idle_is_cleared_before_the_next_command
 host_job host_canary_row "ahci: restart under the slot lock canary" drivers-tests ahci-restart-locked-canary a_port_restart_does_not_hold_the_lock_of_the_other_callers
+# A flush the disk aborts, and a disk with a write cache and no flush command,
+# fail the sync (the stack takes `Unsupported` for "nothing to flush"); a disk
+# with only FLUSH CACHE (E7h) is flushed with it.
+host_job host_canary_row "ahci: aborted flush canary" drivers-tests ahci-flush-lie-canary an_aborted_flush_is_an_io_error_and_the_port_carries_on
+host_job host_canary_row "ahci: 28-bit flush canary" drivers-tests ahci-flush-lie-canary a_disk_with_only_the_28_bit_flush_is_flushed_with_it
+host_job host_canary_row "ahci: cached disk without a flush canary" drivers-tests ahci-flush-lie-canary a_disk_with_a_write_cache_and_no_flush_command_fails_the_flush
 host_job host_canary_row "gpio: unbound falls to board canary" syscall-tests gpio-unbound-falls-to-board-canary a_controller_not_bound_is_no_resource_and_a_pin_past_its_last_is_bad_argument
 host_job host_canary_row "gpio: safety line canary" syscall-tests gpio-safety-guard-canary the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint
 # The same line through the io_ring: the SQ poller's `OP_CALL Gpio::set_dir`.

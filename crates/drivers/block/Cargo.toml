@@ -47,6 +47,8 @@ ahci-idle-error-canary = []
 ahci-restart-locked-canary = []
 # The timeout reset trusts `GHC.HR` to reset the disk.
 ahci-no-hr-comreset-canary = []
+# A flush the disk aborts, or one it has no command for, is taken for "nothing to flush".
+ahci-flush-lie-canary = []
 
 # Kconfig USB_STORAGE: a USB mass-storage disk behind the request layer
 # (usb_msc.rs), over the USB host's mass-storage class driver.

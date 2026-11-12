@@ -120,6 +120,7 @@ ahci-no-link-reset-canary = []
 ahci-idle-error-canary = []
 ahci-restart-locked-canary = []
 ahci-no-hr-comreset-canary = []
+ahci-flush-lie-canary = []
 # S2 canary: the pipelined ADS1115 read is the blocking one again.
 ads1115-pipeline-canary = []
 # S2 canary: an ADS1115 unit runs outside the device queue.

@@ -1207,7 +1207,7 @@ fn identify_is_decoded_and_the_disks_the_driver_cannot_drive_are_refused() {
     let mut w = ident_words();
     w[60] = 0xFFFF;
     w[61] = 0x0FFF;
-    assert_eq!(decode_identify(&w), Ok(Ident { sectors: 0x12_3456, flush_ext: true, ncq_depth: 0, fua: false, trim: false }));
+    assert_eq!(decode_identify(&w), Ok(Ident { sectors: 0x12_3456, flush_ext: true, flush: false, write_cache: true, ncq_depth: 0, fua: false, trim: false }));
     // Word 169 bit 0 is TRIM, on a disk of major version 7 (word 80) or later.
     w[169] = 1;
     w[80] = 0x00F0;
@@ -1226,6 +1226,17 @@ fn identify_is_decoded_and_the_disks_the_driver_cannot_drive_are_refused() {
     w[84] = 0;
     w[83] &= !(1 << 13);
     assert!(!decode_identify(&w).unwrap().flush_ext);
+    // Word 83 bit 12 is FLUSH CACHE; word 85 bit 5 the write cache being on
+    // when word 87 says words 85-87 are valid, and on when it does not.
+    assert!(!decode_identify(&w).unwrap().flush);
+    w[83] |= 1 << 12;
+    assert!(decode_identify(&w).unwrap().flush);
+    assert!(decode_identify(&w).unwrap().write_cache, "word 87 not valid: the cache is taken to be on");
+    w[87] = 0x4000;
+    assert!(!decode_identify(&w).unwrap().write_cache);
+    w[85] = 1 << 5;
+    assert!(decode_identify(&w).unwrap().write_cache);
+
     let mut a = ident_words();
     a[0] = 0x8500;
     assert!(matches!(decode_identify(&a), Err(AhciError::Format(_))));
@@ -1503,8 +1514,12 @@ fn flush_is_sent_where_the_disk_has_it_and_unsupported_where_it_does_not() {
     assert_eq!(m.with(|m| m.flushes), 1);
     expect(&m, 0);
 
+    // No flush command and the write cache off: nothing to flush.
     let m = Mock::new(1, 0, 16);
-    m.with(|m| m.flush_ext = false);
+    m.with(|m| {
+        m.flush_ext = false;
+        m.write_cache = false;
+    });
     let hw = new_ahci(&m, false);
     assert_eq!(flush(&hw), HwStatus::Unsupported);
     assert_eq!(m.log().len(), 1, "no command was sent for a flush the disk does not have");
@@ -1513,18 +1528,55 @@ fn flush_is_sent_where_the_disk_has_it_and_unsupported_where_it_does_not() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A disk that advertises the flush and aborts it (task
-/// file error, ABRT) is `Unsupported`, not an I/O error, and the port is
-/// restarted so the next command works. Canary: drop the `aborted` test in
-/// `outcome` (the status is then `Io`).
+/// **Discriminates.** A disk that advertises FLUSH CACHE EXT and aborts it has
+/// not written its cache back: the flush is an I/O error (the stack turns
+/// `Unsupported` into "nothing to flush", and an fsync over it would succeed
+/// with the data in the cache), and the port is restarted so the next command
+/// works. Canary `ahci-flush-lie-canary` (the abort is `Unsupported` again).
 #[test]
-fn an_aborted_flush_is_unsupported_and_the_port_carries_on() {
+fn an_aborted_flush_is_an_io_error_and_the_port_carries_on() {
     let m = Mock::new(1, 0, 16);
     m.with(|m| m.flush_aborts = true);
     let hw = new_ahci(&m, false);
-    assert_eq!(flush(&hw), HwStatus::Unsupported);
+    assert_eq!(flush(&hw), HwStatus::Io);
     assert_eq!(m.with(|m| m.stops[0]), 1, "the port was not restarted");
     assert_eq!(read(&hw, 3, 2).0, HwStatus::Ok);
+    expect(&m, 0);
+}
+
+/// **Discriminates.** A disk without FLUSH CACHE EXT but with FLUSH CACHE
+/// (E7h) is flushed with it. Canary `ahci-flush-lie-canary`: no command is
+/// sent and the flush is `Unsupported`.
+#[test]
+fn a_disk_with_only_the_28_bit_flush_is_flushed_with_it() {
+    let m = Mock::new(1, 0, 16);
+    m.with(|m| {
+        m.flush_ext = false;
+        m.flush_e7 = true;
+    });
+    let hw = new_ahci(&m, false);
+    let mut data = vec![0x6Bu8; SECTOR];
+    data[0] = 1;
+    let (st, _) = run(&hw, &data_cmd(HwOp::Write, 2, 1, &[&data]));
+    assert_eq!(st, HwStatus::Ok);
+    assert_eq!(m.durable(2, 1), vec![pattern(2); SECTOR], "the write is not durable before the flush");
+    assert_eq!(flush(&hw), HwStatus::Ok);
+    assert_eq!(m.log().last().unwrap().cmd, 0xE7);
+    assert_eq!(m.durable(2, 1), data, "the flush did not reach the medium");
+    expect(&m, 0);
+}
+
+/// **Discriminates.** A disk with a write cache and no flush command at all
+/// cannot be made durable: the flush fails, where a disk with the cache off
+/// has nothing to flush. Canary `ahci-flush-lie-canary` (`Unsupported`).
+#[test]
+fn a_disk_with_a_write_cache_and_no_flush_command_fails_the_flush() {
+    let m = Mock::new(1, 0, 16);
+    m.with(|m| m.flush_ext = false);
+    let hw = new_ahci(&m, false);
+    assert_eq!(flush(&hw), HwStatus::Io);
+    assert_eq!(m.log().len(), 1, "no command was sent for a flush the disk does not have");
+    assert_eq!(read(&hw, 0, 1).0, HwStatus::Ok);
     expect(&m, 0);
 }
 
@@ -1722,7 +1774,7 @@ fn the_queue_depth_is_the_disks_the_hbas_and_the_configured_whichever_is_least()
     assert_eq!(decode_identify(&w).unwrap().ncq_depth, 8);
     w[76] = 0xFFFF;
     assert_eq!(decode_identify(&w).unwrap().ncq_depth, 0, "word 76 not implemented");
-    let id = |d| Ident { sectors: 1, flush_ext: true, ncq_depth: d, fua: false, trim: false };
+    let id = |d| Ident { sectors: 1, flush_ext: true, flush: false, write_cache: true, ncq_depth: d, fua: false, trim: false };
     let cap = |slots: u32, sncq: bool| (slots - 1) << 8 | if sncq { CAP_SNCQ } else { 0 };
     assert_eq!(queue_depth(cap(32, true), &id(32)), MAX_SLOTS);
     assert_eq!(queue_depth(cap(32, true), &id(8)), 8.min(MAX_SLOTS));

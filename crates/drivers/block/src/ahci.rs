@@ -217,6 +217,7 @@ const ATA_WRITE_DMA_EXT: u8 = 0x35;
 const ATA_WRITE_DMA_FUA_EXT: u8 = 0x3D;
 const ATA_READ_FPDMA_QUEUED: u8 = 0x60;
 const ATA_WRITE_FPDMA_QUEUED: u8 = 0x61;
+const ATA_FLUSH_CACHE: u8 = 0xE7;
 const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 /// Device register of a command in LBA mode, and the FUA bit of WRITE FPDMA
 /// QUEUED's.
@@ -378,6 +379,13 @@ pub struct Ident {
     pub sectors: u64,
     /// The disk has FLUSH CACHE EXT.
     pub flush_ext: bool,
+    /// The disk has FLUSH CACHE (E7h), which every disk with a write cache
+    /// has and which a disk may have without the EXT form.
+    pub flush: bool,
+    /// The write cache is on (word 85 bit 5; where word 87 does not say the
+    /// word is valid the cache is taken to be on). A settable state, not a
+    /// property of the disk: not part of what a reset compares.
+    pub write_cache: bool,
     /// Native command queuing: the queue depth the disk reports (1-32), 0
     /// for a disk without it.
     pub ncq_depth: u8,
@@ -446,7 +454,8 @@ pub fn decode_identify(w: &[u16; 256]) -> Result<Ident, AhciError> {
     // not reported) is ATA8-ACS (7) or later.
     let major = if w[80] == 0xFFFF { 0 } else { (1..=14).rev().find(|b| w[80] >> b & 1 != 0).unwrap_or(0) };
     let trim = major >= 7 && w[169] & 1 != 0;
-    Ok(Ident { sectors, flush_ext: w[83] & (1 << 13) != 0, ncq_depth, fua, trim })
+    let write_cache = w[87] & 0xC000 != 0x4000 || w[85] & (1 << 5) != 0;
+    Ok(Ident { sectors, flush_ext: w[83] & (1 << 13) != 0, flush: w[83] & (1 << 12) != 0, write_cache, ncq_depth, fua, trim })
 }
 
 /// The model string (words 27-46: two characters a word, the first in the
@@ -714,9 +723,9 @@ struct Cmd {
     /// command alone in the device, over when its `PxCI` bit clears.
     queued: bool,
     write: bool,
-    /// FLUSH CACHE EXT or DATA SET MANAGEMENT (the one optional command
-    /// that writes): an abort means the disk has no such command
-    /// ([`HwStatus::Unsupported`]).
+    /// DATA SET MANAGEMENT, the one command a disk may lack though it
+    /// advertised it: an abort means it has no TRIM ([`HwStatus::Unsupported`]).
+    /// A flush the disk aborts is an error (`Io`): the cache was not written.
     optional: bool,
     /// A write forced to the medium.
     fua: bool,
@@ -1022,13 +1031,14 @@ impl<R: Mmio> Ahci<R> {
         let mut model = [0u8; 40];
         let n = model_string(&words, &mut model);
         azos_drv_sys::kprintln!(
-            "[AHCI] port {} {}: {} sectors mode={} xfer={} KiB flush={} ncq={} fua={} trim={} (w75 {:#06x} w76 {:#06x} w84 {:#06x} w169 {:#06x})",
+            "[AHCI] port {} {}: {} sectors mode={} xfer={} KiB flush={} wcache={} ncq={} fua={} trim={} (w75 {:#06x} w76 {:#06x} w84 {:#06x} w169 {:#06x})",
             self.port,
             core::str::from_utf8(&model[..n]).unwrap_or("?"),
             id.sectors,
             if self.irq { "irq" } else { "poll" },
             XFER_SECTORS * SECTOR_SIZE / 1024,
-            if id.flush_ext { "y" } else { "n" },
+            if id.flush_ext { "ext" } else if id.flush { "e7" } else { "n" },
+            if id.write_cache { "y" } else { "n" },
             id.ncq_depth,
             if id.fua { "y" } else { "n" },
             if id.trim { "y" } else { "n" },
@@ -1343,7 +1353,7 @@ impl<R: Mmio> Ahci<R> {
             return false;
         }
         match self.start_port() {
-            Ok(id) if id == self.ident => {
+            Ok(id) if Ident { write_cache: false, ..id } == Ident { write_cache: false, ..self.ident } => {
                 self.events.store(0, Ordering::Release);
                 azos_drv_sys::kprintln!("[AHCI] port {}: reset done, the disk is back", self.port);
                 true
@@ -1827,12 +1837,23 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
                 };
                 (fis, write, bytes, false, self.b.io_us, self.ncq)
             }
-            HwOp::Flush if self.flush_ext => (h2d_fis(ATA_FLUSH_CACHE_EXT, 0, 0), false, 0, true, self.b.flush_us, false),
+            HwOp::Flush if self.flush_ext => {
+                (h2d_fis(ATA_FLUSH_CACHE_EXT, 0, 0), false, 0, cfg!(feature = "ahci-flush-lie-canary"), self.b.flush_us, false)
+            }
+            HwOp::Flush if self.ident.flush && !cfg!(feature = "ahci-flush-lie-canary") => {
+                (h2d_fis(ATA_FLUSH_CACHE, 0, 0), false, 0, false, self.b.flush_us, false)
+            }
             HwOp::Flush => {
-                // The disk has no flush command: over at once, as unsupported,
-                // without touching the HBA.
+                // No flush command: over at once without touching the HBA.
+                // A disk with its write cache off has nothing to flush
+                // (`Unsupported`); one with it on holds data that cannot be
+                // written back, and a sync over it must fail.
                 let mut st = self.st.lock();
-                st.end(1 << k, HwStatus::Unsupported);
+                let cached = self.ident.write_cache && !cfg!(feature = "ahci-flush-lie-canary");
+                if cached {
+                    azos_drv_sys::kerr!("[AHCI] port {}: the disk has a write cache and no flush command", self.port);
+                }
+                st.end(1 << k, if cached { HwStatus::Io } else { HwStatus::Unsupported });
                 self.publish(&st);
                 return Ok(());
             }
