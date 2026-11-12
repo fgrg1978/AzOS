@@ -97,14 +97,14 @@ impl azos_syscall::fastpath::IpcRegs for EcallRegs<'_> {
 
 
 /// `scause` -> the exit status of a user task whose exception is not a page
-/// fault: `waitpid` reports 128 + signal, not 0.
+/// fault: its exit note names the fault kind.
 fn kill_status_of(cause: usize) -> i32 {
-    use azos_abi::exit_status as es;
+    use azos_abi::exit_note::code as es;
     match cause {
-        0 | 4 | 6 => es::KILLED_BUS,    // misaligned fetch/load/store
-        1 | 5 | 7 => es::KILLED_SEGV,   // access faults (PMP)
-        3 => es::KILLED_TRAP,           // ebreak
-        _ => es::KILLED_ILL,            // 2 = illegal instruction, rest
+        0 | 4 | 6 => es::FAULT_ALIGN,    // misaligned fetch/load/store
+        1 | 5 | 7 => es::FAULT_SEGV,   // access faults (PMP)
+        3 => es::FAULT_TRAP,           // ebreak
+        _ => es::FAULT_ILL,            // 2 = illegal instruction, rest
     }
 }
 
@@ -441,7 +441,7 @@ fn foreign_return(frame: &mut trap::TrapFrame) -> bool {
                     frame.regs[10] = base as _;
                 }
                 // The stack cannot take the frame: a fault's end.
-                None => crate::trap::kernel::kill(azos_abi::exit_status::KILLED_SEGV),
+                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
             }
             true
         }
@@ -453,7 +453,7 @@ fn foreign_return(frame: &mut trap::TrapFrame) -> bool {
                     }
                     frame.sepc = f.pc as _;
                 }
-                None => crate::trap::kernel::kill(azos_abi::exit_status::KILLED_SEGV),
+                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
             }
             true
         }

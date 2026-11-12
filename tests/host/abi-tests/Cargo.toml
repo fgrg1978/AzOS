@@ -13,4 +13,6 @@ azos_abi = { path = "../../../crates/core/abi" }
 
 [features]
 cap-is-copy-canary = ["azos_abi/cap-is-copy-canary"]
+# `exit_note`: a fault encodes as an exit (`a_fault_never_reads_as_an_exit` goes red).
+faulted-reads-as-exited-canary = ["azos_abi/faulted-reads-as-exited-canary"]
 other-is-documented-canary = ["azos_abi/other-is-documented-canary"]

@@ -219,7 +219,7 @@ run.
   (`crates/core/syscall/src/linux.rs`, `sys_execve`; `exec_grant.rs`). Every exec,
   admitted or refused, is one `exec-grant` decision record.
 - **A call outside the row kills the task** (`seccomp_deny_kill`,
-  `seccomp_deny_op_kill`, exit code 159). In `audit` mode the call goes through
+  `seccomp_deny_op_kill`, exit note `Breach`). In `audit` mode the call goes through
   and is recorded as `SAFETY_SECCOMP_AUDIT`, bounded per task; two test images
   that probe the kernel use it.
 - **How the check is made.** The dispatcher tests one bit of a bitmap

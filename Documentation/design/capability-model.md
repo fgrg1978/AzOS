@@ -336,7 +336,7 @@ A capability decides *which object and which right*. A separate filter decides
 *which calls an image may issue at all*. Each shipped ring-3 image has a profile
 bound to the SHA-256 of its bytes: a bitmap of syscall numbers, the `SYS_INVOKE`
 operation classes it may use per kind, and the kernel-hosted interfaces it may
-call. A call outside the profile ends the task with exit code 159; a capability
+call. A call outside the profile ends the task with the exit note `Breach`; a capability
 refusal returns an error and is recorded. Both must allow a use. A profile also
 withholds a topology grant of an endpoint the image does not list, and a
 filter, once installed, cannot be removed. The one call that replaces it is a
@@ -346,7 +346,7 @@ package that carries it, and may be wider than the caller's
 (`crates/core/syscall/src/linux.rs`, `sys_execve`; `exec_grant.rs`).
 
 Source: `crates/core/sched/src/seccomp.rs` (`ImageProfile`, `IMAGE_PROFILES`),
-`crates/core/syscall/src/handlers.rs` (`SECCOMP_KILL_EXIT_CODE`),
+`crates/core/syscall/src/handlers.rs` (`breach_exit`),
 `tests/host/seccomp-tests`.
 
 ## 9. The syscall surface

@@ -74,9 +74,9 @@ impl Stop {
         }
     }
 
-    /// The exit code a forced stop ends the task with.
+    /// The exit note a forced stop ends the task with, as the exit path's `i32`.
     pub const fn exit_code(self) -> i32 {
-        azos_abi::exit_status::KILLED_KILL
+        azos_abi::exit_note::ExitNote::Stopped { forced: true, reason: self.reason }.code()
     }
 }
 

@@ -104,6 +104,56 @@ fn out_num(v: i64) {
     out(&d[i..]);
 }
 
+/// How a job ended, as `$?` and the job lines read it: an exit is its code;
+/// anything else names itself (`forced operator`, `stopped supervisor`,
+/// `fault segv`, `breach`, `limit pages`).
+fn fmt_status(code: i32, buf: &mut [u8; 21]) -> usize {
+    use azos_abi::exit_note::{ExitNote, FaultKind};
+    let mut put = |parts: &[&[u8]]| {
+        let mut n = 0;
+        for p in parts {
+            let k = p.len().min(buf.len() - n);
+            buf[n..n + k].copy_from_slice(&p[..k]);
+            n += k;
+        }
+        n
+    };
+    match ExitNote::from_code(code) {
+        Some(ExitNote::Exited(c)) => fmt_num(i64::from(c), buf),
+        None => fmt_num(i64::from(code), buf),
+        Some(ExitNote::Stopped { forced, reason }) => {
+            let why: &[u8] = match reason.code() {
+                1 => b"operator",
+                2 => b"supervisor",
+                3 => b"shutdown",
+                4 => b"parent-ended",
+                5 => b"deadline",
+                6 => b"resource",
+                _ => b"test",
+            };
+            put(&[if forced { b"forced " } else { b"stopped " }, why])
+        }
+        Some(ExitNote::Faulted(k)) => put(&[b"fault ", match k {
+            FaultKind::Segv => b"segv",
+            FaultKind::Ill => b"ill",
+            FaultKind::Trap => b"trap",
+            FaultKind::Align => b"align",
+            FaultKind::Kernel => b"kernel",
+        }]),
+        Some(ExitNote::Breach { .. }) => put(&[b"breach"]),
+        Some(ExitNote::Limit(_)) => put(&[b"limit pages"]),
+    }
+}
+
+/// The code `exit` with no argument ends the shell with: the last job's exit
+/// code, or 1 when it did not exit.
+fn exit_code_of(code: i32) -> i32 {
+    match azos_abi::exit_note::ExitNote::from_code(code) {
+        Some(azos_abi::exit_note::ExitNote::Exited(c)) => i32::from(c),
+        _ => 1,
+    }
+}
+
 fn fmt_num(v: i64, buf: &mut [u8; 21]) -> usize {
     let mut d = [0u8; 21];
     let mut i = d.len();
@@ -500,7 +550,9 @@ impl Shell {
                 out(b"[");
                 out_num(j as i64 + 1);
                 out(b"] done, status ");
-                out_num(job.status as i64);
+                let mut b = [0u8; 21];
+                let n = fmt_status(job.status, &mut b);
+                out(&b[..n]);
                 out(b"\n");
                 job.used = false;
                 said = true;
@@ -521,7 +573,9 @@ impl Shell {
             out(b"[reaped] tid ");
             out_num(t as i64);
             out(b", status ");
-            out_num(st as i64);
+            let mut b = [0u8; 21];
+            let n = fmt_status(st, &mut b);
+            out(&b[..n]);
             out(b"\n");
             said = true;
         }
@@ -530,7 +584,7 @@ impl Shell {
 
     fn run_line(&mut self) {
         let mut status_buf = [0u8; 21];
-        let sn = fmt_num(self.status as i64, &mut status_buf);
+        let sn = fmt_status(self.status, &mut status_buf);
         let mut line = [0u8; LINE_MAX];
         let ll = self.text_len;
         line[..ll].copy_from_slice(&self.text[..ll]);
@@ -660,7 +714,7 @@ impl Shell {
                 0
             }
             b"exit" => {
-                let code = if argc > 1 { parse_num(self.arg(1)).unwrap_or(2) as i32 } else { self.status };
+                let code = if argc > 1 { parse_num(self.arg(1)).unwrap_or(2) as i32 } else { exit_code_of(self.status) };
                 self.quit(code)
             }
             b"export" => {

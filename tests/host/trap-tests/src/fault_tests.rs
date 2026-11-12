@@ -7,7 +7,7 @@
 use crate::fakes::*;
 use crate::trap::fault::{exception, page_fault};
 use crate::trap::frame::{Cow, Disposition, Frame};
-use azos_abi::exit_status as es;
+use azos_abi::exit_note::code as es;
 
 fn pf<F: Frame>(f: &mut F) -> Ended {
     ends(|| page_fault::<Fake, F>(f))
@@ -109,7 +109,7 @@ fn the_accessed_walk_is_not_asked_when_something_else_resolved_the_fault() {
 #[test]
 fn an_unresolved_user_fault_kills_the_task_with_sigsegv() {
     on_each_isa!(true, true, 0x7000, |f| {
-        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::KILLED_SEGV));
+        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::FAULT_SEGV));
         let w = logged().into_iter().find(|l| l.contains("[PAGE FAULT]")).expect("a report");
         assert!(w.contains("write at 0x7000") && w.contains("pc=0x1234") && w.contains("tid=42"), "{w}");
         // The gate counts a kill as exactly two `PAGE FAULT` lines, the second
@@ -153,7 +153,7 @@ fn a_fault_below_the_stack_says_so() {
 fn a_suppressed_report_still_kills() {
     on_each_isa!(true, false, 0x9000, |f| {
         with(|s| s.report = false);
-        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::KILLED_SEGV));
+        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::FAULT_SEGV));
         assert!(!saw("warn"), "{:?}", logged());
     });
 }
@@ -164,7 +164,7 @@ fn a_suppressed_report_still_kills() {
 fn a_cow_out_of_memory_is_named_and_the_task_still_dies() {
     on_each_isa!(true, true, 0xA000, |f| {
         with(|s| s.cow = vec![Cow::OutOfMemory]);
-        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::KILLED_SEGV));
+        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::FAULT_SEGV));
         assert!(saw("cow_oom 0xa000"), "{:?}", logged());
     });
 }
@@ -177,7 +177,7 @@ fn a_cow_out_of_memory_is_named_and_the_task_still_dies() {
 fn a_demand_fault_at_the_memory_limit_is_named_and_killed_as_such() {
     on_each_isa!(true, false, 0xC000, |f| {
         with(|s| s.demand_quota = true);
-        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::KILLED_KILL));
+        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::LIMIT_PAGES));
         assert!(saw("mm_quota 0xc000"), "{:?}", logged());
         assert!(!saw("accessed 0x"), "{:?}", logged());
     });
@@ -241,18 +241,18 @@ fn an_isa_may_resolve_a_page_fault_itself() {
 /// ISA's cause decode names, and the machine stays up.**
 #[test]
 fn a_user_exception_kills_with_the_signal_the_cause_names() {
-    for (cause, want) in [(2u64, es::KILLED_ILL), (3, es::KILLED_TRAP), (4, es::KILLED_BUS), (5, es::KILLED_SEGV)] {
+    for (cause, want) in [(2u64, es::FAULT_ILL), (3, es::FAULT_TRAP), (4, es::FAULT_ALIGN), (5, es::FAULT_SEGV)] {
         reset();
         let mut f = RvFrame { scause: cause, ..Default::default() };
         assert!(matches!(ex(&mut f), Ended::Killed(s) if s == want), "riscv64 cause {cause}");
         assert!(saw("print riscv64 user fault") && saw("Killing user task 'tester' (tid 42)"), "{:?}", logged());
     }
-    for (ec, want) in [(0u64, es::KILLED_ILL), (0x22, es::KILLED_BUS), (0x3C, es::KILLED_TRAP)] {
+    for (ec, want) in [(0u64, es::FAULT_ILL), (0x22, es::FAULT_ALIGN), (0x3C, es::FAULT_TRAP)] {
         reset();
         let mut f = ArmFrame { esr: ec << 26, lower_el_sync: true, ..Default::default() };
         assert!(matches!(ex(&mut f), Ended::Killed(s) if s == want), "aarch64 EC {ec:#x}");
     }
-    for (v, want) in [(X86Frame::UD, es::KILLED_ILL), (X86Frame::GP, es::KILLED_SEGV), (3, es::KILLED_TRAP), (17, es::KILLED_BUS)] {
+    for (v, want) in [(X86Frame::UD, es::FAULT_ILL), (X86Frame::GP, es::FAULT_SEGV), (3, es::FAULT_TRAP), (17, es::FAULT_ALIGN)] {
         reset();
         let mut f = X86Frame { vector: v, cs: 3, ..Default::default() };
         assert!(matches!(ex(&mut f), Ended::Killed(s) if s == want), "x86_64 vector {v}");
@@ -264,7 +264,7 @@ fn a_suppressed_exception_report_still_kills() {
     reset();
     with(|s| s.report = false);
     let mut f = RvFrame { scause: 2, ..Default::default() };
-    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::KILLED_ILL));
+    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ILL));
     assert!(logged().iter().all(|l| !l.contains("print") && !l.contains("Killing")), "{:?}", logged());
 }
 
@@ -301,9 +301,9 @@ fn an_isa_decides_its_own_exceptions_before_the_policy() {
     assert!(!saw("halt_begin") && !saw("kill"), "{:?}", logged());
     // Kill: x86_64's split lock.
     reset();
-    with(|s| s.arch_exc = Disposition::Kill(es::KILLED_BUS));
+    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGN));
     let mut f = X86Frame { vector: 17, cs: 0, ..Default::default() };
-    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::KILLED_BUS), "whoever caused it: the hook said kill");
+    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGN), "whoever caused it: the hook said kill");
     // Fatal: a failed FP trap, even from user mode.
     reset();
     with(|s| s.arch_exc = Disposition::Fatal);

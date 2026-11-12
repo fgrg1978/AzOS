@@ -160,13 +160,13 @@ fn syndrome_is_live(frame: &TrapFrame) -> bool {
 }
 
 /// `ESR_EL1.EC` -> the exit status of a user task whose exception is not a
-/// page fault: `waitpid` reports 128 + signal, not 0.
+/// page fault: its exit note names the fault kind.
 fn kill_status_of(esr: u64) -> i32 {
-    use azos_abi::exit_status as es;
+    use azos_abi::exit_note::code as es;
     match (esr >> ESR_EC_SHIFT) & ESR_EC_MASK {
-        0x22 | 0x26 => es::KILLED_BUS,   // PC / SP alignment
-        0x3C => es::KILLED_TRAP,         // BRK
-        _ => es::KILLED_ILL,             // 0x00 unknown (`udf`), trapped sysreg, rest
+        0x22 | 0x26 => es::FAULT_ALIGN,   // PC / SP alignment
+        0x3C => es::FAULT_TRAP,         // BRK
+        _ => es::FAULT_ILL,             // 0x00 unknown (`udf`), trapped sysreg, rest
     }
 }
 
@@ -669,7 +669,7 @@ fn foreign_return(frame: &mut TrapFrame) -> bool {
                     frame.regs[0] = base;
                 }
                 // The stack cannot take the frame: a fault's end.
-                None => crate::trap::kernel::kill(azos_abi::exit_status::KILLED_SEGV),
+                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
             }
             true
         }
@@ -681,7 +681,7 @@ fn foreign_return(frame: &mut TrapFrame) -> bool {
                     frame.elr_el1 = f.pc;
                     frame.spsr_el1 = (frame.spsr_el1 & !FLAGS_USER_MASK) | f.flags;
                 }
-                None => crate::trap::kernel::kill(azos_abi::exit_status::KILLED_SEGV),
+                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
             }
             true
         }

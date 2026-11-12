@@ -581,9 +581,9 @@ fn contain(info: &PanicInfo, hart: usize, tid: u32) -> ! {
             if in_pstore { "; the RAM record stays for the next boot" } else { "" });
     }
 
-    azos_drv_sys::kconsoleln!("[PANIC] contained: task {} (tid {}) parked, exit status {}; isolation #{}; \
+    azos_drv_sys::kconsoleln!("[PANIC] contained: task {} (tid {}) parked, exit status {:#x}; isolation #{}; \
                control loop untouched", task_name, tid,
-        panic_policy::CONTAINED_EXIT_STATUS, isolations);
+        azos_abi::exit_note::code::FAULT_KERNEL, isolations);
 
     // Leaving the handler: a later panic on this hart is a first panic again.
     // Cleared last, so a panic anywhere above is still a second one; only if
@@ -592,7 +592,7 @@ fn contain(info: &PanicInfo, hart: usize, tid: u32) -> ! {
     if let Some(f) = IN_PANIC.get(hart) {
         let _ = f.compare_exchange(tid.wrapping_add(1), 0, Ordering::AcqRel, Ordering::Relaxed);
     }
-    azos_sched::task_exit_with_code(panic_policy::CONTAINED_EXIT_STATUS)
+    azos_sched::task_exit_with_code(azos_abi::exit_note::code::FAULT_KERNEL)
 }
 
 /// Write the entry `build_entry` formatted to `/fat/CRASH.LOG` (append).

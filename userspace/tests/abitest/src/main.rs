@@ -1740,7 +1740,7 @@ fn check_wait_reaps_child() {
 }
 
 /// A child that faults is killed ALONE, and its parent's wait says how it
-/// died: 128 + the signal Linux would have sent (`crates/core/abi/src/exit_status.rs`).
+/// died: the exit note `Faulted(kind)` (`crates/core/abi/src/exit_note.rs`).
 ///
 /// Two defects this pins:
 /// * aarch64 HALTED THE MACHINE, motors included, on any EL0 synchronous
@@ -1768,7 +1768,7 @@ fn check_fault_kills_only_the_child() {
     if pid > 0 {
         let (reaped, status) = reap(pid);
         expect_eq(b"fault: undefined-instruction child reaped, machine alive", reaped, pid);
-        expect_eq(b"fault: undefined-instruction status is 128+SIGILL", status as isize, 132);
+        expect_eq(b"fault: undefined-instruction status is fault ill", status as isize, azos_abi::exit_note::code::FAULT_ILL as isize);
     }
 
     let pid = spawn_child(&[b"fault-null"]);
@@ -1776,7 +1776,7 @@ fn check_fault_kills_only_the_child() {
     if pid > 0 {
         let (reaped, status) = reap(pid);
         expect_eq(b"fault: NULL-write child reaped", reaped, pid);
-        expect_eq(b"fault: NULL-write status is 128+SIGSEGV", status as isize, 139);
+        expect_eq(b"fault: NULL-write status is fault segv", status as isize, azos_abi::exit_note::code::FAULT_SEGV as isize);
     }
 
     // Known registers and a known stack word at the fault: what the core file row reads back.
@@ -1785,7 +1785,7 @@ fn check_fault_kills_only_the_child() {
     if pid > 0 {
         let (reaped, status) = reap(pid);
         expect_eq(b"fault: known-register child reaped", reaped, pid);
-        expect_eq(b"fault: known-register status is 128+SIGSEGV", status as isize, 139);
+        expect_eq(b"fault: known-register status is fault segv", status as isize, azos_abi::exit_note::code::FAULT_SEGV as isize);
     }
 }
 
@@ -1795,7 +1795,7 @@ fn check_fault_kills_only_the_child() {
 /// it looks at the handle), the handle's refusal where there is one. x86_64:
 /// a child whose row grants the POST port 0x80 (`ioport.128.1`) reads it in
 /// ring 3 (exit 0); a read of 0x84, which no range opens, kills it with #GP as
-/// its own fault (128+SIGSEGV); so does a read of 0x80 by a child that never
+/// its own fault (`Faulted(Segv)`); so does a read of 0x80 by a child that never
 /// opened it, and one by a child that opened it, read it, and closed its
 /// capability (the revocation takes the open port back). This task's row
 /// grants no port: `ioport_open` finds nothing.
@@ -1820,9 +1820,9 @@ fn check_ioports() {
     }
     for (mode, want, what) in [
         (&b"granted"[..], 0isize, &b"ioport: a granted port reads in ring 3"[..]),
-        (b"stray", 139, b"ioport: a port outside the grant faults, the child's fault (128+SIGSEGV)"),
-        (b"closed", 139, b"ioport: a granted port never opened faults (128+SIGSEGV)"),
-        (b"revoked", 139, b"ioport: a port whose capability was closed faults (128+SIGSEGV)"),
+        (b"stray", azos_abi::exit_note::code::FAULT_SEGV as isize, b"ioport: a port outside the grant faults, the child's fault (fault segv)"),
+        (b"closed", azos_abi::exit_note::code::FAULT_SEGV as isize, b"ioport: a granted port never opened faults (fault segv)"),
+        (b"revoked", azos_abi::exit_note::code::FAULT_SEGV as isize, b"ioport: a port whose capability was closed faults (fault segv)"),
     ] {
         let pid = spawn_child(&[b"ioport", mode]);
         if pid <= 0 {
@@ -2657,7 +2657,7 @@ fn check_orphans() {
 }
 
 /// W^X (security): a process's store to its own code or read-only
-/// data faults (128 + SIGSEGV) and changes nothing. A copy-on-write copy once
+/// data faults (`Faulted(Segv)`) and changes nothing. A copy-on-write copy once
 /// handed a forked child a private WRITABLE copy that kept the execute bit:
 /// writable code (the fork is the Linux personality's now; its row is
 /// `lxhello`'s). Canary `cow-ro-canary` (gate row): the stores and the read
@@ -2666,11 +2666,11 @@ fn check_code_is_read_only() {
     for (what, mode) in [(0u8, &b"store-code"[..]), (1u8, &b"store-rodata"[..])] {
         let pid = spawn_child(&[mode]);
         let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
-        let ok = got == pid && st == 139;
+        let ok = got == pid && st == azos_abi::exit_note::code::FAULT_SEGV;
         if what == 0 {
-            expect_true(b"wx: a process's store to its code faults (128+SIGSEGV)", ok);
+            expect_true(b"wx: a process's store to its code faults (fault segv)", ok);
         } else {
-            expect_true(b"wx: a process's store to read-only data faults (128+SIGSEGV)", ok);
+            expect_true(b"wx: a process's store to read-only data faults (fault segv)", ok);
         }
     }
     // The kernel writing for the process (a `read` into its code) is refused
@@ -2687,7 +2687,7 @@ fn check_code_is_read_only() {
 /// segment's permissions only (and refuses an image whose segments mapped
 /// differently share a page), and `user*.ld` starts `.rodata` on a page of
 /// its own. A child process calls a `ret` instruction held in `.rodata`: it
-/// dies 128 + SIGSEGV. Canary `rodata-exec-canary` (gate row): read-only
+/// dies with `Faulted(Segv)`. Canary `rodata-exec-canary` (gate row): read-only
 /// segments map read-execute, the call returns and the child exits 0x66.
 fn check_rodata_not_executable() {
     let pid = spawn_child(&[b"call-rodata"]);
@@ -2695,11 +2695,11 @@ fn check_rodata_not_executable() {
     out(b"[ABITEST] elfperm: the .rodata call child status=");
     print_i(st as isize);
     outln(b"");
-    expect_true(b"elfperm: a call into .rodata faults (128+SIGSEGV)", got == pid && st == 139);
+    expect_true(b"elfperm: a call into .rodata faults (fault segv)", got == pid && st == azos_abi::exit_note::code::FAULT_SEGV);
 }
 
 /// `mmap`'s `prot` is honoured (security): a store to a
-/// `PROT_READ` mapping faults (128+SIGSEGV) and a `read()` into it is
+/// `PROT_READ` mapping faults (`Faulted(Segv)`) and a `read()` into it is
 /// refused; a `PROT_READ | PROT_WRITE` mapping takes stores; `0` maps
 /// nothing (a store faults). Canary `mmap-prot-canary`: every mapping is
 /// read-write again and these checks fail.
@@ -2713,7 +2713,7 @@ fn check_mmap_prot() {
         let pid = spawn_child(&[mode]);
         if pid > 0 { reap_by_tid(pid).1 } else { -1 }
     };
-    expect_eq(b"mprot: a store to PROT_READ memory faults (128+SIGSEGV)", store(b"mmap-ro") as isize, 139);
+    expect_eq(b"mprot: a store to PROT_READ memory faults (fault segv)", store(b"mmap-ro") as isize, azos_abi::exit_note::code::FAULT_SEGV as isize);
     expect_eq(b"mprot: PROT_READ memory reads zero", unsafe { core::ptr::read_volatile(ro as *const u8) } as isize, 0);
     let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), 0);
     let r = if f >= 0 {
@@ -2730,7 +2730,7 @@ fn check_mmap_prot() {
     let none = sys::mmap(0, 4096, 0, 0, sys::MAP_ANON_FD, 0);
     expect_true(b"mprot: mmap(PROT_NONE) reserves", none > 0);
     if none > 0 {
-        expect_eq(b"mprot: a store to PROT_NONE memory faults (128+SIGSEGV)", store(b"mmap-none") as isize, 139);
+        expect_eq(b"mprot: a store to PROT_NONE memory faults (fault segv)", store(b"mmap-none") as isize, azos_abi::exit_note::code::FAULT_SEGV as isize);
     }
     // Not unmapped: the row stays one call short of a quarter of the
     // filter's room (`seccomp-tests`); the pages go with the task.
@@ -2909,7 +2909,7 @@ fn check_entropy_read() {
 ///
 /// **The child is uhello, for its profile.** UHELLO.ELF's row refuses its
 /// probe, the fast IPC call (582); ABITEST.ELF's, which this process runs
-/// under, allows it. The filter kills uhello at the probe (exit 159); when the
+/// under, allows it. The filter kills uhello at the probe (a `Breach` note); when the
 /// probe is answered, uhello prints `FAILED:` and exits 1. A child that ran
 /// under this process's filter, or under none, is therefore reported twice:
 /// by its own line and by the exit code reaped here. The probe goes through
@@ -2934,12 +2934,14 @@ fn check_spawn() {
             sys::sleep(1);
         }
         expect_eq(b"waitpid(spawned child) returns its TID", got, child);
-        // a seccomp denial KILLS the task
-        // (Linux strict, exit code 128+31 = 159) instead of answering -1.
-        expect_eq(
-            b"spawned uhello is killed by seccomp (exit 159): its profile refused the fast IPC call",
-            status as isize,
-            159,
+        // A seccomp denial KILLS the task, with a breach note naming the
+        // refused syscall, instead of answering -1.
+        expect_true(
+            b"spawned uhello is killed by seccomp (a breach): its profile refused the fast IPC call",
+            matches!(
+                azos_abi::exit_note::ExitNote::from_code(status),
+                Some(azos_abi::exit_note::ExitNote::Breach { kind: azos_abi::exit_note::BreachKind::Syscall, .. })
+            ),
         );
     }
 

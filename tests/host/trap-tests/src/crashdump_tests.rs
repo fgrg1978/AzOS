@@ -9,7 +9,7 @@
 use crate::fakes::*;
 use crate::trap::fault::{exception, page_fault};
 use crate::trap::frame::{Cow, Disposition, Frame};
-use azos_abi::exit_status as es;
+use azos_abi::exit_note::code as es;
 
 fn pf<F: Frame>(f: &mut F) -> Ended {
     ends(|| page_fault::<Fake, F>(f))
@@ -29,7 +29,7 @@ fn dumps() -> usize {
 /// `kill_user`): no `crashdump` line, and the first assert fails.
 #[test]
 fn a_killing_page_fault_dumps_before_the_kill() {
-    let segv = es::KILLED_SEGV;
+    let segv = es::FAULT_SEGV;
     let mut rv = RvFrame { scause: 13, stval: 0x10, sepc: 0x1234, ..Default::default() };
     let mut arm = ArmFrame { esr: 0x24 << 26, far: 0x10, elr: 0x1234, ..Default::default() };
     let mut x86 = X86Frame { vector: X86Frame::PF, cr2: 0x10, rip: 0x1234, cs: 3, ..Default::default() };
@@ -64,14 +64,14 @@ fn a_killing_exception_dumps_with_its_status() {
     reset();
     let mut f = RvFrame { scause: 2, ..Default::default() };
     assert!(matches!(ex(&mut f), Ended::Killed(_)));
-    assert!(saw(&format!("crashdump {}", es::KILLED_ILL)) && dumps() == 1, "{:?}", logged());
+    assert!(saw(&format!("crashdump {}", es::FAULT_ILL)) && dumps() == 1, "{:?}", logged());
     assert!(at("crashdump").unwrap() < at("kill ").unwrap());
 
     reset();
-    with(|s| s.arch_exc = Disposition::Kill(es::KILLED_BUS));
+    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGN));
     let mut f = X86Frame { vector: 17, cs: 3, ..Default::default() };
-    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::KILLED_BUS));
-    assert!(saw(&format!("crashdump {}", es::KILLED_BUS)) && dumps() == 1, "{:?}", logged());
+    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGN));
+    assert!(saw(&format!("crashdump {}", es::FAULT_ALIGN)) && dumps() == 1, "{:?}", logged());
 }
 
 /// **Nothing else dumps**: a resolved fault (the task goes on), a fault or
@@ -113,8 +113,8 @@ fn only_a_killed_user_task_dumps() {
 #[test]
 fn a_kill_from_the_kernels_frame_dumps_nothing() {
     reset();
-    with(|s| s.arch_exc = Disposition::Kill(es::KILLED_BUS));
+    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGN));
     let mut f = X86Frame { vector: 17, cs: 0, ..Default::default() };
-    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::KILLED_BUS), "the task is still killed");
+    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGN), "the task is still killed");
     assert_eq!(dumps(), 0, "{:?}", logged());
 }

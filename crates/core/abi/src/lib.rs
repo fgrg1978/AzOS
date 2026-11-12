@@ -49,7 +49,8 @@ pub mod cap;
 pub mod call_error;
 pub mod error;
 pub mod foreign;
-pub mod exit_status;
+/// How a task ended: the exit note `DOMAIN_WAIT`, the death notice and the exit record carry.
+pub mod exit_note;
 pub mod invoke;
 pub mod io_ring;
 pub mod ipc_msg;

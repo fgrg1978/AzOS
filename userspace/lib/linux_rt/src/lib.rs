@@ -1048,7 +1048,7 @@ impl<N: Native> Runtime<N> {
                         *c = 0;
                     }
                 });
-                if status_ptr != 0 && put_user(status_ptr, &lx::wait_status(code).to_le_bytes()) != 0 {
+                if status_ptr != 0 && put_user(status_ptr, &lx::exit_status::wait_status(code).to_le_bytes()) != 0 {
                     return neg(le::EFAULT);
                 }
                 return tid as i64;
@@ -1070,7 +1070,7 @@ impl<N: Native> Runtime<N> {
                         *c = 0;
                     }
                 });
-                if status_ptr != 0 && put_user(status_ptr, &lx::wait_status(code).to_le_bytes()) != 0 {
+                if status_ptr != 0 && put_user(status_ptr, &lx::exit_status::wait_status(code).to_le_bytes()) != 0 {
                     return neg(le::EFAULT);
                 }
                 return r;

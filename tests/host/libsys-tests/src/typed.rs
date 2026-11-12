@@ -270,20 +270,26 @@ mod tests {
         assert_eq!(closed().len(), 1);
     }
 
-    /// The wait names the child by its id and reads the exit code; a child
-    /// still running is `Pending`, one not ours `NotHeld`.
+    /// The wait names the child by its id and reads its exit note; a child
+    /// still running is `Pending`, one not ours `NotHeld`, and a word no exit
+    /// produces `Invalid`.
     #[test]
-    fn a_wait_answers_the_exit_code() {
+    fn a_wait_answers_the_exit_note() {
+        use azos_abi::exit_note::{ExitNote, FaultKind};
         let child = domain::Spawned { task: None, id: 12 };
-        kernel(&[12, -1, -(Status::NotChild as isize), -(Status::Interrupted as isize)]);
+        kernel(&[12, 12, 12, -1, -(Status::NotChild as isize), -(Status::Interrupted as isize)]);
         set(|k| k.exit_code = 3);
-        assert_eq!(domain::wait(&child, 0), Ok(3));
+        assert_eq!(domain::wait(&child, 0), Ok(ExitNote::Exited(3)));
+        set(|k| k.exit_code = ExitNote::Faulted(FaultKind::Segv).code());
+        assert_eq!(domain::wait(&child, 0), Ok(ExitNote::Faulted(FaultKind::Segv)));
+        set(|k| k.exit_code = 0x7000_0000);
+        assert_eq!(domain::wait(&child, 0), Err(WaitError::Invalid));
         assert_eq!(domain::wait(&child, 0), Err(WaitError::Pending));
         assert_eq!(domain::wait(&child, 0), Err(WaitError::NotHeld));
         assert_eq!(domain::wait(&child, azos_abi::invoke::WAIT_FOREVER), Err(WaitError::Interrupted));
         let c = calls();
         assert_eq!((c[0].1[0], c[0].1[1], c[0].1[2]), (DOMAIN_SELF.as_raw() as u64, DOMAIN_WAIT as u64, 12));
-        assert_eq!(c[3].1[4], azos_abi::invoke::WAIT_FOREVER);
+        assert_eq!(c[5].1[4], azos_abi::invoke::WAIT_FOREVER);
     }
 
     #[test]

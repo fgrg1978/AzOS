@@ -487,6 +487,9 @@ pub mod signal;
 /// Signals as native stops (`SYS_STOP`'s how and reason), and back.
 pub mod stop;
 
+/// A native exit note as Linux sees it: the signal, `128 + n`, the wait status.
+pub mod exit_status;
+
 /// The robust futex list walked at a thread's exit.
 pub mod robust;
 
@@ -564,13 +567,6 @@ impl KSigaction {
             Arch::Aarch64 => Self { handler: u(0), flags: u(8), restorer: u(16), mask: u(24) },
         })
     }
-}
-
-/// The Linux wait status of a child that ended with native exit code `code`:
-/// a normal exit with the low 8 bits (`WIFEXITED`, `WEXITSTATUS`). A child a
-/// signal ended is reported by [`wait_status_signalled`] instead.
-pub const fn wait_status(code: i32) -> i32 {
-    (code & 0xff) << 8
 }
 
 /// The Linux wait status of a child killed by signal `sig`:

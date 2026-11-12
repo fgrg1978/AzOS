@@ -3013,6 +3013,17 @@ mod stop_policy_tests {
             assert_eq!(Stop::decode(w.encode()).map(|d| d.reason), Some(reason), "{reason:?}");
         }
     }
+
+    /// **A forced stop ends its task with the note `Stopped { forced, reason }`,**
+    /// the reason the record kept.
+    #[test]
+    fn a_forced_stop_ends_with_its_reason_in_the_note() {
+        use azos_abi::exit_note::ExitNote;
+        use azos_abi::ushell::StopReason;
+        let reason = StopReason::SUPERVISOR.with_tag(3);
+        let code = Stop { force: true, reason }.exit_code();
+        assert_eq!(ExitNote::from_code(code), Some(ExitNote::Stopped { forced: true, reason }));
+    }
 }
 
 /// The tick's reaper walks the task pool only when

@@ -32,5 +32,5 @@ pub fn sys_thread_create(
 
 /// `SYS_THREAD_EXIT(code)`.
 pub fn sys_thread_exit(code: u64) -> ! {
-    azos_sched::scheduler::thread_exit(code as i32)
+    azos_sched::scheduler::thread_exit(azos_abi::exit_note::ExitNote::exited(code).code())
 }

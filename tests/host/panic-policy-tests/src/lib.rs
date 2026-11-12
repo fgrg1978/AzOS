@@ -150,9 +150,4 @@ mod tests {
         assert_eq!(contained_count(), before + 1);
         assert_eq!(last_contained_tid(), 22);
     }
-
-    #[test]
-    fn contained_exit_status_is_128_plus_sigabrt() {
-        assert_eq!(CONTAINED_EXIT_STATUS, 134);
-    }
 }

@@ -511,7 +511,7 @@ stat, open beneath a directory, file read and write, wait, and
 `MEMOBJ_END_DROP`. It has no fork, no hardware or network call, and no console
 wait. `tests/host/seccomp-tests` derives each image's set from its sources and
 requires the row to equal it. A call outside an image's row ends the task with
-exit code 159 (a profile marked *audit* allows and records instead; only two
+the exit note `Breach` (a profile marked *audit* allows and records instead; only two
 probe images are).
 
 **Each image is its own sandbox.** `TERMD.ELF` is the only profile in
@@ -535,7 +535,7 @@ capabilities; nothing on the console can grant them.
 Source: `crates/core/topology/src/builder.rs` (`SH_CAPS`, `SH_CAPS_LOCKDOWN`,
 `TOOLBOX_CAPS_LOCKDOWN`, `SH_PRIORITY`, `TOOL_PRIORITY`, `TASK_VIEW_CAP`, the
 `shjobs` policy), `crates/core/sched/src/seccomp.rs` (`IMAGE_PROFILES`),
-`crates/core/syscall/src/handlers.rs` (`SECCOMP_KILL_EXIT_CODE`),
+`crates/core/syscall/src/handlers.rs` (`breach_exit`),
 `config/axes/Kconfig.security` (`CONSOLE_LOCKDOWN`).
 
 ## 10. Boot handoff and the recovery console

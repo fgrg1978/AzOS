@@ -710,11 +710,12 @@ pub fn record_seccomp_audit_for(tid: u32, syscall_nr: u16) {
 /// point of recording the denial at all, and this function never returns,
 /// so there is no later point at which the record could still land.
 ///
-/// `159 = 128 + 31`: Linux's own "killed by signal N" exit-status
-/// convention, borrowed as a documented sentinel. This ABI has no signals
-/// (350-356 are retired), so nothing else can collide with it, and 31 is
-/// SIGSYS on Linux — the signal a real strict-mode kill delivers.
-pub const SECCOMP_KILL_EXIT_CODE: i32 = 159;
+/// The exit note of a breach: the image's profile did not list `what`, a
+/// number of `kind`. A Linux parent reads it as `SIGSYS`
+/// (`azos_linux_abi::exit_status`).
+pub const fn breach_exit(kind: azos_abi::exit_note::BreachKind, what: u64) -> i32 {
+    azos_abi::exit_note::ExitNote::Breach { kind, what: what as u16 }.code()
+}
 
 // NOT `#[cold]`: measured +18/+8 instr on every syscall's floor when it was —
 // the attribute reshapes the caller (`dispatch`), not just this function.
@@ -722,8 +723,8 @@ pub const SECCOMP_KILL_EXIT_CODE: i32 = 159;
 pub(crate) fn seccomp_deny_kill(num: u64) -> ! {
     // A forced stop (`SYS_STOP`) empties the target's filter so
     // that its next syscall lands here. That is a stop, not a profile breach:
-    // it ends with the code the stop asked for (`128 + signo`) and says so,
-    // instead of 159 and a `[SECCOMP]` line.
+    // it ends with the stop's note and says so, instead of a breach and a
+    // `[SECCOMP]` line.
     if let Some(code) = azos_sched::scheduler::take_current_forced_exit() {
         forced_stop_exit(num, code)
     }
@@ -744,7 +745,7 @@ pub(crate) fn seccomp_deny_kill(num: u64) -> ! {
         "[SECCOMP] tid={} killed: syscall {} not in its profile",
         azos_sched::current_task_tid(), num,
     );
-    azos_sched::scheduler::task_exit_by_signal(SECCOMP_KILL_EXIT_CODE)
+    azos_sched::task_exit_with_code(breach_exit(azos_abi::exit_note::BreachKind::Syscall, num))
 }
 
 /// [`seccomp_deny_kill`] for a call to a kernel-hosted endpoint whose interface
@@ -762,7 +763,7 @@ pub(crate) fn seccomp_deny_iface_kill(key: u16) -> ! {
         "[SECCOMP] tid={} killed: endpoint interface {} not in its profile",
         azos_sched::current_task_tid(), key,
     );
-    azos_sched::scheduler::task_exit_by_signal(SECCOMP_KILL_EXIT_CODE)
+    azos_sched::task_exit_with_code(breach_exit(azos_abi::exit_note::BreachKind::Iface, u64::from(key)))
 }
 
 /// What `SYS_INVOKE` does with an op whose class the image's profile does not
@@ -780,7 +781,7 @@ pub(crate) fn seccomp_deny_op_kill(op: u16) -> ! {
         "[SECCOMP] tid={} killed: invoke op {:#06x} (kind {}, class {}) not in its profile",
         azos_sched::current_task_tid(), op, azos_abi::invoke::op_kind(op), azos_abi::invoke::op_class(op),
     );
-    azos_sched::scheduler::task_exit_by_signal(SECCOMP_KILL_EXIT_CODE)
+    azos_sched::task_exit_with_code(breach_exit(azos_abi::exit_note::BreachKind::Op, u64::from(op)))
 }
 
 /// The forced-stop half of [`seccomp_deny_kill`]: end the task
@@ -793,10 +794,10 @@ fn forced_stop_exit(num: u64, code: i32) -> ! {
         azos_sched::task_exit_with_code(code)
     }
     azos_drv_sys::kprintln!(
-        "[KILL] tid={} stopped by an ancestor at syscall {}: exit {}",
+        "[KILL] tid={} stopped by an ancestor at syscall {}: exit {:#x}",
         azos_sched::current_task_tid(), num, code,
     );
-    azos_sched::scheduler::task_exit_by_signal(code)
+    azos_sched::task_exit_with_code(code)
 }
 
 // ── Degraded-mode containment on the untyped path ─────────────────────────
@@ -1064,10 +1065,9 @@ impl core::ops::DerefMut for ExecBounce {
 
 // ── Process ───────────────────────────────────────────────────────────────────
 
+/// `SYS_EXIT`: the task ends with the note `Exited(code & 0xffff)`.
 pub fn sys_exit(code: u64) -> i64 {
-    // The code is preserved: it used to be discarded right here (`_code`) and
-    // the parent had no way to learn how its child finished.
-    azos_sched::task_exit_with_code(code as i32)
+    azos_sched::task_exit_with_code(azos_abi::exit_note::ExitNote::exited(code).code())
 }
 
 #[inline]

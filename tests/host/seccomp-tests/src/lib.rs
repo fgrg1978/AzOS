@@ -3147,15 +3147,15 @@ mod image_profiles {
         // At warn level (`kwarn!`), so a release build (log level warn) still
         // prints it; a plain `kprintln!` is info and compiled out there.
         let line = body.find("kwarn!").expect("the operator-visible kill line is gone, or is no longer warn level");
-        // Through `task_exit_by_signal` (the same code, and the
-        // signal recorded so a Linux parent sees WIFSIGNALED SIGSYS).
+        // With a breach note naming the refused number (a Linux parent
+        // reads it as WIFSIGNALED SIGSYS).
         let exit = body
-            .find("task_exit_by_signal(SECCOMP_KILL_EXIT_CODE)")
-            .expect("seccomp_deny_kill no longer exits via SECCOMP_KILL_EXIT_CODE");
+            .find("task_exit_with_code(breach_exit(azos_abi::exit_note::BreachKind::Syscall, num))")
+            .expect("seccomp_deny_kill no longer exits with the syscall breach note");
         assert!(rec < line && line < exit, "must be record, THEN console line, THEN exit: {body}");
         assert!(
-            HANDLERS.contains("pub const SECCOMP_KILL_EXIT_CODE: i32 = 159"),
-            "the kill exit code changed from 159 — update every test/doc/gate row that pins it",
+            HANDLERS.contains("pub const fn breach_exit("),
+            "the breach note's constructor is gone — update every test/doc/gate row that pins it",
         );
     }
 

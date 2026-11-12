@@ -99,7 +99,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 5 | `SYS_SPAWN_EX` | domain | A | Start the image at a path under the profile and topology row bound to its digest. Needs a `ty::LAUNCH` capability with `EXEC` for the image, or for the signed package that carries it; the answer is one `exec-grant` decision record. Optional `SpawnReq` block (`crates/core/abi/src/ushell.rs`): argv, environment, working directory, a move list of up to 8 entries (file handles, a pipe's region, the console, or a badged endpoint call capability moved with the call right alone into a row whose `receives` names the endpoint: `Move::kind`, version 2), and the flags `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child) and `SPAWN_F_USER` (the child is a logged-in user's session; spends the caller's login grant). The block is in/out (version 3): with Kconfig `DOMAIN_CAP` the kernel writes a `ty::DOMAIN` handle to the child's Domain (`READ \| WRITE`) into `SpawnReq::domain_cap` before the child runs, so the block must be writable memory (`-EFAULT` otherwise, nothing created). Returns the child's TID. |
 | 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). At most `GROUP_THREADS_MAX` (16) threads per process and `GROUPS_MAX` (8) multi-thread processes. |
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
-| 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`. Does not return. |
+| 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`, masked to 16 bits: its exit note is `Exited(a0 & 0xffff)` (`exit_note`). Does not return. |
 | 9 | `SYS_STOP` | domain | A | Ask every task of a Domain to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`), for a reason (`a2`, a `StopReason` word: a reason of the native table `OPERATOR 1` `SUPERVISOR 2` `SHUTDOWN 3` `PARENT_ENDED 4` `DEADLINE 5` `RESOURCE 6` `TEST 7` in bits 0..16, the caller's tag in bits 16..24; any other word is `Invalid`) that goes into each target's stop record; `a0` is the `ty::DOMAIN` handle (`WRITE`) a spawn with `SPAWN_F_DOMAIN_CAP` returned, and `KILL_SUBTREE` takes the Domains beneath it too. The handle is the authority; no ancestry is asked. `Unsupported` without Kconfig `DOMAIN_CAP`. |
 | 10 | `SYS_GETPID` | domain | A | The caller's process id. Answered before the dispatch table. |
 | 11 | `SYS_YIELD` | time, sched | B | Give the hart to another ready task of the same or higher priority. Answered before the dispatch table. |
@@ -293,7 +293,7 @@ where the source states them.
 | `DOMAIN_NET_GETIP` | 0x5012 | READ | The interface's IPv4 address. |
 | `DOMAIN_SOCKET` | 0x581C | NET | Create a socket; returns a `ty::SOCKET` handle with `READ\|WRITE\|DUP\|TRANSFER`. |
 | `DOMAIN_UPTIME` | 0x501E | READ | Milliseconds since boot. |
-| `DOMAIN_WAIT` | 0x521F | WAIT | Reap a finished child without blocking; `NotChild` for a task that is not a child. |
+| `DOMAIN_WAIT` | 0x521F | WAIT | Reap a finished child without blocking; `w1` receives its exit note (`exit_note::ExitNote`, the 32-bit word); `NotChild` for a task that is not a child. |
 | `DOMAIN_VDSO_MAP` | 0x5321 | CTL | Map the per-task vDSO page read-only; returns its address. |
 | `DOMAIN_MODULE_VERIFY` | 0x5722 | MODULE | Verify a signed module (at most `MODULE_MAX_BYTES` = 4 MiB); returns a token. |
 | `DOMAIN_MODULE_MAP_X` | 0x5723 | MODULE | Map a verified module executable. |
@@ -716,7 +716,7 @@ ring-3 users share:
 | `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` version 3, 184 bytes, `SPAWN_F_*`, the move list and its entry kinds `MOVE_KIND_FD`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (120 bytes) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
 | `io_ring` | The io_ring page as ring 3 sees it: offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
 | `foreign` | `ForeignFrame`, its alignment and red zone, the user flags mask, and the window the ring-3 runtime is mapped in (`RUNTIME_BASE`..`RUNTIME_LIMIT`, above the vDSO). |
-| `exit_status` | The exit statuses the kernel assigns when it kills a task (128 + the signal number). |
+| `exit_note` | How a task ended (`ExitNote`, one 32-bit word: `Exited(code)` · `Stopped { forced, reason }` · `Faulted(kind)` · `Breach { kind, what }` · `Limit(what)`), the word `DOMAIN_WAIT`'s status, the death notice's `source_id` and the exit record carry; `Exited(0)` is 0. The Linux faces of a note (`128 + n`, the `wait4` status) are `azos_linux_abi::exit_status`'s. |
 | `trace` | The tracer's event classes and event ids, used with the `LOG_TRACE_*` ops. |
 | `families` | The operation selectors of the kernel-served `flight`, `behavior`, `config` and `ota` interfaces. |
 | `power` | The limits and policy words of the `Power` interface. |

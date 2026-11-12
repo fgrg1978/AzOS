@@ -360,9 +360,10 @@ pub const SYS_THREAD_CREATE: u64 = 6;
 /// Foundational case 1 (protection: only the kernel can retire a context and its stack).
 pub const SYS_THREAD_EXIT: u64 = 7;
 
-/// `SYS_EXIT` — `a0` = the exit code. Ends the whole process (every thread of
-/// it); the parent learns the code from the wait op of its domain. Does not
-/// return.
+/// `SYS_EXIT` — `a0` = the exit code, 16 bits (the rest is masked off). Ends
+/// the whole process (every thread of it) with the exit note
+/// `exit_note::ExitNote::Exited(a0 & 0xffff)`, which the parent learns from the
+/// wait op of its domain. Does not return.
 ///
 /// Foundational case 1 (protection: only the kernel can tear a domain down).
 pub const SYS_EXIT: u64 = 8;
@@ -379,7 +380,7 @@ pub const SYS_EXIT: u64 = 8;
 /// without Kconfig `DOMAIN_CAP` `Unsupported`. The reason goes into each target's
 /// stop record. A request wakes the targets' interruptible waits with
 /// `Interrupted`; force also ends each at its next return to user mode (or at that
-/// wake) with the forced stop's exit code, by the path a
+/// wake) with the exit note `Stopped { forced: true, reason }`, by the path a
 /// user-mode fault takes, never inside a syscall. Returns how many tasks were
 /// told (at least 1).
 ///
@@ -908,8 +909,8 @@ pub const PORT_SRC_IRQ: u64 = 7;
 /// Port source: a child Domain's end (`ty::DOMAIN` with `READ`, the handle
 /// `SpawnReq::domain_cap` gives; Kconfig `DOMAIN_DEATH_NOTICE`). When the last
 /// member of the Domain ends the port reports one [`PORT_EVENT_SOURCE_GONE`]
-/// event with code `PeerDied`, the bind's key, and the Domain's exit code as
-/// `source_id`. A thread's exit is not the Domain's end. The event rides in the
+/// event with code `PeerDied`, the bind's key, and the Domain's exit note
+/// (`exit_note::ExitNote` word) as `source_id`. A thread's exit is not the Domain's end. The event rides in the
 /// binding's own slot of the port's table, so it is never dropped for a full
 /// queue. Revoking or closing the handle drops the binding with it.
 /// `PORT_BIND_F_REMOVE` removes the bindings made with the key in `a3`.

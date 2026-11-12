@@ -8,6 +8,7 @@
 //! call's family error.
 
 use azos_abi::call_error::{DomainError, SpawnError, StopError, WaitError};
+use azos_abi::exit_note::ExitNote;
 use azos_abi::cap::{targets::Domain, Cap};
 use azos_abi::invoke::{DOMAIN_EXIT_STATS, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_WAIT};
 use azos_abi::syscall_nr::{SYS_STOP, SYS_SPAWN_EX};
@@ -93,18 +94,17 @@ pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
     }
 }
 
-/// Reap `child` and learn its exit code, waiting at most `timeout_ns`
+/// Reap `child` and learn how it ended, waiting at most `timeout_ns`
 /// (0: do not block; `azos_abi::invoke::WAIT_FOREVER`: no limit).
 /// `Err(Pending)` when it has not ended in time.
 #[inline(always)]
-pub fn wait(child: &Spawned, timeout_ns: u64) -> Result<i32, WaitError> {
+pub fn wait(child: &Spawned, timeout_ns: u64) -> Result<ExitNote, WaitError> {
     let mut code = 0i32;
     let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [child.id as u64, &mut code as *mut i32 as u64, timeout_ns, 0]).0;
-    if r > 0 {
-        Ok(code)
-    } else {
-        Err(wait_error(r))
+    if r <= 0 {
+        return Err(wait_error(r));
     }
+    ExitNote::from_code(code).ok_or(WaitError::Invalid)
 }
 
 /// Narrow what this Domain may ask of the kernel to `mask`

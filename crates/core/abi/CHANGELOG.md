@@ -76,6 +76,13 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   `NotHolder` (`-3`, not the holder of the reply warrant), the words the
   replies and the delegation answer, and `Denied` (`EACCES`).
 
+- How a task ended is an `exit_note::ExitNote` word (`Exited(code)`,
+  `Stopped { forced, reason }`, `Faulted(kind)`, `Breach { kind, what }`,
+  `Limit(what)`), in `DOMAIN_WAIT`'s status, the death notice's `source_id` and
+  the exit record, instead of `128 + signo` codes. `SYS_EXIT` masks its code to
+  16 bits. `exit_status` is gone from this crate: the Linux faces of a note
+  (`128 + n`, the `wait4` status) are `azos_linux_abi::exit_status`.
+
 - `SYS_ALERT` (9) is `SYS_STOP`, and its `a2` is a `ushell::StopReason` word
   (a reason of the native table and an 8-bit caller tag) instead of a signal
   number; `KILL_SIGNO_MAX` is gone. A reason outside the table is `Invalid`.

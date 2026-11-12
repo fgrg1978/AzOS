@@ -694,7 +694,12 @@ impl Runner for Spawner {
             let mut st: i32 = 0;
             let r = sys::waitpid(self.tid, &mut st as *mut i32);
             if r > 0 {
-                self.status = Some(st);
+                // SSH's `exit-status` is the exit code; an end that was no
+                // exit (a stop, a fault, a breach) reads as 255.
+                self.status = Some(match azos_abi::exit_note::ExitNote::from_code(st) {
+                    Some(azos_abi::exit_note::ExitNote::Exited(c)) => i32::from(c),
+                    _ => 255,
+                });
             } else if r == -(sys::Status::NotChild as isize) {
                 // Reaped elsewhere: gone.
                 self.status = Some(127);

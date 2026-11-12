@@ -6,7 +6,7 @@
 //! (`ty::IOPORT`, minted by `crates/core/ipc/src/ioport_cap.rs`); the op
 //! opens the whole range to the calling thread (`azos_sched::ioport`), whose
 //! `in`/`out` on it then run in ring 3 and on any other port fault (#GP, the
-//! task's fault: `KILLED_SEGV`).
+//! task's fault: `Faulted(Segv)`).
 //!
 //! Where the ISA has no port space (riscv64, aarch64: `PORTS` 0) the op
 //! answers `NoDevice` before it looks at the handle: the same seam on every

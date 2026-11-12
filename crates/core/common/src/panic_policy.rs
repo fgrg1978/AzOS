@@ -173,10 +173,6 @@ pub const fn decide(policy: Policy, ctx: &PanicContext) -> Verdict {
     }
 }
 
-/// The exit status a contained task's parent sees: 128 + SIGABRT (6), the
-/// same 128+signal convention ring-3 faults use.
-pub const CONTAINED_EXIT_STATUS: i32 = 128 + 6;
-
 // ── Safety-task registry ────────────────────────────────────────────────────
 
 /// Capacity of the safety-task registry. Two are registered today

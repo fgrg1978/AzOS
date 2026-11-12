@@ -233,7 +233,7 @@ fn a_denied_op_class_kills_the_task_and_a_listed_one_runs() {
     // Unlisted: the subreaper op is class ADMIN of the domain.
     azos_sched::scheduler::set_current_syscall_filter(enforcing(&[CLASS_READ], false));
     let rc = killed(|| invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0));
-    assert_eq!(rc, Some(crate::handlers::SECCOMP_KILL_EXIT_CODE), "an op class outside the profile");
+    assert_eq!(rc, Some(crate::handlers::breach_exit(azos_abi::exit_note::BreachKind::Op, u64::from(azos_abi::invoke::DOMAIN_SUBREAPER))), "an op class outside the profile");
     // Listed.
     azos_sched::scheduler::set_current_syscall_filter(enforcing(&[CLASS_ADMIN], false));
     assert_eq!(killed(|| invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0)), None);
@@ -520,7 +520,7 @@ fn an_endpoint_derive_is_an_endpoint_op_and_a_profile_class() {
     let mut profile = SyscallFilter::disabled();
     profile.enabled = true;
     azos_sched::scheduler::set_current_syscall_filter(profile.clone());
-    assert_eq!(killed(|| call(src, ENDPOINT_DERIVE)), Some(crate::handlers::SECCOMP_KILL_EXIT_CODE), "unlisted");
+    assert_eq!(killed(|| call(src, ENDPOINT_DERIVE)), Some(crate::handlers::breach_exit(azos_abi::exit_note::BreachKind::Op, u64::from(ENDPOINT_DERIVE))), "unlisted");
     profile.allow_op(ENDPOINT_DERIVE);
     azos_sched::scheduler::set_current_syscall_filter(profile);
     put_desc(page, &d);
@@ -593,7 +593,7 @@ fn an_irq_bind_needs_the_lines_op_class() {
     azos_sched::scheduler::set_current_syscall_filter(f);
     let opw = INVOKE_REGS | PORT_BIND as u64;
     let bind = || invoke(port as u64, opw, azos_abi::syscall_nr::PORT_SRC_IRQ, 0, 0, 0);
-    assert_eq!(killed(bind), Some(crate::handlers::SECCOMP_KILL_EXIT_CODE), "a ring-and-timer profile bound a line");
+    assert_eq!(killed(bind), Some(crate::handlers::breach_exit(azos_abi::exit_note::BreachKind::Op, u64::from(op(CapKind::Device, CLASS_DRIVER, 0)))), "a ring-and-timer profile bound a line: the line class is the breach");
     f.allow_op(op(CapKind::Device, CLASS_DRIVER, 1));
     azos_sched::scheduler::set_current_syscall_filter(f);
     assert_eq!(killed(bind), None, "a profile that lists the line's class reaches the bind");

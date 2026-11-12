@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use crate::trap::frame::{
     Cow, Demand, Disposition, EntryKind, FaultServices, Frame, IrqServices, KernelFault, SyscallServices, TrapClass,
 };
-use azos_abi::exit_status as es;
+use azos_abi::exit_note::code as es;
 
 // ── The fake kernel ─────────────────────────────────────────────────────────
 
@@ -421,10 +421,10 @@ impl Frame for RvFrame {
     }
     fn user_kill_status(&self) -> Option<i32> {
         Some(match self.scause {
-            0 | 4 | 6 => es::KILLED_BUS,
-            1 | 5 | 7 => es::KILLED_SEGV,
-            3 => es::KILLED_TRAP,
-            _ => es::KILLED_ILL,
+            0 | 4 | 6 => es::FAULT_ALIGN,
+            1 | 5 | 7 => es::FAULT_SEGV,
+            3 => es::FAULT_TRAP,
+            _ => es::FAULT_ILL,
         })
     }
     fn print(&self, what: &str) {
@@ -496,9 +496,9 @@ impl Frame for ArmFrame {
     fn skip_syscall(&mut self) {}
     fn user_kill_status(&self) -> Option<i32> {
         self.lower_el_sync.then(|| match (self.esr >> 26) & 0x3F {
-            0x22 | 0x26 => es::KILLED_BUS,
-            0x3C => es::KILLED_TRAP,
-            _ => es::KILLED_ILL,
+            0x22 | 0x26 => es::FAULT_ALIGN,
+            0x3C => es::FAULT_TRAP,
+            _ => es::FAULT_ILL,
         })
     }
     fn print(&self, what: &str) {
@@ -582,10 +582,10 @@ impl Frame for X86Frame {
     fn user_kill_status(&self) -> Option<i32> {
         match self.vector {
             Self::DF | 18 => None,
-            3 | 1 => Some(es::KILLED_TRAP),
-            17 => Some(es::KILLED_BUS),
-            Self::GP | 12 | 11 => Some(es::KILLED_SEGV),
-            _ => Some(es::KILLED_ILL),
+            3 | 1 => Some(es::FAULT_TRAP),
+            17 => Some(es::FAULT_ALIGN),
+            Self::GP | 12 | 11 => Some(es::FAULT_SEGV),
+            _ => Some(es::FAULT_ILL),
         }
     }
     fn print(&self, what: &str) {

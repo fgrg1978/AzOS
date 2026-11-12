@@ -904,6 +904,12 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod exit_note {
+        use super::*;
+        include!("exit_note.rs");
+    }
+
+    #[cfg(test)]
     mod socket_ownership {
         use super::*;
         include!("socket_ownership.rs");

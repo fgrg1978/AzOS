@@ -68,23 +68,6 @@ fn yield_yields_exactly_once_and_answers_zero() {
     assert_eq!(azos_sched::shim_yields(), Some(1), "sys_yield did not yield once");
 }
 
-/// The exit code reaches `task_exit_with_code` — it used to be discarded in
-/// this handler (`_code`) — and it is the low 32 bits of `a0`, as the ABI's
-/// `i32` says: the register is not range-checked, so a code above `i32` wraps
-/// rather than being refused.
-#[test]
-fn exit_hands_the_low_32_bits_of_a0_to_the_scheduler() {
-    let _g = serial();
-    let _ = azos_sched::shim_take_exit_codes();
-    for (a0, want) in [(0u64, 0i32), (3, 3), (u64::MAX, -1), (0x1_0000_0005, 5)] {
-        let r = std::panic::catch_unwind(|| super::sys_exit(a0));
-        let msg = r.expect_err("sys_exit returned");
-        let msg = msg.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(msg.contains(azos_sched::TASK_EXIT_MARKER), "a0={a0:#x}: panicked elsewhere: {msg}");
-        assert_eq!(azos_sched::shim_take_exit_codes(), vec![want], "a0={a0:#x}");
-    }
-}
-
 // ── The fork op ───────────────────────────────────────────────────────────
 
 /// The fork forwards the trap state unchanged, and the child TID comes back

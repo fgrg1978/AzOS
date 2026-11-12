@@ -1075,13 +1075,6 @@ pub mod scheduler {
         BASE_PRIO.store(p, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Mirrors `scheduler::task_exit_by_signal`: the same exit as
-    /// [`crate::task_exit_with_code`] (the signal it records only matters to
-    /// a Linux parent's `wait4`, which no test here has).
-    pub fn task_exit_by_signal(code: i32) -> ! {
-        crate::task_exit_with_code(code)
-    }
-
     /// Mirrors `scheduler::ExecDethreadError` (plan 4a).
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum ExecDethreadError {

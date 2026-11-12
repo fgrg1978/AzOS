@@ -105,16 +105,16 @@ impl Frame for TrapFrame {
     /// A ring-3 fault is the task's, whichever vector, except #DF and #MC:
     /// those are the machine's.
     fn user_kill_status(&self) -> Option<i32> {
-        use azos_abi::exit_status as es;
+        use azos_abi::exit_note::code as es;
         let v = self.vector as usize;
         if v == idt::DF || v == idt::MC {
             return None;
         }
         Some(match v {
-            idt::BP | idt::DB => es::KILLED_TRAP,
-            idt::AC => es::KILLED_BUS,
-            idt::GP | idt::SS | idt::NP => es::KILLED_SEGV,
-            _ => es::KILLED_ILL,
+            idt::BP | idt::DB => es::FAULT_TRAP,
+            idt::AC => es::FAULT_ALIGN,
+            idt::GP | idt::SS | idt::NP => es::FAULT_SEGV,
+            _ => es::FAULT_ILL,
         })
     }
 
@@ -453,7 +453,7 @@ fn foreign_return(frame: &mut TrapFrame) {
                     frame.regs[gpr::RDI] = base;
                 }
                 // The stack cannot take the frame: a fault's end.
-                None => crate::trap::kernel::kill(azos_abi::exit_status::KILLED_SEGV),
+                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
             }
         }
         Some(Pending::Resume { frame: at }) => {
@@ -468,7 +468,7 @@ fn foreign_return(frame: &mut TrapFrame) {
                     // rcx and r11 are the runtime's: the full return.
                     frame.vector = super::REBUILT_VECTOR;
                 }
-                None => crate::trap::kernel::kill(azos_abi::exit_status::KILLED_SEGV),
+                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
             }
         }
     }
@@ -555,7 +555,7 @@ fn tlb_probe_fixup(frame: &mut TrapFrame) -> bool {
 /// (development kernels), else warns and clears the detection bit on this CPU
 /// so the faulting access retries.
 fn split_lock_fault(frame: &mut TrapFrame) -> Disposition {
-    use azos_abi::exit_status as es;
+    use azos_abi::exit_note::code as es;
     let cpu = azos_sched::smp::current_cpu_id() as u64;
     if frame.came_from_user() {
         let tid = azos_sched::current_task_tid();
@@ -565,7 +565,7 @@ fn split_lock_fault(frame: &mut TrapFrame) -> Disposition {
             azos_drv_sys::kwarn!("[SPLIT-LOCK] task '{}' (tid {}) split-locked an atomic at rip {:#x} on cpu {}: killed",
                 azos_sched::current_task_name(), tid, frame.rip, cpu);
         }
-        return Disposition::Kill(es::KILLED_BUS);
+        return Disposition::Kill(es::FAULT_ALIGN);
     }
     if azos_limits::X86_SPLIT_LOCK_KERNEL_PANIC {
         panic!("[SPLIT-LOCK] the kernel split-locked an atomic at rip {:#x} on cpu {}", frame.rip, cpu);

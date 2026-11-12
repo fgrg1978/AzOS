@@ -2888,8 +2888,9 @@ pub extern "C" fn _start() -> ! {
 // sleep. Each child below blocks where nothing will ever wake it and must be
 // reaped with the forced stop's exit within `K_REAP_MS`.
 //
-// One line for the gate rows: `[IPCTEST] killed waits: notify=137 ...`, -1
-// for a child the kill never ended.
+// One line for the gate rows: `[IPCTEST] killed waits: notify=402653191 ...`
+// (the word of `Stopped { forced: true, reason: TEST }`), -1 for a child the
+// kill never ended.
 //
 // Canaries (the unfixed kernel read -1 for the waits it did not wake):
 // `kill-wake-timer-only-canary` -> port=-1 accept=-1;
@@ -2950,7 +2951,7 @@ fn k_block_sleep() {
 }
 
 fn phase_k_killed_waits() {
-    let want = azos_abi::exit_status::KILLED_KILL as isize;
+    let want = azos_abi::exit_note::ExitNote::Stopped { forced: true, reason: sys::StopReason::TEST }.code() as isize;
     let notify = k_kill_blocked(k_block_notify);
     let port = k_kill_blocked(k_block_port);
     let accept = k_kill_blocked(k_block_accept);

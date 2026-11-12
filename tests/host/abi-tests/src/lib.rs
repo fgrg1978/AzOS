@@ -1531,3 +1531,72 @@ mod errors {
                IoError, NetError, IpcError, RingError, PortError, DeviceError, ModuleError);
     }
 }
+
+/// The exit note (`azos_abi::exit_note`): one 32-bit word for how a task ended.
+#[cfg(test)]
+mod exit_note {
+    use azos_abi::exit_note::{code, BreachKind, ExitNote, FaultKind, LimitKind};
+    use azos_abi::ushell::StopReason;
+
+    /// **Every note round trips through its word, and the kinds sit where the
+    /// ABI says:** kind in bits 28..32, forced in 27, detail in 16..27, code
+    /// in 0..16. `Exited(0)` is 0, and an exit code is 16 bits.
+    #[test]
+    fn every_note_round_trips_and_sits_where_the_abi_says() {
+        let all = [
+            ExitNote::Exited(0),
+            ExitNote::Exited(5),
+            ExitNote::Exited(0xffff),
+            ExitNote::Stopped { forced: true, reason: StopReason::SUPERVISOR },
+            ExitNote::Stopped { forced: false, reason: StopReason::OPERATOR.with_tag(15) },
+            ExitNote::Faulted(FaultKind::Segv),
+            ExitNote::Faulted(FaultKind::Ill),
+            ExitNote::Faulted(FaultKind::Trap),
+            ExitNote::Faulted(FaultKind::Align),
+            ExitNote::Faulted(FaultKind::Kernel),
+            ExitNote::Breach { kind: BreachKind::Syscall, what: 582 },
+            ExitNote::Breach { kind: BreachKind::Iface, what: 7 },
+            ExitNote::Breach { kind: BreachKind::Op, what: 0x2a05 },
+            ExitNote::Limit(LimitKind::Pages),
+        ];
+        for n in all {
+            assert_eq!(ExitNote::from_word(n.word()), Some(n), "{n:?}");
+            assert_eq!(ExitNote::from_code(n.code()), Some(n), "{n:?}");
+        }
+        assert_eq!(ExitNote::Exited(0).word(), 0);
+        assert!(ExitNote::Exited(0).is_success() && !ExitNote::Exited(1).is_success());
+        assert_eq!(ExitNote::exited(0x1_0005), ExitNote::Exited(5), "SYS_EXIT keeps 16 bits");
+        assert_eq!(ExitNote::Stopped { forced: true, reason: StopReason::TEST }.word(), 1 << 28 | 1 << 27 | 7);
+        assert_eq!(ExitNote::Stopped { forced: false, reason: StopReason::OPERATOR.with_tag(2) }.word(), 1 << 28 | 2 << 16 | 1);
+        assert_eq!(ExitNote::Breach { kind: BreachKind::Op, what: 9 }.word(), 3 << 28 | 3 << 16 | 9);
+        assert_eq!(ExitNote::Limit(LimitKind::Pages).word(), 4 << 28 | 1 << 16);
+        assert_eq!(code::LIMIT_PAGES, ExitNote::Limit(LimitKind::Pages).code());
+    }
+
+    /// **A fault never reads as an exit:** the fault codes the trap paths end
+    /// a task with decode as `Faulted`, with their kind, and as no success.
+    ///
+    /// **Canary.** `faulted-reads-as-exited-canary` encodes a fault as an
+    /// exit: red.
+    #[test]
+    fn a_fault_never_reads_as_an_exit() {
+        for (c, k) in [
+            (code::FAULT_SEGV, FaultKind::Segv),
+            (code::FAULT_ILL, FaultKind::Ill),
+            (code::FAULT_TRAP, FaultKind::Trap),
+            (code::FAULT_ALIGN, FaultKind::Align),
+            (code::FAULT_KERNEL, FaultKind::Kernel),
+        ] {
+            assert_eq!(ExitNote::from_code(c), Some(ExitNote::Faulted(k)), "{k:?}");
+            assert_eq!(c as u32 >> 28, 2, "{k:?}: kind Faulted");
+        }
+    }
+
+    /// **A word no exit produces is refused,** not read as something else.
+    #[test]
+    fn a_word_no_exit_produces_is_refused() {
+        for w in [1 << 16, 0x7000_0000, 2 << 28 | 1 << 27 | 1 << 16, 2 << 28 | 9 << 16, 1 << 28, 1 << 28 | 8, 3 << 28 | 4 << 16, 4 << 28 | 2 << 16, 0xffff_ffff] {
+            assert_eq!(ExitNote::from_word(w), None, "{w:#x}");
+        }
+    }
+}

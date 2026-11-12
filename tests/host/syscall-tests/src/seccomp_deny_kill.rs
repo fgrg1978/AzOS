@@ -51,17 +51,19 @@ fn an_unlisted_syscall_records_the_denial_before_it_kills_the_task() {
     );
     assert_eq!(
         azos_sched::shim_take_exit_codes(),
-        vec![SECCOMP_KILL_EXIT_CODE],
-        "the task was not killed with the documented exit code",
+        vec![breach_exit(azos_abi::exit_note::BreachKind::Syscall, 4242)],
+        "the task was not killed with the breach note",
     );
 }
 
-/// **`159`, not `-1` and not a fresh errno.** Pins the exact value against
-/// accidental drift, and restates why it is what it is (see the constant's
-/// own doc): Linux's "128 + signal number" convention, SIGSYS = 31.
+/// **A breach note, not `-1` and not a fresh errno:** it names the kind of
+/// number the profile refused and the number, and reads back as a breach.
 #[test]
-fn the_kill_exit_code_is_128_plus_sigsys() {
-    assert_eq!(SECCOMP_KILL_EXIT_CODE, 128 + 31);
+fn the_kill_exit_is_a_breach_note_naming_the_number() {
+    use azos_abi::exit_note::{BreachKind, ExitNote};
+    for (kind, what) in [(BreachKind::Syscall, 4242u16), (BreachKind::Iface, 7), (BreachKind::Op, 0x2a05)] {
+        assert_eq!(ExitNote::from_code(breach_exit(kind, u64::from(what))), Some(ExitNote::Breach { kind, what }));
+    }
 }
 
 /// **One door.** `dispatch.rs`'s `Deny` arm calls `seccomp_deny_kill` and

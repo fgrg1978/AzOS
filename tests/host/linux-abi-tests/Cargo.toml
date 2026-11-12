@@ -19,6 +19,8 @@ tally-unrecorded-canary = ["azos_linux_abi/tally-unrecorded-canary"]
 image-aux-unchecked-canary = ["azos_linux_abi/image-aux-unchecked-canary"]
 sigreturn-pc-unbounded-canary = ["azos_linux_abi/sigreturn-pc-unbounded-canary"]
 errno-passthrough-canary = ["azos_linux_abi/errno-passthrough-canary"]
+# `wait4_codes`: a fault encodes as an exit in `azos_abi` (`notes_read_as_the_linux_codes` goes red).
+faulted-reads-as-exited-canary = ["azos_abi/faulted-reads-as-exited-canary"]
 
 [profile.release]
 overflow-checks = true

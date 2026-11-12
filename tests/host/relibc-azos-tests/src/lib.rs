@@ -131,21 +131,32 @@ mod tests {
 
     #[test]
     fn wait_status_reports_exits_and_kernel_kills_as_posix_does() {
-        for code in [0, 1, 3, 42, 127, 255] {
+        use azos_abi::exit_note::{BreachKind, ExitNote, FaultKind, LimitKind};
+        use azos_abi::ushell::StopReason;
+        for code in [0, 1, 3, 42, 127, 130, 255] {
             let s = wait_status(code);
             assert!(wifexited(s) && !wifsignaled(s), "exit {code}");
             assert_eq!(wexitstatus(s), code);
         }
-        // The kernel's kills: 128 + the signal a shell shows.
-        for (code, sig) in [(139, 11), (132, 4), (135, 7), (133, 5), (137, 9)] {
-            let s = wait_status(code);
-            assert!(wifsignaled(s) && !wifexited(s), "kill {code}");
-            assert_eq!(wtermsig(s), sig);
+        // The kernel's ends, each read as the signal a POSIX parent is told.
+        let kills = [
+            (ExitNote::Faulted(FaultKind::Segv), 11),
+            (ExitNote::Faulted(FaultKind::Ill), 4),
+            (ExitNote::Faulted(FaultKind::Align), 7),
+            (ExitNote::Faulted(FaultKind::Trap), 5),
+            (ExitNote::Limit(LimitKind::Pages), 9),
+            (ExitNote::Breach { kind: BreachKind::Syscall, what: 64 }, 31),
+            (ExitNote::Stopped { forced: true, reason: StopReason::SUPERVISOR }, 9),
+            (ExitNote::Stopped { forced: false, reason: StopReason::OPERATOR }, 15),
+            (ExitNote::Stopped { forced: false, reason: StopReason::OPERATOR.with_tag(2) }, 2),
+        ];
+        for (note, sig) in kills {
+            let s = wait_status(note.code());
+            assert!(wifsignaled(s) && !wifexited(s), "{note:?}");
+            assert_eq!(wtermsig(s), sig, "{note:?}");
         }
-        // Only the codes the kernel assigns are kills; an exit(130) is an exit.
-        assert!(wifexited(wait_status(130)));
-        // The status is 8 bits wide.
-        assert_eq!(wexitstatus(wait_status(256 + 7)), 7);
+        // A native exit code is 16 bits; the status keeps its low 8.
+        assert_eq!(wexitstatus(wait_status(ExitNote::exited(0x1_0107).code())), 7);
     }
 
     #[test]

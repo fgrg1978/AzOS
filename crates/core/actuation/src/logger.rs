@@ -533,8 +533,8 @@ pub const SAFETY_TXN_ROLLBACK: u8 = 0x1E;
 /// needed kernel memory (the page's slot words, `azos_mm::anon_obj`) its
 /// Domain's limit refused. The task did nothing wrong with a pointer: it was
 /// at its limit. `action_code` 0 = the page-fault arm of the trap policy,
-/// `detail` the faulting address. The task exits with SIGKILL's status
-/// (`azos_abi::exit_status::KILLED_KILL`).
+/// `detail` the faulting address. The task exits with the note
+/// `Limit(Pages)` (`azos_abi::exit_note`).
 pub const SAFETY_MM_QUOTA_FAULT: u8 = 0x1F;
 
 /// Bytes of a release-key fingerprint: what fits a record's payload after the

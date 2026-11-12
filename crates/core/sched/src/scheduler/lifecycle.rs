@@ -1310,17 +1310,6 @@ pub fn exit_stat(which: u64) -> Option<u32> {
 /// Never returns.
 pub fn task_exit() -> ! { task_exit_with_code(0) }
 
-/// End the current task by a signal: exit code `code` (`128 + n`,
-/// what native waiters read, unchanged), and the signal recorded so a Linux
-/// parent's `wait4` reports the child killed by `n` (`WIFSIGNALED`), as
-/// Linux does. A code outside `129..=192` is an ordinary exit.
-pub fn task_exit_by_signal(code: i32) -> ! {
-    if (129..=192).contains(&code) {
-        signal::mark_current_signalled((code - 128) as u32);
-    }
-    task_exit_with_code(code)
-}
-
 /// End only the calling thread (Linux `exit`, the native thread exit).
 /// For a task in no thread group it is [`task_exit_with_code`]. A group
 /// leader waits in its exit path until it is the group's last member.
@@ -3137,9 +3126,8 @@ pub fn exit_if_forced() {
         // ending (`exit_group`, a fault) is not news.
         if !crate::group::current_group_ending() {
             azos_drv_sys::kprintln!(
-                "[KILL] tid={} stopped by an ancestor: reason {:#x} exit {}", current_task_tid(), reason.unwrap_or(0), code,
+                "[KILL] tid={} stopped by an ancestor: reason {:#x} exit {:#x}", current_task_tid(), reason.unwrap_or(0), code,
             );
-            task_exit_by_signal(code);
         }
         task_exit_with_code(code);
     }

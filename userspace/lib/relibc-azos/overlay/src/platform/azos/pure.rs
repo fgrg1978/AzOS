@@ -61,16 +61,31 @@ pub fn normalize(base: &[u8], path: &[u8], max: usize) -> Result<Vec<u8>, PathEr
 
 // ── wait ─────────────────────────────────────────────────────────────────────
 
-/// The POSIX wait status of a native exit code. The kernel's own kills (a fault,
-/// a stop request: `azos_abi::exit_status`) are exit codes of 128 + a signal
-/// number; a shell shows them as that signal, and so does `WIFSIGNALED` here.
-/// Any other code is a normal exit.
+/// The POSIX wait status of a child that ended with the native exit note
+/// `code` (`azos_abi::exit_note`): `WIFEXITED` with the exit code's low 8 bits,
+/// or `WIFSIGNALED` with the signal a POSIX parent is told. The signals are the
+/// ones the Linux personality reads a note as (`azos_linux_abi::exit_status`),
+/// which this layer does not link: a stop is `SIGKILL` forced and `SIGTERM`
+/// asked unless its tag names another, and each kind of end has its signal.
 pub fn wait_status(code: i32) -> i32 {
-    use azos_abi::exit_status::{KILLED_BUS, KILLED_ILL, KILLED_KILL, KILLED_SEGV, KILLED_TRAP};
-    match code {
-        KILLED_SEGV | KILLED_ILL | KILLED_BUS | KILLED_TRAP | KILLED_KILL => code - 128,
-        c => (c & 0xff) << 8,
-    }
+    use azos_abi::exit_note::{ExitNote, FaultKind};
+    let sig = match ExitNote::from_code(code) {
+        Some(ExitNote::Exited(c)) => return ((c & 0xff) as i32) << 8,
+        None => return (code & 0xff) << 8,
+        Some(ExitNote::Stopped { forced, reason }) => match reason.tag() {
+            0 if forced => 9,
+            0 => 15,
+            t => t as i32,
+        },
+        Some(ExitNote::Faulted(FaultKind::Segv)) => 11,
+        Some(ExitNote::Faulted(FaultKind::Ill)) => 4,
+        Some(ExitNote::Faulted(FaultKind::Trap)) => 5,
+        Some(ExitNote::Faulted(FaultKind::Align)) => 7,
+        Some(ExitNote::Faulted(FaultKind::Kernel)) => 6,
+        Some(ExitNote::Breach { .. }) => 31,
+        Some(ExitNote::Limit(_)) => 9,
+    };
+    sig & 0x7f
 }
 
 // ── directory records ────────────────────────────────────────────────────────

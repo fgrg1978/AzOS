@@ -309,8 +309,8 @@ mod tests {
         let mut bad = timespec_bytes(0);
         bad[8..16].copy_from_slice(&1_000_000_000i64.to_le_bytes());
         assert_eq!(timespec_ns(&bad), None);
-        assert_eq!(wait_status(3), 0x300);
-        assert_eq!(wait_status(130), 130 << 8);
+        assert_eq!(exit_status::wait_status(3), 0x300);
+        assert_eq!(exit_status::wait_status(130), 130 << 8);
     }
 
     #[test]
@@ -569,9 +569,9 @@ mod tests {
         let wtermsig = |s: i32| s & 0x7f;
         let k = wait_status_signalled(15);
         assert!(wifsignaled(k) && !wifexited(k) && wtermsig(k) == 15);
-        let e = wait_status(128 + 15);
+        let e = exit_status::wait_status(128 + 15);
         assert!(wifexited(e) && !wifsignaled(e) && wexitstatus(e) == 143);
-        assert!(wifexited(wait_status(0)) && wexitstatus(wait_status(0)) == 0);
+        assert!(wifexited(exit_status::wait_status(0)) && wexitstatus(exit_status::wait_status(0)) == 0);
     }
 }
 
@@ -579,6 +579,62 @@ mod tests {
 /// (`crates/core/linux-abi/src/robust.rs`), over a sparse fake memory.
 /// Signals as native stops (`azos_linux_abi::stop`): the one table the
 /// in-kernel `kill` and the ring-3 runtime both read.
+/// The Linux faces of a native exit note (`azos_linux_abi::exit_status`): the
+/// one place a note becomes `128 + n` or a `wait4` status.
+#[cfg(test)]
+mod wait4_codes {
+    use azos_abi::exit_note::{code, BreachKind, ExitNote, FaultKind, LimitKind};
+    use azos_abi::ushell::StopReason;
+    use azos_linux_abi::exit_status::{shell_code, signal_of, wait_status};
+
+    fn wtermsig(s: i32) -> Option<i32> {
+        (((s & 0x7f) + 1) as i8 >> 1 > 0).then_some(s & 0x7f)
+    }
+
+    /// **A fault is 139 (`SIGSEGV`), a forced stop or a page limit 137
+    /// (`SIGKILL`), a breach 159 (`SIGSYS`), and an exit its low 8 bits;**
+    /// `wait4` reports the same as `WIFSIGNALED` with that signal.
+    ///
+    /// **Canary.** `faulted-reads-as-exited-canary` (in `azos_abi`): the fault
+    /// reads as an exit, red.
+    #[test]
+    fn notes_read_as_the_linux_codes() {
+        let forced = ExitNote::Stopped { forced: true, reason: StopReason::SUPERVISOR };
+        let breach = ExitNote::Breach { kind: BreachKind::Syscall, what: 64 };
+        for (c, shell, sig) in [
+            (code::FAULT_SEGV, 139, 11),
+            (code::FAULT_ILL, 132, 4),
+            (code::FAULT_ALIGN, 135, 7),
+            (code::FAULT_TRAP, 133, 5),
+            (code::FAULT_KERNEL, 134, 6),
+            (forced.code(), 137, 9),
+            (code::LIMIT_PAGES, 137, 9),
+            (breach.code(), 159, 31),
+        ] {
+            assert_eq!(shell_code(c), shell, "{c:#x}");
+            assert_eq!(wtermsig(wait_status(c)), Some(sig), "{c:#x}");
+        }
+        assert_eq!(signal_of(ExitNote::Limit(LimitKind::Pages)), Some(9));
+        assert_eq!(signal_of(ExitNote::Faulted(FaultKind::Segv)), Some(11));
+        for c in [0, 3, 255] {
+            assert_eq!(shell_code(c), c);
+            assert_eq!(wait_status(c), c << 8);
+        }
+        assert_eq!(shell_code(ExitNote::exited(0x1_0105).code()), 5, "8 bits of a 16-bit code");
+    }
+
+    /// **A stop reads as the signal it was asked with:** the tag when the
+    /// Linux `kill` put one there, `SIGTERM` for a request and `SIGKILL` for a
+    /// force otherwise.
+    #[test]
+    fn a_stop_reads_as_its_signal() {
+        let asked = |r| ExitNote::Stopped { forced: false, reason: r }.code();
+        assert_eq!(wtermsig(wait_status(asked(StopReason::OPERATOR))), Some(15));
+        assert_eq!(wtermsig(wait_status(asked(StopReason::OPERATOR.with_tag(2)))), Some(2));
+        assert_eq!(shell_code(asked(StopReason::OPERATOR.with_tag(2))), 130);
+    }
+}
+
 #[cfg(test)]
 mod stop_mapping {
     use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST};

@@ -7903,11 +7903,12 @@ par_row zombie_row "aarch64 unreaped notices"    arm
 # runs from the exit hook, so a forced kill that leaves its target blocked
 # releases nothing. ipctest's phase K forks children that block where nothing
 # will wake them (a futex wait with no deadline, a port wait, an idle
-# fast-IPC accept, a 30 s sleep), force-kills each with signal 9, and reads
+# fast-IPC accept, a 30 s sleep), force-stops each (reason TEST), and reads
 # the status it is reaped with within 3 s:
 #
-#   [IPCTEST] killed waits: notify=137 port=137 accept=137 sleep=137
+#   [IPCTEST] killed waits: notify=402653191 port=402653191 accept=402653191 sleep=402653191
 #
+# (402653191 is the exit note `Stopped { forced: true, reason: TEST }`.)
 # -1 is a child the kill never ended. The row reads the line, not the run's
 # verdict: phase A after it has a stall detector of its own (`userspace: IPC`).
 #
@@ -7966,11 +7967,12 @@ dead_client_row() { # <label> <isa: rv|arm>
         echo "      log kept: $log"; return
     fi
     num() { printf '%s\n' "$line" | sed -n "s/.* $1=\(-\{0,1\}[0-9][0-9]*\).*/\1/p"; }
-    if [ "$(num notify)" = 137 ] && [ "$(num port)" = 137 ] && [ "$(num accept)" = 137 ] \
-        && [ "$(num sleep)" = 137 ]; then
+    local w=402653191
+    if [ "$(num notify)" = $w ] && [ "$(num port)" = $w ] && [ "$(num accept)" = $w ] \
+        && [ "$(num sleep)" = $w ]; then
         ok; rm -f "$log"; return
     fi
-    bad; echo "      want notify=137 port=137 accept=137 sleep=137, read:"
+    bad; echo "      want notify=$w port=$w accept=$w sleep=$w, read:"
     echo "        $line"
     echo "      log kept: $log"
 }
@@ -8594,7 +8596,7 @@ par_row thread_objects_row "threads: tls zero canary"            rv  qemu,thread
 # private WRITABLE copy that kept the execute bit (found by SIGNALS). Only
 # writable pages are COW now; code and rodata are shared read-only. abitest's
 # `check_code_is_read_only`: a child process's store to its code and to its
-# rodata die 128+SIGSEGV and a `read()` into its code is refused (three `wx:`
+# rodata die with `Faulted(Segv)` and a `read()` into its code is refused (three `wx:`
 # checks). The copy-on-write path itself is the hosted fork's now (the Linux
 # personality, `lxhello`), and `cow-ro-canary` (the old marking, and the COW
 # break's execute-bit refusal off) is held by the host suite
@@ -8671,7 +8673,7 @@ par_row wx_row "aarch64 wx: store to code faults"    arm qemu ok
 # (`elf_bounds::check_page_sharing`, host tests in sched-wake-tests); every
 # `userspace/*/user*.ld` starts `.rodata` on a page of its own. abitest's
 # `check_rodata_not_executable`: a child process calls a `ret` held in `.rodata`
-# and dies 128+SIGSEGV (`elfperm:`). Canary `rodata-exec-canary` (read-only
+# and dies with `Faulted(Segv)` (`elfperm:`). Canary `rodata-exec-canary` (read-only
 # segments mapped read-execute, the old split): the child returns, exits 0x66.
 # The lint reads every built user ELF's program headers: no page is touched
 # by two segments mapped differently (cargo does not relink on a `.ld` edit);
@@ -8729,10 +8731,10 @@ elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary>
     fi
     case "$want" in
     ok)
-        if grep -aqF "[ABITEST]   ok   elfperm: a call into .rodata faults (128+SIGSEGV)" "$log"; then
+        if grep -aqF "[ABITEST]   ok   elfperm: a call into .rodata faults (fault segv)" "$log"; then
             ok; rm -f "$log"; return
         fi
-        bad; echo "      a call into .rodata did not die 128+SIGSEGV:" ;;
+        bad; echo "      a call into .rodata did not die with fault segv:" ;;
     canary)
         if grep -aqF "[ABITEST] elfperm: the .rodata call child status=102" "$log"; then
             ok; rm -f "$log"; return
@@ -8788,7 +8790,7 @@ fi
 #
 # `mmap` mapped every page read-write whatever `prot` said, so a PROT_READ
 # mapping took stores. abitest's `check_mmap_prot` (native): a store to a
-# PROT_READ page and to a PROT_NONE reservation die 128+SIGSEGV, a `read()`
+# PROT_READ page and to a PROT_NONE reservation die with `Faulted(Segv)`, a `read()`
 # into PROT_READ memory is refused, PROT_READ|PROT_WRITE takes stores (seven
 # `mprot:` checks). The Linux side (`mprotect` too) is in the LXHELLO rows.
 # Canary `mmap-prot-canary`: read-write mappings and a no-op `mprotect`.
@@ -10557,7 +10559,7 @@ aarch64_granule_row() { # aarch64_granule_row <16|64>
     fi
     # `aarch64 elf: .rodata not executable` at this granule: abitest's own
     # check ran and its `.rodata` call died (a skipped check prints no FAIL).
-    if ! grep -aqF "[ABITEST]   ok   elfperm: a call into .rodata faults (128+SIGSEGV)" "$log"; then
+    if ! grep -aqF "[ABITEST]   ok   elfperm: a call into .rodata faults (fault segv)" "$log"; then
         bad; echo "      abitest's elfperm check did not pass at ${g} KiB — log kept: $log"; return
     fi
     if [ "$g" = 16 ]; then
@@ -11419,7 +11421,7 @@ par -s -a -h "board:vf2 pstore boot counter" host_job_run farm_board_row "board:
 # plus the policy) in the shared target dir, so the order below flips the
 # config twice per ISA, not four times. Modes:
 #   contain — Contain, no lock held: the handler prints `verdict=contain`,
-#             parks the culprit (exit status 134, isolation #1), and no panic
+#             parks the culprit (exit note `Faulted(Kernel)`, isolation #1), and no panic
 #             banner follows; flight-ctrl prints its own `contained kernel
 #             panic #1: Land` and, PANIC_CONTAIN_LAND_MS (5 s) later, `Land
 #             done ... Disarm`; the observer prints `[RT7-SMOKE] PASS` (one
@@ -11542,7 +11544,7 @@ rt7_row() { # rt7_row <isa: rv|arm> <mode: contain|spin|reset>
         for want in "[PANIC] policy=contain verdict=contain task=rt7-culprit tid=" \
                     "[PANIC]   rt-panic-canary: deliberate panic in a non-safety kernel task" \
                     "[PANIC] contained: crash log written to /fat/CRASH.LOG" \
-                    "parked, exit status 134; isolation #1; control loop untouched" \
+                    "parked, exit status 0x20050000; isolation #1; control loop untouched" \
                     "[FLIGHT] contained kernel panic #1: Land" \
                     "[FLIGHT] contained kernel panic: Land done after 5000 ms, Disarm" \
                     "[RT7-SMOKE] PASS"; do
@@ -12738,6 +12740,9 @@ host_job host_canary_row "linux: the personality's stat and listing ask no tree 
 # The ring-3 typed handle (azos_abi::cap::Cap): the canary makes it Copy, so
 # two holders close one slot; the abi-tests probe must go red.
 host_job host_canary_row "abi: a typed handle that copies canary" abi-tests cap-is-copy-canary a_cap_is_not_copy_and_its_view_is
+# The exit note: a fault never reads as an exit, natively or in the Linux personality's wait4.
+host_job host_canary_row "exit note: faulted reads as exited canary" abi-tests faulted-reads-as-exited-canary a_fault_never_reads_as_an_exit
+host_job host_canary_row "exit note: wait4 codes canary" linux-abi-tests faulted-reads-as-exited-canary notes_read_as_the_linux_codes
 # The call families' typed errors (azos_abi::call_error): the canary decodes the
 # first status each family names to Other, which the table must catch.
 host_job host_canary_row "abi: a named status decodes to Other canary" abi-tests other-is-documented-canary every_status_decodes_to_its_documented_variant
@@ -28871,7 +28876,7 @@ echo after-spin \$?
 #wait ^y
 ^C
 echo after-yes \$?" 180 \
-            "stopped by an ancestor" "after-spin 137" "after-yes 137"
+            "stopped by an ancestor" "after-spin forced operator" "after-yes forced operator"
         USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: kill reaches descendants only ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
             "kill 1
 kill 2" 120 \
@@ -28896,7 +28901,7 @@ kill 2" 120 \
 #wait spin: computing
 ^C
 echo after-spin \$?" 120 \
-            "row=TOOLBOX.ELF class=best_effort declared=27 applied=27" "stopped by an ancestor" "after-spin 137"
+            "row=TOOLBOX.ELF class=best_effort declared=27 applied=27" "stopped by an ancestor" "after-spin forced operator"
         # The power family's ring-3 form: `POWER.ELF`, through the
         # `power` endpoint its row grants. Rate read, set, read back;
         # suspend, which this image refuses with reason 1 (not built in): the
@@ -30478,8 +30483,8 @@ busybox sh -c 'x=box; echo bb-\$x-ok'
             if [ "$r" != 0 ]; then rds=$((rds + 1)); fails="$fails$SOAK_OUT"$'\n'; fi
         done
         local -a want=("$rounds $rounds $((2 * rounds))" "$iters $iters $((10 * iters))")
-        for ((i = 1; i <= rounds; i++)); do want+=("argv[1]=soak-$i" "after-spin-$i 137"); done
-        STALL_WATCH="after-spin-$rounds 137" USH_KERNEL="$ks" USH_IMG="$img" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" \
+        for ((i = 1; i <= rounds; i++)); do want+=("argv[1]=soak-$i" "after-spin-$i forced operator"); done
+        STALL_WATCH="after-spin-$rounds forced operator" USH_KERNEL="$ks" USH_IMG="$img" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" \
             soak_half ushell_row "$slug session" "$isa" "$feats" PASS "$(soak_session "$rounds")" \
             $((120 + rounds * 60)) "${want[@]}"
         r=$?; n=$((n + 1))

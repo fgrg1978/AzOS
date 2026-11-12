@@ -29,3 +29,6 @@ cap-is-copy-canary = []
 # Canary of the call families (`abi-tests` enables it): the first errno each
 # family names decodes to `Other`.
 other-is-documented-canary = []
+# Canary of the exit note (`abi-tests`, `linux-abi-tests` enable it): a fault
+# encodes as an exit with the fault kind for its code.
+faulted-reads-as-exited-canary = []

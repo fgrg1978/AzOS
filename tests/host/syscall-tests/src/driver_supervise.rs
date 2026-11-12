@@ -12,8 +12,8 @@ use azos_sched::supervisor::{
 
 const IMAGE: &[u8] = b"/fat/GPIODRV.ELF";
 const COOLDOWN: u64 = 1_000;
-/// A failed death: killed by the kernel's stop request (128 + SIGKILL).
-const FAILED: i32 = azos_abi::exit_status::KILLED_KILL;
+/// A failed death: ended by the kernel's forced stop.
+const FAILED: i32 = azos_abi::exit_note::ExitNote::Stopped { forced: true, reason: azos_abi::ushell::StopReason::SUPERVISOR }.code();
 /// The budget tests' policy: a burst of 3 in a window no test outlives, so
 /// only the burst decides.
 const POLICY: SupPolicy = SupPolicy { burst: DRIVER_MAX_RESTARTS, interval: u64::MAX, cooldown: COOLDOWN };
@@ -284,7 +284,7 @@ fn a_clean_exit_is_not_restarted_and_a_failure_is() {
     assert_eq!(t.next_unrecorded(), None, "a clean exit waits to be recorded as a give-up");
     assert_eq!(t.on_exit(1300, 11, FAILED, POLICY), ExitVerdict::NotSupervised);
 
-    for code in [1, -1, 255, azos_abi::exit_status::KILLED_SEGV, 159] {
+    for code in [1, 0xffff, 255, azos_abi::exit_note::code::FAULT_SEGV, azos_abi::exit_note::code::LIMIT_PAGES] {
         let mut t = SupTable::new();
         let slot = serving(&mut t, 1400);
         assert!(

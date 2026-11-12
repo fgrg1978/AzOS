@@ -5,8 +5,8 @@
 //! The rule is the same everywhere: **a fault from user mode kills that task
 //! and never the kernel; a fault from the kernel is fatal.** A page fault
 //! first tries copy-on-write (a write), then demand paging; only what neither
-//! resolves is reported and ends the task (`SIGSEGV`). Any other synchronous
-//! exception from user mode ends the task with the signal the ISA's cause
+//! resolves is reported and ends the task (`Faulted(Segv)`). Any other synchronous
+//! exception from user mode ends the task with the fault the ISA's cause
 //! decode names ([`Frame::user_kill_status`]); one the ISA says is no task's
 //! fault, and any from the kernel, takes the fatal tail.
 //!
@@ -19,7 +19,7 @@
 use azos_abi::fault::Access;
 use core::fmt;
 
-use azos_abi::exit_status as es;
+use azos_abi::exit_note::code as es;
 
 use super::frame::{Cow, Demand, Disposition, FaultServices, Frame, KernelFault};
 
@@ -188,11 +188,11 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
             match S::demand(space, va, access) {
                 Demand::Resolved => return,
                 // The task is at its Domain's limit, not at a bad pointer: a
-                // record of its own and SIGKILL's status, as an out-of-memory
-                // kill. Canary `mm-quota-as-segv-canary`: a SIGSEGV death.
+                // record of its own and the note `Limit(Pages)`, as an out-of-memory
+                // kill. Canary `mm-quota-as-segv-canary`: a `Faulted(Segv)` death.
                 Demand::QuotaRefused if !cfg!(feature = "mm-quota-as-segv-canary") => {
                     S::mm_quota(va);
-                    kill_user::<S, F>(frame, es::KILLED_KILL);
+                    kill_user::<S, F>(frame, es::LIMIT_PAGES);
                 }
                 Demand::QuotaRefused | Demand::No => {}
             }
@@ -205,7 +205,7 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
             }
         }
         report_user_fault::<S, F>(frame, va, write);
-        kill_user::<S, F>(frame, es::KILLED_SEGV);
+        kill_user::<S, F>(frame, es::FAULT_SEGV);
     }
     #[cfg(feature = "ktest")]
     if expected::take(frame) {

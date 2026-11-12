@@ -234,11 +234,12 @@ fn dispatch<F: ArchFrame, const TRY_FAST: bool>(frame: &mut F, num: u64, entry: 
 /// still happen each time.
 static USER_FAULT_REPORTS: azos_drv_sys::ratelimit::RateLimit = azos_drv_sys::ratelimit::RateLimit::new(10, 5);
 
-/// End the running task with exit status `status` (`128 + signal`); the one
-/// kill the trap layer has, for the policy and for an ISA whose frame decode
-/// fails (a signal frame the stack cannot take).
-pub fn kill(status: i32) -> ! {
-    azos_sched::scheduler::task_exit_by_signal(status)
+/// End the running task with the exit note `note` (`azos_abi::exit_note`,
+/// as the exit path's `i32`); the one kill the trap layer has, for the policy
+/// and for an ISA whose frame decode fails (a signal frame the stack cannot
+/// take).
+pub fn kill(note: i32) -> ! {
+    azos_sched::task_exit_with_code(note)
 }
 
 /// Whether this user-fault report prints; prints the suppressed count first

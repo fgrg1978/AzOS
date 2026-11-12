@@ -1871,12 +1871,13 @@ fn sys_wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
         };
         if got > 0 {
             // A child a signal ended is reported killed by it
-            // (`WIFSIGNALED`), as Linux does; its native code stays 128 + n
-            // for native waiters.
+            // (`WIFSIGNALED`), as Linux does: by the signal recorded at its
+            // end, or by the one its exit note maps to.
             let killed = if cfg!(feature = "linux-wait-exited-canary") { None } else { sigst::take_killed(got as u32) };
             let st = match killed {
                 Some(sig) => lx::wait_status_signalled(sig),
-                None => lx::wait_status(code),
+                None if cfg!(feature = "linux-wait-exited-canary") => lx::exit_status::wait_status(code & 0xff),
+                None => lx::exit_status::wait_status(code),
             };
             if status_ptr != 0 && !put_user(status_ptr, &st.to_le_bytes()) {
                 return neg(le::EFAULT);
@@ -2284,14 +2285,14 @@ fn get_user_words(ptr: u64, w: &mut [u64]) -> bool {
 
 /// End the current task's PROCESS as signal `s`'s default action does: the
 /// whole thread group goes (`exit_group`: the exit path stops every other
-/// member), exit code `128 + s`, and a Linux parent's `wait4` sees the
-/// child killed by `s`. At a return to user mode (a safe point: no lock is
-/// held).
+/// member), with the note of a stop it was asked for (`lx::stop`'s reason for
+/// `s`), and a Linux parent's `wait4` sees the child killed by `s`. At a
+/// return to user mode (a safe point: no lock is held).
 fn die_by_signal(s: u32) -> ! {
     let me = azos_sched::current_task_tid();
     let proc_id = azos_sched::current_proc_tid();
     azos_ipc::trace::trace_event(azos_ipc::trace::TRACE_SIGNAL, me, s, 0, 2);
-    azos_drv_sys::kprintln!("[SIGNAL] tid={} ended by signal {} (exit {})", me, s, 128 + s);
+    azos_drv_sys::kprintln!("[SIGNAL] tid={} ended by signal {}", me, s);
     // The entry is the process's: dropped by its last thread only, as
     // `exit_group` drops it.
     if azos_sched::group::live_members(proc_id) <= 1 {
@@ -2300,7 +2301,9 @@ fn die_by_signal(s: u32) -> ! {
             p.tid = 0;
         }
     }
-    azos_sched::scheduler::task_exit_by_signal(128 + s as i32)
+    sigst::mark_current_signalled(s);
+    let note = azos_abi::exit_note::ExitNote::Stopped { forced: false, reason: lx::stop::reason_of(u64::from(s)) };
+    azos_sched::task_exit_with_code(note.code())
 }
 
 /// `rt_sigreturn()`: the frame at the user stack pointer (where the handler

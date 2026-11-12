@@ -107,7 +107,7 @@ pub trait Frame {
     fn skip_syscall(&mut self);
 
     /// The exit status a user-mode exception that is not a page fault is
-    /// killed with (`128 + signal`): the ISA's cause decode. `None`: not a
+    /// killed with (an `azos_abi::exit_note` code): the ISA's cause decode. `None`: not a
     /// task's fault, fatal even from user mode (x86_64's #DF and #MC,
     /// aarch64's SError and FIQ).
     fn user_kill_status(&self) -> Option<i32>;
@@ -169,7 +169,7 @@ pub enum Disposition {
     /// Fatal whoever caused it.
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     Fatal,
-    /// Kill the current task with this exit status (`128 + signal`).
+    /// Kill the current task with this exit note (`azos_abi::exit_note` code).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     Kill(i32),
 }
