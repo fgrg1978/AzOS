@@ -49,10 +49,16 @@ fn hello(nonce: u64, cookie: Option<&[u8]>, key: &[u8; 32]) -> Vec<u8> {
     put_header(&Header::new(Kind::Hello, 0, nonce, A, 9), &mut f);
     f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&msg[..n]);
     if let Some(c) = cookie {
-        let m = mac2(key, c, &f[..HEADER_BYTES], &f[HEADER_BYTES..HEADER_BYTES + n]);
-        f[HEADER_BYTES + n..].copy_from_slice(&m);
+        sign(&mut f, c, key);
     }
     f
+}
+
+/// Make the mac2 of the Hello `f` with `cookie` under `key`.
+fn sign(f: &mut [u8], cookie: &[u8], key: &[u8; 32]) {
+    let n = f.len() - MAC2_BYTES;
+    let m = mac2(key, cookie, &f[..HEADER_BYTES], &f[HEADER_BYTES..n]);
+    f[n..].copy_from_slice(&m);
 }
 
 fn a_key() -> [u8; 32] {
@@ -218,13 +224,38 @@ fn a_cookie_read_off_the_link_is_of_no_use_without_the_peers_key() {
     let c = cookie_of(&mut w);
     let mine = pair_key(&sk(C), &pk(B)).unwrap();
     let mut forged = junk(200);
-    let n = forged.len() - MAC2_BYTES;
-    let m = mac2(&mine, &c, &forged[..HEADER_BYTES], &forged[HEADER_BYTES..n]);
-    forged[n..].copy_from_slice(&m);
+    sign(&mut forged, &c, &mine);
     let before = ents(&w);
     to_b_from(&mut w, &addr(A), &forged);
     assert_eq!(kinds(&from_b(&mut w)), [Kind::CookieReply]);
     assert_eq!(ents(&w), before, "no key agreement for a forged mac2");
+}
+
+/// **A key agreement that fails behind a valid mac2 is charged to the peer it
+/// names**, since only that peer can make one: under load, node 1's Hello with a
+/// proven cookie and a broken Noise message runs one key agreement and fails;
+/// node 1's next Hello waits for the `rto` of that window, and is answered after.
+///
+/// **Canary** (`rpc-cookie-charge-canary`): the failure is not charged; the next
+/// Hello is answered at once.
+#[test]
+fn a_failure_behind_a_valid_mac2_is_charged_to_its_peer() {
+    let mut w = World::new();
+    load_b(&mut w, &ELSEWHERE, 10);
+    to_b_from(&mut w, &addr(A), &hello(100, None, &a_key()));
+    let c = cookie_of(&mut w);
+    let mut broken = hello(101, None, &a_key());
+    broken[HEADER_BYTES + 40] ^= 1;
+    sign(&mut broken, &c, &a_key());
+    let n = ents(&w);
+    to_b_from(&mut w, &addr(A), &broken);
+    assert_eq!(ents(&w), n + 1, "a proven Hello reaches the key agreement");
+    assert!(from_b(&mut w).is_empty(), "and fails it");
+    to_b_from(&mut w, &addr(A), &hello(102, Some(&c), &a_key()));
+    assert!(from_b(&mut w).is_empty(), "node 1 waits for the window");
+    w.advance(110 * MS);
+    to_b_from(&mut w, &addr(A), &hello(102, Some(&c), &a_key()));
+    assert_eq!(kinds(&from_b(&mut w)), [Kind::HelloAck]);
 }
 
 /// The nonce of node 1's last Hello and the mac2 it ended in.

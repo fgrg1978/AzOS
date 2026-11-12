@@ -618,7 +618,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             self.dh_fail_n = self.dh_fail_n.saturating_add(1);
             // Only the holder of the peer's key makes a valid mac2, so a failure
             // behind one is charged to the peer it names.
-            if vouched {
+            if vouched && !cfg!(feature = "rpc-cookie-charge-canary") {
                 let i = self.floor_slot(h.node);
                 self.floors[i].dh_ns = now.max(1);
             }

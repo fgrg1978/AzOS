@@ -38,6 +38,7 @@ rpc-cookie-always-canary = ["azos_rpc/rpc-cookie-always-canary"]
 rpc-cookie-key-canary = ["azos_rpc/rpc-cookie-key-canary"]
 rpc-cookie-tag-canary = ["azos_rpc/rpc-cookie-tag-canary"]
 rpc-cookie-off-canary = ["azos_rpc/rpc-cookie-off-canary"]
+rpc-cookie-charge-canary = ["azos_rpc/rpc-cookie-charge-canary"]
 
 [profile.release]
 overflow-checks = true

@@ -13410,7 +13410,7 @@ host_job host_canary_row "rpc: warrant record seq canary" rpc-tests rpc-warrant-
 # rpc-cookie-*-canary: the cookie a node under load answers a Hello with (RPC_COOKIE) loses
 # one property: a valid mac2 still gets a cookie; the address, the rotation period or the
 # pair key is left out of it; the dialer skips the reply's tag; the node is always under
-# load; the option is not read.
+# load; the option is not read; a failure behind a valid mac2 is not charged to its peer.
 host_job host_canary_row "rpc: cookie flood canary" rpc-tests rpc-cookie-starve-canary \
     a_flood_of_forged_hellos_does_not_starve_a_genuine_peer
 host_job host_canary_row "rpc: no cookie budget canary" rpc-tests rpc-hello-rate-canary \
@@ -13427,6 +13427,8 @@ host_job host_canary_row "rpc: cookie reply tag canary" rpc-tests rpc-cookie-tag
     a_dialer_takes_a_cookie_only_from_the_node_it_dials
 host_job host_canary_row "rpc: cookie off canary" rpc-tests rpc-cookie-off-canary \
     without_the_cookie_none_is_sent_or_taken
+host_job host_canary_row "rpc: cookie failure charge canary" rpc-tests rpc-cookie-charge-canary \
+    a_failure_behind_a_valid_mac2_is_charged_to_its_peer
 # FAT32 below the root (fs-tests `subdirs`, `power_cut::subdirs_cut`): the entry
 # cache that ignores the directory answers a file of the same name in another
 # one; a rename across directories as two plain writes can leave both names on
