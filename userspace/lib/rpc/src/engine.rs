@@ -502,7 +502,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         cfg!(feature = "rpc-cookie-always-canary")
             || self.dh_fail_n >= DH_FAIL_BUDGET
             || self.dh_n >= self.cfg.cookie_load
-            || (self.load_ns != 0 && now.saturating_sub(self.load_ns) < self.cfg.rto_ns)
+            || (self.load_ns != 0 && now.saturating_sub(self.load_ns) < self.cfg.rto_ns && !cfg!(feature = "rpc-cookie-hysteresis-canary"))
     }
 
     /// A Hello arrived from `src` (`frame`: its header `h` and its body): answer

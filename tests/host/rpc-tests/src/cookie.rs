@@ -114,7 +114,9 @@ fn both_up(w: &World) -> bool {
 /// session. The flood goes on for three more windows and costs no key agreement.
 ///
 /// **Canary** (`rpc-cookie-starve-canary`): a Hello is answered with a cookie
-/// under load whatever its mac2; node 1 gets no session.
+/// under load whatever its mac2; node 1 gets no session. (`rpc-cookie-hysteresis-canary`):
+/// the node leaves the load when the window ends; the flood costs four key
+/// agreements more in each window.
 #[test]
 fn a_flood_of_forged_hellos_does_not_starve_a_genuine_peer() {
     let mut w = no_mac1(|_| {});

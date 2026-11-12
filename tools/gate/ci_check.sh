@@ -13410,7 +13410,8 @@ host_job host_canary_row "rpc: warrant record seq canary" rpc-tests rpc-warrant-
 # rpc-cookie-*-canary: the cookie a node under load answers a Hello with (RPC_COOKIE) loses
 # one property: a valid mac2 still gets a cookie; the address, the rotation period or the
 # pair key is left out of it; the dialer skips the reply's tag; the node is always under
-# load; the option is not read; a failure behind a valid mac2 is not charged to its peer.
+# load, or leaves the load when its window ends; the option is not read; a failure behind a
+# valid mac2 is not charged to its peer.
 host_job host_canary_row "rpc: cookie flood canary" rpc-tests rpc-cookie-starve-canary \
     a_flood_of_forged_hellos_does_not_starve_a_genuine_peer
 host_job host_canary_row "rpc: no cookie budget canary" rpc-tests rpc-hello-rate-canary \
@@ -13429,6 +13430,8 @@ host_job host_canary_row "rpc: cookie off canary" rpc-tests rpc-cookie-off-canar
     without_the_cookie_none_is_sent_or_taken
 host_job host_canary_row "rpc: cookie failure charge canary" rpc-tests rpc-cookie-charge-canary \
     a_failure_behind_a_valid_mac2_is_charged_to_its_peer
+host_job host_canary_row "rpc: cookie hysteresis canary" rpc-tests rpc-cookie-hysteresis-canary \
+    a_flood_of_forged_hellos_does_not_starve_a_genuine_peer
 host_job host_canary_row "rpc: cookie over mac1 canary" rpc-tests rpc-cookie-starve-canary \
     with_mac1_a_dialer_under_load_gets_through_with_its_cookie
 # rpc-hello-mac1-*-canary: the mac1 every Hello carries (RPC_HELLO_MAC1) is not checked, a
