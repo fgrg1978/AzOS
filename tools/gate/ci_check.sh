@@ -12884,6 +12884,41 @@ host_job host_canary_row "nicq: blind stack canary" net-tests nic-queue-blind-ca
 # fail. The kick of a taken queue shares one doorbell and announces a stamped
 # frame at once; each canary takes one of the two away and the test, alone,
 # must go red.
+# The motor PID re-baselines after a gap longer than PID_MAX_DT_MS instead of
+# integrating it (motor_pid.rs, drivers-tests motor_pid_tick_bounds).
+host_job host_canary_row "motor pid: gap integrated canary" drivers-tests pid-no-rebaseline-canary \
+    a_gap_past_the_maximum_does_not_jump_the_motor
+host_job host_canary_row "motor pid: gap baseline canary" drivers-tests pid-no-rebaseline-canary \
+    a_gap_past_the_maximum_takes_its_reading_as_the_new_baseline
+host_job host_canary_row "motor pid: regular interval canary" drivers-tests pid-no-rebaseline-canary \
+    an_interval_up_to_the_maximum_is_regulated_as_before
+# The limit is the Kconfig int PID_MAX_DT_MS: the host suites run with its
+# default, which is also the literal the file had, so these rows set 250.
+pid_max_dt_cfg() { # pid_max_dt_cfg <file>
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    echo 'CONFIG_PID_MAX_DT_MS=250' >>"$1"
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) && grep -q '^CONFIG_PID_MAX_DT_MS=250$' "$1"
+}
+pid_max_dt_row() { # <label>
+    local out cfg="$AZOS_OUT/build/pid-max-dt-host.config"
+    ci_tier_skips "$1" && return 0
+    printf "  %-26s" "${1}..."
+    pid_max_dt_cfg "$cfg" || { bad; echo "      $cfg lost PID_MAX_DT_MS"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/drivers-tests-pid" \
+        host_cargo out "${REPO_ROOT}/tests/host/drivers-tests" test --release -- motor_pid_tick_bounds
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+pid_max_dt_canary_row() { # <label> <feature> <test fn>
+    local cfg="$AZOS_OUT/build/pid-max-dt-host-canary.config"
+    ci_tier_skips "$1" && return 0
+    pid_max_dt_cfg "$cfg" || { printf "  %-26s" "${1}..."; bad; echo "      $cfg lost PID_MAX_DT_MS"; return; }
+    KCONFIG_CONFIG="$cfg" host_canary_row "$1" tests/host/drivers-tests "$2" "$3"
+}
+host_job pid_max_dt_row "motor pid: PID_MAX_DT_MS from Kconfig"
+host_job pid_max_dt_canary_row "motor pid: fixed limit canary" pid-max-dt-fixed-canary max_dt_is_the_configured_one
 host_job host_canary_row "net queue: unplugged NIC batch canary" drivers-tests net-queue-gated-end,net-queue-no-slot-reset a_pass_closes_the_batches_it_opened_on_a_nic_that_was_unplugged_meanwhile
 host_job host_canary_row "net queue: replugged NIC canary" drivers-tests net-queue-no-slot-reset a_replugged_usb_nic_does_not_inherit_the_batch_of_the_one_before
 host_job host_canary_row "net queue: batch end canary" drivers-tests net-queue-no-end-ring a_lone_frame_rings_at_once_a_batched_one_at_the_end_and_flush_does_not_wait

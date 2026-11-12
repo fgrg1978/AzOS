@@ -2313,6 +2313,91 @@ mod motor_pid_tick_bounds {
                    "same timestamp must short-circuit before the divide");
     }
 
+    /// Timer ticks in `ms` milliseconds.
+    fn ms(ms: u64) -> u64 {
+        super::clint::TIMER_FREQ / 1000 * ms
+    }
+
+    /// **A loop that did not run for longer than `MAX_DT_MS` re-baselines.**
+    /// The integral term sees `Ki * error * dt`: over a gap of seconds that is
+    /// a saturated integral from one step, and the motor jumps to full output
+    /// that the next regular ticks keep. Here the gain is picked so that a
+    /// regular 10 ms tick adds nothing visible and a 5 s gap adds 381 percent.
+    ///
+    /// The gap's own tick commands nothing, and the regular tick after it
+    /// starts from a cleared integral, as the first tick after init does.
+    ///
+    /// **Canary.** `pid-no-rebaseline-canary`: the gap is integrated like any
+    /// other interval and the output goes to +100.
+    #[test]
+    fn a_gap_past_the_maximum_does_not_jump_the_motor() {
+        let _g = begin();
+        motor_pid_set_gains(0, 100_000, 0);
+        motor_pid_set_target(50, 50);
+        let t0 = 1_000_000u64;
+        assert_eq!(motor_pid_tick(0, 0, t0), (0, 0));
+        assert_eq!(motor_pid_tick(0, 0, t0 + ms(10)), (0, 0), "a regular tick adds almost nothing");
+        let gap = t0 + ms(10) + ms(MAX_DT_MS + 4_000);
+        assert_eq!(motor_pid_tick(0, 0, gap), (0, 0), "the gap commands nothing");
+        assert_eq!(motor_pid_tick(0, 0, gap + ms(10)), (0, 0), "and leaves no integral behind");
+    }
+
+    /// **The gap's reading is the new baseline**, and the controller regulates
+    /// again at the next regular tick. The wheel turned 1 000 000 ticks during
+    /// the gap: if that were taken as one interval's travel, the next tick's
+    /// velocity would be absurd and the output reversed.
+    ///
+    /// **Canary.** `pid-no-rebaseline-canary`: the gap tick commands -100.
+    #[test]
+    fn a_gap_past_the_maximum_takes_its_reading_as_the_new_baseline() {
+        let _g = begin();
+        motor_pid_set_gains(1, 0, 0);
+        motor_pid_set_target(50, 50);
+        let t0 = 1_000_000u64;
+        assert_eq!(motor_pid_tick(0, 0, t0), (0, 0));
+        let gap = t0 + ms(MAX_DT_MS + 4_000);
+        assert_eq!(motor_pid_tick(1_000_000, 1_000_000, gap), (0, 0));
+        assert_eq!(motor_pid_tick(1_000_000, 1_000_000, gap + ms(10)), (50, 50), "standing still, 50 short of the target");
+        assert_eq!(motor_pid_tick(1_000_005, 1_000_005, gap + ms(20)), (-100, -100),
+                   "500 ticks/s measured over 10 ms is real motion again, 450 over the target");
+    }
+
+    /// **A normal interval behaves as it did**, up to and including
+    /// `MAX_DT_MS`; the first millisecond past it is a gap. Both sides of the
+    /// boundary, so neither a constant that is too small nor one that is too
+    /// large passes.
+    #[test]
+    fn an_interval_up_to_the_maximum_is_regulated_as_before() {
+        let _g = begin();
+        motor_pid_set_gains(1, 0, 0);
+        motor_pid_set_target(50, 50);
+        let t0 = 1_000_000u64;
+        assert_eq!(motor_pid_tick(0, 0, t0), (0, 0));
+        assert_eq!(motor_pid_tick(0, 0, t0 + ms(10)), (50, 50), "the nominal period");
+        let t1 = t0 + ms(10) + ms(MAX_DT_MS);
+        assert_eq!(motor_pid_tick(0, 0, t1), (50, 50), "exactly the maximum is still an interval");
+        assert_eq!(motor_pid_tick(0, 0, t1 + ms(MAX_DT_MS + 1)), (0, 0), "one millisecond more is a gap");
+        assert_eq!(motor_pid_tick(0, 0, t1 + ms(MAX_DT_MS + 1) + ms(10)), (50, 50), "and regulating resumes");
+    }
+
+    /// **The limit is the Kconfig one** (`PID_MAX_DT_MS`), not the literal the
+    /// file used to carry. The gate runs this with a value other than the
+    /// default.
+    ///
+    /// **Canary.** `pid-max-dt-fixed-canary`: the constant is 1 000.
+    #[test]
+    fn max_dt_is_the_configured_one() {
+        assert_eq!(MAX_DT_MS, azos_limits::PID_MAX_DT_MS as u64);
+        let _g = begin();
+        motor_pid_set_gains(1, 0, 0);
+        motor_pid_set_target(50, 50);
+        let t0 = 1_000_000u64;
+        assert_eq!(motor_pid_tick(0, 0, t0), (0, 0));
+        let at = ms(azos_limits::PID_MAX_DT_MS as u64);
+        assert_eq!(motor_pid_tick(0, 0, t0 + at), (50, 50));
+        assert_eq!(motor_pid_tick(0, 0, t0 + at + at + ms(1)), (0, 0));
+    }
+
     /// **Disabled means disabled**, and it is the first line of the function
     /// for a reason: `motor_pid_enable(false)` is how the RT task is put into
     /// open-loop, and a tick that still computed would fight the direct PWM

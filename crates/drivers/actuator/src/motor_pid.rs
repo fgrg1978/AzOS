@@ -63,15 +63,16 @@ pub const NUM_CHANNELS: usize = 2;
 /// and `kp * error` must not trap even for that combination.
 pub const ERROR_LIMIT: i64 = 1_000_000;
 
-/// Longest interval (ms) that still yields a usable velocity estimate.
+/// Longest interval (ms) that still yields a usable velocity estimate
+/// (Kconfig `PID_MAX_DT_MS`).
 ///
 /// Two consecutive ticks further apart than this tell us nothing about
 /// current wheel speed: the robot may have travelled anywhere in between.
 /// Rather than feed a meaningless derivative into the motors, the loop
-/// re-establishes its baseline and outputs zero for one cycle. The RT task
-/// calls at `PID_DT_MS` (10 ms), so this is 100x the nominal period —
-/// it fires on genuine loss of sync, not on jitter.
-pub const MAX_DT_MS: u64 = 1_000;
+/// re-establishes its baseline and outputs zero for one cycle.
+pub const MAX_DT_MS: u64 =
+    if cfg!(feature = "pid-max-dt-fixed-canary") { 1_000 } else { azos_limits::PID_MAX_DT_MS as u64 };
+const _: () = assert!(MAX_DT_MS >= PID_DT_MS as u64, "PID_MAX_DT_MS below PID_DT_MS");
 
 /// Index for left motor channel.
 pub const CH_LEFT: usize = 0;
@@ -344,6 +345,19 @@ pub fn motor_pid_tick(ticks_l: i64, ticks_r: i64, now: u64) -> (i32, i32) {
 
     // Avoid computation on zero-length interval.
     if dt_ms == 0 {
+        return (0, 0);
+    }
+
+    // A gap this long carries no velocity: the integral and the derivative
+    // would take it as one huge step. Start again from this reading.
+    if dt_ms as u64 > MAX_DT_MS && !cfg!(feature = "pid-no-rebaseline-canary") {
+        ts.prev_ticks_l = ticks_l;
+        ts.prev_ticks_r = ticks_r;
+        ts.prev_time = now;
+        drop(ts);
+        let mut pids = PID_CONTROLLERS.lock();
+        pids[CH_LEFT].reset();
+        pids[CH_RIGHT].reset();
         return (0, 0);
     }
 

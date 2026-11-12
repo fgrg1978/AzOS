@@ -10,6 +10,11 @@ publish = false
 # Board selection, forwarded by the kernel's own `vf2` / `k1`.
 vf2 = []
 k1  = []
+# Host-test canaries (drivers-tests includes motor_pid.rs); never enabled in a build.
+# A gap past MAX_DT_MS is not re-baselined.
+pid-no-rebaseline-canary = []
+# MAX_DT_MS is the default's literal, not the Kconfig value.
+pid-max-dt-fixed-canary = []
 
 [dependencies]
 azos_arch_api = { workspace = true }

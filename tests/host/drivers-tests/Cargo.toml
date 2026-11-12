@@ -120,3 +120,7 @@ ads1115-pipeline-canary = []
 ads1115-queue-canary = []
 # A refused rangefinder writes no decision record.
 rangefinder-record-canary = []
+# motor_pid.rs (pulled via #[path]): a gap past MAX_DT_MS is not re-baselined
+# (`a_gap_past_the_maximum_...` go red); MAX_DT_MS ignores Kconfig (`max_dt_is_...`).
+pid-no-rebaseline-canary = []
+pid-max-dt-fixed-canary = []

@@ -121,6 +121,22 @@ config PID_DT_MS
       board in the tree this value changes the init line and nothing else.
       The file used its own literal 10 before.
 
+config PID_MAX_DT_MS
+    int "Motor PID: longest gap (ms) between two ticks that still gives a velocity"
+    range 10 60000
+    default 1000
+    help
+      crates/drivers/actuator/src/motor_pid.rs, MAX_DT_MS: when the motor loop
+      has not run for longer than this, the interval says nothing about the
+      wheel speed (the robot may have moved anywhere in between), and an
+      integral and a derivative that saw one huge delta-T would command a jump.
+      The tick then takes its encoder reading and its time as the new
+      baseline, clears the integral and the derivative history, and commands
+      nothing for that step; the next regular tick regulates again. Below the
+      nominal period (PID_DT_MS) this would fire on every tick, so it must
+      stay above it. The default is 100 times the nominal period: it fires on
+      a loop that lost sync (a suspended task, a stalled timer), not on jitter.
+
 config ML_REPLY_TIMEOUT_US
     int "Behaviour engine: inference service reply budget (us)"
     range 2000 40000
