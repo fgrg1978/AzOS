@@ -18,19 +18,29 @@
 
 use crate::kprintln;
 
-/// The driver's sleep: block the caller until a TID wake or `deadline`
-/// (timebase ticks). Refused (`false`, the driver then spins) where a task
-/// cannot block: before the scheduler, with interrupts or preemption off.
-pub(crate) fn blk_block_until(deadline: u64) -> bool {
+/// What a sleep until `deadline` answers before it blocks: `Some(false)` where
+/// a task cannot block (before the scheduler, not a task, interrupts or
+/// preemption off), `Some(true)` when the deadline has passed, `None` to block.
+fn sleep_precheck(deadline: u64) -> Option<bool> {
     let tid = azos_sync::waitqueue::caller_tid();
     if tid == 0 || tid == u32::MAX
         || !azos_sync::preempt::irqs_enabled()
         || azos_sync::preempt::disabled()
     {
-        return false;
+        return Some(false);
     }
     if azos_drv_sys::timebase::now() >= deadline {
-        return true;
+        return Some(true);
+    }
+    None
+}
+
+/// The driver's sleep: block the caller until a TID wake or `deadline`
+/// (timebase ticks). Refused (`false`, the driver then spins) where a task
+/// cannot block ([`sleep_precheck`]).
+pub(crate) fn blk_block_until(deadline: u64) -> bool {
+    if let Some(r) = sleep_precheck(deadline) {
+        return r;
     }
     azos_sched::task_block(azos_sched::WaitReason::Timer(deadline));
     true
@@ -54,9 +64,12 @@ impl azos_sync::wait_seam::WaitSeam for KernelWait {
     fn block_until(deadline: u64) -> bool {
         blk_block_until(deadline)
     }
-    /// A wait a kill ends: the network's. `task_block_killable` refuses where
-    /// the task cannot block.
+    /// A wait a kill ends: the network's. Refused where [`blk_block_until`]
+    /// is, and for a task with a forced stop pending.
     fn block_until_killable(deadline: u64) -> bool {
+        if let Some(r) = sleep_precheck(deadline) {
+            return r;
+        }
         azos_sched::task_block_killable(azos_sched::WaitReason::Timer(deadline))
             != azos_sched::BlockOutcome::Refused
     }

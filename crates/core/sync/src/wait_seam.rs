@@ -36,11 +36,13 @@ pub trait WaitSeam {
     /// The calling task's id, 0 when the caller is not a task.
     fn current() -> u32;
     /// Block the caller until a [`wake`](WaitSeam::wake) of its id or the
-    /// absolute `deadline_ticks`. `false` where a task cannot block (before
-    /// the scheduler, interrupts or preemption off): the caller then spins.
+    /// absolute `deadline_ticks`; `true` at once when the deadline has
+    /// passed. `false` (refused, nothing slept) where a task cannot block:
+    /// before the scheduler, not a task, interrupts or preemption off. The
+    /// caller then spins or polls.
     fn block_until(deadline_ticks: u64) -> bool;
-    /// [`block_until`](WaitSeam::block_until) for a wait a kill may end;
-    /// `false` when the block was refused.
+    /// [`block_until`](WaitSeam::block_until) for a wait a kill may end: the
+    /// same answers, and also `false` for a task with a forced stop pending.
     fn block_until_killable(deadline_ticks: u64) -> bool;
     /// Wake task `tid` if it is blocked on a timer; when it has not blocked
     /// yet, leave a stamp so its next block returns at once. Interrupt-safe.
