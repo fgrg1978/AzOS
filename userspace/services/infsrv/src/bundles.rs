@@ -52,7 +52,7 @@ pub fn load_all(broker: &mut Broker, arena: &mut Arena<'_>) {
         path[5..5 + n].copy_from_slice(&name[..n]);
         let label = &path[5..5 + n];
 
-        let h = sys::open_root(&path[..5 + n + 1], 0);
+        let h = sys::open_root(&path[..5 + n + 1], sys::OpenFlags::READ);
         if h < 0 {
             Line::new(b"[infsrv] ").push(label).push(b": cannot be opened").print();
             continue;

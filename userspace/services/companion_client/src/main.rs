@@ -1372,7 +1372,7 @@ fn read_companion_addr() -> Option<([u8; 4], u16)> {
     // `close` take that handle: NODE_OPENAT, NODE_READ and
     // SYS_CAP_CLOSE, so this file and the companion-link socket cannot be
     // mistaken for each other by number.
-    let file = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), 0);
+    let file = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     if file < 0 { return None; }
     let mut buf = [0u8; 1024];
     let n = sys::read(file as u64, &mut buf);
@@ -1393,7 +1393,7 @@ fn read_companion_addr() -> Option<([u8; 4], u16)> {
 /// key is absent or unreadable, never longer, never under its 5 s floor.
 fn rekey_interval_from_config() -> u64 {
     use azos_crypto::secure_channel::rekey_interval_secs;
-    let file = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), 0);
+    let file = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     if file < 0 { return rekey_interval_secs(None); }
     let mut buf = [0u8; 1024];
     let n = sys::read(file as u64, &mut buf);

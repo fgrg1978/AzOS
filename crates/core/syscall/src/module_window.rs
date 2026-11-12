@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The module window of a Linux driver server: `SYS_MO_MAP` with
-//! [`MMAP_MAP_FIXED_NOREPLACE`] places anonymous memory at an exact address
+//! [`MMAP_MAP_EXACT`] places anonymous memory at an exact address
 //! inside it, and `DOMAIN_MODULE_MAP_X` refuses module text outside it.
 //!
 //! Kconfig `LX_MODULE_WINDOW_BASE` and `LX_MODULE_WINDOW_SIZE` say where it
@@ -21,7 +21,7 @@
 
 use azos_abi::error::Status;
 
-pub use azos_abi::syscall_nr::MMAP_MAP_FIXED_NOREPLACE;
+pub use crate::handlers::MMAP_MAP_EXACT;
 
 /// `[base, end)` of the window.
 pub const fn window() -> (usize, usize) {
@@ -47,7 +47,7 @@ pub fn caller_may_place() -> bool {
     }
 }
 
-/// `SYS_MO_MAP` with [`MMAP_MAP_FIXED_NOREPLACE`] in `user_pt`: `addr`, or
+/// `SYS_MO_MAP` with [`MMAP_MAP_EXACT`] in `user_pt`: `addr`, or
 /// `Refused` (`allowed` is false: the caller holds no module token),
 /// `Invalid` (not page-aligned, outside the window, `PROT_NONE`, or a page
 /// the kernel maps), `Exists` (a page of the range is mapped or held by a

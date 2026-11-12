@@ -74,7 +74,7 @@ impl Medium {
 }
 
 impl FileOps for Medium {
-    fn open_at(&self, _: &[u8], _: &[u8], _: u32) -> i64 { -1 }
+    fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { -1 }
     fn close(&self, _: i32) -> i64 { -1 }
     fn read(&self, _: i32, _: &mut [u8]) -> i64 { -1 }
     fn write(&self, _: i32, _: &[u8]) -> i64 { -1 }

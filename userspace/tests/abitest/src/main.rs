@@ -685,7 +685,7 @@ fn report_map_growth() {
     let pages = ASK_BYTES / sys::PAGE_SIZE;
     let mut granted = 0usize;
     while granted < pages
-        && sys::mmap(0, sys::PAGE_SIZE as u64, sys::PROT_READ | sys::PROT_WRITE, 0, sys::MAP_ANON_FD, 0) > 0
+        && sys::mmap(0, sys::PAGE_SIZE as u64, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0) > 0
     {
         granted += 1;
     }
@@ -885,7 +885,7 @@ fn check_paths_and_nul() {
     // ecall, so the kernel never scans past the literal.
     expect_eq(
         b"open(unterminated) -> E_INVAL from libsys",
-        sys::open_root(b"/fat/NOT_TERMINATED", 0),
+        sys::open_root(b"/fat/NOT_TERMINATED", sys::OpenFlags::READ),
         sys::E_INVAL,
     );
     expect_eq(
@@ -897,7 +897,7 @@ fn check_paths_and_nul() {
     // A properly terminated path reaches the kernel and gets a kernel answer
     // (not E_INVAL). Asserting a *missing* file keeps this independent of
     // whether a FAT32 image is attached — `qemu-smp` has no disk.
-    let rc = sys::open_root(sys::cstr!(b"/definitely/not/here"), 0);
+    let rc = sys::open_root(sys::cstr!(b"/definitely/not/here"), sys::OpenFlags::READ);
     expect_true(
         b"open(cstr!, missing) reaches kernel, fails there",
         rc < 0 && rc != sys::E_INVAL,
@@ -2236,7 +2236,7 @@ extern "C" fn t_tables(_z: u64, _stack: u64, _arg: u64) -> ! {
     if sys::read(h as u64, &mut b) == 1 {
         T_READ_OK.store(1, AO::Release);
     }
-    let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), 0);
+    let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     T_OPENED.store(if f >= 0 { f as u32 } else { 0 }, AO::Release);
     T_TID.store(sys::getpid() as u32, AO::Release);
     let _ = sys::futex_wake(&T_TID, 1);
@@ -2421,7 +2421,7 @@ fn check_threads() {
         out(b"\n");
     }
     // 3. One capability table, one descriptor table.
-    let h = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), 0);
+    let h = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     expect_true(b"threads: open a file for the thread", h >= 0);
     T_HANDLE.store(if h >= 0 { h as u32 } else { 0 }, AO::Release);
     T_READ_OK.store(0, AO::Relaxed);
@@ -2704,7 +2704,7 @@ fn check_rodata_not_executable() {
 /// nothing (a store faults). Canary `mmap-prot-canary`: every mapping is
 /// read-write again and these checks fail.
 fn check_mmap_prot() {
-    let ro = sys::mmap(0, 4096, sys::PROT_READ, 0, sys::MAP_ANON_FD, 0);
+    let ro = sys::mmap(0, 4096, sys::Prot::READ, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
     expect_true(b"mprot: mmap(PROT_READ)", ro > 0);
     if ro <= 0 { return; }
     // The store faults in a child that maps the same protection, as the
@@ -2715,19 +2715,19 @@ fn check_mmap_prot() {
     };
     expect_eq(b"mprot: a store to PROT_READ memory faults (fault segv)", store(b"mmap-ro") as isize, azos_abi::exit_note::code::FAULT_SEGV as isize);
     expect_eq(b"mprot: PROT_READ memory reads zero", unsafe { core::ptr::read_volatile(ro as *const u8) } as isize, 0);
-    let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), 0);
+    let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     let r = if f >= 0 {
         sys::read(f as u64, unsafe { core::slice::from_raw_parts_mut(ro as *mut u8, 4) })
     } else { 0 };
     if f >= 0 { sys::close(f as u64); }
     expect_true(b"mprot: a read() into PROT_READ memory is refused", f >= 0 && r < 0);
-    let rw = sys::mmap(0, 4096, sys::PROT_READ | sys::PROT_WRITE, 0, sys::MAP_ANON_FD, 0);
+    let rw = sys::mmap(0, 4096, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
     let ok = rw > 0 && unsafe {
         core::ptr::write_volatile(rw as *mut u8, 9);
         core::ptr::read_volatile(rw as *const u8) == 9
     };
     expect_true(b"mprot: PROT_READ|PROT_WRITE memory takes stores", ok);
-    let none = sys::mmap(0, 4096, 0, 0, sys::MAP_ANON_FD, 0);
+    let none = sys::mmap(0, 4096, sys::Prot::NONE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
     expect_true(b"mprot: mmap(PROT_NONE) reserves", none > 0);
     if none > 0 {
         expect_eq(b"mprot: a store to PROT_NONE memory faults (fault segv)", store(b"mmap-none") as isize, azos_abi::exit_note::code::FAULT_SEGV as isize);
@@ -3376,7 +3376,7 @@ fn check_fd_quota() {
     let mut fds = [-1isize; LIMIT + 2];
     let mut held = 0usize;
     for i in 0..LIMIT + 2 {
-        let fd = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), 0);
+        let fd = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
         fds[i] = fd;
         if fd < 0 { break; }
         held += 1;
@@ -3391,7 +3391,7 @@ fn check_fd_quota() {
     if held > 0 {
         expect_eq(b"closing a file returns its slot to the quota",
                   sys::close(fds[0] as u64), 0);
-        let again = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), 0);
+        let again = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
         expect_true(b"after a close, the task may open once more", again >= 0);
         if again >= 0 { sys::close(again as u64); }
         for i in 1..held { sys::close(fds[i] as u64); }
@@ -3505,7 +3505,7 @@ fn check_close_names_one_object() {
     let mut files = [-1isize; FILES];
     let mut pair = (-1isize, -1isize, -1isize); // (file, socket, shared index)
     for f in files.iter_mut() {
-        let h = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), 0);
+        let h = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
         if h < 0 {
             break;
         }

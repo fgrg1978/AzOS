@@ -48,7 +48,7 @@ fn the_native_api_has_no_open_by_path() {
     }
     assert!(!code(ABI).iter().any(|l| l.contains("DOMAIN_OPEN")), "the op list still has DOMAIN_OPEN");
     assert!(!code(SECCOMP).iter().any(|l| l.contains("DOMAIN_OPEN")), "a profile still lists DOMAIN_OPEN");
-    assert!(lib.iter().any(|l| l.contains("pub fn open_at(dir: u32, rel: &[u8], flags: u64)")));
+    assert!(lib.iter().any(|l| l.contains("pub fn open_at(dir: u32, rel: &[u8], flags: OpenFlags)")));
     assert!(lib.iter().any(|l| l.contains("invoke_abi::NODE_OPENAT")));
     // The handle the open goes through is the caller's directory, never the
     // domain's self handle.

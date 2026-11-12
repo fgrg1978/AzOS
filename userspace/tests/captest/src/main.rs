@@ -700,7 +700,7 @@ pub extern "C" fn _start() -> ! {
         const E_CAPPERMS: isize = -(sys::Status::CapPerms as isize);
         const E_INVAL: isize = -(sys::Status::Invalid as isize);
 
-        let f = sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), 0);
+        let f = sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::READ);
         report(b"file_open_typed(HELLO.TXT, O_RDONLY)", f >= 0, f);
         if f >= 0 {
             let c = f as u32;
@@ -716,8 +716,8 @@ pub extern "C" fn _start() -> ! {
                          sys::file_read_typed(c, &mut buf), E_CAPSTALE);
             expect_errno(b"close_typed twice [stale]", sys::close_typed(c), E_CAPSTALE);
         }
-        expect_errno(b"file_open_typed access mode 3",
-                     sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), 3), E_INVAL);
+        expect_errno(b"file_open_typed with neither READ nor WRITE",
+                     sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::CREATE), E_INVAL);
         let mut scratch = [0u8; 4];
         // Handle 0 names no kind at all: `SYS_INVOKE` refuses it as a malformed
         // call (Invalid, as `send_typed(0)` in abitest), not as a stale slot.
@@ -753,7 +753,7 @@ pub extern "C" fn _start() -> ! {
         let mut short = [0u8; 47];
         expect_errno(b"statfs(short buffer) -> -EINVAL", rc(sys::statfs_at(root, sys::cstr!(b"fat"), &mut short)), E_INVAL);
 
-        let f = sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), 0);
+        let f = sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::READ);
         if f >= 0 {
             expect_errno(b"fsync_typed(READ-only file cap) -> 0", sys::fsync_typed(f as u32), 0);
             let _ = sys::close_typed(f as u32);
@@ -818,9 +818,8 @@ pub extern "C" fn _start() -> ! {
                      rc(sys::unlink_at(root, sys::cstr!(b"fat/NOSUCH.TXT"))), E_NOENT);
         expect_errno(b"rename(/fat/NOSUCH.TXT -> /fat/NEWNAME.TXT) -> -ENOENT [real errno]",
                      rc(sys::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/NEWNAME.TXT"))), E_NOENT);
-        // O_WRONLY | O_CREAT = 0x41.
-        let hf = sys::open_root(sys::cstr!(b"/fat/HERMF.TXT"), 0x41);
-        report(b"file_open_typed(/fat/HERMF.TXT, O_CREAT) [tree /fat]", hf >= 0, hf);
+        let hf = sys::open_root(sys::cstr!(b"/fat/HERMF.TXT"), sys::OpenFlags::WRITE | sys::OpenFlags::CREATE);
+        report(b"file_open_typed(/fat/HERMF.TXT, CREATE) [tree /fat]", hf >= 0, hf);
         if hf >= 0 {
             expect_errno(b"file_write_typed(HERMF.TXT, 1 byte)", sys::file_write_typed(hf as u32, b"x"), 1);
             expect_errno(b"close_typed(HERMF.TXT)", sys::close_typed(hf as u32), 0);
@@ -1156,7 +1155,7 @@ pub extern "C" fn _start() -> ! {
     // like the guard failing -- worth stating here because passing 0 cost an
     // investigation into a kernel bug that did not exist.
     const MAP_ANON_FD: u64 = u64::MAX;
-    let p = sys::mmap(0, 4096, sys::PROT_READ | sys::PROT_WRITE, 0, MAP_ANON_FD, 0);
+    let p = sys::mmap(0, 4096, sys::Prot::READ_WRITE, sys::MapFlags::NONE, MAP_ANON_FD, 0);
     if p > 0 {
         let rc = sys::munmap(p as u64, 4096);
         report(b"a task can still unmap its OWN page", rc >= 0, rc);

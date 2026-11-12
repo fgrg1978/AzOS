@@ -230,8 +230,8 @@ pub trait Node {
 
 #[azos_interface(id = 0x4449_5220, level = 1)]
 pub trait Dir {
-    /// Open the name `name` with `flags` (`O_*`): the file's capability,
-    /// `READ` and `WRITE` as the access mode asks. Needs `READ` on the
+    /// Open the name `name` with `flags` (`azos_abi::fs::OpenFlags`): the
+    /// file's capability, `READ` and `WRITE` as the flags ask. Needs `READ` on the
     /// directory; an open that changes the tree also needs write authority
     /// over it. The first `floor` components of `name` are the directory the
     /// caller's authority is rooted at: a symlink met below it that leads out of

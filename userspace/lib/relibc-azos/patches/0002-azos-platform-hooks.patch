@@ -15,7 +15,7 @@ diff --git a/Cargo.lock b/Cargo.lock
 index 7fed717..d56aaeb 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -26,6 +26,49 @@ version = "1.5.1"
+@@ -26,6 +26,61 @@ version = "1.5.1"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
  
@@ -49,6 +49,10 @@ index 7fed717..d56aaeb 100644
 +]
 +
 +[[package]]
++name = "azos_image"
++version = "0.1.0"
++
++[[package]]
 +name = "azos_libsys"
 +version = "0.1.0"
 +dependencies = [
@@ -59,18 +63,27 @@ index 7fed717..d56aaeb 100644
 +]
 +
 +[[package]]
++name = "azos_linux_abi"
++version = "0.1.0"
++dependencies = [
++ "azos_abi",
++ "azos_image",
++]
++
++[[package]]
 +name = "azos_rings"
 +version = "0.1.0"
 +
  [[package]]
  name = "base64ct"
  version = "1.8.3"
-@@ -528,6 +571,8 @@ version = "0.2.5"
+@@ -528,6 +583,9 @@ version = "0.2.5"
  dependencies = [
   "argon2",
   "arrayvec",
 + "azos_abi",
 + "azos_libsys",
++ "azos_linux_abi",
   "base64ct",
   "bcrypt-pbkdf",
   "bitflags",
@@ -78,13 +91,14 @@ diff --git a/Cargo.toml b/Cargo.toml
 index e82c390..ac9f407 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -127,6 +127,10 @@ features = ["elf", "read_core"]
+@@ -127,6 +127,11 @@ features = ["elf", "read_core"]
  [target.'cfg(target_os = "linux")'.dependencies]
  sc = "0.2.7"
  
 +[target.'cfg(target_os = "azos")'.dependencies]
 +azos_abi = { path = "@AZOS_ROOT@/crates/core/abi" }
 +azos_libsys = { path = "@AZOS_ROOT@/crates/core/libsys" }
++azos_linux_abi = { path = "@AZOS_ROOT@/crates/core/linux-abi" }
 +
  [target.'cfg(target_os = "redox")'.dependencies]
  redox_syscall.workspace = true

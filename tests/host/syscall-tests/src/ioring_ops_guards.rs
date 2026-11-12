@@ -616,7 +616,7 @@ fn fd3_usable_by_caller() -> bool {
 }
 
 impl crate::file_ops::FileOps for RingDisk {
-    fn open_at(&self, _root: &[u8], _path: &[u8], _flags: u32) -> i64 { -1 }
+    fn open_at(&self, _root: &[u8], _path: &[u8], _flags: azos_abi::fs::OpenFlags) -> i64 { -1 }
     fn close(&self, _fd: i32) -> i64 { -1 }
     fn read(&self, fd: i32, dst: &mut [u8]) -> i64 {
         if fd != 3 || !fd3_usable_by_caller() { return -1; }

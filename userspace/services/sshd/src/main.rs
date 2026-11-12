@@ -178,10 +178,9 @@ const LISTEN_MS: u64 = 20;
 /// The directory a command starts in.
 const CWD: &[u8] = b"/fat";
 
-const O_WRONLY: u64 = 1;
-const O_CREAT: u64 = 0x40;
-const O_TRUNC: u64 = 0x200;
-const O_APPEND: u64 = 0x400;
+/// A log rewritten whole, and one appended to; both made when missing.
+const REWRITE: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREATE).union(sys::OpenFlags::TRUNCATE);
+const APPEND: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREATE).union(sys::OpenFlags::APPEND);
 
 fn put(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
@@ -191,7 +190,7 @@ fn put(line: &str) {
 
 /// A file, whole, up to `buf.len()` bytes. `Err` is the open's refusal.
 fn read_file(path: &[u8], buf: &mut [u8]) -> Result<usize, isize> {
-    let h = sys::open_root(path, 0);
+    let h = sys::open_root(path, sys::OpenFlags::READ);
     if h < 0 {
         return Err(h);
     }
@@ -210,7 +209,7 @@ fn read_file(path: &[u8], buf: &mut [u8]) -> Result<usize, isize> {
 
 /// The size of a file, counted up to `cap` bytes.
 fn file_len(path: &[u8], cap: usize) -> usize {
-    let h = sys::open_root(path, 0);
+    let h = sys::open_root(path, sys::OpenFlags::READ);
     if h < 0 {
         return 0;
     }
@@ -228,7 +227,7 @@ fn file_len(path: &[u8], cap: usize) -> usize {
 }
 
 /// Write `data` to `path` with `flags`. `Err` is the refusal.
-fn write_file(path: &[u8], flags: u64, data: &[u8]) -> Result<(), isize> {
+fn write_file(path: &[u8], flags: sys::OpenFlags, data: &[u8]) -> Result<(), isize> {
     let h = sys::open_root(path, flags);
     if h < 0 {
         return Err(h);
@@ -268,7 +267,7 @@ struct FatLog;
 
 impl policy::Volume for FatLog {
     fn append(&mut self, rec: &[u8]) -> bool {
-        write_file(AUTH_LOG, O_WRONLY | O_CREAT | O_APPEND, rec).is_ok()
+        write_file(AUTH_LOG, APPEND, rec).is_ok()
     }
 
     /// The full log becomes the `.OLD` file, and a new log starts. False if it
@@ -280,8 +279,8 @@ impl policy::Volume for FatLog {
             Ok(n) => n,
             Err(_) => return false,
         };
-        write_file(AUTH_LOG_OLD, O_WRONLY | O_CREAT | O_TRUNC, &old[..n]).is_ok()
-            && write_file(AUTH_LOG, O_WRONLY | O_CREAT | O_TRUNC, b"").is_ok()
+        write_file(AUTH_LOG_OLD, REWRITE, &old[..n]).is_ok()
+            && write_file(AUTH_LOG, REWRITE, b"").is_ok()
     }
 }
 
@@ -577,7 +576,7 @@ impl Spawner {
         out[dir.len()..dir.len() + n].copy_from_slice(&file[..n]);
         let len = dir.len() + n;
         out[len] = 0;
-        let h = sys::open_root(&out[..len + 1], 0);
+        let h = sys::open_root(&out[..len + 1], sys::OpenFlags::READ);
         if h < 0 {
             return Err("command not found");
         }

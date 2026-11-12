@@ -13,10 +13,6 @@ use azos_libsys as sys;
 // The tools' name buffer is the record the kernel writes.
 const _: () = assert!(NAME_MAX == sys::READDIR_NAME_BYTES);
 
-const O_WRONLY: u64 = 1;
-const O_CREAT: u64 = 0x40;
-const O_TRUNC: u64 = 0x200;
-const O_APPEND: u64 = 0x400;
 
 /// `STATFS` filesystem types (`azos_abi::syscall_nr::STATFS_BYTES`).
 const FS_FAT32: u32 = 1;
@@ -168,10 +164,10 @@ impl Host for Native {
 
     fn open(&mut self, path: &[u8], mode: Open) -> Result<u32, Error> {
         let flags = match mode {
-            Open::Read => 0,
-            Open::Truncate => O_WRONLY | O_CREAT | O_TRUNC,
-            Open::Append => O_WRONLY | O_CREAT | O_APPEND,
-            Open::Create => O_WRONLY | O_CREAT,
+            Open::Read => sys::OpenFlags::READ,
+            Open::Truncate => sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | sys::OpenFlags::TRUNCATE,
+            Open::Append => sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | sys::OpenFlags::APPEND,
+            Open::Create => sys::OpenFlags::WRITE | sys::OpenFlags::CREATE,
         };
         let mut nb = [0u8; PATH_MAX + 2];
         let rc = sys::open_at(self.root()?, below(path, &mut nb), flags);

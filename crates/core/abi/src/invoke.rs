@@ -427,12 +427,12 @@ pub const DOMAIN_SUP_GIVE_UP: u16 = op(CapKind::Domain, CLASS_CTL, 51);
 /// the handle, carrying WRITE when WRITE is asked.
 pub const DOMAIN_MMIO_MAP: u16 = op(CapKind::Domain, CLASS_DRIVER, 48);
 /// Change the protection of the caller's own pages: `w0` the page-aligned
-/// address, `w1` the length, `w2` the protection (`PROT_READ` 1, `PROT_WRITE`
-/// 2). `PROT_EXEC` is refused with `Denied`, and so is adding write to an
-/// executable page (W^X holds across the call). `PROT_NONE` frees the pages.
-/// It is the memory authority `SYS_MO_MAP` already grants, over the same
-/// range. `Invalid` for a misaligned or empty range, `NoMemory` for a page the
-/// caller does not own.
+/// address, `w1` the length, `w2` the protection ([`crate::mem::Prot`]).
+/// Adding write to an executable page is refused with `Denied` (W^X holds
+/// across the call). `Prot::NONE` frees the pages. It is the memory authority
+/// `SYS_MO_MAP` already grants, over the same range. `Invalid` for a
+/// misaligned or empty range or a bit `Prot` does not name, `NoMemory` for a
+/// page the caller does not own.
 pub const DOMAIN_MPROTECT: u16 = op(CapKind::Domain, CLASS_CTL, 49);
 /// Name the 32-bit word the calling thread's end clears and futex-wakes
 /// (`w0`, 4-aligned; 0 names none): what `SYS_THREAD_CREATE`'s `ctid` does for
@@ -521,20 +521,21 @@ pub const NODE_LISTEN: u16 = op(CapKind::Node, CLASS_NET, 14);
 /// Needs `READ` on the listener.
 pub const NODE_ACCEPT: u16 = op(CapKind::Node, CLASS_NET, 15);
 /// Open the NUL-terminated name `w0` beneath the directory the handle names
-/// (a `Cap<Dir>`: a `ty::FILE` tree handle) with `w1` the flags (`O_*`):
-/// returns a `ty::FILE` handle, `READ` for `O_RDONLY`, `WRITE` for `O_WRONLY`,
-/// both for `O_RDWR`. The name is relative and cannot leave the directory: an
+/// (a `Cap<Dir>`: a `ty::FILE` tree handle) with `w1` the flags
+/// ([`crate::fs::OpenFlags`]; no access bit, or a bit it does not name, is
+/// `-EINVAL`): returns a `ty::FILE` handle with the rights `READ` and `WRITE`
+/// ask for. The name is relative and cannot leave the directory: an
 /// absolute name, or a `..` that would climb above it, is refused. Needs
-/// `READ` on the directory. An open that changes the tree (a write mode,
-/// `O_CREAT` or `O_TRUNC`) also needs a held tree with `WRITE` that covers the
+/// `READ` on the directory. An open that changes the tree (`WRITE`,
+/// `CREATE` or `TRUNCATE`) also needs a held tree with `WRITE` that covers the
 /// result: the directory itself when it was granted with `WRITE`, otherwise
 /// another tree of the task's row (`CapPerms` when none does). Returns `-1`
 /// when the open fails, `CapKind` for a handle that is not a directory.
 pub const NODE_OPENAT: u16 = op(CapKind::Node, CLASS_FS_OPEN, 12);
 /// Map the file the handle names into the caller: `w0` the length, `w1` the
 /// byte offset into the file (a multiple of the page), `w2` the protection
-/// (`PROT_READ` 1, `PROT_WRITE` 2; never `PROT_EXEC`), `w3` the flags
-/// (`MAP_SHARED` 1 or `MAP_PRIVATE` 2). Returns the address. Needs `READ`, and
+/// ([`crate::mem::Prot`], not `NONE`), `w3` the flags (exactly one of
+/// `MapFlags::SHARED` and `MapFlags::PRIVATE`). Returns the address. Needs `READ`, and
 /// `WRITE` for a shared writable mapping. The pages are the file's page cache:
 /// a shared mapping maps the cache's own frames (every mapper sees every store,
 /// and the pages go back to the file at `munmap` and at [`NODE_FSYNC`]); a

@@ -32,6 +32,9 @@ sigreturn-pc-unbounded-canary = []
 # Gate canary: a negative word that names no native status passes through to
 # the Linux program again; `an_unmapped_native_word_is_refused_not_passed_through` fails.
 errno-passthrough-canary = []
+# Gate canary (N6): `O_APPEND` translates to the native `TRUNCATE`, so an
+# appending writer wipes the file; `append_maps_to_append` fails.
+append-maps-to-truncate-canary = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

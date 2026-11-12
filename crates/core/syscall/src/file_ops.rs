@@ -74,7 +74,7 @@ pub trait FileOps: Sync {
     ///
     /// There is no open by absolute path in this seam: a caller that has only
     /// a path has to name the directory it is relative to.
-    fn open_at(&self, root: &[u8], rel: &[u8], flags: u32) -> i64;
+    fn open_at(&self, root: &[u8], rel: &[u8], flags: azos_abi::fs::OpenFlags) -> i64;
 
     /// Close `fd`.
     fn close(&self, fd: i32) -> i64;

@@ -203,7 +203,7 @@ impl EndpointFs {
     /// Open `key` on the server: the capability it lent.
     fn open(link: &dyn Link, key: &InodeKey) -> Result<u32, FsErr> {
         let n = Self::name(link, name_of(key))?;
-        let lent = Self::served(DirClient::new(Via(link, None)).openat(n, 0, floor_of(key)))?;
+        let lent = Self::served(DirClient::new(Via(link, None)).openat(n, azos_abi::fs::OpenFlags::READ.bits() as u32, floor_of(key)))?;
         lent.get().map(|c| c.raw()).ok_or(FsErr::Io)
     }
 

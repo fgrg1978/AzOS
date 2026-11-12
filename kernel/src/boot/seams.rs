@@ -602,7 +602,7 @@ pub(crate) fn install_ring3_seams() {
         }
 
         impl azos_syscall::file_ops::FileOps for KernelFileOps {
-            fn open_at(&self, root: &[u8], rel: &[u8], flags: u32) -> i64 {
+            fn open_at(&self, root: &[u8], rel: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
                 // Quota BEFORE the open (fail fast), and again under the lock
                 // that allocates the slot (`fd_adopt` below).
                 if !fd_quota_available(&KERNEL_FD_TABLE.lock()) { return -1; }
@@ -614,7 +614,7 @@ pub(crate) fn install_ring3_seams() {
                 let mut scratch = azos_fs::ScratchFds::new();
                 let sfd = {
                     let _c = fd_canary_hold();
-                    azos_fs::vfs::vfs_open_at(&mut scratch, root, rel, flags)
+                    azos_fs::vfs::vfs_open_at(&mut scratch, root, rel, azos_fs::vfs::native_open_word(flags))
                 };
                 if sfd < 0 { return -1; }
                 let mut t = KERNEL_FD_TABLE.lock();

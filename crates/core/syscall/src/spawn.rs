@@ -109,7 +109,7 @@ pub(crate) fn read_image(ops: &dyn crate::file_ops::FileOps, path: &[u8], buf: &
     }
     let stamp = ops.content_stamp(path).filter(|s| s.size == size as u64);
     let known = stamp.as_ref().and_then(crate::image_cache::digest_for);
-    file.fd = ops.open_at(crate::file_ops::ROOT_DIR, crate::file_ops::rel_to_root(path), 0) as i32;
+    file.fd = ops.open_at(crate::file_ops::ROOT_DIR, crate::file_ops::rel_to_root(path), azos_abi::fs::OpenFlags::READ) as i32;
     if file.fd < 0 { return Err(-1); }
     let (hdr, chunk) = buf.split_at_mut(STREAM_HDR_BYTES);
     if let Some(digest) = known {

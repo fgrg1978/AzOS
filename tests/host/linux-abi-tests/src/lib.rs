@@ -172,9 +172,43 @@ mod tests {
         // On riscv64 0o40000 is O_DIRECT, which the personality refuses.
         assert!(open_flags(0o40000, Arch::Riscv64).is_none());
         let w = open_flags(1 | oflag::O_CREAT | oflag::O_TRUNC | oflag::O_CLOEXEC, Arch::Riscv64).unwrap();
-        assert_eq!(w.native, 1 | 0x40 | 0x200);
+        use azos_abi::fs::OpenFlags as F;
+        assert_eq!(w.native, F::WRITE | F::CREATE | F::TRUNCATE);
         assert!(open_flags(3, Arch::Riscv64).is_none());
         assert!(open_flags(oflag::O_CREAT | oflag::O_EXCL, Arch::Aarch64).is_none());
+    }
+
+    /// **The access mode and each change bit become exactly their native
+    /// bit**, on both ISAs, in every combination: `O_RDONLY` 0 is `READ`, 1
+    /// `WRITE`, 2 both; `O_CREAT`, `O_TRUNC`, `O_APPEND` set `CREATE`,
+    /// `TRUNCATE`, `APPEND` and nothing else; the rest of the Linux word
+    /// (`O_CLOEXEC`, `O_NONBLOCK`, `O_DIRECTORY`) reaches no native bit.
+    ///
+    /// **Canary** `append-maps-to-truncate-canary`: `O_APPEND` translates to
+    /// `TRUNCATE`, so an appending writer would wipe the file.
+    #[test]
+    fn append_maps_to_append() {
+        use azos_abi::fs::OpenFlags as F;
+        for arch in [Arch::Riscv64, Arch::Aarch64] {
+            for (mode, access) in [(0, F::READ), (1, F::WRITE), (2, F::READ_WRITE)] {
+                for bits in 0..8u64 {
+                    let pick = |i: u64, linux: u64| if bits & 1 << i != 0 { linux } else { 0 };
+                    let linux = mode | pick(0, oflag::O_CREAT) | pick(1, oflag::O_TRUNC) | pick(2, oflag::O_APPEND);
+                    let extra = oflag::O_CLOEXEC | oflag::O_NONBLOCK | oflag::o_directory(arch);
+                    let req = open_flags(linux | extra, arch).expect("a flag word the personality takes");
+                    let mut want = access;
+                    for (i, b) in [(0, F::CREATE), (1, F::TRUNCATE), (2, F::APPEND)] {
+                        if bits & 1 << i != 0 {
+                            want = want | b;
+                        }
+                    }
+                    assert_eq!(req.native, want, "{arch:?} {linux:#o}");
+                    assert_eq!(req.native.contains(F::APPEND), linux & oflag::O_APPEND != 0, "O_APPEND <-> APPEND");
+                    assert_eq!(req.native.contains(F::TRUNCATE), linux & oflag::O_TRUNC != 0, "O_TRUNC <-> TRUNCATE");
+                    assert_eq!(req.native.perms().is_some(), true, "every Linux access mode asks for an access bit");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1155,18 +1189,19 @@ mod file_mmap_args {
     /// (each refusal has the same answer).
     #[test]
     fn a_file_mmap_refuses_fixed_exec_and_empty_and_passes_only_the_sharing_flags() {
+        use azos_abi::mem::{MapFlags as M, Prot as P};
         use azos_linux_abi::mman::*;
         let einval = Err(-azos_linux_abi::errno::EINVAL);
         assert_eq!(file_map_flags(4096, PROT_READ, MAP_SHARED | MAP_FIXED), einval, "MAP_FIXED");
         assert_eq!(file_map_flags(4096, PROT_READ | PROT_EXEC, MAP_PRIVATE), einval, "W^X");
         assert_eq!(file_map_flags(0, PROT_READ, MAP_SHARED), einval, "empty");
-        assert_eq!(file_map_flags(4096, PROT_READ, MAP_SHARED), Ok(MAP_SHARED));
-        assert_eq!(file_map_flags(4096, PROT_READ | PROT_WRITE, MAP_PRIVATE), Ok(MAP_PRIVATE));
+        assert_eq!(file_map_flags(4096, PROT_READ, MAP_SHARED), Ok((P::READ, M::SHARED)));
+        assert_eq!(file_map_flags(4096, PROT_READ | PROT_WRITE, MAP_PRIVATE), Ok((P::READ_WRITE, M::PRIVATE)));
         // Hints the personality does not honour are dropped, not refused.
-        assert_eq!(file_map_flags(1, PROT_WRITE, MAP_SHARED | MAP_POPULATE | MAP_LOCKED), Ok(MAP_SHARED));
+        assert_eq!(file_map_flags(1, PROT_WRITE, MAP_SHARED | MAP_POPULATE | MAP_LOCKED), Ok((P::WRITE, M::SHARED)));
         // Neither flag, or both, reach the kernel as they are, to be refused there.
-        assert_eq!(file_map_flags(1, PROT_READ, 0), Ok(0));
-        assert_eq!(file_map_flags(1, PROT_READ, MAP_SHARED | MAP_PRIVATE), Ok(MAP_SHARED | MAP_PRIVATE));
+        assert_eq!(file_map_flags(1, PROT_READ, 0), Ok((P::READ, M::NONE)));
+        assert_eq!(file_map_flags(1, PROT_READ, MAP_SHARED | MAP_PRIVATE), Ok((P::READ, M::SHARED | M::PRIVATE)));
         // The kernel places a file mapping: no exact placement either.
         assert_eq!(file_map_flags(4096, PROT_READ, MAP_PRIVATE | MAP_FIXED_NOREPLACE), einval, "NOREPLACE");
     }
@@ -1181,20 +1216,37 @@ mod file_mmap_args {
     /// rows red.
     #[test]
     fn an_anonymous_mmap_refuses_replacing_fixed_and_passes_noreplace() {
+        use azos_abi::mem::{MapFlags as M, Prot as P};
         use azos_linux_abi::mman::*;
         let einval = Err(-azos_linux_abi::errno::EINVAL);
         let anon = MAP_PRIVATE | MAP_ANONYMOUS;
         assert_eq!(anon_map_flags(4096, PROT_READ, anon | MAP_FIXED), einval, "MAP_FIXED");
         assert_eq!(anon_map_flags(4096, PROT_READ | PROT_EXEC, anon), einval, "W^X");
         assert_eq!(anon_map_flags(0, PROT_READ, anon), einval, "empty");
-        assert_eq!(anon_map_flags(4096, PROT_READ, anon), Ok(0));
-        assert_eq!(anon_map_flags(4096, PROT_READ, anon | MAP_FIXED_NOREPLACE), Ok(MAP_FIXED_NOREPLACE));
+        assert_eq!(anon_map_flags(4096, PROT_READ, anon), Ok((P::READ, M::NONE)));
+        assert_eq!(anon_map_flags(4096, PROT_READ, anon | MAP_FIXED_NOREPLACE), Ok((P::READ, M::EXACT)));
         assert_eq!(
             anon_map_flags(4096, PROT_READ, anon | MAP_FIXED | MAP_FIXED_NOREPLACE),
-            Ok(MAP_FIXED_NOREPLACE),
+            Ok((P::READ, M::EXACT)),
             "NOREPLACE overrides FIXED"
         );
-        assert_eq!(anon_map_flags(1, PROT_WRITE, anon | MAP_POPULATE | MAP_LOCKED), Ok(MAP_POPULATE | MAP_LOCKED));
+        assert_eq!(anon_map_flags(1, PROT_WRITE, anon | MAP_POPULATE | MAP_LOCKED), Ok((P::WRITE, M::POPULATE | M::LOCKED)));
+        assert_eq!(anon_map_flags(1, 0, anon), Ok((P::NONE, M::NONE)), "PROT_NONE reserves");
+        assert_eq!(anon_map_flags(1, 8, anon), einval, "a protection bit Linux does not define");
+    }
+
+    /// `mprotect`'s protection: read and write become the native bits,
+    /// `PROT_EXEC` is `-EACCES` (W^X) and an undefined bit `-EINVAL`.
+    #[test]
+    fn mprotect_takes_read_and_write_and_refuses_exec() {
+        use azos_abi::mem::Prot as P;
+        use azos_linux_abi::mman::*;
+        assert_eq!(mprotect_prot(0), Ok(P::NONE));
+        assert_eq!(mprotect_prot(PROT_READ), Ok(P::READ));
+        assert_eq!(mprotect_prot(PROT_WRITE), Ok(P::WRITE));
+        assert_eq!(mprotect_prot(PROT_READ | PROT_WRITE), Ok(P::READ_WRITE));
+        assert_eq!(mprotect_prot(PROT_READ | PROT_EXEC), Err(-azos_linux_abi::errno::EACCES));
+        assert_eq!(mprotect_prot(8), Err(-azos_linux_abi::errno::EINVAL));
     }
 }
 

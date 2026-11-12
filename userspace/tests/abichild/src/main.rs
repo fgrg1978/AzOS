@@ -106,8 +106,8 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         }
         b"read-into-code" => read_into_code(),
         b"call-rodata" => call_rodata(),
-        b"mmap-ro" => mmap_store(sys::PROT_READ),
-        b"mmap-none" => mmap_store(0),
+        b"mmap-ro" => mmap_store(sys::Prot::READ),
+        b"mmap-none" => mmap_store(sys::Prot::NONE),
         b"udp-server" => udp_server(num(2) as u32, num(3) as u16),
         b"foreign" => foreign(),
         b"orphan-mid" => {
@@ -231,7 +231,7 @@ fn fault_udf() -> ! {
 /// measures.
 fn touch(pages: usize, code: i32) -> ! {
     for _ in 0..pages {
-        let a = sys::mmap(0, sys::PAGE_SIZE as u64, sys::PROT_READ | sys::PROT_WRITE, 0, sys::MAP_ANON_FD, 0);
+        let a = sys::mmap(0, sys::PAGE_SIZE as u64, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
         if a <= 0 {
             break;
         }
@@ -283,7 +283,7 @@ fn store_code() {}
 /// read was refused.
 fn read_into_code() -> ! {
     let code = store_code as fn() as usize;
-    let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), 0);
+    let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     let code_buf = unsafe { core::slice::from_raw_parts_mut(code as *mut u8, 1) };
     let r = if f >= 0 { sys::read(f as u64, code_buf) } else { -1 };
     sys::exit(if f >= 0 && r < 0 { 0 } else { 1 })
@@ -308,8 +308,8 @@ fn call_rodata() -> ! {
 
 /// Map a page with `prot` and store to it: a store to a `PROT_READ` or
 /// `PROT_NONE` mapping faults.
-fn mmap_store(prot: u64) -> ! {
-    let m = sys::mmap(0, 4096, prot, 0, sys::MAP_ANON_FD, 0);
+fn mmap_store(prot: sys::Prot) -> ! {
+    let m = sys::mmap(0, 4096, prot, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
     if m <= 0 {
         sys::exit(2);
     }

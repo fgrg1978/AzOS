@@ -292,8 +292,9 @@ pub enum VolumeRoot {
 /// Bytes of the file: the secret.
 const VOLUME_ROOT_BYTES: usize = ks::KEY_LEN;
 
-/// `O_WRONLY | O_CREAT | O_TRUNC` as the file layer reads them.
-const OPEN_CREATE_TRUNC: u32 = 1 | 0x40 | 0x200;
+const OPEN_CREATE_TRUNC: azos_abi::fs::OpenFlags = azos_abi::fs::OpenFlags::WRITE
+    .union(azos_abi::fs::OpenFlags::CREATE)
+    .union(azos_abi::fs::OpenFlags::TRUNCATE);
 
 /// Read the volume backend's secret from `KEYSTORE_VOLUME_ROOT_PATH` and
 /// install it, creating the file from the entropy pool if it is not there.

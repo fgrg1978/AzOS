@@ -570,12 +570,13 @@ pub const SYS_MO_CREATE: u64 = 14;
 /// task: the range is placed at the break; a Linux task's mmap honours it in
 /// its mmap area), `a2` the length (capped at
 /// `azos_mm::pager::MAX_MAP_BYTES`), `a3` the protection
-/// (`PROT_READ` 1, `PROT_WRITE` 2, 0 reserves the range and maps nothing;
-/// `PROT_EXEC` is refused with `Invalid`: W^X holds for ring 3 by
-/// construction), `a4` the flags (`MAP_POPULATE`/`MAP_LOCKED` commit now;
-/// [`MMAP_MAP_FIXED_NOREPLACE`] below). Returns the address, or `-1`.
+/// ([`crate::mem::Prot`]; `NONE` reserves the range and maps nothing; a bit
+/// it does not name is refused with `Invalid`, so W^X holds for ring 3 by
+/// construction), `a4` the flags ([`crate::mem::MapFlags::ANON`]: `POPULATE`
+/// and `LOCKED` commit now; `EXACT` below; any other bit `Invalid`). Returns
+/// the address, or `-1`.
 ///
-/// With [`MMAP_MAP_FIXED_NOREPLACE`], for a Linux task: exactly at `a1` in its
+/// With `MapFlags::EXACT`, for a Linux task: exactly at `a1` in its
 /// mmap area, or `Exists` over a mapping, `NoMemory` outside the area,
 /// `Invalid` unaligned. For a native task: exactly at `a1`, inside the module
 /// window of a Linux driver server (Kconfig `LX_MODULE_WINDOW_*`), for a task
@@ -588,10 +589,6 @@ pub const SYS_MO_CREATE: u64 = 14;
 ///
 /// Foundational case 1 (protection: only the kernel edits the page tables).
 pub const SYS_MO_MAP: u64 = 15;
-
-/// [`SYS_MO_MAP`] flag: map exactly at the address, never over a mapping.
-/// Linux's value of `MAP_FIXED_NOREPLACE`.
-pub const MMAP_MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 
 /// `SYS_MO_UNMAP` — `a0` names what goes: a `Cap<Shm>` handle, or 0.
 ///

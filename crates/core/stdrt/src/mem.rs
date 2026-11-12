@@ -12,13 +12,13 @@ use azos_abi::syscall_nr::{SYS_MO_MAP, SYS_MO_UNMAP};
 
 pub use crate::config::PAGE_SIZE;
 
-const PROT_READ: u64 = 1;
-const PROT_WRITE: u64 = 2;
+use azos_abi::mem::Prot;
+
 const ATTEMPTS: usize = 4;
 
-fn raw_map(len: usize, prot: u64) -> Option<usize> {
+fn raw_map(len: usize, prot: Prot) -> Option<usize> {
     // SAFETY: a plain call; the kernel validates every argument.
-    let r = unsafe { syscall6(SYS_MO_MAP, 0, 0, len as u64, prot, 0, 0) };
+    let r = unsafe { syscall6(SYS_MO_MAP, 0, 0, len as u64, prot.bits(), 0, 0) };
     (r > 0).then_some(r as usize)
 }
 
@@ -37,12 +37,12 @@ pub const fn page_up(n: usize) -> usize {
 /// after it. `None` when the kernel cannot place them.
 pub fn map(len: usize, guards: bool) -> Option<usize> {
     if !guards {
-        return raw_map(len, PROT_READ | PROT_WRITE);
+        return raw_map(len, Prot::READ_WRITE);
     }
     for _ in 0..ATTEMPTS {
-        let before = raw_map(PAGE_SIZE, 0);
-        let body = raw_map(len, PROT_READ | PROT_WRITE);
-        let after = raw_map(PAGE_SIZE, 0);
+        let before = raw_map(PAGE_SIZE, Prot::NONE);
+        let body = raw_map(len, Prot::READ_WRITE);
+        let after = raw_map(PAGE_SIZE, Prot::NONE);
         match (before, body, after) {
             (Some(g0), Some(b), Some(g1)) if b == g0 + PAGE_SIZE && g1 == b + len => return Some(b),
             (_, Some(b), _) => raw_unmap(b, len),

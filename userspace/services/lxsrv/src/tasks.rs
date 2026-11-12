@@ -172,7 +172,7 @@ fn raise_flag(env: &mut Env, _w: WorkHandle) {
 /// `len` bytes of stack above one unmapped guard page.
 fn guarded_stack(len: usize) -> Option<*mut u8> {
     let page = sys::PAGE_SIZE;
-    let base = sys::mmap(0, (len + page) as u64, sys::PROT_READ | sys::PROT_WRITE, 0, sys::MAP_ANON_FD, 0);
+    let base = sys::mmap(0, (len + page) as u64, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
     if base <= 0 || sys::munmap(base as u64, page as u64) != 0 {
         return None;
     }

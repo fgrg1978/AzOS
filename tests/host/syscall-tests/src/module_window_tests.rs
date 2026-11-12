@@ -10,7 +10,7 @@ use azos_arch::mmu::PAGE_SIZE;
 
 const ANON: u64 = u64::MAX;
 const RW: u64 = 3;
-const NOREPLACE: u64 = crate::module_window::MMAP_MAP_FIXED_NOREPLACE;
+const NOREPLACE: u64 = crate::module_window::MMAP_MAP_EXACT;
 
 fn win() -> (usize, usize) {
     crate::module_window::window()

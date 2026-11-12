@@ -105,13 +105,7 @@ pub fn parent_of(abs: &AbsPath) -> AbsPath {
     p
 }
 
-/// The native open flags (Linux's numbers: the access mode, `O_CREAT`,
-/// `O_TRUNC`, `O_APPEND`) of an `OpenOptions`.
-pub const O_WRONLY: u64 = 1;
-pub const O_RDWR: u64 = 2;
-pub const O_CREAT: u64 = 0o100;
-pub const O_TRUNC: u64 = 0o1000;
-pub const O_APPEND: u64 = 0o2000;
+pub use azos_abi::fs::OpenFlags;
 
 /// An `OpenOptions` the native open cannot carry out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,14 +119,12 @@ pub enum OpenError {
 
 /// The flags of `read`/`write`/`append`/`truncate`/`create`/`create_new`, with
 /// the checks `std` makes of every platform.
-pub fn open_flags(read: bool, write: bool, append: bool, truncate: bool, create: bool, create_new: bool) -> Result<u64, OpenError> {
-    let access = match (read, write, append) {
-        (true, false, false) => 0,
-        (false, true, false) => O_WRONLY,
-        (true, true, false) => O_RDWR,
-        (false, _, true) => O_WRONLY | O_APPEND,
-        (true, _, true) => O_RDWR | O_APPEND,
-        (false, false, false) => return Err(OpenError::Invalid),
+pub fn open_flags(read: bool, write: bool, append: bool, truncate: bool, create: bool, create_new: bool) -> Result<OpenFlags, OpenError> {
+    let access = match (read, write || append) {
+        (true, true) => OpenFlags::READ_WRITE,
+        (true, false) => OpenFlags::READ,
+        (false, true) => OpenFlags::WRITE,
+        (false, false) => return Err(OpenError::Invalid),
     };
     if !write && !append && (truncate || create || create_new) {
         return Err(OpenError::Invalid);
@@ -143,7 +135,13 @@ pub fn open_flags(read: bool, write: bool, append: bool, truncate: bool, create:
     if create_new {
         return Err(OpenError::CreateNew);
     }
-    Ok(access | if create { O_CREAT } else { 0 } | if truncate { O_TRUNC } else { 0 })
+    let mut f = access;
+    for (on, bit) in [(append, OpenFlags::APPEND), (create, OpenFlags::CREATE), (truncate, OpenFlags::TRUNCATE)] {
+        if on {
+            f = f | bit;
+        }
+    }
+    Ok(f)
 }
 
 /// What the native stat record says of a name.

@@ -7,7 +7,11 @@
 #[path = "../../../../userspace/services/ext4d/src/service.rs"]
 mod service;
 
+use azos_abi::fs::OpenFlags;
 use azos_abi::syscall_nr::{READDIR_NAME_BYTES, STATFS_BYTES, STAT_BYTES};
+
+/// The flags of a read-only open, as the `Dir` protocol carries them.
+const READ: u32 = OpenFlags::READ.bits() as u32;
 use azos_devif::fs::{
     DIR_BADGE, read_checked, DirCall, DirClient, DirIdl, Extent, NodeCall, NodeClient, NodeIdl, IS_DIR, NOT_FOUND, READ_MAX,
     READ_ONLY,
@@ -108,7 +112,7 @@ fn name(s: &RefCell<Svc>, n: &str) -> Extent {
 
 fn open(s: &RefCell<Svc>, path: &str) -> Result<u32, u32> {
     let n = name(s, path);
-    let lent = outcome::served(DirClient::new(Loop(s, DIR_BADGE)).openat(n, 0, 0))?;
+    let lent = outcome::served(DirClient::new(Loop(s, DIR_BADGE)).openat(n, READ, 0))?;
     Ok(lent.get().expect("a served open lends a node").raw())
 }
 
@@ -206,8 +210,8 @@ fn every_change_is_refused_read_only() {
     let s = service();
     let mut dir = DirClient::new(Loop(&s, DIR_BADGE));
     let n = name(&s, "hello.txt");
-    assert_eq!(outcome::served(dir.openat(n, 0x1, 0)).map(|_| ()), Err(READ_ONLY));
-    assert_eq!(outcome::served(dir.openat(n, 0x40, 0)).map(|_| ()), Err(READ_ONLY));
+    assert_eq!(outcome::served(dir.openat(n, OpenFlags::WRITE.bits() as u32, 0)).map(|_| ()), Err(READ_ONLY));
+    assert_eq!(outcome::served(dir.openat(n, (OpenFlags::READ | OpenFlags::CREATE).bits() as u32, 0)).map(|_| ()), Err(READ_ONLY));
     assert_eq!(outcome::served(dir.mkdirat(n)), Err(READ_ONLY));
     assert_eq!(outcome::served(dir.unlinkat(n, 0)), Err(READ_ONLY));
     assert_eq!(outcome::served(dir.renameat(n, n)), Err(READ_ONLY));
@@ -232,7 +236,7 @@ fn names_outside_the_directory_and_extents_outside_the_region_are_refused() {
     let n = name(&s, "nope");
     assert_eq!(outcome::served(dir.statat(n, 0, out)), Err(NOT_FOUND));
     let n = name(&s, "deep");
-    assert_eq!(outcome::served(dir.openat(n, 0, 0)).map(|_| ()), Err(IS_DIR));
+    assert_eq!(outcome::served(dir.openat(n, READ, 0)).map(|_| ()), Err(IS_DIR));
     let region = s.borrow().host.region.len() as u64;
     let n = name(&s, "hello.txt");
     assert_eq!(outcome::served(dir.statat(Extent { off: region - 2, len: 8 }, 0, out)), Err(outcome::BAD_ARGUMENT));
@@ -304,7 +308,7 @@ fn a_slot_whose_revoke_failed_is_not_reused() {
     for _ in 1..NODES {
         open(&s, "fast").unwrap();
     }
-    let n = DirClient::new(Loop(&s, DIR_BADGE)).openat(name(&s, "big.bin"), 0, 0);
+    let n = DirClient::new(Loop(&s, DIR_BADGE)).openat(name(&s, "big.bin"), READ, 0);
     assert_eq!(outcome::served(n).map(|_| ()), Err(outcome::BUSY), "no slot can be freed");
     let mut node = NodeClient::new(Loop(&s, badge(&s, first)));
     let got = read_checked(&mut node, Extent { off: DATA, len: READ_MAX }).unwrap();
@@ -350,7 +354,7 @@ fn a_late_completion_is_dropped() {
 
 fn open_beneath(s: &RefCell<Svc>, path: &str, floor: u32) -> Result<Vec<u8>, u32> {
     let n = name(s, path);
-    let lent = outcome::served(DirClient::new(Loop(s, DIR_BADGE)).openat(n, 0, floor))?;
+    let lent = outcome::served(DirClient::new(Loop(s, DIR_BADGE)).openat(n, READ, floor))?;
     let h = lent.get().expect("a served open lends a node").raw();
     let mut node = NodeClient::new(Loop(s, badge(s, h)));
     let got = read_checked(&mut node, Extent { off: DATA, len: READ_MAX })?;

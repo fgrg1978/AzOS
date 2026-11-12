@@ -192,7 +192,7 @@ fn a_sample_never_copies_past_the_callers_buffer() {
 /// What the orderly path's seams record into the shim's ordered log.
 struct SyncRecorder;
 impl crate::file_ops::FileOps for SyncRecorder {
-    fn open_at(&self, _: &[u8], _: &[u8], _: u32) -> i64 { -1 }
+    fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { -1 }
     fn close(&self, _: i32) -> i64 { -1 }
     fn read(&self, _: i32, _: &mut [u8]) -> i64 { -1 }
     fn write(&self, _: i32, _: &[u8]) -> i64 { -1 }

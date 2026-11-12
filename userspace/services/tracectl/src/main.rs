@@ -175,9 +175,8 @@ fn err(msg: &[u8]) {
     put(2, b"\n");
 }
 
-const O_WRONLY: u64 = 1;
-const O_CREAT: u64 = 0x40;
-const O_TRUNC: u64 = 0x200;
+/// A file written whole: made when missing, cut to zero.
+const REWRITE: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREATE).union(sys::OpenFlags::TRUNCATE);
 
 /// The task's root `Cap<Dir>`, which every file is opened beneath; the exit
 /// code (after saying so) when its row grants none.
@@ -190,7 +189,7 @@ fn root_dir() -> Result<u32, i32> {
 
 /// Open `path` (not NUL-terminated; a leading `/` names the same file as none)
 /// beneath `root`: `NODE_OPENAT`. A name of 64 bytes or more is `Invalid`.
-fn open_beneath(root: u32, path: &[u8], flags: u64) -> isize {
+fn open_beneath(root: u32, path: &[u8], flags: sys::OpenFlags) -> isize {
     let path = sys::below_root(path);
     let mut p = [0u8; 64];
     if path.len() >= p.len() {
@@ -595,7 +594,7 @@ fn stream() -> i32 {
                     return code;
                 }
             };
-            let f = open_beneath(root, path, O_WRONLY | O_CREAT | O_TRUNC);
+            let f = open_beneath(root, path, REWRITE);
             if f < 0 {
                 ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
                 return err_rc(b"open", f);

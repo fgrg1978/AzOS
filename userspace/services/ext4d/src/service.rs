@@ -47,9 +47,6 @@ const _: () = assert!(NODES == 1 << SLOT_BITS);
 pub const STATFS_TYPE_EXT4: u32 = 6;
 /// What an opener is lent: the call right on the endpoint (`CapPerms::WRITE`).
 pub const NODE_RIGHTS: u16 = azos_abi::cap::CapPerms::WRITE.bits() as u16;
-/// The access-mode and change bits of an open's flags (`O_WRONLY`, `O_RDWR`,
-/// `O_CREAT`, `O_TRUNC`, `O_APPEND`).
-const WRITE_FLAGS: u32 = 0x1 | 0x2 | 0x40 | 0x200 | 0x400;
 
 /// What the service needs of the system it runs in.
 pub trait Host {
@@ -350,7 +347,8 @@ fn done<T: Default>(r: Result<T, u32>) -> Out<T> {
 
 impl<S: BlockSource, H: Host> Dir for Service<S, H> {
     fn openat(&mut self, name: Extent, flags: u32, floor: u32) -> Out<Lent<OpenNode>> {
-        if flags & WRITE_FLAGS != 0 {
+        // A read-only volume: an open that asks for anything but `READ` is refused.
+        if flags as u64 != azos_abi::fs::OpenFlags::READ.bits() {
             return Out::new(READ_ONLY, Lent::none());
         }
         let ino = match self.resolve_beneath(name, floor) {

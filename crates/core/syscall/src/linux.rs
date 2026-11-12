@@ -540,7 +540,10 @@ fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
             // Exactly PROT_READ/PROT_WRITE; PROT_EXEC refused. The native
             // path is `SYS_INVOKE`/`DOMAIN_MPROTECT`.
             reach(k::SYS_INVOKE);
-            lx::errno_from_native(crate::handlers::sys_mprotect(a0, a1, a2), le::ENOMEM)
+            match lx::mman::mprotect_prot(a2) {
+                Ok(p) => lx::errno_from_native(crate::handlers::sys_mprotect(a0, a1, p.bits()), le::ENOMEM),
+                Err(e) => e,
+            }
         }
         nr::MUNMAP => {
             reach(k::SYS_MO_UNMAP);
@@ -1067,12 +1070,12 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64) -> i64 {
     };
     let path = &path[..plen];
     let Some(req) = lx::open_flags(flags, arch()) else { return neg(le::EINVAL) };
-    let accmode = (req.native & 3) as u8;
+    let accmode = (flags & lx::oflag::O_ACCMODE) as u8;
     let cloexec = flags & lx::oflag::O_CLOEXEC != 0;
 
     // A directory is the personality's own descriptor, read later through
     // `readdir`; a create never names one.
-    if req.native & lx::oflag::O_CREAT == 0 {
+    if !req.native.contains(azos_abi::fs::OpenFlags::CREATE) {
         match is_dir(path) {
             Ok(true) => {
                 if accmode != 0 {
@@ -1911,14 +1914,14 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     }
     // Linux ignores `fd` for an anonymous mapping, and so does this.
     let _ = fd;
-    let flags = match anon_map_flags(len, prot, flags) {
-        Ok(f) => f,
+    let (prot, flags) = match anon_map_flags(len, prot, flags) {
+        Ok(pf) => pf,
         Err(e) => return e,
     };
     reach(k::SYS_MO_MAP);
-    // The hint and `MAP_FIXED_NOREPLACE` are the kernel's to honour
+    // The hint and `EXACT` are the kernel's to honour
     // (`handlers::mmap_place`); the pre-commit bits travel too.
-    let r = crate::handlers::sys_mmap(addr, len, prot, flags, u64::MAX, 0);
+    let r = crate::handlers::sys_mmap(addr, len, prot.bits(), flags.bits(), u64::MAX, 0);
     lx::errno_from_native(r, le::ENOMEM)
 }
 
@@ -1928,8 +1931,8 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
 /// (the kernel places the mapping), and an executable mapping is refused (W^X).
 fn sys_mmap_file(len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     use lx::mman::*;
-    let flags = match file_map_flags(len, prot, flags) {
-        Ok(f) => f,
+    let (prot, flags) = match file_map_flags(len, prot, flags) {
+        Ok(pf) => pf,
         Err(e) => return e,
     };
     let e = match fd_get(fd) {
@@ -1943,7 +1946,7 @@ fn sys_mmap_file(len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
         _ => return neg(le::ENODEV),
     }
     reach(k::SYS_INVOKE);
-    let r = crate::file_map::sys_file_mmap(e.handle as u64, len, off, prot, flags);
+    let r = crate::file_map::sys_file_mmap(e.handle as u64, len, off, prot.bits(), flags.bits());
     lx::errno_from_native(r, le::ENOMEM)
 }
 

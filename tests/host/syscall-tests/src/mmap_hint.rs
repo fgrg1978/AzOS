@@ -152,7 +152,7 @@ fn noreplace_places_exactly_or_answers_eexist() {
     let _g = serial();
     let pt = linux_space();
     let (floor, ceiling) = azos_sched::user_mmap_area();
-    let nr = MMAP_MAP_FIXED_NOREPLACE;
+    let nr = MMAP_MAP_EXACT;
     let at = ceiling - 256 * PAGE_SIZE;
     assert_eq!(map_at(at, 8, RW, nr), at as i64);
     let reserved = azos_mm::pager::space_pages(azos_sched::shim_space(pt));

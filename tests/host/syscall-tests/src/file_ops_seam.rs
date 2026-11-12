@@ -24,7 +24,7 @@ use std::sync::Mutex;
 /// Everything the handlers asked the filesystem to do, in order.
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
-    Open  { root: Vec<u8>, path: Vec<u8>, flags: u32 },
+    Open  { root: Vec<u8>, path: Vec<u8>, flags: azos_abi::fs::OpenFlags },
     Close { fd: i32 },
     Read  { fd: i32, len: usize },
     Write { fd: i32, bytes: Vec<u8> },
@@ -41,7 +41,7 @@ static LOG: Mutex<Vec<Call>> = Mutex::new(Vec::new());
 struct Recorder;
 
 impl crate::file_ops::FileOps for Recorder {
-    fn open_at(&self, root: &[u8], path: &[u8], flags: u32) -> i64 {
+    fn open_at(&self, root: &[u8], path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
         LOG.lock().unwrap().push(Call::Open { root: root.to_vec(), path: path.to_vec(), flags });
         7 // a descriptor number nothing else would produce by accident
     }
@@ -256,11 +256,13 @@ fn the_file_syscalls_route_through_the_seam() {
     // unchanged. A handler that passed the whole 512-byte buffer, or kept the
     // NUL, would open a different file.
     unsafe { core::ptr::copy_nonoverlapping(b"CONFIG.INI\0".as_ptr(), up.add(64), 11); }
-    let h = super::sys_file_openat_typed(dir, SCRATCH as u64 + 64, 0x241);
+    use azos_abi::fs::OpenFlags as F;
+    let rewrite = F::WRITE | F::CREATE | F::TRUNCATE;
+    let h = super::sys_file_openat_typed(dir, SCRATCH as u64 + 64, rewrite.bits());
     assert!(h >= 0, "open through the directory failed: {h}");
     assert_eq!(
         drain(),
-        vec![Call::Open { root: b"/fat".to_vec(), path: b"CONFIG.INI".to_vec(), flags: 0x241 }],
+        vec![Call::Open { root: b"/fat".to_vec(), path: b"CONFIG.INI".to_vec(), flags: rewrite }],
         "the ring-3 open path did not trim its buffer at the NUL"
     );
 

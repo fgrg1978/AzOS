@@ -10,6 +10,8 @@
 /// the check (they have full access); user tasks hold what the topology seeds.
 
 use azos_abi::cap::{ty, CapType};
+use azos_abi::fs::OpenFlags;
+use azos_abi::mem::{MapFlags, Prot};
 #[cfg(not(feature = "use-robot"))]
 use crate::no_robot::robot as azos_robot;
 use crate::file_ops::{cstr_to_bytes, file_ops};
@@ -1351,35 +1353,18 @@ pub(crate) fn exec_end_other_threads() -> Result<(), azos_sched::scheduler::Exec
 
 // ── File I/O ──────────────────────────────────────────────────────────────────
 
-/// `vfs_open`'s flag bits (`crates/fs/src/vfs.rs`), the ones that make an
-/// `open` change the tree or a file: access mode in the low two bits.
-const OPEN_ACCMODE: u64 = 0x3;
-const OPEN_CREAT: u64 = 0x40;
-const OPEN_TRUNC: u64 = 0x200;
-
-/// Does an open with `flags` change what the named calls ([`fs_tree_gate`])
-/// guard? `open` creates the file on `O_CREAT` and truncates it on `O_TRUNC`
-/// inside the open itself, and a descriptor opened for writing rewrites the
-/// file's bytes: all three need write authority over the result (security
-/// survey; Storage L12). Linux closed the same gap in Landlock ABI
-/// v3 (`LANDLOCK_ACCESS_FS_TRUNCATE`, 6.2): an open-time truncate had bypassed
-/// a sandbox that forbade `truncate`.
-const fn open_changes_tree(flags: u64) -> bool {
-    flags & (OPEN_CREAT | OPEN_TRUNC | OPEN_ACCMODE) != 0
-}
-
-// ── Cap<File> typed handlers (563-566) ───────────────────────────────────────
-
-/// The permissions a `Cap<File>` is minted with: the access mode of the `open`
-/// flags (`O_RDONLY` 0, `O_WRONLY` 1, `O_RDWR` 2 — `crates/fs/src/vfs.rs`).
-/// Mode 3 means nothing, and is refused before anything is opened.
-const fn file_perms_for_flags(flags: u64) -> Option<azos_abi::cap::CapPerms> {
-    use azos_abi::cap::CapPerms;
-    match flags & 3 {
-        0 => Some(CapPerms::READ),
-        1 => Some(CapPerms::WRITE),
-        2 => Some(CapPerms::RW),
-        _ => None,
+/// The flags of an open and the rights of the handle it mints, or `-EINVAL`
+/// for a bit `OpenFlags` does not name or an open that asks for neither
+/// `READ` nor `WRITE`. An open that changes the tree ([`OpenFlags::changes_tree`])
+/// needs write authority over the result: `open` creates and truncates
+/// inside the open itself, and a handle opened for writing rewrites the
+/// file's bytes (security survey; Storage L12). Linux closed the same gap in
+/// Landlock ABI v3 (`LANDLOCK_ACCESS_FS_TRUNCATE`, 6.2): an open-time
+/// truncate had bypassed a sandbox that forbade `truncate`.
+fn open_flags_of(w: u64) -> Result<(OpenFlags, azos_abi::cap::CapPerms), i64> {
+    match OpenFlags::from_bits(w).and_then(|f| f.perms().map(|p| (f, p))) {
+        Some(fp) => Ok(fp),
+        None => Err(azos_abi::error::Status::Invalid.to_syscall_ret()),
     }
 }
 
@@ -1522,16 +1507,14 @@ fn errno_for_file_err(e: azos_ipc::cap::CapError) -> i64 {
 /// beneath the directory's root ([`FileOps::open_at`] joins them and refuses
 /// every escape) and mints a `Cap<File>` naming the descriptor into the
 /// caller's own table. Returns the raw handle, `-1` if the open fails,
-/// `Invalid` for access mode 3, `TableFull` if the cap table is full, the
+/// `Invalid` for flags [`open_flags_of`] refuses, `TableFull` if the cap table is full, the
 /// directory's capability error (`CapKind` for a handle that is not a
 /// directory), `CapPerms` when the flags change the tree and no held tree
 /// with `WRITE` covers the result ([`write_tree_covers_open`]).
 pub fn sys_file_openat_typed(dir_raw: u64, rel_ptr: u64, flags: u64) -> i64 {
-    use azos_abi::error::Status;
-
-    let perms = match file_perms_for_flags(flags) {
-        Some(p) => p,
-        None => return Status::Invalid.to_syscall_ret(),
+    let (flags, perms) = match open_flags_of(flags) {
+        Ok(fp) => fp,
+        Err(e) => return e,
     };
     let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
     // `READ` names the directory: the right to look names up beneath it.
@@ -1541,7 +1524,7 @@ pub fn sys_file_openat_typed(dir_raw: u64, rel_ptr: u64, flags: u64) -> i64 {
     };
     let mut buf = [0u8; PATH_MAX_BYTES];
     let rel = match copy_path_from_user(&mut buf, rel_ptr) { Ok(p) => p, Err(e) => return e };
-    if open_changes_tree(flags) {
+    if flags.changes_tree() {
         if let Err(e) = write_tree_covers_open(&root[..root_len], rel) {
             return e;
         }
@@ -1636,9 +1619,9 @@ fn dir_root_for(
 
 /// Open `rel` beneath `root` and mint the `Cap<File>` for it: the one place a
 /// ring-3 file open reaches the filesystem.
-fn open_beneath(root: &[u8], rel: &[u8], flags: u64, perms: azos_abi::cap::CapPerms) -> i64 {
+fn open_beneath(root: &[u8], rel: &[u8], flags: OpenFlags, perms: azos_abi::cap::CapPerms) -> i64 {
     let ops = match file_ops() { Some(o) => o, None => return -1 };
-    let fd = ops.open_at(root, rel, flags as u32);
+    let fd = ops.open_at(root, rel, flags);
     if fd < 0 {
         return fd;
     }
@@ -1670,19 +1653,16 @@ fn grant_opened_file(fd: i64, perms: azos_abi::cap::CapPerms) -> i64 {
 /// rights the flags need; a path no held tree covers is refused (recorded),
 /// as an open through a handle the task does not hold would be. Ring 3 only.
 #[cfg(feature = "linux-abi")]
-pub(crate) fn file_open_typed_kpath(path: &[u8], flags: u64) -> i64 {
+pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
     use azos_abi::error::Status;
-    let perms = match file_perms_for_flags(flags) {
-        Some(p) => p,
-        None => return Status::Invalid.to_syscall_ret(),
-    };
+    let Some(perms) = flags.perms() else { return Status::Invalid.to_syscall_ret() };
     if azos_sched::current_user_pt() == 0 {
         return -1;
     }
     if !azos_ipc::file_cap::path_is_plain(path) {
         return Status::Invalid.to_syscall_ret();
     }
-    let need = if open_changes_tree(flags) {
+    let need = if flags.changes_tree() {
         azos_abi::cap::CapPerms::RW
     } else {
         azos_abi::cap::CapPerms::READ
@@ -3382,30 +3362,25 @@ pub fn sys_net_getip() -> i64 {
 
 // ── MMAP / MUNMAP ────────────────────────────────────────────────────────────
 
-/// `PROT_EXEC` in `sys_mmap`'s `prot`, the POSIX bit value (`PROT_READ` 1,
-/// `PROT_WRITE` 2).
-pub const MMAP_PROT_EXEC: u64 = 4;
-/// `prot` bits `sys_mmap`/`sys_mprotect` honour, Linux's values.
-pub const MMAP_PROT_READ: u64 = 1;
-pub const MMAP_PROT_WRITE: u64 = 2;
-/// `flags` bits `sys_mmap` honours (DEMANDPAGE), Linux's values:
-/// commit every page now instead of on first touch. `MAP_LOCKED` implies it
-/// (a locked mapping must take no fault).
-pub const MMAP_MAP_POPULATE: u64 = 0x8000;
-pub const MMAP_MAP_LOCKED: u64 = 0x2000;
-/// `flags` bit `sys_mmap` honours for a Linux task, Linux's value: place the
-/// mapping exactly at `addr`, or answer `Exists` and leave everything as it
-/// was. Never over another mapping. Plain `MAP_FIXED`, which replaces what
-/// the range holds, has no bit here: the personalities refuse it. A native
-/// task's is its module window's (`crate::module_window`). The ABI's one
-/// constant.
-pub use azos_abi::syscall_nr::MMAP_MAP_FIXED_NOREPLACE;
+/// `prot` bits `sys_mmap`/`sys_mprotect` honour ([`Prot`]).
+pub const MMAP_PROT_READ: u64 = Prot::READ.bits();
+pub const MMAP_PROT_WRITE: u64 = Prot::WRITE.bits();
+/// `flags` bits `sys_mmap` honours (DEMANDPAGE): commit every page now
+/// instead of on first touch. `LOCKED` implies it (a locked mapping must take
+/// no fault).
+pub const MMAP_MAP_POPULATE: u64 = MapFlags::POPULATE.bits();
+pub const MMAP_MAP_LOCKED: u64 = MapFlags::LOCKED.bits();
+/// `flags` bit `sys_mmap` honours: place the mapping exactly at `addr`, or
+/// answer `Exists` and leave everything as it was. Never over another
+/// mapping; replacing what a range holds has no bit. A native task's is its
+/// module window's (`crate::module_window`).
+pub const MMAP_MAP_EXACT: u64 = MapFlags::EXACT.bits();
 /// Highest real-time `SchedClass` discriminant (SafetyCritical 0, HardRT 1,
 /// SoftRT 2).
 pub(crate) const RT_CLASS_MAX: u8 = 2;
 
 /// Does this mapping commit every page at map time (DEMANDPAGE)?
-/// Yes with demand paging off, with `MAP_POPULATE`/`MAP_LOCKED`, for a
+/// Yes with demand paging off, with `POPULATE`/`LOCKED`, for a
 /// `mem = "locked"` task (it must take no page fault), and with
 /// `MM_PRECOMMIT_RT` for a real-time-class task (a control loop never takes a
 /// demand fault inside its period).
@@ -3431,7 +3406,7 @@ fn request_may_grow() -> bool {
 /// * **A native task** (and a task the ring-3 Linux runtime hosts): at its
 ///   break, which the mapping then moves past, as always. `ualloc`'s guard
 ///   pages count on that bump. The hint is not consulted. Its
-///   `MAP_FIXED_NOREPLACE` is the module window of a Linux driver server
+///   `MapFlags::EXACT` is the module window of a Linux driver server
 ///   (`crate::module_window`), which `sys_mmap` hands the request to before
 ///   any placement: exact and committed there, the break untouched, so it
 ///   never reaches this arm.
@@ -3444,7 +3419,7 @@ fn request_may_grow() -> bool {
 ///     nothing in it); otherwise the mapping goes below the cursor, as
 ///     Linux falls back. A libc that grows its heap downward by hints (zig's
 ///     `PageAllocator`, BusyBox's) gets one contiguous run, one region record.
-///   - `MAP_FIXED_NOREPLACE` takes exactly that range or nothing: `Invalid`
+///   - `MapFlags::EXACT` takes exactly that range or nothing: `Invalid`
 ///     for an unaligned address, `NoMemory` outside the area, `Exists` when
 ///     the range reaches the cursor. Above the cursor a `PROT_NONE` mapping
 ///     leaves no record to tell it from a hole, so it is never presumed free.
@@ -3513,7 +3488,7 @@ fn place_in_area(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<u
             || (s >= floor && s.checked_add(span).is_some_and(|e| e <= low))
     };
     let vacant = |s: usize| azos_mm::vmm::user_range_vacant(user_pt, s, s + span);
-    if flags & MMAP_MAP_FIXED_NOREPLACE != 0 && !cfg!(feature = "mmap-noreplace-canary") {
+    if flags & MMAP_MAP_EXACT != 0 && !cfg!(feature = "mmap-noreplace-canary") {
         let s = addr as usize;
         if s & (page - 1) != 0 {
             return Err(Status::Invalid.to_syscall_ret());
@@ -3598,9 +3573,9 @@ fn mmap_handed_out(va: usize) -> bool {
 /// SYS_MO_MAP: anonymous memory mapping.
 /// a0=addr (hint, 0=any), a1=length, a2=prot, a3=flags, a4=fd (-1 anon), a5=offset.
 /// Placement: [`mmap_place`] (a native task's hint is not consulted).
-/// Returns mapped virtual address, `-EINVAL` for `PROT_EXEC`, a Linux task's
-/// `MAP_FIXED_NOREPLACE` refusal (`Exists`, `NoMemory`, `Invalid`), or -1 on
-/// any other error.
+/// Returns mapped virtual address, `Invalid` for a bit [`Prot`] or
+/// [`MapFlags::ANON`] does not name, a Linux task's `EXACT` refusal
+/// (`Exists`, `NoMemory`, `Invalid`), or -1 on any other error.
 ///
 /// The range is reserved (a region record) and each
 /// page committed on its first touch, unless [`mmap_precommit`] says
@@ -3612,11 +3587,11 @@ pub fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, _offset:
     let _mm = azos_sched::group::mm_lock();
     crate::ipc_handlers::reap_stale_mappings();
     // **No executable anonymous memory.** Every page below is mapped USER_RW
-    // and never X, so a `PROT_EXEC` request could only be answered with a
-    // mapping that does not do what was asked. Refused before anything else,
+    // and never X, and `Prot` has no execute bit: a request with one could
+    // only be answered with a mapping that does not do what was asked. Refused before anything else,
     // so the answer does not depend on the caller's break or page table: W^X
     // holds for ring 3 by construction, not by the flags a caller forgot.
-    if prot & MMAP_PROT_EXEC != 0 {
+    if Prot::from_bits(prot).is_none() || !MapFlags::from_bits(flags).is_some_and(|f| f.within(MapFlags::ANON)) {
         return azos_abi::error::Status::Invalid.to_syscall_ret();
     }
     // Only support anonymous mappings (fd == -1 or fd == u64::MAX)
@@ -3631,10 +3606,10 @@ pub fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, _offset:
     // and because the OOM path below returned without unwinding, the pages
     // already mapped stayed lost for the lifetime of the boot.
     if len > azos_mm::pager::MAX_MAP_BYTES { return -1; }
-    // A native task's `MAP_FIXED_NOREPLACE`: a Linux driver server's module
+    // A native task's `EXACT`: a Linux driver server's module
     // memory, an exact address inside its module window, the break untouched
     // (module_window.rs). A Linux task's is placed in its mmap area below.
-    if flags & MMAP_MAP_FIXED_NOREPLACE != 0 && mmap_at_break() {
+    if flags & MMAP_MAP_EXACT != 0 && mmap_at_break() {
         return crate::module_window::map_fixed(user_pt, addr, len, prot, crate::module_window::caller_may_place());
     }
 
@@ -3738,9 +3713,10 @@ fn mmap_unwind(user_pt: usize, base: usize, end: usize) {
 /// Linux personality's `mprotect` (no native number: it is the memory
 /// authority `SYS_MO_MAP` already grants).
 ///
-/// * `PROT_EXEC`: refused, `Denied` (W^X: no writable-then-executable path
-///   exists for user pages), as is adding write to an executable page.
-/// * `PROT_NONE`: the pages are unmapped and freed (their contents are lost:
+/// * Adding write to an executable page: refused, `Denied` (W^X: no
+///   writable-then-executable path exists for user pages). [`Prot`] has no
+///   execute bit (the personality refuses Linux's `PROT_EXEC` before asking).
+/// * `Prot::NONE`: the pages are unmapped and freed (their contents are lost:
 ///   a divergence from Linux, which keeps them for a later `mprotect`).
 /// * Read or read-write: present pages and demand reservations change
 ///   permission; a page with nothing behind it below the break, or in the
@@ -3755,13 +3731,8 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
     use azos_abi::error::Status;
     let _mm = azos_sched::group::mm_lock();
     let page_size = azos_arch::PAGE_SIZE;
-    if prot & !(MMAP_PROT_READ | MMAP_PROT_WRITE | MMAP_PROT_EXEC) != 0
-        || addr as usize & (page_size - 1) != 0 || length == 0
-    {
+    if Prot::from_bits(prot).is_none() || addr as usize & (page_size - 1) != 0 || length == 0 {
         return Status::Invalid.to_syscall_ret();
-    }
-    if prot & MMAP_PROT_EXEC != 0 {
-        return Status::Denied.to_syscall_ret();
     }
     let Some(space) = azos_sched::current_aspace() else { return -1 };
     let user_pt = space.root();

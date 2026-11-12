@@ -176,9 +176,6 @@ const _: () = assert!(
     azos_rings::region::SpscStream::bytes(vmctl::CONSOLE_RING_CAP) <= vmctl::CONSOLE_RING_PAGES as usize * sys::PAGE_SIZE
 );
 
-const O_RDONLY: u64 = 0;
-const O_RDWR: u64 = 2;
-
 /// A value only one thread touches (the monitor's loop): the guest's state is
 /// too large for the task's stack, so it lives in the image.
 struct Single<T>(UnsafeCell<T>);
@@ -240,7 +237,7 @@ impl SeqFile for DiskFile {
 
     fn rewind(&mut self) -> Result<(), IoError> {
         let _ = sys::close_typed(self.cap);
-        match sys::open_root(DISK, if self.ro { O_RDONLY } else { O_RDWR }) {
+        match sys::open_root(DISK, if self.ro { sys::OpenFlags::READ } else { sys::OpenFlags::READ_WRITE }) {
             h if h > 0 => {
                 self.cap = h as u32;
                 Ok(())
@@ -266,9 +263,9 @@ fn open_disk() -> Option<SeqStore<DiskFile>> {
     let (root, disk) = sys::beneath_root(DISK).ok()?;
     sys::stat_at(root, disk, &mut st).ok()?;
     let bytes = u64::from_le_bytes([st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]]);
-    let (cap, ro) = match sys::open_root(DISK, O_RDWR) {
+    let (cap, ro) = match sys::open_root(DISK, sys::OpenFlags::READ_WRITE) {
         h if h > 0 => (h as u32, false),
-        _ => match sys::open_root(DISK, O_RDONLY) {
+        _ => match sys::open_root(DISK, sys::OpenFlags::READ) {
             h if h > 0 => (h as u32, true),
             _ => return None,
         },
@@ -422,7 +419,7 @@ impl loader::Source for FileSource {
 /// The kernel's command line, if the volume has one: its first line, up to
 /// [`CMDLINE_MAX`] bytes. How many bytes of `buf` it fills.
 fn read_cmdline(buf: &mut [u8; CMDLINE_MAX]) -> usize {
-    let cap = match sys::open_root(CMDLINE, O_RDONLY) {
+    let cap = match sys::open_root(CMDLINE, sys::OpenFlags::READ) {
         h if h > 0 => h as u32,
         _ => return 0,
     };
@@ -598,7 +595,7 @@ impl Host for Monitor<'_> {
         let mut path = [0u8; GUEST_DIR.len() + vmctl::IMAGE_MAX + 1];
         path[..GUEST_DIR.len()].copy_from_slice(GUEST_DIR);
         path[GUEST_DIR.len()..GUEST_DIR.len() + image.len()].copy_from_slice(image);
-        match sys::open_root(&path[..GUEST_DIR.len() + image.len() + 1], O_RDONLY) {
+        match sys::open_root(&path[..GUEST_DIR.len() + image.len() + 1], sys::OpenFlags::READ) {
             h if h > 0 => {
                 self.image = Some(FileSource(h as u32));
                 Ok(())

@@ -134,7 +134,7 @@ impl FileAt {
             let _ = sys::close_typed(c);
         }
         let n = self.path.iter().position(|&b| b == 0).unwrap_or(0);
-        let c = sys::open_at(self.dir, &self.path[..n + 1], 0);
+        let c = sys::open_at(self.dir, &self.path[..n + 1], sys::OpenFlags::READ);
         if c < 0 {
             return false;
         }
@@ -236,7 +236,7 @@ fn create(root: u32, path: &[u8]) -> Result<u32, i32> {
     if path.len() >= 64 {
         return Err(profile_usage());
     }
-    let f = open_beneath(root, path, O_WRONLY | O_CREAT | O_TRUNC);
+    let f = open_beneath(root, path, REWRITE);
     if f < 0 {
         return Err(err_rc(b"open", f));
     }

@@ -115,14 +115,15 @@ mod tests {
             self.0.borrow_mut().console.extend_from_slice(buf);
             buf.len() as i64
         }
-        fn file_open(&self, path: &[u8], flags: u64) -> i64 {
+        fn file_open(&self, path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
             let mut m = self.0.borrow_mut();
             let p = trim(path).to_vec();
-            if !m.denied_prefix.is_empty() && p.starts_with(&m.denied_prefix) && flags & 0x40 != 0 {
+            let create = flags.contains(azos_abi::fs::OpenFlags::CREATE);
+            if !m.denied_prefix.is_empty() && p.starts_with(&m.denied_prefix) && create {
                 return -(azos_abi::error::Status::Denied as i64);
             }
             if !m.files.contains_key(&p) {
-                if flags & 0x40 == 0 {
+                if !create {
                     return -1;
                 }
                 m.files.insert(p.clone(), Vec::new());
@@ -236,7 +237,7 @@ mod tests {
         fn page_size(&self) -> u64 {
             4096
         }
-        fn mmap(&self, _addr: u64, len: u64, _prot: u64, _flags: u64) -> i64 {
+        fn mmap(&self, _addr: u64, len: u64, _prot: azos_abi::mem::Prot, _flags: azos_abi::mem::MapFlags) -> i64 {
             let mut m = self.0.borrow_mut();
             let at = m.map_next;
             m.map_next += (len + 4095) & !4095;
@@ -326,9 +327,9 @@ mod tests {
             m.handles.insert(h, (path, new as usize, None));
             new
         }
-        fn mprotect(&self, addr: u64, len: u64, prot: u64) -> i64 {
-            self.0.borrow_mut().protects.push((addr, len, prot));
-            if prot & 4 != 0 { -(azos_abi::error::Status::Denied as i64) } else { 0 }
+        fn mprotect(&self, addr: u64, len: u64, prot: azos_abi::mem::Prot) -> i64 {
+            self.0.borrow_mut().protects.push((addr, len, prot.bits()));
+            0
         }
         fn futex_wait(&self, addr: u64, expected: u32, timeout_ns: u64) -> i64 {
             let mut m = self.0.borrow_mut();
@@ -882,11 +883,12 @@ mod tests {
         let r = rt();
         assert_eq!(call(&r, nr::MPROTECT, [0x4000_0000, 8192, 1, 0, 0, 0]), 0);
         assert_eq!(call(&r, nr::MPROTECT, [0x4000_0000, 8192, 5, 0, 0, 0]), -le::EACCES);
-        assert_eq!(r.native().0.borrow().protects, vec![(0x4000_0000, 8192, 1), (0x4000_0000, 8192, 5)]);
+        // `PROT_EXEC` never reaches the native call, which has no execute bit.
+        assert_eq!(r.native().0.borrow().protects, vec![(0x4000_0000, 8192, 1)]);
         // Empty: success when aligned, no native call.
         assert_eq!(call(&r, nr::MPROTECT, [0x4000_0000, 0, 1, 0, 0, 0]), 0);
         assert_eq!(call(&r, nr::MPROTECT, [0x4000_0001, 0, 1, 0, 0, 0]), -le::EINVAL);
-        assert_eq!(r.native().0.borrow().protects.len(), 2);
+        assert_eq!(r.native().0.borrow().protects.len(), 1);
     }
 
     #[test]

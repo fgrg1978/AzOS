@@ -5,7 +5,7 @@
 //! The calls are covered from ring 3 by the boot rows of the ported programs.
 
 use azos_abi::syscall_nr::{STAT_BYTES, STAT_OFF_MODE, STAT_OFF_MTIME, STAT_OFF_SIZE, STAT_S_IFDIR, STAT_S_IFREG};
-use azos_stdrt::fspure::{normalize, open_flags, parent_of, OpenError, PathError, Stat, O_APPEND, O_CREAT, O_RDWR, O_TRUNC, O_WRONLY, PATH_MAX};
+use azos_stdrt::fspure::{normalize, open_flags, parent_of, OpenError, OpenFlags as F, PathError, Stat, PATH_MAX};
 
 fn norm(base: &str, path: &str) -> Result<String, PathError> {
     normalize(base.as_bytes(), path.as_bytes()).map(|p| String::from_utf8(p.bytes().to_vec()).unwrap())
@@ -57,18 +57,19 @@ fn bad_paths_are_refused() {
 }
 
 /// The flags `File::open`, `File::create` and `OpenOptions` map to.
-/// **Canary:** swapping `O_WRONLY` and `O_RDWR` fails the second and third.
+/// **Canary:** swapping `WRITE` and `READ_WRITE` fails the second and third.
 #[test]
 fn open_options_become_native_flags() {
-    assert_eq!(open_flags(true, false, false, false, false, false), Ok(0));
-    assert_eq!(open_flags(false, true, false, true, true, false), Ok(O_WRONLY | O_CREAT | O_TRUNC));
-    assert_eq!(open_flags(true, true, false, false, false, false), Ok(O_RDWR));
-    assert_eq!(open_flags(false, false, true, false, true, false), Ok(O_WRONLY | O_APPEND | O_CREAT));
+    assert_eq!(open_flags(true, false, false, false, false, false), Ok(F::READ));
+    assert_eq!(open_flags(false, true, false, true, true, false), Ok(F::WRITE | F::CREATE | F::TRUNCATE));
+    assert_eq!(open_flags(true, true, false, false, false, false), Ok(F::READ_WRITE));
+    assert_eq!(open_flags(false, false, true, false, true, false), Ok(F::WRITE | F::APPEND | F::CREATE));
+    assert_eq!(open_flags(true, false, true, false, false, false), Ok(F::READ_WRITE | F::APPEND));
 }
 
 /// What `std` refuses on every platform is refused; `create_new` is refused
 /// because the native open cannot fail on an existing file.
-/// **Canary:** answering `create_new` with `O_CREAT` would make it a silent `create`.
+/// **Canary:** answering `create_new` with `CREATE` would make it a silent `create`.
 #[test]
 fn impossible_combinations_are_refused() {
     assert_eq!(open_flags(false, false, false, false, false, false), Err(OpenError::Invalid));

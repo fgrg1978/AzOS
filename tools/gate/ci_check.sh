@@ -12775,6 +12775,8 @@ host_job host_canary_row "linux: kill how canary (linux-rt)" linux-rt-tests cana
 # The native statuses reach a Linux program only through STATUS_ERRNO: a word
 # that names no status is EIO. The canary passes such a word through again.
 host_job host_canary_row "linux: unmapped native word canary (linux-abi)" linux-abi-tests errno-passthrough-canary an_unmapped_native_word_is_refused_not_passed_through
+# The native open flags: Linux's `O_APPEND` must become `APPEND`, never `TRUNCATE`.
+host_job host_canary_row "linux: append maps to truncate canary (linux-abi)" linux-abi-tests append-maps-to-truncate-canary append_maps_to_append
 host_job host_canary_row "linux: exec pin canary (sched)" sched-policy-tests exec-pin-kept-canary an_exec_pins_to_the_rows_hart_or_to_none
 host_job host_canary_row "linux: fork past instances canary (sched)" sched-policy-tests fork-row-instance-canary a_fork_child_is_refused_past_its_rows_instances
 host_job host_canary_row "ext4: an open's badge is its slot canary" ext4-tests badge-slot-canary a_badge_from_an_earlier_server_reaches_nothing

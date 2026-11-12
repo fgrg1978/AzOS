@@ -237,7 +237,7 @@ pub trait Native {
     fn console_write(&self, buf: &[u8]) -> i64;
     /// Open `path` (NUL-terminated, absolute) with the native flags, beneath
     /// the task's root `Cap<Dir>` (`NODE_OPENAT`): a `Cap<File>` handle.
-    fn file_open(&self, path: &[u8], flags: u64) -> i64;
+    fn file_open(&self, path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64;
     /// Read through a `Cap<File>` handle or a pipe end.
     fn handle_read(&self, h: u32, buf: &mut [u8]) -> i64;
     /// Write through a `Cap<File>` handle or a pipe end (`-EPIPE` when no
@@ -268,9 +268,9 @@ pub trait Native {
     fn readdir(&self, dir: &[u8], idx: u32, name: &mut [u8; NAME_BYTES]) -> Result<Option<(u32, bool)>, i64>;
     /// The granule `SYS_MO_MAP` rounds a length up to (the build's page size).
     fn page_size(&self) -> u64;
-    /// Anonymous private memory (`SYS_MO_MAP`); `flags` are Linux's
-    /// `MAP_POPULATE | MAP_LOCKED` bits only.
-    fn mmap(&self, addr: u64, len: u64, prot: u64, flags: u64) -> i64;
+    /// Anonymous private memory (`SYS_MO_MAP`); `flags` within
+    /// `MapFlags::ANON`.
+    fn mmap(&self, addr: u64, len: u64, prot: azos_abi::mem::Prot, flags: azos_abi::mem::MapFlags) -> i64;
     /// `SYS_MO_UNMAP`.
     fn munmap(&self, addr: u64, len: u64) -> i64;
     /// Sleep until the monotonic clock reads `deadline_ns` (`SYS_SLEEP_UNTIL`).
@@ -293,8 +293,8 @@ pub trait Native {
     fn exit(&self, code: i32) -> !;
     /// `NODE_SEEK` on a `Cap<File>` handle: the new offset.
     fn handle_seek(&self, h: u32, offset: i64, whence: u32) -> i64;
-    /// `DOMAIN_MPROTECT`: read and write bits only; `PROT_EXEC` is refused.
-    fn mprotect(&self, addr: u64, len: u64, prot: u64) -> i64;
+    /// `DOMAIN_MPROTECT`.
+    fn mprotect(&self, addr: u64, len: u64, prot: azos_abi::mem::Prot) -> i64;
     /// `SYS_FUTEX_WAIT` on the word at `addr` (`timeout_ns` relative, 0: none):
     /// 0 woken, `Again` the word differs, `TimedOut`, `Interrupted`.
     fn futex_wait(&self, addr: u64, expected: u32, timeout_ns: u64) -> i64;
@@ -1265,12 +1265,12 @@ impl<N: Native> Runtime<N> {
         };
         let path = &path[..plen];
         let Some(req) = lx::open_flags(flags, arch()) else { return neg(le::EINVAL) };
-        let accmode = (req.native & 3) as u8;
+        let accmode = (flags & lx::oflag::O_ACCMODE) as u8;
         let cloexec = flags & lx::oflag::O_CLOEXEC != 0;
 
         // A directory is the runtime's own descriptor, read later through
         // `readdir`; a create never names one.
-        if req.native & lx::oflag::O_CREAT == 0 {
+        if !req.native.contains(azos_abi::fs::OpenFlags::CREATE) {
             match self.is_dir(path) {
                 Ok(true) => {
                     if accmode != 0 {
@@ -1689,11 +1689,11 @@ impl<N: Native> Runtime<N> {
     /// is how Linux refuses, and the program (malloc) falls back to `mmap`.
     /// Shrinking is not done: a request below the break answers the break.
     fn sys_brk(&self, addr: u64) -> i64 {
-        use lx::mman::*;
+        use azos_abi::mem::{MapFlags, Prot};
         let page = self.native.page_size();
         self.locked(|s| {
             if s.brk_end == 0 {
-                let first = self.native.mmap(0, page, PROT_READ | PROT_WRITE, 0);
+                let first = self.native.mmap(0, page, Prot::READ_WRITE, MapFlags::NONE);
                 if first <= 0 {
                     return 0;
                 }
@@ -1711,7 +1711,7 @@ impl<N: Native> Runtime<N> {
             };
             if want > s.brk_end {
                 let more = want - s.brk_end;
-                let at = self.native.mmap(0, more, PROT_READ | PROT_WRITE, 0);
+                let at = self.native.mmap(0, more, Prot::READ_WRITE, MapFlags::NONE);
                 if at != s.brk_end as i64 {
                     // Not next to the run (or refused): give back what was mapped.
                     if at > 0 {
@@ -1734,12 +1734,12 @@ impl<N: Native> Runtime<N> {
             return neg(le::ENOSYS);
         }
         let _ = fd;
-        let flags = match anon_map_flags(len, prot, flags) {
-            Ok(f) => f,
+        let (prot, flags) = match anon_map_flags(len, prot, flags) {
+            Ok(pf) => pf,
             Err(e) => return e,
         };
-        // The hint, `MAP_FIXED_NOREPLACE` and the pre-commit bits travel (same
-        // values in both ABIs); the kernel places the mapping.
+        // The hint, `EXACT` and the pre-commit bits travel; the kernel places
+        // the mapping.
         let r = self.native.mmap(addr, len, prot, flags);
         lx::errno_from_native(r, le::ENOMEM)
     }
@@ -1869,9 +1869,14 @@ impl<N: Native> Runtime<N> {
         }
     }
 
-    /// `mprotect`: the native call refuses `PROT_EXEC`, so W^X holds here as
-    /// it did in the kernel's table. An empty range is success when aligned.
+    /// `mprotect`: `PROT_EXEC` is refused before the native call, which has
+    /// no execute bit, so W^X holds here as it did in the kernel's table. An
+    /// empty range is success when aligned.
     fn sys_mprotect(&self, addr: u64, len: u64, prot: u64) -> i64 {
+        let prot = match lx::mman::mprotect_prot(prot) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         if len == 0 {
             return if addr & (self.native.page_size() - 1) == 0 { 0 } else { neg(le::EINVAL) };
         }

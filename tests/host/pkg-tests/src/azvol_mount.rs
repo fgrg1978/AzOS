@@ -49,7 +49,7 @@ mod stage;
 mod snap;
 
 use azvol::{DevError, FormatOptions, Kind, Volume, BLOCK_SIZE};
-use stage::{Files, Paths, Platform, Stage, Unlinked, O_APPEND, O_CREAT, O_TRUNC, O_WRONLY, STAGE_MOUNT};
+use stage::{Files, OpenFlags, Paths, Platform, Stage, Unlinked, STAGE_MOUNT};
 
 const SECTOR: usize = 512;
 
@@ -196,9 +196,9 @@ fn split(p: &[u8]) -> (&[u8], &[u8]) {
 struct EngineFiles(Rc<RefCell<World>>);
 
 impl Files for EngineFiles {
-    fn open(&mut self, path: &[u8], flags: u64) -> Option<u32> {
+    fn open(&mut self, path: &[u8], flags: OpenFlags) -> Option<u32> {
         let mut w = self.0.borrow_mut();
-        let write = flags & O_WRONLY != 0;
+        let write = flags.contains(OpenFlags::WRITE);
         w.next += 1;
         let h = w.next;
         if let Some(rel) = vol_path(path) {
@@ -207,23 +207,23 @@ impl Files for EngineFiles {
             let dir = v.lookup_path(parent).ok()?;
             let ino = match v.lookup(dir, name) {
                 Ok(e) => e.ino,
-                Err(azvol::Error::NotFound) if flags & O_CREAT != 0 => v.create(dir, name, Kind::File, 0o644).ok()?,
+                Err(azvol::Error::NotFound) if flags.contains(OpenFlags::CREATE) => v.create(dir, name, Kind::File, 0o644).ok()?,
                 Err(_) => return None,
             };
-            if flags & O_TRUNC != 0 {
+            if flags.contains(OpenFlags::TRUNCATE) {
                 v.truncate(ino, 0).ok()?;
             }
-            w.opens.insert(h, Open::Vol { ino, pos: 0, append: flags & O_APPEND != 0 });
+            w.opens.insert(h, Open::Vol { ino, pos: 0, append: flags.contains(OpenFlags::APPEND) });
             return Some(h);
         }
         let existing = w.boot.get(path).cloned();
         let buf = match (existing, write) {
             (Some(b), false) => b,
             (None, false) => return None,
-            (Some(b), true) if flags & O_APPEND != 0 => b,
-            (Some(_), true) if flags & O_TRUNC != 0 => Vec::new(),
+            (Some(b), true) if flags.contains(OpenFlags::APPEND) => b,
+            (Some(_), true) if flags.contains(OpenFlags::TRUNCATE) => Vec::new(),
             (Some(b), true) => b,
-            (None, true) if flags & O_CREAT != 0 => Vec::new(),
+            (None, true) if flags.contains(OpenFlags::CREATE) => Vec::new(),
             (None, true) => return None,
         };
         w.opens.insert(h, Open::Boot { path: path.to_vec(), pos: 0, buf, write });

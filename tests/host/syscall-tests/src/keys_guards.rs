@@ -484,12 +484,13 @@ struct MemFiles {
 }
 
 impl crate::file_ops::FileOps for MemFiles {
-    fn open_at(&self, _root: &[u8], rel: &[u8], flags: u32) -> i64 {
+    fn open_at(&self, _root: &[u8], rel: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
         if !self.writable {
             return -1;
         }
         let mut f = self.files.lock().unwrap();
-        assert_eq!(flags, 1 | 0x40 | 0x200, "created for writing, emptied");
+        use azos_abi::fs::OpenFlags as F;
+        assert_eq!(flags, F::WRITE | F::CREATE | F::TRUNCATE, "created for writing, emptied");
         f.retain(|(p, _)| p != rel);
         f.push((rel.to_vec(), Vec::new()));
         (f.len() - 1) as i64

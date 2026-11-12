@@ -152,7 +152,7 @@ fn writes() -> Vec<(i32, usize)> {
 struct Disk;
 
 impl crate::file_ops::FileOps for Disk {
-    fn open_at(&self, _root: &[u8], _path: &[u8], _flags: u32) -> i64 { -1 }
+    fn open_at(&self, _root: &[u8], _path: &[u8], _flags: azos_abi::fs::OpenFlags) -> i64 { -1 }
     fn close(&self, _fd: i32) -> i64 { -1 }
     fn read(&self, _fd: i32, _dst: &mut [u8]) -> i64 { -1 }
     fn write(&self, fd: i32, src: &[u8]) -> i64 {

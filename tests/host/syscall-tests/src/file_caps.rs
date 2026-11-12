@@ -47,7 +47,7 @@ fn closes() -> Vec<i32> {
 struct Disk;
 
 impl crate::file_ops::FileOps for Disk {
-    fn open_at(&self, _root: &[u8], _path: &[u8], _flags: u32) -> i64 {
+    fn open_at(&self, _root: &[u8], _path: &[u8], _flags: azos_abi::fs::OpenFlags) -> i64 {
         let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
         let fd = (3..).find(|fd| !open.contains(fd)).unwrap();
         open.push(fd);
@@ -179,7 +179,9 @@ fn the_capability_an_open_mints_follows_the_access_mode() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    for (flags, read, write) in [(0u64, true, false), (1, false, true), (2, true, true)] {
+    use azos_abi::fs::OpenFlags as F;
+    for (flags, read, write) in [(F::READ, true, false), (F::WRITE, false, true), (F::READ_WRITE, true, true)] {
+        let flags = flags.bits();
         let raw = open(flags);
         assert!(raw >= 0, "open with access mode {flags} returned {raw}");
         let cap = file_cap(raw);
@@ -192,10 +194,13 @@ fn the_capability_an_open_mints_follows_the_access_mode() {
         assert!(open_fds().contains(&fd), "the cap names fd {fd}, which the filesystem never opened");
     }
 
-    // Mode 3 means nothing, and is refused before the filesystem is asked.
+    // An open with neither READ nor WRITE, or with a bit `OpenFlags` does not
+    // name, means nothing, and is refused before the filesystem is asked.
     let before = open_fds().len();
-    assert_eq!(open(3), err(Status::Invalid));
-    assert_eq!(open_fds().len(), before, "access mode 3 opened a descriptor");
+    for bad in [0, F::CREATE.bits(), F::ALL.bits() + 1, F::READ.bits() | 1 << 40] {
+        assert_eq!(open(bad), err(Status::Invalid), "open flags {bad:#x}");
+    }
+    assert_eq!(open_fds().len(), before, "a refused open opened a descriptor");
 }
 
 /// Reads and writes reach the named descriptor only with their permission, and
@@ -206,7 +211,7 @@ fn reads_and_writes_need_their_permission_and_a_refusal_is_recorded() {
     let _g = serial();
     let s = ring3_caller(TID);
 
-    let ro = open(0);
+    let ro = open(azos_abi::fs::OpenFlags::READ.bits());
     assert!(ro >= 0);
     assert_eq!(super::sys_file_read_typed(ro as u64, BUF, 8), 8);
     let landed = unsafe { core::slice::from_raw_parts(s.mem.add(64), 8) };
@@ -214,7 +219,7 @@ fn reads_and_writes_need_their_permission_and_a_refusal_is_recorded() {
     assert_eq!(super::sys_file_write_typed(ro as u64, BUF, 8), err(Status::CapPerms));
     assert_eq!(seen(), vec![denial(CapError::MissingPerms)]);
 
-    let wo = open(1);
+    let wo = open(azos_abi::fs::OpenFlags::WRITE.bits());
     assert!(wo >= 0);
     assert_eq!(super::sys_file_write_typed(wo as u64, BUF, 4), 4);
     assert_eq!(super::sys_file_read_typed(wo as u64, BUF, 4), err(Status::CapPerms));
@@ -229,14 +234,14 @@ fn close_typed_revokes_then_releases_and_a_second_close_is_stale() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    let raw = open(0);
+    let raw = open(azos_abi::fs::OpenFlags::READ.bits());
     let fd = fd_of(TID, raw);
     assert_eq!(super::sys_close_typed(raw as u64), 0);
     assert!(!open_fds().contains(&fd), "close_typed returned 0 and fd {fd} is still open");
 
     // The number is free, so the next open takes it. The old handle must not
     // reach the file that now owns it.
-    let again = open(0);
+    let again = open(azos_abi::fs::OpenFlags::READ.bits());
     assert_eq!(fd_of(TID, again), fd, "the stand-in did not reuse the number; the test proves nothing");
     assert_eq!(super::sys_file_read_typed(raw as u64, BUF, 4), err(Status::CapStale));
     assert_eq!(super::sys_close_typed(raw as u64), err(Status::CapStale));
@@ -257,7 +262,7 @@ fn a_refused_grant_closes_the_descriptor_it_just_opened() {
         n += 1;
         assert!(n as usize <= azos_ipc::cap::MAX_CAPS_PER_TASK, "the cap table never filled");
     }
-    assert_eq!(open(0), err(Status::TableFull));
+    assert_eq!(open(azos_abi::fs::OpenFlags::READ.bits()), err(Status::TableFull));
     assert!(open_fds().is_empty(), "the descriptor opened for an ungranted capability was left open: {:?}", open_fds());
     assert_eq!(closes().len(), 1);
 }
@@ -316,7 +321,7 @@ fn an_op_mask_gates_each_file_op_by_its_class() {
     let _s = ring3_caller(TID);
     let denied = err(Status::CapPerms);
 
-    let rw = open(2);
+    let rw = open(azos_abi::fs::OpenFlags::READ_WRITE.bits());
     assert!(rw >= 0);
     let fd = fd_of(TID, rw);
     let (rd, wr, ctl) = (
@@ -345,7 +350,8 @@ fn an_op_mask_gates_each_file_op_by_its_class() {
         op_masked(TID, dir, classes(&[CLASS_FS_OPEN])),
         op_masked(TID, dir, classes(&[CLASS_READ])),
     );
-    assert_eq!(super::sys_file_openat_typed(read_dir, SCRATCH as u64, 0), denied);
-    let opened = super::sys_file_openat_typed(open_dir, SCRATCH as u64, 0);
+    let read = azos_abi::fs::OpenFlags::READ.bits();
+    assert_eq!(super::sys_file_openat_typed(read_dir, SCRATCH as u64, read), denied);
+    let opened = super::sys_file_openat_typed(open_dir, SCRATCH as u64, read);
     assert!(opened >= 0, "openat through the FS_OPEN copy returned {opened}");
 }

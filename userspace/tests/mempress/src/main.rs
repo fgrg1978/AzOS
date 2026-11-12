@@ -23,7 +23,7 @@ use sys::dev::{MemCtlCall, MemCtlClient};
 
 const PAGE: usize = sys::PAGE_SIZE;
 const WORDS: usize = PAGE / 8;
-const RW: u64 = sys::PROT_READ | sys::PROT_WRITE;
+const RW: sys::Prot = sys::Prot::READ_WRITE;
 
 /// How long a step waits on the kernel before it says the kernel did not act.
 const PATIENCE_MS: u64 = 60_000;
@@ -165,7 +165,7 @@ impl Pressure {
 }
 
 fn map(pages: usize) -> Option<usize> {
-    let r = sys::mmap(0, (pages * PAGE) as u64, RW, 0, sys::MAP_ANON_FD, 0);
+    let r = sys::mmap(0, (pages * PAGE) as u64, RW, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
     (r > 0).then_some(r as usize)
 }
 

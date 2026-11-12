@@ -138,6 +138,10 @@ pub mod sched;
 pub mod time;
 pub use azos_abi::call_error;
 pub use azos_abi::cap::{targets, Cap, CapPerms, CapRef, CapTarget};
+#[cfg(not(target_arch = "riscv32"))]
+pub use azos_abi::fs::OpenFlags;
+#[cfg(not(target_arch = "riscv32"))]
+pub use azos_abi::mem::{MapFlags, Prot};
 
 word64! {
 use core::arch::asm;
@@ -1567,22 +1571,21 @@ static ROOT_DIR_CAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 /// [`cstr!`], which appends the terminator at compile time:
 ///
 /// ```ignore
-/// let f = sys::open_at(dir, sys::cstr!(b"CONFIG.INI"), 0);
+/// let f = sys::open_at(dir, sys::cstr!(b"CONFIG.INI"), OpenFlags::READ);
 /// ```
 ///
-/// `flags & 3` is the access mode and sets the capability's permissions
-/// (`O_RDONLY` 0 -> `READ`, `O_WRONLY` 1 -> `WRITE`, `O_RDWR` 2 -> both); mode
-/// 3 is `Invalid`. An open that writes, creates or truncates needs a tree of
+/// `OpenFlags::READ` and `WRITE` set the capability's permissions; an open
+/// with neither is `Invalid`. An open that writes, creates or truncates needs a tree of
 /// the task's row with `WRITE` that covers the file (`dir` itself when granted
 /// with `WRITE`, else another one): the root directory only names where to
 /// look, a write is authorised by the row's write trees (`CapPerms`). Returns the handle (`>= 0`), `-1` if the open
 /// fails, `CapKind` when `dir` is not a directory, or `TableFull` when the
 /// capability table is full.
-pub fn open_at(dir: u32, rel: &[u8], flags: u64) -> isize {
+pub fn open_at(dir: u32, rel: &[u8], flags: OpenFlags) -> isize {
     if !has_nul(rel) {
         return E_INVAL;
     }
-    invoke(dir, invoke_abi::NODE_OPENAT, [rel.as_ptr() as u64, flags, 0, 0]).0
+    invoke(dir, invoke_abi::NODE_OPENAT, [rel.as_ptr() as u64, flags.bits(), 0, 0]).0
 }
 
 /// Open `path`, a NUL-terminated absolute name such as `/fat/CONFIG.INI`,
@@ -1590,7 +1593,7 @@ pub fn open_at(dir: u32, rel: &[u8], flags: u64) -> isize {
 /// leading `/`s taken off. `NotFound` when the task's row grants no root
 /// directory (nothing is opened then, and the caller sees a plain failure, not
 /// a capability error from a garbage handle); otherwise as [`open_at`].
-pub fn open_root(path: &[u8], flags: u64) -> isize {
+pub fn open_root(path: &[u8], flags: OpenFlags) -> isize {
     let root = root_dir();
     if root < 0 {
         return root;
@@ -1893,10 +1896,9 @@ pub fn file_seek_typed(cap: u32, offset: i64, whence: u64) -> isize {
     invoke(cap, invoke_abi::NODE_SEEK, [offset as u64, whence, 0, 0]).0
 }
 
-/// Change the protection of this task's own pages (`DOMAIN_MPROTECT`): `prot`
-/// is read and write bits only, `PROT_EXEC` is refused.
-pub fn mprotect(addr: u64, len: u64, prot: u64) -> isize {
-    domain_op(invoke_abi::DOMAIN_MPROTECT, [addr, len, prot, 0])
+/// Change the protection of this task's own pages (`DOMAIN_MPROTECT`).
+pub fn mprotect(addr: u64, len: u64, prot: Prot) -> isize {
+    domain_op(invoke_abi::DOMAIN_MPROTECT, [addr, len, prot.bits(), 0])
 }
 
 /// Name the word the calling thread's end clears and wakes (`DOMAIN_SET_CLEAR_TID`;
@@ -2107,31 +2109,26 @@ pub fn mcast_leave_typed(cap: u32, group: [u8; 4]) -> isize {
 /// accepted, but the kernel supports **anonymous mappings only** — it
 /// returns `-1` unless `fd == u64::MAX` (i.e. `-1`). `addr` and `offset` are
 /// ignored, and the mapping is placed at the current brk, except with
-/// [`MAP_FIXED_NOREPLACE`] in `flags`: exactly at `addr`, inside a Linux
+/// `MapFlags::EXACT` in `flags`: exactly at `addr`, inside a Linux
 /// driver server's module window (`SYS_MO_MAP`). `prot` is
-/// honoured: [`PROT_READ`] maps read-only pages (a store faults),
-/// [`PROT_READ`]` | `[`PROT_WRITE`] read-write ones, `0` reserves the range
-/// and maps nothing, `PROT_EXEC` is refused. `len` is capped at
+/// honoured: `Prot::READ` maps read-only pages (a store faults),
+/// `Prot::READ_WRITE` read-write ones, `Prot::NONE` reserves the range
+/// and maps nothing. `len` is capped at
 /// `azos_mm::pager::MAX_MAP_BYTES`.
 ///
 /// Returns the mapped virtual address, or `-1`. Kernel tasks get `-1`.
-pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> isize {
+pub fn mmap(addr: u64, len: u64, prot: Prot, flags: MapFlags, fd: u64, offset: u64) -> isize {
     let _ = offset;
     // The anonymous form only: a file descriptor names no memory.
     if fd != MAP_ANON_FD {
         return -1;
     }
-    unsafe { syscall5(SYS_MO_MAP, 0, addr, len, prot, flags) }
+    unsafe { syscall5(SYS_MO_MAP, 0, addr, len, prot.bits(), flags.bits()) }
 }
 
 /// `fd` value [`mmap`] requires for an anonymous mapping.
 pub const MAP_ANON_FD: u64 = u64::MAX;
 
-pub use azos_abi::syscall_nr::MMAP_MAP_FIXED_NOREPLACE as MAP_FIXED_NOREPLACE;
-
-/// [`mmap`]'s `prot` bits (Linux's values).
-pub const PROT_READ: u64 = 1;
-pub const PROT_WRITE: u64 = 2;
 
 /// Unmap memory at `addr` for `len` bytes.
 pub fn munmap(addr: u64, len: u64) -> isize {

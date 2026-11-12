@@ -12,24 +12,13 @@ use azos_abi::syscall_nr::{SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP};
 
 use super::{invoke, syscall2, syscall3, syscall5};
 
-/// The access of a mapping. Executable pages come only from a verified
-/// image or module, never from a map.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Prot(u64);
-
-impl Prot {
-    /// Reserved: the range is held and nothing is mapped.
-    pub const NONE: Self = Self(0);
-    /// Read-only: a store faults.
-    pub const READ: Self = Self(1);
-    pub const READ_WRITE: Self = Self(1 | 2);
-}
+pub use azos_abi::mem::Prot;
 
 /// Map `len` bytes of zeroed anonymous memory with `prot`, placed by the
 /// kernel.
 #[inline(always)]
 pub fn map_anon(len: usize, prot: Prot) -> Result<NonNull<u8>, MemError> {
-    address(unsafe { syscall5(SYS_MO_MAP, 0, 0, len as u64, prot.0, 0) })
+    address(unsafe { syscall5(SYS_MO_MAP, 0, 0, len as u64, prot.bits(), 0) })
 }
 
 /// Unmap `len` bytes of anonymous memory at `at`.
@@ -41,7 +30,7 @@ pub fn unmap_anon(at: NonNull<u8>, len: usize) -> Result<(), MemError> {
 /// Change the access of `len` bytes of the caller's own pages at `at`.
 #[inline(always)]
 pub fn protect(at: NonNull<u8>, len: usize, prot: Prot) -> Result<(), MemError> {
-    done(invoke(DOMAIN_SELF.as_raw(), DOMAIN_MPROTECT, [at.as_ptr() as u64, len as u64, prot.0, 0]).0)
+    done(invoke(DOMAIN_SELF.as_raw(), DOMAIN_MPROTECT, [at.as_ptr() as u64, len as u64, prot.bits(), 0]).0)
 }
 
 /// A shared region of `pages` pages with the creation word `perms`

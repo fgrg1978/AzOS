@@ -51,9 +51,13 @@ pub mod error;
 pub mod foreign;
 /// How a task ended: the exit note `DOMAIN_WAIT`, the death notice and the exit record carry.
 pub mod exit_note;
+/// The words of the file calls: open flags (and the native stat record).
+pub mod fs;
 pub mod invoke;
 pub mod io_ring;
 pub mod ipc_msg;
+/// The words of the memory calls: protection and map flags.
+pub mod mem;
 pub mod nic_queue;
 pub mod power;
 /// The cross-level admission rule boot and run-time admission share.

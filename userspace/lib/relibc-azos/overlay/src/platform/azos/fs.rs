@@ -260,9 +260,13 @@ pub(crate) fn openat(dirfd: c_int, path: CStr, oflag: c_int, _mode: mode_t) -> R
         Err(Errno(ENOENT)) if create && !want_dir => {}
         Err(e) => return Err(e),
     }
-    // The access mode, O_CREAT and O_TRUNC are the open flags of the vfs (Linux's
-    // numbers, which the headers of this platform use); O_APPEND rides along.
-    let native = (oflag & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND)) as u64;
+    // The access mode, O_CREAT, O_TRUNC and O_APPEND become the native open flags
+    // through the Linux personality's translation (this platform's headers use
+    // Linux's numbers); the rest is this layer's own.
+    let core = (oflag & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND)) as u64;
+    let arch = azos_linux_abi::Arch::native().unwrap_or(azos_linux_abi::Arch::Riscv64);
+    let Some(req) = azos_linux_abi::open_flags(core, arch) else { return Err(Errno(EINVAL)) };
+    let native = req.native;
     // POSIX paths resolve against the task's root `Cap<Dir>`: the kernel opens
     // the name beneath it and cannot be led out of it.
     let root = azos_libsys::root_dir();

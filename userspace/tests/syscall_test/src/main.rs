@@ -106,22 +106,22 @@ unsafe fn syscall1(nr: u64, x0: u64) -> i64 {
 /// The bytes taken, or a negative errno.
 unsafe fn console_write(msg: &[u8]) -> i64 {
     unsafe {
-        let h = syscall4(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, ty::CONSOLE.raw() as u64, 0);
+        let h = syscall5(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, ty::CONSOLE.raw() as u64, 0, 0);
         if h < 0 {
             return h;
         }
-        syscall4(SYS_INVOKE, h as u64, INVOKE_REGS | LOG_CONSOLE_WRITE as u64, msg.as_ptr() as u64, msg.len() as u64)
+        syscall5(SYS_INVOKE, h as u64, INVOKE_REGS | LOG_CONSOLE_WRITE as u64, msg.as_ptr() as u64, msg.len() as u64, 0)
     }
 }
 
 #[inline(always)]
-unsafe fn syscall4(nr: u64, x0: u64, x1: u64, x2: u64, x3: u64) -> i64 {
+unsafe fn syscall5(nr: u64, x0: u64, x1: u64, x2: u64, x3: u64, x4: u64) -> i64 {
     let ret: i64;
     unsafe {
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
             "svc #0", in("x8") nr, inlateout("x0") x0 as i64 => ret,
-            in("x1") x1, in("x2") x2, in("x3") x3,
+            in("x1") x1, in("x2") x2, in("x3") x3, in("x4") x4,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
@@ -130,7 +130,7 @@ unsafe fn syscall4(nr: u64, x0: u64, x1: u64, x2: u64, x3: u64) -> i64 {
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "syscall", inlateout("rax") nr as i64 => ret,
-            in("rdi") x0, in("rsi") x1, in("rdx") x2, in("r10") x3,
+            in("rdi") x0, in("rsi") x1, in("rdx") x2, in("r10") x3, in("r8") x4,
             lateout("rcx") _, lateout("r11") _,
             options(nostack),
         );
@@ -141,8 +141,8 @@ unsafe fn syscall4(nr: u64, x0: u64, x1: u64, x2: u64, x3: u64) -> i64 {
 /// One page of anonymous read-write memory (`SYS_MO_MAP`, `a0` 0): its
 /// address, or `-1`.
 unsafe fn map_page() -> i64 {
-    const PROT_RW: u64 = 3;
-    unsafe { syscall4(SYS_MO_MAP, 0, 0, 4096, PROT_RW) }
+    use azos_abi::mem::{MapFlags, Prot};
+    unsafe { syscall5(SYS_MO_MAP, 0, 0, 4096, Prot::READ_WRITE.bits(), MapFlags::NONE.bits()) }
 }
 
 fn fail() -> ! {

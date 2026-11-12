@@ -39,7 +39,9 @@ pub(crate) unsafe fn mmap(
         // Code is mapped by the loader from a signed image, never by the program.
         return Err(Errno(EACCES));
     }
-    let r = azos_libsys::mmap(addr as u64, len as u64, prot as u64, flags as u64, azos_libsys::MAP_ANON_FD, 0);
+    let (prot, flags) = azos_linux_abi::mman::anon_map_flags(len as u64, prot as u64, flags as u64)
+        .map_err(|_| Errno(EINVAL))?;
+    let r = azos_libsys::mmap(addr as u64, len as u64, prot, flags, azos_libsys::MAP_ANON_FD, 0);
     // "-1": the mapping could not be made.
     if r == -1 {
         return Err(Errno(ENOMEM));

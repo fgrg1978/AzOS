@@ -55,8 +55,8 @@ const SHARED: u64 = crate::file_map::MAP_SHARED;
 const PRIVATE: u64 = crate::file_map::MAP_PRIVATE;
 const RW: u64 = 3;
 const RO: u64 = 1;
-const O_RDONLY: u64 = 0;
-const O_RDWR: u64 = 2;
+const READ: u64 = azos_abi::fs::OpenFlags::READ.bits();
+const READ_WRITE: u64 = azos_abi::fs::OpenFlags::READ_WRITE.bits();
 
 /// Pages of a cache window (`MAX_MEMOBJ_PAGES`).
 const WINDOW: usize = 64;
@@ -152,7 +152,7 @@ static OPEN: Mutex<Vec<(i32, usize, bool)>> = Mutex::new(Vec::new());
 struct Disk;
 
 impl crate::file_ops::FileOps for Disk {
-    fn open_at(&self, _root: &[u8], rel: &[u8], flags: u32) -> i64 {
+    fn open_at(&self, _root: &[u8], rel: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
         let idx = match rel.first() {
             Some(b'A') => 0,
             Some(b'B') => 1,
@@ -162,7 +162,7 @@ impl crate::file_ops::FileOps for Disk {
         };
         let mut open = OPEN.lock().unwrap();
         let fd = (3..).find(|fd| !open.iter().any(|o| o.0 == *fd)).unwrap();
-        open.push((fd, idx, flags & 3 != 0));
+        open.push((fd, idx, flags.contains(azos_abi::fs::OpenFlags::WRITE)));
         fd as i64
     }
     fn close(&self, fd: i32) -> i64 {
@@ -307,7 +307,7 @@ fn shared_mappers_get_one_frame() {
     clean();
     fill_file(0, 3 * PAGE_SIZE + 100);
     let (a, b) = (task(7101, 51), task(7102, 52));
-    let (fa, fb) = (open_as(&a, b'A', O_RDWR), open_as(&b, b'A', O_RDWR));
+    let (fa, fb) = (open_as(&a, b'A', READ_WRITE), open_as(&b, b'A', READ_WRITE));
     // Something charged already, so that a discharge of what was never charged
     // cannot hide at zero.
     enter(&a);
@@ -358,7 +358,7 @@ fn a_shared_store_reaches_the_file_at_fsync_and_at_unmap() {
     clean();
     fill_file(0, 2 * PAGE_SIZE + 10);
     let a = task(7103, 53);
-    let fa = open_as(&a, b'A', O_RDWR);
+    let fa = open_as(&a, b'A', READ_WRITE);
     let va = mmap_ok(&a, fa, 3 * PAGE_SIZE, 0, RW, SHARED);
     fault(&a, va);
     fault(&a, va + 2 * PAGE_SIZE);
@@ -394,8 +394,8 @@ fn a_private_mapping_copies_the_page_and_never_writes() {
     clean();
     fill_file(0, 2 * PAGE_SIZE);
     let (a, b) = (task(7104, 54), task(7105, 55));
-    let fa = open_as(&a, b'A', O_RDWR);
-    let fb = open_as(&b, b'A', O_RDWR);
+    let fa = open_as(&a, b'A', READ_WRITE);
+    let fb = open_as(&b, b'A', READ_WRITE);
     let charged = azos_sched::shim_user_pages();
 
     let vp = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, PRIVATE);
@@ -433,7 +433,7 @@ fn a_mapping_across_windows_is_one_range_of_two_objects() {
     clean();
     fill_file(0, (WINDOW + 8) * PAGE_SIZE);
     let a = task(7106, 56);
-    let fa = open_as(&a, b'A', O_RDWR);
+    let fa = open_as(&a, b'A', READ_WRITE);
     // Eight pages starting four before the end of the first window.
     let off = (WINDOW - 4) * PAGE_SIZE;
     let va = mmap_ok(&a, fa, 8 * PAGE_SIZE, off, RW, SHARED);
@@ -472,7 +472,7 @@ fn a_shared_file_mapping_ends_with_its_space() {
     let pages = azos_ipc::memobj::MAX_MEMOBJ_PAGES;
     fill_file(0, (pages + 4) * PAGE_SIZE);
     let (a, b) = (task(7109, 59), task(7110, 60));
-    let (fa, fb) = (open_as(&a, b'A', O_RDWR), open_as(&b, b'A', O_RDWR));
+    let (fa, fb) = (open_as(&a, b'A', READ_WRITE), open_as(&b, b'A', READ_WRITE));
     // Pages 2..4 of the first window, in both spaces.
     let (va, vb) = (mmap_ok(&a, fa, 2 * PAGE_SIZE, 2 * PAGE_SIZE, RW, SHARED), mmap_ok(&b, fb, 2 * PAGE_SIZE, 2 * PAGE_SIZE, RW, SHARED));
     let (floor, ceiling) = azos_sched::user_mmap_area();
@@ -508,7 +508,7 @@ fn a_shared_file_mapping_is_never_made_executable() {
     clean();
     fill_file(0, 2 * PAGE_SIZE);
     let a = task(7111, 61);
-    let fa = open_as(&a, b'A', O_RDWR);
+    let fa = open_as(&a, b'A', READ_WRITE);
     let va = mmap_ok(&a, fa, PAGE_SIZE, 0, RW, SHARED);
     fault(&a, va);
     assert!(
@@ -526,7 +526,7 @@ fn mprotect_leaves_a_file_mapping_alone() {
     clean();
     fill_file(0, 2 * PAGE_SIZE);
     let a = task(7107, 57);
-    let fa = open_as(&a, b'A', O_RDWR);
+    let fa = open_as(&a, b'A', READ_WRITE);
     for flags in [SHARED, PRIVATE] {
         let va = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RO, flags);
         enter(&a);
@@ -545,7 +545,7 @@ fn a_window_is_mapped_once_per_task() {
     clean();
     fill_file(0, 4 * PAGE_SIZE);
     let a = task(7108, 58);
-    let fa = open_as(&a, b'A', O_RDWR);
+    let fa = open_as(&a, b'A', READ_WRITE);
     let first = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, SHARED);
     assert_eq!(mmap_as(&a, fa, PAGE_SIZE, 2 * PAGE_SIZE, RW, SHARED), Status::Busy.to_syscall_ret());
     // A private mapping of the same window books nothing.
@@ -562,7 +562,7 @@ fn refusals() {
     clean();
     fill_file(0, 2 * PAGE_SIZE);
     let a = task(7109, 59);
-    let (rw, ro, ram) = (open_as(&a, b'A', O_RDWR), open_as(&a, b'A', O_RDONLY), open_as(&a, b'N', O_RDONLY));
+    let (rw, ro, ram) = (open_as(&a, b'A', READ_WRITE), open_as(&a, b'A', READ), open_as(&a, b'N', READ));
     let e = |x: Status| x.to_syscall_ret();
     // A file the cache cannot serve.
     assert_eq!(mmap_as(&a, ram, PAGE_SIZE, 0, RO, SHARED), e(Status::NoDevice));
@@ -603,7 +603,7 @@ fn the_exit_of_a_mapper_writes_its_stores_to_the_file() {
     fill_file(0, 2 * PAGE_SIZE);
     fill_file(1, 2 * PAGE_SIZE);
     let a = task(7110, 60);
-    let fa = open_as(&a, b'A', O_RDWR);
+    let fa = open_as(&a, b'A', READ_WRITE);
     let va = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, SHARED);
     fault(&a, va);
     page_bytes(frame(&a, va))[5] = 0xD5;
@@ -622,7 +622,7 @@ fn a_store_after_the_last_sync_still_reaches_the_file_at_exit() {
     clean();
     fill_file(0, PAGE_SIZE);
     let a = task(7110, 60);
-    let fa = open_as(&a, b'A', O_RDWR);
+    let fa = open_as(&a, b'A', READ_WRITE);
     let va = mmap_ok(&a, fa, PAGE_SIZE, 0, RW, SHARED);
     fault(&a, va);
     page_bytes(frame(&a, va))[9] = 0x11;
@@ -646,7 +646,7 @@ fn the_exit_of_a_mapper_writes_back_only_its_own_windows() {
     fill_file(0, PAGE_SIZE);
     fill_file(1, PAGE_SIZE);
     let (a, b) = (task(7110, 60), task(7111, 61));
-    let (fa, fb) = (open_as(&a, b'A', O_RDWR), open_as(&b, b'B', O_RDWR));
+    let (fa, fb) = (open_as(&a, b'A', READ_WRITE), open_as(&b, b'B', READ_WRITE));
     let (va, vb) = (mmap_ok(&a, fa, PAGE_SIZE, 0, RW, SHARED), mmap_ok(&b, fb, PAGE_SIZE, 0, RW, SHARED));
     fault(&a, va);
     fault(&b, vb);
@@ -677,7 +677,7 @@ fn a_mapping_pins_its_file_through_map_munmap_fork_and_exit() {
     clean();
     fill_file(0, 4 * PAGE_SIZE);
     let (parent, child) = (task(7120, 62), task(7121, 63));
-    let fp = open_as(&parent, b'A', O_RDWR);
+    let fp = open_as(&parent, b'A', READ_WRITE);
     let shared = mmap_ok(&parent, fp, 2 * PAGE_SIZE, 0, RW, SHARED);
     assert_eq!(pinned(0), 1, "mapping pins the file");
     assert_eq!(munmap_as(&parent, shared, 2 * PAGE_SIZE), 0);
@@ -700,7 +700,7 @@ fn a_fork_child_gets_the_private_regions_only() {
     clean();
     fill_file(0, 4 * PAGE_SIZE);
     let (parent, child) = (task(7112, 62), task(7113, 63));
-    let fp = open_as(&parent, b'A', O_RDWR);
+    let fp = open_as(&parent, b'A', READ_WRITE);
     let shared = mmap_ok(&parent, fp, 2 * PAGE_SIZE, 0, RW, SHARED);
     let private = mmap_ok(&parent, fp, 2 * PAGE_SIZE, 2 * PAGE_SIZE, RW, PRIVATE);
     let _ = shared;
@@ -737,7 +737,7 @@ fn a_refused_fork_leaves_the_parents_file_counts() {
     clean();
     fill_file(0, 4 * PAGE_SIZE);
     let (parent, child) = (task(7130, 62), task(7131, 63));
-    let fp = open_as(&parent, b'A', O_RDWR);
+    let fp = open_as(&parent, b'A', READ_WRITE);
     enter(&parent);
     let anon = super::sys_mmap(0, (4 * PAGE_SIZE) as u64, RW, 0, u64::MAX, 0);
     assert!(anon > 0, "mmap failed: {anon}");

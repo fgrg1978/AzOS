@@ -11,6 +11,9 @@ use super::bench_core::{
 };
 use azos_libsys as sys;
 
+/// A file read and written whole: made when missing, cut to zero.
+const REWRITE: sys::OpenFlags = sys::OpenFlags::READ_WRITE.union(sys::OpenFlags::CREATE).union(sys::OpenFlags::TRUNCATE);
+
 pub struct AzosAbi;
 
 impl super::bench_core::Threads for AzosAbi {
@@ -144,7 +147,7 @@ impl Abi for AzosAbi {
 
     /// `/fat/VSBLANES.TXT`, which only a filtered run's disk carries.
     fn lanes(&self) -> super::bench_core::Lanes {
-        let h = sys::open_root(b"/fat/VSBLANES.TXT\0", 0);
+        let h = sys::open_root(b"/fat/VSBLANES.TXT\0", sys::OpenFlags::READ);
         if h < 0 { return super::bench_core::Lanes::all(); }
         let mut buf = [0u8; super::bench_core::LANES_MAX];
         let n = sys::file_read_typed(h as u32, &mut buf);
@@ -241,7 +244,7 @@ impl Mem for AzosAbi {
     /// current brk. `prot` is honoured (read-write here, the
     /// Linux side's `PROT_READ | PROT_WRITE`).
     fn map(&self, len: u64) -> Result<u64, i64> {
-        match sys::mmap(0, len, sys::PROT_READ | sys::PROT_WRITE, 0, sys::MAP_ANON_FD, 0) {
+        match sys::mmap(0, len, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0) {
             r if r < 0 => Err(r as i64),
             r => Ok(r as u64),
         }
@@ -412,7 +415,7 @@ impl Shell for AzosAbi {
     fn fd_close(&self, fd: u64) { let _ = sys::pipe::close(fd as u32); }
 
     fn file_open_read_close(&self, buf: &mut [u8]) -> Result<(), i64> {
-        let h = sys::open_root(b"/fat/VSBENCH.ELF\0", 0);
+        let h = sys::open_root(b"/fat/VSBENCH.ELF\0", sys::OpenFlags::READ);
         if h < 0 {
             return Err(h as i64);
         }
@@ -445,7 +448,7 @@ impl Shell for AzosAbi {
         let Some(fd) = (3..sys::FD_TABLE_LEN as u64).find(|&f| sys::fd_get(f) == sys::FdEntry::Closed) else {
             return Err(-(sys::Status::TableFull as i64)); // TableFull
         };
-        let h = sys::open_root(b"/fat/VSBENCH.ELF\0", 0);
+        let h = sys::open_root(b"/fat/VSBENCH.ELF\0", sys::OpenFlags::READ);
         if h < 0 {
             return Err(h as i64);
         }
@@ -458,8 +461,8 @@ impl Shell for AzosAbi {
     }
 
     fn tmp_setup(&self) -> Result<(), i64> {
-        // O_RDWR | O_CREAT: the tree grant on `/tmp` admits the create.
-        let h = sys::open_root(TMP_PATH, 0x42);
+        // The tree grant on `/tmp` admits the create.
+        let h = sys::open_root(TMP_PATH, sys::OpenFlags::READ_WRITE | sys::OpenFlags::CREATE);
         if h < 0 {
             return Err(h as i64);
         }
@@ -474,8 +477,7 @@ impl Shell for AzosAbi {
     fn disk_setup(&self) -> Result<(), i64> { Ok(()) }
 
     fn disk_write_close(&self, data: &[u8], fsync: bool) -> Result<(), i64> {
-        // O_RDWR | O_CREAT | O_TRUNC.
-        let h = sys::open_root(DISK_PATH, 0x242);
+        let h = sys::open_root(DISK_PATH, REWRITE);
         if h < 0 {
             return Err(h as i64);
         }
@@ -489,7 +491,7 @@ impl Shell for AzosAbi {
     }
 
     fn tmp_open_read_close(&self, buf: &mut [u8]) -> Result<(), i64> {
-        let h = sys::open_root(TMP_PATH, 0);
+        let h = sys::open_root(TMP_PATH, sys::OpenFlags::READ);
         if h < 0 {
             return Err(h as i64);
         }
@@ -531,8 +533,7 @@ impl super::bench_core::Uaccess for AzosAbi {
     }
 
     fn ua_file_setup(&self) -> Result<(), i64> {
-        // O_RDWR | O_CREAT | O_TRUNC.
-        let h = sys::open_root(UA_PATH, 0x242);
+        let h = sys::open_root(UA_PATH, REWRITE);
         if h < 0 {
             return Err(h as i64);
         }
@@ -551,7 +552,7 @@ impl super::bench_core::Uaccess for AzosAbi {
     }
 
     fn ua_read(&self, buf: &mut [u8]) -> Result<(), i64> {
-        let h = sys::open_root(UA_PATH, 0);
+        let h = sys::open_root(UA_PATH, sys::OpenFlags::READ);
         if h < 0 {
             return Err(h as i64);
         }
@@ -702,7 +703,7 @@ impl Net for AzosAbi {
     /// `/fat/VSBTCP.TXT`: the port, in decimal. Only the TCP pass's disk
     /// carries it.
     fn tcp_peer_port(&self) -> Option<u16> {
-        let h = sys::open_root(b"/fat/VSBTCP.TXT\0", 0);
+        let h = sys::open_root(b"/fat/VSBTCP.TXT\0", sys::OpenFlags::READ);
         if h < 0 { return None; }
         let mut buf = [0u8; 8];
         let n = sys::file_read_typed(h as u32, &mut buf);

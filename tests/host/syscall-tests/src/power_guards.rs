@@ -231,7 +231,7 @@ fn sync_needs_write_and_answers_what_the_volumes_did() {
         std::sync::Mutex::new(SyncAllOut { volumes: 0, failed: 0, timed_out: 0 });
     struct Volumes;
     impl FileOps for Volumes {
-        fn open_at(&self, _: &[u8], _: &[u8], _: u32) -> i64 { -1 }
+        fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { -1 }
         fn close(&self, _: i32) -> i64 { -1 }
         fn read(&self, _: i32, _: &mut [u8]) -> i64 { -1 }
         fn write(&self, _: i32, _: &[u8]) -> i64 { -1 }

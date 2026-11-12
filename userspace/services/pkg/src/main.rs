@@ -56,7 +56,7 @@ impl Opener for Files {
         sys::stat_at(root, name, &mut st).ok()?;
         let size = u64::from_le_bytes([st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]]);
         let len = u32::try_from(size).ok().filter(|&n| n != 0)?;
-        let h = sys::open_root(cpath, 0);
+        let h = sys::open_root(cpath, sys::OpenFlags::READ);
         if h < 0 {
             return None;
         }

@@ -11,6 +11,7 @@
 use super::harness::serial;
 use azos_abi::cap::{CapKind, CapPerms, ty};
 use azos_abi::error::Status;
+use azos_abi::fs::OpenFlags;
 use azos_arch_api::PagePerms;
 use std::sync::Mutex;
 
@@ -42,7 +43,7 @@ struct Tree;
 fn s(p: &[u8]) -> String { String::from_utf8_lossy(p).into_owned() }
 
 impl crate::file_ops::FileOps for Tree {
-    fn open_at(&self, r: &[u8], p: &[u8], f: u32) -> i64 { note(format!("open {} {} {:#x}", s(r), s(p), f)); FS_ANSWER }
+    fn open_at(&self, r: &[u8], p: &[u8], f: azos_abi::fs::OpenFlags) -> i64 { note(format!("open {} {} {:#x}", s(r), s(p), f.bits())); FS_ANSWER }
     fn close(&self, _: i32) -> i64 { unreachable!() }
     fn read(&self, _: i32, _: &mut [u8]) -> i64 { unreachable!() }
     fn write(&self, _: i32, _: &[u8]) -> i64 { unreachable!() }
@@ -276,13 +277,13 @@ fn a_write_trees_op_mask_holds_against_the_tree_ops() {
     let gone = azos_ipc::cap_store::with_table(tid, |t| t.revoke_raw(azos_abi::cap::CapHandle::from_raw(full as u32)));
     assert_eq!(gone, Some(true), "the unmasked tree was not revoked");
     let (a, b) = paths(page, b"tmp/A", b"tmp/B");
-    assert_eq!(super::sys_file_openat_typed(root, a, O_WRONLY | O_CREAT), FS_ANSWER, "the mask names FS_OPEN");
+    assert_eq!(super::sys_file_openat_typed(root, a, WRITE | CREATE), FS_ANSWER, "the mask names FS_OPEN");
     let refused = ecapperms();
     assert_eq!(mkdirat(root, a), refused);
     assert_eq!(unlinkat(root, a), refused);
     assert_eq!(renameat(root, a, b), refused);
     assert_eq!(truncateat(root, a), refused);
-    assert_eq!(calls(), vec!["open / tmp/A 0x41"], "a masked tree op reached the filesystem");
+    assert_eq!(calls(), vec!["open / tmp/A 0x6"], "a masked tree op reached the filesystem");
 
     dir(tid, "/tmp", CapPerms::RW);
     assert_eq!(unlinkat(root, a), FS_ANSWER, "an unmasked tree beside the masked one");
@@ -338,7 +339,7 @@ fn a_name_longer_than_the_copy_is_too_long() {
     unsafe { core::ptr::write_bytes(page, b'a', 4096) };
     let toolong = Status::NameTooLong.to_syscall_ret();
     assert_eq!(mkdirat(root, SCRATCH as u64), toolong);
-    assert_eq!(super::sys_file_openat_typed(root, SCRATCH as u64, 0), toolong);
+    assert_eq!(super::sys_file_openat_typed(root, SCRATCH as u64, READ), toolong);
     assert_eq!(calls(), Vec::<String>::new());
 }
 
@@ -434,16 +435,22 @@ fn tree_targets_are_validated_and_interned_once() {
 // `Cap<Dir>`) and a name relative to it. The directory's root is what the
 // filesystem is handed; creating, truncating or writing needs a held tree with
 // `WRITE` that covers the file (security survey: `vfs_open`
-// creates on O_CREAT and truncates on O_TRUNC inside the open, and a write
+// creates on CREATE and truncates on TRUNCATE inside the open, and a write
 // descriptor rewrites the file, so all three bypassed the five named calls'
 // capability). The directory itself is that tree when it has `WRITE`; a
 // read-only root directory is not, so it writes only where the row also holds
 // a write tree.
 
-const O_WRONLY: u64 = 0x1;
-const O_RDWR: u64 = 0x2;
-const O_CREAT: u64 = 0x40;
-const O_TRUNC: u64 = 0x200;
+const READ: u64 = OpenFlags::READ.bits();
+const WRITE: u64 = OpenFlags::WRITE.bits();
+const READ_WRITE: u64 = OpenFlags::READ_WRITE.bits();
+const CREATE: u64 = OpenFlags::CREATE.bits();
+const TRUNCATE: u64 = OpenFlags::TRUNCATE.bits();
+
+/// The flags of a word the test names (the Linux personality's open takes them typed).
+fn of(w: u64) -> OpenFlags {
+    OpenFlags::from_bits(w).expect("a native open word")
+}
 
 /// The raw handle of a tree capability, granted as the topology grants it.
 fn dir(tid: u32, root: &str, perms: CapPerms) -> u64 {
@@ -455,7 +462,7 @@ fn ecapperms() -> i64 { Status::CapPerms.to_syscall_ret() }
 /// **A READ directory opens read-only; every open that could change a file is
 /// refused before the filesystem sees it.**
 ///
-/// **Canary.** Make `open_changes_tree` answer `false` for every flag: the
+/// **Canary.** Make `OpenFlags::changes_tree` answer `false` for every flag: the
 /// changing opens reach the filesystem and answer -77.
 #[test]
 fn a_read_directory_admits_only_a_read_only_open() {
@@ -465,9 +472,9 @@ fn a_read_directory_admits_only_a_read_only_open() {
     let page = ring3(tid);
     let d = dir(tid, "/fat", CapPerms::READ);
     let (a, _) = paths(page, b"CAPS.SIG", b"");
-    assert_eq!(super::sys_file_openat_typed(d, a, 0), FS_ANSWER);
-    assert_eq!(calls(), vec!["open /fat CAPS.SIG 0x0".to_string()]);
-    for flags in [O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_WRONLY | O_CREAT | O_TRUNC] {
+    assert_eq!(super::sys_file_openat_typed(d, a, READ), FS_ANSWER);
+    assert_eq!(calls(), vec!["open /fat CAPS.SIG 0x1".to_string()]);
+    for flags in [WRITE, READ_WRITE, READ | CREATE, READ | TRUNCATE, WRITE | CREATE | TRUNCATE] {
         assert_eq!(super::sys_file_openat_typed(d, a, flags), ecapperms(), "open flags {flags:#x} was not refused");
     }
     assert_eq!(calls(), Vec::<String>::new(), "a refused open reached the filesystem");
@@ -495,19 +502,19 @@ fn a_read_only_root_writes_only_beneath_a_write_tree() {
         let (n, _) = paths(page, name, b"");
         super::sys_file_openat_typed(root, n, flags)
     };
-    assert_eq!(open(b"fat/X.TXT", O_WRONLY | O_CREAT), FS_ANSWER);
-    assert_eq!(open(b"tmp/X.TXT", O_WRONLY), ecapperms(), "/tmp is read-only");
-    assert_eq!(open(b"dev/X", O_RDWR), ecapperms(), "no tree on /dev");
-    assert_eq!(open(b"fat/../dev/X", O_TRUNC), ecapperms(), "a name that climbs back out");
+    assert_eq!(open(b"fat/X.TXT", WRITE | CREATE), FS_ANSWER);
+    assert_eq!(open(b"tmp/X.TXT", WRITE), ecapperms(), "/tmp is read-only");
+    assert_eq!(open(b"dev/X", READ_WRITE), ecapperms(), "no tree on /dev");
+    assert_eq!(open(b"fat/../dev/X", READ | TRUNCATE), ecapperms(), "a name that climbs back out");
     for name in [&b"fat/X.TXT"[..], b"tmp/X.TXT", b"dev/X", b"fat/../dev/X"] {
-        assert_eq!(open(name, 0), FS_ANSWER, "a read-only open works anywhere");
+        assert_eq!(open(name, READ), FS_ANSWER, "a read-only open works anywhere");
     }
     assert_eq!(calls(), vec![
-        "open / fat/X.TXT 0x41".to_string(),
-        "open / fat/X.TXT 0x0".to_string(),
-        "open / tmp/X.TXT 0x0".to_string(),
-        "open / dev/X 0x0".to_string(),
-        "open / fat/../dev/X 0x0".to_string(),
+        "open / fat/X.TXT 0x6".to_string(),
+        "open / fat/X.TXT 0x1".to_string(),
+        "open / tmp/X.TXT 0x1".to_string(),
+        "open / dev/X 0x1".to_string(),
+        "open / fat/../dev/X 0x1".to_string(),
     ]);
 }
 
@@ -544,15 +551,15 @@ fn only_a_tree_rooted_at_the_installers_subtree_changes_it() {
         super::sys_file_openat_typed(root, n, flags)
     };
     let want_open = |reserved: bool| if reserved { ecapperms() } else { FS_ANSWER };
-    assert_eq!(open(b"fat/PKG/SOURCE.CFG", O_WRONLY | O_TRUNC), want_open(reserved));
-    assert_eq!(open(b"fat/PKG/NEW.PKG", O_RDWR | O_CREAT), want_open(reserved));
-    assert_eq!(open(b"fat/PKG/SOURCE.CFG", 0), FS_ANSWER, "reading is not restricted");
+    assert_eq!(open(b"fat/PKG/SOURCE.CFG", WRITE | TRUNCATE), want_open(reserved));
+    assert_eq!(open(b"fat/PKG/NEW.PKG", READ_WRITE | CREATE), want_open(reserved));
+    assert_eq!(open(b"fat/PKG/SOURCE.CFG", READ), FS_ANSWER, "reading is not restricted");
     // The volume folds case and a trailing dot: the same directory, other spellings.
     for alias in [&b"fat/pkg/JOURNAL.BIN"[..], b"fat/Pkg/X", b"fat/PKG./SNAPDEL.REQ", b"fat/pkg./X"] {
         let (x, y) = paths(page, alias, b"fat/PKG/Y");
         assert_eq!(unlinkat(root, x), want(reserved), "{}", String::from_utf8_lossy(alias));
         assert_eq!(renameat(root, y, x), want(reserved), "{}", String::from_utf8_lossy(alias));
-        assert_eq!(open(alias, O_WRONLY | O_TRUNC), want_open(reserved), "{}", String::from_utf8_lossy(alias));
+        assert_eq!(open(alias, WRITE | TRUNCATE), want_open(reserved), "{}", String::from_utf8_lossy(alias));
     }
     let (x, _) = paths(page, b"fat/pkg", b"");
     assert_eq!(rmdirat(root, x), want(reserved), "the directory under another spelling");
@@ -560,7 +567,7 @@ fn only_a_tree_rooted_at_the_installers_subtree_changes_it() {
     let (c, e) = paths(page, b"fat/A.TXT", b"fat/PKGX/B.TXT");
     assert_eq!(unlinkat(root, c), FS_ANSWER);
     assert_eq!(unlinkat(root, e), FS_ANSWER, "/fat/PKGX is not under /fat/PKG");
-    assert_eq!(open(b"fat/A.TXT", O_WRONLY | O_CREAT), FS_ANSWER);
+    assert_eq!(open(b"fat/A.TXT", WRITE | CREATE), FS_ANSWER);
     let _ = calls();
     let _ = seen();
 
@@ -574,7 +581,7 @@ fn only_a_tree_rooted_at_the_installers_subtree_changes_it() {
     assert_eq!(renameat(root, a, b), FS_ANSWER);
     assert_eq!(truncateat(root, a), FS_ANSWER);
     let (n, _) = paths(page, b"fat/PKG/NEW.PKG", b"");
-    assert_eq!(super::sys_file_openat_typed(root, n, O_WRONLY | O_CREAT), FS_ANSWER);
+    assert_eq!(super::sys_file_openat_typed(root, n, WRITE | CREATE), FS_ANSWER);
     let (x, _) = paths(page, b"fat/A.TXT", b"");
     assert_eq!(unlinkat(root, x), eacces(), "its tree is the subtree and nothing wider");
 }
@@ -595,11 +602,11 @@ fn a_write_directory_admits_changing_opens_with_its_own_root() {
     let page = ring3(tid);
     let d = dir(tid, "/fat//LOGS/", CapPerms::RW);
     let (a, x) = paths(page, b"LOG.TXT", b"../ESCAPE");
-    assert_eq!(super::sys_file_openat_typed(d, a, O_WRONLY | O_CREAT | O_TRUNC), FS_ANSWER);
-    assert_eq!(super::sys_file_openat_typed(d, x, O_RDWR), FS_ANSWER);
+    assert_eq!(super::sys_file_openat_typed(d, a, WRITE | CREATE | TRUNCATE), FS_ANSWER);
+    assert_eq!(super::sys_file_openat_typed(d, x, READ_WRITE), FS_ANSWER);
     assert_eq!(calls(), vec![
-        "open /fat/LOGS LOG.TXT 0x241".to_string(),
-        "open /fat/LOGS ../ESCAPE 0x2".to_string(),
+        "open /fat/LOGS LOG.TXT 0xe".to_string(),
+        "open /fat/LOGS ../ESCAPE 0x3".to_string(),
     ]);
 }
 
@@ -616,11 +623,11 @@ fn only_a_tree_capability_is_a_directory() {
     let tid = 0x7A00_0103;
     let page = ring3(tid);
     let (a, _) = paths(page, b"X", b"");
-    assert!(super::sys_file_openat_typed(0x1234_5678, a, 0) < 0, "forged handle");
+    assert!(super::sys_file_openat_typed(0x1234_5678, a, READ) < 0, "forged handle");
     // A capability that names descriptor 5 (what DOMAIN_OPEN used to mint).
     let fd_cap = azos_ipc::cap_store::grant::<azos_ipc::cap::targets::File>(tid, CapPerms::READ, 5)
         .expect("grant").raw().as_raw() as u64;
-    assert_eq!(super::sys_file_openat_typed(fd_cap, a, 0), Status::CapKind.to_syscall_ret());
+    assert_eq!(super::sys_file_openat_typed(fd_cap, a, READ), Status::CapKind.to_syscall_ret());
     assert_eq!(calls(), Vec::<String>::new());
 }
 
@@ -635,8 +642,8 @@ fn a_writing_open_is_contained_while_degraded() {
     let d = dir(tid, "/fat", CapPerms::RW);
     let (a, _) = paths(page, b"LOG.TXT", b"");
     azos_ipc::cap::degraded_set(true);
-    let w = super::sys_file_openat_typed(d, a, O_WRONLY);
-    let r = super::sys_file_openat_typed(d, a, 0);
+    let w = super::sys_file_openat_typed(d, a, WRITE);
+    let r = super::sys_file_openat_typed(d, a, READ);
     azos_ipc::cap::degraded_set(false);
     assert_eq!(w, Status::Again.to_syscall_ret());
     assert_eq!(r, FS_ANSWER);
@@ -659,17 +666,17 @@ fn the_personality_opens_beneath_the_covering_tree() {
     let _ = ring3(tid);
     dir(tid, "/fat", CapPerms::RW);
     dir(tid, "/tmp", CapPerms::READ);
-    assert_eq!(super::file_open_typed_kpath(b"/fat/F.TXT", O_RDWR), FS_ANSWER);
-    assert_eq!(super::file_open_typed_kpath(b"//fat//SUB///F.TXT", 0), FS_ANSWER);
-    assert_eq!(super::file_open_typed_kpath(b"/tmp/T.TXT", 0), FS_ANSWER);
+    assert_eq!(super::file_open_typed_kpath(b"/fat/F.TXT", of(READ_WRITE)), FS_ANSWER);
+    assert_eq!(super::file_open_typed_kpath(b"//fat//SUB///F.TXT", of(READ)), FS_ANSWER);
+    assert_eq!(super::file_open_typed_kpath(b"/tmp/T.TXT", of(READ)), FS_ANSWER);
     assert_eq!(calls(), vec![
-        "open /fat F.TXT 0x2", "open /fat SUB///F.TXT 0x0", "open /tmp T.TXT 0x0",
+        "open /fat F.TXT 0x3", "open /fat SUB///F.TXT 0x1", "open /tmp T.TXT 0x1",
     ]);
-    assert_eq!(super::file_open_typed_kpath(b"/tmp/T.TXT", O_WRONLY), eacces(), "/tmp is READ");
-    assert_eq!(super::file_open_typed_kpath(b"/fatx/F.TXT", 0), eacces(), "/fatx is not under /fat");
-    assert_eq!(super::file_open_typed_kpath(b"/fat", 0), eacces(), "the root is not an entry of the tree");
-    assert_eq!(super::file_open_typed_kpath(b"/etc/passwd", 0), eacces());
-    assert_eq!(super::file_open_typed_kpath(b"/fat/../etc", 0), Status::Invalid.to_syscall_ret());
+    assert_eq!(super::file_open_typed_kpath(b"/tmp/T.TXT", of(WRITE)), eacces(), "/tmp is READ");
+    assert_eq!(super::file_open_typed_kpath(b"/fatx/F.TXT", of(READ)), eacces(), "/fatx is not under /fat");
+    assert_eq!(super::file_open_typed_kpath(b"/fat", of(READ)), eacces(), "the root is not an entry of the tree");
+    assert_eq!(super::file_open_typed_kpath(b"/etc/passwd", of(READ)), eacces());
+    assert_eq!(super::file_open_typed_kpath(b"/fat/../etc", of(READ)), Status::Invalid.to_syscall_ret());
     assert_eq!(calls(), Vec::<String>::new());
 }
 
@@ -698,8 +705,8 @@ fn the_root_directory_is_the_tree_on_slash() {
     let n = azos_ipc::file_cap::tree_path(azos_abi::invoke::ROOT_DIR_RESOURCE, &mut buf).unwrap();
     assert_eq!(&buf[..n], b"/");
     let (a, _) = paths(page, b"fat/X\0", b"");
-    assert_eq!(super::sys_file_openat_typed(root, a, 0), FS_ANSWER);
-    assert_eq!(calls(), vec!["open / fat/X 0x0".to_string()]);
+    assert_eq!(super::sys_file_openat_typed(root, a, READ), FS_ANSWER);
+    assert_eq!(calls(), vec!["open / fat/X 0x1".to_string()]);
 }
 
 /// **Stat, listing and statfs through a directory capability tell the
@@ -757,7 +764,7 @@ fn the_ops_that_change_the_tree_name_the_directory_they_are_rooted_at() {
 struct Plain;
 
 impl crate::file_ops::FileOps for Plain {
-    fn open_at(&self, _: &[u8], _: &[u8], _: u32) -> i64 { unreachable!() }
+    fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { unreachable!() }
     fn close(&self, _: i32) -> i64 { unreachable!() }
     fn read(&self, _: i32, _: &mut [u8]) -> i64 { unreachable!() }
     fn write(&self, _: i32, _: &[u8]) -> i64 { unreachable!() }

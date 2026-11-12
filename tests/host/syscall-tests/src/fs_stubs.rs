@@ -53,7 +53,7 @@ impl Drop for Uninstall {
 struct Statter;
 
 impl crate::file_ops::FileOps for Statter {
-    fn open_at(&self, _: &[u8], _: &[u8], _: u32) -> i64 { unreachable!() }
+    fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { unreachable!() }
     fn close(&self, _: i32) -> i64 { unreachable!() }
     fn read(&self, _: i32, _: &mut [u8]) -> i64 { unreachable!() }
     fn write(&self, _: i32, _: &[u8]) -> i64 { unreachable!() }
@@ -121,7 +121,7 @@ fn note(s: String) {
 struct Round23;
 
 impl crate::file_ops::FileOps for Round23 {
-    fn open_at(&self, _: &[u8], _: &[u8], _: u32) -> i64 { unreachable!() }
+    fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { unreachable!() }
     fn close(&self, _: i32) -> i64 { unreachable!() }
     fn read(&self, _: i32, _: &mut [u8]) -> i64 { unreachable!() }
     fn write(&self, _: i32, _: &[u8]) -> i64 { unreachable!() }

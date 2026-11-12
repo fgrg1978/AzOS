@@ -100,7 +100,7 @@ impl crash::Dumps for DirDumps {
             for slot in 0..crashdump::MAX_SLOTS {
                 let mut path = [0u8; crashdump::PATH_MAX];
                 let n = crashdump::slot_path(dir, slot, &mut path);
-                let f = sys::open_at(root as u32, &path[..n + 1], 0);
+                let f = sys::open_at(root as u32, &path[..n + 1], sys::OpenFlags::READ);
                 if f < 0 {
                     continue;
                 }

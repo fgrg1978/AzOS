@@ -151,15 +151,15 @@ pub fn stat(path: &[u8]) -> Result<Stat, isize> {
 }
 
 /// Open `path` with the native flags of [`crate::fspure::open_flags`]: the file's handle.
-pub fn open(path: &[u8], flags: u64) -> Result<u32, isize> {
+pub fn open(path: &[u8], flags: crate::fspure::OpenFlags) -> Result<u32, isize> {
     let abs = resolve(path)?;
     let (dir, name) = beneath(&abs)?;
-    let h = invoke(dir, inv::NODE_OPENAT, [name.as_ptr() as u64, flags, 0, 0]).0;
+    let h = invoke(dir, inv::NODE_OPENAT, [name.as_ptr() as u64, flags.bits(), 0, 0]).0;
     // "-1 if the open fails": the call gives no reason, so a stat names one. A name that is
     // not there is `NotFound` (for a create, the missing parent: make it, then retry);
     // otherwise the open was refused for want of authority.
     if h == -1 {
-        let creating = flags & crate::fspure::O_CREAT != 0;
+        let creating = flags.contains(crate::fspure::OpenFlags::CREATE);
         let probe = if creating { parent_of(&abs) } else { abs };
         return Err(match stat_abs(&probe) {
             Err(NOT_FOUND) => NOT_FOUND,

@@ -16,7 +16,7 @@
 //!    digest table built into the kernel image and grants a one-shot token;
 //! 4. lay the module out in two anonymous regions (text, data) at the
 //!    addresses the module window gives them (Kconfig `LX_MODULE_WINDOW_*`,
-//!    mapped exactly there with `MAP_FIXED_NOREPLACE` while the verify token
+//!    mapped exactly there with `MapFlags::EXACT` while the verify token
 //!    is live), resolve its imports against this server's export table and
 //!    relocate it (`crates/core/lx-loader`);
 //! 5. `DOMAIN_MODULE_MAP_X`: the kernel flips the text region read-write to
@@ -193,7 +193,7 @@ fn idle() -> ! {
 
 fn mmap_pages(bytes: u64) -> Option<u64> {
     let len = bytes.div_ceil(PAGE).max(1) * PAGE;
-    let r = sys::mmap(0, len, 3, 0, sys::MAP_ANON_FD, 0);
+    let r = sys::mmap(0, len, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
     if r <= 0 {
         None
     } else {
@@ -223,19 +223,19 @@ fn plan_module(l: &Layout) -> Option<Placement> {
 }
 
 /// Map the regions of a planned placement at their exact addresses
-/// (`SYS_MO_MAP` with `MAP_FIXED_NOREPLACE`). The kernel honours the exact
+/// (`SYS_MO_MAP` with `MapFlags::EXACT`). The kernel honours the exact
 /// placement only while this task holds the module's verify token, so call it
 /// after `DOMAIN_MODULE_VERIFY`.
 fn map_module(p: &Placement) -> bool {
     [(p.text_base, p.text_len), (p.data_base, p.data_len)]
         .iter()
-        .all(|&(at, len)| len == 0 || sys::mmap(at, len, 3, sys::MAP_FIXED_NOREPLACE, sys::MAP_ANON_FD, 0) == at as isize)
+        .all(|&(at, len)| len == 0 || sys::mmap(at, len, sys::Prot::READ_WRITE, sys::MapFlags::EXACT, sys::MAP_ANON_FD, 0) == at as isize)
 }
 
 // ── the module path ─────────────────────────────────────────────────────────
 
 fn read_module(buf: &mut [u8]) -> Option<usize> {
-    let h = sys::open_root(MODULE_PATH, 0);
+    let h = sys::open_root(MODULE_PATH, sys::OpenFlags::READ);
     if h < 0 {
         return None;
     }
@@ -343,7 +343,7 @@ fn read_static(path: &[u8]) -> Option<&'static [u8]> {
 }
 
 fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
-    let h = sys::open_root(path, 0);
+    let h = sys::open_root(path, sys::OpenFlags::READ);
     if h < 0 {
         return None;
     }

@@ -64,6 +64,19 @@ pub const O_CREAT:  u32 = 0x40;
 pub const O_TRUNC:  u32 = 0x200;
 pub const O_APPEND: u32 = 0x400;
 
+/// The VFS word of a native open: the one place the native flags meet the
+/// filesystem's own numbers.
+pub fn native_open_word(f: azos_abi::fs::OpenFlags) -> u32 {
+    use azos_abi::fs::OpenFlags as F;
+    let access = match (f.contains(F::READ), f.contains(F::WRITE)) {
+        (true, true) => O_RDWR,
+        (false, true) => O_WRONLY,
+        _ => O_RDONLY,
+    };
+    let bit = |b: F, v: u32| if f.contains(b) { v } else { 0 };
+    access | bit(F::CREATE, O_CREAT) | bit(F::TRUNCATE, O_TRUNC) | bit(F::APPEND, O_APPEND)
+}
+
 pub const SEEK_SET: i32 = 0;
 pub const SEEK_CUR: i32 = 1;
 pub const SEEK_END: i32 = 2;

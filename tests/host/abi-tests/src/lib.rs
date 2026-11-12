@@ -1737,3 +1737,67 @@ mod error_word {
         }
     }
 }
+
+#[cfg(test)]
+mod flag_words {
+    //! The native flag words (`azos_abi::fs::OpenFlags`, `azos_abi::mem::{Prot,
+    //! MapFlags}`): every combination of the named bits is a word that
+    //! decodes to itself, and a word with any other bit does not decode.
+    use azos_abi::cap::CapPerms;
+    use azos_abi::fs::OpenFlags;
+    use azos_abi::mem::{MapFlags, Prot};
+
+    /// Every subset of `all`, then `all` with each bit above it added.
+    fn words(all: u64) -> (Vec<u64>, Vec<u64>) {
+        let named: Vec<u64> = (0..=all).filter(|w| w & !all == 0).collect();
+        let foreign = (0..64).map(|i| 1u64 << i).filter(|b| b & all == 0).map(|b| all | b).collect();
+        (named, foreign)
+    }
+
+    #[test]
+    fn open_flags_round_trip_and_refuse_a_foreign_bit() {
+        let (named, foreign) = words(OpenFlags::ALL.bits());
+        assert_eq!(named.len(), 32, "five named bits");
+        for w in named {
+            let f = OpenFlags::from_bits(w).expect("a named word");
+            assert_eq!(f.bits(), w);
+            let perms = match (w & 1 != 0, w & 2 != 0) {
+                (true, true) => Some(CapPerms::RW),
+                (true, false) => Some(CapPerms::READ),
+                (false, true) => Some(CapPerms::WRITE),
+                (false, false) => None,
+            };
+            assert_eq!(f.perms(), perms, "{w:#x}");
+            assert_eq!(f.changes_tree(), w & (2 | 4 | 8) != 0, "{w:#x}: write, create or truncate");
+        }
+        for w in foreign {
+            assert_eq!(OpenFlags::from_bits(w), None, "{w:#x}");
+        }
+        // The bits are their own, not Linux's (`O_CREAT` 0o100, `O_APPEND` 0o2000).
+        assert_eq!(OpenFlags::from_bits(0o100), None);
+        assert_eq!(OpenFlags::from_bits(0o2000), None);
+    }
+
+    #[test]
+    fn prot_and_map_flags_round_trip_and_refuse_a_foreign_bit() {
+        let (named, foreign) = words(Prot::READ_WRITE.bits());
+        for w in named {
+            assert_eq!(Prot::from_bits(w).map(Prot::bits), Some(w));
+        }
+        for w in foreign {
+            assert_eq!(Prot::from_bits(w), None, "{w:#x}: no execute bit, nothing else");
+        }
+        let (named, foreign) = words(MapFlags::ALL.bits());
+        for w in named {
+            let f = MapFlags::from_bits(w).expect("a named word");
+            assert_eq!(f.bits(), w);
+            assert_eq!(f.within(MapFlags::ANON), w & !MapFlags::ANON.bits() == 0);
+            assert_eq!(f.within(MapFlags::FILE), w & !MapFlags::FILE.bits() == 0);
+        }
+        for w in foreign {
+            assert_eq!(MapFlags::from_bits(w), None, "{w:#x}");
+        }
+        assert_eq!(MapFlags::ANON.bits() & MapFlags::FILE.bits(), 0, "the two calls take disjoint bits");
+        assert_eq!(MapFlags::ANON.union(MapFlags::FILE), MapFlags::ALL);
+    }
+}

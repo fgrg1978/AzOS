@@ -138,7 +138,7 @@ fn mmap_null_brk_refusal_stops_exactly_at_the_guard_limit() {
 /// them. The refused call must also leave the break where it was, so the next
 /// call's base is the one a first call gets.
 ///
-/// **Canary.** Delete the `MMAP_PROT_EXEC` check: the first assertion reads the
+/// **Canary.** Delete the `Prot::from_bits` check: the first assertion reads the
 /// mapped base instead of `Invalid`.
 #[test]
 fn mmap_refuses_prot_exec_and_still_maps_read_write() {
@@ -147,8 +147,12 @@ fn mmap_refuses_prot_exec_and_still_maps_read_write() {
     let base = azos_mm::vmm::USER_GUARD_LIMIT;
     azos_sched::shim_set_brk(base as u64);
 
-    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, MMAP_PROT_EXEC, 0, ANON, 0), -(azos_abi::error::Status::Invalid as i64), "PROT_EXEC alone");
+    // `Prot` has no execute bit: Linux's `PROT_EXEC` (4) is a bit it does not name.
+    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 4, 0, ANON, 0), -(azos_abi::error::Status::Invalid as i64), "PROT_EXEC alone");
     assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 7, 0, ANON, 0), -(azos_abi::error::Status::Invalid as i64), "read | write | exec");
+    // A map flag anonymous memory does not take (`SHARED`), or none `MapFlags` names.
+    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 3, azos_abi::mem::MapFlags::SHARED.bits(), ANON, 0), -(azos_abi::error::Status::Invalid as i64), "a file's flag");
+    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 3, 0x8000, ANON, 0), -(azos_abi::error::Status::Invalid as i64), "Linux's MAP_POPULATE word");
     assert_eq!(azos_sched::update_user_brk(0), base as u64, "a refused mmap must not move the break");
 
     assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0), base as i64, "read | write maps");

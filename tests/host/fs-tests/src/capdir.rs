@@ -189,3 +189,26 @@ fn only_the_joined_opens_are_public() {
     assert!(src.contains("\nfn open_resolved<"), "open_resolved must stay private");
     assert!(src.contains("\nfn vfs_open_inner<"), "vfs_open_inner must stay private");
 }
+
+/// **A native open reaches the VFS with exactly the bits it asked for.**
+/// `READ`, `WRITE` and both are the three access modes; `CREATE`,
+/// `TRUNCATE` and `APPEND` are `O_CREAT`, `O_TRUNC` and `O_APPEND`, in every
+/// combination.
+#[test]
+fn the_native_open_flags_become_the_vfs_word() {
+    use azos_abi::fs::OpenFlags as F;
+    use vfs::{O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
+    for (access, mode) in [(F::READ, O_RDONLY), (F::WRITE, O_WRONLY), (F::READ_WRITE, O_RDWR)] {
+        for bits in 0..8u32 {
+            let mut f = access;
+            let mut want = mode;
+            for (i, native, word) in [(0, F::CREATE, O_CREAT), (1, F::TRUNCATE, O_TRUNC), (2, F::APPEND, O_APPEND)] {
+                if bits & 1 << i != 0 {
+                    f = f | native;
+                    want |= word;
+                }
+            }
+            assert_eq!(vfs::native_open_word(f), want, "{f:?}");
+        }
+    }
+}

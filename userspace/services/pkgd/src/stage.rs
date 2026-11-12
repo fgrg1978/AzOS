@@ -59,11 +59,12 @@ use azos_packages::{PkgMem, Read, VolErr, Volume};
 /// A path longer than this is not one the installer builds.
 pub const PATH_MAX: usize = 64;
 
-/// `O_WRONLY`, `O_CREAT`, `O_TRUNC`, `O_APPEND` (`azos_fs` values).
-pub const O_WRONLY: u64 = 0x1;
-pub const O_CREAT: u64 = 0x40;
-pub const O_TRUNC: u64 = 0x200;
-pub const O_APPEND: u64 = 0x400;
+pub use azos_abi::fs::OpenFlags;
+
+/// A whole-file write: made when missing, cut to zero.
+const REWRITE: OpenFlags = OpenFlags::WRITE.union(OpenFlags::CREATE).union(OpenFlags::TRUNCATE);
+/// An append: made when missing.
+const APPEND: OpenFlags = OpenFlags::WRITE.union(OpenFlags::CREATE).union(OpenFlags::APPEND);
 
 /// The installer library's staging directory (`azos_packages::service::STAGE_DIR`).
 const LIBRARY_ROOT: &[u8] = b"/fat/PKG";
@@ -84,7 +85,7 @@ pub enum Unlinked {
 /// The file calls the installer makes on the volume. Paths are plain bytes
 /// (no NUL), absolute; handles are the kernel's `u32`.
 pub trait Files {
-    fn open(&mut self, path: &[u8], flags: u64) -> Option<u32>;
+    fn open(&mut self, path: &[u8], flags: OpenFlags) -> Option<u32>;
     fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, ()>;
     /// Bytes written (a short write is the caller's to repeat).
     fn write(&mut self, h: u32, data: &[u8]) -> Result<usize, ()>;
@@ -158,7 +159,7 @@ impl<F: Files> Paths<F> {
         Some(path)
     }
 
-    fn open(&mut self, path: &[u8], flags: u64) -> Result<u32, VolErr> {
+    fn open(&mut self, path: &[u8], flags: OpenFlags) -> Result<u32, VolErr> {
         let mut buf = [0u8; PATH_MAX];
         let p = self.route(path, &mut buf).ok_or(VolErr::Io)?;
         self.files.open(p, flags).ok_or(VolErr::Missing)
@@ -198,7 +199,7 @@ impl<F: Files> Paths<F> {
     /// return**: it joins the volume's open transaction, which the next
     /// [`append`](Self::append) commits.
     pub fn write_file(&mut self, path: &[u8], data: &[u8]) -> Result<(), VolErr> {
-        let h = self.open(path, O_WRONLY | O_CREAT | O_TRUNC).map_err(|_| VolErr::Io)?;
+        let h = self.open(path, REWRITE).map_err(|_| VolErr::Io)?;
         let r = self.write_all(h, data);
         let c = self.files.close(h);
         r.and(c.map_err(|()| VolErr::Io))
@@ -208,14 +209,14 @@ impl<F: Files> Paths<F> {
     /// transaction durable: everything written since the last commit, this
     /// record included, or nothing.
     pub fn append(&mut self, path: &[u8], data: &[u8]) -> Result<(), VolErr> {
-        let h = self.open(path, O_WRONLY | O_CREAT | O_APPEND).map_err(|_| VolErr::Io)?;
+        let h = self.open(path, APPEND).map_err(|_| VolErr::Io)?;
         let r = self.write_all(h, data).and_then(|()| self.files.sync(h).map_err(|()| VolErr::Io));
         let c = self.files.close(h);
         r.and(c.map_err(|()| VolErr::Io))
     }
 
     pub fn read_file(&mut self, path: &[u8], buf: &mut [u8]) -> Result<Read, VolErr> {
-        let h = self.open(path, 0)?;
+        let h = self.open(path, OpenFlags::READ)?;
         let r = self.read_up_to(h, buf);
         let _ = self.files.close(h);
         r
@@ -236,7 +237,7 @@ impl<F: Files> Paths<F> {
 
 impl<F: Files + Clone> Store for Paths<F> {
     fn open_read(&mut self, path: &[u8]) -> Result<u32, IoErr> {
-        self.open(path, 0).map_err(|_| IoErr::Missing)
+        self.open(path, OpenFlags::READ).map_err(|_| IoErr::Missing)
     }
 
     fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, IoErr> {
@@ -244,7 +245,7 @@ impl<F: Files + Clone> Store for Paths<F> {
     }
 
     fn open_write(&mut self, path: &[u8]) -> Result<u32, IoErr> {
-        self.open(path, O_WRONLY | O_CREAT | O_TRUNC).map_err(|_| IoErr::Io)
+        self.open(path, REWRITE).map_err(|_| IoErr::Io)
     }
 
     fn write(&mut self, h: u32, data: &[u8]) -> Result<(), IoErr> {

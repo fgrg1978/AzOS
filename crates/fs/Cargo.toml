@@ -12,7 +12,7 @@ publish = false
 usb-volume = []
 # Kconfig FS_EXT4_RING3: `endpoint`, a mount served by a ring-3 file server
 # over the file protocol. Enabled through the kernel's `fs-ext4-ring3`.
-endpoint-fs = ["dep:azos_abi", "dep:azos_devif", "dep:azos_idl"]
+endpoint-fs = ["dep:azos_devif", "dep:azos_idl"]
 # Gate canary (fs-tests `endpoint_fs`, the ext4 QEMU row): the mount takes a
 # server's short read as it comes, without the end of the file. Never in a
 # real build.
@@ -283,7 +283,7 @@ azos_common = { workspace = true }
 azos_limits = { workspace = true }
 # azvol: per-block ChaCha20-Poly1305 (azvol/seal.rs).
 azos_crypto = { workspace = true }
-# endpoint: the file protocol and its records.
-azos_abi = { workspace = true, optional = true }
+# The native open flags (`vfs::open_word`); endpoint: the file protocol and its records.
+azos_abi = { workspace = true }
 azos_devif = { workspace = true, optional = true }
 azos_idl = { workspace = true, optional = true }

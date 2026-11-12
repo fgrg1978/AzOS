@@ -68,11 +68,6 @@ const KEYS: usize = azos_limits::LOGD_TELEMETRY_KEYS as usize;
 /// Payload bytes the reader keeps per ring: the largest, the kernel log's.
 const PAYLOAD: usize = wire::PAYLOAD_BYTES;
 
-/// `O_WRONLY`, `O_CREAT`, `O_TRUNC`, `O_APPEND` (`azos_fs` values).
-const O_WRONLY: u64 = 0x1;
-const O_CREAT: u64 = 0x40;
-const O_TRUNC: u64 = 0x200;
-const O_APPEND: u64 = 0x400;
 
 /// The tree the row grants, beneath the root directory.
 const DIR: &[u8] = b"fat/";
@@ -99,7 +94,7 @@ impl SysVol {
 impl Vol for SysVol {
     fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
         let (p, n) = Self::path(name);
-        let h = sys::open_at(self.root, &p[..n], 0);
+        let h = sys::open_at(self.root, &p[..n], sys::OpenFlags::READ);
         if h < 0 {
             return false;
         }
@@ -117,7 +112,7 @@ impl Vol for SysVol {
 
     fn append(&mut self, name: &[u8], truncate: bool, data: &[u8]) -> bool {
         let (p, n) = Self::path(name);
-        let flags = O_WRONLY | O_CREAT | if truncate { O_TRUNC } else { O_APPEND };
+        let flags = sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | if truncate { sys::OpenFlags::TRUNCATE } else { sys::OpenFlags::APPEND };
         let h = sys::open_at(self.root, &p[..n], flags);
         if h < 0 {
             return false;

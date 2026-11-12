@@ -140,7 +140,7 @@ fn a_loop_of_refused_images_is_bounded_under_its_own_kind() {
 /// the image is read through the verified-image cache.
 struct StampedDisk { hashed: std::sync::atomic::AtomicU32 }
 impl crate::file_ops::FileOps for StampedDisk {
-    fn open_at(&self, _: &[u8], _: &[u8], _: u32) -> i64 { -1 }
+    fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { -1 }
     fn close(&self, _: i32) -> i64 { -1 }
     fn read(&self, _: i32, _: &mut [u8]) -> i64 { -1 }
     fn write(&self, _: i32, _: &[u8]) -> i64 { -1 }

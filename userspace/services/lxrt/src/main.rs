@@ -61,7 +61,7 @@ impl Native for Sys {
     fn console_write(&self, buf: &[u8]) -> i64 {
         sys::write(1, buf) as i64
     }
-    fn file_open(&self, path: &[u8], flags: u64) -> i64 {
+    fn file_open(&self, path: &[u8], flags: sys::OpenFlags) -> i64 {
         // The runtime's POSIX paths resolve against the task's root `Cap<Dir>`.
         let root = sys::root_dir();
         if root < 0 {
@@ -122,7 +122,7 @@ impl Native for Sys {
     fn page_size(&self) -> u64 {
         sys::PAGE_SIZE as u64
     }
-    fn mmap(&self, addr: u64, len: u64, prot: u64, flags: u64) -> i64 {
+    fn mmap(&self, addr: u64, len: u64, prot: sys::Prot, flags: sys::MapFlags) -> i64 {
         sys::mmap(addr, len, prot, flags, u64::MAX, 0) as i64
     }
     fn munmap(&self, addr: u64, len: u64) -> i64 {
@@ -166,7 +166,7 @@ impl Native for Sys {
     fn handle_seek(&self, h: u32, offset: i64, whence: u32) -> i64 {
         sys::file_seek_typed(h, offset, u64::from(whence)) as i64
     }
-    fn mprotect(&self, addr: u64, len: u64, prot: u64) -> i64 {
+    fn mprotect(&self, addr: u64, len: u64, prot: sys::Prot) -> i64 {
         sys::mprotect(addr, len, prot) as i64
     }
     fn futex_wait(&self, addr: u64, expected: u32, timeout_ns: u64) -> i64 {

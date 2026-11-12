@@ -71,12 +71,6 @@ const ORPHAN_POLLS: u32 = 40;
 /// (the server starts after the shell and claims its endpoint then).
 const CONNECT_MS: u64 = 20_000;
 
-// `open` flags (`crates/fs/src/vfs.rs`).
-const O_RDONLY: u64 = 0;
-const O_WRONLY: u64 = 1;
-const O_CREAT: u64 = 0x40;
-const O_TRUNC: u64 = 0x200;
-const O_APPEND: u64 = 0x400;
 
 
 // ── Output ──────────────────────────────────────────────────────────────────
@@ -621,9 +615,9 @@ impl Shell {
         abs[..n].copy_from_slice(&tmp[..n]);
         abs[n] = 0;
         let flags = if write {
-            O_WRONLY | O_CREAT | if append { O_APPEND } else { O_TRUNC }
+            sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | if append { sys::OpenFlags::APPEND } else { sys::OpenFlags::TRUNCATE }
         } else {
-            O_RDONLY
+            sys::OpenFlags::READ
         };
         let root = self.root.ok_or(sys::E_BADF)?;
         let h = sys::open_at(root, sys::below_root(&abs[..n + 1]), flags);

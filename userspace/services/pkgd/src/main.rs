@@ -220,7 +220,7 @@ impl SysFiles {
 }
 
 impl Files for SysFiles {
-    fn open(&mut self, path: &[u8], flags: u64) -> Option<u32> {
+    fn open(&mut self, path: &[u8], flags: stage::OpenFlags) -> Option<u32> {
         let (p, n) = Self::cstr(path)?;
         match sys::open_at(self.root, sys::below_root(&p[..n]), flags) {
             h if h >= 0 => Some(h as u32),

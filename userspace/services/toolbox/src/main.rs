@@ -412,7 +412,7 @@ fn cat() -> i32 {
             st = 1;
             continue;
         };
-        let h = sys::open_at(root as u32, sys::below_root(&p[..n + 1]), 0);
+        let h = sys::open_at(root as u32, sys::below_root(&p[..n + 1]), sys::OpenFlags::READ);
         if h < 0 {
             fail(a, b"no such file");
             st = 1;
@@ -865,7 +865,7 @@ fn read_log_file(root: u32, slot: u8, f: &mut dyn FnMut(&[u8]) -> bool) {
     let mut path = [0u8; 4 + wire::FILE_NAME_BYTES];
     path[..4].copy_from_slice(b"fat/");
     path[4..].copy_from_slice(&name);
-    let h = sys::open_at(root, &path, 0);
+    let h = sys::open_at(root, &path, sys::OpenFlags::READ);
     if h < 0 {
         return;
     }

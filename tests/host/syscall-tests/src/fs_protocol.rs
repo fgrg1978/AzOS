@@ -40,10 +40,13 @@ fn kernel_file_ops() -> BTreeSet<u16> {
     for class in 0..CLASSES {
         for n in 0..=u8::MAX {
             let o = op(CapKind::Node, class, n);
-            // Two sets of words: a flag word of 0 (what `unlinkat` and
-            // `seek` accept), and one that is a mapped address (what an op
-            // with a second buffer refuses as null otherwise).
-            let rcs = [[w, 0, w, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64], [w, w, w, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64]].map(|[a, b, c, d]| {
+            // Three sets of words: a flag word of 0 (what `unlinkat` and
+            // `seek` accept), one that is a mapped address (what an op
+            // with a second buffer refuses as null otherwise), and the
+            // flags of a read-only open (an open with no access bit is refused first).
+            let n = azos_abi::syscall_nr::READDIR_NAME_BYTES as u64;
+            let read = azos_abi::fs::OpenFlags::READ.bits();
+            let rcs = [[w, 0, w, n], [w, w, w, n], [w, read, w, n]].map(|[a, b, c, d]| {
                 let mut out = SyscallOut::new();
                 sys_invoke(stale, INVOKE_REGS | o as u64, a, b, c, d, &mut out)
             });
@@ -87,7 +90,7 @@ struct Listing;
 const LONG: [u8; azos_abi::syscall_nr::READDIR_NAME_BYTES] = [b'L'; azos_abi::syscall_nr::READDIR_NAME_BYTES];
 
 impl crate::file_ops::FileOps for Listing {
-    fn open_at(&self, _: &[u8], _: &[u8], _: u32) -> i64 { unreachable!() }
+    fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { unreachable!() }
     fn close(&self, _: i32) -> i64 { unreachable!() }
     fn read(&self, _: i32, _: &mut [u8]) -> i64 { unreachable!() }
     fn write(&self, _: i32, _: &[u8]) -> i64 { unreachable!() }

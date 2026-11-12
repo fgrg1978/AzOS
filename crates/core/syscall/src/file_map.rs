@@ -67,10 +67,9 @@ use azos_sync::SpinLock;
 use crate::file_ops::{file_ops, FileMapSource};
 use crate::handlers::{MMAP_PROT_READ, MMAP_PROT_WRITE};
 
-/// `flags` of [`sys_file_mmap`]: the same values as Linux's `MAP_SHARED` and
-/// `MAP_PRIVATE`, so the personality passes them through.
-pub const MAP_SHARED: u64 = 1;
-pub const MAP_PRIVATE: u64 = 2;
+/// `flags` of [`sys_file_mmap`] ([`azos_abi::mem::MapFlags`]).
+pub const MAP_SHARED: u64 = azos_abi::mem::MapFlags::SHARED.bits();
+pub const MAP_PRIVATE: u64 = azos_abi::mem::MapFlags::PRIVATE.bits();
 
 /// Pages of a cache object: the window of a file one object holds.
 const WINDOW: usize = MAX_MEMOBJ_PAGES;
@@ -309,8 +308,8 @@ fn drop_shared(tid: u32, obj: u32) {
 }
 
 /// `NODE_MMAP`: map `len` bytes of the file the handle names, from byte `off`
-/// (a multiple of the page), with `prot` (`PROT_READ`, `PROT_WRITE`; never
-/// `PROT_EXEC`) and `flags` (exactly one of [`MAP_SHARED`], [`MAP_PRIVATE`]).
+/// (a multiple of the page), with `prot` ([`azos_abi::mem::Prot`], not
+/// `NONE`) and `flags` (exactly one of [`MAP_SHARED`], [`MAP_PRIVATE`]).
 /// Returns the address.
 ///
 /// `READ` on the handle maps it; a shared writable mapping needs `WRITE` too,

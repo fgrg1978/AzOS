@@ -263,9 +263,8 @@ pub mod oflag {
 /// What an `openat` asks for, in the native vocabulary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenReq {
-    /// `crates/fs/src/vfs.rs` flags: access mode, `O_CREAT` 0x40,
-    /// `O_TRUNC` 0x200, `O_APPEND` 0x400 (the same values as Linux).
-    pub native: u64,
+    /// The native open's flags.
+    pub native: azos_abi::fs::OpenFlags,
     /// `O_DIRECTORY`: only a directory may be opened.
     pub directory: bool,
     /// `O_NONBLOCK` (kept on the descriptor; only pipes honour it).
@@ -275,15 +274,30 @@ pub struct OpenReq {
 /// Map Linux open flags onto the native ones. `None` for a flag the native
 /// open cannot honour (`O_EXCL`, which it would silently ignore, and access
 /// mode 3); `-EINVAL` is the caller's answer.
+///
+/// Canary `append-maps-to-truncate-canary`: `O_APPEND` becomes `TRUNCATE`,
+/// so an appending writer wipes the file.
 pub fn open_flags(flags: u64, arch: Arch) -> Option<OpenReq> {
+    use azos_abi::fs::OpenFlags as F;
     use oflag::*;
     let known = O_ACCMODE | O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_APPEND | O_NONBLOCK
         | O_CLOEXEC | o_directory(arch) | o_largefile(arch) | o_nofollow(arch);
     if flags & !known != 0 || flags & O_ACCMODE == 3 || flags & O_EXCL != 0 {
         return None;
     }
+    let append = if cfg!(feature = "append-maps-to-truncate-canary") { F::TRUNCATE } else { F::APPEND };
+    let mut native = match flags & O_ACCMODE {
+        0 => F::READ,
+        1 => F::WRITE,
+        _ => F::READ_WRITE,
+    };
+    for (linux, bit) in [(O_CREAT, F::CREATE), (O_TRUNC, F::TRUNCATE), (O_APPEND, append)] {
+        if flags & linux != 0 {
+            native = native | bit;
+        }
+    }
     Some(OpenReq {
-        native: flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND),
+        native,
         directory: flags & o_directory(arch) != 0,
         nonblock: flags & O_NONBLOCK != 0,
     })
@@ -688,8 +702,10 @@ pub const AT_EMPTY_PATH: u64 = 0x1000;
 /// `newfstatat` flag: do not follow a final symbolic link (always true here).
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 
-/// mmap constants.
+/// mmap constants and their native translation.
 pub mod mman {
+    use azos_abi::mem::{MapFlags, Prot};
+
     pub const PROT_READ: u64 = 1;
     pub const PROT_WRITE: u64 = 2;
     pub const PROT_EXEC: u64 = 4;
@@ -701,11 +717,31 @@ pub mod mman {
     pub const MAP_POPULATE: u64 = 0x8000;
     pub const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 
-    /// The `flags` an anonymous private `mmap` passes to the native call, or
+    /// The native protection of `prot`: read and write only. `None` for
+    /// `PROT_EXEC` (W^X) and any bit Linux does not define.
+    pub fn native_prot(prot: u64) -> Option<Prot> {
+        if prot & !(PROT_READ | PROT_WRITE) != 0 {
+            return None;
+        }
+        let r = if prot & PROT_READ != 0 { Prot::READ } else { Prot::NONE };
+        Some(if prot & PROT_WRITE != 0 { r | Prot::WRITE } else { r })
+    }
+
+    /// `mprotect`'s protection: `-EACCES` for `PROT_EXEC` (W^X: no
+    /// writable-then-executable path exists for user pages), `-EINVAL` for an
+    /// undefined bit.
+    pub fn mprotect_prot(p: u64) -> Result<Prot, i64> {
+        if p & PROT_EXEC != 0 {
+            return Err(-crate::errno::EACCES);
+        }
+        native_prot(p).ok_or(-crate::errno::EINVAL)
+    }
+
+    /// What an anonymous private `mmap` passes to the native call, or
     /// `-EINVAL` for what the personality refuses before asking: plain
     /// `MAP_FIXED`, an executable mapping (W^X) and an empty one. The hint
     /// travels in its own argument; of the flags, the pre-commit bits and
-    /// `MAP_FIXED_NOREPLACE` (the native bit has Linux's value) do.
+    /// `MAP_FIXED_NOREPLACE` (`MapFlags::EXACT`) do.
     ///
     /// `MAP_FIXED` replaces whatever the range holds. Answering it would let a
     /// stray or hostile address unmap the program's own stack, its heap, the
@@ -713,24 +749,38 @@ pub mod mman {
     /// of this tree needs asks for it: refused, loudly. `MAP_FIXED_NOREPLACE`
     /// (alone or with `MAP_FIXED`, which it then overrides, as on Linux) is the
     /// exact placement that cannot clobber: the address or `-EEXIST`.
-    pub fn anon_map_flags(len: u64, prot: u64, flags: u64) -> Result<u64, i64> {
+    pub fn anon_map_flags(len: u64, prot: u64, flags: u64) -> Result<(Prot, MapFlags), i64> {
         let fixed = flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE == 0;
-        if fixed || prot & PROT_EXEC != 0 || len == 0 {
+        if fixed || len == 0 {
             return Err(-crate::errno::EINVAL);
         }
-        Ok(flags & (MAP_POPULATE | MAP_LOCKED | MAP_FIXED_NOREPLACE))
+        let Some(p) = native_prot(prot) else { return Err(-crate::errno::EINVAL) };
+        let mut f = MapFlags::NONE;
+        for (linux, bit) in [(MAP_POPULATE, MapFlags::POPULATE), (MAP_LOCKED, MapFlags::LOCKED), (MAP_FIXED_NOREPLACE, MapFlags::EXACT)] {
+            if flags & linux != 0 {
+                f = f | bit;
+            }
+        }
+        Ok((p, f))
     }
 
-    /// The `flags` a file-backed `mmap` passes to the kernel's `NODE_MMAP`, or
+    /// What a file-backed `mmap` passes to the kernel's `NODE_MMAP`, or
     /// `-EINVAL` for what the personality refuses before asking: `MAP_FIXED`
     /// and `MAP_FIXED_NOREPLACE` (the kernel places a file mapping), an
     /// executable mapping (W^X) and an empty one. Only `MAP_SHARED` and
     /// `MAP_PRIVATE` travel; the kernel requires exactly one of them.
-    pub fn file_map_flags(len: u64, prot: u64, flags: u64) -> Result<u64, i64> {
-        if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 || prot & PROT_EXEC != 0 || len == 0 {
+    pub fn file_map_flags(len: u64, prot: u64, flags: u64) -> Result<(Prot, MapFlags), i64> {
+        if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 || len == 0 {
             return Err(-crate::errno::EINVAL);
         }
-        Ok(flags & (MAP_SHARED | MAP_PRIVATE))
+        let Some(p) = native_prot(prot) else { return Err(-crate::errno::EINVAL) };
+        let mut f = MapFlags::NONE;
+        for (linux, bit) in [(MAP_SHARED, MapFlags::SHARED), (MAP_PRIVATE, MapFlags::PRIVATE)] {
+            if flags & linux != 0 {
+                f = f | bit;
+            }
+        }
+        Ok((p, f))
     }
 }
 
