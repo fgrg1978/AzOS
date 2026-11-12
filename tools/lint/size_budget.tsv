@@ -11,11 +11,11 @@ aarch64-microvm	.rodata	367104
 aarch64-microvm	.data	500424
 aarch64-microvm	.bss	1078824
 aarch64-microvm	reason	rebase over main: f/rd-r6-dryrun
-riscv64-qemu	.text	2965724
-riscv64-qemu	.rodata	499328
-riscv64-qemu	.data	525168
+riscv64-qemu	.text	2968360
+riscv64-qemu	.rodata	503424
+riscv64-qemu	.data	525296
 riscv64-qemu	.bss	2285288
-riscv64-qemu	reason	rebase over main: f/rd-r6-dryrun
+riscv64-qemu	reason	rebase over main: f/audit-ota
 x86_64-microvm	.text	2815177
 x86_64-microvm	.rodata	184296
 x86_64-microvm	.data	664064
