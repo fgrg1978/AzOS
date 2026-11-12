@@ -1152,7 +1152,10 @@ pair key of the two nodes (`RPC_HELLO_MAC1`, on wherever the RPC server is in
 the image): the key agreement of their static keys, made once per pinned peer
 when the topology is read, so only the node a Hello names can make it. mac1 is
 checked before anything else, under load or not: a forged Hello costs one MAC
-and never reaches a key agreement. Before the key agreement a Hello costs a few
+and never reaches a key agreement. The answer, a HelloAck, ends in an ack mac
+under the same key over its header and Noise message, which the dialer checks
+before its key agreements: the Hello's nonce travels in clear, and a forged
+answer to it costs the dialer one MAC, not four key agreements. Before the key agreement a Hello costs a few
 comparisons. A node whose key
 agreements of one `rto` failed four times, or numbered `RPC_COOKIE_LOAD`, is
 under load (`RPC_COOKIE`, on wherever the RPC server is in the image), and stays

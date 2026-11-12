@@ -43,6 +43,10 @@ rpc-cookie-hysteresis-canary = ["azos_rpc/rpc-cookie-hysteresis-canary"]
 rpc-hello-mac1-canary = ["azos_rpc/rpc-hello-mac1-canary"]
 rpc-hello-mac1-load-canary = ["azos_rpc/rpc-hello-mac1-load-canary"]
 rpc-hello-mac1-off-canary = ["azos_rpc/rpc-hello-mac1-off-canary"]
+rpc-ack-mac-canary = ["azos_rpc/rpc-ack-mac-canary"]
+rpc-ack-mac-head-canary = ["azos_rpc/rpc-ack-mac-head-canary"]
+rpc-ack-mac-unsent-canary = ["azos_rpc/rpc-ack-mac-unsent-canary"]
+rpc-ack-mac-off-canary = ["azos_rpc/rpc-ack-mac-off-canary"]
 
 [profile.release]
 overflow-checks = true

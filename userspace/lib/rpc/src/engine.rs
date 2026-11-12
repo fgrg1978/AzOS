@@ -34,7 +34,7 @@ use crate::policy::{self, Name, Policy, Service};
 use crate::session::{HelloFloor, Minted, Pending, Remint, Seen, Session, State, Warrant};
 use crate::wire::{
     cav, frags_for, get_data, get_desc, get_header, get_token, is_hello, put_desc, put_header, put_token, Asm, Caveat,
-    Header, Kind, FRAGS_MAX, FRAG_BODY, FRAME_MAX, HEADER_BYTES, HELLO_MAX, MAC1_BYTES, MAC2_BYTES, MSG_CAP,
+    Header, Kind, ACK_MAC_BYTES, FRAGS_MAX, FRAG_BODY, FRAME_MAX, HEADER_BYTES, HELLO_MAX, MAC1_BYTES, MAC2_BYTES, MSG_CAP,
 };
 use crate::policy::PEERS_MAX;
 use crate::{Config, Host, Link, NodeId, IFACES_MAX, MAX_SESSIONS, MINTED_CAP, WARRANTS_MAX};
@@ -44,6 +44,7 @@ use crate::{Config, Host, Link, NodeId, IFACES_MAX, MAX_SESSIONS, MINTED_CAP, WA
 const DH_FAIL_BUDGET: u8 = 4;
 
 const _: () = assert!(chan::HELLO_MIN + 1 + 4 * IFACES_MAX + MAC1_BYTES + MAC2_BYTES <= HELLO_MAX, "the largest Hello and its macs fit");
+const _: () = assert!(chan::ACK_OVERHEAD + 8 + 1 + 4 * IFACES_MAX + ACK_MAC_BYTES <= HELLO_MAX, "the largest HelloAck and its mac fit");
 
 const RW: u16 = CapPerms::RW.bits() as u16;
 const WRITE: u16 = CapPerms::WRITE.bits() as u16;
@@ -183,13 +184,6 @@ fn send_msg<L: Link>(link: &mut L, tx: &mut [u8; FRAME_MAX], chan: &mut Channel,
         };
     }
     ok
-}
-
-/// Send a handshake message (one frame, not sealed: it is the Noise message).
-fn send_hello_frame<L: Link>(link: &mut L, tx: &mut [u8; FRAME_MAX], peer: NodeId, h: &Header, msg: &[u8]) -> bool {
-    put_header(h, tx);
-    tx[HEADER_BYTES..HEADER_BYTES + msg.len()].copy_from_slice(msg);
-    link.send(peer, &tx[..HEADER_BYTES + msg.len()])
 }
 
 /// The ids a Hello's payload lists: a count, then the ids.
@@ -549,7 +543,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         // up now came from, or an older one, is a repeat and is ignored.
         if let Some(p) = self.pending.iter().find(|p| p.used && p.peer == h.node && p.peer_epoch == h.epoch && p.nonce == h.seq) {
             let rh = Header::new(Kind::HelloAck, p.id, p.nonce, self.cfg.node, self.cfg.epoch);
-            send_hello_frame(&mut self.link, &mut self.tx, h.node, &rh, &p.ack[..p.ack_len as usize]);
+            let (ack, n) = (p.ack, p.ack_len as usize);
+            self.send_ack(h.node, &rh, &ack[..n]);
             return;
         }
         if let Some(si) = self.si_by_peer(h.node) {
@@ -676,7 +671,24 @@ impl<H: Host, L: Link> Rpc<H, L> {
         p.ack = ack;
         p.ack_len = an as u8;
         let rh = Header::new(Kind::HelloAck, id, h.seq, self.cfg.node, self.cfg.epoch);
-        send_hello_frame(&mut self.link, &mut self.tx, h.node, &rh, &ack[..an]);
+        self.send_ack(h.node, &rh, &ack[..an]);
+    }
+
+    /// Send `peer` the HelloAck `rh` carrying the Noise answer `msg`, ending in
+    /// its ack mac under the pair key (`RPC_HELLO_MAC1`), zeros without it.
+    fn send_ack(&mut self, peer: NodeId, rh: &Header, msg: &[u8]) {
+        let pair = if self.cfg.mac1 { self.policy.noise_pk(peer).copied().and_then(|pk| self.pair(peer, &pk)) } else { None };
+        put_header(rh, &mut self.tx);
+        let end = HEADER_BYTES + msg.len();
+        self.tx[HEADER_BYTES..end].copy_from_slice(msg);
+        let mac = match pair {
+            Some(k) if !cfg!(feature = "rpc-ack-mac-unsent-canary") => {
+                cookie::ack_mac(&k, &self.tx[..HEADER_BYTES], &self.tx[HEADER_BYTES..end])
+            }
+            _ => [0; ACK_MAC_BYTES],
+        };
+        self.tx[end..end + ACK_MAC_BYTES].copy_from_slice(&mac);
+        self.link.send(peer, &self.tx[..end + ACK_MAC_BYTES]);
     }
 
     /// The slot of `peer`'s Hello floor, if it has one.
@@ -762,13 +774,24 @@ impl<H: Host, L: Link> Rpc<H, L> {
     /// The answer to this node's Hello arrived: finish the handshake, and if
     /// the answerer holds the key the topology pins for it, the session is up.
     /// An answer that does not verify is ignored (anyone can send one; the
-    /// dial goes on until its resends run out).
-    fn on_ack(&mut self, h: &Header, body: &[u8]) {
+    /// dial goes on until its resends run out). Its nonce travels in clear, so
+    /// with `RPC_HELLO_MAC1` the ack mac is checked first: an answer the node
+    /// dialed did not make costs one MAC, not the dial's key agreements.
+    fn on_ack(&mut self, frame: &[u8], h: &Header, body: &[u8]) {
         let Some(si) = self.sessions.iter().position(|s| s.state == State::Dialing && s.peer == h.node && s.nonce == h.seq)
         else {
             return;
         };
         let Some(pk) = self.policy.noise_pk(h.node).copied() else { return };
+        let Some(split) = body.len().checked_sub(ACK_MAC_BYTES) else { return };
+        let (body, mac) = body.split_at(split);
+        if (self.cfg.mac1 || cfg!(feature = "rpc-ack-mac-off-canary")) && !cfg!(feature = "rpc-ack-mac-canary") {
+            let holds = self.pair(h.node, &pk).is_some_and(|k| ct_eq(&cookie::ack_mac(&k, &frame[..HEADER_BYTES], body), mac));
+            if !holds {
+                self.hello_note(b"[rpcsrv] hello answer refused: its ack mac does not hold for that node");
+                return;
+            }
+        }
         let Some(mut sk) = self.host.static_key() else { return };
         // The handshake is a pure function of its inputs: the same ephemeral
         // key and payload rebuild the state the Hello left.
@@ -1216,7 +1239,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             return match h.kind {
                 Kind::Hello => self.on_hello(src, frame, &h, rest),
                 Kind::CookieReply => self.on_cookie(frame, &h, rest),
-                _ => self.on_ack(&h, rest),
+                _ => self.on_ack(frame, &h, rest),
             };
         }
         let opened = if let Some(si) = self.si_up(h.node, h.session) {

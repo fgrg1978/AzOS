@@ -199,7 +199,7 @@ config RPC_MISS_LIMIT
       Any frame from the peer resets the count.
 
 config RPC_HELLO_MAC1
-    bool "Check every Hello's mac1 before any key agreement"
+    bool "Check the mac of every Hello and HelloAck before any key agreement"
     default y if USERSPACE_RPCSRV
     help
       Every Hello carries mac1, a MAC over its header and Noise message under
@@ -209,18 +209,23 @@ config RPC_HELLO_MAC1
       receives before anything else: a Hello not made by the node it names is
       refused for one MAC, under load or not, and never reaches a key
       agreement, so a stream of them puts the node under no load at all.
+      The answer, a HelloAck, ends in an ack mac under the same key over its
+      header and Noise message, which the dialer checks before its key
+      agreements: whoever saw the Hello's nonce cannot make the dialer run
+      them with forged answers.
       RPC_COOKIE stays the layer under load for what mac1 does not bind: the
       source address and the freshness of the period.
 
       Both nodes of a pair must agree: a node without the option sends zeros,
       which a node with it refuses. Off: mac1 is sent as zeros and not looked
       at, and a forged Hello costs a key agreement before it fails (bounded
-      per RPC_RTO_MS; RPC_COOKIE).
+      per RPC_RTO_MS; RPC_COOKIE); so does the ack mac, and a forged answer
+      costs the dialer its key agreements.
 
       On by default wherever the RPC server is in the image
       (USERSPACE_RPCSRV): it turns the cost of a forged Hello from a key
-      agreement into a MAC. Cost: one HMAC-SHA256 per Hello sent and received,
-      16 bytes per Hello, the pair keys (shared with RPC_COOKIE); the same on
+      agreement into a MAC. Cost: one HMAC-SHA256 per Hello and HelloAck sent
+      and received, 16 bytes on each, the pair keys (shared with RPC_COOKIE); the same on
       every ISA.
 
 config RPC_COOKIE

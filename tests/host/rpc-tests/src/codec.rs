@@ -34,7 +34,7 @@ fn a_header_round_trips_at_its_documented_offsets() {
     let h = hdr(Kind::Req);
     let f = frame(&h, b"xyz");
     assert_eq!(&f[0..2], b"RZ");
-    assert_eq!((f[2], f[3]), (4, 3), "version, kind");
+    assert_eq!((f[2], f[3]), (5, 3), "version, kind");
     assert_eq!(u32::from_le_bytes(f[4..8].try_into().unwrap()), 9, "session");
     assert_eq!(u64::from_le_bytes(f[8..16].try_into().unwrap()), 0x0102_0304_0506_0708, "seq");
     assert_eq!(u64::from_le_bytes(f[16..24].try_into().unwrap()), 5, "remaining ns");

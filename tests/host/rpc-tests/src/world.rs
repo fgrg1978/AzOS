@@ -7,7 +7,7 @@ use azos_abi::error::Errno;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, MSG_VERSION};
 use azos_idl::{azos_interface, Cap, IdlError, Lent, Transport};
 use azos_rpc::chan::{self, Channel};
-use azos_rpc::wire::{cav, frags_for, get_header, put_header, Asm, Caveat, Header, Kind, CAVEATS_MAX, FRAG_BODY, HEADER_BYTES, HELLO_MAX, MAC1_BYTES, MAC2_BYTES};
+use azos_rpc::wire::{cav, frags_for, get_header, put_header, Asm, Caveat, Header, Kind, CAVEATS_MAX, FRAG_BODY, HEADER_BYTES, HELLO_MAX, ACK_MAC_BYTES, MAC1_BYTES, MAC2_BYTES};
 use azos_rpc::{Config, Host, Link, NodeId, Policy, Rpc, Service, Started};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -41,6 +41,11 @@ pub fn put_mac1(f: &mut [u8], key: &[u8; 32]) {
         let m = azos_rpc::cookie::mac1(&pair, &f[..HEADER_BYTES], &f[HEADER_BYTES..n]);
         f[n..n + MAC1_BYTES].copy_from_slice(&m);
     }
+}
+
+/// The Noise answer of a HelloAck's body: what precedes its ack mac.
+pub fn ack_noise(body: &[u8]) -> &[u8] {
+    &body[..body.len() - ACK_MAC_BYTES]
 }
 
 pub fn pk_hex(n: NodeId) -> String {
@@ -180,6 +185,8 @@ pub struct HostState {
     pub sk: Option<[u8; 32]>,
     /// Ephemeral keys handed out so far (each one is different).
     pub ents: u64,
+    /// Reads of the static key: one for every key agreement the node runs.
+    pub key_reads: u64,
     /// The entropy pool is dry.
     pub dry: bool,
     node: NodeId,
@@ -453,7 +460,9 @@ impl Host for FakeHost {
         Ok(st.new_mem(v))
     }
     fn static_key(&mut self) -> Option<[u8; 32]> {
-        self.st.borrow().sk
+        let mut st = self.st.borrow_mut();
+        st.key_reads += 1;
+        st.sk
     }
     fn entropy(&mut self, out: &mut [u8; 32]) -> bool {
         let mut st = self.st.borrow_mut();
@@ -596,6 +605,7 @@ fn side(node: NodeId, cfg: Config, off: u64, clock: &Rc<Cell<u64>>, net: &Rc<Ref
         base: 100 * node,
         sk: Some(sk(node)),
         ents: 0,
+        key_reads: 0,
         dry: false,
         node,
     }));
@@ -812,7 +822,7 @@ impl Forger {
             return None;
         }
         let mut reply = [0u8; 64];
-        let (chan, _) = chan::finish_dial(hs, &pk(B), body, &mut reply)?;
+        let (chan, _) = chan::finish_dial(hs, &pk(B), ack_noise(body), &mut reply)?;
         let session = u32::from_le_bytes(reply[..4].try_into().unwrap());
         let mut me = Forger { node, epoch, session, chan };
         let ping = me.seal(Kind::Ping, 1, &[]);

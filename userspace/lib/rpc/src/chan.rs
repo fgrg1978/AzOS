@@ -37,6 +37,10 @@ const _: () = assert!(TAG_LEN == TAG_BYTES);
 /// cannot be one, whatever it claims, and costs no key agreement to say so.
 pub const HELLO_MIN: usize = DH_LEN + DH_LEN + TAG_LEN + TAG_LEN;
 
+/// Bytes of a Noise IK answer around its payload: the ephemeral key and the
+/// payload's tag.
+pub const ACK_OVERHEAD: usize = DH_LEN + TAG_LEN;
+
 /// The public half of a static key: what the topology's `noise_pk` of the node
 /// lists.
 pub fn static_public_key(sk: &[u8; DH_LEN]) -> [u8; DH_LEN] {

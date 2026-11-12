@@ -24,7 +24,9 @@
 //! Every Hello also carries **mac1** (Kconfig `RPC_HELLO_MAC1`), a MAC under the
 //! pair key over its header and Noise message, checked before anything else: a
 //! Hello not made by the node it names costs one MAC, under load or not. The
-//! cookie then binds what mac1 cannot: the source address and the period.
+//! cookie then binds what mac1 cannot: the source address and the period. The
+//! answer, a HelloAck, ends in an **ack mac** under the same key over its header
+//! and Noise message, which the dialer checks before its key agreements.
 //!
 //! The pair key is derived from the X25519 of the two nodes' static keys,
 //! which only those two can compute; each computes it once per peer, never per
@@ -98,6 +100,13 @@ pub fn reply_tag(pair: &[u8; 32], head: &[u8], cookie: &[u8]) -> [u8; TAG_BYTES]
 /// `noise`: proof, for one MAC, that it comes from a holder of the pair key.
 pub fn mac1(pair: &[u8; 32], head: &[u8], noise: &[u8]) -> [u8; crate::wire::MAC1_BYTES] {
     first16(&hmac_sha256(pair, &[b"azos-rpc mac1", head, noise]))
+}
+
+/// The ack mac of the HelloAck whose header is `head` and whose Noise message
+/// is `noise`: proof, for one MAC, that the node dialed made the answer.
+pub fn ack_mac(pair: &[u8; 32], head: &[u8], noise: &[u8]) -> [u8; crate::wire::ACK_MAC_BYTES] {
+    let head = if cfg!(feature = "rpc-ack-mac-head-canary") { &[][..] } else { head };
+    first16(&hmac_sha256(pair, &[b"azos-rpc ack mac", head, noise]))
 }
 
 /// The mac2 of the Hello whose header is `head` and whose body up to mac2

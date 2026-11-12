@@ -13442,6 +13442,16 @@ host_job host_canary_row "rpc: hello mac1 load canary" rpc-tests rpc-hello-mac1-
     with_mac1_a_flood_never_enters_the_cookie_path
 host_job host_canary_row "rpc: hello mac1 off canary" rpc-tests rpc-hello-mac1-off-canary \
     without_mac1_a_hello_is_judged_as_before
+# rpc-ack-mac-*-canary: the ack mac a HelloAck ends in (RPC_HELLO_MAC1) is not checked, is not
+# made, leaves the header out, or is checked with the option off.
+host_job host_canary_row "rpc: ack mac canary" rpc-tests rpc-ack-mac-canary \
+    a_forged_hello_ack_costs_the_dialer_no_key_agreement
+host_job host_canary_row "rpc: ack mac unsent canary" rpc-tests rpc-ack-mac-unsent-canary \
+    a_forged_hello_ack_costs_the_dialer_no_key_agreement
+host_job host_canary_row "rpc: ack mac header canary" rpc-tests rpc-ack-mac-head-canary \
+    an_answer_edited_on_the_way_costs_the_dialer_no_key_agreement
+host_job host_canary_row "rpc: ack mac off canary" rpc-tests rpc-ack-mac-off-canary \
+    without_mac1_a_hello_ack_is_judged_as_before
 # FAT32 below the root (fs-tests `subdirs`, `power_cut::subdirs_cut`): the entry
 # cache that ignores the directory answers a file of the same name in another
 # one; a rename across directories as two plain writes can leave both names on

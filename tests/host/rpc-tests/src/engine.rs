@@ -1454,7 +1454,7 @@ fn an_older_hello_of_the_same_boot_does_not_replace_a_pending_handshake() {
     let ack = w.net.borrow_mut().q[0].pop_front().expect("B answers the Hello");
     let (h, body) = get_header(&ack).unwrap();
     let mut reply = [0u8; 64];
-    let (chan, _) = azos_rpc::chan::finish_dial(hs, &pk(B), body, &mut reply).unwrap();
+    let (chan, _) = azos_rpc::chan::finish_dial(hs, &pk(B), ack_noise(body), &mut reply).unwrap();
     let mut f = Forger { node: A, epoch: 9, session: h.session, chan };
     w.advance(110 * MS);
     to_b(&mut w, &old);

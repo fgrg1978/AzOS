@@ -43,6 +43,10 @@ rpc-cookie-hysteresis-canary = []
 rpc-hello-mac1-canary = []
 rpc-hello-mac1-load-canary = []
 rpc-hello-mac1-off-canary = []
+rpc-ack-mac-canary = []
+rpc-ack-mac-head-canary = []
+rpc-ack-mac-unsent-canary = []
+rpc-ack-mac-off-canary = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

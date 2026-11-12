@@ -10,7 +10,7 @@
 
 use crate::world::*;
 use azos_rpc::cookie::{mac2, pair_key, reply_tag, COOKIE_BYTES, REPLY_BYTES};
-use azos_rpc::wire::{get_header, put_header, Header, Kind, HEADER_BYTES, HELLO_MAX, MAC1_BYTES, MAC2_BYTES};
+use azos_rpc::wire::{get_header, put_header, Header, Kind, ACK_MAC_BYTES, HEADER_BYTES, HELLO_MAX, MAC1_BYTES, MAC2_BYTES};
 use azos_rpc::State;
 
 /// A host on the link that is not node 1.
@@ -20,10 +20,11 @@ fn to_b_from(w: &mut World, src: &[u8], frame: &[u8]) {
     w.b.rpc.on_frame(&mut w.b.asm, src, frame);
 }
 
-/// A world whose B checks no mac1 (`RPC_HELLO_MAC1` off): forged Hellos reach
-/// the key agreement, which is what puts a node under load without it.
+/// A world without mac1 (`RPC_HELLO_MAC1` off on both nodes, which must agree):
+/// forged Hellos reach B's key agreement, which is what puts a node under load
+/// without it. `tweak` adjusts B's settings.
 fn no_mac1(tweak: impl Fn(&mut azos_rpc::Config)) -> World {
-    World::with_cfg(&policy_a(), &policy_b(), |c| {
+    World::with_cfgs(&policy_a(), &policy_b(), |c| c.mac1 = false, |c| {
         c.mac1 = false;
         tweak(c);
     })
@@ -144,10 +145,11 @@ fn a_flood_of_forged_hellos_does_not_starve_a_genuine_peer() {
 /// **Canary** (`rpc-hello-rate-canary`): no budget; node 1 is answered at once.
 #[test]
 fn without_the_cookie_a_flood_delays_every_peer_by_a_window() {
-    let mut w = World::with_cfgs(&policy_a(), &policy_b(), |c| c.cookie = false, |c| {
+    let off = |c: &mut azos_rpc::Config| {
         c.cookie = false;
         c.mac1 = false;
-    });
+    };
+    let mut w = World::with_cfgs(&policy_a(), &policy_b(), off, off);
     for n in 0..50 {
         to_b_from(&mut w, &addr(A), &junk(1000 + n));
     }
@@ -322,10 +324,11 @@ fn a_dialer_takes_a_cookie_only_from_the_node_it_dials() {
 /// and node 1 takes one.
 #[test]
 fn without_the_cookie_none_is_sent_or_taken() {
-    let mut w = World::with_cfgs(&policy_a(), &policy_b(), |c| c.cookie = false, |c| {
+    let off = |c: &mut azos_rpc::Config| {
         c.cookie = false;
         c.mac1 = false;
-    });
+    };
+    let mut w = World::with_cfgs(&policy_a(), &policy_b(), off, off);
     load_b(&mut w, &ELSEWHERE, 10);
     for n in 0..8 {
         to_b_from(&mut w, &addr(A), &junk(100 + n));
@@ -417,4 +420,95 @@ fn with_mac1_a_dialer_under_load_gets_through_with_its_cookie() {
     w.pump();
     assert!(both_up(&w));
     assert_eq!((w.sent(A, Kind::Hello), w.sent(B, Kind::CookieReply), ents(&w)), (2, 1, 1));
+}
+
+// ── the ack mac ─────────────────────────────────────────────────────────
+
+/// Node 1's key agreements, counted by its reads of the static key (one each;
+/// its pair key with B was made when the topology was read).
+fn a_key_reads(w: &World) -> u64 {
+    w.a.st.borrow().key_reads
+}
+
+fn to_a(w: &mut World, frame: &[u8]) {
+    w.a.rpc.on_frame(&mut w.a.asm, &addr(B), frame);
+}
+
+/// Node 1 dials and B answers, its answer held back: the nonce, B's HelloAck.
+fn dial_and_hold_ack(w: &mut World) -> (u64, Vec<u8>) {
+    w.a.rpc.tick();
+    let nonce = w.a.rpc.session_with(B).unwrap().nonce;
+    let hello = w.net.borrow_mut().q[1].pop_front().expect("node 1's Hello");
+    to_b_from(w, &addr(A), &hello);
+    let ack = w.net.borrow_mut().q[0].pop_front().expect("B's answer");
+    (nonce, ack)
+}
+
+/// A HelloAck for node 1's dial of nonce `nonce` that B did not make.
+fn forged_ack(nonce: u64) -> Vec<u8> {
+    let mut f = vec![0x33u8; HEADER_BYTES + 81 + ACK_MAC_BYTES];
+    put_header(&Header::new(Kind::HelloAck, 5, nonce, B, 1), &mut f);
+    f
+}
+
+/// **A forged HelloAck costs the dialer no key agreement.** The nonce travels
+/// in clear in node 1's Hello, so whoever sees it can answer: fifty forged
+/// answers are refused for one MAC each, node 1 keeps dialing, and B's own
+/// answer brings the session up.
+///
+/// **Canary** (`rpc-ack-mac-canary`): the ack mac is not checked; every forged
+/// answer costs node 1 its key agreements. (`rpc-ack-mac-unsent-canary`): B
+/// makes no ack mac; its answer is refused and no session comes up.
+#[test]
+fn a_forged_hello_ack_costs_the_dialer_no_key_agreement() {
+    let mut w = World::new();
+    let (nonce, ack) = dial_and_hold_ack(&mut w);
+    let reads = a_key_reads(&w);
+    for _ in 0..50 {
+        to_a(&mut w, &forged_ack(nonce));
+    }
+    assert_eq!(a_key_reads(&w), reads, "one MAC each, no key agreement");
+    assert_eq!(w.a.rpc.session_with(B).unwrap().state, State::Dialing);
+    to_a(&mut w, &ack);
+    w.pump();
+    assert!(both_up(&w), "the answer B made is taken");
+}
+
+/// **The ack mac binds the header.** B's answer with its session id edited on
+/// the way is refused for one MAC; the answer as B sent it is taken.
+///
+/// **Canary** (`rpc-ack-mac-head-canary`): the ack mac leaves the header out;
+/// the edited answer costs node 1 its key agreements.
+#[test]
+fn an_answer_edited_on_the_way_costs_the_dialer_no_key_agreement() {
+    let mut w = World::new();
+    let (_, ack) = dial_and_hold_ack(&mut w);
+    let mut edited = ack.clone();
+    edited[4] ^= 1;
+    let reads = a_key_reads(&w);
+    to_a(&mut w, &edited);
+    assert_eq!(a_key_reads(&w), reads, "no key agreement for an edited header");
+    to_a(&mut w, &ack);
+    w.pump();
+    assert!(both_up(&w));
+}
+
+/// **Without mac1** (`RPC_HELLO_MAC1` off on both nodes) the dialer judges an
+/// answer as before: B's ends in zeros where the ack mac goes, a forged one
+/// costs node 1 a key agreement before it fails, and B's brings the session up.
+///
+/// **Canary** (`rpc-ack-mac-off-canary`): the ack mac is checked with the
+/// option off; B's answer is refused.
+#[test]
+fn without_mac1_a_hello_ack_is_judged_as_before() {
+    let mut w = World::with_cfgs(&policy_a(), &policy_b(), |c| c.mac1 = false, |c| c.mac1 = false);
+    let (nonce, ack) = dial_and_hold_ack(&mut w);
+    assert!(ack[ack.len() - ACK_MAC_BYTES..].iter().all(|&b| b == 0), "no ack mac without the option");
+    let reads = a_key_reads(&w);
+    to_a(&mut w, &forged_ack(nonce));
+    assert_eq!(a_key_reads(&w), reads + 1, "the forged answer costs its key agreement");
+    assert_eq!(w.a.rpc.session_with(B).unwrap().state, State::Dialing);
+    to_a(&mut w, &ack);
+    w.pump();
+    assert!(both_up(&w));
 }
