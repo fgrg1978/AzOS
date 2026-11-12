@@ -13889,6 +13889,18 @@ host_job host_canary_row "sshd: key query flood canary" sshd-tests sshd-probe-ca
 # sshd-log-latch-canary: a log whose write failed stays stopped for the life of the process.
 host_job host_canary_row "sshd: log retry canary" sshd-tests sshd-log-latch-canary \
     a_log_that_failed_is_tried_again_at_the_next_connection
+# sshd-admit-canary: a login the kernel refused to record is let in.
+host_job host_canary_row "sshd: unrecorded login canary" sshd-tests sshd-admit-canary \
+    a_login_the_kernel_refused_to_record_is_not_let_in
+# sshd-flush-canary: refusals held back are recorded at the end of every connection.
+host_job host_canary_row "sshd: refusal per connection canary" sshd-tests sshd-flush-canary \
+    one_refusal_per_connection_costs_one_record_a_window
+# login-name-width-canary: a [login.NAME] wider than the keys interface carries is admitted.
+host_job host_canary_row "topology: login name width canary" topology-tests login-name-width-canary \
+    a_login_name_wider_than_the_keys_interface_is_refused
+# neverallow-canary: the rules find nothing, so an unmasked keys grant passes.
+host_job host_canary_row "topology: keys grant mask canary" topology-tests neverallow-canary \
+    a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers
 # sshd-user-canary: a command is started for no user, not the one who logged in.
 host_job host_canary_row "sshd: command user canary" sshd-tests sshd-user-canary \
     every_command_is_started_for_the_user_who_logged_in
