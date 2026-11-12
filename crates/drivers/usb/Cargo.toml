@@ -79,6 +79,8 @@ canary-msc-look-ignores-failure = []
 canary-give-up-uncharged = []
 # The strike, window and ban limits are the constants of the default Kconfig.
 canary-limits-fixed = []
+# Mass storage charges the port for a unit that never becomes ready.
+canary-charge-not-ready = []
 # A DWC3 whose dr_mode is not `host` is taken for a host anyway.
 canary-dr-mode = []
 # An arena page zeroed by the CPU is not cleaned for a non-coherent controller.

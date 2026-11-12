@@ -446,28 +446,34 @@ fn a_unit_that_never_becomes_ready_is_given_up_on() {
     assert_eq!(b.drv().take(), Take::Dead);
 }
 
-/// **A disk the driver gives up on charges its port**, once: a unit that never
-/// becomes ready, a transport that fails again after Reset Recovery, a command
+/// **A disk the driver gives up on charges its port**, once: a transport that fails again after Reset Recovery, a command
 /// that stays unanswered. A device the driver cannot use (not a disk, a medium it
 /// does not drive) is nobody's misbehaviour and is not charged.
 ///
 /// **Canary** (`canary-give-up-uncharged`): the driver does not note the strike.
 #[test]
 fn a_disk_given_up_on_is_charged_to_its_port() {
-    let mut s = Stick::new();
-    s.not_ready = u32::MAX;
-    let mut b = Bench::with(s);
-    b.until(|b| matches!(b.msc.0.state(), State::Failed(_)), 20_000);
-    assert_eq!(b.drv().state(), State::Failed(Fail::NotReady));
-    b.run_turns(50);
-    assert_eq!(b.rig.usb.stats().misbehaved, 1, "once, not once per turn");
-
     let mut b = Bench::new();
     b.stick.phase_error = 2;
     assert_eq!(b.read(0, 1).0, IoStatus::Io);
     assert_eq!(b.drv().state(), State::Failed(Fail::Transport));
     b.run_turns(50);
     assert_eq!(b.rig.usb.stats().misbehaved, 1);
+}
+
+/// **A reader with no medium is not charged**: its unit never becomes ready,
+/// which is the device working as built.
+///
+/// **Canary** (`canary-charge-not-ready`): the give-up is charged.
+#[test]
+fn a_reader_without_a_medium_is_not_charged() {
+    let mut s = Stick::new();
+    s.not_ready = u32::MAX;
+    let mut b = Bench::with(s);
+    b.until(|b| matches!(b.msc.0.state(), State::Failed(_)), 20_000);
+    assert_eq!(b.drv().state(), State::Failed(Fail::NotReady));
+    b.run_turns(50);
+    assert_eq!(b.rig.usb.stats().misbehaved, 0);
 }
 
 #[test]

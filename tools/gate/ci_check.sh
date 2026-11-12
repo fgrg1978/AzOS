@@ -13596,6 +13596,8 @@ host_job host_canary_row "usb-hid: given-up interface not charged canary" usb-hi
 # each driver's test is the one that goes red.
 host_job host_canary_row "usb: mass storage give-up uncharged canary" usb-tests canary-give-up-uncharged \
     a_disk_given_up_on_is_charged_to_its_port
+host_job host_canary_row "usb: reader without a medium charged canary" usb-tests canary-charge-not-ready \
+    a_reader_without_a_medium_is_not_charged
 host_job host_canary_row "usb-cdc: network give-up uncharged canary" usb-cdc-tests canary-give-up-uncharged \
     a_function_given_up_on_is_charged_to_its_port_by_the_adapter
 host_job host_canary_row "usb-cdc: serial give-up uncharged canary" usb-cdc-tests canary-give-up-uncharged \

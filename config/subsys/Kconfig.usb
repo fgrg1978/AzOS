@@ -39,8 +39,8 @@ config USB_FAULT_BAN
       crates/drivers/usb/src/usbcore/budget.rs. A class driver that gives up on
       its device because the device keeps failing it (the HID driver after 16
       consecutive failed interrupt transfers or a setup stage that never
-      answers, mass storage after a failed transport or a unit that never
-      becomes ready, CDC serial and network and SMSC95xx after a failed
+      answers, mass storage after a failed transport or a command that
+      times out (a reader with no medium is not charged), CDC serial and network and SMSC95xx after a failed
       setup request, a timeout or a run of failed bulk transfers, the camera
       after a failed negotiation or a stream that never delivers a frame)
       tells the USB core, which keeps a strike against the physical port.

@@ -1120,7 +1120,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
     fn fail(&mut self, f: Fail) {
         self.run = None;
         self.reopen = None;
-        if !matches!(self.state, State::Failed(_)) && matches!(f, Fail::Transport | Fail::Timeout | Fail::NotReady) {
+        if !matches!(self.state, State::Failed(_)) && (matches!(f, Fail::Transport | Fail::Timeout) || (f == Fail::NotReady && cfg!(feature = "canary-charge-not-ready"))) {
             self.owed.note(self.claim);
         }
         self.state = State::Failed(f);
