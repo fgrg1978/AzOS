@@ -101,6 +101,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
 | 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`. Does not return. |
 | 9 | `SYS_ALERT` | domain | A | Ask every task of a Domain to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`) with a signal number; `a0` is the `ty::DOMAIN` handle (`WRITE`) a spawn with `SPAWN_F_DOMAIN_CAP` returned, and `KILL_SUBTREE` takes the Domains beneath it too. The handle is the authority; no ancestry is asked. `-ENOSYS` without Kconfig `DOMAIN_CAP`. |
+| 9 | `SYS_ALERT` | domain | A | Ask a descendant to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`). The call carries a signal number (at most `KILL_SIGNO_MAX`) that the kernel records in the exit code (`128 + signo`) and does not deliver as a signal; the stop itself is the request or the force. The caller must be an ancestor (parent chain of at most 8 steps), else `-ESRCH`. |
 | 10 | `SYS_GETPID` | domain | A | The caller's process id. Answered before the dispatch table. |
 | 11 | `SYS_YIELD` | time, sched | B | Give the hart to another ready task of the same or higher priority. Answered before the dispatch table. |
 | 12 | `SYS_SLEEP_UNTIL` | time, sched | B | Block until an absolute deadline in nanoseconds (or, with `SLEEP_RELATIVE` in `a1`, for a duration). Returns 0 after blocking, 1 if the deadline had already passed. |

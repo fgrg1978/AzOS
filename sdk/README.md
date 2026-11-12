@@ -39,7 +39,10 @@ Source: `sdk/`, `tools/build/sdk_std.py`, `tools/build/sdk_cargo.py`.
 
 ## What the port maps to
 
-No file descriptor numbers, no `errno`, no signals, no POSIX layer:
+Authority is capability-based and the kernel delivers no signals. The runtime
+still carries POSIX-shaped conveniences that are being replaced: `libsys`
+returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
+`SYS_ALERT` takes a signal number. The mapping:
 
 - **Entry and arguments.** The ELF entry is `_azos_entry` (`stdrt::start`); the
   startup block of `SYS_SPAWN_EX` gives `std::env::args`, the environment and the

@@ -414,7 +414,7 @@ builtins, so `-p` and `-r` work in a single command as in a pipeline.
 
 ### Basic utilities
 
-The file and text tools of a Unix userland, written once in Rust over a
+The familiar file and text tools, written once in Rust over a
 `Host` trait (`userspace/lib/coreutils`; `COREUTIL.ELF` implements it on handles
 beneath its root `Cap<Dir>`, the host tests on an in-memory tree). Names are the
 familiar ones and only the common flags exist; any other flag is a usage error

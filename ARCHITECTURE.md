@@ -278,8 +278,11 @@ tasks; in-kernel tests (`ktest`) and boot smokes.
 
 A Rust `std` target for each ISA (`riscv64imac-unknown-azos`,
 `aarch64-unknown-azos`, `x86_64-unknown-azos`) built with `-Zbuild-std`. There
-are no file descriptor numbers, no `errno`, no signals and no POSIX layer: the
-port maps `std` to handles, threads, futexes and the vDSO clock. C programs are
+is no global `errno` and the kernel delivers no signals: authority is
+capability-based, and the port maps `std` to handles, threads, futexes and the
+vDSO clock. The native runtime still carries POSIX-shaped conveniences that are
+being replaced: `libsys` returns errno values, numbers its startup handles
+0..=7 and has `dup2`, and `SYS_ALERT` takes a signal number. C programs are
 ported through a relibc overlay.
 
 - Source: `sdk/`, `crates/core/stdrt`, `crates/core/libsys`, `userspace/lib/relibc-azos`.

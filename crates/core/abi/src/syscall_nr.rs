@@ -9,7 +9,7 @@
 //!
 //! ## The table
 //!
-//! Thirty-three calls, dense from 1, in families. Nothing else is a syscall:
+//! Thirty calls, dense from 1, in families. Nothing else is a syscall:
 //! every operation on an object the caller holds a handle to — the files,
 //! sockets it opened, its own domain, the console, a port, a memory
 //! object — is an *op* of [`SYS_INVOKE`] (`crate::invoke`), selected by the

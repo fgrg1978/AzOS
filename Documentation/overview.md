@@ -275,9 +275,12 @@ exist behind Kconfig options ([virtualization.md](virtualization.md),
 
 What the code does not try to be:
 
-- **Not a POSIX system.** The native SDK has no file descriptor numbers, no
-  `errno`, no signals and no POSIX layer; `std` on `*-unknown-azos` maps to
-  handles, threads, futexes and the vDSO clock (`sdk/README.md`). A task that
+- **Not a POSIX system.** Authority in the native SDK is capability-based and
+  the kernel delivers no signals; `std` on `*-unknown-azos` maps to handles,
+  threads, futexes and the vDSO clock (`sdk/README.md`). The native runtime
+  still carries POSIX-shaped conveniences that are being replaced: `libsys`
+  returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
+  `SYS_ALERT` takes a signal number. A task that
   needs Linux behaviour gets it from the Linux personality, which uses Linux
   numbers translated by `crates/core/linux-abi` or the ring-3 runtime
   `userspace/lib/linux_rt`. Those numbers are not in the native table.
