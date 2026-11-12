@@ -12,6 +12,8 @@ description = "Host-side tests for crates/core/syscall/src/handlers.rs. Excluded
 # Mirrors azos_syscall's: an op's descriptor may carry capability entries
 # (`the_seeds_split_refused_descriptors_from_served_ones` goes red).
 invoke-desc-caps-canary = []
+# Kconfig DRIVER_SWAP: the supervisor table's swap verb (`driver_supervise`).
+driver-swap = ["azos_sched/driver-swap", "azos_ipc/driver-swap"]
 # Mirrors azos_syscall's (the pulled-in handlers.rs): the companion link is not
 # exempt from containment.
 link-exempt-canary = []

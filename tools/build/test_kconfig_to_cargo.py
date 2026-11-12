@@ -1620,6 +1620,28 @@ def test_a_release_without_slots_says_who_vouches_for_the_image() -> None:
         assert run(t / "d.config").returncode == 0
 
 
+def test_driver_swap_is_off_by_default_and_needs_the_recovery_console() -> None:
+    """DRIVER_SWAP (the recovery console's `swap` and the live update behind
+    it) is built only when chosen: off by default, `driver-swap` reaches
+    --features only when on, and with no recovery console it cannot be on.
+    Canary: drop the `# cargo-feature:` tag or the `depends on` and a case
+    here fails."""
+    import tempfile
+
+    base = ["CONFIG_BOARD_QEMU=y", "CONFIG_ARCH_RISCV64=y", "CONFIG_BUILD_TYPE_DEV=y"]
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        off = _expand(base, t, "off.config")
+        assert "# CONFIG_DRIVER_SWAP is not set" in off, "DRIVER_SWAP on by default"
+        assert "driver-swap" not in _bridge_features_for(off, t)
+        on = _expand(base + ["CONFIG_DRIVER_SWAP=y"], t, "on.config")
+        assert "CONFIG_DRIVER_SWAP=y" in on
+        assert "driver-swap" in _bridge_features_for(on, t)
+        lone = _expand(base + ["CONFIG_DRIVER_SWAP=y", "# CONFIG_RECOVERY_CONSOLE is not set"], t, "lone.config")
+        assert "CONFIG_DRIVER_SWAP=y" not in lone, "the swap kept without its console"
+        assert "driver-swap" not in _bridge_features_for(lone, t)
+
+
 GOLDEN = TOOLS_DIR / "kconfig_to_cargo.golden"
 
 
@@ -1721,6 +1743,7 @@ def _run_all_tests() -> int:
         test_kaslr_links_position_independent,
         test_select_applies_a_selection_through_kconfig,
         test_without_boot_slots_nothing_judges_by_an_untrusted_floor,
+        test_driver_swap_is_off_by_default_and_needs_the_recovery_console,
         test_a_release_without_slots_says_who_vouches_for_the_image,
         test_defconfig_features_match_the_golden_file,
         test_no_defconfig_builds_a_self_test,

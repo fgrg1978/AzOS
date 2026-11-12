@@ -593,6 +593,7 @@ fn a_retired_task_is_not_restarted_and_frees_its_slot() {
 
 /// A `Spawned` image serving as `tid` (a swap needs the signed row to
 /// create the successor from).
+#[cfg(feature = "driver-swap")]
 fn spawned(t: &mut SupTable, tid: u32) -> usize {
     let slot = t.note_started(tid, IMAGE).expect("table full");
     assert!(t.set_restart(slot, SupRestart::OnFailure));
@@ -606,6 +607,7 @@ fn spawned(t: &mut SupTable, tid: u32) -> usize {
 /// Let `swap_begin` accept the entry's own task: the self-swap assertion
 /// fails. Let `request_swap` accept a kernel host: `only_a_spawned_image_can_be_swapped`
 /// fails.
+#[cfg(feature = "driver-swap")]
 #[test]
 fn a_swap_replaces_the_task_and_spends_no_restart() {
     let mut t = SupTable::new();
@@ -633,6 +635,7 @@ fn a_swap_replaces_the_task_and_spends_no_restart() {
     assert!(matches!(t.on_exit(101, 5_000, FAILED, POLICY), ExitVerdict::Restart { .. }));
 }
 
+#[cfg(feature = "driver-swap")]
 #[test]
 fn only_a_spawned_image_can_be_swapped() {
     let mut t = SupTable::new();
@@ -649,6 +652,7 @@ fn only_a_spawned_image_can_be_swapped() {
 
 /// A swap that is given up leaves the old task the entry's, and hands back
 /// the successor to stop. A death of the old task during a swap ends it.
+#[cfg(feature = "driver-swap")]
 #[test]
 fn an_aborted_swap_keeps_the_old_task_and_a_death_ends_the_swap() {
     let mut t = SupTable::new();

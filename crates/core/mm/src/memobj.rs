@@ -2796,6 +2796,7 @@ pub fn memobj_exec(tid: u32, old_root: usize) {
 /// too? A live-update swap asks before its successor (`from`) joins the old
 /// server's Domain (`to`): such a pair of holder rows cannot become one (each
 /// may record a mapping, each may count pipe ends), so the swap is refused.
+#[cfg(feature = "driver-swap")]
 pub fn memobj_domains_share(from: u32, to: u32) -> bool {
     let regions = MEMOBJS.lock();
     regions.regions.iter().filter(|r| r.active).any(|r| {
@@ -2814,6 +2815,7 @@ pub fn memobj_domains_share(from: u32, to: u32) -> bool {
 /// `to`'s, best effort, as the frames are (`task_adopt_domain`).
 ///
 /// Canary `memobj-rekey-skipped-canary`: nothing is moved.
+#[cfg(feature = "driver-swap")]
 pub fn memobj_rekey(from: u32, to: u32) {
     if from == to || from == 0 || to == 0 || cfg!(feature = "memobj-rekey-skipped-canary") {
         return;
@@ -8337,6 +8339,7 @@ mod tests {
     /// Domain's key, B no longer finds its mapping and the last member's exit
     /// leaves the object behind.
     #[test]
+    #[cfg(feature = "driver-swap")]
     fn a_swap_successors_objects_become_the_joined_domains() {
         let _g = setup();
         let _h = Hooks::install();

@@ -86,8 +86,8 @@ config RECOVERY_CONSOLE
       the volume, the supervisor gave up, SH_START_TIMEOUT_S passed) or when
       the build has no console program at all (CONSOLE_PROGRAM_NONE). Its
       commands are recovery and diagnosis only: help, mem, uptime,
-      security, estop, ls, cat, crash, ota, config, ifconfig, dhcp, swap, reboot,
-      shutdown, and the two bench tools wcet and bench.
+      security, estop, ls, cat, crash, ota, config, ifconfig, dhcp, swap
+      (DRIVER_SWAP), reboot, shutdown, and the two bench tools wcet and bench.
 
       y (default, development builds especially): the kernel creates the
       "recovery" task at boot; it parks until no user shell has the console.
@@ -99,6 +99,30 @@ config RECOVERY_CONSOLE
 
       The crate stays linked either way: it also holds the family bodies the
       ring-3 typed calls run and the ota-recv task entry.
+
+config DRIVER_SWAP
+    # cargo-feature: driver-swap
+    bool "Live update of a supervised server: the recovery console's swap command"
+    depends on RECOVERY_CONSOLE
+    default n
+    help
+      crates/core/recovery (`swap <image>`), kernel/src/drv_supervisor.rs
+      (`swap`), crates/core/sched/src/supervisor.rs (the swap requests of the
+      supervisor table), task_adopt_domain, and memobj_domains_share and
+      memobj_rekey (crates/core/mm/src/memobj.rs). The supervisor creates a
+      successor from the same signed row, lets the old server finish its
+      calls, hands its endpoints over without draining them, makes the
+      successor join the old server's Domain (its memory objects rekeyed to
+      that Domain) and stops the old server.
+
+      n (default; no preset needs a live update): none of that is built, and
+      the console answers `swap` with "'swap' needs the live-update swap
+      (DRIVER_SWAP); this image was built without it". A server is then
+      replaced only by a restart. The endpoint handover itself stays: a
+      driver's move between hosts uses it.
+
+      Cost: on, the code above and the supervisor task's check for a swap
+      request on every pass; off, none of it.
 
 config FB_CONSOLE_COLS_MAX
     int "Framebuffer console: text columns the grid can hold"

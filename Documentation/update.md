@@ -319,7 +319,9 @@ valid, because the endpoints change server rather than being recreated: no new
 generation is issued.
 
 The request is the recovery console's `swap <image path>`
-(`sup_request_swap`), served by the kernel's supervisor task. The sequence:
+(`sup_request_swap`), served by the kernel's supervisor task. It is built only
+with Kconfig `DRIVER_SWAP` (off by default); without it the console answers that
+the image was built without it. The sequence:
 
 1. **Open.** `endpoint_swap_open(old)` lets every *named* endpoint the old server
    serves accept a `READ` grant for a successor from the signed topology without

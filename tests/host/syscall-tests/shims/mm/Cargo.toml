@@ -40,6 +40,8 @@ azos_decision = { path = "../../../../../crates/core/decision" }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("buddy-merge-canary", "buddy-split-canary", "buddy-rotate-hot-canary", "pcp-refill-canary", "pcp-drain-canary", "frame-index-canary", "refcount-canary"))'] }
 
 [features]
+# Pulled-in memobj.rs declares it (Kconfig DRIVER_SWAP).
+driver-swap = []
 # `cfg(feature = "pt-pool")` in the pulled-in pmm.rs, pt.rs and vmm.rs (the kernel half's pool for
 # the resident monitor or the kernel's own write window). Known here, never on: the pool and its
 # funnel are host-tested in tests/host/mm-tests with the features.

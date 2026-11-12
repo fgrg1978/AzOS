@@ -82,7 +82,7 @@ pub use scheduler::{
     current_task_name, current_task_tid, current_task_slot, current_task_parent_tid, current_task_stack_top,
     current_task_switches, current_task_hart,
     current_user_pt, current_aspace, task_space_root, tid_domain, kernel_task_satp, current_proc_tid, current_task_satp,
-    task_domain, domain_shared, task_adopt_domain,
+    task_domain, domain_shared,
     stack_canary_check, MAX_CPUS, STACK_CANARY,
     boost_ready_task, lend_ready_task, restore_ready_task, task_priority, unlend_ready_task,
     task_cpu_affinity,
@@ -100,6 +100,8 @@ pub use scheduler::{
     rebalance_from_offline_cpus,
     cpu_is_real_time,
 };
+#[cfg(feature = "driver-swap")]
+pub use scheduler::task_adopt_domain;
 
 /// Run-time admission of EDF + CBS reservations
 /// (`rt::reserve`), their counters, and the band budget's.

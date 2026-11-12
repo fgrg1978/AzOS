@@ -3185,6 +3185,8 @@ build       "tlb-bound-canary"    --release --select tlb-smoke,tlb-bound-canary
 # The page-table free check's canary (see the "mm: canary" row).
 build       "exit-satp-canary"    --release --select exit-satp-canary
 build       "sup-smoke"           --release --select sup-smoke
+# DRIVER_SWAP is off in every defconfig: its kernel path builds only here.
+build       "driver-swap"         --release --select driver-swap
 # The kernel supervisor's canary: built here so it cannot rot; booted by hand
 # (the `rt7: driver contained` row must fail with it).
 build       "sup-canary"          --release --select sup-canary
@@ -14412,6 +14414,25 @@ host_job host_canary_row "memobj: pin not asked canary" ipc-tests memobj-pin-not
     a_pin_is_the_domains_and_outlives_the_thread_that_took_the_reference
 host_job host_canary_row "memobj: swap rekey skipped canary" ipc-tests memobj-rekey-skipped-canary \
     a_swap_successors_objects_become_the_joined_domains
+# DRIVER_SWAP (the live update and the console's `swap`) is off by default, as
+# the suites' default features are: these rows build it on, and the console's
+# answer is checked both ways (unbuilt-swap-flipped-canary turns each red).
+host_job host_feature_row "driver swap: rekey (on)" ipc-tests driver-swap \
+    a_swap_successors_objects_become_the_joined_domains
+host_job host_feature_row "driver swap: verb (on)" syscall-tests driver-swap \
+    a_swap_replaces_the_task_and_spends_no_restart
+host_job host_feature_row "driver swap: spawned only (on)" syscall-tests driver-swap \
+    only_a_spawned_image_can_be_swapped
+host_job host_feature_row "driver swap: abort (on)" syscall-tests driver-swap \
+    an_aborted_swap_keeps_the_old_task_and_a_death_ends_the_swap
+host_job host_feature_row "driver swap: console (on)" regression-tests driver-swap \
+    with_driver_swap_the_console_runs_swap
+host_job host_feature_row "driver swap: console (off)" regression-tests "" \
+    without_driver_swap_the_console_says_swap_is_not_built
+host_job host_canary_row "driver swap: console on canary" regression-tests driver-swap,unbuilt-swap-flipped-canary \
+    with_driver_swap_the_console_runs_swap
+host_job host_canary_row "driver swap: console off canary" regression-tests unbuilt-swap-flipped-canary \
+    without_driver_swap_the_console_says_swap_is_not_built
 # The exit hook runs for every thread; a Domain's references and charge go with
 # its last member. memobj-release-at-thread-exit-canary: every exit releases them.
 host_job host_canary_row "memobj: release at thread exit canary" ipc-tests memobj-release-at-thread-exit-canary \

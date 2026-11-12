@@ -73,11 +73,14 @@ use azos_actuation::logger::{
 use azos_drv_sys::kprintln;
 use azos_drv_sys::timebase::{freq, now};
 use azos_sched::supervisor::{
-    sup_entry, sup_held, sup_mark_recorded, sup_next_due, sup_next_swap,
+    sup_entry, sup_held, sup_mark_recorded, sup_next_due,
     sup_next_unrecorded, sup_note_started, sup_on_exit, sup_respawn_failed,
-    sup_respawn_refused, sup_respawned, sup_set_restart, sup_swap_abort, sup_swap_begin,
-    sup_swap_commit, sup_swap_refused, ExitVerdict, SupEntry, SupFall, SupOrigin, SupPolicy, SupRestart,
+    sup_respawn_refused, sup_respawned, sup_set_restart, ExitVerdict, SupEntry, SupFall, SupOrigin, SupPolicy, SupRestart,
     DRIVER_RESTART_COOLDOWN_MS, MAX_SUPERVISED,
+};
+#[cfg(feature = "driver-swap")]
+use azos_sched::supervisor::{
+    sup_next_swap, sup_swap_abort, sup_swap_begin, sup_swap_commit, sup_swap_refused,
 };
 use azos_sched::WaitReason;
 
@@ -391,6 +394,7 @@ fn wake_supervisor(dying: u32) {
 fn supervisor_task(_: usize) {
     let me = azos_sched::current_task_tid();
     SUP_TID.store(me, Ordering::Release);
+    #[cfg(feature = "driver-swap")]
     azos_sched::supervisor::sup_set_task(me);
     loop {
         // Every `Spawned` successor is this task's child, and its death leaves
@@ -427,6 +431,7 @@ fn supervisor_task(_: usize) {
         }
         // A live update asked for: a swap is not a restart and does not
         // wait for a due time.
+        #[cfg(feature = "driver-swap")]
         if let Some(slot) = sup_next_swap() {
             swap(slot);
             continue;
@@ -542,6 +547,7 @@ fn respawn_spawned(slot: usize, e: &SupEntry) {
 /// How long a swap waits for the old server's calls in service to finish
 /// (half of it, then they are re-presented to the successor where they
 /// can be) before it is given up and the old server stays.
+#[cfg(feature = "driver-swap")]
 const SWAP_QUIESCE_MS: u64 = 2_000;
 
 /// The swap verb, for `slot` (its entry asked for it): 1) open the old
@@ -558,6 +564,7 @@ const SWAP_QUIESCE_MS: u64 = 2_000;
 /// The successor runs from its release and must not take calls before the
 /// flip: its accept finds nothing until then (the queue delivers to no one
 /// during a handover). A standby protocol for state transfer is Level 2.
+#[cfg(feature = "driver-swap")]
 fn swap(slot: usize) {
     use azos_ipc::endpoint::{
         endpoint_handover_begin_all, endpoint_handover_in_service, endpoint_handover_represent_all,

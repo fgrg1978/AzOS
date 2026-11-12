@@ -19,6 +19,12 @@ use-robot = [
 # built and the Ota interface answers ENOSYS.
 boot-slots = ["azos_ota/boot-slots"]
 
+# Kconfig DRIVER_SWAP: the `swap` command. Without it the console says the
+# image was built without it (`src/unbuilt.rs`).
+driver-swap = ["azos_sched/driver-swap"]
+# Gate canary (regression-tests `unbuilt`): `swap` is answered as missing exactly when it is built.
+unbuilt-swap-flipped-canary = []
+
 [dependencies]
 azos_fs = { workspace = true }
 azos_net = { workspace = true }

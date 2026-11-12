@@ -207,11 +207,13 @@ pub struct SupEntry {
     pub recorded: bool,
     /// Live update: a swap of this image's task was asked for
     /// ([`SupTable::request_swap`]) and the supervisor has not begun it.
+    #[cfg(feature = "driver-swap")]
     pub swap_pending: bool,
     /// Live update: the task created to replace [`Self::tid`] while the
     /// endpoints are being handed over (`endpoint_handover_*`), 0 for none.
     /// It is not the entry's task until [`SupTable::swap_commit`]; a swap is
     /// not a failure and spends none of the restart budget.
+    #[cfg(feature = "driver-swap")]
     pub successor: u32,
     /// Children the dead task's exit stopped with it (`SPAWN_F_DIE_WITH_PARENT`)
     /// whose own exit hooks have not run yet ([`SupTable::children_stopping`],
@@ -240,7 +242,9 @@ impl SupEntry {
             not_before: 0,
             held: false,
             recorded: false,
+            #[cfg(feature = "driver-swap")]
             swap_pending: false,
+            #[cfg(feature = "driver-swap")]
             successor: 0,
             children: 0,
         }
@@ -376,8 +380,11 @@ impl SupTable {
             SupState::Serving | SupState::Restarting => {
                 // A death during a swap ends it: the kernel's swap sees the
                 // entry's task changed and cancels what it started.
-                e.swap_pending = false;
-                e.successor = 0;
+                #[cfg(feature = "driver-swap")]
+                {
+                    e.swap_pending = false;
+                    e.successor = 0;
+                }
                 e.dead_tid = tid;
                 e.tid = 0;
                 e.died_at = now;
@@ -592,6 +599,7 @@ impl SupTable {
 /// Live update (Level 1 hooks): the entry's task is replaced by a
 /// successor made from the same signed row, with its endpoints handed over
 /// rather than drained.
+#[cfg(feature = "driver-swap")]
 impl SupTable {
     /// Ask for a swap of `slot`'s task. Only a `Spawned` image can be (it
     /// is created again from its signed row, a kernel host is not); only a
@@ -764,15 +772,18 @@ pub fn sup_entry(slot: usize) -> Option<SupEntry> {
 }
 
 /// The supervisor task's TID, 0 until it runs (set by the kernel).
+#[cfg(feature = "driver-swap")]
 static SUPERVISOR_TASK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// The kernel's supervisor task is `tid`: where a swap request wakes it.
+#[cfg(feature = "driver-swap")]
 pub fn sup_set_task(tid: u32) {
     SUPERVISOR_TASK.store(tid, core::sync::atomic::Ordering::Release);
 }
 
 /// [`SupTable::request_swap`] on the kernel's table, and the supervisor task
 /// woken to begin it (the operator's `swap` command, `azos_shell`).
+#[cfg(feature = "driver-swap")]
 pub fn sup_request_swap(slot: usize) -> bool {
     if !SUPERVISOR.lock().request_swap(slot) {
         return false;
@@ -785,26 +796,31 @@ pub fn sup_request_swap(slot: usize) -> bool {
 }
 
 /// [`SupTable::next_swap`] on the kernel's table.
+#[cfg(feature = "driver-swap")]
 pub fn sup_next_swap() -> Option<usize> {
     SUPERVISOR.lock().next_swap()
 }
 
 /// [`SupTable::swap_refused`] on the kernel's table.
+#[cfg(feature = "driver-swap")]
 pub fn sup_swap_refused(slot: usize) {
     SUPERVISOR.lock().swap_refused(slot)
 }
 
 /// [`SupTable::swap_begin`] on the kernel's table.
+#[cfg(feature = "driver-swap")]
 pub fn sup_swap_begin(slot: usize, successor: u32) -> bool {
     SUPERVISOR.lock().swap_begin(slot, successor)
 }
 
 /// [`SupTable::swap_commit`] on the kernel's table.
+#[cfg(feature = "driver-swap")]
 pub fn sup_swap_commit(slot: usize, now: u64) -> Option<(u32, u32)> {
     SUPERVISOR.lock().swap_commit(slot, now)
 }
 
 /// [`SupTable::swap_abort`] on the kernel's table.
+#[cfg(feature = "driver-swap")]
 pub fn sup_swap_abort(slot: usize) -> u32 {
     SUPERVISOR.lock().swap_abort(slot)
 }

@@ -12,6 +12,7 @@ mod property;
 mod crypto_tests;
 mod host_microbench;
 mod crashdump;
+mod unbuilt;
 // K1: the trap-entry and boot asm fixes, on the real sources.
 mod entry_asm;
 

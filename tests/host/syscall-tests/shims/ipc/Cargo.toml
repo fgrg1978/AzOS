@@ -7,6 +7,8 @@ publish = false
 description = "Host stand-in for azos_ipc, used only by tests/host/syscall-tests. NOT part of the kernel."
 
 [features]
+# Kconfig DRIVER_SWAP, for the object table (`azos_mm`).
+driver-swap = ["azos_mm/driver-swap"]
 # Declared for the pulled `mmio_cap.rs`'s canary.
 writable-master-canary = []
 # Host canary (tests/host/topology-tests): `irq.<selector>` mints a line a kernel device shares.

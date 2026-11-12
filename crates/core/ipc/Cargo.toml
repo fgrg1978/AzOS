@@ -9,6 +9,8 @@ publish = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [features]
+# Kconfig DRIVER_SWAP: the object table's half of the live update (`azos_mm::memobj`).
+driver-swap = ["azos_mm/driver-swap"]
 # Host canary (tests/host/topology-tests): a writable window is granted on a
 # device that masters the bus whatever the kernel's policy says.
 writable-master-canary = []

@@ -14,7 +14,8 @@
 //!   query: rule, verdict, subject, numbers, provenance, clock): diagnosis;
 //! * `ota [status|verify|rollback|recv <port>]`, `config [list|get|set|save|defaults]`,
 //!   `ifconfig`, `dhcp` (the network `ota recv` needs): repair;
-//! * `swap <image>`: the live update of a supervised server (handover Level 1);
+//! * `swap <image>`: the live update of a supervised server (handover Level 1,
+//!   Kconfig DRIVER_SWAP);
 //! * `reboot`, `shutdown`: the two exits, both checked against WRITE on the `power` endpoint.
 //!
 //! Marked **(c), not recovery**: `wcet` and `bench`, typed by hand on this
@@ -25,6 +26,8 @@
 //! `ota-recv` kernel task entry.
 
 mod authority;
+/// The answers for the commands an image was built without.
+pub mod unbuilt;
 #[cfg(feature = "boot-slots")]
 mod ota;
 #[cfg(feature = "boot-slots")]
@@ -160,6 +163,7 @@ fn cmd_help() {
     azos_drv_sys::kconsoleln!("  help              - this message");
     azos_drv_sys::kconsoleln!("  mem               - memory info");
     azos_drv_sys::kconsoleln!("  uptime            - system uptime ticks");
+    #[cfg(feature = "driver-swap")]
     azos_drv_sys::kconsoleln!("  swap <image>      - live update of a supervised server (successor from its row, endpoints handed over)");
     azos_drv_sys::kconsoleln!("  security          - security overview");
     azos_drv_sys::kconsoleln!("  estop             - e-stop latch / safe mode");
@@ -182,6 +186,7 @@ fn cmd_help() {
 /// endpoints over without draining them, and stops the old one. A driver-
 /// server task is refused (it needs Level 2). The result is on the console
 /// (`[SUP] swap ...`).
+#[cfg(feature = "driver-swap")]
 fn cmd_swap(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if argc < 2 {
         azos_drv_sys::kconsoleln!("[SWAP] usage: swap <image path>");
@@ -790,10 +795,16 @@ pub fn recovery_run() -> ! {
 
             if argc > 0 {
                 let cmd = args[0];
-                if      cmd == b"help"     { cmd_help(); }
+                if let Some(why) = unbuilt::answer(cmd) {
+                    azos_drv_sys::kconsoleln!("[RECOVERY] {}", why);
+                }
+                else if cmd == b"help"     { cmd_help(); }
                 else if cmd == b"mem"      { cmd_mem(); }
                 else if cmd == b"uptime"   { cmd_uptime(); }
-                else if cmd == b"swap"     { cmd_swap(&args, argc); }
+                else if cmd == b"swap" {
+                    #[cfg(feature = "driver-swap")]
+                    cmd_swap(&args, argc);
+                }
                 else if cmd == b"security" { cmd_security(); }
                 else if cmd == b"estop"    { cmd_estop(); }
                 else if cmd == b"ls"       { cmd_ls(&args, argc); }
@@ -803,9 +814,6 @@ pub fn recovery_run() -> ! {
                 else if cmd == b"ota" {
                     #[cfg(feature = "boot-slots")]
                     cmd_ota(&args, argc);
-                    #[cfg(not(feature = "boot-slots"))]
-                    azos_drv_sys::kconsoleln!(
-                        "[RECOVERY] 'ota' needs the A/B boot slots (BOOT_SLOTS); this image was built without them");
                 }
                 else if cmd == b"config"   { cmd_config(&args, argc); }
                 else if cmd == b"ifconfig" { cmd_ifconfig(); }

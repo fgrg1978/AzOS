@@ -13,6 +13,12 @@ description = "Host-side regression tests for kernel bugs found and fixed. Exclu
 # new test here is the standard procedure when a bug is discovered: it
 # locks the regression so future refactors can't silently reintroduce it.
 
+[features]
+# The recovery console's build options its pulled-in `unbuilt.rs` reads (src/unbuilt.rs).
+driver-swap = []
+boot-slots = []
+unbuilt-swap-flipped-canary = []
+
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
 azos_crypto = { path = "../../../crates/core/crypto" }

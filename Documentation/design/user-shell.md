@@ -615,7 +615,7 @@ There is no physical-console takeover from a wedged but live shell.
 needs to be diagnosed and repaired: status (`help`, `mem`, `uptime`,
 `security`, `estop`), file and diagnosis commands (`ls`, `cat`, `crash`, `why`),
 repair (`ota`, `config`, `ifconfig`, `dhcp`), the live update of a supervised
-server (`swap`), measurement (`wcet`, `bench`), and the two exits `reboot` and `shutdown`, which are checked
+server (`swap`, with `DRIVER_SWAP`), measurement (`wcet`, `bench`), and the two exits `reboot` and `shutdown`, which are checked
 against the `power` endpoint's write right. Its prompt differs from the user
 shell's, so the two are never confused.
 

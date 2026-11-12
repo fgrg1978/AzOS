@@ -19,6 +19,8 @@ azos_bytepipe = { workspace = true }
 azos_decision = { workspace = true }
 
 [features]
+# Kconfig DRIVER_SWAP: `memobj_domains_share` and `memobj_rekey`, a swap successor's objects moved to the Domain it joins.
+driver-swap = []
 # The kernel half's tables come from one pool (src/ptpool.rs); the features below say who protects it.
 pt-pool = []
 # Kconfig HYP_MONITOR: the resident monitor protects the pool.

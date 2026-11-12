@@ -282,6 +282,7 @@ pub fn domain_shared(tid: u32) -> bool {
 /// refusal at the limit leaves them uncharged, and the budget's discharge
 /// saturates. `false`, nothing changed, when either task is gone or `of`'s
 /// domain is not live.
+#[cfg(feature = "driver-swap")]
 pub fn task_adopt_domain(tid: u32, of: u32) -> bool {
     let (Some(idx), Some(of_idx)) = (idx_for_tid(tid), idx_for_tid(of)) else { return false };
     let key = task_domain(of_idx);

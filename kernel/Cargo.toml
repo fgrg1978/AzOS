@@ -687,6 +687,9 @@ fw-device-tree = []
 # the recovery console's `ota` command and receive task.
 boot-slots = ["azos_ota/boot-slots", "azos_recovery/boot-slots"]
 loader-attests-slot = ["azos_ota/loader-attests-slot"]
+# Kconfig DRIVER_SWAP: the live update of a supervised server (`drv_supervisor.rs`
+# `swap`) and the recovery console's `swap` command.
+driver-swap = ["azos_recovery/driver-swap", "azos_sched/driver-swap", "azos_ipc/driver-swap"]
 # Kconfig PKG_BOOT_APPLY: the boot-time apply of staged packages
 # (`kernel/src/boot/pkg_boot.rs`, `pkg_apply.rs`).
 pkg-boot-apply = []

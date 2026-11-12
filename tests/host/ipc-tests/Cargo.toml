@@ -44,6 +44,8 @@ azos_arch = { path = "shims/arch", package = "ipc_test_arch" }
 reserved-subtree-canary = []
 # Mirrors azos_ipc's pass deadline canary (the pulled-in io_ring.rs reads no deadline).
 ring-deadline-canary = []
+# Kconfig DRIVER_SWAP (pulled-in memobj.rs): `memobj_rekey`, `memobj_domains_share` and their test.
+driver-swap = []
 # Declared for the pulled endpoint.rs's `calls_set_link` canary (syscall-tests runs it).
 calls-any-binder-canary = []
 # Canary (host row, ipc-tests): the owner's exit leaves an io_ring's page and kernel-memory charge on its Domain.
@@ -126,7 +128,7 @@ memobj-write-first-frame-canary = []
 memobj-refcount-wrap-canary = []
 memobj-holder-per-thread-canary = []
 # Gate canary (ipc-tests memobj): a swap successor's rows keep the key of the Domain it left (memobj_rekey), and nobody's exit releases them.
-memobj-rekey-skipped-canary = []
+memobj-rekey-skipped-canary = ["driver-swap"]
 # Gate canary (ipc-tests memobj, syscall-tests swap): no Domain is asked whether it pins its memory (pinning_holder), so a real-time holder's object is taken.
 memobj-pin-not-asked-canary = []
 # Gate canary (ipc-tests memobj): the last member forgets another member's record without unmapping it (memobj_release_all).
