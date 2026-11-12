@@ -40,6 +40,9 @@ pub(crate) fn cmd_ota_keys(args: &[&[u8]; MAX_ARGS], argc: usize) {
         azos_drv_sys::kconsoleln!(
             "[KEYS] {} verifying key(s) of at most {}, key epoch floor {}, last record {}",
             s.verifying, azos_ota::KEY_SET_N, s.floor, s.seq);
+        if s.cut {
+            azos_drv_sys::kconsoleln!("[KEYS] the chain on the volume is shorter than BOOTMETA remembers: no record is applied");
+        }
     } else {
         azos_drv_sys::kconsoleln!("Usage: ota keys [apply <path>]");
     }

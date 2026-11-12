@@ -5342,6 +5342,66 @@ net_rx_bulk_row() { # net_rx_bulk_row <riscv64|aarch64>
 # `count=2/3 last_good=A`), both ISAs. forged with the sidecar left VALID (an
 # installer that accepts the transfer) -> red, "the forged update was not
 # refused cleanly" with BOOTMETA `active_slot=b` (riscv64).
+# Key set across boots (Kconfig KEY_ROTATION; docs/design key-rotation.md). A kernel with the
+# key set on and the test root embedded boots a volume that holds a two-record chain
+# (KEYSET.A, signed by tools/keys/test_root_priv.bin through keyset_record.py): the boot
+# replays both ("2 record(s) applied") and BOOTMETA holds min_key_seq=2. Then the volume's
+# chain is cut to its first record (what a volume writer, or a lost write, leaves): the
+# next boot says the chain is shorter than BOOTMETA remembers and applies nothing more.
+# Canary: tools/gate canaries are the host ones (trust_tests); this row is the boot of them.
+key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
+    local isa="$1" label="$1: key set chain, cut chain refused" kimg disk work
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    work="$CI_LOG_DIR/keyset-$isa"; rm -rf "$work"; mkdir -p "$work"
+    kimg="$work/kernel"; disk="$work/disk.img"
+    local feats="qemu,secure-boot-enforced,CONFIG_OTA_SIG_MANDATORY=y,CONFIG_KEY_ROTATION=y"
+    if [ "$isa" = riscv64 ]; then
+        if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" kbuild "$feats"; then
+            bad; echo "      riscv64 kernel with the key set did not build"; return
+        fi
+        cp "$KERNEL" "$kimg"
+        rm -f $AZOS_OUT/build/disk.img $AZOS_OUT/build/disk-signed.img
+        make_disk $AZOS_OUT/build/disk.img $AZOS_OUT/build/disk-signed.img
+        cp $AZOS_OUT/build/disk-signed.img "$disk"
+    else
+        if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" a64_kbuild "$feats"; then
+            bad; echo "      aarch64 kernel with the key set did not build"; return
+        fi
+        cp "$A64_IMG" "$kimg"
+        rm -f $AZOS_OUT/build/disk-aarch64.img $AZOS_OUT/build/disk-aarch64-signed.img
+        make_disk $AZOS_OUT/build/disk-aarch64.img $AZOS_OUT/build/disk-aarch64-signed.img
+        cp $AZOS_OUT/build/disk-aarch64-signed.img "$disk"
+    fi
+    local root="$REPO_ROOT/tools/keys/test_root_priv.bin"
+    if ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --key "$OTAE2E_KEY" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
+       || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 2 --key "$REPO_ROOT/tools/keys/test_root_pub.bin" --epoch 1 --out "$work/r2" >/dev/null 2>&1 \
+       || ! cat "$work/r1" "$work/r2" >"$work/KEYSET.A" \
+       || ! mcopy -o -i "$disk" "$work/KEYSET.A" ::KEYSET.A 2>/dev/null; then
+        bad; echo "      could not make the record chain"; return
+    fi
+    par_ready
+    local log1="$work/boot1.log" log2="$work/boot2.log"
+    if ! otae2e_qemu "$isa" "$kimg" "$disk" "$log1"; then bad; echo "      QEMU did not start"; return; fi
+    otae2e_wait "$log1" '\[KEYS\] update key set: [0-9]+ record' 150
+    otae2e_stop
+    if ! grep -aqF "[KEYS] update key set: 2 record(s) applied" "$log1" || [ "$(otae2e_field "$disk" min_key_seq)" != 2 ]; then
+        bad; echo "      the two-record chain was not replayed and remembered (min_key_seq=$(otae2e_field "$disk" min_key_seq)):"
+        grep -a "KEYS\]" "$log1" | tr -d '\r' | sed -n '1,8p' | sed 's/^/        /'; echo "      log kept: $log1"; return
+    fi
+    if ! mcopy -o -i "$disk" "$work/r1" ::KEYSET.A 2>/dev/null; then bad; echo "      could not cut the chain"; return; fi
+    if ! otae2e_qemu "$isa" "$kimg" "$disk" "$log2"; then bad; echo "      QEMU did not start"; return; fi
+    otae2e_wait "$log2" '\[KEYS\] the record chain is shorter than BOOTMETA remembers' 150
+    otae2e_stop
+    if ! grep -aqF "[KEYS] update key set: 1 record(s) applied" "$log2" \
+       || ! grep -aqF "shorter than BOOTMETA remembers" "$log2" || otae2e_trap "$log2"; then
+        bad; echo "      the cut chain was not refused:"
+        grep -a "KEYS\]" "$log2" | tr -d '\r' | sed -n '1,8p' | sed 's/^/        /'; echo "      log kept: $log2"; return
+    fi
+    ok; rm -rf "$work"
+}
+
 ota_update_row() { # ota_update_row <riscv64|aarch64> <good|forged>
     local isa="$1" mode="$2" label
     if [ "$mode" = good ]; then label="$isa: OTA update, B confirmed"; else label="$isa: OTA forged update refused"; fi
@@ -11222,6 +11282,8 @@ par "riscv64: OTA forged update refused" ota_update_row riscv64 forged
 kbuild "qemu"
 par "riscv64: OTA bad update rolls back" ota_rollback_row riscv64
 par "riscv64: OTA loader slot mismatch" ota_loader_slot_row riscv64
+par "riscv64: key set chain, cut chain refused" key_set_boot_row riscv64
+par "aarch64: key set chain, cut chain refused" key_set_boot_row aarch64
 par "riscv64: records read back from logd" records_logd_row riscv64 pass
 par "riscv64: records logd drops a stale sequence" records_logd_row riscv64 stale
 par "riscv64: sealed security log verified" seclog_row riscv64 pass
@@ -13776,6 +13838,15 @@ key_rotation_check_row() { # <label> <riscv64|aarch64|x86_64>
 host_job key_rotation_check_row "key rotation: kernel check (riscv64)" riscv64
 host_job key_rotation_check_row "key rotation: kernel check (aarch64)" aarch64
 host_job key_rotation_check_row "key rotation: kernel check (x86_64)" x86_64
+# The chain on the volume (ota-tests trust_tests, feature key-rotation): a record is written to the mirror not kept,
+# so a cut at any byte of it leaves a chain that verifies; a partial tail is dropped; a chain shorter than BOOTMETA
+# remembers is cut; the boot holds the floors the chain reaches; a record cannot retire the recovery slot's key.
+host_job host_canary_row "keyset: persist cut canary" ota-tests key-rotation,trust-canary-truncating-persist a_cut_at_every_byte_of_a_persist_leaves_a_chain_that_verifies
+host_job host_canary_row "keyset: partial tail canary" ota-tests key-rotation,trust-canary-tail-append a_partial_tail_is_not_built_on
+host_job host_canary_row "keyset: cut chain (boot) canary" ota-tests key-rotation,trust-canary-cut-chain a_chain_shorter_than_the_volume_remembers_is_cut
+host_job host_canary_row "keyset: load floors canary" ota-tests key-rotation,trust-canary-load-floors the_floors_a_chain_reaches_are_held
+host_job host_canary_row "keyset: recovery key canary" ota-tests key-rotation,trust-canary-recovery-key a_record_cannot_retire_the_key_the_recovery_slot_is_signed_with
+host_job host_canary_row "keyset: rotate order canary" crypto-tests keyset-canary-rotate-order a_rotation_can_re_add_a_key_its_floor_drops_the_tombstone_of
 host_job host_feature_row "ota: key rotation on (chain)" ota-tests key-rotation with_rotation_on_the_chain_leads_to_the_set_and_the_volumes_floor_holds
 host_job host_feature_row "ota: key rotation on (record)" ota-tests key-rotation with_rotation_on_a_record_is_applied_and_the_chain_file_is_bounded
 host_job host_feature_row "ota: key rotation on (update paths)" ota-tests key-rotation the_update_paths_follow_the_set

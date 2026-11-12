@@ -165,18 +165,19 @@ impl Drop for MetaRmw {
     }
 }
 
-/// Hold BOOTMETA's raise-only `min_key_epoch` at least at `to` (a floor of the
-/// update key set), and return what it holds. Under the lock the confirmation
-/// takes: the record is read, raised and written as one step.
+/// Hold BOOTMETA's raise-only `min_key_epoch` and `min_key_seq` (the floor and the last record of the
+/// update key set) at least at `epoch` and `seq`, and return what it holds. Under the lock the
+/// confirmation takes: the record is read, raised and written as one step, once, and only when something rose.
 #[cfg(feature = "key-rotation")]
-pub(crate) fn ota_raise_min_key_epoch(to: u32) -> u32 {
+pub(crate) fn ota_raise_key_floors(epoch: u32, seq: u32) -> (u32, u32) {
     let _g = MetaRmw::take();
     let mut meta = ota_read_boot_meta();
-    if to > meta.min_key_epoch {
-        meta.min_key_epoch = to;
+    if epoch > meta.min_key_epoch || seq > meta.min_key_seq {
+        meta.min_key_epoch = meta.min_key_epoch.max(epoch);
+        meta.min_key_seq = meta.min_key_seq.max(seq);
         ota_write_boot_meta(&meta);
     }
-    meta.min_key_epoch
+    (meta.min_key_epoch, meta.min_key_seq)
 }
 
 /// What [`ota_void_unconfirmed_boot`] did.

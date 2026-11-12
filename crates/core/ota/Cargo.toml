@@ -16,6 +16,12 @@ boot-slots = []
 key-rotation = ["boot-slots"]
 # Canary of tests/host/ota-tests (the off build's tests): rotation reads as built in.
 trust-canary-off-applies = []
+# Canaries of tests/host/ota-tests trust_tests (the chain's persistence and floors).
+trust-canary-tail-append = []
+trust-canary-cut-chain = []
+trust-canary-truncating-persist = []
+trust-canary-load-floors = []
+trust-canary-recovery-key = []
 # Kconfig OTA_LOADER_ATTESTS_SLOT: the loader always names the slot it loaded
 # (`azos.slot=`); a boot that does not hear it is judged like a mismatch.
 loader-attests-slot = []

@@ -97,22 +97,30 @@ config KEY_ROTATION
       is the only key the device ever trusts, and replacing it is a reflash of
       every unit. On, the device keeps a key set: the embedded key plus keys
       added by signed records (tools/sign/keyset_record.py) kept in
-      /KEYSET.REC on the FAT volume. Each signature names its key id; a key
+      /KEYSET.A and /KEYSET.B on the FAT volume. Each signature names its key id; a key
       verifies while it is not revoked and its key epoch is at or above the
       floor. A record adds a key, adds one and raises the floor (a rotation),
       revokes a key id, or raises the floor; it is signed by the ROOT key
       alone (an offline key, separate from the update keys, embedded from
       ROOT_PUBKEY_PATH or tools/keys/root_pub.bin; none embedded, no record is
       accepted), carries the next sequence number, and cannot leave the set with
-      no verifying key. The floor is also held in BOOTMETA (min_key_epoch,
+      no verifying key. The chain is kept in two mirrors (/KEYSET.A, /KEYSET.B), a record
+      always written whole to the one not in use, so a power cut loses at most
+      that record. A record that would retire the key the recovery slot
+      (KERN_R.SIG) is signed with is refused: re-sign recovery first. The
+      floor and the last record's number are also held in BOOTMETA (min_key_epoch, min_key_seq,
       raise-only), so a chain cut from the volume does not bring a retired key
       back; like the BOOTMETA epoch floor it is CRC-only, and the TPM backend
       does not carry it. Every record accepted or refused is a `key-rotation`
       decision record. A compromised update key cannot change the set; it
       signs updates until the root revokes it.
       Wired for the update key only: kernel images, update manifests,
-      livepatches. Microcode is applied before the volume is mounted and
-      keeps the embedded key; the topology, package and index keys are
+      livepatches. Microcode is applied before the volume is mounted, against
+      the embedded key; once the set is replayed, a signer it no longer trusts
+      is reported and recorded (the next boot refuses it). The ring-3 stager
+      (pkgd, `pkg update`) verifies update bundles with its own embedded key,
+      not the set: after a rotation it stages nothing signed by the new key
+      (the kernel's switch is the gate that matters and does follow the set); the topology, package and index keys are
       separate. The recovery slot is signed by the key it was flashed with:
       re-sign it before raising the floor above that key's epoch.
       The release builds of the presets whose units sit in a fleet or out of

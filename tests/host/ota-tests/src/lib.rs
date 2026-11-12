@@ -428,6 +428,7 @@ mod tests {
             sec_epoch_b: 0,
             min_sec_epoch: 6,
             min_key_epoch: 3,
+            min_key_seq: 2,
             bad_slots:    1 << SLOT_R,
         };
 
@@ -553,7 +554,7 @@ mod tests {
                 min_fw_version: 1,
                 authenticated_fw_version_a: 1,
                 authenticated_fw_version_b: 0,
-                sec_epoch_a: 8, sec_epoch_b: 9, min_sec_epoch: 8, min_key_epoch: 0,
+                sec_epoch_a: 8, sec_epoch_b: 9, min_sec_epoch: 8, min_key_epoch: 0, min_key_seq: 0,
                 bad_slots: 1 << SLOT_B,
             },
             seq: 42,

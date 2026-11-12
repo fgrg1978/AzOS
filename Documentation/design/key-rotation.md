@@ -96,27 +96,40 @@ is not subject to the floor or to revocation.
 
 ## Persistence and what rolls back
 
-The device's state is the record chain, `/fat/KEYSET.REC`: the records applied,
-back to back. The boot replays them from the genesis key (a pure function of
-the bytes, so the host tests run it; only the file read is the device's); a record that does
-not verify ends the replay (the set stands at the last good one) and is
-reported. Nothing but the chain is trusted state, so a forged file adds
-nothing.
+The device's state is the record chain, in two mirrors, `/fat/KEYSET.A` and
+`/fat/KEYSET.B`: the records applied, back to back. The boot replays both from
+the genesis key (a pure function of the bytes, so the host tests run it; only the
+file read is the device's) and keeps the one that reaches the higher sequence
+number (the first on a tie). A record that does not verify ends a replay (the set
+stands at the last good one) and is reported. Nothing but the chain is trusted
+state, so a forged file adds nothing.
 
-What a volume writer can do is **truncate or delete the chain**, which would
-bring a retired or revoked key back. BOOTMETA carries a raise-only
-`min_key_epoch` (written after the chain, when a record that raises the floor
-is accepted), and the floor in force is the higher of the chain's and
-BOOTMETA's, as `floor::lift` does for `min_sec_epoch`: a retired key stays
-retired when the chain is cut, a key added at or above the floor before the cut
-still verifies, and only when none does nothing verifies (an enforced build then
-steers to recovery or halts, as for any slot that does not verify). A benign
-loss of the file is therefore not a brick unless every key of the set is below
-the floor. A **revoke** that is truncated away is not caught by the floor; only
-a rotation or a raise is. This has the same weakness as `min_sec_epoch` on the
-BOOTMETA backend (CRC only, whoever can write the volume can lower it);
-extending the TPM NV floor to carry the key epoch is the fix and is **not done
-here**.
+**Writing.** A record is written whole, `good bytes of the kept mirror || record`,
+to the mirror that was NOT kept; the kept one is never opened for writing. A power
+cut at any byte leaves the kept mirror whole, so the device boots on the chain it
+had, or on the one it gets. A partial tail of a mirror is dropped, not built on: the
+next record goes where the good bytes end. (An earlier version truncated and rewrote
+a single file; a cut in that window after a rotation left no key that verifies.)
+Before a record is written, the set in force must equal what the mirrors replay to
+(else the volume changed under us: `Storage`), and a record that would retire the
+key `KERN_R.SIG` is signed with is refused (`RecoverySlot`): recovery is signed at
+the factory and nothing else verifies it, so re-sign it first.
+
+**Rollback.** What a volume writer can do is truncate or delete the chain.
+BOOTMETA carries two raise-only numbers, written after the chain, at every accepted
+record and at every boot's replay (so a chain provisioned by copying the file is
+protected from its first boot): `min_key_epoch`, the floor, and `min_key_seq`, the
+last record's number. The floor in force is the higher of the chain's and
+BOOTMETA's, as `floor::lift` does for `min_sec_epoch`: a retired key stays retired
+when the chain is cut. A chain that replays to a sequence number below
+`min_key_seq` was cut, which also loses a REVOKE the floor never records: the set
+it leads to is frozen (`Cut`: no record is applied, the boot says so) so the
+holder of a revoked key cannot cut the chain and rotate itself into ownership.
+What the frozen set verifies is what the cut chain holds: a revoked key verifies
+again for UPDATES until the root restores the chain. This has the same weakness as
+`min_sec_epoch` on the BOOTMETA backend (CRC only, whoever can write the volume can
+lower both numbers); extending the TPM NV floor to carry them is the fix and is
+**not done here**.
 
 The floor rises when the record is accepted, not when a boot is confirmed: a
 key change is independent of which slot runs, and a rolled-back slot must not
@@ -125,15 +138,28 @@ get an old key back.
 ## What the operator must know
 
 * The recovery slot `KERN_R` is signed at the factory by the genesis key.
-  A ROTATE or RAISE that retires that key makes slot R fail verification.
+  A ROTATE or RAISE that retires that key makes slot R fail verification, so the device refuses it while `KERN_R.SIG` names it.
   Rotate with ADD, re-sign R with the new key, then RAISE; or re-sign R first.
 * The topology key, the package signers and the index key are separate trust
   anchors; they do not use the set. Only the update key is wired: `RSIG` of a
   kernel and of a livepatch, the `AZUM` manifest and the kernel-only
   receive's signature file.
 * Microcode is applied before the volume is mounted, so it is checked against
-  the embedded key alone: a retired or revoked key still signs microcode
-  until the unit is reflashed.
+  the embedded key alone. After the set is replayed the kernel looks again at the
+  signer of the image it applied and, when the set no longer trusts it, says so
+  and writes a refusal record; the patch is already in the CPU, so it is the next
+  boot's check (the same one, now against the embedded key only) that is not
+  changed. A revoked key therefore still signs microcode a booting unit accepts
+  until the unit is reflashed or the embedded key is replaced; it is reported, not stopped.
+* The ring-3 stager (`pkgd`) verifies bundles with its own embedded key, not the
+  set. After a rotation `pkg update` stages nothing signed by the new key; the
+  kernel's switch, which does follow the set, is the gate. Giving pkgd the set
+  needs the update anchor, the root and the BOOTMETA floors in ring 3 (or a
+  read-only interface of the kernel): not done.
+* A record is bound to its sequence number only, not to its predecessor or a fleet:
+  a record signed for another device with the right number splices into a chain a
+  volume writer can rewrite. A hash of the previous record in the signed body
+  closes it and is a `FORMAT` change: not done.
 * Revocation is permanent only while the tombstone stands: a floor above the
   revoked key's epoch drops it, and the root can then add the same key bytes
   at a new epoch. Only the root can, so it is not an attack, but a key that must

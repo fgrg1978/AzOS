@@ -121,3 +121,93 @@ fn with_rotation_on_a_record_is_applied_and_the_chain_file_is_bounded() {
 fn the_update_paths_follow_the_set() {
     crate::update_tests::staging_follows_the_key_set();
 }
+
+// ── The chain on the volume (KEYSET.A / KEYSET.B) ───────────────────────────
+
+#[cfg(feature = "key-rotation")]
+mod chain {
+    use super::*;
+    use crate::trust::{floors_to_hold, persist_plan, recovery_survives, replay_mirrors};
+    use azos_crypto::sig::{manifest_message, RsigKind, SigAlg};
+    use azos_crypto::sha256::sha256;
+
+    fn mirrors(files: [&[u8]; 2], floor: u32, seq: u32) -> crate::trust::Mirrors<4> {
+        replay_mirrors::<4>(&pk(A), &pk(R), files, floor, seq, |_| {})
+    }
+
+    fn rsig_by(who: u8) -> Vec<u8> {
+        let msg = manifest_message(RsigKind::Kernel, SigAlg::Ed25519, 1, 3, &sha256(b"rec"));
+        let mut v = b"RSIG".to_vec();
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&64u16.to_le_bytes());
+        v.extend_from_slice(&key_id(1, &pk(who)));
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&sk(who).sign(&msg).to_bytes());
+        v
+    }
+
+    /// A record is written whole to the mirror that is not kept: whatever byte a power cut stops the
+    /// write at, the device boots on the chain it had, or on the one it gets, and some key verifies.
+    /// The floor BOOTMETA holds already retired the genesis key. **Canary:** `trust-canary-truncating-persist`
+    /// rewrites the kept mirror in place and the cut at byte 0 leaves nothing.
+    #[test]
+    fn a_cut_at_every_byte_of_a_persist_leaves_a_chain_that_verifies() {
+        let old = record(A, 1, Op::Rotate, 1, &pk(B));
+        let new = record(A, 2, Op::Add, 1, &pk(0x43));
+        let before = mirrors([&old, &[]], 1, 1);
+        assert_eq!((before.source, before.good_len), (0, old.len()));
+        let target = persist_plan(&before, new.len()).expect("room");
+        let mut content = old.clone();
+        content.extend_from_slice(&new);
+        for k in 0..=content.len() {
+            let mut files: [Vec<u8>; 2] = [old.clone(), Vec::new()];
+            files[target] = content[..k].to_vec();
+            let m = mirrors([&files[0], &files[1]], 1, 1);
+            assert!(!m.cut, "cut at {k}");
+            assert!(can_sign(&m.replay.set, B), "the rotated-in key verifies after a cut at byte {k}");
+            let want = if k == content.len() { 2 } else { 1 };
+            assert_eq!(m.replay.set.seq(), want, "cut at {k}");
+        }
+    }
+
+    /// A partial tail is dropped, not built on: the next record goes where the good bytes end.
+    /// **Canary:** `trust-canary-tail-append`.
+    #[test]
+    fn a_partial_tail_is_not_built_on() {
+        let old = record(A, 1, Op::Add, 0, &pk(B));
+        let mut torn = old.clone();
+        torn.extend_from_slice(&[7u8; 40]);
+        let m = mirrors([&torn, &[]], 0, 0);
+        assert_eq!(m.good_len, old.len());
+        assert_eq!(m.replay.set.seq(), 1);
+    }
+
+    /// A chain that replays to less than BOOTMETA remembers was cut: the set it leads to takes no record.
+    /// **Canary:** `trust-canary-cut-chain`.
+    #[test]
+    fn a_chain_shorter_than_the_volume_remembers_is_cut() {
+        let add = record(A, 1, Op::Add, 0, &pk(B));
+        let mut full = add.clone();
+        full.extend_from_slice(&record(A, 2, Op::Revoke, 0, &key_id(1, &pk(B))));
+        assert!(!mirrors([&full, &[]], 0, 2).cut, "whole");
+        assert!(mirrors([&add, &[]], 0, 2).cut, "the revoke was cut away");
+        assert!(!mirrors([&add, &full], 0, 2).cut, "the other mirror is whole");
+    }
+
+    /// The boot's replay asks BOOTMETA to hold what the chain reaches. **Canary:** `trust-canary-load-floors`.
+    #[test]
+    fn the_floors_a_chain_reaches_are_held() {
+        let m = mirrors([&record(A, 1, Op::Rotate, 1, &pk(B)), &[]], 0, 0);
+        assert_eq!(floors_to_hold(&m.replay.set), (1, 1));
+    }
+
+    /// A record that would leave the recovery slot's key retired is refused. **Canary:** `trust-canary-recovery-key`.
+    #[test]
+    fn a_record_cannot_retire_the_key_the_recovery_slot_is_signed_with() {
+        let rotated = mirrors([&record(A, 1, Op::Rotate, 1, &pk(B)), &[]], 0, 0).replay.set;
+        assert!(!recovery_survives(&rotated, &rsig_by(A)), "signed by the retired key");
+        assert!(recovery_survives(&rotated, &rsig_by(B)), "re-signed by the new key");
+        assert!(recovery_survives(&rotated, &[]), "no recovery slot signature");
+    }
+}

@@ -55,6 +55,11 @@ update-canary-sidecar-verify = []
 # of the on and the off build.
 key-rotation = []
 trust-canary-off-applies = []
+trust-canary-tail-append = []
+trust-canary-cut-chain = []
+trust-canary-truncating-persist = []
+trust-canary-load-floors = []
+trust-canary-recovery-key = []
 keyset-canary-bootmeta-floor = ["azos_crypto/keyset-canary-bootmeta-floor"]
 update-canary-apply-gate = []
 # Boot confirmation, the kernel-only receive's guards, the loader's slot attestation and
