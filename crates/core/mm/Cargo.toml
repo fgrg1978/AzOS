@@ -321,6 +321,7 @@ memobj-kernel-view-any-owner-canary = []
 # `memobj_write_pin` addresses page `k` as the first frame plus `k` pages (tests/host/ipc-tests).
 memobj-write-first-frame-canary = []
 memobj-refcount-wrap-canary = []
+memobj-holder-per-thread-canary = []
 memobj-sweep-no-hook-canary = []
 memobj-sweep-no-retain-canary = []
 memobj-sweep-every-domain-canary = []

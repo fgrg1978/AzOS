@@ -14387,6 +14387,15 @@ host_job host_canary_row "memobj: SHARE without narrowing canary" ipc-tests memo
     a_share_is_attenuated_and_charges_nobody_twice
 host_job host_canary_row "memobj: refcount wrap canary" ipc-tests memobj-refcount-wrap-canary \
     a_sum_past_u32_max_frees_nothing
+# Holders are Domains: two threads of one Domain are one row, a MOVE's receiver
+# and the object quota are the Domain's. memobj-holder-per-thread-canary keys
+# them by the thread again.
+host_job host_canary_row "memobj: holder per thread canary" ipc-tests memobj-holder-per-thread-canary \
+    two_threads_of_one_domain_hold_one_row
+host_job host_canary_row "memobj: MOVE to a thread canary" ipc-tests memobj-holder-per-thread-canary \
+    the_move_receiver_is_the_domain
+host_job host_canary_row "memobj: thread quota canary" ipc-tests memobj-holder-per-thread-canary \
+    the_object_quota_is_the_domains
 # The revoke of a MemObj share (cap_store SweptHook -> memobj_warrant_swept).
 # memobj-sweep-no-hook-canary: the sweep does not call the hook, as if boot had not
 # registered it. memobj-sweep-every-domain-canary: the hook takes the holders of

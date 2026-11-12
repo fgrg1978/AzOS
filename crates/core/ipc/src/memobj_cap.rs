@@ -35,8 +35,8 @@ impl Host for Up {
     fn task_discharge(&self, pages: u32) {
         azos_sched::mm_discharge(pages)
     }
-    fn proc_tid(&self, tid: u32) -> u32 {
-        azos_sched::group::proc_tid(tid)
+    fn domain_shared(&self, tid: u32) -> bool {
+        azos_sched::domain_shared(tid)
     }
     fn wake_shared(&self, obj: u32, offset: u32) {
         let _ = azos_sched::futex::wake_key(azos_sched::futex::Key::Shared { obj, offset }, u32::MAX);

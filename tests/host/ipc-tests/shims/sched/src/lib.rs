@@ -36,6 +36,8 @@ struct FakeSched {
     futex_wakes: Vec<(u32, u32)>,
     /// The servers `wake_fast_ipc_server` addressed, in order.
     server_wakes: Vec<u32>,
+    /// `(thread, leader)`: the thread is a member of the leader's Domain.
+    joined: Vec<(u32, u32)>,
 }
 
 static SCHED: Mutex<Option<FakeSched>> = Mutex::new(None);
@@ -51,6 +53,17 @@ fn with<R>(f: impl FnOnce(&mut FakeSched) -> R) -> R {
 pub fn shim_reset() {
     let mut g = SCHED.lock().unwrap_or_else(|e| e.into_inner());
     *g = Some(FakeSched::default());
+}
+
+/// Make `tid` a thread of `leader`'s Domain (`leader == 0` takes it out): it
+/// then answers the leader's `task_domain` and counts for `domain_shared`.
+pub fn shim_join_domain(tid: u32, leader: u32) {
+    with(|s| {
+        s.joined.retain(|&(t, _)| t != tid);
+        if leader != 0 {
+            s.joined.push((tid, leader));
+        }
+    });
 }
 
 /// Pretend the given task is running. `user_pt == 0` means "kernel task",
@@ -352,12 +365,19 @@ pub mod group {
 /// is the one at its pool slot, so the table index a test sees is the slot.
 /// This shim is identity-mapped (TID == slot), so the TID is the generation.
 pub fn task_domain(idx: usize) -> u32 {
-    ((idx as u32 & 0xFFFF).max(1) << 16) | idx as u32
+    let lead = leader_of(idx as u32);
+    ((lead & 0xFFFF).max(1) << 16) | lead
 }
 
-/// D2: no task shares a domain in this world.
-pub fn domain_shared(_tid: u32) -> bool {
-    false
+/// The leader of the Domain `tid` is in: itself unless [`shim_join_domain`] said so.
+fn leader_of(tid: u32) -> u32 {
+    with(|s| s.joined.iter().find(|&&(t, _)| t == tid).map_or(tid, |&(_, l)| l))
+}
+
+/// D2: does the Domain of `tid` have another member?
+pub fn domain_shared(tid: u32) -> bool {
+    let lead = leader_of(tid);
+    with(|s| s.joined.iter().filter(|&&(_, l)| l == lead).count() + 1 > 1)
 }
 
 /// The slice of `azos_sched::domain` the capability store reads.

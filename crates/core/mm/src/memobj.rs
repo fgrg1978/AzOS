@@ -393,8 +393,12 @@ impl MemSpec {
 /// holds.
 #[derive(Clone, Copy)]
 pub struct MemHolder {
-    /// TID of the holding task. Meaningful only when `refs > 0`.
-    pub tid: u32,
+    /// The Domain holding the references ([`holder_key`]); the table's own
+    /// owner for the kernel's references. Meaningful only when `refs > 0`.
+    pub key: u32,
+    /// The process id the Domain's most recent acquire came from: whose group
+    /// reclaim asks whether its memory is pinned ([`Host::pins_memory`]).
+    pub proc: u32,
     /// References this task currently holds (create counts as one, each
     /// successful `memobj_acquire_ref` counts as one). `0` ⇒ free holder slot.
     ///
@@ -453,7 +457,7 @@ pub struct MemHolder {
 
 impl MemHolder {
     pub const fn empty() -> Self {
-        Self { tid: 0, refs: 0, map_va: 0, map_pages: 0, map_off: 0, pinned: false, map_space: None, map_write: false, map_max_write: false, ends: 0, building: false, build_write: false }
+        Self { key: 0, proc: 0, refs: 0, map_va: 0, map_pages: 0, map_off: 0, pinned: false, map_space: None, map_write: false, map_max_write: false, ends: 0, building: false, build_write: false }
     }
 
     /// Are leaves of this holder in flight, which the record does not name?
@@ -475,7 +479,7 @@ impl MemHolder {
     /// the object under them.
     #[inline]
     fn holds_frames_unrecorded(&self) -> bool {
-        self.refs > 0 && (self.pinned || self.tid == MEMOBJ_KERNEL_OWNER) && !cfg!(feature = "memobj-map-unrecorded-canary")
+        self.refs > 0 && (self.pinned || self.key == MEMOBJ_KERNEL_OWNER) && !cfg!(feature = "memobj-map-unrecorded-canary")
     }
 
     /// May a frame of the object change under this holder?
@@ -540,7 +544,7 @@ pub struct MemObj {
     pub page_count: usize,
     /// Task that created this region. Read by [`memobj_owner`]; the untyped
     /// `SYS_IPC_MAP` gated on it until generation-stamped handles retired that call.
-    pub owner_task: u32,
+    pub owner_key: u32,
     /// Permissions.
     pub perms: MemPerms,
     /// Whether this slot is active.
@@ -669,7 +673,7 @@ impl MemObj {
         Self {
             slots: [crate::slot::EMPTY; MAX_MEMOBJ_PAGES],
             page_count: 0,
-            owner_task: 0,
+            owner_key: 0,
             perms: MemPerms::ReadOnly,
             active: false,
             generation: 0,
@@ -784,8 +788,8 @@ const GAP: usize = if cfg!(feature = "memobj-resolve-one-answer-canary") { HIT }
 ///   any slot, live or not, so it is never wider than what the scan would see.
 #[derive(Clone, Copy)]
 struct ResolveEntry {
-    /// The process (0: an empty entry; no task has TID 0).
-    tid: u32,
+    /// The holder's Domain (0: an empty entry; no Domain has key 0).
+    key: u32,
     epoch: u64,
     lo: usize,
     hi: usize,
@@ -793,7 +797,7 @@ struct ResolveEntry {
 }
 
 impl ResolveEntry {
-    const EMPTY: ResolveEntry = ResolveEntry { tid: 0, epoch: 0, lo: 0, hi: 0, hit: None };
+    const EMPTY: ResolveEntry = ResolveEntry { key: 0, epoch: 0, lo: 0, hi: 0, hit: None };
 }
 
 const _: () = assert!(MAX_MEMOBJS <= u16::MAX as usize && MAX_MEMOBJ_HOLDERS <= u8::MAX as usize);
@@ -911,6 +915,9 @@ pub fn array_sealed() -> bool { MEMOBJ_CACHE.is_sealed() }
 pub trait Host: Sync {
     /// The Domain `tid` charges, `None` for a TID that names no live task.
     fn domain_of(&self, tid: u32) -> Option<u32>;
+    /// Does the Domain of `tid` have a member besides it? Its references go with
+    /// the last one.
+    fn domain_shared(&self, tid: u32) -> bool;
     /// Frames of the Domain `key`: all or nothing.
     fn charge(&self, key: u32, pages: u32) -> bool;
     fn discharge(&self, key: u32, pages: u32);
@@ -920,8 +927,6 @@ pub trait Host: Sync {
     /// Frames of the running task's own Domain (a private reservation).
     fn task_charge(&self, pages: u32) -> bool;
     fn task_discharge(&self, pages: u32);
-    /// The process a task belongs to: holders are keyed by it.
-    fn proc_tid(&self, tid: u32) -> u32;
     /// Wake the futex sleepers on the shared word `(obj, offset)`.
     fn wake_shared(&self, obj: u32, offset: u32);
     /// Revoke the capabilities that name table slot `slot`: its generation wrapped.
@@ -1060,7 +1065,7 @@ pub(crate) fn protect_range(root: usize, va: usize, pages: usize, write: bool) -
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Most MemObjs ONE task may own at once.
+/// Most MemObjs ONE Domain may own at once.
 ///
 /// **The obligation the minting rule creates.** The capability design states it
 /// plainly: a task may be handed a capability over an object it just created,
@@ -1072,7 +1077,7 @@ pub(crate) fn protect_range(root: usize, va: usize, pages: usize, write: bool) -
 /// Half the pool, mirroring `MAX_SOCKETS_PER_TASK` and `MAX_FDS_PER_TASK`:
 /// enough for a program doing ordinary work, never enough for one task to lock
 /// the machine out.
-pub const MAX_MEMOBJS_PER_TASK: usize = MAX_MEMOBJS / 2;
+pub const MAX_MEMOBJS_PER_DOMAIN: usize = MAX_MEMOBJS / 2;
 
 /// MemObjs of the example guest's RAM (Kconfig `HV_EXAMPLE_GUEST_MEM_MIB`),
 /// all made and mapped by the monitor, one per `MAX_MEMOBJ_PAGES` pages (a
@@ -1082,7 +1087,7 @@ const EXAMPLE_GUEST_RAM_OBJS: usize =
 // The build refuses an example guest the monitor could not map whole: below
 // its quota (the monitor owns its trap page and NIC ring too).
 const _: () = assert!(
-    !azos_limits::HV_EXAMPLE_GUEST || EXAMPLE_GUEST_RAM_OBJS < MAX_MEMOBJS_PER_TASK,
+    !azos_limits::HV_EXAMPLE_GUEST || EXAMPLE_GUEST_RAM_OBJS < MAX_MEMOBJS_PER_DOMAIN,
     "HV_EXAMPLE_GUEST_MEM_MIB needs more MemObjs than VMMD.ELF may own: raise MAX_MEMOBJS"
 );
 /// Mapping records the monitor needs besides the RAM objects: its trap page,
@@ -1105,7 +1110,7 @@ pub fn memobj_create_ref(owner_task: u32, page_count: usize, perms: MemPerms) ->
     memobj_create_spec(owner_task, page_count, &MemSpec::anon(perms)).ok()
 }
 
-/// Create the object `spec` describes for `owner_task`, charging its frames to
+/// Create the object `spec` describes for the Domain of `owner_task`, charging its frames to
 /// the owner's Domain. Anon and Contig only. `BadArg` for a Paged spec (kernel-only, [`memobj_create_paged`]), an unknown attribute,
 /// [`ATTR_VOLATILE`] on anything but an Anon object (a Contig run may be
 /// handed to a device), or a page count of 0 or over [`MAX_MEMOBJ_PAGES`];
@@ -1116,6 +1121,18 @@ pub fn memobj_create_spec(owner_task: u32, page_count: usize, spec: &MemSpec) ->
         return Err(MemObjError::BadArg);
     }
     create_core(owner_task, page_count, spec)
+}
+
+/// The key a task's references and objects are booked under: its Domain's.
+/// The kernel's owner is its own key. A TID that names no live task keys its
+/// own row, which no exit hook will ever release, as before.
+fn holder_key(tid: u32) -> u32 {
+    // Canary `memobj-holder-per-thread-canary`: a thread is its own holder, as
+    // when holders were keyed by TID.
+    if tid == MEMOBJ_KERNEL_OWNER || cfg!(feature = "memobj-holder-per-thread-canary") {
+        return tid;
+    }
+    host().domain_of(tid).filter(|&k| k != 0).unwrap_or(tid)
 }
 
 /// The Domain `tid` charges: its task's, `0` for none (a kernel owner, a TID
@@ -1181,6 +1198,7 @@ fn create_core(
     page_count: usize,
     spec: &MemSpec,
 ) -> Result<u32, MemObjError> {
+    let owner_key = holder_key(owner_task);
     if page_count == 0 || page_count > MAX_MEMOBJ_PAGES {
         return Err(MemObjError::BadArg);
     }
@@ -1197,7 +1215,7 @@ fn create_core(
     {
         return Err(MemObjError::BadArg);
     }
-    if !has_room(&MEMOBJS.lock(), owner_task) {
+    if !has_room(&MEMOBJS.lock(), owner_key) {
         return Err(MemObjError::NoMem);
     }
 
@@ -1243,7 +1261,7 @@ fn create_core(
         }
     }
 
-    let r = claim_slot(owner_task, &pages[..page_count], spec, key);
+    let r = claim_slot(owner_key, owner_task, &pages[..page_count], spec, key);
     if r.is_none() {
         // Refused at claim time (quota or table filled since the pre-check):
         // the pages were never published, so they go straight back.
@@ -1293,7 +1311,7 @@ pub fn memobj_create_kernel_view(r: u32, first: usize, count: usize, perms: MemP
     {
         let regions = MEMOBJS.lock();
         let o = &regions[live_index(&regions, r).ok()?];
-        let kernels = o.owner_task == MEMOBJ_KERNEL_OWNER || cfg!(feature = "memobj-kernel-view-any-owner-canary");
+        let kernels = o.owner_key == MEMOBJ_KERNEL_OWNER || cfg!(feature = "memobj-kernel-view-any-owner-canary");
         if !kernels || o.kind != MemKind::Contig || count == 0 || first.checked_add(count)? > o.page_count {
             return None;
         }
@@ -1301,25 +1319,25 @@ pub fn memobj_create_kernel_view(r: u32, first: usize, count: usize, perms: MemP
             *p = o.frame(first + k)?;
         }
     }
-    claim_slot(MEMOBJ_KERNEL_OWNER, &pages[..count], &MemSpec::contig(perms, false), charge_key_of(MEMOBJ_KERNEL_OWNER))
+    claim_slot(MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER, &pages[..count], &MemSpec::contig(perms, false), charge_key_of(MEMOBJ_KERNEL_OWNER))
 }
 
-/// Would `owner_task` get a slot right now: under its quota, and a free slot
+/// Would `owner_key` get a slot right now: under its quota, and a free slot
 /// that is not mid-sweep. Counted under the SAME lock that claims: checking the
 /// quota and then taking the lock would let two of a task's own threads both
 /// pass the check and both claim, which is the bug one level down. Same rule
 /// and same reasoning as `socket_create`'s quota. `create_core` runs it twice:
 /// as a pre-check before allocating, and again in `claim_slot`.
-fn has_room(regions: &MemObjTable, owner_task: u32) -> bool {
-    owns_fewer_than_quota(regions, owner_task)
+fn has_room(regions: &MemObjTable, owner_key: u32) -> bool {
+    owns_fewer_than_quota(regions, owner_key)
         && (0..MAX_MEMOBJS).any(|i| !regions[i].active && regions.next_gen[i] != 0)
 }
 
-/// Is `owner_task` under [`MAX_MEMOBJS_PER_TASK`]? The kernel owner has no
+/// Is `owner_key` under [`MAX_MEMOBJS_PER_DOMAIN`]? The kernel owner has no
 /// quota.
-fn owns_fewer_than_quota(regions: &MemObjTable, owner_task: u32) -> bool {
-    owner_task == MEMOBJ_KERNEL_OWNER
-        || regions.iter().filter(|r| r.active && r.owner_task == owner_task).count() < MAX_MEMOBJS_PER_TASK
+fn owns_fewer_than_quota(regions: &MemObjTable, owner_key: u32) -> bool {
+    owner_key == MEMOBJ_KERNEL_OWNER
+        || regions.iter().filter(|r| r.active && r.owner_key == owner_key).count() < MAX_MEMOBJS_PER_DOMAIN
 }
 
 /// Give back frames `create_core` allocated but never published.
@@ -1331,13 +1349,14 @@ fn free_frames(pages: &[usize]) {
 
 /// Claim a slot for the already-allocated, already-zeroed `pages` and publish
 /// them. `None` leaves `pages` owned by the caller.
-fn claim_slot(owner_task: u32, pages: &[usize], spec: &MemSpec, charge_key: u32) -> Option<u32> {
-    claim_slot_cow(owner_task, pages, spec, charge_key, 0, None)
+fn claim_slot(owner_key: u32, owner_task: u32, pages: &[usize], spec: &MemSpec, charge_key: u32) -> Option<u32> {
+    claim_slot_cow(owner_key, owner_task, pages, spec, charge_key, 0, None)
 }
 
 /// [`claim_slot`] for pages whose frames another object shares: bit `i` of
 /// `cow_shared` is page `i`.
 fn claim_slot_cow(
+    owner_key: u32,
     owner_task: u32,
     pages: &[usize],
     spec: &MemSpec,
@@ -1353,7 +1372,7 @@ fn claim_slot_cow(
         // Find and claim a free slot. Marking `active` before releasing the
         // lock (we hold it for the whole function) is what stops two harts
         // racing memobj_create() from finding and writing into the same slot.
-        if !has_room(&regions, owner_task) {
+        if !has_room(&regions, owner_key) {
             return None;
         }
         // `next_gen[i] != 0` excludes a slot this call has marked mid-sweep.
@@ -1382,7 +1401,7 @@ fn claim_slot_cow(
             }
         }
         region.page_count = pages.len();
-        region.owner_task = owner_task;
+        region.owner_key = owner_key;
         region.perms = spec.perms;
         region.kind = spec.kind;
         region.attrs = spec.attrs;
@@ -1394,7 +1413,7 @@ fn claim_slot_cow(
         region.ident = LAYOUT.pack(slot as u32, gen);
         // The creator's initial reference is booked against *it*, so its own
         // later `memobj_release` is the only thing that can give it back.
-        region.holders[0] = MemHolder { tid: owner_task, refs: 1, ..MemHolder::empty() };
+        region.holders[0] = MemHolder { key: owner_key, proc: owner_task, refs: 1, ..MemHolder::empty() };
 
         return Some(LAYOUT.pack(slot as u32, gen));
     }
@@ -1403,7 +1422,7 @@ fn claim_slot_cow(
 
 /// TID of the task that created `shm_id`, or `None` if the slot is not active.
 ///
-/// **WHY this is public (W3-F1):** `owner_task` was written by `memobj_create`
+/// **WHY this is public (W3-F1):** `owner_key` was written by `memobj_create`
 /// and then never read anywhere in the tree, so the field documented an
 /// ownership model that nothing enforced. `SYS_IPC_MAP` (retired) read it to
 /// reject a non-owner before mapping another task's camera / LiDAR /
@@ -1416,7 +1435,7 @@ pub fn memobj_owner(shm_id: u32) -> Option<u32> {
     }
     let regions = MEMOBJS.lock();
     let region = &regions[shm_id as usize];
-    if region.active { Some(region.owner_task) } else { None }
+    if region.active { Some(region.owner_key) } else { None }
 }
 
 /// The packed reference of live region `shm_id`, or `None` if its slot is not
@@ -1447,11 +1466,11 @@ fn live_index(regions: &[MemObj; MAX_MEMOBJS], r: u32) -> Result<usize, MemObjEr
 
 /// Find the holder slot for `tid`, or the first free slot. Returns
 /// `(index, is_existing)`. Caller holds the table lock.
-fn holder_slot(region: &MemObj, tid: u32) -> Option<(usize, bool)> {
+fn holder_slot(region: &MemObj, key: u32) -> Option<(usize, bool)> {
     let mut free: Option<usize> = None;
     for i in 0..MAX_MEMOBJ_HOLDERS {
         let h = &region.holders[i];
-        if h.refs > 0 && h.tid == tid {
+        if h.refs > 0 && h.key == key {
             return Some((i, true));
         }
         if h.refs == 0 && free.is_none() {
@@ -1472,12 +1491,12 @@ fn holder_slot(region: &MemObj, tid: u32) -> Option<(usize, bool)> {
 pub fn memobj_acquire_ref(tid: u32, r: u32) -> Result<(usize, MemPerms), MemObjError> {
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    acquire_locked(&mut regions[i], tid).ok_or(MemObjError::Closed)
+    acquire_locked(&mut regions[i], holder_key(tid), tid).ok_or(MemObjError::Closed)
 }
 
 /// The acquire body, on an active region with the table lock held.
-fn acquire_locked(region: &mut MemObj, tid: u32) -> Option<(usize, MemPerms)> {
-    let (idx, existing) = holder_slot(region, tid)?;
+fn acquire_locked(region: &mut MemObj, key: u32, proc: u32) -> Option<(usize, MemPerms)> {
+    let (idx, existing) = holder_slot(region, key)?;
     // `checked_add`: `refs` is driven by an unprivileged syscall loop, and
     // with `overflow-checks = true` a bare `+= 1` at u32::MAX would panic —
     // and a panic here is `panic = "abort"`, i.e. a board reset. Refuse the
@@ -1485,8 +1504,9 @@ fn acquire_locked(region: &mut MemObj, tid: u32) -> Option<(usize, MemPerms)> {
     let next = region.holders[idx].refs.checked_add(1)?;
     if existing {
         region.holders[idx].refs = next;
+        region.holders[idx].proc = proc;
     } else {
-        region.holders[idx] = MemHolder { tid, refs: 1, ..MemHolder::empty() };
+        region.holders[idx] = MemHolder { key, proc, refs: 1, ..MemHolder::empty() };
     }
     Some((region.page_count, region.perms))
 }
@@ -1519,6 +1539,7 @@ fn total_refs(region: &MemObj) -> u64 {
 /// A second map by the same task is refused rather than silently creating an
 /// untracked alias to pages the refcount thinks it can free.
 pub fn memobj_has_mapping(tid: u32, shm_id: u32) -> bool {
+    let key = holder_key(tid);
     if shm_id as usize >= MAX_MEMOBJS {
         return false;
     }
@@ -1527,20 +1548,21 @@ pub fn memobj_has_mapping(tid: u32, shm_id: u32) -> bool {
     if !region.active {
         return false;
     }
-    has_mapping_locked(region, tid)
+    has_mapping_locked(region, key)
 }
 
 /// [`memobj_has_mapping`] through a packed reference.
 pub fn memobj_has_mapping_ref(tid: u32, r: u32) -> Result<bool, MemObjError> {
+    let key = holder_key(tid);
     let regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    Ok(has_mapping_locked(&regions[i], tid))
+    Ok(has_mapping_locked(&regions[i], key))
 }
 
-fn has_mapping_locked(region: &MemObj, tid: u32) -> bool {
+fn has_mapping_locked(region: &MemObj, key: u32) -> bool {
     for i in 0..MAX_MEMOBJ_HOLDERS {
         let h = &region.holders[i];
-        if h.refs > 0 && h.tid == tid && h.map_va != 0 {
+        if h.refs > 0 && h.key == key && h.map_va != 0 {
             return true;
         }
     }
@@ -1551,10 +1573,11 @@ fn has_mapping_locked(region: &MemObj, tid: u32) -> bool {
 /// `(va, pages)`, without clearing it (a fork asks whether the parent maps a
 /// `Cap<Shm>` it hands the child, and where).
 pub fn memobj_mapping_of_ref(tid: u32, r: u32) -> Result<Option<(usize, usize)>, MemObjError> {
+    let key = holder_key(tid);
     let regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     Ok(regions[i].holders.iter()
-        .find(|h| h.refs > 0 && h.tid == tid && h.map_va != 0)
+        .find(|h| h.refs > 0 && h.key == key && h.map_va != 0)
         .map(|h| (h.map_va, h.map_pages)))
 }
 
@@ -1588,12 +1611,13 @@ pub fn memobj_note_mapping_at_ref(
     pages: usize,
     access: MapAccess,
 ) -> Result<bool, MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     if va == 0 || pages == 0 {
         return Ok(false);
     }
-    let noted = note_mapping_locked(&mut regions[i], tid, space, va, off, pages, access);
+    let noted = note_mapping_locked(&mut regions[i], key, space, va, off, pages, access);
     // The new mapping may cover an address a cached "no mapping" answers for.
     // Canary `memobj-resolve-stale-canary`: it does not move the epoch.
     regions.map_epoch += u64::from(noted && !cfg!(feature = "memobj-resolve-stale-canary"));
@@ -1609,6 +1633,7 @@ pub fn memobj_note_mapping_at_ref(
 /// [`memobj_map_abandon_ref`]. `Closed` for a holder with no reference or a page
 /// with no frame.
 pub fn memobj_map_begin_ref(tid: u32, r: u32, write: bool, pages: &mut [usize]) -> Result<(), MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let o = &mut regions[i];
@@ -1627,7 +1652,7 @@ pub fn memobj_map_begin_ref(tid: u32, r: u32, write: bool, pages: &mut [usize]) 
     for (k, slot) in pages.iter_mut().enumerate() {
         *slot = o.frame(k).unwrap_or(0);
     }
-    let h = o.holders.iter_mut().find(|h| h.refs > 0 && h.tid == tid).ok_or(MemObjError::Closed)?;
+    let h = o.holders.iter_mut().find(|h| h.refs > 0 && h.key == key).ok_or(MemObjError::Closed)?;
     if h.map_va != 0 || h.building {
         return Err(MemObjError::Busy);
     }
@@ -1640,12 +1665,13 @@ pub fn memobj_map_begin_ref(tid: u32, r: u32, write: bool, pages: &mut [usize]) 
 /// when the holder lost its references meanwhile (a revoke, a MOVE); the caller
 /// removes the leaves and the holder's pinned reference waits for its exit.
 pub fn memobj_map_commit_ref(tid: u32, r: u32, space: SpaceRef, va: usize, pages: usize, access: MapAccess) -> Result<bool, MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    if !regions[i].holders.iter().any(|h| h.refs > 0 && h.tid == tid && h.building) {
+    if !regions[i].holders.iter().any(|h| h.refs > 0 && h.key == key && h.building) {
         return Ok(false);
     }
-    let noted = note_mapping_locked(&mut regions[i], tid, space, va, 0, pages, access);
+    let noted = note_mapping_locked(&mut regions[i], key, space, va, 0, pages, access);
     regions.map_epoch += u64::from(noted && !cfg!(feature = "memobj-resolve-stale-canary"));
     drop(regions);
     booking_ended(r);
@@ -1671,9 +1697,10 @@ fn booking_ended(r: u32) {
 /// The map of [`memobj_map_begin_ref`] will not be booked and may have left
 /// leaves it cannot name: the holder's reference stays pinned until its exit.
 pub fn memobj_map_abandon_ref(tid: u32, r: u32) {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     if let Ok(i) = live_index(&regions, r) {
-        if let Some(h) = regions[i].holders.iter_mut().find(|h| h.refs > 0 && h.tid == tid) {
+        if let Some(h) = regions[i].holders.iter_mut().find(|h| h.refs > 0 && h.key == key) {
             h.pinned = true;
             h.building = false;
         }
@@ -1685,13 +1712,14 @@ pub fn memobj_map_abandon_ref(tid: u32, r: u32) {
 /// [`memobj_take_mapping_ref`] for a caller that removes the leaves after this
 /// hold: they stay counted until [`memobj_unmap_end_ref`].
 pub fn memobj_unmap_begin_ref(tid: u32, r: u32) -> Result<Option<(usize, usize)>, MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let region = &mut regions[i];
-    let write = region.holders.iter().any(|h| h.refs > 0 && h.tid == tid && h.map_va != 0 && h.map_write);
-    let taken = take_mapping_locked(region, tid);
+    let write = region.holders.iter().any(|h| h.refs > 0 && h.key == key && h.map_va != 0 && h.map_write);
+    let taken = take_mapping_locked(region, key);
     if taken.is_some() {
-        if let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.tid == tid) {
+        if let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.key == key) {
             h.building = true;
             h.build_write = write;
         }
@@ -1735,14 +1763,15 @@ pub fn memobj_inherit_ref(
     pages: usize,
     leaves: &mut impl ChildLeaves,
 ) -> Result<MapAccess, MemObjError> {
+    let (parent, child) = (holder_key(parent), holder_key(child));
     inherit_begin(parent, child, r, va, pages)?;
     if !leaves.copy() {
-        memobj_unmap_end_ref(child, r);
+        unmap_end_key(child, r);
         return Err(MemObjError::NoMem);
     }
     inherit_commit(parent, child, r, space, va, pages, leaves).inspect(|_| booking_ended(r)).inspect_err(|_| {
         leaves.remove();
-        memobj_unmap_end_ref(child, r);
+        unmap_end_key(child, r);
     })
 }
 
@@ -1750,10 +1779,10 @@ fn inherit_begin(parent: u32, child: u32, r: u32, va: usize, pages: usize) -> Re
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let o = &mut regions[i];
-    if !o.holders.iter().any(|h| h.is_mapped() && h.tid == parent && h.map_va == va && h.map_pages == pages) {
+    if !o.holders.iter().any(|h| h.is_mapped() && h.key == parent && h.map_va == va && h.map_pages == pages) {
         return Err(MemObjError::Closed);
     }
-    let h = o.holders.iter_mut().find(|h| h.refs > 0 && h.tid == child).ok_or(MemObjError::Closed)?;
+    let h = o.holders.iter_mut().find(|h| h.refs > 0 && h.key == child).ok_or(MemObjError::Closed)?;
     if h.map_va != 0 || h.building {
         return Err(MemObjError::Busy);
     }
@@ -1775,13 +1804,13 @@ fn inherit_commit(
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let o = &mut regions[i];
-    if !o.holders.iter().any(|h| h.refs > 0 && h.tid == child && h.building && h.map_va == 0) {
+    if !o.holders.iter().any(|h| h.refs > 0 && h.key == child && h.building && h.map_va == 0) {
         return Err(MemObjError::Closed);
     }
     let mut access = o
         .holders
         .iter()
-        .find(|h| h.is_mapped() && h.tid == parent && h.map_va == va && h.map_pages == pages)
+        .find(|h| h.is_mapped() && h.key == parent && h.map_va == va && h.map_pages == pages)
         .map(|h| MapAccess { write: h.map_write, max_write: h.map_max_write })
         .ok_or(MemObjError::Closed)?;
     if access.write && o.cow_shared != 0 {
@@ -1823,9 +1852,13 @@ fn leaves_agree(leaves: &impl ChildLeaves, va: usize, pages: usize, write: bool,
 
 /// The leaves of [`memobj_unmap_begin_ref`] are gone, on every hart.
 pub fn memobj_unmap_end_ref(tid: u32, r: u32) {
+    unmap_end_key(holder_key(tid), r)
+}
+
+fn unmap_end_key(key: u32, r: u32) {
     let mut regions = MEMOBJS.lock();
     if let Ok(i) = live_index(&regions, r) {
-        if let Some(h) = regions[i].holders.iter_mut().find(|h| h.refs > 0 && h.tid == tid) {
+        if let Some(h) = regions[i].holders.iter_mut().find(|h| h.refs > 0 && h.key == key) {
             h.building = false;
         }
     }
@@ -1848,10 +1881,10 @@ impl MapAccess {
     pub const RO: MapAccess = MapAccess { write: false, max_write: false };
 }
 
-fn note_mapping_locked(region: &mut MemObj, tid: u32, space: SpaceRef, va: usize, off: usize, pages: usize, access: MapAccess) -> bool {
+fn note_mapping_locked(region: &mut MemObj, key: u32, space: SpaceRef, va: usize, off: usize, pages: usize, access: MapAccess) -> bool {
     for i in 0..MAX_MEMOBJ_HOLDERS {
         let h = &mut region.holders[i];
-        if h.refs > 0 && h.tid == tid {
+        if h.refs > 0 && h.key == key {
             if h.map_va != 0 {
                 return false; // already mapped — see memobj_has_mapping()
             }
@@ -1876,6 +1909,7 @@ fn note_mapping_locked(region: &mut MemObj, tid: u32, space: SpaceRef, va: usize
 /// pointing into the region, so the refcount can never reach zero — and the
 /// pages can never return to the PMM — with a live user mapping outstanding.
 pub fn memobj_take_mapping(tid: u32, shm_id: u32) -> Option<(usize, usize)> {
+    let key = holder_key(tid);
     if shm_id as usize >= MAX_MEMOBJS {
         return None;
     }
@@ -1886,28 +1920,29 @@ pub fn memobj_take_mapping(tid: u32, shm_id: u32) -> Option<(usize, usize)> {
     }
     // A map or unmap the exiting task left in flight has no address space to
     // finish in: nothing remains that the marker protects.
-    if let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.tid == tid) {
+    if let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.key == key) {
         h.building = false;
     }
-    take_mapping_locked(region, tid)
+    take_mapping_locked(region, key)
 }
 
 /// [`memobj_take_mapping`] through a packed reference.
 pub fn memobj_take_mapping_ref(tid: u32, r: u32) -> Result<Option<(usize, usize)>, MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    Ok(take_mapping_locked(&mut regions[i], tid))
+    Ok(take_mapping_locked(&mut regions[i], key))
 }
 
-fn take_mapping_locked(region: &mut MemObj, tid: u32) -> Option<(usize, usize)> {
-    take_mapping_root_locked(region, tid).map(|(_, va, pages)| (va, pages))
+fn take_mapping_locked(region: &mut MemObj, key: u32) -> Option<(usize, usize)> {
+    take_mapping_root_locked(region, key).map(|(_, va, pages)| (va, pages))
 }
 
 /// [`take_mapping_locked`] with the page-table root the mapping lives in.
-fn take_mapping_root_locked(region: &mut MemObj, tid: u32) -> Option<(usize, usize, usize)> {
+fn take_mapping_root_locked(region: &mut MemObj, key: u32) -> Option<(usize, usize, usize)> {
     for i in 0..MAX_MEMOBJ_HOLDERS {
         let h = &mut region.holders[i];
-        if h.refs > 0 && h.tid == tid && h.map_va != 0 {
+        if h.refs > 0 && h.key == key && h.map_va != 0 {
             let out = (h.root(), h.map_va, h.map_pages);
             h.clear_mapping();
             return Some(out);
@@ -1940,9 +1975,10 @@ fn take_mapping_root_locked(region: &mut MemObj, tid: u32) -> Option<(usize, usi
 /// or the same gap between its mappings, before; else from one scan of the
 /// table, which fills the entry.
 pub fn memobj_resolve_mapped(tid: u32, va: usize) -> Option<(u32, usize)> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     hold_canary();
-    let w = resolve_mapped_locked(&mut regions, tid, va)?;
+    let w = resolve_mapped_locked(&mut regions, key, va)?;
     Some((LAYOUT.pack(w.idx as u32, regions[w.idx].generation), w.off))
 }
 
@@ -1969,10 +2005,11 @@ pub fn memobj_resolve_mapped(tid: u32, va: usize) -> Option<(u32, usize)> {
 pub fn memobj_with_mapped_word<R>(
     tid: u32, va: usize, write: bool, f: impl FnOnce(u32, usize, &AtomicU32) -> R,
 ) -> Result<Option<R>, WordBusy> {
+    let key = holder_key(tid);
     if va % 4 != 0 {
         return Ok(None);
     }
-    with_mapped_word_locked(MEMOBJS.lock(), tid, va, write, f)
+    with_mapped_word_locked(MEMOBJS.lock(), key, va, write, f)
 }
 
 /// Why a shm word cannot be read now. In both cases the caller lets go of what
@@ -1996,6 +2033,7 @@ pub enum WordBusy {
 pub fn memobj_try_with_mapped_word<R>(
     tid: u32, va: usize, write: bool, f: impl FnOnce(u32, usize, &AtomicU32) -> R,
 ) -> Result<Option<R>, WordBusy> {
+    let key = holder_key(tid);
     if va % 4 != 0 {
         return Ok(None);
     }
@@ -2004,7 +2042,7 @@ pub fn memobj_try_with_mapped_word<R>(
     } else {
         MEMOBJS.try_lock().ok_or(WordBusy::Table)?
     };
-    with_mapped_word_locked(regions, tid, va, write, f)
+    with_mapped_word_locked(regions, key, va, write, f)
 }
 
 /// Until the holder that made a [`memobj_try_with_mapped_word`] answer
@@ -2014,11 +2052,11 @@ pub fn memobj_wait_unlocked() {
 }
 
 fn with_mapped_word_locked<R>(
-    mut regions: SpinLockGuard<'_, MemObjTable>, tid: u32, va: usize, write: bool,
+    mut regions: SpinLockGuard<'_, MemObjTable>, key: u32, va: usize, write: bool,
     f: impl FnOnce(u32, usize, &AtomicU32) -> R,
 ) -> Result<Option<R>, WordBusy> {
     hold_canary();
-    let Some(w) = resolve_mapped_locked(&mut regions, tid, va) else { return Ok(None) };
+    let Some(w) = resolve_mapped_locked(&mut regions, key, va) else { return Ok(None) };
     let region = &regions[w.idx];
     // A page that is out has no word to read.
     let Some(phys) = w.phys else { return Err(WordBusy::PageOut) };
@@ -2093,17 +2131,17 @@ struct MappedWord {
 /// [`memobj_resolve_mapped`] under the lock: from one of `tid`'s two cache
 /// entries when it answers for `va`, else by a scan that refills the entry of
 /// the answer's kind.
-fn resolve_mapped_locked(t: &mut MemObjTable, tid: u32, va: usize) -> Option<MappedWord> {
-    let slot = tid as usize % RESOLVE_WAYS;
+fn resolve_mapped_locked(t: &mut MemObjTable, key: u32, va: usize) -> Option<MappedWord> {
+    let slot = key as usize % RESOLVE_WAYS;
     for e in &t.resolved[slot] {
-        if e.tid != tid || va < e.lo || va >= e.hi {
+        if e.key != key || va < e.lo || va >= e.hi {
             continue;
         }
         match e.hit {
             None if e.epoch == t.map_epoch => return None,
             None => {}
             Some((i, h)) => {
-                if let Ok(w) = mapped_word_locked(&t.regions[i as usize], i as usize, h as usize, tid, va) {
+                if let Ok(w) = mapped_word_locked(&t.regions[i as usize], i as usize, h as usize, key, va) {
                     return w;
                 }
             }
@@ -2116,7 +2154,7 @@ fn resolve_mapped_locked(t: &mut MemObjTable, tid: u32, va: usize) -> Option<Map
     let mut ineligible = false;
     for (i, region) in t.regions.iter().enumerate() {
         for (h, hd) in region.holders.iter().enumerate() {
-            if hd.tid != tid || hd.map_va == 0 {
+            if hd.key != key || hd.map_va == 0 {
                 continue;
             }
             let end = hd.map_va.saturating_add(hd.map_pages.saturating_mul(page));
@@ -2136,12 +2174,12 @@ fn resolve_mapped_locked(t: &mut MemObjTable, tid: u32, va: usize) -> Option<Map
     match found {
         Some((i, h, end)) => {
             let lo = t.regions[i].holders[h].map_va;
-            t.resolved[slot][HIT] = ResolveEntry { tid, epoch, lo, hi: end, hit: Some((i as u16, h as u8)) };
-            mapped_word_locked(&t.regions[i], i, h, tid, va).ok().flatten()
+            t.resolved[slot][HIT] = ResolveEntry { key, epoch, lo, hi: end, hit: Some((i as u16, h as u8)) };
+            mapped_word_locked(&t.regions[i], i, h, key, va).ok().flatten()
         }
         None => {
             if !ineligible {
-                t.resolved[slot][GAP] = ResolveEntry { tid, epoch, lo, hi, hit: None };
+                t.resolved[slot][GAP] = ResolveEntry { key, epoch, lo, hi, hit: None };
             }
             None
         }
@@ -2152,11 +2190,11 @@ fn resolve_mapped_locked(t: &mut MemObjTable, tid: u32, va: usize) -> Option<Map
 /// `Err` when that holder no longer records a live mapping of `tid` that
 /// covers `va` (the caller scans), `Ok(None)` when it does but names no word
 /// (past a shrunk object's last page, or a Paged page out of the cache).
-fn mapped_word_locked(region: &MemObj, i: usize, h: usize, tid: u32, va: usize) -> Result<Option<MappedWord>, ()> {
+fn mapped_word_locked(region: &MemObj, i: usize, h: usize, key: u32, va: usize) -> Result<Option<MappedWord>, ()> {
     let page = azos_arch::PAGE_SIZE;
     let hd = &region.holders[h];
     // The word is read and written by the kernel through the direct map.
-    if !region.active || region.attrs & ATTR_NO_KERNEL_MAP != 0 || hd.refs == 0 || hd.tid != tid || hd.map_va == 0 {
+    if !region.active || region.attrs & ATTR_NO_KERNEL_MAP != 0 || hd.refs == 0 || hd.key != key || hd.map_va == 0 {
         return Err(());
     }
     let span = (hd.map_off + hd.map_pages).min(region.page_count) * page;
@@ -2338,7 +2376,7 @@ pub fn memobj_write_pin(r: u32, bytes: usize, out: &mut [usize]) -> Result<Optio
     if region.purge == PurgeState::Purged {
         return Err(MemObjError::Purged);
     }
-    acquire_locked(region, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
+    acquire_locked(region, MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     for (k, slot) in out[..pages].iter_mut().enumerate() {
         #[cfg(not(feature = "memobj-write-first-frame-canary"))]
         let pa = region.frame(k).unwrap_or(0);
@@ -2378,9 +2416,10 @@ pub fn __memobj_table_unlocked_for_tests() -> bool {
 /// typed release keeps one of `tid`'s references; the exit gives it back.
 /// `Ok(false)` if `tid` holds no reference; `Stale` as the other forms.
 pub fn memobj_pin_ref(tid: u32, r: u32) -> Result<bool, MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    match regions[i].holders.iter_mut().find(|h| h.refs > 0 && h.tid == tid) {
+    match regions[i].holders.iter_mut().find(|h| h.refs > 0 && h.key == key) {
         Some(h) => {
             h.pinned = true;
             Ok(true)
@@ -2408,6 +2447,7 @@ pub fn memobj_pin_ref(tid: u32, r: u32) -> Result<bool, MemObjError> {
 ///
 /// Freeing the pages only when the *last* reference goes away is unchanged.
 pub fn memobj_release(tid: u32, shm_id: u32) -> bool {
+    let key = holder_key(tid);
     if shm_id as usize >= MAX_MEMOBJS {
         return false;
     }
@@ -2416,7 +2456,7 @@ pub fn memobj_release(tid: u32, shm_id: u32) -> bool {
     if !region.active {
         return false;
     }
-    let freed = release_locked(region, tid);
+    let freed = release_locked(region, key);
     drop(regions);
     freed.map(Reclaim::free).is_some()
 }
@@ -2424,9 +2464,10 @@ pub fn memobj_release(tid: u32, shm_id: u32) -> bool {
 /// [`memobj_release`] through a packed reference: `Stale` if the region at its
 /// index is not the one it names, `Closed` if no reference was dropped.
 pub fn memobj_release_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    let freed = release_locked(&mut regions[i], tid);
+    let freed = release_locked(&mut regions[i], key);
     drop(regions);
     freed.map(Reclaim::free).ok_or(MemObjError::Closed)
 }
@@ -2434,11 +2475,11 @@ pub fn memobj_release_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
 /// The release body, on an active region with the table lock held: `None` if
 /// no reference was dropped, else the frames to give back after the lock
 /// ([`Reclaim`]).
-fn release_locked(region: &mut MemObj, tid: u32) -> Option<Reclaim> {
+fn release_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
     let mut found: Option<usize> = None;
     for i in 0..MAX_MEMOBJ_HOLDERS {
         let h = &region.holders[i];
-        if h.refs > 0 && h.tid == tid {
+        if h.refs > 0 && h.key == key {
             // Refuse while this holder still has PTEs into the region.
             if h.reaches_frames() {
                 return None;
@@ -2467,17 +2508,18 @@ fn release_locked(region: &mut MemObj, tid: u32) -> Option<Reclaim> {
 /// Other holders' references are untouched, so the region, its generation and
 /// their capabilities stay live until the last of them goes.
 pub fn memobj_release_holder_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    let freed = release_holder_locked(&mut regions[i], tid);
+    let freed = release_holder_locked(&mut regions[i], key);
     drop(regions);
     freed.map(Reclaim::free).ok_or(MemObjError::Closed)
 }
 
 /// The [`memobj_release_holder_ref`] body, on an active region with the table
 /// lock held: `None` if nothing was given back, as [`release_locked`].
-fn release_holder_locked(region: &mut MemObj, tid: u32) -> Option<Reclaim> {
-    let idx = (0..MAX_MEMOBJ_HOLDERS).find(|&i| region.holders[i].refs > 0 && region.holders[i].tid == tid)?;
+fn release_holder_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
+    let idx = (0..MAX_MEMOBJ_HOLDERS).find(|&i| region.holders[i].refs > 0 && region.holders[i].key == key)?;
     let holder = region.holders[idx];
     // Refuse while this holder still has PTEs into the region, as
     // `release_locked` does.
@@ -2615,10 +2657,15 @@ impl Reclaim {
 /// The mapping record is cleared without unmapping for the same reason —
 /// there is no live execution context left that could reach those PTEs.
 pub fn memobj_release_all(tid: u32) {
-    // A pipe's ends the task still holds go first: its peers must see end of
+    let key = holder_key(tid);
+    // A Domain's references go with its last member, never with a thread's exit.
+    if host().domain_shared(tid) {
+        return;
+    }
+    // A pipe's ends the Domain still holds go first: its peers must see end of
     // file or `BrokenPipe` the moment it is gone, and the record of them lives in
     // the holder this function is about to clear.
-    pipe_drop_all(tid);
+    pipe_drop_all(key, tid);
     // One look under the lock for the regions that exist at all: a
     // task with nothing to release used to take the lock twice per region,
     // ~2,800 instructions on every exit. A region created after the look is
@@ -2657,9 +2704,10 @@ pub fn memobj_exec(tid: u32) {
     if cfg!(feature = "swap-exec-stale-canary") {
         return;
     }
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     for region in regions.regions.iter_mut().filter(|r| r.active) {
-        let _ = take_mapping_locked(region, tid);
+        let _ = take_mapping_locked(region, key);
     }
 }
 
@@ -2727,7 +2775,7 @@ pub struct MemDesc {
     pub attrs: u8,
     pub device_visible: bool,
     pub page_count: usize,
-    pub owner_task: u32,
+    pub owner_key: u32,
     /// The Domain the frames are charged to; 0 for none.
     pub charge_key: u32,
     /// Pages whose frame a clone shares ([`MemObj::cow_shared`]).
@@ -2749,7 +2797,7 @@ pub fn memobj_describe_ref(r: u32) -> Result<MemDesc, MemObjError> {
         attrs: o.attrs,
         device_visible: o.device_visible,
         page_count: o.page_count,
-        owner_task: o.owner_task,
+        owner_key: o.owner_key,
         charge_key: o.charge_key,
         cow_shared: o.cow_shared,
         purge: o.purge,
@@ -2780,6 +2828,7 @@ pub struct MapGrant {
 /// write the other object's memory. `Closed` when `tid` has no mapping of it.
 /// This is `SYS_MO_MAP` with its second argument set.
 pub fn memobj_protect_ref(tid: u32, r: u32, write: bool) -> Result<(), MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let region = &mut regions[i];
@@ -2788,7 +2837,7 @@ pub fn memobj_protect_ref(tid: u32, r: u32, write: bool) -> Result<(), MemObjErr
     let h = region
         .holders
         .iter_mut()
-        .find(|h| h.refs > 0 && h.tid == tid && h.map_va != 0)
+        .find(|h| h.refs > 0 && h.key == key && h.map_va != 0)
         .ok_or(MemObjError::Closed)?;
     // Canary `memobj-protect-max-canary`: any mapping may be made writable.
     if write && !h.map_max_write && !cfg!(feature = "memobj-protect-max-canary") {
@@ -2908,7 +2957,7 @@ pub fn memobj_cow_break_all(r: u32) -> Result<(), MemObjError> {
     Ok(())
 }
 
-/// Clone the object `src` names into a new Anon object of `owner_task`, with
+/// Clone the object `src` names into a new Anon object of `owner_task`'s Domain, with
 /// the access mode `perms`: a snapshot. Copy-on-write: while no holder maps the
 /// source writable, the clone shares the source's frames (the frame refcount
 /// counts both; neither object may be mapped writable until
@@ -2924,6 +2973,7 @@ pub fn memobj_cow_break_all(r: u32) -> Result<(), MemObjError> {
 /// The clone's frames are charged to `owner_task`'s Domain whichever way they
 /// are made.
 pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Result<u32, MemObjError> {
+    let (holder, owner_key) = (holder_key(tid), holder_key(owner_task));
     let spec = MemSpec::anon(perms);
     let d = memobj_describe_ref(src)?;
     if !matches!(d.kind, MemKind::Anon | MemKind::Contig) {
@@ -2932,7 +2982,7 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
     if d.purge == PurgeState::Purged {
         return Err(MemObjError::Purged);
     }
-    if !has_room(&MEMOBJS.lock(), owner_task) {
+    if !has_room(&MEMOBJS.lock(), owner_key) {
         return Err(MemObjError::NoMem);
     }
     let n = d.page_count;
@@ -2970,7 +3020,7 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
             uncharge();
             return Err(MemObjError::Busy);
         }
-        if acquire_locked(&mut regions[i], tid).is_none() {
+        if acquire_locked(&mut regions[i], holder, tid).is_none() {
             drop(regions);
             uncharge();
             return Err(MemObjError::Closed);
@@ -3004,20 +3054,20 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
 
     let result = if lazy {
         let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-        claim_slot_cow(owner_task, &pages[..n], &spec, key, mask, None).ok_or(MemObjError::NoMem).inspect_err(|_| {
+        claim_slot_cow(owner_key, owner_task, &pages[..n], &spec, key, mask, None).ok_or(MemObjError::NoMem).inspect_err(|_| {
             for &p in &pages[..n] {
                 let _ = crate::cow::page_decref(p);
             }
         })
     } else {
-        copy_into_new(&pages[..n], owner_task, &spec, key)
+        copy_into_new(&pages[..n], owner_key, owner_task, &spec, key)
     };
     // The temporary reference goes back whichever way it ended. `tid` may
     // have had none before (then its holder entry goes with it) or others.
     {
         let mut regions = MEMOBJS.lock();
         let freed = live_index(&regions, src).ok().and_then(|i| {
-            let idx = (0..MAX_MEMOBJ_HOLDERS).find(|&k| regions[i].holders[k].refs > 0 && regions[i].holders[k].tid == tid)?;
+            let idx = (0..MAX_MEMOBJ_HOLDERS).find(|&k| regions[i].holders[k].refs > 0 && regions[i].holders[k].key == holder)?;
             Some(drop_refs_locked(&mut regions[i], idx, 1))
         });
         drop(regions);
@@ -3033,7 +3083,7 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
 
 /// The eager half of [`memobj_clone`]: a fresh frame per page of `src_pages`
 /// holding the same bytes, published as a new object.
-fn copy_into_new(src_pages: &[usize], owner_task: u32, spec: &MemSpec, key: u32) -> Result<u32, MemObjError> {
+fn copy_into_new(src_pages: &[usize], owner_key: u32, owner_task: u32, spec: &MemSpec, key: u32) -> Result<u32, MemObjError> {
     let mut fresh = [0usize; MAX_MEMOBJ_PAGES];
     for (k, &sp) in src_pages.iter().enumerate() {
         match crate::pmm::alloc_page() {
@@ -3055,7 +3105,7 @@ fn copy_into_new(src_pages: &[usize], owner_task: u32, spec: &MemSpec, key: u32)
             }
         }
     }
-    claim_slot(owner_task, &fresh[..src_pages.len()], spec, key).ok_or_else(|| {
+    claim_slot(owner_key, owner_task, &fresh[..src_pages.len()], spec, key).ok_or_else(|| {
         free_frames(&fresh[..src_pages.len()]);
         MemObjError::NoMem
     })
@@ -3101,16 +3151,16 @@ fn any_pinned(region: &MemObj) -> bool {
 /// `Closed` when `tid` holds no reference, so a second call, or a holder whose
 /// typed release got there first, is a no-op. The other holders and the object
 /// are untouched: the object lives for as long as one reference does.
-fn memobj_revoke_holder_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
-    memobj_pipe_drop_all_ref(tid, r);
+fn memobj_revoke_holder_ref(key: u32, r: u32) -> Result<(), MemObjError> {
+    pipe_drop_all_ref_key(key, r);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let region = &mut regions[i];
-    let hi = holder_index(region, tid).ok_or(MemObjError::Closed)?;
+    let hi = holder_index(region, key).ok_or(MemObjError::Closed)?;
     // The PTEs go now, shot down on every hart, with the table locked: the
     // record's root is a live address space, and no reference is given back
     // while they exist.
-    if let Some((root, va, pages)) = take_mapping_root_locked(region, tid) {
+    if let Some((root, va, pages)) = take_mapping_root_locked(region, key) {
         unmap_range(root, va, pages);
         note_stale();
     }
@@ -3130,8 +3180,7 @@ fn memobj_revoke_holder_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
 /// was revoked with the warrant it derived from (`SYS_CAP_REVOKE` on the
 /// capability it was shared from, the sweep of a capability that went), so no
 /// task of that Domain keeps a reference to the object `resource` names or a
-/// mapping of it. A holder is a process, the Domain's tables are per Domain: a
-/// holder belongs to the Domain its task slot is in. The revoker's own
+/// mapping of it. A holder is a Domain, as the capability tables are. The revoker's own
 /// capability is granted again, not swept, and the holders of other Domains
 /// are untouched.
 ///
@@ -3139,27 +3188,22 @@ fn memobj_revoke_holder_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
 /// object table's lock once per holder (the revoke of one holder is
 /// [`memobj_revoke_holder_ref`]).
 pub fn memobj_warrant_swept(resource: u32, owner: u32) {
-    // The holders are named under the lock and sorted into Domains outside it:
-    // `idx_for_tid` and `task_domain` are the scheduler's, and a holder that
-    // has no task any more (the kernel's own reference, an exited process) is
-    // no Domain's.
-    let mut tids = [0u32; MAX_MEMOBJ_HOLDERS];
+    let mut keys = [0u32; MAX_MEMOBJ_HOLDERS];
     let mut n = 0;
     {
         let regions = MEMOBJS.lock();
         let Ok(i) = live_index(&regions, resource) else { return };
         for h in regions[i].holders.iter().filter(|h| h.refs > 0) {
-            tids[n] = h.tid;
-            n += 1;
+            // Canary `memobj-sweep-every-domain-canary`: the owner is not
+            // consulted, every Domain's holder loses the object.
+            if h.key == owner || cfg!(feature = "memobj-sweep-every-domain-canary") {
+                keys[n] = h.key;
+                n += 1;
+            }
         }
     }
-    for &tid in &tids[..n] {
-        // Canary `memobj-sweep-every-domain-canary`: the owner is not consulted,
-        // every Domain's holder loses the object.
-        let in_domain = host().domain_of(tid) == Some(owner);
-        if in_domain || cfg!(feature = "memobj-sweep-every-domain-canary") {
-            let _ = memobj_revoke_holder_ref(tid, resource);
-        }
+    for &key in &keys[..n] {
+        let _ = memobj_revoke_holder_ref(key, resource);
     }
 }
 
@@ -3252,14 +3296,13 @@ pub fn memobj_books_ref(r: u32, root: usize, va: usize) -> bool {
 }
 
 /// The object half of a capability MOVE for `Cap<Shm>`, registered at boot by
-/// `azos_ipc::memobj::memobj_moved`. The tables key holders by PROCESS, so both
+/// `azos_ipc::memobj::memobj_moved`. The tables key holders by Domain, so both
 /// TIDs are resolved to theirs. A refusal ([`Moved::transferred`] false) leaves
 /// the references where they were: nothing is lost, and the sender's mapping is
 /// gone either way.
 pub fn memobj_moved_shm(resource: u32, from_tid: u32, to_tid: u32) {
-    let (from, to) = (host().proc_tid(from_tid), host().proc_tid(to_tid));
-    if from != to {
-        let _ = memobj_move(from, to, resource);
+    if holder_key(from_tid) != holder_key(to_tid) {
+        let _ = memobj_move(from_tid, to_tid, resource);
     }
 }
 
@@ -3287,7 +3330,8 @@ pub struct Moved {
 ///
 /// `Closed` when `from` holds no reference. A pinned reference (a failed map's
 /// stranded PTEs) stays with the sender: only the others move.
-pub fn memobj_move(from: u32, to: u32, r: u32) -> Result<Moved, MemObjError> {
+pub fn memobj_move(from_tid: u32, to_tid: u32, r: u32) -> Result<Moved, MemObjError> {
+    let (from, to) = (holder_key(from_tid), holder_key(to_tid));
     if from == to || to == MEMOBJ_KERNEL_OWNER {
         return Err(MemObjError::BadArg);
     }
@@ -3299,11 +3343,11 @@ pub fn memobj_move(from: u32, to: u32, r: u32) -> Result<Moved, MemObjError> {
     }
     // The Domain that stored a page restores it: the charge stays put while a
     // page is out or moving.
-    if regions[i].owner_task == from && away_pages(&regions[i]) != 0 {
+    if regions[i].owner_key == from && away_pages(&regions[i]) != 0 {
         return Err(MemObjError::Busy);
     }
     let fi = (0..MAX_MEMOBJ_HOLDERS)
-        .find(|&k| regions[i].holders[k].refs > 0 && regions[i].holders[k].tid == from)
+        .find(|&k| regions[i].holders[k].refs > 0 && regions[i].holders[k].key == from)
         .ok_or(MemObjError::Closed)?;
     // The sender's mapping goes whether or not the references can follow.
     // Canary `memobj-move-keeps-map-canary`: the record stays, and with it the
@@ -3333,13 +3377,13 @@ pub fn memobj_move(from: u32, to: u32, r: u32) -> Result<Moved, MemObjError> {
     let base = if existing { regions[i].holders[ti].refs } else { 0 };
     let Some(total) = base.checked_add(movable) else { return Ok(not_moved) };
 
-    let owning = regions[i].owner_task == from;
+    let owning = regions[i].owner_key == from;
     if owning {
         if !owns_fewer_than_quota(&regions, to) {
             return Ok(not_moved);
         }
         if regions[i].charge_key != 0 {
-            let to_key = charge_key_of(to);
+            let to_key = charge_key_of(to_tid);
             let pages = regions[i].page_count as u32;
             if to_key == 0 || !host().charge(to_key, pages) {
                 return Ok(not_moved);
@@ -3350,12 +3394,12 @@ pub fn memobj_move(from: u32, to: u32, r: u32) -> Result<Moved, MemObjError> {
             }
             regions[i].charge_key = to_key;
         }
-        regions[i].owner_task = to;
+        regions[i].owner_key = to;
     }
     if existing {
         regions[i].holders[ti].refs = total;
     } else {
-        regions[i].holders[ti] = MemHolder { tid: to, refs: total, ..MemHolder::empty() };
+        regions[i].holders[ti] = MemHolder { key: to, proc: to_tid, refs: total, ..MemHolder::empty() };
     }
     // A pipe's ends go with the references (counted once per holding task).
     ends_merge_locked(&mut regions[i], sender.ends, ti);
@@ -3445,8 +3489,8 @@ fn pipe_header(region: &MemObj) -> Option<azos_bytepipe::Header> {
     unsafe { azos_bytepipe::Header::at(va) }
 }
 
-fn holder_index(region: &MemObj, tid: u32) -> Option<usize> {
-    (0..MAX_MEMOBJ_HOLDERS).find(|&k| region.holders[k].refs > 0 && region.holders[k].tid == tid)
+fn holder_index(region: &MemObj, key: u32) -> Option<usize> {
+    (0..MAX_MEMOBJ_HOLDERS).find(|&k| region.holders[k].refs > 0 && region.holders[k].key == key)
 }
 
 /// Give up the `bits` of `holder` on `region` (`r` its reference), counted and
@@ -3512,9 +3556,10 @@ fn ends_merge_locked(region: &mut MemObj, from: u8, ti: usize) {
 /// Nothing is counted: `BytePipe::init` writes the creator's one reader and
 /// one writer itself.
 pub fn pipe_creator_ends(tid: u32, r: u32) {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     if let Ok(i) = live_index(&regions, r) {
-        if let Some(hi) = holder_index(&regions[i], tid) {
+        if let Some(hi) = holder_index(&regions[i], key) {
             regions[i].holders[hi].ends = PIPE_END_READ | PIPE_END_WRITE;
         }
     }
@@ -3525,9 +3570,10 @@ pub fn pipe_creator_ends(tid: u32, r: u32) {
 /// not hold are counted. `Closed` if `tid` holds no reference, `Full` if a
 /// count has no room. A region that is no pipe is left alone.
 pub fn memobj_pipe_hold(tid: u32, r: u32, ends: u8) -> Result<(), MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    let hi = holder_index(&regions[i], tid).ok_or(MemObjError::Closed)?;
+    let hi = holder_index(&regions[i], key).ok_or(MemObjError::Closed)?;
     hold_bits_locked(&mut regions[i], hi, ends & (PIPE_END_READ | PIPE_END_WRITE))
 }
 
@@ -3545,11 +3591,12 @@ pub fn memobj_pipe_inherit(parent: u32, child: u32, r: u32) -> Result<(), MemObj
 /// `r`. `BadArg` for no end, or an end `tid` does not hold; the last holder of
 /// an end wakes its peers.
 pub fn memobj_pipe_drop(tid: u32, r: u32, ends: u8) -> Result<(), MemObjError> {
+    let key = holder_key(tid);
     let mut wakes = PipeWakes::new();
     {
         let mut regions = MEMOBJS.lock();
         let i = live_index(&regions, r)?;
-        let hi = holder_index(&regions[i], tid).ok_or(MemObjError::Closed)?;
+        let hi = holder_index(&regions[i], key).ok_or(MemObjError::Closed)?;
         let bits = ends & (PIPE_END_READ | PIPE_END_WRITE);
         if bits == 0 || bits != ends || bits & !regions[i].holders[hi].ends != 0 {
             return Err(MemObjError::BadArg);
@@ -3563,11 +3610,15 @@ pub fn memobj_pipe_drop(tid: u32, r: u32, ends: u8) -> Result<(), MemObjError> {
 /// `tid` lets go of the region `r` altogether (a typed release, a refused
 /// hand-over undone): whatever ends it still holds are given up first.
 pub fn memobj_pipe_drop_all_ref(tid: u32, r: u32) {
+    pipe_drop_all_ref_key(holder_key(tid), r)
+}
+
+fn pipe_drop_all_ref_key(key: u32, r: u32) {
     let mut wakes = PipeWakes::new();
     {
         let mut regions = MEMOBJS.lock();
         let Ok(i) = live_index(&regions, r) else { return };
-        let Some(hi) = holder_index(&regions[i], tid) else { return };
+        let Some(hi) = holder_index(&regions[i], key) else { return };
         let held = regions[i].holders[hi].ends;
         if held != 0 {
             drop_bits_locked(&mut regions[i], r, hi, held, &mut wakes);
@@ -3600,7 +3651,7 @@ pub fn memobj_frames_pin(r: u32, out: &mut [usize]) -> Result<usize, MemObjError
     if region.purge == PurgeState::Purged {
         return Err(MemObjError::Purged);
     }
-    acquire_locked(region, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
+    acquire_locked(region, MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     for (k, slot) in out.iter_mut().enumerate().take(region.page_count) {
         *slot = crate::addr::phys_to_virt(region.frame(k).unwrap_or(0));
     }
@@ -3625,7 +3676,7 @@ pub fn memobj_dma_pin(r: u32) -> Result<(u64, usize), MemObjError> {
     {
         return Err(MemObjError::BadArg);
     }
-    acquire_locked(region, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
+    acquire_locked(region, MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     Ok((region.frame(0).unwrap_or(0) as u64, region.page_count * azos_arch::PAGE_SIZE))
 }
 
@@ -3644,7 +3695,7 @@ pub fn memobj_frames_unpin(r: u32) {
 /// `BrokenPipe` or a free lock instead of waiting for a holder that will not come.
 /// The ring publishes an index only after the bytes are copied, so a lock
 /// opened under a holder killed mid-copy exposes no half-written data.
-fn pipe_drop_all(tid: u32) {
+fn pipe_drop_all(key: u32, tid: u32) {
     // Regions in small batches: the wake table is bounded, the regions are not.
     let mut next = 0usize;
     while next < MAX_MEMOBJS {
@@ -3657,7 +3708,7 @@ fn pipe_drop_all(tid: u32) {
                 if !regions[i].active {
                     continue;
                 }
-                let Some(hi) = holder_index(&regions[i], tid) else { continue };
+                let Some(hi) = holder_index(&regions[i], key) else { continue };
                 let held = regions[i].holders[hi].ends;
                 let r = LAYOUT.pack(i as u32, regions[i].generation);
                 if held != 0 {
@@ -3793,7 +3844,7 @@ pub fn memobj_create_paged(
     }
     let spec = MemSpec { kind: MemKind::Paged, perms, attrs: 0, device_visible: false };
     let st = PagedState { backing, key, first: first_page, size: file_size, dirty: 0, flushing: 0, users: 0, maps: 0 };
-    claim_slot_cow(MEMOBJ_KERNEL_OWNER, &[0usize; MAX_MEMOBJ_PAGES][..pages], &spec, 0, 0, Some(st))
+    claim_slot_cow(MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER, &[0usize; MAX_MEMOBJ_PAGES][..pages], &spec, 0, 0, Some(st))
         .ok_or(MemObjError::NoMem)
 }
 
@@ -4396,13 +4447,14 @@ fn record_purge(key: u32, what: u64, pages: usize) {
 /// holder that only shares the object must not make it droppable under the
 /// others.
 pub fn memobj_set_volatile_ref(tid: u32, r: u32, volatile: bool) -> Result<bool, MemObjError> {
+    let key = holder_key(tid);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let o = &mut regions[i];
     if o.attrs & ATTR_VOLATILE == 0 {
         return Err(MemObjError::BadArg);
     }
-    if o.owner_task != tid {
+    if o.owner_key != key {
         return Err(MemObjError::Cap(CapError::MissingPerms));
     }
     if o.purge == PurgeState::Purged {
@@ -4431,7 +4483,7 @@ pub fn memobj_pin_for_map(r: u32) -> Result<bool, MemObjError> {
     if o.purge == PurgeState::Purged {
         return Err(MemObjError::Purged);
     }
-    acquire_locked(o, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
+    acquire_locked(o, MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     Ok(true)
 }
 
@@ -4443,7 +4495,7 @@ fn purgeable(o: &MemObj, mem_locked: fn(u32) -> bool) -> bool {
     // Canary `memobj-purge-kernel-held-canary`: the kernel's own reference
     // (`memobj_frames_pin`: direct-map addresses of the frames; a guest's RAM)
     // does not stop the purge.
-    let kernel_held = o.holders.iter().any(|h| h.refs > 0 && h.tid == MEMOBJ_KERNEL_OWNER)
+    let kernel_held = o.holders.iter().any(|h| h.refs > 0 && h.key == MEMOBJ_KERNEL_OWNER)
         && !cfg!(feature = "memobj-purge-kernel-held-canary");
     // Canary `memobj-purge-locked-canary`: a `mem = "locked"` Domain's object
     // is taken like any other.
@@ -4559,10 +4611,10 @@ fn pinning_holder(o: &MemObj) -> Option<u32> {
         .iter()
         .find(|h| {
             h.refs > 0
-                && (h.tid == MEMOBJ_KERNEL_OWNER
-                    || ((!cfg!(feature = "object-mapper-pin-canary") || h.tid == o.owner_task) && host().pins_memory(h.tid)))
+                && (h.key == MEMOBJ_KERNEL_OWNER
+                    || ((!cfg!(feature = "object-mapper-pin-canary") || h.key == o.owner_key) && host().pins_memory(h.proc)))
         })
-        .map(|h| h.tid)
+        .map(|h| if h.key == MEMOBJ_KERNEL_OWNER { h.key } else { h.proc })
 }
 
 /// Is nothing in flight on the object that a reclaimer's unmap could miss?
@@ -4848,13 +4900,13 @@ pub fn memobj_holder_pins(tid: u32) -> bool {
 /// The packed reference and page count of the first swappable object at or after
 /// slot `from` that `tid` holds and has a page out or moving, and where to go on.
 pub fn memobj_out_object_of(tid: u32, from: usize) -> Option<(usize, u32, usize)> {
-    out_object(from, |h| h.tid == tid)
+    out_object(from, |h| h.key == holder_key(tid))
 }
 
 /// [`memobj_out_object_of`] for every process of the Domain `key`: what its
 /// lock brings back (`pager::restore_domain_objects`).
 pub fn memobj_out_object_in_domain(key: u32, from: usize) -> Option<(usize, u32, usize)> {
-    out_object(from, |h| host().domain_of(h.tid) == Some(key))
+    out_object(from, |h| h.key == key)
 }
 
 fn out_object(from: usize, holds: impl Fn(&MemHolder) -> bool) -> Option<(usize, u32, usize)> {
@@ -4998,8 +5050,9 @@ pub fn __memobj_set_next_gen_for_tests(i: usize, next_gen: u32) {
 pub fn __memobj_set_refs_for_tests(shm_id: u32, tid: u32, refs: u32) {
     let mut regions = MEMOBJS.lock();
     let region = &mut regions[shm_id as usize];
-    let (idx, _) = holder_slot(region, tid).expect("a holder slot");
-    region.holders[idx] = MemHolder { tid, refs, ..MemHolder::empty() };
+    let key = holder_key(tid);
+    let (idx, _) = holder_slot(region, key).expect("a holder slot");
+    region.holders[idx] = MemHolder { key, proc: tid, refs, ..MemHolder::empty() };
 }
 
 /// A space over `root` for a host test's mapping record.
@@ -5071,6 +5124,106 @@ mod tests {
 
     fn refs(shm_id: u32) -> Option<u32> {
         memobj_info(shm_id).map(|(_, refs, _)| refs)
+    }
+
+    /// Holder rows of `r` that carry a reference.
+    fn rows(r: u32) -> usize {
+        let regions = MEMOBJS.lock();
+        let i = live_index(&regions, r).expect("a live object");
+        regions[i].holders.iter().filter(|h| h.refs > 0).count()
+    }
+
+    /// `thread` is a second thread of `leader`'s Domain until dropped.
+    struct Thread(u32);
+    impl Thread {
+        fn of(thread: u32, leader: u32) -> Self {
+            azos_sched::shim_join_domain(thread, leader);
+            Thread(thread)
+        }
+    }
+    impl Drop for Thread {
+        fn drop(&mut self) {
+            azos_sched::shim_join_domain(self.0, 0);
+        }
+    }
+
+    /// **Two threads of one Domain are one holder.** B is a thread of A's
+    /// Domain: its acquire joins A's row, so the object has one row with two
+    /// references, and the holder is the Domain, not either thread.
+    ///
+    /// **Canary.** `memobj-holder-per-thread-canary`: holders are keyed by the
+    /// thread again, so B takes a row of its own.
+    #[test]
+    fn two_threads_of_one_domain_hold_one_row() {
+        let _g = setup();
+        let r = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+        let _t = Thread::of(B, A);
+        assert_eq!(memobj_acquire_ref(B, r).map(|(n, _)| n), Ok(1));
+        assert_eq!(rows(r), 1, "one Domain, one holder row");
+        assert_eq!(refs(LAYOUT.idx(r)), Some(2));
+        let key = holder_key(A);
+        assert_eq!(holder_key(B), key, "the thread names its Domain");
+        assert_eq!(memobj_owner(LAYOUT.idx(r)), Some(key), "the Domain owns it");
+        drop(_t);
+        memobj_release_all(A);
+        assert_eq!(refs(LAYOUT.idx(r)), None, "the last member took the references with it");
+    }
+
+    /// **A thread's exit keeps the Domain's references.** The exit hook runs for
+    /// every thread; B leaves while A is still in the Domain, and A's reference
+    /// and the object are still there. The leader's exit, alone, releases them.
+    ///
+    /// **Canary.** The guard in `memobj_release_all` dropped: B's exit gives the
+    /// Domain's references back (see `memobj-release-at-thread-exit-canary`).
+    #[test]
+    fn a_threads_exit_keeps_the_domains_reference() {
+        let _g = setup();
+        let r = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+        let t = Thread::of(B, A);
+        memobj_acquire_ref(B, r).expect("acquire");
+        memobj_release_all(B);
+        assert_eq!(refs(LAYOUT.idx(r)), Some(2), "a thread's exit released the Domain's references");
+        drop(t);
+        memobj_release_all(A);
+        assert_eq!(refs(LAYOUT.idx(r)), None);
+    }
+
+    /// **The MOVE receiver is a Domain.** C moves to a thread D of B's Domain;
+    /// the owner is B's Domain, and a MOVE from B to D is no move at all (one
+    /// Domain).
+    ///
+    /// **Canary.** `memobj-holder-per-thread-canary`: B and D are two holders,
+    /// so the second MOVE goes through.
+    #[test]
+    fn the_move_receiver_is_the_domain() {
+        let _g = setup();
+        let r = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+        let t = Thread::of(C, B);
+        assert!(memobj_move(A, C, r).expect("move").transferred);
+        assert_eq!(memobj_owner(LAYOUT.idx(r)), Some(holder_key(B)), "the receiver's Domain owns it");
+        assert_eq!(memobj_move(B, C, r).err(), Some(MemObjError::BadArg), "B and C are one Domain");
+        assert_eq!(rows(r), 1);
+        drop(t);
+        memobj_release_all(B);
+        assert_eq!(refs(LAYOUT.idx(r)), None);
+    }
+
+    /// **The quota is the Domain's.** A's Domain fills its quota; its thread B
+    /// cannot make one more, and another Domain still can.
+    ///
+    /// **Canary.** `memobj-holder-per-thread-canary`: B is a fresh owner with a
+    /// quota of its own.
+    #[test]
+    fn the_object_quota_is_the_domains() {
+        let _g = setup();
+        let t = Thread::of(B, A);
+        let made: Vec<u32> = (0..MAX_MEMOBJS_PER_DOMAIN).map(|_| memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("under quota")).collect();
+        assert!(memobj_create_ref(B, 1, MemPerms::ReadWrite).is_none(), "a thread of the Domain is over its quota");
+        let other = memobj_create_ref(C, 1, MemPerms::ReadWrite).expect("another Domain has its own");
+        drop(t);
+        memobj_release_all(A);
+        memobj_release_all(C);
+        assert_eq!((made.len(), refs(LAYOUT.idx(other))), (MAX_MEMOBJS_PER_DOMAIN, None));
     }
 
     /// **OVSwrap review F5: the notify word is read with its page pinned.**
@@ -5294,7 +5447,7 @@ mod tests {
                 continue;
             }
             for h in region.holders.iter() {
-                if h.refs == 0 || h.tid != tid || h.map_va == 0 {
+                if h.refs == 0 || h.key != holder_key(tid) || h.map_va == 0 {
                     continue;
                 }
                 let span = h.map_pages.min(region.page_count) * page;
@@ -5688,7 +5841,7 @@ mod tests {
         let r = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
         assert_eq!(memobj_note_mapping_ref(A, r, sp(0x1000), VA, 1, MapAccess::RW), Ok(true));
         let kept = |want_hit: bool| {
-            MEMOBJS.lock_irqsave().resolved.iter().flatten().any(|e| e.tid == A && e.hit.is_some() == want_hit)
+            MEMOBJS.lock_irqsave().resolved.iter().flatten().any(|e| e.key == holder_key(A) && e.hit.is_some() == want_hit)
         };
         for _ in 0..2 {
             assert!(memobj_resolve_mapped(A, VA).is_some());
@@ -5714,7 +5867,7 @@ mod tests {
         let ways = azos_limits::MEMOBJ_RESOLVE_WAYS as u32;
         // Outside every mapping: each answer fills its process's entry.
         const VA: usize = 0x4000_0000;
-        let kept = |t: u32| MEMOBJS.lock().resolved.iter().flatten().any(|e| e.tid == t);
+        let kept = |t: u32| MEMOBJS.lock().resolved.iter().flatten().any(|e| e.key == holder_key(t));
         for t in A..A + ways {
             assert_eq!(memobj_resolve_mapped(t, VA), None);
         }
@@ -6068,14 +6221,14 @@ mod tests {
     fn a_create_over_quota_allocates_nothing_and_leaks_nothing() {
         let _g = setup();
         let mut first = 0usize;
-        for k in 0..MAX_MEMOBJS_PER_TASK {
+        for k in 0..MAX_MEMOBJS_PER_DOMAIN {
             let r = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("under quota");
             if k == 0 {
                 first = memobj_page_phys_ref(r, 0).expect("live").expect("page 0");
             }
         }
         let held = azos_mm::shim_pages_in_use();
-        assert_eq!(held, MAX_MEMOBJS_PER_TASK);
+        assert_eq!(held, MAX_MEMOBJS_PER_DOMAIN);
         assert_eq!(memobj_create_ref(A, 4, MemPerms::ReadWrite), None, "over quota");
         assert_eq!(azos_mm::shim_pages_in_use(), held, "pages leaked on a quota refusal");
         let page = azos_arch::PAGE_SIZE;
@@ -6207,7 +6360,7 @@ mod tests {
         let cap = memobj_create_cap(A, 3, &spec).expect("create");
         let r = cap_store::get(A, cap, CapPerms::READ).unwrap();
         let d = memobj_describe_ref(r).unwrap();
-        assert_eq!((d.kind, d.page_count, d.attrs, d.owner_task), (MemKind::Anon, 3, ATTR_SWAPPABLE, A));
+        assert_eq!((d.kind, d.page_count, d.attrs, d.owner_key), (MemKind::Anon, 3, ATTR_SWAPPABLE, holder_key(A)));
         assert_ne!(d.charge_key, 0, "an owned object is charged to a Domain");
         assert_eq!(azos_sched::shim_charged(A), 3);
         assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 3, MapAccess::RW), Ok(true));
@@ -6223,7 +6376,7 @@ mod tests {
         // Contig, kernel-owned: not charged, one run.
         let (kr, base) = memobj_create_kernel(4, &MemSpec::contig(MemPerms::ReadWrite, true)).expect("contig");
         let kd = memobj_describe_ref(kr).unwrap();
-        assert_eq!((kd.kind, kd.charge_key, kd.owner_task), (MemKind::Contig, 0, MEMOBJ_KERNEL_OWNER));
+        assert_eq!((kd.kind, kd.charge_key, kd.owner_key), (MemKind::Contig, 0, MEMOBJ_KERNEL_OWNER));
         assert!(kd.device_visible);
         let page = azos_arch::PAGE_SIZE;
         for i in 0..4 {
@@ -6258,7 +6411,7 @@ mod tests {
         let v = memobj_create_kernel_view(kr, 2, 2, MemPerms::ReadOnly).expect("a view of the last two pages");
         assert_eq!(azos_mm::shim_pages_in_use(), before, "the view takes no frame");
         let d = memobj_describe_ref(v).unwrap();
-        assert_eq!((d.kind, d.perms, d.page_count, d.owner_task, d.charge_key, d.cow_shared), (MemKind::Contig, MemPerms::ReadOnly, 2, MEMOBJ_KERNEL_OWNER, 0, 0));
+        assert_eq!((d.kind, d.perms, d.page_count, d.owner_key, d.charge_key, d.cow_shared), (MemKind::Contig, MemPerms::ReadOnly, 2, MEMOBJ_KERNEL_OWNER, 0, 0));
         let page = azos_arch::PAGE_SIZE;
         for i in 0..2 {
             assert_eq!(memobj_page_phys_ref(v, i), Ok(Some(base + (2 + i) * page)), "page {i} is the object's page {}", 2 + i);
@@ -7619,7 +7772,7 @@ mod tests {
     /// memory takes the attribute; an object without it, and a task that only
     /// shares the object, cannot be made volatile. A fresh object is Held.
     ///
-    /// **Canary (by hand).** Dropping the `owner_task` test in
+    /// **Canary (by hand).** Dropping the `owner_key` test in
     /// `memobj_set_volatile_ref`: the sharer's refusal goes red.
     #[test]
     fn a_volatile_object_is_toggled_by_its_owner_only() {

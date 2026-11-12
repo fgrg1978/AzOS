@@ -351,7 +351,7 @@ fn shm_refs(idx: u32) -> Option<u32> {
 /// runs out.** The capability is the task's only name for those references and
 /// the release revokes it: a reference left behind stays booked to the task,
 /// unnameable, until the task exits. Each loop runs past `MAX_MEMOBJS`. The
-/// per-task share (`MAX_MEMOBJS_PER_TASK`, 8) counts the regions a task
+/// per-task share (`MAX_MEMOBJS_PER_DOMAIN`, 8) counts the regions a task
 /// still has booked, so a release that leaves one reference behind turns the
 /// ninth create into `NoMemory`; the reference count read after each release
 /// shows it on the first round.
@@ -1513,7 +1513,7 @@ fn every_record_of_a_moved_mapping_is_dropped_by_the_senders_next_look() {
 
     become_task(a, pt_a);
     let space = azos_sched::shim_space(pt_a);
-    let moves = azos_mm::pager::MAPPINGS_PER_SPACE.min(azos_ipc::memobj::MAX_MEMOBJS_PER_TASK);
+    let moves = azos_mm::pager::MAPPINGS_PER_SPACE.min(azos_ipc::memobj::MAX_MEMOBJS_PER_DOMAIN);
     assert!(moves >= 8, "fewer MOVEs than the old table had rows");
     let mut caps = Vec::new();
     for k in 0..moves {
@@ -1948,7 +1948,7 @@ fn a_space_maps_as_many_objects_as_it_has_records_and_ends_without_freeing_them(
     let _s = Scene::new(&[a]);
     let pt = ring3(a, SLOT_A);
     let space = azos_sched::shim_space(pt);
-    let objs = (azos_mm::pager::MAPPINGS_PER_SPACE - 1).min(azos_ipc::memobj::MAX_MEMOBJS_PER_TASK);
+    let objs = (azos_mm::pager::MAPPINGS_PER_SPACE - 1).min(azos_ipc::memobj::MAX_MEMOBJS_PER_DOMAIN);
     let mut vas = Vec::new();
     for k in 0..objs {
         let h = handle(sys_shm_create_typed(1, 1));
