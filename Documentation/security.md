@@ -1129,6 +1129,10 @@ refused whatever its nonce) only when both its epoch and the highest one
 answered for that peer carry the bit; otherwise it is judged against the
 nonces answered in the last four epochs of that peer, so a boot whose count was
 not durable is still answered and does not block the next counted one.
+A torn boot count is not restarted: the device keeps no count from then on,
+and its peers judge each boot within its own epoch. A reflash that clears the
+device sector restarts the count at 1, and every peer that answered a higher
+count refuses that node's Hellos until the peer itself reboots.
 Before the key agreement a Hello costs a few comparisons; key agreements that
 fail share a budget of four per `rto` over every peer, so a host on the link
 that sends a few forged Hellos per `rto` delays every peer's handshake (each
