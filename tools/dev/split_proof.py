@@ -122,6 +122,8 @@ def symbols(elf, module):
         if len(f) < 4 or not re.fullmatch(r"[0-9a-fA-F]+", f[1]):
             continue
         name = f[3]
+        if name.startswith(".L"):
+            continue
         for seg in (module or "").split(","):
             if seg:
                 name = name.replace("::%s::" % seg, "::")
