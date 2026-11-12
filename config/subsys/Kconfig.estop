@@ -105,11 +105,13 @@ config ESTOP_INGRESS_UDP
       ESTOP_INGRESS_UDP_PORT to the ingress, after the IP header and UDP
       checksum checks and before the socket table
       (crates/net/stack/src/udp.rs). An IP-routed station can then reach the
-      robot, at a price: IP input, fragment reassembly and ARP are in the
+      robot, at a price: IP input and ARP are in the
       path of the stop, which the raw Ethernet transport keeps out. The tag
       is end to end, so a router or a relay cannot forge a frame. STATUS
       goes to 255.255.255.255 until a frame's tag verified, then to its
-      sender's address and port.
+      sender's address and port. IP fragments are dropped, not reassembled;
+      the packet filter runs before the port, so a filter rule can drop the
+      stop (it can only take the remote stop away, never forge one).
 
       Cost: one port compare per datagram. Off: the port is an ordinary one.
 
