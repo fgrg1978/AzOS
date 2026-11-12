@@ -141,9 +141,12 @@ pub trait Host {
     /// Put one event word into the ring; `false` when it is full (the host
     /// also counts the drop in the ring).
     fn push(&mut self, ring: &Ring, word: u64) -> bool;
-    /// The ring will not be written again: say so in it and give the region
-    /// back.
+    /// The ring will not be written again: say so in it.
     fn close_ring(&mut self, ring: &Ring);
+    /// Take back what was lent from the ring (the holder's copy is revoked, so
+    /// its mapping goes and its frame is no longer charged to this server's
+    /// Domain), unmap it here and give the region back.
+    fn revoke_ring(&mut self, ring: &Ring);
     /// Derive the warrant of `generation` from the server's own endpoint: the
     /// handle, or `None` when the capability cannot be made.
     fn derive_warrant(&mut self, generation: u32) -> Option<u32>;
@@ -209,6 +212,12 @@ pub struct Service<H: Host> {
     /// taken it since: no other caller is granted it.
     pending: bool,
     holder: Option<Holder>,
+    /// A ring made ahead for the trusted surface's grant, which opens the
+    /// gate after the Secure Attention Key: a plain caller never takes it, so
+    /// memory the plain callers used up does not keep the gate closed.
+    spare: Option<Ring>,
+    /// [`Service::attach`] ran: the reserve is kept.
+    reserving: bool,
     grants: u32,
     /// Bit `i` of [`HELD`] is down.
     held: u16,
@@ -231,6 +240,8 @@ impl<H: Host> Service<H> {
             gated,
             pending: false,
             holder: None,
+            spare: None,
+            reserving: false,
             grants: 0,
             held: 0,
             swallowing: false,
@@ -253,6 +264,8 @@ impl<H: Host> Service<H> {
         self.host.set_focus(0);
         while self.host.pop().is_some() {}
         self.drops_seen = self.host.stream_drops();
+        self.reserving = true;
+        self.restock();
     }
 
     /// Is the Secure Attention Key's gate closed: only the trusted surface may
@@ -313,7 +326,24 @@ impl<H: Host> Service<H> {
     /// A former holder: revoke its warrant, close and give back its ring.
     fn retire(&mut self, h: Holder) {
         self.host.revoke(h.warrant);
-        self.host.close_ring(&h.ring);
+        self.retire_ring(&h.ring);
+    }
+
+    /// A ring nobody will be delivered to again. The holder's copy is revoked
+    /// with the warrant's: a ring a client kept would stay charged to this
+    /// server's Domain, and a client that took the focus in a loop would leave
+    /// it no frame for the next grant, the trusted surface's included.
+    fn retire_ring(&mut self, ring: &Ring) {
+        self.host.close_ring(ring);
+        #[cfg(not(feature = "canary-ring-not-revoked"))]
+        self.host.revoke_ring(ring);
+    }
+
+    /// Keep one ring in reserve for the trusted surface.
+    fn restock(&mut self) {
+        if self.reserving && self.spare.is_none() {
+            self.spare = self.host.make_ring();
+        }
     }
 
     /// Hand the holder one event; a full ring loses it.
@@ -424,11 +454,14 @@ impl<H: Host> Input for Service<H> {
             return Out::err(outcome::DENIED);
         }
         // The new grant is made whole before the old one is touched.
-        let Some(ring) = self.host.make_ring() else { return Out::err(outcome::BUSY) };
+        let made = self.host.make_ring();
+        #[cfg(not(feature = "canary-no-spare-ring"))]
+        let made = made.or_else(|| if trusted { self.spare.take() } else { None });
+        let Some(ring) = made else { return Out::err(outcome::BUSY) };
         let generation = self.grants.wrapping_add(1) & !input::WARRANT_BADGE;
         let generation = if generation == 0 { 1 } else { generation };
         let Some(warrant) = self.host.derive_warrant(generation) else {
-            self.host.close_ring(&ring);
+            self.retire_ring(&ring);
             return Out::err(outcome::BUSY);
         };
         self.grants = generation;
@@ -459,6 +492,7 @@ impl<H: Host> Input for Service<H> {
             }
         }
         self.record(from, generation, reason::MOVED);
+        self.restock();
         Out::ok(FocusLease {
             generation,
             warrant: Lent::dup(warrant, WARRANT_RIGHTS.bits() as u16),

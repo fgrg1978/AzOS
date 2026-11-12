@@ -8,6 +8,12 @@ description = "Host-side tests for the Input object: the interface (crates/core/
 
 # Run with:  cd tests/host/inputd-tests && cargo test --release
 
+[features]
+# Canaries: each removes one check of the server and exactly its test must fail
+# (tools/gate/ci_check.sh, rows inputd-tests).
+canary-ring-not-revoked = []
+canary-no-spare-ring = []
+
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }

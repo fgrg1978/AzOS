@@ -332,6 +332,15 @@ static HELD: Single<Held> = Single::new(Held { caps: [0; HELD_MAX], n: 0 });
 /// Create a region of `bytes`, map it and say its capability and address:
 /// the capability is what the kernel is handed, the address what this task
 /// reads and writes. Not recorded: the caller gives it back.
+/// Take back a region this server lent (the console ring) and give it up: the
+/// holder's copy is revoked, so its frames stop being charged to this Domain
+/// and a tool that never drops its copy cannot starve the next `create` of its
+/// trap page or NIC region.
+fn revoke_lent(cap: u32) {
+    let r = sys::cap_revoke(cap);
+    let _ = sys::shm_release_typed(if r > 0 { r as u32 } else { cap });
+}
+
 fn make_region(bytes: usize) -> Option<(u32, *mut u8)> {
     let cap = sys::shm_create_typed(bytes.div_ceil(sys::PAGE_SIZE) as u64, sys::SHM_RW);
     if cap <= 0 {
@@ -717,7 +726,7 @@ impl Host for Monitor<'_> {
                 retire(r);
             }
             if let Some(c) = g.console.take() {
-                let _ = sys::shm_release_typed(c);
+                revoke_lent(c);
             }
         }
         let freed = teardown(&mut self.vm, &mut self.vcpus, self.row_cpus, self.port);
@@ -745,7 +754,7 @@ impl Host for Monitor<'_> {
         // The ring the last tool held is closed and not written any more:
         // give it back.
         if let Some(old) = g.console.replace(cap) {
-            let _ = sys::shm_release_typed(old);
+            revoke_lent(old);
         }
         Ok(cap)
     }

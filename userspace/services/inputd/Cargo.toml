@@ -16,6 +16,11 @@ azos_input_wire = { path = "../../../crates/drivers/input/wire" }
 azos_limits = { path = "../../../crates/core/limits" }
 azos_srv = { path = "../../../userspace/lib/srv", features = ["libsys"] }
 
+[features]
+# Canaries of tests/host/inputd-tests: each removes one check.
+canary-ring-not-revoked = []
+canary-no-spare-ring = []
+
 [profile.release]
 opt-level = "s"
 lto = true

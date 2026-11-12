@@ -12868,6 +12868,12 @@ host_job host_canary_row "compositor: read-only window canary" compositor-tests 
     a_window_the_server_cannot_write_is_refused_at_the_attach
 host_job host_canary_row "compositor: lock unwind canary" compositor-tests canary-lock-leaks-on-unwind \
     a_thread_that_unwinds_holding_the_lock_does_not_wedge_the_others
+# The input server's rings (tests/host/inputd-tests): a ring lent to a holder is
+# revoked with its grant, and the trusted surface's grant has a ring in reserve.
+host_job host_canary_row "inputd: ring revoke canary" inputd-tests canary-ring-not-revoked \
+    a_client_that_hoards_its_rings_cannot_exhaust_the_servers
+host_job host_canary_row "inputd: gate reserve canary" inputd-tests canary-no-spare-ring \
+    the_trusted_surface_can_open_the_gate_when_the_plain_callers_took_every_frame
 # The storage-delete and network-egress envelopes (crates/core/actuation/src/effect_gate.rs
 # KIND_STORAGE_DELETE / KIND_NET_EGRESS; Documentation/effects.md): the suites
 # hold the refusal and its record, each canary removes the check (the gate is

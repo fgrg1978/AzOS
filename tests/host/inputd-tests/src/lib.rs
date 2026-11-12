@@ -35,6 +35,8 @@ mod inputd {
         words: Vec<u64>,
         cap: usize,
         closed: bool,
+        /// The holder's copy was revoked and the region given back.
+        revoked: bool,
         drops: u32,
     }
 
@@ -47,6 +49,8 @@ mod inputd {
         rings: Vec<FakeRing>,
         /// Slots of the rings made from now on.
         ring_cap: usize,
+        /// Rings that may be live at once (0: no limit), as the Domain's frames allow.
+        ring_limit: usize,
         /// Refuse the next ring / warrant.
         no_ring: bool,
         no_warrant: bool,
@@ -78,7 +82,8 @@ mod inputd {
         }
         fn make_ring(&mut self) -> Option<Ring> {
             let mut w = self.0.borrow_mut();
-            if w.no_ring {
+            // The Domain's frames: a ring is charged until nobody holds a copy.
+            if w.no_ring || (w.ring_limit != 0 && w.rings.iter().filter(|r| !r.revoked).count() >= w.ring_limit) {
                 return None;
             }
             let cap = w.ring_cap;
@@ -99,6 +104,9 @@ mod inputd {
         }
         fn close_ring(&mut self, ring: &Ring) {
             self.0.borrow_mut().rings[(ring.handle - RING_HANDLE0) as usize].closed = true;
+        }
+        fn revoke_ring(&mut self, ring: &Ring) {
+            self.0.borrow_mut().rings[(ring.handle - RING_HANDLE0) as usize].revoked = true;
         }
         fn derive_warrant(&mut self, generation: u32) -> Option<u32> {
             let mut w = self.0.borrow_mut();
@@ -722,7 +730,8 @@ mod inputd {
         l.svc.borrow_mut().attach();
         InputClient::new(&l).take_focus().unwrap();
         pump(&l);
-        assert_eq!(w.ring(0), []);
+        // Ring 0 is the reserve `attach` made; ring 1 is the holder's.
+        assert_eq!(w.ring(1), []);
         assert_eq!(InputClient::new(&l).status().unwrap().value.lost, 0);
     }
 
@@ -863,5 +872,57 @@ mod inputd {
         *l.badge.borrow_mut() = TRUSTED_BADGE;
         let t2 = InputClient::new(&l).take_focus().unwrap().value.generation;
         assert_eq!(w.word(), t2);
+    }
+
+    /// **A ring lent to a client does not outlive its grant.** A client that
+    /// takes the focus in a loop and never drops the ring each lease carries
+    /// would, if the server only gave back its own handle, keep one frame of
+    /// the server's Domain per grant until none was left. Every retired ring is
+    /// revoked (the model counts a ring live until then, and the test never
+    /// drops the holder's copy), so a hundred grants from one caller stay inside
+    /// a Domain that holds four rings, and the last one still succeeds.
+    ///
+    /// **Canary.** Skip the revoke of the ring in `retire_ring`: the live rings
+    /// reach the limit and a grant is refused `BUSY`.
+    #[test]
+    fn a_client_that_hoards_its_rings_cannot_exhaust_the_servers() {
+        let w = Fake::default();
+        w.0.borrow_mut().ring_limit = 4;
+        let l = lp(&w);
+        l.svc.borrow_mut().attach();
+        let mut c = InputClient::new(&l);
+        for i in 0..100 {
+            let r = c.take_focus().unwrap();
+            assert!(r.is_ok(), "grant {i}: {}", r.code);
+        }
+        let live = w.0.borrow().rings.iter().filter(|r| !r.revoked).count();
+        assert!(live <= 3, "the holder's, the reserve and at most the one being replaced: {live}");
+        assert_eq!(l.svc.borrow().holder(), 100);
+    }
+
+    /// **The gate can always be opened.** With every frame the plain callers
+    /// could take gone, a plain grant is refused `BUSY` and the trusted
+    /// surface's still succeeds, from the ring made ahead when the server
+    /// started: the Secure Attention Key's gate cannot be starved shut.
+    ///
+    /// **Canary.** Do not fall back on the reserve for the trusted caller: its
+    /// grant is refused `BUSY` and the gate stays closed.
+    #[test]
+    fn the_trusted_surface_can_open_the_gate_when_the_plain_callers_took_every_frame() {
+        let w = Fake::default();
+        let l = lp(&w);
+        l.svc.borrow_mut().attach();
+        w.send(&[CTRL, ALT, DEL]);
+        pump(&l);
+        assert!(l.svc.borrow().pending());
+        w.0.borrow_mut().no_ring = true;
+        *l.badge.borrow_mut() = 3;
+        assert_eq!(InputClient::new(&l).take_focus().unwrap().code, outcome::DENIED, "the gate is closed to a plain caller");
+        *l.badge.borrow_mut() = TRUSTED_BADGE;
+        let r = InputClient::new(&l).take_focus().unwrap();
+        assert!(r.is_ok(), "the reserve opens the gate: {}", r.code);
+        assert!(!l.svc.borrow().pending());
+        *l.badge.borrow_mut() = 3;
+        assert_eq!(InputClient::new(&l).take_focus().unwrap().code, outcome::BUSY, "a plain caller has no reserve");
     }
 }

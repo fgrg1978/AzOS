@@ -115,9 +115,15 @@ impl Host for Sys {
 
     fn close_ring(&mut self, ring: &Ring) {
         EventRing::close(ring.base);
-        // Unmaps it here and gives the handle back: what was lent from it goes
-        // with it, and the holder's mapping of the page reads the close word.
-        let _ = sys::shm_release_typed(ring.handle);
+    }
+
+    fn revoke_ring(&mut self, ring: &Ring) {
+        // The holder's copy goes with everything derived from the handle, as a
+        // warrant's does: the ring is charged to this Domain for as long as any
+        // copy lives, so a copy the holder keeps must not outlive its grant.
+        // The replacement handle is the one given back.
+        let r = sys::cap_revoke(ring.handle);
+        let _ = sys::shm_release_typed(if r > 0 { r as u32 } else { ring.handle });
     }
 
     fn derive_warrant(&mut self, generation: u32) -> Option<u32> {
