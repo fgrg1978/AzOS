@@ -62,6 +62,8 @@ fork-revoke-canary = []
 stamped-move-canary = []
 # Pulled-in source declares it (cap_store.rs cell source); only the kernel uses it.
 cap-table-cross-type-canary = []
+# Gate canary (ipc-tests `port`): SYS_CAP_CLOSE of the last READ handle raises no capability event (`cap_store::close`), so a port binding made through it stays.
+cap-close-no-event-canary = []
 # Declared for the pulled `cap_store.rs`.
 msi-arrival-canary = []
 # Host canary (tests/host/ipc-tests): a domain with a live msi binding and no slot capability may take device registers.

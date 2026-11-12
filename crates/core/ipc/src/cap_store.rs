@@ -1654,6 +1654,46 @@ pub fn delete_moved(tid: u32, handle: CapHandle) -> bool {
     cleared
 }
 
+/// What [`close`] let go: the slot's rights and resource, and whether it was
+/// the table's last `READ` capability to that object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closed {
+    pub perms: crate::cap::CapPerms,
+    pub resource: u32,
+    pub last_read: bool,
+}
+
+/// `SYS_CAP_CLOSE` of a slot that releases nothing but itself: the capability
+/// `handle` names in `tid`'s table, which must be of `kind`, is deleted (a copy
+/// made from it stays: a delete is not a revoke). When it was the table's last
+/// `READ` capability to its object, the deletion is told as a revocation
+/// ([`CapEvent::Revoked`]), so what was bound through the table's `READ` on the
+/// object (a port's source) goes with it. `None`, nothing changed, for a slot
+/// that is not live or not of `kind`.
+///
+/// Canary `cap-close-no-event-canary`: no event, the bindings stay.
+pub fn close(tid: u32, handle: CapHandle, kind: crate::cap::CapType) -> Option<Closed> {
+    let (idx, table) = loop {
+        let (idx, owner) = slot_owner(tid)?;
+        let table = CAP_TABLES[idx].lock();
+        if still_owned(idx, owner) {
+            break (idx, table);
+        }
+    };
+    let (k, perms, resource) = table.peek_stored(handle)?;
+    if k != kind || !table.delete_raw(handle) {
+        return None;
+    }
+    let read = crate::cap::CapPerms::READ;
+    let last_read = perms.contains(read) && !table.holds_ref(kind, resource, read);
+    if last_read && !cfg!(feature = "cap-close-no-event-canary") {
+        cap_event(CapEvent::Revoked { slot: idx, kind, perms, resource });
+    }
+    drop(table);
+    notices();
+    Some(Closed { perms, resource, last_read })
+}
+
 /// Revoke every capability of `kind` whose packed resource names index `idx`,
 /// walking every per-task table by index. Returns how many were revoked.
 ///

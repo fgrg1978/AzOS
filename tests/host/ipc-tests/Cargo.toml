@@ -48,6 +48,8 @@ calls-any-binder-canary = []
 io-ring-exit-keeps-charge-canary = []
 # Pulled-in source declares it (cap_store.rs `cell_source`); the cfg is kernel-only.
 cap-table-cross-type-canary = []
+# Gate canary (ipc-tests `port`): SYS_CAP_CLOSE of the last READ handle raises no capability event (`cap_store::close`), so a port binding made through it stays.
+cap-close-no-event-canary = []
 # Pulled-in source declares it (cap_store.rs `grant_like`); only cap-tests uses it.
 fork-revoke-canary = []
 # Named by cap_store.rs (included): see cap-tests.

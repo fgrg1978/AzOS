@@ -1979,21 +1979,12 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
 /// Serving is stamped on one thread (the image's main one): a close from
 /// another thread of the image releases the slot and leaves the role.
 fn close_endpoint(raw: azos_abi::cap::CapHandle) -> i64 {
-    use azos_abi::cap::CapPerms;
     use azos_abi::error::Errno;
     let tid = azos_sched::current_task_tid();
     // The slot is read, and removed, under the one table lock; the endpoint
     // pool is touched after it (`endpoint_create_cap`: never under a table
     // lock).
-    let closed = azos_ipc::cap_store::with_table(tid, |t| {
-        let (kind, perms, r) = t.peek_stored(raw)?;
-        if kind != ty::ENDPOINT || !t.delete_raw(raw) {
-            return None;
-        }
-        let last_server = perms.contains(CapPerms::READ) && !t.holds_packed_ref(ty::ENDPOINT, r, CapPerms::READ);
-        Some((r, last_server))
-    })
-    .flatten();
+    let closed = azos_ipc::cap_store::close(tid, raw, ty::ENDPOINT).map(|c| (c.resource, c.last_read));
     match closed {
         Some((r, last_server)) => {
             if last_server {

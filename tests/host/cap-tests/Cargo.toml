@@ -38,6 +38,8 @@ azos_sched = { path = "shims/sched", package = "cap_test_sched" }
 reserved-subtree-canary = []
 # Pulled-in source declares it (cap_store.rs `cell_source`); the cfg is kernel-only.
 cap-table-cross-type-canary = []
+# Gate canary (ipc-tests `port`): SYS_CAP_CLOSE of the last READ handle raises no capability event (`cap_store::close`), so a port binding made through it stays.
+cap-close-no-event-canary = []
 # Declared for the pulled `cap_store.rs`.
 msi-arrival-canary = []
 # Host canary (tests/host/ipc-tests): a domain with a live msi binding and no slot capability may take device registers.

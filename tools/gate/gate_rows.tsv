@@ -958,6 +958,7 @@ domain death: port slot, DOMAIN_DEATH_NOTICE on	n1	crates/core/ipc/** crates/cor
 domain death: port slot, DOMAIN_DEATH_NOTICE off	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/**
 domain death: queued notice canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/**
 domain death: binding survives revoke canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/**
+domain death: binding survives close canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**
 domain death: PORT_BIND source, DOMAIN_DEATH_NOTICE on	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** userspace/** crates/core/abi/** crates/core/syscall/** crates/core/libsys/** sdk/targets/**
 domain death: PORT_BIND source, DOMAIN_DEATH_NOTICE off	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** userspace/** crates/core/abi/** crates/core/syscall/** crates/core/libsys/** sdk/targets/**
 domain death: PORT_BIND source, DOMAIN_CAP off	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** userspace/** crates/core/abi/** crates/core/syscall/** crates/core/libsys/** sdk/targets/** crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**

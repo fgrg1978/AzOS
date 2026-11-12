@@ -4069,7 +4069,14 @@ impl CapTable {
         if !objref::is_packed_kind(kind) {
             return false;
         }
-        // A packed kind is never Null, so a kind match is an occupied slot.
+        self.holds_ref(kind, r, need)
+    }
+
+    /// [`holds_packed_ref`](Self::holds_packed_ref) for any kind that is not
+    /// Null: does a usable capability of `kind` to resource `r` with `need`
+    /// remain in this table?
+    pub fn holds_ref(&self, kind: CapType, r: u32, need: CapPerms) -> bool {
+        // A kind that is not Null matches an occupied slot only.
         let revoking = revocation_in_flight();
         self.live().iter().enumerate().any(|(i, c)| {
             let w = c.word();

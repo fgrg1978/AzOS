@@ -3341,4 +3341,42 @@ mod tests {
         assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "nobody is told what nobody watches");
         assert_eq!(DOMAIN_BOUND.load(Ordering::Relaxed), before, "and the count is exact");
     }
+
+    /// `SYS_CAP_CLOSE` of the table's last `READ` handle to a Domain drops the
+    /// binding made through the table, as a revoke does; closing one of two
+    /// handles keeps it. The same close of an endpoint's last `READ`
+    /// capability drops the endpoint's binding.
+    ///
+    /// **Canary.** `cap-close-no-event-canary`: the close raises no event and
+    /// the Domain's end still reaches the port.
+    #[test]
+    fn closing_the_last_read_handle_drops_the_binding_made_through_it() {
+        use crate::cap::targets::{Domain as DomTarget, Endpoint as EpTarget};
+        let _g = setup();
+        fresh_tables();
+        cap_store::set_cap_event_hook(port_cap_event);
+        const DOM: u32 = 0x000A_0002;
+        let before = DOMAIN_BOUND.load(Ordering::Relaxed);
+        let r = port_create_ref(A as usize).expect("create");
+        let slot_a = cap_store::table_slot(A).expect("A's table");
+        let one: Cap<DomTarget> = cap_store::grant(A, CapPerms::RW, DOM).expect("grant");
+        let two: Cap<DomTarget> = cap_store::grant(A, CapPerms::READ, DOM).expect("grant");
+        port_bind_domain(r, DOM, one.raw().as_raw(), 0xD, Some(slot_a)).unwrap();
+        let closed = cap_store::close(A, one.raw(), ty::DOMAIN).expect("a live handle");
+        assert!(!closed.last_read, "another READ handle remains");
+        assert_eq!(DOMAIN_BOUND.load(Ordering::Relaxed), before + 1, "the binding stays with it");
+        assert!(cap_store::close(A, two.raw(), ty::DOMAIN).expect("a live handle").last_read);
+        assert_eq!(cap_store::close(A, two.raw(), ty::DOMAIN), None, "closed once");
+        port_domain_gone(DOM, 4);
+        assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "the closed handle's binding is gone");
+        assert_eq!(DOMAIN_BOUND.load(Ordering::Relaxed), before);
+
+        const EP: PortSourceKind = PortSourceKind::Endpoint(0x0E07);
+        let recv: Cap<EpTarget> = cap_store::grant(A, CapPerms::RW, 0x0E07).expect("grant");
+        let (l, _) = port_bind_object_as(r, EP, recv.raw().as_raw(), 0xE, Some(slot_a)).expect("bind");
+        assert_eq!(cap_store::close(A, recv.raw(), ty::DOMAIN), None, "a close names its kind");
+        assert!(cap_store::close(A, recv.raw(), ty::ENDPOINT).is_some());
+        assert!(!port_link_valid(l, EP), "the endpoint's binding went with its last READ capability");
+        cap_store::set_cap_event_hook(|_| {});
+    }
 }

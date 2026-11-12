@@ -94,15 +94,13 @@ pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
     Ok(key)
 }
 
-/// `SYS_CAP_CLOSE` of a Domain handle: the slot is let go. The Domain itself
-/// is untouched (closing is not stopping), and a handle to a Domain that has
-/// ended is closed like any other.
+/// `SYS_CAP_CLOSE` of a Domain handle: the slot is let go, and with the
+/// table's last `READ` handle to the Domain the port bindings made through it
+/// go too (`cap_store::close`). The Domain itself is untouched (closing is not
+/// stopping), and a handle to a Domain that has ended is closed like any other.
 pub(crate) fn close(raw: CapHandle) -> i64 {
     let tid = azos_sched::current_task_tid();
-    let closed = azos_ipc::cap_store::with_table(tid, |t| {
-        t.peek_stored(raw).is_some_and(|(kind, _, _)| kind == ty::DOMAIN) && t.delete_raw(raw)
-    });
-    if closed == Some(true) {
+    if azos_ipc::cap_store::close(tid, raw, ty::DOMAIN).is_some() {
         return 0;
     }
     crate::handlers::note_typed_denial_for(tid, ty::DOMAIN, CapError::Stale);
