@@ -351,12 +351,6 @@ pub mod status {
 /// no ring-3 holder of `keys` can name the stop key.
 pub const KEY_CONTEXT: &[u8] = b"AZOS-ESTOP-KEY-v1";
 
-/// Is `frame` a STOP by its kind byte? The cheap look a pass takes to judge
-/// stops before the rest of its frames.
-pub fn is_stop(frame: &[u8]) -> bool {
-    frame.len() > OFF_KIND && frame[..2] == MAGIC && frame[OFF_KIND] == KIND_STOP
-}
-
 /// Bytes the serial line keeps between two reads.
 pub const LINE_BYTES: usize = 256;
 
@@ -453,6 +447,52 @@ impl Assembler {
     }
 }
 
+/// What a frame must carry to take a receive slot: the device tag, the boot
+/// id and a counter above the last verified one ([`Ingress::filter`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Filter {
+    pub dev: [u8; 4],
+    pub boot: u32,
+    pub seq_floor: u64,
+}
+
+impl Ingress {
+    /// The checks a frame passes before it takes a slot, as of now.
+    pub fn filter(&self) -> Filter {
+        Filter { dev: self.dev, boot: self.boot, seq_floor: self.seq_floor }
+    }
+}
+
+/// The checks [`Ingress::step`] runs before the tag, alone: magic, version,
+/// kind, exact length, reserved bytes, device tag, boot id, a counter above
+/// the floor. No key, no hash: the transports run it on every frame.
+pub fn prefilter(frame: &[u8], f: &Filter) -> Result<(), Why> {
+    if cfg!(feature = "estop-ingress-no-push-filter-canary") {
+        return Ok(());
+    }
+    let p = parse(frame)?;
+    if p.dev != f.dev {
+        return Err(Why::Device);
+    }
+    if p.boot != f.boot {
+        return Err(Why::Boot);
+    }
+    if p.seq <= f.seq_floor {
+        return Err(Why::Replay);
+    }
+    Ok(())
+}
+
+/// Is `frame` a STOP by its kind byte? The cheap look a pass takes to judge
+/// stops before the rest of its frames.
+pub fn is_stop(frame: &[u8]) -> bool {
+    frame.len() > OFF_KIND && frame[..2] == MAGIC && frame[OFF_KIND] == KIND_STOP
+}
+
+fn seq_of(frame: &[u8]) -> u64 {
+    frame.get(OFF_SEQ..OFF_SEQ + 8).map_or(0, |b| be64(b, 0))
+}
+
 /// One received frame and where it came from (`S`, the transport's own).
 #[derive(Clone, Copy)]
 pub struct Received<S: Copy> {
@@ -462,9 +502,10 @@ pub struct Received<S: Copy> {
 }
 
 impl<S: Copy> Received<S> {
-    /// A slot that holds no frame.
-    pub const fn empty(src: S) -> Self {
-        Self { src, len: 0, buf: [0; RELEASE_LEN] }
+    fn of(src: S, payload: &[u8]) -> Self {
+        let mut r = Self { src, len: payload.len() as u8, buf: [0; RELEASE_LEN] };
+        r.buf[..payload.len()].copy_from_slice(payload);
+        r
     }
 
     pub fn frame(&self) -> &[u8] {
@@ -472,60 +513,178 @@ impl<S: Copy> Received<S> {
     }
 }
 
-/// The frames the transports received since the last pass, at most `N`:
-/// copied whole, never longer than a RELEASE (counted instead). A full inbox
-/// drops the newcomer, except a STOP, which takes the place of a frame of
-/// another kind; [`Self::take`] hands STOPs out first, so a pass judges them
-/// before its tag budget is spent on the rest.
-pub struct Inbox<S: Copy, const N: usize> {
-    slots: [Received<S>; N],
-    n: usize,
-    full: u32,
-    oversize: u32,
+/// Refusals a transport counted since the last pass, by code, with the
+/// counter of the first one's frame.
+#[derive(Clone, Copy)]
+pub struct Drops {
+    counts: [u32; refusal::CODES],
+    detail: [u64; refusal::CODES],
 }
 
-impl<S: Copy, const N: usize> Inbox<S, N> {
-    /// `nobody` fills the empty slots.
-    pub const fn new(nobody: S) -> Self {
-        Self { slots: [Received::empty(nobody); N], n: 0, full: 0, oversize: 0 }
+impl Drops {
+    const fn new() -> Self {
+        Self { counts: [0; refusal::CODES], detail: [0; refusal::CODES] }
+    }
+
+    fn note(&mut self, code: u8, detail: u64) {
+        if let Some(c) = self.counts.get_mut(code as usize) {
+            if *c == 0 {
+                self.detail[code as usize] = detail;
+            }
+            *c = c.saturating_add(1);
+        }
+    }
+
+    /// `(code, how many, the first one's detail)` of every code counted.
+    pub fn iter(&self) -> impl Iterator<Item = (u8, u32, u64)> + '_ {
+        (0..refusal::CODES).filter(|&c| self.counts[c] != 0).map(|c| (c as u8, self.counts[c], self.detail[c]))
+    }
+
+    pub fn count(&self, code: u8) -> u32 {
+        self.counts.get(code as usize).copied().unwrap_or(0)
+    }
+}
+
+/// What a pass takes out of one [`Inbox`]: the verified sender's frame first,
+/// then the STOPs, then the rest.
+pub struct Taken<S: Copy, const N: usize> {
+    frames: [Option<Received<S>>; N],
+    peer: Option<Received<S>>,
+    pub drops: Drops,
+}
+
+impl<S: Copy, const N: usize> Taken<S, N> {
+    pub fn frames(&self) -> impl Iterator<Item = &Received<S>> + '_ {
+        self.peer.iter().chain(self.frames.iter().flatten())
+    }
+}
+
+/// One transport's frames since the last pass: `N` shared slots and one for
+/// the sender whose tag last verified. A frame takes a slot only once it
+/// passed [`prefilter`] against the [`Filter`] the pass published, so junk
+/// never does; a STOP on full slots takes the place of a frame of another
+/// kind; the verified sender's newest frame keeps its own slot (a STOP there
+/// is not displaced by another kind). Everything refused is counted by code.
+/// The pass judges at most `N + 1` frames of it, each with its tag.
+#[derive(Clone, Copy)]
+pub struct Inbox<S: Copy + PartialEq, const N: usize> {
+    slots: [Option<Received<S>>; N],
+    n: usize,
+    peer_slot: Option<Received<S>>,
+    peer: Option<S>,
+    filter: Option<Filter>,
+    drops: Drops,
+}
+
+impl<S: Copy + PartialEq, const N: usize> Default for Inbox<S, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: Copy + PartialEq, const N: usize> Inbox<S, N> {
+    /// The most frames one pass takes out of it.
+    pub const FRAMES_PER_PASS: usize = N + 1;
+
+    /// Takes nothing until the pass publishes a [`Filter`]: no key, no slot.
+    pub const fn new() -> Self {
+        Self { slots: [None; N], n: 0, peer_slot: None, peer: None, filter: None, drops: Drops::new() }
+    }
+
+    /// What the next frames are held to, and who verified last.
+    pub fn publish(&mut self, filter: Option<Filter>, peer: Option<S>) {
+        self.filter = filter;
+        self.peer = peer;
     }
 
     pub fn push(&mut self, src: S, payload: &[u8]) {
         if payload.len() > RELEASE_LEN {
-            self.oversize = self.oversize.saturating_add(1);
+            self.drops.note(why_code(Why::Length), 0);
             return;
         }
-        let mut r = Received { src, len: payload.len() as u8, buf: [0; RELEASE_LEN] };
-        r.buf[..payload.len()].copy_from_slice(payload);
+        let Some(filter) = self.filter else {
+            self.drops.note(refusal::NO_KEY, 0);
+            return;
+        };
+        if let Err(why) = prefilter(payload, &filter) {
+            self.drops.note(why_code(why), seq_of(payload));
+            return;
+        }
+        let r = Received::of(src, payload);
+        let stop = is_stop(payload);
+        if self.peer == Some(src) && !cfg!(feature = "estop-ingress-no-peer-slot-canary") {
+            let held_stop = self.peer_slot.as_ref().is_some_and(|h| is_stop(h.frame()));
+            if !held_stop || stop {
+                if self.peer_slot.replace(r).is_some() {
+                    self.drops.note(refusal::RING_FULL, seq_of(payload));
+                }
+                return;
+            }
+        }
         if self.n < N {
-            self.slots[self.n] = r;
+            self.slots[self.n] = Some(r);
             self.n += 1;
             return;
         }
-        self.full = self.full.saturating_add(1);
-        if is_stop(payload) && !cfg!(feature = "estop-ingress-arrival-order-canary") {
-            if let Some(i) = self.slots.iter().position(|s| !is_stop(s.frame())) {
-                self.slots[i] = r;
+        self.drops.note(refusal::RING_FULL, seq_of(payload));
+        if stop && !cfg!(feature = "estop-ingress-arrival-order-canary") {
+            if let Some(slot) = self.slots.iter_mut().find(|s| s.as_ref().is_some_and(|r| !is_stop(r.frame()))) {
+                *slot = Some(r);
             }
         }
     }
 
-    /// Move the frames to `out`, STOPs first: (how many, dropped on a full
-    /// inbox, dropped as too long), and the inbox is empty again.
-    pub fn take(&mut self, out: &mut [Received<S>; N]) -> (usize, u32, u32) {
+    /// Everything since the last pass, and the inbox is empty again.
+    pub fn take(&mut self) -> Taken<S, N> {
         let n = core::mem::take(&mut self.n);
+        let mut frames = [None; N];
         if cfg!(feature = "estop-ingress-arrival-order-canary") {
-            out[..n].copy_from_slice(&self.slots[..n]);
+            frames[..n].copy_from_slice(&self.slots[..n]);
         } else {
             let mut k = 0;
             for want_stop in [true, false] {
-                for s in self.slots[..n].iter().filter(|s| is_stop(s.frame()) == want_stop) {
-                    out[k] = *s;
+                for s in self.slots[..n].iter().flatten().filter(|s| is_stop(s.frame()) == want_stop) {
+                    frames[k] = Some(*s);
                     k += 1;
                 }
             }
         }
-        (n, core::mem::take(&mut self.full), core::mem::take(&mut self.oversize))
+        self.slots = [None; N];
+        Taken { frames, peer: self.peer_slot.take(), drops: core::mem::replace(&mut self.drops, Drops::new()) }
+    }
+}
+
+/// One [`Inbox`] per transport (`transport() - 1`), so a flood on one cannot
+/// take the slots of another.
+#[derive(Clone, Copy)]
+pub struct Lanes<S: Copy + PartialEq, const N: usize, const L: usize> {
+    lanes: [Inbox<S, N>; L],
+}
+
+impl<S: Source + PartialEq, const N: usize, const L: usize> Default for Lanes<S, N, L> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: Source + PartialEq, const N: usize, const L: usize> Lanes<S, N, L> {
+    /// The most frames one pass takes out of all of them.
+    pub const FRAMES_PER_PASS: usize = (N + 1) * L;
+
+    pub const fn new() -> Self {
+        Self { lanes: [Inbox::new(); L] }
+    }
+
+    /// A transport without a lane drops the frame.
+    pub fn push(&mut self, src: S, payload: &[u8]) {
+        let i = if cfg!(feature = "estop-ingress-one-lane-canary") { 0 } else { (src.transport() as usize).wrapping_sub(1) };
+        if let Some(lane) = self.lanes.get_mut(i) {
+            lane.push(src, payload);
+        }
+    }
+
+    pub fn lane(&mut self, i: usize) -> &mut Inbox<S, N> {
+        &mut self.lanes[i]
     }
 }
 
@@ -646,12 +805,12 @@ impl DropLog {
         Self { counts: [0; refusal::CODES] }
     }
 
-    /// Count one refusal of `code`: how many there were before it.
-    pub fn note(&mut self, code: u8) -> u32 {
+    /// Count `n` refusals of `code`: how many there were before them.
+    pub fn note_n(&mut self, code: u8, n: u32) -> u32 {
         match self.counts.get_mut(code as usize) {
             Some(c) => {
                 let prior = *c;
-                *c = c.saturating_add(1);
+                *c = c.saturating_add(n);
                 prior
             }
             None => u32::MAX,
@@ -663,16 +822,16 @@ impl DropLog {
     }
 }
 
-/// Is `n` the 1st, 10th, 100th... of its code?
-const fn is_marker(n: u32) -> bool {
+/// The first of the 1st, 10th, 100th... that lies in `prior + 1 ..= total`.
+const fn marker_in(prior: u32, total: u32) -> Option<u32> {
     let mut p: u32 = 1;
-    while p < n {
+    while p <= prior {
         p = match p.checked_mul(10) {
             Some(v) => v,
-            None => return false,
+            None => return None,
         };
     }
-    p == n
+    if p <= total { Some(p) } else { None }
 }
 
 /// Where a received frame came from, as far as the pass needs it.
@@ -748,11 +907,27 @@ impl Judge {
 
     /// Count one refusal; the 1st, 10th, 100th... of a code goes to the record.
     pub fn refuse<S: Copy>(&mut self, out: &mut Verdicts<S>, transport: u32, code: u8, detail: u64) {
-        let prior = self.drops.note(code);
-        let ordinal = prior.saturating_add(1);
-        if prior != u32::MAX && is_marker(ordinal) && out.nrec < PASS_RECORDS {
-            out.records[out.nrec] = Record { transport, why: code, ordinal, detail };
-            out.nrec += 1;
+        self.refuse_n(out, transport, code, 1, detail);
+    }
+
+    /// Count `n` refusals at once (a transport's since the last pass).
+    pub fn refuse_n<S: Copy>(&mut self, out: &mut Verdicts<S>, transport: u32, code: u8, n: u32, detail: u64) {
+        let prior = self.drops.note_n(code, n);
+        if prior == u32::MAX {
+            return;
+        }
+        if let Some(ordinal) = marker_in(prior, prior.saturating_add(n)) {
+            if out.nrec < PASS_RECORDS {
+                out.records[out.nrec] = Record { transport, why: code, ordinal, detail };
+                out.nrec += 1;
+            }
+        }
+    }
+
+    /// Count what a transport refused since the last pass.
+    pub fn refuse_drops<S: Copy>(&mut self, out: &mut Verdicts<S>, transport: u32, drops: &Drops) {
+        for (code, n, detail) in drops.iter() {
+            self.refuse_n(out, transport, code, n, detail);
         }
     }
 
@@ -781,8 +956,7 @@ impl Judge {
                 true
             }
             Action::Drop(why) => {
-                let seq = frame.get(OFF_SEQ..OFF_SEQ + 8).map_or(0, |b| be64(b, 0));
-                self.refuse(out, t, why_code(why), seq);
+                self.refuse(out, t, why_code(why), seq_of(frame));
                 false
             }
         }

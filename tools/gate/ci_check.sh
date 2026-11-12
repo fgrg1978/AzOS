@@ -13157,6 +13157,9 @@ host_job host_canary_row "estop ingress: status challenge canary" actuation-test
 host_job host_canary_row "estop ingress: line resync canary" actuation-tests estop-line-skip-whole-canary a_frame_after_a_forged_one_that_holds_its_start_is_still_found
 host_job host_canary_row "estop ingress: stop first canary" actuation-tests estop-ingress-arrival-order-canary a_stop_is_handed_out_first_and_kept_by_a_full_inbox
 host_job host_canary_row "estop ingress: release before v3 canary" actuation-tests estop-release-v2-canary a_release_over_azes_is_refused_and_recorded_until_the_v3_warrant
+host_job host_canary_row "estop ingress: push filter canary" actuation-tests estop-ingress-no-push-filter-canary a_stop_behind_a_flood_at_line_rate_latches_in_one_pass
+host_job host_canary_row "estop ingress: station slot canary" actuation-tests estop-ingress-no-peer-slot-canary the_stations_stop_latches_behind_a_flood_that_passes_the_checks_before_the_tag
+host_job host_canary_row "estop ingress: one lane canary" actuation-tests estop-ingress-one-lane-canary a_flood_on_udp_takes_no_slot_of_ethernet
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops
 host_job host_canary_row "effect gate: op before record canary" actuation-tests effect-issue-before-commit-canary the_op_runs_only_after_its_record_is_committed
 host_job host_canary_row "effect gate: device barrier canary" actuation-tests effect-wmb-canary a_reversible_op_runs_after_the_gate_fenced_its_record
@@ -24918,8 +24921,9 @@ PYEOF
         par "aarch64: latch record flushed" latch_flush_scenario arm
     fi
 
-    # The e-stop ingress over raw Ethernet (Kconfig ESTOP_INGRESS, ESTOP_INGRESS_ETH,
-    # ESTOP_DEADMAN_LATCH; crates/domains/robot/safety-core/src/estop_in.rs). The
+    # The e-stop ingress over raw Ethernet (Kconfig ESTOP_INGRESS, ESTOP_INGRESS_ETH, and
+    # ESTOP_DEADMAN_LATCH by default, which the config step checks; crates/domains/robot/
+    # safety-core/src/estop_in.rs). The
     # robot's virtio-net is a QEMU `-netdev dgram` channel, one datagram per frame;
     # tools/gate/estop_inject.py is the station on its other end, with the board
     # seed this row writes into the image (the stop key derives from it). TCP is
@@ -24937,7 +24941,7 @@ PYEOF
         local fatal="panic|\[FATAL\]|AARCH64-TRAP\] unhandled" pid spid qport sport i dev
         rm -f "$log" "$slog" "$img" "$seed" "$kern"
         { cat "$ROBOT_AARCH64_CONFIG"
-          printf '%s\n' CONFIG_ESTOP_INGRESS=y CONFIG_ESTOP_INGRESS_ETH=y CONFIG_ESTOP_DEADMAN_LATCH=y; } >"$cfg.tmp" \
+          printf '%s\n' CONFIG_ESTOP_INGRESS=y CONFIG_ESTOP_INGRESS_ETH=y; } >"$cfg.tmp" \
             && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg.tmp" python3 -m olddefconfig >/dev/null 2>&1) \
             && grep -q '^CONFIG_ESTOP_INGRESS_ETH=y' "$cfg.tmp" && grep -q '^CONFIG_ESTOP_DEADMAN_LATCH=y' "$cfg.tmp" \
             && mv "$cfg.tmp" "$cfg" || { rm -f "$cfg.tmp"; bad; echo "      could not make a config with the ingress on"; return; }

@@ -20,7 +20,7 @@ config ESTOP_INGRESS
       key (the primitives of crates/core/crypto; nothing new). A bad tag,
       another robot, another boot, a replayed or older sequence number, a
       wrong length or a set reserved field is dropped, and a flood is bounded
-      by a per-pass budget of tag verifications.
+      by the receive slots each transport has (ESTOP_INGRESS_PASS_FRAMES).
 
       The ingress runs as an enforcer of the robot extension
       (crates/domains/robot/safety-core/src/estop_in.rs), in the enforcement
@@ -121,27 +121,35 @@ config ESTOP_INGRESS_POLL_MS
       nothing received).
 
 config ESTOP_INGRESS_PASS_FRAMES
-    int "Frames judged per pass"
-    range 1 64
-    default 16
+    int "Receive slots per transport"
+    range 1 8
+    default 4
     help
-      The receive ring's slots: the most frames one pass judges. A frame
-      that arrives on a full ring is dropped (a STOP takes the place of
-      another kind) and counted. STOP frames are judged before the others.
+      Ethernet and UDP each have this many slots, plus one for the sender
+      whose tag last verified on that transport (the station); the serial
+      line judges as many frames per pass. A pass checks the tag of every
+      frame it takes: one HMAC-SHA256 (two SHA-256 blocks) each, so a pass
+      costs at most (this + 1) tag checks per transport, whatever arrives.
 
-      Cost: 120 bytes of RAM per slot.
+      What a flood can and cannot do. A frame takes a slot only after the
+      checks that need no key: magic, version, kind, exact length, reserved
+      bytes, the robot's device tag, its boot id, and a counter above the
+      last verified one. Junk, and frames for another robot or an earlier
+      boot, take none. A flood on one transport never takes the slots of
+      another. A flood that passes those checks (a sender that read the
+      robot's STATUS knows its boot id and device tag) fills that
+      transport's shared slots and is refused at its tag; the station's
+      slot still takes the station's next frame, so its STOP latches in
+      the next pass unless the flood also forges the station's own sender
+      address (easy on the same L2 segment). Then the heartbeats are lost
+      as well, and the dead-man (ESTOP_DEADMAN_LATCH, the default with a
+      transport) stops the robot after ESTOP_DEADMAN_TIMEOUT_MS. The
+      check cost per frame is not measured yet.
 
-config ESTOP_INGRESS_MAC_BUDGET
-    int "Tag verifications per pass"
-    range 1 64
-    default 8
-    help
-      The most HMAC-SHA256 tags one pass computes (two SHA-256 blocks each,
-      after the cheap filters): a flood of frames that pass the filters
-      costs at most this much per period. Frames past it are dropped and
-      counted.
+      A frame on full shared slots is dropped and counted (a STOP takes
+      the place of another kind); STOP frames are judged first.
 
-      Cost: none in RAM; bounds the pass at about this many tag checks.
+      Cost: about 130 bytes of RAM per slot, two lanes.
 
 config ESTOP_INGRESS_RELEASE_GAP_MS
     int "Least time between two release verifications (ms)"
@@ -182,6 +190,7 @@ config ESTOP_DEADMAN_CHALLENGE_MS
 
 choice
     prompt "Dead-man: what silence of the operator does"
+    default ESTOP_DEADMAN_LATCH if ESTOP_INGRESS_ETH || ESTOP_INGRESS_UDP || ESTOP_INGRESS_UART
     default ESTOP_DEADMAN_OFF
     help
       The dead-man arms on the first heartbeat that echoed a current
@@ -189,11 +198,17 @@ choice
       when no such heartbeat came for ESTOP_DEADMAN_TIMEOUT_MS. A flood of
       junk does not feed it: junk fails its tag.
 
+      With a transport selected the default is to latch: a flood that a
+      stop frame cannot get through (ESTOP_INGRESS_PASS_FRAMES) silences
+      the heartbeats too, and silence then stops the robot. Off leaves a
+      robot whose remote stop a flood can take away while it lasts.
+
     config ESTOP_DEADMAN_OFF
         bool "Off: silence does nothing"
         help
-          Heartbeats are taken and nothing fires on their absence: a bench,
-          or a deployment with only the physical stop.
+          Nothing fires on the heartbeats' absence: a bench, or a deployment
+          with only the physical stop. A flood can then take the remote
+          stop away for as long as it lasts.
 
     config ESTOP_DEADMAN_LATCH
         bool "Latch the e-stop"

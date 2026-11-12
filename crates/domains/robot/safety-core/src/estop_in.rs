@@ -16,20 +16,28 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use azos_actuation::estop_ingress::{self as az, refusal, Ingress, Judge, Verdicts, View};
+use azos_actuation::estop_ingress::{self as az, Ingress, Judge, Verdicts, View};
 use azos_sync::SpinLock;
 
 /// The pass's period.
 pub const PERIOD_MS: u32 = azos_limits::ESTOP_INGRESS_POLL_MS as u32;
-const PASS: usize = azos_limits::ESTOP_INGRESS_PASS_FRAMES as usize;
-const MAC_BUDGET: u32 = azos_limits::ESTOP_INGRESS_MAC_BUDGET as u32;
+const SLOTS: usize = azos_limits::ESTOP_INGRESS_PASS_FRAMES as usize;
+/// Ethernet and UDP; the line has its assembler.
+const LANES: usize = 2;
+/// A transport's frames per pass, each with its tag checked.
+const PER_TRANSPORT: u32 = az::Inbox::<Src, SLOTS>::FRAMES_PER_PASS as u32;
+/// Every frame a lane hands a pass is checked, and the line has as many: a
+/// flood is bounded by the slots, never by a budget a real frame could fall
+/// behind.
+const MAC_BUDGET: u32 = az::Lanes::<Src, SLOTS, LANES>::FRAMES_PER_PASS as u32
+    + if cfg!(feature = "estop-ingress-uart") { PER_TRANSPORT } else { 0 };
 const STATUS_HZ: u64 = azos_limits::ESTOP_INGRESS_STATUS_HZ as u64;
 const CHALLENGE_MS: u64 = azos_limits::ESTOP_DEADMAN_CHALLENGE_MS as u64;
 const DEADMAN_TIMEOUT_MS: u64 = azos_limits::ESTOP_DEADMAN_TIMEOUT_MS as u64;
 const RELEASE_GAP_MS: u64 = azos_limits::ESTOP_INGRESS_RELEASE_GAP_MS as u64;
 const DEADMAN_ON: bool = azos_limits::ESTOP_DEADMAN_LATCH || azos_limits::ESTOP_DEADMAN_CONTAIN;
 
-const _: () = assert!(PASS > 0 && MAC_BUDGET > 0 && STATUS_HZ > 0, "an ingress bound of 0");
+const _: () = assert!(SLOTS > 0 && STATUS_HZ > 0, "an ingress bound of 0");
 const _: () = assert!(DEADMAN_TIMEOUT_MS >= 2 * CHALLENGE_MS,
     "ESTOP_DEADMAN_TIMEOUT_MS below two challenge rotations: a delayed heartbeat would still feed the dead-man");
 
@@ -57,14 +65,13 @@ impl az::Source for Src {
     }
 }
 
-static RX: SpinLock<az::Inbox<Src, PASS>> = SpinLock::new(az::Inbox::new(Src::Uart));
+/// The transports' receive lanes; the pass publishes into them what a frame
+/// must carry to take a slot ([`az::Filter`]) and who verified last.
+static RX: SpinLock<az::Lanes<Src, SLOTS, LANES>> = SpinLock::new(az::Lanes::new());
 
 fn push(src: Src, payload: &[u8]) {
     RX.lock().push(src, payload);
 }
-
-/// An empty slot of a pass's batch.
-const EMPTY: az::Received<Src> = az::Received::empty(Src::Uart);
 
 /// The raw Ethernet tap's receiver (`azos_net::estop_tap`).
 pub fn eth_rx(ifindex: u8, src: &[u8; 6], payload: &[u8]) {
@@ -225,10 +232,12 @@ fn read_line(st: &mut State) {
 }
 
 /// Judge the frames the line holds: a frame whose tag verified is consumed
-/// whole, another one byte, and a pass out of tag budget leaves the rest for
-/// the next.
+/// whole, another one byte, and once the line spent its share of tag checks
+/// the rest waits for the next pass.
 #[cfg(feature = "estop-ingress-uart")]
 fn judge_line(st: &mut State, view: &View, latched: bool, now: u64, out: &mut Verdicts<Src>) {
+    let spent = |st: &State| st.ingress.as_ref().map_or(0, |i| i.macs_spent());
+    let start = spent(st);
     for _ in 0..az::LINE_BYTES {
         let mut buf = [0u8; az::RELEASE_LEN];
         let len = match st.line.frame() {
@@ -238,7 +247,7 @@ fn judge_line(st: &mut State, view: &View, latched: bool, now: u64, out: &mut Ve
             }
             None => break,
         };
-        if st.ingress.as_ref().map_or(0, |i| i.macs_spent()) >= MAC_BUDGET {
+        if spent(st) - start >= PER_TRANSPORT {
             break;
         }
         let ok = st.judge(Src::Uart, &buf[..len], view, latched, now, out);
@@ -246,10 +255,13 @@ fn judge_line(st: &mut State, view: &View, latched: bool, now: u64, out: &mut Ve
     }
 }
 
-/// One pass: provision once, take the received frames, judge them, then act.
+/// One pass: provision once, take each lane's frames, judge them, act, and
+/// publish the filter and peers the lanes hold the next frames to.
 fn tick(now: u64) {
-    let mut batch = [EMPTY; PASS];
-    let (n, full, oversize) = RX.lock().take(&mut batch);
+    let taken = {
+        let mut rx = RX.lock();
+        [rx.lane(0).take(), rx.lane(1).take()]
+    };
     let word = azos_actuation::estop::estop_state();
     let latched = word & 1 == 1;
     let view = View { arming: word >> 1, nonce_floor: azos_actuation::estop::release_nonce_floor() };
@@ -257,6 +269,8 @@ fn tick(now: u64) {
     let mut status: Option<[u8; az::SHORT_LEN]> = None;
     let mut peers = (None, None);
     let mut deadman = false;
+    let filter;
+    let lane_peers;
     {
         let mut st = STATE.lock();
         if st.ingress.is_none() {
@@ -267,21 +281,14 @@ fn tick(now: u64) {
             }
         }
         let st = &mut *st;
-        if st.ingress.is_none() {
-            for r in &batch[..n] {
-                st.judge.refuse(&mut out, az::Source::transport(&r.src), refusal::NO_KEY, 0);
-            }
-        } else {
+        for (lane, t) in taken.iter().enumerate() {
+            st.judge.refuse_drops(&mut out, lane as u32 + 1, &t.drops);
+        }
+        if st.ingress.is_some() {
             if let Some(ing) = st.ingress.as_mut() {
                 ing.begin_pass();
             }
-            for _ in 0..full {
-                st.judge.refuse(&mut out, 0, refusal::RING_FULL, 0);
-            }
-            for _ in 0..oversize {
-                st.judge.refuse(&mut out, 0, az::why_code(az::Why::Length), 0);
-            }
-            for r in &batch[..n] {
+            for r in taken.iter().flat_map(|t| t.frames()) {
                 st.judge(r.src, r.frame(), &view, latched, now, &mut out);
             }
             #[cfg(feature = "estop-ingress-uart")]
@@ -317,6 +324,14 @@ fn tick(now: u64) {
                 peers = (st.eth_peer, st.udp_peer);
             }
         }
+        filter = st.ingress.as_ref().map(Ingress::filter);
+        lane_peers = (st.eth_peer.map(|(ifindex, mac)| Src::Eth { ifindex, mac }),
+                      st.udp_peer.map(|(ip, port)| Src::Udp { ip, port }));
+    }
+    {
+        let mut rx = RX.lock();
+        rx.lane(0).publish(filter, lane_peers.0);
+        rx.lane(1).publish(filter, lane_peers.1);
     }
     act(&out, deadman, now);
     if let Some(frame) = status {

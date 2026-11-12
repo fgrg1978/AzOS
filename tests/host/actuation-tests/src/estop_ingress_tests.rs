@@ -377,7 +377,12 @@ mod with_option {
                 assert!(block.contains("depends on USE_ROBOT"), "{name} does not name the robot domain");
             }
         }
-        assert!(rest.contains("default ESTOP_DEADMAN_OFF"));
+        let choice = rest.split("\nchoice\n").nth(1).and_then(|c| c.split("\nendchoice").next()).expect("the dead-man choice");
+        let defaults: Vec<&str> = choice.lines().map(str::trim).filter(|l| l.starts_with("default ")).collect();
+        assert_eq!(defaults, [
+            "default ESTOP_DEADMAN_LATCH if ESTOP_INGRESS_ETH || ESTOP_INGRESS_UDP || ESTOP_INGRESS_UART",
+            "default ESTOP_DEADMAN_OFF",
+        ], "with a transport the dead-man latches unless chosen otherwise");
     }
 
     #[test]
@@ -547,28 +552,180 @@ mod with_option {
         assert_eq!(codes.len(), n);
         assert!(codes.iter().all(|&c| (c as usize) < refusal::CODES && c != 0));
         let mut log = DropLog::new();
-        assert_eq!(log.note(10), 0);
-        assert_eq!(log.note(10), 1);
-        assert_eq!(log.count(10), 2);
-        assert_eq!(log.note(200), u32::MAX);
+        assert_eq!(log.note_n(10, 1), 0);
+        assert_eq!(log.note_n(10, 4), 1);
+        assert_eq!(log.count(10), 5);
+        assert_eq!(log.note_n(200, 1), u32::MAX);
+    }
+
+    /// A sender on a transport: `addr` stands for its MAC or address and port.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct From {
+        t: u32,
+        addr: u8,
+    }
+
+    impl Source for From {
+        fn transport(&self) -> u32 {
+            self.t
+        }
+    }
+
+    const STATION: From = From { t: 1, addr: 1 };
+    const ATTACKER: From = From { t: 1, addr: 66 };
+
+    /// A STOP that passes every check before the tag and fails the tag.
+    fn forged_stop(seq: u64) -> Vec<u8> {
+        let mut f = stop(seq, 0);
+        f[47] ^= 0x01;
+        f
+    }
+
+    /// A STOP-shaped frame a sender that never saw STATUS can make: another
+    /// boot id and device tag, or a counter at the floor.
+    fn blind_stop(n: u64) -> Vec<u8> {
+        match n % 3 {
+            0 => seal(header(1, &DEVICE, BOOT ^ 0x5555, 100 + n, 48)),
+            1 => seal_with(header(1, &OTHER_DEVICE, BOOT, 100 + n, 48), &KEY, &OTHER_DEVICE),
+            _ => seal(header(1, &DEVICE, BOOT, 0, 48)),
+        }
+    }
+
+    /// One pass over every lane, as the enforcer runs it: the verdicts and
+    /// the tag checks spent.
+    fn pass<const N: usize, const L: usize>(lanes: &mut Lanes<From, N, L>, i: &mut Ingress, j: &mut Judge)
+        -> (Verdicts<From>, u32) {
+        let mut out = Verdicts::new();
+        i.begin_pass();
+        for lane in 0..L {
+            let t = lanes.lane(lane).take();
+            j.refuse_drops(&mut out, lane as u32 + 1, &t.drops);
+            for r in t.frames() {
+                j.judge(i, r.src, r.frame(), &VIEW, false, 0, &mut out);
+            }
+        }
+        (out, i.macs_spent())
+    }
+
+    fn armed<const N: usize, const L: usize>(i: &Ingress, peers: [Option<From>; L]) -> Lanes<From, N, L> {
+        let mut lanes = Lanes::new();
+        for (n, peer) in peers.into_iter().enumerate() {
+            lanes.lane(n).publish(Some(i.filter()), peer);
+        }
+        lanes
     }
 
     #[test]
     fn a_stop_is_handed_out_first_and_kept_by_a_full_inbox() {
-        let mut inbox: Inbox<u8, 3> = Inbox::new(0);
+        let i = fresh();
+        let mut inbox: Inbox<u8, 3> = Inbox::new();
+        inbox.publish(Some(i.filter()), None);
         inbox.push(1, &heartbeat(1, 0x2222));
         inbox.push(2, &release(2, 7, 11));
         inbox.push(3, &heartbeat(3, 0x2222));
         inbox.push(4, &stop(4, 0));
         inbox.push(5, &heartbeat(5, 0x2222));
         inbox.push(6, &[0u8; RELEASE_LEN + 1]);
-        let mut out = [Received::empty(0u8); 3];
-        let (n, full, oversize) = inbox.take(&mut out);
-        assert_eq!((n, full, oversize), (3, 2, 1));
-        assert_eq!(out[0].src, 4, "the STOP that came on a full inbox is judged first");
-        assert!(is_stop(out[0].frame()));
-        assert_eq!(out[0].frame(), &stop(4, 0)[..]);
-        assert_eq!(inbox.take(&mut out), (0, 0, 0));
+        let t = inbox.take();
+        let got: Vec<&Received<u8>> = t.frames().collect();
+        assert_eq!(got.len(), 3);
+        assert_eq!((t.drops.count(refusal::RING_FULL), t.drops.count(why_code(Why::Length))), (2, 1));
+        assert_eq!(got[0].src, 4, "the STOP that came on a full inbox is judged first");
+        assert_eq!(got[0].frame(), &stop(4, 0)[..]);
+        assert_eq!(inbox.take().frames().count(), 0);
+    }
+
+    #[test]
+    fn nothing_takes_a_slot_before_the_pass_published_a_filter() {
+        let mut inbox: Inbox<u8, 3> = Inbox::new();
+        inbox.push(1, &stop(1, 0));
+        let t = inbox.take();
+        assert_eq!(t.frames().count(), 0);
+        assert_eq!(t.drops.count(refusal::NO_KEY), 1);
+    }
+
+    #[test]
+    fn a_frame_that_fails_the_checks_before_the_tag_takes_no_slot_and_is_counted() {
+        let i = fresh();
+        let mut lanes: Lanes<From, 4, 2> = armed(&i, [None, None]);
+        let mut bad_magic = stop(1, 0);
+        bad_magic[0] = b'X';
+        lanes.push(ATTACKER, &bad_magic);
+        lanes.push(ATTACKER, &blind_stop(0));
+        lanes.push(ATTACKER, &blind_stop(1));
+        lanes.push(ATTACKER, &blind_stop(2));
+        lanes.push(From { t: 2, addr: 9 }, &[0u8; RELEASE_LEN + 1]);
+        let mut extended = stop(1, 0);
+        extended.push(0);
+        lanes.push(ATTACKER, &extended);
+        let t = lanes.lane(0).take();
+        assert_eq!(t.frames().count(), 0, "no tag is ever computed for them");
+        for why in [Why::Magic, Why::Boot, Why::Device, Why::Replay, Why::Length] {
+            assert_eq!(t.drops.count(why_code(why)), 1, "{why:?}");
+        }
+        assert_eq!(lanes.lane(1).take().drops.count(why_code(Why::Length)), 1, "counted on its own transport");
+    }
+
+    #[test]
+    fn a_stop_behind_a_flood_at_line_rate_latches_in_one_pass() {
+        // About what one 10 ms pass can receive on a saturated link: the
+        // stack hands over at most 64 frames per ms per interface.
+        let mut i = fresh();
+        let mut j = Judge::new(500, 1_000);
+        let mut lanes: Lanes<From, 4, 2> = armed(&i, [None, None]);
+        for n in 0..640 {
+            lanes.push(ATTACKER, &blind_stop(n));
+        }
+        lanes.push(From { t: 1, addr: 2 }, &stop(1, 7));
+        let (out, macs) = pass(&mut lanes, &mut i, &mut j);
+        assert_eq!(out.stop, Some((From { t: 1, addr: 2 }, 7)));
+        assert_eq!(macs, 1, "the flood cost no tag check");
+        assert!(j.drops().count(why_code(Why::Boot)) > 200);
+    }
+
+    #[test]
+    fn the_stations_stop_latches_behind_a_flood_that_passes_the_checks_before_the_tag() {
+        let mut i = fresh();
+        let mut j = Judge::new(500, 1_000);
+        let mut lanes: Lanes<From, 4, 2> = armed(&i, [Some(STATION), None]);
+        for n in 0..640 {
+            lanes.push(ATTACKER, &forged_stop(1_000 + n));
+        }
+        lanes.push(STATION, &stop(5, 3));
+        for n in 640..1280 {
+            lanes.push(ATTACKER, &forged_stop(1_000 + n));
+        }
+        let (out, macs) = pass(&mut lanes, &mut i, &mut j);
+        assert_eq!(out.stop, Some((STATION, 3)));
+        assert!(macs <= Inbox::<From, 4>::FRAMES_PER_PASS as u32, "every frame taken had its tag checked, no more");
+        assert_eq!(j.drops().count(why_code(Why::Budget)), 0);
+    }
+
+    #[test]
+    fn a_flood_on_udp_takes_no_slot_of_ethernet() {
+        let mut i = fresh();
+        let mut j = Judge::new(500, 1_000);
+        let mut lanes: Lanes<From, 4, 2> = armed(&i, [None, None]);
+        for n in 0..640 {
+            lanes.push(From { t: 2, addr: 66 }, &forged_stop(1_000 + n));
+        }
+        lanes.push(From { t: 1, addr: 2 }, &stop(5, 1));
+        let (out, macs) = pass(&mut lanes, &mut i, &mut j);
+        assert_eq!(out.stop, Some((From { t: 1, addr: 2 }, 1)));
+        assert!(macs <= Lanes::<From, 4, 2>::FRAMES_PER_PASS as u32);
+        assert!(out.records().iter().any(|r| r.why == refusal::RING_FULL && r.transport == 2), "the flood is UDP's");
+    }
+
+    #[test]
+    fn the_verified_senders_stop_is_not_displaced_by_its_next_frame_of_another_kind() {
+        let i = fresh();
+        let mut lanes: Lanes<From, 2, 1> = armed(&i, [Some(STATION)]);
+        lanes.push(STATION, &stop(5, 0));
+        lanes.push(STATION, &heartbeat(6, 0x2222));
+        lanes.push(STATION, &heartbeat(7, 0x2222));
+        let t = lanes.lane(0).take();
+        let got: Vec<Vec<u8>> = t.frames().map(|r| r.frame().to_vec()).collect();
+        assert_eq!(got, vec![stop(5, 0), heartbeat(6, 0x2222), heartbeat(7, 0x2222)]);
     }
 
     #[test]
