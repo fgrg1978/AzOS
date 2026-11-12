@@ -33,3 +33,7 @@ map-failed-frees-canary = []
 ir-assumed-canary = []
 # Host canary (tests/host/dma-tests): the CPU's stores into a buffer it hands to the device are not synced.
 write-no-sync-canary = []
+# Host canary (tests/host/dma-tests): a log's unmap_all takes nothing back, so its pages are freed while still mapped.
+owned-keep-mapped-canary = []
+# Host canary (tests/host/dma-tests): a pass-through domain is reported as translated.
+claim-translated-canary = []

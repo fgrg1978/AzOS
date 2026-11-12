@@ -265,3 +265,82 @@ fn a_flush_that_failed_is_reported_by_unmap() {
     *unit.fail_flush.lock().unwrap() = true;
     assert_eq!(d.unmap(bus, 4096), Err(DmaError::Iommu));
 }
+
+// ── A storage controller's pages through its domain (`IOMMU_STORAGE_TRANSLATE`) ──
+
+mod storage {
+    use super::{domain, walk, FakeUnit, RW};
+    use crate::common::TestMem;
+    use azos_dma::owned::MapLog;
+    use azos_dma::{Direction, DmaAddr, DmaDomain, DmaError, DomainKind, DomainOps};
+    use azos_iommu::domain::IoDomain;
+    use azos_iommu::pgtable::PtKind;
+    use std::sync::Mutex;
+
+    /// The `&self` domain a driver holds, as the kernel locks it.
+    struct Locked(Mutex<IoDomain<16>>);
+
+    impl DmaDomain for Locked {
+        fn map(&self, pa: u64, len: usize, dir: Direction) -> Result<DmaAddr, DmaError> {
+            self.0.lock().unwrap().map(pa, len, dir)
+        }
+        fn unmap(&self, bus: DmaAddr, len: usize) -> Result<(), DmaError> {
+            self.0.lock().unwrap().unmap(bus, len)
+        }
+        fn coherent(&self) -> bool {
+            true
+        }
+        fn kind(&self) -> DomainKind {
+            self.0.lock().unwrap().kind()
+        }
+        fn enable(&self) -> Result<(), DmaError> {
+            self.0.lock().unwrap().enable()
+        }
+        fn allow_msi(&self, doorbell: u64) -> Result<(), DmaError> {
+            self.0.lock().unwrap().allow_msi(doorbell)
+        }
+    }
+
+    /// With `IOMMU_STORAGE_TRANSLATE` the storage drivers get a translating
+    /// domain; without it they stay in pass-through; the drivers that always
+    /// mapped their DMA are unaffected. Canary: `storage-pass-through-canary`.
+    #[test]
+    fn the_storage_drivers_translate_only_with_the_option() {
+        for d in ["nvme", "ahci"] {
+            assert!(azos_iommu::maps_its_dma(d, true), "{d} with the option");
+            assert!(!azos_iommu::maps_its_dma(d, false), "{d} without it");
+        }
+        for d in ["virtio-net-pci", "virtio-gpu-pci", "virtio-snd-pci", "e1000e", "igc", "xhci"] {
+            assert!(azos_iommu::maps_its_dma(d, false) && azos_iommu::maps_its_dma(d, true), "{d}");
+        }
+        assert!(!azos_iommu::maps_its_dma("dw-mshc", true), "a driver that hands physical addresses stays in pass-through");
+    }
+
+    /// **Discriminates.** What NVMe does at bring-up: its queue and staging
+    /// pages are mapped, the domain is enabled, and then the controller
+    /// reaches those pages and no other (the audit's PRP2 at an unmapped
+    /// page); a failed bring-up takes the pages back first.
+    #[test]
+    fn a_controller_reaches_the_pages_its_driver_mapped_and_nothing_else() {
+        let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
+        let dom = Locked(Mutex::new(domain::<16>(unit, mem)));
+        let mut log: MapLog<8> = MapLog::new();
+        let (sq, cq, data) = (0x8000_0000u64, 0x8000_1000u64, 0x8000_2000u64);
+        let sq_bus = log.map(&dom, sq, 0x1000, Direction::ToDevice).unwrap();
+        let cq_bus = log.map(&dom, cq, 0x1000, Direction::FromDevice).unwrap();
+        let data_bus = log.map(&dom, data, 0x1000, Direction::Bidirectional).unwrap();
+        dom.enable().unwrap();
+        assert_eq!(unit.attached.lock().unwrap().len(), 1, "the unit is pointed at the table");
+        for (bus, pa) in [(sq_bus, sq), (cq_bus, cq), (data_bus, data)] {
+            assert_eq!(walk(mem, unit.fmt, bus.0).map(|(p, _)| p), Some(pa));
+        }
+        assert_eq!(walk(mem, unit.fmt, data_bus.0).map(|(_, p)| p), Some(RW));
+        let unmapped = 0x8000_3000u64;
+        assert_eq!(walk(mem, unit.fmt, unmapped), None, "a PRP naming a page nobody mapped is refused");
+
+        assert_eq!(log.unmap_all(&dom), 0);
+        for bus in [sq_bus, cq_bus, data_bus] {
+            assert_eq!(walk(mem, unit.fmt, bus.0), None, "after a failed bring-up the pages are not reachable");
+        }
+    }
+}

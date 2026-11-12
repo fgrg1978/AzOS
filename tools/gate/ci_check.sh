@@ -15037,6 +15037,12 @@ host_job host_canary_row "nvme: doorbell during a reset canary" nvme-tests canar
     no_doorbell_is_rung_while_the_controller_is_being_reset
 host_job host_canary_row "dma: a cleared queue page is synced canary" dma-tests write-no-sync-canary \
     a_page_the_cpu_clears_is_synced_before_the_device_writes_it
+host_job host_canary_row "dma: owned pages unmapped before they are freed canary" dma-tests owned-keep-mapped-canary \
+    a_bring_up_that_failed_takes_every_mapping_back
+host_job host_canary_row "dma: pass-through reported as translated canary" dma-tests claim-translated-canary \
+    only_an_iommu_domain_is_reported_as_translating
+host_job host_canary_row "iommu: storage drivers translate with the option canary" iommu-tests storage-pass-through-canary \
+    the_storage_drivers_translate_only_with_the_option
 host_job host_canary_row "dma: failed map frees unconfirmed block canary" dma-tests map-failed-frees-canary \
     a_block_whose_map_may_have_landed_stays_allocated_and_counted
 # `elf-mixed-page-canary` accepts a page shared by two
@@ -17142,8 +17148,8 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     # read from the DTB's `pcie@10000000` node (`[PCI] host bridge: ...
     # (dtb)`). `iommu=smmuv3` puts an SMMU on the bus, which the kernel now
     # drives (IOMMU_SMMUV3): virtio-net-pci translates, virtio-blk-pci (no
-    # driver over PCI) is blocked, NVMe passes through; enumeration is
-    # unaffected.
+    # driver over PCI) is blocked, NVMe translates with IOMMU_STORAGE_TRANSLATE
+    # and passes through without it; enumeration is unaffected.
     pci_enum_row_aarch64() {
         local label="pci: bus 0 enumerates (aarch64)"
         printf "  %-26s" "${label}..."

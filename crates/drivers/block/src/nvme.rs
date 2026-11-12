@@ -171,6 +171,9 @@ pub enum NvmeError {
     /// `CSTS.RDY` did not follow `CC.EN` in time, or `CSTS.CFS` came up.
     Timeout,
     NoMemory,
+    /// The function's DMA domain refused a mapping, the interrupt doorbell or
+    /// to start translating.
+    Dma,
     /// An admin command failed (named) or timed out.
     Admin(&'static str),
     /// Namespace 1 is empty, or not 512-byte blocks without metadata.
@@ -195,7 +198,8 @@ struct Dev {
     rtd3e_us: u32,
     /// Sectors one command carries: slot size, MDTS, 65536 (NLB is 16 bits).
     max_sectors: u32,
-    /// Admin queue memory: CPU address and device (physical) address.
+    /// Admin queue memory: CPU address and bus address (what the controller
+    /// is told: the physical address unless its domain translates).
     asq: usize,
     asq_pa: u64,
     acq: usize,
@@ -277,6 +281,9 @@ static RECOVERY: Recovery = Recovery::new(Class::Block, "nvme", azos_limits::DEV
 
 static mut ALLOCATED: [usize; MAX_PAGES] = [0; MAX_PAGES];
 static mut ALLOCATED_N: usize = 0;
+/// The mappings of those pages through the function's DMA domain, made once
+/// at bring-up and kept across a controller reset (the pages are reused).
+static mut MAPS: azos_dma::owned::MapLog<MAX_PAGES> = azos_dma::owned::MapLog::new();
 /// Slot `i`'s bounce pages: CPU and device addresses.
 static mut SLOT_VA: [[usize; SLOT_PAGES]; SLOTS] = [[0; SLOT_PAGES]; SLOTS];
 static mut SLOT_PA: [[u64; SLOT_PAGES]; SLOTS] = [[0; SLOT_PAGES]; SLOTS];
@@ -411,8 +418,10 @@ impl azos_dma::PageSource for Pmm {
 
 /// One zeroed page from the page allocator that the controller can reach
 /// (`dma_mask`: the highest address its DMA gets to, `u64::MAX` for no
-/// limit): `(CPU address, device address)`.
-fn alloc_page(dma: &dyn DmaDomain, dma_mask: u64) -> Result<(usize, u64), NvmeError> {
+/// limit), mapped through the function's domain for a transfer of `dir`:
+/// `(CPU address, bus address)`. The bus address is what the controller is
+/// told; behind a translating domain it reaches this page and no other.
+fn alloc_page(dma: &dyn DmaDomain, dma_mask: u64, dir: Direction) -> Result<(usize, u64), NvmeError> {
     let pa = azos_dma::alloc_below(&Pmm, dma_mask, PAGE).map_err(|e| {
         if e == azos_dma::DmaError::NeedsBounce {
             kprintln!("[NVME] no page at or below {:#x}: the controller cannot reach the free memory", dma_mask);
@@ -420,16 +429,23 @@ fn alloc_page(dma: &dyn DmaDomain, dma_mask: u64) -> Result<(usize, u64), NvmeEr
         NvmeError::NoMemory
     })? as usize;
     let va = azos_drv_virtio::virtio::dma_page_ptr(pa);
-    // SAFETY: a page the allocator just handed out, mapped in the kernel's
-    // direct map; nothing else refers to it.
+    zero_for_device(dma, va);
+    // SAFETY: bring-up is single-threaded and owns `MAPS` and `ALLOCATED`.
+    let bus = match unsafe { (*(&raw mut MAPS)).map(dma, pa as u64, PAGE, dir) } {
+        Ok(b) => b.0,
+        Err(_) => {
+            let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(pa));
+            return Err(NvmeError::Dma);
+        }
+    };
+    // SAFETY: as above.
     unsafe {
         if ALLOCATED_N < MAX_PAGES {
             ALLOCATED[ALLOCATED_N] = pa;
             ALLOCATED_N += 1;
         }
     }
-    zero_for_device(dma, va);
-    Ok((va, pa as u64))
+    Ok((va, bus))
 }
 
 /// Clear the queue page at `va` and hand it to the controller: the zeroes
@@ -471,11 +487,19 @@ fn slot_for_device(dma: &dyn DmaDomain, slot: usize, bytes: usize, dir: Directio
     }
 }
 
-/// Give back every page `alloc_page` took (a failed bring-up).
+/// Give back every page `alloc_page` took (a failed bring-up, the controller
+/// confirmed stopped): their mappings first, so a translating domain keeps no
+/// translation to a page the allocator hands to somebody else. A mapping the
+/// domain would not take back keeps all the pages: the controller may still
+/// reach them.
 fn free_pages() {
     // SAFETY: bring-up is single-threaded and the controller is disabled
     // (or was never enabled) before this runs.
     unsafe {
+        if (*(&raw mut MAPS)).unmap_all(DEV.dma) != 0 {
+            azos_drv_sys::kerr!("[NVME] a DMA mapping was not taken back: the controller's pages are not given back");
+            return;
+        }
         for i in 0..ALLOCATED_N {
             let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(ALLOCATED[i]));
         }
@@ -654,6 +678,7 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     if bar == 0 {
         return Err(NvmeError::NoRegisters);
     }
+    let dma = azos_dma::registry::domain_for(Some(info.bdf.requester_id()));
 
     // As many queue pairs as there are CPUs to use them, command slots to
     // keep them busy, and Kconfig allows; the controller and the interrupt
@@ -683,6 +708,9 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
         let mut table = KernelBar::new(table_base);
         for vec in 0..=routed as u16 {
             let (addr, data) = route.target(vec);
+            // The message is a DMA write to the doorbell: a translating
+            // domain must let it through.
+            dma.allow_msi(addr).map_err(|_| NvmeError::Dma)?;
             azos_pci::program_msix_entry(&mut table, &m, vec, addr, data, false);
         }
         azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
@@ -706,7 +734,6 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     // SAFETY: bring-up is single-threaded and runs before any user of `DEV`
     // and `QUEUES`.
     let dev = unsafe { &mut *(&raw mut DEV) };
-    let dma = azos_dma::registry::domain_for(Some(info.bdf.requester_id()));
     if !dma.coherent() {
         kprintln!("[NVME] DMA is not cache-coherent: queue, list and staging pages are synced around every command");
     }
@@ -721,27 +748,47 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
 
     // Memory: the admin pages, then every slot's pages. The I/O queues come
     // after the controller says how many it grants.
-    let (asq, asq_pa) = alloc_page(dma, dma_mask)?;
-    let (acq, acq_pa) = alloc_page(dma, dma_mask)?;
+    let (asq, asq_pa) = alloc_page(dma, dma_mask, Direction::ToDevice)?;
+    let (acq, acq_pa) = alloc_page(dma, dma_mask, Direction::FromDevice)?;
     dev.asq = asq;
     dev.asq_pa = asq_pa;
     dev.acq = acq;
     dev.acq_pa = acq_pa;
     for s in 0..SLOTS {
         for p in 0..SLOT_PAGES {
-            let (va, pa) = alloc_page(dma, dma_mask)?;
+            let (va, pa) = alloc_page(dma, dma_mask, Direction::Bidirectional)?;
             // SAFETY: single-threaded bring-up.
             unsafe {
                 SLOT_VA[s][p] = va;
                 SLOT_PA[s][p] = pa;
             }
         }
-        let (va, pa) = alloc_page(dma, dma_mask)?;
+        let (va, pa) = alloc_page(dma, dma_mask, Direction::ToDevice)?;
         // SAFETY: as above.
         unsafe {
             LIST_VA[s] = va;
             LIST_PA[s] = pa;
         }
+    }
+    // The I/O queue pages for the pairs asked for, before the domain starts
+    // translating: the controller may grant fewer, and the pages of the pairs
+    // it does not are simply never used.
+    for q in 0..queues {
+        let (sq, sq_pa) = alloc_page(dma, dma_mask, Direction::ToDevice)?;
+        let (cq, cq_pa) = alloc_page(dma, dma_mask, Direction::FromDevice)?;
+        // SAFETY: single-threaded bring-up.
+        unsafe { (*(&raw mut QUEUES))[q] = Queue { sq, cq, sq_pa, cq_pa, ..QUEUE_ZERO } };
+    }
+
+    // Every page is mapped: from here a translating domain refuses the
+    // controller anything else.
+    dma.enable().map_err(|_| NvmeError::Dma)?;
+    match azos_dma::owned::confinement(dma.kind()) {
+        azos_dma::owned::Confinement::Translated(unit) => {
+            kprintln!("[NVME] DMA translated by {}: the controller reaches only the pages mapped for it", unit)
+        }
+        azos_dma::owned::Confinement::Checked => kprintln!("[NVME] DMA mappings software-checked"),
+        azos_dma::owned::Confinement::PassThrough => kprintln!("[NVME] DMA NOT translated (pass-through)"),
     }
 
     // Admin queues, then enable (sections 3.1.8 - 3.1.10, 7.6.1).
@@ -786,10 +833,8 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     }
     dev.queues = queues;
     for q in 0..queues {
-        let (sq, sq_pa) = alloc_page(dma, dma_mask)?;
-        let (cq, cq_pa) = alloc_page(dma, dma_mask)?;
-        // SAFETY: single-threaded bring-up.
-        unsafe { (*(&raw mut QUEUES))[q] = Queue { sq, cq, sq_pa, cq_pa, ..QUEUE_ZERO } };
+        // SAFETY: single-threaded bring-up; the pages were set above.
+        let (cq_pa, sq_pa) = unsafe { ((*(&raw const QUEUES))[q].cq_pa, (*(&raw const QUEUES))[q].sq_pa) };
         let qid = qid_of(q);
         dev.admin(|cid| proto::create_io_cq(cid, qid, IO_DEPTH, cq_pa, qid, irq), "create io cq")?;
         dev.admin(|cid| proto::create_io_sq(cid, qid, IO_DEPTH, sq_pa, qid), "create io sq")?;

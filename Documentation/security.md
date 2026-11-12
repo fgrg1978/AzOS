@@ -472,8 +472,11 @@ drivers (`IOMMU_RISCV`, `IOMMU_SMMUV3`, `IOMMU_VTD`, `IOMMU_AMDVI`) are on by
 default where the ISA has PCI and the firmware describes a unit
 (`IOMMU_BYPASS` opts out). The boot gives each function whose driver maps all
 its DMA through its domain (virtio-net/gpu/snd over PCI, e1000e, igc, xHCI) a
-translating domain of its own, with its own cache tag; NVMe and AHCI hand their
-devices physical addresses and stay in pass-through, said per function; a
+translating domain of its own, with its own cache tag; NVMe maps its fixed
+pages through its function's domain too (`IOMMU_STORAGE_TRANSLATE`, on in the
+desktop, server and generic presets; AHCI follows once its driver maps), and
+without the option, or where there is no unit, it hands the controller
+physical addresses and stays in pass-through, said per function; a
 function no kernel driver binds is blocked (`iommu_init`), and so is one whose
 driver gave up (`iommu_settle`, after every PCI driver had its turn; until
 then a function with a driver is in pass-through). The AMD-Vi `Block`

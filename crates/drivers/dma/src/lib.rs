@@ -30,6 +30,7 @@ pub mod ccache;
 pub mod domain;
 pub mod irq_remap;
 pub mod order;
+pub mod owned;
 pub mod registry;
 
 pub use alloc::{alloc_below, canary_free_anyway, free_after_failed_map, leaked_bytes, note_leak, unmap_and_free, PageSource};

@@ -22,10 +22,13 @@
 //! - a driver that maps every DMA through its domain gets a translating
 //!   domain of its own: the driver maps its buffers, then `Dma::enable`
 //!   points the unit at the domain's page table, and from then on a DMA to a
-//!   page nobody mapped is refused and logged by the fault task;
-//! - a driver that hands its device physical addresses (NVMe, AHCI) leaves
-//!   the function in pass-through, said per function (the NVMe driver reads
-//!   only its domain's coherence, to sync its pages);
+//!   page nobody mapped is refused and logged by the fault task. NVMe and
+//!   AHCI are such drivers with Kconfig IOMMU_STORAGE_TRANSLATE
+//!   (`azos_iommu::maps_its_dma`): the NVMe driver maps its fixed pages at
+//!   bring-up; a function whose driver never enables its domain stays in
+//!   pass-through and says so;
+//! - any other driver hands its device physical addresses and leaves the
+//!   function in pass-through, said per function;
 //! - a function no kernel driver binds is blocked. A ring-3 driver of it
 //!   that maps memory for it (`DEVICE_DMA_MAP`) gets a translating domain
 //!   of its own then ([`ring3_domain`]), pointed at an empty table before
@@ -586,13 +589,6 @@ mod hw {
         }
     }
 
-    /// The drivers that map every DMA of their function through its domain
-    /// (`azos_dma::registry::domain_for`) and call `enable` once their
-    /// buffers are mapped: the functions they bind get a translating domain.
-    /// The other kernel drivers of PCI functions (NVMe, AHCI) hand their
-    /// device physical addresses.
-    const MAPS_ITS_DMA: [&str; 6] = ["virtio-net-pci", "virtio-gpu-pci", "virtio-snd-pci", "e1000e", "igc", "xhci"];
-
     /// Where a function's DMA goes.
     enum Placement {
         /// A translating domain of its own; pass-through until its driver
@@ -615,7 +611,7 @@ mod hw {
             return Placement::Bypass("the IOMMU itself");
         }
         match driver {
-            Some(d) if MAPS_ITS_DMA.contains(&d) => Placement::Translate(d),
+            Some(d) if azos_iommu::maps_its_dma(d, azos_limits::IOMMU_STORAGE_TRANSLATE) => Placement::Translate(d),
             Some(_) => Placement::Bypass("its driver hands the device physical addresses"),
             None => Placement::Block,
         }
@@ -900,7 +896,8 @@ mod hw {
         for info in funcs.iter().flatten() {
             let rid = info.bdf.requester_id();
             let driver = crate::boot::hwbus::driver_of(info);
-            match placement(rid, driver, own) {
+            let place = placement(rid, driver, own);
+            match place {
                 Placement::Block => {
                     blocked += 1;
                     continue;
@@ -921,7 +918,13 @@ mod hw {
                     translated += 1;
                     kprintln!("[IOMMU] {} {}: translating", info.bdf, driver.unwrap_or("?"));
                 }
-                (Settled::PassThrough, _) => passed += 1,
+                (Settled::PassThrough, _) => {
+                    passed += 1;
+                    if matches!(place, Placement::Translate(_)) {
+                        azos_drv_sys::kwarn!("[IOMMU] {} {}: its driver did not enable its domain: DMA NOT translated (pass-through)",
+                                             info.bdf, driver.unwrap_or("?"));
+                    }
+                }
                 (Settled::Blocked, Ok(())) => {
                     blocked += 1;
                     kprintln!("[IOMMU] {}: DMA blocked (its driver did not bind)", info.bdf);

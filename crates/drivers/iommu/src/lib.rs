@@ -56,6 +56,21 @@ pub enum DomainMode {
     Translate { root_pa: u64 },
 }
 
+/// Does the kernel driver `driver` map every DMA of its function through the
+/// function's domain, so the function can have a translating domain of its
+/// own? The NIC, GPU, sound and USB host drivers do. The storage drivers
+/// (NVMe, AHCI) do when `storage` says so (Kconfig `IOMMU_STORAGE_TRANSLATE`):
+/// their pages are driver-owned and fixed at bring-up, mapped once; without
+/// it they hand the controller physical addresses and the function stays in
+/// pass-through.
+pub fn maps_its_dma(driver: &str, storage: bool) -> bool {
+    match driver {
+        "virtio-net-pci" | "virtio-gpu-pci" | "virtio-snd-pci" | "e1000e" | "igc" | "xhci" => true,
+        "nvme" | "ahci" => storage && !cfg!(feature = "storage-pass-through-canary"),
+        _ => false,
+    }
+}
+
 /// Where a function stays once its driver had its turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Settled {

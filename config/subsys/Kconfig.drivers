@@ -1263,8 +1263,9 @@ config IOMMU_RISCV
       two-level device directory and polled command and fault queues, and
       puts each PCI function in the domain its driver needs
       (kernel/src/boot/dma.rs): a translating domain of its own when its
-      driver maps its DMA, pass-through when its driver does not (NVMe,
-      AHCI), blocked when no kernel driver binds it. From then on a DMA to a
+      driver maps its DMA, pass-through when its driver does not (NVMe and
+      AHCI without IOMMU_STORAGE_TRANSLATE), blocked when no kernel driver
+      binds it. From then on a DMA to a
       page the driver did not map is refused and the fault is logged
       (`[IOMMU]`). A machine without the function runs without an IOMMU.
       n: no IOMMU is driven.
@@ -1323,6 +1324,32 @@ config IOMMU_BYPASS
       For measuring what confinement costs, or for a device a driver cannot
       yet map through its domain. n (the default): every function is
       confined as IOMMU_RISCV describes.
+
+config IOMMU_STORAGE_TRANSLATE
+    bool "Translate NVMe and AHCI DMA through the IOMMU (a storage controller reaches only the pages its driver mapped)"
+    default y if PRESET_DESKTOP || PRESET_SERVER || PRESET_GENERIC
+    depends on IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI
+    help
+      The NVMe and AHCI drivers own a fixed set of pages for the life of the
+      kernel (queues, command lists, staging buffers, PRP lists), so with
+      this option each is mapped through the controller's own translating
+      IOMMU domain at bring-up and the controller is told the bus addresses
+      the domain returned. A DMA to any page the driver did not map is
+      refused and logged by the fault task (`[IOMMU]`), as for every other
+      PCI function whose driver maps its DMA: a planted or compromised
+      storage controller no longer reaches all of RAM. The mappings stay
+      across a controller reset (the pages are reused) and are taken back
+      before a failed bring-up gives its pages away.
+      n: the controller is handed physical addresses and its function stays
+      in pass-through (the boot says `DMA NOT translated` for it), as it
+      does on a machine with no IOMMU unit whatever this option says.
+      y by default for PRESET_DESKTOP and PRESET_SERVER (the x86_64 and
+      server aarch64 machines they describe have VT-d, AMD-Vi or an SMMU)
+      and for PRESET_GENERIC (QEMU's riscv-iommu-pci, SMMUv3 and VT-d, which
+      the development images boot with); the robot, industrial and
+      embedded presets run on boards with no unit the kernel drives (the
+      VisionFive 2, the K1, the Raspberry Pi 5), where there is nothing to
+      translate through.
 
 config IOMMU_DOMAINS
     int "Translating PCI functions at once (with an IOMMU_* unit)"

@@ -37,3 +37,5 @@ map-keeps-frames-canary = []
 attach-assumed-canary = []
 # Canary: a domain is noted as translating before the unit took it.
 translate-assumed-canary = []
+# Host canary only: the storage drivers are never given a translating domain, whatever Kconfig says.
+storage-pass-through-canary = []

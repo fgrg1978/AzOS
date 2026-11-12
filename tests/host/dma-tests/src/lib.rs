@@ -822,3 +822,93 @@ fn a_function_is_confined_for_interrupts_only_where_they_are_remapped_or_unreach
     assert!(!Absent.confines_interrupts(), "no remapping in the firmware's tables");
     assert!(!PresentOff.confines_interrupts(), "the hardware has it and nothing turned it on");
 }
+
+// ── Pages a driver owns (`azos_dma::owned`) ─────────────────────────────
+
+mod owned {
+    use azos_dma::owned::{confinement, Confinement, MapLog};
+    use azos_dma::{AddrRange, DmaAddr, DmaDomain, DmaError, Direction, DomainKind, DomainOps, SoftState, FULL_RANGE};
+    use std::sync::Mutex;
+
+    const RAM: AddrRange = AddrRange::new(0x8000_0000, 0x1_0000_0000);
+
+    /// A `&self` domain over the software-checked state, as the kernel locks it.
+    struct Dom(Mutex<SoftState<2>>);
+
+    impl Dom {
+        fn new() -> Self {
+            Dom(Mutex::new(SoftState::new(RAM, FULL_RANGE, true)))
+        }
+    }
+
+    impl DmaDomain for Dom {
+        fn map(&self, pa: u64, len: usize, dir: Direction) -> Result<DmaAddr, DmaError> {
+            self.0.lock().unwrap().map(pa, len, dir)
+        }
+        fn unmap(&self, bus: DmaAddr, len: usize) -> Result<(), DmaError> {
+            self.0.lock().unwrap().unmap(bus, len)
+        }
+        fn coherent(&self) -> bool {
+            true
+        }
+        fn kind(&self) -> DomainKind {
+            DomainKind::Soft
+        }
+        fn enable(&self) -> Result<(), DmaError> {
+            Ok(())
+        }
+        fn allow_msi(&self, _doorbell: u64) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    /// **Discriminates.** A failed bring-up takes every mapping back before
+    /// its pages go to the allocator: afterwards the domain holds none, so the
+    /// device reaches none of the pages (a translating domain would still
+    /// translate them). Canary: `owned-keep-mapped-canary`.
+    #[test]
+    fn a_bring_up_that_failed_takes_every_mapping_back() {
+        let d = Dom::new();
+        let mut log: MapLog<4> = MapLog::new();
+        log.map(&d, 0x8000_0000, 0x1000, Direction::ToDevice).unwrap();
+        log.map(&d, 0x8000_1000, 0x1000, Direction::FromDevice).unwrap();
+        assert_eq!(d.map(0x8000_2000, 0x1000, Direction::ToDevice), Err(DmaError::TableFull), "the domain is full of them");
+        assert_eq!(log.unmap_all(&d), 0);
+        assert!(log.is_empty());
+        d.map(0x8000_2000, 0x1000, Direction::ToDevice).expect("the domain holds none of the driver's pages any more");
+        d.map(0x8000_3000, 0x1000, Direction::ToDevice).unwrap();
+    }
+
+    #[test]
+    fn a_refused_map_is_not_remembered_and_a_full_log_maps_nothing() {
+        let d = Dom::new();
+        let mut log: MapLog<1> = MapLog::new();
+        assert_eq!(log.map(&d, 0x10, 0x1000, Direction::ToDevice), Err(DmaError::OutsideRam));
+        assert_eq!(log.len(), 0);
+        log.map(&d, 0x8000_0000, 0x1000, Direction::ToDevice).unwrap();
+        assert_eq!(log.map(&d, 0x8000_1000, 0x1000, Direction::ToDevice), Err(DmaError::TableFull));
+        // The refused one was not mapped behind the log's back.
+        assert_eq!(log.unmap_all(&d), 0);
+        d.map(0x8000_1000, 0x1000, Direction::ToDevice).unwrap();
+        d.map(0x8000_2000, 0x1000, Direction::ToDevice).unwrap();
+    }
+
+    #[test]
+    fn a_mapping_the_domain_refuses_to_take_back_is_counted() {
+        let d = Dom::new();
+        let mut log: MapLog<2> = MapLog::new();
+        let bus = log.map(&d, 0x8000_0000, 0x1000, Direction::ToDevice).unwrap();
+        d.unmap(bus, 0x1000).unwrap();
+        assert_eq!(log.unmap_all(&d), 1, "the page is no longer the domain's to give back: the caller keeps it");
+    }
+
+    /// **Discriminates.** What the driver says about its DMA is what the
+    /// domain it was handed does, not what the placement asked for. Canary:
+    /// `claim-translated-canary` reports a pass-through domain as translated.
+    #[test]
+    fn only_an_iommu_domain_is_reported_as_translating() {
+        assert_eq!(confinement(DomainKind::Identity), Confinement::PassThrough);
+        assert_eq!(confinement(DomainKind::Soft), Confinement::Checked);
+        assert_eq!(confinement(DomainKind::Iommu("riscv-iommu")), Confinement::Translated("riscv-iommu"));
+    }
+}
