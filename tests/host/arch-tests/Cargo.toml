@@ -9,6 +9,8 @@ description = "Host-side tests for the pure parts of arch/riscv and arch/aarch64
 # Run with:  cd tests/host/arch-tests && cargo test --release
 
 [features]
+# Mirrors azos_hyp_mon's (its EL2 code is pulled in): the HCRX write is skipped.
+hyp-hcrx-skip-canary = []
 # `crates/core/hyp-mon/src/arch/ptcheck.rs` (pulled in by path) reads them;
 # their rows run in tests/host/hv-tests: never set here.
 hyp-pe-seq-canary = []
