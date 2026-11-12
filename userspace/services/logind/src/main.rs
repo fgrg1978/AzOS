@@ -182,8 +182,12 @@ fn main() -> ! {
         let mut rep = MsgDesc::default();
         let _ = LoginIdl::dispatch(svc, &req, &mut rep);
         let _ = sys::ipc_reply_v2(call as u64, &rep);
-        // The request held the credential's words.
+        // The request held the credential's words, and the dispatch's frame (now
+        // below this one) the copy it passed by value.
         wipe_msg(&mut req);
         wipe_msg(&mut rep);
+        if !cfg!(feature = "logind-keep-credential-canary") {
+            azos_crypto::ct::scrub_stack();
+        }
     }
 }

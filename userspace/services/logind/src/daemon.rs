@@ -12,8 +12,9 @@
 //! no name, no credential, no root (the kernel's Domain has those). The
 //! credential it is handed is overwritten once the kernel has judged it, the
 //! copy that builds the call's message too, and the stack the call used is
-//! scrubbed; the copy the IDL dispatch unpacked is the request's, wiped by the
-//! caller. A host test sees the daemon's own copy only.
+//! scrubbed. The request and the dispatch frame above this one belong to the
+//! caller: `main` wipes the message and scrubs the stack after each dispatch.
+//! A host test sees the daemon's own copy only.
 
 use azos_login::{ended, state, status, unpack_name, Login, NAME_MAX, NAME_WORDS, CREDENTIAL_WORDS};
 
