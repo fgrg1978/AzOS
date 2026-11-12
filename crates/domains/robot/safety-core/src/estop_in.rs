@@ -303,7 +303,7 @@ fn tick(now: u64) {
                 if latched {
                     flags |= az::status::LATCHED;
                 }
-                if st.judge.deadman.armed() {
+                if DEADMAN_ON && st.judge.deadman.armed() {
                     flags |= az::status::DEADMAN_ARMED;
                 }
                 if st.fired {
