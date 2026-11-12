@@ -1183,6 +1183,20 @@ fn a_key_login_arms_a_grant_for_its_own_user_once_per_command() {
     assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1), "the session is still open");
     crate::keys::drop_in(ssh.tid, true);
     assert_eq!(grant(ssh.tid, b"alice"), Out::err(outcome::DENIED), "the session was ended");
+    // Another task's end of its session is not this one's.
+    assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, KEY, true, 0, 0, &name(b"alice")), Out::ok(()));
+    crate::keys::drop_in(other.tid, true);
+    assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1), "the other task's drop left the session");
+    // The grant lapses with its time to live.
+    at_second(100 + azos_limits::LOGIN_GRANT_TTL_S as u64 + 1);
+    assert_eq!(crate::keys::take_login_grant(ssh.tid), None, "the grant lapsed");
+    at_second(100);
+    // The session is the Domain's: a task that reuses the TID in another
+    // Domain is not the one that reported it.
+    assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1));
+    let fresh = azos_sched::domain::create().expect("a free Domain slot");
+    azos_sched::shim_bind_domain(ssh.tid, fresh);
+    assert_eq!(grant(ssh.tid, b"alice"), Out::err(outcome::DENIED), "another Domain under the same TID");
     drop(other);
     at_second(0);
     tidy();

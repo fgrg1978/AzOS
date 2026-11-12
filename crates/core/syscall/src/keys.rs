@@ -377,11 +377,14 @@ const LOGIN_NO_ROOT: u64 = 4;
 /// enrolled, which is not the same as a table with nobody in it.
 const LOGIN_NO_TOPOLOGY: u64 = 5;
 
-/// The key session the SSH server reported open: its task and the user's root.
-/// One connection is served at a time, so one is open at a time; the next
-/// admitted report replaces it, and [`Keys::login_drop`] closes it. A grant is
-/// armed only for the user of the open session, by the task that reported it.
-static KEY_SESSION: SpinLock<Option<(u32, u32)>> = SpinLock::new(None);
+/// The key session the SSH server reported open: its task, that task's Domain
+/// (whose generation tells a task that reuses the TID of one that died from
+/// it) and the user's root. The server serves one connection at a time, so one
+/// session is open at a time; a server that served several would have the next
+/// admitted report replace the slot, and the grant would follow the last. The
+/// next admitted report replaces it, and [`Keys::login_drop`] closes it. A grant
+/// is armed only for the user of the open session, by the task that reported it.
+static KEY_SESSION: SpinLock<Option<(u32, azos_sched::domain::Key, u32)>> = SpinLock::new(None);
 
 /// The login name in the interface's words, and the row it names in `rows`
 /// (the account's place in the signed topology, 0 for none: an empty or
@@ -950,7 +953,8 @@ pub(crate) fn report_in(
         return Out::err(outcome::DENIED);
     }
     if admitted && !cfg!(feature = "login-session-canary") {
-        *KEY_SESSION.lock() = Some((tid, owner));
+        let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
+        *KEY_SESSION.lock() = Some((tid, dom, owner));
     }
     Out::ok(())
 }
@@ -960,13 +964,14 @@ pub(crate) fn report_in(
 pub(crate) fn grant_in(rows: Option<&[azos_topology::LoginSpec<'_>]>, tid: u32, user: &[u64; NAME_WORDS]) -> Out<u32> {
     let Some(owner) = name_row(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
     let open = *KEY_SESSION.lock();
-    let session_ok = matches!(open, Some((t, o)) if t == tid && o == owner && owner != 0) || cfg!(feature = "login-session-canary");
-    if !session_ok {
-        return Out::err(outcome::DENIED);
-    }
     let Some(dom) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else {
         return Out::err(outcome::NOT_READY);
     };
+    let session_ok = matches!(open, Some((t, d, o)) if t == tid && d == dom && o == owner && owner != 0)
+        || cfg!(feature = "login-session-canary");
+    if !session_ok {
+        return Out::err(outcome::DENIED);
+    }
     let until = now_s() + azos_limits::LOGIN_GRANT_TTL_S as u64;
     if azos_sched::domain::arm_login_grant(dom, owner, until) { Out::ok(owner) } else { Out::err(outcome::NOT_READY) }
 }
@@ -979,7 +984,7 @@ pub(crate) fn drop_in(tid: u32, end_session: bool) {
         return;
     }
     let mut s = KEY_SESSION.lock();
-    if matches!(*s, Some((t, _)) if t == tid) {
+    if matches!(*s, Some((t, _, _)) if t == tid) {
         *s = None;
     }
 }
