@@ -78,7 +78,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", p.display());
     }
     let root = fs::read(&root_path).unwrap_or_default();
-    write!(out, "#[allow(dead_code)]\npub(crate) const ROOT_PUBKEY_BYTES: &[u8] = &[").unwrap();
+    write!(out, "#[cfg(feature = \"key-rotation\")]\npub(crate) const ROOT_PUBKEY_BYTES: &[u8] = &[").unwrap();
     for (i, b) in root.iter().enumerate() {
         if i > 0 { write!(out, ", ").unwrap(); }
         write!(out, "0x{:02x}", b).unwrap();
