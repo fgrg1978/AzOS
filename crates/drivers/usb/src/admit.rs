@@ -104,7 +104,7 @@ impl Admission {
     /// `port` bind a driver?
     pub fn decide(&self, port: u8, vid: u16, pid: u16, class: u8) -> Reason {
         #[cfg(feature = "canary-admit-all")]
-        let _ = (port, vid, pid, class);
+        let _ = (port, vid, pid, class, self.open_without_rows);
         #[cfg(feature = "canary-admit-all")]
         return Reason::Row;
         #[cfg(not(feature = "canary-admit-all"))]
