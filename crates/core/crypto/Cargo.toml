@@ -46,6 +46,8 @@ keyset-canary-record-signature = []
 keyset-canary-last-key = []
 # a verifying key may sign records too, not only the root key
 keyset-canary-root-only = []
+# ROTATE checks for a duplicate before it raises the floor
+keyset-canary-rotate-order = []
 # the volume's min_key_epoch does not lift the floor of a cut chain
 keyset-canary-bootmeta-floor = []
 

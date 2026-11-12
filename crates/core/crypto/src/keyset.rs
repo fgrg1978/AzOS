@@ -109,6 +109,11 @@ pub enum Refusal {
     Busy = 13,
     /// The record chain could not be written (or would outgrow its file).
     Storage = 14,
+    /// The record chain on the volume is shorter than BOOTMETA remembers (it was cut): no record
+    /// is applied until the chain is restored.
+    Cut = 15,
+    /// The recovery slot's signature names a key the record would retire: re-sign it first.
+    RecoverySlot = 16,
 }
 
 impl Refusal {
@@ -328,10 +333,15 @@ impl<const N: usize> KeySet<N> {
                 if !ok_epoch {
                     return Err(Refusal::Epoch);
                 }
+                // A rotation raises first: a tombstone the new floor drops no longer
+                // makes its key a duplicate.
+                if r.op == Op::Rotate && !cfg!(feature = "keyset-canary-rotate-order") {
+                    next.raise(r.epoch);
+                }
                 if next.find(&key_id(SigAlg::CONFIGURED.id(), &k)).is_some() {
                     return Err(Refusal::Duplicate);
                 }
-                if r.op == Op::Rotate {
+                if r.op == Op::Rotate && cfg!(feature = "keyset-canary-rotate-order") {
                     next.raise(r.epoch);
                 }
                 next.insert(&k, r.epoch)?;

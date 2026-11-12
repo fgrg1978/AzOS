@@ -205,7 +205,7 @@ fn a_record_can_never_leave_no_verifying_key() {
     let mut s = set::<4>();
     refused(&mut s, &revoke(A, 1, A), Refusal::LastKey);
     refused(&mut s, &raise(A, 1, 1), Refusal::LastKey);
-    refused(&mut s, &rotate(A, 1, A, 1), Refusal::Duplicate);
+    applied(&mut s, &rotate(A, 1, A, 1)); // the genesis key renewed at epoch 1: its old entry leaves with the raise
     assert!(trusts(&s, A));
 }
 
@@ -351,4 +351,16 @@ fn the_signing_tool_writes_the_records_the_device_reads() {
     let mut s = set::<4>();
     applied(&mut s, &tool);
     assert!(trusts(&s, B));
+}
+
+/// ROTATE raises the floor before it looks for a duplicate, so it can bring back a
+/// key whose tombstone the new floor drops. **Canary:** `keyset-canary-rotate-order`.
+#[test]
+fn a_rotation_can_re_add_a_key_its_floor_drops_the_tombstone_of() {
+    let mut s = set::<4>();
+    applied(&mut s, &add(A, 1, B, 0));
+    applied(&mut s, &revoke(A, 2, B));
+    refused(&mut s, &add(A, 3, B, 1), Refusal::Duplicate);
+    applied(&mut s, &rotate(A, 3, B, 1));
+    assert!(trusts(&s, B) && !trusts(&s, A));
 }
