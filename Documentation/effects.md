@@ -681,6 +681,13 @@ a build with no topology, nothing is installed and nothing is held.
   ceiling is `slow` or `contained`, or a call that carries no badge, is refused
   `Envelope` before a file is written, and the refusal is journalled. The switch
   is the kernel's and stays under the row of the task that calls it.
+  Callers that hold no stamped call right cannot stage: a kernel-originated call
+  to `packages` and a copy the name server lends (both badge 0) are refused, so the
+  `pkg` tool holds its row's call right directly, and a kernel-side stage through
+  the installer would need a badge of its own. A row that declares `READ` beside
+  `WRITE` on `endpoint.packages` is seeded as a server grant, with no badge. The
+  stamped badge does not travel by message (`move_caps` and the spawn handoff both
+  refuse it), so `transfer` on the call right does not lend the row's ceiling.
 * **RT time.** `rt::reserve` asks once per reservation (`rt_receipt::held_by_row`),
   before it masks anything or takes the admission lock, with the reservation's density in parts per
   million of a hart (`azos_common::envelope::RT_CEILING_PPM`); the row caps one
