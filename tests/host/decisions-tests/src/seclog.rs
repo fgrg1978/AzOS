@@ -341,3 +341,66 @@ fn seclog_a_flood_of_safety_refusals_leaves_the_other_classes_their_reserve() {
     let mine = ev.iter().filter(|e| e.0 == SecClass::Safety as u8 && e.3 == 52_000).count();
     assert!(mine <= azos_limits::SEC_LOG_PER_S as usize / 4, "{mine} records copied for one task");
 }
+
+/// The substrate's security ring as the decision server reads it.
+struct SecRing;
+
+impl azos_decisions::SecRing for SecRing {
+    fn each(&self, f: &mut dyn FnMut(u64, u16, &[u8])) {
+        let ring = azos_records::reader(azos_records::SOURCE_SECURITY).expect("a security ring: SEC_LOG on");
+        let (mut c, mut env, mut p) = (ring.oldest(), azos_records::record::Envelope::default(), [0u8; azos_seclog::PAYLOAD]);
+        while ring.read(&mut c, &mut env, &mut p) == azos_records::record::Read::Record {
+            f(env.seq, env.kind, &p[..env.len as usize]);
+        }
+    }
+}
+
+/// What the kernel's sealer publishes after a pass: a seal through `through`.
+fn publish_seal(count: u32, through: u64) {
+    let s = azos_seclog::Seal {
+        backend: azos_seclog::Backend::Forward,
+        flags: 0,
+        count,
+        through,
+        counter: 0,
+        nonce: 1,
+        head: [0; 32],
+        anchor: [0; 32],
+        prev: [0; 32],
+        boot_anchor: [0; 32],
+        sink_lost: 0,
+        sink_start: 0,
+        sink_digest: [0; 32],
+    };
+    let w = azos_records::writer(azos_records::SOURCE_SECURITY).expect("a security ring");
+    let h = azos_records::Head { ts: 0, clock: azos_records::CLOCK_TIMEBASE, kind: kind::SEAL, len: azos_seclog::Seal::LEN as u16, cpu: 0, flags: 0 };
+    w.publish(&h, |p| p.bytes(0, &s.encode()));
+}
+
+/// A refused capture's copy in the substrate's own ring: not sealed until a
+/// seal past it is published, then sealed by that seal; a placement next to
+/// it is never carried.
+#[test]
+fn sealmark_ring_a_refused_capture_is_sealed_by_the_next_seal() {
+    use azos_decisions::{mark, Mark};
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    clock();
+    TIME.store(TIME.load(Ordering::Relaxed) + 10_000, Ordering::Relaxed);
+    let t0 = azos_decision::total();
+    azos_decision::record(Rule::AudioCapture, Verdict::Refuse, 7, [1, 2, 3]);
+    azos_decision::record(Rule::Placement, Verdict::Place, 8, [0, 0, 0]);
+    let mut ids = [0u64; 4];
+    let n = azos_decision::query(&azos_decision::Filter { after: t0, ..azos_decision::Filter::ANY }, &mut ids);
+    let p = azos_decision::lookup(ids[0]).expect("the refusal is held");
+    assert_eq!((n, p.rule), (2, Rule::AudioCapture as u8), "the refusal and the placement are stored");
+    let at = match mark(&SecRing, &p) {
+        Mark::Pending { at } => at,
+        m => panic!("before any seal: {m:?}"),
+    };
+    publish_seal(1, at);
+    assert_eq!(mark(&SecRing, &p), Mark::Pending { at }, "a seal through the record does not cover it");
+    publish_seal(2, head());
+    assert_eq!(mark(&SecRing, &p), Mark::Sealed { at, seal: 2, backend: azos_seclog::Backend::Forward as u8, hardware: false });
+    let q = azos_decision::lookup(ids[1]).expect("the placement is held");
+    assert_eq!(mark(&SecRing, &q), Mark::NotCarried);
+}

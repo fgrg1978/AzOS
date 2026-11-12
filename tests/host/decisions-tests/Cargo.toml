@@ -37,6 +37,8 @@ compact-saturate-canary = ["azos_decision/compact-saturate-canary"]
 compact-identity-canary = ["azos_decision/compact-identity-canary"]
 # The sealed log's reader treats every receipt as chained (azos_seclog's canary of the same name).
 canary-receipts-all-chained = ["azos_seclog/canary-receipts-all-chained"]
+# The seal mark (`sealmark` tests): a seal through the record covers it.
+canary-seal-mark-covers-through = ["azos_decisions/canary-seal-mark-covers-through"]
 
 [profile.release]
 overflow-checks = true

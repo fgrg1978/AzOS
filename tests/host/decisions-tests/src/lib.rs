@@ -18,6 +18,19 @@ pub mod bin;
 #[path = "../../../../userspace/services/why/src/cli.rs"]
 pub mod cli;
 
+/// A sealed log's ring the tests write by hand: `(sequence number, kind,
+/// payload)`, oldest first.
+#[derive(Default)]
+pub struct Ring(pub Vec<(u64, u16, Vec<u8>)>);
+
+impl azos_decisions::SecRing for Ring {
+    fn each(&self, f: &mut dyn FnMut(u64, u16, &[u8])) {
+        for (seq, kind, p) in &self.0 {
+            f(*seq, *kind, p);
+        }
+    }
+}
+
 #[cfg(test)]
 mod compact;
 
@@ -81,8 +94,11 @@ mod tests {
         }
     }
 
-    fn served(rs: &[ProvenanceRecord]) -> RefCell<Service<BinSource>> {
-        let mut s = BinSource::new();
+    /// The server's source with the sealed log's ring the tests hand it.
+    type Bin = BinSource<crate::Ring>;
+
+    fn served(rs: &[ProvenanceRecord]) -> RefCell<Service<Bin>> {
+        let mut s = Bin::new();
         s.load(&bytes(rs));
         RefCell::new(Service(s))
     }
@@ -189,7 +205,7 @@ mod tests {
     #[test]
     fn the_decoder_keeps_whole_records_and_the_newest() {
         let mut b = bytes(&refusals());
-        let mut s = BinSource::new();
+        let mut s = Bin::new();
         // A partial tail is ignored.
         b.extend_from_slice(&[0xAA; PROVENANCE_SIZE - 1]);
         assert_eq!(s.load(&b), 4);
@@ -221,6 +237,9 @@ mod tests {
                 self.1.set(k + 1);
                 let which = if part == 0 { 0 } else { 1 };
                 Ok(pack_part(&self.0[which], part).unwrap())
+            }
+            fn sealed(&self, _id: u64) -> azos_idl::Result<[u64; REPLY_WORDS]> {
+                Ok([0; REPLY_WORDS])
             }
         }
         let c = Flaky(vec![rec(5, Rule::CapDenial, Verdict::Deny, 1, [1, 1, 1]), rec(6, Rule::CapDenial, Verdict::Deny, 2, [2, 2, 2])], Default::default());
@@ -269,7 +288,7 @@ mod tests {
         }
     }
 
-    fn run(cmd: Cmd, s: &RefCell<Service<BinSource>>) -> (Result<i32, Fail>, String) {
+    fn run(cmd: Cmd, s: &RefCell<Service<Bin>>) -> (Result<i32, Fail>, String) {
         let c = DecisionsClient::new(Loop(s));
         let mut out = String::new();
         let r = cli::run(&cmd, &c, &mut out);
@@ -907,6 +926,153 @@ mod tests {
 /// test is red first.
 #[cfg(all(test, feature = "seclog"))]
 mod seclog;
+
+/// `why` says whether a decision is in the sealed security log (Kconfig
+/// `SEC_LOG`, `DECISD_SEAL_MARK`): the decision's event in the log's ring, and
+/// the first seal after it whose `through` (the first record it does not
+/// cover) is past it. The ring here is written by hand; `seclog.rs` reads the
+/// substrate's own.
+///
+/// **Canary.** `canary-seal-mark-covers-through` (a seal whose `through` is the
+/// record counts as covering it): the boundary test goes red.
+#[cfg(test)]
+mod sealmark {
+    use crate::bin::BinSource;
+    use crate::cli::{self, Cmd};
+    use crate::Ring;
+    use azos_decision::{ProvenanceRecord, Rule, Verdict};
+    use azos_decisions::*;
+    use azos_seclog::{kind, Backend, Class, Event, Seal, FLAG_HARDWARE};
+    use std::cell::RefCell;
+
+    struct Loop<'a>(&'a RefCell<Service<BinSource<Ring>>>);
+
+    impl Transport for Loop<'_> {
+        fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
+            let req = *msg;
+            let _ = DecisionsIdl::dispatch(&mut *self.0.borrow_mut(), &req, msg);
+            Ok(())
+        }
+    }
+
+    fn rec(seq: u64, rule: Rule) -> ProvenanceRecord {
+        let mut p = ProvenanceRecord::new(rule as u8, Verdict::Admit as u8, 7, [1, 2, 3]);
+        p.seq = seq;
+        p
+    }
+
+    fn event(id: u64, rule: Rule) -> Vec<u8> {
+        let e = Event { id, subject: 7, rule: rule as u8, verdict: Verdict::Admit as u8, class: Class::Microphone, n: [1, 2, 3], image_hash_prefix: 0, topology_row_id: 0 };
+        e.encode().to_vec()
+    }
+
+    fn seal(count: u32, through: u64, hardware: bool) -> Vec<u8> {
+        let s = Seal {
+            backend: if hardware { Backend::TpmNv } else { Backend::Forward },
+            flags: if hardware { FLAG_HARDWARE } else { 0 },
+            count,
+            through,
+            counter: count as u64,
+            nonce: 9,
+            head: [1; 32],
+            anchor: [2; 32],
+            prev: [3; 32],
+            boot_anchor: [0; 32],
+            sink_lost: 0,
+            sink_start: 0,
+            sink_digest: [0; 32],
+        };
+        s.encode().to_vec()
+    }
+
+    /// Decision 5, a microphone capture, is record 3 of the log.
+    fn ring(seals: &[(u64, u32, u64, bool)]) -> Ring {
+        let mut r = Ring(vec![(1, kind::EVENT, event(4, Rule::AudioCapture)), (3, kind::EVENT, event(5, Rule::AudioCapture))]);
+        for &(seq, count, through, hw) in seals {
+            r.0.push((seq, kind::SEAL, seal(count, through, hw)));
+        }
+        r
+    }
+
+    fn served(recs: &[ProvenanceRecord], ring: Option<Ring>) -> RefCell<Service<BinSource<Ring>>> {
+        let mut s = BinSource::new();
+        s.load(&recs.iter().flat_map(|p| p.to_bytes()).collect::<Vec<_>>());
+        if let Some(r) = ring {
+            s.set_ring(r);
+        }
+        RefCell::new(Service(s))
+    }
+
+    fn asked(s: &RefCell<Service<BinSource<Ring>>>, id: u64) -> Mark {
+        seal_mark(&DecisionsClient::new(Loop(s)), id).unwrap()
+    }
+
+    fn why(s: &RefCell<Service<BinSource<Ring>>>, id: u64) -> String {
+        let mut out = String::new();
+        assert_eq!(cli::run(&Cmd::Chain(id), &DecisionsClient::new(Loop(s)), &mut out), Ok(0));
+        out
+    }
+
+    #[test]
+    fn sealmark_every_mark_survives_the_wire() {
+        for m in [
+            Mark::Unavailable,
+            Mark::NotHeld,
+            Mark::NotCarried,
+            Mark::Gone,
+            Mark::Pending { at: 41 },
+            Mark::Sealed { at: 41, seal: 7, backend: Backend::TpmNv as u8, hardware: true },
+            Mark::Sealed { at: 41, seal: 7, backend: Backend::Forward as u8, hardware: false },
+        ] {
+            assert_eq!(Mark::unpack(&m.pack()), Some(m));
+        }
+        assert_eq!(Mark::pack(Mark::Unavailable), [0; REPLY_WORDS], "a server without the op answers all zero");
+    }
+
+    /// The first seal that covers the record is the one named, and `why`
+    /// ends the chain with it.
+    #[test]
+    fn sealmark_a_covering_seal_marks_the_decision_sealed() {
+        let s = served(&[rec(5, Rule::AudioCapture)], Some(ring(&[(2, 1, 2, true), (4, 2, 4, true), (6, 3, 6, true)])));
+        assert_eq!(asked(&s, 5), Mark::Sealed { at: 3, seal: 2, backend: Backend::TpmNv as u8, hardware: true });
+        let out = why(&s, 5);
+        assert!(out.starts_with("decision 5: audio-capture admit\n"), "{out}");
+        assert!(out.ends_with("  sealed    in seal 2 of this boot, to tpm-nv (security record 3)\n"), "{out}");
+        let s = served(&[rec(5, Rule::AudioCapture)], Some(ring(&[(4, 1, 4, false)])));
+        assert!(why(&s, 5).ends_with("  sealed    in seal 1 of this boot, advisory: forward-only did not take it (security record 3)\n"));
+    }
+
+    /// `through` is the first record a seal does not cover: a seal through
+    /// the decision's own record leaves it to the next one.
+    #[test]
+    fn sealmark_a_seal_through_the_record_does_not_cover_it() {
+        let s = served(&[rec(5, Rule::AudioCapture)], Some(ring(&[(4, 1, 3, true)])));
+        assert_eq!(asked(&s, 5), Mark::Pending { at: 3 });
+        assert!(why(&s, 5).ends_with("  sealed    not yet: security record 3, the next seal covers it\n"));
+        let s = served(&[rec(5, Rule::AudioCapture)], Some(ring(&[(4, 1, 3, true), (8, 2, 8, true)])));
+        assert_eq!(asked(&s, 5), Mark::Sealed { at: 3, seal: 2, backend: Backend::TpmNv as u8, hardware: true });
+    }
+
+    /// A rule the log does not carry is never sealed, whatever the ring holds;
+    /// a security rule whose record the ring no longer holds is unknown.
+    #[test]
+    fn sealmark_a_rule_the_log_does_not_carry_is_never_sealed() {
+        let s = served(&[rec(5, Rule::Placement), rec(9, Rule::CamCapture)], Some(ring(&[(4, 1, 4, true)])));
+        assert_eq!(asked(&s, 5), Mark::NotCarried);
+        assert!(why(&s, 5).ends_with("  sealed    never: not a security rule, the sealed log does not carry it\n"));
+        assert_eq!(asked(&s, 9), Mark::Gone);
+        assert_eq!(asked(&s, 77), Mark::NotHeld);
+    }
+
+    /// Off (no record region granted): the server says it reads no log, and
+    /// `why` says so instead of guessing.
+    #[test]
+    fn sealmark_without_the_ring_the_server_reads_no_log() {
+        let s = served(&[rec(5, Rule::AudioCapture)], None);
+        assert_eq!(asked(&s, 5), Mark::Unavailable);
+        assert!(why(&s, 5).ends_with("  sealed    unknown: the decision server reads no sealed log (Kconfig SEC_LOG, DECISD_SEAL_MARK)\n"));
+    }
+}
 
 #[cfg(test)]
 mod login_lines {

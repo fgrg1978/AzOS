@@ -3677,11 +3677,26 @@ const DECISD_MEM_PAGES: u32 =
 /// first; the public region for the refresh period.
 /// Without an admin region (Kconfig INSPECT off, or INSPECT_ADMIN_PAGES 0)
 /// there are no records to read, and the row asks for none.
-const DECISD_CAPS: &[CapSpec] = if azos_limits::INSPECT && azos_limits::INSPECT_ADMIN_PAGES != 0 {
-    &[DECISIONS_SERVE, TASK_VIEW_CAP, INSPECT_PUBLIC_CAP, INSPECT_ADMIN_CAP]
-} else {
-    &[DECISIONS_SERVE]
-};
+const DECISD_CAPS: &[CapSpec] =
+    decisd_caps(azos_limits::INSPECT && azos_limits::INSPECT_ADMIN_PAGES != 0, azos_limits::DECISD_SEAL_MARK);
+
+/// The kernel's record region, `READ|MAP` (Kconfig `DECISD_SEAL_MARK`): the
+/// sealed security log's ring in it is what `sealed` answers from, the
+/// decision's event and the seal that covers it. Read-only like the sink's
+/// grant ([`LOGD_KLOG_RING`]); the kernel log and telemetry rings beside it
+/// are read by no code of the server.
+const DECISD_KLOG_RING: CapSpec = LOGD_KLOG_RING;
+
+/// `DECISD.ELF`'s row: with the admin region (`admin`), and with the record
+/// region for the seal mark (`seal`), which marks only the records the admin
+/// region gives.
+pub const fn decisd_caps(admin: bool, seal: bool) -> &'static [CapSpec<'static>] {
+    match (admin, seal) {
+        (true, true) => &[DECISIONS_SERVE, TASK_VIEW_CAP, INSPECT_PUBLIC_CAP, INSPECT_ADMIN_CAP, DECISD_KLOG_RING],
+        (true, false) => &[DECISIONS_SERVE, TASK_VIEW_CAP, INSPECT_PUBLIC_CAP, INSPECT_ADMIN_CAP],
+        (false, _) => &[DECISIONS_SERVE],
+    }
+}
 
 /// Does the built-in topology carry the input server's row? It does when the
 /// drivers write its stream (Kconfig `INPUTD`) into a region that exists

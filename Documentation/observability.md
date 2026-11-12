@@ -199,8 +199,14 @@ what `RuleInfo::fields` names.
   (a reply holds seven words and a record is thirteen), re-asked if the slot was
   rewritten in between. On each request the server reads the records again;
   the kernel writes a record into the region before its caller goes on, so a
-  request sees every decision made before it without waiting for a refresh. No
-  text is parsed on either side.
+  request sees every decision made before it without waiting for a refresh.
+  `sealed` says where a record stands in the sealed security log (Kconfig
+  `DECISD_SEAL_MARK`, with `SEC_LOG`): the server's row then also maps the
+  kernel's record region read-only (`MemObj klog.ring`), finds the decision's
+  event in the security ring with loads and the first seal whose `through` is
+  past it, and answers sealed (which seal of the boot, which backend, or
+  advisory), not yet, never (a rule the log does not carry) or unknown (the
+  ring no longer holds the record). No text is parsed on either side.
 - `WHY.ELF` is the client:
 
 ```text

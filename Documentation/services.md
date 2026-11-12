@@ -502,12 +502,14 @@ introspection region (`decisions/records/<n>`: the ring when Kconfig
 `DECISION_REFUSALS_DURABLE`); its row holds the task view the admin region is granted
 against. For each request it waits for the refresh that began after it and reads the
 records again, so a request sees the decisions of the moment it is made. `query` returns the ids that pass
-a filter, `get` returns one part of one record.
+a filter, `get` returns one part of one record, `sealed` whether the record is in the sealed security
+log and which seal of the boot covers it (Kconfig `DECISD_SEAL_MARK`: its row also maps `MemObj
+klog.ring` read-only, for the security ring in it).
 
 **why** is the client: a std program. It holds the call right
 on `endpoint.decisions` and prints the chain a record holds: rule, verdict, subject, the
 numbers the rule compared, the capability slot, the topology row, the image hash prefix and
-the clock. `why --remote` asks the decision server of the peer node through the proxy
+the clock, then `sealed`: the seal of this boot that holds it, not yet, never or unknown. `why --remote` asks the decision server of the peer node through the proxy
 `endpoint.rpc-decisions`. `why crash [TID]` reads the minidump of a task a fault killed
 from the dump files beneath `ROOT_RO`.
 

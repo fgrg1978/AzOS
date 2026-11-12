@@ -7922,3 +7922,32 @@ mod mcp_row_tests {
         assert_eq!(azos_topology::builder::vmmd_pages(&[g(16), g(3)]), own + 19 * 256);
     }
 }
+
+/// The decision server's grant for the seal mark (Kconfig `DECISD_SEAL_MARK`).
+#[cfg(test)]
+mod decisd_seal_mark_tests {
+    use azos_abi::cap::{CapKind, CapPerms};
+    use azos_topology::builder::decisd_caps;
+    use azos_topology::default_minimal;
+
+    fn ring(caps: &[azos_topology::CapSpec]) -> Vec<(CapPerms, bool)> {
+        caps.iter().filter(|c| c.kind == CapKind::MemObj && c.target.as_bytes() == b"klog.ring").map(|c| (c.perms, c.transfer)).collect()
+    }
+
+    /// **On, the row also maps the record region, read-only and not to hand
+    /// on; off, or without the decision records to mark, it does not**, and
+    /// the built-in row is the one its Kconfig asks for.
+    #[test]
+    fn the_seal_mark_grants_the_record_region_read_only() {
+        assert_eq!(ring(decisd_caps(true, true)), vec![(CapPerms::READ.union(CapPerms::MAP), false)]);
+        assert!(ring(decisd_caps(true, false)).is_empty());
+        assert!(ring(decisd_caps(false, true)).is_empty(), "no admin region: no record to mark");
+        let named = |caps: &[azos_topology::CapSpec]| caps.iter().map(|c| (c.kind, c.perms, c.target.as_bytes().to_vec())).collect::<Vec<_>>();
+        assert_eq!(named(&decisd_caps(true, true)[..4]), named(decisd_caps(true, false)), "the rest of the row is unchanged");
+        let t = default_minimal();
+        if let Some(row) = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_DECISD_IMAGE) {
+            let admin = azos_limits::INSPECT && azos_limits::INSPECT_ADMIN_PAGES != 0;
+            assert_eq!(ring(t.caps_of(row)).len(), (admin && azos_limits::DECISD_SEAL_MARK) as usize);
+        }
+    }
+}

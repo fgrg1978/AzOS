@@ -34,22 +34,28 @@ const SECURITY_RULES: [(Rule, SecClass); 20] = [
     (Rule::SafetyLine, SecClass::Safety),
 ];
 
+/// [`Rule::security_class`] of a stored record's rule number: what a reader
+/// of the records (`azos_decisions`) has.
+pub const fn security_class_of(rule: u8, n0: u64) -> Option<SecClass> {
+    let limited = rule == Rule::RefusalLimited as u8;
+    let r = if limited { n0 } else { rule as u64 };
+    let mut i = 0;
+    while i < SECURITY_RULES.len() {
+        if SECURITY_RULES[i].0 as u64 == r {
+            return Some(if limited { SecClass::Limited } else { SECURITY_RULES[i].1 });
+        }
+        i += 1;
+    }
+    None
+}
+
 impl Rule {
     /// The class of the sealed security log (Kconfig `SEC_LOG`) a record of
     /// this rule belongs to, every verdict alike; `n0` is the record's first
     /// number, which names the rule a [`Rule::RefusalLimited`] report held
     /// back. `None`: not a security record.
     pub const fn security_class(self, n0: u64) -> Option<SecClass> {
-        let limited = matches!(self, Rule::RefusalLimited);
-        let r = if limited { n0 } else { self as u64 };
-        let mut i = 0;
-        while i < SECURITY_RULES.len() {
-            if SECURITY_RULES[i].0 as u64 == r {
-                return Some(if limited { SecClass::Limited } else { SECURITY_RULES[i].1 });
-            }
-            i += 1;
-        }
-        None
+        security_class_of(self as u8, n0)
     }
 }
 

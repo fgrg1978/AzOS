@@ -10,6 +10,13 @@ description = "The Decisions object: the typed interface (L13 IDL) to the kernel
 azos_idl = { path = "../../../crates/core/idl" }
 # The record, the filter and the chain printer: the kernel's own definitions.
 azos_decision = { path = "../../../crates/core/decision" }
+# The sealed security log's records (`sealed`): their kinds and decoders.
+azos_seclog = { path = "../../../crates/core/seclog", default-features = false }
+
+[features]
+# A seal whose `through` is the decision's own record counts as covering it
+# (the first record a seal does not cover): the seal-mark tests go red.
+canary-seal-mark-covers-through = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

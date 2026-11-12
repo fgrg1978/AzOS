@@ -8,22 +8,31 @@
 //! region); `main.rs` copies them back to back and [`BinSource::load`] decodes
 //! them into a fixed table; nothing here reads the tree, so the host
 //! suite (`tests/host/decisions-tests`) pulls this file in with `#[path]` and
-//! drives it through the generated stubs.
-use azos_decisions::{Filter, ProvenanceRecord, Source, PROVENANCE_SIZE};
+//! drives it through the generated stubs. The sealed security log's ring,
+//! when the row is granted it, is any [`SecRing`] (`main.rs` maps the
+//! kernel's; the suite hands its own).
+use azos_decisions::{Filter, Mark, ProvenanceRecord, SecRing, Source, PROVENANCE_SIZE};
 
 /// Records the table holds: the kernel publishes as many (Kconfig
 /// `DECISION_VIEW_ROWS`, `kernel/src/boot/inspect_views.rs`).
 pub const MAX: usize = azos_decisions::VIEW_ROWS;
 
-/// The decoded snapshot, oldest first.
-pub struct BinSource {
+/// The decoded snapshot, oldest first, and the sealed log's ring if the row
+/// holds it.
+pub struct BinSource<R> {
     recs: [ProvenanceRecord; MAX],
     n: usize,
+    ring: Option<R>,
 }
 
-impl BinSource {
+impl<R: SecRing> BinSource<R> {
     pub const fn new() -> Self {
-        Self { recs: [ProvenanceRecord::new(0, 0, 0, [0; 3]); MAX], n: 0 }
+        Self { recs: [ProvenanceRecord::new(0, 0, 0, [0; 3]); MAX], n: 0, ring: None }
+    }
+
+    /// The sealed log's ring `sealed` reads.
+    pub fn set_ring(&mut self, ring: R) {
+        self.ring = Some(ring);
     }
 
     /// Replace the snapshot with the whole records in `bytes` (a partial tail
@@ -47,7 +56,7 @@ impl BinSource {
     }
 }
 
-impl Source for BinSource {
+impl<R: SecRing> Source for BinSource<R> {
     /// The newest id held: the records carry no count of their own.
     fn total(&self) -> u64 {
         self.recs[..self.n].iter().map(|p| p.seq).max().unwrap_or(0)
@@ -73,5 +82,9 @@ impl Source for BinSource {
 
     fn lookup(&self, id: u64) -> Option<ProvenanceRecord> {
         self.recs[..self.n].iter().find(|p| p.seq == id).copied()
+    }
+
+    fn sealed(&self, p: &ProvenanceRecord) -> Mark {
+        self.ring.as_ref().map_or(Mark::Unavailable, |r| azos_decisions::mark(r, p))
     }
 }

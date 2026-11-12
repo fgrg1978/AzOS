@@ -13,6 +13,11 @@
 //! records). A record's subject may be a task, hence the
 //! admin region, and the task view its row holds to be granted it.
 //!
+//! With Kconfig `DECISD_SEAL_MARK` the row also maps the kernel's record
+//! region (`MemObj klog.ring`, read-only), and `sealed` reads the sealed
+//! security log's ring in it with loads: the decision's event and the seal
+//! that covers it (`azos_decisions::mark`).
+//!
 //! Request-driven, like `termd`: a calls-only server on `azos_srv` (it sleeps
 //! in the accept), which reads the records again for each call, dispatches and
 //! replies. The records, their filter and the reply words are the library's;
@@ -34,7 +39,48 @@ use bin::BinSource;
 /// The records read at once: the table's worth.
 const FILE_MAX: usize = bin::MAX * azos_decisions::PROVENANCE_SIZE;
 
-static SERVICE: sys::Lock<Service<BinSource>> = sys::Lock::new(Service(BinSource::new()));
+static SERVICE: sys::Lock<Service<BinSource<SecRegion>>> = sys::Lock::new(Service(BinSource::new()));
+
+/// The kernel's record region, for the sealed security log's ring in it.
+struct SecRegion(sys::record::Region);
+
+impl azos_decisions::SecRing for SecRegion {
+    fn each(&self, f: &mut dyn FnMut(u64, u16, &[u8])) {
+        let Some(ring) = self.0.ring_of(sys::record::SOURCE_SECURITY) else { return };
+        let (mut c, mut env, mut p) = (ring.oldest(), sys::record::Envelope::default(), [0u8; azos_seclog::PAYLOAD]);
+        // The kernel keeps writing: a pass reads at most two rings' worth.
+        for _ in 0..2 * ring.entries() {
+            match ring.read(&mut c, &mut env, &mut p) {
+                sys::record::Read::Record => f(env.seq, env.kind, &p[..(env.len as usize).min(p.len())]),
+                sys::record::Read::Empty => return,
+                // Skipped: an event is stored before its decision is published,
+                // so this is another record, or a seal not out yet (not sealed).
+                sys::record::Read::Pending => c += 1,
+                sys::record::Read::Lost(_) | sys::record::Read::Stale => {}
+            }
+        }
+    }
+}
+
+/// The record region the row grants (`MemObj klog.ring`), if it does.
+fn map_records() -> Option<sys::record::Region> {
+    let cap = sys::cap_lookup(sys::ty::SHM.raw(), azos_abi::cap::SHM_KLOG_RING);
+    if cap < 0 {
+        return None;
+    }
+    let mut info = [0u8; sys::SHM_INFO_BYTES];
+    if sys::shm_acquire_typed(cap as u32, &mut info) < 0 {
+        return None;
+    }
+    let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize;
+    let va = sys::shm_map_typed(cap as u32);
+    if va <= 0 {
+        return None;
+    }
+    // SAFETY: a read-only mapping of the kernel's region, held for the life of
+    // the program; `open` checks it is one.
+    unsafe { sys::record::Region::open(va as usize as *const u8, pages * sys::PAGE_SIZE) }
+}
 
 /// The admin region's records back to back into `buf`, in slot order (the
 /// decoder sorts them by id; an empty slot is skipped); the bytes written (0 when the tree is not there: the kernel was built without
@@ -61,7 +107,7 @@ fn read_records(tree: &mut Inspector<'static>, buf: &mut [u8]) -> usize {
 /// a record into the region where it is recorded, so a call sees every
 /// decision made before it, with no wait).
 struct Decisions<'a> {
-    svc: &'a mut Service<BinSource>,
+    svc: &'a mut Service<BinSource<SecRegion>>,
     tree: Option<Inspector<'static>>,
     file: &'a mut [u8],
 }
@@ -87,6 +133,9 @@ fn main() -> ! {
     let tree = public.and_then(|p| unsafe { Inspector::from_mapped(p, admin) }.ok()).filter(|t| t.has_admin());
     if tree.is_none() {
         let _ = sys::console_write(sys::STDOUT, b"[decisd] no admin introspection region: it answers as if the kernel held no decision\n");
+    }
+    if let Some(r) = map_records() {
+        svc.0.set_ring(SecRegion(r));
     }
     Server::calls_only(Calls).run(&mut Decisions { svc, tree, file: &mut file })
 }
