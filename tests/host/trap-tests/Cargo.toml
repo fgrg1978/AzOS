@@ -26,6 +26,8 @@ azos_sync = { path = "shims/sync", package = "trap_test_sync" }
 # Canary (host row, sched-wake-tests): an exec admits its image without counting what the objects keep.
 exec-admit-ignores-objects-canary = []
 domain-cap-no-gen-check-canary = []
+# Gate canary (sched-wake-tests `domain_narrow`, syscall-tests `domain_cap`): `domain::narrow` accepts a ceiling or a page limit above the one in force.
+narrow-widens-canary = []
 # Gate canary (sched-wake-tests `domain_death`): every member's exit tells the death hook (`end_member`), not only the last member's.
 death-notice-on-thread-exit-canary = []
 fresh-reset-walks-hook-canary = []

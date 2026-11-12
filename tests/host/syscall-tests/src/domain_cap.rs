@@ -13,7 +13,8 @@
 // **Canaries.** `domain-cap-no-gen-check-canary` resolves a handle by the
 // Domain's slot alone: `a_handle_does_not_outlive_its_domain_or_name_the_next`
 // goes red. `alert-any-domain-canary` stops asking the handle for `WRITE`:
-// `an_alert_needs_write_on_the_domain_handle` goes red.
+// `an_alert_needs_write_on_the_domain_handle` goes red. `narrow-widens-canary`:
+// `a_parent_narrows_a_child_and_never_widens_it` goes red.
 
 use super::harness::serial;
 use crate::dispatch::SyscallOut;
@@ -249,4 +250,49 @@ fn a_parent_is_given_a_handle_to_a_descendant_by_the_relationship() {
     assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(h.as_raw())), Ok(cd));
     assert_eq!(info(h).0, 0);
     done(&[me], &[pd, cd, xd]);
+}
+
+/// **`DOMAIN_NARROW` takes a handle with `WRITE` and only ever narrows:** the
+/// child's creation limits and page limit change, a request above what is in
+/// force is `-EACCES` and changes nothing, a bit that names nothing and a word
+/// past 32 bits are `-EINVAL`, and a handle without `WRITE` is `-ECAPPERMS`.
+/// Without DOMAIN_CAP the op is `-ENOSYS`.
+#[test]
+fn a_parent_narrows_a_child_and_never_widens_it() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let child = child_in(cd);
+    let narrow = |h: CapHandle, w: [u64; 3]| {
+        let mut out = SyscallOut::new();
+        sys_invoke(u64::from(h.as_raw()), INVOKE_REGS | u64::from(DOMAIN_NARROW), w[0], w[1], w[2], 0, &mut out)
+    };
+    let Some(h) = crate::domain_cap::mint(me, child) else {
+        assert!(!azos_limits::DOMAIN_CAP);
+        assert_eq!(narrow(CapHandle::pack(ty::DOMAIN, 1, 0), [0; 3]), errno(Errno::ENOSYS));
+        done(&[me], &[pd, cd]);
+        return;
+    };
+    domain::set_limit(cd, 100);
+    let read_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, cd).unwrap();
+    assert_eq!(narrow(read_only.raw(), [DOMAIN_NARROW_NO_PORTS, 0, 0]), errno(Errno::ECAPPERMS), "READ does not narrow");
+    assert!(domain::refusal(cd, domain::Create::Port).is_none());
+
+    assert_eq!(narrow(h, [DOMAIN_NARROW_NO_PORTS, 64, 40]), 0);
+    assert!(domain::refusal(cd, domain::Create::Port).is_some(), "no ports");
+    assert!(domain::refusal(cd, domain::Create::Endpoint).is_none());
+    assert!(domain::refusal(cd, domain::Create::MemObj(65)).is_some());
+    assert_eq!(domain::base(cd), 40);
+
+    assert_eq!(narrow(h, [0, 128, 0]), errno(Errno::EACCES), "a ceiling above the one in force");
+    assert_eq!(narrow(h, [DOMAIN_NARROW_NO_ENDPOINTS, 0, 41]), errno(Errno::EACCES), "a page limit above it");
+    assert!(domain::refusal(cd, domain::Create::Endpoint).is_none(), "and nothing of that request took effect");
+    assert_eq!(narrow(h, [4, 0, 0]), errno(Errno::EINVAL), "a bit that names nothing");
+    assert_eq!(narrow(h, [0, 1 << 32, 0]), errno(Errno::EINVAL), "a word past 32 bits");
+    assert_eq!(narrow(h, [DOMAIN_NARROW_NO_ENDPOINTS, 0, 0]), 0);
+    assert!(domain::refusal(cd, domain::Create::Endpoint).is_some());
+
+    assert!(domain::leave(cd));
+    assert_eq!(narrow(h, [DOMAIN_NARROW_NO_PORTS, 0, 0]), errno(Errno::ECAPSTALE), "the Domain ended");
+    done(&[me], &[pd]);
 }

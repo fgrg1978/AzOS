@@ -452,6 +452,21 @@ pub const DOMAIN_INFO: u16 = op(CapKind::Domain, CLASS_READ, 52);
 /// [`DOMAIN_INFO`]'s `w2` flag: the row declared the Domain a security boundary.
 pub const DOMAIN_INFO_F_SECURITY_BOUNDARY: u64 = 1;
 
+/// Narrow what the child Domain may do, one way (a child's limits only ever
+/// lose): `w0` the `DOMAIN_NARROW_*` bits to forbid, `w1` the largest MemObj
+/// it may create in 4 KiB pages (0: leave it), `w2` the frame page limit it is
+/// held to (0: leave it). The creation limits bind the Domain and every Domain
+/// beneath it, and survive an exec of the child; the page limit is the
+/// Domain's own and an exec's row cannot raise it again. `-EACCES` for a
+/// ceiling or a limit above the one in force (nothing is changed), `-EINVAL`
+/// for a bit that names nothing or a word past 32 bits, `-ECAPSTALE` once the
+/// Domain has ended. Needs `WRITE`. Returns 0.
+pub const DOMAIN_NARROW: u16 = op(CapKind::Domain, CLASS_CTL, 53);
+/// [`DOMAIN_NARROW`]'s `w0`: the child may no longer create endpoints.
+pub const DOMAIN_NARROW_NO_ENDPOINTS: u64 = 1;
+/// [`DOMAIN_NARROW`]'s `w0`: the child may no longer create ports.
+pub const DOMAIN_NARROW_NO_PORTS: u64 = 2;
+
 /// Mint a handle (`ty::DOMAIN`, `READ | WRITE`) to the Domain of the task `w0`,
 /// a descendant of the caller (its parent chain, at most 8 steps) that no
 /// `SPAWN_F_DOMAIN_CAP` spawn gave a handle for: a child it forked, an orphan

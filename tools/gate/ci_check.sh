@@ -14277,6 +14277,14 @@ host_job domain_host_canary_row "domain cap: no generation check canary" syscall
     a_handle_does_not_outlive_its_domain_or_name_the_next
 host_job domain_host_canary_row "domain cap: alert any domain canary" syscall-tests alert-any-domain-canary \
     an_alert_needs_write_on_the_domain_handle
+# DOMAIN_NARROW: the Domain's own narrowing has no option (the same in both cells), the op is
+# gated by DOMAIN_CAP (the syscall-tests rows above run it on and off).
+host_job domain_host_row "domain narrow: limits, DOMAIN_CAP on" sched-wake-tests on domain_narrow::
+host_job domain_host_row "domain narrow: limits, DOMAIN_CAP off" sched-wake-tests cap-off domain_narrow::
+host_job domain_host_canary_row "domain narrow: widens canary" sched-wake-tests narrow-widens-canary \
+    a_widening_is_refused_and_changes_nothing
+host_job domain_host_canary_row "domain narrow: op widens canary" syscall-tests narrow-widens-canary \
+    a_parent_narrows_a_child_and_never_widens_it
 # The death notice: the hook, the slot, the handle's revoke and the bind, each with its option on and off.
 host_job domain_host_row "domain death: hook, DOMAIN_DEATH_NOTICE on" sched-wake-tests on domain_death::
 host_job domain_host_row "domain death: hook, DOMAIN_DEATH_NOTICE off" sched-wake-tests death-off domain_death::

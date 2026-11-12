@@ -28,8 +28,9 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   `domain_cap`, zero in; with the new flag `SPAWN_F_DOMAIN_CAP` (16) it is
   the handle (`READ | WRITE`) the kernel mints for the child, and the block
   must be writable. Op `DOMAIN_INFO` (`READ` 52).
-  The op answers `-ENOSYS` and the word is written 0 without Kconfig
-  DOMAIN_CAP. `SYS_ALERT`'s first argument is a `ty::DOMAIN` handle (`WRITE`)
+  Op `DOMAIN_NARROW` (`CTL` 53) with `DOMAIN_NARROW_NO_ENDPOINTS` and
+  `DOMAIN_NARROW_NO_PORTS`. The ops answer `-ENOSYS` and the word is written 0
+  without Kconfig DOMAIN_CAP. `SYS_ALERT`'s first argument is a `ty::DOMAIN` handle (`WRITE`)
   instead of a task id: the TID form is removed for native callers, and
   `libsys::task_kill` is `domain_alert`. Op `DOMAIN_CHILD_CAP` (`CTL` 54, on
   `DOMAIN_SELF`) gives a parent a handle to a descendant it did not spawn with

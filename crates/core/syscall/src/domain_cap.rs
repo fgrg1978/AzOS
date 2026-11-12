@@ -11,7 +11,10 @@
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Errno;
-use azos_abi::invoke::{DOMAIN_INFO, DOMAIN_INFO_F_SECURITY_BOUNDARY, CLASS_CTL};
+use azos_abi::invoke::{
+    CLASS_CTL, DOMAIN_INFO, DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_NARROW, DOMAIN_NARROW_NO_ENDPOINTS,
+    DOMAIN_NARROW_NO_PORTS,
+};
 use azos_ipc::cap::{targets, Cap, CapError};
 use azos_sched::domain::{self, Key};
 
@@ -109,12 +112,16 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
     }
     let need = match c.op {
         DOMAIN_INFO => CapPerms::READ,
+        DOMAIN_NARROW => CapPerms::WRITE,
         _ => return Errno::EINVAL.to_syscall_ret(),
     };
     let key = match resolve(c.tid, c.handle, need, c.op) {
         Ok(k) => k,
         Err(e) => return e,
     };
+    if c.op == DOMAIN_NARROW {
+        return narrow(key, c.w);
+    }
     let Some(i) = domain::info(key) else { return Errno::ECAPSTALE.to_syscall_ret() };
     let (used, limit) = domain::used_limit(key);
     let flags = if i.security_boundary { DOMAIN_INFO_F_SECURITY_BOUNDARY } else { 0 };
@@ -126,4 +133,28 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
     ]);
     c.nrep = 4;
     0
+}
+
+/// [`DOMAIN_NARROW`] on the Domain `key`: `w0` the bits to forbid, `w1` the
+/// MemObj ceiling, `w2` the page limit.
+fn narrow(key: Key, w: [u64; azos_abi::ipc_msg::MSG_WORDS_MAX]) -> i64 {
+    use domain::{Narrow, NarrowError};
+    let known = DOMAIN_NARROW_NO_ENDPOINTS | DOMAIN_NARROW_NO_PORTS;
+    let (Ok(ceiling), Ok(pages)) = (u32::try_from(w[1]), u32::try_from(w[2])) else {
+        return Errno::EINVAL.to_syscall_ret();
+    };
+    if w[0] & !known != 0 {
+        return Errno::EINVAL.to_syscall_ret();
+    }
+    let n = Narrow {
+        no_endpoints: w[0] & DOMAIN_NARROW_NO_ENDPOINTS != 0,
+        no_ports: w[0] & DOMAIN_NARROW_NO_PORTS != 0,
+        memobj_max_pages: ceiling,
+        pages,
+    };
+    match domain::narrow(key, n) {
+        Ok(()) => 0,
+        Err(NarrowError::Widen) => Errno::EACCES.to_syscall_ret(),
+        Err(NarrowError::NoDomain) => Errno::ECAPSTALE.to_syscall_ret(),
+    }
 }

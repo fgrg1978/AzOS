@@ -373,6 +373,9 @@ struct Domain {
     partition: AtomicU16,
     /// `FLAG_*` bits.
     flags: AtomicU32,
+    /// The frame page limit a parent narrowed this Domain to ([`narrow`]; 0:
+    /// none). A row's limit set afterwards (an exec) is held to it.
+    page_cap: AtomicU32,
     /// The exit code the Domain's last member ended with ([`exit_code`]).
     exit: AtomicI32,
     /// The Domain's end was told ([`end_member`]); `exit` holds the code.
@@ -406,10 +409,27 @@ impl Domain {
             login_grant: SpinLock::new(None),
             partition: AtomicU16::new(0),
             flags: AtomicU32::new(0),
+            page_cap: AtomicU32::new(0),
             exit: AtomicI32::new(0),
             ended: AtomicBool::new(false),
             state: UnsafeCell::new(State::new()),
         }
+    }
+
+    /// `pages` held to the page limit a parent narrowed this Domain to: the
+    /// smaller of the two, and the cap itself for "no limit" (0).
+    fn capped(&self, pages: u32) -> u32 {
+        match self.page_cap.load(Ordering::Relaxed) {
+            0 => pages,
+            cap if pages == 0 || pages > cap => cap,
+            _ => pages,
+        }
+    }
+
+    /// [`capped`](Self::capped) for a ceiling, where 0 is "never grows" and
+    /// stays so: a cap never lets a row that declared none grow.
+    fn capped_ceiling(&self, ceiling: u32) -> u32 {
+        if ceiling == 0 { 0 } else { self.capped(ceiling) }
     }
 
     /// What this Domain's subtree is bound by: its `subtree` row and its floor.
@@ -544,6 +564,7 @@ pub fn create_child(parent: Key) -> Option<Key> {
         *d.pressure_port.lock() = None;
         *d.login_grant.lock() = None;
         d.flags.store(0, Ordering::Relaxed);
+        d.page_cap.store(0, Ordering::Relaxed);
         d.exit.store(0, Ordering::Relaxed);
         d.ended.store(false, Ordering::Relaxed);
         d.parent.store(NONE, Ordering::Relaxed);
@@ -823,6 +844,7 @@ pub fn reset_budget_fresh(key: Key) {
 /// Declare the budget limit, in 4 KiB pages (0 = none).
 pub fn set_limit(key: Key, limit: u32) {
     if let Some(d) = get(key) {
+        let limit = d.capped(limit);
         // The row's limit is also where reclaim starts and stops: the high and
         // low watermarks follow from it (none for no limit, or with reclaim off).
         d.budget.set_limit_marked(limit, RECLAIM_HIGH_PCT, RECLAIM_LOW_PCT);
@@ -834,7 +856,7 @@ pub fn set_limit(key: Key, limit: u32) {
 /// drops it.
 pub fn set_ceiling(key: Key, ceiling: u32) {
     if let Some(d) = get(key) {
-        d.budget.set_ceiling(ceiling);
+        d.budget.set_ceiling(d.capped_ceiling(ceiling));
     }
 }
 
@@ -1034,6 +1056,58 @@ pub fn set_policy(key: Key, self_row: Limits, subtree_row: Limits) {
         d.own.store(self_row.narrow(subtree_row).pack(), Ordering::Release);
         d.down.store(subtree_row.pack(), Ordering::Release);
     }
+}
+
+/// What a parent narrows in a child Domain ([`narrow`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Narrow {
+    /// Forbid creating endpoints.
+    pub no_endpoints: bool,
+    /// Forbid creating ports.
+    pub no_ports: bool,
+    /// The largest MemObj, in 4 KiB pages (0: leave the ceiling as it is).
+    pub memobj_max_pages: u32,
+    /// The frame page limit (0: leave it as it is).
+    pub pages: u32,
+}
+
+/// Why [`narrow`] changed nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NarrowError {
+    /// The key names no live Domain.
+    NoDomain,
+    /// A ceiling or a page limit above the one in force: limits only lose.
+    Widen,
+}
+
+/// Narrow the Domain `key` names, one way. The creation limits go into its
+/// `floor` word, the one a [`set_policy`] (the next exec's rows) leaves alone
+/// and every Domain beneath it is held to; the page limit becomes the Domain's
+/// cap, so a row's limit set afterwards is held to it ([`set_limit`]). A
+/// ceiling, or a page limit, above what is in force is refused with nothing
+/// changed. Canary `narrow-widens-canary`: nothing is refused.
+pub fn narrow(key: Key, n: Narrow) -> Result<(), NarrowError> {
+    let _g = LIFECYCLE.lock();
+    let d = get(key).ok_or(NarrowError::NoDomain)?;
+    let floor = Limits::unpack(d.floor.load(Ordering::Acquire));
+    let in_force = Limits::unpack(d.own.load(Ordering::Acquire)).narrow(floor);
+    let limit = d.capped(d.budget.base());
+    let widens = (n.memobj_max_pages != 0
+        && in_force.memobj_max_pages != 0
+        && n.memobj_max_pages > in_force.memobj_max_pages)
+        || (n.pages != 0 && limit != 0 && n.pages > limit);
+    if widens && !cfg!(feature = "narrow-widens-canary") {
+        return Err(NarrowError::Widen);
+    }
+    let asked = Limits { create_endpoints: !n.no_endpoints, create_ports: !n.no_ports, memobj_max_pages: n.memobj_max_pages };
+    d.floor.store(floor.narrow(asked).pack(), Ordering::Release);
+    if n.pages != 0 {
+        d.page_cap.store(n.pages, Ordering::Relaxed);
+        let ceiling = d.budget.ceiling();
+        d.budget.set_limit_marked(n.pages, RECLAIM_HIGH_PCT, RECLAIM_LOW_PCT);
+        d.budget.set_ceiling(d.capped_ceiling(ceiling));
+    }
+    Ok(())
 }
 
 /// The first limit that refuses `what` for the Domain `key` names: its own

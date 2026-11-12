@@ -943,6 +943,10 @@ domain cap: handle, DOMAIN_CAP on	n1	userspace/** crates/core/abi/** crates/core
 domain cap: handle, DOMAIN_CAP off	n1	userspace/** crates/core/abi/** crates/core/syscall/** crates/core/libsys/** sdk/targets/** crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/** crates/core/mm/src/memobj.rs
 domain cap: no generation check canary	n1	userspace/** crates/core/abi/** crates/core/syscall/** crates/core/libsys/** sdk/targets/** crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**
 domain cap: alert any domain canary	n1	userspace/** crates/core/abi/** crates/core/syscall/** crates/core/libsys/** sdk/targets/** crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**
+domain narrow: limits, DOMAIN_CAP on	n1	crates/core/sched/** crates/core/percpu/** crates/core/sync/** kernel/src/tasks/** kernel/src/rt_smoke.rs
+domain narrow: limits, DOMAIN_CAP off	n1	crates/core/sched/** crates/core/percpu/** crates/core/sync/** kernel/src/tasks/** kernel/src/rt_smoke.rs crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**
+domain narrow: widens canary	n1	crates/core/sched/** crates/core/percpu/** crates/core/sync/** kernel/src/tasks/** kernel/src/rt_smoke.rs
+domain narrow: op widens canary	n1	userspace/** crates/core/abi/** crates/core/syscall/** crates/core/libsys/** sdk/targets/**
 domain death: hook, DOMAIN_DEATH_NOTICE on	n1	crates/core/sched/** crates/core/percpu/** crates/core/sync/** kernel/src/tasks/** kernel/src/rt_smoke.rs
 domain death: hook, DOMAIN_DEATH_NOTICE off	n1	crates/core/sched/** crates/core/percpu/** crates/core/sync/** kernel/src/tasks/** kernel/src/rt_smoke.rs
 domain death: thread exit notice canary	n1	crates/core/sched/** crates/core/percpu/** crates/core/sync/** kernel/src/tasks/** kernel/src/rt_smoke.rs userspace/** crates/core/abi/** crates/core/syscall/** crates/core/libsys/** sdk/targets/**
