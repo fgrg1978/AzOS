@@ -23,6 +23,9 @@ canary-logd-telemetry-one-bucket = []
 canary-logd-telemetry-first-wins = []
 canary-logd-resume-across-seam = []
 canary-logd-resume-one-file = []
+# The typed spawn hands back the task id as the child's handle
+# (`crates/core/libsys/src/domain.rs`).
+spawned-task-is-tid-canary = []
 
 # Reproduce the kernel's release profile: overflow-checks is what turns a
 # wrapping computation into a panic, and the clock conversion below exists

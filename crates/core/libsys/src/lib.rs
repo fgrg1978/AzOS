@@ -118,6 +118,23 @@ use fds::SharedFds;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod dev;
 
+// The typed calls: free functions over `Cap<T>` that answer `Result<_, E>`
+// with E the call's family error (`azos_abi::call_error`).
+#[cfg(not(target_arch = "riscv32"))]
+pub mod caps;
+#[cfg(not(target_arch = "riscv32"))]
+pub mod domain;
+#[cfg(not(target_arch = "riscv32"))]
+pub mod mem;
+#[cfg(not(target_arch = "riscv32"))]
+pub mod sched;
+#[cfg(not(target_arch = "riscv32"))]
+pub mod time;
+#[cfg(not(target_arch = "riscv32"))]
+pub use azos_abi::call_error;
+#[cfg(not(target_arch = "riscv32"))]
+pub use azos_abi::cap::{targets, Cap, CapPerms, CapRef, CapTarget};
+
 word64! {
 use core::arch::asm;
 

@@ -1044,6 +1044,34 @@ mod image_profiles {
         include_str!("../../../../crates/core/libsys/src/lib.rs"),
         include_str!("../../../../crates/core/libsys/src/pure.rs"),
     ];
+    /// The typed calls (`sys::MODULE::NAME(..)`): free functions whose bodies
+    /// name their `SYS_*` and op constants, so the scanner follows them as it
+    /// follows the root's, keyed `MODULE::NAME`.
+    const LIBSYS_MODULES: &[(&str, &str)] = &[
+        ("caps", include_str!("../../../../crates/core/libsys/src/caps.rs")),
+        ("domain", include_str!("../../../../crates/core/libsys/src/domain.rs")),
+        ("mem", include_str!("../../../../crates/core/libsys/src/mem.rs")),
+        ("sched", include_str!("../../../../crates/core/libsys/src/sched.rs")),
+        ("time", include_str!("../../../../crates/core/libsys/src/time.rs")),
+    ];
+    /// The module prefixes a program calls typed functions under: the ones
+    /// above, and the families still to come. A call under one of these whose
+    /// function libsys does not define fails the derivation.
+    const TYPED_MODULES: &[&str] = &["caps", "domain", "mem", "sched", "time", "fs", "ring", "net"];
+    /// Module paths a program may name in a `use sys::..` list: the typed
+    /// modules (for their types) and the re-exported ABI modules.
+    fn is_libsys_module(id: &str) -> bool {
+        TYPED_MODULES.contains(&id) || id == "targets" || id == "call_error"
+    }
+    /// Does the typed function `module::name` hand back a handle (a `Cap<T>`,
+    /// or a `Spawned` that holds one)? Its holder closes it on drop.
+    fn typed_returns_cap(module: &str, name: &str) -> bool {
+        let src = LIBSYS_MODULES.iter().find(|m| m.0 == module).map(|m| lex(m.1, false)).unwrap_or_default();
+        let at = src.find(&format!("pub fn {name}")).unwrap_or_else(|| panic!("libsys {module}::{name} has no definition"));
+        let sig = &src[at..at + src[at..].find('{').unwrap_or(0)];
+        let ret = sig.rsplit_once("->").map_or("", |r| r.1);
+        ret.contains("Cap<") || ret.contains("Spawned")
+    }
     /// The std port layer (`crates/core/stdrt`): every trap and op it issues is
     /// reachable from any std program (the allocator, the console, threads,
     /// the clock, `exit`), so a `RustStd` image's row carries all of them.
@@ -1882,7 +1910,8 @@ mod image_profiles {
     fn libsys_fns() -> Fns {
         let mut fns = Fns::new();
         let ops = op_names();
-        for src in LIBSYS {
+        let sources = LIBSYS.iter().map(|&s| ("", s)).chain(LIBSYS_MODULES.iter().copied());
+        for (module, src) in sources {
             let code = lex(src, false);
             let b = code.as_bytes();
             let ids = idents(&code);
@@ -1933,11 +1962,20 @@ mod image_profiles {
                     } else if next_non_ws(body, at + id.len()) == Some(b'(')
                         && prev_non_ws(body, at) != Some(b'.')
                     {
-                        calls.insert(id.to_string());
+                        // `domain::spawn(..)` from another module is kept
+                        // qualified; a bare name resolves in `closure`.
+                        let under = TYPED_MODULES.iter().find(|m| {
+                            body[..at].strip_suffix(&format!("{m}::")).is_some_and(|r| r.as_bytes().last().is_none_or(|&c| !is_ident(c)))
+                        });
+                        calls.insert(match under {
+                            Some(m) => format!("{m}::{id}"),
+                            None => id.to_string(),
+                        });
                     }
                 }
+                let key = if module.is_empty() { name.to_string() } else { format!("{module}::{name}") };
                 assert!(
-                    fns.insert(name.to_string(), (syms, calls)).is_none(),
+                    fns.insert(key, (syms, calls)).is_none(),
                     "libsys defines `{name}` more than once; this scanner would merge \
                      the bodies. Teach it which one the image compiles.",
                 );
@@ -1957,7 +1995,17 @@ mod image_profiles {
             }
             let Some((syms, calls)) = fns.get(&n) else { continue };
             out.extend(syms.iter().cloned());
-            stack.extend(calls.iter().filter(|c| fns.contains_key(*c)).cloned());
+            // A bare call inside a module names that module's function first,
+            // then the root's.
+            let module = n.rsplit_once("::").map(|(m, _)| m);
+            for c in calls {
+                let local = module.filter(|_| !c.contains("::")).map(|m| format!("{m}::{c}"));
+                match local.filter(|l| fns.contains_key(l)) {
+                    Some(l) => stack.push(l),
+                    None if fns.contains_key(c) => stack.push(c.clone()),
+                    None => {}
+                }
+            }
         }
         out
     }
@@ -2172,6 +2220,9 @@ mod image_profiles {
             // v2 call and `Regs` the register form, so the calls it issues
             // are the transport's, whichever client stub it drives.
             let mut dev_transports: Vec<&str> = Vec::new();
+            // A program that holds a `Cap<T>` closes it when it drops it
+            // (`azos_cap_close`, `SYS_CAP_CLOSE`).
+            let mut holds_cap = ["sys::Cap", "azos_libsys::Cap"].iter().any(|q| code.contains(q));
             for prefix in ["use sys::", "use azos_libsys::"] {
                 for (at, _) in code.match_indices(prefix) {
                     let tail = &code[at + prefix.len()..];
@@ -2189,7 +2240,11 @@ mod image_profiles {
                     }
                     let list = dev_list.unwrap_or(list);
                     assert!(!list.contains('*'), "{path}: glob import from libsys");
-                    for (_, id) in idents(list) {
+                    for (at, id) in idents(list) {
+                        // A module on the way to a type (`use sys::domain::Stop`).
+                        if is_libsys_module(id) && list[at + id.len()..].starts_with("::") {
+                            continue;
+                        }
                         assert!(
                             !id.starts_with(|c: char| c.is_ascii_lowercase()),
                             "{path}: imports libsys fn `{id}` by name. The scanner follows \
@@ -2221,6 +2276,29 @@ mod image_profiles {
                         .unwrap_or_else(|| panic!("{path}: calls `sys::dev::{id}(..)`, which DEV_REACH does not describe"));
                     for s in reach.1 {
                         out.insert(*nrs.get(*s).unwrap_or_else(|| panic!("DEV_REACH names {s}, which syscall_nr.rs does not define")));
+                    }
+                    continue;
+                }
+                // `sys::MODULE::NAME(..)`: a typed call, followed through the
+                // module's own body.
+                let typed = TYPED_MODULES.iter().find(|m| {
+                    ["azos_libsys::", "sys::"].iter().any(|q| {
+                        before.strip_suffix(&format!("{q}{m}::")).is_some_and(|rest| rest.as_bytes().last().is_none_or(|&c| !is_ident(c)))
+                    })
+                });
+                if let Some(m) = typed {
+                    if next_non_ws(&code, at + id.len()) != Some(b'(') {
+                        continue; // a type or a const of the module
+                    }
+                    let key = format!("{m}::{id}");
+                    assert!(fns.contains_key(&key), "{path}: calls `sys::{key}(..)`, which libsys does not define");
+                    holds_cap |= typed_returns_cap(m, id);
+                    for s in closure(&fns, &key) {
+                        if let Some(&o) = opn.get(s.as_str()) {
+                            ops_out.insert(o);
+                        } else {
+                            out.insert(*nrs.get(&s).unwrap_or_else(|| panic!("libsys issues {s}, which syscall_nr.rs does not define")));
+                        }
                     }
                     continue;
                 }
@@ -2283,6 +2361,11 @@ mod image_profiles {
                     out.insert(*nrs.get(&s).unwrap_or_else(|| {
                         panic!("libsys issues {s}, which syscall_nr.rs does not define")
                     }));
+                }
+            }
+            if holds_cap {
+                for s in closure(&fns, "azos_cap_close") {
+                    out.insert(*nrs.get(&s).unwrap_or_else(|| panic!("libsys azos_cap_close issues {s}, which syscall_nr.rs does not define")));
                 }
             }
             if !dev_transports.is_empty() {
@@ -2500,6 +2583,35 @@ mod image_profiles {
         // The two raw probes resolve through a fn parameter and a literal.
         assert!(derive("CAPTEST.ELF").contains(&116));
         assert!(derive("ABITEST.ELF").contains(&999));
+    }
+
+    /// **A typed call is followed through its module's body.** A
+    /// `sys::MODULE::NAME(..)` call issues what that function names, not
+    /// nothing (the scanner once matched only `sys::NAME`); a call that hands
+    /// back a handle also issues the close its drop makes.
+    #[test]
+    fn a_typed_call_is_followed_through_its_module() {
+        use azos_abi::syscall_nr as nr;
+        let set = |v: &[u64]| v.iter().map(|&n| n as u16).collect::<BTreeSet<u16>>();
+        let src = "fn f() { let _ = sys::time::sleep_until(5); let _ = sys::domain::pledge(3); }";
+        let (calls, ops) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+        assert_eq!(calls, set(&[nr::SYS_SLEEP_UNTIL, nr::SYS_INVOKE]));
+        assert_eq!(ops, [azos_abi::invoke::DOMAIN_PLEDGE].into_iter().collect());
+        let src = "fn g() { let _ = sys::domain::spawn(b\"X\\0\", None); }";
+        let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+        assert_eq!(calls, set(&[nr::SYS_SPAWN_EX, nr::SYS_CAP_CLOSE]));
+        let src = "fn h(c: &mut sys::Cap<sys::targets::Endpoint>) { let _ = sys::caps::revoke(c); }";
+        let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+        assert_eq!(calls, set(&[nr::SYS_CAP_REVOKE, nr::SYS_CAP_CLOSE]));
+    }
+
+    /// A call under a typed module's prefix that libsys does not define stops
+    /// the derivation instead of issuing nothing.
+    #[test]
+    #[should_panic(expected = "which libsys does not define")]
+    fn a_typed_call_libsys_does_not_define_is_refused() {
+        let src = "fn f() { let _ = sys::fs::open_at(0); }";
+        let _ = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
     }
 
     /// Every ELF the disk image carries has a row, and every row is an ELF the

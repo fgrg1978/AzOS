@@ -12860,6 +12860,9 @@ host_job host_canary_row "logd: resume walk-back canary" libsys-tests canary-log
 host_job host_canary_row "logd: resume seam canary" libsys-tests canary-logd-resume-across-seam the_walk_back_stops_at_the_first_file_of_the_boot
 host_job host_canary_row "logd: telemetry budget canary" libsys-tests canary-logd-telemetry-one-bucket a_chatty_motor_does_not_hold_back_another_motor_or_another_kind
 host_job host_canary_row "logd: telemetry newest canary" libsys-tests canary-logd-telemetry-first-wins the_newest_held_value_of_a_budget_survives_the_period
+# The typed spawn (libsys domain::spawn): the canary hands back the task id as
+# the child's handle, which carries no Domain type tag.
+host_job host_canary_row "libsys: spawned task is its tid canary" libsys-tests spawned-task-is-tid-canary a_spawn_holds_the_childs_domain_handle_not_its_task_id
 host_job host_canary_row "telemetry: encoders canary" behavior-tests telemetry-ring-canary each_encoder_lands_its_fields_in_the_telemetry_ring
 host_job host_canary_row "telemetry: flood canary" behavior-tests telemetry-ring-canary a_telemetry_flood_leaves_the_flight_recorders_ring_alone
 # The host dry boot (tools/gate/azos_sim, `make sim`): its suite, and its canary

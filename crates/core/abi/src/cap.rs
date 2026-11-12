@@ -1208,6 +1208,12 @@ impl<T: CapTarget> core::fmt::Debug for Cap<T> {
     }
 }
 
+impl<T: CapTarget> core::fmt::Debug for CapRef<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        CapHandle(self.raw()).fmt(f)
+    }
+}
+
 // The close is a system call, which this crate does not make: `libsys`
 // defines the symbol. A program that drops a handle without it fails to link
 // rather than leaking the slot, and a direct call is the whole cost.

@@ -21,3 +21,9 @@ azos_libsys_macros = { path = "../libsys-macros" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))', 'cfg(azos_std)'] }
+
+[features]
+# Canary of the typed spawn, never in a build (`libsys-tests` enables it): the
+# child's handle is the task id the call returns, not the Domain handle the
+# kernel wrote into the request.
+spawned-task-is-tid-canary = []

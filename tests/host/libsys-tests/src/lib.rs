@@ -127,6 +127,9 @@ mod log_tool;
 #[cfg(test)]
 mod capdir;
 
+// The typed calls, as shipped, over a fake kernel.
+mod typed;
+
 #[cfg(test)]
 mod ioring_open {
     use super::ioring::{Ring, RingError, IO_RING_VERSION, VERSION};

@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! Tasks and the caller's own Domain, typed: start a task and hold its
+//! `Cap<Domain>`, stop it through that handle, wait for its end, narrow what
+//! the caller may ask of the kernel.
+//!
+//! Every call is one trap; a failure is decoded once, out of line, into the
+//! call's family error.
+
+use azos_abi::call_error::{DomainError, SpawnError, StopError, WaitError};
+use azos_abi::cap::{targets::Domain, Cap};
+use azos_abi::invoke::{DOMAIN_EXIT_STATS, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_WAIT};
+use azos_abi::syscall_nr::{SYS_ALERT, SYS_SPAWN_EX};
+use azos_abi::ushell::{SpawnReq, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION};
+
+use super::{has_nul, invoke, syscall2, syscall4};
+
+/// A started task: the handle to its Domain and the kernel's id for it.
+#[must_use = "dropping it closes the handle to the task's Domain"]
+#[derive(Debug)]
+pub struct Spawned {
+    /// `READ | WRITE` on the child's Domain: stop it, narrow it, watch it.
+    /// `None` in a kernel built without Domain handles (Kconfig `DOMAIN_CAP`).
+    pub task: Option<Cap<Domain>>,
+    /// What [`wait`] names the task by.
+    pub id: u32,
+}
+
+/// Start the image at `path` (NUL-terminated) with `req` (arguments,
+/// environment, working directory, move list; `None`: none). The child's
+/// Domain handle is always asked for, so `req.flags` gains
+/// `SPAWN_F_DOMAIN_CAP` and `req.domain_cap` is the kernel's to write.
+#[inline(always)]
+pub fn spawn(path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnError> {
+    if !has_nul(path) {
+        return Err(SpawnError::Invalid);
+    }
+    let mut own = SpawnReq { version: SPAWN_REQ_VERSION, ..SpawnReq::default() };
+    let req = match req {
+        Some(r) => r,
+        None => &mut own,
+    };
+    req.flags |= SPAWN_F_DOMAIN_CAP;
+    req.domain_cap = 0;
+    let r = unsafe { syscall2(SYS_SPAWN_EX, path.as_ptr() as u64, req as *mut SpawnReq as u64) };
+    if r <= 0 {
+        return Err(spawn_error(r));
+    }
+    #[cfg(not(feature = "spawned-task-is-tid-canary"))]
+    let task = Cap::from_raw(req.domain_cap);
+    #[cfg(feature = "spawned-task-is-tid-canary")]
+    let task = Some(unsafe { Cap::from_raw_unchecked(r as u32) });
+    Ok(Spawned { task, id: r as u32 })
+}
+
+/// How [`stop`] ends a Domain.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stop {
+    how: u64,
+    code: u8,
+    flags: u64,
+}
+
+impl Stop {
+    /// Ask the tasks to stop: their interruptible waits end with `Interrupted`.
+    /// `code` (1..=31) is the reason the stop records.
+    #[inline(always)]
+    pub const fn request(code: u8) -> Self {
+        Self { how: KILL_REQUEST, code, flags: 0 }
+    }
+
+    /// End the tasks at their next return to user mode, with `code` recorded.
+    #[inline(always)]
+    pub const fn force(code: u8) -> Self {
+        Self { how: KILL_FORCE, code, flags: 0 }
+    }
+
+    /// The Domain and every Domain beneath it.
+    #[inline(always)]
+    pub const fn subtree(self) -> Self {
+        Self { flags: KILL_SUBTREE, ..self }
+    }
+}
+
+/// Stop the Domain `task` names (it needs `WRITE`): the number of tasks
+/// stopped.
+#[inline(always)]
+pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
+    let r = unsafe { syscall4(SYS_ALERT, task.raw() as u64, how.how, how.code as u64, how.flags) };
+    if r > 0 {
+        Ok(r as u32)
+    } else {
+        Err(stop_error(r))
+    }
+}
+
+/// Reap `child` and learn its exit code, waiting at most `timeout_ns`
+/// (0: do not block; `azos_abi::invoke::WAIT_FOREVER`: no limit).
+/// `Err(Pending)` when it has not ended in time.
+#[inline(always)]
+pub fn wait(child: &Spawned, timeout_ns: u64) -> Result<i32, WaitError> {
+    let mut code = 0i32;
+    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [child.id as u64, &mut code as *mut i32 as u64, timeout_ns, 0]).0;
+    if r > 0 {
+        Ok(code)
+    } else {
+        Err(wait_error(r))
+    }
+}
+
+/// Narrow what this Domain may ask of the kernel to `mask`
+/// (`azos_abi::invoke::pledge_case` and `pledge_class` bits), one way: the
+/// mask now in force. The Domains created afterwards start narrowed.
+#[inline(always)]
+pub fn pledge(mask: u32) -> Result<u32, DomainError> {
+    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_PLEDGE, [mask as u64, 0, 0, 0]).0;
+    if r >= 0 {
+        Ok(r as u32)
+    } else {
+        Err(domain_error(r))
+    }
+}
+
+/// Put this Domain under the syscall filter `profile`, one way.
+#[inline(always)]
+pub fn filter(profile: u64) -> Result<(), DomainError> {
+    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_SET_FILTER, [profile, 0, 0, 0]).0;
+    if r >= 0 {
+        Ok(())
+    } else {
+        Err(domain_error(r))
+    }
+}
+
+/// One exit-path counter since boot, over every task
+/// (`azos_abi::syscall_nr::EXIT_STAT_*`).
+#[inline(always)]
+pub fn exit_stat(which: u64) -> Result<u64, DomainError> {
+    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_EXIT_STATS, [which, 0, 0, 0]).0;
+    if r >= 0 {
+        Ok(r as u64)
+    } else {
+        Err(domain_error(r))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn spawn_error(w: isize) -> SpawnError {
+    SpawnError::from_word(w)
+}
+
+#[cold]
+#[inline(never)]
+fn stop_error(w: isize) -> StopError {
+    StopError::from_word(w)
+}
+
+#[cold]
+#[inline(never)]
+fn wait_error(w: isize) -> WaitError {
+    WaitError::from_word(w)
+}
+
+#[cold]
+#[inline(never)]
+fn domain_error(w: isize) -> DomainError {
+    DomainError::from_word(w)
+}
