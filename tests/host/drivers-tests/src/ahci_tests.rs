@@ -73,6 +73,7 @@ const P_CMD: usize = 0x18;
 const P_TFD: usize = 0x20;
 const P_SIG: usize = 0x24;
 const P_SSTS: usize = 0x28;
+const P_SCTL: usize = 0x2C;
 const P_SERR: usize = 0x30;
 const P_SACT: usize = 0x34;
 const P_CI: usize = 0x38;
@@ -93,7 +94,9 @@ const CMD_CR: u32 = 1 << 15;
 const IS_DHRS: u32 = 1;
 const IS_PSS: u32 = 1 << 1;
 const IS_SDBS: u32 = 1 << 3;
+const IS_IFS: u32 = 1 << 27;
 const IS_TFES: u32 = 1 << 30;
+const SERR_DIAG_X: u32 = 1 << 26;
 const TFD_OK: u32 = 0x50;
 
 const SECTOR: usize = 512;
@@ -173,13 +176,17 @@ struct PortM {
     cmd: u32,
     tfd: u32,
     serr: u32,
+    /// `PxSCTL`: `DET` (3:0) 1 holds the link in COMRESET.
+    sctl: u32,
     ci: u32,
     sact: u32,
     running: bool,
     /// A fatal error stopped the engine: commands are ignored until `ST` is
     /// cleared.
     halted: bool,
-    /// The commands in the device.
+    /// The commands in the device. A command is the DEVICE's until it ends or
+    /// the device is reset (COMRESET, or an HBA reset that sends one): stopping
+    /// the HBA's engine clears `PxCI`/`PxSACT`, not the disk's queue.
     pending: Vec<Pending>,
     /// The disk's NCQ error state: the tag that failed, until READ LOG EXT of
     /// log 10h is read. A port restart does not end it.
@@ -211,6 +218,7 @@ impl PortM {
             cmd: 0,
             tfd: TFD_OK,
             serr: 0,
+            sctl: 0,
             ci: 0,
             sact: 0,
             running: false,
@@ -257,6 +265,21 @@ struct Inner {
     fault: Fault,
     /// Sectors whose data command always ends with a task file error (UNC).
     bad: Vec<u64>,
+    /// `GHC.HR` sends the disks a COMRESET (the AHCI spec leaves it to the HBA).
+    hr_comresets: bool,
+    /// A task file error clears the command's `PxCI` bit too (an HBA that does).
+    ci_clears_on_tfes: bool,
+    /// `PxCMD.CR` and `FR` never drop once set.
+    stop_stuck: bool,
+    /// `GHC.HR` never clears from this reset on (the first one is bring-up's).
+    hr_stuck_after: Option<u32>,
+    /// IDENTIFY word 83 bit 12: FLUSH CACHE (E7h); word 85 bit 5: write cache on.
+    flush_e7: bool,
+    write_cache: bool,
+    /// COMRESETs the disks saw.
+    comresets: u32,
+    /// Called as the HBA starts a command (cache-maintenance tests).
+    on_issue: Option<fn()>,
     // evidence
     log: Vec<Logged>,
     resets: u32,
@@ -274,8 +297,14 @@ struct Inner {
     violations: Vec<String>,
 }
 
+/// Runs before the model answers a register read, outside its lock: a test
+/// that needs something to happen at one exact point of the driver (an
+/// interrupt in the middle of a reset, another caller while a port restarts)
+/// does it here. A read the hook itself makes does not run it again.
+type ReadHook = Box<dyn FnMut(usize) + Send>;
+
 #[derive(Clone)]
-struct Mock(Arc<Mutex<Inner>>);
+struct Mock(Arc<Mutex<Inner>>, Arc<Mutex<Option<ReadHook>>>);
 
 fn virt(pa: u64) -> usize {
     azos_mm::addr::phys_to_virt(pa as usize)
@@ -312,11 +341,17 @@ impl Inner {
         }
         self.ghc = 0;
         self.his = 0;
-        self.reset_left = self.reset_polls;
+        self.reset_left = if self.hr_stuck_after.is_some_and(|n| self.resets > n) { u32::MAX } else { self.reset_polls };
         let sss = self.cap & CAP_SSS != 0;
+        let comreset = self.hr_comresets;
         for p in self.ports.iter_mut() {
             let (present, atapi, link_polls, busy_polls) = (p.present, p.atapi, p.link_polls, p.busy_polls);
+            // The HBA forgets the commands it held; the disk forgets its own
+            // only when something reset it.
+            let (kept, ncq_error) = if comreset { (Vec::new(), None) } else { (std::mem::take(&mut p.pending), p.ncq_error) };
             *p = PortM::new(present);
+            p.pending = kept;
+            p.ncq_error = ncq_error;
             p.atapi = atapi;
             p.link_polls = link_polls;
             p.busy_polls = busy_polls;
@@ -370,11 +405,12 @@ impl Inner {
             P_IE => p.ie,
             P_CMD => p.cmd,
             P_SERR => p.serr,
+            P_SCTL => p.sctl,
             P_SSTS => {
                 if !p.present || !p.spun {
                     0
-                } else if p.link_left > 0 {
-                    p.link_left -= 1;
+                } else if p.sctl & 0xF == 1 || p.link_left > 0 {
+                    p.link_left = p.link_left.saturating_sub(1);
                     1
                 } else {
                     0x103
@@ -450,6 +486,7 @@ impl Inner {
             P_IS => self.ports[n].is &= !v,
             P_IE => self.ports[n].ie = v,
             P_SERR => self.ports[n].serr &= !v,
+            P_SCTL => self.write_sctl(n, v),
             P_CMD => self.write_cmd(n, v),
             P_SACT => {
                 if self.cap & CAP_SNCQ == 0 {
@@ -492,13 +529,54 @@ impl Inner {
             p.halted = false;
             p.ci = 0;
             p.sact = 0;
-            p.pending.clear();
             p.tfd = TFD_OK;
             self.stops[n] += 1;
         }
+        let stuck = self.stop_stuck;
         let p = &mut self.ports[n];
         let fre = v & CMD_FRE != 0;
-        p.cmd = (v & !(CMD_CR | CMD_FR)) | if p.running { CMD_CR } else { 0 } | if fre { CMD_FR } else { 0 };
+        let cr = p.running || (stuck && p.cmd & CMD_CR != 0);
+        let fr = fre || (stuck && p.cmd & CMD_FR != 0);
+        p.cmd = (v & !(CMD_CR | CMD_FR)) | if cr { CMD_CR } else { 0 } | if fr { CMD_FR } else { 0 };
+    }
+
+    /// `PxSCTL`: `DET` 1 is a COMRESET, which resets the disk (its queue and
+    /// its NCQ error state); back to 0 the link renegotiates and the disk
+    /// sends its signature again (`PxSERR.DIAG.X`).
+    fn write_sctl(&mut self, n: usize, v: u32) {
+        let running = self.ports[n].running || self.ports[n].cmd & CMD_CR != 0;
+        let (was, now) = (self.ports[n].sctl & 0xF, v & 0xF);
+        if now == 1 && was != 1 {
+            if running {
+                self.violation(format!("port {n}: COMRESET with the command engine running"));
+            }
+            self.comresets += 1;
+            let p = &mut self.ports[n];
+            p.pending.clear();
+            p.ncq_error = None;
+        }
+        let p = &mut self.ports[n];
+        if was == 1 && now != 1 && p.present {
+            p.link_left = p.link_polls;
+            p.busy_left = p.busy_polls;
+            p.spun = true;
+            p.serr |= SERR_DIAG_X;
+        }
+        p.sctl = v;
+    }
+
+    /// The bits of `PxCI`/`PxSACT` the HBA still tracks.
+    fn tracked(&self, n: usize) -> u32 {
+        self.ports[n].ci | self.ports[n].sact
+    }
+
+    /// A fatal port error the model did not cause by a command: the engine
+    /// halts, the disk goes on.
+    fn raise(&mut self, n: usize, bits: u32) {
+        let p = &mut self.ports[n];
+        p.is |= bits;
+        p.halted = true;
+        self.his |= 1 << n;
     }
 
     /// `PxCI` bit `k` written: decode slot `k`'s command out of the driver's
@@ -516,7 +594,7 @@ impl Inner {
             return;
         }
         if self.ports[n].pending.iter().any(|pd| pd.log.slot == k) {
-            self.violation(format!("port {n}: slot {k} issued while its command is in flight"));
+            self.violation(format!("port {n}: slot {k} issued while the device holds queued tag {k}"));
             return;
         }
         if clb % 1024 != 0 || fb % 256 != 0 {
@@ -604,6 +682,9 @@ impl Inner {
                 refuse = true;
             }
         }
+        if let Some(f) = self.on_issue {
+            f();
+        }
         self.issued += 1;
         let countdown = self.latency;
         let seq = self.issued;
@@ -623,13 +704,20 @@ impl Inner {
     /// newest queued one.
     fn current(&self, n: usize) -> Option<usize> {
         let p = &self.ports[n];
-        let pick = if self.lifo { p.pending.iter().max_by_key(|pd| pd.seq) } else { p.pending.iter().min_by_key(|pd| pd.seq) };
+        // Only what the HBA still tracks finishes: after its engine stopped
+        // the disk's old commands never reach `PxCI`/`PxSACT` again.
+        let live = self.tracked(n);
+        let cands = p.pending.iter().filter(|pd| live >> pd.log.slot & 1 != 0);
+        let pick = if self.lifo { cands.max_by_key(|pd| pd.seq) } else { cands.min_by_key(|pd| pd.seq) };
         pick.map(|pd| pd.log.slot)
     }
 
     /// A poll of the port while the interrupt is off: the current command
     /// progresses, and ends when its time has come.
     fn tick(&mut self, n: usize) {
+        if self.ports[n].halted {
+            return;
+        }
         let Some(k) = self.current(n) else { return };
         let pd = self.ports[n].pending.iter_mut().find(|pd| pd.log.slot == k).unwrap();
         if pd.countdown == u32::MAX {
@@ -662,6 +750,9 @@ impl Inner {
         let p = &mut self.ports[n];
         let i = p.pending.iter().position(|pd| pd.log.slot == k).unwrap();
         let queued = p.pending.remove(i).log.queued;
+        if self.ci_clears_on_tfes && !queued {
+            p.ci &= !(1 << k);
+        }
         p.tfd = TFD_OK | 1 | errreg << 8;
         p.is |= IS_TFES;
         p.halted = true;
@@ -768,9 +859,10 @@ impl Inner {
                     }
                 }
             }
-            0xEA => {
+            0xEA | 0xE7 => {
                 self.flushes += 1;
-                if self.flush_aborts || !self.flush_ext {
+                let has = if log.cmd == 0xEA { self.flush_ext } else { self.flush_e7 };
+                if self.flush_aborts || !has {
                     abort = Some(0x04);
                 } else {
                     self.durable = self.disk.clone();
@@ -823,7 +915,13 @@ impl Inner {
             w[27 + i] = (name[2 * i] as u16) << 8 | name[2 * i + 1] as u16;
         }
         w[49] = 1 << 9;
-        w[83] = 0x4000 | if self.lba48 { 1 << 10 } else { 0 } | if self.flush_ext { 1 << 13 } else { 0 };
+        w[83] = 0x4000
+            | if self.lba48 { 1 << 10 } else { 0 }
+            | if self.flush_ext { 1 << 13 } else { 0 }
+            | if self.flush_e7 { 1 << 12 } else { 0 };
+        // Words 85-87 are valid when word 87 says so; word 85 bit 5 is the write cache being on.
+        w[85] = if self.write_cache { 1 << 5 } else { 0 };
+        w[87] = 0x4000;
         let sectors = (self.disk.len() / SECTOR) as u64;
         w[60] = 0xFFFF; // 28-bit capacity: wrong on purpose, 100-103 are the truth
         w[61] = 0x0FFF;
@@ -870,6 +968,11 @@ impl Inner {
 
 impl Mock {
     fn rd32(&self, off: usize) -> u32 {
+        let hook = self.1.lock().unwrap().take();
+        if let Some(mut f) = hook {
+            f(off);
+            *self.1.lock().unwrap() = Some(f);
+        }
         self.0.lock().unwrap().rd(off)
     }
     fn wr32(&self, off: usize, val: u32) {
@@ -916,6 +1019,14 @@ impl Mock {
             latency: 2,
             fault: Fault::None,
             bad: Vec::new(),
+            hr_comresets: true,
+            ci_clears_on_tfes: false,
+            stop_stuck: false,
+            hr_stuck_after: None,
+            flush_e7: false,
+            write_cache: true,
+            comresets: 0,
+            on_issue: None,
             log: Vec::new(),
             resets: 0,
             flushes: 0,
@@ -926,7 +1037,7 @@ impl Mock {
             trimmed: Vec::new(),
             stops: vec![0; ports],
             violations: Vec::new(),
-        })));
+        })), Arc::new(Mutex::new(None)));
         m
     }
 
@@ -960,6 +1071,12 @@ impl Mock {
             m.depth = depth;
         });
         m
+    }
+
+    /// The HBA reports `bits` of `PxIS` on its own (an interface or bus error):
+    /// the engine halts, the disk keeps what it holds.
+    fn raise(&self, bits: u32) {
+        self.with(|m| m.raise(0, bits));
     }
 
     /// The device makes progress (the driver slept); the line is asserted.
@@ -1844,6 +1961,129 @@ fn an_ncq_command_past_its_budget_resets_once_and_the_others_end_reset() {
     assert_eq!(take(&hw, tags[0], 1), m.disk(40, 1));
     assert_eq!(take(&hw, tags[1], 1), m.disk(50, 1));
     assert!(cmds(&m).ends_with(&[0xEC, 0x60, 0x60]), "{:?}", cmds(&m));
+    expect(&m, 0);
+}
+
+/// **Discriminates.** An interface error (`PxIS.IFS`) with commands queued
+/// stops the HBA's engine, not the disk's queue: the model keeps what the disk
+/// was given across an `ST` toggle and refuses a slot issued while the disk
+/// holds its tag. The driver resets the disk through the link before the tags
+/// go round again, and ends the commands `Reset` (a write may have reached the
+/// medium). Canary `ahci-no-link-reset-canary`: the plain engine restart, the
+/// commands end `Io` and the next two reads meet the disk's old tags.
+#[test]
+fn an_interface_error_with_commands_queued_resets_the_disk_before_tags_are_reused() {
+    if MAX_SLOTS < 2 {
+        return;
+    }
+    let m = Mock::ncq(1, 0, 64, 4);
+    let hw = new_ahci(&m, false);
+    let first = [start_read(&hw, 4, 1), start_read(&hw, 9, 2)];
+    assert_eq!(m.with(|m| m.ports[0].pending.len()), 2, "both commands are in the disk");
+    m.raise(IS_IFS);
+    assert_eq!(finish(&hw, &first), vec![HwStatus::Reset; 2]);
+    for t in first {
+        hw.release(t);
+    }
+    assert!(!hw.is_dead());
+    assert_eq!(m.with(|m| m.comresets), 1, "the disk was not reset through the link");
+    let again = [start_read(&hw, 4, 1), start_read(&hw, 9, 2)];
+    assert_eq!(finish(&hw, &again), vec![HwStatus::Ok; 2]);
+    assert_eq!(take(&hw, again[0], 1), m.disk(4, 1));
+    assert_eq!(take(&hw, again[1], 2), m.disk(9, 2));
+    expect(&m, 0);
+}
+
+/// **Discriminates.** The timeout's HBA reset does not reset the disk on every
+/// HBA (the model's `hr_comresets` off keeps the disk's queue across `GHC.HR`):
+/// the driver resets the link itself after the HBA, so the tags of the commands
+/// the reset abandoned can be given again. Canary
+/// `ahci-no-hr-comreset-canary`: the reset trusts `GHC.HR`, and the reads
+/// after it meet the disk's old tags.
+#[test]
+fn a_timeout_reset_resets_the_disk_where_the_hba_reset_does_not() {
+    if MAX_SLOTS < 3 {
+        return;
+    }
+    crate::recovery_records::listen();
+    let m = Mock::ncq(1, 0, 256, 32);
+    m.with(|m| m.hr_comresets = false);
+    let hw = new_ahci(&m, false);
+    m.with(|m| m.fault = Fault::Hang);
+    let late = start_read(&hw, 9, 1);
+    reap_for(&hw, BUDGETS.io_us / 2000);
+    let others = [start_read(&hw, 20, 2), start_read(&hw, 30, 1)];
+    let st = finish(&hw, &[late, others[0], others[1]]);
+    assert_eq!(st, vec![HwStatus::Timeout, HwStatus::Reset, HwStatus::Reset]);
+    for t in [late, others[0], others[1]] {
+        hw.release(t);
+    }
+    assert!(!hw.is_dead());
+    assert_eq!(m.with(|m| m.comresets), 1);
+    let tags: Vec<u8> = [40u64, 50, 60].iter().map(|&lba| start_read(&hw, lba, 1)).collect();
+    assert_eq!(finish(&hw, &tags), vec![HwStatus::Ok; 3]);
+    for (t, lba) in tags.iter().zip([40usize, 50, 60]) {
+        assert_eq!(take(&hw, *t, 1), m.disk(lba, 1));
+    }
+    expect(&m, 0);
+}
+
+/// **Discriminates.** An error that stopped the engine while nothing was in
+/// the device (a task file error raised after its command ended) is cleared
+/// before the next command is issued: the model ignores commands until `ST`
+/// toggles, so a driver that drops the event spends its one timeout reset on
+/// the next read. Canary `ahci-idle-error-canary`.
+#[test]
+fn an_error_that_halted_the_engine_while_idle_is_cleared_before_the_next_command() {
+    let m = Mock::new(1, 0, 64);
+    let hw = new_ahci(&m, false);
+    m.raise(IS_TFES);
+    let (st, data) = read(&hw, 6, 2);
+    assert_eq!((st, data), (HwStatus::Ok, m.disk(6, 2)));
+    assert_eq!(m.with(|m| m.resets), 1, "the read spent the timeout reset");
+    assert_eq!(m.with(|m| m.stops[0]), 1);
+    expect(&m, 0);
+}
+
+/// **Discriminates.** The port restart after a fatal error (a link reset takes
+/// milliseconds) does not hold the lock every `start` and `reap` takes: a
+/// caller that starts a command while the link is held in COMRESET is answered
+/// at once, and its command is issued once the port is back. The model runs
+/// the other caller at the first read of `PxSSTS` after the COMRESET. Canary
+/// `ahci-restart-locked-canary`: the restart runs under the lock and the
+/// caller waits for it (the test reports it, it does not hang).
+#[test]
+fn a_port_restart_does_not_hold_the_lock_of_the_other_callers() {
+    if MAX_SLOTS < 3 {
+        return;
+    }
+    let m = Mock::ncq(1, 0, 64, 4);
+    let hw: &'static Ahci<Mock> = Box::leak(Box::new(new_ahci(&m, false)));
+    let first = [start_read(hw, 4, 1), start_read(hw, 9, 1)];
+    m.raise(IS_IFS);
+    let blocked = Arc::new(Mutex::new(None));
+    let spawned = Arc::new(Mutex::new(None));
+    let (m2, b2, s2) = (m.clone(), blocked.clone(), spawned.clone());
+    let mut fired = false;
+    *m.1.lock().unwrap() = Some(Box::new(move |off| {
+        if off != P_BASE + P_SSTS || fired || m2.with(|i| i.comresets) == 0 {
+            return;
+        }
+        fired = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        *s2.lock().unwrap() = Some(std::thread::spawn(move || {
+            let Claim::Tag(t) = hw.claim() else { panic!("no free slot") };
+            hw.start(t, &data_cmd(HwOp::Read, 20, 1, &[])).expect("start");
+            let _ = tx.send(());
+            t
+        }));
+        *b2.lock().unwrap() = Some(rx.recv_timeout(std::time::Duration::from_millis(150)).is_err());
+    }));
+    assert_eq!(finish(hw, &first), vec![HwStatus::Reset; 2]);
+    let other = spawned.lock().unwrap().take().expect("the other caller never ran").join().unwrap();
+    assert_eq!(*blocked.lock().unwrap(), Some(false), "a caller of start waited for the port restart");
+    assert_eq!(finish(hw, &[other]), vec![HwStatus::Ok]);
+    assert_eq!(take(hw, other, 1), m.disk(20, 1));
     expect(&m, 0);
 }
 

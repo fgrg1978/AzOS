@@ -12977,6 +12977,17 @@ host_job host_canary_row "sensor: board block reservation canary" drivers-tests 
 host_job host_canary_row "sensor: robot numbers canary" behavior-tests robot-sensors-swap-canary the_robot_attaches_each_sensor_at_its_topology_number
 host_job host_canary_row "extension: devices phase canary" actuation-tests devices-phase-canary each_boot_phase_runs_once_and_in_order
 host_job host_canary_row "sensors: stream drop canary" drivers-tests sensor-drop-canary a_stream_loses_no_sample_at_the_rate_it_is_read
+# The AHCI host driver (crates/drivers/block/src/ahci.rs), over the model of an
+# HBA and a disk whose queue outlives the HBA's engine (ahci_tests.rs): each
+# canary puts back what one finding of the block audit removed, and the named
+# test, alone, must go red. A port restart resets the disk through the link
+# (an interface error with commands queued, the timeout reset on an HBA whose
+# reset leaves the disk alone), an error that halted an idle engine is cleared
+# before the next command, and the restart holds no lock the other callers take.
+host_job host_canary_row "ahci: link reset after an interface error canary" drivers-tests ahci-no-link-reset-canary an_interface_error_with_commands_queued_resets_the_disk_before_tags_are_reused
+host_job host_canary_row "ahci: link reset after the HBA reset canary" drivers-tests ahci-no-hr-comreset-canary a_timeout_reset_resets_the_disk_where_the_hba_reset_does_not
+host_job host_canary_row "ahci: idle engine error canary" drivers-tests ahci-idle-error-canary an_error_that_halted_the_engine_while_idle_is_cleared_before_the_next_command
+host_job host_canary_row "ahci: restart under the slot lock canary" drivers-tests ahci-restart-locked-canary a_port_restart_does_not_hold_the_lock_of_the_other_callers
 host_job host_canary_row "gpio: unbound falls to board canary" syscall-tests gpio-unbound-falls-to-board-canary a_controller_not_bound_is_no_resource_and_a_pin_past_its_last_is_bad_argument
 host_job host_canary_row "gpio: safety line canary" syscall-tests gpio-safety-guard-canary the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint
 # The same line through the io_ring: the SQ poller's `OP_CALL Gpio::set_dir`.

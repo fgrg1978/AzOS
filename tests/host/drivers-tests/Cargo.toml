@@ -114,6 +114,12 @@ net-queue-no-slot-reset = []
 # mmc.rs's gate canaries (never enabled on the host; known values).
 mmc-flush-canary = []
 mmc-poll-canary = []
+# ahci.rs's canaries (see crates/drivers/block/Cargo.toml): each puts back the
+# behaviour one finding of the block audit removed.
+ahci-no-link-reset-canary = []
+ahci-idle-error-canary = []
+ahci-restart-locked-canary = []
+ahci-no-hr-comreset-canary = []
 # S2 canary: the pipelined ADS1115 read is the blocking one again.
 ads1115-pipeline-canary = []
 # S2 canary: an ADS1115 unit runs outside the device queue.

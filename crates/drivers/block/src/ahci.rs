@@ -107,9 +107,7 @@ use azos_drvkit::Mmio;
 use azos_drv_api::block::{DeviceWait, StallClock, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Recovery, Verdict};
 use azos_sync::kmutex::Mutex;
-#[cfg(feature = "ahci")]
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::{fence, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 // ---- Registers (AHCI 1.3.1, section 3) ----
 
@@ -151,6 +149,7 @@ const P_CMD: usize = 0x18;
 const P_TFD: usize = 0x20;
 const P_SIG: usize = 0x24;
 const P_SSTS: usize = 0x28;
+const P_SCTL: usize = 0x2C;
 const P_SERR: usize = 0x30;
 const P_SACT: usize = 0x34;
 const P_CI: usize = 0x38;
@@ -186,6 +185,14 @@ const TFD_DF: u32 = 1 << 5;
 const TFD_BSY: u32 = 1 << 7;
 /// The ATA error register sits in `PxTFD` 15:8; bit 2 is ABRT.
 const ATA_ERR_ABRT: u32 = 1 << 2;
+
+/// `PxSCTL.DET` (3:0): 1 holds the link in COMRESET (SATA 3 section 11.2);
+/// `PxSERR.DIAG.X` is set when the device answered with its signature.
+const SCTL_DET_MASK: u32 = 0xF;
+const SCTL_DET_RESET: u32 = 1;
+const SERR_DIAG_X: u32 = 1 << 26;
+/// How long the link is held in COMRESET (the spec's minimum is 1 ms).
+const COMRESET_HOLD_US: u64 = 1_000;
 
 const SSTS_DET_MASK: u32 = 0xF;
 const SSTS_DET_PRESENT: u32 = 3;
@@ -514,6 +521,33 @@ impl<R: Mmio> Port<'_, R> {
         true
     }
 
+    /// Device present, PHY up, interface active.
+    fn link_live(&self) -> bool {
+        self.rd(P_SSTS) & (SSTS_DET_MASK | SSTS_IPM_MASK) == SSTS_DET_PRESENT | SSTS_IPM_ACTIVE
+    }
+
+    /// Reset the device through the link (COMRESET: the disk drops its queue
+    /// and every command it holds, and sends its signature again): the one
+    /// thing that does, as stopping the command engine only stops the HBA's
+    /// side. The engine must be stopped. `true`: the link is back and the
+    /// device has left BSY and DRQ with its signature in `PxSIG`.
+    fn comreset(&self, b: &Budgets) -> bool {
+        let sctl = self.rd(P_SCTL) & !SCTL_DET_MASK;
+        // The signature arrives through the FIS receiver.
+        self.wr(P_CMD, self.rd(P_CMD) | CMD_FRE);
+        self.wr(P_SERR, 0xFFFF_FFFF);
+        self.wr(P_SCTL, sctl | SCTL_DET_RESET);
+        let _ = wait_for(COMRESET_HOLD_US, || false);
+        self.wr(P_SCTL, sctl);
+        if !wait_for(b.link_us, || self.link_live()) {
+            return false;
+        }
+        if !wait_for(b.link_us, || self.rd(P_SERR) & SERR_DIAG_X != 0) {
+            azos_drv_sys::kprintln!("[AHCI] no COMINIT seen after the link reset (PxSERR {:#010x})", self.rd(P_SERR));
+        }
+        wait_for(b.ready_us, || self.rd(P_TFD) & (TFD_BSY | TFD_DRQ) == 0 && self.rd(P_SIG) == SIG_ATA)
+    }
+
     /// Start the FIS receiver, wait for the device to leave BSY and DRQ (a
     /// Command List Override clears them where the HBA has one), then start
     /// the command engine (section 10.3.1).
@@ -722,6 +756,10 @@ enum After {
     Reset { late: u32, lba: u64, waited_ms: u64 },
     /// The resets are spent: the policy says dead, reset the HBA.
     Latch,
+    /// A fatal port error ended the commands: restart the engine (`link`:
+    /// reset the disk through the link first, [`Port::comreset`]), with `st`
+    /// not held. [`Ahci::restarting`] is set.
+    Restart { link: bool },
 }
 
 /// The slots' moving parts, behind [`Ahci::st`]: a bit per slot.
@@ -815,6 +853,9 @@ pub struct Ahci<R: Mmio> {
     recovery: Recovery,
     /// `PxIS` bits read and cleared, not yet looked at by the reaper.
     events: AtomicU32,
+    /// The port is being restarted without `st` held: nothing is issued and
+    /// nobody reads its outcome meanwhile.
+    restarting: AtomicBool,
     stall: StallClock,
     waiter: DeviceWait,
     hooks: AtomicPtr<Hooks>,
@@ -861,7 +902,7 @@ impl<R: Mmio> Ahci<R> {
         let mut found = None;
         for n in (0..32u8).filter(|n| pi >> n & 1 != 0) {
             let p = Port { r: &r, base: PORT_BASE + n as usize * PORT_STRIDE };
-            if probe_port(&p, cl_pa, &b) {
+            if probe_port(&p, cl_pa, &b, false) {
                 found = Some(n);
                 break;
             }
@@ -909,6 +950,7 @@ impl<R: Mmio> Ahci<R> {
             ready: AtomicU32::new(0),
             recovery: Recovery::new(Class::Block, "ahci", b.resets),
             events: AtomicU32::new(0),
+            restarting: AtomicBool::new(false),
             stall: StallClock::new(),
             waiter: DeviceWait::new(),
             hooks: AtomicPtr::new(core::ptr::null_mut()),
@@ -1296,7 +1338,7 @@ impl<R: Mmio> Ahci<R> {
             return false;
         }
         self.r.write32(REG_GHC, GHC_AE);
-        if !probe_port(&self.port_regs(), self.cl_pa, &self.b) {
+        if !probe_port(&self.port_regs(), self.cl_pa, &self.b, !cfg!(feature = "ahci-no-hr-comreset-canary")) {
             azos_drv_sys::kerr!("[AHCI] port {}: no disk after the reset", self.port);
             return false;
         }
@@ -1396,12 +1438,29 @@ impl<R: Mmio> Ahci<R> {
         p.start(self.cap, &self.b)
     }
 
+    /// After a fatal error of the link or the host (not a disk's task file
+    /// error): the disk may still hold commands the HBA forgot when its
+    /// engine stopped, and a tag given again would meet them. Stop the engine,
+    /// reset the disk through the link, start again. `false`: the port did not
+    /// come back.
+    fn relink(&self) -> bool {
+        let p = self.port_regs();
+        if !p.stop(&self.b) || !p.comreset(&self.b) {
+            return false;
+        }
+        p.wr(P_SERR, 0xFFFF_FFFF);
+        p.wr(P_IS, 0xFFFF_FFFF);
+        self.r.write32(REG_IS, 1 << self.port);
+        self.events.store(0, Ordering::Release);
+        p.start(self.cap, &self.b)
+    }
+
     /// Issue the armed commands in the order they were started, while the
     /// device takes them: queued commands together, one that is not queued
     /// alone (after the queued ones in the device are over; the queued ones
     /// started after it wait for it). Caller holds `st`.
     fn kick(&self, st: &mut Slots) {
-        if !self.recovery.live() || st.log.is_some() {
+        if !self.recovery.live() || st.log.is_some() || self.restarting.load(Ordering::Acquire) {
             return;
         }
         while st.armed != 0 {
@@ -1411,9 +1470,15 @@ impl<R: Mmio> Ahci<R> {
                 break;
             }
             if st.queued == 0 {
-                // Whatever the port said before this command is not about it.
-                self.harvest();
-                self.events.store(0, Ordering::Release);
+                // What the port said before this command is not about it, but
+                // an error that stopped its engine while nothing was in the
+                // device still has to be cleared: the command would be
+                // ignored.
+                if self.take_events() & IS_FATAL != 0 && !cfg!(feature = "ahci-idle-error-canary") && !self.restart_port() {
+                    self.latch_dead("port restart failed", false);
+                    st.end_all(HwStatus::Io);
+                    return;
+                }
             }
             let bit = 1u32 << k;
             self.put_header(k, cmd_header(c.write, c.prdtl as usize, self.ct_pa[k]));
@@ -1443,9 +1508,10 @@ impl<R: Mmio> Ahci<R> {
     /// its budget goes to the timeout policy ([`Ahci::on_timeout`]); the
     /// answer says what the caller does once it has let go of `st`.
     fn outcome(&self, st: &mut Slots) -> After {
-        if self.recovery.resetting() {
-            // Another reaper is resetting the HBA: the commands in the device
-            // are its to end, and the registers are not to be read meanwhile.
+        if self.recovery.resetting() || self.restarting.load(Ordering::Acquire) {
+            // Another reaper is resetting the HBA or restarting the port: the
+            // commands in the device are its to end, and the registers are not
+            // to be read meanwhile.
             return After::Nothing;
         }
         let ev = self.take_events();
@@ -1482,19 +1548,29 @@ impl<R: Mmio> Ahci<R> {
             let single = st.single;
             let optional = single != 0 && st.cmd[single.trailing_zeros() as usize].optional;
             let aborted = optional && (tfd >> 8) & ATA_ERR_ABRT != 0 && ev & IS_TFES != 0;
+            // A disk's own error leaves the disk as it was; an error of the
+            // link or the host leaves it holding what it was given.
+            let link = ev & (IS_IFS | IS_HBDS | IS_HBFS) != 0 && !cfg!(feature = "ahci-no-link-reset-canary");
+            let held = if link { HwStatus::Reset } else { HwStatus::Io };
             if !aborted {
-                azos_drv_sys::kerr!("[AHCI] port {}: error interrupt {:#010x}, task file {:#06x}: {} command(s) failed, port restarted",
-                    self.port, ev & IS_FATAL, tfd & 0xFFFF, (st.queued | single).count_ones());
+                azos_drv_sys::kerr!("[AHCI] port {}: error interrupt {:#010x}, task file {:#06x}: {} command(s) failed, port {}",
+                    self.port, ev & IS_FATAL, tfd & 0xFFFF, (st.queued | single).count_ones(),
+                    if link { "restarted after a link reset" } else { "restarted" });
             }
-            st.end(st.queued, HwStatus::Io);
-            st.end(single, if aborted { HwStatus::Unsupported } else { HwStatus::Io });
+            st.end(st.queued, held);
+            st.end(single, if aborted { HwStatus::Unsupported } else { held });
             st.queued = 0;
             st.single = 0;
-            if !self.restart_port() {
-                self.latch_dead("port restart failed", false);
-                st.end_all(HwStatus::Io);
+            if cfg!(feature = "ahci-restart-locked-canary") {
+                let ok = if link { self.relink() } else { self.restart_port() };
+                if !ok {
+                    self.latch_dead("port restart failed", false);
+                    st.end_all(HwStatus::Io);
+                }
+                return After::Nothing;
             }
-            return After::Nothing;
+            self.restarting.store(true, Ordering::Release);
+            return After::Restart { link };
         }
         if st.single != 0 && p.rd(P_CI) & st.single == 0 {
             fence(Ordering::Acquire);
@@ -1630,11 +1706,11 @@ fn bios_handoff<R: Mmio>(r: &R, b: &Budgets) -> Result<(), AhciError> {
 /// `absent_us` has nothing) and for the device to leave BSY and send its
 /// signature. Leaves the port stopped, with the FIS receiver on when it
 /// found a disk.
-fn probe_port<R: Mmio>(p: &Port<'_, R>, cl_pa: u64, b: &Budgets) -> bool {
+fn probe_port<R: Mmio>(p: &Port<'_, R>, cl_pa: u64, b: &Budgets, hard: bool) -> bool {
     if !p.stop(b) {
         return false;
     }
-    let found = probe_stopped_port(p, cl_pa, b);
+    let found = probe_stopped_port(p, cl_pa, b, hard);
     if !found {
         // Quiet again: no FIS receiver writing into memory that goes back.
         let _ = p.stop(b);
@@ -1642,7 +1718,7 @@ fn probe_port<R: Mmio>(p: &Port<'_, R>, cl_pa: u64, b: &Budgets) -> bool {
     found
 }
 
-fn probe_stopped_port<R: Mmio>(p: &Port<'_, R>, cl_pa: u64, b: &Budgets) -> bool {
+fn probe_stopped_port<R: Mmio>(p: &Port<'_, R>, cl_pa: u64, b: &Budgets, hard: bool) -> bool {
     let clb = cl_pa + CL_OFF as u64;
     let fb = cl_pa + FB_OFF as u64;
     p.wr(P_CLB, clb as u32);
@@ -1655,8 +1731,13 @@ fn probe_stopped_port<R: Mmio>(p: &Port<'_, R>, cl_pa: u64, b: &Budgets) -> bool
     // spin up (staggered spin-up holds the device until this), and receive
     // FISes, so the signature has somewhere to land.
     p.wr(P_CMD, cmd | CMD_SUD | CMD_FRE | if cmd & CMD_CPD != 0 { CMD_POD } else { 0 });
-    // Device present, PHY up, interface active.
-    let live = || p.rd(P_SSTS) & (SSTS_DET_MASK | SSTS_IPM_MASK) == SSTS_DET_PRESENT | SSTS_IPM_ACTIVE;
+    // After an HBA reset the disk is told to reset too: whether `GHC.HR` does
+    // is the HBA's business, and a disk that kept the commands of before is
+    // given the tags of the ones after.
+    if hard && !p.comreset(b) {
+        return false;
+    }
+    let live = || p.link_live();
     let start = now();
     let absent_ticks = b.absent_us.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000;
     // Nothing (or an offline device) for `absent_us` is an empty port; a
@@ -1807,6 +1888,21 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
                 drop(st);
                 self.latch_dead("command timeout, resets spent", true);
                 st = self.st.lock();
+            }
+            After::Restart { link } => {
+                // The waits take milliseconds: not under `st`, which every
+                // caller of `start` and `reap` takes.
+                self.publish(&st);
+                drop(st);
+                let ok = if link { self.relink() } else { self.restart_port() };
+                if !ok {
+                    self.latch_dead("port restart failed", false);
+                }
+                self.restarting.store(false, Ordering::Release);
+                st = self.st.lock();
+                if !ok {
+                    st.end_all(HwStatus::Io);
+                }
             }
         }
         self.kick(&mut st);

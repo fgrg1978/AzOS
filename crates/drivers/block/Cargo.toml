@@ -36,6 +36,18 @@ nvme-prp-canary = ["nvme", "azos_nvme/canary-prp"]
 # the MSI message) is the kernel's; this crate gets the mapped ABAR.
 ahci = ["dep:azos_dma", "dep:azos_mm", "dep:azos_arch"]
 
+# Host-test canaries of ahci.rs (`tests/host/drivers-tests`), never enabled in a
+# kernel build: each puts back the behaviour one audit finding removed, and
+# the named test must go red.
+# A fatal link/host error restarts the engine without resetting the disk.
+ahci-no-link-reset-canary = []
+# A fatal error that arrived while nothing was in the device is dropped.
+ahci-idle-error-canary = []
+# The restart after a fatal error runs with the slot lock held.
+ahci-restart-locked-canary = []
+# The timeout reset trusts `GHC.HR` to reset the disk.
+ahci-no-hr-comreset-canary = []
+
 # Kconfig USB_STORAGE: a USB mass-storage disk behind the request layer
 # (usb_msc.rs), over the USB host's mass-storage class driver.
 usb-msc = ["dep:azos_usb", "dep:azos_arch"]
