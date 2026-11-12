@@ -188,21 +188,21 @@ pub fn caller_holds_token() -> bool {
 }
 
 /// Does an admitted device justify `name` for the class server `tid` is
-/// (Kconfig `LX_MODULE_MAP_PER_ID`)? A task whose row names no class is
-/// justified for nothing.
+/// (Kconfig `LX_MODULE_MAP_PER_ID`)? The reason when not. A task whose row
+/// names no class is justified for nothing.
 #[cfg(feature = "lx-map-per-id")]
-fn device_justifies(tid: u32, name: &[u8]) -> bool {
+fn device_justifies(tid: u32, name: &[u8]) -> Result<(), module_map::PinRefusal> {
     let row = crate::natfork::row_of(tid);
     let class = row.zip(azos_topology::get()).and_then(|(r, t)| t.tasks().get(r)).map_or("", |t| t.lx_class.as_str());
-    let Ok(name) = core::str::from_utf8(name) else { return false };
+    let name = core::str::from_utf8(name).map_err(|_| module_map::PinRefusal::Unjustified)?;
     if class.is_empty() {
-        return false;
+        return Err(module_map::PinRefusal::Unjustified);
     }
     with_wanted(class, |leaves| {
         #[cfg(feature = "lx-server-per-device")]
         return PINS.lock().permit(tid, MODULE_MAP, class, leaves, name);
         #[cfg(not(feature = "lx-server-per-device"))]
-        module_map::justified(MODULE_MAP, class, leaves, name)
+        if module_map::justified(MODULE_MAP, class, leaves, name) { Ok(()) } else { Err(module_map::PinRefusal::Unjustified) }
     })
 }
 
@@ -356,15 +356,17 @@ pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i6
     // Gate canary (`lx-unjustified`): a listed module is admitted whatever the
     // admitted devices want.
     #[cfg(feature = "lx-map-per-id")]
-    if !(CANARY_RT && canary(canaries::UNJUSTIFIED)) && !device_justifies(tid, name) {
-        let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
-        if prior < 8 {
-            azos_drv_sys::kwarn!(
-                "[LX] module verify REFUSED: tid {} {} no admitted device of the caller's class justifies it (refusal {} RECORDED)",
-                tid, core::str::from_utf8(name).unwrap_or("?"), prior + 1
-            );
+    if let Err(why) = device_justifies(tid, name) {
+        if !(CANARY_RT && canary(canaries::UNJUSTIFIED)) {
+            let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
+            if prior < 8 {
+                azos_drv_sys::kwarn!(
+                    "[LX] module verify REFUSED: tid {} {} {} (refusal {} RECORDED)",
+                    tid, core::str::from_utf8(name).unwrap_or("?"), why.text(), prior + 1
+                );
+            }
+            return err(Errno::EPERM);
         }
-        return err(Errno::EPERM);
     }
 
     let page = azos_arch::PAGE_SIZE as u64;

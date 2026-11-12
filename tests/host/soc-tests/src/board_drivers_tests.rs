@@ -191,7 +191,7 @@ impl Drivers for Registry<'_, '_, '_> {
 }
 
 fn rules<'a>(native: &'a [NativeEntry], policy: Policy) -> hw::Rules<'a> {
-    hw::Rules { native, linux: &[], rows: &[], policy }
+    hw::Rules { native, linux: &[], rows: &[], policy, linux_per_device: false }
 }
 
 /// Run `f` over a registry on the rig for `blob`.

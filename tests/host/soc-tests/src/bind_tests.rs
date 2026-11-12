@@ -472,7 +472,7 @@ const NATIVE: &[NativeEntry] = &[NativeEntry { pattern: Pattern::Dt("snps,dw-apb
 const LINUX: &[hw::LinuxEntry] = &[hw::LinuxEntry { pattern: Pattern::Dt("sony,imx219"), class: "media", module: "imx219" }];
 
 fn rules<'a>(policy: Policy) -> hw::Rules<'a> {
-    hw::Rules { native: NATIVE, linux: LINUX, rows: &[], policy }
+    hw::Rules { native: NATIVE, linux: LINUX, rows: &[], policy, linux_per_device: false }
 }
 
 fn dt_device(fdt: &Fdt<'_>, path: &str, compat: &[u8]) -> Device {

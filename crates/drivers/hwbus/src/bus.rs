@@ -209,6 +209,11 @@ pub struct Rules<'a> {
     pub linux: &'a [LinuxEntry],
     pub rows: &'a [Row<'a>],
     pub policy: Policy,
+    /// Kconfig `LX_SERVER_PER_DEVICE`: a Linux class has one server, and that
+    /// server serves one device, so a second device of the class is refused
+    /// ([`Refusal::ClassServed`]) rather than bound to a server that will
+    /// never drive it.
+    pub linux_per_device: bool,
 }
 
 /// Why [`Bus::unbind`] did not release a device.
@@ -466,6 +471,27 @@ impl Bus {
         n
     }
 
+    /// The decision for the device in slot `h` under `rules`: [`decide`], then
+    /// the one-device-per-Linux-class rule (`Rules::linux_per_device`), which
+    /// needs the rest of the bus. The device that holds its class keeps it.
+    fn decide_slot<'t>(&self, h: Handle, dev: &Device, rules: &Rules<'t>) -> Verdict<'t> {
+        match decide(dev, rules.native, rules.linux, rules.rows, rules.policy) {
+            // Gate canary, never in a real build: every device of the class is bound.
+            Verdict::Bind(c @ Choice::Linux { class, .. })
+                if rules.linux_per_device && !cfg!(feature = "linux-class-served-canary") && self.linux_class_held_by_other(h, class) =>
+            {
+                Verdict::NotAdmitted { natural: Some(c), why: Refusal::ClassServed }
+            }
+            v => v,
+        }
+    }
+
+    fn linux_class_held_by_other(&self, h: Handle, class: &str) -> bool {
+        self.iter().any(|(o, s)| {
+            o != h && s.state == State::Bound && matches!(s.binding, Binding::Linux { class: c, .. } if c.as_str() == class)
+        })
+    }
+
     fn take_seq(&mut self) -> u32 {
         let seq = self.next_seq;
         self.next_seq = seq.wrapping_add(1);
@@ -679,7 +705,8 @@ pub trait Access {
     fn bind(&mut self, h: Handle, rules: &Rules<'_>, drivers: &mut dyn Drivers, sink: &mut dyn Sink) {
         let plan = self.with(|b| {
             let Some(slot) = b.get(h) else { return Plan::Skip };
-            let verdict = decide(&slot.dev, rules.native, rules.linux, rules.rows, rules.policy);
+            let dev = slot.dev;
+            let verdict = b.decide_slot(h, &dev, rules);
             b.plan_verdict(h, verdict)
         });
         run_plan(self, h, plan, drivers, sink);
@@ -710,7 +737,8 @@ pub trait Access {
                 if s.state != State::Detected {
                     return Plan::Skip;
                 }
-                let verdict = decide(&s.dev, rules.native, rules.linux, rules.rows, rules.policy);
+                let dev = s.dev;
+                let verdict = b.decide_slot(h, &dev, rules);
                 if !accept(&s.dev, &verdict) {
                     return Plan::Skip;
                 }
@@ -738,7 +766,7 @@ pub trait Access {
                 if matches!(s.state, State::Free | State::Detected | State::Probing) {
                     return Act::Keep;
                 }
-                let verdict = decide(&s.dev, rules.native, rules.linux, rules.rows, rules.policy);
+                let verdict = b.decide_slot(h, &s.dev, rules);
                 let same = match (verdict, s.state, s.binding) {
                     (Verdict::Bind(Choice::Native(n)), State::Bound, Binding::Native(b)) => b.as_str() == n,
                     (Verdict::Bind(Choice::Linux { class, module }), State::Bound, Binding::Linux { class: b, module: m }) => {

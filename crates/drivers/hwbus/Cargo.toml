@@ -46,3 +46,6 @@ ports-claim-canary = []
 # Gate canary only: a Linux binding is admitted for a device that may master the
 # bus. The host rows that pin the no-DMA rule for Linux drivers must fail.
 linux-dma-master-canary = []
+# Gate canary only: with one Linux server per device, a second device of a class is
+# bound anyway (to a server that never drives it). The row that pins the refusal must fail.
+linux-class-served-canary = []

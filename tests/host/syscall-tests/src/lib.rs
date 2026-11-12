@@ -326,7 +326,7 @@ mod module_table_tests {
 
 #[cfg(test)]
 mod module_map_tests {
-    use crate::module_map::{justified, load_order, Pins, Row};
+    use crate::module_map::{justified, load_order, PinRefusal, Pins, Row};
 
     /// The shape `tools/build/module_hashes.py` writes, dependencies first: two
     /// USB leaves sharing a library over the base, a net leaf over the base, a
@@ -413,26 +413,27 @@ mod module_map_tests {
     fn a_server_serves_one_device_and_the_pin_goes_with_the_task() {
         let both = ["HID_X.KO", "HID_Y.KO"];
         let mut pins = Pins::<4>::new();
-        assert!(pins.permit(7, MAP, "usb", &both, "LXBASE.KO"), "a dependency pins nothing");
-        assert!(pins.permit(7, MAP, "usb", &both, "HID_Y.KO"), "the first leaf");
-        assert!(!pins.permit(7, MAP, "usb", &both, "HID_X.KO"), "a second leaf for one server");
-        assert!(!pins.permit(7, MAP, "usb", &both, "LIB.KO"), "what only the other leaf needs");
-        assert!(pins.permit(7, MAP, "usb", &both, "LXBASE.KO"), "what the pinned leaf needs");
-        assert!(pins.permit(8, MAP, "usb", &both, "HID_X.KO"), "another server, another device");
+        assert_eq!(pins.permit(7, MAP, "usb", &both, "LXBASE.KO"), Ok(()), "a dependency pins nothing");
+        assert_eq!(pins.permit(7, MAP, "usb", &both, "HID_Y.KO"), Ok(()), "the first leaf");
+        assert_eq!(pins.permit(7, MAP, "usb", &both, "HID_X.KO"), Err(PinRefusal::OtherLeaf), "a second leaf for one server");
+        assert_eq!(pins.permit(7, MAP, "usb", &both, "LIB.KO"), Err(PinRefusal::OtherLeaf), "what only the other leaf needs");
+        assert_eq!(pins.permit(7, MAP, "usb", &both, "LXBASE.KO"), Ok(()), "what the pinned leaf needs");
+        assert_eq!(pins.permit(8, MAP, "usb", &both, "HID_X.KO"), Ok(()), "another server, another device");
         pins.release(7);
-        assert!(pins.permit(7, MAP, "usb", &both, "HID_X.KO"), "a task that exited left its pin behind");
-        assert!(!pins.permit(9, MAP, "usb", &both, "STRAY.KO"), "justification still applies");
+        assert_eq!(pins.permit(7, MAP, "usb", &both, "HID_X.KO"), Ok(()), "a task that exited left its pin behind");
+        assert_eq!(pins.permit(9, MAP, "usb", &both, "STRAY.KO"), Err(PinRefusal::Unjustified), "justification still applies");
         // Without the option every wanted leaf loads: the rule is `justified` alone.
         assert!(justified(MAP, "usb", &both, "HID_X.KO") && justified(MAP, "usb", &both, "HID_Y.KO"));
     }
 
-    /// A pin table with no free slot refuses a new leaf, never admits it.
+    /// A pin table with no free slot refuses a new leaf, never admits it, and
+    /// says that it is full rather than that nothing justifies the leaf.
     #[test]
     fn a_full_pin_table_refuses_a_new_leaf() {
         let mut pins = Pins::<1>::new();
-        assert!(pins.permit(1, MAP, "usb", &["HID_X.KO"], "HID_X.KO"));
-        assert!(!pins.permit(2, MAP, "usb", &["HID_Y.KO"], "HID_Y.KO"));
-        assert!(pins.permit(2, MAP, "usb", &["HID_Y.KO"], "LXBASE.KO"));
+        assert_eq!(pins.permit(1, MAP, "usb", &["HID_X.KO"], "HID_X.KO"), Ok(()));
+        assert_eq!(pins.permit(2, MAP, "usb", &["HID_Y.KO"], "HID_Y.KO"), Err(PinRefusal::NoPin));
+        assert_eq!(pins.permit(2, MAP, "usb", &["HID_Y.KO"], "LXBASE.KO"), Ok(()));
     }
 
     /// A dependency cycle the build refuses must still terminate, and a map

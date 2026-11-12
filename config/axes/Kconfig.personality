@@ -133,15 +133,23 @@ config LX_SERVER_PER_DEVICE
       the modules of two devices of the class share an address space, so a
       fault or a compromise in one driver reaches the other device's driver.
       With this on a server serves ONE device: the kernel pins the first leaf
-      module a server verifies, refuses a second one, and hands the server of a
-      class the module list of the first bound device of the class alone.
+      module a server verifies and refuses another, and hands the server the
+      module list of the class's one admitted device.
 
-      Cost: the other devices of the class are not served, and a server's
-      ~160 pages are paid for each device that has one. Default y only where
-      the threat model is an attacker with the device in hand or a workload
-      kept apart from the host (SECURITY_SEPARATION_STATIC,
+      What is built today is one server per class (the topology has one row
+      per class), so one device per class is served: the bus binds the
+      first device of a Linux class and refuses every other device of that
+      class, as "detected, not admitted" with its decision record
+      (DeviceAdmission why 4), instead of showing it bound to a server that
+      never drives it. When the first device lets go, the next one binds.
+      The pins are LX_MODULE_TOKENS slots: that many servers at once.
+
+      Cost: the other devices of a class are not driven at all. Default y
+      only where the threat model is an attacker with the device in hand or
+      a workload kept apart from the host (SECURITY_SEPARATION_STATIC,
       SECURITY_CONFIDENTIAL): there a driver bug must not cross from one
-      peripheral to another. Generic default n.
+      peripheral to another, and a device left undriven and recorded is the
+      safer failure. Generic default n.
 
 endif # LINUX_DRIVERS
 

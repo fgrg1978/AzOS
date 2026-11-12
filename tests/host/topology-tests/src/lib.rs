@@ -2996,6 +2996,7 @@ pub(crate) mod host_machine {
                     linux: &[],
                     rows: &[],
                     policy: hwbus::Policy::Auto,
+                    linux_per_device: false,
                 };
                 b.bind_all(&rules, &mut Accepting, &mut q);
             });

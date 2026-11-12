@@ -696,7 +696,7 @@ fn with_rules<R>(f: impl FnOnce(&Rules<'_>) -> R) -> R {
     // The Linux table is consulted only on an image that carries Linux
     // drivers at all (Kconfig LINUX_DRIVERS: never on a small board).
     let linux: &[hwbus::LinuxEntry] = if azos_limits::LINUX_DRIVERS { LINUX } else { &[] };
-    f(&Rules { native: NATIVE, linux, rows: &rows[..n], policy: Policy::BUILD })
+    f(&Rules { native: NATIVE, linux, rows: &rows[..n], policy: Policy::BUILD, linux_per_device: cfg!(feature = "lx-server-per-device") })
 }
 
 // ── Enumeration ─────────────────────────────────────────────────────────

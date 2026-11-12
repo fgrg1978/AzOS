@@ -12,7 +12,8 @@
 //! takes an unbind on the driver's word). The per-class module-set row fails
 //! with `--features module-set-canary` (the set is the whole bus's), and the
 //! bus-master rows with `--features linux-dma-master-canary` (a Linux driver
-//! is handed a DMA master).
+//! is handed a DMA master), and the one-device-per-class row with
+//! `--features linux-class-served-canary`.
 
 #![cfg(test)]
 
@@ -138,7 +139,7 @@ impl Drivers for Fake {
 }
 
 pub(crate) fn rules<'a>(rows: &'a [Row<'a>], policy: Policy) -> Rules<'a> {
-    Rules { native: NATIVE_FIX, linux: LINUX_FIX, rows, policy }
+    Rules { native: NATIVE_FIX, linux: LINUX_FIX, rows, policy, linux_per_device: false }
 }
 
 const ALL: &[&str] = &["virtio-blk", "virtio-net", "virtio-net-pci", "nvme", "uart", "other-net"];
@@ -603,6 +604,44 @@ fn a_class_wants_the_leaves_of_its_admitted_devices_once_each() {
     assert_eq!(bus.get(master).unwrap().state, State::NotAdmitted);
 }
 
+/// With one Linux server per device (Kconfig `LX_SERVER_PER_DEVICE`) a class
+/// has one server serving one device: the first device of the class binds,
+/// a second is refused and recorded (`ClassServed`), not bound to a server
+/// that will never drive it, and it is bound once the first lets go. Another
+/// class is not affected. Without the option both bind.
+///
+/// Canary `linux-class-served-canary`: the second device is bound, and this fails.
+#[test]
+fn with_one_server_per_device_a_second_device_of_a_class_is_refused_and_recorded() {
+    let per_device = |rows| Rules { linux_per_device: true, ..rules(rows, Policy::Auto) };
+    let (mut bus, mut rec, _) = populated();
+    let a = bus.add(dt(b"azos,lx-test\0", "sensor@1"), &mut rec).unwrap();
+    let b = bus.add(dt(b"azos,lx-xz\0", "sensor@2"), &mut rec).unwrap();
+    let cam = bus.add(dt(b"sony,imx219\0", "camera@10"), &mut rec).unwrap();
+    let mut drv = Fake::with(ALL);
+    bus.bind_all(&per_device(&[]), &mut drv, &mut rec);
+    assert_eq!(bus.get(a).unwrap().state, State::Bound);
+    assert_eq!(bus.get(b).unwrap().state, State::NotAdmitted, "a second device of the class was bound to nothing");
+    assert!(rec.lines.contains(&"not-admitted sensor@2 natural=linux:iio why=ClassServed".to_string()), "{:?}", rec.lines);
+    assert_eq!(bus.get(cam).unwrap().state, State::Bound, "another class has its own server");
+    assert_eq!(wanted(&bus, "iio"), ["sensor-a"]);
+    // The same rules again change nothing and say nothing.
+    let said = rec.lines.len();
+    bus.reconcile(&per_device(&[]), &mut drv, &mut rec);
+    assert_eq!((bus.get(a).unwrap().state, bus.get(b).unwrap().state, rec.lines.len()), (State::Bound, State::NotAdmitted, said));
+    // A row that refuses the first device frees the class for the second.
+    let refuse_a = [Row { select: Pattern::Dt("azos,lx-test"), admit: false, driver: None }];
+    bus.reconcile(&per_device(&refuse_a), &mut drv, &mut rec);
+    assert_eq!((bus.get(a).unwrap().state, bus.get(b).unwrap().state), (State::NotAdmitted, State::Bound));
+    assert_eq!(wanted(&bus, "iio"), ["sensor-b"]);
+    // Without the option both devices of the class bind.
+    let (mut bus, mut rec, _) = populated();
+    let a = bus.add(dt(b"azos,lx-test\0", "sensor@1"), &mut rec).unwrap();
+    let b = bus.add(dt(b"azos,lx-xz\0", "sensor@2"), &mut rec).unwrap();
+    bus.bind_all(&rules(&[], Policy::Auto), &mut drv, &mut rec);
+    assert_eq!((bus.get(a).unwrap().state, bus.get(b).unwrap().state), (State::Bound, State::Bound));
+}
+
 #[test]
 fn a_device_the_rows_do_not_admit_adds_no_leaf() {
     let (mut bus, mut rec, _) = populated();
@@ -623,7 +662,7 @@ fn a_leaf_that_changes_inside_one_class_is_rebound_by_reconcile() {
     bus.bind_all(&rules(&[], Policy::Auto), &mut drv, &mut rec);
     assert_eq!(wanted(&bus, "iio"), ["sensor-a"]);
     const OTHER: &[LinuxEntry] = &[LinuxEntry { pattern: Pattern::Dt("azos,lx-test"), class: "iio", module: "sensor-c" }];
-    let r = Rules { native: NATIVE_FIX, linux: OTHER, rows: &[], policy: Policy::Auto };
+    let r = Rules { native: NATIVE_FIX, linux: OTHER, rows: &[], policy: Policy::Auto, linux_per_device: false };
     bus.reconcile(&r, &mut drv, &mut rec);
     assert_eq!(wanted(&bus, "iio"), ["sensor-c"], "same class, new leaf: the binding follows the table");
     assert!(matches!(bus.get(s).unwrap().state, State::Bound));

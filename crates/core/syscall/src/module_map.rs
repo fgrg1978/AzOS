@@ -125,6 +125,28 @@ pub fn load_order<'m>(map: &'m [Row], class: &str, leaves: Option<&[&str]>, out:
     Some(n)
 }
 
+/// Why [`Pins::permit`] refused a module.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PinRefusal {
+    /// No admitted device of the class justifies it ([`justified`]).
+    Unjustified,
+    /// The task serves another device: it verified another leaf first.
+    OtherLeaf,
+    /// Every pin is taken (Kconfig `LX_MODULE_TOKENS` servers at once).
+    NoPin,
+}
+
+impl PinRefusal {
+    /// The reason, as the console says it.
+    pub const fn text(self) -> &'static str {
+        match self {
+            PinRefusal::Unjustified => "no admitted device of the caller's class justifies it",
+            PinRefusal::OtherLeaf => "the caller serves another device (LX_SERVER_PER_DEVICE): it verified another leaf first",
+            PinRefusal::NoPin => "every server pin is taken (LX_MODULE_TOKENS servers at once)",
+        }
+    }
+}
+
 /// The leaf each task has verified first (Kconfig `LX_SERVER_PER_DEVICE`):
 /// `N` slots of `(tid, row index + 1)`.
 pub struct Pins<const N: usize> {
@@ -143,25 +165,21 @@ impl<const N: usize> Pins<N> {
     /// not. With no free slot a new leaf is refused.
     // The canary feature is the host suite's; no crate that ships declares it.
     #[allow(unexpected_cfgs)]
-    pub fn permit(&mut self, tid: u32, map: &[Row], class: &str, leaves: &[&str], name: &str) -> bool {
+    pub fn permit(&mut self, tid: u32, map: &[Row], class: &str, leaves: &[&str], name: &str) -> Result<(), PinRefusal> {
         if !justified(map, class, leaves, name) {
-            return false;
+            return Err(PinRefusal::Unjustified);
         }
         // Host canary, never in a real build: the pin is not kept.
         if cfg!(feature = "module-pin-canary") {
-            return true;
+            return Ok(());
         }
         if let Some(&(_, row)) = self.slots.iter().find(|s| s.0 == tid && s.1 != 0) {
-            return justified(map, class, &[map[row - 1].0], name);
+            return if justified(map, class, &[map[row - 1].0], name) { Ok(()) } else { Err(PinRefusal::OtherLeaf) };
         }
-        let Some(i) = index(map, name).filter(|_| leaves.contains(&name)) else { return true };
-        match self.slots.iter_mut().find(|s| s.1 == 0) {
-            Some(free) => {
-                *free = (tid, i + 1);
-                true
-            }
-            None => false,
-        }
+        let Some(i) = index(map, name).filter(|_| leaves.contains(&name)) else { return Ok(()) };
+        let free = self.slots.iter_mut().find(|s| s.1 == 0).ok_or(PinRefusal::NoPin)?;
+        *free = (tid, i + 1);
+        Ok(())
     }
 
     /// Task `tid` has exited: its pin goes with it.
