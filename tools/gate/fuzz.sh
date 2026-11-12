@@ -30,7 +30,10 @@
 # dir, `target/fuzz`, so std is built once.
 #
 # Environment:
-#   FUZZ_SECS     bounded-run length for `check` (default 30)
+#   FUZZ_SECS     bounded-run length for `check` (default 30; 10 for estop-ingress)
+#   FUZZ_SEED     libFuzzer -seed (default none; 1 for estop-ingress)
+#   FUZZ_FEATURES cargo features of the fuzz crate, built in a target dir of their own
+#                 (the gate's canary rows: estop-ingress-no-mac-canary)
 #   FUZZ_TIMEOUT  per-input timeout in seconds; a hang that reproduces is a
 #                 failure (default 25)
 #   FUZZ_RSS_MB   per-process memory limit (default 2048)
@@ -45,11 +48,14 @@ AZOS_OUT="${AZOS_OUT:-$(python3 "$(dirname "$0")/../lib/out_dir.py")}"; export A
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CARGO="${CARGO:-cargo}"
-FUZZ_SECS="${FUZZ_SECS:-30}"
+FUZZ_SECS="${FUZZ_SECS:-}"
+FUZZ_SEED="${FUZZ_SEED:-}"
+FUZZ_FEATURES="${FUZZ_FEATURES:-}"
 FUZZ_TIMEOUT="${FUZZ_TIMEOUT:-25}"
 FUZZ_RSS_MB="${FUZZ_RSS_MB:-2048}"
 FUZZ_WORK="${FUZZ_WORK:-$AZOS_OUT/target/fuzz-work}"
-TARGET_DIR="$AZOS_OUT/target/fuzz"
+# A build with canary features has a target dir of its own: it must not replace the binary of the plain row.
+TARGET_DIR="$AZOS_OUT/target/fuzz${FUZZ_FEATURES:+-$FUZZ_FEATURES}"
 FUZZ_DEFCONFIG="generic-sbc-riscv64-dev+qemu+linux+gui"
 
 # Every target the gate runs. Order: cheapest first.
@@ -69,6 +75,7 @@ syscall:sys_invoke
 usb:usb_desc
 seclog:seclog_export
 pkg:azpkg
+estop-ingress:estop_ingress
 "
 
 die() { echo "fuzz.sh: $*" >&2; exit 2; }
@@ -113,7 +120,7 @@ build() { # -> BIN; prints cargo errors on failure
             || { echo "      could not make image_hashes.rs (log: $log.hashes)"; return 1; }
     fi
     if ! (cd "${REPO_ROOT}" && "$CARGO" fuzz build --build-std --fuzz-dir "${CRATE_DIR}" \
-            --target-dir "${TARGET_DIR}" "${TGT}") >"$log" 2>&1; then
+            ${FUZZ_FEATURES:+--features "$FUZZ_FEATURES"} --target-dir "${TARGET_DIR}" "${TGT}") >"$log" 2>&1; then
         echo "      build failed (log: $log):"
         grep -E "^error" -A4 "$log" | sed -n 1,12p | sed 's/^/        /'
         return 1
@@ -176,7 +183,7 @@ fuzz_for() { # <secs> <fresh: 1|0>
         [ -d "$d" ] && seeds+=("$d")
     done
     "$BIN" "$work" "${seeds[@]}" \
-        -max_total_time="$secs" -timeout="${FUZZ_TIMEOUT}" -rss_limit_mb="${FUZZ_RSS_MB}" \
+        ${FUZZ_SEED:+-seed="$FUZZ_SEED"} -max_total_time="$secs" -timeout="${FUZZ_TIMEOUT}" -rss_limit_mb="${FUZZ_RSS_MB}" \
         -artifact_prefix="$art" -print_final_stats=1 >"$log" 2>&1
     local rc=$?
     if [ "$rc" -ne 0 ] && grep -aq "SUMMARY: libFuzzer: timeout" "$log"; then
@@ -215,6 +222,9 @@ case "$cmd" in
         [ $# -eq 2 ] || die "usage: $0 check <crate>:<target>"
         "$CARGO" fuzz --version >/dev/null 2>&1 || { echo "      cargo-fuzz not installed (cargo install cargo-fuzz)"; exit 1; }
         split_spec "$2"
+        # The estop ingress is a smoke run: ten seconds under a fixed libFuzzer seed.
+        case "$2" in estop-ingress:*) : "${FUZZ_SEED:=1}" ; : "${FUZZ_SECS:=10}" ;; esac
+        FUZZ_SECS="${FUZZ_SECS:-30}"
         build || exit 1
         replay || exit 1
         fuzz_for "$FUZZ_SECS" 1 || exit 1

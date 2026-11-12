@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host crate of the e-stop ingress's fuzz target and Kani proofs: the real
 //! `estop_ingress.rs`, pulled in by path, with nothing else of the actuation
-//! crate.
+//! crate. Fuzz target: `tests/fuzz/estop-ingress-fuzz`.
+
+pub mod fuzz_entry;
 
 /// The one item of `crate::estop` the module names.
 #[allow(dead_code)]

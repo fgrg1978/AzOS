@@ -31730,6 +31730,21 @@ else
     for fuzz_spec in $(bash "${REPO_ROOT}/tools/gate/fuzz.sh" list); do
         host_job fuzz_row "fuzz: ${fuzz_spec#*:}" "$fuzz_spec"
     done
+    # The ingress's checked-in inputs replay in the build with one check put back
+    # (a fuzz target's own build, a target dir per feature): the replay must go red.
+    fuzz_canary_row() { # <label> <spec> <feature>
+        printf "  %-26s" "${1}..."
+        local fuzz_out
+        if fuzz_out="$(FUZZ_FEATURES="$3" bash "${REPO_ROOT}/tools/gate/fuzz.sh" check "$2" 2>&1)"; then
+            bad; echo "      $3: the checked-in inputs of $2 stayed green"
+        elif printf '%s\n' "$fuzz_out" | qgrep -q "replay of a checked-in input failed"; then
+            ok
+        else
+            bad; printf '%s\n' "$fuzz_out" | sed -n 1,6p
+        fi
+    }
+    host_job fuzz_canary_row "fuzz canary: estop any tag" estop-ingress:estop_ingress estop-ingress-no-mac-canary
+    host_job fuzz_canary_row "fuzz canary: estop floor first" estop-ingress:estop_ingress estop-ingress-floor-before-mac-canary
 fi
 
 # Kani: the bounded proofs in crates/core/ipc/src/cap.rs and crates/core/ipc/src/objref.rs

@@ -1,0 +1,41 @@
+[package]
+name = "azos_estop_ingress_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) target for the e-stop ingress's AZES frame parser and step (crates/core/actuation/src/estop_ingress.rs). Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# The real estop_ingress.rs and the fuzz entry, through the host-test crate.
+azos_estop_ingress_tests = { path = "../../host/estop-ingress-tests" }
+
+# Gate canaries only: each puts one check of the ingress back, and the
+# checked-in inputs must then turn the target red (tools/gate/ci_check.sh).
+[features]
+estop-ingress-no-mac-canary = ["azos_estop_ingress_tests/estop-ingress-no-mac-canary"]
+estop-ingress-no-arming-canary = ["azos_estop_ingress_tests/estop-ingress-no-arming-canary"]
+estop-ingress-nonce-floor-canary = ["azos_estop_ingress_tests/estop-ingress-nonce-floor-canary"]
+estop-ingress-replay-canary = ["azos_estop_ingress_tests/estop-ingress-replay-canary"]
+estop-ingress-stale-challenge-canary = ["azos_estop_ingress_tests/estop-ingress-stale-challenge-canary"]
+estop-ingress-no-budget-canary = ["azos_estop_ingress_tests/estop-ingress-no-budget-canary"]
+estop-ingress-floor-before-mac-canary = ["azos_estop_ingress_tests/estop-ingress-floor-before-mac-canary"]
+estop-ingress-no-boot-canary = ["azos_estop_ingress_tests/estop-ingress-no-boot-canary"]
+estop-ingress-no-device-canary = ["azos_estop_ingress_tests/estop-ingress-no-device-canary"]
+estop-ingress-length-canary = ["azos_estop_ingress_tests/estop-ingress-length-canary"]
+estop-ingress-reserved-canary = ["azos_estop_ingress_tests/estop-ingress-reserved-canary"]
+
+[[bin]]
+name = "estop_ingress"
+path = "fuzz_targets/estop_ingress.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]
