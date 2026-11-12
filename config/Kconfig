@@ -181,6 +181,10 @@ menu "Decision records"
 source "config/kernel/Kconfig.decisions"
 endmenu # Decision records
 
+menu "Effect gate and receipts"
+source "config/kernel/Kconfig.effects"
+endmenu # Effect gate and receipts
+
 menu "AzOS-micro (MCU kernel)"
 source "config/kernel/Kconfig.micro"
 endmenu # AzOS-micro (MCU kernel)

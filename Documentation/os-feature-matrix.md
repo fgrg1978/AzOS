@@ -797,6 +797,18 @@ Options and choices: 937. Defconfigs: 27.
 | `DECISION_SLACK` | Explainable decision records: the slack of a refusal | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `RECEIPT_PROVENANCE` | Decision receipts: who held the authority, which row signed, which writer | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | y | y | y | y | y | y | y | y |
 
+## config/kernel/Kconfig.effects
+
+### Effect gate and receipts
+
+| Symbol | Prompt | generic-embedded-riscv64+board-generic | generic-embedded-riscv64-dev+board-generic+micro | generic-sbc-aarch64-dev+qemu+hv-guest | generic-sbc-aarch64-dev+qemu+linux+gui | generic-sbc-aarch64-dev+qemu+reclaim | generic-sbc-riscv64-dev+qemu+hv-guest | generic-sbc-riscv64-dev+qemu+linux+gui | generic-sbc-riscv64-dev+qemu+reclaim | generic-sbc-riscv64-dev | generic-sbc-x86_64-dev+qemu+linux+gui | generic-sbc-x86_64-dev+qemu+reclaim | generic-server-riscv64+board-generic | microvm-sbc-aarch64-dev+qemu | microvm-sbc-riscv64-dev+qemu | microvm-sbc-x86_64-dev+qemu | robot-embedded-riscv64+board-generic | robot-sbc-aarch64+rpi5 | robot-sbc-aarch64-dev+qemu+linux+gui | robot-sbc-aarch64-dev+qemu+linux+hv-host+hv-example-guest | robot-sbc-riscv64+k1 | robot-sbc-riscv64+vf2 | robot-sbc-riscv64-dev+qemu+linux+gui | robot-sbc-riscv64-dev+qemu+linux+hv-host+hv-example-guest | robot-sbc-x86_64-dev+qemu+linux+gui | robot-sbc-x86_64-dev+qemu+linux+limine | robot-sbc-x86_64-dev+qemu+linux+pci | robot-server-riscv64+board-generic |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `EFFECT_FRESHNESS` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `EFFECT_IRREVERSIBLE_DURABLE` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | y | y | y | y | y | y | y | y |
+| `EFFECT_LEASES` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | y | n | n | y | y | y | y | y | n |
+| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | y | y | y | y | y | y | y | y |
+
 ## config/kernel/Kconfig.energy
 
 ### Energy and thermal
@@ -1305,11 +1317,6 @@ Options and choices: 937. Defconfigs: 27.
 
 | Symbol | Prompt | generic-embedded-riscv64+board-generic | generic-embedded-riscv64-dev+board-generic+micro | generic-sbc-aarch64-dev+qemu+hv-guest | generic-sbc-aarch64-dev+qemu+linux+gui | generic-sbc-aarch64-dev+qemu+reclaim | generic-sbc-riscv64-dev+qemu+hv-guest | generic-sbc-riscv64-dev+qemu+linux+gui | generic-sbc-riscv64-dev+qemu+reclaim | generic-sbc-riscv64-dev | generic-sbc-x86_64-dev+qemu+linux+gui | generic-sbc-x86_64-dev+qemu+reclaim | generic-server-riscv64+board-generic | microvm-sbc-aarch64-dev+qemu | microvm-sbc-riscv64-dev+qemu | microvm-sbc-x86_64-dev+qemu | robot-embedded-riscv64+board-generic | robot-sbc-aarch64+rpi5 | robot-sbc-aarch64-dev+qemu+linux+gui | robot-sbc-aarch64-dev+qemu+linux+hv-host+hv-example-guest | robot-sbc-riscv64+k1 | robot-sbc-riscv64+vf2 | robot-sbc-riscv64-dev+qemu+linux+gui | robot-sbc-riscv64-dev+qemu+linux+hv-host+hv-example-guest | robot-sbc-x86_64-dev+qemu+linux+gui | robot-sbc-x86_64-dev+qemu+linux+limine | robot-sbc-x86_64-dev+qemu+linux+pci | robot-server-riscv64+board-generic |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `EFFECT_FRESHNESS` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
-| `EFFECT_IRREVERSIBLE_DURABLE` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | y | y | y | y | y | y | y | y |
-| `EFFECT_LEASES` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
-| `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | y | n | n | y | y | y | y | y | n |
-| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | y | y | y | y | y | y | y | y |
 | `MOTOR_COMMANDER_EXIT_STOP` | A dead motor commander's wheels go to a safe stop | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | y | y | y | y | y | y | y | y |
 
 ## config/subsys/Kconfig.rpc

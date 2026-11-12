@@ -259,7 +259,7 @@ Source: `crates/core/actuation/src/effect_gate.rs` (`Effect`, `Class`,
 `crates/drivers/kill-switch/src/lib.rs`,
 `crates/core/syscall/src/motor_host.rs`, `crates/core/syscall/src/ioring_ops.rs`
 (`idl_call`), `crates/drivers/soc/src/effect.rs`,
-`config/subsys/Kconfig.robot` (`EFFECT_WRITE_AHEAD`).
+`config/kernel/Kconfig.effects` (`EFFECT_WRITE_AHEAD`).
 
 ## Write-ahead receipts and the safety reserve
 
@@ -460,7 +460,7 @@ Source: `crates/core/actuation/src/safe_state.rs` (`arm`, `cancel`,
 `complete`, `sweep`, `register`, `held`, `release`, `release_from_frame`,
 `ReleaseError`, `compensate`, `HOLD_RELEASE_BODY_BYTES`, `CAUSE_*`, `COMP_*`),
 `crates/core/actuation/src/effect_gate.rs` (`Timing`), `crates/core/actuation/src/sys_wdt.rs`,
-`config/subsys/Kconfig.robot` (`EFFECT_WATCH_SLOTS`, `B2_HOLD_MIN_MS`).
+`config/kernel/Kconfig.effects` (`EFFECT_WATCH_SLOTS`, `B2_HOLD_MIN_MS`).
 
 ## Speculative effects: a dry run and a held chain
 
@@ -539,7 +539,7 @@ effect proves nothing at commit: it is a request the gate decides again.
 Source: `crates/core/actuation/src/effect_spec.rs`,
 `crates/core/actuation/src/effect_gate.rs` (`judge`, `refusal_parts`, `dry_run`),
 `crates/core/syscall/src/motor_host.rs`, `crates/domains/robot/safety-core/src/actuation.rs`
-(`wire_speculative_effects`), `config/subsys/Kconfig.robot` (`EFFECT_SPECULATION`,
+(`wire_speculative_effects`), `config/kernel/Kconfig.effects` (`EFFECT_SPECULATION`,
 `EFFECT_SPEC_HELD`, `EFFECT_SPEC_DOMAINS`, `EFFECT_SPEC_WINDOW_MS`).
 
 ## Receipt-conditioned warrants

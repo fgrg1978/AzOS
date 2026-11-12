@@ -453,7 +453,7 @@ The index lists every declared option: 1409.
 | `AUDIO_MAX_STREAMS` | `config/subsys/Kconfig.audio` | Audio server: streams open at once |
 | `AUTORUN` | `config/kernel/Kconfig.tasks` | autorun: load and become CONFIG.INI's `autorun` image at boot |
 | `AUTORUN_MEM_PAGES` | `config/limits/Kconfig.limits` | Frame budget of the default topology's autorun row (pages) |
-| `B2_HOLD_MIN_MS` | `config/subsys/Kconfig.robot` | Minimum hold of a device after the kernel drove it to its safe state (ms) |
+| `B2_HOLD_MIN_MS` | `config/kernel/Kconfig.effects` | Minimum hold of a device after the kernel drove it to its safe state (ms) |
 | `BENCH_MINIMAL` | `config/axes/Kconfig.build` | Benchmark kernel: boot only the idle and autorun tasks (vsbench) |
 | `BLK_DISCARD_BATCHED` | `config/subsys/Kconfig.storage` | batched: gather what one flush frees, adjacent runs merged, and discard it together |
 | `BLK_DISCARD_OFF` | `config/subsys/Kconfig.storage` | off: never discard |
@@ -578,16 +578,16 @@ The index lists every declared option: 1409.
 | `E1000E_LINK_WAIT_MS` | `config/subsys/Kconfig.drivers` | e1000e: milliseconds to wait for link at bring-up (0 = do not wait) |
 | `E1000E_RX_DESCS` | `config/limits/Kconfig.limits` | e1000e receive ring entries (a multiple of 8) |
 | `E1000E_TX_DESCS` | `config/limits/Kconfig.limits` | e1000e transmit ring entries (a multiple of 8) |
-| `EFFECT_FRESHNESS` | `config/subsys/Kconfig.robot` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample |
-| `EFFECT_IRREVERSIBLE_DURABLE` | `config/subsys/Kconfig.robot` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) |
-| `EFFECT_LEASES` | `config/subsys/Kconfig.robot` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing |
-| `EFFECT_LEASE_MAX` | `config/subsys/Kconfig.robot` | Effect leases the table holds |
-| `EFFECT_SPECULATION` | `config/subsys/Kconfig.robot` | Speculative effects: ask the gate first, hold a chain, commit or abort |
-| `EFFECT_SPEC_DOMAINS` | `config/subsys/Kconfig.robot` | Domains that may hold a chain at once |
-| `EFFECT_SPEC_HELD` | `config/subsys/Kconfig.robot` | Held effects per Domain |
-| `EFFECT_SPEC_WINDOW_MS` | `config/subsys/Kconfig.robot` | Longest a chain may stay held (ms) |
-| `EFFECT_WATCH_SLOTS` | `config/subsys/Kconfig.robot` | In-flight effects the deadline watch holds |
-| `EFFECT_WRITE_AHEAD` | `config/subsys/Kconfig.robot` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel |
+| `EFFECT_FRESHNESS` | `config/kernel/Kconfig.effects` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample |
+| `EFFECT_IRREVERSIBLE_DURABLE` | `config/kernel/Kconfig.effects` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) |
+| `EFFECT_LEASES` | `config/kernel/Kconfig.effects` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing |
+| `EFFECT_LEASE_MAX` | `config/kernel/Kconfig.effects` | Effect leases the table holds |
+| `EFFECT_SPECULATION` | `config/kernel/Kconfig.effects` | Speculative effects: ask the gate first, hold a chain, commit or abort |
+| `EFFECT_SPEC_DOMAINS` | `config/kernel/Kconfig.effects` | Domains that may hold a chain at once |
+| `EFFECT_SPEC_HELD` | `config/kernel/Kconfig.effects` | Held effects per Domain |
+| `EFFECT_SPEC_WINDOW_MS` | `config/kernel/Kconfig.effects` | Longest a chain may stay held (ms) |
+| `EFFECT_WATCH_SLOTS` | `config/kernel/Kconfig.effects` | In-flight effects the deadline watch holds |
+| `EFFECT_WRITE_AHEAD` | `config/kernel/Kconfig.effects` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel |
 | `ELF_REFUSE_EXEC_HEADERS` | `config/axes/Kconfig.security` | ELF loader: refuse an executable segment that maps the ELF headers |
 | `ENERGY` | `config/kernel/Kconfig.energy` | Energy-aware scheduling: utilisation tracking and the energy model |
 | `ENERGY_APPLY_DEADLINE_MS` | `config/kernel/Kconfig.sched` | Governor: longest wait for a choice to reach the clock (ms) |

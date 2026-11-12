@@ -16183,6 +16183,15 @@ if can_out="$(make -s ARCH=aarch64 CHECK_PRESET=robot CHECK_APPEND='CONFIG_CAN_M
    && grep -q '^CONFIG_CAN_MCP2515=y' "$AZOS_OUT/build/check-aarch64-robot.config"; then ok
 else bad; printf '%s\n' "${can_out:-CAN_MCP2515 did not stay on}" | grep -E "^error" -A4 | sed -n 1,8p | sed 's/^/      /'; fi
 fi; ci_row_end
+# The effect gate is common to every domain: a generic build with the gate on
+# (no USE_ROBOT) expands to the effect-gate feature and type-checks.
+if ci_row_begin "config: effect gate on in a generic build"; then
+printf "  %-26s" "config: effect gate on in a generic build..."
+if eg_out="$(make -s ARCH=riscv64 CHECK_APPEND='CONFIG_EFFECT_WRITE_AHEAD=y' check 2>&1)" \
+   && grep -q '^CONFIG_EFFECT_WRITE_AHEAD=y' "$AZOS_OUT/build/check-riscv64-generic.config" \
+   && ! grep -q '^CONFIG_USE_ROBOT=y' "$AZOS_OUT/build/check-riscv64-generic.config"; then ok
+else bad; printf '%s\n' "${eg_out:-the cell did not expand to the gate on without USE_ROBOT}" | grep -E "^error" -A4 | sed -n 1,8p | sed 's/^/      /'; fi
+fi; ci_row_end
 
 # aead-link-tests asserts the LINK_PROVISIONING_ENFORCED const in BOTH
 # feature states, and the enforced arm only compiles under the feature —

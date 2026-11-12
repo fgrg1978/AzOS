@@ -32,3 +32,10 @@ physical-estop	only	ESTOP_INGRESS*	robot,industrial	the TCP-independent e-stop i
 common	common	TASK_SYS_WDT_PLACE	robot	the system watchdog is in every domain
 common	common	DECISION_REFUSALS_DURABLE	robot	the durable refusal receipt is in every domain
 common	common	HUNG_DETECT	robot	the hung-task detector is in every domain
+common	common	EFFECT_WRITE_AHEAD	robot	the effect gate and its write-ahead receipts are in every domain
+common	common	EFFECT_WATCH_SLOTS	robot	the deadline watch table belongs to the gate
+common	common	EFFECT_IRREVERSIBLE_DURABLE	robot	the durable record before an irreversible effect belongs to the gate
+common	common	EFFECT_LEASE*	robot	effect leases ride on the gate
+common	common	EFFECT_FRESHNESS	robot	freshness at actuation is checked by the gate
+common	common	EFFECT_SPEC*	robot	speculative effects ride on the gate
+common	common	B2_HOLD_MIN_MS	robot	the safe-state hold belongs to the gate
