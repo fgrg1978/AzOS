@@ -786,12 +786,19 @@ pub const fn why_code(w: Why) -> u8 {
     }
 }
 
-/// Refusals counted by code since boot. The caller writes the ones
-/// `estop::refusal_is_worth_recording` picks (the 1st, 10th, 100th... of a
-/// code, with the ordinal), so a flood costs a handful of records and the
-/// record still says how large it was.
+/// Refusals counted by code since boot, and the records they are owed: the
+/// 1st, 10th, 100th... of each code, with its ordinal, so a flood costs a
+/// handful of records and the record still says how large it was. A marker
+/// waits until [`Self::flush`] has room for it, so none is lost to a pass
+/// that reached more of them than it writes.
 pub struct DropLog {
     counts: [u32; refusal::CODES],
+    /// The next marker of each code, 0 past the last one a `u32` holds.
+    next: [u32; refusal::CODES],
+    /// Transport and detail of the refusal that reached `next`, until written.
+    pending: [Option<(u32, u64)>; refusal::CODES],
+    last: [(u32, u64); refusal::CODES],
+    cursor: usize,
 }
 
 impl Default for DropLog {
@@ -802,36 +809,52 @@ impl Default for DropLog {
 
 impl DropLog {
     pub const fn new() -> Self {
-        Self { counts: [0; refusal::CODES] }
+        Self {
+            counts: [0; refusal::CODES],
+            next: [1; refusal::CODES],
+            pending: [None; refusal::CODES],
+            last: [(0, 0); refusal::CODES],
+            cursor: 0,
+        }
     }
 
-    /// Count `n` refusals of `code`: how many there were before them.
-    pub fn note_n(&mut self, code: u8, n: u32) -> u32 {
-        match self.counts.get_mut(code as usize) {
-            Some(c) => {
-                let prior = *c;
-                *c = c.saturating_add(n);
-                prior
-            }
-            None => u32::MAX,
+    /// Count `n` refusals of `code` on `transport`: how many there were before them.
+    pub fn note_n(&mut self, code: u8, transport: u32, n: u32, detail: u64) -> u32 {
+        let c = code as usize;
+        let Some(count) = self.counts.get_mut(c) else { return u32::MAX };
+        let prior = *count;
+        *count = count.saturating_add(n);
+        self.last[c] = (transport, detail);
+        if self.pending[c].is_none() && self.next[c] != 0 && *count >= self.next[c] {
+            self.pending[c] = Some((transport, detail));
         }
+        prior
     }
 
     pub fn count(&self, code: u8) -> u32 {
         self.counts.get(code as usize).copied().unwrap_or(0)
     }
-}
 
-/// The first of the 1st, 10th, 100th... that lies in `prior + 1 ..= total`.
-const fn marker_in(prior: u32, total: u32) -> Option<u32> {
-    let mut p: u32 = 1;
-    while p <= prior {
-        p = match p.checked_mul(10) {
-            Some(v) => v,
-            None => return None,
-        };
+    /// Hand out the markers reached and not yet written, as many as `out`
+    /// holds, the codes taken in turn: how many.
+    pub fn flush(&mut self, out: &mut [Record]) -> usize {
+        let mut k = 0;
+        let mut step = 0;
+        while step < refusal::CODES && k < out.len() {
+            let c = (self.cursor + step) % refusal::CODES;
+            step += 1;
+            let Some((transport, detail)) = self.pending[c] else { continue };
+            out[k] = Record { transport, why: c as u8, ordinal: self.next[c], detail };
+            k += 1;
+            self.next[c] = self.next[c].checked_mul(10).unwrap_or(0);
+            self.pending[c] = (self.next[c] != 0 && self.counts[c] >= self.next[c]).then_some(self.last[c]);
+        }
+        self.cursor = (self.cursor + step) % refusal::CODES;
+        if cfg!(feature = "estop-ingress-record-cap-canary") {
+            self.pending = [None; refusal::CODES];
+        }
+        k
     }
-    if p <= total { Some(p) } else { None }
 }
 
 /// Where a received frame came from, as far as the pass needs it.
@@ -905,30 +928,21 @@ impl Judge {
         &self.drops
     }
 
-    /// Count one refusal; the 1st, 10th, 100th... of a code goes to the record.
-    pub fn refuse<S: Copy>(&mut self, out: &mut Verdicts<S>, transport: u32, code: u8, detail: u64) {
-        self.refuse_n(out, transport, code, 1, detail);
+    /// Count one refusal; the 1st, 10th, 100th... of a code is owed a record.
+    pub fn refuse(&mut self, transport: u32, code: u8, detail: u64) {
+        self.drops.note_n(code, transport, 1, detail);
     }
 
-    /// Count `n` refusals at once (a transport's since the last pass).
-    pub fn refuse_n<S: Copy>(&mut self, out: &mut Verdicts<S>, transport: u32, code: u8, n: u32, detail: u64) {
-        let prior = self.drops.note_n(code, n);
-        if prior == u32::MAX {
-            return;
-        }
-        if let Some(ordinal) = marker_in(prior, prior.saturating_add(n)) {
-            if out.nrec < PASS_RECORDS {
-                out.records[out.nrec] = Record { transport, why: code, ordinal, detail };
-                out.nrec += 1;
-            }
-        }
-    }
-
-    /// Count what a transport refused since the last pass.
-    pub fn refuse_drops<S: Copy>(&mut self, out: &mut Verdicts<S>, transport: u32, drops: &Drops) {
+    /// Count what a transport refused since the last pass, one note per code.
+    pub fn refuse_drops(&mut self, transport: u32, drops: &Drops) {
         for (code, n, detail) in drops.iter() {
-            self.refuse_n(out, transport, code, n, detail);
+            self.drops.note_n(code, transport, n, detail);
         }
+    }
+
+    /// The records owed, as many as a pass writes.
+    pub fn flush<S: Copy>(&mut self, out: &mut Verdicts<S>) {
+        out.nrec = self.drops.flush(&mut out.records);
     }
 
     /// Judge one frame from `src`; `true` when its tag verified.
@@ -947,16 +961,16 @@ impl Judge {
             }
             Action::ReleaseCandidate(r) => {
                 if !latched {
-                    self.refuse(out, t, refusal::RELEASE_NOT_LATCHED, r.nonce);
+                    self.refuse(t, refusal::RELEASE_NOT_LATCHED, r.nonce);
                 } else if !self.gap.take(now) {
-                    self.refuse(out, t, refusal::RELEASE_GAP, r.nonce);
+                    self.refuse(t, refusal::RELEASE_GAP, r.nonce);
                 } else {
-                    self.release_over_azes(out, t, &r);
+                    self.release_over_azes(t, &r);
                 }
                 true
             }
             Action::Drop(why) => {
-                self.refuse(out, t, why_code(why), seq_of(frame));
+                self.refuse(t, why_code(why), seq_of(frame));
                 false
             }
         }
@@ -965,9 +979,9 @@ impl Judge {
     /// A release candidate on a latched robot, inside its gap. With the v3
     /// warrant the candidate goes out to the caller, which verifies it naming
     /// `r.arming`, off the real-time pass; until then it is refused.
-    fn release_over_azes<S: Copy>(&mut self, out: &mut Verdicts<S>, transport: u32, r: &Release) {
+    fn release_over_azes(&mut self, transport: u32, r: &Release) {
         if !cfg!(feature = "estop-release-v2-canary") {
-            self.refuse(out, transport, refusal::RELEASE_V3_REQUIRED, r.nonce);
+            self.refuse(transport, refusal::RELEASE_V3_REQUIRED, r.nonce);
         }
     }
 }

@@ -551,6 +551,7 @@ mod with_option {
         let mut j = Judge::new(500, 1_000);
         let mut out = Verdicts::new();
         assert!(j.judge(&mut i, Via(2), &release(1, 7, 11), &VIEW, true, 5_000, &mut out), "its tag verified");
+        j.flush(&mut out);
         assert_eq!(out.records(), &[Record { transport: 2, why: refusal::RELEASE_V3_REQUIRED, ordinal: 1, detail: 11 }]);
         assert!(out.stop.is_none());
         let mut out = Verdicts::new();
@@ -558,6 +559,7 @@ mod with_option {
         assert_eq!(j.drops().count(refusal::RELEASE_V3_REQUIRED), 2);
         let mut out = Verdicts::new();
         j.judge(&mut i, Via(1), &release(3, 7, 13), &VIEW, false, 20_000, &mut out);
+        j.flush(&mut out);
         assert_eq!(out.records()[0].why, refusal::RELEASE_NOT_LATCHED);
         let judge = include_str!("../../../../crates/core/actuation/src/estop_ingress.rs");
         let verdicts = judge.split("pub struct Verdicts").nth(1).and_then(|r| r.split("\n}").next()).unwrap();
@@ -577,10 +579,48 @@ mod with_option {
         assert_eq!(codes.len(), n);
         assert!(codes.iter().all(|&c| (c as usize) < refusal::CODES && c != 0));
         let mut log = DropLog::new();
-        assert_eq!(log.note_n(10, 1), 0);
-        assert_eq!(log.note_n(10, 4), 1);
+        assert_eq!(log.note_n(10, 1, 1, 0), 0);
+        assert_eq!(log.note_n(10, 1, 4, 0), 1);
         assert_eq!(log.count(10), 5);
-        assert_eq!(log.note_n(200, 1), u32::MAX);
+        assert_eq!(log.note_n(200, 1, 1, 0), u32::MAX);
+    }
+
+    #[test]
+    fn every_codes_first_record_is_written_however_many_codes_one_pass_refuses() {
+        let mut j = Judge::new(500, 1_000);
+        for code in 1..refusal::CODES as u8 {
+            j.refuse(code as u32 % 3 + 1, code, 100 + code as u64);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let mut out: Verdicts<Via> = Verdicts::new();
+            j.flush(&mut out);
+            assert!(out.nrec <= PASS_RECORDS);
+            seen.extend_from_slice(out.records());
+        }
+        seen.sort_by_key(|r| r.why);
+        let expect: Vec<Record> = (1..refusal::CODES as u8)
+            .map(|code| Record { transport: code as u32 % 3 + 1, why: code, ordinal: 1, detail: 100 + code as u64 })
+            .collect();
+        assert_eq!(seen, expect, "the 1st of each code, once, with its transport");
+    }
+
+    #[test]
+    fn a_count_that_jumps_past_markers_writes_each_of_them_in_turn() {
+        let mut j = Judge::new(500, 1_000);
+        let mut drops: Inbox<Via, 1> = Inbox::new();
+        for _ in 0..250 {
+            drops.push(Via(2), &stop(1, 0));
+        }
+        j.refuse_drops(2, &drops.take().drops);
+        let mut ordinals = Vec::new();
+        for _ in 0..4 {
+            let mut out: Verdicts<Via> = Verdicts::new();
+            j.flush(&mut out);
+            ordinals.extend(out.records().iter().map(|r| (r.transport, r.why, r.ordinal)));
+        }
+        assert_eq!(ordinals, [(2, refusal::NO_KEY, 1), (2, refusal::NO_KEY, 10), (2, refusal::NO_KEY, 100)]);
+        assert_eq!(j.drops().count(refusal::NO_KEY), 250);
     }
 
     /// A sender on a transport: `addr` stands for its MAC or address and port.
@@ -624,11 +664,12 @@ mod with_option {
         i.begin_pass();
         for lane in 0..L {
             let t = lanes.lane(lane).take();
-            j.refuse_drops(&mut out, lane as u32 + 1, &t.drops);
+            j.refuse_drops(lane as u32 + 1, &t.drops);
             for r in t.frames() {
                 j.judge(i, r.src, r.frame(), &VIEW, false, 0, &mut out);
             }
         }
+        j.flush(&mut out);
         (out, i.macs_spent())
     }
 

@@ -35,6 +35,7 @@ estop-release-v2-canary = []
 estop-ingress-no-push-filter-canary = []
 estop-ingress-no-peer-slot-canary = []
 estop-ingress-one-lane-canary = []
+estop-ingress-record-cap-canary = []
 
 [dependencies]
 azos_crypto = { path = "../../../crates/core/crypto" }

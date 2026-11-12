@@ -272,7 +272,7 @@ fn tick(now: u64) {
         }
         let st = &mut *st;
         for (lane, t) in taken.iter().enumerate() {
-            st.judge.refuse_drops(&mut out, lane as u32 + 1, &t.drops);
+            st.judge.refuse_drops(lane as u32 + 1, &t.drops);
         }
         if st.ingress.is_some() {
             if let Some(ing) = st.ingress.as_mut() {
@@ -313,6 +313,7 @@ fn tick(now: u64) {
                 peers = (st.eth_peer, st.udp_peer);
             }
         }
+        st.judge.flush(&mut out);
         filter = st.ingress.as_ref().map(Ingress::filter);
         lane_peers = (st.eth_peer.map(|(ifindex, mac)| Src::Eth { ifindex, mac }),
                       st.udp_peer.map(|(ip, port)| Src::Udp { ip, port }));

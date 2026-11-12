@@ -13161,6 +13161,7 @@ host_job host_canary_row "estop ingress: push filter canary" actuation-tests est
 host_job host_canary_row "estop ingress: station slot canary" actuation-tests estop-ingress-no-peer-slot-canary the_stations_stop_latches_behind_a_flood_that_passes_the_checks_before_the_tag
 host_job host_canary_row "estop ingress: one lane canary" actuation-tests estop-ingress-one-lane-canary a_flood_on_udp_takes_no_slot_of_ethernet
 host_job host_canary_row "estop ingress: two silences canary" actuation-tests link-silence-canary the_companions_silence_and_the_operators_each_fire_on_their_own
+host_job host_canary_row "estop ingress: lost first record canary" actuation-tests estop-ingress-record-cap-canary every_codes_first_record_is_written_however_many_codes_one_pass_refuses
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops
 host_job host_canary_row "effect gate: op before record canary" actuation-tests effect-issue-before-commit-canary the_op_runs_only_after_its_record_is_committed
 host_job host_canary_row "effect gate: device barrier canary" actuation-tests effect-wmb-canary a_reversible_op_runs_after_the_gate_fenced_its_record

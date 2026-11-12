@@ -49,6 +49,7 @@ estop-release-v2-canary = ["estop-ingress"]
 estop-ingress-no-push-filter-canary = ["estop-ingress"]
 estop-ingress-no-peer-slot-canary = ["estop-ingress"]
 estop-ingress-one-lane-canary = ["estop-ingress"]
+estop-ingress-record-cap-canary = ["estop-ingress"]
 # containment.rs and link_watch.rs (crates/domains/robot/behavior)'s canaries, beside the dead-man.
 link-silence-canary = []
 reconnect-any-beat-canary = []
