@@ -49,6 +49,7 @@ fn load_key_set() {
     if s.cut {
         azos_drv_sys::kwarn!("[KEYS] the record chain is shorter than BOOTMETA remembers: no record is applied until it is restored");
     }
+    // arch-only: microcode is loaded on x86_64 alone.
     #[cfg(target_arch = "x86_64")]
     crate::entry::x86_64::ext::ucode::recheck_against_set();
 }
