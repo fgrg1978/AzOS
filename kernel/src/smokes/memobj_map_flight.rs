@@ -146,8 +146,17 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// A TID no task has: the fork child's holder.
-const CHILD: u32 = 0x7fff_fff1;
+/// The fork child's holder: a kernel task of a Domain of its own, which waits
+/// until the test is done (a holder is a live task's Domain).
+static CHILD_TID: AtomicU32 = AtomicU32::new(0);
+static CHILD_GO: AtomicBool = AtomicBool::new(false);
+
+fn child(_: usize) {
+    CHILD_TID.store(azos_sched::current_task_tid(), Ordering::Release);
+    while !CHILD_GO.load(Ordering::Acquire) {
+        azos_sched::task_yield();
+    }
+}
 
 /// The parent's space with the object's frame at `VA`, user read-write, and an
 /// empty child's space; `None` when either cannot be made.
@@ -209,7 +218,7 @@ impl ChildLeaves for RacedLeaves {
     }
 }
 
-fn inherit_once(parent: u32, r: u32, parent_space: SpaceRef, child_space: SpaceRef) -> Result<MapAccess, &'static str> {
+fn inherit_once(parent: u32, child: u32, r: u32, parent_space: SpaceRef, child_space: SpaceRef) -> Result<MapAccess, &'static str> {
     let (parent_pt, child_pt) = (parent_space.root(), child_space.root());
     let mut leaves = RacedLeaves {
         leaves: azos_mm::cow::ForkLeaves { parent_pt, child_pt, va: VA, pages: 1, sparse: false },
@@ -218,7 +227,7 @@ fn inherit_once(parent: u32, r: u32, parent_space: SpaceRef, child_space: SpaceR
         copied_write: false,
         clone_shared: false,
     };
-    let access = memobj_inherit_ref(parent, CHILD, r, child_space, VA, 1, &mut leaves).map_err(|_| "the child was not booked")?;
+    let access = memobj_inherit_ref(parent, child, r, child_space, VA, 1, &mut leaves).map_err(|_| "the child was not booked")?;
     if leaves.clone_shared && leaves.copied_write {
         return Err("a clone shared the frame under the child's writable leaf");
     }
@@ -234,40 +243,51 @@ fn inherit_once(parent: u32, r: u32, parent_space: SpaceRef, child_space: SpaceR
 azos_ktest::ktest_late! {
     fn memobj_fork_inherit_books_the_parents_access_and_a_clone_copies() {
         let me = azos_sched::current_task_tid();
-        let Some(r) = memobj_create_ref(me, 1, MemPerms::ReadWrite) else {
-            return Err("no object");
-        };
-        let Ok(Some(frame)) = memobj_page_phys_ref(r, 0) else {
-            let _ = memobj_release_ref(me, r);
-            return Err("the object has no frame");
-        };
-        let Some((parent_space, child_space)) = parent_and_child(frame) else {
-            let _ = memobj_release_ref(me, r);
-            return Err("no page tables");
-        };
-        let (parent_pt, child_pt) = (parent_space.root(), child_space.root());
-        let mut result = Ok(());
-        if memobj_note_mapping_ref(me, r, parent_space, VA, 1, MapAccess::RW) != Ok(true) || memobj_acquire_ref(CHILD, r).is_err() {
-            result = Err("the parent's mapping was not booked");
-        }
-        // Writable leaves copied and the parent read-only by the booking, then
-        // the reverse.
-        for _ in 0..2 {
-            if result.is_err() {
-                break;
-            }
-            result = inherit_once(me, r, parent_space, child_space).map(|_| ());
-            if memobj_unmap_begin_ref(CHILD, r).is_ok() {
-                vmm::unmap(child_pt, VA);
-                memobj_unmap_end_ref(CHILD, r);
-            }
-        }
-        let _ = memobj_release_ref(CHILD, r);
-        let _ = memobj_take_mapping_ref(me, r);
-        vmm::unmap(parent_pt, VA);
-        aspace::destroy(parent_space);
-        aspace::destroy(child_space);
-        let _ = memobj_release_ref(me, r);
+        CHILD_GO.store(false, Ordering::Release);
+        CHILD_TID.store(0, Ordering::Release);
+        azos_sched::task_create("mo-child", child, 0, azos_sched::DEFAULT_PRIORITY);
+        crate::ktest::wait("the child task never ran", || CHILD_TID.load(Ordering::Acquire) != 0)?;
+        let kid = CHILD_TID.load(Ordering::Acquire);
+        let result = fork_inherit(me, kid);
+        CHILD_GO.store(true, Ordering::Release);
         result
     }
+}
+
+fn fork_inherit(me: u32, kid: u32) -> Result<(), &'static str> {
+    let Some(r) = memobj_create_ref(me, 1, MemPerms::ReadWrite) else {
+        return Err("no object");
+    };
+    let Ok(Some(frame)) = memobj_page_phys_ref(r, 0) else {
+        let _ = memobj_release_ref(me, r);
+        return Err("the object has no frame");
+    };
+    let Some((parent_space, child_space)) = parent_and_child(frame) else {
+        let _ = memobj_release_ref(me, r);
+        return Err("no page tables");
+    };
+    let (parent_pt, child_pt) = (parent_space.root(), child_space.root());
+    let mut result = Ok(());
+    if memobj_note_mapping_ref(me, r, parent_space, VA, 1, MapAccess::RW) != Ok(true) || memobj_acquire_ref(kid, r).is_err() {
+        result = Err("the parent's mapping was not booked");
+    }
+    // Writable leaves copied and the parent read-only by the booking, then
+    // the reverse.
+    for _ in 0..2 {
+        if result.is_err() {
+            break;
+        }
+        result = inherit_once(me, kid, r, parent_space, child_space).map(|_| ());
+        if memobj_unmap_begin_ref(kid, r).is_ok() {
+            vmm::unmap(child_pt, VA);
+            memobj_unmap_end_ref(kid, r);
+        }
+    }
+    let _ = memobj_release_ref(kid, r);
+    let _ = memobj_take_mapping_ref(me, r);
+    vmm::unmap(parent_pt, VA);
+    aspace::destroy(parent_space);
+    aspace::destroy(child_space);
+    let _ = memobj_release_ref(me, r);
+    result
 }
