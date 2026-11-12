@@ -6038,6 +6038,28 @@ mod neverallow_tests {
         neverallow::check(t, env).err()
     }
 
+    /// A `keys` grant carries an op mask, and the ops that start a session as a
+    /// user are the SSH server's (`login_drop` also the login service's).
+    ///
+    /// **Canary.** `neverallow-canary`: the rules find nothing.
+    #[test]
+    fn a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers() {
+        use azos_devif::keys::{op, LOGIN_OPS, SIGNER_OPS, SSH_OPS};
+        let keys = |ops: u64| CapSpec { ops, ..cap(CapKind::Endpoint, CapPerms::RW, b"keys") };
+        let rule_id = rule("keys-grant-masked");
+        let refused = |row: &'static [u8], ops: u64| refusal(&one_row(row, &[keys(ops)]), &SERVER).map(|r| r.rule);
+        assert_eq!(refused(b"OTHER.ELF", 0), Some(rule_id), "every op");
+        assert_eq!(refused(b"OTHER.ELF", SIGNER_OPS), None);
+        assert_eq!(refused(b"OTHER.ELF", 1 << op::LOGIN_REPORT), Some(rule_id));
+        assert_eq!(refused(b"OTHER.ELF", 1 << op::LOGIN_GRANT), Some(rule_id));
+        assert_eq!(refused(b"OTHER.ELF", 1 << op::LOGIN_DROP), Some(rule_id));
+        assert_eq!(refused(b"SSHD.ELF", SSH_OPS), None);
+        assert_eq!(refused(b"LOGIND.ELF", LOGIN_OPS), None);
+        assert_eq!(refused(b"LOGIND.ELF", 1 << op::LOGIN_GRANT), Some(rule_id));
+        assert_eq!(refused(b"SSHD.ELF", 0), Some(rule_id), "the server's grant is masked too");
+        assert_eq!(neverallow::check(&default_minimal(), &Env::BUILD), Ok(()));
+    }
+
     /// The table is well formed: ids are unique, every rule has a statement,
     /// every exception names a row and says why, and a rule's exceptions do
     /// not repeat.

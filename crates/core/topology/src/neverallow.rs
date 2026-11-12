@@ -173,6 +173,24 @@ fn actuation_grant_not_transferable(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>
     c.grant_perms().contains(CapPerms::TRANSFER) && actuates(c)
 }
 
+/// `login_report` and `login_grant` (ops 12 and 13 of `keys`, bit n = op n:
+/// `azos_devif::keys::op`, held to these by `tests/host/topology-tests`), and
+/// `login_drop` (op 14).
+const KEYS_SESSION_OPS: u64 = 1 << 12 | 1 << 13;
+const KEYS_DROP_OP: u64 = 1 << 14;
+
+/// A `keys` grant with no op mask is every op, the ones that start a session as
+/// a user among them; the session ops are held by the images that run one.
+fn keys_grant_masked(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    if c.kind != CapKind::Endpoint || c.target.as_str() != "keys" {
+        return false;
+    }
+    let name = row.name.as_bytes();
+    let sshd = name == crate::builder::TASK_SSHD_IMAGE;
+    let logind = name == crate::builder::TASK_LOGIND_IMAGE;
+    c.ops == 0 || (c.ops & KEYS_SESSION_OPS != 0 && !sshd) || (c.ops & KEYS_DROP_OP != 0 && !sshd && !logind)
+}
+
 /// A grant on a proxy endpoint: the local face of a service on another node
 /// (`endpoint.rpc-<service>`, [`crate::types::PROXY_PREFIX`]).
 fn is_proxy(c: &CapSpec<'_>) -> bool {
@@ -261,7 +279,7 @@ fn endpoint_grant_transfer_server_only(_: &Env, t: &Topology<'_>, row: &TaskSpec
 
 /// The rules, in the order they are checked. The index is what a decision
 /// record names.
-pub const RULES: [Rule; 9] = [
+pub const RULES: [Rule; 10] = [
     Rule {
         id: "actuation-outside-actuation-row",
         text: "no ring-3 row holds a motor, a PWM or GPIO write grant, or the buzzer, unless the row is an actuation row",
@@ -394,6 +412,13 @@ pub const RULES: [Rule; 9] = [
             },
         ],
         breaks: endpoint_grant_transfer_server_only,
+    },
+    Rule {
+        id: "keys-grant-masked",
+        text: "no row holds `keys` with every op (no ops mask); login_report and login_grant, which start a session as any listed user, are the SSH server's alone, and login_drop the SSH server's and the login service's",
+        always: false,
+        exceptions: &[],
+        breaks: keys_grant_masked,
     },
 ];
 
