@@ -39,6 +39,9 @@ echo-stop-canary = []
 # `ring-stream-canary`: the Linux ring wakes on EVERY push, the per-item
 # kernel entry the `ring-stream` check exists to catch.
 lock-canary = []
+# `fault-anon-no-touch-canary`: the `fault-anon` loop skips its touch, so the
+# lane must refuse ("no fault was taken") instead of reporting a number.
+fault-anon-no-touch-canary = []
 ring-stream-canary = []
 
 [dependencies]

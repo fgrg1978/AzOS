@@ -422,6 +422,41 @@ fn mem_lanes(abi: &(impl Abi + Mem), floor_ns: u64) {
     } else {
         report(abi, b"map+touch/pg ", t_ready, N_MEM_ROUNDS * N_FAULT_PAGES, floor_ns);
     }
+
+    fault_anon_lane(abi, floor_ns);
+}
+
+/// `fault-anon`: the first touch of an anonymous page, with the mapping and
+/// the unmapping outside the timed span (`map+touch/pg` includes both). Each
+/// round maps fresh pages, so every timed store is a first touch.
+///
+/// A touch that took no fault costs a store, far below one syscall, so a lane
+/// under a tenth of the floor per page refuses instead of printing a number.
+fn fault_anon_lane(abi: &(impl Abi + Mem), floor_ns: u64) {
+    let len = N_FAULT_PAGES * PAGE;
+    let mut ticks = 0u64;
+    let mut failed = false;
+    for _ in 0..N_MEM_ROUNDS {
+        let Ok(base) = abi.map(len) else { failed = true; break };
+        let t0 = rdtime();
+        if !cfg!(feature = "fault-anon-no-touch-canary") {
+            let mut page = 0u64;
+            while page < N_FAULT_PAGES {
+                unsafe { core::ptr::write_volatile((base + page * PAGE) as *mut u8, 1) };
+                page += 1;
+            }
+        }
+        ticks += rdtime().wrapping_sub(t0);
+        if abi.unmap(base, len).is_err() { failed = true; break; }
+    }
+    let pages = N_MEM_ROUNDS * N_FAULT_PAGES;
+    if failed {
+        abi.write(b"[VSBENCH] fault-anon: FAILED, no number\n");
+    } else if ns_per_op(ticks, pages) * 10 < floor_ns {
+        abi.write(b"[VSBENCH] fault-anon: no fault was taken (cost under a tenth of the floor), no number\n");
+    } else {
+        report(abi, b"fault-anon   ", ticks, pages, floor_ns);
+    }
 }
 
 /// One tail line: `p50`, `p99` and the worst single sample.
