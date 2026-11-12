@@ -931,6 +931,55 @@ fn a_controller_with_no_base_clock_needs_the_platforms() {
     mmc::mmc_set_base_clock(SLOT, 0);
 }
 
+/// **Discriminates.** A read whose data the card could not correct is an
+/// error: the card sends the block with a good CRC and reports CARD_ECC_FAILED
+/// in a response, which the driver read nowhere for a read (the flush's CMD13
+/// reported it later, over the wrong batch). A multi-block read has it in the
+/// Auto CMD12's response (RESPONSE3); a single-block one in its own R1. A
+/// command the card refuses (ADDRESS_ERROR in its R1) fails at once instead of
+/// after the 4 s data timeout. Canary `mmc-status-unchecked-canary`.
+#[test]
+fn a_read_the_card_could_not_correct_is_an_error_and_a_refused_one_does_not_wait() {
+    let (g, m) = setup(true);
+    let mut buf = vec![0u8; 8 * 512];
+    m.with(|i| i.stop_errors = 1 << 21);
+    assert!(mmc::read_on(&*m, SLOT, 16, 8, &mut buf).is_err(), "ECC failure in the Auto CMD12 response");
+    m.with(|i| i.next_errors = 1 << 21);
+    assert!(mmc::read_on(&*m, SLOT, 16, 1, &mut buf[..512]).is_err(), "ECC failure in the read's own R1");
+    mmc::read_on(&*m, SLOT, 16, 8, &mut buf).expect("the next read is clean");
+    mmc::flush_on(&*m, SLOT).expect("and the flush is not charged with it");
+    clean(&m);
+    drop(g);
+
+    // A card whose CSD claims more than it has: a read past what it has is
+    // refused by the card (ADDRESS_ERROR), and fails at its R1.
+    let (_g, m) = fresh(true);
+    m.with(|i| i.csd = Some(csd_for(true, 2 * CARD_SECTORS)));
+    assert!(mmc::init_on(&*m, SLOT));
+    let mut one = vec![0u8; 512];
+    assert!(mmc::read_on(&*m, SLOT, CARD_SECTORS as u64 + 100, 1, &mut one).is_err(), "a read the card refused returned data");
+    mmc::read_on(&*m, SLOT, 100, 1, &mut one).expect("the card works after it");
+}
+
+/// **Discriminates.** `mmc_flush` does not hammer the card with CMD13 while
+/// it programs when completions are polled: the polls are spaced (200 us), so
+/// 30 of them take at least 4 ms (back to back they take a few tens of
+/// microseconds on the model). Canary `mmc-no-poll-pause-canary`.
+#[test]
+fn flush_polls_the_card_status_with_a_pause_between_the_polls() {
+    let (_g, m) = setup(true);
+    mmc::write_on(&*m, SLOT, 2, 4, &pattern(4, 0x01)).unwrap();
+    m.with(|i| { i.prg_polls = 30; i.cmds.clear(); });
+    mmc::write_on(&*m, SLOT, 2, 4, &pattern(4, 0x02)).unwrap();
+    m.with(|i| i.cmds.clear());
+    let t = std::time::Instant::now();
+    mmc::flush_on(&*m, SLOT).expect("flush");
+    let took = t.elapsed();
+    m.with(|i| assert_eq!(i.cmds.len(), 31, "30 polls in prg, one in tran"));
+    assert!(took >= std::time::Duration::from_millis(4), "30 polls in {took:?}: back to back");
+    clean(&m);
+}
+
 #[test]
 fn a_data_error_fails_a_read_and_a_dead_command_times_out() {
     let (_g, m) = setup(true);

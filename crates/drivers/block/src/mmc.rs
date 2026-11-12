@@ -53,7 +53,7 @@
 // [`Window`] is the slot's MMIO window, the host test (`tests/host/drivers-tests`) drives
 // the very same functions over a model of the controller and the card.
 
-use azos_drv_api::block::FlushError;
+use azos_drv_api::block::{DeviceWait, FlushError};
 use azos_drvkit::{Mmio, Window};
 use azos_dma::Direction;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -204,6 +204,8 @@ const XFER_TIMEOUT_US: u64 = 4_000_000;
 const BUSY_TIMEOUT_US: u64 = 4_000_000;
 /// ACMD41 until the card says it is powered up: the SD spec allows one second.
 const POWER_UP_TIMEOUT_US: u64 = 1_000_000;
+/// The pause between the CMD13 polls of `mmc_flush` when completions are polled.
+const STATUS_POLL_GAP_US: u64 = 200;
 /// `mmc_flush` waiting for the card to leave `prg`: sized for an SD card's
 /// garbage collection after a batch of writes (250 ms per block write per
 /// the SD spec), not measured on any board.
@@ -349,8 +351,11 @@ fn hooks() -> Option<&'static IrqHooks> {
 static EVENTS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 /// The interrupt line the slot completes on (`u32::MAX`: polled).
 static IRQ_LINE: [AtomicU32; 2] = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
-/// The task sleeping for the slot's next event (0: none).
-static WAITER: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// The task sleeping for the slot's next event. [`DeviceWait`] fences the
+/// listing against the handler's look, as the other block drivers' waiters do:
+/// on a weakly ordered CPU the handler could otherwise read "nobody" after the
+/// waiter's last look at the events and before its listing.
+static WAITER: [DeviceWait; 2] = [DeviceWait::new(), DeviceWait::new()];
 /// Interrupts taken / waits that slept (diagnostics, `mmc_irq_counts`).
 static IRQ_TAKEN: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 static IRQ_SLEPT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
@@ -392,7 +397,8 @@ pub fn irq(line: u32) -> Option<bool> {
 pub fn irq_on<R: Mmio>(r: &R, idx: usize) -> bool {
     harvest(r, idx);
     IRQ_TAKEN[idx].fetch_add(1, Ordering::Relaxed);
-    let tid = WAITER[idx].load(Ordering::Acquire);
+    // After the events are visible in `EVENTS`.
+    let tid = WAITER[idx].sleeper();
     match hooks() {
         Some(h) if tid != 0 => {
             (h.wake)(tid);
@@ -417,24 +423,28 @@ fn sleep_for_event<R: Mmio>(r: &R, idx: usize, deadline: u64) -> bool {
     if tid == 0 || tid == u32::MAX {
         return false;
     }
-    WAITER[idx].store(tid, Ordering::Release);
-    // An event raised before the waiter was published woke nobody: look
-    // again before sleeping.
-    harvest(r, idx);
-    let slept = if EVENTS[idx].load(Ordering::Acquire) != 0 {
-        true
-    } else {
-        let slice = azos_limits::VIRTIO_BLK_IRQ_SLICE_US as u64
-            * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000;
-        let until = deadline.min(now().saturating_add(slice.max(1)));
-        let s = (h.block_until)(until);
-        if s {
-            IRQ_SLEPT[idx].fetch_add(1, Ordering::Relaxed);
-        }
-        s
-    };
-    WAITER[idx].store(0, Ordering::Release);
-    slept
+    // `park` lists the task, fences, asks once more (an event raised before the
+    // task was listed woke nobody) and blocks only if there is still none.
+    let mut slept = false;
+    WAITER[idx].park(
+        tid,
+        || {
+            harvest(r, idx);
+            EVENTS[idx].load(Ordering::Acquire) != 0
+        },
+        || {
+            let slice = azos_limits::VIRTIO_BLK_IRQ_SLICE_US as u64
+                * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000;
+            let until = deadline.min(now().saturating_add(slice.max(1)));
+            slept = (h.block_until)(until);
+            if slept {
+                IRQ_SLEPT[idx].fetch_add(1, Ordering::Relaxed);
+            }
+            slept
+        },
+    );
+    // A wake that found the event already there counts as one.
+    slept || EVENTS[idx].load(Ordering::Acquire) != 0
 }
 
 /// Wait for the event `want` (one bit of `EV_MASK`) of slot `idx`, up to
@@ -761,7 +771,9 @@ fn abort_transfer<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>) {
 /// One data command of `nblk` sectors (1..=`MAX_XFER_BLOCKS`) at card
 /// address `addr` through ADMA2 over the slot's bounce pages; for a write
 /// they already hold the data. Returns the command's R1 response. `Err` on
-/// any controller error, ADMA error or timeout (the lines are reset).
+/// any controller error, ADMA error or timeout (the lines are reset), and
+/// when the card refused the command; the status the card reported for the
+/// transfer (the Auto CMD12's too) is in the value.
 fn xfer_chunk<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, write: bool, addr: u32, nblk: u32) -> Result<u32, ()> {
     debug_assert!(nblk >= 1 && nblk <= MAX_XFER_BLOCKS);
     let d = &DMA[idx];
@@ -807,8 +819,20 @@ fn xfer_chunk<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, write: bool, addr: u3
         turn.wait(|| wait_events(r, idx, INT_CMD_COMPLETE, CMD_TIMEOUT_US))?;
         // The card's verdict on the command (address, write protect, ...).
         let r1 = r.read32(SDHCI_RESPONSE0);
+        if r1 & R1_ERRORS != 0 && !cfg!(feature = "mmc-status-unchecked-canary") {
+            // The card refused it: no data follows, and the wait for the end of
+            // the transfer would be the 4 s data timeout.
+            azos_drv_sys::kerr!("[MMC] slot {}: CMD{} refused, status {:#010x} (error bits {:#010x})",
+                idx, cmd, r1, r1 & R1_ERRORS);
+            recover(r, idx);
+            return Err(());
+        }
         turn.wait(|| wait_events(r, idx, INT_TRANSFER_DONE, XFER_TIMEOUT_US))?;
-        Ok(r1)
+        // The Auto CMD12's R1b is in RESPONSE3. The card reports an
+        // uncorrectable read (CARD_ECC_FAILED) there, or in the next command's
+        // response, while still sending the block with a good CRC.
+        let stop = if nblk > 1 { r.read32(SDHCI_RESPONSE3) } else { 0 };
+        Ok(r1 | (stop & R1_ERRORS))
     };
     let r1 = match phases() {
         Ok(r1) => r1,
@@ -1117,7 +1141,14 @@ pub fn read_on<R: Mmio>(r: &R, slot: MmcSlot, lba: u64, count: u32, buf: &mut [u
     while done < count {
         let n = (count - done).min(MAX_XFER_BLOCKS);
         let addr = card_addr(st.is_sdhc, lba + done as u64).ok_or(())?;
-        xfer_chunk(r, idx, &turn, false, addr, n)?;
+        let r1 = xfer_chunk(r, idx, &turn, false, addr, n)?;
+        // An error the card reported while it sent the data (an uncorrectable
+        // block) is the read's: the data is not to be trusted.
+        if r1 & R1_ERRORS != 0 && !cfg!(feature = "mmc-status-unchecked-canary") {
+            azos_drv_sys::kerr!("[MMC] slot {}: read lba {} status {:#010x} (error bits {:#010x})",
+                idx, lba + done as u64, r1, r1 & R1_ERRORS);
+            return Err(());
+        }
         bounce_out(idx, &mut buf[done as usize * 512..(done + n) as usize * 512]);
         done += n;
     }
@@ -1209,6 +1240,14 @@ fn wait_card_ready<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, rca: u32, extra_
             azos_drv_sys::kprintln!("[MMC] slot {}: flush: card still busy after {} us (last {:#010x})",
                 idx, FLUSH_TIMEOUT_US, st);
             return Err(FlushError::Io);
+        }
+        // Polled: not back to back for seconds (a command's own time is the pause
+        // in interrupt mode).
+        if !irq_mode(idx) && !cfg!(feature = "mmc-no-poll-pause-canary") {
+            let until = deadline_after_us(STATUS_POLL_GAP_US);
+            while now() < until {
+                core::hint::spin_loop();
+            }
         }
     }
 }

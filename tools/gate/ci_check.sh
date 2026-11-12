@@ -13028,6 +13028,10 @@ host_job host_canary_row "mmc: late power-up canary" drivers-tests mmc-init-unch
 host_job host_canary_row "mmc: silent controller canary" drivers-tests mmc-init-unchecked-canary init_gives_up_at_the_first_command_the_controller_does_not_complete
 host_job host_canary_row "mmc: init results canary" drivers-tests mmc-init-unchecked-canary init_fails_where_the_card_does_not_answer_cmd2_cmd16_or_acmd6
 host_job host_canary_row "mmc: base clock canary" drivers-tests mmc-base-clock-default-canary a_controller_with_no_base_clock_needs_the_platforms
+# The card's status after a read (its own R1, the Auto CMD12's response) is read,
+# and a refused command fails at its R1; the polled flush spaces its CMD13s.
+host_job host_canary_row "mmc: read status canary" drivers-tests mmc-status-unchecked-canary a_read_the_card_could_not_correct_is_an_error_and_a_refused_one_does_not_wait
+host_job host_canary_row "mmc: status poll pause canary" drivers-tests mmc-no-poll-pause-canary flush_polls_the_card_status_with_a_pause_between_the_polls
 host_job host_canary_row "gpio: unbound falls to board canary" syscall-tests gpio-unbound-falls-to-board-canary a_controller_not_bound_is_no_resource_and_a_pin_past_its_last_is_bad_argument
 host_job host_canary_row "gpio: safety line canary" syscall-tests gpio-safety-guard-canary the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint
 # The same line through the io_ring: the SQ poller's `OP_CALL Gpio::set_dir`.

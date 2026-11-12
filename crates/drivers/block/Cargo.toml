@@ -36,6 +36,10 @@ mmc-init-unchecked-canary = []
 mmc-hardcoded-capacity-canary = []
 # A controller that reports no base clock is given 50 MHz.
 mmc-base-clock-default-canary = []
+# The card status of a read (its own R1, the Auto CMD12's response) is not looked at.
+mmc-status-unchecked-canary = []
+# `mmc_flush` polls CMD13 back to back.
+mmc-no-poll-pause-canary = []
 
 # Kconfig DRV_NVME: the native NVMe driver (nvme.rs) over PCI + MSI-X, which
 # reuse the virtio crate's BAR mapping and MSI route (its `pci` feature).
