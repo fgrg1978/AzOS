@@ -7,16 +7,16 @@
 //!
 //! The transports only copy whole frames into one fixed ring ([`eth_rx`],
 //! [`udp_rx`]) or, for the line, the bytes into the assembler; each pass
-//! judges what is there, STOP frames first, and acts after its locks are
-//! dropped: `latch_and_stop` takes locks of its own. A verified STOP latches;
-//! a RELEASE candidate goes to the operator's signed release, at most one per
-//! gap; silence after a heartbeat fires the dead-man (Kconfig
-//! `ESTOP_DEADMAN_*`); STATUS goes out on every transport. A refusal is a
-//! `Rule::EstopIngress` record, the 1st, 10th, 100th... of each code.
+//! judges what is there (`azos_actuation::estop_ingress::Judge`), STOP frames
+//! first, and acts after its locks are dropped: `latch_and_stop` takes locks of
+//! its own. A verified STOP latches; a RELEASE is refused until the operator's
+//! warrant signs the arming (v3); silence after a heartbeat fires the dead-man
+//! (Kconfig `ESTOP_DEADMAN_*`); STATUS goes out on every transport. A refusal
+//! is a `Rule::EstopIngress` record, the 1st, 10th, 100th... of each code.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use azos_actuation::estop_ingress::{self as az, refusal, Action, Deadman, DropLog, Ingress, ReleaseGap, View};
+use azos_actuation::estop_ingress::{self as az, refusal, Ingress, Judge, Verdicts, View};
 use azos_sync::SpinLock;
 
 /// The pass's period.
@@ -47,9 +47,8 @@ pub enum Src {
     Uart,
 }
 
-impl Src {
-    /// The record's subject.
-    const fn transport(self) -> u32 {
+impl az::Source for Src {
+    fn transport(&self) -> u32 {
         match self {
             Src::Eth { .. } => 1,
             Src::Udp { .. } => 2,
@@ -109,10 +108,8 @@ struct State {
     ingress: Option<Ingress>,
     /// What [`provision`] derived; `None` until it ran.
     keyed: Option<Option<([u8; az::KEY_BYTES], [u8; az::DEVICE_ID_BYTES])>>,
-    deadman: Deadman,
+    judge: Judge,
     fired: bool,
-    gap: ReleaseGap,
-    drops: DropLog,
     next_status: u64,
     next_challenge: u64,
     latched: bool,
@@ -125,10 +122,8 @@ struct State {
 static STATE: SpinLock<State> = SpinLock::new(State {
     ingress: None,
     keyed: None,
-    deadman: Deadman::new(u64::MAX),
+    judge: Judge::new(u64::MAX, 0),
     fired: false,
-    gap: ReleaseGap::new(0),
-    drops: DropLog::new(),
     next_status: 0,
     next_challenge: 0,
     latched: false,
@@ -161,8 +156,7 @@ pub fn provision() {
     }
     let mut st = STATE.lock();
     st.keyed = Some(keyed);
-    st.deadman = Deadman::new(ticks(DEADMAN_TIMEOUT_MS));
-    st.gap = ReleaseGap::new(ticks(RELEASE_GAP_MS));
+    st.judge = Judge::new(ticks(DEADMAN_TIMEOUT_MS), ticks(RELEASE_GAP_MS));
 }
 
 /// The stop key: the keystore's board root, HKDF under the ingress's own salt
@@ -183,35 +177,6 @@ fn draw_u32() -> Option<u32> {
     azos_crypto::entropy::fill(&mut b).then(|| u32::from_be_bytes(b))
 }
 
-const MAX_RECORDS: usize = 8;
-
-/// What a pass decided, acted on after the locks are dropped.
-struct Out {
-    stop: Option<(Src, u8)>,
-    release: Option<(Src, az::Release)>,
-    deadman: bool,
-    records: [(u32, u8, u32, u64); MAX_RECORDS],
-    nrec: usize,
-}
-
-impl Out {
-    const fn new() -> Self {
-        Out { stop: None, release: None, deadman: false, records: [(0, 0, 0, 0); MAX_RECORDS], nrec: 0 }
-    }
-}
-
-fn refuse(drops: &mut DropLog, out: &mut Out, transport: u32, code: u8, detail: u64) {
-    let prior = drops.note(code);
-    if azos_actuation::estop::refusal_is_worth_recording(prior) && out.nrec < MAX_RECORDS {
-        out.records[out.nrec] = (transport, code, prior.saturating_add(1), detail);
-        out.nrec += 1;
-    }
-}
-
-fn seq_of(frame: &[u8]) -> u64 {
-    frame.get(12..20).map_or(0, |b| u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-}
-
 impl State {
     fn verified_from(&mut self, src: Src) {
         match src {
@@ -222,36 +187,13 @@ impl State {
     }
 
     /// Judge one frame; `true` when its tag verified.
-    fn judge(&mut self, src: Src, frame: &[u8], view: &View, latched: bool, now: u64, out: &mut Out) -> bool {
+    fn judge(&mut self, src: Src, frame: &[u8], view: &View, latched: bool, now: u64, out: &mut Verdicts<Src>) -> bool {
         let Some(ing) = self.ingress.as_mut() else { return false };
-        let t = src.transport();
-        match ing.step(frame, view) {
-            Action::Stop { reason } => {
-                self.verified_from(src);
-                out.stop.get_or_insert((src, reason));
-                true
-            }
-            Action::Heartbeat => {
-                self.verified_from(src);
-                self.deadman.feed(now);
-                true
-            }
-            Action::ReleaseCandidate(r) => {
-                self.verified_from(src);
-                if !latched {
-                    refuse(&mut self.drops, out, t, refusal::RELEASE_NOT_LATCHED, r.nonce);
-                } else if out.release.is_some() || !self.gap.take(now) {
-                    refuse(&mut self.drops, out, t, refusal::RELEASE_GAP, r.nonce);
-                } else {
-                    out.release = Some((src, r));
-                }
-                true
-            }
-            Action::Drop(why) => {
-                refuse(&mut self.drops, out, t, az::why_code(why), seq_of(frame));
-                false
-            }
+        let verified = self.judge.judge(ing, src, frame, view, latched, now, out);
+        if verified {
+            self.verified_from(src);
         }
+        verified
     }
 }
 
@@ -286,7 +228,7 @@ fn read_line(st: &mut State) {
 /// whole, another one byte, and a pass out of tag budget leaves the rest for
 /// the next.
 #[cfg(feature = "estop-ingress-uart")]
-fn judge_line(st: &mut State, view: &View, latched: bool, now: u64, out: &mut Out) {
+fn judge_line(st: &mut State, view: &View, latched: bool, now: u64, out: &mut Verdicts<Src>) {
     for _ in 0..az::LINE_BYTES {
         let mut buf = [0u8; az::RELEASE_LEN];
         let len = match st.line.frame() {
@@ -311,9 +253,10 @@ fn tick(now: u64) {
     let word = azos_actuation::estop::estop_state();
     let latched = word & 1 == 1;
     let view = View { arming: word >> 1, nonce_floor: azos_actuation::estop::release_nonce_floor() };
-    let mut out = Out::new();
+    let mut out = Verdicts::new();
     let mut status: Option<[u8; az::SHORT_LEN]> = None;
     let mut peers = (None, None);
+    let mut deadman = false;
     {
         let mut st = STATE.lock();
         if st.ingress.is_none() {
@@ -326,17 +269,17 @@ fn tick(now: u64) {
         let st = &mut *st;
         if st.ingress.is_none() {
             for r in &batch[..n] {
-                refuse(&mut st.drops, &mut out, r.src.transport(), refusal::NO_KEY, 0);
+                st.judge.refuse(&mut out, az::Source::transport(&r.src), refusal::NO_KEY, 0);
             }
         } else {
             if let Some(ing) = st.ingress.as_mut() {
                 ing.begin_pass();
             }
             for _ in 0..full {
-                refuse(&mut st.drops, &mut out, 0, refusal::RING_FULL, 0);
+                st.judge.refuse(&mut out, 0, refusal::RING_FULL, 0);
             }
             for _ in 0..oversize {
-                refuse(&mut st.drops, &mut out, 0, az::why_code(az::Why::Length), 0);
+                st.judge.refuse(&mut out, 0, az::why_code(az::Why::Length), 0);
             }
             for r in &batch[..n] {
                 st.judge(r.src, r.frame(), &view, latched, now, &mut out);
@@ -346,11 +289,11 @@ fn tick(now: u64) {
                 read_line(st);
                 judge_line(st, &view, latched, now, &mut out);
             }
-            if DEADMAN_ON && st.deadman.expired(now) {
-                out.deadman = true;
+            if DEADMAN_ON && st.judge.deadman.expired(now) {
+                deadman = true;
                 st.fired = true;
             }
-            DEADMAN_ARMED.store(st.deadman.armed(), Ordering::Release);
+            DEADMAN_ARMED.store(st.judge.deadman.armed(), Ordering::Release);
             if now >= st.next_challenge {
                 if let (Some(c), Some(ing)) = (draw_u32(), st.ingress.as_mut()) {
                     ing.rotate_challenge(c);
@@ -362,7 +305,7 @@ fn tick(now: u64) {
                 if latched {
                     flags |= az::status::LATCHED;
                 }
-                if st.deadman.armed() {
+                if st.judge.deadman.armed() {
                     flags |= az::status::DEADMAN_ARMED;
                 }
                 if st.fired {
@@ -375,13 +318,13 @@ fn tick(now: u64) {
             }
         }
     }
-    act(&out, word, now);
+    act(&out, deadman, now);
     if let Some(frame) = status {
         send_status(&frame, peers);
     }
 }
 
-fn act(out: &Out, seen: u32, now: u64) {
+fn act(out: &Verdicts<Src>, deadman: bool, now: u64) {
     use azos_actuation::logger::{log_safety_violation_durable, SAFETY_ESTOP};
     use azos_actuation::estop as e;
     if let Some((src, reason)) = out.stop {
@@ -389,10 +332,10 @@ fn act(out: &Out, seen: u32, now: u64) {
             crate::actuation::latch_and_stop();
             azos_drv_sys::kwarn!("[ESTOP-IN] STOP frame verified ({:?}) — motors stopped", src);
             let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_REMOTE_FRAME,
-                (src.transport() << 8) | reason as u32);
+                (az::Source::transport(&src) << 8) | reason as u32);
         }
     }
-    if out.deadman {
+    if deadman {
         if azos_limits::ESTOP_DEADMAN_LATCH {
             if e::estop_is_active() {
                 azos_drv_sys::kwarn!("[ESTOP-IN] dead-man: no heartbeat for {} ms; the latch already holds", DEADMAN_TIMEOUT_MS);
@@ -406,28 +349,8 @@ fn act(out: &Out, seen: u32, now: u64) {
             crate::frames::contain(now);
         }
     }
-    let mut late = Out::new();
-    if let Some((src, r)) = out.release {
-        let code = match e::verify_operator_release(r.nonce, &r.sig) {
-            Ok(proof) => {
-                if e::estop_release_if(proof, seen) {
-                    azos_drv_sys::kwarn!("[ESTOP-IN] ESTOP cleared by a verified release frame ({:?})", src);
-                    let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_RELEASED, r.arming);
-                    None
-                } else {
-                    let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_RELEASE_RACED, seen);
-                    Some(refusal::RELEASE_RACED)
-                }
-            }
-            Err(_) => Some(refusal::RELEASE_DENIED),
-        };
-        if let Some(code) = code {
-            let mut st = STATE.lock();
-            refuse(&mut st.drops, &mut late, src.transport(), code, r.nonce);
-        }
-    }
-    for &(transport, why, ordinal, detail) in out.records[..out.nrec].iter().chain(late.records[..late.nrec].iter()) {
-        azos_actuation::estop::record_ingress_refusal(transport, why, ordinal, detail);
+    for r in out.records() {
+        e::record_ingress_refusal(r.transport, r.why, r.ordinal, r.detail);
     }
 }
 

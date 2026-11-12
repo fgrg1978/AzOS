@@ -506,13 +506,41 @@ mod with_option {
         assert!(!g.take(6_500));
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct Via(u32);
+
+    impl Source for Via {
+        fn transport(&self) -> u32 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_release_over_azes_is_refused_and_recorded_until_the_v3_warrant() {
+        let mut i = fresh();
+        let mut j = Judge::new(500, 1_000);
+        let mut out = Verdicts::new();
+        assert!(j.judge(&mut i, Via(2), &release(1, 7, 11), &VIEW, true, 5_000, &mut out), "its tag verified");
+        assert_eq!(out.records(), &[Record { transport: 2, why: refusal::RELEASE_V3_REQUIRED, ordinal: 1, detail: 11 }]);
+        assert!(out.stop.is_none());
+        let mut out = Verdicts::new();
+        assert!(j.judge(&mut i, Via(1), &release(2, 7, 12), &VIEW, true, 9_000, &mut out));
+        assert_eq!(j.drops().count(refusal::RELEASE_V3_REQUIRED), 2);
+        let mut out = Verdicts::new();
+        j.judge(&mut i, Via(1), &release(3, 7, 13), &VIEW, false, 20_000, &mut out);
+        assert_eq!(out.records()[0].why, refusal::RELEASE_NOT_LATCHED);
+        let judge = include_str!("../../../../crates/core/actuation/src/estop_ingress.rs");
+        let verdicts = judge.split("pub struct Verdicts").nth(1).and_then(|r| r.split("\n}").next()).unwrap();
+        assert!(!verdicts.contains("Release"), "a pass's verdicts carry no release");
+    }
+
     #[test]
     fn the_refusal_codes_are_distinct_and_counted() {
         let all = [Why::Magic, Why::Version, Why::Kind, Why::Length, Why::Reserved, Why::Device, Why::Boot,
             Why::Replay, Why::Budget, Why::BadTag, Why::StaleChallenge, Why::StaleArming, Why::NonceAtFloor];
         let mut codes: Vec<u8> = all.iter().map(|&w| why_code(w)).collect();
         codes.extend([refusal::RELEASE_GAP, refusal::RELEASE_NOT_LATCHED, refusal::RELEASE_DENIED,
-            refusal::RELEASE_RACED, refusal::RING_FULL, refusal::NO_KEY]);
+            refusal::RELEASE_RACED, refusal::RING_FULL, refusal::NO_KEY, refusal::RELEASE_V3_REQUIRED]);
         let n = codes.len();
         codes.sort();
         codes.dedup();

@@ -596,12 +596,16 @@ impl ReleaseGap {
 pub mod refusal {
     pub const RELEASE_GAP: u8 = 14;
     pub const RELEASE_NOT_LATCHED: u8 = 15;
+    /// The v3 release's warrant did not verify, or a new latch raced it.
     pub const RELEASE_DENIED: u8 = 16;
     pub const RELEASE_RACED: u8 = 17;
     pub const RING_FULL: u8 = 18;
     pub const NO_KEY: u8 = 19;
+    /// A release over AZES before the operator's warrant signs the arming
+    /// (`AZOS-RELEASE-v3`): see [`super::Judge`].
+    pub const RELEASE_V3_REQUIRED: u8 = 20;
     /// Codes [`super::DropLog`] counts.
-    pub const CODES: usize = 20;
+    pub const CODES: usize = 21;
 }
 
 /// The record code of a dropped frame.
@@ -656,6 +660,141 @@ impl DropLog {
 
     pub fn count(&self, code: u8) -> u32 {
         self.counts.get(code as usize).copied().unwrap_or(0)
+    }
+}
+
+/// Is `n` the 1st, 10th, 100th... of its code?
+const fn is_marker(n: u32) -> bool {
+    let mut p: u32 = 1;
+    while p < n {
+        p = match p.checked_mul(10) {
+            Some(v) => v,
+            None => return false,
+        };
+    }
+    p == n
+}
+
+/// Where a received frame came from, as far as the pass needs it.
+pub trait Source: Copy {
+    /// The record's subject: 1 Ethernet, 2 UDP, 3 the serial line.
+    fn transport(&self) -> u32;
+}
+
+/// One `Rule::EstopIngress` record for the caller to write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Record {
+    pub transport: u32,
+    pub why: u8,
+    /// How many of `why` since boot, this one included.
+    pub ordinal: u32,
+    /// The frame's counter, the release's nonce, or 0.
+    pub detail: u64,
+}
+
+/// The records one pass hands out at most.
+pub const PASS_RECORDS: usize = 8;
+
+/// What a pass decided, for the caller to act on once its locks are dropped.
+/// It has no release: nothing over AZES clears the latch until the v3 warrant
+/// ([`Judge`]).
+pub struct Verdicts<S: Copy> {
+    /// The first verified STOP and its reason byte.
+    pub stop: Option<(S, u8)>,
+    pub records: [Record; PASS_RECORDS],
+    pub nrec: usize,
+}
+
+impl<S: Copy> Verdicts<S> {
+    pub const fn new() -> Self {
+        Self { stop: None, records: [Record { transport: 0, why: 0, ordinal: 0, detail: 0 }; PASS_RECORDS], nrec: 0 }
+    }
+
+    pub fn records(&self) -> &[Record] {
+        &self.records[..self.nrec]
+    }
+}
+
+impl<S: Copy> Default for Verdicts<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The judgement a pass runs over its [`Ingress`]'s actions: the dead-man its
+/// heartbeats feed, the release gap, and the refusals counted and picked for
+/// the record.
+///
+/// A RELEASE frame is refused here, every one, until the operator's warrant
+/// signs the arming the frame names (`AZOS-RELEASE-v3`): the v2 warrant covers
+/// the nonce and not the arming, which only the frame's tag covers, so a
+/// holder of the stop key could re-wrap an honest signature under a later
+/// arming. [`Self::release_over_azes`] is where the v3 check plugs in.
+pub struct Judge {
+    pub deadman: Deadman,
+    gap: ReleaseGap,
+    drops: DropLog,
+}
+
+impl Judge {
+    /// `deadman_timeout` and `release_gap` in the caller's ticks.
+    pub const fn new(deadman_timeout: u64, release_gap: u64) -> Self {
+        Self { deadman: Deadman::new(deadman_timeout), gap: ReleaseGap::new(release_gap), drops: DropLog::new() }
+    }
+
+    pub fn drops(&self) -> &DropLog {
+        &self.drops
+    }
+
+    /// Count one refusal; the 1st, 10th, 100th... of a code goes to the record.
+    pub fn refuse<S: Copy>(&mut self, out: &mut Verdicts<S>, transport: u32, code: u8, detail: u64) {
+        let prior = self.drops.note(code);
+        let ordinal = prior.saturating_add(1);
+        if prior != u32::MAX && is_marker(ordinal) && out.nrec < PASS_RECORDS {
+            out.records[out.nrec] = Record { transport, why: code, ordinal, detail };
+            out.nrec += 1;
+        }
+    }
+
+    /// Judge one frame from `src`; `true` when its tag verified.
+    #[allow(clippy::too_many_arguments)]
+    pub fn judge<S: Source>(&mut self, ing: &mut Ingress, src: S, frame: &[u8], view: &View, latched: bool, now: u64,
+                            out: &mut Verdicts<S>) -> bool {
+        let t = src.transport();
+        match ing.step(frame, view) {
+            Action::Stop { reason } => {
+                out.stop.get_or_insert((src, reason));
+                true
+            }
+            Action::Heartbeat => {
+                self.deadman.feed(now);
+                true
+            }
+            Action::ReleaseCandidate(r) => {
+                if !latched {
+                    self.refuse(out, t, refusal::RELEASE_NOT_LATCHED, r.nonce);
+                } else if !self.gap.take(now) {
+                    self.refuse(out, t, refusal::RELEASE_GAP, r.nonce);
+                } else {
+                    self.release_over_azes(out, t, &r);
+                }
+                true
+            }
+            Action::Drop(why) => {
+                let seq = frame.get(OFF_SEQ..OFF_SEQ + 8).map_or(0, |b| be64(b, 0));
+                self.refuse(out, t, why_code(why), seq);
+                false
+            }
+        }
+    }
+
+    /// A release candidate on a latched robot, inside its gap. With the v3
+    /// warrant the candidate goes out to the caller, which verifies it naming
+    /// `r.arming`, off the real-time pass; until then it is refused.
+    fn release_over_azes<S: Copy>(&mut self, out: &mut Verdicts<S>, transport: u32, r: &Release) {
+        if !cfg!(feature = "estop-release-v2-canary") {
+            self.refuse(out, transport, refusal::RELEASE_V3_REQUIRED, r.nonce);
+        }
     }
 }
 

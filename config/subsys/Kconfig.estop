@@ -25,10 +25,14 @@ config ESTOP_INGRESS
       The ingress runs as an enforcer of the robot extension
       (crates/domains/robot/safety-core/src/estop_in.rs), in the enforcement
       task's real-time band, every ESTOP_INGRESS_POLL_MS. A verified STOP
-      latches the e-stop (`SAFETY_ESTOP` action 19); a RELEASE frame with
-      the current arming and a fresh nonce goes to the operator's signed
-      release (`verify_operator_release`), at most one per
-      ESTOP_INGRESS_RELEASE_GAP_MS. A refusal is a `Rule::EstopIngress`
+      latches the e-stop (`SAFETY_ESTOP` action 19). A RELEASE frame is
+      refused, every one, and recorded (`RELEASE_V3_REQUIRED`): the
+      operator's v2 release warrant signs the nonce and not the arming the
+      frame names, which only the frame's tag covers, so a holder of the
+      stop key could move an honest signature to a later arming. Releases
+      over AZES wait for the v3 warrant, which signs the arming; until then
+      the signed release over the companion link lifts the latch. A refusal
+      is a `Rule::EstopIngress`
       record (the 1st, 10th, 100th... of each kind). The stop key is derived
       from the keystore's board root (the BOOTMETA seed) and the device id:
       no key is built into the image, and without a root the ingress says so
@@ -145,9 +149,10 @@ config ESTOP_INGRESS_RELEASE_GAP_MS
     default 1000
     help
       A RELEASE frame that passed its tag, its arming and its nonce floor
-      costs an Ed25519 verification (milliseconds in software); another
-      within this gap is refused and recorded without one, so a stolen stop
-      key cannot keep the enforcement task in signature checks.
+      would cost an Ed25519 verification (milliseconds in software) once the
+      v3 warrant is in; another within this gap is refused and recorded
+      without one, so a stolen stop key cannot keep the enforcement task in
+      signature checks. Until v3 every release is refused after this gap.
 
       Cost: none.
 

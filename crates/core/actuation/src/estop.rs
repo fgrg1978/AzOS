@@ -1081,10 +1081,6 @@ pub const ESTOP_ACTION_RELEASE_RACED: u8 = {
     { ESTOP_ACTION_REFUSED_MIRROR }
 };
 
-/// `SAFETY_ESTOP` action code of an operator release that cleared the latch;
-/// boot replay reads it as released (`logger::estop_action_latches`).
-pub const ESTOP_ACTION_RELEASED: u8 = 3;
-
 /// `SAFETY_ESTOP` action code of a stop the e-stop ingress latched for a
 /// tag-verified AZES STOP frame (Kconfig `ESTOP_INGRESS`). `detail` is the
 /// transport << 8 | the frame's reason byte. It latches.

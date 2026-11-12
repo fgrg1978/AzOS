@@ -45,6 +45,7 @@ estop-ingress-release-gap-canary = ["estop-ingress"]
 estop-status-challenge-canary = ["estop-ingress"]
 estop-line-skip-whole-canary = ["estop-ingress"]
 estop-ingress-arrival-order-canary = ["estop-ingress"]
+estop-release-v2-canary = ["estop-ingress"]
 # effect_gate.rs's gate canary: the device op is issued before its record is
 # committed. A known value here, off unless the canary row builds with it.
 effect-issue-before-commit-canary = []
