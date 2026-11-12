@@ -21,14 +21,20 @@
 //! taken down only through its own right (`window_of(caller)`): another client's
 //! detach, or a right the detach revoked, is `DENIED`.
 //!
-//! **Z order.** A new window goes on top, but the trusted overlays
-//! ([`BANNER_LAYER`], [`PANEL_LAYER`]) stay above every window, so a client that
-//! attaches while the banner is up cannot cover it.
+//! **Z order.** A new window goes on top, but the windows of a safety display (a
+//! caller whose badge is [`SAFETY_BADGE`], stamped by the kernel on a grant only
+//! a product topology gives) stay above every plain client's, and the trusted
+//! overlays ([`BANNER_LAYER`], [`PANEL_LAYER`]) above all of them: a client that
+//! attaches later cannot cover a safety display or the banner. A plain client
+//! cannot take the last [`WINDOWS_SAFETY_RESERVED`] slots either, so it cannot
+//! fill the table and leave a safety display with none. The plain right is one
+//! badge for every client, so the server cannot tell two plain clients apart:
+//! the slots they share are not divided among them.
 
 use azos_compose::{Compositor as Scene, Format, Frame, Image, Layer, Output, Sink, Source, Sources};
 use azos_compositor::{
     window_badge, window_of, Attached, Compositor, Shape, Status, WindowBuffer, WindowRing, CONTROL_BYTES, DAMAGE_SLOTS,
-    PIXEL_BYTES, WINDOWS,
+    PIXEL_BYTES, SAFETY_BADGE, WINDOWS, WINDOWS_SAFETY_RESERVED,
 };
 use azos_devif::outcome::{self, Out};
 use azos_idl::Lent;
@@ -87,9 +93,29 @@ pub trait Host {
     fn log(&mut self, line: &[u8]);
 }
 
+/// Who attached a window: its stacking class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    /// A client with the plain call right.
+    Plain,
+    /// A safety display.
+    Safety,
+}
+
+impl Class {
+    fn of(caller: u32) -> Class {
+        if caller == SAFETY_BADGE {
+            Class::Safety
+        } else {
+            Class::Plain
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Window {
     id: u32,
+    class: Class,
     shape: Shape,
     m: Mapped,
     right: u32,
@@ -208,8 +234,28 @@ impl<H: Host> Service<H> {
         self.scene.as_ref().is_some_and(|s| !s.pending().is_empty())
     }
 
-    fn free_slot(&self) -> Option<usize> {
+    /// A slot for a window of `class`: a plain client leaves the reserved ones.
+    fn free_slot(&self, class: Class) -> Option<usize> {
+        let reserved = if cfg!(feature = "canary-no-safety-reserve") { 0 } else { WINDOWS_SAFETY_RESERVED };
+        let plain = self.slots.iter().flatten().filter(|w| w.class == Class::Plain).count();
+        if class == Class::Plain && plain >= WINDOWS - reserved {
+            return None;
+        }
         self.slots.iter().position(|s| s.is_none())
+    }
+
+    /// Put the safety windows back above the plain ones, then the overlays above
+    /// those: what `scene.add` put on top is a plain window's at most.
+    fn stack(&mut self, new_safety: Option<u32>) {
+        let Some(s) = &mut self.scene else { return };
+        for w in self.slots.iter().flatten().filter(|w| w.class == Class::Safety && !cfg!(feature = "canary-no-class-raise")) {
+            let _ = s.raise(w.id);
+        }
+        if let Some(id) = new_safety {
+            let _ = s.raise(id);
+        }
+        let _ = s.raise(PANEL_LAYER);
+        let _ = s.raise(BANNER_LAYER);
     }
 
     /// The next window id: unused, non-zero, below [`WINDOW_ID_LIMIT`].
@@ -266,7 +312,8 @@ impl<H: Host> Compositor for Service<H> {
             self.host.close(cap);
             return Out::err(outcome::NOT_READY);
         }
-        let Some(slot) = self.free_slot() else {
+        let class = Class::of(self.caller);
+        let Some(slot) = self.free_slot(class) else {
             self.host.close(cap);
             return Out::err(outcome::BUSY);
         };
@@ -294,13 +341,10 @@ impl<H: Host> Compositor for Service<H> {
             self.host.unmap_window(&m);
             return Out::err(outcome::BUSY);
         };
-        if let Some(s) = &mut self.scene {
-            // The overlays stay above the new window.
-            let _ = s.raise(PANEL_LAYER);
-            let _ = s.raise(BANNER_LAYER);
-        }
+        // Safety windows stay above the plain ones and the overlays above both.
+        self.stack((class == Class::Safety).then_some(id));
         let ring = WindowRing { base: m.base };
-        self.slots[slot] = Some(Window { id, shape, m, right, overflow_seen: ring.overflowed() });
+        self.slots[slot] = Some(Window { id, class, shape, m, right, overflow_seen: ring.overflowed() });
         self.line(b"attached", id, Some((shape.width, shape.height)));
         Out::ok(Attached { window: id, right: Lent::dup(right, WINDOW_RIGHTS.bits() as u16) })
     }

@@ -61,6 +61,26 @@ mod protocol {
         assert_eq!(window_of(azos_devif::input::TRUSTED_BADGE), None);
     }
 
+    /// **Only a grant with `EXEC` beside the call right and no `READ` is a safety
+    /// display's.** The serving grant (`READ`) and the plain call right are
+    /// unbadged, and the safety badge is no window's.
+    ///
+    /// **Canary.** Stamp every grant with the badge (`canary-safety-badge-any`): the
+    /// plain assertion goes red.
+    #[test]
+    fn only_an_exec_call_grant_carries_the_safety_badge() {
+        use azos_abi::cap::CapPerms;
+        use azos_devif::compositor::grant_badge;
+        let w = CapPerms::WRITE.bits();
+        let x = CapPerms::EXEC.bits();
+        let r = CapPerms::READ.bits();
+        assert_eq!(grant_badge(w | x), Some(SAFETY_BADGE));
+        assert_eq!(grant_badge(w), None, "the plain call right");
+        assert_eq!(grant_badge(r | w | CapPerms::DELEGATE.bits()), None, "the serving grant");
+        assert_eq!(grant_badge(r | w | x), None);
+        assert_eq!(window_of(SAFETY_BADGE), None);
+    }
+
     /// **A shape crosses as two words, a negative position included.**
     #[test]
     fn a_shape_round_trips_on_the_wire() {
@@ -441,8 +461,10 @@ mod server {
         assert_eq!(w.0.borrow().unmapped, [41, 42, 43, 44]);
         assert_eq!(l.svc.borrow().windows(), 0);
         w.0.borrow_mut().no_right = false;
-        // The scene has all its layers still: WINDOWS windows fit, one more is BUSY.
+        // The scene has all its layers still: WINDOWS windows fit (the last ones are
+        // the safety display's), one more is BUSY.
         for i in 0..WINDOWS as u32 {
+            *l.badge.borrow_mut() = if i as usize >= WINDOWS - WINDOWS_SAFETY_RESERVED { SAFETY_BADGE } else { 0 };
             let (r, _) = attach(&l, &w, 100 + i, shape(i as i32, 0, 4, 4));
             assert!(r.is_ok(), "window {i}");
         }
@@ -621,6 +643,73 @@ mod server {
         let mut screen = Screen::new(4, 4);
         assert!(l.svc.borrow_mut().frame(&NoOverlays, &mut screen.sink()).is_none());
         assert_eq!(l.svc.borrow().output(), None);
+    }
+
+    /// **A plain client cannot fill the table.** The last
+    /// `WINDOWS_SAFETY_RESERVED` slots are a safety display's: a client with the
+    /// plain right that attaches without end gets `BUSY` at the first of them,
+    /// and a safety display still attaches. A plain window already up is not
+    /// touched.
+    ///
+    /// **Canary.** Let the plain class take every slot: the plain attach past the
+    /// quota is accepted and the first assertion goes red.
+    #[test]
+    fn a_plain_client_cannot_take_the_slots_kept_for_a_safety_display() {
+        let w = Fake::default();
+        let l = lp(&w, Some((64, 48)));
+        let quota = WINDOWS - WINDOWS_SAFETY_RESERVED;
+        for i in 0..quota as u32 {
+            let (r, _) = attach(&l, &w, 100 + i, shape(0, 0, 4, 4));
+            assert!(r.is_ok(), "plain window {i}");
+        }
+        let (r, _) = attach(&l, &w, 200, shape(0, 0, 4, 4));
+        assert_eq!(r.code, outcome::BUSY, "the plain class is full");
+        *l.badge.borrow_mut() = SAFETY_BADGE;
+        let (r, _) = attach(&l, &w, 201, shape(0, 0, 4, 4));
+        assert!(r.is_ok(), "a safety display still has its slot");
+        assert_eq!(l.svc.borrow().windows(), quota as u32 + 1);
+    }
+
+    /// **A safety display's window is never under a plain client's.** The safety
+    /// window is attached first, then eight plain windows that cover it entirely
+    /// (and one overlay is up): composed, its rectangle shows the safety window's
+    /// pixels; the plain windows show where they do not overlap it; a safety
+    /// window attached after the plain ones is above them too.
+    ///
+    /// **Canary.** Do not put the safety windows back above a new plain window:
+    /// the plain windows' colour is on screen over the safety display and the
+    /// first assertion goes red.
+    #[test]
+    fn a_safety_window_stays_above_every_plain_window_that_attaches_later() {
+        let w = Fake::default();
+        let l = lp(&w, Some((64, 48)));
+        let s = shape(10, 10, 20, 20);
+        *l.badge.borrow_mut() = SAFETY_BADGE;
+        let (r, base) = attach(&l, &w, 40, s);
+        assert!(r.is_ok());
+        paint(base, s, RED);
+        *l.badge.borrow_mut() = 0;
+        let cover = shape(0, 0, 40, 40);
+        for i in 0..4u32 {
+            let (r, base) = attach(&l, &w, 50 + i, cover);
+            assert!(r.is_ok(), "plain window {i}");
+            paint(base, cover, GREEN);
+        }
+        let mut screen = Screen::new(64, 48);
+        l.svc.borrow_mut().frame(&NoOverlays, &mut screen.sink()).unwrap();
+        assert_eq!(screen.at(15, 15), RED, "the safety display is not covered");
+        assert_eq!(screen.at(29, 29), RED);
+        assert_eq!(screen.at(2, 2), GREEN, "the plain windows show where the safety one is not");
+        assert_eq!(screen.at(35, 35), GREEN);
+        // A second safety window, attached after the plain ones, is above them.
+        *l.badge.borrow_mut() = SAFETY_BADGE;
+        let t = shape(30, 30, 8, 8);
+        let (r, base) = attach(&l, &w, 60, t);
+        assert!(r.is_ok());
+        paint(base, t, BLUE);
+        l.svc.borrow_mut().frame(&NoOverlays, &mut screen.sink()).unwrap();
+        assert_eq!(screen.at(33, 33), BLUE);
+        assert_eq!(screen.at(15, 15), RED);
     }
 
     /// **A window the server cannot write is refused at the attach.** The painter

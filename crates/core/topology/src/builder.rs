@@ -3767,6 +3767,16 @@ const COMPOSITOR_CALL: CapSpec = CapSpec {
     perms: CapPerms::WRITE,
     target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_COMPOSITOR), transfer: false, ops: 0,
 };
+/// The caller half for a safety display (a product topology's row, on the
+/// compositor's endpoint beside [`COMPOSITOR_CALL`]'s plain one): `EXEC` beside
+/// the call right, which the seeder (`azos_ipc::cap_seed`) stamps with
+/// [`azos_devif::compositor::SAFETY_BADGE`]. The compositor keeps the windows
+/// attached through it above every plain client's and keeps slots for them.
+pub const COMPOSITOR_SAFETY_CALL: CapSpec = CapSpec {
+    kind: CapKind::Endpoint,
+    perms: CapPerms::WRITE.union(CapPerms::EXEC),
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_COMPOSITOR), transfer: false, ops: 0,
+};
 /// Connector 0 of the kernel's `Display` interface with all three classes:
 /// `READ` observes it, `WRITE` makes surfaces and presents, `EXEC` claims the
 /// screen. The one row that holds `WRITE` or `EXEC` on it.

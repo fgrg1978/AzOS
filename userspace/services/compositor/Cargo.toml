@@ -21,6 +21,8 @@ azos_decisions = { path = "../../lib/decisions" }
 # Canaries of tests/host/compositor-tests: each removes one check.
 canary-no-rw-check = []
 canary-lock-leaks-on-unwind = []
+canary-no-safety-reserve = []
+canary-no-class-raise = []
 
 [profile.release]
 opt-level = "s"

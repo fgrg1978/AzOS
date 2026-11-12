@@ -95,6 +95,8 @@ pub use powermon::{PowerMon, PowerMonCall, PowerMonClient, PowerMonDirect, Power
 pub mod infer;
 pub use infer::{Infer, InferCall, InferClient, InferIdl, INFER_ID};
 
+pub mod compositor;
+
 pub mod input;
 pub use input::{Input, InputCall, InputClient, InputIdl, INPUT_ID};
 

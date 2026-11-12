@@ -12878,6 +12878,15 @@ host_job host_canary_row "inputd: gate reserve canary" inputd-tests canary-no-sp
 # keeps the focus against a plain caller for its hold.
 host_job host_canary_row "inputd: focus hold canary" inputd-tests canary-focus-hold-ignored \
     a_holder_keeps_the_focus_for_its_hold_against_a_plain_caller
+# A safety display's windows (tests/host/compositor-tests): the kernel badges only an
+# EXEC call grant, the server keeps its slots and stacks its windows above a plain
+# client's.
+host_job host_canary_row "compositor: safety badge canary" compositor-tests canary-safety-badge-any \
+    only_an_exec_call_grant_carries_the_safety_badge
+host_job host_canary_row "compositor: safety slots canary" compositor-tests canary-no-safety-reserve \
+    a_plain_client_cannot_take_the_slots_kept_for_a_safety_display
+host_job host_canary_row "compositor: safety z-order canary" compositor-tests canary-no-class-raise \
+    a_safety_window_stays_above_every_plain_window_that_attaches_later
 # The storage-delete and network-egress envelopes (crates/core/actuation/src/effect_gate.rs
 # KIND_STORAGE_DELETE / KIND_NET_EGRESS; Documentation/effects.md): the suites
 # hold the refusal and its record, each canary removes the check (the gate is

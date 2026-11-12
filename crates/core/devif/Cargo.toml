@@ -12,6 +12,10 @@ azos_idl = { path = "../idl" }
 azos_rings = { path = "../rings" }
 
 [features]
+# Canary: `compositor::grant_badge` stamps every calling grant as a safety
+# display's (the host test `only_an_exec_call_grant_carries_the_safety_badge`
+# goes red).
+safety-badge-any-canary = []
 # Canary: `gpio::badge` drops the controller, so a capability on controller
 # 1's pin names controller 0's (the cross-controller refusal tests go red).
 badge-without-controller-canary = []

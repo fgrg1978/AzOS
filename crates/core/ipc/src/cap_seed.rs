@@ -245,11 +245,18 @@ pub fn seed_one_cap_ops(
             // `EXEC` beside the call right (and no `READ`) it is the trusted
             // surface's (`azos_devif::input::grant_badge`), the caller the
             // server lets take the focus back after the Secure Attention Key.
+            //
+            // The compositor's endpoint has one too: `EXEC` beside the call
+            // right (and no `READ`) is a safety display's
+            // (`azos_devif::compositor::grant_badge`), whose windows the
+            // compositor keeps above every plain client's.
             None => match azos_devif::power::runtime::grant_badge(target, perms.bits()).or_else(|| {
                 if target == azos_devif::input::ENDPOINT {
                     azos_devif::input::grant_badge(perms.bits())
                 } else if target == azos_devif::infer::ENDPOINT {
                     azos_devif::infer::grant_badge(perms.bits())
+                } else if target == azos_devif::compositor::ENDPOINT {
+                    azos_devif::compositor::grant_badge(perms.bits())
                 } else {
                     None
                 }

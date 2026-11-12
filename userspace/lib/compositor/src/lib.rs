@@ -50,10 +50,17 @@ use azos_rings::region::{RingStep, SpscRing, RING_SLOTS as RING_HEADER_BYTES};
 /// The interface id (ASCII "CMPS").
 pub const COMPOSITOR_ID: u32 = 0x434D_5053;
 /// The endpoint a topology row declares for this object.
-pub const ENDPOINT: &str = "endpoint.compositor";
+pub const ENDPOINT: &str = azos_devif::compositor::ENDPOINT;
+/// The badge of a safety display's call right (`azos_devif::compositor`).
+pub use azos_devif::compositor::SAFETY_BADGE;
 
 /// Windows the compositor shows at once.
 pub const WINDOWS: usize = 8;
+/// Of [`WINDOWS`], the slots only a safety display's call right
+/// ([`SAFETY_BADGE`]) can take: a client with the plain right cannot fill the
+/// table and leave a safety display with no window.
+pub const WINDOWS_SAFETY_RESERVED: usize = 2;
+const _: () = assert!(WINDOWS_SAFETY_RESERVED < WINDOWS);
 /// Pages of a window's memory object at most (`MAX_MEMOBJ_PAGES`).
 pub const MAX_PAGES: u64 = 64;
 /// Bytes of the control area at the start of a window's object. The pixels
