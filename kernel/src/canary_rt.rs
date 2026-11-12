@@ -631,7 +631,7 @@ pub(crate) const NAMES: &[&str] = &[
     // the band's top level only, so a later-deadline reservation out-ranks
     // the owner (ktest `waitgraph_dl_boost_competes_by_deadline`).
     "pi-dl-top-level",
-    // crates/core/mm/src/vmm.rs `canary_private_l1`: a root built after the
+    // crates/core/mm/src/vmm_fault.rs `canary_private_l1`: a root built after the
     // boot gets a private copy of the first kernel-only slot's L1 instead of
     // a link (ktest `kernel_half_shared_by_every_root`, riscv64 only).
     "kernel-l1-copy",

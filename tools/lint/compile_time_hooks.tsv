@@ -57,7 +57,7 @@ cpuid-probe-canary	pending
 ctx-probe	pending	
 deadline-hart-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 deadline-refusal-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
-demand-region-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
+demand-region-canary	hot	crates/core/mm/src/vmm_fault.rs: the page-table walk
 dhcp-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
 disk-part-row	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 dispatch-skip-class-canary	hot	crates/core/sched/src/classes.rs: the class set of the walk every context switch takes
