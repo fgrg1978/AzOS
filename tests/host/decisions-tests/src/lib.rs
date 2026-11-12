@@ -415,6 +415,21 @@ mod tests {
         assert_eq!(p.clock_ns, 5_000_000_000 + TAI_OFFSET_NS);
     }
 
+    /// With `SEC_LOG` off there is no security ring: a safety refusal is still
+    /// a decision, kept whole in the journal, and the class it would be sealed
+    /// under does not depend on the build.
+    #[test]
+    #[cfg(not(feature = "seclog"))]
+    fn a_safety_refusal_without_sec_log_stays_in_the_journal() {
+        let _g = guard();
+        for rule in [Rule::EstopRelease, Rule::SafeState, Rule::EffectDeadline, Rule::SafetyLine] {
+            assert_eq!(rule.security_class(0), Some(azos_decision::SecClass::Safety));
+            azos_decision::record(rule, Verdict::Refuse, 5252, [4, 5, 6]);
+            let p = azos_decision::lookup(azos_decision::total()).expect("a refusal is kept in the journal");
+            assert_eq!((p.rule, p.subject, p.n), (rule as u8, 5252, [4, 5, 6]));
+        }
+    }
+
     /// A package refusal recorded with its origin keeps the package's id
     /// prefix and its first row in the journal (the receipt `why` reads).
     /// **Canary.** Leave `durable` building the record from the numbers alone

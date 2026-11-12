@@ -296,3 +296,48 @@ fn seclog_a_held_count_saturates() {
     assert!(top.iter().all(|t| t.1 == u32::MAX), "{top:?}");
     assert!(top.iter().any(|t| t.0 == 8), "{top:?}");
 }
+
+/// The refused e-stop clear, the device held in its safe state, the missed
+/// effect deadline and the safety-line operation are copied, in the safety
+/// class, whatever their verdict.
+///
+/// **Canary.** `canary-no-security-copy`: nothing is copied.
+#[test]
+fn seclog_the_safety_refusals_are_copied_in_the_safety_class() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    clock();
+    TIME.store(TIME.load(Ordering::Relaxed) + 10_000, Ordering::Relaxed);
+    let from = head();
+    for (i, rule) in [Rule::EstopRelease, Rule::SafeState, Rule::EffectDeadline, Rule::SafetyLine].into_iter().enumerate() {
+        azos_decision::record(rule, Verdict::Refuse, 50_000 + i as u32, [1, 2, 3]);
+        assert_eq!(rule.security_class(0), Some(SecClass::Safety));
+    }
+    let (ev, _) = events(from);
+    for (i, rule) in [Rule::EstopRelease, Rule::SafeState, Rule::EffectDeadline, Rule::SafetyLine].into_iter().enumerate() {
+        assert!(ev.contains(&(SecClass::Safety as u8, rule as u8, Verdict::Refuse as u8, 50_000 + i as u32)), "{rule:?} not sealed: {ev:?}");
+    }
+}
+
+/// Safety refusals from many tasks share a class of their own: they neither
+/// spend the whole's tokens (the other classes keep their reserve) nor let one
+/// task take the class.
+///
+/// **Canary.** `canary-global-security-bucket`: the flood spends the whole's tokens.
+#[test]
+fn seclog_a_flood_of_safety_refusals_leaves_the_other_classes_their_reserve() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    clock();
+    TIME.store(TIME.load(Ordering::Relaxed) + 10_000, Ordering::Relaxed);
+    let from = head();
+    for i in 0..200u32 {
+        azos_decision::record(Rule::SafetyLine, Verdict::Refuse, 51_000 + i, [0, 0, 0]);
+    }
+    for _ in 0..(4 * azos_limits::SEC_LOG_PER_S as u32) {
+        azos_decision::record(Rule::EstopRelease, Verdict::Refuse, 52_000, [0, 0, 0]);
+    }
+    azos_decision::record(Rule::UsbAuthorize, Verdict::Admit, 52_001, [0, 0, 0]);
+    let (ev, _) = events(from);
+    assert!(ev.contains(&(SecClass::Usb as u8, Rule::UsbAuthorize as u8, Verdict::Admit as u8, 52_001)), "the reserve was spent: {ev:?}");
+    let mine = ev.iter().filter(|e| e.0 == SecClass::Safety as u8 && e.3 == 52_000).count();
+    assert!(mine <= azos_limits::SEC_LOG_PER_S as usize / 4, "{mine} records copied for one task");
+}

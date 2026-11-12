@@ -11,7 +11,7 @@ use super::*;
 pub use azos_seclog::Class as SecClass;
 
 /// The rules whose records are security records, and their class.
-const SECURITY_RULES: [(Rule, SecClass); 16] = [
+const SECURITY_RULES: [(Rule, SecClass); 20] = [
     (Rule::AudioCapture, SecClass::Microphone),
     (Rule::CamCapture, SecClass::Camera),
     (Rule::EnvelopeEgress, SecClass::Egress),
@@ -28,6 +28,10 @@ const SECURITY_RULES: [(Rule, SecClass); 16] = [
     (Rule::Login, SecClass::Login),
     (Rule::UsbAuthorize, SecClass::Usb),
     (Rule::HardeningFallback, SecClass::Hardening),
+    (Rule::EstopRelease, SecClass::Safety),
+    (Rule::SafeState, SecClass::Safety),
+    (Rule::EffectDeadline, SecClass::Safety),
+    (Rule::SafetyLine, SecClass::Safety),
 ];
 
 impl Rule {
@@ -145,7 +149,7 @@ const fn sec_paced(class: SecClass) -> bool {
 }
 
 const fn sec_per_subject(class: SecClass) -> bool {
-    matches!(class, SecClass::Egress | SecClass::Login | SecClass::Microphone | SecClass::ImageLoad | SecClass::Camera)
+    matches!(class, SecClass::Egress | SecClass::Login | SecClass::Microphone | SecClass::ImageLoad | SecClass::Camera | SecClass::Safety)
 }
 
 /// What the cap says of a record.

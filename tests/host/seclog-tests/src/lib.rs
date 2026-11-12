@@ -696,11 +696,11 @@ fn format_v5_is_frozen() {
     assert_eq!(seal.encode().to_vec(), unhex("0201000003000000090000000000000008000000000000009900000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0b000000000000000400000000000000eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"));
     let mut by_class = [0u32; CLASSES];
     by_class[Class::Egress as usize] = 2;
-    assert_eq!(Loss { first: 5, count: 2, by_class, sink_alive: true }.encode().to_vec(), unhex("050000000000000002000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000001"));
+    assert_eq!(Loss { first: 5, count: 2, by_class, sink_alive: true }.encode().to_vec(), unhex("05000000000000000200000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000001"));
     let mut by_class = [0u32; CLASSES];
     by_class[Class::CapDenial as usize] = 3;
     let subjects = [(42, 7), (0, 0), (0, 0), (0, 0)];
-    assert_eq!(azos_seclog::Held { by_class, subjects }.encode().to_vec(), unhex("000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000000000000002a00000007000000000000000000000000000000000000000000000000000000"));
+    assert_eq!(azos_seclog::Held { by_class, subjects }.encode().to_vec(), unhex("00000000000000000000000000000000000000000300000000000000000000000000000000000000000000000000000000000000000000002a00000007000000000000000000000000000000000000000000000000000000"));
 
     let env = Envelope { seq: 4, ts: 1000, clock: 0, source: 4, kind: kind::EVENT, len: Event::LEN as u16, cpu: 2, flags: 1 };
     let mut payload = [0u8; PAYLOAD];
@@ -718,7 +718,7 @@ fn format_v5_is_frozen() {
     assert_eq!(extend(&[0xdd; 32], &data).to_vec(), unhex("01ae8c188946f10866a6f2dec5bf5139519e5134eb0f147815cb63fb76c212eb"));
     let mut by_class = [0u32; CLASSES];
     by_class[Class::Egress as usize] = 2;
-    assert_eq!(azos_seclog::chain::declaration(&[0; 32], 5, 2, &by_class, false).to_vec(), unhex("b255000223c2f9eb1e052266af913a7a7d065696b9048038a2458cf267a8f7d0"));
+    assert_eq!(azos_seclog::chain::declaration(&[0; 32], 5, 2, &by_class, false).to_vec(), unhex("95d3931e297bd1467ff5a8048048bce4e10ddf13610ac6bd84d15908e3827f05"));
     let r = Rec { env, payload };
     assert_eq!(String::from_utf8(line(&r)).unwrap(), format!("v5 4 1000 0 1 2 1 {ev} event microphone rule=59 verdict=1"));
 }

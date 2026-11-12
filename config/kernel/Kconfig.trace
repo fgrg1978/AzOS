@@ -580,6 +580,7 @@ config WAKE_RING_SAMPLE_LOG2
 config KLOG
     bool "Structured kernel log: every log line as a record in a ring ring 3 reads"
     default y if USE_ROBOT
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL
     default n if HWCLASS_EMBEDDED
     default y
     help
@@ -776,12 +777,15 @@ config LOGD_TELEMETRY_KEYS
 config SEC_LOG
     bool "Sealed security log: security records hash-chained and sealed"
     depends on KLOG
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL
     default n
     help
       The security records (a microphone or camera stream opened or refused,
       a destination a Domain's traffic was let out to or refused, a
       capability denial, an image load, an update step, a console, companion-link
-      or SSH login, a USB authorization: the decision records of those rules)
+      or SSH login, a USB authorization, a refused e-stop clear, a device held
+      in its safe state, a missed effect deadline, a safety-line operation: the
+      decision records of those rules)
       are also written to a security ring of the record substrate, beside the
       kernel log's (crates/core/seclog). A kernel pass folds every record of
       it into a SHA-256 chain, per boot, and commits the chain's head to the
@@ -797,8 +801,14 @@ config SEC_LOG
       link to the previous boot, a counter that skips.
 
       On by default with the Hardened, Separation-static and Confidential
-      postures (SECURITY, `imply`). Needs KLOG: `logd` is the only sink.
-      Off: no security ring, no pass, no seal.
+      postures (SECURITY, `imply`) and on the robot and industrial presets
+      (which also start KLOG, embedded or not, so the dependency holds): the
+      safety refusals are the records a post-incident reader must be able to
+      trust, and the volume a robot logs to is exposed over USB mass storage,
+      where an appended line is otherwise indistinguishable from a kernel one.
+      Needs KLOG: `logd` is the only sink.
+      Off: no security ring, no pass, no seal; the safety refusals stay in the
+      decision ring and the durable receipts, unchained.
 
 config SEC_LOG_ENTRIES
     int "Sealed security log: records the security ring holds (power of two)" if SEC_LOG

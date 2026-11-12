@@ -73,7 +73,7 @@ pub const VERSION: u8 = 5;
 /// Payload bytes a security ring slot holds: the largest kind's, a seal's.
 pub const PAYLOAD: usize = 208;
 /// Class numbers a by-class count covers (index = the class's number).
-pub const CLASSES: usize = 13;
+pub const CLASSES: usize = 14;
 /// SHA-256 digest bytes.
 pub const HASH: usize = 32;
 pub type Hash = [u8; HASH];
@@ -111,6 +111,9 @@ pub enum Class {
     /// A defence the build asked for is not there on this board (a CPU
     /// guard, an undeletable TPM index for the OTA floor).
     Hardening = 12,
+    /// A safety refusal: an e-stop clear refused, a device held in or driven
+    /// to its safe state, a missed effect deadline, a safety-line operation.
+    Safety = 13,
 }
 
 impl Class {
@@ -126,6 +129,7 @@ impl Class {
             10 => Class::Usb,
             11 => Class::Limited,
             12 => Class::Hardening,
+            13 => Class::Safety,
             _ => return None,
         })
     }
@@ -142,6 +146,7 @@ impl Class {
             Class::Usb => "usb",
             Class::Limited => "limited",
             Class::Hardening => "hardening",
+            Class::Safety => "safety",
         }
     }
 
