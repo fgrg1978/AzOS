@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# config/subsys/Kconfig.estop — the remote e-stop ingress that does not go through TCP
+#
+# Shown for USE_ROBOT and USE_INDUSTRIAL (config/Kconfig): the e-stop exists
+# only in those domains. Design: rfcs/design-estop-without-tcp.md.
+
+config ESTOP_INGRESS
+    # cargo-feature: estop-ingress
+    bool "Remote e-stop ingress: authenticated AZES stop frames, not through TCP"
+    depends on USE_ROBOT || USE_INDUSTRIAL
+    default n
+    help
+      Builds the AZES v1 frame parser and its `step` function
+      (crates/core/actuation/src/estop_ingress.rs): a 48-byte STOP or
+      HEARTBEAT frame and a 112-byte RELEASE frame, each carrying a 4-byte
+      device filter, the boot id the robot announced, a strictly increasing
+      sequence number and a 16-byte HMAC-SHA256 tag under the robot's stop
+      key (the primitives of crates/core/crypto; nothing new). The parser
+      judges a frame and returns an action: a bad tag, another robot, another
+      boot, a replayed or older sequence number, a wrong length or a set
+      reserved field is dropped, and a flood is bounded by a per-pass budget
+      of tag verifications. A stop key can only stop the machine; a RELEASE
+      frame is never a release by itself (the operator's signed release
+      still decides).
+
+      This option builds the parser only. The ingress task, the UART and
+      Ethernet transports, the key provisioning and the dead-man are later
+      work, so with this option on nothing in the kernel calls it yet.
+
+      Cost: about 1 KiB of code; no RAM until a task owns an `Ingress`.
+      Off: the module is not linked.

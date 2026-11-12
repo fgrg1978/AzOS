@@ -36,6 +36,9 @@
 //!   check that the samples an effect cites are recent and of the device's
 //!   current generation; it checks freshness, not that the command was computed
 //!   from them.
+//! - `estop_ingress` (feature `estop-ingress`, Kconfig `ESTOP_INGRESS`): the
+//!   AZES frame parser of the e-stop ingress that does not go through TCP; it
+//!   judges a frame and returns an action, it never latches or releases.
 //! - [`logger`]: the flight recorder (per-CPU queues + durable FAT32 log) every safety
 //!   record goes to, and the boot replay of the latch.
 //! - [`boot_latch`], [`sys_wdt`], [`watchdog`]: the boot latch replay, the
@@ -67,6 +70,8 @@ pub mod enforce;
 #[cfg(feature = "effect-freshness")]
 pub mod freshness;
 pub mod estop;
+#[cfg(feature = "estop-ingress")]
+pub mod estop_ingress;
 pub mod estop_line;
 pub mod estop_pin;
 pub mod gate;

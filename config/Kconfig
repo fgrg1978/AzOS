@@ -34,6 +34,11 @@ endmenu # Companion Link
 
 endmenu # Robot
 
+menu "Remote e-stop"
+    visible if USE_ROBOT || USE_INDUSTRIAL
+source "config/subsys/Kconfig.estop"
+endmenu # Remote e-stop
+
 menu "Architecture"
 source "config/arch/Kconfig.isa"
 source "config/arch/Kconfig.isa-riscv64"

@@ -26,6 +26,28 @@ spec-commit-trusts-hold-canary = []
 spec-no-abort-canary = []
 # A commit ends its chain without looking for an effect held while it ran.
 spec-commit-drops-late-canary = []
+# Kconfig ESTOP_INGRESS (kernel feature `estop-ingress`): the AZES frame parser
+# of the TCP-independent e-stop ingress (`estop_ingress.rs`). Off: the module is
+# not linked.
+estop-ingress = []
+# Gate canaries only (host suite `actuation-tests`), each one puts one check of
+# the ingress back: any tag is accepted; the release ignores the arming; the
+# release nonce floor is not enforced; the sequence floor is not enforced; a
+# heartbeat answers any challenge; the pass has no MAC budget; the sequence
+# floor moves before the tag is checked; a frame of another boot or device is
+# not filtered; a frame longer than its kind is taken; a non-zero reserved
+# field is taken.
+estop-ingress-no-mac-canary = ["estop-ingress"]
+estop-ingress-no-arming-canary = ["estop-ingress"]
+estop-ingress-nonce-floor-canary = ["estop-ingress"]
+estop-ingress-replay-canary = ["estop-ingress"]
+estop-ingress-stale-challenge-canary = ["estop-ingress"]
+estop-ingress-no-budget-canary = ["estop-ingress"]
+estop-ingress-floor-before-mac-canary = ["estop-ingress"]
+estop-ingress-no-boot-canary = ["estop-ingress"]
+estop-ingress-no-device-canary = ["estop-ingress"]
+estop-ingress-length-canary = ["estop-ingress"]
+estop-ingress-reserved-canary = ["estop-ingress"]
 # Gate canary only (host suite `actuation-tests`): the devices phase is not
 # entered in order.
 devices-phase-canary = []

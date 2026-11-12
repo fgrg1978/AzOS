@@ -129,6 +129,12 @@ mod estop_pin;
 #[allow(dead_code)]
 #[path = "../../../../crates/core/actuation/src/estop_line.rs"]
 mod estop_line;
+#[cfg(feature = "estop-ingress")]
+#[allow(dead_code)]
+#[path = "../../../../crates/core/actuation/src/estop_ingress.rs"]
+mod estop_ingress;
+#[cfg(test)]
+mod estop_ingress_tests;
 #[cfg(test)]
 mod unserved;
 

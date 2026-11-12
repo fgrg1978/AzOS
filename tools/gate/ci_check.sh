@@ -13123,6 +13123,33 @@ host_job host_canary_row "envelope: ipv6 level change canary" net-tests egress-l
 host_job host_canary_row "envelope: exempt link canary" net-tests egress-exempt-canary an_exempt_socket_keeps_sending_when_the_level_tightens
 host_job host_canary_row "estop: dead uart line canary" actuation-tests estop-line-dead-ready-canary \
     a_dead_uart_estop_line_latches_the_estop_and_an_absent_one_is_said
+# The e-stop ingress's AZES parser (Kconfig ESTOP_INGRESS, estop_ingress.rs): the suite above runs it
+# with the option (actuation-tests' default feature); this row runs the build without it, and each
+# canary below puts one check back and must turn exactly its test red.
+host_ingress_off_row() { # <label> <test fn>
+    local label="$1" test="$2" out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/actuation-tests-ingress-off" \
+        host_cargo out "${REPO_ROOT}/tests/host/actuation-tests" test --release --no-default-features -- "$test"
+    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    else
+        bad; echo "      actuation-tests --no-default-features: $test did not pass alone"
+        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job host_ingress_off_row "estop ingress: option off builds none of it" the_ingress_is_not_built_when_its_option_is_off
+host_job host_canary_row "estop ingress: any tag canary" actuation-tests estop-ingress-no-mac-canary a_bad_tag_is_refused_and_a_stop_under_another_key_is_refused
+host_job host_canary_row "estop ingress: stale arming canary" actuation-tests estop-ingress-no-arming-canary a_release_frame_with_a_stale_arming_gives_no_candidate
+host_job host_canary_row "estop ingress: nonce floor canary" actuation-tests estop-ingress-nonce-floor-canary a_release_frame_at_or_below_the_nonce_floor_gives_no_candidate
+host_job host_canary_row "estop ingress: replay canary" actuation-tests estop-ingress-replay-canary a_replayed_or_older_counter_is_refused
+host_job host_canary_row "estop ingress: stale challenge canary" actuation-tests estop-ingress-stale-challenge-canary a_heartbeat_with_a_stale_challenge_is_refused_even_under_a_valid_tag
+host_job host_canary_row "estop ingress: tag budget canary" actuation-tests estop-ingress-no-budget-canary a_flood_past_the_filters_costs_no_more_than_the_pass_budget
+host_job host_canary_row "estop ingress: floor before tag canary" actuation-tests estop-ingress-floor-before-mac-canary a_frame_that_failed_its_tag_never_moves_the_counter_floor
+host_job host_canary_row "estop ingress: other boot canary" actuation-tests estop-ingress-no-boot-canary a_frame_of_another_boot_is_refused_even_under_a_valid_tag
+host_job host_canary_row "estop ingress: other device canary" actuation-tests estop-ingress-no-device-canary a_frame_for_another_device_is_refused_before_a_tag_is_computed
+host_job host_canary_row "estop ingress: frame length canary" actuation-tests estop-ingress-length-canary a_truncated_or_extended_frame_is_refused_at_every_length
+host_job host_canary_row "estop ingress: reserved field canary" actuation-tests estop-ingress-reserved-canary a_reserved_field_set_under_a_valid_tag_is_refused
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops
 host_job host_canary_row "effect gate: op before record canary" actuation-tests effect-issue-before-commit-canary the_op_runs_only_after_its_record_is_committed
 host_job host_canary_row "effect gate: device barrier canary" actuation-tests effect-wmb-canary a_reversible_op_runs_after_the_gate_fenced_its_record

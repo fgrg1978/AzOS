@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The AZES v1 frame parser of the e-stop ingress (`estop_ingress.rs`), built
+//! only from the frame layout of rfcs/design-estop-without-tcp.md section 3:
+//! the frames here are written byte by byte, not by the module's own code.
+//! Canaries: each `estop-ingress-*-canary` feature puts one check back and
+//! turns the test named in tools/gate/ci_check.sh red.
+
+#[cfg(feature = "estop-ingress")]
+mod with_option {
+    use crate::estop_ingress::*;
+    use azos_crypto::hkdf::hmac_sha256;
+
+    const KEY: [u8; 32] = [0x5a; 32];
+    const DEVICE: [u8; 16] = *b"azos-robot-00001";
+    const OTHER_DEVICE: [u8; 16] = *b"azos-robot-00002";
+    const BOOT: u32 = 0xB007_0001;
+    const BUDGET: u32 = 8;
+    const VIEW: View = View { arming: 7, nonce_floor: 10 };
+
+    fn tag16(key: &[u8; 32], device: &[u8; 16], body: &[u8]) -> [u8; 16] {
+        let full = hmac_sha256(key, &[b"AZOS-ESTOP-v1", device, body]);
+        let mut t = [0u8; 16];
+        t.copy_from_slice(&full[..16]);
+        t
+    }
+
+    fn dev_tag(device: &[u8; 16]) -> [u8; 4] {
+        let d = azos_crypto::sha256::sha256(device);
+        [d[0], d[1], d[2], d[3]]
+    }
+
+    fn header(kind: u8, device: &[u8; 16], boot: u32, seq: u64, len: usize) -> Vec<u8> {
+        let mut f = vec![0u8; len];
+        f[..2].copy_from_slice(b"AE");
+        f[2] = 1;
+        f[3] = kind;
+        f[4..8].copy_from_slice(&dev_tag(device));
+        f[8..12].copy_from_slice(&boot.to_be_bytes());
+        f[12..20].copy_from_slice(&seq.to_be_bytes());
+        f
+    }
+
+    /// Recompute the tag over everything before it, under `key` for `device`.
+    fn seal_with(mut f: Vec<u8>, key: &[u8; 32], device: &[u8; 16]) -> Vec<u8> {
+        let n = f.len() - 16;
+        let t = tag16(key, device, &f[..n]);
+        f[n..].copy_from_slice(&t);
+        f
+    }
+
+    fn seal(f: Vec<u8>) -> Vec<u8> {
+        seal_with(f, &KEY, &DEVICE)
+    }
+
+    fn stop(seq: u64, reason: u8) -> Vec<u8> {
+        let mut f = header(1, &DEVICE, BOOT, seq, 48);
+        f[20..24].copy_from_slice(&7u32.to_be_bytes());
+        f[24] = reason;
+        seal(f)
+    }
+
+    fn heartbeat(seq: u64, challenge: u32) -> Vec<u8> {
+        let mut f = header(2, &DEVICE, BOOT, seq, 48);
+        f[20..24].copy_from_slice(&challenge.to_be_bytes());
+        seal(f)
+    }
+
+    fn release(seq: u64, arming: u32, nonce: u64) -> Vec<u8> {
+        let mut f = header(3, &DEVICE, BOOT, seq, 112);
+        f[20..24].copy_from_slice(&arming.to_be_bytes());
+        f[24..32].copy_from_slice(&nonce.to_be_bytes());
+        for (i, b) in f[32..96].iter_mut().enumerate() {
+            *b = 0xA0 ^ i as u8;
+        }
+        seal(f)
+    }
+
+    fn fresh() -> Ingress {
+        let mut i = Ingress::new(KEY, DEVICE, BOOT, BUDGET).unwrap();
+        i.rotate_challenge(0x1111);
+        i.rotate_challenge(0x2222);
+        i
+    }
+
+    fn is_drop(a: Action) -> bool {
+        matches!(a, Action::Drop(_))
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_valid_stop_frame_stops_and_carries_its_reason() {
+        let mut i = fresh();
+        assert_eq!(i.step(&stop(1, 0x42), &VIEW), Action::Stop { reason: 0x42 });
+        assert_eq!(i.seq_floor(), 1);
+        assert_eq!(i.macs_spent(), 1);
+    }
+
+    #[test]
+    fn a_heartbeat_answering_the_current_or_the_previous_challenge_is_taken() {
+        let mut i = fresh();
+        assert_eq!(i.step(&heartbeat(1, 0x2222), &VIEW), Action::Heartbeat);
+        assert_eq!(i.step(&heartbeat(2, 0x1111), &VIEW), Action::Heartbeat);
+    }
+
+    #[test]
+    fn a_bad_tag_is_refused_and_a_stop_under_another_key_is_refused() {
+        let mut i = fresh();
+        let mut f = stop(1, 0);
+        f[47] ^= 0x80;
+        assert_eq!(i.step(&f, &VIEW), Action::Drop(Why::BadTag));
+        let other_key = seal_with(header(1, &DEVICE, BOOT, 2, 48), &[0x5b; 32], &DEVICE);
+        assert_eq!(i.step(&other_key, &VIEW), Action::Drop(Why::BadTag));
+        assert_eq!(i.seq_floor(), 0);
+    }
+
+    #[test]
+    fn a_frame_for_another_device_is_refused_before_a_tag_is_computed() {
+        let mut i = fresh();
+        let theirs = seal_with(header(1, &OTHER_DEVICE, BOOT, 1, 48), &KEY, &OTHER_DEVICE);
+        assert_eq!(i.step(&theirs, &VIEW), Action::Drop(Why::Device));
+        assert_eq!(i.macs_spent(), 0);
+        // Our filter bytes, but a tag made for the other device id: the id is inside the tag.
+        let mixed = seal_with(header(1, &DEVICE, BOOT, 1, 48), &KEY, &OTHER_DEVICE);
+        assert_eq!(i.step(&mixed, &VIEW), Action::Drop(Why::BadTag));
+    }
+
+    #[test]
+    fn a_frame_of_another_boot_is_refused_even_under_a_valid_tag() {
+        let mut i = fresh();
+        let old_boot = seal(header(1, &DEVICE, BOOT ^ 1, 1, 48));
+        assert_eq!(i.step(&old_boot, &VIEW), Action::Drop(Why::Boot));
+        assert_eq!(i.macs_spent(), 0);
+    }
+
+    #[test]
+    fn a_replayed_or_older_counter_is_refused() {
+        let mut i = fresh();
+        assert_eq!(i.step(&stop(5, 0), &VIEW), Action::Stop { reason: 0 });
+        assert_eq!(i.step(&stop(5, 0), &VIEW), Action::Drop(Why::Replay));
+        assert_eq!(i.step(&stop(4, 0), &VIEW), Action::Drop(Why::Replay));
+        assert_eq!(i.step(&heartbeat(5, 0x2222), &VIEW), Action::Drop(Why::Replay));
+        assert_eq!(i.step(&stop(6, 0), &VIEW), Action::Stop { reason: 0 });
+    }
+
+    #[test]
+    fn a_frame_that_failed_its_tag_never_moves_the_counter_floor() {
+        let mut i = fresh();
+        let mut far = stop(u64::MAX - 1, 0);
+        far[47] ^= 1;
+        assert_eq!(i.step(&far, &VIEW), Action::Drop(Why::BadTag));
+        assert_eq!(i.seq_floor(), 0);
+        assert_eq!(i.step(&stop(1, 0), &VIEW), Action::Stop { reason: 0 });
+    }
+
+    #[test]
+    fn a_truncated_or_extended_frame_is_refused_at_every_length() {
+        for frame in [stop(1, 0), heartbeat(1, 0x2222), release(1, 7, 11)] {
+            for n in 0..frame.len() {
+                assert!(is_drop(fresh().step(&frame[..n], &VIEW)), "prefix of {n} bytes");
+            }
+            let mut longer = frame.clone();
+            longer.push(0);
+            assert_eq!(fresh().step(&longer, &VIEW), Action::Drop(Why::Length));
+            longer.extend_from_slice(&[0u8; 200]);
+            assert_eq!(fresh().step(&longer, &VIEW), Action::Drop(Why::Length));
+        }
+    }
+
+    #[test]
+    fn every_single_bit_flip_of_a_valid_frame_is_refused() {
+        let mut flips = 0;
+        for frame in [stop(1, 0x42), heartbeat(1, 0x2222), release(1, 7, 11)] {
+            assert!(!is_drop(fresh().step(&frame, &VIEW)), "the unflipped frame must pass");
+            for bit in 0..frame.len() * 8 {
+                let mut f = frame.clone();
+                f[bit / 8] ^= 1 << (bit % 8);
+                let mut i = fresh();
+                let a = i.step(&f, &VIEW);
+                assert!(is_drop(a), "bit {bit} of a {}-byte frame was taken: {a:?}", frame.len());
+                assert_eq!(i.seq_floor(), 0, "bit {bit} moved the floor");
+                flips += 1;
+            }
+        }
+        assert_eq!(flips, (48 + 48 + 112) * 8);
+    }
+
+    #[test]
+    fn a_reserved_field_set_under_a_valid_tag_is_refused() {
+        for at in 25..32 {
+            let mut f = header(1, &DEVICE, BOOT, 1, 48);
+            f[at] = 1;
+            assert_eq!(fresh().step(&seal(f), &VIEW), Action::Drop(Why::Reserved), "rsv byte {at}");
+        }
+        let mut h = header(2, &DEVICE, BOOT, 1, 48);
+        h[20..24].copy_from_slice(&0x2222u32.to_be_bytes());
+        h[24] = 1;
+        assert_eq!(fresh().step(&seal(h), &VIEW), Action::Drop(Why::Reserved));
+    }
+
+    #[test]
+    fn a_frame_with_another_magic_version_or_kind_is_refused_under_a_valid_tag() {
+        for (at, v, why) in [(0, b'X', Why::Magic), (2, 2, Why::Version), (3, 9, Why::Kind), (3, 0, Why::Kind)] {
+            let mut f = header(1, &DEVICE, BOOT, 1, 48);
+            f[at] = v;
+            assert_eq!(fresh().step(&seal(f), &VIEW), Action::Drop(why));
+        }
+    }
+
+    #[test]
+    fn a_heartbeat_with_a_stale_challenge_is_refused_even_under_a_valid_tag() {
+        let mut i = fresh();
+        assert_eq!(i.step(&heartbeat(1, 0x0BAD), &VIEW), Action::Drop(Why::StaleChallenge));
+        i.rotate_challenge(0x3333);
+        assert_eq!(i.step(&heartbeat(2, 0x1111), &VIEW), Action::Drop(Why::StaleChallenge));
+        let mut none = Ingress::new(KEY, DEVICE, BOOT, BUDGET).unwrap();
+        assert_eq!(none.step(&heartbeat(1, 0), &VIEW), Action::Drop(Why::StaleChallenge));
+    }
+
+    #[test]
+    fn a_release_frame_with_a_stale_arming_gives_no_candidate() {
+        let mut i = fresh();
+        assert_eq!(i.step(&release(1, 6, 11), &VIEW), Action::Drop(Why::StaleArming));
+        assert_eq!(i.step(&release(2, 8, 11), &VIEW), Action::Drop(Why::StaleArming));
+    }
+
+    #[test]
+    fn a_release_frame_at_or_below_the_nonce_floor_gives_no_candidate() {
+        let mut i = fresh();
+        assert_eq!(i.step(&release(1, 7, 10), &VIEW), Action::Drop(Why::NonceAtFloor));
+        assert_eq!(i.step(&release(2, 7, 0), &VIEW), Action::Drop(Why::NonceAtFloor));
+    }
+
+    #[test]
+    fn a_valid_release_frame_is_a_candidate_once_and_its_replay_is_refused() {
+        let mut i = fresh();
+        let a = i.step(&release(1, 7, 11), &VIEW);
+        match a {
+            Action::ReleaseCandidate(r) => {
+                assert_eq!((r.arming, r.nonce), (7, 11));
+                assert_eq!(r.sig[0], 0xA0);
+                assert_eq!(r.sig[63], 0xA0 ^ 63);
+            }
+            other => panic!("expected a candidate, got {other:?}"),
+        }
+        assert_eq!(i.step(&release(1, 7, 11), &VIEW), Action::Drop(Why::Replay));
+    }
+
+    #[test]
+    fn no_frame_without_a_valid_tag_ever_gives_a_candidate_a_stop_or_a_heartbeat() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut i = fresh();
+        for n in 0..20_000u64 {
+            i.begin_pass();
+            let kind = 1 + (rng.next() % 3) as u8;
+            let mut f = header(kind, &DEVICE, BOOT, 100 + n, if kind == 3 { 112 } else { 48 });
+            let ctx = if kind == 3 { 7u32 } else { rng.next() as u32 };
+            f[20..24].copy_from_slice(&ctx.to_be_bytes());
+            for b in f[24..].iter_mut() {
+                *b = rng.next() as u8;
+            }
+            if kind != 3 {
+                f[25..32].fill(0);
+                if kind == 2 {
+                    f[24] = 0;
+                    f[20..24].copy_from_slice(&0x2222u32.to_be_bytes());
+                }
+            } else {
+                f[24..32].copy_from_slice(&(1000 + n).to_be_bytes());
+            }
+            let a = i.step(&f, &VIEW);
+            assert!(is_drop(a), "random tag accepted: {a:?}");
+        }
+        assert_eq!(i.seq_floor(), 0);
+    }
+
+    #[test]
+    fn the_module_holds_no_way_to_the_latch() {
+        let src = include_str!("../../../../crates/core/actuation/src/estop_ingress.rs");
+        for name in ["estop_release_if", "ReleaseAuthority", "latch_and_stop", "estop_activate", "verify_operator_release", "ESTOP_STATE"] {
+            assert!(!src.contains(name), "estop_ingress.rs names {name}");
+        }
+    }
+
+    #[test]
+    fn the_parser_is_total_on_arbitrary_bytes_and_never_exceeds_the_pass_budget() {
+        let mut rng = Rng(0xDEAD_BEEF_CAFE_F00D);
+        let mut i = fresh();
+        let mut buf = [0u8; 160];
+        for round in 0..200_000u32 {
+            if round % 1000 == 0 {
+                i.begin_pass();
+            }
+            let len = (rng.next() % 161) as usize;
+            for b in buf[..len].iter_mut() {
+                *b = rng.next() as u8;
+            }
+            if len >= 4 && round % 2 == 0 {
+                buf[..3].copy_from_slice(&[b'A', b'E', 1]);
+                buf[3] = 1 + (rng.next() % 3) as u8;
+                buf[4..8].copy_from_slice(&dev_tag(&DEVICE));
+                buf[8..12].copy_from_slice(&BOOT.to_be_bytes());
+            }
+            let a = i.step(&buf[..len], &VIEW);
+            assert!(is_drop(a));
+            assert!(i.macs_spent() <= BUDGET);
+        }
+        for len in 0..4 {
+            assert!(is_drop(fresh().step(&buf[..len], &VIEW)));
+        }
+    }
+
+    #[test]
+    fn a_flood_past_the_filters_costs_no_more_than_the_pass_budget() {
+        let mut i = fresh();
+        for n in 0..1000u64 {
+            let mut f = stop(100 + n, 0);
+            f[40] ^= 1;
+            let a = i.step(&f, &VIEW);
+            let expect = if n < BUDGET as u64 { Action::Drop(Why::BadTag) } else { Action::Drop(Why::Budget) };
+            assert_eq!(a, expect, "frame {n}");
+        }
+        assert_eq!(i.macs_spent(), BUDGET);
+        i.begin_pass();
+        assert_eq!(i.macs_spent(), 0);
+        assert_eq!(i.step(&stop(1, 0), &VIEW), Action::Stop { reason: 0 });
+    }
+
+    #[test]
+    fn frames_that_fail_the_cheap_filters_spend_no_tag_verification() {
+        let mut i = fresh();
+        for n in 0..1000u64 {
+            let theirs = seal_with(header(1, &OTHER_DEVICE, BOOT, n + 1, 48), &KEY, &OTHER_DEVICE);
+            assert_eq!(i.step(&theirs, &VIEW), Action::Drop(Why::Device));
+            assert_eq!(i.step(&stop(0, 0), &VIEW), Action::Drop(Why::Replay));
+        }
+        assert_eq!(i.macs_spent(), 0);
+    }
+
+    #[test]
+    fn a_zero_tag_budget_is_refused_at_construction() {
+        assert!(Ingress::new(KEY, DEVICE, BOOT, 0).is_none());
+    }
+
+    #[test]
+    fn the_ingress_option_is_off_by_default_and_gates_the_module() {
+        let lib = include_str!("../../../../crates/core/actuation/src/lib.rs");
+        assert!(lib.contains("#[cfg(feature = \"estop-ingress\")]\npub mod estop_ingress;"));
+        let kconfig = include_str!("../../../../config/subsys/Kconfig.estop");
+        let sym = kconfig.split("config ESTOP_INGRESS").nth(1).expect("symbol");
+        assert!(sym.contains("depends on USE_ROBOT || USE_INDUSTRIAL"));
+        assert!(sym.contains("default n"));
+        assert!(!sym.contains("default y"));
+        let kernel = include_str!("../../../../kernel/Cargo.toml");
+        assert!(kernel.contains("estop-ingress = [\"azos_actuation/estop-ingress\"]"));
+    }
+}
+
+#[cfg(not(feature = "estop-ingress"))]
+#[test]
+fn the_ingress_is_not_built_when_its_option_is_off() {
+    assert!(!cfg!(feature = "estop-ingress"));
+    let lib = include_str!("../../../../crates/core/actuation/src/lib.rs");
+    assert!(lib.contains("#[cfg(feature = \"estop-ingress\")]\npub mod estop_ingress;"));
+}
