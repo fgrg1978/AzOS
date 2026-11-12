@@ -59,6 +59,9 @@ pub(crate) fn record(_signer: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) 
     v
 }
 
+/// No recovery signature on the volume: the rule has nothing to keep.
+pub(crate) const NO_R: trust::RecoveryRule<'static> = trust::RecoveryRule { r_sig: &[], admitted_seq: 0 };
+
 fn can_sign<K: TrustedKeys>(keys: &K, who: u8) -> bool {
     keys.key_by_id(&key_id(1, &pk(who))).is_some()
 }
@@ -82,17 +85,17 @@ fn the_volumes_key_epoch_is_a_bootmeta_field_written_only_once_raised() {
 fn with_rotation_off_a_chain_is_ignored_and_a_record_is_refused() {
     let chain = record(A, 1, Op::Rotate, 1, &pk(B));
     let mut seen = 0;
-    let r = trust::replay::<4>(&pk(A), &pk(R), &chain, 3, |_| seen += 1);
+    let r = trust::replay::<4>(&pk(A), &pk(R), &chain, 3, &NO_R, |_| seen += 1);
     assert_eq!((r.applied, seen), (0, 0), "nothing of the chain is read");
     assert_eq!(r.stopped, Some((0, Refusal::Disabled)), "and it is said to be ignored");
     assert!(can_sign(&r.set, A) && !can_sign(&r.set, B), "the genesis key stands, the volume's floor does not retire it");
     assert_eq!(r.set.floor(), 0);
     let mut set = KeySet::<4>::anchor(&pk(A), &pk(R));
-    let o = trust::apply(&mut set, &chain);
+    let o = trust::apply(&mut set, &chain, &NO_R);
     assert_eq!(o.result, Err(Refusal::Disabled));
     assert!(can_sign(&set, A) && !can_sign(&set, B) && set.seq() == 0);
     // No chain, nothing to say.
-    assert_eq!(trust::replay::<4>(&pk(A), &pk(R), &[], 0, |_| {}).stopped, None);
+    assert_eq!(trust::replay::<4>(&pk(A), &pk(R), &[], 0, &NO_R, |_| {}).stopped, None);
     assert!(!trust::ROTATION);
 }
 
@@ -103,16 +106,16 @@ fn with_rotation_off_a_chain_is_ignored_and_a_record_is_refused() {
 fn with_rotation_on_the_chain_leads_to_the_set_and_the_volumes_floor_holds() {
     assert!(trust::ROTATION);
     let chain = record(A, 1, Op::Rotate, 1, &pk(B));
-    let r = trust::replay::<4>(&pk(A), &pk(R), &chain, 0, |_| {});
+    let r = trust::replay::<4>(&pk(A), &pk(R), &chain, 0, &NO_R, |_| {});
     assert_eq!((r.applied, r.stopped), (1, None));
     assert!(can_sign(&r.set, B) && !can_sign(&r.set, A), "rotated: the new key signs, the old does not");
     assert_eq!(r.set.floor(), 1);
     // The chain is lost, the volume remembers the floor the rotation raised it to.
-    let r = trust::replay::<4>(&pk(A), &pk(R), &[], 1, |_| {});
+    let r = trust::replay::<4>(&pk(A), &pk(R), &[], 1, &NO_R, |_| {});
     assert!(!can_sign(&r.set, A), "a retired key stays retired when the chain is gone");
     assert!(r.set.is_empty(), "and the device trusts nothing until a chain that holds a current key returns");
     // Without a memory of it the genesis key would be back.
-    assert!(can_sign(&trust::replay::<4>(&pk(A), &pk(R), &[], 0, |_| {}).set, A));
+    assert!(can_sign(&trust::replay::<4>(&pk(A), &pk(R), &[], 0, &NO_R, |_| {}).set, A));
 }
 
 #[cfg(feature = "key-rotation")]
@@ -120,7 +123,7 @@ fn with_rotation_on_the_chain_leads_to_the_set_and_the_volumes_floor_holds() {
 fn with_rotation_on_a_record_is_applied_and_the_chain_file_is_bounded() {
     use crate::trust::CHAIN_MAX;
     let mut set = KeySet::<4>::anchor(&pk(A), &pk(R));
-    let o = trust::apply(&mut set, &record(A, 1, Op::Add, 0, &pk(B)));
+    let o = trust::apply(&mut set, &record(A, 1, Op::Add, 0, &pk(B)), &NO_R);
     assert_eq!(o.result, Ok(()));
     assert!(can_sign(&set, A) && can_sign(&set, B));
     assert!(trust::chain_has_room(CHAIN_MAX - 148, 148));
@@ -140,12 +143,12 @@ fn the_update_paths_follow_the_set() {
 #[cfg(feature = "key-rotation")]
 mod chain {
     use super::*;
-    use crate::trust::{floors_to_hold, persist_plan, recovery_survives, replay_mirrors};
+    use crate::trust::{floors_to_hold, persist_plan, replay_mirrors, RecoveryRule};
     use azos_crypto::sig::{manifest_message, RsigKind, SigAlg};
     use azos_crypto::sha256::sha256;
 
     fn mirrors(files: [&[u8]; 2], floor: u32, seq: u32) -> crate::trust::Mirrors<4> {
-        replay_mirrors::<4>(&pk(A), &pk(R), files, floor, seq, |_| {})
+        replay_mirrors::<4>(&pk(A), &pk(R), files, floor, seq, &NO_R, |_| {})
     }
 
     fn rsig_by(who: u8) -> Vec<u8> {
@@ -201,8 +204,8 @@ mod chain {
         assert_eq!((m.replay.set.seq(), m.good_len, m.replay.stopped), (1, first.len(), Some((first.len(), Refusal::Prev))));
         assert!(!can_sign(&m.replay.set, 0x66));
         let mut set = m.replay.set;
-        assert_eq!(trust::apply(&mut set, &foreign).result, Err(Refusal::Prev));
-        assert_eq!(trust::apply(&mut set, &own_second).result, Ok(()));
+        assert_eq!(trust::apply(&mut set, &foreign, &NO_R).result, Err(Refusal::Prev));
+        assert_eq!(trust::apply(&mut set, &own_second, &NO_R).result, Ok(()));
     }
 
     /// A partial tail is dropped, not built on: the next record goes where the good bytes end.
@@ -239,9 +242,42 @@ mod chain {
     /// A record that would leave the recovery slot's key retired is refused. **Canary:** `trust-canary-recovery-key`.
     #[test]
     fn a_record_cannot_retire_the_key_the_recovery_slot_is_signed_with() {
-        let rotated = mirrors([&record(A, 1, Op::Rotate, 1, &pk(B)), &[]], 0, 0).replay.set;
-        assert!(!recovery_survives(&rotated, &rsig_by(A)), "signed by the retired key");
-        assert!(recovery_survives(&rotated, &rsig_by(B)), "re-signed by the new key");
-        assert!(recovery_survives(&rotated, &[]), "no recovery slot signature");
+        use azos_crypto::keyset::Refusal;
+        let rotate = record(A, 1, Op::Rotate, 1, &pk(B));
+        let (by_a, by_b) = (rsig_by(A), rsig_by(B));
+        let rule = |r_sig| RecoveryRule { r_sig, admitted_seq: 0 };
+        let apply = |r_sig| trust::apply(&mut KeySet::<4>::anchor(&pk(A), &pk(R)), &rotate, &rule(r_sig)).result;
+        assert_eq!(apply(&by_a), Err(Refusal::RecoverySlot), "signed by the key it retires");
+        assert_eq!(apply(&by_b), Ok(()), "re-signed by the new key");
+        assert_eq!(apply(&[]), Ok(()), "no recovery slot signature");
+        assert_eq!(trust::apply(&mut KeySet::<4>::anchor(&pk(A), &pk(R)), &record(A, 1, Op::Add, 0, &pk(B)), &rule(&by_a)).result, Ok(()));
+    }
+
+    /// A chain copied to the volume is judged at boot as the console judges a record: the replay stops at the
+    /// rotation that would retire the recovery slot's signer, the set stands at the record before it, and
+    /// the next record is written where it stopped. **Canary:** `trust-canary-replay-skips-recovery`.
+    #[test]
+    fn a_copied_chain_that_retires_the_recovery_signer_is_refused_at_boot() {
+        use azos_crypto::keyset::Refusal;
+        let add = record(A, 1, Op::Add, 0, &pk(0x43));
+        let mut file = add.clone();
+        file.extend_from_slice(&record(A, 2, Op::Rotate, 1, &pk(B)));
+        let by_a = rsig_by(A);
+        let m = replay_mirrors::<4>(&pk(A), &pk(R), [&file, &[]], 0, 0, &RecoveryRule { r_sig: &by_a, admitted_seq: 0 }, |_| {});
+        assert_eq!(m.replay.stopped, Some((add.len(), Refusal::RecoverySlot)));
+        assert_eq!((m.replay.set.seq(), m.replay.set.floor(), m.good_len), (1, 0, add.len()));
+        assert!(can_sign(&m.replay.set, A) && !can_sign(&m.replay.set, B), "the genesis key still signs, recovery still boots");
+        assert_eq!(floors_to_hold(&m.replay.set), (0, 1), "the floor stays where it was");
+    }
+
+    /// A rotation BOOTMETA already remembers is not judged again: a recovery signature damaged or
+    /// replaced since cannot take the device back below a floor it runs on. **Canary:** `trust-canary-recovery-rejudged`.
+    #[test]
+    fn a_rotation_the_device_already_runs_on_is_not_judged_again() {
+        let file = record(A, 1, Op::Rotate, 1, &pk(B));
+        let by_a = rsig_by(A);
+        let m = replay_mirrors::<4>(&pk(A), &pk(R), [&file, &[]], 1, 1, &RecoveryRule { r_sig: &by_a, admitted_seq: 1 }, |_| {});
+        assert_eq!((m.replay.stopped, m.replay.set.seq(), m.cut), (None, 1, false));
+        assert!(can_sign(&m.replay.set, B));
     }
 }

@@ -22,8 +22,16 @@ pub const ROTATION: bool = cfg!(feature = "key-rotation") || cfg!(feature = "tru
 pub const CHAIN_MAX: usize = azos_crypto::keyset::RECORD_MAX_LEN * 24;
 
 /// The set `chain` leads to from the embedded `anchor`, with the volume's raise-only
-/// `min_key_epoch` applied. Off: the anchor alone, and a chain that is there is reported as ignored.
-pub fn replay<const N: usize>(anchor: &[u8; KEY_LEN], root: &[u8; KEY_LEN], chain: &[u8], stored_floor: u32, each: impl FnMut(&Outcome)) -> Replay<N> {
+/// `min_key_epoch` applied and every record judged by `rule`. Off: the anchor alone, and a chain
+/// that is there is reported as ignored.
+pub fn replay<const N: usize>(
+    anchor: &[u8; KEY_LEN],
+    root: &[u8; KEY_LEN],
+    chain: &[u8],
+    stored_floor: u32,
+    rule: &RecoveryRule<'_>,
+    each: impl FnMut(&Outcome),
+) -> Replay<N> {
     if !ROTATION {
         return Replay {
             set: KeySet::anchor(anchor, root),
@@ -31,15 +39,21 @@ pub fn replay<const N: usize>(anchor: &[u8; KEY_LEN], root: &[u8; KEY_LEN], chai
             stopped: (!chain.is_empty()).then_some((0, Refusal::Disabled)),
         };
     }
-    KeySet::replay(anchor, root, chain, stored_floor, each)
+    let admit = |before: &KeySet<N>, after: &KeySet<N>| {
+        if cfg!(feature = "trust-canary-replay-skips-recovery") {
+            return Ok(());
+        }
+        rule.admit(before, after)
+    };
+    KeySet::replay_admitting(anchor, root, chain, stored_floor, admit, each)
 }
 
-/// Apply one record to `set`. Off: refused.
-pub fn apply<const N: usize>(set: &mut KeySet<N>, rec: &[u8]) -> Outcome {
+/// Apply one record to `set`, judged by `rule`. Off: refused.
+pub fn apply<const N: usize>(set: &mut KeySet<N>, rec: &[u8], rule: &RecoveryRule<'_>) -> Outcome {
     if !ROTATION {
         return Outcome { op: 0, seq: 0, key8: 0, floor: set.floor(), result: Err(Refusal::Disabled) };
     }
-    set.apply(rec)
+    set.apply_admitting(rec, |before, after| rule.admit(before, after))
 }
 
 /// Would `rec` fit after the `chain_len` bytes the chain file holds?
@@ -69,12 +83,13 @@ pub fn replay_mirrors<const N: usize>(
     files: [&[u8]; 2],
     stored_floor: u32,
     stored_seq: u32,
+    rule: &RecoveryRule<'_>,
     each: impl FnMut(&Outcome),
 ) -> Mirrors<N> {
-    let a = replay::<N>(anchor, root, files[0], stored_floor, |_| {});
-    let b = replay::<N>(anchor, root, files[1], stored_floor, |_| {});
+    let a = replay::<N>(anchor, root, files[0], stored_floor, rule, |_| {});
+    let b = replay::<N>(anchor, root, files[1], stored_floor, rule, |_| {});
     let source = usize::from(b.set.seq() > a.set.seq());
-    let r = replay::<N>(anchor, root, files[source], stored_floor, each);
+    let r = replay::<N>(anchor, root, files[source], stored_floor, rule, each);
     let good_len = if cfg!(feature = "trust-canary-tail-append") { files[source].len() } else { r.stopped.map_or(files[source].len(), |s| s.0) };
     let cut = ROTATION && !cfg!(feature = "trust-canary-cut-chain") && r.set.seq() < stored_seq;
     Mirrors { replay: r, source, good_len, cut }
@@ -94,13 +109,32 @@ pub fn floors_to_hold<const N: usize>(set: &KeySet<N>) -> (u32, u32) {
     if cfg!(feature = "trust-canary-load-floors") { (0, 0) } else { (set.floor(), set.seq()) }
 }
 
-/// Does the recovery slot's signature file (`KERN_R.SIG`, empty when there is none) still name a key
-/// that verifies in `set`? A record that would retire it is refused: recovery is signed at the factory,
-/// and a set with nothing that verifies it leaves no way back. **Canary:** `trust-canary-recovery-key`.
-pub fn recovery_survives<const N: usize>(set: &KeySet<N>, r_sig: &[u8]) -> bool {
-    use azos_crypto::sig::{Rsig, TrustedKeys};
-    if cfg!(feature = "trust-canary-recovery-key") {
-        return true;
+/// The recovery slot's rule: a record that would retire the key `KERN_R.SIG` is signed with is refused
+/// (`Refusal::RecoverySlot`), at the boot's replay as at the console. Recovery is signed at the factory, and
+/// a set with nothing that verifies it leaves no way back; a chain provisioned by copying the file is
+/// judged at its first boot.
+#[derive(Clone, Copy)]
+pub struct RecoveryRule<'a> {
+    /// `KERN_R.SIG`'s bytes, empty when there is none.
+    pub r_sig: &'a [u8],
+    /// BOOTMETA's `min_key_seq`: records up to it were admitted on an earlier boot and are not judged
+    /// again, so a recovery signature damaged since cannot undo a rotation the device already runs on.
+    /// **Canary:** `trust-canary-recovery-rejudged` judges them again.
+    pub admitted_seq: u32,
+}
+
+impl RecoveryRule<'_> {
+    /// Does the record that leads from `before` to `after` keep the recovery slot's signer verifying?
+    /// **Canary:** `trust-canary-recovery-key` admits every record.
+    pub fn admit<const N: usize>(&self, before: &KeySet<N>, after: &KeySet<N>) -> Result<(), Refusal> {
+        use azos_crypto::sig::{Rsig, TrustedKeys};
+        let admitted = after.seq() <= self.admitted_seq && !cfg!(feature = "trust-canary-recovery-rejudged");
+        if cfg!(feature = "trust-canary-recovery-key") || admitted {
+            return Ok(());
+        }
+        match Rsig::parse(self.r_sig) {
+            Some(s) if before.key_by_id(s.key_id).is_some() && after.key_by_id(s.key_id).is_none() => Err(Refusal::RecoverySlot),
+            _ => Ok(()),
+        }
     }
-    Rsig::parse(r_sig).is_none_or(|s| set.key_by_id(s.key_id).is_some())
 }

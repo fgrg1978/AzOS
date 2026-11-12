@@ -22,6 +22,8 @@ trust-canary-cut-chain = []
 trust-canary-truncating-persist = []
 trust-canary-load-floors = []
 trust-canary-recovery-key = []
+trust-canary-replay-skips-recovery = []
+trust-canary-recovery-rejudged = []
 # Kconfig OTA_LOADER_ATTESTS_SLOT: the loader always names the slot it loaded
 # (`azos.slot=`); a boot that does not hear it is judged like a mismatch.
 loader-attests-slot = []

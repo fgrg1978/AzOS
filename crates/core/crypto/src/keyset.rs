@@ -328,13 +328,19 @@ impl<const N: usize> KeySet<N> {
 
     /// Apply one record. The set changes only when the result is `Ok`.
     pub fn apply(&mut self, rec: &[u8]) -> Outcome {
+        self.apply_admitting(rec, |_, _| Ok(()))
+    }
+
+    /// Apply one record that `admit` also accepts: it sees the set before and the set the record
+    /// leads to, once every rule of the set holds, and its refusal is the record's.
+    pub fn apply_admitting(&mut self, rec: &[u8], admit: impl FnMut(&Self, &Self) -> Result<(), Refusal>) -> Outcome {
         let mut out = Outcome { op: 0, seq: 0, key8: 0, floor: self.floor, result: Ok(()) };
-        out.result = self.apply_inner(rec, &mut out);
+        out.result = self.apply_inner(rec, &mut out, admit);
         out.floor = self.floor;
         out
     }
 
-    fn apply_inner(&mut self, rec: &[u8], out: &mut Outcome) -> Result<(), Refusal> {
+    fn apply_inner(&mut self, rec: &[u8], out: &mut Outcome, mut admit: impl FnMut(&Self, &Self) -> Result<(), Refusal>) -> Result<(), Refusal> {
         let r = Record::parse(rec)?;
         out.op = r.op as u8;
         out.seq = r.seq;
@@ -411,6 +417,7 @@ impl<const N: usize> KeySet<N> {
         }
         next.seq = r.seq;
         next.head = record_hash(rec);
+        admit(self, &next)?;
         *self = next;
         Ok(())
     }
@@ -422,7 +429,19 @@ impl<const N: usize> KeySet<N> {
     /// The set a chain of records leads to from `anchor`, and how it ended: every record is
     /// applied in order, the first refusal ends the replay (the set stands at the last good record).
     /// `each` sees every outcome, the refusal too.
-    pub fn replay(anchor: &[u8; KEY_LEN], root: &[u8; KEY_LEN], chain: &[u8], stored_floor: u32, mut each: impl FnMut(&Outcome)) -> Replay<N> {
+    pub fn replay(anchor: &[u8; KEY_LEN], root: &[u8; KEY_LEN], chain: &[u8], stored_floor: u32, each: impl FnMut(&Outcome)) -> Replay<N> {
+        Self::replay_admitting(anchor, root, chain, stored_floor, |_, _| Ok(()), each)
+    }
+
+    /// [`KeySet::replay`], every record applied through [`KeySet::apply_admitting`] with `admit`.
+    pub fn replay_admitting(
+        anchor: &[u8; KEY_LEN],
+        root: &[u8; KEY_LEN],
+        chain: &[u8],
+        stored_floor: u32,
+        mut admit: impl FnMut(&Self, &Self) -> Result<(), Refusal>,
+        mut each: impl FnMut(&Outcome),
+    ) -> Replay<N> {
         let mut set = Self::anchor(anchor, root);
         let (mut at, mut applied) = (0usize, 0u32);
         let mut stopped = None;
@@ -442,7 +461,7 @@ impl<const N: usize> KeySet<N> {
                     break;
                 }
             };
-            let o = set.apply(&chain[at..at + len]);
+            let o = set.apply_admitting(&chain[at..at + len], &mut admit);
             each(&o);
             if let Err(why) = o.result {
                 stopped = Some((at, why));

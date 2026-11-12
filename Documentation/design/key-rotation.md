@@ -126,7 +126,12 @@ a single file; a cut in that window after a rotation left no key that verifies.)
 Before a record is written, the set in force must equal what the mirrors replay to
 (else the volume changed under us: `Storage`), and a record that would retire the
 key `KERN_R.SIG` is signed with is refused (`RecoverySlot`): recovery is signed at
-the factory and nothing else verifies it, so re-sign it first.
+the factory and nothing else verifies it, so re-sign it first. The boot's replay
+applies the same rule, so a chain provisioned by copying the file is judged at its
+first boot: the replay stops at such a record, the set and the floor stay at the
+record before it, and the next record is written where it stopped. Records up to
+BOOTMETA's `min_key_seq` were admitted on an earlier boot and are not judged again,
+so a recovery signature damaged since does not undo a rotation the device runs on.
 
 **Rollback.** What a volume writer can do is truncate or delete the chain.
 BOOTMETA carries two raise-only numbers, written after the chain, at every accepted
@@ -151,7 +156,8 @@ get an old key back.
 ## What the operator must know
 
 * The recovery slot `KERN_R` is signed at the factory by the genesis key.
-  A ROTATE or RAISE that retires that key makes slot R fail verification, so the device refuses it while `KERN_R.SIG` names it.
+  A ROTATE or RAISE that retires that key makes slot R fail verification, so the device refuses it while `KERN_R.SIG` names it,
+  at the console and in a chain copied to the volume.
   Rotate with ADD, re-sign R with the new key, then RAISE; or re-sign R first.
 * The topology key, the package signers and the index key are separate trust
   anchors; they do not use the set. Only the update key is wired: `RSIG` of a

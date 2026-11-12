@@ -87,12 +87,21 @@ fn status_of(set: &Set, applied: u32, stopped: Option<(usize, Refusal)>, cut: bo
     KeySetStatus { applied, stopped, floor: set.floor(), verifying: set.verifying(), seq: set.seq(), cut }
 }
 
-/// Both mirrors replayed against BOOTMETA's floors.
-fn replay_both(chain: &[[u8; CHAIN_MAX]; 2], lens: [usize; 2], each: impl FnMut(&Outcome)) -> trust::Mirrors<KEY_SET_N> {
+/// Both mirrors replayed against BOOTMETA's floors and the recovery slot's rule; `with` gets the replay and the rule.
+fn replay_both<T>(
+    chain: &[[u8; CHAIN_MAX]; 2],
+    lens: [usize; 2],
+    each: impl FnMut(&Outcome),
+    with: impl FnOnce(trust::Mirrors<KEY_SET_N>, &trust::RecoveryRule<'_>) -> T,
+) -> T {
     let meta = crate::ota_read_boot_meta();
-    trust::replay_mirrors::<KEY_SET_N>(
-        &SECURE_BOOT_PUBKEY, &ROOT_PUBKEY, [&chain[0][..lens[0]], &chain[1][..lens[1]]], meta.min_key_epoch, meta.min_key_seq, each,
-    )
+    let mut r_sig = [0u8; azos_crypto::sig::RSIG_FILE_MAX];
+    let n = read_file(RECOVERY_SIG_PATH, &mut r_sig);
+    let rule = trust::RecoveryRule { r_sig: &r_sig[..n], admitted_seq: meta.min_key_seq };
+    let m = trust::replay_mirrors::<KEY_SET_N>(
+        &SECURE_BOOT_PUBKEY, &ROOT_PUBKEY, [&chain[0][..lens[0]], &chain[1][..lens[1]]], meta.min_key_epoch, meta.min_key_seq, &rule, each,
+    );
+    with(m, &rule)
 }
 
 /// Replay the chain from the embedded key and make the result the set in force. Runs at boot before the
@@ -104,7 +113,7 @@ pub fn key_set_load(each: &mut dyn FnMut(&Outcome)) -> KeySetStatus {
         return status_of(&Set::empty(), 0, Some((0, Refusal::Busy)), false);
     };
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
-    let m = replay_both(&chain, lens, |o| each(o));
+    let m = replay_both(&chain, lens, |o| each(o), |m, _| m);
     *SET.lock() = Some(m.replay.set);
     if m.cut {
         each(&Outcome { op: 0, seq: m.replay.set.seq(), key8: 0, floor: m.replay.set.floor(), result: Err(Refusal::Cut) });
@@ -125,7 +134,7 @@ pub fn key_set_status() -> KeySetStatus {
 /// Apply one record to the set in force and make it durable. The outcome says what happened; the set
 /// and the files change only when it is `Ok`. Under the claim: the set is read after it is taken, the
 /// mirrors are replayed and the set in force must be what they lead to (a volume that changed under us is
-/// `Storage`), a cut chain takes nothing, and a record that would retire the recovery slot's key is refused.
+/// `Storage`), a cut chain takes nothing, and the recovery slot's rule judges the record as the replay does.
 pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Outcome)) -> Outcome {
     let refuse = |why: Refusal, set: &Set| Outcome { op: 0, seq: 0, key8: 0, floor: set.floor(), result: Err(why) };
     let Some(mut chain) = CHAIN.try_acquire() else {
@@ -135,22 +144,17 @@ pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Outcome)) -> Outcome {
     };
     let held = *SET.lock();
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
-    let m = replay_both(&chain, lens, |_| {});
-    let mut set = m.replay.set;
-    let mut o = if m.cut {
-        refuse(Refusal::Cut, &set)
-    } else if held.is_some_and(|h| h.seq() != set.seq()) {
-        refuse(Refusal::Storage, &set)
-    } else {
-        trust::apply(&mut set, rec)
-    };
-    if o.result.is_ok() {
-        let mut r_sig = [0u8; azos_crypto::sig::RSIG_FILE_MAX];
-        let n = read_file(RECOVERY_SIG_PATH, &mut r_sig);
-        if !trust::recovery_survives(&set, &r_sig[..n]) {
-            o.result = Err(Refusal::RecoverySlot);
-        }
-    }
+    let (m, set, mut o) = replay_both(&chain, lens, |_| {}, |m, rule| {
+        let mut set = m.replay.set;
+        let o = if m.cut {
+            refuse(Refusal::Cut, &set)
+        } else if held.is_some_and(|h| h.seq() != set.seq()) {
+            refuse(Refusal::Storage, &set)
+        } else {
+            trust::apply(&mut set, rec, rule)
+        };
+        (m, set, o)
+    });
     if o.result.is_ok() {
         o.result = persist(&mut chain, &m, rec);
     }
