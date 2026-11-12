@@ -923,7 +923,9 @@ static void stage_udf(void)
     i64 pid = lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0);
     if (pid == 0) {
 #if defined(__aarch64__)
-        __asm__ volatile("udf #0");
+        // x8 names an unanswered call, so a canary build's looping syscall is
+        // an ENOSYS loop, not a fork storm.
+        __asm__ volatile("mov x8, #1000\n\tudf #0" ::: "x8");
 #else
         __asm__ volatile("unimp");
 #endif
