@@ -27,6 +27,11 @@ crates/drivers/lx/FIXTURE_IDS: `<class> <selector> <NAME.KO>` for the leaves
 that are this project's own test modules, which have no MODULE_DEVICE_TABLE;
 printed whether or not the tree is checked out.
 
+A pci, pciclass or virtio id is an error: the device masters the bus, and no
+Linux driver is given a DMA master (Documentation/lx-limits.md; the bus refuses
+the binding too, crates/drivers/hwbus/src/policy.rs), so such an id would
+justify a leaf module nothing may load.
+
 Usage: lx_device_table.py [REPO_ROOT]
        lx_device_table.py --self-test
 """
@@ -43,6 +48,8 @@ import azos_tools  # noqa: E402
 
 PCI_ANY = "*"
 MODULE_RE = re.compile(r"^[A-Z0-9_]{1,8}\.KO$")
+# Selector kinds whose device always masters the bus (`Device::may_master_bus`).
+BUS_MASTER_KINDS = ("pci:", "pciclass:", "virtio:")
 
 
 class TableError(Exception):
@@ -240,8 +247,17 @@ def read_fixtures(root: Path) -> list[str]:
     return out
 
 
+def refuse_bus_masters(where: str, selectors: list[str]) -> None:
+    for sel in selectors:
+        if sel.startswith(BUS_MASTER_KINDS):
+            raise TableError(f"{where}: {sel} is a bus master (PCI or virtio): a Linux driver is never "
+                             "given a DMA master (Documentation/lx-limits.md)")
+
+
 def generate(root: Path) -> list[str]:
     fixtures = read_fixtures(root)
+    for line in fixtures:
+        refuse_bus_masters("crates/drivers/lx/FIXTURE_IDS", [line.split()[1]])
     rows = read_sources(root)
     tree = root / "third_party/linux"
     if not rows or not (tree / "Makefile").is_file():
@@ -259,8 +275,9 @@ def generate(root: Path) -> list[str]:
         module = module83(f.stem)
         if owner.setdefault(module, rel) != rel:
             raise TableError(f"{rel} and {owner[module]} both build {module}")
-        for sel in ids_of_source(f.read_text(errors="replace"), h):
-            lines.append(f"{cls} {sel} module={module}")
+        sels = ids_of_source(f.read_text(errors="replace"), h)
+        refuse_bus_masters(f"crates/drivers/lx/DEVICE_SOURCES: {rel}", sels)
+        lines += [f"{cls} {sel} module={module}" for sel in sels]
     return lines + fixtures
 
 
@@ -343,6 +360,29 @@ def self_test() -> None:
             pass
         else:
             raise AssertionError("a fixture with a bad module name was accepted")
+        # A bus master is no leaf's justification, from a fixture or a source.
+        for sel in ("pci:8086:1234", "pciclass:0c0330:ffffff", "virtio:1"):
+            (root / "crates/drivers/lx/FIXTURE_IDS").write_text(f"skel {sel} LXTEST.KO\n")
+            try:
+                generate(root)
+            except TableError:
+                continue
+            raise AssertionError(f"a fixture id {sel} for a bus master was accepted")
+        (root / "crates/drivers/lx/FIXTURE_IDS").write_text("")
+        drv = root / "third_party/linux/drivers"
+        (drv / "nic.c").write_text("static const struct pci_device_id ids[] = { { PCI_DEVICE(0x1b36, 0x000d) }, { 0, } };"
+                                   "MODULE_DEVICE_TABLE(pci, ids);")
+        (drv / "sens.c").write_text('static const struct of_device_id ids[] = { { .compatible = "v,s" }, { } };'
+                                    "MODULE_DEVICE_TABLE(of, ids);")
+        (root / "crates/drivers/lx/DEVICE_SOURCES").write_text("net drivers/nic.c\n")
+        try:
+            generate(root)
+        except TableError:
+            pass
+        else:
+            raise AssertionError("a PCI driver's ids were emitted as Linux leaf ids")
+        (root / "crates/drivers/lx/DEVICE_SOURCES").write_text("iio drivers/sens.c\n")
+        assert generate(root) == ["iio dt:v,s module=SENS.KO"], "a device-tree source is emitted"
     print("lx_device_table: self-test ok")
 
 

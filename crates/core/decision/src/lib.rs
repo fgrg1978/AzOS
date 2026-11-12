@@ -169,7 +169,8 @@ pub enum Rule {
     Neverallow = 9,
     /// The hardware bus detected a device a driver table names and did not
     /// bind it: the policy is topology-only and no `[device.*]` row admits
-    /// it, or a row refuses it. "Detected, not admitted."
+    /// it, a row refuses it, or a Linux driver would get a bus master.
+    /// "Detected, not admitted."
     DeviceAdmission = 10,
     /// A reservation that serves interrupt lines ran out of budget: its lines
     /// are masked until it is replenished (`azos_ipc::irq_bind`).
@@ -672,7 +673,10 @@ pub const RULES: &[RuleInfo] = &[
         // 1 device tree, 2 virtio-mmio, 3 platform; `id` the device's
         // identity (PCI vendor << 16 | device, the virtio id, the FNV-1a hash
         // of the first `compatible`); `why` 1 the policy has no row for it,
-        // 2 a row refuses it. Bus 4 is a `[volume.NAME]` row (the subject and
+        // 2 a row refuses it, 3 its driver is a Linux one and the device may
+        // master the bus (no Linux driver is given a DMA master), 4 another
+        // device of its Linux class has the class's one server (Kconfig
+        // `LX_SERVER_PER_DEVICE`). Bus 4 is a `[volume.NAME]` row (the subject and
         // `id` are its partition, 0 the FAT32 boot volume): `why` 3 the row
         // is sealed and the system holds no key for it, 4 the key it holds
         // does not open the volume, 5 the check after an unclean mount found

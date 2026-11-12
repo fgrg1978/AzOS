@@ -15330,6 +15330,11 @@ host_job host_canary_row "hwbus: unbind leaves the line bound canary" hwbus-test
 # Linux module of the bus, so the per-class row sees another class's leaf.
 host_job host_canary_row "hwbus: module set per class canary" hwbus-tests module-set-canary \
     a_class_wants_the_leaves_of_its_admitted_devices_once_each
+# No Linux driver is given a device that may master the bus (Documentation/lx-limits.md):
+# `linux-dma-master-canary` binds the PCI, virtio and unclassified device-tree
+# masters to their Linux leaves, and the row that pins the refusal must fail.
+host_job host_canary_row "hwbus: Linux bus-master canary" hwbus-tests linux-dma-master-canary \
+    a_linux_driver_is_never_given_a_bus_master
 # Ring-3 device authority (crates/core/ipc, crates/drivers/hwbus, crates/drivers/iommu):
 # each canary puts one gap back and requires its test to fail alone.
 host_job host_canary_row "ring-3: irq selector shared line canary" topology-tests irq-selector-shared-canary \

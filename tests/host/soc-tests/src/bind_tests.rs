@@ -468,7 +468,8 @@ impl hw::Sink for Quiet {
 }
 
 const NATIVE: &[NativeEntry] = &[NativeEntry { pattern: Pattern::Dt("snps,dw-apb-uart"), driver: "uart-test", boot: false }];
-const LINUX: &[hw::LinuxEntry] = &[hw::LinuxEntry { pattern: Pattern::Dt("vendor,sensor-a"), class: "iio", module: "sensor-a" }];
+// A peripheral the masters table lists: a Linux driver is never given a bus master.
+const LINUX: &[hw::LinuxEntry] = &[hw::LinuxEntry { pattern: Pattern::Dt("sony,imx219"), class: "media", module: "imx219" }];
 
 fn rules<'a>(policy: Policy) -> hw::Rules<'a> {
     hw::Rules { native: NATIVE, linux: LINUX, rows: &[], policy }
@@ -539,7 +540,7 @@ fn a_node_whose_driver_is_not_a_native_one_is_never_touched() {
     let mut bus = hw::Bus::new();
     // The Linux slice's device: it carries the full node, but its driver is
     // the class server's, which asks through its device interface.
-    let linux = bus.add(dt_device(&fdt, FULL, b"vendor,sensor-a\0"), &mut Quiet).unwrap();
+    let linux = bus.add(dt_device(&fdt, FULL, b"sony,imx219\0"), &mut Quiet).unwrap();
     // A device nothing names: ring 3 may be given its window.
     let free = bus.add(dt_device(&fdt, FULL, b"vendor,unknown\0"), &mut Quiet).unwrap();
     let mut reg = Registry { rig: &mut rig, fdt: &fdt, probe_fails: false, calls: vec![] };

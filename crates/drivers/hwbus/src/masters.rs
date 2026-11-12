@@ -63,6 +63,10 @@ const PERIPHERALS: &[&str] = &[
     "sifive,test0", "sifive,test1", "syscon",
     "spacemit,k1-syscon-apbc", "spacemit,k1-syscon-mpmu", "spacemit,k1-syscon-apmu",
     "azos,thermal-fixture",
+    // The Linux skeleton server's test nodes: no hardware behind them.
+    "azos,lx-test", "azos,lx-xz",
+    // A camera sensor on I2C: the CSI-2 receiver it streams to does the DMA.
+    "sony,imx219",
 ];
 
 /// Names the old substring rule took for peripherals; kept only for the canary.

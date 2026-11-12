@@ -10,7 +10,9 @@
 //! (`records.rs`) fail with `--features leak-canary` (a record whose unbind
 //! leaves the interrupt line bound) and `--features unbind-canary` (the bus
 //! takes an unbind on the driver's word). The per-class module-set row fails
-//! with `--features module-set-canary` (the set is the whole bus's).
+//! with `--features module-set-canary` (the set is the whole bus's), and the
+//! bus-master rows with `--features linux-dma-master-canary` (a Linux driver
+//! is handed a DMA master).
 
 #![cfg(test)]
 
@@ -29,11 +31,17 @@ pub(crate) const NATIVE_FIX: &[NativeEntry] = &[
     NativeEntry { pattern: Pattern::Dt("ns16550a"), driver: "uart", boot: true },
 ];
 
+/// The PCI ids are bus masters, which no Linux driver is given; the two
+/// device-tree ids are `compatible`s the masters table lists as peripherals,
+/// which a Linux driver may take; `vendor,sensor-x` is one nobody classified,
+/// so a master.
 pub(crate) const LINUX_FIX: &[LinuxEntry] = &[
     LinuxEntry { pattern: Pattern::pci(0x8086, 0x1234), class: "net", module: "e1000x" },
     LinuxEntry { pattern: Pattern::pci_class(0x0c0330, 0xffffff), class: "usb", module: "xhci-pci" },
-    LinuxEntry { pattern: Pattern::Dt("vendor,sensor-a"), class: "iio", module: "sensor-a" },
-    LinuxEntry { pattern: Pattern::Dt("vendor,sensor-b"), class: "iio", module: "sensor-b" },
+    LinuxEntry { pattern: Pattern::Dt("azos,lx-test"), class: "iio", module: "sensor-a" },
+    LinuxEntry { pattern: Pattern::Dt("azos,lx-xz"), class: "iio", module: "sensor-b" },
+    LinuxEntry { pattern: Pattern::Dt("vendor,sensor-x"), class: "iio", module: "sensor-x" },
+    LinuxEntry { pattern: Pattern::Dt("sony,imx219"), class: "media", module: "imx219" },
 ];
 
 fn pci(vendor: u16, device: u16, class: u32, slot: u8) -> Device {
@@ -64,15 +72,15 @@ impl Sink for Recorder {
             Event::ProbeFailed { dev, driver, err, .. } => {
                 format!("probe-failed {} {} {:?}", dev.name.as_str(), driver, err)
             }
-            Event::NotAdmitted { dev, natural, by_row, .. } => format!(
-                "not-admitted {} natural={} row={}",
+            Event::NotAdmitted { dev, natural, why, .. } => format!(
+                "not-admitted {} natural={} why={:?}",
                 dev.name.as_str(),
                 match natural {
                     Some(Choice::Native(n)) => n.to_string(),
                     Some(Choice::Linux { class, .. }) => format!("linux:{class}"),
                     None => "none".into(),
                 },
-                by_row
+                why
             ),
             Event::Unmatched { dev, .. } => format!("unmatched {}", dev.name.as_str()),
             Event::Unbound { dev, was, .. } => format!("unbound {} {:?}", dev.name.as_str(), was),
@@ -413,7 +421,7 @@ fn topology_only_detects_everything_and_binds_nothing_unlisted() {
     let d = virtio(2, 0x1000_2000);
     assert_eq!(
         decide(&d, NATIVE_FIX, LINUX_FIX, &[], Policy::TopologyOnly),
-        Verdict::NotAdmitted { natural: Some(Choice::Native("virtio-blk")), by_row: false }
+        Verdict::NotAdmitted { natural: Some(Choice::Native("virtio-blk")), why: Refusal::NoRow }
     );
     // A device nothing names is just unmatched, in either policy.
     assert_eq!(
@@ -455,7 +463,7 @@ fn a_row_admits_in_topology_only_mode() {
     );
     assert_eq!(
         decide(&net, NATIVE_FIX, LINUX_FIX, &rows, Policy::TopologyOnly),
-        Verdict::NotAdmitted { natural: Some(Choice::Native("virtio-net")), by_row: false },
+        Verdict::NotAdmitted { natural: Some(Choice::Native("virtio-net")), why: Refusal::NoRow },
         "a row admits what it selects and nothing else"
     );
 }
@@ -468,7 +476,7 @@ fn a_row_can_refuse_or_redirect_in_auto_mode() {
     ];
     assert_eq!(
         decide(&pci(0x1af4, 0x1041, 0x020000, 3), NATIVE_FIX, LINUX_FIX, &rows, Policy::Auto),
-        Verdict::NotAdmitted { natural: Some(Choice::Native("virtio-net-pci")), by_row: true }
+        Verdict::NotAdmitted { natural: Some(Choice::Native("virtio-net-pci")), why: Refusal::Row }
     );
     assert_eq!(
         decide(&virtio(1, 0x1000_3000), NATIVE_FIX, LINUX_FIX, &rows, Policy::Auto),
@@ -487,8 +495,45 @@ fn the_first_matching_row_wins() {
     ];
     assert!(matches!(
         decide(&virtio(1, 0x1000_3000), NATIVE_FIX, LINUX_FIX, &rows, Policy::Auto),
-        Verdict::NotAdmitted { by_row: true, .. }
+        Verdict::NotAdmitted { why: Refusal::Row, .. }
     ));
+}
+
+/// A Linux driver is never given a device that may master the bus, whatever
+/// the policy or a row says: a PCI function, a virtio transport, a device-tree
+/// node with DMA properties or one nobody classified. The refusal says why.
+/// A listed peripheral is bound to its Linux driver.
+///
+/// Canary `linux-dma-master-canary`: the masters are bound, and this fails.
+#[test]
+fn a_linux_driver_is_never_given_a_bus_master() {
+    const VIRTIO_LINUX: &[LinuxEntry] = &[LinuxEntry { pattern: Pattern::Virtio(5), class: "vio", module: "vio-x" }];
+    let master = |d: &Device, select: Pattern<'static>, linux: &'static [LinuxEntry], c: Choice<'static>| {
+        let admit = [Row { select, admit: true, driver: None }];
+        for (rows, policy) in [(&[][..], Policy::Auto), (&admit[..], Policy::Auto), (&admit[..], Policy::TopologyOnly)] {
+            assert_eq!(
+                decide(d, NATIVE_FIX, linux, rows, policy),
+                Verdict::NotAdmitted { natural: Some(c), why: Refusal::LinuxBusMaster },
+                "{:?} under {policy:?} with {} rows", d.name, rows.len()
+            );
+        }
+    };
+    let e1000 = Choice::Linux { class: "net", module: "e1000x" };
+    master(&pci(0x8086, 0x1234, 0x020000, 4), Pattern::pci(0x8086, 0x1234), LINUX_FIX, e1000);
+    let xhci = Choice::Linux { class: "usb", module: "xhci-pci" };
+    master(&pci(0x1b36, 0x000d, 0x0c0330, 5), Pattern::pci(0x1b36, 0x000d), LINUX_FIX, xhci);
+    master(&virtio(5, 0x1000_4000), Pattern::Virtio(5), VIRTIO_LINUX, Choice::Linux { class: "vio", module: "vio-x" });
+    let unknown = Choice::Linux { class: "iio", module: "sensor-x" };
+    master(&dt(b"vendor,sensor-x\0", "sx@1"), Pattern::Dt("vendor,sensor-x"), LINUX_FIX, unknown);
+    let dma = dt(b"azos,lx-test\0", "sa@2").with_dma_declared(true, false);
+    master(&dma, Pattern::Dt("azos,lx-test"), LINUX_FIX, Choice::Linux { class: "iio", module: "sensor-a" });
+    assert_eq!(
+        decide(&dt(b"azos,lx-test\0", "sa@1"), NATIVE_FIX, LINUX_FIX, &[], Policy::Auto),
+        Verdict::Bind(Choice::Linux { class: "iio", module: "sensor-a" }),
+        "a listed peripheral is a Linux driver's"
+    );
+    // A native driver for a bus master is not this rule's business.
+    assert_eq!(decide(&virtio(1, 0x1000_3000), NATIVE_FIX, LINUX_FIX, &[], Policy::Auto), Verdict::Bind(Choice::Native("virtio-net")));
 }
 
 // ── The bus ─────────────────────────────────────────────────────────────
@@ -510,17 +555,24 @@ fn populated() -> (Bus, Recorder, Vec<Handle>) {
 #[test]
 fn bind_all_in_auto_mode_binds_native_then_linux_and_reports_the_rest() {
     let (mut bus, mut rec, hs) = populated();
+    let sensor = bus.add(dt(b"azos,lx-test\0", "sensor@1"), &mut rec).unwrap();
     let mut drv = Fake::with(ALL);
     bus.bind_all(&rules(&[], Policy::Auto), &mut drv, &mut rec);
     assert_eq!(bus.get(hs[0]).unwrap().state, State::Bound);
     assert_eq!(bus.get(hs[1]).unwrap().binding, Binding::Native(Name::new("virtio-blk")));
-    assert!(matches!(bus.get(hs[3]).unwrap().binding, Binding::Linux { class, .. } if class.as_str() == "net"));
-    assert!(matches!(bus.get(hs[4]).unwrap().binding, Binding::Linux { class, .. } if class.as_str() == "usb"));
+    assert!(matches!(bus.get(sensor).unwrap().binding, Binding::Linux { class, .. } if class.as_str() == "iio"));
+    // The PCI functions a Linux table names master the bus: refused, and said so.
+    for (i, class) in [(3, "net"), (4, "usb")] {
+        assert_eq!(bus.get(hs[i]).unwrap().state, State::NotAdmitted, "device {i}");
+        let name = bus.get(hs[i]).unwrap().dev.name;
+        let line = format!("not-admitted {} natural=linux:{class} why=LinuxBusMaster", name.as_str());
+        assert!(rec.lines.contains(&line), "{line} not in {:?}", rec.lines);
+    }
     assert_eq!(bus.get(hs[5]).unwrap().state, State::Unmatched);
     // Only the native drivers were probed, once each.
     assert_eq!(drv.probed.len(), 3);
-    assert!(bus.linux_class_wanted("usb") && bus.linux_class_wanted("net"));
-    assert!(!bus.linux_class_wanted("iio"), "no id of the iio class matched a device");
+    assert!(bus.linux_class_wanted("iio"));
+    assert!(!bus.linux_class_wanted("usb") && !bus.linux_class_wanted("net"), "a refused bus master launches no server");
     assert!(rec.lines.iter().any(|l| l == "unmatched rtc@101000"));
 }
 
@@ -533,27 +585,31 @@ fn wanted(bus: &Bus, class: &str) -> Vec<String> {
 #[test]
 fn a_class_wants_the_leaves_of_its_admitted_devices_once_each() {
     let (mut bus, mut rec, _) = populated();
-    let a = bus.add(dt(b"vendor,sensor-a\0", "sensor@1"), &mut rec).unwrap();
-    let b = bus.add(dt(b"vendor,sensor-b\0", "sensor@2"), &mut rec).unwrap();
-    let again = bus.add(pci(0x8086, 0x1234, 0x020000, 9), &mut rec).unwrap();
+    let a = bus.add(dt(b"azos,lx-test\0", "sensor@1"), &mut rec).unwrap();
+    let b = bus.add(dt(b"azos,lx-xz\0", "sensor@2"), &mut rec).unwrap();
+    let again = bus.add(dt(b"azos,lx-test\0", "sensor@3"), &mut rec).unwrap();
+    let master = bus.add(dt(b"vendor,sensor-x\0", "sensor@4"), &mut rec).unwrap();
+    bus.add(dt(b"sony,imx219\0", "camera@10"), &mut rec).unwrap();
     let mut drv = Fake::with(ALL);
     bus.bind_all(&rules(&[], Policy::Auto), &mut drv, &mut rec);
-    assert_eq!(wanted(&bus, "iio"), ["sensor-a", "sensor-b"], "two devices of one class, two leaves, in bind order");
-    assert_eq!(wanted(&bus, "net"), ["e1000x"], "two devices of one leaf want it once");
-    assert_eq!(wanted(&bus, "usb"), ["xhci-pci"]);
-    assert!(wanted(&bus, "media").is_empty(), "no id of the class matched");
+    assert_eq!(wanted(&bus, "iio"), ["sensor-a", "sensor-b"], "two devices of one leaf want it once; a bus master or another class adds none");
+    assert_eq!(wanted(&bus, "media"), ["imx219"]);
+    assert!(wanted(&bus, "net").is_empty(), "the PCI NIC masters the bus: no Linux leaf is justified by it");
+    assert!(wanted(&bus, "usb").is_empty());
+    assert!(wanted(&bus, "snd").is_empty(), "no id of the class matched");
     assert!(matches!(bus.get(a).unwrap().binding, Binding::Linux { module, .. } if module.as_str() == "sensor-a"));
     assert!(matches!(bus.get(b).unwrap().binding, Binding::Linux { module, .. } if module.as_str() == "sensor-b"));
-    assert!(matches!(bus.get(again).unwrap().binding, Binding::Linux { class, .. } if class.as_str() == "net"));
+    assert!(matches!(bus.get(again).unwrap().binding, Binding::Linux { module, .. } if module.as_str() == "sensor-a"));
+    assert_eq!(bus.get(master).unwrap().state, State::NotAdmitted);
 }
 
 #[test]
 fn a_device_the_rows_do_not_admit_adds_no_leaf() {
     let (mut bus, mut rec, _) = populated();
-    bus.add(dt(b"vendor,sensor-a\0", "sensor@1"), &mut rec).unwrap();
-    bus.add(dt(b"vendor,sensor-b\0", "sensor@2"), &mut rec).unwrap();
+    bus.add(dt(b"azos,lx-test\0", "sensor@1"), &mut rec).unwrap();
+    bus.add(dt(b"azos,lx-xz\0", "sensor@2"), &mut rec).unwrap();
     let mut drv = Fake::with(ALL);
-    let rows = [Row { select: Pattern::Dt("vendor,sensor-a"), admit: true, driver: None }];
+    let rows = [Row { select: Pattern::Dt("azos,lx-test"), admit: true, driver: None }];
     bus.bind_all(&rules(&rows, Policy::TopologyOnly), &mut drv, &mut rec);
     assert_eq!(wanted(&bus, "iio"), ["sensor-a"], "the refused leaf is not wanted");
     assert!(wanted(&bus, "usb").is_empty());
@@ -561,15 +617,16 @@ fn a_device_the_rows_do_not_admit_adds_no_leaf() {
 
 #[test]
 fn a_leaf_that_changes_inside_one_class_is_rebound_by_reconcile() {
-    let (mut bus, mut rec, hs) = populated();
+    let (mut bus, mut rec, _) = populated();
+    let s = bus.add(dt(b"azos,lx-test\0", "sensor@1"), &mut rec).unwrap();
     let mut drv = Fake::with(ALL);
     bus.bind_all(&rules(&[], Policy::Auto), &mut drv, &mut rec);
-    assert_eq!(wanted(&bus, "net"), ["e1000x"]);
-    const OTHER: &[LinuxEntry] = &[LinuxEntry { pattern: Pattern::pci(0x8086, 0x1234), class: "net", module: "e1000y" }];
+    assert_eq!(wanted(&bus, "iio"), ["sensor-a"]);
+    const OTHER: &[LinuxEntry] = &[LinuxEntry { pattern: Pattern::Dt("azos,lx-test"), class: "iio", module: "sensor-c" }];
     let r = Rules { native: NATIVE_FIX, linux: OTHER, rows: &[], policy: Policy::Auto };
     bus.reconcile(&r, &mut drv, &mut rec);
-    assert_eq!(wanted(&bus, "net"), ["e1000y"], "same class, new leaf: the binding follows the table");
-    assert!(matches!(bus.get(hs[3]).unwrap().state, State::Bound));
+    assert_eq!(wanted(&bus, "iio"), ["sensor-c"], "same class, new leaf: the binding follows the table");
+    assert!(matches!(bus.get(s).unwrap().state, State::Bound));
 }
 
 #[test]
@@ -586,7 +643,7 @@ fn bind_all_in_topology_only_mode_binds_only_the_rows_and_says_the_rest() {
     assert_eq!(bus.get(hs[5]).unwrap().state, State::Unmatched);
     assert_eq!(drv.probed.len(), 2, "the UART and the admitted disk; unadmitted drivers start nothing");
     assert!(!bus.linux_class_wanted("usb"), "a Linux id that matched but was not admitted launches no server");
-    assert!(rec.lines.contains(&"not-admitted 00:05.0 natural=linux:usb row=false".to_string()));
+    assert!(rec.lines.contains(&"not-admitted 00:05.0 natural=linux:usb why=NoRow".to_string()));
 }
 
 #[test]
@@ -768,8 +825,9 @@ fn ring_3_may_map_a_device_no_kernel_driver_owns() {
     assert_eq!(bus.user_window(h), None, "not decided yet: a kernel driver may still take it");
     bus.bind(h, &rules(&[], Policy::Auto), &mut drv, &mut rec);
     assert_eq!(bus.user_window(h), Some((0x4000_0000, 0x2000)));
-    // A Linux-class server's device is ring 3's by construction.
-    assert!(matches!(bus.get(hs[3]).unwrap().binding, Binding::Linux { .. }));
+    // A bus master a Linux table names is refused, not bound: it holds no binding.
+    assert_eq!(bus.get(hs[3]).unwrap().state, State::NotAdmitted);
+    assert_eq!(bus.get(hs[3]).unwrap().binding, Binding::None);
 }
 
 #[test]

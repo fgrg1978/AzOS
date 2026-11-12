@@ -610,7 +610,7 @@ impl Sink for Console {
             },
             Event::ProbeFailed { dev, driver, err, .. } => azos_drv_sys::kwarn!(
                 "[HWBUS] {} {} probe of {} failed: {:?}", dev.name.as_str(), Ident(dev), driver, err),
-            Event::NotAdmitted { h, dev, natural, by_row } => {
+            Event::NotAdmitted { h, dev, natural, why } => {
                 let (what, who) = match natural {
                     Some(Choice::Native(n)) => ("native", *n),
                     Some(Choice::Linux { class, .. }) => ("linux", *class),
@@ -618,13 +618,12 @@ impl Sink for Console {
                 };
                 kprintln!(
                     "[HWBUS] {} {} detected, not admitted ({} {}): {}",
-                    dev.name.as_str(), Ident(dev), what, who,
-                    if *by_row { "a topology row refuses it" } else { "no topology row admits it" });
+                    dev.name.as_str(), Ident(dev), what, who, why.text());
                 azos_decision::record(
                     azos_decision::Rule::DeviceAdmission,
                     azos_decision::Verdict::Refuse,
                     h.0,
-                    [bus_code(dev), ident_key(dev), if *by_row { 2 } else { 1 }],
+                    [bus_code(dev), ident_key(dev), why.code()],
                 );
             }
             Event::Unmatched { dev, .. } => kprintln!(

@@ -24,6 +24,16 @@
 //! detects everything and binds only what a row admits: a device the tables
 //! match but no row admits is [`Verdict::NotAdmitted`], which the kernel
 //! records as a decision ("detected, not admitted").
+//!
+//! # Linux drivers and bus masters
+//!
+//! A Linux driver is never handed a device that may master the bus
+//! ([`Device::may_master_bus`]: every PCI function and virtio transport, and
+//! a device-tree node with DMA properties or a `compatible` not known to be
+//! a peripheral). Its registers point DMA at memory, and a ring-3 sandbox
+//! does not contain that (`Documentation/lx-limits.md`: out of scope,
+//! always). Whatever a row says, such a binding is
+//! [`Refusal::LinuxBusMaster`], recorded like any other refusal.
 
 use crate::device::Device;
 use crate::pattern::Pattern;
@@ -76,14 +86,49 @@ pub enum Choice<'a> {
     Linux { class: &'static str, module: &'static str },
 }
 
+/// Why a detected device was not admitted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// The policy is topology-only and no row admits it.
+    NoRow,
+    /// A row refuses it.
+    Row,
+    /// Its driver is a Linux one and the device may master the bus.
+    LinuxBusMaster,
+    /// Kconfig `LX_SERVER_PER_DEVICE`: another device of its Linux class
+    /// already has the class's one server.
+    ClassServed,
+}
+
+impl Refusal {
+    /// The `why` of its `DeviceAdmission` decision record.
+    pub const fn code(self) -> u64 {
+        match self {
+            Refusal::NoRow => 1,
+            Refusal::Row => 2,
+            Refusal::LinuxBusMaster => 3,
+            Refusal::ClassServed => 4,
+        }
+    }
+
+    /// The reason, as the console says it.
+    pub const fn text(self) -> &'static str {
+        match self {
+            Refusal::NoRow => "no topology row admits it",
+            Refusal::Row => "a topology row refuses it",
+            Refusal::LinuxBusMaster => "it may master the bus, and no Linux driver is given a DMA master",
+            Refusal::ClassServed => "another device of its class has the class's one server (LX_SERVER_PER_DEVICE)",
+        }
+    }
+}
+
 /// What [`decide`] says about one device.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict<'a> {
     Bind(Choice<'a>),
-    /// Detected, a driver exists (`natural`), and it was not admitted: the
-    /// policy is topology-only with no row for it (`by_row` false), or a row
-    /// refuses it (`by_row` true, `natural` possibly `None`).
-    NotAdmitted { natural: Option<Choice<'a>>, by_row: bool },
+    /// Detected, a driver exists (`natural`), and it was not admitted, for
+    /// `why` (`natural` possibly `None` when a row refuses it).
+    NotAdmitted { natural: Option<Choice<'a>>, why: Refusal },
     /// No table names it and no row gives it a driver.
     Unmatched,
 }
@@ -114,13 +159,30 @@ pub fn decide<'t>(
     rows: &'t [Row<'t>],
     policy: Policy,
 ) -> Verdict<'t> {
+    match decide_driver(dev, native, linux, rows, policy) {
+        // Gate canary, never in a real build: a bus master is handed to Linux.
+        Verdict::Bind(c @ Choice::Linux { .. }) if dev.may_master_bus() && !cfg!(feature = "linux-dma-master-canary") => {
+            Verdict::NotAdmitted { natural: Some(c), why: Refusal::LinuxBusMaster }
+        }
+        v => v,
+    }
+}
+
+/// [`decide`] before the bus-master rule: the driver the rows and tables give.
+fn decide_driver<'t>(
+    dev: &Device,
+    native: &'t [NativeEntry],
+    linux: &'t [LinuxEntry],
+    rows: &'t [Row<'t>],
+    policy: Policy,
+) -> Verdict<'t> {
     // What the kernel booted on is bound to its driver, whatever the rows say.
     if let Some(e) = native.iter().find(|e| e.boot && dev.matches(&e.pattern)) {
         return Verdict::Bind(Choice::Native(e.driver));
     }
     let nat = natural(dev, native, linux);
     match rows.iter().find(|r| dev.matches(&r.select)) {
-        Some(r) if !r.admit => Verdict::NotAdmitted { natural: nat, by_row: true },
+        Some(r) if !r.admit => Verdict::NotAdmitted { natural: nat, why: Refusal::Row },
         Some(r) => match (r.driver, nat) {
             (Some(name), _) => Verdict::Bind(Choice::Native(name)),
             (None, Some(c)) => Verdict::Bind(c),
@@ -129,7 +191,7 @@ pub fn decide<'t>(
         None => match nat {
             None => Verdict::Unmatched,
             Some(c) if policy.admits_unlisted() => Verdict::Bind(c),
-            Some(c) => Verdict::NotAdmitted { natural: Some(c), by_row: false },
+            Some(c) => Verdict::NotAdmitted { natural: Some(c), why: Refusal::NoRow },
         },
     }
 }

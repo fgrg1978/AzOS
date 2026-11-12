@@ -27,7 +27,7 @@
 
 use crate::device::{BusKind, Device, Name};
 use crate::pattern::Pattern;
-use crate::policy::{decide, Choice, Policy, Row, Verdict};
+use crate::policy::{decide, Choice, Policy, Refusal, Row, Verdict};
 use crate::record::Held;
 use crate::tables::{LinuxEntry, NativeEntry};
 
@@ -184,7 +184,7 @@ pub enum Event<'a> {
     Bound { h: Handle, dev: &'a Device, choice: Choice<'a> },
     ProbeFailed { h: Handle, dev: &'a Device, driver: &'a str, err: ProbeError },
     /// Detected, a driver would have taken it, and it was not admitted.
-    NotAdmitted { h: Handle, dev: &'a Device, natural: Option<Choice<'a>>, by_row: bool },
+    NotAdmitted { h: Handle, dev: &'a Device, natural: Option<Choice<'a>>, why: Refusal },
     Unmatched { h: Handle, dev: &'a Device },
     Unbound { h: Handle, dev: &'a Device, was: Binding },
     /// A request to release the device was refused by its driver: it stays bound.
@@ -514,9 +514,9 @@ impl Bus {
         let dev = slot.dev;
         match verdict {
             Verdict::Bind(choice) => self.plan_choice(h, choice),
-            Verdict::NotAdmitted { natural, by_row } => {
+            Verdict::NotAdmitted { natural, why } => {
                 self.settle(h, State::NotAdmitted);
-                Plan::Done(Outcome::NotAdmitted { dev, natural, by_row })
+                Plan::Done(Outcome::NotAdmitted { dev, natural, why })
             }
             Verdict::Unmatched => {
                 self.settle(h, State::Unmatched);
@@ -583,7 +583,7 @@ impl Bus {
 enum Outcome<'a> {
     Bound { dev: Device, choice: Choice<'a> },
     ProbeFailed { dev: Device, driver: &'a str, err: ProbeError },
-    NotAdmitted { dev: Device, natural: Option<Choice<'a>>, by_row: bool },
+    NotAdmitted { dev: Device, natural: Option<Choice<'a>>, why: Refusal },
     Unmatched { dev: Device },
 }
 
@@ -594,8 +594,8 @@ impl Outcome<'_> {
             Outcome::ProbeFailed { dev, driver, err } => {
                 sink.event(&Event::ProbeFailed { h, dev, driver, err: *err })
             }
-            Outcome::NotAdmitted { dev, natural, by_row } => {
-                sink.event(&Event::NotAdmitted { h, dev, natural: *natural, by_row: *by_row })
+            Outcome::NotAdmitted { dev, natural, why } => {
+                sink.event(&Event::NotAdmitted { h, dev, natural: *natural, why: *why })
             }
             Outcome::Unmatched { dev } => sink.event(&Event::Unmatched { h, dev }),
         }
