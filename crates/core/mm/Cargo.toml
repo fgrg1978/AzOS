@@ -60,6 +60,11 @@ slab-freelist-canary = []
 # frames; two frames share a descriptor; the second-to-last COW holder frees.
 # Host rows in tests/host/mm-tests must go red.
 buddy-merge-canary = []
+# Canaries only (firmware RAM vetting, `pmm::vet_range`): the ceiling is not applied; a device
+# window is not cut out of the claim; a window over the kernel image is not refused.
+mem-ceiling-skip-canary = []
+mem-window-skip-canary = []
+mem-image-skip-canary = []
 buddy-split-canary = []
 # The buddy lists rotate on the allocation path again (the `buddy rotate` ktest and host row go red).
 buddy-rotate-hot-canary = []

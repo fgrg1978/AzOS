@@ -532,3 +532,63 @@ fn first_free_run_skips_gaps_too_small_for_the_block() {
     // next_free_addr is the first frame whatever the run.
     assert_eq!(pmm::next_free_addr(), f);
 }
+
+// ---- Firmware RAM vetting (`pmm::vet_range`) -------------------------------
+
+const HOSTILE: usize = 1 << 40;
+
+fn image_of(base: usize) -> (usize, usize) { (base, base + 4 * PAGE_SIZE) }
+
+/// A `/memory` of 1 TiB on a board with `SIZE` bytes: with the ceiling the
+/// descriptor array is sized from the clamp and `init` stays inside the arena.
+/// Canary `mem-ceiling-skip-canary`: the claim goes through whole.
+#[test]
+fn fw_ram_claim_past_the_ceiling_is_cut_before_the_array_is_sized_from_it() {
+    let _g = serial();
+    let base = arena_base();
+    let v = pmm::vet_range(base, HOSTILE, SIZE as u64, image_of(base), true, &[]).unwrap();
+    assert_eq!((v.base, v.size, v.clamped), (base, SIZE, true), "cut to the ceiling");
+    assert!(pmm::init(v.base, v.size, base + 4 * PAGE_SIZE));
+    assert_eq!(pmm::total_pages(), PAGES, "one descriptor per frame of the clamp, none past it");
+}
+
+/// Without a ceiling (0) the claim is not cut.
+#[test]
+fn fw_ram_without_a_ceiling_the_claim_is_not_cut() {
+    let base = arena_base();
+    let v = pmm::vet_range(base, HOSTILE, 0, image_of(base), true, &[]).unwrap();
+    assert_eq!((v.size, v.clamped), (HOSTILE, false));
+}
+
+/// A device window over the start or the end of the claim is cut out, on the
+/// side away from the image; with the check off the claim stays whole.
+/// Canary `mem-window-skip-canary`: the windows are not looked at.
+#[test]
+fn fw_ram_device_window_inside_the_claim_is_cut_out_of_it() {
+    let base = arena_base();
+    let img = image_of(base);
+    let low = [(base as u64 - PAGE_SIZE as u64, 3 * PAGE_SIZE as u64)];
+    let v = pmm::vet_range(base, SIZE, 0, (base + 8 * PAGE_SIZE, base + 12 * PAGE_SIZE), true, &low).unwrap();
+    assert_eq!((v.base, v.size, v.trimmed), (base + 2 * PAGE_SIZE, SIZE - 2 * PAGE_SIZE, true), "window below the image");
+    let high = [((base + SIZE - 2 * PAGE_SIZE) as u64, 0x10_0000)];
+    let v = pmm::vet_range(base, SIZE, 0, img, true, &high).unwrap();
+    assert_eq!((v.base, v.size, v.trimmed), (base, SIZE - 2 * PAGE_SIZE, true), "window above the image");
+    let v = pmm::vet_range(base, SIZE, 0, img, false, &high).unwrap();
+    assert_eq!((v.size, v.trimmed), (SIZE, false), "check off: as claimed");
+}
+
+/// A window over the kernel image, or a claim that does not hold it, is
+/// refused. Canary `mem-image-skip-canary`: the window over the image is cut
+/// around like any other.
+#[test]
+fn fw_ram_window_over_the_image_or_a_claim_without_it_is_refused() {
+    let base = arena_base();
+    let img = image_of(base);
+    let over = [(base as u64 + PAGE_SIZE as u64, PAGE_SIZE as u64)];
+    assert_eq!(pmm::vet_range(base, SIZE, 0, img, true, &over), Err(pmm::RamRefusal::ImageOnWindow));
+    assert_eq!(pmm::vet_range(base + 8 * PAGE_SIZE, SIZE, 0, img, true, &[]), Err(pmm::RamRefusal::ImageOutside));
+    assert_eq!(pmm::vet_range(base, SIZE, 2 * PAGE_SIZE as u64, img, true, &[]), Err(pmm::RamRefusal::ImageOutside),
+               "the ceiling leaves the image outside");
+    assert_eq!(pmm::vet_range(base, 0, 0, img, true, &[]), Err(pmm::RamRefusal::Empty));
+    assert!(pmm::vet_range(base, 0, 0, img, false, &[]).is_ok(), "check off: pmm::init refuses an empty claim itself");
+}

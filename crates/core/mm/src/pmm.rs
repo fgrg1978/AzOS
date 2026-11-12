@@ -227,6 +227,67 @@ pub fn init(mem_start: usize, mem_size: usize, kernel_end: usize) -> bool {
     true
 }
 
+/// What the boot lets stand of the firmware's RAM claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VettedRam {
+    pub base: usize,
+    pub size: usize,
+    /// The claim was longer than the ceiling and was cut to it.
+    pub clamped: bool,
+    /// Device windows took pieces out of the claim.
+    pub trimmed: bool,
+}
+
+/// Why the firmware's RAM claim cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RamRefusal {
+    /// Not one frame is left.
+    Empty,
+    /// The claim, after the ceiling, does not hold the kernel image.
+    ImageOutside,
+    /// A device window lies over the kernel image.
+    ImageOnWindow,
+}
+
+/// Cut the firmware's claimed RAM `[base, base + size)` down to what the
+/// boot may describe with frame descriptors, before [`init`] sizes the
+/// descriptor array from it.
+///
+/// `ceiling` (bytes, 0 = no ceiling) cuts the claim from its top. `windows`
+/// are device windows `(base, size)` from the firmware's own device nodes;
+/// with `check_windows`, RAM is not allowed to overlap them, so the part of
+/// the claim on the far side from the kernel image is dropped, and the image
+/// `[start, end)` must stay inside what remains: a claim without it, or a
+/// window over it, is refused. Without `check_windows` only the ceiling acts
+/// and the claim is otherwise returned as it came.
+pub fn vet_range(base: usize, size: usize, ceiling: u64, image: (usize, usize),
+                 check_windows: bool, windows: &[(u64, u64)]) -> Result<VettedRam, RamRefusal> {
+    let page = PAGE_SIZE as u64;
+    let mut lo = (base as u64).saturating_add(page - 1) & !(page - 1);
+    let mut hi = (base as u64).saturating_add(size as u64) & !(page - 1);
+    let clamped = ceiling != 0 && !cfg!(feature = "mem-ceiling-skip-canary") && hi.saturating_sub(lo) > ceiling;
+    if clamped { hi = lo.saturating_add(ceiling); }
+    let (img_lo, img_hi) = (image.0 as u64, image.1 as u64);
+    if check_windows {
+        if hi <= lo { return Err(RamRefusal::Empty); }
+        if img_lo < lo || img_hi > hi { return Err(RamRefusal::ImageOutside); }
+    }
+    let mut trimmed = false;
+    if check_windows && !cfg!(feature = "mem-window-skip-canary") {
+        for &(wb, ws) in windows {
+            let we = wb.saturating_add(ws);
+            if ws == 0 || wb >= hi || we <= lo { continue; }
+            if !cfg!(feature = "mem-image-skip-canary") && wb < img_hi && we > img_lo {
+                return Err(RamRefusal::ImageOnWindow);
+            }
+            trimmed = true;
+            if we <= img_lo { lo = (we + page - 1) & !(page - 1); } else { hi = wb & !(page - 1); }
+        }
+    }
+    if check_windows && hi <= lo { return Err(RamRefusal::Empty); }
+    Ok(VettedRam { base: lo as usize, size: hi.saturating_sub(lo) as usize, clamped, trimmed })
+}
+
 /// Start using the per-hart caches. Call once, on the boot hart, after the
 /// kernel heap is reserved (so the boot-time `reserve_range`/`range_is_free`
 /// calls saw exact lists) and before any other hart allocates. A no-op on the
