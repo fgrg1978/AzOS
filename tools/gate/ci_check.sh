@@ -31879,7 +31879,8 @@ PY
             else why="the list was not LXTEST.KO alone, or the probe for an unlisted module was not refused and recorded"; fi ;;
         # One server per device (LX_SERVER_PER_DEVICE): the class's second test
         # node is refused at bind, said and recorded, instead of shown bound to
-        # a server that never drives it; the first is served. Needs no Kbuild module.
+        # a server that never drives it; the first is served, and the server
+        # reaches idle in its first run. Needs no Kbuild module.
         per-device)
             if ! grep -aqE "\[HWBUS\] lx-xz dt:azos,lx-xz detected, not admitted \(linux lxskel\): another device of its class has the class's one server" "$log"; then
                 why="the second device of the class was not refused at bind"
@@ -31887,6 +31888,8 @@ PY
                 why="the second device of the class was shown bound"
             elif ! grep -aqE "\[LXSRV\] module lxtest init=.* refused: PASS" "$log" || grep -aqE "\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then
                 why="the first device's leaf was not loaded and run (or a FAIL/VIOLATED line)"
+            elif grep -aqE "\[compmgr\] (restart|give-up) LXSRV\.ELF" "$log" || ! grep -aqF "[LXSRV] idle" "$log"; then
+                why="the server did not reach idle in its first run (it ended and was restarted)"
             else v=PASS; fi ;;
         # Without the option the kernel lists the whole class, whichever nodes are
         # there: the base and the decompression test load and pass.
