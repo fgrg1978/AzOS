@@ -151,6 +151,9 @@ fn ticks(ms: u64) -> u64 {
 /// record, never in the enforcer (the board seed may have to be read off the
 /// medium, and the enforcer is real-time).
 pub fn provision() {
+    if !cfg!(any(feature = "estop-ingress-eth", feature = "estop-ingress-udp", feature = "estop-ingress-uart")) {
+        azos_drv_sys::kwarn!("[ESTOP-IN] no transport selected (ESTOP_INGRESS_ETH, _UDP, _UART): nothing reaches the ingress");
+    }
     let keyed = derive_key();
     if keyed.is_none() {
         azos_drv_sys::kwarn!("[ESTOP-IN] no stop key (no keystore board root, or no device id outside a dev build): \
