@@ -473,8 +473,8 @@ default where the ISA has PCI and the firmware describes a unit
 (`IOMMU_BYPASS` opts out). The boot gives each function whose driver maps all
 its DMA through its domain (virtio-net/gpu/snd over PCI, e1000e, igc, xHCI) a
 translating domain of its own, with its own cache tag; NVMe maps its fixed
-pages through its function's domain too (`IOMMU_STORAGE_TRANSLATE`, on in the
-desktop, server and generic presets; AHCI follows once its driver maps), and
+pages through its function's domain too (`IOMMU_STORAGE_TRANSLATE`, on wherever
+an IOMMU unit is selected; AHCI follows once its driver maps), and
 without the option, or where there is no unit, it hands the controller
 physical addresses and stays in pass-through, said per function; a
 function no kernel driver binds is blocked (`iommu_init`), and so is one whose

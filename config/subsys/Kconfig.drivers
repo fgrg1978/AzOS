@@ -1335,7 +1335,7 @@ config IOMMU_BYPASS
 
 config IOMMU_STORAGE_TRANSLATE
     bool "Translate NVMe and AHCI DMA through the IOMMU (a storage controller reaches only the pages its driver mapped)"
-    default y if PRESET_DESKTOP || PRESET_SERVER || PRESET_GENERIC
+    default y if IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI
     depends on IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI
     help
       The NVMe and AHCI drivers own a fixed set of pages for the life of the
@@ -1351,13 +1351,13 @@ config IOMMU_STORAGE_TRANSLATE
       n: the controller is handed physical addresses and its function stays
       in pass-through (the boot says `DMA NOT translated` for it), as it
       does on a machine with no IOMMU unit whatever this option says.
-      y by default for PRESET_DESKTOP and PRESET_SERVER (the x86_64 and
-      server aarch64 machines they describe have VT-d, AMD-Vi or an SMMU)
-      and for PRESET_GENERIC (QEMU's riscv-iommu-pci, SMMUv3 and VT-d, which
-      the development images boot with); the robot, industrial and
-      embedded presets run on boards with no unit the kernel drives (the
-      VisionFive 2, the K1, the Raspberry Pi 5), where there is nothing to
-      translate through.
+      y wherever an IOMMU unit the kernel drives is selected, on every
+      preset: the unit exists to confine DMA, and a storage controller left
+      in pass-through reaches all of RAM beside it (the x86_64 and server
+      aarch64 machines have VT-d, AMD-Vi or an SMMU, QEMU's riscv-iommu-pci,
+      SMMUv3 and VT-d serve the development images). A board with no unit
+      the kernel drives (the VisionFive 2, the K1, the Raspberry Pi 5) has
+      none of these symbols, so there is nothing to translate through.
 
 config IOMMU_DOMAINS
     int "Translating PCI functions at once (with an IOMMU_* unit)"
