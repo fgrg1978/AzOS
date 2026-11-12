@@ -11,7 +11,8 @@
 //!   free slot). `CapError::Contained` and `CapError::Revoked` never come out
 //!   of a word: the kernel answers them as `EAGAIN` and `ECAPSTALE`.
 //! * `Invalid`, `Fault`, `NoMemory` and `Unsupported` (`EINVAL`, `EFAULT`,
-//!   `ENOMEM`, `ENOSYS`), which any call of a kernel cut by Kconfig can answer.
+//!   `ENOMEM`, `ENOSYS`). `ENOSYS` is an op or a class this kernel was built
+//!   without; a syscall number it was built without answers `-1`.
 //! * The errnos the family's calls answer, by name. `-1` (`EPERM`) is the
 //!   generic refusal of many handlers and of the fast-IPC calls, so every
 //!   family names it.
@@ -93,7 +94,7 @@ macro_rules! family {
             Fault,
             /// The kernel had no memory for the call (`ENOMEM`).
             NoMemory,
-            /// The call or op is not in this kernel, or not served for this object (`ENOSYS`).
+            /// The op or class is not in this kernel, or not served for this object (`ENOSYS`).
             Unsupported,
             $(#[$fdoc])* $first,
             $( $(#[$vdoc])* $var, )*
@@ -145,29 +146,41 @@ macro_rules! family {
 }
 
 family! {
-    /// The capability-table calls: lookup, derive, revoke, info.
+    /// The capability-table calls: lookup, derive, revoke, info, close.
     TableError {
-        /// Refused without a more specific word (`-1`).
+        /// Refused without a more specific word (`-1`: a close the kernel has no file server for).
         Refused = EPERM,
         /// The caller's row grants no such right (`ENOENT`).
         NotFound = ENOENT,
         /// The deadline a derive asked for has already passed (`EDEADLINE`).
         Expired = EDEADLINE,
+        /// The Domain's pledge does not cover the call (`EACCES`).
+        Denied = EACCES,
+        /// The region or ring behind the handle was already given up (`EBADF`).
+        Closed = EBADF,
+    }
+}
+
+family! {
+    /// The caller's own Domain: pledge, filter, exit counters, subreaper mark.
+    DomainError {
+        /// A filter is already in force (`-1`).
+        Refused = EPERM,
+        /// No filter profile by that number (`-2`).
+        NoProfile = ENOENT,
+        /// A pledge wider than the one in force, or one the pledge does not cover (`EACCES`).
+        Denied = EACCES,
     }
 }
 
 family! {
     /// Starting a task (`SYS_SPAWN_EX`).
     SpawnError {
-        /// Refused without a more specific word (`-1`).
+        /// The image could not be found, read or loaded (`-1`).
         Refused = EPERM,
-        /// The image, its row or a receive the request needs is not granted (`EACCES`).
+        /// The image, its row, a receive the request needs or the pledge does not allow it (`EACCES`).
         NoGrant = EACCES,
-        /// No image by that name (`ENOENT`).
-        NoImage = ENOENT,
-        /// The image could not be read (`EIO`).
-        Unreadable = EIO,
-        /// No task slot is free (`EBUSY`).
+        /// The image's real-time row does not fit what is admitted now (`EBUSY`).
         Busy = EBUSY,
     }
 }
@@ -177,20 +190,26 @@ family! {
     StopError {
         /// Refused without a more specific word (`-1`).
         Refused = EPERM,
-        /// No live task of the caller's subtree by that name (`ESRCH`).
+        /// The Domain has no live task left to stop (`ESRCH`).
         NoTask = ESRCH,
+        /// Degraded mode contains the stop: the handle's `WRITE` is held back (`EAGAIN`).
+        Contained = EAGAIN,
+        /// The Domain's pledge does not cover the call (`EACCES`).
+        Denied = EACCES,
     }
 }
 
 family! {
     /// Waiting for a task to end (`DOMAIN_WAIT`).
     WaitError {
-        /// The task has not ended yet (`-1`).
+        /// The task has not ended yet, or not before the deadline (`-1`).
         Pending = EPERM,
         /// Not a child of the caller, or already reaped (`ECHILD`).
         NotHeld = ECHILD,
         /// A stop request ended the wait (`EINTR`).
         Interrupted = EINTR,
+        /// The Domain's pledge does not cover the call (`EACCES`).
+        Denied = EACCES,
     }
 }
 
@@ -199,34 +218,42 @@ family! {
     SleepError {
         /// Refused without a more specific word (`-1`).
         Refused = EPERM,
+        /// The Domain's pledge does not cover the call (`EACCES`).
+        Denied = EACCES,
     }
 }
 
 family! {
     /// Scheduling a task (`SYS_SCHEDCTL`, `qos_hint`).
     SchedError {
-        /// Refused without a more specific word (`-1`).
+        /// The target is not the caller (`-1`).
         Refused = EPERM,
-        /// The class or band is held and cannot change now (`EBUSY`).
+        /// The class is held and cannot change now, or the reservation does not fit what is admitted (`EBUSY`).
         Busy = EBUSY,
-        /// The reservation does not fit what is admitted (`EADMIT`).
-        Admission = EADMIT,
+        /// The reservation is outside the caller's envelope, or the pledge does not cover the call (`EACCES`).
+        Denied = EACCES,
+        /// Degraded mode contains the time warrant (`EAGAIN`).
+        Contained = EAGAIN,
     }
 }
 
 family! {
     /// Mapping and protecting memory, shared memory objects.
     MemError {
-        /// Refused without a more specific word (`-1`).
+        /// Refused without a more specific word (`-1`: no room, a charge the budget refuses, a kernel task).
         Refused = EPERM,
-        /// The mapping asks for more than the object allows: writable and executable, or past its rights (`EACCES`).
+        /// The mapping asks for more than the object allows, writable and executable, or the pledge does not cover it (`EACCES`).
         Denied = EACCES,
         /// The range or object is in use (`EBUSY`).
         Busy = EBUSY,
-        /// The caller's memory quota is spent (`EQUOTA`).
-        Quota = EQUOTA,
         /// A volatile object lost its frames to memory pressure (`EPURGED`).
         Purged = EPURGED,
+        /// A fixed mapping would overlap one already there (`EEXIST`).
+        Exists = EEXIST,
+        /// The region was given up, or has no room for another holder (`EBADF`).
+        Closed = EBADF,
+        /// Degraded mode contains a writable mapping (`EAGAIN`).
+        Contained = EAGAIN,
     }
 }
 
@@ -308,6 +335,8 @@ family! {
         Auth = EAUTH,
         /// A link frame was replayed (`EREPLAY`).
         Replay = EREPLAY,
+        /// The socket has joined as many multicast groups as it may (`EQUOTA`).
+        Quota = EQUOTA,
     }
 }
 

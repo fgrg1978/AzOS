@@ -39,6 +39,15 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Changed
 
+- `call_error`: the families of the domain, time, scheduling, table and memory
+  calls name what their handlers answer: `DomainError` (pledge, filter, exit
+  counters, subreaper) is new; `Denied` (`EACCES`, the pledge refusal) joins
+  `TableError`, `StopError`, `WaitError`, `SleepError` and `SchedError`;
+  `Contained` (`EAGAIN`) joins `StopError`, `SchedError` and `MemError`;
+  `TableError::Closed` and `MemError::Closed` (`EBADF`), `MemError::Exists`
+  (`EEXIST`). `SpawnError::NoImage`/`Unreadable` and `SchedError::Admission`
+  are gone (no spawn or schedctl path answers them); `EQUOTA` moves from
+  `MemError` to `NetError::Quota` (the multicast join is its only source).
 - Decision 6.2 of the Phase 4 design (D0 reads these as field values, not as
   new kinds or syscall numbers): `ty::DOMAIN` is class 2 of kind `Domain`, a
   handle to a child Domain whose resource is the Domain's key.

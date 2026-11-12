@@ -1361,16 +1361,18 @@ mod errors {
     fn every_family() -> BTreeSet<u16> {
         let mut named = BTreeSet::new();
         let mut add = |v: Vec<Errno>| named.extend(v.into_iter().map(errno));
-        add(family!(TableError { EPERM => Refused, ENOENT => NotFound, EDEADLINE => Expired, }));
-        add(family!(SpawnError {
-            EPERM => Refused, EACCES => NoGrant, ENOENT => NoImage, EIO => Unreadable, EBUSY => Busy,
+        add(family!(TableError {
+            EPERM => Refused, ENOENT => NotFound, EDEADLINE => Expired, EACCES => Denied, EBADF => Closed,
         }));
-        add(family!(StopError { EPERM => Refused, ESRCH => NoTask, }));
-        add(family!(WaitError { EPERM => Pending, ECHILD => NotHeld, EINTR => Interrupted, }));
-        add(family!(SleepError { EPERM => Refused, }));
-        add(family!(SchedError { EPERM => Refused, EBUSY => Busy, EADMIT => Admission, }));
+        add(family!(DomainError { EPERM => Refused, ENOENT => NoProfile, EACCES => Denied, }));
+        add(family!(SpawnError { EPERM => Refused, EACCES => NoGrant, EBUSY => Busy, }));
+        add(family!(StopError { EPERM => Refused, ESRCH => NoTask, EAGAIN => Contained, EACCES => Denied, }));
+        add(family!(WaitError { EPERM => Pending, ECHILD => NotHeld, EINTR => Interrupted, EACCES => Denied, }));
+        add(family!(SleepError { EPERM => Refused, EACCES => Denied, }));
+        add(family!(SchedError { EPERM => Refused, EBUSY => Busy, EACCES => Denied, EAGAIN => Contained, }));
         add(family!(MemError {
-            EPERM => Refused, EACCES => Denied, EBUSY => Busy, EQUOTA => Quota, EPURGED => Purged,
+            EPERM => Refused, EACCES => Denied, EBUSY => Busy, EPURGED => Purged, EEXIST => Exists,
+            EBADF => Closed, EAGAIN => Contained,
         }));
         add(family!(FsError {
             EPERM => Refused, ENOENT => NotFound, EEXIST => Exists, ENOTDIR => NotDir, EISDIR => IsDir,
@@ -1383,7 +1385,7 @@ mod errors {
         }));
         add(family!(NetError {
             EPERM => Refused, EEOF => Eof, EAGAIN => WouldBlock, ETIMEDOUT => Timeout, EBUSY => Busy,
-            ENOTOWNER => NotOwner, EACCES => Denied, EAUTH => Auth, EREPLAY => Replay,
+            ENOTOWNER => NotOwner, EACCES => Denied, EAUTH => Auth, EREPLAY => Replay, EQUOTA => Quota,
         }));
         add(family!(IpcError {
             EPERM => Refused, EPEERDIED => PeerDied, EREVOKED => Revoked, ENOSENDERS => NoSenders,
@@ -1444,7 +1446,7 @@ mod errors {
                 assert!(size_of::<Result<u32, $f>>() <= 8, stringify!($f));
             )*};
         }
-        sizes!(TableError, SpawnError, StopError, WaitError, SleepError, SchedError, MemError, FsError,
+        sizes!(TableError, DomainError, SpawnError, StopError, WaitError, SleepError, SchedError, MemError, FsError,
                IoError, NetError, IpcError, RingError, PortError, DeviceError, ModuleError);
     }
 }
