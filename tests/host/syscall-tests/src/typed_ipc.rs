@@ -2084,7 +2084,9 @@ fn module_text_is_not_executable_between_the_freeze_and_the_commit() {
     let second = azos_mm::vmm::freeze_user_range(pt, va + page, va + 2 * page).expect("a second page freezes");
     second.abort();
     assert!(!azos_mm::vmm::user_exec_is_set(pt, va + page), "an aborted range was ever executable");
-    assert!(azos_mm::vmm::translate_user(pt, va + page, false).is_none(), "an aborted range is still mapped");
+    // Not `translate_user`: the mapping's record outlives the unmap, and that
+    // call commits a reserved page afresh (zeroed, never the hashed bytes).
+    assert!(azos_mm::vmm::translate_user_readable_nofault(pt, va + page).is_none(), "an aborted range is still mapped");
 }
 
 // ── Reclaim of named objects (ATTR_SWAPPABLE) ───────────────────────────────
