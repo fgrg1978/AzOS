@@ -6,9 +6,11 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
-# Kconfig ESTOP_INGRESS_ETH: the e-stop ingress's tap (estop_tap.rs), EtherType
-# 0x88B5 before ARP and IP.
+# Kconfig ESTOP_INGRESS_ETH / ESTOP_INGRESS_UDP: the e-stop ingress's taps
+# (estop_tap.rs): EtherType 0x88B5 before ARP and IP, the ingress port before
+# the socket table.
 estop-ingress-eth = []
+estop-ingress-udp = []
 # Gate canary: an empty queue answers 0 again, as an empty datagram does.
 # abitest's `udp: ...` checks must fail.
 udp-recv-zero-canary = []

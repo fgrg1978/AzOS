@@ -58,9 +58,10 @@ rc-failsafe-canary = []
 rc-stick-canary = []
 fence-arm-canary = []
 # Kconfig ESTOP_INGRESS: the e-stop ingress's enforcer (estop_in.rs); its
-# transports ESTOP_INGRESS_ETH and _UART.
+# transports ESTOP_INGRESS_ETH, _UDP and _UART.
 estop-ingress = ["azos_actuation/estop-ingress"]
 estop-ingress-eth = ["estop-ingress"]
+estop-ingress-udp = ["estop-ingress"]
 estop-ingress-uart = ["estop-ingress"]
 
 [dependencies]

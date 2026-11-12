@@ -1221,10 +1221,11 @@ effect-leases = ["effect-gate", "azos_actuation/effect-leases", "azos_topology/e
 effect-freshness = ["effect-gate", "azos_actuation/effect-freshness", "azos_topology/effect-freshness", "azos_rings/stamp"]
 # Kconfig ESTOP_INGRESS: the e-stop ingress (the AZES parser in crates/core/actuation
 # estop_ingress.rs, its enforcer in crates/domains/robot/safety-core estop_in.rs) and
-# its transports ESTOP_INGRESS_ETH (the stack's tap, azos_net estop_tap.rs) and _UART.
-# Off by default.
+# its transports ESTOP_INGRESS_ETH, _UDP (the stack's taps, azos_net estop_tap.rs) and
+# _UART. Off by default.
 estop-ingress = ["use-robot", "azos_actuation/estop-ingress", "azos_safety_core?/estop-ingress"]
 estop-ingress-eth = ["estop-ingress", "net", "azos_net/estop-ingress-eth", "azos_safety_core?/estop-ingress-eth"]
+estop-ingress-udp = ["estop-ingress", "net", "azos_net/estop-ingress-udp", "azos_safety_core?/estop-ingress-udp"]
 estop-ingress-uart = ["estop-ingress", "azos_safety_core?/estop-ingress-uart"]
 # Kconfig SOC_FRAMEWORKS: the clock, reset, regulator and power-domain managers
 # built from the device tree at boot (kernel/src/boot/soc.rs). Every change is

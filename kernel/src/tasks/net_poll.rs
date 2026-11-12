@@ -228,13 +228,14 @@ pub(crate) fn install_net_hooks() {
     // to the program's ring, and the queue the link peer's route leaves by is
     // never handed over.
     azos_net::nic_queue::set_hooks(azos_syscall::nicq::rx_sink, azos_syscall::nicq::rx_end, link_peer);
-    // Kconfig ESTOP_INGRESS_ETH: the e-stop ingress's frames, below ARP and
-    // IP, and its STATUS back out.
+    // Kconfig ESTOP_INGRESS_ETH / _UDP: the e-stop ingress's frames, below
+    // ARP and IP or before the socket table, and its STATUS back out.
+    #[cfg(any(feature = "estop-ingress-eth", feature = "estop-ingress-udp"))]
+    azos_net::estop_tap::set_receivers(azos_safety_core::estop_in::eth_rx, azos_safety_core::estop_in::udp_rx);
     #[cfg(feature = "estop-ingress-eth")]
-    {
-        azos_net::estop_tap::set_receiver(azos_safety_core::estop_in::eth_rx);
-        azos_safety_core::estop_in::set_eth_tx(estop_eth_tx);
-    }
+    azos_safety_core::estop_in::set_eth_tx(estop_eth_tx);
+    #[cfg(feature = "estop-ingress-udp")]
+    azos_safety_core::estop_in::set_udp_tx(estop_udp_tx);
 }
 
 /// The e-stop ingress's STATUS on Ethernet: to the last verified sender, else
@@ -243,6 +244,15 @@ pub(crate) fn install_net_hooks() {
 fn estop_eth_tx(to: Option<(u8, [u8; 6])>, frame: &[u8]) -> bool {
     let (ifindex, mac) = to.unwrap_or((azos_net::ip::PRIMARY_IF, azos_net::ethernet::MAC_BROADCAST));
     azos_net::estop_tap::send_eth(ifindex, &mac, frame)
+}
+
+/// The e-stop ingress's STATUS by UDP: to the last verified sender, else the
+/// broadcast address at the ingress port.
+#[cfg(feature = "estop-ingress-udp")]
+fn estop_udp_tx(to: Option<([u8; 4], u16)>, frame: &[u8]) -> bool {
+    let port = azos_net::udp::ESTOP_INGRESS_PORT;
+    let (ip, dst_port) = to.unwrap_or(([255; 4], port));
+    azos_net::estop_tap::send_udp(port, &ip, dst_port, frame)
 }
 
 /// The node's link peer, for `azos_net::nic_queue`: the companion the behaviour

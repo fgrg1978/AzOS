@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The e-stop ingress (Kconfig `ESTOP_INGRESS`): AZES frames from the raw
-//! Ethernet tap and the UART line, judged by
+//! Ethernet tap, the UDP port and the UART line, judged by
 //! `azos_actuation::estop_ingress` in an enforcer of the robot extension, at
 //! the enforcement task's real-time priority and with no TCP in the path.
 //!
-//! The transports only copy whole frames into one fixed ring ([`eth_rx`])
-//! or, for the line, the bytes into the assembler; each pass
+//! The transports only copy whole frames into one fixed ring ([`eth_rx`],
+//! [`udp_rx`]) or, for the line, the bytes into the assembler; each pass
 //! judges what is there, STOP frames first, and acts after its locks are
 //! dropped: `latch_and_stop` takes locks of its own. A verified STOP latches;
 //! a RELEASE candidate goes to the operator's signed release, at most one per
@@ -35,6 +35,7 @@ pub static INGRESS_ENFORCER: azos_ext_api::Enforcer = azos_ext_api::Enforcer {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Src {
     Eth { ifindex: u8, mac: [u8; 6] },
+    Udp { ip: [u8; 4], port: u16 },
     Uart,
 }
 
@@ -43,6 +44,7 @@ impl Src {
     const fn transport(self) -> u32 {
         match self {
             Src::Eth { .. } => 1,
+            Src::Udp { .. } => 2,
             Src::Uart => 3,
         }
     }
@@ -62,19 +64,37 @@ pub fn eth_rx(ifindex: u8, src: &[u8; 6], payload: &[u8]) {
     push(Src::Eth { ifindex, mac: *src }, payload);
 }
 
+/// The UDP port's receiver (`azos_net::estop_tap`).
+pub fn udp_rx(src_ip: &[u8; 4], src_port: u16, payload: &[u8]) {
+    push(Src::Udp { ip: *src_ip, port: src_port }, payload);
+}
+
 /// Send one STATUS frame on Ethernet: `None` is the primary interface's broadcast.
 #[cfg(feature = "estop-ingress-eth")]
 pub type EthTx = fn(to: Option<(u8, [u8; 6])>, frame: &[u8]) -> bool;
+/// Send one STATUS frame by UDP: `None` is 255.255.255.255 at the ingress port.
+#[cfg(feature = "estop-ingress-udp")]
+pub type UdpTx = fn(to: Option<([u8; 4], u16)>, frame: &[u8]) -> bool;
 
 #[cfg(feature = "estop-ingress-eth")]
 azos_common::ro_hook! {
     static ETH_TX: EthTx;
+}
+#[cfg(feature = "estop-ingress-udp")]
+azos_common::ro_hook! {
+    static UDP_TX: UdpTx;
 }
 
 /// The kernel's way out for STATUS on Ethernet (boot, with the stack's hooks).
 #[cfg(feature = "estop-ingress-eth")]
 pub fn set_eth_tx(f: EthTx) {
     ETH_TX.set(f);
+}
+
+/// The kernel's way out for STATUS by UDP (boot, with the stack's hooks).
+#[cfg(feature = "estop-ingress-udp")]
+pub fn set_udp_tx(f: UdpTx) {
+    UDP_TX.set(f);
 }
 
 struct State {
@@ -86,6 +106,7 @@ struct State {
     next_status: u64,
     latched: bool,
     eth_peer: Option<(u8, [u8; 6])>,
+    udp_peer: Option<([u8; 4], u16)>,
     #[cfg(feature = "estop-ingress-uart")]
     line: az::Assembler,
 }
@@ -98,6 +119,7 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     next_status: 0,
     latched: false,
     eth_peer: None,
+    udp_peer: None,
     #[cfg(feature = "estop-ingress-uart")]
     line: az::Assembler::new(),
 });
@@ -170,6 +192,7 @@ impl State {
     fn verified_from(&mut self, src: Src) {
         match src {
             Src::Eth { ifindex, mac } => self.eth_peer = Some((ifindex, mac)),
+            Src::Udp { ip, port } => self.udp_peer = Some((ip, port)),
             Src::Uart => {}
         }
     }
@@ -265,7 +288,7 @@ fn tick(now: u64) {
     let view = View { arming: word >> 1, nonce_floor: azos_actuation::estop::release_nonce_floor() };
     let mut out = Out::new();
     let mut status: Option<[u8; az::SHORT_LEN]> = None;
-    let mut peer = None;
+    let mut peers = (None, None);
     {
         let mut st = STATE.lock();
         if st.ingress.is_none() {
@@ -305,13 +328,13 @@ fn tick(now: u64) {
                 status = st.ingress.as_mut().map(|i| i.status(word >> 1, flags));
                 st.latched = latched;
                 st.next_status = now + ticks(1000 / STATUS_HZ);
-                peer = st.eth_peer;
+                peers = (st.eth_peer, st.udp_peer);
             }
         }
     }
     act(&out, word);
     if let Some(frame) = status {
-        send_status(&frame, peer);
+        send_status(&frame, peers);
     }
 }
 
@@ -353,10 +376,14 @@ fn act(out: &Out, seen: u32) {
 }
 
 #[allow(unused_variables)]
-fn send_status(frame: &[u8; az::SHORT_LEN], peer: Option<(u8, [u8; 6])>) {
+fn send_status(frame: &[u8; az::SHORT_LEN], peers: (Option<(u8, [u8; 6])>, Option<([u8; 4], u16)>)) {
     #[cfg(feature = "estop-ingress-eth")]
     if let Some(f) = ETH_TX.get() {
-        let _ = f(peer, frame);
+        let _ = f(peers.0, frame);
+    }
+    #[cfg(feature = "estop-ingress-udp")]
+    if let Some(f) = UDP_TX.get() {
+        let _ = f(peers.1, frame);
     }
     #[cfg(feature = "estop-ingress-uart")]
     if azos_drv_bus::uart_bridge::bridge_is_ready() {

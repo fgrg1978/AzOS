@@ -10,6 +10,9 @@ description = "Host-side tests for crates/net/stack: TCP, UDP, IP, ARP, IGMP, DH
 
 # Gate canary (crates/net/stack): the egress gate is never asked.
 [features]
+# Kconfig ESTOP_INGRESS_UDP (udp.rs): never on here, so the e-stop ingress's
+# port is an ordinary one in this suite.
+estop-ingress-udp = []
 envelope-egress-canary = []
 # Gate canary (crates/net/stack): no record that the egress gate was unset.
 egress-gate-unset-silent-canary = []

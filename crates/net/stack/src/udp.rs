@@ -487,9 +487,18 @@ pub fn close(sock: i32) {
 /// port some socket owns would otherwise be taken by the resolver's intercept
 /// in `dispatch`, and that socket's traffic with it.
 pub fn port_bound(port: u16) -> bool {
+    #[cfg(feature = "estop-ingress-udp")]
+    if port == ESTOP_INGRESS_PORT {
+        return true;
+    }
     let t = UDP_SOCKETS.lock();
     t.socks.iter().any(|s| s.bound && s.local_port == port)
 }
+
+/// The e-stop ingress's port (Kconfig `ESTOP_INGRESS_UDP_PORT`): taken by the
+/// ingress before the socket table, and never a DNS query's source port.
+#[cfg(feature = "estop-ingress-udp")]
+pub const ESTOP_INGRESS_PORT: u16 = azos_limits::ESTOP_INGRESS_UDP_PORT as u16;
 
 /// NTP client source port — intercept NTP responses before socket dispatch.
 /// Crate-visible so the DNS resolver never picks it as a query's source port.
@@ -569,6 +578,12 @@ fn dispatch(src_ip: &[u8; 4], seg: &[u8]) {
 
     if dst_port == NTP_CLIENT_PORT {
         super::ntp::handle_response(src_ip, src_port, payload);
+        return;
+    }
+
+    #[cfg(feature = "estop-ingress-udp")]
+    if dst_port == ESTOP_INGRESS_PORT {
+        super::estop_tap::udp_rx(src_ip, src_port, payload);
         return;
     }
 

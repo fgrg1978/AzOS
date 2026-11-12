@@ -15,7 +15,7 @@ pub mod filter;
 pub mod ipv6;
 pub mod igmp;
 pub mod udp;
-#[cfg(feature = "estop-ingress-eth")]
+#[cfg(any(feature = "estop-ingress-eth", feature = "estop-ingress-udp"))]
 pub mod estop_tap;
 // Pure sequence arithmetic, split out of tcp.rs so a host suite can reach it.
 pub mod seq;
