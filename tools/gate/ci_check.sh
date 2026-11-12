@@ -12682,6 +12682,21 @@ host_job host_canary_row "proof: warrant arming bounded canary" latch-proof esto
 # requires exactly the named test to fail: if it passes, the test above
 # proves nothing. vdso-write-canary: mprotect(RW) makes the shared vDSO frame
 # writable (syscall-tests mmap_guards).
+# host_feature_row <label> <suite> <feature> <test filter>: the suite built with a
+# Kconfig-owned feature on (a target dir of its own), the tests the filter names
+# pass; the suite's own row builds the feature off.
+host_feature_row() {
+    local label="$1" suite="$2" feat="$3" filter="$4" out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-feat" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feat" -- "$filter"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "      $suite --features $feat: $filter did not pass"
+        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
 host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <feature> <test fn> [extra cargo test flag]
     local label="$1" suite="$2" feat="$3" test="$4" out dir
     ci_tier_skips "$label" && return 0
@@ -14886,6 +14901,21 @@ host_job host_canary_row "topology: record objects rows canary" topology-tests r
 # version byte takes a layout it cannot read (provenance-version-skip-canary).
 host_job host_canary_row "decisions: provenance version canary" decisions-tests provenance-version-skip-canary \
     receipt_decoder_refuses_another_version_and_reserved_bytes
+# RECEIPT_PROVENANCE on and off: the authority, signer and site a caller names
+# are captured with the symbol on (receipt-authority-skip-canary: the setter
+# stores nothing) and left clear with it off (receipt-provenance-leak-canary:
+# stored anyway); the image and row a caller names always reach the journal
+# (receipt-builder-drops-origin-canary), and the wrappers of the builder write
+# what it writes (receipt-wrapper-diverges-canary).
+host_job host_feature_row "decisions: receipt provenance on" decisions-tests receipt-provenance receipt_
+host_job host_canary_row "decisions: receipt authority canary" decisions-tests receipt-provenance,receipt-authority-skip-canary \
+    receipt_provenance_on_captures_authority_signer_and_site
+host_job host_canary_row "decisions: receipt provenance off canary" decisions-tests receipt-provenance-leak-canary \
+    receipt_provenance_off_leaves_authority_signer_and_site_clear
+host_job host_canary_row "decisions: receipt builder origin canary" decisions-tests receipt-builder-drops-origin-canary \
+    receipt_builder_keeps_the_image_and_the_row
+host_job host_canary_row "decisions: receipt wrapper canary" decisions-tests receipt-wrapper-diverges-canary \
+    receipt_wrappers_write_what_the_builder_writes
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back

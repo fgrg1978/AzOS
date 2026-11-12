@@ -272,8 +272,8 @@ fn sec_admit(class: SecClass, subject: u32, dest: Option<u64>) -> SecAdmit {
 /// rate cap; what the cap holds back is counted by class, and the sealer
 /// declares it in the chain.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn copy(class: SecClass, rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64; 3], seq: u64, origin: Origin) {
+pub(super) fn copy(class: SecClass, r: &Receipt, n: [u64; 3], seq: u64) {
+    let Receipt { rule, verdict, subject, bucket, .. } = *r;
     let Some(w) = azos_records::writer(azos_records::SOURCE_SECURITY) else { return };
     let dest = (rule == Rule::EnvelopeEgress && verdict == Verdict::Admit).then_some(n[0]);
     match sec_admit(class, bucket, dest) {
@@ -291,8 +291,8 @@ pub(super) fn copy(class: SecClass, rule: Rule, verdict: Verdict, subject: u32, 
         verdict: verdict as u8,
         class,
         n,
-        image_hash_prefix: origin.image_hash_prefix,
-        topology_row_id: origin.topology_row_id,
+        image_hash_prefix: r.image,
+        topology_row_id: r.row,
     };
     let h = azos_records::Head {
         ts: clock_now(),

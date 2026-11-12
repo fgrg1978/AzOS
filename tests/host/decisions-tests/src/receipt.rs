@@ -5,8 +5,8 @@
 // captured looks like. The offsets are written out here, apart from the
 // crate's own constants, so a change to either side goes red.
 
-use azos_decision::{Cite, ProvError, ProvenanceRecord, PROVENANCE_SIZE, PROVENANCE_VERSION, PROVENANCE_WORDS};
-use azos_decision::{PRESENT_AUTHORITY, PRESENT_CLOCK, PRESENT_IMAGE, PRESENT_ROW, PRESENT_SITE, PRESENT_SLACK};
+use azos_decision::{Cite, ProvError, PRESENT_ROW, ProvenanceRecord, PROVENANCE_SIZE, PROVENANCE_VERSION, PROVENANCE_WORDS};
+use azos_decision::{PRESENT_AUTHORITY, PRESENT_CLOCK, PRESENT_IMAGE, PRESENT_SITE, PRESENT_SLACK};
 use core::mem::offset_of;
 
 fn le64(b: &[u8], at: usize) -> u64 {
@@ -147,4 +147,88 @@ fn receipt_setters_mark_their_group() {
     let want = PRESENT_CLOCK | PRESENT_SLACK | PRESENT_AUTHORITY | PRESENT_ROW | PRESENT_IMAGE | PRESENT_SITE;
     assert_eq!(p.present, want);
     assert_eq!((p.warrant, p.parent, p.topology_row_id, p.signer, p.site), (3, 4, 5, 6, 9));
+}
+
+// ── the builder ─────────────────────────────────────────────────────────────
+
+use azos_decision::{Receipt, Rule, Verdict};
+use std::sync::Mutex;
+
+/// The decision crate's statics are the process's: one writer at a time.
+static GUARD: Mutex<()> = Mutex::new(());
+fn guard() -> std::sync::MutexGuard<'static, ()> {
+    GUARD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn held(id: u64) -> ProvenanceRecord {
+    assert_ne!(id, 0, "a refusal is a receipt");
+    azos_decision::lookup(id).expect("the refusal is in the journal")
+}
+
+/// What two writes of one decision must share: everything but the id and the
+/// clock.
+fn same_decision(mut p: ProvenanceRecord) -> ProvenanceRecord {
+    p.seq = 0;
+    p.set_clock(0);
+    p.clock_ns = 0;
+    p.present &= !PRESENT_CLOCK;
+    p
+}
+
+/// `record`, `record_receipt` and `record_keyed` are the builder: the record
+/// each leaves is the one `Receipt::new(..).write()` leaves. **Canary**
+/// (`receipt-wrapper-diverges-canary`): `record_keyed` names an image.
+#[test]
+fn receipt_wrappers_write_what_the_builder_writes() {
+    let _g = guard();
+    let (rule, verdict, subject, n) = (Rule::DeadlineAdmission, Verdict::Refuse, 6100, [1, 2, 3]);
+    let via_builder = same_decision(held(Receipt::new(rule, verdict, subject, n).write()));
+    azos_decision::record(rule, verdict, subject, n);
+    let via_record = same_decision(held(azos_decision::total()));
+    let via_receipt = same_decision(held(azos_decision::record_receipt(rule, verdict, subject, n)));
+    let via_keyed = same_decision(held(azos_decision::record_keyed(rule, verdict, subject, subject, n)));
+    assert_eq!(via_record, via_builder);
+    assert_eq!(via_receipt, via_builder);
+    assert_eq!(via_keyed, via_builder);
+}
+
+/// The image prefix and the row a caller names reach the journal with their
+/// bits; a placement names its own row. **Canary**
+/// (`receipt-builder-drops-origin-canary`): the setters store nothing.
+#[test]
+fn receipt_builder_keeps_the_image_and_the_row() {
+    let _g = guard();
+    let p = held(Receipt::new(Rule::PackageInstall, Verdict::Refuse, 0, [0, 2, 3]).row(12, 0).image(0x1122_3344_5566_7788).write());
+    assert_eq!((p.topology_row_id, p.image_hash_prefix), (12, 0x1122_3344_5566_7788));
+    assert_eq!(p.present & (PRESENT_ROW | PRESENT_IMAGE), PRESENT_ROW | PRESENT_IMAGE);
+    let bare = held(Receipt::new(Rule::PackageInstall, Verdict::Refuse, 0, [0, 2, 3]).write());
+    assert_eq!(bare.present & (PRESENT_ROW | PRESENT_IMAGE), 0, "a group the caller did not name is not captured");
+}
+
+/// RECEIPT_PROVENANCE on: the authority, the signer and the site a caller
+/// names are captured, with their bits. **Canary**
+/// (`receipt-authority-skip-canary`): the authority setter stores nothing.
+#[cfg(feature = "receipt-provenance")]
+#[test]
+fn receipt_provenance_on_captures_authority_signer_and_site() {
+    let _g = guard();
+    let id = Receipt::new(Rule::EffectDeadline, Verdict::Refuse, 7, [1, 2, 3]).authority(0xAA, 0xBB).row(4, 2).site(3).write();
+    let p = held(id);
+    assert_eq!((p.warrant, p.parent, p.topology_row_id, p.signer, p.site), (0xAA, 0xBB, 4, 2, 3));
+    assert_eq!(p.present & (PRESENT_AUTHORITY | PRESENT_ROW | PRESENT_SITE), PRESENT_AUTHORITY | PRESENT_ROW | PRESENT_SITE);
+}
+
+/// RECEIPT_PROVENANCE off: the same calls leave the authority, the signer and
+/// the site at 0 with their bits clear (the row, which is not behind the
+/// symbol, stays). **Canary** (`receipt-provenance-leak-canary`): the setters
+/// store anyway.
+#[cfg(not(feature = "receipt-provenance"))]
+#[test]
+fn receipt_provenance_off_leaves_authority_signer_and_site_clear() {
+    let _g = guard();
+    let id = Receipt::new(Rule::EffectDeadline, Verdict::Refuse, 7, [1, 2, 3]).authority(0xAA, 0xBB).row(4, 2).site(3).write();
+    let p = held(id);
+    assert_eq!((p.warrant, p.parent, p.signer, p.site), (0, 0, 0, 0));
+    assert_eq!(p.present & (PRESENT_AUTHORITY | PRESENT_SITE), 0);
+    assert_eq!((p.topology_row_id, p.present & PRESENT_ROW), (4, PRESENT_ROW));
 }

@@ -33,6 +33,12 @@ seclog = ["dep:azos_records", "dep:azos_limits"]
 canary-no-security-copy = ["azos_decision/canary-no-security-copy"]
 canary-keyed-origin = ["azos_decision/canary-keyed-origin"]
 provenance-version-skip-canary = ["azos_decision/provenance-version-skip-canary"]
+# Kconfig RECEIPT_PROVENANCE on (gate row `decisions(receipt on)`).
+receipt-provenance = ["azos_decision/receipt-provenance"]
+receipt-builder-drops-origin-canary = ["azos_decision/receipt-builder-drops-origin-canary"]
+receipt-provenance-leak-canary = ["azos_decision/receipt-provenance-leak-canary"]
+receipt-authority-skip-canary = ["azos_decision/receipt-authority-skip-canary"]
+receipt-wrapper-diverges-canary = ["azos_decision/receipt-wrapper-diverges-canary"]
 canary-global-security-bucket = ["azos_decision/canary-global-security-bucket"]
 compact-saturate-canary = ["azos_decision/compact-saturate-canary"]
 # Host canary (decisions-tests), never in a real build: the compact receipt drops

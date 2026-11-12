@@ -108,6 +108,16 @@ pub const ON: bool = cfg!(feature = "on");
 /// The durable refusal sink is built in (Kconfig `DECISION_REFUSALS_DURABLE`).
 pub const DURABLE: bool = cfg!(feature = "durable");
 
+/// The authority, signer and site of a decision are captured
+/// (Kconfig `RECEIPT_PROVENANCE`); with it off the [`Receipt`] setters of those
+/// fields compile to nothing and their bytes and `present` bits stay 0.
+pub const PROVENANCE: bool = cfg!(feature = "receipt-provenance");
+
+/// Host canaries (decisions-tests): the off build stores the groups anyway;
+/// the authority setter stores nothing with the symbol on.
+const STORE_ALWAYS: bool = cfg!(feature = "receipt-provenance-leak-canary");
+const AUTHORITY_SKIPPED: bool = cfg!(feature = "receipt-authority-skip-canary");
+
 /// Ring depth (Kconfig `DECISION_RECORDS_ENTRIES`, rounded up to a power of
 /// two, as `azos_records` lays the ring out).
 pub const ENTRIES: usize = (azos_limits::DECISION_RECORDS_ENTRIES as usize).next_power_of_two();
@@ -477,14 +487,8 @@ pub const LIMITED_BY_WINDOW: u64 = u64::MAX - 1;
 /// Write the report that a task's bound held back `count` records of the class
 /// `kind_code` in a window ([`LIMITED_BY_WINDOW`]).
 pub fn report_window_suppressed(kind_code: u8, count: u32) {
-    record_full(
-        Rule::RefusalLimited,
-        Verdict::Refuse,
-        kind_code as u32,
-        kind_code as u32,
-        [Rule::CapDenial as u64, count as u64, LIMITED_BY_WINDOW],
-        Origin::default(),
-    );
+    Receipt::new(Rule::RefusalLimited, Verdict::Refuse, kind_code as u32, [Rule::CapDenial as u64, count as u64, LIMITED_BY_WINDOW])
+        .write();
 }
 
 /// [`Rule::is_safety`] for a rule's code in a record.
@@ -502,9 +506,7 @@ pub const LIMITED_BY_RECORDER: u64 = u64::MAX;
 /// of the rule with index `rule`: a [`Rule::RefusalLimited`] record like the
 /// bucket's, with [`LIMITED_BY_RECORDER`] in its third number.
 pub fn report_recorder_loss(rule: u8, count: u32) {
-    record_full(
-        Rule::RefusalLimited, Verdict::Refuse, 0, 0, [rule as u64, count as u64, LIMITED_BY_RECORDER], Origin::default(),
-    );
+    Receipt::new(Rule::RefusalLimited, Verdict::Refuse, 0, [rule as u64, count as u64, LIMITED_BY_RECORDER]).write();
 }
 
 impl Rule {
@@ -1824,7 +1826,7 @@ fn paced_admit(rule: Rule, bucket: u32) -> Option<u32> {
 /// Write the report of drops: `held` records of `rule` from the Domain `key`.
 #[inline(never)]
 fn report_limited(key: u32, rule: u8, held: u32, started: bool) {
-    record_full(Rule::RefusalLimited, Verdict::Refuse, key, key, [rule as u64, held as u64, started as u64], Origin::default());
+    Receipt::new(Rule::RefusalLimited, Verdict::Refuse, key, [rule as u64, held as u64, started as u64]).write();
 }
 
 /// Report the drops of every (Domain, rule) pair that dropped and has been
@@ -1946,48 +1948,149 @@ pub fn record_receipt(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -
 /// as before the bucket, and are neither limited nor overwritten.
 #[inline(always)]
 pub fn record_keyed(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64; 3]) -> u64 {
-    record_full(rule, verdict, subject, bucket, n, Origin::default())
+    let r = Receipt::new(rule, verdict, subject, n).bucket(bucket);
+    if cfg!(feature = "receipt-wrapper-diverges-canary") {
+        return r.image(1).write();
+    }
+    r.write()
 }
 
-/// [`record_keyed`] with the subject's [`Origin`]: the SSH server's report of
-/// a login names the `[login.NAME]` row of the user it is about.
+/// [`record_keyed`] with the subject's topology row: the SSH server's report
+/// of a login names the `[login.NAME]` row of the user it is about.
 #[inline(always)]
-pub fn record_keyed_with(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64; 3], origin: Origin) -> u64 {
-    let origin = if cfg!(feature = "canary-keyed-origin") { Origin::default() } else { origin };
-    record_full(rule, verdict, subject, bucket, n, origin)
+pub fn record_keyed_with(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64; 3], topology_row_id: u32) -> u64 {
+    let row = if cfg!(feature = "canary-keyed-origin") { 0 } else { topology_row_id };
+    Receipt::new(rule, verdict, subject, n).bucket(bucket).row(row, 0).write()
 }
 
-/// What a caller knows of a decision's subject beyond its number: the
-/// topology row it is about (1-based, 0 for none) and the first 8 bytes of
-/// its image's hash (0 for none), the [`ProvenanceRecord`] fields the
-/// journal and the durable sink keep.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct Origin {
-    pub topology_row_id: u32,
-    pub image_hash_prefix: u64,
-    /// The decision's margin ([`Slack::of`]); [`Slack::NONE`] is none.
-    pub slack: Slack,
-}
-
-/// [`record_keyed`] with the decision's [`Slack`]: the durable full form
-/// keeps it. A site passes `Slack::of(..)`, which is none in a build without
-/// Kconfig `DECISION_SLACK`.
+/// [`record_keyed`] with the decision's [`Slack`] ([`Receipt::slack`]).
 #[inline(always)]
 pub fn record_slack(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64; 3], slack: Slack) -> u64 {
-    record_full(rule, verdict, subject, bucket, n, Origin { slack, ..Origin::default() })
+    Receipt::new(rule, verdict, subject, n).bucket(bucket).slack(slack).write()
 }
 
-/// [`record`] with the subject's [`Origin`]: a package install names the
-/// package (its id's prefix) and the first row it adds, and the receipt
-/// keeps both.
-#[inline(always)]
-pub fn record_with(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3], origin: Origin) -> u64 {
-    record_full(rule, verdict, subject, subject, n, origin)
+/// One decision on its way to the ring, the journal and the sink: what
+/// [`record`] and its relatives take, plus what the caller knows of the
+/// subject beyond its number. Built with the setters and written once with
+/// [`Receipt::write`]; the setters of a group a build leaves out fold away, so
+/// an off build compiles to the call it made before.
+///
+/// | setter | group (`present` bit) | built in when |
+/// |---|---|---|
+/// | [`Receipt::bucket`] | none: the durable bucket's key | always |
+/// | [`Receipt::image`] | image | always |
+/// | [`Receipt::row`] | row (`signer` too) | the row always, the signer with [`PROVENANCE`] |
+/// | [`Receipt::authority`] | authority | [`PROVENANCE`] |
+/// | [`Receipt::site`] | site | [`PROVENANCE`] |
+/// | [`Receipt::slack`] | slack | Kconfig `DECISION_SLACK` ([`Slack::of`]) |
+#[derive(Clone, Copy)]
+#[must_use = "a receipt is written by `write`"]
+pub struct Receipt {
+    rule: Rule,
+    verdict: Verdict,
+    subject: u32,
+    bucket: u32,
+    n: [u64; 3],
+    row: u32,
+    signer: u16,
+    image: u64,
+    warrant: u64,
+    parent: u64,
+    authority: bool,
+    site: u8,
+    slack: Slack,
+}
+
+impl Receipt {
+    #[inline(always)]
+    pub const fn new(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> Self {
+        Self {
+            rule,
+            verdict,
+            subject,
+            bucket: subject,
+            n,
+            row: 0,
+            signer: 0,
+            image: 0,
+            warrant: 0,
+            parent: 0,
+            authority: false,
+            site: 0,
+            slack: Slack::NONE,
+        }
+    }
+
+    /// The durable bucket's key, when it is not the subject: the subject's
+    /// Domain.
+    #[inline(always)]
+    pub const fn bucket(mut self, key: u32) -> Self {
+        self.bucket = key;
+        self
+    }
+
+    /// The first 8 bytes of the subject's image hash (0 for none).
+    #[inline(always)]
+    pub const fn image(mut self, prefix: u64) -> Self {
+        if !cfg!(feature = "receipt-builder-drops-origin-canary") {
+            self.image = prefix;
+        }
+        self
+    }
+
+    /// The topology row the decision is about (1-based, 0 for none) and the
+    /// 1-based signer that signed it (0 for none).
+    #[inline(always)]
+    pub const fn row(mut self, topology_row_id: u32, signer: u16) -> Self {
+        if !cfg!(feature = "receipt-builder-drops-origin-canary") {
+            self.row = topology_row_id;
+        }
+        if PROVENANCE || STORE_ALWAYS {
+            self.signer = signer;
+        }
+        self
+    }
+
+    /// The capability the decision was about and the one it was derived from,
+    /// as [`warrant_ref`] (`parent` 0 for a root).
+    #[inline(always)]
+    pub const fn authority(mut self, warrant: u64, parent: u64) -> Self {
+        if (PROVENANCE && !AUTHORITY_SKIPPED) || STORE_ALWAYS {
+            self.warrant = warrant;
+            self.parent = parent;
+            self.authority = true;
+        }
+        self
+    }
+
+    /// Which writer of the rule this is (1-based, 0 for none).
+    #[inline(always)]
+    pub const fn site(mut self, site: u8) -> Self {
+        if PROVENANCE || STORE_ALWAYS {
+            self.site = site;
+        }
+        self
+    }
+
+    /// The decision's margin: a site passes [`Slack::of`], which is
+    /// [`Slack::NONE`] in a build without Kconfig `DECISION_SLACK`.
+    #[inline(always)]
+    pub const fn slack(mut self, slack: Slack) -> Self {
+        self.slack = slack;
+        self
+    }
+
+    /// Write the decision; its id (0 when it was stored nowhere), see
+    /// [`record_receipt`].
+    #[inline(always)]
+    pub fn write(self) -> u64 {
+        record_full(self)
+    }
 }
 
 #[inline(always)]
-fn record_full(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64; 3], origin: Origin) -> u64 {
-    let mut n = n;
+fn record_full(r: Receipt) -> u64 {
+    let Receipt { rule, verdict, subject, bucket, mut n, .. } = r;
     // A refusal is always a receipt, but for the rules a task can raise once
     // per syscall (`Rule::caller_paced`), which pass the per-Domain bucket. A
     // driver's move is a receipt too: it changes which host holds a device's
@@ -2029,7 +2132,7 @@ fn record_full(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64;
     // is stored.
     let seq = if ON { write(rule, verdict, subject, n) } else if to_sink { claim() } else { 0 };
     if to_sink {
-        durable(rule, verdict, subject, n, seq, origin);
+        durable(&r, n, seq);
     }
     // A paced rule's record the bucket held back is not copied either: the
     // bucket's own `RefusalLimited` report is, so a flood of denials cannot
@@ -2037,7 +2140,7 @@ fn record_full(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64;
     #[cfg(feature = "security")]
     if azos_records::SECURITY && !held && !cfg!(feature = "canary-no-security-copy") {
         if let Some(class) = rule.security_class(n[0]) {
-            security::copy(class, rule, verdict, subject, bucket, n, seq, origin);
+            security::copy(class, &r, n, seq);
         }
     }
     #[cfg(not(feature = "security"))]
@@ -2049,24 +2152,33 @@ fn record_full(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64;
 }
 
 #[inline(never)]
-fn durable(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3], seq: u64, origin: Origin) {
-    // The fields no call site has a source for yet stay 0 (see `prov`).
-    let mut p = ProvenanceRecord::new(rule as u8, verdict as u8, subject, n);
+fn durable(r: &Receipt, n: [u64; 3], seq: u64) {
+    let mut p = ProvenanceRecord::new(r.rule as u8, r.verdict as u8, r.subject, n);
     p.seq = seq;
-    p.topology_row_id = origin.topology_row_id;
-    p.image_hash_prefix = origin.image_hash_prefix;
-    if origin.slack.unit != 0 && !cfg!(feature = "canary-slack-dropped") {
-        p.set_slack(origin.slack.unit, origin.slack.margin);
+    if r.row != 0 || r.signer != 0 {
+        p.set_row(r.row, r.signer);
+    }
+    if r.image != 0 {
+        p.set_image(r.image);
+    }
+    if r.authority {
+        p.set_authority(r.warrant, r.parent);
+    }
+    if r.site != 0 {
+        p.set_site(r.site);
+    }
+    if r.slack.unit != 0 && !cfg!(feature = "canary-slack-dropped") {
+        p.set_slack(r.slack.unit, r.slack.margin);
     }
     // A placement's subject is its topology row's index; the wire's row ids
     // are 1-based (`ProvenanceRecord::topology_row_id`).
-    if rule == Rule::Placement {
-        p.topology_row_id = subject.wrapping_add(1);
+    if r.rule == Rule::Placement {
+        p.set_row(r.subject.wrapping_add(1), 0);
     }
     // Kept in full, before the sink: the journal is what `lookup` and `query`
     // read when the ring is not built, and it does not wait for the recorder.
     if seq != 0 {
-        p.clock_ns = ticks_to_tai_ns(clock_now());
+        p.set_clock(ticks_to_tai_ns(clock_now()));
         journal::store(&p);
     }
     if let Some(f) = SINK.get() {

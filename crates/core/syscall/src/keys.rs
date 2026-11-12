@@ -965,8 +965,7 @@ pub(crate) fn report_in(
     // already gone, which no live Domain is).
     let domain = azos_sched::idx_for_tid(tid)
         .map_or(azos_sched::domain::NONE, |i| azos_sched::domain::root_of(azos_sched::task_domain(i)));
-    let origin = azos_decision::Origin { topology_row_id: owner, image_hash_prefix: 0, ..Default::default() };
-    azos_decision::record_keyed_with(Rule::Login, verdict, tid, domain, [method, u64::from(attempt), reason], origin);
+    azos_decision::record_keyed_with(Rule::Login, verdict, tid, domain, [method, u64::from(attempt), reason], owner);
     if unlisted {
         return Out::err(outcome::DENIED);
     }

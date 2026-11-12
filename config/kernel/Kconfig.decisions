@@ -103,6 +103,32 @@ config DECISION_SLACK
       every number whole, so the slack is recomputed). Off in every preset: it
       costs one saturating subtraction per refusal, and nothing on an
       admission. Maps to the kernel cargo feature `decision-slack`.
+config RECEIPT_PROVENANCE
+    # cargo-feature: receipt-provenance
+    bool "Decision receipts: who held the authority, which row signed, which writer"
+    depends on DECISION_REFUSALS_DURABLE
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
+    default n
+    help
+      A durable decision record (the full form, crates/core/decision `prov`)
+      names the capability the decision was about and the one it was derived
+      from (`warrant`, `parent`), the signer of the topology row it ran under
+      (`signer`) and which writer of the rule wrote it (`site`), at the sites
+      that have those values, and says which of them it captured (`present`).
+      `why <id>` prints them. Off: the setters compile to nothing, the bytes
+      are 0 and the `present` bits clear; the layout (152 bytes, version 2)
+      does not change, so there is one decoder.
+
+      On in the robot, industrial and automotive presets: a refusal there
+      gates a physical effect, and the person asked why needs to know whose
+      authority was refused and under which signed row, not only which rule
+      said no. Off everywhere else: the stores are loads of values the refusal
+      path already holds, but only a deployment that reads them should pay for
+      them.
+
+      Cost: a few loads and stores on a refusal's durable path (never on the
+      issue path of an effect), no allocation, no extra recorder record in
+      this symbol alone. Maps to the kernel cargo feature `receipt-provenance`.
 
 config DECISION_DENY_DURABLE_PER_SEC
     int "Explainable decision records: durable caller-paced records per second, per Domain and rule"

@@ -530,8 +530,7 @@ mod tests {
     #[test]
     fn a_package_refusal_keeps_its_image_and_row() {
         let _g = guard();
-        let origin = azos_decision::Origin { topology_row_id: 12, image_hash_prefix: 0x1122_3344_5566_7788 };
-        let id = azos_decision::record_with(Rule::PackageInstall, Verdict::Refuse, 0, [0, 2, 3], origin);
+        let id = azos_decision::Receipt::new(Rule::PackageInstall, Verdict::Refuse, 0, [0, 2, 3]).row(12, 0).image(0x1122_3344_5566_7788).write();
         assert_ne!(id, 0, "a refusal is a receipt");
         let p = azos_decision::lookup(id).expect("the refusal is in the journal");
         assert_eq!((p.rule, p.topology_row_id, p.image_hash_prefix, p.n), (Rule::PackageInstall as u8, 12, 0x1122_3344_5566_7788, [0, 2, 3]));
@@ -544,8 +543,7 @@ mod tests {
     #[test]
     fn a_keyed_login_record_keeps_the_users_row() {
         let _g = guard();
-        let origin = azos_decision::Origin { topology_row_id: 2, image_hash_prefix: 0, ..Default::default() };
-        let id = azos_decision::record_keyed_with(Rule::Login, Verdict::Refuse, 9, 9, [6, 0, 3], origin);
+        let id = azos_decision::record_keyed_with(Rule::Login, Verdict::Refuse, 9, 9, [6, 0, 3], 2);
         assert_ne!(id, 0, "a login record is always kept");
         let p = azos_decision::lookup(id).expect("the record is in the journal");
         assert_eq!((p.rule, p.subject, p.topology_row_id, p.n), (Rule::Login as u8, 9, 2, [6, 0, 3]));

@@ -31,13 +31,27 @@ decision-slack = []
 canary-slack-dropped = []
 # Host canary (decisions-tests), never in a real build: a memory kill writes no record.
 mem-kill-unrecorded-canary = []
+# Kernel feature `receipt-provenance` (Kconfig RECEIPT_PROVENANCE): a decision
+# records the capability it was about and its parent, the signer of its row and
+# the writer's site; off, those setters compile to nothing.
+receipt-provenance = []
+# Host canaries (decisions-tests), never in a real build: the off build stores
+# the provenance groups anyway; the on build's authority setter stores nothing.
+receipt-provenance-leak-canary = []
+receipt-authority-skip-canary = []
+# Host canary (decisions-tests), never in a real build: `record_keyed` is not
+# the plain builder write.
+receipt-wrapper-diverges-canary = []
+# Host canary (decisions-tests), never in a real build: the builder drops the
+# image prefix and the row of a decision.
+receipt-builder-drops-origin-canary = []
 # Host canary (decisions-tests), never in a real build: the full form's decoder
 # accepts any version byte.
 provenance-version-skip-canary = []
 # Host canary (decisions-tests `seclog`), never in a real build: no record is
 # copied to the security ring.
 canary-no-security-copy = []
-# Gate canary (decisions-tests): `record_keyed_with` drops the origin it is given.
+# Gate canary (decisions-tests): `record_keyed_with` drops the topology row it is given.
 canary-keyed-origin = []
 # Host canary (decisions-tests `seclog`), never in a real build: the security
 # records' bucket is the whole's alone (no subject share, no reserve,

@@ -82,10 +82,9 @@ impl Sink for Kernel {
         };
         // The package (its id's prefix) and the first row it adds go with the
         // verdict: the receipt is what `why` explains an install by.
-        let origin = azos_decision::Origin { topology_row_id: p.topology_row_id, image_hash_prefix: p.image_hash_prefix, ..Default::default() };
         // An index record is filed as one: the ring and `why` read the rule.
         let rule = if p.rule == Rule::PackageIndex as u8 { Rule::PackageIndex } else { Rule::PackageInstall };
-        azos_decision::record_with(rule, verdict, p.subject, p.n, origin);
+        azos_decision::Receipt::new(rule, verdict, p.subject, p.n).row(p.topology_row_id, 0).image(p.image_hash_prefix).write();
     }
 
     fn note(&mut self, line: core::fmt::Arguments<'_>) {
