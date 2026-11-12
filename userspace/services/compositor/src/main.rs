@@ -47,6 +47,7 @@ mod bands;
 #[allow(dead_code)]
 #[path = "../../../../crates/drivers/fb/src/font.rs"]
 mod font;
+mod lock;
 mod panel;
 mod trust;
 mod windows;
@@ -63,7 +64,8 @@ use azos_libsys as sys;
 use azos_libsys::dev::{Cap, Ep};
 use bands::{plan, Bands, BANDS_MAX};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
+use lock::Lock;
 use panel::{Why, BANNER_BYTES, BANNER_H, PANEL_W, WHY_BYTES, WHY_DECISIONS, WHY_H};
 use trust::Trust;
 use windows::{Host, Mapped, Service, BANNER_LAYER, PANEL_LAYER};
@@ -101,12 +103,19 @@ impl Host for Sys {
             return None;
         }
         let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as u64;
+        // `info[4]` is the object's access: 0 read-only, 1 read-write. The
+        // mapping is read-only too when the client lent the object without
+        // `WRITE`, which `cap_info` reads. The painter moves the damage ring's
+        // tail, so a window that maps read-only would fault it (`attach` refuses
+        // one).
+        let lent_write = sys::cap_info(cap).is_ok_and(|i| i.rights & azos_abi::cap::CapPerms::WRITE.bits() != 0);
+        let rw = info[4] == 1 && lent_write;
         let va = sys::shm_map_typed(cap);
         if va <= 0 {
             let _ = sys::close_typed(cap);
             return None;
         }
-        Some(Mapped { cap, base: va as usize, pages })
+        Some(Mapped { cap, base: va as usize, pages, rw })
     }
 
     fn unmap_window(&mut self, m: &Mapped) {
@@ -123,8 +132,10 @@ impl Host for Sys {
         // lives until `unmap_window`, which the caller does not call while a
         // frame borrows this slice (both are under the server's lock). The client
         // may write the pixels while they are read: a torn frame is tolerated
-        // (the module doc of `azos_compositor`), and a byte read is never UB for
-        // memory the kernel mapped.
+        // (the module doc of `azos_compositor`). In the language's terms that is
+        // a data race, so no code may index, branch or size anything by a pixel
+        // value: the bytes are only copied into the scene's rows, and a byte
+        // read twice may differ without harm.
         unsafe { core::slice::from_raw_parts(m.base as *const u8, len) }
     }
 
@@ -214,17 +225,12 @@ unsafe impl<T> Sync for Shared<T> {}
 static STATE: Shared<State> = Shared(UnsafeCell::new(State::new()));
 /// All zero, so it is in `.bss`.
 static PANELS: Shared<Panels> = Shared(UnsafeCell::new(Panels { banner: [0; BANNER_BYTES], why: [0; WHY_BYTES] }));
-static LOCK: AtomicBool = AtomicBool::new(false);
+static LOCK: Lock = Lock::new();
 
 /// Run `f` on the state and the panels' pixels with the lock held.
 fn with<R>(f: impl FnOnce(&mut State, &mut Panels) -> R) -> R {
-    while LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        sys::yield_now();
-    }
     // SAFETY: the lock is held; nothing else takes a reference to either.
-    let r = f(unsafe { &mut *STATE.0.get() }, unsafe { &mut *PANELS.0.get() });
-    LOCK.store(false, Ordering::Release);
-    r
+    LOCK.with(sys::yield_now, || f(unsafe { &mut *STATE.0.get() }, unsafe { &mut *PANELS.0.get() }))
 }
 
 /// The refusal panel is wanted (a chord was seen), and the last one the why

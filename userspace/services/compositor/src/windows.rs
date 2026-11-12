@@ -57,14 +57,19 @@ pub struct Mapped {
     pub base: usize,
     /// Its size in pages.
     pub pages: u64,
+    /// Whether the mapping can be written: the object is read-write and the
+    /// client lent it with `WRITE`. The server moves the damage ring's tail, so
+    /// a read-only window would fault the painter.
+    pub rw: bool,
 }
 
 /// What the compositor needs from its surroundings.
 pub trait Host {
     /// Bytes of a page (the granule memory objects are counted in).
     fn page_bytes(&self) -> usize;
-    /// Map the object `cap` read-write and say how big it is; `None` when it is
-    /// not a memory object or cannot be mapped (the handle is given up).
+    /// Map the object `cap` and say how big it is and whether it maps writable;
+    /// `None` when it is not a memory object or cannot be mapped (the handle is
+    /// given up).
     fn map_window(&mut self, cap: u32) -> Option<Mapped>;
     /// Unmap the object and give its handle up.
     fn unmap_window(&mut self, m: &Mapped);
@@ -266,6 +271,11 @@ impl<H: Host> Compositor for Service<H> {
             return Out::err(outcome::BUSY);
         };
         let Some(m) = self.host.map_window(cap) else { return Out::err(outcome::BAD_ARGUMENT) };
+        #[cfg(not(feature = "canary-no-rw-check"))]
+        if !m.rw {
+            self.host.unmap_window(&m);
+            return Out::err(outcome::BAD_ARGUMENT);
+        }
         if let Err(code) = shape.check(m.pages, self.host.page_bytes()) {
             self.host.unmap_window(&m);
             return Out::err(code);

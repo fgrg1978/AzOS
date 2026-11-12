@@ -12861,6 +12861,13 @@ host_job host_canary_row "compose: damage drop canary" compose-tests canary-dama
 host_job host_canary_row "compose: lost change canary" compose-tests canary-damage-drop more_changes_than_a_present_holds_are_merged_not_lost
 host_job host_canary_row "compose: z-order canary" compose-tests canary-z-inverted layers_stack_in_z_order
 host_job host_canary_row "compose: scale origin canary" compose-tests canary-scale-origin a_layer_cut_by_the_screen_edge_shows_the_right_pixels
+# The compositor's server (tests/host/compositor-tests): a window the server cannot
+# write is refused at the attach, and the lock its threads share is released by a
+# thread that unwinds out of it.
+host_job host_canary_row "compositor: read-only window canary" compositor-tests canary-no-rw-check \
+    a_window_the_server_cannot_write_is_refused_at_the_attach
+host_job host_canary_row "compositor: lock unwind canary" compositor-tests canary-lock-leaks-on-unwind \
+    a_thread_that_unwinds_holding_the_lock_does_not_wedge_the_others
 # The storage-delete and network-egress envelopes (crates/core/actuation/src/effect_gate.rs
 # KIND_STORAGE_DELETE / KIND_NET_EGRESS; Documentation/effects.md): the suites
 # hold the refusal and its record, each canary removes the check (the gate is

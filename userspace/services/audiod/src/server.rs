@@ -325,7 +325,9 @@ impl Stream {
             // `period_frames`, and `open` mapped an arena of at least
             // `arena_bytes`. The memory is the client's, shared with it: a
             // sample it changes while this reads is a torn sample, not a
-            // fault.
+            // fault. In the language's terms that is a data race, so nothing
+            // may index, branch or size by a sample's value: `accumulate` only
+            // adds each sample into the mix once.
             let src = unsafe { core::slice::from_raw_parts((self.arena + off) as *const u8, take as usize * fb) };
             let lo = at as usize * channels;
             mixer::accumulate(&mut acc[lo..lo + take as usize * channels], src, self.gain);

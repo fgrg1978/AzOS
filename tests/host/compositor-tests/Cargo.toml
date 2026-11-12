@@ -8,6 +8,12 @@ description = "Host-side tests for the compositor: the Compositor object and its
 
 # Run with:  cd tests/host/compositor-tests && cargo test --release
 
+[features]
+# Canaries: each removes one check of the server and exactly its test must fail
+# (tools/gate/ci_check.sh, rows compositor-tests).
+canary-no-rw-check = []
+canary-lock-leaks-on-unwind = []
+
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }

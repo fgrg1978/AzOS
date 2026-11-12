@@ -20,6 +20,8 @@
 pub mod font;
 #[path = "../../../../userspace/services/compositor/src/bands.rs"]
 pub mod bands;
+#[path = "../../../../userspace/services/compositor/src/lock.rs"]
+pub mod lock;
 #[path = "../../../../userspace/services/compositor/src/panel.rs"]
 pub mod panel;
 #[path = "../../../../userspace/services/compositor/src/trust.rs"]
@@ -173,6 +175,8 @@ mod server {
         rights: Vec<(u32, u32)>,
         revoked: Vec<u32>,
         no_right: bool,
+        /// Handles whose object maps read-only (lent without `WRITE`).
+        read_only: Vec<u32>,
         console: Vec<u8>,
     }
 
@@ -191,7 +195,7 @@ mod server {
                 w.closed.push(cap);
                 return None;
             };
-            let m = Mapped { cap, base: o.as_ptr() as usize, pages: o.len() as u64 };
+            let m = Mapped { cap, base: o.as_ptr() as usize, pages: o.len() as u64, rw: !w.read_only.contains(&cap) };
             w.mapped.push(cap);
             Some(m)
         }
@@ -619,6 +623,37 @@ mod server {
         assert_eq!(l.svc.borrow().output(), None);
     }
 
+    /// **A window the server cannot write is refused at the attach.** The painter
+    /// moves the damage ring's tail, so an object that maps read-only (read-only
+    /// object, or lent without `WRITE`) would fault it on the first rectangle
+    /// the client posts. The refusal answers `BAD_ARGUMENT`, unmaps the object
+    /// and leaves no window. A read-write object attaches, and draining its
+    /// ring frees the slot the client posted into (the write the refusal
+    /// protects): after one drain the client can post a full ring again.
+    ///
+    /// **Canary.** Drop the `rw` test in `attach`: the first block goes red.
+    #[test]
+    fn a_window_the_server_cannot_write_is_refused_at_the_attach() {
+        let w = Fake::default();
+        let l = lp(&w, Some((64, 48)));
+        w.0.borrow_mut().read_only.push(40);
+        let (r, _) = attach(&l, &w, 40, shape(0, 0, 8, 8));
+        assert_eq!(r.code, outcome::BAD_ARGUMENT);
+        assert_eq!(w.0.borrow().unmapped, [40], "mapped, found read-only, unmapped");
+        assert_eq!(l.svc.borrow().windows(), 0);
+        assert!(w.0.borrow().rights.is_empty(), "no right was derived for it");
+
+        let (r, base) = attach(&l, &w, 41, shape(0, 0, 8, 8));
+        assert!(r.is_ok());
+        let ring = WindowRing { base };
+        for i in 0..DAMAGE_SLOTS as u16 {
+            assert!(ring.post(Rect::new(i, 0, 1, 1)));
+        }
+        assert!(!ring.post(Rect::new(0, 0, 1, 1)), "full until the server drains");
+        l.svc.borrow_mut().drain();
+        assert!(ring.post(Rect::new(0, 0, 1, 1)), "the drain moved the tail");
+    }
+
     /// The `Sink` of a screen is a plain image here; keep the trait in use so a
     /// change of its shape breaks this file, not just the server.
     #[test]
@@ -626,6 +661,29 @@ mod server {
         let mut screen = Screen::new(4, 4);
         let sink = screen.sink();
         assert_eq!(Sink::format(&sink), Format::Xrgb8888);
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use crate::lock::Lock;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    /// **A thread that dies holding the lock does not wedge the others.** The
+    /// painter holds it while it reads client memory; one that unwinds out of
+    /// the critical section releases it, so the call thread's next acquire
+    /// succeeds without waiting (the wait closure fails the test).
+    ///
+    /// **Canary.** Release by an explicit store after the closure instead of by
+    /// the guard: the lock stays held and the second acquire goes red.
+    #[test]
+    fn a_thread_that_unwinds_holding_the_lock_does_not_wedge_the_others() {
+        let lock = Lock::new();
+        let died = catch_unwind(AssertUnwindSafe(|| lock.with(|| panic!("waited"), || panic!("the painter died"))));
+        assert!(died.is_err());
+        let r = lock.with(|| panic!("the lock is still held after the unwind"), || 7);
+        assert_eq!(r, 7);
+        assert_eq!(lock.with(|| panic!("a normal exit releases it too"), || 8), 8);
     }
 }
 
