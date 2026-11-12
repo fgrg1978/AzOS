@@ -48,6 +48,9 @@
 //!   stranded or drained (an idle hart must not sleep to its ceiling then).
 //!
 //! Nothing else may call either setter.
+//!
+//! `azos_drv_sys::timebase` is a transitional re-export of this crate for the
+//! call sites not yet moved here.
 
 #![no_std]
 #![forbid(unsafe_code)]
