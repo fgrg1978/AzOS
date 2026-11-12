@@ -114,6 +114,8 @@ net-queue-no-slot-reset = []
 # mmc.rs's gate canaries (never enabled on the host; known values).
 mmc-flush-canary = []
 mmc-poll-canary = []
+mmc-no-abort-canary = []
+mmc-reset-unchecked-canary = []
 # ahci.rs's canaries (see crates/drivers/block/Cargo.toml): each puts back the
 # behaviour one finding of the block audit removed.
 ahci-no-link-reset-canary = []

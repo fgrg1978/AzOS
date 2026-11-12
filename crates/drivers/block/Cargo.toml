@@ -23,6 +23,12 @@ mmc-flush-canary = ["mmc-pci"]
 # Gate canary only: `set_irq_mode` refuses, so the slot stays polled. The MMC
 # interrupt row (taken > 0 and slept > 0) must go red on it.
 mmc-poll-canary = ["mmc-pci"]
+# Host-test canaries of mmc.rs (`tests/host/drivers-tests`), never enabled in a
+# kernel build: each puts back the behaviour one audit finding removed.
+# A failed multi-block transfer is not aborted with CMD12.
+mmc-no-abort-canary = []
+# A line reset that never completes is not noticed.
+mmc-reset-unchecked-canary = []
 
 # Kconfig DRV_NVME: the native NVMe driver (nvme.rs) over PCI + MSI-X, which
 # reuse the virtio crate's BAR mapping and MSI route (its `pci` feature).

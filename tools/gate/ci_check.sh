@@ -13010,6 +13010,15 @@ host_job host_canary_row "ahci: PRD length canary" drivers-tests ahci-no-guards-
 host_job host_canary_row "ahci: FUA outside a write canary" drivers-tests ahci-no-guards-canary fua_on_a_flush_or_a_discard_is_refused
 host_job host_canary_row "ahci: tag and offset guard canary" drivers-tests ahci-no-guards-canary a_tag_or_an_offset_past_the_staging_is_ignored
 host_job host_canary_row "ahci: 48-bit capacity canary" drivers-tests ahci-no-guards-canary a_capacity_past_the_48_bit_lba_is_clamped
+# The SDHCI host driver (crates/drivers/block/src/mmc.rs), over the model of a
+# controller and a card that stays in its data phase after a failed multi-block
+# transfer (mmc_tests.rs): the failed transfer is stopped with CMD12 as an Abort
+# command (the former false green, the next request after an ADMA error, fails
+# on the canary too); a line reset the controller never completes disables the
+# slot.
+host_job host_canary_row "mmc: abort of a failed transfer canary" drivers-tests mmc-no-abort-canary a_failed_multi_block_transfer_is_stopped_with_cmd12_and_the_card_works_again
+host_job host_canary_row "mmc: request after an ADMA error canary" drivers-tests mmc-no-abort-canary an_adma_error_fails_the_request_resets_the_lines_and_the_next_request_works
+host_job host_canary_row "mmc: stuck line reset canary" drivers-tests mmc-reset-unchecked-canary a_line_reset_that_never_completes_disables_the_slot_until_it_is_initialised_again
 host_job host_canary_row "gpio: unbound falls to board canary" syscall-tests gpio-unbound-falls-to-board-canary a_controller_not_bound_is_no_resource_and_a_pin_past_its_last_is_bad_argument
 host_job host_canary_row "gpio: safety line canary" syscall-tests gpio-safety-guard-canary the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint
 # The same line through the io_ring: the SQ poller's `OP_CALL Gpio::set_dir`.

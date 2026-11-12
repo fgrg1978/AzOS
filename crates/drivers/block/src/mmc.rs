@@ -147,6 +147,9 @@ const RESP_R3:   u16 = 0x02; // 48-bit, no CRC, no index (OCR)
 const RESP_R6:   u16 = 0x1A; // 48-bit, CRC + index (RCA) — same encoding as R1
 const RESP_R7:   u16 = 0x1A; // 48-bit, CRC + index (IF_COND)
 const RESP_DATA: u16 = 0x20; // OR into flags when command transfers data
+/// Command Type 11b (Command register bits 7:6): an Abort command, which the
+/// controller issues although the data lines are busy (SDHCI v3.00 2.2.5).
+const CMDTYPE_ABORT: u16 = 0xC0;
 
 // ── SD command indices ────────────────────────────────────────────────────────
 const CMD_GO_IDLE:        u16 = 0;
@@ -154,6 +157,7 @@ const CMD_ALL_SEND_CID:   u16 = 2;
 const CMD_SEND_RCA:       u16 = 3;
 const CMD_SELECT:         u16 = 7;
 const CMD_SEND_IF_COND:   u16 = 8;
+const CMD_STOP_TRANSMISSION: u16 = 12;
 const CMD_SWITCH:         u16 = 6;  // eMMC SWITCH (CMD6); SD's CMD6 is a different command
 const CMD_SEND_STATUS:    u16 = 13;
 const CMD_SET_BLOCKLEN:   u16 = 16;
@@ -239,6 +243,15 @@ fn slot_state(idx: usize) -> SlotState {
 /// confirms a batch that lost a write whose error the card has already
 /// reported and forgotten.
 static WRITE_FAULT: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// A line reset the controller did not complete: it cannot be trusted with
+/// another command until the card is initialised again.
+static WEDGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// The slot's card is initialised and its controller answers its resets.
+fn usable(idx: usize) -> bool {
+    slot_state(idx).ready && !WEDGED[idx].load(Ordering::Acquire)
+}
 
 /// Evidence for the QEMU row: CMD13 responses `mmc_flush` read, and the last
 /// status it accepted. A flush that answers `Ok` without asking the card
@@ -441,8 +454,10 @@ fn wait_events<R: Mmio>(r: &R, idx: usize, want: u32, timeout_us: u64) -> Result
 /// pending.
 fn recover<R: Mmio>(r: &R, idx: usize) {
     r.write8(SDHCI_SW_RESET, RESET_CMD | RESET_DAT);
-    for _ in 0..200_000u32 {
-        if r.read8(SDHCI_SW_RESET) & (RESET_CMD | RESET_DAT) == 0 { break; }
+    let done = (0..200_000u32).any(|_| r.read8(SDHCI_SW_RESET) & (RESET_CMD | RESET_DAT) == 0);
+    if !done && !cfg!(feature = "mmc-reset-unchecked-canary") {
+        azos_drv_sys::kerr!("[MMC] slot {}: the command/data line reset never completed: slot disabled", idx);
+        WEDGED[idx].store(true, Ordering::Release);
     }
     clear_events(r, idx);
 }
@@ -673,14 +688,17 @@ fn wait_inhibit<R: Mmio>(r: &R, check_dat: bool) -> bool {
 /// the controller reports Transfer Complete, i.e. when the busy ended.
 fn send_cmd_on<R: Mmio>(r: &R, idx: usize, turn: Option<&Turn<'_>>, cmd: u16, arg: u32, flags: u16) -> Option<[u32; 4]> {
     let busy = flags & 0x3 == 0x3;
-    if !waiting(turn, || wait_inhibit(r, busy)) { return None; }
+    // An Abort command goes out although the data lines are busy.
+    let dat = busy && flags & CMDTYPE_ABORT != CMDTYPE_ABORT;
+    if !waiting(turn, || wait_inhibit(r, dat)) { return None; }
 
     programming(turn, || {
         clear_events(r, idx);
         r.write32(SDHCI_ARGUMENT, arg);
         r.write16(SDHCI_TRANSFER_MODE, 0);
-        // [15:8] = command index, [5:0] = flags (Data Present / Index / CRC / RespType)
-        r.write16(SDHCI_COMMAND, ((cmd & 0x3F) << 8) | (flags & 0x3F));
+        // [15:8] = command index, [7:6] = command type, [5:0] = flags (Data
+        // Present / Index / CRC / RespType)
+        r.write16(SDHCI_COMMAND, ((cmd & 0x3F) << 8) | (flags & 0xFF));
     });
 
     waiting(turn, || wait_events(r, idx, INT_CMD_COMPLETE, CMD_TIMEOUT_US)).ok()?;
@@ -699,6 +717,16 @@ fn send_cmd_on<R: Mmio>(r: &R, idx: usize, turn: Option<&Turn<'_>>, cmd: u16, ar
 /// [`send_cmd_on`] outside a queued request (`mmc_init`).
 fn send_cmd<R: Mmio>(r: &R, idx: usize, cmd: u16, arg: u32, flags: u16) -> Option<[u32; 4]> {
     send_cmd_on(r, idx, None, cmd, arg, flags)
+}
+
+/// CMD12 as an Abort command after a failed multi-block transfer, once the
+/// lines are reset: the card goes back to `tran`. The DAT lines are reset
+/// again if they stay busy.
+fn abort_transfer<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>) {
+    let sent = send_cmd_on(r, idx, Some(turn), CMD_STOP_TRANSMISSION, 0, RESP_R1B | CMDTYPE_ABORT);
+    if sent.is_none() || r.read32(SDHCI_PRESENT_STATE) & STATE_DAT_INHIBIT != 0 {
+        recover(r, idx);
+    }
 }
 
 /// One data command of `nblk` sectors (1..=`MAX_XFER_BLOCKS`) at card
@@ -746,10 +774,25 @@ fn xfer_chunk<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, write: bool, addr: u3
         r.write16(SDHCI_COMMAND, (cmd << 8) | (RESP_R1 | RESP_DATA));
     });
 
-    turn.wait(|| wait_events(r, idx, INT_CMD_COMPLETE, CMD_TIMEOUT_US))?;
-    // The card's verdict on the command (address, write protect, ...).
-    let r1 = r.read32(SDHCI_RESPONSE0);
-    turn.wait(|| wait_events(r, idx, INT_TRANSFER_DONE, XFER_TIMEOUT_US))?;
+    let phases = || -> Result<u32, ()> {
+        turn.wait(|| wait_events(r, idx, INT_CMD_COMPLETE, CMD_TIMEOUT_US))?;
+        // The card's verdict on the command (address, write protect, ...).
+        let r1 = r.read32(SDHCI_RESPONSE0);
+        turn.wait(|| wait_events(r, idx, INT_TRANSFER_DONE, XFER_TIMEOUT_US))?;
+        Ok(r1)
+    };
+    let r1 = match phases() {
+        Ok(r1) => r1,
+        Err(()) => {
+            // The controller does not stop a multi-block transfer that failed
+            // (Auto CMD12 is not sent on a data error): the card is still in
+            // its data phase and answers every later data command as illegal.
+            if nblk > 1 && !cfg!(feature = "mmc-no-abort-canary") {
+                abort_transfer(r, idx, turn);
+            }
+            return Err(());
+        }
+    };
 
     io_rmb();
     if !write {
@@ -967,6 +1010,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         *(&raw mut SLOT_STATE[idx]) = SlotState { rca, is_sdhc, capacity, ready: true, cache_on: false };
     }
     WRITE_FAULT[idx].store(false, Ordering::Release);
+    WEDGED[idx].store(false, Ordering::Release);
 
     azos_drv_sys::kprintln!("[MMC] slot {}: {} card ready  RCA={:#06x}  ~{} MiB",
         idx,
@@ -1000,7 +1044,7 @@ pub fn read_on<R: Mmio>(r: &R, slot: MmcSlot, lba: u64, count: u32, buf: &mut [u
     let idx  = slot as usize;
     let turn = MMC_QUEUES[idx].submit();
     let st   = slot_state(idx);
-    if !st.ready { return Err(()); }
+    if !usable(idx) { return Err(()); }
 
     let mut done = 0u32;
     while done < count {
@@ -1036,7 +1080,7 @@ pub fn write_on<R: Mmio>(r: &R, slot: MmcSlot, lba: u64, count: u32, buf: &[u8])
 fn write_chunks<R: Mmio>(r: &R, slot: MmcSlot, turn: &Turn<'_>, lba: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
     let idx = slot as usize;
     let st  = slot_state(idx);
-    if !st.ready { return Err(()); }
+    if !usable(idx) { return Err(()); }
 
     let mut done = 0u32;
     while done < count {
@@ -1121,7 +1165,7 @@ pub fn flush_on<R: Mmio>(r: &R, slot: MmcSlot) -> Result<(), FlushError> {
     let idx  = slot as usize;
     let turn = MMC_QUEUES[idx].submit();
     let st   = slot_state(idx);
-    if !st.ready { return Err(FlushError::Io); }
+    if !usable(idx) { return Err(FlushError::Io); }
     if cfg!(feature = "mmc-flush-canary") { return Ok(()); }
     if WRITE_FAULT[idx].swap(false, Ordering::AcqRel) {
         azos_drv_sys::kerr!("[MMC] slot {}: flush: a write failed since the last flush", idx);

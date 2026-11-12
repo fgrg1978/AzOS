@@ -96,6 +96,22 @@ struct Inner {
     latency: u32,
     prg_polls: u32,
     fault: Fault,
+    /// SW_RESET bits that never clear, and the last value written to it.
+    reset_stuck: bool,
+    reset_val: u8,
+    /// Card status bits the next R1 reports (clear on read), and those the
+    /// Auto CMD12 response of the next multi-block data command carries.
+    next_errors: u32,
+    stop_errors: u32,
+    /// The CSD the card answers CMD9 with, as the 128-bit register (bit 127
+    /// first); `None`: no answer (the card never completes CMD9).
+    csd: Option<u128>,
+    /// CAPABILITIES base clock (MHz, 0: not advertised).
+    base_mhz: u32,
+    /// Commands the card never answers (the controller raises a timeout).
+    mute: Vec<u16>,
+    /// CMD12s the card saw, with their Command Type.
+    stops: Vec<u16>,
     // evidence
     status_reads: u32,
     buffer_port: u32,
@@ -115,7 +131,23 @@ const ST_READY: u32 = 1;
 const ST_IDENT: u32 = 2;
 const ST_STBY: u32 = 3;
 const ST_TRAN: u32 = 4;
+/// A multi-block transfer the card accepted: it stays in these states until
+/// the data phase ends or a CMD12 stops it, whatever the controller saw.
+const ST_DATA: u32 = 5;
+const ST_RCV: u32 = 6;
 const ST_PRG: u32 = 7;
+
+/// The CSD register (128 bits, bit 127 first) of a card of `sectors` 512-byte
+/// sectors: structure 2.0 for an SDHC card, 1.0 (a block length of 512 bytes)
+/// for a standard-capacity one.
+fn csd_for(sdhc: bool, sectors: usize) -> u128 {
+    if sdhc {
+        (1u128 << 126) | (((sectors / 1024 - 1) as u128) << 48)
+    } else {
+        // (C_SIZE + 1) << (C_SIZE_MULT + 2) sectors, C_SIZE_MULT = 7.
+        (9u128 << 80) | (((sectors >> 9) as u128 - 1) << 62) | (7u128 << 47)
+    }
+}
 
 fn le16(b: &[u8]) -> u16 { u16::from_le_bytes([b[0], b[1]]) }
 fn le32(b: &[u8]) -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) }
@@ -162,8 +194,10 @@ impl Inner {
         let blkcnt = self.get16(R_BLKCNT);
         self.cmds.push(cmd);
 
-        if self.fault == Fault::CmdTimeout {
-            self.fault = Fault::None;
+        if self.fault == Fault::CmdTimeout || self.mute.contains(&cmd) {
+            if self.fault == Fault::CmdTimeout {
+                self.fault = Fault::None;
+            }
             self.stages.push_back(ERR_CMD_TIMEOUT);
             return;
         }
@@ -176,6 +210,8 @@ impl Inner {
         let mut dir_read = false;
         let mut start = 0usize;
         let mut nblk = 0usize;
+        let mut illegal = false;
+        let mut entered = None;
 
         match (app, cmd) {
             (_, 0) => { self.state = ST_IDLE; }
@@ -192,6 +228,27 @@ impl Inner {
             (_, 3) => { self.rca = 0x1234; resp[0] = self.rca << 16; self.state = ST_STBY; }
             (_, 7) => { self.state = ST_TRAN; resp[0] = self.r1(0); }
             (_, 16) => { resp[0] = self.r1(0); }
+            (_, 9) => {
+                // R2 as SDHCI keeps it: the register's bits 127:8 in RESPONSE0..3.
+                if self.state != ST_STBY { self.violation(format!("CMD9 in card state {}", self.state)); }
+                let Some(csd) = self.csd else {
+                    self.stages.push_back(ERR_CMD_TIMEOUT);
+                    return;
+                };
+                let v = csd >> 8;
+                resp = [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32];
+            }
+            (_, 12) => {
+                // STOP_TRANSMISSION: the card leaves the data phase it was in.
+                if (cmdreg >> 6) & 3 != 3 { self.violation("CMD12 without the Abort command type"); }
+                self.stops.push(cmdreg & 0xC0);
+                if self.state == ST_DATA || self.state == ST_RCV {
+                    self.state = ST_TRAN;
+                    resp[0] = self.r1(0);
+                } else {
+                    resp[0] = self.r1(1 << 22);
+                }
+            }
             (true, 6) => { resp[0] = self.r1(0); }
             (_, 13) => {
                 resp[0] = self.r1(0);
@@ -208,13 +265,19 @@ impl Inner {
                 if !self.sdhc && arg % 512 != 0 {
                     self.violation(format!("SDSC byte address {arg:#x} is not sector aligned"));
                 }
-                if self.state != ST_TRAN {
+                if self.state == ST_DATA || self.state == ST_RCV {
+                    // The card is still in the data phase of an earlier command:
+                    // this one is illegal there, and no data follows.
+                    errors |= 1 << 22; // ILLEGAL_COMMAND
+                    illegal = true;
+                } else if self.state != ST_TRAN {
                     self.violation(format!("data command in card state {}", self.state));
                 }
-                if sector + nblk > CARD_SECTORS {
+                if !illegal && sector + nblk > CARD_SECTORS {
                     errors |= 1 << 30; // ADDRESS_ERROR
-                } else {
+                } else if !illegal {
                     start = sector * 512;
+                    if multi { entered = Some(if dir_read { ST_DATA } else { ST_RCV }); }
                 }
                 // What the driver must have programmed.
                 if self.get16(R_BLKSIZE) & 0xFFF != 512 { self.violation("block size is not 512"); }
@@ -230,6 +293,7 @@ impl Inner {
                 if nblk != 1 && !multi { self.violation("single-block command with a block count"); }
                 if !data { self.violation("data command without Data Present"); }
                 resp[0] = self.r1(errors);
+                if let Some(st) = entered { self.state = st; }
                 self.data_cmds.push(DataCmd { cmd, arg, trnmod, blkcnt });
             }
             _ => self.violation(format!("unexpected command {cmd} (app {app})")),
@@ -237,10 +301,20 @@ impl Inner {
         if (flags & 3 == 0) && cmd != 0 {
             self.violation(format!("command {cmd} issued without a response type"));
         }
+        // Status bits the card reports once, in the next response.
+        if matches!(cmd, 6 | 7 | 12 | 13 | 16 | 17 | 18 | 24 | 25) && !(cmd == 6 && !app) {
+            resp[0] |= std::mem::take(&mut self.next_errors);
+        }
+        let multi_data = data && !illegal && matches!(cmd, 18 | 25);
+        if multi_data {
+            // The Auto CMD12's R1b lands in RESPONSE3.
+            let stop = std::mem::take(&mut self.stop_errors);
+            resp[3] = self.r1(stop);
+        }
         self.respond(resp);
 
         let mut stages = vec![INT_CMD];
-        if data {
+        if data && !illegal {
             let fault = std::mem::replace(&mut self.fault, Fault::None);
             let ok = errors == 0;
             let adma = self.run_adma(nblk * 512, dir_read, start, ok);
@@ -252,6 +326,7 @@ impl Inner {
                 (Fault::DataCrc, _) => stages.push(ERR_DATA_CRC),
                 _ => {
                     stages.push(INT_XFER);
+                    if entered.is_some() { self.state = ST_TRAN; }
                     if !dir_read && ok {
                         if self.prg_polls > 0 {
                             self.state = ST_PRG;
@@ -338,6 +413,14 @@ impl Mock {
             latency: 2,
             prg_polls: 0,
             fault: Fault::None,
+            reset_stuck: false,
+            reset_val: 0,
+            next_errors: 0,
+            stop_errors: 0,
+            csd: None,
+            base_mhz: 0x34,
+            mute: Vec::new(),
+            stops: Vec::new(),
             status_reads: 0,
             buffer_port: 0,
             line_resets: 0,
@@ -347,6 +430,7 @@ impl Mock {
             violations: Vec::new(),
         };
         i.put(R_CLOCK, &2u16.to_le_bytes());
+        i.csd = Some(csd_for(sdhc, CARD_SECTORS));
         Mock { inner: Mutex::new(i) }
     }
 
@@ -373,7 +457,7 @@ impl Mock {
     fn base(&self) -> usize { 0xBEEF_0000 }
 
     fn rd8(&self, off: usize) -> u8 {
-        self.with(|i| if off == R_RESET { 0 } else { i.regs[off] })
+        self.with(|i| if off == R_RESET { if i.reset_stuck { i.reset_val } else { 0 } } else { i.regs[off] })
     }
     fn rd16(&self, off: usize) -> u16 {
         self.with(|i| le16(&i.regs[off..]))
@@ -389,7 +473,10 @@ impl Mock {
                 i.visible | if i.visible & 0xFFFF_0000 != 0 { 1 << 15 } else { 0 }
             }
             R_PRESENT => 1 << 16,
-            R_CAPS => if i.adma2 { 0x0578_34B4 } else { 0x0578_34B4 & !(1 << 19) },
+            R_CAPS => {
+                let caps = 0x0578_0000 | i.base_mhz << 8 | 0xB4;
+                if i.adma2 { caps } else { caps & !(1 << 19) }
+            }
             R_BUFFER => { i.buffer_port += 1; 0 }
             _ => le32(&i.regs[off..]),
         })
@@ -397,6 +484,7 @@ impl Mock {
     fn wr8(&self, off: usize, val: u8) {
         self.with(|i| {
             if off == R_RESET {
+                i.reset_val = val;
                 if val & 1 != 0 {
                     i.visible = 0;
                     i.stages.clear();
@@ -700,6 +788,55 @@ fn an_adma_error_fails_the_request_resets_the_lines_and_the_next_request_works()
     mmc::flush_on(&*m, SLOT).expect("and the flush is clean");
     assert_eq!(m.card_read(9 * 512, 8 * 512), data);
     clean(&m);
+}
+
+/// **Discriminates.** A multi-block transfer that fails leaves the card in its
+/// data phase (the controller does not send Auto CMD12 on a data error): the
+/// driver resets the lines and stops the card with CMD12 as an Abort command,
+/// which returns it to `tran`. The model keeps the card in `data`/`rcv` until
+/// that, and answers every data command there as illegal, with no data (the
+/// request would sit out the 4 s data timeout). Canary
+/// `mmc-no-abort-canary`: no CMD12 is sent.
+#[test]
+fn a_failed_multi_block_transfer_is_stopped_with_cmd12_and_the_card_works_again() {
+    let (_g, m) = setup(true);
+    let mut buf = vec![0u8; 8 * 512];
+    m.with(|i| { i.fault = Fault::DataCrc; i.cmds.clear(); });
+    assert!(mmc::read_on(&*m, SLOT, 16, 8, &mut buf).is_err());
+    m.with(|i| {
+        assert_eq!(i.cmds, vec![18, 12], "CMD18, then the abort");
+        assert_eq!(i.stops, vec![0xC0], "CMD12 is an Abort-type command");
+        assert_eq!(i.state, ST_TRAN, "the card is still in its data phase");
+    });
+    let data = pattern(8, 0x2A);
+    m.with(|i| i.fault = Fault::Adma);
+    assert!(mmc::write_on(&*m, SLOT, 16, 8, &data).is_err());
+    m.with(|i| assert_eq!(i.state, ST_TRAN, "the card is still receiving"));
+    m.with(|i| i.violations.clear());
+    assert!(mmc::flush_on(&*m, SLOT).is_err(), "the failed write is reported once");
+    mmc::write_on(&*m, SLOT, 16, 8, &data).expect("the card takes a write again");
+    mmc::read_on(&*m, SLOT, 16, 8, &mut buf).expect("and a read");
+    assert_eq!(buf, data);
+    clean(&m);
+}
+
+/// **Discriminates.** A line reset the controller never completes (SW_RESET
+/// keeps its bits) leaves the controller unusable: the slot refuses every
+/// later request without sending a command, until the card is initialised
+/// again. Canary `mmc-reset-unchecked-canary`: the reset is taken for done.
+#[test]
+fn a_line_reset_that_never_completes_disables_the_slot_until_it_is_initialised_again() {
+    let (_g, m) = setup(true);
+    let mut buf = vec![0u8; 512];
+    m.with(|i| { i.reset_stuck = true; i.fault = Fault::DataCrc; });
+    assert!(mmc::read_on(&*m, SLOT, 3, 1, &mut buf).is_err());
+    m.with(|i| i.cmds.clear());
+    assert!(mmc::read_on(&*m, SLOT, 3, 1, &mut buf).is_err(), "a request went to a controller that cannot reset");
+    assert!(mmc::flush_on(&*m, SLOT).is_err());
+    m.with(|i| assert!(i.cmds.is_empty(), "commands were sent: {:?}", i.cmds));
+    m.with(|i| i.reset_stuck = false);
+    assert!(mmc::init_on(&*m, SLOT), "the slot is initialised again");
+    mmc::read_on(&*m, SLOT, 3, 1, &mut buf).expect("and works");
 }
 
 #[test]
