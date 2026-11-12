@@ -57,6 +57,9 @@ ahci-tfd-first-canary = []
 ahci-irq-in-reset-canary = []
 # The command list, tables and staging pages are not synced for a non-coherent domain.
 ahci-no-sync-canary = []
+# The boundary checks of the driver (a PRD length, FUA outside a write, a tag
+# or an offset past the slots, a capacity past 2^48 sectors) are off.
+ahci-no-guards-canary = []
 
 # Kconfig USB_STORAGE: a USB mass-storage disk behind the request layer
 # (usb_msc.rs), over the USB host's mass-storage class driver.

@@ -61,7 +61,9 @@ where
         (azos_pci::program_msi(cfg, f.bdf, &msi, addr, data) && azos_pci::msi_is_enabled(cfg, f.bdf, &msi))
             .then(|| route.isr_token(0))
     });
-    match azos_drv_block::ahci::attach(abar, dma_mask, Some(f.bdf.requester_id()), token) {
+    // SAFETY: `abar` is BAR 5 of the function, mapped by `map_bars` above for
+    // the life of the kernel; the HBA's register file is inside the BAR.
+    match unsafe { azos_drv_block::ahci::attach(abar, dma_mask, Some(f.bdf.requester_id()), token) } {
         Ok(()) => true,
         Err(e) => {
             kprintln!("[AHCI] controller {} not used: {:?}", f.bdf, e);

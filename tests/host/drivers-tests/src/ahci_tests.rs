@@ -1192,8 +1192,8 @@ fn the_command_header_and_the_prd_entry_are_encoded_as_the_spec_has_them() {
     assert_eq!((h[1], h[2], h[3]), (0, 0x2345_6800, 1));
     assert_eq!(cmd_header(false, 1, 0)[0], 5 | 1 << 16);
     // A byte count of 4096 is 4095 in the entry.
-    assert_eq!(prd_entry(0x2_0000_1000, 4096), [0x1000, 2, 0, 4095]);
-    assert_eq!(prd_entry(0x1000, 512)[3], 511);
+    assert_eq!(prd_entry(0x2_0000_1000, 4096), Some([0x1000, 2, 0, 4095]));
+    assert_eq!(prd_entry(0x1000, 512).unwrap()[3], 511);
 }
 
 fn ident_words() -> [u16; 256] {
@@ -2229,6 +2229,73 @@ fn the_interrupt_handler_does_not_read_the_port_while_it_is_reset() {
     m.with(|m| m.fault = Fault::Hang);
     assert_eq!(read(hw, 5, 1).0, HwStatus::Timeout);
     assert_eq!(*kept.lock().unwrap(), Some(true), "the handler cleared the cause the reset's IDENTIFY looks for");
+}
+
+// ── The driver's boundary ───────────────────────────────────────────────
+
+/// **Discriminates.** A PRDT entry holds 1 to 4 MiB: a length of 0 (which
+/// would underflow the count) or past it is refused. Canary
+/// `ahci-no-guards-canary`.
+#[test]
+fn a_prd_entry_refuses_a_length_it_cannot_hold() {
+    assert_eq!(prd_entry(0x1000, 0), None);
+    assert_eq!(prd_entry(0x1000, (1 << 22) + 1), None);
+    assert_eq!(prd_entry(0x1000, 1 << 22).unwrap()[3], (1 << 22) - 1);
+}
+
+/// **Discriminates.** FUA belongs to a write: a flush or a discard that
+/// carries it is refused (and not counted as a FUA write). Canary
+/// `ahci-no-guards-canary`.
+#[test]
+fn fua_on_a_flush_or_a_discard_is_refused() {
+    let m = Mock::new(1, 0, 64);
+    m.with(|m| {
+        m.trim = true;
+        m.fua = true;
+    });
+    let hw = new_ahci(&m, false);
+    let Claim::Tag(t) = hw.claim() else { panic!("no slot") };
+    assert!(hw.start(t, &HwCmd { op: HwOp::Flush, lba: 0, sectors: 0, fua: true, segs: &[] }).is_err());
+    assert!(hw.start(t, &HwCmd { op: HwOp::Discard, lba: 4, sectors: 8, fua: true, segs: &[] }).is_err());
+    hw.release(t);
+    assert_eq!(hw.queue_counts().2, 0);
+    assert_eq!(m.log().len(), 1, "a command reached the HBA");
+}
+
+/// **Discriminates.** `release` and `copy_out` take a tag and an offset from
+/// the request layer: a tag past the slots or a copy past the staging pages is
+/// ignored, not a shift overflow or an index out of bounds in the kernel.
+/// Canary `ahci-no-guards-canary`.
+#[test]
+fn a_tag_or_an_offset_past_the_staging_is_ignored() {
+    let m = Mock::new(1, 0, 16);
+    let hw = new_ahci(&m, false);
+    let Claim::Tag(t) = hw.claim() else { panic!("no slot") };
+    hw.release(200);
+    hw.release(33);
+    let mut buf = [0xA5u8; 8];
+    hw.copy_out(250, 0, &mut buf);
+    hw.copy_out(t, XFER_SECTORS * SECTOR - 4, &mut buf);
+    hw.copy_out(t, usize::MAX - 2, &mut buf);
+    assert_eq!(buf, [0xA5; 8], "a copy that was out of range wrote");
+    match hw.claim() {
+        Claim::Tag(u) => assert_ne!(u, t, "the claimed slot was released"),
+        Claim::Busy => {}
+        c => panic!("claim answered {c:?}"),
+    }
+    hw.release(t);
+}
+
+/// **Discriminates.** A disk that reports more sectors than a 48-bit LBA
+/// names is sized to the LBA's reach, not to what the FIS would truncate.
+/// Canary `ahci-no-guards-canary`.
+#[test]
+fn a_capacity_past_the_48_bit_lba_is_clamped() {
+    let mut w = ident_words();
+    w[100] = 0;
+    w[101] = 0;
+    w[103] = 0xFFFF;
+    assert_eq!(decode_identify(&w).unwrap().sectors, 1 << 48);
 }
 
 // ── DMA coherence ───────────────────────────────────────────────────────

@@ -13003,6 +13003,13 @@ host_job host_canary_row "ahci: interrupt during reset canary" drivers-tests ahc
 # A controller whose DMA domain is not coherent: the command list, tables and
 # staging pages are written back before PxCI and dropped after the HBA wrote.
 host_job host_canary_row "ahci: cache maintenance canary" drivers-tests ahci-no-sync-canary a_non_coherent_controller_gets_cache_maintenance_around_each_command
+# The driver's boundary: what the request layer should never send (a PRD length
+# of 0, FUA on a flush or a discard, a tag or an offset past the staging) and a
+# capacity past what a 48-bit LBA names.
+host_job host_canary_row "ahci: PRD length canary" drivers-tests ahci-no-guards-canary a_prd_entry_refuses_a_length_it_cannot_hold
+host_job host_canary_row "ahci: FUA outside a write canary" drivers-tests ahci-no-guards-canary fua_on_a_flush_or_a_discard_is_refused
+host_job host_canary_row "ahci: tag and offset guard canary" drivers-tests ahci-no-guards-canary a_tag_or_an_offset_past_the_staging_is_ignored
+host_job host_canary_row "ahci: 48-bit capacity canary" drivers-tests ahci-no-guards-canary a_capacity_past_the_48_bit_lba_is_clamped
 host_job host_canary_row "gpio: unbound falls to board canary" syscall-tests gpio-unbound-falls-to-board-canary a_controller_not_bound_is_no_resource_and_a_pin_past_its_last_is_bad_argument
 host_job host_canary_row "gpio: safety line canary" syscall-tests gpio-safety-guard-canary the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint
 # The same line through the io_ring: the SQ poller's `OP_CALL Gpio::set_dir`.

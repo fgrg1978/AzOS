@@ -238,6 +238,8 @@ const NCQ_LOG_TAG: u8 = 0x1F;
 
 pub const SECTOR_SIZE: usize = 512;
 const PAGE: usize = 4096;
+/// The sectors a 48-bit LBA names.
+const MAX_LBA_SECTORS: u64 = 1 << 48;
 
 /// LBA range entries in one 512-byte DATA SET MANAGEMENT block (8 bytes
 /// each: the 48-bit LBA, then a 16-bit sector count), and the sectors one
@@ -269,6 +271,8 @@ const IB_OFF: usize = 0x600;
 const CT0_OFF: usize = 0x800;
 const CT_PRDT: usize = 0x80;
 const PRD_BYTES: usize = 16;
+/// The bytes one PRDT entry names at most (a 22-bit count minus one).
+const PRD_MAX_BYTES: usize = 1 << 22;
 /// One slot's command table, and how many fit after `CT0_OFF` in the first
 /// page and in each further page.
 const CT_BYTES: usize = (CT_PRDT + XFER_PAGES * PRD_BYTES).next_multiple_of(128);
@@ -375,8 +379,12 @@ pub fn cmd_header(write: bool, prdtl: usize, ctba: u64) -> [u32; 8] {
 
 /// One PRDT entry: the data base address, a reserved dword, and the byte
 /// count minus one (22 bits; the interrupt-on-completion bit stays clear).
-pub fn prd_entry(pa: u64, len: usize) -> [u32; 4] {
-    [pa as u32, (pa >> 32) as u32, 0, (len as u32 - 1) & 0x3F_FFFF]
+/// `None` for a length the entry cannot hold (0, or past 4 MiB).
+pub fn prd_entry(pa: u64, len: usize) -> Option<[u32; 4]> {
+    if !(1..=PRD_MAX_BYTES).contains(&len) && !cfg!(feature = "ahci-no-guards-canary") {
+        return None;
+    }
+    Some([pa as u32, (pa >> 32) as u32, 0, (len as u32 - 1) & 0x3F_FFFF])
 }
 
 /// What IDENTIFY DEVICE says that the driver needs.
@@ -461,6 +469,8 @@ pub fn decode_identify(w: &[u16; 256]) -> Result<Ident, AhciError> {
     let major = if w[80] == 0xFFFF { 0 } else { (1..=14).rev().find(|b| w[80] >> b & 1 != 0).unwrap_or(0) };
     let trim = major >= 7 && w[169] & 1 != 0;
     let write_cache = w[87] & 0xC000 != 0x4000 || w[85] & (1 << 5) != 0;
+    // A 48-bit LBA names 2^48 sectors; the FIS cannot address more.
+    let sectors = if cfg!(feature = "ahci-no-guards-canary") { sectors } else { sectors.min(MAX_LBA_SECTORS) };
     Ok(Ident { sectors, flush_ext: w[83] & (1 << 13) != 0, flush: w[83] & (1 << 12) != 0, write_cache, ncq_depth, fua, trim })
 }
 
@@ -1220,7 +1230,8 @@ impl<R: Mmio> Ahci<R> {
     fn build_internal(&self, fis: &[u8; 20]) {
         let ct = self.cl_va + IT_OFF;
         Self::put_fis(ct, fis);
-        for (j, d) in prd_entry(self.cl_pa + IB_OFF as u64, SECTOR_SIZE).iter().enumerate() {
+        let prd = prd_entry(self.cl_pa + IB_OFF as u64, SECTOR_SIZE).expect("a sector fits one PRD");
+        for (j, d) in prd.iter().enumerate() {
             put32(ct + CT_PRDT + 4 * j, *d);
         }
         self.put_header(0, cmd_header(false, 1, self.cl_pa + IT_OFF as u64));
@@ -1272,19 +1283,22 @@ impl<R: Mmio> Ahci<R> {
     }
 
     /// Slot `k`'s command table: the FIS, and a PRDT of `bytes` over its
-    /// staging pages; returns the PRDT's length. The header is written when
-    /// the command is issued.
-    fn build_slot(&self, k: usize, fis: &[u8; 20], bytes: usize) -> u16 {
+    /// staging pages; returns the PRDT's length (`None`: it does not fit). The
+    /// header is written when the command is issued.
+    fn build_slot(&self, k: usize, fis: &[u8; 20], bytes: usize) -> Option<u16> {
         let ct = self.ct_va[k];
         Self::put_fis(ct, fis);
         let n = bytes.div_ceil(PAGE);
+        if n > XFER_PAGES {
+            return None;
+        }
         for i in 0..n {
             let len = (bytes - i * PAGE).min(PAGE);
-            for (j, d) in prd_entry(self.bounce_pa[k][i], len).iter().enumerate() {
+            for (j, d) in prd_entry(self.bounce_pa[k][i], len)?.iter().enumerate() {
                 put32(ct + CT_PRDT + i * PRD_BYTES + 4 * j, *d);
             }
         }
-        n as u16
+        Some(n as u16)
     }
 
     // ---- Events ----
@@ -1932,6 +1946,10 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
         if k >= self.slots || self.claimed.load(Ordering::Acquire) >> k & 1 == 0 || !self.recovery.live() {
             return Err(());
         }
+        // FUA is a write's: a flush or a discard that carries it is a layer bug.
+        if cmd.fua && cmd.op != HwOp::Write && !cfg!(feature = "ahci-no-guards-canary") {
+            return Err(());
+        }
         let (fis, write, bytes, optional, budget_us, queued) = match cmd.op {
             HwOp::Read | HwOp::Write => {
                 let bytes = cmd.sectors as usize * SECTOR_SIZE;
@@ -1999,7 +2017,7 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
             }
             HwOp::Discard => return Err(()),
         };
-        let prdtl = self.build_slot(k, &fis, bytes);
+        let Some(prdtl) = self.build_slot(k, &fis, bytes) else { return Err(()) };
         let mut st = self.st.lock();
         if !self.recovery.live() {
             return Err(());
@@ -2065,6 +2083,10 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
 
     fn copy_out(&self, tag: u8, mut off: usize, dst: &mut [u8]) {
         let k = tag as usize;
+        let in_slot = off.checked_add(dst.len()).is_some_and(|end| end <= XFER_PAGES * PAGE);
+        if (k >= self.slots || !in_slot) && !cfg!(feature = "ahci-no-guards-canary") {
+            return;
+        }
         let mut done = 0;
         while done < dst.len() {
             let n = (dst.len() - done).min(PAGE - off % PAGE);
@@ -2085,7 +2107,9 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
         // reused (a command the HBA could not recall may still be writing to
         // the staging pages). After a reset that brought the disk back the
         // HBA's engine was stopped, so it writes to none of them.
-        self.claimed.fetch_and(!(1u32 << tag), Ordering::AcqRel);
+        if (tag as usize) < self.slots || cfg!(feature = "ahci-no-guards-canary") {
+            self.claimed.fetch_and(!(1u32 << tag), Ordering::AcqRel);
+        }
     }
 
     fn wait(&self, until_ns: u64) -> bool {
@@ -2166,15 +2190,19 @@ static TOKEN: AtomicU32 = AtomicU32::new(u32::MAX);
 /// where the machine routes none (the controller is polled). `requester_id`:
 /// the function's PCI requester ID, which names its DMA domain (whether its
 /// DMA is coherent with the CPU's caches).
+///
+/// # Safety
+/// `abar` must be the HBA's ABAR (BAR 5), mapped for the life of the kernel
+/// and large enough for every register the driver names (the first port's
+/// registers and the ports the HBA implements).
 #[cfg(feature = "ahci")]
-pub fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_token: Option<u32>) -> Result<(), AhciError> {
+pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_token: Option<u32>) -> Result<(), AhciError> {
     if crate::queue::bound().is_some() || CLAIMED.swap(true, Ordering::AcqRel) {
         return Err(AhciError::Taken);
     }
     // Before the HBA can interrupt: the arm that recognises its token.
     TOKEN.store(msi_token.unwrap_or(u32::MAX), Ordering::Release);
-    // SAFETY: `abar` is the HBA's ABAR, mapped by the kernel's PCI bring-up;
-    // every register offset the driver names is inside the window.
+    // SAFETY: the caller's contract: `abar` is the mapped ABAR.
     let window = unsafe { azos_drvkit::Window::new(abar) };
     let dma = azos_dma::registry::domain_for(requester_id);
     if !dma.coherent() {
