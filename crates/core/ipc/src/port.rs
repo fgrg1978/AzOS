@@ -1272,7 +1272,9 @@ pub fn port_doorbell_bucket_live(obj: u32) -> bool {
 pub fn port_unbind_kind(r: u32, kind: PortSourceKind) {
     let mut t = PORTS.lock_irqsave();
     let Ok(i) = live_index(&t, r) else { return };
-    if let Some(s) = t[i].sources.iter().position(|src| src.kind == kind) {
+    // A slot already gone holds an event not yet taken, and is not the bind
+    // being undone.
+    if let Some(s) = t[i].sources.iter().position(|src| src.kind == kind && src.gone == 0) {
         free_source_locked(&mut t[i], s);
     }
 }
@@ -3340,6 +3342,25 @@ mod tests {
         port_domain_gone(0x0009_0001, 0);
         assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "nobody is told what nobody watches");
         assert_eq!(DOMAIN_BOUND.load(Ordering::Relaxed), before, "and the count is exact");
+    }
+
+    /// Undoing a fresh bind frees that bind's slot, not an older binding of the
+    /// same Domain whose end is marked and not yet taken.
+    #[test]
+    fn undoing_a_bind_leaves_an_untaken_end_of_the_same_domain() {
+        if !azos_limits::DOMAIN_DEATH_NOTICE {
+            return;
+        }
+        let _g = setup();
+        let r = port_create_ref(1).unwrap();
+        let dom = 0x000B_0004;
+        port_bind_domain(r, dom, 5, 0xA1, None).unwrap();
+        port_domain_gone(dom, 7);
+        port_bind_domain(r, dom, 6, 0xA2, None).unwrap();
+        port_unbind_kind(r, PortSourceKind::Domain(dom));
+        let e = port_poll_ref(r).expect("the older binding's end is still there");
+        assert_eq!((e.key, e.source_id), (0xA1, 7));
+        assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "and the undone bind is gone");
     }
 
     /// `SYS_CAP_CLOSE` of the table's last `READ` handle to a Domain drops the
