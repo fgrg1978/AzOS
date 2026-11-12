@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The words of the file calls: how a file is opened ([`OpenFlags`],
-//! `NODE_OPENAT`'s `w1`). The Linux `O_*` words are translated in
-//! `azos_linux_abi::open_flags`.
+//! `NODE_OPENAT`'s `w1`) and what a name is ([`Stat`], `NODE_STATAT`'s
+//! record). The Linux `O_*` words and `struct stat` are made in
+//! `azos_linux_abi`.
 
 use crate::cap::CapPerms;
+use crate::syscall_nr::{STAT_BYTES, STAT_OFF_ATIME, STAT_OFF_CTIME, STAT_OFF_KIND, STAT_OFF_MTIME, STAT_OFF_RIGHTS, STAT_OFF_SIZE};
 
 /// How `NODE_OPENAT` opens a name: a bit set, at least one of `READ` and
 /// `WRITE`. A bit this type does not name is `-EINVAL`.
@@ -81,5 +83,100 @@ impl core::ops::BitOr for OpenFlags {
     #[inline(always)]
     fn bitor(self, o: Self) -> Self {
         self.union(o)
+    }
+}
+
+/// What a name in the tree is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum NodeKind {
+    /// Bytes at offsets: read, written, mapped.
+    File = 1,
+    /// A directory: names beneath it.
+    Dir = 2,
+    /// A byte stream with no offsets (a device node).
+    Stream = 3,
+}
+
+impl NodeKind {
+    /// The record's word, `None` for one this type does not name.
+    #[inline(always)]
+    pub const fn from_word(w: u32) -> Option<Self> {
+        match w {
+            1 => Some(Self::File),
+            2 => Some(Self::Dir),
+            3 => Some(Self::Stream),
+            _ => None,
+        }
+    }
+}
+
+/// The record `NODE_STATAT` writes (`syscall_nr::STAT_BYTES`, the layout
+/// that constant documents): what a name is, how large, when it changed, and
+/// what the caller's trees allow on it. There are no owners and no mode bits:
+/// authority is the capability, and `rights` is the part of it that reaches
+/// this name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stat {
+    /// Bytes.
+    pub size: u64,
+    /// What the name is.
+    pub kind: NodeKind,
+    /// `READ`, and `WRITE` when a tree the caller holds with `WRITE` covers
+    /// the name (an open for writing would be admitted).
+    pub rights: CapPerms,
+    /// Seconds since the Unix epoch, 0 when the filesystem keeps none.
+    pub atime: u64,
+    /// As `atime`, of the last change of the bytes.
+    pub mtime: u64,
+    /// As `atime`, of the last change of the entry.
+    pub ctime: u64,
+}
+
+impl Stat {
+    /// The wire record.
+    pub fn to_bytes(&self) -> [u8; STAT_BYTES] {
+        let mut b = [0u8; STAT_BYTES];
+        b[STAT_OFF_SIZE..STAT_OFF_SIZE + 8].copy_from_slice(&self.size.to_le_bytes());
+        b[STAT_OFF_KIND..STAT_OFF_KIND + 4].copy_from_slice(&(self.kind as u32).to_le_bytes());
+        b[STAT_OFF_RIGHTS..STAT_OFF_RIGHTS + 4].copy_from_slice(&u32::from(self.rights.bits()).to_le_bytes());
+        b[STAT_OFF_ATIME..STAT_OFF_ATIME + 8].copy_from_slice(&self.atime.to_le_bytes());
+        b[STAT_OFF_MTIME..STAT_OFF_MTIME + 8].copy_from_slice(&self.mtime.to_le_bytes());
+        b[STAT_OFF_CTIME..STAT_OFF_CTIME + 8].copy_from_slice(&self.ctime.to_le_bytes());
+        b
+    }
+
+    /// The record in `b`; `None` for a kind or a right this ABI does not name.
+    pub fn from_bytes(b: &[u8; STAT_BYTES]) -> Option<Self> {
+        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let u64_at = |o: usize| {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&b[o..o + 8]);
+            u64::from_le_bytes(w)
+        };
+        let rights = u32_at(STAT_OFF_RIGHTS);
+        if rights & !u32::from(CapPerms::RW.bits()) != 0 {
+            return None;
+        }
+        Some(Self {
+            size: u64_at(STAT_OFF_SIZE),
+            kind: NodeKind::from_word(u32_at(STAT_OFF_KIND))?,
+            rights: CapPerms::from_bits_truncate(rights as u8),
+            atime: u64_at(STAT_OFF_ATIME),
+            mtime: u64_at(STAT_OFF_MTIME),
+            ctime: u64_at(STAT_OFF_CTIME),
+        })
+    }
+
+    /// A directory.
+    #[inline(always)]
+    pub fn is_dir(&self) -> bool {
+        self.kind == NodeKind::Dir
+    }
+
+    /// An open for writing would be admitted.
+    #[inline(always)]
+    pub fn writable(&self) -> bool {
+        self.rights.contains(CapPerms::WRITE)
     }
 }

@@ -873,17 +873,13 @@ pub(crate) fn install_ring3_seams() {
                 })
             }
 
-            /// The VFS's `vfs_stat` (the backend mounted under the path),
-            /// laid out by the syscall layer.
-            fn stat(&self, path: &[u8]) -> Result<azos_syscall::file_ops::StatOut, i64> {
+            /// The VFS's `vfs_stat` (the backend mounted under the path), as
+            /// the native record; the syscall layer fills its rights.
+            fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
                 self.stat_beneath(azos_fs::vfs::ROOT_DIR, path)
             }
-            fn stat_beneath(&self, root: &[u8], path: &[u8]) -> Result<azos_syscall::file_ops::StatOut, i64> {
-                let st = azos_fs::vfs::vfs_stat_beneath(root, path).map_err(fs_errno)?;
-                Ok(azos_syscall::file_ops::StatOut {
-                    size: st.size, mode: st.mode, nlink: st.nlink, uid: st.uid,
-                    gid: st.gid, atime: st.atime, mtime: st.mtime, ctime: st.ctime,
-                })
+            fn stat_beneath(&self, root: &[u8], path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
+                azos_fs::vfs::vfs_stat_beneath(root, path).map(|st| st.native()).map_err(fs_errno)
             }
 
             // ── Owner round 23: rmdir, rename, truncate, fsync, statfs ──

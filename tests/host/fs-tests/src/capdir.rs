@@ -212,3 +212,19 @@ fn the_native_open_flags_become_the_vfs_word() {
         }
     }
 }
+
+/// **The native record of an entry says what it is**: a directory is
+/// `Dir`, a character device node `Stream`, anything else `File`; the size
+/// and times carry over, and no rights (the caller's trees fill them).
+#[test]
+fn an_entry_becomes_its_native_record() {
+    use azos_abi::fs::NodeKind;
+    let mut f = vfs::FileStat::file(4096, 0);
+    f.mtime = 9;
+    let n = f.native();
+    assert_eq!((n.kind, n.size, n.mtime, n.rights), (NodeKind::File, 4096, 9, azos_abi::cap::CapPerms::NONE));
+    assert_eq!(vfs::FileStat::dir(0).native().kind, NodeKind::Dir);
+    let mut dev = vfs::FileStat::file(0, 0);
+    dev.mode = vfs::S_IFCHR | 0o620;
+    assert_eq!(dev.native().kind, NodeKind::Stream);
+}

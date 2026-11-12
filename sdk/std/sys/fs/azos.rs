@@ -91,7 +91,7 @@ impl FileAttr {
     }
 
     pub fn perm(&self) -> FilePermissions {
-        FilePermissions { readonly: self.stat.readonly() }
+        FilePermissions { readonly: !self.stat.writable() }
     }
 
     pub fn file_type(&self) -> FileType {

@@ -204,8 +204,9 @@ mapped at once) and is booked in the region, one per task and region
 space ending takes it back without freeing a frame of the region. With `SHM_MAP_OP_PROTECT` in `a1` it instead changes
 the protection of the caller's mapping, never past what the map allowed
 (`SHM_MAP_PROT_WRITE` makes it writable again). With handle 0 it maps anonymous
-memory: `a2` length, `a3` protection (`PROT_READ` 1, `PROT_WRITE` 2; `PROT_EXEC`
-is `Invalid`, so writable and executable never coexist). `SYS_MO_UNMAP` removes
+memory: `a2` length, `a3` protection (`azos_abi::mem::Prot`: `READ`, `WRITE`;
+it has no execute bit and any other bit is `Invalid`, so writable and executable
+never coexist). `SYS_MO_UNMAP` removes
 the mapping and revokes the capability, giving back every reference the caller
 held.
 

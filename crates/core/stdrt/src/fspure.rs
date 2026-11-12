@@ -4,8 +4,6 @@
 //! the open flags of `OpenOptions`, and the stat record. No call, no allocation,
 //! so `tests/host/stdrt-tests` builds this file on the host.
 
-use azos_abi::syscall_nr::{STAT_BYTES, STAT_OFF_ATIME, STAT_OFF_CTIME, STAT_OFF_MODE, STAT_OFF_MTIME, STAT_OFF_SIZE};
-use azos_abi::syscall_nr::{STAT_S_IFDIR, STAT_S_IFMT};
 
 /// Bytes the kernel reads for a path, its NUL included.
 pub const PATH_MAX: usize = azos_abi::syscall_nr::PATH_MAX_BYTES;
@@ -145,28 +143,4 @@ pub fn open_flags(read: bool, write: bool, append: bool, truncate: bool, create:
 }
 
 /// What the native stat record says of a name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stat {
-    pub size: u64,
-    pub mode: u32,
-    pub atime: u64,
-    pub mtime: u64,
-    pub ctime: u64,
-}
-
-impl Stat {
-    pub fn decode(b: &[u8; STAT_BYTES]) -> Stat {
-        let u64at = |o: usize| u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]]);
-        let mode = u32::from_le_bytes([b[STAT_OFF_MODE], b[STAT_OFF_MODE + 1], b[STAT_OFF_MODE + 2], b[STAT_OFF_MODE + 3]]);
-        Stat { size: u64at(STAT_OFF_SIZE), mode, atime: u64at(STAT_OFF_ATIME), mtime: u64at(STAT_OFF_MTIME), ctime: u64at(STAT_OFF_CTIME) }
-    }
-
-    pub fn is_dir(&self) -> bool {
-        self.mode & STAT_S_IFMT == STAT_S_IFDIR
-    }
-
-    /// No write bit: the only permission `std` reports.
-    pub fn readonly(&self) -> bool {
-        self.mode & 0o222 == 0
-    }
-}
+pub use azos_abi::fs::Stat;

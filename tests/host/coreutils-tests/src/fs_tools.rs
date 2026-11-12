@@ -234,10 +234,25 @@ fn stat_prints_kind_size_and_time() {
     assert_eq!(run(&mut m, "stat", &["a", "d"]), 0);
     assert_eq!(
         m.out(),
-        "  File: a\n  Type: file\n  Size: 5 bytes\nModify: 2023-11-14 22:13:20 UTC\n\
-         \x20 File: d\n  Type: directory\n  Size: 0 bytes\n"
+        "  File: a\n  Type: file\n  Size: 5 bytes\nAccess: read, write\nModify: 2023-11-14 22:13:20 UTC\n\
+         \x20 File: d\n  Type: directory\n  Size: 0 bytes\nAccess: read, write\n"
     );
     assert_eq!(run(&mut m, "stat", &["zz"]), 1);
+}
+
+/// `stat` says what the caller may do with the name: the rights its trees
+/// allow, not a mode or an owner.
+#[test]
+fn stat_prints_the_rights_the_trees_allow() {
+    let mut m = base();
+    m.file("/w/ro/f", "x").file("/w/rw", "y");
+    m.read_only = Some(b"/w/ro".to_vec());
+    assert_eq!(run(&mut m, "stat", &["ro/f", "rw"]), 0);
+    assert_eq!(
+        m.out(),
+        "  File: ro/f\n  Type: file\n  Size: 1 bytes\nAccess: read\n\
+         \x20 File: rw\n  Type: file\n  Size: 1 bytes\nAccess: read, write\n"
+    );
 }
 
 #[test]

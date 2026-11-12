@@ -108,6 +108,9 @@ beneath-default-open-canary = []
 # Host canary (syscall-tests `fs_tree_caps`): the Linux personality's stat and listing
 # ask no held tree and root every path at `/`.
 linux-path-unfloored-canary = []
+# Gate canary (N7): a stat reports READ | WRITE on every name, whatever the
+# caller's trees allow; `a_stat_reports_what_the_trees_allow` fails.
+rights-always-rw-canary = []
 # Canaries of `devices.rs` (built by tests/host/syscall-tests): a controller
 # that is not registered is answered by the board's; the safety core's lines
 # are not kept from an acting Gpio op.

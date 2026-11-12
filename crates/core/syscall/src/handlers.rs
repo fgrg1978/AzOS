@@ -1740,8 +1740,8 @@ impl KpathRoot {
     }
 
     /// The record of `path` beneath the root (`NODE_STATAT`'s seam).
-    pub(crate) fn stat(&self, path: &[u8]) -> Result<crate::file_ops::StatOut, i64> {
-        fs_or_nosys()?.stat_beneath(self.root(), path)
+    pub(crate) fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
+        fs_or_nosys()?.stat_beneath(self.root(), path).map(|st| azos_abi::fs::Stat { rights: entry_rights(path, st.kind), ..st })
     }
 
     /// Entry `index` of the directory `path` beneath the root
@@ -2359,11 +2359,35 @@ fn record_to_caller(ptr: u64, bytes: &[u8]) -> Result<(), i64> {
     }
 }
 
+/// What the caller's trees allow on the absolute `path`, a `kind`, reached
+/// through a directory held with `READ`: `READ`, and `WRITE` when a tree held
+/// with `WRITE` covers it. For a file the tree must cover it as an entry (the
+/// rule an open for writing meets, [`write_tree_covers_open`]); for a
+/// directory the tree may be the directory itself, whose names it can then
+/// make and remove ([`fs_tree_gate`]). A presence test: it charges no quota
+/// and leaves no receipt.
+///
+/// Canary `rights-always-rw-canary`: every name reports `READ | WRITE`.
+pub(crate) fn entry_rights(path: &[u8], kind: azos_abi::fs::NodeKind) -> azos_abi::cap::CapPerms {
+    use azos_abi::cap::CapPerms;
+    if cfg!(feature = "rights-always-rw-canary") {
+        return CapPerms::RW;
+    }
+    let mask = azos_ipc::file_cap::trees_covering(path, kind != azos_abi::fs::NodeKind::Dir);
+    let tid = azos_sched::current_task_tid();
+    let write = mask != 0
+        && azos_ipc::cap_store::with_table(tid, |t| {
+            t.holds_kind_where(ty::FILE, CapPerms::WRITE, |r| azos_ipc::file_cap::tree_in(r, mask))
+        })
+        .unwrap_or(false);
+    if write { CapPerms::RW } else { CapPerms::READ }
+}
+
 /// `NODE_STATAT`: the record of `name` beneath `dir` (`.` the directory
-/// itself) into `out`, at least `STAT_BYTES` long: the layout `STAT_BYTES`
-/// documents. `0`, `NotFound` for no such entry, `Fault` for a buffer the
-/// caller cannot write. No write authority: it reports what an open would
-/// find.
+/// itself) into `out`, at least `STAT_BYTES` long ([`azos_abi::fs::Stat`]),
+/// its rights the caller's ([`entry_rights`]). `0`, `NotFound` for no such
+/// entry, `Fault` for a buffer the caller cannot write. No write
+/// authority: it reports what an open would find.
 pub fn sys_statat(dir_raw: u64, name_ptr: u64, out: u64) -> i64 {
     use azos_abi::syscall_nr::STAT_BYTES;
     if out == 0 { return azos_abi::error::Status::Fault.to_syscall_ret(); }
@@ -2372,6 +2396,7 @@ pub fn sys_statat(dir_raw: u64, name_ptr: u64, out: u64) -> i64 {
     let (n, root_len) = match name_in_root(dir_raw, azos_abi::invoke::NODE_STATAT, name_ptr, false, &mut path, &mut root) { Ok(r) => r, Err(e) => return e };
     let ops = match fs_or_nosys() { Ok(o) => o, Err(e) => return e };
     let st = match ops.stat_beneath(caller_root(&root[..root_len]), &path[..n]) { Ok(st) => st, Err(e) => return e };
+    let st = azos_abi::fs::Stat { rights: entry_rights(&path[..n], st.kind), ..st };
     match record_to_caller(out, &st.to_bytes()[..STAT_BYTES]) { Ok(()) => 0, Err(e) => e }
 }
 

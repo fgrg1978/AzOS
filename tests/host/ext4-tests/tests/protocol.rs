@@ -163,9 +163,11 @@ fn stat_list_and_statfs_answer_the_records() {
     let out = Extent { off: OUT, len: STAT_BYTES as u32 };
     let n = name(&s, "big.bin");
     assert_eq!(outcome::served(dir.statat(n, 0, out)), Ok(()));
-    let r = s.borrow().host.region[OUT as usize..OUT as usize + 16].to_vec();
-    assert_eq!(u64::from_le_bytes(r[..8].try_into().unwrap()), big().len() as u64);
-    assert_eq!(u32::from_le_bytes(r[8..12].try_into().unwrap()) & 0o170000, 0o100000);
+    let r: [u8; STAT_BYTES] = s.borrow().host.region[OUT as usize..OUT as usize + STAT_BYTES].try_into().unwrap();
+    let st = azos_abi::fs::Stat::from_bytes(&r).expect("a native record");
+    assert_eq!(st.size, big().len() as u64);
+    assert_eq!(st.kind, azos_abi::fs::NodeKind::File);
+    assert_eq!(st.rights, azos_abi::cap::CapPerms::READ, "a read-only volume");
 
     let mut names = Vec::new();
     let out = Extent { off: OUT, len: READDIR_NAME_BYTES as u32 };

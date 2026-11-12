@@ -261,8 +261,7 @@ impl Files for SysFiles {
 
     fn exists(&mut self, path: &[u8]) -> bool {
         let Some((p, n)) = Self::cstr(path) else { return false };
-        let mut st = [0u8; azos_abi::syscall_nr::STAT_BYTES];
-        sys::beneath_root(&p[..n]).and_then(|(d, name)| sys::stat_at(d, name, &mut st)).is_ok()
+        sys::beneath_root(&p[..n]).and_then(|(d, name)| sys::stat_at(d, name)).is_ok()
     }
 
     fn mkdir(&mut self, path: &[u8]) -> bool {

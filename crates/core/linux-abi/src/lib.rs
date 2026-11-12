@@ -356,7 +356,46 @@ pub fn blocks_512(size: i64) -> i64 {
     size.max(0).saturating_add(511) / 512
 }
 
+/// `st_mode` of a native record: the type bits of `kind`, and permission
+/// bits that say what `rights` allows, the same for owner, group and others
+/// (there are no users): `READ` is `r`, `WRITE` the owner's `w`, and a
+/// directory that can be read can be searched (`x`).
+pub fn mode_of(kind: azos_abi::fs::NodeKind, rights: azos_abi::cap::CapPerms) -> u32 {
+    use azos_abi::cap::CapPerms;
+    use azos_abi::fs::NodeKind;
+    let read = rights.contains(CapPerms::READ);
+    let ty = match kind {
+        NodeKind::File => mode::S_IFREG,
+        NodeKind::Dir => mode::S_IFDIR,
+        NodeKind::Stream => mode::S_IFCHR,
+    };
+    let r = if read { 0o444 } else { 0 };
+    let w = if rights.contains(CapPerms::WRITE) { 0o200 } else { 0 };
+    let x = if read && kind == NodeKind::Dir { 0o111 } else { 0 };
+    ty | r | w | x
+}
+
 impl Stat {
+    /// The `struct stat` of the native record `n` (`NODE_STATAT`'s), named
+    /// `ino` on device `dev`: one link, no owner, the size saturated and its
+    /// 512-byte blocks.
+    pub fn from_native(n: &azos_abi::fs::Stat, dev: u64, ino: u64) -> Stat {
+        let size = size_word(n.size);
+        Stat {
+            dev,
+            ino,
+            mode: mode_of(n.kind, n.rights),
+            nlink: 1,
+            size,
+            blksize: 512,
+            blocks: blocks_512(size),
+            atime: n.atime as i64,
+            mtime: n.mtime as i64,
+            ctime: n.ctime as i64,
+            rdev: 0,
+        }
+    }
+
     /// The asm-generic `struct stat` (musl `arch/{riscv64,aarch64}/bits/stat.h`):
     /// dev@0 ino@8 mode@16 nlink@20 uid@24 gid@28 rdev@32 size@48 blksize@56
     /// blocks@64 atime@72 mtime@88 ctime@104, nanoseconds after each time.

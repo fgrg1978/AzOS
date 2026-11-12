@@ -60,6 +60,8 @@ pub struct Stat {
     pub size: u64,
     /// Seconds since the epoch, 0 when the filesystem keeps none.
     pub mtime: u64,
+    /// The caller's trees let it write the name.
+    pub writable: bool,
 }
 
 /// Longest entry name `readdir` returns.

@@ -32,12 +32,11 @@
 //! [`Claim`]: azos_sync::claim::Claim
 
 use crate::vfs::{
-    DirEnt, FileStat, FileSystem, FsErr, InodeKey, StatFs, INODE_KEY_LEN, S_IFDIR,
+    DirEnt, FileStat, FileSystem, FsErr, InodeKey, StatFs, INODE_KEY_LEN, S_IFCHR,
 };
 use azos_abi::syscall_nr::{
     READDIR_NAME_BYTES, STATFS_BYTES, STATFS_OFF_BFREE, STATFS_OFF_BLOCKS, STATFS_OFF_BSIZE, STATFS_OFF_FFREE,
-    STATFS_OFF_FILES, STATFS_OFF_TYPE, STAT_BYTES, STAT_OFF_ATIME, STAT_OFF_CTIME, STAT_OFF_GID, STAT_OFF_MODE,
-    STAT_OFF_MTIME, STAT_OFF_NLINK, STAT_OFF_SIZE, STAT_OFF_UID,
+    STATFS_OFF_FILES, STATFS_OFF_TYPE, STAT_BYTES, STAT_OFF_RIGHTS,
 };
 use azos_devif::fs::{
     read_checked, DirCall, DirClient, Extent, NodeCall, NodeClient, IS_DIR, NAME_TOO_LONG, NOT_DIR, NOT_FOUND,
@@ -314,19 +313,21 @@ impl EndpointFs {
         if !link.get(OUT_OFF, &mut b) {
             return Err(FsErr::Io);
         }
-        let mode = u32_at(&b, STAT_OFF_MODE);
-        Ok(FileStat {
-            size: u64_at(&b, STAT_OFF_SIZE),
-            is_dir: mode & 0o170000 == S_IFDIR,
-            cookie: 0,
-            mode,
-            uid: u32_at(&b, STAT_OFF_UID),
-            gid: u32_at(&b, STAT_OFF_GID),
-            nlink: u32_at(&b, STAT_OFF_NLINK),
-            atime: u64_at(&b, STAT_OFF_ATIME),
-            mtime: u64_at(&b, STAT_OFF_MTIME),
-            ctime: u64_at(&b, STAT_OFF_CTIME),
-        })
+        // The server's rights word means nothing here: the caller's trees
+        // say what is allowed, and the syscall layer fills it.
+        b[STAT_OFF_RIGHTS..STAT_OFF_RIGHTS + 4].fill(0);
+        let n = azos_abi::fs::Stat::from_bytes(&b).ok_or(FsErr::Io)?;
+        let mut st = match n.kind {
+            azos_abi::fs::NodeKind::Dir => FileStat::dir(n.size),
+            _ => FileStat::file(n.size, 0),
+        };
+        if n.kind == azos_abi::fs::NodeKind::Stream {
+            st.mode = S_IFCHR | 0o644;
+        }
+        st.atime = n.atime;
+        st.mtime = n.mtime;
+        st.ctime = n.ctime;
+        Ok(st)
     }
 }
 

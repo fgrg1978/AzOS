@@ -4,7 +4,9 @@
 //! paths made absolute, the open flags of `OpenOptions`, the stat record.
 //! The calls are covered from ring 3 by the boot rows of the ported programs.
 
-use azos_abi::syscall_nr::{STAT_BYTES, STAT_OFF_MODE, STAT_OFF_MTIME, STAT_OFF_SIZE, STAT_S_IFDIR, STAT_S_IFREG};
+use azos_abi::cap::CapPerms;
+use azos_abi::fs::NodeKind;
+use azos_abi::syscall_nr::{STAT_BYTES, STAT_OFF_KIND, STAT_OFF_MTIME, STAT_OFF_RIGHTS, STAT_OFF_SIZE};
 use azos_stdrt::fspure::{normalize, open_flags, parent_of, OpenError, OpenFlags as F, PathError, Stat, PATH_MAX};
 
 fn norm(base: &str, path: &str) -> Result<String, PathError> {
@@ -79,31 +81,32 @@ fn impossible_combinations_are_refused() {
     assert_eq!(open_flags(false, true, false, false, false, true), Err(OpenError::CreateNew));
 }
 
-fn record(size: u64, mode: u32, mtime: u64) -> [u8; STAT_BYTES] {
+fn record(size: u64, kind: NodeKind, rights: CapPerms, mtime: u64) -> [u8; STAT_BYTES] {
     let mut b = [0u8; STAT_BYTES];
     b[STAT_OFF_SIZE..STAT_OFF_SIZE + 8].copy_from_slice(&size.to_le_bytes());
-    b[STAT_OFF_MODE..STAT_OFF_MODE + 4].copy_from_slice(&mode.to_le_bytes());
+    b[STAT_OFF_KIND..STAT_OFF_KIND + 4].copy_from_slice(&(kind as u32).to_le_bytes());
+    b[STAT_OFF_RIGHTS..STAT_OFF_RIGHTS + 4].copy_from_slice(&u32::from(rights.bits()).to_le_bytes());
     b[STAT_OFF_MTIME..STAT_OFF_MTIME + 8].copy_from_slice(&mtime.to_le_bytes());
     b
 }
 
 /// The stat record decodes at the offsets the ABI documents.
-/// **Canary:** reading the size from the mode offset gives 0o100644, not 4096.
+/// **Canary:** reading the size from the kind offset gives 1, not 4096.
 #[test]
 fn the_stat_record_decodes() {
-    let s = Stat::decode(&record(4096, STAT_S_IFREG | 0o644, 1_700_000_000));
+    let s = Stat::from_bytes(&record(4096, NodeKind::File, CapPerms::RW, 1_700_000_000)).unwrap();
     assert_eq!((s.size, s.mtime), (4096, 1_700_000_000));
     assert!(!s.is_dir());
-    assert!(!s.readonly());
-    let d = Stat::decode(&record(0, STAT_S_IFDIR | 0o755, 0));
+    assert!(s.writable());
+    let d = Stat::from_bytes(&record(0, NodeKind::Dir, CapPerms::RW, 0)).unwrap();
     assert!(d.is_dir());
 }
 
-/// Read-only is the absence of every write bit.
+/// Read-only (`std`'s permission) is the absence of the `WRITE` right.
 #[test]
-fn readonly_means_no_write_bit() {
-    assert!(Stat::decode(&record(1, STAT_S_IFREG | 0o444, 0)).readonly());
-    assert!(!Stat::decode(&record(1, STAT_S_IFREG | 0o464, 0)).readonly());
+fn readonly_means_no_write_right() {
+    assert!(!Stat::from_bytes(&record(1, NodeKind::File, CapPerms::READ, 0)).unwrap().writable());
+    assert!(Stat::from_bytes(&record(1, NodeKind::File, CapPerms::RW, 0)).unwrap().writable());
 }
 
 /// The parent of a created name is the directory a missing-parent refusal is told apart in.

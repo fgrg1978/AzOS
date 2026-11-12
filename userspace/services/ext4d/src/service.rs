@@ -27,8 +27,7 @@
 
 use azos_abi::syscall_nr::{
     READDIR_NAME_BYTES, STATFS_BYTES, STATFS_OFF_BFREE, STATFS_OFF_BLOCKS, STATFS_OFF_BSIZE, STATFS_OFF_FFREE,
-    STATFS_OFF_FILES, STATFS_OFF_TYPE, STAT_BYTES, STAT_OFF_ATIME, STAT_OFF_CTIME, STAT_OFF_GID, STAT_OFF_MODE,
-    STAT_OFF_MTIME, STAT_OFF_NLINK, STAT_OFF_SIZE, STAT_OFF_UID,
+    STATFS_OFF_FILES, STATFS_OFF_TYPE, STAT_BYTES,
 };
 use azos_devif::fs::{
     Dir, Entry, Extent, Node, OpenNode, ReadDone, DIR_BADGE, IS_DIR, NAME_TOO_LONG, NOT_DIR, NOT_FOUND, READ_MAX,
@@ -326,16 +325,17 @@ impl<S: BlockSource, H: Host> Service<S, H> {
 }
 
 fn stat_bytes(i: &Inode) -> [u8; STAT_BYTES] {
-    let mut b = [0u8; STAT_BYTES];
-    b[STAT_OFF_SIZE..STAT_OFF_SIZE + 8].copy_from_slice(&i.size.to_le_bytes());
-    b[STAT_OFF_MODE..STAT_OFF_MODE + 4].copy_from_slice(&(i.mode as u32).to_le_bytes());
-    b[STAT_OFF_NLINK..STAT_OFF_NLINK + 4].copy_from_slice(&(i.links as u32).to_le_bytes());
-    b[STAT_OFF_UID..STAT_OFF_UID + 4].copy_from_slice(&i.uid.to_le_bytes());
-    b[STAT_OFF_GID..STAT_OFF_GID + 4].copy_from_slice(&i.gid.to_le_bytes());
-    b[STAT_OFF_ATIME..STAT_OFF_ATIME + 8].copy_from_slice(&(i.atime as u64).to_le_bytes());
-    b[STAT_OFF_MTIME..STAT_OFF_MTIME + 8].copy_from_slice(&(i.mtime as u64).to_le_bytes());
-    b[STAT_OFF_CTIME..STAT_OFF_CTIME + 8].copy_from_slice(&(i.ctime as u64).to_le_bytes());
-    b
+    use azos_abi::fs::{NodeKind, Stat};
+    // The kernel fills the rights from the caller's trees; the volume is read-only.
+    Stat {
+        size: i.size,
+        kind: if i.is_dir() { NodeKind::Dir } else { NodeKind::File },
+        rights: azos_abi::cap::CapPerms::READ,
+        atime: i.atime as u64,
+        mtime: i.mtime as u64,
+        ctime: i.ctime as u64,
+    }
+    .to_bytes()
 }
 
 fn done<T: Default>(r: Result<T, u32>) -> Out<T> {

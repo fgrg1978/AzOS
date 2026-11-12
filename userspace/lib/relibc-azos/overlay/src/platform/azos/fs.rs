@@ -128,38 +128,15 @@ fn native(r: core::result::Result<(), azos_libsys::Errno>) -> Result<()> {
 }
 
 /// What the native stat op says of an absolute path.
-struct Native {
-    size: u64,
-    mode: u32,
-    nlink: u32,
-    uid: u32,
-    gid: u32,
-    atime: u64,
-    mtime: u64,
-    ctime: u64,
-}
+type Native = azos_abi::fs::Stat;
 
 fn native_stat(path: &[u8]) -> Result<Native> {
-    use azos_abi::syscall_nr::*;
-    let mut b = [0u8; STAT_BYTES];
     let (root, name) = beneath_root(path)?;
-    native(azos_libsys::stat_at(root, name, &mut b))?;
-    let u32at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-    let u64at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-    Ok(Native {
-        size: u64at(STAT_OFF_SIZE),
-        mode: u32at(STAT_OFF_MODE),
-        nlink: u32at(STAT_OFF_NLINK),
-        uid: u32at(STAT_OFF_UID),
-        gid: u32at(STAT_OFF_GID),
-        atime: u64at(STAT_OFF_ATIME),
-        mtime: u64at(STAT_OFF_MTIME),
-        ctime: u64at(STAT_OFF_CTIME),
-    })
+    azos_libsys::stat_at(root, name).map_err(|e| errno_of(e.to_syscall_ret() as isize))
 }
 
 fn is_dir(n: &Native) -> bool {
-    n.mode & azos_abi::syscall_nr::STAT_S_IFMT == azos_abi::syscall_nr::STAT_S_IFDIR
+    n.is_dir()
 }
 
 /// `stat` of a path given with `dirfd`. The descriptor itself (an empty path
@@ -183,11 +160,11 @@ pub(crate) fn fstatat(dirfd: c_int, path: Option<CStr>, mut buf: Out<stat>, flag
     Ok(())
 }
 
+/// The Linux personality's `struct stat` of the native record: the mode from
+/// the kind and the rights, one link, no owner.
 fn fill(st: &mut stat, n: &Native) {
-    st.st_mode = n.mode as mode_t;
-    st.st_nlink = n.nlink.max(1) as _;
-    st.st_uid = n.uid as _;
-    st.st_gid = n.gid as _;
+    st.st_mode = azos_linux_abi::mode_of(n.kind, n.rights) as mode_t;
+    st.st_nlink = 1;
     st.st_size = n.size as off_t;
     st.st_blksize = 4096;
     st.st_blocks = n.size.div_ceil(512) as _;

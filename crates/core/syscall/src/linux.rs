@@ -393,7 +393,7 @@ fn resolve(dirfd: u64, path: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i
 
 /// The record of `path` beneath the held tree that covers it
 /// (`KpathRoot`): what every stat of a path the personality holds is.
-fn stat_beneath_held(path: &[u8]) -> Result<crate::file_ops::StatOut, i64> {
+fn stat_beneath_held(path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
     crate::handlers::KpathRoot::covering(path, azos_abi::invoke::NODE_STATAT)?.stat(path)
 }
 
@@ -410,7 +410,7 @@ fn lists_beneath_held(path: &[u8]) -> bool {
 fn is_dir(path: &[u8]) -> Result<bool, i64> {
     reach(k::SYS_INVOKE);
     match stat_beneath_held(path) {
-        Ok(st) => Ok(st.mode & lx::mode::S_IFMT == lx::mode::S_IFDIR),
+        Ok(st) => Ok(st.is_dir()),
         Err(e) => {
             reach(k::SYS_INVOKE);
             if lists_beneath_held(path) {
@@ -1201,7 +1201,12 @@ fn stat_fd(e: FdEnt) -> Result<lx::Stat, i64> {
                 return Err(neg(le::EIO));
             }
             let _ = ops.lseek(fd as i32, cur, 0);
-            st.mode = lx::mode::S_IFREG | 0o644;
+            // The rights of the handle itself, not of the name it was opened by.
+            let me = azos_sched::current_task_tid();
+            let rights = azos_ipc::cap_store::with_table(me, |t| t.peek_raw(CapHandle::from_raw(e.handle)))
+                .flatten()
+                .map_or(azos_abi::cap::CapPerms::READ, |(_, p, _)| p);
+            st.mode = lx::mode_of(azos_abi::fs::NodeKind::File, rights);
             st.size = end;
             st.ino = fd + 1;
         }
@@ -1223,7 +1228,8 @@ fn stat_path(path: &[u8]) -> Result<lx::Stat, i64> {
         Err(e) => {
             reach(k::SYS_INVOKE);
             if lists_beneath_held(path) {
-                crate::file_ops::StatOut { mode: lx::mode::S_IFDIR | 0o755, nlink: 1, ..Default::default() }
+                let rights = crate::handlers::entry_rights(path, azos_abi::fs::NodeKind::Dir);
+                azos_abi::fs::Stat { size: 0, kind: azos_abi::fs::NodeKind::Dir, rights, atime: 0, mtime: 0, ctime: 0 }
             } else {
                 return Err(lx::errno_from_native(e, le::ENOENT));
             }
@@ -1232,19 +1238,7 @@ fn stat_path(path: &[u8]) -> Result<lx::Stat, i64> {
     // An inode number the path names stably, so `ls -i` and `find -inum`
     // see one number per file within a boot.
     let ino = path.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    Ok(lx::Stat {
-        dev: 1,
-        ino,
-        mode: s.mode,
-        nlink: s.nlink.max(1),
-        size: lx::size_word(s.size),
-        blksize: 512,
-        blocks: lx::blocks_512(lx::size_word(s.size)),
-        atime: s.atime as i64,
-        mtime: s.mtime as i64,
-        ctime: s.ctime as i64,
-        rdev: 0,
-    })
+    Ok(lx::Stat::from_native(&s, 1, ino))
 }
 
 fn sys_fstat(fd: u64, buf: u64) -> i64 {

@@ -64,10 +64,16 @@ impl crate::file_ops::FileOps for Statter {
     fn readdir(&self, _: &[u8], _: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { unreachable!() }
     fn release_all(&self, _: u32) -> usize { unreachable!() }
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { unreachable!() }
-    fn stat(&self, path: &[u8]) -> Result<crate::file_ops::StatOut, i64> {
-        if path != b"/x/y" { return Err(-(azos_abi::error::Status::NotFound as i64)); }
-        Ok(crate::file_ops::StatOut {
-            size: 0x1_2345_6789, mode: 0o100640, nlink: 3, uid: 7, gid: 8,
+    fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
+        let kind = match path {
+            b"/x/y" => azos_abi::fs::NodeKind::File,
+            b"/x" => azos_abi::fs::NodeKind::Dir,
+            _ => return Err(-(azos_abi::error::Status::NotFound as i64)),
+        };
+        Ok(azos_abi::fs::Stat {
+            size: 0x1_2345_6789, kind,
+            // What a filesystem says of the rights is not what the caller gets.
+            rights: azos_abi::cap::CapPerms::ALL,
             atime: 0xA1, mtime: 0xB2, ctime: 0xC3,
         })
     }
@@ -78,8 +84,8 @@ static STATTER: Statter = Statter;
 /// **`NODE_STATAT` writes the documented layout** (`STAT_BYTES`'s table) for
 /// the path the name joins to, and passes the filesystem's errno on.
 ///
-/// **Canary.** Swap `STAT_OFF_UID` and `STAT_OFF_GID` in `azos_abi`: the
-/// uid/gid assertions fail.
+/// **Canary.** Swap `STAT_OFF_KIND` and `STAT_OFF_RIGHTS` in `azos_abi`: the
+/// kind/rights assertions fail.
 #[test]
 fn stat_writes_the_documented_layout() {
     use azos_abi::syscall_nr::*;
@@ -94,14 +100,51 @@ fn stat_writes_the_documented_layout() {
     let u64_at = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
     let u32_at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
     assert_eq!(u64_at(0), 0x1_2345_6789, "size is the full 64 bits at offset 0");
-    assert_eq!(u32_at(8), 0o100640);
-    assert_eq!(u32_at(12), 3);
-    assert_eq!(u32_at(16), 7, "uid");
-    assert_eq!(u32_at(20), 8, "gid");
-    assert_eq!((u64_at(24), u64_at(32), u64_at(40)), (0xA1, 0xB2, 0xC3));
-    assert_eq!((u64_at(48), u64_at(56)), (0, 0), "reserved words are zero");
+    assert_eq!(u32_at(8), azos_abi::fs::NodeKind::File as u32, "kind");
+    assert_eq!(u32_at(12), u32::from(azos_abi::cap::CapPerms::RW.bits()), "rights: the tree on / is RW");
+    assert_eq!((u64_at(16), u64_at(24), u64_at(32)), (0xA1, 0xB2, 0xC3));
+    assert_eq!((u64_at(40), u64_at(48), u64_at(56)), (0, 0, 0), "reserved words are zero");
     let other = b"nope\0";
     assert_eq!(super::sys_statat(d, other.as_ptr() as u64, out.as_mut_ptr() as u64), -(azos_abi::error::Status::NotFound as i64));
+}
+
+/// **A stat reports what the caller's trees allow on the name, not what the
+/// filesystem says.** Beneath a root held `READ` a name is `READ`; once a
+/// tree held with `WRITE` covers it, `READ | WRITE`. A write tree on a file
+/// itself (not above it) does not count, as no open of the file through it
+/// could write; one on a directory itself does, as its names can be made
+/// and removed through it.
+///
+/// **Canary** `rights-always-rw-canary`: every name reports `READ | WRITE`,
+/// so the first assertion fails.
+#[test]
+fn a_stat_reports_what_the_trees_allow() {
+    use azos_abi::cap::CapPerms;
+    let _g = serial();
+    let _u = Uninstall;
+    azos_sched::set_current_user_pt(0);
+    let tid = 0x7700_0004;
+    ipc_task_pool::shim_bind(tid, 58);
+    azos_ipc::cap_store::reset(tid);
+    azos_sched::set_current_task_tid(tid);
+    let grant = |root: &str, p: CapPerms| azos_ipc::file_cap::file_tree_grant_cap(tid, root, p).expect("tree grant").raw().as_raw() as u64;
+    let d = grant("/", CapPerms::READ);
+    crate::file_ops::set_file_ops(&STATTER);
+    let name = b"x/y\0";
+    let mut out = [0u8; azos_abi::syscall_nr::STAT_BYTES];
+    let rights = |out: &[u8; azos_abi::syscall_nr::STAT_BYTES]| azos_abi::fs::Stat::from_bytes(out).expect("a native record").rights;
+    let dir = b"x\0";
+    let mut stat = |n: &[u8]| {
+        assert_eq!(super::sys_statat(d, n.as_ptr() as u64, out.as_mut_ptr() as u64), 0);
+        rights(&out)
+    };
+    assert_eq!(stat(name), CapPerms::READ, "a read-only root");
+    assert_eq!(stat(dir), CapPerms::READ, "a read-only root");
+    grant("/x/y", CapPerms::RW);
+    assert_eq!(stat(name), CapPerms::READ, "a tree on the file itself writes nothing of it");
+    grant("/x", CapPerms::RW);
+    assert_eq!(stat(name), CapPerms::RW, "a write tree above the file");
+    assert_eq!(stat(dir), CapPerms::RW, "a write tree on the directory itself");
 }
 
 // ── Owner round 23: rmdir, rename, truncate, fsync, statfs ───────────────────

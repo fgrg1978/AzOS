@@ -139,7 +139,7 @@ pub mod time;
 pub use azos_abi::call_error;
 pub use azos_abi::cap::{targets, Cap, CapPerms, CapRef, CapTarget};
 #[cfg(not(target_arch = "riscv32"))]
-pub use azos_abi::fs::OpenFlags;
+pub use azos_abi::fs::{NodeKind, OpenFlags, Stat};
 #[cfg(not(target_arch = "riscv32"))]
 pub use azos_abi::mem::{MapFlags, Prot};
 
@@ -1788,14 +1788,16 @@ fn errno_of(rc: isize) -> Status {
     Status::from_syscall_ret(rc as i64).unwrap_or(Status::Io)
 }
 
-/// The record of `name` beneath `dir` (`NODE_STATAT`): size, type and
-/// metadata in the layout `azos_abi::syscall_nr::STAT_BYTES` documents.
-/// `NotFound` for no such entry.
-pub fn stat_at(dir: u32, name: &[u8], out: &mut [u8; azos_abi::syscall_nr::STAT_BYTES]) -> Result<(), Status> {
+/// The record of `name` beneath `dir` (`NODE_STATAT`): what it is, its size,
+/// times, and the rights the caller's trees allow on it. `NotFound` for no such
+/// entry, `Io` for a record this ABI cannot read.
+pub fn stat_at(dir: u32, name: &[u8]) -> Result<Stat, Status> {
     if !has_nul(name) {
         return Err(Status::Invalid);
     }
-    fs_done(invoke(dir, invoke_abi::NODE_STATAT, [name.as_ptr() as u64, out.as_mut_ptr() as u64, 0, 0]).0)
+    let mut out = [0u8; azos_abi::syscall_nr::STAT_BYTES];
+    fs_done(invoke(dir, invoke_abi::NODE_STATAT, [name.as_ptr() as u64, out.as_mut_ptr() as u64, 0, 0]).0)?;
+    Stat::from_bytes(&out).ok_or(Status::Io)
 }
 
 /// Size of the name buffer [`readdir_at`] must be given. The kernel writes

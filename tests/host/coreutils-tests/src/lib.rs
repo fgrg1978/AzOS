@@ -179,12 +179,13 @@ impl Host for Mem {
     }
 
     fn stat(&mut self, p: &[u8]) -> Result<Stat, Error> {
+        let writable = !self.read_only.as_ref().is_some_and(|ro| p.starts_with(ro));
         if p == b"/" {
-            return Ok(Stat { kind: Kind::Dir, size: 0, mtime: 0 });
+            return Ok(Stat { kind: Kind::Dir, size: 0, mtime: 0, writable });
         }
         match self.tree.get(p).ok_or(Error::NotFound)? {
-            Node::Dir => Ok(Stat { kind: Kind::Dir, size: 0, mtime: 0 }),
-            Node::File { data, mtime } => Ok(Stat { kind: Kind::File, size: data.len() as u64, mtime: *mtime }),
+            Node::Dir => Ok(Stat { kind: Kind::Dir, size: 0, mtime: 0, writable }),
+            Node::File { data, mtime } => Ok(Stat { kind: Kind::File, size: data.len() as u64, mtime: *mtime, writable }),
         }
     }
 

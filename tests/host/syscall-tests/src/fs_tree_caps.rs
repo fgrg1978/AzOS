@@ -57,7 +57,7 @@ impl crate::file_ops::FileOps for Tree {
     fn rmdir(&self, r: &[u8], p: &[u8]) -> i64 { note(format!("rmdir {} {}", s(r), s(p))); FS_ANSWER }
     fn rename(&self, r: &[u8], a: &[u8], b: &[u8]) -> i64 { note(format!("rename {} {} {}", s(r), s(a), s(b))); FS_ANSWER }
     fn truncate(&self, r: &[u8], p: &[u8], _: u64) -> i64 { note(format!("truncate {} {}", s(r), s(p))); FS_ANSWER }
-    fn stat_beneath(&self, r: &[u8], p: &[u8]) -> Result<crate::file_ops::StatOut, i64> { note(format!("stat {} {}", s(r), s(p))); Err(FS_ANSWER) }
+    fn stat_beneath(&self, r: &[u8], p: &[u8]) -> Result<azos_abi::fs::Stat, i64> { note(format!("stat {} {}", s(r), s(p))); Err(FS_ANSWER) }
     fn readdir_beneath(&self, r: &[u8], p: &[u8], i: u32) -> Result<Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)>, i64> {
         note(format!("readdir {} {} {i}", s(r), s(p)));
         Err(FS_ANSWER)
@@ -778,7 +778,7 @@ impl crate::file_ops::FileOps for Plain {
     }
     fn release_all(&self, _: u32) -> usize { unreachable!() }
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { unreachable!() }
-    fn stat(&self, p: &[u8]) -> Result<crate::file_ops::StatOut, i64> { note(format!("stat {}", s(p))); Err(FS_ANSWER) }
+    fn stat(&self, p: &[u8]) -> Result<azos_abi::fs::Stat, i64> { note(format!("stat {}", s(p))); Err(FS_ANSWER) }
     fn statfs(&self, p: &[u8]) -> Result<crate::file_ops::StatFsOut, i64> { note(format!("statfs {}", s(p))); Err(FS_ANSWER) }
 }
 

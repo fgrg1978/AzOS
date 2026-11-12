@@ -407,12 +407,11 @@ fn print_stat<H: Host>(h: &mut H, name: &[u8], s: &Stat) -> Result<(), Error> {
     put(h, name)?;
     put(h, if s.kind == Kind::Dir { b"\n  Type: directory\n  Size: " } else { b"\n  Type: file\n  Size: " })?;
     put_u64(h, s.size)?;
+    put(h, if s.writable { b" bytes\nAccess: read, write" } else { b" bytes\nAccess: read" })?;
     if s.mtime != 0 {
-        put(h, b" bytes\nModify: ")?;
+        put(h, b"\nModify: ")?;
         put_datetime(h, s.mtime)?;
         put(h, b" UTC")?;
-    } else {
-        put(h, b" bytes")?;
     }
     put(h, b"\n")
 }

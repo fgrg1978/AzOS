@@ -1109,45 +1109,32 @@ pub const SYS_INVOKE: u64 = 20;
 /// Foundational case 1 (protection: copies an address space).
 pub const SYS_FOREIGN_FORK: u64 = 30;
 
-/// Bytes the stat op of a directory (`NODE_STATAT`) writes to its buffer: all little-endian,
-/// at these offsets. The caller's buffer must be at least this long.
+/// Bytes the stat op of a directory (`NODE_STATAT`) writes to its buffer
+/// ([`crate::fs::Stat`]): all little-endian, at these offsets. The caller's
+/// buffer must be at least this long.
 ///
 /// | off | type | field |
 /// |---|---|---|
 /// | 0 | u64 | size in bytes |
-/// | 8 | u32 | mode: `S_IF*` type bits and `0o7777` permissions |
-/// | 12 | u32 | nlink |
-/// | 16 | u32 | uid |
-/// | 20 | u32 | gid |
-/// | 24 | u64 | atime, seconds since the Unix epoch (0: not kept) |
-/// | 32 | u64 | mtime |
-/// | 40 | u64 | ctime |
-/// | 48 | u64 | reserved, 0 |
-/// | 56 | u64 | reserved, 0 |
+/// | 8 | u32 | kind ([`crate::fs::NodeKind`]: 1 file, 2 directory, 3 stream) |
+/// | 12 | u32 | rights: the `CapPerms` bits (`READ`, `WRITE`) the caller's trees allow on the name |
+/// | 16 | u64 | atime, seconds since the Unix epoch (0: not kept) |
+/// | 24 | u64 | mtime |
+/// | 32 | u64 | ctime |
+/// | 40..64 | | reserved, 0 |
 pub const STAT_BYTES: usize = 64;
 
 pub const STAT_OFF_SIZE: usize = 0;
 
-pub const STAT_OFF_MODE: usize = 8;
+pub const STAT_OFF_KIND: usize = 8;
 
-pub const STAT_OFF_NLINK: usize = 12;
+pub const STAT_OFF_RIGHTS: usize = 12;
 
-pub const STAT_OFF_UID: usize = 16;
+pub const STAT_OFF_ATIME: usize = 16;
 
-pub const STAT_OFF_GID: usize = 20;
+pub const STAT_OFF_MTIME: usize = 24;
 
-pub const STAT_OFF_ATIME: usize = 24;
-
-pub const STAT_OFF_MTIME: usize = 32;
-
-pub const STAT_OFF_CTIME: usize = 40;
-
-/// `S_IFMT` and the two types a caller most often tests for.
-pub const STAT_S_IFMT: u32 = 0o170000;
-
-pub const STAT_S_IFDIR: u32 = 0o040000;
-
-pub const STAT_S_IFREG: u32 = 0o100000;
+pub const STAT_OFF_CTIME: usize = 32;
 
 /// Bytes one file read or write moves at most (`NODE_READ`, `NODE_WRITE`): the
 /// kernel bounces through a buffer of this size and clamps a longer count, so

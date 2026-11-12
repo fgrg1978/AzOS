@@ -209,6 +209,27 @@ impl FileStat {
             uid: 0, gid: 0, nlink: 1, atime: 0, mtime: 0, ctime: 0,
         }
     }
+
+    /// The native record of this entry: what it is, its size and times. No
+    /// rights: they are the caller's trees', which the syscall layer knows.
+    pub fn native(&self) -> azos_abi::fs::Stat {
+        use azos_abi::fs::NodeKind;
+        let kind = if self.is_dir {
+            NodeKind::Dir
+        } else if self.mode & 0o170000 == S_IFCHR {
+            NodeKind::Stream
+        } else {
+            NodeKind::File
+        };
+        azos_abi::fs::Stat {
+            size: self.size,
+            kind,
+            rights: azos_abi::cap::CapPerms::NONE,
+            atime: self.atime,
+            mtime: self.mtime,
+            ctime: self.ctime,
+        }
+    }
 }
 
 /// What [`FileSystem::statfs`] reports. Counts of 0 in `files`/`files_free`

@@ -174,14 +174,14 @@ pub trait FileOps: Sync {
     /// promise that; nothing is then cached.
     fn content_stamp(&self, _path: &[u8]) -> Option<ContentStamp> { None }
 
-    /// Size, type and metadata of `path` (`NODE_STATAT`), or a
-    /// negative errno. The default answers `-1`, as every entry point does
-    /// with nothing installed.
-    fn stat(&self, _path: &[u8]) -> Result<StatOut, i64> { Err(-1) }
+    /// Size, kind and times of `path` (`NODE_STATAT`), or a negative errno;
+    /// `rights` is the caller's to fill (`CapPerms::NONE` here). The default
+    /// answers `-1`, as every entry point does with nothing installed.
+    fn stat(&self, _path: &[u8]) -> Result<azos_abi::fs::Stat, i64> { Err(-1) }
 
     /// [`FileOps::stat`] for a caller rooted at `root`, as
     /// [`FileOps::readdir_beneath`].
-    fn stat_beneath(&self, root: &[u8], path: &[u8]) -> Result<StatOut, i64> {
+    fn stat_beneath(&self, root: &[u8], path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
         if root_dropped(root) {
             return Err(azos_abi::error::Status::Denied.to_syscall_ret());
         }
@@ -323,37 +323,6 @@ pub struct ContentStamp {
     pub epoch: u64,
     pub id:    u64,
     pub size:  u64,
-}
-
-/// What [`FileOps::stat`] reports; `sys_stat` lays it out as
-/// `azos_abi::syscall_nr::STAT_BYTES` bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StatOut {
-    pub size:  u64,
-    pub mode:  u32,
-    pub nlink: u32,
-    pub uid:   u32,
-    pub gid:   u32,
-    pub atime: u64,
-    pub mtime: u64,
-    pub ctime: u64,
-}
-
-impl StatOut {
-    /// The `NODE_STATAT` wire layout (see `STAT_BYTES`'s table).
-    pub fn to_bytes(&self) -> [u8; azos_abi::syscall_nr::STAT_BYTES] {
-        use azos_abi::syscall_nr::*;
-        let mut b = [0u8; STAT_BYTES];
-        b[STAT_OFF_SIZE..STAT_OFF_SIZE + 8].copy_from_slice(&self.size.to_le_bytes());
-        b[STAT_OFF_MODE..STAT_OFF_MODE + 4].copy_from_slice(&self.mode.to_le_bytes());
-        b[STAT_OFF_NLINK..STAT_OFF_NLINK + 4].copy_from_slice(&self.nlink.to_le_bytes());
-        b[STAT_OFF_UID..STAT_OFF_UID + 4].copy_from_slice(&self.uid.to_le_bytes());
-        b[STAT_OFF_GID..STAT_OFF_GID + 4].copy_from_slice(&self.gid.to_le_bytes());
-        b[STAT_OFF_ATIME..STAT_OFF_ATIME + 8].copy_from_slice(&self.atime.to_le_bytes());
-        b[STAT_OFF_MTIME..STAT_OFF_MTIME + 8].copy_from_slice(&self.mtime.to_le_bytes());
-        b[STAT_OFF_CTIME..STAT_OFF_CTIME + 8].copy_from_slice(&self.ctime.to_le_bytes());
-        b
-    }
 }
 
 /// [`FileOps::sync_all`]'s answer: the VFS's `SyncAll` across the seam.

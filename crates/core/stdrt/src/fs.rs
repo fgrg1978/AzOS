@@ -40,6 +40,7 @@ const DENIED: isize = Status::Denied.to_syscall_ret() as isize;
 const INVALID: isize = Status::Invalid.to_syscall_ret() as isize;
 pub const NAME_TOO_LONG: isize = Status::NameTooLong.to_syscall_ret() as isize;
 const NOT_DIR: isize = Status::NotDir.to_syscall_ret() as isize;
+const IO: isize = Status::Io.to_syscall_ret() as isize;
 
 static ROOT: AtomicU32 = AtomicU32::new(0);
 
@@ -142,7 +143,7 @@ fn stat_abs(abs: &AbsPath) -> Result<Stat, isize> {
     let (dir, name) = beneath(abs)?;
     let mut b = [0u8; STAT_BYTES];
     done(invoke(dir, inv::NODE_STATAT, [name.as_ptr() as u64, b.as_mut_ptr() as u64, 0, 0]).0)?;
-    Ok(Stat::decode(&b))
+    Stat::from_bytes(&b).ok_or(IO)
 }
 
 /// The stat record of `path`.

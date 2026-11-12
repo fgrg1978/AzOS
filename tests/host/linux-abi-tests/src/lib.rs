@@ -149,6 +149,34 @@ mod tests {
         assert_eq!(u64_at(&b, 88), 11);
     }
 
+    /// **`struct stat` is built from the native record**: the type bits from
+    /// the kind, the permission bits from the rights (read is `r--r--r--`,
+    /// write the owner's `w`, a readable directory searchable), one link, no
+    /// owner, the size and its blocks, the times; at the asm-generic offsets.
+    #[test]
+    fn stat_layout() {
+        use azos_abi::cap::CapPerms;
+        use azos_abi::fs::{NodeKind, Stat as N};
+        let want = [
+            (NodeKind::File, CapPerms::READ, mode::S_IFREG | 0o444),
+            (NodeKind::File, CapPerms::RW, mode::S_IFREG | 0o644),
+            (NodeKind::Dir, CapPerms::READ, mode::S_IFDIR | 0o555),
+            (NodeKind::Dir, CapPerms::RW, mode::S_IFDIR | 0o755),
+            (NodeKind::Stream, CapPerms::RW, mode::S_IFCHR | 0o644),
+            (NodeKind::File, CapPerms::NONE, mode::S_IFREG),
+        ];
+        for (kind, rights, m) in want {
+            let n = N { size: 1025, kind, rights, atime: 10, mtime: 11, ctime: 12 };
+            let b = Stat::from_native(&n, 1, 2).to_bytes();
+            assert_eq!(u32::from_le_bytes(b[16..20].try_into().unwrap()), m, "{kind:?} {rights:?}");
+            assert_eq!(u32::from_le_bytes(b[20..24].try_into().unwrap()), 1, "one link");
+            assert_eq!(&b[24..32], &[0; 8], "no owner");
+            assert_eq!((u64_at(&b, 0), u64_at(&b, 8)), (1, 2));
+            assert_eq!((u64_at(&b, 48), u64_at(&b, 64)), (1025, 3), "size and its 512-byte blocks");
+            assert_eq!((u64_at(&b, 72), u64_at(&b, 88), u64_at(&b, 104)), (10, 11, 12));
+        }
+    }
+
     #[test]
     fn dirent64_records_are_8_aligned_and_nul_terminated() {
         let mut b = [0xffu8; 64];

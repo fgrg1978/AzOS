@@ -5,7 +5,7 @@
 //! directory by the tool, then named below the root here), standard input and
 //! output through the small fds the shell moved to this task.
 
-use azos_abi::syscall_nr::{STATFS_BYTES, STAT_BYTES, STAT_S_IFDIR, STAT_S_IFMT};
+use azos_abi::syscall_nr::STATFS_BYTES;
 use azos_coreutils::host::{Entry, Error, FsInfo, FsKind, Host, Kind, Open, Stat, NAME_MAX};
 use azos_coreutils::path::PATH_MAX;
 use azos_libsys as sys;
@@ -142,14 +142,13 @@ impl Host for Native {
     }
 
     fn stat(&mut self, path: &[u8]) -> Result<Stat, Error> {
-        let (mut nb, mut st) = ([0u8; PATH_MAX + 2], [0u8; STAT_BYTES]);
-        sys::stat_at(self.root()?, below(path, &mut nb), &mut st).map_err(fs_err)?;
-        let u64_at = |o: usize| u64::from_le_bytes(st[o..o + 8].try_into().unwrap());
-        let mode = u32::from_le_bytes(st[8..12].try_into().unwrap());
+        let mut nb = [0u8; PATH_MAX + 2];
+        let st = sys::stat_at(self.root()?, below(path, &mut nb)).map_err(fs_err)?;
         Ok(Stat {
-            kind: if mode & STAT_S_IFMT == STAT_S_IFDIR { Kind::Dir } else { Kind::File },
-            size: u64_at(0),
-            mtime: u64_at(32),
+            kind: if st.is_dir() { Kind::Dir } else { Kind::File },
+            size: st.size,
+            mtime: st.mtime,
+            writable: st.writable(),
         })
     }
 

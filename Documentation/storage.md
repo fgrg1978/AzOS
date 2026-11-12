@@ -923,7 +923,7 @@ into a descriptor refuses a tree resource as the wrong kind of object.
   bound everything it can open.
 * **Rights.** `READ` on a directory is the right to look names up beneath it.
   Naming and writing are separate: an open that changes the tree
-  (`O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`) needs a held tree
+  (`OpenFlags::WRITE`, `CREATE` or `TRUNCATE`) needs a held tree
   with `WRITE` that covers the resulting path (`write_tree_covers_open`). A row
   that grants `/` read-only therefore reads anywhere and writes only under the
   write trees it also holds. The ops that change the tree (`NODE_MKDIRAT`,

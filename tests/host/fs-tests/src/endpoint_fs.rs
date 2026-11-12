@@ -65,14 +65,14 @@ impl Dir for Server {
         if floor > 0 && n.ends_with("link") {
             return Out::err(outcome::DENIED);
         }
-        let (size, mode) = match file(&n) {
-            Some(d) => (d.len() as u64, 0o100644u32),
-            None if n.is_empty() || n == "dir" => (0, 0o040755),
+        use azos_abi::fs::{NodeKind, Stat};
+        let (size, kind) = match file(&n) {
+            Some(d) => (d.len() as u64, NodeKind::File),
+            None if n.is_empty() || n == "dir" => (0, NodeKind::Dir),
             None => return Out::err(NOT_FOUND),
         };
-        let mut b = [0u8; STAT_BYTES];
-        b[..8].copy_from_slice(&size.to_le_bytes());
-        b[8..12].copy_from_slice(&mode.to_le_bytes());
+        let st = Stat { size, kind, rights: azos_abi::cap::CapPerms::ALL, atime: 0, mtime: 0, ctime: 0 };
+        let b: [u8; STAT_BYTES] = st.to_bytes();
         self.region[out.off as usize..out.off as usize + STAT_BYTES].copy_from_slice(&b);
         Out::ok(())
     }

@@ -1801,3 +1801,42 @@ mod flag_words {
         assert_eq!(MapFlags::ANON.union(MapFlags::FILE), MapFlags::ALL);
     }
 }
+
+#[cfg(test)]
+mod stat_record {
+    //! The native stat record (`azos_abi::fs::Stat`, `NODE_STATAT`'s): it
+    //! encodes at the offsets `STAT_BYTES` documents and decodes to itself; a
+    //! kind or a right the ABI does not name does not decode.
+    use azos_abi::cap::CapPerms;
+    use azos_abi::fs::{NodeKind, Stat};
+    use azos_abi::syscall_nr::*;
+
+    #[test]
+    fn a_stat_record_round_trips_at_its_offsets() {
+        for kind in [NodeKind::File, NodeKind::Dir, NodeKind::Stream] {
+            for rights in [CapPerms::NONE, CapPerms::READ, CapPerms::WRITE, CapPerms::RW] {
+                let s = Stat { size: 0x1_0000_0001, kind, rights, atime: 7, mtime: 8, ctime: 9 };
+                let b = s.to_bytes();
+                assert_eq!(Stat::from_bytes(&b), Some(s));
+                let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+                let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+                assert_eq!(u64_at(STAT_OFF_SIZE), 0x1_0000_0001);
+                assert_eq!(u32_at(STAT_OFF_KIND), kind as u32);
+                assert_eq!(u32_at(STAT_OFF_RIGHTS), u32::from(rights.bits()));
+                assert_eq!((u64_at(STAT_OFF_ATIME), u64_at(STAT_OFF_MTIME), u64_at(STAT_OFF_CTIME)), (7, 8, 9));
+                assert!(b[40..].iter().all(|&x| x == 0), "reserved bytes are zero");
+                assert_eq!(s.is_dir(), kind == NodeKind::Dir);
+                assert_eq!(s.writable(), rights.contains(CapPerms::WRITE));
+            }
+        }
+        let good = Stat { size: 0, kind: NodeKind::File, rights: CapPerms::READ, atime: 0, mtime: 0, ctime: 0 }.to_bytes();
+        for kind in [0u32, 4, u32::MAX] {
+            let mut b = good;
+            b[STAT_OFF_KIND..STAT_OFF_KIND + 4].copy_from_slice(&kind.to_le_bytes());
+            assert_eq!(Stat::from_bytes(&b), None, "kind {kind}");
+        }
+        let mut b = good;
+        b[STAT_OFF_RIGHTS..STAT_OFF_RIGHTS + 4].copy_from_slice(&u32::from(CapPerms::DELEGATE.bits()).to_le_bytes());
+        assert_eq!(Stat::from_bytes(&b), None, "a right a stat does not report");
+    }
+}

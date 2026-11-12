@@ -12751,6 +12751,8 @@ host_job host_canary_row "fs: a change by name drops the floor canary" fs-tests 
 host_job host_canary_row "fs: the tree ops do not tell the root canary (syscall)" syscall-tests beneath-root-canary the_ops_that_change_the_tree_name_the_directory_they_are_rooted_at
 host_job host_canary_row "containment: the companion link exempt canary (syscall)" syscall-tests link-exempt-canary a_contained_engine_writes_only_its_companion_socket
 host_job host_canary_row "linux: the personality's stat and listing ask no tree canary (syscall)" syscall-tests linux-path-unfloored-canary the_personality_stats_and_lists_beneath_the_covering_tree
+# The native stat record: its rights are what the caller's trees allow on the name.
+host_job host_canary_row "fs: a stat reports read-write everywhere canary (syscall)" syscall-tests rights-always-rw-canary a_stat_reports_what_the_trees_allow
 # The ring-3 typed handle (azos_abi::cap::Cap): the canary makes it Copy, so
 # two holders close one slot; the abi-tests probe must go red.
 host_job host_canary_row "abi: a typed handle that copies canary" abi-tests cap-is-copy-canary a_cap_is_not_copy_and_its_view_is

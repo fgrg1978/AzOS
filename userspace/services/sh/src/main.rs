@@ -1313,23 +1313,20 @@ fn parse_num(s: &[u8]) -> Option<i64> {
     Some(v)
 }
 
-fn stat_mode(p: &[u8]) -> Option<u32> {
+fn stat(p: &[u8]) -> Option<sys::Stat> {
     let mut z = [0u8; path::PATH_MAX + 1];
     let n = p.len().min(path::PATH_MAX);
     z[..n].copy_from_slice(&p[..n]);
-    let mut st = [0u8; azos_abi::syscall_nr::STAT_BYTES];
     let (root, name) = sys::beneath_root(&z[..n + 1]).ok()?;
-    sys::stat_at(root, name, &mut st).ok()?;
-    let o = azos_abi::syscall_nr::STAT_OFF_MODE;
-    Some(u32::from_le_bytes([st[o], st[o + 1], st[o + 2], st[o + 3]]))
+    sys::stat_at(root, name).ok()
 }
 
 fn is_dir(p: &[u8]) -> bool {
-    p == b"/" || stat_mode(p).is_some_and(|m| m & azos_abi::syscall_nr::STAT_S_IFMT == azos_abi::syscall_nr::STAT_S_IFDIR)
+    p == b"/" || stat(p).is_some_and(|s| s.is_dir())
 }
 
 fn is_file(p: &[u8]) -> bool {
-    stat_mode(p).is_some_and(|m| m & azos_abi::syscall_nr::STAT_S_IFMT != azos_abi::syscall_nr::STAT_S_IFDIR)
+    stat(p).is_some_and(|s| !s.is_dir())
 }
 
 static SHELL: sys::Lock<Shell> = sys::Lock::new(Shell {

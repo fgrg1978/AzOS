@@ -92,7 +92,6 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use azos_abi::foreign::{ForeignFrame, REG_NUMBER, REG_RESULT, REG_SP};
 use azos_abi::time::{ClockError, ClockId};
 use azos_abi::ushell::{RoleEntry, STARTUP_ROLES};
-use azos_abi::syscall_nr::{STAT_BYTES, STAT_OFF_ATIME, STAT_OFF_CTIME, STAT_OFF_MODE, STAT_OFF_MTIME, STAT_OFF_NLINK, STAT_OFF_SIZE, STAT_S_IFDIR, STAT_S_IFMT};
 use azos_linux_abi as lx;
 use azos_linux_abi::errno as le;
 use azos_linux_abi::nr;
@@ -259,9 +258,8 @@ pub trait Native {
     /// when `h` names no open end.
     fn pipe_ready(&self, h: u32) -> Option<PipeReady>;
     /// `NODE_STATAT` of the absolute, NUL-terminated `path` beneath the
-    /// image's root directory: the record `azos_abi::syscall_nr::STAT_BYTES`
-    /// documents, or the native refusal.
-    fn stat(&self, path: &[u8], out: &mut [u8; STAT_BYTES]) -> Result<(), i64>;
+    /// image's root directory: the native record, or the native refusal.
+    fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64>;
     /// `NODE_READDIR`: entry `idx` of the absolute, NUL-terminated directory
     /// `dir` beneath the root: its name into `name`, its size and whether it
     /// is a directory; `None` past the last entry.
@@ -1147,9 +1145,8 @@ impl<N: Native> Runtime<N> {
     fn is_dir(&self, path: &[u8]) -> Result<bool, i64> {
         let mut z = [0u8; PATH_MAX + 1];
         let zp = nul_terminated(path, &mut z)?;
-        let mut st = [0u8; STAT_BYTES];
-        match self.native.stat(zp, &mut st) {
-            Ok(()) => Ok(rd32(&st, STAT_OFF_MODE) & STAT_S_IFMT == STAT_S_IFDIR),
+        match self.native.stat(zp) {
+            Ok(st) => Ok(st.is_dir()),
             Err(e) => {
                 let mut name = [0u8; NAME_BYTES];
                 if let Ok(Some(_)) = self.native.readdir(zp, 0, &mut name) {
@@ -1354,43 +1351,24 @@ impl<N: Native> Runtime<N> {
     fn stat_path(&self, path: &[u8]) -> Result<lx::Stat, i64> {
         let mut z = [0u8; PATH_MAX + 1];
         let zp = nul_terminated(path, &mut z)?;
-        let mut raw = [0u8; STAT_BYTES];
-        let (size, mode, nlink, atime, mtime, ctime);
-        match self.native.stat(zp, &mut raw) {
-            Ok(()) => {
-                size = rd64(&raw, STAT_OFF_SIZE);
-                mode = rd32(&raw, STAT_OFF_MODE);
-                nlink = rd32(&raw, STAT_OFF_NLINK);
-                atime = rd64(&raw, STAT_OFF_ATIME);
-                mtime = rd64(&raw, STAT_OFF_MTIME);
-                ctime = rd64(&raw, STAT_OFF_CTIME);
-            }
+        let st = match self.native.stat(zp) {
+            Ok(st) => st,
             Err(e) => {
-                // A mount point the VFS cannot stat but can list is a directory.
+                // A mount point the VFS cannot stat but can list is a
+                // directory; read-only, as nothing says more.
                 let mut name = [0u8; NAME_BYTES];
                 if let Ok(Some(_)) = self.native.readdir(zp, 0, &mut name) {
-                    (size, mode, nlink, atime, mtime, ctime) = (0, lx::mode::S_IFDIR | 0o755, 1, 0, 0, 0);
+                    use azos_abi::fs::{NodeKind, Stat};
+                    Stat { size: 0, kind: NodeKind::Dir, rights: azos_abi::cap::CapPerms::READ, atime: 0, mtime: 0, ctime: 0 }
                 } else {
                     return Err(lx::errno_from_native(e, le::ENOENT));
                 }
             }
-        }
+        };
         // An inode number the path names stably, so `ls -i` and `find -inum`
         // see one number per file within a boot.
         let ino = path.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-        Ok(lx::Stat {
-            dev: 1,
-            ino,
-            mode,
-            nlink: nlink.max(1),
-            size: size as i64,
-            blksize: 512,
-            blocks: (size as i64 + 511) / 512,
-            atime: atime as i64,
-            mtime: mtime as i64,
-            ctime: ctime as i64,
-            rdev: 0,
-        })
+        Ok(lx::Stat::from_native(&st, 1, ino))
     }
 
     fn stat_fd(&self, fd: u64, e: FdEnt) -> Result<lx::Stat, i64> {
@@ -2362,16 +2340,6 @@ fn nul_terminated<'a>(path: &[u8], z: &'a mut [u8; PATH_MAX + 1]) -> Result<&'a 
     z[..path.len()].copy_from_slice(path);
     z[path.len()] = 0;
     Ok(&z[..path.len() + 1])
-}
-
-fn rd32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-fn rd64(b: &[u8], at: usize) -> u64 {
-    let mut w = [0u8; 8];
-    w.copy_from_slice(&b[at..at + 8]);
-    u64::from_le_bytes(w)
 }
 
 /// The calling process's memory, for the iovec walk.

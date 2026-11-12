@@ -7,7 +7,6 @@
 #[cfg(test)]
 mod tests {
     use azos_abi::foreign::{ForeignFrame, REG_NUMBER, REG_RESULT};
-    use azos_abi::syscall_nr::{STAT_BYTES, STAT_OFF_MODE, STAT_OFF_NLINK, STAT_OFF_SIZE, STAT_S_IFDIR, STAT_S_IFREG};
     use azos_linux_abi as lx;
     use azos_linux_abi::errno as le;
     use azos_linux_abi::nr;
@@ -197,19 +196,16 @@ mod tests {
             let write_end = m.write_ends.contains(&h);
             Some(PipeReady { write_end, ready: write_end || !m.pipes[id].is_empty(), hup: m.peer_gone.contains(&id) })
         }
-        fn stat(&self, path: &[u8], out: &mut [u8; STAT_BYTES]) -> Result<(), i64> {
+        fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
+            use azos_abi::fs::{NodeKind, Stat};
             let m = self.0.borrow();
             let p = trim(path);
-            *out = [0; STAT_BYTES];
+            let rights = azos_abi::cap::CapPerms::RW;
             if let Some(d) = m.files.get(p) {
-                out[STAT_OFF_SIZE..STAT_OFF_SIZE + 8].copy_from_slice(&(d.len() as u64).to_le_bytes());
-                out[STAT_OFF_MODE..STAT_OFF_MODE + 4].copy_from_slice(&(STAT_S_IFREG | 0o644).to_le_bytes());
-                out[STAT_OFF_NLINK..STAT_OFF_NLINK + 4].copy_from_slice(&1u32.to_le_bytes());
-                return Ok(());
+                return Ok(Stat { size: d.len() as u64, kind: NodeKind::File, rights, atime: 0, mtime: 0, ctime: 0 });
             }
             if p == b"/" || m.dirs.iter().any(|d| d == p) {
-                out[STAT_OFF_MODE..STAT_OFF_MODE + 4].copy_from_slice(&(STAT_S_IFDIR | 0o755).to_le_bytes());
-                return Ok(());
+                return Ok(Stat { size: 0, kind: NodeKind::Dir, rights, atime: 0, mtime: 0, ctime: 0 });
             }
             Err(azos_abi::error::Status::NotFound.to_syscall_ret())
         }
