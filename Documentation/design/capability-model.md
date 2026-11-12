@@ -233,7 +233,7 @@ records the lineage (section 6).
 finite pools. Each pool has a per-task ceiling so one task cannot starve the
 rest, including the task that would carry an emergency stop: ports, memory
 objects and io_rings are limited to half their pool per task
-(`MAX_PORTS_PER_TASK`, `MAX_MEMOBJS_PER_TASK`, `MAX_IO_RINGS_PER_TASK`); file
+(`MAX_PORTS_PER_TASK`, `MAX_MEMOBJS_PER_DOMAIN`, `MAX_IO_RINGS_PER_TASK`); file
 descriptors and sockets likewise (`MAX_FDS_PER_TASK`, `MAX_SOCKETS_PER_TASK`);
 endpoints have `IPC_ENDPOINTS_PER_TASK`. If the cap table is full the object
 just created is released again and the call returns `-EMFILE`, so a refused

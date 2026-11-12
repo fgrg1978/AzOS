@@ -1300,8 +1300,8 @@ config MAX_MEMOBJS
       objects (Cap<Shm>): every shared region a task creates or clones, every
       POSIX pipe (a region with a byte ring in it, made by libsys or by the Linux
       personality's pipe2), and the kernel's own (the tracer, the introspection
-      regions). One task may own half
-      of them (MAX_MEMOBJS_PER_TASK). At most 256: a Cap<Shm> packs the index in
+      regions). One Domain may own half
+      of them (MAX_MEMOBJS_PER_DOMAIN). At most 256: a Cap<Shm> packs the index in
       8 bits (a compile-time assertion in memobj.rs). A private demand
       reservation takes no slot.
 

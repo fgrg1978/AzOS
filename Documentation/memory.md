@@ -165,9 +165,9 @@ Limits on the objects themselves (`memobj.rs`, Kconfig in
 | Limit | Value | Refused as |
 |-------|-------|------------|
 | Objects in the machine | `MAX_MEMOBJS` (Kconfig, 4 to 256; 8 embedded, 32 SBC and desktop, 64 server) | `NoMem` at create and clone |
-| Objects one task owns | `MAX_MEMOBJS_PER_TASK` = `MAX_MEMOBJS / 2`; the kernel owner has none. Counted at create, clone and on the receiving side of a MOVE | `NoMem`; a MOVE is not carried out (`transferred == false`) |
+| Objects one Domain owns | `MAX_MEMOBJS_PER_DOMAIN` = `MAX_MEMOBJS / 2`; the kernel owner has none. Counted at create, clone and on the receiving side of a MOVE | `NoMem`; a MOVE is not carried out (`transferred == false`) |
 | Pages per object | `MAX_MEMOBJ_PAGES` = 64, fixed at creation (no resize) | `BadArg` |
-| Holders per object | `MAX_MEMOBJ_HOLDERS` (Kconfig, 2 to 255, default 8): one row per task holding a reference, each with at most one mapping record | a clone, acquire or MOVE that needs a new row is refused |
+| Holders per object | `MAX_MEMOBJ_HOLDERS` (Kconfig, 2 to 255, default 8): one row per Domain holding a reference, each with at most one mapping record | a clone, acquire or MOVE that needs a new row is refused |
 
 Charge rules for the Domain that pays (`PageBudget`, and `KmemBudget` class
 `MemObjMeta`; `charge_region`, `memobj_move`, the release path):
