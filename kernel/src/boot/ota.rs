@@ -46,6 +46,11 @@ fn load_key_set() {
     if let Some((at, why)) = s.stopped {
         azos_drv_sys::kwarn!("[KEYS] the record chain stops at byte {}: {:?}", at, why);
     }
+    if s.cut {
+        azos_drv_sys::kwarn!("[KEYS] the record chain is shorter than BOOTMETA remembers: no record is applied until it is restored");
+    }
+    #[cfg(target_arch = "x86_64")]
+    crate::entry::x86_64::ext::ucode::recheck_against_set();
 }
 
 /// `azos.slot=` of the kernel command line into the OTA state, once at boot.

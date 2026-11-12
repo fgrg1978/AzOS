@@ -84,6 +84,8 @@ static KEPT_LEN: AtomicU64 = AtomicU64::new(0);
 static KEPT_REV: AtomicU32 = AtomicU32::new(0);
 static KEPT_SIG: AtomicU32 = AtomicU32::new(0);
 static KEPT_PF: AtomicU32 = AtomicU32::new(0);
+/// The key id the image that was applied was signed by, as four words (zero: none applied).
+static SIGNER: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// One secondary loads at a time: the threads of a core share its
 /// microcode, and the second one reads the revision the first loaded.
@@ -142,6 +144,11 @@ pub(crate) fn boot_cpu() {
         }
         return;
     };
+    if let Some(sig) = azos_crypto::sig::Rsig::parse(image) {
+        for (w, c) in SIGNER.iter().zip(sig.key_id.chunks_exact(8)) {
+            w.store(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]), Ordering::Relaxed);
+        }
+    }
     let Some(payload) = verified(image) else {
         azos_drv_sys::kwarn!("[UCODE] REFUSED: the image at {:#x} ({} bytes) does not verify against the update key{}",
             pa, image.len(),
@@ -192,6 +199,24 @@ pub(crate) fn boot_cpu() {
                 record(Verdict::Refuse, 0, Outcome::NotTaken, cpu.rev, after);
             }
         }
+    }
+}
+
+/// After the update key set is replayed (Kconfig `KEY_ROTATION`): the microcode was applied before the
+/// volume was mounted, against the embedded key alone. A signer the set has since retired or revoked is
+/// said so and recorded; the patch is already in the CPU, so the next boot is the one that refuses it.
+#[cfg(feature = "key-rotation")]
+pub(crate) fn recheck_against_set() {
+    if KEPT_PA.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut id = [0u8; 32];
+    for (w, c) in SIGNER.iter().zip(id.chunks_exact_mut(8)) {
+        c.copy_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
+    }
+    if azos_crypto::sig::TrustedKeys::key_by_id(&azos_ota::trusted_keys(), &id).is_none() {
+        azos_drv_sys::kwarn!("[UCODE] the applied image was signed by a key the update key set no longer trusts");
+        record(Verdict::Refuse, 0, Outcome::BadSignature, 0, 0);
     }
 }
 
