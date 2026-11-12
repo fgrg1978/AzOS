@@ -18,7 +18,7 @@ A split front runs it before and after the cut. It collects, at each of the two 
   P4 rows     the gate rows `rows_for_diff.py --files` selects: the rows of the old path
               equal the union of the rows of every new path.
 
-  split_proof.py collect --out F.json --files A.rs B.rs ... [--root DIR] [--module seg]
+  split_proof.py collect --out F.json --files A.rs B.rs ... [--root DIR] [--module seg[,seg...]]
                          [--elf label=path ...] [--suites a,b | --no-suites] [--text-only]
   split_proof.py compare BEFORE.json AFTER.json
   split_proof.py range BASE HEAD --files A.rs B.rs ... [same options]   (two scratch worktrees)
@@ -42,12 +42,13 @@ import azos_tools  # noqa: E402
 ROOT = azos_tools.ROOT
 
 CUT_LINE = re.compile(r"^\s*(?:#\[path\s*=.*\]|(?:pub(?:\([a-z]+\))?\s+)?mod\s+\w+\s*;|pub(?:\([a-z]+\))?\s+use\s+[^;]*;|use\s+super::\*;)\s*$")
+SPDX_LINE = re.compile(r"^\s*(?://|#)\s*SPDX-(?:License-Identifier|FileCopyrightText):")
 VIS_TOKEN = re.compile(r"\bpub\((?:super|crate)\)\s+")
 
 
 def norm_line(line):
     """The line with a cut's edits removed, or None when the line is one of them."""
-    if CUT_LINE.match(line):
+    if CUT_LINE.match(line) or SPDX_LINE.match(line):
         return None
     line = VIS_TOKEN.sub("", line)
     line = line.replace("super::super::", "super::")
@@ -93,7 +94,7 @@ def host_suites(root, files):
 def test_names(root, suite):
     env = dict(os.environ)
     env.setdefault("CARGO_NET_OFFLINE", "true")
-    rc, out, err = sh(["cargo", "test", "--manifest-path", os.path.join(suite, "Cargo.toml"), "--", "--list"], root, env)
+    rc, out, err = sh(["cargo", "test", "--", "--list"], os.path.join(root, suite), env)
     if rc:
         raise RuntimeError("cargo test --list in %s: %s" % (suite, err.strip()[-300:]))
     return sorted(l[:-len(": test")] for l in out.splitlines() if l.endswith(": test"))
@@ -120,7 +121,10 @@ def symbols(elf, module):
         f = line.split(None, 3)
         if len(f) < 4 or not re.fullmatch(r"[0-9a-fA-F]+", f[1]):
             continue
-        name = f[3].replace("::%s::" % module, "::") if module else f[3]
+        name = f[3]
+        for seg in (module or "").split(","):
+            if seg:
+                name = name.replace("::%s::" % seg, "::")
         syms[name] = syms.get(name, 0) + int(f[1], 16)
     return syms
 
