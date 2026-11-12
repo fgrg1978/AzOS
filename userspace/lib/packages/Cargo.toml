@@ -44,6 +44,8 @@ update-canary-boot-floor = []
 update-canary-release-key = []
 # A refusal whose journal record failed is answered as a plain refusal (host suite only).
 pkg-unrecorded-canary = []
+# The signed topology is verified against no device and no counter floor (host suite only).
+pkg-topology-context-canary = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

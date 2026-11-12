@@ -136,6 +136,17 @@ name = "azos_ktest"
 version = "0.1.0"
 
 [[package]]
+name = "azos_inspect"
+version = "0.1.0"
+
+[[package]]
+name = "azos_inspect_lib"
+version = "0.1.0"
+dependencies = [
+ "azos_inspect",
+]
+
+[[package]]
 name = "azos_libsys"
 version = "0.1.0"
 dependencies = [
@@ -711,6 +722,7 @@ dependencies = [
  "azos_common",
  "azos_decisions",
  "azos_idl",
+ "azos_inspect_lib",
  "azos_libsys",
  "azos_limits",
  "azos_names",

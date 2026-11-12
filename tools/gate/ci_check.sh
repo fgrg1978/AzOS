@@ -13210,6 +13210,9 @@ host_job host_canary_row "pkg: call grant ota badge canary" topology-tests packa
     the_names_import_carries_the_rows_badge
 # pkg-unrecorded-canary: a refusal whose journal append failed is answered as a plain
 # refusal, so the caller cannot tell the decision was not written down.
+# pkg-topology-context-canary: the installer verifies the signed topology against no device and no counter floor.
+host_job host_canary_row "pkg: topology device floor canary" pkg-tests pkg-topology-context-canary \
+    an_older_or_foreign_topology_is_not_read_as_the_devices
 host_job host_canary_row "pkg: unrecorded refusal canary" pkg-tests pkg-unrecorded-canary \
     a_refusal_the_journal_could_not_record_is_flagged_unrecorded
 # rpc-hello-*-canary: `Rpc::on_hello` leaves out one of its checks before the key

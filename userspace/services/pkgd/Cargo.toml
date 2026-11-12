@@ -17,6 +17,8 @@ azos_topology = { path = "../../../crates/core/topology" }
 azos_limits = { path = "../../../crates/core/limits" }
 azos_packages = { path = "../../lib/packages", features = ["service"] }
 azos_names = { path = "../../lib/names" }
+# The kernel's device view (`inspect.device`): the device id and the topology counter floor.
+azos_inspect_lib = { path = "../../lib/inspect" }
 azos_decisions = { path = "../../lib/decisions" }
 azos_term = { path = "../../lib/term" }
 # The package source of `pkg fetch`: HTTPS to a pinned server (rustls, the rustls-rustcrypto provider).

@@ -356,6 +356,8 @@ pub struct Work {
 }
 
 struct Parts<'r> {
+    /// The device and the topology counter floor the signed topology is verified against.
+    ctx: DeviceContext,
     pkg: &'r mut [u8],
     head: &'r mut [u8],
     caps: &'r mut [u8],
@@ -390,7 +392,7 @@ impl Work {
 }
 
 /// The buffers, and the topology emptied: it is about to borrow from them.
-fn parts<'r>(w: &'r mut Work, topo: &'r mut Topology<'static>) -> Parts<'r> {
+fn parts<'r>(w: &'r mut Work, topo: &'r mut Topology<'static>, ctx: DeviceContext) -> Parts<'r> {
     topo.clear();
     // SAFETY: `topo` holds `MaybeStr`s that point into `caps`, `sched` and
     // `arena`, and nothing else; the service is the only path to either, its
@@ -400,6 +402,7 @@ fn parts<'r>(w: &'r mut Work, topo: &'r mut Topology<'static>) -> Parts<'r> {
     // reference into it past the next `parts()`.
     let topo = unsafe { core::mem::transmute::<&mut Topology<'static>, &mut Topology<'_>>(topo) };
     Parts {
+        ctx,
         pkg: &mut w.pkg,
         head: &mut w.head,
         caps: &mut w.caps,
@@ -430,6 +433,10 @@ pub struct Service<'w, V: Volume, R: Remote> {
     topo: &'w mut Topology<'static>,
     key: [u8; KEY_LEN],
     dev: Device<'w>,
+    /// What the signed topology is checked against: the device it is bound to and the
+    /// counter floor. The installer's loop sets it from the kernel's device view; unset, a
+    /// topology is accepted as the device and the floor were not known.
+    pub ctx: DeviceContext,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -444,13 +451,13 @@ impl<'w, V: Volume, R: Remote> Service<'w, V, R> {
     /// is verified with (`azos_topology::TRUSTED_PUBKEY` in `pkgd`), `dev`
     /// what packages are admitted against.
     pub fn new(vol: V, remote: R, work: &'w mut Work, topo: &'w mut Topology<'static>, key: [u8; KEY_LEN], dev: Device<'w>) -> Self {
-        Self { vol, remote, work, topo, key, dev }
+        Self { vol, remote, work, topo, key, dev, ctx: DeviceContext { device_id: None, floor: 0, bind_device: false, enforce_floor: false } }
     }
 
     fn request(&mut self, cap: Cap<PkgMem>, len: u32, mode: Mode) -> [u64; 4] {
         let now = self.vol.now_ns();
-        let Self { vol, work, topo, key, dev, .. } = self;
-        install_or_admit(vol, parts(work, topo), key, dev, Input::Object(cap, len as usize), mode, now, None)
+        let Self { vol, work, topo, key, dev, ctx, .. } = self;
+        install_or_admit(vol, parts(work, topo, *ctx), key, dev, Input::Object(cap, len as usize), mode, now, None)
     }
 }
 
@@ -506,7 +513,7 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
     fn fetch(&mut self) -> [u64; 4] {
         let now = self.vol.now_ns();
         let failed = |e: FetchErr| [status(step::FETCH, e.code()), 0, 0, 0];
-        let Self { vol, remote, work, topo, key, dev } = self;
+        let Self { vol, remote, work, topo, key, dev, ctx } = self;
         // The rows go in the staging scan's buffer, which nothing uses before
         // the install begins.
         let rows = match vol.read_file(SOURCE, &mut work.head) {
@@ -521,13 +528,13 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
             Err(FetchErr::TooLarge) => return refuse(vol, Mode::Install, &[0u8; 32], 0, Refusal::Container(ParseError::Length), now),
             Err(e) => return failed(e),
         };
-        install_or_admit(vol, parts(work, topo), key, dev, Input::Loaded(n), Mode::Install, now, None)
+        install_or_admit(vol, parts(work, topo, *ctx), key, dev, Input::Loaded(n), Mode::Install, now, None)
     }
 
     fn refresh(&mut self) -> [u64; 4] {
         let now = self.vol.now_ns();
         let failed = |e: FetchErr| [status(step::FETCH, e.code()), 0, 0, 0];
-        let Self { vol, remote, work, topo, key, .. } = self;
+        let Self { vol, remote, work, topo, key, ctx, .. } = self;
         work.report.valid = false;
         let rows = match vol.read_file(SOURCE, &mut work.head) {
             Ok(Read { n, more: false }) => &work.head[..n],
@@ -541,7 +548,7 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
             Err(FetchErr::TooLarge) => return refuse_index(vol, IndexWhy::Length, 0, now),
             Err(e) => return failed(e),
         };
-        refresh_index(vol, parts(work, topo), key, n, now)
+        refresh_index(vol, parts(work, topo, *ctx), key, n, now)
     }
 
     fn outdated(&mut self, index: u32, part: u32) -> [u64; 4] {
@@ -566,7 +573,7 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
     fn upgrade(&mut self, name: [u64; 4]) -> [u64; 4] {
         let now = self.vol.now_ns();
         let failed = |e: FetchErr| [status(step::FETCH, e.code()), 0, 0, 0];
-        let Self { vol, remote, work, topo, key, dev } = self;
+        let Self { vol, remote, work, topo, key, dev, ctx } = self;
         if !work.report.valid {
             return [status(step::NO_REPORT, 0), 0, 0, 0];
         }
@@ -596,7 +603,7 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
             Err(e) => return failed(e),
         };
         let replace = Replace { id: row.id, installed: row.installed(), entry: offer.entry(row.name()) };
-        let reply = install_or_admit(vol, parts(work, topo), key, dev, Input::Loaded(n), Mode::Install, now, Some(&replace));
+        let reply = install_or_admit(vol, parts(work, topo, *ctx), key, dev, Input::Loaded(n), Mode::Install, now, Some(&replace));
         if reply[0] == 0 {
             let r = &mut work.report.rows[at];
             r.set_version(offer.version);
@@ -781,6 +788,7 @@ fn load_topology<'r, V: Volume>(
     sched_buf: &'r mut [u8],
     topo: &mut Topology<'r>,
     key: &[u8; KEY_LEN],
+    ctx: &DeviceContext,
 ) -> Result<(), [u64; 4]> {
     let no_topology = |detail: u64| [status(step::NO_TOPOLOGY, detail), 0, 0, 0];
     let Ok(Read { n: nc, more: false }) = vol.read_file(CAPS_TOML_PATH, caps_buf) else { return Err(no_topology(0)) };
@@ -789,17 +797,18 @@ fn load_topology<'r, V: Volume>(
     let (caps, _) = caps_buf.split_at_mut(nc);
     let (sched, _) = sched_buf.split_at_mut(nh);
     let files = SignedFiles { caps, caps_sig: &sig_buf[..ns], sched };
-    // The device id and the counter floor are the device record's, which a ring-3
-    // program cannot read: neither is checked here (see the module docs).
-    let ctx = DeviceContext { device_id: None, floor: 0, bind_device: false, enforce_floor: false };
-    fill_signed(topo, &files, key, &ctx).map(|_| ()).map_err(|r| no_topology(r.code() as u64 >> 28))
+    // The device id and the counter floor are the kernel's (`inspect.device`); the
+    // canary verifies against none, as a ring-3 program that could not read them did.
+    let none = DeviceContext { device_id: None, floor: 0, bind_device: false, enforce_floor: false };
+    let ctx = if cfg!(feature = "pkg-topology-context-canary") { &none } else { ctx };
+    fill_signed(topo, &files, key, ctx).map(|_| ()).map_err(|r| no_topology(r.code() as u64 >> 28))
 }
 
 /// Verify the index in the first `n` bytes of the package buffer, keep it on
 /// the volume and work out where every staged package stands against it.
 fn refresh_index<V: Volume>(vol: &mut V, p: Parts<'_>, key: &[u8; KEY_LEN], n: usize, now: u64) -> [u64; 4] {
-    let Parts { pkg, head, caps, sig, sched, arena: kept, supersede, topo, report, .. } = p;
-    if let Err(r) = load_topology(vol, caps, sig, sched, topo, key) {
+    let Parts { ctx, pkg, head, caps, sig, sched, arena: kept, supersede, topo, report, .. } = p;
+    if let Err(r) = load_topology(vol, caps, sig, sched, topo, key, &ctx) {
         return r;
     }
     // What is stored is read back whole into the rows arena: an index that would
@@ -935,7 +944,7 @@ fn install_or_admit<'r, V: Volume>(
     now: u64,
     replace: Option<&Replace<'_>>,
 ) -> [u64; 4] {
-    let Parts { pkg: pkg_buf, head, caps: caps_buf, sig: sig_buf, sched: sched_buf, arena, supersede, index: ix_buf, topo, .. } = p;
+    let Parts { ctx, pkg: pkg_buf, head, caps: caps_buf, sig: sig_buf, sched: sched_buf, arena, supersede, index: ix_buf, topo, .. } = p;
     let none = [0u8; 32];
 
     // 1. The package, whole, copied out of the client's object. One larger
@@ -953,7 +962,7 @@ fn install_or_admit<'r, V: Volume>(
     let id = Package::parse(pkg_bytes).map_or(none, |p| p.id());
 
     // 2. The device's signed topology, verified like the kernel does.
-    if let Err(r) = load_topology(vol, caps_buf, sig_buf, sched_buf, topo, key) {
+    if let Err(r) = load_topology(vol, caps_buf, sig_buf, sched_buf, topo, key, &ctx) {
         return r;
     }
 

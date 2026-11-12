@@ -632,3 +632,34 @@ fn the_tool_refuses_a_name_the_device_would_refuse() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("8.3"), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!dir.join("o.azu").exists());
 }
+
+// ── The topology is verified against the device and its counter floor ───────
+
+/// **The installer reads the device and the counter floor from the kernel and
+/// verifies the signed topology against them**: a topology numbered below the
+/// floor (an older one put back) or bound to another device is refused as no
+/// topology; the one this device is on is read.
+///
+/// **Canary** (`pkg-topology-context-canary`): the topology is verified against
+/// no device and no floor, and the older one is read.
+#[test]
+fn an_older_or_foreign_topology_is_not_read_as_the_devices() {
+    use azos_topology::signed::DeviceContext;
+    const DEV: [u8; 16] = [0xd0; 16];
+    let signers = signer_text("acme", &author(), CEILING);
+    let rig_with = |counter: u64, device: [u8; 16]| {
+        Rig::new(MemVol::device(&Device0::bound(&signers, Some(device), Some(counter)), &owner()))
+    };
+    let ctx = |id: [u8; 16], floor: u64| DeviceContext { device_id: Some(id), floor, bind_device: true, enforce_floor: true };
+    let bytes = super::build(&super::Spec::acme(), &author());
+    let install = |r: &mut Rig, c: DeviceContext| {
+        let (cap, len) = r.put(1, &bytes);
+        let mut s = r.service();
+        s.ctx = c;
+        s.install(cap, len)[0]
+    };
+    assert_eq!(install(&mut rig_with(5, DEV), ctx(DEV, 5)), 0, "the topology this device is on");
+    let no_topology = |w: u64| azos_packages::step_of(w) == step::NO_TOPOLOGY as usize;
+    assert!(no_topology(install(&mut rig_with(4, DEV), ctx(DEV, 5))), "numbered below the floor");
+    assert!(no_topology(install(&mut rig_with(5, [0x0e; 16]), ctx(DEV, 5))), "bound to another device");
+}

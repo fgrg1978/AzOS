@@ -87,11 +87,21 @@ pub struct Device0 {
 
 impl Device0 {
     pub fn with_signers(signers: &str) -> Self {
+        Self::bound(signers, None, None)
+    }
+
+    /// [`Device0::with_signers`], the topology bound to `device` and numbered `counter`.
+    pub fn bound(signers: &str, device: Option<[u8; 16]>, counter: Option<u64>) -> Self {
         let mut t = Box::new(Topology::empty());
         azos_topology::fill_default_minimal(&mut t);
         let mut sched = String::new();
         emit_sched(&t, &mut sched).unwrap();
-        let b = Binding { sched_sha256: Some(azos_crypto::sha256::sha256(sched.as_bytes())), ..Binding::default() };
+        let mut b = Binding { sched_sha256: Some(azos_crypto::sha256::sha256(sched.as_bytes())), ..Binding::default() };
+        if device.is_some() || counter.is_some() {
+            b.format = azos_topology::emit::EMIT_FORMAT;
+            b.device = device;
+            b.counter = counter;
+        }
         let mut caps = String::new();
         emit_caps(&t, &b, &mut caps).unwrap();
         caps.push('\n');

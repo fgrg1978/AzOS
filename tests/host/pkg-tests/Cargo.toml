@@ -67,6 +67,8 @@ pkg-park-canary = []
 pkg-stage-gate-canary = []
 # A refusal whose journal record failed is answered as a plain refusal.
 pkg-unrecorded-canary = ["azos_packages/pkg-unrecorded-canary"]
+# The topology is verified against no device and no floor.
+pkg-topology-context-canary = ["azos_packages/pkg-topology-context-canary"]
 # The drivetrain exists: a motor grant parses and the rules refuse it.
 profile-actuation = ["azos_topology/profile-actuation"]
 

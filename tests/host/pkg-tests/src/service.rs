@@ -702,7 +702,8 @@ fn the_installers_row_budgets_its_working_set() {
     let row = topo.find_task(&azos_topology::MaybeStr::from_bytes(b"PKGD.ELF")).expect("the installer's row");
     assert_eq!(row.mem_pages, azos_topology::builder::PKGD_MEM_PAGES);
     let caps = topo.caps_of(row);
-    assert_eq!(caps.len(), 6, "the endpoint, the staging tree, the boot slots (read), the entropy pool (read; TLS keys), the root directory (read) and the power assertion, nothing else");
+    assert_eq!(caps.len(), 7, "the endpoint, the staging tree, the boot slots (read), the entropy pool (read; TLS keys), the root directory (read), the power assertion and the device view, nothing else");
+    assert!(caps.iter().any(|c| c.target.as_bytes() == b"inspect.device" && c.perms == azos_abi::cap::CapPerms::READ.union(azos_abi::cap::CapPerms::MAP)));
     // Kept awake while it serves: `hold`/`release` on `powerassert`, never
     // the `power` endpoint's WRITE (the shutdown).
     assert!(caps.iter().any(|c| c.target.as_bytes() == b"powerassert" && c.perms == azos_abi::cap::CapPerms::WRITE));

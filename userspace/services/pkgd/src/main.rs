@@ -62,6 +62,7 @@ mod stage;
 mod tftp;
 
 use azos_idl::Cap;
+use azos_inspect_lib::{Inspector, Value};
 use azos_libsys as sys;
 use azos_packages::update::{IoErr, Source, NAME_BUF};
 use azos_packages::{PackagesIdl, PkgMem, Service, VolErr, Work};
@@ -350,6 +351,26 @@ impl Platform for SysPlatform {
     }
 }
 
+/// The device the signed topology must name and the counter floor it must meet, from the
+/// kernel's device view (`MemObj inspect.device`) and the build's policy
+/// (`TOPOLOGY_BIND_DEVICE`, `TOPOLOGY_COUNTER_FLOOR`). A view that cannot be read leaves the id
+/// and the floor unknown, and a topology that must be bound to a device is then refused.
+fn device_context() -> azos_topology::signed::DeviceContext {
+    let mut id = None;
+    let mut floor = 0;
+    if let Ok(m) = sys::inspect_map(azos_abi::cap::SHM_INSPECT_DEVICE) {
+        // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only
+        // with aligned 64-bit stores.
+        if let Ok(mut view) = unsafe { Inspector::from_mapped(m, None) } {
+            if let Ok(Some((_, Value::Bytes(b)))) = view.read("device/id") {
+                id = <[u8; azos_topology::device_record::DEVICE_ID_LEN]>::try_from(b.as_bytes()).ok();
+            }
+            floor = view.read_u64("device/topology_floor").ok().flatten().unwrap_or(0);
+        }
+    }
+    azos_topology::signed::DeviceContext::kconfig(id, floor)
+}
+
 fn main() -> ExitCode {
     println!("[pkgd] AzOS package installer (Packages on endpoint.packages)");
     let table = azos_pkg::api::device_api();
@@ -368,6 +389,7 @@ fn main() -> ExitCode {
     let mut snaps = paths.clone();
     let vol = Stage { paths, plat: SysPlatform, caller: 0 };
     let mut svc = Service::new(vol, Sources::<_, FETCH_TFTP>::new(HttpsRemote::device()), work, topo, *core::hint::black_box(&TRUSTED_PUBKEY), Device::this(&table));
+    svc.ctx = device_context();
 
     // SAFETY: the one reference to it, for the life of the program.
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(SNAP_BUF) };
