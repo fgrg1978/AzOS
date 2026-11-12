@@ -67,6 +67,9 @@ estop-release-race-canary = []
 estop-latch-store-canary = []
 # estop.rs: a release warrant does not bind the arming; it releases whichever is current.
 estop-warrant-arming-canary = []
+# effect_gate.rs: the dry run skips the admission rules / queues the real effect record.
+dry-run-skips-judge-canary = []
+dry-run-records-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
