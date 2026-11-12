@@ -59,9 +59,21 @@ pub mod pmm {
         pages.get(i).map(|v| v + (pa - LOW_BASE) % 4096)
     }
 
-    /// Give a page back (the real allocator's `free_page`): the host leaks.
-    pub fn free_page(_pa: PhysAddr) -> Result<(), ()> {
+    thread_local! {
+        /// Pages `free_page` was given on this thread, in order.
+        static FREED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Give a page back (the real allocator's `free_page`): the host leaks,
+    /// and records what was given back (`freed_pages`).
+    pub fn free_page(pa: PhysAddr) -> Result<(), ()> {
+        FREED.with(|f| f.borrow_mut().push(pa.0));
         Ok(())
+    }
+
+    /// The pages given back on this thread so far.
+    pub fn freed_pages() -> Vec<usize> {
+        FREED.with(|f| f.borrow().clone())
     }
 
     /// Carve `n` consecutive pages from one large leaked slab, under one lock.

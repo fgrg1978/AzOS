@@ -12994,6 +12994,12 @@ host_job host_canary_row "ahci: restart under the slot lock canary" drivers-test
 host_job host_canary_row "ahci: aborted flush canary" drivers-tests ahci-flush-lie-canary an_aborted_flush_is_an_io_error_and_the_port_carries_on
 host_job host_canary_row "ahci: 28-bit flush canary" drivers-tests ahci-flush-lie-canary a_disk_with_only_the_28_bit_flush_is_flushed_with_it
 host_job host_canary_row "ahci: cached disk without a flush canary" drivers-tests ahci-flush-lie-canary a_disk_with_a_write_cache_and_no_flush_command_fails_the_flush
+# A failed bring-up frees its pages only after a confirmed stop and reset; a
+# command that fails between the two looks at the port is not Ok (`PxCI` is
+# read before `PxTFD`); the interrupt handler leaves `PxIS` to the reset.
+host_job host_canary_row "ahci: pages of an unstopped HBA canary" drivers-tests ahci-free-unstopped-canary a_failed_bring_up_keeps_its_pages_when_the_hba_did_not_stop
+host_job host_canary_row "ahci: task file read order canary" drivers-tests ahci-tfd-first-canary a_command_that_fails_as_it_is_looked_at_is_not_ok
+host_job host_canary_row "ahci: interrupt during reset canary" drivers-tests ahci-irq-in-reset-canary the_interrupt_handler_does_not_read_the_port_while_it_is_reset
 host_job host_canary_row "gpio: unbound falls to board canary" syscall-tests gpio-unbound-falls-to-board-canary a_controller_not_bound_is_no_resource_and_a_pin_past_its_last_is_bad_argument
 host_job host_canary_row "gpio: safety line canary" syscall-tests gpio-safety-guard-canary the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint
 # The same line through the io_ring: the SQ poller's `OP_CALL Gpio::set_dir`.

@@ -1343,6 +1343,44 @@ fn a_disk_the_driver_cannot_drive_stops_the_port_again() {
     });
 }
 
+/// **Discriminates.** A failed bring-up gives its pages back only once the
+/// port has stopped and the HBA reset is confirmed: an IDENTIFY that hangs on
+/// a disk that never drops BSY, on an HBA whose port will not stop and whose
+/// reset never completes, leaves the HBA free to write into them (the model
+/// records every page given back). The same bring-up on a healthy HBA does
+/// give them back, and so does an empty controller whose port stopped; one
+/// whose port would not stop keeps its page. Canary
+/// `ahci-free-unstopped-canary`: the pages go back regardless.
+#[test]
+fn a_failed_bring_up_keeps_its_pages_when_the_hba_did_not_stop() {
+    let hang = |stuck: bool| {
+        let m = Mock::new(1, 0, 16);
+        m.with(|m| {
+            m.fault = Fault::Hang;
+            m.stop_stuck = stuck;
+            m.hr_stuck_after = stuck.then_some(1);
+        });
+        let before = azos_mm::pmm::freed_pages().len();
+        assert!(matches!(Ahci::attach(m.clone(), u64::MAX, false, BUDGETS), Err(AhciError::Identify(_))));
+        azos_mm::pmm::freed_pages().len() - before
+    };
+    assert!(hang(false) > 0, "a stopped HBA's pages were not given back");
+    assert_eq!(hang(true), 0, "pages were freed under an HBA that never stopped");
+
+    let empty = |stuck: bool| {
+        let m = Mock::new(1, 0, 16);
+        m.with(|m| {
+            m.ports[0].atapi = true;
+            m.stop_stuck = stuck;
+        });
+        let before = azos_mm::pmm::freed_pages().len();
+        assert!(matches!(Ahci::attach(m.clone(), u64::MAX, false, BUDGETS), Err(AhciError::NoDisk)));
+        azos_mm::pmm::freed_pages().len() - before
+    };
+    assert_eq!(empty(false), 1, "the command list page was not given back");
+    assert_eq!(empty(true), 0, "the page of a port that would not stop was freed");
+}
+
 /// **Discriminates.** The firmware owns the HBA until it lets go: the OS
 /// asks (OOS), waits for BOS to clear, and only then resets (the model
 /// records a reset while the firmware owns it). Canary: drop `bios_handoff`.
@@ -2137,6 +2175,53 @@ fn a_port_restart_does_not_hold_the_lock_of_the_other_callers() {
     assert_eq!(finish(hw, &[other]), vec![HwStatus::Ok]);
     assert_eq!(take(hw, other, 1), m.disk(20, 1));
     expect(&m, 0);
+}
+
+/// **Discriminates.** A command that ends in an error between the driver's
+/// two looks at the port is an error: the model completes the flush with ERR
+/// and ABRT on the very read of `PxCI` that sees it end (an HBA that clears
+/// `PxCI` on a task file error), so the task file read before it says "fine".
+/// The driver reads `PxCI` first. The next read works (the halted engine is
+/// restarted). Canary `ahci-tfd-first-canary`: the flush is `Ok`.
+#[test]
+fn a_command_that_fails_as_it_is_looked_at_is_not_ok() {
+    let m = Mock::new(1, 0, 16);
+    m.with(|m| {
+        m.flush_aborts = true;
+        m.ci_clears_on_tfes = true;
+    });
+    let hw = new_ahci(&m, false);
+    assert_eq!(flush(&hw), HwStatus::Io);
+    assert_eq!(read(&hw, 1, 1).0, HwStatus::Ok);
+    expect(&m, 0);
+}
+
+/// **Discriminates.** The interrupt handler leaves the port's registers alone
+/// while the timeout's reset has them: an interrupt at the first poll of
+/// `PxIS` of the reset's IDENTIFY, with a task file error raised, does not
+/// clear the cause (the IDENTIFY then sees the error and fails at once; one
+/// stolen by the handler is a "timed out" 200 ms later). The model needs the
+/// interrupt at that exact read, which a hardware interrupt makes only by
+/// chance: the handler is called from the model's read hook. Canary
+/// `ahci-irq-in-reset-canary`: the handler reads and clears `PxIS`.
+#[test]
+fn the_interrupt_handler_does_not_read_the_port_while_it_is_reset() {
+    crate::recovery_records::listen();
+    let m = Mock::new(1, 0, 64);
+    let hw: &'static Ahci<Mock> = Box::leak(Box::new(new_ahci(&m, false)));
+    let kept = Arc::new(Mutex::new(None));
+    let (m2, k2) = (m.clone(), kept.clone());
+    *m.1.lock().unwrap() = Some(Box::new(move |off| {
+        if off != P_BASE + P_IS || m2.with(|i| i.resets) != 2 || k2.lock().unwrap().is_some() {
+            return;
+        }
+        m2.with(|i| i.ports[0].is |= IS_TFES);
+        hw.irq();
+        *k2.lock().unwrap() = Some(m2.with(|i| i.ports[0].is & IS_TFES != 0));
+    }));
+    m.with(|m| m.fault = Fault::Hang);
+    assert_eq!(read(hw, 5, 1).0, HwStatus::Timeout);
+    assert_eq!(*kept.lock().unwrap(), Some(true), "the handler cleared the cause the reset's IDENTIFY looks for");
 }
 
 /// **Discriminates.** The reset compares the whole IDENTIFY record, not

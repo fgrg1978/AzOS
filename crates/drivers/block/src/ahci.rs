@@ -909,15 +909,26 @@ impl<R: Mmio> Ahci<R> {
         // probed port leaves its engine stopped, and the winner's structures
         // are the ones in place).
         let mut found = None;
+        let mut stopped = true;
         for n in (0..32u8).filter(|n| pi >> n & 1 != 0) {
             let p = Port { r: &r, base: PORT_BASE + n as usize * PORT_STRIDE };
-            if probe_port(&p, cl_pa, &b, false) {
-                found = Some(n);
-                break;
+            match probe_port(&p, cl_pa, &b, false) {
+                Probe::Disk => {
+                    found = Some(n);
+                    break;
+                }
+                Probe::Empty => {}
+                Probe::Stuck => stopped = false,
             }
         }
         let Some(port) = found else {
-            free_page(cl_pa);
+            // A port that would not stop may still write to the page its FIS
+            // receiver and command list point at: it is not given back.
+            if stopped || cfg!(feature = "ahci-free-unstopped-canary") {
+                free_page(cl_pa);
+            } else {
+                azos_drv_sys::kerr!("[AHCI] a port did not stop: its page is kept");
+            }
             return Err(AhciError::NoDisk);
         };
         let mut me = Ahci {
@@ -1100,12 +1111,19 @@ impl<R: Mmio> Ahci<R> {
         want.min(MAX_SLOTS)
     }
 
-    /// A failed bring-up: stop the port and the HBA's DMA, give the pages back.
+    /// A failed bring-up: stop the port and the HBA's DMA, give the pages back
+    /// once both are confirmed (a stop or reset that never completes leaves the
+    /// HBA free to write to them: they are kept, as a dead driver's are).
     fn teardown(&mut self) {
         let p = self.port_regs();
-        let _ = p.stop(&self.b);
+        let stopped = p.stop(&self.b);
         self.r.write32(REG_GHC, GHC_AE | GHC_HR);
-        let _ = wait_for(self.b.reset_us, || self.r.read32(REG_GHC) & GHC_HR == 0);
+        let reset = wait_for(self.b.reset_us, || self.r.read32(REG_GHC) & GHC_HR == 0);
+        if !(stopped && reset) && !cfg!(feature = "ahci-free-unstopped-canary") {
+            azos_drv_sys::kerr!("[AHCI] the HBA did not stop (port {}, reset {}): its pages are kept",
+                if stopped { "stopped" } else { "running" }, if reset { "done" } else { "pending" });
+            return;
+        }
         free_page(self.cl_pa);
         for &pa in &self.ct_page_pa[..ct_pages(self.slots)] {
             free_page(pa);
@@ -1216,7 +1234,12 @@ impl<R: Mmio> Ahci<R> {
     /// which quiets the line, and wake the sleeping waiter; `true` when there
     /// was one.
     pub fn irq(&self) -> bool {
-        self.harvest();
+        // While the HBA is reset or the port restarted the registers belong to
+        // that path: a cause read here is one it would not see (a task file
+        // error of its IDENTIFY, taken for a timeout).
+        if (self.recovery.live() && !self.restarting.load(Ordering::Acquire)) || cfg!(feature = "ahci-irq-in-reset-canary") {
+            self.harvest();
+        }
         self.taken.fetch_add(1, Ordering::Relaxed);
         let tid = self.waiter.sleeper();
         if tid == 0 {
@@ -1348,7 +1371,7 @@ impl<R: Mmio> Ahci<R> {
             return false;
         }
         self.r.write32(REG_GHC, GHC_AE);
-        if !probe_port(&self.port_regs(), self.cl_pa, &self.b, !cfg!(feature = "ahci-no-hr-comreset-canary")) {
+        if probe_port(&self.port_regs(), self.cl_pa, &self.b, !cfg!(feature = "ahci-no-hr-comreset-canary")) != Probe::Disk {
             azos_drv_sys::kerr!("[AHCI] port {}: no disk after the reset", self.port);
             return false;
         }
@@ -1549,7 +1572,15 @@ impl<R: Mmio> Ahci<R> {
                 st.queued &= !fin;
             }
         }
-        let tfd = p.rd(P_TFD);
+        // `PxCI` before the task file: a command that ends in an error between
+        // the two reads must not be seen cleared with the task file of before.
+        let (ci, tfd) = if cfg!(feature = "ahci-tfd-first-canary") {
+            let tfd = p.rd(P_TFD);
+            (if st.single != 0 { p.rd(P_CI) } else { 0 }, tfd)
+        } else {
+            let ci = if st.single != 0 { p.rd(P_CI) } else { 0 };
+            (ci, p.rd(P_TFD))
+        };
         if ev & IS_FATAL != 0 {
             if ev & IS_TFES != 0 && st.queued != 0 && st.single == 0 {
                 self.ncq_error(st);
@@ -1582,7 +1613,7 @@ impl<R: Mmio> Ahci<R> {
             self.restarting.store(true, Ordering::Release);
             return After::Restart { link };
         }
-        if st.single != 0 && p.rd(P_CI) & st.single == 0 {
+        if st.single != 0 && ci & st.single == 0 {
             fence(Ordering::Acquire);
             let k = st.single.trailing_zeros() as usize;
             let c = st.cmd[k];
@@ -1716,16 +1747,24 @@ fn bios_handoff<R: Mmio>(r: &R, b: &Budgets) -> Result<(), AhciError> {
 /// `absent_us` has nothing) and for the device to leave BSY and send its
 /// signature. Leaves the port stopped, with the FIS receiver on when it
 /// found a disk.
-fn probe_port<R: Mmio>(p: &Port<'_, R>, cl_pa: u64, b: &Budgets, hard: bool) -> bool {
+fn probe_port<R: Mmio>(p: &Port<'_, R>, cl_pa: u64, b: &Budgets, hard: bool) -> Probe {
     if !p.stop(b) {
-        return false;
+        return Probe::Stuck;
     }
-    let found = probe_stopped_port(p, cl_pa, b, hard);
-    if !found {
-        // Quiet again: no FIS receiver writing into memory that goes back.
-        let _ = p.stop(b);
+    if probe_stopped_port(p, cl_pa, b, hard) {
+        return Probe::Disk;
     }
-    found
+    // Quiet again: no FIS receiver writing into memory that goes back.
+    if p.stop(b) { Probe::Empty } else { Probe::Stuck }
+}
+
+/// What [`probe_port`] found: a disk, nothing, or a port that would not stop
+/// (its DMA may still be running).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Disk,
+    Empty,
+    Stuck,
 }
 
 fn probe_stopped_port<R: Mmio>(p: &Port<'_, R>, cl_pa: u64, b: &Budgets, hard: bool) -> bool {
