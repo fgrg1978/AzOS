@@ -30,10 +30,12 @@ a production root is made and kept by its owner, never in this tree.
 import argparse
 import hashlib
 import struct
+import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
 import sigalg  # noqa: E402
 
 MAGIC = b"KSET"
@@ -71,7 +73,7 @@ def _read_pub(path: str) -> bytes:
 
 
 def self_test() -> int:
-    fixture = Path(__file__).resolve().parents[2] / "tests/host/crypto-tests/fixtures/keyset_record.hex"
+    fixture = Path(azos_tools.ROOT) / "tests/host/crypto-tests/fixtures/keyset_record.hex"
     a, b = sigalg.Signer(bytes([0x52]) * 32), sigalg.Signer(bytes([0x42]) * 32)
     want = bytes.fromhex(fixture.read_text().strip())
     anchor = sigalg.Signer(bytes([0x41]) * 32).public

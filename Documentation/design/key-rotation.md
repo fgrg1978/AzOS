@@ -1,7 +1,7 @@
 # Rotation and revocation of the update key
 
 The update key (`SECURE_BOOT_PUBKEY`, embedded at build time from
-`tools/keys/prod_pub.bin`) signs kernel images, whole-system update manifests,
+`prod_pub.bin` in the `keys` directory of `tools`) signs kernel images, whole-system update manifests,
 livepatches and microcode. Without a way to replace it, a compromised or
 retired key means a reflash of every unit. Kconfig `KEY_ROTATION` (default n)
 adds a **key set**: the embedded key plus keys added by signed records, with
@@ -92,9 +92,9 @@ Records are signed by one **root key**, offline and separate from the update
 keys: it signs records and nothing else, and no verifying key (the embedded
 genesis key included) can change the set. The device embeds the root public
 key the way it embeds the update key: `ROOT_PUBKEY_PATH`, else
-`tools/keys/root_pub.bin`. With no root key embedded (the file is absent: all
+`root_pub.bin` in the same directory. With no root key embedded (the file is absent: all
 zeros) no record is accepted and the set stays the embedded key. A test or
-development build names `tools/keys/test_root_pub.bin`, which
+development build names `test_root_pub.bin` there, which
 `tools/sign/gen_test_key.py` generates beside the test keys (git-ignored, the gate
 runs it); a production root is made and kept by the fleet's owner and its
 public half goes in `root_pub.bin`. This tree never holds one.
