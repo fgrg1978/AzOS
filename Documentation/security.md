@@ -1147,10 +1147,22 @@ A torn boot count is not restarted: the device keeps no count from then on,
 and its peers judge each boot within its own epoch. A reflash that clears the
 device sector restarts the count at 1, and every peer that answered a higher
 count refuses that node's Hellos until the peer itself reboots.
-Before the key agreement a Hello costs a few comparisons; key agreements that
-fail share a budget of four per `rto` over every peer, so a host on the link
-that sends a few forged Hellos per `rto` delays every peer's handshake (each
-drop is logged with a count) but cannot make the node run more. The transport uses the Noise cipher states with an explicit
+Before the key agreement a Hello costs a few comparisons. A node whose key
+agreements of one `rto` failed four times, or numbered `RPC_COOKIE_LOAD`, is
+under load (`RPC_COOKIE`, on wherever the RPC server is in the image), and stays
+so for an `rto` after the last Hello that arrived under load: it then runs a key
+agreement only for a Hello whose mac2 proves the cookie it sent, and answers
+any other Hello with a cookie for a few MACs and no key agreement. The cookie is
+a MAC over the Hello's source address and node id under a secret of this boot
+and this rotation period (`RPC_COOKIE_ROTATE_S`), so it is kept nowhere and is
+worth nothing from another address or after the period. The reply's tag and
+mac2 are keyed by the key agreement of the two nodes' static keys, made once
+per pinned peer when the topology is read: only the peer the Hello names can
+use the cookie, wherever the reply is seen. A stream of forged Hellos therefore
+costs the node four key agreements, then none, and a genuine peer is answered
+after one more round trip; below the load no Hello carries the cost of a
+cookie. Without `RPC_COOKIE`, the node runs at most four failed key agreements
+per `rto` (each Hello dropped past them is logged with a count). The transport uses the Noise cipher states with an explicit
 counter from the packet header, and a receiver refuses a counter it has seen, or
 one that fell out of a 64-packet window, before decrypting anything. The
 transport underneath (plain datagrams or QUIC, [network.md](network.md)) does not
