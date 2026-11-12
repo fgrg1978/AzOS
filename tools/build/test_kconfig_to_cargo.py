@@ -1061,7 +1061,7 @@ OTHER_KERNEL_DEFCONFIGS = ("generic-embedded-riscv64-dev+board-generic+micro",)
 
 # The base features a non-robot .config builds without: the domain feature
 # and the robot subsystems it owns (`base` tags in config/*/Kconfig.*).
-ROBOT_ONLY_DEFAULTS = ("use-robot", "rc-input", "geofence")
+ROBOT_ONLY_DEFAULTS = ("use-robot", "rc-input", "geofence", "estop-legacy-uart")
 
 
 def test_profile_defconfigs_generic_robot_variants_robot() -> None:
@@ -1179,6 +1179,37 @@ def test_refusal_receipts_follow_their_symbol() -> None:
         for small in (["CONFIG_PRESET_FIRMWARE=y"], ["CONFIG_PRESET_ROBOT=y", "CONFIG_HWCLASS_EMBEDDED=y"]):
             exp = _expand(small, t, "small.config")
             assert "# CONFIG_DECISION_RECORDS_DEV is not set" in exp, f"{small}: the ring is on a small board"
+
+
+def test_the_estop_ingress_defaults() -> None:
+    """ESTOP_INGRESS and its neighbours: without the ingress the UART line's
+    CRC8 `PKT_ESTOP` frame latches as it always did (ESTOP_LEGACY_UART); with
+    it that keyless frame does not, and once a transport is selected the
+    dead-man latches on silence. Each stays the owner's choice."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        robot = ["CONFIG_PRESET_ROBOT=y"]
+        exp = _expand(robot, t, "r.config")
+        assert "CONFIG_ESTOP_LEGACY_UART=y" in exp
+        assert "estop-legacy-uart" in _bridge_args(t / "r.config")
+        exp = _expand(robot + ["CONFIG_ESTOP_INGRESS=y"], t, "i.config")
+        feats = _bridge_args(t / "i.config")
+        assert "estop-ingress" in feats and "estop-legacy-uart" not in feats, feats
+        assert "CONFIG_ESTOP_DEADMAN_OFF=y" in exp, "no transport, nothing to fall silent"
+        for tr in ("ETH", "UDP", "UART"):
+            exp = _expand(robot + ["CONFIG_ESTOP_INGRESS=y", f"CONFIG_ESTOP_INGRESS_{tr}=y"], t, f"{tr}.config")
+            assert f"CONFIG_ESTOP_INGRESS_{tr}=y" in exp, tr
+            assert "CONFIG_ESTOP_DEADMAN_LATCH=y" in exp, f"{tr}: silence does not latch by default"
+        exp = _expand(robot + ["CONFIG_ESTOP_INGRESS=y", "CONFIG_ESTOP_INGRESS_UDP=y", "CONFIG_ESTOP_DEADMAN_OFF=y",
+                               "CONFIG_ESTOP_LEGACY_UART=y"], t, "own.config")
+        assert "CONFIG_ESTOP_DEADMAN_OFF=y" in exp
+        assert "estop-legacy-uart" in _bridge_args(t / "own.config")
+        _expand(robot + ["# CONFIG_ESTOP_LEGACY_UART is not set"], t, "none.config")
+        assert "estop-legacy-uart" not in _bridge_args(t / "none.config")
+        _expand(["CONFIG_ESTOP_LEGACY_UART=y"], t, "g.config")
+        assert "estop-legacy-uart" not in _bridge_args(t / "g.config"), "robot domain only"
 
 
 def test_virtio_input_follows_its_symbol() -> None:

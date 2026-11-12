@@ -3,7 +3,8 @@
 # config/subsys/Kconfig.estop — the remote e-stop ingress that does not go through TCP
 #
 # Robot domain only: every symbol here depends on USE_ROBOT (the ingress
-# lives in the robot extension, crates/domains/robot/safety-core).
+# and the line's old reader live in the robot extension,
+# crates/domains/robot/safety-core).
 # Design: rfcs/design-estop-without-tcp.md.
 
 config ESTOP_INGRESS
@@ -44,6 +45,26 @@ config ESTOP_INGRESS
       Cost: about 4 KiB of code and 2 KiB of RAM (the receive ring and the
       serial line's buffer); one enforcer pass every ESTOP_INGRESS_POLL_MS.
       Off: neither the module nor the enforcer is linked.
+
+config ESTOP_LEGACY_UART
+    # cargo-feature: estop-legacy-uart
+    bool "UART e-stop line: the CRC8 PKT_ESTOP frame latches"
+    depends on USE_ROBOT
+    default y if !ESTOP_INGRESS
+    default n
+    help
+      The robot enforcer reads the UART bridge line (the VF2's today) for
+      the companion protocol's `PKT_ESTOP` frame and latches the e-stop on
+      each one. That frame carries a CRC8 and no key: anything that can
+      write to the line can stop the robot, and nothing says who did.
+
+      On by default without ESTOP_INGRESS, as the line has always worked.
+      Off by default with it: then only an AZES frame whose tag verified
+      stops the robot over the line (ESTOP_INGRESS_UART). Turn it on with
+      the ingress only while a station that sends the old frame remains.
+
+      Cost: the 256-byte line buffer of the reader. Off: nothing reads
+      `PKT_ESTOP` off the line.
 
 if ESTOP_INGRESS
 
@@ -99,13 +120,14 @@ config ESTOP_INGRESS_UART
       The ingress reads the UART bridge line (`azos_drv_bus::uart_bridge`,
       the line `bridge_claim_for_estop` gives the kernel) at its own period
       instead of the robot enforcer's, takes the AZES frames out of it
-      (resync one byte after a frame that did not verify) and still hands
-      the bytes to the CRC8 `PKT_ESTOP` reader. STATUS goes out on the line.
+      (resync one byte after a frame that did not verify) and hands the
+      bytes to the CRC8 `PKT_ESTOP` reader only with ESTOP_LEGACY_UART.
+      STATUS goes out on the line.
       Only the VF2 has the bridge today; elsewhere the line is absent and
       this transport reads nothing.
 
       Cost: a 256-byte line buffer. Off: the robot enforcer reads the line
-      for `PKT_ESTOP` alone, as before.
+      for `PKT_ESTOP` (ESTOP_LEGACY_UART), or nothing does.
 
 config ESTOP_INGRESS_POLL_MS
     int "Ingress period (ms)"

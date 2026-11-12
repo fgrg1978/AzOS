@@ -79,6 +79,7 @@ pub fn passes() -> u32 {
 
 fn tick(now: u64) {
     azos_behavior::payload::payload_tick();
+    #[cfg(feature = "estop-legacy-uart")]
     bridge_estop();
     crate::frames::link_tick(now);
     if azos_actuation::estop_line::take_dead() {
@@ -195,8 +196,10 @@ fn fence_tick(state: &SensorState) {
 /// line is the kernel's from `actuation::install` on and carries nothing else
 /// on a robot: polled at the enforcer's period, its receive ring holds many
 /// e-stop frames between two reads, and each read drains it.
-/// With Kconfig `ESTOP_INGRESS_UART` the e-stop ingress reads the line at its
-/// own period and hands the bytes here ([`legacy_estop_bytes`]).
+/// Kconfig `ESTOP_LEGACY_UART`: the frame has no key. With
+/// `ESTOP_INGRESS_UART` the e-stop ingress reads the line at its own period
+/// and hands the bytes here ([`legacy_estop_bytes`]).
+#[cfg(feature = "estop-legacy-uart")]
 fn bridge_estop() {
     use azos_drv_bus::uart_bridge as bridge;
     use azos_behavior::companion_protocol::take_estop_frames;
@@ -227,10 +230,11 @@ fn bridge_estop() {
 }
 
 /// The UART line's receive buffer of the CRC8 `PKT_ESTOP` reader.
+#[cfg(feature = "estop-legacy-uart")]
 static LINE: azos_sync::SpinLock<([u8; 256], usize)> = azos_sync::SpinLock::new(([0; 256], 0));
 
 /// The CRC8 `PKT_ESTOP` reader over bytes the e-stop ingress read off the line.
-#[cfg(feature = "estop-ingress-uart")]
+#[cfg(all(feature = "estop-ingress-uart", feature = "estop-legacy-uart"))]
 pub(crate) fn legacy_estop_bytes(mut bytes: &[u8]) {
     use azos_behavior::companion_protocol::take_estop_frames;
     let estops = {

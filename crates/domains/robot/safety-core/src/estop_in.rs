@@ -198,8 +198,9 @@ impl State {
 #[cfg(feature = "estop-ingress-uart")]
 const LINE_READ: usize = 64;
 
-/// Read what the line has: into the AZES assembler and to the CRC8
-/// `PKT_ESTOP` reader, which no longer reads the line itself.
+/// Read what the line has: into the AZES assembler, and with Kconfig
+/// `ESTOP_LEGACY_UART` to the CRC8 `PKT_ESTOP` reader, which then no longer
+/// reads the line itself.
 #[cfg(feature = "estop-ingress-uart")]
 fn read_line(st: &mut State) {
     use azos_drv_bus::uart_bridge as bridge;
@@ -214,6 +215,7 @@ fn read_line(st: &mut State) {
         }
         let n = (bridge::bridge_recv(&mut chunk[..want]).max(0) as usize).min(want);
         st.line.push(&chunk[..n]);
+        #[cfg(feature = "estop-legacy-uart")]
         crate::enforce::legacy_estop_bytes(&chunk[..n]);
         if n < want {
             break;

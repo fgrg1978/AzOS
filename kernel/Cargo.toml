@@ -1227,6 +1227,9 @@ estop-ingress = ["use-robot", "azos_actuation/estop-ingress", "azos_safety_core?
 estop-ingress-eth = ["estop-ingress", "net", "azos_net/estop-ingress-eth", "azos_safety_core?/estop-ingress-eth"]
 estop-ingress-udp = ["estop-ingress", "net", "azos_net/estop-ingress-udp", "azos_safety_core?/estop-ingress-udp"]
 estop-ingress-uart = ["estop-ingress", "azos_safety_core?/estop-ingress-uart"]
+# Kconfig ESTOP_LEGACY_UART: the CRC8 `PKT_ESTOP` frame on the UART line latches. On by
+# default without the ingress, off with it.
+estop-legacy-uart = ["use-robot", "azos_safety_core?/estop-legacy-uart"]
 # Kconfig SOC_FRAMEWORKS: the clock, reset, regulator and power-domain managers
 # built from the device tree at boot (kernel/src/boot/soc.rs). Every change is
 # an effect of the write-ahead gate, so it needs `effect-gate`.

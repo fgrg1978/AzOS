@@ -356,7 +356,7 @@ mod with_option {
         let lib = include_str!("../../../../crates/core/actuation/src/lib.rs");
         assert!(lib.contains("#[cfg(feature = \"estop-ingress\")]\npub mod estop_ingress;"));
         let kconfig = include_str!("../../../../config/subsys/Kconfig.estop");
-        let sym = kconfig.split("config ESTOP_INGRESS").nth(1).expect("symbol");
+        let sym = kconfig.split("config ESTOP_INGRESS\n").nth(1).and_then(|b| b.split("\nconfig ").next()).expect("symbol");
         assert!(sym.contains("depends on USE_ROBOT\n"));
         assert!(sym.contains("default n"));
         assert!(!sym.contains("default y"));
@@ -369,7 +369,16 @@ mod with_option {
         let kconfig = include_str!("../../../../config/subsys/Kconfig.estop");
         let (head, rest) = kconfig.split_once("\nif ESTOP_INGRESS\n").expect("the option's block");
         assert!(rest.trim_end().ends_with("endif"), "every other symbol sits inside `if ESTOP_INGRESS`");
-        assert_eq!(head.matches("\nconfig ").count(), 1, "only ESTOP_INGRESS stands outside the block");
+        assert_eq!(head.matches("\nconfig ").count(), 2, "only ESTOP_INGRESS and ESTOP_LEGACY_UART stand outside the block");
+        let legacy = head.split("config ESTOP_LEGACY_UART\n").nth(1).expect("ESTOP_LEGACY_UART");
+        let legacy_defaults: Vec<&str> = legacy.lines().map(str::trim).filter(|l| l.starts_with("default ")).collect();
+        assert_eq!(legacy_defaults, ["default y if !ESTOP_INGRESS", "default n"], "the keyless line frame is off with the ingress");
+        assert!(legacy.contains("depends on USE_ROBOT\n"));
+        let enforce = include_str!("../../../../crates/domains/robot/safety-core/src/enforce.rs");
+        assert!(enforce.contains("#[cfg(feature = \"estop-legacy-uart\")]\n    bridge_estop();"));
+        assert!(enforce.contains("#[cfg(feature = \"estop-legacy-uart\")]\nfn bridge_estop()"));
+        let ingress = include_str!("../../../../crates/domains/robot/safety-core/src/estop_in.rs");
+        assert!(ingress.contains("#[cfg(feature = \"estop-legacy-uart\")]\n        crate::enforce::legacy_estop_bytes("));
         for block in rest.split("\nconfig ").skip(1) {
             let name = block.split_whitespace().next().unwrap();
             assert!(!block.contains("default y"), "{name} is on by default");

@@ -63,6 +63,8 @@ estop-ingress = ["azos_actuation/estop-ingress"]
 estop-ingress-eth = ["estop-ingress"]
 estop-ingress-udp = ["estop-ingress"]
 estop-ingress-uart = ["estop-ingress"]
+# Kconfig ESTOP_LEGACY_UART: the CRC8 `PKT_ESTOP` frame on the UART line latches (enforce.rs).
+estop-legacy-uart = []
 
 [dependencies]
 azos_arch     = { workspace = true }
