@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # The gate's short tiers. `make ci` is the full gate (N2).
 #
-#   tools/gate/gate_tier.sh n0   `make check` for riscv64, aarch64 and x86_64 (generic, robot, microvm), the
+#   tools/gate/gate_tier.sh n0   `make check` for riscv64, aarch64 and x86_64 (generic, robot, microvm) and `make micro-check`, the
 #                           output-dir lint (tools/lint/out_dir_lint.py), the gate
 #                           rows manifest (tools/gate/gate_rows.py --check), the
 #                           unsafe and size budgets (`make size-check`), plus
@@ -90,6 +90,19 @@ if [ "$tier" = n0 ] || [ "$tier" = compile ]; then
             printf '%s\n' "$out" | grep -E '^(error|warning)' | sed -n 1,5p | sed 's/^/      /'
         fi
     done
+
+    # AzOS-micro (riscv32imac, no 64-bit atomics) links the main kernel's pure
+    # crates: a dependency one of them gains that the MCU cannot build (the
+    # record rings) breaks it, and no 64-bit cell above sees that.
+    if [ "$tier" = n0 ]; then
+        printf "  %-26s" "check micro (riscv32)..."
+        if out="$(make micro-check 2>&1)" && ! printf '%s\n' "$out" | grep -E '^warning:' | qgrep -qvE "$noise"; then
+            echo ok
+        else
+            echo FAIL; fail=1
+            printf '%s\n' "$out" | grep -E '^(error|warning)' | sed -n 1,5p | sed 's/^/      /'
+        fi
+    fi
 
     # The resident monitor (VIRT_SPLIT, aarch64): build the flat image and prove
     # its link invariant (no kernel symbol, a static image), then compile-check
