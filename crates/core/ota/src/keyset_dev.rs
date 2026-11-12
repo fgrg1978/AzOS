@@ -97,11 +97,16 @@ fn replay_both<T>(
     let meta = crate::ota_read_boot_meta();
     let mut r_sig = [0u8; azos_crypto::sig::RSIG_FILE_MAX];
     let n = read_file(RECOVERY_SIG_PATH, &mut r_sig);
-    let rule = trust::RecoveryRule { r_sig: &r_sig[..n], admitted_seq: meta.min_key_seq };
+    let rule = trust::RecoveryRule::new(&r_sig[..n], meta.min_key_seq, crate::secure_boot::secure_boot_enforced_at_compile_time());
     let m = trust::replay_mirrors::<KEY_SET_N>(
         &SECURE_BOOT_PUBKEY, &ROOT_PUBKEY, [&chain[0][..lens[0]], &chain[1][..lens[1]]], meta.min_key_epoch, meta.min_key_seq, &rule, each,
     );
-    with(m, &rule)
+    let out = with(m, &rule);
+    if rule.passed_unprotected() {
+        let why = if n == 0 { "KERN_R.SIG is missing" } else { "KERN_R.SIG names no key of the set" };
+        azos_drv_sys::kwarn!("[KEYS] no recovery signature to protect ({}): a record that retires a key was applied unchecked", why);
+    }
+    out
 }
 
 /// Replay the chain from the embedded key and make the result the set in force. Runs at boot before the

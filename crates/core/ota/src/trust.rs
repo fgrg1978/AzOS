@@ -112,29 +112,52 @@ pub fn floors_to_hold<const N: usize>(set: &KeySet<N>) -> (u32, u32) {
 /// The recovery slot's rule: a record that would retire the key `KERN_R.SIG` is signed with is refused
 /// (`Refusal::RecoverySlot`), at the boot's replay as at the console. Recovery is signed at the factory, and
 /// a set with nothing that verifies it leaves no way back; a chain provisioned by copying the file is
-/// judged at its first boot.
-#[derive(Clone, Copy)]
+/// judged at its first boot. A record after which the file's signer verifies passes. When the file is
+/// missing, does not parse or names a key the set trusts neither before nor after the record, a record that
+/// retires no key still passes; one that retires any is refused in a build that enforces secure boot and
+/// passes, said, in one that does not.
 pub struct RecoveryRule<'a> {
-    /// `KERN_R.SIG`'s bytes, empty when there is none.
-    pub r_sig: &'a [u8],
-    /// BOOTMETA's `min_key_seq`: records up to it were admitted on an earlier boot and are not judged
-    /// again, so a recovery signature damaged since cannot undo a rotation the device already runs on.
-    /// **Canary:** `trust-canary-recovery-rejudged` judges them again.
-    pub admitted_seq: u32,
+    r_sig: &'a [u8],
+    admitted_seq: u32,
+    enforced: bool,
+    unprotected: core::cell::Cell<bool>,
 }
 
-impl RecoveryRule<'_> {
+impl<'a> RecoveryRule<'a> {
+    /// `r_sig`: `KERN_R.SIG`'s bytes, empty when there is none. `admitted_seq`: BOOTMETA's `min_key_seq`;
+    /// records up to it were admitted on an earlier boot and are not judged again, so a recovery signature
+    /// damaged since cannot undo a rotation the device already runs on (**canary:**
+    /// `trust-canary-recovery-rejudged` judges them again). `enforced`: secure boot is enforced in this build.
+    pub const fn new(r_sig: &'a [u8], admitted_seq: u32, enforced: bool) -> Self {
+        RecoveryRule { r_sig, admitted_seq, enforced, unprotected: core::cell::Cell::new(false) }
+    }
+
+    /// A record that retires a key was admitted without a recovery signature to protect.
+    pub fn passed_unprotected(&self) -> bool {
+        self.unprotected.get()
+    }
+
     /// Does the record that leads from `before` to `after` keep the recovery slot's signer verifying?
-    /// **Canary:** `trust-canary-recovery-key` admits every record.
+    /// **Canaries:** `trust-canary-recovery-key` admits every record, `trust-canary-recovery-unknown`
+    /// admits one that retires a key when there is no signature to tell which.
     pub fn admit<const N: usize>(&self, before: &KeySet<N>, after: &KeySet<N>) -> Result<(), Refusal> {
         use azos_crypto::sig::{Rsig, TrustedKeys};
         let admitted = after.seq() <= self.admitted_seq && !cfg!(feature = "trust-canary-recovery-rejudged");
         if cfg!(feature = "trust-canary-recovery-key") || admitted {
             return Ok(());
         }
-        match Rsig::parse(self.r_sig) {
-            Some(s) if before.key_by_id(s.key_id).is_some() && after.key_by_id(s.key_id).is_none() => Err(Refusal::RecoverySlot),
-            _ => Ok(()),
+        let signer = Rsig::parse(self.r_sig).map(|s| *s.key_id);
+        if signer.is_some_and(|id| after.key_by_id(&id).is_some()) {
+            return Ok(());
+        }
+        match signer.filter(|id| before.key_by_id(id).is_some()) {
+            Some(_) => Err(Refusal::RecoverySlot),
+            None if after.keeps_every_key_of(before) => Ok(()),
+            None if self.enforced && !cfg!(feature = "trust-canary-recovery-unknown") => Err(Refusal::RecoverySlot),
+            None => {
+                self.unprotected.set(true);
+                Ok(())
+            }
         }
     }
 }

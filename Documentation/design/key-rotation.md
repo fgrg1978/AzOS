@@ -132,6 +132,11 @@ first boot: the replay stops at such a record, the set and the floor stay at the
 record before it, and the next record is written where it stopped. Records up to
 BOOTMETA's `min_key_seq` were admitted on an earlier boot and are not judged again,
 so a recovery signature damaged since does not undo a rotation the device runs on.
+When `KERN_R.SIG` is missing, does not parse or names a key the set trusts neither
+before nor after the record, the rule cannot tell which key to keep: a record that
+retires no key (an ADD) passes, one that retires any is refused in a build that
+enforces secure boot, and passes with `[KEYS] no recovery signature to protect` in
+one that does not.
 
 **Rollback.** What a volume writer can do is truncate or delete the chain.
 BOOTMETA carries two raise-only numbers, written after the chain, at every accepted

@@ -422,6 +422,11 @@ impl<const N: usize> KeySet<N> {
         Ok(())
     }
 
+    /// Does every key that verifies in `before` still verify here?
+    pub fn keeps_every_key_of(&self, before: &Self) -> bool {
+        before.slots.iter().flatten().filter(|e| before.verifies(e)).all(|e| self.find_verifying(&e.id).is_some())
+    }
+
     fn find_verifying(&self, id: &[u8; 32]) -> Option<[u8; KEY_LEN]> {
         TrustedKeys::key_by_id(self, id).copied()
     }
