@@ -43,7 +43,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import azos_tools  # noqa: E402
 import out_dir  # noqa: E402
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lx_device_table  # noqa: E402
 import lx_module_map  # noqa: E402
 
