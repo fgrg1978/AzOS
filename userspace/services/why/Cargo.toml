@@ -10,6 +10,8 @@ description = "The AzOS why tool: asks the decision server (Decisions on endpoin
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_decisions = { path = "../../lib/decisions" }
+# The seal backends' names (`sealed:`).
+azos_seclog = { path = "../../../crates/core/seclog", default-features = false }
 # `why woke`: the abi's region keys, and the reader of the introspection tree.
 azos_abi = { path = "../../../crates/core/abi" }
 azos_inspect_lib = { path = "../../lib/inspect" }

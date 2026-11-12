@@ -35,6 +35,7 @@ version = "0.1.0"
 dependencies = [
  "azos_decision",
  "azos_idl",
+ "azos_seclog",
 ]
 
 [[package]]
@@ -239,4 +240,5 @@ dependencies = [
  "azos_idl",
  "azos_inspect_lib",
  "azos_libsys",
+ "azos_seclog",
 ]

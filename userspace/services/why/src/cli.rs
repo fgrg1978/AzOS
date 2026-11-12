@@ -4,7 +4,7 @@
 //! [`DecisionsCall`] and any [`core::fmt::Write`], so the host suite
 //! (`tests/host/decisions-tests`) drives the whole tool through the
 //! generated stubs and a loopback, with the server beyond it.
-use azos_decisions::{fetch, list, DecisionsCall, Filter, IdlError, RULES, VERDICTS};
+use azos_decisions::{fetch, list, seal_mark, DecisionsCall, Filter, IdlError, Mark, RULES, VERDICTS};
 use core::fmt::Write;
 
 /// Lines `why` with no arguments prints.
@@ -104,6 +104,7 @@ pub fn run<C: DecisionsCall>(cmd: &Cmd, c: &C, out: &mut impl Write) -> Result<i
         Cmd::Chain(id) => match fetch(c, *id)? {
             Some(p) => {
                 p.write_chain(out)?;
+                write_mark(out, &seal_mark(c, *id)?)?;
                 Ok(0)
             }
             None => {
@@ -128,5 +129,25 @@ pub fn run<C: DecisionsCall>(cmd: &Cmd, c: &C, out: &mut impl Write) -> Result<i
             }
             Ok(0)
         }
+    }
+}
+
+/// The chain's last line: whether the decision is in the sealed security
+/// log, and which seal of this boot committed it.
+pub fn write_mark(out: &mut impl Write, m: &Mark) -> core::fmt::Result {
+    match *m {
+        Mark::Sealed { at, seal, backend, hardware } => {
+            let to = azos_seclog::Backend::from_u8(backend).map_or("?", |b| b.name());
+            if hardware {
+                write!(out, "  sealed    in seal {} of this boot, to {} (security record {})\n", seal, to, at)
+            } else {
+                write!(out, "  sealed    in seal {} of this boot, advisory: {} did not take it (security record {})\n", seal, to, at)
+            }
+        }
+        Mark::Pending { at } => write!(out, "  sealed    not yet: security record {}, the next seal covers it\n", at),
+        Mark::NotCarried => write!(out, "  sealed    never: not a security rule, the sealed log does not carry it\n"),
+        Mark::Gone => write!(out, "  sealed    unknown: the security ring no longer holds its record, or the rate cap held it back (the exported log says)\n"),
+        Mark::NotHeld => write!(out, "  sealed    unknown: the decision is no longer held\n"),
+        Mark::Unavailable => write!(out, "  sealed    unknown: the decision server reads no sealed log (Kconfig SEC_LOG, DECISD_SEAL_MARK)\n"),
     }
 }

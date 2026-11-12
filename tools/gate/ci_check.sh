@@ -14608,6 +14608,12 @@ host_job host_canary_row "pledge: first refusal never paced canary" trap-tests p
     the_first_refusal_of_a_new_bit_is_durable_after_a_flood
 host_job host_canary_row "decisions: receipt match canary" decisions-tests canary-receipts-all-chained \
     a_receipt_matches_the_sealed_event_it_was_written_for
+# The seal mark `why ID` ends its chain with (Kconfig DECISD_SEAL_MARK): a seal
+# covers the records before its `through`, not the one at it
+# (canary-seal-mark-covers-through). The suite's own row runs the `sealmark_`
+# tests, the ring given and not (the option on and off).
+host_job host_canary_row "decisions: seal mark canary" decisions-tests canary-seal-mark-covers-through \
+    sealmark_a_seal_through_the_record_does_not_cover_it
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back
@@ -15702,6 +15708,34 @@ sl_resolve() { # sl_resolve <name> <preset> <extra line>; prints the resolved SE
 [ "$(sl_resolve generic PRESET_GENERIC '')" = "SEC_LOG=0 KLOG=0" ] || sl_bad="$sl_bad generic-on"
 [ "$(sl_resolve robot-off PRESET_ROBOT '# CONFIG_SEC_LOG is not set')" = "SEC_LOG=0 KLOG=1" ] || sl_bad="$sl_bad hand-set-off"
 if [ -z "$sl_bad" ]; then ok; else bad; echo "      resolved wrongly:$sl_bad"; fi
+fi; ci_row_end
+
+# The seal mark over the substrate's own security ring (decisions-tests
+# `seclog`, `sealmark_ring`, the configuration of the row above): a refused
+# capture's record is not sealed until a seal past it is published, then
+# sealed by that seal; a placement is never carried. Canaries: nothing copied
+# (canary-no-security-copy) and a seal through the record covering it
+# (canary-seal-mark-covers-through) each turn it red.
+if ci_row_begin "decisions(seal mark ring)"; then
+printf "  %-26s" "decisions(seal mark ring)..."
+dm_cfg="$CI_LOG_DIR/decisions-sealmark.config"; mkdir -p "$CI_LOG_DIR"
+cp "${KCONFIG_CONFIG:-$REPO_ROOT/.config}" "$dm_cfg" 2>/dev/null; printf 'CONFIG_KLOG=y\nCONFIG_SEC_LOG=y\n' >>"$dm_cfg"
+if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$dm_cfg" python3 -m olddefconfig >/dev/null 2>&1) || ! grep -q '^CONFIG_SEC_LOG=y$' "$dm_cfg"; then
+    bad; echo "      $dm_cfg: olddefconfig lost SEC_LOG"
+else
+    dm_run() { (cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$dm_cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/decisions-seclog" "$CARGO" test --release --features "seclog$1" -- sealmark_ring 2>&1); }
+    if dm_out=$(dm_run "") && echo "$dm_out" | qgrep -qE "^test result: ok\. 1 passed"; then
+        dm_c=$(dm_run ",canary-no-security-copy"); dm_t=$(dm_run ",canary-seal-mark-covers-through")
+        if echo "$dm_c" | qgrep -qE "^test result: FAILED\. 0 passed; 1 failed" \
+            && echo "$dm_t" | qgrep -qE "^test result: FAILED\. 0 passed; 1 failed"; then
+            ok
+        else
+            bad; echo "      a canary did not turn the ring's seal mark red:"; { echo "$dm_c"; echo "$dm_t"; } | grep "^test result" | sed 's/^/      /'
+        fi
+    else
+        bad; echo "$dm_out" | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'; ci_debug_dump "decisions-sealmark" "$dm_out"
+    fi
+fi
 fi; ci_row_end
 
 # Thermal framework: heat never lowers a clock below the real-time deadline
