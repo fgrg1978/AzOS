@@ -56,7 +56,7 @@ use core::cell::UnsafeCell;
 use azos_libsys as sys;
 
 mod tasks;
-use azos_lx_loader::{admit, Error, Isa, Layout, Module, Window};
+use azos_lx_loader::{admit, Error, Isa, Layout, Module, Placement, Window};
 use azos_ualloc::UserAlloc;
 
 /// `vermagic` this server accepts (the test module's `.modinfo`). A Linux
@@ -67,7 +67,7 @@ const MODULE_NAME: &[u8] = b"LXTEST.KO";
 /// The module file buffer. 64 KiB is the topology row's budget for it; the
 /// test module is about 3 KiB.
 const KO_MAX: usize = 64 * 1024;
-const PAGE: u64 = 4096;
+const PAGE: u64 = 1 << azos_limits::PAGE_SHIFT;
 
 struct Buf(UnsafeCell<[u8; KO_MAX]>);
 // SAFETY: single-threaded process; the buffer is only touched from `run`.
@@ -202,29 +202,34 @@ fn mmap_pages(bytes: u64) -> Option<u64> {
 }
 
 struct Win(UnsafeCell<Option<Window>>);
-// SAFETY: single-threaded process; only `place_module` touches it.
+// SAFETY: single-threaded process; only `plan_module` touches it.
 unsafe impl Sync for Win {}
 static WINDOW: Win = Win(UnsafeCell::new(None));
 
-/// Map a module's text and data regions at the addresses the module window
-/// gives them (Kconfig `LX_MODULE_WINDOW_*`): `(text_base, text_len,
-/// data_base, data_len)`. The kernel honours the exact placement only while
-/// this task holds the module's verify token, so call it after
-/// `DOMAIN_MODULE_VERIFY`.
-fn place_module(l: &Layout) -> Option<(u64, u64, u64, u64)> {
+/// Where the module window puts a module's text and data (Kconfig
+/// `LX_MODULE_WINDOW_*`). Planned BEFORE the kernel is asked to verify the
+/// module, and the slot is taken whatever the verdict: the build hashed every
+/// module at the address its position in the load order gives it
+/// (`MODULE_POSTRELOC`), so a refused or absent module must not shift the ones
+/// after it.
+fn plan_module(l: &Layout) -> Option<Placement> {
     // SAFETY: see `Win`.
     let w = unsafe { &mut *WINDOW.0.get() };
     let w = match w {
         Some(w) => w,
         None => w.insert(Window::new(azos_limits::LX_MODULE_WINDOW_BASE as u64, azos_limits::LX_MODULE_WINDOW_SIZE as u64, PAGE).ok()?),
     };
-    let p = w.place(l).ok()?;
-    for (at, len) in [(p.text_base, p.text_len), (p.data_base, p.data_len)] {
-        if len != 0 && sys::mmap(at, len, 3, sys::MAP_FIXED_NOREPLACE, sys::MAP_ANON_FD, 0) != at as isize {
-            return None;
-        }
-    }
-    Some((p.text_base, p.text_len, p.data_base, p.data_len))
+    w.place(l).ok()
+}
+
+/// Map the regions of a planned placement at their exact addresses
+/// (`SYS_MO_MAP` with `MAP_FIXED_NOREPLACE`). The kernel honours the exact
+/// placement only while this task holds the module's verify token, so call it
+/// after `DOMAIN_MODULE_VERIFY`.
+fn map_module(p: &Placement) -> bool {
+    [(p.text_base, p.text_len), (p.data_base, p.data_len)]
+        .iter()
+        .all(|&(at, len)| len == 0 || sys::mmap(at, len, 3, sys::MAP_FIXED_NOREPLACE, sys::MAP_ANON_FD, 0) == at as isize)
 }
 
 // ── the module path ─────────────────────────────────────────────────────────
@@ -446,17 +451,22 @@ fn lx_load(path: &[u8], name: &[u8], resolve: &mut dyn FnMut(&[u8]) -> Option<u6
         return None;
     }
     let t_admit = counter();
+    let layout = m.layout().ok()?;
+    let Some(placed) = plan_module(&layout) else {
+        line(&[b"[LX] module ", name, b" FAIL: no room for the regions in the module window"]);
+        return None;
+    };
     let token = sys::module_verify(file, name);
     if token <= 0 {
         line(&[b"[LX] module ", name, b" verify REFUSED by the kernel: rc ", dec(token as i64, &mut d)]);
         return None;
     }
     let t_verify = counter();
-    let layout = m.layout().ok()?;
-    let Some((tb, tl, db, dl)) = place_module(&layout) else {
-        line(&[b"[LX] module ", name, b" FAIL: no room for the regions in the module window"]);
+    if !map_module(&placed) {
+        line(&[b"[LX] module ", name, b" FAIL: the module window refused the regions"]);
         return None;
-    };
+    }
+    let (tb, tl, db, dl) = (placed.text_base, placed.text_len, placed.data_base, placed.data_len);
     // SAFETY: both regions were just mapped read-write for this process,
     // with these lengths, and are never unmapped.
     let text = unsafe { core::slice::from_raw_parts_mut(tb as *mut u8, tl as usize) };
@@ -712,21 +722,26 @@ fn run() {
     line(&[b"[LXSRV] probe forged token: rc ", dec(r as i64, &mut d)]);
     let forged_ok = r < 0;
 
+    let Ok(layout) = module.layout() else {
+        line(&[b"[LXSRV] module LXTEST.KO FAIL: layout"]);
+        return;
+    };
+    let Some(placed) = plan_module(&layout) else {
+        line(&[b"[LXSRV] module LXTEST.KO FAIL: no room for the regions in the module window"]);
+        return;
+    };
+
     // The kernel's verdict on the file bytes. The tamper row keys on this.
     let token = sys::module_verify(file, MODULE_NAME);
     if token <= 0 {
         line(&[b"[LXSRV] module LXTEST.KO verify REFUSED by the kernel: rc ", dec(token as i64, &mut d)]);
         return;
     }
-
-    let Ok(layout) = module.layout() else {
-        line(&[b"[LXSRV] module LXTEST.KO FAIL: layout"]);
+    if !map_module(&placed) {
+        line(&[b"[LXSRV] module LXTEST.KO FAIL: the module window refused the regions"]);
         return;
-    };
-    let Some((text_base, text_len, data_base, data_len)) = place_module(&layout) else {
-        line(&[b"[LXSRV] module LXTEST.KO FAIL: no room for the regions in the module window"]);
-        return;
-    };
+    }
+    let (text_base, text_len, data_base, data_len) = (placed.text_base, placed.text_len, placed.data_base, placed.data_len);
     // SAFETY: both regions were just mapped read-write for this process,
     // with these lengths, and nothing else refers to them.
     let text = unsafe { core::slice::from_raw_parts_mut(text_base as *mut u8, text_len as usize) };
