@@ -676,7 +676,9 @@ pub const RULES: &[RuleInfo] = &[
         // 2 a row refuses it, 3 its driver is a Linux one and the device may
         // master the bus (no Linux driver is given a DMA master), 4 another
         // device of its Linux class has the class's one server (Kconfig
-        // `LX_SERVER_PER_DEVICE`). Bus 4 is a `[volume.NAME]` row (the subject and
+        // `LX_SERVER_PER_DEVICE`), 5 its Linux class's module list is longer
+        // than one server is handed and the kernel refused it whole (Kconfig
+        // `LX_MODULES_PER_SERVER`). Bus 4 is a `[volume.NAME]` row (the subject and
         // `id` are its partition, 0 the FAT32 boot volume): `why` 3 the row
         // is sealed and the system holds no key for it, 4 the key it holds
         // does not open the volume, 5 the check after an unclean mount found

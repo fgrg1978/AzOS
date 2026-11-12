@@ -13,6 +13,7 @@ description = "Host-side tests for crates/drivers/hwbus (patterns, match tables,
 #            cargo test --features module-set-canary (the per-class module set row must FAIL)
 #            cargo test --features linux-dma-master-canary (the Linux bus-master rows must FAIL)
 #            cargo test --features linux-class-served-canary (the one-device-per-class row must FAIL)
+#            cargo test --features module-list-refusal-canary (the refused-list row must FAIL)
 
 [dependencies]
 azos_hwbus = { path = "../../../crates/drivers/hwbus" }
@@ -31,6 +32,7 @@ dt-inherited-coherent-canary = ["azos_hwbus/dt-inherited-coherent-canary"]
 ports-claim-canary = ["azos_hwbus/ports-claim-canary"]
 linux-dma-master-canary = ["azos_hwbus/linux-dma-master-canary"]
 linux-class-served-canary = ["azos_hwbus/linux-class-served-canary"]
+module-list-refusal-canary = ["azos_hwbus/module-list-refusal-canary"]
 # The fake virtio-blk record's unbind leaves its interrupt line bound: the
 # unbind/rebind rows must FAIL.
 leak-canary = []

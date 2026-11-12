@@ -27,7 +27,7 @@
 
 use crate::device::{BusKind, Device, Name};
 use crate::pattern::Pattern;
-use crate::policy::{decide, Choice, Policy, Refusal, Row, Verdict};
+use crate::policy::{decide, natural, Choice, Policy, Refusal, Row, Verdict};
 use crate::record::Held;
 use crate::tables::{LinuxEntry, NativeEntry};
 
@@ -801,6 +801,35 @@ pub trait Access {
                 }
             }
         }
+    }
+
+    /// Take back every device bound to the Linux class `class`, as "detected,
+    /// not admitted" for [`Refusal::ModuleList`]: the kernel refused the
+    /// class's module list whole, so its server drives none of them, and the
+    /// bus must not show them bound. Each is reported (the kernel records the
+    /// refusal) and the next decision (`reconcile`) takes them up again.
+    /// How many were taken back.
+    fn refuse_linux_class(&mut self, class: &str, rules: &Rules<'_>, sink: &mut dyn Sink) -> usize {
+        let mut n = 0;
+        for i in 0..MAX_DEVICES {
+            let h = Handle::new(i);
+            let out = self.with(|b| {
+                let s = b.get(h)?;
+                // Gate canary, never in a real build: the devices stay shown bound.
+                let ours = matches!(s.binding, Binding::Linux { class: c, .. } if c.as_str() == class);
+                if cfg!(feature = "module-list-refusal-canary") || s.state != State::Bound || !ours {
+                    return None;
+                }
+                let dev = s.dev;
+                b.settle(h, State::NotAdmitted);
+                Some(Outcome::NotAdmitted { dev, natural: natural(&dev, rules.native, rules.linux), why: Refusal::ModuleList })
+            });
+            if let Some(o) = out {
+                o.emit(h, sink);
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Release a bound device. A native driver's `remove` runs first and may

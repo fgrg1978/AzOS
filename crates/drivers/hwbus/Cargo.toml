@@ -49,3 +49,6 @@ linux-dma-master-canary = []
 # Gate canary only: with one Linux server per device, a second device of a class is
 # bound anyway (to a server that never drives it). The row that pins the refusal must fail.
 linux-class-served-canary = []
+# Gate canary only: a Linux class whose module list the kernel refused keeps its
+# devices shown bound, with nothing recorded. The row that pins the take-back must fail.
+module-list-refusal-canary = []

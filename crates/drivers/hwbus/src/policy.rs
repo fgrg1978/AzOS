@@ -98,6 +98,10 @@ pub enum Refusal {
     /// Kconfig `LX_SERVER_PER_DEVICE`: another device of its Linux class
     /// already has the class's one server.
     ClassServed,
+    /// The module list of its Linux class is longer than one server is
+    /// handed (Kconfig `LX_MODULES_PER_SERVER`), so the kernel refused the
+    /// list whole and the class's server drives nothing.
+    ModuleList,
 }
 
 impl Refusal {
@@ -108,6 +112,7 @@ impl Refusal {
             Refusal::Row => 2,
             Refusal::LinuxBusMaster => 3,
             Refusal::ClassServed => 4,
+            Refusal::ModuleList => 5,
         }
     }
 
@@ -118,6 +123,7 @@ impl Refusal {
             Refusal::Row => "a topology row refuses it",
             Refusal::LinuxBusMaster => "it may master the bus, and no Linux driver is given a DMA master",
             Refusal::ClassServed => "another device of its class has the class's one server (LX_SERVER_PER_DEVICE)",
+            Refusal::ModuleList => "its class's module list is longer than one server is handed (LX_MODULES_PER_SERVER): refused whole",
         }
     }
 }

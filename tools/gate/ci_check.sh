@@ -15349,6 +15349,11 @@ host_job host_canary_row "hwbus: Linux bus-master canary" hwbus-tests linux-dma-
 # a class is refused at bind and recorded; the canary binds it to nothing.
 host_job host_canary_row "hwbus: one device per Linux class canary" hwbus-tests linux-class-served-canary \
     with_one_server_per_device_a_second_device_of_a_class_is_refused_and_recorded
+# A Linux class whose module list the kernel refused whole has its devices taken
+# back and each refusal recorded (DeviceAdmission why 5); the canary leaves them
+# shown bound with nothing said.
+host_job host_canary_row "hwbus: refused module list canary" hwbus-tests module-list-refusal-canary \
+    a_class_whose_module_list_is_refused_has_its_devices_taken_back_and_recorded
 # Ring-3 device authority (crates/core/ipc, crates/drivers/hwbus, crates/drivers/iommu):
 # each canary puts one gap back and requires its test to fail alone.
 host_job host_canary_row "ring-3: irq selector shared line canary" topology-tests irq-selector-shared-canary \

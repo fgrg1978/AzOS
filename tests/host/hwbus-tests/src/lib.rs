@@ -642,6 +642,36 @@ fn with_one_server_per_device_a_second_device_of_a_class_is_refused_and_recorded
     assert_eq!((bus.get(a).unwrap().state, bus.get(b).unwrap().state), (State::Bound, State::Bound));
 }
 
+/// When the kernel refuses a Linux class's module list whole (longer than
+/// one server is handed), the class's devices are taken back: not shown
+/// bound, each reported as not admitted for that reason (the kernel records
+/// it), and no leaf of the class is wanted any more. Another class keeps its
+/// devices. The next decision binds them again.
+///
+/// Canary `module-list-refusal-canary`: the devices stay shown bound with
+/// nothing said, and this fails.
+#[test]
+fn a_class_whose_module_list_is_refused_has_its_devices_taken_back_and_recorded() {
+    let (mut bus, mut rec, _) = populated();
+    let a = bus.add(dt(b"azos,lx-test\0", "sensor@1"), &mut rec).unwrap();
+    let b = bus.add(dt(b"azos,lx-xz\0", "sensor@2"), &mut rec).unwrap();
+    let cam = bus.add(dt(b"sony,imx219\0", "camera@10"), &mut rec).unwrap();
+    let mut drv = Fake::with(ALL);
+    let r = rules(&[], Policy::Auto);
+    bus.bind_all(&r, &mut drv, &mut rec);
+    assert_eq!(bus.refuse_linux_class("iio", &r, &mut rec), 2);
+    for (h, name) in [(a, "sensor@1"), (b, "sensor@2")] {
+        assert_eq!(bus.get(h).unwrap().state, State::NotAdmitted, "{name} is still shown bound");
+        let line = format!("not-admitted {name} natural=linux:iio why=ModuleList");
+        assert!(rec.lines.contains(&line), "{line} not in {:?}", rec.lines);
+    }
+    assert!(wanted(&bus, "iio").is_empty() && !bus.linux_class_wanted("iio"));
+    assert_eq!(bus.get(cam).unwrap().state, State::Bound, "another class lost its device");
+    assert_eq!(Refusal::ModuleList.code(), 5);
+    bus.reconcile(&r, &mut drv, &mut rec);
+    assert_eq!((bus.get(a).unwrap().state, bus.get(b).unwrap().state), (State::Bound, State::Bound));
+}
+
 #[test]
 fn a_device_the_rows_do_not_admit_adds_no_leaf() {
     let (mut bus, mut rec, _) = populated();

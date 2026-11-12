@@ -187,8 +187,9 @@ config LX_MODULES_PER_SERVER
       class's whole list (every leaf of the class with everything it
       needs) is longer than this, and every list the kernel writes at run
       time is a part of that whole. Should a list still not fit, the
-      kernel hands the server nothing and says so, and the server loads
-      nothing; a leaf is never left out while its base loads.
+      kernel hands the server nothing, takes the class's devices back and
+      records each as not admitted (DeviceAdmission why 5), and the server
+      loads nothing; a leaf is never left out while its base loads.
 
       Cost: the component manager keeps 30 bytes per module for each of
       its 24 components twice (the plan it reads and the tree it runs;

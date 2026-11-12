@@ -1047,6 +1047,14 @@ pub(crate) fn settle(later: &[&str]) {
 /// signed topology that admits fewer devices than the built-in one asked for
 /// takes effect on the drivers that can let go; a disk with a mounted volume
 /// stays bound and says so.
+/// The kernel refused the module list of the Linux class `class` whole
+/// (`azos_syscall::module_ops::class_list`): its devices are taken back from
+/// the class and each refusal is said and recorded (`DeviceAdmission` why 5).
+#[cfg(feature = "lx-server")]
+pub(crate) fn refuse_linux_class(class: &str) {
+    with_rules(|rules| hwbus::Locked.refuse_linux_class(class, rules, &mut Console));
+}
+
 pub(crate) fn reconcile() {
     let mut env = KernelEnv::plain();
     let mut kd = Records { records: &RECORDS, env: &mut env };
