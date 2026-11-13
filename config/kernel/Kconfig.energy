@@ -229,6 +229,73 @@ config THERMAL_X86_POLL_MS
       sensor this often (an MSR read on Intel; on AMD two config-space port
       accesses under the port lock, which every PCI config access shares).
 
+config FAN
+    # cargo-feature: fan
+    bool "Thermal framework: fans as cooling devices (pwm-fan)"
+    depends on THERMAL
+    default y if THERMAL && !ARCH_X86_64 && (PRESET_SERVER || PRESET_DESKTOP || PRESET_GATEWAY || PRESET_INDUSTRIAL)
+    help
+      Emits the kernel cargo feature `fan` (azos_energy::fan, the fan maps
+      of azos_energy::thermal, azos_thermal::dt and runtime). The device
+      tree's `compatible = "pwm-fan"` nodes (`pwms`, `cooling-levels`,
+      `pulses-per-revolution`, `interrupts` for the tachometer,
+      `fan-supply`) become cooling devices of the thermal zones: a
+      `cooling-device = <&fan min max>` entry of a zone's cooling map is a
+      fan map, and the zone's step governor moves the fan's state. Several
+      `active` trips at rising temperatures, each mapping a higher state,
+      are the temperature-to-duty curve, each trip's hysteresis its
+      hysteresis; `cooling-levels[state]` is the PWM duty (0..255). A fan
+      with a `fan-supply` has its supply cut while its duty is 0, and every
+      cut and restore is a `thermal` decision record (`fan-off`,
+      `fan-on`); a lost sensor runs the zone's fans at their deepest state;
+      a refused fan command is recorded (`fan-refused`) and holds the
+      degrade level at least cautious.
+
+      Not wired yet: no board object drives a fan's PWM channel and supply
+      (the kernel reports the fans the tree declares, `[THERMAL] fans`, and
+      leaves them where firmware put them). Its wiring holds the fan's PWM
+      channel and supply line for the thermal task alone: no `pwm.N`
+      endpoint reaches them.
+
+      The default is y where the thermal framework is on and boards cool
+      by fan: server (NAS, rack), desktop, gateway and industrial (cabinet
+      fans), except on x86_64, whose fans sit behind the embedded
+      controller and ACPI, with no device tree to describe them. n on the
+      others (robot, wearable, IoT/HMI, automotive, firmware): no fan, or
+      firmware's own.
+      n = no fan code is compiled; a tree's fan entries are dropped cooling
+      devices (counted in `[THERMAL] tree`).
+
+config FAN_TACH
+    # cargo-feature: fan-tach
+    bool "Fans: tachometer speed and stall detection"
+    depends on FAN
+    default y if FAN
+    help
+      Emits the kernel cargo feature `fan-tach` (azos_energy::fan::Tach).
+      A fan whose node has an interrupt is read through its tachometer:
+      its speed is the pulses counted between two thermal ticks,
+      pulses * 60000 / (pulses-per-revolution * window ms), and a fan that
+      was driven (some duty, supply on) and gave no pulse for FAN_STALL_MS
+      is stalled: a `fan-stall` decision record, and the degrade level held
+      at least cautious until it turns again (`fan-spin`). A stall stays
+      latched while the fan is off: only pulses clear it.
+      The default follows FAN: a fan that can report its speed is watched.
+      n = no tachometer is read and a stopped fan goes unnoticed (the heat
+      still reaches the passive, hot and critical trips).
+
+config FAN_STALL_MS
+    int "Fans: stall time (ms)"
+    range 500 60000
+    default 3000
+    depends on FAN_TACH
+    help
+      Read only with FAN_TACH: kernel/src/boot/thermal.rs gives it to the
+      runtime (`Runtime::fan_stall_ms`). How long a driven fan may give no
+      tachometer pulse before it counts as stalled, counted from the start
+      of the first silent window. Long enough for a fan to spin up from
+      rest (1-2 s for a case fan), short against the zone's heating.
+
 choice
     prompt "Utilisation tracker (with ENERGY)"
     default ENERGY_UTIL_WINDOW

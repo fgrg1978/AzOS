@@ -720,7 +720,12 @@ fn package_zone(model: &azos_energy::EnergyModel) -> Option<(azos_thermal::x86_s
 }
 
 /// Report the runtime and park it for the task.
-fn publish(rt: Runtime, board: Board, source: &str) {
+#[cfg_attr(not(feature = "fan-tach"), allow(unused_mut))]
+fn publish(mut rt: Runtime, board: Board, source: &str) {
+    #[cfg(feature = "fan-tach")]
+    {
+        rt.fan_stall_ms = azos_limits::FAN_STALL_MS as u32;
+    }
     kprintln!(
         "[THERMAL] board={} zones={} ({}) poll={} ms opps known={}",
         board.name(),
@@ -869,6 +874,13 @@ fn k1_plan(dtb_ptr: usize, model: &azos_energy::EnergyModel) -> Option<(azos_the
 
 #[cfg(not(feature = "thermal-smoke"))]
 fn report_tree(r: &azos_thermal::runtime::Report) {
+    #[cfg(feature = "fan")]
+    if r.fans != 0 || r.fans_dropped != 0 {
+        kprintln!(
+            "[THERMAL] fans: {} declared, {} dropped; no fan actuator on this board, left as firmware set them",
+            r.fans, r.fans_dropped,
+        );
+    }
     if r.zones_dropped != 0 || r.trips_dropped != 0 || r.coolers_dropped != 0 || r.truncated {
         azos_drv_sys::kwarn!(
             "[THERMAL] tree: {} zone(s) kept; dropped {} zone(s), {} trip(s), {} cooling device(s){}",
