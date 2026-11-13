@@ -5651,6 +5651,91 @@ seclog_row() { # seclog_row <riscv64|aarch64> <pass|tamper>
     ok; rm -rf "$work"
 }
 
+# ── The reference auditor's files, read back and verified ───────────────────
+#
+# The configured system (`make build`: the kernel and the system volume of a
+# copy of the ISA's QEMU defconfig with SEC_LOG, a seal every second,
+# AUDITOR and AUDITOR_REF). The row stops QEMU once logd and AUDREF.ELF have
+# each written two periods, reads logd's KLOGn.TXT and AUDREF's
+# AUDIT/SECn.TXT back with mtools and runs the forensic tool over each, the
+# console as the witness. Pass: AUDREF's export reads as logd's does, the same
+# verdict and the same record and seal counts, no EVIDENCE line; both
+# advisory (forward-only, no TPM). `off` (AUDITOR off): no AUDREF row starts,
+# the volume holds no SECn.TXT, and logd's export still verifies.
+audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
+    local isa="$1" mode="$2" label="$1: reference auditor's files verified"
+    [ "$mode" = off ] && label="$isa: reference auditor off"
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    local work="$CI_LOG_DIR/audref-$isa-$mode" cfg disk log k s n ok_k ok_s vol kern
+    rm -rf "$work"; mkdir -p "$work/klog" "$work/sec"
+    disk="$work/disk.img"; log="$work/boot.log"; cfg="$(cd "$work" && pwd)/audref.config"
+    cp "${REPO_ROOT}/config/defconfigs/generic-sbc-$isa-dev+qemu+linux+gui.config" "$cfg"
+    printf 'CONFIG_SEC_LOG=y\nCONFIG_SEC_LOG_SEAL_S=1\n' >>"$cfg"
+    if [ "$mode" = pass ]; then printf 'CONFIG_AUDITOR=y\nCONFIG_AUDITOR_REF=y\n' >>"$cfg"; else printf '# CONFIG_AUDITOR is not set\n' >>"$cfg"; fi
+    if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || ! grep -q '^CONFIG_SEC_LOG=y$' "$cfg" \
+        || [ "$(grep -c '^CONFIG_USERSPACE_AUDREF=y$' "$cfg")" != "$( [ "$mode" = pass ] && echo 1 || echo 0)" ]; then
+        bad; echo "      $cfg: olddefconfig lost SEC_LOG, or AUDREF is not as the mode says"; return
+    fi
+    # `make build` writes the configured system's kernel and volume where the
+    # other rows' are: built as a shared step, and copied out at once.
+    par_shared "audref_row build $isa $mode" || { bad; echo "      the shared build step failed"; return; }
+    if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" make -s build >"$work/build.log" 2>&1); then
+        bad; echo "      make build failed (log: $work/build.log)"; return
+    fi
+    kern="$(sed -n 's/^  kernel  //p' "$work/build.log" | sed -n 1p)"; vol="$(sed -n 's/^  volume  //p' "$work/build.log" | sed -n 1p)"
+    cp "$kern" "$work/kernel" && cp "$vol" "$disk" || { bad; echo "      no kernel or volume named by make build (log: $work/build.log)"; return; }
+    kern="$work/kernel"
+    par_ready
+    if [ "$isa" = riscv64 ]; then
+        "$QEMU" -machine virt -nographic -bios default -kernel "$kern" -no-reboot -smp 4 -m 512M \
+            -global virtio-mmio.force-legacy=false \
+            -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+    elif [ "$isa" = x86_64 ]; then
+        qemu-system-x86_64 -M microvm -cpu max -nographic -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 -m 1024M \
+            -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -kernel "$kern" </dev/null >"$log" 2>&1 &
+    else
+        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -m 512M -nographic -kernel "$kern" -no-reboot \
+            -global virtio-mmio.force-legacy=false \
+            -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+    fi
+    OTAE2E_PID=$!
+    if ! otae2e_wait "$log" 'seclog: seal 2 through' 240 || ! otae2e_wait "$log" '\[logd\] two periods on the volume' 60 \
+       || { [ "$mode" = pass ] && ! otae2e_wait "$log" '\[audref\] two periods on the volume' 60; }; then
+        otae2e_stop; bad; echo "      no second seal, or a sink never wrote two periods:"
+        grep -a "seclog: seal\|logd\|audref\|AUDREF\|PAGE FAULT\|PANIC" "$log" | tr -d '\r' | cut -c1-160 | sed -n '1,8p' | sed 's/^/        /'
+        echo "      log kept: $log"; return
+    fi
+    # One more period of each sink after the second seal.
+    sleep 3
+    otae2e_stop
+    if otae2e_trap "$log"; then bad; echo "      the boot trapped"; echo "      log kept: $log"; return; fi
+    for n in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do
+        mtype -i "$disk" "::KLOG$n.TXT" 2>/dev/null | tr -d '\r' >"$work/klog/KLOG$n.TXT"; [ -s "$work/klog/KLOG$n.TXT" ] || rm -f "$work/klog/KLOG$n.TXT"
+        mtype -i "$disk" "::AUDIT/SEC$n.TXT" 2>/dev/null | tr -d '\r' >"$work/sec/SEC$n.TXT"; [ -s "$work/sec/SEC$n.TXT" ] || rm -f "$work/sec/SEC$n.TXT"
+    done
+    k="$(cd "$REPO_ROOT" && make -s seclog-verify SECLOG_EXPORT="$work/klog" SECLOG_WITNESS="$log" 2>&1)"
+    ok_k="$(echo "$k" | grep -E '^(boots|verdict)')"
+    if ! echo "$k" | grep -q '^verdict: Incomplete$' || echo "$k" | grep -q '^EVIDENCE'; then
+        bad; echo "      logd's export does not verify whole and advisory:"; echo "$k" | sed -n '1,6p' | sed 's/^/        /'
+        echo "      log kept: $log"; return
+    fi
+    if [ "$mode" = off ]; then
+        if ls "$work/sec"/SEC*.TXT >/dev/null 2>&1 || grep -aq '\[audref\]\|start AUDREF.ELF' "$log"; then
+            bad; echo "      the reference auditor ran with AUDITOR off (log kept: $log)"; return
+        fi
+        ok; rm -rf "$work"; return
+    fi
+    if ! ls "$work/sec"/SEC*.TXT >/dev/null 2>&1; then bad; echo "      AUDREF wrote no SECn.TXT (log kept: $log, volume: $disk)"; return; fi
+    s="$(cd "$REPO_ROOT" && make -s seclog-verify SECLOG_EXPORT="$(ls "$work/sec"/SEC*.TXT | tr '\n' ' ')" SECLOG_WITNESS="$log" 2>&1)"
+    ok_s="$(echo "$s" | grep -E '^(boots|verdict)')"
+    if [ "$ok_s" != "$ok_k" ] || echo "$s" | grep -q '^EVIDENCE'; then
+        bad; echo "      AUDREF's export does not read as logd's:"; { echo "$k"; echo "--"; echo "$s"; } | sed -n '1,10p' | sed 's/^/        /'
+        echo "      log kept: $log (export: $work)"; return
+    fi
+    ok; rm -rf "$work"
+}
+
 # The slot the loader ran is not the slot BOOTMETA names (`azos.slot=` on the kernel
 # command line, put there by U-Boot's boot.cmd): the boot says so and is never
 # confirmed. QEMU boots `-kernel` with `-append azos.slot=b` on a fresh volume,
@@ -10370,6 +10455,8 @@ par "aarch64: records read back from logd" records_logd_row aarch64 pass
 par "aarch64: records logd drops a stale sequence" records_logd_row aarch64 stale
 par "aarch64: sealed security log verified" seclog_row aarch64 pass
 par "aarch64: sealed security log tamper canary" seclog_row aarch64 tamper
+par "aarch64: reference auditor's files verified" audref_row aarch64 pass
+par "aarch64: reference auditor off" audref_row aarch64 off
 a64_kbuild "qemu" >/dev/null
 par "aarch64: OTA bundle over the network, B confirmed" ota_bundle_row aarch64 good
 a64_kbuild "qemu" >/dev/null
@@ -11130,6 +11217,7 @@ par "riscv64: records read back from logd" records_logd_row riscv64 pass
 par "riscv64: records logd drops a stale sequence" records_logd_row riscv64 stale
 par "riscv64: sealed security log verified" seclog_row riscv64 pass
 par "riscv64: sealed security log tamper canary" seclog_row riscv64 tamper
+par "riscv64: reference auditor's files verified" audref_row riscv64 pass
 kbuild "qemu"
 par "riscv64: OTA bundle over the network, B confirmed" ota_bundle_row riscv64 good
 kbuild "qemu"
@@ -21036,6 +21124,7 @@ CPU 5 lacks hwcap bits"
         bad; echo "      $why"; echo "      log kept: $log (volume: $dimg)"
     }
     par "x86_64: records read back from logd" x86_records_row "x86_64: records read back from logd" pass
+    par "x86_64: reference auditor's files verified" audref_row x86_64 pass
     par "x86_64: records logd drops a stale sequence" x86_records_row "x86_64: records logd drops a stale sequence" stale
     par "x86_64: PCI NVMe mounts FAT (microvm pcie)" x86_pci_row "x86_64: PCI NVMe mounts FAT (microvm pcie)" "" PASS
     par "x86_64: PCI wrong ECAM canary" x86_pci_row "x86_64: PCI wrong ECAM canary" "0xF0000000" FAIL
