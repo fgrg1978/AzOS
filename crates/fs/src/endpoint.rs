@@ -20,8 +20,8 @@
 //! server ([`Link::epoch`]) and are dropped when it changes.
 //!
 //! One operation at a time per mount ([`Claim`]): the region holds one
-//! request. Read-only for now: every change is refused before it reaches the
-//! server.
+//! request. The mount is read-only: every change is refused before it reaches
+//! the server.
 //!
 //! Not page-cached: a backing read cannot fail through `read_at` (it answers
 //! a count), so a page the cache filled from a refused read would hold zeros

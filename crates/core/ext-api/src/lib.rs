@@ -53,8 +53,8 @@ pub type EnableLine = fn(line: u32) -> bool;
 /// driver provides. The base creates it at the task phase on the CPU class of
 /// the effect loops (Kconfig `TASK_CONTROL_PLACE`), outside the real-time
 /// band's budget, and registers it as a safety task: a fault in it is never
-/// contained. It is the only kind of task an extension keeps in the kernel;
-/// what chooses rather than enforces runs in ring 3.
+/// contained. An extension also keeps other kernel tasks it creates itself
+/// ([`BootHook::Tasks`]); what chooses rather than enforces runs in ring 3.
 pub struct EffectLoop {
     /// The task's name.
     pub name: &'static str,

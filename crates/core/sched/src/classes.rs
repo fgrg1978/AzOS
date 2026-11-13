@@ -46,8 +46,8 @@
 //! attribute; here it becomes a Legacy priority number ([`pi_prio`]) kept per
 //! slot in `PI_PRIO`, and the live `priority` is re-bucketed under the
 //! slot's donation lock. `TaskDonation::base` reads the same floor, so a
-//! counted donor (PIFAST, driver proxy, until N7's migrations move
-//! them onto the graph) returning lands on the graph's boost, not under it.
+//! counted donation (a fast IPC call, the user-driver proxy) returning
+//! lands on the graph's boost, not under it.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -501,7 +501,8 @@ pub fn dl_boost(idx: usize) -> Option<u64> {
 }
 
 /// Runtime canary `pi-dl-top-level`: a DL boost is the band's top level
-/// only, as before D4, so a later-deadline reservation out-ranks the owner.
+/// only, with no deadline of its own, so a later-deadline reservation
+/// out-ranks the owner.
 static CANARY_PI_DL_TOP_LEVEL: AtomicBool = AtomicBool::new(false);
 
 /// Arm runtime canary `pi-dl-top-level` (boot only).
@@ -760,12 +761,12 @@ fn store_class(sc: &SchedContext, idx: usize, class: Class, prio: Option<u32>, b
 /// level, and a DL boost also competes in the DL step by its donor's
 /// deadline ([`DL_BOOST`]). A DL donor's deadline stays exact in the graph
 /// (`waitgraph::effective`) and is installed in EDF by the pick itself when
-/// the edge is an IPC call (stage 2, proxy execution, `rt::proxy_of`): the
+/// the edge is an IPC call (proxy execution, `rt::proxy_of`): the
 /// donor's reservation runs its server, in the donor's deadline order and on
 /// the donor's budget. Where it cannot (the server placed on another hart,
 /// or a kernel mutex or PI futex edge, whose object the pick cannot follow
 /// lock-free), the owner runs at the top level and competes in the DL step by
-/// the donor's deadline (D4). RT and fair are their own number: a fair
+/// the donor's deadline. RT and fair are their own number: a fair
 /// waiter lends its level, and so its EEVDF weight. Idle does not boost.
 pub const fn pi_prio(a: PiAttr) -> u32 {
     match a {
