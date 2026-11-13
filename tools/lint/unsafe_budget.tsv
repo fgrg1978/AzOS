@@ -82,7 +82,7 @@ crates/drivers/dma	24	14	2	0	0	39
 crates/drivers/dtb	99	43	0	0	0	100
 crates/drivers/fb	10	1	2	0	0	39
 crates/drivers/firmware	2	1	0	0	0	100
-crates/drivers/gpio	4	0	0	0	0	60
+crates/drivers/gpio	4	0	0	0	0	61
 crates/drivers/gps	0	0	0	0	1	0
 crates/drivers/hwbus	0	0	0	0	1	0
 crates/drivers/imu	0	0	0	0	1	0
@@ -176,4 +176,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	497
+@unsafe-share	496
