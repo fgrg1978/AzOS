@@ -20,7 +20,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
-use super::{check, pure::DirEntry};
+use super::{check, errno_of, pure::DirEntry};
 use crate::{
     error::{Errno, Result},
     header::{
@@ -210,7 +210,7 @@ pub(crate) fn pipe2(mut fildes: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
     // A pipe is a byte ring in a shared region this process maps (`libsys`'s
     // `pipe` module); each end is a token, shared by `dup`, and its last close
     // gives the end up.
-    let ends = azos_libsys::pipe::create().map_err(|e| Errno((-e) as c_int))?;
+    let ends = azos_libsys::pipe::create().map_err(errno_of)?;
     let cloexec = flags & O_CLOEXEC != 0;
     let status = flags & O_NONBLOCK;
     if status != 0 {

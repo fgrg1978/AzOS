@@ -267,7 +267,7 @@ pub(crate) unsafe fn spawn(
                             pipes.push((f.clone(), cap));
                             cap
                         }
-                        Err(e) => return Err(Errno((-e) as c_int)),
+                        Err(e) => return Err(errno_of(e)),
                     },
                 }
             }

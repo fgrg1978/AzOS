@@ -23,6 +23,11 @@ asks for `--update`.
          kill, ioctl, fcntl called or defined, `MAP_ANON_FD`), or a status by
          its number instead of its `Status` name (`status_lit`: a negative
          literal other than -1 compared, matched, a match arm or returned).
+  posix  lines of the POSIX side that read a native word (relibc's azos
+         platform, the ring-3 Linux runtime) which turn it into an errno by
+         negating it instead of through the status table (`raw_native`:
+         `Errno((-e) as c_int)`, `Errno(e as c_int)`, `neg(-r)`, `-e.code()`).
+         Held at 0.
 
 Usage: native_not_unix.py [--update] [--require-elf] [isa=ELF ...] | --self-test
 Environment: LLVM_BIN (directory of llvm-nm), AZOS_OUT (where the kernels are)."""
@@ -74,6 +79,11 @@ NATIVE_RULES = {
     "status_lit": r"(?:==|!=|=>|\breturn|\bErr\()\s*-\(?(?!1\b)\d+\b|(?<![\w)\]])-(?!1\b)\d+\s*=>",
 }
 NATIVE_RE = {k: re.compile(v) for k, v in NATIVE_RULES.items()}
+POSIX_ROOTS = ["userspace/lib/relibc-azos/overlay", "userspace/lib/linux_rt/src"]
+POSIX_RULES = {
+    "raw_native": r"\bErrno\(\s*\(?\s*-|\bErrno\(\s*[a-z_]\w*\s+as\s+c_int\s*\)|\bneg\(\s*-|(?<!errno_of\()(?<!errno_from_native\()-\(?\s*[a-z_]\w*\.code\(\)",
+}
+POSIX_RE = {k: re.compile(v) for k, v in POSIX_RULES.items()}
 ISIZE_RE = re.compile(r"\bpub\s+(?:unsafe\s+)?(?:extern\s+\"[^\"]*\"\s+)?fn\b[^{;]*?\)\s*->\s*isize\b", re.S)
 
 ISA_ELF = {
@@ -146,6 +156,25 @@ def src_counts(root, crates=CRATES):
                     for line in fh:
                         code = strip_comment(line)
                         for k, rx in SRC_RE.items():
+                            if rx.search(code):
+                                out[(rel, k)] = out.get((rel, k), 0) + 1
+    return out
+
+
+def posix_counts(root, roots=POSIX_ROOTS):
+    """{(file, "raw_native"): lines} over the POSIX side's .rs files."""
+    out = {}
+    for c in roots:
+        for d, _, files in os.walk(os.path.join(root, c)):
+            for f in sorted(files):
+                p = os.path.join(d, f)
+                if not f.endswith(".rs"):
+                    continue
+                rel = os.path.relpath(p, root)
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        code = strip_comment(line)
+                        for k, rx in POSIX_RE.items():
                             if rx.search(code):
                                 out[(rel, k)] = out.get((rel, k), 0) + 1
     return out
@@ -323,6 +352,22 @@ def self_test():
         if n != want:
             bad.append(f"native lint: {n} != {want}")
     with tempfile.TemporaryDirectory() as t:
+        for rel, text in {
+            "userspace/lib/relibc-azos/overlay/src/platform/azos/a.rs":
+                "let e = f().map_err(|e| Errno((-e) as c_int))?;\nErr(e) => Err(Errno(e as c_int)),\n"
+                "Errno(pure::errno_of_native(ret) as c_int)\nlet x = f().map_err(errno_of)?;\n// Errno((-e) as c_int)\n",
+            "userspace/lib/linux_rt/src/lib.rs":
+                "return neg(-r);\nlet e = -(s.code() as i64);\nreturn neg(le::EAGAIN);\nlx::errno_from_native(r, le::EIO)\n"
+                "Err(errno_of(-(e.code() as isize)))\n",
+        }.items():
+            os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
+            open(os.path.join(t, rel), "w").write(text)
+        n = posix_counts(t)
+        want = {("userspace/lib/relibc-azos/overlay/src/platform/azos/a.rs", "raw_native"): 2,
+                ("userspace/lib/linux_rt/src/lib.rs", "raw_native"): 2}
+        if n != want:
+            bad.append(f"posix lint: {n} != {want}")
+    with tempfile.TemporaryDirectory() as t:
         os.makedirs(os.path.join(t, "crates/core/abi/src"))
         open(os.path.join(t, "crates/core/abi/src/u.rs"), "w").write("pub const KILL_SIGNO_MAX: u64 = 31;\n")
         open(os.path.join(t, "ARCHITECTURE.md"), "w").write("There are no file descriptor numbers here.\nfine\n")
@@ -352,6 +397,7 @@ def main(argv):
     cur_src = src_counts(ROOT)
     cur_src.update(doc_counts(ROOT))
     cur_src.update(native_counts(ROOT))
+    cur_src.update(posix_counts(ROOT))
     cur_isz = isize_count(ROOT)
     if update:
         sym = {k: v for k, v in bsym.items() if k[0] in missing}
