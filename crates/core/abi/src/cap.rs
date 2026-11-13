@@ -259,7 +259,7 @@ pub const SHM_KLOG_ACK: u32 = 0x5354_000F;
 /// `DECISD_SEAL_MARK`), granted `READ|MAP`: the region's last pages, a region
 /// of that one ring, for a reader that needs no other record (the decision
 /// server's seal mark).
-pub const SHM_KLOG_SEC: u32 = 0x5354_0010;
+pub const SHM_KLOG_SEC: u32 = 0x5354_0011;
 
 /// `SYS_CAP_INFO(ty::SHM, SHM_INSPECT_NAMES)`: the handle of this task's
 /// `Cap<Shm>` to the name server's view of the topology (`MemObj

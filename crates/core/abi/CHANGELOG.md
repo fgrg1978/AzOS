@@ -48,7 +48,7 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   markers of `cap::targets` moved here from `azos_ipc::cap`, which re-exports
   them; `MmioRegion` is `Mmio`, and `Dir` is new (wire type `ty::FILE`). No
   wire word changes.
-- `SHM_KLOG_SEC` (0x5354_0010), a `SYS_CAP_INFO(Shm)` key: the caller's
+- `SHM_KLOG_SEC` (0x5354_0011), a `SYS_CAP_INFO(Shm)` key: the caller's
   `Cap<Shm>` to the kernel log's security ring alone (`MemObj klog.sec`,
   Kconfig `DECISD_SEAL_MARK`, `READ|MAP`). No syscall number or capability
   kind is added.
