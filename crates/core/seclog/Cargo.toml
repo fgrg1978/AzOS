@@ -32,3 +32,12 @@ canary-extend-readback = []
 canary-sink-claim-unmarked = []
 # Every receipt reads as chained, whatever the chain holds.
 canary-receipts-all-chained = []
+# A record a later minor adds is refused: an event of a class this reader
+# does not know does not decode, a record of a kind it does not know is
+# malformed, a line tagged with a later minor is not read.
+canary-unknown-refused = []
+# A trust claim this reader does not know is read as if it were not there: an
+# anchor's or a seal's unknown flag is ignored, a critical kind is folded unread.
+canary-trust-claim-skipped = []
+# The text reader takes a line of any major for its own.
+canary-any-major = []

@@ -239,7 +239,7 @@ impl<const LOG: usize> Pass<LOG> {
                     let skipped = self.s.skip_to(env.seq);
                     declared |= self.note_loss(skipped, host);
                     if self.s.fold(&env, &p) {
-                        let class = (env.kind == kind::EVENT).then(|| Event::decode(&p).map(|e| e.class)).flatten();
+                        let class = (env.kind == kind::EVENT).then(|| Event::decode(&p).and_then(|e| e.class.known())).flatten();
                         self.classes[(env.seq % LOG as u64) as usize] = class.map_or(0, |c| c as u8);
                         if let Some(c) = class {
                             self.folded[c as usize] += 1;

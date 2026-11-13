@@ -14,8 +14,11 @@
 //! `logd` writes when it starts reading the ring from its oldest record (a new
 //! boot, or files that no longer match the ring): the next record may begin
 //! a boot.
+//!
+//! The tag is the format's version: `v5` is 5.0, `v5.1` a later minor, read
+//! as this one is (see the crate's versions).
 
-use crate::{kind, Envelope, Event, Seal, PAYLOAD, VERSION};
+use crate::{kind, Envelope, Event, FormatError, Seal, Version, PAYLOAD, SURFACE, VERSION, VERSION_OF};
 
 /// Bytes of the longest message.
 pub const MSG_MAX: usize = 3 + 6 * 21 + 2 * PAYLOAD + 1 + 64;
@@ -109,8 +112,8 @@ pub fn render_seam(out: &mut [u8]) -> usize {
 pub enum Parsed {
     Record { env: Envelope, payload: [u8; PAYLOAD] },
     Seam,
-    /// A record or seam of another format version: not read.
-    Unsupported(u8),
+    /// A record or seam of another major: not read.
+    Unsupported(FormatError),
 }
 
 fn num(t: &[u8]) -> Option<u64> {
@@ -135,18 +138,37 @@ fn nib(c: u8) -> Option<u8> {
     }
 }
 
+/// `v<major>` or `v<major>.<minor>`.
+fn tag(t: &[u8]) -> Option<Version> {
+    let t = t.strip_prefix(b"v")?;
+    let (major, minor) = match t.iter().position(|&c| c == b'.') {
+        Some(i) => (num(&t[..i])?, num(&t[i + 1..])?),
+        None => (num(t)?, 0),
+    };
+    Some(Version::new(u16::try_from(major).ok()?, u16::try_from(minor).ok()?))
+}
+
 /// The record or seam a message names; `None` for anything else (a field out of range, a payload of odd or too many digits).
 pub fn parse(msg: &[u8]) -> Option<Parsed> {
-    if msg == SEAM {
-        return Some(Parsed::Seam);
-    }
     let mut it = msg.split(|&b| b == b' ');
-    let tag = it.next()?;
-    if tag != [b'v', b'0' + VERSION] {
-        return match *tag {
-            [b'v', d @ b'0'..=b'9'] if it.next().is_some_and(|f| f == b"seam" || num(f).is_some()) => Some(Parsed::Unsupported(d - b'0')),
-            _ => None,
-        };
+    let found = tag(it.next()?)?;
+    let first = it.clone().next()?;
+    if first != b"seam" && num(first).is_none() {
+        return None;
+    }
+    let refused = if cfg!(feature = "canary-unknown-refused") && found != VERSION_OF {
+        Err(FormatError { surface: SURFACE, reader: VERSION_OF, record: found })
+    } else if cfg!(feature = "canary-any-major") {
+        Ok(())
+    } else {
+        VERSION_OF.reads(SURFACE, found)
+    };
+    if let Err(e) = refused {
+        return Some(Parsed::Unsupported(e));
+    }
+    if first == b"seam" {
+        it.next();
+        return it.next().is_none().then_some(Parsed::Seam);
     }
     let mut f = [0u64; 6];
     for v in f.iter_mut() {

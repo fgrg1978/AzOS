@@ -221,7 +221,7 @@ fn tool_an_export_of_format_4_is_unsupported_not_evidence() {
     let v4 = file(1, &[line, b"v4 seam".to_vec()]);
     let r = verify(&[v4], &Options::default());
     assert!(r.findings.is_empty() && r.summary.evidence == 0, "{:?}", r.findings);
-    assert!(r.notes.iter().any(|n| n.contains("v4") && n.contains("unsupported version")), "{:?}", r.notes);
+    assert!(r.notes.iter().any(|n| n.contains("seclog format 4.0 is older than this reader's 5.0") && n.contains("unsupported version")), "{:?}", r.notes);
     assert_eq!(r.verdict, Verdict::Incomplete);
 }
 

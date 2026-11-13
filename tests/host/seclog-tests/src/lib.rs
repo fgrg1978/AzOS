@@ -13,6 +13,7 @@
 
 #![cfg(test)]
 
+mod compat;
 mod fuzz_entry;
 mod pass;
 mod tool;
@@ -20,7 +21,9 @@ mod tool;
 use azos_seclog::chain::{extend, Sealer};
 use azos_seclog::text::{self, Parsed};
 use azos_seclog::verify::{By, Finding, Summary, Verifier};
-use azos_seclog::{kind, Anchor, Backend, Class, Envelope, Event, Hash, Loss, Reason, Seal, CLASSES, FLAG_HARDWARE, PAYLOAD};
+use azos_seclog::{
+    kind, Anchor, Backend, Class, Envelope, Event, FormatError, Hash, Loss, Reason, Seal, Version, CLASSES, FLAG_HARDWARE, PAYLOAD, VERSION_OF,
+};
 
 #[derive(Clone)]
 pub(crate) struct Rec {
@@ -91,7 +94,7 @@ impl Boot {
     }
 
     pub(crate) fn event(&mut self, class: Class, subject: u32) {
-        let e = Event { id: subject as u64 + 100, subject, rule: 4, verdict: 3, class, n: [1, 2, 3], image_hash_prefix: 0xabcd, topology_row_id: 0 };
+        let e = Event { id: subject as u64 + 100, subject, rule: 4, verdict: 3, class: class.into(), n: [1, 2, 3], image_hash_prefix: 0xabcd, topology_row_id: 0 };
         self.publish(kind::EVENT, &e.encode());
     }
 
@@ -214,7 +217,7 @@ fn verify(lines: &[Vec<u8>]) -> (Vec<Finding>, Summary) {
     for l in lines {
         match text::parse(l).expect("every line parses") {
             Parsed::Seam => v.seam(),
-            Parsed::Unsupported(n) => panic!("format v{n}"),
+            Parsed::Unsupported(e) => panic!("{e}"),
             Parsed::Record { env, payload } => v.record(&env, &payload, &mut |f| found.push(f)),
         }
     }
@@ -626,8 +629,9 @@ fn lines_round_trip_and_bad_lines_are_refused() {
         assert_eq!((env.seq, env.ts, env.kind, env.len, env.cpu, payload), (r.env.seq, r.env.ts, r.env.kind, r.env.len, r.env.cpu, r.payload));
     }
     assert_eq!(text::parse(&seam()), Some(Parsed::Seam));
-    assert_eq!(text::parse(b"v1 1 2 0 1 0 0 00"), Some(Parsed::Unsupported(1)), "another version is named, not read");
-    assert_eq!(text::parse(b"v4 seam"), Some(Parsed::Unsupported(4)));
+    let other = |major| Some(Parsed::Unsupported(FormatError { surface: "seclog", reader: VERSION_OF, record: Version::new(major, 0) }));
+    assert_eq!(text::parse(b"v1 1 2 0 1 0 0 00"), other(1), "another version is named, not read");
+    assert_eq!(text::parse(b"v4 seam"), other(4));
     for bad in ["v5 1 2 0 1 0 0 0", "v5 1 2 0 1 0 0 0g", "v5 1 2 300 1 0 0 00", "v5 x 2 0 1 0 0 00", "v5 1 2 0 1 0", "vx 1 2 0 1 0 0 00"] {
         assert_eq!(text::parse(bad.as_bytes()), None, "{bad}");
     }
@@ -665,7 +669,7 @@ fn format_v5_is_frozen() {
         subject: 0x1122_3344,
         rule: 59,
         verdict: 1,
-        class: Class::Microphone,
+        class: Class::Microphone.into(),
         n: [1, 2, 3],
         image_hash_prefix: 0xab_cdef,
         topology_row_id: 7,

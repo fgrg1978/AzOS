@@ -13077,6 +13077,12 @@ host_job host_canary_row "seclog: reordered pair canary" seclog-tests canary-no-
 host_job host_canary_row "seclog: forged head canary" seclog-tests canary-no-anchor-check a_forged_head_breaks_the_link_to_the_next_boot
 host_job host_canary_row "seclog: live anchor canary" seclog-tests canary-no-external-check tool_a_forgery_consistent_with_itself_is_refuted_by_the_live_tpm
 host_job host_canary_row "seclog: unverified receipt canary" seclog-tests canary-receipts-all-chained tool_a_receipt_the_chain_lacks_is_marked_unverified
+# The format's versions (seclog-tests compat.rs): a later minor's class, kind
+# and trailing bytes fold and its seal verifies, a trust claim the verifier
+# does not know is refused, a line of another major is refused by name.
+host_job host_canary_row "seclog: later minor canary" seclog-tests canary-unknown-refused compat_a_later_minor_folds_what_it_adds_and_its_seal_verifies
+host_job host_canary_row "seclog: unknown trust canary" seclog-tests canary-trust-claim-skipped compat_a_trust_claim_this_verifier_does_not_know_is_refused
+host_job host_canary_row "seclog: later major canary" seclog-tests canary-any-major compat_a_line_of_a_later_major_is_refused_by_name
 host_job host_canary_row "logd: security resume canary" libsys-tests canary-logd-resume-one-file a_security_line_in_an_older_file_is_found
 host_job host_canary_row "logd: stalled record canary" libsys-tests canary-logd-stall-polls-only a_record_the_ring_left_behind_is_given_up_at_once
 host_job host_canary_row "logd: quiet ring stall canary" libsys-tests canary-logd-stall-polls-only a_quiet_rings_stalled_record_does_not_hold_a_busy_ring_to_be_lapped

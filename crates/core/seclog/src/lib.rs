@@ -41,6 +41,19 @@
 //! nonce, so a seal is checked, and its boot linked to the previous one,
 //! without the records before it.
 //!
+//! # Versions
+//!
+//! The format is [`VERSION_OF`] (`major.minor`, `azos_rings::version`). The
+//! chain, the canonical bytes and the tag carry the major only, so a later
+//! minor leaves every head and seal as it was; a line's tag is `v<major>` or
+//! `v<major>.<minor>`. A reader of a later minor decodes what it knows: an
+//! event of a class it does not know is [`EventClass::Other`], a record of a
+//! kind it does not know is folded into the chain and named, never read, and
+//! the bytes past a payload's known length are folded and skipped. An anchor
+//! or a seal is a trust claim: one with a flag, a backend or a reason this
+//! reader does not know is refused, and so is a record of a kind it does not
+//! know with [`kind::CRITICAL`] set ([`refused`]).
+//!
 //! What a seal proves depends on where the anchor lives, and every record
 //! says which ([`Backend`], [`FLAG_HARDWARE`], [`FLAG_UNDELETABLE`]). On a TPM
 //! the counter (`counter_k`, a `TPM_NT_COUNTER` index the kernel increments
@@ -67,10 +80,15 @@ pub mod text;
 pub mod verify;
 
 pub use azos_rings::region::record::Envelope;
+pub use azos_rings::version::{FormatError, Version};
 
-/// The version of the format: the first byte of every record's canonical
-/// bytes and the first word of its line.
+/// The version of the format.
+pub const VERSION_OF: Version = Version::new(VERSION as u16, 0);
+/// Its major: the first byte of every record's canonical bytes and the
+/// number of its line's tag.
 pub const VERSION: u8 = 5;
+/// The surface a [`FormatError`] of the log names.
+pub const SURFACE: &str = "seclog";
 /// Payload bytes a security ring slot holds: the largest kind's, a seal's.
 pub const PAYLOAD: usize = 208;
 /// Class numbers a by-class count covers (index = the class's number).
@@ -91,6 +109,15 @@ pub mod kind {
     pub const LOSS: u16 = 4;
     pub const HELD: u16 = 5;
     pub const SINK_LOSS: u16 = 6;
+    /// Set in a kind a later minor adds whose record carries trust (as a
+    /// seal does): a reader that does not know the kind refuses it rather
+    /// than skip it. Clear: the reader may fold it unread.
+    pub const CRITICAL: u16 = 0x8000;
+
+    /// One of the kinds this reader reads.
+    pub const fn known(k: u16) -> bool {
+        matches!(k, EVENT | ANCHOR | SEAL | LOSS | HELD | SINK_LOSS)
+    }
 }
 
 /// What a security event is about. Numbers 3 (screen capture) and 8 (a
@@ -155,6 +182,59 @@ impl Class {
     /// capability denials and the bucket's reports of them).
     pub const fn high_value(self) -> bool {
         !matches!(self, Class::CapDenial | Class::Limited)
+    }
+}
+
+/// An event's class as a reader takes it: one it knows, or the number of
+/// one a later minor added, kept and given no meaning.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EventClass {
+    Known(Class),
+    Other(u8),
+}
+
+impl EventClass {
+    pub const fn of(v: u8) -> EventClass {
+        match Class::from_u8(v) {
+            Some(c) => EventClass::Known(c),
+            None => EventClass::Other(v),
+        }
+    }
+
+    pub const fn code(self) -> u8 {
+        match self {
+            EventClass::Known(c) => c as u8,
+            EventClass::Other(v) => v,
+        }
+    }
+
+    pub const fn known(self) -> Option<Class> {
+        match self {
+            EventClass::Known(c) => Some(c),
+            EventClass::Other(_) => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            EventClass::Known(c) => c.name(),
+            EventClass::Other(_) => "other",
+        }
+    }
+
+    /// As [`Class::high_value`]; a class this reader does not know is
+    /// taken as one.
+    pub const fn high_value(self) -> bool {
+        match self {
+            EventClass::Known(c) => c.high_value(),
+            EventClass::Other(_) => true,
+        }
+    }
+}
+
+impl From<Class> for EventClass {
+    fn from(c: Class) -> EventClass {
+        EventClass::Known(c)
     }
 }
 
@@ -237,6 +317,29 @@ pub const FLAG_DIVERGED: u8 = 2;
 /// platform hierarchy and can never be deleted (`TPMA_NV_PLATFORMCREATE`,
 /// `TPMA_NV_POLICY_DELETE`, a policy nothing satisfies).
 pub const FLAG_UNDELETABLE: u8 = 4;
+/// The flags this reader knows. Every flag of an anchor or a seal says how
+/// far its value is held, so one it does not know refuses the record.
+pub const FLAGS_KNOWN: u8 = FLAG_HARDWARE | FLAG_DIVERGED | FLAG_UNDELETABLE;
+
+const fn flags_known(f: u8) -> bool {
+    cfg!(feature = "canary-trust-claim-skipped") || f & !FLAGS_KNOWN == 0
+}
+
+/// Does the record carry a trust claim this reader does not know: a kind it
+/// does not know with [`kind::CRITICAL`] set, or an anchor or a seal with a
+/// flag, a backend or a reason it does not know? A verifier refuses it.
+pub fn refused(kind: u16, payload: &[u8]) -> bool {
+    let claim = |at: usize| payload.get(at).is_some_and(|&f| !flags_known(f));
+    match kind {
+        kind::ANCHOR => {
+            claim(1)
+                || payload.first().is_some_and(|&b| Backend::from_u8(b).is_none())
+                || payload.get(2).is_some_and(|&r| Reason::from_u8(r).is_none())
+        }
+        kind::SEAL => claim(1) || payload.first().is_some_and(|&b| Backend::from_u8(b).is_none()),
+        k => !cfg!(feature = "canary-trust-claim-skipped") && !kind::known(k) && k & kind::CRITICAL != 0,
+    }
+}
 
 fn le64(p: &[u8], at: usize) -> u64 {
     let mut b = [0u8; 8];
@@ -278,7 +381,7 @@ pub struct Event {
     pub subject: u32,
     pub rule: u8,
     pub verdict: u8,
-    pub class: Class,
+    pub class: EventClass,
     pub n: [u64; 3],
     pub image_hash_prefix: u64,
     pub topology_row_id: u32,
@@ -291,7 +394,7 @@ impl Event {
         let mut p = [0u8; Self::LEN];
         p[0..8].copy_from_slice(&self.id.to_le_bytes());
         p[8..12].copy_from_slice(&self.subject.to_le_bytes());
-        (p[12], p[13], p[14]) = (self.rule, self.verdict, self.class as u8);
+        (p[12], p[13], p[14]) = (self.rule, self.verdict, self.class.code());
         for (i, v) in self.n.iter().enumerate() {
             p[16 + 8 * i..24 + 8 * i].copy_from_slice(&v.to_le_bytes());
         }
@@ -300,8 +403,14 @@ impl Event {
         p
     }
 
+    /// The event the first [`Self::LEN`] bytes hold (the rest is a later
+    /// minor's). `None`: too short.
     pub fn decode(p: &[u8]) -> Option<Event> {
         if p.len() < Self::LEN {
+            return None;
+        }
+        let class = EventClass::of(p[14]);
+        if cfg!(feature = "canary-unknown-refused") && class.known().is_none() {
             return None;
         }
         Some(Event {
@@ -309,7 +418,7 @@ impl Event {
             subject: le32(p, 8),
             rule: p[12],
             verdict: p[13],
-            class: Class::from_u8(p[14])?,
+            class,
             n: [le64(p, 16), le64(p, 24), le64(p, 32)],
             image_hash_prefix: le64(p, 40),
             topology_row_id: le32(p, 48),
@@ -348,8 +457,10 @@ impl Anchor {
         p
     }
 
+    /// `None`: too short, or a trust claim this reader does not know
+    /// ([`refused`]).
     pub fn decode(p: &[u8]) -> Option<Anchor> {
-        if p.len() < Self::LEN {
+        if p.len() < Self::LEN || !flags_known(p[1]) {
             return None;
         }
         Some(Anchor {
@@ -423,8 +534,10 @@ impl Seal {
         p
     }
 
+    /// `None`: too short, or a trust claim this reader does not know
+    /// ([`refused`]).
     pub fn decode(p: &[u8]) -> Option<Seal> {
-        if p.len() < Self::LEN {
+        if p.len() < Self::LEN || !flags_known(p[1]) {
             return None;
         }
         Some(Seal {
@@ -518,7 +631,8 @@ const _: () = assert!(
 );
 
 /// The canonical bytes of a record into `out`; their length. A payload
-/// longer than [`PAYLOAD`] is cut there, as the ring cuts it.
+/// longer than [`PAYLOAD`] is cut there, as the ring cuts it. The version
+/// byte is the major: a later minor's records fold as this one's do.
 pub fn canon(env: &Envelope, payload: &[u8], out: &mut [u8; CANON_MAX]) -> usize {
     let len = (env.len as usize).min(PAYLOAD).min(payload.len());
     out[0] = VERSION;

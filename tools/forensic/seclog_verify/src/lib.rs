@@ -141,7 +141,7 @@ pub fn verify(files: &[Vec<u8>], opts: &Options) -> Report {
     let mut v = Verifier::new();
     let mut findings = Vec::new();
     let mut seals: Vec<Seal> = Vec::new();
-    let mut unsupported: Vec<u8> = Vec::new();
+    let mut unsupported: Vec<azos_seclog::FormatError> = Vec::new();
     let mut events: Vec<Event> = Vec::new();
     for f in order {
         for line in f.split(|&b| b == b'\n') {
@@ -152,9 +152,9 @@ pub fn verify(files: &[Vec<u8>], opts: &Options) -> Report {
             }
             match text::parse(l.msg) {
                 Some(Parsed::Seam) => v.seam(),
-                Some(Parsed::Unsupported(n)) if security => {
-                    if !unsupported.contains(&n) {
-                        unsupported.push(n);
+                Some(Parsed::Unsupported(e)) if security => {
+                    if !unsupported.contains(&e) {
+                        unsupported.push(e);
                     }
                 }
                 Some(Parsed::Record { env, payload }) if security => {
@@ -173,8 +173,8 @@ pub fn verify(files: &[Vec<u8>], opts: &Options) -> Report {
     let summary = v.finish(&mut |x| findings.push(x));
     let opts = if cfg!(feature = "canary-no-external-check") { &Options::default() } else { opts };
     let mut notes = Vec::new();
-    for n in &unsupported {
-        notes.push(format!("format v{n}: unsupported version (this verifier reads v{}); those records were not checked", azos_seclog::VERSION));
+    for e in &unsupported {
+        notes.push(format!("{e}: unsupported version, those records were not checked"));
     }
     if let Some(live) = opts.tpm_anchor {
         match v.live(&live, opts.tpm_counter) {
@@ -312,6 +312,12 @@ fn describe(f: &Finding) -> String {
         ),
         Finding::Held { boot, class, count } => format!("boot {boot}: the rate cap held back {count} {} records", class_name(class)),
         Finding::Malformed { boot, seq } => format!("boot {boot}: record {seq} does not decode as its kind, or has a shape the kernel never writes"),
+        Finding::Unknown { boot, seq, kind, refused: false } => {
+            format!("boot {boot}: record {seq} is of kind {kind}, which a later format adds: in the chain, not read")
+        }
+        Finding::Unknown { boot, seq, kind, refused: true } => format!(
+            "boot {boot}: record {seq} (kind {kind}) carries a trust claim this verifier does not know: refused, the seals it would vouch for are not honoured"
+        ),
         Finding::DeclarationMismatch { boot, seq } => format!(
             "boot {boot}: the sink-loss declarations before the seal at {seq} do not add up to what the seal says the kernel declared: one was added or removed"
         ),

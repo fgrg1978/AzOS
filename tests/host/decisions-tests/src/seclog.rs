@@ -22,7 +22,7 @@ fn events(from: u64) -> (Vec<(u8, u8, u8, u32)>, u64) {
     while ring.read(&mut c, &mut env, &mut p) == azos_records::record::Read::Record {
         if env.kind == kind::EVENT {
             let e = Event::decode(&p).unwrap();
-            v.push((e.class as u8, e.rule, e.verdict, e.subject));
+            v.push((e.class.code(), e.rule, e.verdict, e.subject));
         }
     }
     (v, ring.head())

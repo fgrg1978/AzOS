@@ -289,7 +289,7 @@ pub(super) fn copy(class: SecClass, r: &Receipt, n: [u64; 3], seq: u64) {
         subject,
         rule: rule as u8,
         verdict: verdict as u8,
-        class,
+        class: class.into(),
         n,
         image_hash_prefix: r.image,
         topology_row_id: r.row,

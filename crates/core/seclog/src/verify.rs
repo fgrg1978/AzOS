@@ -98,6 +98,12 @@ pub enum Finding {
     /// A record whose payload does not decode as its kind, or a seal or
     /// anchor of a shape the kernel never writes.
     Malformed { boot: u32, seq: u64 },
+    /// A record of a kind a later minor added, folded into the chain and not
+    /// read. `refused`: it carries a trust claim this verifier does not know
+    /// (a critical kind, or an anchor or a seal with a flag, backend or
+    /// reason it does not know): it is not honoured, and the export does not
+    /// verify clean.
+    Unknown { boot: u32, seq: u64, kind: u16, refused: bool },
     /// The sink-loss declarations before the seal at `seq` do not add up to
     /// what the seal says the kernel declared: one was added or removed.
     DeclarationMismatch { boot: u32, seq: u64 },
@@ -118,6 +124,7 @@ impl Finding {
             Finding::Gap { by, .. } => by == By::Nobody,
             Finding::Unverifiable { declared, .. } => !declared,
             Finding::Downgrade { reason, .. } => reason == Reason::IndexUnusable,
+            Finding::Unknown { refused, .. } => refused,
             Finding::Reorder { .. }
             | Finding::Rewrite { .. }
             | Finding::AnchorMismatch { .. }
@@ -954,6 +961,14 @@ impl Verifier {
         // The record is folded before a seal reads the head (a seal does not
         // cover itself) and after an anchor gave the boot's start.
         let malformed = match env.kind {
+            k if crate::refused(k, p) => {
+                self.emit(Finding::Unknown { boot: self.boot, seq, kind: k, refused: true }, out);
+                false
+            }
+            k if !kind::known(k) && !cfg!(feature = "canary-unknown-refused") => {
+                self.emit(Finding::Unknown { boot: self.boot, seq, kind: k, refused: false }, out);
+                false
+            }
             kind::EVENT => {
                 self.sum.events += 1;
                 crate::Event::decode(p).is_none()
