@@ -56,36 +56,37 @@ config USB_FAULT_STRIKES
     int "USB: strikes against a port that ban it"
     range 1 100
     default 3
-    depends on USB_FAULT_BAN
+    depends on USB_HOST
     help
       crates/drivers/usb/src/usbcore/budget.rs. How many times a class driver
       may give up on a device on the same physical port, within
       USB_FAULT_WINDOW_S of the previous strike, before the port is ignored
-      for USB_FAULT_BAN_S. 1 bans on the first. Only with USB_FAULT_BAN.
+      for USB_FAULT_BAN_S. 1 bans on the first. Read only with USB_FAULT_BAN;
+      the core reads it in every USB build, so it is always defined.
 
 config USB_FAULT_WINDOW_S
     int "USB: seconds a strike against a port is remembered"
     range 1 86400
     default 600
-    depends on USB_FAULT_BAN
+    depends on USB_HOST
     help
       crates/drivers/usb/src/usbcore/budget.rs. A strike is forgotten when the
       port's next one comes later than this after it, so devices that fail
       once a day never add up. Longer remembers a slow offender, at the cost
       of banning a port that failed for unrelated reasons weeks apart.
-      Only with USB_FAULT_BAN.
+      Read only with USB_FAULT_BAN; always defined, as the core reads it.
 
 config USB_FAULT_BAN_S
     int "USB: seconds a banned port is ignored"
     range 1 86400
     default 30
-    depends on USB_FAULT_BAN
+    depends on USB_HOST
     help
       crates/drivers/usb/src/usbcore/budget.rs. How long the core does not
       enumerate anything on a port that used its strikes; afterwards it gets
       a clean budget. It is also the time a port is ignored after it used up
-      its enumeration attempts (a device or hub that never answers). Only with
-      USB_FAULT_BAN.
+      its enumeration attempts (a device or hub that never answers), with or
+      without USB_FAULT_BAN.
 
 config USB_HID_REPEAT_DELAY_MS
     int "USB keyboard: milliseconds a key is held before it repeats"
