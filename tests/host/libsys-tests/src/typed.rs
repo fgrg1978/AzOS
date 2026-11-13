@@ -863,7 +863,8 @@ mod devices {
     }
 
     /// A port range is looked up by its range, then opened; an empty range
-    /// never traps; a close is one trap, and no second on drop.
+    /// never traps; a close is one trap, and no second on drop; a range that
+    /// did not open keeps its grant (another thread may have it open).
     #[test]
     fn a_port_range_opens_by_its_grant_and_closes_once() {
         let pw = word::<targets::IoPorts>(6);
@@ -875,7 +876,7 @@ mod devices {
         assert_eq!(device::ioport_open(0x40, 0).err(), Some(DeviceError::Invalid));
         assert_eq!(device::ioport_open(0x60, 1).err(), Some(DeviceError::NotFound));
         assert_eq!(device::ioport_open(0x40, 4).err(), Some(DeviceError::NoDevice));
-        assert_eq!(closed(), vec![pw], "a range that did not open is closed");
+        assert!(closed().is_empty(), "a range that did not open is not closed");
         let c = calls();
         let range = azos_abi::cap::ioport_range(0x40, 4).unwrap() as u64;
         assert_eq!(c[0], (SYS_CAP_INFO, [0, CAP_INFO_LOOKUP, targets::IoPorts::TYPE.raw() as u64, range, 0, 0]));

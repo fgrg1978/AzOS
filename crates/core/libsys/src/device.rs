@@ -341,7 +341,12 @@ fn unmap_word(device: CapRef<'_, Mmio>, region: CapRef<'_, Shm>) -> isize {
 pub fn ioport_open(first: u16, count: u16) -> Result<IoPorts, DeviceError> {
     let range = ioport_range(first as u32, count as u32).ok_or(DeviceError::Invalid)?;
     let cap = lookup::<targets::IoPorts>(range)?;
-    ioport_enable(cap.as_ref())?;
+    if let Err(e) = ioport_enable(cap.as_ref()) {
+        // The word is the row's grant, shared by every thread of the task: a
+        // close would take the range back from the threads that opened it.
+        let _grant = cap.into_raw();
+        return Err(e);
+    }
     Ok(IoPorts { cap, first, last: first + (count - 1) })
 }
 
