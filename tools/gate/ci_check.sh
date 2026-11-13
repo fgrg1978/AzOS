@@ -13907,7 +13907,7 @@ host_job host_canary_row "hyp: L-1 reflection by aborted EL canary" hv-tests hyp
 # monitor's identity map. Two builds, mask 0x1 and 0x0: gigabyte 0's descriptor
 # in the image (IDENTITY_L1[0]) is Device (0x401) and Normal (0x705).
 hyp_device_mask_row() {
-    local label="hyp: L-3 device gigabytes reach the identity map (build)" d nm elf addr w1 w0
+    local label="$1" d nm elf addr w1 w0
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
     d="$AZOS_OUT/build/hyp-device-mask"; mkdir -p "$d"
@@ -13924,7 +13924,7 @@ hyp_device_mask_row() {
     if [ "$w1" = 0x401 ] && [ "$w0" = 0x705 ]; then ok
     else bad; echo "      IDENTITY_L1[0] is $w1 with mask 0x1 (want 0x401) and $w0 with 0x0 (want 0x705)"; fi
 }
-host_job hyp_device_mask_row
+host_job hyp_device_mask_row "hyp: L-3 device gigabytes reach the identity map (build)"
 host_job host_canary_row "hyp: L-3 device map canary" hv-tests canary-device-map-open \
     the_device_gigabytes_come_from_the_boards_mask_not_from_the_monitor
 host_job host_canary_row "hyp: L-4 VLPI frame pointers canary" hv-tests canary-rd-vlpi-open \
