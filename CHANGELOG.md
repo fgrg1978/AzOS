@@ -9,7 +9,18 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Added
 
-- The sealed security log, format v5 (`crates/core/seclog`, `userspace/services/logd`):
+- The auditor contract (Kconfig `AUDITOR`, `userspace/lib/audit`, contract version 1): the
+  sealed security log's ring alone (`MemObj klog.sec`) for rows of the auditor role,
+  certified by the topology's signer (`auditor = true` on a row and on a `[signer.NAME]`,
+  CAPS.TOML format 9), read with a cursor of the reader's own; seclog 6 only, another major
+  refused by name; records of a later minor kept (`Other`, `Opaque`), an unknown trust claim
+  refused. The reference auditor `AUDREF.ELF`
+  (Kconfig `AUDITOR_REF`) keeps the security records in `SECn.TXT` files of its own, in
+  `logd`'s line format (`userspace/lib/logstore`, shared with `logd`).
+
+- The sealed security log, format 6.0 (`crates/core/seclog`, `userspace/services/logd`): 32
+  fixed class slots, an event's lineage (the subject task's creator and Domain), the image
+  kind (Kconfig `SEC_LOG_IMAGE`);
   records chained per boot and sealed, with a TPM counter and extend anchor where
   a TPM exists and the OTA floor as the advisory fallback, and `make seclog-verify`
   to check an export offline (`tools/forensic/seclog_verify`).

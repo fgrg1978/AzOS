@@ -63,6 +63,7 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF` | `userspace/services/famtools` | by the shell | nothing | `flight`, `behavior`, `config`, `ota` | see [famtools](#famtools); `FLIGHT.ELF` and `BEHAVIOR.ELF` exist only in the robot domain (Kconfig `USE_ROBOT`) |
 | `DECISD.ELF` | `userspace/services/decisd` | with Kconfig `DECISION_REFUSALS_DURABLE` or `DECISION_RECORDS_DEV` | `endpoint.decisions` (`Decisions`) | | R `endpoint.decisions`; with Kconfig `INSPECT` and an admin region: `tasks` view, R+M `MemObj inspect.public`, R+M `MemObj inspect.admin`; with `DECISD_SEAL_MARK`: R+M `MemObj klog.sec` |
 | `LOGD.ELF` | `userspace/services/logd` | with Kconfig `KLOG` | nothing | | R+M `MemObj klog.ring`, RW+M `MemObj klog.ack` (with `SEC_LOG`), RW `/fat`, `ROOT_RO` |
+| `AUDREF.ELF` | `userspace/services/audref` | with Kconfig `AUDITOR_REF` | nothing | | the auditor role; R+M `MemObj klog.sec`, RW `/fat/AUDIT`, `ROOT_RO` |
 | `INPUTD.ELF` | `userspace/services/inputd` | with Kconfig `INPUTD` | `endpoint.input` (`Input`) | | RW+transfer `endpoint.input` (R serves it; W+transfer is the source of its warrants), RWM `MemObj input.events` |
 | `COMPSRV.ELF` | `userspace/services/compositor` | with Kconfig `COMPOSITOR` | `endpoint.compositor` (`Compositor`) | `display.0`, `endpoint.input` (trusted), `endpoint.decisions` | R+W+transfer `endpoint.compositor` (R serves it; W+transfer is the source of its windows' rights), RWX `display.0`, WX `endpoint.input` (the kernel badges it as the trusted surface's), W `endpoint.decisions` (where `DECISD.ELF` runs) |
 | `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, `ROOT_RO`, R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
@@ -487,6 +488,32 @@ the tools' priority: a real-time task never does block I/O.
 
 `log` (an applet of `TOOLBOX.ELF`) reads the files back, ordered by serial, with no
 capability beyond the root directory.
+
+## audref
+
+Source: `userspace/services/audref/src/main.rs`, `userspace/services/audref/src/sink.rs`,
+`userspace/lib/audit/src/lib.rs`, `userspace/lib/logstore/src/store.rs`.
+
+The reference auditor (Kconfig `AUDITOR_REF`, on with the server, desktop and industrial
+presets): the auditor contract's first client, built against what a certified vendor's auditor
+gets, the SDK (`userspace/lib/audit`) and libsys. Its row has the auditor role
+(`auditor = true`) and the grant a vendor's row asks for: `MemObj klog.sec` (`READ|MAP`), its
+tree `/fat/AUDIT` and the read-only root. Every `AUDREF_PERIOD_MS` it reads the security ring
+with a cursor of its own and appends every record, unfiltered and in order, to a ring of
+`SECn.TXT` files, one append and one `fsync` a period, in the line `logd` writes; the files
+rotate by `AUDREF_FILE_KB` and `AUDREF_FILES_KEEP`, apart from the kernel log's, so the security
+history outlives the kernel log's rotation. `make seclog-verify SECLOG_EXPORT="<dir>/SEC*.TXT"`
+reads them unchanged (name the files: the verifier takes `KLOG*.TXT` alone from a directory).
+
+A restart resumes after the files' last security record when the ring still holds it; anything
+else (a new boot, a ring that lapped it) reads the ring from its oldest record behind a seam.
+When the producers lap it, or it gives up on a record a producer never finished, it writes a
+line under its module `audref` naming the records (`lapped from N count M`). That is its own
+loss and its own word: `logd` stays the one sink whose losses the kernel declares, so the
+verifier reports those records as missing with nobody declaring them.
+
+It detects nothing and acts on nothing: no endpoint, no network, no real-time grant, and it
+cannot write the ring. At the tools' priority, started at boot and restarted on failure.
 
 ## decisd, why, pkgd and pkg
 

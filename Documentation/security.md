@@ -160,7 +160,7 @@ than allow rules:
 | `proxy-endpoint-served-by-rpcsrv-only` | A row other than `RPCSRV.ELF` serving a proxy endpoint |
 | `msi-slot-one-device` | Two rows holding one `msi.<k>` slot while driving different devices (`mmio.<selector>` and `ioport.*` grants): a vector a holder gave back is kept for its slot, so the slot's holders must share a device. |
 | `msi-grant-not-transferable` | An `msi.<k>` grant carrying TRANSFER or DUP, or any `mmio.*`/`ioport.*` grant doing so while a row holds an `msi.<k>` (a slot's holder is the only one that may hand it on; the kernel also refuses a device capability's arrival in a task that holds a slot). |
-| `record-objects-designated-rows` | A grant on the kernel's record objects by any row but its designated one: `MemObj klog.ring` and `klog.ack` are the log sink's (`LOGD.ELF`), `klog.sec` (the security ring alone) the decision server's (`DECISD.ELF`). Applied with `TOPOLOGY_NEVERALLOW` off too. |
+| `record-objects-designated-rows` | A grant on the kernel's record objects by any row but its designated one: `MemObj klog.ring` and `klog.ack` are the log sink's (`LOGD.ELF`), `klog.sec` (the security ring alone) the decision server's (`DECISD.ELF`) and that of every row of the auditor role (Kconfig `AUDITOR`, `auditor = true`). Applied with `TOPOLOGY_NEVERALLOW` off too. |
 
 An exception is a row name plus the exact grants it may hold and a reason, in
 the table in the kernel image; a topology file cannot add one. A refusal is
@@ -605,7 +605,7 @@ does not leave a provisioned machine unconfigured.
 by their author. The signer table is the `[signer.NAME]` sections of the signed
 topology, so a package cannot add a signer for itself, and a device with no
 signer admits no package. A signer's ceiling (`warrants`, `rt`,
-`mem_pages_max`) bounds what its packages may ask for. No metadata or row is
+`mem_pages_max`, `auditor`) bounds what its packages may ask for. No metadata or row is
 interpreted before the signature verifies; the package rows are judged by the
 same admission as a signed `CAPS.TOM` (`neverallow` included); a package cannot
 hold `[operator]`, `[pipeline]`, `[class]` or `[signer]` sections, replace an
@@ -907,8 +907,22 @@ nothing more: the records written since the last seal, up to `SEC_LOG_SEAL_S`
 of them (`SEC_LOG_SEAL_URGENT_S` for the high-value ones), are written but not yet
 sealed; the export reports them as records after the last seal.
 
+**Auditors.** The auditor contract (Kconfig `AUDITOR`, `userspace/lib/audit`,
+contract version 1) is what a certified third-party auditor builds against: the
+security ring alone, `MemObj klog.sec`, mapped read-only with a cursor of the
+auditor's own. A row reads it only with the auditor role (`auditor = true`):
+the signed topology is the owner's word, and a package's row takes the role
+only under a signer whose ceiling says `auditor = true`, so certifying an
+auditor is the topology signer's act; AzOS holds no key in that path. The role
+excuses `klog.sec` and nothing else: the record region and the sink's page stay
+`logd`'s, and the minter refuses `WRITE`, `DUP` and `TRANSFER` on the ring. An
+auditor reads; it cannot write a record, hide one or claim a loss. AzOS ships one,
+the reference auditor (`AUDREF.ELF`, Kconfig `AUDITOR_REF`), which stores the
+security records in files of its own and does nothing else
+([services.md](services.md#audref)).
+
 **Checking an export.** `make seclog-verify SECLOG_EXPORT=<the KLOGn.TXT files
-or their directory>` (no network) reads the files in the order of their serials
+or their directory, or the reference auditor's SECn.TXT files>` (no network) reads the files in the order of their serials
 (a serial missing between two present ones is evidence) and reports, per boot (lines of another major, earlier or later, are named as an unsupported version and not read; this is format 6.0, whose by-class counts have 32 slots whatever the minor):
 records missing from the export (and who declared the loss: the sealer, or the
 sink through the kernel), the classes of what was declared lost, a seal whose
