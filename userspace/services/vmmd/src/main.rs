@@ -329,9 +329,6 @@ struct Held {
 
 static HELD: Single<Held> = Single::new(Held { caps: [0; HELD_MAX], n: 0 });
 
-/// Create a region of `bytes`, map it and say its capability and address:
-/// the capability is what the kernel is handed, the address what this task
-/// reads and writes. Not recorded: the caller gives it back.
 /// Take back a region this server lent (the console ring) and give it up: the
 /// holder's copy is revoked, so its frames stop being charged to this Domain
 /// and a tool that never drops its copy cannot starve the next `create` of its
@@ -341,6 +338,9 @@ fn revoke_lent(cap: u32) {
     let _ = sys::shm_release_typed(if r > 0 { r as u32 } else { cap });
 }
 
+/// Create a region of `bytes`, map it and say its capability and address:
+/// the capability is what the kernel is handed, the address what this task
+/// reads and writes. Not recorded: the caller gives it back.
 fn make_region(bytes: usize) -> Option<(u32, *mut u8)> {
     let cap = sys::shm_create_typed(bytes.div_ceil(sys::PAGE_SIZE) as u64, sys::SHM_RW);
     if cap <= 0 {
