@@ -741,7 +741,7 @@ endpoints its `export` key offers to the topology's peer classes, one UDP datagr
 frame, with per-peer expiring warrants. When the endpoint behind an export is closed or
 revoked, the engine tells the peers that hold authority over it, and a peer that does not
 answer within `RPC_REVOKE_BOUND_MS` has its session broken. Two threads share the engine
-behind one lock: the local thread accepts calls on the proxy endpoints (`ipc_accept_v2`)
+behind one lock: the local thread accepts calls on the proxy endpoints (`ipc::accept_msg`)
 and the link thread reads datagrams and keeps time. The link is UDP to the one peer
 `RPC_PEER_ADDR`:`RPC_UDP_PORT`; datagrams from any other source are dropped.
 

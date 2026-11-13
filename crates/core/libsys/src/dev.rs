@@ -11,7 +11,9 @@
 
 pub use azos_devif::*;
 
-use crate::{cap_lookup_host, fast_ipc_call_ep_status, ipc_call_v2};
+use crate::cap_lookup_host;
+use crate::ipc;
+use azos_abi::cap::{targets::Endpoint, CapRef};
 
 /// The descriptor-form call (`SYS_IPC_CALL`) on the endpoint capability
 /// `.0`: any interface.
@@ -20,11 +22,19 @@ pub struct Ep(pub u32);
 
 impl Transport for Ep {
     fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
-        match ipc_call_v2(self.0, msg) {
-            0 => Ok(()),
-            rc => Err(IdlError::Transport(rc)),
-        }
+        ipc::call_msg(endpoint(self.0)?, msg).map_err(transport)
     }
+}
+
+/// The view of an endpoint word, or the refusal a call through another word
+/// would meet.
+fn endpoint(w: u32) -> Result<CapRef<'static, Endpoint>, IdlError> {
+    CapRef::from_raw(w).ok_or(IdlError::Transport(-(azos_abi::error::Errno::ECAPKIND as isize)))
+}
+
+/// The transport's code: the failed call's word.
+fn transport(e: azos_abi::call_error::IpcError) -> IdlError {
+    IdlError::Transport(-(e.errno() as isize))
 }
 
 /// The register form (`SYS_IPC_CALL`) on the endpoint capability
@@ -41,14 +51,14 @@ impl Transport for Regs {
             return Err(IdlError::Malformed);
         }
         let w = [msg.words[0], msg.words[1], msg.words[2], msg.words[3]];
-        match fast_ipc_call_ep_status(self.0, w, 0) {
+        match ipc::call(endpoint(self.0)?, w) {
             Ok(r) => {
                 let mut rep = MsgDesc { version: azos_idl::MSG_VERSION, n_words: 4, ..MsgDesc::default() };
                 rep.words[..4].copy_from_slice(&r);
                 *msg = rep;
                 Ok(())
             }
-            Err(rc) => Err(IdlError::Transport(rc)),
+            Err(e) => Err(transport(e)),
         }
     }
 }
@@ -80,14 +90,14 @@ pub fn value<T>(r: azos_idl::Result<Out<T>>) -> Result<T, u32> {
 
 /// The request header word of an op (`<Name>Idl::ID`, `LEVEL`, `OP_*`), for a
 /// call that travels as words of its own: an io_ring `OP_CALL`
-/// (`crate::ioring::Ring::push_call`).
+/// (`crate::ring::Ring::call`).
 #[inline]
 pub fn header(id: u32, level: u16, op: u16) -> u64 {
     azos_idl::header(id, level, op)
 }
 
 /// [`value`] for a reply that came back as words: the message window of an
-/// io_ring `OP_CALL` (`crate::ioring::Ring::reply`), status first.
+/// io_ring `OP_CALL` (`crate::ring::Ring::reply`), status first.
 /// `NO_SERVER` for a reply whose status is not served or that does not decode.
 pub fn reply_value<T: Wire>(words: &[u64; azos_idl::MSG_WORDS_MAX]) -> Result<T, u32> {
     let msg = MsgDesc { version: azos_idl::MSG_VERSION, n_words: words.len() as u8, words: *words, ..MsgDesc::default() };

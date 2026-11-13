@@ -27,3 +27,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))
 # child's handle is the task id the call returns, not the Domain handle the
 # kernel wrote into the request.
 spawned-task-is-tid-canary = []
+# Canary of the io_ring completions, never in a build (`libsys-tests` enables
+# it): a completion's tag is its place in the CQ, not the tag its entry was
+# queued with.
+cqe-tag-mismatch-canary = []

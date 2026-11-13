@@ -249,7 +249,7 @@ struct Readings([Option<Sample>; SENSORS]);
 impl Readings {
     fn take() -> Readings {
         let caps = sensor_caps();
-        if let Some(r) = ring().and_then(|ring| Readings::through_ring(&ring, &caps)) {
+        if let Some(r) = ring().and_then(|ring| Readings::through_ring(ring, &caps)) {
             return r;
         }
         let mut out = [None; SENSORS];
@@ -261,20 +261,21 @@ impl Readings {
         Readings(out)
     }
 
-    fn through_ring(ring: &sys::ioring::Ring, caps: &[isize; SENSORS]) -> Option<Readings> {
+    fn through_ring(ring: &sys::ring::Ring, caps: &[isize; SENSORS]) -> Option<Readings> {
         let hdr = sys::dev::header(SensorIdl::ID, SensorIdl::LEVEL, SensorIdl::OP_READ);
         let mut asked = 0;
         for (i, &c) in caps.iter().enumerate() {
-            if c >= 0 && ring.push_call(c as u32, sensor_window(i), &[hdr], TAG_SENSOR + i as u64) {
+            let Some(ep) = sys::CapRef::from_raw(c.max(0) as u32) else { continue };
+            if ring.call(ep, sensor_window(i), &[hdr], TAG_SENSOR + i as u64) {
                 asked += 1;
             }
         }
         let mut out = [None; SENSORS];
         let mut served = 0;
         let mut answered = [false; SENSORS];
-        let ok = ring_drain(ring, |(tag, result, flags)| {
-            let i = tag.wrapping_sub(TAG_SENSOR) as usize;
-            if i < SENSORS && result == 0 && flags & sys::ioring::CQE_F_REFUSED == 0 {
+        let ok = ring_drain(ring, |c| {
+            let i = c.tag().wrapping_sub(TAG_SENSOR) as usize;
+            if i < SENSORS && c.result() == Ok(0) && !c.refused() {
                 out[i] = sys::dev::reply_value::<Sample>(&ring.reply(sensor_window(i))).ok();
                 answered[i] = true;
                 served += 1;
@@ -325,8 +326,8 @@ static mut SENSORS_REPORTED: bool = false;
 // ── The io_ring: the sensor reads, the motor entries and the receive poll ──
 //
 // One ring carries them all. The ring page is `io_ring::IoRing` in
-// `crates/core/ipc/src/io_ring.rs`; `sys::ioring::Ring` is the ring-3 view of
-// it (it enters no syscall: every submit below is `sys::ioring_submit_typed`).
+// `crates/core/ipc/src/io_ring.rs`; `sys::ring::Ring` is the ring-3 view of
+// it (its entries trap nothing: every submit below is `sys::ring::enter`).
 
 /// `user_data` tags: a completion says which entry it is. A motor entry is
 /// `TAG_MOTOR + wheel`, a sensor read `TAG_SENSOR + its index in `SENSORS`.
@@ -338,51 +339,48 @@ const TAG_SENSOR: u64 = 8;
 /// The message windows of the `OP_CALL` entries in the data buffer: one per
 /// entry in flight, the wheels first, then the sensors.
 fn motor_window(wheel: usize) -> u32 {
-    (wheel * sys::ioring::CALL_WINDOW) as u32
+    (wheel * sys::ring::CALL_WINDOW) as u32
 }
 
 fn sensor_window(i: usize) -> u32 {
-    ((2 + i) * sys::ioring::CALL_WINDOW) as u32
+    ((2 + i) * sys::ring::CALL_WINDOW) as u32
 }
 
-/// The ring's `Cap<IoRing>` and the address of its page in this task, set once
-/// by `motor_ring_init`. `RING_VA == 0` means there is no ring.
-static mut RING_CAP: u32 = 0;
-static mut RING_VA: usize = 0;
+/// The ring, set once by `motor_ring_init`; `None` means there is no ring.
+static mut RING: Option<sys::ring::Ring> = None;
 
 /// The ring, if there is one.
-fn ring() -> Option<sys::ioring::Ring> {
+fn ring() -> Option<&'static sys::ring::Ring> {
     // SAFETY: written once by `motor_ring_init` before `run()` reaches its
-    // connect loop; read by value.
-    let (cap, va) = unsafe { (RING_CAP, RING_VA) };
-    (va != 0).then_some(sys::ioring::Ring { cap, va })
+    // connect loop, and only read after.
+    unsafe { (*core::ptr::addr_of!(RING)).as_ref() }
+}
+
+/// A completion's result as the wire word: the value, or `-errno`.
+fn cqe_word(c: &sys::ring::Cqe) -> i64 {
+    c.result().map_or_else(|e| -(e.errno() as i64), |v| v as i64)
+}
+
+/// A completion's flags as the kernel's `CQE_F_*` bits.
+fn cqe_flags(c: &sys::ring::Cqe) -> i64 {
+    c.refused() as i64 | (c.queued() as i64) << 1 | (c.durable() as i64) << 2
 }
 
 /// Create the ring. On failure print a `FAILED:` line and carry on
 /// without it: the typed calls carry every command, the emergency stop
 /// included, so exiting would remove the path that actually has to work.
 fn motor_ring_init() {
-    let mut addr = [0u8; 8];
-    let cap = sys::ioring_create_typed(&mut addr);
     let mut line = Line::new();
-    if cap <= 0 {
-        line.push(b"[companion_client] FAILED: io_ring create -> rc=");
-        line.push_i64(cap as i64);
-    } else {
-        match sys::ioring::Ring::open(cap as u32, addr) {
-            Ok(r) => {
-                // SAFETY: single-threaded ring-3 program; written once before
-                // `run()` reaches its connect loop and never again.
-                unsafe {
-                    RING_CAP = r.cap;
-                    RING_VA = r.va;
-                }
-                return;
-            }
-            Err(_) => {
-                line.push(b"[companion_client] FAILED: io_ring create wrote no page address, va=");
-                line.push_i64(u64::from_le_bytes(addr) as i64);
-            }
+    match sys::ring::setup() {
+        Ok(r) => {
+            // SAFETY: single-threaded ring-3 program; written once before
+            // `run()` reaches its connect loop and never again.
+            unsafe { *core::ptr::addr_of_mut!(RING) = Some(r) };
+            return;
+        }
+        Err(e) => {
+            line.push(b"[companion_client] FAILED: io_ring create -> rc=");
+            line.push_i64(-(e.errno() as i64));
         }
     }
     line.push(b"\n");
@@ -390,16 +388,16 @@ fn motor_ring_init() {
 }
 
 /// Submit what is pushed and take the completion tagged `tag`:
-/// `Some((user_data, result, flags))`, or `None` for a submit the kernel
+/// `Some(completion)`, or `None` for a submit the kernel
 /// refused or no such completion. **Every completion is consumed, every
 /// time**, the ones of other tags (an entry an earlier refused submit left
 /// behind) included. The kernel runs an entry only if its completion has room
 /// (`cq_tail - cq_head < 32`), so a client that never advanced `cq_head` would
 /// drive for 32 commands and then stop executing entries at all.
-fn ring_submit(ring: &sys::ioring::Ring, tag: u64) -> Option<sys::ioring::Cqe> {
+fn ring_submit(ring: &sys::ring::Ring, tag: u64) -> Option<sys::ring::Cqe> {
     let mut mine = None;
     ring_drain(ring, |cqe| {
-        if cqe.0 == tag {
+        if cqe.tag() == tag {
             mine = Some(cqe);
         }
     });
@@ -408,12 +406,11 @@ fn ring_submit(ring: &sys::ioring::Ring, tag: u64) -> Option<sys::ioring::Cqe> {
 
 /// Submit what is pushed and hand every completion to `each`. `false` for a
 /// submit the kernel refused (printed).
-fn ring_drain(ring: &sys::ioring::Ring, mut each: impl FnMut(sys::ioring::Cqe)) -> bool {
-    let rc = sys::ioring_submit_typed(ring.cap);
-    if rc < 0 {
+fn ring_drain(ring: &sys::ring::Ring, mut each: impl FnMut(sys::ring::Cqe)) -> bool {
+    if let Err(e) = sys::ring::enter(ring) {
         let mut line = Line::new();
         line.push(b"[companion_client] ioring submit rc=");
-        line.push_i64(rc as i64);
+        line.push_i64(-(e.errno() as i64));
         line.push(b"\n");
         sys::print(line.bytes());
         return false;
@@ -436,17 +433,18 @@ fn ring_drain(ring: &sys::ioring::Ring, mut each: impl FnMut(sys::ioring::Cqe)) 
 fn command_ring_submit(left: i32, right: i32) -> bool {
     let Some(ring) = ring() else { return false };
     // SAFETY: written once by `motor_caps_init`; read by value.
-    let ep = unsafe { CAP_LEFT };
+    let Some(ep) = sys::CapRef::from_raw(unsafe { CAP_LEFT }) else { return false };
     let hdr = sys::dev::header(MotorIdl::ID, MotorIdl::LEVEL, MotorIdl::OP_COMMAND);
-    if !ring.push_call(ep, motor_window(0), &[hdr, left as i64 as u64, right as i64 as u64], TAG_MOTOR) {
+    if !ring.call(ep, motor_window(0), &[hdr, left as i64 as u64, right as i64 as u64], TAG_MOTOR) {
         sys::print(b"[companion_client] FAILED: ioring command: push refused\n");
         return false;
     }
-    ring_drain(&ring, |(tag, result, flags)| {
-        if tag != TAG_MOTOR {
+    ring_drain(ring, |c| {
+        if c.tag() != TAG_MOTOR {
             return;
         }
-        let outcome = if flags & sys::ioring::CQE_F_REFUSED != 0 { -1 } else { ring.reply(motor_window(0))[1] as i64 };
+        let (result, flags) = (cqe_word(&c), cqe_flags(&c));
+        let outcome = if c.refused() { -1 } else { ring.reply(motor_window(0))[1] as i64 };
         // On a change only: the command goes out every period.
         use core::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
         static LAST_STATUS: AtomicI64 = AtomicI64::new(i64::MIN);
@@ -503,11 +501,12 @@ fn recv_buf_init() {
         sys::print(line.bytes());
         return;
     }
-    if !ring.push_register(shm as u32, 0, RECV_RAW_SIZE as u32, RECV_SLOT, TAG_REGISTER) {
+    let Some(region) = sys::CapRef::from_raw(shm as u32) else { return };
+    if !ring.register(region, 0, RECV_RAW_SIZE as u32, RECV_SLOT, TAG_REGISTER) {
         return;
     }
-    match ring_submit(&ring, TAG_REGISTER) {
-        Some((_, 0, 0)) => {
+    match ring_submit(ring, TAG_REGISTER) {
+        Some(c) if cqe_word(&c) == 0 && cqe_flags(&c) == 0 => {
             // SAFETY: single-threaded ring-3 program; written once before the
             // connect loop.
             unsafe { RECV_VA = va as usize };
@@ -515,11 +514,11 @@ fn recv_buf_init() {
         other => {
             line.push(b"[companion_client] FAILED: receive buffer register -> ");
             match other {
-                Some((_, result, flags)) => {
+                Some(c) => {
                     line.push(b"result=");
-                    line.push_i64(result as i64);
+                    line.push_i64(cqe_word(&c));
                     line.push(b" flags=");
-                    line.push_i64(flags as i64);
+                    line.push_i64(cqe_flags(&c));
                 }
                 None => line.push(b"no completion"),
             }
@@ -539,12 +538,13 @@ fn recv_ring(sock: u32) -> Option<isize> {
         return None;
     }
     let ring = ring()?;
-    if !ring.push_fixed(sys::ioring::OP_NET_RECV, sock, RECV_SLOT, 0, RECV_RAW_SIZE as u32, 0, TAG_RECV) {
+    let Some(socket) = sys::CapRef::from_raw(sock) else { return Some(-1) };
+    if !ring.recv(socket, sys::ring::Buf::Fixed { slot: RECV_SLOT, off: 0, len: RECV_RAW_SIZE as u32 }, TAG_RECV) {
         return Some(-1);
     }
-    Some(match ring_submit(&ring, TAG_RECV) {
+    Some(match ring_submit(ring, TAG_RECV) {
         // A refusal carries `-Errno` as its result: negative, as the typed call's.
-        Some((_, result, _)) => result as isize,
+        Some(c) => cqe_word(&c) as isize,
         None => -1,
     })
 }
@@ -553,7 +553,7 @@ fn recv_ring(sock: u32) -> Option<isize> {
 fn recv_bytes(n: isize) -> &'static [u8] {
     // SAFETY: `RECV_VA` is this task's mapping of the registered buffer, at
     // least `RECV_RAW_SIZE` bytes, and the kernel writes it only inside
-    // `ioring_submit_typed`, which has returned.
+    // `sys::ring::enter`, which has returned.
     unsafe { core::slice::from_raw_parts(RECV_VA as *const u8, (n.max(0) as usize).min(RECV_RAW_SIZE)) }
 }
 

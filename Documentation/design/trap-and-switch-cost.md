@@ -232,8 +232,8 @@ Precedent: seL4 `ReplyRecv` and L4 `ReplyWait` on the server side; Zircon's
 `zx_channel_call` on the client side.
 
 Source: `crates/core/abi/src/syscall_nr.rs`, `crates/core/syscall/src/dispatch.rs`
-(`fast_ipc_reply_accept`), `crates/core/libsys/src/lib.rs`
-(`fast_ipc_reply_accept`), `crates/core/sched/src/seccomp.rs`,
+(`fast_ipc_reply_accept`), `crates/core/libsys/src/ipc.rs`
+(`reply_accept`), `crates/core/sched/src/seccomp.rs`,
 `crates/core/ipc` (`fastcall`).
 
 ## 6. A control period through `io_ring`

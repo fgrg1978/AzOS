@@ -403,12 +403,11 @@ fn main() -> ExitCode {
 
     loop {
         let mut req = sys::MsgDesc::default();
-        let call = sys::ipc_accept_v2(&mut req);
-        if call < 0 {
+        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
             // Nothing arrived (a spurious wake): wait again.
             sys::yield_now();
             continue;
-        }
+        };
         let mut rep = sys::MsgDesc::default();
         svc.vol.caller = if req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 { req.badge } else { 0 };
         let awake = Awake::hold();
@@ -420,7 +419,7 @@ fn main() -> ExitCode {
         for c in &req.caps[..(req.n_caps as usize).min(req.caps.len())] {
             let _ = sys::shm_release_typed(c.handle);
         }
-        let _ = sys::ipc_reply_v2(call as u64, &rep);
+        let _ = sys::ipc::reply_msg(call, &rep);
         drop(awake);
         // An install or a removal changes what the next boot applies: keep the
         // restore points to the retention.

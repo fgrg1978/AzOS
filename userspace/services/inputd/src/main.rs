@@ -277,11 +277,12 @@ fn main() -> ! {
         log(b"[inputd] no event port\n");
         sys::exit(1);
     };
-    if port.bind_calls(source, CALLS).is_err() {
+    if !sys::CapRef::from_raw(source).is_some_and(|ep| port.bind_calls(ep, CALLS).is_ok()) {
         log(b"[inputd] the calls on endpoint.input reach no port\n");
         sys::exit(1);
     }
-    if port.bind_doorbell(events, (STREAM_OFFSET + RING_HEAD) as u32, STREAM).is_err() {
+    let bell = sys::CapRef::from_raw(events);
+    if !bell.is_some_and(|r| port.bind_doorbell(r, (STREAM_OFFSET + RING_HEAD) as u32, STREAM).is_ok()) {
         log(b"[inputd] the stream's doorbell reaches no port: nothing is delivered\n");
         sys::exit(1);
     }

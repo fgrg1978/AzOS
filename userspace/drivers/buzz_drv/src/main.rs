@@ -276,12 +276,11 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         let mut req = MsgDesc::default();
-        let call = sys::ipc_accept_v2(&mut req);
-        if call < 0 {
+        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
             // Nothing arrived (a spurious wake): wait again.
             sys::yield_now();
             continue;
-        }
+        };
         let mut rep = MsgDesc::default();
         with(|st| {
             catch_up(st, 0);
@@ -290,7 +289,7 @@ pub extern "C" fn _start() -> ! {
         // The timer thread re-reads the park: a new sound may be due sooner.
         CHANGED.fetch_add(1, Ordering::Release);
         let _ = sys::futex_wake(&CHANGED, 1);
-        let _ = sys::ipc_reply_v2(call as u64, &rep);
+        let _ = sys::ipc::reply_msg(call, &rep);
     }
 }
 

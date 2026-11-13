@@ -79,12 +79,11 @@ static mut PM_STACK: Stack = Stack([0; 8192]);
 extern "C" fn pm_thread(_: u64, _: u64, _: u64) -> ! {
     loop {
         let mut req = MsgDesc::default();
-        let call = sys::ipc_accept_v2(&mut req);
-        if call < 0 {
+        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
             // No endpoint granted (a topology without the row), or a spurious wake: look again later.
             sys::sleep(ACCEPT_RETRY_MS);
             continue;
-        }
+        };
         let mut rep = MsgDesc::default();
         with(|st| {
             let mut srv = sys::dev::power::runtime::PmServer {
@@ -95,7 +94,7 @@ extern "C" fn pm_thread(_: u64, _: u64, _: u64) -> ! {
             };
             let _ = sys::dev::power::DevicePowerIdl::dispatch(&mut srv, &req, &mut rep);
         });
-        let _ = sys::ipc_reply_v2(call as u64, &rep);
+        let _ = sys::ipc::reply_msg(call, &rep);
     }
 }
 

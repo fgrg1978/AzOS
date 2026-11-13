@@ -50,8 +50,7 @@ const BLOCK_WAIT_MS: u64 = azos_limits::FS_EXT4_RING3_REPLY_MS as u64;
 
 /// The partition through the io_ring.
 struct Dev {
-    ring: sys::ioring::Ring,
-    ring_cap: u32,
+    ring: sys::ring::Ring,
     badge: u32,
     bytes: u64,
     tag: u64,
@@ -71,15 +70,16 @@ impl Dev {
     fn sectors(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), IoError> {
         let sector = u32::try_from(sector).map_err(|_| IoError)?;
         self.tag += 1;
-        if !self.ring.push_block(false, self.badge, 0, buf.len() as u32, sector, self.tag) {
+        if !self.ring.block(false, self.badge, 0, buf.len() as u32, sector, self.tag) {
             return Err(IoError);
         }
-        if sys::ioring_submit_typed(self.ring_cap) < 0 {
+        if sys::ring::enter(&self.ring).is_err() {
             return Err(IoError);
         }
         let mut waited = 0;
         loop {
-            match self.ring.pop().map(|(t, r, _)| service::completion(self.tag, t, r)) {
+            let word = |c: &sys::ring::Cqe| c.result().map_or_else(|e| -(e.errno() as i32), |v| v as i32);
+            match self.ring.pop().map(|c| service::completion(self.tag, c.tag(), word(&c))) {
                 Some(service::Completion::Mine(r)) => {
                     if r as isize != buf.len() as isize {
                         return Err(IoError);
@@ -107,7 +107,7 @@ impl Dev {
         if end > self.bytes {
             return Err(IoError);
         }
-        let mut bounce = [0u8; sys::ioring::DATA_SIZE];
+        let mut bounce = [0u8; sys::ring::DATA_SIZE];
         let mut at = off;
         while at < end {
             let first = at / SECTOR;
@@ -233,15 +233,12 @@ fn main() -> ! {
             sys::exit(0);
         }
     };
-    let mut out = [0u8; 8];
-    let cap = sys::ioring_create_typed(&mut out);
-    let ring = if cap > 0 { sys::ioring::Ring::open(cap as u32, out).ok() } else { None };
-    let Some(ring) = ring else {
+    let Ok(ring) = sys::ring::setup() else {
         log(b"[EXT4D] no io_ring\n");
         sys::exit(0);
     };
     let disk = Disk {
-        dev: Dev { ring, ring_cap: cap as u32, badge, bytes: sectors * SECTOR, tag: 0 },
+        dev: Dev { ring, badge, bytes: sectors * SECTOR, tag: 0 },
         cache: [(0, 0); WINDOWS],
         data: WINDOWS_MEM.lock().leak(),
         clock: 0,

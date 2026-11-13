@@ -122,7 +122,9 @@
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("ipctest: no syscall instruction for this ISA (riscv64, aarch64, x86_64)");
 
+use azos_abi::cap::CapError;
 use azos_abi::syscall_nr::SYS_FOREIGN_FORK;
+use sys::call_error::PortError;
 use azos_libsys as sys;
 use azos_idl::{self as idl, azos_interface, IdlError, MsgDesc, Transport};
 
@@ -130,6 +132,117 @@ use azos_idl::{self as idl, azos_interface, IdlError, MsgDesc, Transport};
 
 static mut FAILURES: u32 = 0;
 static mut CHECKS: u32 = 0;
+
+/// A typed result as the word the kernel answered: the value `ok` names, or
+/// `-errno`.
+trait Wire {
+    fn word(&self) -> isize;
+}
+
+macro_rules! wire {
+    ($($e:ty),*) => {$(
+        impl Wire for $e {
+            fn word(&self) -> isize {
+                -(self.errno() as isize)
+            }
+        }
+    )*};
+}
+wire!(sys::call_error::IpcError, sys::call_error::PortError, sys::call_error::RingError);
+
+fn answer<T, E: Wire>(r: &Result<T, E>, ok: impl FnOnce(&T) -> isize) -> isize {
+    match r {
+        Ok(v) => ok(v),
+        Err(e) => e.word(),
+    }
+}
+
+/// The endpoint a word names, for a call: any nonzero word, since the kernel
+/// checks what it names; a typed handle is never CAP_NULL.
+fn ep_ref(ep: u32) -> Option<sys::CapRef<'static, sys::targets::Endpoint>> {
+    // SAFETY: not zero.
+    (ep != 0).then(|| unsafe { sys::CapRef::from_raw_unchecked(ep) })
+}
+
+/// A call through the endpoint word `ep`: the reply, or the answer's `-errno`
+/// (CAP_NULL reaches no one and gets the refusal the kernel gives it, `-1`).
+fn call_ep_status(ep: u32, words: [u64; 4]) -> Result<[u64; 4], isize> {
+    match ep_ref(ep) {
+        Some(ep) => sys::ipc::call(ep, words).map_err(|e| e.word()),
+        None => Err(sys::call_error::IpcError::Refused.word()),
+    }
+}
+
+/// [`call_ep_status`]'s first reply word, or `None` when the call was refused.
+fn call_ep(ep: u32, words: [u64; 4]) -> Option<u64> {
+    call_ep_status(ep, words).ok().map(|w| w[0])
+}
+
+/// What an event-taking port call answers when it took one: the event's size.
+const EVENT_BYTES: isize = 16;
+
+/// A poll as its old word: [`EVENT_BYTES`] for an event, `-EAGAIN` for none.
+fn poll_word(port: &sys::Cap<sys::targets::Port>) -> isize {
+    match sys::port::poll(port) {
+        Ok(Some(_)) => EVENT_BYTES,
+        Ok(None) => E_EAGAIN,
+        Err(e) => e.word(),
+    }
+}
+
+/// A wait with a deadline as `(answer, key, source type)`: [`EVENT_BYTES`] and
+/// the event's, or 0 and zeros when the deadline passed.
+fn wait_word(port: &sys::Cap<sys::targets::Port>, deadline_ns: u64) -> (isize, u64, u8) {
+    match sys::port::wait(port, deadline_ns) {
+        Ok(Some(ev)) => (EVENT_BYTES, ev.key, ev.source_type),
+        Ok(None) => (0, 0, 0),
+        Err(e) => (e.word(), 0, 0),
+    }
+}
+
+/// `SYS_RING_ENTER` on a bare word: the typed call needs the `Ring` that holds
+/// the word, which a handle this task does not hold cannot be made into.
+fn ring_enter_word(word: u32) -> isize {
+    use azos_abi::syscall_nr::SYS_RING_ENTER;
+    let ret: isize;
+    // SAFETY: the call takes one handle word and touches no user memory.
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!(
+            "ecall",
+            in("a7") SYS_RING_ENTER,
+            inlateout("a0") word as isize => ret,
+            lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
+            lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            options(nostack),
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_RING_ENTER,
+            inlateout("x0") word as isize => ret,
+            lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
+            lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
+            lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            options(nostack),
+        );
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_RING_ENTER as isize => ret,
+            in("rdi") word as u64,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// A fast reply as its old word: 0 delivered, `-errno` refused.
+fn reply_word(handle: u64, words: [u64; 4]) -> isize {
+    answer(&sys::ipc::reply(handle, words), |_| 0)
+}
 
 /// One log line, assembled in a stack buffer and emitted with a **single**
 /// `write`.
@@ -231,7 +344,6 @@ const E_ECAPSTALE: isize = -202;
 const E_EFAULT: isize = -14;
 const E_EBUSY: isize = -16;
 const E_EAGAIN: isize = -11;
-const E_ENOENT: isize = -2;
 const E_EPERM: isize = -1;
 
 // ── Child → parent mailbox, over fast IPC ────────────────────────────────────
@@ -383,7 +495,7 @@ fn file_if_mailbox(word0: u64, word1: u64) -> bool {
 fn post_to_ep(ep: u32, tag: u8, v: u32) {
     let words = [MBOX_MAGIC | tag as u64, v as u64, 0, 0];
     let mut tries = 0u32;
-    while sys::fast_ipc_call_ep(ep, words).is_none() && tries < 400 {
+    while call_ep(ep, words).is_none() && tries < 400 {
         sys::sleep(2);
         tries = tries.saturating_add(1);
     }
@@ -413,9 +525,9 @@ fn post(tag: u8, v: u32) {
 /// child (`heartbeat_main`) is what makes that return come in time when no
 /// post is on its way; its call is answered `0`, i.e. one period.
 fn pump() {
-    if let Some(req) = sys::fast_ipc_accept_req() {
+    if let Some(req) = sys::ipc::accept() {
         file_if_mailbox(req.words[0], req.words[1]);
-        sys::fast_ipc_reply(req.handle, [0, 0, 0, 0]);
+        reply_word(req.handle, [0, 0, 0, 0]);
     }
 }
 
@@ -433,8 +545,8 @@ fn pump() {
 /// own program order: it posts before the real call and again after, so
 /// there is never more than one pending message here at a time.
 fn relay_one() {
-    if let Some(req) = sys::fast_ipc_accept_req() {
-        sys::fast_ipc_reply(req.handle, [0, 0, 0, 0]);
+    if let Some(req) = sys::ipc::accept() {
+        reply_word(req.handle, [0, 0, 0, 0]);
         if req.delivered && req.words[0] & !MBOX_TAG_MASK == MBOX_MAGIC {
             let tag = (req.words[0] & MBOX_TAG_MASK) as u8;
             let v = req.words[1] as u32;
@@ -458,7 +570,7 @@ fn heartbeat_main() -> ! {
     let words = [MBOX_MAGIC | TAG_HEARTBEAT as u64, 0, 0, 0];
     let mut refused = 0u32;
     loop {
-        match sys::fast_ipc_call_ep(srv, words) {
+        match call_ep(srv, words) {
             Some(_) => {
                 refused = 0;
                 sys::sleep(HB_PERIOD_MS);
@@ -484,15 +596,15 @@ fn heartbeat_main() -> ! {
 /// pins it: the heartbeat makes one call at a time, so while this one is held
 /// no other heartbeat call exists, and the sweep skips the held slot. Posts
 /// that arrive before the heartbeat are filed and answered as usual.
-fn hb_hold() -> Option<sys::FastRequest> {
+fn hb_hold() -> Option<sys::ipc::Request> {
     let deadline = sys::uptime() + 4 * HB_PERIOD_MS as isize * ticks_per_ms();
     while sys::uptime() < deadline {
-        if let Some(req) = sys::fast_ipc_accept_req() {
+        if let Some(req) = sys::ipc::accept() {
             if req.words[0] == (MBOX_MAGIC | TAG_HEARTBEAT as u64) {
                 return Some(req);
             }
             file_if_mailbox(req.words[0], req.words[1]);
-            sys::fast_ipc_reply(req.handle, [0, 0, 0, 0]);
+            reply_word(req.handle, [0, 0, 0, 0]);
         }
     }
     None
@@ -919,13 +1031,13 @@ fn phase_a_client(idx: u32) -> ! {
         }
         let seq = REQ_MAGIC + idx as u64 * RT_STRIDE + k as u64;
         let t0 = sys::uptime();
-        match sys::fast_ipc_call_ep(srv, [seq, 0, 0, 0]) {
+        match call_ep(srv, [seq, 0, 0, 0]) {
             Some(w) => {
                 if w == seq {
                     // IPC-2: the slot still held the request when the client
                     // collected. This is the defect the phase exists for.
                     echoed = echoed.saturating_add(1);
-                } else if w >= REPLY_MAGIC && w < REPLY_MAGIC + sys::FAST_IPC_HANDLE_LOG_SLOTS as u64 {
+                } else if w >= REPLY_MAGIC && w < REPLY_MAGIC + sys::ipc::HANDLE_LOG_SLOTS as u64 {
                     ok = ok.saturating_add(1);
                 } else {
                     bad = bad.saturating_add(1);
@@ -1011,21 +1123,21 @@ fn phase_a_race() {
     // the next turn sends it. A refused reply accepted nothing, so a plain
     // accept follows it. The last reply has no accept after it and goes out
     // alone below the loop.
-    let mut owed: Option<(u64, [u64; sys::FAST_IPC_MAX_WORDS])> = None;
+    let mut owed: Option<(u64, [u64; sys::ipc::WORDS])> = None;
     let mut combined = 0u32;
     while served < total {
         let next = match owed.take() {
-            Some((handle, words)) => match sys::fast_ipc_reply_accept(handle, words) {
+            Some((handle, words)) => match sys::ipc::reply_accept(handle, words) {
                 Ok(next) => {
                     combined = combined.saturating_add(1);
                     next
                 }
                 Err(_) => {
                     reply_fail = reply_fail.saturating_add(1);
-                    sys::fast_ipc_accept_req()
+                    sys::ipc::accept()
                 }
             },
-            None => sys::fast_ipc_accept_req(),
+            None => sys::ipc::accept(),
         };
         match next {
             Some(req) => {
@@ -1066,7 +1178,7 @@ fn phase_a_race() {
         }
     }
     if let Some((handle, words)) = owed.take() {
-        if sys::fast_ipc_reply(handle, words) != 0 {
+        if reply_word(handle, words) != 0 {
             reply_fail = reply_fail.saturating_add(1);
         }
     }
@@ -1192,9 +1304,9 @@ fn phase_b_server() -> ! {
     // task — not from the root, which would make client and server
     // siblings, a relation the grant does not cover. Both happen here,
     // before the client can exist at all.
-    let ep = sys::endpoint_create_typed();
-    note_own_endpoint(ep);
-    if ep < 0 {
+    let ep = sys::ipc::create_endpoint();
+    note_own_endpoint(answer(&ep, |e| e.raw() as isize));
+    if ep.is_err() {
         post(TAG_S2_RC, 3);
         sys::exit(0);
     }
@@ -1228,11 +1340,11 @@ fn phase_b_server() -> ! {
     // client (see `phase_b_client`) does not send ANYTHING here — its three
     // verdicts are all deferred to after the real reply below, when root is
     // already in `wait_tag`'s own pump loop and can take the round trip.
-    match sys::fast_ipc_accept() {
+    match sys::ipc::accept().map(|r| r.handle) {
         Some(handle) => {
             // Hold the claimed slot open so the impostor gets a real window.
             sys::sleep(B_SERVER_HOLD);
-            let rc = sys::fast_ipc_reply(handle, [GOOD2, 0, 0, 0]);
+            let rc = reply_word(handle, [GOOD2, 0, 0, 0]);
             post(TAG_S2_RC, if rc == 0 { 0 } else { 1 });
         }
         None => post(TAG_S2_RC, 2),
@@ -1276,7 +1388,7 @@ fn phase_b_client(_immediate_parent: u32) -> ! {
     // This task is `phase_b_server`'s own child, so it
     // reaches the endpoint through the fork-inherited capability instead of
     // a guessed TID.
-    let got = sys::fast_ipc_call_ep(inherited_endpoint_handle(), [REQ2, 0, 0, 0]);
+    let got = call_ep(inherited_endpoint_handle(), [REQ2, 0, 0, 0]);
 
     // The three verdicts, posted only now — after the real exchange above
     // has been accepted, held, and answered. To `phase_b_server`, not root:
@@ -1313,7 +1425,7 @@ fn phase_b_client(_immediate_parent: u32) -> ! {
     // verdict is 1.
     let ancestor_accepted = {
         let h = root_endpoint_handle();
-        h != 0 && sys::fast_ipc_call_ep(h, [0xDEAD_BEEFu64, 0, 0, 0]).is_some()
+        h != 0 && call_ep(h, [0xDEAD_BEEFu64, 0, 0, 0]).is_some()
     };
     post_to_ep(inherited_endpoint_handle(),
         TAG_CLIENT_ANCESTOR_CALL,
@@ -1362,14 +1474,14 @@ fn phase_b() {
     let mut accepted = 0u32;
     let mut not_fail_fast = 0u32;
     let mut slot = 0usize;
-    while slot < sys::FAST_IPC_HANDLE_LOG_SLOTS {
+    while slot < sys::ipc::HANDLE_LOG_SLOTS {
         // Raw indices = generation 0. They are still well-formed handles, so
         // this sweep still exercises the ownership gate — and now the
         // generation gate too, as soon as a slot has been recycled.
         // The held heartbeat call is this task's own exchange, not an
         // impostor target.
         if held_slot != Some(slot) {
-            if sys::fast_ipc_reply(slot as u64, [POISON, 0, 0, 0]) >= 0 {
+            if reply_word(slot as u64, [POISON, 0, 0, 0]) >= 0 {
                 accepted = accepted.saturating_add(1);
             }
             // The combined call must refuse the reply half the
@@ -1378,7 +1490,7 @@ fn phase_b() {
             // so no call on its way but the legitimate server's post: it takes
             // that post (counted here, and the server's report never arrives)
             // or holds the phase to the scenario's deadline.
-            if !matches!(sys::fast_ipc_reply_accept(slot as u64, [POISON, 0, 0, 0]), Err(-3)) {
+            if !matches!(sys::ipc::reply_accept(slot as u64, [POISON, 0, 0, 0]), Err(sys::call_error::IpcError::NotHolder)) {
                 not_fail_fast = not_fail_fast.saturating_add(1);
             }
         }
@@ -1390,7 +1502,7 @@ fn phase_b() {
     // Let the heartbeat go. Its handle is still live: the sweep skipped its
     // slot.
     if let Some(req) = held {
-        expect_eq(b"B/held heartbeat released", sys::fast_ipc_reply(req.handle, [0, 0, 0, 0]), 0);
+        expect_eq(b"B/held heartbeat released", reply_word(req.handle, [0, 0, 0, 0]), 0);
     }
 
     // Actuation. The half this project keeps skipping: a refused return code
@@ -1464,7 +1576,7 @@ fn phase_g_stale_reply_accept() {
             Some(r) => r,
             None => break,
         };
-        expect_eq(b"G/first heartbeat released", sys::fast_ipc_reply(first.handle, [0, 0, 0, 0]), 0);
+        expect_eq(b"G/first heartbeat released", reply_word(first.handle, [0, 0, 0, 0]), 0);
         let second = match hb_hold() {
             Some(r) => r,
             None => break,
@@ -1472,21 +1584,21 @@ fn phase_g_stale_reply_accept() {
         if second.slot != first.slot {
             // Another exchange took the lowest free slot in between. Let this
             // call go and try again.
-            sys::fast_ipc_reply(second.handle, [0, 0, 0, 0]);
+            reply_word(second.handle, [0, 0, 0, 0]);
             continue;
         }
         // `first.handle` names a slot this task serves, accepted, under the
         // generation of an exchange that is over.
-        let code = match sys::fast_ipc_reply_accept(first.handle, [POISON, 0, 0, 0]) {
+        let code = match sys::ipc::reply_accept(first.handle, [POISON, 0, 0, 0]) {
             Ok(Some(_)) => 0,
             Ok(None) => -1,
-            Err(e) => e,
+            Err(e) => e.word(),
         };
         expect_eq(b"G/stale handle answers -2, nothing accepted", code, -2);
         // Neither answered nor disturbed: the live exchange's own handle still
         // delivers. A reply that ignored the generation would have landed
         // POISON here, and this reply would be refused.
-        expect_eq(b"G/live exchange still answers", sys::fast_ipc_reply(second.handle, [0, 0, 0, 0]), 0);
+        expect_eq(b"G/live exchange still answers", reply_word(second.handle, [0, 0, 0, 0]), 0);
         return;
     }
     expect_true(b"G/two heartbeat calls on one slot", false, tries as isize);
@@ -1609,10 +1721,10 @@ fn phase_c_guesser() -> ! {
     }
 
     // io_ring: submit and destroy attempts.
-    if sys::ioring_submit_typed(ring) != E_ECAPSTALE {
+    if ring_enter_word(ring) != E_ECAPSTALE {
         ring_hits = ring_hits.saturating_add(1);
     }
-    if sys::ioring_destroy_typed(ring) != E_ECAPSTALE {
+    if sys::close_typed(ring) != E_ECAPSTALE {
         ring_hits = ring_hits.saturating_add(1);
     }
 
@@ -1620,17 +1732,20 @@ fn phase_c_guesser() -> ! {
     // A wrongly resolved wait cap would block on the port with no event
     // queued and this child would never report, timing out the tag; the
     // correct `-ECAPSTALE` returns at once.
-    let mut ev = [0u8; sys::PORT_EVENT_BYTES];
-    if sys::port_poll_typed(port, &mut ev) != E_ECAPSTALE {
+    // SAFETY: the parent's word, not zero; this task does not hold it, so it is
+    // never closed here.
+    let port = core::mem::ManuallyDrop::new(unsafe { sys::Cap::<sys::targets::Port>::from_raw_unchecked(port) });
+    let stale: Result<(), PortError> = Err(PortError::Cap(CapError::Stale));
+    if sys::port::poll(&port).map(|_| ()) != stale {
         port_hits = port_hits.saturating_add(1);
     }
-    if sys::port_bind_typed(port, sys::PORT_SRC_TIMER, 0, 0xBAD) != E_ECAPSTALE {
+    if sys::port::bind(&port, sys::port::Source::Timer { deadline_ns: 0 }, 0xBAD) != stale {
         port_hits = port_hits.saturating_add(1);
     }
-    if sys::port_destroy_typed(port) != E_ECAPSTALE {
+    if sys::port::destroy(&port) != stale {
         port_hits = port_hits.saturating_add(1);
     }
-    if sys::port_wait_typed(port, &mut ev) != E_ECAPSTALE {
+    if sys::port::wait(&port, u64::MAX).map(|_| ()) != stale {
         port_hits = port_hits.saturating_add(1);
     }
 
@@ -1638,42 +1753,6 @@ fn phase_c_guesser() -> ! {
     post(TAG_GUESS_PORT, port_hits);
     post(TAG_GUESS_RING, ring_hits);
     sys::exit(0);
-}
-
-/// Offsets into the ring page, `io_ring::IoRing` in `crates/core/ipc/src/io_ring.rs`,
-/// where assertions pin them: `sq_tail` 4, the SQ at 8 (32 × 32 B), `cq_head`
-/// 1032, `cq_tail` 1036, the CQ at 1040 (32 × 16 B).
-const RING_SQ_TAIL: usize = 4;
-const RING_SQ_ENTRIES: usize = 8;
-const RING_CQ_HEAD: usize = 1032;
-const RING_CQ_TAIL: usize = 1036;
-const RING_CQ_ENTRIES: usize = 1040;
-/// `CqEntry::flags` bit `CQE_F_REFUSED`: the kernel refused the entry.
-const RING_CQE_F_REFUSED: u32 = 1;
-const RING_OP_NOP: u16 = 0;
-/// `OP_NET_RECV`: `NODE_RECV` on a socket handle.
-const RING_OP_NET_RECV: u16 = 9;
-
-/// Write SQE `idx` on the page at `va`: opcode @0, param0..2 @4/8/12,
-/// user_data @24 (`io_ring::SqEntry`).
-unsafe fn ring_put_sqe(va: usize, idx: usize, opcode: u16, p0: u32, p1: u32, p2: u32, tag: u64) {
-    let e = va + RING_SQ_ENTRIES + idx * 32;
-    core::ptr::write_bytes(e as *mut u8, 0, 32);
-    core::ptr::write_volatile(e as *mut u16, opcode);
-    core::ptr::write_volatile((e + 4) as *mut u32, p0);
-    core::ptr::write_volatile((e + 8) as *mut u32, p1);
-    core::ptr::write_volatile((e + 12) as *mut u32, p2);
-    core::ptr::write_volatile((e + 24) as *mut u64, tag);
-}
-
-/// CQE `idx` on the page at `va`: `(user_data, result, flags)`.
-unsafe fn ring_cqe(va: usize, idx: usize) -> (u64, i32, u32) {
-    let c = va + RING_CQ_ENTRIES + idx * 16;
-    (
-        core::ptr::read_volatile(c as *const u64),
-        core::ptr::read_volatile((c + 8) as *const i32),
-        core::ptr::read_volatile((c + 12) as *const u32),
-    )
 }
 
 /// **The ring page in ring 3, and seccomp per entry.**
@@ -1690,33 +1769,43 @@ unsafe fn ring_cqe(va: usize, idx: usize) -> (u64, i32, u32) {
 /// was never asked per entry and only the capability stopped it — Linux's
 /// `io_uring` gap. Canary for the scenario: list `NODE_RECV` in the row's ops,
 /// and this line reads -201.
-fn phase_c_ring(ring: u32, va: usize) {
+fn phase_c_ring(ring: &sys::ring::Ring) {
+    let va = ring.data() as usize - sys::ring::DATA;
     let aligned = va != 0 && va % 4096 == 0;
     expect_true(b"C/owner ioring_create_typed wrote a page address", aligned, va as isize);
     if !aligned {
         return;
     }
-    unsafe {
-        let tail = core::ptr::read_volatile((va + RING_CQ_TAIL) as *const u32);
-        expect_eq(b"C/owner ring page reads a fresh cq_tail", tail as isize, 0);
+    expect_eq(b"C/owner ring page reads a fresh cq_tail", ring.ready() as isize, 0);
 
-        ring_put_sqe(va, 0, RING_OP_NOP, 0, 0, 0, 0x1C7E_57AA);
-        core::ptr::write_volatile((va + RING_SQ_TAIL) as *mut u32, 1);
-        expect_eq(b"C/owner ioring_submit_typed NOP", sys::ioring_submit_typed(ring), 1);
-        let (tag, result, flags) = ring_cqe(va, 0);
-        expect_true(b"C/owner NOP completion at the page address", tag == 0x1C7E_57AA, tag as isize);
-        expect_eq(b"C/owner NOP result", result as isize, 0);
-        expect_eq(b"C/owner NOP not refused", flags as isize, 0);
-        core::ptr::write_volatile((va + RING_CQ_HEAD) as *mut u32, 1);
+    ring.nop(0x1C7E_57AA);
+    expect_eq(b"C/owner ioring_submit_typed NOP", answer(&sys::ring::enter(ring), |n| *n as isize), 1);
+    let (tag, result, flags) = take_cqe(ring);
+    expect_true(b"C/owner NOP completion at the page address", tag == 0x1C7E_57AA, tag as isize);
+    expect_eq(b"C/owner NOP result", result, 0);
+    expect_eq(b"C/owner NOP not refused", flags, 0);
 
-        ring_put_sqe(va, 1, RING_OP_NET_RECV, 1, 0, 16, 0x5E45);
-        core::ptr::write_volatile((va + RING_SQ_TAIL) as *mut u32, 2);
-        expect_eq(b"C/owner ioring_submit_typed recv", sys::ioring_submit_typed(ring), 1);
-        let (tag, result, flags) = ring_cqe(va, 1);
-        expect_true(b"C/owner recv completion tag", tag == 0x5E45, tag as isize);
-        expect_eq(b"C/owner recv entry refused by seccomp -EPERM", result as isize, E_EPERM);
-        expect_eq(b"C/owner recv entry carries CQE_F_REFUSED", (flags & RING_CQE_F_REFUSED) as isize, 1);
-        core::ptr::write_volatile((va + RING_CQ_HEAD) as *mut u32, 2);
+    ring.push_raw(sys::ring::OP_NET_RECV, 0, [1, 0, 16], 0, 0x5E45);
+    expect_eq(b"C/owner ioring_submit_typed recv", answer(&sys::ring::enter(ring), |n| *n as isize), 1);
+    let (tag, result, flags) = take_cqe(ring);
+    expect_true(b"C/owner recv completion tag", tag == 0x5E45, tag as isize);
+    expect_eq(b"C/owner recv entry refused by seccomp -EPERM", result, E_EPERM);
+    expect_eq(b"C/owner recv entry carries CQE_F_REFUSED", flags & 1, 1);
+}
+
+/// The oldest completion as `(tag, result word, flags)`: bit 0 refused, bit 1
+/// queued, bit 2 durable; all zeros when none is there.
+fn take_cqe(ring: &sys::ring::Ring) -> (u64, isize, isize) {
+    match ring.pop() {
+        Some(c) => (
+            c.tag(),
+            match c.result() {
+                Ok(n) => n as isize,
+                Err(e) => -(e.errno() as isize),
+            },
+            c.refused() as isize | (c.queued() as isize) << 1 | (c.durable() as isize) << 2,
+        ),
+        None => (0, 0, 0),
     }
 }
 
@@ -1729,22 +1818,21 @@ fn phase_c_gates() {
     let shm = sys::shm_create_typed(1, sys::SHM_RW);
     // The stranger's target: held, never mapped (see `OWNED_SHM`).
     let unmapped = sys::shm_create_typed(1, sys::SHM_RW);
-    let port = sys::port_create_typed();
-    // The create writes the ring page's address in this task's address space.
-    let mut ring_va = [0u8; 8];
-    let ring = sys::ioring_create_typed(&mut ring_va);
+    let port = sys::port::create();
+    let ring = sys::ring::setup();
     expect_pos(b"C/owner shm_create_typed", shm);
     expect_pos(b"C/owner shm_create_typed (unmapped)", unmapped);
-    expect_pos(b"C/owner port_create_typed", port);
-    expect_pos(b"C/owner ioring_create_typed", ring);
-    if shm <= 0 || unmapped <= 0 || port <= 0 || ring <= 0 {
+    expect_pos(b"C/owner port_create_typed", answer(&port, |p| p.raw() as isize));
+    expect_pos(b"C/owner ioring_create_typed", answer(&ring, |r| r.cap().raw() as isize));
+    let (Ok(port), Ok(ring)) = (port, ring) else { return };
+    if shm <= 0 || unmapped <= 0 {
         return;
     }
-    let (shm, port, ring) = (shm as u32, port as u32, ring as u32);
+    let shm = shm as u32;
     unsafe {
         OWNED_SHM = unmapped as u32;
-        OWNED_PORT = port;
-        OWNED_RING = ring;
+        OWNED_PORT = port.raw();
+        OWNED_RING = ring.cap().raw();
     }
     // The owner's handles reach their objects: the map returns a VA, the
     // empty port polls -EAGAIN, a timer far in the future binds (and its
@@ -1752,11 +1840,18 @@ fn phase_c_gates() {
     // page. Each is an answer that means "resolved, and the object
     // answered", never the -ECAPSTALE the stranger gets.
     expect_pos(b"C/owner shm_map_typed", sys::shm_map_typed(shm));
-    let mut ev = [0u8; sys::PORT_EVENT_BYTES];
-    expect_eq(b"C/owner port_poll_typed -EAGAIN", sys::port_poll_typed(port, &mut ev), E_EAGAIN);
-    expect_eq(b"C/owner port_bind_timer(far future)", sys::port_bind_timer(port, u64::MAX - 1, 0xC0DE), 0);
-    expect_eq(b"C/owner port_unbind_typed(timer)", sys::port_unbind_typed(port, sys::PORT_SRC_TIMER, 0xC0DE), 0);
-    phase_c_ring(ring, u64::from_le_bytes(ring_va) as usize);
+    expect_eq(b"C/owner port_poll_typed -EAGAIN", poll_word(&port), E_EAGAIN);
+    expect_eq(
+        b"C/owner port_bind_timer(far future)",
+        answer(&sys::port::bind(&port, sys::port::Source::Timer { deadline_ns: u64::MAX - 1 }, 0xC0DE), |_| 0),
+        0,
+    );
+    expect_eq(
+        b"C/owner port_unbind_typed(timer)",
+        answer(&sys::port::unbind(&port, sys::port::Kind::Timer, 0xC0DE), |_| 0),
+        0,
+    );
+    phase_c_ring(&ring);
 
     // Stranger half.
     let gp = spawn(ROLE_C_GUESSER, 0);
@@ -1779,10 +1874,17 @@ fn phase_c_gates() {
 
     // The owner's objects still work after the stranger's sweep, then are
     // given back: the pools are 16 deep and phase D creates a lot of tasks.
-    expect_eq(b"C/owner port_poll_typed still resolves", sys::port_poll_typed(port, &mut ev), E_EAGAIN);
-    expect_eq(b"C/owner port_destroy_typed", sys::port_destroy_typed(port), 0);
+    expect_eq(b"C/owner port_poll_typed still resolves", poll_word(&port), E_EAGAIN);
+    expect_eq(b"C/owner port_destroy_typed", answer(&sys::port::destroy(&port), |_| 0), 0);
     expect_eq(b"C/owner shm_release_typed", sys::shm_release_typed(shm), 0);
-    expect_eq(b"C/owner ioring_destroy_typed", sys::ioring_destroy_typed(ring), 0);
+    expect_eq(
+        b"C/owner ioring_destroy_typed",
+        match sys::ring::destroy(ring) {
+            Ok(()) => 0,
+            Err((e, _)) => e.word(),
+        },
+        0,
+    );
 }
 
 // Retired untyped IPC numbers (105/503/506/511 and the rest) are pinned by
@@ -1825,18 +1927,16 @@ fn phase_d_probe() -> ! {
 
     let mut mask = 0u32;
 
-    let cap = sys::port_create_typed();
-    if cap > 0 {
+    if let Ok(cap) = sys::port::create() {
         mask |= D_BIT_PORT_CREATE;
-        let mut ev = [0u8; sys::PORT_EVENT_BYTES];
         // A port with nothing bound has an empty queue, so the typed poll
         // must report empty (-EAGAIN) rather than a cap error. Both are
         // negative; the point of the check is that the cap *resolved* far
         // enough to reach the queue at all, which a dead cap table cannot do.
-        if sys::port_poll_typed(cap as u32, &mut ev) < 0 {
+        if poll_word(&cap) < 0 {
             mask |= D_BIT_PORT_POLL_EMPTY;
         }
-        if sys::port_destroy_typed(cap as u32) == 0 {
+        if sys::port::destroy(&cap).is_ok() {
             mask |= D_BIT_PORT_DESTROY;
         }
     }
@@ -1969,7 +2069,7 @@ struct FastEp(u32);
 impl Transport for FastEp {
     fn call(&self, msg: &mut MsgDesc) -> idl::Result {
         let w = [msg.words[0], msg.words[1], msg.words[2], msg.words[3]];
-        match sys::fast_ipc_call_ep_status(self.0, w, sys::NO_CAP_TO_MOVE) {
+        match call_ep_status(self.0, w) {
             Ok(r) => {
                 *msg = MsgDesc::default();
                 msg.words[..4].copy_from_slice(&r);
@@ -2033,9 +2133,9 @@ fn phase_e_server() -> ! {
     // Gap 3, same shape as phase B: this task must own the
     // endpoint and fork the client itself for the inherited capability to
     // reach it.
-    let ep = sys::endpoint_create_typed();
-    note_own_endpoint(ep);
-    if ep < 0 {
+    let ep = sys::ipc::create_endpoint();
+    note_own_endpoint(answer(&ep, |e| e.raw() as isize));
+    if ep.is_err() {
         post(TAG_E_SRV_TID, me as u32);
         post(TAG_E_SRV_SAW, 0);
         sys::exit(0);
@@ -2053,7 +2153,7 @@ fn phase_e_server() -> ! {
     // real call — see `phase_b_server`'s `relay_one` for the shape.
     relay_one();
 
-    match sys::fast_ipc_accept_req() {
+    match sys::ipc::accept() {
         Some(req) => {
             let mut mask = E_SAW_ACCEPTED;
             // Undelivered: the registers hold nothing to decode. Refuse in the
@@ -2078,7 +2178,7 @@ fn phase_e_server() -> ! {
             l.flush();
             post(TAG_E_SRV_SAW, mask);
 
-            sys::fast_ipc_reply(req.handle, reply);
+            reply_word(req.handle, reply);
         }
         // No accept: nothing was claimed, so there is nothing to reply to and
         // no slot is leaked here. The client, however, is still blocked on
@@ -2215,9 +2315,9 @@ const H_CLI_HANDLE_STALE: u32 = 16;
 
 fn phase_h_server() -> ! {
     let me = sys::getpid();
-    let ep = sys::endpoint_create_typed();
-    note_own_endpoint(ep);
-    if ep < 0 {
+    let ep = sys::ipc::create_endpoint();
+    note_own_endpoint(answer(&ep, |e| e.raw() as isize));
+    if ep.is_err() {
         post(TAG_H_SRV_TID, me as u32);
         post(TAG_H_SRV_SAW, 0);
         sys::exit(0);
@@ -2230,9 +2330,9 @@ fn phase_h_server() -> ! {
     }
 
     let mut mask = 0u32;
-    if let Some(req) = sys::fast_ipc_accept_req() {
+    if let Some(req) = sys::ipc::accept() {
         mask |= H_SRV_ACCEPTED;
-        if req.delivered && req.words[0] == H_REQ_TAG && req.moved_cap != sys::NO_CAP_TO_MOVE {
+        if req.delivered && req.words[0] == H_REQ_TAG && req.moved_cap != 0 {
             mask |= H_SRV_CAP_ARRIVED;
             let va = sys::shm_map_typed(req.moved_cap);
             let mut l = Line::new();
@@ -2251,7 +2351,7 @@ fn phase_h_server() -> ! {
             }
         }
         post(TAG_H_SRV_SAW, mask);
-        sys::fast_ipc_reply(req.handle, [H_REQ_TAG + 1, 0, 0, 0]);
+        reply_word(req.handle, [H_REQ_TAG + 1, 0, 0, 0]);
     } else {
         post(TAG_H_SRV_SAW, 0);
     }
@@ -2272,9 +2372,23 @@ fn phase_h_client(_immediate_parent: u32) -> ! {
             let base = va as usize as *mut u64;
             // SAFETY: `va` is this task's mapping of a one-page RW region.
             unsafe { core::ptr::write_volatile(base, H_WORD_CLIENT) };
-            let got = sys::fast_ipc_call_ep_moving(
-                inherited_endpoint_handle(), [H_REQ_TAG, 0, 0, 0], cap);
-            if got.map(|w| w[0]) == Some(H_REQ_TAG + 1) {
+            // SAFETY: `cap > 0`, a `Cap<Shm>` this task just created.
+            let moving = unsafe { sys::Cap::<sys::targets::Shm>::from_raw_unchecked(cap) };
+            let got = match ep_ref(inherited_endpoint_handle()) {
+                Some(ep) => match sys::ipc::call_moving(ep, [H_REQ_TAG, 0, 0, 0], moving) {
+                    Ok(w) => Some(w[0]),
+                    Err((_, back)) => {
+                        // Not moved: the word stays this task's, as the stale row below needs.
+                        let _ = back.into_raw();
+                        None
+                    }
+                },
+                None => {
+                    let _ = moving.into_raw();
+                    None
+                }
+            };
+            if got == Some(H_REQ_TAG + 1) {
                 mask |= H_CLI_ANSWERED;
             }
             // A MOVE takes the sender's mapping with it (MemObj, D4/L6): the
@@ -2367,9 +2481,9 @@ fn ms_deadline(ms: u32) -> isize {
 
 fn phase_r_server() -> ! {
     use core::sync::atomic::{AtomicU32, Ordering};
-    let ep = sys::endpoint_create_typed();
-    note_own_endpoint(ep);
-    if ep < 0 {
+    let ep = sys::ipc::create_endpoint();
+    note_own_endpoint(answer(&ep, |e| e.raw() as isize));
+    if ep.is_err() {
         post(TAG_R, 0);
         sys::exit(0);
     }
@@ -2382,8 +2496,7 @@ fn phase_r_server() -> ! {
     let mut mask = 0u32;
     let mut rc: isize = -100;
     let mut req = MsgDesc::default();
-    let call = sys::ipc_accept_v2(&mut req);
-    if call >= 0 {
+    if let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) {
         mask |= R_ACCEPTED;
         let va = if req.words[0] == R_REQ_TAG && req.n_caps == 1 {
             sys::shm_map_typed(req.caps[0].handle)
@@ -2393,7 +2506,7 @@ fn phase_r_server() -> ! {
         // Answer first: the client waits on the clock for the second word, not on us.
         let mut rep = MsgDesc { version: sys::ipc_msg_abi::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
         rep.words[0] = R_REQ_TAG + 1;
-        let _ = sys::ipc_reply_v2(call as u64, &rep);
+        let _ = sys::ipc::reply_msg(call, &rep);
         if va > 0 {
             mask |= R_MAPPED;
             let addr = va as usize;
@@ -2452,7 +2565,9 @@ fn phase_r_client() -> ! {
     let mut msg = MsgDesc { version: sys::ipc_msg_abi::MSG_VERSION, n_words: 1, n_caps: 1, ..MsgDesc::default() };
     msg.words[0] = R_REQ_TAG;
     msg.caps[0] = sys::CapDesc { handle: cap as u32, mode: sys::ipc_msg_abi::CAP_MODE_DUP, _pad: 0, rights: 0, expiry_ns: 0 };
-    let _ = sys::ipc_call_v2(inherited_endpoint_handle(), &mut msg);
+    if let Some(ep) = ep_ref(inherited_endpoint_handle()) {
+        let _ = sys::ipc::call_msg(ep, &mut msg);
+    }
     // The capability was SHARED, not moved: this task's mapping stays.
     let deadline = ms_deadline(WAIT_MS);
     while flag.load(Ordering::Acquire) == 0 && sys::uptime() < deadline {
@@ -2492,9 +2607,19 @@ fn phase_r() {
     if cap > 0 {
         let mut m = MsgDesc { version: sys::ipc_msg_abi::MSG_VERSION, n_words: 1, n_caps: 1, ..MsgDesc::default() };
         m.caps[0] = sys::CapDesc { handle: cap as u32, mode: sys::ipc_msg_abi::CAP_MODE_DUP, _pad: 0, rights: 0, expiry_ns: 1 };
-        expect_eq(b"R/cap entry born expired [EDEADLINE]", sys::ipc_call_v2(0, &mut m), -216);
+        // SAFETY: not zero; a well-formed endpoint word that names nothing held.
+        let unheld = unsafe {
+            sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(
+                azos_abi::cap::CapHandle::pack(sys::ty::ENDPOINT, 2000, 5).as_raw(),
+            )
+        };
+        expect_eq(b"R/cap entry born expired [EDEADLINE]", answer(&sys::ipc::call_msg(unheld, &mut m), |_| 0), -216);
         m.caps[0].expiry_ns = 0;
-        expect_true(b"R/cap entry with no deadline is not refused as expired", sys::ipc_call_v2(0, &mut m) != -216, 0);
+        expect_true(
+            b"R/cap entry with no deadline is not refused as expired",
+            answer(&sys::ipc::call_msg(unheld, &mut m), |_| 0) != -216,
+            0,
+        );
     }
     let _ = sys::shm_release_typed(cap as u32);
 
@@ -2563,20 +2688,13 @@ const P_CLI_TIMEOUT: u32 = 8;
 const P_CLI_RING: u32 = 16;
 const P_CLI_UNBIND: u32 = 32;
 
-/// The event's `(key, source type)`.
-fn p_event(ev: &[u8; sys::PORT_EVENT_BYTES]) -> (u64, u8) {
-    let mut k = [0u8; 8];
-    k.copy_from_slice(&ev[..8]);
-    (u64::from_le_bytes(k), ev[8])
-}
-
 /// The relay: owns the endpoint its forked client posts its verdict to and
 /// passes it on to root.
 fn phase_p_server() -> ! {
     let me = sys::getpid();
-    let ep = sys::endpoint_create_typed();
-    note_own_endpoint(ep);
-    if ep < 0 {
+    let ep = sys::ipc::create_endpoint();
+    note_own_endpoint(answer(&ep, |e| e.raw() as isize));
+    if ep.is_err() {
         post(TAG_P_SRV_TID, me as u32);
         sys::exit(0);
     }
@@ -2592,12 +2710,10 @@ fn phase_p_server() -> ! {
 
 fn phase_p_client(_immediate_parent: u32) -> ! {
     let mut mask = 0u32;
-    let mut ev = [0u8; sys::PORT_EVENT_BYTES];
-    let port = sys::port_create_typed();
     let now = sys::vdso_now_ns();
-    if port > 0 && now > 0 {
-        let port = port as u32;
-        let b_timer = sys::port_bind_timer(port, now.saturating_add(60_000_000_000), P_KEY_TIMER);
+    if let (Ok(port), true) = (sys::port::create(), now > 0) {
+        let timer = |deadline_ns| sys::port::Source::Timer { deadline_ns };
+        let b_timer = answer(&sys::port::bind(&port, timer(now.saturating_add(60_000_000_000)), P_KEY_TIMER), |_| 0);
         let mut l = Line::new();
         l.s(b"[IPCTEST] P: bind timer rc=").i(b_timer);
         l.flush();
@@ -2607,16 +2723,15 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
             // 1. The timer, re-armed 100 ms ahead by its key: the next event,
             //    never before its deadline.
             let deadline = sys::vdso_now_ns().saturating_add(100_000_000);
-            let b = sys::port_bind_timer(port, deadline, P_KEY_TIMER);
-            let rc = sys::port_wait_until_typed(port, &mut ev, deadline.saturating_add(P_OUTER_NS));
+            let b = answer(&sys::port::bind(&port, timer(deadline), P_KEY_TIMER), |_| 0);
+            let (rc, key, ty) = wait_word(&port, deadline.saturating_add(P_OUTER_NS));
             let t2 = sys::vdso_now_ns();
-            let (key, ty) = p_event(&ev);
             let mut l = Line::new();
             l.s(b"[IPCTEST] P: timer wait bind=").i(b).s(b" rc=").i(rc).s(b" type=").i(ty as isize)
                 .s(b" key_ok=").i((key == P_KEY_TIMER) as isize)
                 .s(b" late_us=").i((t2 as i64 - deadline as i64) as isize / 1_000);
             l.flush();
-            if b == 0 && rc == sys::PORT_EVENT_BYTES as isize && key == P_KEY_TIMER
+            if b == 0 && rc == EVENT_BYTES && key == P_KEY_TIMER
                 && ty == sys::PORT_EVENT_TIMER && t2 >= deadline
             {
                 mask |= P_CLI_TIMER;
@@ -2624,7 +2739,7 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
 
             // 2. Nothing armed and nothing sent: 0 at the deadline.
             let deadline = sys::vdso_now_ns().saturating_add(50_000_000);
-            let rc = sys::port_wait_until_typed(port, &mut ev, deadline);
+            let (rc, _, _) = wait_word(&port, deadline);
             let t3 = sys::vdso_now_ns();
             let mut l = Line::new();
             l.s(b"[IPCTEST] P: timeout wait rc=").i(rc)
@@ -2635,39 +2750,29 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
             }
 
             // 3. An io_ring completion, polled (a passed deadline).
-            let mut va = [0u8; 8];
-            let ring = sys::ioring_create_typed(&mut va);
-            let va = u64::from_le_bytes(va) as usize;
-            if ring > 0 && va != 0 {
-                let ring = ring as u32;
-                let b = sys::port_bind_typed(port, sys::PORT_SRC_RING, ring, P_KEY_RING);
-                unsafe {
-                    ring_put_sqe(va, 0, RING_OP_NOP, 0, 0, 0, 0x9);
-                    core::ptr::write_volatile((va + RING_SQ_TAIL) as *mut u32, 1);
-                }
-                let sub = sys::ioring_submit_typed(ring);
-                let rc = sys::port_wait_until_typed(port, &mut ev, 0);
-                let (key, ty) = p_event(&ev);
+            if let Ok(ring) = sys::ring::setup() {
+                let b = answer(&sys::port::bind(&port, sys::port::Source::Ring(ring.cap()), P_KEY_RING), |_| 0);
+                ring.nop(0x9);
+                let sub = answer(&sys::ring::enter(&ring), |n| *n as isize);
+                let (rc, key, ty) = wait_word(&port, 0);
                 let mut l = Line::new();
                 l.s(b"[IPCTEST] P: ring bind=").i(b).s(b" submit=").i(sub).s(b" poll rc=").i(rc)
                     .s(b" type=").i(ty as isize).s(b" key_ok=").i((key == P_KEY_RING) as isize);
                 l.flush();
-                if b == 0 && sub == 1 && rc == sys::PORT_EVENT_BYTES as isize
+                if b == 0 && sub == 1 && rc == EVENT_BYTES
                     && key == P_KEY_RING && ty == sys::PORT_EVENT_RING
                 {
                     mask |= P_CLI_RING;
                 }
 
                 // 4. Remove the ring by its key; a second remove finds nothing.
-                if sys::port_unbind_typed(port, sys::PORT_SRC_RING, P_KEY_RING) == 0
-                    && sys::port_unbind_typed(port, sys::PORT_SRC_RING, P_KEY_RING) == E_ENOENT
+                if sys::port::unbind(&port, sys::port::Kind::Ring, P_KEY_RING).is_ok()
+                    && sys::port::unbind(&port, sys::port::Kind::Ring, P_KEY_RING) == Err(PortError::NoSource)
                 {
                     mask |= P_CLI_UNBIND;
                 }
-                let _ = sys::ioring_destroy_typed(ring);
             }
         }
-        let _ = sys::port_destroy_typed(port);
     }
     post_to_ep(inherited_endpoint_handle(), TAG_P_CLI, mask);
     sys::exit(0);
@@ -2729,9 +2834,10 @@ pub extern "C" fn _start() -> ! {
     // Root's mailbox endpoint (the mailbox is addressed by
     // capability; the raw-TID call is retired). Created before the first
     // fork, so every direct child inherits a capability to it.
-    let root_ep = sys::endpoint_create_typed();
-    expect_pos(b"0/root endpoint created", root_ep);
-    note_own_endpoint(root_ep);
+    let root_ep = sys::ipc::create_endpoint();
+    let root_ep_word = answer(&root_ep, |e| e.raw() as isize);
+    expect_pos(b"0/root endpoint created", root_ep_word);
+    note_own_endpoint(root_ep_word);
     unsafe { ROOT_EP_INDEX = OWN_EP_INDEX };
 
 
@@ -2832,15 +2938,13 @@ fn k_block_notify() {
 }
 
 fn k_block_port() {
-    let p = sys::port_create_typed();
-    if p >= 0 {
-        let mut ev = [0u8; sys::PORT_EVENT_BYTES];
-        let _ = sys::port_wait_typed(p as u32, &mut ev);
+    if let Ok(p) = sys::port::create() {
+        let _ = sys::port::wait(&p, u64::MAX);
     }
 }
 
 fn k_block_accept() {
-    let _ = sys::fast_ipc_accept_req();
+    let _ = sys::ipc::accept();
 }
 
 fn k_block_sleep() {

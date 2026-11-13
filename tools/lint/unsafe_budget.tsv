@@ -16,7 +16,7 @@ arch/api	34	10	0	0	0	41
 arch/facade	0	0	0	0	1	0
 arch/riscv	160	42	0	3	0	92
 arch/x86_64	161	18	4	11	0	59
-crates/core/abi	0	0	0	0	1	0
+crates/core/abi	3	2	0	0	0	22
 crates/core/actuation	0	0	0	0	1	0
 crates/core/azos-config	0	0	0	0	1	-
 crates/core/bytepipe	4	4	0	0	0	100
@@ -38,7 +38,7 @@ crates/core/image	0	0	0	0	1	0
 crates/core/inspect	1	1	0	0	0	3
 crates/core/ipc	36	9	6	0	0	50
 crates/core/ktest	3	0	0	0	0	66
-crates/core/libsys	114	10	2	0	0	94
+crates/core/libsys	110	10	2	0	0	94
 crates/core/libsys-macros	0	0	0	0	1	-
 crates/core/limits	4	0	0	0	0	9
 crates/core/linux-abi	0	0	0	0	1	0
@@ -168,11 +168,11 @@ userspace/services/reflex	6	0	0	0	0	-
 userspace/services/rpcquic	0	1	0	0	0	-
 userspace/services/rpcsrv	6	0	3	0	0	-
 userspace/services/sh	0	0	0	0	1	-
-userspace/services/sshd	2	0	1	0	0	-
+userspace/services/sshd	3	0	1	0	0	-
 userspace/services/termd	5	0	1	0	0	-
 userspace/services/toolbox	3	0	0	0	0	-
 userspace/services/tracectl	2	0	2	0	0	-
-userspace/services/vmmd	22	5	2	0	0	-
+userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
 @unsafe-share	495

@@ -12863,6 +12863,7 @@ host_job host_canary_row "logd: telemetry newest canary" libsys-tests canary-log
 # The typed spawn (libsys domain::spawn): the canary hands back the task id as
 # the child's handle, which carries no Domain type tag.
 host_job host_canary_row "libsys: spawned task is its tid canary" libsys-tests spawned-task-is-tid-canary a_spawn_holds_the_childs_domain_handle_not_its_task_id
+host_job host_canary_row "libsys: cqe tag mismatch canary" libsys-tests cqe-tag-mismatch-canary a_completion_carries_the_tag_its_entry_was_queued_with
 host_job host_canary_row "telemetry: encoders canary" behavior-tests telemetry-ring-canary each_encoder_lands_its_fields_in_the_telemetry_ring
 host_job host_canary_row "telemetry: flood canary" behavior-tests telemetry-ring-canary a_telemetry_flood_leaves_the_flight_recorders_ring_alone
 # The host dry boot (tools/gate/azos_sim, `make sim`): its suite, and its canary

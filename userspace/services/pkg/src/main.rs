@@ -27,17 +27,14 @@
 
 use azos_libsys as sys;
 use azos_packages::cli::{self, Fail, Opener};
-use azos_packages::{Cap, IdlError, MsgDesc, PackagesClient, PkgMem, Transport};
+use azos_packages::{Cap, MsgDesc, PackagesClient, PkgMem, Transport};
 
 /// The transport: the v2 call on the endpoint capability.
 struct Ep(u32);
 
 impl Transport for Ep {
     fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
-        match sys::ipc_call_v2(self.0, msg) {
-            0 => Ok(()),
-            rc => Err(IdlError::Transport(rc)),
-        }
+        azos_idl::Transport::call(&sys::dev::Ep(self.0), msg)
     }
 }
 

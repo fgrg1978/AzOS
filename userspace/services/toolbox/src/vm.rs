@@ -52,7 +52,7 @@ struct SysCall;
 
 impl Call for SysCall {
     fn call(&self, handle: u32, msg: &mut MsgDesc) -> isize {
-        sys::ipc_call_v2(handle, msg) as isize
+        call_word(handle, msg)
     }
 
     fn close(&self, handle: u32) {
@@ -400,5 +400,14 @@ pub fn run() -> i32 {
         b"pause" => pause(&mut c),
         b"resume" => resume(&mut c),
         _ => console(&mut c),
+    }
+}
+
+/// The descriptor-form call on the endpoint word `ep`: 0, or the failed call's
+/// negative errno (`ECAPKIND` for a word that is no endpoint).
+fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
+    match sys::CapRef::from_raw(ep) {
+        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.errno() as isize), |()| 0),
+        None => -(sys::Errno::ECAPKIND as isize),
     }
 }

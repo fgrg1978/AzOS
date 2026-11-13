@@ -103,8 +103,6 @@ pub use pure::*;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod utest;
 #[cfg(not(target_arch = "riscv32"))]
-pub mod ioring;
-#[cfg(not(target_arch = "riscv32"))]
 pub mod pipe;
 #[cfg(not(target_arch = "riscv32"))]
 mod lock;
@@ -125,7 +123,13 @@ pub mod caps;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod domain;
 #[cfg(not(target_arch = "riscv32"))]
+pub mod ipc;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod mem;
+#[cfg(not(target_arch = "riscv32"))]
+pub mod port;
+#[cfg(not(target_arch = "riscv32"))]
+pub mod ring;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod sched;
 #[cfg(not(target_arch = "riscv32"))]
@@ -159,15 +163,12 @@ use azos_abi::syscall_nr::{
     SYS_GETPID, SYS_YIELD,
     SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
     SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_CAP_DERIVE,
-    SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY,
+    SYS_IPC_CALL, SYS_IPC_ACCEPT,
     SYS_MO_CREATE, SYS_MO_UNMAP,
-    SYS_RING_SETUP, SYS_RING_ENTER,
     SYS_MO_MAP,
     SYS_IPC_REPLY_ACCEPT,
     SYS_SLEEP_UNTIL, SLEEP_RELATIVE,
-    SYS_PORT_WAIT,
     SYS_SPAWN_EX, SYS_ALERT,
-    SYS_IPC_REPLY_DELEGATE,
     SYS_FOREIGN_ENTRY, SYS_FOREIGN_RESUME, SYS_FOREIGN_FORK,
 };
 
@@ -2224,7 +2225,7 @@ pub fn irq_bind(line: u32, port: u32, key: u64, cpu: u64) -> isize {
 /// (`PORT_BIND` with [`PORT_SRC_IRQ`] and [`PORT_BIND_F_REMOVE`]): the line is
 /// handed back masked. 0, or `-ENOENT` when the task binds none.
 pub fn irq_unbind(line: u32, port: u32) -> isize {
-    invoke(port, invoke_abi::PORT_BIND, [PORT_SRC_IRQ | PORT_BIND_F_REMOVE, line as u64, 0, 0]).0
+    invoke(port, invoke_abi::PORT_BIND, [PORT_SRC_IRQ | azos_abi::syscall_nr::PORT_BIND_F_REMOVE, line as u64, 0, 0]).0
 }
 
 pub use azos_abi::invoke::DEVICE_IRQ_CPU_ANY;
@@ -2533,10 +2534,6 @@ fn console_cap() -> isize {
 }
 
 // ===========================================================================
-//  IO Ring API (AQ4) — asynchronous I/O submission and completion
-// ===========================================================================
-
-// ===========================================================================
 //  Channel API (AQ4) — kernel-mediated message passing
 // ===========================================================================
 
@@ -2551,130 +2548,27 @@ pub use azos_abi::syscall_nr::{
     PORT_SRC_CALLS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_IRQ, PORT_SRC_PRESSURE,
     PORT_SRC_RING, PORT_SRC_TIMER,
 };
-/// [`port_bind_typed`] flag, or-ed into the source type: remove the sources
-/// of that type bound with the key instead of binding one.
-pub const PORT_BIND_F_REMOVE: u64 = azos_abi::syscall_nr::PORT_BIND_F_REMOVE;
 
 // ===========================================================================
-//  Fast-path IPC — seL4-style register-passing, ≤32 bytes
+//  Fast-path IPC: the register forms, whose results land in argument registers
 // ===========================================================================
+//
+// `ipc` builds the typed calls on these three. Each has its own `asm!` block
+// because its results land in argument registers, which must be declared
+// `lateout` there: routed through the shared `syscallN` helpers (whose
+// `in("a1")`... operands rustc may assume intact) the kernel's write-back would
+// be undefined behaviour. x86_64: arguments in rdi rsi rdx r10 r8 r9 (a0..a5),
+// the results in the kernel's `SYSCALL_OUT` order, a1..a6 in rdx rsi rdi r8 r9
+// r10 (kernel/src/entry/x86_64.rs); rcx/r11 belong to `syscall`.
 
-/// Maximum number of 64-bit words in a fast IPC message.
-pub const FAST_IPC_MAX_WORDS: usize = 4;
-
-/// Send a fast IPC request through a `Cap<Endpoint>` (the register form of
-/// `SYS_IPC_CALL`) and block until the reply arrives, receiving the FULL
-/// four-word reply.
-///
-/// ABI: a0 = the endpoint capability, a1 = 0 (the register form), a2..a5 = up
-/// to 4 × u64 of request data (≤ 32 bytes). On success a0 = reply\[0\] and
-/// a1..a3 = reply\[1..3\], delivered through `SyscallOut` exactly like the
-/// accept's request delivery. On failure a0 is negative. The kernel touches
-/// no user memory — data travels in registers both ways.
-///
-/// **WHY this cannot go through the shared `syscallN` helpers.** Results
-/// land in argument registers, so they must be declared `lateout` in a
-/// dedicated block. Routing this through `syscall5` (whose `in("a1")`…
-/// operands rustc may assume intact) would be undefined behaviour the moment
-/// the kernel writes the reply back.
-///
-/// **The first reply word and the error code share `a0`.** Success is
-/// `reply[0]`, failure is negative, and nothing tags which is which — so a
-/// reply\[0\] with bit 63 set is reported here as a failed call. Keep the
-/// FIRST fast-IPC reply word in the non-negative `i64` range; the other
-/// three are unconstrained. [`fast_ipc_call_ep_status`] keeps the code.
-///
-/// `None` for everything the TID form returns `None` for, plus a capability
-/// that does not resolve, carries no `WRITE`, is refused under degraded-mode
-/// containment, or names an endpoint no task serves yet. They are one answer
-/// on purpose: distinguishing them would report on capabilities the caller
-/// does not hold.
-pub fn fast_ipc_call_ep_full(
-    endpoint: u32,
-    words: [u64; FAST_IPC_MAX_WORDS],
-) -> Option<[u64; FAST_IPC_MAX_WORDS]> {
-    fast_ipc_call_ep_moving(endpoint, words, NO_CAP_TO_MOVE)
-}
-
-/// Handle value meaning "this call moves no capability".
-///
-/// A capability handle is generation-tagged and never zero, so zero is
-/// unambiguous and needs no separate flag.
-pub const NO_CAP_TO_MOVE: u32 = 0;
-
-/// [`fast_ipc_call_ep_full`] that also **moves** a capability to the server.
-///
-/// A move, never a copy. The
-/// sender's entry is removed in the same step the server's is installed, so
-/// this handle stops resolving for the caller the instant the call returns
-/// successfully. A call that moves a capability is a descriptor-form call
-/// (one `CAP_MODE_MOVE` entry): the server takes it with a descriptor-form
-/// accept, which names its own handle.
-///
-/// `moving` is a handle the caller holds, or [`NO_CAP_TO_MOVE`] (then the
-/// register form). Rights are kept.
-pub fn fast_ipc_call_ep_moving(
-    endpoint: u32,
-    words: [u64; FAST_IPC_MAX_WORDS],
-    moving: u32,
-) -> Option<[u64; FAST_IPC_MAX_WORDS]> {
-    fast_ipc_call_ep_status(endpoint, words, moving).ok()
-}
-
-/// [`fast_ipc_call_ep_moving`] that keeps the kernel's code on failure:
-/// `Err(-1)` for a refused or abandoned call, and the completion codes
-/// `-EPEERDIED` (the serving task died with this call queued or in service)
-/// and `-EREVOKED` (the endpoint was destroyed meanwhile) of
-/// `azos_abi::error::Errno`.
-pub fn fast_ipc_call_ep_status(
-    endpoint: u32,
-    words: [u64; FAST_IPC_MAX_WORDS],
-    moving: u32,
-) -> Result<[u64; FAST_IPC_MAX_WORDS], isize> {
-    if moving == NO_CAP_TO_MOVE {
-        fast_ipc_call_regs(endpoint, words)
-    } else {
-        fast_ipc_call_carrying(endpoint, words, moving, azos_abi::ipc_msg::CAP_MODE_MOVE)
-    }
-}
-
-/// [`fast_ipc_call_ep_moving`], sharing the capability instead of moving it
-/// (a `CAP_MODE_DUP` entry): the server gets a derived copy and the caller
-/// keeps its own handle and, for a `Cap<Shm>`, its mapping. A MOVE of a
-/// `Cap<Shm>` takes the caller's mapping with it.
-pub fn fast_ipc_call_ep_sharing(
-    endpoint: u32,
-    words: [u64; FAST_IPC_MAX_WORDS],
-    sharing: u32,
-) -> Option<[u64; FAST_IPC_MAX_WORDS]> {
-    fast_ipc_call_carrying(endpoint, words, sharing, azos_abi::ipc_msg::CAP_MODE_DUP).ok()
-}
-
-/// The descriptor-form call of four words and one capability entry in `mode`;
-/// the reply's first four words.
-fn fast_ipc_call_carrying(
-    endpoint: u32,
-    words: [u64; FAST_IPC_MAX_WORDS],
-    cap: u32,
-    mode: u8,
-) -> Result<[u64; FAST_IPC_MAX_WORDS], isize> {
-    let mut d = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: 4, n_caps: 1, ..MsgDesc::default() };
-    d.words[..FAST_IPC_MAX_WORDS].copy_from_slice(&words);
-    d.caps[0] = CapDesc { handle: cap, mode, _pad: 0, rights: 0, expiry_ns: 0 };
-    let r = ipc_call_v2(endpoint, &mut d);
-    if r < 0 {
-        return Err(r);
-    }
-    let mut out = [0u64; FAST_IPC_MAX_WORDS];
-    out.copy_from_slice(&d.words[..FAST_IPC_MAX_WORDS]);
-    Ok(out)
-}
+/// Pre-loaded into `a1` before an accept and looked for on return: a TID is a
+/// `u32` widened to 64 bits, so a delivered `a1` is never `u64::MAX`.
+pub(crate) const FAST_ACCEPT_SENTINEL: u64 = u64::MAX;
 
 /// The register-form call (`SYS_IPC_CALL`, `a1 = 0`): `a2..a5` the words.
-fn fast_ipc_call_regs(
-    endpoint: u32,
-    words: [u64; FAST_IPC_MAX_WORDS],
-) -> Result<[u64; FAST_IPC_MAX_WORDS], isize> {
+/// a0 and the reply's words, `[a0, a1, a2, a3]`.
+#[inline(always)]
+pub(crate) fn fast_call_regs(endpoint: u32, words: [u64; 4]) -> (isize, [u64; 4]) {
     let ret: isize;
     let r1: u64;
     let r2: u64;
@@ -2690,9 +2584,8 @@ fn fast_ipc_call_regs(
             inlateout("a3") words[1] => r3,
             inlateout("a4") words[2] => _,
             inlateout("a5") words[3] => _,
-            // The kernel writes `a6` on every arm that opts into `SyscallOut`.
-            // Undeclared, rustc is entitled to keep a
-            // live value here and the kernel would silently destroy it.
+            // The kernel writes `a6` on every arm that opts into `SyscallOut`;
+            // undeclared, rustc may keep a live value there.
             lateout("a6") _,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
@@ -2715,10 +2608,6 @@ fn fast_ipc_call_regs(
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
             options(nostack),
         );
-        // x86_64: arguments in rdi rsi rdx r10 r8 r9 (a0..a5), the reply in
-        // the kernel's `SYSCALL_OUT` order: a1..a6 come back in rdx rsi rdi
-        // r8 r9 r10 (kernel/src/entry/x86_64.rs). Every one of them is declared
-        // written, as a1..a6 are on riscv64; rcx/r11 belong to `syscall`.
         #[cfg(target_arch = "x86_64")]
         asm!(
             "syscall",
@@ -2734,93 +2623,14 @@ fn fast_ipc_call_regs(
             options(nostack),
         );
     }
-    if ret < 0 { return Err(ret); }
-    Ok([ret as u64, r1, r2, r3])
+    (ret, [ret as u64, r1, r2, r3])
 }
 
-/// [`fast_ipc_call_ep_full`] for callers that need only the first reply word.
-pub fn fast_ipc_call_ep(endpoint: u32, words: [u64; FAST_IPC_MAX_WORDS]) -> Option<u64> {
-    fast_ipc_call_ep_full(endpoint, words).map(|r| r[0])
-}
-
-/// The range of [`FastRequest::slot`]: a handle's low six bits, for logging
-/// and test sweeps only. The handle is opaque: its low `REC_BITS` bits name
-/// the caller's call record (its task slot), so the six bits are the record
-/// itself only on a profile of at most 64 tasks and a hash of it otherwise.
-pub const FAST_IPC_HANDLE_LOG_SLOTS: usize = 64;
-
-/// The bits of a handle [`FastRequest::slot`] shows (see
-/// [`FAST_IPC_HANDLE_LOG_SLOTS`]).
-pub const FAST_IPC_HANDLE_LOG_MASK: u64 = (FAST_IPC_HANDLE_LOG_SLOTS as u64) - 1;
-
-/// One accepted fast-IPC request, as the server sees it.
-///
-/// `handle` is what [`fast_ipc_reply`] takes; `caller_tid` and `words` are the
-/// request itself. Read `delivered` before trusting the latter two.
-pub struct FastRequest {
-    /// **Opaque handle** to hand to [`fast_ipc_reply`], exactly as received.
-    ///
-    /// It is NOT a slot index: the kernel tags it with a per-slot generation
-    /// so a handle from a retired exchange cannot land on the slot's next
-    /// occupant. Pass it through untouched — masking it, sign-extending it, or
-    /// reconstructing it from `slot` all reintroduce the bug the tag closes.
-    pub handle: u64,
-    /// The handle's low bits ([`FAST_IPC_HANDLE_LOG_MASK`]), purely for logging and
-    /// for the caller's own bookkeeping. **Never** hand this to
-    /// [`fast_ipc_reply`].
-    pub slot: usize,
-    /// TID of the task that issued the call.
-    pub caller_tid: u32,
-    /// The four request words, exactly as the client passed them.
-    pub words: [u64; FAST_IPC_MAX_WORDS],
-    /// Handle a capability **moved** with this message took in THIS task's
-    /// table, or [`NO_CAP_TO_MOVE`] when the message carried none.
-    ///
-    /// The move already happened in the caller's own
-    /// trap, so this is a record and not something to claim: the capability is
-    /// in this task's table whether or not this field is read, and dropping it
-    /// on the floor leaks authority rather than declining it.
-    pub moved_cap: u32,
-    /// **False means the kernel did not deliver the payload**, and
-    /// `caller_tid` / `words` are meaningless — not zero, not stale data from
-    /// a previous call, simply undelivered.
-    ///
-    /// The kernel side of the delivery is inert until the trap handler in
-    /// `kernel/src/entry/riscv64/trap.rs` calls `syscall_dispatch_out` and copies
-    /// `SyscallOut::regs` into the live `TrapFrame`. Distinguishing "the
-    /// handler was never migrated" from "the server got the wrong words" is
-    /// the whole reason this flag exists rather than a silent zero: two
-    /// different bugs that otherwise produce the same failing assertion.
-    pub delivered: bool,
-}
-
-/// Pre-loaded into `a1` before the `ecall` and looked for on return.
-///
-/// A TID is a `u32` widened to 64 bits, so a delivered `a1` can never be
-/// `u64::MAX`; seeing the sentinel come back therefore means, unambiguously,
-/// that nothing wrote the register. The trap entry saves and restores the
-/// whole register file, so an unwritten `a1` is preserved verbatim.
-const FAST_ACCEPT_SENTINEL: u64 = u64::MAX;
-
-/// Server: block until a client sends a fast IPC call to this TID, and
-/// receive the request.
-///
-/// ABI (the register form of `SYS_IPC_ACCEPT`): a0 = 0. On success a0 = the
-/// handle, a1 = caller TID, a2..a5 = the four request words. On failure
-/// a0 = -1 and a1..a5 are untouched.
-///
-/// **WHY this cannot go through the shared `syscallN` helpers.** Those pass
-/// their arguments as `in("a1")`, `in("a2")`… — operands rustc may assume the
-/// `asm!` block leaves intact. This and [`fast_ipc_reply_accept`] are the only
-/// syscalls whose *results* land in those registers, so each needs its own
-/// block declaring them `lateout`.
-/// Calling `syscall0` and reading a1..a5 afterwards would be undefined
-/// behaviour, and the compiler is free to make it look like it works.
-///
-/// Returns `None` when nothing was pending (the kernel's bounded
-/// spurious-wake retry ran out, which is indistinguishable from an empty
-/// queue from ring 3 — see the `SYS_IPC_ACCEPT` arm).
-pub fn fast_ipc_accept_req() -> Option<FastRequest> {
+/// The register-form accept (`SYS_IPC_ACCEPT`, `a0 = 0`): a0 (the handle, or
+/// -1 when nothing was pending), a1 (the caller, or the sentinel when nothing
+/// wrote it), a2..a5 (the words), a6 (the handle a moved capability took).
+#[inline(always)]
+pub(crate) fn fast_accept_regs() -> (isize, u64, [u64; 4], u64) {
     let ret: isize;
     let caller: u64;
     let w0: u64;
@@ -2839,14 +2649,13 @@ pub fn fast_ipc_accept_req() -> Option<FastRequest> {
             lateout("a3") w1,
             lateout("a4") w2,
             lateout("a5") w3,
-            // a6 = the handle a moved capability took in THIS task's table,
-            // or `NO_CAP_TO_MOVE`.
+            // a6 = the handle a moved capability took in THIS task's table, or 0.
             lateout("a6") moved,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
             options(nostack),
         );
-        // aarch64 twin — x0..=x6 mirror a0..=a6. See `fast_ipc_call_ep_status`.
+        // aarch64: x0..=x6 mirror a0..=a6.
         #[cfg(target_arch = "aarch64")]
         asm!(
             "svc #0",
@@ -2863,10 +2672,6 @@ pub fn fast_ipc_accept_req() -> Option<FastRequest> {
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
             options(nostack),
         );
-        // x86_64: arguments in rdi rsi rdx r10 r8 r9 (a0..a5), the reply in
-        // the kernel's `SYSCALL_OUT` order: a1..a6 come back in rdx rsi rdi
-        // r8 r9 r10 (kernel/src/entry/x86_64.rs). Every one of them is declared
-        // written, as a1..a6 are on riscv64; rcx/r11 belong to `syscall`.
         #[cfg(target_arch = "x86_64")]
         asm!(
             "syscall",
@@ -2882,101 +2687,13 @@ pub fn fast_ipc_accept_req() -> Option<FastRequest> {
             options(nostack),
         );
     }
-    if ret < 0 {
-        return None;
-    }
-    // The kernel guarantees a non-negative handle (bit 63 is always clear), so
-    // the `ret < 0` test above already separates handle from error code.
-    Some(fast_request(ret as u64, caller, [w0, w1, w2, w3], moved as u32))
+    (ret, caller, [w0, w1, w2, w3], moved)
 }
 
-/// The [`FastRequest`] an accept returned: `handle` from a0, `caller` from a1
-/// (still [`FAST_ACCEPT_SENTINEL`] if nothing wrote it), `words` from a2..a5.
-/// Shared by [`fast_ipc_accept_req`] and [`fast_ipc_reply_accept`].
-fn fast_request(
-    handle: u64,
-    caller: u64,
-    words: [u64; FAST_IPC_MAX_WORDS],
-    moved_cap: u32,
-) -> FastRequest {
-    FastRequest {
-        handle,
-        moved_cap,
-        // Decoded here, from the one place that knows the layout, so callers
-        // never re-derive it and drift from the kernel's encoding.
-        slot: (handle & FAST_IPC_HANDLE_LOG_MASK) as usize,
-        caller_tid: caller as u32,
-        words,
-        delivered: caller != FAST_ACCEPT_SENTINEL,
-    }
-}
-
-/// Server: block until a client sends a fast IPC call to this TID, keeping
-/// only the reply handle.
-///
-/// For servers that answer without reading the request (the impersonation
-/// tests, and any echo that does not depend on the payload). Servers that need
-/// the request want [`fast_ipc_accept_req`].
-///
-/// The value returned is the **opaque handle** for [`fast_ipc_reply`], not a
-/// slot index — it carries a generation tag. Use
-/// `handle & FAST_IPC_HANDLE_LOG_MASK` if you need the index for logging.
-pub fn fast_ipc_accept() -> Option<u64> {
-    fast_ipc_accept_req().map(|r| r.handle)
-}
-
-/// Server: reply to a fast IPC call (non-blocking).
-///
-/// ABI (the register form of `SYS_IPC_REPLY`): a0 = the **handle**
-/// [`fast_ipc_accept`] returned, a1 = 0, a2..a5 = reply words. Only `words[0]` reaches the client — see
-/// [`fast_ipc_call_ep`].
-///
-/// Returns `0` on success, `-2` if the handle is **stale** (its exchange is
-/// gone and the slot has since been recycled), `-1` for anything else.
-///
-/// Two gates sit behind this call, and `ipctest` asserts both halves of each:
-///
-///  * **Ownership.** The kernel takes the replier's identity from the
-///    scheduler, never from a register, so replying to another task's exchange
-///    cannot impersonate its server.
-///  * **Generation.** The handle carries a per-slot tag, so a handle kept from
-///    a finished exchange cannot deliver attacker-chosen words to whoever
-///    occupies that slot next.
-///
-/// Pass `handle` through **untouched**: no mask, no sign extension, no
-/// rebuilding it from `FastRequest::slot`.
-pub fn fast_ipc_reply(handle: u64, words: [u64; FAST_IPC_MAX_WORDS]) -> isize {
-    unsafe {
-        syscall6(SYS_IPC_REPLY,
-            handle, 0,
-            words[0], words[1], words[2], words[3])
-    }
-}
-
-/// Server: reply to the exchange `handle` names and accept the next request,
-/// in one trap.
-///
-/// ABI (`SYS_IPC_REPLY_ACCEPT`): a0 = the handle, a1 =
-/// `FAST_ACCEPT_SENTINEL` (the kernel does not read it), a2..a5 = the reply
-/// words, as in [`fast_ipc_reply`]. The results are [`fast_ipc_accept_req`]'s;
-/// the sentinel in a1 keeps `FastRequest::delivered` meaningful here too.
-///
-///  * `Ok(Some(req))` — the reply was delivered; `req` is the next request.
-///  * `Ok(None)` — the reply was delivered; nothing arrived within the
-///    accept's bounded wait.
-///  * `Err(-2)` stale handle, `Err(-3)` any other refusal. **Nothing was
-///    accepted and the reply reached no one**: the caller still holds it, and
-///    a plain [`fast_ipc_accept_req`] is how it takes its next request.
-///
-/// A call outside this binary's seccomp row answers dispatch's `-1`, which
-/// reads as `Ok(None)`; `tests/host/seccomp-tests` derives every row from the
-/// binary's source so such a row cannot ship.
-///
-/// Same handle rule as [`fast_ipc_reply`]: pass it through untouched.
-pub fn fast_ipc_reply_accept(
-    handle: u64,
-    words: [u64; FAST_IPC_MAX_WORDS],
-) -> Result<Option<FastRequest>, isize> {
+/// `SYS_IPC_REPLY_ACCEPT`: the reply `words` to `handle`, then the accept;
+/// the results as [`fast_accept_regs`]'s.
+#[inline(always)]
+pub(crate) fn fast_reply_accept_regs(handle: u64, words: [u64; 4]) -> (isize, u64, [u64; 4], u64) {
     let ret: u64;
     let caller: u64;
     let w0: u64;
@@ -2984,8 +2701,6 @@ pub fn fast_ipc_reply_accept(
     let w2: u64;
     let w3: u64;
     let moved: u64;
-    // Its own `asm!` block, for the reason `fast_ipc_accept_req` gives: the
-    // result registers must be declared `lateout`.
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
@@ -2998,17 +2713,15 @@ pub fn fast_ipc_reply_accept(
             inlateout("a4") words[2] => w2,
             inlateout("a5") words[3] => w3,
             // a6 = the handle a capability moved with the NEXT request took
-            // in this task's table. Read, not discarded: this call's accept
-            // half is a plain accept, so a message that moves a capability
-            // reaches this server through here exactly as through
-            // `fast_ipc_accept_req`, and dropping it would leak authority on
-            // the one path a real server actually loops on.
+            // in this task's table. Read, not discarded: a message that moves
+            // a capability reaches a looping server through here, and dropping
+            // it would leak authority.
             lateout("a6") moved,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
             options(nostack),
         );
-        // aarch64 twin — x0..=x6 mirror a0..=a6. See `fast_ipc_call_ep_status`.
+        // aarch64: x0..=x6 mirror a0..=a6.
         #[cfg(target_arch = "aarch64")]
         asm!(
             "svc #0",
@@ -3025,10 +2738,6 @@ pub fn fast_ipc_reply_accept(
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
             options(nostack),
         );
-        // x86_64: arguments in rdi rsi rdx r10 r8 r9 (a0..a5), the reply in
-        // the kernel's `SYSCALL_OUT` order: a1..a6 come back in rdx rsi rdi
-        // r8 r9 r10 (kernel/src/entry/x86_64.rs). Every one of them is declared
-        // written, as a1..a6 are on riscv64; rcx/r11 belong to `syscall`.
         #[cfg(target_arch = "x86_64")]
         asm!(
             "syscall",
@@ -3044,11 +2753,7 @@ pub fn fast_ipc_reply_accept(
             options(nostack),
         );
     }
-    match ret as isize {
-        r if r >= 0 => Ok(Some(fast_request(ret, caller, [w0, w1, w2, w3], moved as u32))),
-        -1 => Ok(None),
-        e => Err(e),
-    }
+    (ret as isize, caller, [w0, w1, w2, w3], moved)
 }
 
 // ===========================================================================
@@ -3078,181 +2783,6 @@ pub const SHM_RW: u64 = 1;
 // so a TID-indexed table made every typed syscall fail permanently once a
 // long-lived board had created its 64th task. `ipctest` pushes past that
 // boundary on purpose.
-
-/// Allocate a port and mint a `Cap<Port>` for it in the caller's cap table.
-///
-/// Takes no argument; returns the raw cap handle (positive) or `-Errno`
-/// (`EMFILE` when the port pool or the cap table is full).
-pub fn port_create_typed() -> isize {
-    invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_CREATE_PORT, [0; 4]).0
-}
-
-/// Create an endpoint **owned by this task** and mint its `Cap<Endpoint>`
-/// with `RW` into this task's own capability table.
-///
-/// Takes no argument; returns the raw handle (positive) or `-Errno`
-/// (`EMFILE` when the endpoint pool or the cap table is full).
-///
-/// # When you need this rather than `cap_lookup`
-///
-/// An endpoint declared in the topology already has a server: the task whose
-/// row grants `READ` on it, fixed when the capability is seeded, by IMAGE
-/// name. A task that is not an image — a `fork()`ed child — can never be that
-/// server, and before this call existed it could not be a server at all.
-///
-/// The endpoint this returns is reachable by nobody else until its WRITE half
-/// is handed over. There are now TWO ways that happens, and the second one
-/// arrived with the fork-time bootstrap grant:
-///
-/// 1. **MOVE the capability** (`fast_ipc_call_ep_moving`) — an explicit
-///    hand-off to one named callee.
-/// 2. **`fork()`** — the child is minted a `WRITE` capability for every
-///    endpoint THIS task owns, because the caller of this function is the
-///    owner (`owner_tid`), and `fork`'s grant is keyed on that relation, not
-///    on capability class. So creating an endpoint and then forking is the
-///    supported way to give a child a channel to its parent; see
-///    `azos_ipc::endpoint::endpoint_inherit_at_fork`.
-///
-/// Either way, creating one grants no authority over anything that existed
-/// before the call: the grant is bounded by what this task itself owns, and a
-/// capability this task merely HOLDS on a third party's endpoint is not
-/// inherited.
-pub fn endpoint_create_typed() -> isize {
-    invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_CREATE_ENDPOINT, [0; 4]).0
-}
-
-/// Bytes a [`port_poll_typed`] event occupies. The kernel copies exactly this
-/// many bytes and returns the count, so a smaller buffer is a fault, not a
-/// short read.
-pub const PORT_EVENT_BYTES: usize = 16;
-
-/// Dequeue one event from a `Cap<Port>` into `out` (≥ [`PORT_EVENT_BYTES`]).
-///
-/// Returns [`PORT_EVENT_BYTES`] on success, or `-Errno` — `-EAGAIN` when the
-/// queue is empty. This **does not block**; [`port_wait_typed`] does.
-pub fn port_poll_typed(cap: u32, out: &mut [u8]) -> isize {
-    if out.len() < PORT_EVENT_BYTES {
-        return E_INVAL;
-    }
-    invoke(cap, invoke_abi::PORT_POLL, [out.as_mut_ptr() as u64, 0, 0, 0]).0
-}
-
-/// Bind an event source to the port behind a `Cap<Port>`, with `key` as
-/// the event's key.
-///
-/// ABI (the `PORT_BIND` op of a port handle): a0 = port cap (needs `WRITE`), a1 =
-/// source type in the `PORT_SRC_*` encoding (or-ed with
-/// [`PORT_BIND_F_REMOVE`] to remove), a2 = the source's capability (a
-/// `Cap<Channel>`, `Cap<IoRing>`, `Cap<Irq>` or `Cap<Endpoint>`, each with
-/// `READ`), a3 = key. A timer takes its deadline instead:
-/// [`port_bind_timer`]; an endpoint: [`PORT_SRC_ENDPOINT`] as the source type.
-///
-/// Returns 0, or `-Errno`, in order: `-ECAPSTALE` / `-ECAPKIND` /
-/// `-ECAPPERMS` for the port capability, or `-EAGAIN` while containment is
-/// armed; `-EINVAL` for a source type above 6 or an unknown flag, or a pressure source whose word is not `DOMAIN_SELF`;
-/// `-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS` for the source capability;
-/// `-ECAPSTALE` when the port was destroyed before the binding was stored;
-/// `-EMFILE` when the port's source table or the IRQ binding table is full;
-/// `-EPERM` when the caller does not serve the endpoint; `-EBUSY` when the
-/// channel, ring or endpoint reports to another port; `-ENODEV` (nothing
-/// bound) when the interrupt controller cannot deliver the line.
-/// The full contract is `azos_abi::syscall_nr::PORT_BIND`'s.
-pub fn port_bind_typed(port: u32, source_type: u64, source_cap: u32, key: u64) -> isize {
-    invoke(port, invoke_abi::PORT_BIND, [source_type, source_cap as u64, key, 0]).0
-}
-
-/// Have the port behind `port` report the end of the child Domain `domain` (a
-/// `ty::DOMAIN` handle with `READ`, `PORT_BIND` with [`PORT_SRC_DOMAIN`]): one
-/// [`PORT_EVENT_SOURCE_GONE`] event with `key`, code `EPEERDIED` and the Domain's
-/// exit code as the event's `source_id`, when its last member ends. 0, or
-/// [`port_bind_typed`]'s refusals (`-EINVAL` when the build has no death
-/// notice, `-ECAPSTALE` for a Domain that has ended).
-pub fn port_bind_domain(port: u32, domain: u32, key: u64) -> isize {
-    port_bind_typed(port, PORT_SRC_DOMAIN, domain, key)
-}
-
-/// Have the port behind `port` report the calls queued on the endpoint
-/// `ep` this task serves (`PORT_BIND` with [`PORT_SRC_CALLS`]): a
-/// [`PORT_EVENT_CALLS`] event with `key` when a call is queued on an empty
-/// queue, taken with [`ipc_accept_poll`]. 0, or [`port_bind_typed`]'s
-/// refusals.
-pub fn port_bind_calls(port: u32, ep: u32, key: u64) -> isize {
-    port_bind_typed(port, PORT_SRC_CALLS, ep, key)
-}
-
-/// Have the port behind `port` report every futex wake of the word at byte
-/// `offset` of the shm region `region` (`PORT_BIND` with
-/// [`PORT_SRC_DOORBELL`]): a [`PORT_EVENT_DOORBELL`] event with `key`. 0, or
-/// [`port_bind_typed`]'s refusals (`-EINVAL` for an offset that is not an
-/// aligned word of the region).
-pub fn port_bind_doorbell(port: u32, region: u32, offset: u32, key: u64) -> isize {
-    invoke(port, invoke_abi::PORT_BIND, [PORT_SRC_DOORBELL, region as u64, key, offset as u64]).0
-}
-
-/// Arm (or, with a key already armed, re-arm) a one-shot timer source on the
-/// port behind a `Cap<Port>`: an event with `key` and source type
-/// [`PORT_EVENT_TIMER`] at `deadline_ns` (absolute nanoseconds on the time
-/// counter, as [`vdso_now_ns`] reads it). `PORT_BIND` with
-/// [`PORT_SRC_TIMER`].
-pub fn port_bind_timer(port: u32, deadline_ns: u64, key: u64) -> isize {
-    invoke(port, invoke_abi::PORT_BIND, [PORT_SRC_TIMER, deadline_ns, key, 0]).0
-}
-
-/// Have the port behind `port` report this Domain's memory pressure, with
-/// `key` (`PORT_BIND` with [`PORT_SRC_PRESSURE`], the source word
-/// `DOMAIN_SELF`). The port then gets a [`PORT_EVENT_PRESSURE`] event whenever
-/// the Domain's frame budget changes level, from its high watermark on and
-/// before the kernel compresses any of its pages; [`pressure_level`] reads it.
-/// One port per Domain: a second bind replaces the first. 0, or `-Errno`
-/// (`-EINVAL` when the build has no reclaim, so no watermarks; the port
-/// capability's refusals as [`port_bind_typed`]).
-pub fn port_bind_pressure(port: u32, key: u64) -> isize {
-    port_bind_typed(port, PORT_SRC_PRESSURE, invoke_abi::DOMAIN_SELF.as_raw(), key)
-}
-
-/// The level a [`PORT_EVENT_PRESSURE`] event reports (a 16-byte event as
-/// [`port_poll_typed`] writes it): 0 normal, 1 warning (reclaim is due), 2
-/// critical (the limit is reached). `None` for any other event.
-pub fn pressure_level(event: &[u8; PORT_EVENT_BYTES]) -> Option<u8> {
-    (event[8] == PORT_EVENT_PRESSURE).then(|| event[12])
-}
-
-/// Remove the sources of type `source_type` (`PORT_SRC_RING`,
-/// `PORT_SRC_TIMER`, `PORT_SRC_ENDPOINT` or `PORT_SRC_PRESSURE`) bound with `key`: 0, or `-ENOENT`
-/// when there was none.
-pub fn port_unbind_typed(port: u32, source_type: u64, key: u64) -> isize {
-    invoke(port, invoke_abi::PORT_BIND, [source_type | PORT_BIND_F_REMOVE, 0, key, 0]).0
-}
-
-/// Wait until the port behind a `Cap<Port>` has an event or `deadline_ns`
-/// passes, whichever is first (`SYS_PORT_WAIT`).
-///
-/// `deadline_ns` is absolute, in nanoseconds on the time counter
-/// ([`vdso_now_ns`]); `u64::MAX` waits with no deadline, and any instant
-/// already passed (0 included) polls. Returns [`PORT_EVENT_BYTES`] with the
-/// event in `out` ([`port_poll_typed`]'s layout), 0 when the deadline passed
-/// with nothing ready (`out` untouched), or `-Errno`: the capability's
-/// `-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS`, `-EFAULT`, `-ECAPSTALE` when the
-/// port is destroyed during the wait, `-EMFILE` when the port has its
-/// maximum number of waiters, `-EBUSY` when the scheduler refused to block.
-pub fn port_wait_until_typed(cap: u32, out: &mut [u8; PORT_EVENT_BYTES], deadline_ns: u64) -> isize {
-    unsafe { syscall3(SYS_PORT_WAIT, cap as u64, out.as_mut_ptr() as u64, deadline_ns) }
-}
-
-/// Block until the port behind a `Cap<Port>` has an event, and dequeue it
-/// into `out`: [`port_wait_until_typed`] with no deadline.
-pub fn port_wait_typed(cap: u32, out: &mut [u8; PORT_EVENT_BYTES]) -> isize {
-    port_wait_until_typed(cap, out, u64::MAX)
-}
-
-/// Free the port behind a `Cap<Port>`.
-///
-/// The capability itself is **not** revoked — the handle survives as a stale
-/// reference until the caller revokes it, which is what makes `ECAPSTALE`
-/// observable rather than a use-after-free.
-pub fn port_destroy_typed(cap: u32) -> isize {
-    invoke(cap, invoke_abi::PORT_DESTROY, [0; 4]).0
-}
 
 /// Create a MemObj of `pages` pages with the creation word `perms` and mint a
 /// `Cap<Shm>` for it. The word is the access mode ([`SHM_RO`] / [`SHM_RW`])
@@ -3356,45 +2886,6 @@ pub fn shm_end_drop_typed(cap: u32, ends: u64) -> isize {
 /// otherwise). 0 or `-Errno`.
 pub fn shm_restore_typed(cap: u32) -> isize {
     invoke(cap, invoke_abi::MEMOBJ_RESTORE, [0; 4]).0
-}
-
-/// Allocate an io_ring, mint a `Cap<IoRing>`, map the ring page into this
-/// task, and write its **user virtual address** as `u64` LE into `addr_out`.
-///
-/// The page is mapped user RW and never executable; its layout is
-/// `io_ring::IoRing` in `crates/core/ipc/src/io_ring.rs`, whose offsets are pinned
-/// there by compile-time assertions. It stays mapped until
-/// [`ioring_destroy_typed`] or exit. Ring 3 is never handed the physical
-/// address.
-///
-/// Returns the raw cap handle (positive) or `-Errno`: `-ENOMEM` when the page
-/// cannot be mapped, `-EFAULT` when `addr_out` cannot be written; either way
-/// no ring or capability is left behind.
-pub fn ioring_create_typed(addr_out: &mut [u8; 8]) -> isize {
-    unsafe { syscall1(SYS_RING_SETUP, addr_out.as_mut_ptr() as u64) }
-}
-
-/// Execute the pending SQEs on a `Cap<IoRing>` through the kernel's op table.
-/// Requires `WRITE`.
-///
-/// Returns the number of entries completed, `-EBUSY` when an entry was pending
-/// and the completion queue had no room (nothing ran: drain `cq_head` and
-/// submit again), or `-Errno` for the capability. Each entry is decided on its
-/// own: the submitter's seccomp row must list the typed syscall the opcode
-/// stands for, the ring's owner must hold its capability, and a write is
-/// refused while contained. A refused entry still completes, with
-/// `CQE_F_REFUSED` in its flags and a negative errno as its result, and is
-/// counted; a motor entry refused by a latched e-stop answers `-EAGAIN`.
-pub fn ioring_submit_typed(cap: u32) -> isize {
-    unsafe { syscall1(SYS_RING_ENTER, cap as u64) }
-}
-
-/// Free an io_ring and its backing page. Requires `WRITE`, and is not refused
-/// while degraded mode is contained. **The capability is revoked** by the same
-/// call, so a later use of it answers `-ECAPSTALE` instead of reaching a ring
-/// created at the same index.
-pub fn ioring_destroy_typed(cap: u32) -> isize {
-    close_typed(cap)
 }
 
 // ===========================================================================
@@ -3590,41 +3081,6 @@ pub fn trace_ctl(cap: u32, op: u16, arg: u64) -> isize {
 
 /// The descriptor of the call family's descriptor form.
 pub use azos_abi::ipc_msg::{self as ipc_msg_abi, CapDesc, MsgDesc};
-
-/// The descriptor-form call (`SYS_IPC_CALL`): call through the endpoint
-/// capability `ep` with the request in `*msg`; blocks until it is answered
-/// and writes the answer over `*msg`. 0 when answered, else a negative
-/// code (`-EPEERDIED`, `-EREVOKED`, `-EINVAL`, `-EFAULT`, -1 refused).
-pub fn ipc_call_v2(ep: u32, msg: &mut MsgDesc) -> isize {
-    unsafe { syscall2(SYS_IPC_CALL, ep as u64, msg as *mut MsgDesc as u64) }
-}
-
-/// The descriptor-form accept (`SYS_IPC_ACCEPT`): the next call on an endpoint this
-/// task serves, written into `*msg` (with the badge for a v2 call). The
-/// call's handle (`>= 0`), -1 when nothing arrived, or `-EFAULT`.
-pub fn ipc_accept_v2(msg: &mut MsgDesc) -> isize {
-    unsafe { syscall2(SYS_IPC_ACCEPT, msg as *mut MsgDesc as u64, 0) }
-}
-
-/// [`ipc_accept_v2`] that never blocks (`IPC_ACCEPT_F_POLL`): the call's
-/// handle, or `-EAGAIN` when none is queued. `MSG_MORE` in `msg.flags`: another
-/// call is queued behind it.
-pub fn ipc_accept_poll(msg: &mut MsgDesc) -> isize {
-    unsafe { syscall2(SYS_IPC_ACCEPT, msg as *mut MsgDesc as u64, azos_abi::syscall_nr::IPC_ACCEPT_F_POLL) }
-}
-
-/// The descriptor-form reply (`SYS_IPC_REPLY`): answer call `handle`, as the holder of
-/// its reply warrant, with `*msg`. 0, -2 over, -3 not the holder, else a
-/// negative code.
-pub fn ipc_reply_v2(handle: u64, msg: &MsgDesc) -> isize {
-    unsafe { syscall2(SYS_IPC_REPLY, handle, msg as *const MsgDesc as u64) }
-}
-
-/// Hand the reply warrant of call `handle` to thread `to` of this process
-/// (`SYS_IPC_REPLY_DELEGATE`). 0, -2 over, -3 not the holder, `-EPERM`.
-pub fn ipc_reply_delegate(handle: u64, to: u32) -> isize {
-    unsafe { syscall2(SYS_IPC_REPLY_DELEGATE, handle, to as u64) }
-}
 
 /// Mint a copy of the unbadged endpoint capability `ep` carrying `badge`,
 /// with `rights`, lapsing at `expiry_ns` (absolute ns on the MONO clock; 0 none)

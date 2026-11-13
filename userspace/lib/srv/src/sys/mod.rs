@@ -7,6 +7,7 @@
 //! (`tests/host/seccomp-tests`), names only what it uses.
 
 use super::MsgDesc;
+use azos_abi::call_error::IpcError;
 use azos_libsys as sys;
 
 mod calls;
@@ -16,31 +17,16 @@ mod port;
 pub use calls::Calls;
 pub use port::{Port, ServedError};
 
-const E_AGAIN: isize = azos_abi::error::Errno::EAGAIN.to_syscall_ret() as isize;
-
-/// `r` as a result: the value, or the negative code.
-fn ok(r: isize) -> Result<(), isize> {
-    if r < 0 { Err(r) } else { Ok(()) }
-}
-
 /// The poll accept.
-fn accept_poll(req: &mut MsgDesc) -> Result<Option<u64>, isize> {
-    match sys::ipc_accept_poll(req) {
-        h if h >= 0 => Ok(Some(h as u64)),
-        E_AGAIN => Ok(None),
-        e => Err(e),
-    }
+fn accept_poll(req: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
+    sys::ipc::accept_msg_poll(req)
 }
 
-/// The accept that sleeps; -1 is a wake with nothing.
-fn accept_blocking(req: &mut MsgDesc) -> Result<Option<u64>, isize> {
-    match sys::ipc_accept_v2(req) {
-        h if h >= 0 => Ok(Some(h as u64)),
-        -1 => Ok(None),
-        e => Err(e),
-    }
+/// The accept that sleeps; `None` is a wake with nothing.
+fn accept_blocking(req: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
+    sys::ipc::accept_msg(req)
 }
 
-fn reply(handle: u64, rep: &MsgDesc) -> isize {
-    sys::ipc_reply_v2(handle, rep)
+fn reply(handle: u64, rep: &MsgDesc) -> Result<(), IpcError> {
+    sys::ipc::reply_msg(handle, rep)
 }

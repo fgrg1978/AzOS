@@ -116,10 +116,15 @@ static PRESSURE: policy::Pressure = policy::Pressure::new();
 /// The level of the next pressure event on the port, or `None` when it is
 /// drained. No allocation: the allocator calls this with its lock held.
 fn next_pressure_level() -> Option<u8> {
-    let port = PRESSURE_PORT.load(Ordering::Relaxed);
-    let mut event = [0u8; sys::PORT_EVENT_BYTES];
-    while sys::port_poll_typed(port, &mut event) == sys::PORT_EVENT_BYTES as isize {
-        if let Some(level) = sys::pressure_level(&event) {
+    let word = PRESSURE_PORT.load(Ordering::Relaxed);
+    if word == 0 {
+        return None;
+    }
+    // SAFETY: a port word `watch_memory` gave up for the task's life; the view
+    // never closes it.
+    let port = core::mem::ManuallyDrop::new(unsafe { sys::Cap::<sys::targets::Port>::from_raw_unchecked(word) });
+    while let Ok(Some(event)) = sys::port::poll(&port) {
+        if let Some(level) = sys::port::pressure_level(&event) {
             return Some(level);
         }
     }
@@ -139,15 +144,11 @@ fn memory_short() -> bool {
 /// report and refuses the bind: the server runs without the signal and the
 /// allocator keeps its quarantine.
 fn watch_memory() {
-    let port = sys::port_create_typed();
-    if port <= 0 {
+    let Ok(port) = sys::port::create() else { return };
+    if sys::port::bind(&port, sys::port::Source::Pressure, 0).is_err() {
         return;
     }
-    if sys::port_bind_pressure(port as u32, 0) != 0 {
-        let _ = sys::close_typed(port as u32);
-        return;
-    }
-    PRESSURE_PORT.store(port as u32, Ordering::Relaxed);
+    PRESSURE_PORT.store(port.into_raw(), Ordering::Relaxed);
     ALLOC.watch_pressure(memory_short);
 }
 

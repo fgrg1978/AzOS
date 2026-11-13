@@ -34,7 +34,7 @@ use azos_idl as idl;
 use azos_libsys as sys;
 use azos_names::{Call, NamesCall, NamesClient, Renewing};
 use azos_term::{
-    pack_bytes, unpack_chunk, unpack_event, unpack_size, Event, IdlError, Kind, MsgDesc, TerminalCall, TerminalClient,
+    pack_bytes, unpack_chunk, unpack_event, unpack_size, Event, Kind, MsgDesc, TerminalCall, TerminalClient,
     Transport, CHUNK_BYTES, LINE_MAX, PROMPT_WORDS, WAIT_FOREVER,
 };
 use parse::{parse, Pipeline, Redir, Vars};
@@ -322,10 +322,7 @@ struct Ep(u32);
 
 impl Transport for Ep {
     fn call(&self, msg: &mut MsgDesc) -> idl::Result {
-        match sys::ipc_call_v2(self.0, msg) {
-            0 => Ok(()),
-            rc => Err(IdlError::Transport(rc)),
-        }
+        azos_idl::Transport::call(&sys::dev::Ep(self.0), msg)
     }
 }
 
@@ -334,7 +331,7 @@ struct SysCall;
 
 impl Call for SysCall {
     fn call(&self, handle: u32, msg: &mut MsgDesc) -> isize {
-        sys::ipc_call_v2(handle, msg) as isize
+        call_word(handle, msg)
     }
 
     fn close(&self, handle: u32) {
@@ -1376,5 +1373,14 @@ fn main() -> ! {
             sh.quit(0);
         }
         sh.run_line();
+    }
+}
+
+/// The descriptor-form call on the endpoint word `ep`: 0, or the failed call's
+/// negative errno (`ECAPKIND` for a word that is no endpoint).
+fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
+    match sys::CapRef::from_raw(ep) {
+        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.errno() as isize), |()| 0),
+        None => -(sys::Errno::ECAPKIND as isize),
     }
 }

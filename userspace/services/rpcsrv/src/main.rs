@@ -113,7 +113,7 @@ impl Host for Kernel {
     }
 
     fn call(&mut self, ep: u32, msg: &mut MsgDesc) -> i64 {
-        sys::ipc_call_v2(ep, msg) as i64
+        call_word(ep, msg) as i64
     }
 
     fn mo_size(&mut self, h: u32) -> Option<usize> {
@@ -425,12 +425,11 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
     }
     loop {
         let mut req = MsgDesc::default();
-        let call = sys::ipc_accept_v2(&mut req);
-        if call < 0 {
+        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
             // Nothing arrived (a spurious wake): wait again.
             sys::yield_now();
             continue;
-        }
+        };
         // The badge of the capability the call came through, 0 when the call
         // was not badged: who is asking, for the provenance.
         let subject = if req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 { req.badge as u32 } else { 0 };
@@ -443,11 +442,20 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
                 sys::sleep(1);
             },
         };
-        let _ = sys::ipc_reply_v2(call as u64, &rep);
+        let _ = sys::ipc::reply_msg(call, &rep);
     }
 }
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     sys::exit(70);
+}
+
+/// The descriptor-form call on the endpoint word `ep`: 0, or the failed call's
+/// negative errno (`ECAPKIND` for a word that is no endpoint).
+fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
+    match sys::CapRef::from_raw(ep) {
+        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.errno() as isize), |()| 0),
+        None => -(sys::Errno::ECAPKIND as isize),
+    }
 }

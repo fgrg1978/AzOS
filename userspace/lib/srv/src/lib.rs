@@ -35,6 +35,7 @@
 
 #![no_std]
 
+use azos_abi::call_error::{IpcError, PortError};
 use azos_abi::ipc_msg::{MsgDesc, MSG_MORE, MSG_VERSION};
 use azos_abi::syscall_nr::{PORT_EVENT_CALLS, PORT_EVENT_DOORBELL, PORT_EVENT_IRQ, PORT_EVENT_TIMER};
 
@@ -52,23 +53,23 @@ const TAKE: usize = if cfg!(feature = "batch-canary") { usize::MAX } else { CALL
 pub trait Kernel {
     /// Wait on the server's port until `deadline_ns` (absolute, the time
     /// counter's nanoseconds; `u64::MAX` none, 0 polls): the event, `None`
-    /// when the deadline passed with nothing ready, or `Err(-errno)`.
-    fn wait(&mut self, deadline_ns: u64) -> Result<Option<Event>, isize>;
+    /// when the deadline passed with nothing ready, or the port's refusal.
+    fn wait(&mut self, deadline_ns: u64) -> Result<Option<Event>, PortError>;
     /// Take a queued call without blocking, writing it into `req`: its
-    /// handle, `None` when no call is queued, or `Err(-errno)`.
-    fn accept(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, isize>;
+    /// handle, `None` when no call is queued, or the accept's refusal.
+    fn accept(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, IpcError>;
     /// Sleep in the accept until a call is queued and take it, as
     /// [`Kernel::accept`] answers (`None`: woken with nothing). The wait of a
     /// server with no source but its calls ([`Server::calls_only`]): the
     /// IPC fast path hands a call straight to a server parked there.
-    fn accept_blocking(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, isize>;
-    /// Answer call `handle` with `rep`: 0 or a negative code.
-    fn reply(&mut self, handle: u64, rep: &MsgDesc) -> isize;
+    fn accept_blocking(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, IpcError>;
+    /// Answer call `handle` with `rep`.
+    fn reply(&mut self, handle: u64, rep: &MsgDesc) -> Result<(), IpcError>;
     /// A wait failed: back off before the next one rather than spin.
     fn pause(&mut self) {}
-    /// The first reply this server made was refused (`code`): say so where
+    /// The first reply this server made was refused (`err`): say so where
     /// the server's output goes. Once per server, not per reply.
-    fn reply_failed(&mut self, _handle: u64, _code: isize) {}
+    fn reply_failed(&mut self, _handle: u64, _err: IpcError) {}
 }
 
 /// A server's entry points, one per kind of source.
@@ -111,7 +112,7 @@ pub struct Turn {
     /// Calls served.
     pub calls: usize,
     /// The wait's refusal.
-    pub error: Option<isize>,
+    pub error: Option<PortError>,
 }
 
 /// The loop over one port.
@@ -243,10 +244,10 @@ impl<K: Kernel> Server<K> {
             // thinks it answered: counted, said once, and a bug in a debug
             // build. Canary `reply-error-ignored-canary` (host): ignored.
             let rc = self.kernel.reply(handle, &rep);
-            if rc != 0 && !cfg!(feature = "reply-error-ignored-canary") {
+            if let (Err(e), false) = (rc, cfg!(feature = "reply-error-ignored-canary")) {
                 self.reply_errors = self.reply_errors.saturating_add(1);
                 if self.reply_errors == 1 {
-                    self.kernel.reply_failed(handle, rc);
+                    self.kernel.reply_failed(handle, e);
                 }
                 debug_assert!(false, "azos_srv: a reply was refused, its caller waits for ever");
             }

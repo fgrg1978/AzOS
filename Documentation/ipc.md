@@ -481,7 +481,7 @@ submission entries, advances `sq_tail`, and calls `SYS_RING_ENTER(a0 = handle)`
 | `CQ_ENTRIES` 1040 | 32 x 16 | completion queue (`CQ_SIZE` = 32 entries) |
 | `DATA` 1552 | 2048 | shared data buffer (`DATA_SIZE`) |
 | `SQ_FLAGS` 3600 | 4 | `SQ_F_SQPOLL` (1): a poller runs the ring; `SQ_F_NEED_WAKEUP` (2): the poller parked, publish `sq_tail` then kick |
-| `VERSION` 3604 | 4 | `IO_RING_VERSION` (3), written at setup; `libsys::ioring::Ring::open` refuses a page that carries another |
+| `VERSION` 3604 | 4 | `IO_RING_VERSION` (3), written at setup; `libsys::ring::setup` refuses a page that carries another (`RingError::Abi`) |
 
 **Submission entry (32 bytes):** `opcode` u16 at 0, `flags` u16 at 2,
 `param0` u32 at 4, `param1` u32 at 8, `param2` u32 at 12, `addr` u16 at 16,
@@ -572,7 +572,7 @@ an op is bounded by its own work, not free: it may run inline in a real-time
 submitter and in the SQ poller. Every other device and interface (the ADC,
 which waits in the ADS1115's queue; the clock, power, network and volume
 interfaces) and a
-task-hosted endpoint is refused `-ENOSYS`: the client makes the typed call. `libsys::ioring::Ring::push_call`
+task-hosted endpoint is refused `-ENOSYS`: the client makes the typed call. `libsys::ring::Ring::call`
 and `reply` write and read the window; `libsys::dev::reply_value` decodes it.
 
 **Authorization.** Each entry is checked, in order, against the ring owner's

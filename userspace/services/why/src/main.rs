@@ -54,7 +54,7 @@ mod crashdump;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use azos_decisions::{DecisionsClient, IdlError, MsgDesc, Transport};
+use azos_decisions::{DecisionsClient, MsgDesc, Transport};
 use azos_libsys as sys;
 
 /// The transport: the v2 call on the endpoint capability.
@@ -62,10 +62,7 @@ struct Ep(u32);
 
 impl Transport for Ep {
     fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
-        match sys::ipc_call_v2(self.0, msg) {
-            0 => Ok(()),
-            rc => Err(IdlError::Transport(rc)),
-        }
+        azos_idl::Transport::call(&sys::dev::Ep(self.0), msg)
     }
 }
 

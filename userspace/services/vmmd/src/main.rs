@@ -308,13 +308,12 @@ impl Cpu for VcpuClient<Ep> {
 /// RAM, trap page and NIC ring are released, the tables freed). `false` when
 /// a vCPU thread did not end in time or the VM refused.
 fn teardown(vm: &mut VmClient<Ep>, vcpus: &mut [Option<VcpuClient<Ep>>], count: usize, port: u32) -> bool {
-    let mut event = [0u8; sys::PORT_EVENT_BYTES];
     // The wait is the port's: the only sleep this program has. A trap posted
     // meanwhile wakes it early, so it goes on to the end of its slice.
     let mut pause = || {
         let until = sys::vdso_now_ns() + STOP_SLICE_MS * 1_000_000;
         while sys::vdso_now_ns() < until {
-            let _ = sys::port_wait_until_typed(port, &mut event, until);
+            let _ = sys::port::wait(&port_of(port), until);
         }
     };
     life::halt(vcpus, count, STOP_SLICES, &mut pause) && sys::dev::succeeded(vm.destroy())
@@ -495,13 +494,24 @@ static MAILBOX: Mailbox = Mailbox::new();
 /// The event port, for the service thread to wake the loop.
 static PORT: AtomicU32 = AtomicU32::new(0);
 
+/// The event port `main` made, as the typed calls take it: a view that never
+/// closes it.
+fn port_of(w: u32) -> core::mem::ManuallyDrop<sys::Cap<sys::targets::Port>> {
+    // SAFETY: `w` is the word of the port `main` keeps for the program's life,
+    // never 0.
+    core::mem::ManuallyDrop::new(unsafe { sys::Cap::from_raw_unchecked(w) })
+}
+
 /// How the service thread sleeps and wakes the loop.
 struct Doorbell;
 
 impl Wake for Doorbell {
     fn wake_monitor(&self) {
         // An event that is due now: the loop's wait on the trap port returns.
-        let _ = sys::port_bind_timer(PORT.load(Ordering::Acquire), sys::vdso_now_ns(), CTL_KEY);
+        let w = PORT.load(Ordering::Acquire);
+        if w != 0 {
+            let _ = sys::port::bind(&port_of(w), sys::port::Source::Timer { deadline_ns: sys::vdso_now_ns() }, CTL_KEY);
+        }
     }
 
     fn park(&self, word: &AtomicU32, seen: u32) {
@@ -524,15 +534,14 @@ static CTL_STACK: Single<CtlStack> = Single::new(CtlStack([0; CTL_STACK_BYTES]))
 extern "C" fn service(_: u64, _: u64, _: u64) -> ! {
     loop {
         let mut req = MsgDesc::default();
-        let call = sys::ipc_accept_v2(&mut req);
-        if call < 0 {
+        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
             // Nothing arrived (a spurious wake, or this row serves no
             // `endpoint.vmctl`): wait a little rather than spin.
             sys::sleep(10);
             continue;
-        }
+        };
         let rep = MAILBOX.call(&Doorbell, &req);
-        let _ = sys::ipc_reply_v2(call as u64, &rep);
+        let _ = sys::ipc::reply_msg(call, &rep);
     }
 }
 
@@ -822,19 +831,20 @@ fn main() -> ! {
     // The port that says a trap page has an entry, and that a call is waiting.
     // Without it there is nothing to sleep on and nothing the kernel can wake:
     // no point in serving a guest.
-    let port = sys::port_create_typed();
-    if port <= 0 {
+    let Ok(port) = sys::port::create() else {
         log(b"[vmmd] no event port: the kernel cannot tell this monitor of a guest access\n");
         sys::exit(1);
-    }
-    PORT.store(port as u32, Ordering::Release);
+    };
+    // Kept for the program's life: the threads name it by its word.
+    let port = port.into_raw();
+    PORT.store(port, Ordering::Release);
 
     // A VM that is already created was left so by a monitor that ended: its
     // vCPUs end on their own once its port is gone, and what it holds is
     // given back before this one makes its own.
     if state == Ok(1) {
         log(b"[vmmd] vm.0 was left created by an earlier monitor: giving it back\n");
-        if !teardown(&mut vm, &mut vcpus, cpus, port as u32) {
+        if !teardown(&mut vm, &mut vcpus, cpus, port) {
             log(b"[vmmd] vm.0 could not be given back\n");
             sys::exit(1);
         }
@@ -848,7 +858,7 @@ fn main() -> ! {
     let mut mon = Monitor {
         vm,
         vcpus,
-        port: port as u32,
+        port,
         row_cpus: cpus,
         devices,
         kinds,
@@ -877,7 +887,6 @@ fn main() -> ! {
     }
 
     log(b"[vmmd] serving\n");
-    let mut event = [0u8; sys::PORT_EVENT_BYTES];
     let mut next_watch = sys::vdso_now_ns() + WATCH_MS * 1_000_000;
     loop {
         // A call waiting: run it between two passes, answer on the mailbox.
@@ -943,7 +952,7 @@ fn main() -> ! {
                 }
             }
         }
-        let _ = sys::port_wait_until_typed(port as u32, &mut event, sys::vdso_now_ns() + ms * 1_000_000);
+        let _ = sys::port::wait(&port_of(port), sys::vdso_now_ns() + ms * 1_000_000);
     }
 }
 

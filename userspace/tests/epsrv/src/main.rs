@@ -59,12 +59,12 @@ use azos_libsys as sys;
 pub extern "C" fn _start() -> ! {
     sys::println(b"[epsrv] endpoint.demo server running");
 
-    match sys::fast_ipc_accept_req() {
+    match sys::ipc::accept() {
         Some(req) => {
             if !req.delivered {
                 // The kernel accepted an exchange and did NOT hand over the
                 // payload. Distinguished from "wrong words" on purpose — see
-                // `FastRequest::delivered`.
+                // `ipc::Request::delivered`.
                 sys::println(b"[epsrv] FAILED: accept without a delivered payload");
                 sys::exit(1);
             }
@@ -90,7 +90,7 @@ pub extern "C" fn _start() -> ! {
             sys::println(b"[epsrv] closed the moved Cap<Socket>: it resolves in MY table");
 
             let reply = [req.words[0].wrapping_add(1), 0, 0, 0];
-            if sys::fast_ipc_reply(req.handle, reply) < 0 {
+            if sys::ipc::reply(req.handle, reply).is_err() {
                 sys::println(b"[epsrv] FAILED: reply refused");
                 sys::exit(1);
             }

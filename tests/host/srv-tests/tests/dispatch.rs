@@ -6,6 +6,7 @@
 
 use azos_srv_tests::ep_queue::{self, Collected, NO_DONEE};
 use azos_srv_tests::port_link::{LinkSet, PortLink};
+use azos_abi::call_error::{IpcError, PortError};
 use azos_abi::ipc_msg::{MsgDesc, MSG_MORE, MSG_VERSION};
 use azos_abi::syscall_nr::{PortEventInfo, PORT_EVENT_CALLS, PORT_EVENT_DOORBELL, PORT_EVENT_IRQ, PORT_EVENT_TIMER};
 use azos_srv::{Event, Handler, Idle, Kernel, Server, CALL_BATCH};
@@ -41,7 +42,7 @@ struct Fake {
     /// Replies to refuse (`-EINVAL`) before the next one is answered.
     refuse_replies: usize,
     /// What `reply_failed` was told.
-    reported: Vec<isize>,
+    reported: Vec<IpcError>,
 }
 
 fn ev(source_type: u8, key: u64) -> Event {
@@ -75,7 +76,7 @@ impl Fake {
 }
 
 impl Kernel for Fake {
-    fn wait(&mut self, deadline_ns: u64) -> Result<Option<Event>, isize> {
+    fn wait(&mut self, deadline_ns: u64) -> Result<Option<Event>, PortError> {
         self.deadlines.push(deadline_ns);
         let e = self.take();
         if e.is_none() && deadline_ns == u64::MAX {
@@ -84,11 +85,11 @@ impl Kernel for Fake {
         Ok(e)
     }
 
-    fn accept(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, isize> {
+    fn accept(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
         self.accepts += 1;
         if self.refuse > 0 {
             self.refuse -= 1;
-            return Err(-14);
+            return Err(IpcError::Fault);
         }
         let Some((h, _caller, words, _cap)) = ep_queue::accept::<false>(SERVER_IDX, SERVER, |_| {}) else {
             return Ok(None);
@@ -101,12 +102,12 @@ impl Kernel for Fake {
         Ok(Some(h))
     }
 
-    fn reply_failed(&mut self, _handle: u64, code: isize) {
+    fn reply_failed(&mut self, _handle: u64, code: IpcError) {
         self.reported.push(code);
     }
 
     /// The host cannot sleep: the accept that would, returns.
-    fn accept_blocking(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, isize> {
+    fn accept_blocking(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
         let taken = self.accept(req);
         if matches!(taken, Ok(None)) {
             self.slept += 1;
@@ -114,18 +115,18 @@ impl Kernel for Fake {
         taken
     }
 
-    fn reply(&mut self, handle: u64, rep: &MsgDesc) -> isize {
+    fn reply(&mut self, handle: u64, rep: &MsgDesc) -> Result<(), IpcError> {
         // The kernel's `xfers` check of `SYS_IPC_REPLY`: no answer, `-EINVAL`.
         if self.refuse_replies > 0 {
             self.refuse_replies -= 1;
-            return -22;
+            return Err(IpcError::Invalid);
         }
         if rep.version != MSG_VERSION {
-            return -22;
+            return Err(IpcError::Invalid);
         }
         match ep_queue::reply(handle, SERVER, false, [rep.words[0], 0, 0, 0]) {
-            ep_queue::Reply::Woke { .. } => 0,
-            _ => -1,
+            ep_queue::Reply::Woke { .. } => Ok(()),
+            _ => Err(IpcError::Refused),
         }
     }
 }
@@ -286,7 +287,7 @@ fn a_refused_reply_is_reported() {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.srv.turn(&mut s.h)));
     }
     assert_eq!(s.srv.reply_errors(), 2, "both refused replies are counted");
-    assert_eq!(s.srv.kernel.reported, [-22], "and the first is reported, once");
+    assert_eq!(s.srv.kernel.reported, [IpcError::Invalid], "and the first is reported, once");
 }
 
 /// Calls are served in the order they were queued, all of them on one

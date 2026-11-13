@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The typed calls of `libsys` (`domain`, `time`, `sched`, `caps`, `mem`)
-//! over a fake kernel. The modules are pulled in as shipped; their `super::`
+//! The typed calls of `libsys` (`domain`, `time`, `sched`, `caps`, `mem`,
+//! `ring`, `port`, `ipc`) over a fake kernel. The modules are pulled in as shipped; their `super::`
 //! is this module, whose trap functions record each call and answer the word
 //! the test queued, as the kernel's handler would.
 
@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use azos_abi::ipc_msg::MsgDesc;
-use azos_abi::syscall_nr::{SYS_INVOKE, SYS_SPAWN_EX};
+use azos_abi::syscall_nr::{SYS_INVOKE, SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY_ACCEPT, SYS_RING_SETUP, SYS_SPAWN_EX};
 use azos_abi::ushell::{SpawnReq, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_DOMAIN_CAP_OFFSET};
 
 pub(crate) use crate::libsys::has_nul;
@@ -21,8 +21,17 @@ pub mod caps;
 #[path = "../../../../crates/core/libsys/src/domain.rs"]
 pub mod domain;
 #[allow(dead_code)]
+#[path = "../../../../crates/core/libsys/src/ipc.rs"]
+pub mod ipc;
+#[allow(dead_code)]
 #[path = "../../../../crates/core/libsys/src/mem.rs"]
 pub mod mem;
+#[allow(dead_code)]
+#[path = "../../../../crates/core/libsys/src/port.rs"]
+pub mod port;
+#[allow(dead_code, unused_imports)]
+#[path = "../../../../crates/core/libsys/src/ring.rs"]
+pub mod ring;
 #[allow(dead_code)]
 #[path = "../../../../crates/core/libsys/src/sched.rs"]
 pub mod sched;
@@ -42,6 +51,11 @@ struct Kernel {
     /// What `DOMAIN_WAIT` writes through its status pointer.
     exit_code: i32,
     closed: Vec<u32>,
+    /// What a ring setup writes as the page's address.
+    ring_va: u64,
+    /// What the register forms leave in a1..a6: the caller (a1) and the
+    /// words, then the moved handle (a6).
+    regs: (u64, [u64; 4], u64),
 }
 
 thread_local! {
@@ -53,6 +67,10 @@ fn trap(nr: u64, a: [u64; 6]) -> isize {
         let mut k = k.borrow_mut();
         k.calls.push((nr, a));
         let r = k.answers.pop_front().expect("a trap the test queued no answer for");
+        if nr == SYS_RING_SETUP && r > 0 {
+            // SAFETY: the wrapper passed its own 8-byte out-word.
+            unsafe { (a[0] as *mut [u8; 8]).write(k.ring_va.to_le_bytes()) };
+        }
         if nr == SYS_SPAWN_EX && r > 0 && a[1] != 0 {
             // SAFETY: the wrapper passed its own request block.
             let req = unsafe { &mut *(a[1] as *mut SpawnReq) };
@@ -83,6 +101,26 @@ pub(crate) unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u
 }
 pub(crate) unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> isize {
     trap(nr, [a0, a1, a2, a3, a4, a5])
+}
+
+pub(crate) const FAST_ACCEPT_SENTINEL: u64 = u64::MAX;
+
+pub(crate) fn fast_call_regs(endpoint: u32, w: [u64; 4]) -> (isize, [u64; 4]) {
+    let r = trap(SYS_IPC_CALL, [endpoint as u64, 0, w[0], w[1], w[2], w[3]]);
+    let (_, words, _) = K.with(|k| k.borrow().regs);
+    (r, [r as u64, words[0], words[1], words[2]])
+}
+
+pub(crate) fn fast_accept_regs() -> (isize, u64, [u64; 4], u64) {
+    let r = trap(SYS_IPC_ACCEPT, [0, FAST_ACCEPT_SENTINEL, 0, 0, 0, 0]);
+    let (caller, words, moved) = K.with(|k| k.borrow().regs);
+    (r, caller, words, moved)
+}
+
+pub(crate) fn fast_reply_accept_regs(handle: u64, w: [u64; 4]) -> (isize, u64, [u64; 4], u64) {
+    let r = trap(SYS_IPC_REPLY_ACCEPT, [handle, FAST_ACCEPT_SENTINEL, w[0], w[1], w[2], w[3]]);
+    let (caller, words, moved) = K.with(|k| k.borrow().regs);
+    (r, caller, words, moved)
 }
 
 pub(crate) fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
@@ -334,5 +372,337 @@ mod tests {
         assert_eq!(c[1].1[3], 0, "a reservation maps nothing");
         assert_eq!(c[2], (SYS_MO_MAP, [shm.raw() as u64, 0, 0, 0, 0, 0]));
         let _ = shm.into_raw();
+    }
+}
+
+/// The io_ring, the ports and the calls through endpoints (`ring`, `port`,
+/// `ipc`), as shipped, over the same fake kernel and over a ring page on the
+/// heap.
+#[cfg(test)]
+mod rings_ports_calls {
+    use super::*;
+    use azos_abi::call_error::{IoError, IpcError, PortError, RingError};
+    use azos_abi::cap::{targets, Cap, CapError, CapHandle, CapRef, CapTarget};
+    use azos_abi::invoke::{DOMAIN_CREATE_ENDPOINT, DOMAIN_CREATE_PORT, PORT_BIND, PORT_DESTROY};
+    use azos_abi::syscall_nr::*;
+    use ring::{Buf, Ring, CALL_WINDOW, CALL_WORDS, CQ_ENTRIES, CQ_TAIL, DATA, DATA_SIZE, IO_RING_VERSION, SQ_ENTRIES, SQ_SIZE, VERSION};
+
+    fn word<T: CapTarget>(slot: u16) -> u32 {
+        CapHandle::pack(T::TYPE, 3, slot).as_raw()
+    }
+
+    fn kernel(answers: &[isize]) {
+        K.with(|k| *k.borrow_mut() = Kernel { answers: answers.iter().copied().collect(), ..Kernel::default() });
+    }
+
+    fn set(f: impl FnOnce(&mut Kernel)) {
+        K.with(|k| f(&mut k.borrow_mut()));
+    }
+
+    fn calls() -> Vec<Call> {
+        K.with(|k| core::mem::take(&mut k.borrow_mut().calls))
+    }
+
+    fn closed() -> Vec<u32> {
+        K.with(|k| core::mem::take(&mut k.borrow_mut().closed))
+    }
+
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+
+    fn page(version: u32) -> Box<Page> {
+        let mut p = Box::new(Page([0; 4096]));
+        p.0[VERSION..VERSION + 4].copy_from_slice(&version.to_ne_bytes());
+        p
+    }
+
+    fn ring_over(p: &mut Page) -> Ring {
+        let cap = Cap::<targets::IoRing>::from_raw(word::<targets::IoRing>(1)).unwrap();
+        Ring::adopt(cap, p.0.as_mut_ptr() as usize).expect("this layout")
+    }
+
+    /// The entry at SQ index `i`, as the kernel's `SqEntry` lays it out:
+    /// `opcode`/`flags` at 0/2, `param0..2` at 4/8/12, `addr`/`reg` at
+    /// 16/18, the tag at 24.
+    fn entry(p: &Page, i: usize) -> (u16, u16, u32, u32, u32, u16, u16, u64) {
+        let b = &p.0[SQ_ENTRIES + i * 32..SQ_ENTRIES + (i + 1) * 32];
+        let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        (u16_at(0), u16_at(2), u32_at(4), u32_at(8), u32_at(12), u16_at(16), u16_at(18),
+         u64::from_le_bytes(b[24..32].try_into().unwrap()))
+    }
+
+    fn word_at(p: &Page, at: usize) -> u64 {
+        u64::from_ne_bytes(p.0[at..at + 8].try_into().unwrap())
+    }
+
+    /// Publish a completion at CQ index `i`, as the kernel writes it.
+    fn complete(p: &mut Page, i: usize, tag: u64, result: i32, flags: u32) {
+        let c = CQ_ENTRIES + i * 16;
+        p.0[c..c + 8].copy_from_slice(&tag.to_ne_bytes());
+        p.0[c + 8..c + 12].copy_from_slice(&result.to_ne_bytes());
+        p.0[c + 12..c + 16].copy_from_slice(&flags.to_ne_bytes());
+        p.0[CQ_TAIL..CQ_TAIL + 4].copy_from_slice(&(i as u32 + 1).to_ne_bytes());
+    }
+
+    /// **A completion carries the tag its entry was queued with**, whatever
+    /// its place in the CQ; its word decodes to a count or to the entry's
+    /// error, and the refusal flag reads back.
+    ///
+    /// **Canary** `cqe-tag-mismatch-canary`: the tag is the completion's
+    /// index in the CQ, so the tags read 0 and 1 and the asserts fail.
+    #[test]
+    fn a_completion_carries_the_tag_its_entry_was_queued_with() {
+        let mut p = page(IO_RING_VERSION);
+        let r = ring_over(&mut p);
+        complete(&mut p, 0, 0x51, 7, CQE_F_QUEUED);
+        complete(&mut p, 1, 0x52, -11, CQE_F_REFUSED);
+        assert_eq!(r.ready(), 2);
+        let a = r.pop().expect("one");
+        assert_eq!((a.tag(), a.result(), a.queued(), a.refused()), (0x51, Ok(7), true, false));
+        let b = r.pop().expect("two");
+        assert_eq!((b.tag(), b.result(), b.refused()), (0x52, Err(IoError::Again), true));
+        assert!(r.pop().is_none());
+        drop(r);
+        assert_eq!(closed(), vec![word::<targets::IoRing>(1)], "the dropped ring closes its handle once");
+    }
+
+    use ring::{CQE_F_QUEUED, CQE_F_REFUSED, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_CALL, OP_NET_RECV, OP_NOP, OP_TIMER, SQE_F_FIXED};
+
+    /// The setup maps the page the kernel wrote and checks its layout; a page
+    /// of another layout, or an address that is no page, is refused and the
+    /// handle closed; a refused setup holds nothing.
+    #[test]
+    fn a_setup_checks_the_page_and_closes_what_it_refuses() {
+        let mut p = page(IO_RING_VERSION);
+        let w = word::<targets::IoRing>(2);
+        kernel(&[w as isize]);
+        set(|k| k.ring_va = p.0.as_mut_ptr() as u64);
+        let r = ring::setup().expect("this layout");
+        assert_eq!((r.cap().raw(), r.data() as usize), (w, p.0.as_ptr() as usize + DATA));
+        assert_eq!(calls()[0].0, SYS_RING_SETUP);
+        drop(r);
+        assert_eq!(closed(), vec![w]);
+
+        let mut old = page(2);
+        kernel(&[w as isize]);
+        set(|k| k.ring_va = old.0.as_mut_ptr() as u64);
+        assert_eq!(ring::setup().err(), Some(RingError::Abi));
+        assert_eq!(closed(), vec![w], "the handle of a ring it cannot read is closed");
+        for va in [0u64, 4100] {
+            kernel(&[w as isize]);
+            set(|k| k.ring_va = va);
+            assert_eq!(ring::setup().err(), Some(RingError::Fault));
+            assert_eq!(closed(), vec![w]);
+        }
+        kernel(&[-12]);
+        assert_eq!(ring::setup().err(), Some(RingError::NoMemory));
+        assert!(closed().is_empty());
+    }
+
+    /// `enter` is the one trap of a batch: how many completed, or `Full`; the
+    /// destroy closes once and the drop does not close again.
+    #[test]
+    fn enter_answers_the_count_and_destroy_closes_once() {
+        let mut p = page(IO_RING_VERSION);
+        let r = ring_over(&mut p);
+        kernel(&[3, -16, -9, 0]);
+        assert_eq!(ring::enter(&r), Ok(3));
+        assert_eq!(ring::enter(&r), Err(RingError::Full));
+        let Err((e, r)) = ring::destroy(r) else { panic!("refused") };
+        assert_eq!(e, RingError::Closed, "a refused destroy hands the ring back");
+        assert!(ring::destroy(r).is_ok());
+        let c = calls();
+        let w = word::<targets::IoRing>(1) as u64;
+        assert_eq!((c[0].0, c[0].1[0]), (SYS_RING_ENTER, w));
+        assert_eq!((c[3].0, c[3].1[0]), (SYS_CAP_CLOSE, w));
+        assert!(closed().is_empty(), "closed by the call, not again by a drop");
+    }
+
+    /// The builders lay their entries out as the kernel reads them: a timer's
+    /// deadline in `param0`/`param1`, a fixed buffer's slot in `reg` with
+    /// `SQE_F_FIXED`, a data window in `param1`/`param2`, a registration's
+    /// slot in `reg`. **Canary:** write the slot into `addr`: the `reg` lines
+    /// go red.
+    #[test]
+    fn the_builders_lay_entries_out_as_the_kernel_reads_them() {
+        let mut p = page(IO_RING_VERSION);
+        let r = ring_over(&mut p);
+        let sock = CapRef::<targets::Socket>::from_raw(word::<targets::Socket>(8)).unwrap();
+        let shm = CapRef::<targets::Shm>::from_raw(word::<targets::Shm>(3)).unwrap();
+        assert!(r.nop(1));
+        assert!(r.timer(0x1_0000_0002, 2));
+        assert!(r.register(shm, 100, 512, 2, 3));
+        assert!(r.recv(sock, Buf::Fixed { slot: 2, off: 8, len: 64 }, 4));
+        assert!(r.recv(sock, Buf::Data { off: 16, len: 32 }, 5));
+        assert!(r.unregister(2, 6));
+        assert_eq!(entry(&p, 0), (OP_NOP, 0, 0, 0, 0, 0, 0, 1));
+        assert_eq!(entry(&p, 1), (OP_TIMER, 0, 2, 1, 0, 0, 0, 2));
+        assert_eq!(entry(&p, 2), (OP_BUF_REGISTER, 0, shm.raw(), 100, 512, 0, 2, 3));
+        assert_eq!(entry(&p, 3), (OP_NET_RECV, SQE_F_FIXED, sock.raw(), 8, 64, 0, 2, 4));
+        assert_eq!(entry(&p, 4), (OP_NET_RECV, 0, sock.raw(), 16, 32, 0, 0, 5));
+        assert_eq!(entry(&p, 5), (OP_BUF_UNREGISTER, 0, 0, 0, 0, 0, 2, 6));
+        let _ = r.cap();
+    }
+
+    /// A call entry names the endpoint in `param0`, the window and the word
+    /// count in `param1`/`param2`, and puts the request words in the window,
+    /// where `reply` reads the answer back. **Canary:** swap the count and
+    /// the offset: the entry line goes red.
+    #[test]
+    fn a_call_entry_names_its_window_and_its_words() {
+        let mut p = page(IO_RING_VERSION);
+        let r = ring_over(&mut p);
+        let ep = CapRef::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(4)).unwrap();
+        assert!(r.call(ep, 128, &[0xAB_0001_0001, 30], 5));
+        assert_eq!(entry(&p, 0), (OP_CALL, 0, ep.raw(), 128, 2, 0, 0, 5));
+        assert_eq!((word_at(&p, DATA + 128), word_at(&p, DATA + 136)), (0xAB_0001_0001, 30));
+        p.0[DATA + 136..DATA + 144].copy_from_slice(&9u64.to_ne_bytes());
+        assert_eq!(r.reply(128)[..2], [0xAB_0001_0001, 9]);
+    }
+
+    /// No word, too many, a misaligned window or one past the buffer: refused,
+    /// nothing queued.
+    #[test]
+    fn a_call_that_does_not_fit_its_window_is_not_queued() {
+        let mut p = page(IO_RING_VERSION);
+        let r = ring_over(&mut p);
+        let ep = CapRef::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(4)).unwrap();
+        let last = (DATA_SIZE - CALL_WINDOW) as u32;
+        assert!(!r.call(ep, 0, &[], 0));
+        assert!(!r.call(ep, 0, &[0; CALL_WORDS + 1], 0));
+        assert!(!r.call(ep, 4, &[1], 0));
+        assert!(!r.call(ep, last + 8, &[1], 0));
+        assert_eq!(p.0[4..8], [0; 4], "sq_tail moved");
+        assert!(r.call(ep, last, &[1; CALL_WORDS], 0));
+    }
+
+    /// `room` counts the SQ entries a builder may still fill; a full SQ takes
+    /// none. **Canary:** answer `SQ_SIZE` always: the full-SQ line goes red.
+    #[test]
+    fn room_counts_what_the_kernel_has_not_consumed() {
+        let mut p = page(IO_RING_VERSION);
+        let r = ring_over(&mut p);
+        assert_eq!(r.room(), SQ_SIZE);
+        assert!(r.nop(0));
+        assert_eq!(r.room(), SQ_SIZE - 1);
+        for _ in 1..SQ_SIZE {
+            assert!(r.nop(0));
+        }
+        assert_eq!(r.room(), 0, "a full SQ has room");
+        assert!(!r.nop(0));
+    }
+
+    /// A port is created on the caller's Domain; each source binds with its
+    /// type, its handle and the key; an unbind of nothing is `NoSource`; a
+    /// refused bind of calls is `NotServer`.
+    #[test]
+    fn a_port_binds_its_sources_by_type_handle_and_key() {
+        let pw = word::<targets::Port>(5);
+        kernel(&[pw as isize, 0, 0, 0, -1, -2, 0]);
+        let port = port::create().expect("created");
+        let ep = CapRef::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(6)).unwrap();
+        let dom = CapRef::<targets::Domain>::from_raw(word::<targets::Domain>(7)).unwrap();
+        assert_eq!(port::bind(&port, port::Source::Calls(ep), 11), Ok(()));
+        assert_eq!(port::bind(&port, port::Source::Timer { deadline_ns: 99 }, 12), Ok(()));
+        assert_eq!(port::bind(&port, port::Source::Domain(dom), 13), Ok(()));
+        assert_eq!(port::bind(&port, port::Source::Calls(ep), 14), Err(PortError::NotServer));
+        assert_eq!(port::unbind(&port, port::Kind::Timer, 12), Err(PortError::NoSource));
+        assert_eq!(port::destroy(&port), Ok(()));
+        let c = calls();
+        assert_eq!(c[0].1[1], DOMAIN_CREATE_PORT as u64);
+        assert_eq!(c[1].1, [pw as u64, PORT_BIND as u64, PORT_SRC_CALLS, ep.raw() as u64, 11, 0]);
+        assert_eq!(c[2].1, [pw as u64, PORT_BIND as u64, PORT_SRC_TIMER, 99, 12, 0]);
+        assert_eq!(c[3].1, [pw as u64, PORT_BIND as u64, PORT_SRC_DOMAIN, dom.raw() as u64, 13, 0]);
+        assert_eq!(c[5].1[2], PORT_SRC_TIMER | PORT_BIND_F_REMOVE);
+        assert_eq!(c[6].1[1], PORT_DESTROY as u64);
+        assert!(closed().is_empty(), "a destroy keeps the word");
+        drop(port);
+        assert_eq!(closed(), vec![pw]);
+    }
+
+    /// A wait past its deadline and an empty poll are no event, not an error;
+    /// the port's refusals come back named.
+    #[test]
+    fn nothing_ready_is_none_and_a_refusal_is_named() {
+        let port = Cap::<targets::Port>::from_raw(word::<targets::Port>(1)).unwrap();
+        kernel(&[0, 16, -11, 16, -202, -24]);
+        assert_eq!(port::wait(&port, 5).map(|e| e.is_some()), Ok(false));
+        assert_eq!(port::wait(&port, u64::MAX).map(|e| e.is_some()), Ok(true));
+        assert_eq!(port::poll(&port).map(|e| e.is_some()), Ok(false));
+        assert_eq!(port::poll(&port).map(|e| e.is_some()), Ok(true));
+        assert_eq!(port::wait(&port, 0).err(), Some(PortError::Cap(CapError::Stale)));
+        assert_eq!(port::wait(&port, 0).err(), Some(PortError::Cap(CapError::NoSpace)));
+        let c = calls();
+        assert_eq!((c[0].0, c[0].1[0], c[0].1[2]), (SYS_PORT_WAIT, port.raw() as u64, 5));
+        let _ = port.into_raw();
+    }
+
+    /// The register-form call: the reply's four words, or the refusal named;
+    /// the endpoint creation is an op of the caller's Domain.
+    #[test]
+    fn a_register_call_answers_the_reply_words() {
+        let ew = word::<targets::Endpoint>(2);
+        kernel(&[ew as isize, 42, -1, -211]);
+        set(|k| k.regs = (0, [7, 8, 9, 0], 0));
+        let ep = ipc::create_endpoint().expect("created");
+        assert_eq!(ipc::call(ep.as_ref(), [41, 0, 0, 0]), Ok([42, 7, 8, 9]));
+        assert_eq!(ipc::call(ep.as_ref(), [41, 0, 0, 0]), Err(IpcError::Refused));
+        assert_eq!(ipc::call(ep.as_ref(), [41, 0, 0, 0]), Err(IpcError::PeerDied));
+        let c = calls();
+        assert_eq!(c[0].1[1], DOMAIN_CREATE_ENDPOINT as u64);
+        assert_eq!(c[1], (SYS_IPC_CALL, [ew as u64, 0, 41, 0, 0, 0]));
+        drop(ep);
+        assert_eq!(closed(), vec![ew]);
+    }
+
+    /// A move that fails hands the handle back; one that succeeds gives the
+    /// word up: neither closes it.
+    #[test]
+    fn a_failed_move_hands_the_handle_back() {
+        let ep = CapRef::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(2)).unwrap();
+        let shm = Cap::<targets::Shm>::from_raw(word::<targets::Shm>(9)).unwrap();
+        kernel(&[-1, 0]);
+        let (e, back) = ipc::call_moving(ep, [1, 0, 0, 0], shm).expect_err("refused");
+        assert_eq!((e, back.raw()), (IpcError::Refused, word::<targets::Shm>(9)));
+        assert!(ipc::call_moving(ep, [1, 0, 0, 0], back).is_ok());
+        assert!(closed().is_empty());
+        assert_eq!(calls()[1].0, SYS_IPC_CALL);
+    }
+
+    /// The replies: `-2` is `Over` (the exchange is gone), `-3` `NotHolder`;
+    /// a reply-and-accept that delivered and found nothing is `Ok(None)`; an
+    /// accept with nothing is `None`.
+    #[test]
+    fn the_replies_name_a_call_that_is_over_or_not_held() {
+        kernel(&[0, -2, 0x40, -1, -3, -1, 0x41]);
+        set(|k| k.regs = (77, [1, 2, 3, 4], 0));
+        assert_eq!(ipc::reply(0x40, [1, 0, 0, 0]), Ok(()));
+        assert_eq!(ipc::reply(0x40, [1, 0, 0, 0]), Err(IpcError::Over));
+        let next = ipc::reply_accept(0x40, [1, 0, 0, 0]).expect("delivered").expect("a request");
+        assert_eq!((next.handle, next.caller_tid, next.words, next.delivered), (0x40, 77, [1, 2, 3, 4], true));
+        assert_eq!(ipc::reply_accept(0x40, [1, 0, 0, 0]).map(|r| r.is_none()), Ok(true));
+        assert_eq!(ipc::reply_accept(0x40, [1, 0, 0, 0]).err(), Some(IpcError::NotHolder));
+        assert!(ipc::accept().is_none());
+        set(|k| k.regs = (FAST_ACCEPT_SENTINEL, [0; 4], 0));
+        let r = ipc::accept().expect("a handle");
+        assert_eq!((r.handle, r.slot, r.delivered), (0x41, 1, false));
+    }
+
+    /// The descriptor-form accept: `-1` (nothing in the blocking wait) and
+    /// `-EAGAIN` (nothing queued, polling) are no call, not errors.
+    #[test]
+    fn a_descriptor_accept_of_nothing_is_none() {
+        kernel(&[5, -1, -11, -14, 0, -2]);
+        let mut m = MsgDesc::default();
+        assert_eq!(ipc::accept_msg(&mut m), Ok(Some(5)));
+        assert_eq!(ipc::accept_msg(&mut m), Ok(None));
+        assert_eq!(ipc::accept_msg_poll(&mut m), Ok(None));
+        assert_eq!(ipc::accept_msg_poll(&mut m), Err(IpcError::Fault));
+        assert_eq!(ipc::reply_msg(5, &m), Ok(()));
+        assert_eq!(ipc::reply_delegate(5, 3), Err(IpcError::Over));
+        let c = calls();
+        assert_eq!(c[2].1[1], IPC_ACCEPT_F_POLL);
+        assert_eq!(c[5], (SYS_IPC_REPLY_DELEGATE, [5, 3, 0, 0, 0, 0]));
     }
 }

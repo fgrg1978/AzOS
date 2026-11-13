@@ -156,7 +156,8 @@ Source: `crates/core/libsys/src/utest.rs`, `crates/core/libsys-macros/src/lib.rs
 ## libsys
 
 Source: `crates/core/libsys/src/lib.rs`, `crates/core/libsys/src/dev.rs`,
-`crates/core/libsys/src/ioring.rs`, `crates/core/libsys/src/pipe.rs`,
+`crates/core/libsys/src/ring.rs`, `crates/core/libsys/src/port.rs`,
+`crates/core/libsys/src/ipc.rs`, `crates/core/libsys/src/pipe.rs`,
 `crates/core/libsys/src/pure.rs`, `crates/core/abi/src/syscall_nr.rs`.
 
 `azos_libsys` is the `#![no_std]` wrapper around the kernel's trap ABI. Every
@@ -170,26 +171,26 @@ programs enter at `_azos_entry`, which aligns the stack and calls `_start`.
 | Family | Functions (all in `azos_libsys`) |
 |---|---|
 | Process and thread | `exit`, `getpid`, `yield_now`, `spawn_ex`, `domain_alert`, `domain_child_cap`, `wait_status`, `waitpid`, `thread_create`, `thread_exit`, `futex_wait`, `futex_wake`, `task_subreaper` |
-| Typed (`Result<_, E>` with the call family's error, `azos_abi::call_error`) | `domain::{spawn, stop, wait, pledge, filter, exit_stat}` (`Spawned` holds the child's `Cap<Domain>`), `time::{sleep_until, sleep_for}`, `sched::{schedule, qos}`, `caps::{lookup, lookup_endpoint, derive, derive_with, revoke, info, close}`, `mem::{map_anon, unmap_anon, protect, create, map}`; `pledge` and `filter` are one way |
+| Typed (`Result<_, E>` with the call family's error, `azos_abi::call_error`) | `domain::{spawn, stop, wait, pledge, filter, exit_stat}` (`Spawned` holds the child's `Cap<Domain>`), `time::{sleep_until, sleep_for}`, `sched::{schedule, qos}`, `caps::{lookup, lookup_endpoint, derive, derive_with, revoke, info, close}`, `mem::{map_anon, unmap_anon, protect, create, map}`, `ipc::{create_endpoint, call, call_moving, call_sharing, call_msg, accept, reply, reply_accept, accept_msg, accept_msg_poll, reply_msg, reply_delegate}`, `port::{create, bind, unbind, poll, wait, destroy}` (a port is a `Cap<Port>`, destroyed on drop), `ring::{setup, enter, destroy}` (`Ring` closes on drop; its entry builders and `pop` trap nothing); `pledge` and `filter` are one way |
 | Time | `vdso_now_ns`, `vdso_uptime_ms`, `clock_now`, `sleep` |
 | vDSO and ABI | `vdso_hwcap`, `vdso_hwcap2`, `vdso_task_map`, `vdso_task_counters`, `vdso_sensor_read`, `abi_matches` |
 | Startup block | `startup_init`, `argc`, `arg`, `getenv`, `env_at`, `cwd`, `fd_get`, `dup`, `dup2`, `fd_install` |
 | Memory | `mmap`, `munmap`, `shm_create_typed`, `shm_map_typed`, `shm_release_typed`, `shm_acquire_typed`, `shm_end_drop_typed` |
 | Capabilities | `cap_info`, `cap_lookup`, `cap_derive`, `endpoint_derive`, `close_typed`; `Cap`, `CapRef`, `CapInfo`, `ty`, `targets` |
-| IPC | `invoke`, `invoke_desc`, `ipc_call_v2`, `ipc_accept_v2`, `ipc_reply_v2`, `ipc_reply_delegate`, `fast_ipc_call_ep`, `fast_ipc_accept`, `fast_ipc_reply`, `fast_ipc_reply_accept` |
-| Ports | `port_create_typed`, `endpoint_create_typed`, `port_bind_typed`, `port_bind_timer`, `port_bind_pressure`, `port_unbind_typed`, `port_wait_typed`, `port_wait_until_typed`, `port_poll_typed`, `port_destroy_typed` |
+| IPC | `invoke`, `invoke_desc`; the calls through endpoints are the typed `ipc` module's |
 | Files | `root_dir`, `open_at`, `open_root`, `read`, `write`, `file_read_typed`, `file_write_typed`, `stat`, `statfs`, `readdir`, `mkdir`, `unlink`, `rmdir`, `rename`, `truncate`, `fsync_typed`, `close`, `console_write`, `print`, `println` |
 | Sockets | `socket_typed`, `connect_typed`, `send_typed`, `recv_typed`, `bind_typed`, `listen_typed`, `accept_typed`, `sendto_typed`, `recvfrom_typed`, `mcast_join_typed`, `mcast_leave_typed` |
 | Devices | `mmio_map`, `irq_bind`, `irq_ack` |
 | Foreign ABI | `foreign_entry`, `foreign_resume`, `foreign_fork` (for a ring-3 runtime that hosts another system-call ABI) |
-| Rings | `ioring_create_typed`, `ioring_submit_typed`, `ioring_destroy_typed`; `ioring::Ring` is the ring-3 producer and consumer over the ring page |
 
 Modules:
 
 | Module | What |
 |---|---|
 | `dev` | Clients of the interfaces the kernel hosts and of driver endpoints (`azos_devif`). `dev::lookup(key, badge)` finds the endpoint capability the task's row grants. `Ep` is the v2 call and `Regs` the register form (`SYS_IPC_CALL`, four words each way) for an interface declared `words = 4`. Helpers such as `entropy_read`, `link_statics_read` and `sensor_read` wrap one interface. |
-| `ioring` | Ring-3 view of an io_ring page: SQEs, CQEs and the opcodes. It never enters the kernel, so every system call a program makes is a visible `sys::NAME(..)` call. |
+| `ring` | The io_ring: `setup`, `enter` and `destroy` are the traps; the `Ring`'s entry builders (`nop`, `timer`, `read`, `write`, `send`, `recv`, `block`, `register`, `call`) and `pop` work on the shared page and enter nothing, so every system call a program makes is a visible `sys::ring::NAME(..)` call. A `Cqe` carries its tag, its result as `Result<u32, IoError>` and its flags. |
+| `port` | Event ports: a `Cap<Port>` gathers calls, rings, timers, doorbells, a child Domain's end and memory pressure (`Source`); `wait` and `poll` answer `Option<Event>`. |
+| `ipc` | Calls through endpoints: the register form (`call`, `accept`, `reply`, `reply_accept`) and the descriptor form (`call_msg`, `accept_msg`, `reply_msg`, `reply_delegate`), failures as `IpcError`. |
 | `pipe` | The process's half of a POSIX-style pipe: a `Cap<Shm>` region with a byte ring (`azos_bytepipe`), with the futex as the doorbell. |
 | `utest` | The test harness of user code (above). |
 | `hwcap` | The bits of the vDSO hardware-capability word, per ISA. |
@@ -312,11 +313,11 @@ endpoint its topology row grants (`READ` on `endpoint.<name>`, the right to serv
 `buzz_drv` serves `Buzzer`, `ina_drv` serves `PowerMon`, `gpio_drv` serves the
 device-power interface. The sequence:
 
-1. **Accept.** `ipc_accept_v2(&mut req)` blocks until a call arrives on the endpoint.
+1. **Accept.** `ipc::accept_msg(&mut req)` blocks until a call arrives on the endpoint.
 2. **Dispatch.** The generated `<Name>Idl::dispatch(&mut server, &req, &mut rep)` decodes
    the op, calls the driver's implementation of the interface and encodes the answer.
    A server that answers only some op classes reads them from the call's badge.
-3. **Reply.** `ipc_reply_v2(call, &rep)` sends the answer.
+3. **Reply.** `ipc::reply_msg(call, &rep)` sends the answer.
 4. **Power.** The driver is a device with a power state. `azos_libsys::dev::power::runtime`
    holds the runtime power core (`RuntimePm`, `PmDevice`, `PmServer`); a second thread
    made with `thread_create` accepts `DevicePower` calls on its own endpoint.

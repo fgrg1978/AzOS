@@ -1797,10 +1797,14 @@ fn ring_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     // The capability is SHARED with the server in this call (a MOVE would take
     // this side's mapping with it, D4/L6): this side keeps its mapping, which
     // is what the futex key is resolved from.
-    match sys::fast_ipc_call_ep_sharing(peer as u32, [RING_SETUP, 0, 0, 0], cap as u32) {
-        Some(r) if r[0] == RING_SETUP + 1 => {}
-        Some(r) => { fail_line(abi, b"ring setup refused by peer", r[0] as i64); return; }
-        None => { fail_line(abi, b"ring setup call", -1); return; }
+    let (Some(ep), Some(shm)) = (sys::CapRef::<sys::targets::Endpoint>::from_raw(peer as u32), sys::CapRef::<sys::targets::Shm>::from_raw(cap as u32)) else {
+        fail_line(abi, b"ring setup call", -1);
+        return;
+    };
+    match sys::ipc::call_sharing(ep, [RING_SETUP, 0, 0, 0], shm) {
+        Ok(r) if r[0] == RING_SETUP + 1 => {}
+        Ok(r) => { fail_line(abi, b"ring setup refused by peer", r[0] as i64); return; }
+        Err(e) => { fail_line(abi, b"ring setup call", -(e.errno() as i64)); return; }
     }
 
     let mut st = sys::RingStats::default();
@@ -1987,10 +1991,14 @@ fn frame_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     let va = sys::shm_map_typed(cap as u32);
     if va <= 0 { fail_line(abi, b"frame shm_map", va as i64); return; }
     let r = sys::SpscBytes { base: va as usize, cap: FRAME_RING_SLOTS, slot_bytes: FRAME_SLOT_BYTES };
-    match sys::fast_ipc_call_ep_sharing(peer as u32, [FRAME_SETUP, N_FRAMES, 0, 0], cap as u32) {
-        Some(w) if w[0] == FRAME_SETUP + 1 => {}
-        Some(w) => { fail_line(abi, b"frame setup refused by peer", w[0] as i64); return; }
-        None => { fail_line(abi, b"frame setup call", -1); return; }
+    let (Some(ep), Some(shm)) = (sys::CapRef::<sys::targets::Endpoint>::from_raw(peer as u32), sys::CapRef::<sys::targets::Shm>::from_raw(cap as u32)) else {
+        fail_line(abi, b"frame setup call", -1);
+        return;
+    };
+    match sys::ipc::call_sharing(ep, [FRAME_SETUP, N_FRAMES, 0, 0], shm) {
+        Ok(w) if w[0] == FRAME_SETUP + 1 => {}
+        Ok(w) => { fail_line(abi, b"frame setup refused by peer", w[0] as i64); return; }
+        Err(e) => { fail_line(abi, b"frame setup call", -(e.errno() as i64)); return; }
     }
     let mut run = FrameRun::default();
     let t = batch(1, || {
@@ -2752,6 +2760,22 @@ fn label_n(prefix: &[u8], n: u32) -> ([u8; 32], usize) {
     (b, len)
 }
 
+/// The word a completion carried, for a `FAIL rc=` line: off the timed path.
+#[cfg(feature = "azos")]
+#[cold]
+#[inline(never)]
+fn cqe_word(c: &azos_libsys::ring::Cqe) -> i64 {
+    c.result().map_or_else(|e| -(e.errno() as i64), |v| v as i64)
+}
+
+/// The word a refused enter answered, for a `FAIL rc=` line: off the timed path.
+#[cfg(feature = "azos")]
+#[cold]
+#[inline(never)]
+fn ring_err_word(e: azos_libsys::call_error::RingError) -> i64 {
+    -(e.errno() as i64)
+}
+
 /// `ioring-batch`: N operations through one `SYS_RING_ENTER` against
 /// the same N operations as N syscalls. The Linux side drives real `io_uring`
 /// for the same three operations (`abi_linux::ioring_lanes`).
@@ -2775,29 +2799,22 @@ fn label_n(prefix: &[u8], n: u32) -> ([u8; 32], usize) {
 fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     use azos_libsys as sys;
 
-    let mut out = [0u8; 8];
-    let cap = sys::ioring_create_typed(&mut out);
-    if cap <= 0 {
-        abi.write(b"[VSBENCH] ioring-batch: FAIL rc=");
-        put_i(abi, cap as i64);
-        abi.write(b" (create)\n");
-        return;
-    }
-    let ring = match sys::ioring::Ring::open(cap as u32, out) {
+    let ring = match sys::ring::setup() {
         Ok(r) => r,
-        Err(_) => {
-            abi.write(b"[VSBENCH] ioring-batch: FAIL (ring page)\n");
-            let _ = sys::ioring_destroy_typed(cap as u32);
+        Err(e) => {
+            abi.write(b"[VSBENCH] ioring-batch: FAIL rc=");
+            put_i(abi, -(e.errno() as i64));
+            abi.write(b" (create)\n");
             return;
         }
     };
     // Drain and check: `want(i)` is the result entry `i` of a batch must carry.
-    let drain = |n: u32, want: &dyn Fn(u32) -> i32, bad: &mut u32, last: &mut i64| {
+    let drain = |n: u32, want: &dyn Fn(u32) -> u32, bad: &mut u32, last: &mut i64| {
         let mut i = 0;
-        while let Some((_, result, flags)) = ring.pop() {
-            if flags & sys::ioring::CQE_F_REFUSED != 0 || result != want(i) {
+        while let Some(c) = ring.pop() {
+            if c.refused() || c.result() != Ok(want(i)) {
                 *bad += 1;
-                *last = result as i64;
+                *last = cqe_word(&c);
             }
             i += 1;
         }
@@ -2834,13 +2851,16 @@ fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
             let t = batch(iters, || {
                 for i in 0..n {
                     let ok = match k {
-                        0 => ring.push(sys::ioring::OP_NOP, 0, 0, 0, i as u64),
-                        _ => ring.push(sys::ioring::OP_TIMER, 0, 0, 0, i as u64),
+                        0 => ring.nop(i as u64),
+                        _ => ring.timer(0, i as u64),
                     };
                     if !ok { bad += 1; }
                 }
-                let rc = sys::ioring_submit_typed(ring.cap);
-                if rc != n as isize { bad += 1; last = rc as i64; }
+                match sys::ring::enter(&ring) {
+                    Ok(c) if c == n => {}
+                    Ok(c) => { bad += 1; last = c as i64; }
+                    Err(e) => { bad += 1; last = ring_err_word(e); }
+                }
                 match k {
                     0 => drain(n, &|_| 0, &mut bad, &mut last),
                     _ => drain(n, &|_| 1, &mut bad, &mut last),
@@ -2863,8 +2883,6 @@ fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     abi.write(b" tmr=");
     put_u(abi, be[1] as u64);
     abi.write(b"\n");
-
-    let _ = sys::ioring_destroy_typed(ring.cap);
 }
 
 /// `ioring-idl xN`: N `Sensor::read` calls on the encoder's kernel-hosted
@@ -2889,14 +2907,12 @@ fn ioring_idl_lanes(abi: &impl Abi, floor_ns: u64) {
     let Some(ep) = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_ENCODER) else {
         return fail(b"(sensor endpoint lookup)", -2);
     };
-    let mut out = [0u8; 8];
-    let cap = sys::ioring_create_typed(&mut out);
-    let ring = match (cap > 0).then(|| sys::ioring::Ring::open(cap as u32, out)) {
-        Some(Ok(r)) => r,
-        _ => {
-            if cap > 0 { let _ = sys::ioring_destroy_typed(cap as u32); }
-            return fail(b"(ring)", cap as i64);
-        }
+    let Some(ep_ref) = sys::CapRef::<sys::targets::Endpoint>::from_raw(ep) else {
+        return fail(b"(sensor endpoint lookup)", -2);
+    };
+    let ring = match sys::ring::setup() {
+        Ok(r) => r,
+        Err(e) => return fail(b"(ring)", -(e.errno() as i64)),
     };
 
     let mut buf = [0u8; 32];
@@ -2908,22 +2924,25 @@ fn ioring_idl_lanes(abi: &impl Abi, floor_ns: u64) {
     let call_ns = ns_per_op(t_call, N_IORING_OPS);
 
     let hdr = sys::dev::header(SensorIdl::ID, SensorIdl::LEVEL, SensorIdl::OP_READ);
-    let win = |i: u32| i * sys::ioring::CALL_WINDOW as u32;
+    let win = |i: u32| i * sys::ring::CALL_WINDOW as u32;
     let mut be = 0u32;
     for &n in IORING_BATCHES.iter() {
         let iters = N_IORING_OPS / n as u64;
         let (mut bad, mut last) = (0u32, 0i64);
         let t = batch(iters, || {
             for i in 0..n {
-                if !ring.push_call(ep, win(i), &[hdr], i as u64) { bad += 1; }
+                if !ring.call(ep_ref, win(i), &[hdr], i as u64) { bad += 1; }
             }
-            let rc = sys::ioring_submit_typed(ring.cap);
-            if rc != n as isize { bad += 1; last = rc as i64; }
+            match sys::ring::enter(&ring) {
+                Ok(c) if c == n => {}
+                Ok(c) => { bad += 1; last = c as i64; }
+                Err(e) => { bad += 1; last = ring_err_word(e); }
+            }
             let mut got = 0;
-            while let Some((tag, result, flags)) = ring.pop() {
-                if result != 0 || flags & sys::ioring::CQE_F_REFUSED != 0 || ring.reply(win(tag as u32))[1] != outcome {
+            while let Some(c) = ring.pop() {
+                if c.result() != Ok(0) || c.refused() || ring.reply(win(c.tag() as u32))[1] != outcome {
                     bad += 1;
-                    last = result as i64;
+                    last = cqe_word(&c);
                 }
                 got += 1;
             }
@@ -2941,7 +2960,6 @@ fn ioring_idl_lanes(abi: &impl Abi, floor_ns: u64) {
     abi.write(b"[VSBENCH] ioring-idl break-even N against sensor-read-call (0 = never): ");
     put_u(abi, be as u64);
     abi.write(b"\n");
-    let _ = sys::ioring_destroy_typed(ring.cap);
 }
 
 /// Bytes one receive of the `ioring-recv` lanes asks for: `companion_client`'s
@@ -2993,14 +3011,15 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
         sys::close_typed(sock);
         return fail(b"(bind)", rb as i64);
     }
-    let mut out = [0u8; 8];
-    let cap = sys::ioring_create_typed(&mut out);
-    let ring = match (cap > 0).then(|| sys::ioring::Ring::open(cap as u32, out)) {
-        Some(Ok(r)) => r,
-        _ => {
+    let Some(sock_ref) = sys::CapRef::<sys::targets::Socket>::from_raw(sock) else {
+        sys::close_typed(sock);
+        return fail(b"(socket)", -1);
+    };
+    let ring = match sys::ring::setup() {
+        Ok(r) => r,
+        Err(e) => {
             sys::close_typed(sock);
-            if cap > 0 { let _ = sys::ioring_destroy_typed(cap as u32); }
-            return fail(b"(ring)", cap as i64);
+            return fail(b"(ring)", -(e.errno() as i64));
         }
     };
     // The registered buffer: one page of a MemObj this task maps, the first
@@ -3008,16 +3027,18 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
     let shm = sys::shm_create_typed(1, sys::SHM_RW);
     let va = if shm > 0 { sys::shm_map_typed(shm as u32) } else { shm };
     let registered = va > 0
-        && ring.push_register(shm as u32, 0, RECV_LANE_BYTES as u32, 0, 0xB0F)
-        && sys::ioring_submit_typed(ring.cap) == 1
-        && matches!(ring.pop(), Some((0xB0F, 0, 0)));
-    let cleanup = || {
-        let _ = sys::ioring_destroy_typed(ring.cap);
+        && sys::CapRef::<sys::targets::Shm>::from_raw(shm as u32)
+            .is_some_and(|s| ring.register(s, 0, RECV_LANE_BYTES as u32, 0, 0xB0F))
+        && sys::ring::enter(&ring) == Ok(1)
+        && ring.pop().is_some_and(|c| c.tag() == 0xB0F && c.result() == Ok(0) && !c.refused());
+    // The ring goes first: it holds a pin on the registered buffer.
+    let cleanup = |ring: sys::ring::Ring| {
+        drop(ring);
         sys::close_typed(sock);
         if shm > 0 { let _ = sys::shm_release_typed(shm as u32); }
     };
     if !registered {
-        cleanup();
+        cleanup(ring);
         return fail(b"(register)", if va > 0 { -1 } else { va as i64 });
     }
 
@@ -3028,7 +3049,7 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
         if sys::recv_typed(sock, &mut buf) != -11 { twin_bad += 1; }
     });
     if twin_bad != 0 {
-        cleanup();
+        cleanup(ring);
         return fail(b"twin", -1);
     }
     report(abi, b"recv-call       ", t_call, N_IORING_OPS, floor_ns);
@@ -3040,18 +3061,21 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
             let t = batch(iters, || {
                 for i in 0..n {
                     let ok = match k {
-                        0 => ring.push(sys::ioring::OP_NET_RECV, sock, 0, RECV_LANE_BYTES as u32, i as u64),
-                        _ => ring.push_fixed(sys::ioring::OP_NET_RECV, sock, 0, 0, RECV_LANE_BYTES as u32, 0, i as u64),
+                        0 => ring.recv(sock_ref, sys::ring::Buf::Data { off: 0, len: RECV_LANE_BYTES as u32 }, i as u64),
+                        _ => ring.recv(sock_ref, sys::ring::Buf::Fixed { slot: 0, off: 0, len: RECV_LANE_BYTES as u32 }, i as u64),
                     };
                     if !ok { bad += 1; }
                 }
-                let rc = sys::ioring_submit_typed(ring.cap);
-                if rc != n as isize { bad += 1; last = rc as i64; }
+                match sys::ring::enter(&ring) {
+                    Ok(c) if c == n => {}
+                    Ok(c) => { bad += 1; last = c as i64; }
+                    Err(e) => { bad += 1; last = ring_err_word(e); }
+                }
                 let mut got = 0;
-                while let Some((_, result, flags)) = ring.pop() {
-                    if flags & sys::ioring::CQE_F_REFUSED != 0 || result != -11 {
+                while let Some(c) = ring.pop() {
+                    if c.refused() || c.result() != Err(sys::call_error::IoError::Again) {
                         bad += 1;
-                        last = result as i64;
+                        last = cqe_word(&c);
                     }
                     got += 1;
                 }
@@ -3071,7 +3095,7 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
             report(abi, &label[..len], t, iters * n as u64, floor_ns);
         }
     }
-    cleanup();
+    cleanup(ring);
 }
 
 /// `sqpoll`: the same NOP entries with an SQ poller consuming the ring —
@@ -3094,33 +3118,26 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
 fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
     use azos_libsys as sys;
 
-    let mut out = [0u8; 8];
-    let cap = sys::ioring_create_typed(&mut out);
-    if cap <= 0 {
-        abi.write(b"[VSBENCH] sqpoll: FAIL rc=");
-        put_i(abi, cap as i64);
-        abi.write(b" (create)\n");
-        return;
-    }
-    let ring = match sys::ioring::Ring::open(cap as u32, out) {
+    let ring = match sys::ring::setup() {
         Ok(r) => r,
-        Err(_) => {
-            abi.write(b"[VSBENCH] sqpoll: FAIL (ring page)\n");
-            let _ = sys::ioring_destroy_typed(cap as u32);
+        Err(e) => {
+            abi.write(b"[VSBENCH] sqpoll: FAIL rc=");
+            put_i(abi, -(e.errno() as i64));
+            abi.write(b" (create)\n");
             return;
         }
     };
-    // One wake-up submit when the poller has parked (see `sys::ioring::Ring::needs_wakeup`).
+    // One wake-up submit when the poller has parked (see `sys::ring::Ring::needs_wakeup`).
     let kick = || -> bool {
         if ring.needs_wakeup() {
-            let _ = sys::ioring_submit_typed(ring.cap);
+            let _ = sys::ring::enter(&ring);
             return true;
         }
         false
     };
     let mut syscalls = 0u64;
     // Spin, then yield: see the lane doc for why a wait may yield.
-    let wait_one = |syscalls: &mut u64| -> Option<(u64, i32, u32)> {
+    let wait_one = |syscalls: &mut u64| -> Option<sys::ring::Cqe> {
         let mut spins = 0u32;
         loop {
             if let Some(c) = ring.pop() { return Some(c); }
@@ -3133,40 +3150,37 @@ fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
         }
     };
 
-    let _ = ring.push(sys::ioring::OP_SQPOLL_START, 0, 0, 0, 0);
-    let rc = sys::ioring_submit_typed(ring.cap);
+    let _ = ring.sqpoll_start(0);
+    let rc = sys::ring::enter(&ring);
     match ring.pop() {
-        Some((_, 0, 0)) if rc == 1 && ring.polled() => {}
-        Some((_, res, _)) => {
+        Some(c) if c.result() == Ok(0) && !c.refused() && rc == Ok(1) && ring.polled() => {}
+        Some(c) => {
             abi.write(b"[VSBENCH] sqpoll: off, START answered ");
-            put_i(abi, res as i64);
+            put_i(abi, cqe_word(&c));
             abi.write(b" (no sqpoll_idle_ms in the topology row, or refused on a one-hart machine)\n");
-            let _ = sys::ioring_destroy_typed(ring.cap);
             return;
         }
         None => {
             abi.write(b"[VSBENCH] sqpoll: FAIL rc=");
-            put_i(abi, rc as i64);
+            put_i(abi, rc.map_or_else(ring_err_word, |c| c as i64));
             abi.write(b" (START did not complete)\n");
-            let _ = sys::ioring_destroy_typed(ring.cap);
             return;
         }
     }
 
-    // The refusal, through the poller.
-    let _ = ring.push(sys::ioring::OP_FILE_READ, 0, 0, 16, 0x0F);
+    // The refusal, through the poller: a read of the word 0, which names no file.
+    let _ = ring.push_raw(sys::ring::OP_FILE_READ, 0, [0, 0, 16], 0, 0x0F);
     if kick() { syscalls += 1; }
     match wait_one(&mut syscalls) {
-        Some((0x0F, res, flags)) if flags & sys::ioring::CQE_F_REFUSED != 0 && res as isize == sys::file_read_typed(0, &mut [0u8; 16]) => {
+        Some(c) if c.tag() == 0x0F && c.refused() && cqe_word(&c) as isize == sys::file_read_typed(0, &mut [0u8; 16]) => {
             abi.write(b"[VSBENCH] sqpoll: forged Cap<File> read refused by the poller, rc=");
-            put_i(abi, res as i64);
+            put_i(abi, cqe_word(&c));
             abi.write(b" (the syscall's answer)\n");
         }
         other => {
             abi.write(b"[VSBENCH] sqpoll: FAIL rc=");
-            put_i(abi, other.map_or(-1, |c| c.1 as i64));
+            put_i(abi, other.as_ref().map_or(-1, cqe_word));
             abi.write(b" (the poller did not refuse a forged file read as the syscall does)\n");
-            let _ = sys::ioring_destroy_typed(ring.cap);
             return;
         }
     }
@@ -3177,13 +3191,13 @@ fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
         let before = syscalls;
         let t = batch(iters, || {
             for i in 0..n {
-                if !ring.push(sys::ioring::OP_NOP, 0, 0, 0, i as u64) { bad += 1; }
+                if !ring.nop(i as u64) { bad += 1; }
             }
             if kick() { syscalls += 1; }
             for _ in 0..n {
                 match wait_one(&mut syscalls) {
-                    Some((_, 0, 0)) => {}
-                    Some((_, res, _)) => { bad += 1; last = res as i64; }
+                    Some(c) if c.result() == Ok(0) && !c.refused() => {}
+                    Some(c) => { bad += 1; last = cqe_word(&c); }
                     None => { bad += 1; last = -110; }
                 }
             }
@@ -3206,10 +3220,9 @@ fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
     // Idle: past the 20 ms idle time the poller parks and says so on the page;
     // one kicked entry then costs one wake-up submit.
     let _ = sys::time::sleep_until(sys::vdso_now_ns().saturating_add(60_000_000));
-    let flags = unsafe { core::ptr::read_volatile((ring.va + sys::ioring::SQ_FLAGS) as *const u32) };
     abi.write(b"[VSBENCH] sqpoll: parked after idle = ");
-    abi.write(if flags & sys::ioring::SQ_F_NEED_WAKEUP != 0 { b"yes" } else { b"no" });
-    let _ = ring.push(sys::ioring::OP_NOP, 0, 0, 0, 0x77);
+    abi.write(if ring.needs_wakeup() { b"yes" } else { b"no" });
+    let _ = ring.nop(0x77);
     let t0 = bench_core::rdtime();
     let kicked = kick();
     let woke = wait_one(&mut syscalls);
@@ -3218,20 +3231,25 @@ fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
     abi.write(if kicked { b"yes" } else { b"no" });
     abi.write(b", parked-to-completion = ");
     put_u(abi, ticks_to_ns(dt));
-    abi.write(if matches!(woke, Some((0x77, 0, 0))) { b" ns\n" } else { b" ns FAIL rc=-1\n" });
+    abi.write(if woke.is_some_and(|c| c.tag() == 0x77 && c.result() == Ok(0) && !c.refused()) { b" ns\n" } else { b" ns FAIL rc=-1\n" });
 
-    // The poller may hold the ring mid-pass: a destroy then answers -EBADF.
-    let mut rc = sys::ioring_destroy_typed(ring.cap);
-    let mut tries = 0;
-    while rc != 0 && tries < 1000 {
+    // The poller may hold the ring mid-pass: a destroy then answers `Closed`
+    // and hands the ring back.
+    let mut ring = ring;
+    for _ in 0..1000 {
+        match sys::ring::destroy(ring) {
+            Ok(()) => return,
+            Err((_, back)) => ring = back,
+        }
         let _ = sys::yield_now();
-        rc = sys::ioring_destroy_typed(ring.cap);
-        tries += 1;
     }
-    if rc != 0 {
-        abi.write(b"[VSBENCH] sqpoll: FAIL rc=");
-        put_i(abi, rc as i64);
-        abi.write(b" (destroy)\n");
+    match sys::ring::destroy(ring) {
+        Ok(()) => {}
+        Err((e, _)) => {
+            abi.write(b"[VSBENCH] sqpoll: FAIL rc=");
+            put_i(abi, -(e.errno() as i64));
+            abi.write(b" (destroy)\n");
+        }
     }
 }
 

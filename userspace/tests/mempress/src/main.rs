@@ -114,24 +114,23 @@ unsafe fn check_page(base: usize, page: u64, f: fn(u64, usize) -> u64) -> Option
 
 /// The Domain's pressure, as its Port tells it.
 struct Pressure {
-    port: u32,
+    port: sys::Cap<sys::targets::Port>,
     level: u8,
     told: u64,
 }
 
 impl Pressure {
     fn bind() -> Self {
-        let port = sys::port_create_typed();
-        if port <= 0 || sys::port_bind_pressure(port as u32, 0) != 0 {
-            fail(b"FAIL no pressure port", &[(b"rc", port.unsigned_abs() as u64)]);
+        let port = sys::port::create().and_then(|p| sys::port::bind(&p, sys::port::Source::Pressure, 0).map(|()| p));
+        match port {
+            Ok(port) => Pressure { port, level: 0, told: 0 },
+            Err(e) => fail(b"FAIL no pressure port", &[(b"rc", e.errno() as u64)]),
         }
-        Pressure { port: port as u32, level: 0, told: 0 }
     }
 
     fn drain(&mut self) {
-        let mut ev = [0u8; sys::PORT_EVENT_BYTES];
-        while sys::port_poll_typed(self.port, &mut ev) == sys::PORT_EVENT_BYTES as isize {
-            if let Some(l) = sys::pressure_level(&ev) {
+        while let Ok(Some(ev)) = sys::port::poll(&self.port) {
+            if let Some(l) = sys::port::pressure_level(&ev) {
                 self.level = l;
                 self.told += 1;
                 say(b"event", &[(b"level", l as u64), (b"told", self.told)]);

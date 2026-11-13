@@ -197,11 +197,13 @@ impl Ipc for AzosAbi {
     /// property 108 never had and the reason this lane moved.
     #[inline(always)]
     fn round_trip(&self, peer: u64, val: u64) -> Result<u64, i64> {
-        // `fast_ipc_call_ep` collapses the kernel's error code into `None`; go
-        // one level down so a failure can be named rather than guessed.
-        match sys::fast_ipc_call_ep_full(peer as u32, [val, 0, 0, 0]) {
-            Some(r) => Ok(r[0]),
-            None => Err(-1),
+        // SAFETY: `peer` is the non-zero handle `spawn_peer` looked up.
+        let ep = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(peer as u32) };
+        // The error is not decoded here: a failed round trip is retried and
+        // never timed, and a decode would cost the timed path its frame.
+        match sys::ipc::call(ep, [val, 0, 0, 0]) {
+            Ok(r) => Ok(r[0]),
+            Err(_) => Err(-1),
         }
     }
 

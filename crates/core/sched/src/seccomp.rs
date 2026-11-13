@@ -489,11 +489,12 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             // lane binds.
             SYS_CAP_INFO,
             // `ipc-roundtrip-port`: the runtime on a port (`DOMAIN_CREATE_PORT`,
-            // `PORT_BIND`, `PORT_DESTROY`), its wait and its back-off.
-            SYS_PORT_WAIT, SYS_SLEEP_UNTIL,
+            // `PORT_BIND`), its wait and its back-off, and the close that
+            // destroys the port when the lane ends.
+            SYS_PORT_WAIT, SYS_SLEEP_UNTIL, SYS_CAP_CLOSE,
         ],
         audit: false,
-        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_UPTIME, DOMAIN_CREATE_PORT, PORT_BIND, PORT_DESTROY],
+        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_UPTIME, DOMAIN_CREATE_PORT, PORT_BIND],
         ifaces: NO_IFACES,
     },
     // Reflex stops a wheel (`speed`, 0) and turns or backs up (`drive`) on the
@@ -671,6 +672,9 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         syscalls: sys_nrs![
             SYS_EXIT, SYS_SLEEP_UNTIL, SYS_INVOKE, SYS_CAP_INFO,
             SYS_IPC_CALL, SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
+            // The pressure port is a held handle: closed if the program
+            // drops it.
+            SYS_CAP_CLOSE,
         ],
         audit: false,
         ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_MEMINFO, DOMAIN_CREATE_PORT, PORT_BIND, PORT_POLL],
@@ -770,6 +774,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_IPC_CALL,
             SYS_MO_CREATE, SYS_MO_MAP,
             SYS_PORT_WAIT,
+            // The interrupt port is a held handle: closed if the driver drops it.
+            SYS_CAP_CLOSE,
         ],
         audit: false,
         ops: inv_ops![LOG_CONSOLE_WRITE, MEMOBJ_ACQUIRE, DOMAIN_UPTIME, DOMAIN_MMIO_MAP, DEVICE_DMA_MAP, DOMAIN_CREATE_PORT, PORT_BIND, DEVICE_IRQ_ACK],

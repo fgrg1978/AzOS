@@ -66,33 +66,29 @@ const PATH_MAX: usize = tree::DIR_MAX + 1 + 12 + 1;
 struct Kernel {
     /// `(tid, handle, the port reports its end)`.
     held: [(u32, Option<sys::Cap<sys::targets::Domain>>, bool); MAX_COMPONENTS],
-    /// A port the children's ends are reported on (0: none, or no build that
+    /// A port the children's ends are reported on (none, or no build that
     /// reports them): the loop sleeps on it, so an exit is seen when it
     /// happens and not at the next poll.
-    port: u32,
+    port: Option<sys::Cap<sys::targets::Port>>,
     /// Children whose end the port was bound to report.
     watched: u32,
 }
 
 impl Kernel {
     const fn new() -> Self {
-        Self { held: [const { (0, None, false) }; MAX_COMPONENTS], port: 0, watched: 0 }
+        Self { held: [const { (0, None, false) }; MAX_COMPONENTS], port: None, watched: 0 }
     }
 
     /// Open the port the ends are reported on; without one the loop polls.
     fn open_port(&mut self) {
-        let p = sys::port_create_typed();
-        if p > 0 {
-            self.port = p as u32;
-        }
+        self.port = sys::port::create().ok();
     }
 
     /// Sleep until `until` (absolute, ns), or until a child's end is reported
     /// when any is watched.
     fn sleep_until(&mut self, until: u64) {
-        if self.port != 0 && self.watched != 0 {
-            let mut ev = [0u8; sys::PORT_EVENT_BYTES];
-            if sys::port_wait_until_typed(self.port, &mut ev, until) >= 0 {
+        if let (Some(port), true) = (&self.port, self.watched != 0) {
+            if sys::port::wait(port, until).is_ok() {
                 return;
             }
         }
@@ -104,7 +100,10 @@ impl Kernel {
     fn hold(&mut self, tid: u32, handle: Option<sys::Cap<sys::targets::Domain>>) {
         if let Some(handle) = handle {
             if let Some(slot) = self.held.iter_mut().find(|h| h.0 == 0) {
-                let watched = self.port != 0 && sys::port_bind_domain(self.port, handle.raw(), u64::from(tid)) == 0;
+                let watched = self
+                    .port
+                    .as_ref()
+                    .is_some_and(|p| sys::port::bind(p, sys::port::Source::Domain(handle.as_ref()), u64::from(tid)).is_ok());
                 *slot = (tid, Some(handle), watched);
                 self.watched += u32::from(watched);
             }

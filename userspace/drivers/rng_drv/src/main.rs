@@ -87,15 +87,14 @@ fn held(ty: azos_abi::cap::CapType, resource: u32) -> Option<u32> {
 /// taken before the wait is queued, not lost), then the bytes. `None`: no
 /// interrupt in time. The used ring is read only after an interrupt, so a
 /// line that does not deliver is a failure here, not a read that polls on.
-fn read(rng: &mut Rng<Window, Window>, port: u32, line: u32, out: &mut [u8; BUF_BYTES]) -> Option<usize> {
+fn read(rng: &mut Rng<Window, Window>, port: &sys::Cap<sys::targets::Port>, line: u32, out: &mut [u8; BUF_BYTES]) -> Option<usize> {
     rng.request(BUF_BYTES).ok()?;
     let deadline = sys::vdso_now_ns().saturating_add(ANSWER_NS);
     loop {
-        let mut ev = [0u8; sys::PORT_EVENT_BYTES];
-        if sys::port_wait_until_typed(port, &mut ev, deadline) <= 0 {
+        let Ok(Some(ev)) = sys::port::wait(port, deadline) else {
             return None;
-        }
-        if ev[8] != sys::PORT_EVENT_IRQ || u64::from_le_bytes(ev[..8].try_into().unwrap_or([0; 8])) != IRQ_KEY {
+        };
+        if ev.source_type != sys::PORT_EVENT_IRQ || ev.key != IRQ_KEY {
             continue;
         }
         // The device's cause first, so its line is low when the kernel's
@@ -144,11 +143,10 @@ pub extern "C" fn _start() -> ! {
         Ok(r) => r,
         Err(_) => fail(b"the device did not come up"),
     };
-    let port = sys::port_create_typed();
-    if port <= 0 || sys::irq_bind(line, port as u32, IRQ_KEY, sys::DEVICE_IRQ_CPU_ANY) < 0 {
-        fail(b"the line did not bind to a port");
-    }
-    let port = port as u32;
+    let port = match sys::port::create() {
+        Ok(p) if sys::irq_bind(line, p.raw(), IRQ_KEY, sys::DEVICE_IRQ_CPU_ANY) >= 0 => p,
+        _ => fail(b"the line did not bind to a port"),
+    };
     sys::println(b"[rngdrv] virtio-rng up: queue in a DMA object, line on a port");
     let period_ns = azos_limits::DRV_VIRTIO_RNG_FEED_S as u64 * 1_000_000_000;
     let mut buf = [0u8; BUF_BYTES];
@@ -159,7 +157,7 @@ pub extern "C" fn _start() -> ! {
             sys::println(b"[rngdrv] exiting with a request in the device");
             sys::exit(3);
         }
-        let Some(n) = read(&mut rng, port, line, &mut buf) else {
+        let Some(n) = read(&mut rng, &port, line, &mut buf) else {
             rng.stop();
             fail(b"no answer from the device")
         };

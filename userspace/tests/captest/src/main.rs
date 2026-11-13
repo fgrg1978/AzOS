@@ -110,13 +110,22 @@ impl abi_cases::Env for RingThree {
     }
     fn fast_call(&mut self, endpoint: usize, words: [usize; 4]) -> isize {
         let w = words.map(|v| v as u64);
-        match sys::fast_ipc_call_ep_status(endpoint as u32, w, sys::NO_CAP_TO_MOVE) {
+        // A typed handle is never CAP_NULL, so ring 3 refuses that word itself, with the kernel's answer.
+        if endpoint == 0 {
+            return -(sys::call_error::IpcError::Refused.errno() as isize);
+        }
+        // SAFETY: not zero (checked above); the case sends a forged word to see the kernel refuse it.
+        let ep = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(endpoint as u32) };
+        match sys::ipc::call(ep, w) {
             Ok(r) => r[0] as isize,
-            Err(e) => e,
+            Err(e) => -(e.errno() as isize),
         }
     }
     fn fast_reply(&mut self, handle: usize, words: [usize; 4]) -> isize {
-        sys::fast_ipc_reply(handle as u64, words.map(|v| v as u64))
+        match sys::ipc::reply(handle as u64, words.map(|v| v as u64)) {
+            Ok(()) => 0,
+            Err(e) => -(e.errno() as isize),
+        }
     }
     fn uptime(&mut self) -> usize {
         sys::uptime() as usize
@@ -440,8 +449,7 @@ fn stamped_fail(name: &[u8], what: &[u8], rc: isize) {
 
 /// A private io_ring for block entries (`OP_BLOCK_READ` / `OP_BLOCK_WRITE`).
 struct BlockRing {
-    cap: u32,
-    ring: sys::ioring::Ring,
+    ring: sys::ring::Ring,
     /// The `user_data` of the last entry pushed: each entry's own tag.
     tag: core::cell::Cell<u64>,
 }
@@ -451,18 +459,7 @@ const BLOCK_WAIT_MS: u64 = 2_000;
 
 impl BlockRing {
     fn open() -> Option<BlockRing> {
-        let mut out = [0u8; 8];
-        let cap = sys::ioring_create_typed(&mut out);
-        if cap <= 0 {
-            return None;
-        }
-        match sys::ioring::Ring::open(cap as u32, out) {
-            Ok(ring) => Some(BlockRing { cap: cap as u32, ring, tag: core::cell::Cell::new(0) }),
-            Err(_) => {
-                sys::ioring_destroy_typed(cap as u32);
-                None
-            }
-        }
+        sys::ring::setup().ok().map(|ring| BlockRing { ring, tag: core::cell::Cell::new(0) })
     }
 
     /// One entry: `len` bytes (whole sectors) of the partition the badge
@@ -487,17 +484,21 @@ impl BlockRing {
         }
         let tag = self.tag.get() + 1;
         self.tag.set(tag);
-        if !self.ring.push_block(write, badge, 0, len as u32, sector, tag) {
+        if !self.ring.block(write, badge, 0, len as u32, sector, tag) {
             return -1;
         }
-        let n = sys::ioring_submit_typed(self.cap);
-        if n < 0 {
-            return n;
+        if let Err(e) = sys::ring::enter(&self.ring) {
+            return -(e.errno() as isize);
         }
         let mut waited = 0;
         let result = loop {
             match self.ring.pop() {
-                Some((t, result, _)) if t == tag => break result,
+                Some(c) if c.tag() == tag => {
+                    break match c.result() {
+                        Ok(n) => n as isize,
+                        Err(e) => -(e.errno() as isize),
+                    }
+                }
                 // One entry is in flight at a time: any other is a stray.
                 Some(_) => return -4,
                 None if waited >= BLOCK_WAIT_MS => return -3,
@@ -507,8 +508,8 @@ impl BlockRing {
                 }
             }
         };
-        if result as isize != len as isize {
-            return result as isize;
+        if result != len as isize {
+            return result;
         }
         if !write {
             // SAFETY: as above.
@@ -518,7 +519,7 @@ impl BlockRing {
     }
 
     fn close(self) {
-        sys::ioring_destroy_typed(self.cap);
+        drop(self);
     }
 }
 
@@ -1372,19 +1373,23 @@ mod rtc {
 
 const IRQ_KEY: u64 = 0x1_2034;
 
+fn port_rc(r: &Result<sys::Cap<sys::targets::Port>, sys::call_error::PortError>) -> isize {
+    match r {
+        Ok(p) => p.raw() as isize,
+        Err(e) => -(e.errno() as isize),
+    }
+}
+
 /// Poll the port for up to `ms` (10 ms steps). The event's
 /// `(source type, source id, key)`, or `None` if nothing arrived.
-/// `port_wait_typed` is not the timeout: its own give-up is eight empty
+/// `port::wait` is not the timeout: its own give-up is eight empty
 /// blocks, not a clock this test controls.
 #[cfg(not(target_arch = "x86_64"))]
-fn poll_event(port: u32, ms: u64) -> Option<(u8, u32, u64)> {
-    let mut ev = [0u8; sys::PORT_EVENT_BYTES];
+fn poll_event(port: &sys::Cap<sys::targets::Port>, ms: u64) -> Option<(u8, u32, u64)> {
     let mut waited = 0;
     loop {
-        if sys::port_poll_typed(port, &mut ev) == sys::PORT_EVENT_BYTES as isize {
-            let key = u64::from_le_bytes([ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7]]);
-            let id = u32::from_le_bytes([ev[12], ev[13], ev[14], ev[15]]);
-            return Some((ev[8], id, key));
+        if let Ok(Some(ev)) = sys::port::poll(port) {
+            return Some((ev.source_type, ev.source_id, ev.key));
         }
         if waited >= ms {
             return None;
@@ -1455,10 +1460,10 @@ fn print_line_msg(msg: &[u8]) {
 #[cfg(target_arch = "x86_64")]
 fn irq_section() {
     sys::println(b"[CAPTEST] skip: irq delivery (x86_64: no interrupting device granted)");
-    let port = sys::port_create_typed();
-    report(b"irq: port_create_typed", port > 0, port);
-    if port > 0 {
-        absent_line(port as u32);
+    let port = sys::port::create();
+    report(b"irq: port_create_typed", port.is_ok(), port_rc(&port));
+    if let Ok(port) = &port {
+        absent_line(port);
     }
 }
 
@@ -1477,18 +1482,19 @@ fn irq_section() {
         None => -1,
     };
     report(b"irq: mmio_map(RTC, READ|WRITE) [writable]", va > 0, va);
-    let port = sys::port_create_typed();
-    report(b"irq: port_create_typed", port > 0, port);
-    if irq_cap <= 0 || va <= 0 || port <= 0 {
+    let port = sys::port::create();
+    report(b"irq: port_create_typed", port.is_ok(), port_rc(&port));
+    let Ok(port) = port else { return };
+    if irq_cap <= 0 || va <= 0 {
         return;
     }
-    let (va, port) = (va as usize, port as u32);
+    let va = va as usize;
     Line::new().s(b"[CAPTEST] irq: device ").s(rtc::NAME).s(b", line ").i(line as isize).flush();
     rtc::quiet(va);
 
     // Bound by an op of the line's own capability; the value is the CPU the
     // line was routed to.
-    let rc = sys::irq_bind(irq_cap as u32, port, IRQ_KEY, sys::DEVICE_IRQ_CPU_ANY);
+    let rc = sys::irq_bind(irq_cap as u32, port.raw(), IRQ_KEY, sys::DEVICE_IRQ_CPU_ANY);
     report(b"irq: irq_bind(RTC line, port) -> CPU", rc >= 0, rc);
     if rc < 0 {
         return;
@@ -1496,7 +1502,7 @@ fn irq_section() {
 
     // 1. First interrupt.
     report(b"irq: RTC alarm raised", rtc::fire(va), 0);
-    let first = poll_event(port, 2000);
+    let first = poll_event(&port, 2000);
     report(b"irq: first interrupt delivered to the port (RTC line, our key)",
            first == want, first.map(|e| e.1 as isize).unwrap_or(-1));
 
@@ -1505,7 +1511,7 @@ fn irq_section() {
     //    taken again at once and queue more events.
     let asserted = rtc::asserted(va);
     rtc::reassert(va);
-    let extra = poll_event(port, 100);
+    let extra = poll_event(&port, 100);
     report(b"irq: line held masked until ACK (still asserted, no event in 100 ms)",
            asserted && extra.is_none(), asserted as isize);
 
@@ -1516,7 +1522,7 @@ fn irq_section() {
 
     // 4. Second interrupt: arrives only if the ACK unmasked the line.
     report(b"irq: RTC alarm raised again", rtc::fire(va), 0);
-    let second = poll_event(port, 2000);
+    let second = poll_event(&port, 2000);
     if second == want {
         print_line_msg(b" delivered twice, masked in between, re-armed by ACK");
     }
@@ -1526,7 +1532,7 @@ fn irq_section() {
     let _ = sys::irq_ack(irq_cap as u32);
     // A driving the device did while the line was masked is delivered on the
     // unmask (riscv64: the re-assert above). Drain it and ACK it.
-    let _ = poll_event(port, 50);
+    let _ = poll_event(&port, 50);
     let _ = sys::irq_ack(irq_cap as u32);
     rtc::quiet(va);
 
@@ -1535,7 +1541,7 @@ fn irq_section() {
     //    task, with its pending bit, is gone with the wake-task target).
     report(b"irq: RTC alarm raised before the poll", rtc::fire(va), 0);
     sys::sleep(50);
-    let kept = poll_event(port, 0);
+    let kept = poll_event(&port, 0);
     if kept == want {
         print_line_msg(b" delivered before the poll was kept on the port");
     }
@@ -1544,7 +1550,7 @@ fn irq_section() {
     let _ = sys::irq_ack(irq_cap as u32);
 
     // 6. The absent line.
-    absent_line(port);
+    absent_line(&port);
 }
 
 /// A line the capability range admits and the interrupt
@@ -1552,7 +1558,7 @@ fn irq_section() {
 /// topology). The bind must answer -ENODEV — it used to answer 0 with a
 /// binding no interrupt could reach — and the kernel prints how many
 /// bindings of the line are left after its undo (the row wants 0).
-fn absent_line(port: u32) {
+fn absent_line(port: &sys::Cap<sys::targets::Port>) {
     const E_NODEV: isize = -19;
     let absent_cap = sys::cap_lookup(sys::ty::IRQ.raw(), ABSENT_IRQ);
     report(b"irq: cap_lookup(Irq, absent line) [granted]", absent_cap > 0, absent_cap);
@@ -1560,7 +1566,7 @@ fn absent_line(port: u32) {
         return;
     }
     expect_errno(b"irq: irq_bind(absent line) -> -ENODEV",
-                 sys::irq_bind(absent_cap as u32, port, IRQ_KEY, sys::DEVICE_IRQ_CPU_ANY), E_NODEV);
+                 sys::irq_bind(absent_cap as u32, port.raw(), IRQ_KEY, sys::DEVICE_IRQ_CPU_ANY), E_NODEV);
 }
 
 /// A line inside the capability range that QEMU `virt`'s interrupt controller

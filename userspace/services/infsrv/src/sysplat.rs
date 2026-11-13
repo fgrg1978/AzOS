@@ -44,7 +44,7 @@ pub struct SysPlatform {
     /// The port the kernel reports this Domain's memory pressure on, and the
     /// last level it reported (0 normal, 1 warning, 2 critical). The port is
     /// made once and kept for the life of the program.
-    pressure: Option<u32>,
+    pressure: Option<sys::Cap<sys::targets::Port>>,
     level: u8,
 }
 
@@ -146,11 +146,10 @@ impl Platform for SysPlatform {
     }
 
     fn pressure_rose(&mut self) -> bool {
-        let Some(port) = self.pressure else { return false };
+        let Some(port) = &self.pressure else { return false };
         let mut rose = false;
-        let mut event = [0u8; sys::PORT_EVENT_BYTES];
-        while sys::port_poll_typed(port, &mut event) == sys::PORT_EVENT_BYTES as isize {
-            if let Some(level) = sys::pressure_level(&event) {
+        while let Ok(Some(event)) = sys::port::poll(port) {
+            if let Some(level) = sys::port::pressure_level(&event) {
                 rose |= level > self.level;
                 self.level = level;
             }
@@ -197,9 +196,10 @@ impl SysPlatform {
     /// report and refuses the bind: the service runs without the signal, and
     /// the arena is then given back only by the system's own purge.
     pub fn watch_pressure(&mut self) {
-        let port = sys::port_create_typed();
-        if port > 0 && sys::port_bind_pressure(port as u32, 0) == 0 {
-            self.pressure = Some(port as u32);
+        if let Ok(port) = sys::port::create() {
+            if sys::port::bind(&port, sys::port::Source::Pressure, 0).is_ok() {
+                self.pressure = Some(port);
+            }
         }
     }
 

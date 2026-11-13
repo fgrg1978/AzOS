@@ -170,7 +170,7 @@ impl UserAlloc {
 
     /// Trim the quarantine when memory is short: `probe` says whether the
     /// program is under pressure now (the last level its pressure port,
-    /// `sys::port_bind_pressure`, reported was warning or worse). It runs under
+    /// `sys::port::bind` with `Source::Pressure`, reported was warning or worse). It runs under
     /// the allocator's lock, only where the heap is about to map a new block,
     /// and must not allocate. The program makes the port and issues the calls
     /// that read it, so its seccomp profile lists them and this library asks the

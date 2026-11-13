@@ -1050,21 +1050,24 @@ mod image_profiles {
     const LIBSYS_MODULES: &[(&str, &str)] = &[
         ("caps", include_str!("../../../../crates/core/libsys/src/caps.rs")),
         ("domain", include_str!("../../../../crates/core/libsys/src/domain.rs")),
+        ("ipc", include_str!("../../../../crates/core/libsys/src/ipc.rs")),
         ("mem", include_str!("../../../../crates/core/libsys/src/mem.rs")),
+        ("port", include_str!("../../../../crates/core/libsys/src/port.rs")),
+        ("ring", include_str!("../../../../crates/core/libsys/src/ring.rs")),
         ("sched", include_str!("../../../../crates/core/libsys/src/sched.rs")),
         ("time", include_str!("../../../../crates/core/libsys/src/time.rs")),
     ];
     /// The module prefixes a program calls typed functions under: the ones
     /// above, and the families still to come. A call under one of these whose
     /// function libsys does not define fails the derivation.
-    const TYPED_MODULES: &[&str] = &["caps", "domain", "mem", "sched", "time", "fs", "ring", "net"];
+    const TYPED_MODULES: &[&str] = &["caps", "domain", "ipc", "mem", "port", "ring", "sched", "time", "fs", "net"];
     /// Module paths a program may name in a `use sys::..` list: the typed
     /// modules (for their types) and the re-exported ABI modules.
     fn is_libsys_module(id: &str) -> bool {
         TYPED_MODULES.contains(&id) || id == "targets" || id == "call_error"
     }
     /// Does the typed function `module::name` hand back a handle (a `Cap<T>`,
-    /// or a `Spawned` that holds one)? Its holder closes it on drop.
+    /// or a `Spawned` or a `Ring` that holds one)? Its holder closes it on drop.
     fn typed_returns_cap(module: &str, name: &str) -> bool {
         let src = LIBSYS_MODULES.iter().find(|m| m.0 == module).map(|m| lex(m.1, false)).unwrap_or_default();
         let head = format!("pub fn {name}");
@@ -1075,7 +1078,7 @@ mod image_profiles {
             .unwrap_or_else(|| panic!("libsys {module}::{name} has no definition"));
         let sig = &src[at..at + src[at..].find('{').unwrap_or(0)];
         let ret = sig.rsplit_once("->").map_or("", |r| r.1);
-        ret.contains("Cap<") || ret.contains("Spawned")
+        ret.contains("Cap<") || ret.contains("Spawned") || ret.contains("Result<Ring,")
     }
     /// The std port layer (`crates/core/stdrt`): every trap and op it issues is
     /// reachable from any std program (the allocator, the console, threads,
@@ -1725,7 +1728,7 @@ mod image_profiles {
     /// text that submits the entry)`. The kernel runs the entry only while
     /// the row lists the op's class, and the source text must still be there.
     const RING_ENTRY_OPS: &[(&str, u16, &str)] = &[
-        ("COMPCLI.ELF", azos_abi::invoke::MEMOBJ_ACQUIRE, "push_register("),
+        ("COMPCLI.ELF", azos_abi::invoke::MEMOBJ_ACQUIRE, "ring.register("),
     ];
 
     // ── The scanner ─────────────────────────────────────────────────────

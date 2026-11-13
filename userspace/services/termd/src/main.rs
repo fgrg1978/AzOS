@@ -169,10 +169,7 @@ struct Ep(u32);
 
 impl azos_login::Transport for Ep {
     fn call(&self, msg: &mut azos_login::MsgDesc) -> Result<(), azos_login::IdlError> {
-        match sys::ipc_call_v2(self.0, msg) {
-            0 => Ok(()),
-            rc => Err(azos_login::IdlError::Transport(rc)),
-        }
+        azos_idl::Transport::call(&sys::dev::Ep(self.0), msg)
     }
 }
 
@@ -259,15 +256,14 @@ fn main() -> ! {
 
     loop {
         let mut req = MsgDesc::default();
-        let call = sys::ipc_accept_v2(&mut req);
-        if call < 0 {
+        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
             // Nothing arrived (a spurious wake): wait again.
             sys::yield_now();
             continue;
-        }
+        };
         let mut rep = MsgDesc::default();
         service::serve(svc, &req, &mut rep);
-        let _ = sys::ipc_reply_v2(call as u64, &rep);
+        let _ = sys::ipc::reply_msg(call, &rep);
         if let Some(status) = svc.hung_up {
             if svc.guarded() {
                 // Behind a login the shell's end is the session's: the user is

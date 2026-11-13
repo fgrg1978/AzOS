@@ -758,11 +758,16 @@ fn check_endpoint_exchange() {
     // have been scheduled yet — and the bound stops this from hanging the row
     // if the server never arrives at all.
     let mut deadline = Deadline::in_ms(20_000);
+    let ep = sys::CapRef::<sys::targets::Endpoint>::from_raw(cap as u32);
+    let mut held = sys::Cap::<sys::targets::Socket>::from_raw(moving);
     while !deadline.expired() {
-        match sys::fast_ipc_call_ep_moving(cap as u32, [REQ, 0, 0, 0], moving)
-            .map(|r| r[0])
-        {
-            Some(reply) => {
+        let reply = match (ep, held.take()) {
+            (Some(ep), Some(c)) => sys::ipc::call_moving(ep, [REQ, 0, 0, 0], c).map_err(|(_, back)| held = Some(back)),
+            (Some(ep), None) => sys::ipc::call(ep, [REQ, 0, 0, 0]).map_err(|_| ()),
+            (None, _) => Err(()),
+        };
+        match reply.map(|r| r[0]) {
+            Ok(reply) => {
                 expect_eq(
                     b"endpoint.demo answered w0+1 (the reply is THIS exchange's)",
                     reply as isize,
@@ -771,7 +776,7 @@ fn check_endpoint_exchange() {
                 answered = true;
                 break;
             }
-            None => sys::yield_now(),
+            Err(()) => sys::yield_now(),
         }
     }
     report(b"endpoint.demo exchange completed", answered, answered as isize);
@@ -2455,8 +2460,8 @@ extern "C" fn x_arg(_z: u64, _stack: u64, arg: u64) -> ! {
 
 /// A thread creates a port and exits at once.
 extern "C" fn x_make_port(_z: u64, _stack: u64, _arg: u64) -> ! {
-    let p = sys::port_create_typed();
-    X_PORT.store(if p >= 0 { p as u32 } else { u32::MAX - 1 }, AO::Release);
+    let p = sys::port::create();
+    X_PORT.store(p.map_or(u32::MAX - 1, sys::Cap::into_raw), AO::Release);
     sys::thread_exit(0)
 }
 
@@ -2475,11 +2480,18 @@ fn check_thread_objects() {
     let joined = t > 0 && t_join(0);
     let port = X_PORT.load(AO::Acquire);
     let made = joined && port < u32::MAX - 1;
-    let mut ev = [0u8; sys::PORT_EVENT_BYTES];
-    let rc = if made { sys::port_poll_typed(port, &mut ev) } else { -1 };
+    let held = if made { sys::Cap::<sys::targets::Port>::from_raw(port) } else { None };
+    let rc = match &held {
+        Some(p) => match sys::port::poll(p) {
+            Ok(None) => E_EAGAIN,
+            Ok(Some(_)) => 16,
+            Err(e) => -(e.errno() as isize),
+        },
+        None => -1,
+    };
     report(b"proc objects: a port a thread made outlives the thread (poll -> EAGAIN)",
            made && rc == E_EAGAIN, rc);
-    if made { let _ = sys::port_destroy_typed(port); }
+    drop(held);
     check_thread_pointer();
     // A new thread receives the argument `thread_create` was given (aarch64
     // used to start every thread with its registers zeroed, so it read 0;
@@ -3660,12 +3672,13 @@ fn check_inline_dispatch_arms_refuse() {
     // The bind is a `PORT_BIND` on a port: a real one, so the refusal is the line's.
     let forged_irq = (sys::ty::IRQ.raw() as u32) << 26 | 0x1FF;
     expect_eq(b"irq_ack(forged Irq handle) -> ECAPSTALE", sys::irq_ack(forged_irq), -202);
-    let port = sys::port_create_typed();
+    let port = sys::port::create();
     expect_eq(b"irq_bind(forged Irq handle) -> ECAPSTALE",
-              if port > 0 { sys::irq_bind(forged_irq, port as u32, 0, sys::DEVICE_IRQ_CPU_ANY) } else { port }, -202);
-    if port > 0 {
-        let _ = sys::close_typed(port as u32);
-    }
+              match &port {
+                  Ok(p) => sys::irq_bind(forged_irq, p.raw(), 0, sys::DEVICE_IRQ_CPU_ANY),
+                  Err(e) => -(e.errno() as isize),
+              }, -202);
+    drop(port);
 }
 
 #[panic_handler]

@@ -35,11 +35,11 @@ use crate::ipc_proto::{frame, port, ring, IPC_SENTINEL};
 pub fn serve_loop(bound: u64) -> ! {
     let mut served = 0u64;
     // A request already taken by the previous `reply_accept`.
-    let mut next: Option<sys::FastRequest> = None;
+    let mut next: Option<sys::ipc::Request> = None;
     while served < bound {
         let req = match next.take() {
             Some(r) => r,
-            None => match sys::fast_ipc_accept_req() {
+            None => match sys::ipc::accept() {
                 // `delivered == false` means the kernel did not copy the
                 // payload out, so `words` is undefined -- not zero, not
                 // stale. Replying would answer with garbage, so drop it and
@@ -57,7 +57,7 @@ pub fn serve_loop(bound: u64) -> ! {
         if w == ring::RING_SETUP {
             let va = sys::shm_map_typed(req.moved_cap);
             let first = if va > 0 { w.wrapping_add(1) } else { va as u64 };
-            sys::fast_ipc_reply(req.handle, [first, 0, 0, 0]);
+            let _ = sys::ipc::reply(req.handle, [first, 0, 0, 0]);
             if va > 0 { ring_serve(va as usize); }
             continue;
         }
@@ -69,12 +69,12 @@ pub fn serve_loop(bound: u64) -> ! {
                 p = Some(sys::BytesProducer::new(r));
             }
             let first = if va > 0 { w.wrapping_add(1) } else { va as u64 };
-            sys::fast_ipc_reply(req.handle, [first, 0, 0, 0]);
+            let _ = sys::ipc::reply(req.handle, [first, 0, 0, 0]);
             if let Some(p) = p { frame_produce(p, req.words[1]); }
             continue;
         }
         if w == port::PORT_SETUP {
-            sys::fast_ipc_reply(req.handle, [w.wrapping_add(1), 0, 0, 0]);
+            let _ = sys::ipc::reply(req.handle, [w.wrapping_add(1), 0, 0, 0]);
             port_serve();
             continue;
         }
@@ -83,7 +83,7 @@ pub fn serve_loop(bound: u64) -> ! {
         // completes instead of failing on a vanished peer. It takes the
         // plain reply: nothing follows it.
         if w == IPC_SENTINEL {
-            sys::fast_ipc_reply(req.handle, answer);
+            let _ = sys::ipc::reply(req.handle, answer);
             break;
         }
         served += 1;
@@ -91,7 +91,7 @@ pub fn serve_loop(bound: u64) -> ! {
         // nothing arrived in the bounded wait. `Err`: the reply reached no
         // one and nothing was accepted; either way the loop's own `accept`
         // is the way to the next request.
-        if let Ok(Some(r)) = sys::fast_ipc_reply_accept(req.handle, answer) {
+        if let Ok(Some(r)) = sys::ipc::reply_accept(req.handle, answer) {
             if r.delivered { next = Some(r); }
         }
     }
@@ -133,7 +133,6 @@ fn port_serve() {
             srv.turn(&mut h);
         }
     }
-    let _ = sys::port_destroy_typed(p.cap);
 }
 
 /// The server side of the ring lanes: pop requests, answer as the tag says.

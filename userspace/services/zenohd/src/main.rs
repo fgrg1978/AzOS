@@ -116,13 +116,13 @@ impl Host for Kernel {
             return refused(h as i64, 0);
         }
         req.deadline = sys::vdso_now_ns() + w.deadline_ns;
-        let rc = sys::ipc_call_v2(h as u32, req);
+        let rc = call_word(h as u32, req);
         let _ = sys::close_typed(h as u32);
         Invoked { result: if rc == 0 { Ok(()) } else { Err(rc as i64) }, expiry_ns }
     }
 
     fn decisions(&mut self, req: &mut MsgDesc) -> Result<(), i64> {
-        match sys::ipc_call_v2(self.decisions, req) {
+        match call_word(self.decisions, req) {
             0 => Ok(()),
             rc => Err(rc as i64),
         }
@@ -281,5 +281,14 @@ fn main() -> ! {
         ));
         let _ = sys::close_typed(sock);
         sys::sleep(wait);
+    }
+}
+
+/// The descriptor-form call on the endpoint word `ep`: 0, or the failed call's
+/// negative errno (`ECAPKIND` for a word that is no endpoint).
+fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
+    match sys::CapRef::from_raw(ep) {
+        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.errno() as isize), |()| 0),
+        None => -(sys::Errno::ECAPKIND as isize),
     }
 }

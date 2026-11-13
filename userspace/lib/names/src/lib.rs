@@ -65,7 +65,7 @@ pub trait Names {
 }
 
 /// How a borrower makes its calls on lent handles: the v2 call and the close
-/// of a handle (`libsys::ipc_call_v2`, `libsys::close_typed`).
+/// of a handle (`libsys::ipc::call_msg`, `libsys::close_typed`).
 pub trait Call {
     /// Call `handle` with `msg`: 0 when served (the reply is in `msg`), else
     /// the kernel's negative code.
