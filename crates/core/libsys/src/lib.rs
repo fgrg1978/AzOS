@@ -128,6 +128,8 @@ pub mod caps;
 pub mod device;
 pub mod domain;
 #[cfg(not(target_arch = "riscv32"))]
+pub mod fs;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod ipc;
 pub mod mem;
 #[cfg(not(target_arch = "riscv32"))]
@@ -1540,19 +1542,11 @@ fn handle_arg(fd: u64) -> Option<u32> {
 /// absolute paths against it; a native program should hold a narrower
 /// directory and open beneath that.
 pub fn root_dir() -> isize {
-    use core::sync::atomic::Ordering;
-    let h = ROOT_DIR_CAP.load(Ordering::Relaxed);
-    if h != 0 {
-        return h as isize;
+    match fs::root() {
+        Ok(d) => d.raw() as isize,
+        Err(e) => -(e.code() as isize),
     }
-    let r = cap_lookup(ty::FILE.raw(), invoke_abi::ROOT_DIR_RESOURCE);
-    if r > 0 {
-        ROOT_DIR_CAP.store(r as u32, Ordering::Relaxed);
-    }
-    r
 }
-
-static ROOT_DIR_CAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Open `rel`, a NUL-terminated name relative to the directory `dir` (a
 /// `Cap<Dir>`: [`root_dir`], or a directory handle the task holds), and receive
@@ -1608,12 +1602,7 @@ pub fn open_root(path: &[u8], flags: OpenFlags) -> isize {
 /// root is still the kernel's to refuse. The refusal of the root's lookup
 /// when there is none (`NotFound`: the task's row grants no root).
 pub fn beneath_root(path: &[u8]) -> Result<(u32, &[u8]), Status> {
-    let root = root_dir();
-    if root < 0 {
-        return Err(errno_of(root));
-    }
-    let name = below_root(path);
-    Ok((root as u32, if name.first() == Some(&0) { b".\0" } else { name }))
+    fs::beneath_root(path).map(|(d, name)| (d.raw(), name)).map_err(errno_of_fs)
 }
 
 /// Close what a handle names: a file from [`open_at`], a socket from
@@ -1767,19 +1756,17 @@ pub extern "Rust" fn azos_cap_close(raw: u32) {
 //  Filesystem
 // ---------------------------------------------------------------------------
 
-// Every name below is NUL-terminated and relative to the directory `dir` (a
-// `Cap<Dir>`: [`root_dir`], or a directory the task holds), and cannot leave it:
-// the kernel refuses an absolute name and a `..` that climbs above `dir`
-// (`Status::Invalid`). `.` names `dir` itself. There is no op by absolute path;
-// a program given one resolves it against the directory it was given beneath
-// ([`below_root`] for the root). Each answers the kernel's refusal as an
-// [`Status`].
+// The ops of [`fs`] on a directory word, answering a [`Status`]: for the
+// POSIX layers (relibc, the Linux runtime) that keep handles as integers. A
+// native program calls `fs::` with its `Cap<Dir>`.
 
 pub use azos_abi::error::Status;
 
-/// The answer of an op that returns 0 or a negative errno, typed.
-fn fs_done(rc: isize) -> Result<(), Status> {
-    if rc >= 0 { Ok(()) } else { Err(errno_of(rc)) }
+pub use fs::DirEntry;
+
+/// The [`Status`] of a typed refusal, for the POSIX layers that answer one.
+fn errno_of_fs(e: call_error::FsError) -> Status {
+    errno_of(-(e.code() as isize))
 }
 
 /// The [`Status`] a negative answer names (`Io` for a code the ABI does not
@@ -1788,16 +1775,16 @@ fn errno_of(rc: isize) -> Status {
     Status::from_syscall_ret(rc as i64).unwrap_or(Status::Io)
 }
 
-/// The record of `name` beneath `dir` (`NODE_STATAT`): what it is, its size,
-/// times, and the rights the caller's trees allow on it. `NotFound` for no such
-/// entry, `Io` for a record this ABI cannot read.
+/// `dir` as the directory a typed call takes: a word with the file type tag,
+/// borrowed (it is not closed here). Any other word is `CapKind`, the
+/// kernel's answer, without the call.
+fn dir_of(dir: u32) -> Result<CapRef<'static, targets::Dir>, Status> {
+    Cap::<targets::Dir>::from_raw(dir).map(Cap::leak).ok_or(Status::CapKind)
+}
+
+/// [`fs::stat_at`] for a directory word: the record of `name` beneath `dir`.
 pub fn stat_at(dir: u32, name: &[u8]) -> Result<Stat, Status> {
-    if !has_nul(name) {
-        return Err(Status::Invalid);
-    }
-    let mut out = [0u8; azos_abi::syscall_nr::STAT_BYTES];
-    fs_done(invoke(dir, invoke_abi::NODE_STATAT, [name.as_ptr() as u64, out.as_mut_ptr() as u64, 0, 0]).0)?;
-    Stat::from_bytes(&out).ok_or(Status::Io)
+    fs::stat_at(dir_of(dir)?, name).map_err(errno_of_fs)
 }
 
 /// Size of the name buffer [`readdir_at`] must be given. The kernel writes
@@ -1805,85 +1792,39 @@ pub fn stat_at(dir: u32, name: &[u8]) -> Result<Stat, Status> {
 /// tail is zero-padded.
 pub use azos_abi::syscall_nr::READDIR_NAME_BYTES;
 
-/// One entry of a directory, as [`readdir_at`] answers it (the name is in the
-/// caller's buffer).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DirEntry {
-    /// The file's size in bytes (0 for a directory).
-    pub size: u32,
-    pub is_dir: bool,
-    /// The name did not fit the buffer: what it holds is a prefix, which
-    /// names another file or none.
-    pub cut: bool,
-}
-
-/// Entry `index` of the directory `name` beneath `dir` (`NODE_READDIR`): its
-/// name into `name_out` (NUL-padded), `None` past the last entry.
+/// [`fs::readdir_at`] for a directory word.
 pub fn readdir_at(
     dir: u32,
     name: &[u8],
     index: u32,
     name_out: &mut [u8; READDIR_NAME_BYTES],
 ) -> Result<Option<DirEntry>, Status> {
-    if !has_nul(name) {
-        return Err(Status::Invalid);
-    }
-    let (rc, rep) = invoke(
-        dir,
-        invoke_abi::NODE_READDIR,
-        [name.as_ptr() as u64, index as u64, name_out.as_mut_ptr() as u64, READDIR_NAME_BYTES as u64],
-    );
-    match rc {
-        0 => Ok(None),
-        1 => Ok(Some(DirEntry { size: rep[0] as u32, is_dir: rep[1] != 0, cut: rep[2] != 0 })),
-        _ => Err(errno_of(rc)),
-    }
+    fs::readdir_at(dir_of(dir)?, name, index, name_out).map_err(errno_of_fs)
 }
 
-/// Create the directory `name` beneath `dir` (`NODE_MKDIRAT`). Needs a held
-/// tree with `WRITE` covering it (`Denied` otherwise); `Exists`.
+/// [`fs::mkdir_at`] for a directory word.
 pub fn mkdir_at(dir: u32, name: &[u8]) -> Result<(), Status> {
-    if !has_nul(name) {
-        return Err(Status::Invalid);
-    }
-    fs_done(invoke(dir, invoke_abi::NODE_MKDIRAT, [name.as_ptr() as u64, 0, 0, 0]).0)
+    fs::mkdir_at(dir_of(dir)?, name).map_err(errno_of_fs)
 }
 
-/// Remove the file `name` beneath `dir` (`NODE_UNLINKAT`); `IsDir` for a
-/// directory ([`rmdir_at`]).
+/// [`fs::unlink_at`] for a directory word.
 pub fn unlink_at(dir: u32, name: &[u8]) -> Result<(), Status> {
-    if !has_nul(name) {
-        return Err(Status::Invalid);
-    }
-    fs_done(invoke(dir, invoke_abi::NODE_UNLINKAT, [name.as_ptr() as u64, 0, 0, 0]).0)
+    fs::unlink_at(dir_of(dir)?, name).map_err(errno_of_fs)
 }
 
-/// Remove the empty directory `name` beneath `dir` (`NODE_UNLINKAT` with
-/// `UNLINK_DIR`): `NotEmpty`, `NotDir`, `NotFound`, or `Unsupported` where the
-/// filesystem has no rmdir.
+/// [`fs::rmdir_at`] for a directory word.
 pub fn rmdir_at(dir: u32, name: &[u8]) -> Result<(), Status> {
-    if !has_nul(name) {
-        return Err(Status::Invalid);
-    }
-    fs_done(invoke(dir, invoke_abi::NODE_UNLINKAT, [name.as_ptr() as u64, invoke_abi::UNLINK_DIR, 0, 0]).0)
+    fs::rmdir_at(dir_of(dir)?, name).map_err(errno_of_fs)
 }
 
-/// Rename `from` to `to`, both beneath `dir` (`NODE_RENAMEAT`), within one
-/// mounted filesystem; across two, `Invalid`.
+/// [`fs::rename_at`] for a directory word.
 pub fn rename_at(dir: u32, from: &[u8], to: &[u8]) -> Result<(), Status> {
-    if !has_nul(from) || !has_nul(to) {
-        return Err(Status::Invalid);
-    }
-    fs_done(invoke(dir, invoke_abi::NODE_RENAMEAT, [from.as_ptr() as u64, to.as_ptr() as u64, 0, 0]).0)
+    fs::rename_at(dir_of(dir)?, from, to).map_err(errno_of_fs)
 }
 
-/// Set the size of the file `name` beneath `dir` to `len` bytes
-/// (`NODE_TRUNCATEAT`).
+/// [`fs::truncate_at`] for a directory word.
 pub fn truncate_at(dir: u32, name: &[u8], len: u64) -> Result<(), Status> {
-    if !has_nul(name) {
-        return Err(Status::Invalid);
-    }
-    fs_done(invoke(dir, invoke_abi::NODE_TRUNCATEAT, [name.as_ptr() as u64, len, 0, 0]).0)
+    fs::truncate_at(dir_of(dir)?, name, len).map_err(errno_of_fs)
 }
 
 /// Make the writes through a `Cap<File>` durable (any permission).
@@ -1909,15 +1850,9 @@ pub fn set_clear_tid(addr: u64) -> isize {
     domain_op(invoke_abi::DOMAIN_SET_CLEAR_TID, [addr, 0, 0, 0])
 }
 
-/// Capacity and free space of the filesystem `name` beneath `dir` is on
-/// (`NODE_STATFS`), written to `out` in the layout
-/// `azos_abi::syscall_nr::STATFS_BYTES` documents. The kernel is told
-/// `out.len()` and refuses a short one (`Invalid`).
+/// [`fs::statfs_at`] for a directory word.
 pub fn statfs_at(dir: u32, name: &[u8], out: &mut [u8]) -> Result<(), Status> {
-    if !has_nul(name) {
-        return Err(Status::Invalid);
-    }
-    fs_done(invoke(dir, invoke_abi::NODE_STATFS, [name.as_ptr() as u64, out.as_mut_ptr() as u64, out.len() as u64, 0]).0)
+    fs::statfs_at(dir_of(dir)?, name, out).map_err(errno_of_fs)
 }
 
 // ---------------------------------------------------------------------------

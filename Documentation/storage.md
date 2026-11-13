@@ -974,7 +974,7 @@ a link is refused, not followed).
 | Invoke op | `NODE_OPENAT` (`sys_file_openat_typed`): `a0` is the directory capability, `a1` a NUL-terminated relative name, `a2` the flags. It checks `READ` on the directory, copies the name from user space, checks write authority if the flags change the tree, joins, opens, and mints a `Cap<File>` naming the descriptor in the caller's own table. Errors: `-ECAPKIND` for a handle that is not a directory, `-ECAPPERMS` when no held tree with `WRITE` covers the result. |
 | Seam | `FileOps::open_at(root, rel, flags)` in `crates/core/syscall/src/file_ops.rs` |
 | VFS | `vfs_open_at(table, root, rel, flags)` joins and opens the resolved path. `vfs_open(table, path, flags)` is `vfs_open_at(ROOT_DIR, ...)` for the kernel's own boot, recovery and spawn reads. |
-| User library | `azos_libsys::open_at(dir, rel, flags)` and `root_dir()` in `crates/core/libsys/src/lib.rs` |
+| User library | `azos_libsys::fs::open_at(dir: CapRef<Dir>, rel, flags) -> Result<Cap<File>, FsError>` and `fs::root()` in `crates/core/libsys/src/fs.rs` |
 
 The kernel's own files (boot files, the crash log, an image to spawn) are opened
 from `ROOT_DIR`; ring 3 reaches the VFS only through `vfs_open_at` with its own

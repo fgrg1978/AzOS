@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The typed calls of `libsys` (`domain`, `time`, `sched`, `caps`, `mem`,
+//! The typed calls of `libsys` (`domain`, `time`, `sched`, `caps`, `mem`, `fs`,
 //! `ring`, `port`, `ipc`, `device`) over a fake kernel. The modules are pulled in as shipped; their `super::`
 //! is this module, whose trap functions record each call and answer the word
 //! the test queued, as the kernel's handler would.
@@ -12,7 +12,7 @@ use azos_abi::ipc_msg::MsgDesc;
 use azos_abi::syscall_nr::{SYS_INVOKE, SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY_ACCEPT, SYS_RING_SETUP, SYS_SPAWN_EX};
 use azos_abi::ushell::{SpawnReq, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_DOMAIN_CAP_OFFSET};
 
-pub(crate) use crate::libsys::has_nul;
+pub(crate) use crate::libsys::{below_root, has_nul};
 
 #[allow(dead_code)]
 #[path = "../../../../crates/core/libsys/src/caps.rs"]
@@ -26,6 +26,9 @@ pub mod domain;
 #[allow(dead_code)]
 #[path = "../../../../crates/core/libsys/src/ipc.rs"]
 pub mod ipc;
+#[allow(dead_code)]
+#[path = "../../../../crates/core/libsys/src/fs.rs"]
+pub mod fs;
 #[allow(dead_code)]
 #[path = "../../../../crates/core/libsys/src/mem.rs"]
 pub mod mem;
@@ -54,6 +57,8 @@ struct Kernel {
     /// What `DOMAIN_WAIT` writes through its status pointer.
     exit_code: i32,
     closed: Vec<u32>,
+    /// What `NODE_STATAT` writes through its record pointer.
+    stat: Option<[u8; azos_abi::syscall_nr::STAT_BYTES]>,
     /// What a ring setup writes as the page's address.
     ring_va: u64,
     /// What the register forms leave in a1..a6: the caller (a1) and the
@@ -137,7 +142,13 @@ pub(crate) fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
         // SAFETY: the wrapper passed a pointer to its own `i32`.
         unsafe { (w[1] as *mut i32).write(K.with(|k| k.borrow().exit_code)) };
     }
-    (r, w)
+    if op == azos_abi::invoke::NODE_STATAT && r == 0 {
+        if let Some(rec) = K.with(|k| k.borrow().stat) {
+            // SAFETY: the wrapper passed its own record of this size.
+            unsafe { core::ptr::copy_nonoverlapping(rec.as_ptr(), w[1] as *mut u8, rec.len()) };
+        }
+    }
+    (r, K.with(|k| k.borrow_mut().reply.take()).unwrap_or(w))
 }
 
 pub(crate) fn invoke_desc(handle: u32, op: u16, desc: &mut MsgDesc) -> isize {
@@ -170,7 +181,7 @@ extern "Rust" fn azos_cap_close(raw: u32) {
 mod tests {
     use super::*;
     use azos_abi::error::Status;
-    use azos_abi::call_error::{DomainError, MemError, SchedError, SleepError, SpawnError, StopError, TableError, WaitError};
+    use azos_abi::call_error::{DomainError, FsError, IoError, MemError, SchedError, SleepError, SpawnError, StopError, TableError, WaitError};
     use azos_abi::cap::{targets, Cap, CapHandle, CapPerms, CapTarget, CapError};
     use azos_abi::invoke::{DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_WAIT};
     use azos_abi::syscall_nr::*;
@@ -401,6 +412,184 @@ mod tests {
         assert_eq!(mem::restore(&shm), Err(MemError::Invalid));
         assert_eq!(calls()[0].1[..2], [shm.raw() as u64, azos_abi::invoke::MEMOBJ_RESTORE as u64]);
         let _ = shm.into_raw();
+    }
+
+    fn errno(e: azos_abi::error::Status) -> isize {
+        -(e as isize)
+    }
+
+    fn dir(slot: u16) -> Cap<targets::Dir> {
+        Cap::from_raw(word::<targets::Dir>(slot)).unwrap()
+    }
+
+    /// **An open beneath a directory mints a file, closed when it is
+    /// dropped.** One `NODE_OPENAT` on the directory's word with the name and
+    /// the native flags; the answer is the `Cap<File>`, and its drop is the
+    /// one close.
+    #[test]
+    fn an_open_beneath_a_directory_mints_a_file_closed_on_drop() {
+        use azos_abi::fs::OpenFlags;
+        let d = dir(4);
+        let file = word::<targets::File>(9);
+        kernel(&[file as isize]);
+        let name = b"LOGS/A.TXT\0";
+        let f = fs::open_at(d.as_ref(), name, OpenFlags::WRITE | OpenFlags::CREATE).expect("opened");
+        assert_eq!(f.raw(), file);
+        let c = calls();
+        assert_eq!(c.len(), 1, "one trap");
+        assert_eq!(c[0].0, SYS_INVOKE);
+        assert_eq!(c[0].1[..4], [d.raw() as u64, azos_abi::invoke::NODE_OPENAT as u64, name.as_ptr() as u64, 6]);
+        assert!(closed().is_empty());
+        drop(f);
+        assert_eq!(closed(), vec![file], "the dropped file closes once");
+        let _ = d.into_raw();
+    }
+
+    /// A refused open decodes to the files' family and holds nothing; a name
+    /// without its NUL never reaches the kernel.
+    #[test]
+    fn a_refused_open_decodes_and_holds_nothing() {
+        use azos_abi::error::Status::*;
+        use azos_abi::fs::OpenFlags;
+        let d = dir(4);
+        for (w, e) in [
+            (-1, FsError::Refused),
+            (errno(NotFound), FsError::NotFound),
+            (errno(CapKind), FsError::Cap(CapError::WrongKind)),
+            (errno(CapPerms), FsError::Cap(CapError::MissingPerms)),
+            (errno(TableFull), FsError::Cap(CapError::NoSpace)),
+            (0, FsError::Other(azos_abi::call_error::NOT_A_STATUS)),
+        ] {
+            kernel(&[w]);
+            assert_eq!(fs::open_at(d.as_ref(), b"x\0", OpenFlags::READ).err(), Some(e), "{w}");
+        }
+        kernel(&[]);
+        assert_eq!(fs::open_at(d.as_ref(), b"x", OpenFlags::READ).err(), Some(FsError::Invalid));
+        assert!(calls().is_empty(), "refused before the trap");
+        assert!(closed().is_empty(), "nothing was minted, nothing is closed");
+        let _ = d.into_raw();
+    }
+
+    /// **The root directory is looked up once and never closed.** The first
+    /// call asks the table for the `Dir` on `ROOT_DIR_RESOURCE`; later calls
+    /// answer the same word without a trap, and no view of it closes it. A
+    /// path beneath it is its name without the leading `/`s (`.` for `/`).
+    #[test]
+    fn the_root_directory_is_looked_up_once_and_never_closed() {
+        use azos_abi::fs::OpenFlags;
+        use azos_abi::invoke::ROOT_DIR_RESOURCE;
+        let root = word::<targets::Dir>(1);
+        kernel(&[root as isize]);
+        assert_eq!(fs::root().map(|r| r.raw()), Ok(root));
+        assert_eq!(fs::root().map(|r| r.raw()), Ok(root));
+        assert_eq!(calls(), vec![(SYS_CAP_INFO, [0, CAP_INFO_LOOKUP, targets::Dir::TYPE.raw() as u64, ROOT_DIR_RESOURCE as u64, 0, 0])]);
+        let (r, name) = fs::beneath_root(b"//fat/X.TXT\0").unwrap();
+        assert_eq!((r.raw(), name), (root, &b"fat/X.TXT\0"[..]));
+        assert_eq!(fs::beneath_root(b"/\0").unwrap().1, b".\0");
+        let path = b"/fat/CONFIG.INI\0";
+        kernel(&[word::<targets::File>(3) as isize]);
+        let f = fs::open_root(path, OpenFlags::READ).expect("opened");
+        assert_eq!(calls()[0].1[..3], [root as u64, azos_abi::invoke::NODE_OPENAT as u64, path[1..].as_ptr() as u64]);
+        drop(f);
+        assert_eq!(closed(), vec![word::<targets::File>(3)], "the file closes, the root does not");
+    }
+
+    /// **A file is read, written and synced through its own handle**, the
+    /// counts are the kernel's, and a failure is the bytes' family. A
+    /// directory's word passed where a file is wanted is not caught by the
+    /// wire type (both are `FILE`): the kernel refuses it, and the refusal
+    /// decodes to `Cap(WrongKind)`.
+    #[test]
+    fn a_file_reads_writes_and_syncs_through_its_handle() {
+        use azos_abi::error::Status::*;
+        use azos_abi::invoke::{NODE_FSYNC, NODE_READ, NODE_WRITE};
+        let f = Cap::<targets::File>::from_raw(word::<targets::File>(7)).unwrap();
+        let mut buf = [0u8; 16];
+        kernel(&[5, 3, 0, errno(Interrupted), errno(Again), errno(Io)]);
+        assert_eq!(fs::read(f.as_ref(), &mut buf), Ok(5));
+        assert_eq!(fs::write(f.as_ref(), b"abc"), Ok(3));
+        assert_eq!(fs::fsync(f.as_ref()), Ok(()));
+        assert_eq!(fs::read(f.as_ref(), &mut buf), Err(IoError::Interrupted));
+        assert_eq!(fs::write(f.as_ref(), b"abc"), Err(IoError::Again));
+        assert_eq!(fs::fsync(f.as_ref()), Err(IoError::Io));
+        let c = calls();
+        let ops: Vec<u64> = c.iter().map(|c| c.1[1]).collect();
+        assert_eq!(ops, [NODE_READ, NODE_WRITE, NODE_FSYNC, NODE_READ, NODE_WRITE, NODE_FSYNC].map(u64::from));
+        assert!(c.iter().all(|c| c.1[0] == f.raw() as u64), "every op names the file");
+        assert_eq!((c[0].1[3], c[1].1[3]), (16, 3), "the lengths given");
+
+        let d = dir(2);
+        let as_file = Cap::<targets::File>::from_raw(d.raw()).expect("the wire type is one");
+        kernel(&[errno(CapKind)]);
+        assert_eq!(fs::read(as_file.as_ref(), &mut buf), Err(IoError::Cap(CapError::WrongKind)));
+        let _ = (as_file.into_raw(), d.into_raw(), f.into_raw());
+    }
+
+    /// The ops on names answer the tree's family: the record of a name, an
+    /// entry of a directory, and the changes, each one trap on the directory.
+    #[test]
+    fn the_ops_on_names_answer_the_trees_family() {
+        use azos_abi::cap::CapPerms;
+        use azos_abi::error::Status::*;
+        use azos_abi::fs::{NodeKind, Stat};
+        use azos_abi::invoke::*;
+        let d = dir(5);
+        let rec = Stat { size: 42, kind: NodeKind::File, rights: CapPerms::READ, atime: 1, mtime: 2, ctime: 3 };
+        kernel(&[0, errno(NotFound)]);
+        set(|k| k.stat = Some(rec.to_bytes()));
+        assert_eq!(fs::stat_at(d.as_ref(), b"a\0"), Ok(rec));
+        assert_eq!(fs::stat_at(d.as_ref(), b"a\0"), Err(FsError::NotFound));
+        kernel(&[0]);
+        set(|k| k.stat = Some([0; STAT_BYTES]));
+        assert_eq!(fs::stat_at(d.as_ref(), b"a\0"), Err(FsError::Io), "a record of no kind this ABI names");
+
+        let mut name = [0u8; READDIR_NAME_BYTES];
+        kernel(&[1, 0, errno(NotDir)]);
+        set(|k| k.reply = Some([9, 1, 0, 0]));
+        assert_eq!(fs::readdir_at(d.as_ref(), b".\0", 0, &mut name), Ok(Some(fs::DirEntry { size: 9, is_dir: true, cut: false })));
+        assert_eq!(fs::readdir_at(d.as_ref(), b".\0", 1, &mut name), Ok(None));
+        assert_eq!(fs::readdir_at(d.as_ref(), b".\0", 0, &mut name), Err(FsError::NotDir));
+
+        kernel(&[0, errno(Exists), 0, errno(IsDir), errno(NotEmpty), errno(Invalid), errno(ReadOnly), errno(NoSpace)]);
+        assert_eq!(fs::mkdir_at(d.as_ref(), b"n\0"), Ok(()));
+        assert_eq!(fs::mkdir_at(d.as_ref(), b"n\0"), Err(FsError::Exists));
+        assert_eq!(fs::unlink_at(d.as_ref(), b"n\0"), Ok(()));
+        assert_eq!(fs::unlink_at(d.as_ref(), b"n\0"), Err(FsError::IsDir));
+        assert_eq!(fs::rmdir_at(d.as_ref(), b"n\0"), Err(FsError::NotEmpty));
+        let (from, to) = (b"a\0", b"b\0");
+        assert_eq!(fs::rename_at(d.as_ref(), from, to), Err(FsError::Invalid));
+        assert_eq!(fs::truncate_at(d.as_ref(), b"a\0", 7), Err(FsError::ReadOnly));
+        let mut out = [0u8; STATFS_BYTES];
+        assert_eq!(fs::statfs_at(d.as_ref(), b".\0", &mut out), Err(FsError::NoSpace));
+        let c = calls();
+        let ops: Vec<(u64, u64)> = c.iter().map(|c| (c.1[1], c.1[3])).collect();
+        assert_eq!(
+            ops,
+            [
+                (NODE_MKDIRAT as u64, 0),
+                (NODE_MKDIRAT as u64, 0),
+                (NODE_UNLINKAT as u64, 0),
+                (NODE_UNLINKAT as u64, 0),
+                (NODE_UNLINKAT as u64, UNLINK_DIR),
+                (NODE_RENAMEAT as u64, to.as_ptr() as u64),
+                (NODE_TRUNCATEAT as u64, 7),
+                (NODE_STATFS as u64, out.as_ptr() as u64),
+            ]
+        );
+        assert_eq!(c[5].1[2], from.as_ptr() as u64);
+        assert!(c.iter().all(|c| c.1[0] == d.raw() as u64), "every op names the directory");
+
+        kernel(&[]);
+        for r in [
+            fs::stat_at(d.as_ref(), b"a").err(),
+            fs::mkdir_at(d.as_ref(), b"a").err(),
+            fs::rename_at(d.as_ref(), b"a\0", b"b").err(),
+            fs::readdir_at(d.as_ref(), b"a", 0, &mut name).err(),
+        ] {
+            assert_eq!(r, Some(FsError::Invalid), "a name without its NUL");
+        }
+        assert!(calls().is_empty(), "refused before the trap");
+        let _ = d.into_raw();
     }
 }
 

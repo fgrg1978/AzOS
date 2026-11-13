@@ -1184,6 +1184,14 @@ impl<T: CapTarget> Cap<T> {
     pub const fn as_ref(&self) -> CapRef<'_, T> {
         CapRef(self.0, PhantomData)
     }
+
+    /// Keeps the handle open for the rest of the task: a view that never
+    /// closes it (the task's root directory, looked up once and named by
+    /// every open beneath it).
+    #[inline(always)]
+    pub fn leak(self) -> CapRef<'static, T> {
+        CapRef(core::mem::ManuallyDrop::new(self).0, PhantomData)
+    }
 }
 
 impl<T: CapTarget> CapRef<'_, T> {

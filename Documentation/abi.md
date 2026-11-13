@@ -355,7 +355,7 @@ that climbs above the directory, is `Invalid` before any filesystem is asked,
 and so is an entry to create, remove, rename or truncate whose last component
 is `.` or `..`.
 There is no op by absolute path; a POSIX layer resolves its paths against the
-directories it holds in ring 3 (`libsys::beneath_root`). The `*at` ops that
+directories it holds in ring 3 (`libsys::fs::beneath_root`). The `*at` ops that
 change the tree also need a held tree with `WRITE` that covers the entry and
 whose caveats (an op mask, a quota) admit the op. The retired domain path ops
 (`DOMAIN_STAT` ... `DOMAIN_TRUNCATE`) are in `RETIRED_OPS` and answer

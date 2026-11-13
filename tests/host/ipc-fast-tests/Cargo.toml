@@ -16,6 +16,8 @@ azos_abi = { path = "../../../crates/core/abi" }
 [dev-dependencies]
 
 [features]
+# `crates/core/abi/src/cap.rs`, pulled in: a handle that copies (abi-tests' canary).
+cap-is-copy-canary = []
 # `ep_queue.rs`'s call-source canary (`crates/core/ipc/Cargo.toml`): a call
 # that finds its queue empty hands back no port link, so
 # `a_call_on_an_empty_queue_hands_back_its_call_link` goes red.

@@ -10,6 +10,7 @@
 use super::libsys::below_root;
 
 const LIB: &str = include_str!("../../../../crates/core/libsys/src/lib.rs");
+const FS: &str = include_str!("../../../../crates/core/libsys/src/fs.rs");
 const ABI: &str = include_str!("../../../../crates/core/abi/src/invoke.rs");
 const SECCOMP: &str = include_str!("../../../../crates/core/sched/src/seccomp.rs");
 
@@ -58,12 +59,16 @@ fn the_native_api_has_no_open_by_path() {
 }
 
 /// **The root directory is looked up by the kernel's constant, not guessed.**
-/// `root_dir` asks `SYS_CAP_INFO` for the `FILE` capability whose resource is
-/// `ROOT_DIR_RESOURCE`, the tree on `/` that the kernel interns first.
+/// `fs::root` asks the table for the `Dir` capability (the `FILE` wire type)
+/// whose resource is `ROOT_DIR_RESOURCE`, the tree on `/` that the kernel
+/// interns first; the raw `root_dir` answers the same word.
 #[test]
 fn the_root_directory_is_looked_up_by_the_constant_resource() {
+    let at = FS.find("pub fn root()").expect("fs::root");
+    let body = &FS[at..at + FS[at..].find("\n}\n").unwrap()];
+    assert!(body.contains("let found: Result<Cap<Dir>, TableError> = caps::lookup(ROOT_DIR_RESOURCE);"), "{body}");
     let at = LIB.find("pub fn root_dir()").expect("root_dir");
     let body = &LIB[at..at + LIB[at..].find("\n}\n").unwrap()];
-    assert!(body.contains("cap_lookup(ty::FILE.raw(), invoke_abi::ROOT_DIR_RESOURCE)"), "{body}");
+    assert!(body.contains("fs::root()"), "{body}");
     assert!(ABI.contains("pub const ROOT_DIR_RESOURCE: u32 = 0x4000_0000;"));
 }

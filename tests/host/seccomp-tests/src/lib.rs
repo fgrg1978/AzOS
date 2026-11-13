@@ -1052,6 +1052,7 @@ mod image_profiles {
         ("device", include_str!("../../../../crates/core/libsys/src/device.rs")),
         ("domain", include_str!("../../../../crates/core/libsys/src/domain.rs")),
         ("ipc", include_str!("../../../../crates/core/libsys/src/ipc.rs")),
+        ("fs", include_str!("../../../../crates/core/libsys/src/fs.rs")),
         ("mem", include_str!("../../../../crates/core/libsys/src/mem.rs")),
         ("port", include_str!("../../../../crates/core/libsys/src/port.rs")),
         ("ring", include_str!("../../../../crates/core/libsys/src/ring.rs")),
@@ -2725,6 +2726,12 @@ mod image_profiles {
         let src = "fn h(c: &mut sys::Cap<sys::targets::Endpoint>) { let _ = sys::caps::revoke(c); }";
         let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
         assert_eq!(calls, set(&[nr::SYS_CAP_REVOKE, nr::SYS_CAP_CLOSE]));
+        // The root directory is looked up through `caps::lookup`; the file the
+        // open mints is closed on drop.
+        let src = "fn r() { let f = sys::fs::open_root(b\"/fat/A\\0\", sys::OpenFlags::READ); }";
+        let (calls, ops) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+        assert_eq!(calls, set(&[nr::SYS_CAP_INFO, nr::SYS_INVOKE, nr::SYS_CAP_CLOSE]));
+        assert_eq!(ops, [azos_abi::invoke::NODE_OPENAT].into_iter().collect());
     }
 
     /// **Every shape of a held handle and of a typed call is seen:** a
@@ -2776,7 +2783,7 @@ mod image_profiles {
     #[test]
     #[should_panic(expected = "which libsys does not define")]
     fn a_typed_call_libsys_does_not_define_is_refused() {
-        let src = "fn f() { let _ = sys::fs::open_at(0); }";
+        let src = "fn f() { let _ = sys::ring::submit(0); }";
         let _ = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
     }
 
