@@ -71,13 +71,13 @@ crates/drivers/actuator	5	0	0	0	0	48
 crates/drivers/api	0	0	0	0	1	0
 crates/drivers/baro	0	0	0	0	1	0
 crates/drivers/base	0	0	0	0	1	0
-crates/drivers/block	86	7	1	0	0	91
+crates/drivers/block	87	7	1	0	0	91
 crates/drivers/bus	11	1	1	0	0	61
 crates/drivers/buzzer	0	0	0	0	1	0
 crates/drivers/cam-ring	6	0	1	0	0	79
 crates/drivers/camera	0	0	0	0	1	0
 crates/drivers/display	11	0	0	0	0	100
-crates/drivers/dma	22	12	2	0	0	41
+crates/drivers/dma	24	14	2	0	0	39
 crates/drivers/dtb	97	42	0	0	0	100
 crates/drivers/fb	10	1	2	0	0	39
 crates/drivers/firmware	2	1	0	0	0	100
@@ -107,7 +107,7 @@ crates/drivers/thermal	0	0	0	0	1	0
 crates/drivers/tpm	0	0	0	0	1	0
 crates/drivers/usb	19	1	1	0	0	33
 crates/drivers/usb-hid	0	0	0	0	1	0
-crates/drivers/virtio	156	45	8	0	0	91
+crates/drivers/virtio	156	45	8	0	0	90
 crates/drivers/virtio-proto	0	0	0	0	1	0
 crates/drivers/virtio-rng	0	0	0	0	1	-
 crates/fs	29	3	5	0	0	56
