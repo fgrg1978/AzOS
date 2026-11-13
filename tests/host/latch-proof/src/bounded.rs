@@ -199,6 +199,28 @@ fn no_key_means_no_release() {
 }
 
 #[test]
+fn a_release_by_warrant_clears_only_its_arming_past_no_held_source() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cleared = 0;
+    for &start in &STARTS {
+        let a = model::counter(start);
+        for arming in [a, a.wrapping_add(1), 0] {
+            for held in [None, Some(estop::Held::RcKill), Some(estop::Held::Geofence)] {
+                for valid in [true, false] {
+                    fresh();
+                    let sig = if valid { sign(ReleaseTarget::Latch { arming }, 3) } else { [0u8; 64] };
+                    model::release_by_warrant_end_to_end(start, arming, 3, &sig, held);
+                    cleared += (!model::armed(estop::estop_state()) && model::armed(start)) as u32;
+                }
+            }
+        }
+    }
+    assert!(cleared > 0, "no warrant ever released: the enumeration proves nothing");
+    estop::test_reset_operator_authority();
+    model::start(0);
+}
+
+#[test]
 fn a_warrant_releases_only_the_arming_it_names_once() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (mut released, mut refused) = (0, 0);

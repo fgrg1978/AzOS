@@ -31,7 +31,12 @@ estop-ingress-release-gap-canary = []
 estop-status-challenge-canary = []
 estop-line-skip-whole-canary = []
 estop-ingress-arrival-order-canary = []
-estop-release-v2-canary = []
+estop-ingress-release-off-canary = []
+estop-ingress-release-metered-canary = []
+# Kconfig ESTOP_INGRESS_RELEASE, on so the Judge's harness and the fuzz entry
+# reach the release; `--no-default-features` is the build without it.
+estop-ingress-release = []
+default = ["estop-ingress-release"]
 estop-ingress-no-push-filter-canary = []
 estop-ingress-no-peer-slot-canary = []
 estop-ingress-one-lane-canary = []

@@ -21,7 +21,7 @@ config-companion-tune-canary = ["azos_common/config-companion-tune-canary"]
 # Kconfig EFFECT_LEASES: the lease table (`lease.rs`) and its tests are built.
 # On here so the suite runs them; `--no-default-features` is the build with it
 # off (one gate row runs it).
-default = ["effect-leases", "estop-ingress"]
+default = ["effect-leases", "estop-ingress", "estop-ingress-release"]
 effect-leases = []
 # lease.rs: a lapsed lease is never fired. A known value, off unless the canary row builds with it.
 lease-never-expires-canary = []
@@ -33,6 +33,9 @@ estop-held-per-tick-canary = []
 # Kconfig ESTOP_INGRESS: the AZES parser (estop_ingress.rs). On by default so the
 # suite covers it; `--no-default-features` is the build without the option.
 estop-ingress = []
+# Kconfig ESTOP_INGRESS_RELEASE: a verified RELEASE frame goes out of the pass;
+# `--no-default-features --features estop-ingress` is the build without it.
+estop-ingress-release = ["estop-ingress"]
 # estop_ingress.rs's canaries: known values, off unless a canary row builds with them.
 estop-ingress-no-mac-canary = ["estop-ingress"]
 estop-ingress-no-arming-canary = ["estop-ingress"]
@@ -50,7 +53,8 @@ estop-ingress-release-gap-canary = ["estop-ingress"]
 estop-status-challenge-canary = ["estop-ingress"]
 estop-line-skip-whole-canary = ["estop-ingress"]
 estop-ingress-arrival-order-canary = ["estop-ingress"]
-estop-release-v2-canary = ["estop-ingress"]
+estop-ingress-release-off-canary = ["estop-ingress"]
+estop-ingress-release-metered-canary = ["estop-ingress"]
 estop-ingress-no-push-filter-canary = ["estop-ingress"]
 estop-ingress-no-peer-slot-canary = ["estop-ingress"]
 estop-ingress-one-lane-canary = ["estop-ingress"]
@@ -163,6 +167,8 @@ estop-warrant-arming-canary = []
 chain-deadline-canary = ["azos_abi/chain-deadline-canary"]
 # Pulled in by #[path] from crates/core/actuation/src/estop.rs.
 estop-release-past-held-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/estop.rs.
+estop-release-unwarranted-canary = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

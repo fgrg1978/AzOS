@@ -222,7 +222,13 @@ shared by every domain with an actuator.
   warrant names the new arming. The operator reads the arming number from the
   kernel's log line for a refused request. Wire: a `PKT_MODE` payload of
   `0xFF || arming (8, big-endian) || nonce (8, big-endian) || signature (64)`
-  (`LATCH_PROOF_BYTES` after the mode id); a shorter payload is a bare request. The
+  (`LATCH_PROOF_BYTES` after the mode id); a shorter payload is a bare request. Over the
+  e-stop ingress (Kconfig `ESTOP_INGRESS_RELEASE`) the same warrant comes in an
+  AZES RELEASE frame (arming and nonce at 64 bits, the signature, the frame's
+  tag) and goes through the same rule (`estop::release_by_warrant`): the tag
+  only gates the verification, the arming is refused before it when it is not
+  the current one, and the operator's key, nonce floor and arming are the one
+  release authority whichever source stopped the robot. The
   nonce floor is written to the flight recorder before the in-memory floor
   moves, so a proof captured before a reset cannot be replayed after it. With no
   durable recorder active the release **fails closed**: it is refused with a

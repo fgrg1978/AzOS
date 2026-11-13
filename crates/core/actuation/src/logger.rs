@@ -3098,7 +3098,7 @@ pub const ESTOP_RESTORED_UNREADABLE: u32 = 0xFFFF_FFFF;
 /// is a stop until someone says otherwise.
 pub const fn estop_action_latches(action: u8) -> Option<bool> {
     match action {
-        3 => Some(false),
+        crate::estop::ESTOP_ACTION_RELEASED => Some(false),
         7 => None,
         // The SAFE STOP of a dead motor commander: recorded, never latched.
         crate::estop::ESTOP_ACTION_COMMANDER_LOST => None,

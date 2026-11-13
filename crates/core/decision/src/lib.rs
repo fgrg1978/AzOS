@@ -456,10 +456,12 @@ pub enum Rule {
     /// was spent (a count of uses, or the effects of a window), or a stop went
     /// through a spent one (`azos_ipc::cap`, `CapTable::gate` and `charge_effect`).
     CapQuota,
-    /// The e-stop ingress refused a frame or a release (`azos_actuation::estop_ingress`, Kconfig
-    /// `ESTOP_INGRESS`): a frame that failed its filters or its tag, a release out of its gap, not
-    /// latched, denied by the operator's warrant or raced by a new latch, or refused until the v3
-    /// warrant signs the arming; a full receive ring, no key, no entropy for the boot id.
+    /// The e-stop ingress refused a frame or a release, or released the latch
+    /// (`azos_actuation::estop_ingress`, Kconfig `ESTOP_INGRESS`): a frame that failed its filters or
+    /// its tag, a release of another arming, out of its gap, not latched, off in this build
+    /// (`ESTOP_INGRESS_RELEASE`), denied by the operator's warrant, raced by a new latch or armed
+    /// again by a held source; a full receive ring, no key, no entropy for the boot id. A release
+    /// that cleared the latch is an `Admit`.
     EstopIngress,
     /// A stop source stopped again while the e-stop latch already held
     /// (`azos_actuation::estop::estop_stop`): the arming moved on, so a release prepared for the
@@ -1628,12 +1630,14 @@ pub const RULES: &[RuleInfo] = &[
     RuleInfo {
         // The subject is the transport (1 Ethernet, 2 UDP, 3 the serial line, 0 none). `why` is
         // `estop_ingress::why_code` (1-13) or an `estop_ingress::refusal` code; `ordinal` counts that
-        // code since boot (only the 1st, 10th, 100th... are written); `detail` the frame's counter,
-        // the release's nonce, or 0.
+        // code since boot (only the 1st, 10th, 100th... are written, but every refusal of a RELEASE
+        // frame whose tag verified); `detail` the frame's counter, the release's nonce, or 0. For a
+        // verified warrant's outcome (16 denied, 17 raced, 22 released, 23 armed again) `ordinal` is
+        // the denial's cause or the held source's action code, and `detail` the arming.
         name: "estop-ingress",
         subject: "transport",
         fields: ["why", "ordinal", "detail"],
-        rejected_if_yes: "-",
+        rejected_if_yes: "release the latch: the operator's warrant named its arming and no held source asserts",
         rejected_if_no: "act on it: an unauthenticated, replayed or stale frame would stop or release the machine",
     },
     RuleInfo {
@@ -1641,7 +1645,8 @@ pub const RULES: &[RuleInfo] = &[
         // GPIO kill switch, the ring-3 code, 8 the geofence, 12 the RC lost link, 13 the RC kill
         // switch, 15 a hang, 17 the flight failsafe, 19 an AZES frame, 20 the dead-man); `arming` the
         // latch's arming after the stop, `reason` that source's detail. A source whose condition
-        // holds over many passes writes one on each new assertion, not each pass.
+        // holds over many passes writes one on each new assertion, not each pass, and one when a
+        // release found its condition still set and armed the latch again (`reason` 2^32).
         name: "estop-restop",
         subject: "source",
         fields: ["arming", "reason", "-"],

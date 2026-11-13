@@ -140,6 +140,20 @@ fn a_release_never_clears_past_a_held_source() {
     crate::model::release_past_a_held_source(kani::any(), kani::any(), any_held());
 }
 
+// P4, P5
+/// The path of every warrant (`release_by_warrant`): from any word, with any
+/// arming, nonce, signature and held source, the latch reads clear afterwards
+/// only for an accepted warrant of the arming it was in, with no held source.
+#[kani::proof]
+#[kani::stub(azos_crypto::ed25519::sig_verify, sig_verify_any)]
+#[kani::stub(beh_test_drivers::timebase::now, now_any)]
+#[kani::stub(azos_decision::record, record_none)]
+#[kani::unwind(40)]
+fn a_release_by_warrant_clears_only_its_arming_past_no_held_source() {
+    crate::model::provision_key(&[1u8; 32]);
+    crate::model::release_by_warrant_end_to_end(kani::any(), kani::any(), kani::any(), &kani::any(), any_held());
+}
+
 // P4
 /// A warrant releases at most the arming it names, and once: from any latch
 /// word, with any arming, nonce and signature.

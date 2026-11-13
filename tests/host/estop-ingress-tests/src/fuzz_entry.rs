@@ -9,8 +9,11 @@
 //! states behind the filters: bit 0 writes the magic, version, device tag and
 //! boot of this robot, bit 1 writes a correct tag over a frame whose length
 //! is its kind's, bit 2 starts a new pass, bit 3 announces the frame's context
-//! word as the challenge, bits 4-5 pick the release view (arming: the frame's
-//! own or 7; nonce floor: 10, the frame's nonce less one, or its nonce).
+//! word as the challenge, bit 4 picks the release view's arming (the frame's
+//! own or 7), bits 5-6 its nonce floor (10, the frame's nonce less one, or its
+//! nonce), bit 7 says the latch holds. Every frame also goes through a
+//! [`Judge`] on a twin of the ingress, 600 ticks after the one before, with a
+//! release gap of 1000.
 //!
 //! The oracle is written here from the frame layout, not from the module: a tag
 //! computed with the same key, the device and boot compared as bytes. It checks
@@ -22,6 +25,10 @@
 //!  - the sequence floor moves only on a frame whose tag verified, and only up;
 //!  - a frame that is not a whole frame of this robot spends no tag verification, and a pass
 //!    never spends more than its budget;
+//!  - the pass hands out a release exactly when the step made a candidate, the
+//!    latch holds, Kconfig `ESTOP_INGRESS_RELEASE` is on, the gap has passed
+//!    since the last one handed out and none was this pass, and then it is
+//!    that candidate;
 //! and a panic anywhere is a finding. The loop is bounded by construction.
 
 use crate::estop_ingress::*;
@@ -33,8 +40,19 @@ pub const KEY: [u8; KEY_BYTES] = [0x5a; KEY_BYTES];
 pub const DEVICE: [u8; DEVICE_ID_BYTES] = *b"azos-robot-00001";
 pub const BOOT: u32 = 0xB007_0001;
 pub const BUDGET: u32 = 4;
-pub const ARMING: u32 = 7;
+pub const ARMING: u64 = 7;
 pub const NONCE_FLOOR: u64 = 10;
+pub const RELEASE_GAP: u64 = 1_000;
+const TICKS_PER_FRAME: u64 = 600;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Src;
+
+impl Source for Src {
+    fn transport(&self) -> u32 {
+        1
+    }
+}
 
 fn tag16(body: &[u8]) -> [u8; TAG_LEN] {
     let full = hmac_sha256(&KEY, &[TAG_CONTEXT, &DEVICE, body]);
@@ -70,6 +88,7 @@ pub struct Reached {
     pub stop: bool,
     pub heartbeat: bool,
     pub release_candidate: bool,
+    pub release: bool,
 }
 
 /// A whole frame of this robot, with its reserved bytes clear and a `seq` above
@@ -88,6 +107,10 @@ fn reaches_the_tag_check(f: &[u8], floor: u64) -> bool {
 pub fn estop_ingress(data: &[u8]) -> Reached {
     let mut reached = Reached::default();
     let mut ing = Ingress::new(KEY, DEVICE, BOOT, BUDGET).unwrap();
+    let mut twin = Ingress::new(KEY, DEVICE, BOOT, BUDGET).unwrap();
+    let mut judge = Judge::new(u64::MAX, RELEASE_GAP);
+    let mut out = Verdicts::<Src>::new();
+    let mut last_release: Option<u64> = None;
     let mut at = 0;
     let mut steps = 0usize;
     let mut spent_in_pass = 0u32;
@@ -114,26 +137,33 @@ pub fn estop_ingress(data: &[u8]) -> Reached {
         }
         if ctl & 4 != 0 {
             ing.begin_pass();
+            twin.begin_pass();
+            out = Verdicts::new();
             spent_in_pass = 0;
         }
         if ctl & 8 != 0 && f.len() >= 24 {
             ing.rotate_challenge(be32(&f, 20));
+            twin.rotate_challenge(be32(&f, 20));
             prev_challenge = challenge;
             challenge = Some(be32(&f, 20));
         }
-        let release_like = f.len() >= 32;
+        let release_like = f.len() >= 36;
         let view = View {
-            arming: if ctl & 0x10 != 0 && f.len() >= 24 { be32(&f, 20) } else { ARMING },
+            arming: if ctl & 0x10 != 0 && f.len() >= 28 { be64(&f, 20) } else { ARMING },
             nonce_floor: match (ctl >> 5) & 3 {
-                1 if release_like => be64(&f, 24).wrapping_sub(1),
-                2 if release_like => be64(&f, 24),
+                1 if release_like => be64(&f, 28).wrapping_sub(1),
+                2 if release_like => be64(&f, 28),
                 _ => NONCE_FLOOR,
             },
         };
+        let latched = ctl & 0x80 != 0;
+        let now = steps as u64 * TICKS_PER_FRAME;
 
         let floor = ing.seq_floor();
         let macs = ing.macs_spent();
         let act = ing.step(&f, &view);
+        let had = out.release.is_some();
+        judge.judge(&mut twin, Src, &f, &view, latched, now, &mut out);
         let spent = ing.macs_spent() - macs;
         let spent_in_pass_before = spent_in_pass;
         let valid = tag_valid(&f);
@@ -174,10 +204,25 @@ pub fn estop_ingress(data: &[u8]) -> Reached {
                 reached.release_candidate = true;
                 assert!(accepted && f[3] == KIND_RELEASE, "a release candidate without a valid tag for this robot");
                 assert!(r.arming == view.arming && r.nonce > view.nonce_floor);
-                assert_eq!(r.nonce, be64(&f, 24));
-                assert_eq!(r.sig[..], f[32..96]);
+                assert_eq!(r.arming, be64(&f, 20));
+                assert_eq!(r.nonce, be64(&f, 28));
+                assert_eq!(r.sig[..], f[36..100]);
             }
             Action::Drop(_) => {}
+        }
+        let gap_free = last_release.map_or(true, |t| now - t >= RELEASE_GAP);
+        let due = matches!(act, Action::ReleaseCandidate(_))
+            && latched
+            && cfg!(feature = "estop-ingress-release")
+            && gap_free
+            && !had;
+        if due {
+            reached.release = true;
+            last_release = Some(now);
+            assert!(matches!((act, out.release), (Action::ReleaseCandidate(c), Some((_, r))) if r == c),
+                    "a candidate that was due did not go out as itself");
+        } else if !had {
+            assert!(out.release.is_none(), "a release went out that was not due");
         }
     }
     assert!(steps <= MAX_FRAMES);
@@ -215,16 +260,18 @@ mod tests {
         }
     }
 
-    /// The seeds reach the states the oracle guards: a stop, a heartbeat and a
-    /// release candidate are each produced by some input, so the asserts above
-    /// are exercised and not vacuous.
+    /// The seeds reach the states the oracle guards: a stop, a heartbeat, a
+    /// release candidate and (with Kconfig `ESTOP_INGRESS_RELEASE`) a release
+    /// handed out are each produced by some input, so the asserts above are
+    /// exercised and not vacuous.
     #[test]
     fn the_seeds_reach_a_stop_a_heartbeat_and_a_release_candidate() {
-        let (mut stop, mut hb, mut rel) = (false, false, false);
+        let (mut stop, mut hb, mut cand, mut rel) = (false, false, false, false);
         for (_, bytes) in inputs() {
             let r = estop_ingress(&bytes);
-            (stop, hb, rel) = (stop | r.stop, hb | r.heartbeat, rel | r.release_candidate);
+            (stop, hb, cand, rel) = (stop | r.stop, hb | r.heartbeat, cand | r.release_candidate, rel | r.release);
         }
-        assert!(stop && hb && rel, "stop {stop}, heartbeat {hb}, release candidate {rel}");
+        assert!(stop && hb && cand, "stop {stop}, heartbeat {hb}, release candidate {cand}");
+        assert_eq!(rel, cfg!(feature = "estop-ingress-release"), "a release handed out: {rel}");
     }
 }

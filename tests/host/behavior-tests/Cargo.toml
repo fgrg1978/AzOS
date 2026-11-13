@@ -126,6 +126,8 @@ geofence = []
 rc-input = []
 # Pulled in by #[path] from crates/core/actuation/src/estop.rs.
 estop-release-past-held-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/estop.rs.
+estop-release-unwarranted-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

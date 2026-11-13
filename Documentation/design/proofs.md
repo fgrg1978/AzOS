@@ -32,6 +32,7 @@ one compare and swap against exactly that arming. All three ISAs have native
 | P3 | A latch event moves the arming number by exactly +1 modulo 2^63 and sets the armed bit; a release never moves it. Strictly monotonic except the single wrap from 2^63-1 to 0, which is 292 years of one latch event per nanosecond away. | `arming_counter_is_monotonic_modulo_2_63` (every starting word, not bounded), `latch_holds_under_any_interleaving` | `the_arming_counter_is_monotonic_modulo_2_63` |
 | P4 | A warrant releases at most the arming it names, and once. From any latch word: an accepted warrant clears the latch if and only if the latch is armed at exactly the signed arming, and offering the same warrant again is refused. An accepted nonce is spent: any later warrant for any target whose nonce is not strictly newer is refused; one nonce buys at most one release; with no operator key every release is refused. `ReleaseAuthority` is neither `Clone` nor `Copy` (compile-time check in `model.rs`). | `a_warrant_releases_only_the_arming_it_names_once`, `an_accepted_warrant_cannot_be_replayed`, `one_nonce_buys_one_release`, `no_key_means_no_release` | the same names in `bounded.rs`, with real Ed25519 signatures |
 | P5 | A release never leaves the latch clear while a held source (`estop::Held`: the RC lost link and kill switch, the geofence, the flight failsafe) asserts its condition. A release that names the current arming clears it when no held source asserts; with one, it takes the next arming in the same compare and swap and the latch stays armed (`Release::Relatched`); a release of another arming changes nothing. | `a_release_never_clears_past_a_held_source` | `a_release_never_clears_past_a_held_source` |
+| P4+P5 | The path every warrant takes (`release_by_warrant`: the companion's `PKT_MODE` and an AZES RELEASE frame): the latch reads clear afterwards only for an accepted warrant whose nonce is above the floor, naming the arming the latch was in, with no held source asserted; a refused warrant or one for another arming leaves the latch word as it was. | `a_release_by_warrant_clears_only_its_arming_past_no_held_source` | the same name, with real Ed25519 signatures |
 
 ### Bound
 
@@ -75,6 +76,9 @@ one compare and swap against exactly that arming. All three ISAs have native
   does not cover it and the warrant releases whichever arming is current. Kani
   fails `a_warrant_releases_only_the_arming_it_names_once`; the enumeration
   fails the test of the same name.
+* `estop-release-unwarranted-canary` hands the rule a warrant it never
+  verified. Kani and the enumeration fail
+  `a_release_by_warrant_clears_only_its_arming_past_no_held_source`.
 * `estop-release-past-held-canary` makes the release read no held source: the
   latch reads clear until that source's next pass. Kani and the enumeration
   fail `a_release_never_clears_past_a_held_source`.

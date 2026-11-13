@@ -31,6 +31,7 @@ req	SC-ESTOP-004	A release is bound to the arming it was verified for: a latch e
 req	SC-ESTOP-005	A release warrant is bound to this robot and to what it releases (the latch or one held device); a warrant for another robot or target is refused and spends nothing.
 req	SC-ESTOP-006	The nonce floor is durable before a release is accepted; with no durable recorder a release build refuses and keeps the latch.
 req	SC-ESTOP-007	The latch and the nonce floor survive a reboot and a log rotation.
+req	SC-ESTOP-008	A release while a held source still asserts its condition never leaves the latch clear: the latch takes the next arming instead.
 req	SC-SAFE-001	A missed effect deadline drives the device to its declared safe state, run by the kernel, and is handled by exactly one party.
 req	SC-SAFE-002	A held device is released only after its minimum hold and with a valid warrant for that device.
 
@@ -69,6 +70,7 @@ depends	crates/core/mm/src/ptprot.rs	page-table protection
 depends	crates/core/ipc/src/cap.rs	the capability that entitles a task to drive
 depends	crates/core/ipc/src/ep_queue.rs	delivery of the operator's frames
 depends	crates/domains/robot/safety-core/src/frames.rs	the operator frame handlers that call the release path
+depends	crates/domains/robot/safety-core/src/estop_in.rs	the e-stop ingress's enforcer that hands a verified RELEASE frame to the release path
 depends	crates/domains/robot/safety-core/src/actuation.rs	the ring-3 stop entry
 depends	crates/drivers/kill-switch/src/lib.rs	the physical kill switch
 
@@ -79,5 +81,6 @@ test	tests/host/actuation-tests/src/estop_ingress_tests.rs	the AZES v1 parser an
 test	tests/host/actuation-tests/src/envelope.rs	envelope rows
 test	tests/host/actuation-tests/src/held.rs	hold and release of a held device
 test	tests/host/actuation-tests/src/ext_conformance.rs	the latch runs the providers after the latch store
+test	tests/host/actuation-tests/src/estop_ingress_tests.rs	the release over AZES and a release past a held source
 test	tests/host/behavior-tests/src/estop_release_authority.rs	the release authority: key, nonce, durability, target
 test	tests/host/behavior-tests/src/lib.rs	the release against a racing arming

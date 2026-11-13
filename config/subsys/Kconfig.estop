@@ -14,7 +14,7 @@ config ESTOP_INGRESS
     help
       The AZES v1 frame parser and its `step` function
       (crates/core/actuation/src/estop_ingress.rs): a 48-byte STOP or
-      HEARTBEAT frame and a 112-byte RELEASE frame, each carrying a 4-byte
+      HEARTBEAT frame and a 116-byte RELEASE frame, each carrying a 4-byte
       device filter, the boot id the robot announced, a strictly increasing
       sequence number and a 16-byte HMAC-SHA256 tag under the robot's stop
       key (the primitives of crates/core/crypto; nothing new). A bad tag,
@@ -25,15 +25,10 @@ config ESTOP_INGRESS
       The ingress runs as an enforcer of the robot extension
       (crates/domains/robot/safety-core/src/estop_in.rs), in the enforcement
       task's real-time band, every ESTOP_INGRESS_POLL_MS. A verified STOP
-      latches the e-stop (`SAFETY_ESTOP` action 19). A RELEASE frame is
-      refused, every one, and recorded (`RELEASE_V3_REQUIRED`): the
-      operator's v2 release warrant signs the nonce and not the arming the
-      frame names, which only the frame's tag covers, so a holder of the
-      stop key could move an honest signature to a later arming. Releases
-      over AZES wait for the v3 warrant, which signs the arming; until then
-      the signed release over the companion link lifts the latch. A refusal
-      is a `Rule::EstopIngress`
-      record (the 1st, 10th, 100th... of each kind). The stop key is derived
+      latches the e-stop (`SAFETY_ESTOP` action 19). A RELEASE frame carries
+      the operator's signed warrant (ESTOP_INGRESS_RELEASE). A refusal is a
+      `Rule::EstopIngress` record (the 1st, 10th, 100th... of each kind, and
+      every one of a RELEASE frame whose tag verified). The stop key is derived
       from the keystore's board root (the BOOTMETA seed) and the device id:
       no key is built into the image, and without a root the ingress says so
       at boot and refuses every frame. The station derives the same key, so
@@ -43,8 +38,8 @@ config ESTOP_INGRESS
       ability to stop the robot. A stop key of its own, provisioned with the
       signed topology, would keep the two apart; there is no such key.
 
-      Pick at least one transport below; the robot sends its STATUS frame
-      (boot id, challenge, arming) on each one it has.
+      Pick at least one transport below; the robot sends its 56-byte STATUS
+      frame (boot id, challenge, the 64-bit arming) on each one it has.
 
       Cost: about 4 KiB of code and 2 KiB of RAM (the receive ring and the
       serial line's buffer); one enforcer pass every ESTOP_INGRESS_POLL_MS.
@@ -185,16 +180,52 @@ config ESTOP_INGRESS_PASS_FRAMES
 
       Cost: about 130 bytes of RAM per slot, two lanes.
 
+config ESTOP_INGRESS_RELEASE
+    # cargo-feature: estop-ingress-release
+    bool "Release over AZES: the operator's signed warrant in a RELEASE frame"
+    depends on USE_ROBOT
+    default y if ESTOP_INGRESS
+    help
+      On by default wherever the ingress is (the robot domain, its only
+      user): a robot the dead-man or the station stopped is released over
+      the same ingress once the link returns, with no TCP in the path.
+
+      A 116-byte RELEASE frame carries the arming it releases (64 bits, as
+      the station read it from STATUS), a nonce and the operator's Ed25519
+      warrant (`AZOS-RELEASE-v3`: purpose, device id, the arming, the
+      nonce), under the frame's tag. The tag only gates the verification:
+      a frame is refused before the signature is checked when its arming is
+      not the current one (a stop of any source since, the dead-man or a
+      STOP of another station, moved it on), its nonce is not above the
+      floor, the robot is not latched, or another one was verified within
+      ESTOP_INGRESS_RELEASE_GAP_MS. Then the warrant is verified and goes
+      through the one release rule every path shares (`estop_release_if`,
+      as the companion's `PKT_MODE`): the latch clears only at the arming
+      signed, and a release while a held source (the RC lost link or kill
+      switch, the geofence, the flight failsafe) still asserts its condition
+      arms the latch again instead. There is one release authority: the
+      operator's key, its nonce floor and the arming, whichever source
+      stopped the robot; holding the stop key releases nothing. The
+      release is a `SAFETY_ESTOP` action 3 record; each refusal of a
+      verified RELEASE frame is a `Rule::EstopIngress` record with its
+      reason.
+
+      Cost: one Ed25519 verification and the durable write of the nonce
+      floor in the enforcement task, at most once per
+      ESTOP_INGRESS_RELEASE_GAP_MS (not measured yet). Off: every RELEASE
+      frame is refused and recorded (`RELEASE_OFF`), and the signed release
+      over the companion link is the only way to lift the latch.
+
 config ESTOP_INGRESS_RELEASE_GAP_MS
     int "Least time between two release verifications (ms)"
     range 1 60000
     default 1000
     help
       A RELEASE frame that passed its tag, its arming and its nonce floor
-      would cost an Ed25519 verification (milliseconds in software) once the
-      v3 warrant is in; another within this gap is refused and recorded
-      without one, so a stolen stop key cannot keep the enforcement task in
-      signature checks. Until v3 every release is refused after this gap.
+      costs an Ed25519 verification (milliseconds in software); another
+      within this gap, or in the same pass, is refused and recorded without
+      one, so a stolen stop key cannot keep the enforcement task in
+      signature checks.
 
       Cost: none.
 
@@ -208,7 +239,7 @@ config ESTOP_INGRESS_STATUS_HZ
       name, and the latch and dead-man flags. Also sent at once when the
       latch changes and with every new challenge.
 
-      Cost: one 48-byte frame and one HMAC per transport per period.
+      Cost: one 56-byte frame and one HMAC per transport per period.
 
 config ESTOP_DEADMAN_CHALLENGE_MS
     int "Challenge rotation (ms)"

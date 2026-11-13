@@ -66,14 +66,22 @@ mod with_option {
         seal(f)
     }
 
-    fn release(seq: u64, arming: u32, nonce: u64) -> Vec<u8> {
-        let mut f = header(3, &DEVICE, BOOT, seq, 112);
-        f[20..24].copy_from_slice(&arming.to_be_bytes());
-        f[24..32].copy_from_slice(&nonce.to_be_bytes());
-        for (i, b) in f[32..96].iter_mut().enumerate() {
+    /// RELEASE: the arming (8 bytes) at 20, the nonce at 28, the signature at
+    /// 36..100, the tag over the 100 bytes before it.
+    fn release_signed(seq: u64, arming: u64, nonce: u64, sig: &[u8; 64]) -> Vec<u8> {
+        let mut f = header(3, &DEVICE, BOOT, seq, 116);
+        f[20..28].copy_from_slice(&arming.to_be_bytes());
+        f[28..36].copy_from_slice(&nonce.to_be_bytes());
+        f[36..100].copy_from_slice(sig);
+        seal(f)
+    }
+
+    fn release(seq: u64, arming: u64, nonce: u64) -> Vec<u8> {
+        let mut sig = [0u8; 64];
+        for (i, b) in sig.iter_mut().enumerate() {
             *b = 0xA0 ^ i as u8;
         }
-        seal(f)
+        release_signed(seq, arming, nonce, &sig)
     }
 
     fn fresh() -> Ingress {
@@ -191,7 +199,7 @@ mod with_option {
                 flips += 1;
             }
         }
-        assert_eq!(flips, (48 + 48 + 112) * 8);
+        assert_eq!(flips, (48 + 48 + 116) * 8);
     }
 
     #[test]
@@ -262,10 +270,8 @@ mod with_option {
         for n in 0..20_000u64 {
             i.begin_pass();
             let kind = 1 + (rng.next() % 3) as u8;
-            let mut f = header(kind, &DEVICE, BOOT, 100 + n, if kind == 3 { 112 } else { 48 });
-            let ctx = if kind == 3 { 7u32 } else { rng.next() as u32 };
-            f[20..24].copy_from_slice(&ctx.to_be_bytes());
-            for b in f[24..].iter_mut() {
+            let mut f = header(kind, &DEVICE, BOOT, 100 + n, if kind == 3 { 116 } else { 48 });
+            for b in f[20..].iter_mut() {
                 *b = rng.next() as u8;
             }
             if kind != 3 {
@@ -275,7 +281,8 @@ mod with_option {
                     f[20..24].copy_from_slice(&0x2222u32.to_be_bytes());
                 }
             } else {
-                f[24..32].copy_from_slice(&(1000 + n).to_be_bytes());
+                f[20..28].copy_from_slice(&7u64.to_be_bytes());
+                f[28..36].copy_from_slice(&(1000 + n).to_be_bytes());
             }
             let a = i.step(&f, &VIEW);
             assert!(is_drop(a), "random tag accepted: {a:?}");
@@ -286,7 +293,8 @@ mod with_option {
     #[test]
     fn the_module_holds_no_way_to_the_latch() {
         let src = include_str!("../../../../crates/core/actuation/src/estop_ingress.rs");
-        for name in ["estop_release_if", "ReleaseAuthority", "latch_and_stop", "estop_activate", "verify_operator_release", "ESTOP_STATE"] {
+        for name in ["estop_release_if", "release_by_warrant", "ReleaseAuthority", "latch_and_stop", "estop_activate",
+                     "verify_operator_release", "ESTOP_STATE"] {
             assert!(!src.contains(name), "estop_ingress.rs names {name}");
         }
     }
@@ -381,6 +389,11 @@ mod with_option {
         assert!(ingress.contains("#[cfg(feature = \"estop-legacy-uart\")]\n        crate::enforce::legacy_estop_bytes("));
         for block in rest.split("\nconfig ").skip(1) {
             let name = block.split_whitespace().next().unwrap();
+            if name == "ESTOP_INGRESS_RELEASE" {
+                let d: Vec<&str> = block.lines().map(str::trim).filter(|l| l.starts_with("default ")).collect();
+                assert_eq!(d, ["default y if ESTOP_INGRESS"], "the release over AZES is on wherever the ingress is");
+                continue;
+            }
             assert!(!block.contains("default y"), "{name} is on by default");
             if block.lines().nth(1).is_some_and(|l| l.contains("cargo-feature")) {
                 assert!(block.contains("depends on USE_ROBOT"), "{name} does not name the robot domain");
@@ -397,16 +410,18 @@ mod with_option {
     #[test]
     fn the_status_frame_names_boot_challenge_and_arming_under_the_stop_key() {
         let mut i = fresh();
-        let f = i.status(7, status::LATCHED | status::DEADMAN_ARMED);
+        let arming = (1u64 << 40) + 7;
+        let f = i.status(arming, status::LATCHED | status::DEADMAN_ARMED);
+        assert_eq!(f.len(), 56);
         assert_eq!(&f[..4], &[b'A', b'E', 1, 0x81]);
         assert_eq!(&f[4..8], &dev_tag(&DEVICE));
         assert_eq!(&f[8..12], &BOOT.to_be_bytes());
         assert_eq!(&f[12..20], &1u64.to_be_bytes());
         assert_eq!(&f[20..24], &0x2222u32.to_be_bytes());
         assert_eq!(f[24], 3);
-        assert_eq!(&f[25..29], &7u32.to_be_bytes());
-        assert!(f[29..32].iter().all(|&b| b == 0));
-        assert_eq!(&f[32..], &tag16(&KEY, &DEVICE, &f[..32]));
+        assert!(f[25..32].iter().all(|&b| b == 0));
+        assert_eq!(&f[32..40], &arming.to_be_bytes(), "the arming at its full 64 bits");
+        assert_eq!(&f[40..], &tag16(&KEY, &DEVICE, &f[..40]));
         let g = i.status(7, 0);
         assert_eq!(&g[12..20], &2u64.to_be_bytes(), "every STATUS carries a new counter");
         assert_eq!(i.step(&f, &VIEW), Action::Drop(Why::Kind), "a reflected STATUS is no frame of the operator's");
@@ -554,25 +569,221 @@ mod with_option {
         }
     }
 
+    /// Kconfig `ESTOP_INGRESS_RELEASE` off: a verified RELEASE on a latched
+    /// robot is refused and recorded, the first as a marker and the next as a
+    /// record of the pass's own; none goes out. Canary
+    /// `estop-ingress-release-off-canary` (the release goes out).
+    #[cfg(not(feature = "estop-ingress-release"))]
     #[test]
-    fn a_release_over_azes_is_refused_and_recorded_until_the_v3_warrant() {
+    fn a_release_over_azes_is_refused_and_recorded_when_its_option_is_off() {
         let mut i = fresh();
         let mut j = Judge::new(500, 1_000);
         let mut out = Verdicts::new();
         assert!(j.judge(&mut i, Via(2), &release(1, 7, 11), &VIEW, true, 5_000, &mut out), "its tag verified");
+        assert!(out.release.is_none(), "a release went out with the option off");
         j.flush(&mut out);
-        assert_eq!(out.records(), &[Record { transport: 2, why: refusal::RELEASE_V3_REQUIRED, ordinal: 1, detail: 11 }]);
-        assert!(out.stop.is_none());
+        assert_eq!(out.records(), &[Record { transport: 2, why: refusal::RELEASE_OFF, ordinal: 1, detail: 11 }]);
         let mut out = Verdicts::new();
         assert!(j.judge(&mut i, Via(1), &release(2, 7, 12), &VIEW, true, 9_000, &mut out));
-        assert_eq!(j.drops().count(refusal::RELEASE_V3_REQUIRED), 2);
-        let mut out = Verdicts::new();
-        j.judge(&mut i, Via(1), &release(3, 7, 13), &VIEW, false, 20_000, &mut out);
-        j.flush(&mut out);
-        assert_eq!(out.records()[0].why, refusal::RELEASE_NOT_LATCHED);
-        let judge = include_str!("../../../../crates/core/actuation/src/estop_ingress.rs");
-        let verdicts = judge.split("pub struct Verdicts").nth(1).and_then(|r| r.split("\n}").next()).unwrap();
-        assert!(!verdicts.contains("Release"), "a pass's verdicts carry no release");
+        assert!(out.release.is_none());
+        assert_eq!(out.refused(), &[Record { transport: 1, why: refusal::RELEASE_OFF, ordinal: 2, detail: 12 }]);
+        let estop_in = include_str!("../../../../crates/domains/robot/safety-core/src/estop_in.rs");
+        assert!(estop_in.contains("#[cfg(feature = \"estop-ingress-release\")]\nfn release("),
+                "the kernel's release path is built only with the option");
+    }
+
+    /// A release over AZES as the kernel's pass runs it: the frame judged,
+    /// the one candidate of the pass verified and handed to the release rule
+    /// (`estop::release_by_warrant`, as `estop_in.rs` does), with the
+    /// operator's real Ed25519 warrant over the layout of `AZOS-RELEASE-v3`.
+    #[cfg(feature = "estop-ingress-release")]
+    mod release_over_azes {
+        use super::*;
+        use crate::estop::{self, Held, Release, ReleaseDenial};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        fn operator() -> SigningKey {
+            SigningKey::from_bytes(&[0x42; 32])
+        }
+
+        fn sign_with(key: &SigningKey, arming: u64, nonce: u64) -> [u8; 64] {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(estop::RELEASE_CONTEXT);
+            msg.push(estop::RELEASE_PURPOSE_LATCH);
+            msg.extend_from_slice(&DEVICE);
+            msg.extend_from_slice(&[0, 0, 0]);
+            msg.extend_from_slice(&arming.to_be_bytes());
+            msg.extend_from_slice(&nonce.to_be_bytes());
+            assert_eq!(msg.len(), estop::RELEASE_MSG_LEN);
+            key.sign(&msg).to_bytes()
+        }
+
+        fn warrant(arming: u64, nonce: u64) -> [u8; 64] {
+            sign_with(&operator(), arming, nonce)
+        }
+
+        fn provisioned() -> std::sync::MutexGuard<'static, ()> {
+            let g = crate::ext_conformance::fresh();
+            estop::test_reset_operator_authority();
+            assert!(estop::operator_authority_init(&operator().verifying_key().to_bytes()));
+            estop::release_device_init(&DEVICE);
+            g
+        }
+
+        fn arming() -> u64 {
+            estop::arming_of(estop::estop_state())
+        }
+
+        type Outcome = Option<Result<Release, ReleaseDenial>>;
+
+        /// One pass over `frames`, then the pass's release, if any.
+        fn pass(i: &mut Ingress, j: &mut Judge, frames: &[Vec<u8>], now: u64) -> (Verdicts<Via>, Outcome) {
+            let word = estop::estop_state();
+            let view = View { arming: estop::arming_of(word), nonce_floor: estop::release_nonce_floor() };
+            let mut out = Verdicts::new();
+            i.begin_pass();
+            for f in frames {
+                j.judge(i, Via(1), f, &view, word & 1 == 1, now, &mut out);
+            }
+            j.flush(&mut out);
+            let done = out.release.map(|(_, r)| estop::release_by_warrant(r.arming, r.nonce, &r.sig));
+            (out, done)
+        }
+
+        fn whys(out: &Verdicts<Via>) -> Vec<u8> {
+            out.records().iter().chain(out.refused()).map(|r| r.why).collect()
+        }
+
+        #[test]
+        fn the_operators_warrant_for_the_current_arming_releases_the_latch_once() {
+            let _g = provisioned();
+            assert!(estop::estop_stop(estop::ESTOP_ACTION_REMOTE_FRAME, 0));
+            let a = arming();
+            let (mut i, mut j) = (fresh(), Judge::new(500, 1_000));
+            let (out, done) = pass(&mut i, &mut j, &[release_signed(1, a, 5, &warrant(a, 5))], 10_000);
+            assert!(out.release.is_some_and(|(_, r)| r.arming == a && r.nonce == 5));
+            assert_eq!(done, Some(Ok(Release::Cleared)));
+            assert!(!estop::estop_is_active());
+            assert_eq!(estop::release_nonce_floor(), 5);
+            assert!(estop::estop_stop(estop::ESTOP_ACTION_REMOTE_FRAME, 0), "stopped again");
+            let b = arming();
+            let (out, done) = pass(&mut i, &mut j, &[release_signed(2, b, 5, &warrant(b, 5))], 20_000);
+            assert_eq!((done, whys(&out)), (None, vec![why_code(Why::NonceAtFloor)]), "a spent nonce is refused");
+            assert!(estop::estop_is_active());
+        }
+
+        /// One release authority, whichever source stopped: a warrant the
+        /// station prepared for the arming its STOP set is refused, before
+        /// its signature is checked, once the GPIO kill switch stopped the
+        /// robot again; the nonce floor does not move. A warrant for the new
+        /// arming releases. Canary `estop-ingress-no-arming-canary` (the stale
+        /// frame is verified).
+        // REQ: SC-ESTOP-004
+        #[test]
+        fn a_release_for_an_arming_another_source_moved_on_is_refused_before_its_warrant_is_checked() {
+            let _g = provisioned();
+            assert!(estop::estop_stop(estop::ESTOP_ACTION_REMOTE_FRAME, 0));
+            let a = arming();
+            let stale = release_signed(1, a, 7, &warrant(a, 7));
+            assert!(!estop::estop_stop(2, 17), "the kill switch stops the held latch again");
+            let (mut i, mut j) = (fresh(), Judge::new(500, 1_000));
+            let (out, done) = pass(&mut i, &mut j, &[stale], 10_000);
+            assert!(out.release.is_none() && done.is_none(), "a release for arming {a} went to the verifier at {}", arming());
+            assert_eq!(whys(&out), [why_code(Why::StaleArming)]);
+            assert_eq!(estop::release_nonce_floor(), 0, "the warrant was checked");
+            assert!(estop::estop_is_active());
+            let b = arming();
+            let (_, done) = pass(&mut i, &mut j, &[release_signed(2, b, 8, &warrant(b, 8))], 20_000);
+            assert_eq!(done, Some(Ok(Release::Cleared)));
+        }
+
+        /// The tag is no warrant: a frame under a valid tag whose signature
+        /// is another key's, or the operator's for another arming moved under
+        /// a fresh tag to the current one, is denied and the latch holds.
+        /// Canary `estop-release-unwarranted-canary` (the warrant is not checked).
+        // REQ: SC-ESTOP-002
+        #[test]
+        fn a_release_whose_warrant_does_not_verify_is_denied_and_the_latch_holds() {
+            let _g = provisioned();
+            assert!(estop::estop_stop(estop::ESTOP_ACTION_REMOTE_FRAME, 0));
+            let a = arming();
+            let honest = warrant(a, 3);
+            assert!(!estop::estop_stop(estop::ESTOP_ACTION_REMOTE_FRAME, 0), "a stop-key holder stops again first");
+            let b = arming();
+            let (mut i, mut j) = (fresh(), Judge::new(500, 1_000));
+            let (_, done) = pass(&mut i, &mut j, &[release_signed(1, b, 3, &honest)], 10_000);
+            assert_eq!(done, Some(Err(ReleaseDenial::BadOrReplayedProof)), "a warrant for arming {a} released {b}");
+            let forged = sign_with(&SigningKey::from_bytes(&[0x99; 32]), b, 4);
+            let (_, done) = pass(&mut i, &mut j, &[release_signed(2, b, 4, &forged)], 20_000);
+            assert_eq!(done, Some(Err(ReleaseDenial::BadOrReplayedProof)));
+            assert!(estop::estop_is_active());
+            assert_eq!(arming(), b);
+        }
+
+        #[test]
+        fn a_release_while_a_held_source_asserts_arms_the_latch_again() {
+            let _g = provisioned();
+            assert_eq!(Held::RcKill.stop(true, 1500), Some(true));
+            let a = arming();
+            let (mut i, mut j) = (fresh(), Judge::new(500, 1_000));
+            let (_, done) = pass(&mut i, &mut j, &[release_signed(1, a, 9, &warrant(a, 9))], 10_000);
+            assert_eq!(done, Some(Ok(Release::Relatched(Held::RcKill))));
+            assert!(estop::estop_is_active());
+            assert_eq!(arming(), a + 1);
+            assert_eq!(Held::RcKill.stop(false, 0), None);
+        }
+
+        #[test]
+        fn an_arming_past_32_bits_is_carried_whole_from_status_to_the_release() {
+            let _g = provisioned();
+            let a = (1u64 << 40) + 3;
+            estop::proof_set_state((a << 1) | 1);
+            let mut i = fresh();
+            let st = i.status(a, status::LATCHED);
+            let seen = u64::from_be_bytes(st[32..40].try_into().unwrap());
+            assert_eq!(seen, a);
+            let mut j = Judge::new(500, 1_000);
+            let (_, done) = pass(&mut i, &mut j, &[release_signed(1, a & 0xFFFF_FFFF, 1, &warrant(a & 0xFFFF_FFFF, 1))], 10_000);
+            assert_eq!(done, None, "the arming's low 32 bits named the latch");
+            let (_, done) = pass(&mut i, &mut j, &[release_signed(2, seen, 2, &warrant(seen, 2))], 20_000);
+            assert_eq!(done, Some(Ok(Release::Cleared)));
+        }
+
+        /// One verification per pass and per gap: a second verified RELEASE
+        /// in the pass is refused without one, as is one inside the gap.
+        #[test]
+        fn one_release_is_verified_per_pass_and_per_gap() {
+            let _g = provisioned();
+            assert!(estop::estop_stop(estop::ESTOP_ACTION_REMOTE_FRAME, 0));
+            let a = arming();
+            let (mut i, mut j) = (fresh(), Judge::new(500, 1_000));
+            let bad = |seq, nonce| release_signed(seq, a, nonce, &[0x11; 64]);
+            let (out, done) = pass(&mut i, &mut j, &[bad(1, 20), bad(2, 21)], 10_000);
+            assert_eq!(done, Some(Err(ReleaseDenial::BadOrReplayedProof)));
+            assert_eq!(whys(&out), [refusal::RELEASE_GAP]);
+            let (out, done) = pass(&mut i, &mut j, &[release_signed(3, a, 22, &warrant(a, 22))], 10_500);
+            assert_eq!((done, whys(&out)), (None, vec![refusal::RELEASE_GAP]), "inside the gap");
+            let (_, done) = pass(&mut i, &mut j, &[release_signed(4, a, 23, &warrant(a, 23))], 11_000);
+            assert_eq!(done, Some(Ok(Release::Cleared)));
+        }
+
+        /// Every refusal of a RELEASE frame whose tag verified is a record:
+        /// the 1st, 10th, 100th... as the code's durable marker, every other
+        /// one in the pass's own list. Canary
+        /// `estop-ingress-release-metered-canary` (only the markers).
+        #[test]
+        fn every_refusal_of_a_verified_release_frame_is_a_record() {
+            let _g = provisioned();
+            assert!(estop::estop_stop(estop::ESTOP_ACTION_REMOTE_FRAME, 0));
+            let a = arming();
+            let (mut i, mut j) = (fresh(), Judge::new(500, 1_000));
+            for n in 1..=12u64 {
+                let (out, done) = pass(&mut i, &mut j, &[release(n, a + 1, 100 + n)], 10_000 * n);
+                assert!(done.is_none());
+                let all: Vec<(u8, u32)> = out.records().iter().chain(out.refused()).map(|r| (r.why, r.ordinal)).collect();
+                assert_eq!(all, [(why_code(Why::StaleArming), n as u32)], "refusal {n} of a verified release");
+            }
+        }
     }
 
     #[test]
@@ -581,7 +792,8 @@ mod with_option {
             Why::Replay, Why::Budget, Why::BadTag, Why::StaleChallenge, Why::StaleArming, Why::NonceAtFloor];
         let mut codes: Vec<u8> = all.iter().map(|&w| why_code(w)).collect();
         codes.extend([refusal::RELEASE_GAP, refusal::RELEASE_NOT_LATCHED, refusal::RELEASE_DENIED,
-            refusal::RELEASE_RACED, refusal::RING_FULL, refusal::NO_KEY, refusal::RELEASE_V3_REQUIRED, refusal::NO_ENTROPY]);
+            refusal::RELEASE_RACED, refusal::RING_FULL, refusal::NO_KEY, refusal::RELEASE_OFF, refusal::NO_ENTROPY,
+            refusal::RELEASED, refusal::RELEASE_RELATCHED]);
         let n = codes.len();
         codes.sort();
         codes.dedup();
@@ -870,19 +1082,19 @@ mod restop {
         let device = *b"azos-robot-00001";
         let mut i = Ingress::new(key, device, 1, 8).unwrap();
         assert!(estop::estop_stop(0, 0));
-        let before = (estop::estop_state() >> 1) as u32;
+        let before = estop::arming_of(estop::estop_state());
         assert!(!estop::estop_stop(0, 0));
-        let view = View { arming: (estop::estop_state() >> 1) as u32, nonce_floor: 0 };
+        let view = View { arming: estop::arming_of(estop::estop_state()), nonce_floor: 0 };
         let d = azos_crypto::sha256::sha256(&device);
         let mut f = vec![0u8; RELEASE_LEN];
         f[..4].copy_from_slice(&[b'A', b'E', 1, KIND_RELEASE]);
         f[4..8].copy_from_slice(&d[..4]);
         f[8..12].copy_from_slice(&1u32.to_be_bytes());
         f[12..20].copy_from_slice(&1u64.to_be_bytes());
-        f[20..24].copy_from_slice(&before.to_be_bytes());
-        f[24..32].copy_from_slice(&5u64.to_be_bytes());
-        let t = azos_crypto::hkdf::hmac_sha256(&key, &[TAG_CONTEXT, &device, &f[..96]]);
-        f[96..].copy_from_slice(&t[..16]);
+        f[20..28].copy_from_slice(&before.to_be_bytes());
+        f[28..36].copy_from_slice(&5u64.to_be_bytes());
+        let t = azos_crypto::hkdf::hmac_sha256(&key, &[TAG_CONTEXT, &device, &f[..100]]);
+        f[100..].copy_from_slice(&t[..16]);
         assert_eq!(i.step(&f, &view), Action::Drop(Why::StaleArming));
     }
 
@@ -982,6 +1194,7 @@ mod held {
     /// `Rule::EstopRestop` record naming the source; the clear stamp stays.
     /// Once the condition is clear, a warrant for the new arming releases.
     /// Canary `estop-release-past-held-canary` (the release reads no held source).
+    // REQ: SC-ESTOP-008
     #[test]
     fn a_release_while_a_held_source_asserts_arms_the_latch_again() {
         for src in Held::ALL {

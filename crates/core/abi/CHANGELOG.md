@@ -61,9 +61,10 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   and `spec_end` (a held chain of drives, committed through the gate or dropped),
   appended after `command`; `UNSUPPORTED` unless Kconfig `EFFECT_SPECULATION`.
   Decision rule `speculative` (98). No syscall number or capability kind is added.
-- Decision rule `estop-ingress` (100): the e-stop ingress's refused frames and releases.
-  No syscall number or capability kind is added.
-
+- Decision rule `estop-ingress` (100): the e-stop ingress's refused frames and releases,
+  and a release over AZES that cleared the latch. Decision rule `estop-restop` (101): a
+  stop on a held latch, or a release a held source armed again. No syscall number or
+  capability kind is added.
 - `MSG_LATE` (bit 29 of `MsgDesc::flags`, kernel-set on the answer of a call): the
   call carried a deadline and was answered after the deadline the kernel held it
   to. `ALT_CEILING` and `ALT_LATE` (kernel-side kind words of the

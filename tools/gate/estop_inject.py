@@ -31,9 +31,25 @@ record, `--device-id`; the all-zero id of a development image without one).
   3. STOPs on the held latch: STATUS must show the arming moved on (a
      release for the previous arming is no longer valid).
 
+`--sequence release` (another boot, with `--operator-priv`, the operator's
+Ed25519 key whose public half the row wrote into the image), heartbeats on
+the current challenge all along so the dead-man stays fed:
+  1. a STOP latches the robot at arming A; the operator signs a warrant for A;
+  2. another STOP moves the arming to B: the warrant for A, sent in a RELEASE
+     frame under a valid tag, must leave the robot latched;
+  3. a RELEASE for B whose signature is not the operator's: still latched;
+  4. the operator's warrant for B: STATUS must turn unlatched;
+  5. a STOP (arming C) and the warrant for B sent again: still latched;
+  6. the operator's warrant for C: unlatched.
+The warrant is `AZOS-RELEASE-v3 || 1 || device id || 0 || 0 0 || arming (8) ||
+nonce (8)`, signed with the `cryptography` package (imported only for this
+sequence).
+
 Exit 0 and `estop-inject: PASS` only when every step saw what it waits for.
-Frame layout: rfcs/design-estop-without-tcp.md section 3; the kernel side is
-crates/core/actuation/src/estop_ingress.rs. Standard library only.
+Frame layout: rfcs/design-estop-without-tcp.md section 3 (the RELEASE frame
+and STATUS carry the arming at 64 bits); the kernel side is
+crates/core/actuation/src/estop_ingress.rs. Standard library only, but for the
+release sequence's signatures.
 """
 import argparse
 import hashlib
@@ -47,7 +63,9 @@ ETH_TYPE = 0x88B5
 TAG_CONTEXT = b"AZOS-ESTOP-v1"
 KEY_CONTEXT = b"AZOS-ESTOP-KEY-v1"
 ROOT_LABEL = b"azos keystore root v1"
-STOP, HEARTBEAT, STATUS = 1, 2, 0x81
+STOP, HEARTBEAT, RELEASE, STATUS = 1, 2, 3, 0x81
+STATUS_LEN = 56
+RELEASE_CONTEXT = b"AZOS-RELEASE-v3"
 LATCHED, DEADMAN_ARMED, DEADMAN_FIRED = 1, 2, 4
 STATION_MAC = bytes.fromhex("020000000099")
 FLOODER_MAC = bytes.fromhex("020000000066")
@@ -82,12 +100,19 @@ class Station:
             self.seq += 1
             seq = self.seq
         boot = self.status["boot"] if boot is None else boot
-        body = b"AE" + bytes([1, kind]) + self.dev + struct.pack(">IQI", boot, seq, ctx)
+        body = b"AE" + bytes([1, kind]) + self.dev + struct.pack(">IQI", boot, seq, ctx & 0xFFFFFFFF)
         body += bytes([reason]) + bytes(7)
         t = bytearray(tag(self.key, self.device, body))
         if bad:
             t[0] ^= 0x80
         return body + bytes(t)
+
+    def release(self, arming, nonce, sig):
+        """A RELEASE frame: the arming and the nonce at 64 bits, the warrant, the tag."""
+        self.seq += 1
+        body = b"AE" + bytes([1, RELEASE]) + self.dev + struct.pack(">IQQQ", self.status["boot"], self.seq, arming, nonce)
+        body += sig
+        return body + tag(self.key, self.device, body)
 
     def send(self, payload, src=STATION_MAC):
         eth = self.robot_mac + src + struct.pack(">H", ETH_TYPE) + payload
@@ -104,12 +129,12 @@ class Station:
                 data, _ = self.sock.recvfrom(2048)
             except socket.timeout:
                 return
-            if len(data) < 14 + 48 or struct.unpack(">H", data[12:14])[0] != ETH_TYPE:
+            if len(data) < 14 + STATUS_LEN or struct.unpack(">H", data[12:14])[0] != ETH_TYPE:
                 continue
-            p = data[14:14 + 48]
+            p = data[14:14 + STATUS_LEN]
             if p[:4] != b"AE\x01" + bytes([STATUS]):
                 continue
-            if not hmac.compare_digest(p[32:], tag(self.key, self.device, p[:32])):
+            if not hmac.compare_digest(p[40:], tag(self.key, self.device, p[:40])):
                 if not self.bad_status:
                     print(f"estop-inject: a STATUS frame whose tag does not verify under the derived key: "
                           f"{p.hex()} (this device's filter is {self.dev.hex()})")
@@ -118,7 +143,7 @@ class Station:
             boot, seq, challenge = struct.unpack(">IQI", p[8:24])
             self.robot_mac = data[6:12]
             self.status = {"boot": boot, "seq": seq, "challenge": challenge, "flags": p[24],
-                           "arming": struct.unpack(">I", p[25:29])[0]}
+                           "arming": struct.unpack(">Q", p[32:40])[0]}
             if self.first_challenge is None:
                 self.first_challenge = challenge
 
@@ -141,7 +166,8 @@ def main():
     ap.add_argument("--qemu", type=int, required=True, help="UDP port of QEMU's end")
     ap.add_argument("--device-id", default="00" * 16, help="the 32 hex digits of the image's device record")
     ap.add_argument("--boot-wait", type=float, default=180.0)
-    ap.add_argument("--sequence", choices=("deadman", "flood"), default="deadman")
+    ap.add_argument("--sequence", choices=("deadman", "flood", "release"), default="deadman")
+    ap.add_argument("--operator-priv", help="the operator's 32-byte Ed25519 private key (release)")
     a = ap.parse_args()
 
     seed = open(a.seed, "rb").read()
@@ -178,6 +204,8 @@ def main():
     if not st.wait_flags(DEADMAN_ARMED, DEADMAN_ARMED, 5.0, every=fresh_heartbeat):
         return fail("heartbeats echoing the current challenge did not arm the dead-man")
     print("estop-inject: the dead-man armed")
+    if a.sequence == "release":
+        return release(st, fail, fresh_heartbeat, a.operator_priv)
     return flood(st, fail, fresh_heartbeat) if a.sequence == "flood" else deadman(st, fail)
 
 
@@ -233,6 +261,83 @@ def flood(st, fail, fresh_heartbeat):
     if st.status["arming"] <= held:
         return fail(f"a STOP on the held latch did not arm it again (arming {held} -> {st.status['arming']})")
     print(f"estop-inject: a STOP on the held latch armed it again ({held} -> {st.status['arming']})")
+    print("estop-inject: PASS")
+    return 0
+
+
+def release(st, fail, fresh_heartbeat, priv_path):
+    """Stops, a stale warrant, a forged one, the right one, a replay, the right one again."""
+    if not priv_path:
+        return fail("--operator-priv is required for the release sequence")
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    except ImportError:
+        return fail("the release sequence signs with the 'cryptography' package: pip install cryptography")
+    operator = Ed25519PrivateKey.from_private_bytes(open(priv_path, "rb").read())
+
+    def warrant(arming, nonce):
+        msg = (RELEASE_CONTEXT + bytes([1]) + st.device + bytes([0]) + bytes(2)
+               + arming.to_bytes(8, "big") + nonce.to_bytes(8, "big"))
+        return operator.sign(msg)
+
+    def stop_until(cond, what):
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end and not cond():
+            st.send(st.frame(STOP, st.status["arming"], reason=0x35))
+            fresh_heartbeat()
+            st.poll(time.monotonic() + 0.2)
+        return cond() or fail(what)
+
+    def hold(frame, secs=1.5):
+        """Send `frame` once, keep the dead-man fed; True while the robot stays latched."""
+        st.send(frame)
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            fresh_heartbeat()
+            st.poll(time.monotonic() + 0.1)
+            if not st.status["flags"] & LATCHED:
+                return False
+        return True
+
+    def released_by(arming, nonce, sig):
+        end = time.monotonic() + 4.0
+        while time.monotonic() < end:
+            st.send(st.release(arming, nonce, sig))
+            for _ in range(3):
+                fresh_heartbeat()
+                st.poll(time.monotonic() + 0.1)
+            if not st.status["flags"] & LATCHED:
+                return True
+        return False
+
+    if stop_until(lambda: st.status["flags"] & LATCHED, "a STOP did not latch the robot") is not True:
+        return 1
+    a = st.status["arming"]
+    stale = warrant(a, 1)
+    if stop_until(lambda: st.status["arming"] > a, "a STOP on the held latch did not move the arming") is not True:
+        return 1
+    b = st.status["arming"]
+    if not hold(st.release(a, 1, stale)):
+        return fail(f"the operator's warrant for arming {a} released the latch at arming {b}")
+    print(f"estop-inject: the warrant for arming {a} was refused at arming {b}")
+    if not hold(st.release(b, 2, bytes(64))):
+        return fail("a RELEASE whose signature is not the operator's released the latch")
+    print("estop-inject: a RELEASE with a forged signature was refused")
+    right = warrant(b, 3)
+    if not released_by(b, 3, right):
+        return fail(f"the operator's warrant for arming {b} did not release the latch")
+    print(f"estop-inject: the operator's warrant for arming {b} released the latch")
+    if st.status["flags"] & DEADMAN_FIRED:
+        return fail("the dead-man fired during the release sequence")
+    if stop_until(lambda: st.status["flags"] & LATCHED, "a STOP after the release did not latch") is not True:
+        return 1
+    c = st.status["arming"]
+    if not hold(st.release(b, 3, right)):
+        return fail(f"the warrant for arming {b}, sent again, released the latch at arming {c}")
+    print(f"estop-inject: the warrant for arming {b}, sent again, was refused at arming {c}")
+    if not released_by(c, 4, warrant(c, 4)):
+        return fail(f"the operator's warrant for arming {c} did not release the latch")
+    print(f"estop-inject: the operator's warrant for arming {c} released the latch")
     print("estop-inject: PASS")
     return 0
 

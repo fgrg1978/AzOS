@@ -9,10 +9,12 @@
 //! [`udp_rx`]) or, for the line, the bytes into the assembler; each pass
 //! judges what is there (`azos_actuation::estop_ingress::Judge`), STOP frames
 //! first, and acts after its locks are dropped: `latch_and_stop` takes locks of
-//! its own. A verified STOP latches; a RELEASE is refused until the operator's
-//! warrant signs the arming (v3); silence after a heartbeat fires the dead-man
-//! (Kconfig `ESTOP_DEADMAN_*`); STATUS goes out on every transport. A refusal
-//! is a `Rule::EstopIngress` record, the 1st, 10th, 100th... of each code.
+//! its own. A verified STOP latches; a verified RELEASE (Kconfig
+//! `ESTOP_INGRESS_RELEASE`) has its operator's warrant checked and goes through
+//! the one release rule (`estop::release_by_warrant`); silence after a
+//! heartbeat fires the dead-man (Kconfig `ESTOP_DEADMAN_*`); STATUS goes out on
+//! every transport. A refusal is a `Rule::EstopIngress` record: the 1st, 10th,
+//! 100th... of each code, and every one of a RELEASE frame whose tag verified.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -264,9 +266,9 @@ fn tick(now: u64) {
     };
     let word = azos_actuation::estop::estop_state();
     let latched = word & 1 == 1;
-    let view = View { arming: (word >> 1) as u32, nonce_floor: azos_actuation::estop::release_nonce_floor() };
+    let view = View { arming: azos_actuation::estop::arming_of(word), nonce_floor: azos_actuation::estop::release_nonce_floor() };
     let mut out = Verdicts::new();
-    let mut status: Option<[u8; az::SHORT_LEN]> = None;
+    let mut status: Option<[u8; az::STATUS_LEN]> = None;
     let mut peers = (None, None);
     let mut deadman = false;
     let filter;
@@ -328,7 +330,7 @@ fn tick(now: u64) {
                 if st.fired {
                     flags |= az::status::DEADMAN_FIRED;
                 }
-                status = st.ingress.as_mut().map(|i| i.status((word >> 1) as u32, flags));
+                status = st.ingress.as_mut().map(|i| i.status(view.arming, flags));
                 st.latched = latched;
                 st.next_status = now + ticks(1000 / STATUS_HZ);
                 peers = (st.eth_peer, st.udp_peer);
@@ -383,13 +385,60 @@ fn act(out: &Verdicts<Src>, deadman: bool, now: u64) {
             crate::frames::contain(now);
         }
     }
+    #[cfg(feature = "estop-ingress-release")]
+    if let Some((src, r)) = out.release {
+        release(src, &r);
+    }
     for r in out.records() {
         e::record_ingress_refusal(r.transport, r.why, r.ordinal, r.detail);
     }
+    for r in out.refused() {
+        e::note_ingress_refusal(r.transport, r.why, r.ordinal, r.detail);
+    }
+    if out.more_refused != 0 {
+        azos_drv_sys::kwarn!("[ESTOP-IN] {} more verified RELEASE frames refused in one pass than it records", out.more_refused);
+    }
+}
+
+/// The pass's release candidate: the operator's warrant verified and handed to
+/// the one release rule, here in the enforcement task after the pass's locks
+/// are dropped. One Ed25519 verification and the durable write of the nonce
+/// floor, at most once per Kconfig `ESTOP_INGRESS_RELEASE_GAP_MS`, and only for
+/// a frame whose tag verified under the current arming.
+#[cfg(feature = "estop-ingress-release")]
+fn release(src: Src, r: &az::Release) {
+    use azos_actuation::logger::{log_safety_violation_durable, SAFETY_ESTOP};
+    use azos_actuation::estop as e;
+    let t = az::Source::transport(&src);
+    let outcome = e::release_by_warrant(r.arming, r.nonce, &r.sig);
+    let (why, cause) = match outcome {
+        Ok(e::Release::Cleared) => {
+            azos_drv_sys::kwarn!("[ESTOP-IN] RELEASE verified ({:?}): the latch at arming {} is clear", src, r.arming);
+            let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_RELEASED, r.arming as u32);
+            e::record_ingress_release(t, refusal::RELEASED, r.arming);
+            return;
+        }
+        Ok(e::Release::NotAtArming) => {
+            azos_drv_sys::kwarn!("[ESTOP-IN] RELEASE refused ({:?}): the latch is not armed at arming {}", src, r.arming);
+            let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_RELEASE_RACED, r.arming as u32);
+            (refusal::RELEASE_RACED, 0)
+        }
+        Ok(e::Release::Relatched(held)) => {
+            azos_drv_sys::kwarn!("[ESTOP-IN] RELEASE refused ({:?}): {:?} still holds, the latch is armed again at arming {}",
+                                 src, held, e::arming_of(e::estop_state()));
+            (refusal::RELEASE_RELATCHED, held.action() as u32)
+        }
+        Err(d) => {
+            azos_drv_sys::kwarn!("[ESTOP-IN] RELEASE refused ({:?}): the warrant for arming {} did not verify ({:?})",
+                                 src, r.arming, d);
+            (refusal::RELEASE_DENIED, d.code() as u32)
+        }
+    };
+    e::record_ingress_refusal(t, why, cause, r.arming);
 }
 
 #[allow(unused_variables)]
-fn send_status(frame: &[u8; az::SHORT_LEN], peers: (Option<(u8, [u8; 6])>, Option<([u8; 4], u16)>)) {
+fn send_status(frame: &[u8; az::STATUS_LEN], peers: (Option<(u8, [u8; 6])>, Option<([u8; 4], u16)>)) {
     #[cfg(feature = "estop-ingress-eth")]
     if let Some(f) = ETH_TX.get() {
         let _ = f(peers.0, frame);

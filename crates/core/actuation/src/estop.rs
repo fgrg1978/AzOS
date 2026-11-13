@@ -476,7 +476,7 @@ impl Release {
 /// `Rule::EstopRestop` reason of a release that a held source armed again.
 pub const RESTOP_REASON_RELEASE: u64 = 1 << 32;
 
-// REQ: SC-ESTOP-002 SC-ESTOP-004
+// REQ: SC-ESTOP-002 SC-ESTOP-004 SC-ESTOP-008
 /// The one release rule, for every path a warrant comes by (the companion's
 /// `PKT_MODE`, an AZES RELEASE frame): release the arming the warrant names,
 /// and only that one. [`Release::NotAtArming`], with the latch untouched, when
@@ -495,7 +495,14 @@ pub fn estop_release_if(proof: ReleaseAuthority) -> Release {
 /// ([`verify_operator_release`]) and then handed to the one rule
 /// ([`estop_release_if`]).
 pub fn release_by_warrant(arming: u64, nonce: u64, sig: &[u8; RELEASE_SIG_BYTES]) -> Result<Release, ReleaseDenial> {
-    Ok(estop_release_if(verify_operator_release(arming, nonce, sig)?))
+    #[cfg(feature = "estop-release-unwarranted-canary")]
+    let proof = {
+        let _ = (nonce, sig);
+        ReleaseAuthority(Some(arming))
+    };
+    #[cfg(not(feature = "estop-release-unwarranted-canary"))]
+    let proof = verify_operator_release(arming, nonce, sig)?;
+    Ok(estop_release_if(proof))
 }
 
 /// Fixed context that opens every operator-release message, so a signature
@@ -856,6 +863,19 @@ pub enum ReleaseDenial {
     NoDurableRecorder,
 }
 
+impl ReleaseDenial {
+    /// The denial's number in a record, from 1 in declaration order.
+    pub const fn code(self) -> u64 {
+        match self {
+            ReleaseDenial::NoAuthorityKey => 1,
+            ReleaseDenial::BadOrReplayedProof => 2,
+            ReleaseDenial::NoDeviceIdentity => 3,
+            ReleaseDenial::NonceNotDurable => 4,
+            ReleaseDenial::NoDurableRecorder => 5,
+        }
+    }
+}
+
 /// `Rule::EstopRelease` cause: no durable recorder was active.
 pub const RELEASE_CAUSE_NO_RECORDER: u64 = 1;
 /// `Rule::EstopRelease` cause: a recorder was active and refused the write.
@@ -947,6 +967,28 @@ pub fn record_ingress_refusal(transport: u32, why: u8, ordinal: u32, detail: u64
         azos_decision::Verdict::Refuse,
         transport,
         [why as u64, ordinal as u64, detail],
+    );
+}
+
+/// [`record_ingress_refusal`] in the decision ring only: a refusal of a
+/// verified RELEASE frame between two of its code's durable markers.
+pub fn note_ingress_refusal(transport: u32, why: u8, ordinal: u32, detail: u64) {
+    azos_decision::record(
+        azos_decision::Rule::EstopIngress,
+        azos_decision::Verdict::Deny,
+        transport,
+        [why as u64, ordinal as u64, detail],
+    );
+}
+
+/// Record a release over AZES that cleared the latch at `arming`
+/// (`Rule::EstopIngress`, `Admit`, code `why`).
+pub fn record_ingress_release(transport: u32, why: u8, arming: u64) {
+    azos_decision::record(
+        azos_decision::Rule::EstopIngress,
+        azos_decision::Verdict::Admit,
+        transport,
+        [why as u64, 0, arming],
     );
 }
 
@@ -1119,6 +1161,10 @@ fn release_refused(cause: u64, floor: u64, nonce: u64) {
         [cause, floor, nonce],
     );
 }
+
+/// `SAFETY_ESTOP` action code of an operator release that cleared the latch:
+/// the one code `logger::estop_action_latches` replays as released.
+pub const ESTOP_ACTION_RELEASED: u8 = 3;
 
 /// `SAFETY_ESTOP` action code of a stop latched by a ring-3 program through
 /// `motor.estop`, with [`ring3_estop_record`]'s `detail`.

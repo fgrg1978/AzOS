@@ -27,6 +27,7 @@ estop-ingress-no-boot-canary = ["azos_estop_ingress_tests/estop-ingress-no-boot-
 estop-ingress-no-device-canary = ["azos_estop_ingress_tests/estop-ingress-no-device-canary"]
 estop-ingress-length-canary = ["azos_estop_ingress_tests/estop-ingress-length-canary"]
 estop-ingress-reserved-canary = ["azos_estop_ingress_tests/estop-ingress-reserved-canary"]
+estop-ingress-release-gap-canary = ["azos_estop_ingress_tests/estop-ingress-release-gap-canary"]
 
 [[bin]]
 name = "estop_ingress"

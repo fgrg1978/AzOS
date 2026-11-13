@@ -30,7 +30,13 @@ spec-commit-drops-late-canary = []
 # of the TCP-independent e-stop ingress (`estop_ingress.rs`). Off: the module is
 # not linked.
 estop-ingress = []
-# Gate canary only (host suites `actuation-tests`, `behavior-tests`): a stop on a
+# Kconfig ESTOP_INGRESS_RELEASE (kernel feature `estop-ingress-release`): a
+# RELEASE frame that passed its checks goes out of the pass for the operator's
+# warrant to be verified (`estop_ingress::Judge`). Off: every one is refused.
+estop-ingress-release = ["estop-ingress"]
+# estop.rs: a release by warrant skips the warrant's verification.
+estop-release-unwarranted-canary = []
+# Gate canary only (host suite `actuation-tests`): a stop on a
 # held latch neither arms it again nor records (estop.rs `estop_stop`).
 estop-restop-no-bump-canary = []
 # estop.rs: a stop source whose condition holds stops again on every pass
@@ -48,7 +54,8 @@ estop-release-past-held-canary = []
 # field is taken; the dead-man never fires; releases are verified without a
 # gap between them; STATUS carries no challenge; the line drops a frame that
 # did not verify whole; the inbox keeps arrival order and no STOP over another;
-# a release over AZES is not refused before the v3 warrant; a frame takes a
+# a release over AZES is not refused with ESTOP_INGRESS_RELEASE off; a verified
+# release frame's refusal is a record only at a marker; a frame takes a
 # receive slot without the checks before the tag; the verified sender has no
 # slot of its own; every transport shares one lane; a record a pass has no room
 # for is never written.
@@ -68,7 +75,8 @@ estop-ingress-release-gap-canary = ["estop-ingress"]
 estop-status-challenge-canary = ["estop-ingress"]
 estop-line-skip-whole-canary = ["estop-ingress"]
 estop-ingress-arrival-order-canary = ["estop-ingress"]
-estop-release-v2-canary = ["estop-ingress"]
+estop-ingress-release-off-canary = ["estop-ingress"]
+estop-ingress-release-metered-canary = ["estop-ingress"]
 estop-ingress-no-push-filter-canary = ["estop-ingress"]
 estop-ingress-no-peer-slot-canary = ["estop-ingress"]
 estop-ingress-one-lane-canary = ["estop-ingress"]

@@ -63,6 +63,9 @@ estop-ingress = ["azos_actuation/estop-ingress"]
 estop-ingress-eth = ["estop-ingress"]
 estop-ingress-udp = ["estop-ingress"]
 estop-ingress-uart = ["estop-ingress"]
+# Kconfig ESTOP_INGRESS_RELEASE: a verified RELEASE frame's warrant is checked
+# and handed to the release rule (estop_in.rs `release`).
+estop-ingress-release = ["estop-ingress", "azos_actuation/estop-ingress-release"]
 # Kconfig ESTOP_LEGACY_UART: the CRC8 `PKT_ESTOP` frame on the UART line latches (enforce.rs).
 estop-legacy-uart = []
 

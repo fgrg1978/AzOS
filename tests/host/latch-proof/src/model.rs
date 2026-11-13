@@ -211,6 +211,36 @@ pub fn release_past_a_held_source(start_word: u64, arming: u64, held: Option<Hel
     r
 }
 
+/// P4 and P5 over the path a release over AZES and the companion's `PKT_MODE`
+/// both take (`release_by_warrant`: the warrant verified, then the one rule):
+/// the latch reads clear afterwards only when the warrant was accepted, named
+/// the arming the latch was in and no held source asserted; a warrant that was
+/// refused, or named another arming, leaves the word as it was.
+pub fn release_by_warrant_end_to_end(start_word: u64, arming: u64, nonce: u64, sig: &Sig, held: Option<Held>) {
+    proof_set_state(start_word);
+    assert_held(held);
+    let before = estop_state();
+    let floor = crate::estop::release_nonce_floor();
+    let r = crate::estop::release_by_warrant(arming, nonce, sig);
+    let after = estop_state();
+    let names_it = armed(before) && arming == counter(before);
+    match r {
+        Ok(Release::Cleared) => {
+            assert!(names_it && held.is_none() && nonce > floor, "P4: a release cleared what its warrant did not name");
+            assert_eq!(crate::estop::release_nonce_floor(), nonce, "P4: a release cleared with no warrant accepted");
+            assert_eq!(after, before & !1);
+        }
+        Ok(Release::Relatched(h)) => assert!(names_it && held == Some(h) && armed(after), "P5: a release past a held source"),
+        Ok(Release::NotAtArming) | Err(_) => assert_eq!(after, before, "a refused release touched the latch word"),
+    }
+    #[cfg(kani)]
+    {
+        kani::cover!(matches!(r, Ok(Release::Cleared)), "a warrant released the latch");
+        kani::cover!(r.is_err(), "a warrant was refused");
+    }
+    assert_held(None);
+}
+
 /// A key is provisioned for the P4 runs (any non-zero key does: the signature
 /// check is the only consumer of it).
 pub fn provision_key(key: &[u8; 32]) {

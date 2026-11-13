@@ -12656,7 +12656,8 @@ proof_latch_canary_row() {
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
     if "$CI_REAL_CARGO" kani --version >/dev/null 2>&1; then
-        for feat in estop-latch-store-canary estop-warrant-arming-canary estop-release-past-held-canary; do
+        for feat in estop-latch-store-canary estop-warrant-arming-canary estop-release-past-held-canary \
+                    estop-release-unwarranted-canary; do
             kcwd="$(mktemp -d)"
             CARGO_TARGET_DIR="$AZOS_OUT/target/kani-latch-canary" \
                 host_cargo out "$kcwd" kani -Z stubbing --features "$feat" --manifest-path "$suite/Cargo.toml"
@@ -12676,6 +12677,8 @@ host_job proof_latch_canary_row "proof: e-stop latch canary"
 host_job host_canary_row "proof: e-stop latch bounded canary" latch-proof estop-latch-store-canary the_latch_holds_under_every_bounded_interleaving
 host_job host_canary_row "proof: warrant arming bounded canary" latch-proof estop-warrant-arming-canary a_warrant_releases_only_the_arming_it_names_once
 host_job host_canary_row "proof: release past a held source bounded canary" latch-proof estop-release-past-held-canary a_release_never_clears_past_a_held_source
+host_job host_canary_row "proof: unwarranted release bounded canary" latch-proof estop-release-unwarranted-canary \
+    a_release_by_warrant_clears_only_its_arming_past_no_held_source
 
 # ── VA: user-page permission canaries, host side ──────────────────
 #
@@ -13406,15 +13409,16 @@ host_job host_canary_row "estop: dead uart line canary" actuation-tests estop-li
 # The e-stop ingress's AZES parser (Kconfig ESTOP_INGRESS, estop_ingress.rs): the suite above runs it
 # with the option (actuation-tests' default feature); this row runs the build without it, and each
 # canary below puts one check back and must turn exactly its test red.
-host_ingress_off_row() { # <label> <test fn>
-    local label="$1" test="$2" out
+host_ingress_off_row() { # <label> <test fn> [features on]
+    local label="$1" test="$2" feats="${3:-}" out
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
-    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/actuation-tests-ingress-off" \
-        host_cargo out "${REPO_ROOT}/tests/host/actuation-tests" test --release --no-default-features -- "$test"
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/actuation-tests-ingress-off${feats:+-on}" \
+        host_cargo out "${REPO_ROOT}/tests/host/actuation-tests" test --release --no-default-features \
+        ${feats:+--features "$feats"} -- "$test"
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
-        bad; echo "      actuation-tests --no-default-features: $test did not pass alone"
+        bad; echo "      actuation-tests --no-default-features ${feats:+--features $feats}: $test did not pass alone"
         echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
@@ -13435,7 +13439,19 @@ host_job host_canary_row "estop ingress: release gap canary" actuation-tests est
 host_job host_canary_row "estop ingress: status challenge canary" actuation-tests estop-status-challenge-canary a_heartbeat_formed_from_the_status_frame_is_taken
 host_job host_canary_row "estop ingress: line resync canary" actuation-tests estop-line-skip-whole-canary a_frame_after_a_forged_one_that_holds_its_start_is_still_found
 host_job host_canary_row "estop ingress: stop first canary" actuation-tests estop-ingress-arrival-order-canary a_stop_is_handed_out_first_and_kept_by_a_full_inbox
-host_job host_canary_row "estop ingress: release before v3 canary" actuation-tests estop-release-v2-canary a_release_over_azes_is_refused_and_recorded_until_the_v3_warrant
+# Kconfig ESTOP_INGRESS_RELEASE: the suite above runs the release over AZES (its default
+# feature); the row below runs the build with the ingress and without the release.
+host_job host_ingress_off_row "estop ingress: release off refuses and records" \
+    a_release_over_azes_is_refused_and_recorded_when_its_option_is_off estop-ingress
+host_job host_canary_row "estop ingress: release off canary" actuation-tests estop-ingress,estop-ingress-release-off-canary \
+    a_release_over_azes_is_refused_and_recorded_when_its_option_is_off --no-default-features
+host_job host_group_row "estop ingress: release over AZES" actuation-tests release_over_azes
+host_job host_canary_row "estop ingress: unwarranted release canary" actuation-tests estop-release-unwarranted-canary \
+    a_release_whose_warrant_does_not_verify_is_denied_and_the_latch_holds
+host_job host_canary_row "estop ingress: release after another source canary" actuation-tests estop-ingress-no-arming-canary \
+    a_release_for_an_arming_another_source_moved_on_is_refused_before_its_warrant_is_checked
+host_job host_canary_row "estop ingress: release refusals metered canary" actuation-tests estop-ingress-release-metered-canary \
+    every_refusal_of_a_verified_release_frame_is_a_record
 host_job host_canary_row "estop ingress: push filter canary" actuation-tests estop-ingress-no-push-filter-canary a_stop_behind_a_flood_at_line_rate_latches_in_one_pass
 host_job host_canary_row "estop ingress: station slot canary" actuation-tests estop-ingress-no-peer-slot-canary the_stations_stop_latches_behind_a_flood_that_passes_the_checks_before_the_tag
 host_job host_canary_row "estop ingress: one lane canary" actuation-tests estop-ingress-one-lane-canary a_flood_on_udp_takes_no_slot_of_ethernet
@@ -25566,26 +25582,38 @@ PYEOF
     #            tag, far past the receive slots; the station's STOP sent into it
     #            latches (action 19), not the dead-man; one more STOP on the held
     #            latch arms it again (STATUS arming + 1, a `Rule::EstopRestop` record).
+    #   release: (Kconfig ESTOP_INGRESS_RELEASE, on with the ingress) the image also holds
+    #            the operator's public key (/fat/OPERATOR.PUB) and the station its private
+    #            half; heartbeats all along. A STOP latches at arming A and a second one
+    #            moves it to B; the operator's warrant for A, a RELEASE with a forged
+    #            signature for B, and later the warrant for B sent again at arming C all
+    #            leave the robot latched; the warrants for B and then C release it
+    #            (`SAFETY_ESTOP` action 3), never the dead-man.
     # Canaries, run by hand: `estop-ingress-no-mac-canary` on azos_actuation latches on
     # the bad tag; `estop-ingress-no-peer-slot-canary` leaves the flood boot unlatched
-    # (or latched by the dead-man).
+    # (or latched by the dead-man); `estop-release-unwarranted-canary` releases on the
+    # forged signature.
     estop_ingress_eth_boot() { # <sequence> <kernel> <log> <station log>; sets estop_why on a failure
         local seq="$1" kern="$2" log="$3" slog="$4" img="$CI_LOG_DIR/estop-in-eth-$1.img"
         local seed="$CI_LOG_DIR/estop-in-eth-$1.seed" fatal="panic|\[FATAL\]|AARCH64-TRAP\] unhandled"
-        local pid spid qport sport i dev
+        local pid spid qport sport i dev keydir="$CI_LOG_DIR/estop-in-eth-$1-keys" op=()
         estop_why=""
         rm -f "$log" "$slog" "$img" "$seed"
         cp "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" "$img"
         dd if=/dev/urandom of="$seed" bs=32 count=1 2>/dev/null \
             && python3 tools/sign/link_key_provision.py "$img" "$seed" >/dev/null \
             || { estop_why="could not write a board seed into the image"; return; }
+        if [ "$seq" = release ]; then
+            operator_key_provision "$img" "$keydir" || { estop_why="could not write the operator key into the image"; return; }
+            op=(--operator-priv "$keydir/operator_priv.bin")
+        fi
         # The stop key names the device: the image's device record, or none (the zero id).
         dev="$(python3 tools/sign/device_provision.py --show --id-only "$img" 2>/dev/null)"
         case "$dev" in [0-9a-f][0-9a-f]*) ;; *) dev="$(printf '0%.0s' $(seq 1 32))" ;; esac
         qport="$(python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
         sport="$(python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
         python3 tools/gate/estop_inject.py --sequence "$seq" --seed "$seed" --device-id "$dev" \
-            --listen "$sport" --qemu "$qport" >"$slog" 2>&1 &
+            --listen "$sport" --qemu "$qport" ${op[@]+"${op[@]}"} >"$slog" 2>&1 &
         spid=$!
         while [ $(qemu_count) -ge 4 ]; do sleep 2; done
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kern" \
@@ -25603,7 +25631,7 @@ PYEOF
         kill "$pid" 2>/dev/null
         for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
         kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-        rm -f "$img" "$seed"
+        rm -rf "$img" "$seed" "$keydir"
         if grep -aqiE "$fatal" "$log" 2>/dev/null; then
             estop_why="$seq: kernel panic or fatal exception: $(grep -aiE -m1 "$fatal" "$log")"
         elif ! grep -aqF "estop-inject: PASS" "$slog" || ! grep -aqF "[ESTOP-IN] armed" "$log"; then
@@ -25615,6 +25643,10 @@ PYEOF
             estop_why="flood: the station's STOP did not latch, or the dead-man did"
         elif [ "$seq" = flood ] && ! grep -aqF "on the held latch: armed again (1 so far)" "$log"; then
             estop_why="flood: a STOP on the held latch did not arm it again"
+        elif [ "$seq" = release ] && { [ "$(grep -acF "[ESTOP-IN] RELEASE verified" "$log")" -ne 2 ] \
+                                       || ! grep -aqF "did not verify (BadOrReplayedProof)" "$log" \
+                                       || grep -aqE "\[ESTOP-IN\] dead-man: " "$log"; }; then
+            estop_why="release: not two verified releases and one forged warrant denied, or the dead-man fired"
         fi
     }
     estop_ingress_eth_scenario() {
@@ -25635,7 +25667,7 @@ PYEOF
             make_disk "$AZOS_OUT/build/disk-aarch64-sh.img"
         fi
         par_ready
-        for seq in deadman flood; do
+        for seq in deadman flood release; do
             estop_ingress_eth_boot "$seq" "$kern" "$CI_LOG_DIR/${tag}-$seq.log" "$CI_LOG_DIR/${tag}-$seq-station.log"
             if [ -n "$estop_why" ]; then
                 bad; echo "      $estop_why:"
@@ -25644,7 +25676,8 @@ PYEOF
                 echo "      logs kept: $CI_LOG_DIR/${tag}-$seq.log $CI_LOG_DIR/${tag}-$seq-station.log"; return
             fi
         done
-        ok; grep -ah "estop-inject: the station's STOP latched" "$CI_LOG_DIR/${tag}-flood-station.log" | sed 's/^/      /'
+        ok; grep -ah "estop-inject: the station's STOP latched\|estop-inject: the operator's warrant for arming" \
+            "$CI_LOG_DIR/${tag}-flood-station.log" "$CI_LOG_DIR/${tag}-release-station.log" | sed 's/^/      /'
         rm -f "$kern" "$CI_LOG_DIR/${tag}"-*.log
     }
     par "aarch64: e-stop ingress over raw Ethernet" estop_ingress_eth_scenario
@@ -32681,6 +32714,7 @@ else
     }
     host_job fuzz_canary_row "fuzz canary: estop any tag" estop-ingress:estop_ingress estop-ingress-no-mac-canary
     host_job fuzz_canary_row "fuzz canary: estop floor first" estop-ingress:estop_ingress estop-ingress-floor-before-mac-canary
+    host_job fuzz_canary_row "fuzz canary: estop release gap" estop-ingress:estop_ingress estop-ingress-release-gap-canary
 fi
 
 # Kani: the bounded proofs in crates/core/ipc/src/cap.rs and crates/core/ipc/src/objref.rs
@@ -32767,6 +32801,8 @@ host_job kani_estop_canary_row "kani estop canary: any tag" estop-ingress-no-mac
 host_job kani_estop_canary_row "kani estop canary: floor first" estop-ingress-floor-before-mac-canary the_sequence_floor_moves_only_after_a_verified_tag
 host_job kani_estop_canary_row "kani estop canary: arming" estop-ingress-no-arming-canary the_step_never_releases
 host_job kani_estop_canary_row "kani estop canary: length" estop-ingress-length-canary parse_is_total_over_a_fixed_buffer
+host_job kani_estop_canary_row "kani estop canary: release gap" estop-ingress-release-gap-canary \
+    the_judge_hands_out_a_release_only_latched_with_the_option_and_once_per_gap
 
 # TLC: the TLA+ memory-model spec (formal/tla/mm.tla) must pass its config, and every
 # mm_mut_*.cfg (one injected defect each) must be rejected for the invariant named on its

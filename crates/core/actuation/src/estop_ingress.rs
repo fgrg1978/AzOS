@@ -4,7 +4,8 @@
 //! and judged without touching anything: `step` returns an [`Action`] and the
 //! caller acts on it. Nothing here calls the latch, so no input can release
 //! it; a RELEASE frame yields at most a [`Release`] candidate whose Ed25519
-//! warrant the caller still has to verify through the operator release.
+//! warrant (`AZOS-RELEASE-v3`, over the arming the frame names) the caller
+//! still has to verify and hand to the one release rule of `estop.rs`.
 //!
 //! No allocation, no recursion, no loop over an attacker-chosen length: every
 //! loop is over the fixed bytes of one frame.
@@ -20,7 +21,10 @@ pub const KIND_HEARTBEAT: u8 = 2;
 pub const KIND_RELEASE: u8 = 3;
 /// STOP and HEARTBEAT.
 pub const SHORT_LEN: usize = 48;
-pub const RELEASE_LEN: usize = 112;
+/// RELEASE: the arming at its full 64 bits, the nonce, the signature.
+pub const RELEASE_LEN: usize = 116;
+/// The robot's STATUS: the short frame's fields and the 64-bit arming.
+pub const STATUS_LEN: usize = 56;
 pub const TAG_LEN: usize = 16;
 pub const SIG_LEN: usize = 64;
 pub const DEVICE_ID_BYTES: usize = 16;
@@ -35,8 +39,12 @@ const OFF_SEQ: usize = 12;
 const OFF_CTX: usize = 20;
 const OFF_REASON: usize = 24;
 const OFF_RSV: usize = 25;
-const OFF_NONCE: usize = 24;
-const OFF_SIG: usize = 32;
+/// The end of a short frame's body: its tag follows.
+const SHORT_BODY: usize = SHORT_LEN - TAG_LEN;
+const OFF_ARMING: usize = 20;
+const OFF_NONCE: usize = 28;
+const OFF_SIG: usize = 36;
+const OFF_STATUS_ARMING: usize = 32;
 
 const _: () = assert!(DEVICE_ID_BYTES == crate::estop::RELEASE_DEVICE_ID_BYTES);
 
@@ -72,7 +80,7 @@ pub enum Why {
 /// Ed25519 signature over the release message is still unchecked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Release {
-    pub arming: u32,
+    pub arming: u64,
     pub nonce: u64,
     pub sig: [u8; SIG_LEN],
 }
@@ -88,8 +96,8 @@ pub enum Action {
 /// What the caller knows about the latch, read before the step.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct View {
-    /// The arming counter the latch is in.
-    pub arming: u32,
+    /// The arming the latch is in (`estop::arming_of`).
+    pub arming: u64,
     /// The release nonce floor; a warrant must carry a larger one.
     pub nonce_floor: u64,
 }
@@ -107,6 +115,7 @@ struct Frame<'a> {
     boot: u32,
     seq: u64,
     ctx: u32,
+    arming: u64,
     reason: u8,
     nonce: u64,
     sig: &'a [u8],
@@ -156,7 +165,7 @@ fn parse(buf: &[u8]) -> Result<Frame<'_>, Why> {
     let reason = if release { 0 } else { buf[OFF_REASON] };
     if !release {
         let heartbeat_reason = matches!(kind, Kind::Heartbeat) && reason != 0;
-        let rsv_set = buf[OFF_RSV..OFF_SIG].iter().any(|&b| b != 0);
+        let rsv_set = buf[OFF_RSV..SHORT_BODY].iter().any(|&b| b != 0);
         let strict = !cfg!(feature = "estop-ingress-reserved-canary");
         if strict && (heartbeat_reason || rsv_set) {
             return Err(Why::Reserved);
@@ -167,7 +176,8 @@ fn parse(buf: &[u8]) -> Result<Frame<'_>, Why> {
         dev,
         boot: be32(buf, OFF_BOOT),
         seq: be64(buf, OFF_SEQ),
-        ctx: be32(buf, OFF_CTX),
+        ctx: if release { 0 } else { be32(buf, OFF_CTX) },
+        arming: if release { be64(buf, OFF_ARMING) } else { 0 },
         reason,
         nonce: if release { be64(buf, OFF_NONCE) } else { 0 },
         sig: if release { &buf[OFF_SIG..OFF_SIG + SIG_LEN] } else { &[] },
@@ -295,7 +305,7 @@ impl Ingress {
                 }
             }
             Kind::Release => {
-                if f.ctx != view.arming && !cfg!(feature = "estop-ingress-no-arming-canary") {
+                if f.arming != view.arming && !cfg!(feature = "estop-ingress-no-arming-canary") {
                     return Action::Drop(Why::StaleArming);
                 }
                 if f.nonce <= view.nonce_floor && !cfg!(feature = "estop-ingress-nonce-floor-canary") {
@@ -303,7 +313,7 @@ impl Ingress {
                 }
                 let mut sig = [0u8; SIG_LEN];
                 sig.copy_from_slice(f.sig);
-                Action::ReleaseCandidate(Release { arming: f.ctx, nonce: f.nonce, sig })
+                Action::ReleaseCandidate(Release { arming: f.arming, nonce: f.nonce, sig })
             }
         }
     }
@@ -312,12 +322,12 @@ impl Ingress {
 impl Ingress {
     /// The robot's STATUS frame: how the station learns the boot id, the
     /// challenge its heartbeats must echo and the arming a release must name.
-    /// The SHORT_LEN layout under the same tag, with kind [`KIND_STATUS`]
-    /// (never accepted as input), its own counter, the challenge as `ctx`,
-    /// the [`status`] flags at the reason byte and the arming after them.
-    pub fn status(&mut self, arming: u32, flags: u8) -> [u8; SHORT_LEN] {
+    /// The short frame's first 32 bytes, with kind [`KIND_STATUS`] (never
+    /// accepted as input), its own counter, the challenge as `ctx` and the
+    /// [`status`] flags at the reason byte; then the 64-bit arming and the tag.
+    pub fn status(&mut self, arming: u64, flags: u8) -> [u8; STATUS_LEN] {
         self.tx_seq += 1;
-        let mut f = [0u8; SHORT_LEN];
+        let mut f = [0u8; STATUS_LEN];
         f[..2].copy_from_slice(&MAGIC);
         f[2] = VERSION;
         f[OFF_KIND] = KIND_STATUS;
@@ -327,8 +337,8 @@ impl Ingress {
         let challenge = if cfg!(feature = "estop-status-challenge-canary") { 0 } else { self.challenge.unwrap_or(0) };
         f[OFF_CTX..OFF_CTX + 4].copy_from_slice(&challenge.to_be_bytes());
         f[OFF_REASON] = flags;
-        f[OFF_RSV..OFF_RSV + 4].copy_from_slice(&arming.to_be_bytes());
-        let body = SHORT_LEN - TAG_LEN;
+        f[OFF_STATUS_ARMING..OFF_STATUS_ARMING + 8].copy_from_slice(&arming.to_be_bytes());
+        let body = STATUS_LEN - TAG_LEN;
         let full = hmac_sha256(&self.key, &[TAG_CONTEXT, &self.device, &f[..body]]);
         f[body..].copy_from_slice(&full[..TAG_LEN]);
         f
@@ -753,20 +763,34 @@ impl ReleaseGap {
 /// Why the ingress refused something, as `Rule::EstopIngress` records it:
 /// the frame's [`Why`] (1..=13), then what the kernel refused after the step.
 pub mod refusal {
+    /// A second release inside the gap, or in the same pass as another.
     pub const RELEASE_GAP: u8 = 14;
     pub const RELEASE_NOT_LATCHED: u8 = 15;
-    /// The v3 release's warrant did not verify, or a new latch raced it.
+    /// The operator's warrant did not verify (the record's `ordinal` is the
+    /// cause, `estop::ReleaseDenial::code`).
     pub const RELEASE_DENIED: u8 = 16;
+    /// The latch was not armed at the warrant's arming when the rule ran: a
+    /// stop landed while the warrant was verified.
     pub const RELEASE_RACED: u8 = 17;
     pub const RING_FULL: u8 = 18;
     pub const NO_KEY: u8 = 19;
-    /// A release over AZES before the operator's warrant signs the arming
-    /// (`AZOS-RELEASE-v3`): see [`super::Judge`].
-    pub const RELEASE_V3_REQUIRED: u8 = 20;
+    /// A RELEASE frame on a build without Kconfig `ESTOP_INGRESS_RELEASE`.
+    pub const RELEASE_OFF: u8 = 20;
     /// The key is there and the entropy pool gave no boot id yet.
     pub const NO_ENTROPY: u8 = 21;
+    /// Not a refusal: the warrant released the latch (an `Admit` record).
+    pub const RELEASED: u8 = 22;
+    /// A held source still asserted its condition: the latch took the next
+    /// arming instead (the record's `ordinal` is that source's action code).
+    pub const RELEASE_RELATCHED: u8 = 23;
     /// Codes [`super::DropLog`] counts.
-    pub const CODES: usize = 22;
+    pub const CODES: usize = 24;
+
+    /// The refusals of a RELEASE frame whose tag verified: each one is a
+    /// record, not only the 1st, 10th, 100th...
+    pub const fn of_a_release(code: u8) -> bool {
+        matches!(code, 12 | 13 | RELEASE_GAP | RELEASE_NOT_LATCHED | RELEASE_OFF)
+    }
 }
 
 /// The record code of a dropped frame.
@@ -876,26 +900,48 @@ pub struct Record {
     pub detail: u64,
 }
 
-/// The records one pass hands out at most.
+/// The records one pass hands out at most, of each kind.
 pub const PASS_RECORDS: usize = 8;
 
+const NO_RECORD: Record = Record { transport: 0, why: 0, ordinal: 0, detail: 0 };
+
 /// What a pass decided, for the caller to act on once its locks are dropped.
-/// It has no release: nothing over AZES clears the latch until the v3 warrant
-/// ([`Judge`]).
 pub struct Verdicts<S: Copy> {
     /// The first verified STOP and its reason byte.
     pub stop: Option<(S, u8)>,
+    /// The one release candidate of the pass, for the caller to verify and
+    /// hand to the release rule ([`Judge`]).
+    pub release: Option<(S, Release)>,
+    /// The markers owed (the 1st, 10th, 100th... of each code).
     pub records: [Record; PASS_RECORDS],
     pub nrec: usize,
+    /// The refusals of verified RELEASE frames that are not a marker, each
+    /// one a record of its own ([`refusal::of_a_release`]); past
+    /// [`PASS_RECORDS`] in one pass they are counted in `more_refused`.
+    pub refused: [Record; PASS_RECORDS],
+    pub nrefused: usize,
+    pub more_refused: u32,
 }
 
 impl<S: Copy> Verdicts<S> {
     pub const fn new() -> Self {
-        Self { stop: None, records: [Record { transport: 0, why: 0, ordinal: 0, detail: 0 }; PASS_RECORDS], nrec: 0 }
+        Self {
+            stop: None,
+            release: None,
+            records: [NO_RECORD; PASS_RECORDS],
+            nrec: 0,
+            refused: [NO_RECORD; PASS_RECORDS],
+            nrefused: 0,
+            more_refused: 0,
+        }
     }
 
     pub fn records(&self) -> &[Record] {
         &self.records[..self.nrec]
+    }
+
+    pub fn refused(&self) -> &[Record] {
+        &self.refused[..self.nrefused]
     }
 }
 
@@ -905,15 +951,30 @@ impl<S: Copy> Default for Verdicts<S> {
     }
 }
 
+/// Is the `n`th refusal of a code one of the markers (1, 10, 100...)?
+const fn is_marker(n: u32) -> bool {
+    let mut m = 1u32;
+    loop {
+        if n == m {
+            return true;
+        }
+        match m.checked_mul(10) {
+            Some(next) if next <= n => m = next,
+            _ => return false,
+        }
+    }
+}
+
 /// The judgement a pass runs over its [`Ingress`]'s actions: the dead-man its
 /// heartbeats feed, the release gap, and the refusals counted and picked for
 /// the record.
 ///
-/// A RELEASE frame is refused here, every one, until the operator's warrant
-/// signs the arming the frame names (`AZOS-RELEASE-v3`): the v2 warrant covers
-/// the nonce and not the arming, which only the frame's tag covers, so a
-/// holder of the stop key could re-wrap an honest signature under a later
-/// arming. [`Self::release_over_azes`] is where the v3 check plugs in.
+/// A RELEASE frame whose tag verified, under the current arming and above the
+/// nonce floor, on a latched robot, with Kconfig `ESTOP_INGRESS_RELEASE`, and
+/// the first of its pass outside the release gap, goes out as the pass's
+/// [`Verdicts::release`]. The tag only gates the Ed25519 verification: the
+/// warrant (`AZOS-RELEASE-v3`) signs the arming itself, so a holder of the
+/// stop key cannot move an honest signature to another arming.
 pub struct Judge {
     pub deadman: Deadman,
     gap: ReleaseGap,
@@ -933,6 +994,22 @@ impl Judge {
     /// Count one refusal; the 1st, 10th, 100th... of a code is owed a record.
     pub fn refuse(&mut self, transport: u32, code: u8, detail: u64) {
         self.drops.note_n(code, transport, 1, detail);
+    }
+
+    /// [`Self::refuse`] a verified RELEASE frame: one that is not a marker is
+    /// a record of the pass's own.
+    fn refuse_release<S: Copy>(&mut self, transport: u32, code: u8, nonce: u64, out: &mut Verdicts<S>) {
+        let n = self.drops.note_n(code, transport, 1, nonce).saturating_add(1);
+        if is_marker(n) || cfg!(feature = "estop-ingress-release-metered-canary") {
+            return;
+        }
+        match out.refused.get_mut(out.nrefused) {
+            Some(slot) => {
+                *slot = Record { transport, why: code, ordinal: n, detail: nonce };
+                out.nrefused += 1;
+            }
+            None => out.more_refused = out.more_refused.saturating_add(1),
+        }
     }
 
     /// Count what a transport refused since the last pass, one note per
@@ -965,28 +1042,28 @@ impl Judge {
                 true
             }
             Action::ReleaseCandidate(r) => {
+                let on = cfg!(feature = "estop-ingress-release") || cfg!(feature = "estop-ingress-release-off-canary");
                 if !latched {
-                    self.refuse(t, refusal::RELEASE_NOT_LATCHED, r.nonce);
-                } else if !self.gap.take(now) {
-                    self.refuse(t, refusal::RELEASE_GAP, r.nonce);
+                    self.refuse_release(t, refusal::RELEASE_NOT_LATCHED, r.nonce, out);
+                } else if !on {
+                    self.refuse_release(t, refusal::RELEASE_OFF, r.nonce, out);
+                } else if out.release.is_some() || !self.gap.take(now) {
+                    self.refuse_release(t, refusal::RELEASE_GAP, r.nonce, out);
                 } else {
-                    self.release_over_azes(t, &r);
+                    out.release = Some((src, r));
                 }
                 true
             }
             Action::Drop(why) => {
-                self.refuse(t, why_code(why), seq_of(frame));
+                let code = why_code(why);
+                if refusal::of_a_release(code) && frame.get(OFF_KIND) == Some(&KIND_RELEASE) {
+                    let nonce = frame.get(OFF_NONCE..OFF_NONCE + 8).map_or(0, |b| be64(b, 0));
+                    self.refuse_release(t, code, nonce, out);
+                } else {
+                    self.refuse(t, code, seq_of(frame));
+                }
                 false
             }
-        }
-    }
-
-    /// A release candidate on a latched robot, inside its gap. With the v3
-    /// warrant the candidate goes out to the caller, which verifies it naming
-    /// `r.arming`, off the real-time pass; until then it is refused.
-    fn release_over_azes(&mut self, transport: u32, r: &Release) {
-        if !cfg!(feature = "estop-release-v2-canary") {
-            self.refuse(transport, refusal::RELEASE_V3_REQUIRED, r.nonce);
         }
     }
 }
@@ -1069,7 +1146,7 @@ mod kani_proofs {
 
     /// `step` is total over every frame up to 208 bytes and any state.
     #[kani::proof]
-    #[kani::unwind(100)]
+    #[kani::unwind(120)]
     #[kani::stub(hmac_sha256, hmac_stub)]
     fn step_is_total_over_a_fixed_buffer() {
         let buf: [u8; 208] = kani::any();
@@ -1084,7 +1161,7 @@ mod kani_proofs {
     /// No `Stop` (and no heartbeat, no release candidate) unless the frame's
     /// tag was checked against its own bytes and matched.
     #[kani::proof]
-    #[kani::unwind(100)]
+    #[kani::unwind(120)]
     #[kani::stub(hmac_sha256, hmac_stub)]
     fn no_stop_without_a_verified_tag() {
         let buf: [u8; RELEASE_LEN] = kani::any();
@@ -1110,7 +1187,7 @@ mod kani_proofs {
     /// The sequence floor never goes down, and moves only to the `seq` of a
     /// frame whose tag verified and which was above it.
     #[kani::proof]
-    #[kani::unwind(100)]
+    #[kani::unwind(120)]
     #[kani::stub(hmac_sha256, hmac_stub)]
     fn the_sequence_floor_moves_only_after_a_verified_tag() {
         let buf: [u8; RELEASE_LEN] = kani::any();
@@ -1134,7 +1211,7 @@ mod kani_proofs {
     /// and a nonce above the floor; every other kind yields none. `Action` has
     /// no variant that clears the latch (the match below is exhaustive).
     #[kani::proof]
-    #[kani::unwind(100)]
+    #[kani::unwind(120)]
     #[kani::stub(hmac_sha256, hmac_stub)]
     fn the_step_never_releases() {
         let buf: [u8; RELEASE_LEN] = kani::any();
@@ -1148,7 +1225,7 @@ mod kani_proofs {
             Action::ReleaseCandidate(r) => {
                 assert!(n == RELEASE_LEN && frame[OFF_KIND] == KIND_RELEASE);
                 assert!(tag_was_verified(&ing, frame));
-                assert!(r.arming == v.arming && be32(frame, OFF_CTX) == v.arming);
+                assert!(r.arming == v.arming && be64(frame, OFF_ARMING) == v.arming);
                 assert!(r.nonce > v.nonce_floor && be64(frame, OFF_NONCE) == r.nonce);
                 assert!(r.sig[..] == frame[OFF_SIG..OFF_SIG + SIG_LEN]);
             }
@@ -1156,6 +1233,53 @@ mod kani_proofs {
                 assert!(n >= OFF_KIND + 1 && frame[OFF_KIND] != KIND_RELEASE);
             }
             Action::Drop(_) => {}
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Via(u32);
+
+    impl Source for Via {
+        fn transport(&self) -> u32 {
+            self.0
+        }
+    }
+
+    /// The pass hands out a release only for a RELEASE frame its step made a
+    /// candidate of (the harness above), on a latched robot, with Kconfig
+    /// `ESTOP_INGRESS_RELEASE`, outside the release gap, and at most one per
+    /// pass; with the option off, never.
+    #[kani::proof]
+    #[kani::unwind(120)]
+    #[kani::stub(hmac_sha256, hmac_stub)]
+    fn the_judge_hands_out_a_release_only_latched_with_the_option_and_once_per_gap() {
+        let buf: [u8; RELEASE_LEN] = kani::any();
+        let v = view();
+        let latched: bool = kani::any();
+        let gap: u64 = kani::any();
+        let last: Option<u64> = kani::any();
+        let now: u64 = kani::any();
+        let mut j = Judge::new(kani::any(), gap);
+        j.gap.last = last;
+        let mut ing = ingress();
+        let mut out = Verdicts::new();
+        let had: bool = kani::any();
+        if had {
+            out.release = Some((Via(1), Release { arming: kani::any(), nonce: kani::any(), sig: [0; SIG_LEN] }));
+        }
+        reset();
+        j.judge(&mut ing, Via(2), &buf, &v, latched, now, &mut out);
+        match out.release {
+            Some((Via(2), r)) => {
+                assert!(cfg!(feature = "estop-ingress-release"));
+                assert!(latched && !had);
+                assert!(last.map_or(true, |t| now.saturating_sub(t) >= gap));
+                assert!(tag_was_verified(&ing, &buf) && buf[OFF_KIND] == KIND_RELEASE);
+                assert!(r.arming == v.arming && r.nonce > v.nonce_floor);
+                assert!(r.arming == be64(&buf, OFF_ARMING) && r.sig[..] == buf[OFF_SIG..OFF_SIG + SIG_LEN]);
+            }
+            Some(_) => assert!(had),
+            None => {}
         }
     }
 }
