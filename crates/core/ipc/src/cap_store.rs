@@ -1119,16 +1119,32 @@ pub fn slot_word(table: usize, raw: CapHandle) -> u64 {
 /// Mint a new typed capability into `tid`'s table.
 ///
 /// Returns `None` if the slot table is full or `tid` names no live task.
+#[inline]
 pub fn grant<T: CapTarget>(
     tid: u32,
     perms: CapPerms,
     resource: u32,
 ) -> Option<Cap<T>> {
+    grant_in(tid, T::TYPE, perms, resource, CapExt::NONE, Warrant::ROOT).map(Cap::from_raw)
+}
+
+/// The one body of [`grant`], [`grant_badged`] and [`grant_op_masked`]: the
+/// kind is a value, so every kind shares one copy of the claim, lock and
+/// notice code.
+#[inline(never)]
+fn grant_in(
+    tid: u32,
+    kind: crate::cap::CapType,
+    perms: CapPerms,
+    resource: u32,
+    ext: CapExt,
+    warrant: Warrant,
+) -> Option<CapHandle> {
     loop {
         let (idx, owner) = slot_owner(tid)?;
         let table = CAP_TABLES[idx].lock();
         if still_owned(idx, owner) {
-            let cap = table.grant(perms, resource);
+            let cap = table.grant_warranted(kind, perms, resource, ext, warrant);
             drop(table);
             notices();
             return cap;
@@ -1150,24 +1166,8 @@ pub fn grant_badged<T: CapTarget>(
     if !crate::cap::SLOT_EXT || badge == 0 {
         return None;
     }
-    loop {
-        let (idx, owner) = slot_owner(tid)?;
-        let table = CAP_TABLES[idx].lock();
-        if still_owned(idx, owner) {
-            let cap = table
-                .grant_warranted(
-                    T::TYPE,
-                    perms,
-                    resource,
-                    crate::cap::CapExt { badge, ..crate::cap::CapExt::NONE },
-                    crate::cap::Warrant { flags: crate::cap::Warrant::STAMPED, ..crate::cap::Warrant::ROOT },
-                )
-                .map(Cap::from_raw);
-            drop(table);
-            notices();
-            return cap;
-        }
-    }
+    let warrant = Warrant { flags: Warrant::STAMPED, ..Warrant::ROOT };
+    grant_in(tid, T::TYPE, perms, resource, CapExt { badge, ..CapExt::NONE }, warrant).map(Cap::from_raw)
 }
 
 /// [`grant_badged`] (a badge of 0 is no badge) for a capability whose
@@ -1191,18 +1191,7 @@ pub fn grant_op_masked<T: CapTarget>(
         flags: if badge != 0 { Warrant::STAMPED } else { 0 },
         ..Warrant::ROOT
     };
-    loop {
-        let (idx, owner) = slot_owner(tid)?;
-        let table = CAP_TABLES[idx].lock();
-        if still_owned(idx, owner) {
-            let cap = table
-                .grant_warranted(T::TYPE, perms, resource, CapExt { badge, ..CapExt::NONE }, warrant)
-                .map(Cap::from_raw);
-            drop(table);
-            notices();
-            return cap;
-        }
-    }
+    grant_in(tid, T::TYPE, perms, resource, CapExt { badge, ..CapExt::NONE }, warrant).map(Cap::from_raw)
 }
 
 /// A copy of the capability `handle` of `from`'s table, for `to`'s table, naming
