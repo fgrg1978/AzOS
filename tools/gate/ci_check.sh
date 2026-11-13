@@ -20221,11 +20221,19 @@ CPU 5 lacks hwcap bits"
     # `canary=ipc-budget-canary` (a server's budget per call is not enforced:
     # ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget).
     KTEST_IPC_CANARIES="canary=ipc-no-peer-died,ipc-no-senders-wipe,port-no-vanish,ipc-reply-twice,ipc-desc-as-regs,ipc-v1-takes-v2,ipc-force-slow,port-calls-none,ipc-chain-canary,ipc-late-canary,ipc-budget-canary,ipc-hosted-chain-canary,ipc-reg-reply-canary,ipc-cancel-notice-canary"
-    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server ipc_late_answer_says_so ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget ipc_chain_demonstrator ipc_chain_server_death_ends_the_warrant ipc_chain_stop_lands_under_an_expired_ceiling ipc_chain_register_reply_of_a_deadline_call_is_refused ipc_chain_cancel_notice_reaches_the_server"
+    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server ipc_chain_server_death_ends_the_warrant ipc_chain_stop_lands_under_an_expired_ceiling ipc_chain_register_reply_of_a_deadline_call_is_refused ipc_chain_cancel_notice_reaches_the_server"
     KTEST_IPC_RESUME_CANARIES="canary=ipc-resume-off,ipc-resume-stale"
     KTEST_IPC_RESUME_CANARIED="ipc_fastpath_resumes_at_the_point ipc_fastpath_resume_point_kill ipc_fastpath_resume_point_drain ipc_fastpath_resume_point_ordinary_call"
     par "ktest ipc canary (rv)" ktest_row "ktest ipc canary (rv)" rv "" "$KTEST_IPC_CANARIED" "$KTEST_IPC_CANARIES"
     par "ktest ipc canary (arm)" ktest_row "ktest ipc canary (arm)" arm "" "$KTEST_IPC_CANARIED" "$KTEST_IPC_CANARIES"
+    KTEST_IPC_TIMING_KNOWN="a_power_read_of_a_hung_host_is_bounded budget_exec_keeps_the_object_pages"
+    KTEST_IPC_TIMING_CANARIED="ipc_late_answer_says_so ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget ipc_chain_demonstrator ipc_chain_holds_a_nested_call_to_the_ceiling ipc_chain_stop_lands_under_an_expired_ceiling"
+    par "ktest ipc timing, -icount (rv)" ktest_icount_row "ktest ipc timing, -icount (rv)" rv "" "$KTEST_HOLD_SMP1 $KTEST_IPC_TIMING_KNOWN"
+    par "ktest ipc timing, -icount (arm)" ktest_icount_row "ktest ipc timing, -icount (arm)" arm "" "$KTEST_HOLD_SMP1 $KTEST_IPC_TIMING_KNOWN"
+    par "ktest ipc timing canary, -icount (rv)" ktest_icount_row "ktest ipc timing canary, -icount (rv)" rv "" \
+        "$KTEST_HOLD_SMP1 $KTEST_IPC_TIMING_KNOWN $KTEST_IPC_TIMING_CANARIED" "canary=ipc-chain-canary,ipc-late-canary,ipc-budget-canary"
+    par "ktest ipc timing canary, -icount (arm)" ktest_icount_row "ktest ipc timing canary, -icount (arm)" arm "" \
+        "$KTEST_HOLD_SMP1 $KTEST_IPC_TIMING_KNOWN $KTEST_IPC_TIMING_CANARIED" "canary=ipc-chain-canary,ipc-late-canary,ipc-budget-canary"
     ktest_resume_row() { # <label> <isa>: the generic cell, whose fast path leaves resume points
         local KTEST_FEATS="qemu,ktest"
         ktest_row "$1" "$2" "" "$KTEST_IPC_RESUME_CANARIED" "$KTEST_IPC_RESUME_CANARIES"
