@@ -45,13 +45,16 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 - `ABI_VERSION` is 4: the result codes have the native ABI's own numbering,
   `error::STATUS_VERSION` 1. `Refused` stays 1 (the bare `-1`); every other
-  status follows densely in `Status::FIRST..=Status::LAST` (2..=49), in groups
-  (call shape and waits, handles and authority, names and storage, streams,
-  tasks and IPC, policy); the numbers are not Linux's. `Status::Deadlock` (a
+  status follows densely up to `Status::LAST` (49), in groups (call shape and
+  waits, handles and authority, names and storage, streams, tasks and IPC,
+  policy); the numbers are not Linux's. Statuses live in
+  `1..=Status::RESERVED_MAX` (4095), are never renumbered or reused, and a
+  new one takes `LAST + 1`. `STATUS_VERSION` versions the errors surface alone.
+  The enum, `ALL` and `Status::text` (the `Display`) come from one list. `Status::Deadlock` (a
   PI lock its holder asks for again, a wait-graph cycle) and `Status::Over`
   (a reply, reply-accept or delegation of a call that is over, until now the
   bare `-2`) are new; a reply by a task that holds no warrant answers
-  `NotOwner` (was `-3`). `Status::code`, `index` and `from_code` are new.
+  `NotOwner` (was `-3`). `Status::code`, `index`, `from_code` and `text` are new.
   The Linux personality (`azos_linux_abi::STATUS_ERRNO`) and relibc translate
   every status through one table, and a word that names no status is `EIO`
   there, never passed through.

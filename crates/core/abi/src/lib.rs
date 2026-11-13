@@ -75,9 +75,10 @@ pub mod vdso;
 /// (`syscall_nr`); version 3 is the same table with `SYS_IPC_ACCEPT`'s
 /// descriptor form reading `a1` as flags (`IPC_ACCEPT_F_POLL`, any other bit
 /// `Invalid`), which a version-2 program left as garbage. Version 4 is the
-/// native numbering of the result codes (`error::STATUS_VERSION` 1), which
-/// before it shared Linux's errno numbers. Three places read it, and a
-/// mismatch is refused at each:
+/// first with the native result codes, which before it shared Linux's errno
+/// numbers. It versions the syscall surface; the result codes are versioned
+/// by `error::STATUS_VERSION` alone. Three places read it, and a mismatch is
+/// refused at each:
 ///
 ///  * **The loader.** `libsys` carries an ELF note (`.note.azos.abi`, name
 ///    `AZOS`, type [`ABI_NOTE_TYPE`], the version as its 4-byte descriptor); the

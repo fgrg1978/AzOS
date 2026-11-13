@@ -303,16 +303,66 @@ mod error_tests {
 
     #[test]
     fn the_numbers_are_the_native_abis() {
-        // Wire numbers of STATUS_VERSION 1: Refused is the bare -1, the rest
-        // follow it densely.
+        // The frozen wire numbers, every one written out (STATUS_VERSION 1):
+        // two statuses swapped in the list stay dense and pass every other
+        // check, and only this table sees it. A new status is appended here.
+        const GOLDEN: [(&str, i64); 49] = [
+            ("Refused", 1),
+            ("Invalid", 2),
+            ("Fault", 3),
+            ("Unsupported", 4),
+            ("NoMemory", 5),
+            ("Again", 6),
+            ("Busy", 7),
+            ("Interrupted", 8),
+            ("TimedOut", 9),
+            ("Canceled", 10),
+            ("Deadline", 11),
+            ("Deadlock", 12),
+            ("Quota", 13),
+            ("AbiVersion", 14),
+            ("BadHandle", 15),
+            ("CapKind", 16),
+            ("CapPerms", 17),
+            ("CapStale", 18),
+            ("Revoked", 19),
+            ("TableFull", 20),
+            ("Denied", 21),
+            ("NotOwner", 22),
+            ("NotFound", 23),
+            ("Exists", 24),
+            ("NotDir", 25),
+            ("IsDir", 26),
+            ("NotEmpty", 27),
+            ("NameTooLong", 28),
+            ("NoSpace", 29),
+            ("ReadOnly", 30),
+            ("Io", 31),
+            ("NoDevice", 32),
+            ("BrokenPipe", 33),
+            ("Eof", 34),
+            ("Purged", 35),
+            ("NoTask", 36),
+            ("NotChild", 37),
+            ("PeerDied", 38),
+            ("NoSenders", 39),
+            ("Over", 40),
+            ("MsgForm", 41),
+            ("RtProxy", 42),
+            ("Admission", 43),
+            ("Topology", 44),
+            ("Safety", 45),
+            ("Auth", 46),
+            ("Replay", 47),
+            ("Signature", 48),
+            ("Rollback", 49),
+        ];
         assert_eq!(azos_abi::error::STATUS_VERSION, 1);
-        assert_eq!(Status::Refused as i64, 1);
-        assert_eq!((Status::FIRST, Status::LAST), (2, 49));
-        assert_eq!(Status::Invalid as i64, 2);
-        assert_eq!(Status::CapStale as i64, 18);
-        assert_eq!(Status::NotOwner.to_syscall_ret(), -22);
-        assert_eq!(Status::from_syscall_ret(-22), Some(Status::NotOwner));
-        assert_eq!(Status::Rollback as i64, 49);
+        assert_eq!(Status::ALL.len(), GOLDEN.len(), "a status was added or removed: append it to GOLDEN");
+        for (s, (name, code)) in Status::ALL.into_iter().zip(GOLDEN) {
+            assert_eq!((format!("{s:?}").as_str(), s as i64), (name, code));
+        }
+        assert_eq!((Status::LAST, Status::RESERVED_MAX), (49, 4095));
     }
 }
 

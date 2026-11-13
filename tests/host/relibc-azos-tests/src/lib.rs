@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn an_unmapped_native_word_is_eio() {
         use azos_abi::error::Status;
-        for w in (Status::LAST as isize + 1..=4095).chain([65_535, isize::MAX]) {
+        for w in (Status::LAST as isize + 1..=Status::RESERVED_MAX as isize).chain([65_535, isize::MAX]) {
             assert_eq!(errno_of_native(-w), 5, "-{w}");
         }
     }

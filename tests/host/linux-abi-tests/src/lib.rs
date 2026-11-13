@@ -209,12 +209,12 @@ mod tests {
     /// A negative word that names no native status is refused as `EIO`,
     /// never handed to the Linux program as it is. The native numbers overlap
     /// Linux's, so this and the table are the whole guard against a leaked
-    /// word: every word past `LAST` up to the largest errno-shaped value, and
-    /// the far ones, are `EIO`.
+    /// word: every reserved number past `LAST`, and the words outside the
+    /// status range, are `EIO`.
     #[test]
     fn an_unmapped_native_word_is_refused_not_passed_through() {
         use azos_abi::error::Status as N;
-        for w in (N::LAST as i64 + 1..=4095).chain([65_535, 1 << 20, i64::MAX]) {
+        for w in (N::LAST as i64 + 1..=N::RESERVED_MAX as i64).chain([N::RESERVED_MAX as i64 + 1, 65_535, 1 << 20, i64::MAX]) {
             assert_eq!(errno_from_native(-w, errno::ENOENT), -errno::EIO, "-{w}");
         }
         assert_eq!(errno_from_native(i64::MIN, errno::ENOENT), -errno::EIO);

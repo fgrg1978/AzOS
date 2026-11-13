@@ -461,12 +461,20 @@ defined in `crates/core/abi/src/error.rs` (`#[repr(i64)]`, non-exhaustive).
 `Status::to_syscall_ret()` and `Status::from_syscall_ret()` convert; the latter
 returns `None` for a non-negative value or a number it does not know.
 
-The numbering is the native ABI's own, versioned by `error::STATUS_VERSION` (1).
-`Refused` is 1, the generic refusal (`-1`); every other code follows it
-densely in `Status::FIRST..=Status::LAST` (2..=49), in groups, small enough for
-the shortest immediate of each ISA. The numbers overlap Linux's errnos and mean
-other things. A new code takes the number after `LAST`; renumbering or removing
-one bumps `STATUS_VERSION` and `ABI_VERSION`.
+The numbering is the native ABI's own. `Refused` is 1, the generic refusal
+(`-1`); every other status follows it densely up to `Status::LAST` (49), in
+groups, small enough for the shortest immediate of each ISA. Statuses live in
+`1..=Status::RESERVED_MAX` (4095): a number past `LAST` in that range is
+reserved for a status not named yet, and a negative word outside it is never a
+status. A number is never renumbered or reused; a new status takes `LAST + 1`,
+so `LAST` tells which statuses a kernel names. The numbers overlap Linux's
+errnos and mean other things.
+
+The errors surface is versioned by `error::STATUS_VERSION` alone (1);
+`ABI_VERSION` versions the syscall surface. An added status needs no new
+version, and a renumbering or a removal is not allowed. The enum, `Status::ALL`
+and the text come from one list in `error.rs`, and `tests/host/abi-tests` holds
+every (name, number) pair written out.
 
 | Group | Codes |
 |---|---|
@@ -678,9 +686,9 @@ Source: `crates/core/abi/src/vdso.rs`, `crates/core/mm/src/vdso.rs`,
 ## ABI version
 
 `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 4: version 3's table (version
-2's, with the descriptor-form `SYS_IPC_ACCEPT` reading `a1` as flags), with the
-native numbering of the result codes (`STATUS_VERSION` 1). A program and a
-kernel compare it at two places:
+2's, with the descriptor-form `SYS_IPC_ACCEPT` reading `a1` as flags), the first
+version with the native statuses. It versions the syscall surface; the statuses
+have their own `STATUS_VERSION`. A program and a kernel compare it at two places:
 
 - **The loader.** `libsys` embeds an ELF note `.note.azos.abi` (name `AZOS`,
   type `ABI_NOTE_TYPE` = 1, the version as a 4-byte descriptor). The kernel's
