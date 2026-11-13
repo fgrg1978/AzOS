@@ -126,4 +126,11 @@ impl<B: Jh7110Bus> Jh7110Irq<B> {
         self.set_unmasked(pin, false);
         true
     }
+
+    /// The handler's step for a COUNTED pin: if the block reports its edge,
+    /// acknowledge it, leave it unmasked, and say so.
+    pub fn take_counted(&mut self, pin: u32) -> bool {
+        let Some((w, bit)) = irq_word_and_bit(pin) else { return false };
+        self.bus.read32(reg::GPIOMIS + w) & bit != 0 && self.ack(pin)
+    }
 }

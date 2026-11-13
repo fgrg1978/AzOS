@@ -198,3 +198,19 @@ fn a_pin_the_block_does_not_have_is_refused_without_a_write() {
     assert_eq!(irq_word_and_bit(32), Some((4, 1)));
     assert_eq!(irq_word_and_bit(31), Some((0, 1 << 31)));
 }
+
+/// A counted pin (a fan's tachometer): each edge is acknowledged and the pin
+/// stays unmasked, so the next edge raises the line again with no rearm.
+#[test]
+fn a_counted_pin_is_acknowledged_and_stays_unmasked() {
+    let (b, mut c) = part();
+    c.init();
+    assert!(c.set_both_edges(40) && c.set_unmasked(40, true));
+    for k in 0..4 {
+        b.borrow_mut().drive(40, k % 2 == 0);
+        assert!(b.borrow().line(), "edge {k} raises the line");
+        assert!(c.take_counted(40));
+        assert!(!b.borrow().line(), "edge {k} acknowledged");
+        assert!(!c.take_counted(40), "one edge, one count");
+    }
+}

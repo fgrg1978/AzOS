@@ -6336,6 +6336,9 @@ mod pwm_hold;
 #[cfg(test)]
 mod stop_hold_tests;
 
+#[cfg(test)]
+mod gpio_count_tests;
+
 // ── GPIO controllers by number (front controller-instances) ────────────────
 //
 // The class registry (`instances.rs`), the GPIO class over it (`chips.rs`,

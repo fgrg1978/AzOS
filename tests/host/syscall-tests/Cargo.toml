@@ -129,6 +129,11 @@ gpio-badge-canary = ["azos_devif/badge-without-controller-canary"]
 # (`the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint` goes red).
 gpio-unbound-falls-to-board-canary = []
 gpio-safety-guard-canary = []
+# Mirror azos_syscall's `fan` (the pulled-in devices.rs refuses claimed
+# channels and pins) and its canary (`a_claimed_fan_channel_and_pins_are_refused_to_a_holder`
+# goes red).
+fan = []
+fan-claim-canary = ["fan"]
 # Mirror azos_syscall's canaries of the pulled-in frame_host.rs (rows of
 # src/frame_guards.rs): a read copies nothing; the buffer is checked after the
 # frame is taken; a task's every call takes a reader slot; an exit keeps its

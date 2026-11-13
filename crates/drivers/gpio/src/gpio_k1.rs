@@ -203,6 +203,15 @@ impl<B: K1GpioBus> K1Gpio<B> {
         self.set_unmasked(pin, false)
     }
 
+    /// The handler's step for a COUNTED pin: if its edge is latched and the
+    /// pin unmasked, clear the edge, leave it unmasked, and say so.
+    pub fn take_counted(&mut self, pin: u32) -> bool {
+        let (Some((off, bit)), Some((mask, _))) = (locate(reg::GEDR, pin), locate(reg::GAPMASK, pin)) else {
+            return false;
+        };
+        self.bus.read32(off) & bit != 0 && self.bus.read32(mask) & bit != 0 && self.ack(pin)
+    }
+
     /// Clear `pin`'s latched edge: one store of its bit to `GEDR` (write one
     /// to clear), no other pin's edge touched.
     pub fn ack(&mut self, pin: u32) -> bool {

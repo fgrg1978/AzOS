@@ -26,6 +26,10 @@ pub mod debounce;
 #[cfg(feature = "vf2")]
 pub mod gpio_jh7110_irq;
 
+/// The pins a kernel service holds for itself (a fan's supply and
+/// tachometer): no `Gpio` endpoint acts on them.
+pub mod claim;
+
 /// The pins the kernel's stop holds, shared by every `gpio` backend.
 pub mod hold;
 

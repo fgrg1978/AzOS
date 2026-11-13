@@ -132,6 +132,12 @@ gpio-unbound-falls-to-board-canary = []
 # Host canary (tests/host/syscall-tests): the open of I/O ports skips the call that records its refusal.
 ioport-open-unrecorded-canary = []
 gpio-safety-guard-canary = []
+# Kconfig FAN (the kernel's `fan`): the `Pwm` and `Gpio` endpoints refuse
+# the channels and pins a fan's board object claimed (`devices.rs`).
+fan = []
+# Host canary (tests/host/syscall-tests, device_guards): the claim is not
+# checked, and the fan's channel and pins reach a holder.
+fan-claim-canary = ["fan"]
 # `frame_host.rs` (built by tests/host/syscall-tests): a task that exits keeps
 # its reader slot, and with it the pool's hold on capture.
 frame-exit-keeps-canary = []

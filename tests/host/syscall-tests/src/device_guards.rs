@@ -703,6 +703,36 @@ fn a_motor_bound_pwm_channel_is_refused_to_a_holder() {
     assert_eq!(free.set_duty_pct(10), Out::ok(()), "a channel no motor claims is served");
 }
 
+/// **A fan's PWM channel and its supply and tachometer pins are the thermal
+/// framework's** (Kconfig FAN): once its board object claimed them at probe,
+/// every PWM op on the channel and every acting GPIO op on the pins is refused
+/// before the driver, whatever the holder's rights. Reading a pin is
+/// observation and stays open; other channels and pins are served.
+///
+/// **Canary** (`fan-claim-canary`): the claim is not checked, and the writes
+/// reach the driver.
+#[cfg(feature = "fan")]
+#[test]
+fn a_claimed_fan_channel_and_pins_are_refused_to_a_holder() {
+    let _g = serial();
+    let s = scene(0);
+    assert!(azos_drv_actuator::pwm_claim::claim(6));
+    assert!(!azos_drv_actuator::pwm_claim::claim(6), "one claim per channel");
+    assert!(azos_drv_gpio::claim::claim(40) && azos_drv_gpio::claim::claim(41));
+    let mut p = PwmServer(caller(&s, 6, CapPerms::WRITE));
+    for (name, out) in every_pwm_op(&mut p) {
+        assert_eq!(out, Out::err(outcome::REFUSED), "{name}");
+    }
+    for pin in [40, 41] {
+        let mut g = GpioServer(caller(&s, pin, CapPerms::RW));
+        assert_eq!(g.write(1), Out::err(outcome::REFUSED));
+        assert_eq!(g.set_dir(gpio::DIR_OUTPUT), Out::err(outcome::REFUSED));
+    }
+    assert_eq!(calls(), vec![]);
+    assert!(GpioServer(caller(&s, 40, CapPerms::RW)).read().is_ok());
+    assert_eq!(PwmServer(caller(&s, 4, CapPerms::WRITE)).set_duty_pct(10), Out::ok(()));
+}
+
 /// Containment refuses a PWM write, unrecorded.
 #[test]
 fn containment_refuses_pwm_writes_unrecorded() {

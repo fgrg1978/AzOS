@@ -118,6 +118,10 @@ pub(crate) enum Held {
     /// A line the safety core reads (`handlers::gpio_pin_is_safety_line`):
     /// whoever holds a capability on it, no op may drive it or turn it.
     Safety,
+    /// A pin a kernel service claimed (`azos_drv_gpio::claim`: a fan's supply
+    /// switch or tachometer): its board object is the one that acts on it.
+    #[cfg(feature = "fan")]
+    Claimed,
 }
 
 impl GpioPin {
@@ -145,6 +149,10 @@ impl GpioPin {
         }
         if gpio_pin_is_motor_bound(self.pin) {
             return Some(Held::Motor);
+        }
+        #[cfg(feature = "fan")]
+        if !cfg!(feature = "fan-claim-canary") && azos_drv_gpio::claim::claimed(self.pin) {
+            return Some(Held::Claimed);
         }
         if !cfg!(feature = "gpio-safety-guard-canary") && crate::handlers::gpio_pin_is_safety_line(self.pin) {
             azos_decision::record_keyed(
@@ -326,6 +334,15 @@ enum Reach {
     DutyOnly,
 }
 
+/// Does a write reaching the channels of `reach` (one bit each) touch one a
+/// kernel service claimed (a fan's, `azos_drv_actuator::pwm_claim`)?
+#[cfg(feature = "board-io")]
+fn pwm_reach_is_claimed(reach: u32) -> bool {
+    cfg!(feature = "fan")
+        && !cfg!(feature = "fan-claim-canary")
+        && reach & azos_drv_actuator::pwm_claim::claimed_mask() != 0
+}
+
 /// The `Pwm` interface served for one caller.
 pub struct PwmServer(pub Caller);
 
@@ -348,8 +365,11 @@ impl PwmServer {
         // write reaches only what it names, a control write reaches every
         // channel of a shared-control part.
         let blocked = match reach {
-            Reach::Control => pwm_control_reaches_a_motor(domain, ch),
-            Reach::DutyOnly => pwm_channel_is_motor_bound(ch),
+            Reach::Control => {
+                pwm_control_reaches_a_motor(domain, ch)
+                    || pwm_reach_is_claimed(azos_drv_actuator::pwm_domain::pwm_control_reach(domain, ch))
+            }
+            Reach::DutyOnly => pwm_channel_is_motor_bound(ch) || pwm_reach_is_claimed(1 << ch),
         };
         if blocked {
             return Out::err(outcome::REFUSED);

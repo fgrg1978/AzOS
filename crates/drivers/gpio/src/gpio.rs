@@ -14,6 +14,11 @@
 /// wakes the task ([`set_edge_waker`]); the task samples the level, debounces
 /// it (`crate::debounce`) and unmasks the pin again. The simulation takes its
 /// edges from [`gpio_inject`], the circuit QEMU does not model.
+///
+/// A few more input lines have their edges COUNTED in the same handler,
+/// with no task to wake (a fan's tachometer, hundreds of edges a second):
+/// [`gpio_count_arm`] once, [`gpio_count_take`] for the pulses since the
+/// last take. Such a pin is acknowledged and stays unmasked.
 pub const GPIO_MAX_PINS: usize = azos_devif::gpio::BOARD_PINS as usize;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering as EdgeOrdering};
@@ -117,6 +122,45 @@ fn edge_pin() -> Option<u32> {
         NO_PIN => None,
         p => Some(p),
     }
+}
+
+/// Pins whose edges are counted, at most this many.
+pub const COUNTED_PINS: usize = 4;
+static COUNT_PIN: [AtomicU32; COUNTED_PINS] = [const { AtomicU32::new(NO_PIN) }; COUNTED_PINS];
+static COUNT_EDGES: [AtomicU32; COUNTED_PINS] = [const { AtomicU32::new(0) }; COUNTED_PINS];
+
+/// The slot counting `pin`'s edges.
+fn count_slot(pin: u32) -> Option<usize> {
+    COUNT_PIN.iter().position(|p| p.load(EdgeOrdering::Acquire) == pin)
+}
+
+/// `pin`'s counting slot: its own, or a free one. `None`: all are taken.
+fn count_slot_new(pin: u32) -> Option<usize> {
+    count_slot(pin).or_else(|| {
+        COUNT_PIN.iter().position(|p| {
+            p.compare_exchange(NO_PIN, pin, EdgeOrdering::AcqRel, EdgeOrdering::Relaxed).is_ok()
+        })
+    })
+}
+
+/// The counted pins and their slots, for the interrupt handler (the
+/// simulation counts in its injector instead).
+#[cfg_attr(not(any(feature = "vf2", feature = "k1")), allow(dead_code))]
+fn counted() -> impl Iterator<Item = (usize, u32)> {
+    COUNT_PIN.iter().enumerate().filter_map(|(i, p)| match p.load(EdgeOrdering::Acquire) {
+        NO_PIN => None,
+        pin => Some((i, pin)),
+    })
+}
+
+/// Pulses (pairs of edges: the line is counted on both) on `pin` since the
+/// last take; an odd edge is kept for the next. `None`: `pin` is not counted.
+pub fn gpio_count_take(pin: u32) -> Option<u32> {
+    let slot = count_slot(pin)?;
+    let edges = COUNT_EDGES[slot].load(EdgeOrdering::Acquire);
+    let pulses = edges / 2;
+    COUNT_EDGES[slot].fetch_sub(pulses * 2, EdgeOrdering::AcqRel);
+    Some(if cfg!(feature = "gpio-count-canary") { edges } else { pulses })
 }
 
 /// GPIO pin direction.
@@ -247,6 +291,11 @@ mod sim {
             if was != high && EDGE_DETECT.load(Ordering::Relaxed) & bit != 0 {
                 EDGE_LATCHED.fetch_or(bit, Ordering::Relaxed);
             }
+            if was != high {
+                if let Some(slot) = super::count_slot(pin) {
+                    super::COUNT_EDGES[slot].fetch_add(1, Ordering::Relaxed);
+                }
+            }
             edge_claim(bit)
         };
         if taken {
@@ -306,6 +355,15 @@ mod sim {
         EDGE_DETECT.store(0, Ordering::Relaxed);
         EDGE_LATCHED.store(0, Ordering::Relaxed);
         EDGE_UNMASKED.store(0, Ordering::Relaxed);
+    }
+
+    /// Count `pin`'s edges (an input from now on). The model delivers them
+    /// from [`gpio_inject`]. `false` for a pin it does not expose, an output,
+    /// or no free counting slot.
+    pub fn gpio_count_arm(pin: u32) -> bool {
+        pin < GPIO_MAX_PINS as u32
+            && gpio_set_direction(pin, GpioDir::Input) == 0
+            && super::count_slot_new(pin).is_some()
     }
 
     /// The simulation has no device-tree specifier.
@@ -511,11 +569,16 @@ mod mmio {
 
     /// Mask every pin's interrupt and clear what the firmware left latched,
     /// then have the kernel route the controller's line (`enable`). The line
-    /// when it was routed.
+    /// when it was routed (by this call or an earlier one).
     pub fn gpio_irq_route(enable: impl FnOnce(u32) -> bool) -> Option<u32> {
         let line = LINE.load(Ordering::Acquire);
         if !bound() || line == 0 {
             return None;
+        }
+        // Routed once (the kill switch and a fan's tachometer both ask): a
+        // second init would mask the pins the first one armed.
+        if ROUTED.load(Ordering::Acquire) {
+            return Some(line);
         }
         {
             let _g = IRQ_LOCK.lock_irqsave();
@@ -536,12 +599,32 @@ mod mmio {
         if !ROUTED.load(Ordering::Acquire) || line != LINE.load(Ordering::Relaxed) {
             return None;
         }
-        let Some(pin) = edge_pin() else { return Some(false) };
         let taken = {
             let _g = IRQ_LOCK.lock_irqsave();
-            Jh7110Irq::new(Mmio).take(pin)
+            let mut c = Jh7110Irq::new(Mmio);
+            for (slot, pin) in super::counted() {
+                if c.take_counted(pin) {
+                    super::COUNT_EDGES[slot].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            edge_pin().is_some_and(|pin| c.take(pin))
         };
         Some(taken && edge_taken())
+    }
+
+    /// Count `pin`'s edges in the handler: an input, both edges detected,
+    /// unmasked. `false` when the controller's line is not routed (nothing
+    /// would count), for a pin it does not have, or no free counting slot.
+    pub fn gpio_count_arm(pin: u32) -> bool {
+        if pin as usize >= GPIO_MAX_PINS || !ROUTED.load(Ordering::Acquire) {
+            return false;
+        }
+        if gpio_set_direction(pin, GpioDir::Input) != 0 || super::count_slot_new(pin).is_none() {
+            return false;
+        }
+        let _g = IRQ_LOCK.lock_irqsave();
+        let mut c = Jh7110Irq::new(Mmio);
+        c.set_both_edges(pin) && c.ack(pin) && c.set_unmasked(pin, true)
     }
 
     /// Make `pin` the armed input: an input, both edges detected, its stale
@@ -809,6 +892,11 @@ mod k1 {
         if line == 0 {
             return None;
         }
+        // Routed once (the kill switch and a fan's tachometer both ask): a
+        // second init would mask the pins the first one armed.
+        if ROUTED.load(Ordering::Acquire) {
+            return Some(line);
+        }
         {
             let _g = IRQ_LOCK.lock_irqsave();
             c.edge_irq_init();
@@ -828,12 +916,32 @@ mod k1 {
         if !ROUTED.load(Ordering::Acquire) || line != LINE.load(Ordering::Relaxed) {
             return None;
         }
-        let (Some(pin), Some(mut c)) = (edge_pin(), controller()) else { return Some(false) };
+        let Some(mut c) = controller() else { return Some(false) };
         let taken = {
             let _g = IRQ_LOCK.lock_irqsave();
-            c.take(pin)
+            for (slot, pin) in super::counted() {
+                if c.take_counted(pin) {
+                    super::COUNT_EDGES[slot].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            edge_pin().is_some_and(|pin| c.take(pin))
         };
         Some(taken && edge_taken())
+    }
+
+    /// Count `pin`'s edges in the handler: an input, both edges detected,
+    /// unmasked. `false` when the controller's line is not routed (nothing
+    /// would count), for a pin it does not expose, or no free counting slot.
+    pub fn gpio_count_arm(pin: u32) -> bool {
+        if !exposed(pin) || !ROUTED.load(Ordering::Acquire) {
+            return false;
+        }
+        if gpio_set_direction(pin, GpioDir::Input) != 0 || super::count_slot_new(pin).is_none() {
+            return false;
+        }
+        let Some(mut c) = controller() else { return false };
+        let _g = IRQ_LOCK.lock_irqsave();
+        c.set_both_edges(pin, true) && c.ack(pin) && c.set_unmasked(pin, true)
     }
 
     /// Make `pin` the armed input: an input, both edges detected, its stale

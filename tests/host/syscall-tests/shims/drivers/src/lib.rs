@@ -103,6 +103,8 @@ pub mod pwm_hold;
 /// The range a channel's period and duty keep -- the REAL file.
 #[path = "../../../../../../crates/drivers/actuator/src/pwm_range.rs"]
 pub mod pwm_range;
+#[path = "../../../../../../crates/drivers/actuator/src/pwm_claim.rs"]
+pub mod pwm_claim;
 
 /// The GPIO controllers by number and the class's registry -- the REAL
 /// files: controller 0 is the stand-in `gpio` below, a test registers more.
@@ -114,6 +116,8 @@ pub mod instances;
 pub mod sensors;
 #[path = "../../../../../../crates/drivers/gpio/src/chips.rs"]
 pub mod chips;
+#[path = "../../../../../../crates/drivers/gpio/src/claim.rs"]
+pub mod claim;
 
 pub mod gpio {
     use crate::hold::PinHold;

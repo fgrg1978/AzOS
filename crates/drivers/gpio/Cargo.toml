@@ -12,6 +12,9 @@ vf2 = []
 k1  = []
 # Kconfig GPIO_SOFT_EXPANDER: a soft 16-line expander as a second controller.
 soft-expander = []
+# Host canary (tests/host/drivers-tests, gpio_count_tests): a counted pin's
+# take answers edges instead of pulses. Never in a real build.
+gpio-count-canary = []
 
 [dependencies]
 azos_arch_api = { workspace = true }

@@ -359,3 +359,20 @@ fn edge_calls_on_a_pin_the_controller_does_not_have_touch_nothing() {
     assert!(!g.ack(128));
     assert_eq!(m.log(), vec![]);
 }
+
+/// A counted pin (a fan's tachometer): each edge is cleared and the pin stays
+/// unmasked, so the next edge raises the line again with no rearm.
+#[test]
+fn a_counted_pin_is_cleared_and_stays_unmasked() {
+    let m = Model::new();
+    let mut g = K1Gpio::new(m.clone());
+    g.edge_irq_init();
+    assert!(g.set_both_edges(33, true) && g.set_unmasked(33, true));
+    for k in 0..4 {
+        m.0.borrow_mut().drive(33, k % 2 == 0);
+        assert!(m.0.borrow().line(), "edge {k} raises the line");
+        assert!(g.take_counted(33));
+        assert!(!m.0.borrow().line(), "edge {k} cleared");
+        assert!(!g.take_counted(33), "one edge, one count");
+    }
+}
