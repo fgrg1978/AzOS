@@ -33,6 +33,10 @@ canary-record-pending-empty = []
 canary-hook-any-region = []
 # The record handover numbers the copies from 0.
 canary-record-renumber = []
+# A split region's segment starts where the rings before it end, not on its
+# boundary; and it has no header of its own.
+canary-record-segment-unaligned = []
+canary-record-segment-unheaded = []
 # A hook between a record reader's copy and its re-check (rings-tests only).
 test-hook = []
 # Unlike the canaries above, a gate build enables this one: the kernel tracer's

@@ -34,6 +34,10 @@
 //!         [32..)      payload
 //! ```
 //!
+//! The rings follow the header back to back, except the last ones of a
+//! [`Layout`] with a segment: those start on the segment's boundary, behind a
+//! header of the segment's own, so the segment alone is a region too.
+//!
 //! # Protocol
 //!
 //! [`Log`](crate::Log)'s, over bytes, with the claim of a ring many CPUs
@@ -160,19 +164,109 @@ impl RingSpec {
     }
 }
 
-/// Bytes of a region holding `rings`, in order.
-pub const fn region_bytes(rings: &[RingSpec]) -> usize {
-    let mut n = HDR_BYTES;
-    let mut i = 0;
-    while i < rings.len() {
-        n += rings[i].bytes();
-        i += 1;
-    }
-    n
+/// Where the rings of a region lie: in order behind the region's header,
+/// except that the rings from `tail` on, when there are any, form a segment
+/// of their own. The segment starts on an `align` boundary with a header of
+/// its own that describes only its rings, so a mapping of the segment alone
+/// opens as a region of those rings ([`Region::open`]), while the region's
+/// header describes every ring where it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout<'a> {
+    pub rings: &'a [RingSpec],
+    pub tail: usize,
+    pub align: usize,
 }
 
-/// The byte offset of ring `i` of a region holding `rings`.
-pub const fn ring_offset(rings: &[RingSpec], i: usize) -> usize {
+impl<'a> Layout<'a> {
+    /// Every ring in order, no segment.
+    pub const fn flat(rings: &'a [RingSpec]) -> Layout<'a> {
+        Layout { rings, tail: rings.len(), align: 64 }
+    }
+
+    const fn split(&self) -> bool {
+        self.tail < self.rings.len()
+    }
+
+    const fn head_rings(&self) -> &'a [RingSpec] {
+        self.rings.split_at(self.tail).0
+    }
+
+    /// The segment's rings (none without one).
+    pub const fn tail_rings(&self) -> &'a [RingSpec] {
+        self.rings.split_at(self.tail).1
+    }
+
+    /// The byte offset of the segment: a multiple of `align`.
+    pub const fn tail_offset(&self) -> usize {
+        let end = sequential_bytes(self.head_rings());
+        if cfg!(feature = "canary-record-segment-unaligned") { end } else { end.next_multiple_of(self.align) }
+    }
+
+    /// Bytes of the region.
+    pub const fn bytes(&self) -> usize {
+        if self.split() {
+            self.tail_offset() + sequential_bytes(self.tail_rings())
+        } else {
+            sequential_bytes(self.rings)
+        }
+    }
+
+    /// The byte offset of ring `i`.
+    pub const fn offset(&self, i: usize) -> usize {
+        if i < self.tail {
+            sequential_offset(self.rings, i)
+        } else {
+            self.tail_offset() + sequential_offset(self.tail_rings(), i - self.tail)
+        }
+    }
+
+    /// The region's header, as bytes. Rings past [`MAX_RINGS`] or not
+    /// [`RingSpec::valid`] make the build fail.
+    pub const fn header(&self, ts_hz: u64) -> [u8; HDR_BYTES] {
+        assert!(self.rings.len() <= MAX_RINGS && self.tail <= self.rings.len());
+        let mut h = [0u8; HDR_BYTES];
+        put(&mut h, 0, &MAGIC.to_le_bytes());
+        put(&mut h, OFF_VERSION, &VERSION.to_le_bytes());
+        put(&mut h, OFF_RINGS, &(self.rings.len() as u32).to_le_bytes());
+        put(&mut h, OFF_TS_HZ, &ts_hz.to_le_bytes());
+        let mut i = 0;
+        while i < self.rings.len() {
+            let r = self.rings[i];
+            assert!(r.valid());
+            let d = OFF_TABLE + i * DESC_BYTES;
+            put(&mut h, d, &(self.offset(i) as u32).to_le_bytes());
+            put(&mut h, d + 4, &r.slot_bytes.to_le_bytes());
+            put(&mut h, d + 8, &r.entries.to_le_bytes());
+            h[d + 12] = r.source;
+            i += 1;
+        }
+        h
+    }
+
+    /// Format `base` as this region, every ring empty: its header, and the
+    /// segment's own.
+    ///
+    /// # Safety
+    /// `base` is 64-aligned, writable, zeroed, [`Layout::bytes`] long, and no
+    /// producer or reader uses it yet.
+    pub unsafe fn format(&self, base: *mut u8, ts_hz: u64) {
+        let h = self.header(ts_hz);
+        // SAFETY: the caller owns the region.
+        unsafe { core::ptr::copy_nonoverlapping(h.as_ptr(), base, HDR_BYTES) };
+        if self.split() && !cfg!(feature = "canary-record-segment-unheaded") {
+            let t = Layout::flat(self.tail_rings()).header(ts_hz);
+            // SAFETY: the segment starts inside the region with room for a header.
+            unsafe { core::ptr::copy_nonoverlapping(t.as_ptr(), base.add(self.tail_offset()), HDR_BYTES) };
+        }
+        fence(Ordering::Release);
+    }
+}
+
+const fn sequential_bytes(rings: &[RingSpec]) -> usize {
+    sequential_offset(rings, rings.len())
+}
+
+const fn sequential_offset(rings: &[RingSpec], i: usize) -> usize {
     let mut n = HDR_BYTES;
     let mut k = 0;
     while k < i {
@@ -182,30 +276,20 @@ pub const fn ring_offset(rings: &[RingSpec], i: usize) -> usize {
     n
 }
 
-/// The header of a region holding `rings`, as bytes: the const form a
-/// region in `.bss` is built from. Rings past [`MAX_RINGS`] or not
-/// [`RingSpec::valid`] make the build fail.
+/// Bytes of a region holding `rings`, in order.
+pub const fn region_bytes(rings: &[RingSpec]) -> usize {
+    Layout::flat(rings).bytes()
+}
+
+/// The byte offset of ring `i` of a region holding `rings`, in order.
+pub const fn ring_offset(rings: &[RingSpec], i: usize) -> usize {
+    Layout::flat(rings).offset(i)
+}
+
+/// The header of a region holding `rings`, in order, as bytes: the const
+/// form a region in `.bss` is built from.
 pub const fn header(rings: &[RingSpec], ts_hz: u64) -> [u8; HDR_BYTES] {
-    assert!(rings.len() <= MAX_RINGS);
-    let mut h = [0u8; HDR_BYTES];
-    put(&mut h, 0, &MAGIC.to_le_bytes());
-    put(&mut h, OFF_VERSION, &VERSION.to_le_bytes());
-    put(&mut h, OFF_RINGS, &(rings.len() as u32).to_le_bytes());
-    put(&mut h, OFF_TS_HZ, &ts_hz.to_le_bytes());
-    let mut off = HDR_BYTES;
-    let mut i = 0;
-    while i < rings.len() {
-        let r = rings[i];
-        assert!(r.valid());
-        let d = OFF_TABLE + i * DESC_BYTES;
-        put(&mut h, d, &(off as u32).to_le_bytes());
-        put(&mut h, d + 4, &r.slot_bytes.to_le_bytes());
-        put(&mut h, d + 8, &r.entries.to_le_bytes());
-        h[d + 12] = r.source;
-        off += r.bytes();
-        i += 1;
-    }
-    h
+    Layout::flat(rings).header(ts_hz)
 }
 
 const fn put(h: &mut [u8; HDR_BYTES], at: usize, b: &[u8]) {
@@ -216,16 +300,13 @@ const fn put(h: &mut [u8; HDR_BYTES], at: usize, b: &[u8]) {
     }
 }
 
-/// Format `base` as a region of `rings`, every ring empty.
+/// Format `base` as a region of `rings`, in order, every ring empty.
 ///
 /// # Safety
-/// `base` is 64-aligned, writable, zeroed, [`region_bytes`]`(rings)` long,
-/// and no producer or reader uses it yet.
+/// As [`Layout::format`], for [`region_bytes`]`(rings)` bytes.
 pub unsafe fn format(base: *mut u8, rings: &[RingSpec], ts_hz: u64) {
-    let h = header(rings, ts_hz);
-    // SAFETY: the caller owns the region.
-    unsafe { core::ptr::copy_nonoverlapping(h.as_ptr(), base, HDR_BYTES) };
-    fence(Ordering::Release);
+    // SAFETY: the caller's contract.
+    unsafe { Layout::flat(rings).format(base, ts_hz) }
 }
 
 #[inline]

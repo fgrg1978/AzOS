@@ -4,7 +4,7 @@
 //! per source, one envelope, one merging reader.
 
 use azos_rings::region::record::{
-    format, region_bytes, Envelope, Head, Merge, Read, Region, RingSpec, Step, CLOCK_TIMEBASE, ENV_BYTES,
+    format, region_bytes, Envelope, Head, Layout, Merge, Read, Region, RingSpec, Step, CLOCK_TIMEBASE, ENV_BYTES, HDR_BYTES,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -225,6 +225,43 @@ fn a_region_of_another_layout_is_refused() {
         assert!(Region::open(base, bytes).is_none());
     }
     let _ = r;
+}
+
+/// A region whose last ring is a segment of its own: the segment starts on
+/// its boundary, the region's header names the ring where the segment holds
+/// it, and the segment alone opens as a region of that one ring, which shows
+/// what a writer of the whole region stored. **Canaries**
+/// `canary-record-segment-unaligned` (the segment starts where the rings
+/// before it end) and `canary-record-segment-unheaded` (no header of its
+/// own) turn it red.
+#[test]
+fn a_split_regions_segment_opens_alone_and_shows_the_writers_records() {
+    const ALIGN: usize = 4096;
+    const SECURITY: u8 = 4;
+    let specs = [three(8)[0], three(8)[1], three(8)[2], RingSpec { source: SECURITY, slot_bytes: 256, entries: 8 }];
+    let l = Layout { rings: &specs, tail: 3, align: ALIGN };
+    assert_eq!(l.tail_offset() % ALIGN, 0, "the segment starts on its boundary");
+    assert!(l.tail_offset() >= region_bytes(&specs[..3]), "past the rings before it");
+    assert_eq!(l.offset(3), l.tail_offset() + HDR_BYTES, "behind the segment's header");
+    assert_eq!(l.bytes(), l.tail_offset() + region_bytes(&specs[3..]));
+    let mut mem = vec![Line([0; 64]); (l.bytes() + ALIGN).div_ceil(64)];
+    let base = (mem.as_mut_ptr() as usize).next_multiple_of(ALIGN) as *mut u8;
+    // SAFETY: zeroed, aligned, `l.bytes()` long inside `mem`, the test's own.
+    let (whole, seg) = unsafe {
+        l.format(base, 1_000_000_000);
+        (Region::open(base, l.bytes()).unwrap(), Region::open(base.add(l.tail_offset()), l.bytes() - l.tail_offset()))
+    };
+    let seg = seg.expect("the segment alone is a region");
+    assert_eq!((whole.rings(), seg.rings()), (4, 1));
+    put(&whole, 3, 7, 9, b"sealed");
+    put(&whole, 0, 8, 6, b"klog line");
+    let ring = seg.ring_of(SECURITY).expect("the segment's ring");
+    let (mut c, mut env, mut buf) = (0, Envelope::default(), [0u8; 224]);
+    assert_eq!(ring.read(&mut c, &mut env, &mut buf), Read::Record);
+    assert_eq!((env.source, env.kind, &buf[..env.len as usize]), (SECURITY, 9, &b"sealed"[..]));
+    assert_eq!(ring.read(&mut c, &mut env, &mut buf), Read::Empty, "only its own ring");
+    assert!(seg.ring_of(KLOG).is_none());
+    assert_eq!(region_bytes(&specs), Layout::flat(&specs).bytes(), "a flat layout is the sequential one");
 }
 
 /// A producer that laps the reader between its copy and its re-check (the
