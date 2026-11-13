@@ -28,8 +28,9 @@ exactly once (stale).
   mutate.py --check                 static: every row applies once, its suite and test exist
   mutate.py --from-canaries F... [--write]
         turn inline canary features into rows: each `cfg!(feature = "F")` term
-        (`&& !cfg!`, `!cfg! &&`, `|| cfg!`, `cfg! ||`) and each
-        `#[cfg(feature = "F")]` / `#[cfg(not(feature = "F"))]` item pair. Prints
+        (`&& !cfg!`, `!cfg! &&`, `|| cfg!`, `cfg! ||`), each `if cfg!(F) {..}`
+        and `if !cfg!(F) {..}` block with no else, each `#[cfg(feature = "F")]`
+        item and `#[cfg(not(feature = "F"))]` pair. Prints
         the rows, the edits and what it could not convert (`manual:`); --write
         deletes the cfgs, the features from the Cargo.toml files that declare or
         forward them, turns the gate's `host_canary_row` for F into
@@ -358,6 +359,8 @@ def convert_file(text, f):
     attr_on = re.compile(r'^\s*#\[cfg\(\s*feature\s*=\s*"%s"\s*\)\]\s*$' % re.escape(f))
     attr_off = re.compile(r'^\s*#\[cfg\(\s*not\(\s*feature\s*=\s*"%s"\s*\)\s*\)\]\s*$' % re.escape(f))
     any_ref = re.compile(r'feature\s*=\s*"%s"' % re.escape(f))
+    any_ref_cfg = re.compile(r'cfg!\(\s*feature\s*=\s*"%s"\s*\)' % re.escape(f))
+    if_block = re.compile(r'^(\s*)if\s+(!\s*)?cfg!\(\s*feature\s*=\s*"%s"\s*\)\s*\{\s*$' % re.escape(f))
     i = 0
     while i < len(lines):
         ln = lines[i]
@@ -384,6 +387,35 @@ def convert_file(text, f):
             manual.append("%s:%d: a #[cfg(not(feature))] item with no canary arm" % (f, i + 1))
             out.append(ln)
             i += 1
+            continue
+        blk = if_block.match(ln)
+        if blk:
+            e = item_end(lines, i)
+            after = lines[e].lstrip() if e < len(lines) else ""
+            body = lines[i + 1:e - 1]
+            ind = blk.group(1)
+            if lines[e - 1].strip() != "}" or after.startswith("else") or any_ref.search("\n".join(body)):
+                manual.append("%s:%d: %s" % (f, i + 1, ln.strip()))
+                out.append(ln)
+                i += 1
+                continue
+            if not blk.group(2):
+                # `if cfg!(F) { .. }`: only the canary runs it, so it goes; the mutant puts it back.
+                sites.append((len(out), len(out), [any_ref_cfg.sub("true", x) for x in lines[i:e]]))
+                i = e
+                continue
+            # `if !cfg!(F) { .. }`: always run, unwrapped; a `let` at its top would leak.
+            inner = ind + "    "
+            if any(not x.startswith(inner) and x.strip() for x in body) or any(
+                    re.match(re.escape(inner) + r"let\b", x) for x in body):
+                manual.append("%s:%d: %s (a top-level let or an odd indent)" % (f, i + 1, ln.strip()))
+                out.append(ln)
+                i += 1
+                continue
+            a = len(out)
+            out.extend(ind + x[len(inner):] if x.strip() else x for x in body)
+            sites.append((a, len(out), [ind + "if false {"] + body + [lines[e - 1]]))
+            i = e
             continue
         if any_ref.search(ln):
             prod, mut = ln, ln
@@ -630,15 +662,18 @@ def self_test():
             with open(p, "w") as fh:
                 fh.write(t)
         put("crates/pipe/Cargo.toml", '[package]\nname = "pipe"\n\n[dependencies]\n\n[features]\n'
-            "std = []\n# Canary: no EOF.\ncanary-no-eof = []\n# Canary: a block.\nblock-canary = []\n")
+            "std = []\n# Canary: no EOF.\ncanary-no-eof = []\n# Canary: a block.\nblock-canary = []\nskip-wake-canary = []\n")
         put("crates/pipe/src/lib.rs", "fn read() {\n    if gone && !cfg!(feature = \"canary-no-eof\") {\n        eof();\n"
             "    }\n    if nb {\n        x();\n    }\n}\n#[cfg(not(feature = \"block-canary\"))]\nfn wait() {\n"
-            "    sleep();\n}\n#[cfg(feature = \"block-canary\")]\nfn wait() {\n    spin();\n}\n")
+            "    sleep();\n}\n#[cfg(feature = \"block-canary\")]\nfn wait() {\n    spin();\n}\n"
+            "fn close() {\n    drop_end();\n    if cfg!(feature = \"skip-wake-canary\") {\n        return;\n    }\n    wake();\n"
+            "    if !cfg!(feature = \"skip-wake-canary\") {\n        bell();\n    }\n}\n")
         put("tests/host/pipe-tests/Cargo.toml", '[package]\nname = "pipe-tests"\n\n[features]\n'
             '# Forwards.\ncanary-no-eof = ["pipe/canary-no-eof"]\nblock-canary = ["pipe/block-canary"]\n')
         put("tests/host/pipe-tests/src/lib.rs", "#[test]\nfn guard() {}\n#[test]\nfn other() {}\n")
         put("tools/gate/ci_check.sh", 'host_job host_canary_row "pipe: eof canary" pipe-tests canary-no-eof \\\n'
-            '    guard\nhost_job host_canary_row "pipe: block canary" pipe-tests block-canary other\n')
+            '    guard\nhost_job host_canary_row "pipe: block canary" pipe-tests block-canary other\n'
+            'host_job host_canary_row "pipe: wake canary" pipe-tests skip-wake-canary guard\n')
         put("third_party/big/x.rs", "shared\n")
         put(".gitignore", "ignored.rs\n")
         put("ignored.rs", "generated\n")
@@ -650,11 +685,12 @@ def self_test():
         subprocess.run(["git", "-C", root, "add", "-A"], check=True)
         subprocess.run(["git", "-C", root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"], check=True)
         with contextlib.redirect_stdout(io.StringIO()) as buf:
-            rows, man = from_canaries(root, ["canary-no-eof", "block-canary"], write=True)
-        expect("from-canaries rows %r %r" % (rows, man), len(rows) == 2 and not man)
+            rows, man = from_canaries(root, ["canary-no-eof", "block-canary", "skip-wake-canary"], write=True)
+        expect("from-canaries rows %r %r" % (rows, man), len(rows) == 4 and not man)
         with open(os.path.join(root, "crates/pipe/src/lib.rs")) as fh:
             lib = fh.read()
-        expect("cfgs deleted %r" % lib, "cfg" not in lib and "if gone {" in lib and "sleep()" in lib and "spin" not in lib)
+        expect("cfgs deleted %r" % lib, "cfg" not in lib and "if gone {" in lib and "sleep()" in lib and "spin" not in lib
+               and "drop_end();\n    wake();\n    bell();\n}" in lib)
         with open(os.path.join(root, "crates/pipe/Cargo.toml")) as fh:
             ct = fh.read()
         expect("features dropped %r" % ct, "canary" not in ct.lower() and "std = []" in ct)
@@ -666,9 +702,13 @@ def self_test():
         with open(os.path.join(root, "tools/gate/ci_check.sh")) as fh:
             g = fh.read()
         expect("gate rows %r" % g, g == 'host_job mutant_row "pipe: eof canary" pipe-no-eof\n'
-               'host_job mutant_row "pipe: block canary" pipe-block\n')
+               'host_job mutant_row "pipe: block canary" pipe-block\n'
+               'host_job mutant_row "pipe: wake canary" pipe-skip-wake\n')
         muts = group(read_mutants(root))
-        expect("ids %r" % sorted(muts), sorted(muts) == ["pipe-block", "pipe-no-eof"])
+        expect("ids %r" % sorted(muts), sorted(muts) == ["pipe-block", "pipe-no-eof", "pipe-skip-wake"])
+        wk = apply_rows(lambda f: lib, muts["pipe-skip-wake"])["crates/pipe/src/lib.rs"]
+        expect("the block mutants reinstate both blocks %r" % wk,
+               "drop_end();\n    if true {\n        return;\n    }\n    wake();\n    if false {\n        bell();\n    }\n}" in wk)
         expect("the eof mutant reinstates the canary",
                apply_rows(lambda f: lib, muts["pipe-no-eof"])["crates/pipe/src/lib.rs"].count("if gone && false {") == 1)
         expect("the block mutant swaps the item",
