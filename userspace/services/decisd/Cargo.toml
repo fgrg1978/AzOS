@@ -13,8 +13,8 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_decisions = { path = "../../lib/decisions" }
 azos_srv = { path = "../../lib/srv", features = ["libsys"] }
-# The sealed security log's payload size (`sealed` reads its ring).
-azos_seclog = { path = "../../../crates/core/seclog", default-features = false }
+# The sealed security log's ring, mapped and read (`sealed`).
+azos_audit = { path = "../../lib/audit", features = ["libsys"] }
 
 [profile.release]
 opt-level = "s"

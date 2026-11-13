@@ -232,6 +232,10 @@ exclude = [
     # over a shared byte ring): EOF, EPIPE, O_NONBLOCK, PIPE_BUF, poll, fork.
     # Run with:  cd tests/host/bytepipe-tests && cargo test --release
     "tests/host/bytepipe-tests",
+    # audit-tests — host-side tests for the auditor contract's SDK
+    # (userspace/lib/audit): the security ring's reader and its decoders.
+    # Run with:  cd tests/host/audit-tests && cargo test --release
+    "tests/host/audit-tests",
     # hv-tests — host-side tests for azos_hv (the hypervisor core) and for the
     # three ISA glues of azos_arch_api::Hypervisor: stage-2 mapping from MemObj
     # frames, the exit decode, admission of the guest rows, the VM and vCPU objects.

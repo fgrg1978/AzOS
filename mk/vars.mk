@@ -173,7 +173,8 @@ TRACECTL_SRC  := $(TRACECTL_DIR)/src/main.rs $(TRACECTL_DIR)/src/profile.rs $(TR
 # The decision query: the server (`Decisions` on `endpoint.decisions`, from
 # the introspection tree's admin records) and `why`, its client tool; both over
 # `userspace/lib/decisions`.
-DECISIONS_LIB_SRC := userspace/lib/decisions/src/lib.rs userspace/lib/decisions/Cargo.toml
+AUDIT_LIB_SRC := userspace/lib/audit/src/lib.rs userspace/lib/audit/Cargo.toml
+DECISIONS_LIB_SRC := userspace/lib/decisions/src/lib.rs userspace/lib/decisions/Cargo.toml $(AUDIT_LIB_SRC)
 DECISD_DIR := userspace/services/decisd
 DECISD_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/decisd
 DECISD_ELF := $(OUT_BUILD)/decisd.elf

@@ -425,17 +425,9 @@ fn attached() -> (usize, usize) {
 }
 
 /// The security ring of a region a reader mapped, read the way the decision
-/// server reads it.
-struct Mapped(azos_records::record::Region);
-
-impl azos_decisions::SecRing for Mapped {
-    fn each(&self, f: &mut dyn FnMut(u64, u16, &[u8])) {
-        let ring = self.0.ring_of(azos_records::SOURCE_SECURITY).expect("the region's security ring");
-        let (mut c, mut env, mut p) = (ring.oldest(), azos_records::record::Envelope::default(), [0u8; azos_seclog::PAYLOAD]);
-        while ring.read(&mut c, &mut env, &mut p) == azos_records::record::Read::Record {
-            f(env.seq, env.kind, &p[..env.len as usize]);
-        }
-    }
+/// server reads it: through the auditor contract's reader.
+fn mapped(r: azos_records::record::Region) -> azos_audit::Reader {
+    azos_audit::Reader::open(&r).expect("the region's security ring, of this format")
 }
 
 /// **The security ring alone** (Kconfig `DECISD_SEAL_MARK`, what `klog.sec`
@@ -477,13 +469,13 @@ fn segment_the_security_ring_alone_marks_a_sealed_decision() {
     let n = azos_decision::query(&azos_decision::Filter { after: t0, ..azos_decision::Filter::ANY }, &mut ids);
     let p = azos_decision::lookup(ids[0]).expect("the refusal is held");
     assert_eq!((n, p.rule), (1, Rule::CamCapture as u8));
-    let at_seq = match mark(&Mapped(seg), &p) {
+    let at_seq = match mark(&mapped(seg), &p) {
         Mark::Pending { at } => at,
         m => panic!("before its seal: {m:?}"),
     };
     publish_seal(9, head());
-    assert_eq!(mark(&Mapped(seg), &p), Mark::Sealed { at: at_seq, seal: 9, backend: azos_seclog::Backend::Forward as u8, hardware: false });
-    assert_eq!(mark(&Mapped(whole), &p), mark(&Mapped(seg), &p), "the same ring through either object");
+    assert_eq!(mark(&mapped(seg), &p), Mark::Sealed { at: at_seq, seal: 9, backend: azos_seclog::Backend::Forward as u8, hardware: false });
+    assert_eq!(mark(&mapped(whole), &p), mark(&mapped(seg), &p), "the same ring through either object");
 }
 
 /// The bytes of the shared region's rings packed back to back.

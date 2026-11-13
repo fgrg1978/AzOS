@@ -142,6 +142,13 @@ pub trait SecRing {
     fn each(&self, f: &mut dyn FnMut(u64, u16, &[u8]));
 }
 
+/// The kernel's ring, read through the auditor contract's reader.
+impl SecRing for azos_audit::Reader {
+    fn each(&self, f: &mut dyn FnMut(u64, u16, &[u8])) {
+        self.scan(f)
+    }
+}
+
 /// Does a seal through `through` (the first record it does not cover) cover
 /// record `at`?
 const fn covers(through: u64, at: u64) -> bool {

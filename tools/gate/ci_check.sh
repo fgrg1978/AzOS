@@ -12592,6 +12592,7 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests micro-tests hwbus-tests
          logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof estop-ingress-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests decision-replay-tests micro-tests hwbus-tests
+         nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests audit-tests bytepipe-tests idl-tests decisions-tests micro-tests hwbus-tests
          logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof
          usb-tests usb-hid-tests relibc-azos-tests rpc-tests tpm-tests soc-tests compmgr-tests compose-tests compositor-tests cfi-tests zenohd-tests tls-tests ptpd-tests quic-tests mcpd-tests sshd-tests ethercat-tests infsrv-tests usb-cdc-tests usb-uvc-tests srv-tests ext4-tests"
 # The same hole, one suite at a time: percpu-tests and four suites
@@ -14068,6 +14069,16 @@ host_job host_canary_row "lx: module list cut canary (host)" syscall-tests modul
 # canary drops them at the spawn.
 host_job host_canary_row "lx: server arguments canary (host)" compmgr-tests compmgr-args-canary \
     a_server_is_started_with_the_modules_its_row_carries
+# The auditor contract's SDK (userspace/lib/audit): a reader that opens a ring
+# of any records' major, one that drops an event of a class it does not know,
+# and one that reads an unknown trust claim as if it were not there, each turn
+# exactly their test red.
+host_job host_canary_row "audit: format unchecked canary" audit-tests canary-audit-format-unchecked \
+    a_ring_of_another_major_is_refused_by_name
+host_job host_canary_row "audit: unknown class dropped canary" audit-tests canary-audit-unknown-class-drop \
+    a_later_minor_is_read_and_its_additions_kept
+host_job host_canary_row "audit: unknown trust claim canary" audit-tests canary-trust-claim-skipped \
+    an_unknown_trust_claim_is_refused_not_skipped
 # POSIX pipe (azos_bytepipe): each canary breaks one of the four emulation
 # points, or the recovery of a lock a dying process owned, and requires exactly
 # its test to fail.

@@ -503,6 +503,11 @@ pub struct Ring {
     g: Geom,
 }
 
+// SAFETY: as `Region`: a reader only loads, through atomics or under the stamp
+// protocol.
+unsafe impl Send for Ring {}
+unsafe impl Sync for Ring {}
+
 impl Ring {
     /// The ring at `ring` laid out as `spec` (a producer reading its own
     /// region, whose geometry it knows at build time).

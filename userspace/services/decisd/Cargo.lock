@@ -11,6 +11,16 @@ name = "azos_abi"
 version = "1.0.0"
 
 [[package]]
+name = "azos_audit"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_libsys",
+ "azos_rings",
+ "azos_seclog",
+]
+
+[[package]]
 name = "azos_bytepipe"
 version = "0.1.0"
 dependencies = [
@@ -35,6 +45,7 @@ dependencies = [
 name = "azos_decisions"
 version = "0.1.0"
 dependencies = [
+ "azos_audit",
  "azos_decision",
  "azos_idl",
  "azos_seclog",
@@ -179,11 +190,11 @@ name = "decisd"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_audit",
  "azos_decisions",
  "azos_idl",
  "azos_inspect_lib",
  "azos_libsys",
- "azos_seclog",
  "azos_srv",
 ]
 

@@ -11,6 +11,14 @@ name = "azos_abi"
 version = "1.0.0"
 
 [[package]]
+name = "azos_audit"
+version = "0.1.0"
+dependencies = [
+ "azos_rings",
+ "azos_seclog",
+]
+
+[[package]]
 name = "azos_common"
 version = "0.1.0"
 
@@ -56,6 +64,7 @@ dependencies = [
 name = "azos_decisions"
 version = "0.1.0"
 dependencies = [
+ "azos_audit",
  "azos_decision",
  "azos_idl",
  "azos_seclog",

@@ -13,6 +13,8 @@ azos_idl = { path = "../../../crates/core/idl" }
 azos_decision = { path = "../../../crates/core/decision", features = ["security"] }
 # The sealed security log's records (`sealed`): their kinds and decoders.
 azos_seclog = { path = "../../../crates/core/seclog", default-features = false }
+# Its ring's reader (the auditor contract's SDK).
+azos_audit = { path = "../audit" }
 
 [features]
 # A seal whose `through` is the decision's own record counts as covering it

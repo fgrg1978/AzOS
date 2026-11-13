@@ -1,0 +1,25 @@
+[package]
+name = "azos_audit"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The auditor contract's SDK: the sealed security log's ring (MemObj klog.sec, read-only) mapped and read with a cursor of the reader's own, the region's and the records' format versions checked, and every record decoded as a reader of any later minor version of the format reads it (an unknown class kept as Other, an unknown kind as Opaque). What the decision server, the reference auditor (AUDREF.ELF) and a certified vendor's auditor build against. no_std, no allocation; the mapping is over libsys (feature `libsys`), the rest is pure and host-tested (tests/host/audit-tests). Standalone, not a member of the root workspace."
+
+[dependencies]
+azos_rings = { path = "../../../crates/core/rings" }
+azos_seclog = { path = "../../../crates/core/seclog", default-features = false }
+azos_abi = { path = "../../../crates/core/abi", optional = true }
+azos_libsys = { path = "../../../crates/core/libsys", optional = true }
+
+[features]
+# The mapping of the row's grant (`map`): what an image builds with.
+libsys = ["dep:azos_libsys", "dep:azos_abi"]
+# Canaries of tests/host/audit-tests: the reader opens a ring whatever its
+# records' format version; an unknown class drops the event, as a strict
+# decoder does.
+canary-audit-format-unchecked = []
+canary-audit-unknown-class-drop = []
+
+# Standalone, like the userspace images (see Cargo.toml's exclude list).
+[workspace]

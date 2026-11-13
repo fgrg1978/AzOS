@@ -1348,6 +1348,7 @@ mod image_profiles {
         ("DECISD.ELF", Lang::Rust, &[
             src!("userspace/services/decisd/src/main.rs"),
             src!("userspace/services/decisd/src/bin.rs"),
+            src!("userspace/lib/audit/src/lib.rs"),
             src!("userspace/lib/srv/src/lib.rs"),
             src!("userspace/lib/srv/src/sys/mod.rs"),
             src!("userspace/lib/srv/src/sys/calls.rs"),
