@@ -118,9 +118,9 @@ fn main() {
     for name in azos_config::hidden_bools(&kconfig_syms) {
         cfg.entry(name).or_insert_with(|| "n".to_string());
     }
-    // An int that a `depends on` hid keeps its default: a crate that is
-    // compiled either way still reads its const.
-    for (name, default) in azos_config::hidden_int_defaults(&kconfig_syms) {
+    // An int, hex or string that something hid keeps its literal default: a
+    // crate that is compiled either way still reads its const.
+    for (name, default) in azos_config::hidden_value_defaults(&kconfig_syms) {
         cfg.entry(name).or_insert(default);
     }
 

@@ -305,10 +305,13 @@ pub struct KconfigSymbol {
     /// `depends on` of its own and no `if` on its prompt. kconfiglib writes
     /// such a symbol to every `.config` (a bool as `=y` or `is not set`).
     pub always_written: bool,
-    /// The entry is an `int`.
-    pub is_int: bool,
-    /// The literal of its first unconditional `default`, for an `int`.
-    pub int_default: Option<String>,
+    /// The entry is an `int`, a `hex` or a `string`.
+    pub is_value: bool,
+    /// The literal of its first unconditional `default` that is one (decimal
+    /// for an `int`, `0x` hex for a `hex`, quoted for a `string`), unquoted.
+    pub literal_default: Option<String>,
+    is_hex: bool,
+    is_string: bool,
 }
 
 /// Read the Kconfig tree rooted at `root_dir/kconfig`, following `source`
@@ -383,8 +386,10 @@ fn read_one(
                     name: rest.to_string(),
                     is_bool: false,
                     always_written: false,
-                    is_int: false,
-                    int_default: None,
+                    is_value: false,
+                    literal_default: None,
+                    is_hex: false,
+                    is_string: false,
                 });
                 cur_cond = stack.iter().any(|c| *c);
                 cur_prompt = false;
@@ -419,10 +424,8 @@ fn read_one(
             }
 "default" => {
                 if let Some(s) = cur.as_mut() {
-                    let lit = rest.split_whitespace().next().unwrap_or("");
-                    let plain = rest.split_whitespace().nth(1).is_none();
-                    if s.is_int && s.int_default.is_none() && plain && !lit.is_empty() && lit.bytes().all(|b| b.is_ascii_digit()) {
-                        s.int_default = Some(lit.to_string());
+                    if s.is_value && s.literal_default.is_none() {
+                        s.literal_default = literal(s, rest);
                     }
                 }
             }
@@ -431,8 +434,10 @@ fn read_one(
                     if word == "bool" || word == "def_bool" {
                         s.is_bool = true;
                     }
-                    if word == "int" {
-                        s.is_int = true;
+                    if word == "int" || word == "hex" || word == "string" {
+                        s.is_value = true;
+                        s.is_hex = word == "hex";
+                        s.is_string = word == "string";
                     }
                     // A quoted prompt on the type line, or a `prompt` line.
                     if (word == "prompt" || rest.starts_with('"')) && word != "def_bool" {
@@ -471,15 +476,38 @@ pub fn hidden_bools(syms: &[KconfigSymbol]) -> Vec<String> {
     out
 }
 
-/// Every declared `int` that a `.config` leaves out when something hides it
-/// (a `depends on` that is n), with its literal default. A crate that is
-/// compiled either way reads the const and gets the value the symbol would
-/// have had; an int with no such default is not listed.
-pub fn hidden_int_defaults(syms: &[KconfigSymbol]) -> Vec<(String, String)> {
+/// The value of an unconditional `default` line's text (`rest`) when it is a
+/// literal of the entry's type; `None` for an expression or a condition.
+fn literal(s: &KconfigSymbol, rest: &str) -> Option<String> {
+    if s.is_string {
+        let r = rest.trim();
+        let inner = r.strip_prefix('"')?;
+        let end = inner.find('"')?;
+        return (inner[end + 1..].trim().is_empty() && !inner[..end].contains('\\'))
+            .then(|| inner[..end].to_string());
+    }
+    let mut words = rest.split_whitespace();
+    let lit = words.next()?;
+    if words.next().is_some() {
+        return None;
+    }
+    // A hex may be written in decimal (`default 0`), and the .config then holds it so.
+    let hex = s.is_hex && lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X"))
+        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let ok = hex || lit.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| lit.to_string())
+}
+
+/// Every declared `int`, `hex` or `string` that a `.config` leaves out when
+/// something hides it (a `depends on` that is n, an `if` block, a `visible if`
+/// menu), with its literal default. A crate that is compiled either way reads
+/// the const and gets the value the symbol would have had; one with no such
+/// default is not listed (tools/lint/limits_presence_lint.py finds its reads).
+pub fn hidden_value_defaults(syms: &[KconfigSymbol]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = syms
         .iter()
-        .filter(|s| s.is_int && !s.always_written)
-        .filter_map(|s| s.int_default.clone().map(|d| (s.name.clone(), d)))
+        .filter(|s| s.is_value && !s.always_written)
+        .filter_map(|s| s.literal_default.clone().map(|d| (s.name.clone(), d)))
         .collect();
     out.sort();
     out.dedup();
@@ -694,7 +722,29 @@ mod tests {
             )),
         ]);
         let (syms, _) = read_kconfig_tree(&dir, "Kconfig").unwrap();
-        assert_eq!(hidden_int_defaults(&syms), vec![("HIDDEN".to_string(), "3".to_string())]);
+        assert_eq!(hidden_value_defaults(&syms), vec![("HIDDEN".to_string(), "3".to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hidden_hex_and_strings_keep_their_literal_default() {
+        let dir = tree(&[
+            ("Kconfig", "mainmenu \"t\"\nconfig TOP\n    bool \"top\"\nsource \"config/Kconfig.a\"\n"),
+            ("config/Kconfig.a", concat!(
+                "config BASE\n    hex \"b\"\n    default 0xFEC00000\n    depends on TOP\n",
+                "config PLACE\n    string \"p\"\n    depends on TOP\n    default \"general\"\n",
+                "if TOP\nconfig IN_IF\n    hex \"i\"\n    default 0x10\nendif\n",
+                "config SHOWN\n    string \"s\"\n    default \"x\"\n",
+                "config COND_STR\n    string \"c\"\n    default \"y\" if TOP\n    depends on TOP\n",
+                "config NOT_HEX\n    hex \"n\"\n    default BASE\n    depends on TOP\n",
+                "config ZERO\n    hex \"z\"\n    default 0\n    depends on TOP\n",
+            )),
+        ]);
+        let (syms, _) = read_kconfig_tree(&dir, "Kconfig").unwrap();
+        let got = hidden_value_defaults(&syms);
+        let want: Vec<(String, String)> = [("BASE", "0xFEC00000"), ("IN_IF", "0x10"), ("PLACE", "general"), ("ZERO", "0")]
+            .iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(got, want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
