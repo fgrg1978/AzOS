@@ -11,11 +11,11 @@ aarch64-microvm	.rodata	372096
 aarch64-microvm	.data	501320
 aarch64-microvm	.bss	1079344
 aarch64-microvm	reason	rebase over main: f/ring3-rpc-pkg-fixes
-riscv64-qemu	.text	2999316
-riscv64-qemu	.rodata	504376
+riscv64-qemu	.text	3005184
+riscv64-qemu	.rodata	508472
 riscv64-qemu	.data	526192
 riscv64-qemu	.bss	2289896
-riscv64-qemu	reason	rebase over main: f/usb-rest
+riscv64-qemu	reason	rebase over main: f/ring3-ssh-fixes
 x86_64-microvm	.text	2854745
 x86_64-microvm	.rodata	184528
 x86_64-microvm	.data	666272
