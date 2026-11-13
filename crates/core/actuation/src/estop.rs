@@ -298,7 +298,7 @@ fn estop_deactivate_unchecked(seen: Option<u64>) -> Release {
     // next arming instead of the clear, in the same step: the latch never
     // reads clear while that condition holds, and the warrant is spent.
     #[allow(unused_mut)]
-    let mut relatch = None;
+    let mut relatch: Option<Held> = None;
     #[cfg(not(any(feature = "estop-release-race-canary", feature = "estop-latch-store-canary")))]
     let cleared = ESTOP_STATE
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| match seen {

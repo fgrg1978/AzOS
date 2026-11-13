@@ -721,7 +721,7 @@ mod with_option {
         }
 
         #[test]
-        fn a_release_while_a_held_source_asserts_arms_the_latch_again() {
+        fn a_release_frame_while_a_held_source_asserts_arms_the_latch_again() {
             let _g = provisioned();
             assert_eq!(Held::RcKill.stop(true, 1500), Some(true));
             let a = arming();
