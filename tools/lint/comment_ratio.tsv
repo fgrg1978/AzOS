@@ -12,7 +12,7 @@ arch/x86_64	19850	3186	1372	985	279
 crates/core/abi	6186	2529	620	245	549
 crates/core/actuation	8865	2416	506	935	435
 crates/core/azos-config	733	86	19	55	218
-crates/core/bytepipe	531	98	76	23	371
+crates/core/bytepipe	398	36	18	13	168
 crates/core/channel	171	58	34	6	573
 crates/core/chaos	346	56	34	5	275
 crates/core/common	1491	320	162	54	359
