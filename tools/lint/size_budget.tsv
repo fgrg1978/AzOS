@@ -11,11 +11,11 @@ aarch64-microvm	.rodata	367680
 aarch64-microvm	.data	500808
 aarch64-microvm	.bss	1078824
 aarch64-microvm	reason	rebase over main: f/wake-pi
-riscv64-qemu	.text	2982256
-riscv64-qemu	.rodata	503440
-riscv64-qemu	.data	525552
-riscv64-qemu	.bss	2285288
-riscv64-qemu	reason	rebase over main: f/audit-network
+riscv64-qemu	.text	2989946
+riscv64-qemu	.rodata	504376
+riscv64-qemu	.data	526064
+riscv64-qemu	.bss	2289384
+riscv64-qemu	reason	rebase over main: f/topology-hotplug-rest
 x86_64-microvm	.text	2838441
 x86_64-microvm	.rodata	184440
 x86_64-microvm	.data	664792
