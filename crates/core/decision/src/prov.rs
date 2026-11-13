@@ -555,6 +555,18 @@ impl ProvenanceRecord {
             return Err(ProvError::Incomplete);
         }
         p.seq = seq_hi << 32 | key as u64;
+        // What the receipt carried is captured; the parts left it as 0 values.
+        let (clock, boot, row, image) = (p.clock_ns, p.session_id, p.topology_row_id, p.image_hash_prefix);
+        p.set_clock(clock);
+        if boot != 0 {
+            p.set_boot(boot);
+        }
+        if row != 0 {
+            p.set_row(row, 0);
+        }
+        if image != 0 {
+            p.set_image(image);
+        }
         Ok(p)
     }
 
@@ -893,6 +905,7 @@ mod tests {
         assert_eq!((q.image_hash_prefix, q.topology_row_id, q.n), (p.image_hash_prefix, 0x55, p.n));
         // Dropped, by design (do not fit 20 bytes):
         assert_eq!((q.warrant, q.parent, q.node_id, q.signer, q.site, q.slack, q.cite_count), (0, 0, 0, 0, 0, 0, 0));
+        assert_eq!(q.present, PRESENT_CLOCK | PRESENT_BOOT | PRESENT_ROW | PRESENT_IMAGE, "what the receipt carried is captured");
     }
 
     /// No image part when there is no image; the order of the parts does not

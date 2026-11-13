@@ -13,7 +13,8 @@ fn wide(name: &str) -> bool {
 /// Every [`RULES`] entry, every verdict: a record whose fields named like a
 /// time, an address or a packed pair hold a value past `u32::MAX` (and the
 /// rest, a full 64-bit pattern too) comes back from the compact payloads equal
-/// to what was written, with the receipt id, the boot, the clock and the row.
+/// to what was written, with the receipt id, the boot, the clock and the row,
+/// each marked captured.
 ///
 /// **Canary.** `--features compact-saturate-canary` saturates the first two
 /// numbers to 32 bits and cuts the third to 40 (the layout before version 2):
@@ -38,11 +39,11 @@ fn every_rule_survives_the_compact_round_trip() {
             }
             let mut p = ProvenanceRecord::new(i as u8, v as u8, 0xA000_0000 | i as u32, n);
             p.seq = 0x7_0000_0000 + i as u64 * 16 + v as u64;
-            p.clock_ns = 9_000_000_000 + i as u64;
-            p.topology_row_id = 3 + v as u32;
-            p.session_id = 41;
+            p.set_clock(9_000_000_000 + i as u64);
+            p.set_row(3 + v as u32, 0);
+            p.set_boot(41);
             if i % 2 == 0 {
-                p.image_hash_prefix = 0xFEED_0000_0000_0000 | i as u64;
+                p.set_image(0xFEED_0000_0000_0000 | i as u64);
             }
             let c = p.to_compact();
             let parts: Vec<&[u8]> = c.as_slice().iter().map(|b| &b[..]).collect();
