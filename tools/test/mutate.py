@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+"""Mutation runner: put one behaviour's bug back from outside the code and require its test to fail.
+
+tools/test/mutants.tsv holds one row per edit: id, file, the exact source
+snippet, its replacement, the host suite (tests/host/<name>, or a repo path),
+the test that must fail, and extra `cargo test` arguments (`-` for none).
+Snippets escape a newline as \\n, a tab as \\t and a backslash as \\\\. Rows that
+share an id are one mutant, applied together.
+
+A run never edits the checkout. Each suite has a scratch copy of the tree
+under $AZOS_OUT/mutate/<suite>/tree (every tracked, untracked and ignored
+single file but third_party/, which is a symlink, and *.img), synced before
+each mutant and locked while one runs, with its own target dir
+$AZOS_OUT/target/mutate/<suite>. The mutant is applied there, the suite runs
+`cargo test --release <args> -- <test>`, and the copy is restored on every
+exit (an interrupt included; a killed run is repaired by the next sync, which
+rewrites any file that differs from the checkout with a new mtime, so cargo
+never reuses a mutated build). A mutant passes when its test fails and no other
+test that ran does; it fails when the test passes (survived), the suite does
+not compile, the test did not run, or a snippet does not match its file
+exactly once (stale).
+
+  mutate.py --id ID [--id ID ...]   run those mutants
+  mutate.py --all                   run every mutant
+  mutate.py --list                  the ids, their suite and test
+  mutate.py --check                 static: every row applies once, its suite and test exist
+  mutate.py --from-canaries F... [--write]
+        turn inline canary features into rows: each `cfg!(feature = "F")` term
+        (`&& !cfg!`, `!cfg! &&`, `|| cfg!`, `cfg! ||`) and each
+        `#[cfg(feature = "F")]` / `#[cfg(not(feature = "F"))]` item pair. Prints
+        the rows, the edits and what it could not convert (`manual:`); --write
+        deletes the cfgs, the features from the Cargo.toml files that declare or
+        forward them, turns the gate's `host_canary_row` for F into
+        `host_job mutant_row "<label>" <id>`, and appends the rows
+  mutate.py --self-test             canaries on a fixture tree with a stub cargo
+"""
+
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
+import out_dir  # noqa: E402
+
+MUTANTS = "tools/test/mutants.tsv"
+COLS = ("id", "file", "snippet", "replacement", "suite", "test", "args")
+HEADER = ("# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
+          "# SPDX-FileCopyrightText: 2026 Fernando Rodriguez\n"
+          "# Mutants (tools/test/mutate.py): each row puts a bug back in a scratch copy of the\n"
+          "# tree and names the test that must fail. Rows sharing an id apply together.\n"
+          "# Snippets escape newline, tab and backslash as \\n, \\t, \\\\.\n"
+          "# " + "\t".join(COLS) + "\n")
+MIRROR_SKIP = ("third_party/",)
+
+
+class Interrupted(Exception):
+    pass
+
+
+def unescape(s):
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "\\": "\\"}.get(m.group(1), "\\" + m.group(1)), s)
+
+
+def escape(s):
+    return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+
+
+def read_mutants(root):
+    path = os.path.join(root, MUTANTS)
+    rows = []
+    if not os.path.isfile(path):
+        return rows
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            if not line.strip() or line.startswith("#"):
+                continue
+            p = line.rstrip("\n").split("\t")
+            if len(p) != len(COLS):
+                raise SystemExit("mutate: %s:%d: %d columns, want %d" % (MUTANTS, n, len(p), len(COLS)))
+            r = dict(zip(COLS, p))
+            r["snippet"], r["replacement"] = unescape(r["snippet"]), unescape(r["replacement"])
+            r["line"] = n
+            rows.append(r)
+    return rows
+
+
+def group(rows):
+    out = {}
+    for r in rows:
+        out.setdefault(r["id"], []).append(r)
+    return out
+
+
+def suite_dir(suite):
+    return suite if "/" in suite else "tests/host/" + suite
+
+
+def apply_rows(text_of, rows):
+    """{file: mutated text} for one mutant, or raises ValueError naming the stale row."""
+    texts = {}
+    for r in rows:
+        f = r["file"]
+        t = texts[f] if f in texts else text_of(f)
+        if t is None:
+            raise ValueError("%s: no such file" % f)
+        n = t.count(r["snippet"])
+        if n != 1:
+            raise ValueError("%s:%d: the snippet matches %s in %s" % (MUTANTS, r["line"], n or "nothing", f))
+        if r["snippet"] == r["replacement"]:
+            raise ValueError("%s:%d: the replacement is the snippet" % (MUTANTS, r["line"]))
+        texts[f] = t.replace(r["snippet"], r["replacement"])
+    return texts
+
+
+def git_list(root, *args):
+    out = subprocess.run(["git", "-C", root, "ls-files", "-z"] + list(args), check=True,
+                         capture_output=True).stdout.decode("utf-8", "replace")
+    return [p for p in out.split("\0") if p]
+
+
+def source_files(root):
+    files = set(git_list(root, "--cached", "--others", "--exclude-standard"))
+    for p in git_list(root, "--others", "--ignored", "--exclude-standard", "--directory"):
+        if not p.endswith("/") and not p.endswith(".img"):
+            files.add(p)
+    return sorted(p for p in files if not p.startswith(MIRROR_SKIP) and "/target/" not in "/" + p)
+
+
+def write_now(path, data):
+    """Write `data` with a fresh mtime (cargo then rebuilds whatever read the old bytes)."""
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def sync(root, tree):
+    """Make `tree` a copy of the checkout's files; returns the number written."""
+    os.makedirs(tree, exist_ok=True)
+    tp = os.path.join(tree, "third_party")
+    if os.path.isdir(os.path.join(root, "third_party")) and not os.path.islink(tp):
+        os.symlink(os.path.join(os.path.realpath(root), "third_party"), tp)
+    man_path = tree + ".manifest.json"
+    try:
+        with open(man_path) as f:
+            old = set(json.load(f))
+    except (OSError, ValueError):
+        old = set()
+    files = [p for p in source_files(root) if os.path.lexists(os.path.join(root, p))]
+    wrote = 0
+    for rel in files:
+        s, d = os.path.join(root, rel), os.path.join(tree, rel)
+        if os.path.islink(s):
+            if not os.path.islink(d) or os.readlink(d) != os.readlink(s):
+                if os.path.lexists(d):
+                    os.remove(d)
+                os.makedirs(os.path.dirname(d), exist_ok=True)
+                os.symlink(os.readlink(s), d)
+                wrote += 1
+            continue
+        if not os.path.isfile(s):
+            continue
+        try:
+            ds, ss = os.stat(d), os.stat(s)
+        except FileNotFoundError:
+            os.makedirs(os.path.dirname(d), exist_ok=True)
+            shutil.copy2(s, d)
+            wrote += 1
+            continue
+        if ds.st_size == ss.st_size and ds.st_mtime_ns == ss.st_mtime_ns:
+            continue
+        with open(s, "rb") as f:
+            sb = f.read()
+        with open(d, "rb") as f:
+            if f.read() == sb:
+                continue
+        write_now(d, sb)
+        wrote += 1
+    for rel in old - set(files):
+        d = os.path.join(tree, rel)
+        if os.path.lexists(d) and not os.path.isdir(d):
+            os.remove(d)
+    with open(man_path, "w") as f:
+        json.dump(files, f)
+    return wrote
+
+
+def judge(out, test, rc):
+    """(ok, line) from cargo test's output."""
+    results = re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", out, re.M)
+    mine = [s for name, s in results if name == test or name.endswith("::" + test)]
+    others = [name for name, s in results if s == "FAILED" and not (name == test or name.endswith("::" + test))]
+    if not results and rc != 0:
+        err = next((ln for ln in out.splitlines() if ln.startswith("error")), "cargo exited %d" % rc)
+        return False, "did not compile: " + err[:200]
+    if not mine:
+        return False, "test %s did not run" % test
+    if "FAILED" not in mine:
+        return False, "survived: %s passed" % test
+    if others:
+        return False, "%s failed, and so did %s" % (test, " ".join(others[:4]))
+    m = re.search(r"panicked at [^\n]*\n([^\n]*)", out)
+    return True, "caught: %s failed%s" % (test, (" (" + m.group(1).strip()[:160] + ")") if m else "")
+
+
+def run_mutant(root, mid, rows, out_root):
+    suite = rows[0]["suite"]
+    for r in rows[1:]:
+        if (r["suite"], r["test"], r["args"]) != (suite, rows[0]["test"], rows[0]["args"]):
+            return False, "rows of %s disagree on the suite, test or args" % mid
+    test, args = rows[0]["test"], ([] if rows[0]["args"] in ("", "-") else shlex.split(rows[0]["args"]))
+    key = suite_dir(suite).replace("/", "-")
+    base = os.path.join(out_root, "mutate", key)
+    tree = os.path.join(base, "tree")
+    os.makedirs(base, exist_ok=True)
+    with open(os.path.join(base, "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sync(root, tree)
+
+        def text_of(f):
+            try:
+                with open(os.path.join(tree, f), encoding="utf-8") as fh:
+                    return fh.read()
+            except OSError:
+                return None
+        try:
+            mutated = apply_rows(text_of, rows)
+        except ValueError as e:
+            return False, "stale: %s" % e
+        proc = None
+        try:
+            for f, t in mutated.items():
+                write_now(os.path.join(tree, f), t.encode("utf-8"))
+            env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(out_root, "target", "mutate", key))
+            env.pop("CARGO_MANIFEST_DIR", None)
+            cmd = [os.environ.get("CARGO", "cargo"), "test", "--release"] + args + ["--", test]
+            proc = subprocess.Popen(cmd, cwd=os.path.join(tree, suite_dir(suite)), env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            out, _ = proc.communicate()
+            return judge(out, test, proc.returncode)
+        finally:
+            if proc and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            for f in mutated:
+                with open(os.path.join(root, f), "rb") as fh:
+                    write_now(os.path.join(tree, f), fh.read())
+
+
+def on_signal(signum, _frame):
+    raise Interrupted("signal %d" % signum)
+
+
+def run_ids(root, ids):
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, on_signal)
+    muts = group(read_mutants(root))
+    out_root = out_dir.out_root(root)
+    bad = 0
+    for mid in ids:
+        if mid not in muts:
+            print("mutate: %s: no such mutant in %s" % (mid, MUTANTS))
+            bad = 1
+            continue
+        try:
+            ok, msg = run_mutant(root, mid, muts[mid], out_root)
+        except (Interrupted, KeyboardInterrupt) as e:
+            print("mutate: %s: interrupted (%s); the scratch copy is restored" % (mid, e or "SIGINT"))
+            return 130
+        print("mutate: %s %s" % (mid, msg))
+        bad |= not ok
+    return 1 if bad else 0
+
+
+def known_tests(root):
+    import test_names
+    return {n for ts in test_names.scan(root).values() for _, n in ts}
+
+
+def check(root):
+    rows = read_mutants(root)
+    errs = []
+    tests = known_tests(root)
+
+    def text_of(f):
+        try:
+            with open(os.path.join(root, f), encoding="utf-8") as fh:
+                return fh.read()
+        except OSError:
+            return None
+    for mid, rs in group(rows).items():
+        if "," in mid or mid.endswith("-canary") or not re.match(r"^[a-z0-9][a-z0-9-]*$", mid):
+            errs.append("%s: an id is lower-case words joined by '-', not ending in -canary" % mid)
+        try:
+            apply_rows(text_of, rs)
+        except ValueError as e:
+            errs.append("%s: %s" % (mid, e))
+        for r in rs:
+            if r["file"].startswith(MIRROR_SKIP):
+                errs.append("%s: %s is not mirrored (third_party is shared)" % (mid, r["file"]))
+            if not os.path.isfile(os.path.join(root, suite_dir(r["suite"]), "Cargo.toml")):
+                errs.append("%s: no suite %s" % (mid, r["suite"]))
+            if r["test"] not in tests:
+                errs.append("%s: no test named %s" % (mid, r["test"]))
+        if len({(r["suite"], r["test"], r["args"]) for r in rs}) > 1:
+            errs.append("%s: rows disagree on the suite, test or args" % mid)
+    for e in errs:
+        print("mutate: " + e)
+    print("mutate: %d mutants, %d rows%s" % (len(group(rows)), len(rows), ", stale or broken: %d" % len(errs) if errs else ""))
+    return 1 if errs else 0
+
+
+# ── --from-canaries ──────────────────────────────────────────────────────────
+
+def term_forms(f):
+    c = r'cfg!\(\s*feature\s*=\s*"%s"\s*\)' % re.escape(f)
+    # (pattern, production text, mutant text)
+    return [
+        (re.compile(r"\s*&&\s*!\s*" + c), "", " && false"),
+        (re.compile(r"!\s*" + c + r"\s*&&\s*"), "", "false && "),
+        (re.compile(r"\s*\|\|\s*" + c), "", " || true"),
+        (re.compile(c + r"\s*\|\|\s*"), "", "true || "),
+    ]
+
+
+def item_end(lines, i):
+    """Index past the item starting at line i (brace-matched, or to the `;` that ends it)."""
+    depth, seen = 0, False
+    for j in range(i, len(lines)):
+        code = re.sub(r'"(?:\\.|[^"\\])*"|//.*', "", lines[j])
+        for ch in code:
+            if ch == "{":
+                depth += 1
+                seen = True
+            elif ch == "}":
+                depth -= 1
+        if (seen and depth <= 0) or (not seen and code.rstrip().endswith(";")):
+            return j + 1
+    return len(lines)
+
+
+def convert_file(text, f):
+    """(production text, [(final start line, final end line, mutant lines)], [manual notes]).
+    A site's final lines [a, b) of the production text become the mutant lines."""
+    lines = text.split("\n")
+    out, sites, manual = [], [], []
+    attr_on = re.compile(r'^\s*#\[cfg\(\s*feature\s*=\s*"%s"\s*\)\]\s*$' % re.escape(f))
+    attr_off = re.compile(r'^\s*#\[cfg\(\s*not\(\s*feature\s*=\s*"%s"\s*\)\s*\)\]\s*$' % re.escape(f))
+    any_ref = re.compile(r'feature\s*=\s*"%s"' % re.escape(f))
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if attr_on.match(ln) or attr_off.match(ln):
+            on_first = bool(attr_on.match(ln))
+            e1 = item_end(lines, i + 1)
+            j = e1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            second = attr_off if on_first else attr_on
+            if j < len(lines) and second.match(lines[j]):
+                e2 = item_end(lines, j + 1)
+                on_item = lines[i + 1:e1] if on_first else lines[j + 1:e2]
+                off_item = lines[j + 1:e2] if on_first else lines[i + 1:e1]
+                a = len(out)
+                out.extend(off_item)
+                sites.append((a, len(out), on_item))
+                i = e2
+                continue
+            if on_first:
+                sites.append((len(out), len(out), lines[i + 1:e1]))
+                i = e1
+                continue
+            manual.append("%s:%d: a #[cfg(not(feature))] item with no canary arm" % (f, i + 1))
+            out.append(ln)
+            i += 1
+            continue
+        if any_ref.search(ln):
+            prod, mut = ln, ln
+            for rx, p, m in term_forms(f):
+                if rx.search(prod):
+                    prod = rx.sub(p, prod, count=1)
+                    mut = rx.sub(m, mut, count=1)
+            if any_ref.search(prod):
+                manual.append("%s:%d: %s" % (f, i + 1, ln.strip()))
+                out.append(ln)
+            else:
+                sites.append((len(out), len(out) + 1, [mut]))
+                out.append(prod)
+            i += 1
+            continue
+        out.append(ln)
+        i += 1
+    return "\n".join(out), sites, manual
+
+
+def unique_snippet(final_lines, a, b, mut_lines):
+    """(snippet, replacement): the site's lines, grown by context lines until the snippet is unique."""
+    full = "\n".join(final_lines)
+    lo, hi = a, b
+    while True:
+        snip = "\n".join(final_lines[lo:hi])
+        rep = "\n".join(final_lines[lo:a] + mut_lines + final_lines[b:hi])
+        if a == b:   # an insertion: anchor on the lines around it
+            snip = "\n".join(final_lines[lo:hi]) + ("\n" if hi < len(final_lines) and lo == hi else "")
+        if snip and snip.strip() and full.count(snip) == 1:
+            return snip, rep
+        if lo == 0 and hi >= len(final_lines):
+            return None, None
+        lo, hi = max(0, lo - 1), min(len(final_lines), hi + 1)
+
+
+def gate_canary_rows(gate_file_text, f):
+    """[(start line, end line, label, suite, features, test, extra)] of the host_canary_row calls naming f."""
+    lines = gate_file_text.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        j = i
+        joined = lines[i]
+        while joined.endswith("\\") and j + 1 < len(lines):
+            j += 1
+            joined = joined[:-1] + " " + lines[j].strip()
+        if re.match(r"^\s*host_job\s+host_canary_row\s", joined):
+            toks = shlex.split(joined.split(" #", 1)[0])[2:]
+            if len(toks) >= 4 and f in toks[2].split(","):
+                out.append((i, j + 1, toks[0], toks[1], toks[2], toks[3], " ".join(toks[4:])))
+        i = j + 1
+    return out
+
+
+def cargo_feature_edit(text, names):
+    """`text` with each `[features]` line `<name> = [...]` for a name in `names` removed, and a
+    comment paragraph left with no feature under it removed with it."""
+    lines = text.split("\n")
+    feat = re.compile(r'^\s*"?([A-Za-z0-9_-]+)"?\s*=')
+    in_feat, out, para = False, [], []
+    removed = []
+
+    def flush():
+        kept = [x for x in para if x[1] is not True]
+        feats = [x for x in para if x[1] in (True, False)]
+        if feats and all(x[1] is True for x in feats):
+            pass
+        else:
+            out.extend(x[0] for x in kept)
+        para.clear()
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("["):
+            flush()
+            in_feat = s == "[features]"
+            out.append(ln)
+            continue
+        if not in_feat:
+            out.append(ln)
+            continue
+        if not s:
+            flush()
+            out.append(ln)
+            continue
+        if s.startswith("#"):
+            if para and para[-1][1] is not None:
+                flush()
+            para.append((ln, None))
+            continue
+        m = feat.match(ln)
+        if m and m.group(1) in names:
+            removed.append(m.group(1))
+            para.append((ln, True))
+        else:
+            para.append((ln, False))
+    flush()
+    return "\n".join(out), removed
+
+
+def mutant_id(crate_dir, f):
+    short = re.sub(r"^canary-|-canary$", "", f)
+    name = os.path.basename(crate_dir)
+    return short if short.startswith(name + "-") else "%s-%s" % (name, short)
+
+
+def from_canaries(root, feats, write=False):
+    tracked = git_list(root, "--cached")
+    rs_files = [p for p in tracked if p.endswith(".rs") and not p.startswith(MIRROR_SKIP)]
+    tomls = [p for p in tracked if p.endswith("Cargo.toml") and not p.startswith(MIRROR_SKIP)]
+    gate_paths = azos_tools.gate_sources(root)
+    texts = {}
+
+    def text(p):
+        if p not in texts:
+            with open(os.path.join(root, p), encoding="utf-8") as fh:
+                texts[p] = fh.read()
+        return texts[p]
+    new_rows, edits, manual, row_edits, toml_names = [], {}, [], [], {}
+    for f in feats:
+        ref = re.compile(r'feature\s*=\s*"%s"' % re.escape(f))
+        users = [p for p in rs_files if ref.search(text(p))]
+        decl = [p for p in tomls if re.search(r'(?m)^\s*"?%s"?\s*=' % re.escape(f), text(p))]
+        crate = next((os.path.dirname(p) for p in decl if not p.startswith("tests/")), os.path.dirname(decl[0]) if decl else "")
+        grows = [(g, r) for g in gate_paths for r in gate_canary_rows(text(g), f)]
+        if not users:
+            manual.append("%s: no cfg site in a tracked .rs file" % f)
+            continue
+        if not grows:
+            manual.append("%s: no host_canary_row names it (a QEMU canary stays inline)" % f)
+            continue
+        per_file = {}
+        for p in users:
+            prod, sites, man = convert_file(edits.get(p, text(p)), f)
+            if man:
+                manual.extend("%s (%s)" % (m, f) for m in man)
+            per_file[p] = (prod, sites)
+        if any(man_line.endswith("(%s)" % f) for man_line in manual):
+            continue
+        for k, (g, (a, b, label, suite, fs, test, extra)) in enumerate(grows):
+            mid = mutant_id(crate, f) + ("-%d" % (k + 1) if len(grows) > 1 else "")
+            rest = ",".join(x for x in fs.split(",") if x != f)
+            args = " ".join(x for x in (("--features " + rest) if rest else "", extra) if x) or "-"
+            for p, (prod, sites) in per_file.items():
+                fl = prod.split("\n")
+                for (sa, sb, mut) in sites:
+                    snip, rep = unique_snippet(fl, sa, sb, mut)
+                    if snip is None:
+                        manual.append("%s: %s: no unique snippet" % (f, p))
+                        continue
+                    new_rows.append({"id": mid, "file": p, "snippet": snip, "replacement": rep,
+                                     "suite": suite, "test": test, "args": args})
+            row_edits.append((g, a, b, '%shost_job mutant_row "%s" %s' % (
+                re.match(r"^\s*", text(g).split("\n")[a]).group(0), label, mid)))
+        for p, (prod, _) in per_file.items():
+            edits[p] = prod
+        for p in decl:
+            toml_names.setdefault(p, set()).add(f)
+        for p in tomls:
+            if re.search(r'"[A-Za-z0-9_-]+/%s"' % re.escape(f), text(p)):
+                fwd = re.findall(r'(?m)^\s*"?([A-Za-z0-9_-]+)"?\s*=\s*\[\s*"[A-Za-z0-9_-]+/%s"\s*\]' % re.escape(f), text(p))
+                if fwd:
+                    toml_names.setdefault(p, set()).update(fwd)
+                else:
+                    manual.append("%s: %s forwards it inside a longer list" % (f, p))
+    for r in new_rows:
+        print("row: " + "\t".join(escape(r[c]) for c in COLS))
+    for g, a, b, new in row_edits:
+        print("gate: %s:%d-%d -> %s" % (g, a + 1, b, new.strip()))
+    for p in sorted(edits):
+        print("edit: %s" % p)
+    for p in sorted(toml_names):
+        print("cargo: %s drops %s" % (p, " ".join(sorted(toml_names[p]))))
+    for m in manual:
+        print("manual: " + m)
+    if write and new_rows:
+        for p, t in edits.items():
+            with open(os.path.join(root, p), "w", encoding="utf-8") as fh:
+                fh.write(t)
+        for p, names in toml_names.items():
+            t, _ = cargo_feature_edit(text(p), names)
+            with open(os.path.join(root, p), "w", encoding="utf-8") as fh:
+                fh.write(t)
+        for g in {e[0] for e in row_edits}:
+            ls = text(g).split("\n")
+            for _, a, b, new in sorted((e for e in row_edits if e[0] == g), key=lambda e: -e[1]):
+                ls[a:b] = [new]
+            with open(os.path.join(root, g), "w", encoding="utf-8") as fh:
+                fh.write("\n".join(ls))
+        path = os.path.join(root, MUTANTS)
+        fresh = not os.path.isfile(path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            if fresh:
+                fh.write(HEADER)
+            for r in new_rows:
+                fh.write("\t".join(escape(r[c]) for c in COLS) + "\n")
+    return new_rows, manual
+
+
+# ── self-test ────────────────────────────────────────────────────────────────
+
+STUB_CARGO = r'''#!/usr/bin/env python3
+import os, sys, time
+src = open("src/lib.rs").read()
+if os.environ.get("STUB_MARK"):
+    open(os.environ["STUB_MARK"], "w").write("started")
+    time.sleep(30)
+if "BROKEN" in src:
+    print("error[E0425]: cannot find value `BROKEN`"); sys.exit(101)
+guard = "FAILED" if "MUTATED" in src else "ok"
+print("test tests::guard ... " + guard)
+print("test tests::other ... " + ("FAILED" if "BOTH" in src else "ok"))
+print("test result: %s." % ("ok" if guard == "ok" else "FAILED"))
+sys.exit(0 if guard == "ok" and "BOTH" not in src else 101)
+'''
+
+
+def self_test():
+    import contextlib
+    import io
+    import time
+    bad = []
+
+    def expect(what, ok):
+        if not ok:
+            bad.append(what)
+    expect("escape round trip", unescape(escape("a\tb\n\\n c")) == "a\tb\n\\n c")
+    expect("judge caught", judge("test x::t ... FAILED\ntest x::u ... ok\n", "t", 101)[0])
+    expect("canary: a survivor caught", not judge("test x::t ... ok\n", "t", 0)[0])
+    expect("canary: a compile error caught", not judge("error[E1]: x\n", "t", 101)[0])
+    expect("canary: another failure caught", not judge("test t ... FAILED\ntest u ... FAILED\n", "t", 101)[0])
+    expect("canary: a test that did not run caught", not judge("test u ... ok\n", "t", 0)[0])
+    with tempfile.TemporaryDirectory() as d:
+        root, out = os.path.join(d, "repo"), os.path.join(d, "out")
+
+        def put(rel, t):
+            p = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as fh:
+                fh.write(t)
+        put("crates/pipe/Cargo.toml", '[package]\nname = "pipe"\n\n[dependencies]\n\n[features]\n'
+            "std = []\n# Canary: no EOF.\ncanary-no-eof = []\n# Canary: a block.\nblock-canary = []\n")
+        put("crates/pipe/src/lib.rs", "fn read() {\n    if gone && !cfg!(feature = \"canary-no-eof\") {\n        eof();\n"
+            "    }\n    if nb {\n        x();\n    }\n}\n#[cfg(not(feature = \"block-canary\"))]\nfn wait() {\n"
+            "    sleep();\n}\n#[cfg(feature = \"block-canary\")]\nfn wait() {\n    spin();\n}\n")
+        put("tests/host/pipe-tests/Cargo.toml", '[package]\nname = "pipe-tests"\n\n[features]\n'
+            '# Forwards.\ncanary-no-eof = ["pipe/canary-no-eof"]\nblock-canary = ["pipe/block-canary"]\n')
+        put("tests/host/pipe-tests/src/lib.rs", "#[test]\nfn guard() {}\n#[test]\nfn other() {}\n")
+        put("tools/gate/ci_check.sh", 'host_job host_canary_row "pipe: eof canary" pipe-tests canary-no-eof \\\n'
+            '    guard\nhost_job host_canary_row "pipe: block canary" pipe-tests block-canary other\n')
+        put("third_party/big/x.rs", "shared\n")
+        put(".gitignore", "ignored.rs\n")
+        put("ignored.rs", "generated\n")
+        stub = os.path.join(d, "cargo")
+        with open(stub, "w") as fh:
+            fh.write(STUB_CARGO)
+        os.chmod(stub, 0o755)
+        subprocess.run(["git", "init", "-q", root], check=True)
+        subprocess.run(["git", "-C", root, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"], check=True)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rows, man = from_canaries(root, ["canary-no-eof", "block-canary"], write=True)
+        expect("from-canaries rows %r %r" % (rows, man), len(rows) == 2 and not man)
+        with open(os.path.join(root, "crates/pipe/src/lib.rs")) as fh:
+            lib = fh.read()
+        expect("cfgs deleted %r" % lib, "cfg" not in lib and "if gone {" in lib and "sleep()" in lib and "spin" not in lib)
+        with open(os.path.join(root, "crates/pipe/Cargo.toml")) as fh:
+            ct = fh.read()
+        expect("features dropped %r" % ct, "canary" not in ct.lower() and "std = []" in ct)
+        with open(os.path.join(root, "tests/host/pipe-tests/Cargo.toml")) as fh:
+            expect("forwards dropped", "canary" not in fh.read())
+        with open(os.path.join(root, "tools/gate/ci_check.sh")) as fh:
+            g = fh.read()
+        expect("gate rows %r" % g, g == 'host_job mutant_row "pipe: eof canary" pipe-no-eof\n'
+               'host_job mutant_row "pipe: block canary" pipe-block\n')
+        muts = group(read_mutants(root))
+        expect("ids %r" % sorted(muts), sorted(muts) == ["pipe-block", "pipe-no-eof"])
+        expect("the eof mutant reinstates the canary",
+               apply_rows(lambda f: lib, muts["pipe-no-eof"])["crates/pipe/src/lib.rs"].count("if gone && false {") == 1)
+        expect("the block mutant swaps the item",
+               "spin();" in apply_rows(lambda f: lib, muts["pipe-block"])["crates/pipe/src/lib.rs"])
+        # The stub cargo fails `guard` only when the source says MUTATED.
+        with open(os.path.join(root, MUTANTS), "a") as fh:
+            fh.write("caught\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { MUTATED }\tpipe-tests\tguard\t-\n")
+            fh.write("survives\ttests/host/pipe-tests/src/lib.rs\tfn other() {}\tfn other() { 1; }\tpipe-tests\tguard\t-\n")
+            fh.write("broken\ttests/host/pipe-tests/src/lib.rs\tfn other() {}\tfn other() { BROKEN }\tpipe-tests\tguard\t-\n")
+            fh.write("stale\ttests/host/pipe-tests/src/lib.rs\tfn absent() {}\tx\tpipe-tests\tguard\t-\n")
+            fh.write("both\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { MUTATED BOTH }\tpipe-tests\tguard\t-\n")
+        subprocess.run(["git", "-C", root, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "y"], check=True)
+        env_keep = {k: os.environ.get(k) for k in ("CARGO", "AZOS_OUT", "STUB_MARK")}
+        os.environ.update(CARGO=stub, AZOS_OUT=out)
+        os.environ.pop("STUB_MARK", None)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                rc_c = run_ids(root, ["caught"])
+                rc = {m: run_ids(root, [m]) for m in ("survives", "broken", "stale", "both", "absent-id")}
+            expect("a caught mutant fails: %s" % buf.getvalue(), rc_c == 0)
+            for m, v in rc.items():
+                expect("canary: mutant %s passes" % m, v == 1)
+            tree = os.path.join(out, "mutate", "tests-host-pipe-tests", "tree")
+            with open(os.path.join(tree, "tests/host/pipe-tests/src/lib.rs")) as fh:
+                expect("scratch restored", "MUTATED" not in fh.read())
+            expect("third_party is a symlink", os.path.islink(os.path.join(tree, "third_party")))
+            expect("an ignored file is mirrored", os.path.isfile(os.path.join(tree, "ignored.rs")))
+            st = subprocess.run(["git", "-C", root, "status", "--porcelain"], capture_output=True, text=True).stdout
+            expect("checkout untouched: %r" % st, st == "")
+            # A mutated file left behind by a killed run is repaired by the next sync.
+            p = os.path.join(tree, "tests/host/pipe-tests/src/lib.rs")
+            write_now(p, b"fn guard() { MUTATED }\n")
+            sync(root, tree)
+            with open(p) as fh:
+                expect("canary: sync keeps a mutated file", "MUTATED" not in fh.read())
+            # An interrupt mid-run restores the copy.
+            mark = os.path.join(d, "mark")
+            env = dict(os.environ, STUB_MARK=mark)
+            proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--root", root, "--id", "caught"],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for _ in range(200):
+                if os.path.exists(mark):
+                    break
+                time.sleep(0.05)
+            with open(p) as fh:
+                expect("the mutant is applied while it runs", "MUTATED" in fh.read())
+            proc.send_signal(signal.SIGTERM)
+            o, _ = proc.communicate(20)
+            with open(p) as fh:
+                expect("canary: an interrupt leaves the copy mutated: %s" % o, "MUTATED" not in fh.read())
+            expect("an interrupt is not a pass", proc.returncode == 130)
+        finally:
+            for k, v in env_keep.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    for b in bad:
+        print("mutate self-test: FAIL " + b)
+    if not bad:
+        print("mutate self-test: ok")
+    return 1 if bad else 0
+
+
+def main(argv):
+    root = azos_tools.ROOT
+    if len(argv) >= 2 and argv[0] == "--root":
+        root, argv = argv[1], argv[2:]
+    if argv == ["--self-test"]:
+        return self_test()
+    if argv == ["--check"]:
+        return check(root)
+    if argv == ["--list"]:
+        for mid, rs in group(read_mutants(root)).items():
+            print("%s\t%s\t%s\t%d edit(s)" % (mid, rs[0]["suite"], rs[0]["test"], len(rs)))
+        return 0
+    if argv == ["--all"]:
+        return run_ids(root, list(group(read_mutants(root))))
+    if argv and argv[0] == "--id":
+        ids = [a for a in argv[1:] if a != "--id"]
+        if ids and len(ids) * 2 == len(argv):
+            return run_ids(root, ids)
+    if argv and argv[0] == "--from-canaries":
+        write = "--write" in argv
+        feats = [a for a in argv[1:] if a != "--write"]
+        if feats:
+            rows, manual = from_canaries(root, feats, write)
+            return 1 if manual else 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

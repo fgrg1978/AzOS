@@ -324,6 +324,9 @@ fi
 # limit (tools/lint/test_names.py, baseline tools/lint/test_names.tsv). The renaming
 # tool's own canaries run here too (tools/dev/rename_tests.py).
 [ "$lints" = 1 ] && { printf "  %-26s" "test names..."; if out="$(python3 tools/lint/test_names.py --self-test 2>&1 && python3 tools/dev/rename_tests.py --self-test 2>&1 && python3 tools/lint/test_names.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
+# Every mutant still applies exactly once and names a suite and a test that exist
+# (tools/test/mutate.py --check: no build; the gate's mutant rows run them).
+[ "$lints" = 1 ] && { printf "  %-26s" "mutants apply..."; if out="$(python3 tools/test/mutate.py --self-test 2>&1 && python3 tools/test/mutate.py --check 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 [ "$lints" = 1 ] && { printf "  %-26s" "tools layout lint..."; if out="$(python3 tools/lint/tools_layout.py --self-test 2>&1 && python3 tools/lint/tools_layout.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 # The OTA sender (tools/dev/ota_send.py) against a localhost receiver: one robot, a fleet, a sick canary.
 [ "$lints" = 1 ] && { printf "  %-26s" "ota sender self-test..."; if out="$(python3 tools/dev/ota_send.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }

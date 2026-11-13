@@ -12755,6 +12755,24 @@ host_features_row() { # <label> <suite: tests/host/<suite>> <features>
         bad; echo "$out" | grep -m4 -E "^error|^warning|panicked at|FAILED" | sed 's/^/      /'
     fi
 }
+# A mutant (tools/test/mutants.tsv) is a canary from outside the code: tools/test/mutate.py
+# puts the bug back in a scratch copy of the tree, never in the checkout, and requires
+# the named test to fail and every other test it ran to pass.
+mutant_row() { # <label> <mutant id>
+    local label="$1" id="$2" out f rc=0
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    [ "${KCONFIG_CONFIG:-}" = "$PRIMARY_CONFIG" ] && local -x KCONFIG_CONFIG="$ROBOT_PRIMARY_CONFIG"
+    f="$(mktemp "${GATE_PGROUP_DIR}/../mutant.XXXXXX")" || return 1
+    CARGO="$CARGO" gate_pgroup_run "$f" "$REPO_ROOT" python3 tools/test/mutate.py --id "$id" || rc=$?
+    out="$(cat "$f")"
+    rm -f "$f"
+    if [ "$rc" = 0 ]; then
+        ok; echo "$out" | sed -n 's/^mutate: [^ ]* caught: /      canary caught: /p' | cut -c1-200
+    else
+        bad; echo "$out" | grep -m6 -E "^mutate:|panicked at|^error" | sed 's/^/      /'
+    fi
+}
 # The generic image (no `use-robot`, with the board's I/O: the battery is its
 # sensor): syscall-tests builds without the robot
 # shims' test controls, and `Sensor::bind_vdso` must refuse the four robot

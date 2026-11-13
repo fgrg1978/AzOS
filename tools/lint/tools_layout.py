@@ -65,6 +65,7 @@ SELF = "tools/lint/tools_layout.py"
 #   dev    run, flash, serve and debug by hand: the `make qemu*`/board targets
 #   lib    modules the other tools import (out_dir, azos_tools)
 #   forensic  checks of what a device recorded: `make seclog-verify`
+#   test   mutation testing, canaries applied from outside the code: the gate's mutant rows
 ROLES = {
     "build": [
         "busybox_cc.sh", "defconfig_menu.py", "export_kernel_consts.py", "fetch.py", "gen_config_index.py", "gen_feature_matrix.py",
@@ -118,6 +119,7 @@ ROLES = {
     ],
     "lib": ["azos_tools.py", "companion_dir.sh", "out_dir.py", "qemu_count.sh", "rust_channel.sh", "volume_stale.sh"],
     "forensic": ["decision_replay/", "seclog_verify/"],
+    "test": ["mutate.py", "mutants.tsv"],
 }
 
 # Entries in flight on other branches: placed here so that --apply

@@ -1116,6 +1116,14 @@ def _path_globs(p):
 KERNEL_BUILD_RE = re.compile(r"\bmake x86_64\b|--target aarch64-unknown-none-softfloat|-p azos_kernel|\bbuild --release --select\b")
 
 
+def _mutants():
+    """{id: [rows]} of tools/test/mutants.tsv (the mutant rows' suites and files)."""
+    def build():
+        import mutate
+        return mutate.group(mutate.read_mutants(ROOT))
+    return _cached("mutants", build)
+
+
 def required_deps(r):
     """{glob: (cause, why)}: the sources the row demonstrably reads (the rules
     above), whatever its manifest line says."""
@@ -1141,6 +1149,11 @@ def required_deps(r):
     if r["fn"] in ("host_canary_row", "host_feature_row", "host_group_row") and len(r["args"]) > 1:
         suite = r["args"][1] if "/" in r["args"][1] else "tests/host/" + r["args"][1]
         add(_path_globs(suite), "crate", "suite " + suite)
+    if r["fn"] == "mutant_row" and len(r["args"]) > 1:
+        for m in _mutants().get(r["args"][1], []):
+            suite = m["suite"] if "/" in m["suite"] else "tests/host/" + m["suite"]
+            add(_path_globs(suite), "crate", "suite " + suite)
+            add([m["file"]], "mutant", "mutant " + r["args"][1])
     for m in PATH_RE.finditer(text):
         p, nxt = m.group(1), text[m.end():m.end() + 2]
         if nxt[:1] in ("$", "{") or nxt == "/$":
