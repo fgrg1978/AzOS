@@ -34,6 +34,7 @@
 //! | `proxy-endpoint-not-realtime` | a row with a real-time reservation or class holding any grant on a proxy endpoint (`endpoint.rpc-*`) |
 //! | `proxy-endpoint-served-by-rpcsrv-only` | a row other than `RPCSRV.ELF` serving a proxy endpoint |
 //! | `endpoint-grant-transfer-server-only` | a ring-3 row that does not serve a task-hosted endpoint holding a grant on it with `DELEGATE`: whoever holds `DUP` on an unbadged endpoint capability can mint any badge, so only the server may hold the unbadged right |
+//! | `record-objects-designated-rows` | a grant on one of the kernel's record objects (`MemObj klog.ring`, `klog.ack`, `klog.sec`) by any row but the one designated for it: the log sink (`LOGD.ELF`) for the record region and its page, the decision server (`DECISD.ELF`) for the security ring alone |
 //!
 //! # Exceptions
 //!
@@ -277,9 +278,18 @@ fn endpoint_grant_transfer_server_only(_: &Env, t: &Topology<'_>, row: &TaskSpec
         && !cfg!(feature = "endpoint-transfer-canary")
 }
 
+/// The kernel's record objects (`azos_ipc::kregion`): the record region, the
+/// sink's page and the security ring alone. Each is granted to the rows its
+/// rule's exceptions name and no other.
+const RECORD_OBJECTS: [&str; 3] = ["klog.ring", "klog.ack", "klog.sec"];
+
+fn record_objects_designated_rows(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    c.kind == CapKind::MemObj && RECORD_OBJECTS.contains(&c.target.as_str()) && !cfg!(feature = "record-objects-any-row-canary")
+}
+
 /// The rules, in the order they are checked. The index is what a decision
 /// record names.
-pub const RULES: [Rule; 10] = [
+pub const RULES: [Rule; 11] = [
     Rule {
         id: "actuation-outside-actuation-row",
         text: "no ring-3 row holds a motor, a PWM or GPIO write grant, or the buzzer, unless the row is an actuation row",
@@ -419,6 +429,31 @@ pub const RULES: [Rule; 10] = [
         always: false,
         exceptions: &[],
         breaks: keys_grant_masked,
+    },
+    Rule {
+        id: "record-objects-designated-rows",
+        text: "no row but the one designated for it holds a grant on klog.ring, klog.ack or klog.sec",
+        // The records are the kernel's account of every task: who reads them
+        // is not a lint the option may turn off.
+        always: true,
+        exceptions: &[
+            Exception {
+                row: "LOGD.ELF",
+                permits: &[
+                    Permit { kind: CapKind::MemObj, target: "klog.ring" },
+                    Permit { kind: CapKind::MemObj, target: "klog.ack" },
+                ],
+                reason: "the log sink drains every ring of the record region into its files and says on its \
+                         page which security records it lost",
+            },
+            Exception {
+                row: "DECISD.ELF",
+                permits: &[Permit { kind: CapKind::MemObj, target: "klog.sec" }],
+                reason: "the decision server answers whether a decision is sealed from the security ring \
+                         alone (Kconfig DECISD_SEAL_MARK)",
+            },
+        ],
+        breaks: record_objects_designated_rows,
     },
 ];
 

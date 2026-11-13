@@ -14877,6 +14877,11 @@ host_job host_features_row "rederive: slack on" decision-replay-tests slack
 # whole record region (`klog.ring`, canary decisd-whole-record-region-canary).
 host_job host_canary_row "topology: decisd seal mark grant canary" topology-tests decisd-whole-record-region-canary \
     the_seal_mark_grants_the_security_ring_alone_read_only
+# The kernel's record objects (klog.ring, klog.ack, klog.sec) go to their
+# designated rows only, a neverallow rule admission applies with the option off
+# too (canary record-objects-any-row-canary: a package row's klog.ring is admitted).
+host_job host_canary_row "topology: record objects rows canary" topology-tests record-objects-any-row-canary \
+    the_record_objects_go_to_their_designated_rows_only
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back
@@ -16176,7 +16181,7 @@ done
 
 # Neverallow, the host suite's canary: `neverallow::check` finds nothing
 # (`neverallow-canary`), so a topology that breaks a rule is admitted, and
-# exactly the six tests that expect a refusal must fail. Three buckets: the
+# exactly the seven tests that expect a refusal must fail. Three buckets: the
 # suite passing means no test pins the rules; a build error is its own FAIL.
 if ci_row_begin "topology(neverallow-canary)"; then
 printf "  %-26s" "topology(neverallow-canary)..."
@@ -16186,10 +16191,10 @@ elif echo "$na_out" | qgrep -qE "^error(\[E[0-9]+\]|: could not compile)"; then
     bad; echo "      did not compile:"; echo "$na_out" | grep -m3 -E "^error" | sed 's/^/        /'
 else
     na_failed="$(echo "$na_out" | sed -n 's/^test \([a-z0-9_:]*\) \.\.\. FAILED$/\1/p' | sort | tr '\n' ' ')"
-    if [ "$na_failed" = "exports_tests::a_proxy_endpoint_is_called_by_ordinary_rows_and_served_by_rpcsrv_only neverallow_tests::a_desktop_image_grants_no_motor neverallow_tests::admission_check_refuses_a_row_a_rule_forbids neverallow_tests::an_exception_covers_its_rule_its_row_and_its_grants_only neverallow_tests::each_rule_refuses_its_grant neverallow_tests::the_listed_rows_hold_only_their_own_actuators " ]; then
+    if [ "$na_failed" = "exports_tests::a_proxy_endpoint_is_called_by_ordinary_rows_and_served_by_rpcsrv_only neverallow_tests::a_desktop_image_grants_no_motor neverallow_tests::admission_check_refuses_a_row_a_rule_forbids neverallow_tests::an_exception_covers_its_rule_its_row_and_its_grants_only neverallow_tests::each_rule_refuses_its_grant neverallow_tests::the_listed_rows_hold_only_their_own_actuators neverallow_tests::the_record_objects_go_to_their_designated_rows_only " ]; then
         ok
     else
-        bad; echo "      expected exactly the six refusal tests to fail, got: ${na_failed:-none}"; ci_debug_dump "topology-neverallow" "$na_out"
+        bad; echo "      expected exactly the seven refusal tests to fail, got: ${na_failed:-none}"; ci_debug_dump "topology-neverallow" "$na_out"
     fi
 fi
 fi; ci_row_end

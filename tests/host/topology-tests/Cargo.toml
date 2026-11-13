@@ -36,6 +36,8 @@ floor-write-blind-canary = ["azos_topology/floor-write-blind-canary"]
 packages-call-unbadged-canary = []
 # Host canary: the decision server's seal mark is granted klog.ring, not klog.sec.
 decisd-whole-record-region-canary = ["azos_topology/decisd-whole-record-region-canary"]
+# Host canary: any row may hold klog.ring, klog.ack or klog.sec.
+record-objects-any-row-canary = ["azos_topology/record-objects-any-row-canary"]
 # Host canary: a `[usb.*]` row's `port` selector matches every port.
 # Host canary: boot admission ignores `RT_DL_CAP_PCT` (`boot_admission_stops_at_the_dl_cap`).
 rt-dl-cap-canary = ["azos_topology/rt-dl-cap-canary"]

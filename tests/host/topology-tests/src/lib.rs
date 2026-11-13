@@ -6337,6 +6337,39 @@ mod neverallow_tests {
         }
     }
 
+    /// **The kernel's record objects go to their designated rows only:** the
+    /// record region and its page to the log sink, the security ring alone to
+    /// the decision server. A package row, or a designated row asking for the
+    /// other's object, is refused, by admission too and with the option off;
+    /// another memory object is no business of the rule.
+    ///
+    /// **Canary** `record-objects-any-row-canary`: the rule finds nothing, and
+    /// a package row holding `klog.ring` is accepted.
+    #[test]
+    fn the_record_objects_go_to_their_designated_rows_only() {
+        let r = rule("record-objects-designated-rows");
+        let view = CapPerms::READ.union(CapPerms::MAP);
+        let rwm = view.union(CapPerms::WRITE);
+        let refused = |name: &'static [u8], caps: &[CapSpec<'static>]| refusal(&one_row(name, caps), &SERVER);
+        let want = |grant: u16| Some(NeverallowRefusal { rule: r, row: 0, kind: CapKind::MemObj.denial_code(), grant });
+        for (perms, target) in [(view, &b"klog.ring"[..]), (rwm, b"klog.ack"), (view, b"klog.sec")] {
+            assert_eq!(refused(b"APP.PKG", &[cap(CapKind::MemObj, perms, target)]), want(0), "a package row: {target:?}");
+        }
+        assert_eq!(refused(b"LOGD.ELF", &[cap(CapKind::MemObj, view, b"klog.ring"), cap(CapKind::MemObj, rwm, b"klog.ack")]), None);
+        assert_eq!(refused(b"LOGD.ELF", &[cap(CapKind::MemObj, view, b"klog.ring"), cap(CapKind::MemObj, view, b"klog.sec")]), want(1));
+        assert_eq!(refused(b"DECISD.ELF", &[cap(CapKind::MemObj, view, b"klog.sec")]), None);
+        assert_eq!(refused(b"DECISD.ELF", &[cap(CapKind::MemObj, view, b"klog.sec"), cap(CapKind::MemObj, view, b"klog.ring")]), want(1));
+        assert_eq!(refused(b"APP.PKG", &[cap(CapKind::MemObj, view, b"inspect.public")]), None, "another object");
+        assert_eq!(refused(b"APP.PKG", &[cap(CapKind::Endpoint, view, b"klog.ring")]), None, "another kind");
+
+        let mut t = default_minimal();
+        let row = t.tasks_len() as u16;
+        t.push_task(MaybeStr::from_bytes(b"APP.PKG"), MaybeStr::from_bytes(b"best_effort"), 0, &[cap(CapKind::MemObj, view, b"klog.ring")]).unwrap();
+        let err = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: r, row, kind: CapKind::MemObj.denial_code(), grant: 0 }));
+        assert_eq!(t.admission_check(), err, "whatever TOPOLOGY_NEVERALLOW says");
+        assert_eq!(t.neverallow_admission(&SERVER, false), err, "with the option off");
+    }
+
     /// `admission_check` is where a topology is refused, with the refusal the
     /// kernel records, and the decision follows Kconfig `TOPOLOGY_NEVERALLOW`.
     ///
@@ -7041,7 +7074,7 @@ mod msi_slot_tests {
         assert_eq!(refused(&row(&[slot, nic])), None);
         // The `always` rules are the safety ones.
         let always: Vec<_> = RULES.iter().filter(|r| r.always).map(|r| r.id).collect();
-        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable"]);
+        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "record-objects-designated-rows"]);
         let bad = two(&[slot, nic], &[slot, dev(b"mmio.pci:1b36:0010")]);
         assert!(neverallow::check_always(&bad, &env).is_err(), "a lint-off admission still refuses it");
         assert!(neverallow::check_always(&row(&[slot, nic]), &env).is_ok());
