@@ -1523,8 +1523,10 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // guest's RAM (a memory object at a time), the page of the trap rings, the
     // region of the guest NIC's ring pair and the console ring a tool drains
     // (`SYS_MO_CREATE`, `SYS_MO_MAP`; `SYS_MO_UNMAP` gives them back when the
-    // guest is over), and the event port the kernel signals when a guest
-    // access needs a device model (`DOMAIN_CREATE_PORT`); it sleeps on that
+    // guest is over; the console ring a tool held is revoked first,
+    // `SYS_CAP_REVOKE`, so the tool's copy stops pinning its frames), and the
+    // event port the kernel signals when a guest access needs a device model
+    // (`DOMAIN_CREATE_PORT`); it sleeps on that
     // port, with a deadline for the devices' host side (`SYS_PORT_WAIT`). The
     // guest's disk and boot image are files it opens beneath the root
     // directory and reads and writes through the tree its row grants
@@ -1542,6 +1544,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         image: "VMMD.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_CAP_INFO, SYS_CAP_CLOSE,
+            SYS_CAP_REVOKE,
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP, SYS_PORT_WAIT, SYS_THREAD_CREATE, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             SYS_SLEEP_UNTIL,
         ],
