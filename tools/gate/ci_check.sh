@@ -29434,7 +29434,7 @@ echo after-lx" 150 \
         # TRACECTL.ELF without its Cap<Trace> (`trace-cap-canary`) is refused
         # by the capability, recorded, and maps nothing: `info` and `stream`
         # ask LOG_TRACE_INFO (READ, op 0x8003), `start` LOG_TRACE_SET_MASK
-        # (WRITE, op 0x8407), each answered `CapStale` (-272) by the table, not
+        # (WRITE, op 0x8407), each answered `CapStale` (-18) by the table, not
         # `Invalid` by the call's shape (what tracectl's old null handle got,
         # with nothing recorded). Without the canary feature tracectl reads
         # the tracer and the forbidden `tracectl: cpus=` lines appear.
@@ -29456,7 +29456,7 @@ tracectl start
 tracectl stream -n 10" 150 \
             "[TRACE] op 0x8003 REFUSED" "lacks Cap<Trace> READ (recorded)" \
             "[TRACE] op 0x8407 REFUSED" "lacks Cap<Trace> WRITE (recorded)" \
-            "tracectl: info refused:  rc=-272" "tracectl: start refused:  rc=-272"
+            "tracectl: info refused:  rc=-18" "tracectl: start refused:  rc=-18"
         # Static keys (`KTRACE_STATIC_KEYS`): a class switched on and off while
         # tracectl streams. Every masked site is a nop (boot readback: 0
         # refused, text RX at every site, the alias unmapped); `tracectl

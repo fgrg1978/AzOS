@@ -45,9 +45,9 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 - `ABI_VERSION` is 4: the result codes have the native ABI's own numbering,
   `error::STATUS_VERSION` 1. `Refused` stays 1 (the bare `-1`); every other
-  status is in `Status::FIRST..=Status::LAST` (256..=303), in groups (call
-  shape and waits, handles and authority, names and storage, streams, tasks
-  and IPC, policy), none of them a Linux errno number. `Status::Deadlock` (a
+  status follows densely in `Status::FIRST..=Status::LAST` (2..=49), in groups
+  (call shape and waits, handles and authority, names and storage, streams,
+  tasks and IPC, policy); the numbers are not Linux's. `Status::Deadlock` (a
   PI lock its holder asks for again, a wait-graph cycle) and `Status::Over`
   (a reply, reply-accept or delegation of a call that is over, until now the
   bare `-2`) are new; a reply by a task that holds no warrant answers

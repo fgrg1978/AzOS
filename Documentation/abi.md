@@ -462,21 +462,21 @@ defined in `crates/core/abi/src/error.rs` (`#[repr(i64)]`, non-exhaustive).
 returns `None` for a non-negative value or a number it does not know.
 
 The numbering is the native ABI's own, versioned by `error::STATUS_VERSION` (1).
-`Refused` is 1, the generic refusal (`-1`); every other code is in
-`Status::FIRST..=Status::LAST` (256..=303), above Linux's errno range, so a
-native word that reaches a Linux program untranslated never reads as a
-plausible errno. A new code takes the number after `LAST`; renumbering or
-removing one bumps `STATUS_VERSION` and `ABI_VERSION`.
+`Refused` is 1, the generic refusal (`-1`); every other code follows it
+densely in `Status::FIRST..=Status::LAST` (2..=49), in groups, small enough for
+the shortest immediate of each ISA. The numbers overlap Linux's errnos and mean
+other things. A new code takes the number after `LAST`; renumbering or removing
+one bumps `STATUS_VERSION` and `ABI_VERSION`.
 
 | Group | Codes |
 |---|---|
 | Generic | `Refused` 1 |
-| Call shape and waits | `Invalid` 256, `Fault` 257, `Unsupported` 258, `NoMemory` 259, `Again` 260, `Busy` 261, `Interrupted` 262, `TimedOut` 263, `Canceled` 264, `Deadline` 265, `Deadlock` 266, `Quota` 267, `AbiVersion` 268 |
-| Handles and authority | `BadHandle` 269, `CapKind` 270, `CapPerms` 271, `CapStale` 272, `Revoked` 273, `TableFull` 274, `Denied` 275, `NotOwner` 276 |
-| Names and storage | `NotFound` 277, `Exists` 278, `NotDir` 279, `IsDir` 280, `NotEmpty` 281, `NameTooLong` 282, `NoSpace` 283, `ReadOnly` 284, `Io` 285, `NoDevice` 286 |
-| Streams and memory objects | `BrokenPipe` 287, `Eof` 288, `Purged` 289 |
-| Tasks and IPC | `NoTask` 290, `NotChild` 291, `PeerDied` 292, `NoSenders` 293, `Over` 294, `MsgForm` 295, `RtProxy` 296, `Admission` 297 |
-| Policy and integrity | `Topology` 298, `Safety` 299, `Auth` 300, `Replay` 301, `Signature` 302, `Rollback` 303 |
+| Call shape and waits | `Invalid` 2, `Fault` 3, `Unsupported` 4, `NoMemory` 5, `Again` 6, `Busy` 7, `Interrupted` 8, `TimedOut` 9, `Canceled` 10, `Deadline` 11, `Deadlock` 12, `Quota` 13, `AbiVersion` 14 |
+| Handles and authority | `BadHandle` 15, `CapKind` 16, `CapPerms` 17, `CapStale` 18, `Revoked` 19, `TableFull` 20, `Denied` 21, `NotOwner` 22 |
+| Names and storage | `NotFound` 23, `Exists` 24, `NotDir` 25, `IsDir` 26, `NotEmpty` 27, `NameTooLong` 28, `NoSpace` 29, `ReadOnly` 30, `Io` 31, `NoDevice` 32 |
+| Streams and memory objects | `BrokenPipe` 33, `Eof` 34, `Purged` 35 |
+| Tasks and IPC | `NoTask` 36, `NotChild` 37, `PeerDied` 38, `NoSenders` 39, `Over` 40, `MsgForm` 41, `RtProxy` 42, `Admission` 43 |
+| Policy and integrity | `Topology` 44, `Safety` 45, `Auth` 46, `Replay` 47, `Signature` 48, `Rollback` 49 |
 
 The Linux personality (`azos_linux_abi::STATUS_ERRNO`) and relibc (the
 overlay's `pure.rs`, held equal to it by `tests/host/relibc-azos-tests`)
@@ -690,7 +690,7 @@ kernel compare it at two places:
   `VDSO_ABI_VERSION_OFFSET` (84); `azos_libsys::abi_matches()` compares it with
   the version the program was built against.
 
-`Status::AbiVersion` (268) names a version mismatch; neither check above
+`Status::AbiVersion` (14) names a version mismatch; neither check above
 returns it (the loader refuses the image, and `abi_matches()` returns a bool).
 
 The vDSO page has its own `layout_version` (`VDSO_LAYOUT_VERSION`), separate

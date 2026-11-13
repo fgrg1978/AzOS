@@ -304,15 +304,15 @@ mod error_tests {
     #[test]
     fn the_numbers_are_the_native_abis() {
         // Wire numbers of STATUS_VERSION 1: Refused is the bare -1, the rest
-        // a dense range above Linux's errnos.
+        // follow it densely.
         assert_eq!(azos_abi::error::STATUS_VERSION, 1);
         assert_eq!(Status::Refused as i64, 1);
-        assert_eq!((Status::FIRST, Status::LAST), (256, 303));
-        assert_eq!(Status::Invalid as i64, 256);
-        assert_eq!(Status::CapStale as i64, 272);
-        assert_eq!(Status::NotOwner.to_syscall_ret(), -276);
-        assert_eq!(Status::from_syscall_ret(-276), Some(Status::NotOwner));
-        assert_eq!(Status::Rollback as i64, 303);
+        assert_eq!((Status::FIRST, Status::LAST), (2, 49));
+        assert_eq!(Status::Invalid as i64, 2);
+        assert_eq!(Status::CapStale as i64, 18);
+        assert_eq!(Status::NotOwner.to_syscall_ret(), -22);
+        assert_eq!(Status::from_syscall_ret(-22), Some(Status::NotOwner));
+        assert_eq!(Status::Rollback as i64, 49);
     }
 }
 

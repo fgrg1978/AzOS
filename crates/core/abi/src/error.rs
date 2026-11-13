@@ -8,11 +8,13 @@
 //! codes into Linux's numbers for the programs built against them.
 //!
 //! The numbering is the native ABI's own, versioned by [`STATUS_VERSION`]:
-//! `Refused` is 1, the generic refusal (`-1`), and every other code is in
-//! `FIRST..=LAST`, apart from Linux's errno range, so a native word that leaks
-//! into a Linux program unmapped is never a plausible errno. A new code takes
-//! the next number after `LAST`; a number is never reused or moved without a
-//! version bump.
+//! `Refused` is 1, the generic refusal (`-1`), and every other code follows it
+//! densely in `FIRST..=LAST`, in groups, small enough for the shortest
+//! immediate of each ISA. The numbers overlap Linux's errnos and mean other
+//! things, so a word never reaches a Linux program untranslated: the
+//! personality's table maps every status, and anything else is `EIO`. A new
+//! code takes the next number after `LAST`; a number is never reused or moved
+//! without a version bump.
 
 use core::fmt;
 
@@ -31,93 +33,93 @@ pub enum Status {
 
     // ── call shape and waits ──────────────────────────────────────────────
     /// Invalid argument.
-    Invalid = 256,
+    Invalid = 2,
     /// Bad address.
-    Fault = 257,
+    Fault = 3,
     /// Function not implemented.
-    Unsupported = 258,
+    Unsupported = 4,
     /// Out of memory.
-    NoMemory = 259,
+    NoMemory = 5,
     /// Resource temporarily unavailable.
-    Again = 260,
+    Again = 6,
     /// Device or resource busy.
-    Busy = 261,
+    Busy = 7,
     /// Interrupted wait. A blocking call
     /// (`LOG_CONSOLE_WAIT`, a pipe read or write) was ended by a stop request
     /// from an ancestor (`SYS_ALERT`), or `LOG_CONSOLE_WAIT` has a child's
     /// exit notice pending for the caller.
-    Interrupted = 262,
+    Interrupted = 8,
     /// A wait ran out: the futex wait, and the code of a
     /// `PORT_EVENT_CALL_NOTICE` whose caller's lent budget ran out.
-    TimedOut = 263,
+    TimedOut = 9,
     /// Operation canceled: an io_ring entry linked
     /// (`SQE_F_LINK`) to one that failed or did not complete in its pass,
     /// and the code of a `PORT_EVENT_CALL_NOTICE` whose caller withdrew.
-    Canceled = 264,
+    Canceled = 10,
     /// A v2 call's deadline (`MsgDesc::deadline`) had already passed when the
     /// kernel read it: the call was refused before it was queued, nothing
     /// moved. Not `TimedOut`: that is a wait that ran out; this one never
     /// started.
-    Deadline = 265,
+    Deadline = 11,
     /// A wait would close a cycle of owners (a PI lock its holder asks for
     /// again, or a block on the wait graph that would deadlock): refused,
     /// nothing waits.
-    Deadlock = 266,
+    Deadlock = 12,
     /// Resource quota exceeded.
-    Quota = 267,
+    Quota = 13,
     /// ABI version mismatch.
-    AbiVersion = 268,
+    AbiVersion = 14,
 
     // ── handles and authority ─────────────────────────────────────────────
     /// Bad file descriptor / handle.
-    BadHandle = 269,
+    BadHandle = 15,
     /// Capability handle has wrong kind.
-    CapKind = 270,
+    CapKind = 16,
     /// Capability missing required permission.
-    CapPerms = 271,
+    CapPerms = 17,
     /// Capability generation stale (handle was revoked / freed).
-    CapStale = 272,
+    CapStale = 18,
     /// A fast call completed without an answer because its endpoint was
     /// destroyed while the call was queued or in service.
-    Revoked = 273,
+    Revoked = 19,
     /// Too many open files (handle table full).
-    TableFull = 274,
+    TableFull = 20,
     /// Permission denied.
-    Denied = 275,
+    Denied = 21,
     /// Not the object's owner, or not otherwise authorized for this call:
     /// the TID-authority gates that are not a capability-table lookup
     /// (driver ownership, `socket_access_ok`), which `CapPerms` would
     /// misdescribe, and the holder of a call's reply warrant. Distinct from
     /// `Refused` on purpose: the caller learns it is the wrong task.
-    NotOwner = 276,
+    NotOwner = 22,
 
     // ── names and storage ─────────────────────────────────────────────────
     /// No such file or directory.
-    NotFound = 277,
+    NotFound = 23,
     /// File exists.
-    Exists = 278,
+    Exists = 24,
     /// Not a directory.
-    NotDir = 279,
+    NotDir = 25,
     /// Is a directory.
-    IsDir = 280,
+    IsDir = 26,
     /// Directory not empty (`NODE_UNLINKAT` with `UNLINK_DIR`).
-    NotEmpty = 281,
+    NotEmpty = 27,
     /// File name too long for the filesystem.
-    NameTooLong = 282,
+    NameTooLong = 28,
     /// No space left on device.
-    NoSpace = 283,
+    NoSpace = 29,
     /// Read-only filesystem.
-    ReadOnly = 284,
+    ReadOnly = 30,
     /// I/O error.
-    Io = 285,
+    Io = 31,
     /// No such device.
-    NoDevice = 286,
+    NoDevice = 32,
 
     // ── streams and memory objects ────────────────────────────────────────
     /// Broken pipe: a write to a pipe whose read
     /// ends are all closed. A native writer sees this; the Linux personality
     /// also raises `SIGPIPE`.
-    BrokenPipe = 287,
+    BrokenPipe = 33,
     /// The connection of a stream socket has ended and nothing is left to read:
     /// `NODE_RECV` and `NODE_RECVFROM` answer it for a TCP socket where they
     /// answer a bare `-1` for every other refusal (a buffer the caller does
@@ -125,34 +127,34 @@ pub enum Status {
     /// It is the end of the stream, not a failure: a reader that gets it reports
     /// a clean end of file. The stack does not record whether the peer closed
     /// or reset, so both read as this.
-    Eof = 288,
+    Eof = 34,
     /// A memory object created volatile (`SHM_ATTR_VOLATILE`) lost its frames
     /// to memory pressure and has nothing left to map or copy: `SYS_MO_MAP`
     /// and a clone answer it. The contents are gone for good (nothing was
     /// written anywhere); the owner makes a new object. Linux has no
     /// equivalent (`MADV_FREE` pages read back as zeros).
-    Purged = 289,
+    Purged = 35,
 
     // ── tasks and IPC ─────────────────────────────────────────────────────
     /// No live task by that TID. Not `NotFound`: "no such task" and "no
     /// such resource" are different fixes for the caller.
-    NoTask = 290,
+    NoTask = 36,
     /// No child to wait for: [`DOMAIN_WAIT`](crate::invoke::DOMAIN_WAIT) says
     /// "that TID is not a child of yours, or you already reaped it"
     /// distinctly from "-1, not finished yet": the first never becomes true
     /// however long the caller polls. Not `NoTask`: a child of another parent
     /// is alive and still not yours.
-    NotChild = 291,
+    NotChild = 37,
     /// A fast call completed without an answer because the task serving its
     /// endpoint died while the call was queued or in service.
-    PeerDied = 292,
+    PeerDied = 38,
     /// Reserved: an endpoint with no sender capability left (Mach's
     /// no-senders notice). Not returned yet.
-    NoSenders = 293,
+    NoSenders = 39,
     /// The call is over: answered, abandoned, or its record reused. A reply,
     /// a reply-accept or a delegation of a warrant that no longer names a
     /// call answers it.
-    Over = 294,
+    Over = 40,
     /// A descriptor-form call (`SYS_IPC_CALL` with a `MsgDesc`) refused because
     /// its server took it with a register-form accept (`SYS_IPC_ACCEPT` with
     /// `a0 == 0`, or the accept half of `SYS_IPC_REPLY_ACCEPT`), which names
@@ -160,12 +162,12 @@ pub enum Status {
     /// deadline, or a label of its own). The server never saw the call, and
     /// every capability it carried went back to the caller. Linux has no equivalent (its IPC has
     /// no message form).
-    MsgForm = 295,
+    MsgForm = 41,
     /// A real-time task called a proxy endpoint (the local face of a service
     /// on another node): the call is refused before it is queued. A call over
     /// a link takes as long as the link does, which a reservation cannot
     /// promise. Linux has no equivalent.
-    RtProxy = 296,
+    RtProxy = 42,
     /// A v2 call's server could not admit the call's remaining deadline
     /// against its scheduling context (its reservation's relative deadline is
     /// longer than the time left, or its per-call budget does not fit the
@@ -174,21 +176,21 @@ pub enum Status {
     /// refusal's receipt and the nearest admissible deadline or budget) into
     /// the caller's descriptor. Linux has no equivalent (`sched_setattr`
     /// answers `Busy` with no alternative).
-    Admission = 297,
+    Admission = 43,
 
     // ── policy and integrity ──────────────────────────────────────────────
     /// Topology violation: action not allowed by signed CAPS.TOML.
-    Topology = 298,
+    Topology = 44,
     /// Safety policy violation (geofence, max-speed, ESTOP).
-    Safety = 299,
+    Safety = 45,
     /// Authentication failure on an encrypted link (HMAC mismatch).
-    Auth = 300,
+    Auth = 46,
     /// Replay detected on an encrypted link (counter regressed).
-    Replay = 301,
+    Replay = 47,
     /// OTA signature verification failed.
-    Signature = 302,
+    Signature = 48,
     /// Anti-rollback counter would regress.
-    Rollback = 303,
+    Rollback = 49,
 }
 
 impl Status {
@@ -247,7 +249,7 @@ impl Status {
     ];
 
     /// The first code after `Refused`.
-    pub const FIRST: u16 = 256;
+    pub const FIRST: u16 = 2;
     /// The last code.
     pub const LAST: u16 = Status::FIRST + Status::ALL.len() as u16 - 2;
 
@@ -378,15 +380,13 @@ mod tests {
     }
 
     #[test]
-    fn no_status_is_a_linux_errno_but_refused() {
-        // A native word that reaches a Linux program unmapped must not read
-        // as a plausible errno (Linux's run to 133).
-        for n in 2..=133 {
-            assert_eq!(Status::from_code(n), None, "{n}");
+    fn the_codes_are_dense_from_refused() {
+        for n in 1..=Status::LAST as u64 {
+            assert!(Status::from_code(n).is_some(), "{n}");
         }
-        assert_eq!(Status::from_code(Status::FIRST as u64 - 1), None);
         assert_eq!(Status::from_code(Status::LAST as u64 + 1), None);
         assert_eq!(Status::from_code(0), None);
+        assert_eq!(Status::from_code(u64::MAX), None);
     }
 
     #[test]

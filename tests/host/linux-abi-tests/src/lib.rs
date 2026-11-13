@@ -207,14 +207,27 @@ mod tests {
     }
 
     /// A negative word that names no native status is refused as `EIO`,
-    /// never handed to the Linux program as it is: Linux's own numbers
-    /// included, which a native call does not answer.
+    /// never handed to the Linux program as it is. The native numbers overlap
+    /// Linux's, so this and the table are the whole guard against a leaked
+    /// word: every word past `LAST` up to the largest errno-shaped value, and
+    /// the far ones, are `EIO`.
     #[test]
     fn an_unmapped_native_word_is_refused_not_passed_through() {
         use azos_abi::error::Status as N;
-        for w in (2..=133).chain([N::FIRST as i64 - 1, N::LAST as i64 + 1, 999, 65_535]) {
+        for w in (N::LAST as i64 + 1..=4095).chain([65_535, 1 << 20, i64::MAX]) {
             assert_eq!(errno_from_native(-w, errno::ENOENT), -errno::EIO, "-{w}");
         }
+        assert_eq!(errno_from_native(i64::MIN, errno::ENOENT), -errno::EIO);
+    }
+
+    /// The table is a translation, not the identity: a status whose number
+    /// is some Linux errno does not come out as that errno by coincidence of
+    /// the numbers (the numbering is free to move without the errnos moving).
+    #[test]
+    fn the_table_does_not_follow_the_numbers() {
+        use azos_abi::error::Status as N;
+        let same = N::ALL.iter().filter(|&&s| s != N::Refused && errno_of_status(s) == s as i64).count();
+        assert!(same * 4 < N::ALL.len(), "{same} statuses map to their own number");
     }
 
     #[test]
