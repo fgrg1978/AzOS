@@ -1150,6 +1150,7 @@ def required_deps(r):
         suite = r["args"][1] if "/" in r["args"][1] else "tests/host/" + r["args"][1]
         add(_path_globs(suite), "crate", "suite " + suite)
     if r["fn"] == "mutant_row" and len(r["args"]) > 1:
+        add(["tools/test/mutants.tsv"], "script", "the mutant's rows")
         for m in _mutants().get(r["args"][1], []):
             suite = m["suite"] if "/" in m["suite"] else "tests/host/" + m["suite"]
             add(_path_globs(suite), "crate", "suite " + suite)
