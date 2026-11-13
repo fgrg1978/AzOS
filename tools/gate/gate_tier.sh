@@ -320,6 +320,10 @@ fi
 # Comments per crate may not rise above both their baseline and the 15 % target
 # (tools/lint/comment_ratio.py, baseline tools/lint/comment_ratio.tsv).
 [ "$lints" = 1 ] && { printf "  %-26s" "comment ratio..."; if out="$(python3 tools/lint/comment_ratio.py --self-test 2>&1 && python3 tools/lint/comment_ratio.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
+# A test name is at most 5 words and 40 characters; a file may not gain one over the
+# limit (tools/lint/test_names.py, baseline tools/lint/test_names.tsv). The renaming
+# tool's own canaries run here too (tools/dev/rename_tests.py).
+[ "$lints" = 1 ] && { printf "  %-26s" "test names..."; if out="$(python3 tools/lint/test_names.py --self-test 2>&1 && python3 tools/dev/rename_tests.py --self-test 2>&1 && python3 tools/lint/test_names.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 [ "$lints" = 1 ] && { printf "  %-26s" "tools layout lint..."; if out="$(python3 tools/lint/tools_layout.py --self-test 2>&1 && python3 tools/lint/tools_layout.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 # The OTA sender (tools/dev/ota_send.py) against a localhost receiver: one robot, a fleet, a sick canary.
 [ "$lints" = 1 ] && { printf "  %-26s" "ota sender self-test..."; if out="$(python3 tools/dev/ota_send.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }

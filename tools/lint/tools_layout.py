@@ -90,7 +90,7 @@ ROLES = {
         "mmio_accessors.py", "qemu_accel_lint.py", "mmio_accessors.tsv", "net_batch_bound_check.py", "pt_writes_lint.py", "pt_writes.tsv", "bti_pads_lint.py", "bti_pads.tsv",
         "chip_source_check.py", "claims_check.sh", "doc_lint.py", "elf_page_perms.py", "extension_lint.py", "kconfig_lint.py",
         "host_paths_lint.py", "lx_license_lint.py", "lx_limits.py", "lx_limits.tsv", "out_dir_lint.py", "req_trace.py", "size_budget.py", "size_budget.tsv", "public_docs_lint.py", "public_docs_lint.tsv", "safety_core_trace.py", "safety_core.tsv", "safety_core_reviews.tsv", "host_cfg_features.py", "native_not_unix.py", "native_not_unix.tsv",
-        "spdx_headers.py", "stack_chain.py", "stack_frames.py", "stack_scrub_check.py", "tcb_check.sh", "third_party_versions.py", "tools_layout.py", "comment_ratio.py", "comment_ratio.tsv",
+        "spdx_headers.py", "stack_chain.py", "stack_frames.py", "stack_scrub_check.py", "tcb_check.sh", "third_party_versions.py", "tools_layout.py", "comment_ratio.py", "comment_ratio.tsv", "test_names.py", "test_names.tsv",
         "trap_lint.py", "unsafe_budget.py", "unsafe_budget.tsv", "user_entry_lint.py", "user_stacks.py",
         "x86_64_simd_free_check.sh",
     ],
@@ -112,7 +112,7 @@ ROLES = {
     "dev": [
         "buildq", "debug_script.py", "dev_dfu_recovery.sh", "dev_uart.py", "esp32_bridge/", "farm/",
         "install_merge_drivers.sh", "merge_gate_rows.py", "merge_generated.py", "ota_send.py", "perfetto_export.py", "qemu.sh", "qemu_hvf.sh",
-        "rr_qemu.py", "rr_replay.sh", "rr_row.sh", "run_guest.sh", "split_proof.py", "stall_attach.py",
+        "rename_tests.py", "rr_qemu.py", "rr_replay.sh", "rr_row.sh", "run_guest.sh", "split_proof.py", "stall_attach.py",
         "symbolize_bt.py", "test_debug.py", "test_farm.py", "test_merge_tools.py", "test_rr.py", "test_stall_attach.py",
         "tftp_serve.py", "worktree_seed.py",
     ],
