@@ -22,7 +22,7 @@ crates/core/azos-config	0	0	0	0	1	-
 crates/core/bytepipe	4	4	0	0	0	100
 crates/core/channel	0	0	0	0	1	0
 crates/core/chaos	0	0	0	0	1	0
-crates/core/common	4	0	0	0	0	35
+crates/core/common	4	0	0	0	0	33
 crates/core/config	8	0	0	0	0	75
 crates/core/crypto	15	2	1	0	0	26
 crates/core/decision	3	0	3	0	0	66
@@ -36,7 +36,7 @@ crates/core/idl	0	0	0	0	1	0
 crates/core/idl-macros	0	0	0	0	1	-
 crates/core/image	0	0	0	0	1	0
 crates/core/inspect	1	1	0	0	0	3
-crates/core/ipc	36	9	6	0	0	51
+crates/core/ipc	36	9	6	0	0	50
 crates/core/ktest	3	0	0	0	0	66
 crates/core/libsys	97	10	2	0	0	94
 crates/core/libsys-macros	0	0	0	0	1	-
@@ -175,4 +175,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	22	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	498
+@unsafe-share	497
