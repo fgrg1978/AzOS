@@ -23,8 +23,13 @@ fn main() {
     //
     // CARGO_MANIFEST_DIR is `crates/core/limits/`, so go up three levels.
     // A Makefile wrapper can override with KCONFIG_CONFIG env var.
+    // Read at run time, not with `env!`: cargo keeps a build-script binary
+    // that another checkout compiled into a shared target dir (its fingerprint
+    // names sources relative to the package), and a path baked in at compile
+    // time would read that checkout's Kconfig tree.
     // -----------------------------------------------------------------------
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR")
+        .expect("cargo sets CARGO_MANIFEST_DIR for a build script"));
     let workspace_root = manifest_dir
         .parent()  // crates/core/
         .and_then(|p| p.parent())  // crates/
