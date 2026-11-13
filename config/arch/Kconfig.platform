@@ -68,7 +68,7 @@ choice
     config BOARD_GENERIC
         bool "Generic / custom (manually specify all addresses)"
         help
-          For board bring-up or platforms not yet in this list.
+          For board bring-up or platforms not in this list.
           Fill in TIMER_FREQ and RAM_SIZE (UART_BASE/PLIC_BASE/RAM_BASE are removed; crates/drivers/base/src/platform.rs is the source of truth for those)
           manually in the options below.
 

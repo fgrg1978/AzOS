@@ -24,7 +24,7 @@ config INFSRV_ENERGY_WINDOW_MS
       call after the last window ended. Unused with INFSRV_ENERGY_QUOTA_UJ 0.
 
 # ---------------------------------------------------------------------------
-# Energy-aware scheduling (stages E0-E4)
+# Energy-aware scheduling
 # ---------------------------------------------------------------------------
 config ENERGY
     # cargo-feature: energy
@@ -47,7 +47,7 @@ config ENERGY
         hybrid parts) one capacity class per core type the CPUs report
         through CPUID (Intel P/E, AMD Zen 5/5c), else (Raspberry Pi: the
         mailbox is the board object) one domain from the
-        firmware's ARM clock range with placeholder, unmeasured power, else
+        firmware's ARM clock range with assumed, unmeasured power, else
         none. The
         model is validated and reported (`[ENERGY]` lines); an invalid one is
         refused and the machine runs with none. The E3 frequency governor
@@ -284,7 +284,7 @@ config ENERGY_BATTERY_RESERVE_PCT
       declares `[degrade.NAME]` rows has a battery for it to apply to. No
       effect without ENERGY. A product sets it per image (its defconfig).
 
-      The default is a placeholder, not a derived number: 10 is where the
+      The default is an assumed value, not a derived number: 10 is where the
       INA219 driver's failsafe already lands (`FAILSAFE_LAND_PCT`); no
       discharge model of a pack and no measured safe stop supports it. A
       product that needs another has to measure the energy of its safe stop.

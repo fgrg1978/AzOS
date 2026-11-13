@@ -381,7 +381,7 @@ config EFFECT_LEASES
       `gravity` axis (letting go drops the load) with a `device-admission`
       record, and a lease row that lacks its fallback or axis.
 
-      Off (the default): the lease table is not built, and a row that names
+      Off (the default): the lease table is absent, and a row that names
       `lease_period_us`, `fallback` or `axis` is REFUSED at parse time
       (`LeaseKeysOff`), not ignored: a topology that asks for a lease on a
       kernel that would not enforce it does not boot. Default `n` until the

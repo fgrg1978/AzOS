@@ -1,8 +1,7 @@
 ------------------------------ MODULE pi_graph ------------------------------
 (*
 Priority inheritance on the wait graph (crates/core/sync/src/waitgraph.rs, the
-class side in crates/core/sched/src/classes.rs; rfcs/c2-one-dispatch-design.md
-2.2 and 4.2, C2-5): tasks block on objects (kernel mutexes, PI futexes) that
+class side in crates/core/sched/src/classes.rs): tasks block on objects (kernel mutexes, PI futexes) that
 other tasks own, the graph computes each task's effective attribute (its base,
 or the best of what waits on what it owns, through the chain), and the class
 applies it as the attribute the pick ranks. The invariants:
@@ -22,9 +21,9 @@ applies it as the attribute the pick ranks. The invariants:
                      waiter behind it (its EEVDF weight is its level's)
 
 The attribute order is Dl (earlier deadline first) > Rt (smaller level first)
-> Fair (smaller level first: the heavier EEVDF weight; owner 2026-11-05, the
-graph inherits fair weight, which the counted donation did before). `Mapping` is how
-the class applies a boost: "inherit" (owner decision D4: a DL-boosted owner
+> Fair (smaller level first: the heavier EEVDF weight; the
+graph inherits fair weight, as the counted donation did). `Mapping` is how
+the class applies a boost: "inherit" (a DL-boosted owner
 enters DL with the donor's deadline), "today" (classes.rs `pi_prio`: Stop and
 Dl become band level 0, below every reservation), "top" (a DL boost placed
 above every reservation). P8 is expected to fail for "today" and P8b for
@@ -32,11 +31,11 @@ above every reservation). P8 is expected to fail for "today" and P8b for
 
 MODEL VS CODE: 4 tasks with fixed base attributes, 2 objects. A walk is one
 atomic step per block, release, timeout or death, as under the graph's one
-lock (stage 1); the per-object locks of a later stage are not modelled. The
+lock; per-object locks are not modelled. The
 depth cap is above every chain this model can build, so it never stops a
 walk (P4 is the host test's: `canary=pi-depth-1`). Death is the robust owner
 death of a PI futex or kmutex owner (OWNER_DIED marking). IPC call edges
-(stage-2 proxy execution, P7) are not modelled here: ipc_call.tla (C2-8).
+(proxy execution, P7) are not modelled here: see ipc_call.tla.
 NumOps bounds the actions. Mutant selects one injected defect; every
 pi_graph_mut_*.cfg must be rejected for the invariant on its `expect:` line.
 *)

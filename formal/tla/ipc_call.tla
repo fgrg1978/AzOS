@@ -1,7 +1,7 @@
 ------------------------------ MODULE ipc_call ------------------------------
 (*
-The IPC call record of the one call family (rfcs/c2-one-dispatch-design.md 2.3
-and 4.3, C2-8; crates/core/ipc/src/ep_queue.rs, fastcall.rs): a caller's call
+The IPC call record of the one call family (crates/core/ipc/src/ep_queue.rs,
+fastcall.rs): a caller's call
 is Queued on the endpoint, Accepted by a server (or refused there), then
 Replied, or Cancelled (timeout, PEERDIED, REVOKED, kill). A call comes in one
 of two forms: the register form (up to four words, no capability, no deadline)

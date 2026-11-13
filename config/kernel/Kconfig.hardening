@@ -88,8 +88,8 @@ config USER_ALLOC_SEED_REQUIRED
       The header checksum is keyed and the placement randomized from one
       read of the entropy pool at the first allocation. With this on, a
       program that cannot get it (no `entropy` capability, unseeded pool)
-      takes a recorded fault there instead of running with a key and a
-      placement an attacker can predict.
+      takes a recorded fault there instead of running with a predictable key and
+      placement.
 
 config USER_ALLOC_POISON_FREED
     bool "Ring-3 allocator: poison freed chunks and check the poison"
@@ -218,7 +218,7 @@ config PT_PROTECTION
       root's own tables faults. Not covered: a user root's page tables, which
       hold their own copies of the kernel's top-level entries (a store there
       remaps the kernel half while that task runs), and device DMA (the IOMMU). With the split monitor the same funnel is the
-      monitor's (stage 2), so this is not built there. Derived, never asked:
+      monitor's, so this is absent there. Derived, never asked:
       the per-ISA key choice (X86_PKS) is the Kconfig. Cost, where the CPU has
       the key: two WRMSRs per kernel-half PTE word (mapping
       kernel stacks, device windows, block splits); a user page-table word
@@ -341,7 +341,7 @@ choice
       Linux does. The seed is what `probe` looks for and `require` insists on.
 
       n: the link address is the run address, the image is not
-      position-independent and the boot code is not built. probe: slide when
+      position-independent and the boot code is absent. probe: slide when
       a seed exists, else run at the link address (the boot says so on the
       console). require: refuse to boot without a seed or a slot, before the
       console exists (the PL011 on aarch64, SBI's console on riscv64, COM1 on

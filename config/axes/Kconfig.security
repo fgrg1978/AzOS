@@ -41,9 +41,7 @@ choice
         bool "Hardened"
         imply SEC_LOG
         help
-          Third-party code runs in ring 3 (applications, drivers, models; no
-          mitigation specific to it exists in the tree yet, see the "not
-          implemented" lines in config/axes/Kconfig.security). Unsigned OTA images are refused
+          Third-party code runs in ring 3 (applications, drivers, models). Unsigned OTA images are refused
           (OTA_SIG_MANDATORY starts on), the kernel image must be slid at
           boot (KASLR starts at require: an image without a seed does not
           boot) and the security records are sealed (SEC_LOG starts on).
@@ -57,8 +55,9 @@ choice
         imply SEC_LOG
         help
           The device can be touched and its partitions are fixed at build
-          time: the attacker can reach the console, the removable FAT
-          volume (also exposed over USB mass storage) and the boot media.
+          time: the console, the removable FAT
+          volume (also exposed over USB mass storage) and the boot media
+          are within reach.
           Unsigned OTA images are refused, and on top of the base posture it
           implies:
             CONSOLE_LOCKDOWN      no kernel console; the ring-3 user
@@ -449,7 +448,7 @@ choice
       AVX leak vector-register data after a mispredicted vzeroupper
       (CVE-2023-20593). The mitigation is the DE_CFG bit 9 chicken bit, set on
       every CPU unless the microcode revision is the fixed one for the model.
-      Cost: a small FP-backup slowdown on an unfixed microcode.
+      Cost: a small FP-backup slowdown on a microcode without the fix.
       n: not looked at, the bit is left as the firmware set it.
 
     config X86_MIT_ZENBLEED_NEVER

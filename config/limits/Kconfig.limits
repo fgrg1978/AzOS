@@ -1767,7 +1767,7 @@ config NVME_QUEUES
       is free. Each queue has its own lock, tail and completion cursor,
       and its own MSI-X vector, delivered to the CPU of the same number
       where the interrupt controller can (riscv64 IMSIC files, x86_64 local
-      APICs; aarch64's ITS has only the boot CPU's collection for now).
+      APICs; aarch64's ITS has only the boot CPU's collection).
       One queue pair is the whole device for one CPU, or for a controller
       that grants only one.
 

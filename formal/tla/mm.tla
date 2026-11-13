@@ -3,7 +3,7 @@
 User-page memory model: one slot word per object page (the truth), a PTE as a
 cache of it, flat copy-on-write by frame refcount, deferred frame release
 behind a shootdown, and the lock order. Invariant names map to the numbered
-list in the memory-model design (rfcs/c1-mm-one-model-design.md, 2.9):
+list in the memory-model design:
 
   PteIsCache, TlbWritableImpliesSole 1   RefIsHolders 2   NoFreeWhileNamed 3
   NoInstallAfterRelease 4   ZeroOnFirstUse 5   MapperIsReverse 6

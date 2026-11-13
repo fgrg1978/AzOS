@@ -22,7 +22,7 @@ config IORING_WORKER
       submitted, to this kernel task, which completes the entries through
       the same CQ (and port) later. IORING_ASYNC sends every submitter's
       file entries here, and drives the queued block requests. n: the task
-      is not built and an RT task's file entries are refused with -EAGAIN
+      is absent and an RT task's file entries are refused with -EAGAIN
       (CQE_F_REFUSED), never run inline.
 
       Cost: one kernel task (KERNEL_STACK_SIZE_KB of stack) and 5 B of
@@ -263,7 +263,7 @@ config IORING_ASYNC
       queue, sleeps until the oldest request is over and posts the
       completion through the CQ (and the ring's port): a read is CQE result
       = bytes, a write is the same with CQE_F_QUEUED (completed by the
-      device with no flush behind it, not yet durable: an OP_FSYNC on the
+      device with no flush behind it, not durable: an OP_FSYNC on the
       mounted volume ends in a device flush, which covers it). A file entry
       (OP_FILE_READ,
       OP_FILE_WRITE) of EVERY submitter goes to the worker, which runs it

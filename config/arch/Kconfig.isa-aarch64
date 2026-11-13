@@ -178,8 +178,8 @@ choice
       that takes the GP bit on the page-table leaves of the text (see
       config/kernel/Kconfig.hardening, "Hardware control-flow integrity"). Exported
       to ring 3 as HWCAP_A64_BTI in the vDSO hwcap word (azos_libsys::vdso_hwcap), set
-      only once ring 3's text is mapped as guarded pages (GP; it is not
-      yet, so the bit reads 0). require refuses a CPU without it. Armv8.5
+      only once ring 3's text is mapped as guarded pages (GP; the kernel
+      does not map any, so the bit reads 0). require refuses a CPU without it. Armv8.5
       includes it; the Cortex-A76 does not.
 
     config A64_BTI_NEVER
@@ -202,7 +202,7 @@ config A64_BTI_ENFORCE
       also set on every CPU, only makes `paciasp` strict (not a target of a
       `br` through a register other than x16/x17), as Linux does. The compiler puts the pads in compiled code and the assembly
       carries its own (tools/lint/bti_pads_lint.py holds it to that); the
-      context switch resumes through `ret`, which is not checked. Where the CPU
+      context switch resumes through `ret`, which BTI does not guard. Where the CPU
       has no FEAT_BTI, or A64_BTI is n, nothing changes. Cost: none on the hot
       paths (the pads are no-ops and the check is in the branch unit); 4 KiB
       pages for the text, as W^X already needs. Default n. y: enforce where the CPU has it.
@@ -310,7 +310,7 @@ choice
       every level. No tagging allocator yet. Exported to ring 3 as
       HWCAP_A64_MTE (and HWCAP_A64_MTE_SYNC with tag checking) in
       the vDSO hwcap word (azos_libsys::vdso_hwcap), set only once the kernel grants EL0 tag access
-      (SCTLR_EL1.ATA0 and a Normal-Tagged MAIR attribute; it does not yet,
+      (SCTLR_EL1.ATA0 and a Normal-Tagged MAIR attribute; it does not grant it,
       so the bits read 0). require refuses a CPU without it. QEMU needs `-M virt,mte=on`.
 
     config A64_MTE_NEVER
@@ -329,7 +329,7 @@ choice
       Variable-length vectors. No kernel SVE path and no SVE state save
       (FP_SVE is not wired), so ring 3 must not use it: exported as
       HWCAP_A64_SVE in the vDSO hwcap word (azos_libsys::vdso_hwcap), set only once EL0 runs with
-      CPACR_EL1.ZEN untrapped (it does not yet, so the bit reads 0).
+      CPACR_EL1.ZEN untrapped (it leaves ZEN trapped, so the bit reads 0).
       require refuses a CPU without it.
 
     config A64_SVE_NEVER

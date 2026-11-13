@@ -1,25 +1,24 @@
 --------------------------- MODULE sched_dispatch ---------------------------
 (*
 One dispatch over the class table (crates/core/sched/src/sc.rs, classes.rs,
-scheduler/mod.rs do_schedule; rfcs/c2-one-dispatch-design.md 2.1 and 4.1,
-C2-1): per-CPU queues per class, the walk Dl > Rt > Fair (the first class with
+scheduler/mod.rs do_schedule): per-CPU queues per class, the walk Dl > Rt > Fair (the first class with
 an eligible task wins, the running task competing), the class's own throttle
 (`force`), a remote enqueue with its doorbell, a class change, the tick, and
 the IPC direct switch. The invariants:
 
-  WalkPicksBest        I-D1: the walk's pick is the best eligible task of the
+  WalkPicksBest        the walk's pick is the best eligible task of the
                        best class on that CPU, the running task included
                        unless its class throttles it
-  OneQueue             I-D2: a task is in at most one queue of one CPU, its
+  OneQueue             a task is in at most one queue of one CPU, its
                        `queued` flag says so, a queued task is Ready, a
                        current task is in no queue, and no Ready task is lost
                        (queued, or picked and about to run)
-  QueueMatchesClass    I-D3: a queued task sits in its class's queue
-  DirectSwitchRefines  I-D4: a direct switch runs the task the walk would
+  QueueMatchesClass    a queued task sits in its class's queue
+  DirectSwitchRefines  a direct switch runs the task the walk would
                        have picked after enqueueing it
-  TickForces           I-D5: the tick asks the running task to yield exactly
+  TickForces           the tick asks the running task to yield exactly
                        when its class throttles it or a better task is queued
-  NoLostResched        I-D6: a queued task that beats the running one is
+  NoLostResched        a queued task that beats the running one is
                        always announced (need_resched or the doorbell)
 
 MODEL VS CODE: 2 CPUs, 3 tasks, the classes that order real work (Stop is
@@ -34,7 +33,7 @@ is the window a remote enqueue may hit. `Bucket` is today's ready-bitmap
 bucket of a fair task, which the direct-switch rule of today reads
 (DirectRule = "bucket", ipc_direct::allowed); the class walk's query is
 DirectRule = "walk" (`would_pick`). A task woken while still current on its
-CPU (blocked, not yet switched out) is not modelled: the code's wake waits for
+CPU (blocked, not switched out yet) is not modelled: the code's wake waits for
 the switch-out (`on_cpu`). NumOps bounds the actions that change the workload.
 Mutant selects one injected defect; every sched_dispatch_mut_*.cfg must be
 rejected for the invariant named on its `expect:` line.
@@ -68,7 +67,7 @@ VARIABLES
     class,    \* task -> its class (the SC's)
     st,       \* task -> "ready", "run", "blocked"
     inq,      \* <<cpu, class>> -> the tasks queued there
-    queued,   \* task -> the K-C12 flag
+    queued,   \* task -> the queued flag
     thr,      \* task -> its class throttles it
     cur,      \* cpu -> the current task, 0 = idle
     nr,       \* cpu -> need_resched
@@ -137,7 +136,7 @@ Schedule(c) ==
     /\ pc' = [pc EXCEPT ![c] = "picked"]
     /\ UNCHANGED <<class, st, thr, cur, ops>>
 
-\* The outgoing task goes back to its queue if it still runs (K-C26).
+\* The outgoing task goes back to its queue if it still runs.
 Switch(c) ==
     /\ pc[c] = "picked"
     /\ LET old == cur[c]

@@ -743,9 +743,9 @@ choice
     default X86_CET_SHSTK_PROBE
     help
       CPUID.(7,0):ECX[7]: a hardware return-address stack (the x86 twin of
-      aarch64 PAuth return signing). Not enabled yet. Exported to ring 3 as
+      aarch64 PAuth return signing). Nothing enables it. Exported to ring 3 as
       HWCAP_X86_CET_SHSTK in the vDSO hwcap word (azos_libsys::vdso_hwcap), set only once the kernel
-      sets CR4.CET (it does not yet, so the bit reads 0). Cost when
+      sets CR4.CET (it leaves CR4.CET clear, so the bit reads 0). Cost when
       used: one shadow-stack page set per task and the CET XSAVES state.
       Needs X86_XSAVES.
       n: the fallback always. probe: the CPUID probe picks. require: the

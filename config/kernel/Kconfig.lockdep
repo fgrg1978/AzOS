@@ -204,7 +204,6 @@ config LOCKDEP_RT_CROSS_CPU
       Owner rule F7 (until proxy execution): real-time tasks on different
       CPUs should share only a SpinLock. A Mutex whose
       holder and contender are both real-time (base priority below
-      RT_PRIORITY_THRESHOLD) on different CPUs is noted. Report-only (owner
-      decision 10-10): the note is printed and counted (the ktest summary's
+      RT_PRIORITY_THRESHOLD) on different CPUs is noted. Report-only: the note is printed and counted (the ktest summary's
       rt-cross-cpu=), and fails no test. One word per sleeping lock and a
       check on its contended path only. Off, not compiled.

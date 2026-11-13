@@ -1,7 +1,7 @@
 ------------------------------- MODULE qsbr -------------------------------
 (*
 Quiescent-state-based reclamation (crates/core/sync/src/qsbr.rs, qsbr_core.rs,
-qsbr_nohz.rs; rfcs/c2-one-dispatch-design.md 4.4, C2-14): one published object,
+qsbr_nohz.rs): one published object,
 readers (preempt-off sections on a CPU in the kernel), the per-CPU `eqs` word
 (odd = in the kernel, even = user mode on a real-time CPU, or idle) and `qs`
 word (the grace-period sequence at the CPU's last return to user mode), a
@@ -35,8 +35,8 @@ reader is open there; a real-time CPU is never kicked (it needs none: its user
 mode is an EQS). Wrap of the u64 counters, stall detection, offline CPUs,
 hotplug, `cpu_stop`, lockdep and several callbacks are not modelled. A grace
 period never waits for the CPU it runs on, which is sound only because
-synchronize_rcu may sleep and so is never inside a read section. D9 (every CPU
-in the real-time set, so the callback task falls back to CPU 0) is the case
+synchronize_rcu may sleep and so is never inside a read section. The case of every CPU
+in the real-time set, where the callback task falls back to CPU 0, is the one
 NoCallbackOnRt excludes by ASSUME: it is answered by a decision record at boot
 (Rule::RcuCallbackCpu), not by this model. NumOps bounds the CPU transitions
 that move `eqs` (and OtherGp), which keeps the counters finite. Mutant selects

@@ -100,13 +100,13 @@ choice
         bool "Computers: Desktop (workstation, laptop, mini-PC)"
         help
           USE desktop on HWCLASS desktop, RT soft, hardened, demand paging;
-          VIRT hosted on x86_64 and split on aarch64.
+          VIRT hosted on x86_64 and aarch64.
 
     config PRESET_SERVER
         bool "Computers: Server (rack server, cloud node, NAS)"
         help
           USE server on HWCLASS server (the Fleet cap tables), RT none,
-          hardened; VIRT hosted on x86_64 and split on aarch64.
+          hardened; VIRT hosted on x86_64 and aarch64.
 
     config PRESET_MICROVM
         bool "Computers: MicroVM (a guest of a hypervisor, virtio devices only)"

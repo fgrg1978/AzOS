@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # config/axes/Kconfig.libc — The C library (relibc)
 #
-# relibc is the porting layer for C code (plan decision D12), built outside the
+# relibc is the porting layer for C code built outside the
 # kernel: this symbol only decides whether `make relibc` builds it, for the ISA
 # of the configuration it is read from (one .config is one ISA; the Makefile reads
 # each ISA's own: RV_USER_KCONFIG, AARCH64_USER_KCONFIG, X86_64_KCONFIG).
@@ -24,5 +24,5 @@ config RELIBC
       Off by default, and not on a small board (HWCLASS_EMBEDDED): relibc
       brings a heap allocator, threads and a per-process descriptor table, none
       of which a board of that class has room for. The programs are not on a
-      volume image yet: the kernel runs an image only when a seccomp row binds
+      volume image: the kernel runs an image only when a seccomp row binds
       its digest, and these have none.

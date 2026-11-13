@@ -11,7 +11,7 @@ config DRV_DISPLAY_HDMI
       Kernel feature `hdmi` (crates/drivers/display). Fixed resolution
       (HDMI_WIDTH/HDMI_HEIGHT, "Platform / Board"), no EDID, solid-colour
       output only. Never validated on hardware: QEMU has no model of this
-      peripheral, and the PHY calibration is placeholder data, so expect
+      peripheral, and the PHY calibration values come from no hardware, so expect
       no signal on a real monitor. The gate builds it ("hdmi" row); no
       row boots it.
 

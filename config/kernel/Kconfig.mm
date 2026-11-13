@@ -353,8 +353,8 @@ config MM_THP_RESV
       level-0 table is replaced by one level-1 leaf: one TLB entry for
       2 MiB and a walk one level shorter. Whatever cuts the block first
       (munmap or mprotect of a part, a fork, the task's exit, an allocator
-      that runs dry) breaks the reservation, and the frames not yet handed
-      out go back to the allocator; a promoted leaf is split back into
+      that runs dry) breaks the reservation, and the frames not handed
+      out yet go back to the allocator; a promoted leaf is split back into
       4 KiB pages before a part of it is unmapped or re-protected, or the
       space is forked (crates/core/mm/src/vmm.rs).
 

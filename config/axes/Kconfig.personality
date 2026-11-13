@@ -22,7 +22,7 @@ config LINUX_DRIVERS
     default n
     depends on !HWCLASS_EMBEDDED
     help
-      Implemented up to stage L0b: the module loader and the
+      Implemented: the module loader and an
       empty server. On its own it fails the build; it builds only with
       LX_SERVER_SKELETON (below).
 
@@ -379,7 +379,7 @@ config LINUX_ABI
       memory, capabilities and descriptors); signals inside the compartment (kill,
       tgkill, sigaction, sigprocmask, sigreturn, SIGCHLD, SIGPIPE, console
       ^C), mprotect (read/write exactly; adding PROT_EXEC is refused), and
-      console input for the shell's foreground job. Not yet: posix_spawn's
+      console input for the shell's foreground job. Not supported: posix_spawn's
       CLONE_VM | CLONE_VFORK child with a stack, requeue and
       priority-inheritance futexes.
 

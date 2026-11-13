@@ -382,7 +382,7 @@ config NET_PACKET_SOCKETS
     default 2
     help
       crates/net/stack/src/socket.rs, PACKET_SOCKETS: how many AF_PACKET
-      sockets can exist at once, kernel-owned only for now (a gPTP or LLDP
+      sockets can exist at once, kernel-owned only (a gPTP or LLDP
       service). Each owns a receive ring of NET_PACKET_RX_SLOTS frames;
       0 refuses the socket type (the receive pass then costs one relaxed
       load per frame for it).

@@ -865,7 +865,7 @@ config SCHED_REAP_EVENT
     bool "Event-driven reaper: visit only the slots a waker stamped"
     default n
     help
-      The K-C25 reaper (`reap_stamped_sleepers`) visits only the slots a
+      The sleeper reaper (`reap_stamped_sleepers`) visits only the slots a
       waker stamped while they were still switching away
       (`scheduler::reap_pending`), not every slot on every tick. With
       `ipc-census` the sweep still runs behind it and counts what it had

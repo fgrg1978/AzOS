@@ -22,7 +22,7 @@
 # MAX_MEMOBJS to its maximum, 256: 32 MiB of guest RAM at a 4 KiB granule
 # (at 876 B of static RAM per slot, 219 KiB for the table). A guest that
 # needs more than the table can describe needs a memory object that holds
-# more pages, which is not built yet.
+# more pages than MAX_MEMOBJ_PAGES allows.
 #
 # Nothing below is asked unless VIRT is not none; the integers are always
 # present so the limits crate and the host tests see the same constants.
