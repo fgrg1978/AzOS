@@ -34,29 +34,54 @@ fn pledge_call(mask: u64) -> i64 {
     sys_invoke(SELF, PLEDGE_REGS, mask, 0, 0, 0, &mut out)
 }
 
-/// Make a fresh task the calling one, in the Domain `dom` (`None`: in none).
-fn task_in(slot: usize, dom: Option<Key>) -> u32 {
-    let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
-    ipc_task_pool::shim_bind(tid, slot);
-    azos_ipc::cap_store::reset(tid);
-    azos_sched::set_current_task_tid(tid);
-    azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
-    match dom {
-        Some(k) => azos_sched::shim_bind_domain(tid, k),
-        None => azos_sched::shim_unbind_domains(),
-    }
-    tid
+/// The tasks and Domains a test made, ended in reverse order when it ends, so
+/// a failed assertion leaves no Domain slot behind.
+#[derive(Default)]
+struct Scene {
+    tids: Vec<u32>,
+    doms: Vec<Key>,
 }
 
-fn done(tids: &[u32], doms: &[Key]) {
-    azos_sched::set_current_task_tid(0);
-    azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
-    azos_sched::shim_unbind_domains();
-    for &t in tids {
-        azos_ipc::cap_store::reset(t);
+impl Scene {
+    fn root(&mut self) -> Key {
+        let k = domain::create().expect("a free Domain slot");
+        self.doms.push(k);
+        k
     }
-    for &k in doms.iter().rev() {
-        domain::leave(k);
+
+    fn child(&mut self, parent: Key) -> Key {
+        let k = domain::create_child(parent).expect("a free Domain slot");
+        self.doms.push(k);
+        k
+    }
+
+    /// Make a fresh task the calling one, in the Domain `dom` (`None`: in none).
+    fn task_in(&mut self, slot: usize, dom: Option<Key>) -> u32 {
+        let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
+        self.tids.push(tid);
+        ipc_task_pool::shim_bind(tid, slot);
+        azos_ipc::cap_store::reset(tid);
+        azos_sched::set_current_task_tid(tid);
+        azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
+        match dom {
+            Some(k) => azos_sched::shim_bind_domain(tid, k),
+            None => azos_sched::shim_unbind_domains(),
+        }
+        tid
+    }
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        azos_sched::set_current_task_tid(0);
+        azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
+        azos_sched::shim_unbind_domains();
+        for &t in &self.tids {
+            azos_ipc::cap_store::reset(t);
+        }
+        for &k in self.doms.iter().rev() {
+            domain::leave(k);
+        }
     }
 }
 
@@ -68,8 +93,9 @@ const STEADY: u32 = pledge_case(CASE_BLOCK_WAKE) | pledge_class(CLASS_NET) | ple
 #[test]
 fn a_task_narrows_its_domain_and_never_widens() {
     let _g = serial();
-    let d = domain::create().unwrap();
-    let t = task_in(SLOT_A, Some(d));
+    let mut sc = Scene::default();
+    let d = sc.root();
+    sc.task_in(SLOT_A, Some(d));
     assert_eq!(pledge_call(u64::from(STEADY)), i64::from(STEADY | PLEDGE_ALWAYS), "the mask now in force, exit kept");
     assert_eq!(pledge_call(u64::from(STEADY | pledge_case(CASE_AUTHORITY))), Status::Denied.to_syscall_ret(), "wider: refused");
     assert_eq!(pledge_call(u64::from(STEADY)), i64::from(STEADY | PLEDGE_ALWAYS), "and nothing changed");
@@ -77,7 +103,6 @@ fn a_task_narrows_its_domain_and_never_widens() {
     assert_eq!(pledge_call(u64::from(STEADY)), Status::Denied.to_syscall_ret(), "and the class it dropped is gone for good");
     assert_eq!(pledge_call(1 << 30), Status::Invalid.to_syscall_ret(), "a bit that names nothing");
     assert_eq!(pledge_call(1 << 32), Status::Invalid.to_syscall_ret(), "a word past 32 bits");
-    done(&[t], &[d]);
 }
 
 /// **The mask is the Domain's, not the thread's:** another task of the Domain is
@@ -86,31 +111,31 @@ fn a_task_narrows_its_domain_and_never_widens() {
 #[test]
 fn the_mask_binds_every_thread_and_the_children_of_the_domain() {
     let _g = serial();
-    let d = domain::create().unwrap();
-    let other = domain::create().unwrap();
-    let t1 = task_in(SLOT_A, Some(d));
+    let mut sc = Scene::default();
+    let d = sc.root();
+    let other = sc.root();
+    sc.task_in(SLOT_A, Some(d));
     assert_eq!(pledge_call(u64::from(STEADY)), i64::from(STEADY | PLEDGE_ALWAYS));
     // A second thread of the Domain.
-    let t2 = task_in(SLOT_B, Some(d));
+    sc.task_in(SLOT_B, Some(d));
     assert_eq!(pledge_call(u64::from(PLEDGE_ALL)), Status::Denied.to_syscall_ret(), "the thread finds the Domain narrowed");
     // A Domain created beneath it now.
-    let child = domain::create_child(d).unwrap();
-    let t3 = task_in(SLOT_A, Some(child));
+    let child = sc.child(d);
+    sc.task_in(SLOT_A, Some(child));
     assert_eq!(pledge_call(u64::from(STEADY | pledge_case(CASE_AUTHORITY))), Status::Denied.to_syscall_ret(), "the child begins narrowed");
     assert_eq!(pledge_call(u64::from(pledge_class(CLASS_NET))), i64::from(pledge_class(CLASS_NET) | PLEDGE_ALWAYS));
     // An unrelated Domain is whole.
-    let t4 = task_in(SLOT_B, Some(other));
+    sc.task_in(SLOT_B, Some(other));
     assert_eq!(pledge_call(u64::from(PLEDGE_ALL)), i64::from(PLEDGE_ALL));
-    done(&[t1, t2, t3, t4], &[d, other, child]);
 }
 
 /// **A caller in no Domain has nothing to narrow:** `Invalid`.
 #[test]
 fn a_task_in_no_domain_has_nothing_to_narrow() {
     let _g = serial();
-    let t = task_in(SLOT_A, None);
+    let mut sc = Scene::default();
+    sc.task_in(SLOT_A, None);
     assert_eq!(pledge_call(u64::from(STEADY)), Status::Invalid.to_syscall_ret());
-    done(&[t], &[]);
 }
 
 /// **The op is of the `Domain` kind, class admin**, so an image profile that
@@ -119,9 +144,10 @@ fn a_task_in_no_domain_has_nothing_to_narrow() {
 #[test]
 fn an_image_that_does_not_list_the_class_is_killed() {
     let _g = serial();
+    let mut sc = Scene::default();
     assert_eq!((op_kind(DOMAIN_PLEDGE), op_class(DOMAIN_PLEDGE)), (CapKind::Domain as u8, CLASS_ADMIN));
-    let d = domain::create().unwrap();
-    let t = task_in(SLOT_A, Some(d));
+    let d = sc.root();
+    sc.task_in(SLOT_A, Some(d));
     let mut f = SyscallFilter::disabled();
     f.enabled = true;
     f.allow_op(op(CapKind::Domain, CLASS_READ, 1));
@@ -136,7 +162,6 @@ fn an_image_that_does_not_list_the_class_is_killed() {
     f.allow_op(DOMAIN_PLEDGE);
     azos_sched::scheduler::set_current_syscall_filter(f);
     assert_eq!(pledge_call(u64::from(STEADY)), i64::from(STEADY | PLEDGE_ALWAYS));
-    done(&[t], &[d]);
 }
 
 // ── The ring: one trap, many entries ───────────────────────────────────────
@@ -213,8 +238,9 @@ mod ring {
     #[test]
     fn a_ring_entry_is_judged_by_its_domains_mask() {
         let _g = serial();
-        let d = domain::create().unwrap();
-        let t = task_in(SLOT_A, Some(d));
+        let mut sc = Scene::default();
+        let d = sc.root();
+        let t = sc.task_in(SLOT_A, Some(d));
         let (id, ring) = ring_of(t);
         let all = |op| unsafe { submit(id, ring, sqe(op)) };
 
@@ -260,7 +286,6 @@ mod ring {
         }
 
         io::io_ring_release_all(t);
-        done(&[t], &[d]);
     }
 
     /// **The Domain judged is the ring OWNER's, not the task that runs the
@@ -273,23 +298,23 @@ mod ring {
     #[test]
     fn the_owners_mask_binds_an_entry_another_task_runs() {
         let _g = serial();
-        let d = domain::create().unwrap();
-        let whole = domain::create().unwrap();
-        let owner = task_in(SLOT_A, Some(d));
+        let mut sc = Scene::default();
+        let d = sc.root();
+        let whole = sc.root();
+        let owner = sc.task_in(SLOT_A, Some(d));
         let (id, ring) = ring_of(owner);
         let keep = pledge_class(CLASS_READ);
         assert_eq!(pledge_call(u64::from(keep)), i64::from(keep | PLEDGE_ALWAYS));
         // The owner's profile as the poller reads it (`task_syscall_verdict`).
         azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
         // Another task, of a whole Domain, runs the pass.
-        let runner = task_in(SLOT_C, Some(whole));
+        let runner = sc.task_in(SLOT_C, Some(whole));
         let c = unsafe { submit(id, ring, sqe(OP_NET_SEND)) };
         assert!(refused(c), "the pass of another task ran an entry the owner's Domain gave up: {:?}", (c.result, c.flags));
         assert_eq!(receipts(runner).len(), 0, "the runner's Domain was judged");
         assert_eq!(receipts(owner).len(), 1, "the receipt names the ring's owner, not the task that ran the pass");
         azos_sched::scheduler::shim_set_task_filter(owner, None);
         io::io_ring_release_all(owner);
-        done(&[owner, runner], &[d, whole]);
     }
 
     /// **Seccomp answers first and keeps its own errno:** an owner whose profile
@@ -298,8 +323,9 @@ mod ring {
     #[test]
     fn seccomp_is_asked_before_the_mask() {
         let _g = serial();
-        let d = domain::create().unwrap();
-        let t = task_in(SLOT_A, Some(d));
+        let mut sc = Scene::default();
+        let d = sc.root();
+        let t = sc.task_in(SLOT_A, Some(d));
         let (id, ring) = ring_of(t);
         assert_eq!(pledge_call(u64::from(pledge_class(CLASS_READ))), i64::from(pledge_class(CLASS_READ) | PLEDGE_ALWAYS));
         let mut f = SyscallFilter::disabled();
@@ -310,7 +336,6 @@ mod ring {
         assert_eq!((c.result, c.flags), (IO_ERR_SECCOMP, CQE_F_REFUSED));
         assert!(receipts(t).is_empty(), "the mask judged an entry seccomp had already refused");
         io::io_ring_release_all(t);
-        done(&[t], &[d]);
     }
 }
 

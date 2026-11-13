@@ -45,8 +45,17 @@ pub struct SerialGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Drop for SerialGuard {
     fn drop(&mut self) {
+        let live = live_domains();
         azos_sched::shim_serial_leave();
+        if !std::thread::panicking() {
+            assert_eq!(live, 0, "a test left {live} Domain(s) live: the table is shared, so later tests run short of slots");
+        }
     }
+}
+
+/// How many Domain slots are in use now.
+pub fn live_domains() -> usize {
+    (0..azos_sched::domain::DOMAINS_MAX).filter(|&i| azos_sched::domain::slot_entries(i).is_some()).count()
 }
 
 /// The reset half of [`serial`], without the lock.
@@ -253,4 +262,23 @@ pub mod sensor_rig {
             }
         });
     }
+}
+
+/// **The guard fails a test that leaves a Domain live.** One test makes a
+/// Domain and ends it: the count is 1 and then 0; the guard's own check, run
+/// with the Domain still live, is the failure the suite would report.
+///
+/// **Canary.** Make `live_domains` return 0: the first assertion fails.
+#[test]
+fn the_serial_guard_counts_the_domains_a_test_leaves_live() {
+    let _g = serial();
+    let k = azos_sched::domain::create().expect("a free Domain slot");
+    assert_eq!(live_domains(), 1, "a made Domain is not counted");
+    let left = std::panic::catch_unwind(|| {
+        let live = live_domains();
+        assert_eq!(live, 0, "a test left {live} Domain(s) live");
+    });
+    assert!(left.is_err(), "the guard's check passed with a Domain live");
+    azos_sched::domain::leave(k);
+    assert_eq!(live_domains(), 0);
 }

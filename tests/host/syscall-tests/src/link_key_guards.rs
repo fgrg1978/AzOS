@@ -115,14 +115,31 @@ fn an_absent_key_or_no_hook_is_not_ready() {
 
 // ── The node identity (DICE-ID): `Server::node_key` ─────────────────────────
 
-/// Put a task in a fresh Domain measured as `m` (all zeros: not measured);
-/// the task's tid.
-fn task_in_domain(m: [u8; 32]) -> u32 {
-    let tid = fresh_tid();
-    let key = azos_sched::domain::create().expect("a free Domain slot");
-    azos_sched::domain::set_measurement(key, m);
-    azos_sched::shim_bind_domain(tid, key);
-    tid
+/// The Domains a test made, ended in reverse order (and no task left in one)
+/// when it ends, so a failed assertion leaves no Domain slot behind.
+#[derive(Default)]
+struct Doms(Vec<azos_sched::domain::Key>);
+
+impl Drop for Doms {
+    fn drop(&mut self) {
+        azos_sched::shim_unbind_domains();
+        for &k in self.0.iter().rev() {
+            azos_sched::domain::leave(k);
+        }
+    }
+}
+
+impl Doms {
+    /// Put a task in a fresh Domain measured as `m` (all zeros: not measured);
+    /// the task's tid.
+    fn task_in_domain(&mut self, m: [u8; 32]) -> u32 {
+        let tid = fresh_tid();
+        let key = azos_sched::domain::create().expect("a free Domain slot");
+        self.0.push(key);
+        azos_sched::domain::set_measurement(key, m);
+        azos_sched::shim_bind_domain(tid, key);
+        tid
+    }
 }
 
 fn node_server(tid: u32, rights: CapPerms) -> crate::link_key::Server {
@@ -138,9 +155,10 @@ fn node_server(tid: u32, rights: CapPerms) -> crate::link_key::Server {
 #[test]
 fn node_key_is_the_callers_own_image_identity() {
     let _g = serial();
+    let mut doms = Doms::default();
     crate::link_key::set_link_key_read_hook(ok_hook);
     let (ma, mb) = ([0xA1; 32], [0xB2; 32]);
-    let (ta, tb) = (task_in_domain(ma), task_in_domain(mb));
+    let (ta, tb) = (doms.task_in_domain(ma), doms.task_in_domain(mb));
     let a = node_server(ta, CapPerms::READ).node_key();
     let b = node_server(tb, CapPerms::READ).node_key();
     let want_a = azos_crypto::dice::node_static_key(&TEST_KEY, &ma).unwrap();
@@ -149,7 +167,6 @@ fn node_key_is_the_callers_own_image_identity() {
     assert_ne!(a.value, b.value, "two images shared a node key");
     assert_ne!(a.value, words(&TEST_KEY), "the seed itself crossed");
     assert_eq!(node_server(ta, CapPerms::READ).node_key(), a, "not stable across calls");
-    azos_sched::shim_unbind_domains();
     crate::link_key::__link_key_read_hook_clear_for_tests();
 }
 
@@ -162,13 +179,13 @@ fn node_key_is_the_callers_own_image_identity() {
 fn node_key_without_read_is_refused_before_the_seed_is_read() {
     let _g = serial();
     HOOK_CALLS.store(0, Ordering::SeqCst);
+    let mut doms = Doms::default();
     crate::link_key::set_link_key_read_hook(ok_hook);
-    let t = task_in_domain([0xA1; 32]);
+    let t = doms.task_in_domain([0xA1; 32]);
     for rights in [CapPerms::NONE, CapPerms::WRITE, CapPerms::EXEC, CapPerms::WRITE.union(CapPerms::EXEC)] {
         assert_eq!(node_server(t, rights).node_key(), Out::err(outcome::DENIED), "{rights:?}");
     }
     assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0);
-    azos_sched::shim_unbind_domains();
     crate::link_key::__link_key_read_hook_clear_for_tests();
 }
 
@@ -180,16 +197,16 @@ fn node_key_without_read_is_refused_before_the_seed_is_read() {
 #[test]
 fn node_key_needs_a_measured_domain_and_a_seed() {
     let _g = serial();
+    let mut doms = Doms::default();
     crate::link_key::set_link_key_read_hook(ok_hook);
     assert_eq!(node_server(fresh_tid(), CapPerms::READ).node_key(), Out::err(outcome::NOT_READY), "no Domain");
-    let unmeasured = task_in_domain([0; 32]);
+    let unmeasured = doms.task_in_domain([0; 32]);
     assert_eq!(node_server(unmeasured, CapPerms::READ).node_key(), Out::err(outcome::NOT_READY), "unmeasured");
-    let measured = task_in_domain([0xA1; 32]);
+    let measured = doms.task_in_domain([0xA1; 32]);
     crate::link_key::set_link_key_read_hook(absent_hook);
     assert_eq!(node_server(measured, CapPerms::READ).node_key(), Out::err(outcome::NOT_READY), "no seed");
     crate::link_key::__link_key_read_hook_clear_for_tests();
     assert_eq!(node_server(measured, CapPerms::READ).node_key(), Out::err(outcome::NOT_READY), "no hook");
-    azos_sched::shim_unbind_domains();
 }
 
 // ── The companion's pinned key: `Server::companion_pk` ──────────────────────────────
@@ -250,18 +267,20 @@ const MISSING_PERMS: u32 = 3;
 struct Holder {
     tid: u32,
     ep: u32,
+    _doms: Doms,
 }
 
 impl Holder {
     fn new(perms: CapPerms, ops: u64) -> Holder {
         DENIALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        let tid = task_in_domain([0xA1; 32]);
+        let mut doms = Doms::default();
+        let tid = doms.task_in_domain([0xA1; 32]);
         ipc_task_pool::shim_bind(tid, SLOT);
         azos_ipc::cap_store::reset(tid);
         azos_sched::set_current_task_tid(tid);
         set_cap_deny_typed_recorder(typed_recorder);
         let cap = azos_ipc::endpoint::kernel_endpoint_cap_ops(tid, perms, key::LINK_KEY, 0, ops).expect("grant");
-        Holder { tid, ep: cap.raw().0 }
+        Holder { tid, ep: cap.raw().0, _doms: doms }
     }
 
     fn client(&self) -> LinkKeyClient<&Holder> {
