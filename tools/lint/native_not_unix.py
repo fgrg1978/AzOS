@@ -16,6 +16,13 @@ asks for `--update`.
          errno, no signals" while KILL_SIGNO_MAX or FD_TABLE_LEN exist in the
          tree (they count under `src`, rule doc_claim).
   isize  `pub fn ... -> isize` in libsys: the errno-as-return-value shape.
+  native lines of the native crates, services, tests and kernel (comments
+         stripped; paths that name linux, lxrt, relibc or lx/emul exempt) that
+         spell an errno (`errno` rule: the `Errno` type or an `E*` errno name),
+         a Unix verb (`unix_verb`: mmap, munmap, waitpid, getpid, dup, fork,
+         kill, ioctl, fcntl called or defined, `MAP_ANON_FD`), or a status by
+         its number instead of its `Status` name (`status_lit`: a negative
+         literal other than -1 compared, matched, a match arm or returned).
 
 Usage: native_not_unix.py [--update] [--require-elf] [isa=ELF ...] | --self-test
 Environment: LLVM_BIN (directory of llvm-nm), AZOS_OUT (where the kernels are)."""
@@ -54,6 +61,19 @@ SRC_RULES = {
     "exit_128": r"\b128\s*\+",
 }
 SRC_RE = {k: re.compile(v) for k, v in SRC_RULES.items()}
+NATIVE_ROOTS = ["crates/core", "kernel/src", "micro/src", "userspace/services", "userspace/tests",
+                "userspace/lib", "userspace/bench", "userspace/drivers"]
+NATIVE_EXEMPT = re.compile(r"linux|lxrt|relibc|lx/emul|/vendor/|(?<!/userspace)/tests/|/benches/")
+ERRNO_NAMES = ("PERM|NOENT|SRCH|INTR|IO|BADF|CHILD|AGAIN|NOMEM|ACCES|FAULT|BUSY|EXIST|NODEV|NOTDIR|ISDIR|"
+               "INVAL|MFILE|NOSPC|ROFS|PIPE|NOSYS|NAMETOOLONG|NOTEMPTY|TIMEDOUT|CANCELED|NOTOWNER|CAPKIND|"
+               "CAPPERMS|CAPSTALE|TOPOLOGY|SAFETY|AUTH|REPLAY|OTASIG|ROLLBACK|QUOTA|ABIVERSION|PEERDIED|"
+               "REVOKED|NOSENDERS|MSGFORM|DEADLINE|RTPROXY|EOF|PURGED|ADMIT|WOULDBLOCK|NOTTY|SPIPE|RANGE|DEADLK")
+NATIVE_RULES = {
+    "errno": r"\bErrno\b|\bE(?:" + ERRNO_NAMES + r")\b",
+    "unix_verb": r"\b(?:fn\s+|::)(?:mmap|munmap|waitpid|getpid|dup|fork|kill|ioctl|fcntl)\s*[(<]|\bMAP_ANON_FD\b",
+    "status_lit": r"(?:==|!=|=>|\breturn|\bErr\()\s*-\(?(?!1\b)\d+\b|(?<![\w)\]])-(?!1\b)\d+\s*=>",
+}
+NATIVE_RE = {k: re.compile(v) for k, v in NATIVE_RULES.items()}
 ISIZE_RE = re.compile(r"\bpub\s+(?:unsafe\s+)?(?:extern\s+\"[^\"]*\"\s+)?fn\b[^{;]*?\)\s*->\s*isize\b", re.S)
 
 ISA_ELF = {
@@ -134,6 +154,25 @@ def src_counts(root, crates=CRATES):
 DOC_RE = re.compile(r"[Nn]o file descriptor numbers|no `errno`, no signals")
 DOC_ROOTS = ["ARCHITECTURE.md", "README.md", "Documentation", "sdk"]
 DOC_FACTS = {"KILL_SIGNO_MAX": "crates/core/abi/src", "FD_TABLE_LEN": "crates/core/libsys/src"}
+
+
+def native_counts(root, roots=NATIVE_ROOTS):
+    """{(file, rule): lines} for the errno, Unix-verb and status-literal rules."""
+    out = {}
+    for c in roots:
+        for d, _, files in os.walk(os.path.join(root, c)):
+            for f in sorted(files):
+                p = os.path.join(d, f)
+                rel = os.path.relpath(p, root)
+                if not f.endswith(".rs") or NATIVE_EXEMPT.search("/" + rel.lower()):
+                    continue
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        code = strip_comment(line)
+                        for k, rx in NATIVE_RE.items():
+                            if rx.search(code):
+                                out[(rel, k)] = out.get((rel, k), 0) + 1
+    return out
 
 
 def doc_counts(root, doc_roots=DOC_ROOTS, facts=DOC_FACTS):
@@ -267,6 +306,23 @@ def self_test():
         if isize_count(t) != 2:
             bad.append(f"isize count {isize_count(t)} != 2 (multi-line, unsafe, comment, other return)")
     with tempfile.TemporaryDirectory() as t:
+        for rel, text in {
+            "crates/core/syscall/src/a.rs": "return Errno::EINVAL.to_syscall_ret();\nif r == -11 { }\n=> -1,\n// EBUSY\n",
+            "crates/core/libsys/src/m.rs": "pub fn mmap(a: u64) -> isize { sys::waitpid(1) }\nconst MAP_ANON_FD: u64 = 0;\n",
+            "userspace/services/x/src/main.rs": "let r = Status::Busy.to_syscall_ret();\nfn mmap_region() {}\n",
+            "crates/core/linux-abi/src/lib.rs": "pub const EINVAL: i64 = 22;\nfn mmap(\n",
+            "userspace/services/lxrt/src/main.rs": "Errno::EPERM\n",
+            "userspace/tests/t/src/main.rs": "if rc != -13 { }\nmatch r { -22 => 0, -1 => 1, x => x - 2 }\n",
+            "crates/core/idl/tests/roundtrip.rs": "Errno::EPERM\n",
+        }.items():
+            os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
+            open(os.path.join(t, rel), "w").write(text)
+        n = native_counts(t)
+        want = {("crates/core/syscall/src/a.rs", "errno"): 1, ("crates/core/syscall/src/a.rs", "status_lit"): 1,
+                ("crates/core/libsys/src/m.rs", "unix_verb"): 2, ("userspace/tests/t/src/main.rs", "status_lit"): 2}
+        if n != want:
+            bad.append(f"native lint: {n} != {want}")
+    with tempfile.TemporaryDirectory() as t:
         os.makedirs(os.path.join(t, "crates/core/abi/src"))
         open(os.path.join(t, "crates/core/abi/src/u.rs"), "w").write("pub const KILL_SIGNO_MAX: u64 = 31;\n")
         open(os.path.join(t, "ARCHITECTURE.md"), "w").write("There are no file descriptor numbers here.\nfine\n")
@@ -295,6 +351,7 @@ def main(argv):
     cur_sym, missing = collect_syms(elfs, require)
     cur_src = src_counts(ROOT)
     cur_src.update(doc_counts(ROOT))
+    cur_src.update(native_counts(ROOT))
     cur_isz = isize_count(ROOT)
     if update:
         sym = {k: v for k, v in bsym.items() if k[0] in missing}
