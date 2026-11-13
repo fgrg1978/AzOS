@@ -1620,8 +1620,10 @@ pub const RULES: &[RuleInfo] = &[
     },
     RuleInfo {
         // The subject is the source's `SAFETY_ESTOP` action code (0 the companion's PKT_ESTOP, 2 the
-        // GPIO kill switch, the ring-3 code, 19 an AZES frame, 20 the dead-man); `arming` the latch's
-        // arming after the stop, `reason` that source's detail.
+        // GPIO kill switch, the ring-3 code, 8 the geofence, 12 the RC lost link, 13 the RC kill
+        // switch, 15 a hang, 17 the flight failsafe, 19 an AZES frame, 20 the dead-man); `arming` the
+        // latch's arming after the stop, `reason` that source's detail. A source whose condition
+        // holds over many passes writes one on each new assertion, not each pass.
         name: "estop-restop",
         subject: "source",
         fields: ["arming", "reason", "-"],
