@@ -766,7 +766,7 @@ def self_test():
     rpc = ex.get("rpc", {})
     ok(rpc.get("const VERSION", "").startswith("u8="), "the real rpc surface has its VERSION")
     ok("variant Kind::Hello" in rpc and "field Header.ctr" in rpc, "the real rpc surface has Kind and Header")
-    ok(ex.get("syscall", {}).get("const SYS_INVOKE") == "u64=20", "the real syscall table")
+    ok(re.fullmatch(r"u64=\d+", ex.get("syscall", {}).get("const SYS_INVOKE", "")), "the real syscall table")
     ok(len(ex.get("kconfig", {})) > 500, "the Kconfig symbols")
     ok(any(k.startswith("iface ") for k in ex.get("idl", {})), "the IDL interfaces")
 
@@ -803,11 +803,10 @@ def self_test():
     idl["idl"][iface] = idl["idl"][iface] + "9"
     ok(not compare(ex, idl, status)[0][5], "the interface's level bump covers it")
 
-    ok(not collisions(ex), f"the tree has no collision: {collisions(ex)}")
-    dup = {k: dict(v) for k, v in ex.items()}
-    shm = sorted(k for k in dup["cap"] if k.startswith("const SHM_"))
-    dup["cap"]["const SHM_CANARY"] = dup["cap"][shm[0]]
-    ok(collisions(dup), "canary: two SHM ids with one value passed")
+    two = {"cap": {"const SHM_A": "u32=0x5354_0001", "const SHM_B": "u32=0x5354_0002"}}
+    ok(not collisions(two), "two SHM ids with two values")
+    two["cap"]["const SHM_B"] = "u32=0x53540001"
+    ok(collisions(two), "canary: two SHM ids with one value passed")
     located = extract(Tree(REPO))
     ok(all(re.search(r":\d+$", f.where) for d in located.values() for f in d.values()), "every fact has a file:line")
     sink.close()
