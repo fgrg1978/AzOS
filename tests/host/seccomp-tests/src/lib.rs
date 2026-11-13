@@ -1068,12 +1068,12 @@ mod image_profiles {
         TYPED_MODULES.contains(&id) || id == "targets" || id == "call_error"
     }
     /// Does the typed function `module::name` hand back a handle (a `Cap<T>`,
-    /// or a value that holds one: a `Spawned`, a `Ring`, a `Device`, an
-    /// `IoPorts`, a `NicRings`)? Its holder closes it on drop.
+    /// or a value that holds one: a `Spawned`, a `Ring`, an `IoPorts`, a
+    /// `NicRings`)? Its holder closes it on drop.
     fn typed_returns_cap(module: &str, name: &str) -> bool {
         let ret = typed_return(module, name);
         ret.contains("Cap<")
-            || ["Spawned", "Result<Ring,", "Result<Device,", "Result<IoPorts,", "Result<NicRings,"].iter().any(|h| ret.contains(h))
+            || ["Spawned", "Result<Ring,", "Result<IoPorts,", "Result<NicRings,"].iter().any(|h| ret.contains(h))
     }
     /// The return type of the typed function `module::name`, as written.
     fn typed_return(module: &str, name: &str) -> String {

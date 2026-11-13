@@ -84,7 +84,7 @@ fn find_device() -> Option<(u32, u32)> {
 fn read(
     rng: &mut Rng<Window, Window>,
     port: &sys::Cap<sys::targets::Port>,
-    line: &sys::Cap<sys::targets::Irq>,
+    line: sys::CapRef<'static, sys::targets::Irq>,
     out: &mut [u8; BUF_BYTES],
 ) -> Option<usize> {
     rng.request(BUF_BYTES).ok()?;
@@ -99,7 +99,7 @@ fn read(
         // The device's cause first, so its line is low when the kernel's
         // mask on it is lifted.
         rng.ack_interrupt();
-        let _ = sys::device::irq_ack(line.as_ref());
+        let _ = sys::device::irq_ack(line);
         if let Some(n) = rng.complete() {
             rng.copy_out(&mut out[..n]);
             return Some(n);
@@ -140,7 +140,7 @@ pub extern "C" fn _start() -> ! {
         Err(_) => fail(b"the device did not come up"),
     };
     let port = match sys::port::create() {
-        Ok(p) if sys::device::irq_bind(line.as_ref(), p.as_ref(), IRQ_KEY, None).is_ok() => p,
+        Ok(p) if sys::device::irq_bind(line, p.as_ref(), IRQ_KEY, None).is_ok() => p,
         _ => fail(b"the line did not bind to a port"),
     };
     sys::println(b"[rngdrv] virtio-rng up: queue in a DMA object, line on a port");
@@ -153,7 +153,7 @@ pub extern "C" fn _start() -> ! {
             sys::println(b"[rngdrv] exiting with a request in the device");
             sys::exit(3);
         }
-        let Some(n) = read(&mut rng, &port, &line, &mut buf) else {
+        let Some(n) = read(&mut rng, &port, line, &mut buf) else {
             rng.stop();
             fail(b"no answer from the device")
         };

@@ -1480,7 +1480,7 @@ fn ack_word(line: sys::CapRef<'_, sys::targets::Irq>) -> isize {
 }
 
 /// A looked-up line's handle as a word, or the negative status.
-fn cap_word(c: &Result<sys::Cap<sys::targets::Irq>, sys::call_error::DeviceError>) -> isize {
+fn cap_word(c: &Result<sys::CapRef<'static, sys::targets::Irq>, sys::call_error::DeviceError>) -> isize {
     match c {
         Ok(c) => c.raw() as isize,
         Err(e) => -(e.code() as isize),
@@ -1520,11 +1520,10 @@ fn irq_section() {
     let port = sys::port::create();
     report(b"irq: port_create_typed", port.is_ok(), port_rc(&port));
     let Ok(port) = port else { return };
-    let Ok(irq_cap) = irq_cap else { return };
+    let Ok(irq_line) = irq_cap else { return };
     if va <= 0 {
         return;
     }
-    let irq_line = irq_cap.as_ref();
     let va = va as usize;
     Line::new().s(b"[CAPTEST] irq: device ").s(rtc::NAME).s(b", line ").i(line as isize).flush();
     rtc::quiet(va);
@@ -1601,7 +1600,7 @@ fn absent_line(port: &sys::Cap<sys::targets::Port>) {
     report(b"irq: cap_lookup(Irq, absent line) [granted]", absent_cap.is_ok(), cap_word(&absent_cap));
     let Ok(absent_cap) = absent_cap else { return };
     expect_errno(b"irq: irq_bind(absent line) -> -ENODEV",
-                 sys::device::irq_bind(absent_cap.as_ref(), port.as_ref(), IRQ_KEY, None)
+                 sys::device::irq_bind(absent_cap, port.as_ref(), IRQ_KEY, None)
                      .map_or_else(|e| -(e.code() as isize), |c| c as isize),
                  E_NODEV);
 }

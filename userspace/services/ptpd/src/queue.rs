@@ -105,7 +105,7 @@ impl Queue {
     /// of `slots` frames.
     pub fn open(slots: u32) -> Result<Queue, Unused> {
         let queue = (1..=azos_limits::NET_MAX_INTERFACES as u8)
-            .find_map(|ifx| sys::caps::lookup::<sys::targets::NicQueue>(nq::resource(ifx, 0)).ok())
+            .find_map(|ifx| sys::device::nicq(nq::resource(ifx, 0)).ok())
             .ok_or(Unused::NotGranted)?;
         let bytes = region_bytes(slots);
         let (Some(rx), Some(tx)) = (region(bytes), region(bytes)) else { return Err(Unused::NoMemory) };

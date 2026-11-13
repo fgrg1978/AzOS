@@ -792,8 +792,10 @@ mod devices {
         calls().iter().filter(|c| c.0 == SYS_INVOKE).map(|c| c.1[1]).collect()
     }
 
-    /// A device is looked up by the bus's handle as a `Cap<Mmio>`; its window
-    /// maps by that handle on the caller's Domain; a refusal is named.
+    /// A device is looked up by the bus's handle as a view of its grant; its
+    /// window maps by that handle on the caller's Domain; a refusal is named;
+    /// letting the device go closes nothing (the grant is the task's for its
+    /// life).
     #[test]
     fn a_device_maps_its_window_by_the_bus_handle() {
         let dw = word::<targets::Mmio>(4);
@@ -806,8 +808,24 @@ mod devices {
         assert_eq!(c[0], (SYS_CAP_INFO, [0, CAP_INFO_LOOKUP, targets::Mmio::TYPE.raw() as u64, 0x21, 0, 0]));
         assert_eq!(c[1].1, [DOMAIN_SELF.as_raw() as u64, DOMAIN_MMIO_MAP as u64, 0x21, CapPerms::READ.bits() as u64, 0, 0]);
         assert_eq!(c[2].1[3], CapPerms::RW.bits() as u64);
+        assert_eq!(dev.cap().raw(), dw);
         drop(dev);
-        assert_eq!(closed(), vec![dw]);
+        assert!(closed().is_empty(), "a grant is not closed");
+    }
+
+    /// A line and a NIC queue are looked up by type and resource as views of
+    /// their grants: nothing closes them.
+    #[test]
+    fn a_line_and_a_queue_are_views_of_their_grants() {
+        let (lw, qw) = (word::<targets::Irq>(2), word::<targets::NicQueue>(3));
+        kernel(&[lw as isize, qw as isize, -(Status::NotFound as isize)]);
+        assert_eq!(device::irq(33).map(|l| l.raw()), Ok(lw));
+        assert_eq!(device::nicq(0x0100).map(|q| q.raw()), Ok(qw));
+        assert_eq!(device::irq(34).err(), Some(DeviceError::NotFound));
+        let c = calls();
+        assert_eq!(c[0], (SYS_CAP_INFO, [0, CAP_INFO_LOOKUP, targets::Irq::TYPE.raw() as u64, 33, 0, 0]));
+        assert_eq!(c[1].1[2], targets::NicQueue::TYPE.raw() as u64);
+        assert!(closed().is_empty());
     }
 
     /// A line binds to a port on the port, by the line's handle, the key and
@@ -890,7 +908,7 @@ mod devices {
 
     /// A NIC queue attaches on two mapped rings whose geometry the kernel
     /// wrote, answers the MAC, the frame size and the stamp, kicks on the
-    /// queue, and is detached before its rings and queue are closed.
+    /// queue, and is detached before its rings close; the queue's grant stays.
     #[test]
     fn a_nic_queue_runs_on_its_rings_and_detaches_on_drop() {
         let (mut rx, mut tx) = (Box::new(Region([0; 1024])), Box::new(Region([0; 1024])));
@@ -898,7 +916,7 @@ mod devices {
         for at in [rx_at, tx_at] {
             SpscBytes { base: at, cap: 4, slot_bytes: 128 }.init();
         }
-        let q = Cap::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();
+        let q = CapRef::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();
         let (rw, tw) = (word::<targets::Shm>(2), word::<targets::Shm>(3));
         let (r, t) = (Cap::<targets::Shm>::from_raw(rw).unwrap(), Cap::<targets::Shm>::from_raw(tw).unwrap());
         kernel(&[rx_at as isize, tx_at as isize, 0, 3, -(Status::Busy as isize), 0]);
@@ -914,18 +932,18 @@ mod devices {
         assert_eq!(c[0], (SYS_MO_MAP, [rw as u64, 0, 0, 0, 0, 0]));
         assert_eq!(c[2].1, [word::<targets::NicQueue>(1) as u64, QUEUE_NICQ_ATTACH as u64, rw as u64, tw as u64, 0, 0]);
         assert_eq!(c[5].1[1], QUEUE_NICQ_DETACH as u64);
-        assert_eq!(closed(), vec![word::<targets::NicQueue>(1), rw, tw], "detached, then the queue and its rings closed");
+        assert_eq!(closed(), vec![rw, tw], "detached, then its rings closed, and the queue's grant kept");
     }
 
-    /// A refused attach closes the regions and the queue and detaches
-    /// nothing; a capability refusal is named.
+    /// A refused attach closes the regions, keeps the queue's grant and
+    /// detaches nothing; a capability refusal is named.
     #[test]
     fn a_refused_attach_gives_everything_back() {
-        let q = Cap::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();
+        let q = CapRef::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();
         let (r, t) = (Cap::<targets::Shm>::from_raw(word::<targets::Shm>(2)).unwrap(), Cap::<targets::Shm>::from_raw(word::<targets::Shm>(3)).unwrap());
         kernel(&[0x1000, 0x2000, -(Status::CapPerms as isize)]);
         assert_eq!(device::nicq_attach(q, r, t, 4096).err(), Some(DeviceError::Cap(CapError::MissingPerms)));
         assert_eq!(ops(), vec![QUEUE_NICQ_ATTACH as u64]);
-        assert_eq!(closed().len(), 3);
+        assert_eq!(closed().len(), 2);
     }
 }

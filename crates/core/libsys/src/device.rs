@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Devices, typed: a device of the hardware bus and its register window
-//! (`Cap<Mmio>`), its interrupt line on a port (`Cap<Irq>`), the memory it may
-//! reach ([`DmaMapping`], unmapped on drop), a range of I/O ports
-//! ([`IoPorts`], closed on drop) and a NIC queue run on two rings
-//! ([`NicRings`], given back to the stack on drop).
+//! ([`Device`]), its interrupt line on a port, the memory it may reach
+//! ([`DmaMapping`], unmapped on drop), a range of I/O ports ([`IoPorts`],
+//! closed on drop) and a NIC queue run on two rings ([`NicRings`], given back
+//! to the stack on drop).
+//!
+//! A device, a line and a NIC queue are grants of the task's topology row,
+//! held for the task's life: a close would end them for good. Their handles
+//! are `CapRef<'static, T>` views with no drop, so letting one go costs
+//! nothing and leaves the grant in place.
 //!
 //! Every trap is a free function here, so a program's syscall row can be
 //! derived from its `sys::device::NAME(..)` calls (`tests/host/seccomp-tests`).
@@ -31,15 +36,15 @@ use super::{invoke, syscall2, syscall4};
 /// `devices/`), which `DOMAIN_MMIO_MAP` takes.
 #[derive(Debug)]
 pub struct Device {
-    cap: Cap<Mmio>,
+    cap: CapRef<'static, Mmio>,
     handle: u32,
 }
 
 impl Device {
     /// The capability.
     #[inline(always)]
-    pub fn cap(&self) -> CapRef<'_, Mmio> {
-        self.cap.as_ref()
+    pub fn cap(&self) -> CapRef<'static, Mmio> {
+        self.cap
     }
 
     /// The bus's handle.
@@ -172,12 +177,11 @@ impl IoPorts {
 
 /// A NIC queue taken from the kernel's stack and run on two rings
 /// ([`nicq_attach`]). Dropping it gives the queue back to the stack
-/// (`QUEUE_NICQ_DETACH`) and releases both rings.
+/// (`QUEUE_NICQ_DETACH`) and releases both rings; the queue's grant stays.
 #[derive(Debug)]
 pub struct NicRings {
-    // Field order is drop order: the queue is detached (in `drop`) and closed
-    // before its rings go.
-    queue: Cap<NicQueue>,
+    // The queue is detached (in `drop`) before the ring regions close.
+    queue: CapRef<'static, NicQueue>,
     _rx: Cap<Shm>,
     _tx: Cap<Shm>,
     rx: SpscBytes,
@@ -190,8 +194,8 @@ pub struct NicRings {
 impl NicRings {
     /// The queue's capability, for [`nicq_kick`].
     #[inline(always)]
-    pub fn queue(&self) -> CapRef<'_, NicQueue> {
-        self.queue.as_ref()
+    pub fn queue(&self) -> CapRef<'static, NicQueue> {
+        self.queue
     }
 
     /// The receive ring: the kernel fills it with frames and completions.
@@ -237,14 +241,21 @@ impl Drop for NicRings {
 /// row grants it: `NotFound` otherwise.
 #[inline(always)]
 pub fn open(handle: u32) -> Result<Device, DeviceError> {
-    Ok(Device { cap: lookup::<Mmio>(handle)?, handle })
+    Ok(Device { cap: view_of::<Mmio>(handle)?, handle })
 }
 
 /// The interrupt line `line`, if this task's row grants it: `NotFound`
 /// otherwise.
 #[inline(always)]
-pub fn irq(line: u32) -> Result<Cap<Irq>, DeviceError> {
-    lookup::<Irq>(line)
+pub fn irq(line: u32) -> Result<CapRef<'static, Irq>, DeviceError> {
+    view_of::<Irq>(line)
+}
+
+/// The NIC queue `resource` (`azos_abi::nic_queue::resource`), if this
+/// task's row grants it: `NotFound` otherwise.
+#[inline(always)]
+pub fn nicq(resource: u32) -> Result<CapRef<'static, NicQueue>, DeviceError> {
+    view_of::<NicQueue>(resource)
 }
 
 /// Map the register window of `dev` into this task, writable when `access`
@@ -340,7 +351,8 @@ fn unmap_word(device: CapRef<'_, Mmio>, region: CapRef<'_, Shm>) -> isize {
 #[inline(always)]
 pub fn ioport_open(first: u16, count: u16) -> Result<IoPorts, DeviceError> {
     let range = ioport_range(first as u32, count as u32).ok_or(DeviceError::Invalid)?;
-    let cap = lookup::<targets::IoPorts>(range)?;
+    // SAFETY: the word a lookup of this type answered, never 0.
+    let cap: Cap<targets::IoPorts> = unsafe { Cap::from_raw_unchecked(lookup_word::<targets::IoPorts>(range)?) };
     if let Err(e) = ioport_enable(cap.as_ref()) {
         // The word is the row's grant, shared by every thread of the task: a
         // close would take the range back from the threads that opened it.
@@ -374,7 +386,7 @@ pub fn ioport_close(ports: IoPorts) -> Result<(), DeviceError> {
 /// `Unsupported` without Kconfig `NET_NIC_QUEUES`. A region that does not map
 /// answers its refusal in this family.
 #[inline(always)]
-pub fn nicq_attach(queue: Cap<NicQueue>, rx: Cap<Shm>, tx: Cap<Shm>, bytes: usize) -> Result<NicRings, DeviceError> {
+pub fn nicq_attach(queue: CapRef<'static, NicQueue>, rx: Cap<Shm>, tx: Cap<Shm>, bytes: usize) -> Result<NicRings, DeviceError> {
     let rx_at = map(&rx)?;
     let tx_at = map(&tx)?;
     let r = match invoke(queue.raw(), QUEUE_NICQ_ATTACH, [rx.raw() as u64, tx.raw() as u64, 0, 0]) {
@@ -417,12 +429,20 @@ fn map(region: &Cap<Shm>) -> Result<usize, DeviceError> {
     }
 }
 
+/// The word of the `T` grant on `resource` in this task's table.
 #[inline(always)]
-fn lookup<T: CapTarget>(resource: u32) -> Result<Cap<T>, DeviceError> {
+fn lookup_word<T: CapTarget>(resource: u32) -> Result<u32, DeviceError> {
     match unsafe { syscall4(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, T::TYPE.raw() as u64, resource as u64) } {
-        r if r > 0 => Ok(unsafe { Cap::from_raw_unchecked(r as u32) }),
+        r if r > 0 => Ok(r as u32),
         r => Err(device_error(r)),
     }
+}
+
+/// A view of the `T` grant on `resource`, held for the task's life.
+#[inline(always)]
+fn view_of<T: CapTarget>(resource: u32) -> Result<CapRef<'static, T>, DeviceError> {
+    let w = lookup_word::<T>(resource)?;
+    CapRef::from_raw(w).ok_or(DeviceError::Cap(azos_abi::cap::CapError::WrongKind))
 }
 
 #[inline(always)]
