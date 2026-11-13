@@ -104,8 +104,8 @@ fn seq_stops_when_the_reader_goes_away() {
         fn stat(&mut self, p: &[u8]) -> Result<Stat, Error> { self.0.stat(p) }
         fn readdir(&mut self, p: &[u8], i: u32, n: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error> { self.0.readdir(p, i, n) }
         fn open(&mut self, p: &[u8], m: Open) -> Result<usize, Error> { self.0.open(p, m) }
-        fn read(&mut self, f: usize, b: &mut [u8]) -> Result<usize, Error> { Host::read(&mut self.0, f, b) }
-        fn write(&mut self, f: usize, b: &[u8]) -> Result<usize, Error> { self.0.write(f, b) }
+        fn read(&mut self, f: &usize, b: &mut [u8]) -> Result<usize, Error> { Host::read(&mut self.0, f, b) }
+        fn write(&mut self, f: &usize, b: &[u8]) -> Result<usize, Error> { self.0.write(f, b) }
         fn close(&mut self, f: usize) { self.0.close(f) }
         fn mkdir(&mut self, p: &[u8]) -> Result<(), Error> { self.0.mkdir(p) }
         fn unlink(&mut self, p: &[u8]) -> Result<(), Error> { self.0.unlink(p) }

@@ -51,13 +51,9 @@ impl Opener for Files {
         }
         p[..path.len()].copy_from_slice(path);
         let cpath = &p[..path.len() + 1];
-        let (root, name) = sys::beneath_root(cpath).ok()?;
-        let len = u32::try_from(sys::stat_at(root, name).ok()?.size).ok().filter(|&n| n != 0)?;
-        let h = sys::open_root(cpath, sys::OpenFlags::READ);
-        if h < 0 {
-            return None;
-        }
-        let h = h as u32;
+        let (root, name) = sys::fs::beneath_root(cpath).ok()?;
+        let len = u32::try_from(sys::fs::stat_at(root, name).ok()?.size).ok().filter(|&n| n != 0)?;
+        let file = sys::fs::open_at(root, name, sys::OpenFlags::READ).ok()?;
         // Pages of 4 KiB at least: a larger base page only makes it roomier.
         let obj = sys::shm_create_typed((len as u64).div_ceil(4096), sys::SHM_RW);
         let va = if obj > 0 { sys::shm_map_typed(obj as u32) } else { -1 };
@@ -69,15 +65,16 @@ impl Opener for Files {
             let dst = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len as usize) };
             let mut at = 0;
             while at < dst.len() {
-                let r = sys::file_read_typed(h, &mut dst[at..]);
-                if r <= 0 {
-                    ok = false;
-                    break;
+                match sys::fs::read(file.as_ref(), &mut dst[at..]) {
+                    Ok(r @ 1..) => at += r,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
                 }
-                at += r as usize;
             }
         }
-        let _ = sys::close_typed(h);
+        drop(file);
         if !ok {
             if obj > 0 {
                 let _ = sys::shm_release_typed(obj as u32);

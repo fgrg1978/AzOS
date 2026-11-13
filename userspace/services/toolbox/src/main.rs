@@ -398,11 +398,10 @@ fn cat() -> i32 {
         return copy_to_stdout(0);
     }
     // The directory every name is opened beneath: the row's root `Cap<Dir>`.
-    let root = sys::root_dir();
-    if root < 0 {
+    let Ok(root) = sys::fs::root() else {
         fail(b"cat", b"no root directory granted");
         return 1;
-    }
+    };
     let mut st = 0;
     for i in 1..sys::argc() {
         let a = sys::arg(i).unwrap_or(b"");
@@ -412,23 +411,17 @@ fn cat() -> i32 {
             st = 1;
             continue;
         };
-        let h = sys::open_at(root as u32, sys::below_root(&p[..n + 1]), sys::OpenFlags::READ);
-        if h < 0 {
+        let Ok(file) = sys::fs::open_at(root, sys::below_root(&p[..n + 1]), sys::OpenFlags::READ) else {
             fail(a, b"no such file");
             st = 1;
             continue;
-        }
+        };
         let mut b = [0u8; 1024];
-        loop {
-            let r = sys::file_read_typed(h as u32, &mut b);
-            if r <= 0 {
-                break;
-            }
-            if put(1, &b[..r as usize]) < 0 {
+        while let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut b) {
+            if put(1, &b[..r]) < 0 {
                 break;
             }
         }
-        let _ = sys::close_typed(h as u32);
     }
     st
 }
@@ -458,10 +451,10 @@ fn ls() -> i32 {
     let mut p = [0u8; PATH_MAX + 1];
     let Some(n) = absolute(target, &mut p) else { return 1 };
     let mut idx = 0u32;
-    let Ok((root, dir)) = sys::beneath_root(&p[..n + 1]) else { return 1 };
+    let Ok((root, dir)) = sys::fs::beneath_root(&p[..n + 1]) else { return 1 };
     loop {
         let mut nm = [0u8; sys::READDIR_NAME_BYTES];
-        let Ok(Some(entry)) = sys::readdir_at(root, dir, idx, &mut nm) else { break };
+        let Ok(Some(entry)) = sys::fs::readdir_at(root, dir, idx, &mut nm) else { break };
         let l = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
         let mut line = [0u8; sys::READDIR_NAME_BYTES + 2];
         line[..l].copy_from_slice(&nm[..l]);
@@ -796,12 +789,10 @@ fn log() -> i32 {
             _ => return log_usage(),
         }
     }
-    let root = sys::root_dir();
-    if root < 0 {
+    let Ok(root) = sys::fs::root() else {
         fail(b"log", b"no root directory granted");
         return 1;
-    }
-    let root = root as u32;
+    };
     // The files, oldest first: each opens with a line naming its serial.
     let mut files = [(0u64, 0u8); wire::FILE_SLOTS_MAX];
     let mut found = 0;
@@ -860,30 +851,25 @@ fn log_usage() -> i32 {
 }
 
 /// Feed the lines of log file `slot` to `f` until it returns false.
-fn read_log_file(root: u32, slot: u8, f: &mut dyn FnMut(&[u8]) -> bool) {
+fn read_log_file(root: sys::CapRef<'_, sys::targets::Dir>, slot: u8, f: &mut dyn FnMut(&[u8]) -> bool) {
     let name = wire::file_name(slot);
     let mut path = [0u8; 4 + wire::FILE_NAME_BYTES];
     path[..4].copy_from_slice(b"fat/");
     path[4..].copy_from_slice(&name);
-    let h = sys::open_at(root, &path, sys::OpenFlags::READ);
-    if h < 0 {
+    let Ok(file) = sys::fs::open_at(root, &path, sys::OpenFlags::READ) else {
         return;
-    }
+    };
     let mut lines = wire::Lines::new();
     let mut buf = [0u8; 512];
     let mut more = true;
     while more {
-        let r = sys::file_read_typed(h as u32, &mut buf);
-        if r <= 0 {
-            break;
-        }
-        lines.feed(&buf[..r as usize], &mut |text: &[u8]| {
+        let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf) else { break };
+        lines.feed(&buf[..r], &mut |text: &[u8]| {
             if more {
                 more = f(text);
             }
         });
     }
-    let _ = sys::close_typed(h as u32);
 }
 
 #[sys::main(panic_exit = 70)]

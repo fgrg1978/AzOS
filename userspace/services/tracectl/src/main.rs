@@ -46,6 +46,8 @@
 mod profile;
 
 use azos_libsys as sys;
+use sys::targets::{Dir, File};
+use sys::{Cap, CapRef};
 use azos_rings::region::trace::{Pop, TraceConsumer, TraceGeometry, TraceRecord};
 use azos_abi::trace::*;
 
@@ -66,8 +68,8 @@ fn put(fd: u64, b: &[u8]) {
 struct Out {
     buf: [u8; 2048],
     len: usize,
-    /// `Some(cap)`: a file; `None`: stdout.
-    file: Option<u32>,
+    /// `Some(file)`: a file; `None`: stdout.
+    file: Option<Cap<File>>,
     quiet: bool,
 }
 
@@ -76,15 +78,12 @@ impl Out {
         if self.len == 0 {
             return;
         }
-        match self.file {
-            Some(cap) => {
+        match &self.file {
+            Some(f) => {
                 let mut done = 0;
                 while done < self.len {
-                    let r = sys::file_write_typed(cap, &self.buf[done..self.len]);
-                    if r <= 0 {
-                        break;
-                    }
-                    done += r as usize;
+                    let Ok(r @ 1..) = sys::fs::write(f.as_ref(), &self.buf[done..self.len]) else { break };
+                    done += r;
                 }
             }
             None => put(1, &self.buf[..self.len]),
@@ -180,23 +179,20 @@ const REWRITE: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREA
 
 /// The task's root `Cap<Dir>`, which every file is opened beneath; the exit
 /// code (after saying so) when its row grants none.
-fn root_dir() -> Result<u32, i32> {
-    match sys::root_dir() {
-        r if r >= 0 => Ok(r as u32),
-        r => Err(err_rc(b"root directory", r)),
-    }
+fn root_dir() -> Result<CapRef<'static, Dir>, i32> {
+    sys::fs::root().map_err(|e| err_rc(b"root directory", -(e.code() as isize)))
 }
 
 /// Open `path` (not NUL-terminated; a leading `/` names the same file as none)
 /// beneath `root`: `NODE_OPENAT`. A name of 64 bytes or more is `Invalid`.
-fn open_beneath(root: u32, path: &[u8], flags: sys::OpenFlags) -> isize {
+fn open_beneath(root: CapRef<'_, Dir>, path: &[u8], flags: sys::OpenFlags) -> Result<Cap<File>, sys::call_error::FsError> {
     let path = sys::below_root(path);
     let mut p = [0u8; 64];
     if path.len() >= p.len() {
-        return sys::E_INVAL;
+        return Err(sys::call_error::FsError::Invalid);
     }
     p[..path.len()].copy_from_slice(path);
-    sys::open_at(root, &p[..path.len() + 1], flags)
+    sys::fs::open_at(root, &p[..path.len() + 1], flags)
 }
 
 fn err_rc(what: &[u8], r: isize) -> i32 {
@@ -594,12 +590,13 @@ fn stream() -> i32 {
                     return code;
                 }
             };
-            let f = open_beneath(root, path, REWRITE);
-            if f < 0 {
-                ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
-                return err_rc(b"open", f);
+            match open_beneath(root, path, REWRITE) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
+                    return err_rc(b"open", -(e.code() as isize));
+                }
             }
-            Some(f as u32)
         }
         None => None,
     };
@@ -703,9 +700,8 @@ fn stream() -> i32 {
     // Put the mask back as found.
     ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
     out.flush();
-    if let Some(f) = file {
-        let _ = sys::fsync_typed(f);
-        let _ = sys::close_typed(f);
+    if let Some(f) = out.file.take() {
+        let _ = sys::fs::fsync(f.as_ref());
     }
     let mut drops = 0u64;
     for cpu in 0..ncpu {

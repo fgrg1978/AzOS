@@ -119,7 +119,8 @@ pub enum Open {
 }
 
 pub trait Host {
-    type File: Copy;
+    /// An open file: owned, given back through `close`.
+    type File;
 
     /// The working directory the spawner gave, absolute.
     fn cwd(&self) -> &[u8];
@@ -141,8 +142,8 @@ pub trait Host {
     /// `None` past the last.
     fn readdir(&mut self, path: &[u8], index: u32, name: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error>;
     fn open(&mut self, path: &[u8], mode: Open) -> Result<Self::File, Error>;
-    fn read(&mut self, file: Self::File, buf: &mut [u8]) -> Result<usize, Error>;
-    fn write(&mut self, file: Self::File, buf: &[u8]) -> Result<usize, Error>;
+    fn read(&mut self, file: &Self::File, buf: &mut [u8]) -> Result<usize, Error>;
+    fn write(&mut self, file: &Self::File, buf: &[u8]) -> Result<usize, Error>;
     fn close(&mut self, file: Self::File);
     fn mkdir(&mut self, path: &[u8]) -> Result<(), Error>;
     /// Remove a file (`IsDir` for a directory).

@@ -32,6 +32,7 @@ mod req;
 
 use azos_idl as idl;
 use azos_libsys as sys;
+use sys::call_error::FsError;
 use azos_names::{Call, NamesCall, NamesClient, Renewing};
 use azos_term::{
     pack_bytes, unpack_chunk, unpack_event, unpack_size, Event, Kind, MsgDesc, TerminalCall, TerminalClient,
@@ -181,17 +182,17 @@ fn err_line(what: &[u8], why: &[u8]) {
 
 /// Where a builtin's standard output goes.
 #[derive(Clone, Copy)]
-enum Sink {
+enum Sink<'f> {
     Console,
-    Handle(u32),
+    File(sys::CapRef<'f, sys::targets::File>),
 }
 
-impl Sink {
+impl Sink<'_> {
     fn put(self, b: &[u8]) {
         match self {
             Sink::Console => out(b),
-            Sink::Handle(h) => {
-                let _ = sys::file_write_typed(h, b);
+            Sink::File(f) => {
+                let _ = sys::fs::write(f, b);
             }
         }
     }
@@ -342,7 +343,7 @@ impl Job {
 struct Shell {
     /// The root `Cap<Dir>` the row grants, which every redirection and `cat` is
     /// opened beneath; `None` when the row grants none (then nothing opens).
-    root: Option<u32>,
+    root: Option<sys::CapRef<'static, sys::targets::Dir>>,
     env: Env,
     cwd: [u8; path::PATH_MAX],
     cwd_len: usize,
@@ -606,12 +607,11 @@ impl Shell {
 
     /// Open a redirection target, or a file `cat` reads, beneath the root
     /// directory: `p` is resolved against the working directory and the open is
-    /// `NODE_OPENAT` on that name without its leading `/`. Returns a
-    /// `Cap<File>` handle.
-    fn open_redirect(&self, p: &[u8], write: bool, append: bool) -> Result<u32, isize> {
+    /// `NODE_OPENAT` on that name without its leading `/`.
+    fn open_redirect(&self, p: &[u8], write: bool, append: bool) -> Result<sys::Cap<sys::targets::File>, FsError> {
         let mut abs = [0u8; path::PATH_MAX + 1];
         let mut tmp = [0u8; path::PATH_MAX];
-        let n = self.absolute(p, &mut tmp).ok_or(sys::E_INVAL)?;
+        let n = self.absolute(p, &mut tmp).ok_or(FsError::Invalid)?;
         abs[..n].copy_from_slice(&tmp[..n]);
         abs[n] = 0;
         let flags = if write {
@@ -619,35 +619,26 @@ impl Shell {
         } else {
             sys::OpenFlags::READ
         };
-        let root = self.root.ok_or(sys::E_BADF)?;
-        let h = sys::open_at(root, sys::below_root(&abs[..n + 1]), flags);
-        if h < 0 { Err(h) } else { Ok(h as u32) }
+        let root = self.root.ok_or(FsError::NotFound)?;
+        sys::fs::open_at(root, sys::below_root(&abs[..n + 1]), flags)
     }
 
     fn builtin_with_redirect(&mut self) -> i32 {
         let c = self.line.cmds[0];
-        let mut sink = Sink::Console;
         let mut opened = None;
         if let Redir::File { path, append } = c.stdout {
             let mut pb = [0u8; path::PATH_MAX];
             let w = self.line.word(path);
             pb[..w.len()].copy_from_slice(w);
             match self.open_redirect(&pb[..w.len()], true, append) {
-                Ok(h) => {
-                    sink = Sink::Handle(h);
-                    opened = Some(h);
-                }
+                Ok(f) => opened = Some(f),
                 Err(e) => {
                     err_line(w, b"cannot open for writing");
-                    return if e == -(sys::Status::Denied as isize) { 126 } else { 1 };
+                    return if e == FsError::Denied { 126 } else { 1 };
                 }
             }
         }
-        let st = self.builtin(sink);
-        if let Some(h) = opened {
-            let _ = sys::close_typed(h);
-        }
-        st
+        self.builtin(opened.as_ref().map_or(Sink::Console, |f| Sink::File(f.as_ref())))
     }
 
     fn arg(&self, i: usize) -> &[u8] {
@@ -812,10 +803,10 @@ impl Shell {
                 abs[..n].copy_from_slice(&tmp[..n]);
                 abs[n] = 0;
                 let mut idx = 0u32;
-                let Ok((root, dir)) = sys::beneath_root(&abs[..n + 1]) else { return 1 };
+                let Ok((root, dir)) = sys::fs::beneath_root(&abs[..n + 1]) else { return 1 };
                 loop {
                     let mut nm = [0u8; sys::READDIR_NAME_BYTES];
-                    let Ok(Some(entry)) = sys::readdir_at(root, dir, idx, &mut nm) else { break };
+                    let Ok(Some(entry)) = sys::fs::readdir_at(root, dir, idx, &mut nm) else { break };
                     let l = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
                     o.put(&nm[..l]);
                     if entry.is_dir {
@@ -838,16 +829,11 @@ impl Shell {
                     let al = a.len().min(pb.len());
                     pb[..al].copy_from_slice(&a[..al]);
                     match self.open_redirect(&pb[..al], false, false) {
-                        Ok(h) => {
+                        Ok(f) => {
                             let mut b = [0u8; 512];
-                            loop {
-                                let r = sys::file_read_typed(h, &mut b);
-                                if r <= 0 {
-                                    break;
-                                }
-                                o.put(&b[..r as usize]);
+                            while let Ok(r @ 1..) = sys::fs::read(f.as_ref(), &mut b) {
+                                o.put(&b[..r]);
                             }
-                            let _ = sys::close_typed(h);
                         }
                         Err(_) => {
                             err_line(&pb[..al], b"no such file");
@@ -1037,7 +1023,7 @@ impl Shell {
                 let mut pb = [0u8; path::PATH_MAX];
                 let w = self.line.word(sp);
                 pb[..w.len()].copy_from_slice(w);
-                match self.open_redirect(&pb[..w.len()], false, false) {
+                match self.open_redirect(&pb[..w.len()], false, false).map(sys::Cap::into_raw) {
                     Ok(h) => {
                         rb.role(Role::In, Lend::Handle(h));
                         opened[0] = Some(h);
@@ -1091,7 +1077,7 @@ impl Shell {
                 let mut pb = [0u8; path::PATH_MAX];
                 let w = self.line.word(sp);
                 pb[..w.len()].copy_from_slice(w);
-                match self.open_redirect(&pb[..w.len()], true, append) {
+                match self.open_redirect(&pb[..w.len()], true, append).map(sys::Cap::into_raw) {
                     Ok(h) => {
                         rb.role(Role::Out, Lend::Handle(h));
                         opened[1] = Some(h);
@@ -1124,7 +1110,7 @@ impl Shell {
                     let mut pb = [0u8; path::PATH_MAX];
                     let w = self.line.word(sp);
                     pb[..w.len()].copy_from_slice(w);
-                    match self.open_redirect(&pb[..w.len()], true, append) {
+                    match self.open_redirect(&pb[..w.len()], true, append).map(sys::Cap::into_raw) {
                         Ok(h) => {
                             rb.role(Role::Log, Lend::Handle(h));
                             opened[2] = Some(h);
@@ -1317,8 +1303,8 @@ fn stat(p: &[u8]) -> Option<sys::Stat> {
     let mut z = [0u8; path::PATH_MAX + 1];
     let n = p.len().min(path::PATH_MAX);
     z[..n].copy_from_slice(&p[..n]);
-    let (root, name) = sys::beneath_root(&z[..n + 1]).ok()?;
-    sys::stat_at(root, name).ok()
+    let (root, name) = sys::fs::beneath_root(&z[..n + 1]).ok()?;
+    sys::fs::stat_at(root, name).ok()
 }
 
 fn is_dir(p: &[u8]) -> bool {
@@ -1347,7 +1333,7 @@ static SHELL: sys::Lock<Shell> = sys::Lock::new(Shell {
 fn main() -> ! {
     // The one reference, for the life of the program.
     let sh = SHELL.lock().leak();
-    sh.root = u32::try_from(sys::root_dir()).ok();
+    sh.root = sys::fs::root().ok();
     let start = sys::cwd();
     sh.cwd[..start.len()].copy_from_slice(start);
     sh.cwd_len = start.len();

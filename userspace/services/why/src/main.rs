@@ -85,34 +85,28 @@ const NAMES: crashdump::Names = crashdump::Names {
 
 /// The dump files in the directories a Domain's write tree can be
 /// ([`crashdump::DUMP_DIRS`]), opened beneath the root directory the row holds
-/// (`sys::root_dir`, read-only): slot by slot, by the name the kernel wrote
+/// (`sys::fs::root`, read-only): slot by slot, by the name the kernel wrote
 /// ([`crashdump::slot_path`]); a name that does not open is a slot not used.
 struct DirDumps;
 
 impl crash::Dumps for DirDumps {
     fn files(&self) -> Vec<Vec<u8>> {
         let mut all = Vec::new();
-        let root = sys::root_dir();
-        if root <= 0 {
+        let Ok(root) = sys::fs::root() else {
             return all;
-        }
+        };
         for dir in crashdump::DUMP_DIRS {
             for slot in 0..crashdump::MAX_SLOTS {
                 let mut path = [0u8; crashdump::PATH_MAX];
                 let n = crashdump::slot_path(dir, slot, &mut path);
-                let f = sys::open_at(root as u32, &path[..n + 1], sys::OpenFlags::READ);
-                if f < 0 {
+                let Ok(f) = sys::fs::open_at(root, &path[..n + 1], sys::OpenFlags::READ) else {
                     continue;
-                }
+                };
                 let (mut data, mut buf) = (Vec::new(), [0u8; 1024]);
                 while data.len() <= crashdump::MAX_BYTES {
-                    let got = sys::file_read_typed(f as u32, &mut buf);
-                    if got <= 0 {
-                        break;
-                    }
-                    data.extend_from_slice(&buf[..got as usize]);
+                    let Ok(got @ 1..) = sys::fs::read(f.as_ref(), &mut buf) else { break };
+                    data.extend_from_slice(&buf[..got]);
                 }
-                sys::close_typed(f as u32);
                 all.push(data);
             }
         }

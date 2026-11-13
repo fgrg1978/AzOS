@@ -216,59 +216,57 @@ impl Term for Out {
 
 /// The guest's disk image through the typed file calls.
 struct DiskFile {
-    cap: u32,
+    /// `None` only after a rewind whose reopen failed.
+    file: Option<sys::Cap<sys::targets::File>>,
     ro: bool,
+}
+
+/// A typed refusal as the disk sees it: by its status word, as the store's
+/// error is defined.
+fn disk_error(code: u16) -> IoError {
+    IoError::from_status(-(code as isize))
+}
+
+impl DiskFile {
+    fn file(&self) -> Result<sys::CapRef<'_, sys::targets::File>, IoError> {
+        self.file.as_ref().map(sys::Cap::as_ref).ok_or(IoError::Device)
+    }
 }
 
 impl SeqFile for DiskFile {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        match sys::file_read_typed(self.cap, buf) {
-            n if n >= 0 => Ok(n as usize),
-            e => Err(IoError::from_status(e)),
-        }
+        sys::fs::read(self.file()?, buf).map_err(|e| disk_error(e.code()))
     }
 
     fn write(&mut self, data: &[u8]) -> Result<usize, IoError> {
-        match sys::file_write_typed(self.cap, data) {
-            n if n >= 0 => Ok(n as usize),
-            e => Err(IoError::from_status(e)),
-        }
+        sys::fs::write(self.file()?, data).map_err(|e| disk_error(e.code()))
     }
 
     fn rewind(&mut self) -> Result<(), IoError> {
-        let _ = sys::close_typed(self.cap);
-        match sys::open_root(DISK, if self.ro { sys::OpenFlags::READ } else { sys::OpenFlags::READ_WRITE }) {
-            h if h > 0 => {
-                self.cap = h as u32;
-                Ok(())
-            }
-            e => Err(IoError::from_status(e)),
-        }
+        self.file = None;
+        let f = sys::fs::open_root(DISK, if self.ro { sys::OpenFlags::READ } else { sys::OpenFlags::READ_WRITE })
+            .map_err(|e| disk_error(e.code()))?;
+        self.file = Some(f);
+        Ok(())
     }
 
     fn sync(&mut self) -> Result<(), IoError> {
         if self.ro {
             return Ok(());
         }
-        match sys::fsync_typed(self.cap) {
-            0 => Ok(()),
-            e => Err(IoError::from_status(e)),
-        }
+        sys::fs::fsync(self.file()?).map_err(|e| disk_error(e.code()))
     }
 }
 
 /// Open the disk read-write, else read-only; `None` when there is no image.
 fn open_disk() -> Option<SeqStore<DiskFile>> {
-    let (root, disk) = sys::beneath_root(DISK).ok()?;
-    let bytes = sys::stat_at(root, disk).ok()?.size;
-    let (cap, ro) = match sys::open_root(DISK, sys::OpenFlags::READ_WRITE) {
-        h if h > 0 => (h as u32, false),
-        _ => match sys::open_root(DISK, sys::OpenFlags::READ) {
-            h if h > 0 => (h as u32, true),
-            _ => return None,
-        },
+    let (root, disk) = sys::fs::beneath_root(DISK).ok()?;
+    let bytes = sys::fs::stat_at(root, disk).ok()?.size;
+    let (file, ro) = match sys::fs::open_at(root, disk, sys::OpenFlags::READ_WRITE) {
+        Ok(f) => (f, false),
+        Err(_) => (sys::fs::open_at(root, disk, sys::OpenFlags::READ).ok()?, true),
     };
-    Some(SeqStore::new(DiskFile { cap, ro }, bytes, ro))
+    Some(SeqStore::new(DiskFile { file: Some(file), ro }, bytes, ro))
 }
 
 impl ctl::Holder for VcpuClient<Ep> {
@@ -403,29 +401,21 @@ fn attach_ram(vm: &mut VmClient<Ep>, ram: &mut SegRam, held: &mut Held, base: u6
 }
 
 /// A file of the volume read front to back, as the kernel loader's source.
-struct FileSource(u32);
+struct FileSource(sys::Cap<sys::targets::File>);
 
 impl loader::Source for FileSource {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
-        match sys::file_read_typed(self.0, buf) {
-            n if n >= 0 => Ok(n as usize),
-            _ => Err(()),
-        }
+        sys::fs::read(self.0.as_ref(), buf).map_err(|_| ())
     }
 }
 
 /// The kernel's command line, if the volume has one: its first line, up to
 /// [`CMDLINE_MAX`] bytes. How many bytes of `buf` it fills.
 fn read_cmdline(buf: &mut [u8; CMDLINE_MAX]) -> usize {
-    let cap = match sys::open_root(CMDLINE, sys::OpenFlags::READ) {
-        h if h > 0 => h as u32,
-        _ => return 0,
+    let Ok(file) = sys::fs::open_root(CMDLINE, sys::OpenFlags::READ) else {
+        return 0;
     };
-    let n = match sys::file_read_typed(cap, buf) {
-        n if n > 0 => n as usize,
-        _ => 0,
-    };
-    let _ = sys::close_typed(cap);
+    let n = sys::fs::read(file.as_ref(), buf).unwrap_or(0);
     buf[..n].iter().position(|&c| c == b'\n' || c == b'\r' || c == 0).unwrap_or(n)
 }
 
@@ -572,9 +562,7 @@ impl Monitor<'_> {
     }
 
     fn close_image(&mut self) {
-        if let Some(k) = self.image.take() {
-            let _ = sys::close_typed(k.0);
-        }
+        self.image = None;
     }
 
     /// Give back whatever a half-built guest holds: the VM, then the regions.
@@ -593,12 +581,12 @@ impl Host for Monitor<'_> {
         let mut path = [0u8; GUEST_DIR.len() + vmctl::IMAGE_MAX + 1];
         path[..GUEST_DIR.len()].copy_from_slice(GUEST_DIR);
         path[GUEST_DIR.len()..GUEST_DIR.len() + image.len()].copy_from_slice(image);
-        match sys::open_root(&path[..GUEST_DIR.len() + image.len() + 1], sys::OpenFlags::READ) {
-            h if h > 0 => {
-                self.image = Some(FileSource(h as u32));
+        match sys::fs::open_root(&path[..GUEST_DIR.len() + image.len() + 1], sys::OpenFlags::READ) {
+            Ok(f) => {
+                self.image = Some(FileSource(f));
                 Ok(())
             }
-            e => Err(Fail::new(cause::IMAGE_OPEN, e as u64)),
+            Err(e) => Err(Fail::new(cause::IMAGE_OPEN, -(e.code() as isize) as u64)),
         }
     }
 
@@ -681,7 +669,7 @@ impl Host for Monitor<'_> {
         };
         let mut view = Limited::new(&mut *self.ram, self.mem_mib << 20);
         let prepared = life::prepare(&mut kernel, &mut view, &setup, &mut *self.scratch);
-        let _ = sys::close_typed(kernel.0);
+        drop(kernel);
         match prepared {
             Ok(entry) => {
                 if let Some(g) = self.guest() {

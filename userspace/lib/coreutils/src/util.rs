@@ -110,7 +110,7 @@ pub enum Src<F> {
     File(F),
 }
 
-pub fn read_src<H: Host>(h: &mut H, src: Src<H::File>, buf: &mut [u8]) -> Result<usize, Error> {
+pub fn read_src<H: Host>(h: &mut H, src: Src<&H::File>, buf: &mut [u8]) -> Result<usize, Error> {
     match src {
         Src::Stdin => h.stdin(buf),
         Src::File(f) => h.read(f, buf),
@@ -124,7 +124,7 @@ pub fn each_input<H: Host>(
     h: &mut H,
     tool: &[u8],
     names: &[&[u8]],
-    f: &mut dyn FnMut(&mut H, &[u8], Src<H::File>) -> Result<(), Error>,
+    f: &mut dyn FnMut(&mut H, &[u8], Src<&H::File>) -> Result<(), Error>,
 ) -> i32 {
     let mut status = OK;
     if names.is_empty() {
@@ -142,7 +142,7 @@ pub fn each_input<H: Host>(
         } else {
             match abs(h, n).and_then(|p| h.open(p.as_bytes(), crate::host::Open::Read)) {
                 Ok(file) => {
-                    let r = f(h, n, Src::File(file));
+                    let r = f(h, n, Src::File(&file));
                     h.close(file);
                     r
                 }

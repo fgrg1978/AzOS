@@ -98,6 +98,7 @@ use auth::AuthKey;
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_inspect_lib::{str_in, Inspector, Source};
 use azos_libsys as sys;
+use sys::call_error::FsError;
 use azos_ualloc::UserAlloc;
 use req::{Lend, ReqBuilder};
 use server::{Config, Decision, Env, Event, Rule, Server, Verdict};
@@ -189,60 +190,44 @@ fn put(line: &str) {
 // ── The volume ──────────────────────────────────────────────────────────────
 
 /// A file, whole, up to `buf.len()` bytes. `Err` is the open's refusal.
-fn read_file(path: &[u8], buf: &mut [u8]) -> Result<usize, isize> {
-    let h = sys::open_root(path, sys::OpenFlags::READ);
-    if h < 0 {
-        return Err(h);
-    }
-    let h = h as u32;
+fn read_file(path: &[u8], buf: &mut [u8]) -> Result<usize, FsError> {
+    let file = sys::fs::open_root(path, sys::OpenFlags::READ)?;
     let mut got = 0;
     while got < buf.len() {
-        let n = sys::file_read_typed(h, &mut buf[got..]);
-        if n <= 0 {
-            break;
+        match sys::fs::read(file.as_ref(), &mut buf[got..]) {
+            Ok(n @ 1..) => got += n,
+            _ => break,
         }
-        got += n as usize;
     }
-    let _ = sys::close_typed(h);
     Ok(got)
 }
 
 /// The size of a file, counted up to `cap` bytes.
 fn file_len(path: &[u8], cap: usize) -> usize {
-    let h = sys::open_root(path, sys::OpenFlags::READ);
-    if h < 0 {
+    let Ok(file) = sys::fs::open_root(path, sys::OpenFlags::READ) else {
         return 0;
-    }
+    };
     let mut buf = [0u8; 512];
     let mut len = 0usize;
     while len < cap {
-        let n = sys::file_read_typed(h as u32, &mut buf);
-        if n <= 0 {
-            break;
+        match sys::fs::read(file.as_ref(), &mut buf) {
+            Ok(n @ 1..) => len += n,
+            _ => break,
         }
-        len += n as usize;
     }
-    let _ = sys::close_typed(h as u32);
     len
 }
 
-/// Write `data` to `path` with `flags`. `Err` is the refusal.
-fn write_file(path: &[u8], flags: sys::OpenFlags, data: &[u8]) -> Result<(), isize> {
-    let h = sys::open_root(path, flags);
-    if h < 0 {
-        return Err(h);
-    }
-    let h = h as u32;
+/// Write `data` to `path` with `flags`. `Err`: it was not all written.
+fn write_file(path: &[u8], flags: sys::OpenFlags, data: &[u8]) -> Result<(), ()> {
+    let file = sys::fs::open_root(path, flags).map_err(|_| ())?;
     let mut at = 0;
     while at < data.len() {
-        let n = sys::file_write_typed(h, &data[at..]);
-        if n <= 0 {
-            let _ = sys::close_typed(h);
-            return Err(if n < 0 { n } else { -(sys::Status::Io as isize) });
+        match sys::fs::write(file.as_ref(), &data[at..]) {
+            Ok(n @ 1..) => at += n,
+            _ => return Err(()),
         }
-        at += n as usize;
     }
-    let _ = sys::close_typed(h);
     Ok(())
 }
 
@@ -576,12 +561,10 @@ impl Spawner {
         out[dir.len()..dir.len() + n].copy_from_slice(&file[..n]);
         let len = dir.len() + n;
         out[len] = 0;
-        let h = sys::open_root(&out[..len + 1], sys::OpenFlags::READ);
-        if h < 0 {
-            return Err("command not found");
+        match sys::fs::open_root(&out[..len + 1], sys::OpenFlags::READ) {
+            Ok(_image) => Ok(len),
+            Err(_) => Err("command not found"),
         }
-        let _ = sys::close_typed(h as u32);
-        Ok(len)
     }
 }
 

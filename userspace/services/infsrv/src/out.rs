@@ -64,18 +64,11 @@ impl Line {
 /// Read a whole (small) file into `buf`. `None` when it cannot be opened or
 /// read; otherwise the bytes read, up to `buf.len()`.
 pub fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
-    let h = sys::open_root(path, sys::OpenFlags::READ);
-    if h < 0 {
-        return None;
-    }
+    let file = sys::fs::open_root(path, sys::OpenFlags::READ).ok()?;
     let mut n = 0usize;
     while n < buf.len() {
-        let r = sys::file_read_typed(h as u32, &mut buf[n..]);
-        if r <= 0 {
-            break;
-        }
-        n += r as usize;
+        let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf[n..]) else { break };
+        n += r;
     }
-    let _ = sys::close_typed(h as u32);
     if n == 0 { None } else { Some(n) }
 }

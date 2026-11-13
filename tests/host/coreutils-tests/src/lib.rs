@@ -239,8 +239,8 @@ impl Host for Mem {
         Ok(self.handles.len() - 1)
     }
 
-    fn read(&mut self, f: usize, buf: &mut [u8]) -> Result<usize, Error> {
-        let h = self.handles[f].as_mut().unwrap();
+    fn read(&mut self, f: &usize, buf: &mut [u8]) -> Result<usize, Error> {
+        let h = self.handles[*f].as_mut().unwrap();
         let Some(Node::File { data, .. }) = self.tree.get(&h.path) else { return Err(Error::Io) };
         let n = buf.len().min(data.len().saturating_sub(h.pos)).min(7);
         buf[..n].copy_from_slice(&data[h.pos..h.pos + n]);
@@ -248,8 +248,8 @@ impl Host for Mem {
         Ok(n)
     }
 
-    fn write(&mut self, f: usize, buf: &[u8]) -> Result<usize, Error> {
-        let h = self.handles[f].as_mut().unwrap();
+    fn write(&mut self, f: &usize, buf: &[u8]) -> Result<usize, Error> {
+        let h = self.handles[*f].as_mut().unwrap();
         assert!(h.write, "write through a read handle");
         let Some(Node::File { data, .. }) = self.tree.get_mut(&h.path) else { return Err(Error::Io) };
         let n = buf.len().min(5);

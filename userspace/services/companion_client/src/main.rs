@@ -1365,20 +1365,16 @@ fn read_companion_addr() -> Option<([u8; 4], u16)> {
     // whatever the linker put next.
     //
     // `sys::cstr!` appends it at compile time so it cannot be forgotten
-    // again; `sys::open` also now rejects an unterminated slice outright
-    // instead of letting the kernel scan.
+    // again; the open also rejects an unterminated slice outright instead of
+    // letting the kernel scan.
     //
-    // `open_at` hands back a `Cap<File>` with READ (flags 0), and `read` and
-    // `close` take that handle: NODE_OPENAT, NODE_READ and
-    // SYS_CAP_CLOSE, so this file and the companion-link socket cannot be
-    // mistaken for each other by number.
-    let file = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
-    if file < 0 { return None; }
+    // The open hands back a `Cap<File>` with READ, read through and closed
+    // when it is dropped: NODE_OPENAT, NODE_READ and SYS_CAP_CLOSE, so this
+    // file and the companion-link socket cannot be mistaken for each other.
     let mut buf = [0u8; 1024];
-    let n = sys::read(file as u64, &mut buf);
-    sys::close(file as u64);
-    if n <= 0 { return None; }
-    let data = &buf[..n as usize];
+    let n = read_config(&mut buf);
+    if n == 0 { return None; }
+    let data = &buf[..n];
 
     let ip = find_value(data, b"behavior_server_ip").and_then(parse_ipv4)?;
     // A missing port is not fatal: the IP is the part that was wrong.
@@ -1393,16 +1389,20 @@ fn read_companion_addr() -> Option<([u8; 4], u16)> {
 /// key is absent or unreadable, never longer, never under its 5 s floor.
 fn rekey_interval_from_config() -> u64 {
     use azos_crypto::secure_channel::rekey_interval_secs;
-    let file = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
-    if file < 0 { return rekey_interval_secs(None); }
     let mut buf = [0u8; 1024];
-    let n = sys::read(file as u64, &mut buf);
-    sys::close(file as u64);
-    if n <= 0 { return rekey_interval_secs(None); }
-    let requested = find_value(&buf[..n as usize], b"companion_client_rekey_secs")
+    let n = read_config(&mut buf);
+    if n == 0 { return rekey_interval_secs(None); }
+    let requested = find_value(&buf[..n], b"companion_client_rekey_secs")
         .and_then(parse_u16)
         .map(|v| v as u64);
     rekey_interval_secs(requested)
+}
+
+/// The first read of `/fat/CONFIG.INI` into `buf`: its byte count, 0 when it
+/// does not open.
+fn read_config(buf: &mut [u8]) -> usize {
+    let Ok(file) = sys::fs::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ) else { return 0 };
+    sys::fs::read(file.as_ref(), buf).unwrap_or(0)
 }
 
 /// Value of `key=` on its own line, up to end-of-line. Whitespace-trimmed.

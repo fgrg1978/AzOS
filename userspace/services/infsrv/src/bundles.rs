@@ -39,10 +39,10 @@ fn fate_text(f: Fate) -> &'static [u8] {
 /// Load every bundle on the volume into `broker`.
 pub fn load_all(broker: &mut Broker, arena: &mut Arena<'_>) {
     let mut held = 0u32;
-    let Ok((root, fat)) = sys::beneath_root(b"/fat\0") else { return };
+    let Ok((root, fat)) = sys::fs::beneath_root(b"/fat\0") else { return };
     for index in 0..SCAN_MAX {
         let mut name = [0u8; sys::READDIR_NAME_BYTES];
-        let Ok(Some(entry)) = sys::readdir_at(root, fat, index, &mut name) else { break };
+        let Ok(Some(entry)) = sys::fs::readdir_at(root, fat, index, &mut name) else { break };
         if entry.is_dir || !is_bundle(&name) {
             continue;
         }
@@ -52,16 +52,11 @@ pub fn load_all(broker: &mut Broker, arena: &mut Arena<'_>) {
         path[5..5 + n].copy_from_slice(&name[..n]);
         let label = &path[5..5 + n];
 
-        let h = sys::open_root(&path[..5 + n + 1], sys::OpenFlags::READ);
-        if h < 0 {
+        let Ok(file) = sys::fs::open_at(root, sys::below_root(&path[..5 + n + 1]), sys::OpenFlags::READ) else {
             Line::new(b"[infsrv] ").push(label).push(b": cannot be opened").print();
             continue;
-        }
-        let h = h as u32;
-        let mut read = |buf: &mut [u8]| match sys::file_read_typed(h, buf) {
-            r if r > 0 => r as usize,
-            _ => 0,
         };
+        let mut read = |buf: &mut [u8]| sys::fs::read(file.as_ref(), buf).unwrap_or(0);
         let loaded = load::load(
             &mut read,
             arena,
@@ -69,7 +64,7 @@ pub fn load_all(broker: &mut Broker, arena: &mut Arena<'_>) {
             azos_crypto::sha256::sha256,
             exec::fits,
         );
-        let _ = sys::close_typed(h);
+        drop(file);
 
         match loaded {
             Err(LoadError::Bundle(e)) => {

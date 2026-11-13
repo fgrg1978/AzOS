@@ -194,18 +194,24 @@ impl Drop for Mapped {
 /// The file calls, over libsys. The installer library names its files by
 /// absolute path; an open is `NODE_OPENAT` beneath the root `Cap<Dir>` this
 /// holds, on the name without its leading `/`, and a change to the tree is
-/// authorised by the write trees its row grants. The calls with no `_at` form
-/// (`unlink`, `stat`, `mkdir`, `readdir`) still take the path.
+/// authorised by the write trees its row grants. The installer names an open
+/// file by the handle's word; the word is the `Cap<File>` the open minted,
+/// given back and closed at `close`.
 #[derive(Clone, Copy)]
 struct SysFiles {
     /// The task's root directory, which every open is beneath.
-    root: u32,
+    root: sys::CapRef<'static, sys::targets::Dir>,
+}
+
+/// The open file the installer names by `h`, borrowed.
+fn file(h: u32) -> Result<sys::CapRef<'static, sys::targets::File>, ()> {
+    sys::Cap::<sys::targets::File>::from_raw(h).map(sys::Cap::leak).ok_or(())
 }
 
 impl SysFiles {
     /// The files of the task's root directory; `None` when its row grants none.
     fn new() -> Option<SysFiles> {
-        Some(SysFiles { root: u32::try_from(sys::root_dir()).ok()? })
+        Some(SysFiles { root: sys::fs::root().ok()? })
     }
 
     /// `path` with the NUL the kernel scans for.
@@ -222,37 +228,31 @@ impl SysFiles {
 impl Files for SysFiles {
     fn open(&mut self, path: &[u8], flags: stage::OpenFlags) -> Option<u32> {
         let (p, n) = Self::cstr(path)?;
-        match sys::open_at(self.root, sys::below_root(&p[..n]), flags) {
-            h if h >= 0 => Some(h as u32),
-            _ => None,
-        }
+        sys::fs::open_at(self.root, sys::below_root(&p[..n]), flags).ok().map(sys::Cap::into_raw)
     }
 
     fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, ()> {
-        match sys::file_read_typed(h, buf) {
-            r if r < 0 => Err(()),
-            r => Ok(r as usize),
-        }
+        sys::fs::read(file(h)?, buf).map_err(|_| ())
     }
 
     fn write(&mut self, h: u32, data: &[u8]) -> Result<usize, ()> {
-        match sys::file_write_typed(h, data) {
-            r if r <= 0 => Err(()),
-            r => Ok(r as usize),
+        match sys::fs::write(file(h)?, data) {
+            Ok(0) | Err(_) => Err(()),
+            Ok(n) => Ok(n),
         }
     }
 
     fn sync(&mut self, h: u32) -> Result<(), ()> {
-        if sys::fsync_typed(h) < 0 { Err(()) } else { Ok(()) }
+        sys::fs::fsync(file(h)?).map_err(|_| ())
     }
 
     fn close(&mut self, h: u32) -> Result<(), ()> {
-        if sys::close_typed(h) < 0 { Err(()) } else { Ok(()) }
+        sys::caps::close(sys::Cap::<sys::targets::File>::from_raw(h).ok_or(())?).map_err(|_| ())
     }
 
     fn unlink(&mut self, path: &[u8]) -> Unlinked {
         let Some((p, n)) = Self::cstr(path) else { return Unlinked::Failed };
-        if sys::beneath_root(&p[..n]).and_then(|(d, name)| sys::unlink_at(d, name)).is_ok() {
+        if sys::fs::beneath_root(&p[..n]).and_then(|(d, name)| sys::fs::unlink_at(d, name)).is_ok() {
             return Unlinked::Done;
         }
         // Say "missing" only when the file is not there.
@@ -261,19 +261,19 @@ impl Files for SysFiles {
 
     fn exists(&mut self, path: &[u8]) -> bool {
         let Some((p, n)) = Self::cstr(path) else { return false };
-        sys::beneath_root(&p[..n]).and_then(|(d, name)| sys::stat_at(d, name)).is_ok()
+        sys::fs::beneath_root(&p[..n]).and_then(|(d, name)| sys::fs::stat_at(d, name)).is_ok()
     }
 
     fn mkdir(&mut self, path: &[u8]) -> bool {
         let Some((p, n)) = Self::cstr(path) else { return false };
-        sys::beneath_root(&p[..n]).and_then(|(d, name)| sys::mkdir_at(d, name)).is_ok()
+        sys::fs::beneath_root(&p[..n]).and_then(|(d, name)| sys::fs::mkdir_at(d, name)).is_ok()
     }
 
     fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize> {
         const _: () = assert!(NAME_BUF == sys::READDIR_NAME_BYTES);
         let (p, n) = Self::cstr(dir)?;
-        let (d, dir) = sys::beneath_root(&p[..n]).ok()?;
-        sys::readdir_at(d, dir, u32::try_from(index).ok()?, name).ok()??;
+        let (d, dir) = sys::fs::beneath_root(&p[..n]).ok()?;
+        sys::fs::readdir_at(d, dir, u32::try_from(index).ok()?, name).ok()??;
         Some(name.iter().position(|&b| b == 0).unwrap_or(name.len()))
     }
 }

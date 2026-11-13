@@ -281,7 +281,7 @@ fn grep_tree<H: Host>(
                 continue;
             }
         };
-        let r = grep_source(h, Src::File(file), o, m, show_names, given, suffix, scratch, any);
+        let r = grep_source(h, Src::File(&file), o, m, show_names, given, suffix, scratch, any);
         h.close(file);
         if let Err(e) = r {
             say_err(h, b"grep", path.as_bytes(), e);
@@ -300,7 +300,7 @@ fn grep_tree<H: Host>(
 #[allow(clippy::too_many_arguments)]
 fn grep_source<H: Host>(
     h: &mut H,
-    src: Src<H::File>,
+    src: Src<&H::File>,
     o: &GrepOpts,
     m: &Matcher,
     show_names: bool,
@@ -868,7 +868,7 @@ pub fn tee<H: Host>(h: &mut H, args: &[&[u8]], scratch: &mut [u8]) -> i32 {
             Err(e) => return bad_arg(h, b"tee", e),
         }
     }
-    let mut files: [Option<H::File>; FILES_MAX] = [None; FILES_MAX];
+    let mut files: [Option<H::File>; FILES_MAX] = core::array::from_fn(|_| None);
     let mut status = OK;
     for (i, &name) in ops[..n].iter().enumerate() {
         let mode = if append { Open::Append } else { Open::Truncate };
@@ -895,18 +895,22 @@ pub fn tee<H: Host>(h: &mut H, args: &[&[u8]], scratch: &mut [u8]) -> i32 {
             break;
         }
         for i in 0..FILES_MAX {
-            let Some(f) = files[i] else { continue };
+            let Some(f) = files[i].take() else { continue };
             let mut done = 0;
             while done < k {
-                match h.write(f, &scratch[done..k]) {
+                match h.write(&f, &scratch[done..k]) {
                     Ok(w) if w > 0 => done += w,
                     r => {
                         say(h, b"tee", ops[i], r.err().unwrap_or(Error::NoSpace).text());
-                        files[i] = None;
                         status = FAILED;
                         break;
                     }
                 }
+            }
+            if done < k {
+                h.close(f);
+            } else {
+                files[i] = Some(f);
             }
         }
     }

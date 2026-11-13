@@ -9,6 +9,10 @@ use azos_abi::syscall_nr::STATFS_BYTES;
 use azos_coreutils::host::{Entry, Error, FsInfo, FsKind, Host, Kind, Open, Stat, NAME_MAX};
 use azos_coreutils::path::PATH_MAX;
 use azos_libsys as sys;
+use sys::call_error::{FsError, IoError};
+use sys::targets::{Dir, File};
+use azos_abi::cap::CapError;
+use sys::{Cap, CapRef};
 
 // The tools' name buffer is the record the kernel writes.
 const _: () = assert!(NAME_MAX == sys::READDIR_NAME_BYTES);
@@ -21,30 +25,38 @@ const FS_DEVFS: u32 = 3;
 const FS_AZVOL: u32 = 4;
 
 pub struct Native {
-    root: Option<u32>,
+    root: Option<CapRef<'static, Dir>>,
     out: [u8; 512],
     n: usize,
 }
 
-fn fs_err(e: sys::Status) -> Error {
-    use azos_abi::error::Status as E;
+fn fs_err(e: FsError) -> Error {
     match e {
-        E::NotFound => Error::NotFound,
-        E::Exists => Error::Exists,
-        E::NotDir => Error::NotDir,
-        E::IsDir => Error::IsDir,
-        E::NotEmpty => Error::NotEmpty,
-        E::Denied | E::Refused | E::CapPerms | E::ReadOnly => Error::Denied,
-        E::NameTooLong => Error::TooLong,
-        E::NoSpace | E::Quota => Error::NoSpace,
-        E::Unsupported => Error::Unsupported,
-        E::Interrupted => Error::Interrupted,
-        E::BrokenPipe => Error::Closed,
+        FsError::NotFound => Error::NotFound,
+        FsError::Exists => Error::Exists,
+        FsError::NotDir => Error::NotDir,
+        FsError::IsDir => Error::IsDir,
+        FsError::NotEmpty => Error::NotEmpty,
+        FsError::Denied | FsError::Refused | FsError::Cap(CapError::MissingPerms) | FsError::ReadOnly => Error::Denied,
+        FsError::NameTooLong => Error::TooLong,
+        FsError::NoSpace => Error::NoSpace,
+        FsError::Unsupported => Error::Unsupported,
+        _ if e.code() == sys::Status::Quota as u16 => Error::NoSpace,
+        _ if e.code() == sys::Status::Interrupted as u16 => Error::Interrupted,
+        _ if e.code() == sys::Status::BrokenPipe as u16 => Error::Closed,
         _ => Error::Io,
     }
 }
 
-/// A negative answer of a handle op.
+fn file_err(e: IoError) -> Error {
+    match e {
+        IoError::Interrupted => Error::Interrupted,
+        IoError::BrokenPipe => Error::Closed,
+        _ => Error::Io,
+    }
+}
+
+/// A negative answer of a standard-stream op.
 fn io_err(rc: isize) -> Error {
     match rc {
         sys::E_INTR => Error::Interrupted,
@@ -67,11 +79,10 @@ fn below<'a>(path: &[u8], buf: &'a mut [u8; PATH_MAX + 2]) -> &'a [u8] {
 
 impl Native {
     pub fn new() -> Native {
-        let r = sys::root_dir();
-        Native { root: if r >= 0 { Some(r as u32) } else { None }, out: [0; 512], n: 0 }
+        Native { root: sys::fs::root().ok(), out: [0; 512], n: 0 }
     }
 
-    fn root(&self) -> Result<u32, Error> {
+    fn root(&self) -> Result<CapRef<'static, Dir>, Error> {
         self.root.ok_or(Error::NotFound)
     }
 
@@ -94,7 +105,7 @@ fn write_all(fd: u64, mut b: &[u8]) -> Result<(), Error> {
 }
 
 impl Host for Native {
-    type File = u32;
+    type File = Cap<File>;
 
     fn cwd(&self) -> &[u8] {
         sys::cwd()
@@ -143,7 +154,7 @@ impl Host for Native {
 
     fn stat(&mut self, path: &[u8]) -> Result<Stat, Error> {
         let mut nb = [0u8; PATH_MAX + 2];
-        let st = sys::stat_at(self.root()?, below(path, &mut nb)).map_err(fs_err)?;
+        let st = sys::fs::stat_at(self.root()?, below(path, &mut nb)).map_err(fs_err)?;
         Ok(Stat {
             kind: if st.is_dir() { Kind::Dir } else { Kind::File },
             size: st.size,
@@ -154,14 +165,14 @@ impl Host for Native {
 
     fn readdir(&mut self, path: &[u8], index: u32, name: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error> {
         let mut nb = [0u8; PATH_MAX + 2];
-        match sys::readdir_at(self.root()?, below(path, &mut nb), index, name).map_err(fs_err)? {
+        match sys::fs::readdir_at(self.root()?, below(path, &mut nb), index, name).map_err(fs_err)? {
             None => Ok(None),
             Some(e) if e.cut => Err(Error::TooLong),
             Some(e) => Ok(Some(Entry { kind: if e.is_dir { Kind::Dir } else { Kind::File }, size: e.size })),
         }
     }
 
-    fn open(&mut self, path: &[u8], mode: Open) -> Result<u32, Error> {
+    fn open(&mut self, path: &[u8], mode: Open) -> Result<Cap<File>, Error> {
         let flags = match mode {
             Open::Read => sys::OpenFlags::READ,
             Open::Truncate => sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | sys::OpenFlags::TRUNCATE,
@@ -169,58 +180,51 @@ impl Host for Native {
             Open::Create => sys::OpenFlags::WRITE | sys::OpenFlags::CREATE,
         };
         let mut nb = [0u8; PATH_MAX + 2];
-        let rc = sys::open_at(self.root()?, below(path, &mut nb), flags);
-        match rc {
-            r if r >= 0 => Ok(r as u32),
+        match sys::fs::open_at(self.root()?, below(path, &mut nb), flags) {
+            Ok(f) => Ok(f),
             // The kernel's plain "the open failed".
-            -1 => Err(Error::NotFound),
-            r => Err(sys::Status::from_syscall_ret(r as i64).map_or(Error::Io, fs_err)),
+            Err(FsError::Refused) => Err(Error::NotFound),
+            Err(e) => Err(fs_err(e)),
         }
     }
 
-    fn read(&mut self, file: u32, buf: &mut [u8]) -> Result<usize, Error> {
-        match sys::file_read_typed(file, buf) {
-            r if r < 0 => Err(io_err(r)),
-            r => Ok(r as usize),
-        }
+    fn read(&mut self, file: &Cap<File>, buf: &mut [u8]) -> Result<usize, Error> {
+        sys::fs::read(file.as_ref(), buf).map_err(file_err)
     }
 
-    fn write(&mut self, file: u32, buf: &[u8]) -> Result<usize, Error> {
-        match sys::file_write_typed(file, buf) {
-            r if r < 0 => Err(io_err(r)),
-            r => Ok(r as usize),
-        }
+    fn write(&mut self, file: &Cap<File>, buf: &[u8]) -> Result<usize, Error> {
+        sys::fs::write(file.as_ref(), buf).map_err(file_err)
     }
 
-    fn close(&mut self, file: u32) {
-        let _ = sys::close_typed(file);
+    fn close(&mut self, file: Cap<File>) {
+        drop(file);
     }
 
     fn mkdir(&mut self, path: &[u8]) -> Result<(), Error> {
         let mut nb = [0u8; PATH_MAX + 2];
-        sys::mkdir_at(self.root()?, below(path, &mut nb)).map_err(fs_err)
+        sys::fs::mkdir_at(self.root()?, below(path, &mut nb)).map_err(fs_err)
     }
 
     fn unlink(&mut self, path: &[u8]) -> Result<(), Error> {
         let mut nb = [0u8; PATH_MAX + 2];
-        sys::unlink_at(self.root()?, below(path, &mut nb)).map_err(fs_err)
+        sys::fs::unlink_at(self.root()?, below(path, &mut nb)).map_err(fs_err)
     }
 
     fn rmdir(&mut self, path: &[u8]) -> Result<(), Error> {
         let mut nb = [0u8; PATH_MAX + 2];
-        sys::rmdir_at(self.root()?, below(path, &mut nb)).map_err(fs_err)
+        sys::fs::rmdir_at(self.root()?, below(path, &mut nb)).map_err(fs_err)
     }
 
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error> {
         let (mut a, mut b) = ([0u8; PATH_MAX + 2], [0u8; PATH_MAX + 2]);
         let (fa, fb) = (below(from, &mut a), below(to, &mut b));
         // Across two volumes the kernel answers `Invalid`.
-        sys::rename_at(self.root()?, fa, fb).map_err(|e| if e == sys::Status::Invalid { Error::OtherVolume } else { fs_err(e) })
+        sys::fs::rename_at(self.root()?, fa, fb).map_err(|e| if e == FsError::Invalid { Error::OtherVolume } else { fs_err(e) })
     }
 
     fn fs_info(&mut self, path: &[u8]) -> Result<FsInfo, Error> {
         let (mut nb, mut st) = ([0u8; PATH_MAX + 2], [0u8; STATFS_BYTES]);
-        sys::statfs_at(self.root()?, below(path, &mut nb), &mut st).map_err(fs_err)?;
+        sys::fs::statfs_at(self.root()?, below(path, &mut nb), &mut st).map_err(fs_err)?;
         let u32_at = |o: usize| u32::from_le_bytes(st[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(st[o..o + 8].try_into().unwrap());
         Ok(FsInfo {

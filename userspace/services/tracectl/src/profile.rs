@@ -93,11 +93,11 @@ const WINDOW: usize = 4096;
 /// when the offset is behind it. The symbol table is read in order, so the
 /// reopen happens a few times, not per read.
 struct FileAt {
-    /// The directory `path` is opened beneath (a `Cap<Dir>`).
-    dir: u32,
+    /// The directory `path` is opened beneath.
+    dir: Option<CapRef<'static, Dir>>,
     /// NUL-terminated, without a leading `/`.
     path: [u8; 64],
-    cap: Option<u32>,
+    cap: Option<Cap<File>>,
     /// The file offset the next read of `cap` starts at.
     pos: u64,
     win: [u8; WINDOW],
@@ -107,38 +107,34 @@ struct FileAt {
 
 impl FileAt {
     const fn new() -> FileAt {
-        FileAt { dir: 0, path: [0; 64], cap: None, pos: 0, win: [0; WINDOW], win_off: 0, win_len: 0 }
+        FileAt { dir: None, path: [0; 64], cap: None, pos: 0, win: [0; WINDOW], win_off: 0, win_len: 0 }
     }
 
     /// Open `path` (not NUL-terminated; a leading `/` names the same file as
     /// none) beneath `dir`; whether it opened.
-    fn open(&mut self, dir: u32, path: &[u8]) -> bool {
+    fn open(&mut self, dir: CapRef<'static, Dir>, path: &[u8]) -> bool {
         let path = sys::below_root(path);
         if path.len() >= 64 {
             return false;
         }
-        self.dir = dir;
+        self.dir = Some(dir);
         self.path = [0; 64];
         self.path[..path.len()].copy_from_slice(path);
         self.reopen()
     }
 
     fn close(&mut self) {
-        if let Some(c) = self.cap.take() {
-            let _ = sys::close_typed(c);
-        }
+        self.cap = None;
     }
 
     fn reopen(&mut self) -> bool {
-        if let Some(c) = self.cap.take() {
-            let _ = sys::close_typed(c);
-        }
+        self.cap = None;
+        let Some(dir) = self.dir else { return false };
         let n = self.path.iter().position(|&b| b == 0).unwrap_or(0);
-        let c = sys::open_at(self.dir, &self.path[..n + 1], sys::OpenFlags::READ);
-        if c < 0 {
+        let Ok(c) = sys::fs::open_at(dir, &self.path[..n + 1], sys::OpenFlags::READ) else {
             return false;
-        }
-        self.cap = Some(c as u32);
+        };
+        self.cap = Some(c);
         self.pos = 0;
         self.win_len = 0;
         true
@@ -150,22 +146,16 @@ impl FileAt {
         if want < self.pos && !self.reopen() {
             return false;
         }
-        let Some(cap) = self.cap else { return false };
+        let Some(cap) = self.cap.as_ref().map(Cap::as_ref) else { return false };
         while self.pos < want {
             let n = ((want - self.pos) as usize).min(WINDOW);
-            let r = sys::file_read_typed(cap, &mut self.win[..n]);
-            if r <= 0 {
-                return false;
-            }
+            let Ok(r @ 1..) = sys::fs::read(cap, &mut self.win[..n]) else { return false };
             self.pos += r as u64;
         }
         let mut len = 0;
         while len < WINDOW {
-            let r = sys::file_read_typed(cap, &mut self.win[len..]);
-            if r <= 0 {
-                break;
-            }
-            len += r as usize;
+            let Ok(r @ 1..) = sys::fs::read(cap, &mut self.win[len..]) else { break };
+            len += r;
         }
         self.pos += len as u64;
         self.win_off = want;
@@ -232,22 +222,17 @@ fn profile_usage() -> i32 {
 }
 
 /// Create (or truncate) `path` beneath `root` for writing; a capability.
-fn create(root: u32, path: &[u8]) -> Result<u32, i32> {
+fn create(root: CapRef<'_, Dir>, path: &[u8]) -> Result<Cap<File>, i32> {
     if path.len() >= 64 {
         return Err(profile_usage());
     }
-    let f = open_beneath(root, path, REWRITE);
-    if f < 0 {
-        return Err(err_rc(b"open", f));
-    }
-    Ok(f as u32)
+    open_beneath(root, path, REWRITE).map_err(|e| err_rc(b"open", -(e.code() as isize)))
 }
 
 fn close_out(out: &mut Out) {
     out.flush();
     if let Some(f) = out.file.take() {
-        let _ = sys::fsync_typed(f);
-        let _ = sys::close_typed(f);
+        let _ = sys::fs::fsync(f.as_ref());
     }
 }
 
@@ -265,7 +250,7 @@ enum Outcome {
 }
 
 /// Load `path`'s symbols into `r` through `f`.
-fn load_symbols(r: &mut Syms, f: &mut FileAt, root: u32, path: &[u8]) -> Outcome {
+fn load_symbols(r: &mut Syms, f: &mut FileAt, root: CapRef<'static, Dir>, path: &[u8]) -> Outcome {
     if !f.open(root, path) {
         return Outcome::CannotOpen;
     }
@@ -339,24 +324,14 @@ pub(crate) fn run() -> i32 {
     if let Some(p) = opts.perfetto {
         match create(root, p) {
             Ok(f) => perfetto = Some(f),
-            Err(code) => {
-                if let Some(f) = folded {
-                    let _ = sys::close_typed(f);
-                }
-                return code;
-            }
+            Err(code) => return code,
         }
     }
     // SAFETY: the one reference to the static state, in a single-threaded program.
     let st = unsafe { &mut *STATE.0.get() };
     let r = match drain(&opts, st, perfetto.is_some()) {
         Ok(r) => r,
-        Err(code) => {
-            for f in [folded, perfetto].into_iter().flatten() {
-                let _ = sys::close_typed(f);
-            }
-            return code;
-        }
+        Err(code) => return code,
     };
     report(&opts, st, root, folded, perfetto, &r);
     0
@@ -450,7 +425,7 @@ fn drain(opts: &Opts, st: &mut State, log_wanted: bool) -> Result<Run, i32> {
 
 /// Name the addresses, write the outputs and the summary.
 #[inline(never)]
-fn report(opts: &Opts, st: &mut State, root: u32, folded: Option<u32>, perfetto: Option<u32>, r: &Run) {
+fn report(opts: &Opts, st: &mut State, root: CapRef<'static, Dir>, folded: Option<Cap<File>>, perfetto: Option<Cap<File>>, r: &Run) {
     for s in st.table.stacks() {
         for &f in s.frames() {
             if s.user { st.user.add(f) } else { st.kernel.add(f) }

@@ -39,13 +39,13 @@ fn copy_file<H: Host>(h: &mut H, from: &PathBuf, to: &PathBuf, buf: &mut [u8]) -
     };
     let r = (|| -> Result<(), Error> {
         loop {
-        let n = h.read(src, buf)?;
+        let n = h.read(&src, buf)?;
         if n == 0 {
             return Ok(());
         }
         let mut done = 0;
         while done < n {
-            let w = h.write(dst, &buf[done..n])?;
+            let w = h.write(&dst, &buf[done..n])?;
             if w == 0 {
                 return Err(Error::NoSpace);
             }

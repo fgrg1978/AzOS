@@ -21,7 +21,7 @@ impl<'b> LineReader<'b> {
     }
 
     /// The next line without its `\n`; `None` at the end.
-    pub fn next<H: Host>(&mut self, h: &mut H, src: Src<H::File>) -> Result<Option<&[u8]>, Error> {
+    pub fn next<H: Host>(&mut self, h: &mut H, src: Src<&H::File>) -> Result<Option<&[u8]>, Error> {
         self.start += self.taken;
         self.taken = 0;
         loop {

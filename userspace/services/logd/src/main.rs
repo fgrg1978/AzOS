@@ -31,6 +31,8 @@
 #![no_main]
 
 use azos_libsys as sys;
+use sys::targets::Dir;
+use sys::CapRef;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut};
@@ -78,7 +80,7 @@ const BATCH: usize = 4096;
 /// The volume, over libsys: opens are beneath the root `Cap<Dir>`, and the
 /// write authority is the row's `/fat` tree.
 struct SysVol {
-    root: u32,
+    root: CapRef<'static, Dir>,
 }
 
 impl SysVol {
@@ -94,41 +96,30 @@ impl SysVol {
 impl Vol for SysVol {
     fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
         let (p, n) = Self::path(name);
-        let h = sys::open_at(self.root, &p[..n], sys::OpenFlags::READ);
-        if h < 0 {
+        let Ok(file) = sys::fs::open_at(self.root, &p[..n], sys::OpenFlags::READ) else {
             return false;
-        }
+        };
         let mut buf = [0u8; 512];
-        loop {
-            let r = sys::file_read_typed(h as u32, &mut buf);
-            if r <= 0 {
-                break;
-            }
-            f(&buf[..r as usize]);
+        while let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf) {
+            f(&buf[..r]);
         }
-        let _ = sys::close_typed(h as u32);
         true
     }
 
     fn append(&mut self, name: &[u8], truncate: bool, data: &[u8]) -> bool {
         let (p, n) = Self::path(name);
         let flags = sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | if truncate { sys::OpenFlags::TRUNCATE } else { sys::OpenFlags::APPEND };
-        let h = sys::open_at(self.root, &p[..n], flags);
-        if h < 0 {
+        let Ok(file) = sys::fs::open_at(self.root, &p[..n], flags) else {
             return false;
-        }
+        };
         let mut done = 0;
         while done < data.len() {
-            let r = sys::file_write_typed(h as u32, &data[done..]);
-            if r <= 0 {
-                let _ = sys::close_typed(h as u32);
-                return false;
+            match sys::fs::write(file.as_ref(), &data[done..]) {
+                Ok(r @ 1..) => done += r,
+                _ => return false,
             }
-            done += r as usize;
         }
-        let ok = sys::fsync_typed(h as u32) >= 0;
-        let _ = sys::close_typed(h as u32) >= 0;
-        ok
+        sys::fs::fsync(file.as_ref()).is_ok()
     }
 }
 
@@ -482,7 +473,7 @@ fn reader_into(m: &mut MaybeUninit<Merge<PAYLOAD>>, region: Region) {
 /// files' scan and the resume's line are several KiB, and the drain never
 /// needs them.
 #[inline(never)]
-fn open(region: Region, root: u32) -> (&'static mut Sink, bool) {
+fn open(region: Region, root: CapRef<'static, Dir>) -> (&'static mut Sink, bool) {
     let mut vol = SysVol { root };
     let limit = azos_limits::LOGD_FILE_KB as u64 * 1024;
     let (store, tail) = Store::recover(&mut vol, azos_limits::LOGD_FILES_KEEP as u8, limit);
@@ -553,12 +544,11 @@ fn run() -> i32 {
         say(b"logd: the klog.ring is not a record region this build reads\n");
         return 0;
     };
-    let root = sys::root_dir();
-    if root < 0 {
+    let Ok(root) = sys::fs::root() else {
         say(b"logd: no root directory granted\n");
         return 0;
-    }
-    let (sink, resumed) = open(region, root as u32);
+    };
+    let (sink, resumed) = open(region, root);
     let hz = sink.hz;
     say(b"[logd] AzOS record sink (klog.ring to KLOGn.TXT)\n");
     // What the ring dropped before this run read it, and no earlier run

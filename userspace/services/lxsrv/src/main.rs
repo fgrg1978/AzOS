@@ -235,23 +235,7 @@ fn map_module(p: &Placement) -> bool {
 // ── the module path ─────────────────────────────────────────────────────────
 
 fn read_module(buf: &mut [u8]) -> Option<usize> {
-    let h = sys::open_root(MODULE_PATH, sys::OpenFlags::READ);
-    if h < 0 {
-        return None;
-    }
-    let mut n = 0;
-    loop {
-        if n == buf.len() {
-            break;
-        }
-        let r = sys::file_read_typed(h as u32, &mut buf[n..]);
-        if r <= 0 {
-            break;
-        }
-        n += r as usize;
-    }
-    sys::close_typed(h as u32);
-    Some(n)
+    read_file(MODULE_PATH, buf)
 }
 
 // ── Linux modules built by Kbuild ──────────────────────────────
@@ -343,19 +327,12 @@ fn read_static(path: &[u8]) -> Option<&'static [u8]> {
 }
 
 fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
-    let h = sys::open_root(path, sys::OpenFlags::READ);
-    if h < 0 {
-        return None;
-    }
+    let file = sys::fs::open_root(path, sys::OpenFlags::READ).ok()?;
     let mut n = 0;
     while n < buf.len() {
-        let r = sys::file_read_typed(h as u32, &mut buf[n..]);
-        if r <= 0 {
-            break;
-        }
-        n += r as usize;
+        let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf[n..]) else { break };
+        n += r;
     }
-    sys::close_typed(h as u32);
     Some(n)
 }
 
