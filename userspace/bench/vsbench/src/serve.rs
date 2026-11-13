@@ -200,6 +200,6 @@ fn frame_produce(mut p: sys::BytesProducer, n: u64) {
 /// This task's hart, slot 4 of `DOMAIN_TASKINFO` (as `vsbench`'s `current_cpu`).
 fn hart() -> u64 {
     let mut buf = [0u8; sys::TASKINFO_BYTES];
-    if sys::taskinfo(&mut buf) != sys::TASKINFO_BYTES as isize { return u64::MAX; }
+    if sys::taskinfo(&mut buf) != Ok(sys::TASKINFO_BYTES) { return u64::MAX; }
     u64::from_le_bytes([buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39]])
 }

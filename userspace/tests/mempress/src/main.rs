@@ -420,7 +420,7 @@ fn run_into_the_limit(p: &mut Pressure, chunk: usize) {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    let free = sys::meminfo().max(0) as usize;
+    let free = sys::meminfo().unwrap_or(0) as usize;
     let target = free + free / 2;
     let chunk = (free / 64).max(16);
     say(b"start", &[(b"free", free as u64), (b"target", target as u64), (b"chunk", chunk as u64), (b"page", PAGE as u64)]);
@@ -448,7 +448,7 @@ pub extern "C" fn _start() -> ! {
     verify(n, chunk, false);
     verify(n, chunk, true);
     verify_object(shared, OBJECT_PAGES);
-    say(b"contents PASS", &[(b"pages", pages as u64), (b"free_now", sys::meminfo().max(0) as u64)]);
+    say(b"contents PASS", &[(b"pages", pages as u64), (b"free_now", sys::meminfo().unwrap_or(0))]);
     release(n, chunk);
 
     purge_round_trip(&ctl, &mut p, victim, chunk);

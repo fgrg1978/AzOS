@@ -151,6 +151,16 @@ fn expect_eq(name: &[u8], rc: isize, want: isize) {
     report(name, rc == want, rc);
 }
 
+/// Free physical pages, or the negative status of the refusal.
+fn free_pages() -> isize {
+    sys::meminfo().map_or_else(|e| -(e.code() as isize), |n| n as isize)
+}
+
+/// A count the caller's Domain answered, or the negative status.
+fn info_word(r: Result<usize, sys::call_error::DomainError>) -> isize {
+    r.map_or_else(|e| -(e.code() as isize), |n| n as isize)
+}
+
 /// A device call's answer as the kernel's word: 0, or the negative status.
 fn word(r: Result<(), sys::call_error::DeviceError>) -> isize {
     r.err().map_or(0, |e| -(e.code() as isize))
@@ -831,7 +841,7 @@ fn check_process() {
     // `sys_meminfo` returns FREE PAGES, not bytes. The old doc said "total
     // memory in bytes"; a page count on any bootable configuration is > 0
     // and far below what a byte count would be.
-    expect_pos(b"meminfo() > 0 (free PAGES, not bytes)", sys::meminfo());
+    expect_pos(b"meminfo() > 0 (free PAGES, not bytes)", free_pages());
 
     // `sys_uptime` is the raw CLINT mtime counter, NOT milliseconds. The
     // only portable assertion is monotonicity.
@@ -1273,7 +1283,7 @@ fn check_uptime_without_a_trap() {
 /// block, and nowhere else.
 fn voluntary_switches() -> u64 {
     let mut ti = [0u8; sys::TASKINFO_BYTES];
-    if sys::taskinfo(&mut ti) != sys::TASKINFO_BYTES as isize {
+    if sys::taskinfo(&mut ti) != Ok(sys::TASKINFO_BYTES) {
         return 0;
     }
     u64::from_le_bytes([ti[16], ti[17], ti[18], ti[19], ti[20], ti[21], ti[22], ti[23]])
@@ -1841,7 +1851,7 @@ const EXIT_FOOTPRINT_PAGES: usize = 8;
 /// with it. A break, not a `static`: a bss array would be mapped at load and
 /// charged to the row's budget, which the `mem-quota-canary` row measures.
 fn touch_exit_reap(pages: usize) -> (isize, isize) {
-    let before = sys::meminfo();
+    let before = free_pages();
     let mut digits = [0u8; 20];
     let pid = spawn_child(&[b"touch", dec(pages as u64, &mut digits), b"0"]);
     if pid <= 0 {
@@ -1862,11 +1872,11 @@ fn touch_exit_reap(pages: usize) -> (isize, isize) {
     // measures, the slot-reuse question: 50 x 2 ms is far shorter than "until
     // some later task creation reuses the slot", which never happens inside
     // this loop.
-    let mut delta = sys::meminfo() - before;
+    let mut delta = free_pages() - before;
     let mut looks = 0;
     while delta != 0 && looks < 50 {
         sys::sleep(2);
-        delta = sys::meminfo() - before;
+        delta = free_pages() - before;
         looks += 1;
     }
     (got, delta)
@@ -1965,13 +1975,13 @@ fn check_exit_storm() {
     let mut first_short = -1isize;
     for i in 0..EXIT_STORM_SPAWNS {
         let code = (i % 100) as i32;
-        let before = sys::meminfo();
+        let before = free_pages();
         let (pid, got, status) = storm_child(code);
         if pid <= 0 {
             break;
         }
         spawned += 1;
-        if sys::meminfo() < before {
+        if free_pages() < before {
             short += 1;
             if first_short < 0 { first_short = i as isize; }
         }
@@ -3606,12 +3616,12 @@ fn check_kernel_stubs() {
     {
         let mut ti = [0u8; sys::TASKINFO_BYTES];
         expect_eq(b"taskinfo() -> TASKINFO_BYTES",
-                  sys::taskinfo(&mut ti), sys::TASKINFO_BYTES as isize);
+                  info_word(sys::taskinfo(&mut ti)), sys::TASKINFO_BYTES as isize);
         let tid = u64::from_le_bytes([ti[0], ti[1], ti[2], ti[3],
                                       ti[4], ti[5], ti[6], ti[7]]);
         expect_eq(b"taskinfo() reports OUR tid", tid as isize, sys::getpid());
         expect_err(b"taskinfo() refuses a short buffer",
-                   sys::taskinfo(&mut ti[..sys::TASKINFO_BYTES - 1]));
+                   info_word(sys::taskinfo(&mut ti[..sys::TASKINFO_BYTES - 1])));
     }
 }
 

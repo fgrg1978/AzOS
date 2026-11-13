@@ -1643,8 +1643,7 @@ const VDSO_PUBLISH_SPINS: u64 = 20_000_000;
 #[cfg(feature = "azos")]
 fn vdso_task_lanes(abi: &impl Abi, floor_ns: u64) {
     use azos_libsys as sys;
-    let va = sys::vdso_task_map();
-    if va <= 0 { fail_line(abi, b"vdso-task map", va as i64); return; }
+    if let Err(e) = sys::vdso_task_map() { fail_line(abi, b"vdso-task map", -(e.code() as i64)); return; }
     let Some(cap) = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_ENCODER) else {
         fail_line(abi, b"sensor-read-vdso sensor endpoint lookup", -2);
         return;

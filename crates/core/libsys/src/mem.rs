@@ -7,7 +7,7 @@ use core::ptr::NonNull;
 
 use azos_abi::call_error::MemError;
 use azos_abi::cap::{targets::Shm, Cap};
-use azos_abi::invoke::{DOMAIN_MPROTECT, DOMAIN_SELF};
+use azos_abi::invoke::{DOMAIN_MPROTECT, DOMAIN_SELF, MEMOBJ_RESTORE};
 use azos_abi::syscall_nr::{SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP};
 
 use super::{invoke, syscall2, syscall3, syscall5};
@@ -63,6 +63,16 @@ pub fn create(pages: u64, perms: u64) -> Result<Cap<Shm>, MemError> {
 #[inline(always)]
 pub fn map(shm: &Cap<Shm>) -> Result<NonNull<u8>, MemError> {
     address(unsafe { syscall2(SYS_MO_MAP, shm.raw() as u64, 0) })
+}
+
+/// Bring every page of `shm` that is out back into memory, with this
+/// process's reference on it (`MEMOBJ_RESTORE`): what a real-time process
+/// calls in its setup phase, before it maps a shared swappable region, never
+/// in its loop (it may wait on the swap device). Needs `READ` and `MAP`, and
+/// a process that pins memory (`Invalid` otherwise).
+#[inline(always)]
+pub fn restore(shm: &Cap<Shm>) -> Result<(), MemError> {
+    done(invoke(shm.raw(), MEMOBJ_RESTORE, [0; 4]).0)
 }
 
 #[inline(always)]

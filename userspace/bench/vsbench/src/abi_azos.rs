@@ -81,7 +81,7 @@ impl Abi for AzosAbi {
     #[inline(always)]
     fn ctx_switches(&self) -> Option<(u64, u64)> {
         let mut buf = [0u8; sys::TASKINFO_BYTES];
-        if sys::taskinfo(&mut buf) != sys::TASKINFO_BYTES as isize { return None; }
+        if sys::taskinfo(&mut buf) != Ok(sys::TASKINFO_BYTES) { return None; }
         // Fields 2 and 3 of the blob: voluntary, preempted. See DOMAIN_TASKINFO.
         let g = |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap());
         Some((g(2), g(3)))
@@ -90,7 +90,7 @@ impl Abi for AzosAbi {
     /// Slot 4 of the same blob.
     fn current_cpu(&self) -> Option<u64> {
         let mut buf = [0u8; sys::TASKINFO_BYTES];
-        if sys::taskinfo(&mut buf) != sys::TASKINFO_BYTES as isize { return None; }
+        if sys::taskinfo(&mut buf) != Ok(sys::TASKINFO_BYTES) { return None; }
         Some(u64::from_le_bytes(buf[32..40].try_into().unwrap()))
     }
 
@@ -135,7 +135,7 @@ impl Abi for AzosAbi {
     fn placement(&self) -> fn() -> Option<u64> {
         fn stamp() -> Option<u64> {
             let mut buf = [0u8; sys::TASKINFO_BYTES];
-            if sys::taskinfo(&mut buf) != sys::TASKINFO_BYTES as isize { return None; }
+            if sys::taskinfo(&mut buf) != Ok(sys::TASKINFO_BYTES) { return None; }
             let g = |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap());
             Some(g(3) << 16 | (g(4) & 0xFFFF))
         }

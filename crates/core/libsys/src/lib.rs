@@ -542,17 +542,19 @@ use azos_abi::vdso::{
 static VDSO_TASK_VA: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Map this task's own vDSO page (`DOMAIN_VDSO_MAP`) and remember
-/// where. Returns the user address, or `-Status`. Idempotent.
+/// where: the user address. Idempotent.
 ///
 /// A forked child does not inherit the mapping (the kernel gives a child no
 /// per-task page), and the remembered address is the
 /// parent's: a child calls this again before reading.
-pub fn vdso_task_map() -> isize {
-    let r = domain_op(invoke_abi::DOMAIN_VDSO_MAP, [0; 4]);
-    if r > 0 {
-        VDSO_TASK_VA.store(r as usize, core::sync::atomic::Ordering::Release);
+pub fn vdso_task_map() -> Result<usize, call_error::DomainError> {
+    match domain_op(invoke_abi::DOMAIN_VDSO_MAP, [0; 4]) {
+        r if r > 0 => {
+            VDSO_TASK_VA.store(r as usize, core::sync::atomic::Ordering::Release);
+            Ok(r as usize)
+        }
+        r => Err(call_error::DomainError::from_word(r)),
     }
-    r
 }
 
 /// Read `f` from the per-task page under its seqlock. `None` when the page is
@@ -1925,8 +1927,11 @@ pub fn statfs_at(dir: u32, name: &[u8], out: &mut [u8]) -> Result<(), Status> {
 /// `sys_meminfo` (`handlers.rs::sys_meminfo`) is `pmm::free_pages() as i64` — a page
 /// count, not "total memory in bytes" as this doc used to claim. Multiply by
 /// the 4096-byte page size for bytes.
-pub fn meminfo() -> isize {
-    invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_MEMINFO, [0; 4]).0
+pub fn meminfo() -> Result<u64, call_error::DomainError> {
+    match invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_MEMINFO, [0; 4]).0 {
+        r if r >= 0 => Ok(r as u64),
+        r => Err(call_error::DomainError::from_word(r)),
+    }
 }
 
 /// Byte count [`taskinfo`] writes — re-exported so a caller can size its
@@ -1935,15 +1940,18 @@ pub use azos_abi::syscall_nr::TASKINFO_BYTES;
 
 /// Facts about the CALLING task: tid, priority, the two context switch
 /// counts and the hart it is running on. Writes [`TASKINFO_BYTES`] into `out`
-/// and returns that many, or `Invalid` if the buffer is short.
+/// and answers that many; `Invalid` for a short buffer.
 ///
 /// The switch counts are the reason this exists. They are the equivalent of
 /// Linux's `voluntary_ctxt_switches` / `nonvoluntary_ctxt_switches`, and both
 /// sides count SWITCHES, not calls: a yield that found nothing better to run
 /// did not switch and is in neither number. Without that a benchmark cannot
 /// tell "we switch slowly" from "they never switched".
-pub fn taskinfo(out: &mut [u8]) -> isize {
-    invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_TASKINFO, [out.as_mut_ptr() as u64, out.len() as u64, 0, 0]).0
+pub fn taskinfo(out: &mut [u8]) -> Result<usize, call_error::DomainError> {
+    match invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_TASKINFO, [out.as_mut_ptr() as u64, out.len() as u64, 0, 0]).0 {
+        r if r >= 0 => Ok(r as usize),
+        r => Err(call_error::DomainError::from_word(r)),
+    }
 }
 
 /// The RISC-V `time` counter — **ticks, not milliseconds**.
@@ -2227,8 +2235,8 @@ pub fn cap_lookup_endpoint(name: &[u8], need: u8, deny: u8) -> isize {
 /// This task's capability to the kernel-hosted interface with host key `key`
 /// (`azos_devif::key`) that carries `badge` (the resource the topology row
 /// stamped: a pin, a bus and an address, a wheel pair; 0 for an interface
-/// with no resource), or `NotFound`. See [`dev`].
-pub fn cap_lookup_host(key: u16, badge: u32) -> isize {
+/// with no resource), or `NotFound`. [`dev::lookup`] is its typed form.
+pub(crate) fn cap_lookup_host(key: u16, badge: u32) -> isize {
     unsafe { syscall4(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, ty::ENDPOINT.raw() as u64, (key as u64) << 32 | badge as u64) }
 }
 
@@ -2680,18 +2688,8 @@ pub fn shm_release_typed(cap: u32) -> isize {
 /// this process holds on the region behind a `Cap<Shm>` (`MEMOBJ_END_DROP`): the
 /// kernel keeps the end counts, and wakes the peers when this was the last
 /// holder of an end. Requires `READ`.
-pub fn shm_end_drop_typed(cap: u32, ends: u64) -> isize {
+pub(crate) fn shm_end_drop_typed(cap: u32, ends: u64) -> isize {
     invoke(cap, invoke_abi::MEMOBJ_END_DROP, [ends, 0, 0, 0]).0
-}
-
-/// Bring every page of the object behind a `Cap<Shm>` that is out back into
-/// memory, with this process's reference on it (`MEMOBJ_RESTORE`): what a
-/// real-time process calls in its setup phase, before it maps a shared
-/// swappable object, never in its loop (it may wait on the swap device).
-/// Requires `READ` and `MAP`, and a process that pins memory (`Invalid`
-/// otherwise). 0 or `-Status`.
-pub fn shm_restore_typed(cap: u32) -> isize {
-    invoke(cap, invoke_abi::MEMOBJ_RESTORE, [0; 4]).0
 }
 
 // ===========================================================================

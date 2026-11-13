@@ -382,6 +382,18 @@ mod tests {
         assert_eq!(c[2], (SYS_MO_MAP, [shm.raw() as u64, 0, 0, 0, 0, 0]));
         let _ = shm.into_raw();
     }
+
+    /// A restore is an op of the region's own handle; a process that does not
+    /// pin memory is refused.
+    #[test]
+    fn a_restore_is_an_op_of_the_region() {
+        let shm = Cap::<targets::Shm>::from_raw(word::<targets::Shm>(2)).unwrap();
+        kernel(&[0, -(Status::Invalid as isize)]);
+        assert_eq!(mem::restore(&shm), Ok(()));
+        assert_eq!(mem::restore(&shm), Err(MemError::Invalid));
+        assert_eq!(calls()[0].1[..2], [shm.raw() as u64, azos_abi::invoke::MEMOBJ_RESTORE as u64]);
+        let _ = shm.into_raw();
+    }
 }
 
 /// The io_ring, the ports and the calls through endpoints (`ring`, `port`,
