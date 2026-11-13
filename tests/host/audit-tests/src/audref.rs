@@ -227,6 +227,11 @@ impl Boot {
     }
 }
 
+/// A period's lines (the image's are in `.bss`).
+fn lines() -> &'static mut [u8; crate::sink::BATCH] {
+    Box::leak(Box::new([0; crate::sink::BATCH]))
+}
+
 fn anchored(tpm: &Tpm) -> Options {
     Options { tpm_anchor: Some(tpm.anchor), tpm_counter: Some(tpm.counter), ..Options::default() }
 }
@@ -242,7 +247,7 @@ fn the_auditors_files_verify_whole_against_the_tpm() {
     b.pass(&mut tpm, 1);
     let mut mem = Mem::default();
     {
-        let (mut s, resumed) = Sink::open(&mut mem, b.reader(), HZ, KEEP, LIMIT, b.now);
+        let (mut s, resumed) = Sink::open(&mut mem, b.reader(), lines(), HZ, KEEP, LIMIT, b.now);
         assert!(!resumed, "nothing to resume on an empty volume");
         assert!(s.drain(b.now));
         b.events(3);
@@ -269,13 +274,13 @@ fn a_restart_writes_no_record_twice_and_skips_none() {
     b.pass(&mut tpm, 1);
     let mut mem = Mem::default();
     {
-        let (mut s, _) = Sink::open(&mut mem, b.reader(), HZ, KEEP, LIMIT, b.now);
+        let (mut s, _) = Sink::open(&mut mem, b.reader(), lines(), HZ, KEEP, LIMIT, b.now);
         assert!(s.drain(b.now));
     }
     b.events(4);
     b.pass(&mut tpm, 61);
     {
-        let (mut s, resumed) = Sink::open(&mut mem, b.reader(), HZ, KEEP, LIMIT, b.now);
+        let (mut s, resumed) = Sink::open(&mut mem, b.reader(), lines(), HZ, KEEP, LIMIT, b.now);
         assert!(resumed, "the ring still holds the files' last record");
         assert!(s.drain(b.now));
     }
@@ -296,14 +301,14 @@ fn a_new_boot_is_read_from_its_first_record_behind_a_seam() {
     b.events(6);
     b.pass(&mut tpm, 1);
     {
-        let (mut s, _) = Sink::open(&mut mem, b.reader(), HZ, KEEP, LIMIT, b.now);
+        let (mut s, _) = Sink::open(&mut mem, b.reader(), lines(), HZ, KEEP, LIMIT, b.now);
         assert!(s.drain(b.now));
     }
     let mut c = Boot::new(64, &tpm, 6);
     c.events(2);
     c.pass(&mut tpm, 1);
     {
-        let (mut s, resumed) = Sink::open(&mut mem, c.reader(), HZ, KEEP, LIMIT, c.now);
+        let (mut s, resumed) = Sink::open(&mut mem, c.reader(), lines(), HZ, KEEP, LIMIT, c.now);
         assert!(!resumed, "another boot's ring");
         assert!(s.drain(c.now));
     }
@@ -321,7 +326,7 @@ fn a_lapped_auditor_says_which_records_and_the_verifier_reports_them_missing() {
     let mut tpm = Tpm { anchor: [0; 32], counter: 0 };
     let mut b = Boot::new(32, &tpm, 5);
     let mut mem = Mem::default();
-    let (mut s, _) = Sink::open(&mut mem, b.reader(), HZ, KEEP, LIMIT, b.now);
+    let (mut s, _) = Sink::open(&mut mem, b.reader(), lines(), HZ, KEEP, LIMIT, b.now);
     assert!(s.drain(b.now));
     // The sealer keeps up; the auditor does not read for 48 records.
     for _ in 0..6 {
@@ -355,7 +360,7 @@ fn a_refused_write_is_written_again_and_once() {
     b.pass(&mut tpm, 1);
     let mut mem = Mem::default();
     {
-        let (mut s, _) = Sink::open(&mut mem, b.reader(), HZ, KEEP, LIMIT, b.now);
+        let (mut s, _) = Sink::open(&mut mem, b.reader(), lines(), HZ, KEEP, LIMIT, b.now);
         s.vol().refuse = true;
         assert!(!s.drain(b.now));
         assert_eq!(s.reader().cursor(), 0, "back where the files are");

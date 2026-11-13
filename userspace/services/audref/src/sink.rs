@@ -37,7 +37,9 @@ pub const MODULE: &str = "audref";
 pub const BATCH: usize = 4096;
 
 /// The auditor's state: the files, the reader, and how far the files hold.
-pub struct Sink<V: Vol> {
+/// The batch is the caller's (`.bss` in the image: a period's lines are no
+/// business of the stack).
+pub struct Sink<'b, V: Vol> {
     vol: V,
     store: Store,
     rd: Reader,
@@ -46,17 +48,18 @@ pub struct Sink<V: Vol> {
     committed: u64,
     stall: Stall,
     hz: u64,
-    batch: [u8; BATCH],
+    batch: &'b mut [u8; BATCH],
     n: usize,
 }
 
-impl<V: Vol> Sink<V> {
+impl<'b, V: Vol> Sink<'b, V> {
     /// Recover the files on `vol` (`keep` of at most `limit` bytes), and
     /// resume `rd` after their last record when the ring still is the stream
     /// it came from (true), or start it at the ring's oldest record behind a
-    /// seam. `hz` is the ring's timebase, `ts` now in it.
+    /// seam, writing into `batch`. `hz` is the ring's timebase, `ts` now in
+    /// it.
     #[inline(never)]
-    pub fn open(mut vol: V, mut rd: Reader, hz: u64, keep: u8, limit: u64, ts: u64) -> (Sink<V>, bool) {
+    pub fn open(mut vol: V, mut rd: Reader, batch: &'b mut [u8; BATCH], hz: u64, keep: u8, limit: u64, ts: u64) -> (Sink<'b, V>, bool) {
         let (store, tail) = Store::recover(&mut vol, &FILES, keep, limit);
         let ring = *rd.ring();
         let mut resumed = false;
@@ -77,7 +80,7 @@ impl<V: Vol> Sink<V> {
         if !resumed {
             rd.seek(ring.oldest());
         }
-        let mut s = Sink { vol, store, committed: rd.cursor(), rd, stall: Stall::new(), hz, batch: [0; BATCH], n: 0 };
+        let mut s = Sink { vol, store, committed: rd.cursor(), rd, stall: Stall::new(), hz, batch, n: 0 };
         let seq = s.rd.cursor().saturating_sub(1);
         let msg: &[u8] = if resumed { b"start: resumed after the last record" } else { START_FRESH };
         s.line(STORE_MODULE, seq, ts, msg);

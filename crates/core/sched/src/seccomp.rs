@@ -1152,11 +1152,12 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // (`SYS_SLEEP_UNTIL`), and writes its files beneath the root directory
     // (`NODE_OPENAT`, read the newest file's tail to resume, append,
     // `NODE_FSYNC`, `SYS_CAP_CLOSE`), plus its start-up lines on the console;
-    // the clock is `DOMAIN_UPTIME` where ring 3 may not read the counter. No
-    // spawn, no endpoint, no device, no network.
+    // the clock is `DOMAIN_UPTIME` where ring 3 may not read the counter; its
+    // batch is behind a `sys::Lock`, which yields while it is held
+    // (`SYS_YIELD`). No spawn, no endpoint, no device, no network.
     ImageProfile {
         image: "AUDREF.ELF",
-        syscalls: sys_nrs![SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL, SYS_MO_MAP],
+        syscalls: sys_nrs![SYS_EXIT, SYS_YIELD, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL, SYS_MO_MAP],
         audit: false,
         ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, NODE_FSYNC, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
         ifaces: NO_IFACES,

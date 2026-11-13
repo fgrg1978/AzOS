@@ -29,7 +29,10 @@ mod sink;
 
 use azos_libsys as sys;
 use azos_logstore::store::Vol;
-use sink::Sink;
+use sink::{Sink, BATCH};
+
+/// The period's lines, in `.bss`.
+static LINES: sys::Lock<[u8; BATCH]> = sys::Lock::new([0; BATCH]);
 
 /// `O_WRONLY`, `O_CREAT`, `O_TRUNC`, `O_APPEND` (`azos_fs` values).
 const O_WRONLY: u64 = 0x1;
@@ -126,7 +129,9 @@ fn run() -> i32 {
     }
     let hz = region.ts_hz();
     let limit = azos_limits::AUDREF_FILE_KB as u64 * 1024;
-    let (mut sink, _) = Sink::open(SysVol { root: root as u32 }, rd, hz, azos_limits::AUDREF_FILES_KEEP as u8, limit, ticks(hz));
+    // The one reference, for the life of the program.
+    let lines = LINES.lock().leak();
+    let (mut sink, _) = Sink::open(SysVol { root: root as u32 }, rd, lines, hz, azos_limits::AUDREF_FILES_KEEP as u8, limit, ticks(hz));
     say(b"[audref] AzOS reference auditor (klog.sec to SECn.TXT)\n");
     let period_ns = azos_limits::AUDREF_PERIOD_MS as u64 * 1_000_000;
     let mut next = sys::vdso_now_ns() + period_ns;
