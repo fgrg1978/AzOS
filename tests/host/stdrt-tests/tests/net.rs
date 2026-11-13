@@ -202,7 +202,7 @@ fn native_results_map_per_call() {
         assert_eq!(kind_of(ret(Status::NoMemory), op), Kind::OutOfMemory);
         assert_eq!(kind_of(ret(Status::BrokenPipe), op), Kind::BrokenPipe);
         assert_eq!(kind_of(ret(Status::Unsupported), op), Kind::Unsupported);
-        assert_eq!(kind_of(-110, op), Kind::TimedOut);
+        assert_eq!(kind_of(-(azos_abi::error::Status::TimedOut as isize), op), Kind::TimedOut);
         assert_eq!(kind_of(-4242, op), Kind::Other);
     }
 }
@@ -324,9 +324,9 @@ fn the_buffer_limits_are_the_kernels() {
 fn a_datagram_receive_waits_on_eagain_and_returns_an_empty_datagram() {
     assert_eq!(recv_step(false, 0), RecvStep::Data(0));
     assert_eq!(recv_step(false, 7), RecvStep::Data(7));
-    assert_eq!(recv_step(false, -11), RecvStep::Wait);
+    assert_eq!(recv_step(false, -(azos_abi::error::Status::Again as isize)), RecvStep::Wait);
     assert_eq!(recv_step(false, -1), RecvStep::Refused(Kind::InvalidInput));
     assert_eq!(recv_step(true, 0), RecvStep::Wait);
-    assert_eq!(recv_step(true, -218), RecvStep::Eof);
-    assert_eq!(recv_step(true, -11), RecvStep::Refused(Kind::WouldBlock));
+    assert_eq!(recv_step(true, -(azos_abi::error::Status::Eof as isize)), RecvStep::Eof);
+    assert_eq!(recv_step(true, -(azos_abi::error::Status::Again as isize)), RecvStep::Refused(Kind::WouldBlock));
 }

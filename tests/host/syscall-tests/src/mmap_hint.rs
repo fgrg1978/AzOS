@@ -40,9 +40,9 @@ const SLAB: usize = 64 * 1024;
 /// zig's `PageAllocator.map(64 KiB, align 64 KiB)`: the length plus the
 /// alignment less a page, so an aligned slab lies somewhere inside.
 const OVER: usize = 2 * SLAB - PAGE_SIZE;
-const EEXIST: i64 = -17;
-const ENOMEM: i64 = -12;
-const EINVAL: i64 = -22;
+const EEXIST: i64 = -(azos_abi::error::Status::Exists as i64);
+const ENOMEM: i64 = -(azos_abi::error::Status::NoMemory as i64);
+const EINVAL: i64 = -(azos_abi::error::Status::Invalid as i64);
 const EPERM: i64 = -1;
 
 /// A fresh, empty address space of a Linux task with no budget, its break at

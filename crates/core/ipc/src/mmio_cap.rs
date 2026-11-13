@@ -48,7 +48,7 @@ pub enum MmioMapError {
 
 impl MmioMapError {
     /// `Invalid`: the call cannot mean what it says.
-    pub const fn errno(self) -> Status {
+    pub const fn status(self) -> Status {
         Status::Invalid
     }
 }

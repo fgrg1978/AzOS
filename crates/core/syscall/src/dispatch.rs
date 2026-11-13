@@ -839,7 +839,7 @@ fn label_answer(handle: u64, replier: u32) {
 }
 
 /// Body of the `SYS_IPC_REPLY` arm, shared with
-/// `SYS_IPC_REPLY_ACCEPT`: 0 delivered, -2 stale, -1 refused. Why the
+/// `SYS_IPC_REPLY_ACCEPT`: 0 delivered, `Over` stale, -1 refused. Why the
 /// replier's identity comes from the scheduler is at the arm.
 fn fast_ipc_reply_words(handle: u64, words: [u64; 4]) -> i64 {
     // `handle` is the opaque handle from FAST_ACCEPT, **not** a slot index.
@@ -895,7 +895,7 @@ fn fast_ipc_reply_words(handle: u64, words: [u64; 4]) -> i64 {
             // The server keeps its scope: a reply to an exchange that is gone
             // answers nothing, and must not be a way to leave the request it
             // is still working on.
-            -2
+            azos_abi::error::Status::Over.to_syscall_ret()
         }
         azos_ipc::FastIpcReply::Refused => {
             ipc_trace!("[IPC] REPLY srv={} handle={:#x} REFUSED (not owner / not accepted)",
@@ -906,7 +906,7 @@ fn fast_ipc_reply_words(handle: u64, words: [u64; 4]) -> i64 {
 }
 
 /// Body of the `SYS_IPC_REPLY_ACCEPT` arm: 0-or-handle as the accept
-/// answers, -2 stale, -3 any other refusal of the reply. The ABI and the
+/// answers, `Over` stale, `NotOwner` any other refusal of the reply. The ABI and the
 /// fail-fast rule are at the arm.
 ///
 /// Stays in this file, beside [`fast_ipc_accept_into_waking`] and
@@ -932,8 +932,8 @@ fn fast_ipc_reply_accept(handle: u64, words: [u64; 4], out: &mut SyscallOut) -> 
             azos_ipc::endpoint::label::enter(server_tid, 0);
             fast_ipc_accept_into_waking(out, server_idx, server_tid, Some(next), Some((caller_tid, handle)))
         }
-        azos_ipc::FastIpcReply::Stale => -2,
-        azos_ipc::FastIpcReply::Refused => -3,
+        azos_ipc::FastIpcReply::Stale => azos_abi::error::Status::Over.to_syscall_ret(),
+        azos_ipc::FastIpcReply::Refused => azos_abi::error::Status::NotOwner.to_syscall_ret(),
     }
 }
 
@@ -1065,8 +1065,8 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         // **Fail-fast.** The accept already fills
         // all of a1..a5 (`SYSCALL_OUT_REGS`), so no register is left to report
         // the reply's outcome next to an accepted request. A reply that is not
-        // delivered therefore accepts nothing and returns at once: -2 stale,
-        // -3 any other refusal. The server still holds its answer, knows it
+        // delivered therefore accepts nothing and returns at once: `Over`
+        // stale, `NotOwner` any other refusal. The server still holds its answer, knows it
         // went nowhere, and pays one more trap on a path only a server bug or
         // a dead exchange reaches. The reply's own -1 cannot pass through,
         // because -1 already means what the accept means by it: the reply was

@@ -31,6 +31,7 @@ canary-vmmd-limited-unbounded = []
 canary-egress-open = ["azos_hv/canary-egress-open"]
 
 [dependencies]
+azos_abi = { path = "../../../crates/core/abi" }
 azos_common = { path = "../../../crates/core/common" }
 # The kernel's end of the trap ring and of the guest's RAM, run against this
 # program's device models (src/monitor_tests.rs).

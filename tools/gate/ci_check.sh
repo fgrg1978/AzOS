@@ -12745,6 +12745,9 @@ host_job host_canary_row "linux: stat of a huge size canary (linux-abi)" linux-a
 host_job host_canary_row "linux: sigreturn pc canary (linux-abi)" linux-abi-tests sigreturn-pc-unbounded-canary a_frame_with_a_kernel_pc_is_not_restored
 host_job host_canary_row "linux: unanswered tally canary (linux-abi)" linux-abi-tests tally-unrecorded-canary the_tally_counts_each_number
 host_job host_canary_row "linux: kill how canary (linux-rt)" linux-rt-tests canary-alert-how-both kill_signals_reach_the_alert_with_one_valid_how
+# The native statuses reach a Linux program only through STATUS_ERRNO: a word
+# that names no status is EIO. The canary passes such a word through again.
+host_job host_canary_row "linux: unmapped native word canary (linux-abi)" linux-abi-tests errno-passthrough-canary an_unmapped_native_word_is_refused_not_passed_through
 host_job host_canary_row "linux: exec pin canary (sched)" sched-policy-tests exec-pin-kept-canary an_exec_pins_to_the_rows_hart_or_to_none
 host_job host_canary_row "linux: fork past instances canary (sched)" sched-policy-tests fork-row-instance-canary a_fork_child_is_refused_past_its_rows_instances
 host_job host_canary_row "ext4: an open's badge is its slot canary" ext4-tests badge-slot-canary a_badge_from_an_earlier_server_reaches_nothing
@@ -29431,8 +29434,8 @@ echo after-lx" 150 \
         # TRACECTL.ELF without its Cap<Trace> (`trace-cap-canary`) is refused
         # by the capability, recorded, and maps nothing: `info` and `stream`
         # ask LOG_TRACE_INFO (READ, op 0x8003), `start` LOG_TRACE_SET_MASK
-        # (WRITE, op 0x8407), each answered -ECAPSTALE (202) by the table, not
-        # -EINVAL by the call's shape (what tracectl's old null handle got,
+        # (WRITE, op 0x8407), each answered `CapStale` (-272) by the table, not
+        # `Invalid` by the call's shape (what tracectl's old null handle got,
         # with nothing recorded). Without the canary feature tracectl reads
         # the tracer and the forbidden `tracectl: cpus=` lines appear.
         USH_SMP=4 USH_QEMU_EXTRA='-icount shift=0,sleep=off' USH_FORBID="$RECOVERY_PROMPT_RE|ms, drops=[1-9]|drops=[0-9]+ lost=[1-9]|classes sched=0 | irq=0 syscall=|REFUSED|Killing user task" par_row ushell_row "trace: tracectl reads live, -smp 4 ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
@@ -29453,7 +29456,7 @@ tracectl start
 tracectl stream -n 10" 150 \
             "[TRACE] op 0x8003 REFUSED" "lacks Cap<Trace> READ (recorded)" \
             "[TRACE] op 0x8407 REFUSED" "lacks Cap<Trace> WRITE (recorded)" \
-            "tracectl: info refused:  rc=-202" "tracectl: start refused:  rc=-202"
+            "tracectl: info refused:  rc=-272" "tracectl: start refused:  rc=-272"
         # Static keys (`KTRACE_STATIC_KEYS`): a class switched on and off while
         # tracectl streams. Every masked site is a nop (boot readback: 0
         # refused, text RX at every site, the alias unmapped); `tracectl

@@ -759,14 +759,15 @@ pub const IPC_ACCEPT_F_POLL: u64 = 1;
 /// `a0` = the call handle from the accept.
 ///
 /// **Register form** (`a1 == 0`): `a2..a5` = the four reply words. Returns 0
-/// delivered, `-2` for a stale handle, `-1` for any other refusal.
+/// delivered, `Over` for a stale handle, `-1` for any other refusal.
 ///
 /// **Descriptor form** (`a1 = *const MsgDesc`): the reply's words go to the
 /// caller and its capability entries move to the caller's table all or
 /// nothing, before the answer is published. To a register-form call only the
-/// first four words travel and no capability may (`Invalid`). Returns 0; -3
-/// when the caller does not hold the warrant of an unanswered call (checked
-/// first, so a call already over also reads -3 here); -2 when the call ended
+/// first four words travel and no capability may (`Invalid`). Returns 0;
+/// `NotOwner` when the caller does not hold the warrant of an unanswered call
+/// (checked first, so a call already over also reads `NotOwner` here); `Over`
+/// when the call ended
 /// between that check and the answer (the moved capabilities go back);
 /// `Invalid`, `Fault`, -1 for a refused transfer.
 ///
@@ -782,8 +783,8 @@ pub const SYS_IPC_REPLY: u64 = 23;
 /// server side of the loop `vsbench` runs on the hot path.
 ///
 /// Fail-fast. A reply that is not delivered
-/// accepts nothing and returns at once: `-2` for a stale handle, `-3` for any
-/// other refusal. A delivered reply continues exactly as the register-form
+/// accepts nothing and returns at once: `Over` for a stale handle, `NotOwner`
+/// for any other refusal. A delivered reply continues exactly as the register-form
 /// [`SYS_IPC_ACCEPT`]: `a0` = the next handle with `a1` = caller TID and
 /// `a2..a5` = its words, or `-1` when nothing arrived within the accept's
 /// eight wakes.
@@ -794,8 +795,8 @@ pub const SYS_IPC_REPLY_ACCEPT: u64 = 17;
 /// `SYS_IPC_REPLY_DELEGATE` — `a0` = call handle, `a1` = TID of a thread of
 /// the caller's own process. Move the reply warrant: from then on only that
 /// thread may answer (`SYS_IPC_REPLY` or `SYS_IPC_REPLY_ACCEPT`), once.
-/// Returns 0, -2 when the call is over, -3 when the caller does not hold the
-/// warrant, `Refused` when `a1` is not a live thread of the caller's process
+/// Returns 0, `Over` when the call is over, `NotOwner` when the caller does
+/// not hold the warrant, `Refused` when `a1` is not a live thread of the caller's process
 /// (a warrant addressed to another process is the warrant foundation's, not
 /// this call's).
 ///

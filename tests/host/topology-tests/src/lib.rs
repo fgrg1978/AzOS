@@ -3418,14 +3418,14 @@ mod mmio_cap_tests {
         for bad in [handle("dt:ns16550a"), handle("virtio:2"), handle("dt:vendor,nowindow"), hwbus::MAX_DEVICES as u32, u32::MAX] {
             assert_eq!(mmio_resolve(bad as u64, ACCESS_READ), Err(MmioMapError::BadIndex), "handle {bad:#x}");
         }
-        assert_eq!(MmioMapError::BadIndex.errno().to_syscall_ret(), -22, "EINVAL");
+        assert_eq!(MmioMapError::BadIndex.status(), azos_abi::error::Status::Invalid);
 
         // Only READ and READ|WRITE: not zero, not WRITE alone, no EXEC or
         // DUP, nothing above the low nibble.
         for bad in [0u64, 0b0010, 0b0100, 0b0101, 0b0111, 0b1001, 0b1111, (1 << 32) | 1, u64::MAX] {
             assert_eq!(mmio_resolve(rtc as u64, bad), Err(MmioMapError::BadAccess), "access {bad:#x}");
         }
-        assert_eq!(MmioMapError::BadAccess.errno().to_syscall_ret(), -22, "EINVAL");
+        assert_eq!(MmioMapError::BadAccess.status(), azos_abi::error::Status::Invalid);
     }
 
     /// **The alias the width closes.** The call takes a 64-bit register, and

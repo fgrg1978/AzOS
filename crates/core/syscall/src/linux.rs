@@ -1567,18 +1567,20 @@ fn sys_exit_thread(code: u64) -> i64 {
     sys_exit_group(code)
 }
 
-// The PI futex word and errnos (crates/core/sync/src/pi_futex.rs) are
-// Linux's, bit for bit.
+// The PI futex word (crates/core/sync/src/pi_futex.rs) is Linux's, bit for
+// bit. Its answers are native statuses, which `futex_answer` translates.
 const _: () = {
     use azos_sync::pi_futex as pf;
     assert!(pf::FUTEX_TID_MASK == lx::robust::FUTEX_TID_MASK);
     assert!(pf::FUTEX_OWNER_DIED == lx::robust::FUTEX_OWNER_DIED);
     assert!(pf::FUTEX_WAITERS == lx::robust::FUTEX_WAITERS);
-    assert!(pf::EPERM as i64 == le::EPERM && pf::ESRCH as i64 == le::ESRCH && pf::EINTR as i64 == le::EINTR);
-    assert!(pf::EAGAIN as i64 == le::EAGAIN && pf::ENOMEM as i64 == le::ENOMEM && pf::EFAULT as i64 == le::EFAULT);
-    assert!(pf::EINVAL as i64 == le::EINVAL && pf::EDEADLK as i64 == le::EDEADLK);
-    assert!(pf::ENOSYS as i64 == le::ENOSYS && pf::ETIMEDOUT as i64 == le::ETIMEDOUT);
 };
+
+/// What a native futex call answered, as Linux's `futex` answers it: a count
+/// or 0 passes, a status is its errno (`lx::STATUS_ERRNO`).
+fn futex_answer(r: i64) -> i64 {
+    lx::errno_from_native(r, le::EPERM)
+}
 
 /// An absolute futex deadline `ns`, on `CLOCK_REALTIME` if `realtime` and on
 /// the monotonic clock otherwise, as the timer ticks the waits count in. The
@@ -1633,9 +1635,14 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             }
             reach(k::SYS_FUTEX_WAIT);
             if let Err(e) = crate::vdso_notify::futex_precheck(uaddr, val as u32) {
-                return e;
+                return futex_answer(e);
             }
-            azos_sched::futex::wait(&|| futex_look(uaddr, private), &|| crate::vdso_notify::futex_settle(uaddr), val as u32, deadline)
+            futex_answer(azos_sched::futex::wait(
+                &|| futex_look(uaddr, private),
+                &|| crate::vdso_notify::futex_settle(uaddr),
+                val as u32,
+                deadline,
+            ))
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
             let (key, _) = match futex_word(uaddr, private) {
@@ -1643,7 +1650,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 Err(e) => return e,
             };
             reach(k::SYS_FUTEX_WAKE);
-            crate::vdso_notify::wake_word(key, val.min(u32::MAX as u64) as u32)
+            futex_answer(crate::vdso_notify::wake_word(key, val.min(u32::MAX as u64) as u32))
         }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE if azos_sched::futex_table::REQUEUE => {
             // `timeout` carries `val2` (nr_requeue) for these ops.
@@ -1686,7 +1693,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                     }
                     (woken + moved) as i64
                 }
-                Err(e) => e,
+                Err(e) => futex_answer(e),
             }
         }
         // N10d, Kconfig FUTEX_PI (n: ENOSYS below, as before): the
@@ -1715,9 +1722,9 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 };
                 reach(k::SYS_FUTEX_WAIT);
                 if let Err(e) = crate::vdso_notify::futex_precheck(uaddr, val as u32) {
-                    return e;
+                    return futex_answer(e);
                 }
-                return azos_sched::futex::wait_requeue_pi(&look, &settle, to, val as u32, deadline, &word);
+                return futex_answer(azos_sched::futex::wait_requeue_pi(&look, &settle, to, val as u32, deadline, &word));
             }
             // `val` is nr_wake and must be 1; `timeout` carries nr_requeue.
             let nr_requeue = timeout as u32 as i32;
@@ -1725,7 +1732,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 return neg(le::EINVAL);
             }
             reach(k::SYS_FUTEX_WAKE);
-            azos_sched::futex::cmp_requeue_pi(&look, &settle, to, nr_requeue as u32, val3 as u32, &word)
+            futex_answer(azos_sched::futex::cmp_requeue_pi(&look, &settle, to, nr_requeue as u32, val3 as u32, &word))
         }
         // N10, Kconfig FUTEX_PI: n answers ENOSYS (below) as before.
         FUTEX_LOCK_PI | FUTEX_LOCK_PI2 | FUTEX_TRYLOCK_PI | FUTEX_UNLOCK_PI if azos_sync::pi_futex::ENABLED => {
@@ -1754,7 +1761,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             reach(if pcmd_is_unlock { k::SYS_FUTEX_WAKE } else { k::SYS_FUTEX_WAIT });
             // Without FUTEX_PRIVATE_FLAG a word of a shm region is keyed by
             // the region (N10b), as N9 keys plain shared futexes.
-            crate::vdso_notify::futex_pi(uaddr, !private, pcmd)
+            futex_answer(crate::vdso_notify::futex_pi(uaddr, !private, pcmd))
         }
         _ => unanswered(nr::FUTEX),
     }
@@ -1931,7 +1938,7 @@ fn sys_mmap_file(len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
         Kind::Handle => {}
         Kind::Closed => return neg(le::EBADF),
         // A console, a directory or a pipe has no pages to map.
-        _ => return azos_abi::error::Status::NoDevice.to_syscall_ret(),
+        _ => return neg(le::ENODEV),
     }
     reach(k::SYS_INVOKE);
     let r = crate::file_map::sys_file_mmap(e.handle as u64, len, off, prot, flags);

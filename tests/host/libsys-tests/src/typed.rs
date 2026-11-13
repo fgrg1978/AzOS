@@ -161,6 +161,7 @@ extern "Rust" fn azos_cap_close(raw: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use azos_abi::error::Status;
     use azos_abi::call_error::{DomainError, MemError, SchedError, SleepError, SpawnError, StopError, TableError, WaitError};
     use azos_abi::cap::{targets, Cap, CapHandle, CapPerms, CapTarget, CapError};
     use azos_abi::invoke::{DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_WAIT};
@@ -235,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_refused_spawn_decodes_to_its_family() {
-        for (w, e) in [(-1, SpawnError::Refused), (-13, SpawnError::NoGrant), (-16, SpawnError::Busy), (-24, SpawnError::Cap(CapError::NoSpace))] {
+        for (w, e) in [(-1, SpawnError::Refused), (-(Status::Denied as isize), SpawnError::NoGrant), (-(Status::Busy as isize), SpawnError::Busy), (-(Status::TableFull as isize), SpawnError::Cap(CapError::NoSpace))] {
             kernel(&[w]);
             assert_eq!(domain::spawn(b"/fat/X.ELF\0", None).err(), Some(e), "word {w}");
         }
@@ -247,7 +248,7 @@ mod tests {
     #[test]
     fn a_stop_names_the_domain_by_its_handle() {
         let dom = Cap::<targets::Domain>::from_raw(word::<targets::Domain>(4)).unwrap();
-        kernel(&[2, -11, -3, -202]);
+        kernel(&[2, -(Status::Again as isize), -(Status::NoTask as isize), -(Status::CapStale as isize)]);
         assert_eq!(domain::stop(&dom, domain::Stop::force(9).subtree()), Ok(2));
         assert_eq!(domain::stop(&dom, domain::Stop::request(15)), Err(StopError::Contained));
         assert_eq!(domain::stop(&dom, domain::Stop::request(15)), Err(StopError::NoTask));
@@ -264,7 +265,7 @@ mod tests {
     #[test]
     fn a_wait_answers_the_exit_code() {
         let child = domain::Spawned { task: None, id: 12 };
-        kernel(&[12, -1, -10, -4]);
+        kernel(&[12, -1, -(Status::NotChild as isize), -(Status::Interrupted as isize)]);
         set(|k| k.exit_code = 3);
         assert_eq!(domain::wait(&child, 0), Ok(3));
         assert_eq!(domain::wait(&child, 0), Err(WaitError::Pending));
@@ -277,7 +278,7 @@ mod tests {
 
     #[test]
     fn a_pledge_answers_the_mask_in_force() {
-        kernel(&[0x0100_0003, -13]);
+        kernel(&[0x0100_0003, -(Status::Denied as isize)]);
         assert_eq!(domain::pledge(3), Ok(0x0100_0003));
         assert_eq!(domain::pledge(7), Err(DomainError::Denied));
         assert_eq!(calls()[0].1[1], DOMAIN_PLEDGE as u64);
@@ -290,7 +291,7 @@ mod tests {
     fn a_revoke_replaces_the_handle_without_closing_the_stale_word() {
         let (old, new) = (word::<targets::Endpoint>(1), word::<targets::Endpoint>(2));
         let mut h = Cap::<targets::Endpoint>::from_raw(old).unwrap();
-        kernel(&[new as isize, -24]);
+        kernel(&[new as isize, -(Status::TableFull as isize)]);
         assert_eq!(caps::revoke(&mut h), Ok(()));
         assert_eq!(h.raw(), new);
         assert!(closed().is_empty(), "the stale word is not closed");
@@ -306,7 +307,7 @@ mod tests {
     #[test]
     fn a_lookup_asks_by_type_and_a_close_closes_once() {
         let shm = word::<targets::Shm>(6);
-        kernel(&[shm as isize, -2, 0]);
+        kernel(&[shm as isize, -(Status::NotFound as isize), 0]);
         let h = caps::lookup::<targets::Shm>(0x5354_0002).expect("held");
         assert_eq!(caps::lookup::<targets::Shm>(1).err(), Some(TableError::NotFound));
         assert_eq!(caps::close(h), Ok(()));
@@ -319,7 +320,7 @@ mod tests {
     #[test]
     fn a_derive_mints_a_copy_and_more_caveats_than_fit_never_trap() {
         let ep = Cap::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(3)).unwrap();
-        kernel(&[word::<targets::Endpoint>(8) as isize, -216]);
+        kernel(&[word::<targets::Endpoint>(8) as isize, -(Status::Deadline as isize)]);
         let copy = caps::derive(&ep, CapPerms::WRITE, 42, 0).expect("derived");
         assert_eq!(copy.raw(), word::<targets::Endpoint>(8));
         assert_eq!(caps::derive(&ep, CapPerms::WRITE, 42, 1).err(), Some(TableError::Expired));
@@ -333,7 +334,7 @@ mod tests {
 
     #[test]
     fn a_sleep_answers_slept_or_overrun() {
-        kernel(&[0, 1, -22]);
+        kernel(&[0, 1, -(Status::Invalid as isize)]);
         assert_eq!(time::sleep_until(10), Ok(time::Sleep::Slept));
         assert_eq!(time::sleep_until(1), Ok(time::Sleep::Overrun));
         assert_eq!(time::sleep_for(5), Err(SleepError::Invalid));
@@ -347,7 +348,7 @@ mod tests {
     #[test]
     fn a_class_is_set_on_the_caller_with_its_warrant() {
         let warrant = Cap::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(9)).unwrap();
-        kernel(&[0, -16, 0]);
+        kernel(&[0, -(Status::Busy as isize), 0]);
         let dl = sched::Class::Deadline { prio: 2, runtime_us: 500, period_us: 2000, warrant: warrant.as_ref() };
         assert_eq!(sched::schedule(dl), Ok(()));
         assert_eq!(sched::schedule(sched::Class::Fair { prio: 1 }), Err(SchedError::Busy));
@@ -362,7 +363,7 @@ mod tests {
     #[test]
     fn a_map_answers_the_base_or_its_refusal() {
         let shm = Cap::<targets::Shm>::from_raw(word::<targets::Shm>(1)).unwrap();
-        kernel(&[0x4000_0000, -1, 0x5000_0000, -16]);
+        kernel(&[0x4000_0000, -1, 0x5000_0000, -(Status::Busy as isize)]);
         assert_eq!(mem::map_anon(8192, mem::Prot::READ_WRITE).map(|p| p.as_ptr() as usize), Ok(0x4000_0000));
         assert_eq!(mem::map_anon(8192, mem::Prot::NONE).err(), Some(MemError::Refused));
         assert_eq!(mem::map(&shm).map(|p| p.as_ptr() as usize), Ok(0x5000_0000));
@@ -381,6 +382,7 @@ mod tests {
 #[cfg(test)]
 mod rings_ports_calls {
     use super::*;
+    use azos_abi::error::Status;
     use azos_abi::call_error::{IoError, IpcError, PortError, RingError};
     use azos_abi::cap::{targets, Cap, CapError, CapHandle, CapRef, CapTarget};
     use azos_abi::invoke::{DOMAIN_CREATE_ENDPOINT, DOMAIN_CREATE_PORT, PORT_BIND, PORT_DESTROY};
@@ -456,7 +458,7 @@ mod rings_ports_calls {
         let mut p = page(IO_RING_VERSION);
         let r = ring_over(&mut p);
         complete(&mut p, 0, 0x51, 7, CQE_F_QUEUED);
-        complete(&mut p, 1, 0x52, -11, CQE_F_REFUSED);
+        complete(&mut p, 1, 0x52, -(Status::Again as i32), CQE_F_REFUSED);
         assert_eq!(r.ready(), 2);
         let a = r.pop().expect("one");
         assert_eq!((a.tag(), a.result(), a.queued(), a.refused()), (0x51, Ok(7), true, false));
@@ -495,7 +497,7 @@ mod rings_ports_calls {
             assert_eq!(ring::setup().err(), Some(RingError::Fault));
             assert_eq!(closed(), vec![w]);
         }
-        kernel(&[-12]);
+        kernel(&[-(Status::NoMemory as isize)]);
         assert_eq!(ring::setup().err(), Some(RingError::NoMemory));
         assert!(closed().is_empty());
     }
@@ -506,7 +508,7 @@ mod rings_ports_calls {
     fn enter_answers_the_count_and_destroy_closes_once() {
         let mut p = page(IO_RING_VERSION);
         let r = ring_over(&mut p);
-        kernel(&[3, -16, -9, 0]);
+        kernel(&[3, -(Status::Busy as isize), -(Status::BadHandle as isize), 0]);
         assert_eq!(ring::enter(&r), Ok(3));
         assert_eq!(ring::enter(&r), Err(RingError::Full));
         let Err((e, r)) = ring::destroy(r) else { panic!("refused") };
@@ -599,7 +601,7 @@ mod rings_ports_calls {
     #[test]
     fn a_port_binds_its_sources_by_type_handle_and_key() {
         let pw = word::<targets::Port>(5);
-        kernel(&[pw as isize, 0, 0, 0, -1, -2, 0]);
+        kernel(&[pw as isize, 0, 0, 0, -1, -(Status::NotFound as isize), 0]);
         let port = port::create().expect("created");
         let ep = CapRef::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(6)).unwrap();
         let dom = CapRef::<targets::Domain>::from_raw(word::<targets::Domain>(7)).unwrap();
@@ -626,7 +628,7 @@ mod rings_ports_calls {
     #[test]
     fn nothing_ready_is_none_and_a_refusal_is_named() {
         let port = Cap::<targets::Port>::from_raw(word::<targets::Port>(1)).unwrap();
-        kernel(&[0, 16, -11, 16, -202, -24]);
+        kernel(&[0, 16, -(Status::Again as isize), 16, -(Status::CapStale as isize), -(Status::TableFull as isize)]);
         assert_eq!(port::wait(&port, 5).map(|e| e.is_some()), Ok(false));
         assert_eq!(port::wait(&port, u64::MAX).map(|e| e.is_some()), Ok(true));
         assert_eq!(port::poll(&port).map(|e| e.is_some()), Ok(false));
@@ -643,7 +645,7 @@ mod rings_ports_calls {
     #[test]
     fn a_register_call_answers_the_reply_words() {
         let ew = word::<targets::Endpoint>(2);
-        kernel(&[ew as isize, 42, -1, -211]);
+        kernel(&[ew as isize, 42, -1, -(Status::PeerDied as isize)]);
         set(|k| k.regs = (0, [7, 8, 9, 0], 0));
         let ep = ipc::create_endpoint().expect("created");
         assert_eq!(ipc::call(ep.as_ref(), [41, 0, 0, 0]), Ok([42, 7, 8, 9]));
@@ -670,12 +672,12 @@ mod rings_ports_calls {
         assert_eq!(calls()[1].0, SYS_IPC_CALL);
     }
 
-    /// The replies: `-2` is `Over` (the exchange is gone), `-3` `NotHolder`;
+    /// The replies: `Over` (the exchange is gone), `NotOwner` is `NotHolder`;
     /// a reply-and-accept that delivered and found nothing is `Ok(None)`; an
     /// accept with nothing is `None`.
     #[test]
     fn the_replies_name_a_call_that_is_over_or_not_held() {
-        kernel(&[0, -2, 0x40, -1, -3, -1, 0x41]);
+        kernel(&[0, -(Status::Over as isize), 0x40, -1, -(Status::NotOwner as isize), -1, 0x41]);
         set(|k| k.regs = (77, [1, 2, 3, 4], 0));
         assert_eq!(ipc::reply(0x40, [1, 0, 0, 0]), Ok(()));
         assert_eq!(ipc::reply(0x40, [1, 0, 0, 0]), Err(IpcError::Over));
@@ -693,7 +695,7 @@ mod rings_ports_calls {
     /// `Again` (nothing queued, polling) are no call, not errors.
     #[test]
     fn a_descriptor_accept_of_nothing_is_none() {
-        kernel(&[5, -1, -11, -14, 0, -2]);
+        kernel(&[5, -1, -(Status::Again as isize), -(Status::Fault as isize), 0, -(Status::Over as isize)]);
         let mut m = MsgDesc::default();
         assert_eq!(ipc::accept_msg(&mut m), Ok(Some(5)));
         assert_eq!(ipc::accept_msg(&mut m), Ok(None));

@@ -237,7 +237,7 @@ Source: `crates/core/rings/src/lib.rs`, `queue.rs`, `log.rs`,
 
 The POSIX byte pipe as a `SpscStream` in a `Cap<Shm>` region, a header of end
 counts and sleep events beside it, and the futex as the doorbell. It provides
-EOF when the last writer closes, `EPIPE` when no reader is left, `O_NONBLOCK`
+EOF when the last writer closes, `BrokenPipe` when no reader is left, `O_NONBLOCK`
 and `PIPE_BUF` atomic writes. `BytePipe` is the pipe, `End` names a side,
 `PipeError` and `Slept` are its results, and the `Sys` trait is what the pipe
 needs from the system (the futex calls).

@@ -186,7 +186,35 @@ mod tests {
         assert_eq!(errno_from_native(-(N::CapStale as i64), errno::EIO), -errno::EBADF);
         assert_eq!(errno_from_native(-(N::CapPerms as i64), errno::EIO), -errno::EACCES);
         assert_eq!(errno_from_native(-(N::NotOwner as i64), errno::EIO), -errno::EPERM);
-        assert_eq!(errno_from_native(-250, errno::EIO), -errno::EIO);
+        assert_eq!(errno_from_native(-(N::NotFound as i64), errno::EIO), -errno::ENOENT);
+        assert_eq!(errno_from_native(-(N::TimedOut as i64), errno::EIO), -errno::ETIMEDOUT);
+        assert_eq!(errno_from_native(-(N::Deadlock as i64), errno::EIO), -errno::EDEADLK);
+    }
+
+    /// Every native status has a Linux errno of its own, a real one (1..=133),
+    /// and that the table and `errno_from_native` agree on it.
+    #[test]
+    fn every_native_status_maps_to_a_linux_errno() {
+        use azos_abi::error::Status as N;
+        for (i, s) in N::ALL.into_iter().enumerate() {
+            assert_eq!(STATUS_ERRNO[i].0, s);
+            let e = errno_of_status(s);
+            assert!((1..=133).contains(&e), "{s:?} -> {e}");
+            if s != N::Refused {
+                assert_eq!(errno_from_native(s.to_syscall_ret(), 0), -e, "{s:?}");
+            }
+        }
+    }
+
+    /// A negative word that names no native status is refused as `EIO`,
+    /// never handed to the Linux program as it is: Linux's own numbers
+    /// included, which a native call does not answer.
+    #[test]
+    fn an_unmapped_native_word_is_refused_not_passed_through() {
+        use azos_abi::error::Status as N;
+        for w in (2..=133).chain([N::FIRST as i64 - 1, N::LAST as i64 + 1, 999, 65_535]) {
+            assert_eq!(errno_from_native(-w, errno::ENOENT), -errno::EIO, "-{w}");
+        }
     }
 
     #[test]

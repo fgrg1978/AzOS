@@ -339,12 +339,12 @@ pub fn spawn_path_ex(
             if let Err(why) = azos_sched::rt::check(&r) {
                 azos_drv_sys::kwarn!(
                     "[SPAWN][SCHED-RT] REFUSED {}: reservation runtime_us={} period_us={} \
-                     deadline_us={} band={} does not fit ({}) -- errno -{}",
+                     deadline_us={} band={} does not fit ({}) -- status -{}",
                     plan.topology_key, r.runtime_us, r.period_us, r.deadline_us, r.band,
-                    why.name(), why.errno(),
+                    why.name(), why.status().code(),
                 );
                 crate::topo_sched::record_refusal(crate::topo_sched::SITE_SPAWN_RT, 0);
-                return SpawnEx::Failed(if why.errno() == azos_abi::error::Status::Invalid as i32 {
+                return SpawnEx::Failed(if why.status() == azos_abi::error::Status::Invalid {
                     azos_abi::error::Status::Invalid.to_syscall_ret()
                 } else {
                     azos_abi::error::Status::Busy.to_syscall_ret()

@@ -353,7 +353,7 @@ static GATE_UNSET_NOTED_GLOBAL: core::sync::atomic::AtomicBool = core::sync::ato
 
 /// What `connect` and `sendto` answer for a destination the gate refused:
 /// `Denied`.
-pub const EGRESS_REFUSED: i32 = -13;
+pub const EGRESS_REFUSED: i32 = -(azos_abi::error::Status::Denied as i32);
 
 /// The owner whose Domain the gate has to be asked about for socket `fd`'s
 /// next packet to `cache` (the IPv4 destination its answer is remembered for,

@@ -267,12 +267,12 @@ pub enum WaitError {
 }
 
 impl WaitError {
-    /// The Linux errno a system call returns for this error (negated by the
-    /// caller). `NoOwner` never reaches user space.
-    pub const fn errno(self) -> i32 {
+    /// The status a system call answers for this error. `NoOwner` never
+    /// reaches user space.
+    pub const fn status(self) -> azos_abi::error::Status {
         match self {
-            WaitError::Deadlock | WaitError::SelfOwned => 35,
-            WaitError::NoOwner => 11,
+            WaitError::Deadlock | WaitError::SelfOwned => azos_abi::error::Status::Deadlock,
+            WaitError::NoOwner => azos_abi::error::Status::Again,
         }
     }
 }

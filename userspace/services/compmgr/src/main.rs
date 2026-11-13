@@ -197,7 +197,7 @@ impl Host for Kernel {
         let dir: &[u8] = if dir.is_empty() { b"/fat" } else { dir };
         let n = dir.len() + 1 + image.len();
         if n + 1 > PATH_MAX {
-            return Err(-22);
+            return Err(-(sys::Status::Invalid as i32));
         }
         path[..dir.len()].copy_from_slice(dir);
         path[dir.len()] = b'/';

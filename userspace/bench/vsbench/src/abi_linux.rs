@@ -169,6 +169,7 @@ const FUTEX_WAKE_PRIVATE: usize = 129;
 const THREAD_FLAGS: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x100000 | 0x200000;
 
 impl super::bench_core::Threads for LinuxAbi {
+    const AGAIN: i64 = -11;
     fn thread_spawn(entry: extern "C" fn() -> !, stack_top: usize, ctid: &'static core::sync::atomic::AtomicU32) -> i64 {
         // `clone(flags, stack, ptid, tls, ctid)`: the parent's TID store and
         // the child's clear both name `ctid`. The child resumes after the
@@ -917,6 +918,8 @@ const UA_PATH: &[u8] = b"/vsbua.tmp\0";
 const SYS_NEWFSTATAT: usize = nr(79, 262);
 
 impl super::bench_core::Uaccess for LinuxAbi {
+    const UA_AGAIN: i64 = -11;
+    const UA_NOT_FOUND: i64 = -2;
     fn ua_get(&self, w: &core::sync::atomic::AtomicU32, wrong: u32) -> i64 {
         unsafe { syscall4(SYS_FUTEX, w.as_ptr() as usize, FUTEX_WAIT_PRIVATE, wrong as usize, 0) as i64 }
     }

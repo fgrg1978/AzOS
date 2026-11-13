@@ -110,7 +110,7 @@ pub struct CallSlot<const C: usize, const W: usize> {
 
 /// The refusal of a call that cannot be posted now: another is under way, or
 /// no place is left to wait.
-pub const BUSY: IdlError = IdlError::Transport(-16);
+pub const BUSY: IdlError = IdlError::Transport(azos_abi::error::Status::Busy.to_syscall_ret() as isize);
 
 impl<const C: usize, const W: usize> CallSlot<C, W> {
     pub const fn new(share: bool) -> Self {

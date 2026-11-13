@@ -11,6 +11,9 @@ description = "Host-side tests for the pure helpers of the relibc platform layer
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
 
+[dev-dependencies]
+azos_linux_abi = { path = "../../../crates/core/linux-abi" }
+
 [profile.release]
 overflow-checks = true
 

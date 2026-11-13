@@ -2555,8 +2555,8 @@ mod sched_class_ktests {
             if !matches!(ops.lock_pi_prepare(&mut w, me, false), LockPiStep::Acquired) || w.0 != tid {
                 return Err("LOCK_PI on a free word did not write the caller's TID");
             }
-            if !matches!(ops.lock_pi_prepare(&mut w, me, true), LockPiStep::Err(e) if e == -EDEADLK) {
-                return Err("a second LOCK_PI by the owner was not EDEADLK");
+            if !matches!(ops.lock_pi_prepare(&mut w, me, true), LockPiStep::Err(e) if e == -DEADLOCK) {
+                return Err("a second LOCK_PI by the owner was not Deadlock");
             }
             if ops.unlock_pi(&mut w, me) != Ok(None) || w.0 != 0 {
                 return Err("UNLOCK_PI with no waiter did not free the word");
@@ -2683,8 +2683,10 @@ mod waitgraph_ktests {
             g.set_owner(&O[4], Some(7));
             g.block_on(6, &O[4]).map_err(|_| "D could not block on E's object")?;
             let before = (S.cur(6), S.cur(7), g.stats().deadlocks);
-            if g.block_on(7, &O[3]) != Err(WaitError::Deadlock) || WaitError::Deadlock.errno() != 35 {
-                return Err("the cycle D -> E -> D was not refused with EDEADLK");
+            if g.block_on(7, &O[3]) != Err(WaitError::Deadlock)
+                || WaitError::Deadlock.status() != azos_abi::error::Status::Deadlock
+            {
+                return Err("the cycle D -> E -> D was not refused with Deadlock");
             }
             if S.blocked_on(7).is_some() || O[3].has_waiters() {
                 return Err("the refused block stayed enqueued");

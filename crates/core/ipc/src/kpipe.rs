@@ -86,7 +86,7 @@ impl Sys for Bell {
         let deadline = azos_drv_sys::timebase::now()
             .saturating_add(azos_abi::time::ns_to_ticks_ceil(RING_WAIT_NS, azos_drv_sys::timebase::TIMER_FREQ));
         let rc = futex::wait(&|| Some((self.key(addr), word.load(Ordering::Acquire))), &|| false, expected, Some(deadline));
-        if rc == -futex::EINTR { Slept::Interrupted } else { Slept::Again }
+        if rc == -futex::INTERRUPTED { Slept::Interrupted } else { Slept::Again }
     }
 
     fn wake(&self, addr: usize) {

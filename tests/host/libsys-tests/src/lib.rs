@@ -685,7 +685,13 @@ mod port_event {
         b[12..16].copy_from_slice(&0xABCDu32.to_le_bytes());
         assert_eq!(
             port_event_decode(&b),
-            PortEventInfo { key: 0x1122_3344_5566_7788, source_type: 5, code: 213, cpu: 0, source_id: 0xABCD }
+            PortEventInfo {
+                key: 0x1122_3344_5566_7788,
+                source_type: 5,
+                code: azos_abi::error::Status::NoSenders as u16,
+                cpu: 0,
+                source_id: 0xABCD,
+            }
         );
     }
 

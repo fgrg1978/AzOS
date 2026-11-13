@@ -74,7 +74,10 @@ pub mod vdso;
 /// Version 2 was the native ABI of `SYS_INVOKE` and the 33-call table
 /// (`syscall_nr`); version 3 is the same table with `SYS_IPC_ACCEPT`'s
 /// descriptor form reading `a1` as flags (`IPC_ACCEPT_F_POLL`, any other bit
-/// `Invalid`), which a version-2 program left as garbage. Three places read it, and a mismatch is refused at each:
+/// `Invalid`), which a version-2 program left as garbage. Version 4 is the
+/// native numbering of the result codes (`error::STATUS_VERSION` 1), which
+/// before it shared Linux's errno numbers. Three places read it, and a
+/// mismatch is refused at each:
 ///
 ///  * **The loader.** `libsys` carries an ELF note (`.note.azos.abi`, name
 ///    `AZOS`, type [`ABI_NOTE_TYPE`], the version as its 4-byte descriptor); the
@@ -85,7 +88,7 @@ pub mod vdso;
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` compares it with
 ///    the version the program was built against.
 ///  * **`RobotInfo`.** The firmware version in `types::RobotInfo`.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 /// The note type of the `.note.azos.abi` ELF note (name `AZOS`).
 pub const ABI_NOTE_TYPE: u32 = 1;

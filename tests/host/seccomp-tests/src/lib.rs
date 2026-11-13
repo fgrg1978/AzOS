@@ -3690,7 +3690,6 @@ mod image_profiles {
             flipped[mid] ^= 0x01;
             assert_eq!(refused(&flipped), Some(Status::Denied), "{name} with one byte flipped");
         }
-        assert_eq!(Status::Denied.to_syscall_ret(), -13, "the value abitest asserts");
     }
 
     /// **The kernel's spawn path takes the plan's filter and only it.** The two

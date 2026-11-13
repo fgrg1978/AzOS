@@ -41,7 +41,7 @@ use sys::dev::{Bytes, BlockCall, BlockClient, Ep, GpioCall, GpioClient, I2cCall,
 mod abi_cases;
 
 /// Permission denied, from `crates/core/syscall/src/handlers.rs`.
-const E_PERM: isize = -99;
+const E_PERM: isize = -(sys::Status::NotOwner as isize);
 
 static mut FAILURES: u32 = 0;
 
@@ -221,11 +221,11 @@ fn expect_errno(name: &[u8], rc: isize, want: isize) {
 }
 
 /// From `azos_abi::error::Status`, as returned by the typed path.
-const E_NOENT: isize = -2;
+const E_NOENT: isize = -(sys::Status::NotFound as isize);
 /// `Status::CapPerms` — the capability lacks the permission (or none is held).
-const E_CAPPERMS: isize = -201;
+const E_CAPPERMS: isize = -(sys::Status::CapPerms as isize);
 /// `Status::CapStale` — the handle names an empty or recycled slot.
-const E_CAPSTALE: isize = -202;
+const E_CAPSTALE: isize = -(sys::Status::CapStale as isize);
 
 /// The outcome of a device-interface call as the number the helpers above
 /// judge: 0 when the op was served, `-(outcome code)` when the interface
@@ -697,8 +697,8 @@ pub extern "C" fn _start() -> ! {
     // content only the real filesystem can supply.
     {
         const HELLO: &[u8] = b"Hello from AzOS FAT32!\n";
-        const E_CAPPERMS: isize = -201;
-        const E_INVAL: isize = -22;
+        const E_CAPPERMS: isize = -(sys::Status::CapPerms as isize);
+        const E_INVAL: isize = -(sys::Status::Invalid as isize);
 
         let f = sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), 0);
         report(b"file_open_typed(HELLO.TXT, O_RDONLY)", f >= 0, f);
@@ -732,8 +732,8 @@ pub extern "C" fn _start() -> ! {
     // on an in-memory volume, and here only what cannot change the image runs
     // against it. The positive mkdir/rmdir work on the tmpfs `/tmp` instead.
     {
-        const E_NOTEMPTY: isize = -39;
-        const E_INVAL: isize = -22;
+        const E_NOTEMPTY: isize = -(sys::Status::NotEmpty as isize);
+        const E_INVAL: isize = -(sys::Status::Invalid as isize);
         // Every name is beneath the task's root `Cap<Dir>` (read-only): the
         // write authority is the row's tree on `/fat` and `/tmp`.
         let root = sys::root_dir() as u32;
@@ -760,13 +760,13 @@ pub extern "C" fn _start() -> ! {
         } else {
             report(b"file_open_typed(HELLO.TXT) for fsync", false, f);
         }
-        expect_errno(b"fsync_typed(0) [forged cap]", sys::fsync_typed(0), -22);
+        expect_errno(b"fsync_typed(0) [forged cap]", sys::fsync_typed(0), -(sys::Status::Invalid as isize));
 
         // These five need a `Cap<File>` WRITE tree covering the
         // path. The QEMU topology grants autorun `/fat` and `/tmp` (a tmpfs
         // directory); everything else is refused with Denied before the
         // filesystem is asked, so the refusal says nothing about existence.
-        const E_ACCES: isize = -13;
+        const E_ACCES: isize = -(sys::Status::Denied as isize);
         expect_errno(b"truncate(/fat/NOSUCH.TXT) -> -ENOENT [tree /fat]",
                      rc(sys::truncate_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), 0)), E_NOENT);
         // Admitted, and answered by FAT32 itself: the target is no 8.3 name.
@@ -806,8 +806,8 @@ pub extern "C" fn _start() -> ! {
         // used to know only the ramfs, so `mkdir /fat/X` answered -1), and
         // `rename` answers with the real errno instead of Io. Everything
         // created here is removed again: this image is private to the row.
-        const E_EXIST: isize = -17;
-        const E_ISDIR: isize = -21;
+        const E_EXIST: isize = -(sys::Status::Exists as isize);
+        const E_ISDIR: isize = -(sys::Status::IsDir as isize);
         expect_errno(b"mkdir(/fat/HERMD) -> 0 [FAT32]",
                      rc(sys::mkdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
         expect_errno(b"mkdir(/fat/HERMD) again -> -EEXIST",
@@ -1192,7 +1192,7 @@ pub extern "C" fn _start() -> ! {
     {
         const ACCESS_READ: u64 = CapPerms::READ.bits() as u64;
         const ACCESS_RW: u64 = CapPerms::RW.bits() as u64;
-        const E_INVAL: isize = -22;
+        const E_INVAL: isize = -(sys::Status::Invalid as isize);
         // A refusal written at dispatch level, `dispatch.rs`'s `E_PERM`, not
         // the handlers' -99 this file calls `E_PERM`.
         const E_PERM_DISPATCH: isize = -1;
@@ -1559,7 +1559,7 @@ fn irq_section() {
 /// binding no interrupt could reach — and the kernel prints how many
 /// bindings of the line are left after its undo (the row wants 0).
 fn absent_line(port: &sys::Cap<sys::targets::Port>) {
-    const E_NODEV: isize = -19;
+    const E_NODEV: isize = -(sys::Status::NoDevice as isize);
     let absent_cap = sys::cap_lookup(sys::ty::IRQ.raw(), ABSENT_IRQ);
     report(b"irq: cap_lookup(Irq, absent line) [granted]", absent_cap > 0, absent_cap);
     if absent_cap <= 0 {

@@ -905,8 +905,8 @@ pub(crate) fn accept_failure(conn: i32) -> i64 {
     }
 }
 
-/// Permission denied error code.
-pub(crate) const E_PERM: i64 = -99;
+/// The handlers' TID-authority refusal: not the object's owner.
+pub(crate) const E_PERM: i64 = azos_abi::error::Status::NotOwner.to_syscall_ret();
 
 // ── User virtual-address ceiling ─────────────────────────────────────────────
 //

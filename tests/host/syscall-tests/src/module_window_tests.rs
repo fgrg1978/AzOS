@@ -77,7 +77,7 @@ fn a_placement_over_a_mapped_page_is_eexist_and_replaces_nothing() {
     let (lo, _) = win();
     assert_eq!(place(pt, lo + PAGE_SIZE, PAGE_SIZE, RW), (lo + PAGE_SIZE) as i64);
     let first = azos_mm::vmm::translate_user(pt, lo + PAGE_SIZE, false);
-    assert_eq!(place(pt, lo, 2 * PAGE_SIZE, RW), -17, "overlaps the mapped page");
+    assert_eq!(place(pt, lo, 2 * PAGE_SIZE, RW), -(azos_abi::error::Status::Exists as i64), "overlaps the mapped page");
     assert!(azos_mm::vmm::translate_user(pt, lo, false).is_none(), "the refused request mapped its first page");
     assert_eq!(azos_mm::vmm::translate_user(pt, lo + PAGE_SIZE, false), first, "the mapped page was replaced");
     assert_eq!(place(pt, lo, PAGE_SIZE, RW), lo as i64, "the page below is free");
@@ -99,7 +99,7 @@ fn a_placement_outside_the_window_or_malformed_is_einval() {
         (lo + 8, PAGE_SIZE, RW, "unaligned"),
         (lo, PAGE_SIZE, 0, "PROT_NONE"),
     ] {
-        assert_eq!(place(pt, at, len, prot), -22, "{why}");
+        assert_eq!(place(pt, at, len, prot), -(azos_abi::error::Status::Invalid as i64), "{why}");
         assert!(azos_mm::vmm::translate_user(pt, at & !(PAGE_SIZE - 1), false).is_none(), "{why}: mapped");
     }
     assert_eq!(place(pt, hi - PAGE_SIZE, PAGE_SIZE, RW), (hi - PAGE_SIZE) as i64, "the last page is inside");
@@ -127,7 +127,7 @@ fn a_placement_over_budget_is_enomem_and_maps_nothing() {
     let pt = fresh();
     let (lo, _) = win();
     azos_sched::shim_set_page_limit(1);
-    assert_eq!(place(pt, lo, 2 * PAGE_SIZE, RW), -12);
+    assert_eq!(place(pt, lo, 2 * PAGE_SIZE, RW), -(azos_abi::error::Status::NoMemory as i64));
     assert!(azos_mm::vmm::translate_user(pt, lo, false).is_none());
     assert_eq!(place(pt, lo, PAGE_SIZE, RW), lo as i64, "the refused charge was given back");
     azos_sched::shim_set_page_limit(0);
@@ -143,7 +143,7 @@ fn a_placement_over_a_kernel_mapping_is_einval() {
     azos_mm::vmm::map_mmio_region(hi - PAGE_SIZE, PAGE_SIZE).unwrap();
     let pt = fresh();
     azos_mm::vmm::copy_kernel_entries_to_user(pt);
-    assert_eq!(place(pt, hi - 2 * PAGE_SIZE, 2 * PAGE_SIZE, RW), -22);
+    assert_eq!(place(pt, hi - 2 * PAGE_SIZE, 2 * PAGE_SIZE, RW), -(azos_abi::error::Status::Invalid as i64));
     assert!(azos_mm::vmm::translate_user(pt, hi - 2 * PAGE_SIZE, false).is_none());
 }
 
@@ -159,7 +159,7 @@ fn a_placement_that_runs_out_of_frames_unwinds_and_gives_the_charge_back() {
         ballast.push(azos_mm::pmm::alloc_page().expect("drain"));
     }
     let before = azos_mm::shim_pages_in_use();
-    assert_eq!(place(pt, lo, 200 * PAGE_SIZE, RW), -12);
+    assert_eq!(place(pt, lo, 200 * PAGE_SIZE, RW), -(azos_abi::error::Status::NoMemory as i64));
     assert!(azos_mm::shim_pages_in_use() <= before + 8, "frames stranded");
     assert!(azos_mm::vmm::translate_user(pt, lo, false).is_none(), "the first page stayed mapped");
     assert_eq!(azos_sched::shim_user_pages(), 0, "the charge was kept");
@@ -178,7 +178,7 @@ fn a_placement_over_a_record_without_leaves_is_eexist() {
     let (lo, _) = win();
     let space = azos_sched::shim_space(pt);
     assert!(azos_mm::pager::reserve_obj(space, lo, lo + 2 * PAGE_SIZE, 0).is_ok());
-    assert_eq!(place(pt, lo + PAGE_SIZE, PAGE_SIZE, RW), -17, "a record holds the page");
+    assert_eq!(place(pt, lo + PAGE_SIZE, PAGE_SIZE, RW), -(azos_abi::error::Status::Exists as i64), "a record holds the page");
     assert!(azos_mm::vmm::translate_user(pt, lo + PAGE_SIZE, false).is_none(), "and nothing was mapped over it");
     assert_eq!(place(pt, lo + 2 * PAGE_SIZE, PAGE_SIZE, RW), (lo + 2 * PAGE_SIZE) as i64, "the page next to it is free");
 }

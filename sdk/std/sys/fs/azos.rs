@@ -353,7 +353,7 @@ pub fn readdir(p: &Path) -> io::Result<ReadDir> {
             }
             Ok(None) => break,
             // One name the kernel could not give whole fails that entry only.
-            Err(code) if code == nfs::ENAMETOOLONG => entries.push(Err(code)),
+            Err(code) if code == nfs::NAME_TOO_LONG => entries.push(Err(code)),
             Err(code) => return Err(map_native_error(code)),
         }
         index += 1;

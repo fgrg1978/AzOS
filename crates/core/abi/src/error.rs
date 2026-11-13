@@ -7,10 +7,18 @@
 //! errno: the Linux personality (`azos_linux_abi`) and relibc translate these
 //! codes into Linux's numbers for the programs built against them.
 //!
-//! The numbers of the common codes still equal Linux's; the codes with no
-//! Linux counterpart start at 200.
+//! The numbering is the native ABI's own, versioned by [`STATUS_VERSION`]:
+//! `Refused` is 1, the generic refusal (`-1`), and every other code is in
+//! `FIRST..=LAST`, apart from Linux's errno range, so a native word that leaks
+//! into a Linux program unmapped is never a plausible errno. A new code takes
+//! the next number after `LAST`; a number is never reused or moved without a
+//! version bump.
 
 use core::fmt;
+
+/// The version of this numbering. It changes only when a code is renumbered
+/// or removed; adding a code after [`Status::LAST`] does not change it.
+pub const STATUS_VERSION: u32 = 1;
 
 /// A native result code. Returned as `-(status as i64)` from a failing
 /// syscall.
@@ -18,153 +26,98 @@ use core::fmt;
 #[repr(i64)]
 #[non_exhaustive]
 pub enum Status {
-    // ── POSIX-aligned (1..=99) ────────────────────────────────────────────
-    /// Operation not permitted.
+    /// Refused, without a more specific reason: the generic refusal (`-1`).
     Refused = 1,
-    /// No such file or directory.
-    NotFound = 2,
-    /// No such process/task. Added for `SYS_CAP_GRANT`:
-    /// "no live task by that TID" and "no such resource" are
-    /// different fixes for the caller, so they get different numbers. POSIX
-    /// value 3. `SYS_CAP_GRANT` itself was removed (boot-only
-    /// caps), but the code is a standard POSIX errno kept for the
-    /// next syscall that needs "no such task" — it is not retired with it.
-    NoTask = 3,
+
+    // ── call shape and waits ──────────────────────────────────────────────
+    /// Invalid argument.
+    Invalid = 256,
+    /// Bad address.
+    Fault = 257,
+    /// Function not implemented.
+    Unsupported = 258,
+    /// Out of memory.
+    NoMemory = 259,
+    /// Resource temporarily unavailable.
+    Again = 260,
+    /// Device or resource busy.
+    Busy = 261,
     /// Interrupted wait. A blocking call
     /// (`LOG_CONSOLE_WAIT`, a pipe read or write) was ended by a stop request
     /// from an ancestor (`SYS_ALERT`), or `LOG_CONSOLE_WAIT` has a child's
-    /// exit notice pending for the caller. POSIX value 4.
-    Interrupted = 4,
-    /// I/O error.
-    Io = 5,
+    /// exit notice pending for the caller.
+    Interrupted = 262,
+    /// A wait ran out: the futex wait, and the code of a
+    /// `PORT_EVENT_CALL_NOTICE` whose caller's lent budget ran out.
+    TimedOut = 263,
+    /// Operation canceled: an io_ring entry linked
+    /// (`SQE_F_LINK`) to one that failed or did not complete in its pass,
+    /// and the code of a `PORT_EVENT_CALL_NOTICE` whose caller withdrew.
+    Canceled = 264,
+    /// A v2 call's deadline (`MsgDesc::deadline`) had already passed when the
+    /// kernel read it: the call was refused before it was queued, nothing
+    /// moved. Not `TimedOut`: that is a wait that ran out; this one never
+    /// started.
+    Deadline = 265,
+    /// A wait would close a cycle of owners (a PI lock its holder asks for
+    /// again, or a block on the wait graph that would deadlock): refused,
+    /// nothing waits.
+    Deadlock = 266,
+    /// Resource quota exceeded.
+    Quota = 267,
+    /// ABI version mismatch.
+    AbiVersion = 268,
+
+    // ── handles and authority ─────────────────────────────────────────────
     /// Bad file descriptor / handle.
-    BadHandle = 9,
-    /// Resource temporarily unavailable.
-    /// No child process to wait for. Added for [`DOMAIN_WAIT`](crate::invoke::DOMAIN_WAIT)
-    /// (`crates/core/abi/src/syscall_nr.rs`), which needs to say "that TID is not
-    /// a child of yours, or you already reaped it" distinctly from "-1, not
-    /// finished yet" — the first never becomes true however long the caller
-    /// polls, and collapsing them makes a poll spin to its own bound.
-    ///
-    /// POSIX number, and 10 was free. NOT `ESRCH`: that is "no live task by
-    /// that TID", which is a different fact — a child of another parent is
-    /// alive and still not yours.
-    NotChild = 10,
-    /// Resource temporarily unavailable.
-    Again = 11,
-    /// Out of memory.
-    NoMemory = 12,
-    /// Permission denied.
-    Denied = 13,
-    /// Bad address.
-    Fault = 14,
-    /// Device or resource busy.
-    Busy = 16,
-    /// File exists.
-    Exists = 17,
-    /// No such device.
-    NoDevice = 19,
-    /// Not a directory.
-    NotDir = 20,
-    /// Is a directory.
-    IsDir = 21,
-    /// Invalid argument.
-    Invalid = 22,
+    BadHandle = 269,
+    /// Capability handle has wrong kind.
+    CapKind = 270,
+    /// Capability missing required permission.
+    CapPerms = 271,
+    /// Capability generation stale (handle was revoked / freed).
+    CapStale = 272,
+    /// A fast call completed without an answer because its endpoint was
+    /// destroyed while the call was queued or in service.
+    Revoked = 273,
     /// Too many open files (handle table full).
-    TableFull = 24,
+    TableFull = 274,
+    /// Permission denied.
+    Denied = 275,
+    /// Not the object's owner, or not otherwise authorized for this call:
+    /// the TID-authority gates that are not a capability-table lookup
+    /// (driver ownership, `socket_access_ok`), which `CapPerms` would
+    /// misdescribe, and the holder of a call's reply warrant. Distinct from
+    /// `Refused` on purpose: the caller learns it is the wrong task.
+    NotOwner = 276,
+
+    // ── names and storage ─────────────────────────────────────────────────
+    /// No such file or directory.
+    NotFound = 277,
+    /// File exists.
+    Exists = 278,
+    /// Not a directory.
+    NotDir = 279,
+    /// Is a directory.
+    IsDir = 280,
+    /// Directory not empty (`NODE_UNLINKAT` with `UNLINK_DIR`).
+    NotEmpty = 281,
+    /// File name too long for the filesystem.
+    NameTooLong = 282,
     /// No space left on device.
-    NoSpace = 28,
+    NoSpace = 283,
     /// Read-only filesystem.
-    ReadOnly = 30,
+    ReadOnly = 284,
+    /// I/O error.
+    Io = 285,
+    /// No such device.
+    NoDevice = 286,
+
+    // ── streams and memory objects ────────────────────────────────────────
     /// Broken pipe: a write to a pipe whose read
     /// ends are all closed. A native writer sees this; the Linux personality
     /// also raises `SIGPIPE`.
-    /// POSIX value 32.
-    BrokenPipe = 32,
-    /// Function not implemented.
-    Unsupported = 38,
-    /// File name too long for the filesystem (Linux's value).
-    NameTooLong = 36,
-    /// Directory not empty (`NODE_UNLINKAT` with `UNLINK_DIR`; Linux's value).
-    NotEmpty = 39,
-    /// A wait ran out (Linux's value): the futex wait, and the code of a
-    /// `PORT_EVENT_CALL_NOTICE` whose caller's lent budget ran out.
-    TimedOut = 110,
-    /// Operation canceled (Linux's value): an io_ring entry linked
-    /// (`SQE_F_LINK`) to one that failed or did not complete in its pass,
-    /// and the code of a `PORT_EVENT_CALL_NOTICE` whose caller withdrew.
-    Canceled = 125,
-    /// Not the object's owner, or not otherwise authorized for this call —
-    /// `-99`, the value `crates/core/syscall`'s handlers have returned as their
-    /// own `E_PERM` since before this table existed (`handlers.rs::E_PERM`,
-    /// 30 call sites: driver-ownership checks, `socket_access_ok`, and
-    /// similar TID-authority gates that are not a capability-table lookup,
-    /// so `CapPerms` would misdescribe them).
-    ///
-    /// Folded in here so
-    /// `Status::from_syscall_ret(-99)` resolves instead of `None`, closing
-    /// the gap between this table's claim to be the single source of truth
-    /// for error codes (`abi/src/lib.rs`'s module doc) and the fact that it
-    /// did not, until now, include a value `crates/core/syscall` has returned
-    /// all along. Additive only: no call site's return value changes, this
-    /// only makes an existing one nameable. It is numerically distinct
-    /// from `Refused.to_syscall_ret()` (`-1`) by construction — that
-    /// distinction is `handlers.rs::E_PERM`'s whole reason to exist,
-    /// separate from `dispatch.rs`'s own, differently-valued `E_PERM`
-    /// (`-1`, the generic failure range, and — before V1.8 — the seccomp
-    /// filter's denial too).
-    NotOwner = 99,
-
-    // ── AZOS-specific (200..=299) ──────────────────────────────────────
-    /// Capability handle has wrong kind.
-    CapKind = 200,
-    /// Capability missing required permission.
-    CapPerms = 201,
-    /// Capability generation stale (handle was revoked / freed).
-    CapStale = 202,
-    /// Topology violation: action not allowed by signed CAPS.TOML.
-    Topology = 203,
-    /// Safety policy violation (geofence, max-speed, ESTOP).
-    Safety = 204,
-    /// Authentication failure on an encrypted link (HMAC mismatch).
-    Auth = 205,
-    /// Replay detected on an encrypted link (counter regressed).
-    Replay = 206,
-    /// OTA signature verification failed.
-    Signature = 207,
-    /// Anti-rollback counter would regress.
-    Rollback = 208,
-    /// Resource quota exceeded.
-    Quota = 209,
-    /// ABI version mismatch.
-    AbiVersion = 210,
-    /// A fast call completed without an answer because the task serving its
-    /// endpoint died while the call was queued or in service.
-    PeerDied = 211,
-    /// A fast call completed without an answer because its endpoint was
-    /// destroyed while the call was queued or in service.
-    Revoked = 212,
-    /// Reserved: an endpoint with no sender capability left (Mach's
-    /// no-senders notice). Not returned yet.
-    NoSenders = 213,
-    /// A descriptor-form call (`SYS_IPC_CALL` with a `MsgDesc`) refused because
-    /// its server took it with a register-form accept (`SYS_IPC_ACCEPT` with
-    /// `a0 == 0`, or the accept half of `SYS_IPC_REPLY_ACCEPT`), which names
-    /// only four words and one capability, and the call carried more (or a
-    /// deadline, or a label of its own). The server never saw the call, and
-    /// every capability it carried went back to the caller. Linux has no equivalent (its IPC has
-    /// no message form).
-    MsgForm = 215,
-    /// A v2 call's deadline (`MsgDesc::deadline`) had already passed when the
-    /// kernel read it: the call was refused before it was queued, nothing
-    /// moved. Linux has no equivalent (`ETIMEDOUT` is a wait that ran out;
-    /// this one never started).
-    Deadline = 216,
-    /// A real-time task called a proxy endpoint (the local face of a service
-    /// on another node): the call is refused before it is queued. A call over
-    /// a link takes as long as the link does, which a reservation cannot
-    /// promise. Linux has no equivalent.
-    RtProxy = 217,
+    BrokenPipe = 287,
     /// The connection of a stream socket has ended and nothing is left to read:
     /// `NODE_RECV` and `NODE_RECVFROM` answer it for a TCP socket where they
     /// answer a bare `-1` for every other refusal (a buffer the caller does
@@ -172,13 +125,47 @@ pub enum Status {
     /// It is the end of the stream, not a failure: a reader that gets it reports
     /// a clean end of file. The stack does not record whether the peer closed
     /// or reset, so both read as this.
-    Eof = 218,
+    Eof = 288,
     /// A memory object created volatile (`SHM_ATTR_VOLATILE`) lost its frames
     /// to memory pressure and has nothing left to map or copy: `SYS_MO_MAP`
     /// and a clone answer it. The contents are gone for good (nothing was
     /// written anywhere); the owner makes a new object. Linux has no
     /// equivalent (`MADV_FREE` pages read back as zeros).
-    Purged = 219,
+    Purged = 289,
+
+    // ── tasks and IPC ─────────────────────────────────────────────────────
+    /// No live task by that TID. Not `NotFound`: "no such task" and "no
+    /// such resource" are different fixes for the caller.
+    NoTask = 290,
+    /// No child to wait for: [`DOMAIN_WAIT`](crate::invoke::DOMAIN_WAIT) says
+    /// "that TID is not a child of yours, or you already reaped it"
+    /// distinctly from "-1, not finished yet": the first never becomes true
+    /// however long the caller polls. Not `NoTask`: a child of another parent
+    /// is alive and still not yours.
+    NotChild = 291,
+    /// A fast call completed without an answer because the task serving its
+    /// endpoint died while the call was queued or in service.
+    PeerDied = 292,
+    /// Reserved: an endpoint with no sender capability left (Mach's
+    /// no-senders notice). Not returned yet.
+    NoSenders = 293,
+    /// The call is over: answered, abandoned, or its record reused. A reply,
+    /// a reply-accept or a delegation of a warrant that no longer names a
+    /// call answers it.
+    Over = 294,
+    /// A descriptor-form call (`SYS_IPC_CALL` with a `MsgDesc`) refused because
+    /// its server took it with a register-form accept (`SYS_IPC_ACCEPT` with
+    /// `a0 == 0`, or the accept half of `SYS_IPC_REPLY_ACCEPT`), which names
+    /// only four words and one capability, and the call carried more (or a
+    /// deadline, or a label of its own). The server never saw the call, and
+    /// every capability it carried went back to the caller. Linux has no equivalent (its IPC has
+    /// no message form).
+    MsgForm = 295,
+    /// A real-time task called a proxy endpoint (the local face of a service
+    /// on another node): the call is refused before it is queued. A call over
+    /// a link takes as long as the link does, which a reservation cannot
+    /// promise. Linux has no equivalent.
+    RtProxy = 296,
     /// A v2 call's server could not admit the call's remaining deadline
     /// against its scheduling context (its reservation's relative deadline is
     /// longer than the time left, or its per-call budget does not fit the
@@ -187,61 +174,110 @@ pub enum Status {
     /// refusal's receipt and the nearest admissible deadline or budget) into
     /// the caller's descriptor. Linux has no equivalent (`sched_setattr`
     /// answers `Busy` with no alternative).
-    Admission = 220,
+    Admission = 297,
+
+    // ── policy and integrity ──────────────────────────────────────────────
+    /// Topology violation: action not allowed by signed CAPS.TOML.
+    Topology = 298,
+    /// Safety policy violation (geofence, max-speed, ESTOP).
+    Safety = 299,
+    /// Authentication failure on an encrypted link (HMAC mismatch).
+    Auth = 300,
+    /// Replay detected on an encrypted link (counter regressed).
+    Replay = 301,
+    /// OTA signature verification failed.
+    Signature = 302,
+    /// Anti-rollback counter would regress.
+    Rollback = 303,
 }
 
 impl Status {
-    /// Every code, in declaration order. A new code grows the length, which is
+    /// Every code, in code order. A new code grows the length, which is
     /// written out so that the table cannot silently keep the old set.
-    pub const ALL: [Status; 47] = [
+    pub const ALL: [Status; 49] = [
         Status::Refused,
-        Status::NotFound,
-        Status::NoTask,
-        Status::Interrupted,
-        Status::Io,
-        Status::BadHandle,
-        Status::NotChild,
-        Status::Again,
-        Status::NoMemory,
-        Status::Denied,
-        Status::Fault,
-        Status::Busy,
-        Status::Exists,
-        Status::NoDevice,
-        Status::NotDir,
-        Status::IsDir,
         Status::Invalid,
-        Status::TableFull,
-        Status::NoSpace,
-        Status::ReadOnly,
-        Status::BrokenPipe,
+        Status::Fault,
         Status::Unsupported,
-        Status::NameTooLong,
-        Status::NotEmpty,
+        Status::NoMemory,
+        Status::Again,
+        Status::Busy,
+        Status::Interrupted,
         Status::TimedOut,
         Status::Canceled,
-        Status::NotOwner,
+        Status::Deadline,
+        Status::Deadlock,
+        Status::Quota,
+        Status::AbiVersion,
+        Status::BadHandle,
         Status::CapKind,
         Status::CapPerms,
         Status::CapStale,
+        Status::Revoked,
+        Status::TableFull,
+        Status::Denied,
+        Status::NotOwner,
+        Status::NotFound,
+        Status::Exists,
+        Status::NotDir,
+        Status::IsDir,
+        Status::NotEmpty,
+        Status::NameTooLong,
+        Status::NoSpace,
+        Status::ReadOnly,
+        Status::Io,
+        Status::NoDevice,
+        Status::BrokenPipe,
+        Status::Eof,
+        Status::Purged,
+        Status::NoTask,
+        Status::NotChild,
+        Status::PeerDied,
+        Status::NoSenders,
+        Status::Over,
+        Status::MsgForm,
+        Status::RtProxy,
+        Status::Admission,
         Status::Topology,
         Status::Safety,
         Status::Auth,
         Status::Replay,
         Status::Signature,
         Status::Rollback,
-        Status::Quota,
-        Status::AbiVersion,
-        Status::PeerDied,
-        Status::Revoked,
-        Status::NoSenders,
-        Status::MsgForm,
-        Status::Deadline,
-        Status::RtProxy,
-        Status::Eof,
-        Status::Purged,
-        Status::Admission,
     ];
+
+    /// The first code after `Refused`.
+    pub const FIRST: u16 = 256;
+    /// The last code.
+    pub const LAST: u16 = Status::FIRST + Status::ALL.len() as u16 - 2;
+
+    /// The code, the positive number a failing call negates.
+    #[inline]
+    pub const fn code(self) -> u16 {
+        self as u16
+    }
+
+    /// The position of this status in [`Status::ALL`]: a dense index for
+    /// the tables that translate statuses.
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Status::Refused => 0,
+            s => (s as u16 - Status::FIRST) as usize + 1,
+        }
+    }
+
+    /// The status a code names, if any.
+    #[inline]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        if code == Status::Refused as u64 {
+            return Some(Status::Refused);
+        }
+        if code < Status::FIRST as u64 || code > Status::LAST as u64 {
+            return None;
+        }
+        Some(Status::ALL[(code - Status::FIRST as u64) as usize + 1])
+    }
 
     /// Returns the negative `i64` syscall return value for this error.
     #[inline]
@@ -249,68 +285,26 @@ impl Status {
         -(self as i64)
     }
 
-    /// Tries to interpret a syscall return value as an `Status`. Positive
-    /// values and `0` are not errors and return `None`.
+    /// The status of a syscall return value. Positive values and `0` are
+    /// not errors, and a negative word that names no status is `None`.
     #[inline]
     pub const fn from_syscall_ret(ret: i64) -> Option<Self> {
         if ret >= 0 {
             return None;
         }
-        let raw = -ret;
-        // Only return `Some` for values that map; otherwise fall through to
-        // a safe default (caller treats an unknown code as `Io`).
-        match raw {
-            1 => Some(Status::Refused),
-            2 => Some(Status::NotFound),
-            3 => Some(Status::NoTask),
-            4 => Some(Status::Interrupted),
-            10 => Some(Status::NotChild),
-            5 => Some(Status::Io),
-            9 => Some(Status::BadHandle),
-            11 => Some(Status::Again),
-            12 => Some(Status::NoMemory),
-            13 => Some(Status::Denied),
-            14 => Some(Status::Fault),
-            16 => Some(Status::Busy),
-            17 => Some(Status::Exists),
-            19 => Some(Status::NoDevice),
-            20 => Some(Status::NotDir),
-            21 => Some(Status::IsDir),
-            22 => Some(Status::Invalid),
-            24 => Some(Status::TableFull),
-            28 => Some(Status::NoSpace),
-            30 => Some(Status::ReadOnly),
-            32 => Some(Status::BrokenPipe),
-            36 => Some(Status::NameTooLong),
-            38 => Some(Status::Unsupported),
-            39 => Some(Status::NotEmpty),
-            110 => Some(Status::TimedOut),
-            125 => Some(Status::Canceled),
-            99 => Some(Status::NotOwner),
-            200 => Some(Status::CapKind),
-            201 => Some(Status::CapPerms),
-            202 => Some(Status::CapStale),
-            203 => Some(Status::Topology),
-            204 => Some(Status::Safety),
-            205 => Some(Status::Auth),
-            206 => Some(Status::Replay),
-            207 => Some(Status::Signature),
-            208 => Some(Status::Rollback),
-            209 => Some(Status::Quota),
-            210 => Some(Status::AbiVersion),
-            211 => Some(Status::PeerDied),
-            212 => Some(Status::Revoked),
-            213 => Some(Status::NoSenders),
-            215 => Some(Status::MsgForm),
-            216 => Some(Status::Deadline),
-            217 => Some(Status::RtProxy),
-            218 => Some(Status::Eof),
-            219 => Some(Status::Purged),
-            220 => Some(Status::Admission),
-            _ => None,
-        }
+        Status::from_code(ret.unsigned_abs())
     }
 }
+
+// `ALL` is in code order with no gap, which `from_code` and `index` rely on.
+const _: () = {
+    let mut i = 1;
+    while i < Status::ALL.len() {
+        assert!(Status::ALL[i] as u16 == Status::FIRST + i as u16 - 1);
+        i += 1;
+    }
+    assert!(Status::ALL[0] as u16 == 1);
+};
 
 impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -362,6 +356,8 @@ impl fmt::Display for Status {
             Status::Eof => "end of stream",
             Status::Purged => "volatile memory object was purged",
             Status::Admission => "the server cannot meet the call's deadline",
+            Status::Deadlock => "the wait would deadlock",
+            Status::Over => "the call is over",
         };
         f.write_str(s)
     }
@@ -373,35 +369,24 @@ mod tests {
 
     #[test]
     fn round_trip_all_known() {
-        let cases = [
-            Status::Refused,
-            Status::NotFound,
-            Status::Io,
-            Status::BadHandle,
-            Status::NotOwner,
-            Status::CapKind,
-            Status::CapPerms,
-            Status::CapStale,
-            Status::Topology,
-            Status::Safety,
-            Status::Auth,
-            Status::AbiVersion,
-            Status::PeerDied,
-            Status::Revoked,
-            Status::NoSenders,
-            Status::MsgForm,
-            Status::Deadline,
-            Status::RtProxy,
-            Status::Eof,
-            Status::Purged,
-            Status::Admission,
-            Status::TimedOut,
-        ];
-        for e in cases {
+        for (i, e) in Status::ALL.into_iter().enumerate() {
             let ret = e.to_syscall_ret();
             assert!(ret < 0);
             assert_eq!(Status::from_syscall_ret(ret), Some(e));
+            assert_eq!(e.index(), i);
         }
+    }
+
+    #[test]
+    fn no_status_is_a_linux_errno_but_refused() {
+        // A native word that reaches a Linux program unmapped must not read
+        // as a plausible errno (Linux's run to 133).
+        for n in 2..=133 {
+            assert_eq!(Status::from_code(n), None, "{n}");
+        }
+        assert_eq!(Status::from_code(Status::FIRST as u64 - 1), None);
+        assert_eq!(Status::from_code(Status::LAST as u64 + 1), None);
+        assert_eq!(Status::from_code(0), None);
     }
 
     #[test]

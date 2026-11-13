@@ -875,30 +875,15 @@ fn complete_locked(i: usize, ep: usize, code: i32, server: u32, pending: bool) -
 }
 
 /// `PeerDied`: the serving task died with the call queued or in service.
-pub const PEER_DIED: i32 = -(azos_abi_errno::EPEERDIED as i32);
+pub const PEER_DIED: i32 = azos_abi::error::Status::PeerDied.to_syscall_ret() as i32;
 /// `Revoked`: the endpoint was destroyed with the call queued or in
 /// service.
-pub const REVOKED: i32 = -(azos_abi_errno::EREVOKED as i32);
-
-/// The errno values, through the same seam as the rest (the host suite has
-/// no `azos_abi`).
-#[cfg(target_os = "none")]
-mod azos_abi_errno {
-    pub const EPEERDIED: i64 = azos_abi::error::Status::PeerDied as i64;
-    pub const EREVOKED: i64 = azos_abi::error::Status::Revoked as i64;
-    pub const EMSGFORM: i64 = azos_abi::error::Status::MsgForm as i64;
-}
-#[cfg(not(target_os = "none"))]
-mod azos_abi_errno {
-    pub const EPEERDIED: i64 = 211;
-    pub const EREVOKED: i64 = 212;
-    pub const EMSGFORM: i64 = 215;
-}
+pub const REVOKED: i32 = azos_abi::error::Status::Revoked.to_syscall_ret() as i32;
 
 /// `MsgForm`: a v2 call taken by the v1 accept, refused there (owner
 /// decision 10-10): the server never sees it, and the caller gives every
 /// capability it moved back to itself (`azos_syscall::ipc_v2`).
-pub const V1_ACCEPT: i32 = -(azos_abi_errno::EMSGFORM as i32);
+pub const V1_ACCEPT: i32 = azos_abi::error::Status::MsgForm.to_syscall_ret() as i32;
 
 // ── The call ────────────────────────────────────────────────────────────────
 
@@ -2665,7 +2650,7 @@ mod tests {
         assert_eq!(wait_state(hv2, client(0).1), 2, "over, for its caller to collect");
         assert_eq!(collect(hv2, client(0).1), Collected::Done(V1_ACCEPT, NO_DONEE));
         assert_eq!(wait_state(hv2, client(0).1), 0, "the record is free again");
-        assert_eq!(V1_ACCEPT, -215);
+        assert_eq!(V1_ACCEPT, azos_abi::error::Status::MsgForm.to_syscall_ret() as i32);
     }
 
     #[test]

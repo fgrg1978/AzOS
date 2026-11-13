@@ -51,8 +51,8 @@ call, and an unlisted one is handled like an unlisted syscall.
 
 An endpoint that is not yet served (a named endpoint that no server has
 claimed) refuses calls. If the serving task dies, or the endpoint is destroyed,
-while a call is queued or in service, the caller completes with `-EPEERDIED` or
-`-EREVOKED`. A caller's priority is donated to the serving task for the length
+while a call is queued or in service, the caller completes with `PeerDied` or
+`Revoked`. A caller's priority is donated to the serving task for the length
 of an exchange. Each task has at most one call in flight.
 
 Limits: endpoints in the machine (Kconfig `IPC_ENDPOINTS`), endpoints per
@@ -60,7 +60,7 @@ task (`IPC_ENDPOINTS_PER_TASK`), names of at most `ENDPOINT_NAME_MAX` (24)
 bytes, compared whole. An endpoint created under a name starting with
 `PROXY_NAME_PREFIX` (`rpc-`) is a proxy: the local face of a service on
 another node. A real-time task that calls a proxy is refused with
-`-ERTPROXY` before the call is queued.
+`RtProxy` before the call is queued.
 
 A server can bind an endpoint it serves to an event port with
 `PORT_SRC_ENDPOINT` to be told when no sender capability is left ([Event ports](#event-ports)).
@@ -83,9 +83,9 @@ registers they map to on each ISA are in the table in
 | Call | Register form | Descriptor form |
 |---|---|---|
 | `SYS_IPC_CALL` | `a0` `Cap<Endpoint>` (`WRITE`), `a1 = 0`, `a2`..`a5` request words. Result: `a0` reply word 0, `a1`..`a3` reply words 1 to 3, or a negative code | `a0` `Cap<Endpoint>` (`WRITE`), `a1` `*mut MsgDesc`. Result: 0 when answered (the answer is written over `*a1`) |
-| `SYS_IPC_ACCEPT` | `a0 = 0`. Result: `a0` handle of the exchange, `a1` caller's task id, `a2`..`a5` request words, `a6` the server's handle of the capability the call moved (a sentinel when none); `-1` when nothing arrived | `a0` `*mut MsgDesc`, `a1` flags (`IPC_ACCEPT_F_POLL`: never block, `-EAGAIN` when nothing is queued). `MSG_MORE` in the written flags: another call is queued for this server. Result: the call's handle (the reply warrant's name, `>= 0`), `-1` when nothing arrived, `-EFAULT` (the call stays accepted: answer or delegate it by the returned handle) |
-| `SYS_IPC_REPLY` | `a0` handle, `a1 = 0`, `a2`..`a5` reply words. Result: 0 delivered, `-2` stale handle, `-1` other refusal | `a0` handle, `a1` `*const MsgDesc`. Result: 0 |
-| `SYS_IPC_REPLY_ACCEPT` | `a0` handle from the previous accept, `a2`..`a5` reply words; `a1` is not read. Result: as the register-form accept; `-2` stale, `-3` other refusal of the reply (nothing accepted) | none |
+| `SYS_IPC_ACCEPT` | `a0 = 0`. Result: `a0` handle of the exchange, `a1` caller's task id, `a2`..`a5` request words, `a6` the server's handle of the capability the call moved (a sentinel when none); `-1` when nothing arrived | `a0` `*mut MsgDesc`, `a1` flags (`IPC_ACCEPT_F_POLL`: never block, `Again` when nothing is queued). `MSG_MORE` in the written flags: another call is queued for this server. Result: the call's handle (the reply warrant's name, `>= 0`), `-1` when nothing arrived, `Fault` (the call stays accepted: answer or delegate it by the returned handle) |
+| `SYS_IPC_REPLY` | `a0` handle, `a1 = 0`, `a2`..`a5` reply words. Result: 0 delivered, `Over` stale handle, `-1` other refusal | `a0` handle, `a1` `*const MsgDesc`. Result: 0 |
+| `SYS_IPC_REPLY_ACCEPT` | `a0` handle from the previous accept, `a2`..`a5` reply words; `a1` is not read. Result: as the register-form accept; `Over` stale, `NotOwner` other refusal of the reply (nothing accepted) | none |
 | `SYS_IPC_REPLY_DELEGATE` | `a0` call handle, `a1` task id of a thread of the caller's own process. Result: 0 | the same |
 
 `SYS_IPC_REPLY_ACCEPT` is the server side of a request loop: it answers
@@ -101,7 +101,7 @@ the capability the call came through (`MSG_BADGED` set), the deadline, the
 clock id and the label. A register-form accept names four words and one
 capability: it takes a descriptor-form call that fits them (at most four
 words, at most one capability, no deadline, no label bit of its own; the badge
-is not reported) and refuses any other with `-EMSGFORM`.
+is not reported) and refuses any other with `MsgForm`.
 
 While containment is armed, the capability resolve of a call on a task-hosted
 endpoint is refused, so a contained task cannot open new service requests; a
@@ -112,22 +112,22 @@ Errors of `SYS_IPC_CALL`:
 
 | Code | Meaning |
 |---|---|
-| `-EPEERDIED`, `-EREVOKED` | the call completed without an answer |
-| `-EMSGFORM` | the server took the call with a register-form accept and the call carried more than it names; the server sees nothing and every capability the call carried is back in the caller's table |
-| `-EINVAL` | a descriptor the kernel refuses: unknown version, counts above its limits, a mode other than MOVE/DUP, flag bits other than `MSG_KEEP`, a reserved label bit, or a `clock_id` other than `ClockId::MONO` |
-| `-EDEADLINE` | the descriptor's deadline is at or before now; refused before queueing, nothing moved |
-| `-ERTPROXY` | the caller is a real-time task and the endpoint is a proxy |
-| `-EFAULT` | the descriptor is unreadable |
+| `PeerDied`, `Revoked` | the call completed without an answer |
+| `MsgForm` | the server took the call with a register-form accept and the call carried more than it names; the server sees nothing and every capability the call carried is back in the caller's table |
+| `Invalid` | a descriptor the kernel refuses: unknown version, counts above its limits, a mode other than MOVE/DUP, flag bits other than `MSG_KEEP`, a reserved label bit, or a `clock_id` other than `ClockId::MONO` |
+| `Deadline` | the descriptor's deadline is at or before now; refused before queueing, nothing moved |
+| `RtProxy` | the caller is a real-time task and the endpoint is a proxy |
+| `Fault` | the descriptor is unreadable |
 | `-1` | the capability or a transfer is refused (one code on purpose, so the refusal does not reveal which); also when the wait ran out and the call was withdrawn |
 
 The descriptor-form `SYS_IPC_REPLY` answers once, as the holder of the call's
 reply warrant. To a register-form call only the first four words travel and no
-capability may (`-EINVAL`). It returns `-3` when the caller holds no warrant
-of an unanswered call, `-2` when the call ended between that check and the
+capability may (`Invalid`). It returns `NotOwner` when the caller holds no
+warrant of an unanswered call, `Over` when the call ended between that check and the
 answer (the moved capabilities go back), and `-1` for a refused transfer.
 `SYS_IPC_REPLY_DELEGATE` moves the warrant so that only the named thread may
-answer; it returns `-2` when the call is over, `-3` when the caller does not
-hold the warrant, and `-EPERM` when the target is not a live thread of the
+answer; it returns `Over` when the call is over, `NotOwner` when the caller
+does not hold the warrant, and `Refused` when the target is not a live thread of the
 caller's process.
 
 Source: `crates/core/abi/src/syscall_nr.rs`, `crates/core/abi/src/ipc_msg.rs`,
@@ -187,25 +187,25 @@ back when the last reference goes.
 | Bits | Field |
 |---|---|
 | 1..0 | access mode: 0 read-only, 1 read-write |
-| 15..8 | kind: `SHM_KIND_ANON` (0) or `SHM_KIND_CONTIG` (2); `Paged` is the kernel's. A `Contig` object takes no `SHM_ATTR_SWAPPABLE`, no `SHM_ATTR_VOLATILE` and no clone, and fails with `-ENOMEM` when no run of that length is free |
+| 15..8 | kind: `SHM_KIND_ANON` (0) or `SHM_KIND_CONTIG` (2); `Paged` is the kernel's. A `Contig` object takes no `SHM_ATTR_SWAPPABLE`, no `SHM_ATTR_VOLATILE` and no clone, and fails with `NoMemory` when no run of that length is free |
 | 23..16 | attributes: `SHM_ATTR_SWAPPABLE` (1, `Anon` only, not with `SHM_ATTR_VOLATILE`): the owner's Domain may compress and swap the object's pages under pressure and any mapper's fault brings them back, but the kernel does not read the object by address (see [memory.md](memory.md), *Swappable objects*); `SHM_ATTR_NO_KERNEL_MAP` (2); `SHM_ATTR_VOLATILE` (4, `Anon` only): the owner may make the object droppable under memory pressure (`MemCtl`, see [memory.md](memory.md)) |
 | 24 | `SHM_CREATE_CLONE`: copy-on-write snapshot of the object the capability in bits 63..32 names (`READ`); `a0` is then 0 or the source's page count |
 | 63..32 | the source capability when bit 24 is set, else 0 |
 
-Any other bit is `-EINVAL`. It returns the new `Cap<Shm>` handle, or
-`-ENOMEM`, `-EINVAL` or `-EMFILE`.
+Any other bit is `Invalid`. It returns the new `Cap<Shm>` handle, or
+`NoMemory`, `Invalid` or `TableFull`.
 
 **Mapping.** `SYS_MO_MAP` with a handle maps the region with its own access
 mode and returns the base address. It needs `READ` and `MAP`, and `WRITE` for a
 writable region. The mapping is a record of the caller's address space (placed
 in the mmap area, whatever the task, so its break stays; its frames are
 mapped at once) and is booked in the region, one per task and region
-(`-EBUSY` for a second); `munmap` refuses it (`-EINVAL`), and the caller's
+(`Busy` for a second); `munmap` refuses it (`Invalid`), and the caller's
 space ending takes it back without freeing a frame of the region. With `SHM_MAP_OP_PROTECT` in `a1` it instead changes
 the protection of the caller's mapping, never past what the map allowed
 (`SHM_MAP_PROT_WRITE` makes it writable again). With handle 0 it maps anonymous
 memory: `a2` length, `a3` protection (`PROT_READ` 1, `PROT_WRITE` 2; `PROT_EXEC`
-is `-EINVAL`, so writable and executable never coexist). `SYS_MO_UNMAP` removes
+is `Invalid`, so writable and executable never coexist). `SYS_MO_UNMAP` removes
 the mapping and revokes the capability, giving back every reference the caller
 held.
 
@@ -308,7 +308,7 @@ two of at least `PIPE_BUF`); `BytePipe::open` attaches to one; `read` and
 | Behaviour | Mechanism |
 |---|---|
 | EOF on the last writer's close | the region counts writer ends (`BytePipe::writers`); a read of an empty pipe with none left returns `Ok(0)` after one more look at the ring |
-| `EPIPE` with no reader | a write with no reader end returns `PipeError::Broken`; a writer asleep on a full ring is woken by the last reader's close |
+| `BrokenPipe` with no reader | a write with no reader end returns `PipeError::Broken`; a writer asleep on a full ring is woken by the last reader's close |
 | `O_NONBLOCK` | an argument of each call (a property of the open file description, not of the region): `PipeError::WouldBlock` where a blocking call would sleep |
 | atomic small writes | a write of at most `PIPE_BUF` (4096) bytes goes in whole or not at all, under the writer lock |
 | interrupted sleep | `PipeError::Interrupted` on a stop request |
@@ -341,11 +341,11 @@ and returns how many.
 | Result | Meaning |
 |---|---|
 | 0 | woken |
-| `-EAGAIN` | the word differs from `expected` |
-| `-ETIMEDOUT` (110) | the timeout expired |
-| `-EINTR` | a stop request |
-| `-EFAULT` | the word is not readable |
-| `-EINVAL` | misaligned |
+| `Again` | the word differs from `expected` |
+| `TimedOut` | the timeout expired |
+| `Interrupted` | a stop request |
+| `Fault` | the word is not readable |
+| `Invalid` | misaligned |
 
 A word is keyed in the futex table (`crates/core/sched/src/futex_table.rs`) one
 of two ways. `Key::Shared` is `(object id, offset)` for a word inside a mapped
@@ -378,13 +378,13 @@ The port handle needs `WRITE`.
 |---|---:|---|---|
 | io_ring | 1 | a `Cap<IoRing>` with `READ` | `PORT_EVENT_RING` (2) |
 | timer | 2 | an absolute deadline in ns; one-shot; binding a key already armed re-arms it | `PORT_EVENT_TIMER` (4) |
-| endpoint notices | 3 | a `Cap<Endpoint>` with `READ`, held by the serving task; only with Kconfig `IPC_PORT_NOTICES` (a bind is `-EINVAL` otherwise) | `PORT_EVENT_NO_SENDERS` (5), `PORT_EVENT_SOURCE_GONE` (6), `PORT_EVENT_CALL_NOTICE` (8) |
+| endpoint notices | 3 | a `Cap<Endpoint>` with `READ`, held by the serving task; only with Kconfig `IPC_PORT_NOTICES` (a bind is `Invalid` otherwise) | `PORT_EVENT_NO_SENDERS` (5), `PORT_EVENT_SOURCE_GONE` (6), `PORT_EVENT_CALL_NOTICE` (8) |
 | memory pressure | 4 | `DOMAIN_SELF` (the caller's own Domain); one port per Domain, a second bind replaces the first; remove takes the port and key | `PORT_EVENT_PRESSURE` (7) |
-| interrupt line | 7 | a `ty::IRQ` handle with `READ`, `w3` the CPU (`DEVICE_IRQ_CPU_ANY`: the kernel chooses); mask-until-ACK (`DEVICE_IRQ_ACK`); an `msi.<k>` slot replies its message in `a1`..`a3`; the image's profile must list the line's op class (`DRIVER` of a `Device`) too; remove unbinds the caller's line and posts `PORT_EVENT_SOURCE_GONE` (`EREVOKED`) | `PORT_EVENT_IRQ` (3) |
-| queued calls | 5 | a `Cap<Endpoint>` with `READ`, held by the serving task (`-EPERM` otherwise); one port per endpoint | `PORT_EVENT_CALLS` (9) |
+| interrupt line | 7 | a `ty::IRQ` handle with `READ`, `w3` the CPU (`DEVICE_IRQ_CPU_ANY`: the kernel chooses); mask-until-ACK (`DEVICE_IRQ_ACK`); an `msi.<k>` slot replies its message in `a1`..`a3`; the image's profile must list the line's op class (`DRIVER` of a `Device`) too; remove unbinds the caller's line and posts `PORT_EVENT_SOURCE_GONE` (`Revoked`) | `PORT_EVENT_IRQ` (3) |
+| queued calls | 5 | a `Cap<Endpoint>` with `READ`, held by the serving task (`Refused` otherwise); one port per endpoint | `PORT_EVENT_CALLS` (9) |
 | doorbell | 6 | a `Cap<Shm>` with `READ`, `w3` the byte offset of a 4-aligned word in the region; only with Kconfig `FUTEX_SHARED` | `PORT_EVENT_DOORBELL` (10) |
-| child Domain's end | 8 | a `ty::DOMAIN` handle with `READ` to a live Domain; only with Kconfig `DOMAIN_DEATH_NOTICE` (a bind is `-EINVAL` otherwise); a revoked handle takes the binding | `PORT_EVENT_SOURCE_GONE` (6), code `EPEERDIED`, the exit code as `source_id`, once, when the last member ends |
-| revocation notices | 9 | taken for a later front (`CAP_REVOKE_NOTICES`); a bind is `-EINVAL` | none yet |
+| child Domain's end | 8 | a `ty::DOMAIN` handle with `READ` to a live Domain; only with Kconfig `DOMAIN_DEATH_NOTICE` (a bind is `Invalid` otherwise); a revoked handle takes the binding | `PORT_EVENT_SOURCE_GONE` (6), code `PeerDied`, the exit code as `source_id`, once, when the last member ends |
+| revocation notices | 9 | taken for a later front (`CAP_REVOKE_NOTICES`); a bind is `Invalid` | none yet |
 
 Events from rings are edge-triggered and coalesced: one event stands for at
 least one completion since the last event, so the receiver drains the
@@ -398,13 +398,13 @@ no-senders event is level at bind: binding an endpoint that has no sender
 reports one at once. `PORT_EVENT_SOURCE_GONE` is delivered once when a bound
 source is destroyed or its owner dies, and frees the source's slot.
 `PORT_EVENT_CALL_NOTICE` tells the serving task that a call it holds ended for
-its caller: `source_id` the low 32 bits of the call's handle, code `ECANCELED`
-(the caller withdrew, was killed or exited) or `ETIMEDOUT` (the reservation the
+its caller: `source_id` the low 32 bits of the call's handle, code `Canceled`
+(the caller withdrew, was killed or exited) or `TimedOut` (the reservation the
 caller lent ran out while the server, running on it as a passive server, worked
 on the call). It rides the bounded queue, as an interrupt's event does.
 The calls source is reported by the call that finds the endpoint's queue
 empty (and at bind when one is queued already), once: the server takes calls
-with the poll accept until `MSG_MORE` is clear or the accept answers `-EAGAIN`
+with the poll accept until `MSG_MORE` is clear or the accept answers `Again`
 (a caller withdrew), so a call queued behind the one announced is not lost and
 none is waited for. The doorbell is rung by these wakes of its word:
 `SYS_FUTEX_WAKE`, the Linux `FUTEX_WAKE` and the wake half of its requeue, a
@@ -431,7 +431,7 @@ reclaim task queues one event per change of the Domain's frame-budget level
 (`source_id` 0 normal, 1 warning from the high watermark, 2 critical at the
 limit) before it compresses any of the Domain's pages; a first warning gives the
 program one poll to give memory back. It exists only with Kconfig
-`MM_RECLAIM_COMPRESS` (a bind is `-EINVAL` otherwise).
+`MM_RECLAIM_COMPRESS` (a bind is `Invalid` otherwise).
 
 **The 16-byte event:**
 
@@ -440,17 +440,17 @@ program one poll to give memory back. It exists only with Kconfig
 | 0 | 8 | key, as bound |
 | 8 | 1 | source type (`PORT_EVENT_*`) |
 | 9 | 1 | CPU (`PORT_EVENT_CPU_OFFSET`): for `PORT_EVENT_IRQ`, the CPU the line is routed to; 0 for every other event |
-| 10 | 2 | code (`PORT_EVENT_CODE_OFFSET`): a positive errno for a notice (`ENOSENDERS`, `EREVOKED`, `EPEERDIED`), 0 for an ordinary event |
+| 10 | 2 | code (`PORT_EVENT_CODE_OFFSET`): a positive errno for a notice (`NoSenders`, `Revoked`, `PeerDied`), 0 for an ordinary event |
 | 12 | 4 | source id |
 
 `SYS_PORT_WAIT(a0 = port handle with READ, a1 = 16-byte buffer, a2 = deadline)`
 takes the deadline as absolute nanoseconds (`u64::MAX` none; an instant already
 passed polls). It returns 16 with the event written, 0 when the deadline passed
-with nothing ready, or a negative code: `-EINVAL` (null buffer), the handle's
-`-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS`, `-EFAULT` (checked before anything is
-dequeued), `-ECAPSTALE` if the port is destroyed during the wait, `-EMFILE` when
-the port has its maximum number of waiters, `-EBUSY` when the scheduler refused
-to block. `PORT_POLL` is the non-blocking form (`-EAGAIN` when empty).
+with nothing ready, or a negative code: `Invalid` (null buffer), the handle's
+`CapStale` / `CapKind` / `CapPerms`, `Fault` (checked before anything is
+dequeued), `CapStale` if the port is destroyed during the wait, `TableFull` when
+the port has its maximum number of waiters, `Busy` when the scheduler refused
+to block. `PORT_POLL` is the non-blocking form (`Again` when empty).
 
 Every port carries a generation stamped at create from its slot, so a reference
 to a destroyed port, or to its index after another port took it, answers stale
@@ -490,11 +490,11 @@ scalar; `param1` is an offset into the data buffer or a scalar; `param2` is a
 length or a count; `addr` and `reg` carry a sector number (block opcodes) or a
 registered buffer's slot (`reg`). `SQE_F_LINK` (bit 0 of `flags`) links the
 next entry: it runs only if this one completed in the same pass and succeeded,
-otherwise it completes with `-ECANCELED` and `CQE_F_REFUSED` without running.
+otherwise it completes with `Canceled` and `CQE_F_REFUSED` without running.
 `SQE_F_FIXED` (bit 1) names a registered buffer instead of a data-buffer window:
 `reg` is the buffer's slot, `param1` the offset inside it and `param2` the length
 (see below); only `OP_NET_SEND`, `OP_NET_RECV`, `OP_FILE_READ` and `OP_FILE_WRITE`
-take it, any other opcode refuses it with `-EINVAL`.
+take it, any other opcode refuses it with `Invalid`.
 
 **Completion entry (16 bytes):** `user_data` u64 at 0 (copied from the
 submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
@@ -511,7 +511,7 @@ submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
 |---|---:|---|
 | `OP_NOP` | 0 | completes with 0 |
 | `OP_NET_SEND` | 8 | queue a send on a socket handle (`WRITE`); completes `CQE_F_QUEUED` |
-| `OP_NET_RECV` | 9 | receive from a socket handle (`READ`) without waiting: the byte count, `-EAGAIN` with nothing queued on a datagram socket (`0` there is an empty datagram; on a stream `0` is nothing queued), `-1` for a socket that cannot receive, `-EEOF` once a stream has ended |
+| `OP_NET_RECV` | 9 | receive from a socket handle (`READ`) without waiting: the byte count, `Again` with nothing queued on a datagram socket (`0` there is an empty datagram; on a stream `0` is nothing queued), `-1` for a socket that cannot receive, `Eof` once a stream has ended |
 | `OP_BUF_REGISTER` | 10 | pin a range of a `MemObj` this task maps as registered buffer `reg`: `param0` a `Cap<Shm>` handle (`READ | WRITE | MAP`), `param1` the byte offset, `param2` the length |
 | `OP_BUF_UNREGISTER` | 11 | give back the pin of registered buffer `reg` |
 | `OP_FILE_READ` | 12 | `NODE_READ` on a file handle into a data buffer window; completes from the io_ring worker, never in the submit (Kconfig `IORING_ASYNC`) |
@@ -519,7 +519,7 @@ submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
 | `OP_CALL` | 14 | an IDL call on a kernel-hosted endpoint (below) |
 | `OP_TIMER` | 16 | complete at an absolute deadline; 1 if already passed, otherwise parked and completes with 0 in the first pass at or after it |
 | `OP_NOTIFY_WAIT` | 17 | complete when a futex word in a `Cap<Shm>` region changes (1 if it already differs) |
-| `OP_SQPOLL_START` | 18 | start a kernel poller that consumes the queue without a syscall; allowed only when the owner's topology row declares `sqpoll_idle_ms`, else `-EPERM` |
+| `OP_SQPOLL_START` | 18 | start a kernel poller that consumes the queue without a syscall; allowed only when the owner's topology row declares `sqpoll_idle_ms`, else `Refused` |
 | `OP_FSYNC` | 19 | make the writes queued before it durable; completes with `CQE_F_DURABLE` after the flush, never by waiting in the submit |
 | `OP_BLOCK_READ` | 20 | read sectors of a partition into the data buffer; `param0` is the `block` endpoint's badge (partition `n` is `n + 1`), `param2` a multiple of 512. Queued on the block request layer and parked; the bytes land in the window when the completion is posted |
 | `OP_BLOCK_WRITE` | 21 | write sectors of a partition from the data buffer (copied at the submit). Queued and parked; completes `CQE_F_QUEUED` (completed by the device with no flush behind it, not yet durable) |
@@ -533,7 +533,7 @@ physically contiguous run of the object's frames and that no clone shares one,
 and keeps the direct-map address under a slot (`IORING_MAX_REGBUFS` per ring).
 An entry with `SQE_F_FIXED` then names slot, offset and length, and the kernel
 reads or fills the frames in place; the owner reads the same bytes through its
-own mapping. Every use of a slot is refused `-EBUSY` once its owner no longer
+own mapping. Every use of a slot is refused `Busy` once its owner no longer
 maps the object (released, or moved to another task, whose memory the frames
 now are), and a receive or a file read into a buffer also once a clone has come
 to share a frame of the object. The pin is given back by
@@ -572,7 +572,7 @@ an op is bounded by its own work, not free: it may run inline in a real-time
 submitter and in the SQ poller. Every other device and interface (the ADC,
 which waits in the ADS1115's queue; the clock, power, network and volume
 interfaces) and a
-task-hosted endpoint is refused `-ENOSYS`: the client makes the typed call. `libsys::ring::Ring::call`
+task-hosted endpoint is refused `Unsupported`: the client makes the typed call. `libsys::ring::Ring::call`
 and `reply` write and read the window; `libsys::dev::reply_value` decodes it.
 
 **Authorization.** Each entry is checked, in order, against the ring owner's
@@ -580,14 +580,14 @@ seccomp profile for the call the opcode stands for, the owner's Domain pledge
 mask for the same call, the capability the owner must hold, and, for a write,
 containment; it then runs through the same function its typed call runs. A
 refused entry completes with `CQE_F_REFUSED` and one of, in the order checked:
-`-ENOSYS` (an opcode this kernel does not execute, or an `OP_CALL` on a
-task-hosted endpoint), `-EPERM` (seccomp, for the call or, of an `OP_CALL`, the
-interface), `-EACCES` (the pledge mask), `-EINVAL` (an argument rejected before
-the capability check reads it), `-ECAPPERMS` (a capability the owner does not
-hold, or an op its mask omits), `-EAGAIN` (a write refused by containment), or
+`Unsupported` (an opcode this kernel does not execute, or an `OP_CALL` on a
+task-hosted endpoint), `Refused` (seccomp, for the call or, of an `OP_CALL`, the
+interface), `Denied` (the pledge mask), `Invalid` (an argument rejected before
+the capability check reads it), `CapPerms` (a capability the owner does not
+hold, or an op its mask omits), `Again` (a write refused by containment), or
 the typed call's own code. At most `RING_SQ_SIZE` entries run per
 submit, and never one whose completion the CQ has no room for: `SYS_RING_ENTER`
-returns `-EBUSY` when an entry is pending and the CQ is full, with nothing run
+returns `Busy` when an entry is pending and the CQ is full, with nothing run
 and `sq_head` still naming that entry. Without a poller a pass is a submit; a
 parked timer completes on the owner's next `SYS_RING_ENTER`. The number of rings
 is bounded by Kconfig `MAX_IO_RINGS`.

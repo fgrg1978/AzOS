@@ -125,15 +125,15 @@ fn look_task(_: usize) {
         let r = (|| {
             let settle = |a: u64| azos_syscall::vdso_notify::futex_settle(a);
             let Some(to) = azos_sched::futex::private_key(RESIDENT + 8) else { return 1u32 };
-            if azos_sched::futex::requeue(&|| look_at(NOWHERE), &|| settle(NOWHERE), to, 0, 0, Some(0)) != Err(-azos_sched::futex::EFAULT) {
+            if azos_sched::futex::requeue(&|| look_at(NOWHERE), &|| settle(NOWHERE), to, 0, 0, Some(0)) != Err(-azos_sched::futex::FAULT) {
                 return 4;
             }
-            if azos_sched::futex::requeue(&|| look_at(RESIDENT), &|| settle(RESIDENT), to, 0, 0, Some(1)) != Err(-azos_sched::futex::EAGAIN) {
+            if azos_sched::futex::requeue(&|| look_at(RESIDENT), &|| settle(RESIDENT), to, 0, 0, Some(1)) != Err(-azos_sched::futex::AGAIN) {
                 return 5;
             }
             if azos_sync::pi_futex::ENABLED {
                 let rc = azos_sched::futex::cmp_requeue_pi(&|| look_at(NOWHERE), &|| settle(NOWHERE), MUTEX, 0, 0, &NoPiWord);
-                if rc != -azos_sched::futex::EFAULT {
+                if rc != -azos_sched::futex::FAULT {
                     return 6;
                 }
             }

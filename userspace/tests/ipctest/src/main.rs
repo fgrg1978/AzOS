@@ -340,10 +340,10 @@ fn expect_true(name: &[u8], ok: bool, rc: isize) {
 /// `Status` values from the typed path (`azos_abi::error`). libsys does not
 /// re-export them (it deliberately does not depend on `abi` at that layer), so
 /// the ones this file asserts on are named here.
-const E_ECAPSTALE: isize = -202;
-const E_EFAULT: isize = -14;
-const E_EBUSY: isize = -16;
-const E_EAGAIN: isize = -11;
+const E_ECAPSTALE: isize = -(sys::Status::CapStale as isize);
+const E_EFAULT: isize = -(sys::Status::Fault as isize);
+const E_EBUSY: isize = -(sys::Status::Busy as isize);
+const E_EAGAIN: isize = -(sys::Status::Again as isize);
 const E_EPERM: isize = -1;
 
 // ── Child → parent mailbox, over fast IPC ────────────────────────────────────
@@ -1594,7 +1594,7 @@ fn phase_g_stale_reply_accept() {
             Ok(None) => -1,
             Err(e) => e.word(),
         };
-        expect_eq(b"G/stale handle answers -2, nothing accepted", code, -2);
+        expect_eq(b"G/stale handle answers Over, nothing accepted", code, -(sys::Status::Over as isize));
         // Neither answered nor disturbed: the live exchange's own handle still
         // delivers. A reply that ignored the generation would have landed
         // POISON here, and this reply would be refused.
@@ -2594,10 +2594,10 @@ fn phase_r() {
     expect_pos(b"R/shm map for the ABI checks", va);
     if va > 0 {
         let a = va as usize;
-        expect_eq(b"R/futex wait (misaligned) [EINVAL]", sys::futex_wait_addr(a + 1, 0, 1_000_000), -22);
-        expect_eq(b"R/futex wake (misaligned) [EINVAL]", sys::futex_wake_addr(a + 1, 1), -22);
-        expect_eq(b"R/futex wake (unmapped) [EFAULT]", sys::futex_wake_addr(0x1000, 1), -14);
-        expect_eq(b"R/futex wait on a word that differs [EAGAIN]", sys::futex_wait_addr(a, 7, 1_000_000), -11);
+        expect_eq(b"R/futex wait (misaligned) [EINVAL]", sys::futex_wait_addr(a + 1, 0, 1_000_000), -(sys::Status::Invalid as isize));
+        expect_eq(b"R/futex wake (misaligned) [EINVAL]", sys::futex_wake_addr(a + 1, 1), -(sys::Status::Invalid as isize));
+        expect_eq(b"R/futex wake (unmapped) [EFAULT]", sys::futex_wake_addr(0x1000, 1), -(sys::Status::Fault as isize));
+        expect_eq(b"R/futex wait on a word that differs [EAGAIN]", sys::futex_wait_addr(a, 7, 1_000_000), -(sys::Status::Again as isize));
         expect_eq(b"R/futex wait times out [ETIMEDOUT]", sys::futex_wait_addr(a, 0, 2_000_000), sys::FUTEX_ETIMEDOUT);
         expect_eq(b"R/futex wake with no sleeper wakes 0", sys::futex_wake_addr(a, 1), 0);
     }
@@ -2613,11 +2613,11 @@ fn phase_r() {
                 azos_abi::cap::CapHandle::pack(sys::ty::ENDPOINT, 2000, 5).as_raw(),
             )
         };
-        expect_eq(b"R/cap entry born expired [EDEADLINE]", answer(&sys::ipc::call_msg(unheld, &mut m), |_| 0), -216);
+        expect_eq(b"R/cap entry born expired [EDEADLINE]", answer(&sys::ipc::call_msg(unheld, &mut m), |_| 0), -(sys::Status::Deadline as isize));
         m.caps[0].expiry_ns = 0;
         expect_true(
             b"R/cap entry with no deadline is not refused as expired",
-            answer(&sys::ipc::call_msg(unheld, &mut m), |_| 0) != -216,
+            answer(&sys::ipc::call_msg(unheld, &mut m), |_| 0) != -(sys::Status::Deadline as isize),
             0,
         );
     }

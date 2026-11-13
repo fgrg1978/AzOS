@@ -411,7 +411,7 @@ mod rt_core_tests {
         assert_eq!(single_class(true, 0b0110, class), Err(Refusal::CoreClass), "crosses classes");
         assert_eq!(single_class(false, 0b0001, class), Err(Refusal::CoreClass), "no statement of where");
         assert_eq!(single_class(true, 0, class), Ok(()), "no CPU online named: admission finds no room");
-        assert_eq!(Refusal::CoreClass.errno(), 16);
+        assert_eq!(Refusal::CoreClass.status(), azos_abi::error::Status::Busy);
         assert_eq!(Refusal::CoreClass.name(), "core-class");
         assert_eq!(Refusal::CoreClass.code(), 8);
     }
@@ -727,7 +727,7 @@ mod rt_core_tests {
         let loads = [HartLoad::default(), HartLoad::default()];
         assert_eq!(first_fit_by(&loads, 0b11, 100_000, false, 950_000, |h| h == 1), Ok(1));
         assert_eq!(first_fit_by(&loads, 0b01, 100_000, false, 950_000, |h| h == 1), Err(Refusal::Levels));
-        assert_eq!(Refusal::Levels.errno(), 16);
+        assert_eq!(Refusal::Levels.status(), azos_abi::error::Status::Busy);
     }
 
     /// A reservation naming CPU 40 lands there (NR_CPUS goes to 64); the mask
@@ -922,11 +922,11 @@ mod rt_core_tests {
     }
 
     #[test]
-    fn refusals_map_to_linux_errnos() {
-        assert_eq!(Refusal::NoRoom.errno(), 16);
-        assert_eq!(Refusal::BandCap.errno(), 16);
-        assert_eq!(Refusal::Busy.errno(), 16);
-        assert_eq!(Refusal::Malformed.errno(), 22);
+    fn refusals_map_to_statuses() {
+        assert_eq!(Refusal::NoRoom.status(), azos_abi::error::Status::Busy);
+        assert_eq!(Refusal::BandCap.status(), azos_abi::error::Status::Busy);
+        assert_eq!(Refusal::Busy.status(), azos_abi::error::Status::Busy);
+        assert_eq!(Refusal::Malformed.status(), azos_abi::error::Status::Invalid);
     }
 
     /// Every refusal's errno is one the ABI names, so a caller that reads the
@@ -941,10 +941,10 @@ mod rt_core_tests {
             match r {
                 Refusal::Malformed | Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::ClassOff | Refusal::Envelope | Refusal::CoreClass => {}
             }
-            assert!(Status::from_syscall_ret(-(r.errno() as i64)).is_some(), "{} answers {}", r.name(), r.errno());
+            assert_eq!(Status::from_syscall_ret(r.status().to_syscall_ret()), Some(r.status()), "{}", r.name());
         }
-        assert_eq!(Refusal::ClassOff.errno(), Status::Unsupported as i32);
-        assert_eq!(Refusal::Envelope.errno(), Status::Denied as i32);
+        assert_eq!(Refusal::ClassOff.status(), azos_abi::error::Status::Unsupported);
+        assert_eq!(Refusal::Envelope.status(), azos_abi::error::Status::Denied);
     }
 
     #[test]
@@ -1822,7 +1822,7 @@ mod refusal_receipts {
         azos_common::envelope::clear_ask_gate_for_test();
         let Err(why) = res else { panic!("a reservation of 300000 ppm went through a row that caps one at {ROW_CAP_PPM}") };
         assert_eq!(why, Refusal::Envelope);
-        assert_eq!((why.errno(), why.code(), why.name()), (13, 7, "envelope"));
+        assert_eq!((why.status(), why.code(), why.name()), (azos_abi::error::Status::Denied, 7, "envelope"));
         assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), 1, "one question per reservation");
         assert_eq!(ring, 1, "one refusal, one record");
         assert_eq!(got.len(), 1, "{got:?}");

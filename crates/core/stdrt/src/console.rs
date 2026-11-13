@@ -21,10 +21,10 @@ use azos_abi::invoke as inv;
 pub const IO_MAX: usize = 4096;
 
 /// Closed fd (`BadHandle`).
-pub const E_BADF: isize = -9;
+pub const E_BADF: isize = azos_abi::error::Status::BadHandle.to_syscall_ret() as isize;
 /// The terminal is not this program's any more (`Io`): the shell took the
 /// focus back and the terminal server revoked it.
-pub const E_IO: isize = -5;
+pub const E_IO: isize = azos_abi::error::Status::Io.to_syscall_ret() as isize;
 static CONSOLE: AtomicU32 = AtomicU32::new(0);
 
 /// This task's console handle, looked up once (`<= 0` when it holds none).

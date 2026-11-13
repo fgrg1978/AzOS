@@ -282,11 +282,11 @@ pub trait Native {
     /// space, this runtime's state with it.
     fn fork(&self) -> i64;
     /// The domain's `wait` op: the child `tid`'s exit code in `code` and `tid` when it
-    /// has ended; a negative code while it has not (`-1`), or `-ECHILD`-like
+    /// has ended; a negative code while it has not (`-1`), or `NotChild`-like
     /// (any other negative) when it is nobody's child.
     fn waitpid(&self, tid: u32, code: &mut i32) -> i64;
     /// The domain's `wait` op, sleeping: as [`waitpid`](Self::waitpid) (`tid`
-    /// 0: any child), until a child ends, `-ECHILD` when none can, `-EINTR`.
+    /// 0: any child), until a child ends, `NotChild` when none can, `Interrupted`.
     fn wait_block(&self, tid: u32, code: &mut i32) -> i64;
     /// `SYS_EXIT`.
     fn exit(&self, code: i32) -> !;
@@ -295,7 +295,7 @@ pub trait Native {
     /// `DOMAIN_MPROTECT`: read and write bits only; `PROT_EXEC` is refused.
     fn mprotect(&self, addr: u64, len: u64, prot: u64) -> i64;
     /// `SYS_FUTEX_WAIT` on the word at `addr` (`timeout_ns` relative, 0: none):
-    /// 0 woken, `-EAGAIN` the word differs, `-ETIMEDOUT` (110), `-EINTR`.
+    /// 0 woken, `Again` the word differs, `TimedOut`, `Interrupted`.
     fn futex_wait(&self, addr: u64, expected: u32, timeout_ns: u64) -> i64;
     /// `SYS_FUTEX_WAKE`: how many waiters were woken.
     fn futex_wake(&self, addr: u64, n: u32) -> i64;
@@ -965,11 +965,12 @@ impl<N: Native> Runtime<N> {
         };
         let child = self.native.spawn_image(&img);
         if child < 0 {
-            return match child {
-                -13 => neg(le::EACCES),
-                -24 => neg(le::EMFILE),
-                -22 => neg(le::EINVAL),
-                -11 => neg(le::EAGAIN),
+            use azos_abi::error::Status as N;
+            return match N::from_syscall_ret(child) {
+                Some(N::Denied) => neg(le::EACCES),
+                Some(N::TableFull) => neg(le::EMFILE),
+                Some(N::Invalid) => neg(le::EINVAL),
+                Some(N::Again) => neg(le::EAGAIN),
                 _ => neg(le::ENOENT),
             };
         }
@@ -1073,7 +1074,7 @@ impl<N: Native> Runtime<N> {
                 }
                 return r;
             }
-            if r == -4 {
+            if r == azos_abi::error::Status::Interrupted.to_syscall_ret() {
                 return neg(le::EINTR);
             }
         }
@@ -1913,10 +1914,7 @@ impl<N: Native> Runtime<N> {
                         }
                     }
                 };
-                match self.native.futex_wait(uaddr, val as u32, rel) {
-                    -110 => neg(le::ETIMEDOUT),
-                    r => lx::errno_from_native(r, le::EINVAL),
-                }
+                lx::errno_from_native(self.native.futex_wait(uaddr, val as u32, rel), le::EINVAL)
             }
             FUTEX_WAKE | FUTEX_WAKE_BITSET => {
                 if uaddr == 0 {
@@ -1952,10 +1950,7 @@ impl<N: Native> Runtime<N> {
                         _ => return neg(le::ETIMEDOUT),
                     }
                 };
-                match self.native.futex_lock_pi(uaddr, rel, cmd == FUTEX_TRYLOCK_PI) {
-                    -110 => neg(le::ETIMEDOUT),
-                    r => lx::errno_from_native(r, le::EINVAL),
-                }
+                lx::errno_from_native(self.native.futex_lock_pi(uaddr, rel, cmd == FUTEX_TRYLOCK_PI), le::EINVAL)
             }
             FUTEX_UNLOCK_PI => {
                 if uaddr == 0 {

@@ -2490,7 +2490,7 @@ pub fn thread_create_impl(
     arg: Option<u64>,
     before_release: &mut dyn FnMut(u32) -> bool,
 ) -> i64 {
-    const EAGAIN: i64 = -11;
+    const AGAIN: i64 = azos_abi::error::Status::Again.to_syscall_ret();
     let space = crate::scheduler::current_aspace();
     let satp = crate::scheduler::current_task_satp();
     if space.is_none() || stack == 0 {
@@ -2509,7 +2509,7 @@ pub fn thread_create_impl(
     let leader = crate::group::proc_of(me_idx, me);
     let Some(leader_idx) = crate::idx_for_tid(leader) else { return -1 };
     if crate::group::exiting(leader).is_some() || !crate::group::admit(leader, leader_idx) {
-        return EAGAIN;
+        return AGAIN;
     }
     let (prio, class) = crate::scheduler::current_sched_params();
     let child_idx = match crate::try_task_create_init(
@@ -2534,12 +2534,12 @@ pub fn thread_create_impl(
         Some(i) => i,
         None => {
             crate::group::unadmit(leader, leader_idx);
-            return EAGAIN;
+            return AGAIN;
         }
     };
     let Some(child) = crate::tid_for_idx(child_idx) else {
         crate::group::unadmit(leader, leader_idx);
-        return EAGAIN;
+        return AGAIN;
     };
     // A member the group's list could not take would be invisible to the
     // memory pin (`group::any_member`): it is stopped before it runs, as a
@@ -2624,9 +2624,9 @@ pub fn thread_create_impl(
     #[cfg(not(any(target_arch = "riscv64", all(any(target_arch = "aarch64", target_arch = "x86_64"), target_os = "none"))))]
     let _ = (&mut r, tls);
     if !crate::scheduler::set_task_fork_ctx(child_idx, child, entry, stack, satp, &r) {
-        return EAGAIN;
+        return AGAIN;
     }
-    if refused { EAGAIN } else { child as i64 }
+    if refused { AGAIN } else { child as i64 }
 }
 
 /// The user PC after the trapping instruction at `sepc` (the Linux clone's

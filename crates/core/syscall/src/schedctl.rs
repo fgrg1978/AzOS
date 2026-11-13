@@ -125,8 +125,8 @@ pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_us: u64, period_
                 };
                 match azos_sched::rt::reserve(idx, r) {
                     Ok(_) => azos_sched::rt::set_base_priority(idx, prio as u32),
-                    // Admission's own errno (`Refusal::errno`), as spawn reports it.
-                    Err(e) => return -(e.errno() as i64),
+                    // Admission's own status (`Refusal::status`), as spawn reports it.
+                    Err(e) => return e.status().to_syscall_ret(),
                 }
             }
             // The class is in force, so a storm finds the process pinned and takes

@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The parts of the platform layer that are arithmetic on bytes: path
 //! normalisation, the wait status of an exit code, `dirent` records, the string
-//! blobs of a spawn request and the futex timeout. No relibc type and no call, so
-//! the host tests (tests/host/relibc-azos-tests) include this file as it is.
+//! blobs of a spawn request, the futex timeout and the errno of a native status.
+//! No relibc type and no call, so the host tests (tests/host/relibc-azos-tests)
+//! include this file as it is.
 
 use alloc::{boxed::Box, vec::Vec};
 
@@ -178,5 +179,56 @@ pub fn futex_timeout(deadline_ns: u64, now_ns: u64) -> Option<u64> {
     match deadline_ns.checked_sub(now_ns) {
         None | Some(0) => None,
         Some(left) => Some(left),
+    }
+}
+
+// ── result codes ─────────────────────────────────────────────────────────────
+
+/// The POSIX errno of every native status, in `Status::ALL` order. The same
+/// rows as the Linux personality's `azos_linux_abi::STATUS_ERRNO`
+/// (relibc-azos-tests holds the two equal); relibc cannot depend on that crate.
+#[rustfmt::skip]
+pub const STATUS_ERRNO: [(azos_abi::error::Status, i32); azos_abi::error::Status::ALL.len()] = {
+    use azos_abi::error::Status as N;
+    const EPERM: i32 = 1; const ENOENT: i32 = 2; const ESRCH: i32 = 3; const EINTR: i32 = 4;
+    const EIO: i32 = 5; const ENOEXEC: i32 = 8; const EBADF: i32 = 9; const ECHILD: i32 = 10;
+    const EAGAIN: i32 = 11; const ENOMEM: i32 = 12; const EACCES: i32 = 13; const EFAULT: i32 = 14;
+    const EBUSY: i32 = 16; const EEXIST: i32 = 17; const ENODEV: i32 = 19; const ENOTDIR: i32 = 20;
+    const EISDIR: i32 = 21; const EINVAL: i32 = 22; const EMFILE: i32 = 24; const ENOSPC: i32 = 28;
+    const EROFS: i32 = 30; const EPIPE: i32 = 32; const EDEADLK: i32 = 35; const ENAMETOOLONG: i32 = 36;
+    const ENOSYS: i32 = 38; const ENOTEMPTY: i32 = 39; const ETIMEDOUT: i32 = 110; const EDQUOT: i32 = 122;
+    const ECANCELED: i32 = 125;
+    [
+        (N::Refused, EPERM), (N::Invalid, EINVAL), (N::Fault, EFAULT), (N::Unsupported, ENOSYS),
+        (N::NoMemory, ENOMEM), (N::Again, EAGAIN), (N::Busy, EBUSY), (N::Interrupted, EINTR),
+        (N::TimedOut, ETIMEDOUT), (N::Canceled, ECANCELED), (N::Deadline, ETIMEDOUT), (N::Deadlock, EDEADLK),
+        (N::Quota, EDQUOT), (N::AbiVersion, ENOEXEC), (N::BadHandle, EBADF), (N::CapKind, EBADF),
+        (N::CapPerms, EACCES), (N::CapStale, EBADF), (N::Revoked, EPIPE), (N::TableFull, EMFILE),
+        (N::Denied, EACCES), (N::NotOwner, EPERM), (N::NotFound, ENOENT), (N::Exists, EEXIST),
+        (N::NotDir, ENOTDIR), (N::IsDir, EISDIR), (N::NotEmpty, ENOTEMPTY), (N::NameTooLong, ENAMETOOLONG),
+        (N::NoSpace, ENOSPC), (N::ReadOnly, EROFS), (N::Io, EIO), (N::NoDevice, ENODEV),
+        (N::BrokenPipe, EPIPE), (N::Eof, EIO), (N::Purged, EIO), (N::NoTask, ESRCH),
+        (N::NotChild, ECHILD), (N::PeerDied, EPIPE), (N::NoSenders, EPIPE), (N::Over, EIO),
+        (N::MsgForm, EIO), (N::RtProxy, EIO), (N::Admission, EIO), (N::Topology, EACCES),
+        (N::Safety, EPERM), (N::Auth, EACCES), (N::Replay, EPERM), (N::Signature, EPERM),
+        (N::Rollback, EPERM),
+    ]
+};
+
+const _: () = {
+    let all = azos_abi::error::Status::ALL;
+    let mut i = 0;
+    while i < all.len() {
+        assert!(STATUS_ERRNO[i].0 as i64 == all[i] as i64, "STATUS_ERRNO is not in Status::ALL order");
+        i += 1;
+    }
+};
+
+/// The POSIX errno of a failing native word (`ret < 0`). A word that names no
+/// native status is `EIO`, never passed through.
+pub fn errno_of_native(ret: isize) -> i32 {
+    match azos_abi::error::Status::from_syscall_ret(ret as i64) {
+        Some(s) => STATUS_ERRNO[s.index()].1,
+        None => 5,
     }
 }

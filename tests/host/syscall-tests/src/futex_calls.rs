@@ -35,8 +35,8 @@ fn a_misaligned_word_is_einval_before_the_table_is_asked() {
     caller();
     let w = word(1);
     let a = w as *const AtomicU32 as u64;
-    assert_eq!(crate::vdso_notify::sys_futex_wait(a + 1, 1, 0), -22);
-    assert_eq!(crate::vdso_notify::sys_futex_wake(a + 2, 1), -22);
+    assert_eq!(crate::vdso_notify::sys_futex_wait(a + 1, 1, 0), -(azos_abi::error::Status::Invalid as i64));
+    assert_eq!(crate::vdso_notify::sys_futex_wake(a + 2, 1), -(azos_abi::error::Status::Invalid as i64));
     assert!(shim_take_calls().is_empty(), "a misaligned word reached the futex table");
 }
 
@@ -73,7 +73,7 @@ fn a_wait_on_a_word_that_differs_is_eagain_and_a_timeout_makes_a_deadline() {
     caller();
     let w = word(9);
     let a = w as *const AtomicU32 as u64;
-    assert_eq!(crate::vdso_notify::sys_futex_wait(a, 8, 0), -11);
+    assert_eq!(crate::vdso_notify::sys_futex_wait(a, 8, 0), -(azos_abi::error::Status::Again as i64));
     assert!(shim_take_calls().is_empty(), "a word that differs reached the futex table");
     assert_eq!(crate::vdso_notify::sys_futex_wait(a, 9, 0), 0);
     assert_eq!(crate::vdso_notify::sys_futex_wait(a, 9, 1_000_000), 0);
@@ -93,8 +93,8 @@ fn expected_is_the_low_32_bits_and_the_high_ones_are_the_operation() {
     let a = w as *const AtomicU32 as u64;
     assert_eq!(crate::vdso_notify::sys_futex_wait(a, 7, 0), 0);
     assert_eq!(shim_take_calls()[0].arg, 7);
-    assert_eq!(crate::vdso_notify::sys_futex_wait(a, (9u64 << 32) | 7, 0), -22);
-    assert_eq!(crate::vdso_notify::sys_futex_wake(a, 9u64 << 32), -22);
+    assert_eq!(crate::vdso_notify::sys_futex_wait(a, (9u64 << 32) | 7, 0), -(azos_abi::error::Status::Invalid as i64));
+    assert_eq!(crate::vdso_notify::sys_futex_wake(a, 9u64 << 32), -(azos_abi::error::Status::Invalid as i64));
     assert!(shim_take_calls().is_empty(), "an unknown operation reached the table");
 }
 
@@ -133,7 +133,7 @@ fn a_word_of_a_mapped_region_has_the_same_key_for_every_mapper() {
     // The (zeroed) word: 0 holds (the look under the table decides, through
     // the region), 1 differs (answered by the first read: no table call).
     assert_eq!(crate::vdso_notify::sys_futex_wait((VA_B + 8) as u64, 0, 0), 0);
-    assert_eq!(crate::vdso_notify::sys_futex_wait((VA_B + 8) as u64, 1, 0), -11);
+    assert_eq!(crate::vdso_notify::sys_futex_wait((VA_B + 8) as u64, 1, 0), -(azos_abi::error::Status::Again as i64));
     azos_mm::vmm::unmap(pt, VA_B);
     azos_sched::set_current_user_pt(0);
     // A mapped word is never private: no key names the process or an address.

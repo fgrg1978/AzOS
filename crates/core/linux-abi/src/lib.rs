@@ -107,36 +107,111 @@ pub mod errno {
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
     pub const EDEADLK: i64 = 35;
+    pub const ENOEXEC: i64 = 8;
+    pub const ENODEV: i64 = 19;
+    pub const EDQUOT: i64 = 122;
     pub const ETIMEDOUT: i64 = 110;
+    pub const ECANCELED: i64 = 125;
+}
+
+/// The Linux errno of every native status, in [`Status::ALL`] order (the
+/// array's length is `ALL`'s, and the assertion below checks the order, so a
+/// new status does not build until it has a row here). `Refused` is the
+/// generic refusal: [`errno_from_native`] answers the caller's own errno for
+/// it, and `EPERM` is what a caller with none gets. A capability that does not
+/// resolve is a bad descriptor; a missing right or a topology refusal is
+/// `EACCES`; a safety or integrity refusal is `EPERM`; an IPC peer that is
+/// gone is `EPIPE`; what a Linux program has no word for is `EIO`.
+///
+/// [`Status::ALL`]: azos_abi::error::Status::ALL
+pub const STATUS_ERRNO: [(azos_abi::error::Status, i64); azos_abi::error::Status::ALL.len()] = {
+    use azos_abi::error::Status as N;
+    use errno::*;
+    [
+        (N::Refused, EPERM),
+        (N::Invalid, EINVAL),
+        (N::Fault, EFAULT),
+        (N::Unsupported, ENOSYS),
+        (N::NoMemory, ENOMEM),
+        (N::Again, EAGAIN),
+        (N::Busy, EBUSY),
+        (N::Interrupted, EINTR),
+        (N::TimedOut, ETIMEDOUT),
+        (N::Canceled, ECANCELED),
+        (N::Deadline, ETIMEDOUT),
+        (N::Deadlock, EDEADLK),
+        (N::Quota, EDQUOT),
+        (N::AbiVersion, ENOEXEC),
+        (N::BadHandle, EBADF),
+        (N::CapKind, EBADF),
+        (N::CapPerms, EACCES),
+        (N::CapStale, EBADF),
+        (N::Revoked, EPIPE),
+        (N::TableFull, EMFILE),
+        (N::Denied, EACCES),
+        (N::NotOwner, EPERM),
+        (N::NotFound, ENOENT),
+        (N::Exists, EEXIST),
+        (N::NotDir, ENOTDIR),
+        (N::IsDir, EISDIR),
+        (N::NotEmpty, ENOTEMPTY),
+        (N::NameTooLong, ENAMETOOLONG),
+        (N::NoSpace, ENOSPC),
+        (N::ReadOnly, EROFS),
+        (N::Io, EIO),
+        (N::NoDevice, ENODEV),
+        (N::BrokenPipe, EPIPE),
+        (N::Eof, EIO),
+        (N::Purged, EIO),
+        (N::NoTask, ESRCH),
+        (N::NotChild, ECHILD),
+        (N::PeerDied, EPIPE),
+        (N::NoSenders, EPIPE),
+        (N::Over, EIO),
+        (N::MsgForm, EIO),
+        (N::RtProxy, EIO),
+        (N::Admission, EIO),
+        (N::Topology, EACCES),
+        (N::Safety, EPERM),
+        (N::Auth, EACCES),
+        (N::Replay, EPERM),
+        (N::Signature, EPERM),
+        (N::Rollback, EPERM),
+    ]
+};
+
+const _: () = {
+    let all = azos_abi::error::Status::ALL;
+    let mut i = 0;
+    while i < all.len() {
+        assert!(STATUS_ERRNO[i].0 as i64 == all[i] as i64, "STATUS_ERRNO is not in Status::ALL order");
+        i += 1;
+    }
+};
+
+/// The Linux errno of a native status.
+#[inline]
+pub const fn errno_of_status(s: azos_abi::error::Status) -> i64 {
+    STATUS_ERRNO[s.index()].1
 }
 
 /// A native return value as a Linux one. Non-negative values pass through.
-/// The native POSIX-aligned errnos (1..=98) are Linux's own numbers. Native
-/// `-1`, the generic failure, becomes `-generic` (the caller picks what the
-/// failing call means: `ENOENT` for an open, `EIO` for a read). The
-/// capability errnos become what a Linux program can act on: a stale or
-/// wrong-kind handle is a bad descriptor, a missing right or a topology
-/// refusal is `EACCES`, a safety refusal is `EPERM`.
+/// Native `-1`, the generic refusal, becomes `-generic` (the caller picks what
+/// the failing call means: `ENOENT` for an open, `EIO` for a read); every other
+/// status is its [`STATUS_ERRNO`] row, and a negative word that is no status is
+/// `-EIO`, never passed through.
 pub fn errno_from_native(ret: i64, generic: i64) -> i64 {
-    use azos_abi::error::Status as N;
     if ret >= 0 {
         return ret;
     }
     if ret == -1 {
         return -generic;
     }
-    let e = -ret;
-    if (2..=98).contains(&e) {
-        return ret;
+    match azos_abi::error::Status::from_syscall_ret(ret) {
+        Some(s) => -errno_of_status(s),
+        None if cfg!(feature = "errno-passthrough-canary") => ret,
+        None => -errno::EIO,
     }
-    let linux = match e {
-        x if x == N::NotOwner as i64 => errno::EPERM,
-        x if x == N::CapKind as i64 || x == N::CapStale as i64 => errno::EBADF,
-        x if x == N::CapPerms as i64 || x == N::Topology as i64 => errno::EACCES,
-        x if x == N::Safety as i64 => errno::EPERM,
-        _ => errno::EIO,
-    };
-    -linux
 }
 
 /// Open flags (`openat`'s `flags`).

@@ -70,7 +70,7 @@ pub fn run(env: &mut impl Env) {
     // A reply to an exchange that never existed is stale (-2) or refused
     // (-1), never delivered: 0 would mean it reached a caller.
     let rc = env.fast_reply(0x7f00, [1, 2, 3, 4]);
-    env.report(b"abi: reply to no exchange is refused", rc == -1 || rc == -2, rc);
+    env.report(b"abi: reply to no exchange is refused", rc == -1 || rc == errno(Status::Over), rc);
 
     // The clock does not run backwards (the word may wrap on 32 bits, the
     // difference does not).

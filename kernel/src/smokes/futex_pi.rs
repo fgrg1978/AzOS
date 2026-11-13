@@ -434,13 +434,13 @@ azos_ktest::ktest_late! {
         if !ok {
             return Err("the requeue-PI waiters never filed on the condition word");
         }
-        if plain != -azos_sched::futex::EINVAL {
+        if plain != -azos_sched::futex::INVALID {
             return Err("a plain FUTEX_WAKE reaching a requeue-PI waiter did not answer EINVAL");
         }
-        if ft::REQUEUE && moved != Err(-azos_sched::futex::EINVAL) {
+        if ft::REQUEUE && moved != Err(-azos_sched::futex::INVALID) {
             return Err("a plain FUTEX_REQUEUE reaching a requeue-PI waiter did not answer EINVAL");
         }
-        if stale != -azos_sched::futex::EAGAIN {
+        if stale != -azos_sched::futex::AGAIN {
             return Err("CMP_REQUEUE_PI with a changed word did not answer EAGAIN");
         }
         if n != RQ_WAITERS as i64 {

@@ -147,8 +147,8 @@ fn mmap_refuses_prot_exec_and_still_maps_read_write() {
     let base = azos_mm::vmm::USER_GUARD_LIMIT;
     azos_sched::shim_set_brk(base as u64);
 
-    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, MMAP_PROT_EXEC, 0, ANON, 0), -22, "PROT_EXEC alone");
-    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 7, 0, ANON, 0), -22, "read | write | exec");
+    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, MMAP_PROT_EXEC, 0, ANON, 0), -(azos_abi::error::Status::Invalid as i64), "PROT_EXEC alone");
+    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 7, 0, ANON, 0), -(azos_abi::error::Status::Invalid as i64), "read | write | exec");
     assert_eq!(azos_sched::update_user_brk(0), base as u64, "a refused mmap must not move the break");
 
     assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0), base as i64, "read | write maps");

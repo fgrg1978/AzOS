@@ -381,8 +381,8 @@ pub mod rt {
         NoRoom,
     }
     impl Refusal {
-        pub fn errno(self) -> i32 {
-            16
+        pub fn status(self) -> azos_abi::error::Status {
+            azos_abi::error::Status::Busy
         }
     }
     pub fn reserve(_idx: usize, _r: Reservation) -> Result<usize, Refusal> {
@@ -1583,7 +1583,7 @@ pub mod futex {
 
     /// No PI futexes on the host: `Unsupported`, as the kernel answers with none registered.
     pub fn pi_call_key(_key: Key, _word: &dyn PiWord, _cmd: azos_sync::pi_futex::PiCmd) -> i64 {
-        -38
+        -(azos_abi::error::Status::Unsupported as i64)
     }
 
     /// One call the edge made: `(key, expected or n, deadline)`; `is_wait`
@@ -1651,11 +1651,11 @@ pub mod futex {
             match look() {
                 Some(l) => break l,
                 None if settle() => {}
-                None => return -14,
+                None => return -(azos_abi::error::Status::Fault as i64),
             }
         };
         CALLS.lock().unwrap_or_else(|e| e.into_inner()).push(Call { is_wait: true, key, arg: expected, deadline });
-        if v != expected { -11 } else { 0 }
+        if v != expected { -(azos_abi::error::Status::Again as i64) } else { 0 }
     }
 
     /// Mirrors `azos_sched::futex::wake_key`.

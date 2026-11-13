@@ -68,23 +68,10 @@ pub use self::start::thread_pointer;
 /// The AzOS native-ABI implementation of [`Pal`].
 pub struct Sys;
 
-/// `-errno` returned by a native call, as the POSIX error it stands for.
+/// A failing native word as the POSIX error it stands for
+/// ([`pure::errno_of_native`]).
 pub(crate) fn errno_of(ret: isize) -> Errno {
-    let n = ret.unsigned_abs();
-    Errno(match n {
-        1..=125 => n as c_int,
-        // Capability and topology errors: the handle is not a usable fd, or
-        // the image's row does not grant the operation.
-        200 | 202 => EBADF,
-        201 | 203 | 205 => EACCES,
-        204 | 206..=208 => EPERM,
-        209 => EDQUOT,
-        210 => ENOEXEC,
-        211..=213 => EPIPE,
-        214 => ENOTCONN,
-        216 => ETIMEDOUT,
-        _ => EIO,
-    })
+    Errno(pure::errno_of_native(ret) as c_int)
 }
 
 /// A native result as a POSIX one: `< 0` is `-errno`.

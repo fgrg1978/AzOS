@@ -26,12 +26,12 @@ use azos_ipc::fastcall::{self, Collected, Delegated, Payload, V2_CAPS, V2_WORDS,
 
 /// One code for every refusal that would otherwise report on a table the
 /// caller does not hold (same rule as the register-form call).
-const E_PERM: i64 = -1;
-/// The call is over (same value as the register-form reply's).
-const E_OVER: i64 = -2;
-/// Not the holder of an unanswered call's warrant (same value as the
-/// reply-accept's "any other refusal").
-const E_NOT_HOLDER: i64 = -3;
+const REFUSED: i64 = Status::Refused.to_syscall_ret();
+/// The call is over (the register-form reply's answer too).
+const OVER: i64 = Status::Over.to_syscall_ret();
+/// Not the holder of an unanswered call's warrant (the reply-accept's answer
+/// for any other refusal of the reply).
+const NOT_HOLDER: i64 = Status::NotOwner.to_syscall_ret();
 
 fn einval() -> i64 {
     Status::Invalid.to_syscall_ret()
@@ -190,14 +190,14 @@ pub fn sys_ipc_call_v2(ep_raw: u64, msg_ptr: u64) -> i64 {
     match call_v2(ep_raw, &d, &mut out) {
         0 => if write_desc(msg_ptr, &out) { 0 } else { efault() },
         // The counter-offer of a refused admission goes back the same way.
-        e if e == EADMIT => if write_desc(msg_ptr, &out) { e } else { efault() },
+        e if e == ADMISSION => if write_desc(msg_ptr, &out) { e } else { efault() },
         e => e,
     }
 }
 
 /// `Admission`: the server cannot meet the call's deadline (`ipc_deadline`
 /// rule 4); the descriptor holds the counter-offer.
-const EADMIT: i64 = Status::Admission.to_syscall_ret();
+const ADMISSION: i64 = Status::Admission.to_syscall_ret();
 
 /// The call of `SYS_IPC_CALL` on a request in kernel memory: the middle of
 /// the syscall, which only reads `d` from and writes `out` to the caller's
@@ -225,7 +225,7 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     if let Err(e) = crate::ipc_deadline::check(d, now, caller_tid) {
         return e;
     }
-    let Some(dest) = crate::dispatch::resolve_endpoint_dest(caller_idx, caller_tid, ep_raw) else { return E_PERM };
+    let Some(dest) = crate::dispatch::resolve_endpoint_dest(caller_idx, caller_tid, ep_raw) else { return REFUSED };
     // A proxy endpoint is a service on another node: a real-time caller is
     // refused before anything is queued (`ipc_deadline::check_proxy`).
     if let Err(e) = crate::ipc_deadline::check_proxy(
@@ -248,7 +248,7 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     if d.deadline != 0 && azos_ipc::endpoint::host_key(dest.owner).is_none() {
         if let Err(r) = admit_call(now, d.deadline, caller_idx, caller_tid, dest.owner) {
             *out = crate::ipc_deadline::refused_desc(d, r);
-            return EADMIT;
+            return ADMISSION;
         }
     }
     let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label);
@@ -272,7 +272,7 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
 /// one that blocks, lends and is answered, as in [`call_v2`]; what differs is
 /// the authority, which is the kernel's (badge 0, no capability moved, no
 /// declassify warrant spent), so nothing is looked up in, or minted into, the
-/// caller's table. `E_PERM` when `r` is stale, unserved, hosted by the
+/// caller's table. `REFUSED` when `r` is stale, unserved, hosted by the
 /// kernel or a proxy to another node, or when the request carries a
 /// capability (the kernel lends none of the caller's).
 ///
@@ -282,11 +282,11 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
 /// capability's.
 pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     if d.n_caps != 0 {
-        return E_PERM;
+        return REFUSED;
     }
     if !kernel_call_admitted(observe, azos_ipc::cap::degraded_active()) {
         crate::handlers::note_typed_denial(azos_abi::cap::ty::ENDPOINT, azos_ipc::cap::CapError::Contained);
-        return E_PERM;
+        return REFUSED;
     }
     let (caller_idx, caller_tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
     let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
@@ -295,16 +295,16 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
     }
     let owner = match azos_ipc::endpoint::endpoint_owner_ref(r) {
         Ok(o) if o != azos_ipc::endpoint::UNCLAIMED && azos_ipc::endpoint::host_key(o).is_none() => o,
-        _ => return E_PERM,
+        _ => return REFUSED,
     };
     let dest = azos_ipc::endpoint::Dest { r, owner, charge: 0 };
     if azos_ipc::endpoint::is_proxy(&dest) {
-        return E_PERM;
+        return REFUSED;
     }
     if d.deadline != 0 {
         if let Err(rf) = admit_call(now, d.deadline, caller_idx, caller_tid, owner) {
             *out = crate::ipc_deadline::refused_desc(d, rf);
-            return EADMIT;
+            return ADMISSION;
         }
     }
     let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label);
@@ -379,13 +379,13 @@ fn call_task_served(
     else {
         azos_ipc::endpoint::refund_dest(caller_tid, &dest);
         give_back(server, caller_tid, &xs[..nx], got);
-        return E_PERM;
+        return REFUSED;
     };
 
     // The wait: the v1 arm's, without its census (same bound, same rule for
     // spurious wakes; a forced kill spends the turns without blocking).
     let mut answer: Option<[u64; WORDS]> = None;
-    let mut result = E_PERM;
+    let mut result = REFUSED;
     let mut completed = false;
     for turn in 0..azos_limits::IPC_CALL_WAKE_RETRIES as u32 {
         if turn == 0 {
@@ -473,7 +473,7 @@ fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, label
     let header = if d.n_words > 0 { d.words[0] } else { 0 };
     let who = match u32::try_from(ep_raw).map_err(|_| azos_ipc::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, header)) {
         Ok(who) => who,
-        Err(e) => return crate::khost::refusal_code(e, E_PERM),
+        Err(e) => return crate::khost::refusal_code(e, REFUSED),
     };
     // The interface works for this caller on this request: the effect it
     // causes is held to the request's label (innovation B4).
@@ -535,7 +535,7 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
         Ok(n) => n,
         Err(e) => return e,
     };
-    let Some((caller, v2)) = fastcall::warrant_peer(handle, tid) else { return E_NOT_HOLDER };
+    let Some((caller, v2)) = fastcall::warrant_peer(handle, tid) else { return NOT_HOLDER };
     // A v1 caller collects four words and no capability.
     if !v2 && (nx > 0 || d.n_words as usize > WORDS) {
         return einval();
@@ -562,7 +562,7 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     azos_ipc::endpoint::label::absorb(caller, reply_label);
     if v2 && !fastcall::stage_reply(handle, tid, &p) {
         give_back(caller, tid, &xs[..nx], got);
-        return E_NOT_HOLDER;
+        return NOT_HOLDER;
     }
     match fastcall::reply_warrant(handle, tid, first_words(&p)) {
         azos_ipc::FastIpcReply::Woke { caller_tid, .. } => {
@@ -575,11 +575,11 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
             // answers nothing, and must not be a way to leave the request it
             // is still working on.
             give_back(caller, tid, &xs[..nx], got);
-            E_OVER
+            OVER
         }
         azos_ipc::FastIpcReply::Refused => {
             give_back(caller, tid, &xs[..nx], got);
-            E_NOT_HOLDER
+            NOT_HOLDER
         }
     }
 }
@@ -603,8 +603,8 @@ pub fn sys_ipc_reply_delegate(handle: u64, to: u64) -> i64 {
     }
     match fastcall::delegate(handle, tid, to) {
         Delegated::Moved => 0,
-        Delegated::Stale => E_OVER,
-        Delegated::Refused => E_NOT_HOLDER,
+        Delegated::Stale => OVER,
+        Delegated::Refused => NOT_HOLDER,
         Delegated::Gone => Status::PeerDied.to_syscall_ret(),
     }
 }

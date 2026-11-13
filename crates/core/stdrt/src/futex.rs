@@ -10,7 +10,7 @@ use crate::sys::syscall6;
 use azos_abi::syscall_nr::{SYS_FUTEX_WAIT, SYS_FUTEX_WAKE};
 
 /// The kernel's "timed out" code (`TimedOut`).
-const TIMED_OUT: isize = -110;
+const TIMED_OUT: isize = azos_abi::error::Status::TimedOut.to_syscall_ret() as isize;
 
 /// Wait while `*addr == expected`, at most `timeout_ns` (`None`: no limit).
 /// `false` only when the time ran out; a wake, a changed word and a signal

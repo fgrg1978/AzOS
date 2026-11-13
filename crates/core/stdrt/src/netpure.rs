@@ -202,7 +202,7 @@ pub enum Kind {
 
 /// The kind of the negative result `code` of `op`.
 ///
-/// The native results are `-errno` (`azos_abi::error::Status`) and, from the
+/// The native results are `-status` (`azos_abi::error::Status`) and, from the
 /// socket calls, a bare `-1` the kernel answers for every refusal that has no
 /// code of its own; the `-1` is read per `op`. A socket call refused for a
 /// capability reason carries `CapStale`, `CapKind` or `CapPerms`: the handle
@@ -221,16 +221,21 @@ pub fn kind_of(code: isize, op: Op) -> Kind {
             Op::Listen => Kind::AddrInUse,
             Op::Accept => Kind::InvalidInput,
         },
-        -4 => Kind::Interrupted,
-        -9 | -22 | -200 | -202 => Kind::InvalidInput,
-        -11 => Kind::WouldBlock,
-        -12 => Kind::OutOfMemory,
-        -13 | -99 | -201 => Kind::PermissionDenied,
-        -24 | -28 | -209 => Kind::QuotaExceeded,
-        -32 => Kind::BrokenPipe,
-        -38 => Kind::Unsupported,
-        -110 => Kind::TimedOut,
-        _ => Kind::Other,
+        _ => {
+            use azos_abi::error::Status as S;
+            match S::from_syscall_ret(code as i64) {
+                Some(S::Interrupted) => Kind::Interrupted,
+                Some(S::BadHandle | S::Invalid | S::CapKind | S::CapStale) => Kind::InvalidInput,
+                Some(S::Again) => Kind::WouldBlock,
+                Some(S::NoMemory) => Kind::OutOfMemory,
+                Some(S::Denied | S::NotOwner | S::CapPerms) => Kind::PermissionDenied,
+                Some(S::TableFull | S::NoSpace | S::Quota) => Kind::QuotaExceeded,
+                Some(S::BrokenPipe) => Kind::BrokenPipe,
+                Some(S::Unsupported) => Kind::Unsupported,
+                Some(S::TimedOut) => Kind::TimedOut,
+                _ => Kind::Other,
+            }
+        }
     }
 }
 

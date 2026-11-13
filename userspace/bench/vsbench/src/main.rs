@@ -841,7 +841,7 @@ fn sc_err(rc: i64) {
 fn sc_iter<A: Threads + Scale>(floor: bool, p: &AtomicU32, s: &AtomicU32, timed: bool, tail: &mut Tail) -> i64 {
     let mut t = [0u64; 5];
     let mut r = [0i64; 4];
-    let want: [i64; 4] = if floor { [0; 4] } else { [0, -11, 0, -11] };
+    let want: [i64; 4] = if floor { [0; 4] } else { [0, A::AGAIN, 0, A::AGAIN] };
     for (i, ri) in r.iter_mut().enumerate() {
         if timed { t[i] = rdtime(); }
         *ri = match (floor, i) {
@@ -1784,14 +1784,14 @@ fn ring_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     let w0 = req.base;
     let t_wk = batch(N_VDSO, || { core::hint::black_box(sys::futex_wake_addr(w0, 1)); });
     let t_wt = batch(N_VDSO, || { core::hint::black_box(sys::futex_wait_addr(w0, 1, 0)); });
-    if sys::futex_wake_addr(w0, 1) != 0 || sys::futex_wait_addr(w0, 1, 0) != -11 {
+    if sys::futex_wake_addr(w0, 1) != 0 || sys::futex_wait_addr(w0, 1, 0) != -(sys::Status::Again as isize) {
         fail_line(abi, b"futex empty-path answers", -1);
     } else {
         report(abi, b"notify-wake-empty", t_wk, N_VDSO, floor_ns);
         report(abi, b"notify-wait-eagain", t_wt, N_VDSO, floor_ns);
     }
     // A word nobody can read (outside every mapping of this task) is refused, never keyed.
-    if sys::futex_wake_addr(0x1000, 1) != -14 {
+    if sys::futex_wake_addr(0x1000, 1) != -(sys::Status::Fault as isize) {
         fail_line(abi, b"notify on an unmapped address", sys::futex_wake_addr(0x1000, 1) as i64);
     }
     // The capability is SHARED with the server in this call (a MOVE would take
@@ -2546,12 +2546,12 @@ const UA_CSTR_LONG: usize = 256;
 ///   a RAM file. Their differences are the copy out of 4,088 and 65,528 bytes
 ///   (on AzOS also the bounce through the kernel's 4 KiB buffer, and from
 ///   4 KiB on, one call per 4 KiB).
-fn uaccess_lanes(abi: &(impl Abi + Uaccess), floor_ns: u64) {
+fn uaccess_lanes<U: Abi + Uaccess>(abi: &U, floor_ns: u64) {
     static WORD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     let mut rc = 0i64;
     let t = batch(N_UA, || rc = abi.ua_get(&WORD, 1));
-    if rc != -11 {
-        fail_line(abi, b"uaccess-get-u32 (expected -EAGAIN)", rc);
+    if rc != U::UA_AGAIN {
+        fail_line(abi, b"uaccess-get-u32 (expected Again)", rc);
     } else {
         report(abi, b"uaccess-get-u32", t, N_UA, floor_ns);
     }
@@ -2565,9 +2565,9 @@ fn uaccess_lanes(abi: &(impl Abi + Uaccess), floor_ns: u64) {
     for (path, label) in [(&short[..], &b"uaccess-cstr-7"[..]), (&long[..], &b"uaccess-cstr-256"[..])] {
         let mut rc = 0i64;
         let t = batch(N_UA, || rc = abi.ua_cstr(path));
-        // `-ENOENT` (Linux's number on both sides) is the lookup after the
-        // copy; any other answer is a refusal that may have copied nothing.
-        if rc != -2 {
+        // `NotFound` (`-ENOENT` on Linux) is the lookup after the copy; any
+        // other answer is a refusal that may have copied nothing.
+        if rc != U::UA_NOT_FOUND {
             fail_line(abi, label, rc);
         } else {
             report(abi, label, t, N_UA, floor_ns);
@@ -3046,7 +3046,7 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
     let mut buf = [0u8; RECV_LANE_BYTES];
     let mut twin_bad = 0u32;
     let t_call = batch(N_IORING_OPS, || {
-        if sys::recv_typed(sock, &mut buf) != -11 { twin_bad += 1; }
+        if sys::recv_typed(sock, &mut buf) != -(sys::Status::Again as isize) { twin_bad += 1; }
     });
     if twin_bad != 0 {
         cleanup(ring);

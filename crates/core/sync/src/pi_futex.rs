@@ -213,23 +213,25 @@ pub trait PiFutexOps: Sync {
     fn owner_died(&self, b: &mut dyn PiBucket, dead: TaskId) -> Result<Option<TaskId>, i32>;
 }
 
-// ── Errnos (Linux numbers, positive; the methods return them negated) ────
+// ── Statuses (native codes, positive; the methods return them negated) ──
 
-pub const EPERM: i32 = 1;
-pub const ESRCH: i32 = 3;
+use azos_abi::error::Status;
+
+/// An unlock or an owner-died hand-over by a task that does not own the word.
+pub const NOT_OWNER: i32 = Status::NotOwner as i32;
+pub const NO_TASK: i32 = Status::NoTask as i32;
 /// `lock_pi_finish` woke without owning the word and without a timeout (a
-/// signal, a spurious wake): the dispatcher restarts the operation (Linux
-/// `-ERESTARTNOINTR`); user space never sees it.
-pub const EINTR: i32 = 4;
-pub const EAGAIN: i32 = 11;
-/// The `pi_state` pool (`MAX_TASKS` entries) is exhausted. Linux's errno
-/// for a failed `pi_state` allocation.
-pub const ENOMEM: i32 = 12;
-pub const EFAULT: i32 = 14;
-pub const EINVAL: i32 = 22;
-pub const EDEADLK: i32 = 35;
-pub const ENOSYS: i32 = 38;
-pub const ETIMEDOUT: i32 = 110;
+/// stop request, a spurious wake): the dispatcher restarts the operation;
+/// user space never sees it.
+pub const INTERRUPTED: i32 = Status::Interrupted as i32;
+pub const AGAIN: i32 = Status::Again as i32;
+/// The `pi_state` pool (`MAX_TASKS` entries) is exhausted.
+pub const NO_MEMORY: i32 = Status::NoMemory as i32;
+pub const FAULT: i32 = Status::Fault as i32;
+pub const INVALID: i32 = Status::Invalid as i32;
+pub const DEADLOCK: i32 = Status::Deadlock as i32;
+pub const UNSUPPORTED: i32 = Status::Unsupported as i32;
+pub const TIMED_OUT: i32 = Status::TimedOut as i32;
 
 // ── The word state machine (pure; host-tested) ───────────────────────────
 
@@ -503,11 +505,11 @@ const OWNER_EXITED: i32 = i32::MIN + 1;
 
 impl PiFutex {
     fn prepare(&self, b: &mut dyn PiBucket, me: TaskId, try_only: bool) -> LockPiStep {
-        let Some(my_tid) = tid_of(me) else { return LockPiStep::Err(-ESRCH) };
+        let Some(my_tid) = tid_of(me) else { return LockPiStep::Err(-NO_TASK) };
         drop_exited_heir(b);
         loop {            let w = match b.read_word() {
                 Ok(w) => w,
-                Err(UserFault) => return LockPiStep::Err(-EFAULT),
+                Err(UserFault) => return LockPiStep::Err(-FAULT),
             };
             // An owner that exited: the state names its heir until the heir
             // writes its TID (`exit_handover`); the word is not trusted.
@@ -518,16 +520,16 @@ impl PiFutex {
                     Ok(false) => continue,
                     Err(e) => return LockPiStep::Err(e),
                 },
-                Some(_) if try_only => return LockPiStep::Err(-EAGAIN),
+                Some(_) if try_only => return LockPiStep::Err(-AGAIN),
                 Some(h) => (h, w | FUTEX_WAITERS),
                 None => match lock_word(w, my_tid) {
-                    LockWord::SelfOwned => return LockPiStep::Err(-EDEADLK),
+                    LockWord::SelfOwned => return LockPiStep::Err(-DEADLOCK),
                     LockWord::Take { new } => {
                         let ps = state_of(*b.pi_slot());
                         let busy = ps.is_some_and(|p| p.waiters.has_waiters());
                         let new = if busy { new | FUTEX_WAITERS } else { new };
                         match b.cmpxchg_word(w, new) {
-                            Err(UserFault) => return LockPiStep::Err(-EFAULT),
+                            Err(UserFault) => return LockPiStep::Err(-FAULT),
                             Ok(v) if v != w => continue,
                             Ok(_) => {}
                         }
@@ -539,17 +541,17 @@ impl PiFutex {
                         return LockPiStep::Acquired;
                     }
                     LockWord::Owned { tid, marked } => match b.task_of_tid(tid) {
-                        Some(t) if t == me => return LockPiStep::Err(-EDEADLK),
+                        Some(t) if t == me => return LockPiStep::Err(-DEADLOCK),
                         Some(t) => (t, marked),
                         // The owner is gone: an OWNER_DIED word is taken over.
                         // An owner mid-exit is not re-installed (its exit is
                         // about to hand the word over): retry after it.
                         None => {
                             let Some(new) = takeover_word(w, my_tid) else {
-                                return if b.tid_exiting(tid) { LockPiStep::Retry } else { LockPiStep::Err(-ESRCH) };
+                                return if b.tid_exiting(tid) { LockPiStep::Retry } else { LockPiStep::Err(-NO_TASK) };
                             };
                             match b.cmpxchg_word(w, new) {
-                                Err(UserFault) => return LockPiStep::Err(-EFAULT),
+                                Err(UserFault) => return LockPiStep::Err(-FAULT),
                                 Ok(v) if v != w => continue,
                                 Ok(_) => {}
                             }
@@ -566,7 +568,7 @@ impl PiFutex {
                 },
             };
             if try_only {
-                return LockPiStep::Err(-EAGAIN);
+                return LockPiStep::Err(-AGAIN);
             }
             match attach(b, me, owner, w, marked) {
                 Ok(Some(p)) => return LockPiStep::Block(p),
@@ -598,13 +600,13 @@ impl PiFutex {
         };
         let new = match top {
             Some((_, t)) => {
-                let Some(top_tid) = tid_of(t) else { return Err(-ESRCH) };
+                let Some(top_tid) = tid_of(t) else { return Err(-NO_TASK) };
                 handover_word(top_tid, died)
             }
             None => idle_word,
         };
         match b.cmpxchg_word(seen, new) {
-            Err(UserFault) => return Err(-EFAULT),
+            Err(UserFault) => return Err(-FAULT),
             Ok(v) if v != seen => return Err(RETRY),
             Ok(_) => {}
         }
@@ -637,7 +639,7 @@ pub const fn heir_word(w: u32, my_tid: u32) -> u32 {
 fn fixup_heir(b: &mut dyn PiBucket, w: u32, my_tid: u32) -> Result<bool, i32> {
     let new = heir_word(w, my_tid);
     match b.cmpxchg_word(w, new) {
-        Err(UserFault) => Err(-EFAULT),
+        Err(UserFault) => Err(-FAULT),
         Ok(v) if v != w => Ok(false),
         Ok(_) => {
             if let Some(p) = state_of(*b.pi_slot()) {
@@ -660,7 +662,7 @@ fn fixup_heir(b: &mut dyn PiBucket, w: u32, my_tid: u32) -> Result<bool, i32> {
 /// so the top is requeued like the rest. `Err(Fault)`: the word faulted.
 pub fn proxy_lock(b: &mut dyn PiBucket, top_tid: u32, more: bool) -> Result<bool, i32> {
     loop {
-        let w = b.read_word().map_err(|_| -EFAULT)?;
+        let w = b.read_word().map_err(|_| -FAULT)?;
         let ps = state_of(*b.pi_slot());
         if ps.is_some_and(|p| p.died.load(Ordering::Relaxed) || p.waiters.has_waiters()) {
             return Ok(false);
@@ -668,7 +670,7 @@ pub fn proxy_lock(b: &mut dyn PiBucket, top_tid: u32, more: bool) -> Result<bool
         let LockWord::Take { new } = lock_word(w, top_tid) else { return Ok(false) };
         let new = if more { new | FUTEX_WAITERS } else { new };
         match b.cmpxchg_word(w, new) {
-            Err(UserFault) => return Err(-EFAULT),
+            Err(UserFault) => return Err(-FAULT),
             Ok(v) if v != w => continue,
             Ok(_) => {}
         }
@@ -690,7 +692,7 @@ fn attach(b: &mut dyn PiBucket, me: TaskId, owner: TaskId, w: u32, marked: u32) 
     let ps = match state_of(*b.pi_slot()) {
         Some(p) => p,
         None => {
-            let Some(id) = alloc() else { return Err(-ENOMEM) };
+            let Some(id) = alloc() else { return Err(-NO_MEMORY) };
             *b.pi_slot() = id.raw();
             let p = &POOL[id.raw() as usize - 1];
             let k = b.key_rec();
@@ -712,7 +714,7 @@ fn attach(b: &mut dyn PiBucket, me: TaskId, owner: TaskId, w: u32, marked: u32) 
                 if !ps.waiters.has_waiters() {
                     retire(b.pi_slot());
                 }
-                return Err(-EFAULT);
+                return Err(-FAULT);
             }
             Ok(v) if v != w => return Ok(None),
             Ok(_) => {}
@@ -721,7 +723,7 @@ fn attach(b: &mut dyn PiBucket, me: TaskId, owner: TaskId, w: u32, marked: u32) 
     match waitgraph::block_prepare(me, &ps.waiters) {
         Ok(p) => Ok(Some(p)),
         Err(WaitError::NoOwner) => Err(OWNER_EXITED),
-        Err(e) => Err(-e.errno()),
+        Err(e) => Err(-(e.status() as i32)),
     }
 }
 
@@ -838,11 +840,11 @@ impl PiFutexOps for PiFutex {
     }
 
     fn lock_pi_finish(&self, b: &mut dyn PiBucket, me: TaskId, timed_out: bool) -> i32 {
-        let Some(my_tid) = tid_of(me) else { return -ESRCH };
+        let Some(my_tid) = tid_of(me) else { return -NO_TASK };
         // Ownership is decided on the word alone: a handover wrote it.
         let w = match b.read_word() {
             Ok(w) => w,
-            Err(UserFault) => return -EFAULT,
+            Err(UserFault) => return -FAULT,
         };
         if may_unlock(w, my_tid) {
             // A handover took this task off the graph and made it the owner.
@@ -872,7 +874,7 @@ impl PiFutexOps for PiFutex {
                     Ok(true) => return 0,
                     Ok(false) => match b.read_word() {
                         Ok(v) => w = v,
-                        Err(UserFault) => return -EFAULT,
+                        Err(UserFault) => return -FAULT,
                     },
                     Err(e) => return e,
                 }
@@ -885,7 +887,7 @@ impl PiFutexOps for PiFutex {
                 retire(b.pi_slot());
             }
         }
-        if timed_out { -ETIMEDOUT } else { -EINTR }
+        if timed_out { -TIMED_OUT } else { -INTERRUPTED }
     }
 
     fn lock_pi_leave(&self, b: &mut dyn PiBucket, me: TaskId) {
@@ -896,11 +898,11 @@ impl PiFutexOps for PiFutex {
     }
 
     fn unlock_pi(&self, b: &mut dyn PiBucket, me: TaskId) -> Result<Option<TaskId>, i32> {
-        let Some(my_tid) = tid_of(me) else { return Err(-EPERM) };
+        let Some(my_tid) = tid_of(me) else { return Err(-NOT_OWNER) };
         loop {
-            let w = b.read_word().map_err(|_| -EFAULT)?;
+            let w = b.read_word().map_err(|_| -FAULT)?;
             if !may_unlock(w, my_tid) {
-                return Err(-EPERM);
+                return Err(-NOT_OWNER);
             }
             match self.give_up(b, me, w, false, 0) {
                 Err(RETRY) => continue,
@@ -918,14 +920,14 @@ impl PiFutexOps for PiFutex {
     ) -> Result<(u32, u32), i32> {
         // The table runs requeue-PI (`azos_sched::futex::cmp_requeue_pi`
         // with `proxy_lock`): this seam cannot reach `from`'s rows.
-        Err(-ENOSYS)
+        Err(-UNSUPPORTED)
     }
 
     fn owner_died(&self, b: &mut dyn PiBucket, dead: TaskId) -> Result<Option<TaskId>, i32> {
         // An unknown TID: the word is left to the robust walk's own update.
-        let Some(dead_tid) = tid_of(dead) else { return Err(-ESRCH) };
+        let Some(dead_tid) = tid_of(dead) else { return Err(-NO_TASK) };
         loop {
-            let w = b.read_word().map_err(|_| -EFAULT)?;
+            let w = b.read_word().map_err(|_| -FAULT)?;
             if !may_unlock(w, dead_tid) {
                 return Ok(None);
             }
@@ -996,7 +998,7 @@ pub fn register_table(t: &'static dyn PiTable) {
 pub fn sys_futex_pi(uaddr: u64, cmd: PiCmd) -> i64 {
     match (ops(), TABLE.get()) {
         (Some(_), Some(t)) if ENABLED => t.call(uaddr, cmd),
-        _ => -(ENOSYS as i64),
+        _ => -(UNSUPPORTED as i64),
     }
 }
 

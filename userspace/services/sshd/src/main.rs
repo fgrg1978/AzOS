@@ -241,7 +241,7 @@ fn write_file(path: &[u8], flags: u64, data: &[u8]) -> Result<(), isize> {
         let n = sys::file_write_typed(h, &data[at..]);
         if n <= 0 {
             let _ = sys::close_typed(h);
-            return Err(if n < 0 { n } else { -5 });
+            return Err(if n < 0 { n } else { -(sys::Status::Io as isize) });
         }
         at += n as usize;
     }
@@ -648,7 +648,7 @@ impl Runner for Spawner {
             }
             close_all();
             return Err(match tid {
-                -13 => "not permitted (no launch grant for this image)",
+                r if r == -(sys::Status::Denied as isize) => "not permitted (no launch grant for this image)",
                 _ => "could not start",
             });
         }
@@ -670,7 +670,7 @@ impl Runner for Spawner {
             n if n > 0 => n as usize,
             // A full pipe: try again. Anything else (the command has gone, or
             // closed its input): the bytes have nowhere to go.
-            -11 => 0,
+            r if r == -(sys::Status::Again as isize) => 0,
             _ => data.len(),
         }
     }
@@ -686,7 +686,7 @@ impl Runner for Spawner {
         match sys::pipe::read(t, buf) {
             n if n > 0 => Read::Data(n as usize),
             0 => Read::Eof,
-            -11 => Read::Empty,
+            r if r == -(sys::Status::Again as isize) => Read::Empty,
             _ => Read::Eof,
         }
     }
@@ -697,7 +697,7 @@ impl Runner for Spawner {
             let r = sys::waitpid(self.tid, &mut st as *mut i32);
             if r > 0 {
                 self.status = Some(st);
-            } else if r == -10 {
+            } else if r == -(sys::Status::NotChild as isize) {
                 // Reaped elsewhere: gone.
                 self.status = Some(127);
             }

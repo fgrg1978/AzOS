@@ -202,7 +202,7 @@ mod interface_tests {
     fn graph_contract_constants() {
         assert_eq!(PI_MAX_DEPTH, azos_limits::PI_MAX_DEPTH);
         assert!(PI_MAX_DEPTH >= 1);
-        assert_eq!(WaitError::Deadlock.errno(), 35); // EDEADLK
+        assert_eq!(WaitError::Deadlock.status(), azos_abi::error::Status::Deadlock); // EDEADLK
         assert!(core::mem::size_of::<PiWaiters>() <= 32);
         static A: PiWaiters = PiWaiters::new(EdgeKind::Mutex);
         static B: PiWaiters = PiWaiters::new(EdgeKind::FutexPi);
@@ -302,7 +302,7 @@ mod pi_futex_tests {
         assert_eq!((k.word, k.slot), (Some(149), 0), "no WAITERS bit, no pi_state");
         k.exiting = None;
         k.word = Some(160);
-        assert_eq!(lock(&mut k, 1, false), Err(-ESRCH), "a gone owner of a plain word");
+        assert_eq!(lock(&mut k, 1, false), Err(-NO_TASK), "a gone owner of a plain word");
         k.exiting = Some(149);
         k.word = Some(149 | FUTEX_OWNER_DIED);
         assert_eq!(lock(&mut k, 1, false), Ok(()), "an OWNER_DIED word is taken over");
@@ -328,7 +328,7 @@ mod pi_futex_tests {
         assert_eq!(proxy_lock(&mut k, 101, false), Ok(false), "its own LOCK_PI answers EDEADLK");
         assert_eq!(k.word, Some(101));
         let mut k = Bucket { word: None, slot: 0, exiting: None };
-        assert_eq!(proxy_lock(&mut k, 101, false), Err(-EFAULT));
+        assert_eq!(proxy_lock(&mut k, 101, false), Err(-FAULT));
     }
 
     /// Mirrors Linux `rt_mutex_start_proxy_lock`: the proxy
@@ -377,13 +377,13 @@ mod pi_futex_tests {
         let mut k = b(0);
         assert_eq!(lock(&mut k, 1, false), Ok(()));
         assert_eq!(k.word, Some(101));
-        assert_eq!(lock(&mut k, 2, true), Err(-EAGAIN));
+        assert_eq!(lock(&mut k, 2, true), Err(-AGAIN));
         assert_eq!(k.word, Some(101), "a refused trylock leaves the word");
-        assert_eq!(lock(&mut k, 1, false), Err(-EDEADLK));
-        assert_eq!(PI_FUTEX.unlock_pi(&mut k, 2), Err(-EPERM));
+        assert_eq!(lock(&mut k, 1, false), Err(-DEADLOCK));
+        assert_eq!(PI_FUTEX.unlock_pi(&mut k, 2), Err(-NOT_OWNER));
         assert_eq!(PI_FUTEX.unlock_pi(&mut k, 1), Ok(None));
         assert_eq!(k.word, Some(0));
-        assert_eq!(PI_FUTEX.unlock_pi(&mut k, 1), Err(-EPERM), "unlocking a free word");
+        assert_eq!(PI_FUTEX.unlock_pi(&mut k, 1), Err(-NOT_OWNER), "unlocking a free word");
         // A stale WAITERS bit with no pi_state: unlock still frees the word.
         let mut k = b(101 | FUTEX_WAITERS);
         assert_eq!(PI_FUTEX.unlock_pi(&mut k, 1), Ok(None));
@@ -395,7 +395,7 @@ mod pi_futex_tests {
         register_tid_of(tid);
         let mut k = b(101 | FUTEX_WAITERS);
         assert_eq!(PI_FUTEX.owner_died(&mut k, 2), Ok(None), "not 2's word");
-        assert_eq!(PI_FUTEX.owner_died(&mut k, 60), Err(-ESRCH), "no TID: left to the walk");
+        assert_eq!(PI_FUTEX.owner_died(&mut k, 60), Err(-NO_TASK), "no TID: left to the walk");
         assert_eq!(k.word, Some(101 | FUTEX_WAITERS));
         assert_eq!(PI_FUTEX.owner_died(&mut k, 1), Ok(None));
         assert_eq!(k.word, Some(FUTEX_OWNER_DIED | FUTEX_WAITERS));
@@ -406,7 +406,7 @@ mod pi_futex_tests {
     #[test]
     fn a_vanished_owner_is_esrch_unless_owner_died() {
         let mut k = b(149 + 400);
-        assert_eq!(lock(&mut k, 1, false), Err(-ESRCH));
+        assert_eq!(lock(&mut k, 1, false), Err(-NO_TASK));
         let mut k = b(549 | FUTEX_OWNER_DIED);
         assert_eq!(lock(&mut k, 1, true), Ok(()));
         assert_eq!(k.word, Some(101 | FUTEX_OWNER_DIED));
@@ -415,16 +415,16 @@ mod pi_futex_tests {
     #[test]
     fn faults_are_efault() {
         let mut k = Bucket { word: None, slot: 0, exiting: None };
-        assert_eq!(lock(&mut k, 1, false), Err(-EFAULT));
-        assert_eq!(PI_FUTEX.unlock_pi(&mut k, 1), Err(-EFAULT));
-        assert_eq!(PI_FUTEX.owner_died(&mut k, 1), Err(-EFAULT));
+        assert_eq!(lock(&mut k, 1, false), Err(-FAULT));
+        assert_eq!(PI_FUTEX.unlock_pi(&mut k, 1), Err(-FAULT));
+        assert_eq!(PI_FUTEX.owner_died(&mut k, 1), Err(-FAULT));
     }
 
     #[test]
     fn nothing_registered_is_enosys() {
         if !ENABLED {
             assert_eq!(POOL_LEN, 0);
-            assert_eq!(sys_futex_pi(0x1000, PiCmd::Unlock), -(ENOSYS as i64));
+            assert_eq!(sys_futex_pi(0x1000, PiCmd::Unlock), -(UNSUPPORTED as i64));
             assert_eq!(robust_owner_died(1, 0x1000, 1), None);
         }
         assert_eq!(states_in_use(), 0);

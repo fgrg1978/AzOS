@@ -394,7 +394,7 @@ fn a_call_is_served_and_the_reply_comes_back_in_the_callers_registers() {
     assert_eq!(s.reg(echo, 1), cap + 1, "the caller's TID");
     assert_eq!(s.reg(echo, 6), 0, "no capability moved");
     // A stranger cannot answer it, and a wrong generation is stale.
-    assert_eq!(s.sys(echo, SYS_IPC_REPLY, [handle ^ 0x100, 0, 1, 1, 1, 1]), Some(-2));
+    assert_eq!(s.sys(echo, SYS_IPC_REPLY, [handle ^ 0x100, 0, 1, 1, 1, 1]), Some(-(Status::Over as isize)));
     // The reply: the server answers and waits again; the caller runs with it.
     assert_eq!(s.sys(echo, SYS_IPC_REPLY_ACCEPT, [handle, 0, 11, 20, 30, 40]), None);
     assert_eq!(s.k.state(echo), State::Accepting);
@@ -413,13 +413,13 @@ fn a_reply_needs_the_server_the_exchange_and_a_live_handle() {
     let echo = s.run("ECHO.ELF");
     let handle = s.reg(echo, 0);
     assert_eq!(s.sys(echo, SYS_IPC_REPLY, [handle, 0, 5, 6, 7, 8]), Some(0));
-    assert_eq!(s.sys(echo, SYS_IPC_REPLY, [handle, 0, 5, 6, 7, 8]), Some(-2), "once");
-    assert_eq!(s.sys(echo, SYS_IPC_REPLY, [0x7f00, 0, 5, 6, 7, 8]), Some(-2), "an exchange that never was");
+    assert_eq!(s.sys(echo, SYS_IPC_REPLY, [handle, 0, 5, 6, 7, 8]), Some(-(Status::Over as isize)), "once");
+    assert_eq!(s.sys(echo, SYS_IPC_REPLY, [0x7f00, 0, 5, 6, 7, 8]), Some(-(Status::Over as isize)), "an exchange that never was");
     assert_eq!(s.sys(echo, SYS_IPC_REPLY, [0x7f00 | 200, 0, 5, 6, 7, 8]), Some(-1), "a caller that is no task");
     s.sys(echo, SYS_IPC_ACCEPT, [0; 6]);
     // The caller cannot answer its own call either: it does not serve.
     let cap = s.run("CAPTEST.ELF");
-    assert_eq!(s.sys(cap, SYS_IPC_REPLY, [handle, 0, 1, 1, 1, 1]), Some(-2), "the call is over");
+    assert_eq!(s.sys(cap, SYS_IPC_REPLY, [handle, 0, 1, 1, 1, 1]), Some(-(Status::Over as isize)), "the call is over");
 }
 
 #[test]
@@ -439,7 +439,7 @@ fn a_task_that_is_not_the_server_cannot_answer_an_exchange() {
     assert_eq!(s.sys(idle, SYS_IPC_REPLY, [handle, 0, 6, 6, 6, 6]), Some(-1), "not the server of this exchange");
     assert_eq!(s.k.state(cap), State::Calling { ep: 0, gen: (handle >> 8) as u16, accepted: true }, "the call is still waiting");
     // An exchange that is not yet accepted cannot be answered by anyone.
-    assert_eq!(s.sys(idle, SYS_IPC_REPLY_ACCEPT, [handle, 0, 6, 6, 6, 6]), Some(-3));
+    assert_eq!(s.sys(idle, SYS_IPC_REPLY_ACCEPT, [handle, 0, 6, 6, 6, 6]), Some(-(Status::NotOwner as isize)));
 }
 
 #[test]
@@ -763,7 +763,7 @@ fn a_server_that_closed_its_endpoint_serves_no_more() {
     // Nothing left to serve: accept does not wait for a request nobody can send.
     assert_eq!(s.sys(echo, SYS_IPC_ACCEPT, [0; 6]), Some(-1));
     assert_eq!(s.k.state(echo), State::Ready);
-    assert_eq!(s.sys(echo, SYS_IPC_REPLY_ACCEPT, [0x7f00, 0, 1, 1, 1, 1]), Some(-2), "a stale reply is told so, nothing is accepted");
+    assert_eq!(s.sys(echo, SYS_IPC_REPLY_ACCEPT, [0x7f00, 0, 1, 1, 1, 1]), Some(-(Status::Over as isize)), "a stale reply is told so, nothing is accepted");
     s.sys(echo, SYS_SLEEP_UNTIL, [1000000000, SLEEP_RELATIVE as usize, 0, 0, 0, 0]);
     // The client still holds its capability, and the call is refused rather
     // than queued behind a server that will never accept.

@@ -411,7 +411,7 @@ impl<T> Mutex<T> {
 #[inline(never)]
 #[track_caller]
 fn refused_panic(e: WaitError) -> ! {
-    panic!("kmutex: Mutex::lock wait refused by the wait graph: {:?} (EDEADLK)", e)
+    panic!("kmutex: Mutex::lock wait refused by the wait graph: {:?} (Deadlock)", e)
 }
 
 impl<T: ?Sized> Mutex<T> {

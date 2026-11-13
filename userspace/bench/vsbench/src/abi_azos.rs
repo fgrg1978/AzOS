@@ -14,6 +14,7 @@ use azos_libsys as sys;
 pub struct AzosAbi;
 
 impl super::bench_core::Threads for AzosAbi {
+    const AGAIN: i64 = sys::Status::Again.to_syscall_ret();
     fn thread_spawn(entry: extern "C" fn() -> !, stack_top: usize, ctid: &'static core::sync::atomic::AtomicU32) -> i64 {
         ctid.store(u32::MAX, core::sync::atomic::Ordering::Release);
         // The native entry is called with `(0, stack, arg)`; a body that takes
@@ -307,7 +308,7 @@ impl Proc for AzosAbi {
             if r == child {
                 return Ok(());
             }
-            if r == -10 {
+            if r == -(sys::Status::NotChild as isize) {
                 // Once reachable when the notice was evicted:
                 // `note_exit`'s table held 32 entries and dropped the OLDEST
                 // when full, and the lane above left N_PROC unreaped.
@@ -370,7 +371,7 @@ impl Shell for AzosAbi {
             if r == child {
                 return if status == 0 { Ok(()) } else { Err(-2005) };
             }
-            if r == -10 {
+            if r == -(sys::Status::NotChild as isize) {
                 return Err(-2003);
             }
             let _ = sys::time::sleep_until(sys::vdso_now_ns() + SPAWN_NAP_NS);
@@ -442,7 +443,7 @@ impl Shell for AzosAbi {
     /// small fd from 3, which `file_dup_close` duplicates.
     fn file_hold(&self) -> Result<u64, i64> {
         let Some(fd) = (3..sys::FD_TABLE_LEN as u64).find(|&f| sys::fd_get(f) == sys::FdEntry::Closed) else {
-            return Err(-24); // TableFull
+            return Err(-(sys::Status::TableFull as i64)); // TableFull
         };
         let h = sys::open_root(b"/fat/VSBENCH.ELF\0", 0);
         if h < 0 {
@@ -509,6 +510,8 @@ const UA_PATH: &[u8] = b"/tmp/VSBUA.TMP\0";
 const UA_CALL_MAX: usize = 4096;
 
 impl super::bench_core::Uaccess for AzosAbi {
+    const UA_AGAIN: i64 = sys::Status::Again.to_syscall_ret();
+    const UA_NOT_FOUND: i64 = sys::Status::NotFound.to_syscall_ret();
     fn ua_get(&self, w: &core::sync::atomic::AtomicU32, wrong: u32) -> i64 {
         sys::futex_wait(w, wrong, 0) as i64
     }
@@ -557,7 +560,7 @@ impl super::bench_core::Uaccess for AzosAbi {
             let n = sys::file_read_typed(h as u32, &mut buf[done..]);
             if n <= 0 {
                 let _ = sys::close_typed(h as u32);
-                return Err(if n < 0 { n as i64 } else { -5 });
+                return Err(if n < 0 { n as i64 } else { -(sys::Status::Io as i64) });
             }
             done += n as usize;
         }

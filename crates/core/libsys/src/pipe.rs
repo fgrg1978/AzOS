@@ -48,8 +48,8 @@ pub use azos_bytepipe::End;
 use azos_bytepipe::{BytePipe, PipeError, Slept, Sys, HEADER_BYTES};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-const E_AGAIN: isize = -11;
-const E_MFILE: isize = -24;
+const E_AGAIN: isize = azos_abi::error::Status::Again.to_syscall_ret() as isize;
+const E_MFILE: isize = azos_abi::error::Status::TableFull.to_syscall_ret() as isize;
 
 /// Pipes (regions) a process holds at once: the shm mappings a task may have.
 pub const MAX_PIPES: usize = 8;
@@ -251,7 +251,7 @@ fn lookup(tok: u32) -> Option<(BytePipe, End, bool)> {
     .and_then(|(p, e, nb)| p.map(|p| (p, e, nb)))
 }
 
-fn errno(e: PipeError) -> isize {
+fn status(e: PipeError) -> isize {
     match e {
         PipeError::WouldBlock => E_AGAIN,
         PipeError::Broken => E_PIPE,
@@ -265,7 +265,7 @@ pub fn read(tok: u32, buf: &mut [u8]) -> isize {
     match lookup(tok) {
         Some((p, End::Read, nb)) => match p.read(&Bell, buf, nb) {
             Ok(n) => n as isize,
-            Err(e) => errno(e),
+            Err(e) => status(e),
         },
         _ => E_BADF,
     }
@@ -277,7 +277,7 @@ pub fn write(tok: u32, buf: &[u8]) -> isize {
     match lookup(tok) {
         Some((p, End::Write, nb)) => match p.write(&Bell, buf, nb) {
             Ok(n) => n as isize,
-            Err(e) => errno(e),
+            Err(e) => status(e),
         },
         _ => E_BADF,
     }

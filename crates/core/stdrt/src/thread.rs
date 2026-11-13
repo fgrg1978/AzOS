@@ -87,21 +87,24 @@ extern "C" fn trampoline(_zero: u64, _sp: u64, arg: u64) -> ! {
     sys::trap()
 }
 
+const NO_MEMORY: isize = azos_abi::error::Status::NoMemory.to_syscall_ret() as isize;
+const AGAIN: isize = azos_abi::error::Status::Again.to_syscall_ret() as isize;
+
 /// Start a thread running `f(arg)` on a new stack of `stack` bytes (rounded
 /// up to pages; 0 for the default). The `Err` is the native code.
 pub fn spawn(stack: usize, f: extern "C" fn(usize), arg: usize) -> Result<Thread, isize> {
     let len = mem::page_up(if stack == 0 { DEFAULT_STACK } else { stack });
-    let Some(base) = mem::map(len, true) else { return Err(-12) };
+    let Some(base) = mem::map(len, true) else { return Err(NO_MEMORY) };
     let ctl = alloc::malloc(core::mem::size_of::<Ctl>(), core::mem::align_of::<Ctl>()) as *mut Ctl;
     if ctl.is_null() {
         mem::unmap(base, len);
-        return Err(-12);
+        return Err(NO_MEMORY);
     }
     // Claim a registry slot for the new stack.
     let Some(slot) = REG.claim(base, len) else {
         alloc::free(ctl as *mut u8, core::mem::size_of::<Ctl>());
         mem::unmap(base, len);
-        return Err(-11);
+        return Err(AGAIN);
     };
     // SAFETY: fresh memory of the right size and alignment.
     unsafe {

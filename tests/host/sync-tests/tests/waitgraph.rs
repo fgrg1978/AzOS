@@ -399,7 +399,7 @@ fn wait_graph_stage1() {
     let (d6, d7) = (S.cur(6), S.cur(7));
     let before = G.stats().deadlocks;
     assert_eq!(G.block_on(7, &O[3]), Err(WaitError::Deadlock));
-    assert_eq!(WaitError::Deadlock.errno(), 35);
+    assert_eq!(WaitError::Deadlock.status(), azos_abi::error::Status::Deadlock);
     assert_eq!(G.stats().deadlocks, before + 1);
     assert!(S.blocked_on(7).is_none() && !O[3].has_waiters(), "the refused block stayed enqueued");
     assert_eq!((S.cur(6), S.cur(7)), (d6, d7), "a refused block moved a priority");

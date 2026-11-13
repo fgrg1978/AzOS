@@ -302,25 +302,17 @@ mod error_tests {
     }
 
     #[test]
-    fn cap_specific_errnos_have_expected_values() {
-        // These wire-format numbers are part of the ABI freeze.
-        assert_eq!(Status::CapKind as i64, 200);
-        assert_eq!(Status::CapPerms as i64, 201);
-        assert_eq!(Status::CapStale as i64, 202);
-    }
-
-    /// `crates/core/syscall`'s handlers have returned `-99` as their own
-    /// `E_PERM` (`handlers.rs::E_PERM`, 30 call sites) since before this
-    /// table existed. This pins the value AND that the table now resolves
-    /// it — before this fix, `Status::from_syscall_ret(-99)` was `None`
-    /// despite `-99` being a real, common, deliberate return value from
-    /// this ABI, contradicting `abi/src/lib.rs`'s claim to be the single
-    /// source of truth for error codes.
-    #[test]
-    fn minus_99_is_a_real_errno_not_an_unknown_value() {
-        assert_eq!(Status::NotOwner as i64, 99);
-        assert_eq!(Status::NotOwner.to_syscall_ret(), -99);
-        assert_eq!(Status::from_syscall_ret(-99), Some(Status::NotOwner));
+    fn the_numbers_are_the_native_abis() {
+        // Wire numbers of STATUS_VERSION 1: Refused is the bare -1, the rest
+        // a dense range above Linux's errnos.
+        assert_eq!(azos_abi::error::STATUS_VERSION, 1);
+        assert_eq!(Status::Refused as i64, 1);
+        assert_eq!((Status::FIRST, Status::LAST), (256, 303));
+        assert_eq!(Status::Invalid as i64, 256);
+        assert_eq!(Status::CapStale as i64, 272);
+        assert_eq!(Status::NotOwner.to_syscall_ret(), -276);
+        assert_eq!(Status::from_syscall_ret(-276), Some(Status::NotOwner));
+        assert_eq!(Status::Rollback as i64, 303);
     }
 }
 
@@ -701,8 +693,8 @@ mod abi_version_tests {
     use azos_abi::ABI_VERSION;
 
     #[test]
-    fn abi_version_is_v3() {
-        assert_eq!(ABI_VERSION, 3);
+    fn abi_version_is_v4() {
+        assert_eq!(ABI_VERSION, 4);
     }
 
     /// The vDSO word sits after the layout version, 4-aligned, inside the
@@ -1402,7 +1394,7 @@ mod errors {
             Refused => Refused, PeerDied => PeerDied, Revoked => Revoked, NoSenders => NoSenders,
             MsgForm => Form, Deadline => Deadline, Admission => Admission, RtProxy => RtProxy,
             TimedOut => Timeout, Canceled => Canceled, Busy => Busy, Again => Again,
-            AbiVersion => Abi, Purged => Purged, NotFound => Over, NoTask => NotHolder, Denied => Denied,
+            AbiVersion => Abi, Purged => Purged, Over => Over, NotOwner => NotHolder, Denied => Denied,
         }));
         add(family!(RingError {
             Refused => Refused, Busy => Full, Again => Contained, Denied => Denied, Io => Io, BadHandle => Closed,
@@ -1428,7 +1420,11 @@ mod errors {
     #[test]
     fn every_status_is_named_by_a_family() {
         let named = every_family();
-        let missing: Vec<Status> = Status::ALL.iter().copied().filter(|&e| !named.contains(&code(e))).collect();
+        // Answered only by calls libsys still returns as words: `Deadlock` by
+        // the futex PI lock.
+        let words = [Status::Deadlock];
+        let missing: Vec<Status> =
+            Status::ALL.iter().copied().filter(|&e| !named.contains(&code(e)) && !words.contains(&e)).collect();
         assert!(missing.is_empty(), "named by no family: {missing:?}");
     }
 

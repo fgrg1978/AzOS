@@ -1525,12 +1525,13 @@ pub fn io_ring_release_all(tid: u32) {
 // ---------------------------------------------------------------------------
 
 /// Codes for IO ring operations. The `IO_ERR_*` values that complete an entry
-/// are negative errnos and always travel with [`CQE_F_REFUSED`]; `IO_ERR_NO_OPS`
+/// are negative statuses and always travel with [`CQE_F_REFUSED`]; `IO_ERR_NO_OPS`
 /// and `IO_ERR_CQ_FULL` are answers of the submit itself, never a completion.
 pub const IO_OK: i32 = 0;
 pub const IO_ERR_INVALID_OP: i32 = azos_abi::error::Status::Unsupported.to_syscall_ret() as i32;
 pub const IO_ERR_INVALID_PARAM: i32 = azos_abi::error::Status::Invalid.to_syscall_ret() as i32;
-pub const IO_ERR_NO_OPS: i32 = -3;
+/// No op table is registered yet: the ring can run nothing.
+pub const IO_ERR_NO_OPS: i32 = azos_abi::error::Status::Unsupported.to_syscall_ret() as i32;
 /// The submit executed nothing because the completion queue was full.
 pub const IO_ERR_CQ_FULL: i32 = azos_abi::error::Status::Busy.to_syscall_ret() as i32;
 /// The submitter's seccomp profile does not list the opcode's syscall.
@@ -3300,7 +3301,7 @@ mod tests {
     static NET_SEEN: Mutex<Vec<(u32, u32, usize)>> = Mutex::new(Vec::new());
     fn hook_net_send(owner: u32, cap: u32, _d: *const u8, l: usize) -> OpResult {
         if CONTAINED.load(AOrd::SeqCst) {
-            return Err(-11);
+            return Err(azos_abi::error::Status::Again.to_syscall_ret() as i32);
         }
         if cap == BAD_CAP {
             return Err(E_STALE);

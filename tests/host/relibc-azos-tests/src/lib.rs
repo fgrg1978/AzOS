@@ -253,4 +253,28 @@ mod tests {
         assert_eq!(futex_timeout(0, u64::MAX), None);
         assert_eq!(futex_timeout(u64::MAX, 0), Some(u64::MAX));
     }
+
+    /// Every native status has the errno the Linux personality gives it: one
+    /// translation, kept in two crates because relibc cannot depend on the
+    /// personality's.
+    #[test]
+    fn the_errno_of_every_status_is_the_linux_personalitys() {
+        use azos_abi::error::Status;
+        assert_eq!(STATUS_ERRNO.len(), azos_linux_abi::STATUS_ERRNO.len());
+        for (i, s) in Status::ALL.into_iter().enumerate() {
+            assert_eq!(STATUS_ERRNO[i].0, s);
+            assert_eq!(STATUS_ERRNO[i].1 as i64, azos_linux_abi::errno_of_status(s), "{s:?}");
+            assert_eq!(errno_of_native(s.to_syscall_ret() as isize) as i64, azos_linux_abi::errno_of_status(s));
+        }
+    }
+
+    /// A word that names no native status is `EIO`, not passed through as
+    /// the errno of the same number.
+    #[test]
+    fn an_unmapped_native_word_is_eio() {
+        use azos_abi::error::Status;
+        for w in (2..=133).chain([Status::FIRST as isize - 1, Status::LAST as isize + 1, 999]) {
+            assert_eq!(errno_of_native(-w), 5, "-{w}");
+        }
+    }
 }

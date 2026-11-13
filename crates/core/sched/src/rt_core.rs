@@ -406,18 +406,19 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The errno a syscall-facing caller returns: `Invalid` for a malformed
-    /// reservation, `EBUSY` for one that does not fit (Linux `sched_setattr`
-    /// answers an over-subscribed `SCHED_DEADLINE` with `Busy` too).
-    pub const fn errno(self) -> i32 {
+    /// The status a syscall-facing caller answers: `Invalid` for a malformed
+    /// reservation, `Busy` for one that does not fit (Linux `sched_setattr`
+    /// answers an over-subscribed `SCHED_DEADLINE` with its `EBUSY` too).
+    pub const fn status(self) -> azos_abi::error::Status {
+        use azos_abi::error::Status;
         match self {
-            Refusal::Malformed => 22,
-            Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::CoreClass => 16,
-            // Denied: the Domain's row, not the machine, says no.
-            Refusal::Envelope => 13,
-            // Unsupported: this build has no deadline class, the answer
-            // `SYS_SCHEDCTL` gives for a class compiled out.
-            Refusal::ClassOff => 38,
+            Refusal::Malformed => Status::Invalid,
+            Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::CoreClass => Status::Busy,
+            // The Domain's row, not the machine, says no.
+            Refusal::Envelope => Status::Denied,
+            // This build has no deadline class: the answer `SYS_SCHEDCTL`
+            // gives for a class compiled out.
+            Refusal::ClassOff => Status::Unsupported,
         }
     }
     /// The reason as a number, for the refusal's decision record

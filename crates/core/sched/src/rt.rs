@@ -1237,9 +1237,9 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
             REFUSALS.fetch_add(1, Ordering::Relaxed);
             let load = *ADMIT.lock_irqsave();
             azos_drv_sys::kwarn!(
-                "[SCHED-RT] admission REFUSED tid={} reason={} errno=-{} runtime_us={} period_us={} \
+                "[SCHED-RT] admission REFUSED tid={} reason={} status=-{} runtime_us={} period_us={} \
                  deadline_us={} band={} mask={:#x} hart0_load_ppm={} hart0_band_ppm={} band_limit_ppm={}",
-                tid, why.name(), why.errno(), r.runtime_us, r.period_us, r.deadline_us, r.band,
+                tid, why.name(), why.status().code(), r.runtime_us, r.period_us, r.deadline_us, r.band,
                 r.cpu_mask, load[0].total_ppm, load[0].band_ppm, BAND_LIMIT_PPM,
             );
             // The receipt (Kconfig DECISION_REFUSALS_DURABLE / DECISION_RECORDS_DEV):

@@ -22,6 +22,7 @@ description = "Host-side tests for the K-C29 preemption-control mechanism in cra
 # `azos_arch::cpu::hart_id()` and `azos_arch::cpu::read_sstatus()`,
 # which are inline asm on the kernel target. See the shim's crate doc.
 [dependencies]
+azos_abi = { path = "../../../crates/core/abi" }
 azos_common = { path = "../../../crates/core/common" }
 azos_arch = { path = "shims/arch", package = "sync_test_arch" }
 azos_limits = { path = "../../../crates/core/limits" }

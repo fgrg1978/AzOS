@@ -65,7 +65,7 @@ impl crate::file_ops::FileOps for Statter {
     fn release_all(&self, _: u32) -> usize { unreachable!() }
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { unreachable!() }
     fn stat(&self, path: &[u8]) -> Result<crate::file_ops::StatOut, i64> {
-        if path != b"/x/y" { return Err(-2); }
+        if path != b"/x/y" { return Err(-(azos_abi::error::Status::NotFound as i64)); }
         Ok(crate::file_ops::StatOut {
             size: 0x1_2345_6789, mode: 0o100640, nlink: 3, uid: 7, gid: 8,
             atime: 0xA1, mtime: 0xB2, ctime: 0xC3,
@@ -101,7 +101,7 @@ fn stat_writes_the_documented_layout() {
     assert_eq!((u64_at(24), u64_at(32), u64_at(40)), (0xA1, 0xB2, 0xC3));
     assert_eq!((u64_at(48), u64_at(56)), (0, 0), "reserved words are zero");
     let other = b"nope\0";
-    assert_eq!(super::sys_statat(d, other.as_ptr() as u64, out.as_mut_ptr() as u64), -2);
+    assert_eq!(super::sys_statat(d, other.as_ptr() as u64, out.as_mut_ptr() as u64), -(azos_abi::error::Status::NotFound as i64));
 }
 
 // ── Owner round 23: rmdir, rename, truncate, fsync, statfs ───────────────────
@@ -134,23 +134,23 @@ impl crate::file_ops::FileOps for Round23 {
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { unreachable!() }
     fn rmdir(&self, _: &[u8], path: &[u8]) -> i64 {
         note(format!("rmdir {}", String::from_utf8_lossy(path)));
-        -39
+        -(azos_abi::error::Status::NotEmpty as i64)
     }
     fn rename(&self, _: &[u8], from: &[u8], to: &[u8]) -> i64 {
         note(format!("rename {} -> {}", String::from_utf8_lossy(from), String::from_utf8_lossy(to)));
-        -22
+        -(azos_abi::error::Status::Invalid as i64)
     }
     fn truncate(&self, _: &[u8], path: &[u8], len: u64) -> i64 {
         note(format!("truncate {} {:#x}", String::from_utf8_lossy(path), len));
-        -38
+        -(azos_abi::error::Status::Unsupported as i64)
     }
     fn fsync(&self, fd: i32) -> i64 {
         note(format!("fsync {fd}"));
-        -5
+        -(azos_abi::error::Status::Io as i64)
     }
     fn statfs(&self, path: &[u8]) -> Result<crate::file_ops::StatFsOut, i64> {
         note(format!("statfs {}", String::from_utf8_lossy(path)));
-        if path != b"/fat" { return Err(-2); }
+        if path != b"/fat" { return Err(-(azos_abi::error::Status::NotFound as i64)); }
         Ok(crate::file_ops::StatFsOut {
             fs_type: 1, block_size: 4096, blocks: 0x1_0000_0001, blocks_free: 0x2_0000_0002,
             files: 7, files_free: 6, name_max: 12,
@@ -203,9 +203,9 @@ fn the_round_23_calls_pass_their_arguments_and_the_errno_through() {
     let d = root(0x7700_0005);
     crate::file_ops::set_file_ops(&ROUND23);
     calls();
-    assert_eq!(super::sys_unlinkat(d, b"fat/D\0".as_ptr() as u64, azos_abi::invoke::UNLINK_DIR), -39);
-    assert_eq!(super::sys_renameat(d, b"a\0".as_ptr() as u64, b"b\0".as_ptr() as u64), -22);
-    assert_eq!(super::sys_truncateat(d, b"fat/F\0".as_ptr() as u64, 0x1_0000_0001), -38);
+    assert_eq!(super::sys_unlinkat(d, b"fat/D\0".as_ptr() as u64, azos_abi::invoke::UNLINK_DIR), -(azos_abi::error::Status::NotEmpty as i64));
+    assert_eq!(super::sys_renameat(d, b"a\0".as_ptr() as u64, b"b\0".as_ptr() as u64), -(azos_abi::error::Status::Invalid as i64));
+    assert_eq!(super::sys_truncateat(d, b"fat/F\0".as_ptr() as u64, 0x1_0000_0001), -(azos_abi::error::Status::Unsupported as i64));
     assert_eq!(calls(), vec![
         "rmdir /fat/D".to_string(),
         "rename /a -> /b".to_string(),
@@ -248,7 +248,7 @@ fn statfs_writes_the_documented_layout_and_refuses_a_short_buffer() {
     assert!(out[STATFS_BYTES..].iter().all(|&b| b == 0xEE), "wrote past STATFS_BYTES");
 
     let other = b"nope\0".as_ptr() as u64;
-    assert_eq!(super::sys_statfsat(d, other, out.as_mut_ptr() as u64, out.len() as u64), -2);
+    assert_eq!(super::sys_statfsat(d, other, out.as_mut_ptr() as u64, out.len() as u64), -(azos_abi::error::Status::NotFound as i64));
 }
 
 /// **`NODE_FSYNC` syncs the descriptor its `Cap<File>` names**, with
@@ -274,7 +274,7 @@ fn fsync_typed_syncs_the_descriptor_its_capability_names() {
     calls();
     let rd = azos_ipc::cap_store::grant::<File>(tid, CapPerms::READ, 5)
         .expect("grant").raw().as_raw() as u64;
-    assert_eq!(super::sys_fsync_typed(rd), -5, "the filesystem's answer was not returned");
+    assert_eq!(super::sys_fsync_typed(rd), -(azos_abi::error::Status::Io as i64), "the filesystem's answer was not returned");
     assert_eq!(calls(), vec!["fsync 5".to_string()]);
     assert_eq!(super::sys_fsync_typed(0), Status::CapStale.to_syscall_ret(), "the null handle");
     assert!(calls().is_empty(), "a refused handle reached the filesystem");

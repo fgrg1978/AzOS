@@ -233,7 +233,7 @@ fn a_finish_on_an_unreadable_word_decides_nothing_and_leave_ends_the_edge() {
     let mut b = bucket(tid(OWNER));
     parked_on(&mut b, WAITER);
     b.word = Err(UserFault);
-    assert_eq!(PI_FUTEX.lock_pi_finish(&mut b, WAITER, false), -EFAULT);
+    assert_eq!(PI_FUTEX.lock_pi_finish(&mut b, WAITER, false), -FAULT);
     assert!(S.blocked_on(WAITER).is_some(), "the fault-in may still find it the owner");
     PI_FUTEX.lock_pi_leave(&mut b, WAITER);
     assert_eq!(S.blocked_on(WAITER), None);

@@ -61,7 +61,7 @@ fn deadlock_refused_with_record() {
     // Task 2 waits on M1 (owned by task 1, who waits on M2, owned by task
     // 2): the second wait is refused, and nothing of it is left behind.
     assert_eq!(G.block_on(2, M1.wait_node()), Err(WaitError::Deadlock));
-    assert_eq!(WaitError::Deadlock.errno(), 35, "EDEADLK");
+    assert_eq!(WaitError::Deadlock.status(), azos_abi::error::Status::Deadlock, "EDEADLK");
     assert_eq!(G.stats().deadlocks, before + 1);
     assert!(S.blocked_on(2).is_none() && !M1.wait_node().has_waiters(), "the refused wait stayed enqueued");
     assert_eq!(G.top_waiter(M2.wait_node()).map(|(t, _)| t), Some(1), "the first wait was disturbed");

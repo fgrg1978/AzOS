@@ -22,13 +22,16 @@ use crate::futex_table::{self as ft, FutexEnv, WaitResult};
 use crate::scheduler::attrib::Src;
 use crate::task::WaitReason;
 
-/// Linux errno values the calls answer with (the native ABI uses the same).
-pub const EAGAIN: i64 = 11;
-pub const EINTR: i64 = 4;
-pub const EFAULT: i64 = 14;
-pub const EINVAL: i64 = 22;
-pub const ENOSYS: i64 = 38;
-pub const ETIMEDOUT: i64 = 110;
+use azos_abi::error::Status;
+
+/// The statuses the calls answer with, positive (the calls return them
+/// negated). The Linux personality translates them.
+pub const AGAIN: i64 = Status::Again as i64;
+pub const INTERRUPTED: i64 = Status::Interrupted as i64;
+pub const FAULT: i64 = Status::Fault as i64;
+pub const INVALID: i64 = Status::Invalid as i64;
+pub const UNSUPPORTED: i64 = Status::Unsupported as i64;
+pub const TIMED_OUT: i64 = Status::TimedOut as i64;
 
 /// The kernel's environment: block on the timer reason, wake by TID.
 struct KernelEnv;
@@ -86,15 +89,15 @@ pub fn private_key(addr: u64) -> Option<Key> {
     Some(Key::Private { domain: crate::group::proc_of(idx, tid), addr })
 }
 
-fn errno(r: WaitResult) -> i64 {
+fn status(r: WaitResult) -> i64 {
     match r {
         WaitResult::Woken | WaitResult::Requeued | WaitResult::PiOwner => 0,
         WaitResult::Proxied => 0,
-        WaitResult::Invalid => -EINVAL,
-        WaitResult::TimedOut => -ETIMEDOUT,
-        WaitResult::ValueChanged | WaitResult::NoSpace => -EAGAIN,
-        WaitResult::Fault => -EFAULT,
-        WaitResult::Refused | WaitResult::Stopped => -EINTR,
+        WaitResult::Invalid => -INVALID,
+        WaitResult::TimedOut => -TIMED_OUT,
+        WaitResult::ValueChanged | WaitResult::NoSpace => -AGAIN,
+        WaitResult::Fault => -FAULT,
+        WaitResult::Refused | WaitResult::Stopped => -INTERRUPTED,
     }
 }
 
@@ -115,7 +118,7 @@ pub fn wait(look: Look, settle: Settle, expected: u32, deadline: Option<u64>) ->
     loop {
         match ft::wait_key(&KernelEnv, tid, look, expected, deadline.unwrap_or(u64::MAX)) {
             WaitResult::Fault if settle() => {}
-            r => return errno(r),
+            r => return status(r),
         }
     }
 }
@@ -136,7 +139,7 @@ pub fn wake_key(key: Key, n: u32) -> i64 {
     };
     match woken {
         Ok(k) => k as i64,
-        Err(r) => errno(r),
+        Err(r) => status(r),
     }
 }
 
@@ -187,13 +190,13 @@ pub fn requeue(
     look: Look, settle: Settle, to: Key, nr_wake: u32, nr_requeue: u32, cmp: Option<u32>,
 ) -> Result<(u32, u32), i64> {
     if !ft::REQUEUE {
-        return Err(-ENOSYS);
+        return Err(-UNSUPPORTED);
     }
     let wake_all = CANARY_REQUEUE_WAKE_ALL.load(Ordering::Relaxed);
     loop {
         match ft::requeue_key(&KernelEnv, look, to, nr_wake, nr_requeue, cmp, wake_all) {
             Err(WaitResult::Fault) if settle() => {}
-            r => return r.map_err(errno),
+            r => return r.map_err(status),
         }
     }
 }
@@ -321,7 +324,7 @@ fn pi_finish(ops: &dyn azos_sync::pi_futex::PiFutexOps, key: Key, word: &dyn PiW
     use azos_sync::pi_futex as pf;
     loop {
         let r = with_pi_key(key, word, |b| ops.lock_pi_finish(b, me, timed_out))?;
-        if r != -pf::EFAULT {
+        if r != -pf::FAULT {
             return Some(r);
         }
         if !word.fault_in() {
@@ -343,14 +346,14 @@ fn pi_finish(ops: &dyn azos_sync::pi_futex::PiFutexOps, key: Key, word: &dyn PiW
 /// `-errno` (`Unsupported` while Kconfig `FUTEX_PI` is n or nothing is registered).
 pub fn pi_call_key(key: Key, word: &dyn PiWord, cmd: azos_sync::pi_futex::PiCmd) -> i64 {
     use azos_sync::pi_futex::{self as pf, LockPiStep, PiCmd};
-    let Some(ops) = pf::ops() else { return -ENOSYS };
-    let Some(me) = crate::scheduler::current_slot() else { return -(pf::ESRCH as i64) };
+    let Some(ops) = pf::ops() else { return -UNSUPPORTED };
+    let Some(me) = crate::scheduler::current_slot() else { return -(pf::NO_TASK as i64) };
     let me = me as TaskId;
     let (deadline, try_only) = match cmd {
         PiCmd::Unlock => loop {
             return match with_pi_key(key, word, |b| ops.unlock_pi(b, me)) {
-                None => -(pf::ENOMEM as i64),
-                Some(Err(e)) if e == -pf::EFAULT && word.fault_in() => continue,
+                None => -(pf::NO_MEMORY as i64),
+                Some(Err(e)) if e == -pf::FAULT && word.fault_in() => continue,
                 Some(Err(e)) => e as i64,
                 Some(Ok(woken)) => {
                     if let Some(t) = woken {
@@ -365,9 +368,9 @@ pub fn pi_call_key(key: Key, word: &dyn PiWord, cmd: azos_sync::pi_futex::PiCmd)
     };
     loop {
         let p = match with_pi_key(key, word, |b| ops.lock_pi_prepare(b, me, try_only)) {
-            None => return -(pf::ENOMEM as i64),
+            None => return -(pf::NO_MEMORY as i64),
             Some(LockPiStep::Acquired) => return 0,
-            Some(LockPiStep::Err(e)) if e == -pf::EFAULT && word.fault_in() => continue,
+            Some(LockPiStep::Err(e)) if e == -pf::FAULT && word.fault_in() => continue,
             Some(LockPiStep::Err(e)) => return e as i64,
             Some(LockPiStep::Block(p)) => p,
             // The owner is mid-exit: sleep Kconfig FUTEX_PI_EXIT_RETRY_US,
@@ -375,10 +378,10 @@ pub fn pi_call_key(key: Key, word: &dyn PiWord, cmd: azos_sync::pi_futex::PiCmd)
             Some(LockPiStep::Retry) => {
                 let now = KernelEnv.now();
                 if deadline != u64::MAX && now >= deadline {
-                    return -(pf::ETIMEDOUT as i64);
+                    return -(pf::TIMED_OUT as i64);
                 }
                 if KernelEnv.stopped() {
-                    return -(pf::EINTR as i64);
+                    return -(pf::INTERRUPTED as i64);
                 }
                 let _ = KernelEnv.block(now.saturating_add(EXIT_RETRY_TICKS).min(deadline));
                 continue;
@@ -388,14 +391,14 @@ pub fn pi_call_key(key: Key, word: &dyn PiWord, cmd: azos_sync::pi_futex::PiCmd)
         if let Err(e) = pf::block_commit(p) {
             // The refused block is off the graph; a state made for it goes too.
             let _ = with_pi_key(key, word, |b| ops.lock_pi_leave(b, me));
-            return -(e.errno() as i64);
+            return e.status().to_syscall_ret();
         }
         let past = |now: u64| deadline != u64::MAX && now >= deadline;
         let stopped = KernelEnv.stopped();
         let refused = if stopped || past(KernelEnv.now()) { false } else { KernelEnv.block(deadline) };
         let timed_out = past(KernelEnv.now());
-        let Some(r) = pi_finish(ops, key, word, me, timed_out) else { return -(pf::ENOMEM as i64) };
-        if r == -pf::EINTR && !refused && !stopped && !KernelEnv.stopped() {
+        let Some(r) = pi_finish(ops, key, word, me, timed_out) else { return -(pf::NO_MEMORY as i64) };
+        if r == -pf::INTERRUPTED && !refused && !stopped && !KernelEnv.stopped() {
             continue;
         }
         return r as i64;
@@ -439,7 +442,7 @@ pub fn wait_requeue_pi(
 ) -> i64 {
     use azos_sync::pi_futex::{self as pf, PiCmd};
     if !pf::ENABLED || pf::ops().is_none() {
-        return -ENOSYS;
+        return -UNSUPPORTED;
     }
     // `from == to` is refused under the lock, by the look's key.
     let tid = crate::scheduler::current_task_tid();
@@ -454,12 +457,12 @@ pub fn wait_requeue_pi(
         // Enqueued on `to` by proxy while it slept: whatever woke it, finish
         // the lock there (owner, heir of an exited owner, or leave the graph
         // on a timeout or stop); a spurious wake locks it afresh below.
-        let Some(ops) = pf::ops() else { return -ENOSYS };
-        let Some(me) = crate::scheduler::current_slot() else { return -(pf::ESRCH as i64) };
+        let Some(ops) = pf::ops() else { return -UNSUPPORTED };
+        let Some(me) = crate::scheduler::current_slot() else { return -(pf::NO_TASK as i64) };
         let past = until != u64::MAX && KernelEnv.now() >= until;
         match pi_finish(ops, to, to_word, me as TaskId, past) {
-            None => return -(pf::ENOMEM as i64),
-            Some(e) if e == -pf::EINTR && !KernelEnv.stopped() => {}
+            None => return -(pf::NO_MEMORY as i64),
+            Some(e) if e == -pf::INTERRUPTED && !KernelEnv.stopped() => {}
             Some(e) => return e as i64,
         }
     }
@@ -467,8 +470,8 @@ pub fn wait_requeue_pi(
         WaitResult::PiOwner => 0,
         WaitResult::Requeued | WaitResult::Proxied => pi_call_key(to, to_word, PiCmd::Lock { deadline }),
         // Woken without a requeue-PI (Linux: -EWOULDBLOCK).
-        WaitResult::Woken => -EAGAIN,
-        r => errno(r),
+        WaitResult::Woken => -AGAIN,
+        r => status(r),
     }
 }
 
@@ -487,13 +490,13 @@ pub fn cmp_requeue_pi(look: Look, settle: Settle, to: Key, nr_requeue: u32, cmpv
     use azos_sync::pi_futex as pf;
     use ft::RequeuePiError as E;
     if !pf::ENABLED || pf::ops().is_none() {
-        return -ENOSYS;
+        return -UNSUPPORTED;
     }
     // `from == to` is refused under the lock, by the look's key.
     let plain = CANARY_REQUEUE_PI_PLAIN.load(Ordering::Relaxed);
     let n = nr_requeue.saturating_add(1);
     let mut proxy = |t: &mut ft::FutexTable, top: u32, more: bool| -> Result<bool, i32> {
-        let Some(entry) = t.pi_entry(to) else { return Err(-(pf::ENOMEM)) };
+        let Some(entry) = t.pi_entry(to) else { return Err(-(pf::NO_MEMORY)) };
         let r = {
             let mut g = PiKeyGuard { table: &mut *t, entry, key: to, word: to_word };
             pf::proxy_lock(&mut g, top, more)
@@ -520,10 +523,10 @@ pub fn cmp_requeue_pi(look: Look, settle: Settle, to: Key, nr_requeue: u32, cmpv
             // Neither was taken with anything done: settle with the lock
             // dropped and run again.
             Err(E::Fault) if settle() => continue,
-            Err(E::Fault) => -EFAULT,
-            Err(E::ValueChanged) => -EAGAIN,
-            Err(E::Invalid) => -EINVAL,
-            Err(E::Pi(e)) if e == -pf::EFAULT && to_word.fault_in() => continue,
+            Err(E::Fault) => -FAULT,
+            Err(E::ValueChanged) => -AGAIN,
+            Err(E::Invalid) => -INVALID,
+            Err(E::Pi(e)) if e == -pf::FAULT && to_word.fault_in() => continue,
             Err(E::Pi(e)) => e as i64,
         };
     }
@@ -540,14 +543,14 @@ pub static PI_TABLE: FutexPiTable = FutexPiTable;
 impl azos_sync::pi_futex::PiTable for FutexPiTable {
     fn call(&self, uaddr: u64, cmd: azos_sync::pi_futex::PiCmd) -> i64 {
         if uaddr & 3 != 0 {
-            return -EINVAL;
+            return -INVALID;
         }
         let word = UserWord(uaddr);
         // Fault outside the lock: an unreadable word never reaches the table.
         if crate::UserPtr::<u32>::new(uaddr).read().is_err() {
-            return -EFAULT;
+            return -FAULT;
         }
-        let Some(key) = private_key(uaddr) else { return -EFAULT };
+        let Some(key) = private_key(uaddr) else { return -FAULT };
         pi_call_key(key, &word, cmd)
     }
 

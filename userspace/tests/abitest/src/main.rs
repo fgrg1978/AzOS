@@ -1435,7 +1435,7 @@ fn check_udp_empty_datagram() {
     let mut buf = [0u8; 32];
     let mut from = [0u8; sys::SOCKADDR_LEN];
     expect_eq(b"udp empty: an empty queue answers -EAGAIN",
-              sys::recvfrom_typed(rx as u32, &mut buf, Some(&mut from)), -11);
+              sys::recvfrom_typed(rx as u32, &mut buf, Some(&mut from)), -(sys::Status::Again as isize));
     expect_eq(b"udp empty: an empty datagram is sent",
               sys::sendto_typed(tx as u32, &[], Some(&rx_addr)), 0);
     expect_eq(b"udp empty: a non-empty datagram is sent behind it",
@@ -1445,24 +1445,24 @@ fn check_udp_empty_datagram() {
     let mut deadline = Deadline::in_ms(5_000);
     while !deadline.expired() {
         n = sys::recvfrom_typed(rx as u32, &mut buf, Some(&mut from));
-        if n != -11 { break; }
+        if n != -(sys::Status::Again as isize) { break; }
         sys::yield_now();
     }
     expect_eq(b"udp empty: the empty datagram arrives as 0", n, 0);
     let port = ((from[2] as u16) << 8) | from[3] as u16;
     expect_eq(b"udp empty: the empty datagram names its sender", port as isize, 7315);
 
-    n = -11;
+    n = -(sys::Status::Again as isize);
     deadline = Deadline::in_ms(5_000);
     while !deadline.expired() {
         n = sys::recv_typed(rx as u32, &mut buf);
-        if n != -11 { break; }
+        if n != -(sys::Status::Again as isize) { break; }
         sys::yield_now();
     }
     expect_eq(b"udp empty: the datagram behind it arrives", n, 5);
     expect_true(b"udp empty: its payload is intact", n == 5 && &buf[..5] == b"after");
     expect_eq(b"udp empty: drained, the queue answers -EAGAIN again",
-              sys::recv_typed(rx as u32, &mut buf), -11);
+              sys::recv_typed(rx as u32, &mut buf), -(sys::Status::Again as isize));
     sys::close_typed(tx as u32);
     sys::close_typed(rx as u32);
 }
@@ -1588,8 +1588,8 @@ fn check_udp_loopback() {
     // Every socket call, on a real datagram, through the capability that names
     // the socket.
     {
-        const E_CAPSTALE: isize = -202;
-        const E_INVAL: isize = -22;
+        const E_CAPSTALE: isize = -(sys::Status::CapStale as isize);
+        const E_INVAL: isize = -(sys::Status::Invalid as isize);
         const P_TYPED: u16 = 7314;
         const TP: &[u8] = b"abitest-typed";
 
@@ -1642,7 +1642,7 @@ fn check_udp_loopback() {
     // there while the local delivery still happens. The receive is the
     // assertion; the send only has to be one of its two honest answers.
     {
-        const E_INVAL: isize = -22;
+        const E_INVAL: isize = -(sys::Status::Invalid as isize);
         const GROUP: [u8; 4] = [239, 1, 2, 3];
         const P_MCAST: u16 = 7315;
         const MP: &[u8] = b"abitest-group";
@@ -1659,7 +1659,7 @@ fn check_udp_loopback() {
                       sys::mcast_join_typed(mrx as u32, ip), E_INVAL);
             let forged_sock = (sys::ty::SOCKET.raw() as u32) << 26 | 0x1FF;
             expect_eq(b"mcast_join_typed(forged Socket handle) [forged cap]",
-                      sys::mcast_join_typed(forged_sock, GROUP), -202);
+                      sys::mcast_join_typed(forged_sock, GROUP), -(sys::Status::CapStale as isize));
             expect_eq(b"mcast_join_typed(0) [null handle]", sys::mcast_join_typed(0, GROUP), E_INVAL);
 
             expect_eq(b"connect_typed() to the group",
@@ -1790,9 +1790,9 @@ fn check_fault_kills_only_the_child() {
 /// `azos_syscall::ioport::ioport_cap_event` return at once (a revocation
 /// that leaves the bitmap loaded): `revoked` reads 0x80 again and exits 3.
 fn check_ioports() {
-    const E_NOENT: isize = -2;
-    const E_NODEV: isize = -19;
-    const E_CAPSTALE: isize = -202;
+    const E_NOENT: isize = -(sys::Status::NotFound as isize);
+    const E_NODEV: isize = -(sys::Status::NoDevice as isize);
+    const E_CAPSTALE: isize = -(sys::Status::CapStale as isize);
     let forged = azos_abi::cap::CapHandle::pack(sys::ty::IOPORT, 0x3F, 0x1FF).as_raw();
     let has_ports = cfg!(target_arch = "x86_64");
     expect_eq(b"ioport: enable on a forged port handle [ENODEV without a port space]",
@@ -1946,7 +1946,7 @@ fn check_exit_storm() {
     let early0 = exit_stat(EXIT_STAT_EARLY_NOTICES);
     expect_true(b"exit storm: DOMAIN_EXIT_STATS answers its three selectors",
                 exits0 >= 0 && reuse0 >= 0 && early0 >= 0);
-    expect_eq(b"exit storm: DOMAIN_EXIT_STATS(99) -> EINVAL", exit_stat(99), -22);
+    expect_eq(b"exit storm: DOMAIN_EXIT_STATS(99) -> EINVAL", exit_stat(99), -(sys::Status::Invalid as isize));
 
     // The first child of the image fills what stays resident after it (the
     // image's cached pages): that is not a leak, and it would show as a
@@ -2365,8 +2365,8 @@ fn check_threads() {
               unsafe { core::ptr::read_volatile(core::ptr::addr_of!(T_PLAIN)) } as isize, (3 * T_ITERS) as isize);
     // 2. The futex answers.
     let w = AtomicU32::new(5);
-    expect_eq(b"threads: futex_wait on a word that differs -> EAGAIN", sys::futex_wait(&w, 6, 0), -11);
-    expect_eq(b"threads: futex_wait times out -> ETIMEDOUT", sys::futex_wait(&w, 5, 2_000_000), -110);
+    expect_eq(b"threads: futex_wait on a word that differs -> EAGAIN", sys::futex_wait(&w, 6, 0), -(sys::Status::Again as isize));
+    expect_eq(b"threads: futex_wait times out -> ETIMEDOUT", sys::futex_wait(&w, 5, 2_000_000), -(sys::Status::TimedOut as isize));
     expect_eq(b"threads: futex_wake with no waiter wakes 0", sys::futex_wake(&w, 1), 0);
     // A wake reaches a waiting thread: it returns 0, not its timeout.
     T_WAKE_WORD.store(0, AO::Release);
@@ -2473,7 +2473,7 @@ extern "C" fn x_make_port(_z: u64, _stack: u64, _arg: u64) -> ! {
 /// Canary `thread-objects-canary` (gate row): the port is booked to the
 /// thread again, and this check fails.
 fn check_thread_objects() {
-    const E_EAGAIN: isize = -11;
+    const E_EAGAIN: isize = -(sys::Status::Again as isize);
     X_PORT.store(u32::MAX, AO::Release);
     T_CTID[0].store(u32::MAX, AO::Release);
     let t = sys::thread_create(x_make_port, t_stack_top(0), 0, T_CTID[0].as_ptr());
@@ -2593,7 +2593,7 @@ fn check_orphans() {
     let me = sys::getpid() as u32;
     expect_eq(b"orphans: the subreaper mark starts clear",
               sys::task_subreaper(sys::SUBREAPER_GET), 0);
-    expect_eq(b"orphans: an unknown subreaper op is EINVAL", sys::task_subreaper(9), -22);
+    expect_eq(b"orphans: an unknown subreaper op is EINVAL", sys::task_subreaper(9), -(sys::Status::Invalid as isize));
 
     // 1. Init adopts.
     // The orphan stays alive once it saw itself adopted, until this task has
@@ -2721,7 +2721,7 @@ fn check_mmap_prot() {
 }
 
 /// `Status::NotChild` — not a child of this task, or already reaped.
-const E_CHILD: isize = -10;
+const E_CHILD: isize = -(sys::Status::NotChild as isize);
 
 /// `waitpid()` reaps ONE named child, and says so three different ways.
 ///
@@ -2819,7 +2819,7 @@ fn check_wait_status_reports_the_exit_code() {
 }
 
 /// `Status::Denied` — the answer for a file bound to no image profile.
-const E_ACCES: isize = -13;
+const E_ACCES: isize = -(sys::Status::Denied as isize);
 
 /// From ring 3: the topology-seeded `Cap<Endpoint>` is REAL.
 ///
@@ -2956,8 +2956,8 @@ fn check_spawn() {
 /// the dispatcher and records it (`AUDITED_PROBES` in seccomp-tests), so these
 /// are the error paths of the real arms, reached from ring 3.
 fn check_user_shell_calls_refuse() {
-    const EINVAL: isize = -22;
-    const ESRCH: isize = -3;
+    const EINVAL: isize = -(sys::Status::Invalid as isize);
+    const ESRCH: isize = -(sys::Status::NoTask as isize);
     let me = sys::getpid() as u64;
     // The console's `WAIT` op: `w3` must be 0, refused before any input claim
     // is taken.
@@ -2972,7 +2972,7 @@ fn check_user_shell_calls_refuse() {
         }
         Err(e) => expect_eq(b"cap_info(console) answers", e, 0),
     }
-    expect_eq(b"cap_info(forged handle) -> ECAPSTALE", sys::cap_info(0).err().unwrap_or(0), -202);
+    expect_eq(b"cap_info(forged handle) -> ECAPSTALE", sys::cap_info(0).err().unwrap_or(0), -(sys::Status::CapStale as isize));
     expect_eq(
         b"console wait(w3=1) -> EINVAL",
         sys::invoke(console as u32, sys::invoke_abi::LOG_CONSOLE_WAIT, [0, 0, 0, 1]).0,
@@ -3449,10 +3449,10 @@ fn check_socket_release() {
 }
 
 /// `Status::CapStale` — a handle that names nothing live.
-const E_CAPSTALE: isize = -202;
+const E_CAPSTALE: isize = -(sys::Status::CapStale as isize);
 
 /// `Status::CapPerms` — a live handle without the permission the call needs.
-const E_CAPPERMS: isize = -201;
+const E_CAPPERMS: isize = -(sys::Status::CapPerms as isize);
 
 /// A file and a socket behind the same small number, and `close` of the socket
 /// leaves the file alone.
@@ -3671,13 +3671,13 @@ fn check_inline_dispatch_arms_refuse() {
     // (`CapHandle::KIND_SHIFT` = 26) and names a slot this image never granted.
     // The bind is a `PORT_BIND` on a port: a real one, so the refusal is the line's.
     let forged_irq = (sys::ty::IRQ.raw() as u32) << 26 | 0x1FF;
-    expect_eq(b"irq_ack(forged Irq handle) -> ECAPSTALE", sys::irq_ack(forged_irq), -202);
+    expect_eq(b"irq_ack(forged Irq handle) -> ECAPSTALE", sys::irq_ack(forged_irq), -(sys::Status::CapStale as isize));
     let port = sys::port::create();
     expect_eq(b"irq_bind(forged Irq handle) -> ECAPSTALE",
               match &port {
                   Ok(p) => sys::irq_bind(forged_irq, p.raw(), 0, sys::DEVICE_IRQ_CPU_ANY),
                   Err(e) => -(e.code() as isize),
-              }, -202);
+              }, -(sys::Status::CapStale as isize));
     drop(port);
 }
 

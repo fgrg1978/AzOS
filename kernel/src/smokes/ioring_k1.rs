@@ -83,7 +83,7 @@ fn k1_file_io(_owner: u32, _cap: u32, write: bool, buf: *mut u8, len: usize) -> 
         use azos_fs::{FileSystem as _, FAT32_FS};
         let wrote = FAT32_FS.key_for(NAME).is_some_and(|k| FAT32_FS.write_all(&k, data).is_ok());
         if !wrote {
-            return Ok(-5);
+            return Ok(-(azos_abi::error::Status::Io as i32));
         }
     }
     Ok(len as i32)
@@ -111,7 +111,7 @@ fn k1_fsync_done(ticket: u64) -> Option<i32> {
     let r = if ticket == 0 {
         Some(0)
     } else if disk() {
-        azos_fs::fat32_flush_done(ticket).map(|r| if r.is_ok() { 0 } else { -5 })
+        azos_fs::fat32_flush_done(ticket).map(|r| if r.is_ok() { 0 } else { -(azos_abi::error::Status::Io as i32) })
     } else {
         (DONE.load(SeqCst) >= ticket).then_some(0)
     };

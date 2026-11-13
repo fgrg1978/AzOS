@@ -119,7 +119,7 @@ mod tests {
             let mut m = self.0.borrow_mut();
             let p = trim(path).to_vec();
             if !m.denied_prefix.is_empty() && p.starts_with(&m.denied_prefix) && flags & 0x40 != 0 {
-                return -13;
+                return -(azos_abi::error::Status::Denied as i64);
             }
             if !m.files.contains_key(&p) {
                 if flags & 0x40 == 0 {
@@ -155,7 +155,7 @@ mod tests {
             let mut m = self.0.borrow_mut();
             let Some((path, _, pipe)) = m.handles.get(&h).cloned() else { return -100 };
             if pipe.is_some() && m.broken_pipes {
-                return -32;
+                return -(azos_abi::error::Status::BrokenPipe as i64);
             }
             match pipe {
                 Some(id) => m.pipes[id].extend_from_slice(buf),
@@ -279,7 +279,7 @@ mod tests {
                     m.ended.insert(500, c);
                 }
                 if m.kids.is_empty() {
-                    return -10;
+                    return -(azos_abi::error::Status::NotChild as i64);
                 }
                 m.ended.keys().next().copied()
             };
@@ -292,7 +292,7 @@ mod tests {
         fn waitpid(&self, tid: u32, code: &mut i32) -> i64 {
             let mut m = self.0.borrow_mut();
             if !m.kids.contains(&tid) {
-                return -10;
+                return -(azos_abi::error::Status::NotChild as i64);
             }
             match m.ended.remove(&tid) {
                 Some(c) => {
@@ -321,14 +321,14 @@ mod tests {
             };
             let new = base + offset;
             if new < 0 {
-                return -22;
+                return -(azos_abi::error::Status::Invalid as i64);
             }
             m.handles.insert(h, (path, new as usize, None));
             new
         }
         fn mprotect(&self, addr: u64, len: u64, prot: u64) -> i64 {
             self.0.borrow_mut().protects.push((addr, len, prot));
-            if prot & 4 != 0 { -13 } else { 0 }
+            if prot & 4 != 0 { -(azos_abi::error::Status::Denied as i64) } else { 0 }
         }
         fn futex_wait(&self, addr: u64, expected: u32, timeout_ns: u64) -> i64 {
             let mut m = self.0.borrow_mut();
@@ -353,7 +353,7 @@ mod tests {
                 return -22;
             }
             if !m.kids.contains(&tid) {
-                return -3;
+                return -(azos_abi::error::Status::NoTask as i64);
             }
             m.alerts.push((tid, how, signo));
             1
@@ -364,7 +364,7 @@ mod tests {
         fn thread_create(&self, start: &ForeignFrame, newsp: u64, clear_tid: u64, tls: u64, settid: [u64; 2]) -> i64 {
             let mut m = self.0.borrow_mut();
             if m.next_thread == 0 {
-                return -11;
+                return -(azos_abi::error::Status::Again as i64);
             }
             let id = m.next_thread;
             m.next_thread += 1;
@@ -895,12 +895,12 @@ mod tests {
         let r = rt();
         let word = [7u32; 1];
         let a = word.as_ptr() as u64;
-        r.native().0.borrow_mut().futex_answer = -11;
+        r.native().0.borrow_mut().futex_answer = -(azos_abi::error::Status::Again as i64);
         assert_eq!(call(&r, nr::FUTEX, [a, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 7, 0, 0, 0]), -le::EAGAIN);
         r.native().0.borrow_mut().futex_answer = 0;
         let ts = lx::timespec_bytes(2_000_000);
         assert_eq!(call(&r, nr::FUTEX, [a, FUTEX_WAIT, 7, p(&ts), 0, 0]), 0);
-        r.native().0.borrow_mut().futex_answer = -110;
+        r.native().0.borrow_mut().futex_answer = -(azos_abi::error::Status::TimedOut as i64);
         assert_eq!(call(&r, nr::FUTEX, [a, FUTEX_WAIT, 7, p(&ts), 0, 0]), -le::ETIMEDOUT);
         // An absolute deadline already past never reaches the kernel.
         let past = lx::timespec_bytes(1);
@@ -1193,7 +1193,7 @@ mod tests {
         let r = rt();
         let (_a, argv) = strv(&[b"x"]);
         let p = c("/fat/NOPE");
-        r.native().0.borrow_mut().spawn_answer = -13;
+        r.native().0.borrow_mut().spawn_answer = -(azos_abi::error::Status::Denied as i64);
         assert_eq!(call(&r, nr::EXECVE, [p.as_ptr() as u64, argv.as_ptr() as u64, 0, 0, 0, 0]), -le::EACCES);
         r.native().0.borrow_mut().spawn_answer = -1;
         assert_eq!(call(&r, nr::EXECVE, [p.as_ptr() as u64, argv.as_ptr() as u64, 0, 0, 0, 0]), -le::ENOENT);
@@ -1424,7 +1424,7 @@ mod tests {
     #[test]
     fn x86_arch_prctl_refusals() {
         let r = rt();
-        r.native().0.borrow_mut().resume_fails = -11;
+        r.native().0.borrow_mut().resume_fails = -(azos_abi::error::Status::Again as i64);
         assert_eq!(xcall(&r, xnr::ARCH_PRCTL, [0x1002, 0x7f00_1000, 0, 0, 0, 0]), -le::EAGAIN);
         let mut base = 1u64;
         assert_eq!(xcall(&r, xnr::ARCH_PRCTL, [0x1003, &mut base as *mut u64 as u64, 0, 0, 0, 0]), 0);

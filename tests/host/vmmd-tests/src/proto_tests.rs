@@ -303,16 +303,19 @@ fn capacity_drops_a_partial_last_sector_and_flush_syncs() {
 }
 
 #[test]
-fn errno_results_mean_what_the_authority_and_the_medium_mean() {
+fn statuses_mean_what_the_authority_and_the_medium_mean() {
+    use azos_abi::error::Status as S;
+    let w = |s: S| s.to_syscall_ret() as isize;
     for (rc, want) in [
         (-1, IoError::Denied),
-        (-13, IoError::Denied),
-        (-201, IoError::Denied),
-        (-11, IoError::Contained),
-        (-5, IoError::Device),
-        (-2, IoError::Device),
+        (w(S::Denied), IoError::Denied),
+        (w(S::CapPerms), IoError::Denied),
+        (w(S::Again), IoError::Contained),
+        (w(S::Io), IoError::Device),
+        (w(S::NotFound), IoError::Device),
+        (-13, IoError::Device),
     ] {
-        assert_eq!(IoError::from_errno(rc), want, "rc {rc}");
+        assert_eq!(IoError::from_status(rc), want, "rc {rc}");
     }
 }
 

@@ -151,9 +151,9 @@ fn build_filter(extra: &[u16]) -> SyscallFilter {
 }
 
 /// Error: the task already has a filter installed (one-way, no downgrade).
-pub const SECCOMP_E_ALREADY: i64 = -1;
+pub const SECCOMP_E_ALREADY: i64 = azos_abi::error::Status::Refused.to_syscall_ret();
 /// Error: `profile_id` names no profile. Nothing was installed.
-pub const SECCOMP_E_BADPROFILE: i64 = -2;
+pub const SECCOMP_E_BADPROFILE: i64 = azos_abi::error::Status::NotFound.to_syscall_ret();
 
 /// Activate a security profile on the current task (one-way).
 ///

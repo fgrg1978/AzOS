@@ -36,6 +36,9 @@
 #[path = "../../libsys/src/pure.rs"]
 pub mod pure;
 
+/// The native result codes, for the `std` port's error kinds.
+pub use azos_abi::error::Status;
+
 pub mod entropy;
 pub mod fspure;
 pub mod terminal;

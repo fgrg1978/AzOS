@@ -836,6 +836,8 @@ pub const PIPE_MSG: usize = 64;
 /// Associated functions, not methods: the thread bodies call them with no
 /// handle on the ABI value.
 pub trait Threads {
+    /// What a futex wait on a word that differs answers (`Again`, `-EAGAIN`).
+    const AGAIN: i64;
     /// Start `entry` as a thread of this process on the stack whose 16-byte
     /// aligned top is `stack_top`. `ctid` holds a non-zero value until the
     /// thread's exit clears it (and wakes it). Its TID, or a negative error.
@@ -962,6 +964,10 @@ pub trait Shell {
 /// and does nothing else; the write side is measured through `read`, whose
 /// last step is the copy out.
 pub trait Uaccess {
+    /// What [`Uaccess::ua_get`] answers (`Again`, `-EAGAIN`).
+    const UA_AGAIN: i64;
+    /// What [`Uaccess::ua_cstr`] answers (`NotFound`, `-ENOENT`).
+    const UA_NOT_FOUND: i64;
     /// A futex wait on `w` expecting `wrong`, which `w` does not hold: the
     /// kernel reads the 4-byte word, compares and answers `Again`. The
     /// answer.

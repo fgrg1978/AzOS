@@ -268,7 +268,7 @@ impl Job {
             }
             let mut st: i32 = 0;
             let r = sys::waitpid(self.tids[i], &mut st as *mut i32);
-            if r > 0 || r == -10 {
+            if r > 0 || r == -(sys::Status::NotChild as isize) {
                 // NotChild: already gone (reaped elsewhere); count it done.
                 self.done[i] = true;
                 if self.doms[i] != 0 {
@@ -592,7 +592,7 @@ impl Shell {
                 }
                 Err(e) => {
                     err_line(w, b"cannot open for writing");
-                    return if e == -13 { 126 } else { 1 };
+                    return if e == -(sys::Status::Denied as isize) { 126 } else { 1 };
                 }
             }
         }
@@ -1113,7 +1113,7 @@ impl Shell {
             if tid <= 0 {
                 spawn_error(name, tid);
                 failure = match tid {
-                    -13 => 126,
+                    r if r == -(sys::Status::Denied as isize) => 126,
                     _ => 127,
                 };
                 // Nothing moved: the files are still ours, and so are the pipe
@@ -1228,13 +1228,13 @@ impl Shell {
 
 fn spawn_error(name: &[u8], rc: isize) {
     let why: &[u8] = match rc {
-        -13 => b"not permitted (no profile, no topology row, or no launch grant for this image)",
-        -200 => b"a redirection named the wrong kind of handle",
-        -201 => b"a redirection asked for rights the shell does not hold",
-        -202 => b"a redirection's handle is stale",
-        -24 => b"too many handles for the child",
-        -22 => b"bad request",
-        -12 => b"no room for the arguments",
+        r if r == -(sys::Status::Denied as isize) => b"not permitted (no profile, no topology row, or no launch grant for this image)",
+        r if r == -(sys::Status::CapKind as isize) => b"a redirection named the wrong kind of handle",
+        r if r == -(sys::Status::CapPerms as isize) => b"a redirection asked for rights the shell does not hold",
+        r if r == -(sys::Status::CapStale as isize) => b"a redirection's handle is stale",
+        r if r == -(sys::Status::TableFull as isize) => b"too many handles for the child",
+        r if r == -(sys::Status::Invalid as isize) => b"bad request",
+        r if r == -(sys::Status::NoMemory as isize) => b"no room for the arguments",
         _ => b"could not start",
     };
     err_line(name, why);

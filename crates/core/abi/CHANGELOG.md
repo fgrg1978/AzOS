@@ -2,7 +2,7 @@
 
 Changes to the ABI crate (`crates/core/abi`), in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged
-releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 3. The tree-wide
+releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 4. The tree-wide
 changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
@@ -43,6 +43,18 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Changed
 
+- `ABI_VERSION` is 4: the result codes have the native ABI's own numbering,
+  `error::STATUS_VERSION` 1. `Refused` stays 1 (the bare `-1`); every other
+  status is in `Status::FIRST..=Status::LAST` (256..=303), in groups (call
+  shape and waits, handles and authority, names and storage, streams, tasks
+  and IPC, policy), none of them a Linux errno number. `Status::Deadlock` (a
+  PI lock its holder asks for again, a wait-graph cycle) and `Status::Over`
+  (a reply, reply-accept or delegation of a call that is over, until now the
+  bare `-2`) are new; a reply by a task that holds no warrant answers
+  `NotOwner` (was `-3`). `Status::code`, `index` and `from_code` are new.
+  The Linux personality (`azos_linux_abi::STATUS_ERRNO`) and relibc translate
+  every status through one table, and a word that names no status is `EIO`
+  there, never passed through.
 - `error::Errno` is `error::Status`, and its variants carry native names
   (`EINVAL` is `Invalid`, `ECAPSTALE` is `CapStale`, `EMSGFORM` is `MsgForm`,
   ...); the numbers do not change. The family errors' `errno()` is `code()` and

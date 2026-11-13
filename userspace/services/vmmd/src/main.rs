@@ -227,14 +227,14 @@ impl SeqFile for DiskFile {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
         match sys::file_read_typed(self.cap, buf) {
             n if n >= 0 => Ok(n as usize),
-            e => Err(IoError::from_errno(e)),
+            e => Err(IoError::from_status(e)),
         }
     }
 
     fn write(&mut self, data: &[u8]) -> Result<usize, IoError> {
         match sys::file_write_typed(self.cap, data) {
             n if n >= 0 => Ok(n as usize),
-            e => Err(IoError::from_errno(e)),
+            e => Err(IoError::from_status(e)),
         }
     }
 
@@ -245,7 +245,7 @@ impl SeqFile for DiskFile {
                 self.cap = h as u32;
                 Ok(())
             }
-            e => Err(IoError::from_errno(e)),
+            e => Err(IoError::from_status(e)),
         }
     }
 
@@ -255,7 +255,7 @@ impl SeqFile for DiskFile {
         }
         match sys::fsync_typed(self.cap) {
             0 => Ok(()),
-            e => Err(IoError::from_errno(e)),
+            e => Err(IoError::from_status(e)),
         }
     }
 }

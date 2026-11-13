@@ -33,28 +33,30 @@ pub fn abort_internal() -> ! {
 
 /// The `io::ErrorKind` of a negative native result.
 pub(crate) fn map_native_error(code: isize) -> io::Error {
+    use azos_stdrt::Status as S;
     use io::ErrorKind::*;
-    io::Error::from(match code {
-        -4 => Interrupted,
-        -9 => InvalidInput,
-        -11 => WouldBlock,
-        -12 => OutOfMemory,
+    if code == -1 {
+        return io::Error::from(PermissionDenied);
+    }
+    io::Error::from(match S::from_syscall_ret(code as i64) {
+        Some(S::Interrupted) => Interrupted,
+        Some(S::BadHandle | S::Invalid) => InvalidInput,
+        Some(S::Again) => WouldBlock,
+        Some(S::NoMemory) => OutOfMemory,
         // The capability refusals: a write under a read-only root, a handle of the wrong kind or a stale one.
-        -13 | -1 | -200 | -201 | -202 => PermissionDenied,
-        -2 => NotFound,
-        -18 => CrossesDevices,
-        -24 => QuotaExceeded,
-        -28 => StorageFull,
-        -30 => ReadOnlyFilesystem,
-        -17 => AlreadyExists,
-        -20 => NotADirectory,
-        -21 => IsADirectory,
-        -36 => InvalidFilename,
-        -38 => Unsupported,
-        -39 => DirectoryNotEmpty,
-        -22 => InvalidInput,
-        -32 => BrokenPipe,
-        -110 => TimedOut,
+        Some(S::Denied | S::CapKind | S::CapPerms | S::CapStale) => PermissionDenied,
+        Some(S::NotFound) => NotFound,
+        Some(S::TableFull) => QuotaExceeded,
+        Some(S::NoSpace) => StorageFull,
+        Some(S::ReadOnly) => ReadOnlyFilesystem,
+        Some(S::Exists) => AlreadyExists,
+        Some(S::NotDir) => NotADirectory,
+        Some(S::IsDir) => IsADirectory,
+        Some(S::NameTooLong) => InvalidFilename,
+        Some(S::Unsupported) => Unsupported,
+        Some(S::NotEmpty) => DirectoryNotEmpty,
+        Some(S::BrokenPipe) => BrokenPipe,
+        Some(S::TimedOut) => TimedOut,
         _ => Uncategorized,
     })
 }

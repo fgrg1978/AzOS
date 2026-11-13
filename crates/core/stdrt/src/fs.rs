@@ -27,6 +27,7 @@ use crate::start::{cap_lookup, cwd as startup_cwd};
 use crate::sys::{invoke, syscall6};
 use azos_abi::cap::ty;
 use azos_abi::invoke as inv;
+use azos_abi::error::Status;
 use azos_abi::syscall_nr::{READDIR_NAME_BYTES, STAT_BYTES, SYS_CAP_CLOSE};
 
 pub use crate::console::IO_MAX;
@@ -34,11 +35,11 @@ pub use crate::console::IO_MAX;
 /// The buffer [`readdir`] fills with a name.
 pub const NAME_BYTES: usize = READDIR_NAME_BYTES;
 
-const ENOENT: isize = -2;
-const EACCES: isize = -13;
-const EINVAL: isize = -22;
-pub const ENAMETOOLONG: isize = -36;
-const ENOTDIR: isize = -20;
+const NOT_FOUND: isize = Status::NotFound.to_syscall_ret() as isize;
+const DENIED: isize = Status::Denied.to_syscall_ret() as isize;
+const INVALID: isize = Status::Invalid.to_syscall_ret() as isize;
+pub const NAME_TOO_LONG: isize = Status::NameTooLong.to_syscall_ret() as isize;
+const NOT_DIR: isize = Status::NotDir.to_syscall_ret() as isize;
 
 static ROOT: AtomicU32 = AtomicU32::new(0);
 
@@ -54,7 +55,7 @@ fn root() -> Result<u32, isize> {
         Ok(r as u32)
     } else {
         // A row with no root directory grants no file access: a refusal, not a missing file.
-        Err(if r < 0 { r } else { EACCES })
+        Err(if r < 0 { r } else { DENIED })
     }
 }
 
@@ -92,16 +93,16 @@ pub fn getcwd() -> Result<AbsPath, isize> {
         }
         match *c {
             Cwd::Set(p) => Ok(p),
-            _ => Err(ENAMETOOLONG),
+            _ => Err(NAME_TOO_LONG),
         }
     })
 }
 
 fn path_err(e: PathError) -> isize {
     match e {
-        PathError::Empty => ENOENT,
-        PathError::Nul => EINVAL,
-        PathError::TooLong => ENAMETOOLONG,
+        PathError::Empty => NOT_FOUND,
+        PathError::Nul => INVALID,
+        PathError::TooLong => NAME_TOO_LONG,
     }
 }
 
@@ -119,7 +120,7 @@ pub fn resolve(path: &[u8]) -> Result<AbsPath, isize> {
 pub fn chdir(path: &[u8]) -> Result<(), isize> {
     let abs = resolve(path)?;
     if !stat_abs(&abs)?.is_dir() {
-        return Err(ENOTDIR);
+        return Err(NOT_DIR);
     }
     with_cwd(|c| *c = Cwd::Set(abs));
     Ok(())
@@ -161,9 +162,9 @@ pub fn open(path: &[u8], flags: u64) -> Result<u32, isize> {
         let creating = flags & crate::fspure::O_CREAT != 0;
         let probe = if creating { parent_of(&abs) } else { abs };
         return Err(match stat_abs(&probe) {
-            Err(ENOENT) => ENOENT,
+            Err(NOT_FOUND) => NOT_FOUND,
             Err(e) => e,
-            Ok(_) => EACCES,
+            Ok(_) => DENIED,
         });
     }
     if h < 0 { Err(h) } else { Ok(h as u32) }
@@ -182,7 +183,7 @@ pub fn readdir(path: &[u8], index: u32, name: &mut [u8; READDIR_NAME_BYTES]) -> 
     );
     match rc {
         0 => Ok(None),
-        1 if rep[2] != 0 => Err(ENAMETOOLONG),
+        1 if rep[2] != 0 => Err(NAME_TOO_LONG),
         1 => Ok(Some(rep[1] != 0)),
         e => Err(e),
     }
@@ -198,7 +199,7 @@ pub fn mkdir(path: &[u8]) -> Result<(), isize> {
 pub fn unlink(path: &[u8]) -> Result<(), isize> {
     let abs = resolve(path)?;
     if stat_abs(&abs)?.is_dir() {
-        return Err(-21);
+        return Err(Status::IsDir.to_syscall_ret() as isize);
     }
     let (dir, name) = beneath(&abs)?;
     done(invoke(dir, inv::NODE_UNLINKAT, [name.as_ptr() as u64, 0, 0, 0]).0)
@@ -207,7 +208,7 @@ pub fn unlink(path: &[u8]) -> Result<(), isize> {
 pub fn rmdir(path: &[u8]) -> Result<(), isize> {
     let abs = resolve(path)?;
     if !stat_abs(&abs)?.is_dir() {
-        return Err(ENOTDIR);
+        return Err(NOT_DIR);
     }
     let (dir, name) = beneath(&abs)?;
     done(invoke(dir, inv::NODE_UNLINKAT, [name.as_ptr() as u64, inv::UNLINK_DIR, 0, 0]).0)

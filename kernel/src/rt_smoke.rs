@@ -417,10 +417,10 @@ fn ctl_task(_: usize) {
     verdict("admit",
         r1.is_ok() && probe && r2 == Err(Refusal::BandCap) && r3.is_ok() && r4 == Err(Refusal::NoRoom)
             && r5.is_ok(),
-        format_args!("hart_load_ppm={} band_load_ppm={} band60={:?} bandfill_us={}={:?} errno={} \
+        format_args!("hart_load_ppm={} band_load_ppm={} band60={:?} bandfill_us={}={:?} status={} \
             nonband10of100ms={:?} nonband35of100ms={:?} nonband10of10ms={:?} admitted={} refused={}",
             base.total_ppm, base.band_ppm, r1.map(|_| "ok"), fill_us, r2.map(|_| "ok"),
-            r2.err().map_or(0, |e| -e.errno()), r3.map(|_| "ok"), r4.map(|_| "ok"), r5.map(|_| "ok"),
+            r2.err().map_or(0, |e| -(e.status().code() as i32)), r3.map(|_| "ok"), r4.map(|_| "ok"), r5.map(|_| "ok"),
             admitted, refused));
     HOLD.store(false, Ordering::Release);
 

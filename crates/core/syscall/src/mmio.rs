@@ -13,7 +13,7 @@ use azos_arch::PAGE_SIZE;
 const WINDOW_MAX_BYTES: u64 = 1024 * 1024;
 
 /// A capability refusal written at dispatch level returns -1, the value of
-/// `dispatch.rs`'s `E_PERM`, not a handler's -99.
+/// `dispatch.rs`'s `E_PERM`, not a handler's `NotOwner`.
 const E_PERM: i64 = -1;
 
 /// `DOMAIN_MMIO_MAP`: a0 = device handle, a1 = access (`CapPerms` bits: READ,
@@ -31,7 +31,7 @@ const E_PERM: i64 = -1;
 pub fn sys_mmio_map(a0: u64, a1: u64) -> i64 {
     let (index, _, writable) = match azos_ipc::mmio_cap::mmio_resolve(a0, a1) {
         Ok(r) => r,
-        Err(e) => return e.errno().to_syscall_ret(),
+        Err(e) => return e.status().to_syscall_ret(),
     };
     if !cap_check(azos_abi::cap::ty::MMIO, index, writable) {
         return E_PERM;

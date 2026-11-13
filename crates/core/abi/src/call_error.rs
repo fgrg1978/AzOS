@@ -166,7 +166,7 @@ family! {
     DomainError {
         /// A filter is already in force (`-1`).
         Refused = Refused,
-        /// No filter profile by that number (`-2`).
+        /// No filter profile by that number (`NotFound`).
         NoProfile = NotFound,
         /// A pledge wider than the one in force, or one the pledge does not cover (`Denied`).
         Denied = Denied,
@@ -372,11 +372,10 @@ family! {
         /// A shared region named in the message lost its frames (`Purged`).
         Purged = Purged,
         /// The call is over: answered, abandoned, or its record reused
-        /// (`-2`, which is `NotFound`'s number).
-        Over = NotFound,
-        /// The caller does not hold the call's reply warrant (`-3`, which is
-        /// `NoTask`'s number).
-        NotHolder = NoTask,
+        /// (`Over`).
+        Over = Over,
+        /// The caller does not hold the call's reply warrant (`NotOwner`).
+        NotHolder = NotOwner,
         /// Not granted (`Denied`).
         Denied = Denied,
     }

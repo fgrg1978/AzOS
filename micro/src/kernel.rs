@@ -66,6 +66,8 @@ const A0: usize = 10;
 const A7: usize = 17;
 const SP: usize = 2;
 const GP: usize = 3;
+/// A register-form reply to an exchange that is gone.
+const OVER: isize = -(Status::Over as isize);
 
 /// One region of a task's domain as the task is told of it: an address and
 /// a length are one machine word each (the block is read by the task that is
@@ -954,9 +956,9 @@ impl<'t> Kernel<'t> {
             SYS_IPC_REPLY => Some(self.ipc_reply(s, a[0], [a[2], a[3], a[4], a[5]]).map_or_else(|e| e, |()| 0)),
             SYS_IPC_REPLY_ACCEPT => match self.ipc_reply(s, a[0], [a[2], a[3], a[4], a[5]]) {
                 Ok(()) => self.ipc_accept(s),
-                // -2 stale, -3 any other refusal: nothing was accepted.
-                Err(-2) => Some(-2),
-                Err(_) => Some(-3),
+                // `Over` stale, `NotOwner` any other refusal: nothing was accepted.
+                Err(e) if e == OVER => Some(OVER),
+                Err(_) => Some(-(Status::NotOwner as isize)),
             },
             SYS_SPAWN_EX => Some(self.sys_spawn_ex(hw, s, a[0], a[1])),
             _ => Some(-1),
@@ -1154,7 +1156,7 @@ impl<'t> Kernel<'t> {
     }
 
     /// `SYS_IPC_REPLY`, register form: answer the exchange `handle` names with four
-    /// words. `Err(-2)`: the exchange is gone (stale handle); `Err(-1)`: any
+    /// words. `Err(OVER)`: the exchange is gone (stale handle); `Err(-1)`: any
     /// other refusal (not yours, not accepted).
     fn ipc_reply(&mut self, s: usize, handle: usize, words: [usize; 4]) -> Result<(), isize> {
         let c = handle & 0xff;
@@ -1162,9 +1164,9 @@ impl<'t> Kernel<'t> {
         if c >= self.n_tasks {
             return Err(-1);
         }
-        let State::Calling { ep, gen: g, accepted } = self.tasks[c].state else { return Err(-2) };
+        let State::Calling { ep, gen: g, accepted } = self.tasks[c].state else { return Err(OVER) };
         if g != gen {
-            return Err(-2);
+            return Err(OVER);
         }
         if !accepted || self.eps[ep as usize].server != Some(s as u8) {
             return Err(-1);

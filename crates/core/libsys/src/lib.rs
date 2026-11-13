@@ -717,7 +717,7 @@ pub fn futex_unlock_pi_addr(addr: usize) -> isize {
 }
 
 /// `TimedOut`: what a futex wait answers when its timeout passes.
-pub const FUTEX_ETIMEDOUT: isize = -110;
+pub const FUTEX_ETIMEDOUT: isize = azos_abi::error::Status::TimedOut.to_syscall_ret() as isize;
 
 /// Kernel entries a ring side made, for the caller to report.
 #[derive(Clone, Copy, Debug, Default)]
@@ -876,36 +876,32 @@ pub const STDERR: u64 = 2;
 //
 // WHY these are here: the kernel has TWO "denied" codes and they are not
 // interchangeable, so a caller that hard-codes one will misread the other.
-//   * `crates/core/syscall/src/handlers.rs`'s `E_PERM` const (`-99`),
-//     returned by every `cap_check` failure inside a handler (gpio, i2c,
+//   * `crates/core/syscall/src/handlers.rs`'s `E_PERM` (`NotOwner`),
+//     returned by the TID-authority checks inside a handler (gpio, i2c,
 //     pwm, motor).
-//   * `crates/core/syscall/src/dispatch.rs`  — `const E_PERM: i64 = -1`,
-//     returned by the seccomp filter and by the capability checks written
-//     directly in the dispatch arms (DOMAIN_MMIO_MAP,
+//   * `-1` (`Refused`), returned by the seccomp filter and by the capability
+//     checks written directly in the dispatch arms (DOMAIN_MMIO_MAP,
 //     SYS_IPC_MAP, port/ring ownership).
 // Test only for `rc < 0` unless you have checked which of the two applies to
 // the specific syscall number.
 
-/// Capability denied by a handler-side `cap_check`
-/// (`crates/core/syscall/src/handlers.rs`).
-pub const E_PERM_HANDLER: isize = -99;
+/// Refused by a handler-side authority check
+/// (`crates/core/syscall/src/handlers.rs`): `NotOwner`.
+pub const E_PERM_HANDLER: isize = azos_abi::error::Status::NotOwner.to_syscall_ret() as isize;
 
 /// Denied by the dispatcher: seccomp filter, or a capability check written
 /// in the dispatch arm itself (`crates/core/syscall/src/dispatch.rs`).
-pub const E_PERM_DISPATCH: isize = -1;
+pub const E_PERM_DISPATCH: isize = azos_abi::error::Status::Refused.to_syscall_ret() as isize;
 
-/// Invalid argument, produced *by this library* before the ecall is issued.
-///
-/// The kernel never returns this value on its own. Kernel rejections in this
-/// tree are `-1` ([`E_PERM_DISPATCH`]) and `-99` ([`E_PERM_HANDLER`]), or a
-/// typed `-Status`. See [`has_nul`].
-pub const E_INVAL: isize = -22;
+/// `Invalid`, as this library answers before the ecall is issued (see
+/// [`has_nul`]) and as the kernel answers a malformed call.
+pub const E_INVAL: isize = azos_abi::error::Status::Invalid.to_syscall_ret() as isize;
 /// `BadHandle`: a small fd that is not open (the process fd table).
-pub const E_BADF: isize = -9;
+pub const E_BADF: isize = azos_abi::error::Status::BadHandle.to_syscall_ret() as isize;
 /// `Interrupted`: a wait ended by a stop request or a child's exit.
-pub const E_INTR: isize = -4;
+pub const E_INTR: isize = azos_abi::error::Status::Interrupted.to_syscall_ret() as isize;
 /// `BrokenPipe`: a write to a pipe with no reader left.
-pub const E_PIPE: isize = -32;
+pub const E_PIPE: isize = azos_abi::error::Status::BrokenPipe.to_syscall_ret() as isize;
 
 // ---------------------------------------------------------------------------
 // NUL-terminated string safety
@@ -2283,8 +2279,7 @@ pub struct IoPorts {
 /// `TableFull` (the thread has Kconfig `X86_IOPORT_RANGES` ranges open
 /// already), or the capability's refusal.
 pub fn ioport_open(first: u16, count: u16) -> Result<IoPorts, isize> {
-    const EINVAL: isize = -22;
-    let range = azos_abi::cap::ioport_range(first as u32, count as u32).ok_or(EINVAL)?;
+    let range = azos_abi::cap::ioport_range(first as u32, count as u32).ok_or(E_INVAL)?;
     let h = cap_lookup(ty::IOPORT.raw(), range);
     if h < 0 {
         return Err(h);
