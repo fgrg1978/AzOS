@@ -18,6 +18,7 @@ use crate::spawn_handoff::{
 use azos_abi::cap::{ty, CapHandle, CapPerms, CapType};
 use azos_abi::error::Status;
 use azos_abi::ushell::{Move, Role, RoleEntry, ROLE_NONE, STARTUP_ROLES};
+use azos_ipc::cap::{derive_warrant, CapError, DeriveSpec, Warrant};
 use azos_ipc::cap_store::{self, CapXfer};
 use azos_ipc::endpoint::{endpoint_named_cap, endpoint_release_all};
 
@@ -214,11 +215,14 @@ fn entry(handle: CapHandle, offered: bool) -> Move {
 /// **A badge the kernel stamped at seeding is never handed on**, nor any copy
 /// of it: the grant carries `Warrant::STAMPED`, every derive and move keeps
 /// it, and its server may read authority into the badge. A DUP of one through a
-/// message is refused outright. Only a badge a server minted from an unbadged
-/// source goes.
+/// message is refused outright (`MissingPerms`); a copy derived in the
+/// holder's own table has a parent and keeps the stamp, so "a root" would not
+/// have caught it. Only a badge a server minted from an unbadged source goes.
 ///
 /// **Canaries.** Drop the `stamped` test from `check_held`: the seeded grant
-/// and its DUP are planned. Seed `grant_badged` without `STAMPED`: the same.
+/// and its derived copy are planned. Key `stamped` on `parent == 0` instead
+/// of `Warrant::STAMPED`: the derived copy is planned. Seed `grant_badged`
+/// without `STAMPED`: both are planned. `stamped-move-canary`: the DUP goes.
 #[test]
 fn a_kernel_stamped_badge_and_its_copies_are_refused() {
     let _g = serial();
@@ -228,15 +232,41 @@ fn a_kernel_stamped_badge_and_its_copies_are_refused() {
         .expect("a seeded badged grant")
         .raw();
     assert_eq!(plan(SHELL, &[entry(seeded, false)]).err(), Some(Status::CapPerms), "a seeded badge was handed on");
+    let copy = derived_in_place(SHELL, seeded);
+    let w = cap_store::read_table(SHELL, |t| t.warrant_of(copy)).flatten().unwrap();
+    assert_ne!(w.parent, 0, "the derived copy has a parent: a root test would let it through");
+    assert_ne!(w.flags & Warrant::STAMPED, 0, "a derive dropped the stamp");
+    assert_eq!(plan(SHELL, &[entry(copy, false)]).err(), Some(Status::CapPerms), "a stamped badge's copy was handed on");
     // The same stamp, DUPed to the shell by a peer through a message.
     let peer_seeded = cap_store::grant_badged::<azos_ipc::cap::targets::Endpoint>(CHILD, rights, s.resource, 6).unwrap().raw();
     let mut x = CapXfer::new(peer_seeded, true);
     x.rights = Some(CapPerms::WRITE.union(CapPerms::TRANSFER));
     let mut out = [CapHandle::from_raw(0); 1];
-    // A stamped badge cannot be DUPed through a message at all, so no copy exists to hand on.
-    assert!(cap_store::move_caps(CHILD, SHELL, &[x], true, &mut out).is_err(), "a stamped badge was DUPed through a message");
+    assert_eq!(
+        cap_store::move_caps(CHILD, SHELL, &[x], true, &mut out).err(),
+        Some(CapError::MissingPerms),
+        "a stamped badge was DUPed through a message"
+    );
     assert!(plan(SHELL, &[entry(s.lent, false)]).is_ok(), "the server's derived badge is refused");
     teardown();
+}
+
+/// A copy of `src` derived in `tid`'s own table, as every derive makes one: a
+/// child of `src` with its rights, badge and warrant flags. No syscall derives
+/// a stamped badge in place, so the test makes the copy the table would hold.
+fn derived_in_place(tid: u32, src: CapHandle) -> CapHandle {
+    let key = cap_store::domain_key_of(tid);
+    cap_store::with_table(tid, |t| {
+        let (kind, perms, resource) = t.peek_raw(src)?;
+        let ext = t.ext_of(src)?;
+        let src_ref = azos_decision::warrant_ref(key, src.slot(), src.generation());
+        let (perms, w) = derive_warrant(src_ref, perms, &t.warrant_of(src)?, &DeriveSpec::SAME).ok()?;
+        let h = t.grant_warranted(kind, perms, resource, ext, w)?;
+        t.note_child(src);
+        Some(h)
+    })
+    .flatten()
+    .expect("a derived copy")
 }
 
 /// **`sys_spawn_ex`'s plan of a lend list**, as it runs it: the caller's
