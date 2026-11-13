@@ -340,7 +340,7 @@ Source: `crates/core/abi/src/cap.rs` (`slot_word::WEAK`,
 `crates/core/topology/src/types.rs` (`shadow`), `config/kernel/Kconfig.ipc`
 (`CAP_WEAK`).
 
-## Per-root revocation epoch (design, not built)
+## Per-root revocation epoch (a considered alternative)
 
 Considered and left as a design: a monotonic epoch per authority root, bumped
 by a cascade revoke, so that a resolve refuses a warrant stamped with an older
@@ -352,7 +352,7 @@ stamp of the root's domain table index (16) and the epoch it had when the
 warrant was derived (32), and a counter per domain key would live beside
 `OWNER` in `cap_store`.
 
-Why it is not built here:
+Why the bounded chain walk is kept instead:
 
 - The chain walk it would replace is already bounded by `WARRANT_DEPTH_MAX`
   (8, 4 on embedded) and runs only while a revocation is in flight, so the gain
