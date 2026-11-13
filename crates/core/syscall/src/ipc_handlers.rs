@@ -364,6 +364,9 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         Pressure,
         Remove(u8),
     }
+    // A const, so a build without the death notice drops the Domain arms.
+    const DOMAIN_BIND: bool =
+        azos_limits::DOMAIN_DEATH_NOTICE || cfg!(feature = "domain-bind-ignores-option-canary");
     let flags = source_type & !0xFF;
     let ty = source_type & 0xFF;
     let port: Cap<Port> = Cap::from_raw(CapHandle::from_raw(port_raw as u32));
@@ -383,7 +386,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             // A doorbell is a shared futex word: none without shared keys.
             PORT_SRC_DOORBELL => azos_sched::futex_table::SHARED,
             // A child Domain's end: the death notice needs the handle for it.
-            PORT_SRC_DOMAIN => azos_limits::DOMAIN_DEATH_NOTICE || cfg!(feature = "domain-bind-ignores-option-canary"),
+            PORT_SRC_DOMAIN => DOMAIN_BIND,
             _ => false,
         };
         if !known || flags & !PORT_BIND_F_REMOVE != 0 || (ty != PORT_SRC_DOORBELL && offset != 0) {
@@ -417,6 +420,9 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 Source::Doorbell(table.get_op(c, CapPerms::READ, bind_op(ty::SHM)).map_err(|e| Refusal::Source(ty::SHM, e))?)
             }
             PORT_SRC_DOMAIN => {
+                if !DOMAIN_BIND {
+                    return Err(Refusal::Status(Status::Invalid));
+                }
                 let c: Cap<Domain> = Cap::from_raw(handle);
                 let key = table.get_op(c, CapPerms::READ, bind_op(ty::DOMAIN)).map_err(|e| Refusal::Source(ty::DOMAIN, e))?;
                 if !azos_sched::domain::held(key) {
@@ -504,6 +510,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 Err(e) => errno_for_port_err(e),
             }
         }
+        Source::Domain(_) if !DOMAIN_BIND => Status::Invalid.to_syscall_ret(),
         Source::Domain(dom) => {
             let bound = port::port_bind_domain(r, dom, source as u32, key, binder);
             if let Err(e) = bound {
