@@ -106,7 +106,7 @@ the three `deadline-expired` sites and `Topology::memory_admission` now call
 reservation arithmetic is already shared by construction: `rt_core.rs` is pulled
 into the tool by `#[path]`, as `tests/host/sched-policy-tests` does.
 
-A lint for points 1 and 2 is proposed, not built: a list of rule modules
+A lint for points 1 and 2 is the next step: a list of rule modules
 (`rederive.rs`, `rt_core.rs`, `ipc_deadline`'s pure functions) under
 `tools/lint/`, failing when one names a clock reader (`timebase::now`,
 `clock_now`, `ticks_to_ns` of a read) or an atomic. The list grows as sites are
