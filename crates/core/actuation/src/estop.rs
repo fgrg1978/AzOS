@@ -421,7 +421,7 @@ pub fn estop_release(_proof: ReleaseAuthority) {
     estop_deactivate_unchecked(None);
 }
 
-// REQ: SC-ESTOP-004
+// REQ: SC-ESTOP-002 SC-ESTOP-004
 /// Release the arming the warrant names, and only that one: `false`, with the
 /// latch untouched, when the latch is not armed at that arming (a later latch
 /// event landed, or it was released already). A warrant for a target other than
