@@ -1008,12 +1008,12 @@ Options and choices: 910. Defconfigs: 27.
 | `PROFILER` | Sampling profiler: timer-driven PC and stack samples | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `RT_BLOCK_IO_CHECK` | Panic when a real-time task enters the block layer | n | n | y | y | y | y | y | y | n | y | y | n | y | y | y | n | n | y | y | n | n | y | y | y | y | y | n |
 | `RT_CONSOLE_WIRE_CHECK` | Panic when a real-time task waits for the console wire | n | n | y | y | y | y | y | y | n | y | y | n | y | y | y | n | n | y | y | n | n | y | y | y | y | y | n |
-| `SEC_LOG` | Sealed security log: security records hash-chained and sealed | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | n | n | n | n | n | n | n | n | n | n | n | n |
-| `SEC_LOG_SEAL_FORWARD` | forward-only: print each seal on the console, local seal advisory | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | n | n | n | n | n | n | n | n | n | n | n | n |
-| `SEC_LOG_SEAL_TPM_NV` | tpm-nv: a TPM 2.0 extend index and counter index | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `SEC_LOG` | Sealed security log: security records hash-chained and sealed | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
+| `SEC_LOG_SEAL_FORWARD` | forward-only: print each seal on the console, local seal advisory | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | n | n | n | n | n | n | n | n | n | n | n |
+| `SEC_LOG_SEAL_TPM_NV` | tpm-nv: a TPM 2.0 extend index and counter index | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | y | y | y | y | y | y | y |
 | `WCET` | Per-function WCET telemetry (#\[wcet\] sites) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | choice | Kernel console log level | WARN | WARN | DEBUG | DEBUG | DEBUG | DEBUG | DEBUG | DEBUG | WARN | DEBUG | DEBUG | WARN | DEBUG | DEBUG | DEBUG | WARN | WARN | DEBUG | DEBUG | WARN | WARN | DEBUG | DEBUG | DEBUG | DEBUG | DEBUG | WARN |
-| choice | Sealed security log: where the seals are committed (SEC_LOG_SEAL) | n | n | n | n | n | n | n | n | n | n | n | n | FORWARD | FORWARD | FORWARD | n | n | n | n | n | n | n | n | n | n | n | n |
+| choice | Sealed security log: where the seals are committed (SEC_LOG_SEAL) | n | n | n | n | n | n | n | n | n | n | n | n | FORWARD | FORWARD | FORWARD | FORWARD | TPM_NV | TPM_NV | TPM_NV | TPM_NV | TPM_NV | TPM_NV | TPM_NV | TPM_NV | TPM_NV | TPM_NV | TPM_NV |
 | choice | Trace ring policy when a ring is full | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP | DROP |
 | choice | Trace timestamp source | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE | TIMEBASE |
 
