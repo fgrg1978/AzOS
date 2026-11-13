@@ -211,6 +211,22 @@ impl Held {
 
 static HELD_ASSERTED: [AtomicBool; Held::ALL.len()] = [const { AtomicBool::new(false) }; Held::ALL.len()];
 
+/// Every held source back to clear, as at boot.
+#[cfg(test)]
+pub fn test_reset_held() {
+    for h in &HELD_ASSERTED {
+        h.store(false, Ordering::Release);
+    }
+}
+
+/// The first held source whose condition its last pass found set.
+pub fn held_asserted() -> Option<Held> {
+    if cfg!(feature = "estop-release-past-held-canary") {
+        return None;
+    }
+    Held::ALL.into_iter().find(|h| HELD_ASSERTED[*h as usize].load(Ordering::Acquire))
+}
+
 /// Refused e-stop clears since the latch last armed — see
 /// [`note_refused_estop_clear`].
 static ESTOP_REFUSED_CLEARS: core::sync::atomic::AtomicU32 =
@@ -263,7 +279,7 @@ pub fn note_refused_estop_clear() -> Option<u32> {
 /// latch, so the unchecked clear itself must not be reachable from outside
 /// this module. Body unchanged from the earlier `pub fn
 /// estop_deactivate`.
-fn estop_deactivate_unchecked(seen: Option<u64>) -> bool {
+fn estop_deactivate_unchecked(seen: Option<u64>) -> Release {
     // Stamp before the latch bit drops, so the drivetrain loop that sees the
     // clear also sees the stamp; a release that fails gives the old stamp back.
     // `max(1)`: zero is "never cleared".
@@ -278,11 +294,20 @@ fn estop_deactivate_unchecked(seen: Option<u64>) -> bool {
     if let Some(f) = RELEASE_PROBE.get() {
         f();
     }
+    // A warrant's release on a latch some held source still asserts takes the
+    // next arming instead of the clear, in the same step: the latch never
+    // reads clear while that condition holds, and the warrant is spent.
+    #[allow(unused_mut)]
+    let mut relatch = None;
     #[cfg(not(any(feature = "estop-release-race-canary", feature = "estop-latch-store-canary")))]
     let cleared = ESTOP_STATE
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| match seen {
             Some(s) if s != w => None,
-            _ => Some(w & !1),
+            Some(_) => {
+                relatch = held_asserted();
+                Some(if relatch.is_some() { (w & !1).wrapping_add(2) | 1 } else { w & !1 })
+            }
+            None => Some(w & !1),
         })
         .is_ok();
     // Canary: the release clears whatever arming is current.
@@ -304,9 +329,16 @@ fn estop_deactivate_unchecked(seen: Option<u64>) -> bool {
             true
         }
     };
-    if !cleared {
+    if !cleared || relatch.is_some() {
         let _ = ESTOP_CLEARED_AT.compare_exchange(stamp, prev, Ordering::AcqRel, Ordering::Acquire);
-        return false;
+    }
+    if !cleared {
+        return Release::NotAtArming;
+    }
+    if let Some(held) = relatch {
+        azos_decision::record(azos_decision::Rule::EstopRestop, azos_decision::Verdict::Admit, held.action() as u32,
+                              [arming_of(ESTOP_STATE.load(Ordering::Acquire)), RESTOP_REASON_RELEASE, 0]);
+        return Release::Relatched(held);
     }
     // The stamp lets a stop that lands right after the clear say so in its
     // record — see [`ring3_estop_record`].
@@ -316,7 +348,7 @@ fn estop_deactivate_unchecked(seen: Option<u64>) -> bool {
     // first refused clear is recorded rather than metered away by the last
     // one's tally.
     ESTOP_REFUSED_CLEARS.store(0, Ordering::Relaxed);
-    true
+    Release::Cleared
 }
 
 // Host tests: runs between a release's stamp and the drop of the latch bit.
@@ -421,16 +453,49 @@ pub fn estop_release(_proof: ReleaseAuthority) {
     estop_deactivate_unchecked(None);
 }
 
+/// What the release rule did with a warrant ([`estop_release_if`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Release {
+    /// The latch was armed at the warrant's arming and is clear.
+    Cleared,
+    /// The latch is not armed at that arming (a later stop landed, it was
+    /// released already, or the warrant names none); nothing changed.
+    NotAtArming,
+    /// It was, and this held source still asserts its condition: the latch
+    /// took the next arming instead (a `Rule::EstopRestop` record), so it
+    /// never read clear, and a new warrant must name the new arming.
+    Relatched(Held),
+}
+
+impl Release {
+    pub fn cleared(self) -> bool {
+        self == Release::Cleared
+    }
+}
+
+/// `Rule::EstopRestop` reason of a release that a held source armed again.
+pub const RESTOP_REASON_RELEASE: u64 = 1 << 32;
+
 // REQ: SC-ESTOP-002 SC-ESTOP-004
-/// Release the arming the warrant names, and only that one: `false`, with the
-/// latch untouched, when the latch is not armed at that arming (a later latch
-/// event landed, or it was released already). A warrant for a target other than
-/// the latch names no arming and releases nothing.
-pub fn estop_release_if(proof: ReleaseAuthority) -> bool {
+/// The one release rule, for every path a warrant comes by (the companion's
+/// `PKT_MODE`, an AZES RELEASE frame): release the arming the warrant names,
+/// and only that one. [`Release::NotAtArming`], with the latch untouched, when
+/// the latch is not armed at that arming (a later latch event landed, or it
+/// was released already); a warrant for a target other than the latch names
+/// no arming and releases nothing. [`Release::Relatched`] when a held source
+/// ([`Held`]) still asserts its condition: a release does not answer it.
+pub fn estop_release_if(proof: ReleaseAuthority) -> Release {
     match proof.0 {
         Some(arming) if arming < 1 << ARMING_BITS => estop_deactivate_unchecked(Some(armed_word(arming))),
-        _ => false,
+        _ => Release::NotAtArming,
     }
+}
+
+/// An operator's warrant for the latch at `arming`, verified
+/// ([`verify_operator_release`]) and then handed to the one rule
+/// ([`estop_release_if`]).
+pub fn release_by_warrant(arming: u64, nonce: u64, sig: &[u8; RELEASE_SIG_BYTES]) -> Result<Release, ReleaseDenial> {
+    Ok(estop_release_if(verify_operator_release(arming, nonce, sig)?))
 }
 
 /// Fixed context that opens every operator-release message, so a signature

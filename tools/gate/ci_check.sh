@@ -12656,7 +12656,7 @@ proof_latch_canary_row() {
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
     if "$CI_REAL_CARGO" kani --version >/dev/null 2>&1; then
-        for feat in estop-latch-store-canary estop-warrant-arming-canary; do
+        for feat in estop-latch-store-canary estop-warrant-arming-canary estop-release-past-held-canary; do
             kcwd="$(mktemp -d)"
             CARGO_TARGET_DIR="$AZOS_OUT/target/kani-latch-canary" \
                 host_cargo out "$kcwd" kani -Z stubbing --features "$feat" --manifest-path "$suite/Cargo.toml"
@@ -12675,6 +12675,7 @@ proof_latch_canary_row() {
 host_job proof_latch_canary_row "proof: e-stop latch canary"
 host_job host_canary_row "proof: e-stop latch bounded canary" latch-proof estop-latch-store-canary the_latch_holds_under_every_bounded_interleaving
 host_job host_canary_row "proof: warrant arming bounded canary" latch-proof estop-warrant-arming-canary a_warrant_releases_only_the_arming_it_names_once
+host_job host_canary_row "proof: release past a held source bounded canary" latch-proof estop-release-past-held-canary a_release_never_clears_past_a_held_source
 
 # ── VA: user-page permission canaries, host side ──────────────────
 #
@@ -13442,6 +13443,7 @@ host_job host_canary_row "estop ingress: two silences canary" actuation-tests li
 host_job host_canary_row "estop ingress: lost first record canary" actuation-tests estop-ingress-record-cap-canary every_codes_first_record_is_written_however_many_codes_one_pass_refuses
 host_job host_canary_row "estop: stop on a held latch canary" actuation-tests estop-restop-no-bump-canary a_stop_on_a_held_latch_arms_it_again_and_records_its_source
 host_job host_canary_row "estop: held condition per pass canary" actuation-tests estop-held-per-tick-canary a_condition_held_for_100_passes_arms_the_latch_once_per_assertion
+host_job host_canary_row "estop: release past a held source canary" actuation-tests estop-release-past-held-canary a_release_while_a_held_source_asserts_arms_the_latch_again
 host_job host_canary_row "fence: held breach per tick canary" behavior-tests estop-held-per-tick-canary a_breach_held_for_100_ticks_arms_a_held_latch_once
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops
 host_job host_canary_row "effect gate: op before record canary" actuation-tests effect-issue-before-commit-canary the_op_runs_only_after_its_record_is_committed

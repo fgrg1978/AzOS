@@ -36,6 +36,9 @@ estop-restop-no-bump-canary = []
 # estop.rs: a stop source whose condition holds stops again on every pass
 # (`Held::fires`).
 estop-held-per-tick-canary = []
+# estop.rs: a release ignores a held source that still asserts its condition
+# (`held_asserted`), so the latch reads clear until that source's next pass.
+estop-release-past-held-canary = []
 # Gate canaries only (host suite `actuation-tests`), each one puts one check of
 # the ingress back: any tag is accepted; the release ignores the arming; the
 # release nonce floor is not enforced; the sequence floor is not enforced; a

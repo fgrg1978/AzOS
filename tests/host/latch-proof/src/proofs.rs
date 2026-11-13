@@ -119,6 +119,27 @@ fn no_key_means_no_release() {
     model::no_key_refuses_everything(any_target(), kani::any(), &kani::any());
 }
 
+fn any_held() -> Option<crate::estop::Held> {
+    let i: u8 = kani::any();
+    crate::estop::Held::ALL.get(i as usize).copied()
+}
+
+/// The decision record a release past a held source writes; the proof is
+/// about the latch word.
+#[allow(dead_code)]
+fn record_none(_rule: azos_decision::Rule, _verdict: azos_decision::Verdict, _subject: u32, _n: [u64; 3]) {}
+
+// P5
+/// A release never leaves the latch clear while a held source asserts its
+/// condition: from any word, with any arming and any one held source or none.
+#[kani::proof]
+#[kani::stub(beh_test_drivers::timebase::now, now_any)]
+#[kani::stub(azos_decision::record, record_none)]
+#[kani::unwind(6)]
+fn a_release_never_clears_past_a_held_source() {
+    crate::model::release_past_a_held_source(kani::any(), kani::any(), any_held());
+}
+
 // P4
 /// A warrant releases at most the arming it names, and once: from any latch
 /// word, with any arming, nonce and signature.

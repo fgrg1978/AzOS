@@ -214,7 +214,12 @@ shared by every domain with an actuator.
   releases that arming and no later one: the latch word is a 64-bit atomic
   (bit 0 armed, 63 bits of arming count) and the release is one compare and
   swap against exactly the signed arming, so an undelivered warrant cannot
-  release a newer latch. The operator reads the arming number from the
+  release a newer latch. A release while a held source (the RC lost link or
+  kill switch, the geofence, the flight failsafe: `estop::Held`) still asserts
+  its condition does not clear: the same compare and swap takes the next
+  arming instead (`Release::Relatched`, a `Rule::EstopRestop` record naming the
+  source), so the latch never reads clear while the condition holds and a new
+  warrant names the new arming. The operator reads the arming number from the
   kernel's log line for a refused request. Wire: a `PKT_MODE` payload of
   `0xFF || arming (8, big-endian) || nonce (8, big-endian) || signature (64)`
   (`LATCH_PROOF_BYTES` after the mode id); a shorter payload is a bare request. The

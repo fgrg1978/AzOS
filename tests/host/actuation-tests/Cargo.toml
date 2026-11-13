@@ -161,6 +161,8 @@ estop-latch-store-canary = []
 estop-warrant-arming-canary = []
 # Canary of `azos_abi::ipc_msg::effect_deadline_ns` (`chain_deadline.rs`).
 chain-deadline-canary = ["azos_abi/chain-deadline-canary"]
+# Pulled in by #[path] from crates/core/actuation/src/estop.rs.
+estop-release-past-held-canary = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

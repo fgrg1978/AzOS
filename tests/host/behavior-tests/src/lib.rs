@@ -855,7 +855,7 @@ mod geofence {
             let _ = geofence_breach_latch(&out);
         }
         assert_eq!(estop_state() >> 1, a0 + 2, "back inside and out again: a new breach");
-        assert!(!estop_release_if(ReleaseAuthority::for_test_arming(before >> 1)),
+        assert!(!estop_release_if(ReleaseAuthority::for_test_arming(before >> 1)).cleared(),
                 "a release signed before the second breach is stale");
         assert!(estop_is_active());
         reset();
@@ -3443,13 +3443,14 @@ mod estop_release_race {
     #[test]
     fn a_release_is_stamped_before_the_latch_reads_clear() {
         let _g = super::flight_recorder::begin(0);
+        super::estop::test_reset_held();
         estop_release(ReleaseAuthority::for_test());
         estop_activate();
         let seen = arming_of(estop_state());
         azos_drv_sys::clint::set_test_time(424_242);
         *PROBED.lock().unwrap() = None;
         super::estop::RELEASE_PROBE.set(probe);
-        assert!(estop_release_if(ReleaseAuthority::for_test_arming(seen)));
+        assert!(estop_release_if(ReleaseAuthority::for_test_arming(seen)).cleared());
         super::estop::RELEASE_PROBE.clear_for_tests();
         azos_drv_sys::clint::clear_test_time();
         assert_eq!(*PROBED.lock().unwrap(), Some((true, 424_242)),
@@ -3465,15 +3466,16 @@ mod estop_release_race {
     #[test]
     fn a_release_does_not_clear_a_latch_taken_after_it_was_checked() {
         let _g = super::flight_recorder::begin(0);
+        super::estop::test_reset_held();
         estop_release(ReleaseAuthority::for_test());
         estop_activate();
         let seen = arming_of(estop_state());
         let racer = std::thread::spawn(estop_activate);
         racer.join().unwrap();
-        assert!(!estop_release_if(ReleaseAuthority::for_test_arming(seen)), "the release cleared a newer latch");
+        assert!(!estop_release_if(ReleaseAuthority::for_test_arming(seen)).cleared(), "the release cleared a newer latch");
         assert!(estop_is_active(), "the latch taken inside the verify window was lost");
         let now = arming_of(estop_state());
-        assert!(estop_release_if(ReleaseAuthority::for_test_arming(now)), "a release of the current arming works");
+        assert!(estop_release_if(ReleaseAuthority::for_test_arming(now)).cleared(), "a release of the current arming works");
         assert!(!estop_is_active());
     }
 }

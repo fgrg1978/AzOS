@@ -303,6 +303,7 @@ pub(crate) mod tests {
         cpu_for_test(None);
         crate::providers::clear_for_tests();
         crate::estop::estop_release(crate::estop::ReleaseAuthority::for_test());
+        crate::estop::test_reset_held();
         // No device is held in its safe state by an earlier test.
         crate::safe_state::clear_holds_for_test();
         logger_set_rt_probe(rt_no);

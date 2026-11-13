@@ -87,6 +87,8 @@ irreversible-no-wait-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/estop.rs.
 estop-held-per-tick-canary = []
 estop-restop-no-bump-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/estop.rs.
+estop-release-past-held-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

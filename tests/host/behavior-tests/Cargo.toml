@@ -124,6 +124,8 @@ handoff-disarm-canary = []
 default = ["geofence", "rc-input"]
 geofence = []
 rc-input = []
+# Pulled in by #[path] from crates/core/actuation/src/estop.rs.
+estop-release-past-held-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

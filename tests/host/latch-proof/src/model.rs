@@ -57,7 +57,7 @@ pub fn step(op: Op) {
         }
         Op::ReleaseIf { arming, race } => {
             RACE.store(race, Ordering::SeqCst);
-            let cleared = estop_release_if(ReleaseAuthority::for_test_arming(arming));
+            let cleared = estop_release_if(ReleaseAuthority::for_test_arming(arming)).cleared();
             let after = estop_state();
             RACE.store(false, Ordering::SeqCst);
             // A number no arming has is refused before the release reaches the write.
@@ -134,7 +134,7 @@ pub fn warrant_releases_only_its_arming(start_word: u64, arming: u64, nonce: u64
     let accepted = first.is_ok();
     if let Ok(authority) = first {
         let word = estop_state();
-        let cleared = crate::estop::estop_release_if(authority);
+        let cleared = crate::estop::estop_release_if(authority).cleared();
         let after = estop_state();
         let names_it = armed(word) && arming == counter(word);
         assert_eq!(cleared, names_it, "P4: a warrant released an arming it does not name");
@@ -163,6 +163,52 @@ pub fn one_nonce_buys_one_release(t1: ReleaseTarget, t2: ReleaseTarget, nonce: u
     let a = verify_operator_release_for(true, t1, nonce, sig).is_ok();
     let b = verify_operator_release_for(true, t2, nonce, sig).is_ok();
     assert!(!(a && b), "P4: one nonce released twice");
+}
+
+use crate::estop::{Held, Release};
+
+/// Every held source's condition set as `held` says (one or none).
+fn assert_held(held: Option<Held>) {
+    for h in Held::ALL {
+        let _ = h.fires(held == Some(h));
+    }
+}
+
+/// P5: a release never leaves the latch clear while a held source asserts its
+/// condition. From `start_word`, with `held` asserted (or none), a warrant for
+/// `arming`: a release that names the current arming clears it with no held
+/// source, and with one takes the next arming instead (modulo 2^63) and leaves
+/// the latch armed; a release that names another arming changes nothing.
+pub fn release_past_a_held_source(start_word: u64, arming: u64, held: Option<Held>) -> Release {
+    proof_set_state(start_word);
+    assert_held(held);
+    let before = estop_state();
+    let r = estop_release_if(ReleaseAuthority::for_test_arming(arming));
+    let after = estop_state();
+    let names_it = armed(before) && arming == counter(before);
+    match (names_it, held) {
+        (false, _) => {
+            assert_eq!(r, Release::NotAtArming, "P5: a release of another arming did something");
+            assert_eq!(after, before, "P5: a release of another arming touched the latch word");
+        }
+        (true, None) => {
+            assert_eq!(r, Release::Cleared, "P5: a release of the current arming with no held source did not clear");
+            assert_eq!(after, before & !1);
+        }
+        (true, Some(h)) => {
+            assert_eq!(r, Release::Relatched(h), "P5: a release past a held source was not armed again");
+            assert!(armed(after), "P5: the latch read clear while a held source asserted its condition");
+            assert_eq!(counter(after), (counter(before) + 1) & ((1 << COUNTER_BITS) - 1),
+                       "P5: the release past a held source did not take the next arming");
+        }
+    }
+    #[cfg(kani)]
+    {
+        kani::cover!(matches!(r, Release::Relatched(_)), "a release past a held source armed the latch again");
+        kani::cover!(r == Release::Cleared, "a release with no held source cleared the latch");
+    }
+    assert_held(None);
+    r
 }
 
 /// A key is provisioned for the P4 runs (any non-zero key does: the signature

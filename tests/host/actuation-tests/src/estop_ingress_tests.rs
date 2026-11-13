@@ -856,7 +856,7 @@ mod restop {
         assert_eq!(recs.len(), 1);
         assert_eq!((recs[0].subject, recs[0].verdict, recs[0].n), (estop::ESTOP_ACTION_DEADMAN as u32, Verdict::Admit as u8,
                    [(second >> 1) as u64, 500, 0]));
-        assert!(!estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(first >> 1)),
+        assert!(!estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(first >> 1)).cleared(),
                 "a release prepared before the second stop does not clear the latch");
         assert!(estop::estop_is_active());
     }
@@ -956,7 +956,7 @@ mod held {
             }
             assert_eq!(arming(), a0 + 2, "{src:?}: cleared and asserted again, it arms once more");
             assert_eq!(restops_of(base, src), 2);
-            assert!(!estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(before >> 1)),
+            assert!(!estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(before >> 1)).cleared(),
                     "{src:?}: a release signed before the re-assertion is stale");
             assert!(estop::estop_is_active());
             assert_eq!(src.stop(false, 0), None);
@@ -973,6 +973,39 @@ mod held {
             assert_eq!(src.stop(true, 3), Some(true), "{src:?}: a release does not answer a condition that holds");
             assert_eq!(src.stop(true, 3), None);
             assert_eq!(src.stop(false, 0), None);
+        }
+    }
+
+    /// The one release rule does not answer a condition that still holds: a
+    /// release of the current arming while a held source asserts arms the
+    /// latch again at the next arming, in the same step, with a
+    /// `Rule::EstopRestop` record naming the source; the clear stamp stays.
+    /// Once the condition is clear, a warrant for the new arming releases.
+    /// Canary `estop-release-past-held-canary` (the release reads no held source).
+    #[test]
+    fn a_release_while_a_held_source_asserts_arms_the_latch_again() {
+        for src in Held::ALL {
+            let _g = crate::ext_conformance::fresh();
+            assert_eq!(src.stop(true, 9), Some(true), "{src:?}: the assertion latches");
+            let (a0, stamp, base) = (arming(), estop::estop_cleared_at(), azos_decision::total());
+            assert_eq!(estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(a0)),
+                       estop::Release::Relatched(src), "{src:?}: a release answered a condition that holds");
+            assert!(estop::estop_is_active());
+            assert_eq!(arming(), a0 + 1, "{src:?}: the release past the source takes the next arming");
+            assert_eq!(estop::estop_cleared_at(), stamp, "{src:?}: a release that did not clear stamped the clear");
+            let mut recs = Vec::new();
+            azos_decision::for_each(|r| {
+                if r.seq > base && r.rule == Rule::EstopRestop as u8 {
+                    recs.push((r.subject, r.n));
+                }
+            });
+            assert_eq!(recs, [(src.action() as u32, [a0 + 1, estop::RESTOP_REASON_RELEASE, 0])]);
+            assert_eq!(src.stop(true, 9), None, "{src:?}: its next pass does not stop again");
+            assert_eq!(src.stop(false, 0), None);
+            assert_eq!(estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(a0)),
+                       estop::Release::NotAtArming, "{src:?}: the warrant for the old arming is spent");
+            assert!(estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(a0 + 1)).cleared(),
+                    "{src:?}: the condition clear, a warrant for the new arming releases");
         }
     }
 

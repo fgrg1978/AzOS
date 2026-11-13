@@ -96,6 +96,25 @@ fn the_arming_counter_is_monotonic_modulo_2_63() {
     model::start(0);
 }
 
+#[test]
+fn a_release_never_clears_past_a_held_source() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut relatched, mut cleared) = (0, 0);
+    for &start in &STARTS {
+        for arming in [0u64, 1, model::counter(start), model::counter(start).wrapping_add(1), (1 << 63) - 1, 1 << 63] {
+            for held in core::iter::once(None).chain(estop::Held::ALL.map(Some)) {
+                match model::release_past_a_held_source(start, arming, held) {
+                    estop::Release::Relatched(_) => relatched += 1,
+                    estop::Release::Cleared => cleared += 1,
+                    estop::Release::NotAtArming => {}
+                }
+            }
+        }
+    }
+    assert!(relatched > 0 && cleared > 0, "the enumeration never reached both outcomes ({relatched}, {cleared})");
+    model::start(0);
+}
+
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[7u8; 32])
 }
