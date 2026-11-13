@@ -1391,12 +1391,15 @@ mod errors {
             EPERM => Refused, EPEERDIED => PeerDied, EREVOKED => Revoked, ENOSENDERS => NoSenders,
             EMSGFORM => Form, EDEADLINE => Deadline, EADMIT => Admission, ERTPROXY => RtProxy,
             ETIMEDOUT => Timeout, ECANCELED => Canceled, EBUSY => Busy, EAGAIN => Again,
-            EABIVERSION => Abi, EPURGED => Purged,
+            EABIVERSION => Abi, EPURGED => Purged, ENOENT => Over, ESRCH => NotHolder, EACCES => Denied,
         }));
-        add(family!(RingError { EPERM => Refused, EBUSY => Busy, EAGAIN => Again, EACCES => Denied, EIO => Io, }));
+        add(family!(RingError {
+            EPERM => Refused, EBUSY => Full, EAGAIN => Contained, EACCES => Denied, EIO => Io, EBADF => Closed,
+            EABIVERSION => Abi,
+        }));
         add(family!(PortError {
-            EPERM => Refused, EBUSY => Busy, EAGAIN => Empty, ETIMEDOUT => Timeout, EINTR => Interrupted,
-            ENOENT => NoSource,
+            EPERM => NotServer, EBUSY => Busy, EAGAIN => Contained, ENOENT => NoSource, EBADF => Closed,
+            ENODEV => NoDevice, EACCES => Denied,
         }));
         add(family!(DeviceError {
             EPERM => Refused, ENODEV => NoDevice, EBUSY => Taken, ENOENT => NotFound, ENOTOWNER => NotOwner,

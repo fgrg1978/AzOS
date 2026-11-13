@@ -39,6 +39,17 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Changed
 
+- `call_error`: the ring, port and IPC families name what their handlers
+  answer. `RingError`: `Busy` is `Full` (the completion queue had no room,
+  nothing ran), `Again` is `Contained`, `Closed` (`EBADF`) and `Abi`
+  (`EABIVERSION`, a ring page of another layout, decided in ring 3) are new.
+  `PortError`: `Refused` is `NotServer` (`EPERM`: a bind of an endpoint the
+  caller does not serve), `Empty` is `Contained`, `Closed` (`EBADF`),
+  `NoDevice` (`ENODEV`) and `Denied` (`EACCES`) are new, `Timeout` and
+  `Interrupted` are gone (a wait past its deadline answers 0, and no port
+  call answers `EINTR`). `IpcError`: `Over` (`-2`, the call is over) and
+  `NotHolder` (`-3`, not the holder of the reply warrant), the words the
+  replies and the delegation answer, and `Denied` (`EACCES`).
 - `call_error`: the families of the domain, time, scheduling, table and memory
   calls name what their handlers answer: `DomainError` (pledge, filter, exit
   counters, subreaper) is new; `Denied` (`EACCES`, the pledge refusal) joins

@@ -371,40 +371,58 @@ family! {
         Abi = EABIVERSION,
         /// A shared region named in the message lost its frames (`EPURGED`).
         Purged = EPURGED,
+        /// The call is over: answered, abandoned, or its record reused
+        /// (`-2`, which is `ENOENT`'s number).
+        Over = ENOENT,
+        /// The caller does not hold the call's reply warrant (`-3`, which is
+        /// `ESRCH`'s number).
+        NotHolder = ESRCH,
+        /// Not granted (`EACCES`).
+        Denied = EACCES,
     }
 }
 
 family! {
-    /// io_rings: setup, enter, register, destroy.
+    /// io_rings: setup, enter, destroy.
     RingError {
         /// Refused without a more specific word (`-1`).
         Refused = EPERM,
-        /// The ring is in use, or its completion queue is full (`EBUSY`).
-        Busy = EBUSY,
-        /// Nothing to complete yet (`EAGAIN`).
-        Again = EAGAIN,
+        /// The completion queue had no room for a pending entry: nothing ran;
+        /// take completions and enter again (`EBUSY`).
+        Full = EBUSY,
+        /// Degraded mode contains the call (`EAGAIN`).
+        Contained = EAGAIN,
         /// Not granted (`EACCES`).
         Denied = EACCES,
-        /// The device behind an entry failed (`EIO`).
+        /// The submission failed as a whole (`EIO`).
         Io = EIO,
+        /// The ring was already destroyed (`EBADF`).
+        Closed = EBADF,
+        /// The ring page carries another layout than the one this program was
+        /// built for (`EABIVERSION`; ring 3 decides it, the kernel never answers it).
+        Abi = EABIVERSION,
     }
 }
 
 family! {
-    /// Event ports: create, bind, wait.
+    /// Event ports: create, bind, unbind, poll, wait, destroy.
     PortError {
-        /// Refused without a more specific word (`-1`).
-        Refused = EPERM,
-        /// The port has waiters, or the source is bound elsewhere (`EBUSY`).
+        /// The caller does not serve the endpoint it bound (`EPERM`).
+        NotServer = EPERM,
+        /// The source reports to another port, or the scheduler refused to
+        /// block the wait (`EBUSY`).
         Busy = EBUSY,
-        /// No event is pending (`EAGAIN`).
-        Empty = EAGAIN,
-        /// The wait ran out (`ETIMEDOUT`).
-        Timeout = ETIMEDOUT,
-        /// A stop request ended the wait (`EINTR`).
-        Interrupted = EINTR,
-        /// No such source (`ENOENT`).
+        /// Degraded mode contains the call (`EAGAIN`; a poll with nothing
+        /// pending is not an error).
+        Contained = EAGAIN,
+        /// No source of that type was bound with the key (`ENOENT`).
         NoSource = ENOENT,
+        /// The port was destroyed (`EBADF`).
+        Closed = EBADF,
+        /// The interrupt controller cannot deliver the line (`ENODEV`).
+        NoDevice = ENODEV,
+        /// Not granted (`EACCES`).
+        Denied = EACCES,
     }
 }
 
