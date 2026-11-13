@@ -4,3 +4,9 @@
 # tree and names the test that must fail. Rows sharing an id apply together.
 # Snippets escape newline, tab and backslash as \n, \t, \\.
 # id	file	snippet	replacement	suite	test	args
+bytepipe-no-eof	crates/core/bytepipe/src/lib.rs	            if gone {	            if gone && false {	bytepipe-tests	eof_after_last_writer	-
+bytepipe-no-epipe	crates/core/bytepipe/src/lib.rs	            if self.readers() == 0 {	            if self.readers() == 0 && false {	bytepipe-tests	write_without_reader_broken	-
+bytepipe-split-atomic	crates/core/bytepipe/src/lib.rs	        let atomic = buf.len() <= PIPE_BUF;	        let atomic = buf.len() <= PIPE_BUF && false;	bytepipe-tests	blocked_atomic_write_stores_nothing	-
+bytepipe-block-nonblock	crates/core/bytepipe/src/lib.rs	            }\n            if nonblock {\n                return Err(PipeError::WouldBlock);	            }\n            if nonblock && false {\n                return Err(PipeError::WouldBlock);	bytepipe-tests	nonblocking_read_empty_would_block	-
+bytepipe-block-nonblock-write	crates/core/bytepipe/src/lib.rs	            }\n            if nonblock {\n                return if done > 0 { Ok(done) } else { Err(PipeError::WouldBlock) };	            }\n            if nonblock && false {\n                return if done > 0 { Ok(done) } else { Err(PipeError::WouldBlock) };	bytepipe-tests	nonblocking_write_full_writes_some	-
+bytepipe-no-lock-recovery	crates/core/bytepipe/src/lib.rs	        if owner == 0 || owner > MAX_OWNER {	        if owner == 0 || owner > MAX_OWNER || true {	bytepipe-tests	killed_writer_lock_recovered	-

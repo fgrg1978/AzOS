@@ -13971,16 +13971,12 @@ host_job host_canary_row "lx: server arguments canary (host)" compmgr-tests comp
 # POSIX pipe (azos_bytepipe): each canary breaks one of the four emulation
 # points, or the recovery of a lock a dying process owned, and requires exactly
 # its test to fail.
-host_job host_canary_row "pipe: no EOF canary" bytepipe-tests canary-no-eof \
-    eof_after_last_writer
-host_job host_canary_row "pipe: no EPIPE canary" bytepipe-tests canary-no-epipe \
-    write_without_reader_broken
-host_job host_canary_row "pipe: split atomic canary" bytepipe-tests canary-split-atomic \
-    blocked_atomic_write_stores_nothing
-host_job host_canary_row "pipe: blocking O_NONBLOCK canary" bytepipe-tests canary-block-nonblock \
-    nonblocking_read_empty_would_block
-host_job host_canary_row "pipe: no lock recovery canary" bytepipe-tests canary-no-lock-recovery \
-    killed_writer_lock_recovered
+host_job mutant_row "pipe: no EOF canary" bytepipe-no-eof
+host_job mutant_row "pipe: no EPIPE canary" bytepipe-no-epipe
+host_job mutant_row "pipe: split atomic canary" bytepipe-split-atomic
+host_job mutant_row "pipe: blocking O_NONBLOCK canary" bytepipe-block-nonblock
+host_job mutant_row "pipe: blocking O_NONBLOCK write canary" bytepipe-block-nonblock-write
+host_job mutant_row "pipe: no lock recovery canary" bytepipe-no-lock-recovery
 # USB host (azos_usb): each canary puts one xHCI/core bug back (a 64-bit DMA
 # address handed to a 32-bit controller, a ring cycle bit, an unplug that leaves
 # the device, a DWC3 gadget port driven as a host, ...) and requires exactly its

@@ -232,7 +232,7 @@ impl Header {
     /// call `wake` with the offset of each, for the sleepers on it. `owner` 0
     /// names nobody and opens nothing.
     pub fn recover_locks(&self, owner: u32, mut wake: impl FnMut(usize)) {
-        if owner == 0 || owner > MAX_OWNER || cfg!(feature = "canary-no-lock-recovery") {
+        if owner == 0 || owner > MAX_OWNER {
             return;
         }
         for off in [H_WLOCK, H_RLOCK] {
@@ -410,10 +410,10 @@ impl BytePipe {
             if let Some(n) = self.take(sys, buf) {
                 return Ok(n);
             }
-            if gone && !cfg!(feature = "canary-no-eof") {
+            if gone {
                 return Ok(0);
             }
-            if nonblock && !cfg!(feature = "canary-block-nonblock") {
+            if nonblock {
                 return Err(PipeError::WouldBlock);
             }
             self.ring.announce_consumer();
@@ -458,10 +458,10 @@ impl BytePipe {
         if buf.is_empty() {
             return Ok(0);
         }
-        let atomic = buf.len() <= PIPE_BUF && !cfg!(feature = "canary-split-atomic");
+        let atomic = buf.len() <= PIPE_BUF;
         let mut done = 0usize;
         loop {
-            if self.readers() == 0 && !cfg!(feature = "canary-no-epipe") {
+            if self.readers() == 0 {
                 return if done > 0 { Ok(done) } else { Err(PipeError::Broken) };
             }
             let ev = word(self.base, H_WR_EVENT).load(Ordering::Acquire);
@@ -473,7 +473,7 @@ impl BytePipe {
                 }
                 continue;
             }
-            if nonblock && !cfg!(feature = "canary-block-nonblock") {
+            if nonblock {
                 return if done > 0 { Ok(done) } else { Err(PipeError::WouldBlock) };
             }
             self.ring.announce_producer();

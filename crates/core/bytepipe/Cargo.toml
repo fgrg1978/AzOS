@@ -8,12 +8,3 @@ description = "The POSIX byte pipe over the azos_rings byte ring in a Cap<Shm> r
 
 [dependencies]
 azos_rings = { workspace = true }
-
-[features]
-# Canaries for tests/host/bytepipe-tests: each breaks one emulation point on
-# purpose so the test that guards it must go red. Never enabled in a build.
-canary-no-eof = []
-canary-no-epipe = []
-canary-split-atomic = []
-canary-block-nonblock = []
-canary-no-lock-recovery = []
