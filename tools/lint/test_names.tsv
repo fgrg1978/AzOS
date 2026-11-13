@@ -129,7 +129,6 @@ tests/host/behavior-tests/src/motor_stop_latch.rs	9
 tests/host/behavior-tests/src/operator_key_source.rs	3
 tests/host/behavior-tests/src/robot_sensor_tests.rs	3
 tests/host/behavior-tests/src/telemetry_ring.rs	5
-tests/host/bytepipe-tests/src/lib.rs	33
 tests/host/cam-ring-tests/src/pixel_tests.rs	5
 tests/host/cam-ring-tests/src/pool_tests.rs	19
 tests/host/cam-ring-tests/src/race_tests.rs	2

@@ -160,7 +160,7 @@ mod tests {
     // ------------------------------------------------------------ basics
 
     #[test]
-    fn bytes_come_out_in_order_across_the_wrap() {
+    fn bytes_in_order_across_wrap() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let mut out = vec![0u8; 4096];
@@ -202,7 +202,7 @@ mod tests {
     // ------------------------------------------------- point 1: EOF
 
     #[test]
-    fn eof_when_the_last_writer_closes() {
+    fn eof_after_last_writer() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         assert!(add_end(&p, End::Write), "a second writer: a fork's child");
@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn eof_comes_after_the_bytes_a_dying_writer_left() {
+    fn eof_after_dying_writer_bytes() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         assert_eq!(p.write(&*f, b"last words", false), Ok(10));
@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_asleep_is_woken_by_the_last_writer_closing() {
+    fn last_writer_close_wakes_reader() {
         let _w = wd();
         let (r, p, f) = mk(DEFAULT_CAP);
         let (p2, f2) = (p, f.clone());
@@ -250,7 +250,7 @@ mod tests {
     // ------------------------------------------------- point 2: BrokenPipe
 
     #[test]
-    fn write_with_no_reader_is_broken() {
+    fn write_without_reader_broken() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         drop_end(&p, &*f, End::Read);
@@ -261,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn a_writer_asleep_on_a_full_pipe_is_woken_by_the_last_reader_closing() {
+    fn last_reader_close_wakes_writer() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         assert_eq!(p.write(&*f, &vec![1u8; DEFAULT_CAP as usize], false), Ok(DEFAULT_CAP as usize));
@@ -275,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn a_large_write_that_loses_its_reader_reports_what_it_wrote() {
+    fn large_write_losing_reader_counts() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let big = vec![7u8; DEFAULT_CAP as usize * 2];
@@ -291,7 +291,7 @@ mod tests {
     // ------------------------------------------------- point 3: O_NONBLOCK
 
     #[test]
-    fn nonblocking_read_of_an_empty_pipe_would_block() {
+    fn nonblocking_read_empty_would_block() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         assert_eq!(read_in(p, &f, 4, true), Err(PipeError::WouldBlock));
@@ -301,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn nonblocking_write_to_a_full_pipe_writes_what_fits() {
+    fn nonblocking_write_full_writes_some() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let cap = DEFAULT_CAP as usize;
@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn has_room_follows_the_fill_of_the_ring() {
+    fn has_room_follows_fill() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let cap = DEFAULT_CAP as usize;
@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn nonblocking_atomic_write_that_does_not_fit_writes_nothing() {
+    fn nonblocking_atomic_writes_nothing() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let cap = DEFAULT_CAP as usize;
@@ -339,7 +339,7 @@ mod tests {
     // ------------------------------------------------- point 4: PIPE_BUF
 
     #[test]
-    fn atomic_writes_are_never_split_around_another_writers_bytes() {
+    fn atomic_writes_never_interleave() {
         let _w = wd();
         // Two writers, records of 3000 bytes (<= PIPE_BUF), a ring that holds
         // one record and a bit: every record has to wait for the reader, so
@@ -380,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_atomic_write_stores_nothing_while_it_waits_for_room() {
+    fn blocked_atomic_write_stores_nothing() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let cap = DEFAULT_CAP as usize;
@@ -405,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn a_write_larger_than_the_ring_completes_through_a_draining_reader() {
+    fn oversized_write_completes_while_draining() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let big: Vec<u8> = (0..100_000u32).map(|i| (i * 31) as u8).collect();
@@ -428,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn pipe_buf_is_what_the_old_kernel_pipe_promised() {
+    fn pipe_buf_matches_kernel_pipe() {
         let _w = wd();
         assert_eq!(PIPE_BUF, 4096);
         assert!(BytePipe::cap_for(256 + PIPE_BUF).is_some());
@@ -437,7 +437,7 @@ mod tests {
     // ------------------------------------------------- the doorbell
 
     #[test]
-    fn no_kernel_entry_while_the_ring_is_neither_empty_nor_full() {
+    fn partly_full_ring_skips_kernel() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let mut b = [0u8; 64];
@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_asleep_is_woken_by_a_write() {
+    fn write_wakes_sleeping_reader() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let (p2, f2) = (p, f.clone());
@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn many_round_trips_between_two_threads_lose_no_wakeup() {
+    fn round_trips_lose_no_wakeup() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let (p2, f2) = (p, f.clone());
@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_child_shares_the_ring_and_both_processes_hold_the_ends() {
+    fn fork_shares_ring_and_ends() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let mut parent = Proc { pipe: p, read_fds: 1, write_fds: 1 };
@@ -586,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_copies_private_memory_and_shares_the_pipe_region() {
+    fn fork_copies_private_shares_pipe() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let parent = Space { private: vec![1, 2, 3], shared: Some(p) };
@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parent_that_closes_first_does_not_end_the_childs_pipe() {
+    fn parent_close_keeps_child_pipe() {
         let _w = wd();
         // The ends are counted BEFORE the fork returns: the parent may close
         // its own the instant after, and the count never reads zero.
@@ -615,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_fork_gives_the_counts_back() {
+    fn failed_fork_returns_counts() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let parent = Proc { pipe: p, read_fds: 1, write_fds: 1 };
@@ -624,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn an_end_the_process_does_not_hold_is_not_counted_for_the_child() {
+    fn fork_skips_unheld_end() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         // A process that holds only the read end (it closed the write end).
@@ -636,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn dup_names_one_end_and_only_the_last_close_counts() {
+    fn dup_counts_only_last_close() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         let mut me = Proc { pipe: p, read_fds: 1, write_fds: 2 }; // `2>&1` onto the pipe
@@ -648,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn a_double_close_cannot_wrap_the_count() {
+    fn double_close_cannot_wrap() {
         let _w = wd();
         let (_r, p, f) = mk(DEFAULT_CAP);
         drop_end(&p, &*f, End::Write);
@@ -676,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn a_writer_killed_inside_the_lock_does_not_stall_the_others() {
+    fn killed_writer_lock_recovered() {
         let _w = wd();
         let (r, p, f) = mk(DEFAULT_CAP);
         // Process 7 died holding the writer lock.
@@ -697,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_killed_inside_the_lock_does_not_stall_the_others() {
+    fn killed_reader_lock_recovered() {
         let _w = wd();
         let (r, p, f) = mk(DEFAULT_CAP);
         p.write(&*f, b"kept", false).unwrap();
@@ -717,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_opens_only_the_locks_the_dead_process_owned() {
+    fn recovery_opens_only_dead_locks() {
         let _w = wd();
         let (r, p, f) = mk(DEFAULT_CAP);
         lock_word(&r, WLOCK).store(held_by(9), Ordering::SeqCst);
@@ -734,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_records_the_process_that_holds_it() {
+    fn lock_records_its_holder() {
         let _w = wd();
         let (r, p, f) = mk(DEFAULT_CAP);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -775,7 +775,7 @@ mod tests {
     // ------------------------------------------------- the header the kernel reads
 
     #[test]
-    fn the_kernels_view_needs_the_magic_and_alignment() {
+    fn kernel_view_needs_magic_alignment() {
         let _w = wd();
         let (r, p, _f) = mk(DEFAULT_CAP);
         // SAFETY: the region is live; a zeroed one is not a pipe.
@@ -790,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_the_last_end_wakes_once_and_never_below_zero() {
+    fn last_drop_wakes_once_saturates() {
         let _w = wd();
         let (_r, p, _f) = mk(DEFAULT_CAP);
         let mut rung = 0;
@@ -827,7 +827,7 @@ mod tests {
     /// as `frames[0] + off` (a flat view): the bytes land outside the pages
     /// and the frame checks fail.
     #[test]
-    fn a_scattered_region_carries_the_bytes_where_a_flat_one_would() {
+    fn scattered_region_carries_like_flat() {
         use azos_bytepipe::Scatter;
         let (_keep, addrs) = frames();
         let cap = BytePipe::cap_for(5 * 4096).unwrap();
@@ -859,7 +859,7 @@ mod tests {
     /// A region that is no pipe, or that is shorter than the geometry its
     /// header states, is refused by the scattered view as the flat one does.
     #[test]
-    fn a_scattered_view_refuses_what_a_flat_one_refuses() {
+    fn scattered_view_refuses_like_flat() {
         use azos_bytepipe::Scatter;
         let (_keep, addrs) = frames();
         let sc = Scatter::new(4096, &addrs).unwrap();

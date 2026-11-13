@@ -13972,15 +13972,15 @@ host_job host_canary_row "lx: server arguments canary (host)" compmgr-tests comp
 # points, or the recovery of a lock a dying process owned, and requires exactly
 # its test to fail.
 host_job host_canary_row "pipe: no EOF canary" bytepipe-tests canary-no-eof \
-    eof_when_the_last_writer_closes
+    eof_after_last_writer
 host_job host_canary_row "pipe: no EPIPE canary" bytepipe-tests canary-no-epipe \
-    write_with_no_reader_is_broken
+    write_without_reader_broken
 host_job host_canary_row "pipe: split atomic canary" bytepipe-tests canary-split-atomic \
-    a_blocked_atomic_write_stores_nothing_while_it_waits_for_room
+    blocked_atomic_write_stores_nothing
 host_job host_canary_row "pipe: blocking O_NONBLOCK canary" bytepipe-tests canary-block-nonblock \
-    nonblocking_read_of_an_empty_pipe_would_block
+    nonblocking_read_empty_would_block
 host_job host_canary_row "pipe: no lock recovery canary" bytepipe-tests canary-no-lock-recovery \
-    a_writer_killed_inside_the_lock_does_not_stall_the_others
+    killed_writer_lock_recovered
 # USB host (azos_usb): each canary puts one xHCI/core bug back (a 64-bit DMA
 # address handed to a 32-bit controller, a ring cycle bit, an unplug that leaves
 # the device, a DWC3 gadget port driven as a host, ...) and requires exactly its
