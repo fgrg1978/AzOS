@@ -495,8 +495,9 @@ mod dma {
         let (anon, ..) = object(1, 0);
         assert_eq!(op(dev, DEVICE_DMA_MAP, anon, DMA_BIDIRECTIONAL).0, Errno::EINVAL.to_syscall_ret(), "an Anon object");
         assert_eq!(crate::ipc_handlers::sys_shm_release_typed(anon), 0);
-        let (obj, idx, _) = object(2, SHM_KIND_CONTIG);
+        let (obj, idx, r) = object(2, SHM_KIND_CONTIG);
         OBJ.store(idx, Ordering::SeqCst);
+        let first = azos_ipc::memobj::memobj_page_phys_ref(r, 0).unwrap().unwrap() as u64;
         assert_eq!(op(dev, DEVICE_DMA_MAP, obj, 7).0, Errno::EINVAL.to_syscall_ret(), "an unknown direction");
         let ro = device(m.rtc, CapPerms::READ);
         assert_eq!(op(ro, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, Errno::ECAPPERMS.to_syscall_ret(), "a READ-only device");
@@ -506,7 +507,7 @@ mod dma {
 
         let (rc, regs) = op(dev, DEVICE_DMA_MAP, obj, DMA_BIDIRECTIONAL);
         assert_eq!(rc, 0);
-        assert_eq!(regs[0] & BUS_OFFSET, BUS_OFFSET, "the reply is the domain's bus address");
+        assert_eq!(regs[0], first + BUS_OFFSET, "the reply is the domain's bus address");
         assert_eq!(regs[1], 2 * azos_arch::PAGE_SIZE as u64, "and the object's length");
         assert_eq!(regs[2], 1, "and the domain's coherence");
         assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_BIDIRECTIONAL).0, Errno::EBUSY.to_syscall_ret(), "bound twice");

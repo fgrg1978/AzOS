@@ -15,7 +15,7 @@ use azos_devif::frame::{self, FrameBuf, Meta};
 use azos_decision::{Rule, Verdict};
 use azos_devif::{outcome, Cap as WireCap, Frame, Out};
 use azos_topology::EffectKind;
-use azos_ipc::memobj::{memobj_create_cap, memobj_with_span_ref, MemPerms, MemSpec};
+use azos_ipc::memobj::{memobj_create_cap, MemPerms, MemSpec};
 use crate::frame_host::{Lender, Server, BYTES, LEND_TRIES, LINK, POOL, RING3_READERS};
 use crate::khost::Caller;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -79,36 +79,34 @@ impl Task {
         azos_ipc::cap_store::read_table(self.tid, |t| t.peek_raw(CapHandle(cap))).flatten().expect("in the table").2
     }
 
-    fn get(&self, cap: u32, len: usize) -> Vec<u8> {
-        let mut out = vec![0u8; len];
-        let ok = memobj_with_span_ref(self.region(cap), len, |base| {
-            // SAFETY: `base` addresses `len` bytes of the object, held under the table's lock.
-            unsafe { core::ptr::copy_nonoverlapping(base as *const u8, out.as_mut_ptr(), len) }
-        });
-        assert_eq!(ok.unwrap(), Some(()));
-        out
-    }
-
-    /// The first `len` bytes of the buffer, page by page (its frames may be in any order).
-    fn get_by_pages(&self, cap: u32, len: usize) -> Vec<u8> {
+    /// The direct-map address and length of each page that holds the first
+    /// `len` bytes of the buffer. An anonymous object's frames are not
+    /// contiguous, so its bytes are reached page by page.
+    fn pages(&self, cap: u32, len: usize) -> Vec<(usize, usize)> {
         let page = azos_arch::PAGE_SIZE;
         let r = self.region(cap);
+        (0..len.div_ceil(page))
+            .map(|k| {
+                let pa = azos_ipc::memobj::memobj_page_phys_ref(r, k).unwrap().unwrap();
+                (azos_mm::addr::phys_to_virt(pa), page.min(len - k * page))
+            })
+            .collect()
+    }
+
+    fn get(&self, cap: u32, len: usize) -> Vec<u8> {
         let mut out = Vec::new();
-        for k in 0..len.div_ceil(page) {
-            let pa = azos_ipc::memobj::memobj_page_phys_ref(r, k).unwrap().unwrap();
-            let va = azos_mm::addr::phys_to_virt(pa) as *const u8;
-            // SAFETY: the page of an object this task holds, in the direct map.
-            out.extend_from_slice(unsafe { core::slice::from_raw_parts(va, page.min(len - k * page)) });
+        for (va, n) in self.pages(cap, len) {
+            // SAFETY: a page of an object this task holds, in the direct map.
+            out.extend_from_slice(unsafe { core::slice::from_raw_parts(va as *const u8, n) });
         }
         out
     }
 
     fn put(&self, cap: u32, byte: u8) {
-        let ok = memobj_with_span_ref(self.region(cap), BYTES, |base| {
+        for (va, n) in self.pages(cap, BYTES) {
             // SAFETY: as in `get`.
-            unsafe { core::ptr::write_bytes(base as *mut u8, byte, BYTES) }
-        });
-        assert_eq!(ok.unwrap(), Some(()));
+            unsafe { core::ptr::write_bytes(va as *mut u8, byte, n) }
+        }
     }
 }
 
@@ -183,7 +181,7 @@ fn a_frame_goes_page_by_page_into_scattered_frames_with_the_table_free() {
     commit(0x61, 9_000, 3, FrameInfo::JPEG);
     assert!(t.next(b).is_ok());
     assert!(crate::khost::COPY_WITH_TABLE_FREE.load(std::sync::atomic::Ordering::SeqCst), "the copy held the region table");
-    assert_eq!(t.get_by_pages(b, 9_000), pattern(0x61, 9_000));
+    assert_eq!(t.get(b, 9_000), pattern(0x61, 9_000));
 }
 
 /// **A buffer that cannot take the frame takes no frame.** A buffer below the
