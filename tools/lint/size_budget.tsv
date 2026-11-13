@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	3002096
-aarch64-microvm	.rodata	372096
-aarch64-microvm	.data	501320
+aarch64-microvm	.text	3019392
+aarch64-microvm	.rodata	372384
+aarch64-microvm	.data	502344
 aarch64-microvm	.bss	1079344
-aarch64-microvm	reason	rebase over main: f/ring3-rpc-pkg-fixes
-riscv64-qemu	.text	3005184
+aarch64-microvm	reason	rebase over main: f/p4-domain-cap
+riscv64-qemu	.text	3018728
 riscv64-qemu	.rodata	508472
-riscv64-qemu	.data	526192
+riscv64-qemu	.data	527216
 riscv64-qemu	.bss	2289896
-riscv64-qemu	reason	rebase over main: f/ring3-ssh-fixes
-x86_64-microvm	.text	2854745
+riscv64-qemu	reason	rebase over main: f/p4-domain-cap
+x86_64-microvm	.text	2870361
 x86_64-microvm	.rodata	184528
-x86_64-microvm	.data	666272
+x86_64-microvm	.data	667424
 x86_64-microvm	.bss	1065552
-x86_64-microvm	reason	rebase over main: f/ring3-rpc-pkg-fixes
+x86_64-microvm	reason	rebase over main: f/p4-domain-cap
