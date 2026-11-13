@@ -207,7 +207,9 @@
 //! # Operations
 //!
 //! * create: [`memobj_create_spec`] (ring 3: Anon, or Contig for memory a device
-//!   reads or writes), [`memobj_create_kernel`] (Contig, kernel-owned);
+//!   reads or writes), [`memobj_create_kernel`] (Contig, kernel-owned), and
+//!   [`memobj_create_kernel_view`] (a kernel object over some of another's
+//!   pages, so a part of a kernel region can be granted alone);
 //! * map and unmap: the mapping a task made is recorded per holder
 //!   ([`MemHolder::map_va`]); the access it was allowed is recorded with it, so
 //!   a map never gives more than the capability had ([`memobj_resolve_map`]);
@@ -1275,6 +1277,31 @@ pub fn memobj_create_kernel(page_count: usize, spec: &MemSpec) -> Option<(u32, u
     // page is its base.
     let base = MEMOBJS.lock()[LAYOUT.idx(r) as usize].frame(0)?;
     Some((r, base))
+}
+
+/// A second kernel object over pages `first..first + count` of kernel object
+/// `r` (one of [`memobj_create_kernel`]), with access `perms`: the same
+/// frames, so what the kernel writes through the direct map shows in both,
+/// and a holder of the view maps those pages and no other. `None` unless `r`
+/// is a live kernel-owned Contig object holding the whole range.
+///
+/// Neither object is ever released (the kernel holds their one owner
+/// reference), so the frames both name are never freed by either; the view
+/// takes no frame and charges nobody.
+pub fn memobj_create_kernel_view(r: u32, first: usize, count: usize, perms: MemPerms) -> Option<u32> {
+    let mut pages = [0usize; MAX_MEMOBJ_PAGES];
+    {
+        let regions = MEMOBJS.lock();
+        let o = &regions[live_index(&regions, r).ok()?];
+        let kernels = o.owner_task == MEMOBJ_KERNEL_OWNER || cfg!(feature = "memobj-kernel-view-any-owner-canary");
+        if !kernels || o.kind != MemKind::Contig || count == 0 || first.checked_add(count)? > o.page_count {
+            return None;
+        }
+        for (k, p) in pages.iter_mut().enumerate().take(count) {
+            *p = o.frame(first + k)?;
+        }
+    }
+    claim_slot(MEMOBJ_KERNEL_OWNER, &pages[..count], &MemSpec::contig(perms, false), charge_key_of(MEMOBJ_KERNEL_OWNER))
 }
 
 /// Would `owner_task` get a slot right now: under its quota, and a free slot
@@ -6212,6 +6239,38 @@ mod tests {
         assert_eq!(memobj_create_spec(A, 1, &vol_contig), Err(MemObjError::BadArg), "only Anon memory is purgeable");
         assert_eq!(memobj_create_spec(A, 1, &MemSpec::anon(MemPerms::ReadOnly).with_attrs(0x80)), Err(MemObjError::BadArg));
         assert_eq!(azos_mm::shim_pages_in_use(), before, "a refusal takes no frame");
+    }
+
+    /// **A kernel view names some of a kernel object's frames and no other.**
+    /// The view of a kernel object's last two pages is those two frames, in
+    /// order, read-only, kernel-owned and charged to nobody, and takes no
+    /// frame; a range past the object, an empty one, a task's object and a
+    /// stale reference make none.
+    ///
+    /// **Canary** `memobj-kernel-view-any-owner-canary`: a task's object gets
+    /// a view, which its owner's release would free under the view.
+    #[test]
+    fn a_kernel_view_is_some_of_a_kernel_objects_frames() {
+        let _g = setup();
+        azos_sched::shim_set_current(A, 0x1000);
+        let (kr, base) = memobj_create_kernel(4, &MemSpec::contig(MemPerms::ReadOnly, false)).expect("kernel object");
+        let before = azos_mm::shim_pages_in_use();
+        let v = memobj_create_kernel_view(kr, 2, 2, MemPerms::ReadOnly).expect("a view of the last two pages");
+        assert_eq!(azos_mm::shim_pages_in_use(), before, "the view takes no frame");
+        let d = memobj_describe_ref(v).unwrap();
+        assert_eq!((d.kind, d.perms, d.page_count, d.owner_task, d.charge_key, d.cow_shared), (MemKind::Contig, MemPerms::ReadOnly, 2, MEMOBJ_KERNEL_OWNER, 0, 0));
+        let page = azos_arch::PAGE_SIZE;
+        for i in 0..2 {
+            assert_eq!(memobj_page_phys_ref(v, i), Ok(Some(base + (2 + i) * page)), "page {i} is the object's page {}", 2 + i);
+        }
+        assert_ne!(v, kr, "an object of its own");
+        assert!(memobj_create_kernel_view(kr, 3, 2, MemPerms::ReadOnly).is_none(), "past the object");
+        assert!(memobj_create_kernel_view(kr, 1, 0, MemPerms::ReadOnly).is_none(), "no page");
+        assert!(memobj_create_kernel_view(kr, usize::MAX, 2, MemPerms::ReadOnly).is_none(), "a range that wraps");
+        let task_cap = memobj_create_cap(A, 1, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a task's contiguous object");
+        let task_obj = cap_store::get(A, task_cap, CapPerms::READ).unwrap();
+        assert!(memobj_create_kernel_view(task_obj, 0, 1, MemPerms::ReadOnly).is_none(), "a task's object");
+        assert!(memobj_create_kernel_view(LAYOUT.pack(LAYOUT.idx(kr), LAYOUT.gen(kr) + 1), 0, 1, MemPerms::ReadOnly).is_none(), "a stale reference");
     }
 
     /// **`ATTR_NO_KERNEL_MAP`: the kernel does not read the object.**
