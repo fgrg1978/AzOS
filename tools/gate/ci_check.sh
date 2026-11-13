@@ -14079,6 +14079,16 @@ host_job host_canary_row "audit: unknown class dropped canary" audit-tests canar
     a_later_minor_is_read_and_its_additions_kept
 host_job host_canary_row "audit: unknown trust claim canary" audit-tests canary-trust-claim-skipped \
     an_unknown_trust_claim_is_refused_not_skipped
+# The reference auditor's sink (userspace/services/audref/src/sink.rs), its
+# files read by the forensic verifier: into logd's files, a restart that
+# reads the ring afresh, a lap the ring does not report, each turn exactly
+# their test red.
+host_job host_canary_row "audref: logd's files canary" audit-tests audref-shares-klog-files-canary \
+    the_auditors_files_verify_whole_against_the_tpm
+host_job host_canary_row "audref: resume afresh canary" audit-tests audref-resume-fresh-canary \
+    a_restart_writes_no_record_twice_and_skips_none
+host_job host_canary_row "audref: lap unreported canary" audit-tests canary-no-overrun \
+    a_lapped_auditor_says_which_records_and_the_verifier_reports_them_missing
 # POSIX pipe (azos_bytepipe): each canary breaks one of the four emulation
 # points, or the recovery of a lock a dying process owned, and requires exactly
 # its test to fail.
@@ -16453,6 +16463,50 @@ if [ -z "$sg_bad" ]; then
     ok
 else
     bad; echo "      $sg_bad"; { echo "$sg_d"; echo "$sg_p"; } | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'
+fi
+fi; ci_row_end
+
+# The auditor contract (Kconfig AUDITOR) and its reference auditor
+# (AUDITOR_REF), with SEC_LOG on, the options on and off: topology-tests
+# `auditor_tests` (the role holds klog.sec alone, a row without it does not;
+# the keys need format 9 and the option; AUDREF.ELF's row is the role and its
+# grant, or absent), pkg-tests `auditor::` (a certified vendor's auditor row
+# is admitted, an uncertified one refused) and decisions-tests `segment_`
+# with DECISD_SEAL_MARK off (the segment exists for the auditors alone).
+# Canaries, on: auditor-role-any-row-canary and pkg-auditor-ceiling-canary.
+if ci_row_begin "auditor(role)"; then
+printf "  %-26s" "auditor(role)..."
+au_bad=""; mkdir -p "$CI_LOG_DIR"
+for au_mode in on off; do
+    au_cfg="$CI_LOG_DIR/auditor-$au_mode.config"
+    cp "${KCONFIG_CONFIG:-$REPO_ROOT/.config}" "$au_cfg" 2>/dev/null
+    printf 'CONFIG_KLOG=y\nCONFIG_SEC_LOG=y\n# CONFIG_DECISD_SEAL_MARK is not set\n' >>"$au_cfg"
+    if [ "$au_mode" = on ]; then printf 'CONFIG_AUDITOR=y\nCONFIG_AUDITOR_REF=y\n' >>"$au_cfg"; else printf '# CONFIG_AUDITOR is not set\n' >>"$au_cfg"; fi
+    if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$au_cfg" python3 -m olddefconfig >/dev/null 2>&1) || ! grep -q '^CONFIG_SEC_LOG=y$' "$au_cfg"; then
+        au_bad="$au_bad $au_mode:olddefconfig lost SEC_LOG"; continue
+    fi
+    au_want=0; [ "$au_mode" = on ] && au_want=1
+    if [ "$(grep -c '^CONFIG_USERSPACE_AUDREF=y$' "$au_cfg")" != "$au_want" ]; then
+        au_bad="$au_bad $au_mode:USERSPACE_AUDREF is not $au_mode"; continue
+    fi
+    au_t="$AZOS_OUT/target/host-canary/auditor-$au_mode"
+    au_p=$(cd "${REPO_ROOT}/tests/host/topology-tests" && KCONFIG_CONFIG="$au_cfg" CARGO_TARGET_DIR="$au_t-topo" "$CARGO" test --release -- auditor_tests:: 2>&1)
+    echo "$au_p" | qgrep -qE "^test result: ok\. 3 passed" || au_bad="$au_bad $au_mode:topology"
+    au_k=$(cd "${REPO_ROOT}/tests/host/pkg-tests" && KCONFIG_CONFIG="$au_cfg" CARGO_TARGET_DIR="$au_t-pkg" "$CARGO" test --release -- auditor:: 2>&1)
+    echo "$au_k" | qgrep -qE "^test result: ok\. 2 passed" || au_bad="$au_bad $au_mode:package"
+    au_d=$(cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$au_cfg" CARGO_TARGET_DIR="$au_t-dec" "$CARGO" test --release --features seclog -- segment_ 2>&1)
+    echo "$au_d" | qgrep -qE "^test result: ok\. 1 passed" || au_bad="$au_bad $au_mode:segment"
+    if [ "$au_mode" = on ]; then
+        au_c=$(cd "${REPO_ROOT}/tests/host/topology-tests" && KCONFIG_CONFIG="$au_cfg" CARGO_TARGET_DIR="$au_t-topo" "$CARGO" test --release --features auditor-role-any-row-canary -- the_auditor_role_holds_the_security_ring_alone 2>&1)
+        echo "$au_c" | qgrep -qE "^test result: FAILED\. 0 passed; 1 failed" || au_bad="$au_bad on:the any-row canary stayed green"
+        au_c=$(cd "${REPO_ROOT}/tests/host/pkg-tests" && KCONFIG_CONFIG="$au_cfg" CARGO_TARGET_DIR="$au_t-pkg" "$CARGO" test --release --features pkg-auditor-ceiling-canary -- a_certified_vendors_auditor_row_is_admitted_and_no_other 2>&1)
+        echo "$au_c" | qgrep -qE "^test result: FAILED\. 0 passed; 1 failed" || au_bad="$au_bad on:the ceiling canary stayed green"
+    fi
+done
+if [ -z "$au_bad" ]; then
+    ok
+else
+    bad; echo "      $au_bad"; { echo "$au_p"; echo "$au_k"; echo "$au_d"; } | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'
 fi
 fi; ci_row_end
 

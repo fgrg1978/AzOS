@@ -430,7 +430,7 @@ fn mapped(r: azos_records::record::Region) -> azos_audit::Reader {
     azos_audit::Reader::open(&r).expect("the region's security ring, of this format")
 }
 
-/// **The security ring alone** (Kconfig `DECISD_SEAL_MARK`, what `klog.sec`
+/// **The security ring alone** (Kconfig `DECISD_SEAL_MARK` or `AUDITOR`, what `klog.sec`
 /// grants): the region's last pages, page-aligned, open as a region of that
 /// one ring, and what the producers write into the whole region shows there,
 /// enough to mark a refused capture sealed. Off: the region keeps its packed
@@ -446,6 +446,7 @@ fn segment_the_security_ring_alone_marks_a_sealed_decision() {
     clock();
     assert!(azos_records::SECURITY, "run with SEC_LOG on");
     let page = azos_records::PAGE_BYTES;
+    assert_eq!(azos_records::SECURITY_SEGMENT, azos_limits::DECISD_SEAL_MARK || azos_limits::AUDITOR, "a segment for each reader of it");
     let (base, bytes) = attached();
     // SAFETY: the region `attached` leaked, readable for `bytes`.
     let whole = unsafe { azos_records::record::Region::open(base as *const u8, bytes) }.expect("the whole region");
