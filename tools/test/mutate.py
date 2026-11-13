@@ -480,7 +480,12 @@ def cargo_feature_edit(text, names):
         else:
             para.append((ln, False))
     flush()
-    return "\n".join(out), removed
+    return drop_empty_features("\n".join(out)), removed
+
+
+def drop_empty_features(text):
+    """`text` without a `[features]` table left holding nothing."""
+    return re.sub(r"\n*^\[features\][ \t]*\n(?:[ \t]*\n)*(?=\[|\Z)", "\n", text, flags=re.M).rstrip("\n") + "\n"
 
 
 def mutant_id(crate_dir, f):
@@ -654,7 +659,10 @@ def self_test():
             ct = fh.read()
         expect("features dropped %r" % ct, "canary" not in ct.lower() and "std = []" in ct)
         with open(os.path.join(root, "tests/host/pipe-tests/Cargo.toml")) as fh:
-            expect("forwards dropped", "canary" not in fh.read())
+            st = fh.read()
+        expect("forwards dropped %r" % st, "canary" not in st and "[features]" not in st and st.endswith('"pipe-tests"\n'))
+        expect("a kept table kept", drop_empty_features("[features]\nx = []\n\n[deps]\n") == "[features]\nx = []\n\n[deps]\n")
+        expect("an empty middle table dropped", drop_empty_features("[a]\n\n[features]\n\n[b]\nc = 1\n") == "[a]\n[b]\nc = 1\n")
         with open(os.path.join(root, "tools/gate/ci_check.sh")) as fh:
             g = fh.read()
         expect("gate rows %r" % g, g == 'host_job mutant_row "pipe: eof canary" pipe-no-eof\n'
