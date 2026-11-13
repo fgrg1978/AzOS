@@ -431,26 +431,54 @@ mod tests {
     }
 
     /// The sealed log's reader of a durable receipt (`azos_seclog::receipt`)
-    /// reads what `compact_base` writes, saturated numbers included, and
-    /// matches it to the event it was written for and to no other.
+    /// reads what `ProvenanceRecord::to_compact` writes, every number whole and
+    /// the id's high half included, and matches it to the event it was written
+    /// for and to no other.
     ///
-    /// **Canary.** Change a width in `Receipt::is_of` (or the layout in
-    /// `Receipt::from_payload`): red.
+    /// **Canary.** Change a width or an offset in `Receipt::from_parts`, or drop
+    /// a field from `Receipt::is_of`: red.
     #[test]
     fn a_receipt_matches_the_sealed_event_it_was_written_for() {
-        use azos_seclog::receipt::{Receipt, Seal, BASE_CODE, BASE_LEN};
+        use azos_seclog::receipt::{Receipt, Seal, BASE_CODE, BASE_LEN, EXT_CODE, VERSION};
         use azos_seclog::{Class, Event};
-        assert_eq!((BASE_CODE, BASE_LEN), (azos_decision::COMPACT_BASE_CODE, azos_decision::COMPACT_BYTES));
+        assert_eq!(
+            (BASE_CODE, EXT_CODE, VERSION, BASE_LEN),
+            (azos_decision::COMPACT_BASE_CODE, azos_decision::COMPACT_EXT_CODE, azos_decision::COMPACT_VERSION, azos_decision::COMPACT_BYTES)
+        );
         let n = [u64::MAX, 7, 0x12_3456_789A_BCDE];
-        let e = Event { id: 1, subject: 77, rule: Rule::EstopRelease as u8, verdict: Verdict::Refuse as u8, class: Class::Safety, n, image_hash_prefix: 0, topology_row_id: 0 };
-        let p = azos_decision::compact_base(e.rule, e.verdict, e.subject, e.n);
-        let r = Receipt::from_payload(&p).expect("a receipt");
-        assert_eq!(r.seal(&[e]), Seal::Chained);
-        for other in [Event { subject: 78, ..e }, Event { verdict: Verdict::Admit as u8, ..e }, Event { rule: Rule::SafeState as u8, ..e }, Event { n: [u64::MAX, 8, n[2]], ..e }, Event { n: [u64::MAX, 7, n[2] + 1], ..e }] {
+        let e = Event { id: 0x5_0000_0009, subject: 77, rule: Rule::EstopRelease as u8, verdict: Verdict::Refuse as u8, class: Class::Safety, n, image_hash_prefix: 0x1122_3344_5566_7788, topology_row_id: 4 };
+        let mut p = azos_decision::ProvenanceRecord::new(e.rule, e.verdict, e.subject, e.n);
+        (p.seq, p.image_hash_prefix, p.topology_row_id, p.session_id, p.clock_ns) = (e.id, e.image_hash_prefix, 5, 3, 1234);
+        let c = p.to_compact();
+        let parts: Vec<&[u8]> = c.as_slice().iter().rev().map(|x| &x[..]).collect();
+        let r = Receipt::from_parts(&parts).expect("a receipt");
+        assert_eq!(r.seal(&[e]), Seal::Chained, "the topology row is not compared");
+        for other in [
+            Event { subject: 78, ..e },
+            Event { verdict: Verdict::Admit as u8, ..e },
+            Event { rule: Rule::SafeState as u8, ..e },
+            Event { n: [u64::MAX - 1, 7, n[2]], ..e },
+            Event { n: [u64::MAX, 8, n[2]], ..e },
+            Event { n: [u64::MAX, 7, n[2] + (1 << 40)], ..e },
+            Event { id: 0x6_0000_0009, ..e },
+            Event { image_hash_prefix: 0x1122_3344_5566_7789, ..e },
+        ] {
             assert_eq!(r.seal(&[other]), Seal::Unverified, "{other:?}");
         }
         assert_eq!(r.seal(&[]), Seal::Unverified);
-        assert_eq!(Receipt::from_payload(&azos_decision::compact_ext(e.rule, e.verdict, e.subject, 1, 2)), None);
+        let n = parts.len();
+        assert_eq!(Receipt::from_parts(&parts[..n - 1]), None, "no head");
+        assert_eq!(Receipt::from_parts(&parts[1..]), Some(Receipt { image_hash_prefix: 0, ..r }), "the image part is optional");
+        assert_eq!(Receipt::from_parts(&parts[2..]), None, "a required part is missing");
+        let mut twice = parts.clone();
+        twice.push(parts[0]);
+        assert_eq!(Receipt::from_parts(&twice), None, "a part twice");
+        let mut q = p;
+        q.seq += 1;
+        let other = q.to_compact();
+        let mut mixed = parts.clone();
+        mixed[0] = &other.as_slice()[4][..];
+        assert_eq!(Receipt::from_parts(&mixed), None, "a part of another receipt");
     }
 
     /// A package refusal recorded with its origin keeps the package's id

@@ -221,13 +221,24 @@ pub const RECORDER_HEADER: usize = 16;
 pub const RECORDER_RECORD: usize = 32;
 const RECORDER_PAYLOAD: usize = 12;
 
-/// The receipts a recorder file (`/LOG/LOGnnnnn.BIN`) holds.
+/// The receipts a recorder file (`/LOG/LOGnnnnn.BIN`) holds, in the order of
+/// their heads. A part joins the latest head of its receipt that lacks it, so
+/// the records that landed between the parts change nothing and the ids a new
+/// boot claims again do not mix two receipts; a head whose parts are missing is
+/// no receipt.
 pub fn recorder_receipts(file: &[u8]) -> Vec<Receipt> {
-    file.get(RECORDER_HEADER..)
-        .unwrap_or_default()
-        .chunks_exact(RECORDER_RECORD)
-        .filter_map(|r| Receipt::from_payload(&r[RECORDER_PAYLOAD..]))
-        .collect()
+    let mut groups: Vec<(receipt::Key, u8, Vec<&[u8]>)> = Vec::new();
+    for r in file.get(RECORDER_HEADER..).unwrap_or_default().chunks_exact(RECORDER_RECORD) {
+        let p = &r[RECORDER_PAYLOAD..];
+        let Some((key, part)) = receipt::part_of(p) else { continue };
+        if part == 0 {
+            groups.push((key, 1, vec![p]));
+        } else if let Some(g) = groups.iter_mut().rev().find(|g| g.0 == key && g.1 & 1 << part == 0) {
+            g.1 |= 1 << part;
+            g.2.push(p);
+        }
+    }
+    groups.iter().filter_map(|g| Receipt::from_parts(&g.2)).collect()
 }
 
 /// Each receipt against the export's chain.
@@ -241,7 +252,7 @@ pub fn render_receipts(checked: &[(Receipt, receipt::Seal)]) -> String {
     let mut o = String::new();
     let bad: Vec<_> = checked.iter().filter(|c| c.1 == receipt::Seal::Unverified).collect();
     for (x, _) in &bad {
-        let _ = writeln!(o, "unverified receipt: rule {} verdict {} subject {} numbers {:?}: no sealed record says it", x.rule, x.verdict, x.subject, x.n);
+        let _ = writeln!(o, "unverified receipt: id {} rule {} verdict {} subject {} numbers {:?}: no sealed record says it", x.id, x.rule, x.verdict, x.subject, x.n);
     }
     let _ = writeln!(o, "receipts {}: {} chained, {} unverified", checked.len(), checked.len() - bad.len(), bad.len());
     o

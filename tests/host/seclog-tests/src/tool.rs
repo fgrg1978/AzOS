@@ -317,15 +317,28 @@ fn recorder(payloads: &[[u8; 20]]) -> Vec<u8> {
     f
 }
 
-/// A receipt of rule 4, verdict 3, subject `subject`, numbers 1 2 3.
-fn receipt(subject: u32) -> [u8; 20] {
-    let mut p = [0u8; 20];
-    (p[0], p[1], p[2]) = (azos_seclog::receipt::BASE_CODE, 4, 3);
-    p[4..8].copy_from_slice(&subject.to_le_bytes());
-    p[8..12].copy_from_slice(&1u32.to_le_bytes());
-    p[12..16].copy_from_slice(&2u32.to_le_bytes());
-    p[16..20].copy_from_slice(&3u32.to_le_bytes());
-    p
+/// The parts of the receipt of `Boot::event(_, subject)`: head, numbers 2 and 3,
+/// the clock with the id's high half, the image.
+fn receipt(subject: u32) -> Vec<[u8; 20]> {
+    use azos_seclog::receipt::{BASE_CODE, EXT_CODE, VERSION};
+    let id = subject as u64 + 100;
+    let part = |code: u8, n: u8, at8: u64, at16: u32| {
+        let mut p = [0u8; 20];
+        (p[0], p[1], p[2], p[3]) = (code, 4, 3, VERSION << 4 | n);
+        p[4..8].copy_from_slice(&(id as u32).to_le_bytes());
+        p[8..16].copy_from_slice(&at8.to_le_bytes());
+        p[16..20].copy_from_slice(&at16.to_le_bytes());
+        p
+    };
+    let mut head = part(BASE_CODE, 0, 0, 0);
+    head[8..12].copy_from_slice(&subject.to_le_bytes());
+    head[12..20].copy_from_slice(&1u64.to_le_bytes());
+    vec![head, part(EXT_CODE, 1, 2, 0), part(EXT_CODE, 2, 3, 0), part(EXT_CODE, 3, 0, (id >> 32) as u32), part(EXT_CODE, 4, 0xabcd, 0)]
+}
+
+/// Two receipts' parts as a recorder may hold them, one after the other's.
+fn interleaved(a: &[[u8; 20]], b: &[[u8; 20]]) -> Vec<[u8; 20]> {
+    a.iter().zip(b).flat_map(|(x, y)| [*x, *y]).collect()
 }
 
 /// A receipt the chain holds is chained; one a volume writer appended, with
@@ -338,8 +351,8 @@ fn tool_a_receipt_the_chain_lacks_is_marked_unverified() {
     b.event(Class::Safety, 7);
     b.seal();
     let r = verify(&[file(1, &b.lines())], &Options::default());
-    let recs = seclog_verify::recorder_receipts(&recorder(&[receipt(7), receipt(99), [0x1C; 20]]));
-    assert_eq!(recs.len(), 2, "a payload that is no receipt is not one");
+    let recs = seclog_verify::recorder_receipts(&recorder(&[interleaved(&receipt(7), &receipt(99)), vec![[0x1C; 20]], receipt(5)[1..].to_vec()].concat()));
+    assert_eq!(recs.len(), 2, "a payload that is no receipt, and parts with no head, are not one");
     let checked = seclog_verify::check_receipts(&r, &recs);
     assert_eq!(checked.iter().map(|c| c.1).collect::<Vec<_>>(), vec![azos_seclog::receipt::Seal::Chained, azos_seclog::receipt::Seal::Unverified]);
     let text = seclog_verify::render_receipts(&checked);
@@ -350,6 +363,6 @@ fn tool_a_receipt_the_chain_lacks_is_marked_unverified() {
 #[test]
 fn tool_without_a_chain_every_receipt_is_unverified() {
     let r = verify(&[file(1, &[])], &Options::default());
-    let recs = seclog_verify::recorder_receipts(&recorder(&[receipt(7)]));
+    let recs = seclog_verify::recorder_receipts(&recorder(&receipt(7)));
     assert_eq!(seclog_verify::check_receipts(&r, &recs)[0].1, azos_seclog::receipt::Seal::Unverified);
 }
