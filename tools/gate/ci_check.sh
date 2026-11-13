@@ -31741,6 +31741,13 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
     # runtime canary `thermal-class` (the runtime reads a constant, not the zone's
     # sensor instance of the sensor class, which is where the fake temperature is
     # read from) -> throttle FAIL.
+    # With `fan-tach` (Kconfig FAN, FAN_TACH) the fixture also has a fan on a
+    # simulated PWM channel and GPIO pins, claimed (kernel/src/boot/fan.rs):
+    #   fan      — off and cut when cool, full duty past its active trip, a
+    #              `fan-stall` with the level cautious when no tachometer pulse
+    #              comes for FAN_STALL_MS, `fan-spin` once pulses come, cut
+    #              again when cool. Runtime canary `fan-spin` (every tachometer
+    #              reads as turning) -> fan FAIL.
     thermal_row() { # thermal_row <label> <isa: rv|arm> <features> <expect: PASS|throttle|floor> [kernel command line]
         local label="$1" isa="$2" feats="$3" expect="$4" app="${5:-}"
         if [ "$isa" = rv ]; then kbuild "$feats" || return; fi
@@ -31781,9 +31788,10 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
         if ! grep -aq '^\[THERMAL\] done' "$clean"; then
             bad; echo "      no [THERMAL] done line within the timeout — log kept: $log"; return
         fi
-        local c
+        local c checks="governor throttle degrade floor recover"
+        case "$feats" in *fan*) checks="$checks fan" ;; esac
         if [ "$expect" = PASS ]; then
-            for c in governor throttle degrade floor recover; do
+            for c in $checks; do
                 if ! grep -aq "^\[THERMAL\] $c PASS " "$clean"; then
                     bad; grep -a "^\[THERMAL\] $c " "$clean" | sed 's/^/      /'
                     echo "      log kept: $log"; return
@@ -31796,7 +31804,7 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
                 fi
             done
             ok
-            for c in governor throttle degrade floor recover; do
+            for c in $checks; do
                 grep -a "^\[THERMAL\] $c " "$clean" | sed 's/^\[THERMAL\] /      /'
             done
             rm -f "$log" "$clean"
@@ -31817,6 +31825,8 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
         par_row thermal_row "thermal: $th_name tick canary" "$th_isa" "qemu,thermal-tick-canary" throttle
         par_row thermal_row "thermal: $th_name class canary" "$th_isa" "qemu,thermal-smoke" throttle "canary=thermal-class"
         par_row thermal_row "thermal: $th_name floor canary" "$th_isa" "qemu,thermal-floor-canary" floor
+        par_row thermal_row "thermal: $th_name fan" "$th_isa" "qemu,thermal-smoke,fan,fan-tach" PASS
+        par_row thermal_row "thermal: $th_name fan canary" "$th_isa" "qemu,thermal-smoke,fan,fan-tach" fan "canary=fan-spin"
     done
 
     # ── VA: the vDSO page is never writable, both ISAs ───────────

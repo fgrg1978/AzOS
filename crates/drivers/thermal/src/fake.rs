@@ -12,11 +12,15 @@
 //!   asked for.
 //! * [`fixture`] — the zone a machine with no device tree has: passive, hot
 //!   and critical trips, the passive one capping every domain of the model,
-//!   polled every [`POLL_MS`].
+//!   polled every [`POLL_MS`]; with `fan`, also an active trip that runs one
+//!   fan ([`FAN_MDEG`], a switched supply and a tachometer), which the kernel
+//!   wires to a simulated PWM channel and GPIO pins.
 
 use azos_energy::model::{EnergyModel, Opp, MAX_DOMAINS};
 use azos_energy::opp::{ActuateError, OppActuator};
 use azos_energy::thermal::{CoolingMap, Thermal, Trip, TripKind, Zone};
+#[cfg(feature = "fan")]
+use azos_energy::{fan::FanSpec, thermal::FanMap};
 
 use crate::sensor::{SensorBank, SensorError};
 
@@ -32,6 +36,15 @@ pub const PASSIVE_HYST_MDEG: u32 = 2_000;
 pub const HOT_HYST_MDEG: u32 = 3_000;
 /// Polling delay of the fixture zone, idle and passive alike.
 pub const POLL_MS: u32 = 20;
+/// Active trip: the fixture's fan turns (feature `fan`).
+#[cfg(feature = "fan")]
+pub const FAN_MDEG: i32 = 55_000;
+/// Hysteresis of the active trip.
+#[cfg(feature = "fan")]
+pub const FAN_HYST_MDEG: u32 = 2_000;
+/// The fan's duty table: off, half, full.
+#[cfg(feature = "fan")]
+pub const FAN_LEVELS: [u8; 3] = [0, 128, 255];
 
 /// The temperature sensor of a machine that has none.
 pub struct FakeSensor(fn() -> i32);
@@ -96,6 +109,13 @@ pub fn fixture(model: &EnergyModel) -> Thermal {
             .expect("fixture: a map per domain fits a zone");
     }
     let mut t = Thermal::new();
+    #[cfg(feature = "fan")]
+    {
+        let fan = t.push_fan(FanSpec::new(&FAN_LEVELS, 2, true).expect("fixture: a rising table")).expect("fixture: one fan fits");
+        let trip = z.push_trip(Trip { temp_mdeg: FAN_MDEG, hyst_mdeg: FAN_HYST_MDEG, kind: TripKind::Active })
+            .expect("fixture: trips fit a zone");
+        z.push_fan_map(FanMap { trip, fan, min_state: 1, max_state: 2 }, t.fans()).expect("fixture: the fan map fits");
+    }
     t.push_zone(z).expect("fixture: one zone fits");
     t
 }

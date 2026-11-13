@@ -18,6 +18,10 @@
 //! do (a duty with no channel, a supply cut with no switch), never a silent
 //! success, and a fan with no counted tachometer is never read as stalled.
 
+// The QEMU gate row wires its fan by hand (`BoardFans::with`): the tree's
+// path is not taken there.
+#![cfg_attr(feature = "thermal-smoke", allow(dead_code))]
+
 use azos_drv_sys::kprintln;
 use azos_energy::fan::{FanOut, DUTY_FULL, MAX_FANS};
 use azos_energy::opp::ActuateError;
@@ -216,6 +220,11 @@ impl FanActuator for BoardFans {
     #[cfg(feature = "fan-tach")]
     fn tach_pulses(&mut self, fan: u8) -> Option<u32> {
         let pin = self.fans.get(fan as usize).copied().flatten()?.tach?;
-        azos_drv_gpio::gpio::gpio_count_take(pin)
+        let pulses = azos_drv_gpio::gpio::gpio_count_take(pin)?;
+        // Runtime canary `fan-spin`: a fan that never stops turning.
+        if canary!("fan-spin") {
+            return Some(pulses.max(100));
+        }
+        Some(pulses)
     }
 }

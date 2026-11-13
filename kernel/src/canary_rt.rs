@@ -44,6 +44,9 @@ pub(crate) const NAMES: &[&str] = &[
     // the server's module list is the test leaf alone (gate rows `lx: unlisted
     // module refused`).
     "lx-skel-xz-absent",
+    // boot/fan.rs `tach_pulses`: every fan's tachometer reads as spinning,
+    // whatever its line did (gate rows `thermal: ... fan canary`).
+    "fan-spin",
     // boot/early.rs: no task stack gets its guard page
     // (ktest `sched_stack_guards_unmapped`).
     "stack-guard-skip",

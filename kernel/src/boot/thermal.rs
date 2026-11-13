@@ -195,6 +195,7 @@ type Fans = super::fan::BoardFans;
 type Fans = ();
 
 #[cfg(feature = "fan")]
+#[cfg_attr(feature = "thermal-smoke", allow(dead_code))]
 const NO_FANS: Fans = super::fan::BoardFans::NONE;
 #[cfg(not(feature = "fan"))]
 const NO_FANS: Fans = ();
@@ -560,7 +561,14 @@ pub(crate) fn install(dtb_ptr: usize) {
         let rt = Runtime::new(azos_thermal::fake::fixture(model));
         let sensor = ClassSensors { base: register_temperatures(&[&FAKE_SENSOR]).unwrap_or(NO_INSTANCE) };
         let board = Board::Fake(Joined { sensor, actuator: azos_thermal::fake::FakeBoard::new() });
-        publish(rt, board, NO_FANS, "fixture zone, scripted temperature");
+        #[cfg(feature = "fan")]
+        let fans = {
+            use crate::smokes::thermal_smoke::{FAN_CH, FAN_SUPPLY_PIN, FAN_TACH_PIN};
+            super::fan::BoardFans::with(&[super::fan::Wired { ch: FAN_CH, supply: Some((FAN_SUPPLY_PIN, true)), tach: Some(FAN_TACH_PIN) }])
+        };
+        #[cfg(not(feature = "fan"))]
+        let fans = NO_FANS;
+        publish(rt, board, fans, "fixture zone, scripted temperature");
     }
     // arch-only: x86_64 has no device tree; its zone comes from Kconfig.
     #[cfg(all(not(feature = "thermal-smoke"), target_arch = "x86_64"))]
