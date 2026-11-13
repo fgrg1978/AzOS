@@ -41,15 +41,27 @@
 
 use crate::{
     futex_wait_addr, futex_wake_addr, getpid, invoke_abi::{SHM_END_READ, SHM_END_WRITE}, shm_acquire_typed, shm_create_typed, shm_end_drop_typed,
-    shm_map_typed, shm_release_typed, E_BADF, E_INTR, E_INVAL, E_PIPE, FUTEX_ETIMEDOUT, PAGE_SIZE,
+    shm_map_typed, shm_release_typed, PAGE_SIZE,
     RING_WAIT_NS, SHM_INFO_BYTES, SHM_RW,
 };
 pub use azos_bytepipe::End;
 use azos_bytepipe::{BytePipe, PipeError, Slept, Sys, HEADER_BYTES};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-const E_AGAIN: isize = azos_abi::error::Status::Again.to_syscall_ret() as isize;
-const E_MFILE: isize = azos_abi::error::Status::TableFull.to_syscall_ret() as isize;
+use azos_abi::error::Status;
+
+/// The negative word of `s`, as the pipe calls answer it.
+const fn word(s: Status) -> isize {
+    s.to_syscall_ret() as isize
+}
+
+const AGAIN: isize = word(Status::Again);
+const TABLE_FULL: isize = word(Status::TableFull);
+const BAD_HANDLE: isize = word(Status::BadHandle);
+const INTERRUPTED: isize = word(Status::Interrupted);
+const INVALID: isize = word(Status::Invalid);
+const BROKEN_PIPE: isize = word(Status::BrokenPipe);
+const TIMED_OUT: isize = word(Status::TimedOut);
 
 /// Pipes (regions) a process holds at once: the shm mappings a task may have.
 pub const MAX_PIPES: usize = 8;
@@ -89,8 +101,8 @@ impl Sys for Bell {
     fn wait(&self, addr: usize, expected: u32) -> Slept {
         // The backstop the rings use: a wake that never comes costs a second.
         match futex_wait_addr(addr, expected, RING_WAIT_NS) {
-            E_INTR => Slept::Interrupted,
-            FUTEX_ETIMEDOUT => Slept::Again,
+            INTERRUPTED => Slept::Interrupted,
+            TIMED_OUT => Slept::Again,
             _ => Slept::Again,
         }
     }
@@ -148,10 +160,10 @@ fn region_pages() -> usize {
 }
 
 /// Make a pipe: a region, mapped and started, with this process holding both
-/// ends. `[read, write]` tokens, or a negative errno.
+/// ends. `[read, write]` tokens, or a negative status.
 pub fn create() -> Result<[u32; 2], isize> {
     let Some(i) = with(|t| t.iter().position(|r| !r.used).inspect(|&i| t[i].used = true)) else {
-        return Err(E_MFILE);
+        return Err(TABLE_FULL);
     };
     let fail = |e: isize| {
         with(|t| t[i] = FREE);
@@ -170,13 +182,13 @@ pub fn create() -> Result<[u32; 2], isize> {
     }
     let Some(ring) = BytePipe::cap_for(pages * PAGE_SIZE) else {
         let _ = shm_release_typed(cap);
-        return fail(E_INVAL);
+        return fail(INVALID);
     };
     // SAFETY: a fresh region this process just mapped, `pages` pages long, at
     // an address the kernel aligned to a page; nobody else holds it yet.
     let Some(pipe) = (unsafe { BytePipe::init(va as usize, ring) }) else {
         let _ = shm_release_typed(cap);
-        return fail(E_INVAL);
+        return fail(INVALID);
     };
     with(|t| t[i] = Rec { used: true, cap, pipe: Some(pipe), open: [true; 2], nonblock: [false; 2] });
     Ok([token(i, End::Read), token(i, End::Write)])
@@ -253,9 +265,9 @@ fn lookup(tok: u32) -> Option<(BytePipe, End, bool)> {
 
 fn status(e: PipeError) -> isize {
     match e {
-        PipeError::WouldBlock => E_AGAIN,
-        PipeError::Broken => E_PIPE,
-        PipeError::Interrupted => E_INTR,
+        PipeError::WouldBlock => AGAIN,
+        PipeError::Broken => BROKEN_PIPE,
+        PipeError::Interrupted => INTERRUPTED,
     }
 }
 
@@ -267,11 +279,11 @@ pub fn read(tok: u32, buf: &mut [u8]) -> isize {
             Ok(n) => n as isize,
             Err(e) => status(e),
         },
-        _ => E_BADF,
+        _ => BAD_HANDLE,
     }
 }
 
-/// Write to the write end `tok`: bytes written, or a negative errno
+/// Write to the write end `tok`: bytes written, or a negative status
 /// (`BrokenPipe` when no reader is left: the caller raises its alert).
 pub fn write(tok: u32, buf: &[u8]) -> isize {
     match lookup(tok) {
@@ -279,7 +291,7 @@ pub fn write(tok: u32, buf: &[u8]) -> isize {
             Ok(n) => n as isize,
             Err(e) => status(e),
         },
-        _ => E_BADF,
+        _ => BAD_HANDLE,
     }
 }
 
@@ -307,7 +319,7 @@ pub fn ready(tok: u32) -> Option<Ready> {
 /// Set `O_NONBLOCK` on the description `tok` names.
 pub fn set_nonblock(tok: u32, on: bool) -> isize {
     if !is_token(tok) {
-        return E_BADF;
+        return BAD_HANDLE;
     }
     let (i, end) = parts(tok);
     with(|t| {
@@ -315,7 +327,7 @@ pub fn set_nonblock(tok: u32, on: bool) -> isize {
             t[i].nonblock[slot(end)] = on;
             0
         } else {
-            E_BADF
+            BAD_HANDLE
         }
     })
 }
@@ -330,7 +342,7 @@ pub fn end_of(tok: u32) -> Option<End> {
 /// writers), and the region is released when the process holds neither end.
 pub fn close(tok: u32) -> isize {
     if !is_token(tok) {
-        return E_BADF;
+        return BAD_HANDLE;
     }
     let (i, end) = parts(tok);
     let got = with(|t| {
@@ -347,7 +359,7 @@ pub fn close(tok: u32) -> isize {
         }
         Some((cap, gone))
     });
-    let Some((cap, gone)) = got else { return E_BADF };
+    let Some((cap, gone)) = got else { return BAD_HANDLE };
     // The kernel counts the ends: it drops this process's hold on `end` and
     // wakes the peers when it was the last.
     let _ = shm_end_drop_typed(cap, if end == End::Write { SHM_END_WRITE } else { SHM_END_READ });
@@ -361,7 +373,7 @@ pub fn close(tok: u32) -> isize {
 /// capability goes in the list (the kernel derives a copy for the child and
 /// counts the end its fd position names) and this process keeps its own end.
 pub fn region_of(tok: u32) -> Result<(u32, End), isize> {
-    let Some((_, end, _)) = lookup(tok) else { return Err(E_BADF) };
+    let Some((_, end, _)) = lookup(tok) else { return Err(BAD_HANDLE) };
     let (i, _) = parts(tok);
     Ok((with(|t| t[i].cap), end))
 }
