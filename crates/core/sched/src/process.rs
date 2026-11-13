@@ -2478,7 +2478,7 @@ fn fork_hooked_inner(
 /// wakes. `before_release(child)` runs before it can run (the Linux clone's
 /// `CLONE_PARENT_SETTID` store); `false` stops it at birth.
 ///
-/// Returns the new TID, `Again` (11) when the group, the group table or the
+/// Returns the new TID, `Again` when the group, the group table or the
 /// task pool is full or the group is ending, `-1` for a caller with no user
 /// address space.
 pub fn thread_create_impl(

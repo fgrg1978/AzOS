@@ -112,3 +112,32 @@ fn native_and_linux_forks_share_the_one_claim() {
         assert!(!src.contains("try_task_create"), "{who} creates no child of its own");
     }
 }
+
+/// A Linux `futex` answers what the native futex answered only through the
+/// status table: each native call's word goes through `futex_answer`
+/// (`lx::errno_from_native`), never back to the program as it is. Canary (by
+/// hand): unwrap any one of them and this is red.
+#[test]
+fn every_native_futex_answer_reaches_linux_through_the_table() {
+    let linux = include_str!("../../../../crates/core/syscall/src/linux.rs");
+    let answer = code(&body(linux, "fn futex_answer("));
+    assert!(answer.contains("lx::errno_from_native(r,"), "futex_answer is the table's translation");
+    let futex = code(&body(linux, "fn sys_futex("));
+    for call in [
+        "azos_sched::futex::wait(",
+        "azos_sched::futex::wait_requeue_pi(",
+        "azos_sched::futex::cmp_requeue_pi(",
+        "crate::vdso_notify::futex_pi(",
+        "crate::vdso_notify::wake_word(",
+    ] {
+        let mut seen = 0;
+        for (at, _) in futex.match_indices(call) {
+            assert!(futex[..at].ends_with("futex_answer("), "{call} answers Linux untranslated");
+            seen += 1;
+        }
+        assert!(seen > 0, "{call} moved out of sys_futex");
+    }
+    let prechecks = futex.matches("futex_precheck(uaddr,valasu32){returnfutex_answer(e);}").count();
+    assert_eq!(prechecks, futex.matches("futex_precheck(").count(), "a precheck refusal answers untranslated");
+    assert!(futex.contains("Err(e)=>futex_answer(e),"), "a requeue refusal answers untranslated");
+}
