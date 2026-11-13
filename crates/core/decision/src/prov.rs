@@ -113,7 +113,8 @@ pub struct ProvenanceRecord {
     /// for an admission how much worse they could have been (`crate::slack`).
     /// 0 with `slack_unit` 0: none. Written only with Kconfig
     /// `DECISION_SLACK`, and only on the durable path (the journal and the
-    /// sink's full form; neither the ring nor the compact receipt has room).
+    /// sink's full form). The ring and the compact receipt do not carry it: a
+    /// receipt keeps the numbers whole, so its slack is recomputed.
     pub slack: u64,
 }
 const _: () = assert!(core::mem::size_of::<ProvenanceRecord>() == SIZE);
@@ -242,7 +243,7 @@ impl ProvenanceRecord {
 
     /// The word form: `[rule | verdict << 8 | slack_unit << 16 | subject << 32,
     /// seq, clock_ns, n0, n1, n2, image_hash_prefix, topology_row_id | node_id << 32,
-    /// session_id, cap_slot lo, hi, parent_cap lo, hi]`.
+    /// session_id, cap_slot lo, hi, parent_cap lo, hi, slack]`.
     pub const fn to_words(&self) -> [u64; WORDS] {
         [
             self.rule as u64 | (self.verdict as u64) << 8 | (self.slack_unit as u64) << 16 | (self.subject as u64) << 32,
@@ -684,7 +685,7 @@ mod tests {
         assert_eq!(get32(&b, OFF_TOPOLOGY_ROW), 0x55);
         assert_eq!(get32(&b, OFF_NODE), 0x66);
         assert_eq!(get64(&b, OFF_SLACK), 0x1234_5678_9ABC);
-        assert_eq!(b[OFF_VERSION], FORMAT_VERSION);
+        assert_eq!(b[OFF_VERSION], FULL_VERSION);
         assert_eq!(b[OFF_SLACK_UNIT], 2);
         assert_eq!(get64(&b, OFF_IMAGE), 0x7777_8888_9999_AAAA);
         assert_eq!(get64(&b, OFF_SESSION), 0xBBBB);
