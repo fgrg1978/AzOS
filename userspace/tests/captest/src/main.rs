@@ -1191,7 +1191,6 @@ pub extern "C" fn _start() -> ! {
     #[cfg(not(target_arch = "x86_64"))]
     {
         const ACCESS_READ: u64 = CapPerms::READ.bits() as u64;
-        const ACCESS_RW: u64 = CapPerms::RW.bits() as u64;
         const E_INVAL: isize = -(sys::Status::Invalid as isize);
         // A refusal written at dispatch level, `dispatch.rs`'s `E_PERM`, not
         // the handlers' -99 this file calls `E_PERM`.
@@ -1202,11 +1201,13 @@ pub extern "C" fn _start() -> ! {
         report(b"devices/ lists the granted read-only device", ro.is_some(), ro.unwrap_or(0) as isize);
         report(b"devices/ lists the RTC", rw.is_some(), rw.unwrap_or(0) as isize);
         if let (Some(ro), Some(rw)) = (ro, rw) {
-            let va = sys::mmio_map(ro, ACCESS_READ);
+            let ro_dev = sys::device::open(ro as u32);
+            let rw_dev = sys::device::open(rw as u32);
+            let va = mmio_word(&ro_dev, CapPerms::READ);
             report(b"mmio_map(device, READ) [granted, read-only]", va > 0, va);
             expect_errno(b"mmio_map(device, READ|WRITE) [capability carries READ only]",
-                         sys::mmio_map(ro, ACCESS_RW), E_PERM_DISPATCH);
-            let va = sys::mmio_map(rw, ACCESS_READ);
+                         mmio_word(&ro_dev, CapPerms::RW), E_PERM_DISPATCH);
+            let va = mmio_word(&rw_dev, CapPerms::READ);
             report(b"mmio_map(RTC, READ) [granted READ|WRITE]", va > 0, va);
             if va > 0 {
                 // Offset 0x00: goldfish RTC's TIME_LOW (latches TIME_HIGH at
@@ -1224,12 +1225,12 @@ pub extern "C" fn _start() -> ! {
             // A device on the bus this program holds no capability for.
             if let Some(other) = device_handle_not(&[rtc::DEVICE, rtc::RO_DEVICE]) {
                 expect_errno(b"mmio_map(ungranted device, READ)",
-                             sys::mmio_map(other, ACCESS_READ), E_PERM_DISPATCH);
+                             mmio_map_raw(other, ACCESS_READ), E_PERM_DISPATCH);
             }
             // 4 GiB above a granted handle. The handle is range-checked
             // whole, so it cannot alias a smaller one.
             expect_errno(b"mmio_map(handle + 2^32, READ) [no alias]",
-                         sys::mmio_map(rw + (1 << 32), ACCESS_READ), E_INVAL);
+                         mmio_map_raw(rw + (1 << 32), ACCESS_READ), E_INVAL);
         }
     }
 
@@ -1449,6 +1450,43 @@ fn device_handle_not(except: &[&[u8]]) -> Option<u64> {
     find_device(&|id, st| st == b"unmatched" && !except.contains(&id))
 }
 
+/// A typed device's register window mapped with `access`, as a word: the
+/// address, or the negative status of the open or the map.
+#[cfg(not(target_arch = "x86_64"))]
+fn mmio_word(dev: &Result<sys::device::Device, sys::call_error::DeviceError>, access: CapPerms) -> isize {
+    match dev.as_ref().map_err(|e| *e).and_then(|d| sys::device::mmio_map(d, access)) {
+        Ok(va) => va.as_ptr() as isize,
+        Err(e) => -(e.code() as isize),
+    }
+}
+
+/// `DOMAIN_MMIO_MAP` on a bus handle no typed `Device` stands for (one this
+/// task holds no capability for, or a word past 32 bits): the kernel's
+/// refusal.
+#[cfg(not(target_arch = "x86_64"))]
+fn mmio_map_raw(handle: u64, access: u64) -> isize {
+    sys::invoke(azos_abi::invoke::DOMAIN_SELF.as_raw(), azos_abi::invoke::DOMAIN_MMIO_MAP, [handle, access, 0, 0]).0
+}
+
+/// A line's acknowledgement as the kernel's word: 0 live, 1 held, or the
+/// negative status.
+#[cfg(not(target_arch = "x86_64"))]
+fn ack_word(line: sys::CapRef<'_, sys::targets::Irq>) -> isize {
+    match sys::device::irq_ack(line) {
+        Ok(sys::device::Ack::Live) => 0,
+        Ok(sys::device::Ack::Held) => 1,
+        Err(e) => -(e.code() as isize),
+    }
+}
+
+/// A looked-up line's handle as a word, or the negative status.
+fn cap_word(c: &Result<sys::Cap<sys::targets::Irq>, sys::call_error::DeviceError>) -> isize {
+    match c {
+        Ok(c) => c.raw() as isize,
+        Err(e) => -(e.code() as isize),
+    }
+}
+
 #[cfg(not(target_arch = "x86_64"))]
 fn print_line_msg(msg: &[u8]) {
     Line::new().s(b"[CAPTEST] irq: line ").i(rtc::LINE as isize).s(msg).flush();
@@ -1469,32 +1507,31 @@ fn irq_section() {
 
 #[cfg(not(target_arch = "x86_64"))]
 fn irq_section() {
-    const ACCESS_RW: u64 = CapPerms::RW.bits() as u64;
     /// `PortEvent::source_type` of an IRQ.
     const SRC_IRQ: u8 = sys::PORT_EVENT_IRQ;
     let line = rtc::LINE;
     let want = Some((SRC_IRQ, line, IRQ_KEY));
 
-    let irq_cap = sys::cap_lookup(sys::ty::IRQ.raw(), line);
-    report(b"irq: cap_lookup(Irq, RTC line) [granted]", irq_cap > 0, irq_cap);
-    let va = match device_handle(rtc::DEVICE) {
-        Some(h) => sys::mmio_map(h, ACCESS_RW),
-        None => -1,
-    };
+    let irq_cap = sys::device::irq(line);
+    report(b"irq: cap_lookup(Irq, RTC line) [granted]", irq_cap.is_ok(), cap_word(&irq_cap));
+    let dev = device_handle(rtc::DEVICE).map(|h| sys::device::open(h as u32));
+    let va = dev.as_ref().map_or(-1, |d| mmio_word(d, CapPerms::RW));
     report(b"irq: mmio_map(RTC, READ|WRITE) [writable]", va > 0, va);
     let port = sys::port::create();
     report(b"irq: port_create_typed", port.is_ok(), port_rc(&port));
     let Ok(port) = port else { return };
-    if irq_cap <= 0 || va <= 0 {
+    let Ok(irq_cap) = irq_cap else { return };
+    if va <= 0 {
         return;
     }
+    let irq_line = irq_cap.as_ref();
     let va = va as usize;
     Line::new().s(b"[CAPTEST] irq: device ").s(rtc::NAME).s(b", line ").i(line as isize).flush();
     rtc::quiet(va);
 
     // Bound by an op of the line's own capability; the value is the CPU the
     // line was routed to.
-    let rc = sys::irq_bind(irq_cap as u32, port.raw(), IRQ_KEY, sys::DEVICE_IRQ_CPU_ANY);
+    let rc = sys::device::irq_bind(irq_line, port.as_ref(), IRQ_KEY, None).map_or_else(|e| -(e.code() as isize), |c| c as isize);
     report(b"irq: irq_bind(RTC line, port) -> CPU", rc >= 0, rc);
     if rc < 0 {
         return;
@@ -1517,7 +1554,7 @@ fn irq_section() {
 
     // 3. Quieten the device, then ACK: the kernel unmasks the line.
     rtc::clear(va);
-    let rc = sys::irq_ack(irq_cap as u32);
+    let rc = ack_word(irq_line);
     report(b"irq: irq_ack(RTC line) -> 0", rc == 0, rc);
 
     // 4. Second interrupt: arrives only if the ACK unmasked the line.
@@ -1529,11 +1566,11 @@ fn irq_section() {
     report(b"irq: second interrupt delivered after ACK",
            second == want, second.map(|e| e.1 as isize).unwrap_or(-1));
     rtc::clear(va);
-    let _ = sys::irq_ack(irq_cap as u32);
+    let _ = sys::device::irq_ack(irq_line);
     // A driving the device did while the line was masked is delivered on the
     // unmask (riscv64: the re-assert above). Drain it and ACK it.
     let _ = poll_event(&port, 50);
-    let _ = sys::irq_ack(irq_cap as u32);
+    let _ = sys::device::irq_ack(irq_line);
     rtc::quiet(va);
 
     // 5. An interrupt that arrives BEFORE anyone polls is queued on the port,
@@ -1547,7 +1584,7 @@ fn irq_section() {
     }
     report(b"irq: interrupt before the poll kept on the port", kept == want, kept.map(|e| e.1 as isize).unwrap_or(-1));
     rtc::quiet(va);
-    let _ = sys::irq_ack(irq_cap as u32);
+    let _ = sys::device::irq_ack(irq_line);
 
     // 6. The absent line.
     absent_line(&port);
@@ -1560,13 +1597,13 @@ fn irq_section() {
 /// bindings of the line are left after its undo (the row wants 0).
 fn absent_line(port: &sys::Cap<sys::targets::Port>) {
     const E_NODEV: isize = -(sys::Status::NoDevice as isize);
-    let absent_cap = sys::cap_lookup(sys::ty::IRQ.raw(), ABSENT_IRQ);
-    report(b"irq: cap_lookup(Irq, absent line) [granted]", absent_cap > 0, absent_cap);
-    if absent_cap <= 0 {
-        return;
-    }
+    let absent_cap = sys::device::irq(ABSENT_IRQ);
+    report(b"irq: cap_lookup(Irq, absent line) [granted]", absent_cap.is_ok(), cap_word(&absent_cap));
+    let Ok(absent_cap) = absent_cap else { return };
     expect_errno(b"irq: irq_bind(absent line) -> -ENODEV",
-                 sys::irq_bind(absent_cap as u32, port.raw(), IRQ_KEY, sys::DEVICE_IRQ_CPU_ANY), E_NODEV);
+                 sys::device::irq_bind(absent_cap.as_ref(), port.as_ref(), IRQ_KEY, None)
+                     .map_or_else(|e| -(e.code() as isize), |c| c as isize),
+                 E_NODEV);
 }
 
 /// A line inside the capability range that QEMU `virt`'s interrupt controller

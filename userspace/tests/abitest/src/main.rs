@@ -151,6 +151,11 @@ fn expect_eq(name: &[u8], rc: isize, want: isize) {
     report(name, rc == want, rc);
 }
 
+/// A device call's answer as the kernel's word: 0, or the negative status.
+fn word(r: Result<(), sys::call_error::DeviceError>) -> isize {
+    r.err().map_or(0, |e| -(e.code() as isize))
+}
+
 /// The kernel must return something strictly positive.
 fn expect_pos(name: &[u8], rc: isize) {
     report(name, rc > 0, rc);
@@ -1796,9 +1801,10 @@ fn check_ioports() {
     let forged = azos_abi::cap::CapHandle::pack(sys::ty::IOPORT, 0x3F, 0x1FF).as_raw();
     let has_ports = cfg!(target_arch = "x86_64");
     expect_eq(b"ioport: enable on a forged port handle [ENODEV without a port space]",
-              sys::ioport_enable(forged).err().unwrap_or(0), if has_ports { E_CAPSTALE } else { E_NODEV });
+              word(sys::device::ioport_enable(sys::CapRef::from_raw(forged).expect("an IOPORT word"))),
+              if has_ports { E_CAPSTALE } else { E_NODEV });
     expect_eq(b"ioport: open a range this row does not grant",
-              sys::ioport_open(0x80, 1).err().unwrap_or(0), E_NOENT);
+              word(sys::device::ioport_open(0x80, 1).map(drop)), E_NOENT);
     if !has_ports {
         return;
     }
@@ -3670,12 +3676,13 @@ fn check_inline_dispatch_arms_refuse() {
     // otherwise). The handle carries the line's type in its top six bits
     // (`CapHandle::KIND_SHIFT` = 26) and names a slot this image never granted.
     // The bind is a `PORT_BIND` on a port: a real one, so the refusal is the line's.
-    let forged_irq = (sys::ty::IRQ.raw() as u32) << 26 | 0x1FF;
-    expect_eq(b"irq_ack(forged Irq handle) -> ECAPSTALE", sys::irq_ack(forged_irq), -(sys::Status::CapStale as isize));
+    let Some(forged_irq) = sys::CapRef::from_raw((sys::ty::IRQ.raw() as u32) << 26 | 0x1FF) else { return };
+    expect_eq(b"irq_ack(forged Irq handle) -> ECAPSTALE",
+              word(sys::device::irq_ack(forged_irq).map(drop)), -(sys::Status::CapStale as isize));
     let port = sys::port::create();
     expect_eq(b"irq_bind(forged Irq handle) -> ECAPSTALE",
               match &port {
-                  Ok(p) => sys::irq_bind(forged_irq, p.raw(), 0, sys::DEVICE_IRQ_CPU_ANY),
+                  Ok(p) => word(sys::device::irq_bind(forged_irq, p.as_ref(), 0, None).map(drop)),
                   Err(e) => -(e.code() as isize),
               }, -(sys::Status::CapStale as isize));
     drop(port);

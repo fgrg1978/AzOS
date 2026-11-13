@@ -255,7 +255,7 @@ fn main() -> ! {
             match why {
                 queue::Unused::NotGranted => {}
                 queue::Unused::NoMemory => say(format_args!("[ptpd] no memory for the NIC queue's rings: UDP instead")),
-                queue::Unused::Refused(e) => say(format_args!("[ptpd] the kernel keeps the row's NIC queue (rc={}): UDP instead", e)),
+                queue::Unused::Refused(e) => say(format_args!("[ptpd] the kernel keeps the row's NIC queue (rc={}): UDP instead", -(e.code() as isize))),
             }
             let (event, general, identity) = open();
             say(format_args!("[ptpd] domain {}, IEEE 1588 over UDP", domain));

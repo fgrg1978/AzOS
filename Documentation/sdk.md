@@ -180,7 +180,7 @@ programs enter at `_azos_entry`, which aligns the stack and calls `_start`.
 | IPC | `invoke`, `invoke_desc`; the calls through endpoints are the typed `ipc` module's |
 | Files | `root_dir`, `open_at`, `open_root`, `read`, `write`, `file_read_typed`, `file_write_typed`, `stat`, `statfs`, `readdir`, `mkdir`, `unlink`, `rmdir`, `rename`, `truncate`, `fsync_typed`, `close`, `console_write`, `print`, `println` |
 | Sockets | `socket_typed`, `connect_typed`, `send_typed`, `recv_typed`, `bind_typed`, `listen_typed`, `accept_typed`, `sendto_typed`, `recvfrom_typed`, `mcast_join_typed`, `mcast_leave_typed` |
-| Devices | `mmio_map`, `irq_bind`, `irq_ack` |
+| Devices | the typed `device` module (below) |
 | Foreign ABI | `foreign_entry`, `foreign_resume`, `foreign_fork` (for a ring-3 runtime that hosts another system-call ABI) |
 
 Modules:
@@ -190,6 +190,7 @@ Modules:
 | `dev` | Clients of the interfaces the kernel hosts and of driver endpoints (`azos_devif`). `dev::lookup(key, badge)` finds the endpoint capability the task's row grants. `Ep` is the v2 call and `Regs` the register form (`SYS_IPC_CALL`, four words each way) for an interface declared `words = 4`. Helpers such as `entropy_read`, `link_statics_read` and `sensor_read` wrap one interface. |
 | `ring` | The io_ring: `setup`, `enter` and `destroy` are the traps; the `Ring`'s entry builders (`nop`, `timer`, `read`, `write`, `send`, `recv`, `block`, `register`, `call`) and `pop` work on the shared page and enter nothing, so every system call a program makes is a visible `sys::ring::NAME(..)` call. A `Cqe` carries its tag, its result as `Result<u32, IoError>` and its flags. |
 | `port` | Event ports: a `Cap<Port>` gathers calls, rings, timers, doorbells, a child Domain's end and memory pressure (`Source`); `wait` and `poll` answer `Option<Event>`. |
+| `device` | Devices, failures as `DeviceError`: `open` (a `Device`: the `Cap<Mmio>` of a bus device and the bus's handle) and `mmio_map`; `irq`, `irq_bind`, `irq_unbind`, `irq_ack` on a `Cap<Irq>` and a port; `dma_map` (a `DmaMapping` that borrows the device and the region and unmaps on drop) and `dma_unmap`; `ioport_open` (an `IoPorts`, closed on drop), `ioport_enable`, `ioport_close`; `nicq_attach` (a `NicRings` over two regions, detached on drop) and `nicq_kick`. |
 | `ipc` | Calls through endpoints: the register form (`call`, `accept`, `reply`, `reply_accept`) and the descriptor form (`call_msg`, `accept_msg`, `reply_msg`, `reply_delegate`), failures as `IpcError`. |
 | `pipe` | The process's half of a POSIX-style pipe: a `Cap<Shm>` region with a byte ring (`azos_bytepipe`), with the futex as the doorbell. |
 | `utest` | The test harness of user code (above). |

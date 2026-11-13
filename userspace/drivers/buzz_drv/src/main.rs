@@ -83,25 +83,25 @@ impl Pwm for EpPwm {
 
 /// The PC speaker's two port ranges, open to the calling thread.
 struct SpeakerPorts {
-    pit: sys::IoPorts,
-    gate: sys::IoPorts,
+    pit: sys::device::IoPorts,
+    gate: sys::device::IoPorts,
 }
 
 impl SpeakerPorts {
     /// Open both ranges to the calling thread: `None` when the row grants
     /// them not, or the ISA has no port space.
     fn open() -> Option<Self> {
-        let pit = sys::ioport_open(RANGE_PIT.0, RANGE_PIT.1).ok()?;
-        let gate = sys::ioport_open(RANGE_GATE.0, RANGE_GATE.1).ok()?;
+        let pit = sys::device::ioport_open(RANGE_PIT.0, RANGE_PIT.1).ok()?;
+        let gate = sys::device::ioport_open(RANGE_GATE.0, RANGE_GATE.1).ok()?;
         Some(SpeakerPorts { pit, gate })
     }
 
     /// Give both ranges up: the channel is the `Pwm` interface's after all.
     fn release(self) {
-        let _ = (sys::ioport_close(self.pit), sys::ioport_close(self.gate));
+        let _ = (sys::device::ioport_close(self.pit), sys::device::ioport_close(self.gate));
     }
 
-    fn range(&self, port: u16) -> &sys::IoPorts {
+    fn range(&self, port: u16) -> &sys::device::IoPorts {
         if port == PORT_GATE { &self.gate } else { &self.pit }
     }
 }

@@ -12,7 +12,6 @@
 //! the stamp on the receive ring before it returns, behind any frame that
 //! arrived meanwhile, which waits in [`Stash`] for the next drain.
 
-use azos_abi::cap::ty;
 use azos_abi::nic_queue::{self as nq, Desc};
 use azos_abi::syscall_nr::{SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG};
 use azos_libsys as sys;
@@ -72,7 +71,7 @@ enum Item {
 
 /// The attached queue.
 pub struct Queue {
-    cap: u32,
+    rings: sys::device::NicRings,
     rx: SpscBytes,
     tx: BytesProducer,
     /// The interface's MAC: the source of every frame sent.
@@ -87,39 +86,32 @@ pub enum Unused {
     NotGranted,
     /// A ring region could not be made or mapped.
     NoMemory,
-    /// The kernel refused the attach (`-Status`).
-    Refused(isize),
+    /// The kernel refused the attach.
+    Refused(sys::call_error::DeviceError),
 }
 
-/// A ring region of `slots` frames, read-write and contiguous, mapped here:
-/// its handle, its address and its size.
-fn region(slots: u32) -> Option<(u32, usize, usize)> {
-    let pages = nq::ring_bytes(slots).div_ceil(sys::PAGE_SIZE);
-    let cap = sys::shm_create_typed(pages as u64, sys::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT);
-    if cap <= 0 {
-        return None;
-    }
-    let va = sys::shm_map_typed(cap as u32);
-    if va <= 0 {
-        let _ = sys::shm_release_typed(cap as u32);
-        return None;
-    }
-    Some((cap as u32, va as usize, pages * sys::PAGE_SIZE))
+/// The bytes of a ring region of `slots` frames.
+fn region_bytes(slots: u32) -> usize {
+    nq::ring_bytes(slots).div_ceil(sys::PAGE_SIZE) * sys::PAGE_SIZE
+}
+
+/// A ring region of `bytes` bytes, read-write and contiguous.
+fn region(bytes: usize) -> Option<sys::Cap<sys::targets::Shm>> {
+    sys::mem::create((bytes / sys::PAGE_SIZE) as u64, sys::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT).ok()
 }
 
 impl Queue {
     /// The first interface whose queue 0 the row grants, attached on two rings
     /// of `slots` frames.
     pub fn open(slots: u32) -> Result<Queue, Unused> {
-        let cap = (1..=azos_limits::NET_MAX_INTERFACES as u8)
-            .map(|ifx| sys::cap_lookup(ty::NIC_QUEUE.raw(), nq::resource(ifx, 0)))
-            .find(|h| *h >= 0)
-            .ok_or(Unused::NotGranted)? as u32;
-        let (Some(rx), Some(tx)) = (region(slots), region(slots)) else { return Err(Unused::NoMemory) };
-        let att = sys::nicq_attach(cap, rx.0, tx.0).map_err(Unused::Refused)?;
-        let views = SpscBytes::from_header(rx.1, rx.2).zip(SpscBytes::from_header(tx.1, tx.2));
-        let Some((rxv, txv)) = views else { return Err(Unused::NoMemory) };
-        Ok(Queue { cap, rx: rxv, tx: BytesProducer::new(txv), mac: att.mac, stash: Stash::new(), slot: [0; nq::SLOT_PAYLOAD] })
+        let queue = (1..=azos_limits::NET_MAX_INTERFACES as u8)
+            .find_map(|ifx| sys::caps::lookup::<sys::targets::NicQueue>(nq::resource(ifx, 0)).ok())
+            .ok_or(Unused::NotGranted)?;
+        let bytes = region_bytes(slots);
+        let (Some(rx), Some(tx)) = (region(bytes), region(bytes)) else { return Err(Unused::NoMemory) };
+        let rings = sys::device::nicq_attach(queue, rx, tx, bytes).map_err(Unused::Refused)?;
+        let (rx, tx, mac) = (rings.rx(), BytesProducer::new(rings.tx()), rings.mac());
+        Ok(Queue { rings, rx, tx, mac, stash: Stash::new(), slot: [0; nq::SLOT_PAYLOAD] })
     }
 
     /// Pop one item of the receive ring into `out` (a frame) or its
@@ -150,7 +142,7 @@ impl Queue {
         if self.tx.push(0, &item[..nq::DESC_BYTES + n]) == Publish::Dropped {
             return None;
         }
-        if sys::nicq_kick(self.cap) < 0 {
+        if sys::device::nicq_kick(self.rings.queue()).is_err() {
             return None;
         }
         // The kick answered our slot on the receive ring before it returned;

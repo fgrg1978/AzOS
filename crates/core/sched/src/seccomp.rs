@@ -1350,9 +1350,10 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // (`MEMOBJ_ACQUIRE`, `SYS_MO_MAP`) for its domain, the console written. Two UDP sockets (create,
     // bind, join the PTP group, send, receive; `DOMAIN_NET_GETIP` for the
     // address its clock identity is made of), or the NIC queue its row grants:
-    // the two ring regions it makes (`SYS_MO_CREATE`, `SYS_MO_MAP`, and
-    // `SYS_MO_UNMAP` for one it could not map), the attach, the transmit kick
-    // and the wait on the receive ring (`SYS_FUTEX_WAIT`). Each measurement is one call on the kernel's
+    // the two ring regions it makes (`SYS_MO_CREATE`, `SYS_MO_MAP`; closed
+    // with the queue, `SYS_CAP_CLOSE`), the attach, the transmit kick, the
+    // detach when it lets the queue go, and the wait on the receive ring
+    // (`SYS_FUTEX_WAIT`). Each measurement is one call on the kernel's
     // `clock` interface (`SYS_IPC_CALL` through the endpoint `SYS_CAP_INFO`
     // finds), `SYS_SLEEP_UNTIL` the idle wait, the clock read `DOMAIN_UPTIME`
     // where the vDSO has no counter. No heap, no spawn, no thread, no file
@@ -1360,14 +1361,14 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     ImageProfile {
         image: "PTPD.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL, SYS_FUTEX_WAIT,
+            SYS_EXIT, SYS_INVOKE, SYS_MO_CREATE, SYS_MO_MAP, SYS_SLEEP_UNTIL, SYS_FUTEX_WAIT,
             SYS_IPC_CALL, SYS_CAP_INFO, SYS_CAP_CLOSE,
         ],
         audit: false,
         ops: inv_ops![MEMOBJ_ACQUIRE, 
             LOG_CONSOLE_WRITE, DOMAIN_UPTIME, DOMAIN_PLEDGE,
             DOMAIN_SOCKET, DOMAIN_NET_GETIP, NODE_BIND, NODE_MCAST_JOIN, NODE_SENDTO, NODE_RECVFROM,
-            QUEUE_NICQ_ATTACH, QUEUE_NICQ_KICK,
+            QUEUE_NICQ_ATTACH, QUEUE_NICQ_KICK, QUEUE_NICQ_DETACH,
         ],
         ifaces: &[azos_devif::key::CLOCK],
     },

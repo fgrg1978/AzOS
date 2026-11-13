@@ -121,6 +121,8 @@ pub mod dev;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod caps;
 #[cfg(not(target_arch = "riscv32"))]
+pub mod device;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod domain;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod ipc;
@@ -2121,15 +2123,6 @@ pub const MAP_ANON_FD: u64 = u64::MAX;
 
 pub use azos_abi::syscall_nr::MMAP_MAP_FIXED_NOREPLACE as MAP_FIXED_NOREPLACE;
 
-/// Map the device registers of the hardware-bus device `handle` (`access`:
-/// `CapPerms` bits, READ or READ|WRITE). The virtual address, or `-Status`;
-/// `-1` without the device's capability. A program finds a device's handle in
-/// the introspection tree's `devices/` (the directory's name; its `identity`
-/// says what the device is).
-pub fn mmio_map(handle: u64, access: u64) -> isize {
-    domain_op(invoke_abi::DOMAIN_MMIO_MAP, [handle, access, 0, 0])
-}
-
 /// [`mmap`]'s `prot` bits (Linux's values).
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
@@ -2193,190 +2186,8 @@ pub fn println(s: &[u8]) {
 }
 
 // ===========================================================================
-//  Driver server API (AQ4) — userspace driver registration and MMIO/IRQ
+//  Supervision
 // ===========================================================================
-
-/// Bind the interrupt line the `ty::IRQ` handle `line` names to the event
-/// port `port` (a `ty::PORT` handle with `WRITE`), with event key `key`,
-/// routed to CPU `cpu` ([`DEVICE_IRQ_CPU_ANY`]: the kernel chooses):
-/// `PORT_BIND` with [`PORT_SRC_IRQ`].
-///
-/// Every interrupt on the line masks it and queues one [`PORT_EVENT_IRQ`]
-/// event on the port; [`irq_ack`] unmasks it. The caller is the line's
-/// handler: with Kconfig `IRQ_THREADED` it must run on a hard reservation
-/// (`Refused` otherwise), the line goes to the reservation's CPU, and a
-/// handler that runs out of budget has its lines held masked until the
-/// reservation is replenished.
-///
-/// Returns the CPU the line was routed to, or `-Status`: the capability
-/// refusals of the line or the port, `Invalid` (a line this ISA cannot hand
-/// to ring 3; a CPU that is not online or not the reservation's), `Busy`
-/// (another task binds the line), `TableFull` (binding table full), `NoDevice`
-/// (nothing bound) when the interrupt controller cannot deliver the line.
-pub fn irq_bind(line: u32, port: u32, key: u64, cpu: u64) -> isize {
-    invoke(port, invoke_abi::PORT_BIND, [PORT_SRC_IRQ, line as u64, key, cpu]).0
-}
-
-/// Remove this task's binding of the line `line` from the port `port`
-/// (`PORT_BIND` with [`PORT_SRC_IRQ`] and [`PORT_BIND_F_REMOVE`]): the line is
-/// handed back masked. 0, or `NotFound` when the task binds none.
-pub fn irq_unbind(line: u32, port: u32) -> isize {
-    invoke(port, invoke_abi::PORT_BIND, [PORT_SRC_IRQ | azos_abi::syscall_nr::PORT_BIND_F_REMOVE, line as u64, 0, 0]).0
-}
-
-pub use azos_abi::invoke::DEVICE_IRQ_CPU_ANY;
-
-pub use azos_abi::invoke::{DMA_BIDIRECTIONAL, DMA_FROM_DEVICE, DMA_TO_DEVICE};
-
-/// Let the device the `ty::MMIO` handle `device` names reach the memory
-/// object `obj` (a read-write [`SHM_KIND_CONTIG`] region, `READ|WRITE`), the
-/// data moving `dir` ([`DMA_TO_DEVICE`], [`DMA_FROM_DEVICE`],
-/// [`DMA_BIDIRECTIONAL`]): `DEVICE_DMA_MAP`. The bus address the device is to
-/// be given and the length in bytes, or `-Status` (`Invalid` an object that is
-/// not such a region, `NoDevice` a device a kernel driver owns or with no
-/// domain, `Busy` an object bound already, `TableFull`, `Io`, the
-/// capability errors). The CPU's mapping is the object's own ([`shm_map_typed`]).
-pub fn dma_map(device: u32, obj: u32, dir: u64) -> Result<(u64, u64), isize> {
-    match invoke(device, invoke_abi::DEVICE_DMA_MAP, [obj as u64, dir, 0, 0]) {
-        (0, r) => Ok((r[0], r[1])),
-        (e, _) => Err(e),
-    }
-}
-
-/// End what [`dma_map`] made of `obj` for `device`, once the device no longer
-/// reaches it (`DEVICE_DMA_UNMAP`): 0, `NotFound`, or `Io` when the unmap
-/// failed and the kernel keeps the object's frames.
-pub fn dma_unmap(device: u32, obj: u32) -> isize {
-    invoke(device, invoke_abi::DEVICE_DMA_UNMAP, [obj as u64, 0, 0, 0]).0
-}
-
-/// Acknowledge the interrupt line `line` after its device was quietened:
-/// unmask it (`DEVICE_IRQ_ACK`). 0 when the line is live again; 1 when the
-/// handler's budget is spent and the line stays masked until the reservation
-/// is replenished; `NotFound` when nobody binds the line.
-pub fn irq_ack(line: u32) -> isize {
-    invoke(line, invoke_abi::DEVICE_IRQ_ACK, [0; 4]).0
-}
-
-// ---- I/O ports (x86_64's port space) ----
-
-/// The I/O ports of one `ty::IOPORT` capability, open to the calling thread
-/// ([`ioport_open`]). `in`/`out` on them run in ring 3; on any port no open
-/// range holds they fault (#GP), and the task is killed (`KILLED_SEGV`).
-#[derive(Clone, Copy, Debug)]
-pub struct IoPorts {
-    first: u16,
-    last: u16,
-    /// The capability's handle.
-    handle: u32,
-}
-
-/// Open the `count` ports from `first` to the calling thread: the capability
-/// this task holds for exactly that range (`ioport.<first>.<count>` in its
-/// topology row), then `DEVICE_IOPORT_ENABLE` on it. Per thread: a second
-/// thread opens them for itself. `Err` is the errno: `NotFound` (no such
-/// capability), `NoDevice` (the ISA has no port space: riscv64, aarch64),
-/// `TableFull` (the thread has Kconfig `X86_IOPORT_RANGES` ranges open
-/// already), or the capability's refusal.
-pub fn ioport_open(first: u16, count: u16) -> Result<IoPorts, isize> {
-    let range = azos_abi::cap::ioport_range(first as u32, count as u32).ok_or(E_INVAL)?;
-    let h = cap_lookup(ty::IOPORT.raw(), range);
-    if h < 0 {
-        return Err(h);
-    }
-    ioport_enable(h as u32)?;
-    Ok(IoPorts { first, last: first + (count - 1), handle: h as u32 })
-}
-
-/// Give the ports of [`ioport_open`] up: the capability is closed
-/// ([`close_typed`]), and the range closes in every thread of this task that
-/// opened it, from their next instruction. 0, or the errno.
-pub fn ioport_close(ports: IoPorts) -> isize {
-    close_typed(ports.handle)
-}
-
-/// `DEVICE_IOPORT_ENABLE` on the `ty::IOPORT` handle `h`: 0, or the errno.
-pub fn ioport_enable(h: u32) -> Result<(), isize> {
-    match invoke(h, invoke_abi::DEVICE_IOPORT_ENABLE, [0; 4]).0 {
-        rc if rc < 0 => Err(rc),
-        _ => Ok(()),
-    }
-}
-
-impl IoPorts {
-    /// The first and last port of the range.
-    pub fn bounds(&self) -> (u16, u16) {
-        (self.first, self.last)
-    }
-
-    /// `in al, dx`: a byte from `port`. A port outside every open range
-    /// faults: that is the hardware's check, not this function's.
-    #[inline]
-    pub fn inb(&self, port: u16) -> u8 {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let v: u8;
-            // SAFETY: a port read; the kernel opened the range (or the CPU
-            // refuses the port with #GP, the task's fault).
-            unsafe { asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags)) };
-            v
-        }
-        // No port space: `ioport_open` never succeeds here (the kernel
-        // answers NoDevice), so no `IoPorts` exists to call this on.
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = port;
-            0xFF
-        }
-    }
-
-    /// `out dx, al`: a byte to `port`. As [`inb`](Self::inb).
-    #[inline]
-    pub fn outb(&self, port: u16, v: u8) {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: a port write; as `inb`.
-        unsafe {
-            asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags))
-        };
-        // No port space: as `inb`.
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = (port, v);
-    }
-}
-
-/// What [`nicq_attach`] answers: the interface's MAC, the longest frame a
-/// slot carries and the stamp the receive descriptors carry
-/// (`azos_abi::nic_queue::STAMP_HW` or `STAMP_SW`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NicqAttached {
-    pub mac: [u8; 6],
-    pub frame_max: usize,
-    pub stamp: u8,
-}
-
-/// Take the NIC queue the `ty::NIC_QUEUE` handle `queue` names from the
-/// kernel's stack and run it on the rings in the regions `rx` (the kernel
-/// fills it; the handle needs `WRITE`) and `tx` (the kernel drains it;
-/// `READ`): `QUEUE_NICQ_ATTACH`. The kernel writes each ring's geometry into
-/// its header (`azos_abi::nic_queue`), so the caller builds its views with
-/// `SpscBytes::from_header` after this returns. `Err` the `-Status`.
-pub fn nicq_attach(queue: u32, rx: u32, tx: u32) -> Result<NicqAttached, isize> {
-    let (rc, r) = invoke(queue, invoke_abi::QUEUE_NICQ_ATTACH, [rx as u64, tx as u64, 0, 0]);
-    if rc < 0 {
-        return Err(rc);
-    }
-    Ok(NicqAttached {
-        mac: azos_abi::nic_queue::mac_of_word(r[0]),
-        frame_max: r[1] as usize,
-        stamp: r[2] as u8,
-    })
-}
-
-/// Send what this task pushed on the transmit ring of its attached queue
-/// `queue` (`QUEUE_NICQ_KICK`). The frames sent, or `-Status`.
-pub fn nicq_kick(queue: u32) -> isize {
-    invoke(queue, invoke_abi::QUEUE_NICQ_KICK, [0; 4]).0
-}
 
 /// The component manager gives up the row whose task `dead` was: the kernel
 /// releases the named endpoints it held for the row's restart and records the

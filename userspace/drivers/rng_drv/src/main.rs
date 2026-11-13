@@ -77,17 +77,16 @@ fn find_device() -> Option<(u32, u32)> {
     .flatten()
 }
 
-/// A handle this task holds of type `ty` naming `resource`.
-fn held(ty: azos_abi::cap::CapType, resource: u32) -> Option<u32> {
-    let h = sys::cap_lookup(ty.raw(), resource);
-    (h >= 0).then_some(h as u32)
-}
-
 /// One read: the request, then its interrupt (an event on the port: one
 /// taken before the wait is queued, not lost), then the bytes. `None`: no
 /// interrupt in time. The used ring is read only after an interrupt, so a
 /// line that does not deliver is a failure here, not a read that polls on.
-fn read(rng: &mut Rng<Window, Window>, port: &sys::Cap<sys::targets::Port>, line: u32, out: &mut [u8; BUF_BYTES]) -> Option<usize> {
+fn read(
+    rng: &mut Rng<Window, Window>,
+    port: &sys::Cap<sys::targets::Port>,
+    line: &sys::Cap<sys::targets::Irq>,
+    out: &mut [u8; BUF_BYTES],
+) -> Option<usize> {
     rng.request(BUF_BYTES).ok()?;
     let deadline = sys::vdso_now_ns().saturating_add(ANSWER_NS);
     loop {
@@ -100,7 +99,7 @@ fn read(rng: &mut Rng<Window, Window>, port: &sys::Cap<sys::targets::Port>, line
         // The device's cause first, so its line is low when the kernel's
         // mask on it is lifted.
         rng.ack_interrupt();
-        sys::irq_ack(line);
+        let _ = sys::device::irq_ack(line.as_ref());
         if let Some(n) = rng.complete() {
             rng.copy_out(&mut out[..n]);
             return Some(n);
@@ -111,40 +110,37 @@ fn read(rng: &mut Rng<Window, Window>, port: &sys::Cap<sys::targets::Port>, line
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let Some((handle, irq)) = find_device() else { fail(b"no virtio:4 device in devices/") };
-    let (Some(dev), Some(line)) = (held(azos_abi::cap::ty::MMIO, handle), held(azos_abi::cap::ty::IRQ, irq)) else {
+    let (Ok(dev), Ok(line)) = (sys::device::open(handle), sys::device::irq(irq)) else {
         fail(b"the row grants the device or its line not")
     };
     let Some(entropy) = sys::dev::lookup(sys::dev::key::ENTROPY, 0) else { fail(b"no entropy endpoint") };
-    let regs = sys::mmio_map(handle as u64, CapPerms::RW.bits() as u64);
-    if regs <= 0 {
+    let Ok(regs) = sys::device::mmio_map(&dev, CapPerms::RW) else {
         fail(b"the registers did not map");
-    }
+    };
     let page = sys::PAGE_SIZE as u64;
     let bytes = Layout::of(QUEUE_ENTRIES, page).bytes;
     let pages = bytes.div_ceil(page);
-    let obj = sys::shm_create_typed(
+    let Ok(obj) = sys::mem::create(
         pages,
         sys::SHM_RW | azos_abi::syscall_nr::SHM_KIND_CONTIG << azos_abi::syscall_nr::SHM_CREATE_KIND_SHIFT,
-    );
-    if obj <= 0 {
+    ) else {
         fail(b"no contiguous memory for the queue");
-    }
-    let mem = sys::shm_map_typed(obj as u32);
-    if mem <= 0 {
+    };
+    let Ok(mem) = sys::mem::map(&obj) else {
         fail(b"the queue memory did not map");
-    }
-    let Ok((bus, len)) = sys::dma_map(dev, obj as u32, sys::DMA_BIDIRECTIONAL) else {
+    };
+    let Ok(dma) = sys::device::dma_map(&dev, &obj, sys::device::DmaDir::Bidirectional) else {
         fail(b"the device may not reach the queue memory (DEVICE_DMA_MAP)")
     };
     // SAFETY: `regs` is the device's register window this task mapped, `mem`
-    // the object's mapping of `len` bytes; the driver stays inside both.
-    let (regs, mem) = unsafe { (Window::new(regs as usize), Window::new(mem as usize)) };
-    let mut rng = match Rng::bring_up(regs, mem, bus, len, page) {
+    // the object's mapping of `dma.len()` bytes; the driver stays inside both.
+    let (regs, mem) = unsafe { (Window::new(regs.as_ptr() as usize), Window::new(mem.as_ptr() as usize)) };
+    let mut rng = match Rng::bring_up(regs, mem, dma.bus(), dma.len(), page) {
         Ok(r) => r,
         Err(_) => fail(b"the device did not come up"),
     };
     let port = match sys::port::create() {
-        Ok(p) if sys::irq_bind(line, p.raw(), IRQ_KEY, sys::DEVICE_IRQ_CPU_ANY) >= 0 => p,
+        Ok(p) if sys::device::irq_bind(line.as_ref(), p.as_ref(), IRQ_KEY, None).is_ok() => p,
         _ => fail(b"the line did not bind to a port"),
     };
     sys::println(b"[rngdrv] virtio-rng up: queue in a DMA object, line on a port");
@@ -157,7 +153,7 @@ pub extern "C" fn _start() -> ! {
             sys::println(b"[rngdrv] exiting with a request in the device");
             sys::exit(3);
         }
-        let Some(n) = read(&mut rng, &port, line, &mut buf) else {
+        let Some(n) = read(&mut rng, &port, &line, &mut buf) else {
             rng.stop();
             fail(b"no answer from the device")
         };

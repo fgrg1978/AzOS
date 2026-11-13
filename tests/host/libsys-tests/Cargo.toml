@@ -28,6 +28,8 @@ canary-logd-resume-one-file = []
 spawned-task-is-tid-canary = []
 # A completion's tag is its place in the CQ (`crates/core/libsys/src/ring.rs`).
 cqe-tag-mismatch-canary = []
+# An explicit DMA unmap leaves the drop armed (`crates/core/libsys/src/device.rs`).
+dma-unmapped-twice-canary = []
 
 # Reproduce the kernel's release profile: overflow-checks is what turns a
 # wrapping computation into a panic, and the clock conversion below exists

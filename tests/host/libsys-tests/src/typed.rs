@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The typed calls of `libsys` (`domain`, `time`, `sched`, `caps`, `mem`,
-//! `ring`, `port`, `ipc`) over a fake kernel. The modules are pulled in as shipped; their `super::`
+//! `ring`, `port`, `ipc`, `device`) over a fake kernel. The modules are pulled in as shipped; their `super::`
 //! is this module, whose trap functions record each call and answer the word
 //! the test queued, as the kernel's handler would.
 
@@ -17,6 +17,9 @@ pub(crate) use crate::libsys::has_nul;
 #[allow(dead_code)]
 #[path = "../../../../crates/core/libsys/src/caps.rs"]
 pub mod caps;
+#[allow(dead_code)]
+#[path = "../../../../crates/core/libsys/src/device.rs"]
+pub mod device;
 #[allow(dead_code)]
 #[path = "../../../../crates/core/libsys/src/domain.rs"]
 pub mod domain;
@@ -56,6 +59,8 @@ struct Kernel {
     /// What the register forms leave in a1..a6: the caller (a1) and the
     /// words, then the moved handle (a6).
     regs: (u64, [u64; 4], u64),
+    /// The reply words of the next `SYS_INVOKE` (its words when none).
+    reply: Option<[u64; 4]>,
 }
 
 thread_local! {
@@ -125,6 +130,9 @@ pub(crate) fn fast_reply_accept_regs(handle: u64, w: [u64; 4]) -> (isize, u64, [
 
 pub(crate) fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
     let r = trap(SYS_INVOKE, [handle as u64, op as u64, w[0], w[1], w[2], w[3]]);
+    if let Some(reply) = K.with(|k| k.borrow_mut().reply.take()) {
+        return (r, reply);
+    }
     if op == azos_abi::invoke::DOMAIN_WAIT && r > 0 && w[1] != 0 {
         // SAFETY: the wrapper passed a pointer to its own `i32`.
         unsafe { (w[1] as *mut i32).write(K.with(|k| k.borrow().exit_code)) };
@@ -706,5 +714,178 @@ mod rings_ports_calls {
         let c = calls();
         assert_eq!(c[2].1[1], IPC_ACCEPT_F_POLL);
         assert_eq!(c[5], (SYS_IPC_REPLY_DELEGATE, [5, 3, 0, 0, 0, 0]));
+    }
+}
+
+/// The devices (`device`), as shipped, over the same fake kernel.
+#[cfg(test)]
+mod devices {
+    use super::*;
+    use azos_abi::call_error::DeviceError;
+    use azos_abi::cap::{targets, Cap, CapError, CapHandle, CapPerms, CapRef, CapTarget};
+    use azos_abi::error::Status;
+    use azos_abi::invoke::*;
+    use azos_abi::syscall_nr::*;
+    use azos_rings::region::SpscBytes;
+    use device::{Ack, DmaDir};
+
+    fn word<T: CapTarget>(slot: u16) -> u32 {
+        CapHandle::pack(T::TYPE, 3, slot).as_raw()
+    }
+
+    fn kernel(answers: &[isize]) {
+        K.with(|k| *k.borrow_mut() = Kernel { answers: answers.iter().copied().collect(), ..Kernel::default() });
+    }
+
+    fn reply(r: [u64; 4]) {
+        K.with(|k| k.borrow_mut().reply = Some(r));
+    }
+
+    fn calls() -> Vec<Call> {
+        K.with(|k| core::mem::take(&mut k.borrow_mut().calls))
+    }
+
+    fn closed() -> Vec<u32> {
+        K.with(|k| core::mem::take(&mut k.borrow_mut().closed))
+    }
+
+    fn ops() -> Vec<u64> {
+        calls().iter().filter(|c| c.0 == SYS_INVOKE).map(|c| c.1[1]).collect()
+    }
+
+    /// A device is looked up by the bus's handle as a `Cap<Mmio>`; its window
+    /// maps by that handle on the caller's Domain; a refusal is named.
+    #[test]
+    fn a_device_maps_its_window_by_the_bus_handle() {
+        let dw = word::<targets::Mmio>(4);
+        kernel(&[dw as isize, 0x6000_0000, -1, -(Status::NotFound as isize)]);
+        let dev = device::open(0x21).expect("granted");
+        assert_eq!(device::mmio_map(&dev, CapPerms::READ).map(|p| p.as_ptr() as usize), Ok(0x6000_0000));
+        assert_eq!(device::mmio_map(&dev, CapPerms::RW).err(), Some(DeviceError::Refused));
+        assert_eq!(device::open(0x22).err(), Some(DeviceError::NotFound));
+        let c = calls();
+        assert_eq!(c[0], (SYS_CAP_INFO, [0, CAP_INFO_LOOKUP, targets::Mmio::TYPE.raw() as u64, 0x21, 0, 0]));
+        assert_eq!(c[1].1, [DOMAIN_SELF.as_raw() as u64, DOMAIN_MMIO_MAP as u64, 0x21, CapPerms::READ.bits() as u64, 0, 0]);
+        assert_eq!(c[2].1[3], CapPerms::RW.bits() as u64);
+        drop(dev);
+        assert_eq!(closed(), vec![dw]);
+    }
+
+    /// A line binds to a port on the port, by the line's handle, the key and
+    /// the CPU (any when none is asked): the CPU it went to. The ack tells a
+    /// live line from a held one.
+    #[test]
+    fn a_line_binds_on_the_port_and_its_ack_says_live_or_held() {
+        let line = CapRef::<targets::Irq>::from_raw(word::<targets::Irq>(2)).unwrap();
+        let port = CapRef::<targets::Port>::from_raw(word::<targets::Port>(3)).unwrap();
+        kernel(&[1, -(Status::Busy as isize), -(Status::NoDevice as isize), 0, 0, 1, -(Status::NotFound as isize)]);
+        assert_eq!(device::irq_bind(line, port, 7, None), Ok(1));
+        assert_eq!(device::irq_bind(line, port, 7, Some(2)), Err(DeviceError::Taken));
+        assert_eq!(device::irq_bind(line, port, 7, None), Err(DeviceError::NoDevice));
+        assert_eq!(device::irq_unbind(line, port), Ok(()));
+        assert_eq!(device::irq_ack(line), Ok(Ack::Live));
+        assert_eq!(device::irq_ack(line), Ok(Ack::Held));
+        assert_eq!(device::irq_ack(line), Err(DeviceError::NotFound));
+        let c = calls();
+        assert_eq!(c[0].1, [port.raw() as u64, PORT_BIND as u64, PORT_SRC_IRQ, line.raw() as u64, 7, DEVICE_IRQ_CPU_ANY]);
+        assert_eq!(c[1].1[5], 2);
+        assert_eq!(c[3].1[2], PORT_SRC_IRQ | PORT_BIND_F_REMOVE);
+        assert_eq!(c[4].1[..2], [line.raw() as u64, DEVICE_IRQ_ACK as u64]);
+        assert!(closed().is_empty(), "a view closes nothing");
+    }
+
+    /// A DMA binding answers the bus address, the length and the coherence;
+    /// it is unmapped exactly once, by its drop or by an explicit unmap
+    /// (which also says how it went).
+    ///
+    /// **Canary** `dma-unmapped-twice-canary`: the explicit unmap leaves the
+    /// drop armed, and the binding is unmapped twice.
+    #[test]
+    fn a_dma_binding_is_unmapped_exactly_once() {
+        let dw = word::<targets::Mmio>(4);
+        let shm = Cap::<targets::Shm>::from_raw(word::<targets::Shm>(5)).unwrap();
+        // The last answer is for a second unmap, which must not come.
+        kernel(&[dw as isize, 0, 0, -(Status::Busy as isize), 0, -(Status::Io as isize), 0]);
+        let dev = device::open(0x21).expect("granted");
+        reply([0x8000_0000, 0x4000, 1, 0]);
+        let m = device::dma_map(&dev, &shm, DmaDir::Bidirectional).expect("bound");
+        assert_eq!((m.bus(), m.len(), m.coherent()), (0x8000_0000, 0x4000, true));
+        drop(m);
+        assert_eq!(device::dma_map(&dev, &shm, DmaDir::FromDevice).err(), Some(DeviceError::Taken));
+        let m = device::dma_map(&dev, &shm, DmaDir::ToDevice).expect("bound");
+        assert_eq!(device::dma_unmap(m), Err(DeviceError::Io));
+        let c: Vec<_> = calls().into_iter().filter(|c| c.0 == SYS_INVOKE).collect();
+        let unmaps = c.iter().filter(|c| c.1[1] == DEVICE_DMA_UNMAP as u64).count();
+        assert_eq!(unmaps, 2, "two bindings, each unmapped once");
+        assert_eq!(c[0].1, [dw as u64, DEVICE_DMA_MAP as u64, shm.raw() as u64, DMA_BIDIRECTIONAL, 0, 0]);
+        assert_eq!(c[1].1[..3], [dw as u64, DEVICE_DMA_UNMAP as u64, shm.raw() as u64]);
+        assert_eq!(c[3].1[3], DMA_TO_DEVICE);
+        let _ = shm.into_raw();
+    }
+
+    /// A port range is looked up by its range, then opened; an empty range
+    /// never traps; a close is one trap, and no second on drop.
+    #[test]
+    fn a_port_range_opens_by_its_grant_and_closes_once() {
+        let pw = word::<targets::IoPorts>(6);
+        kernel(&[pw as isize, 0, 0, -(Status::NotFound as isize), pw as isize, -(Status::NoDevice as isize)]);
+        let io = device::ioport_open(0x40, 4).expect("opened");
+        assert_eq!(io.bounds(), (0x40, 0x43));
+        assert_eq!(device::ioport_close(io), Ok(()));
+        assert!(closed().is_empty(), "closed by the call, not again by a drop");
+        assert_eq!(device::ioport_open(0x40, 0).err(), Some(DeviceError::Invalid));
+        assert_eq!(device::ioport_open(0x60, 1).err(), Some(DeviceError::NotFound));
+        assert_eq!(device::ioport_open(0x40, 4).err(), Some(DeviceError::NoDevice));
+        assert_eq!(closed(), vec![pw], "a range that did not open is closed");
+        let c = calls();
+        let range = azos_abi::cap::ioport_range(0x40, 4).unwrap() as u64;
+        assert_eq!(c[0], (SYS_CAP_INFO, [0, CAP_INFO_LOOKUP, targets::IoPorts::TYPE.raw() as u64, range, 0, 0]));
+        assert_eq!(c[1].1[..2], [pw as u64, DEVICE_IOPORT_ENABLE as u64]);
+        assert_eq!(c[2], (SYS_CAP_CLOSE, [pw as u64, 0, 0, 0, 0, 0]));
+        assert_eq!(c.len(), 6, "the empty range trapped");
+    }
+
+    #[repr(align(64))]
+    struct Region([u8; 1024]);
+
+    /// A NIC queue attaches on two mapped rings whose geometry the kernel
+    /// wrote, answers the MAC, the frame size and the stamp, kicks on the
+    /// queue, and is detached before its rings and queue are closed.
+    #[test]
+    fn a_nic_queue_runs_on_its_rings_and_detaches_on_drop() {
+        let (mut rx, mut tx) = (Box::new(Region([0; 1024])), Box::new(Region([0; 1024])));
+        let (rx_at, tx_at) = (rx.0.as_mut_ptr() as usize, tx.0.as_mut_ptr() as usize);
+        for at in [rx_at, tx_at] {
+            SpscBytes { base: at, cap: 4, slot_bytes: 128 }.init();
+        }
+        let q = Cap::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();
+        let (rw, tw) = (word::<targets::Shm>(2), word::<targets::Shm>(3));
+        let (r, t) = (Cap::<targets::Shm>::from_raw(rw).unwrap(), Cap::<targets::Shm>::from_raw(tw).unwrap());
+        kernel(&[rx_at as isize, tx_at as isize, 0, 3, -(Status::Busy as isize), 0]);
+        let mac = [2, 0, 0, 0, 0, 9];
+        reply([azos_abi::nic_queue::mac_word(mac), 1514, azos_abi::nic_queue::STAMP_HW as u64, 0]);
+        let rings = device::nicq_attach(q, r, t, 1024).expect("attached");
+        assert_eq!((rings.mac(), rings.frame_max(), rings.stamp()), (mac, 1514, azos_abi::nic_queue::STAMP_HW));
+        assert_eq!((rings.rx().base, rings.tx().base, rings.rx().cap), (rx_at, tx_at, 4));
+        assert_eq!(device::nicq_kick(rings.queue()), Ok(3));
+        assert_eq!(device::nicq_kick(rings.queue()), Err(DeviceError::Taken));
+        drop(rings);
+        let c = calls();
+        assert_eq!(c[0], (SYS_MO_MAP, [rw as u64, 0, 0, 0, 0, 0]));
+        assert_eq!(c[2].1, [word::<targets::NicQueue>(1) as u64, QUEUE_NICQ_ATTACH as u64, rw as u64, tw as u64, 0, 0]);
+        assert_eq!(c[5].1[1], QUEUE_NICQ_DETACH as u64);
+        assert_eq!(closed(), vec![word::<targets::NicQueue>(1), rw, tw], "detached, then the queue and its rings closed");
+    }
+
+    /// A refused attach closes the regions and the queue and detaches
+    /// nothing; a capability refusal is named.
+    #[test]
+    fn a_refused_attach_gives_everything_back() {
+        let q = Cap::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();
+        let (r, t) = (Cap::<targets::Shm>::from_raw(word::<targets::Shm>(2)).unwrap(), Cap::<targets::Shm>::from_raw(word::<targets::Shm>(3)).unwrap());
+        kernel(&[0x1000, 0x2000, -(Status::CapPerms as isize)]);
+        assert_eq!(device::nicq_attach(q, r, t, 4096).err(), Some(DeviceError::Cap(CapError::MissingPerms)));
+        assert_eq!(ops(), vec![QUEUE_NICQ_ATTACH as u64]);
+        assert_eq!(closed().len(), 3);
     }
 }

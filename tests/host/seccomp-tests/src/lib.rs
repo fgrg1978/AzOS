@@ -1049,6 +1049,7 @@ mod image_profiles {
     /// follows the root's, keyed `MODULE::NAME`.
     const LIBSYS_MODULES: &[(&str, &str)] = &[
         ("caps", include_str!("../../../../crates/core/libsys/src/caps.rs")),
+        ("device", include_str!("../../../../crates/core/libsys/src/device.rs")),
         ("domain", include_str!("../../../../crates/core/libsys/src/domain.rs")),
         ("ipc", include_str!("../../../../crates/core/libsys/src/ipc.rs")),
         ("mem", include_str!("../../../../crates/core/libsys/src/mem.rs")),
@@ -1060,15 +1061,22 @@ mod image_profiles {
     /// The module prefixes a program calls typed functions under: the ones
     /// above, and the families still to come. A call under one of these whose
     /// function libsys does not define fails the derivation.
-    const TYPED_MODULES: &[&str] = &["caps", "domain", "ipc", "mem", "port", "ring", "sched", "time", "fs", "net"];
+    const TYPED_MODULES: &[&str] = &["caps", "device", "domain", "ipc", "mem", "port", "ring", "sched", "time", "fs", "net"];
     /// Module paths a program may name in a `use sys::..` list: the typed
     /// modules (for their types) and the re-exported ABI modules.
     fn is_libsys_module(id: &str) -> bool {
         TYPED_MODULES.contains(&id) || id == "targets" || id == "call_error"
     }
     /// Does the typed function `module::name` hand back a handle (a `Cap<T>`,
-    /// or a `Spawned` or a `Ring` that holds one)? Its holder closes it on drop.
+    /// or a value that holds one: a `Spawned`, a `Ring`, a `Device`, an
+    /// `IoPorts`, a `NicRings`)? Its holder closes it on drop.
     fn typed_returns_cap(module: &str, name: &str) -> bool {
+        let ret = typed_return(module, name);
+        ret.contains("Cap<")
+            || ["Spawned", "Result<Ring,", "Result<Device,", "Result<IoPorts,", "Result<NicRings,"].iter().any(|h| ret.contains(h))
+    }
+    /// The return type of the typed function `module::name`, as written.
+    fn typed_return(module: &str, name: &str) -> String {
         let src = LIBSYS_MODULES.iter().find(|m| m.0 == module).map(|m| lex(m.1, false)).unwrap_or_default();
         let head = format!("pub fn {name}");
         let at = src
@@ -1077,8 +1085,19 @@ mod image_profiles {
             .find(|&i| matches!(src.as_bytes().get(i + head.len()), Some(b'(' | b'<')))
             .unwrap_or_else(|| panic!("libsys {module}::{name} has no definition"));
         let sig = &src[at..at + src[at..].find('{').unwrap_or(0)];
-        let ret = sig.rsplit_once("->").map_or("", |r| r.1);
-        ret.contains("Cap<") || ret.contains("Spawned") || ret.contains("Result<Ring,")
+        sig.rsplit_once("->").map_or("", |r| r.1).to_string()
+    }
+    /// The `Drop` bodies (`module::Type::drop`) of the types the typed
+    /// function `module::name` hands back: what its holder issues when it
+    /// lets the value go (a DMA unmap, a queue detach).
+    fn typed_drops(fns: &Fns, module: &str, name: &str) -> Vec<String> {
+        let ret = typed_return(module, name);
+        let prefix = format!("{module}::");
+        fns.keys()
+            .filter_map(|k| k.strip_prefix(&prefix)?.strip_suffix("::drop").map(|t| (k, t)))
+            .filter(|(_, t)| idents(&ret).iter().any(|(_, id)| id == t))
+            .map(|(k, _)| k.clone())
+            .collect()
     }
     /// The std port layer (`crates/core/stdrt`): every trap and op it issues is
     /// reachable from any std program (the allocator, the console, threads,
@@ -1915,6 +1934,16 @@ mod image_profiles {
     /// libsys fn name -> (`SYS_*` and op names in its body, identifiers it calls).
     type Fns = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>;
 
+    /// The type of the `impl Drop for TYPE` the code before a `fn` is inside.
+    fn drop_target(before: &str) -> Option<&str> {
+        let at = before.rfind("impl")?;
+        let ids = idents(&before[at..]);
+        let i = ids.iter().position(|(_, id)| *id == "Drop")?;
+        match (ids.get(i + 1), ids.get(i + 2)) {
+            (Some((_, "for")), Some((_, ty))) => Some(ty),
+            _ => None,
+        }
+    }
     fn libsys_fns() -> Fns {
         let mut fns = Fns::new();
         let ops = op_names();
@@ -1981,7 +2010,12 @@ mod image_profiles {
                         });
                     }
                 }
-                let key = if module.is_empty() { name.to_string() } else { format!("{module}::{name}") };
+                // A `Drop` body is keyed by its type: one module may have several.
+                let name = match drop_target(&code[..name_at]) {
+                    Some(ty) if name == "drop" => format!("{ty}::drop"),
+                    _ => name.to_string(),
+                };
+                let key = if module.is_empty() { name.clone() } else { format!("{module}::{name}") };
                 assert!(
                     fns.insert(key, (syms, calls)).is_none(),
                     "libsys defines `{name}` more than once; this scanner would merge \
@@ -2302,7 +2336,7 @@ mod image_profiles {
                     let key = format!("{m}::{id}");
                     assert!(fns.contains_key(&key), "{path}: calls `sys::{key}(..)`, which libsys does not define");
                     holds_cap |= typed_returns_cap(m, id);
-                    for s in closure(&fns, &key) {
+                    for s in typed_drops(&fns, m, id).iter().chain([&key]).flat_map(|k| closure(&fns, k)) {
                         if let Some(&o) = opn.get(s.as_str()) {
                             ops_out.insert(o);
                         } else {

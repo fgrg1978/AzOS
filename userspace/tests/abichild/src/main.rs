@@ -142,9 +142,9 @@ fn ioport(which: &[u8]) -> ! {
     const STRAY: u16 = 0x84;
     match which {
         b"revoked" => {
-            let Ok(io) = sys::ioport_open(POST, 1) else { sys::exit(4) };
+            let Ok(io) = sys::device::ioport_open(POST, 1) else { sys::exit(4) };
             core::hint::black_box(io.inb(POST));
-            if sys::ioport_close(io) != 0 {
+            if sys::device::ioport_close(io).is_err() {
                 sys::exit(5);
             }
             // The range is closed: the bare instruction (the `IoPorts` went
@@ -160,7 +160,7 @@ fn ioport(which: &[u8]) -> ! {
             sys::exit(3)
         }
         b"granted" | b"stray" => {
-            let Ok(io) = sys::ioport_open(POST, 1) else { sys::exit(4) };
+            let Ok(io) = sys::device::ioport_open(POST, 1) else { sys::exit(4) };
             let port = if which == b"granted" { POST } else { STRAY };
             core::hint::black_box(io.inb(port));
             sys::exit(if which == b"granted" { 0 } else { 3 })

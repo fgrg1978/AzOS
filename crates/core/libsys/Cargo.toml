@@ -31,3 +31,7 @@ spawned-task-is-tid-canary = []
 # it): a completion's tag is its place in the CQ, not the tag its entry was
 # queued with.
 cqe-tag-mismatch-canary = []
+# Canary of the DMA binding, never in a build (`libsys-tests` enables it): an
+# explicit unmap leaves the mapping's drop armed, so the binding is unmapped
+# twice.
+dma-unmapped-twice-canary = []
