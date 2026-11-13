@@ -28,3 +28,14 @@ rpi-opp-canary = ["azos_thermal/rpi-opp-canary"]
 # and ends off the firmware's maximum (`azos_energy::EnergyModel::from_clock_range`);
 # the Raspberry Pi test that pins the top of the table must fail.
 firmware-model-canary = ["azos_energy/firmware-model-canary"]
+# Kconfig FAN and FAN_TACH (tests/host/thermal-tests/src/fan.rs): the suite
+# runs once without them, once with `fan` and once with `fan-tach`.
+fan = ["azos_thermal/fan"]
+fan-tach = ["fan", "azos_thermal/fan-tach"]
+# The gate's fan canaries (`azos_energy`'s `fan-*-canary`), one per behaviour;
+# the named test must fail.
+fan-curve-canary = ["fan", "azos_energy/fan-curve-canary"]
+fan-hyst-canary = ["fan", "azos_energy/fan-hyst-canary"]
+fan-powercut-canary = ["fan", "azos_energy/fan-powercut-canary"]
+fan-tach-canary = ["fan-tach", "azos_energy/fan-tach-canary"]
+fan-stall-canary = ["fan-tach", "azos_energy/fan-stall-canary"]

@@ -3977,6 +3977,44 @@ pub const DT_TRIP_CRITICAL: u8 = 3;
 pub const DT_TRIP_UNKNOWN: u8 = u8::MAX;
 /// `THERMAL_NO_LIMIT` in a `cooling-device` cell: no bound.
 pub const DT_THERMAL_NO_LIMIT: u32 = u32::MAX;
+/// `compatible = "pwm-fan"` nodes [`dtb_thermal`] records.
+pub const DT_FANS: usize = 4;
+/// Entries of a fan's `cooling-levels` it keeps.
+pub const DT_FAN_LEVELS: usize = 8;
+
+/// One `compatible = "pwm-fan"` node: a fan on a PWM channel, a cooling device
+/// a zone's `cooling-maps` may name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DtFan {
+    /// Its phandle (what a `cooling-device` entry names).
+    pub phandle: u32,
+    /// `pwms`: the PWM controller's phandle, 0 if absent.
+    pub pwm: u32,
+    /// The channel cell of `pwms`.
+    pub pwm_channel: u32,
+    /// The period cell of `pwms`, ns (0 when the specifier has none).
+    pub period_ns: u32,
+    /// `cooling-levels`, each clamped to 255 (the binding's scale).
+    pub levels: [u8; DT_FAN_LEVELS],
+    /// Entries used in `levels`.
+    pub n_levels: u8,
+    /// `pulses-per-revolution`, 0 if absent.
+    pub ppr: u32,
+    /// The node has `interrupts` or `interrupts-extended`: the tachometer's
+    /// line.
+    pub tach: bool,
+    /// `fan-supply`: the switched supply's phandle, 0 if none.
+    pub supply: u32,
+    /// More `cooling-levels` than fit.
+    pub truncated: bool,
+}
+
+impl DtFan {
+    /// The duty table read.
+    pub fn levels(&self) -> &[u8] {
+        &self.levels[..self.n_levels as usize]
+    }
+}
 
 /// One node of a zone's `trips`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4056,7 +4094,11 @@ pub struct DtThermal {
     pub cpu_regs: [u64; MAX_CPU_REG],
     /// Entries used in `cpus`.
     pub n_cpus: u8,
-    /// A zone or a CPU did not fit and was dropped.
+    /// `pwm-fan` nodes not marked disabled, document order.
+    pub fans: [DtFan; DT_FANS],
+    /// Entries used in `fans`.
+    pub n_fans: u8,
+    /// A zone, a CPU or a fan did not fit and was dropped.
     pub truncated: bool,
 }
 
@@ -4080,6 +4122,18 @@ impl DtThermal {
         n_maps: 0,
         truncated: false,
     };
+    const EMPTY_FAN: DtFan = DtFan {
+        phandle: 0,
+        pwm: 0,
+        pwm_channel: 0,
+        period_ns: 0,
+        levels: [0; DT_FAN_LEVELS],
+        n_levels: 0,
+        ppr: 0,
+        tach: false,
+        supply: 0,
+        truncated: false,
+    };
     /// Nothing read.
     pub const EMPTY: Self = Self {
         zones: [Self::EMPTY_ZONE; DT_THERMAL_ZONES],
@@ -4087,8 +4141,15 @@ impl DtThermal {
         cpus: [0; MAX_CPU_REG],
         cpu_regs: [0; MAX_CPU_REG],
         n_cpus: 0,
+        fans: [Self::EMPTY_FAN; DT_FANS],
+        n_fans: 0,
         truncated: false,
     };
+
+    /// The fans read.
+    pub fn fans(&self) -> &[DtFan] {
+        &self.fans[..self.n_fans as usize]
+    }
 
     /// The zones read.
     pub fn zones(&self) -> &[DtZone] {
@@ -4139,6 +4200,8 @@ enum ThermalKind {
 struct ThermalNode {
     kind: ThermalKind,
     is_cpu: bool,
+    is_fan: bool,
+    fan: DtFan,
     disabled: bool,
     phandle: u32,
     reg: u64,
@@ -4153,6 +4216,8 @@ impl ThermalNode {
     const EMPTY: Self = Self {
         kind: ThermalKind::Other,
         is_cpu: false,
+        is_fan: false,
+        fan: DtThermal::EMPTY_FAN,
         disabled: false,
         phandle: 0,
         reg: 0,
@@ -4170,7 +4235,10 @@ impl ThermalNode {
 /// `phandle`) and of its `cooling-maps` (`trip`, `cooling-device`); plus the
 /// phandle and `reg` of every CPU node, in document order, so a cooling device
 /// can be resolved to the logical CPU the energy model's performance domains
-/// use (`azos_thermal::dt::cpus_by_logical`).
+/// use (`azos_thermal::dt::cpus_by_logical`); and every `pwm-fan` node
+/// (`pwms`, `cooling-levels`, `pulses-per-revolution`, whether it has an
+/// interrupt for its tachometer, `fan-supply`), a cooling device a map may
+/// name like a CPU.
 /// Phandles are left unresolved; `azos_thermal::dt` resolves them.
 ///
 /// The binding gives these nodes no `compatible`, so they are recognised by
@@ -4251,6 +4319,16 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
                     }
                     _ => {}
                 }
+                if n.is_fan && !n.disabled {
+                    if (out.n_fans as usize) < DT_FANS {
+                        let mut f = n.fan;
+                        f.phandle = n.phandle;
+                        out.fans[out.n_fans as usize] = f;
+                        out.n_fans += 1;
+                    } else {
+                        out.truncated = true;
+                    }
+                }
                 if n.is_cpu {
                     if (out.n_cpus as usize) < MAX_CPU_REG {
                         out.cpus[out.n_cpus as usize] = n.phandle;
@@ -4270,6 +4348,25 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
                 unsafe {
                     if c.name_is(name, b"device_type") {
                         n.is_cpu = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"cpu"[..]);
+                    } else if c.name_is(name, b"compatible") {
+                        n.is_fan = c.bytes(off, len).split(|&b| b == 0).any(|s| s == b"pwm-fan");
+                    } else if len >= 8 && c.name_is(name, b"pwms") {
+                        n.fan.pwm = c.be32(off, 0);
+                        n.fan.pwm_channel = c.be32(off, 1);
+                        n.fan.period_ns = if len >= 12 { c.be32(off, 2) } else { 0 };
+                    } else if len % 4 == 0 && c.name_is(name, b"cooling-levels") {
+                        let k = (len / 4).min(DT_FAN_LEVELS);
+                        for i in 0..k {
+                            n.fan.levels[i] = c.be32(off, i).min(255) as u8;
+                        }
+                        n.fan.n_levels = k as u8;
+                        n.fan.truncated = len / 4 > DT_FAN_LEVELS;
+                    } else if len == 4 && c.name_is(name, b"pulses-per-revolution") {
+                        n.fan.ppr = c.be32(off, 0);
+                    } else if len != 0 && (c.name_is(name, b"interrupts") || c.name_is(name, b"interrupts-extended")) {
+                        n.fan.tach = true;
+                    } else if len == 4 && c.name_is(name, b"fan-supply") {
+                        n.fan.supply = c.be32(off, 0);
                     } else if c.name_is(name, b"status") {
                         n.disabled = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"disabled"[..]);
                     } else if len == 4 && (c.name_is(name, b"phandle") || c.name_is(name, b"linux,phandle")) {

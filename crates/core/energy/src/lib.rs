@@ -29,6 +29,9 @@
 //!   system suspend, why, and until when.
 //! * [`thermal`] — thermal zones, trips and cooling by OPP capping, with the
 //!   deadline and safety floors above the cap, degrade levels and a record ring.
+//! * `fan` (cargo feature `fan`) — fans as cooling devices of the thermal
+//!   zones: the duty table, the supply cut at duty 0, and with `fan-tach` the
+//!   tachometer's speed and stall.
 //! * [`policy`] — the run-time policy: limit-checked setters for the governor,
 //!   OPP range, headroom, rate limit and idle depth, with a refusal record.
 
@@ -38,6 +41,8 @@
 
 pub mod assertion;
 pub mod dt;
+#[cfg(feature = "fan")]
+pub mod fan;
 pub mod governor;
 pub mod idle;
 pub mod model;

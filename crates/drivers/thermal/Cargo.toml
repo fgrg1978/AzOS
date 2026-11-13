@@ -25,3 +25,8 @@ fake = []
 # trusts the firmware's range and the rate it settled on; the tests that pin
 # those guards must fail.
 rpi-opp-canary = []
+# Kconfig FAN: `pwm-fan` nodes become cooling devices of the zones (`dt`),
+# driven by `runtime::Runtime::tick_with_fans` through a `FanActuator`.
+fan = ["azos_energy/fan"]
+# Kconfig FAN_TACH: the fans' tachometers, their speed and the stall record.
+fan-tach = ["fan", "azos_energy/fan-tach"]

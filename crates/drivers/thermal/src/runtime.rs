@@ -48,6 +48,16 @@
 //! the kernel's `thermal` task (`kernel/src/boot/thermal.rs`), which is the
 //! only place that can reach the shutdown path; this crate decides and
 //! records, it does not power the machine off.
+//!
+//! # Fans
+//!
+//! With the feature `fan`, [`Runtime::tick_with_fans`] also drives the
+//! board's fans ([`FanActuator`]) after the zones are read: each fan is sent
+//! the output of its state ([`Thermal::fan_output`]) when it changed or the
+//! last command was refused, and with `fan-tach` its tachometer pulses are
+//! read first, against the output that was in force while they were counted.
+//! A fan's PWM channel and supply are the framework's alone: the board object
+//! that implements [`FanActuator`] is the one holder of that authority.
 
 use azos_dtb::DtThermal;
 use azos_energy::model::{EnergyModel, Opp, PerfDomain, MAX_DOMAINS};
@@ -56,6 +66,8 @@ use azos_energy::thermal::{Event, Settled, Thermal};
 
 use crate::dt::{self, Built};
 use crate::sensor::{SensorBank, SensorError};
+#[cfg(feature = "fan")]
+use azos_energy::fan::{FanOut, MAX_FANS};
 
 /// The shortest sleep between two ticks, milliseconds. A tree that declares a
 /// polling delay of a few milliseconds (or none, which reads as 0 in some
@@ -101,10 +113,16 @@ pub enum Stance {
 /// level is above the previous one (a fall is a relaxation).
 pub fn stance(ev: Event, level_rose: bool) -> Stance {
     match ev {
-        Event::TripUp => Stance::Acted,
-        Event::Uncooled | Event::Shutdown | Event::SensorLost => Stance::Declined,
+        Event::TripUp | Event::FanOn => Stance::Acted,
+        Event::Uncooled | Event::Shutdown | Event::SensorLost | Event::FanRefused | Event::FanStall => Stance::Declined,
         Event::Level if level_rose => Stance::Declined,
-        Event::TripDown | Event::Cooled | Event::Level | Event::SensorBack => Stance::Relaxed,
+        Event::TripDown
+        | Event::Cooled
+        | Event::Level
+        | Event::SensorBack
+        | Event::FanOff
+        | Event::FanAccepted
+        | Event::FanSpin => Stance::Relaxed,
     }
 }
 
@@ -119,6 +137,12 @@ pub const fn event_name(ev: Event) -> &'static str {
         Event::Shutdown => "shutdown",
         Event::SensorLost => "sensor-lost",
         Event::SensorBack => "sensor-back",
+        Event::FanOff => "fan-off",
+        Event::FanOn => "fan-on",
+        Event::FanRefused => "fan-refused",
+        Event::FanAccepted => "fan-accepted",
+        Event::FanStall => "fan-stall",
+        Event::FanSpin => "fan-spin",
     }
 }
 
@@ -135,6 +159,12 @@ pub struct Report {
     pub coolers_dropped: u8,
     /// The reader or a zone ran out of room.
     pub truncated: bool,
+    /// Fans kept.
+    #[cfg(feature = "fan")]
+    pub fans: u8,
+    /// `pwm-fan` nodes dropped.
+    #[cfg(feature = "fan")]
+    pub fans_dropped: u8,
 }
 
 /// What the caller knows each tick.
@@ -150,6 +180,19 @@ pub struct Inputs {
 impl Inputs {
     /// No governor request and no reservation anywhere.
     pub const IDLE: Self = Self { want: [None; MAX_DOMAINS], admitted_ppm: [0; MAX_DOMAINS] };
+}
+
+/// A board's fans: each one's duty and supply switch, and its tachometer.
+#[cfg(feature = "fan")]
+pub trait FanActuator {
+    /// Drive fan `fan` (an index of [`Thermal::fans`]) as `out` says: the
+    /// duty on its PWM channel, its supply switched to `out.power` when it has
+    /// a switch.
+    fn set_fan(&mut self, fan: u8, out: FanOut) -> Result<(), ActuateError>;
+    /// Tachometer pulses of fan `fan` since the last call; `None` when it has
+    /// no tachometer or the count could not be read.
+    #[cfg(feature = "fan-tach")]
+    fn tach_pulses(&mut self, fan: u8) -> Option<u32>;
 }
 
 /// Not set: the OPP before thermal pressure.
@@ -190,6 +233,14 @@ pub struct Runtime {
     /// none), for the caller to answer to the governor
     /// ([`azos_energy::opp`]'s assertion).
     pub applied: [Option<(usize, GovApply)>; MAX_DOMAINS],
+    /// Per fan, the output it last took (`None`: never, or refused).
+    #[cfg(feature = "fan")]
+    fan_sent: [Option<FanOut>; MAX_FANS],
+    /// How long a driven fan may give no tachometer pulse before it counts as
+    /// stalled, ms (the kernel's Kconfig `FAN_STALL_MS`; 0 = at the first
+    /// silent window).
+    #[cfg(feature = "fan-tach")]
+    pub fan_stall_ms: u32,
 }
 
 impl Runtime {
@@ -203,6 +254,10 @@ impl Runtime {
             last: Settled { level: 0, shutdown: false },
             ticks: 0,
             applied: [None; MAX_DOMAINS],
+            #[cfg(feature = "fan")]
+            fan_sent: [None; MAX_FANS],
+            #[cfg(feature = "fan-tach")]
+            fan_stall_ms: 0,
         }
     }
 
@@ -215,12 +270,25 @@ impl Runtime {
     /// cannot be read stays unknown and is not restored (see the module
     /// documentation).
     pub fn from_dt(dt: &DtThermal, model: &EnergyModel, boot_khz: impl Fn(usize) -> Option<u32>) -> (Self, Report) {
-        let Built { thermal, zones_dropped, trips_dropped, coolers_dropped, truncated } =
-            dt::build(dt, model, single_sensor);
-        let report = Report { zones: thermal.zones().len() as u8, zones_dropped, trips_dropped, coolers_dropped, truncated };
-        let mut rt = Self::new(thermal);
+        let (mut rt, report) = Self::from_built(dt::build(dt, model, single_sensor));
         rt.assume_boot(model, boot_khz);
         (rt, report)
+    }
+
+    /// The runtime over what [`dt::build`] made, and what it left out.
+    pub(crate) fn from_built(b: Built) -> (Self, Report) {
+        let report = Report {
+            zones: b.thermal.zones().len() as u8,
+            zones_dropped: b.zones_dropped,
+            trips_dropped: b.trips_dropped,
+            coolers_dropped: b.coolers_dropped,
+            truncated: b.truncated,
+            #[cfg(feature = "fan")]
+            fans: b.thermal.fans().len() as u8,
+            #[cfg(feature = "fan")]
+            fans_dropped: b.fans_dropped,
+        };
+        (Self::new(b.thermal), report)
     }
 
     /// Record the OPP each domain of `model` boots at, from `boot_khz`.
@@ -257,6 +325,56 @@ impl Runtime {
         now_ms: u64,
         inp: &Inputs,
     ) -> Settled {
+        self.evaluate(hw, model, now_ms, inp);
+        self.last = self.thermal.settle(now_ms);
+        self.last
+    }
+
+    /// [`Runtime::tick`], with the board's fans driven before the level is
+    /// settled (a fan refused or stalled in this evaluation counts in it).
+    #[cfg(feature = "fan")]
+    pub fn tick_with_fans<H: SensorBank + OppActuator, F: FanActuator>(
+        &mut self,
+        hw: &mut H,
+        fans: &mut F,
+        model: &EnergyModel,
+        now_ms: u64,
+        inp: &Inputs,
+    ) -> Settled {
+        self.evaluate(hw, model, now_ms, inp);
+        self.drive_fans(fans, now_ms);
+        self.last = self.thermal.settle(now_ms);
+        self.last
+    }
+
+    #[cfg(feature = "fan")]
+    fn drive_fans<F: FanActuator>(&mut self, fans: &mut F, now_ms: u64) {
+        for fan in 0..self.thermal.fans().len() {
+            #[cfg(feature = "fan-tach")]
+            if let Some(pulses) = fans.tach_pulses(fan as u8) {
+                let driven = self.fan_sent[fan].is_some_and(|o| o.on());
+                self.thermal.fan_tach(fan, driven, pulses, now_ms, self.fan_stall_ms);
+            }
+            let Some(out) = self.thermal.fan_output(fan) else { continue };
+            if self.fan_sent[fan] == Some(out) {
+                continue;
+            }
+            match fans.set_fan(fan as u8, out) {
+                Ok(()) => {
+                    self.fan_sent[fan] = Some(out);
+                    self.thermal.fan_applied(fan, out, now_ms);
+                }
+                Err(_) => {
+                    self.fan_sent[fan] = None;
+                    if out.on() {
+                        self.thermal.fan_unactuated(fan);
+                    }
+                }
+            }
+        }
+    }
+
+    fn evaluate<H: SensorBank + OppActuator>(&mut self, hw: &mut H, model: &EnergyModel, now_ms: u64, inp: &Inputs) {
         self.ticks = self.ticks.wrapping_add(1);
         self.applied = [None; MAX_DOMAINS];
         for z in 0..self.thermal.zones().len() {
@@ -307,7 +425,5 @@ impl Runtime {
                 self.applied[dom] = Some((lim.opp, check_applied(w, lim.opp, r)));
             }
         }
-        self.last = self.thermal.settle(now_ms);
-        self.last
     }
 }

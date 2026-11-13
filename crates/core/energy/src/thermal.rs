@@ -61,9 +61,24 @@
 //! (`azos_thermal::runtime::Runtime::tick`), which hands the level to the
 //! power service and performs the orderly shutdown; the clock stays at the
 //! floor meanwhile.
+//!
+//! # Fans
+//!
+//! With the cargo feature `fan` a zone's maps may also name a fan
+//! ([`FanMap`], [`crate::fan`]): the same step governor moves the fan's state,
+//! a lost sensor runs it at its deepest state, and the caller applies
+//! [`Thermal::fan_output`] and reports back what happened
+//! ([`Thermal::fan_applied`], [`Thermal::fan_unactuated`],
+//! [`Thermal::fan_tach`]). A fan that was asked to turn and did not (the
+//! command was refused, or with `fan-tach` it gave no pulse for the stall
+//! time) holds the level at least cautious, as a floor-bound domain does.
 
 use crate::governor::{deadline_floor_opp, safety_floor_opp};
 use crate::model::{EnergyModel, PerfDomain, MAX_DOMAINS};
+#[cfg(feature = "fan")]
+use crate::fan::{FanOut, FanSpec, MAX_FANS};
+#[cfg(feature = "fan-tach")]
+use crate::fan::{Tach, TachChange};
 
 /// Zones one [`Thermal`] holds: as many as the device-tree reader records.
 pub const MAX_ZONES: usize = 8;
@@ -74,6 +89,9 @@ pub const MAX_TRIPS: usize = 6;
 pub const MAX_MAPS: usize = 6;
 /// Bytes of a zone name.
 pub const ZONE_NAME_LEN: usize = 16;
+/// Fan cooling maps per zone.
+#[cfg(feature = "fan")]
+pub const MAX_FAN_MAPS: usize = 4;
 /// Records kept (the most recent).
 pub const LOG_LEN: usize = 16;
 /// Consecutive failed reads after which a sensor counts as lost.
@@ -94,7 +112,8 @@ pub const LEVEL_CONTAINED: u8 = 3;
 pub enum TripKind {
     /// Cool by capping the clock (cooling maps apply).
     Passive = 0,
-    /// A fan or similar: recorded, no clock action of its own.
+    /// A fan or similar: recorded; with the feature `fan` its fan maps
+    /// apply (no clock action of its own).
     Active = 1,
     /// Capping was not enough: the system slows down ([`LEVEL_SLOW`]).
     Hot = 2,
@@ -136,6 +155,38 @@ impl CoolingMap {
     const EMPTY: Self = Self { trip: 0, domain: 0, min_state: 0, max_state: 0 };
 }
 
+/// While trip `trip` is active, run fan `fan` at a state between `min_state`
+/// and `max_state` (indices of its duty table).
+#[cfg(feature = "fan")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanMap {
+    /// Index into the zone's trips.
+    pub trip: u8,
+    /// Index into the [`Thermal`]'s fans.
+    pub fan: u8,
+    /// Lowest state while the trip is active.
+    pub min_state: u8,
+    /// Highest state the map may reach.
+    pub max_state: u8,
+}
+
+#[cfg(feature = "fan")]
+impl FanMap {
+    const EMPTY: Self = Self { trip: 0, fan: 0, min_state: 0, max_state: 0 };
+}
+
+/// One evaluation step of a map's state: up while the reading is at or above
+/// the trip, held inside its hysteresis band, down below it.
+fn step(s: u8, min: u8, max: u8, at_or_above: bool, active: bool) -> u8 {
+    if at_or_above {
+        (s + 1).clamp(min, max)
+    } else if !active {
+        s.saturating_sub(1)
+    } else {
+        s
+    }
+}
+
 /// Why a zone or a map was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThermalFault {
@@ -152,8 +203,18 @@ pub enum ThermalFault {
     BadMapTrip,
     /// A map names a domain the model does not have.
     BadMapDomain,
-    /// `min_state > max_state`, or `max_state` past the domain's OPP table.
+    /// `min_state > max_state`, or `max_state` past the domain's OPP table
+    /// (a fan's duty table).
     BadMapStates,
+    /// More than [`MAX_FANS`].
+    #[cfg(feature = "fan")]
+    TooManyFans,
+    /// More than [`MAX_FAN_MAPS`] in a zone.
+    #[cfg(feature = "fan")]
+    TooManyFanMaps,
+    /// A fan map names a fan the [`Thermal`] does not have.
+    #[cfg(feature = "fan")]
+    BadMapFan,
 }
 
 /// One thermal zone.
@@ -172,6 +233,10 @@ pub struct Zone {
     n_trips: u8,
     maps: [CoolingMap; MAX_MAPS],
     n_maps: u8,
+    #[cfg(feature = "fan")]
+    fan_maps: [FanMap; MAX_FAN_MAPS],
+    #[cfg(feature = "fan")]
+    n_fan_maps: u8,
 }
 
 impl Zone {
@@ -185,6 +250,10 @@ impl Zone {
         n_trips: 0,
         maps: [CoolingMap::EMPTY; MAX_MAPS],
         n_maps: 0,
+        #[cfg(feature = "fan")]
+        fan_maps: [FanMap::EMPTY; MAX_FAN_MAPS],
+        #[cfg(feature = "fan")]
+        n_fan_maps: 0,
     };
 
     /// A zone named `name` (truncated) read by `sensor`, with no trip yet.
@@ -239,6 +308,34 @@ impl Zone {
         Ok(())
     }
 
+    /// The fan maps, in declaration order.
+    #[cfg(feature = "fan")]
+    pub fn fan_maps(&self) -> &[FanMap] {
+        &self.fan_maps[..self.n_fan_maps as usize]
+    }
+
+    /// Append a fan map, checked against the zone's trips and `fans` (the
+    /// [`Thermal`]'s, [`Thermal::fans`]).
+    #[cfg(feature = "fan")]
+    pub fn push_fan_map(&mut self, m: FanMap, fans: &[FanSpec]) -> Result<(), ThermalFault> {
+        if self.n_fan_maps as usize >= MAX_FAN_MAPS {
+            return Err(ThermalFault::TooManyFanMaps);
+        }
+        match self.trips().get(m.trip as usize) {
+            Some(t) if t.kind != TripKind::Critical => {}
+            _ => return Err(ThermalFault::BadMapTrip),
+        }
+        let Some(f) = fans.get(m.fan as usize) else {
+            return Err(ThermalFault::BadMapFan);
+        };
+        if m.min_state > m.max_state || m.max_state > f.max_state() {
+            return Err(ThermalFault::BadMapStates);
+        }
+        self.fan_maps[self.n_fan_maps as usize] = m;
+        self.n_fan_maps += 1;
+        Ok(())
+    }
+
     /// Milliseconds between reads given whether cooling is under way.
     pub fn interval_ms(&self, cooling: bool) -> u32 {
         let idle = if self.poll_ms == 0 { DEFAULT_POLL_MS } else { self.poll_ms };
@@ -271,6 +368,21 @@ pub enum Event {
     SensorLost = 7,
     /// The zone's sensor answered again.
     SensorBack = 8,
+    // The fan events exist in every build (a crate matching on `Event` does
+    // not depend on this crate's features); only a build with `fan` (and
+    // `fan-tach`, the last two) records them.
+    /// Fan `arg`'s duty went to 0 and its supply was cut.
+    FanOff = 9,
+    /// Fan `arg`'s supply was switched back on.
+    FanOn = 10,
+    /// Fan `arg` was asked to turn and its command was refused.
+    FanRefused = 11,
+    /// Fan `arg` takes its commands again.
+    FanAccepted = 12,
+    /// Fan `arg` was driven and gave no tachometer pulse for the stall time.
+    FanStall = 13,
+    /// Fan `arg`, stalled, turns again.
+    FanSpin = 14,
 }
 
 /// One entry of the event ring.
@@ -282,7 +394,7 @@ pub struct Record {
     pub zone: u8,
     /// What.
     pub event: Event,
-    /// Trip, domain or level, per [`Event`].
+    /// Trip, domain, level or fan, per [`Event`].
     pub arg: u8,
     /// The reading that caused it (0 for a sensor event).
     pub temp_mdeg: i32,
@@ -331,10 +443,57 @@ struct ZoneState {
     fails: u8,
     /// When the zone was last read (or failed to be), if ever.
     polled_ms: Option<u64>,
+    /// Current state of each fan map.
+    #[cfg(feature = "fan")]
+    fan_steps: [u8; MAX_FAN_MAPS],
 }
 
 impl ZoneState {
-    const EMPTY: Self = Self { active: 0, steps: [0; MAX_MAPS], fails: 0, polled_ms: None };
+    const EMPTY: Self = Self {
+        active: 0,
+        steps: [0; MAX_MAPS],
+        fails: 0,
+        polled_ms: None,
+        #[cfg(feature = "fan")]
+        fan_steps: [0; MAX_FAN_MAPS],
+    };
+}
+
+/// The fans and what became of their last commands.
+#[cfg(feature = "fan")]
+struct Fans {
+    spec: [FanSpec; MAX_FANS],
+    n: u8,
+    /// Per fan, the supply state last applied (`None`: never commanded).
+    power: [Option<bool>; MAX_FANS],
+    /// Fans whose command was refused in the evaluation under way.
+    refused: u8,
+    /// ... and in the previous one.
+    refused_seen: u8,
+    #[cfg(feature = "fan-tach")]
+    tach: [Tach; MAX_FANS],
+}
+
+#[cfg(feature = "fan")]
+impl Fans {
+    const EMPTY: Self = Self {
+        spec: [FanSpec::EMPTY; MAX_FANS],
+        n: 0,
+        power: [None; MAX_FANS],
+        refused: 0,
+        refused_seen: 0,
+        #[cfg(feature = "fan-tach")]
+        tach: [Tach::NEW; MAX_FANS],
+    };
+
+    /// A fan is not cooling although it was asked to.
+    fn failing(&self) -> bool {
+        #[cfg(feature = "fan-tach")]
+        if self.tach[..self.n as usize].iter().any(|t| t.stalled()) {
+            return true;
+        }
+        self.refused_seen != 0
+    }
 }
 
 /// The thermal state of the machine: zones, their live state and the ring.
@@ -350,6 +509,8 @@ pub struct Thermal {
     shutdown: bool,
     log: [Record; LOG_LEN],
     logged: u32,
+    #[cfg(feature = "fan")]
+    fans: Fans,
 }
 
 impl Thermal {
@@ -365,6 +526,8 @@ impl Thermal {
             shutdown: false,
             log: [NO_RECORD; LOG_LEN],
             logged: 0,
+            #[cfg(feature = "fan")]
+            fans: Fans::EMPTY,
         }
     }
 
@@ -384,6 +547,25 @@ impl Thermal {
     /// The zones.
     pub fn zones(&self) -> &[Zone] {
         &self.zones[..self.n_zones as usize]
+    }
+
+    /// Add a fan; returns its index (what a [`FanMap`] names). Add the fans
+    /// before the zones whose maps name them.
+    #[cfg(feature = "fan")]
+    pub fn push_fan(&mut self, f: FanSpec) -> Result<u8, ThermalFault> {
+        let n = self.fans.n as usize;
+        if n >= MAX_FANS {
+            return Err(ThermalFault::TooManyFans);
+        }
+        self.fans.spec[n] = f;
+        self.fans.n += 1;
+        Ok(n as u8)
+    }
+
+    /// The fans.
+    #[cfg(feature = "fan")]
+    pub fn fans(&self) -> &[FanSpec] {
+        &self.fans.spec[..self.fans.n as usize]
     }
 
     fn push_record(&mut self, r: Record) {
@@ -463,11 +645,14 @@ impl Thermal {
         for (k, m) in zone.maps().iter().enumerate() {
             let bit = 1u8 << m.trip;
             let s = &mut self.st[z].steps[k];
-            if at_or_above & bit != 0 {
-                *s = (*s + 1).clamp(m.min_state, m.max_state);
-            } else if active & bit == 0 {
-                *s = s.saturating_sub(1);
-            }
+            *s = step(*s, m.min_state, m.max_state, at_or_above & bit != 0, active & bit != 0);
+        }
+        #[cfg(feature = "fan")]
+        for (k, m) in zone.fan_maps().iter().enumerate() {
+            let bit = 1u8 << m.trip;
+            let held = if cfg!(feature = "fan-hyst-canary") { at_or_above } else { active };
+            let s = &mut self.st[z].fan_steps[k];
+            *s = step(*s, m.min_state, m.max_state, at_or_above & bit != 0, held & bit != 0);
         }
         upd
     }
@@ -504,6 +689,83 @@ impl Thermal {
             }
         }
         s
+    }
+
+    /// The state of fan `fan`: the largest over every fan map naming it. A map
+    /// of a zone whose sensor is lost counts at its `max_state`, as in
+    /// [`Thermal::cap_state`].
+    #[cfg(feature = "fan")]
+    pub fn fan_state(&self, fan: usize) -> u8 {
+        let mut s = 0;
+        for z in 0..self.n_zones as usize {
+            let blind = self.st[z].fails >= SENSOR_FAIL_LIMIT;
+            for (k, m) in self.zones[z].fan_maps().iter().enumerate() {
+                if m.fan as usize == fan {
+                    let v = if blind { m.max_state } else { self.st[z].fan_steps[k] };
+                    s = if cfg!(feature = "fan-curve-canary") { v } else { s.max(v) };
+                }
+            }
+        }
+        s
+    }
+
+    /// What fan `fan` should be told now: the duty of its state, and its
+    /// supply cut at duty 0 if it has a switch. `None` for a fan it does not
+    /// have.
+    #[cfg(feature = "fan")]
+    pub fn fan_output(&self, fan: usize) -> Option<FanOut> {
+        Some(self.fans().get(fan)?.output(self.fan_state(fan)))
+    }
+
+    /// `out` reached fan `fan` at `now_ms`: a supply cut, or a restore after
+    /// one, is recorded.
+    #[cfg(feature = "fan")]
+    pub fn fan_applied(&mut self, fan: usize, out: FanOut, now_ms: u64) {
+        let Some(spec) = self.fans().get(fan).copied() else {
+            return;
+        };
+        let was = self.fans.power[fan].replace(out.power);
+        if spec.supply && was != Some(out.power) && (was.is_some() || !out.power) {
+            let event = if out.power { Event::FanOn } else { Event::FanOff };
+            self.push_record(Record { now_ms, zone: 0, event, arg: fan as u8, temp_mdeg: 0 });
+        }
+    }
+
+    /// Fan `fan` refused a command that would have driven it: the same to the
+    /// level as a domain the clock could not move ([`Thermal::unactuated`]).
+    #[cfg(feature = "fan")]
+    pub fn fan_unactuated(&mut self, fan: usize) {
+        if fan < self.fans.n as usize {
+            self.fans.refused |= 1 << fan;
+        }
+    }
+
+    /// Fan `fan`'s tachometer counted `pulses` since its last read, while
+    /// the fan was `driven` (the output in force during that window); see
+    /// [`crate::fan::Tach::sample`]. A stall, and its end, are recorded.
+    #[cfg(feature = "fan-tach")]
+    pub fn fan_tach(&mut self, fan: usize, driven: bool, pulses: u32, now_ms: u64, stall_ms: u32) {
+        let Some(ppr) = self.fans().get(fan).map(|f| f.ppr).filter(|&p| p != 0) else {
+            return;
+        };
+        let event = match self.fans.tach[fan].sample(driven, pulses, ppr, now_ms, stall_ms) {
+            TachChange::None => return,
+            TachChange::Stalled => Event::FanStall,
+            TachChange::Spinning => Event::FanSpin,
+        };
+        self.push_record(Record { now_ms, zone: 0, event, arg: fan as u8, temp_mdeg: 0 });
+    }
+
+    /// Fan `fan`'s speed over its last tachometer window.
+    #[cfg(feature = "fan-tach")]
+    pub fn fan_rpm(&self, fan: usize) -> Option<u32> {
+        self.fans.tach.get(fan).filter(|_| fan < self.fans.n as usize)?.rpm()
+    }
+
+    /// Fan `fan` is stalled.
+    #[cfg(feature = "fan-tach")]
+    pub fn fan_stalled(&self, fan: usize) -> bool {
+        fan < self.fans.n as usize && self.fans.tach[fan].stalled()
     }
 
     /// The OPP `domain` (number `dom` in the model) may run at, given what
@@ -574,11 +836,34 @@ impl Thermal {
         }
         self.bound_seen = self.bound;
         self.bound = 0;
+        #[cfg(feature = "fan")]
+        let level = self.settle_fans(level, now_ms);
         if level != self.level {
             self.level = level;
             self.push_record(Record { now_ms, zone: 0, event: Event::Level, arg: level, temp_mdeg: 0 });
         }
         Settled { level, shutdown: self.shutdown }
+    }
+
+    /// Record the fans whose refusal began or ended, and raise `level` to
+    /// cautious while a fan that was asked to cool does not.
+    #[cfg(feature = "fan")]
+    fn settle_fans(&mut self, level: u8, now_ms: u64) -> u8 {
+        for fan in 0..self.fans.n {
+            let bit = 1u8 << fan;
+            let (was, is) = (self.fans.refused_seen & bit != 0, self.fans.refused & bit != 0);
+            if is != was {
+                let event = if is { Event::FanRefused } else { Event::FanAccepted };
+                self.push_record(Record { now_ms, zone: 0, event, arg: fan, temp_mdeg: 0 });
+            }
+        }
+        self.fans.refused_seen = self.fans.refused;
+        self.fans.refused = 0;
+        if self.fans.failing() {
+            level.max(LEVEL_CAUTIOUS)
+        } else {
+            level
+        }
     }
 
     /// Active trips of zone `z`, one bit per trip.

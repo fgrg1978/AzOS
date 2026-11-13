@@ -22,6 +22,11 @@
 //! * `x86_pc` — the x86_64 actuator and meter: the HWP and CPPC level requests
 //!   and RAPL's energy against a fake CPU, and the runtime over the sensor's
 //!   board object (`x86_pc.rs`).
+//! * `fan` (features `fan`, `fan-tach`) — fans as cooling devices: the curve
+//!   of the active trips and its hysteresis, the supply cut at duty 0, the
+//!   tachometer's speed and the stall, the `pwm-fan` reader, and the runtime
+//!   driving a fake board (`fan.rs`). Without `fan`, `dt::without_fan_*`
+//!   pins that the same tree's fan entries are dropped coolers.
 //! * `runtime` — `azos_thermal::runtime::Runtime::tick` against fake
 //!   hardware: heat pulls a clock down to the floor and no further, release
 //!   puts the clock back, an actuator that cannot move raises the level,
@@ -53,6 +58,9 @@ fn by_reg(reg: u64) -> Option<usize> {
 
 #[cfg(test)]
 mod x86_pc;
+
+#[cfg(all(test, feature = "fan"))]
+mod fan;
 
 #[cfg(test)]
 mod thermal {
@@ -529,6 +537,21 @@ mod dt {
     fn raw() -> DtThermal {
         let blob = fixture("thermal-2zone.dtb");
         unsafe { dtb_thermal(blob.as_ptr()) }.expect("readable blob")
+    }
+
+    /// Kconfig FAN off: the reader still sees the `pwm-fan` nodes, but no fan
+    /// is built and every entry naming one is a dropped cooler; the CPU map
+    /// and the zone stay.
+    #[cfg(not(feature = "fan"))]
+    #[test]
+    fn without_fan_the_fan_entries_are_dropped_coolers() {
+        let mut dt = unsafe { dtb_thermal(fixture("fan.dtb").as_ptr()) }.expect("readable blob");
+        assert_eq!(dt.fans().len(), 3);
+        azos_thermal::dt::cpus_by_logical(&mut dt, &by_reg);
+        let b = build(&dt, &crate::model(0), |p, c| (p != 0 && c == 0).then_some(0));
+        assert_eq!(b.thermal.zones().len(), 1);
+        assert_eq!(b.thermal.zones()[0].maps().len(), 1);
+        assert_eq!(b.coolers_dropped, 4);
     }
 
     #[test]

@@ -59,6 +59,22 @@ firmware-model-canary = []
 # reported. The named tests must fail. Never in a real build.
 apply-canary = []
 apply-overdue-canary = []
+# Kconfig FAN (`azos_thermal/fan`): fans as cooling devices of the thermal
+# zones (`fan.rs`, the fan maps of `thermal.rs`). Off, no fan code is built.
+fan = []
+# Kconfig FAN_TACH: the tachometer's speed and the stall record (`fan::Tach`).
+fan-tach = ["fan"]
+# Host canaries for the fans (tests/host/thermal-tests, `fan`), one per
+# behaviour; the named test must fail. Never in a real build. curve: a fan
+# named by several maps takes the last one's state, not the largest. hyst: a
+# fan map's state falls as soon as the reading is under the trip, ignoring the
+# hysteresis. powercut: a switched supply is never cut. tach: the speed
+# ignores the pulses per revolution. stall: a silent driven fan never stalls.
+fan-curve-canary = ["fan"]
+fan-hyst-canary = ["fan"]
+fan-powercut-canary = ["fan"]
+fan-tach-canary = ["fan-tach"]
+fan-stall-canary = ["fan-tach"]
 
 [dependencies]
 azos_abi = { workspace = true }

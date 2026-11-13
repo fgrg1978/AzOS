@@ -13248,6 +13248,26 @@ host_job host_canary_row "gpio: freed number reuse canary" drivers-tests instanc
 host_job host_canary_row "gpio: unbind drain canary" drivers-tests instances-no-drain-canary an_unbind_waits_for_the_op_inside_the_controller
 host_job host_canary_row "sensor: board block reservation canary" drivers-tests sensor-reserve-canary the_board_block_is_reserved_and_the_thermal_sensors_follow_it
 host_job host_canary_row "sensor: robot numbers canary" behavior-tests robot-sensors-swap-canary the_robot_attaches_each_sensor_at_its_topology_number
+# Fans as cooling devices (Kconfig FAN, FAN_TACH; tests/host/thermal-tests
+# src/fan.rs): the curve of the active trips, its hysteresis, the supply cut at
+# duty 0 and its records, a refused command, the pwm-fan tree, FAN_TACH off
+# (no stall can be seen), the tachometer's speed and the stall. FAN off is the
+# suite's default run (`dt::without_fan_the_fan_entries_are_dropped_coolers`).
+# One canary per behaviour.
+host_job host_feature_row "thermal: fan curve" thermal-tests fan the_fan_follows_the_curve_of_its_active_trips
+host_job host_feature_row "thermal: fan hysteresis" thermal-tests fan the_fan_holds_its_duty_inside_the_hysteresis_band
+host_job host_feature_row "thermal: fan supply cut" thermal-tests fan a_switched_fan_has_its_supply_cut_at_duty_zero
+host_job host_feature_row "thermal: fan supply records" thermal-tests fan the_runtime_records_the_supply_cut_and_its_restore
+host_job host_feature_row "thermal: fan refused" thermal-tests fan a_refused_fan_command_is_recorded_and_holds_the_level_cautious
+host_job host_feature_row "thermal: fan tree" thermal-tests fan the_fixture_builds_its_fans_and_fan_maps
+host_job host_feature_row "thermal: fan without tach" thermal-tests fan without_the_tachometer_no_stall_is_ever_recorded
+host_job host_feature_row "thermal: fan tach rpm" thermal-tests fan-tach rpm_is_pulses_over_the_window_per_revolution
+host_job host_feature_row "thermal: fan stall" thermal-tests fan-tach a_stalled_fan_is_recorded_and_holds_the_level_cautious_until_it_spins
+host_job host_canary_row "thermal: fan curve canary" thermal-tests fan-curve-canary the_fan_follows_the_curve_of_its_active_trips
+host_job host_canary_row "thermal: fan hysteresis canary" thermal-tests fan-hyst-canary the_fan_holds_its_duty_inside_the_hysteresis_band
+host_job host_canary_row "thermal: fan supply cut canary" thermal-tests fan-powercut-canary a_switched_fan_has_its_supply_cut_at_duty_zero
+host_job host_canary_row "thermal: fan tach rpm canary" thermal-tests fan-tach-canary rpm_is_pulses_over_the_window_per_revolution
+host_job host_canary_row "thermal: fan stall canary" thermal-tests fan-stall-canary a_driven_fan_without_pulses_stalls_after_the_stall_time
 host_job host_canary_row "extension: devices phase canary" actuation-tests devices-phase-canary each_boot_phase_runs_once_and_in_order
 host_job host_canary_row "sensors: stream drop canary" drivers-tests sensor-drop-canary a_stream_loses_no_sample_at_the_rate_it_is_read
 # The AHCI host driver (crates/drivers/block/src/ahci.rs), over the model of an

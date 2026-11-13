@@ -21,6 +21,16 @@
 //!   A cooler that names an unknown CPU, a CPU in no domain or an unknown
 //!   trip is dropped and counted.
 //!
+//! * **Fans** (feature `fan`). Every `pwm-fan` node becomes a fan
+//!   ([`azos_energy::fan::FanSpec`]): its `cooling-levels` the duty table
+//!   (none: off and full, two states), a tachometer when it has an interrupt
+//!   (`pulses-per-revolution`, 2 when absent, as the binding says), a
+//!   switched supply when it has a `fan-supply`. A `cooling-device` entry
+//!   that names a fan instead of a CPU is a fan map, its states clamped to
+//!   the fan's table as a CPU's are to its OPPs. A fan whose table falls
+//!   (more heat, less duty) is dropped and counted, and so is every entry
+//!   that names it.
+//!
 //! Dropping instead of refusing the whole tree is deliberate: a zone's
 //! `critical` trip protects the silicon whether or not its cooling maps
 //! resolve, so one bad map must not take the zone with it. What was dropped
@@ -31,6 +41,24 @@ use azos_dtb::{
 };
 use azos_energy::model::EnergyModel;
 use azos_energy::thermal::{CoolingMap, Thermal, ThermalFault, Trip, TripKind, Zone, MAX_TRIPS};
+#[cfg(feature = "fan")]
+use azos_energy::fan::{FanSpec, DUTY_FULL, MAX_FANS};
+#[cfg(feature = "fan")]
+use azos_energy::thermal::FanMap;
+#[cfg(feature = "fan")]
+use azos_dtb::{DtFan, DT_FANS};
+
+#[cfg(feature = "fan")]
+const _: () = assert!(DT_FANS == MAX_FANS);
+
+/// The fans [`build`] kept: their specs, and for each `pwm-fan` node of the
+/// tree the fan it became.
+#[cfg(feature = "fan")]
+struct Fans {
+    spec: [FanSpec; MAX_FANS],
+    n: usize,
+    of_node: [Option<u8>; DT_FANS],
+}
 
 /// What [`build`] made and what it had to leave out.
 pub struct Built {
@@ -44,6 +72,27 @@ pub struct Built {
     pub coolers_dropped: u8,
     /// The reader or a zone ran out of room.
     pub truncated: bool,
+    /// `pwm-fan` nodes dropped (a falling duty table, or a table past
+    /// [`azos_energy::fan::MAX_LEVELS`]).
+    #[cfg(feature = "fan")]
+    pub fans_dropped: u8,
+}
+
+/// The fan a `pwm-fan` node describes.
+#[cfg(feature = "fan")]
+fn fan_spec(f: &DtFan) -> Option<FanSpec> {
+    if f.truncated {
+        return None;
+    }
+    let ppr = if !f.tach {
+        0
+    } else if f.ppr == 0 {
+        2
+    } else {
+        u8::try_from(f.ppr).ok()?
+    };
+    let levels: &[u8] = if f.n_levels == 0 { &[0, DUTY_FULL] } else { f.levels() };
+    FanSpec::new(levels, ppr, f.supply != 0).ok()
 }
 
 /// The kind of a trip's `type`, if known.
@@ -95,6 +144,23 @@ pub fn build(dt: &DtThermal, model: &EnergyModel, resolve: impl Fn(u32, u32) -> 
         trips_dropped: 0,
         coolers_dropped: 0,
         truncated: dt.truncated,
+        #[cfg(feature = "fan")]
+        fans_dropped: 0,
+    };
+    #[cfg(feature = "fan")]
+    let fans = {
+        let mut fans = Fans { spec: [FanSpec::EMPTY; MAX_FANS], n: 0, of_node: [None; DT_FANS] };
+        for (i, f) in dt.fans().iter().enumerate() {
+            match fan_spec(f).map(|spec| (spec, b.thermal.push_fan(spec))) {
+                Some((spec, Ok(n))) => {
+                    fans.spec[n as usize] = spec;
+                    fans.n = n as usize + 1;
+                    fans.of_node[i] = Some(n);
+                }
+                _ => b.fans_dropped = b.fans_dropped.saturating_add(1),
+            }
+        }
+        fans
     };
     for dz in dt.zones() {
         b.truncated |= dz.truncated;
@@ -102,7 +168,15 @@ pub fn build(dt: &DtThermal, model: &EnergyModel, resolve: impl Fn(u32, u32) -> 
             b.zones_dropped = b.zones_dropped.saturating_add(1);
             continue;
         };
-        let zone = zone_of(dt, dz, model, sensor, &mut b);
+        let zone = zone_of(
+            dt,
+            dz,
+            model,
+            sensor,
+            &mut b,
+            #[cfg(feature = "fan")]
+            &fans,
+        );
         if zone.trips().is_empty() || b.thermal.push_zone(zone).is_err() {
             b.zones_dropped = b.zones_dropped.saturating_add(1);
         }
@@ -110,7 +184,14 @@ pub fn build(dt: &DtThermal, model: &EnergyModel, resolve: impl Fn(u32, u32) -> 
     b
 }
 
-fn zone_of(dt: &DtThermal, dz: &DtZone, model: &EnergyModel, sensor: u8, b: &mut Built) -> Zone {
+fn zone_of(
+    dt: &DtThermal,
+    dz: &DtZone,
+    model: &EnergyModel,
+    sensor: u8,
+    b: &mut Built,
+    #[cfg(feature = "fan")] fans: &Fans,
+) -> Zone {
     let mut zone = Zone::new(dz.name(), sensor);
     zone.poll_passive_ms = dz.poll_passive_ms;
     zone.poll_ms = dz.poll_ms;
@@ -133,6 +214,13 @@ fn zone_of(dt: &DtThermal, dz: &DtZone, model: &EnergyModel, sensor: u8, b: &mut
             .position(|t| t.phandle != 0 && t.phandle == m.trip)
             .and_then(|i| index[i]);
         for c in m.coolers() {
+            #[cfg(feature = "fan")]
+            if let Some(i) = dt.fans().iter().position(|f| c.phandle != 0 && f.phandle == c.phandle) {
+                if !fan_map(&mut zone, trip, fans.of_node[i], c, fans) {
+                    b.coolers_dropped = b.coolers_dropped.saturating_add(1);
+                }
+                continue;
+            }
             let placed = (|| {
                 let trip = trip?;
                 let cpu = cpu_of(dt, c.phandle)?;
@@ -161,4 +249,19 @@ fn zone_of(dt: &DtThermal, dz: &DtZone, model: &EnergyModel, sensor: u8, b: &mut
         }
     }
     zone
+}
+
+/// Place the entry `c` naming fan `fan` under `trip`; false when it cannot be
+/// (the trip or the fan was dropped, or the zone is full).
+#[cfg(feature = "fan")]
+fn fan_map(zone: &mut Zone, trip: Option<u8>, fan: Option<u8>, c: &azos_dtb::DtCooler, fans: &Fans) -> bool {
+    let (Some(trip), Some(fan)) = (trip, fan) else {
+        return false;
+    };
+    let deepest = fans.spec[fan as usize].max_state() as u32;
+    let min = if c.min == DT_THERMAL_NO_LIMIT { 0 } else { c.min.min(deepest) };
+    let max = if c.max == DT_THERMAL_NO_LIMIT { deepest } else { c.max.min(deepest) };
+    let map = FanMap { trip, fan, min_state: min.min(max) as u8, max_state: max as u8 };
+    zone.fan_maps().iter().any(|x| x.trip == map.trip && x.fan == map.fan)
+        || zone.push_fan_map(map, &fans.spec[..fans.n]).is_ok()
 }

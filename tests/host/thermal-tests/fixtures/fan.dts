@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+// Fan host fixture (Kconfig FAN): one CPU, a NAS-style case fan on PWM
+// channel 1 with a tachometer and a switched supply, a second fan with no
+// cooling-levels, tachometer or supply, a fan whose levels fall, and a disabled
+// one. The board zone has two active trips mapping the case fan to states 1
+// and 2..3 (the curve), a passive trip capping the CPU, and an entry naming
+// the falling fan. Invented numbers.
+// Rebuild: dtc -I dts -O dtb -o fan.dtb fan.dts
+/dts-v1/;
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "azos,fan-fixture";
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		cpu0: cpu@0 { device_type = "cpu"; reg = <0>; #cooling-cells = <2>; };
+	};
+	pwm: pwm@10020000 {
+		compatible = "azos,fixture-pwm";
+		reg = <0x0 0x10020000 0x0 0x1000>;
+		#pwm-cells = <3>;
+	};
+	gpio: gpio@10030000 {
+		compatible = "azos,fixture-gpio";
+		reg = <0x0 0x10030000 0x0 0x1000>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+	fan_pwr: regulator-fan {
+		compatible = "regulator-fixed";
+		regulator-name = "fan-12v";
+		gpio = <&gpio 7 0>;
+		enable-active-high;
+	};
+	tsens: temp-sensor@120e0000 {
+		compatible = "azos,fixture-temp";
+		reg = <0x0 0x120e0000 0x0 0x10000>;
+		#thermal-sensor-cells = <1>;
+	};
+	case_fan: fan-0 {
+		compatible = "pwm-fan";
+		pwms = <&pwm 1 40000 0>;
+		cooling-levels = <0 102 170 255>;
+		pulses-per-revolution = <2>;
+		interrupt-parent = <&gpio>;
+		interrupts = <33 2>;
+		fan-supply = <&fan_pwr>;
+		#cooling-cells = <2>;
+	};
+	plain_fan: fan-1 {
+		compatible = "pwm-fan";
+		pwms = <&pwm 2 25000 0>;
+		#cooling-cells = <2>;
+	};
+	bad_fan: fan-2 {
+		compatible = "pwm-fan";
+		pwms = <&pwm 3 25000 0>;
+		cooling-levels = <0 200 100>;
+		#cooling-cells = <2>;
+	};
+	fan-3 {
+		compatible = "pwm-fan";
+		pwms = <&pwm 4 25000 0>;
+		status = "disabled";
+	};
+	thermal-zones {
+		board-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <2000>;
+			thermal-sensors = <&tsens 0>;
+			trips {
+				fan_low: trip0 {
+					temperature = <45000>;
+					hysteresis = <3000>;
+					type = "active";
+				};
+				fan_high: trip1 {
+					temperature = <60000>;
+					hysteresis = <3000>;
+					type = "active";
+				};
+				board_alert: trip2 {
+					temperature = <80000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				board_crit: trip3 {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+			cooling-maps {
+				map0 {
+					trip = <&fan_low>;
+					cooling-device = <&case_fan 1 1>, <&plain_fan 0xffffffff 0xffffffff>;
+				};
+				map1 {
+					trip = <&fan_high>;
+					cooling-device = <&case_fan 2 0xffffffff>, <&bad_fan 1 2>;
+				};
+				map2 {
+					trip = <&board_alert>;
+					cooling-device = <&cpu0 0xffffffff 0xffffffff>;
+				};
+			};
+		};
+	};
+};

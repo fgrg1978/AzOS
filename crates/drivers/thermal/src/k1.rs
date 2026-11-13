@@ -119,7 +119,7 @@ use azos_dtb::{DtOppTable, DtThermal, DT_ENERGY_OPPS};
 use azos_energy::model::{EnergyModel, Opp};
 use azos_energy::opp::{ActuateError, OppActuator};
 
-use crate::dt::{self, Built};
+use crate::dt;
 use crate::runtime::{Report, Runtime};
 use crate::sensor::{SensorBank, SensorError};
 
@@ -582,9 +582,7 @@ pub fn runtime_from_dt(
     model: &EnergyModel,
     boot_khz: impl Fn(usize) -> Option<u32>,
 ) -> (Runtime, Report) {
-    let Built { thermal, zones_dropped, trips_dropped, coolers_dropped, truncated } = dt::build(dt, model, sensor_of);
-    let report = Report { zones: thermal.zones().len() as u8, zones_dropped, trips_dropped, coolers_dropped, truncated };
-    let mut rt = Runtime::new(thermal);
+    let (mut rt, report) = Runtime::from_built(dt::build(dt, model, sensor_of));
     rt.assume_boot(model, boot_khz);
     (rt, report)
 }
