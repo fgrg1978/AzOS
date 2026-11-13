@@ -64,29 +64,29 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 875. Domains: 11.
+Options and choices: 895. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 842 | 234 | 33 | 0 |
-| robot | 871 | 258 | 4 | 28 |
-| industrial | 843 | 245 | 32 | 0 |
-| automotive | 842 | 249 | 33 | 0 |
-| firmware | 820 | 190 | 55 | 0 |
-| iot-hmi | 842 | 256 | 33 | 0 |
-| wearable | 820 | 205 | 55 | 0 |
-| gateway | 842 | 245 | 33 | 0 |
-| desktop | 842 | 257 | 33 | 0 |
-| server | 842 | 253 | 33 | 0 |
-| microvm | 842 | 217 | 33 | 0 |
+| generic | 859 | 241 | 36 | 0 |
+| robot | 891 | 273 | 4 | 31 |
+| industrial | 860 | 257 | 35 | 0 |
+| automotive | 859 | 260 | 36 | 0 |
+| firmware | 832 | 193 | 63 | 0 |
+| iot-hmi | 859 | 265 | 36 | 0 |
+| wearable | 832 | 208 | 63 | 0 |
+| gateway | 859 | 256 | 36 | 0 |
+| desktop | 859 | 268 | 36 | 0 |
+| server | 859 | 264 | 36 | 0 |
+| microvm | 859 | 224 | 36 | 0 |
 
 ### Domain-specific features
 
 Available in exactly one domain:
 
-- robot (28): `EFFECT_SPECULATION`, `EFFECT_WRITE_AHEAD`, `EXT_ROBOT`, `FLIGHT_TOOL_DRIVETRAIN`, `FRAME_POOL_BACKPRESSURE`, `FRAME_POOL_OVERWRITE_OLDEST`, `GEOFENCE`, `LINK_PROVISIONING_ENFORCED`, `MOTOR_COMMANDER_EXIT_STOP`, `PCI_SOC_HOST`, `RC_FAILSAFE_ESTOP`, `RC_INPUT`, `ROBOT_ACKERMANN`, `ROBOT_DRONE`, `ROBOT_HUMANOID`, `ROBOT_NONE`, `ROBOT_WHEELED`, `SOC_FRAMEWORKS`, `SOC_JH7110`, `SOC_K1`, `TOPOLOGY_DRIVETRAIN`, `USB_UVC`, `USERSPACE_BEHAVIOR`, `USERSPACE_COMPCLI`, `USERSPACE_FLIGHT`, `USERSPACE_REFLEX`, choice FRAME_POOL_POLICY, choice Robot type
+- robot (31): `EFFECT_FRESHNESS`, `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_LEASES`, `EFFECT_SPECULATION`, `EFFECT_WRITE_AHEAD`, `EXT_ROBOT`, `FLIGHT_TOOL_DRIVETRAIN`, `FRAME_POOL_BACKPRESSURE`, `FRAME_POOL_OVERWRITE_OLDEST`, `GEOFENCE`, `LINK_PROVISIONING_ENFORCED`, `MOTOR_COMMANDER_EXIT_STOP`, `PCI_SOC_HOST`, `RC_FAILSAFE_ESTOP`, `RC_INPUT`, `ROBOT_ACKERMANN`, `ROBOT_DRONE`, `ROBOT_HUMANOID`, `ROBOT_NONE`, `ROBOT_WHEELED`, `SOC_FRAMEWORKS`, `SOC_JH7110`, `SOC_K1`, `TOPOLOGY_DRIVETRAIN`, `USB_UVC`, `USERSPACE_BEHAVIOR`, `USERSPACE_COMPCLI`, `USERSPACE_FLIGHT`, `USERSPACE_REFLEX`, choice FRAME_POOL_POLICY, choice Robot type
 
 On by default in exactly one domain, available in others:
 
@@ -668,6 +668,7 @@ On by default in exactly one domain, available in others:
 | `LINUX_ABI` | Linux syscall personality (static Linux binaries) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `LINUX_DRIVERS` | Linux driver support (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LINUX_RUNTIME` | Host the Linux personality in a ring-3 runtime (trap reflect) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LX_SERVER_SKELETON` | Server skeleton only (development) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USERLAND_BOTH` | Both: native userland plus a Linux box | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
 | `USERLAND_LINUX` | Linux: BusyBox through the Linux personality | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
@@ -847,6 +848,8 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `CAP_SLOT_EXT` | Capability slots are 128 bits: badge and rights width | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `CAP_WEAK` | Weak (transitively read-only) capabilities for shadow rows | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DOMAIN_CAP` | A spawn mints a Cap&lt;Domain&gt; for the child: alert and narrow by handle | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DOMAIN_DEATH_NOTICE` | A Domain's end is a port source (PORT_SRC_DOMAIN) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `IPC_FASTPATH` | IPC fast path: a call or reply to a parked peer skips the dispatch | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `IPC_FASTPATH_RESUME` | IPC fast path: finish a parked peer's syscall and start it at its exit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `IPC_LABELS` | IPC: provenance labels, and the effect gate's meet over them | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
@@ -892,6 +895,7 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FW_MEM_VET` | Refuse firmware RAM that overlaps device windows or lacks the kernel image | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `KASAN` | Kernel address sanitizer: a shadow byte per 8 bytes of RAM, every load and store checked | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KHEAP_GUARD_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KHEAP_GUARD_N` | Off | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -1024,12 +1028,12 @@ On by default in exactly one domain, available in others:
 | `PROFILER` | Sampling profiler: timer-driven PC and stack samples | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RT_BLOCK_IO_CHECK` | Panic when a real-time task enters the block layer | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RT_CONSOLE_WIRE_CHECK` | Panic when a real-time task waits for the console wire | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SEC_LOG` | Sealed security log: security records hash-chained and sealed | ○ | ○ | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `SEC_LOG` | Sealed security log: security records hash-chained and sealed | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `SEC_LOG_SEAL_FORWARD` | forward-only: print each seal on the console, local seal advisory | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
-| `SEC_LOG_SEAL_TPM_NV` | tpm-nv: a TPM 2.0 extend index and counter index | ○ | ○ | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `SEC_LOG_SEAL_TPM_NV` | tpm-nv: a TPM 2.0 extend index and counter index | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
 | `WCET` | Per-function WCET telemetry (#\[wcet\] sites) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Kernel console log level | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN |
-| choice | Sealed security log: where the seals are committed (SEC_LOG_SEAL) | ○ | ○ | ● TPM_NV | ● TPM_NV | ○ | ● TPM_NV | ○ | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● FORWARD |
+| choice | Sealed security log: where the seals are committed (SEC_LOG_SEAL) | ○ | ● TPM_NV | ● TPM_NV | ● TPM_NV | ○ | ● TPM_NV | ○ | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● FORWARD |
 | choice | Trace ring policy when a ring is full | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP |
 | choice | Trace timestamp source | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE |
 
@@ -1039,6 +1043,7 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `EXEC_REMOVABLE_REHASH` | Hash every image spawned from a removable volume (no digest or kept-frame cache) | ○ | ● | ● | ● | — | ○ | — | ● | ● | ● | ○ |
 | `SDK_TEST_PROGRAMS` | Native SDK: build the SDK's own test and the TLS probe with the system | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.audio
@@ -1123,6 +1128,7 @@ On by default in exactly one domain, available in others:
 | `IOMMU_BYPASS` | IOMMU in pass-through: do NOT confine any device's DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IOMMU_RISCV` | RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IOMMU_SMMUV3` | Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_STORAGE_TRANSLATE` | Translate NVMe and AHCI DMA through the IOMMU (a storage controller reaches only the pages its driver mapped) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IOMMU_VTD` | Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | DMA domain of a device with no IOMMU in front of it | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT |
 
@@ -1214,6 +1220,11 @@ On by default in exactly one domain, available in others:
 | `NTP_CLIENT` | SNTP client task: keep the wall clock steered from a time server | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `PTPD` | PTP daemon (PTPD.ELF): IEEE 1588 slave over UDP or Ethernet steering the wall clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `SSHD_COREUTIL_EXEC` | SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `ZENOH_GW` | Zenoh gateway (ZENOHD.ELF): the decision records as topics, the Decisions ops as queryables | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.ota
@@ -1226,6 +1237,7 @@ On by default in exactly one domain, available in others:
 | `IMAGE_TRUST_LOADER` | The loader vouches for the kernel image (no slot image check) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
 | `OTA_FLOOR_BOOTMETA` | BOOTMETA: the FAT volume's boot record only | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `OTA_FLOOR_TPM_NV` | TPM NV: BOOTMETA and a TPM NV index, the higher wins | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `OTA_LOADER_ATTESTS_SLOT` | The loader always names the slot it loaded (azos.slot=) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `OTA_SIG_MANDATORY` | OTA images must be signed (refuse unsigned updates) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
 | choice | OTA anti-rollback floor (min_sec_epoch) backend | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA |
 
@@ -1235,9 +1247,11 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FS_PKG_DIR_RESERVED` | Only the package installer's own tree may change /fat/PKG | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
 | `PKG_BOOT_APPLY` | Apply staged packages at boot | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
 | `PKG_FETCH_TFTP` | Installer may fetch a package from a TFTP server (development builds) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `PKG_SEC_FLOOR_ENFORCE` | Refuse to launch a program of a package installed below its security floor | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `PKG_TLS13_ONLY` | The installer's HTTPS package source speaks TLS 1.3 only | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
 
 ## config/subsys/Kconfig.ports
 
@@ -1274,6 +1288,9 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `EFFECT_FRESHNESS` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample | — | ○ | — | — | — | — | — | — | — | — | — |
+| `EFFECT_IRREVERSIBLE_DURABLE` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) | — | ● | — | — | — | — | — | — | — | — | — |
+| `EFFECT_LEASES` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing | — | ○ | — | — | — | — | — | — | — | — | — |
 | `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | — | ○ | — | — | — | — | — | — | — | — | — |
 | `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | — | ● | — | — | — | — | — | — | — | — | — |
 | `MOTOR_COMMANDER_EXIT_STOP` | A dead motor commander's wheels go to a safe stop | — | ● | — | — | — | — | — | — | — | — | — |
@@ -1344,12 +1361,15 @@ On by default in exactly one domain, available in others:
 | `USB_CDC` | USB CDC devices: network adapters (ECM, NCM) as NICs, serial devices (ACM) as Uart ports | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
 | `USB_CDC_CONSOLE` | USB serial console: the console on the first CDC-ACM device that comes up | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_DWC2` | DesignWare USB 2.0 OTG core as a host (Raspberry Pi; device tree) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `USB_FAULT_BAN` | USB: a port whose device keeps breaking its class driver is ignored for a while | ○ | ● | ● | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_HID` | USB HID class driver (keyboards and mice) | ● | ○ | ○ | ● | — | ● | — | ● | ● | ● | ○ |
 | `USB_HID_ADMIT` | USB HID: devices may bind without a signed row | ● | ○ | ○ | ○ | — | ● | — | ● | ● | ● | ○ |
 | `USB_HID_REFUSE_COMPOSITE` | USB HID: refuse a keyboard that is also storage or a serial/network port | ● | ○ | ○ | ● | — | ● | — | ● | ● | ● | ○ |
 | `USB_HOST` | USB host stack (core, hubs, class-driver interface) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
+| `USB_MSC_MEDIUM_CHANGE` | USB mass storage: a medium change retires the mount and re-identifies the unit | ○ | ● | ● | ● | — | ○ | — | ● | ● | ● | ○ |
 | `USB_SMSC95XX` | USB Ethernet: SMSC LAN95xx (the Raspberry Pi 3 B's on-board Ethernet) as a NIC | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_STORAGE` | USB mass storage (bulk-only sticks and disks) as a block device | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
 | `USB_STORAGE_VOLUME` | Mount the FAT32 volume of a USB stick beside /fat | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
 | `USB_UVC` | USB video class (UVC webcams) as the perception camera | — | ● | — | — | — | — | — | — | — | — | — |
+| `USB_VOLUME_REPAIR` | USB volume: repair a dirty stick at plug | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_XHCI` | xHCI host controller (USB 3.x/2.0/1.1, PCI class 0C0330 and device tree) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
