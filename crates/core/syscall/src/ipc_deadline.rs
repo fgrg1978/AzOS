@@ -447,6 +447,23 @@ pub fn hosted_left(slot: usize, now: u64) -> Option<u64> {
     (d != 0).then(|| d.saturating_sub(now))
 }
 
+/// Runtime canary `ipc-hosted-chain-canary`: a hosted or kernel-origin call goes back to
+/// the refusing chain rule (`ipc_v2`), and an io_ring entry under an expired pass
+/// deadline is refused `-EDEADLINE` before the gate (`ioring_ops::idl_call`). Here and
+/// not in `ipc_v2` because the syscall host suite compiles this file and `idl_call`.
+static CANARY_HOSTED_REFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `ipc-hosted-chain-canary` canary (boot only).
+pub fn canary_hosted_refuse() {
+    CANARY_HOSTED_REFUSE.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Is the hosted-refusal canary armed?
+#[inline(always)]
+pub fn hosted_refuse() -> bool {
+    CANARY_HOSTED_REFUSE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The deadline a call to a kernel-hosted interface (`for_hosted`) or the kernel's
 /// own call by name (`for_kernel`) carries when its caller works under a ceiling:
 /// never refused. A hosted call takes the sooner of its own deadline and the
