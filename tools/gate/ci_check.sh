@@ -31746,7 +31746,7 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             par_ready
             "$QEMU" -machine virt -nographic -bios default -smp 2 -icount shift=0,sleep=off \
-                -kernel "$kimg" >"$log" 2>&1 &
+                -kernel "$kimg" ${app:+-append "$app"} >"$log" 2>&1 &
         else
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
@@ -31754,7 +31754,7 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
             kimg="$CI_LOG_DIR/${slug}-kernel.img"; cp "$A64_IMG" "$kimg"
             par_ready
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 \
-                -icount shift=0,sleep=off -nographic -kernel "$kimg" >"$log" 2>&1 &
+                -icount shift=0,sleep=off -nographic -kernel "$kimg" ${app:+-append "$app"} >"$log" 2>&1 &
         fi
         local pid=$! i=0
         while [ "$i" -lt 600 ]; do
