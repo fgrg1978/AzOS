@@ -4,8 +4,10 @@
 //! per source, one envelope, one merging reader.
 
 use azos_rings::region::record::{
-    format, region_bytes, Envelope, Head, Layout, Merge, Read, Region, RingSpec, Step, CLOCK_TIMEBASE, ENV_BYTES, HDR_BYTES,
+    format, region_bytes, Envelope, Head, Layout, Merge, OpenError, Read, Region, RingSpec, Step, CLOCK_TIMEBASE, ENV_BYTES,
+    HDR_BYTES, VERSION, VERSION_OF,
 };
+use azos_rings::version::{FormatError, Version};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -262,6 +264,67 @@ fn a_split_regions_segment_opens_alone_and_shows_the_writers_records() {
     assert_eq!(ring.read(&mut c, &mut env, &mut buf), Read::Empty, "only its own ring");
     assert!(seg.ring_of(KLOG).is_none());
     assert_eq!(region_bytes(&specs), Layout::flat(&specs).bytes(), "a flat layout is the sequential one");
+
+/// A region of a later minor (what a newer kernel maps for an older sink):
+/// its version word's high half, the header's and the ring table's reserved
+/// bytes set, and a ring of a source this reader does not know. It opens,
+/// and every record comes out, the unknown source's under its raw number.
+/// **Canary** `canary-record-exact-version`: the minor is refused, red.
+#[test]
+fn a_later_minor_of_the_region_opens_and_every_ring_reads() {
+    const LATER: u8 = 9;
+    let mut specs = three(8).to_vec();
+    specs.push(RingSpec { source: LATER, slot_bytes: 64, entries: 8 });
+    let (mut m, _) = region(&specs);
+    let bytes = region_bytes(&specs);
+    let base = m.as_mut_ptr() as *mut u8;
+    assert_eq!(VERSION, 1, "the first layout's word is 1.0");
+    // SAFETY: inside the test's region.
+    let r = unsafe {
+        core::ptr::write(base.add(4) as *mut u32, VERSION | 3 << 16);
+        for at in 24..64 {
+            *base.add(at) = 0xA5;
+        }
+        for i in 0..specs.len() {
+            *base.add(64 + 16 * i + 13) = 0x5A;
+        }
+        Region::open_checked(base, bytes).expect("a later minor opens")
+    };
+    put(&r, 3, 5, 77, b"later source");
+    put(&r, 0, 10, 6, b"klog line");
+    let mut mg = Merge::<288>::oldest(r);
+    let (mut env, mut buf) = (Envelope::default(), [0u8; 288]);
+    let mut got = Vec::new();
+    while let Step::Record { .. } = mg.next(&mut env, &mut buf) {
+        got.push((env.source, env.kind, buf[..env.len as usize].to_vec()));
+    }
+    assert_eq!(got, vec![(LATER, 77, b"later source".to_vec()), (KLOG, 6, b"klog line".to_vec())]);
+}
+
+/// A region of another major is refused before its ring table is read, and
+/// the refusal names the surface and both versions. **Canary**
+/// `canary-record-any-version`: it opens, red.
+#[test]
+fn a_region_of_a_later_major_is_refused_by_name() {
+    let specs = three(8);
+    let (mut m, _) = region(&specs);
+    let bytes = region_bytes(&specs);
+    let base = m.as_mut_ptr() as *mut u8;
+    // SAFETY: inside the test's region.
+    let got = unsafe {
+        core::ptr::write(base.add(4) as *mut u32, 2 | 5 << 16);
+        Region::open_checked(base, bytes).map(|_| ())
+    };
+    let want = FormatError { surface: "records", reader: VERSION_OF, record: Version::new(2, 5) };
+    assert_eq!(got, Err(OpenError::Format(want)));
+    assert!(want.newer());
+    assert_eq!(want.to_string(), "records format 2.5 is newer than this reader's 1.0");
+    // SAFETY: as above.
+    unsafe {
+        core::ptr::write(base.add(4) as *mut u32, 0);
+        assert!(matches!(Region::open_checked(base, bytes), Err(OpenError::Format(e)) if !e.newer()), "an older major too");
+        assert!(Region::open(base, bytes).is_none());
+    }
 }
 
 /// A producer that laps the reader between its copy and its re-check (the

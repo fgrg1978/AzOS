@@ -80,12 +80,19 @@
 //! ring with a producer mid-store holds the merge back ([`Step::Pending`]): a
 //! newer record of another ring is not handed out ahead of it.
 
+use crate::version::{FormatError, Version};
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 /// `"REC1"`.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"REC1");
-/// Layout version.
-pub const VERSION: u32 = 1;
+/// The layout's version ([`crate::version`]): the header word at byte 4
+/// holds the major in its low half and the minor in its high half, so the
+/// word 1 of the first layout is 1.0.
+pub const VERSION_OF: Version = Version::new(1, 0);
+/// The header's version word.
+pub const VERSION: u32 = VERSION_OF.major as u32 | (VERSION_OF.minor as u32) << 16;
+/// The surface a [`FormatError`] of the region names.
+pub const SURFACE: &str = "records";
 /// Rings a region can describe.
 pub const MAX_RINGS: usize = 8;
 /// Bytes of the region header, the ring table included.
@@ -357,6 +364,15 @@ impl Geom {
     }
 }
 
+/// Why [`Region::open_checked`] refused a region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenError {
+    /// Not a region, or one whose rings do not fit the mapping.
+    NotARegion,
+    /// A region of another major.
+    Format(FormatError),
+}
+
 /// A region, its header validated once: the rings it holds.
 #[derive(Clone, Copy)]
 pub struct Region {
@@ -371,20 +387,42 @@ unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
 
 impl Region {
-    /// Open the region at `base`, `len` bytes: `None` unless it is one of
-    /// this layout version whose every ring fits.
+    /// Open the region at `base`, `len` bytes: `None` unless it is a region
+    /// of this layout's major whose every ring fits ([`Region::open_checked`]).
+    ///
+    /// # Safety
+    /// As [`Region::open_checked`].
+    pub unsafe fn open(base: *const u8, len: usize) -> Option<Region> {
+        // SAFETY: the caller's contract.
+        unsafe { Region::open_checked(base, len) }.ok()
+    }
+
+    /// Open the region at `base`, `len` bytes. A later minor opens: what it
+    /// adds lies in bytes this layout reserves (zero here, ignored), and a
+    /// ring of a source this reader does not know is a ring like the others.
+    /// Another major is refused before the ring table is read.
     ///
     /// # Safety
     /// `base` is 64-aligned and readable for `len` bytes for as long as the
     /// view (and any ring of it) is used.
-    pub unsafe fn open(base: *const u8, len: usize) -> Option<Region> {
+    pub unsafe fn open_checked(base: *const u8, len: usize) -> Result<Region, OpenError> {
         if len < HDR_BYTES {
-            return None;
+            return Err(OpenError::NotARegion);
         }
         // SAFETY: inside the header.
         let (magic, version, rings) = unsafe { (read_u32(base, 0), read_u32(base, OFF_VERSION), read_u32(base, OFF_RINGS)) };
-        if magic != MAGIC || version != VERSION || rings as usize > MAX_RINGS {
-            return None;
+        if magic != MAGIC {
+            return Err(OpenError::NotARegion);
+        }
+        let found = Version::new(version as u16, (version >> 16) as u16);
+        if cfg!(feature = "canary-record-exact-version") && found != VERSION_OF {
+            return Err(OpenError::Format(FormatError { surface: SURFACE, reader: VERSION_OF, record: found }));
+        }
+        if !cfg!(feature = "canary-record-any-version") {
+            VERSION_OF.reads(SURFACE, found).map_err(OpenError::Format)?;
+        }
+        if rings as usize > MAX_RINGS {
+            return Err(OpenError::NotARegion);
         }
         let r = Region { base: base as *mut u8, rings: rings as usize, ts_hz: 0 };
         for i in 0..r.rings {
@@ -392,12 +430,12 @@ impl Region {
             let (off, slot, entries) = (g.0 as usize, g.1 as usize, g.2);
             let spec = RingSpec { source: 0, slot_bytes: slot as u32, entries };
             if !spec.valid() || off % 64 != 0 || off < HDR_BYTES || off.checked_add(spec.bytes()).map_or(true, |end| end > len) {
-                return None;
+                return Err(OpenError::NotARegion);
             }
         }
         // SAFETY: inside the header.
         let ts_hz = unsafe { word(base, OFF_TS_HZ).load(Ordering::Relaxed) };
-        Some(Region { ts_hz, ..r })
+        Ok(Region { ts_hz, ..r })
     }
 
     fn desc(&self, i: usize) -> (u32, u32, u32, u8) {

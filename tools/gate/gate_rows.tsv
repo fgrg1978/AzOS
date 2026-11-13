@@ -486,6 +486,8 @@ records: overrun canary	n1	crates/core/ipc/** crates/core/channel/** crates/core
 records: recheck canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** tests/host/rings-tests/**
 records: pending holds canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** tests/host/rings-tests/**
 records: replay renumber canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** tests/host/rings-tests/**
+records: later minor canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** tests/host/rings-tests/**
+records: later major canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** tests/host/rings-tests/**
 records: segment unaligned canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** tests/host/rings-tests/**
 records: segment unheaded canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** tests/host/rings-tests/**
 seclog: dropped record canary	n1	crates/core/common/** crates/core/crypto/** crates/core/rings/** crates/core/seclog/** crates/drivers/sys/src/klog/wire.rs tests/host/seclog-tests/** tools/forensic/seclog_verify/** tests/host/fuzz-replay/**

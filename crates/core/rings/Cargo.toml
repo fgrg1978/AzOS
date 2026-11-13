@@ -37,6 +37,10 @@ canary-record-renumber = []
 # boundary; and it has no header of its own.
 canary-record-segment-unaligned = []
 canary-record-segment-unheaded = []
+# The region reader refuses a later minor of its major.
+canary-record-exact-version = []
+# The region reader opens a region of any major.
+canary-record-any-version = []
 # A hook between a record reader's copy and its re-check (rings-tests only).
 test-hook = []
 # Unlike the canaries above, a gate build enables this one: the kernel tracer's

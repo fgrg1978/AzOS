@@ -49,6 +49,7 @@ mod queue;
 pub mod region;
 #[cfg(feature = "stamp")]
 mod stamp;
+pub mod version;
 
 pub use log::{Log, Next, Reader, Writer};
 pub use queue::{Consumer, Full, Producer, Push, Queue};

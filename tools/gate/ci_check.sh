@@ -13049,7 +13049,8 @@ host_job host_canary_row "tls: rsa key canary" tls-tests canary-rsa-keys the_ser
 # The record substrate's reader (azos_rings::region::record): a stale sequence
 # is dropped, the merge is in time order, a lap is counted, a copy a producer
 # overwrote is re-checked, a producer mid-store holds the merge, the boot's
-# handover keeps sequence numbers (decision ids). `canary-no-fence` has no row:
+# handover keeps sequence numbers (decision ids), a later minor of the layout
+# opens and another major is refused by name. `canary-no-fence` has no row:
 # a missing fence shows only as a probabilistic tear in the stress test, the
 # same as for `Log`.
 host_job host_canary_row "records: stale seq canary" rings-tests canary-record-stale a_record_with_a_stale_sequence_is_dropped_and_counted
@@ -13065,6 +13066,8 @@ host_job host_canary_row "records: segment unaligned canary" rings-tests canary-
     a_split_regions_segment_opens_alone_and_shows_the_writers_records
 host_job host_canary_row "records: segment unheaded canary" rings-tests canary-record-segment-unheaded \
     a_split_regions_segment_opens_alone_and_shows_the_writers_records
+host_job host_canary_row "records: later minor canary" rings-tests canary-record-exact-version a_later_minor_of_the_region_opens_and_every_ring_reads
+host_job host_canary_row "records: later major canary" rings-tests canary-record-any-version a_region_of_a_later_major_is_refused_by_name
 host_job host_canary_row "seclog: dropped record canary" seclog-tests canary-no-gap-check a_dropped_record_is_an_undeclared_gap
 host_job host_canary_row "seclog: rewritten record canary" seclog-tests canary-no-chain-check a_rewritten_record_breaks_the_next_seal
 host_job host_canary_row "seclog: tpm latch canary" seclog-tests canary-hw-latch pass_a_transient_tpm_refusal_is_retried_and_a_persistent_one_goes_advisory
