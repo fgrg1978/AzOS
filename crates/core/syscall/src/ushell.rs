@@ -244,9 +244,8 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
     if req.check_shape().is_err() {
         return err(Status::Invalid);
     }
-    // A request for the child's Domain handle is answered in the block (zero
-    // when the build mints none): a block that cannot be written is refused
-    // before anything is created.
+    // A request for the child's Domain handle is answered in the block: a
+    // block that cannot be written is refused before anything is created.
     if req_ptr != 0
         && req.flags & azos_abi::ushell::SPAWN_F_DOMAIN_CAP != 0
         && azos_sched::UserPtr::<u32>::new(req_ptr + azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET as u64)
@@ -463,7 +462,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
             }
             // The child's Domain handle, last: nothing above can refuse after
             // it is minted, so a spawn refused late mints nothing.
-            if flags & azos_abi::ushell::SPAWN_F_DOMAIN_CAP != 0 && azos_limits::DOMAIN_CAP {
+            if flags & azos_abi::ushell::SPAWN_F_DOMAIN_CAP != 0 {
                 match crate::domain_cap::mint(me, ctid) {
                     Some(h) => domain_cap.set(h.as_raw()),
                     None => {

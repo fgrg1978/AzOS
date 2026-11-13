@@ -533,7 +533,7 @@ The index lists every declared option: 1385.
 | `DMA_POOL_FLOOR_KB` | `config/limits/Kconfig.limits` | Minimum DMA pool reserved at boot (KiB) |
 | `DMA_RING3_WITHOUT_IOMMU` | `config/subsys/Kconfig.drivers` | Let ring 3 master the bus without an IOMMU (kernel-trust) |
 | `DNS_CACHE_SIZE` | `config/subsys/Kconfig.net` | DNS cache entries |
-| `DOMAIN_CAP` | `config/kernel/Kconfig.ipc` | A spawn mints a Cap<Domain> for the child: alert and narrow by handle |
+| `DOMAIN_CAP` | `config/kernel/Kconfig.ipc` | A Cap<Domain> also describes and narrows the child (DOMAIN_INFO, DOMAIN_NARROW) |
 | `DOMAIN_DEATH_NOTICE` | `config/kernel/Kconfig.ipc` | A Domain's end is a port source (PORT_SRC_DOMAIN) |
 | `DOMAIN_ENTRY_COUNTERS` | `config/kernel/Kconfig.trace` | Count kernel entries per Domain by foundational case |
 | `DRV_AHCI` | `config/subsys/Kconfig.drivers` | SATA disk over PCIe (native AHCI 1.3 host) |

@@ -380,8 +380,8 @@ pub const SYS_EXIT: u64 = 8;
 /// Holding the handle is the whole authority: no ancestry is looked at. A
 /// reason outside the table is `Invalid`, a word that is no live handle of the
 /// caller `CapStale`, a handle without `WRITE` `CapPerms`, the caller's own
-/// Domain `Invalid`, a Domain with no task to stop `NoTask`, and a build
-/// without Kconfig `DOMAIN_CAP` `Unsupported`. The reason goes into each target's
+/// Domain `Invalid`, a Domain with no task to stop `NoTask`. Every
+/// build that spawns has it. The reason goes into each target's
 /// stop record. A request wakes the targets' interruptible waits with
 /// `Interrupted`; force also ends each at its next return to user mode (or at that
 /// wake) with the exit note `Stopped { forced: true, reason }`, by the path a

@@ -475,8 +475,8 @@ pub const DOMAIN_NARROW_NO_PORTS: u64 = 2;
 /// given the handle once; `SYS_STOP` and the Domain ops then take the
 /// handle, which can be closed, revoked and lent narrower like any other. A
 /// task that is not a live descendant of another Domain is `NoTask`, so a task
-/// cannot probe TIDs; `TableFull` when the table is full; `Unsupported` without
-/// Kconfig `DOMAIN_CAP`. On the caller's own Domain handle (`DOMAIN_SELF`).
+/// cannot probe TIDs; `TableFull` when the table is full. On the caller's own
+/// Domain handle (`DOMAIN_SELF`).
 pub const DOMAIN_CHILD_CAP: u16 = op(CapKind::Domain, CLASS_CTL, 54);
 
 // ── Node: a file or a socket the caller holds ─────────────────────────────

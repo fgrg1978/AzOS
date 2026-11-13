@@ -830,7 +830,7 @@ Options and choices: 923. Defconfigs: 27.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `CAP_SLOT_EXT` | Capability slots are 128 bits: badge and rights width | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 | `CAP_WEAK` | Weak (transitively read-only) capabilities for shadow rows | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
-| `DOMAIN_CAP` | A spawn mints a Cap&lt;Domain&gt; for the child: alert and narrow by handle | y | n | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
+| `DOMAIN_CAP` | A Cap&lt;Domain&gt; also describes and narrows the child (DOMAIN_INFO, DOMAIN_NARROW) | y | n | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 | `DOMAIN_DEATH_NOTICE` | A Domain's end is a port source (PORT_SRC_DOMAIN) | y | n | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 | `IPC_FASTPATH` | IPC fast path: a call or reply to a parked peer skips the dispatch | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 | `IPC_FASTPATH_RESUME` | IPC fast path: finish a parked peer's syscall and start it at its exit | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |

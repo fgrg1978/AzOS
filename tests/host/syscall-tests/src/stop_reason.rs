@@ -51,11 +51,6 @@ fn einval() -> i64 {
 fn stop_reason_goes_into_the_record() {
     let _g = serial();
     let (me, h, pd, cd) = caller_with_handle();
-    if !azos_limits::DOMAIN_CAP {
-        assert_eq!(crate::domain_cap::sys_stop(h, KILL_REQUEST, 1, 0), Status::Unsupported.to_syscall_ret());
-        done(me, pd, cd);
-        return;
-    }
     let _ = shim_take_stops();
     let tagged = StopReason::SUPERVISOR.with_tag(9);
     assert_eq!(crate::domain_cap::sys_stop(h, KILL_FORCE, u64::from(tagged.word()), KILL_SUBTREE), 1);
@@ -94,11 +89,9 @@ fn a_reason_above_the_table_is_einval() {
 fn a_domain_with_no_task_is_esrch() {
     let _g = serial();
     let (me, h, pd, cd) = caller_with_handle();
-    if azos_limits::DOMAIN_CAP {
-        azos_sched::scheduler::shim_set_stop_told(0);
-        let r = crate::domain_cap::sys_stop(h, KILL_FORCE, u64::from(StopReason::OPERATOR.word()), 0);
-        azos_sched::scheduler::shim_set_stop_told(1);
-        assert_eq!(r, Status::NoTask.to_syscall_ret());
-    }
+    azos_sched::scheduler::shim_set_stop_told(0);
+    let r = crate::domain_cap::sys_stop(h, KILL_FORCE, u64::from(StopReason::OPERATOR.word()), 0);
+    azos_sched::scheduler::shim_set_stop_told(1);
+    assert_eq!(r, Status::NoTask.to_syscall_ret());
     done(me, pd, cd);
 }

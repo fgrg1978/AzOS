@@ -211,37 +211,37 @@ config CAP_WEAK
       no capabilities at all (it cannot run strong).
 
 config DOMAIN_CAP
-    bool "A spawn mints a Cap<Domain> for the child: alert and narrow by handle"
+    bool "A Cap<Domain> also describes and narrows the child (DOMAIN_INFO, DOMAIN_NARROW)"
     default y if !MICRO && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_SERVER || PRESET_DESKTOP)
     default y if !MICRO && (PRESET_GENERIC || PRESET_AUTOMOTIVE || PRESET_FIRMWARE || PRESET_GATEWAY || PRESET_MICROVM)
     default n
     help
-      SYS_SPAWN_EX (SpawnReq version 3) puts a handle to the child's Domain
-      (ty::DOMAIN, READ | WRITE) in the caller's capability table and writes it
-      to SpawnReq::domain_cap before the child runs. The handle is the
-      authority over that Domain and over nothing else: SYS_ALERT takes it
-      instead of a task id (the caller's ancestry is no longer the proof),
-      DOMAIN_INFO describes the Domain and DOMAIN_NARROW lowers its creation
-      limits and its frame page limit, one way, for it and every Domain beneath
-      it. A handle names a Domain by index and generation, so it answers
-      -ECAPSTALE once the Domain has ended and never names the next one that
-      takes its slot. The parent can revoke the handle it lent, and the
-      Domain's death can be watched (DOMAIN_DEATH_NOTICE).
+      Every kernel that spawns mints a handle to the child's Domain
+      (ty::DOMAIN, READ | WRITE) for SYS_SPAWN_EX (SpawnReq version 4) and
+      writes it to SpawnReq::domain_cap before the child runs, and SYS_STOP
+      stops a Domain through it (WRITE): the handle is the authority, the
+      caller's ancestry is not the proof. That part has no option, so a
+      supervisor (compmgr, sh, logind) can always stop what it started. A
+      handle names a Domain by index and generation, so it answers
+      CapStale once the Domain has ended and never names the next one that
+      takes its slot.
 
-      n: spawn writes 0 into domain_cap and mints nothing, every op on class 2
-      of the Domain kind answers -ENOSYS, and so does SYS_ALERT (a build with
-      no Domain handle has no way to name a Domain to stop).
+      y adds the ops of class 2 of the Domain kind: DOMAIN_INFO describes the
+      Domain and DOMAIN_NARROW lowers its creation limits and its frame page
+      limit, one way, for it and every Domain beneath it. The Domain's death
+      can then be watched too (DOMAIN_DEATH_NOTICE).
 
-      Cost: one capability slot of the caller per spawn that passes a request
-      block (closed by SYS_CAP_CLOSE, or at the caller's exit), one slot-table
-      store and a user-memory write on the spawn path; 4 B of flags per Domain
-      (MAX_TASKS). Not on AzOS-micro, which has one capability table per task
-      and no spawn.
+      n: those ops answer Unsupported on the handle and PORT_BIND of a Domain
+      refuses; minting and SYS_STOP are unchanged.
 
       Default per domain: on for robot, industrial, server and desktop, whose
-      supervisors (compmgr, logind, sh) stop and watch the Domains they start;
-      off for IoT/HMI and wearable, a fixed component set where the slot per
-      spawn and the code are not paid for. The other presets keep it on.
+      supervisors inspect and confine the Domains they start; off for IoT/HMI
+      and wearable, a fixed component set that only starts and stops. The
+      other presets keep it on. Not on AzOS-micro, which has no spawn.
+
+      Cost: the code of the two ops (and of the death notice it allows); no
+      memory per task or per Domain, which the handle and the limits keep
+      either way.
 
 config DOMAIN_DEATH_NOTICE
     bool "A Domain's end is a port source (PORT_SRC_DOMAIN)"

@@ -44,7 +44,7 @@ pub const SPAWN_F_USER: u32 = 8;
 /// WRITE`) in the caller's table and write it to [`SpawnReq::domain_cap`]
 /// before the child runs. It is a capability slot of the caller until the
 /// caller closes it, so a spawner asks for one only when it will stop, narrow
-/// or watch the child. Without Kconfig `DOMAIN_CAP` the word is written 0.
+/// or watch the child.
 pub const SPAWN_F_DOMAIN_CAP: u32 = 16;
 /// Every flag this kernel implements.
 pub const SPAWN_F_KNOWN: u32 = SPAWN_F_DIE_WITH_PARENT | SPAWN_F_CONSOLE_IN | SPAWN_F_USER | SPAWN_F_DOMAIN_CAP;
@@ -309,8 +309,8 @@ pub struct SpawnReq {
     /// Entries used in `moves`.
     pub nmoves: u32,
     /// Zero in. With [`SPAWN_F_DOMAIN_CAP`], out: the handle of the child's
-    /// Domain (`ty::DOMAIN`, `READ | WRITE`) when the spawn started a child
-    /// and the kernel has Kconfig DOMAIN_CAP, else 0. The kernel writes it
+    /// Domain (`ty::DOMAIN`, `READ | WRITE`) when the spawn started a child,
+    /// else 0. The kernel writes it
     /// before the child runs, so a block that asks must be writable memory: a
     /// read-only one is `Fault` and nothing is created.
     pub domain_cap: u32,

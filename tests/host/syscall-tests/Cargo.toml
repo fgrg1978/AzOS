@@ -55,6 +55,8 @@ domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
 alert-any-domain-canary = []
 # `domain_cap.rs`'s: `SYS_STOP` records every stop as `OPERATOR` (`stop_reason_goes_into_the_record` goes red).
 stop-reason-unrecorded-canary = []
+# `domain_cap.rs`'s: `SYS_STOP` answers `Unsupported` without DOMAIN_CAP (`an_alert_needs_write_on_the_domain_handle` goes red in the cap-off cell).
+alert-needs-domain-cap-canary = []
 # `domain_cap.rs`'s: `DOMAIN_NARROW` accepts a widening (`a_parent_narrows_a_child_and_never_widens_it` goes red).
 narrow-widens-canary = ["azos_sched/narrow-widens-canary"]
 # Gate canary (syscall-tests `typed_ipc`): `PORT_BIND` knows `PORT_SRC_DOMAIN` whether or not Kconfig DOMAIN_DEATH_NOTICE is on.

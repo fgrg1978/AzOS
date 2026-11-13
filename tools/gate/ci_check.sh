@@ -14436,6 +14436,11 @@ host_job domain_host_row "stop: reason recorded, DOMAIN_CAP on" syscall-tests on
 host_job domain_host_row "stop: reason recorded, DOMAIN_CAP off" syscall-tests cap-off stop_reason::
 host_job domain_host_canary_row "stop: reason unrecorded canary" syscall-tests stop-reason-unrecorded-canary \
     stop_reason_goes_into_the_record
+# Minting and SYS_ALERT have no option: a supervisor stops what it started in both cells.
+host_job domain_host_row "domain cap: alert, DOMAIN_CAP on" syscall-tests on an_alert_needs_write_on_the_domain_handle
+host_job domain_host_row "domain cap: alert, DOMAIN_CAP off" syscall-tests cap-off an_alert_needs_write_on_the_domain_handle
+host_job domain_host_canary_row "domain cap: alert needs the option canary" syscall-tests alert-needs-domain-cap-canary \
+    an_alert_needs_write_on_the_domain_handle cap-off
 # DOMAIN_NARROW: the Domain's own narrowing has no option (the same in both cells), the op is
 # gated by DOMAIN_CAP (the syscall-tests rows above run it on and off).
 host_job domain_host_row "domain narrow: limits, DOMAIN_CAP on" sched-wake-tests on domain_narrow::

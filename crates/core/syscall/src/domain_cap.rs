@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `Cap<Domain>`: the handle a spawn gives its caller for the child's Domain
-//! (`ty::DOMAIN`, Kconfig `DOMAIN_CAP`) and the ops behind it.
+//! (`ty::DOMAIN`) and the ops behind it. Every build that spawns mints it and
+//! stops a Domain through it (`SYS_STOP`); Kconfig `DOMAIN_CAP` adds the ops
+//! that describe and narrow the Domain (`DOMAIN_INFO`, `DOMAIN_NARROW`).
 //!
 //! The handle's resource is the Domain's key, so it resolves only while that
 //! Domain is the one the key names ([`azos_sched::domain::held`]): a Domain
@@ -24,12 +26,8 @@ use crate::invoke::{class_op, errno_cap, Call};
 
 /// Give `me` a handle to the Domain of the task `child` (`READ | WRITE`, no
 /// `DUP`, no `TRANSFER`: a handle is lent by a derive the parent chooses to
-/// make). `None` when the build has no Domain handles, `child` has no Domain
-/// or `me`'s table is full.
+/// make). `None` when `child` has no Domain or `me`'s table is full.
 pub(crate) fn mint(me: u32, child: u32) -> Option<CapHandle> {
-    if !azos_limits::DOMAIN_CAP {
-        return None;
-    }
     let key = azos_sched::idx_for_tid(child).map_or(domain::NONE, azos_sched::task_domain);
     if key == domain::NONE {
         return None;
@@ -61,9 +59,6 @@ pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key
 /// answer alike (`NoTask`).
 #[cfg(any(feature = "linux-abi", feature = "domain-child-cap-canary"))]
 pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
-    if !azos_limits::DOMAIN_CAP {
-        return Status::Unsupported.to_syscall_ret();
-    }
     let esrch = Status::NoTask.to_syscall_ret();
     let Ok(tid) = u32::try_from(tid) else { return esrch };
     let own = azos_sched::idx_for_tid(me).map(azos_sched::task_domain);
@@ -79,11 +74,12 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
 
 /// The Domain `SYS_STOP` is asked to stop: the handle `handle` names in
 /// `tid`'s table, which must carry `WRITE`. A handle to the caller's own
-/// Domain is `Invalid` (a task does not stop itself this way), a word that is
-/// no handle `CapStale`, and without Kconfig DOMAIN_CAP the call is
-/// `Unsupported`. Canary `alert-any-domain-canary`: the rights are not asked.
+/// Domain is `Invalid` (a task does not stop itself this way) and a word that
+/// is no handle `CapStale`, with or without Kconfig DOMAIN_CAP. Canary
+/// `alert-any-domain-canary`: the rights are not asked. Canary
+/// `alert-needs-domain-cap-canary`: a build without DOMAIN_CAP cannot stop.
 pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
-    if !azos_limits::DOMAIN_CAP {
+    if cfg!(feature = "alert-needs-domain-cap-canary") && !azos_limits::DOMAIN_CAP {
         return Err(Status::Unsupported.to_syscall_ret());
     }
     let Ok(raw) = u32::try_from(handle) else { return Err(Status::CapStale.to_syscall_ret()) };
@@ -130,7 +126,7 @@ pub(crate) fn close(raw: CapHandle) -> i64 {
     Status::CapStale.to_syscall_ret()
 }
 
-/// The ops on a `ty::DOMAIN` handle.
+/// The ops on a `ty::DOMAIN` handle: none without Kconfig DOMAIN_CAP.
 pub(crate) fn domain_op(c: &mut Call) -> i64 {
     if !azos_limits::DOMAIN_CAP {
         return Status::Unsupported.to_syscall_ret();

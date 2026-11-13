@@ -29,8 +29,8 @@ use super::syscall4;
 #[must_use = "dropping it closes the handle to the task's Domain"]
 #[derive(Debug)]
 pub struct Spawned {
-    /// `READ | WRITE` on the child's Domain: stop it, narrow it, watch it.
-    /// `None` in a kernel built without Domain handles (Kconfig `DOMAIN_CAP`).
+    /// `READ | WRITE` on the child's Domain: stop it, and with Kconfig
+    /// `DOMAIN_CAP` narrow and watch it. `None` when the kernel wrote none.
     pub task: Option<Cap<Domain>>,
     /// What [`wait`] names the task by.
     pub id: u32,

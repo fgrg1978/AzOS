@@ -7,13 +7,16 @@
 // capability store. `SYS_SPAWN_EX` itself is not hosted here: `mint` is what
 // its `before_release` hook calls.
 //
-// Every test states what the build without DOMAIN_CAP does and runs under both:
-// the gate has a row for each.
+// The handle and the stop it carries (`SYS_STOP`) are in every build; Kconfig
+// DOMAIN_CAP adds `DOMAIN_INFO` and `DOMAIN_NARROW`. Every test states what the
+// build without it does and runs under both: the gate has a row for each.
 //
 // **Canaries.** `domain-cap-no-gen-check-canary` resolves a handle by the
 // Domain's slot alone: `a_handle_does_not_outlive_its_domain_or_name_the_next`
 // goes red. `alert-any-domain-canary` stops asking the handle for `WRITE`:
-// `an_alert_needs_write_on_the_domain_handle` goes red. `narrow-widens-canary`:
+// `an_alert_needs_write_on_the_domain_handle` goes red, and so does
+// `alert-needs-domain-cap-canary` in the build without DOMAIN_CAP, which it
+// makes answer `-ENOSYS`. `narrow-widens-canary`:
 // `a_parent_narrows_a_child_and_never_widens_it` goes red.
 
 use super::harness::serial;
@@ -74,7 +77,7 @@ fn info(h: CapHandle) -> (i64, [u64; 4]) {
 
 /// **A spawn's mint puts a handle to the child's Domain in the caller's table,
 /// `READ | WRITE`, and `DOMAIN_INFO` describes that Domain.** Without
-/// DOMAIN_CAP nothing is minted and the op answers `Unsupported`.
+/// DOMAIN_CAP the handle is minted the same, and the op answers `Unsupported`.
 #[test]
 fn a_spawn_mints_a_handle_to_the_childs_domain_that_describes_it() {
     let _g = serial();
@@ -83,25 +86,22 @@ fn a_spawn_mints_a_handle_to_the_childs_domain_that_describes_it() {
     let child = child_in(cd);
     domain::set_security_boundary(cd, true);
     domain::set_partition(cd, 7);
-    let Some(h) = crate::domain_cap::mint(me, child) else {
-        assert!(!azos_limits::DOMAIN_CAP, "the build mints a handle");
-        // A handle the build never minted is refused as the Unsupported it is.
-        let forged = CapHandle::pack(ty::DOMAIN, 1, 0);
-        assert_eq!(info(forged).0, errno(Status::Unsupported));
+    let h = crate::domain_cap::mint(me, child).expect("every build mints a handle");
+    assert_eq!(CapType_of(h), ty::DOMAIN, "class 2 of the Domain kind");
+    // The slot is the caller's, with the rights a parent gets and no more.
+    let perms = azos_ipc::cap_store::read_table(me, |t| t.peek_raw(h)).flatten().map(|(_, p, _)| p);
+    assert_eq!(perms, Some(CapPerms::RW));
+    if !azos_limits::DOMAIN_CAP {
+        assert_eq!(info(h).0, errno(Status::Unsupported), "no describe without the option");
         done(&[me], &[pd, cd]);
         return;
-    };
-    assert!(azos_limits::DOMAIN_CAP);
-    assert_eq!(CapType_of(h), ty::DOMAIN, "class 2 of the Domain kind");
+    }
     let (rc, w) = info(h);
     assert_eq!(rc, 0);
     assert_eq!(w[0] & 0xFFFF_FFFF, 1, "one member");
     assert_eq!(w[0] >> 32, 0, "a root");
     assert_eq!(w[2] & DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_INFO_F_SECURITY_BOUNDARY, "the row's boundary bit");
     assert_eq!(w[2] >> 32, 7, "the partition");
-    // The slot is the caller's, with the rights a parent gets and no more.
-    let perms = azos_ipc::cap_store::read_table(me, |t| t.peek_raw(h)).flatten().map(|(_, p, _)| p);
-    assert_eq!(perms, Some(CapPerms::RW));
     done(&[me], &[pd, cd]);
 }
 
@@ -179,18 +179,14 @@ fn the_out_word_is_at_the_offset_the_block_names() {
 /// **`SYS_STOP` takes a Domain handle with `WRITE` and nothing else:** a
 /// read-only handle is `CapPerms`, a word that is no handle of the caller's
 /// is `CapStale`, a Domain that ended is `CapStale`, and the caller's own
-/// Domain is `Invalid`. Without DOMAIN_CAP the call is `Unsupported`.
+/// Domain is `Invalid`. The same without DOMAIN_CAP: a supervisor can always
+/// stop what it started.
 #[test]
 fn an_alert_needs_write_on_the_domain_handle() {
     let _g = serial();
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
     let child = child_in(cd);
-    if !azos_limits::DOMAIN_CAP {
-        assert_eq!(crate::domain_cap::resolve_alert(me, 1), Err(errno(Status::Unsupported)));
-        done(&[me], &[pd, cd]);
-        return;
-    }
     let both = crate::domain_cap::mint(me, child).unwrap();
     assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(both.as_raw())), Ok(cd), "the child's Domain");
     let read_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, cd).unwrap();
@@ -236,11 +232,6 @@ fn a_parent_is_given_a_handle_to_a_descendant_by_the_relationship() {
             &mut out,
         )
     };
-    if !azos_limits::DOMAIN_CAP {
-        assert_eq!(ask(child), errno(Status::Unsupported));
-        done(&[me], &[pd, cd, xd]);
-        return;
-    }
     assert_eq!(ask(stranger), errno(Status::NoTask), "not a descendant");
     assert_eq!(ask(me), errno(Status::NoTask), "not itself");
     assert_eq!(ask(0x7fff_0000), errno(Status::NoTask), "no such task");
@@ -249,7 +240,7 @@ fn a_parent_is_given_a_handle_to_a_descendant_by_the_relationship() {
     let h = CapHandle::from_raw(h as u32);
     assert_eq!(CapType_of(h), ty::DOMAIN);
     assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(h.as_raw())), Ok(cd));
-    assert_eq!(info(h).0, 0);
+    assert_eq!(info(h).0, if azos_limits::DOMAIN_CAP { 0 } else { errno(Status::Unsupported) });
     done(&[me], &[pd, cd, xd]);
 }
 
@@ -283,7 +274,7 @@ fn without_the_personality_a_domain_handle_comes_only_from_a_spawn() {
 /// child's creation limits and page limit change, a request above what is in
 /// force is `Denied` and changes nothing, a bit that names nothing and a word
 /// past 32 bits are `Invalid`, and a handle without `WRITE` is `CapPerms`.
-/// Without DOMAIN_CAP the op is `Unsupported`.
+/// Without DOMAIN_CAP the op is `Unsupported` on the handle a spawn still mints.
 #[test]
 fn a_parent_narrows_a_child_and_never_widens_it() {
     let _g = serial();
@@ -294,12 +285,13 @@ fn a_parent_narrows_a_child_and_never_widens_it() {
         let mut out = SyscallOut::new();
         sys_invoke(u64::from(h.as_raw()), INVOKE_REGS | u64::from(DOMAIN_NARROW), w[0], w[1], w[2], 0, &mut out)
     };
-    let Some(h) = crate::domain_cap::mint(me, child) else {
-        assert!(!azos_limits::DOMAIN_CAP);
-        assert_eq!(narrow(CapHandle::pack(ty::DOMAIN, 1, 0), [0; 3]), errno(Status::Unsupported));
+    let h = crate::domain_cap::mint(me, child).unwrap();
+    if !azos_limits::DOMAIN_CAP {
+        assert_eq!(narrow(h, [DOMAIN_NARROW_NO_PORTS, 0, 0]), errno(Status::Unsupported));
+        assert!(domain::refusal(cd, domain::Create::Port).is_none(), "and nothing is narrowed");
         done(&[me], &[pd, cd]);
         return;
-    };
+    }
     domain::set_limit(cd, 100);
     let read_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, cd).unwrap();
     assert_eq!(narrow(read_only.raw(), [DOMAIN_NARROW_NO_PORTS, 0, 0]), errno(Status::CapPerms), "READ does not narrow");
