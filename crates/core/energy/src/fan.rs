@@ -20,8 +20,9 @@
 //!   the window between two reads, `pulses * 60000 / (ppr * window_ms)`. A fan
 //!   commanded on that gives no pulse for `stall_ms` is **stalled**: recorded,
 //!   and the degrade level holds at least cautious until it spins again (the
-//!   cooling the active trip asked for is not there). A stall stays latched
-//!   while the fan is off: only pulses clear it.
+//!   cooling the active trip asked for is not there). Pulses clear a stall,
+//!   and so does commanding the fan off (duty 0, or its supply cut: no pulse
+//!   is expected then); driven again, the stall time starts over.
 
 /// Fans one [`crate::thermal::Thermal`] holds.
 pub const MAX_FANS: usize = 4;
@@ -129,6 +130,8 @@ pub enum TachChange {
     Stalled,
     /// A stalled fan gave pulses again.
     Spinning,
+    /// A stalled fan was commanded off: the stall is no longer known.
+    Cleared,
 }
 
 /// A fan's tachometer state between reads.
@@ -164,7 +167,13 @@ impl Tach {
             return TachChange::None;
         }
         if !driven {
+            // Off: no pulse is expected, so a stall says nothing more. Driven
+            // again, the stall time starts over.
             self.quiet_since = None;
+            if self.stalled {
+                self.stalled = false;
+                return TachChange::Cleared;
+            }
             return TachChange::None;
         }
         let since = *self.quiet_since.get_or_insert(last);

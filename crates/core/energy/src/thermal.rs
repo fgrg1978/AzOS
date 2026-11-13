@@ -383,6 +383,8 @@ pub enum Event {
     FanStall = 13,
     /// Fan `arg`, stalled, turns again.
     FanSpin = 14,
+    /// Fan `arg`, stalled, was commanded off: its stall is no longer held.
+    FanStallCleared = 15,
 }
 
 /// One entry of the event ring.
@@ -752,6 +754,7 @@ impl Thermal {
             TachChange::None => return,
             TachChange::Stalled => Event::FanStall,
             TachChange::Spinning => Event::FanSpin,
+            TachChange::Cleared => Event::FanStallCleared,
         };
         self.push_record(Record { now_ms, zone: 0, event, arg: fan as u8, temp_mdeg: 0 });
     }

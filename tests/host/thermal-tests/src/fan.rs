@@ -255,6 +255,17 @@ mod tach {
     }
 
     #[test]
+    fn a_stall_clears_when_the_fan_is_commanded_off_and_restarts_when_driven() {
+        let mut t = Tach::NEW;
+        t.sample(true, 0, 2, 0, 1_000);
+        assert_eq!(t.sample(true, 0, 2, 1_000, 1_000), TachChange::Stalled);
+        assert_eq!(t.sample(false, 0, 2, 1_500, 1_000), TachChange::Cleared);
+        assert!(!t.stalled());
+        assert_eq!(t.sample(true, 0, 2, 2_000, 1_000), TachChange::None, "the stall time starts over");
+        assert_eq!(t.sample(true, 0, 2, 2_500, 1_000), TachChange::Stalled);
+    }
+
+    #[test]
     fn a_fan_that_is_not_driven_never_stalls() {
         let mut t = Tach::NEW;
         for k in 0..20 {
@@ -315,8 +326,15 @@ fn the_pwm_fan_nodes_of_the_fixture() {
     assert_eq!(f.ppr, 2);
     assert!(f.tach);
     assert_ne!(f.supply, 0);
+    assert_eq!(f.pwm_base, 0x1002_0000, "the controller is matched by its window");
+    let supply = f.supply_gpio.expect("the regulator's GPIO");
+    assert_eq!((supply.ctrl_base, supply.cells(), supply.active_high), (0x1003_0000, &[7, 0][..], true));
+    let tach = f.tach_gpio.expect("the interrupt parent is the GPIO controller");
+    assert_eq!((tach.ctrl_base, tach.cells()), (0x1003_0000, &[33, 2][..]));
     let plain = dt.fans()[1];
     assert_eq!((plain.levels().len(), plain.tach, plain.supply), (0, false, 0));
+    assert_eq!((plain.pwm_channel, plain.period_ns, plain.pwm_base), (0, 25_000, 0x1002_1000), "#pwm-cells = <1>: the period alone");
+    assert_eq!((plain.supply_gpio, plain.tach_gpio), (None, None));
 }
 
 #[test]
@@ -326,6 +344,7 @@ fn the_fixture_builds_its_fans_and_fan_maps() {
     let m = model(0);
     let b = azos_thermal::dt::build(&dt, &m, |p, c| (p != 0 && c == 0).then_some(0));
     assert_eq!(b.fans_dropped, 1, "the falling table");
+    assert_eq!(b.fan_nodes[..2], [0, 1], "each fan's node in the tree");
     let fans = b.thermal.fans();
     assert_eq!(fans.len(), 2);
     assert_eq!((fans[0].levels(), fans[0].ppr, fans[0].supply), (&LEVELS[..], 2, true));

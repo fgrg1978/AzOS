@@ -3990,10 +3990,20 @@ pub struct DtFan {
     pub phandle: u32,
     /// `pwms`: the PWM controller's phandle, 0 if absent.
     pub pwm: u32,
-    /// The channel cell of `pwms`.
+    /// The channel `pwms` names, decoded by the controller's `#pwm-cells`
+    /// (one cell: the period alone, channel 0).
     pub pwm_channel: u32,
-    /// The period cell of `pwms`, ns (0 when the specifier has none).
+    /// The period `pwms` names, ns (0 when the specifier has none).
     pub period_ns: u32,
+    /// The first `reg` address of the PWM controller, 0 when it is not in
+    /// the tree: what the kernel matches against the controller it drives.
+    pub pwm_base: u64,
+    /// The switched supply's GPIO line: `fan-supply` names a
+    /// `regulator-fixed` whose `gpio` is on a controller of the tree.
+    pub supply_gpio: Option<DtGpioLine>,
+    /// The tachometer's line, when the fan's interrupt parent is a GPIO
+    /// controller of the tree (the specifier's first cell is the pin).
+    pub tach_gpio: Option<DtGpioLine>,
     /// `cooling-levels`, each clamped to 255 (the binding's scale).
     pub levels: [u8; DT_FAN_LEVELS],
     /// Entries used in `levels`.
@@ -4007,6 +4017,100 @@ pub struct DtFan {
     pub supply: u32,
     /// More `cooling-levels` than fit.
     pub truncated: bool,
+}
+
+/// A line of a GPIO controller of the tree, as a specifier names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DtGpioLine {
+    /// The first `reg` address of the controller.
+    pub ctrl_base: u64,
+    /// The specifier's cells (the controller's `#gpio-cells`, or the
+    /// interrupt specifier's), at most three.
+    pub cells: [u32; 3],
+    /// Cells used.
+    pub n_cells: u8,
+    /// The line is on when driven high (a `regulator-fixed`'s
+    /// `enable-active-high`; the binding's default is active low).
+    pub active_high: bool,
+}
+
+impl DtGpioLine {
+    /// The specifier's cells.
+    pub fn cells(&self) -> &[u32] {
+        &self.cells[..self.n_cells as usize]
+    }
+}
+
+/// Controllers and regulators [`dtb_thermal`] keeps to resolve its fans.
+const DT_FAN_PROVIDERS: usize = 8;
+
+/// A node a fan's properties may name: a PWM or GPIO controller, or a
+/// `regulator-fixed`.
+#[derive(Clone, Copy)]
+struct Provider {
+    phandle: u32,
+    base: u64,
+    /// `#pwm-cells`, 0 if none.
+    pwm_cells: u32,
+    gpio_controller: bool,
+    regulator: bool,
+    /// A regulator's `gpio`/`gpios`: the controller's phandle and the cells.
+    gpio: [u32; 4],
+    gpio_len: u8,
+    active_high: bool,
+}
+
+impl Provider {
+    const EMPTY: Self = Self {
+        phandle: 0,
+        base: 0,
+        pwm_cells: 0,
+        gpio_controller: false,
+        regulator: false,
+        gpio: [0; 4],
+        gpio_len: 0,
+        active_high: false,
+    };
+}
+
+/// A fan's raw specifiers, decoded once the providers are known.
+#[derive(Clone, Copy)]
+struct FanRaw {
+    pwms: [u32; 4],
+    pwms_len: u8,
+    irq_parent: u32,
+    irq: [u32; 3],
+    irq_len: u8,
+}
+
+impl FanRaw {
+    const EMPTY: Self = Self { pwms: [0; 4], pwms_len: 0, irq_parent: 0, irq: [0; 3], irq_len: 0 };
+}
+
+/// Decode a fan's `pwms` and lines against the providers read.
+fn resolve_fan(f: &mut DtFan, raw: &FanRaw, providers: &[Provider]) {
+    let by = |ph: u32| providers.iter().find(|p| ph != 0 && p.phandle == ph);
+    let cells = &raw.pwms[1..raw.pwms_len.max(1) as usize];
+    let ctrl = by(f.pwm).filter(|p| p.pwm_cells != 0);
+    let (channel, period) = match (ctrl.map(|p| p.pwm_cells), cells) {
+        (Some(1), [period, ..]) => (0, *period),
+        (_, [ch, period, ..]) => (*ch, *period),
+        (_, [ch]) => (*ch, 0),
+        _ => (0, 0),
+    };
+    f.pwm_channel = channel;
+    f.period_ns = period;
+    f.pwm_base = ctrl.map_or(0, |p| p.base);
+    f.supply_gpio = by(f.supply).filter(|r| r.regulator && r.gpio_len >= 2).and_then(|r| {
+        let c = by(r.gpio[0]).filter(|c| c.gpio_controller)?;
+        let n = (r.gpio_len - 1).min(3);
+        let mut cells = [0; 3];
+        cells[..n as usize].copy_from_slice(&r.gpio[1..1 + n as usize]);
+        Some(DtGpioLine { ctrl_base: c.base, cells, n_cells: n, active_high: r.active_high })
+    });
+    f.tach_gpio = by(raw.irq_parent).filter(|c| c.gpio_controller && f.tach && raw.irq_len != 0).map(|c| {
+        DtGpioLine { ctrl_base: c.base, cells: raw.irq, n_cells: raw.irq_len, active_high: true }
+    });
 }
 
 impl DtFan {
@@ -4127,6 +4231,9 @@ impl DtThermal {
         pwm: 0,
         pwm_channel: 0,
         period_ns: 0,
+        pwm_base: 0,
+        supply_gpio: None,
+        tach_gpio: None,
         levels: [0; DT_FAN_LEVELS],
         n_levels: 0,
         ppr: 0,
@@ -4202,6 +4309,11 @@ struct ThermalNode {
     is_cpu: bool,
     is_fan: bool,
     fan: DtFan,
+    fan_raw: FanRaw,
+    prov: Provider,
+    regulator: bool,
+    /// `#address-cells`: how its children's `reg` starts (2 when absent).
+    addr_cells: u8,
     disabled: bool,
     phandle: u32,
     reg: u64,
@@ -4218,6 +4330,10 @@ impl ThermalNode {
         is_cpu: false,
         is_fan: false,
         fan: DtThermal::EMPTY_FAN,
+        fan_raw: FanRaw::EMPTY,
+        prov: Provider::EMPTY,
+        regulator: false,
+        addr_cells: 2,
         disabled: false,
         phandle: 0,
         reg: 0,
@@ -4258,6 +4374,9 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
     let mut out = DtThermal::EMPTY;
     let mut st = [ThermalNode::EMPTY; ENERGY_SCAN_DEPTH];
     let mut depth = 0usize;
+    let mut providers = [Provider::EMPTY; DT_FAN_PROVIDERS];
+    let mut n_providers = 0usize;
+    let mut raws = [FanRaw::EMPTY; DT_FANS];
     loop {
         match unsafe { c.next() } {
             Some(Tok::Begin) => {
@@ -4319,10 +4438,22 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
                     }
                     _ => {}
                 }
+                let mut p = n.prov;
+                p.regulator = n.regulator;
+                if n.phandle != 0 && (p.pwm_cells != 0 || p.gpio_controller || p.regulator) {
+                    if n_providers < DT_FAN_PROVIDERS {
+                        p.phandle = n.phandle;
+                        providers[n_providers] = p;
+                        n_providers += 1;
+                    } else {
+                        out.truncated = true;
+                    }
+                }
                 if n.is_fan && !n.disabled {
                     if (out.n_fans as usize) < DT_FANS {
                         let mut f = n.fan;
                         f.phandle = n.phandle;
+                        raws[out.n_fans as usize] = n.fan_raw;
                         out.fans[out.n_fans as usize] = f;
                         out.n_fans += 1;
                     } else {
@@ -4344,16 +4475,36 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
                 if depth == 0 || depth >= ENERGY_SCAN_DEPTH {
                     continue;
                 }
+                let parent_cells = st[depth - 1].addr_cells;
                 let n = &mut st[depth];
                 unsafe {
                     if c.name_is(name, b"device_type") {
                         n.is_cpu = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"cpu"[..]);
                     } else if c.name_is(name, b"compatible") {
-                        n.is_fan = c.bytes(off, len).split(|&b| b == 0).any(|s| s == b"pwm-fan");
-                    } else if len >= 8 && c.name_is(name, b"pwms") {
+                        let mut list = c.bytes(off, len).split(|&b| b == 0);
+                        n.is_fan = list.clone().any(|s| s == b"pwm-fan");
+                        n.regulator = list.any(|s| s == b"regulator-fixed");
+                    } else if len >= 4 && len % 4 == 0 && c.name_is(name, b"pwms") {
+                        let k = (len / 4).min(4);
+                        for i in 0..k {
+                            n.fan_raw.pwms[i] = c.be32(off, i);
+                        }
+                        n.fan_raw.pwms_len = k as u8;
                         n.fan.pwm = c.be32(off, 0);
-                        n.fan.pwm_channel = c.be32(off, 1);
-                        n.fan.period_ns = if len >= 12 { c.be32(off, 2) } else { 0 };
+                    } else if len == 4 && c.name_is(name, b"#pwm-cells") {
+                        n.prov.pwm_cells = c.be32(off, 0);
+                    } else if c.name_is(name, b"gpio-controller") {
+                        n.prov.gpio_controller = true;
+                    } else if c.name_is(name, b"enable-active-high") {
+                        n.prov.active_high = true;
+                    } else if len >= 8 && len % 4 == 0 && (c.name_is(name, b"gpio") || c.name_is(name, b"gpios")) {
+                        let k = (len / 4).min(4);
+                        for i in 0..k {
+                            n.prov.gpio[i] = c.be32(off, i);
+                        }
+                        n.prov.gpio_len = k as u8;
+                    } else if len == 4 && c.name_is(name, b"interrupt-parent") {
+                        n.fan_raw.irq_parent = c.be32(off, 0);
                     } else if len % 4 == 0 && c.name_is(name, b"cooling-levels") {
                         let k = (len / 4).min(DT_FAN_LEVELS);
                         for i in 0..k {
@@ -4363,22 +4514,46 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
                         n.fan.truncated = len / 4 > DT_FAN_LEVELS;
                     } else if len == 4 && c.name_is(name, b"pulses-per-revolution") {
                         n.fan.ppr = c.be32(off, 0);
-                    } else if len != 0 && (c.name_is(name, b"interrupts") || c.name_is(name, b"interrupts-extended")) {
+                    } else if len >= 4 && len % 4 == 0 && c.name_is(name, b"interrupts") {
                         n.fan.tach = true;
+                        let k = (len / 4).min(3);
+                        for i in 0..k {
+                            n.fan_raw.irq[i] = c.be32(off, i);
+                        }
+                        n.fan_raw.irq_len = k as u8;
+                    } else if len >= 8 && len % 4 == 0 && c.name_is(name, b"interrupts-extended") {
+                        n.fan.tach = true;
+                        n.fan_raw.irq_parent = c.be32(off, 0);
+                        let k = (len / 4 - 1).min(3);
+                        for i in 0..k {
+                            n.fan_raw.irq[i] = c.be32(off, 1 + i);
+                        }
+                        n.fan_raw.irq_len = k as u8;
                     } else if len == 4 && c.name_is(name, b"fan-supply") {
                         n.fan.supply = c.be32(off, 0);
                     } else if c.name_is(name, b"status") {
                         n.disabled = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"disabled"[..]);
                     } else if len == 4 && (c.name_is(name, b"phandle") || c.name_is(name, b"linux,phandle")) {
                         n.phandle = c.be32(off, 0);
-                    } else if c.name_is(name, b"reg") && (len == 4 || len == 8) {
-                        // Kept for every node, read only for a CPU's: `reg` may
-                        // come before `device_type` (the JH7110's CPU nodes).
-                        n.reg = if len == 8 {
+                    } else if len == 4 && c.name_is(name, b"#address-cells") {
+                        n.addr_cells = c.be32(off, 0).min(2) as u8;
+                    } else if c.name_is(name, b"reg") && len >= 4 {
+                        // The first address, by the parent's `#address-cells`:
+                        // what a fan's provider is matched by.
+                        n.prov.base = if parent_cells == 2 && len >= 8 {
                             ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
                         } else {
                             c.be32(off, 0) as u64
                         };
+                        // Kept for every node, read only for a CPU's: `reg` may
+                        // come before `device_type` (the JH7110's CPU nodes).
+                        if len == 4 || len == 8 {
+                            n.reg = if len == 8 {
+                                ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
+                            } else {
+                                c.be32(off, 0) as u64
+                            };
+                        }
                     } else if len == 4 && c.name_is(name, b"polling-delay-passive") {
                         n.zone.poll_passive_ms = c.be32(off, 0);
                     } else if len == 4 && c.name_is(name, b"polling-delay") {
@@ -4416,6 +4591,9 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
             Some(Tok::Nop) => {}
             None => break,
         }
+    }
+    for (f, raw) in out.fans[..out.n_fans as usize].iter_mut().zip(&raws) {
+        resolve_fan(f, raw, &providers[..n_providers]);
     }
     Some(out)
 }

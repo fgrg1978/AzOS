@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Fan host fixture (Kconfig FAN): one CPU, a NAS-style case fan on PWM
-// channel 1 with a tachometer and a switched supply, a second fan with no
-// cooling-levels, tachometer or supply, a fan whose levels fall, and a disabled
-// one. The board zone has two active trips mapping the case fan to states 1
+// channel 1 with a tachometer on a GPIO line and a supply switched by a
+// regulator-fixed's GPIO, a second fan with no cooling-levels, tachometer or
+// supply on a one-cell PWM controller (the specifier is the period alone), a
+// fan whose levels fall, and a disabled one. The board zone has two active trips mapping the case fan to states 1
 // and 2..3 (the curve), a passive trip capping the CPU, and an entry naming
 // the falling fan. Invented numbers.
 // Rebuild: dtc -I dts -O dtb -o fan.dtb fan.dts
@@ -21,6 +22,11 @@
 		compatible = "azos,fixture-pwm";
 		reg = <0x0 0x10020000 0x0 0x1000>;
 		#pwm-cells = <3>;
+	};
+	pwm1: pwm@10021000 {
+		compatible = "azos,fixture-pwm-single";
+		reg = <0x0 0x10021000 0x0 0x1000>;
+		#pwm-cells = <1>;
 	};
 	gpio: gpio@10030000 {
 		compatible = "azos,fixture-gpio";
@@ -53,7 +59,7 @@
 	};
 	plain_fan: fan-1 {
 		compatible = "pwm-fan";
-		pwms = <&pwm 2 25000 0>;
+		pwms = <&pwm1 25000>;
 		#cooling-cells = <2>;
 	};
 	bad_fan: fan-2 {

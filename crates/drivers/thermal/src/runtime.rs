@@ -122,7 +122,8 @@ pub fn stance(ev: Event, level_rose: bool) -> Stance {
         | Event::SensorBack
         | Event::FanOff
         | Event::FanAccepted
-        | Event::FanSpin => Stance::Relaxed,
+        | Event::FanSpin
+        | Event::FanStallCleared => Stance::Relaxed,
     }
 }
 
@@ -143,6 +144,7 @@ pub const fn event_name(ev: Event) -> &'static str {
         Event::FanAccepted => "fan-accepted",
         Event::FanStall => "fan-stall",
         Event::FanSpin => "fan-spin",
+        Event::FanStallCleared => "fan-stall-cleared",
     }
 }
 
@@ -165,6 +167,9 @@ pub struct Report {
     /// `pwm-fan` nodes dropped.
     #[cfg(feature = "fan")]
     pub fans_dropped: u8,
+    /// Per fan, its node's index in the tree's fans (`dt::Built::fan_nodes`).
+    #[cfg(feature = "fan")]
+    pub fan_nodes: [u8; MAX_FANS],
 }
 
 /// What the caller knows each tick.
@@ -287,6 +292,8 @@ impl Runtime {
             fans: b.thermal.fans().len() as u8,
             #[cfg(feature = "fan")]
             fans_dropped: b.fans_dropped,
+            #[cfg(feature = "fan")]
+            fan_nodes: b.fan_nodes,
         };
         (Self::new(b.thermal), report)
     }

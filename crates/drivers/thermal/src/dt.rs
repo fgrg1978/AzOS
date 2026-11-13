@@ -25,7 +25,8 @@
 //!   ([`azos_energy::fan::FanSpec`]): its `cooling-levels` the duty table
 //!   (none: off and full, two states), a tachometer when it has an interrupt
 //!   (`pulses-per-revolution`, 2 when absent, as the binding says), a
-//!   switched supply when it has a `fan-supply`. A `cooling-device` entry
+//!   switched supply when its `fan-supply` is a `regulator-fixed` with a
+//!   GPIO line. A `cooling-device` entry
 //!   that names a fan instead of a CPU is a fan map, its states clamped to
 //!   the fan's table as a CPU's are to its OPPs. A fan whose table falls
 //!   (more heat, less duty) is dropped and counted, and so is every entry
@@ -76,6 +77,11 @@ pub struct Built {
     /// [`azos_energy::fan::MAX_LEVELS`]).
     #[cfg(feature = "fan")]
     pub fans_dropped: u8,
+    /// For each fan of the [`Thermal`], its node's index in
+    /// `DtThermal::fans`: where the board object finds its PWM channel,
+    /// supply and tachometer.
+    #[cfg(feature = "fan")]
+    pub fan_nodes: [u8; MAX_FANS],
 }
 
 /// The fan a `pwm-fan` node describes.
@@ -92,7 +98,7 @@ fn fan_spec(f: &DtFan) -> Option<FanSpec> {
         u8::try_from(f.ppr).ok()?
     };
     let levels: &[u8] = if f.n_levels == 0 { &[0, DUTY_FULL] } else { f.levels() };
-    FanSpec::new(levels, ppr, f.supply != 0).ok()
+    FanSpec::new(levels, ppr, f.supply_gpio.is_some()).ok()
 }
 
 /// The kind of a trip's `type`, if known.
@@ -146,6 +152,8 @@ pub fn build(dt: &DtThermal, model: &EnergyModel, resolve: impl Fn(u32, u32) -> 
         truncated: dt.truncated,
         #[cfg(feature = "fan")]
         fans_dropped: 0,
+        #[cfg(feature = "fan")]
+        fan_nodes: [0; MAX_FANS],
     };
     #[cfg(feature = "fan")]
     let fans = {
@@ -156,6 +164,7 @@ pub fn build(dt: &DtThermal, model: &EnergyModel, resolve: impl Fn(u32, u32) -> 
                     fans.spec[n as usize] = spec;
                     fans.n = n as usize + 1;
                     fans.of_node[i] = Some(n);
+                    b.fan_nodes[n as usize] = i as u8;
                 }
                 _ => b.fans_dropped = b.fans_dropped.saturating_add(1),
             }
