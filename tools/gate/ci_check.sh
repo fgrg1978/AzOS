@@ -16467,7 +16467,8 @@ fi
 fi; ci_row_end
 
 # The auditor contract (Kconfig AUDITOR) and its reference auditor
-# (AUDITOR_REF), with SEC_LOG on, the options on and off: topology-tests
+# (AUDITOR_REF), with SEC_LOG on: both on, the contract without its reference
+# auditor (`role`), and both off: topology-tests
 # `auditor_tests` (the role holds klog.sec alone, a row without it does not;
 # the keys need format 9 and the option; AUDREF.ELF's row is the role and its
 # grant, or absent), pkg-tests `auditor::` (a certified vendor's auditor row
@@ -16477,17 +16478,22 @@ fi; ci_row_end
 if ci_row_begin "auditor(role)"; then
 printf "  %-26s" "auditor(role)..."
 au_bad=""; mkdir -p "$CI_LOG_DIR"
-for au_mode in on off; do
+for au_mode in on role off; do
     au_cfg="$CI_LOG_DIR/auditor-$au_mode.config"
     cp "${KCONFIG_CONFIG:-$REPO_ROOT/.config}" "$au_cfg" 2>/dev/null
     printf 'CONFIG_KLOG=y\nCONFIG_SEC_LOG=y\n# CONFIG_DECISD_SEAL_MARK is not set\n' >>"$au_cfg"
-    if [ "$au_mode" = on ]; then printf 'CONFIG_AUDITOR=y\nCONFIG_AUDITOR_REF=y\n' >>"$au_cfg"; else printf '# CONFIG_AUDITOR is not set\n' >>"$au_cfg"; fi
+    case "$au_mode" in
+        on) printf 'CONFIG_AUDITOR=y\nCONFIG_AUDITOR_REF=y\n' >>"$au_cfg" ;;
+        role) printf 'CONFIG_AUDITOR=y\n# CONFIG_AUDITOR_REF is not set\n' >>"$au_cfg" ;;
+        off) printf '# CONFIG_AUDITOR is not set\n' >>"$au_cfg" ;;
+    esac
     if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$au_cfg" python3 -m olddefconfig >/dev/null 2>&1) || ! grep -q '^CONFIG_SEC_LOG=y$' "$au_cfg"; then
         au_bad="$au_bad $au_mode:olddefconfig lost SEC_LOG"; continue
     fi
     au_want=0; [ "$au_mode" = on ] && au_want=1
-    if [ "$(grep -c '^CONFIG_USERSPACE_AUDREF=y$' "$au_cfg")" != "$au_want" ]; then
-        au_bad="$au_bad $au_mode:USERSPACE_AUDREF is not $au_mode"; continue
+    au_role=1; [ "$au_mode" = off ] && au_role=0
+    if [ "$(grep -c '^CONFIG_USERSPACE_AUDREF=y$' "$au_cfg")" != "$au_want" ] || [ "$(grep -c '^CONFIG_AUDITOR=y$' "$au_cfg")" != "$au_role" ]; then
+        au_bad="$au_bad $au_mode:AUDITOR or USERSPACE_AUDREF is not as the mode says"; continue
     fi
     au_t="$AZOS_OUT/target/host-canary/auditor-$au_mode"
     au_p=$(cd "${REPO_ROOT}/tests/host/topology-tests" && KCONFIG_CONFIG="$au_cfg" CARGO_TARGET_DIR="$au_t-topo" "$CARGO" test --release -- auditor_tests:: 2>&1)
