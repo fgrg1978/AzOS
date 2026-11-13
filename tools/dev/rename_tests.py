@@ -43,6 +43,7 @@ NEG_WORD = {"nothing", "none", "nobody"}
 NEG = NEG_MOD | NEG_WORD
 IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
 SKIP_TEXT = ("third_party/",)
+SELF = "tools/dev/rename_tests.py"   # its fixtures name real tests as examples
 
 
 def propose(old, skip=0):
@@ -115,7 +116,7 @@ def read_text(path):
 
 def tracked(root):
     out = subprocess.run(["git", "-C", root, "ls-files", "-z"], check=True, capture_output=True).stdout
-    return [p for p in out.decode("utf-8", "replace").split("\0") if p and not p.startswith(SKIP_TEXT)]
+    return [p for p in out.decode("utf-8", "replace").split("\0") if p and p != SELF and not p.startswith(SKIP_TEXT)]
 
 
 def do_propose(root, paths, out=sys.stdout):
