@@ -485,7 +485,7 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
         let d_doc = format!("Decode the reply of a completed `{mname_s}` entry from the words it left, status first.");
         ring_fns.push(quote! {
             #[doc = #r_doc]
-            pub fn #mname(&self, tag: u64 #( , #pnames : #ptys )*) -> bool {
+            pub fn #mname(&self, __tag: u64 #( , #pnames : #ptys )*) -> bool {
                 let mut msg = ::azos_idl::MsgDesc::default();
                 {
                     let mut w = ::azos_idl::Writer::new(&mut msg);
@@ -493,7 +493,7 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
                     #( <#ptys as ::azos_idl::Wire>::put(&#pnames, &mut w); )*
                     w.finish();
                 }
-                msg.n_caps == 0 && ::azos_idl::RingTransport::queue(&self.transport, &msg.words[..msg.n_words as usize], tag)
+                msg.n_caps == 0 && ::azos_idl::RingTransport::queue(&self.transport, &msg.words[..msg.n_words as usize], __tag)
             }
             #[doc = #d_doc]
             pub fn #reply_fn(&self, words: &[u64]) -> ::azos_idl::Result<#ret> {
