@@ -91,9 +91,11 @@ fn read_records(tree: &mut Inspector<'static>, buf: &mut [u8]) -> usize {
         let mut at = 0;
         let Some(dir) = r.lookup("decisions/records")? else { return Ok(0) };
         r.children(dir, &mut |_, v| {
+            // A later minor's record is longer: its first SIZE bytes are
+            // the ones this server reads.
             if let Value::Bytes(b) = v {
-                if b.as_bytes().len() == SIZE && at + SIZE <= buf.len() {
-                    buf[at..at + SIZE].copy_from_slice(b.as_bytes());
+                if b.as_bytes().len() >= SIZE && at + SIZE <= buf.len() {
+                    buf[at..at + SIZE].copy_from_slice(&b.as_bytes()[..SIZE]);
                     at += SIZE;
                 }
             }

@@ -33,6 +33,8 @@ impl azos_decisions::SecRing for Ring {
 
 #[cfg(test)]
 mod compact;
+#[cfg(test)]
+mod compat;
 
 #[cfg(test)]
 mod tests {

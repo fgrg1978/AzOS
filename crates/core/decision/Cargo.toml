@@ -60,6 +60,14 @@ compact-saturate-canary = []
 # Host canary (decisions-tests), never in a real build: the compact receipt drops
 # the receipt id, the boot and the clock.
 compact-identity-canary = []
+# Host canaries (decisions-tests `compat`), never in a real build: a later
+# minor of either form is refused; a record of another major is read as this
+# one; an unknown critical compact part is left out; the full form of a later
+# minor (longer) is refused.
+canary-decision-exact-version = []
+canary-decision-any-major = []
+canary-decision-critical-skipped = []
+canary-decision-exact-length = []
 # Host canary (sched-policy-tests), never in a real build: a pledge refusal is not
 # caller-paced, so the ones after the first of a mask bit are in the ring only.
 pledge-unpaced-canary = []

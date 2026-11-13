@@ -14960,6 +14960,18 @@ host_job host_canary_row "decisions: compact receipt canary" decisions-tests com
     every_rule_survives_the_compact_round_trip
 host_job host_canary_row "decisions: receipt identity canary" decisions-tests compact-identity-canary \
     every_rule_survives_the_compact_round_trip
+# The record's versions (decisions-tests compat.rs): a later minor of the full
+# form and of the receipt decodes what this reader knows, the bytes past the
+# full form are skipped, an unknown critical receipt part refuses the receipt,
+# another major is refused by name.
+host_job host_canary_row "decisions: later minor canary" decisions-tests canary-decision-exact-version \
+    compat_a_later_minor_of_either_form_decodes_what_it_knows
+host_job host_canary_row "decisions: trailing bytes canary" decisions-tests canary-decision-exact-length \
+    compat_the_bytes_past_the_full_form_are_skipped
+host_job host_canary_row "decisions: critical part canary" decisions-tests canary-decision-critical-skipped \
+    compat_an_unknown_critical_part_refuses_the_receipt
+host_job host_canary_row "decisions: later major canary" decisions-tests canary-decision-any-major \
+    compat_a_later_major_is_refused_by_name
 host_job host_canary_row "decisions: sink drop silent canary" actuation-tests decision-sink-drop-silent \
     a_refusal_the_recorder_cannot_take_is_counted_and_reported
 host_job host_canary_row "decisions: safety receipt reserve canary" actuation-tests decision-refusal-ordinary-canary \

@@ -90,6 +90,9 @@ pub use prov::{
     SIZE as PROVENANCE_SIZE, WORDS as PROVENANCE_WORDS,
 };
 pub use slack::Slack;
+pub use prov::{
+    COMPACT_FORM, COMPACT_MAJOR, COMPACT_MINOR, FULL_FORM, FULL_MAJOR, FULL_MINOR, OFF_VERSION as PROVENANCE_OFF_VERSION, PART_CRITICAL,
+};
 pub use query::{for_each_held, lookup, query, Filter};
 
 #[cfg(feature = "security")]

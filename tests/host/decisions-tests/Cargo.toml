@@ -48,6 +48,10 @@ canary-receipts-all-chained = ["azos_seclog/canary-receipts-all-chained"]
 canary-seal-mark-covers-through = ["azos_decisions/canary-seal-mark-covers-through"]
 # The security ring's segment (`segment_` tests): it has no header of its own.
 canary-record-segment-unheaded = ["dep:azos_rings", "azos_rings/canary-record-segment-unheaded"]
+canary-decision-exact-version = ["azos_decision/canary-decision-exact-version"]
+canary-decision-any-major = ["azos_decision/canary-decision-any-major"]
+canary-decision-critical-skipped = ["azos_decision/canary-decision-critical-skipped"]
+canary-decision-exact-length = ["azos_decision/canary-decision-exact-length"]
 
 [profile.release]
 overflow-checks = true

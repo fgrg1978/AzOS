@@ -36,8 +36,15 @@
 //! captured" from "captured as 0". A field whose bit is clear is 0 in every
 //! form. `rule`, `verdict`, `subject`, `seq` and `n` are always real.
 //!
-//! **Version.** Byte 2 is [`FULL_VERSION`]. A reader refuses a layout it does not
-//! know ([`ProvError::Version`]); a writer emits one layout only.
+//! **Versions.** Each byte form names its own, `major.minor`: the full form
+//! in byte [`OFF_VERSION`] (major in the low nibble, minor in the high one:
+//! the layout of version 2 is 2.0), the compact form in every payload's high
+//! nibble of byte 3 (major in its low two bits, minor in its high two: the
+//! layout version 2 is 2.0). A reader decodes any minor of its major: it skips
+//! the bytes past the length it knows, ignores the reserved ones, and leaves
+//! out a compact part it does not know unless the part's number has
+//! [`PART_CRITICAL`], which refuses the receipt. Another major is refused with
+//! [`ProvError::Version`].
 use core::fmt;
 
 /// Size of the full form. Asserted.
@@ -67,8 +74,16 @@ pub const PRESENT_SITE: u16 = 1 << 7;
 pub const COMPACT_BASE_CODE: u8 = 0x1B;
 /// Flight-recorder payload code of the compact parts after the first.
 pub const COMPACT_EXT_CODE: u8 = 0x1C;
+/// The compact layout's major.
+pub const COMPACT_MAJOR: u8 = 2;
+/// The compact layout's minor.
+pub const COMPACT_MINOR: u8 = 0;
 /// The compact layout's version, in the high nibble of every payload's byte 3.
-pub const COMPACT_VERSION: u8 = 2;
+pub const COMPACT_VERSION: u8 = COMPACT_MINOR << 2 | COMPACT_MAJOR;
+/// Set in the number of a compact part a later minor adds that a reader must
+/// understand (it would change what the receipt says): one it does not know
+/// refuses the receipt. Clear: the reader leaves the part out.
+pub const PART_CRITICAL: u8 = 8;
 /// Payloads of one compact receipt, at most (the image part is optional).
 pub const COMPACT_PARTS_MAX: usize = 5;
 const PART_N1: u8 = 1;
@@ -160,6 +175,7 @@ pub struct ProvenanceRecord {
 const _: () = assert!(core::mem::size_of::<ProvenanceRecord>() == SIZE);
 const _: () = assert!(core::mem::align_of::<ProvenanceRecord>() == 8);
 const _: () = assert!(COMPACT_BYTES == 20);
+const _: () = assert!(COMPACT_MAJOR < 4 && COMPACT_MINOR < 4 && FULL_MAJOR < 16 && FULL_MINOR < 16);
 
 impl Default for ProvenanceRecord {
     fn default() -> Self {
@@ -172,15 +188,17 @@ impl Default for ProvenanceRecord {
 pub enum ProvError {
     /// Fewer bytes than the form needs.
     Short,
-    /// The compact payload's code byte is not the base / extension code, or
-    /// its layout version is not [`COMPACT_VERSION`].
+    /// The compact payload's code byte is not the base / extension code.
     Code(u8),
+    /// A form of another major: refused before anything in it is decoded.
+    /// `form` names the form, the versions are `(major, minor)`.
+    Version { form: &'static str, reader: (u8, u8), record: (u8, u8) },
+    /// A compact part this reader does not know with [`PART_CRITICAL`] set.
+    Critical(u8),
     /// A part belongs to another decision than the head.
     Mismatch,
     /// A part the layout requires is missing (a receipt cut by a reset).
     Incomplete,
-    /// The full form's version byte is not [`FULL_VERSION`].
-    Version(u8),
     /// The reserved bytes are not 0.
     Reserved,
 }
@@ -208,6 +226,18 @@ pub const OFF_CITE_COUNT: usize = 100;
 pub const OFF_SITE: usize = 101;
 pub const OFF_RESERVED: usize = 102;
 pub const OFF_CITES: usize = 104;
+
+/// The full form's major.
+pub const FULL_MAJOR: u8 = 2;
+/// The full form's minor.
+pub const FULL_MINOR: u8 = 0;
+/// The full form's version, byte [`OFF_VERSION`].
+pub const FULL_VERSION: u8 = FULL_MINOR << 4 | FULL_MAJOR;
+
+/// The surface name of the full form, in a [`ProvError::Version`].
+pub const FULL_FORM: &str = "decision/full";
+/// The surface name of the compact form, in a [`ProvError::Version`].
+pub const COMPACT_FORM: &str = "decision/compact";
 
 /// Words of the word form: the full form's bytes as little-endian words.
 pub const WORDS: usize = SIZE / 8;
@@ -345,7 +375,7 @@ impl ProvenanceRecord {
         let mut b = [0u8; SIZE];
         b[OFF_RULE] = self.rule;
         b[OFF_VERDICT] = self.verdict;
-        b[OFF_VERSION] = self.version;
+        b[OFF_VERSION] = FULL_VERSION;
         b[OFF_SLACK_UNIT] = self.slack_unit;
         put32(&mut b, OFF_SUBJECT, self.subject);
         put64(&mut b, OFF_SEQ, self.seq);
@@ -418,17 +448,19 @@ impl ProvenanceRecord {
         }
     }
 
-    /// Decode the full form; a version this build does not write, or a
-    /// reserved field that is not 0, is refused.
+    /// Decode the full form: its first [`SIZE`] bytes (the rest is a later
+    /// minor's). Another major is refused; a reserved field that is not 0 is
+    /// refused only at this reader's own minor (a later one may use it).
     pub fn from_bytes(b: &[u8]) -> Result<Self, ProvError> {
-        if b.len() < SIZE {
+        if b.len() < SIZE || (cfg!(feature = "canary-decision-exact-length") && b.len() != SIZE) {
             return Err(ProvError::Short);
         }
-        if b[OFF_VERSION] != FULL_VERSION && !cfg!(feature = "provenance-version-skip-canary") {
-            return Err(ProvError::Version(b[OFF_VERSION]));
+        let v = b[OFF_VERSION];
+        if !cfg!(feature = "provenance-version-skip-canary") {
+            check_version(FULL_FORM, (FULL_MAJOR, FULL_MINOR), (v & 0xF, v >> 4))?;
         }
         let p = Self::decode(b);
-        if p.reserved != 0 {
+        if p.reserved != 0 && v >> 4 == FULL_MINOR {
             return Err(ProvError::Reserved);
         }
         Ok(p)
@@ -510,9 +542,7 @@ impl ProvenanceRecord {
             if b[0] != COMPACT_BASE_CODE && b[0] != COMPACT_EXT_CODE {
                 return Err(ProvError::Code(b[0]));
             }
-            if b[3] >> 4 != COMPACT_VERSION {
-                return Err(ProvError::Code(b[0]));
-            }
+            compact_version(b)?;
             if b[0] == COMPACT_BASE_CODE && head.is_none() {
                 head = Some(*b);
             }
@@ -547,7 +577,11 @@ impl ProvenanceRecord {
                     seq_hi = get32(b, 16) as u64;
                 }
                 PART_IMAGE => p.image_hash_prefix = get64(b, 8),
-                _ => return Err(ProvError::Code(b[0])),
+                0 => return Err(ProvError::Code(b[0])),
+                _ if part & PART_CRITICAL != 0 && !cfg!(feature = "canary-decision-critical-skipped") => {
+                    return Err(ProvError::Critical(part))
+                }
+                _ => continue,
             }
             seen |= 1 << part;
         }
@@ -776,12 +810,26 @@ impl Compact {
 
 /// The key every payload of a compact receipt carries (rule, verdict, low half
 /// of the receipt id), for a reader that groups a recorder's records by it; the
-/// payload's part number. `None`: not a compact payload of this version.
+/// payload's part number. `None`: not a compact payload of this major.
 pub fn compact_key(b: &[u8]) -> Option<((u8, u8, u32), u8)> {
-    if b.len() < COMPACT_BYTES || (b[0] != COMPACT_BASE_CODE && b[0] != COMPACT_EXT_CODE) || b[3] >> 4 != COMPACT_VERSION {
+    if b.len() < COMPACT_BYTES || (b[0] != COMPACT_BASE_CODE && b[0] != COMPACT_EXT_CODE) || compact_version(b).is_err() {
         return None;
     }
     Some(((b[1], b[2], get32(b, 4)), b[3] & 0xF))
+}
+
+fn check_version(form: &'static str, reader: (u8, u8), record: (u8, u8)) -> Result<(), ProvError> {
+    let other = if cfg!(feature = "canary-decision-exact-version") { record != reader } else { record.0 != reader.0 };
+    if other && !cfg!(feature = "canary-decision-any-major") {
+        return Err(ProvError::Version { form, reader, record });
+    }
+    Ok(())
+}
+
+/// A compact payload's version against this reader's.
+fn compact_version(b: &[u8]) -> Result<(), ProvError> {
+    let v = b[3] >> 4;
+    check_version(COMPACT_FORM, (COMPACT_MAJOR, COMPACT_MINOR), (v & 3, v >> 2))
 }
 
 fn part_header(code: u8, p: &ProvenanceRecord, part: u8, key: u32) -> [u8; COMPACT_BYTES] {
@@ -943,7 +991,7 @@ mod tests {
         assert_eq!(ProvenanceRecord::from_compact(&[&bad[..]]), Err(ProvError::Code(0x1A)));
         let mut v1 = ca.as_slice()[0];
         v1[3] = 1 << 4;
-        assert!(matches!(ProvenanceRecord::from_compact(&[&v1[..]]), Err(ProvError::Code(_))));
+        assert!(matches!(ProvenanceRecord::from_compact(&[&v1[..]]), Err(ProvError::Version { record: (1, 0), .. })));
         assert_eq!(ProvenanceRecord::from_compact(&[&ca.as_slice()[0][..19]]), Err(ProvError::Short));
     }
 
