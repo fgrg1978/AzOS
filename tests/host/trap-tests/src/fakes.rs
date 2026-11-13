@@ -26,6 +26,7 @@ pub struct St {
     pub dispatch_ret: i64,
     pub dispatches: Vec<(u64, bool)>,
     pub exec: Option<u64>,
+    #[cfg(feature = "linux-abi")]
     pub work: bool,
     pub trace: bool,
     pub probe: Option<u64>,
@@ -58,6 +59,7 @@ impl St {
             dispatch_ret: 1000,
             dispatches: Vec::new(),
             exec: None,
+            #[cfg(feature = "linux-abi")]
             work: false,
             trace: false,
             probe: None,
@@ -200,9 +202,11 @@ impl<F: Frame> SyscallServices<F> for Fake {
         log(format!("exec_enter {ctx:#x}"));
         ctx
     }
+    #[cfg(feature = "linux-abi")]
     fn return_work_pending() -> bool {
         with(|s| s.work)
     }
+    #[cfg(feature = "linux-abi")]
     fn return_work(_frame: &mut F) {
         log("return_work");
     }

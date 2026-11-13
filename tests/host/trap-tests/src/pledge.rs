@@ -15,7 +15,7 @@ use crate::domain::{self, Door, PledgeError};
 use crate::fakes::*;
 use crate::trap::frame::{EntryKind, Frame};
 use crate::trap::syscall;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::*;
 use azos_abi::syscall_nr::*;
 use azos_decision::{Rule, Verdict};
@@ -25,7 +25,7 @@ fn enter<F: Frame, const FAST: bool>(f: &mut F) -> u64 {
 }
 
 fn eacces() -> u64 {
-    Errno::EACCES.to_syscall_ret() as u64
+    Status::Denied.to_syscall_ret() as u64
 }
 
 /// A fresh task id: the decision ring outlives a test, so every task a test
@@ -94,7 +94,7 @@ fn a_mask_only_narrows() {
     assert_eq!(domain::pledge_narrow(k, 0), Err(PledgeError::NoDomain), "a dead key names nothing");
 }
 
-/// **A call outside the mask is not run, answers `-EACCES` on every ISA, is
+/// **A call outside the mask is not run, answers `Denied` on every ISA, is
 /// counted (it entered the kernel) and leaves a record; a call inside runs.**
 /// The first refusal of a mask bit is a `Refuse` (a durable receipt), the next
 /// ones a `Deny` (the ring only). The record names the Domain, the bit and the
