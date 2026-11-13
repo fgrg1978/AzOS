@@ -8,7 +8,7 @@
 //! topology row `MemObj klog.ring` (`READ|MAP`). This program maps it, polls
 //! it every `LOGD_POLL_MS`, reads every ring with one reader that hands the
 //! records out oldest first (`Merge`), and appends them as text lines to a
-//! ring of files (`KLOGn.TXT`, `store.rs`) under the tree its row grants:
+//! ring of files (`KLOGn.TXT`, `azos_logstore`) under the tree its row grants:
 //! one append and one `fsync` per period, never one per line. It holds no
 //! other authority: it cannot write the region, and it has no endpoint to
 //! serve and none to call. The toolbox's `log` reads the files.
@@ -37,18 +37,12 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut};
 
-// The source the kernel pushes with; this side reads and writes text, so the
-// producer half is unused here.
-#[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/klog/wire.rs"]
-mod wire;
 mod keep;
-mod stall;
-mod store;
 
+use azos_logstore::stall::Stall;
+use azos_logstore::store::{Files, Store, Vol, START_FRESH};
+use azos_logstore::wire;
 use keep::{Keep, Sample, SAMPLE_BYTES};
-use stall::Stall;
-use store::{Store, Vol, START_FRESH};
 // The record substrate's reader, named by path (the seccomp scanner reads
 // `use sys::` lists as function imports).
 type Envelope = sys::record::Envelope;
@@ -60,9 +54,6 @@ const SOURCE_DECISION: u8 = sys::record::SOURCE_DECISION;
 const SOURCE_TELEMETRY: u8 = sys::record::SOURCE_TELEMETRY;
 const SOURCE_SECURITY: u8 = sys::record::SOURCE_SECURITY;
 use wire::{Record, LINE_MAX};
-
-// A security record's line fits a line's room whole.
-const _: () = assert!(20 + 1 + 20 + 1 + 3 + 1 + 2 + 1 + wire::SECURITY_MODULE.len() + 1 + azos_seclog::text::MSG_MAX + 1 <= LINE_MAX);
 
 /// Telemetry budgets tracked in a period (Kconfig `LOGD_TELEMETRY_KEYS`).
 const KEYS: usize = azos_limits::LOGD_TELEMETRY_KEYS as usize;
@@ -160,7 +151,7 @@ fn map_region(key: u32) -> Option<(usize, usize)> {
 
 /// A line `logd` itself writes: a notice, under its own module.
 fn notice(out: &mut [u8], level: u8, seq: u64, ts: u64, hz: u64, msg: &[u8]) -> usize {
-    let r = Record::make(seq, ts, level, 0, 0, "logd", msg);
+    let r = Record::make(seq, ts, level, 0, 0, azos_logstore::store::STORE_MODULE, msg);
     wire::line(&r, hz, out)
 }
 
@@ -254,12 +245,7 @@ fn render(env: &Envelope, payload: &[u8], hz: u64, out: &mut [u8]) -> Option<usi
             let r = Record::decode(env.seq, env.ts, env.kind as u8, env.flags, env.cpu, env.len, payload);
             Some(wire::line(&r, hz, out))
         }
-        SOURCE_SECURITY => {
-            // Longer than a kernel log record's message: rendered whole, never cut.
-            let mut m = [0u8; azos_seclog::text::MSG_MAX];
-            let k = azos_seclog::text::render(env, payload, &mut m);
-            Some(wire::line_of(env.seq, env.ts, hz, env.cpu, wire::LEVEL_INFO, false, wire::SECURITY_MODULE, &m[..k], out))
-        }
+        SOURCE_SECURITY => Some(azos_logstore::security_line(env, payload, hz, out)),
         SOURCE_DECISION | SOURCE_TELEMETRY => {
             let module = if env.source == SOURCE_DECISION { wire::DECISION_MODULE } else { wire::TELEMETRY_MODULE };
             let mut m = [0u8; 160];
@@ -476,7 +462,7 @@ fn reader_into(m: &mut MaybeUninit<Merge<PAYLOAD>>, region: Region) {
 fn open(region: Region, root: CapRef<'static, Dir>) -> (&'static mut Sink, bool) {
     let mut vol = SysVol { root };
     let limit = azos_limits::LOGD_FILE_KB as u64 * 1024;
-    let (store, tail) = Store::recover(&mut vol, azos_limits::LOGD_FILES_KEEP as u8, limit);
+    let (store, tail) = Store::recover(&mut vol, &Files::KLOG, azos_limits::LOGD_FILES_KEEP as u8, limit);
     let hz = region.ts_hz();
     let keep = Keep::<KEYS>::new(azos_limits::LOGD_DECISIONS_ALL, azos_limits::LOGD_DECISIONS_PER_SEC as u64,
         azos_limits::LOGD_TELEMETRY_PER_SEC as u64, azos_limits::LOGD_POLL_MS as u64);
@@ -568,10 +554,8 @@ fn run() -> i32 {
         sink.n += notice(&mut sink.batch, wire::LEVEL_INFO, seq, ts, hz, msg);
         // The security records' reader starts afresh too: the verifier's seam.
         if !resumed && ring_index(&region, SOURCE_SECURITY).is_some() {
-            let mut m = [0u8; 16];
-            let k = azos_seclog::text::render_seam(&mut m);
             let n = sink.n;
-            sink.n += notice(&mut sink.batch[n..], wire::LEVEL_INFO, seq, ts, hz, &m[..k]);
+            sink.n += azos_logstore::seam_line(seq, ts, hz, &mut sink.batch[n..]);
         }
     }
     let period_ns = azos_limits::LOGD_POLL_MS as u64 * 1_000_000;

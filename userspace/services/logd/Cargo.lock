@@ -78,6 +78,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_logstore"
+version = "0.1.0"
+dependencies = [
+ "azos_rings",
+ "azos_seclog",
+]
+
+[[package]]
 name = "azos_rings"
 version = "0.1.0"
 
@@ -155,6 +163,7 @@ dependencies = [
  "azos_abi",
  "azos_libsys",
  "azos_limits",
+ "azos_logstore",
  "azos_seclog",
 ]
 

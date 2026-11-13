@@ -132,6 +132,7 @@ userspace/lib/ext4	0	0	0	0	1	-
 userspace/lib/inspect	2	1	0	0	0	-
 userspace/lib/linux_rt	12	2	1	0	0	-
 userspace/lib/login	0	0	0	0	1	-
+userspace/lib/logstore	0	0	0	0	1	-
 userspace/lib/mcp	0	0	0	0	1	-
 userspace/lib/ml	0	0	0	0	1	-
 userspace/lib/names	0	0	0	0	1	-

@@ -10,17 +10,17 @@ description = "The AzOS kernel log sink (Kconfig KLOG): maps the structured log'
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_limits = { path = "../../../crates/core/limits" }
-# The security records' line (the chain is the kernel's and the verifier's).
+# The sink's page (`klog.ack`).
 azos_seclog = { path = "../../../crates/core/seclog", default-features = false }
+# The files, their lines and the security record's line (shared with the
+# reference auditor).
+azos_logstore = { path = "../../lib/logstore" }
 
 [features]
-# Gate canaries of the host rows over this program's pure modules
+# Gate canaries of the host rows over this program's pure module (keep.rs)
 # (tests/host/libsys-tests); never enabled in an image.
-canary-logd-stall-polls-only = []
 canary-logd-telemetry-one-bucket = []
 canary-logd-telemetry-first-wins = []
-canary-logd-resume-across-seam = []
-canary-logd-resume-one-file = []
 
 [profile.release]
 opt-level = "s"

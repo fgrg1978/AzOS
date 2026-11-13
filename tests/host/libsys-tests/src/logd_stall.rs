@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! When `logd` gives up on a record nobody finished (`userspace/services/logd/src/stall.rs`).
+//! When `logd` gives up on a record nobody finished (`userspace/lib/logstore/src/stall.rs`).
 
 use crate::stall::{Stall, STUCK_POLLS};
 

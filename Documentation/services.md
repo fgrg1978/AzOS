@@ -446,7 +446,7 @@ rights by asking each one `status`; `input` does the same for the input server.
 
 ## logd
 
-Source: `userspace/services/logd/src/main.rs`, `userspace/services/logd/src/store.rs`,
+Source: `userspace/services/logd/src/main.rs`, `userspace/lib/logstore/src/store.rs`,
 `crates/drivers/sys/src/klog.rs`, `crates/drivers/sys/src/klog/wire.rs`,
 `kernel/src/boot/klog_region.rs`, `crates/core/records/src/lib.rs`,
 `crates/core/rings/src/region/record.rs`, `userspace/services/toolbox/src/log_view.rs`.

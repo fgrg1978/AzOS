@@ -1,0 +1,21 @@
+[package]
+name = "azos_logstore"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The record files of the kernel's sinks: a ring of text files on the volume (KLOGn.TXT for logd, SECn.TXT for the reference auditor), appended to and rotated by size, resumed after a restart without a record written twice or skipped, in the line format the kernel log's wire defines and tools/forensic/seclog_verify reads; the security record's line; when a reader gives up on a record a producer never finished. Pure no_std over a volume trait, host-tested as it ships (tests/host/libsys-tests). Standalone, not a member of the root workspace."
+
+[dependencies]
+azos_rings = { path = "../../../crates/core/rings" }
+azos_seclog = { path = "../../../crates/core/seclog", default-features = false }
+
+[features]
+# Gate canaries of the host rows over these modules (tests/host/libsys-tests);
+# never enabled in an image.
+canary-logd-stall-polls-only = []
+canary-logd-resume-across-seam = []
+canary-logd-resume-one-file = []
+
+# Standalone, like the userspace images (see Cargo.toml's exclude list).
+[workspace]

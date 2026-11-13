@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The files `logd` keeps: a ring of `KLOGn.TXT`, appended to until one holds
-//! `limit` bytes, then the next is truncated and started (Kconfig
-//! `LOGD_FILE_KB`, `LOGD_FILES_KEEP`), so the log never takes more than
-//! `keep x limit` of the volume. Pure: the volume is a trait, the host tests
-//! run this file as it ships (`tests/host/libsys-tests`).
+//! The files a record sink keeps ([`Files`]): a ring of `KLOGn.TXT` for
+//! `logd`, of `SECn.TXT` for the reference auditor, appended to until one
+//! holds `limit` bytes, then the next is truncated and started (Kconfig
+//! `LOGD_FILE_KB`, `LOGD_FILES_KEEP`; `AUDREF_FILE_KB`, `AUDREF_FILES_KEEP`),
+//! so the files never take more than `keep x limit` of the volume. The
+//! store's own lines (each file's head, a seam) are under the module
+//! [`STORE_MODULE`] whoever writes the files, so one reader orders and reads
+//! both rings. Pure: the volume is a trait, the host tests run this file as
+//! it ships (`tests/host/libsys-tests`).
 //!
 //! **Order.** The kernel's sequence numbers start again at every boot, so the
 //! files cannot be ordered by them. Each file opens with a line `file N`
@@ -12,10 +16,11 @@
 //! the one with the highest N, and `log` reads them in that order.
 //!
 //! **Where to resume.** After a restart the sink must neither write a record
-//! twice nor skip one. The newest file's last kernel log line is compared,
-//! byte for byte, with the same sequence number rendered from the kernel log's
-//! ring ([`Tail::matches`]): equal means the region still is the stream that
-//! line came from, and the sink resumes every ring after its own last line
+//! twice nor skip one. The newest file's last line of the anchor source
+//! ([`Anchor`]: the kernel log for `logd`, the security records for the
+//! auditor) is compared, byte for byte, with the same sequence number rendered
+//! from that ring ([`Tail::matches`]): equal means the region still is the
+//! stream that line came from, and the sink resumes every ring after its own last line
 //! (the decisions', the telemetry's and the security records' by their
 //! sequence numbers); anything
 //! else (a new boot, a ring that lapped the line) restarts every ring at its
@@ -25,6 +30,43 @@
 //! records of this one).
 
 use crate::wire::{self, Lines, LINE_MAX};
+
+/// The module of the store's own lines (a file's head, a seam): the one the
+/// file order and the verifier read, whichever sink writes the files.
+pub const STORE_MODULE: &str = "logd";
+
+/// The source whose last line says where a sink resumes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Anchor {
+    /// The kernel log's lines (`logd`, which reads every ring).
+    KernelLog,
+    /// The security records' lines (a reader of the security ring alone).
+    Security,
+}
+
+/// Which files a sink keeps: their name's stem (`KLOG`, `SEC`) and the source
+/// it resumes by.
+#[derive(Clone, Copy, Debug)]
+pub struct Files {
+    pub stem: &'static [u8],
+    pub anchor: Anchor,
+}
+
+impl Files {
+    /// `logd`'s: `KLOGn.TXT`, resumed by the kernel log.
+    pub const KLOG: Files = Files { stem: b"KLOG", anchor: Anchor::KernelLog };
+
+    /// The name of file `slot`, NUL-terminated (`<stem><hex digit>.TXT`),
+    /// and its length.
+    pub fn name(&self, slot: u8) -> ([u8; wire::FILE_NAME_BYTES], usize) {
+        let mut n = [0u8; wire::FILE_NAME_BYTES];
+        let k = self.stem.len().min(wire::FILE_NAME_BYTES - 6);
+        n[..k].copy_from_slice(&self.stem[..k]);
+        n[k] = b"0123456789ABCDEF"[(slot & 15) as usize];
+        n[k + 1..k + 5].copy_from_slice(b".TXT");
+        (n, k + 6)
+    }
+}
 
 /// The message of the start line of a run that read every ring from its oldest
 /// record: a new boot, or a ring the files no longer matched.
@@ -42,8 +84,9 @@ pub trait Vol {
 
 /// What the newest file ends with.
 pub struct Tail {
-    /// The last line a kernel log record made (not `logd`'s own, not another
-    /// source's), without its newline, and its sequence number.
+    /// The last line a record of the anchor source made (not the store's
+    /// own, not another source's), without its newline, and its sequence
+    /// number.
     rec: Option<(u64, [u8; LINE_MAX], usize)>,
     /// The sequence number of the last decision record line.
     pub last_decision: Option<u64>,
@@ -64,7 +107,7 @@ impl Tail {
             None => false,
         }
     }
-    /// The sequence number of the last kernel record in the file.
+    /// The sequence number of the last anchor record in the file.
     pub fn rec_seq(&self) -> Option<u64> {
         self.rec.as_ref().map(|r| r.0)
     }
@@ -83,15 +126,15 @@ impl Scan {
     const EMPTY: Scan = Scan { size: 0, serial: None, tail: None, seam: false };
 }
 
-/// Read file `slot` into `s`; false when it cannot be opened. Into the caller's
-/// value, not a returned one: each holds a line, and the startup's frames are
-/// on the program's stack.
-fn scan<V: Vol>(vol: &mut V, slot: u8, s: &mut Scan) -> bool {
+/// Read file `slot` of `files` into `s`; false when it cannot be opened. Into
+/// the caller's value, not a returned one: each holds a line, and the
+/// startup's frames are on the program's stack.
+fn scan<V: Vol>(vol: &mut V, files: &Files, slot: u8, s: &mut Scan) -> bool {
     let mut lines = Lines::new();
     *s = Scan::EMPTY;
     let mut first = true;
-    let name = wire::file_name(slot);
-    let ok = vol.read_file(&name, &mut |chunk: &[u8]| {
+    let (name, len) = files.name(slot);
+    let ok = vol.read_file(&name[..len], &mut |chunk: &[u8]| {
         s.size += chunk.len() as u64;
         lines.feed(chunk, &mut |text: &[u8]| {
             let Some(l) = wire::parse(text) else { return };
@@ -117,7 +160,12 @@ fn scan<V: Vol>(vol: &mut V, slot: u8, s: &mut Scan) -> bool {
                 tail.last_telemetry = Some(l.seq);
             } else if l.module == wire::SECURITY_MODULE {
                 tail.last_security = Some(l.seq);
-            } else if l.module != wire::LOGD_MODULE {
+            }
+            let anchor = match files.anchor {
+                Anchor::KernelLog => ![wire::LOGD_MODULE, wire::DECISION_MODULE, wire::TELEMETRY_MODULE, wire::SECURITY_MODULE].contains(&l.module),
+                Anchor::Security => l.module == wire::SECURITY_MODULE,
+            };
+            if !fresh && anchor {
                 let mut b = [0u8; LINE_MAX];
                 b[..text.len()].copy_from_slice(text);
                 tail.rec = Some((l.seq, b, text.len()));
@@ -129,6 +177,7 @@ fn scan<V: Vol>(vol: &mut V, slot: u8, s: &mut Scan) -> bool {
 
 /// The ring of files: which one is open, how full it is.
 pub struct Store {
+    files: Files,
     slot: u8,
     /// The serial of the open file; 0 before any file exists.
     serial: u64,
@@ -138,16 +187,16 @@ pub struct Store {
 }
 
 impl Store {
-    /// Find the newest file (the highest serial among the `keep` slots) and
-    /// what it ends with. A volume with no file starts at slot 0.
+    /// Find the newest of `files` (the highest serial among the `keep` slots)
+    /// and what it ends with. A volume with no file starts at slot 0.
     #[inline(never)]
-    pub fn recover<V: Vol>(vol: &mut V, keep: u8, limit: u64) -> (Store, Option<Tail>) {
+    pub fn recover<V: Vol>(vol: &mut V, files: &Files, keep: u8, limit: u64) -> (Store, Option<Tail>) {
         let keep = keep.clamp(1, wire::FILE_SLOTS_MAX as u8);
         // The newest file's scan in `s`, the one under way in `p`.
         let (mut s, mut p) = (Scan::EMPTY, Scan::EMPTY);
         let mut best: Option<(u8, u64)> = None;
         for slot in 0..keep {
-            if !scan(vol, slot, &mut p) {
+            if !scan(vol, files, slot, &mut p) {
                 continue;
             }
             let Some(serial) = p.serial else { continue };
@@ -157,7 +206,7 @@ impl Store {
             }
         }
         let Some((slot, serial)) = best else {
-            return (Store { slot: 0, serial: 0, size: 0, keep, limit }, None);
+            return (Store { files: *files, slot: 0, serial: 0, size: 0, keep, limit }, None);
         };
         // A source with no line in the newest file (it was rotated in a
         // moment ago, or the source is rare) resumes by the files before it,
@@ -179,7 +228,7 @@ impl Store {
             }
             let Some(want) = serial.checked_sub(back).filter(|&w| w > 0) else { break };
             // Serial n was written to slot (n - 1) % keep: the files rotate in order.
-            if !scan(vol, ((want - 1) % u64::from(keep)) as u8, &mut p) || p.serial != Some(want) {
+            if !scan(vol, files, ((want - 1) % u64::from(keep)) as u8, &mut p) || p.serial != Some(want) {
                 break;
             }
             crossed = p.seam;
@@ -192,7 +241,7 @@ impl Store {
             tail.last_security = tail.last_security.or(p.last_security);
         }
         let any = tail.rec.is_some() || tail.last_decision.is_some() || tail.last_telemetry.is_some() || tail.last_security.is_some();
-        (Store { slot, serial, size: s.size, keep, limit }, if any { s.tail } else { None })
+        (Store { files: *files, slot, serial, size: s.size, keep, limit }, if any { s.tail } else { None })
     }
 
     /// Append `batch` (whole lines). Opens the next file first when it would
@@ -205,10 +254,11 @@ impl Store {
             let serial = self.serial + 1;
             let mut msg = [0u8; 24];
             let n = wire::file_head(serial, &mut msg);
-            let rec = wire::Record::make(0, ts, wire::LEVEL_INFO, 0, 0, "logd", &msg[..n]);
+            let rec = wire::Record::make(0, ts, wire::LEVEL_INFO, 0, 0, STORE_MODULE, &msg[..n]);
             let mut head = [0u8; LINE_MAX];
             let h = wire::line(&rec, hz, &mut head);
-            if !vol.append(&wire::file_name(slot), true, &head[..h]) {
+            let (name, len) = self.files.name(slot);
+            if !vol.append(&name[..len], true, &head[..h]) {
                 return false;
             }
             (self.slot, self.serial, self.size) = (slot, serial, h as u64);
@@ -216,7 +266,8 @@ impl Store {
         if batch.is_empty() {
             return true;
         }
-        if !vol.append(&wire::file_name(self.slot), false, batch) {
+        let (name, len) = self.files.name(self.slot);
+        if !vol.append(&name[..len], false, batch) {
             return false;
         }
         self.size += batch.len() as u64;

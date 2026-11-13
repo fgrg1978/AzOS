@@ -1378,9 +1378,10 @@ mod image_profiles {
         // The kernel log's sink; the ring's wire is shared with the kernel.
         ("LOGD.ELF", Lang::Rust, &[
             src!("userspace/services/logd/src/main.rs"),
-            src!("userspace/services/logd/src/store.rs"),
             src!("userspace/services/logd/src/keep.rs"),
-            src!("userspace/services/logd/src/stall.rs"),
+            src!("userspace/lib/logstore/src/lib.rs"),
+            src!("userspace/lib/logstore/src/store.rs"),
+            src!("userspace/lib/logstore/src/stall.rs"),
             src!("crates/drivers/sys/src/klog/wire.rs"),
         ]),
         ("WHY.ELF", Lang::RustStd, &[

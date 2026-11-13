@@ -24,19 +24,20 @@
 mod libsys;
 
 
-// The kernel log sink's file ring (`userspace/services/logd`, Kconfig KLOG):
-// the wire both ends share, and the pure store policy, as shipped.
+// The record sinks' file ring (`userspace/lib/logstore`, `logd`'s and the
+// reference auditor's): the wire both ends share, and the pure store policy,
+// as shipped; `logd`'s own policy of what it keeps.
 #[allow(dead_code)]
 #[path = "../../../../crates/drivers/sys/src/klog/wire.rs"]
 mod wire;
 #[allow(dead_code)]
-#[path = "../../../../userspace/services/logd/src/store.rs"]
+#[path = "../../../../userspace/lib/logstore/src/store.rs"]
 mod store;
 #[allow(dead_code)]
 #[path = "../../../../userspace/services/logd/src/keep.rs"]
 mod keep;
 #[allow(dead_code)]
-#[path = "../../../../userspace/services/logd/src/stall.rs"]
+#[path = "../../../../userspace/lib/logstore/src/stall.rs"]
 mod stall;
 
 // The toolbox's `log` tool: the filter and the layout of what it prints.
