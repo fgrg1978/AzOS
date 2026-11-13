@@ -413,7 +413,7 @@ fn cmd_ota_recv(port: u16) {
                     total_written, header.image_size);
                 azos_fs::vfs_close(&mut fd_table, file_fd);
                 azos_net::socket_close(client_fd);
-                let _ = azos_fs::fat32_unlink_path(target_path);
+                let _ = azos_fs::vfs_unlink(target_path);
                 continue 'session;
             }
             remaining -= got;
@@ -619,7 +619,7 @@ fn cmd_ota_recv(port: u16) {
     // shell side of this seam.
     if let Err(why) = azos_ota::ota_recv_guard() {
         azos_drv_sys::kconsoleln!("[OTA] REFUSED: {:?} — live slot left untouched, deleting .TMP", why);
-        let _ = azos_fs::fat32_unlink_path(target_path);
+        let _ = azos_fs::vfs_unlink(target_path);
         continue 'session;
     }
     let promote_ok = ota_promote_tmp_to_bin(target_path, final_path);

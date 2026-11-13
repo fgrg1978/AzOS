@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Kani harnesses over the shipped estop.rs (`cargo kani`, gate row
 //! "proof: e-stop latch"). The latch word is checked from ANY starting word;
 //! the bound is the number of operations in a run (`OPS`).

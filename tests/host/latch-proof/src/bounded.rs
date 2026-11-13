@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The same statements as `proofs.rs`, over an enumerated state space, so the
 //! host suite checks them where Kani is not installed. The bound: runs of
 //! `DEPTH` operations from `STARTS`, every `seen` drawn from the words the run
