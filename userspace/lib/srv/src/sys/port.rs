@@ -34,7 +34,7 @@ impl Port {
 
     /// Report the calls queued on the endpoint `ep` this task serves.
     pub fn bind_calls(&self, ep: CapRef<'_, targets::Endpoint>, key: u64) -> Result<(), PortError> {
-        sys::port::bind(&self.cap, sys::port::Source::Calls(ep), key)
+        sys::port::bind(self.cap.as_ref(), sys::port::Source::Calls(ep), key)
     }
 
     /// Report the calls of every endpoint this task serves: each endpoint
@@ -62,13 +62,13 @@ impl Port {
 
     /// Arm (or re-arm) the one-shot timer `key` for `deadline_ns`.
     pub fn arm(&self, key: u64, deadline_ns: u64) -> Result<(), PortError> {
-        sys::port::bind(&self.cap, sys::port::Source::Timer { deadline_ns }, key)
+        sys::port::bind(self.cap.as_ref(), sys::port::Source::Timer { deadline_ns }, key)
     }
 }
 
 impl Kernel for Port {
     fn wait(&mut self, deadline_ns: u64) -> Result<Option<Event>, PortError> {
-        sys::port::wait(&self.cap, deadline_ns)
+        sys::port::wait(self.cap.as_ref(), deadline_ns)
     }
 
     fn accept(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, IpcError> {

@@ -90,7 +90,7 @@ fn read(
     rng.request(BUF_BYTES).ok()?;
     let deadline = sys::vdso_now_ns().saturating_add(ANSWER_NS);
     loop {
-        let Ok(Some(ev)) = sys::port::wait(port, deadline) else {
+        let Ok(Some(ev)) = sys::port::wait(port.as_ref(), deadline) else {
             return None;
         };
         if ev.source_type != sys::PORT_EVENT_IRQ || ev.key != IRQ_KEY {

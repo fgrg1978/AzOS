@@ -2488,7 +2488,7 @@ fn check_thread_objects() {
     let made = joined && port < u32::MAX - 1;
     let held = if made { sys::Cap::<sys::targets::Port>::from_raw(port) } else { None };
     let rc = match &held {
-        Some(p) => match sys::port::poll(p) {
+        Some(p) => match sys::port::poll(p.as_ref()) {
             Ok(None) => E_EAGAIN,
             Ok(Some(_)) => 16,
             Err(e) => -(e.code() as isize),

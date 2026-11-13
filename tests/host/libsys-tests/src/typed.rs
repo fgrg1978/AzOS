@@ -613,12 +613,12 @@ mod rings_ports_calls {
         let port = port::create().expect("created");
         let ep = CapRef::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(6)).unwrap();
         let dom = CapRef::<targets::Domain>::from_raw(word::<targets::Domain>(7)).unwrap();
-        assert_eq!(port::bind(&port, port::Source::Calls(ep), 11), Ok(()));
-        assert_eq!(port::bind(&port, port::Source::Timer { deadline_ns: 99 }, 12), Ok(()));
-        assert_eq!(port::bind(&port, port::Source::Domain(dom), 13), Ok(()));
-        assert_eq!(port::bind(&port, port::Source::Calls(ep), 14), Err(PortError::NotServer));
-        assert_eq!(port::unbind(&port, port::Kind::Timer, 12), Err(PortError::NoSource));
-        assert_eq!(port::destroy(&port), Ok(()));
+        assert_eq!(port::bind(port.as_ref(), port::Source::Calls(ep), 11), Ok(()));
+        assert_eq!(port::bind(port.as_ref(), port::Source::Timer { deadline_ns: 99 }, 12), Ok(()));
+        assert_eq!(port::bind(port.as_ref(), port::Source::Domain(dom), 13), Ok(()));
+        assert_eq!(port::bind(port.as_ref(), port::Source::Calls(ep), 14), Err(PortError::NotServer));
+        assert_eq!(port::unbind(port.as_ref(), port::Kind::Timer, 12), Err(PortError::NoSource));
+        assert_eq!(port::destroy(port.as_ref()), Ok(()));
         let c = calls();
         assert_eq!(c[0].1[1], DOMAIN_CREATE_PORT as u64);
         assert_eq!(c[1].1, [pw as u64, PORT_BIND as u64, PORT_SRC_CALLS, ep.raw() as u64, 11, 0]);
@@ -637,12 +637,12 @@ mod rings_ports_calls {
     fn nothing_ready_is_none_and_a_refusal_is_named() {
         let port = Cap::<targets::Port>::from_raw(word::<targets::Port>(1)).unwrap();
         kernel(&[0, 16, -(Status::Again as isize), 16, -(Status::CapStale as isize), -(Status::TableFull as isize)]);
-        assert_eq!(port::wait(&port, 5).map(|e| e.is_some()), Ok(false));
-        assert_eq!(port::wait(&port, u64::MAX).map(|e| e.is_some()), Ok(true));
-        assert_eq!(port::poll(&port).map(|e| e.is_some()), Ok(false));
-        assert_eq!(port::poll(&port).map(|e| e.is_some()), Ok(true));
-        assert_eq!(port::wait(&port, 0).err(), Some(PortError::Cap(CapError::Stale)));
-        assert_eq!(port::wait(&port, 0).err(), Some(PortError::Cap(CapError::NoSpace)));
+        assert_eq!(port::wait(port.as_ref(), 5).map(|e| e.is_some()), Ok(false));
+        assert_eq!(port::wait(port.as_ref(), u64::MAX).map(|e| e.is_some()), Ok(true));
+        assert_eq!(port::poll(port.as_ref()).map(|e| e.is_some()), Ok(false));
+        assert_eq!(port::poll(port.as_ref()).map(|e| e.is_some()), Ok(true));
+        assert_eq!(port::wait(port.as_ref(), 0).err(), Some(PortError::Cap(CapError::Stale)));
+        assert_eq!(port::wait(port.as_ref(), 0).err(), Some(PortError::Cap(CapError::NoSpace)));
         let c = calls();
         assert_eq!((c[0].0, c[0].1[0], c[0].1[2]), (SYS_PORT_WAIT, port.raw() as u64, 5));
         let _ = port.into_raw();

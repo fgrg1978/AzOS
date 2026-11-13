@@ -121,7 +121,7 @@ struct Pressure {
 
 impl Pressure {
     fn bind() -> Self {
-        let port = sys::port::create().and_then(|p| sys::port::bind(&p, sys::port::Source::Pressure, 0).map(|()| p));
+        let port = sys::port::create().and_then(|p| sys::port::bind(p.as_ref(), sys::port::Source::Pressure, 0).map(|()| p));
         match port {
             Ok(port) => Pressure { port, level: 0, told: 0 },
             Err(e) => fail(b"FAIL no pressure port", &[(b"rc", e.code() as u64)]),
@@ -129,7 +129,7 @@ impl Pressure {
     }
 
     fn drain(&mut self) {
-        while let Ok(Some(ev)) = sys::port::poll(&self.port) {
+        while let Ok(Some(ev)) = sys::port::poll(self.port.as_ref()) {
             if let Some(l) = sys::port::pressure_level(&ev) {
                 self.level = l;
                 self.told += 1;

@@ -183,7 +183,7 @@ const EVENT_BYTES: isize = 16;
 
 /// A poll as its old word: [`EVENT_BYTES`] for an event, `Again` for none.
 fn poll_word(port: &sys::Cap<sys::targets::Port>) -> isize {
-    match sys::port::poll(port) {
+    match sys::port::poll(port.as_ref()) {
         Ok(Some(_)) => EVENT_BYTES,
         Ok(None) => E_EAGAIN,
         Err(e) => e.word(),
@@ -193,7 +193,7 @@ fn poll_word(port: &sys::Cap<sys::targets::Port>) -> isize {
 /// A wait with a deadline as `(answer, key, source type)`: [`EVENT_BYTES`] and
 /// the event's, or 0 and zeros when the deadline passed.
 fn wait_word(port: &sys::Cap<sys::targets::Port>, deadline_ns: u64) -> (isize, u64, u8) {
-    match sys::port::wait(port, deadline_ns) {
+    match sys::port::wait(port.as_ref(), deadline_ns) {
         Ok(Some(ev)) => (EVENT_BYTES, ev.key, ev.source_type),
         Ok(None) => (0, 0, 0),
         Err(e) => (e.word(), 0, 0),
@@ -1736,16 +1736,16 @@ fn phase_c_guesser() -> ! {
     // never closed here.
     let port = core::mem::ManuallyDrop::new(unsafe { sys::Cap::<sys::targets::Port>::from_raw_unchecked(port) });
     let stale: Result<(), PortError> = Err(PortError::Cap(CapError::Stale));
-    if sys::port::poll(&port).map(|_| ()) != stale {
+    if sys::port::poll(port.as_ref()).map(|_| ()) != stale {
         port_hits = port_hits.saturating_add(1);
     }
-    if sys::port::bind(&port, sys::port::Source::Timer { deadline_ns: 0 }, 0xBAD) != stale {
+    if sys::port::bind(port.as_ref(), sys::port::Source::Timer { deadline_ns: 0 }, 0xBAD) != stale {
         port_hits = port_hits.saturating_add(1);
     }
-    if sys::port::destroy(&port) != stale {
+    if sys::port::destroy(port.as_ref()) != stale {
         port_hits = port_hits.saturating_add(1);
     }
-    if sys::port::wait(&port, u64::MAX).map(|_| ()) != stale {
+    if sys::port::wait(port.as_ref(), u64::MAX).map(|_| ()) != stale {
         port_hits = port_hits.saturating_add(1);
     }
 
@@ -1843,12 +1843,12 @@ fn phase_c_gates() {
     expect_eq(b"C/owner port_poll_typed -EAGAIN", poll_word(&port), E_EAGAIN);
     expect_eq(
         b"C/owner port_bind_timer(far future)",
-        answer(&sys::port::bind(&port, sys::port::Source::Timer { deadline_ns: u64::MAX - 1 }, 0xC0DE), |_| 0),
+        answer(&sys::port::bind(port.as_ref(), sys::port::Source::Timer { deadline_ns: u64::MAX - 1 }, 0xC0DE), |_| 0),
         0,
     );
     expect_eq(
         b"C/owner port_unbind_typed(timer)",
-        answer(&sys::port::unbind(&port, sys::port::Kind::Timer, 0xC0DE), |_| 0),
+        answer(&sys::port::unbind(port.as_ref(), sys::port::Kind::Timer, 0xC0DE), |_| 0),
         0,
     );
     phase_c_ring(&ring);
@@ -1875,7 +1875,7 @@ fn phase_c_gates() {
     // The owner's objects still work after the stranger's sweep, then are
     // given back: the pools are 16 deep and phase D creates a lot of tasks.
     expect_eq(b"C/owner port_poll_typed still resolves", poll_word(&port), E_EAGAIN);
-    expect_eq(b"C/owner port_destroy_typed", answer(&sys::port::destroy(&port), |_| 0), 0);
+    expect_eq(b"C/owner port_destroy_typed", answer(&sys::port::destroy(port.as_ref()), |_| 0), 0);
     expect_eq(b"C/owner shm_release_typed", sys::shm_release_typed(shm), 0);
     expect_eq(
         b"C/owner ioring_destroy_typed",
@@ -1936,7 +1936,7 @@ fn phase_d_probe() -> ! {
         if poll_word(&cap) < 0 {
             mask |= D_BIT_PORT_POLL_EMPTY;
         }
-        if sys::port::destroy(&cap).is_ok() {
+        if sys::port::destroy(cap.as_ref()).is_ok() {
             mask |= D_BIT_PORT_DESTROY;
         }
     }
@@ -2713,7 +2713,7 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
     let now = sys::vdso_now_ns();
     if let (Ok(port), true) = (sys::port::create(), now > 0) {
         let timer = |deadline_ns| sys::port::Source::Timer { deadline_ns };
-        let b_timer = answer(&sys::port::bind(&port, timer(now.saturating_add(60_000_000_000)), P_KEY_TIMER), |_| 0);
+        let b_timer = answer(&sys::port::bind(port.as_ref(), timer(now.saturating_add(60_000_000_000)), P_KEY_TIMER), |_| 0);
         let mut l = Line::new();
         l.s(b"[IPCTEST] P: bind timer rc=").i(b_timer);
         l.flush();
@@ -2723,7 +2723,7 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
             // 1. The timer, re-armed 100 ms ahead by its key: the next event,
             //    never before its deadline.
             let deadline = sys::vdso_now_ns().saturating_add(100_000_000);
-            let b = answer(&sys::port::bind(&port, timer(deadline), P_KEY_TIMER), |_| 0);
+            let b = answer(&sys::port::bind(port.as_ref(), timer(deadline), P_KEY_TIMER), |_| 0);
             let (rc, key, ty) = wait_word(&port, deadline.saturating_add(P_OUTER_NS));
             let t2 = sys::vdso_now_ns();
             let mut l = Line::new();
@@ -2751,7 +2751,7 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
 
             // 3. An io_ring completion, polled (a passed deadline).
             if let Ok(ring) = sys::ring::setup() {
-                let b = answer(&sys::port::bind(&port, sys::port::Source::Ring(ring.cap()), P_KEY_RING), |_| 0);
+                let b = answer(&sys::port::bind(port.as_ref(), sys::port::Source::Ring(ring.cap()), P_KEY_RING), |_| 0);
                 ring.nop(0x9);
                 let sub = answer(&sys::ring::enter(&ring), |n| *n as isize);
                 let (rc, key, ty) = wait_word(&port, 0);
@@ -2766,8 +2766,8 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
                 }
 
                 // 4. Remove the ring by its key; a second remove finds nothing.
-                if sys::port::unbind(&port, sys::port::Kind::Ring, P_KEY_RING).is_ok()
-                    && sys::port::unbind(&port, sys::port::Kind::Ring, P_KEY_RING) == Err(PortError::NoSource)
+                if sys::port::unbind(port.as_ref(), sys::port::Kind::Ring, P_KEY_RING).is_ok()
+                    && sys::port::unbind(port.as_ref(), sys::port::Kind::Ring, P_KEY_RING) == Err(PortError::NoSource)
                 {
                     mask |= P_CLI_UNBIND;
                 }
@@ -2939,7 +2939,7 @@ fn k_block_notify() {
 
 fn k_block_port() {
     if let Ok(p) = sys::port::create() {
-        let _ = sys::port::wait(&p, u64::MAX);
+        let _ = sys::port::wait(p.as_ref(), u64::MAX);
     }
 }
 

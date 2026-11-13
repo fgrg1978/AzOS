@@ -10,6 +10,6 @@ use azos_libsys as sys;
 impl Port {
     /// Report the wakes of the word at `offset` of the region `region`.
     pub fn bind_doorbell(&self, region: CapRef<'_, Shm>, offset: u32, key: u64) -> Result<(), PortError> {
-        sys::port::bind(&self.cap, sys::port::Source::Doorbell { region, offset }, key)
+        sys::port::bind(self.cap.as_ref(), sys::port::Source::Doorbell { region, offset }, key)
     }
 }

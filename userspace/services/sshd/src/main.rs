@@ -122,8 +122,8 @@ fn next_pressure_level() -> Option<u8> {
     }
     // SAFETY: a port word `watch_memory` gave up for the task's life; the view
     // never closes it.
-    let port = core::mem::ManuallyDrop::new(unsafe { sys::Cap::<sys::targets::Port>::from_raw_unchecked(word) });
-    while let Ok(Some(event)) = sys::port::poll(&port) {
+    let port = unsafe { sys::CapRef::<sys::targets::Port>::from_raw_unchecked(word) };
+    while let Ok(Some(event)) = sys::port::poll(port) {
         if let Some(level) = sys::port::pressure_level(&event) {
             return Some(level);
         }
@@ -145,7 +145,7 @@ fn memory_short() -> bool {
 /// allocator keeps its quarantine.
 fn watch_memory() {
     let Ok(port) = sys::port::create() else { return };
-    if sys::port::bind(&port, sys::port::Source::Pressure, 0).is_err() {
+    if sys::port::bind(port.as_ref(), sys::port::Source::Pressure, 0).is_err() {
         return;
     }
     PRESSURE_PORT.store(port.into_raw(), Ordering::Relaxed);

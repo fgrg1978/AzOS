@@ -148,7 +148,7 @@ impl Platform for SysPlatform {
     fn pressure_rose(&mut self) -> bool {
         let Some(port) = &self.pressure else { return false };
         let mut rose = false;
-        while let Ok(Some(event)) = sys::port::poll(port) {
+        while let Ok(Some(event)) = sys::port::poll(port.as_ref()) {
             if let Some(level) = sys::port::pressure_level(&event) {
                 rose |= level > self.level;
                 self.level = level;
@@ -197,7 +197,7 @@ impl SysPlatform {
     /// the arena is then given back only by the system's own purge.
     pub fn watch_pressure(&mut self) {
         if let Ok(port) = sys::port::create() {
-            if sys::port::bind(&port, sys::port::Source::Pressure, 0).is_ok() {
+            if sys::port::bind(port.as_ref(), sys::port::Source::Pressure, 0).is_ok() {
                 self.pressure = Some(port);
             }
         }

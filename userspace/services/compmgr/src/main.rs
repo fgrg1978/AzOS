@@ -88,7 +88,7 @@ impl Kernel {
     /// when any is watched.
     fn sleep_until(&mut self, until: u64) {
         if let (Some(port), true) = (&self.port, self.watched != 0) {
-            if sys::port::wait(port, until).is_ok() {
+            if sys::port::wait(port.as_ref(), until).is_ok() {
                 return;
             }
         }
@@ -103,7 +103,7 @@ impl Kernel {
                 let watched = self
                     .port
                     .as_ref()
-                    .is_some_and(|p| sys::port::bind(p, sys::port::Source::Domain(handle.as_ref()), u64::from(tid)).is_ok());
+                    .is_some_and(|p| sys::port::bind(p.as_ref(), sys::port::Source::Domain(handle.as_ref()), u64::from(tid)).is_ok());
                 *slot = (tid, Some(handle), watched);
                 self.watched += u32::from(watched);
             }

@@ -313,7 +313,7 @@ fn teardown(vm: &mut VmClient<Ep>, vcpus: &mut [Option<VcpuClient<Ep>>], count: 
     let mut pause = || {
         let until = sys::vdso_now_ns() + STOP_SLICE_MS * 1_000_000;
         while sys::vdso_now_ns() < until {
-            let _ = sys::port::wait(&port_of(port), until);
+            let _ = sys::port::wait(port_of(port), until);
         }
     };
     life::halt(vcpus, count, STOP_SLICES, &mut pause) && sys::dev::succeeded(vm.destroy())
@@ -496,10 +496,10 @@ static PORT: AtomicU32 = AtomicU32::new(0);
 
 /// The event port `main` made, as the typed calls take it: a view that never
 /// closes it.
-fn port_of(w: u32) -> core::mem::ManuallyDrop<sys::Cap<sys::targets::Port>> {
+fn port_of(w: u32) -> sys::CapRef<'static, sys::targets::Port> {
     // SAFETY: `w` is the word of the port `main` keeps for the program's life,
     // never 0.
-    core::mem::ManuallyDrop::new(unsafe { sys::Cap::from_raw_unchecked(w) })
+    unsafe { sys::CapRef::from_raw_unchecked(w) }
 }
 
 /// How the service thread sleeps and wakes the loop.
@@ -510,7 +510,7 @@ impl Wake for Doorbell {
         // An event that is due now: the loop's wait on the trap port returns.
         let w = PORT.load(Ordering::Acquire);
         if w != 0 {
-            let _ = sys::port::bind(&port_of(w), sys::port::Source::Timer { deadline_ns: sys::vdso_now_ns() }, CTL_KEY);
+            let _ = sys::port::bind(port_of(w), sys::port::Source::Timer { deadline_ns: sys::vdso_now_ns() }, CTL_KEY);
         }
     }
 
@@ -952,7 +952,7 @@ fn main() -> ! {
                 }
             }
         }
-        let _ = sys::port::wait(&port_of(port), sys::vdso_now_ns() + ms * 1_000_000);
+        let _ = sys::port::wait(port_of(port), sys::vdso_now_ns() + ms * 1_000_000);
     }
 }
 

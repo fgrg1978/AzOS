@@ -1389,7 +1389,7 @@ fn port_rc(r: &Result<sys::Cap<sys::targets::Port>, sys::call_error::PortError>)
 fn poll_event(port: &sys::Cap<sys::targets::Port>, ms: u64) -> Option<(u8, u32, u64)> {
     let mut waited = 0;
     loop {
-        if let Ok(Some(ev)) = sys::port::poll(port) {
+        if let Ok(Some(ev)) = sys::port::poll(port.as_ref()) {
             return Some((ev.source_type, ev.source_id, ev.key));
         }
         if waited >= ms {
