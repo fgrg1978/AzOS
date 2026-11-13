@@ -77,13 +77,8 @@ use crate::module_tokens::Verdict;
 include!(concat!(env!("AZOS_OUT"), "/build/module_hashes.rs")); // missing? run `make $AZOS_OUT/build/module_hashes.rs` in the repo root
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 include!(concat!(env!("AZOS_OUT"), "/build/module_hashes_aarch64.rs")); // missing? run `make $AZOS_OUT/build/module_hashes_aarch64.rs`
-// The x86_64 kernel has no table yet (no `lxtest-x86_64.ko` is hashed): an empty
-// one lists no module, so the loader fails closed instead of listing the
-// riscv64 digests for code of another ISA.
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-pub const MODULE_SHA256: &[(&str, [u8; 32])] = &[];
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
-pub const MODULE_POSTRELOC: &[module_postreloc::Row] = &[];
+include!(concat!(env!("AZOS_OUT"), "/build/module_hashes_x86_64.rs")); // missing? run `make $AZOS_OUT/build/module_hashes_x86_64.rs`
 #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))))]
 compile_error!("lx-loader: no module digest table for this ISA (tools/build/module_hashes.py)");
 // Host builds: the riscv64 table.
