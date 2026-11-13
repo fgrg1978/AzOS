@@ -104,6 +104,16 @@ SURFACES = [
 ]
 SURFACE_NAMES = [s[0] for s in SURFACES]
 
+# Families of numbers that name one thing each: two keys with one value is a
+# collision two branches can land without a textual conflict.
+UNIQUE = {
+    "syscall": [r"const SYS_(?!NR_RESERVED_UPPER)\w+", r"const PORT_SRC_\w+", r"const PORT_EVENT_(?!\w*OFFSET)\w+"],
+    "invoke": [r"const \w+(?=$)"],
+    "cap": [r"const SHM_\w+"],
+    "seclog": [r"const kind::\w+"],
+    "rpc": [r"const cav::\w+"],
+}
+
 
 # ---- reading sources: the working tree or a git revision -----------------
 
@@ -660,6 +670,22 @@ def report(diffs, old, new, out=sys.stdout, limit=40):
     return rc
 
 
+def collisions(new):
+    """["surface: value named by k1, k2"] for every UNIQUE family that repeats a value."""
+    out = []
+    for surf, rxs in UNIQUE.items():
+        for rx in rxs:
+            r = re.compile(rx)
+            seen = {}
+            for k in sorted(new.get(surf, {})):
+                v = new[surf][k]
+                if not r.match(k) or (surf == "invoke" and "=op(" not in v):
+                    continue
+                seen.setdefault(re.sub(r"_", "", v.split("=", 1)[-1]), []).append(k)
+            out += [f"{surf}: {v} is named by {', '.join(ks)}" for v, ks in seen.items() if len(ks) > 1]
+    return out
+
+
 def flat(ex):
     return {s: {k: f.value for k, f in d.items()} for s, d in ex.items()}
 
@@ -777,6 +803,11 @@ def self_test():
     idl["idl"][iface] = idl["idl"][iface] + "9"
     ok(not compare(ex, idl, status)[0][5], "the interface's level bump covers it")
 
+    ok(not collisions(ex), f"the tree has no collision: {collisions(ex)}")
+    dup = {k: dict(v) for k, v in ex.items()}
+    shm = sorted(k for k in dup["cap"] if k.startswith("const SHM_"))
+    dup["cap"]["const SHM_CANARY"] = dup["cap"][shm[0]]
+    ok(collisions(dup), "canary: two SHM ids with one value passed")
     located = extract(Tree(REPO))
     ok(all(re.search(r":\d+$", f.where) for d in located.values() for f in d.values()), "every fact has a file:line")
     sink.close()
@@ -832,6 +863,9 @@ def main():
         print(f"abi_snapshot: wrote {TSV}: {sum(len(v) for v in new.values())} facts")
         return 0
     rc = report(diffs, old, new)
+    for c in collisions(new):
+        print(f"abi_snapshot: COLLISION {c}")
+        rc = 1
     frozen = [s for s in SURFACE_NAMES if status.get(s) == "frozen"]
     drift = sum(1 for d in diffs if d[1] == "report")
     print(f"abi_snapshot: {len(new)} surfaces, {sum(len(v) for v in new.values())} facts; "
