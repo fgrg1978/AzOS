@@ -179,6 +179,10 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# Every azos_limits const the source reads is defined in every check cell (tools/lint/limits_presence_lint.py).
+[ "$lints" = 1 ] && { printf "  %-26s" "limits presence lint..."; if out="$(python3 tools/lint/limits_presence_lint.py --self-test 2>&1 && python3 tools/lint/limits_presence_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
+# A build script reads CARGO_MANIFEST_DIR at run time (tools/lint/build_script_paths_lint.py).
+[ "$lints" = 1 ] && { printf "  %-26s" "build script paths lint..."; if out="$(python3 tools/lint/build_script_paths_lint.py --self-test 2>&1 && python3 tools/lint/build_script_paths_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 # The MMIO accessor lint (tools/lint/mmio_accessors.py), as the gate's row does.
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "mmio accessors lint..."
