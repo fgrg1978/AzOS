@@ -308,7 +308,7 @@ pub struct KconfigSymbol {
     /// The entry is an `int`, a `hex` or a `string`.
     pub is_value: bool,
     /// The literal of its first unconditional `default` that is one (decimal
-    /// for an `int`, `0x` hex for a `hex`, quoted for a `string`), unquoted.
+    /// for an `int`, `0x` or decimal for a `hex`, quoted for a `string`), unquoted.
     pub literal_default: Option<String>,
     is_hex: bool,
     is_string: bool,
