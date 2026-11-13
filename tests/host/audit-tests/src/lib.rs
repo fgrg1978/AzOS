@@ -14,6 +14,10 @@
 
 #![cfg(test)]
 
+#[path = "../../../../userspace/services/audref/src/sink.rs"]
+mod sink;
+mod audref;
+
 use azos_audit::{decode, Class, FormatError, OpenError, Reader, Record, Step, Version, CONTRACT_VERSION, FORMAT};
 use azos_rings::region::record::{Envelope, Head, Layout, Region, RingSpec, CLOCK_TIMEBASE, ENV_BYTES, HDR_BYTES};
 use azos_seclog::{kind, Event, Held, Image, Loss, CLASSES, EVENT_HIGH_VALUE, PAYLOAD};

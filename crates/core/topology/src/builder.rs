@@ -2337,6 +2337,20 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_mem_pages(EXT4D_MEM_PAGES);
         topo.set_last_task_start(true);
     }
+    // The reference auditor (`userspace/services/audref`, Kconfig AUDITOR_REF):
+    // the auditor role and the grant a certified vendor's row would ask for,
+    // the sealed log's ring alone (`MemObj klog.sec`, `READ|MAP`), and its own
+    // tree for its files; no endpoint, no network, no action. At the tools'
+    // priority, far from the real-time band. Pushed last of the rows that
+    // start, before the component manager, so no other row's index moves.
+    if AUDREF_ROW {
+        topo.push_task(MaybeStr::from_bytes(TASK_AUDREF_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, AUDREF_CAPS)
+            .expect("default_minimal_topology: AUDREF.ELF push failed");
+        topo.set_last_task_mem_pages(AUDREF_MEM_PAGES);
+        topo.set_last_task_auditor(true);
+        topo.set_last_task_start(true);
+        topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
+    }
     // The component manager (`userspace/services/compmgr`): the one row the
     // kernel starts at boot; it starts the others from this signed topology
     // (its `inspect.components` view) and supervises them. Only a build whose volume
@@ -3910,6 +3924,29 @@ const LOGD_CAPS: &[CapSpec] = if azos_limits::SEC_LOG {
 } else {
     &[LOGD_KLOG_RING, FAT_RW, ROOT_RO]
 };
+
+/// The reference auditor (`userspace/services/audref`).
+pub const TASK_AUDREF_IMAGE: &[u8] = b"AUDREF.ELF";
+/// Does the built-in topology carry its row? Exactly with its image (Kconfig
+/// `USERSPACE_AUDREF`, which only `AUDITOR_REF` builds).
+pub const AUDREF_ROW: bool = azos_limits::USERSPACE_AUDREF;
+/// Frame budget of `AUDREF.ELF`: image, stack, page tables, its batch and
+/// line buffers, as `LOGD.ELF`'s; the ring's mapping is booked to the region.
+const AUDREF_MEM_PAGES: u32 = 64;
+/// The tree its files are written in: the one it may change.
+pub const AUDREF_TREE: &[u8] = b"/fat/AUDIT";
+/// `AUDREF.ELF`'s authority, what a certified vendor's auditor row asks for
+/// too: the sealed log's ring alone, read-only, its tree, and the read-only
+/// root its tree is opened beneath ([`ROOT_RO`]).
+pub const AUDREF_CAPS: &[CapSpec] = &[
+    CapSpec {
+        kind: CapKind::MemObj,
+        perms: CapPerms::READ.union(CapPerms::MAP),
+        target: MaybeStr::from_bytes(b"klog.sec"), transfer: false, ops: 0,
+    },
+    CapSpec { kind: CapKind::Node, perms: CapPerms::RW, target: MaybeStr::from_bytes(AUDREF_TREE), transfer: false, ops: 0 },
+    ROOT_RO,
+];
 
 /// The decision query tool's image (`userspace/services/why`).
 pub const TASK_WHY_IMAGE: &[u8] = b"WHY.ELF";

@@ -1027,6 +1027,51 @@ config AUDITOR
       the parser, and the region keeps its packed layout unless
       DECISD_SEAL_MARK splits it.
 
+config AUDITOR_REF
+    bool "Auditor contract: the reference auditor (AUDREF.ELF) keeps the security records"
+    depends on AUDITOR
+    default y if PRESET_SERVER || PRESET_DESKTOP || PRESET_INDUSTRIAL
+    help
+      AzOS's own auditor, the contract's first client: a built-in row with
+      the auditor role and the grant a vendor's row would ask for (klog.sec,
+      READ|MAP), and a tree of its own on the volume (/fat/AUDIT). It
+      copies every record of the security ring, unfiltered, to its own ring
+      of files SECn.TXT in logd's line format, so `make seclog-verify` reads
+      them as it reads logd's, with a retention of its own (AUDREF_FILE_KB,
+      AUDREF_FILES_KEEP): the security history outlives the kernel log's
+      rotation. It detects nothing, acts on nothing and holds no network,
+      real-time or action grant. When the producers lap it, it writes a
+      `lapped` line with the first record and the count it lost: its own
+      loss, which the chain does not declare, so the verifier reports those
+      records missing. Off: no row and no image.
+
+config AUDREF_FILE_KB
+    int "Reference auditor: size at which a SECn.TXT file rotates (KiB)"
+    range 4 4096
+    default 256
+    help
+      Read only with AUDITOR_REF. AUDREF.ELF appends to one file until it
+      holds this much, then starts the next of the AUDREF_FILES_KEEP files.
+
+config AUDREF_FILES_KEEP
+    int "Reference auditor: SECn.TXT files kept (retention)"
+    range 1 16
+    default 8
+    help
+      Read only with AUDITOR_REF. The files form a ring in /fat/AUDIT: the
+      security records never take more than AUDREF_FILES_KEEP x
+      AUDREF_FILE_KB of the volume, apart from the kernel log's files.
+
+config AUDREF_PERIOD_MS
+    int "Reference auditor: how often it reads the ring and writes its files (ms)"
+    range 50 60000
+    default 1000
+    help
+      Read only with AUDITOR_REF. Each period AUDREF.ELF writes what arrived
+      as one append and one fsync. The producers' rate cap (SEC_LOG_PER_S)
+      bounds what a period can bring; more than SEC_LOG_ENTRIES records in
+      one laps it.
+
 config WCET
     # cargo-feature: wcet
     bool "Per-function WCET telemetry (#[wcet] sites)"

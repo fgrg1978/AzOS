@@ -9,7 +9,7 @@ $(IMAGE_HASHES_BOARD): userspace/image_hashes.py \
                $(UHELLO_ELF) $(REFLEX_ELF) $(COMPCLI_ELF) $(CAPTEST_ELF) \
                $(LATBENCH_ELF) $(ABITEST_ELF) $(IPCTEST_ELF) $(MEMPRESS_ELF) $(VSBENCH_ELF) \
                $(EPSRV_ELF) $(ABICHILD_ELF) $(VSSRV_ELF) $(BUZZ_DRV_ELF) $(INA_DRV_ELF) \
-               $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(TRACECTL_ELF) $(DECISD_ELF) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(RG_ELF) $(FD_ELF) $(KIBI_ELF) $(PKGD_ELF_BOARD) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(FAM_ELFS) $(LXSRV_ELF) $(LXHELLO_ELF)
+               $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(TRACECTL_ELF) $(DECISD_ELF) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(RG_ELF) $(FD_ELF) $(KIBI_ELF) $(PKGD_ELF_BOARD) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(AUDREF_ELF) $(FAM_ELFS) $(LXSRV_ELF) $(LXHELLO_ELF)
 	@mkdir -p $(BOARD_DIR)
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_BOARD)
 
@@ -286,9 +286,10 @@ $(OUT_BUILD)/disk-drv.img: $(OUT_BUILD)/disk-drvbase.img $(BUZZ_DRV_ELF) $(INA_D
 # SH.ELF, TOOLBOX.ELF and POWER.ELF. The only gate image that carries them: on every
 # other volume `/fat/SH.ELF` is absent, so the kernel console is the recovery
 # console at once, as before, and no scenario gains a task.
-$(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(FAM_ELFS) $(TRACECTL_ELF) $(DECISD_ELF) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(call image_if,RG,$(RG_ELF)) $(call image_if,FD,$(FD_ELF)) $(call image_if,KIBI,$(KIBI_ELF)) $(PKGD_ELF) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF)
+$(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(FAM_ELFS) $(TRACECTL_ELF) $(DECISD_ELF) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(call image_if,RG,$(RG_ELF)) $(call image_if,FD,$(FD_ELF)) $(call image_if,KIBI,$(KIBI_ELF)) $(PKGD_ELF) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(AUDREF_ELF)
 	cp $(OUT_BUILD)/disk-drvbase.img $@
 	mmd -i $@ ::PKG
+	mmd -i $@ ::AUDIT
 	mcopy -i $@ $(SH_ELF) ::SH.ELF
 	mcopy -i $@ $(TERMD_ELF) ::TERMD.ELF
 	mcopy -i $@ $(NAMESD_ELF) ::NAMESD.ELF
@@ -320,6 +321,7 @@ $(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $
 	mcopy -i $@ $(MCPD_ELF) ::MCPD.ELF
 	mcopy -i $@ $(SSHD_ELF) ::SSHD.ELF
 	mcopy -i $@ $(LOGIND_ELF) ::LOGIND.ELF
+	mcopy -i $@ $(AUDREF_ELF) ::AUDREF.ELF
 	mcopy -i $@ $(VMMD_ELF) ::VMMD.ELF
 	@echo "[DISK] FAT32 image: $@ (user shell SH.ELF with its terminal server TERMD.ELF and name server NAMESD.ELF, TOOLBOX.ELF, POWER.ELF, FLIGHT/BEHAVIOR/CONFIG/OTA.ELF, TRACECTL.ELF, DECISD.ELF, LOGD.ELF, WHY.ELF, PKGD.ELF, PKG.ELF, RPCSRV.ELF, ZENOHD.ELF, PTPD.ELF, RPCQUIC.ELF, MCPD.ELF, SSHD.ELF)"
 
@@ -469,6 +471,7 @@ $(VF2_DISK) $(OUT_BUILD)/disk-board-k1.img $(OUT_BUILD)/disk-board-fleet.img: \
 	# The package installer stages under /fat/PKG: its tree grant cannot create
 	# the directory it is rooted at, so the volume carries it.
 	mmd -i $@ ::PKG
+	mmd -i $@ ::AUDIT
 	@while IFS='=' read -r name path; do \
 		[ -z "$$name" ] && continue; \
 		mcopy -i $@ "$$path" "::$$name" || exit 1; \
@@ -585,9 +588,10 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drv.img: $(OUT_BUILD)/disk-aarch64
 	@echo "[DISK] aarch64 FAT32 image: $@ (ring-3 drivers BUZZDRV.ELF, INADRV.ELF, RNGDRV.ELF, and COMPMGR.ELF, which starts them)"
 
 # See `build/disk-sh.img`.
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(SH_ELF_AARCH64) $(TERMD_ELF_AARCH64) $(NAMESD_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(TOOLBOX_ELF_AARCH64) $(COREUTIL_ELF_AARCH64) $(EXT4D_ELF_AARCH64) $(POWER_ELF_AARCH64) $(FAM_ELFS_AARCH64) $(TRACECTL_ELF_AARCH64) $(DECISD_ELF_AARCH64) $(INPUTD_ELF_AARCH64) $(COMPSRV_ELF_AARCH64) $(LOGD_ELF_AARCH64) $(WHY_ELF_AARCH64) $(call image_if,RG,$(RG_ELF_AARCH64)) $(call image_if,FD,$(FD_ELF_AARCH64)) $(call image_if,KIBI,$(KIBI_ELF_AARCH64)) $(PKGD_ELF_AARCH64) $(PKG_ELF_AARCH64) $(RPCSRV_ELF_AARCH64) $(ZENOHD_ELF_AARCH64) $(VMMD_ELF_AARCH64) $(PTPD_ELF_AARCH64) $(AUDIOD_ELF_AARCH64) $(RPCQUIC_ELF_AARCH64) $(MCPD_ELF_AARCH64) $(SSHD_ELF_AARCH64) $(LOGIND_ELF_AARCH64)
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(SH_ELF_AARCH64) $(TERMD_ELF_AARCH64) $(NAMESD_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(TOOLBOX_ELF_AARCH64) $(COREUTIL_ELF_AARCH64) $(EXT4D_ELF_AARCH64) $(POWER_ELF_AARCH64) $(FAM_ELFS_AARCH64) $(TRACECTL_ELF_AARCH64) $(DECISD_ELF_AARCH64) $(INPUTD_ELF_AARCH64) $(COMPSRV_ELF_AARCH64) $(LOGD_ELF_AARCH64) $(WHY_ELF_AARCH64) $(call image_if,RG,$(RG_ELF_AARCH64)) $(call image_if,FD,$(FD_ELF_AARCH64)) $(call image_if,KIBI,$(KIBI_ELF_AARCH64)) $(PKGD_ELF_AARCH64) $(PKG_ELF_AARCH64) $(RPCSRV_ELF_AARCH64) $(ZENOHD_ELF_AARCH64) $(VMMD_ELF_AARCH64) $(PTPD_ELF_AARCH64) $(AUDIOD_ELF_AARCH64) $(RPCQUIC_ELF_AARCH64) $(MCPD_ELF_AARCH64) $(SSHD_ELF_AARCH64) $(LOGIND_ELF_AARCH64) $(AUDREF_ELF_AARCH64)
 	cp $< $@
 	mmd -i $@ ::PKG
+	mmd -i $@ ::AUDIT
 	mcopy -i $@ $(SH_ELF_AARCH64) ::SH.ELF
 	mcopy -i $@ $(TERMD_ELF_AARCH64) ::TERMD.ELF
 	mcopy -i $@ $(NAMESD_ELF_AARCH64) ::NAMESD.ELF
@@ -619,6 +623,7 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$
 	mcopy -i $@ $(MCPD_ELF_AARCH64) ::MCPD.ELF
 	mcopy -i $@ $(SSHD_ELF_AARCH64) ::SSHD.ELF
 	mcopy -i $@ $(LOGIND_ELF_AARCH64) ::LOGIND.ELF
+	mcopy -i $@ $(AUDREF_ELF_AARCH64) ::AUDREF.ELF
 	mcopy -i $@ $(VMMD_ELF_AARCH64) ::VMMD.ELF
 	@echo "[DISK] aarch64 FAT32 image: $@ (user shell SH.ELF, TOOLBOX.ELF, POWER.ELF, FLIGHT/BEHAVIOR/CONFIG/OTA.ELF, TRACECTL.ELF, DECISD.ELF, LOGD.ELF, WHY.ELF, PKGD.ELF, PKG.ELF, RPCSRV.ELF, ZENOHD.ELF, PTPD.ELF, RPCQUIC.ELF, MCPD.ELF, SSHD.ELF)"
 
@@ -1020,6 +1025,7 @@ $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_BUILD)/disk-x86_64-captest.img $(OUT_
 	mcopy -i $@ $(RNG_DRV_ELF_X86_64) ::RNGDRV.ELF
 	mcopy -i $@ $(MLSRV_ELF_X86_64) ::MLSRV.ELF
 	mmd -i $@ ::PKG
+	mmd -i $@ ::AUDIT
 	mcopy -i $@ $(SH_ELF_X86_64) ::SH.ELF
 	mcopy -i $@ $(TERMD_ELF_X86_64) ::TERMD.ELF
 	mcopy -i $@ $(NAMESD_ELF_X86_64) ::NAMESD.ELF
@@ -1047,6 +1053,7 @@ $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_BUILD)/disk-x86_64-captest.img $(OUT_
 	mcopy -i $@ $(MCPD_ELF_X86_64) ::MCPD.ELF
 	mcopy -i $@ $(SSHD_ELF_X86_64) ::SSHD.ELF
 	mcopy -i $@ $(LOGIND_ELF_X86_64) ::LOGIND.ELF
+	mcopy -i $@ $(AUDREF_ELF_X86_64) ::AUDREF.ELF
 	mcopy -i $@ $(VMMD_ELF_X86_64) ::VMMD.ELF
 	mcopy -i $@ $(FLIGHT_ELF_X86_64) ::FLIGHT.ELF
 	mcopy -i $@ $(BEHAVIOR_ELF_X86_64) ::BEHAVIOR.ELF

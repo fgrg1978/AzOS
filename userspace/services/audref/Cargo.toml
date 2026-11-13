@@ -1,0 +1,41 @@
+[package]
+name = "audref"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The AzOS reference auditor (Kconfig AUDITOR_REF), the auditor contract's first client: maps the sealed security log's ring alone (MemObj klog.sec, read-only) through the contract's SDK, reads it with a cursor of its own, and appends every record, unfiltered, to a ring of SECn.TXT files under its own tree in logd's line format, with a retention of its own (AUDREF_FILE_KB, AUDREF_FILES_KEEP). Detects nothing, acts on nothing; holds no endpoint and no other authority. Excluded from workspace; built standalone."
+
+[dependencies]
+azos_libsys = { path = "../../../crates/core/libsys" }
+azos_limits = { path = "../../../crates/core/limits" }
+# The contract: the ring's grant, its reader.
+azos_audit = { path = "../../lib/audit", features = ["libsys"] }
+# The files and their lines, logd's.
+azos_logstore = { path = "../../lib/logstore" }
+
+[features]
+# Gate canaries of the host rows over the pure sink (tests/host/audit-tests);
+# never enabled in an image. The files are logd's KLOGn.TXT:
+audref-shares-klog-files-canary = []
+# A restart always reads the ring from its oldest record.
+audref-resume-fresh-canary = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+# Prevents Cargo from merging this crate into the workspace above (see
+# userspace/services/reflex/Cargo.toml).
+[workspace]
+
+# The FAT32 image(s) this crate builds and their board-volume defaults
+# (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs").
+[package.metadata.azos]
+topology = true
+# The image and its row exist with the reference auditor; the topology starts
+# it whenever it has the row (`set_last_task_start` of its row in
+# crates/core/topology/src/builder.rs).
+depends = "AUDITOR_REF"
+start = "AUDITOR_REF"

@@ -437,6 +437,12 @@ $(SSHD_ELF): $(SSHD_SRC) $(LIBSYS_SRC)
 	cp $(SSHD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
+$(AUDREF_ELF): $(AUDREF_SRC) $(LIBSYS_SRC)
+	@mkdir -p $(OUT_BUILD)
+	cd $(AUDREF_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
+	cp $(AUDREF_BUILT) $@
+	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
+
 $(LOGIND_ELF): $(LOGIND_SRC) $(LIBSYS_SRC)
 	@mkdir -p $(OUT_BUILD)
 	cd $(LOGIND_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
@@ -1089,6 +1095,12 @@ $(SSHD_ELF_AARCH64): $(SSHD_SRC) $(LIBSYS_SRC)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/sshd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
+$(AUDREF_ELF_AARCH64): $(AUDREF_SRC) $(LIBSYS_SRC)
+	@mkdir -p $(AARCH64_DIR)
+	cd $(AUDREF_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
+	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/audref $@
+	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
+
 $(LOGIND_ELF_AARCH64): $(LOGIND_SRC) $(LIBSYS_SRC)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(LOGIND_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
@@ -1594,6 +1606,11 @@ $(SSHD_ELF_X86_64): $(SSHD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(SSHD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/sshd $@
+
+$(AUDREF_ELF_X86_64): $(AUDREF_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+	@mkdir -p $(X86_64_DIR)
+	cd $(AUDREF_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
+	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/audref $@
 
 $(LOGIND_ELF_X86_64): $(LOGIND_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)

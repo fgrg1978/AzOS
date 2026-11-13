@@ -67,6 +67,7 @@ fn default_tasks_len() -> usize {
         + azos_topology::builder::MCP_BRIDGE_ROW as usize
         + azos_topology::builder::SSHD_ROW as usize
         + azos_topology::builder::LOGIND_ROW as usize
+        + azos_topology::builder::AUDREF_ROW as usize
         + azos_topology::builder::VMMD_ROW as usize
         + azos_topology::builder::INPUTD_ROW as usize
         + azos_topology::builder::EXT4D_ROW as usize
@@ -1391,6 +1392,7 @@ mod start_flag_tests {
             if azos_topology::builder::INPUTD_ROW { want.push("INPUTD.ELF"); }
             if azos_topology::builder::COMPOSITOR_ROW { want.push("COMPSRV.ELF"); }
             if azos_topology::builder::EXT4D_ROW { want.push("EXT4D.ELF"); }
+            if azos_topology::builder::AUDREF_ROW { want.push("AUDREF.ELF"); }
             // The component manager is pushed last of the rows that start:
             // its launch grants name every one of them.
             want.extend_from_slice(compmgr);
@@ -8102,5 +8104,24 @@ mod auditor_tests {
         let mut back = Box::new(Topology::empty());
         parse_caps(text.as_bytes(), &mut back).unwrap();
         assert!(back.tasks()[0].auditor, "it survives the emitter");
+    }
+
+    /// **The reference auditor's row** (Kconfig `AUDITOR_REF`): the auditor
+    /// role, the security ring alone read-only, its own tree and the
+    /// read-only root, started at boot; nothing of the record region else,
+    /// no endpoint. Off: no row.
+    #[test]
+    fn the_reference_auditor_row_is_the_role_and_its_grant() {
+        let t = default_minimal();
+        let r = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_AUDREF_IMAGE);
+        assert_eq!(r.is_some(), azos_limits::USERSPACE_AUDREF, "the row exists exactly with its image");
+        let Some(r) = r else { return };
+        assert!(r.auditor && r.start, "the role, started at boot");
+        let caps = t.caps_of(r);
+        let named = |c: &[CapSpec]| c.iter().map(|c| (c.kind, c.perms, c.target.as_bytes().to_vec(), c.transfer)).collect::<Vec<_>>();
+        assert_eq!(named(caps), named(azos_topology::builder::AUDREF_CAPS));
+        assert!(caps.iter().any(|c| c.kind == CapKind::MemObj && c.target.as_bytes() == b"klog.sec" && c.perms == VIEW && !c.transfer));
+        assert!(caps.iter().all(|c| c.kind != CapKind::Endpoint && !c.target.as_bytes().starts_with(b"klog.r") && !c.target.as_bytes().starts_with(b"klog.a")));
+        assert!(neverallow::check(&t, &SERVER).is_ok());
     }
 }

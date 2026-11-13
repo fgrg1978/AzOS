@@ -27,6 +27,7 @@ define system_volume_recipe
 	@printf "active_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" > $@.tmp_bootmeta
 	mcopy -i $@ $@.tmp_hello.txt ::HELLO.TXT
 	$(if $(filter PKGD PKG,$(USER_ON)),mmd -i $@ ::PKG)
+	$(if $(filter AUDREF,$(USER_ON)),mmd -i $@ ::AUDIT)
 	$(foreach e,$(SYS_ELFS),mcopy -i $@ $(lastword $(subst =, ,$(e))) ::$(firstword $(subst =, ,$(e)));)
 	mcopy -i $@ $(OUT_BUILD)/behavior.mbl ::BEHAVIOR.MBL
 	mcopy -i $@ $(OUT_BUILD)/policy.gguf ::POLICY.GGF

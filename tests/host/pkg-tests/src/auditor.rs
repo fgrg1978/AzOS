@@ -52,6 +52,11 @@ fn a_certified_vendors_auditor_row_is_admitted_and_no_other() {
     assert!(row.auditor, "with the role");
     let caps = topo.caps_of(row);
     assert!(caps.iter().any(|c| c.target.as_bytes() == b"klog.sec"), "and the security ring alone");
+    // The grants are the reference auditor's, but for the tree's name.
+    let named = |c: &[azos_topology::CapSpec]| {
+        c.iter().map(|c| (c.kind, c.perms, if c.target.as_bytes() == b"/fat/ACME" { b"/fat/AUDIT".to_vec() } else { c.target.as_bytes().to_vec() })).collect::<Vec<_>>()
+    };
+    assert_eq!(named(caps), named(azos_topology::builder::AUDREF_CAPS), "the package path asks what the built-in row holds");
 
     // The same package under a signer the owner did not certify.
     assert_eq!(install(&vendor(ROWS), &device(false)), Err(Refusal::Auditor(0)));
