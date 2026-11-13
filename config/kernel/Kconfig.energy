@@ -263,8 +263,9 @@ config FAN
       controller and ACPI, with no device tree to describe them. n on the
       others (robot, wearable, IoT/HMI, automotive, firmware): no fan, or
       firmware's own.
-      n = no fan code is compiled; a tree's fan entries are dropped cooling
-      devices (counted in `[THERMAL] tree`).
+      n = no fan is built: the tree reader still sees the `pwm-fan` nodes,
+      and every cooling-map entry naming one is a dropped cooling device
+      (counted in `[THERMAL] tree`).
 
 config FAN_TACH
     # cargo-feature: fan-tach

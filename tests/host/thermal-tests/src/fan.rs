@@ -224,7 +224,7 @@ fn without_the_tachometer_no_stall_is_ever_recorded() {
     for k in 0..100 {
         assert_eq!(tick(&mut r, &mut hw, &mut fans, &m, k * 100).level, 0);
     }
-    assert!(records(&r.thermal).iter().all(|(e, _)| !matches!(e, Event::FanRefused)));
+    assert!(records(&r.thermal).iter().all(|(e, _)| *e != Event::FanStall));
 }
 
 #[cfg(feature = "fan-tach")]
