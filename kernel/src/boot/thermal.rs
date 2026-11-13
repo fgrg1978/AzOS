@@ -212,6 +212,8 @@ const NO_FANS: Fans = ();
     )),
     allow(dead_code)
 )]
+// The tick canary never ticks a board.
+#[cfg_attr(feature = "thermal-tick-canary", allow(dead_code))]
 fn tick_with<H: azos_thermal::sensor::SensorBank + azos_energy::opp::OppActuator>(
     rt: &mut Runtime,
     #[cfg_attr(not(feature = "fan"), allow(unused_variables))] fans: &mut Fans,
