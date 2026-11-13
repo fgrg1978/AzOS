@@ -204,7 +204,7 @@ what `RuleInfo::fields` names.
   `endpoint.decisions` endpoint to any row holding a call capability (`WRITE`) on
   it. `query` lists ids matching a `Filter` (rule, verdict, subject, an
   exclusive `after` id) a page at a time; `get` returns one record in three parts
-  (a reply holds seven words and a record is fourteen), re-asked if the slot was
+  (a reply holds seven words and a record is nineteen), re-asked if the slot was
   rewritten in between. On each request the server reads the records again;
   the kernel writes a record into the region before its caller goes on, so a
   request sees every decision made before it without waiting for a refresh.

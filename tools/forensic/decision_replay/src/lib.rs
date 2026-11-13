@@ -23,7 +23,7 @@
 
 use azos_decision::rederive as rd;
 use azos_decision::slack::unit;
-use azos_decision::{ProvError, ProvenanceRecord, Rule, Slack, Verdict, PROVENANCE_SIZE, RULES};
+use azos_decision::{ProvError, ProvenanceRecord, Rule, Slack, Verdict, PRESENT_SLACK, PROVENANCE_SIZE, RULES};
 
 // The scheduler's arithmetic, the file `sched-policy-tests` pulls in too.
 #[allow(dead_code)]
@@ -144,14 +144,17 @@ pub fn replay(p: &ProvenanceRecord) -> Replay {
     Replay { seq: p.seq, rule: p.rule, verdict: p.verdict, outcome, slack }
 }
 
-/// A stored slack must be the recomputed one; a record that stores none is not
-/// held to one (the build did not record it).
+/// A stored slack (`PRESENT_SLACK`) must be the recomputed one; a record that
+/// stores none is not held to one (the build did not record it).
 fn hold_slack(p: &ProvenanceRecord, recomputed: Option<Slack>, o: Outcome) -> Outcome {
-    if p.slack_unit == 0 {
-        if p.slack != 0 {
-            return Outcome::Mismatch(format!("slack {} stored with no unit", p.slack));
+    if p.present & PRESENT_SLACK == 0 {
+        if p.slack != 0 || p.slack_unit != 0 {
+            return Outcome::Mismatch(format!("slack {} stored without its present bit", p.slack));
         }
         return o;
+    }
+    if p.slack_unit == 0 {
+        return Outcome::Mismatch(format!("slack {} stored with no unit", p.slack));
     }
     let stored = Slack { unit: p.slack_unit, margin: p.slack };
     match recomputed {

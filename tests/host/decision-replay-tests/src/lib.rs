@@ -6,7 +6,7 @@
 
 use azos_decision::rederive as rd;
 use azos_decision::slack::unit;
-use azos_decision::{ProvenanceRecord, Rule, Slack, Verdict, PROVENANCE_SIZE};
+use azos_decision::{ProvenanceRecord, Rule, Slack, Verdict, PRESENT_SLACK, PROVENANCE_SIZE};
 use decision_replay::rt_core::{refusal_numbers, Ask, HartLoad, Refusal};
 use decision_replay::{parse, render, replay, replay_log, summarize, Outcome};
 use std::sync::Mutex;
@@ -22,8 +22,7 @@ fn rec(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> ProvenanceRec
 
 fn with_slack(mut p: ProvenanceRecord, u: u8, margin: u64) -> ProvenanceRecord {
     let s = Slack::new(u, margin);
-    p.slack_unit = s.unit;
-    p.slack = s.margin;
+    p.set_slack(s.unit, s.margin);
     p
 }
 
@@ -157,6 +156,9 @@ fn a_mutated_record_is_a_mismatch() {
     let mut p = f[0];
     p.slack_unit = 0;
     assert!(is_mismatch(&p));
+    let mut p = f[0];
+    p.present &= !PRESENT_SLACK;
+    assert!(is_mismatch(&p), "a slack stored without its present bit");
     // The untouched records are still not mismatches.
     assert!(f.iter().all(|p| !is_mismatch(p)));
 }
@@ -266,9 +268,9 @@ fn slack_a_refusal_carries_its_margin_only_when_built_in() {
         let id = azos_decision::record_slack(rule, Verdict::Refuse, 78, 78, n, Slack::of(u, margin));
         let p = azos_decision::lookup(id).expect("journaled");
         if cfg!(feature = "slack") {
-            assert_eq!((p.slack_unit, p.slack as u64), (u, margin), "{rule:?}");
+            assert_eq!((p.slack_unit, p.slack, p.present & PRESENT_SLACK), (u, margin, PRESENT_SLACK), "{rule:?}");
         } else {
-            assert_eq!((p.slack_unit, p.slack), (0, 0), "{rule:?}: a build without DECISION_SLACK stores none");
+            assert_eq!((p.slack_unit, p.slack, p.present & PRESENT_SLACK), (0, 0, 0), "{rule:?}: a build without DECISION_SLACK stores none");
         }
         let r = replay(&p);
         assert!(!r.is_mismatch(), "{rule:?}: {r:?}");

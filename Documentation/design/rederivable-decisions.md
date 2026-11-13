@@ -117,22 +117,22 @@ Source: `crates/core/decision/src/rederive.rs`.
 ### Log format
 
 The replay reads the full form of the record, `ProvenanceRecord::to_bytes`:
-`PROVENANCE_SIZE` (112) bytes, little-endian, records back to back. It is what
-the decision journal and the package installer's journal hold. Phase 1 changes
-the layout:
+`PROVENANCE_SIZE` (152) bytes, little-endian, records back to back, version 2
+(the universal receipt's layout). It is what the decision journal and the
+package installer's journal hold. The slack's fields in it:
 
-| Offset | Before | Now |
-|---|---|---|
-| 2 | padding | full-form version, `PROVENANCE_VERSION` (1); `from_bytes` refuses any other (`ProvError::Version`) |
-| 3 | padding | `slack_unit` |
-| 104 | end of the record (104 bytes) | `slack`, a u64 |
+| Offset | Field |
+|---|---|
+| 2 | full-form version, `PROVENANCE_VERSION` (2); `from_bytes` refuses any other (`ProvError::Version`) |
+| 3 | `slack_unit` |
+| 48 | `slack`, a u64 |
+| 98 | `present`: bit `PRESENT_SLACK` says the writer stored a slack |
 
-The word form (`to_words`) goes from 13 to 14 words: the unit sits in bits
-16..24 of word 0 and the slack is word 13. The `Decisions` interface sends a
-record in replies of seven words (the first part seven words of the record, each
-later part the id and six more), so `PARTS` goes from 2 to 3: part 2 is the id
-and the last word. `fetch` asks for all three and joins them only when the ids
-agree.
+A slack is held to the recomputed one only when `PRESENT_SLACK` is set; a slack
+or a unit stored without the bit, or the bit with no unit, is a mismatch. The
+word form (`to_words`) is the full form's 19 words; the `Decisions` interface
+sends it in three replies of seven words (`PARTS`), each later part led by the
+id, and `fetch` joins them only when the ids agree.
 
 Units (`azos_decision::slack::unit`): pages, bytes, microseconds, nanoseconds.
 
@@ -140,10 +140,11 @@ The slack is on the durable path only: the full form in the journal, and what
 the durable sink is handed. The ring's 32-byte payload and the flight
 recorder's compact receipt (20-byte payloads, `COMPACT_BASE_CODE` head,
 `COMPACT_VERSION` 2) do not carry it, so a record read from either has
-`slack_unit` 0 and is replayed without a stored slack to hold. The compact
+`PRESENT_SLACK` clear and is replayed without a stored slack to hold. The compact
 receipt keeps every number whole, so the slack of a receipt is recomputed from
-it; a stored copy would only repeat what the numbers already say. An admission is never journaled, so an admission carries no
-stored slack; the replay computes it.
+it; a stored copy would only repeat what the numbers already say. An
+admission is never journaled, so an admission carries no stored slack; the
+replay computes it.
 
 A log produced by an older layout is refused by the version check, not read as
 the current one. A later change of the full form's layout bumps
@@ -152,8 +153,9 @@ the current one. A later change of the full form's layout bumps
 receipt does not carry without changing the receipt.
 
 Source: `crates/core/decision/src/prov.rs` (`FULL_VERSION`, `OFF_VERSION`,
-`OFF_SLACK_UNIT`, `OFF_SLACK`), `userspace/lib/decisions/src/lib.rs` (`PARTS`,
-`pack_part`, `join_parts`).
+`OFF_SLACK_UNIT`, `OFF_SLACK`, `PRESENT_SLACK`, `set_slack`),
+`crates/core/decision/src/lib.rs` (`Receipt::slack`, `record_slack`),
+`userspace/lib/decisions/src/lib.rs` (`PARTS`, `pack_part`, `join_parts`).
 
 ### Slack
 
@@ -276,8 +278,9 @@ Source: `tools/forensic/decision_replay/src/main.rs`.
 
 ## Drawbacks
 
-Every record grows by eight bytes in the journal, in the admin region's rows
-and in the `get` exchange (a third call), whether or not `DECISION_SLACK` is on.
+The slack's eight bytes and its unit are in every record of the version 2
+layout, in the journal, in the admin region's rows and in the `get` exchange,
+whether or not `DECISION_SLACK` is on.
 The slack is not on the ring or the flight recorder, so the receipts an auditor
 most often holds after a reset do not carry it; the tool recomputes it where the
 numbers allow.
@@ -297,8 +300,8 @@ copy passes. Calling the functions the sites call is the check.
 
 *Putting the slack in a field already in the record.* `node_id` and
 `session_id` are written by `azos_rpc`'s journal, and the 128-bit capability
-words are reserved for a raw slot, so none is free; a field of its own costs the
-eight bytes and the third part.
+words are reserved for a raw slot, so none is free; the slack has a field of its
+own in the version 2 layout.
 
 *Slack computed by the tool only.* Possible, and phase 1 does it too. The
 stored slack is what a device states about its own refusal, and the check that
@@ -315,7 +318,7 @@ Source: `userspace/lib/decisions/src/lib.rs`.
 ## Interaction with other subsystems
 
 The record substrate (`azos_records`) and the decision ring are unchanged. The
-`Decisions` interface carries the fourteen words in three parts, and the admin
+`Decisions` interface carries the nineteen words in three parts, and the admin
 region's rows are `PROVENANCE_SIZE` bytes (`kernel/src/boot/inspect_views.rs`,
 `decisd`). The package installer's journal files, which hold the full form, are
 written under the new version byte, and `tools/dev/perfetto_export.py` reads the
