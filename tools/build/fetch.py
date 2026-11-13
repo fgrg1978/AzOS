@@ -118,6 +118,8 @@ INVENTORY = [
          used="the supply-chain check of the N0 tier, tools/lint/advisories.sh", pinned="latest (unpinned)", source="https://crates.io/crates/cargo-deny", sum="-"),
     dict(id="cargo-fuzz", cat="dev", kind="cargo", crate="cargo-fuzz", version=None, root=None, provides=["cargo-fuzz"],
          used="tools/gate/fuzz.sh", pinned="latest (unpinned)", source="https://crates.io/crates/cargo-fuzz", sum="-"),
+    dict(id="kani-verifier", cat="optional", kind="cargo", crate="kani-verifier", version=None, root=None, provides=["cargo-kani", "kani"],
+         used="the Kani proof rows of the gate (e-stop latch, e-stop ingress); without it they run the bounded host check", pinned="latest (unpinned)", source="https://crates.io/crates/kani-verifier", sum="-"),
     dict(id="advisory-db", cat="gate", kind="advisory", provides=[],
          used="tools/lint/advisories.sh check (offline, against third_party/advisory-db); `make fetch ADVISORIES=1` refreshes the tracked snapshot when it is older than its 45-day limit",
          pinned="@third_party/advisory-db/SNAPSHOT", source="https://github.com/RustSec/advisory-db", sum="@third_party/advisory-db/SNAPSHOT"),

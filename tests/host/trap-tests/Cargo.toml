@@ -47,3 +47,5 @@ pledge-refuse-paced-canary = ["azos_decision/pledge-refuse-paced-canary"]
 # The kernel's canary in the pulled-in `fault.rs`: a memory-limit demand fault
 # killed as SIGSEGV with no record.
 mm-quota-as-segv-canary = []
+# Pulled in by #[path] from kernel/src/trap/fault.rs.
+pt-protection = []

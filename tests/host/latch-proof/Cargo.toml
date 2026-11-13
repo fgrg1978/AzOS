@@ -70,6 +70,13 @@ estop-warrant-arming-canary = []
 # effect_gate.rs: the dry run skips the admission rules / queues the real effect record.
 dry-run-skips-judge-canary = []
 dry-run-records-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/estop.rs.
+estop-refusal-metered-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/logger.rs.
+decision-refusal-ordinary-canary = []
+decision-report-loss-miscount-canary = []
+decision-sink-drop-silent = []
+refusal-shares-stop-band-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

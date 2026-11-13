@@ -56,6 +56,10 @@ canary-psci-forwarded = []
 canary-ppi-listed-twice = []
 canary-cntvoff-per-vcpu = []
 canary-ppi-not-silenced = []
+# Pulled in by #[path] from arch/riscv/src/tlb.rs.
+tlb-local-only = []
+# Pulled in by #[path] from arch/x86_64/src/cpu/mod.rs.
+irq-nomem-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
