@@ -32,5 +32,9 @@ owed-drop-canary = ["azos_srv/owed-drop-canary"]
 reply-version-canary = ["azos_srv/reply-version-canary"]
 # A refused reply is not counted or reported: a_refused_reply_is_reported.
 reply-error-ignored-canary = ["azos_srv/reply-error-ignored-canary"]
+# Pulled in by #[path] from crates/core/ipc/src/ep_queue.rs.
+ipc-ceiling-stale-canary = []
+ipc-flag-drop-canary = []
+ipc-hold-count-canary = []
 
 [workspace]

@@ -36,3 +36,5 @@ ipc-flag-drop-canary = []
 # `ep_queue.rs` `keep_link_for`'s canary: a change of owner always drops the
 # call link (a live update's successor loses it; a same-owner grant unbinds).
 call-link-drop-canary = []
+# Pulled in by #[path] from crates/core/abi/src/ipc_msg.rs.
+chain-deadline-canary = []

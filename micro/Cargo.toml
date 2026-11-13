@@ -17,6 +17,8 @@ test = false
 bench = false
 
 [features]
+# Mirrors azos_sched's (rt_core.rs is pulled in): the call budget is not charged.
+ipc-budget-canary = []
 # The topology verifies against the test key (tools/keys/test_pub.bin).
 # Without it, TOPOLOGY_PUBKEY_PATH names the fleet's key.
 dev-key = ["azos_topology/dev-key"]

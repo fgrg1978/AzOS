@@ -221,7 +221,7 @@ under. A task that holds one live warrant with a deadline is held to its
 ceiling; one that holds none, or holds several at once (a server that accepted
 a second call before answering the first), is treated as the first caller of a
 chain: its own deadline, as before. An explicit "under this warrant" selector for
-such servers is not built; there is no server that needs it yet.
+such servers is the extension if one needs it.
 
 **What the caller learns afterwards.** The kernel adds no timer to a call: the
 promise is admission, the reservation's throttling and a signal at the answer.
