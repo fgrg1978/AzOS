@@ -13268,6 +13268,13 @@ host_job host_canary_row "thermal: fan hysteresis canary" thermal-tests fan-hyst
 host_job host_canary_row "thermal: fan supply cut canary" thermal-tests fan-powercut-canary a_switched_fan_has_its_supply_cut_at_duty_zero
 host_job host_canary_row "thermal: fan tach rpm canary" thermal-tests fan-tach-canary rpm_is_pulses_over_the_window_per_revolution
 host_job host_canary_row "thermal: fan stall canary" thermal-tests fan-stall-canary a_driven_fan_without_pulses_stalls_after_the_stall_time
+host_job host_feature_row "thermal: fan stall cleared off" thermal-tests fan-tach a_stall_clears_when_the_fan_is_commanded_off_and_restarts_when_driven
+# The fan's PWM channel and supply and tachometer pins, claimed by its board
+# object (kernel/src/boot/fan.rs), are refused to every Pwm and Gpio endpoint;
+# the tachometer's line is counted in the GPIO handler (pulses = edge pairs).
+host_job host_feature_row "thermal: fan claim refused" syscall-tests fan a_claimed_fan_channel_and_pins_are_refused_to_a_holder
+host_job host_canary_row "thermal: fan claim canary" syscall-tests fan-claim-canary a_claimed_fan_channel_and_pins_are_refused_to_a_holder
+host_job host_canary_row "gpio: edge count canary" drivers-tests gpio-count-canary a_counted_pin_answers_pulses_and_keeps_an_odd_edge
 host_job host_canary_row "extension: devices phase canary" actuation-tests devices-phase-canary each_boot_phase_runs_once_and_in_order
 host_job host_canary_row "sensors: stream drop canary" drivers-tests sensor-drop-canary a_stream_loses_no_sample_at_the_rate_it_is_read
 # The AHCI host driver (crates/drivers/block/src/ahci.rs), over the model of an
