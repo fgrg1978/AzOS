@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::MsgDesc;
 use azos_idl::{azos_interface, IdlError, Transport};
 use azos_quic::{Event, Identity, Pump, Role, Sender, Settings};
@@ -136,7 +136,7 @@ impl Host for Kern {
 
     fn derive(&mut self, ep: u32, _rights: u16, badge: u32, _expiry_ns: u64, _caveats: &[azos_rpc::wire::Caveat]) -> Result<u32, i64> {
         if ep != ROOT || badge == 0 {
-            return Err(Errno::EPERM.to_syscall_ret());
+            return Err(Status::Refused.to_syscall_ret());
         }
         self.next += 1;
         self.warrants.insert(self.next, badge);
@@ -149,7 +149,7 @@ impl Host for Kern {
 
     fn call(&mut self, ep: u32, msg: &mut MsgDesc) -> i64 {
         if !self.warrants.contains_key(&ep) {
-            return Errno::EPERM.to_syscall_ret();
+            return Status::Refused.to_syscall_ret();
         }
         let mut rep = MsgDesc::default();
         let _ = EchoIdl::dispatch(&mut self.svc, msg, &mut rep);
@@ -166,7 +166,7 @@ impl Host for Kern {
     }
 
     fn mo_create(&mut self, _data: &[u8]) -> Result<u32, i64> {
-        Err(Errno::ENOMEM.to_syscall_ret())
+        Err(Status::NoMemory.to_syscall_ret())
     }
 
     fn static_key(&mut self) -> Option<[u8; 32]> {

@@ -12,10 +12,10 @@
 //!
 //! 1. A provenance label with a reserved bit (`MsgDesc::label` outside
 //!    `LABEL_KNOWN`), or a `clock_id` other than
-//!    [`ClockId::MONO`]: `-EINVAL`. The kernel serves one clock; a caller
+//!    [`ClockId::MONO`]: `Invalid`. The kernel serves one clock; a caller
 //!    that names another is refused rather than read on the wrong one.
 //! 2. A deadline other than 0 that is at or before `now_mono_ns`:
-//!    `-EDEADLINE`, and one `decision` record
+//!    `Deadline`, and one `decision` record
 //!    ([`Rule::DeadlineExpired`](azos_decision::Rule), verdict Refuse, subject
 //!    the caller's tid, numbers `[deadline, now, clock_id]`). The call has not
 //!    been queued and no capability has moved, so there is nothing to undo.
@@ -28,7 +28,7 @@
 //!    receiver's copy (`azos_ipc::cap::narrow_warrant`).
 //!
 //! 4. A deadline the server's scheduling context cannot meet ([`admit`]):
-//!    `-EADMIT`, with a counter-offer receipt. The call is still not queued.
+//!    `Admission`, with a counter-offer receipt. The call is still not queued.
 //!
 //! The server reads the same fields in the descriptor it receives (the
 //! inheritance hook): a server that calls on with the deadline it was given
@@ -59,7 +59,7 @@
 //! call writes nothing, and a call with no deadline is never asked).
 //! Canary `ipc-admit-canary`: every call is admitted.
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::MsgDesc;
 use azos_abi::time::ClockId;
 use azos_decision::{Rule, Verdict};
@@ -67,7 +67,7 @@ use azos_decision::{Rule, Verdict};
 /// `Ok` when the call may proceed, else the negative code to return.
 pub fn check(d: &MsgDesc, now_mono_ns: u64, caller_tid: u32) -> Result<(), i64> {
     if d.label & !azos_abi::ipc_msg::LABEL_KNOWN != 0 || !ClockId(d.clock_id).is_mono() {
-        return Err(Errno::EINVAL.to_syscall_ret());
+        return Err(Status::Invalid.to_syscall_ret());
     }
     if d.deadline != 0 && d.deadline <= now_mono_ns {
         azos_decision::record_keyed(
@@ -77,7 +77,7 @@ pub fn check(d: &MsgDesc, now_mono_ns: u64, caller_tid: u32) -> Result<(), i64> 
             crate::handlers::durable_bucket(caller_tid),
             [d.deadline, now_mono_ns, d.clock_id as u64],
         );
-        return Err(Errno::EDEADLINE.to_syscall_ret());
+        return Err(Status::Deadline.to_syscall_ret());
     }
     Ok(())
 }
@@ -87,7 +87,7 @@ pub fn check(d: &MsgDesc, now_mono_ns: u64, caller_tid: u32) -> Result<(), i64> 
 pub const DENIAL_REALTIME_ON_PROXY: u64 = 7;
 
 /// `Ok` when a call to an endpoint that is (`is_proxy`) or is not a proxy may
-/// proceed for a caller of scheduler class `class_raw()`, else `-ERTPROXY` and
+/// proceed for a caller of scheduler class `class_raw()`, else `RtProxy` and
 /// one `cap-denial` record. A proxy is a service on another node: the call
 /// takes as long as the link does, which a reservation cannot promise, so a
 /// real-time caller (a class at or below `RT_CLASS_MAX`) is refused before
@@ -103,13 +103,13 @@ pub fn check_proxy(is_proxy: bool, class_raw: impl FnOnce() -> u8, caller_tid: u
             crate::handlers::durable_bucket(caller_tid),
             [azos_abi::cap::CapKind::Endpoint.denial_code() as u64, DENIAL_REALTIME_ON_PROXY, 0],
         );
-        return Err(Errno::ERTPROXY.to_syscall_ret());
+        return Err(Status::RtProxy.to_syscall_ret());
     }
     Ok(())
 }
 
 /// `Ok` when no capability entry of `d` (a message the task sends, call or
-/// reply) carries a deadline that has already passed, else `-EDEADLINE` and
+/// reply) carries a deadline that has already passed, else `Deadline` and
 /// one `decision` record. Only the first `d.n_caps` entries are read.
 pub fn check_caps(d: &MsgDesc, now_mono_ns: u64, sender_tid: u32) -> Result<(), i64> {
     for c in d.caps.iter().take(d.n_caps as usize) {
@@ -121,7 +121,7 @@ pub fn check_caps(d: &MsgDesc, now_mono_ns: u64, sender_tid: u32) -> Result<(), 
                 crate::handlers::durable_bucket(sender_tid),
                 [c.expiry_ns, now_mono_ns, c.handle as u64],
             );
-            return Err(Errno::EDEADLINE.to_syscall_ret());
+            return Err(Status::Deadline.to_syscall_ret());
         }
     }
     Ok(())
@@ -191,7 +191,7 @@ pub struct Refused {
 }
 
 /// Where a refusal's counter-offer is in the descriptor `SYS_IPC_CALL`
-/// writes back with `-EADMIT`: `words[0]` the receipt, `words[1]` the kind
+/// writes back with `Admission`: `words[0]` the receipt, `words[1]` the kind
 /// ([`ALT_DEADLINE`], [`ALT_BUDGET`]), `words[2]` the value; `deadline` is
 /// the offered deadline (the call's own for a budget offer): a caller that
 /// takes the offer copies it into its own request and calls again.

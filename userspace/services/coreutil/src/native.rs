@@ -30,20 +30,20 @@ pub struct Native {
     n: usize,
 }
 
-fn fs_err(e: sys::Errno) -> Error {
-    use azos_abi::error::Errno as E;
+fn fs_err(e: sys::Status) -> Error {
+    use azos_abi::error::Status as E;
     match e {
-        E::ENOENT => Error::NotFound,
-        E::EEXIST => Error::Exists,
-        E::ENOTDIR => Error::NotDir,
-        E::EISDIR => Error::IsDir,
-        E::ENOTEMPTY => Error::NotEmpty,
-        E::EACCES | E::EPERM | E::ECAPPERMS | E::EROFS => Error::Denied,
-        E::ENAMETOOLONG => Error::TooLong,
-        E::ENOSPC | E::EQUOTA => Error::NoSpace,
-        E::ENOSYS => Error::Unsupported,
-        E::EINTR => Error::Interrupted,
-        E::EPIPE => Error::Closed,
+        E::NotFound => Error::NotFound,
+        E::Exists => Error::Exists,
+        E::NotDir => Error::NotDir,
+        E::IsDir => Error::IsDir,
+        E::NotEmpty => Error::NotEmpty,
+        E::Denied | E::Refused | E::CapPerms | E::ReadOnly => Error::Denied,
+        E::NameTooLong => Error::TooLong,
+        E::NoSpace | E::Quota => Error::NoSpace,
+        E::Unsupported => Error::Unsupported,
+        E::Interrupted => Error::Interrupted,
+        E::BrokenPipe => Error::Closed,
         _ => Error::Io,
     }
 }
@@ -179,7 +179,7 @@ impl Host for Native {
             r if r >= 0 => Ok(r as u32),
             // The kernel's plain "the open failed".
             -1 => Err(Error::NotFound),
-            r => Err(sys::Errno::from_syscall_ret(r as i64).map_or(Error::Io, fs_err)),
+            r => Err(sys::Status::from_syscall_ret(r as i64).map_or(Error::Io, fs_err)),
         }
     }
 
@@ -219,8 +219,8 @@ impl Host for Native {
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error> {
         let (mut a, mut b) = ([0u8; PATH_MAX + 2], [0u8; PATH_MAX + 2]);
         let (fa, fb) = (below(from, &mut a), below(to, &mut b));
-        // Across two volumes the kernel answers `EINVAL`.
-        sys::rename_at(self.root()?, fa, fb).map_err(|e| if e == sys::Errno::EINVAL { Error::OtherVolume } else { fs_err(e) })
+        // Across two volumes the kernel answers `Invalid`.
+        sys::rename_at(self.root()?, fa, fb).map_err(|e| if e == sys::Status::Invalid { Error::OtherVolume } else { fs_err(e) })
     }
 
     fn fs_info(&mut self, path: &[u8]) -> Result<FsInfo, Error> {

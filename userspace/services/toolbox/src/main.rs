@@ -9,7 +9,7 @@
 //! (`SYS_SPAWN_EX`), the console, and files it opens beneath that directory
 //! (`NODE_OPENAT`; `ls` still names its directory by
 //! path, `readdir` has no directory-relative form). A stop request ends its
-//! waits with `-EINTR`; it then exits 130.
+//! waits with `Interrupted`; it then exits 130.
 //!
 //! Applets: `args` (prints argv, the environment and the working directory),
 //! `beep` (a short tone: a playback stream of memory-object periods, `sound.rs`,

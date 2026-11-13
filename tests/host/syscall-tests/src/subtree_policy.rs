@@ -18,7 +18,7 @@
 
 use super::harness::serial;
 use crate::ipc_handlers::*;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::syscall_nr::{SHM_CREATE_CLONE, SHM_CREATE_SRC_SHIFT};
 use azos_decision::{Rule, Verdict};
 use azos_sched::domain::{self, Create, Key};
@@ -34,7 +34,7 @@ fn fresh_tid() -> u32 {
 }
 
 fn eacces() -> i64 {
-    Errno::EACCES.to_syscall_ret()
+    Status::Denied.to_syscall_ret()
 }
 
 const SCHED: &str = "[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fair\"\n";
@@ -255,7 +255,7 @@ fn a_second_install_replaces_its_own_rows_but_not_an_ancestors_or_the_floor() {
     assert!(refused(deep, Create::Endpoint).is_some(), "a new image does not shed the floor");
 }
 
-/// **The three creation handlers answer `-EACCES` when the calling task's
+/// **The three creation handlers answer `Denied` when the calling task's
 /// Domain, or an ancestor's `subtree` row, forbids the creation, and create it
 /// otherwise.** A handler without the gate passes every other test of the
 /// policy; this is the one that fails it.

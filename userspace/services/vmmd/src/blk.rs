@@ -55,8 +55,8 @@ pub enum IoError {
 impl IoError {
     /// What a failed file call (its negative result `rc`) means for the disk.
     pub fn from_errno(rc: isize) -> IoError {
-        // -EPERM, -EACCES and the capability errors (`-ECAPPERMS` and the
-        // like, all below -200) are the authority saying no; -EAGAIN is what a
+        // Refused, Denied and the capability errors (`CapPerms` and the
+        // like, all below -200) are the authority saying no; Again is what a
         // write answers while degraded mode (containment) is armed; the rest
         // is the medium.
         if rc == -1 || rc == -13 || rc <= -200 {

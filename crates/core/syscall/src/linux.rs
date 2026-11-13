@@ -1092,7 +1092,7 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64) -> i64 {
     if h < 0 {
         // A refusal by the capability check (the tree gate) has already been
         // recorded by it; say so, so the refusal is visible where it happened.
-        if h == azos_abi::error::Errno::EACCES.to_syscall_ret() {
+        if h == azos_abi::error::Status::Denied.to_syscall_ret() {
             let me = azos_sched::current_task_tid();
             let recorded = crate::handlers::take_denial_recorded_for(me);
             azos_drv_sys::kwarn!(
@@ -1931,7 +1931,7 @@ fn sys_mmap_file(len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
         Kind::Handle => {}
         Kind::Closed => return neg(le::EBADF),
         // A console, a directory or a pipe has no pages to map.
-        _ => return azos_abi::error::Errno::ENODEV.to_syscall_ret(),
+        _ => return azos_abi::error::Status::NoDevice.to_syscall_ret(),
     }
     reach(k::SYS_INVOKE);
     let r = crate::file_map::sys_file_mmap(e.handle as u64, len, off, prot, flags);

@@ -227,7 +227,7 @@ fn a_walk_over_mmap_and_munmap_keeps_the_count_equal_to_the_pages_held() {
 /// disk calls make one per call (`len` of the ring's data window, at most 2048
 /// bytes) and a queued request holds it until it is collected. It is charged to
 /// the `Bounce` class of the calling task's Domain: refused (the call answers
-/// `ENOMEM`) when the ledger is full, nothing left charged by a refusal, and
+/// `NoMemory`) when the ledger is full, nothing left charged by a refusal, and
 /// given back when the buffer drops, however it ends.
 /// **Canary** `block-bounce-unbilled-canary`: the buffer is not billed.
 #[test]

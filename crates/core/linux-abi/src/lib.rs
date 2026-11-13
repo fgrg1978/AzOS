@@ -118,7 +118,7 @@ pub mod errno {
 /// wrong-kind handle is a bad descriptor, a missing right or a topology
 /// refusal is `EACCES`, a safety refusal is `EPERM`.
 pub fn errno_from_native(ret: i64, generic: i64) -> i64 {
-    use azos_abi::error::Errno as N;
+    use azos_abi::error::Status as N;
     if ret >= 0 {
         return ret;
     }
@@ -130,10 +130,10 @@ pub fn errno_from_native(ret: i64, generic: i64) -> i64 {
         return ret;
     }
     let linux = match e {
-        x if x == N::ENOTOWNER as i64 => errno::EPERM,
-        x if x == N::ECAPKIND as i64 || x == N::ECAPSTALE as i64 => errno::EBADF,
-        x if x == N::ECAPPERMS as i64 || x == N::ETOPOLOGY as i64 => errno::EACCES,
-        x if x == N::ESAFETY as i64 => errno::EPERM,
+        x if x == N::NotOwner as i64 => errno::EPERM,
+        x if x == N::CapKind as i64 || x == N::CapStale as i64 => errno::EBADF,
+        x if x == N::CapPerms as i64 || x == N::Topology as i64 => errno::EACCES,
+        x if x == N::Safety as i64 => errno::EPERM,
         _ => errno::EIO,
     };
     -linux

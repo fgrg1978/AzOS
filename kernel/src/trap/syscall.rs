@@ -14,7 +14,7 @@
 //!    running Domain by the call's foundational case, and the Domain's pledge
 //!    mask (`DOMAIN_PLEDGE`) asked whether it lets the call through;
 //! 4. the call itself, unless the mask refused it (then the result is
-//!    `-EACCES` and nothing ran): the two calls answered from the number alone
+//!    `Denied` and nothing ran): the two calls answered from the number alone
 //!    (`getpid`, `yield`), the IPC fast path first when the entry is the lean
 //!    one, else the dispatch; then the result, the exit tracepoint, the step
 //!    over the trap instruction;
@@ -27,7 +27,7 @@
 //! image, native and Linux numbers alike), then its Domain's pledge (chosen by
 //! the program, one way). `exit` and `thread_exit` are in every mask.
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::pledge_bit;
 use azos_abi::syscall_nr::syscall_case;
 
@@ -63,7 +63,7 @@ pub fn enter<S: SyscallServices<F>, F: Frame, const FAST: bool>(frame: &mut F) -
     let entry = S::verdict(num);
     let kind = S::kind(&entry);
     let result = if !prologue::<S, F>(frame, num, kind) {
-        Errno::EACCES.to_syscall_ret()
+        Status::Denied.to_syscall_ret()
     } else {
         match kind {
             _ if FAST => S::fast_or_dispatch(frame, num, entry),

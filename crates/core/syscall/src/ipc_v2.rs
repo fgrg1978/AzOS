@@ -9,7 +9,7 @@
 //! server may accept a register-form call (no `MSG_BADGED`). A register-form
 //! accept takes a descriptor-form call only when the registers can hold it
 //! (N11c: `fits_regs` below); any other it refuses, the
-//! call ends `-EMSGFORM`, and the caller takes back every capability it moved. The descriptor also
+//! call ends `MsgForm`, and the caller takes back every capability it moved. The descriptor also
 //! carries the caller's deadline (see `ipc_deadline`): a call whose deadline has
 //! passed is refused before it is queued, and the server reads the deadline in
 //! what it accepts. Each capability entry carries its own `expiry_ns`, the
@@ -19,7 +19,7 @@
 //! registers but `a0`, so libsys uses its plain syscall helpers.
 
 use azos_abi::cap::{CapHandle, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, LABEL_KNOWN, MSG_BADGED, MSG_KEEP, MSG_VERSION};
 use azos_ipc::cap_store::{self, CapXfer};
 use azos_ipc::fastcall::{self, Collected, Delegated, Payload, V2_CAPS, V2_WORDS, WORDS};
@@ -34,11 +34,11 @@ const E_OVER: i64 = -2;
 const E_NOT_HOLDER: i64 = -3;
 
 fn einval() -> i64 {
-    Errno::EINVAL.to_syscall_ret()
+    Status::Invalid.to_syscall_ret()
 }
 
 fn efault() -> i64 {
-    Errno::EFAULT.to_syscall_ret()
+    Status::Fault.to_syscall_ret()
 }
 
 /// Runtime canary `ipc-desc-as-regs` (boot flag): the descriptor-form accept
@@ -195,16 +195,16 @@ pub fn sys_ipc_call_v2(ep_raw: u64, msg_ptr: u64) -> i64 {
     }
 }
 
-/// `-EADMIT`: the server cannot meet the call's deadline (`ipc_deadline`
+/// `Admission`: the server cannot meet the call's deadline (`ipc_deadline`
 /// rule 4); the descriptor holds the counter-offer.
-const EADMIT: i64 = Errno::EADMIT.to_syscall_ret();
+const EADMIT: i64 = Status::Admission.to_syscall_ret();
 
 /// The call of `SYS_IPC_CALL` on a request in kernel memory: the middle of
 /// the syscall, which only reads `d` from and writes `out` to the caller's
 /// memory around it (`sys_ipc_call_v2`), and the one body the kernel's own
 /// calls to a task-served endpoint use (`crate::kcall`). 0 when answered, with
 /// the answer in `*out`; else the call's negative code, `*out` untouched
-/// except for `-EADMIT`, where it holds the counter-offer
+/// except for `Admission`, where it holds the counter-offer
 /// (`ipc_deadline::refused_desc`).
 ///
 /// The caller is the running task, whatever its ring: it needs a `WRITE`
@@ -339,7 +339,7 @@ fn call_task_served(
     // v1 arm gives: a server woken on it may accept at once on another hart.
     let mut got = [CapHandle(0); V2_CAPS];
     if nx > 0 {
-        // Not folded into one code: `EMFILE` (the receiver's table is full) says the
+        // Not folded into one code: `TableFull` (the receiver's table is full) says the
         // sender still holds what it sent, unlike a refusal of its own entries.
         if let Err(e) = cap_store::move_caps(caller_tid, server, &xs[..nx], d.flags & MSG_KEEP != 0, &mut got[..nx]) {
             return crate::invoke::errno_cap(e);
@@ -403,7 +403,7 @@ fn call_task_served(
                 // every capability it carried comes back, on the path of a
                 // call withdrawn before it was taken (a caller that exits
                 // before this point has them revoked by its exit sweep).
-                // (`-EPEERDIED` and `-EREVOKED` keep their rule: every one
+                // (`PeerDied` and `Revoked` keep their rule: every one
                 // the queued call moved is revoked.)
                 if code == i64::from(azos_ipc::ep_queue::V1_ACCEPT) {
                     give_back(server, caller_tid, &xs[..nx], got);
@@ -463,7 +463,7 @@ fn admit_call(now: u64, deadline: u64, caller_idx: usize, caller_tid: u32, serve
 
 /// A v2 call to an endpoint the kernel hosts (`crate::khost`): decode, run the
 /// interface's op for the capability's badge and rights, write the reply into `out`. A
-/// request that carries capabilities is refused (`-EINVAL`) unless the interface
+/// request that carries capabilities is refused (`Invalid`) unless the interface
 /// takes queues or memory (`khost::takes_caps`: `Uart`, `Adc`, `Vm`), whose server resolves the
 /// entries in the caller's table and moves none; nothing moved before this point.
 fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, label: u32, n_caps: usize, out: &mut MsgDesc) -> i64 {
@@ -542,7 +542,7 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     }
     let mut got = [CapHandle(0); V2_CAPS];
     if nx > 0 {
-        // Not folded into one code: `EMFILE` (the receiver's table is full) says the
+        // Not folded into one code: `TableFull` (the receiver's table is full) says the
         // sender still holds what it sent, unlike a refusal of its own entries.
         if let Err(e) = cap_store::move_caps(tid, caller, &xs[..nx], d.flags & MSG_KEEP != 0, &mut got[..nx]) {
             return crate::invoke::errno_cap(e);
@@ -593,18 +593,18 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
 /// foundation's (plan L4), not this call's.
 pub fn sys_ipc_reply_delegate(handle: u64, to: u64) -> i64 {
     let tid = azos_sched::current_task_tid();
-    let Ok(to) = u32::try_from(to) else { return Errno::EPERM.to_syscall_ret() };
+    let Ok(to) = u32::try_from(to) else { return Status::Refused.to_syscall_ret() };
     if to == 0
         || azos_sched::idx_for_tid(to).is_none()
         || azos_sched::tid_is_exiting(to)
         || azos_sched::group::proc_tid(to) != azos_sched::group::proc_tid(tid)
     {
-        return Errno::EPERM.to_syscall_ret();
+        return Status::Refused.to_syscall_ret();
     }
     match fastcall::delegate(handle, tid, to) {
         Delegated::Moved => 0,
         Delegated::Stale => E_OVER,
         Delegated::Refused => E_NOT_HOLDER,
-        Delegated::Gone => Errno::EPEERDIED.to_syscall_ret(),
+        Delegated::Gone => Status::PeerDied.to_syscall_ret(),
     }
 }

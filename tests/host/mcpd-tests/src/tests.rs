@@ -440,7 +440,7 @@ fn a_refusal_by_the_kernel_returns_the_refusal_as_the_receipt() {
 }
 
 /// A server that dies holding the call leaves the outcome unknown, which is
-/// said, not called a refusal. **Red when** `EPEERDIED` is reported as refused.
+/// said, not called a refusal. **Red when** `PeerDied` is reported as refused.
 #[test]
 fn a_lost_answer_is_unknown_not_refused() {
     let mut s = session();

@@ -72,8 +72,8 @@ pub type AcceptedReq = (u64, u32, [u64; WORDS], u32);
 pub enum Collected {
     /// The reply.
     Reply([u64; WORDS]),
-    /// The call was completed without an answer: `code` is `-EPEERDIED` or
-    /// `-EREVOKED`.
+    /// The call was completed without an answer: `code` is `PeerDied` or
+    /// `Revoked`.
     Done(i64),
     /// Nothing yet, or not this caller's.
     Nothing,
@@ -385,7 +385,7 @@ pub fn handle_slot(handle: u64) -> Option<usize> {
 
 /// The current task, `server_tid` in task slot `server_idx`, takes its next
 /// call (the v1 accept). A v2 call it finds is refused, not taken: its
-/// caller is completed `-EMSGFORM` and woken here (
+/// caller is completed `MsgForm` and woken here (
 /// N11c; see `ep_queue::take_locked`).
 #[inline]
 pub fn accept(server_idx: usize, server_tid: u32) -> Option<AcceptedReq> {
@@ -486,7 +486,7 @@ pub fn abandon(handle: u64, caller_tid: u32) -> Abandoned {
 
 /// The task-exit hook's caller half: withdraw `tid`'s own call. (Its server
 /// half is the endpoint's: `endpoint_release_all` / `endpoint_orphan_all`
-/// complete every call on the endpoints `tid` served with `-EPEERDIED`.)
+/// complete every call on the endpoints `tid` served with `PeerDied`.)
 pub fn release_all(tid: u32) {
     // Reply warrants `tid` was handed: their callers would
     // otherwise wait for an answer nobody holds the right to give.
@@ -511,8 +511,8 @@ pub fn release_all(tid: u32) {
 
 /// The codes of a call notice (`PORT_EVENT_CALL_NOTICE`): withdrawn, and its
 /// lent budget ran out.
-const CODE_CANCELED: u16 = azos_abi::error::Errno::ECANCELED as u16;
-const CODE_TIMED_OUT: u16 = azos_abi::error::Errno::ETIMEDOUT as u16;
+const CODE_CANCELED: u16 = azos_abi::error::Status::Canceled as u16;
+const CODE_TIMED_OUT: u16 = azos_abi::error::Status::TimedOut as u16;
 
 /// The reservation the task in slot `holder` lent its call ran out while
 /// its server worked on it (`azos_sched::rt`'s proxy execution,
@@ -525,7 +525,7 @@ pub fn proxy_timed_out(holder: usize) {
 }
 
 /// Complete every call queued on endpoint slot `i` or in service there with
-/// `code` (`-EPEERDIED` when its server `server` died, `-EREVOKED` when the
+/// `code` (`PeerDied` when its server `server` died, `Revoked` when the
 /// endpoint was destroyed), waking each caller. `endpoint.rs` calls this
 /// with `ENDPOINTS` released.
 pub fn drain_endpoint(i: usize, code: i32, server: u32) {
@@ -545,8 +545,8 @@ pub fn drain_endpoint(i: usize, code: i32, server: u32) {
     });
 }
 
-/// One call a dead warrant holder strands, completed `-EPEERDIED`, or one
-/// the v1 accept refused, completed `-EMSGFORM`: the caller is woken and
+/// One call a dead warrant holder strands, completed `PeerDied`, or one
+/// the v1 accept refused, completed `MsgForm`: the caller is woken and
 /// the donation (lent to the endpoint's server, alive) goes back. Nothing
 /// is revoked: an accepted request's capabilities are delivered, and a
 /// refused v2 call's are taken back by its caller (`azos_syscall::ipc_v2`),
@@ -599,7 +599,7 @@ pub fn accept_badge(handle: u64, holder: u32) -> Option<u32> {
 }
 
 /// Move the reply warrant of `handle` from `holder` to `to`; a `to` that is
-/// not a live task (one mid-exit is not) has the call completed with `-EPEERDIED` instead.
+/// not a live task (one mid-exit is not) has the call completed with `PeerDied` instead.
 pub fn delegate(handle: u64, holder: u32, to: u32) -> Delegated {
     ep_queue::delegate(handle, holder, to, |t| azos_sched::live_idx_for_tid(t).is_some(), complete_one)
 }

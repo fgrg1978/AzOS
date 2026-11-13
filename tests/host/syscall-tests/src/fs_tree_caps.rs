@@ -6,11 +6,11 @@
 // name joins to (`azos_ipc::file_cap`, minted only by the topology). Driven from ring 3 (a user page table installed, the paths in
 // mapped user memory) against a recording `FileOps`: "admitted" is the call
 // reaching the filesystem, whose sentinel answer (-77) comes back; "refused"
-// is `-EACCES` with the filesystem never called and a `File` denial recorded.
+// is `Denied` with the filesystem never called and a `File` denial recorded.
 
 use super::harness::serial;
 use azos_abi::cap::{CapKind, CapPerms, ty};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
 use std::sync::Mutex;
 
@@ -109,7 +109,7 @@ fn grant(tid: u32, root: &str, perms: CapPerms) {
     azos_ipc::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant");
 }
 
-fn eacces() -> i64 { Errno::EACCES.to_syscall_ret() }
+fn eacces() -> i64 { Status::Denied.to_syscall_ret() }
 
 /// The `*at` ops through the directory handle `d`.
 fn mkdirat(d: u64, n: u64) -> i64 { sys_mkdirat(d, n) }
@@ -216,7 +216,7 @@ fn a_tree_holder_reaches_the_filesystem_by_the_spelling_the_check_judged() {
 
 /// **A name stays beneath its directory** (`RESOLVE_BENEATH`). Through a
 /// directory on `/tmp/a`, with a WRITE tree on all of `/tmp`: a `..` that
-/// climbs above the directory and an absolute name are `-EINVAL`, and the
+/// climbs above the directory and an absolute name are `Invalid`, and the
 /// filesystem is never asked, though `/tmp/b` would be covered; a `..` that
 /// stays beneath is resolved there. A READ tree is not a write tree.
 ///
@@ -231,7 +231,7 @@ fn a_name_cannot_climb_above_its_directory() {
     let page = ring3(tid);
     let d = dir(tid, "/tmp/a", CapPerms::RW);
     grant(tid, "/tmp", CapPerms::RW);
-    let einval = Errno::EINVAL.to_syscall_ret();
+    let einval = Status::Invalid.to_syscall_ret();
     for p in [&b"../b"[..], b"x/../../b", b"/tmp/b", b"..", b"./../b"] {
         let (n, _) = paths(page, p, b"");
         assert_eq!(mkdirat(d, n), einval, "mkdirat {}", s(p));
@@ -255,7 +255,7 @@ fn a_name_cannot_climb_above_its_directory() {
 /// **A write tree's caveats hold against the op that changes the tree.** The
 /// only write tree on `/tmp` carries an op mask naming `FS_OPEN` alone: a
 /// creating open beneath it is admitted, mkdirat, unlinkat, renameat and
-/// truncateat are refused with the mask's refusal (`-ECAPPERMS`) and never
+/// truncateat are refused with the mask's refusal (`CapPerms`) and never
 /// reach the filesystem. An unmasked tree held beside it admits them again: every
 /// covering tree is tried, a masked one does not hide another.
 ///
@@ -291,7 +291,7 @@ fn a_write_trees_op_mask_holds_against_the_tree_ops() {
 
 /// **An entry to change is never `.` or `..`.** `unlinkat(d, ".")` would
 /// remove the directory the handle names, and `x/..` resolves lexically
-/// whatever `x` is; both are `-EINVAL` for every op that creates, removes,
+/// whatever `x` is; both are `Invalid` for every op that creates, removes,
 /// renames or truncates, though a write tree covers the result, and the
 /// filesystem is never asked. A `..` inside the name stays legal.
 ///
@@ -306,7 +306,7 @@ fn a_dot_or_dot_dot_entry_is_refused_for_the_tree_ops() {
     let page = ring3(tid);
     let d = dir(tid, "/tmp/a", CapPerms::RW);
     grant(tid, "/", CapPerms::RW);
-    let einval = Errno::EINVAL.to_syscall_ret();
+    let einval = Status::Invalid.to_syscall_ret();
     for p in [&b"."[..], b"..", b"x/..", b"x/.", b"./", b"x/../"] {
         let (n, ok) = paths(page, p, b"y");
         assert_eq!(sys_unlinkat(d, n, UNLINK_DIR), einval, "rmdir {}", s(p));
@@ -322,11 +322,11 @@ fn a_dot_or_dot_dot_entry_is_refused_for_the_tree_ops() {
     assert_eq!(calls(), vec!["unlink /tmp/a /tmp/a/y"]);
 }
 
-/// **A name longer than the copy is `-ENAMETOOLONG`, not a fault**: a page of
+/// **A name longer than the copy is `NameTooLong`, not a fault**: a page of
 /// readable bytes with no NUL in the first `PATH_MAX_BYTES`, for a name op and
 /// an open alike; nothing reaches the filesystem.
 ///
-/// **Canary.** Answer `-EFAULT` for every failed copy in
+/// **Canary.** Answer `Fault` for every failed copy in
 /// `copy_path_from_user`: the mkdirat reads -14.
 #[test]
 fn a_name_longer_than_the_copy_is_too_long() {
@@ -336,14 +336,14 @@ fn a_name_longer_than_the_copy_is_too_long() {
     let page = ring3(tid);
     let root = dir(tid, "/", CapPerms::RW);
     unsafe { core::ptr::write_bytes(page, b'a', 4096) };
-    let toolong = Errno::ENAMETOOLONG.to_syscall_ret();
+    let toolong = Status::NameTooLong.to_syscall_ret();
     assert_eq!(mkdirat(root, SCRATCH as u64), toolong);
     assert_eq!(super::sys_file_openat_typed(root, SCRATCH as u64, 0), toolong);
     assert_eq!(calls(), Vec::<String>::new());
 }
 
-/// **A holder is contained while degraded mode is armed** (`-EAGAIN`, not
-/// recorded); a caller without the tree still gets `-EACCES`.
+/// **A holder is contained while degraded mode is armed** (`Again`, not
+/// recorded); a caller without the tree still gets `Denied`.
 ///
 /// **Canary.** Delete the `untyped_write_contained()` check in
 /// `fs_tree_gate`: the holder's mkdir reaches the filesystem (-77).
@@ -360,7 +360,7 @@ fn a_tree_holder_is_contained_while_degraded() {
     let held = mkdirat(root, a);
     let not_held = mkdirat(root, b);
     azos_ipc::cap::degraded_set(false);
-    assert_eq!(held, Errno::EAGAIN.to_syscall_ret());
+    assert_eq!(held, Status::Again.to_syscall_ret());
     assert_eq!(not_held, eacces());
     assert_eq!(seen(), vec![(FILE_CODE, 0, true)], "only the non-holder is recorded");
 }
@@ -384,7 +384,7 @@ fn kernel_tasks_need_no_tree_capability() {
 }
 
 /// **A tree capability names no descriptor.** Handed to the typed file
-/// calls it is refused as the wrong kind (`-ECAPKIND`), and `close_typed`
+/// calls it is refused as the wrong kind (`CapKind`), and `close_typed`
 /// leaves the grant in place instead of closing descriptor `0x4000_0000`.
 ///
 /// **Canary.** Delete the `is_tree_resource` arm in `file_fd_for`: the read
@@ -399,7 +399,7 @@ fn a_tree_capability_is_not_a_descriptor() {
         .expect("tree grant")
         .raw()
         .as_raw() as u64;
-    let ecapkind = Errno::ECAPKIND.to_syscall_ret();
+    let ecapkind = Status::CapKind.to_syscall_ret();
     assert_eq!(sys_file_read_typed(cap, SCRATCH as u64, 1), ecapkind);
     assert_eq!(sys_file_write_typed(cap, SCRATCH as u64, 1), ecapkind);
     assert_eq!(sys_fsync_typed(cap), ecapkind);
@@ -450,7 +450,7 @@ fn dir(tid: u32, root: &str, perms: CapPerms) -> u64 {
     azos_ipc::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant").raw().as_raw() as u64
 }
 
-fn ecapperms() -> i64 { Errno::ECAPPERMS.to_syscall_ret() }
+fn ecapperms() -> i64 { Status::CapPerms.to_syscall_ret() }
 
 /// **A READ directory opens read-only; every open that could change a file is
 /// refused before the filesystem sees it.**
@@ -620,12 +620,12 @@ fn only_a_tree_capability_is_a_directory() {
     // A capability that names descriptor 5 (what DOMAIN_OPEN used to mint).
     let fd_cap = azos_ipc::cap_store::grant::<azos_ipc::cap::targets::File>(tid, CapPerms::READ, 5)
         .expect("grant").raw().as_raw() as u64;
-    assert_eq!(super::sys_file_openat_typed(fd_cap, a, 0), Errno::ECAPKIND.to_syscall_ret());
+    assert_eq!(super::sys_file_openat_typed(fd_cap, a, 0), Status::CapKind.to_syscall_ret());
     assert_eq!(calls(), Vec::<String>::new());
 }
 
 /// **A holder is contained while degraded mode is armed** for a changing open
-/// (`-EAGAIN`); a read-only open through the same directory still works.
+/// (`Again`); a read-only open through the same directory still works.
 #[test]
 fn a_writing_open_is_contained_while_degraded() {
     let _g = serial();
@@ -638,7 +638,7 @@ fn a_writing_open_is_contained_while_degraded() {
     let w = super::sys_file_openat_typed(d, a, O_WRONLY);
     let r = super::sys_file_openat_typed(d, a, 0);
     azos_ipc::cap::degraded_set(false);
-    assert_eq!(w, Errno::EAGAIN.to_syscall_ret());
+    assert_eq!(w, Status::Again.to_syscall_ret());
     assert_eq!(r, FS_ANSWER);
 }
 
@@ -669,7 +669,7 @@ fn the_personality_opens_beneath_the_covering_tree() {
     assert_eq!(super::file_open_typed_kpath(b"/fatx/F.TXT", 0), eacces(), "/fatx is not under /fat");
     assert_eq!(super::file_open_typed_kpath(b"/fat", 0), eacces(), "the root is not an entry of the tree");
     assert_eq!(super::file_open_typed_kpath(b"/etc/passwd", 0), eacces());
-    assert_eq!(super::file_open_typed_kpath(b"/fat/../etc", 0), Errno::EINVAL.to_syscall_ret());
+    assert_eq!(super::file_open_typed_kpath(b"/fat/../etc", 0), Status::Invalid.to_syscall_ret());
     assert_eq!(calls(), Vec::<String>::new());
 }
 
@@ -779,7 +779,7 @@ static PLAIN: Plain = Plain;
 
 /// **A seam that has not taken the root serves only a caller rooted at `/`.**
 /// Through a directory on `/fat/x`, the stat, listing and statfs of a name
-/// beneath it are refused (`-EACCES`) by the seam's own defaults, and the
+/// beneath it are refused (`Denied`) by the seam's own defaults, and the
 /// rootless methods are never reached; through the root directory, the
 /// same three reach them with the joined path.
 ///
@@ -810,7 +810,7 @@ fn a_seam_without_the_root_serves_only_a_caller_rooted_at_slash() {
 /// the path**, as it opens: a tree on `/fat` serves `/fat/F.TXT` and `/fat`
 /// itself (the root of a tree is stat'ed and listed, where an open of it is
 /// not) with `/fat` as the root the filesystem is told; a path no held tree
-/// covers is refused (`-EACCES`, recorded as a `File` denial) before the
+/// covers is refused (`Denied`, recorded as a `File` denial) before the
 /// filesystem sees it, and a path with a `..` is malformed.
 ///
 /// **Canary.** `linux-path-unfloored-canary`: no tree is asked, every path
@@ -833,6 +833,6 @@ fn the_personality_stats_and_lists_beneath_the_covering_tree() {
     assert_eq!(super::KpathRoot::covering(b"/etc/passwd", NODE_STATAT).err(), Some(eacces()));
     assert_eq!(super::KpathRoot::covering(b"/fatx/F.TXT", NODE_READDIR).err(), Some(eacces()), "/fatx is not under /fat");
     assert_eq!(seen(), vec![(FILE_CODE, 0, true); 2], "each refusal is recorded");
-    assert_eq!(super::KpathRoot::covering(b"/fat/../etc", NODE_STATAT).err(), Some(Errno::EINVAL.to_syscall_ret()));
+    assert_eq!(super::KpathRoot::covering(b"/fat/../etc", NODE_STATAT).err(), Some(Status::Invalid.to_syscall_ret()));
     assert_eq!(calls(), Vec::<String>::new(), "a refused path reached the filesystem");
 }

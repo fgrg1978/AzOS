@@ -36,7 +36,7 @@
 //! `#[path]` and drives the plan over the real tables and topology slot.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms, CapType};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ushell::{Move, StartupFd, FD_CONSOLE, FD_HANDLE, MOVE_CONSOLE, SPAWN_MAX_MOVES, STARTUP_FDS};
 
 /// The rights the child's copy carries: the call right, nothing to pass on.
@@ -44,30 +44,30 @@ pub const HANDED_RIGHTS: CapPerms = CapPerms::WRITE;
 
 /// May the capability the caller holds as `(kind, held, badge)` be handed to
 /// a child, `stamped` saying its badge comes from the kernel's seeding
-/// (`Warrant::STAMPED`)? `ECAPKIND` for anything but an endpoint;
-/// `ECAPPERMS` for one without the call right, without `TRANSFER`, with
+/// (`Warrant::STAMPED`)? `CapKind` for anything but an endpoint;
+/// `CapPerms` for one without the call right, without `TRANSFER`, with
 /// `READ`, unbadged, or stamped.
-pub fn check_held(kind: CapType, held: CapPerms, badge: u32, stamped: bool) -> Result<(), Errno> {
+pub fn check_held(kind: CapType, held: CapPerms, badge: u32, stamped: bool) -> Result<(), Status> {
     if kind != ty::ENDPOINT {
-        return Err(Errno::ECAPKIND);
+        return Err(Status::CapKind);
     }
     if !held.contains(CapPerms::WRITE) || !held.contains(CapPerms::TRANSFER) || held.contains(CapPerms::READ) {
-        return Err(Errno::ECAPPERMS);
+        return Err(Status::CapPerms);
     }
     if badge == 0 || stamped {
-        return Err(Errno::ECAPPERMS);
+        return Err(Status::CapPerms);
     }
     Ok(())
 }
 
 /// What a row's answer means for an entry: `Ok(true)` hand it, `Ok(false)`
 /// leave it with the caller (an offered entry the row does not receive),
-/// `EACCES` refuse the spawn (a required one).
-pub fn row_decision(received: bool, offered: bool) -> Result<bool, Errno> {
+/// `Denied` refuse the spawn (a required one).
+pub fn row_decision(received: bool, offered: bool) -> Result<bool, Status> {
     match (received, offered) {
         (true, _) => Ok(true),
         (false, true) => Ok(false),
-        (false, false) => Err(Errno::EACCES),
+        (false, false) => Err(Status::Denied),
     }
 }
 
@@ -152,10 +152,10 @@ pub struct Plan {
 /// moves: each distinct handle once (a descriptor named at two fds, `2>&1`,
 /// with the same rights; an endpoint at one), a non-tree `Cap<File>` (moved,
 /// `TRANSFER`), a pipe's `Cap<Shm>` (shared, `DUP` and `TRANSFER`), rights
-/// kept or lowered; or an endpoint entry ([`check_held`]). `ECAPSTALE` for a
-/// handle `me` does not hold, `ECAPKIND` for a kind its entry may not carry,
-/// `ECAPPERMS` for missing rights, `EINVAL` for a repeat that disagrees.
-pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Errno> {
+/// kept or lowered; or an endpoint entry ([`check_held`]). `CapStale` for a
+/// handle `me` does not hold, `CapKind` for a kind its entry may not carry,
+/// `CapPerms` for missing rights, `Invalid` for a repeat that disagrees.
+pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
     let mut p = Plan { moving: [NOT_MOVING; SPAWN_MAX_MOVES], n: 0, console: [false; STARTUP_FDS], fd_slot: [usize::MAX; STARTUP_FDS] };
     for m in moves {
         let fd = m.child_fd as usize;
@@ -165,7 +165,7 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Errno> {
         }
         if let Some(i) = p.moving[..p.n].iter().position(|x| x.handle == m.handle) {
             if m.is_endpoint() || p.moving[i].kind == ty::ENDPOINT {
-                return Err(Errno::EINVAL);
+                return Err(Status::Invalid);
             }
             let want = if m.perms == 0 {
                 p.moving[i].rights
@@ -173,7 +173,7 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Errno> {
                 CapPerms::from_bits_truncate(m.perms as u8).union(CapPerms::DELEGATE)
             };
             if want != p.moving[i].rights {
-                return Err(Errno::EINVAL);
+                return Err(Status::Invalid);
             }
             p.fd_slot[fd] = i;
             p.moving[i].ends |= pipe_end_of_fd(fd);
@@ -181,7 +181,7 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Errno> {
         }
         let h = CapHandle::from_raw(m.handle);
         let peek = azos_ipc::cap_store::with_table(me, |t| t.peek_raw(h)).flatten();
-        let Some((kind, held, resource)) = peek else { return Err(Errno::ECAPSTALE) };
+        let Some((kind, held, resource)) = peek else { return Err(Status::CapStale) };
         let entry = if m.is_endpoint() {
             let (badge, stamped) = azos_ipc::cap_store::with_table(me, |t| {
                 let stamped = t.warrant_of(h).map_or(true, |w| w.flags & azos_ipc::cap::Warrant::STAMPED != 0);
@@ -194,7 +194,7 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Errno> {
             match kind {
                 ty::SHM => {}
                 ty::FILE if !azos_ipc::file_cap::is_tree_resource(resource) => {}
-                _ => return Err(Errno::ECAPKIND),
+                _ => return Err(Status::CapKind),
             }
             let want = if m.perms == 0 {
                 held
@@ -203,7 +203,7 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Errno> {
             };
             let needs = if kind == ty::SHM { CapPerms::DELEGATE } else { CapPerms::TRANSFER };
             if !held.contains(needs) || !held.contains(want) {
-                return Err(Errno::ECAPPERMS);
+                return Err(Status::CapPerms);
             }
             Moving { handle: m.handle, kind, rights: want, resource, ends: pipe_end_of_fd(fd), ..NOT_MOVING }
         };
@@ -218,7 +218,7 @@ impl Plan {
     /// Ask the child's row (`row`, the one it was seeded from) of every
     /// endpoint entry ([`row_receives`], [`row_decision`]): an offered one it
     /// does not receive is skipped, a required one refuses the spawn.
-    pub fn decide_rows(&mut self, row: Option<usize>) -> Result<(), Errno> {
+    pub fn decide_rows(&mut self, row: Option<usize>) -> Result<(), Status> {
         for mv in self.moving[..self.n].iter_mut().filter(|m| m.kind == ty::ENDPOINT) {
             mv.skipped = !row_decision(row_receives(row, mv.resource), mv.offered)?;
         }

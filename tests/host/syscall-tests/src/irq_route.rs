@@ -51,7 +51,7 @@ fn a_refused_route_undoes_the_stored_binding_and_a_routed_one_keeps_it() {
     irq_unbind_all(tid);
 }
 
-/// `DEVICE_IRQ_ACK`'s handler answers 0 for a live line and `-ENOENT` for one
+/// `DEVICE_IRQ_ACK`'s handler answers 0 for a live line and `NotFound` for one
 /// nobody binds. (The third answer, 1 for a line held by a spent budget, needs
 /// a binding on a reservation, which is `IRQ_THREADED`: the binding table's own
 /// suite drives it, `tests/host/ipc-tests`.)
@@ -62,7 +62,7 @@ fn a_refused_route_undoes_the_stored_binding_and_a_routed_one_keeps_it() {
 fn an_ack_answers_for_a_missing_binding() {
     let _g = serial();
     let tid = fresh_tid();
-    assert_eq!(sys_irq_ack(tid, LINE), azos_abi::error::Errno::ENOENT.to_syscall_ret(), "nobody binds the line");
+    assert_eq!(sys_irq_ack(tid, LINE), azos_abi::error::Status::NotFound.to_syscall_ret(), "nobody binds the line");
     let port = port_for(tid);
     assert!(irq_bind_port(LINE, tid, port, 1, Route::Any(0)).is_ok());
     assert_eq!(sys_irq_ack(tid, LINE), 0);

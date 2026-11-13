@@ -210,7 +210,7 @@ mod tests {
                 out[STAT_OFF_MODE..STAT_OFF_MODE + 4].copy_from_slice(&(STAT_S_IFDIR | 0o755).to_le_bytes());
                 return Ok(());
             }
-            Err(azos_abi::error::Errno::ENOENT.to_syscall_ret())
+            Err(azos_abi::error::Status::NotFound.to_syscall_ret())
         }
         fn readdir(&self, dir: &[u8], idx: u32, name: &mut [u8; NAME_BYTES]) -> Result<Option<(u32, bool)>, i64> {
             let m = self.0.borrow();

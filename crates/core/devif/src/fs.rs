@@ -35,7 +35,7 @@
 //! # Outcomes
 //!
 //! The codes of [`outcome`] and the file codes below; the kernel's fast form
-//! answers the same refusal as the `Errno` [`ERRNO_CODES`] pairs with it, one
+//! answers the same refusal as the `Status` [`ERRNO_CODES`] pairs with it, one
 //! to one.
 //!
 //! # Reads: all, or the end
@@ -46,7 +46,7 @@
 //! [`SHORT_READ`]), so a truncated file is never taken for the whole one.
 
 use crate::outcome::{self, Out};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{
     NODE_FSYNC, NODE_MKDIRAT, NODE_OPENAT, NODE_READ, NODE_READDIR, NODE_RENAMEAT, NODE_SEEK, NODE_STATAT,
     NODE_STATFS, NODE_TRUNCATEAT, NODE_UNLINKAT, NODE_WRITE,
@@ -88,35 +88,35 @@ pub const NAME_TOO_LONG: u32 = 23;
 /// shorter than asked without saying the file ended, or longer than asked.
 pub const SHORT_READ: u32 = 24;
 
-/// Each code of the protocol and the `Errno` the kernel's fast form answers
+/// Each code of the protocol and the `Status` the kernel's fast form answers
 /// for it: one row per code, one per errno.
-pub const ERRNO_CODES: [(u32, Errno); 15] = [
-    (outcome::DENIED, Errno::EACCES),
-    (outcome::BAD_ARGUMENT, Errno::EINVAL),
-    (outcome::NOT_READY, Errno::EAGAIN),
-    (outcome::FAULT, Errno::EIO),
-    (outcome::UNSUPPORTED, Errno::ENOSYS),
-    (outcome::BUSY, Errno::EBUSY),
-    (outcome::NO_RESOURCE, Errno::ENODEV),
-    (NOT_FOUND, Errno::ENOENT),
-    (EXISTS, Errno::EEXIST),
-    (NOT_EMPTY, Errno::ENOTEMPTY),
-    (IS_DIR, Errno::EISDIR),
-    (NOT_DIR, Errno::ENOTDIR),
-    (NO_SPACE, Errno::ENOSPC),
-    (READ_ONLY, Errno::EROFS),
-    (NAME_TOO_LONG, Errno::ENAMETOOLONG),
+pub const ERRNO_CODES: [(u32, Status); 15] = [
+    (outcome::DENIED, Status::Denied),
+    (outcome::BAD_ARGUMENT, Status::Invalid),
+    (outcome::NOT_READY, Status::Again),
+    (outcome::FAULT, Status::Io),
+    (outcome::UNSUPPORTED, Status::Unsupported),
+    (outcome::BUSY, Status::Busy),
+    (outcome::NO_RESOURCE, Status::NoDevice),
+    (NOT_FOUND, Status::NotFound),
+    (EXISTS, Status::Exists),
+    (NOT_EMPTY, Status::NotEmpty),
+    (IS_DIR, Status::IsDir),
+    (NOT_DIR, Status::NotDir),
+    (NO_SPACE, Status::NoSpace),
+    (READ_ONLY, Status::ReadOnly),
+    (NAME_TOO_LONG, Status::NameTooLong),
 ];
 
 /// The code the protocol answers for the kernel's `e` ([`outcome::FAULT`]
 /// for an errno no file op answers).
-pub fn code_of(e: Errno) -> u32 {
+pub fn code_of(e: Status) -> u32 {
     ERRNO_CODES.iter().find(|r| r.1 == e).map_or(outcome::FAULT, |r| r.0)
 }
 
-/// The `Errno` the kernel's fast form answers for `code`; `None` for a code
+/// The `Status` the kernel's fast form answers for `code`; `None` for a code
 /// that is not a refusal of this protocol.
-pub fn errno_of(code: u32) -> Option<Errno> {
+pub fn errno_of(code: u32) -> Option<Status> {
     ERRNO_CODES.iter().find(|r| r.0 == code).map(|r| r.1)
 }
 

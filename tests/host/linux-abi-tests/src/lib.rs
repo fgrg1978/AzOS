@@ -179,13 +179,13 @@ mod tests {
 
     #[test]
     fn native_errnos_map_to_linux_ones() {
-        use azos_abi::error::Errno as N;
+        use azos_abi::error::Status as N;
         assert_eq!(errno_from_native(5, errno::EIO), 5);
         assert_eq!(errno_from_native(-1, errno::ENOENT), -errno::ENOENT);
-        assert_eq!(errno_from_native(-(N::EACCES as i64), errno::EIO), -errno::EACCES);
-        assert_eq!(errno_from_native(-(N::ECAPSTALE as i64), errno::EIO), -errno::EBADF);
-        assert_eq!(errno_from_native(-(N::ECAPPERMS as i64), errno::EIO), -errno::EACCES);
-        assert_eq!(errno_from_native(-(N::ENOTOWNER as i64), errno::EIO), -errno::EPERM);
+        assert_eq!(errno_from_native(-(N::Denied as i64), errno::EIO), -errno::EACCES);
+        assert_eq!(errno_from_native(-(N::CapStale as i64), errno::EIO), -errno::EBADF);
+        assert_eq!(errno_from_native(-(N::CapPerms as i64), errno::EIO), -errno::EACCES);
+        assert_eq!(errno_from_native(-(N::NotOwner as i64), errno::EIO), -errno::EPERM);
         assert_eq!(errno_from_native(-250, errno::EIO), -errno::EIO);
     }
 

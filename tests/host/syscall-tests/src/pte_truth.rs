@@ -472,7 +472,7 @@ fn a_restore_begun_before_the_fork_does_not_install_during_it() {
 
 /// **A kernel copy waits out a fork's hold.** A sibling's `read()` into a page
 /// that is compressed while a fork holds the space: the copy's fault waits for
-/// the fork's end, however long it runs, instead of answering EFAULT after
+/// the fork's end, however long it runs, instead of answering Fault after
 /// its tries. Needs the compressed pool.
 /// **Canary** `fork-wait-counted-canary`: the waits count as tries and the
 /// copy gives up.
@@ -588,7 +588,7 @@ fn sibling_installs_at_the_miss() {
 /// and the copy's fault finds it mapped (`AlreadyMapped` from the pager at the
 /// first look): that is no refusal, and the leaf it looks at again is the
 /// page.
-/// **Canary** `uaccess-mapped-refused-canary`: the copy answers EFAULT.
+/// **Canary** `uaccess-mapped-refused-canary`: the copy answers Fault.
 #[test]
 fn a_kernel_copy_reaches_a_page_a_sibling_installed_after_its_miss() {
     let _g = serial();

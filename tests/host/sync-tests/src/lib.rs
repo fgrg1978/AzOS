@@ -292,7 +292,7 @@ mod pi_futex_tests {
     /// Mirrors Linux `handle_exit_race`: an owner mid-exit is
     /// never installed as the word's owner; the locker retries, the word
     /// and the table untouched. Once the exit is over, a plain word is
-    /// ESRCH and an OWNER_DIED one is taken over.
+    /// NoTask and an OWNER_DIED one is taken over.
     #[test]
     fn an_exiting_owner_is_never_installed_the_locker_retries() {
         let mut k = b(149);

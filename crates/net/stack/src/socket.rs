@@ -352,7 +352,7 @@ static GATE_UNSET_NOTED_GLOBAL: core::sync::atomic::AtomicBool = core::sync::ato
 
 
 /// What `connect` and `sendto` answer for a destination the gate refused:
-/// `-EACCES`.
+/// `Denied`.
 pub const EGRESS_REFUSED: i32 = -13;
 
 /// The owner whose Domain the gate has to be asked about for socket `fd`'s

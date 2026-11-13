@@ -75,7 +75,7 @@ pub fn reset_state() {
     // register is 0, and `futex_calls` used to leave it at a fixed process id --
     // the next test to create an io_ring then owned it under that id, its Scene
     // released the rings of its own tid only, and after eight such tests the
-    // per-task ring quota answered `create returned -24` (EMFILE) in whichever
+    // per-task ring quota answered `create returned -24` (TableFull) in whichever
     // `ioring_ops_guards` test ran next (42/200 runs). The same shape: three
     // `invoke_guards` tests end with an enforcing syscall filter armed, and the
     // next test to run (`h3_hosts`, `keys_guards`, ...) had its first syscall

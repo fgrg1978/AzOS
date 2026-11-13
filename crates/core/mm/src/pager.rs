@@ -2187,7 +2187,7 @@ pub fn admit_domain_lock(key: u32, tid: u32, lock: &dyn Fn(bool)) -> KResult<()>
         lock(false);
     }
     if !cfg!(feature = "domain-lock-unrecorded-canary") {
-        let errno = if e == KernelError::OutOfMemory { azos_abi::error::Errno::ENOMEM } else { azos_abi::error::Errno::EBUSY };
+        let errno = if e == KernelError::OutOfMemory { azos_abi::error::Status::NoMemory } else { azos_abi::error::Status::Busy };
         azos_decision::record(azos_decision::Rule::PinRestore, azos_decision::Verdict::Refuse, tid, [0, 4, errno.to_syscall_ret().unsigned_abs()]);
     }
     Err(e)

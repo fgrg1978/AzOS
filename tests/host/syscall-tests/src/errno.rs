@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Host tests for the `errno_for_*_err` functions in
 // `crates/core/syscall/src/handlers.rs` (target 1). Each is a pure match from a
-// capability/driver error enum to a AZOS errno via `Errno::to_syscall_ret`.
+// capability/driver error enum to a AZOS errno via `Status::to_syscall_ret`.
 // Zero host coverage before this crate; a wrong arm silently hands ring 3
 // the wrong errno (e.g. "retry me" instead of "this cap is dead"), which a
 // caller cannot distinguish from a correct answer without reading kernel
@@ -23,7 +23,7 @@
 // test they wrote into the state it was asserting on. The sched shim now
 // refuses the read outright without the lock.
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_ipc::cap::CapError;
 use crate::ipc_handlers::*;
 use super::harness::serial;
@@ -38,51 +38,51 @@ fn every_cap_error_prefix_maps_to_the_same_four_errnos() {
     let _g = serial();
     assert_eq!(
         errno_for_port_err(azos_ipc::port::PortCapError::Cap(CapError::Stale)),
-        Errno::ECAPSTALE.to_syscall_ret()
+        Status::CapStale.to_syscall_ret()
     );
     assert_eq!(
         errno_for_port_err(azos_ipc::port::PortCapError::Cap(CapError::WrongKind)),
-        Errno::ECAPKIND.to_syscall_ret()
+        Status::CapKind.to_syscall_ret()
     );
     assert_eq!(
         errno_for_port_err(azos_ipc::port::PortCapError::Cap(CapError::MissingPerms)),
-        Errno::ECAPPERMS.to_syscall_ret()
+        Status::CapPerms.to_syscall_ret()
     );
     assert_eq!(
         errno_for_port_err(azos_ipc::port::PortCapError::Cap(CapError::Contained)),
-        Errno::EAGAIN.to_syscall_ret()
+        Status::Again.to_syscall_ret()
     );
 
     assert_eq!(
         errno_for_memobj_err(azos_ipc::memobj::MemObjError::Cap(CapError::Stale)),
-        Errno::ECAPSTALE.to_syscall_ret()
+        Status::CapStale.to_syscall_ret()
     );
     assert_eq!(
         errno_for_memobj_err(azos_ipc::memobj::MemObjError::Cap(CapError::WrongKind)),
-        Errno::ECAPKIND.to_syscall_ret()
+        Status::CapKind.to_syscall_ret()
     );
     assert_eq!(
         errno_for_memobj_err(azos_ipc::memobj::MemObjError::Cap(CapError::MissingPerms)),
-        Errno::ECAPPERMS.to_syscall_ret()
+        Status::CapPerms.to_syscall_ret()
     );
     assert_eq!(
         errno_for_memobj_err(azos_ipc::memobj::MemObjError::Cap(CapError::Contained)),
-        Errno::EAGAIN.to_syscall_ret()
+        Status::Again.to_syscall_ret()
     );
 
 }
 
 /// `PortCapError`'s kind-specific arms: `Full`/`Empty`/`Closed`.
 ///
-/// **WHY this one matters.** `Full` maps to `EMFILE` here (port table
-/// exhausted -- "too many open"), while `Empty` is `EAGAIN` ("try again").
+/// **WHY this one matters.** `Full` maps to `TableFull` here (port table
+/// exhausted -- "too many open"), while `Empty` is `Again` ("try again").
 #[test]
 fn port_error_kind_specific_arms_map_correctly() {
     let _g = serial();
     use azos_ipc::port::PortCapError;
-    assert_eq!(errno_for_port_err(PortCapError::Full), Errno::EMFILE.to_syscall_ret());
-    assert_eq!(errno_for_port_err(PortCapError::Empty), Errno::EAGAIN.to_syscall_ret());
-    assert_eq!(errno_for_port_err(PortCapError::Closed), Errno::EBADF.to_syscall_ret());
+    assert_eq!(errno_for_port_err(PortCapError::Full), Status::TableFull.to_syscall_ret());
+    assert_eq!(errno_for_port_err(PortCapError::Empty), Status::Again.to_syscall_ret());
+    assert_eq!(errno_for_port_err(PortCapError::Closed), Status::BadHandle.to_syscall_ret());
 }
 
 /// `MemObjError`'s kind-specific arms: `NoMem`/`BadArg`/`Closed`/`Full`.
@@ -90,10 +90,10 @@ fn port_error_kind_specific_arms_map_correctly() {
 fn shm_error_kind_specific_arms_map_correctly() {
     let _g = serial();
     use azos_ipc::memobj::MemObjError;
-    assert_eq!(errno_for_memobj_err(MemObjError::NoMem), Errno::ENOMEM.to_syscall_ret());
-    assert_eq!(errno_for_memobj_err(MemObjError::BadArg), Errno::EINVAL.to_syscall_ret());
-    assert_eq!(errno_for_memobj_err(MemObjError::Closed), Errno::EBADF.to_syscall_ret());
-    assert_eq!(errno_for_memobj_err(MemObjError::Full), Errno::EMFILE.to_syscall_ret());
+    assert_eq!(errno_for_memobj_err(MemObjError::NoMem), Status::NoMemory.to_syscall_ret());
+    assert_eq!(errno_for_memobj_err(MemObjError::BadArg), Status::Invalid.to_syscall_ret());
+    assert_eq!(errno_for_memobj_err(MemObjError::Closed), Status::BadHandle.to_syscall_ret());
+    assert_eq!(errno_for_memobj_err(MemObjError::Full), Status::TableFull.to_syscall_ret());
 }
 
 /// `errno_for_ioring_err` (`azos_ipc::io_ring::IoRingCapError`) -- the
@@ -109,19 +109,19 @@ fn ioring_cap_error_prefix_maps_to_the_same_four_errnos() {
     use azos_ipc::io_ring::IoRingCapError;
     assert_eq!(
         errno_for_ioring_err(IoRingCapError::Cap(CapError::Stale)),
-        Errno::ECAPSTALE.to_syscall_ret()
+        Status::CapStale.to_syscall_ret()
     );
     assert_eq!(
         errno_for_ioring_err(IoRingCapError::Cap(CapError::WrongKind)),
-        Errno::ECAPKIND.to_syscall_ret()
+        Status::CapKind.to_syscall_ret()
     );
     assert_eq!(
         errno_for_ioring_err(IoRingCapError::Cap(CapError::MissingPerms)),
-        Errno::ECAPPERMS.to_syscall_ret()
+        Status::CapPerms.to_syscall_ret()
     );
     assert_eq!(
         errno_for_ioring_err(IoRingCapError::Cap(CapError::Contained)),
-        Errno::EAGAIN.to_syscall_ret()
+        Status::Again.to_syscall_ret()
     );
 }
 
@@ -130,7 +130,7 @@ fn ioring_cap_error_prefix_maps_to_the_same_four_errnos() {
 ///
 /// **`Full` is the arm worth naming.** It means "the caller's cap-table has
 /// no free slot -- the ring was rolled back" (`io_ring.rs`'s own doc), and
-/// maps to `EMFILE`. `EAGAIN` would tell ring 3 to retry a
+/// maps to `TableFull`. `Again` would tell ring 3 to retry a
 /// condition that will never clear on its own, which is the same
 /// same-name/different-answer trap `port_error_kind_specific_arms_map_
 /// correctly` documents.
@@ -138,16 +138,16 @@ fn ioring_cap_error_prefix_maps_to_the_same_four_errnos() {
 fn ioring_error_kind_specific_arms_map_correctly() {
     let _g = serial();
     use azos_ipc::io_ring::IoRingCapError;
-    assert_eq!(errno_for_ioring_err(IoRingCapError::NoMem), Errno::ENOMEM.to_syscall_ret());
-    assert_eq!(errno_for_ioring_err(IoRingCapError::Closed), Errno::EBADF.to_syscall_ret());
-    assert_eq!(errno_for_ioring_err(IoRingCapError::Full), Errno::EMFILE.to_syscall_ret());
-    // The payload must be ignored, not keyed on: both land on EIO. The
+    assert_eq!(errno_for_ioring_err(IoRingCapError::NoMem), Status::NoMemory.to_syscall_ret());
+    assert_eq!(errno_for_ioring_err(IoRingCapError::Closed), Status::BadHandle.to_syscall_ret());
+    assert_eq!(errno_for_ioring_err(IoRingCapError::Full), Status::TableFull.to_syscall_ret());
+    // The payload must be ignored, not keyed on: both land on Io. The
     // per-op status is surfaced through the CQ, not through errno.
-    assert_eq!(errno_for_ioring_err(IoRingCapError::SubmitError(0)), Errno::EIO.to_syscall_ret());
+    assert_eq!(errno_for_ioring_err(IoRingCapError::SubmitError(0)), Status::Io.to_syscall_ret());
     assert_eq!(
         errno_for_ioring_err(IoRingCapError::SubmitError(i32::MIN)),
-        Errno::EIO.to_syscall_ret()
+        Status::Io.to_syscall_ret()
     );
     // A submit that ran nothing because the CQ was full: retry after a drain.
-    assert_eq!(errno_for_ioring_err(IoRingCapError::CqFull), Errno::EBUSY.to_syscall_ret());
+    assert_eq!(errno_for_ioring_err(IoRingCapError::CqFull), Status::Busy.to_syscall_ret());
 }

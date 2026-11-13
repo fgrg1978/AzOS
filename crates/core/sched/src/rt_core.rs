@@ -406,16 +406,16 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The errno a syscall-facing caller returns: `EINVAL` for a malformed
+    /// The errno a syscall-facing caller returns: `Invalid` for a malformed
     /// reservation, `EBUSY` for one that does not fit (Linux `sched_setattr`
-    /// answers an over-subscribed `SCHED_DEADLINE` with `EBUSY` too).
+    /// answers an over-subscribed `SCHED_DEADLINE` with `Busy` too).
     pub const fn errno(self) -> i32 {
         match self {
             Refusal::Malformed => 22,
             Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::CoreClass => 16,
-            // EACCES: the Domain's row, not the machine, says no.
+            // Denied: the Domain's row, not the machine, says no.
             Refusal::Envelope => 13,
-            // ENOSYS: this build has no deadline class, the answer
+            // Unsupported: this build has no deadline class, the answer
             // `SYS_SCHEDCTL` gives for a class compiled out.
             Refusal::ClassOff => 38,
         }

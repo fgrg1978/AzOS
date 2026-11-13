@@ -350,10 +350,10 @@ static SENDERS: [AtomicU64; MAX_ENDPOINTS] = [const { AtomicU64::new(0) }; MAX_E
 const NOTICE_WORDS: usize = MAX_ENDPOINTS.div_ceil(64);
 static NOTICE: [AtomicU64; NOTICE_WORDS] = [const { AtomicU64::new(0) }; NOTICE_WORDS];
 
-/// `EREVOKED` / `EPEERDIED` as the positive codes a gone port
+/// `Revoked` / `PeerDied` as the positive codes a gone port
 /// event carries.
-const CODE_REVOKED: u16 = azos_abi::error::Errno::EREVOKED as u16;
-const CODE_PEER_DIED: u16 = azos_abi::error::Errno::EPEERDIED as u16;
+const CODE_REVOKED: u16 = azos_abi::error::Status::Revoked as u16;
+const CODE_PEER_DIED: u16 = azos_abi::error::Status::PeerDied as u16;
 
 /// The [`crate::cap::senders::DeltaHook`] the kernel registers: a send
 /// capability to the endpoint `r` names came (`d = 1`) or went (`d = -1`).
@@ -395,7 +395,7 @@ pub fn senders_of(r: u32) -> Option<u32> {
 /// The [`crate::cap::senders::FlushHook`] the kernel registers: for each
 /// endpoint marked by [`sender_delta`], if it is still live, still has no
 /// sender and is bound to a port, mark its port source pending
-/// (`PORT_EVENT_NO_SENDERS`, code `ENOSENDERS`) and wake the port's
+/// (`PORT_EVENT_NO_SENDERS`, code `NoSenders`) and wake the port's
 /// waiters. Coalesced: a count that fell to zero twice between two flushes
 /// is one notice, and one that rose again before the flush is none.
 /// Called with no cap-table or pool lock held.
@@ -420,7 +420,7 @@ pub fn flush_notices() {
 }
 
 /// The serving task of endpoint slot `i` holds call `handle`, which ended for
-/// its caller (`code`: `ECANCELED` withdrawn, `ETIMEDOUT` its lent budget ran
+/// its caller (`code`: `Canceled` withdrawn, `TimedOut` its lent budget ran
 /// out): one `PORT_EVENT_CALL_NOTICE` on the port the endpoint's notices are
 /// bound to (`source_id` the handle's low 32 bits). Nothing when the endpoint
 /// is gone or unbound, or with Kconfig `IPC_PORT_NOTICES` n. No lock held;
@@ -752,10 +752,10 @@ mod glue {
     }
 }
 
-/// `-EPEERDIED` and `-EREVOKED` (`azos_abi::error::Errno`), the codes a call
+/// `PeerDied` and `Revoked` (`azos_abi::error::Status`), the codes a call
 /// in flight is completed with when its server dies or its endpoint goes.
-const PEER_DIED: i32 = -(azos_abi::error::Errno::EPEERDIED as i32);
-const REVOKED: i32 = -(azos_abi::error::Errno::EREVOKED as i32);
+const PEER_DIED: i32 = -(azos_abi::error::Status::PeerDied as i32);
+const REVOKED: i32 = -(azos_abi::error::Status::Revoked as i32);
 
 /// Why an endpoint operation was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

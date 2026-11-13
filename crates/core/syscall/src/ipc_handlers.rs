@@ -23,7 +23,7 @@ fn bind_op(source: CapType) -> u16 {
 // ── Cap<Port> typed handlers ──────────────────────────────────────────────
 
 pub(crate) fn errno_for_port_err(e: azos_ipc::port::PortCapError) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::CapError;
     use azos_ipc::port::PortCapError;
     // Every typed refusal in this file reaches the recorder here — the one
@@ -33,23 +33,23 @@ pub(crate) fn errno_for_port_err(e: azos_ipc::port::PortCapError) -> i64 {
         note_typed_denial(azos_abi::cap::ty::PORT, c);
     }
     match e {
-        PortCapError::Cap(CapError::Stale | CapError::Revoked) => Errno::ECAPSTALE.to_syscall_ret(),
-        PortCapError::Cap(CapError::WrongKind) => Errno::ECAPKIND.to_syscall_ret(),
-        PortCapError::Cap(CapError::MissingPerms) => Errno::ECAPPERMS.to_syscall_ret(),
-        PortCapError::Cap(CapError::Contained) => Errno::EAGAIN.to_syscall_ret(),
-        PortCapError::Cap(CapError::NoSpace) => Errno::EMFILE.to_syscall_ret(),
-        PortCapError::Full => Errno::EMFILE.to_syscall_ret(),
-        PortCapError::Empty => Errno::EAGAIN.to_syscall_ret(),
-        PortCapError::Closed => Errno::EBADF.to_syscall_ret(),
-        PortCapError::Refused => Errno::EBUSY.to_syscall_ret(),
+        PortCapError::Cap(CapError::Stale | CapError::Revoked) => Status::CapStale.to_syscall_ret(),
+        PortCapError::Cap(CapError::WrongKind) => Status::CapKind.to_syscall_ret(),
+        PortCapError::Cap(CapError::MissingPerms) => Status::CapPerms.to_syscall_ret(),
+        PortCapError::Cap(CapError::Contained) => Status::Again.to_syscall_ret(),
+        PortCapError::Cap(CapError::NoSpace) => Status::TableFull.to_syscall_ret(),
+        PortCapError::Full => Status::TableFull.to_syscall_ret(),
+        PortCapError::Empty => Status::Again.to_syscall_ret(),
+        PortCapError::Closed => Status::BadHandle.to_syscall_ret(),
+        PortCapError::Refused => Status::Busy.to_syscall_ret(),
     }
 }
 
 /// `DOMAIN_CREATE_PORT`: no args. Allocates a port + grants
 /// a `Cap<Port>` into the calling task's cap-table. Returns the raw
-/// cap handle as `i64` (always > 0) on success, or `-Errno`.
+/// cap handle as `i64` (always > 0) on success, or `-Status`.
 pub fn sys_port_create_typed() -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     // Booked to the process, not the creating thread,
     // so it outlives the thread (`port_release_all` at the process's exit).
     let tid = if cfg!(feature = "thread-objects-canary") {
@@ -62,7 +62,7 @@ pub fn sys_port_create_typed() -> i64 {
     }
     match azos_ipc::port::port_create_cap(tid) {
         Some(cap) => cap.raw().as_raw() as i64,
-        None => Errno::EMFILE.to_syscall_ret(),
+        None => Status::TableFull.to_syscall_ret(),
     }
 }
 
@@ -72,11 +72,11 @@ pub fn sys_port_create_typed() -> i64 {
 /// the caller's own table with `RW` — `READ` is what lets it accept, `WRITE`
 /// what lets it (or whoever it moves the capability to) call.
 ///
-/// Returns the handle, or `-EMFILE`. The endpoint pool is machine-wide and
+/// Returns the handle, or `TableFull`. The endpoint pool is machine-wide and
 /// bounded; `endpoint_create_cap` destroys the endpoint if the grant fails, so
 /// a full capability table cannot leak a pool slot.
 pub fn sys_endpoint_create_typed() -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::CapPerms;
     let tid = azos_sched::current_task_tid();
     if let Err(e) = crate::families::creation_gate(azos_sched::domain::Create::Endpoint) {
@@ -84,30 +84,30 @@ pub fn sys_endpoint_create_typed() -> i64 {
     }
     match azos_ipc::endpoint::endpoint_create_cap(tid, CapPerms::RW) {
         Some(cap) => cap.raw().as_raw() as i64,
-        None => Errno::EMFILE.to_syscall_ret(),
+        None => Status::TableFull.to_syscall_ret(),
     }
 }
 
 /// `PORT_POLL`: a0=cap_handle, a1=out_ptr. Copies a
 /// 16-byte `PortEvent` (key, source_type, source_id + padding) to
-/// `out_ptr` on success. Returns 16 on success, -EAGAIN if empty, or
-/// -Errno on cap / arg failure.
+/// `out_ptr` on success. Returns 16 on success, Again if empty, or
+/// -Status on cap / arg failure.
 pub fn sys_port_poll_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     use azos_abi::cap::CapHandle;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::Port, Cap};
 
     if out_ptr == 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     // validated BEFORE `port_poll_cap`, which DEQUEUES the event on
     // success — the same order `sys_port_wait_typed` (577) already uses.
     // Without this, a bad `out_ptr` discovered only after the dequeue loses
-    // the event: the caller gets `-EFAULT` and the port never re-delivers it.
+    // the event: the caller gets `Fault` and the port never re-delivers it.
     if azos_sched::current_user_pt() != 0
         && !azos_sched::user_range_prepare_write(out_ptr as usize, PORT_EVENT_OUT_BYTES)
     {
-        return Errno::EFAULT.to_syscall_ret();
+        return Status::Fault.to_syscall_ret();
     }
     let cap: Cap<Port> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_task_tid();
@@ -118,7 +118,7 @@ pub fn sys_port_poll_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     match result {
         Some(Ok(event)) => copy_port_event_out(out_ptr, &event),
         Some(Err(e)) => errno_for_port_err(e),
-        None => Errno::EINVAL.to_syscall_ret(),
+        None => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -128,9 +128,9 @@ const PORT_EVENT_OUT_BYTES: usize = 16;
 
 /// Write `event` through `out_ptr` in the 16-byte ABI-stable encoding (key:u64,
 /// source_type:u8, cpu:u8, code:u16, source_id:u32, little-endian) and return 16, or
-/// `-EFAULT`. Shared by 531 and 577.
+/// `Fault`. Shared by 531 and 577.
 fn copy_port_event_out(out_ptr: u64, event: &azos_ipc::port::PortEvent) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     let mut buf = [0u8; PORT_EVENT_OUT_BYTES];
     buf[..8].copy_from_slice(&event.key.to_le_bytes());
     buf[8] = event.source_type;
@@ -140,7 +140,7 @@ fn copy_port_event_out(out_ptr: u64, event: &azos_ipc::port::PortEvent) -> i64 {
     buf[12..16].copy_from_slice(&event.source_id.to_le_bytes());
     if azos_sched::current_user_pt() != 0 {
         if azos_sched::UserPtr::<[u8; PORT_EVENT_OUT_BYTES]>::new(out_ptr).write(&buf).is_err() {
-            return Errno::EFAULT.to_syscall_ret();
+            return Status::Fault.to_syscall_ret();
         }
     } else {
         unsafe {
@@ -156,7 +156,7 @@ fn copy_port_event_out(out_ptr: u64, event: &azos_ipc::port::PortEvent) -> i64 {
 /// the recycled port id.
 pub fn sys_port_destroy_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::CapHandle;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::Port, Cap};
 
     let cap: Cap<Port> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
@@ -167,7 +167,7 @@ pub fn sys_port_destroy_typed(cap_raw: u64) -> i64 {
     match result {
         Some(Ok(())) => 0,
         Some(Err(e)) => errno_for_port_err(e),
-        None => Errno::EINVAL.to_syscall_ret(),
+        None => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -202,22 +202,22 @@ fn port_block_reason(r: u32, until_ns: Option<u64>) -> azos_sched::WaitReason {
 
 /// A source capability's refusal, recorded under its own kind.
 fn errno_for_source_cap(kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::CapError;
     note_typed_denial(kind, e);
     match e {
-        CapError::Stale | CapError::Revoked => Errno::ECAPSTALE.to_syscall_ret(),
-        CapError::WrongKind => Errno::ECAPKIND.to_syscall_ret(),
-        CapError::MissingPerms => Errno::ECAPPERMS.to_syscall_ret(),
-        CapError::Contained => Errno::EAGAIN.to_syscall_ret(),
-        CapError::NoSpace => Errno::EMFILE.to_syscall_ret(),
+        CapError::Stale | CapError::Revoked => Status::CapStale.to_syscall_ret(),
+        CapError::WrongKind => Status::CapKind.to_syscall_ret(),
+        CapError::MissingPerms => Status::CapPerms.to_syscall_ret(),
+        CapError::Contained => Status::Again.to_syscall_ret(),
+        CapError::NoSpace => Status::TableFull.to_syscall_ret(),
     }
 }
 
 /// Bind an io_ring or endpoint (`kind`) to port `r`: the port's slot first
 /// (`port_bind_object`), then the object's link (`set_link`, the object's own
 /// lock). A link to another port is replaced only when that port no longer
-/// answers to it (`port_link_valid`); a live one answers `-EBUSY`. On any
+/// answers to it (`port_link_valid`); a live one answers `Busy`. On any
 /// refusal after the slot was added the slot is freed again. When the object
 /// already had something to report under the hold that stored the link, the
 /// port is signalled once here, so a message sent before the bind is not
@@ -228,7 +228,7 @@ fn errno_for_source_cap(kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError
 /// removes it and moving it carries it along (`port::port_cap_event`). The
 /// capability was resolved in an earlier hold, so `still_held` re-reads it
 /// after the source is stored: a revoke or move in between found no source to
-/// act on, and the bind is undone with `-ECAPSTALE`.
+/// act on, and the bind is undone with `CapStale`.
 fn bind_object(
     r: u32,
     kind: azos_ipc::port::PortSourceKind,
@@ -239,7 +239,7 @@ fn bind_object(
     set_link: impl Fn(azos_ipc::port::PortLink, azos_ipc::port::PortLink)
         -> Result<azos_ipc::port_link::LinkSet, i64>,
 ) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::port::{self, PortLink};
     use azos_ipc::port_link::LinkSet;
     let (link, added) = match port::port_bind_object_as(r, kind, handle, key, binder) {
@@ -250,7 +250,7 @@ fn bind_object(
         if added {
             port::port_unbind_link(link, kind);
         }
-        return Errno::ECAPSTALE.to_syscall_ret();
+        return Status::CapStale.to_syscall_ret();
     }
     let mut replace = PortLink::NONE;
     for _ in 0..2 {
@@ -278,7 +278,7 @@ fn bind_object(
     if added {
         port::port_unbind_link(link, kind);
     }
-    Errno::EBUSY.to_syscall_ret()
+    Status::Busy.to_syscall_ret()
 }
 
 /// The doorbell word a `PORT_BIND` offset names in a region of `bytes`: a
@@ -296,18 +296,18 @@ fn doorbell_word(offset: u64, bytes: u64) -> Option<u32> {
 
 /// `PORT_BIND`: a0=port cap (`Cap<Port>`), a1=source type
 /// (0 channel, 1 ring, 2 IRQ, 3 timer, 4 endpoint) or-ed with `PORT_BIND_F_REMOVE`,
-/// a2=source, a3=key. Binds (or removes) a source and returns 0, or `-Errno`.
+/// a2=source, a3=key. Binds (or removes) a source and returns 0, or `-Status`.
 ///
 /// The typed form of `SYS_PORT_BIND`. The port capability needs `WRITE`
 /// and resolves with `get`, so while containment is armed a bind answers
-/// `-EAGAIN` (a bind adds a source; the destroy, a release, stays live). The
+/// `Again` (a bind adds a source; the destroy, a release, stays live). The
 /// source, by type, with the capability the caller must hold for it, resolved
 /// in the same hold of the caller's table as the port's:
 /// - 1: a `Cap<IoRing>` with `READ` (`bind_object`, `io_ring_set_link`);
 /// - 2: a timer, `a2` its absolute deadline in nanoseconds on the time
 ///   counter; no capability (`port_arm_timer`; a known key re-arms);
 /// - 3: an endpoint's notices: a `Cap<Endpoint>` with `READ`, and the caller
-///   must serve it (`bind_object`, `endpoint_set_link`, `-EPERM` otherwise);
+///   must serve it (`bind_object`, `endpoint_set_link`, `Refused` otherwise);
 ///   reports no-senders;
 /// - 5: an endpoint's queued calls: the same capability and rule
 ///   (`bind_object`, `endpoint::calls_set_link`);
@@ -324,26 +324,26 @@ fn doorbell_word(offset: u64, bytes: u64) -> Option<u32> {
 ///
 /// With `PORT_BIND_F_REMOVE`, the ring or timer sources of that type bound
 /// with key `a3` are removed (`port_unbind_key`) and each ring's link cleared;
-/// `-ENOENT` when none was bound.
+/// `NotFound` when none was bound.
 ///
 /// In order:
-/// - `-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS` / `-EAGAIN` for the port
+/// - `CapStale` / `CapKind` / `CapPerms` / `Again` for the port
 ///   capability, recorded under `Port`;
-/// - `-EINVAL` for a source type this build does not have (0, 9 and above,
+/// - `Invalid` for a source type this build does not have (0, 9 and above,
 ///   [`PORT_SRC_DOMAIN`] without Kconfig `DOMAIN_DEATH_NOTICE`), or an unknown flag bit, or for
 ///   [`PORT_SRC_PRESSURE`] with a source word other than `DOMAIN_SELF`, or an
 ///   `offset` that is not a doorbell's (not 0 for another source; for a
 ///   doorbell misaligned or past the region);
-/// - `-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS` for the source capability,
+/// - `CapStale` / `CapKind` / `CapPerms` for the source capability,
 ///   recorded under its own kind;
-/// - `-ECAPSTALE` when the port (or the ring) was destroyed before the
+/// - `CapStale` when the port (or the ring) was destroyed before the
 ///   binding was stored;
-/// - `-EMFILE` when the port's source table is full;
-/// - `-EPERM` when the caller does not serve the endpoint;
-/// - `-EBUSY` when the ring or endpoint already reports to another live port.
+/// - `TableFull` when the port's source table is full;
+/// - `Refused` when the caller does not serve the endpoint;
+/// - `Busy` when the ring or endpoint already reports to another live port.
 pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u64, offset: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_abi::syscall_nr::PORT_BIND_F_REMOVE;
     use azos_ipc::cap::{targets::{Domain, Endpoint, IoRing, Port, Shm}, Cap, CapError};
     use azos_ipc::port::{self, PortCapError, PortSourceKind};
@@ -351,7 +351,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
     enum Refusal {
         Port(CapError),
         Source(CapType, CapError),
-        Errno(Errno),
+        Status(Status),
     }
     enum Source {
         Ring(u32),
@@ -387,7 +387,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             _ => false,
         };
         if !known || flags & !PORT_BIND_F_REMOVE != 0 || (ty != PORT_SRC_DOORBELL && offset != 0) {
-            return Err(Refusal::Errno(Errno::EINVAL));
+            return Err(Refusal::Status(Status::Invalid));
         }
         if flags != 0 {
             let ev = match ty {
@@ -398,7 +398,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 PORT_SRC_DOORBELL => port::PORT_EVENT_DOORBELL,
                 PORT_SRC_PRESSURE => port::PORT_EVENT_PRESSURE,
                 PORT_SRC_DOMAIN => port::PORT_EVENT_SOURCE_GONE,
-                _ => return Err(Refusal::Errno(Errno::EINVAL)),
+                _ => return Err(Refusal::Status(Status::Invalid)),
             };
             return Ok((r, Source::Remove(ev)));
         }
@@ -426,7 +426,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             }
             // The Domain's own budget: nothing to resolve, only to name.
             PORT_SRC_PRESSURE if source == u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw()) => Source::Pressure,
-            PORT_SRC_PRESSURE => return Err(Refusal::Errno(Errno::EINVAL)),
+            PORT_SRC_PRESSURE => return Err(Refusal::Status(Status::Invalid)),
             _ => Source::Timer(source),
         };
         Ok((r, src))
@@ -436,8 +436,8 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         Some(Ok(v)) => v,
         Some(Err(Refusal::Port(e))) => return errno_for_port_err(PortCapError::Cap(e)),
         Some(Err(Refusal::Source(kind, e))) => return errno_for_source_cap(kind, e),
-        Some(Err(Refusal::Errno(e))) => return e.to_syscall_ret(),
-        None => return Errno::EINVAL.to_syscall_ret(),
+        Some(Err(Refusal::Status(e))) => return e.to_syscall_ret(),
+        None => return Status::Invalid.to_syscall_ret(),
     };
     match src {
         // The gate canary: the bind answers 0 and no timer is armed.
@@ -465,8 +465,8 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             }) == Some(true);
             bind_object(r, PortSourceKind::Endpoint(e), source as u32, key, binder, held, |link, replace| {
                 azos_ipc::endpoint::endpoint_set_link(e, tid, link, replace).map_err(|err| match err {
-                    azos_ipc::endpoint::EndpointCapError::NotOwner => Errno::EPERM.to_syscall_ret(),
-                    _ => Errno::ECAPSTALE.to_syscall_ret(),
+                    azos_ipc::endpoint::EndpointCapError::NotOwner => Status::Refused.to_syscall_ret(),
+                    _ => Status::CapStale.to_syscall_ret(),
                 })
             })
         }
@@ -476,8 +476,8 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             }) == Some(true);
             bind_object(r, PortSourceKind::Calls(e), source as u32, key, binder, held, |link, replace| {
                 azos_ipc::endpoint::calls_set_link(e, tid, link, replace).map_err(|err| match err {
-                    azos_ipc::endpoint::EndpointCapError::NotOwner => Errno::EPERM.to_syscall_ret(),
-                    _ => Errno::ECAPSTALE.to_syscall_ret(),
+                    azos_ipc::endpoint::EndpointCapError::NotOwner => Status::Refused.to_syscall_ret(),
+                    _ => Status::CapStale.to_syscall_ret(),
                 })
             })
         }
@@ -487,7 +487,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             let offset = match bytes {
                 Ok(bytes) => match doorbell_word(offset, bytes) {
                     Some(o) => o,
-                    None => return Errno::EINVAL.to_syscall_ret(),
+                    None => return Status::Invalid.to_syscall_ret(),
                 },
                 Err(e) => return errno_for_memobj_err(e),
             };
@@ -499,7 +499,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 Ok(()) if held => 0,
                 Ok(()) => {
                     port::port_unbind_kind(r, PortSourceKind::Doorbell { obj, offset });
-                    Errno::ECAPSTALE.to_syscall_ret()
+                    Status::CapStale.to_syscall_ret()
                 }
                 Err(e) => errno_for_port_err(e),
             }
@@ -514,7 +514,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             }) == Some(true);
             if !held {
                 port::port_unbind_kind(r, PortSourceKind::Domain(dom));
-                return Errno::ECAPSTALE.to_syscall_ret();
+                return Status::CapStale.to_syscall_ret();
             }
             // The Domain's end was told between the resolve and the bind: the
             // hook found no binding, so the end is reported here, with the code
@@ -527,10 +527,10 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         Source::Pressure => {
             // A port destroyed (or its slot reused) after the epoch is read is
             // found stale by the first delivery, which clears the binding.
-            let Ok(epoch) = port::port_live_epoch(r) else { return Errno::ECAPSTALE.to_syscall_ret() };
+            let Ok(epoch) = port::port_live_epoch(r) else { return Status::CapStale.to_syscall_ret() };
             let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
             let bind = azos_sched::domain::PressureBind { port: r, epoch, key };
-            if azos_sched::domain::set_pressure_port(dom, bind) { 0 } else { Errno::ECAPSTALE.to_syscall_ret() }
+            if azos_sched::domain::set_pressure_port(dom, bind) { 0 } else { Status::CapStale.to_syscall_ret() }
         }
         // A pressure binding has no slot in the port's source table.
         Source::Remove(port::PORT_EVENT_PRESSURE) => {
@@ -538,7 +538,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             if azos_sched::domain::clear_pressure_port(dom, |b| b.port == r && b.key == key) {
                 0
             } else {
-                Errno::ENOENT.to_syscall_ret()
+                Status::NotFound.to_syscall_ret()
             }
         }
         Source::Remove(ev) => {
@@ -554,7 +554,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                     _ => {}
                 }
             }
-            if gone.n == 0 { Errno::ENOENT.to_syscall_ret() } else { 0 }
+            if gone.n == 0 { Status::NotFound.to_syscall_ret() } else { 0 }
         }
     }
 }
@@ -563,7 +563,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
 /// a2=deadline (absolute nanoseconds on the time counter; `u64::MAX` none; a
 /// passed instant polls). The multi-source wait with a deadline:
 /// returns 16 with the event written, 0 when the
-/// deadline passed with nothing ready (nothing written), or `-Errno`.
+/// deadline passed with nothing ready (nothing written), or `-Status`.
 ///
 /// The checks and their order are: the buffer, the capability, the buffer's mapping. The wait is
 /// `port::port_wait_until_ref`: take an event or register in one `PORTS` hold,
@@ -571,28 +571,28 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
 /// timer source, on `WaitReason::Timer` until the earlier of the two otherwise
 /// — and take an event in the hold that deregisters. Turns are not counted:
 /// the deadline bounds them. A block the scheduler refuses that
-/// brings nothing answers `-EBUSY` at once, instead of spinning to the deadline.
+/// brings nothing answers `Busy` at once, instead of spinning to the deadline.
 pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::Port, Cap};
     use azos_ipc::port::PortCapError;
     use azos_sched::{task_block_killable, BlockOutcome};
 
     if out_ptr == 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let cap: Cap<Port> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_task_tid();
     let r = match azos_ipc::cap_store::with_table(tid, |table| table.get_op(cap, CapPerms::READ, class_op(ty::PORT, CLASS_WAIT))) {
         Some(Ok(r)) => r,
         Some(Err(e)) => return errno_for_port_err(PortCapError::Cap(e)),
-        None => return Errno::EINVAL.to_syscall_ret(),
+        None => return Status::Invalid.to_syscall_ret(),
     };
     if azos_sched::current_user_pt() != 0
         && !azos_sched::user_range_prepare_write(out_ptr as usize, PORT_EVENT_OUT_BYTES)
     {
-        return Errno::EFAULT.to_syscall_ret();
+        return Status::Fault.to_syscall_ret();
     }
     let waited = azos_ipc::port::port_wait_until_ref(r, tid, deadline_ns, port_now_ns, |until| {
         task_block_killable(port_block_reason(r, until)) == BlockOutcome::Refused
@@ -611,7 +611,7 @@ pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
 const SHM_ACQUIRE_OUT_BYTES: usize = 8;
 
 pub(crate) fn errno_for_memobj_err(e: azos_ipc::memobj::MemObjError) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::CapError;
     use azos_ipc::memobj::MemObjError;
     // Every typed refusal in this file reaches the recorder here — the one
@@ -621,17 +621,17 @@ pub(crate) fn errno_for_memobj_err(e: azos_ipc::memobj::MemObjError) -> i64 {
         note_typed_denial(azos_abi::cap::ty::SHM, c);
     }
     match e {
-        MemObjError::Cap(CapError::Stale | CapError::Revoked) => Errno::ECAPSTALE.to_syscall_ret(),
-        MemObjError::Cap(CapError::WrongKind) => Errno::ECAPKIND.to_syscall_ret(),
-        MemObjError::Cap(CapError::MissingPerms) => Errno::ECAPPERMS.to_syscall_ret(),
-        MemObjError::Cap(CapError::Contained) => Errno::EAGAIN.to_syscall_ret(),
-        MemObjError::Cap(CapError::NoSpace) => Errno::EMFILE.to_syscall_ret(),
-        MemObjError::NoMem => Errno::ENOMEM.to_syscall_ret(),
-        MemObjError::BadArg => Errno::EINVAL.to_syscall_ret(),
-        MemObjError::Closed => Errno::EBADF.to_syscall_ret(),
-        MemObjError::Full => Errno::EMFILE.to_syscall_ret(),
-        MemObjError::Busy => Errno::EBUSY.to_syscall_ret(),
-        MemObjError::Purged => Errno::EPURGED.to_syscall_ret(),
+        MemObjError::Cap(CapError::Stale | CapError::Revoked) => Status::CapStale.to_syscall_ret(),
+        MemObjError::Cap(CapError::WrongKind) => Status::CapKind.to_syscall_ret(),
+        MemObjError::Cap(CapError::MissingPerms) => Status::CapPerms.to_syscall_ret(),
+        MemObjError::Cap(CapError::Contained) => Status::Again.to_syscall_ret(),
+        MemObjError::Cap(CapError::NoSpace) => Status::TableFull.to_syscall_ret(),
+        MemObjError::NoMem => Status::NoMemory.to_syscall_ret(),
+        MemObjError::BadArg => Status::Invalid.to_syscall_ret(),
+        MemObjError::Closed => Status::BadHandle.to_syscall_ret(),
+        MemObjError::Full => Status::TableFull.to_syscall_ret(),
+        MemObjError::Busy => Status::Busy.to_syscall_ret(),
+        MemObjError::Purged => Status::Purged.to_syscall_ret(),
     }
 }
 
@@ -693,12 +693,12 @@ fn decode_shm_create(raw: u64) -> Option<ShmCreate> {
 /// (`azos_abi::syscall_nr::SYS_MO_CREATE`: access mode, kind,
 /// attributes, clone). Allocates a MemObj, charges its frames to the caller's
 /// Domain, and grants a `Cap<Shm>` into the caller's cap-table. Returns the raw
-/// cap handle as `i64` (always > 0) on success, or `-Errno`.
+/// cap handle as `i64` (always > 0) on success, or `-Status`.
 pub fn sys_shm_create_typed(page_count: u64, creation: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::Shm, Cap};
     let Some(c) = decode_shm_create(creation) else {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     };
     // The process owns and holds it, not the thread.
     let tid = azos_sched::current_proc_tid();
@@ -728,27 +728,27 @@ pub fn sys_shm_create_typed(page_count: u64, creation: u64) -> i64 {
 /// `MEMOBJ_ACQUIRE`: a0=cap_handle, a1=out_ptr. Bumps
 /// the region refcount and writes an 8-byte blob (page_count u32 LE,
 /// perms u8, 3-byte pad) to `out_ptr`. Returns `SHM_ACQUIRE_OUT_BYTES`
-/// on success or `-Errno`. The reference is booked to the caller and given
+/// on success or `-Status`. The reference is booked to the caller and given
 /// back, with the caller's others, by `SYS_MO_UNMAP`.
 pub fn sys_shm_acquire_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     use azos_abi::cap::CapHandle;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::Shm, Cap};
     use azos_ipc::memobj::MemPerms;
 
     if out_ptr == 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     // U07-2 (the "plus" site): validated BEFORE `memobj_acquire_cap`, which
     // books a live reference on success. Unlike the queue-based sites above,
     // this one is not lost data on a bad pointer — it is a reference that
-    // stays booked forever after the caller is told `-EFAULT`, since nothing
+    // stays booked forever after the caller is told `Fault`, since nothing
     // downstream of the failed copy releases it. Validating first means the
     // destination is already known-good by the time `memobj_acquire_cap` runs.
     if azos_sched::current_user_pt() != 0
         && !azos_sched::user_range_prepare_write(out_ptr as usize, SHM_ACQUIRE_OUT_BYTES)
     {
-        return Errno::EFAULT.to_syscall_ret();
+        return Status::Fault.to_syscall_ret();
     }
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     // The process owns and holds it, not the thread.
@@ -766,7 +766,7 @@ pub fn sys_shm_acquire_typed(cap_raw: u64, out_ptr: u64) -> i64 {
             };
             if azos_sched::current_user_pt() != 0 {
                 if azos_sched::UserPtr::<[u8; SHM_ACQUIRE_OUT_BYTES]>::new(out_ptr).write(&buf).is_err() {
-                    return Errno::EFAULT.to_syscall_ret();
+                    return Status::Fault.to_syscall_ret();
                 }
             } else {
                 unsafe {
@@ -780,25 +780,25 @@ pub fn sys_shm_acquire_typed(cap_raw: u64, out_ptr: u64) -> i64 {
             SHM_ACQUIRE_OUT_BYTES as i64
         }
         Some(Err(e)) => errno_for_memobj_err(e),
-        None => Errno::EINVAL.to_syscall_ret(),
+        None => Status::Invalid.to_syscall_ret(),
     }
 }
 
 /// `MEMOBJ_END_DROP`: a0=cap (`Cap<Shm>`, `READ`), a1=the ends to give up
 /// (`azos_abi::invoke::SHM_END_READ`, `SHM_END_WRITE`). The caller's hold on
 /// those ends of a POSIX pipe region is dropped; the last holder of an end
-/// wakes its peers (`azos_ipc::memobj::memobj_pipe_drop`). `-EINVAL` for no
+/// wakes its peers (`azos_ipc::memobj::memobj_pipe_drop`). `Invalid` for no
 /// end, an unknown bit, or an end the caller does not hold.
 pub fn sys_shm_end_drop_typed(cap_raw: u64, ends: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::Shm, Cap};
 
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_proc_tid();
     use azos_abi::invoke::{SHM_END_READ, SHM_END_WRITE};
     if ends == 0 || ends & !(SHM_END_READ | SHM_END_WRITE) != 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let mut bits = 0u8;
     if ends & SHM_END_READ != 0 {
@@ -817,29 +817,29 @@ pub fn sys_shm_end_drop_typed(cap_raw: u64, ends: u64) -> i64 {
             Err(e) => errno_for_memobj_err(e),
         },
         Some(Err(e)) => errno_for_memobj_err(e.into()),
-        None => Errno::EINVAL.to_syscall_ret(),
+        None => Status::Invalid.to_syscall_ret(),
     }
 }
 
 /// `SYS_MO_MAP`: a0=cap (`Cap<Shm>`), a1=0 to map (or the protect
 /// form, below). Maps the region into the
-/// caller's address space and returns the base address, or `-Errno`.
+/// caller's address space and returns the base address, or `-Status`.
 ///
 /// The typed form of `SYS_IPC_MAP`, on the packed reference the
 /// capability stores: the same sequence, and the mapping is recorded the same
 /// way (one per task and region), so `SYS_MO_UNMAP` finds and removes
 /// it. Mints nothing. Requires `READ`; a writable region also requires `WRITE`,
 /// resolved with `get`, so while containment is armed a writable region answers
-/// `-EAGAIN` and a read-only one maps. The region is mapped with its own access
+/// `Again` and a read-only one maps. The region is mapped with its own access
 /// mode, as 115 maps it; `memobj_create_cap` mints `WRITE` exactly for a writable
 /// region.
 ///
 /// In order:
-/// - `-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS` / `-EAGAIN` for the capability;
-/// - `-EINVAL` for a kernel caller, which has no user address space;
-/// - `-EBUSY` when the caller already maps the region;
-/// - `-EBADF` when the region has no room for another holder;
-/// - `-ENOMEM` when the pages could not be mapped or the mapping recorded. The
+/// - `CapStale` / `CapKind` / `CapPerms` / `Again` for the capability;
+/// - `Invalid` for a kernel caller, which has no user address space;
+/// - `Busy` when the caller already maps the region;
+/// - `BadHandle` when the region has no room for another holder;
+/// - `NoMemory` when the pages could not be mapped or the mapping recorded. The
 ///   reference is kept then, as 115 keeps it, and pinned (`memobj_pin_ref`): a
 ///   partial mapping is not reported page by page, and releasing it could free
 ///   frames under live PTEs. `SYS_MO_UNMAP` gives back every other
@@ -850,7 +850,7 @@ pub fn sys_shm_end_drop_typed(cap_raw: u64, ends: u64) -> i64 {
 /// release gives them back together.
 pub fn sys_shm_map_typed(cap_raw: u64, op: u64) -> i64 {
     use azos_abi::cap::CapHandle;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_abi::syscall_nr::{SHM_MAP_OP_PROTECT, SHM_MAP_PROT_WRITE};
     use azos_ipc::cap::{targets::Shm, Cap};
 
@@ -862,7 +862,7 @@ pub fn sys_shm_map_typed(cap_raw: u64, op: u64) -> i64 {
         // names becomes read-only, or writable again within what the map was
         // allowed.
         if op & !(SHM_MAP_OP_PROTECT | SHM_MAP_PROT_WRITE) != 0 || op & SHM_MAP_OP_PROTECT == 0 {
-            return Errno::EINVAL.to_syscall_ret();
+            return Status::Invalid.to_syscall_ret();
         }
         let write = op & SHM_MAP_PROT_WRITE != 0;
         return match azos_ipc::cap_store::with_table(tid, |table| {
@@ -871,17 +871,17 @@ pub fn sys_shm_map_typed(cap_raw: u64, op: u64) -> i64 {
         }) {
             Some(Ok(())) => 0,
             Some(Err(e)) => errno_for_memobj_err(e),
-            None => Errno::EINVAL.to_syscall_ret(),
+            None => Status::Invalid.to_syscall_ret(),
         };
     }
     // `READ` and `MAP` to map at all; the mapping is writable when the object is and the
     // capability holds `WRITE` — an attenuated capability maps read-only
-    // (`memobj_resolve_map`). Containment still answers `-EAGAIN` for a
+    // (`memobj_resolve_map`). Containment still answers `Again` for a
     // writable object, as before.
     match azos_ipc::cap_store::with_table(tid, |table| azos_ipc::memobj::memobj_resolve_map(table, cap, class_op(ty::SHM, CLASS_CTL))) {
         Some(Ok(g)) => map_region_ref(tid, g.r, g.writable, g.writable),
         Some(Err(e)) => errno_for_memobj_err(e),
-        None => Errno::EINVAL.to_syscall_ret(),
+        None => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -913,14 +913,14 @@ pub(crate) fn reap_stale_mappings() {
 /// * with no real-time thread in the group (a `mem = "locked"` Domain alone) the
 ///   map is not on a real-time path and waits for the pages, as an admission
 ///   does; refused (`pin-restore`, site 1) when one cannot come back;
-/// * with one, the map is refused (`EBUSY`, `pin-restore`, site 1) instead of
+/// * with one, the map is refused (`Busy`, `pin-restore`, site 1) instead of
 ///   waiting on the pool or the swap device on its real-time path; the process
 ///   brings the object back first with `MEMOBJ_RESTORE`, in its setup phase.
 ///
 /// Canary `pinned-map-pages-out-canary`: the map goes ahead with the page out.
 /// Canary `pinned-map-rt-restores-canary`: a real-time caller waits too.
 pub(crate) fn admit_pinned_map(tid: u32, r: u32, pages: usize) -> Result<(), i64> {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     if cfg!(feature = "pinned-map-pages-out-canary") || azos_ipc::memobj::memobj_pins_with_pages_away(tid, r) != Ok(true) {
         return Ok(());
     }
@@ -928,7 +928,7 @@ pub(crate) fn admit_pinned_map(tid: u32, r: u32, pages: usize) -> Result<(), i64
     if !realtime || cfg!(feature = "pinned-map-rt-restores-canary") {
         return azos_mm::pager::restore_object(r, pages).map_err(|e| refused_pin_restore(tid, u64::from(r), 1, e));
     }
-    let errno = Errno::EBUSY;
+    let errno = Status::Busy;
     azos_decision::record(azos_decision::Rule::PinRestore, azos_decision::Verdict::Refuse, tid, [u64::from(r), 1, errno.to_syscall_ret().unsigned_abs()]);
     Err(errno.to_syscall_ret())
 }
@@ -950,13 +950,13 @@ pub fn sys_shm_restore_typed(cap_raw: u64) -> i64 {
     let r = match resolved {
         Some(Ok(r)) => r,
         Some(Err(e)) => return errno_for_memobj_err(e.into()),
-        None => return azos_abi::error::Errno::EINVAL.to_syscall_ret(),
+        None => return azos_abi::error::Status::Invalid.to_syscall_ret(),
     };
     // For a process that does not pin memory the next storm takes the pages
     // again: the op would only make another Domain's owner pay for restores.
     // Canary `memobj-restore-op-unpinned-canary`: any caller restores.
     if !cfg!(feature = "memobj-restore-op-unpinned-canary") && !azos_ipc::memobj::memobj_holder_pins(tid) {
-        return azos_abi::error::Errno::EINVAL.to_syscall_ret();
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
     }
     let pages = match azos_ipc::memobj::memobj_acquire_ref(tid, r) {
         Ok((pages, _)) => pages,
@@ -989,8 +989,8 @@ pub(crate) fn restore_before_pinning(tid: u32) -> Result<(), i64> {
 }
 
 fn refused_pin_restore(tid: u32, object: u64, site: u64, e: azos_common::error::KernelError) -> i64 {
-    use azos_abi::error::Errno;
-    let errno = if e == azos_common::error::KernelError::OutOfMemory { Errno::ENOMEM } else { Errno::EBUSY };
+    use azos_abi::error::Status;
+    let errno = if e == azos_common::error::KernelError::OutOfMemory { Status::NoMemory } else { Status::Busy };
     azos_decision::record(azos_decision::Rule::PinRestore, azos_decision::Verdict::Refuse, tid, [object, site, errno.to_syscall_ret().unsigned_abs()]);
     errno.to_syscall_ret()
 }
@@ -1002,16 +1002,16 @@ fn refused_pin_restore(tid: u32, object: u64, site: u64, e: azos_common::error::
 /// most a later `SYS_MPROTECT` of the mapping may give back (what the
 /// authority allowed), `writable` what it is mapped with now.
 pub(crate) fn map_region_ref(tid: u32, r: u32, writable: bool, max_write: bool) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::memobj;
     if azos_sched::current_user_pt() == 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     reap_stale_mappings();
     let _mm = azos_sched::group::mm_lock();
     match memobj::memobj_has_mapping_ref(tid, r) {
         Ok(false) => {}
-        Ok(true) => return Errno::EBUSY.to_syscall_ret(),
+        Ok(true) => return Status::Busy.to_syscall_ret(),
         Err(e) => return errno_for_memobj_err(e),
     }
     let page_count = match memobj::memobj_acquire_ref(tid, r) {
@@ -1025,7 +1025,7 @@ pub(crate) fn map_region_ref(tid: u32, r: u32, writable: bool, max_write: bool) 
 /// mapping, record it, map the object's frames and book it. The address
 /// space's layout lock is held.
 fn map_acquired(tid: u32, r: u32, page_count: usize, writable: bool, max_write: bool) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::memobj::{self, MapAccess, MAX_MEMOBJ_PAGES};
     let desc = match memobj::memobj_describe_ref(r) {
         Ok(d) => d,
@@ -1055,7 +1055,7 @@ fn map_acquired(tid: u32, r: u32, page_count: usize, writable: bool, max_write: 
         // No leaf was made: nothing the reference has to outlive.
         memobj::memobj_unmap_end_ref(tid, r);
         let _ = memobj::memobj_release_ref(tid, r);
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     };
     let span = page_count * azos_arch::PAGE_SIZE;
     let placed = crate::handlers::mmap_place_shared(space.root(), span)
@@ -1065,21 +1065,21 @@ fn map_acquired(tid: u32, r: u32, page_count: usize, writable: bool, max_write: 
         // No leaf was made: nothing the reference has to outlive.
         memobj::memobj_unmap_end_ref(tid, r);
         let _ = memobj::memobj_release_ref(tid, r);
-        return Errno::ENOMEM.to_syscall_ret();
+        return Status::NoMemory.to_syscall_ret();
     };
     if !azos_sched::process::shm_map_at(va, &pages[..page_count], writable) {
         // Canary `shm-partial-map-kept-canary`: the pages done stay, named by
         // no booking, and the reference is pinned for them.
         if cfg!(feature = "shm-partial-map-kept-canary") {
             memobj::memobj_map_abandon_ref(tid, r);
-            return Errno::ENOMEM.to_syscall_ret();
+            return Status::NoMemory.to_syscall_ret();
         }
         // The pages done go with the record, shot down, so the reference need
         // not be kept for them.
         let _ = azos_mm::pager::release_range(space, va, va + span);
         memobj::memobj_unmap_end_ref(tid, r);
         let _ = memobj::memobj_release_ref(tid, r);
-        return Errno::ENOMEM.to_syscall_ret();
+        return Status::NoMemory.to_syscall_ret();
     }
     let access = MapAccess { write: writable, max_write: max_write && writable };
     match memobj::memobj_map_commit_ref(tid, r, space, va, page_count, access) {
@@ -1093,7 +1093,7 @@ fn map_acquired(tid: u32, r: u32, page_count: usize, writable: bool, max_write: 
             let _ = azos_mm::pager::release_range(space, va, va + span);
             memobj::memobj_unmap_end_ref(tid, r);
             let _ = memobj::memobj_release_ref(tid, r);
-            Errno::EBADF.to_syscall_ret()
+            Status::BadHandle.to_syscall_ret()
         }
     }
 }
@@ -1108,12 +1108,12 @@ fn map_acquired(tid: u32, r: u32, page_count: usize, writable: bool, max_write: 
 /// references and the call revokes it, so a reference left behind could not be
 /// named again before the task's exit. The one exception is a reference a
 /// failed 574 pinned, which may guard a partial mapping: it stays until exit.
-/// A task that holds no reference answers `-EBADF`, and loses the capability.
+/// A task that holds no reference answers `BadHandle`, and loses the capability.
 ///
 /// **The mapping goes first**, the order `SYS_IPC_UNSHARE` enforces: a
 /// reference is never dropped while the dropper still has PTEs into the region.
 /// Before handles were generation-stamped this call unmapped nothing, so a task that had mapped
-/// the region (`SYS_MO_MAP`) was refused with `-EBADF` and lost its
+/// the region (`SYS_MO_MAP`) was refused with `BadHandle` and lost its
 /// capability anyway. The record is taken in one hold of the caller's table
 /// (the capability resolved with `READ`, the record cleared under the region
 /// lock inside it), the pages are unmapped after that hold and their window
@@ -1124,7 +1124,7 @@ fn map_acquired(tid: u32, r: u32, page_count: usize, writable: bool, max_write: 
 /// release.
 pub fn sys_shm_release_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::Shm, Cap};
 
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
@@ -1158,7 +1158,7 @@ pub fn sys_shm_release_typed(cap_raw: u64) -> i64 {
     match result {
         Some(Ok(())) => 0,
         Some(Err(e)) => errno_for_memobj_err(e),
-        None => Errno::EINVAL.to_syscall_ret(),
+        None => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -1168,7 +1168,7 @@ pub fn sys_shm_release_typed(cap_raw: u64) -> i64 {
 const IORING_PHYS_OUT_BYTES: usize = 8;
 
 pub(crate) fn errno_for_ioring_err(e: azos_ipc::io_ring::IoRingCapError) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::CapError;
     use azos_ipc::io_ring::IoRingCapError;
     // Every typed refusal in this file reaches the recorder here — the one
@@ -1178,20 +1178,20 @@ pub(crate) fn errno_for_ioring_err(e: azos_ipc::io_ring::IoRingCapError) -> i64 
         note_typed_denial(azos_abi::cap::ty::IORING, c);
     }
     match e {
-        IoRingCapError::Cap(CapError::Stale | CapError::Revoked) => Errno::ECAPSTALE.to_syscall_ret(),
-        IoRingCapError::Cap(CapError::WrongKind) => Errno::ECAPKIND.to_syscall_ret(),
-        IoRingCapError::Cap(CapError::MissingPerms) => Errno::ECAPPERMS.to_syscall_ret(),
-        IoRingCapError::Cap(CapError::Contained) => Errno::EAGAIN.to_syscall_ret(),
-        IoRingCapError::Cap(CapError::NoSpace) => Errno::EMFILE.to_syscall_ret(),
-        IoRingCapError::NoMem => Errno::ENOMEM.to_syscall_ret(),
-        IoRingCapError::Closed => Errno::EBADF.to_syscall_ret(),
-        IoRingCapError::Full => Errno::EMFILE.to_syscall_ret(),
-        // SubmitError reuses EIO (the underlying integer status is
+        IoRingCapError::Cap(CapError::Stale | CapError::Revoked) => Status::CapStale.to_syscall_ret(),
+        IoRingCapError::Cap(CapError::WrongKind) => Status::CapKind.to_syscall_ret(),
+        IoRingCapError::Cap(CapError::MissingPerms) => Status::CapPerms.to_syscall_ret(),
+        IoRingCapError::Cap(CapError::Contained) => Status::Again.to_syscall_ret(),
+        IoRingCapError::Cap(CapError::NoSpace) => Status::TableFull.to_syscall_ret(),
+        IoRingCapError::NoMem => Status::NoMemory.to_syscall_ret(),
+        IoRingCapError::Closed => Status::BadHandle.to_syscall_ret(),
+        IoRingCapError::Full => Status::TableFull.to_syscall_ret(),
+        // SubmitError reuses Io (the underlying integer status is
         // not surfaced through errno; userspace polls the CQ for
         // per-op results in the same way as legacy io_ring_submit).
-        IoRingCapError::SubmitError(_) => Errno::EIO.to_syscall_ret(),
+        IoRingCapError::SubmitError(_) => Status::Io.to_syscall_ret(),
         // Nothing ran: drain the CQ and submit again.
-        IoRingCapError::CqFull => Errno::EBUSY.to_syscall_ret(),
+        IoRingCapError::CqFull => Status::Busy.to_syscall_ret(),
     }
 }
 
@@ -1219,7 +1219,7 @@ fn ioring_create_rollback(
 
 /// `SYS_RING_SETUP`: a0=out_ptr. Allocates a ring, grants a
 /// `Cap<IoRing>` into the caller's cap-table and writes one `u64 LE` to
-/// `out_ptr`. Returns the raw cap handle (`i64` > 0) on success, or `-Errno`.
+/// `out_ptr`. Returns the raw cap handle (`i64` > 0) on success, or `-Status`.
 ///
 /// **Ring 3 receives the user virtual address of the ring page**, mapped into
 /// its own address space user RW and never executable, as a physical range
@@ -1232,8 +1232,8 @@ fn ioring_create_rollback(
 /// the child the range, so a child never shares the page; the address its
 /// runtime still holds lies above the child's mmap cursor, and nothing the
 /// child maps lands there. The ring keeps its address across an `exec`, and its
-/// destroy then releases nothing of the new image's. `-ENOMEM`
-/// when the page cannot be mapped, `-EFAULT` when the address cannot be
+/// destroy then releases nothing of the new image's. `NoMemory`
+/// when the page cannot be mapped, `Fault` when the address cannot be
 /// written; either way the ring and its capability are undone.
 ///
 /// A kernel caller receives the physical address, as before.
@@ -1243,9 +1243,9 @@ fn ioring_create_rollback(
 /// one, and leaks the PMM layout. Until the page was mapped ring 3 received
 /// zero here.
 pub fn sys_ioring_create_typed(out_ptr: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     if out_ptr == 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     // The process owns and holds it, not the thread.
     let tid = azos_sched::current_proc_tid();
@@ -1262,31 +1262,31 @@ pub fn sys_ioring_create_typed(out_ptr: u64) -> i64 {
     }
     let grant = crate::phys_map::Grant { pa: phys_addr as usize, pages: 1, write: true, mem: azos_arch_api::MemType::WB };
     let Some(va) = crate::phys_map::map_user(&grant) else {
-        return ioring_create_rollback(tid, cap, r, Errno::ENOMEM.to_syscall_ret());
+        return ioring_create_rollback(tid, cap, r, Status::NoMemory.to_syscall_ret());
     };
     if azos_ipc::io_ring::io_ring_record_user_va(r, tid, va).is_err() {
         // Unreachable for a ring this call created: nothing else can destroy
         // it or record a mapping for it. The PTE is removed here because the
         // rollback's destroy does not know of an unrecorded one.
         unmap_ring_page(va, phys_addr as usize);
-        return ioring_create_rollback(tid, cap, r, Errno::ENOMEM.to_syscall_ret());
+        return ioring_create_rollback(tid, cap, r, Status::NoMemory.to_syscall_ret());
     }
     let buf = (va as u64).to_le_bytes();
     if azos_sched::UserSlice::<u8>::new(out_ptr, IORING_PHYS_OUT_BYTES).write_from(&buf[..IORING_PHYS_OUT_BYTES]).is_err() {
-        return ioring_create_rollback(tid, cap, r, Errno::EFAULT.to_syscall_ret());
+        return ioring_create_rollback(tid, cap, r, Status::Fault.to_syscall_ret());
     }
     cap.raw().as_raw() as i64
 }
 
 /// `SYS_RING_ENTER`: a0=cap_handle. Executes the pending SQEs
 /// through the kernel's op table and returns how many completed
-/// (≥ 0), `-EBUSY` when an entry was pending and the CQ had no room for its
-/// completion (nothing ran), or `-Errno` for the capability. A refused entry
+/// (≥ 0), `Busy` when an entry was pending and the CQ had no room for its
+/// completion (nothing ran), or `-Status` for the capability. A refused entry
 /// completes: its CQE carries `io_ring::CQE_F_REFUSED` and the errno, and the
 /// submit still counts it.
 ///
 /// **The capability is resolved without the containment step; containment is
-/// per entry.** Resolving through `get` refused the whole submit with `-EAGAIN`
+/// per entry.** Resolving through `get` refused the whole submit with `Again`
 /// while contained, so a batch of sensor reads stopped with the writes. Each
 /// write entry is refused in `io_ring::dispatch_sqe` instead, with the typed
 /// call's code in its completion, and reads keep running.
@@ -1309,7 +1309,7 @@ pub fn sys_ioring_create_typed(out_ptr: u64) -> i64 {
 /// generation under the ring table's lock — runs with none.
 pub fn sys_ioring_submit_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::IoRing, Cap};
     use azos_ipc::io_ring::IoRingCapError;
 
@@ -1321,7 +1321,7 @@ pub fn sys_ioring_submit_typed(cap_raw: u64) -> i64 {
     }) {
         Some(Ok(r)) => r,
         Some(Err(e)) => return errno_for_ioring_err(IoRingCapError::Cap(e)),
-        None => return Errno::EINVAL.to_syscall_ret(),
+        None => return Status::Invalid.to_syscall_ret(),
     };
     // `tid` — the task that actually resolved `cap` through its OWN table
     // above, not the ring's creator — closes the moved-ring hole: a `Cap<IoRing>`
@@ -1339,7 +1339,7 @@ pub fn sys_ioring_submit_typed(cap_raw: u64) -> i64 {
 /// the caller, frees the ring + its backing page **and revokes the cap**
 /// (W3-F5) — see `io_ring::io_ring_destroy_cap` for why leaving it live let a
 /// stale cap drive the next task that received the recycled ring id. Returns
-/// `EBADF` if a submit pass is in flight on the ring (retry), or if the page is
+/// `BadHandle` if a submit pass is in flight on the ring (retry), or if the page is
 /// mapped and the caller is not the ring's owner.
 ///
 /// Resolved without containment, as a release.
@@ -1351,7 +1351,7 @@ pub fn sys_ioring_submit_typed(cap_raw: u64) -> i64 {
 /// a different capability.
 pub fn sys_ioring_destroy_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::IoRing, Cap};
     use azos_ipc::io_ring::IoRingCapError;
 
@@ -1363,7 +1363,7 @@ pub fn sys_ioring_destroy_typed(cap_raw: u64) -> i64 {
     }) {
         Some(Ok(r)) => r,
         Some(Err(e)) => return errno_for_ioring_err(IoRingCapError::Cap(e)),
-        None => return Errno::EINVAL.to_syscall_ret(),
+        None => return Status::Invalid.to_syscall_ret(),
     };
     if let Err(e) = azos_ipc::io_ring::io_ring_destroy_mapped_ref(r, tid, unmap_ring_page) {
         return errno_for_ioring_err(e);

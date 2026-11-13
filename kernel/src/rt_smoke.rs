@@ -36,7 +36,7 @@
 //!   `IRQ_THREAD_BUDGET_PCT` in the band, 10 % by default): a band
 //!   reservation of 60 % (6/10 ms) fits; a second that fills the rest of the
 //!   hart (40 % on an empty hart, 30 % beside the default IRQ thread) fits
-//!   the hart but not the band cap (95 %) and is REFUSED with `EBUSY` and a
+//!   the hart but not the band cap (95 %) and is REFUSED with `Busy` and a
 //!   `[SCHED-RT] admission REFUSED` line; a non-band one (level 20) of 10 %
 //!   with a 100 ms deadline fits; one of 35 % does not fit the hart; one of
 //!   10 % with a 10 ms deadline fits too (80 % in all, plus what the hart

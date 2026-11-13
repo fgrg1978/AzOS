@@ -88,7 +88,7 @@ syscall table and the `SYS_INVOKE` op tables are described in
 | `syscall_nr` | The native syscall table |
 | `invoke` | `SYS_INVOKE`: one call for every operation on an object a task holds a handle to |
 | `cap` | The capability handle wire format (`CapHandle`, `CapKind`, `CapPerms`) |
-| `error` | Error codes (`Errno`) |
+| `error` | The native result codes (`Status`) |
 | `types` | Frozen `#[repr(C)]` types |
 | `ipc_msg` | The message descriptor of the v2 call (`MsgDesc`, `CapDesc`) |
 | `io_ring` | The io_ring page as ring 3 sees it: offsets, sizes, opcodes, flags |

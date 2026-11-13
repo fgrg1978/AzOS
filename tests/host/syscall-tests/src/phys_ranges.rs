@@ -93,7 +93,7 @@ fn a_task_cannot_unmap_a_physical_range() {
     let pt = space();
     let pa = owner_page();
     let va = lend(pa, true, MemType::WB).expect("lent");
-    assert_eq!(sys_munmap(va as u64, PAGE_SIZE as u64), azos_abi::error::Errno::EINVAL.to_syscall_ret(), "munmap took a physical range");
+    assert_eq!(sys_munmap(va as u64, PAGE_SIZE as u64), azos_abi::error::Status::Invalid.to_syscall_ret(), "munmap took a physical range");
     assert_eq!(azos_mm::vmm::translate(pt, va), Some(pa), "the leaf went");
     assert!(azos_mm::pager::has_phys(azos_sched::shim_space(pt), va, va + PAGE_SIZE), "the record went");
     azos_sched::shim_end_space(pt);
@@ -107,7 +107,7 @@ fn a_task_cannot_reprotect_a_physical_range() {
     let pt = space();
     let pa = owner_page();
     let va = lend(pa, true, MemType::WB).expect("lent");
-    assert_eq!(sys_mprotect(va as u64, PAGE_SIZE as u64, 1), azos_abi::error::Errno::EINVAL.to_syscall_ret(), "mprotect changed a physical range");
+    assert_eq!(sys_mprotect(va as u64, PAGE_SIZE as u64, 1), azos_abi::error::Status::Invalid.to_syscall_ret(), "mprotect changed a physical range");
     assert!(azos_mm::vmm::translate_user(pt, va, true).is_some(), "the range lost its write permission");
     azos_sched::shim_end_space(pt);
     azos_sched::set_current_user_pt(0);

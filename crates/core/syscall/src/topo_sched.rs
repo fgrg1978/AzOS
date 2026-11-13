@@ -164,7 +164,7 @@ pub fn row_reservation(name: &[u8]) -> Option<azos_sched::rt::Reservation> {
 }
 
 /// [`azos_topology::BandEntry`] of the row named `name`, `None` with no
-/// topology or no such row. `NotLocked` is refused at spawn (`EACCES`) and
+/// topology or no such row. `NotLocked` is refused at spawn (`Denied`) and
 /// keeps the autorun program at the ring-3 floor; topology admission refuses
 /// it first, so with an installed topology it is defence in depth.
 pub fn row_band_entry(name: &[u8]) -> Option<azos_topology::BandEntry> {

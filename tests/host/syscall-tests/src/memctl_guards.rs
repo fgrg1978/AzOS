@@ -126,18 +126,18 @@ fn only_the_owner_of_a_volatile_object_may_toggle_it() {
 }
 
 /// **The map of a purged object says so.** `SYS_MO_MAP` on the capability of an
-/// object reclaim took answers `-EPURGED`, not the bare refusals a map without
+/// object reclaim took answers `Purged`, not the bare refusals a map without
 /// frames used to fall into; an object still whole is not refused for it.
 /// **Canary:** drop the `Purged` arm of `errno_for_memobj_err`: this fails to
-/// compile; map it to `EBADF`: the assertion is red.
+/// compile; map it to `BadHandle`: the assertion is red.
 #[test]
 fn the_map_of_a_purged_object_answers_epurged() {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     let _g = serial();
     let _t = setup();
     let (cap, _) = object(true);
     let s = &mut server(OWNER, CapPerms::WRITE);
     assert_eq!(s.set_volatile(wire(cap)), Out::ok(false));
     assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 1);
-    assert_eq!(crate::ipc_handlers::sys_shm_map_typed(u64::from(cap.raw().0), 0), Errno::EPURGED.to_syscall_ret());
+    assert_eq!(crate::ipc_handlers::sys_shm_map_typed(u64::from(cap.raw().0), 0), Status::Purged.to_syscall_ret());
 }

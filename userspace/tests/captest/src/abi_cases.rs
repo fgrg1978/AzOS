@@ -15,7 +15,7 @@
 //! with the kernel that declares it.
 
 use azos_abi::cap::{ty, CapHandle};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 
 /// What a kernel's ring-3 test provides: the ABI operations the cases use,
 /// each returning the result register, and the report of a result.
@@ -34,7 +34,7 @@ pub trait Env {
     fn report(&mut self, name: &[u8], ok: bool, rc: isize);
 }
 
-fn errno(e: Errno) -> isize {
+fn errno(e: Status) -> isize {
     -(e as isize)
 }
 
@@ -50,16 +50,16 @@ pub fn run(env: &mut impl Env) {
     // Handles: a handle that names no live slot is stale, whatever else it
     // says; closing is itself checked.
     let rc = env.close_typed(0);
-    env.report(b"abi: close_typed(CAP_NULL) -> -ECAPSTALE", rc == errno(Errno::ECAPSTALE), rc);
+    env.report(b"abi: close_typed(CAP_NULL) -> -ECAPSTALE", rc == errno(Status::CapStale), rc);
     let rc = env.close_typed(forged());
-    env.report(b"abi: close_typed(forged handle) -> -ECAPSTALE", rc == errno(Errno::ECAPSTALE), rc);
+    env.report(b"abi: close_typed(forged handle) -> -ECAPSTALE", rc == errno(Status::CapStale), rc);
 
     // Lookup: the caller's own table only, so a kind it was never granted
     // finds nothing, and a kind number the ABI does not define is invalid.
     let rc = env.cap_lookup(ty::TRACE.raw() as usize, 0x0DEA_D000);
-    env.report(b"abi: cap_lookup(never granted) -> -ENOENT", rc == errno(Errno::ENOENT), rc);
+    env.report(b"abi: cap_lookup(never granted) -> -ENOENT", rc == errno(Status::NotFound), rc);
     let rc = env.cap_lookup(250, 0);
-    env.report(b"abi: cap_lookup(undefined kind) -> -EINVAL", rc == errno(Errno::EINVAL), rc);
+    env.report(b"abi: cap_lookup(undefined kind) -> -EINVAL", rc == errno(Status::Invalid), rc);
 
     // IPC: a call through a capability that does not resolve reaches no one,
     // and the answer does not say why (one code for every reason).

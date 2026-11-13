@@ -60,8 +60,8 @@
 //! [`FLAGS_USER_MASK`] come from the frame: a frame can change neither the
 //! privilege level nor the interrupt mask. The call does not return to its
 //! caller; it fails (with the thread still in runtime mode) only for a frame
-//! that cannot be read (`-EFAULT`) or a thread with no registered entry
-//! (`-EINVAL`).
+//! that cannot be read (`Fault`) or a thread with no registered entry
+//! (`Invalid`).
 //!
 //! The floating-point and vector state, and the thread pointer, are not part
 //! of the frame: they stay in the hardware and in the scheduler's per-thread

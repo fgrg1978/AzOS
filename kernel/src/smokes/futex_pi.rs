@@ -290,9 +290,9 @@ azos_ktest::ktest_late! {
 // `futex_requeue_pi_hands_the_mutex_over`: a fair task holds a PI word
 // while two RT tasks wait on a condition word as requeue-PI waiters bound
 // for it (Linux semantics, the condition variable of a PI mutex). A plain
-// FUTEX_WAKE or FUTEX_REQUEUE that would reach them answers EINVAL taking
+// FUTEX_WAKE or FUTEX_REQUEUE that would reach them answers Invalid taking
 // neither (as Linux), and a CMP_REQUEUE_PI with the
-// wrong cmpval answers EAGAIN. Then CMP_REQUEUE_PI (nr_requeue INT_MAX)
+// wrong cmpval answers Again. Then CMP_REQUEUE_PI (nr_requeue INT_MAX)
 // takes both (returns 2) and enqueues them on the PI word's graph object
 // by proxy (Linux rt_mutex_start_proxy_lock): both
 // stay asleep, unwoken, and the fair owner runs boosted to their priority
@@ -301,7 +301,7 @@ azos_ktest::ktest_late! {
 // never both inside at once, the word ends free and the owner loses the
 // boost. Ok at once with FUTEX_PI n. Canaries:
 // `canary=futex-requeue-pi-plain` (the requeue wakes both as plain wakes,
-// they return EAGAIN) and `canary=futex-requeue-pi-no-proxy` (they wake
+// they return Again) and `canary=futex-requeue-pi-no-proxy` (they wake
 // requeued and lock the word themselves, nobody is proxied): `not ok`.
 
 const RQ_COND_KEY: Key = Key::Shared { obj: 0xF17E_0012, offset: 0 };

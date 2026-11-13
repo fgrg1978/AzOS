@@ -1129,7 +1129,7 @@ pub mod targets {
 ///
 /// The word is the wire [`CapHandle`], so `Option<Cap<T>>` is one word with
 /// [`CAP_NULL`] as its `None`. Rights are the slot's, not the type's: an op
-/// that needs a right the slot lacks answers `ECAPPERMS`. A handle the kernel
+/// that needs a right the slot lacks answers `CapPerms`. A handle the kernel
 /// consumes (a spawn's move list, a destroy that revokes) leaves through
 /// [`into_raw`](Self::into_raw).
 #[must_use = "a dropped handle is closed; pass it on or keep it"]
@@ -1154,8 +1154,8 @@ impl<T: CapTarget> Cap<T> {
     /// # Safety
     ///
     /// `w` is not zero. A word of another type is not unsound (the kernel
-    /// checks type and generation on every use and answers `ECAPKIND` or
-    /// `ECAPSTALE`), but the `Cap` then closes a slot it does not stand for.
+    /// checks type and generation on every use and answers `CapKind` or
+    /// `CapStale`), but the `Cap` then closes a slot it does not stand for.
     #[inline(always)]
     #[allow(unsafe_code)]
     pub const unsafe fn from_raw_unchecked(w: u32) -> Self {

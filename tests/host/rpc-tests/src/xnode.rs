@@ -299,7 +299,7 @@ fn a_request_for_a_closed_endpoint_withdraws_the_export() {
 /// **A derive the kernel refuses as stale withdraws the export too**: the
 /// endpoint handle is held but its capability lapsed (revoked from above).
 /// **Canary.** Treat every derive failure alike in `warrant`: a transient
-/// `EPERM` withdraws too, and the second half goes red.
+/// `Refused` withdraws too, and the second half goes red.
 #[test]
 fn a_stale_endpoint_capability_withdraws_the_export() {
     let w = up();
@@ -308,7 +308,7 @@ fn a_stale_endpoint_capability_withdraws_the_export() {
         let mut st = w.b.st.borrow_mut();
         let root = st.eps[&PROBE_INDEX];
         let Some(Obj::Ep { expiry, .. }) = st.objs.get_mut(&root) else { panic!() };
-        *expiry = 1; // lapsed: the derive answers ECAPSTALE
+        *expiry = 1; // lapsed: the derive answers CapStale
     }
     assert_eq!(probe(&w).read(4), Err(IdlError::Refused));
     w.borrow_mut().pump();
@@ -325,7 +325,7 @@ fn a_stale_endpoint_capability_withdraws_the_export() {
         let mut st = w.b.st.borrow_mut();
         let root = st.eps[&PROBE_INDEX];
         let Some(Obj::Ep { rights, .. }) = st.objs.get_mut(&root) else { panic!() };
-        *rights = azos_abi::cap::CapPerms::WRITE.bits() as u16; // no DUP: EPERM
+        *rights = azos_abi::cap::CapPerms::WRITE.bits() as u16; // no DUP: Refused
     }
     assert_eq!(probe(&w).read(4), Err(IdlError::Refused));
     assert_eq!(w.borrow().sent(B, Kind::Revoke), 0);

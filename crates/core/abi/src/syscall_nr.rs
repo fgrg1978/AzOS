@@ -232,15 +232,15 @@ pub const SYSCALL_ABI_CANARY_A1: u64 = 0x0CA1_1EE5;
 ///
 ///   * [`CAP_INFO_LOOKUP`]: the caller's handle for the capability of type
 ///     `a2` (a `CapType` raw value) that names resource `a3` (for a kernel-hosted
-///     `Endpoint`: `host_key << 32 | badge`); `-ENOENT` if it holds none,
-///     `-EINVAL` for a type that does not exist.
+///     `Endpoint`: `host_key << 32 | badge`); `NotFound` if it holds none,
+///     `Invalid` for a type that does not exist.
 ///   * [`CAP_INFO_TREE`]: the caller's handle for the directory tree
 ///     (`ty::FILE`, a tree resource) that covers the NUL-terminated absolute
-///     path at `a2`; `-ENOENT` if it holds none.
+///     path at `a2`; `NotFound` if it holds none.
 ///   * [`CAP_INFO_QUERY`]: of the handle `a0`: the type raw value in bits 0..8 and
 ///     the rights (`CapPerms`, six bits) in bits 8..14 of the result; the badge in `a1` and the
 ///     expiry (absolute ns on the MONO clock, 0 none) in `a2` of the reply.
-///     `-ECAPSTALE` for a handle the caller does not hold.
+///     `CapStale` for a handle the caller does not hold.
 ///
 /// Foundational case 1 (authority: the handle table is kernel state).
 pub const SYS_CAP_INFO: u64 = 1;
@@ -252,7 +252,7 @@ pub const SYS_CAP_INFO: u64 = 1;
 /// the handle (a DUP over IPC, a spawn's share) stays alive in its holder's
 /// table and keeps its mappings; [`SYS_CAP_REVOKE`] is what takes copies back.
 /// A handle of a type with nothing to release is just deleted. A second close
-/// of one handle is `-ECAPSTALE`. The one call that ends a handle's life.
+/// of one handle is `CapStale`. The one call that ends a handle's life.
 ///
 /// Foundational case 1 (authority: a handle's life ends only by its holder).
 pub const SYS_CAP_CLOSE: u64 = 2;
@@ -290,9 +290,9 @@ pub const CAP_INFO_QUERY: u64 = 2;
 /// [`SYS_CAP_INFO`] query: the caller's capability on the endpoint NAMED
 /// `endpoint.<name>`, `a0` the name's address, `a2` its length (1 to 24
 /// bytes), `a3` the rights it must hold (bits 0..8) and must not (bits
-/// 8..16). Returns the lowest-slot such handle; `-ENOENT` when the caller's
-/// topology row grants no such right; `-ECAPSTALE` when the row grants one
-/// and the caller holds none (it fails closed on that); `-EINVAL`, `-EFAULT`.
+/// 8..16). Returns the lowest-slot such handle; `NotFound` when the caller's
+/// topology row grants no such right; `CapStale` when the row grants one
+/// and the caller holds none (it fails closed on that); `Invalid`, `Fault`.
 /// Told apart by the endpoint, not by its rights or the row's order.
 pub const CAP_INFO_ENDPOINT: u64 = 3;
 
@@ -315,12 +315,12 @@ pub const CAP_INFO_ENDPOINT: u64 = 3;
 /// holds with `TRANSFER` (and without `READ`), its badge one a server derived
 /// (never one the kernel stamped at seeding), into the child with the call
 /// right alone, after every other entry, the badge and the place in the warrant tree kept, into a row
-/// whose `receives` list names the endpoint (otherwise `-EACCES`, or the entry
+/// whose `receives` list names the endpoint (otherwise `Denied`, or the entry
 /// is skipped when `MOVE_F_OFFER` is set); `SPAWN_F_DIE_WITH_PARENT`. Returns the
-/// child's TID, or `-EACCES` (no profile, no row, no launch grant, a required
+/// child's TID, or `Denied` (no profile, no row, no launch grant, a required
 /// endpoint the row does not receive),
-/// `-ECAPKIND`, `-ECAPPERMS`, `-ECAPSTALE`, `-EMFILE`, `-EINVAL` (version,
-/// limits, unknown flag), `-EFAULT`, `-1` for an unreadable path. Nothing moves
+/// `CapKind`, `CapPerms`, `CapStale`, `TableFull`, `Invalid` (version,
+/// limits, unknown flag), `Fault`, `-1` for an unreadable path. Nothing moves
 /// unless the child is released: a spawn refused after the moves puts the
 /// descriptors back and destroys a handed endpoint copy (its server lends
 /// another).
@@ -342,7 +342,7 @@ pub const SYS_SPAWN_EX: u64 = 5;
 /// registers at the call except the stack pointer, the thread pointer and
 /// the first argument register, which is 0: the entry sees `(0, stack, arg,
 /// ctid, tls)` in its first five argument registers. Returns the new TID,
-/// `-EAGAIN` (a group already has `GROUP_THREADS_MAX` = 16 live threads,
+/// `Again` (a group already has `GROUP_THREADS_MAX` = 16 live threads,
 /// [`GROUPS_MAX`] = 8 multi-thread processes exist, the task pool is full,
 /// or the process is ending), `-1` for a caller with no user address space
 /// or a zero stack.
@@ -372,10 +372,10 @@ pub const SYS_EXIT: u64 = 8;
 /// `a2 = signo` (1..=31), `a3 = flags` (`KILL_SUBTREE`). Tell every task of
 /// that Domain to stop (with `KILL_SUBTREE`, of every Domain beneath it too).
 /// Holding the handle is the whole authority: no ancestry is looked at. A word
-/// that is no live handle of the caller is `-ECAPSTALE`, a handle without
-/// `WRITE` `-ECAPPERMS`, the caller's own Domain `-EINVAL`, a Domain with no
-/// task to stop `-ESRCH`, and a build without Kconfig `DOMAIN_CAP` `-ENOSYS`.
-/// A request wakes the targets' interruptible waits with `-EINTR`; force also
+/// that is no live handle of the caller is `CapStale`, a handle without
+/// `WRITE` `CapPerms`, the caller's own Domain `Invalid`, a Domain with no
+/// task to stop `NoTask`, and a build without Kconfig `DOMAIN_CAP` `Unsupported`.
+/// A request wakes the targets' interruptible waits with `Interrupted`; force also
 /// ends each at its next return to user mode (or at that wake) with exit code
 /// `128 + signo`, by the path a user-mode fault takes, never inside a
 /// syscall. Returns how many tasks were signalled (at least 1).
@@ -458,7 +458,7 @@ pub const SYS_YIELD: u64 = 11;
 pub const SYS_SLEEP_UNTIL: u64 = 12;
 
 /// `SYS_SCHEDCTL` (N6b) — `a0` = target tid (0 = the caller; another task is
-/// refused with `-EPERM` for now), `a1` = class ([`SCHEDCTL_CLASS_FAIR`],
+/// refused with `Refused` for now), `a1` = class ([`SCHEDCTL_CLASS_FAIR`],
 /// [`SCHEDCTL_CLASS_RT`] or [`SCHEDCTL_CLASS_DL`], the `azos_sched::sc::Class`
 /// numbers), `a2` = base priority (fair: `RT_PRIORITY_THRESHOLD..IDLE`;
 /// RT and DL: a band level, `< RT_PRIORITY_THRESHOLD`), `a3` = DL runtime
@@ -466,13 +466,13 @@ pub const SYS_SLEEP_UNTIL: u64 = 12;
 /// period), `a5` = a `time` endpoint capability (`endpoint = "time"`). RT and DL need
 /// the warrant with `WRITE`, checked FIRST; a refusal is recorded
 /// (`SAFETY_CAP_DENIED_TYPED`), so a task cannot promote itself. Fair needs
-/// none, but cannot leave the band or a reservation (`-EBUSY`). Returns 0,
-/// `-EINVAL` (unknown class, a priority outside the class's range, zero
-/// or malformed DL times), `-EPERM`, `-EBUSY` (DL on a task that already
-/// holds a reservation, or fair from RT/DL), `-ENOSYS` (the class is
-/// compiled out), admission's refusal (`Refusal::errno`: `-EBUSY` no room,
-/// `-EACCES` the Domain's `rt_time` envelope row holds it), or the
-/// capability's `-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS`.
+/// none, but cannot leave the band or a reservation (`Busy`). Returns 0,
+/// `Invalid` (unknown class, a priority outside the class's range, zero
+/// or malformed DL times), `Refused`, `Busy` (DL on a task that already
+/// holds a reservation, or fair from RT/DL), `Unsupported` (the class is
+/// compiled out), admission's refusal (`Refusal::errno`: `Busy` no room,
+/// `Denied` the Domain's `rt_time` envelope row holds it), or the
+/// capability's `CapStale` / `CapKind` / `CapPerms`.
 ///
 /// Foundational case 1 (authority: priority, class and affinity of a task).
 pub const SYS_SCHEDCTL: u64 = 13;
@@ -493,7 +493,7 @@ pub const SCHEDCTL_CLASS_FAIR: u64 = 3;
 /// [`SYS_SCHEDCTL`] hint (not a class): `a1` = this, `a2` = the caller's QoS
 /// hint ([`QOS_DEFAULT`]..=[`QOS_BACKGROUND`], 0..=3). Caller only, no warrant
 /// (a hint grants nothing; it only says what the task wants), the class and
-/// priority are untouched. Returns 0, or `-EINVAL` for a level above 3.
+/// priority are untouched. Returns 0, or `Invalid` for a level above 3.
 /// Recorded in the task's scheduling context. The timer heap reads it: a fair
 /// task's timers may fire late by its tier's slack (Kconfig
 /// `QOS_TIMER_TOLERANCE`, `QOS_SLACK_*_US`) and share wake-ups; a real-time
@@ -530,10 +530,10 @@ pub const QOS_BACKGROUND: u32 = 3;
 /// | `24`    | [`SHM_CREATE_CLONE`]: make a copy-on-write snapshot of the object the capability in `63:32` names (`READ`); `a0` must then be 0 or the source's page count |
 /// | `63:32` | the source capability handle when bit 24 is set, else 0            |
 ///
-/// Any other bit set is `-EINVAL`.
+/// Any other bit set is `Invalid`.
 ///
 /// Returns the raw `CapHandle` as `i64` (positive) on success, or
-/// `-Errno` (`ENOMEM`, `EINVAL`, `EMFILE`) on failure. On cap-table
+/// `-Status` (`NoMemory`, `Invalid`, `TableFull`) on failure. On cap-table
 /// exhaustion the region is rolled back so callers never observe a
 /// half-created region. The frames are charged to the caller's Domain.
 ///
@@ -544,16 +544,16 @@ pub const SYS_MO_CREATE: u64 = 14;
 /// a `Cap<Shm>` handle (a region), or 0 (anonymous memory).
 ///
 /// **A region** (`a0` a handle, `a1` 0): maps it with the region's own access
-/// mode and returns the base address, or `-Errno`. Requires `READ` and `MAP`; a
-/// writable region also requires `WRITE`, which containment refuses (`-EAGAIN`). The
+/// mode and returns the base address, or `-Status`. Requires `READ` and `MAP`; a
+/// writable region also requires `WRITE`, which containment refuses (`Again`). The
 /// mapping is recorded, one per task and region, and [`SYS_MO_UNMAP`] removes
-/// it before it gives back the caller's references. In order: `-ECAPSTALE` /
-/// `-ECAPKIND` / `-ECAPPERMS` / `-EAGAIN` for the capability; `-EINVAL` for a
-/// kernel caller; `-EBUSY` when the caller already maps the region; `-EBADF`
-/// when the region has no room for another holder; `-EPURGED` when the region
+/// it before it gives back the caller's references. In order: `CapStale` /
+/// `CapKind` / `CapPerms` / `Again` for the capability; `Invalid` for a
+/// kernel caller; `Busy` when the caller already maps the region; `BadHandle`
+/// when the region has no room for another holder; `Purged` when the region
 /// was created volatile ([`SHM_ATTR_VOLATILE`]) and reclaim took its frames;
-/// `-ENOMEM` when the pages could not be mapped (the reference is kept then,
-/// until the caller exits); `-EBUSY` also when the caller has a real-time thread
+/// `NoMemory` when the pages could not be mapped (the reference is kept then,
+/// until the caller exits); `Busy` also when the caller has a real-time thread
 /// and a page of the swappable region is out (`invoke::MEMOBJ_RESTORE` brings it
 /// back first, in the caller's setup phase).
 /// With [`SHM_MAP_OP_PROTECT`] in `a1`: the protect form.
@@ -563,20 +563,20 @@ pub const SYS_MO_CREATE: u64 = 14;
 /// its mmap area), `a2` the length (capped at
 /// `azos_mm::pager::MAX_MAP_BYTES`), `a3` the protection
 /// (`PROT_READ` 1, `PROT_WRITE` 2, 0 reserves the range and maps nothing;
-/// `PROT_EXEC` is refused with `-EINVAL`: W^X holds for ring 3 by
+/// `PROT_EXEC` is refused with `Invalid`: W^X holds for ring 3 by
 /// construction), `a4` the flags (`MAP_POPULATE`/`MAP_LOCKED` commit now;
 /// [`MMAP_MAP_FIXED_NOREPLACE`] below). Returns the address, or `-1`.
 ///
 /// With [`MMAP_MAP_FIXED_NOREPLACE`], for a Linux task: exactly at `a1` in its
-/// mmap area, or `-EEXIST` over a mapping, `-ENOMEM` outside the area,
-/// `-EINVAL` unaligned. For a native task: exactly at `a1`, inside the module
+/// mmap area, or `Exists` over a mapping, `NoMemory` outside the area,
+/// `Invalid` unaligned. For a native task: exactly at `a1`, inside the module
 /// window of a Linux driver server (Kconfig `LX_MODULE_WINDOW_*`), for a task
-/// that holds a live module token; `-EPERM` without one, `-EINVAL` outside
+/// that holds a live module token; `Refused` without one, `Invalid` outside
 /// the window, unaligned, `PROT_NONE` or over a page the kernel maps,
-/// `-EEXIST` over a mapped page, `-ENOMEM` (nothing stays mapped). The break
+/// `Exists` over a mapped page, `NoMemory` (nothing stays mapped). The break
 /// does not move (`crates/core/syscall/src/module_window.rs`).
 ///
-/// A handle that is not memory is `-ECAPKIND`.
+/// A handle that is not memory is `CapKind`.
 ///
 /// Foundational case 1 (protection: only the kernel edits the page tables).
 pub const SYS_MO_MAP: u64 = 15;
@@ -592,13 +592,13 @@ pub const MMAP_MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 /// reference, the acquire op's and [`SYS_MO_MAP`]'s); frees all backing pages
 /// when no task holds one. Requires `READ`. The cap **is revoked** by the same
 /// call, so the references go with it; one that a failed [`SYS_MO_MAP`] kept
-/// stays until the caller exits. `-EBADF` when the caller holds no reference.
+/// stays until the caller exits. `BadHandle` when the caller holds no reference.
 ///
 /// **Anonymous memory** (`a0` 0): `a1` the address, `a2` the length of the
 /// range to unmap (page-rounded, in the user half, at most
 /// `azos_mm::pager::MAX_MAP_BYTES`). `-1` for a range it refuses.
 ///
-/// A handle that is not memory is `-ECAPKIND`.
+/// A handle that is not memory is `CapKind`.
 ///
 /// Foundational case 1 (protection: only the kernel edits the page tables).
 pub const SYS_MO_UNMAP: u64 = 16;
@@ -621,9 +621,9 @@ pub const SHM_KIND_ANON: u64 = 0;
 /// MemObj kind: zero-filled frames in one physically contiguous run, charged to
 /// the creator's Domain like an Anon object's, and visible to a device. What a
 /// stream's arena is made of (`azos_devif::sound`, `azos_devif::display`): the
-/// kernel then has one bus address for it. Fails with `-ENOMEM` when no run of
+/// kernel then has one bus address for it. Fails with `NoMemory` when no run of
 /// that length is free, which is why a client makes its arena once, early.
-/// Not with [`SHM_ATTR_VOLATILE`] or [`SHM_ATTR_SWAPPABLE`] (`-EINVAL`).
+/// Not with [`SHM_ATTR_VOLATILE`] or [`SHM_ATTR_SWAPPABLE`] (`Invalid`).
 pub const SHM_KIND_CONTIG: u64 = 2;
 
 /// MemObj attribute: memory pressure on the Domain that owns the object may
@@ -632,8 +632,8 @@ pub const SHM_KIND_CONTIG: u64 = 2;
 /// process is real-time is never taken. The kernel does not read the object
 /// through the direct map (as [`SHM_ATTR_NO_KERNEL_MAP`], except for the futex
 /// word of a mapped page), and its owner cannot MOVE it nor clone it while a
-/// page is out (`-EBUSY`). Anon objects only, not with [`SHM_ATTR_VOLATILE`]
-/// (`-EINVAL`).
+/// page is out (`Busy`). Anon objects only, not with [`SHM_ATTR_VOLATILE`]
+/// (`Invalid`).
 pub const SHM_ATTR_SWAPPABLE: u64 = 1;
 
 /// MemObj attribute: the kernel never reads the object through the direct map
@@ -643,15 +643,15 @@ pub const SHM_ATTR_NO_KERNEL_MAP: u64 = 2;
 /// MemObj attribute: purgeable. The owner marks the object droppable with the
 /// kernel-hosted `MemCtl` interface; under memory pressure the kernel then
 /// takes its frames whole, without writing them, and a later [`SYS_MO_MAP`]
-/// answers `-EPURGED`. Anon objects only.
+/// answers `Purged`. Anon objects only.
 pub const SHM_ATTR_VOLATILE: u64 = 4;
 
 /// [`SYS_MO_MAP`] `a1` flag: the protect form. Instead of mapping, change
 /// the access of the caller's mapping of the object the capability (`READ`)
 /// names: read-only, or with [`SHM_MAP_PROT_WRITE`] writable again, never past
-/// what the map was allowed (`-ECAPPERMS`), nor while the object has frames a
-/// clone shares (`-ECAPPERMS`, `-EBUSY`).
-/// `-EBADF` when the caller has no mapping of it. `a1 = 0` maps.
+/// what the map was allowed (`CapPerms`), nor while the object has frames a
+/// clone shares (`CapPerms`, `Busy`).
+/// `BadHandle` when the caller has no mapping of it. `a1 = 0` maps.
 pub const SHM_MAP_OP_PROTECT: u64 = 1 << 8;
 
 /// [`SHM_MAP_OP_PROTECT`]: the mapping is to be writable.
@@ -670,7 +670,7 @@ pub const SHM_MAP_PROT_WRITE: u64 = 1;
 /// a descriptor-form call that fits them (at most four words, at most one
 /// capability, no deadline, no label bit of its own; the badge is not
 /// reported, as for a register-form call) and refuses any other: that call
-/// ends `-EMSGFORM`, the server sees nothing and every capability it carried
+/// ends `MsgForm`, the server sees nothing and every capability it carried
 /// is back in the caller's table (what the registers
 /// cannot name would sit unnamed in the server's table). A descriptor-form
 /// accept takes every call.
@@ -685,14 +685,14 @@ pub const SHM_MAP_PROT_WRITE: u64 = 1;
 /// MOVE entries on a refusal), with the badge of the capability in `a0`
 /// recorded for the server. The answer is written over `*a1` (its words, the
 /// receiver's handles of the capabilities the reply moved, `n_words`,
-/// `n_caps`). Returns 0 when answered. `-EINVAL` for a descriptor the kernel
+/// `n_caps`). Returns 0 when answered. `Invalid` for a descriptor the kernel
 /// refuses (version, counts above its limits, a mode other than MOVE/DUP,
 /// non-zero `flags` bits other than `MSG_KEEP`, a `label` with a reserved
 /// bit, or a `clock_id` other than `ClockId::MONO`, the one clock served);
-/// `-EDEADLINE` when the descriptor's `deadline` (absolute ns on `MONO`, 0 =
+/// `Deadline` when the descriptor's `deadline` (absolute ns on `MONO`, 0 =
 /// none) is at or before now: refused before the call is queued, nothing
 /// moved, one `deadline-expired` decision record; the server reads the same
-/// `deadline` and `clock_id` in the descriptor it accepts; `-EADMIT` when the
+/// `deadline` and `clock_id` in the descriptor it accepts; `Admission` when the
 /// deadline is one the server's scheduling context cannot meet (its
 /// reservation's relative deadline is longer than the time left, or its
 /// per-call budget does not fit the time or the budget the caller's own
@@ -702,10 +702,10 @@ pub const SHM_MAP_PROT_WRITE: u64 = 1;
 /// for a budget; `words[2]` the offered deadline in ns or budget in us;
 /// `deadline` the offered deadline); a call with a deadline lends the caller
 /// to its server (a passive server runs on the caller's reservation);
-/// `-ERTPROXY` when the caller is a real-time task and the endpoint a proxy
+/// `RtProxy` when the caller is a real-time task and the endpoint a proxy
 /// (the topology names it `endpoint.rpc-<service>`: a service on another
 /// node), refused before the call is queued, one `cap-denial` record;
-/// `-EMSGFORM` (see above); `-EFAULT`.
+/// `MsgForm` (see above); `Fault`.
 ///
 /// Both forms: `a0` is resolved through the caller's own capability table,
 /// demanding `WRITE` on a `Cap<Endpoint>`; the request is queued on that
@@ -716,8 +716,8 @@ pub const SHM_MAP_PROT_WRITE: u64 = 1;
 /// `WRITE`, names an endpoint no task serves yet (one code on purpose: which
 /// of them it was tells a caller about capabilities it does not hold), the
 /// call was given up without an answer, or a transfer was refused; the
-/// completion codes of `error::Errno` `EPEERDIED` (the serving task died with
-/// the call queued or in service) and `EREVOKED` (the endpoint was destroyed
+/// completion codes of `error::Status` `PeerDied` (the serving task died with
+/// the call queued or in service) and `Revoked` (the endpoint was destroyed
 /// while the call was queued or in service). A proxy endpoint (a service on
 /// another node) reports a lost link in the reply,
 /// `azos_idl::IdlError::NoConnection`, not as a code here.
@@ -733,16 +733,16 @@ pub const SYS_IPC_CALL: u64 = 21;
 /// warrant's name), `a1` = the caller's task id, `a2..a5` = the four request
 /// words, `a6` = the server's handle of the capability the call moved, or a
 /// sentinel; `-1` when nothing arrived. A descriptor-form call that does not
-/// fit the registers (see above) is refused (`-EMSGFORM` to its caller) and
+/// fit the registers (see above) is refused (`MsgForm` to its caller) and
 /// the accept goes on to the next.
 ///
 /// **Descriptor form** (`a0 = *mut MsgDesc`): the request is written into
 /// `*a0`: its words, the server's handles of the moved capabilities, and for
 /// a descriptor-form call the badge and `MSG_BADGED`. Returns the call's
-/// handle (`>= 0`), -1 when nothing arrived, `-EFAULT` (the call stays
+/// handle (`>= 0`), -1 when nothing arrived, `Fault` (the call stays
 /// accepted: answer or delegate it by the returned handle). Writes no
 /// register but `a0`. `a1` = flags: [`IPC_ACCEPT_F_POLL`] takes a queued call
-/// or answers `-EAGAIN` at once, never blocking; any other bit is `-EINVAL`.
+/// or answers `Again` at once, never blocking; any other bit is `Invalid`.
 /// The written descriptor carries `MSG_MORE` when another call is queued for
 /// this server.
 ///
@@ -751,7 +751,7 @@ pub const SYS_IPC_ACCEPT: u64 = 22;
 
 /// [`SYS_IPC_ACCEPT`] descriptor form, `a1`: do not block. A server that waits
 /// in [`SYS_PORT_WAIT`] for its calls ([`PORT_SRC_CALLS`]) takes them with it,
-/// so a call withdrawn between the event and the accept costs one `-EAGAIN`,
+/// so a call withdrawn between the event and the accept costs one `Again`,
 /// not a sleep that no other source can end.
 pub const IPC_ACCEPT_F_POLL: u64 = 1;
 
@@ -764,11 +764,11 @@ pub const IPC_ACCEPT_F_POLL: u64 = 1;
 /// **Descriptor form** (`a1 = *const MsgDesc`): the reply's words go to the
 /// caller and its capability entries move to the caller's table all or
 /// nothing, before the answer is published. To a register-form call only the
-/// first four words travel and no capability may (`-EINVAL`). Returns 0; -3
+/// first four words travel and no capability may (`Invalid`). Returns 0; -3
 /// when the caller does not hold the warrant of an unanswered call (checked
 /// first, so a call already over also reads -3 here); -2 when the call ended
 /// between that check and the answer (the moved capabilities go back);
-/// `-EINVAL`, `-EFAULT`, -1 for a refused transfer.
+/// `Invalid`, `Fault`, -1 for a refused transfer.
 ///
 /// Foundational case 2 (block/wake: wakes the caller of the exchange), and 1
 /// when the reply moves capabilities.
@@ -795,7 +795,7 @@ pub const SYS_IPC_REPLY_ACCEPT: u64 = 17;
 /// the caller's own process. Move the reply warrant: from then on only that
 /// thread may answer (`SYS_IPC_REPLY` or `SYS_IPC_REPLY_ACCEPT`), once.
 /// Returns 0, -2 when the call is over, -3 when the caller does not hold the
-/// warrant, `-EPERM` when `a1` is not a live thread of the caller's process
+/// warrant, `Refused` when `a1` is not a live thread of the caller's process
 /// (a warrant addressed to another process is the warrant foundation's, not
 /// this call's).
 ///
@@ -812,8 +812,8 @@ pub const SYS_IPC_REPLY_DELEGATE: u64 = 24;
 /// caller receives the physical address.
 ///
 /// Returns the raw `CapHandle` as `i64` (positive) on success, or
-/// `-Errno` (`ENOMEM`, also when the page cannot be mapped; `EMFILE`,
-/// `EFAULT`). On cap-table exhaustion the ring is rolled back so callers
+/// `-Status` (`NoMemory`, also when the page cannot be mapped; `TableFull`,
+/// `Fault`). On cap-table exhaustion the ring is rolled back so callers
 /// never observe a half-created ring.
 ///
 /// Foundational case 1 (protection: maps the shared ring into the caller and the kernel).
@@ -821,14 +821,14 @@ pub const SYS_RING_SETUP: u64 = 25;
 
 /// `SYS_RING_ENTER` — process SQEs on the ring referenced
 /// by `a0 = cap_handle`. Returns the number of SQEs processed
-/// (`u32`, sign-extended into `i64` ≥ 0) or `-Errno`. Requires
+/// (`u32`, sign-extended into `i64` ≥ 0) or `-Status`. Requires
 /// `WRITE` on the cap.
 ///
 /// Each entry is checked against the submitter's seccomp profile (the call
 /// the entry stands for), the owner's capability and, for a write,
 /// containment, and runs through the same function the matching op runs. A
-/// refused entry completes with `IORING_CQE_F_REFUSED` set and `-Errno` in
-/// `result`. `-EBUSY` when an entry is pending and the completion queue is
+/// refused entry completes with `IORING_CQE_F_REFUSED` set and `-Status` in
+/// `result`. `Busy` when an entry is pending and the completion queue is
 /// full: nothing ran, and `sq_head` still names that entry.
 ///
 /// Foundational case 2 (block/wake: sleeps for completions or kicks the kernel side).
@@ -839,16 +839,16 @@ pub const SYS_RING_ENTER: u64 = 26;
 /// nanoseconds on the time counter (`u64::MAX`: none; an instant already
 /// passed polls). Returns 16 with the event written, 0 when the deadline passed
 /// with nothing ready (the buffer is untouched), or a negative errno:
-/// `-EINVAL` (null buffer), the handle's `-ECAPSTALE` / `-ECAPKIND` /
-/// `-ECAPPERMS`, `-EFAULT` (checked before anything is dequeued), `-ECAPSTALE`
-/// when the port is destroyed during the wait, `-EMFILE` when the port has its
-/// maximum number of waiters, `-EBUSY` when the scheduler refused to block.
+/// `Invalid` (null buffer), the handle's `CapStale` / `CapKind` /
+/// `CapPerms`, `Fault` (checked before anything is dequeued), `CapStale`
+/// when the port is destroyed during the wait, `TableFull` when the port has its
+/// maximum number of waiters, `Busy` when the scheduler refused to block.
 ///
 /// Foundational case 2 (block/wake: sleeps until a port event).
 pub const SYS_PORT_WAIT: u64 = 27;
 
 /// `CqEntry.flags` bit: the kernel refused the entry, and `result` holds
-/// `-Errno`. Mirrors `azos_ipc::io_ring::CQE_F_REFUSED`.
+/// `-Status`. Mirrors `azos_ipc::io_ring::CQE_F_REFUSED`.
 pub const IORING_CQE_F_REFUSED: u32 = 1;
 
 /// the port bind op (`PORT_BIND`) flag in `a1`: remove the sources of the type in
@@ -877,7 +877,7 @@ pub const PORT_SRC_PRESSURE: u64 = 4;
 /// call is queued on an empty queue (and at bind when one is already
 /// queued): edge-triggered and coalesced, so the server takes calls with
 /// [`IPC_ACCEPT_F_POLL`] until `MSG_MORE` is clear or the accept answers
-/// `-EAGAIN`. One port per endpoint.
+/// `Again`. One port per endpoint.
 pub const PORT_SRC_CALLS: u64 = 5;
 
 /// Port source: a doorbell word of a shared-memory region (`Cap<Shm>` with
@@ -904,7 +904,7 @@ pub const PORT_SRC_IRQ: u64 = 7;
 /// Port source: a child Domain's end (`ty::DOMAIN` with `READ`, the handle
 /// `SpawnReq::domain_cap` gives; Kconfig `DOMAIN_DEATH_NOTICE`). When the last
 /// member of the Domain ends the port reports one [`PORT_EVENT_SOURCE_GONE`]
-/// event with code `EPEERDIED`, the bind's key, and the Domain's exit code as
+/// event with code `PeerDied`, the bind's key, and the Domain's exit code as
 /// `source_id`. A thread's exit is not the Domain's end. The event rides in the
 /// binding's own slot of the port's table, so it is never dropped for a full
 /// queue. Revoking or closing the handle drops the binding with it.
@@ -913,7 +913,7 @@ pub const PORT_SRC_DOMAIN: u64 = 8;
 
 /// Port source: the revocation notices of a capability table (front A4,
 /// Kconfig `CAP_REVOKE_NOTICES`). The number is taken here so that it is added
-/// once, with [`PORT_SRC_DOMAIN`]; `PORT_BIND` answers `-EINVAL` for it until
+/// once, with [`PORT_SRC_DOMAIN`]; `PORT_BIND` answers `Invalid` for it until
 /// that front lands.
 pub const PORT_SRC_CAPS: u64 = 9;
 
@@ -928,13 +928,13 @@ pub const PORT_EVENT_TIMER: u8 = 4;
 
 /// Event source type: no send capability to the bound endpoint is left
 /// anywhere (a `Cap<Endpoint>` with `WRITE` and without `READ`); the event's
-/// code is `ENOSENDERS`. Level at bind: binding an endpoint that has no
+/// code is `NoSenders`. Level at bind: binding an endpoint that has no
 /// sender reports one at once.
 pub const PORT_EVENT_NO_SENDERS: u8 = 5;
 
 /// Event source type: the bound source is gone (destroyed, or its owner
 /// died) and its binding was removed; the event's key and `source_id` are
-/// the binding's, and its code is `EREVOKED` (destroyed) or `EPEERDIED` (its
+/// the binding's, and its code is `Revoked` (destroyed) or `PeerDied` (its
 /// owner died). Delivered once; the source's slot is free after it.
 pub const PORT_EVENT_SOURCE_GONE: u8 = 6;
 
@@ -948,8 +948,8 @@ pub const PORT_EVENT_PRESSURE: u8 = 7;
 /// Event source type: a call the endpoint's serving task holds (accepted, not
 /// yet answered) ended for its caller ([`PORT_SRC_ENDPOINT`]). The event's
 /// `source_id` is the low 32 bits of the call's handle, its key the one the
-/// endpoint was bound with, its code `ECANCELED` (the caller withdrew: it was
-/// killed or exited, and a reply finds the call over) or `ETIMEDOUT` (the
+/// endpoint was bound with, its code `Canceled` (the caller withdrew: it was
+/// killed or exited, and a reply finds the call over) or `TimedOut` (the
 /// budget the caller lent ran out while the server worked on it: it now runs
 /// at its own priority, and the deadline is likely missed). One event each
 /// time; the port's bounded queue drops one that finds it full.
@@ -982,8 +982,8 @@ pub struct PortEventInfo {
     pub key: u64,
     /// `PORT_EVENT_*`.
     pub source_type: u8,
-    /// A positive errno for a notice (`ENOSENDERS`, `EREVOKED`,
-    /// `EPEERDIED`), 0 for an ordinary event.
+    /// A positive errno for a notice (`NoSenders`, `Revoked`,
+    /// `PeerDied`), 0 for an ordinary event.
     pub code: u16,
     /// For an IRQ event, the CPU the line is routed to; 0 for the others.
     pub cpu: u8,
@@ -1014,8 +1014,8 @@ pub fn port_event_decode(b: &[u8; 16]) -> PortEventInfo {
 /// shared-memory region the caller maps it from and its offset there, so
 /// tasks that map the region at different addresses (the two sides of a
 /// shared ring) meet on it; any other word is keyed by the calling
-/// process, so only its threads meet on it. Returns 0 (woken), `-EAGAIN`
-/// (the word differs), `-ETIMEDOUT` (110), `-EINTR`, `-EFAULT`, `-EINVAL`
+/// process, so only its threads meet on it. Returns 0 (woken), `Again`
+/// (the word differs), `TimedOut` (110), `Interrupted`, `Fault`, `Invalid`
 /// (misaligned).
 ///
 /// The high 32 bits of `a1` select a priority-inheritance operation on a word
@@ -1023,7 +1023,7 @@ pub fn port_event_decode(b: &[u8; 16]) -> PortEventInfo {
 /// `FUTEX_WAITERS` | `FUTEX_OWNER_DIED`): [`FUTEX_OP_PI_LOCK`] (blocks until
 /// owned, the owner running at least at the waiter's attribute; `a2` as
 /// above) and [`FUTEX_OP_PI_TRYLOCK`]; the low 32 bits are then ignored. 0 is
-/// the plain wait. Any other operation: `-EINVAL`. A dead owner's word is
+/// the plain wait. Any other operation: `Invalid`. A dead owner's word is
 /// handed to its top waiter with `FUTEX_OWNER_DIED` set.
 ///
 /// Foundational case 2 (block/wake: sleeps on a word).
@@ -1031,9 +1031,9 @@ pub const SYS_FUTEX_WAIT: u64 = 28;
 
 /// `SYS_FUTEX_WAKE` — wake at most `a1` waiters on the word at `a0`,
 /// keyed as [`SYS_FUTEX_WAIT`] keys it. Returns how many were woken;
-/// `-EFAULT` for a word the caller cannot read, `-EINVAL` misaligned. With
+/// `Fault` for a word the caller cannot read, `Invalid` misaligned. With
 /// [`FUTEX_OP_PI_UNLOCK`] in the high 32 bits of `a1`, the owner releases a
-/// PI word to its top waiter (`-EPERM` from a task that does not own it).
+/// PI word to its top waiter (`Refused` from a task that does not own it).
 ///
 /// Foundational case 2 (block/wake: wakes the sleepers of a word).
 pub const SYS_FUTEX_WAKE: u64 = 29;
@@ -1060,8 +1060,8 @@ pub const fn futex_op(a1: u64) -> (u64, u32) {
 /// `a0` = the user address of the runtime's trap entry, `a1` = flags (must be
 /// 0). Registers the calling thread's entry for reflected traps and leaves it
 /// in runtime mode; a later [`SYS_FOREIGN_RESUME`] puts it in foreign mode.
-/// `a0` = 0 withdraws the registration. Returns 0, `-EINVAL` (flags not 0, or
-/// an entry that is not a user address), `-ENOSYS` (kernel built without
+/// `a0` = 0 withdraws the registration. Returns 0, `Invalid` (flags not 0, or
+/// an entry that is not a user address), `Unsupported` (kernel built without
 /// Kconfig `LINUX_ABI`, whose per-CPU syscall word the mode bit shares).
 ///
 /// Foundational case 1 (authority: registers a trap reflection for the thread).
@@ -1071,7 +1071,7 @@ pub const SYS_FOREIGN_ENTRY: u64 = 18;
 /// `crate::foreign::ForeignFrame`. Restores every register in it (the flags
 /// word only in `crate::foreign::FLAGS_USER_MASK`), puts the thread in foreign
 /// mode and returns to user mode at the frame's program counter. Does not
-/// return to its caller on success; `-EFAULT` (frame unreadable) and `-EINVAL`
+/// return to its caller on success; `Fault` (frame unreadable) and `Invalid`
 /// (no entry registered, or the frame names a program counter outside user
 /// space) leave the thread in runtime mode.
 ///
@@ -1095,9 +1095,9 @@ pub const SYS_INVOKE: u64 = 20;
 /// a result of 0; the caller gets the child's task id. The child holds the
 /// caller's descriptors and pipe regions at the same handles (sharing the open
 /// description) and the capabilities of its own topology row, never a copy of
-/// the caller's table. Refused with `-EPERM` unless the caller has registered
+/// the caller's table. Refused with `Refused` unless the caller has registered
 /// a foreign entry ([`SYS_FOREIGN_ENTRY`]): a native program has no fork, its
-/// creation call is [`SYS_SPAWN_EX`]. Returns `-EAGAIN` when the copy cannot be
+/// creation call is [`SYS_SPAWN_EX`]. Returns `Again` when the copy cannot be
 /// made, `-ENOSYS` in a kernel built without Kconfig `LINUX_ABI`.
 ///
 /// Foundational case 1 (protection: copies an address space).
@@ -1164,7 +1164,7 @@ pub const READDIR_NAME_BYTES: usize = 256;
 pub const PATH_MAX_BYTES: usize = 512;
 
 /// Bytes the statfs op of a directory (`NODE_STATFS`) writes: all little-endian, at these offsets. A shorter
-/// buffer is refused with `-EINVAL` and nothing is written.
+/// buffer is refused with `Invalid` and nothing is written.
 ///
 /// | off | type | field |
 /// |---|---|---|

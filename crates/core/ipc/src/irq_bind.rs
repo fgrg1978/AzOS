@@ -58,7 +58,7 @@
 //! the ACK has nothing to unmask. A slot may be held by several tasks, each
 //! its own binding (a vector each). Platforms without it (aarch64 here: the
 //! GICv3 ITS is not exposed to ring 3) refuse the slot at the topology
-//! (`msi.<k>` is not minted) and at the bind (`-ENODEV`).
+//! (`msi.<k>` is not minted) and at the bind (`NoDevice`).
 //!
 //! # A port binding holds an object reference
 //!
@@ -530,7 +530,7 @@ fn sc_throttle(tid: u32, throttled: bool, overrun: bool) {
 /// released) or its enable follows this release.
 ///
 /// A binding tells its port: after the hold, the port gets one
-/// `PORT_EVENT_SOURCE_GONE` (code `EPEERDIED`, the binding's key, the line)
+/// `PORT_EVENT_SOURCE_GONE` (code `PeerDied`, the binding's key, the line)
 /// through `port::port_post_gone`, so a task waiting there for the line is not
 /// left waiting for a source that no longer exists.
 pub fn irq_unbind_all(owner_task: u32) {
@@ -554,7 +554,7 @@ pub fn irq_unbind_all(owner_task: u32) {
     for _ in 0..budgeted {
         azos_sched::rt::irq_detach(owner_task);
     }
-    let code = azos_abi::error::Errno::EPEERDIED as u16;
+    let code = azos_abi::error::Status::PeerDied as u16;
     for (&(port, epoch, key, irq), vector) in gone[..n].iter().zip(&kept[..n]) {
         if let Some(hw) = *vector {
             msi_kept_note(owner_task, irq, hw);
@@ -575,7 +575,7 @@ pub fn irq_release_for_new_row(owner_task: u32) {
 }
 
 /// Drop `owner_task`'s binding of `irq`: the undo of a bind whose line the
-/// interrupt controller refused (`PORT_SRC_IRQ` answers `-ENODEV`). The
+/// interrupt controller refused (`PORT_SRC_IRQ` answers `NoDevice`). The
 /// line goes through the release hook, as in [`irq_unbind_all`]. `false` when
 /// there was no such binding.
 pub fn irq_unbind(irq: u32, owner_task: u32) -> bool {
@@ -600,7 +600,7 @@ pub fn irq_unbind(irq: u32, owner_task: u32) -> bool {
 
 /// The holder's own remove of its binding of `irq` (`PORT_BIND_F_REMOVE` of
 /// `PORT_SRC_IRQ`): the binding goes as in [`irq_unbind`], and its port gets
-/// one `PORT_EVENT_SOURCE_GONE` (code `EREVOKED`, the binding's key, the
+/// one `PORT_EVENT_SOURCE_GONE` (code `Revoked`, the binding's key, the
 /// line), so another thread waiting there for the line learns it is gone.
 /// `false` when there was no such binding.
 pub fn irq_remove(irq: u32, owner_task: u32) -> bool {
@@ -613,7 +613,7 @@ pub fn irq_remove(irq: u32, owner_task: u32) -> bool {
     if !irq_unbind(irq, owner_task) {
         return false;
     }
-    let code = azos_abi::error::Errno::EREVOKED as u16;
+    let code = azos_abi::error::Status::Revoked as u16;
     let _ = crate::port::port_post_gone(port, epoch, crate::port::PortSourceKind::Irq(irq), key, irq, code);
     true
 }

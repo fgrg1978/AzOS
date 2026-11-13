@@ -2707,7 +2707,7 @@ mod cap_seed_bridge_tests {
     /// The negative half of part B's validation requirement: without
     /// seeding, the exact lookup the typed syscall handlers perform
     /// (`Cap::from_raw` → `cap_store::get`) reports `Stale`, matching
-    /// `ECAPSTALE` at the syscall boundary.
+    /// `CapStale` at the syscall boundary.
     #[test]
     fn without_seeding_the_typed_consumer_path_sees_stale() {
         let tid = fresh_tid();

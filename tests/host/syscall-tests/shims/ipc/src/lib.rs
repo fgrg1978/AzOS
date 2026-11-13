@@ -172,7 +172,7 @@ pub mod fastcall {
 }
 
 /// Stand-in for `azos_ipc::trace`'s region: no tracer region on
-/// the host, so the tracer's ops answer `-ENOSYS` once its capability
+/// the host, so the tracer's ops answer `Unsupported` once its capability
 /// check has passed. The check itself is the real one.
 pub mod trace {
     pub fn region_ref() -> Option<(u32, usize)> {

@@ -17,9 +17,9 @@
 //!   ([`BytePipe::writers`]); a read of an empty pipe with none left answers
 //!   `Ok(0)` after one more look at the ring (the writer published before it
 //!   left). [`Header::drop_end`] wakes a reader that was asleep.
-//! * **EPIPE when no reader is left.** A write with no reader end answers
+//! * **BrokenPipe when no reader is left.** A write with no reader end answers
 //!   [`PipeError::Broken`]: the caller raises its alert (the Linux runtime's
-//!   `SIGPIPE`, a native program's `-EPIPE`). A writer asleep on a full ring
+//!   `SIGPIPE`, a native program's `BrokenPipe`). A writer asleep on a full ring
 //!   is woken by the last reader's close and answers the same.
 //! * **`O_NONBLOCK`.** A flag of the *open file description*, so it is an
 //!   argument of each call and lives with the caller's description, not in
@@ -124,11 +124,11 @@ pub enum End {
 /// Why a call did not move bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PipeError {
-    /// `O_NONBLOCK`: a blocking call would have slept (`EAGAIN`).
+    /// `O_NONBLOCK`: a blocking call would have slept (`Again`).
     WouldBlock,
-    /// A write with no reader end left (`EPIPE`, and the caller's alert).
+    /// A write with no reader end left (`BrokenPipe`, and the caller's alert).
     Broken,
-    /// The sleep ended without the condition: a stop request (`EINTR`).
+    /// The sleep ended without the condition: a stop request (`Interrupted`).
     Interrupted,
 }
 
@@ -211,7 +211,7 @@ impl Header {
 
     /// One holder process of `end` is gone. When that was the last, the sleepers
     /// on the other side must look again (the last writer: the readers see end
-    /// of file; the last reader: the writers see `EPIPE`): the event word they
+    /// of file; the last reader: the writers see `BrokenPipe`): the event word they
     /// sleep on is bumped and `wake` is called with its offset in the region,
     /// for the caller to wake whatever sleeps there. A drop with no holder left
     /// to drop is ignored: a count never wraps.

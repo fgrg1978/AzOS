@@ -15,7 +15,7 @@
 
 use super::harness::serial;
 use azos_abi::cap::{CapPerms, ty};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_drv_bus::hwbus::{self, Access as _};
 use std::sync::OnceLock;
 
@@ -118,7 +118,7 @@ fn map(handle: u64, access: u64) -> i64 {
     crate::mmio::sys_mmio_map(handle, access)
 }
 
-fn einval() -> i64 { Errno::EINVAL.to_syscall_ret() }
+fn einval() -> i64 { Status::Invalid.to_syscall_ret() }
 
 /// Admitted: a READ capability on the RTC maps exactly the RTC's frame,
 /// readable and NOT writable.
@@ -200,7 +200,7 @@ fn a_capability_admits_only_its_own_device_and_access() {
 }
 
 /// Refusal before the capability check: an access word other than READ or
-/// READ|WRITE is `EINVAL` even while holding RW on the device.
+/// READ|WRITE is `Invalid` even while holding RW on the device.
 #[test]
 fn an_access_word_other_than_read_or_read_write_is_einval() {
     let _g = serial();
@@ -214,7 +214,7 @@ fn an_access_word_other_than_read_or_read_write_is_einval() {
 }
 
 /// Refusal: a handle that names no device, and one wider than `u32` that would
-/// NARROW to a held handle, are `EINVAL`: the holder of the RTC must not reach
+/// NARROW to a held handle, are `Invalid`: the holder of the RTC must not reach
 /// it through a wide register.
 #[test]
 fn a_handle_that_names_no_device_or_is_wider_than_u32_is_einval() {
@@ -229,7 +229,7 @@ fn a_handle_that_names_no_device_or_is_wider_than_u32_is_einval() {
 }
 
 /// Refusal: a device a kernel driver owns is not ring 3's, whatever the table
-/// holds (`grant_raw` bypasses the minter's rule): `EINVAL`.
+/// holds (`grant_raw` bypasses the minter's rule): `Invalid`.
 #[test]
 fn a_device_the_kernel_drives_is_einval_whatever_is_held() {
     let _g = serial();
@@ -493,16 +493,16 @@ mod dma {
         let m = machine();
         let dev = device(m.bus, CapPerms::RW);
         let (anon, ..) = object(1, 0);
-        assert_eq!(op(dev, DEVICE_DMA_MAP, anon, DMA_BIDIRECTIONAL).0, Errno::EINVAL.to_syscall_ret(), "an Anon object");
+        assert_eq!(op(dev, DEVICE_DMA_MAP, anon, DMA_BIDIRECTIONAL).0, Status::Invalid.to_syscall_ret(), "an Anon object");
         assert_eq!(crate::ipc_handlers::sys_shm_release_typed(anon), 0);
         let (obj, idx, r) = object(2, SHM_KIND_CONTIG);
         OBJ.store(idx, Ordering::SeqCst);
         let first = azos_ipc::memobj::memobj_page_phys_ref(r, 0).unwrap().unwrap() as u64;
-        assert_eq!(op(dev, DEVICE_DMA_MAP, obj, 7).0, Errno::EINVAL.to_syscall_ret(), "an unknown direction");
+        assert_eq!(op(dev, DEVICE_DMA_MAP, obj, 7).0, Status::Invalid.to_syscall_ret(), "an unknown direction");
         let ro = device(m.rtc, CapPerms::READ);
-        assert_eq!(op(ro, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, Errno::ECAPPERMS.to_syscall_ret(), "a READ-only device");
+        assert_eq!(op(ro, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, Status::CapPerms.to_syscall_ret(), "a READ-only device");
         let uart = device(m.uart, CapPerms::RW);
-        assert_eq!(op(uart, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, Errno::ENODEV.to_syscall_ret(), "the kernel's device");
+        assert_eq!(op(uart, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, Status::NoDevice.to_syscall_ret(), "the kernel's device");
         assert!(EVENTS.lock().unwrap().is_empty(), "a refused map reached the domain");
 
         let (rc, regs) = op(dev, DEVICE_DMA_MAP, obj, DMA_BIDIRECTIONAL);
@@ -510,11 +510,11 @@ mod dma {
         assert_eq!(regs[0], first + BUS_OFFSET, "the reply is the domain's bus address");
         assert_eq!(regs[1], 2 * azos_arch::PAGE_SIZE as u64, "and the object's length");
         assert_eq!(regs[2], 1, "and the domain's coherence");
-        assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_BIDIRECTIONAL).0, Errno::EBUSY.to_syscall_ret(), "bound twice");
+        assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_BIDIRECTIONAL).0, Status::Busy.to_syscall_ret(), "bound twice");
 
         assert_eq!(crate::ipc_handlers::sys_shm_release_typed(obj), 0);
         assert!(alive(), "the task's release freed frames a device can reach");
-        assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, Errno::ECAPSTALE.to_syscall_ret(), "the released handle");
+        assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, Status::CapStale.to_syscall_ret(), "the released handle");
         // The binding is the thread's: its exit ends it (the device stopped
         // first).
         azos_ipc::dma_bind::release_all(TID);
@@ -537,7 +537,7 @@ mod dma {
         OBJ.store(idx, Ordering::SeqCst);
         assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, 0);
         assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, 0);
-        assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, Errno::ENOENT.to_syscall_ret());
+        assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, Status::NotFound.to_syscall_ret());
         assert_eq!(
             *EVENTS.lock().unwrap(),
             vec![("map", true), ("quiesce", true), ("unmap", true)],
@@ -599,7 +599,7 @@ mod dma {
         let dev = device(m.bus, CapPerms::RW);
         let (obj, idx, _) = object(1, SHM_KIND_CONTIG);
         OBJ.store(idx, Ordering::SeqCst);
-        assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, Errno::ENODEV.to_syscall_ret());
+        assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, Status::NoDevice.to_syscall_ret());
         assert!(EVENTS.lock().unwrap().is_empty(), "a refused map reached the domain");
         assert_eq!(crate::ipc_handlers::sys_shm_release_typed(obj), 0);
         assert!(!alive(), "the refusal kept a reference");
@@ -624,7 +624,7 @@ mod dma {
             .expect("cap table full")
             .raw()
             .as_raw() as u64;
-        assert_eq!(op(dev, DEVICE_DMA_MAP, h, DMA_BIDIRECTIONAL).0, Errno::EINVAL.to_syscall_ret());
+        assert_eq!(op(dev, DEVICE_DMA_MAP, h, DMA_BIDIRECTIONAL).0, Status::Invalid.to_syscall_ret());
         assert!(EVENTS.lock().unwrap().is_empty(), "the kernel's region reached the domain");
         azos_ipc::memobj::memobj_frames_unpin(r);
     }
@@ -655,11 +655,11 @@ mod dma {
         OBJ.store(idx, Ordering::SeqCst);
         assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, 0);
         QUIESCE_OK.store(false, Ordering::SeqCst);
-        assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, Errno::EIO.to_syscall_ret(), "an unmap of a device not shown stopped");
+        assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, Status::Io.to_syscall_ret(), "an unmap of a device not shown stopped");
         assert!(alive());
         let (again, idx2, _) = object(1, SHM_KIND_CONTIG);
         OBJ.store(idx2, Ordering::SeqCst);
-        assert_eq!(op(dev, DEVICE_DMA_MAP, again, DMA_TO_DEVICE).0, Errno::EBUSY.to_syscall_ret(), "a second binding of a parked device");
+        assert_eq!(op(dev, DEVICE_DMA_MAP, again, DMA_TO_DEVICE).0, Status::Busy.to_syscall_ret(), "a second binding of a parked device");
         assert_eq!(ENDS.lock().unwrap().last().map(|e| e.outcome), Some(azos_ipc::dma_bind::Outcome::NotStopped));
         assert_eq!(crate::ipc_handlers::sys_shm_release_typed(again), 0);
         assert_eq!(crate::ipc_handlers::sys_shm_release_typed(obj), 0);
@@ -710,12 +710,12 @@ mod dma {
     /// **A map the unit did not confirm taking back keeps the frames and
     /// parks the device.** The domain's entry may still be in the unit, so
     /// the object stays pinned (the task's release frees nothing), the bytes
-    /// are counted, the device gets no new binding (`-EBUSY`, not "no domain":
+    /// are counted, the device gets no new binding (`Busy`, not "no domain":
     /// the domain is not empty), and the driver is told the memory is kept.
     ///
     /// **Canaries.** `dma-map-unpin-canary`: the failed map is unpinned and
     /// forgotten like a refused one. Ask the domain before `can_insert` in
-    /// `bind_claimed`: the second map answers `-ENODEV`.
+    /// `bind_claimed`: the second map answers `NoDevice`.
     #[test]
     fn a_map_the_unit_did_not_confirm_keeps_its_frames_and_parks_the_device() {
         let _g = serial();
@@ -729,14 +729,14 @@ mod dma {
         let kept = azos_dma::leaked_bytes();
         let rc = op(dev, DEVICE_DMA_MAP, obj, DMA_BIDIRECTIONAL).0;
         MAYBE_MAPPED.store(false, Ordering::SeqCst);
-        assert_eq!(rc, Errno::EIO.to_syscall_ret(), "the map the unit did not confirm");
+        assert_eq!(rc, Status::Io.to_syscall_ret(), "the map the unit did not confirm");
         assert_eq!(ENDS.lock().unwrap().last().map(|e| e.outcome), Some(azos_ipc::dma_bind::Outcome::MapUnconfirmed));
         assert_eq!(crate::ipc_handlers::sys_shm_release_typed(obj), 0);
         assert!(alive(), "the task's release freed frames the domain may still map");
         assert_eq!(azos_dma::leaked_bytes(), kept + azos_arch::PAGE_SIZE as u64, "the kept page is not counted");
         let (again, idx2, _) = object(1, SHM_KIND_CONTIG);
         OBJ.store(idx2, Ordering::SeqCst);
-        assert_eq!(op(dev, DEVICE_DMA_MAP, again, DMA_TO_DEVICE).0, Errno::EBUSY.to_syscall_ret(), "a parked device, behind an IOMMU");
+        assert_eq!(op(dev, DEVICE_DMA_MAP, again, DMA_TO_DEVICE).0, Status::Busy.to_syscall_ret(), "a parked device, behind an IOMMU");
         assert_eq!(crate::ipc_handlers::sys_shm_release_typed(again), 0);
         // The suite shares one object table: the kept reference goes here.
         azos_ipc::memobj::memobj_frames_unpin(r);
@@ -870,7 +870,7 @@ mod dma {
 }
 
 /// **The open of I/O ports a kernel driver took after the grant is refused
-/// (`-ENODEV`), books nothing and is recorded (`ring3-dma`, why 5) with the
+/// (`NoDevice`), books nothing and is recorded (`ring3-dma`, why 5) with the
 /// function's handle and the ports.** The ISA with no port space answers
 /// before this (`ioport_op`); the open is called past that test.
 ///
@@ -925,7 +925,7 @@ fn the_open_of_ports_a_kernel_driver_took_since_the_grant_is_refused_and_recorde
         });
         n
     };
-    assert_eq!(crate::ioport::open_ports(&mut call), Errno::ENODEV.to_syscall_ret(), "a kernel driver's function");
+    assert_eq!(crate::ioport::open_ports(&mut call), Status::NoDevice.to_syscall_ret(), "a kernel driver's function");
     assert_eq!(recorded(), 1, "the open-time refusal is a record");
     assert_eq!(hwbus::may_master_bus(function), Some(true));
 }

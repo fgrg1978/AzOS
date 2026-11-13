@@ -92,7 +92,7 @@ pub(crate) unsafe fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> Re
     if ns > 0 {
         // Slept, or the deadline was already behind us: either way it is over.
         if let Err(e) = azos_libsys::time::sleep_until(now_ns().saturating_add(ns)) {
-            return Err(errno_of(-(e.errno() as isize)));
+            return Err(errno_of(-(e.code() as isize)));
         }
     }
     if let Some(rm) = unsafe { rmtp.as_mut() } {

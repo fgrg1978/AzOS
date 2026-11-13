@@ -81,7 +81,7 @@ pub fn sleep(ms: u64) {
 }
 
 /// Find the handle of a capability this task already holds: the 64-bit
-/// `cap_lookup`, answered the same way (a positive handle, `-ENOENT`).
+/// `cap_lookup`, answered the same way (a positive handle, `NotFound`).
 pub fn cap_lookup(kind: u8, resource: u32) -> isize {
     syscall(SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, kind as usize, resource as usize, 0, 0])
 }
@@ -209,8 +209,8 @@ fn request(r0: isize, words: [usize; FAST_IPC_MAX_WORDS]) -> Option<FastRequest>
 }
 
 /// Call the endpoint `endpoint` with four words; the four reply words, or the
-/// kernel's code (`-1` for a refused or abandoned call, `-EPEERDIED`,
-/// `-EREVOKED`). Moves no capability.
+/// kernel's code (`-1` for a refused or abandoned call, `PeerDied`,
+/// `Revoked`). Moves no capability.
 pub fn fast_ipc_call_ep_status(
     endpoint: u32,
     words: [usize; FAST_IPC_MAX_WORDS],

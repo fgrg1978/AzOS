@@ -395,7 +395,7 @@ pub trait FileSystem: Sync {
 
     /// [`read_at`](Self::read_at) for a backend whose read can fail part way
     /// through a file (one served from ring 3): `Err` is an I/O error the
-    /// client is told (`-1`, EIO), never the end of the file. The default
+    /// client is told (`-1`, Io), never the end of the file. The default
     /// cannot fail.
     fn read_at_checked(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
         Ok(self.read_at(key, offset, dst))

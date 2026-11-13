@@ -21,7 +21,7 @@
 //! to know nothing of the transport.
 
 use azos_abi::cap::CapPerms;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_VERSION};
 use azos_idl::{header_id, header_op, Delivery, IdlError};
 
@@ -1035,7 +1035,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 self.sessions[si].warrants[k].live = false;
                 // The endpoint capability itself is gone (closed, or revoked
                 // from above): the export is withdrawn, not just this derive.
-                if e == Errno::ECAPSTALE.to_syscall_ret() || e == Errno::EREVOKED.to_syscall_ret() {
+                if e == Status::CapStale.to_syscall_ret() || e == Status::Revoked.to_syscall_ret() {
                     self.revoke_export(iface);
                 }
                 return None;
@@ -1463,11 +1463,11 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let saved = desc;
         let mut rc = match self.warrant(si, id, ep, now, h.seq, &grant) {
             Some(w) => self.host.call(w, &mut desc),
-            None => Errno::EPERM.to_syscall_ret(),
+            None => Status::Refused.to_syscall_ret(),
         };
         // The warrant lapsed under the call: derive a fresh one, once (the
         // quota was counted above and is not counted again).
-        if rc == Errno::EPERM.to_syscall_ret() || rc == Errno::ECAPSTALE.to_syscall_ret() {
+        if rc == Status::Refused.to_syscall_ret() || rc == Status::CapStale.to_syscall_ret() {
             if let Some(k) = self.warrant_slot(si, id, &grant) {
                 self.host.close(self.sessions[si].warrants[k].handle);
                 self.sessions[si].warrants[k].live = false;
@@ -1481,9 +1481,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let n = if rc == 0 {
             self.encode_reply(&desc)
         } else {
-            let e = if rc == Errno::EPEERDIED.to_syscall_ret() || rc == Errno::EREVOKED.to_syscall_ret() {
+            let e = if rc == Status::PeerDied.to_syscall_ret() || rc == Status::Revoked.to_syscall_ret() {
                 IdlError::PeerDied
-            } else if rc == Errno::EDEADLINE.to_syscall_ret() {
+            } else if rc == Status::Deadline.to_syscall_ret() {
                 IdlError::DeadlineExpired
             } else {
                 IdlError::Refused

@@ -211,7 +211,7 @@ unsafe impl Sync for ServiceCell {}
 static SERVICE: ServiceCell =
     ServiceCell(core::cell::UnsafeCell::new(Service::with_gate(Uart { term: 0 }, LoginGate { right: LoginRight::NotGranted })));
 
-/// `-EBUSY`: another task owns console input.
+/// `Busy`: another task owns console input.
 const E_BUSY: isize = -16;
 
 #[sys::main(panic_exit = 70)]

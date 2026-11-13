@@ -230,57 +230,57 @@ mod cap_tests {
 
 #[cfg(test)]
 mod error_tests {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
 
     #[test]
     fn round_trip_all_known_errnos() {
         let cases = [
-            Errno::EPERM,
-            Errno::ENOENT,
-            Errno::EIO,
-            Errno::EBADF,
-            Errno::EAGAIN,
-            Errno::ENOMEM,
-            Errno::EACCES,
-            Errno::EFAULT,
-            Errno::EBUSY,
-            Errno::EEXIST,
-            Errno::ENODEV,
-            Errno::EINVAL,
-            Errno::ENOSYS,
-            Errno::ENAMETOOLONG,
-            Errno::ENOTEMPTY,
-            Errno::ECANCELED,
-            Errno::ENOTOWNER,
-            Errno::ECAPKIND,
-            Errno::ECAPPERMS,
-            Errno::ECAPSTALE,
-            Errno::ETOPOLOGY,
-            Errno::ESAFETY,
-            Errno::EAUTH,
-            Errno::EREPLAY,
-            Errno::EOTASIG,
-            Errno::EROLLBACK,
-            Errno::EQUOTA,
-            Errno::EABIVERSION,
-            Errno::EPEERDIED,
-            Errno::EREVOKED,
-            Errno::ENOSENDERS,
-            Errno::EMSGFORM,
-            Errno::EDEADLINE,
-            Errno::ERTPROXY,
-            Errno::EEOF,
-            Errno::EPURGED,
-            Errno::EADMIT,
-            Errno::ETIMEDOUT,
-            Errno::EINTR,
-            Errno::EPIPE,
+            Status::Refused,
+            Status::NotFound,
+            Status::Io,
+            Status::BadHandle,
+            Status::Again,
+            Status::NoMemory,
+            Status::Denied,
+            Status::Fault,
+            Status::Busy,
+            Status::Exists,
+            Status::NoDevice,
+            Status::Invalid,
+            Status::Unsupported,
+            Status::NameTooLong,
+            Status::NotEmpty,
+            Status::Canceled,
+            Status::NotOwner,
+            Status::CapKind,
+            Status::CapPerms,
+            Status::CapStale,
+            Status::Topology,
+            Status::Safety,
+            Status::Auth,
+            Status::Replay,
+            Status::Signature,
+            Status::Rollback,
+            Status::Quota,
+            Status::AbiVersion,
+            Status::PeerDied,
+            Status::Revoked,
+            Status::NoSenders,
+            Status::MsgForm,
+            Status::Deadline,
+            Status::RtProxy,
+            Status::Eof,
+            Status::Purged,
+            Status::Admission,
+            Status::TimedOut,
+            Status::Interrupted,
+            Status::BrokenPipe,
         ];
         for e in cases {
             let ret = e.to_syscall_ret();
             assert!(ret < 0, "{:?} maps to non-negative", e);
             assert_eq!(
-                Errno::from_syscall_ret(ret),
+                Status::from_syscall_ret(ret),
                 Some(e),
                 "round-trip failure for {:?}",
                 e
@@ -290,37 +290,37 @@ mod error_tests {
 
     #[test]
     fn non_negative_is_not_error() {
-        assert_eq!(Errno::from_syscall_ret(0), None);
-        assert_eq!(Errno::from_syscall_ret(42), None);
-        assert_eq!(Errno::from_syscall_ret(i64::MAX), None);
+        assert_eq!(Status::from_syscall_ret(0), None);
+        assert_eq!(Status::from_syscall_ret(42), None);
+        assert_eq!(Status::from_syscall_ret(i64::MAX), None);
     }
 
     #[test]
     fn unknown_negative_returns_none() {
         // -999 is not in our errno table.
-        assert_eq!(Errno::from_syscall_ret(-999), None);
+        assert_eq!(Status::from_syscall_ret(-999), None);
     }
 
     #[test]
     fn cap_specific_errnos_have_expected_values() {
         // These wire-format numbers are part of the ABI freeze.
-        assert_eq!(Errno::ECAPKIND as i64, 200);
-        assert_eq!(Errno::ECAPPERMS as i64, 201);
-        assert_eq!(Errno::ECAPSTALE as i64, 202);
+        assert_eq!(Status::CapKind as i64, 200);
+        assert_eq!(Status::CapPerms as i64, 201);
+        assert_eq!(Status::CapStale as i64, 202);
     }
 
     /// `crates/core/syscall`'s handlers have returned `-99` as their own
     /// `E_PERM` (`handlers.rs::E_PERM`, 30 call sites) since before this
     /// table existed. This pins the value AND that the table now resolves
-    /// it — before this fix, `Errno::from_syscall_ret(-99)` was `None`
+    /// it — before this fix, `Status::from_syscall_ret(-99)` was `None`
     /// despite `-99` being a real, common, deliberate return value from
     /// this ABI, contradicting `abi/src/lib.rs`'s claim to be the single
     /// source of truth for error codes.
     #[test]
     fn minus_99_is_a_real_errno_not_an_unknown_value() {
-        assert_eq!(Errno::ENOTOWNER as i64, 99);
-        assert_eq!(Errno::ENOTOWNER.to_syscall_ret(), -99);
-        assert_eq!(Errno::from_syscall_ret(-99), Some(Errno::ENOTOWNER));
+        assert_eq!(Status::NotOwner as i64, 99);
+        assert_eq!(Status::NotOwner.to_syscall_ret(), -99);
+        assert_eq!(Status::from_syscall_ret(-99), Some(Status::NotOwner));
     }
 }
 
@@ -1326,44 +1326,44 @@ mod typed_handle {
     }
 }
 
-/// The call families' typed errors (`azos_abi::call_error`): each `Errno`
+/// The call families' typed errors (`azos_abi::call_error`): each `Status`
 /// word decodes to the variant this table names for it, in every family, and
 /// to `Other` carrying its number where the family does not name it; every
-/// `Errno` is named by some family.
+/// `Status` is named by some family.
 #[cfg(test)]
 mod errors {
     use azos_abi::call_error::*;
     use azos_abi::cap::{targets::File, Cap, CapError};
-    use azos_abi::error::Errno::{self, *};
+    use azos_abi::error::Status;
     use core::mem::size_of;
     use core::num::NonZeroU16;
     use std::collections::BTreeSet;
 
-    fn errno(e: Errno) -> u16 {
+    fn code(e: Status) -> u16 {
         -e.to_syscall_ret() as u16
     }
 
     // One family's expected table: the frame every family shares, then its
-    // own names. Checks every Errno against it and returns the errnos named.
+    // own names. Checks every Status against it and returns the statuses named.
     macro_rules! family {
         ($f:ident { $($e:ident => $v:ident,)* }) => {{
-            let table: &[(Errno, $f)] = &[
-                (ECAPSTALE, $f::Cap(CapError::Stale)),
-                (ECAPKIND, $f::Cap(CapError::WrongKind)),
-                (ECAPPERMS, $f::Cap(CapError::MissingPerms)),
-                (EMFILE, $f::Cap(CapError::NoSpace)),
-                (EINVAL, $f::Invalid),
-                (EFAULT, $f::Fault),
-                (ENOMEM, $f::NoMemory),
-                (ENOSYS, $f::Unsupported),
-                $(($e, $f::$v),)*
+            let table: &[(Status, $f)] = &[
+                (Status::CapStale, $f::Cap(CapError::Stale)),
+                (Status::CapKind, $f::Cap(CapError::WrongKind)),
+                (Status::CapPerms, $f::Cap(CapError::MissingPerms)),
+                (Status::TableFull, $f::Cap(CapError::NoSpace)),
+                (Status::Invalid, $f::Invalid),
+                (Status::Fault, $f::Fault),
+                (Status::NoMemory, $f::NoMemory),
+                (Status::Unsupported, $f::Unsupported),
+                $((Status::$e, $f::$v),)*
             ];
-            for &e in Errno::ALL.iter() {
+            for &e in Status::ALL.iter() {
                 let got = $f::from_word(e.to_syscall_ret() as isize);
                 let want = table.iter().find(|(n, _)| *n == e).map(|&(_, v)| v)
-                    .unwrap_or($f::Other(NonZeroU16::new(errno(e)).unwrap()));
+                    .unwrap_or($f::Other(NonZeroU16::new(code(e)).unwrap()));
                 assert_eq!(got, want, "{}::from_word({:?})", stringify!($f), e);
-                assert_eq!(got.errno(), errno(e), "{}: {:?} does not round-trip", stringify!($f), e);
+                assert_eq!(got.code(), code(e), "{}: {:?} does not round-trip", stringify!($f), e);
             }
             table.iter().map(|&(e, _)| e).collect::<Vec<_>>()
         }};
@@ -1371,83 +1371,83 @@ mod errors {
 
     fn every_family() -> BTreeSet<u16> {
         let mut named = BTreeSet::new();
-        let mut add = |v: Vec<Errno>| named.extend(v.into_iter().map(errno));
+        let mut add = |v: Vec<Status>| named.extend(v.into_iter().map(code));
         add(family!(TableError {
-            EPERM => Refused, ENOENT => NotFound, EDEADLINE => Expired, EACCES => Denied, EBADF => Closed,
+            Refused => Refused, NotFound => NotFound, Deadline => Expired, Denied => Denied, BadHandle => Closed,
         }));
-        add(family!(DomainError { EPERM => Refused, ENOENT => NoProfile, EACCES => Denied, }));
-        add(family!(SpawnError { EPERM => Refused, EACCES => NoGrant, EBUSY => Busy, }));
-        add(family!(StopError { EPERM => Refused, ESRCH => NoTask, EAGAIN => Contained, EACCES => Denied, }));
-        add(family!(WaitError { EPERM => Pending, ECHILD => NotHeld, EINTR => Interrupted, EACCES => Denied, }));
-        add(family!(SleepError { EPERM => Refused, EACCES => Denied, }));
-        add(family!(SchedError { EPERM => Refused, EBUSY => Busy, EACCES => Denied, EAGAIN => Contained, }));
+        add(family!(DomainError { Refused => Refused, NotFound => NoProfile, Denied => Denied, }));
+        add(family!(SpawnError { Refused => Refused, Denied => NoGrant, Busy => Busy, }));
+        add(family!(StopError { Refused => Refused, NoTask => NoTask, Again => Contained, Denied => Denied, }));
+        add(family!(WaitError { Refused => Pending, NotChild => NotHeld, Interrupted => Interrupted, Denied => Denied, }));
+        add(family!(SleepError { Refused => Refused, Denied => Denied, }));
+        add(family!(SchedError { Refused => Refused, Busy => Busy, Denied => Denied, Again => Contained, }));
         add(family!(MemError {
-            EPERM => Refused, EACCES => Denied, EBUSY => Busy, EPURGED => Purged, EEXIST => Exists,
-            EBADF => Closed, EAGAIN => Contained,
+            Refused => Refused, Denied => Denied, Busy => Busy, Purged => Purged, Exists => Exists,
+            BadHandle => Closed, Again => Contained,
         }));
         add(family!(FsError {
-            EPERM => Refused, ENOENT => NotFound, EEXIST => Exists, ENOTDIR => NotDir, EISDIR => IsDir,
-            EACCES => Denied, EROFS => ReadOnly, ENOSPC => NoSpace, ENAMETOOLONG => NameTooLong,
-            ENOTEMPTY => NotEmpty, EBUSY => Busy, EIO => Io,
+            Refused => Refused, NotFound => NotFound, Exists => Exists, NotDir => NotDir, IsDir => IsDir,
+            Denied => Denied, ReadOnly => ReadOnly, NoSpace => NoSpace, NameTooLong => NameTooLong,
+            NotEmpty => NotEmpty, Busy => Busy, Io => Io,
         }));
         add(family!(IoError {
-            EPERM => Refused, EEOF => Eof, EINTR => Interrupted, EAGAIN => Again, EIO => Io,
-            ENOSPC => NoSpace, EROFS => ReadOnly, EPIPE => BrokenPipe, ECANCELED => Canceled, EBADF => BadHandle,
+            Refused => Refused, Eof => Eof, Interrupted => Interrupted, Again => Again, Io => Io,
+            NoSpace => NoSpace, ReadOnly => ReadOnly, BrokenPipe => BrokenPipe, Canceled => Canceled, BadHandle => BadHandle,
         }));
         add(family!(NetError {
-            EPERM => Refused, EEOF => Eof, EAGAIN => WouldBlock, ETIMEDOUT => Timeout, EBUSY => Busy,
-            ENOTOWNER => NotOwner, EACCES => Denied, EAUTH => Auth, EREPLAY => Replay, EQUOTA => Quota,
+            Refused => Refused, Eof => Eof, Again => WouldBlock, TimedOut => Timeout, Busy => Busy,
+            NotOwner => NotOwner, Denied => Denied, Auth => Auth, Replay => Replay, Quota => Quota,
         }));
         add(family!(IpcError {
-            EPERM => Refused, EPEERDIED => PeerDied, EREVOKED => Revoked, ENOSENDERS => NoSenders,
-            EMSGFORM => Form, EDEADLINE => Deadline, EADMIT => Admission, ERTPROXY => RtProxy,
-            ETIMEDOUT => Timeout, ECANCELED => Canceled, EBUSY => Busy, EAGAIN => Again,
-            EABIVERSION => Abi, EPURGED => Purged, ENOENT => Over, ESRCH => NotHolder, EACCES => Denied,
+            Refused => Refused, PeerDied => PeerDied, Revoked => Revoked, NoSenders => NoSenders,
+            MsgForm => Form, Deadline => Deadline, Admission => Admission, RtProxy => RtProxy,
+            TimedOut => Timeout, Canceled => Canceled, Busy => Busy, Again => Again,
+            AbiVersion => Abi, Purged => Purged, NotFound => Over, NoTask => NotHolder, Denied => Denied,
         }));
         add(family!(RingError {
-            EPERM => Refused, EBUSY => Full, EAGAIN => Contained, EACCES => Denied, EIO => Io, EBADF => Closed,
-            EABIVERSION => Abi,
+            Refused => Refused, Busy => Full, Again => Contained, Denied => Denied, Io => Io, BadHandle => Closed,
+            AbiVersion => Abi,
         }));
         add(family!(PortError {
-            EPERM => NotServer, EBUSY => Busy, EAGAIN => Contained, ENOENT => NoSource, EBADF => Closed,
-            ENODEV => NoDevice, EACCES => Denied,
+            Refused => NotServer, Busy => Busy, Again => Contained, NotFound => NoSource, BadHandle => Closed,
+            NoDevice => NoDevice, Denied => Denied,
         }));
         add(family!(DeviceError {
-            EPERM => Refused, ENODEV => NoDevice, EBUSY => Taken, ENOENT => NotFound, ENOTOWNER => NotOwner,
-            EACCES => Denied, EIO => Io, ESAFETY => Safety, ETOPOLOGY => Topology,
+            Refused => Refused, NoDevice => NoDevice, Busy => Taken, NotFound => NotFound, NotOwner => NotOwner,
+            Denied => Denied, Io => Io, Safety => Safety, Topology => Topology,
         }));
-        add(family!(ModuleError { EPERM => Refused, EEXIST => Exists, EOTASIG => Signature, EROLLBACK => Rollback, }));
+        add(family!(ModuleError { Refused => Refused, Exists => Exists, Signature => Signature, Rollback => Rollback, }));
         named
     }
 
     #[test]
-    fn every_errno_decodes_to_its_documented_variant() {
+    fn every_status_decodes_to_its_documented_variant() {
         every_family();
     }
 
     #[test]
-    fn every_errno_is_named_by_a_family() {
+    fn every_status_is_named_by_a_family() {
         let named = every_family();
-        let missing: Vec<Errno> = Errno::ALL.iter().copied().filter(|&e| !named.contains(&errno(e))).collect();
+        let missing: Vec<Status> = Status::ALL.iter().copied().filter(|&e| !named.contains(&code(e))).collect();
         assert!(missing.is_empty(), "named by no family: {missing:?}");
     }
 
     #[test]
-    fn errno_all_is_every_number_the_table_decodes() {
-        let all: BTreeSet<u16> = Errno::ALL.iter().map(|&e| errno(e)).collect();
-        assert_eq!(all.len(), Errno::ALL.len(), "Errno::ALL repeats a code");
+    fn status_all_is_every_number_the_table_decodes() {
+        let all: BTreeSet<u16> = Status::ALL.iter().map(|&e| code(e)).collect();
+        assert_eq!(all.len(), Status::ALL.len(), "Status::ALL repeats a code");
         let decoded: BTreeSet<u16> =
-            (1..=u16::MAX).filter(|&n| Errno::from_syscall_ret(-(n as i64)).is_some()).collect();
+            (1..=u16::MAX).filter(|&n| Status::from_syscall_ret(-(n as i64)).is_some()).collect();
         assert_eq!(all, decoded);
     }
 
     #[test]
-    fn a_word_that_is_not_an_errno_decodes_to_other() {
+    fn a_word_that_is_not_a_status_decodes_to_other() {
         for w in [0, 1, 7, isize::MAX, -(u16::MAX as isize) - 1, isize::MIN] {
-            assert_eq!(FsError::from_word(w), FsError::Other(NOT_AN_ERRNO), "word {w}");
+            assert_eq!(FsError::from_word(w), FsError::Other(NOT_A_STATUS), "word {w}");
         }
         assert_eq!(IpcError::from_word(-300), IpcError::Other(NonZeroU16::new(300).unwrap()));
-        assert_eq!(IpcError::from_word(-300).errno(), 300);
+        assert_eq!(IpcError::from_word(-300).code(), 300);
     }
 
     #[test]

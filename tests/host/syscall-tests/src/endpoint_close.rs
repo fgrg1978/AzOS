@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // `SYS_CAP_CLOSE` on an `Endpoint` capability.
 //
-// It answered `ECAPKIND` while its own doc said a handle with nothing to
+// It answered `CapKind` while its own doc said a handle with nothing to
 // release "is just deleted", so ring 3 could not drop an endpoint handle (a
 // badged copy it derived on a server's endpoint, or the handle `beep` looks up
 // to a kernel-hosted endpoint, which lived until the task exited). These tests
@@ -13,7 +13,7 @@
 //     senders; the server and the other holders go on;
 //   * a derived badged copy goes alone: its source stays, and a copy made from
 //     it stays (a close is a delete, not a revoke);
-//   * a second close is `ECAPSTALE`, recorded;
+//   * a second close is `CapStale`, recorded;
 //   * the LAST `READ` capability of a task that serves the endpoint ends the
 //     role by the path of a server's death: a named endpoint stays unclaimed
 //     (callers get `Unserved`), an anonymous one is freed (callers get
@@ -25,7 +25,7 @@
 
 use super::harness::serial;
 use azos_abi::cap::{ty, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_ipc::cap::{targets::Endpoint, Cap, CapError};
 use azos_ipc::endpoint::{
     endpoint_create_cap, endpoint_dest_for, endpoint_named_cap, endpoint_owner_ref, endpoint_release_all,
@@ -84,7 +84,7 @@ fn teardown() {
     azos_ipc::cap_store::reset(CLIENT);
 }
 
-fn err(e: Errno) -> i64 {
+fn err(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
@@ -128,7 +128,7 @@ fn closing_a_call_right_deletes_it_and_a_second_close_is_stale() {
     assert_eq!(endpoint_owner_ref(r), Ok(SERVER), "closing a call right touched the server");
     assert_eq!(seen(), vec![], "a close was recorded as a denial");
 
-    assert_eq!(sys_close_typed(raw(call)), err(Errno::ECAPSTALE));
+    assert_eq!(sys_close_typed(raw(call)), err(Status::CapStale));
     assert_eq!(seen(), vec![stale_denial()]);
     assert_eq!(senders_of(r), Some(1), "a second close counted out again");
     teardown();
@@ -163,7 +163,7 @@ fn closing_a_derived_badged_copy_leaves_its_source_and_its_children() {
     assert_eq!(endpoint_dest_for(CLIENT, sibling.as_raw()), Ok(SERVER), "a close of the source revoked its copy");
     assert_eq!(sys_close_typed(u64::from(sibling.as_raw())), 0);
     assert_eq!(senders_of(r), Some(0));
-    assert_eq!(sys_close_typed(u64::from(copy.as_raw())), err(Errno::ECAPSTALE));
+    assert_eq!(sys_close_typed(u64::from(copy.as_raw())), err(Status::CapStale));
     teardown();
 }
 
@@ -227,7 +227,7 @@ fn closing_the_last_serving_grant_of_an_anonymous_endpoint_frees_it() {
     assert_eq!(sys_close_typed(raw(server)), 0);
 
     assert_eq!(endpoint_owner_ref(r), Err(EndpointCapError::Cap(CapError::Stale)), "the endpoint outlived its server's close");
-    assert_eq!(sys_close_typed(raw(server)), err(Errno::ECAPSTALE));
+    assert_eq!(sys_close_typed(raw(server)), err(Status::CapStale));
     teardown();
 }
 

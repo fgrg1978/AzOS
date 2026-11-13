@@ -207,7 +207,7 @@ SYS_INVOKE(handle, op, w0, w1, w2, w3)
   a1 = the op word: bits 0..16 the op, bit 16 INVOKE_REGS
   a2..a5 = four words        (register form, INVOKE_REGS set)
   a2 = pointer to a MsgDesc  (descriptor form, INVOKE_REGS clear)
-result a0: >= 0 the op's value, < 0 an Errno
+result a0: >= 0 the op's value, < 0 a Status
 replies a1..a4 (register form) / MsgDesc.words (descriptor form)
 ```
 
@@ -456,26 +456,26 @@ Source: `crates/core/abi/src/ipc_msg.rs`, `config/limits/Kconfig.limits`.
 
 ## Error model
 
-A failing call returns `-(errno)` as an `isize`; success is `>= 0`. `Errno` is
+A failing call returns `-(status)` as an `isize`; success is `>= 0`. `Status` is
 defined in `crates/core/abi/src/error.rs` (`#[repr(i64)]`, non-exhaustive).
-`Errno::to_syscall_ret()` and `Errno::from_syscall_ret()` convert; the latter
+`Status::to_syscall_ret()` and `Status::from_syscall_ret()` convert; the latter
 returns `None` for a non-negative value or a number it does not know.
 
 | Range | Codes |
 |---|---|
-| POSIX-aligned | `EPERM` 1, `ENOENT` 2, `ESRCH` 3, `EINTR` 4, `EIO` 5, `EBADF` 9, `ECHILD` 10, `EAGAIN` 11, `ENOMEM` 12, `EACCES` 13, `EFAULT` 14, `EBUSY` 16, `EEXIST` 17, `ENODEV` 19, `ENOTDIR` 20, `EISDIR` 21, `EINVAL` 22, `EMFILE` 24, `ENOSPC` 28, `EROFS` 30, `EPIPE` 32, `ENAMETOOLONG` 36, `ENOSYS` 38, `ENOTEMPTY` 39, `ETIMEDOUT` 110, `ECANCELED` 125 |
-| Authorization | `ENOTOWNER` 99: not the object's owner, or not otherwise authorized, for checks that are not a capability-table lookup |
-| Capabilities | `ECAPKIND` 200 (wrong kind), `ECAPPERMS` 201 (missing right), `ECAPSTALE` 202 (generation stale: revoked or freed) |
-| Policy | `ETOPOLOGY` 203 (not allowed by the signed topology), `ESAFETY` 204 (safety policy), `EAUTH` 205, `EREPLAY` 206, `EOTASIG` 207, `EROLLBACK` 208, `EQUOTA` 209, `EABIVERSION` 210 |
-| IPC | `EPEERDIED` 211 (the serving task died with the call queued or in service), `EREVOKED` 212 (the endpoint was destroyed), `ENOSENDERS` 213 (no sender left on the endpoint), `EMSGFORM` 215 (a v2 call taken by the fast accept), `EDEADLINE` 216 (deadline already passed), `ERTPROXY` 217 (a real-time task called a proxy endpoint), `EEOF` 218 (end of a stream), `EADMIT` 220 (the server cannot meet the call's remaining deadline: the descriptor carries the counter-offer) |
-| Memory | `EPURGED` 219 (a volatile memory object lost its frames to memory pressure: the map or clone has nothing to use) |
+| Common | `Refused` 1, `NotFound` 2, `NoTask` 3, `Interrupted` 4, `Io` 5, `BadHandle` 9, `NotChild` 10, `Again` 11, `NoMemory` 12, `Denied` 13, `Fault` 14, `Busy` 16, `Exists` 17, `NoDevice` 19, `NotDir` 20, `IsDir` 21, `Invalid` 22, `TableFull` 24, `NoSpace` 28, `ReadOnly` 30, `BrokenPipe` 32, `NameTooLong` 36, `Unsupported` 38, `NotEmpty` 39, `TimedOut` 110, `Canceled` 125 |
+| Authorization | `NotOwner` 99: not the object's owner, or not otherwise authorized, for checks that are not a capability-table lookup |
+| Capabilities | `CapKind` 200 (wrong kind), `CapPerms` 201 (missing right), `CapStale` 202 (generation stale: revoked or freed) |
+| Policy | `Topology` 203 (not allowed by the signed topology), `Safety` 204 (safety policy), `Auth` 205, `Replay` 206, `Signature` 207, `Rollback` 208, `Quota` 209, `AbiVersion` 210 |
+| IPC | `PeerDied` 211 (the serving task died with the call queued or in service), `Revoked` 212 (the endpoint was destroyed), `NoSenders` 213 (no sender left on the endpoint), `MsgForm` 215 (a v2 call taken by the fast accept), `Deadline` 216 (deadline already passed), `RtProxy` 217 (a real-time task called a proxy endpoint), `Eof` 218 (end of a stream), `Admission` 220 (the server cannot meet the call's remaining deadline: the descriptor carries the counter-offer) |
+| Memory | `Purged` 219 (a volatile memory object lost its frames to memory pressure: the map or clone has nothing to use) |
 
-`EAGAIN` is also what a write-class op answers while containment is armed.
-`ETIMEDOUT` (110) is returned by the futex wait (see [ipc.md](ipc.md#futex)) and
-by the Linux personality; it is not an `Errno` variant.
+`Again` is also what a write-class op answers while containment is armed.
+`TimedOut` (110) is returned by the futex wait (see [ipc.md](ipc.md#futex)) and
+by the Linux personality.
 
 **Bare codes.** The fast-IPC family and some other calls return small negative
-values that are not `Errno` numbers. `-1` is a generic refusal and has the same
+values that are not `Status` numbers. `-1` is a generic refusal and has the same
 value as `-EPERM`; the contract of each call says which it means.
 
 | Call | Codes |
@@ -678,7 +678,7 @@ compare it at two places:
   `VDSO_ABI_VERSION_OFFSET` (84); `azos_libsys::abi_matches()` compares it with
   the version the program was built against.
 
-`Errno::EABIVERSION` (210) names a version mismatch; neither check above
+`Status::AbiVersion` (210) names a version mismatch; neither check above
 returns it (the loader refuses the image, and `abi_matches()` returns a bool).
 
 The vDSO page has its own `layout_version` (`VDSO_LAYOUT_VERSION`), separate

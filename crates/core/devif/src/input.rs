@@ -21,7 +21,7 @@
 //!   revokes the warrant it lent (with everything derived from it), writes the
 //!   [`EventRing::close`] word into the ring the old holder has and stops writing
 //!   it. The old holder's next call through the warrant fails in the kernel
-//!   (`-EREVOKED`), and its ring reads as closed.
+//!   (`Revoked`), and its ring reads as closed.
 //! * [`Input::release`] is the holder giving the focus up. It is accepted only
 //!   through the live warrant: a call through the plain endpoint, or through a
 //!   warrant of an earlier generation, is refused.

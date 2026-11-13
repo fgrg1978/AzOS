@@ -119,7 +119,7 @@ impl<const C: usize, const W: usize> CallTask<C, W> {
     pub(crate) fn call(&self, node: Option<u32>, msg: &mut MsgDesc, reply_ms: u64) -> IdlResult {
         const BUSY: IdlError = azos_devif::call_slot::BUSY;
         // Refused where the caller may not block, before anything is posted,
-        // as `kcall::call` refuses (counted, `-EBUSY`).
+        // as `kcall::call` refuses (counted, `Busy`).
         kcall::admit_blocking().map_err(|e| IdlError::Transport(e as isize))?;
         if !self.started.load(Ordering::Acquire) {
             return Err(IdlError::Transport(-1));

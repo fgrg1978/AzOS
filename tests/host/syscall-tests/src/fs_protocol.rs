@@ -4,14 +4,14 @@
 // interfaces name the kernel's own op numbers, and the kernel's `SYS_INVOKE`
 // dispatch of a file handle is their fast form. Driven through the real
 // entry (`invoke::sys_invoke`) with a file handle the caller does not hold:
-// an op the kernel serves answers the capability refusal (`-ECAPSTALE`), an
-// op it does not have answers `-EINVAL` from the dispatch, before any body.
+// an op the kernel serves answers the capability refusal (`CapStale`), an
+// op it does not have answers `Invalid` from the dispatch, before any body.
 
 use super::harness::serial;
 use crate::dispatch::SyscallOut;
 use crate::invoke::sys_invoke;
 use azos_abi::cap::{ty, CapHandle, CapKind};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{op, op_class, op_kind, CLASSES, CLASS_NET, INVOKE_REGS, NODE_MMAP};
 use azos_arch_api::PagePerms;
 use azos_devif::fs::{DirIdl, NodeIdl};
@@ -47,10 +47,10 @@ fn kernel_file_ops() -> BTreeSet<u16> {
                 let mut out = SyscallOut::new();
                 sys_invoke(stale, INVOKE_REGS | o as u64, a, b, c, d, &mut out)
             });
-            if rcs.contains(&Errno::ECAPSTALE.to_syscall_ret()) {
+            if rcs.contains(&Status::CapStale.to_syscall_ret()) {
                 served.insert(o);
             } else {
-                assert!(rcs.iter().all(|&rc| rc == Errno::EINVAL.to_syscall_ret()), "op {o:#x} answered {rcs:?}");
+                assert!(rcs.iter().all(|&rc| rc == Status::Invalid.to_syscall_ret()), "op {o:#x} answered {rcs:?}");
             }
         }
     }

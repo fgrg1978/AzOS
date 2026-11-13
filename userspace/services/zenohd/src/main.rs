@@ -285,10 +285,10 @@ fn main() -> ! {
 }
 
 /// The descriptor-form call on the endpoint word `ep`: 0, or the failed call's
-/// negative errno (`ECAPKIND` for a word that is no endpoint).
+/// negative errno (`CapKind` for a word that is no endpoint).
 fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
     match sys::CapRef::from_raw(ep) {
-        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.errno() as isize), |()| 0),
-        None => -(sys::Errno::ECAPKIND as isize),
+        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.code() as isize), |()| 0),
+        None => -(sys::Status::CapKind as isize),
     }
 }

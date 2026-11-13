@@ -19,17 +19,17 @@
 
 use azos_abi::cap::ty;
 use azos_abi::cap::{CapHandle, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{LOG_TRACE_GET_MASK, LOG_TRACE_INFO, LOG_TRACE_MAP, LOG_TRACE_REGION_BYTES, LOG_TRACE_SET_MASK};
 use azos_ipc::cap::{targets::Trace, Cap, CapError};
 
 fn errno_for(e: CapError) -> i64 {
     match e {
-        CapError::Stale | CapError::Revoked => Errno::ECAPSTALE.to_syscall_ret(),
-        CapError::WrongKind => Errno::ECAPKIND.to_syscall_ret(),
-        CapError::MissingPerms => Errno::ECAPPERMS.to_syscall_ret(),
+        CapError::Stale | CapError::Revoked => Status::CapStale.to_syscall_ret(),
+        CapError::WrongKind => Status::CapKind.to_syscall_ret(),
+        CapError::MissingPerms => Status::CapPerms.to_syscall_ret(),
         CapError::Contained => crate::handlers::E_CONTAINED,
-        CapError::NoSpace => Errno::EMFILE.to_syscall_ret(),
+        CapError::NoSpace => Status::TableFull.to_syscall_ret(),
     }
 }
 
@@ -48,7 +48,7 @@ fn op_perms(op: u16) -> Option<CapPerms> {
 /// `LOG_TRACE_*`, `arg` its argument.
 pub fn trace_op(cap_raw: u64, op: u16, arg: u64) -> i64 {
     let Some(perms) = op_perms(op) else {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     };
     // The capability FIRST: a caller without it learns nothing, not even
     // whether the tracer is compiled in.
@@ -63,10 +63,10 @@ pub fn trace_op(cap_raw: u64, op: u16, arg: u64) -> i64 {
         return errno_for(e);
     }
     if op != LOG_TRACE_SET_MASK && arg != 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let Some((region, bytes)) = azos_ipc::trace::region_ref() else {
-        return Errno::ENOSYS.to_syscall_ret();
+        return Status::Unsupported.to_syscall_ret();
     };
     match op {
         LOG_TRACE_INFO => azos_trace::CLASSES as i64,
@@ -74,12 +74,12 @@ pub fn trace_op(cap_raw: u64, op: u16, arg: u64) -> i64 {
         LOG_TRACE_REGION_BYTES => bytes as i64,
         LOG_TRACE_SET_MASK => {
             if arg > u32::MAX as u64 {
-                return Errno::EINVAL.to_syscall_ret();
+                return Status::Invalid.to_syscall_ret();
             }
             azos_ipc::trace::set_mask(arg as u32) as i64
         }
         // Booked to the process, as every shared-memory mapping is.
         LOG_TRACE_MAP => crate::ipc_handlers::map_region_ref(azos_sched::current_proc_tid(), region, true, true),
-        _ => Errno::EINVAL.to_syscall_ret(),
+        _ => Status::Invalid.to_syscall_ret(),
     }
 }

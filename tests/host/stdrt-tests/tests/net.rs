@@ -24,7 +24,7 @@ mod addr;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_stdrt::netpure::{
     deadline, ephemeral_port, is_eof, kind_of, recv_step, timeout_ns, Addr, Backoff, Kind, Op, RecvStep, AF_INET, AF_INET6, EPHEMERAL_FIRST, RECV_MAX,
     SEND_MAX, SOCKADDR_V4_LEN, SOCKADDR_V6_LEN,
@@ -175,7 +175,7 @@ fn kinds_map_to_io_error_kinds() {
 /// pal's generic mapping does (permission denied) fails the connect row.
 #[test]
 fn native_results_map_per_call() {
-    let ret = |e: Errno| e.to_syscall_ret() as isize;
+    let ret = |e: Status| e.to_syscall_ret() as isize;
     assert_eq!(kind_of(-1, Op::Connect), Kind::ConnectionRefused);
     assert_eq!(kind_of(-1, Op::Socket), Kind::QuotaExceeded);
     assert_eq!(kind_of(-1, Op::Bind), Kind::AddrNotAvailable);
@@ -187,50 +187,50 @@ fn native_results_map_per_call() {
     assert_eq!(kind_of(-1, Op::Accept), Kind::InvalidInput);
     // The coded results are the same whichever call answered.
     for op in [Op::Socket, Op::Bind, Op::Connect, Op::SendStream, Op::SendDgram, Op::RecvDgram, Op::RecvStream, Op::Listen, Op::Accept] {
-        assert_eq!(kind_of(ret(Errno::EAGAIN), op), Kind::WouldBlock);
-        assert_eq!(kind_of(ret(Errno::EINTR), op), Kind::Interrupted);
-        assert_eq!(kind_of(ret(Errno::EINVAL), op), Kind::InvalidInput);
-        assert_eq!(kind_of(ret(Errno::EBADF), op), Kind::InvalidInput);
-        assert_eq!(kind_of(ret(Errno::ECAPSTALE), op), Kind::InvalidInput);
-        assert_eq!(kind_of(ret(Errno::ECAPKIND), op), Kind::InvalidInput);
-        assert_eq!(kind_of(ret(Errno::ECAPPERMS), op), Kind::PermissionDenied);
-        assert_eq!(kind_of(ret(Errno::ENOTOWNER), op), Kind::PermissionDenied);
-        assert_eq!(kind_of(ret(Errno::EACCES), op), Kind::PermissionDenied);
-        assert_eq!(kind_of(ret(Errno::EMFILE), op), Kind::QuotaExceeded);
-        assert_eq!(kind_of(ret(Errno::EQUOTA), op), Kind::QuotaExceeded);
-        assert_eq!(kind_of(ret(Errno::ENOSPC), op), Kind::QuotaExceeded);
-        assert_eq!(kind_of(ret(Errno::ENOMEM), op), Kind::OutOfMemory);
-        assert_eq!(kind_of(ret(Errno::EPIPE), op), Kind::BrokenPipe);
-        assert_eq!(kind_of(ret(Errno::ENOSYS), op), Kind::Unsupported);
+        assert_eq!(kind_of(ret(Status::Again), op), Kind::WouldBlock);
+        assert_eq!(kind_of(ret(Status::Interrupted), op), Kind::Interrupted);
+        assert_eq!(kind_of(ret(Status::Invalid), op), Kind::InvalidInput);
+        assert_eq!(kind_of(ret(Status::BadHandle), op), Kind::InvalidInput);
+        assert_eq!(kind_of(ret(Status::CapStale), op), Kind::InvalidInput);
+        assert_eq!(kind_of(ret(Status::CapKind), op), Kind::InvalidInput);
+        assert_eq!(kind_of(ret(Status::CapPerms), op), Kind::PermissionDenied);
+        assert_eq!(kind_of(ret(Status::NotOwner), op), Kind::PermissionDenied);
+        assert_eq!(kind_of(ret(Status::Denied), op), Kind::PermissionDenied);
+        assert_eq!(kind_of(ret(Status::TableFull), op), Kind::QuotaExceeded);
+        assert_eq!(kind_of(ret(Status::Quota), op), Kind::QuotaExceeded);
+        assert_eq!(kind_of(ret(Status::NoSpace), op), Kind::QuotaExceeded);
+        assert_eq!(kind_of(ret(Status::NoMemory), op), Kind::OutOfMemory);
+        assert_eq!(kind_of(ret(Status::BrokenPipe), op), Kind::BrokenPipe);
+        assert_eq!(kind_of(ret(Status::Unsupported), op), Kind::Unsupported);
         assert_eq!(kind_of(-110, op), Kind::TimedOut);
         assert_eq!(kind_of(-4242, op), Kind::Other);
     }
 }
 
-/// The end of a stream is `-EEOF` and nothing else: a bare `-1` (a socket with
+/// The end of a stream is `Eof` and nothing else: a bare `-1` (a socket with
 /// no connection, a buffer the kernel could not write) and a coded refusal are
 /// errors, so a reset or revoked handle never reads as a clean end of file.
 /// The kernel side is pinned by source: both receive handlers turn the
-/// socket layer's `-1` into `-EEOF` only for a connection that has ended.
+/// socket layer's `-1` into `Eof` only for a connection that has ended.
 /// **Canary:** `is_eof(-1)` (the old reading) fails the first row.
 #[test]
 fn only_the_eof_code_ends_a_stream() {
     assert!(!is_eof(-1));
-    assert!(!is_eof(Errno::ECAPSTALE.to_syscall_ret() as isize));
-    assert!(!is_eof(Errno::EPIPE.to_syscall_ret() as isize));
+    assert!(!is_eof(Status::CapStale.to_syscall_ret() as isize));
+    assert!(!is_eof(Status::BrokenPipe.to_syscall_ret() as isize));
     assert!(!is_eof(0));
     assert!(!is_eof(1));
-    assert!(is_eof(Errno::EEOF.to_syscall_ret() as isize));
+    assert!(is_eof(Status::Eof.to_syscall_ret() as isize));
     assert_eq!(kind_of(-1, Op::RecvStream), Kind::NotConnected);
     assert_eq!(KERNEL_HANDLERS.matches("socket_stream_ended(fd as i32)").count(), 2);
-    assert!(KERNEL_HANDLERS.contains("Errno::EEOF.to_syscall_ret()"));
+    assert!(KERNEL_HANDLERS.contains("Status::Eof.to_syscall_ret()"));
     assert!(KERNEL_SOCKET.contains("pub fn socket_stream_ended(fd: i32) -> bool"));
 }
 
 /// `std::net::TcpListener` is the native listener, as sshd's is through
 /// libsys: `bind` makes a stream socket and listens (`NODE_BIND`, then
 /// `NODE_LISTEN`), `accept` polls `NODE_ACCEPT`, whose "nobody waiting" is
-/// `-EAGAIN` (`WouldBlock`, so the poll waits or a nonblocking listener
+/// `Again` (`WouldBlock`, so the poll waits or a nonblocking listener
 /// returns), and a taken port is `AddrInUse`. The kernel side is pinned by
 /// source. **Canary:** the old `TcpListener(!)`, whose `bind` answered
 /// `Unsupported`, fails the first two rows.
@@ -241,14 +241,14 @@ fn the_std_listener_listens_and_accepts_through_the_native_ops() {
     assert!(!STD_NET.contains("TcpListener(!)"));
     assert!(STDRT_NET.contains("invoke(held.h(), inv::NODE_LISTEN, [0; 4])"));
     assert!(STDRT_NET.contains("invoke(held.h(), inv::NODE_ACCEPT, [0; 4])"));
-    assert_eq!(kind_of(Errno::EAGAIN.to_syscall_ret() as isize, Op::Accept), Kind::WouldBlock);
+    assert_eq!(kind_of(Status::Again.to_syscall_ret() as isize, Op::Accept), Kind::WouldBlock);
     assert_eq!(kind_of(-1, Op::Listen), Kind::AddrInUse);
-    // NODE_ACCEPT with nothing waiting answers -EAGAIN; NODE_LISTEN is the
+    // NODE_ACCEPT with nothing waiting answers Again; NODE_LISTEN is the
     // socket layer's 0 or -1; sshd uses the same two ops through libsys.
     // A failed accept goes through `accept_failure`: EAGAIN when nobody is
     // waiting, EACCES only for a connection the egress gate refused.
     assert!(KERNEL_HANDLERS.contains("    if conn < 0 {\n        return accept_failure(conn);"));
-    assert!(KERNEL_HANDLERS.contains("azos_abi::error::Errno::EAGAIN.to_syscall_ret()\n    }\n}"));
+    assert!(KERNEL_HANDLERS.contains("azos_abi::error::Status::Again.to_syscall_ret()\n    }\n}"));
     assert!(KERNEL_HANDLERS.contains("azos_net::socket_listen_bound(fd as i32) as i64"));
     assert!(LIBSYS.contains("invoke(cap, invoke_abi::NODE_LISTEN, [0; 4]).0"));
     assert!(LIBSYS.contains("invoke(cap, invoke_abi::NODE_ACCEPT, [0; 4]).0"));
@@ -315,7 +315,7 @@ fn the_buffer_limits_are_the_kernels() {
     assert!(KERNEL_HANDLERS.contains("(len as usize).min(4096)"));
 }
 
-/// A datagram socket answers `-EAGAIN` for "nothing yet" and `0` for an empty
+/// A datagram socket answers `Again` for "nothing yet" and `0` for an empty
 /// datagram; a stream answers `0` for "nothing yet".
 ///
 /// **Canary.** Make `recv_step` read `0` as `Wait` on a datagram socket: an

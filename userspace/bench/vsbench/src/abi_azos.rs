@@ -299,9 +299,9 @@ impl Proc for AzosAbi {
         // whole file refuses elsewhere.
         //
         // `DOMAIN_WAIT` was added because this lane needed it. Its `-1`
-        // means "that child is still running"; `-ECHILD` (-10) means it is not
+        // means "that child is still running"; `NotChild` (-10) means it is not
         // ours or was already reaped, and no amount of polling changes that —
-        // so an unexpected `-ECHILD` is reported rather than spun on.
+        // so an unexpected `NotChild` is reported rather than spun on.
         for _ in 0..POLL_BOUND {
             let r = sys::waitpid(child as u32, core::ptr::null_mut());
             if r == child {
@@ -442,7 +442,7 @@ impl Shell for AzosAbi {
     /// small fd from 3, which `file_dup_close` duplicates.
     fn file_hold(&self) -> Result<u64, i64> {
         let Some(fd) = (3..sys::FD_TABLE_LEN as u64).find(|&f| sys::fd_get(f) == sys::FdEntry::Closed) else {
-            return Err(-24); // EMFILE
+            return Err(-24); // TableFull
         };
         let h = sys::open_root(b"/fat/VSBENCH.ELF\0", 0);
         if h < 0 {

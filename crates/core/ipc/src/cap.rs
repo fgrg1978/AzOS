@@ -18,7 +18,7 @@
 //! pub fn sys_file_write(handle: u32, data_ptr: *const u8, len: usize) -> i64;
 //!
 //! // The new, kind-typed shape:
-//! pub fn sys_file_write(cap: Cap<Port>, data_ptr: *const u8, len: usize) -> Result<usize, Errno>;
+//! pub fn sys_file_write(cap: Cap<Port>, data_ptr: *const u8, len: usize) -> Result<usize, Status>;
 //! ```
 //!
 //! A `Cap<Port>` cannot be passed where `Cap<Socket>` is expected;
@@ -34,8 +34,8 @@
 //! 4. The handle's kind tag matches `T::TYPE`.
 //! 5. The slot's permission bits hold what the use needs.
 //!
-//! Any failure returns [`Errno::ECAPSTALE`], [`Errno::ECAPKIND`], or
-//! [`Errno::ECAPPERMS`].
+//! Any failure returns [`Status::CapStale`], [`Status::CapKind`], or
+//! [`Status::CapPerms`].
 //!
 //! ## Generation rollover
 //!
@@ -2227,7 +2227,7 @@ impl CapTable {
 
     /// Grant a fresh cap, returning a typed handle.
     ///
-    /// Returns `None` if every slot is occupied (`EMFILE`).
+    /// Returns `None` if every slot is occupied (`TableFull`).
     pub fn grant<T: CapTarget>(&self, perms: CapPerms, resource: u32) -> Option<Cap<T>> {
         // Single allocation path shared with `grant_raw` on purpose: the
         // generation invariant (never 0, always bumped on reuse) is what makes

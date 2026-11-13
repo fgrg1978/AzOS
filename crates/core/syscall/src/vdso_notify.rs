@@ -13,7 +13,7 @@
 #[cfg(not(feature = "use-robot"))]
 use crate::no_robot::{robot as azos_robot};
 use core::sync::atomic::{AtomicU64, Ordering};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 
 use azos_abi::sensor_sample::instance::{ENCODER, ODOM};
 
@@ -93,14 +93,14 @@ pub fn vdso_task_tick(now: u64) {
 /// return its user address. Idempotent while the mapping stands.
 pub fn sys_vdso_task_map() -> i64 {
     let Some(f) = azos_sched::scheduler::current_task_vdso_facts() else {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     };
     let user_pt = azos_sched::current_user_pt();
     if user_pt == 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let Some(claim) = azos_mm::vdso::task_page_claim(f.idx, f.tid) else {
-        return Errno::ENOMEM.to_syscall_ret();
+        return Status::NoMemory.to_syscall_ret();
     };
     if let Some(va) = claim.mapped_va {
         // Still mapped in THIS address space (an exec replaced it otherwise).
@@ -114,7 +114,7 @@ pub fn sys_vdso_task_map() -> i64 {
             azos_mm::vdso::task_page_set_va(f.idx, f.tid, va);
             va as i64
         }
-        None => Errno::ENOMEM.to_syscall_ret(),
+        None => Status::NoMemory.to_syscall_ret(),
     }
 }
 
@@ -142,13 +142,13 @@ pub fn release_task_page(tid: u32) {
 /// `bind_vdso`; the capability question is the server's). `Ok(true)` when the
 /// type is published at every timer interrupt, `Ok(false)` when it is bound
 /// but has no interrupt-safe source (its slot stays unpublished), `Err` when
-/// the caller has not mapped its page (`ENOENT`) or is no task (`EINVAL`).
-pub fn bind_sensor(tid: u32, t: u32) -> Result<bool, Errno> {
+/// the caller has not mapped its page (`NotFound`) or is no task (`Invalid`).
+pub fn bind_sensor(tid: u32, t: u32) -> Result<bool, Status> {
     let Some(f) = azos_sched::scheduler::current_task_vdso_facts() else {
-        return Err(Errno::EINVAL);
+        return Err(Status::Invalid);
     };
     if !azos_mm::vdso::task_page_bind_sensor(f.idx, tid, t) {
-        return Err(Errno::ENOENT);
+        return Err(Status::NotFound);
     }
     Ok(isr_sampled(t))
 }
@@ -201,7 +201,7 @@ pub fn ring_word(key: azos_sched::futex::Key) {
 /// a call that compares the word takes its key from [`futex_look`].
 fn futex_word(uaddr: u64) -> Result<(azos_sched::futex::Key, bool), i64> {
     if uaddr & 3 != 0 {
-        return Err(Errno::EINVAL.to_syscall_ret());
+        return Err(Status::Invalid.to_syscall_ret());
     }
     // The mapping is the process's, whichever thread asks.
     let tid = azos_sched::current_proc_tid();
@@ -210,7 +210,7 @@ fn futex_word(uaddr: u64) -> Result<(azos_sched::futex::Key, bool), i64> {
     }
     azos_sched::futex::private_key(uaddr)
         .map(|key| (key, false))
-        .ok_or(Errno::EFAULT.to_syscall_ret())
+        .ok_or(Status::Fault.to_syscall_ret())
 }
 
 /// The key AND the value of the 4-aligned futex word at `uaddr`, from ONE look
@@ -294,37 +294,37 @@ pub fn keyed_shm_word_settle(tid: u32, uaddr: u64, key: (u32, usize), write: boo
 
 /// One read of the futex word at `uaddr` through the caller's own mapping
 /// before a wait takes the futex table (`azos_sched::futex::wait`): a word
-/// that cannot be read is refused (`-EFAULT`) and one that does not hold
-/// `expected` answered (`-EAGAIN`: it did not at a point of the call, all
-/// `-EAGAIN` promises) with neither the table nor a look at the mappings,
+/// that cannot be read is refused (`Fault`) and one that does not hold
+/// `expected` answered (`Again`: it did not at a point of the call, all
+/// `Again` promises) with neither the table nor a look at the mappings,
 /// and a word that matches is then at a resolved page for the look under the
 /// lock, the look that decides. A shm word is read here through the user's
 /// mapping as any other word: which word it is, is the look's to decide.
 pub fn futex_precheck(uaddr: u64, expected: u32) -> Result<(), i64> {
     match azos_sched::UserPtr::<u32>::new(uaddr).read() {
-        Err(_) => Err(Errno::EFAULT.to_syscall_ret()),
-        Ok(v) if v != expected => Err(Errno::EAGAIN.to_syscall_ret()),
+        Err(_) => Err(Status::Fault.to_syscall_ret()),
+        Ok(v) if v != expected => Err(Status::Again.to_syscall_ret()),
         Ok(_) => Ok(()),
     }
 }
 
 /// `SYS_FUTEX_WAIT`: `a0 = uaddr`, `a1 = expected`, `a2 = timeout_ns`
-/// (0: none). `0` woken by a `SYS_FUTEX_WAKE` on the same word; `-EAGAIN` the
-/// word did not hold `expected` (nothing blocked); `-ETIMEDOUT`; `-EINTR` a
+/// (0: none). `0` woken by a `SYS_FUTEX_WAKE` on the same word; `Again` the
+/// word did not hold `expected` (nothing blocked); `TimedOut`; `Interrupted` a
 /// stop, or the scheduler refused to block (preemption disabled);
-/// `-EINVAL` misaligned; `-EFAULT` unreadable.
+/// `Invalid` misaligned; `Fault` unreadable.
 pub fn sys_futex_wait(uaddr: u64, a1: u64, timeout_ns: u64) -> i64 {
     use azos_abi::syscall_nr::{futex_op, FUTEX_OP_PI_LOCK, FUTEX_OP_PI_TRYLOCK};
     use azos_sync::pi_futex::PiCmd;
     if uaddr & 3 != 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let (op, expected) = futex_op(a1);
     match op {
         0 => {}
         FUTEX_OP_PI_LOCK => return futex_pi(uaddr, true, PiCmd::Lock { deadline: deadline_after(timeout_ns) }),
         FUTEX_OP_PI_TRYLOCK => return futex_pi(uaddr, true, PiCmd::TryLock),
-        _ => return Errno::EINVAL.to_syscall_ret(),
+        _ => return Status::Invalid.to_syscall_ret(),
     }
     if let Err(e) = futex_precheck(uaddr, expected) {
         return e;
@@ -366,13 +366,13 @@ pub(crate) fn futex_pi(uaddr: u64, shared: bool, cmd: azos_sync::pi_futex::PiCmd
 
 /// A PI word of a shm region, resolved through the caller's process mapping
 /// on every access (N10b): a relock after the sleep never trusts a page
-/// taken before it, and an unmapped region answers `EFAULT`. Each access runs
+/// taken before it, and an unmapped region answers `Fault`. Each access runs
 /// with the region table held (`vdso_notify::with_keyed_shm_word`), so the
 /// frame cannot change owner under it, and only while the mapping still names
 /// the word of `key` (the region and offset the call is keyed by): a region
-/// mapped at `uaddr` since answers `EFAULT`, so the PI state of one key never
+/// mapped at `uaddr` since answers `Fault`, so the PI state of one key never
 /// reads or swaps another key's word. The swap also needs the mapping writable
-/// now, a writable object and a page no clone shares, else `EFAULT`. Its only
+/// now, a writable object and a page no clone shares, else `Fault`. Its only
 /// fault-in is waiting for the region table: only the owner's `SYS_MO_MAP`
 /// protect changes a shm mapping's access (no kernel path write-protects one
 /// for a while), and a writable mapping has no clone-shared page (the map and
@@ -405,7 +405,7 @@ impl azos_sched::futex::PiWord for ShmPiWord {
 }
 
 /// `SYS_FUTEX_WAKE`: `a0 = uaddr`, `a1 = n`. Wakes up to `n` waiters on the
-/// word and returns how many; `-EINVAL`/`-EFAULT` as [`sys_futex_wait`] (a
+/// word and returns how many; `Invalid`/`Fault` as [`sys_futex_wait`] (a
 /// word nobody can read is no futex).
 pub fn sys_futex_wake(uaddr: u64, a1: u64) -> i64 {
     use azos_abi::syscall_nr::{futex_op, FUTEX_OP_PI_UNLOCK};
@@ -413,14 +413,14 @@ pub fn sys_futex_wake(uaddr: u64, a1: u64) -> i64 {
     match op {
         0 => {}
         FUTEX_OP_PI_UNLOCK if uaddr & 3 == 0 => return futex_pi(uaddr, true, azos_sync::pi_futex::PiCmd::Unlock),
-        _ => return Errno::EINVAL.to_syscall_ret(),
+        _ => return Status::Invalid.to_syscall_ret(),
     }
     let (key, shm) = match futex_word(uaddr) {
         Ok(w) => w,
         Err(e) => return e,
     };
     if !shm && azos_sched::UserPtr::<u32>::new(uaddr).read().is_err() {
-        return Errno::EFAULT.to_syscall_ret();
+        return Status::Fault.to_syscall_ret();
     }
     wake_word(key, n)
 }

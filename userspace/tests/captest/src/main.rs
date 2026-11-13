@@ -112,19 +112,19 @@ impl abi_cases::Env for RingThree {
         let w = words.map(|v| v as u64);
         // A typed handle is never CAP_NULL, so ring 3 refuses that word itself, with the kernel's answer.
         if endpoint == 0 {
-            return -(sys::call_error::IpcError::Refused.errno() as isize);
+            return -(sys::call_error::IpcError::Refused.code() as isize);
         }
         // SAFETY: not zero (checked above); the case sends a forged word to see the kernel refuse it.
         let ep = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(endpoint as u32) };
         match sys::ipc::call(ep, w) {
             Ok(r) => r[0] as isize,
-            Err(e) => -(e.errno() as isize),
+            Err(e) => -(e.code() as isize),
         }
     }
     fn fast_reply(&mut self, handle: usize, words: [usize; 4]) -> isize {
         match sys::ipc::reply(handle as u64, words.map(|v| v as u64)) {
             Ok(()) => 0,
-            Err(e) => -(e.errno() as isize),
+            Err(e) => -(e.code() as isize),
         }
     }
     fn uptime(&mut self) -> usize {
@@ -210,8 +210,8 @@ fn expect_allowed(name: &[u8], rc: isize) {
 /// Refused with one SPECIFIC errno, not merely refused.
 ///
 /// The typed capability path does not answer `E_PERM`: it distinguishes
-/// "you hold no such capability" (`-ENOENT`) from "that handle names nothing"
-/// (`-ECAPSTALE`), and collapsing them into "some negative number" would let
+/// "you hold no such capability" (`NotFound`) from "that handle names nothing"
+/// (`CapStale`), and collapsing them into "some negative number" would let
 /// a handler that failed for an unrelated reason — a bad argument, an
 /// unimplemented syscall — pass as a capability refusal. The first draft of
 /// these three assertions used `expect_denied` and would have done exactly
@@ -220,11 +220,11 @@ fn expect_errno(name: &[u8], rc: isize, want: isize) {
     report(name, rc == want, rc);
 }
 
-/// From `azos_abi::error::Errno`, as returned by the typed path.
+/// From `azos_abi::error::Status`, as returned by the typed path.
 const E_NOENT: isize = -2;
-/// `Errno::ECAPPERMS` — the capability lacks the permission (or none is held).
+/// `Status::CapPerms` — the capability lacks the permission (or none is held).
 const E_CAPPERMS: isize = -201;
-/// `Errno::ECAPSTALE` — the handle names an empty or recycled slot.
+/// `Status::CapStale` — the handle names an empty or recycled slot.
 const E_CAPSTALE: isize = -202;
 
 /// The outcome of a device-interface call as the number the helpers above
@@ -268,7 +268,7 @@ const O_NO_SERVER: isize = -1000;
 
 /// Granted → admitted: a byte count, 0, or the driver's -1 ("nothing to
 /// report"). Every refusal on the typed path is another negative value
-/// (`-ENOENT` from the lookup, `-ECAPSTALE`, `-ECAPKIND`, `-ECAPPERMS`), and
+/// (`NotFound` from the lookup, `CapStale`, `CapKind`, `CapPerms`), and
 /// `expect_allowed`'s `!= E_PERM` would pass all of them.
 fn expect_admitted(name: &[u8], rc: isize) {
     report(name, rc >= 0 || rc == -1, rc);
@@ -488,7 +488,7 @@ impl BlockRing {
             return -1;
         }
         if let Err(e) = sys::ring::enter(&self.ring) {
-            return -(e.errno() as isize);
+            return -(e.code() as isize);
         }
         let mut waited = 0;
         let result = loop {
@@ -496,7 +496,7 @@ impl BlockRing {
                 Some(c) if c.tag() == tag => {
                     break match c.result() {
                         Ok(n) => n as isize,
-                        Err(e) => -(e.errno() as isize),
+                        Err(e) => -(e.code() as isize),
                     }
                 }
                 // One entry is in flight at a time: any other is a stray.
@@ -720,7 +720,7 @@ pub extern "C" fn _start() -> ! {
                      sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), 3), E_INVAL);
         let mut scratch = [0u8; 4];
         // Handle 0 names no kind at all: `SYS_INVOKE` refuses it as a malformed
-        // call (-EINVAL, as `send_typed(0)` in abitest), not as a stale slot.
+        // call (Invalid, as `send_typed(0)` in abitest), not as a stale slot.
         expect_errno(b"file_read_typed(0) [forged cap]",
                      sys::file_read_typed(0, &mut scratch), E_INVAL);
     }
@@ -737,7 +737,7 @@ pub extern "C" fn _start() -> ! {
         // Every name is beneath the task's root `Cap<Dir>` (read-only): the
         // write authority is the row's tree on `/fat` and `/tmp`.
         let root = sys::root_dir() as u32;
-        let rc = |r: Result<(), sys::Errno>| match r { Ok(()) => 0, Err(e) => e.to_syscall_ret() as isize };
+        let rc = |r: Result<(), sys::Status>| match r { Ok(()) => 0, Err(e) => e.to_syscall_ret() as isize };
         let mut st = [0u8; 48];
         let r = rc(sys::statfs_at(root, sys::cstr!(b"fat"), &mut st));
         report(b"statfs(/fat) -> 0", r == 0, r);
@@ -764,13 +764,13 @@ pub extern "C" fn _start() -> ! {
 
         // These five need a `Cap<File>` WRITE tree covering the
         // path. The QEMU topology grants autorun `/fat` and `/tmp` (a tmpfs
-        // directory); everything else is refused with -EACCES before the
+        // directory); everything else is refused with Denied before the
         // filesystem is asked, so the refusal says nothing about existence.
         const E_ACCES: isize = -13;
         expect_errno(b"truncate(/fat/NOSUCH.TXT) -> -ENOENT [tree /fat]",
                      rc(sys::truncate_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), 0)), E_NOENT);
         // Admitted, and answered by FAT32 itself: the target is no 8.3 name.
-        // (Not a missing source: that is -ENOENT now, asserted below, but
+        // (Not a missing source: that is NotFound now, asserted below, but
         // this one names the FAT32 name check itself.)
         expect_errno(b"rename(/fat/NOSUCH.TXT -> /fat/not-an-8.3-name) -> -EINVAL [tree /fat]",
                      rc(sys::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/not-an-8.3-name"))), E_INVAL);
@@ -804,7 +804,7 @@ pub extern "C" fn _start() -> ! {
 
         // `mkdir` and `unlink` reach FAT32 under `/fat` (they
         // used to know only the ramfs, so `mkdir /fat/X` answered -1), and
-        // `rename` answers with the real errno instead of -EIO. Everything
+        // `rename` answers with the real errno instead of Io. Everything
         // created here is removed again: this image is private to the row.
         const E_EXIST: isize = -17;
         const E_ISDIR: isize = -21;
@@ -1376,7 +1376,7 @@ const IRQ_KEY: u64 = 0x1_2034;
 fn port_rc(r: &Result<sys::Cap<sys::targets::Port>, sys::call_error::PortError>) -> isize {
     match r {
         Ok(p) => p.raw() as isize,
-        Err(e) => -(e.errno() as isize),
+        Err(e) => -(e.code() as isize),
     }
 }
 
@@ -1555,7 +1555,7 @@ fn irq_section() {
 
 /// A line the capability range admits and the interrupt
 /// controller does not implement (`ABSENT_IRQ`, granted by the qemu
-/// topology). The bind must answer -ENODEV — it used to answer 0 with a
+/// topology). The bind must answer NoDevice — it used to answer 0 with a
 /// binding no interrupt could reach — and the kernel prints how many
 /// bindings of the line are left after its undo (the row wants 0).
 fn absent_line(port: &sys::Cap<sys::targets::Port>) {

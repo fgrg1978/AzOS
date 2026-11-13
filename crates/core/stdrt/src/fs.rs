@@ -42,7 +42,7 @@ const ENOTDIR: isize = -20;
 
 static ROOT: AtomicU32 = AtomicU32::new(0);
 
-/// This task's root `Cap<Dir>`, looked up once; `ENOENT` when its row grants none.
+/// This task's root `Cap<Dir>`, looked up once; `NotFound` when its row grants none.
 fn root() -> Result<u32, isize> {
     let h = ROOT.load(Ordering::Relaxed);
     if h != 0 {
@@ -84,7 +84,7 @@ fn with_cwd<T>(f: impl FnOnce(&mut Cwd) -> T) -> T {
 }
 
 /// The working directory: the spawner's, or what a program changed it to;
-/// `ENAMETOOLONG` when the spawner's does not fit a path.
+/// `NameTooLong` when the spawner's does not fit a path.
 pub fn getcwd() -> Result<AbsPath, isize> {
     with_cwd(|c| {
         if let Cwd::Unset = *c {
@@ -155,7 +155,7 @@ pub fn open(path: &[u8], flags: u64) -> Result<u32, isize> {
     let (dir, name) = beneath(&abs)?;
     let h = invoke(dir, inv::NODE_OPENAT, [name.as_ptr() as u64, flags, 0, 0]).0;
     // "-1 if the open fails": the call gives no reason, so a stat names one. A name that is
-    // not there is `ENOENT` (for a create, the missing parent: make it, then retry);
+    // not there is `NotFound` (for a create, the missing parent: make it, then retry);
     // otherwise the open was refused for want of authority.
     if h == -1 {
         let creating = flags & crate::fspure::O_CREAT != 0;
@@ -171,7 +171,7 @@ pub fn open(path: &[u8], flags: u64) -> Result<u32, isize> {
 
 /// Entry `index` of the directory `path`: its name into `name` (NUL-padded) and
 /// whether it is a directory; `None` past the last entry. An entry whose name did
-/// not fit the buffer is `Err(ENAMETOOLONG)`: its prefix would name another file.
+/// not fit the buffer is `Err(NameTooLong)`: its prefix would name another file.
 pub fn readdir(path: &[u8], index: u32, name: &mut [u8; READDIR_NAME_BYTES]) -> Result<Option<bool>, isize> {
     let abs = resolve(path)?;
     let (dir, rel) = beneath(&abs)?;
@@ -194,7 +194,7 @@ pub fn mkdir(path: &[u8]) -> Result<(), isize> {
     done(invoke(dir, inv::NODE_MKDIRAT, [name.as_ptr() as u64, 0, 0, 0]).0)
 }
 
-/// Remove the file `path`; a directory is refused (`EISDIR`), as `unlink` does.
+/// Remove the file `path`; a directory is refused (`IsDir`), as `unlink` does.
 pub fn unlink(path: &[u8]) -> Result<(), isize> {
     let abs = resolve(path)?;
     if stat_abs(&abs)?.is_dir() {

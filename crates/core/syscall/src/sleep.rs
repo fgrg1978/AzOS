@@ -37,10 +37,10 @@ fn block_until(deadline: u64) {
 /// `SYS_SLEEP_UNTIL`: until `deadline_ns` nanoseconds on the counter, or
 /// for `deadline_ns` nanoseconds from now with `SLEEP_RELATIVE` in `flags`.
 /// Returns 0 after blocking, 1 without blocking when the deadline had already
-/// passed at entry, `-EINVAL` for a flag it does not know.
+/// passed at entry, `Invalid` for a flag it does not know.
 pub fn sys_sleep_until(deadline_ns: u64, flags: u64) -> i64 {
     if flags & !azos_abi::syscall_nr::SLEEP_RELATIVE != 0 {
-        return azos_abi::error::Errno::EINVAL.to_syscall_ret();
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
     }
     let deadline = if flags & azos_abi::syscall_nr::SLEEP_RELATIVE != 0 {
         get_time().saturating_add(ns_to_ticks_ceil(deadline_ns, TIMER_FREQ))

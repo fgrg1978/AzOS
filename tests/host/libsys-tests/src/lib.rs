@@ -681,7 +681,7 @@ mod port_event {
         let mut b = [0u8; 16];
         b[..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
         b[8] = azos_abi::syscall_nr::PORT_EVENT_NO_SENDERS;
-        b[10..12].copy_from_slice(&(azos_abi::error::Errno::ENOSENDERS as u16).to_le_bytes());
+        b[10..12].copy_from_slice(&(azos_abi::error::Status::NoSenders as u16).to_le_bytes());
         b[12..16].copy_from_slice(&0xABCDu32.to_le_bytes());
         assert_eq!(
             port_event_decode(&b),

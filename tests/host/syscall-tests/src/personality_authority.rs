@@ -83,7 +83,7 @@ fn the_personality_closes_its_probes_and_races() {
     assert!(init.contains("!azos_sched::scheduler::tid_is_linux(p.tid)"), "an entry of a recycled TID is reusable");
 }
 
-/// A call the personality answers `-ENOSYS`, and a translated call a seccomp
+/// A call the personality answers `Unsupported`, and a translated call a seccomp
 /// profile refuses, are counted per number (`NOT_ANSWERED`, `SECCOMP_REFUSED`):
 /// the evidence the next Linux call is added on. The count itself is
 /// `tests/host/linux-abi-tests` `unanswered_tally`; this reads that the two

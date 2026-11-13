@@ -5,7 +5,7 @@
 //! runs.
 
 use azos_abi::cap::{ty, CapHandle};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{join_words, split_words, uptime_words, DOMAIN_SELF, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
 use azos_abi::syscall_nr::*;
 use azos_micro::config::*;
@@ -235,7 +235,7 @@ fn a_task_cannot_reach_the_kernel_or_the_grants_but_reaches_what_it_was_given() 
     assert_eq!(s.sys(cap, SYS_INVOKE, [console, op, 0x10, 4, 0, 0]), Some(-1), "an address nobody gave it");
     assert_eq!(
         s.sys(cap, SYS_INVOKE, [console, LOG_CONSOLE_WRITE as usize, abase, 5, 0, 0]),
-        Some(-(Errno::EINVAL as isize)),
+        Some(-(Status::Invalid as isize)),
         "the register form only"
     );
 }
@@ -370,7 +370,7 @@ fn canary_the_shared_cases_catch_a_kernel_that_answers_differently() {
     assert_eq!(s.sys(cap, SYS_CAP_CLOSE, [h as usize, 0, 0, 0, 0, 0]), Some(0), "a live handle closes");
     assert_eq!(
         s.sys(cap, SYS_CAP_CLOSE, [h as usize, 0, 0, 0, 0, 0]),
-        Some(-(Errno::ECAPSTALE as isize)),
+        Some(-(Status::CapStale as isize)),
         "and is stale at once"
     );
     // Without the capability a call reaches no one.
@@ -456,7 +456,7 @@ fn a_server_that_ends_tells_the_callers_waiting_on_it() {
     assert_eq!(s.k.state(echo), State::Dead);
     assert_eq!(s.k.exit_code(echo), 9);
     let cap = s.run("CAPTEST.ELF");
-    assert_eq!(s.reg(cap, 0) as isize, -(Errno::EPEERDIED as isize));
+    assert_eq!(s.reg(cap, 0) as isize, -(Status::PeerDied as isize));
     // A later call finds no server.
     assert_eq!(s.sys(cap, SYS_IPC_CALL, [ep, 0, 1, 2, 3, 4]), Some(-1));
 }
@@ -509,17 +509,17 @@ fn spawn_ex_starts_a_row_under_a_launch_capability_and_only_then() {
     assert_eq!(tid, s.slot("SPAWNEE.ELF") as isize + 1);
     assert_eq!(s.k.state(s.slot("SPAWNEE.ELF")), State::Ready);
     // No free slot of the row left.
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Errno::EAGAIN as isize)));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Status::Again as isize)));
     // A row the caller holds no launch capability for.
     put(b"ECHO.ELF\0");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Errno::EACCES as isize)));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Status::Denied as isize)));
     // A name that is no row; a request block (not supported: no arguments).
     put(b"NOSUCH.ELF\0");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Errno::EACCES as isize)));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Status::Denied as isize)));
     put(b"SPAWNEE.ELF\0");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, at, 0, 0, 0, 0]), Some(-(Errno::EINVAL as isize)));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, at, 0, 0, 0, 0]), Some(-(Status::Invalid as isize)));
     // A path outside the caller's memory.
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [0x10, 0, 0, 0, 0, 0]), Some(-(Errno::EFAULT as isize)));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [0x10, 0, 0, 0, 0, 0]), Some(-(Status::Fault as isize)));
 }
 
 #[test]
@@ -535,7 +535,7 @@ fn spawn_ex_takes_the_longest_image_name_and_refuses_one_byte_more() {
         unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), at as *mut u8, name.len()) };
     };
     put(b"ABCDEFGHI.ELF\0");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Errno::EINVAL as isize)));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Status::Invalid as isize)));
     put(b"ABCDEFGH.ELF\0");
     assert_eq!(b"ABCDEFGH.ELF".len(), azos_abi::cap::launch_name::MAX);
     let tid = s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]).unwrap();
@@ -562,7 +562,7 @@ fn a_spawned_task_has_the_capabilities_of_its_row_and_a_dead_slot_starts_again()
     let first_incarnation = ep as usize;
     assert_eq!(
         s.sys(kid, SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, ty::LAUNCH.raw() as usize, 3, 0, 0]),
-        Some(-(Errno::ENOENT as isize)),
+        Some(-(Status::NotFound as isize)),
         "and none of its parent's"
     );
     s.sys(kid, SYS_EXIT, [7, 0, 0, 0, 0, 0]);
@@ -587,7 +587,7 @@ fn a_spawned_task_has_the_capabilities_of_its_row_and_a_dead_slot_starts_again()
     );
     assert_eq!(
         s.sys(kid, SYS_CAP_CLOSE, [first_incarnation, 0, 0, 0, 0, 0]),
-        Some(-(Errno::ECAPSTALE as isize)),
+        Some(-(Status::CapStale as isize)),
         "a handle of the dead incarnation"
     );
 }
@@ -609,7 +609,7 @@ fn only_the_server_holds_read_on_an_endpoint_and_closing_it_tells_the_callers() 
     assert_eq!(s.sys(echo, SYS_CAP_CLOSE, [ep as usize, 0, 0, 0, 0, 0]), Some(0));
     s.sys(echo, SYS_SLEEP_UNTIL, [1000000000, SLEEP_RELATIVE as usize, 0, 0, 0, 0]);
     let cap = s.run("CAPTEST.ELF");
-    assert_eq!(s.reg(cap, 0) as isize, -(Errno::EREVOKED as isize));
+    assert_eq!(s.reg(cap, 0) as isize, -(Status::Revoked as isize));
 }
 
 // ── priority ceiling, end to end ────────────────────────────────────────
@@ -697,7 +697,7 @@ fn a_profile_the_cbs_cannot_take_is_refused() {
 
 /// A capability moves with a call only in the descriptor form, which this
 /// kernel does not have: a call, a reply or an accept that names a descriptor
-/// (`a1`, the accept's `a0`) is refused with `-ENOSYS`, nothing queued, and
+/// (`a1`, the accept's `a0`) is refused with `Unsupported`, nothing queued, and
 /// the register form still works after it.
 #[test]
 fn the_descriptor_form_is_refused_and_the_register_form_still_works() {
@@ -706,7 +706,7 @@ fn the_descriptor_form_is_refused_and_the_register_form_still_works() {
     s.sys(echo, SYS_IPC_ACCEPT, [0; 6]);
     let cap = s.run("CAPTEST.ELF");
     let ep = s.sys(cap, SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, ty::ENDPOINT.raw() as usize, 0, 0, 0]).unwrap() as usize;
-    let enosys = Some(-(Errno::ENOSYS as isize));
+    let enosys = Some(-(Status::Unsupported as isize));
     assert_eq!(s.sys(cap, SYS_IPC_CALL, [ep, 0x1000, 0, 0, 0, 0]), enosys, "a descriptor call");
     assert_eq!(s.sys(cap, SYS_IPC_REPLY, [0, 0x1000, 0, 0, 0, 0]), enosys, "a descriptor reply");
     assert_eq!(s.sys(cap, SYS_IPC_ACCEPT, [0x1000, 0, 0, 0, 0, 0]), enosys, "a descriptor accept");

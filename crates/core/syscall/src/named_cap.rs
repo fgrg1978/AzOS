@@ -15,7 +15,7 @@
 //! slot; `tests/host/syscall-tests` pulls this file in with `#[path]`.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 
 /// Does `p` hold every right of `need` and none of `deny`?
 fn fits(p: CapPerms, need: CapPerms, deny: CapPerms) -> bool {
@@ -51,13 +51,13 @@ pub fn row_grants(row: Option<usize>, name: &[u8], need: CapPerms, deny: CapPerm
 }
 
 /// The answer to `CAP_INFO_ENDPOINT` for `tid`, seeded from `row`: its
-/// handle; `ENOENT` when the row grants no such right; `ECAPSTALE` when it
+/// handle; `NotFound` when the row grants no such right; `CapStale` when it
 /// grants one and `tid` holds none.
-pub fn lookup(tid: u32, row: Option<usize>, name: &[u8], need: CapPerms, deny: CapPerms) -> Result<CapHandle, Errno> {
+pub fn lookup(tid: u32, row: Option<usize>, name: &[u8], need: CapPerms, deny: CapPerms) -> Result<CapHandle, Status> {
     if let Some(h) = held(tid, name, need, deny) {
         return Ok(h);
     }
-    Err(if row_grants(row, name, need, deny) { Errno::ECAPSTALE } else { Errno::ENOENT })
+    Err(if row_grants(row, name, need, deny) { Status::CapStale } else { Status::NotFound })
 }
 
 /// `SYS_CAP_INFO` with `CAP_INFO_ENDPOINT`: `name_ptr`/`len` the endpoint's
@@ -66,11 +66,11 @@ pub fn lookup(tid: u32, row: Option<usize>, name: &[u8], need: CapPerms, deny: C
 pub(crate) fn sys_lookup(name_ptr: u64, len: u64, masks: u64) -> i64 {
     let len = len as usize;
     if len == 0 || len > azos_ipc::endpoint::ENDPOINT_NAME_MAX || masks >> 16 != 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let mut name = [0u8; azos_ipc::endpoint::ENDPOINT_NAME_MAX];
     if azos_sched::UserSlice::<u8>::new(name_ptr, len).read_into(&mut name[..len]).is_err() {
-        return Errno::EFAULT.to_syscall_ret();
+        return Status::Fault.to_syscall_ret();
     }
     let (need, deny) = (CapPerms::from_bits_truncate(masks as u8), CapPerms::from_bits_truncate((masks >> 8) as u8));
     let me = azos_sched::current_task_tid();

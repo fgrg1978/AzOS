@@ -9,7 +9,7 @@
 //! task's fault: `KILLED_SEGV`).
 //!
 //! Where the ISA has no port space (riscv64, aarch64: `PORTS` 0) the op
-//! answers `-ENODEV` before it looks at the handle: the same seam on every
+//! answers `NoDevice` before it looks at the handle: the same seam on every
 //! ISA, not a `cfg`.
 //!
 //! **Revocation.** The ports close with the capability: when it leaves its
@@ -21,7 +21,7 @@
 //! is already gone.
 
 use azos_abi::cap::{ioport_bounds, ty, CapHandle, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{CLASS_CTL, DEVICE_IOPORT_ENABLE};
 use azos_ipc::cap::{targets, Cap, CapError};
 use azos_ipc::cap_store::CapEvent;
@@ -31,10 +31,10 @@ use crate::invoke::{class_op, errno_cap, Call};
 /// Ops on a range of I/O ports the caller holds.
 pub(crate) fn ioport_op(c: &mut Call) -> i64 {
     if c.op != DEVICE_IOPORT_ENABLE {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     if azos_arch_api::ioport::PORTS == 0 {
-        return Errno::ENODEV.to_syscall_ret();
+        return Status::NoDevice.to_syscall_ret();
     }
     open_ports(c)
 }
@@ -42,7 +42,7 @@ pub(crate) fn ioport_op(c: &mut Call) -> i64 {
 /// The open itself, on an ISA that has a port space.
 pub(crate) fn open_ports(c: &mut Call) -> i64 {
     if c.w[..azos_abi::invoke::INVOKE_REG_WORDS].iter().any(|&w| w != 0) {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let cap: Cap<targets::IoPorts> = Cap::from_raw(CapHandle::from_raw(c.handle));
     let Some(table) = azos_ipc::cap_store::table_slot(c.tid) else { return errno_cap(CapError::Stale) };
@@ -69,10 +69,10 @@ pub(crate) fn open_ports(c: &mut Call) -> i64 {
     });
     match r.unwrap_or(Err(CapError::Stale)) {
         Ok(Some(Ok(()))) => 0,
-        Ok(Some(Err(None))) => Errno::ENODEV.to_syscall_ret(),
-        Ok(Some(Err(Some(azos_sched::ioport::EnableError::Full)))) => Errno::EMFILE.to_syscall_ret(),
-        Ok(Some(Err(Some(azos_sched::ioport::EnableError::NoPorts)))) => Errno::ENODEV.to_syscall_ret(),
-        Ok(None) => Errno::EINVAL.to_syscall_ret(),
+        Ok(Some(Err(None))) => Status::NoDevice.to_syscall_ret(),
+        Ok(Some(Err(Some(azos_sched::ioport::EnableError::Full)))) => Status::TableFull.to_syscall_ret(),
+        Ok(Some(Err(Some(azos_sched::ioport::EnableError::NoPorts)))) => Status::NoDevice.to_syscall_ret(),
+        Ok(None) => Status::Invalid.to_syscall_ret(),
         Err(e) => {
             crate::handlers::note_typed_denial_for(c.tid, ty::IOPORT, e);
             errno_cap(e)
@@ -82,7 +82,7 @@ pub(crate) fn open_ports(c: &mut Call) -> i64 {
 
 /// `SYS_CAP_CLOSE` of a port-range capability: the capability is revoked
 /// (`cap_store::revoke`: recorded, and told to [`ioport_cap_event`]), so the
-/// ports its holder's threads opened through it close. 0, or `-ECAPSTALE`
+/// ports its holder's threads opened through it close. 0, or `CapStale`
 /// for a handle that names no live slot of the caller's.
 pub(crate) fn ioport_close(raw: CapHandle) -> i64 {
     let tid = azos_sched::current_task_tid();

@@ -124,7 +124,7 @@ impl Pressure {
         let port = sys::port::create().and_then(|p| sys::port::bind(&p, sys::port::Source::Pressure, 0).map(|()| p));
         match port {
             Ok(port) => Pressure { port, level: 0, told: 0 },
-            Err(e) => fail(b"FAIL no pressure port", &[(b"rc", e.errno() as u64)]),
+            Err(e) => fail(b"FAIL no pressure port", &[(b"rc", e.code() as u64)]),
         }
     }
 

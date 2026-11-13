@@ -182,7 +182,7 @@ pub(crate) fn install_sched_hooks() {
     const _: () = assert!(azos_actuation::logger::NO_RECEIPT_AGE == azos_ipc::cap::NO_RECEIPT);
     azos_ipc::cap::set_receipt_probe(azos_actuation::logger::receipt_ages);
     // Runtime canary: a dead server's in-service calls are never
-    // completed with -EPEERDIED.
+    // completed with PeerDied.
     if canary!("ipc-no-peer-died") {
         azos_ipc::ep_queue::canary_no_peer_died();
     }

@@ -13,7 +13,7 @@
 // against a real Sv39 table, as in `file_ops_seam.rs`.
 
 use super::harness::serial;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
 use azos_sched::ShimExitNote;
 
@@ -46,8 +46,8 @@ fn read_status(host: *mut u8) -> i32 {
     i32::from_le_bytes(b)
 }
 
-fn echild() -> i64 { Errno::ECHILD.to_syscall_ret() }
-fn efault() -> i64 { Errno::EFAULT.to_syscall_ret() }
+fn echild() -> i64 { Status::NotChild.to_syscall_ret() }
+fn efault() -> i64 { Status::Fault.to_syscall_ret() }
 
 // ── SYS_GETPID / SYS_YIELD / SYS_EXIT ─────────────────────────────────────
 
@@ -130,7 +130,7 @@ fn wait_status_with_a_null_pointer_reaps_without_writing() {
     assert_eq!(super::sys_wait_status(0), -1, "the notice survived the reap");
 }
 
-/// Refusal: an unmapped status pointer is `EFAULT`, and the notice is GONE —
+/// Refusal: an unmapped status pointer is `Fault`, and the notice is GONE —
 /// the documented cost (the read is destructive and happens first). `-1`
 /// here would claim no child finished, which is false.
 #[test]
@@ -154,7 +154,7 @@ fn wait_status_with_nothing_finished_is_minus_one_and_writes_nothing() {
 
 // ── DOMAIN_WAIT ───────────────────────────────────────────────────────────
 
-/// Refusal before the table: a0 that cannot name a TID is `ECHILD`, and the
+/// Refusal before the table: a0 that cannot name a TID is `NotChild`, and the
 /// table is never asked. It is left unprogrammed on purpose — a handler that
 /// narrowed `a0` first (`u32::MAX + 1` → TID 0) would reach the `todo!()` and
 /// panic, which is how this test fails.
@@ -179,7 +179,7 @@ fn waitpid_reaps_that_child_and_writes_its_code() {
     assert_eq!(asked, vec![(ME, Some(71))]);
 }
 
-/// The three answers are three answers: alive is `-1`, not ours is `ECHILD`,
+/// The three answers are three answers: alive is `-1`, not ours is `NotChild`,
 /// and a notice owned by another parent is not ours AND survives.
 #[test]
 fn waitpid_tells_alive_from_not_ours_and_leaves_other_parents_notices() {
@@ -194,7 +194,7 @@ fn waitpid_tells_alive_from_not_ours_and_leaves_other_parents_notices() {
     assert_eq!(left, vec![note(99, 80, 3)], "another parent's notice was consumed");
 }
 
-/// Refusal: unmapped status pointer, `EFAULT`, notice consumed — same shape
+/// Refusal: unmapped status pointer, `Fault`, notice consumed — same shape
 /// as `DOMAIN_WAIT`, and the child's TID must not come back as success.
 #[test]
 fn waitpid_to_an_unmapped_pointer_is_efault_and_the_notice_is_consumed() {

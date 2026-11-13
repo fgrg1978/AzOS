@@ -23,7 +23,7 @@
 //!   that ended on another hart (`foreign=0` on every line).
 //! - A kernel-context copy to a user-range VA is a refusal
 //!   (`azos_sched::process::KERNEL_CTX_FLOOR`), so a kernel task holding a
-//!   user pointer reads as an EFAULT and a `[COPYOUT]` line naming the task
+//!   user pointer reads as an Fault and a `[COPYOUT]` line naming the task
 //!   instead of a dead machine.
 //!
 //! It checks, from a kernel task: kernel buffers still copy (the `kcall`

@@ -754,11 +754,11 @@ pub(crate) fn manager_child_started(tid: u32) {
 
 /// `DOMAIN_SUP_GIVE_UP`: the manager `caller` will not restart the row whose
 /// task `dead` was. Its held endpoints are released (a call on them answers
-/// `Stale` from now on) and the give-up is recorded. 0, or `-ENOENT` when
+/// `Stale` from now on) and the give-up is recorded. 0, or `NotFound` when
 /// `dead` holds nothing the caller spawned.
 pub(crate) fn manager_gives_up(caller: u32, dead: u32) -> i64 {
     let Some((row, restarts)) = azos_sched::supervisor::sup_manager_gives_up(caller, dead) else {
-        return azos_abi::error::Errno::ENOENT.to_syscall_ret();
+        return azos_abi::error::Status::NotFound.to_syscall_ret();
     };
     let freed = release_row_endpoints(row);
     kprintln!("[SUP] the manager gave up row {}: {} held endpoint(s) released", row, freed);

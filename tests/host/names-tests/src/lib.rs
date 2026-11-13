@@ -310,7 +310,7 @@ mod namesd {
     /// The model of what the kernel does with a lease, as far as a borrower
     /// can tell: a handle answers until its deadline and then the call is
     /// refused with the one code the v2 call gives an endpoint it cannot
-    /// resolve (`-EPERM`). The name server is the real `Service`.
+    /// resolve (`Refused`). The name server is the real `Service`.
     struct Kernel {
         svc: RefCell<Service<Fake>>,
         world: Fake,

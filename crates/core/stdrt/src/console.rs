@@ -20,9 +20,9 @@ use azos_abi::invoke as inv;
 /// Largest transfer one call takes (the kernel clamps longer ones).
 pub const IO_MAX: usize = 4096;
 
-/// Closed fd (`-EBADF`).
+/// Closed fd (`BadHandle`).
 pub const E_BADF: isize = -9;
-/// The terminal is not this program's any more (`-EIO`): the shell took the
+/// The terminal is not this program's any more (`Io`): the shell took the
 /// focus back and the terminal server revoked it.
 pub const E_IO: isize = -5;
 static CONSOLE: AtomicU32 = AtomicU32::new(0);

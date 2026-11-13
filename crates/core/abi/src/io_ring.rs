@@ -41,7 +41,7 @@ pub const CQ_SIZE: u32 = 32;
 pub const SQ_F_SQPOLL: u32 = 1 << 0;
 /// The poller has parked: publish `sq_tail`, then kick.
 pub const SQ_F_NEED_WAKEUP: u32 = 1 << 1;
-/// `CqEntry::flags` bit: the kernel refused the entry; `result` is `-Errno`.
+/// `CqEntry::flags` bit: the kernel refused the entry; `result` is `-Status`.
 pub const CQE_F_REFUSED: u32 = 1 << 0;
 /// `CqEntry::flags` bit: the operation was accepted onto a queue (the FAT32
 /// write-back cache, a NIC TX ring) and is not yet durable or on the wire.
@@ -54,11 +54,11 @@ pub const CQE_F_DURABLE: u32 = 1 << 2;
 /// `param2` the length, in place of a window of the data buffer. Only the
 /// data-moving opcodes take it ([`OP_NET_SEND`], [`OP_NET_RECV`],
 /// [`OP_FILE_READ`], [`OP_FILE_WRITE`]); any other opcode refuses it with
-/// `-EINVAL`.
+/// `Invalid`.
 pub const SQE_F_FIXED: u16 = 1 << 1;
 /// `SqEntry::flags` bit: link the next entry to this one. The next entry
 /// runs only if this one completed now and succeeded; otherwise it
-/// completes with `-ECANCELED` and `CQE_F_REFUSED` without running.
+/// completes with `Canceled` and `CQE_F_REFUSED` without running.
 pub const SQE_F_LINK: u16 = 1 << 0;
 
 /// No operation: completes with 0 (batching measurements).
@@ -86,7 +86,7 @@ pub const OP_NET_SEND: u16 = 8;
 /// Receive from a socket without waiting: `param0` is a `Cap<Socket>` handle
 /// (`READ`), as the `NODE_RECV` op takes it; `param1`/`param2` the buffer
 /// window the bytes land in. Completes with the byte count, `0` when nothing
-/// is queued, `-1` for a socket that cannot receive and `-EEOF` once a stream
+/// is queued, `-1` for a socket that cannot receive and `Eof` once a stream
 /// has ended.
 pub const OP_NET_RECV: u16 = 9;
 /// Register a buffer: pin a range of a `MemObj` this task already maps, so
@@ -99,7 +99,7 @@ pub const OP_NET_RECV: u16 = 9;
 /// own: the object is the one the task already holds.
 pub const OP_BUF_REGISTER: u16 = 10;
 /// Unregister the buffer in slot `reg` and give the pin back. Completes with
-/// `0`; `-EINVAL` for a slot that holds none.
+/// `0`; `Invalid` for a slot that holds none.
 pub const OP_BUF_UNREGISTER: u16 = 11;
 /// Read a file through its `Cap<File>` (twin of the `NODE_READ` op).
 pub const OP_FILE_READ: u16 = 12;

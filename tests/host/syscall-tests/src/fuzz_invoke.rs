@@ -73,7 +73,7 @@ pub fn sys_invoke(data: &[u8]) -> Reply {
             || (d.label != 0 && !azos_ipc::endpoint::label::ENABLED)
             || a3 | a4 | a5 != 0);
     if own && !regs && opw & 0xFFFF == DOMAIN_SUBREAPER as u64 {
-        let einval = Errno::EINVAL.to_syscall_ret();
+        let einval = Status::Invalid.to_syscall_ret();
         if refused {
             assert_eq!(rc, einval, "a descriptor the entry must refuse was served");
         } else if d.n_words == 0 || d.words[0] == SUBREAPER_GET {
@@ -104,7 +104,7 @@ mod replay {
     fn the_seeds_split_refused_descriptors_from_served_ones() {
         let seeds = azos_fuzz_replay::inputs(DIR, "syscall", "sys_invoke");
         let run = |n: &str| sys_invoke(&seeds.iter().find(|(p, _)| p.ends_with(n)).unwrap_or_else(|| panic!("no seed {n}")).1);
-        let einval = Errno::EINVAL.to_syscall_ret();
+        let einval = Status::Invalid.to_syscall_ret();
         let ok = run("desc_words_only");
         assert!(!ok.refused);
         assert_eq!(ok.rc, 0);

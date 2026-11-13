@@ -573,5 +573,5 @@ impl Vector for Riscv64 {
 //
 // No port space: devices are memory-mapped, and ring 3 reaches them through
 // `DOMAIN_MMIO_MAP`. The defaults load nothing, and the op that opens ports
-// answers -ENODEV before it looks at a handle (`azos_arch_api::ioport`).
+// answers NoDevice before it looks at a handle (`azos_arch_api::ioport`).
 impl azos_arch_api::IoPorts for Riscv64 {}

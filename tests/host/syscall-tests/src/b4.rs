@@ -10,7 +10,7 @@
 
 use super::harness::serial;
 use crate::ipc_deadline::check;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::{MsgDesc, LABEL_AGENT, LABEL_KNOWN, LABEL_SERVICE, LABEL_SYSTEM, LABEL_USER, MSG_VERSION};
 
 const NOW: u64 = 2_000_000;
@@ -33,7 +33,7 @@ fn a_label_of_known_kinds_is_not_refused() {
     assert_eq!(LABEL_KNOWN, LABEL_SYSTEM | LABEL_SERVICE | LABEL_USER | LABEL_AGENT);
 }
 
-/// A bit that is not a kind is reserved and refused with `-EINVAL`, and it is
+/// A bit that is not a kind is reserved and refused with `Invalid`, and it is
 /// not a deadline refusal: no decision record (the descriptor is malformed,
 /// not late). **Canary.** Accept any label in `check`: all 28 go red.
 #[test]
@@ -43,7 +43,7 @@ fn a_reserved_label_bit_is_refused_as_malformed() {
     for bit in 4..32 {
         assert_eq!(
             check(&labelled(LABEL_AGENT | 1 << bit), NOW, 0xB4_1002),
-            Err(Errno::EINVAL.to_syscall_ret()),
+            Err(Status::Invalid.to_syscall_ret()),
             "bit {bit}"
         );
     }

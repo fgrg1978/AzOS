@@ -68,7 +68,7 @@ impl<const N: usize> Tokens<N> {
 
     /// Grant `tid` a token. A task's previous unused token is replaced, not
     /// stacked; else the first free slot; else one is evicted, chosen by the
-    /// nonce (its owner just gets `-EPERM` at MAP_X and verifies again).
+    /// nonce (its owner just gets `Refused` at MAP_X and verifies again).
     /// Returns the slot index (0-based).
     pub fn grant(&mut self, tid: u32, nonce: u32, max_pages: usize, row: usize) -> usize {
         let i = self.slots.iter().position(|s| s.live && s.tid == tid)

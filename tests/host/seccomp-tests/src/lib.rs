@@ -2070,7 +2070,7 @@ mod image_profiles {
     /// `lx_scN(NR_<name>` call names a Linux call; its `#define NR_<name> N`
     /// must be the personality's number for that name, and the call must be
     /// one the personality answers. A call through a bare number (no `NR_`
-    /// name) is a probe the personality refuses on its own (`-ENOSYS`),
+    /// name) is a probe the personality refuses on its own (`Unsupported`),
     /// which reaches nothing.
     fn derive_linux_c(path: &str, src: &str, out: &mut BTreeSet<u16>) {
         // Comments out first: the file's own prose names the call shape.
@@ -3674,23 +3674,23 @@ mod image_profiles {
         }
     }
 
-    /// **A file bound to no row is refused with `EACCES`**, before anything is
+    /// **A file bound to no row is refused with `Denied`**, before anything is
     /// created: bytes no image carries, and every shipped image with one byte
     /// flipped (`a_replaced_binary_has_no_profile` for the exec sites).
     #[test]
     fn spawning_a_file_bound_to_no_row_is_eacces() {
         use crate::spawn_policy::plan_spawn;
-        use azos_abi::error::Errno;
+        use azos_abi::error::Status;
         let refused = |bytes: &[u8]| plan_spawn(&image_digest(bytes)).err();
-        assert_eq!(refused(b"# AzOS Configuration\n"), Some(Errno::EACCES));
-        assert_eq!(refused(b""), Some(Errno::EACCES));
+        assert_eq!(refused(b"# AzOS Configuration\n"), Some(Status::Denied));
+        assert_eq!(refused(b""), Some(Status::Denied));
         for (name, _) in IMAGE_SHA256 {
             let mut flipped = shipped_elf(name);
             let mid = flipped.len() / 2;
             flipped[mid] ^= 0x01;
-            assert_eq!(refused(&flipped), Some(Errno::EACCES), "{name} with one byte flipped");
+            assert_eq!(refused(&flipped), Some(Status::Denied), "{name} with one byte flipped");
         }
-        assert_eq!(Errno::EACCES.to_syscall_ret(), -13, "the value abitest asserts");
+        assert_eq!(Status::Denied.to_syscall_ret(), -13, "the value abitest asserts");
     }
 
     /// **The kernel's spawn path takes the plan's filter and only it.** The two
@@ -4358,7 +4358,7 @@ mod syscall_entry_order {
 /// gives it, and nothing else does** (plan D14, `register_package_images`).
 ///
 /// The boot-time apply verifies a package and merges its rows; without a
-/// digest bound to those rows, `plan_spawn` answered `EACCES` for every package
+/// digest bound to those rows, `plan_spawn` answered `Denied` for every package
 /// program, so the apply wrote programs that could never run. One test, because
 /// the table is registered once per process, as once per boot.
 #[cfg(test)]

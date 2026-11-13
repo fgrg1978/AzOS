@@ -85,10 +85,10 @@ use azos_sync::spinlock::SpinLock;
 use crate::task::MAX_TASKS;
 
 /// Most live members of one group, the leader included. A create past it is
-/// refused (`EAGAIN`), never dropped.
+/// refused (`Again`), never dropped.
 pub const GROUP_THREADS_MAX: u32 = azos_abi::syscall_nr::GROUP_THREADS_MAX as u32;
 /// Most groups with more than one member at once. A create that would form
-/// one more is refused (`EAGAIN`).
+/// one more is refused (`Again`).
 pub const GROUPS_MAX: usize = azos_abi::syscall_nr::GROUPS_MAX as usize;
 
 /// Per pool slot: the leader TID of the slot's group; 0 for a task in no

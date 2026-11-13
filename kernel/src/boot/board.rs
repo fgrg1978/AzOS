@@ -48,7 +48,7 @@ fn pwm_channels() -> usize {
 ///
 /// Measured, not assumed: without the simulation's init, `i2c_init` never
 /// having run left the simulated MPU-6050 unregistered, so `WHO_AM_I` read
-/// `EIO`.
+/// `Io`.
 ///
 /// **`robot_init()` is deliberately NOT in this function** — it is the one
 /// call riscv64's own tail places somewhere else in its interleave, after

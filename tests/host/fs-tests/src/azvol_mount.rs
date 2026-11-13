@@ -610,7 +610,7 @@ fn read_fd(t: &mut vfs::ScratchFds, fd: i32, n: usize) -> Vec<u8> {
     b
 }
 
-/// **An azvol file has no page source, so mmap of it answers `-ENODEV`**
+/// **An azvol file has no page source, so mmap of it answers `NoDevice`**
 /// (`NODE_MMAP` maps a missing source to that): azvol's `read` and `write`
 /// bypass the page cache, and a mapping would not see them.
 ///

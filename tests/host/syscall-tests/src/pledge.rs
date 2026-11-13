@@ -9,13 +9,13 @@
 //
 // **Canary.** Drop `domain_pledge`'s `Widen` arm (answer 0 for it): the
 // widening line fails. Make the arm for the op in `domain_self_op` answer
-// `-EINVAL`: every line of `a_task_narrows_its_domain_and_never_widens` fails.
+// `Invalid`: every line of `a_task_narrows_its_domain_and_never_widens` fails.
 
 use super::harness::serial;
 use crate::invoke::sys_invoke;
 use crate::dispatch::SyscallOut;
 use azos_abi::cap::CapKind;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::*;
 use azos_abi::syscall_nr::{CASE_AUTHORITY, CASE_BLOCK_WAKE};
 use azos_sched::domain::{self, Key};
@@ -63,20 +63,20 @@ fn done(tids: &[u32], doms: &[Key]) {
 const STEADY: u32 = pledge_case(CASE_BLOCK_WAKE) | pledge_class(CLASS_NET) | pledge_class(CLASS_WRITE);
 
 /// **The op narrows the caller's Domain and returns the mask now in force; a
-/// request that holds a bit the mask has lost is `-EACCES` and changes nothing;
-/// a bit that names nothing, or a word wider than 32 bits, is `-EINVAL`.**
+/// request that holds a bit the mask has lost is `Denied` and changes nothing;
+/// a bit that names nothing, or a word wider than 32 bits, is `Invalid`.**
 #[test]
 fn a_task_narrows_its_domain_and_never_widens() {
     let _g = serial();
     let d = domain::create().unwrap();
     let t = task_in(SLOT_A, Some(d));
     assert_eq!(pledge_call(u64::from(STEADY)), i64::from(STEADY | PLEDGE_ALWAYS), "the mask now in force, exit kept");
-    assert_eq!(pledge_call(u64::from(STEADY | pledge_case(CASE_AUTHORITY))), Errno::EACCES.to_syscall_ret(), "wider: refused");
+    assert_eq!(pledge_call(u64::from(STEADY | pledge_case(CASE_AUTHORITY))), Status::Denied.to_syscall_ret(), "wider: refused");
     assert_eq!(pledge_call(u64::from(STEADY)), i64::from(STEADY | PLEDGE_ALWAYS), "and nothing changed");
     assert_eq!(pledge_call(u64::from(pledge_case(CASE_BLOCK_WAKE))), i64::from(pledge_case(CASE_BLOCK_WAKE) | PLEDGE_ALWAYS), "narrower: taken");
-    assert_eq!(pledge_call(u64::from(STEADY)), Errno::EACCES.to_syscall_ret(), "and the class it dropped is gone for good");
-    assert_eq!(pledge_call(1 << 30), Errno::EINVAL.to_syscall_ret(), "a bit that names nothing");
-    assert_eq!(pledge_call(1 << 32), Errno::EINVAL.to_syscall_ret(), "a word past 32 bits");
+    assert_eq!(pledge_call(u64::from(STEADY)), Status::Denied.to_syscall_ret(), "and the class it dropped is gone for good");
+    assert_eq!(pledge_call(1 << 30), Status::Invalid.to_syscall_ret(), "a bit that names nothing");
+    assert_eq!(pledge_call(1 << 32), Status::Invalid.to_syscall_ret(), "a word past 32 bits");
     done(&[t], &[d]);
 }
 
@@ -92,11 +92,11 @@ fn the_mask_binds_every_thread_and_the_children_of_the_domain() {
     assert_eq!(pledge_call(u64::from(STEADY)), i64::from(STEADY | PLEDGE_ALWAYS));
     // A second thread of the Domain.
     let t2 = task_in(SLOT_B, Some(d));
-    assert_eq!(pledge_call(u64::from(PLEDGE_ALL)), Errno::EACCES.to_syscall_ret(), "the thread finds the Domain narrowed");
+    assert_eq!(pledge_call(u64::from(PLEDGE_ALL)), Status::Denied.to_syscall_ret(), "the thread finds the Domain narrowed");
     // A Domain created beneath it now.
     let child = domain::create_child(d).unwrap();
     let t3 = task_in(SLOT_A, Some(child));
-    assert_eq!(pledge_call(u64::from(STEADY | pledge_case(CASE_AUTHORITY))), Errno::EACCES.to_syscall_ret(), "the child begins narrowed");
+    assert_eq!(pledge_call(u64::from(STEADY | pledge_case(CASE_AUTHORITY))), Status::Denied.to_syscall_ret(), "the child begins narrowed");
     assert_eq!(pledge_call(u64::from(pledge_class(CLASS_NET))), i64::from(pledge_class(CLASS_NET) | PLEDGE_ALWAYS));
     // An unrelated Domain is whole.
     let t4 = task_in(SLOT_B, Some(other));
@@ -104,12 +104,12 @@ fn the_mask_binds_every_thread_and_the_children_of_the_domain() {
     done(&[t1, t2, t3, t4], &[d, other, child]);
 }
 
-/// **A caller in no Domain has nothing to narrow:** `-EINVAL`.
+/// **A caller in no Domain has nothing to narrow:** `Invalid`.
 #[test]
 fn a_task_in_no_domain_has_nothing_to_narrow() {
     let _g = serial();
     let t = task_in(SLOT_A, None);
-    assert_eq!(pledge_call(u64::from(STEADY)), Errno::EINVAL.to_syscall_ret());
+    assert_eq!(pledge_call(u64::from(STEADY)), Status::Invalid.to_syscall_ret());
     done(&[t], &[]);
 }
 
@@ -201,7 +201,7 @@ mod ring {
 
     /// **A Domain that gave up the net, write or read class, or the block/wake
     /// case, cannot do the same work as ring entries.** Each entry is judged
-    /// by the bit of the call it stands for, refused with `-EACCES` and the
+    /// by the bit of the call it stands for, refused with `Denied` and the
     /// refused flag, and leaves a `pledge` receipt (subject the owner task, the
     /// mask in force, the ring door, the call): the first of a bit a `Refuse`,
     /// the rest `Deny`. An entry of a bit the Domain
@@ -293,7 +293,7 @@ mod ring {
     }
 
     /// **Seccomp answers first and keeps its own errno:** an owner whose profile
-    /// refuses the call gets `-EPERM`, not the mask's `-EACCES`; the mask is
+    /// refuses the call gets `Refused`, not the mask's `Denied`; the mask is
     /// asked only of what the profile let through.
     #[test]
     fn seccomp_is_asked_before_the_mask() {
@@ -329,7 +329,7 @@ fn ptpd_and_zenohd_list_the_pledge_op() {
     }
 }
 
-/// A retired op answers the dispatcher's default arm, `-EINVAL`, on the
+/// A retired op answers the dispatcher's default arm, `Invalid`, on the
 /// caller's own domain, and does nothing.
 ///
 /// **Canary.** Give `DOMAIN_UPTIME` the retired number `(DRIVER, 39)`: that
@@ -341,7 +341,7 @@ fn a_retired_op_answers_einval() {
         let mut out = SyscallOut::new();
         assert_eq!(
             sys_invoke(SELF, INVOKE_REGS | o as u64, 0, 0, 0, 0, &mut out),
-            azos_abi::error::Errno::EINVAL.to_syscall_ret(),
+            azos_abi::error::Status::Invalid.to_syscall_ret(),
             "retired op {o:#06x}"
         );
     }

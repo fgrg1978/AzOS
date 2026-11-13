@@ -16,7 +16,7 @@ use crate::spawn_handoff::{
     check_held, drop_handed, hand, holds_client_right, plan, row_decision, row_receives, Moving, HANDED_RIGHTS,
 };
 use azos_abi::cap::{ty, CapHandle, CapPerms, CapType};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ushell::{Move, StartupFd, FD_CLOSED, FD_CONSOLE, FD_HANDLE, MOVE_CONSOLE, MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_FD, STARTUP_FDS};
 use azos_ipc::cap_store::{self, CapXfer};
 use azos_ipc::endpoint::{endpoint_named_cap, endpoint_release_all};
@@ -124,7 +124,7 @@ fn revoking_the_badge_at_its_server_reaches_the_child() {
 }
 
 /// **No transfer right, no hand-off**: a lent copy without `TRANSFER` is
-/// refused by the check (`ECAPPERMS`) and by the move itself, which leaves it
+/// refused by the check (`CapPerms`) and by the move itself, which leaves it
 /// where it was.
 ///
 /// **Canary.** Drop the `TRANSFER` test from `check_held`: the first
@@ -134,15 +134,15 @@ fn a_call_right_without_transfer_is_refused_and_stays() {
     let _g = serial();
     let s = scene(CapPerms::WRITE);
     let (kind, perms, _, badge) = held(SHELL, s.lent).unwrap();
-    assert_eq!(check_held(kind, perms, badge, false), Err(Errno::ECAPPERMS));
+    assert_eq!(check_held(kind, perms, badge, false), Err(Status::CapPerms));
     assert!(hand(SHELL, CHILD, s.lent).is_err());
     assert!(held(SHELL, s.lent).is_some(), "a refused move consumed the shell's copy");
     teardown();
 }
 
 /// **Only an endpoint call right, badged, without `READ`.** Any other kind is
-/// `ECAPKIND`; the server's own right (`READ`) and an unbadged one are
-/// `ECAPPERMS`, read from what the tables hold.
+/// `CapKind`; the server's own right (`READ`) and an unbadged one are
+/// `CapPerms`, read from what the tables hold.
 ///
 /// **Canaries.** Drop the kind test from `check_held`: the `FILE` and `SHM`
 /// assertions go red. Drop the badge test: the unbadged assertion goes red.
@@ -152,20 +152,20 @@ fn only_a_badged_call_right_without_read_may_be_handed() {
     let _g = serial();
     let s = scene(CapPerms::WRITE.union(CapPerms::TRANSFER));
     let call = CapPerms::WRITE.union(CapPerms::TRANSFER);
-    assert_eq!(check_held(ty::FILE, call, BADGE, false), Err(Errno::ECAPKIND));
-    assert_eq!(check_held(ty::SHM, call, BADGE, false), Err(Errno::ECAPKIND));
+    assert_eq!(check_held(ty::FILE, call, BADGE, false), Err(Status::CapKind));
+    assert_eq!(check_held(ty::SHM, call, BADGE, false), Err(Status::CapKind));
     let (kind, perms, _, badge) = held(SERVER, s.root).unwrap();
     assert_eq!(badge, 0);
-    assert_eq!(check_held(kind, perms, BADGE, false), Err(Errno::ECAPPERMS), "the server's own right left its server");
-    assert_eq!(check_held(kind, call, badge, false), Err(Errno::ECAPPERMS), "an unbadged right is the spawner to its server");
-    assert_eq!(check_held(kind, CapPerms::TRANSFER, BADGE, false), Err(Errno::ECAPPERMS), "no call right");
+    assert_eq!(check_held(kind, perms, BADGE, false), Err(Status::CapPerms), "the server's own right left its server");
+    assert_eq!(check_held(kind, call, badge, false), Err(Status::CapPerms), "an unbadged right is the spawner to its server");
+    assert_eq!(check_held(kind, CapPerms::TRANSFER, BADGE, false), Err(Status::CapPerms), "no call right");
     teardown();
 }
 
 /// **The child's row must name the endpoint.** `HOJOB.ELF` receives
 /// `ho_term`; `PLAIN.ELF` receives nothing; no row receives `ho_other`; no
 /// row at all is no. A row that does not receive it refuses a required entry
-/// (`EACCES`) and skips an offered one.
+/// (`Denied`) and skips an offered one.
 ///
 /// **Canary.** Make `row_receives` answer `true` once a topology exists: the
 /// `PLAIN.ELF` and `ho_other` assertions go red.
@@ -184,7 +184,7 @@ fn a_row_that_does_not_receive_the_endpoint_refuses_it() {
     assert_eq!(row_decision(true, false), Ok(true));
     assert_eq!(row_decision(true, true), Ok(true));
     assert_eq!(row_decision(false, true), Ok(false), "an offered entry is skipped");
-    assert_eq!(row_decision(false, false), Err(Errno::EACCES));
+    assert_eq!(row_decision(false, false), Err(Status::Denied));
     teardown();
 }
 
@@ -227,7 +227,7 @@ fn a_kernel_stamped_badge_and_its_copies_are_refused() {
     let seeded = cap_store::grant_badged::<azos_ipc::cap::targets::Endpoint>(SHELL, rights, s.resource, 5)
         .expect("a seeded badged grant")
         .raw();
-    assert_eq!(plan(SHELL, &[entry(0, seeded, false)]).err(), Some(Errno::ECAPPERMS), "a seeded badge was handed on");
+    assert_eq!(plan(SHELL, &[entry(0, seeded, false)]).err(), Some(Status::CapPerms), "a seeded badge was handed on");
     // The same stamp, DUPed to the shell by a peer through a message.
     let peer_seeded = cap_store::grant_badged::<azos_ipc::cap::targets::Endpoint>(CHILD, rights, s.resource, 6).unwrap().raw();
     let mut x = CapXfer::new(peer_seeded, true);
@@ -255,14 +255,14 @@ fn the_spawn_plan_checks_entries_asks_the_row_and_closes_a_skipped_fd() {
     let (job, plainr) = (row(b"HOJOB.ELF"), row(b"PLAIN.ELF"));
     // An endpoint given as a descriptor entry, and a stale handle.
     let as_fd = Move { child_fd: 0, handle: s.lent.as_raw(), perms: 0, kind: MOVE_KIND_FD };
-    assert_eq!(plan(SHELL, &[as_fd]).err(), Some(Errno::ECAPKIND));
-    assert_eq!(plan(SHELL, &[entry(0, CapHandle::from_raw(0x7777), false)]).err(), Some(Errno::ECAPSTALE));
+    assert_eq!(plan(SHELL, &[as_fd]).err(), Some(Status::CapKind));
+    assert_eq!(plan(SHELL, &[entry(0, CapHandle::from_raw(0x7777), false)]).err(), Some(Status::CapStale));
     // An unbadged call right (the shell's own) is refused by the plan itself.
     let own = azos_ipc::endpoint::endpoint_named_cap(SHELL, CapPerms::WRITE.union(CapPerms::DELEGATE), b"ho_term").unwrap().raw();
-    assert_eq!(plan(SHELL, &[entry(0, own, false)]).err(), Some(Errno::ECAPPERMS), "an unbadged right was planned");
+    assert_eq!(plan(SHELL, &[entry(0, own, false)]).err(), Some(Status::CapPerms), "an unbadged right was planned");
     // Required, into a row that does not receive it: refused.
     let mut p = plan(SHELL, &[entry(0, s.lent, false)]).unwrap();
-    assert_eq!(p.decide_rows(plainr), Err(Errno::EACCES));
+    assert_eq!(p.decide_rows(plainr), Err(Status::Denied));
     // Offered, into that row: skipped, out of the moves, fd 0 closed.
     let console = Move { child_fd: 1, handle: MOVE_CONSOLE, perms: 0, kind: MOVE_KIND_FD };
     let mut p = plan(SHELL, &[entry(0, s.lent, true), console]).unwrap();

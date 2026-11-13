@@ -667,7 +667,7 @@ fn lock_contended_lane<A: Abi + Threads>(abi: &A, floor_ns: u64) {
 //
 // * `scale futex h=1..4`: four futex calls on the thread's own words: a wake
 //   of its private word (no waiter: the empty wake, a key lookup and the
-//   table's bucket), a wait on it with a stale value (`EAGAIN`), and a wake
+//   table's bucket), a wait on it with a stale value (`Again`), and a wake
 //   and a stale wait on its word of one shared page ([`Scale`]: on AzOS a
 //   mapped shm region, keyed by the region; on Linux `MAP_SHARED` with the
 //   shared futex calls, keyed by the shmem page). The words are the
@@ -856,7 +856,7 @@ fn sc_iter<A: Threads + Scale>(floor: bool, p: &AtomicU32, s: &AtomicU32, timed:
         t[4] = rdtime();
         for i in 0..4 { tail.record(t[i + 1].wrapping_sub(t[i])); }
     }
-    // Nobody waits (0 woken); the words hold 0, never 1 (-EAGAIN).
+    // Nobody waits (0 woken); the words hold 0, never 1 (Again).
     for i in 0..4 {
         if r[i] != want[i] { return if r[i] == 0 { i64::MIN } else { r[i] }; }
     }
@@ -1281,7 +1281,7 @@ fn proc_lanes(abi: &(impl Abi + Proc), floor_ns: u64) {
     //    and `fork+exit` used to leave N_PROC = 40 children unreaped. Run after
     //    it, this lane's own exit notice could be evicted by a straggler
     //    finishing mid-batch, and `DOMAIN_WAIT` correctly reported that as
-    //    `ECHILD` — measured as 2 failures in 40 iterations, always
+    //    `NotChild` — measured as 2 failures in 40 iterations, always
     //    on the first poll. Draining first was not enough: the drain reaped 32
     //    of 40 and the rest had not been scheduled yet.
     //
@@ -1778,7 +1778,7 @@ fn ring_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     // Rung 2's own numbers: the two calls on the path where nothing sleeps.
     // A wake that finds no waiter (what a producer pays when its flag read
     // raced a consumer that already woke) and a wait whose word already
-    // changed (-EAGAIN, what a consumer pays when the producer beat it).
+    // changed (Again, what a consumer pays when the producer beat it).
     // Both resolve (region, offset) from this task's mapping and take the
     // waiter-table lock, which is their whole cost over the syscall floor.
     let w0 = req.base;
@@ -1804,7 +1804,7 @@ fn ring_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     match sys::ipc::call_sharing(ep, [RING_SETUP, 0, 0, 0], shm) {
         Ok(r) if r[0] == RING_SETUP + 1 => {}
         Ok(r) => { fail_line(abi, b"ring setup refused by peer", r[0] as i64); return; }
-        Err(e) => { fail_line(abi, b"ring setup call", -(e.errno() as i64)); return; }
+        Err(e) => { fail_line(abi, b"ring setup call", -(e.code() as i64)); return; }
     }
 
     let mut st = sys::RingStats::default();
@@ -1998,7 +1998,7 @@ fn frame_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     match sys::ipc::call_sharing(ep, [FRAME_SETUP, N_FRAMES, 0, 0], shm) {
         Ok(w) if w[0] == FRAME_SETUP + 1 => {}
         Ok(w) => { fail_line(abi, b"frame setup refused by peer", w[0] as i64); return; }
-        Err(e) => { fail_line(abi, b"frame setup call", -(e.errno() as i64)); return; }
+        Err(e) => { fail_line(abi, b"frame setup call", -(e.code() as i64)); return; }
     }
     let mut run = FrameRun::default();
     let t = batch(1, || {
@@ -2536,11 +2536,11 @@ const UA_CSTR_LONG: usize = 256;
 /// The kernel's user-memory accesses, the same call on both sides (front
 /// uaccess-pin, [`bench_core::Uaccess`]):
 ///
-/// * `uaccess-get-u32`: a futex wait whose word does not match, `EAGAIN`:
+/// * `uaccess-get-u32`: a futex wait whose word does not match, `Again`:
 ///   one 4-byte read of user memory and nothing else.
 /// * `uaccess-cstr-7` / `-256`: `stat` of a path whose first component does
 ///   not exist, 7 and 256 bytes with the NUL: the string copy in, then a
-///   lookup that stops at once (`-ENOENT`, required). Their difference is
+///   lookup that stops at once (`NotFound`, required). Their difference is
 ///   249 bytes of string copy.
 /// * `uaccess-read-8` / `-4k` / `-64k`: open + read from the start + close of
 ///   a RAM file. Their differences are the copy out of 4,088 and 65,528 bytes
@@ -2765,7 +2765,7 @@ fn label_n(prefix: &[u8], n: u32) -> ([u8; 32], usize) {
 #[cold]
 #[inline(never)]
 fn cqe_word(c: &azos_libsys::ring::Cqe) -> i64 {
-    c.result().map_or_else(|e| -(e.errno() as i64), |v| v as i64)
+    c.result().map_or_else(|e| -(e.code() as i64), |v| v as i64)
 }
 
 /// The word a refused enter answered, for a `FAIL rc=` line: off the timed path.
@@ -2773,7 +2773,7 @@ fn cqe_word(c: &azos_libsys::ring::Cqe) -> i64 {
 #[cold]
 #[inline(never)]
 fn ring_err_word(e: azos_libsys::call_error::RingError) -> i64 {
-    -(e.errno() as i64)
+    -(e.code() as i64)
 }
 
 /// `ioring-batch`: N operations through one `SYS_RING_ENTER` against
@@ -2803,7 +2803,7 @@ fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
         Ok(r) => r,
         Err(e) => {
             abi.write(b"[VSBENCH] ioring-batch: FAIL rc=");
-            put_i(abi, -(e.errno() as i64));
+            put_i(abi, -(e.code() as i64));
             abi.write(b" (create)\n");
             return;
         }
@@ -2912,7 +2912,7 @@ fn ioring_idl_lanes(abi: &impl Abi, floor_ns: u64) {
     };
     let ring = match sys::ring::setup() {
         Ok(r) => r,
-        Err(e) => return fail(b"(ring)", -(e.errno() as i64)),
+        Err(e) => return fail(b"(ring)", -(e.code() as i64)),
     };
 
     let mut buf = [0u8; 32];
@@ -2969,7 +2969,7 @@ const RECV_LANE_BYTES: usize = 512;
 const RECV_LANE_PORT: u16 = 7110;
 
 /// `ioring-recv`: the poll `companion_client` makes of its link every tick, on a
-/// quiet bound datagram socket (nothing queued, so each receive answers `-EAGAIN`):
+/// quiet bound datagram socket (nothing queued, so each receive answers `Again`):
 ///  * `recv-call`      — `NODE_RECV` as a syscall, into a stack buffer;
 ///  * `ioring-recv xN` — N `OP_NET_RECV` entries through one `SYS_RING_ENTER`,
 ///    into the ring's data buffer;
@@ -3019,7 +3019,7 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
         Ok(r) => r,
         Err(e) => {
             sys::close_typed(sock);
-            return fail(b"(ring)", -(e.errno() as i64));
+            return fail(b"(ring)", -(e.code() as i64));
         }
     };
     // The registered buffer: one page of a MemObj this task maps, the first
@@ -3103,7 +3103,7 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
 ///
 /// Runs only when the kernel's topology lets this task start a poller
 /// (`sqpoll_idle_ms` on the autorun row, the kernel's `sqpoll-bench`
-/// feature); otherwise the START is refused `-EPERM` and this says so.
+/// feature); otherwise the START is refused `Refused` and this says so.
 ///
 /// **Read at `-smp 4`, not `-smp 1`.** On one hart the poller and this task
 /// share the CPU, so a completion waits for this task to yield: the number is
@@ -3113,7 +3113,7 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
 ///
 /// Also checks, before measuring, that the poller REFUSES what the owner may
 /// not do: a forged `Cap<File>` read through the poller completes
-/// `-ECAPSTALE` with the refusal flag, the answer the syscall gives.
+/// `CapStale` with the refusal flag, the answer the syscall gives.
 #[cfg(feature = "azos")]
 fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
     use azos_libsys as sys;
@@ -3122,7 +3122,7 @@ fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
         Ok(r) => r,
         Err(e) => {
             abi.write(b"[VSBENCH] sqpoll: FAIL rc=");
-            put_i(abi, -(e.errno() as i64));
+            put_i(abi, -(e.code() as i64));
             abi.write(b" (create)\n");
             return;
         }
@@ -3247,7 +3247,7 @@ fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
         Ok(()) => {}
         Err((e, _)) => {
             abi.write(b"[VSBENCH] sqpoll: FAIL rc=");
-            put_i(abi, -(e.errno() as i64));
+            put_i(abi, -(e.code() as i64));
             abi.write(b" (destroy)\n");
         }
     }

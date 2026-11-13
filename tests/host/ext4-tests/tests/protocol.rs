@@ -359,7 +359,7 @@ fn open_beneath(s: &RefCell<Svc>, path: &str, floor: u32) -> Result<Vec<u8>, u32
 
 /// **A link cannot take the caller out of the directory its authority is
 /// rooted at**: `floor` components of the name are that directory, and a `..`
-/// past it or an absolute target is refused (`DENIED`, EACCES), where the
+/// past it or an absolute target is refused (`DENIED`, Denied), where the
 /// same names from the mount's root are the files they name. A link that stays
 /// inside still works, and a deeper floor shrinks what is inside.
 ///

@@ -80,7 +80,7 @@ use crate::warrant::{self, Grant, Keys, Ledger, Refusal, Scope};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_crypto::sha256::sha256;
 use azos_decisions::{ProvenanceRecord, RULES, VERDICTS};
 use azos_idl::{header, MsgDesc, MSG_VERSION, MSG_WORDS_MAX, STATUS_OK};
@@ -910,7 +910,7 @@ impl Bridge {
         let inv = host.invoke(e.endpoint, &mut msg, &w);
         let rec = receipt::find(host, self.cfg.me, mark, inv.expiry_ns);
         let a = match inv.result {
-            Err(rc) if rc == Errno::EPEERDIED.to_syscall_ret() || rc == Errno::EREVOKED.to_syscall_ret() => Answer::new(
+            Err(rc) if rc == Status::PeerDied.to_syscall_ret() || rc == Status::Revoked.to_syscall_ret() => Answer::new(
                 "unknown",
                 true,
                 format!("{tool}: the server died while it held the call; whether the op ran is unknown."),

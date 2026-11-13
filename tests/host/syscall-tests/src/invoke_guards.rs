@@ -20,7 +20,7 @@ use crate::dispatch::SyscallOut;
 use crate::invoke::sys_invoke;
 use azos_abi::cap::{CapHandle, CapKind, CapPerms, CapType};
 use azos_ipc::cap::targets;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{
     op, DOMAIN_SELF, DOMAIN_SUBREAPER, INVOKE_REGS, LOG_CONSOLE_WAIT, LOG_CONSOLE_WRITE, CLASS_ADMIN, CLASS_READ,
 };
@@ -102,7 +102,7 @@ fn killed(f: impl FnOnce() -> i64) -> Option<i32> {
 }
 
 /// **A flag the call does not know, or a handle wider than 32 bits, is
-/// `-EINVAL`** before anything is resolved. The same call without the stray
+/// `Invalid`** before anything is resolved. The same call without the stray
 /// bit is the control: it reads the subreaper mark.
 ///
 /// **Canary.** Drop the `opw & !(INVOKE_OP_MASK | INVOKE_FLAGS_KNOWN) != 0`
@@ -112,14 +112,14 @@ fn killed(f: impl FnOnce() -> i64) -> Option<i32> {
 fn an_unknown_flag_or_a_wide_handle_is_einval() {
     let _g = serial();
     ring3();
-    let einval = Errno::EINVAL.to_syscall_ret();
+    let einval = Status::Invalid.to_syscall_ret();
     assert_eq!(invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), 0, "the control call");
     assert_eq!(invoke(SELF, SUBREAPER_REGS | (1 << 17), SUBREAPER_GET, 0, 0, 0), einval, "bit 17 of the op word");
     assert_eq!(invoke(SELF, SUBREAPER_REGS | (1 << 40), SUBREAPER_GET, 0, 0, 0), einval, "bit 40 of the op word");
     assert_eq!(invoke(SELF | (1 << 32), SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), einval, "a handle past 32 bits");
 }
 
-/// **An op the handle's type has none of is `-EINVAL`**, not a guess at the
+/// **An op the handle's type has none of is `Invalid`**, not a guess at the
 /// nearest one.
 ///
 /// **Canary.** Make the `_` arm of `domain_self_op` return 0: the call
@@ -129,11 +129,11 @@ fn an_op_the_handle_type_does_not_have_is_einval() {
     let _g = serial();
     ring3();
     let unknown = op(CapKind::Domain, CLASS_READ, 250) as u64;
-    assert_eq!(invoke(SELF, INVOKE_REGS | unknown, 0, 0, 0, 0), Errno::EINVAL.to_syscall_ret());
+    assert_eq!(invoke(SELF, INVOKE_REGS | unknown, 0, 0, 0, 0), Status::Invalid.to_syscall_ret());
 }
 
 /// **The descriptor form takes its words from the descriptor alone**: `a3`,
-/// `a4` and `a5` must be zero, or the call is `-EINVAL`. A descriptor in
+/// `a4` and `a5` must be zero, or the call is `Invalid`. A descriptor in
 /// `a2` with the three clear is the control.
 ///
 /// **Canary.** Delete the `a3 != 0 || a4 != 0 || a5 != 0` check from the
@@ -143,7 +143,7 @@ fn the_descriptor_form_takes_no_words_in_a3_to_a5() {
     let _g = serial();
     let (_, page) = ring3();
     put_desc(page, &desc(1, 0));
-    let einval = Errno::EINVAL.to_syscall_ret();
+    let einval = Status::Invalid.to_syscall_ret();
     let a2 = SCRATCH as u64;
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the control call");
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 1, 0, 0), einval, "a3");
@@ -152,8 +152,8 @@ fn the_descriptor_form_takes_no_words_in_a3_to_a5() {
 }
 
 /// **A descriptor must be readable, well formed and carry no capability**: an
-/// unmapped one is `-EFAULT`, an unknown version or a count past the ABI's is
-/// `-EINVAL`, and so is `n_caps != 0` (an op takes words only; a transfer is
+/// unmapped one is `Fault`, an unknown version or a count past the ABI's is
+/// `Invalid`, and so is `n_caps != 0` (an op takes words only; a transfer is
 /// an IPC call). The descriptor with words alone is the control.
 ///
 /// **Canary.** Drop `|| desc.n_caps != 0` from the descriptor check: the
@@ -162,7 +162,7 @@ fn the_descriptor_form_takes_no_words_in_a3_to_a5() {
 fn a_descriptor_must_be_readable_well_formed_and_carry_no_capability() {
     let _g = serial();
     let (_, page) = ring3();
-    let einval = Errno::EINVAL.to_syscall_ret();
+    let einval = Status::Invalid.to_syscall_ret();
     let a2 = SCRATCH as u64;
     put_desc(page, &desc(1, 0));
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the control call");
@@ -176,14 +176,14 @@ fn a_descriptor_must_be_readable_well_formed_and_carry_no_capability() {
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "more words than the ABI has");
     assert_eq!(
         invoke(SELF, DOMAIN_SUBREAPER as u64, UNMAPPED as u64, 0, 0, 0),
-        Errno::EFAULT.to_syscall_ret(),
+        Status::Fault.to_syscall_ret(),
         "an unmapped descriptor",
     );
 }
 
 /// **An op of another kind than the handle's is refused before the profile is
 /// asked.** The task's profile lists no op class at all; a console op on the
-/// domain's self handle is `-EINVAL` (the op does not belong to that kind) and
+/// domain's self handle is `Invalid` (the op does not belong to that kind) and
 /// the task lives. Without the check the profile would be asked about the
 /// op's class on the HANDLE's kind and kill the task for a mistake that is not
 /// a breach.
@@ -199,13 +199,13 @@ fn an_op_of_another_kind_is_einval_and_does_not_reach_the_profile() {
     assert_eq!(rc, None, "the task was killed for an op of another kind");
     assert_eq!(
         invoke(SELF, INVOKE_REGS | LOG_CONSOLE_WRITE as u64, SCRATCH as u64, 1, 0, 0),
-        Errno::EINVAL.to_syscall_ret(),
+        Status::Invalid.to_syscall_ret(),
     );
 }
 
 /// **A domain op takes the self handle and no other.** A handle that names a
 /// domain by a slot (a forged or stale one: the generation of a stored
-/// handle is never 0, the self handle's is) is `-ECAPKIND`, not an action on
+/// handle is never 0, the self handle's is) is `CapKind`, not an action on
 /// the caller's domain.
 ///
 /// **Canary.** Delete the `!is_domain_self(c.handle)` refusal from
@@ -217,7 +217,7 @@ fn a_domain_op_on_a_handle_that_is_not_self_is_ecapkind() {
     let forged = CapHandle::pack(CapType::new(CapKind::Domain, 1), 1, 3).as_raw() as u64;
     assert_ne!(forged, SELF);
     assert_eq!(invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), 0, "the control call");
-    assert_eq!(invoke(forged, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), Errno::ECAPKIND.to_syscall_ret());
+    assert_eq!(invoke(forged, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), Status::CapKind.to_syscall_ret());
 }
 
 /// **An op class the image's profile does not list kills the task** (exit
@@ -255,8 +255,8 @@ pub(super) fn console_cap(tid: u32, perms: CapPerms) -> u64 {
 /// **The console's right split.** `WRITE` writes whatever the system's state:
 /// a contained (degraded) task still reports on the console, so the write is
 /// uncontained. `WAIT` needs `READ` on the handle, and a handle with `WRITE`
-/// alone is `-ECAPPERMS` before the wait is reached; a forged handle is
-/// `-ECAPSTALE`.
+/// alone is `CapPerms` before the wait is reached; a forged handle is
+/// `CapStale`.
 ///
 /// **Canaries.** `contained_ok` false for `LOG_CONSOLE_WRITE` in `console_op`:
 /// the write under containment answers `E_CONTAINED`. `CapPerms::READ` replaced
@@ -280,10 +280,10 @@ fn the_console_write_is_uncontained_and_its_wait_needs_read() {
     azos_ipc::cap::degraded_set(false);
     assert_eq!(contained, 2, "a contained task's console write was refused");
 
-    assert_eq!(invoke(wr, wait, 0, 0, 0, 0), Errno::ECAPPERMS.to_syscall_ret(), "WAIT on a write-only handle");
+    assert_eq!(invoke(wr, wait, 0, 0, 0, 0), Status::CapPerms.to_syscall_ret(), "WAIT on a write-only handle");
     assert_eq!(invoke(rw, wait, 0, 0, 0, 0), crate::ushell::REACHED, "WAIT with READ reaches the wait");
     let forged = CapHandle::pack(azos_abi::cap::ty::CONSOLE, 1, 200).as_raw() as u64;
-    assert_eq!(invoke(forged, write, SCRATCH as u64, 2, 0, 0), Errno::ECAPSTALE.to_syscall_ret(), "a console handle nothing stored");
+    assert_eq!(invoke(forged, write, SCRATCH as u64, 2, 0, 0), Status::CapStale.to_syscall_ret(), "a console handle nothing stored");
 
     let log = syscall_test_drivers::shim_fwd::disarm().map(|f| f.log).unwrap_or_default();
     assert_eq!(log.len(), 2, "the two accepted writes reached the console: {log:?}");
@@ -359,14 +359,14 @@ fn an_endpoint_derive_mints_a_caveated_child_of_the_source() {
     // Revoking the source revokes the copy.
     azos_ipc::cap_store::revoke_derived(tid, CapHandle::from_raw(src as u32)).expect("revoke");
     let after = derive_with(h, page, &derive_desc(CapPerms::WRITE.bits(), 0xB5, 0, &[]));
-    assert_eq!(after, Errno::ECAPSTALE.to_syscall_ret(), "the copy went with its source");
+    assert_eq!(after, Status::CapStale.to_syscall_ret(), "the copy went with its source");
 }
 
 /// **The words are checked whole before anything is minted.** A caveat count
 /// past four, a stray bit of the first word, a kind byte or an argument past
-/// the count, rights the capability model has no bit for: `-EINVAL`. A caveat
-/// kind the kernel does not know is `-ECAPPERMS`; a source without `DUP`
-/// `-ECAPPERMS`; a handle nothing stored `-ECAPSTALE`. The positive control
+/// the count, rights the capability model has no bit for: `Invalid`. A caveat
+/// kind the kernel does not know is `CapPerms`; a source without `DUP`
+/// `CapPerms`; a handle nothing stored `CapStale`. The positive control
 /// is the plain derive, which answers a handle.
 ///
 /// **Canary.** Delete the `n > ENDPOINT_DERIVE_CAVEATS_MAX` test of
@@ -378,7 +378,7 @@ fn an_endpoint_derive_refuses_what_it_cannot_decode_or_mint() {
     use azos_ipc::cap::caveat;
     let _g = serial();
     let (tid, page) = ring3();
-    let einval = Errno::EINVAL.to_syscall_ret();
+    let einval = Status::Invalid.to_syscall_ret();
     let src = endpoint_with(tid, CapPerms::RW_DELEGATE);
     let w = CapPerms::WRITE.bits();
     assert!(derive_with(src, page, &derive_desc(w, 1, 0, &[])) > 0, "the control");
@@ -398,25 +398,25 @@ fn an_endpoint_derive_refuses_what_it_cannot_decode_or_mint() {
     assert_eq!(derive_with(src, page, &derive_desc(0x40, 1, 0, &[])), einval, "rights past the sixth bit");
     assert_eq!(
         derive_with(src, page, &derive_desc(w, 0, 0, &[])),
-        Errno::ECAPPERMS.to_syscall_ret(),
+        Status::CapPerms.to_syscall_ret(),
         "badge 0 is the unbadged source's own"
     );
     assert_eq!(
         derive_with(src, page, &derive_desc(w, 1, 0, &[(99, 0)])),
-        Errno::ECAPPERMS.to_syscall_ret(),
+        Status::CapPerms.to_syscall_ret(),
         "a caveat kind the kernel does not know"
     );
     let no_dup = endpoint_with(tid, CapPerms::RW);
-    assert_eq!(derive_with(no_dup, page, &derive_desc(w, 1, 0, &[])), Errno::ECAPPERMS.to_syscall_ret(), "no DUP");
+    assert_eq!(derive_with(no_dup, page, &derive_desc(w, 1, 0, &[])), Status::CapPerms.to_syscall_ret(), "no DUP");
     let forged = CapHandle::pack(azos_abi::cap::ty::ENDPOINT, 1, 200).as_raw() as u64;
-    assert_eq!(derive_with(forged, page, &derive_desc(w, 1, 0, &[])), Errno::ECAPSTALE.to_syscall_ret(), "nothing stored");
+    assert_eq!(derive_with(forged, page, &derive_desc(w, 1, 0, &[])), Status::CapStale.to_syscall_ret(), "nothing stored");
 }
 
 /// **A declassification warrant is issued only to a user principal.** The
 /// caveat is the one that grants, so the entry stamps it by the issuer's own
-/// rule: an agent, a service and a task with no principal are `-ECAPPERMS`
+/// rule: an agent, a service and a task with no principal are `CapPerms`
 /// (nothing minted); a user's request is checked whole first (no bit, a bit
-/// that is no kind, two warrants in one call: `-EINVAL`) and its copy carries
+/// that is no kind, two warrants in one call: `Invalid`) and its copy carries
 /// the warrant after the request's other caveats.
 ///
 /// **Canary.** Drop the principal test in `endpoint::mint_badged_issued`: the
@@ -436,8 +436,8 @@ fn a_declassify_warrant_is_issued_only_to_a_user_principal() {
     let src = endpoint_with(tid, CapPerms::RW_DELEGATE);
     let w = CapPerms::WRITE.bits();
     let derive = |caveats: &[(u8, u64)]| derive_with(src, page, &derive_desc(w, 1, 0, caveats));
-    let denied = Errno::ECAPPERMS.to_syscall_ret();
-    let einval = Errno::EINVAL.to_syscall_ret();
+    let denied = Status::CapPerms.to_syscall_ret();
+    let einval = Status::Invalid.to_syscall_ret();
     let warrant_of = |h: i64| {
         azos_ipc::cap_store::with_table(tid, |t| t.warrant_of(CapHandle::from_raw(h as u32))).flatten().unwrap()
     };
@@ -466,7 +466,7 @@ fn a_declassify_warrant_is_issued_only_to_a_user_principal() {
 }
 
 /// **A copy born expired is refused before it is minted**, with
-/// `-EDEADLINE` and a `DeadlineExpired` record, the rule of `SYS_CAP_DERIVE`;
+/// `Deadline` and a `DeadlineExpired` record, the rule of `SYS_CAP_DERIVE`;
 /// a deadline still ahead mints.
 ///
 /// **Canary.** Delete the `d.expiry_ns <= now` refusal in `endpoint_derive`:
@@ -481,8 +481,8 @@ fn an_endpoint_derive_refuses_a_deadline_already_past() {
     azos_drv_irqchip::clint::set_time(ticks(ms(10)));
     let before = azos_decision::total();
     let w = CapPerms::WRITE.bits();
-    assert_eq!(derive_with(src, page, &derive_desc(w, 1, ms(5), &[])), Errno::EDEADLINE.to_syscall_ret());
-    assert_eq!(derive_with(src, page, &derive_desc(w, 1, ms(10), &[])), Errno::EDEADLINE.to_syscall_ret(), "at the instant");
+    assert_eq!(derive_with(src, page, &derive_desc(w, 1, ms(5), &[])), Status::Deadline.to_syscall_ret());
+    assert_eq!(derive_with(src, page, &derive_desc(w, 1, ms(10), &[])), Status::Deadline.to_syscall_ret(), "at the instant");
     let refused = (before + 1..=azos_decision::total())
         .filter_map(azos_decision::get)
         .filter(|r| r.rule == azos_decision::Rule::DeadlineExpired as u8 && r.subject == tid)
@@ -493,13 +493,13 @@ fn an_endpoint_derive_refuses_a_deadline_already_past() {
 }
 
 /// **The op belongs to the endpoint kind and the image's profile lists its
-/// class.** An endpoint op on a handle of another kind is `-EINVAL` and the
+/// class.** An endpoint op on a handle of another kind is `Invalid` and the
 /// task lives; a profile with no endpoint class kills the task at the call; one
 /// listing `ENDPOINT_DERIVE` runs it; an op number of the kind the endpoint arm
-/// does not know is `-EINVAL`.
+/// does not know is `Invalid`.
 ///
 /// **Canary.** Delete the `ty::ENDPOINT` arm of `dispatch`: the listed call
-/// answers `-ECAPKIND`; make `endpoint_op` answer 0 for any op: the unknown op
+/// answers `CapKind`; make `endpoint_op` answer 0 for any op: the unknown op
 /// answers 0.
 #[test]
 fn an_endpoint_derive_is_an_endpoint_op_and_a_profile_class() {
@@ -512,10 +512,10 @@ fn an_endpoint_derive_is_an_endpoint_op_and_a_profile_class() {
     put_desc(page, &d);
     let call = |h: u64, o: u16| invoke(h, o as u64, SCRATCH as u64, 0, 0, 0);
 
-    assert_eq!(call(SELF, ENDPOINT_DERIVE), Errno::EINVAL.to_syscall_ret(), "an endpoint op on the domain");
+    assert_eq!(call(SELF, ENDPOINT_DERIVE), Status::Invalid.to_syscall_ret(), "an endpoint op on the domain");
     let con = console_cap(tid, CapPerms::WRITE);
-    assert_eq!(call(con, ENDPOINT_DERIVE), Errno::EINVAL.to_syscall_ret(), "an endpoint op on the console");
-    assert_eq!(call(src, op(CapKind::Endpoint, CLASS_CTL, 2)), Errno::EINVAL.to_syscall_ret(), "an op the endpoint does not have");
+    assert_eq!(call(con, ENDPOINT_DERIVE), Status::Invalid.to_syscall_ret(), "an endpoint op on the console");
+    assert_eq!(call(src, op(CapKind::Endpoint, CLASS_CTL, 2)), Status::Invalid.to_syscall_ret(), "an op the endpoint does not have");
 
     let mut profile = SyscallFilter::disabled();
     profile.enabled = true;
@@ -530,11 +530,11 @@ fn an_endpoint_derive_is_an_endpoint_op_and_a_profile_class() {
 /// **Ring-3 port I/O answers by the ISA's port space, before the handle.**
 /// This suite's build has none (its .config is not x86_64's, Kconfig
 /// `X86_IOPORT_BITMAP_PORTS` 0, as on riscv64 and aarch64): the open op on
-/// a port-range handle the task does not hold is `-ENODEV`, not the
-/// handle's refusal, and an op the type does not have is still `-EINVAL`.
+/// a port-range handle the task does not hold is `NoDevice`, not the
+/// handle's refusal, and an op the type does not have is still `Invalid`.
 ///
 /// **Canary.** Move the `PORTS == 0` test of `ioport_op` after the
-/// capability check: the call answers `-ECAPSTALE`.
+/// capability check: the call answers `CapStale`.
 #[test]
 fn the_port_op_answers_enodev_without_a_port_space() {
     use azos_abi::invoke::{CLASS_DRIVER, DEVICE_IOPORT_ENABLE};
@@ -543,9 +543,9 @@ fn the_port_op_answers_enodev_without_a_port_space() {
     assert_eq!(azos_arch_api::ioport::PORTS, 0, "this suite's build has no port space");
     let forged = CapHandle::pack(azos_abi::cap::ty::IOPORT, 3, 7).as_raw() as u64;
     assert_eq!(invoke(forged, INVOKE_REGS | DEVICE_IOPORT_ENABLE as u64, 0, 0, 0, 0),
-               Errno::ENODEV.to_syscall_ret());
+               Status::NoDevice.to_syscall_ret());
     let unknown = op(CapKind::Device, CLASS_DRIVER, 250) as u64;
-    assert_eq!(invoke(forged, INVOKE_REGS | unknown, 0, 0, 0, 0), Errno::EINVAL.to_syscall_ret());
+    assert_eq!(invoke(forged, INVOKE_REGS | unknown, 0, 0, 0, 0), Status::Invalid.to_syscall_ret());
 }
 
 /// **A port-range capability takes its ports with it.** `SYS_CAP_CLOSE` on
@@ -555,7 +555,7 @@ fn the_port_op_answers_enodev_without_a_port_space() {
 /// table's index and the range's bounds.
 ///
 /// **Canary.** Drop the `ty::IOPORT` arm of `sys_close_typed`: the close is
-/// `-ECAPKIND` and nothing closes.
+/// `CapKind` and nothing closes.
 #[test]
 fn closing_a_port_capability_closes_its_ports() {
     let _g = serial();
@@ -570,7 +570,7 @@ fn closing_a_port_capability_closes_its_ports() {
     azos_ipc::cap_store::set_cap_event_hook(|_| {});
     assert_eq!(r, 0, "the holder closes its port range");
     assert_eq!(*azos_sched::ioport::REVOKED.lock().unwrap(), vec![(table, 0x80, 0x80)]);
-    assert_eq!(second, Errno::ECAPSTALE.to_syscall_ret(), "the capability went with the close");
+    assert_eq!(second, Status::CapStale.to_syscall_ret(), "the capability went with the close");
 }
 
 /// **Binding an interrupt line by `PORT_BIND` needs the line's class in the
@@ -597,6 +597,6 @@ fn an_irq_bind_needs_the_lines_op_class() {
     f.allow_op(op(CapKind::Device, CLASS_DRIVER, 1));
     azos_sched::scheduler::set_current_syscall_filter(f);
     assert_eq!(killed(bind), None, "a profile that lists the line's class reaches the bind");
-    assert_eq!(bind(), Errno::ECAPSTALE.to_syscall_ret(), "and the bind checks the line handle");
+    assert_eq!(bind(), Status::CapStale.to_syscall_ret(), "and the bind checks the line handle");
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
 }

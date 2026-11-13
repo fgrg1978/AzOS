@@ -363,9 +363,9 @@ fn note_stale_stop(tid: u32) {
 /// each call site gave before).
 pub fn refusal_code(e: azos_ipc::cap::CapError, otherwise: i64) -> i64 {
     match e {
-        azos_ipc::cap::CapError::Stale | azos_ipc::cap::CapError::Revoked => azos_abi::error::Errno::ECAPSTALE.to_syscall_ret(),
+        azos_ipc::cap::CapError::Stale | azos_ipc::cap::CapError::Revoked => azos_abi::error::Status::CapStale.to_syscall_ret(),
         // A window's budget that is spent: try again in the next window.
-        azos_ipc::cap::CapError::Contained => azos_abi::error::Errno::EAGAIN.to_syscall_ret(),
+        azos_ipc::cap::CapError::Contained => azos_abi::error::Status::Again.to_syscall_ret(),
         _ => otherwise,
     }
 }

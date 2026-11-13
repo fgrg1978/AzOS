@@ -6,7 +6,7 @@
 //! the user/kernel boundary:
 //!
 //! - syscall numbers
-//! - error codes (Errno-style)
+//! - error codes (Status-style)
 //! - `#[repr(C)]` data structures shared user↔kernel
 //! - capability handle wire format
 //!
@@ -74,7 +74,7 @@ pub mod vdso;
 /// Version 2 was the native ABI of `SYS_INVOKE` and the 33-call table
 /// (`syscall_nr`); version 3 is the same table with `SYS_IPC_ACCEPT`'s
 /// descriptor form reading `a1` as flags (`IPC_ACCEPT_F_POLL`, any other bit
-/// `-EINVAL`), which a version-2 program left as garbage. Three places read it, and a mismatch is refused at each:
+/// `Invalid`), which a version-2 program left as garbage. Three places read it, and a mismatch is refused at each:
 ///
 ///  * **The loader.** `libsys` carries an ELF note (`.note.azos.abi`, name
 ///    `AZOS`, type [`ABI_NOTE_TYPE`], the version as its 4-byte descriptor); the
@@ -95,6 +95,6 @@ pub const ABI_NOTE_NAME: &[u8; 5] = b"AZOS\0";
 /// Re-exports for the most-used items.
 pub mod prelude {
     pub use crate::cap::{Cap, CapHandle, CapKind, CapPerms, CapRef, CAP_NULL};
-    pub use crate::error::Errno;
+    pub use crate::error::Status;
     pub use crate::ABI_VERSION;
 }

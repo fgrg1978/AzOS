@@ -9,7 +9,7 @@
 //!     a1 = the op word: bits 0..16 the op, bit 16 INVOKE_REGS
 //!     a2..a5 = four words        (INVOKE_REGS: the register form)
 //!     a2 = a MsgDesc             (without it: the descriptor form)
-//!   result a0: >= 0 the op's value, < 0 an Errno
+//!   result a0: >= 0 the op's value, < 0 an Status
 //!   replies    a1..a4          (register form) / MsgDesc.words (descriptor form)
 //! ```
 //!
@@ -17,8 +17,8 @@
 //! op 1 of a console is not op 1 of a tracer. A handle is the only address:
 //! there is no path, no task id and no integer descriptor in the call. The
 //! kernel resolves the handle in the caller's own table, checks the right the
-//! op needs, then runs the op; an unknown op is `-EINVAL`, a handle of a type
-//! that has no ops `-ECAPKIND`.
+//! op needs, then runs the op; an unknown op is `Invalid`, a handle of a type
+//! that has no ops `CapKind`.
 //!
 //! **Self handle.** A task acts on its own domain without holding a slot for
 //! it: [`DOMAIN_SELF`] names the calling domain, always valid, never stored,
@@ -39,7 +39,7 @@ use crate::cap::{CapHandle, CapKind, CapType};
 pub const INVOKE_OP_MASK: u64 = 0xFFFF;
 /// Op-word flag: the register form (words in `a2..a5`, replies in `a1..a4`).
 pub const INVOKE_REGS: u64 = 1 << 16;
-/// Every flag the call knows; any other bit of the op word is `-EINVAL`.
+/// Every flag the call knows; any other bit of the op word is `Invalid`.
 pub const INVOKE_FLAGS_KNOWN: u64 = INVOKE_REGS;
 /// Words of the register form.
 pub const INVOKE_REG_WORDS: usize = 4;
@@ -137,14 +137,14 @@ pub const LOG_CONSOLE_WRITE_MAX: u64 = 4096;
 /// buffer, `w1` its length, `w2` the timeout in ns
 /// ([`LOG_CONSOLE_WAIT_FOREVER`]), `w3` must be 0. Returns the bytes read (0 on
 /// timeout, or when the input event ring has events for the terminal server,
-/// the one reader that announces it sleeps there too), `-EINTR` for a stop request or an exit notice, `-EBUSY` when
+/// the one reader that announces it sleeps there too), `Interrupted` for a stop request or an exit notice, `Busy` when
 /// another task reads the console.
 pub const LOG_CONSOLE_WAIT: u16 = op(CapKind::Log, CLASS_WAIT, 2);
 /// The console wait's timeout meaning no deadline.
 pub const LOG_CONSOLE_WAIT_FOREVER: u64 = crate::ushell::CONSOLE_WAIT_FOREVER;
 
 /// The classes compiled into the tracer, as a mask (`1 << TRACE_CLASS_*`).
-/// Needs `READ`. `-ENOSYS` when the tracer is compiled out (Kconfig `KTRACE`).
+/// Needs `READ`. `Unsupported` when the tracer is compiled out (Kconfig `KTRACE`).
 pub const LOG_TRACE_INFO: u16 = op(CapKind::Log, CLASS_READ, 3);
 /// The runtime class mask now. Needs `READ`.
 pub const LOG_TRACE_GET_MASK: u16 = op(CapKind::Log, CLASS_READ, 4);
@@ -152,7 +152,7 @@ pub const LOG_TRACE_GET_MASK: u16 = op(CapKind::Log, CLASS_READ, 4);
 pub const LOG_TRACE_REGION_BYTES: u16 = op(CapKind::Log, CLASS_READ, 5);
 /// Map the trace region (every CPU's ring) into the caller, read-write (the
 /// reader stores its tails), and return its base address. Needs `READ` and
-/// `WRITE`. `-EBUSY` when the caller already maps it.
+/// `WRITE`. `Busy` when the caller already maps it.
 pub const LOG_TRACE_MAP: u16 = op(CapKind::Log, CLASS_CTL, 6);
 /// Set the runtime class mask to `w0` (bits of classes not compiled in are
 /// ignored) and return the previous one. Needs `WRITE`. `0` stops recording.
@@ -161,7 +161,7 @@ pub const LOG_TRACE_SET_MASK: u16 = op(CapKind::Log, CLASS_ADMIN, 7);
 // ── Domain: the caller's own (`DOMAIN_SELF`) ────────────────────────────────
 
 /// Read one exit-path counter: `w0` an `EXIT_STAT_*` selector. Returns the
-/// counter, or `-EINVAL`.
+/// counter, or `Invalid`.
 pub const DOMAIN_EXIT_STATS: u16 = op(CapKind::Domain, CLASS_READ, 1);
 /// Make an event port in the caller's table; returns its handle.
 pub const DOMAIN_CREATE_PORT: u16 = op(CapKind::Domain, CLASS_CTL, 4);
@@ -183,9 +183,9 @@ pub const DOMAIN_SET_FILTER: u16 = op(CapKind::Domain, CLASS_ADMIN, 8);
 /// thread of it. Every Domain a member of this one creates (spawn, fork)
 /// starts with the mask its creator has when it is created; `exec` keeps it. A
 /// call outside the mask is not run: the prologue of the trap layer answers
-/// `-EACCES` and leaves a `pledge` decision record (see
-/// `azos_sched::domain::enter`). Returns the mask now in force, `-EINVAL` for a
-/// bit that names nothing, `-EACCES` for a request that would widen. `exit` and
+/// `Denied` and leaves a `pledge` decision record (see
+/// `azos_sched::domain::enter`). Returns the mask now in force, `Invalid` for a
+/// bit that names nothing, `Denied` for a request that would widen. `exit` and
 /// `thread_exit` are in every mask ([`PLEDGE_ALWAYS`]).
 pub const DOMAIN_PLEDGE: u16 = op(CapKind::Domain, CLASS_ADMIN, 9);
 
@@ -247,7 +247,7 @@ pub const fn pledge_bit(num: u64, opw: u64, linux: bool) -> u8 {
 
 /// Dequeue one event without blocking: `w0` a user buffer of 16 bytes
 /// (`PortEvent`, key `u64`, source type, code, source id). Needs `READ`.
-/// Returns 16, or `-EAGAIN` when the queue is empty. The blocking form is
+/// Returns 16, or `Again` when the queue is empty. The blocking form is
 /// `SYS_PORT_WAIT`.
 pub const PORT_POLL: u16 = op(CapKind::Port, CLASS_READ, 1);
 /// Bind an event source to the port (a `PORT_SRC_*`, or-ed with
@@ -266,14 +266,14 @@ pub const PORT_POLL: u16 = op(CapKind::Port, CLASS_READ, 1);
 /// goes to the reservation's CPU, and a handler that runs out of budget has
 /// its lines masked until it is replenished (a decision record,
 /// `Rule::IrqBudget`). Returns the CPU the line was routed to, or
-/// `-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS` (the line or the port),
-/// `-EBUSY` (another task binds the line), `-EPERM` (`IRQ_THREADED` and no
-/// hard reservation), `-EINVAL` (a CPU the reservation does not run on, or
-/// one that is not online), `-EMFILE` (the binding table is full),
-/// `-ENODEV` (the interrupt controller cannot deliver the line, or the
+/// `CapStale` / `CapKind` / `CapPerms` (the line or the port),
+/// `Busy` (another task binds the line), `Refused` (`IRQ_THREADED` and no
+/// hard reservation), `Invalid` (a CPU the reservation does not run on, or
+/// one that is not online), `TableFull` (the binding table is full),
+/// `NoDevice` (the interrupt controller cannot deliver the line, or the
 /// platform has no MSI for ring 3; nothing stays bound). With
 /// `PORT_BIND_F_REMOVE` the caller's binding of the line is removed (0, or
-/// `-ENOENT` when it binds none).
+/// `NotFound` when it binds none).
 ///
 /// A **message-signalled slot** (`msi.<k>` in a topology row: a handle whose
 /// line has `MSI_LINE` set) is bound the same way. The bind takes a vector
@@ -301,7 +301,7 @@ pub const MEMOBJ_ACQUIRE: u16 = op(CapKind::MemObj, CLASS_CTL, 1);
 /// move list and a fork hand them over, a process's death gives back what it
 /// still holds), so the counts the peers read are true whatever kills a holder.
 /// The last writer's end wakes the readers, the last reader's the writers.
-/// Needs `READ`. 0, `-EINVAL` for a `w0` of no end or an end the caller does
+/// Needs `READ`. 0, `Invalid` for a `w0` of no end or an end the caller does
 /// not hold on this region (a region that is no pipe holds none).
 pub const MEMOBJ_END_DROP: u16 = op(CapKind::MemObj, CLASS_CTL, 4);
 /// Bring every page of the object that is out back into memory, after taking
@@ -311,13 +311,13 @@ pub const MEMOBJ_END_DROP: u16 = op(CapKind::MemObj, CLASS_CTL, 4);
 /// on, so its `SYS_MO_MAP` that follows finds nothing out. A setup-phase call: it
 /// may wait on the compressed pool and on the swap device, and is made before a
 /// real-time loop, never in it (a real-time process's map of an object with a
-/// page out is refused, `-EBUSY`, and this is its way out). Needs `READ` and
-/// `MAP`, what the map it precedes needs. `-EINVAL`, with no reference taken and
+/// page out is refused, `Busy`, and this is its way out). Needs `READ` and
+/// `MAP`, what the map it precedes needs. `Invalid`, with no reference taken and
 /// nothing brought back, for a caller whose process does not pin memory (the
 /// next storm would take the pages again, at the owner's charge). 0;
-/// `-ENOMEM` or `-EBUSY` when a page cannot come back (a `pin-restore` record of
+/// `NoMemory` or `Busy` when a page cannot come back (a `pin-restore` record of
 /// site 5; the reference is given back). A kernel without the op answers
-/// `-EINVAL`, as for every op it does not know.
+/// `Invalid`, as for every op it does not know.
 pub const MEMOBJ_RESTORE: u16 = op(CapKind::MemObj, CLASS_CTL, 5);
 /// [`MEMOBJ_END_DROP`]'s read end.
 pub const SHM_END_READ: u64 = 1;
@@ -377,8 +377,8 @@ pub const fn join_words(lo: u64, hi: u64, bits: u32) -> u64 {
 /// `w1` a `*mut i32` for its exit code (0: none), `w2` how long to wait for it
 /// in nanoseconds (0: do not block; [`WAIT_FOREVER`]: no limit). Returns the
 /// child's task id; `-1` when it (or every child) has not finished in time;
-/// `-ECHILD` for a task that is not a child of the caller or was reaped (and,
-/// waiting for any, when no child is left); `-EINTR` when the waiter is asked
+/// `NotChild` for a task that is not a child of the caller or was reaped (and,
+/// waiting for any, when no child is left); `Interrupted` when the waiter is asked
 /// to stop. A waiting caller sleeps until a child's exit wakes it.
 pub const DOMAIN_WAIT: u16 = op(CapKind::Domain, CLASS_WAIT, 31);
 /// [`DOMAIN_WAIT`]'s `w2`: wait with no time limit.
@@ -391,7 +391,7 @@ pub const DOMAIN_MODULE_VERIFY: u16 = op(CapKind::Domain, CLASS_MODULE, 34);
 /// Map the verified module `w0` executable at `w1` for `w2` bytes.
 pub const DOMAIN_MODULE_MAP_X: u16 = op(CapKind::Domain, CLASS_MODULE, 35);
 /// Op numbers of retired ops: never given to another op, so a binary built
-/// against one gets the dispatcher's `-EINVAL`, not some other operation
+/// against one gets the dispatcher's `Invalid`, not some other operation
 /// (the driver-server ops `DOMAIN_DRIVER_REGISTER`, `_UNREGISTER`, `_FETCH`,
 /// `_REPLY`, `_REPLY_FETCH` and `_REPLY_WAIT`; the absolute-path ops of the
 /// domain `DOMAIN_STAT`, `_READDIR`, `_STATFS` (`READ` 13-15) and
@@ -417,7 +417,7 @@ pub const RETIRED_OPS: [u16; 15] = [
 ];
 /// The component manager will not restart the row whose task `w0` was (a
 /// child it spawned that died with its named endpoints held): the kernel
-/// releases them and records the give-up. 0, or `-ENOENT` when `w0` is not a
+/// releases them and records the give-up. 0, or `NotFound` when `w0` is not a
 /// held child of the caller.
 pub const DOMAIN_SUP_GIVE_UP: u16 = op(CapKind::Domain, CLASS_CTL, 51);
 /// Map device registers: `w0` the handle of a device of the hardware bus (not
@@ -428,16 +428,16 @@ pub const DOMAIN_SUP_GIVE_UP: u16 = op(CapKind::Domain, CLASS_CTL, 51);
 pub const DOMAIN_MMIO_MAP: u16 = op(CapKind::Domain, CLASS_DRIVER, 48);
 /// Change the protection of the caller's own pages: `w0` the page-aligned
 /// address, `w1` the length, `w2` the protection (`PROT_READ` 1, `PROT_WRITE`
-/// 2). `PROT_EXEC` is refused with `-EACCES`, and so is adding write to an
+/// 2). `PROT_EXEC` is refused with `Denied`, and so is adding write to an
 /// executable page (W^X holds across the call). `PROT_NONE` frees the pages.
 /// It is the memory authority `SYS_MO_MAP` already grants, over the same
-/// range. `-EINVAL` for a misaligned or empty range, `-ENOMEM` for a page the
+/// range. `Invalid` for a misaligned or empty range, `NoMemory` for a page the
 /// caller does not own.
 pub const DOMAIN_MPROTECT: u16 = op(CapKind::Domain, CLASS_CTL, 49);
 /// Name the 32-bit word the calling thread's end clears and futex-wakes
 /// (`w0`, 4-aligned; 0 names none): what `SYS_THREAD_CREATE`'s `ctid` does for
 /// a thread at its creation, for the thread that is already running (the main
-/// thread of a program). `-EINVAL` for an unaligned address.
+/// thread of a program). `Invalid` for an unaligned address.
 pub const DOMAIN_SET_CLEAR_TID: u16 = op(CapKind::Domain, CLASS_CTL, 50);
 
 // ── Domain: a child the caller holds (`ty::DOMAIN`) ─────────────────────────
@@ -447,7 +447,7 @@ pub const DOMAIN_SET_CLEAR_TID: u16 = op(CapKind::Domain, CLASS_CTL, 50);
 /// (low 32) and the page limit, 0 for none (bits 32..64); `w2` the
 /// `DOMAIN_INFO_F_*` flags (low 32) and the resource partition (bits 32..48);
 /// `w3` the user root's warrant id (0: the system's). Needs `READ`.
-/// `-ECAPSTALE` once the Domain has ended.
+/// `CapStale` once the Domain has ended.
 pub const DOMAIN_INFO: u16 = op(CapKind::Domain, CLASS_READ, 52);
 /// [`DOMAIN_INFO`]'s `w2` flag: the row declared the Domain a security boundary.
 pub const DOMAIN_INFO_F_SECURITY_BOUNDARY: u64 = 1;
@@ -458,9 +458,9 @@ pub const DOMAIN_INFO_F_SECURITY_BOUNDARY: u64 = 1;
 /// held to (0: leave it). The creation limits bind the Domain and every Domain
 /// beneath it, and survive an exec of the child; the page limit holds the
 /// Domain and each Domain created beneath it afterwards (each on its own, not
-/// their sum), and an exec's row cannot raise it again. `-EACCES` for a
-/// ceiling or a limit above the one in force (nothing is changed), `-EINVAL`
-/// for a bit that names nothing or a word past 32 bits, `-ECAPSTALE` once the
+/// their sum), and an exec's row cannot raise it again. `Denied` for a
+/// ceiling or a limit above the one in force (nothing is changed), `Invalid`
+/// for a bit that names nothing or a word past 32 bits, `CapStale` once the
 /// Domain has ended. Needs `WRITE`. Returns 0.
 pub const DOMAIN_NARROW: u16 = op(CapKind::Domain, CLASS_CTL, 53);
 /// [`DOMAIN_NARROW`]'s `w0`: the child may no longer create endpoints.
@@ -474,8 +474,8 @@ pub const DOMAIN_NARROW_NO_PORTS: u64 = 2;
 /// it adopted. Returns the handle. The relationship is the authority to be
 /// given the handle once; `SYS_ALERT` and the Domain ops then take the
 /// handle, which can be closed, revoked and lent narrower like any other. A
-/// task that is not a live descendant of another Domain is `-ESRCH`, so a task
-/// cannot probe TIDs; `-EMFILE` when the table is full; `-ENOSYS` without
+/// task that is not a live descendant of another Domain is `NoTask`, so a task
+/// cannot probe TIDs; `TableFull` when the table is full; `Unsupported` without
 /// Kconfig `DOMAIN_CAP`. On the caller's own Domain handle (`DOMAIN_SELF`).
 pub const DOMAIN_CHILD_CAP: u16 = op(CapKind::Domain, CLASS_CTL, 54);
 
@@ -485,7 +485,7 @@ pub const DOMAIN_CHILD_CAP: u16 = op(CapKind::Domain, CLASS_CTL, 54);
 /// Needs `READ`. Returns the bytes read.
 pub const NODE_READ: u16 = op(CapKind::Node, CLASS_READ, 1);
 /// Write the user buffer `w0` of `w1` bytes to the file. Needs
-/// `WRITE`; refused with `-EAGAIN` while containment is armed.
+/// `WRITE`; refused with `Again` while containment is armed.
 pub const NODE_WRITE: u16 = op(CapKind::Node, CLASS_WRITE, 2);
 /// Flush the file to its device. Needs `WRITE`.
 pub const NODE_FSYNC: u16 = op(CapKind::Node, CLASS_WRITE, 3);
@@ -497,7 +497,7 @@ pub const NODE_CONNECT: u16 = op(CapKind::Node, CLASS_NET, 5);
 pub const NODE_SEND: u16 = op(CapKind::Node, CLASS_NET, 6);
 /// Receive into the buffer `w0` of `w1` bytes. Needs `READ`. Does not block
 /// (0: nothing yet). A TCP socket whose connection has ended with nothing left to
-/// read answers `-EEOF`; any other refusal is a bare `-1` or a capability errno.
+/// read answers `Eof`; any other refusal is a bare `-1` or a capability errno.
 pub const NODE_RECV: u16 = op(CapKind::Node, CLASS_NET, 7);
 /// Send the buffer `w0` of `w1` bytes to the sockaddr `w2` (0: the connected
 /// peer). Needs `WRITE`.
@@ -511,13 +511,13 @@ pub const NODE_MCAST_JOIN: u16 = op(CapKind::Node, CLASS_NET, 10);
 /// Leave multicast group `w0`. Needs `WRITE`.
 pub const NODE_MCAST_LEAVE: u16 = op(CapKind::Node, CLASS_NET, 11);
 /// Listen on the TCP socket, on the local port a [`NODE_BIND`] gave it. Needs
-/// `WRITE`; refused with `-EAGAIN` while containment is armed. 0, or -1 (not a
+/// `WRITE`; refused with `Again` while containment is armed. 0, or -1 (not a
 /// TCP socket, no port bound, the port taken, no connection slot).
 pub const NODE_LISTEN: u16 = op(CapKind::Node, CLASS_NET, 14);
 /// Take one established connection from a listening socket: the new socket, as
 /// a `Cap<Socket>` (`READ | WRITE`, giftable) in the caller's own table, owned
-/// by the caller. Does not block: `-EAGAIN` when no connection is waiting (and
-/// while containment is armed), `-EMFILE` when the capability table is full.
+/// by the caller. Does not block: `Again` when no connection is waiting (and
+/// while containment is armed), `TableFull` when the capability table is full.
 /// Needs `READ` on the listener.
 pub const NODE_ACCEPT: u16 = op(CapKind::Node, CLASS_NET, 15);
 /// Open the NUL-terminated name `w0` beneath the directory the handle names
@@ -528,8 +528,8 @@ pub const NODE_ACCEPT: u16 = op(CapKind::Node, CLASS_NET, 15);
 /// `READ` on the directory. An open that changes the tree (a write mode,
 /// `O_CREAT` or `O_TRUNC`) also needs a held tree with `WRITE` that covers the
 /// result: the directory itself when it was granted with `WRITE`, otherwise
-/// another tree of the task's row (`-ECAPPERMS` when none does). Returns `-1`
-/// when the open fails, `-ECAPKIND` for a handle that is not a directory.
+/// another tree of the task's row (`CapPerms` when none does). Returns `-1`
+/// when the open fails, `CapKind` for a handle that is not a directory.
 pub const NODE_OPENAT: u16 = op(CapKind::Node, CLASS_FS_OPEN, 12);
 /// Map the file the handle names into the caller: `w0` the length, `w1` the
 /// byte offset into the file (a multiple of the page), `w2` the protection
@@ -538,36 +538,36 @@ pub const NODE_OPENAT: u16 = op(CapKind::Node, CLASS_FS_OPEN, 12);
 /// `WRITE` for a shared writable mapping. The pages are the file's page cache:
 /// a shared mapping maps the cache's own frames (every mapper sees every store,
 /// and the pages go back to the file at `munmap` and at [`NODE_FSYNC`]); a
-/// private one holds a copy of each page it touches. `-ENODEV` for a file the
-/// cache cannot serve, `-EBUSY` when the caller already maps a window the call
-/// needs, `-EINVAL` for bad arguments.
+/// private one holds a copy of each page it touches. `NoDevice` for a file the
+/// cache cannot serve, `Busy` when the caller already maps a window the call
+/// needs, `Invalid` for bad arguments.
 pub const NODE_MMAP: u16 = op(CapKind::Node, CLASS_CTL, 13);
 /// Reposition the file the handle names: `w0` the offset (an `i64`), `w1` the
 /// whence (0 from the start, 1 from the current offset, 2 from the end). Any
 /// permission, as `NODE_FSYNC`. The offset belongs to the open description,
 /// which every duplicate of the handle shares. Returns the new offset, or
-/// `-EINVAL` for a bad whence or a negative result.
+/// `Invalid` for a bad whence or a negative result.
 pub const NODE_SEEK: u16 = op(CapKind::Node, CLASS_READ, 16);
 // ── Node: names beneath a directory the caller holds (a `Cap<Dir>`) ─────────
 //
 // Every name is NUL-terminated and relative to the directory the handle
 // names, and stays beneath it (`RESOLVE_BENEATH`): an absolute name, or a
-// `..` that climbs above the directory, is `-EINVAL` and reaches no
+// `..` that climbs above the directory, is `Invalid` and reaches no
 // filesystem; `.` names the directory itself, but not as the entry an op
 // creates, removes, renames or truncates (a last component `.` or `..` is
-// `-EINVAL` there). A name longer than the copy is `-ENAMETOOLONG`. There
+// `Invalid` there). A name longer than the copy is `NameTooLong`. There
 // is no op by absolute path: a POSIX layer resolves its paths against the directories it holds
 // (its root, its working directory) in ring 3. `READ` on the directory names
 // beneath it. An op that changes the tree (class `FS_MUTATE`) also needs, as
 // an open that changes it, a held tree with `WRITE` that covers the entry
 // (the file itself for a truncate) and whose caveats admit the op (an op
-// mask, a quota): `-EACCES` when none covers it, the capability refusal when
-// the covering trees' caveats refuse it, `-EAGAIN`
-// while containment is armed. `-ENOSYS` with no filesystem installed. The
+// mask, a quota): `Denied` when none covers it, the capability refusal when
+// the covering trees' caveats refuse it, `Again`
+// while containment is armed. `Unsupported` with no filesystem installed. The
 // same op numbers are the `Dir` interface's (`azos_devif::fs`).
 
 /// The record of the name `w0` into the buffer `w1`, at least
-/// [`STAT_BYTES`](crate::syscall_nr::STAT_BYTES) (64) long. 0, `-ENOENT`.
+/// [`STAT_BYTES`](crate::syscall_nr::STAT_BYTES) (64) long. 0, `NotFound`.
 pub const NODE_STATAT: u16 = op(CapKind::Node, CLASS_READ, 17);
 /// Entry `w1` of the directory named `w0`: its name into the buffer `w2` of
 /// `w3` bytes (at least [`READDIR_NAME_BYTES`](crate::syscall_nr::READDIR_NAME_BYTES),
@@ -579,15 +579,15 @@ pub const NODE_READDIR: u16 = op(CapKind::Node, CLASS_READ, 18);
 /// buffer `w1` of `w2` bytes (at least
 /// [`STATFS_BYTES`](crate::syscall_nr::STATFS_BYTES)). 0.
 pub const NODE_STATFS: u16 = op(CapKind::Node, CLASS_READ, 19);
-/// Make the directory `w0`. 0, `-EEXIST`.
+/// Make the directory `w0`. 0, `Exists`.
 pub const NODE_MKDIRAT: u16 = op(CapKind::Node, CLASS_FS_MUTATE, 20);
 /// Remove the entry `w0`; with [`UNLINK_DIR`] in `w1`, the empty directory
-/// (`-ENOTEMPTY` otherwise). Any other flag is `-EINVAL`.
+/// (`NotEmpty` otherwise). Any other flag is `Invalid`.
 pub const NODE_UNLINKAT: u16 = op(CapKind::Node, CLASS_FS_MUTATE, 21);
 /// `w1` of [`NODE_UNLINKAT`]: the entry is a directory (`rmdir`).
 pub const UNLINK_DIR: u64 = 1;
 /// Rename the entry `w0` to `w1`, both beneath the directory, within one
-/// mounted filesystem (`-EINVAL` across two).
+/// mounted filesystem (`Invalid` across two).
 pub const NODE_RENAMEAT: u16 = op(CapKind::Node, CLASS_FS_MUTATE, 22);
 /// Set the size of the file `w0` to `w1` bytes.
 pub const NODE_TRUNCATEAT: u16 = op(CapKind::Node, CLASS_FS_MUTATE, 23);
@@ -606,7 +606,7 @@ pub const DEVICE_IRQ_CPU_ANY: u64 = u64::MAX;
 /// Acknowledge the line after its device was quietened: unmask it. Needs
 /// `READ` on the line. Returns 0 when the line is live again, 1 when the
 /// handler's budget is spent and the line stays masked until the
-/// reservation is replenished, `-ENOENT` when nobody binds the line.
+/// reservation is replenished, `NotFound` when nobody binds the line.
 pub const DEVICE_IRQ_ACK: u16 = op(CapKind::Device, CLASS_DRIVER, 2);
 /// Let the device the handle names (`ty::MMIO`, a device of the hardware bus
 /// no kernel driver owns) reach a memory object: `w0` a `Cap<Shm>` with
@@ -621,21 +621,21 @@ pub const DEVICE_IRQ_ACK: u16 = op(CapKind::Device, CLASS_DRIVER, 2);
 /// `a2` the length in bytes and `a3` 1 when the device is cache-coherent with
 /// the CPU (0: the driver cleans and invalidates around each transfer); the
 /// CPU mapping is the object's own (`SYS_MO_MAP`). Returns 0, or
-/// `-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS` (the device or the object),
-/// `-EINVAL` (another direction, or an object that is not such a Contig
-/// object), `-ENODEV` (a device a kernel driver owns, one with no domain ring
+/// `CapStale` / `CapKind` / `CapPerms` (the device or the object),
+/// `Invalid` (another direction, or an object that is not such a Contig
+/// object), `NoDevice` (a device a kernel driver owns, one with no domain ring
 /// 3 may map into, or one no IOMMU confines on a build without Kconfig
-/// `DMA_RING3_WITHOUT_IOMMU`), `-EBUSY` (the object is bound already, or an
+/// `DMA_RING3_WITHOUT_IOMMU`), `Busy` (the object is bound already, or an
 /// earlier binding of the device is kept because the device could not be
-/// shown stopped), `-EMFILE` (no free binding, or the caller holds a quarter
-/// of Kconfig `DMA_MAP_ENTRIES` already), `-EIO` (the domain refused).
+/// shown stopped), `TableFull` (no free binding, or the caller holds a quarter
+/// of Kconfig `DMA_MAP_ENTRIES` already), `Io` (the domain refused).
 pub const DEVICE_DMA_MAP: u16 = op(CapKind::Device, CLASS_DRIVER, 3);
 /// End the binding [`DEVICE_DMA_MAP`] made of the object `w0` (a `Cap<Shm>`)
 /// for the device the handle names: a device no IOMMU confines is stopped by
 /// the kernel first (a virtio-mmio transport reset), then the object leaves
 /// the device's domain (an IOMMU's cached translations dropped), then the
-/// kernel's reference goes. Needs `WRITE` on the device. Returns 0, `-ENOENT`
-/// (the caller made no such binding), `-EIO` (the device could not be shown
+/// kernel's reference goes. Needs `WRITE` on the device. Returns 0, `NotFound`
+/// (the caller made no such binding), `Io` (the device could not be shown
 /// stopped or the unmap failed: the object's frames are kept from the
 /// allocator, and the device gets no ring-3 memory again this boot), or the
 /// capability errors.
@@ -651,9 +651,9 @@ pub const DMA_BIDIRECTIONAL: u64 = 2;
 /// and on any other port they fault (#GP, the task's fault). Register form,
 /// every word 0; needs `READ|WRITE`. Per thread, as Linux's `ioperm`: a thread
 /// the caller creates later, a forked child and the next task in the slot
-/// start with no port open. Returns 0, or `-ECAPSTALE` / `-ECAPKIND` /
-/// `-ECAPPERMS` (the handle), `-EINVAL` (a word not 0), `-EMFILE` (the
-/// thread already holds Kconfig `X86_IOPORT_RANGES` ranges), `-ENODEV` (the
+/// start with no port open. Returns 0, or `CapStale` / `CapKind` /
+/// `CapPerms` (the handle), `Invalid` (a word not 0), `TableFull` (the
+/// thread already holds Kconfig `X86_IOPORT_RANGES` ranges), `NoDevice` (the
 /// ISA has no port space: riscv64, aarch64, or Kconfig
 /// `X86_IOPORT_BITMAP_PORTS` 0; answered before the handle is looked at).
 pub const DEVICE_IOPORT_ENABLE: u16 = op(CapKind::Device, CLASS_DRIVER, 6);
@@ -679,12 +679,12 @@ pub const DEVICE_IOPORT_ENABLE: u16 = op(CapKind::Device, CLASS_DRIVER, 6);
 /// `a2` the longest frame a slot carries and `a3` the stamp the receive
 /// descriptors carry (`nic_queue::STAMP_HW` or `STAMP_SW`).
 ///
-/// Returns 0, or `-ECAPSTALE` / `-ECAPKIND` / `-ECAPPERMS` (the queue or a
-/// region), `-EINVAL` (a region too small for two slots, read-only, shared
-/// with a clone or not contiguous), `-ENODEV` (no NIC on the interface, or no
-/// such queue on it), `-EBUSY` (the queue is attached already), `-EPERM` (the
+/// Returns 0, or `CapStale` / `CapKind` / `CapPerms` (the queue or a
+/// region), `Invalid` (a region too small for two slots, read-only, shared
+/// with a clone or not contiguous), `NoDevice` (no NIC on the interface, or no
+/// such queue on it), `Busy` (the queue is attached already), `Refused` (the
 /// queue carries the node's own stack or the path the e-stop and the link
-/// arrive by: refused and recorded, `Rule::NicQueue`), `-ENOSYS` (Kconfig
+/// arrive by: refused and recorded, `Rule::NicQueue`), `Unsupported` (Kconfig
 /// `NET_NIC_QUEUES` off).
 pub const QUEUE_NICQ_ATTACH: u16 = op(CapKind::Queue, CLASS_DRIVER, 3);
 /// Send what the caller pushed on the transmit ring of its attached queue,
@@ -692,12 +692,12 @@ pub const QUEUE_NICQ_ATTACH: u16 = op(CapKind::Queue, CLASS_DRIVER, 3);
 /// at least an Ethernet header, at most a slot, whose source is the
 /// interface's MAC) and handed to the NIC, and a slot that asked for it
 /// (`nic_queue::TX_STAMP`) gets a `DESC_TX_DONE` on the receive ring with its
-/// departure stamp. Needs `WRITE`. Returns the frames sent, `-ENOENT` when the
-/// caller has no attachment on the queue, `-EBUSY` when another thread of it
+/// departure stamp. Needs `WRITE`. Returns the frames sent, `NotFound` when the
+/// caller has no attachment on the queue, `Busy` when another thread of it
 /// is draining the ring.
 pub const QUEUE_NICQ_KICK: u16 = op(CapKind::Queue, CLASS_NET, 4);
 /// Give the queue back to the stack and let go of both rings. Needs `WRITE`.
-/// 0, or `-ENOENT` when the caller has no attachment on the queue.
+/// 0, or `NotFound` when the caller has no attachment on the queue.
 pub const QUEUE_NICQ_DETACH: u16 = op(CapKind::Queue, CLASS_DRIVER, 5);
 
 // ── Endpoint: an endpoint the caller holds ──────────────────────────────────
@@ -717,14 +717,14 @@ pub const ENDPOINT_DERIVE_CAVEATS_MAX: usize = 4;
 /// `w1` an expiry (absolute ns on the MONO clock, 0 none; the earlier of it
 /// and the source's is kept); `w2` the kinds of the caveats, one per byte
 /// (`azos_ipc::cap::caveat`); `w3..w6` their arguments. A word or a byte
-/// past the caveats that is not 0 is `-EINVAL`, a kind the kernel does not
-/// know `-ECAPPERMS`. The caveats follow the source's, so the copy is never
+/// past the caveats that is not 0 is `Invalid`, a kind the kernel does not
+/// know `CapPerms`. The caveats follow the source's, so the copy is never
 /// less restricted than the capability it came from; a kind the resolve does
 /// not evaluate (`NODE`) is carried and refuses every use. `DECLASSIFY`
 /// (`arg`: the label bits, `ipc_msg::LABEL_*`, at least one and no unknown
-/// kind, else `-EINVAL`; at most one per call) is the exception to "every
+/// kind, else `Invalid`; at most one per call) is the exception to "every
 /// caveat restricts": it grants, so only a task whose principal is a user may
-/// ask for one (`-ECAPPERMS` for any other, and with Kconfig `IPC_LABELS`
+/// ask for one (`CapPerms` for any other, and with Kconfig `IPC_LABELS`
 /// off). The copy is a human's one-shot warrant to let a message that passed
 /// through an agent go out with those bits off its label; it is handed to
 /// whoever is to use it by MOVE (a copy of one is refused), and the call that

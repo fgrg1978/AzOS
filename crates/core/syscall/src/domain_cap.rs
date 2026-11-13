@@ -11,7 +11,7 @@
 //! personality alone has.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{
     CLASS_CTL, DOMAIN_INFO, DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_NARROW, DOMAIN_NARROW_NO_ENDPOINTS,
     DOMAIN_NARROW_NO_PORTS,
@@ -56,14 +56,14 @@ pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key
 /// `DOMAIN_CHILD_CAP`: a handle to the Domain of the descendant `tid` of
 /// `me`. Only the Linux personality has it (its `fork` makes children no
 /// spawn gave a handle for); a native task holds only the handles a spawn
-/// minted, and a build without the personality answers `-EINVAL`. Absent, not a descendant, and a task of the caller's own Domain
-/// answer alike (`-ESRCH`).
+/// minted, and a build without the personality answers `Invalid`. Absent, not a descendant, and a task of the caller's own Domain
+/// answer alike (`NoTask`).
 #[cfg(any(feature = "linux-abi", feature = "domain-child-cap-canary"))]
 pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     if !azos_limits::DOMAIN_CAP {
-        return Errno::ENOSYS.to_syscall_ret();
+        return Status::Unsupported.to_syscall_ret();
     }
-    let esrch = Errno::ESRCH.to_syscall_ret();
+    let esrch = Status::NoTask.to_syscall_ret();
     let Ok(tid) = u32::try_from(tid) else { return esrch };
     let own = azos_sched::idx_for_tid(me).map(azos_sched::task_domain);
     let theirs = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain);
@@ -72,24 +72,24 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     }
     match mint(me, tid) {
         Some(h) => i64::from(h.as_raw()),
-        None => Errno::EMFILE.to_syscall_ret(),
+        None => Status::TableFull.to_syscall_ret(),
     }
 }
 
 /// The Domain `SYS_ALERT` is asked to stop: the handle `handle` names in
 /// `tid`'s table, which must carry `WRITE`. A handle to the caller's own
-/// Domain is `-EINVAL` (a task does not stop itself this way), a word that is
-/// no handle `-ECAPSTALE`, and without Kconfig DOMAIN_CAP the call is
-/// `-ENOSYS`. Canary `alert-any-domain-canary`: the rights are not asked.
+/// Domain is `Invalid` (a task does not stop itself this way), a word that is
+/// no handle `CapStale`, and without Kconfig DOMAIN_CAP the call is
+/// `Unsupported`. Canary `alert-any-domain-canary`: the rights are not asked.
 pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
     if !azos_limits::DOMAIN_CAP {
-        return Err(Errno::ENOSYS.to_syscall_ret());
+        return Err(Status::Unsupported.to_syscall_ret());
     }
-    let Ok(raw) = u32::try_from(handle) else { return Err(Errno::ECAPSTALE.to_syscall_ret()) };
+    let Ok(raw) = u32::try_from(handle) else { return Err(Status::CapStale.to_syscall_ret()) };
     let need = if cfg!(feature = "alert-any-domain-canary") { CapPerms::NONE } else { CapPerms::WRITE };
     let key = resolve(tid, raw, need, class_op(ty::DOMAIN, CLASS_CTL))?;
     if azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) == Some(key) {
-        return Err(Errno::EINVAL.to_syscall_ret());
+        return Err(Status::Invalid.to_syscall_ret());
     }
     Ok(key)
 }
@@ -104,18 +104,18 @@ pub(crate) fn close(raw: CapHandle) -> i64 {
         return 0;
     }
     crate::handlers::note_typed_denial_for(tid, ty::DOMAIN, CapError::Stale);
-    Errno::ECAPSTALE.to_syscall_ret()
+    Status::CapStale.to_syscall_ret()
 }
 
 /// The ops on a `ty::DOMAIN` handle.
 pub(crate) fn domain_op(c: &mut Call) -> i64 {
     if !azos_limits::DOMAIN_CAP {
-        return Errno::ENOSYS.to_syscall_ret();
+        return Status::Unsupported.to_syscall_ret();
     }
     let need = match c.op {
         DOMAIN_INFO => CapPerms::READ,
         DOMAIN_NARROW => CapPerms::WRITE,
-        _ => return Errno::EINVAL.to_syscall_ret(),
+        _ => return Status::Invalid.to_syscall_ret(),
     };
     let key = match resolve(c.tid, c.handle, need, c.op) {
         Ok(k) => k,
@@ -124,7 +124,7 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
     if c.op == DOMAIN_NARROW {
         return narrow(key, c.w);
     }
-    let Some(i) = domain::info(key) else { return Errno::ECAPSTALE.to_syscall_ret() };
+    let Some(i) = domain::info(key) else { return Status::CapStale.to_syscall_ret() };
     let (used, limit) = domain::used_limit(key);
     let flags = if i.security_boundary { DOMAIN_INFO_F_SECURITY_BOUNDARY } else { 0 };
     c.rep[..4].copy_from_slice(&[
@@ -143,10 +143,10 @@ fn narrow(key: Key, w: [u64; azos_abi::ipc_msg::MSG_WORDS_MAX]) -> i64 {
     use domain::{Narrow, NarrowError};
     let known = DOMAIN_NARROW_NO_ENDPOINTS | DOMAIN_NARROW_NO_PORTS;
     let (Ok(ceiling), Ok(pages)) = (u32::try_from(w[1]), u32::try_from(w[2])) else {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     };
     if w[0] & !known != 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let n = Narrow {
         no_endpoints: w[0] & DOMAIN_NARROW_NO_ENDPOINTS != 0,
@@ -156,7 +156,7 @@ fn narrow(key: Key, w: [u64; azos_abi::ipc_msg::MSG_WORDS_MAX]) -> i64 {
     };
     match domain::narrow(key, n) {
         Ok(()) => 0,
-        Err(NarrowError::Widen) => Errno::EACCES.to_syscall_ret(),
-        Err(NarrowError::NoDomain) => Errno::ECAPSTALE.to_syscall_ret(),
+        Err(NarrowError::Widen) => Status::Denied.to_syscall_ret(),
+        Err(NarrowError::NoDomain) => Status::CapStale.to_syscall_ret(),
     }
 }

@@ -135,7 +135,7 @@ pub enum Op {
     /// `NODE_LISTEN`: `-1` is the port taken by another listener, or no
     /// listener slot left (the stack does not tell them apart).
     Listen,
-    /// `NODE_ACCEPT`: `-1` is a socket that is not listening (`-EAGAIN`, no
+    /// `NODE_ACCEPT`: `-1` is a socket that is not listening (`Again`, no
     /// connection waiting, is its own code).
     Accept,
 }
@@ -144,7 +144,7 @@ pub enum Op {
 /// stream: the connection has ended and nothing is left to read. That is not
 /// an error; every other negative result is.
 pub fn is_eof(code: isize) -> bool {
-    code as i64 == azos_abi::error::Errno::EEOF.to_syscall_ret()
+    code as i64 == azos_abi::error::Status::Eof.to_syscall_ret()
 }
 
 /// What one `NODE_RECV` / `NODE_RECVFROM` result tells the blocking loop.
@@ -161,7 +161,7 @@ pub enum RecvStep {
 
 /// Reads `r`, the result of a receive on a stream (`stream`) or a datagram
 /// socket. A stream answers `0` while it has nothing yet; a datagram socket
-/// answers `-EAGAIN` for that and keeps `0` for an empty datagram.
+/// answers `Again` for that and keeps `0` for an empty datagram.
 pub fn recv_step(stream: bool, r: isize) -> RecvStep {
     if r > 0 || (r == 0 && !stream) {
         return RecvStep::Data(r as usize);
@@ -202,10 +202,10 @@ pub enum Kind {
 
 /// The kind of the negative result `code` of `op`.
 ///
-/// The native results are `-errno` (`azos_abi::error::Errno`) and, from the
+/// The native results are `-errno` (`azos_abi::error::Status`) and, from the
 /// socket calls, a bare `-1` the kernel answers for every refusal that has no
 /// code of its own; the `-1` is read per `op`. A socket call refused for a
-/// capability reason carries `ECAPSTALE`, `ECAPKIND` or `ECAPPERMS`: the handle
+/// capability reason carries `CapStale`, `CapKind` or `CapPerms`: the handle
 /// is not (or no longer) a socket this task may use, which the caller sees as
 /// an invalid argument or a missing permission, never as a network failure.
 pub fn kind_of(code: isize, op: Op) -> Kind {

@@ -1720,13 +1720,13 @@ pub fn translate_user(pt_phys: usize, vaddr: usize, write: bool) -> Option<usize
 /// [`translate_user`]'s miss. A reserved page (a page
 /// of a mapping: `mmap`, `brk`) not touched yet is committed here, as
 /// the fault the copy would have taken from ring 3 would commit it — a
-/// `read()` into fresh `mmap` memory must not answer EFAULT — and the
+/// `read()` into fresh `mmap` memory must not answer Fault — and the
 /// translation is then done afresh. A page a leaf maps by the time the pager
 /// looks (`AlreadyMapped`: a sibling thread installed it after the miss) is
 /// looked at again too; the leaf decides.
 ///
 /// Canary `uaccess-mapped-refused-canary`: `AlreadyMapped` is a refusal, so
-/// the copy fails (EFAULT) on a page a sibling just installed.
+/// the copy fails (Fault) on a page a sibling just installed.
 #[cold]
 #[inline(never)]
 fn translate_user_reserved(pt_phys: usize, vaddr: usize, write: bool) -> Option<usize> {
@@ -4297,7 +4297,7 @@ fn kernel_shared_user_frame(phys: usize) -> bool {
 }
 
 /// Does the user leaf at `vaddr` map a [`kernel_shared_user_frame`]? What
-/// `mprotect` refuses a write over (`-EACCES`).
+/// `mprotect` refuses a write over (`Denied`).
 pub fn user_leaf_is_kernel_shared(pt_phys: usize, vaddr: usize) -> bool {
     match user_l0_leaf(pt_phys, vaddr) {
         Some(ptr) => {

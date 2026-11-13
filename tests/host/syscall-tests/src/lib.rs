@@ -399,7 +399,7 @@ pub mod domain_cap;
 // needs the topology and the cap store; the sched shim's
 // `sys_fork_impl_hooked` never runs its hook, so this is never reached.
 pub mod natfork {
-    pub(crate) fn native_child_setup(_parent: u32, _child: u32) -> Result<(), azos_abi::error::Errno> {
+    pub(crate) fn native_child_setup(_parent: u32, _child: u32) -> Result<(), azos_abi::error::Status> {
         todo!("not reached: the sched shim never runs a fork's before_release hook")
     }
 
@@ -587,7 +587,7 @@ mod handlers {
         pub(super) use super::invoke_guards::{console_cap, put_desc, ring3, SCRATCH};
         pub(super) use super::harness::serial;
         pub(super) use azos_abi::cap::CapPerms;
-        pub(super) use azos_abi::error::Errno;
+        pub(super) use azos_abi::error::Status;
         pub(super) use azos_abi::invoke::{DOMAIN_MEMINFO, DOMAIN_SELF, DOMAIN_SUBREAPER, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
         pub(super) use azos_abi::ipc_msg::MsgDesc;
         pub(super) use azos_abi::syscall_nr::SUBREAPER_GET;

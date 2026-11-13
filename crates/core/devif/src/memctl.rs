@@ -18,7 +18,7 @@
 //! right is the right to change what reclaim may take.
 //!
 //! Purged is final: the object has no frames any more, `SYS_MO_MAP` and a
-//! clone of it answer `-EPURGED`, and both ops answer `true` ("purged") from
+//! clone of it answer `Purged`, and both ops answer `true` ("purged") from
 //! then on. The owner lets go of the object (`SYS_MO_UNMAP`) and makes a new
 //! one. A task that touches a mapping of a volatile object may find the page
 //! gone: the owner stops using the object before it calls `set_volatile`.

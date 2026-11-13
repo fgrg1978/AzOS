@@ -170,7 +170,7 @@ fn race<T: Send + 'static>(access: fn() -> T) -> Outcome<T> {
 /// (`memobj-word-unlocked-canary`, or the code before front futex-shm-word)
 /// the release returns while the look is parked, the frame is reissued with
 /// [`THEIRS`] in it, and the look reads the new owner's word: a decision on a
-/// value of a page the process no longer maps (here -EAGAIN; with the new
+/// value of a page the process no longer maps (here Again; with the new
 /// owner's word equal to `expected`, a wait filed on it).
 #[test]
 fn a_futex_wait_keeps_its_shm_frame_until_its_look_ends() {

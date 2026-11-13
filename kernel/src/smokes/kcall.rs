@@ -11,11 +11,11 @@
 //!   with the endpoint arm and then the direct arm, and the three agree.
 //! * `kernel_endpoint_call_is_refused_under_a_spinlock`: the same call made
 //!   with a spinlock held, and from the closure of `cap_store::with_table`,
-//!   is refused with `-EBUSY` before anything is queued, and counted; the
+//!   is refused with `Busy` before anything is queued, and counted; the
 //!   same call outside a lock is not refused for that reason.
 //!   Canary `kcall-atomic-canary`: the guard is skipped, `not ok`.
 //! * `a_power_read_under_a_spinlock_is_refused`: a power read made with a
-//!   spinlock held is refused the same way (`-EBUSY`, counted) before the
+//!   spinlock held is refused the same way (`Busy`, counted) before the
 //!   call task is given anything. The same canary skips the guard: `not ok`.
 //! * `kernel_named_call_reaches_a_task_server_without_a_capability`: the
 //!   kernel's call by name (`kcall::call_named`, the call a ring-3 task's
@@ -42,7 +42,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::MsgDesc;
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_REPLY};
 use azos_devif::{outcome, Buzzer, BuzzerCall, BuzzerClient, BuzzerDirect, BuzzerIdl, BuzzerPlaced, Out};
@@ -190,7 +190,7 @@ azos_ktest::ktest_late! {
     fn kernel_endpoint_call_is_refused_under_a_spinlock() {
         azos_sched::task_create_affinity("kcall-guard", guard_client, 0, PRIO, -1);
         crate::ktest::wait("the caller never returned", || GUARD_RC[2].load(Ordering::Acquire) != NOT_YET)?;
-        let busy = Errno::EBUSY.to_syscall_ret();
+        let busy = Status::Busy.to_syscall_ret();
         if GUARD_RC[0].load(Ordering::Acquire) == busy {
             return Err("a call made where it may block was refused as atomic");
         }
@@ -645,7 +645,7 @@ fn atomic_reader(_: usize) {
         let _g = lock.lock();
         crate::powermon::endpoint_call(&mut m)
     };
-    let busy = azos_devif::IdlError::Transport(Errno::EBUSY.to_syscall_ret() as isize);
+    let busy = azos_devif::IdlError::Transport(Status::Busy.to_syscall_ret() as isize);
     let rc = if r != Err(busy) {
         -1
     } else if kcall::atomic_refusals().wrapping_sub(before) != 1 {

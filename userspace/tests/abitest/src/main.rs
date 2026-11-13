@@ -727,7 +727,7 @@ fn check_endpoint_exchange() {
     // M1: `EPSRV.ELF`'s topology row declares no
     // `instances`, so one live instance is all it may have, and the one just
     // spawned is alive until it has served the call below. A second spawn of
-    // the same image now must be refused (`-1`, not `EACCES`: the image is
+    // the same image now must be refused (`-1`, not `Denied`: the image is
     // bound, its row is full). The kernel prints the refusal with its count.
     let again = sys::spawn_ex(sys::cstr!(b"/fat/EPSRV.ELF"), None);
     report(
@@ -1276,14 +1276,14 @@ fn voluntary_switches() -> u64 {
 
 /// One exit-path counter, or its refusal as the negative errno the rows compare.
 fn exit_stat(which: u64) -> isize {
-    sys::domain::exit_stat(which).map_or_else(|e| -(e.errno() as isize), |n| n as isize)
+    sys::domain::exit_stat(which).map_or_else(|e| -(e.code() as isize), |n| n as isize)
 }
 
 fn sleep_rc(r: Result<sys::time::Sleep, sys::call_error::SleepError>) -> isize {
     match r {
         Ok(sys::time::Sleep::Slept) => 0,
         Ok(sys::time::Sleep::Overrun) => 1,
-        Err(e) => -(e.errno() as isize),
+        Err(e) => -(e.code() as isize),
     }
 }
 
@@ -1370,7 +1370,7 @@ fn check_sleep_blocks() {
             }
             Ok(sys::time::Sleep::Overrun) => overrun += 1,
             Err(e) => {
-                refused = -(e.errno() as isize);
+                refused = -(e.code() as isize);
                 break;
             }
         }
@@ -1417,7 +1417,7 @@ fn check_sleep_blocks() {
 
 // ── Syscalls the kernel answers with sys_stub() ─────────────────────────────
 
-/// A datagram socket tells an empty queue (`-EAGAIN`) from an empty datagram
+/// A datagram socket tells an empty queue (`Again`) from an empty datagram
 /// (`0`): an empty one and a non-empty one are sent, and both arrive, in order,
 /// the empty one with its sender.
 fn check_udp_empty_datagram() {
@@ -1625,7 +1625,7 @@ fn check_udp_loopback() {
         }
         // A forged Socket handle: the kind bits of a socket (`CapHandle::KIND_SHIFT` = 26) over
         // a slot this image never granted. It reaches the table and is refused as stale. Handle
-        // 0 is the Null kind: an op of another kind than its handle's is `-EINVAL`
+        // 0 is the Null kind: an op of another kind than its handle's is `Invalid`
         // (`azos_abi::invoke`), before any table is consulted.
         let forged_sock = (sys::ty::SOCKET.raw() as u32) << 26 | 0x1FF;
         expect_eq(b"send_typed(forged Socket handle) [forged cap]",
@@ -1776,7 +1776,7 @@ fn check_fault_kills_only_the_child() {
 
 /// **Ring-3 port I/O** (`DEVICE_IOPORT_ENABLE`). On every ISA, the op on a
 /// port-range handle this task does not hold answers by the ISA's port space:
-/// `-ENODEV` where there is none (riscv64, aarch64: the seam answers before
+/// `NoDevice` where there is none (riscv64, aarch64: the seam answers before
 /// it looks at the handle), the handle's refusal where there is one. x86_64:
 /// a child whose row grants the POST port 0x80 (`ioport.128.1`) reads it in
 /// ring 3 (exit 0); a read of 0x84, which no range opens, kills it with #GP as
@@ -2375,7 +2375,7 @@ fn check_threads() {
     let t = sys::thread_create(t_waiter, t_stack_top(0), 0, T_CTID[0].as_ptr());
     // No sleep stands in for "the waiter is parked". It used to be
     // `sleep(50)`, then a store of 1 and one wake: a waiter that first ran
-    // after that read 1, answered EAGAIN, and the wake found nobody (4 boots
+    // after that read 1, answered Again, and the wake found nobody (4 boots
     // in 30 of the `vdso-write-window` row under gate load; a new thread
     // first ran 65-84 ms after its creation there). The word now never
     // changes, so a late waiter still parks, and the wake is retried until
@@ -2468,7 +2468,7 @@ extern "C" fn x_make_port(_z: u64, _stack: u64, _arg: u64) -> ! {
 /// What a thread creates belongs to its process (plan 4a): a port a
 /// thread made, and then exited, is still the process's. Before, the thread's
 /// exit freed it (`port_release_all` of the thread's TID) and the handle in
-/// the shared table answered `ECAPSTALE`.
+/// the shared table answered `CapStale`.
 ///
 /// Canary `thread-objects-canary` (gate row): the port is booked to the
 /// thread again, and this check fails.
@@ -2485,7 +2485,7 @@ fn check_thread_objects() {
         Some(p) => match sys::port::poll(p) {
             Ok(None) => E_EAGAIN,
             Ok(Some(_)) => 16,
-            Err(e) => -(e.errno() as isize),
+            Err(e) => -(e.code() as isize),
         },
         None => -1,
     };
@@ -2582,7 +2582,7 @@ const ORPHAN_ADOPTED: i32 = 0x5A;
 ///
 /// 1. Init: a child starts a grandchild and exits. The grandchild sees itself
 ///    adopted by this task; this task lists it as its child, asks it to
-///    stop waiting (`task_kill`, a request: its wait ends with `-EINTR`) and reaps it with the code it chose.
+///    stop waiting (`task_kill`, a request: its wait ends with `Interrupted`) and reaps it with the code it chose.
 /// 2. Subreaper: a child marks itself (`DOMAIN_SUBREAPER`), starts a child
 ///    that starts a grandchild and exits; the grandchild goes to the marked
 ///    child, not to init. The marked child exits with a bit per failed step.
@@ -2720,7 +2720,7 @@ fn check_mmap_prot() {
     // filter's room (`seccomp-tests`); the pages go with the task.
 }
 
-/// `Errno::ECHILD` — not a child of this task, or already reaped.
+/// `Status::NotChild` — not a child of this task, or already reaped.
 const E_CHILD: isize = -10;
 
 /// `waitpid()` reaps ONE named child, and says so three different ways.
@@ -2731,7 +2731,7 @@ const E_CHILD: isize = -10;
 ///
 ///   * the child's TID — reaped, with its code;
 ///   * `-1` — that child is alive, poll again;
-///   * `-ECHILD` — not a child of ours, or already reaped; polling never helps.
+///   * `NotChild` — not a child of ours, or already reaped; polling never helps.
 ///
 /// **Two children, and the second is reaped FIRST.** A single-child test
 /// passes against an implementation that ignores the TID argument and returns
@@ -2818,7 +2818,7 @@ fn check_wait_status_reports_the_exit_code() {
                sys::wait_status(core::ptr::null_mut()));
 }
 
-/// `Errno::EACCES` — the answer for a file bound to no image profile.
+/// `Status::Denied` — the answer for a file bound to no image profile.
 const E_ACCES: isize = -13;
 
 /// From ring 3: the topology-seeded `Cap<Endpoint>` is REAL.
@@ -2901,9 +2901,9 @@ fn check_entropy_read() {
 /// filter check on every ISA.
 ///
 /// CONFIG.INI is a file the image carries that no profile is bound to, so
-/// spawning it is refused with `EACCES` rather than loaded and rejected as a
+/// spawning it is refused with `Denied` rather than loaded and rejected as a
 /// bad ELF. A missing path fails on the read, with something other than
-/// `EACCES`.
+/// `Denied`.
 fn check_spawn() {
     let child = sys::spawn_ex(sys::cstr!(b"/fat/UHELLO.ELF"), None);
     expect_pos(b"spawn_ex(/fat/UHELLO.ELF) returns the child TID", child);
@@ -2935,7 +2935,7 @@ fn check_spawn() {
     // HELLO.ELF IS bound to an image profile, and
     // the topology has no row named after it, so the kernel refuses it before
     // loading anything (console: `[SPAWN] REFUSED: HELLO.ELF has no topology
-    // row`). A bound image is refused with EACCES on no other path.
+    // row`). A bound image is refused with Denied on no other path.
     expect_eq(
         b"spawn_ex(/fat/HELLO.ELF, bound but no topology row) -> EACCES",
         sys::spawn_ex(sys::cstr!(b"/fat/HELLO.ELF"), None),
@@ -3432,7 +3432,7 @@ fn check_socket_release() {
     expect_true(b"socket() for the close-is-not-shutdown check", s >= 0 && idx >= 0);
     if s >= 0 && idx >= 0 {
         // 0..=7 are the process's fd table in libsys,
-        // and a closed entry is refused there (`-EBADF`) without a trap; a
+        // and a closed entry is refused there (`BadHandle`) without a trap; a
         // larger index reaches the kernel as a forged handle. Refused either
         // way, which is what the close below proves.
         let want = if (idx as u64) < sys::FD_TABLE_LEN as u64 { sys::E_BADF } else { E_CAPSTALE };
@@ -3448,10 +3448,10 @@ fn check_socket_release() {
     }
 }
 
-/// `Errno::ECAPSTALE` — a handle that names nothing live.
+/// `Status::CapStale` — a handle that names nothing live.
 const E_CAPSTALE: isize = -202;
 
-/// `Errno::ECAPPERMS` — a live handle without the permission the call needs.
+/// `Status::CapPerms` — a live handle without the permission the call needs.
 const E_CAPPERMS: isize = -201;
 
 /// A file and a socket behind the same small number, and `close` of the socket
@@ -3557,7 +3557,7 @@ fn index_of(kind: u8, handle: isize) -> isize {
 /// Autorun seeds this program with both motors RW (`motor.0` and `motor.1`,
 /// `crates/core/topology/src/builder.rs`), and the rule is that stopping never demands
 /// more authority than driving — so a caller that can drive a wheel gets 0
-/// here. A program holding no motor would get `-EPERM` instead; that arm has
+/// here. A program holding no motor would get `Refused` instead; that arm has
 /// no ring-3 caller in the gate today and is asserted only by argument.
 ///
 /// What this does NOT check is that the stop HELD: that is the job of the
@@ -3586,7 +3586,7 @@ fn check_kernel_stubs() {
     // here as one): the root is a directory.
     let mut statbuf = [0u8; azos_abi::syscall_nr::STAT_BYTES];
     let root = sys::root_dir() as u32;
-    let stat_rc = |r: Result<(), sys::Errno>| match r { Ok(()) => 0, Err(e) => e.to_syscall_ret() as isize };
+    let stat_rc = |r: Result<(), sys::Status>| match r { Ok(()) => 0, Err(e) => e.to_syscall_ret() as isize };
     expect_eq(b"stat_at(root, .) -> 0", stat_rc(sys::stat_at(root, sys::cstr!(b"."), &mut statbuf)), 0);
     let mode = u32::from_le_bytes([statbuf[8], statbuf[9], statbuf[10], statbuf[11]]);
     expect_eq(b"stat_at(root, .) is a directory", (mode & 0o170000) as isize, 0o040000);
@@ -3676,7 +3676,7 @@ fn check_inline_dispatch_arms_refuse() {
     expect_eq(b"irq_bind(forged Irq handle) -> ECAPSTALE",
               match &port {
                   Ok(p) => sys::irq_bind(forged_irq, p.raw(), 0, sys::DEVICE_IRQ_CPU_ANY),
-                  Err(e) => -(e.errno() as isize),
+                  Err(e) => -(e.code() as isize),
               }, -202);
     drop(port);
 }
@@ -3709,7 +3709,7 @@ fn check_foreign_abi() {
     let (reaped, status) = reap_by_tid(pid);
     expect_eq(b"foreign: the probe child is reaped", reaped, pid);
     // 10 is the registration refused: a kernel without the personality
-    // machinery answers -ENOSYS, and there is nothing to check then.
+    // machinery answers Unsupported, and there is nothing to check then.
     if status == 10 {
         return;
     }

@@ -79,7 +79,7 @@
 //!   through a `Cap<Domain>` with `READ` (a revoked or wiped handle takes the
 //!   binding with it, like every capability-made one). The last member of the
 //!   Domain to leave ([`port_domain_gone`], the sched crate's death hook) marks
-//!   every such slot gone with `EPEERDIED` and the exit code as the event's
+//!   every such slot gone with `PeerDied` and the exit code as the event's
 //!   `source_id`; a count of bindings keeps that to one atomic load when none
 //!   exists. Never dropped: the event rides in the slot.
 //!
@@ -123,7 +123,7 @@ pub use azos_abi::syscall_nr::{
 };
 
 /// The code of a no-senders notice (`PortEvent::code`, a positive errno).
-const CODE_NO_SENDERS: u16 = azos_abi::error::Errno::ENOSENDERS as u16;
+const CODE_NO_SENDERS: u16 = azos_abi::error::Status::NoSenders as u16;
 
 /// Runtime canary `port-no-vanish`: a gone source is left bound and silent
 /// ([`port_source_gone`] and [`port_post_gone`] do nothing).
@@ -197,8 +197,8 @@ pub struct PortSource {
     /// The binding dies when that capability is revoked or its table wiped,
     /// and follows it when it moves ([`port_cap_event`]).
     pub binder: u16,
-    /// Not 0: the source is gone — destroyed (`EREVOKED`) or
-    /// its owner died (`EPEERDIED`) — and this is the code its one
+    /// Not 0: the source is gone — destroyed (`Revoked`) or
+    /// its owner died (`PeerDied`) — and this is the code its one
     /// `PORT_EVENT_SOURCE_GONE` event carries. The slot is ready until that
     /// event is taken, then freed; no producer reaches it meanwhile
     /// ([`link_slot_locked`] skips it).
@@ -211,8 +211,8 @@ pub struct PortEvent {
     pub key: u64,         // user_key from the source
     pub source_type: u8,  // PORT_EVENT_*: 2=ring, 3=irq, 4=timer, 5=no senders, 6=gone
     pub source_id: u32,
-    /// A positive errno for a notice (`ENOSENDERS`, `EREVOKED`,
-    /// `EPEERDIED`), 0 for an ordinary event. Wire bytes 10..12.
+    /// A positive errno for a notice (`NoSenders`, `Revoked`,
+    /// `PeerDied`), 0 for an ordinary event. Wire bytes 10..12.
     pub code: u16,
     /// For a `PORT_EVENT_IRQ` event, the CPU the line is routed to: where the
     /// interrupt was taken and, for a handler pinned there (`IRQ_THREADED`,
@@ -741,7 +741,7 @@ fn clear_waiter_locked(t: &mut PortTable, slot: usize) {
 /// Destroy a port.
 ///
 /// Its registered waiters are detached as gone and woken after `PORTS` is
-/// released; their [`port_wait_end`] answers `Stale` (`-ECAPSTALE` from
+/// released; their [`port_wait_end`] answers `Stale` (`CapStale` from
 /// `SYS_PORT_WAIT`) instead of sleeping on a reference nothing will ever wake
 /// again.
 pub fn port_destroy(port_id: u32) {
@@ -1040,8 +1040,8 @@ pub fn port_signal_ring(link: PortLink, ring_ref: u32) -> bool {
 }
 
 /// The source `link` names (holding `kind`) is gone: its
-/// object was destroyed (`code` = `EREVOKED`) or its owner died
-/// (`EPEERDIED`). The slot is marked gone, so the next poll or wait takes
+/// object was destroyed (`code` = `Revoked`) or its owner died
+/// (`PeerDied`). The slot is marked gone, so the next poll or wait takes
 /// one `PORT_EVENT_SOURCE_GONE` event with the binding's key and handle and
 /// `code`, and frees the slot; the port's waiters are woken. Never dropped:
 /// the event rides in the source's own slot, not the bounded IRQ queue.
@@ -1212,7 +1212,7 @@ pub fn port_bind_domain(
 }
 
 /// The Domain `domain` has ended with exit code `code` (the sched crate's death
-/// hook): every port source bound to it is marked gone, `EPEERDIED`, with the
+/// hook): every port source bound to it is marked gone, `PeerDied`, with the
 /// code as the event's `source_id`, and its port's waiters are woken. Each
 /// binding reports once. One atomic load when no Domain is bound anywhere.
 /// Interrupt context is safe (`PORTS` is taken with interrupts masked and
@@ -1241,7 +1241,7 @@ pub fn port_domain_gone(domain: u32, code: i32) {
                 if src.kind != kind || src.gone != 0 {
                     continue;
                 }
-                let epeerdied = azos_abi::error::Errno::EPEERDIED as u16;
+                let epeerdied = azos_abi::error::Status::PeerDied as u16;
                 if cfg!(feature = "domain-gone-queued-canary") {
                     // The notice joins the bounded queue, where a full one drops it.
                     let event = PortEvent {
@@ -1850,7 +1850,7 @@ pub enum PortCapError {
     /// Port doesn't exist or isn't active.
     Closed,
     /// The scheduler refused to block the waiter (K-C29: preemption disabled
-    /// on its hart) and nothing was ready: `-EBUSY` from 604.
+    /// on its hart) and nothing was ready: `Busy` from 604.
     Refused,
 }
 
@@ -3270,7 +3270,7 @@ mod tests {
     }
 
     /// A Domain's end is one event in the binding's own slot: the key it was
-    /// bound with, the exit code as `source_id`, `EPEERDIED`; it is not lost to
+    /// bound with, the exit code as `source_id`, `PeerDied`; it is not lost to
     /// a full queue of other events and it is reported once. Without Kconfig
     /// DOMAIN_DEATH_NOTICE nothing reports. **Canary** `domain-gone-queued-canary`:
     /// the notice joins the bounded queue and a full one drops it.
@@ -3299,7 +3299,7 @@ mod tests {
         }
         assert_eq!(taken.len(), PORT_MAX_SOURCES + 1, "the full queue and the notice");
         assert_eq!(gone.len(), 1);
-        assert_eq!((gone[0].key, gone[0].source_id, gone[0].code), (0xD0, 3, azos_abi::error::Errno::EPEERDIED as u16));
+        assert_eq!((gone[0].key, gone[0].source_id, gone[0].code), (0xD0, 3, azos_abi::error::Status::PeerDied as u16));
         port_domain_gone(dom, 4);
         assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "one end, one event");
     }

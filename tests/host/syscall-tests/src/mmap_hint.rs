@@ -17,7 +17,7 @@
 //   lands exactly where zig's hint points.
 // * A free hint is honoured, a taken one falls back. Canary
 //   `mmap-hint-canary` (the hint is not read).
-// * `MAP_FIXED_NOREPLACE`: the exact address or `-EEXIST`, never over a
+// * `MAP_FIXED_NOREPLACE`: the exact address or `Exists`, never over a
 //   mapping. Canary `mmap-noreplace-canary` (it falls back like a hint).
 // * The break and the mappings stay apart: a Linux task's mappings start at
 //   the area's floor, which is the break's ceiling, and leave the break
@@ -174,7 +174,7 @@ fn noreplace_places_exactly_or_answers_eexist() {
     assert_eq!(map_at(ceiling - PAGE_SIZE, 2, RW, nr), ENOMEM, "across the ceiling");
     assert_eq!(map_at(ceiling, 1, RW, nr), ENOMEM, "the vDSO page");
     // A native task's exact placement is the module window
-    // (module_window_tests.rs): without a live module token, EPERM.
+    // (module_window_tests.rs): without a live module token, Refused.
     azos_sched::shim_set_linux(false);
     assert_eq!(map_at(at - 64 * PAGE_SIZE, 1, RW, nr), EPERM);
 }

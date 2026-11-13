@@ -11,12 +11,12 @@
 // `tests/host/net-tests` (`mod mcast_sockets`), where those four are recorders.
 //
 // "Got past the capability check" is observed as the socket layer's own
-// refusal of a group it never joins (-EINVAL), the way `socket_caps.rs`
+// refusal of a group it never joins (Invalid), the way `socket_caps.rs`
 // observes it as a handler's -1 for a null buffer.
 
 use super::harness::serial;
 use azos_abi::cap::{ty, CapType};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_ipc::cap::targets::{Port, Socket};
 use azos_ipc::cap::{CapError, CapPerms};
 use azos_net::socket::McastError;
@@ -38,7 +38,7 @@ fn denial(e: CapError) -> (u8, u32) {
     (ty::SOCKET.denial_code(), e.code())
 }
 
-fn err(e: Errno) -> i64 {
+fn err(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
@@ -119,8 +119,8 @@ fn a_forged_handle_is_stale_on_join_and_leave_and_recorded() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    assert_eq!(super::sys_mcast_join_typed(0, GROUP), err(Errno::ECAPSTALE));
-    assert_eq!(super::sys_mcast_leave_typed(0, GROUP), err(Errno::ECAPSTALE));
+    assert_eq!(super::sys_mcast_join_typed(0, GROUP), err(Status::CapStale));
+    assert_eq!(super::sys_mcast_leave_typed(0, GROUP), err(Status::CapStale));
     assert_eq!(seen(), vec![denial(CapError::Stale); 2]);
 }
 
@@ -133,8 +133,8 @@ fn a_handle_of_another_kind_is_refused_on_both_calls_and_recorded() {
 
     let port = azos_ipc::cap_store::grant::<Port>(TID, CapPerms::RW, 9100).unwrap();
     let port = port.raw().as_raw() as u64;
-    assert_eq!(super::sys_mcast_join_typed(port, GROUP), err(Errno::ECAPKIND));
-    assert_eq!(super::sys_mcast_leave_typed(port, GROUP), err(Errno::ECAPKIND));
+    assert_eq!(super::sys_mcast_join_typed(port, GROUP), err(Status::CapKind));
+    assert_eq!(super::sys_mcast_leave_typed(port, GROUP), err(Status::CapKind));
     assert_eq!(seen(), vec![denial(CapError::WrongKind); 2]);
 }
 
@@ -151,12 +151,12 @@ fn join_needs_write_and_leave_needs_no_permission() {
     let ro = grant(TID, CapPerms::READ, fd as u32);
     let wo = grant(TID, CapPerms::WRITE, fd as u32);
 
-    assert_eq!(super::sys_mcast_join_typed(ro, UNICAST), err(Errno::ECAPPERMS));
-    assert_eq!(super::sys_mcast_join_typed(wo, UNICAST), err(Errno::EINVAL),
+    assert_eq!(super::sys_mcast_join_typed(ro, UNICAST), err(Status::CapPerms));
+    assert_eq!(super::sys_mcast_join_typed(wo, UNICAST), err(Status::Invalid),
                "WRITE did not reach the socket layer");
-    assert_eq!(super::sys_mcast_leave_typed(ro, GROUP), err(Errno::EINVAL),
+    assert_eq!(super::sys_mcast_leave_typed(ro, GROUP), err(Status::Invalid),
                "a READ-only capability did not reach the leave");
-    assert_eq!(super::sys_mcast_leave_typed(wo, GROUP), err(Errno::EINVAL),
+    assert_eq!(super::sys_mcast_leave_typed(wo, GROUP), err(Status::Invalid),
                "a WRITE-only capability did not reach the leave");
     assert_eq!(seen(), vec![denial(CapError::MissingPerms)]);
 }
@@ -173,8 +173,8 @@ fn containment_refuses_the_join_and_leaves_the_leave_live() {
     let raw = typed_socket(azos_net::socket::SOCK_DGRAM);
     assert!(raw >= 0, "socket_typed failed: {raw}");
     azos_ipc::cap::degraded_set(true);
-    assert_eq!(super::sys_mcast_join_typed(raw as u64, UNICAST), err(Errno::EAGAIN));
-    assert_eq!(super::sys_mcast_leave_typed(raw as u64, GROUP), err(Errno::EINVAL),
+    assert_eq!(super::sys_mcast_join_typed(raw as u64, UNICAST), err(Status::Again));
+    assert_eq!(super::sys_mcast_leave_typed(raw as u64, GROUP), err(Status::Invalid),
                "containment reached the leave");
     assert!(seen().is_empty(), "containment recorded as a denial: {:?}", seen());
 }
@@ -206,9 +206,9 @@ fn groups_outside_the_joinable_range_are_refused_before_the_socket() {
         (0xE000_00FF, "224.0.0.255"),
         ((1u64 << 32) | GROUP, "a group with a 33rd bit"),
     ] {
-        assert_eq!(super::sys_mcast_join_typed(cap, group), err(Errno::EINVAL), "join {what}");
+        assert_eq!(super::sys_mcast_join_typed(cap, group), err(Status::Invalid), "join {what}");
     }
-    assert_eq!(super::sys_mcast_leave_typed(cap, (1u64 << 32) | GROUP), err(Errno::EINVAL),
+    assert_eq!(super::sys_mcast_leave_typed(cap, (1u64 << 32) | GROUP), err(Status::Invalid),
                "leave of a group with a 33rd bit");
     assert!(seen().is_empty(), "a group refusal recorded as a denial: {:?}", seen());
 }
@@ -221,8 +221,8 @@ fn groups_outside_the_joinable_range_are_refused_before_the_socket() {
 /// for a free slot alike, before the group or the socket layer is reached.
 ///
 /// **Canary.** Drop the owner check from either call: the other task's socket
-/// answers the socket layer's `-EINVAL` (a group it never joined) and the free
-/// slot its `-EBADF`, not -1.
+/// answers the socket layer's `Invalid` (a group it never joined) and the free
+/// slot its `BadHandle`, not -1.
 #[test]
 fn join_and_leave_refuse_a_socket_the_caller_does_not_own() {
     const TID: u32 = 6607;
@@ -247,7 +247,7 @@ fn join_and_leave_refuse_a_socket_the_caller_does_not_own() {
     assert_eq!(azos_net::socket_owner(theirs as i32), Some(OTHER), "the other task's socket changed hands");
 }
 
-/// A socket that is not UDP is refused with `-EINVAL` on both calls.
+/// A socket that is not UDP is refused with `Invalid` on both calls.
 ///
 /// The refusal happens under the socket lock before IGMP; the test that shows
 /// it is not skipped is in `tests/host/net-tests`. What this one pins is the errno
@@ -260,8 +260,8 @@ fn a_socket_that_is_not_udp_is_refused_on_both_calls() {
 
     let raw = typed_socket(azos_net::socket::SOCK_STREAM);
     assert!(raw >= 0, "socket_typed(SOCK_STREAM) failed: {raw}");
-    assert_eq!(super::sys_mcast_join_typed(raw as u64, GROUP), err(Errno::EINVAL));
-    assert_eq!(super::sys_mcast_leave_typed(raw as u64, GROUP), err(Errno::EINVAL));
+    assert_eq!(super::sys_mcast_join_typed(raw as u64, GROUP), err(Status::Invalid));
+    assert_eq!(super::sys_mcast_leave_typed(raw as u64, GROUP), err(Status::Invalid));
     assert!(seen().is_empty());
 }
 
@@ -280,10 +280,10 @@ fn every_multicast_refusal_maps_to_its_documented_errno() {
         McastError::NotJoined,
     ] {
         let want = match e {
-            McastError::BadSocket => Errno::EBADF,
-            McastError::NotUdp | McastError::BadGroup | McastError::NotJoined => Errno::EINVAL,
-            McastError::SocketFull => Errno::EQUOTA,
-            McastError::TableFull => Errno::ENOSPC,
+            McastError::BadSocket => Status::BadHandle,
+            McastError::NotUdp | McastError::BadGroup | McastError::NotJoined => Status::Invalid,
+            McastError::SocketFull => Status::Quota,
+            McastError::TableFull => Status::NoSpace,
         };
         assert_eq!(super::errno_for_mcast_err(e), err(want), "{e:?}");
     }

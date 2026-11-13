@@ -15,7 +15,7 @@
 
 use super::harness::serial;
 use azos_abi::cap::{CapPerms, CapHandle};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_KICK, INVOKE_REGS};
 use azos_abi::nic_queue::{self as nq, Desc};
 use azos_ipc::cap::targets::NicQueue;
@@ -271,11 +271,11 @@ fn a_kick_closes_its_batch_when_the_queue_goes_back_to_the_stack_meanwhile() {
 }
 
 /// **Discriminates.** The refusals of the attach: the primary interface
-/// (`EPERM`), a queue the NIC does not have and an interface with no NIC
-/// (`ENODEV`), a second attach of a held queue (`EBUSY`), one region for both
-/// rings and a region too small for two slots (`EINVAL`), a queue capability
-/// without `WRITE` (`ECAPPERMS`) and a receive region the kernel may not write
-/// (`ECAPPERMS`). None of them takes anything from the stack.
+/// (`Refused`), a queue the NIC does not have and an interface with no NIC
+/// (`NoDevice`), a second attach of a held queue (`Busy`), one region for both
+/// rings and a region too small for two slots (`Invalid`), a queue capability
+/// without `WRITE` (`CapPerms`) and a receive region the kernel may not write
+/// (`CapPerms`). None of them takes anything from the stack.
 #[test]
 fn the_attach_refuses_the_primary_interface_and_every_malformed_request() {
     let s = scene();
@@ -283,19 +283,19 @@ fn the_attach_refuses_the_primary_interface_and_every_malformed_request() {
     let try_attach = |ifx: u8, q: u8, perms: CapPerms, rx: u64, tx: u64| {
         invoke(queue_cap(&s, ifx, q, perms), QUEUE_NICQ_ATTACH, rx, tx).0
     };
-    assert_eq!(try_attach(1, 0, CapPerms::RW, rx.0, tx.0), Errno::EPERM.to_syscall_ret(), "the primary interface");
+    assert_eq!(try_attach(1, 0, CapPerms::RW, rx.0, tx.0), Status::Refused.to_syscall_ret(), "the primary interface");
     assert!(!azos_net::nic_queue::taken(1));
-    assert_eq!(try_attach(2, 1, CapPerms::RW, rx.0, tx.0), Errno::ENODEV.to_syscall_ret(), "one queue per NIC");
-    assert_eq!(try_attach(3, 0, CapPerms::RW, rx.0, tx.0), Errno::ENODEV.to_syscall_ret(), "no eth2");
-    assert_eq!(try_attach(2, 0, CapPerms::RW, rx.0, rx.0), Errno::EINVAL.to_syscall_ret(), "one region for both");
-    assert_eq!(try_attach(2, 0, CapPerms::READ, rx.0, tx.0), Errno::ECAPPERMS.to_syscall_ret(), "READ takes no queue");
+    assert_eq!(try_attach(2, 1, CapPerms::RW, rx.0, tx.0), Status::NoDevice.to_syscall_ret(), "one queue per NIC");
+    assert_eq!(try_attach(3, 0, CapPerms::RW, rx.0, tx.0), Status::NoDevice.to_syscall_ret(), "no eth2");
+    assert_eq!(try_attach(2, 0, CapPerms::RW, rx.0, rx.0), Status::Invalid.to_syscall_ret(), "one region for both");
+    assert_eq!(try_attach(2, 0, CapPerms::READ, rx.0, tx.0), Status::CapPerms.to_syscall_ret(), "READ takes no queue");
     let ro = azos_ipc::cap::objref::grant_packed::<azos_ipc::cap::targets::Shm>(s.tid, CapPerms::READ, rx.1)
         .expect("a handle").raw().0 as u64;
-    assert_eq!(try_attach(2, 0, CapPerms::RW, ro, tx.0), Errno::ECAPPERMS.to_syscall_ret(), "the kernel fills rx");
+    assert_eq!(try_attach(2, 0, CapPerms::RW, ro, tx.0), Status::CapPerms.to_syscall_ret(), "the kernel fills rx");
     assert!(!azos_net::nic_queue::taken(2), "nothing refused took eth1");
     assert_eq!(try_attach(2, 0, CapPerms::RW, rx.0, tx.0), 0);
     let (rx2, tx2) = (region(&s, PAGES), region(&s, PAGES));
-    assert_eq!(try_attach(2, 0, CapPerms::RW, rx2.0, tx2.0), Errno::EBUSY.to_syscall_ret(), "held");
+    assert_eq!(try_attach(2, 0, CapPerms::RW, rx2.0, tx2.0), Status::Busy.to_syscall_ret(), "held");
 }
 
 /// **Discriminates.** The attachment ends three ways, and each gives the queue
@@ -309,7 +309,7 @@ fn the_queue_goes_back_to_the_stack_on_detach_exit_and_a_lost_region() {
     let a = attach(&s);
     assert_eq!(invoke(a.q, QUEUE_NICQ_DETACH, 0, 0).0, 0);
     assert!(!azos_net::nic_queue::taken(2), "detached");
-    assert_eq!(invoke(a.q, QUEUE_NICQ_KICK, 0, 0).0, Errno::ENOENT.to_syscall_ret(), "nothing to kick");
+    assert_eq!(invoke(a.q, QUEUE_NICQ_KICK, 0, 0).0, Status::NotFound.to_syscall_ret(), "nothing to kick");
 
     let b = attach(&s);
     crate::nicq::release_all(s.tid);

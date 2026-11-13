@@ -49,7 +49,7 @@
 //! and its exit ends it ([`release_all`], from the kernel's task-exit hook).
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_KICK};
 use azos_abi::nic_queue::{self as nq, Desc};
 use azos_ipc::cap::{targets, Cap, CapError};
@@ -209,7 +209,7 @@ pub(crate) fn nicq_op(c: &mut Call) -> i64 {
         QUEUE_NICQ_KICK => (CapPerms::WRITE, false),
         // Letting go is never an effect outside: a contained program may.
         QUEUE_NICQ_DETACH => (CapPerms::WRITE, true),
-        _ => return Errno::EINVAL.to_syscall_ret(),
+        _ => return Status::Invalid.to_syscall_ret(),
     };
     let cap: Cap<targets::NicQueue> = Cap::from_raw(CapHandle::from_raw(c.handle));
     let r = azos_ipc::cap_store::read_table(c.tid, |t| {
@@ -223,7 +223,7 @@ pub(crate) fn nicq_op(c: &mut Call) -> i64 {
         }
     };
     if !azos_limits::NET_NIC_QUEUES {
-        return Errno::ENOSYS.to_syscall_ret();
+        return Status::Unsupported.to_syscall_ret();
     }
     let (ifindex, queue) = (nq::ifindex_of(resource), nq::queue_of(resource));
     match c.op {
@@ -243,37 +243,37 @@ pub(crate) fn nicq_op(c: &mut Call) -> i64 {
 /// The errno of a region refusal.
 fn errno_region(e: RegionRefusal) -> i64 {
     match e {
-        RegionRefusal::NotARegion => Errno::ECAPKIND.to_syscall_ret(),
-        RegionRefusal::Denied => Errno::ECAPPERMS.to_syscall_ret(),
-        RegionRefusal::Swappable => Errno::EINVAL.to_syscall_ret(),
+        RegionRefusal::NotARegion => Status::CapKind.to_syscall_ret(),
+        RegionRefusal::Denied => Status::CapPerms.to_syscall_ret(),
+        RegionRefusal::Swappable => Status::Invalid.to_syscall_ret(),
     }
 }
 
 /// The errno of a refused take.
 fn errno_refusal(e: Refusal) -> i64 {
     match e {
-        Refusal::NoNic | Refusal::NoQueue => Errno::ENODEV.to_syscall_ret(),
-        Refusal::Taken => Errno::EBUSY.to_syscall_ret(),
-        Refusal::Primary | Refusal::LinkPath => Errno::EPERM.to_syscall_ret(),
+        Refusal::NoNic | Refusal::NoQueue => Status::NoDevice.to_syscall_ret(),
+        Refusal::Taken => Status::Busy.to_syscall_ret(),
+        Refusal::Primary | Refusal::LinkPath => Status::Refused.to_syscall_ret(),
     }
 }
 
 /// [`QUEUE_NICQ_ATTACH`]: the interface's MAC, or the errno.
 fn attach(tid: u32, ifindex: IfIndex, queue: u8, rx_raw: u64, tx_raw: u64) -> Result<[u8; 6], i64> {
-    let Some(i) = index(ifindex) else { return Err(Errno::ENODEV.to_syscall_ret()) };
+    let Some(i) = index(ifindex) else { return Err(Status::NoDevice.to_syscall_ret()) };
     let (Ok(rx_raw), Ok(tx_raw)) = (u32::try_from(rx_raw), u32::try_from(tx_raw)) else {
-        return Err(Errno::EINVAL.to_syscall_ret());
+        return Err(Status::Invalid.to_syscall_ret());
     };
     let (rx_region, rx_bytes) = ring_region(tid, rx_raw, CapPerms::WRITE, 2).map_err(errno_region)?;
     let (tx_region, tx_bytes) = ring_region(tid, tx_raw, CapPerms::READ, 2).map_err(errno_region)?;
     if rx_region == tx_region {
-        return Err(Errno::EINVAL.to_syscall_ret());
+        return Err(Status::Invalid.to_syscall_ret());
     }
     // Lay both rings out (header zeroed, geometry written), each in one step
     // of its region; a region too small, or one the kernel cannot touch as one
     // piece, is refused.
     let (Some(rx), Some(tx)) = (RxRing::lay_out(rx_region, rx_bytes), TxRing::lay_out(tx_region, tx_bytes)) else {
-        return Err(Errno::EINVAL.to_syscall_ret());
+        return Err(Status::Invalid.to_syscall_ret());
     };
     // Booked before the take: the receive pass finds the attachment as soon as
     // the queue is taken, and no frame of it is lost to an empty slot.
@@ -281,7 +281,7 @@ fn attach(tid: u32, ifindex: IfIndex, queue: u8, rx_raw: u64, tx_raw: u64) -> Re
         let mut t = ATTACHED.lock();
         let (slot, last) = &mut t[i];
         if slot.is_some() {
-            return Err(Errno::EBUSY.to_syscall_ret());
+            return Err(Status::Busy.to_syscall_ret());
         }
         *last = last.wrapping_add(1);
         *slot = Some(Attachment {
@@ -353,18 +353,18 @@ pub fn rx_end(ifindex: IfIndex) {
 /// [`QUEUE_NICQ_KICK`]: drain the transmit ring of `tid`'s attachment on
 /// `ifindex` into the NIC.
 fn kick(tid: u32, ifindex: IfIndex) -> i64 {
-    let Some(i) = index(ifindex) else { return Errno::ENOENT.to_syscall_ret() };
+    let Some(i) = index(ifindex) else { return Status::NotFound.to_syscall_ret() };
     let (gen, tx, mac) = {
         let mut t = ATTACHED.lock();
         match t[i].0.as_mut() {
             Some(a) if a.owner == tid => {
                 if a.draining {
-                    return Errno::EBUSY.to_syscall_ret();
+                    return Status::Busy.to_syscall_ret();
                 }
                 a.draining = true;
                 (a.gen, a.tx, a.mac)
             }
-            _ => return Errno::ENOENT.to_syscall_ret(),
+            _ => return Status::NotFound.to_syscall_ret(),
         }
     };
     let batch = if cfg!(feature = "nicq-no-batch-canary") { None } else { azos_net::nic_queue_batch_begin(ifindex) };
@@ -434,10 +434,10 @@ fn kick(tid: u32, ifindex: IfIndex) -> i64 {
 
 /// [`QUEUE_NICQ_DETACH`]: give `tid`'s attachment on `ifindex` back.
 fn detach(tid: u32, ifindex: IfIndex) -> i64 {
-    let Some(i) = index(ifindex) else { return Errno::ENOENT.to_syscall_ret() };
+    let Some(i) = index(ifindex) else { return Status::NotFound.to_syscall_ret() };
     let gen = match ATTACHED.lock()[i].0.as_ref() {
         Some(a) if a.owner == tid => a.gen,
-        _ => return Errno::ENOENT.to_syscall_ret(),
+        _ => return Status::NotFound.to_syscall_ret(),
     };
     end(ifindex, Some(gen));
     0

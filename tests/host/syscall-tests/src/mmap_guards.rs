@@ -130,7 +130,7 @@ fn mmap_null_brk_refusal_stops_exactly_at_the_guard_limit() {
     );
 }
 
-/// `PROT_EXEC` is refused with `-EINVAL`, on a call that would otherwise map.
+/// `PROT_EXEC` is refused with `Invalid`, on a call that would otherwise map.
 ///
 /// **Divergence:** without the check, the `prot = 4` call maps a page and
 /// returns its base. `prot = 0` and `prot = 3` (read | write) are the positive
@@ -139,7 +139,7 @@ fn mmap_null_brk_refusal_stops_exactly_at_the_guard_limit() {
 /// call's base is the one a first call gets.
 ///
 /// **Canary.** Delete the `MMAP_PROT_EXEC` check: the first assertion reads the
-/// mapped base instead of `-EINVAL`.
+/// mapped base instead of `Invalid`.
 #[test]
 fn mmap_refuses_prot_exec_and_still_maps_read_write() {
     let _g = serial();
@@ -879,7 +879,7 @@ fn munmap_does_not_free_a_frame_the_task_does_not_own() {
     azos_mm::vmm::map_phys(pt, VA, borrowed, 1, true, azos_arch_api::MemType::WB).unwrap();
 
     let before = azos_mm::shim_pages_in_use();
-    assert_eq!(sys_munmap(VA as u64, PAGE_SIZE as u64), azos_abi::error::Errno::EINVAL.to_syscall_ret());
+    assert_eq!(sys_munmap(VA as u64, PAGE_SIZE as u64), azos_abi::error::Status::Invalid.to_syscall_ret());
     assert_eq!(
         azos_mm::shim_pages_in_use(), before,
         "munmap released a frame a physical range lent. The allocator will now hand it to someone else as well.",
@@ -1291,7 +1291,7 @@ fn huge_region_is_two_level1_leaves_that_munmap_cannot_take() {
     assert_eq!(azos_mm::vmm::translate_user(pt, ARENA + MEGA + 123, true), Some(pa + MEGA + 123));
     assert!(azos_mm::pager::has_phys(space, ARENA + PAGE_SIZE, ARENA + 2 * PAGE_SIZE));
     assert!(!azos_mm::pager::has_phys(space, ARENA + 2 * MEGA, ARENA + 3 * MEGA), "the slot past the region holds no record");
-    assert_eq!(sys_munmap(ARENA as u64, (2 * MEGA) as u64), azos_abi::error::Errno::EINVAL.to_syscall_ret(), "munmap took the region");
+    assert_eq!(sys_munmap(ARENA as u64, (2 * MEGA) as u64), azos_abi::error::Status::Invalid.to_syscall_ret(), "munmap took the region");
     assert_eq!(azos_mm::vmm::leaf_level(pt, ARENA), Some(1), "still mapped");
     let free = azos_mm::pmm::free_pages();
     azos_mm::pager::release_range(space, ARENA, ARENA + 2 * MEGA).expect("the owner's end");

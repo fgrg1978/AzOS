@@ -11,7 +11,7 @@
 //   commit rows red; the "outside" rows stay green, which is the point of
 //   having both.
 // * A kernel copy into a reserved page commits it (`translate_user`), so a
-//   `read()` into fresh `mmap` memory is not EFAULT. Same canary.
+//   `read()` into fresh `mmap` memory is not Fault. Same canary.
 // * Reserve-time charging: `mmap` charges the whole range, a touch charges
 //   nothing more, `munmap` gives back committed and uncommitted pages alike.
 // * Pre-commit: `MAP_POPULATE`, a locked task and an RT-class task get every

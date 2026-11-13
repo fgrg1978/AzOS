@@ -20,7 +20,7 @@
 //! runs with no lock of the ring table held.
 
 use azos_abi::cap::ty;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_ipc::io_ring::{BlockStart, IoRingOps, OpResult, PinnedBuf, CALL_WORDS, IO_ERR_INVALID_PARAM};
 
 /// The table `io_ring_register_ops` installs.
@@ -94,7 +94,7 @@ fn handoff_kick() {
 }
 
 #[inline]
-const fn errno(e: Errno) -> i32 {
+const fn errno(e: Status) -> i32 {
     e.to_syscall_ret() as i32
 }
 
@@ -210,7 +210,7 @@ fn write_contained() -> bool {
 /// (`khost::serve_admitted`), which checks the op's class against the
 /// capability's rights. A task-hosted endpoint, and a kernel-hosted device
 /// whose backing driver may sleep (`khost::ring_served`), is not served from
-/// a pass: `-ENOSYS`, and the client makes the typed call. Neither is handed to the worker: the worker is the file
+/// a pass: `Unsupported`, and the client makes the typed call. Neither is handed to the worker: the worker is the file
 /// seam's queue, and a suspend or a DNS nap there would hold every ring's
 /// file entries behind it.
 fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
@@ -219,19 +219,19 @@ fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, rep: &mu
         Some((idx, tid)) if tid == owner_tid => crate::handlers::endpoint_dest_at(idx, owner_tid, ep),
         _ => owner_dest(owner_tid, ep),
     };
-    let Some(dest) = dest else { return Err(errno(Errno::ECAPPERMS)) };
-    let Some(key) = azos_ipc::endpoint::host_key(dest.owner) else { return Err(errno(Errno::ENOSYS)) };
+    let Some(dest) = dest else { return Err(errno(Status::CapPerms)) };
+    let Some(key) = azos_ipc::endpoint::host_key(dest.owner) else { return Err(errno(Status::Unsupported)) };
     let who = match crate::khost::admit(key, owner_tid, ep, req[0]) {
         Ok(who) => who,
-        Err(azos_ipc::cap::CapError::Stale | azos_ipc::cap::CapError::Revoked) => return Err(errno(Errno::ECAPSTALE)),
-        Err(azos_ipc::cap::CapError::Contained) => return Err(errno(Errno::EAGAIN)),
-        Err(_) => return Err(errno(Errno::ECAPPERMS)),
+        Err(azos_ipc::cap::CapError::Stale | azos_ipc::cap::CapError::Revoked) => return Err(errno(Status::CapStale)),
+        Err(azos_ipc::cap::CapError::Contained) => return Err(errno(Status::Again)),
+        Err(_) => return Err(errno(Status::CapPerms)),
     };
     if !crate::khost::ring_served(key, who.badge) {
-        return Err(errno(Errno::ENOSYS));
+        return Err(errno(Status::Unsupported));
     }
     if !iface_allowed(owner_tid, key) {
-        return Err(errno(Errno::EPERM));
+        return Err(errno(Status::Refused));
     }
     let mut d = MsgDesc { version: MSG_VERSION, n_words: n as u8, ..MsgDesc::default() };
     d.words[..n].copy_from_slice(&req[..n]);
@@ -273,7 +273,7 @@ fn net_send(owner_tid: u32, cap_raw: u32, data: *const u8, len: usize) -> OpResu
     let fd = match azos_ipc::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::WRITE, azos_abi::invoke::NODE_SEND)) {
         Some(Ok(fd)) => fd as i32,
         Some(Err(e)) => return refuse(owner_tid, ty::SOCKET, e),
-        None => return Err(errno(Errno::EINVAL)),
+        None => return Err(errno(Status::Invalid)),
     };
     if azos_net::socket_owner(fd) != Some(owner_tid) {
         crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_ipc::cap::CapError::MissingPerms);
@@ -291,9 +291,9 @@ fn net_send(owner_tid: u32, cap_raw: u32, data: *const u8, len: usize) -> OpResu
 /// bounded: no bounce buffer and no `copy_to_user`, because the window is
 /// kernel memory (the ring's data buffer, or a registered buffer). Never waits.
 ///
-/// The answers are the typed call's: the byte count, `-EAGAIN` with nothing queued
+/// The answers are the typed call's: the byte count, `Again` with nothing queued
 /// on a datagram socket (`0` on a stream, `0` is also an empty datagram),
-/// `-1` for a socket that cannot receive, `-EEOF` once a stream has ended.
+/// `-1` for a socket that cannot receive, `Eof` once a stream has ended.
 /// Like the typed call it drains the NIC itself when no net-poll task runs.
 fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult {
     use azos_abi::cap::{CapHandle, CapPerms};
@@ -302,7 +302,7 @@ fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult 
     let fd = match azos_ipc::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::READ, azos_abi::invoke::NODE_RECV)) {
         Some(Ok(fd)) => fd as i32,
         Some(Err(e)) => return refuse(owner_tid, ty::SOCKET, e),
-        None => return Err(errno(Errno::EINVAL)),
+        None => return Err(errno(Status::Invalid)),
     };
     if azos_net::socket_owner(fd) != Some(owner_tid) {
         crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_ipc::cap::CapError::MissingPerms);
@@ -320,7 +320,7 @@ fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult 
     let dst = unsafe { core::slice::from_raw_parts_mut(buf, len.min(i32::MAX as usize)) };
     let n = azos_net::socket::socket_recv(fd, dst);
     if n == -1 && azos_net::socket::socket_stream_ended(fd) {
-        return Ok(Errno::EEOF.to_syscall_ret() as i32);
+        return Ok(Status::Eof.to_syscall_ret() as i32);
     }
     Ok(n)
 }
@@ -329,11 +329,11 @@ fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult 
 fn cap_errno(e: azos_ipc::cap::CapError) -> i32 {
     use azos_ipc::cap::CapError;
     errno(match e {
-        CapError::Stale | CapError::Revoked => Errno::ECAPSTALE,
-        CapError::WrongKind => Errno::ECAPKIND,
-        CapError::MissingPerms => Errno::ECAPPERMS,
-        CapError::Contained => Errno::EAGAIN,
-        CapError::NoSpace => Errno::EMFILE,
+        CapError::Stale | CapError::Revoked => Status::CapStale,
+        CapError::WrongKind => Status::CapKind,
+        CapError::MissingPerms => Status::CapPerms,
+        CapError::Contained => Status::Again,
+        CapError::NoSpace => Status::TableFull,
     })
 }
 
@@ -372,7 +372,7 @@ fn file_io(owner_tid: u32, cap_raw: u32, write: bool, buf: *mut u8, len: usize) 
         }
         Some(Ok(fd)) => fd as i32,
         Some(Err(e)) => return refuse(owner_tid, ty::FILE, e),
-        None => return Err(errno(Errno::EINVAL)),
+        None => return Err(errno(Status::Invalid)),
     };
     let Some(ops) = crate::file_ops::file_ops() else { return Ok(-1) };
     // `read_as`/`write_as`, not `read`/`write`: the descriptor must be the
@@ -409,7 +409,7 @@ fn file_fsync(owner_tid: u32, cap_raw: u32) -> azos_ipc::io_ring::OpResult64 {
         }
         Some(Ok(fd)) => fd as i32,
         Some(Err(e)) => return refuse(owner_tid, ty::FILE, e).map(|_| 0),
-        None => return Err(errno(Errno::EINVAL)),
+        None => return Err(errno(Status::Invalid)),
     };
     let Some(ops) = crate::file_ops::file_ops() else { return Err(-1) };
     ops.fsync_request_as(owner_tid, fd).map_err(|e| e.clamp(i32::MIN as i64, -1) as i32)
@@ -445,7 +445,7 @@ fn notify_word(owner_tid: u32, shm_cap: u32, offset: u32) -> Result<u32, i32> {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_ipc::cap::{targets::Shm, Cap};
     if offset % 4 != 0 {
-        return Err(errno(Errno::EINVAL));
+        return Err(errno(Status::Invalid));
     }
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(shm_cap));
     let r = match azos_ipc::cap_store::with_table(owner_tid, |t| {
@@ -456,14 +456,14 @@ fn notify_word(owner_tid: u32, shm_cap: u32, offset: u32) -> Result<u32, i32> {
             crate::handlers::note_typed_denial_for(owner_tid, ty::SHM, e);
             return Err(cap_errno(e));
         }
-        None => return Err(errno(Errno::EINVAL)),
+        None => return Err(errno(Status::Invalid)),
     };
     match azos_ipc::memobj::memobj_with_word_ref(r, offset as usize, |w| {
         w.load(core::sync::atomic::Ordering::Acquire)
     }) {
         Ok(Some(v)) => Ok(v),
-        Ok(None) => Err(errno(Errno::EINVAL)),
-        Err(_) => Err(errno(Errno::ECAPSTALE)),
+        Ok(None) => Err(errno(Status::Invalid)),
+        Err(_) => Err(errno(Status::CapStale)),
     }
 }
 
@@ -512,7 +512,7 @@ fn buf_pin(owner_tid: u32, shm_cap: u32, offset: u32, len: u32) -> Result<Pinned
     }) {
         Some(Ok(g)) => g,
         Some(Err(e)) => return Err(memobj_errno(owner_tid, e)),
-        None => return Err(errno(Errno::EINVAL)),
+        None => return Err(errno(Status::Invalid)),
     };
     // The kernel writes into the buffer: the object must be writable and the
     // capability must say so (an attenuated READ capability maps read-only).
@@ -539,7 +539,7 @@ fn buf_pin(owner_tid: u32, shm_cap: u32, offset: u32, len: u32) -> Result<Pinned
     let contiguous = (first..=last).all(|k| frames[k] == frames[first] + (k - first) * page);
     if shared || !contiguous {
         memobj::memobj_frames_unpin(grant.r);
-        return Err(if shared { errno(Errno::EBUSY) } else { IO_ERR_INVALID_PARAM });
+        return Err(if shared { errno(Status::Busy) } else { IO_ERR_INVALID_PARAM });
     }
     Ok(PinnedBuf { r: grant.r, kva: frames[first] + offset as usize % page })
 }
@@ -684,7 +684,7 @@ fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: *const
     }
     // The submit may be a real-time task's, in its own pass: the atomic charge.
     let Some(mut kbuf) = crate::block_host::BilledBounce::new(owner_tid, len, true) else {
-        return BlockStart::Refused(errno(Errno::ENOMEM));
+        return BlockStart::Refused(errno(Status::NoMemory));
     };
     if write {
         // SAFETY: `dispatch_block` bounded `[buf, buf + len)` inside the
@@ -740,7 +740,7 @@ fn block_poll(token: u32, out: *mut u8, len: usize) -> Option<i32> {
         let Some(p) = t.get_mut(idx).filter(|p| p.gen == gen && p.state != PState::Free) else {
             // Not a live request: nothing will ever complete it. The entry
             // fails instead of waiting for good.
-            return Some(errno(Errno::EIO));
+            return Some(errno(Status::Io));
         };
         match p.state {
             PState::Done => {}
@@ -833,7 +833,7 @@ fn block_service() -> bool {
                 LIVE.fetch_sub(1, Ordering::AcqRel);
                 garbage = core::mem::take(&mut p.kbuf);
             } else {
-                p.result = if r.is_ok() { (count as usize * azos_devif::block::SECTOR_BYTES) as i32 } else { errno(Errno::EIO) };
+                p.result = if r.is_ok() { (count as usize * azos_devif::block::SECTOR_BYTES) as i32 } else { errno(Status::Io) };
                 p.state = PState::Done;
             }
         }

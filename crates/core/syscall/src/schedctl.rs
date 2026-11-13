@@ -8,13 +8,13 @@
 //! recorded when refused: a task cannot promote itself above the fair
 //! class without one. Only the caller may be the target for now; binding
 //! another task (a supervisor's job) needs the task-authority check and is
-//! refused with `-EPERM`. Leaving the band or a reservation through this
-//! call is refused (`-EBUSY`): a reservation is dropped when its task
+//! refused with `Refused`. Leaving the band or a reservation through this
+//! call is refused (`Busy`): a reservation is dropped when its task
 //! exits, and a band task's priority came from its topology row.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::syscall_nr::{SCHEDCTL_CLASS_DL, SCHEDCTL_CLASS_FAIR, SCHEDCTL_CLASS_RT, SCHEDCTL_HINT_QOS};
 use azos_ipc::cap::CapError;
 use azos_sched::sc::Class;
@@ -31,11 +31,11 @@ pub fn canary_no_warrant() {
 
 fn errno_for(e: CapError) -> i64 {
     match e {
-        CapError::Stale | CapError::Revoked => Errno::ECAPSTALE.to_syscall_ret(),
-        CapError::WrongKind => Errno::ECAPKIND.to_syscall_ret(),
-        CapError::MissingPerms => Errno::ECAPPERMS.to_syscall_ret(),
+        CapError::Stale | CapError::Revoked => Status::CapStale.to_syscall_ret(),
+        CapError::WrongKind => Status::CapKind.to_syscall_ret(),
+        CapError::MissingPerms => Status::CapPerms.to_syscall_ret(),
         CapError::Contained => crate::handlers::E_CONTAINED,
-        CapError::NoSpace => Errno::EMFILE.to_syscall_ret(),
+        CapError::NoSpace => Status::TableFull.to_syscall_ret(),
     }
 }
 
@@ -53,7 +53,7 @@ fn check_warrant(tid: u32, warrant: u64) -> Result<(), i64> {
 pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_us: u64, period_us: u64, warrant: u64) -> i64 {
     let tid = azos_sched::current_task_tid();
     if target != 0 && target != tid as u64 {
-        return Errno::EPERM.to_syscall_ret();
+        return Status::Refused.to_syscall_ret();
     }
     // RT and DL: the warrant FIRST, before anything else is looked at.
     if class == SCHEDCTL_CLASS_RT || class == SCHEDCTL_CLASS_DL {
@@ -62,45 +62,45 @@ pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_us: u64, period_
         }
     }
     let Some(idx) = azos_sched::idx_for_tid(tid) else {
-        return Errno::EPERM.to_syscall_ret();
+        return Status::Refused.to_syscall_ret();
     };
     let cur = azos_sched::classes::class_of(idx);
     match class {
         // A hint, not a class: the caller's own QoS level, no warrant.
         SCHEDCTL_HINT_QOS => match azos_sched::classes::sc_of(idx) {
             Some(sc) if u32::try_from(prio).is_ok_and(|q| sc.set_qos(q)) => 0,
-            _ => Errno::EINVAL.to_syscall_ret(),
+            _ => Status::Invalid.to_syscall_ret(),
         },
         SCHEDCTL_CLASS_FAIR => {
             if prio < RT_PRIORITY_THRESHOLD as u64 || prio >= IDLE_PRIORITY as u64 {
-                return Errno::EINVAL.to_syscall_ret();
+                return Status::Invalid.to_syscall_ret();
             }
             if matches!(cur, Some(Class::Rt | Class::Dl | Class::Stop)) {
-                return Errno::EBUSY.to_syscall_ret();
+                return Status::Busy.to_syscall_ret();
             }
             azos_sched::rt::set_base_priority(idx, prio as u32);
             0
         }
         SCHEDCTL_CLASS_RT | SCHEDCTL_CLASS_DL => {
             if prio >= RT_PRIORITY_THRESHOLD as u64 {
-                return Errno::EINVAL.to_syscall_ret();
+                return Status::Invalid.to_syscall_ret();
             }
             if class == SCHEDCTL_CLASS_RT {
                 if !azos_limits::SCHED_CLASS_RT {
-                    return Errno::ENOSYS.to_syscall_ret();
+                    return Status::Unsupported.to_syscall_ret();
                 }
                 if cur == Some(Class::Dl) {
-                    return Errno::EBUSY.to_syscall_ret();
+                    return Status::Busy.to_syscall_ret();
                 }
             } else {
                 if !azos_limits::SCHED_CLASS_DL {
-                    return Errno::ENOSYS.to_syscall_ret();
+                    return Status::Unsupported.to_syscall_ret();
                 }
                 if cur == Some(Class::Dl) {
-                    return Errno::EBUSY.to_syscall_ret();
+                    return Status::Busy.to_syscall_ret();
                 }
                 if runtime_us == 0 || period_us == 0 || runtime_us > period_us {
-                    return Errno::EINVAL.to_syscall_ret();
+                    return Status::Invalid.to_syscall_ret();
                 }
             }
             // Canary `swap-class-change-order-canary`: the pages come back before
@@ -140,6 +140,6 @@ pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_us: u64, period_
             }
             0
         }
-        _ => Errno::EINVAL.to_syscall_ret(),
+        _ => Status::Invalid.to_syscall_ret(),
     }
 }

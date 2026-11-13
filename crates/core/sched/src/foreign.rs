@@ -23,7 +23,7 @@ use azos_mm::{pmm, vmm};
 
 use crate::scheduler::{current_slot, signal::WORK};
 use crate::task::MAX_TASKS;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 
 /// The runtime's trap entry per slot (0: none registered).
 static ENTRY: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
@@ -96,9 +96,9 @@ pub fn current_entry() -> u64 {
 /// thread's trap entry. The thread is in runtime mode while it makes the
 /// call, and stays in it.
 pub fn register(entry: u64) -> i64 {
-    let Some(idx) = current_slot() else { return Errno::EINVAL.to_syscall_ret() };
+    let Some(idx) = current_slot() else { return Status::Invalid.to_syscall_ret() };
     if entry >= user_va_top() as u64 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     set_entry(idx, entry);
     0
@@ -156,15 +156,15 @@ pub fn request_reflect(num: u64, arg0: u64) -> bool {
 /// `SYS_FOREIGN_RESUME(frame)`: restore the frame at the return to user
 /// mode. `0` is returned to the trap path, which the restore overwrites.
 pub fn request_resume(frame: u64) -> i64 {
-    let Some(idx) = current_slot() else { return Errno::EINVAL.to_syscall_ret() };
+    let Some(idx) = current_slot() else { return Status::Invalid.to_syscall_ret() };
     if ENTRY[idx].load(Ordering::Relaxed) == 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     // The frame is read once, at the return to user mode. An unreadable one
     // ends the thread there, as a fault in the runtime would: the runtime owns
     // the memory, and a frame it cannot read is a bug in it, not a result.
     if frame == 0 || frame & 7 != 0 {
-        return Errno::EFAULT.to_syscall_ret();
+        return Status::Fault.to_syscall_ret();
     }
     set_pending(idx, PEND_RESUME, frame, 0);
     0

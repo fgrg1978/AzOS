@@ -440,7 +440,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_IPC_ACCEPT, SYS_IPC_REPLY,
             // This image CLOSES the `Cap<Socket>` the
             // client moved to it. That close is the positive proof the
-            // capability really crossed — it answers `-ECAPSTALE` for a handle
+            // capability really crossed — it answers `CapStale` for a handle
             // the task does not hold, so it cannot succeed by accident.
             SYS_CAP_CLOSE,
         ],
@@ -1576,7 +1576,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // the allocator frees its large allocations with `SYS_MO_UNMAP`, which
     // also cuts the guard page below each cooperative task stack. In
     // particular no actuator. The two module ops exist only in a kernel built
-    // with `lx-loader`; elsewhere they are -ENOSYS and the row is simply never
+    // with `lx-loader`; elsewhere they are Unsupported and the row is simply never
     // started (no topology row without `lx-server`).
     ImageProfile {
         image: "LXSRV.ELF",

@@ -358,7 +358,7 @@ fn ring() -> Option<&'static sys::ring::Ring> {
 
 /// A completion's result as the wire word: the value, or `-errno`.
 fn cqe_word(c: &sys::ring::Cqe) -> i64 {
-    c.result().map_or_else(|e| -(e.errno() as i64), |v| v as i64)
+    c.result().map_or_else(|e| -(e.code() as i64), |v| v as i64)
 }
 
 /// A completion's flags as the kernel's `CQE_F_*` bits.
@@ -380,7 +380,7 @@ fn motor_ring_init() {
         }
         Err(e) => {
             line.push(b"[companion_client] FAILED: io_ring create -> rc=");
-            line.push_i64(-(e.errno() as i64));
+            line.push_i64(-(e.code() as i64));
         }
     }
     line.push(b"\n");
@@ -410,7 +410,7 @@ fn ring_drain(ring: &sys::ring::Ring, mut each: impl FnMut(sys::ring::Cqe)) -> b
     if let Err(e) = sys::ring::enter(ring) {
         let mut line = Line::new();
         line.push(b"[companion_client] ioring submit rc=");
-        line.push_i64(-(e.errno() as i64));
+        line.push_i64(-(e.code() as i64));
         line.push(b"\n");
         sys::print(line.bytes());
         return false;
@@ -543,7 +543,7 @@ fn recv_ring(sock: u32) -> Option<isize> {
         return Some(-1);
     }
     Some(match ring_submit(ring, TAG_RECV) {
-        // A refusal carries `-Errno` as its result: negative, as the typed call's.
+        // A refusal carries `-Status` as its result: negative, as the typed call's.
         Some(c) => cqe_word(&c) as isize,
         None => -1,
     })

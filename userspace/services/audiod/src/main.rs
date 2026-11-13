@@ -300,7 +300,7 @@ fn reserve_mixer_time() -> i64 {
     });
     // The warrant stays in the table: the reservation is held under it.
     let _ = warrant.into_raw();
-    r.map_or_else(|e| -i64::from(e.errno()), |()| 0)
+    r.map_or_else(|e| -i64::from(e.code()), |()| 0)
 }
 
 /// The pump thread's stack.

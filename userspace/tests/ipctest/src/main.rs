@@ -64,7 +64,7 @@
 //!      values out of shared statics — a forked child holds only its
 //!      inherited descriptors and its row's capabilities, and every
 //!      parent handle on anything else is stale in it, so every one must
-//!      answer `-ECAPSTALE`.
+//!      answer `CapStale`.
 //!
 //!   D. **Typed capability past task 64.** `MAX_TASKS` is 64 and TIDs are
 //!      monotone, so a TID-indexed cap table went permanently dead on a
@@ -111,7 +111,7 @@
 //!     fast-IPC call is addressed by TID and needs no inherited capability,
 //!     which a forked child — holding only its descriptors and its row's — does not have.
 //!   * No assertion on a specific errno for the fast-IPC path. Denials there
-//!     are `-1` from dispatch; the typed path answers `-Errno` and those
+//!     are `-1` from dispatch; the typed path answers `-Status` and those
 //!     phases DO name the code.
 
 #![no_std]
@@ -143,7 +143,7 @@ macro_rules! wire {
     ($($e:ty),*) => {$(
         impl Wire for $e {
             fn word(&self) -> isize {
-                -(self.errno() as isize)
+                -(self.code() as isize)
             }
         }
     )*};
@@ -181,7 +181,7 @@ fn call_ep(ep: u32, words: [u64; 4]) -> Option<u64> {
 /// What an event-taking port call answers when it took one: the event's size.
 const EVENT_BYTES: isize = 16;
 
-/// A poll as its old word: [`EVENT_BYTES`] for an event, `-EAGAIN` for none.
+/// A poll as its old word: [`EVENT_BYTES`] for an event, `Again` for none.
 fn poll_word(port: &sys::Cap<sys::targets::Port>) -> isize {
     match sys::port::poll(port) {
         Ok(Some(_)) => EVENT_BYTES,
@@ -337,7 +337,7 @@ fn expect_true(name: &[u8], ok: bool, rc: isize) {
     report(name, ok, rc);
 }
 
-/// `Errno` values from the typed path (`azos_abi::error`). libsys does not
+/// `Status` values from the typed path (`azos_abi::error`). libsys does not
 /// re-export them (it deliberately does not depend on `abi` at that layer), so
 /// the ones this file asserts on are named here.
 const E_ECAPSTALE: isize = -202;
@@ -1610,7 +1610,7 @@ fn phase_g_stale_reply_accept() {
 // these statics. A forked child holds only its inherited descriptors and its
 // row's capabilities, and a parent handle on a runtime object is stale in it
 // (`natfork`), so every handle must fail to resolve there — that is the
-// property, and `-ECAPSTALE` is the exact answer for a stale handle.
+// property, and `CapStale` is the exact answer for a stale handle.
 
 /// The parent's typed handles, shared with the forked stranger through memory.
 /// `OWNED_SHM` is a region the parent holds and never maps: a mapped
@@ -1657,7 +1657,7 @@ fn phase_c_cycle() {
     );
 
     // One mapping per (task, region): a second map of a region this task
-    // already maps answers -EBUSY.
+    // already maps answers Busy.
     expect_eq(b"C/second shm_map_typed -EBUSY", sys::shm_map_typed(cap), E_EBUSY);
 
     // Release unmaps this task's mapping, gives back every reference this task
@@ -1731,7 +1731,7 @@ fn phase_c_guesser() -> ! {
     // port: poll, bind and destroy attempts, and — last — a blocking wait.
     // A wrongly resolved wait cap would block on the port with no event
     // queued and this child would never report, timing out the tag; the
-    // correct `-ECAPSTALE` returns at once.
+    // correct `CapStale` returns at once.
     // SAFETY: the parent's word, not zero; this task does not hold it, so it is
     // never closed here.
     let port = core::mem::ManuallyDrop::new(unsafe { sys::Cap::<sys::targets::Port>::from_raw_unchecked(port) });
@@ -1764,8 +1764,8 @@ fn phase_c_guesser() -> ! {
 ///
 /// IPCTEST's seccomp row does not list the `NODE_RECV` op, and this task
 /// holds no socket. A receive submitted through the ring must complete
-/// **refused by the profile**: `-EPERM` with the refusal flag, while the
-/// submit itself answers 1. `-ECAPPERMS` (-201) there would mean the profile
+/// **refused by the profile**: `Refused` with the refusal flag, while the
+/// submit itself answers 1. `CapPerms` (-201) there would mean the profile
 /// was never asked per entry and only the capability stopped it — Linux's
 /// `io_uring` gap. Canary for the scenario: list `NODE_RECV` in the row's ops,
 /// and this line reads -201.
@@ -1801,7 +1801,7 @@ fn take_cqe(ring: &sys::ring::Ring) -> (u64, isize, isize) {
             c.tag(),
             match c.result() {
                 Ok(n) => n as isize,
-                Err(e) => -(e.errno() as isize),
+                Err(e) => -(e.code() as isize),
             },
             c.refused() as isize | (c.queued() as isize) << 1 | (c.durable() as isize) << 2,
         ),
@@ -1835,10 +1835,10 @@ fn phase_c_gates() {
         OWNED_RING = ring.cap().raw();
     }
     // The owner's handles reach their objects: the map returns a VA, the
-    // empty port polls -EAGAIN, a timer far in the future binds (and its
+    // empty port polls Again, a timer far in the future binds (and its
     // removal by key finds it), and the ring executes what is written on its
     // page. Each is an answer that means "resolved, and the object
-    // answered", never the -ECAPSTALE the stranger gets.
+    // answered", never the CapStale the stranger gets.
     expect_pos(b"C/owner shm_map_typed", sys::shm_map_typed(shm));
     expect_eq(b"C/owner port_poll_typed -EAGAIN", poll_word(&port), E_EAGAIN);
     expect_eq(
@@ -1930,7 +1930,7 @@ fn phase_d_probe() -> ! {
     if let Ok(cap) = sys::port::create() {
         mask |= D_BIT_PORT_CREATE;
         // A port with nothing bound has an empty queue, so the typed poll
-        // must report empty (-EAGAIN) rather than a cap error. Both are
+        // must report empty (Again) rather than a cap error. Both are
         // negative; the point of the check is that the cap *resolved* far
         // enough to reach the queue at all, which a dead cap table cannot do.
         if poll_word(&cap) < 0 {
@@ -2393,7 +2393,7 @@ fn phase_h_client(_immediate_parent: u32) -> ! {
             }
             // A MOVE takes the sender's mapping with it (MemObj, D4/L6): the
             // kernel no longer records one at `va`, so a word there is no
-            // shm word and no readable one either: refused with -EFAULT (a touch
+            // shm word and no readable one either: refused with Fault (a touch
             // would fault and kill this task, and the verdict below would never
             // be posted).
             if sys::futex_wake_addr(va as usize, 1) == E_EFAULT {
@@ -2469,7 +2469,7 @@ const R_MAPPED: u32 = 2;
 const R_WOKEN: u32 = 4;
 const R_SAW_STORE: u32 = 8;
 const R_WAKER_FOUND_ONE: u32 = 16;
-/// The wait's own return code rides in bits 16.. (biased by 16, so -EAGAIN
+/// The wait's own return code rides in bits 16.. (biased by 16, so Again
 /// and friends stay positive): printed on failure.
 const R_RC_SHIFT: u32 = 16;
 /// How long the server sleeps on the word: the canary's failure bound.

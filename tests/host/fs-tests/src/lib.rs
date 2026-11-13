@@ -3825,7 +3825,7 @@ mod power_cut {
     }
 
     /// **Disk full while a chain is held: the allocation flushes once,
-    /// frees it and goes on** (never ENOSPC for space statfs reported), and
+    /// frees it and goes on** (never NoSpace for space statfs reported), and
     /// every cut is the old file, an empty one or the new one, whole.
     #[test]
     fn an_in_place_rewrite_of_a_full_volume_flushes_once_more_instead_of_enospc() {
@@ -7000,7 +7000,7 @@ mod herm_wave11 {
         let _g = serial();
         fresh_volume();
 
-        // mkdir: created, listed as a directory, then EEXIST, then ENOENT for
+        // mkdir: created, listed as a directory, then Exists, then NotFound for
         // a missing parent.
         assert_eq!(vfs::vfs_mkdir(b"/fat/SUB"), Ok(()));
         assert!(vfs::vfs_stat(b"/fat/SUB").unwrap().is_dir);
@@ -7009,7 +7009,7 @@ mod herm_wave11 {
         assert_eq!(vfs::vfs_mkdir(b"/fat/NOPE/DEEP"), Err(FsErr::NotFound));
 
         // unlink: a file goes, its clusters come back, a second unlink is
-        // ENOENT, a directory is EISDIR and survives.
+        // NotFound, a directory is IsDir and survives.
         let free_before = vfs::FileSystem::statfs(&fat32::FAT32_FS).unwrap().blocks_free;
         let mut t = vfs::ScratchFds::new();
         let fd = vfs::vfs_open(&mut t, b"/fat/F.TXT", vfs::O_WRONLY | vfs::O_CREAT);

@@ -12,38 +12,38 @@
 //! what a command does cannot differ between the two consoles. Each function
 //! answers as the syscall does: a value or 0, or a negative errno.
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 #[cfg(any(feature = "use-robot", feature = "boot-slots"))]
 use azos_abi::families::*;
 
-fn errno(e: Errno) -> i64 {
+fn errno(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
 /// `flight arm` / `flight disarm`: the flight controller's state and the
 /// ESCs. Arming while the e-stop latch holds is refused by the controller
-/// (`-EAGAIN`); the ESC call runs as the console always made it.
+/// (`Again`); the ESC call runs as the console always made it.
 #[cfg(feature = "use-robot")]
 pub fn flight(op: u64) -> i64 {
     match op {
         FLIGHT_OP_ARM => {
             let armed = azos_flight::flight_arm();
             azos_robot_drivers::esc::esc_arm();
-            if armed { 0 } else { errno(Errno::EAGAIN) }
+            if armed { 0 } else { errno(Status::Again) }
         }
         FLIGHT_OP_DISARM => {
             azos_flight::flight_disarm();
             azos_robot_drivers::esc::esc_disarm();
             0
         }
-        _ => errno(Errno::EINVAL),
+        _ => errno(Status::Invalid),
     }
 }
 
 /// No Robot domain: no flight controller.
 #[cfg(not(feature = "use-robot"))]
 pub fn flight(_op: u64) -> i64 {
-    errno(Errno::ENOSYS)
+    errno(Status::Unsupported)
 }
 
 /// `behavior enable|disable <layer>` (1..`NUM_LAYERS`; layer 0 cannot be
@@ -55,27 +55,27 @@ pub fn behavior(op: u64, layer: u64) -> i64 {
         BEHAVIOR_OP_ENABLE | BEHAVIOR_OP_DISABLE => {
             let l = layer as usize;
             if l == 0 || l >= azos_behavior::NUM_LAYERS {
-                return errno(Errno::EINVAL);
+                return errno(Status::Invalid);
             }
             azos_behavior::layer_set_enabled(l, op == BEHAVIOR_OP_ENABLE);
             0
         }
-        _ => errno(Errno::EINVAL),
+        _ => errno(Status::Invalid),
     }
 }
 
 /// No Robot domain: no behavior stack.
 #[cfg(not(feature = "use-robot"))]
 pub fn behavior(_op: u64, _layer: u64) -> i64 {
-    errno(Errno::ENOSYS)
+    errno(Status::Unsupported)
 }
 
-/// `config get <key>`: its value into `out`; the length, `-ENOENT` for a key
-/// not set, `-EINVAL` when `out` is too short.
+/// `config get <key>`: its value into `out`; the length, `NotFound` for a key
+/// not set, `Invalid` when `out` is too short.
 pub fn config_get(key: &[u8], out: &mut [u8]) -> i64 {
     match azos_config::cfg_get(key) {
-        None => errno(Errno::ENOENT),
-        Some(v) if v.len() > out.len() => errno(Errno::EINVAL),
+        None => errno(Status::NotFound),
+        Some(v) if v.len() > out.len() => errno(Status::Invalid),
         Some(v) => {
             out[..v.len()].copy_from_slice(v);
             v.len() as i64
@@ -84,21 +84,21 @@ pub fn config_get(key: &[u8], out: &mut [u8]) -> i64 {
 }
 
 /// `config set <key> <val>`: store it, then apply the whole configuration
-/// to the subsystems, as the console always has. `-ENOSPC` when the key or
-/// value is too long or the table is full; `-EACCES` when the caller's Domain
+/// to the subsystems, as the console always has. `NoSpace` when the key or
+/// value is too long or the table is full; `Denied` when the caller's Domain
 /// is held by its `config` envelope row from a key like this one (the effect
 /// gate wrote the refusal and its receipt; the store is untouched). A caller
 /// with no row (the console, the kernel's own tasks) is never held.
 pub fn config_set(key: &[u8], val: &[u8]) -> i64 {
     if !azos_common::envelope::config_write_admitted(key) {
-        return errno(Errno::EACCES);
+        return errno(Status::Denied);
     }
     if azos_config::cfg_set(key, val) {
         azos_config::cfg_apply();
         crate::apply_config_to_subsystems();
         0
     } else {
-        errno(Errno::ENOSPC)
+        errno(Status::NoSpace)
     }
 }
 
@@ -157,18 +157,18 @@ pub fn ota_switch() -> i64 {
             azos_drv_sys::kwarn!("[OTA] System update not switched: {:?}", e);
             match e {
                 UpdateError::NoKey | UpdateError::Switch(azos_ota::update::SwitchError::Refused(_)) => {
-                    errno(Errno::EACCES)
+                    errno(Status::Denied)
                 }
-                UpdateError::Switch(_) | UpdateError::Record => errno(Errno::EIO),
-                UpdateError::Busy => errno(Errno::EBUSY),
-                UpdateError::BootUnconfirmed => errno(Errno::EAGAIN),
+                UpdateError::Switch(_) | UpdateError::Record => errno(Status::Io),
+                UpdateError::Busy => errno(Status::Busy),
+                UpdateError::BootUnconfirmed => errno(Status::Again),
             }
         }
     }
 }
 
 /// `OTA_OP_STATUS` (the packed word) / `OTA_OP_ROLLBACK` (0 rolled back,
-/// 1 already on the last good slot, `-EACCES` refused) / `OTA_OP_SWITCH`
+/// 1 already on the last good slot, `Denied` refused) / `OTA_OP_SWITCH`
 /// ([`ota_switch`]).
 #[cfg(feature = "boot-slots")]
 pub fn ota(op: u64) -> i64 {
@@ -184,10 +184,10 @@ pub fn ota(op: u64) -> i64 {
                 0
             }
             Rollback::Already(_) => 1,
-            Rollback::BadSlot(_, _) | Rollback::BelowFloor(_) => errno(Errno::EACCES),
+            Rollback::BadSlot(_, _) | Rollback::BelowFloor(_) => errno(Status::Denied),
         },
         OTA_OP_SWITCH => ota_switch(),
-        _ => errno(Errno::EINVAL),
+        _ => errno(Status::Invalid),
     }
 }
 
@@ -195,5 +195,5 @@ pub fn ota(op: u64) -> i64 {
 /// roll back or switch.
 #[cfg(not(feature = "boot-slots"))]
 pub fn ota(_op: u64) -> i64 {
-    errno(Errno::ENOSYS)
+    errno(Status::Unsupported)
 }

@@ -316,7 +316,7 @@ pub fn boot_hart() -> u32 {
 /// APLIC source past `riscv,num-sources`, or one the firmware did not
 /// delegate (the `sourcecfg` read-back is not the mode written). Then
 /// nothing is left owned and the route is unchanged; the syscall answers
-/// `-ENODEV` and drops the binding it stored.
+/// `NoDevice` and drops the binding it stored.
 #[cfg(target_arch = "riscv64")]
 pub fn bind(irq: u32, hart: u32, edge: Option<bool>) -> bool {
     if !mark(irq) {

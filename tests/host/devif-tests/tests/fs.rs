@@ -4,7 +4,7 @@
 //! dispatcher: the read contract a client holds a server to, and the one
 //! mapping between its codes and the kernel's errnos.
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_devif::fs::{
     read_checked, Extent, Node, NodeClient, NodeIdl, ReadDone, ERRNO_CODES, READ_MAX, SHORT_READ, code_of, errno_of,
 };
@@ -114,6 +114,6 @@ fn the_codes_and_the_errnos_map_one_to_one() {
         assert_eq!(errno_of(c), Some(e));
     }
     assert!(!codes.contains(&SHORT_READ) && !codes.contains(&outcome::NO_SERVER), "client-only codes never travel");
-    assert_eq!(code_of(Errno::ECAPKIND), outcome::FAULT);
+    assert_eq!(code_of(Status::CapKind), outcome::FAULT);
     assert_eq!(errno_of(SHORT_READ), None);
 }

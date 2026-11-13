@@ -374,8 +374,8 @@ pub(crate) fn fast_ipc_call_wait(
                 break;
             }
             // Completed without an answer: the
-            // server died (-EPEERDIED) or the endpoint was
-            // destroyed (-EREVOKED) with this call queued or
+            // server died (PeerDied) or the endpoint was
+            // destroyed (Revoked) with this call queued or
             // in service. The code is the call's answer.
             azos_ipc::fastcall::Collected::Done(code) => {
                 result = code;
@@ -797,7 +797,7 @@ pub(crate) fn fast_ipc_accept_into_waking_as<const V1: bool>(
 
 /// The v2 accept that never blocks (`IPC_ACCEPT_F_POLL`): the call
 /// delivered in `out` as [`fast_ipc_accept_into_waking_as`] delivers it, or
-/// `-EAGAIN` when none is queued. A server that polls is never parked, so no
+/// `Again` when none is queued. A server that polls is never parked, so no
 /// fast-path deposit can be waiting for it.
 pub(crate) fn fast_ipc_accept_poll_v2(out: &mut SyscallOut, server_idx: usize, server_tid: u32) -> i64 {
     match accept_as::<false>(server_idx, server_tid) {
@@ -805,7 +805,7 @@ pub(crate) fn fast_ipc_accept_poll_v2(out: &mut SyscallOut, server_idx: usize, s
             out.set([caller_tid as u64, words[0], words[1], words[2], words[3], moved_cap as u64]);
             handle as i64
         }
-        None => azos_abi::error::Errno::EAGAIN.to_syscall_ret(),
+        None => azos_abi::error::Status::Again.to_syscall_ret(),
     }
 }
 

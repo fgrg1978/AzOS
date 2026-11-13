@@ -28,7 +28,7 @@
 //! ends already counted for the receiver, a process gives an end up here with
 //! the last [`close`] of it, and a process that dies (a fault, a force-kill)
 //! has whatever it still holds given up by the kernel, so a peer sees end of
-//! file or `EPIPE` and a lock the dead process held is opened. This module
+//! file or `BrokenPipe` and a lock the dead process held is opened. This module
 //! counts nothing itself. A received region is [`adopt`]ed into an end: the
 //! sender made it.
 //!
@@ -260,7 +260,7 @@ fn errno(e: PipeError) -> isize {
 }
 
 /// Read from the read end `tok`: bytes read, 0 at end of file, or a negative
-/// errno (`-EAGAIN` for a non-blocking read of an empty pipe).
+/// errno (`Again` for a non-blocking read of an empty pipe).
 pub fn read(tok: u32, buf: &mut [u8]) -> isize {
     match lookup(tok) {
         Some((p, End::Read, nb)) => match p.read(&Bell, buf, nb) {
@@ -272,7 +272,7 @@ pub fn read(tok: u32, buf: &mut [u8]) -> isize {
 }
 
 /// Write to the write end `tok`: bytes written, or a negative errno
-/// (`-EPIPE` when no reader is left: the caller raises its alert).
+/// (`BrokenPipe` when no reader is left: the caller raises its alert).
 pub fn write(tok: u32, buf: &[u8]) -> isize {
     match lookup(tok) {
         Some((p, End::Write, nb)) => match p.write(&Bell, buf, nb) {
@@ -290,7 +290,7 @@ pub struct Ready {
     /// A read end holding bytes; a write end with room for one.
     pub ready: bool,
     /// The other end is gone: end of file for a read end once it is empty,
-    /// `EPIPE` for a write end.
+    /// `BrokenPipe` for a write end.
     pub hup: bool,
 }
 

@@ -291,7 +291,7 @@ pub mod waitqueue {
 /// registers no claim hooks, so no graph call is reached: the items exist to
 /// type-check and answer as an empty graph.
 /// The PI futex entry the native futex calls reach (`vdso_notify::futex_pi`):
-/// no PI futexes on the host, so every call answers `-ENOSYS` as the kernel
+/// no PI futexes on the host, so every call answers `Unsupported` as the kernel
 /// does with nothing registered.
 pub mod pi_futex {
     /// What a PI call asks.

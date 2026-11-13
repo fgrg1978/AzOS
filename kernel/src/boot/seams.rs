@@ -903,7 +903,7 @@ pub(crate) fn install_ring3_seams() {
             fn fsync(&self, fd: i32) -> i64 {
                 let t = KERNEL_FD_TABLE.lock();
                 if !fd_caller_may_use(&t, fd) {
-                    return azos_abi::error::Errno::EBADF.to_syscall_ret();
+                    return azos_abi::error::Status::BadHandle.to_syscall_ret();
                 }
                 // Owner rule F1: the write and the sync outside the table's
                 // lock, on a copy of a dirty proxy's bytes.
@@ -930,7 +930,7 @@ pub(crate) fn install_ring3_seams() {
                     let t = KERNEL_FD_TABLE.lock();
                     if !azos_syscall::file_ops::fd_owned_by(
                         azos_fs::fd_owner(&t, fd), tid, azos_fs::FD_NO_OWNER) {
-                        return Err(azos_abi::error::Errno::EBADF.to_syscall_ret());
+                        return Err(azos_abi::error::Status::BadHandle.to_syscall_ret());
                     }
                     azos_fs::fd_file_backing(&t, fd).and_then(|(b, _)| b.fs)
                 };
@@ -954,7 +954,7 @@ pub(crate) fn install_ring3_seams() {
             fn fsync_done(&self, ticket: u64) -> Option<i64> {
                 if ticket == 0 { return Some(0); }
                 azos_fs::fat32_flush_done(ticket)
-                    .map(|r| if r.is_ok() { 0 } else { azos_abi::error::Errno::EIO.to_syscall_ret() })
+                    .map(|r| if r.is_ok() { 0 } else { azos_abi::error::Status::Io.to_syscall_ret() })
             }
             fn sync_all(&self) -> azos_syscall::file_ops::SyncAllOut {
                 // The QEMU row `sh: power-off keeps a written file` must lose
@@ -1008,22 +1008,22 @@ pub(crate) fn install_ring3_seams() {
 
         /// The errno a VFS failure returns to ring 3.
         fn fs_errno(e: azos_fs::FsErr) -> i64 {
-            use azos_abi::error::Errno;
+            use azos_abi::error::Status;
             use azos_fs::FsErr as F;
             match e {
-                F::Unsupported => Errno::ENOSYS,
-                F::NotFound => Errno::ENOENT,
-                F::Exists => Errno::EEXIST,
-                F::NotEmpty => Errno::ENOTEMPTY,
-                F::NotDir => Errno::ENOTDIR,
-                F::IsDir => Errno::EISDIR,
-                F::NoSpace => Errno::ENOSPC,
-                F::Io => Errno::EIO,
-                F::Invalid => Errno::EINVAL,
-                F::NameTooLong => Errno::ENAMETOOLONG,
-                F::Busy => Errno::EBUSY,
-                F::ReadOnly => Errno::EROFS,
-                F::Denied => Errno::EACCES,
+                F::Unsupported => Status::Unsupported,
+                F::NotFound => Status::NotFound,
+                F::Exists => Status::Exists,
+                F::NotEmpty => Status::NotEmpty,
+                F::NotDir => Status::NotDir,
+                F::IsDir => Status::IsDir,
+                F::NoSpace => Status::NoSpace,
+                F::Io => Status::Io,
+                F::Invalid => Status::Invalid,
+                F::NameTooLong => Status::NameTooLong,
+                F::Busy => Status::Busy,
+                F::ReadOnly => Status::ReadOnly,
+                F::Denied => Status::Denied,
             }
             .to_syscall_ret()
         }
@@ -1064,7 +1064,7 @@ pub(crate) fn install_ring3_seams() {
     // the console's own command bodies (`azos_recovery::families`), which a
     // core crate cannot name. Installed with the other seams, before any
     // ring-3 task exists; without the Robot domain flight and behavior
-    // answer `-ENOSYS` from those bodies.
+    // answer `Unsupported` from those bodies.
     {
         struct KernelFamilyOps;
         impl azos_syscall::families::FamilyOps for KernelFamilyOps {

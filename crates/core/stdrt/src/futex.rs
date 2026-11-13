@@ -9,7 +9,7 @@ use core::sync::atomic::AtomicU32;
 use crate::sys::syscall6;
 use azos_abi::syscall_nr::{SYS_FUTEX_WAIT, SYS_FUTEX_WAKE};
 
-/// The kernel's "timed out" code (`-ETIMEDOUT`).
+/// The kernel's "timed out" code (`TimedOut`).
 const TIMED_OUT: isize = -110;
 
 /// Wait while `*addr == expected`, at most `timeout_ns` (`None`: no limit).

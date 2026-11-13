@@ -96,7 +96,7 @@
 //! drop does), gives the frames back to the allocator, gives the charge back to
 //! the Domain, and writes one `Rule::Purge` record. **Nothing is written
 //! anywhere**: the contents are gone. Purged is final for the object: the
-//! next map answers [`MemObjError::Purged`] (`-EPURGED`), as does a clone, and
+//! next map answers [`MemObjError::Purged`] (`Purged`), as does a clone, and
 //! [`memobj_set_volatile_ref`] answers `true` ("it was purged") to either
 //! toggle; the holder lets go of the object and creates a new one. A task
 //! that touches a mapping while the object is Volatile may find the page
@@ -2589,7 +2589,7 @@ impl Reclaim {
 /// there is no live execution context left that could reach those PTEs.
 pub fn memobj_release_all(tid: u32) {
     // A pipe's ends the task still holds go first: its peers must see end of
-    // file or `EPIPE` the moment it is gone, and the record of them lives in
+    // file or `BrokenPipe` the moment it is gone, and the record of them lives in
     // the holder this function is about to clear.
     pipe_drop_all(tid);
     // One look under the lock for the regions that exist at all: a
@@ -3614,7 +3614,7 @@ pub fn memobj_frames_unpin(r: u32) {
 
 /// The task `tid` is gone: every end it holds on every region is given up and
 /// every lock word it died owning is opened, so its peers see end of file,
-/// `EPIPE` or a free lock instead of waiting for a holder that will not come.
+/// `BrokenPipe` or a free lock instead of waiting for a holder that will not come.
 /// The ring publishes an index only after the bytes are copied, so a lock
 /// opened under a holder killed mid-copy exposes no half-written data.
 fn pipe_drop_all(tid: u32) {

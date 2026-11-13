@@ -166,7 +166,7 @@ fn the_warrant_is_attenuated_badged_expiring_and_a_child_of_the_export() {
 /// with the same request.
 ///
 /// **Canaries.** Never renew: the second assertion goes red (one derive).
-/// Skip the retry after `-EPERM`: the lapse call answers `Refused`.
+/// Skip the retry after `Refused`: the lapse call answers `Refused`.
 #[test]
 fn a_warrant_is_renewed_and_a_lapse_under_the_call_is_survived() {
     let w = up();
@@ -182,7 +182,7 @@ fn a_warrant_is_renewed_and_a_lapse_under_the_call_is_survived() {
         assert!(!b.objs.contains_key(&first), "the old warrant was closed");
         assert_eq!(b.warrants().len(), 1);
     }
-    // The warrant lapses under the call (the kernel says -EPERM once).
+    // The warrant lapses under the call (the kernel says Refused once).
     w.borrow().b.st.borrow_mut().lapse_once = true;
     assert_eq!(probe(&w).read(3), Ok(6));
     assert_eq!(w.borrow().b.st.borrow().derives.len(), 3, "a fresh warrant for the retry");
@@ -295,7 +295,7 @@ fn a_silent_peer_is_probed_and_then_broken() {
 /// server the second; the stub tells them apart and the link stays up for the
 /// second.
 ///
-/// **Canaries.** Map `EPEERDIED` to `NoConnection` in `serve_req`: the first
+/// **Canaries.** Map `PeerDied` to `NoConnection` in `serve_req`: the first
 /// assertion goes red. Report a lost answer as `PeerDied`: the last goes red.
 #[test]
 fn no_connection_is_not_peer_died() {

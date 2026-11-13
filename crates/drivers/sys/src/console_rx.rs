@@ -7,7 +7,7 @@
 //! shell never sees. So input has exactly one owner at a time. The user shell
 //! claims it with its first `LOG_CONSOLE_WAIT`; the recovery console claims it
 //! as [`RX_OWNER_KERNEL`] before its first `readline`. Whoever claims second
-//! is refused (`-EBUSY` for ring 3; the recovery console stays parked). The
+//! is refused (`Busy` for ring 3; the recovery console stays parked). The
 //! owner's exit releases it (the kernel's task-exit hook).
 //!
 //! Pure (core atomics only), so `tests/host/drivers-tests` pulls it in with

@@ -540,7 +540,7 @@ use azos_abi::vdso::{
 static VDSO_TASK_VA: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Map this task's own vDSO page (`DOMAIN_VDSO_MAP`) and remember
-/// where. Returns the user address, or `-Errno`. Idempotent.
+/// where. Returns the user address, or `-Status`. Idempotent.
 ///
 /// A forked child does not inherit the mapping (the kernel gives a child no
 /// per-task page), and the remembered address is the
@@ -716,7 +716,7 @@ pub fn futex_unlock_pi_addr(addr: usize) -> isize {
     unsafe { syscall2(SYS_FUTEX_WAKE, addr as u64, azos_abi::syscall_nr::FUTEX_OP_PI_UNLOCK << azos_abi::syscall_nr::FUTEX_OP_SHIFT) }
 }
 
-/// `-ETIMEDOUT`: what a futex wait answers when its timeout passes.
+/// `TimedOut`: what a futex wait answers when its timeout passes.
 pub const FUTEX_ETIMEDOUT: isize = -110;
 
 /// Kernel entries a ring side made, for the caller to report.
@@ -898,13 +898,13 @@ pub const E_PERM_DISPATCH: isize = -1;
 ///
 /// The kernel never returns this value on its own. Kernel rejections in this
 /// tree are `-1` ([`E_PERM_DISPATCH`]) and `-99` ([`E_PERM_HANDLER`]), or a
-/// typed `-Errno`. See [`has_nul`].
+/// typed `-Status`. See [`has_nul`].
 pub const E_INVAL: isize = -22;
-/// `-EBADF`: a small fd that is not open (the process fd table).
+/// `BadHandle`: a small fd that is not open (the process fd table).
 pub const E_BADF: isize = -9;
-/// `-EINTR`: a wait ended by a stop request or a child's exit.
+/// `Interrupted`: a wait ended by a stop request or a child's exit.
 pub const E_INTR: isize = -4;
-/// `-EPIPE`: a write to a pipe with no reader left.
+/// `BrokenPipe`: a write to a pipe with no reader left.
 pub const E_PIPE: isize = -32;
 
 // ---------------------------------------------------------------------------
@@ -1347,7 +1347,7 @@ pub type ThreadEntry = extern "C" fn(u64, u64, u64) -> !;
 /// `stack_top`, sharing this process's memory, capabilities and descriptors.
 /// Its exit clears the 32-bit word at `ctid` (if not null) and wakes one
 /// [`futex_wait`]er on it: that is a join. Returns its TID, or negative
-/// (`-EAGAIN` when the process already has 16 threads or 8 processes have
+/// (`Again` when the process already has 16 threads or 8 processes have
 /// several).
 pub fn thread_create(entry: ThreadEntry, stack_top: usize, arg: u64, ctid: *mut u32) -> isize {
     thread_create_with_tls(entry, stack_top, arg, ctid, 0)
@@ -1376,7 +1376,7 @@ pub fn thread_exit(code: i32) -> ! {
 
 /// Wait while the word at `addr` holds `expected` (`SYS_FUTEX_WAIT`),
 /// at most `timeout_ns` nanoseconds (0: no limit). 0 when woken,
-/// `-EAGAIN` (11) when the word differed, `-ETIMEDOUT` (110), `-EINTR`.
+/// `Again` (11) when the word differed, `TimedOut` (110), `Interrupted`.
 pub fn futex_wait(addr: &core::sync::atomic::AtomicU32, expected: u32, timeout_ns: u64) -> isize {
     unsafe { syscall3(SYS_FUTEX_WAIT, addr.as_ptr() as u64, expected as u64, timeout_ns) }
 }
@@ -1417,23 +1417,23 @@ pub fn wait() -> isize {
 
 /// Reap ONE named child and learn its exit code.
 ///
-/// Returns the child's TID; `-1` if that child is still running; `-ECHILD`
-/// (-10) if it is not a child of this task or was already reaped; `-EFAULT`
+/// Returns the child's TID; `-1` if that child is still running; `NotChild`
+/// (-10) if it is not a child of this task or was already reaped; `Fault`
 /// if `status` is unwritable. Pass a null `status` to reap without reading the
 /// code.
 ///
-/// **`-1` and `-ECHILD` are different, and the difference is what makes a poll
+/// **`-1` and `NotChild` are different, and the difference is what makes a poll
 /// terminate.** [`wait`] and [`wait_status`] return the FIRST finished child,
 /// so a parent with several must consume and discard its other children's
 /// notices to find the one it cares about. Here `-1` means "not yet, poll
-/// again" and `-ECHILD` means "this will never answer".
+/// again" and `NotChild` means "this will never answer".
 pub fn waitpid(child_tid: u32, status: *mut i32) -> isize {
     domain_op(invoke_abi::DOMAIN_WAIT, [child_tid as u64, status as u64, 0, 0])
 }
 
 /// [`waitpid`] that sleeps until the child ends, at most `timeout_ns`
 /// nanoseconds (`invoke_abi::WAIT_FOREVER`: no limit); `0` child: any child.
-/// `-1` when none ended in time, `-ECHILD` when none could, `-EINTR` when
+/// `-1` when none ended in time, `NotChild` when none could, `Interrupted` when
 /// this task is asked to stop.
 pub fn wait_for(child_tid: u32, status: *mut i32, timeout_ns: u64) -> isize {
     domain_op(invoke_abi::DOMAIN_WAIT, [child_tid as u64, status as u64, timeout_ns, 0])
@@ -1441,7 +1441,7 @@ pub fn wait_for(child_tid: u32, status: *mut i32, timeout_ns: u64) -> isize {
 
 /// The caller's child-subreaper mark (the subreaper op): `op` is
 /// `azos_abi::syscall_nr::SUBREAPER_{GET,SET,CLEAR}`. Returns the mark
-/// afterwards (0 or 1), or `-EINVAL` (-22) for another `op`. A marked task
+/// afterwards (0 or 1), or `Invalid` (-22) for another `op`. A marked task
 /// adopts its orphaned descendants (their `waitpid` and task-list parent).
 pub fn task_subreaper(op: u64) -> isize {
     invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_SUBREAPER, [op, 0, 0, 0]).0
@@ -1529,7 +1529,7 @@ fn handle_arg(fd: u64) -> Option<u32> {
 }
 
 /// This task's root directory: the `Cap<Dir>` its signed row granted on `/`
-/// (a tree `Cap<File>`, `NODE_OPENAT`'s handle), looked up once. `-ENOENT`
+/// (a tree `Cap<File>`, `NODE_OPENAT`'s handle), looked up once. `NotFound`
 /// when the row grants none: the task then has no root to open beneath and can
 /// open only through a directory it holds some other way.
 ///
@@ -1574,11 +1574,11 @@ static ROOT_DIR_CAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 ///
 /// `flags & 3` is the access mode and sets the capability's permissions
 /// (`O_RDONLY` 0 -> `READ`, `O_WRONLY` 1 -> `WRITE`, `O_RDWR` 2 -> both); mode
-/// 3 is `-EINVAL`. An open that writes, creates or truncates needs a tree of
+/// 3 is `Invalid`. An open that writes, creates or truncates needs a tree of
 /// the task's row with `WRITE` that covers the file (`dir` itself when granted
 /// with `WRITE`, else another one): the root directory only names where to
-/// look, a write is authorised by the row's write trees (`-ECAPPERMS`). Returns the handle (`>= 0`), `-1` if the open
-/// fails, `-ECAPKIND` when `dir` is not a directory, or `-EMFILE` when the
+/// look, a write is authorised by the row's write trees (`CapPerms`). Returns the handle (`>= 0`), `-1` if the open
+/// fails, `CapKind` when `dir` is not a directory, or `TableFull` when the
 /// capability table is full.
 pub fn open_at(dir: u32, rel: &[u8], flags: u64) -> isize {
     if !has_nul(rel) {
@@ -1589,7 +1589,7 @@ pub fn open_at(dir: u32, rel: &[u8], flags: u64) -> isize {
 
 /// Open `path`, a NUL-terminated absolute name such as `/fat/CONFIG.INI`,
 /// beneath this task's root directory ([`root_dir`]): [`open_at`] with the
-/// leading `/`s taken off. `-ENOENT` when the task's row grants no root
+/// leading `/`s taken off. `NotFound` when the task's row grants no root
 /// directory (nothing is opened then, and the caller sees a plain failure, not
 /// a capability error from a garbage handle); otherwise as [`open_at`].
 pub fn open_root(path: &[u8], flags: u64) -> isize {
@@ -1605,8 +1605,8 @@ pub fn open_root(path: &[u8], flags: u64) -> isize {
 /// an absolute path passes to the `*at` ops. The kernel takes no absolute
 /// path; this resolves nothing either, so a `..` that would climb above the
 /// root is still the kernel's to refuse. The refusal of the root's lookup
-/// when there is none (`ENOENT`: the task's row grants no root).
-pub fn beneath_root(path: &[u8]) -> Result<(u32, &[u8]), Errno> {
+/// when there is none (`NotFound`: the task's row grants no root).
+pub fn beneath_root(path: &[u8]) -> Result<(u32, &[u8]), Status> {
     let root = root_dir();
     if root < 0 {
         return Err(errno_of(root));
@@ -1625,8 +1625,8 @@ pub fn beneath_root(path: &[u8]) -> Result<(u32, &[u8]), Errno> {
 /// carries its kind in its top bits (`azos_abi::cap::CapHandle`), and the
 /// kernel releases the object that kind names.
 ///
-/// Returns 0, `-ECAPSTALE` for a handle already closed (or never minted), or
-/// `-ECAPKIND` for a kind with no close. [`E_INVAL`] for a value wider than a
+/// Returns 0, `CapStale` for a handle already closed (or never minted), or
+/// `CapKind` for a kind with no close. [`E_INVAL`] for a value wider than a
 /// handle, without the call.
 pub fn close(fd: u64) -> isize {
     // A small fd is a table entry; only the last fd naming a
@@ -1675,7 +1675,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> isize {
 /// descriptor table does not pre-open stdio for user processes, and a
 /// capability handle is never 1 or 2 (its kind bits are set). Any other value
 /// is a `Cap<File>` handle (`NODE_WRITE`), which needs `WRITE` and is
-/// refused with `-EAGAIN` while degraded mode is contained; the console stays
+/// refused with `Again` while degraded mode is contained; the console stays
 /// live, since it is where a contained program still reports.
 ///
 /// The kernel clamps the count to [`IO_MAX_BYTES`]. Returns bytes written, or
@@ -1725,7 +1725,7 @@ pub fn file_read_typed(cap: u32, buf: &mut [u8]) -> isize {
     invoke(cap, invoke_abi::NODE_READ, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]).0
 }
 
-/// Write through a `Cap<File>`. Needs `WRITE`; refused with `-EAGAIN` while
+/// Write through a `Cap<File>`. Needs `WRITE`; refused with `Again` while
 /// degraded mode is armed. Same 4 KiB clamp as [`write()`]. A pipe token is
 /// written through the pipe.
 pub fn file_write_typed(cap: u32, buf: &[u8]) -> isize {
@@ -1739,7 +1739,7 @@ pub fn file_write_typed(cap: u32, buf: &[u8]) -> isize {
 /// `Cap<Socket>`, `Cap<Endpoint>` (closing the last `READ` capability of an
 /// endpoint the caller serves also ends its role as a server) and a range of
 /// I/O ports (its ports close in every thread that opened them); any other
-/// kind is `-ECAPKIND`. A second close of the same handle is `-ECAPSTALE`. A pipe
+/// kind is `CapKind`. A second close of the same handle is `CapStale`. A pipe
 /// token gives up its end ([`pipe::close`]).
 pub fn close_typed(cap: u32) -> isize {
     if pipe::is_token(cap) {
@@ -1750,7 +1750,7 @@ pub fn close_typed(cap: u32) -> isize {
 
 /// The close a dropped `azos_abi::cap::Cap` makes (`SYS_CAP_CLOSE`). A `Cap`
 /// is never a pipe token, so this is the bare call; the answer is dropped with
-/// the handle (a stale word answers `-ECAPSTALE` and closes nothing).
+/// the handle (a stale word answers `CapStale` and closes nothing).
 #[no_mangle]
 pub extern "Rust" fn azos_cap_close(raw: u32) {
     unsafe { syscall1(SYS_CAP_CLOSE, raw as u64) };
@@ -1769,30 +1769,30 @@ pub extern "Rust" fn azos_cap_close(raw: u32) {
 // Every name below is NUL-terminated and relative to the directory `dir` (a
 // `Cap<Dir>`: [`root_dir`], or a directory the task holds), and cannot leave it:
 // the kernel refuses an absolute name and a `..` that climbs above `dir`
-// (`Errno::EINVAL`). `.` names `dir` itself. There is no op by absolute path;
+// (`Status::Invalid`). `.` names `dir` itself. There is no op by absolute path;
 // a program given one resolves it against the directory it was given beneath
 // ([`below_root`] for the root). Each answers the kernel's refusal as an
-// [`Errno`].
+// [`Status`].
 
-pub use azos_abi::error::Errno;
+pub use azos_abi::error::Status;
 
 /// The answer of an op that returns 0 or a negative errno, typed.
-fn fs_done(rc: isize) -> Result<(), Errno> {
+fn fs_done(rc: isize) -> Result<(), Status> {
     if rc >= 0 { Ok(()) } else { Err(errno_of(rc)) }
 }
 
-/// The [`Errno`] a negative answer names (`EIO` for a code the ABI does not
+/// The [`Status`] a negative answer names (`Io` for a code the ABI does not
 /// define: the filesystem failed in a way it did not say).
-fn errno_of(rc: isize) -> Errno {
-    Errno::from_syscall_ret(rc as i64).unwrap_or(Errno::EIO)
+fn errno_of(rc: isize) -> Status {
+    Status::from_syscall_ret(rc as i64).unwrap_or(Status::Io)
 }
 
 /// The record of `name` beneath `dir` (`NODE_STATAT`): size, type and
 /// metadata in the layout `azos_abi::syscall_nr::STAT_BYTES` documents.
-/// `ENOENT` for no such entry.
-pub fn stat_at(dir: u32, name: &[u8], out: &mut [u8; azos_abi::syscall_nr::STAT_BYTES]) -> Result<(), Errno> {
+/// `NotFound` for no such entry.
+pub fn stat_at(dir: u32, name: &[u8], out: &mut [u8; azos_abi::syscall_nr::STAT_BYTES]) -> Result<(), Status> {
     if !has_nul(name) {
-        return Err(Errno::EINVAL);
+        return Err(Status::Invalid);
     }
     fs_done(invoke(dir, invoke_abi::NODE_STATAT, [name.as_ptr() as u64, out.as_mut_ptr() as u64, 0, 0]).0)
 }
@@ -1821,9 +1821,9 @@ pub fn readdir_at(
     name: &[u8],
     index: u32,
     name_out: &mut [u8; READDIR_NAME_BYTES],
-) -> Result<Option<DirEntry>, Errno> {
+) -> Result<Option<DirEntry>, Status> {
     if !has_nul(name) {
-        return Err(Errno::EINVAL);
+        return Err(Status::Invalid);
     }
     let (rc, rep) = invoke(
         dir,
@@ -1838,53 +1838,53 @@ pub fn readdir_at(
 }
 
 /// Create the directory `name` beneath `dir` (`NODE_MKDIRAT`). Needs a held
-/// tree with `WRITE` covering it (`EACCES` otherwise); `EEXIST`.
-pub fn mkdir_at(dir: u32, name: &[u8]) -> Result<(), Errno> {
+/// tree with `WRITE` covering it (`Denied` otherwise); `Exists`.
+pub fn mkdir_at(dir: u32, name: &[u8]) -> Result<(), Status> {
     if !has_nul(name) {
-        return Err(Errno::EINVAL);
+        return Err(Status::Invalid);
     }
     fs_done(invoke(dir, invoke_abi::NODE_MKDIRAT, [name.as_ptr() as u64, 0, 0, 0]).0)
 }
 
-/// Remove the file `name` beneath `dir` (`NODE_UNLINKAT`); `EISDIR` for a
+/// Remove the file `name` beneath `dir` (`NODE_UNLINKAT`); `IsDir` for a
 /// directory ([`rmdir_at`]).
-pub fn unlink_at(dir: u32, name: &[u8]) -> Result<(), Errno> {
+pub fn unlink_at(dir: u32, name: &[u8]) -> Result<(), Status> {
     if !has_nul(name) {
-        return Err(Errno::EINVAL);
+        return Err(Status::Invalid);
     }
     fs_done(invoke(dir, invoke_abi::NODE_UNLINKAT, [name.as_ptr() as u64, 0, 0, 0]).0)
 }
 
 /// Remove the empty directory `name` beneath `dir` (`NODE_UNLINKAT` with
-/// `UNLINK_DIR`): `ENOTEMPTY`, `ENOTDIR`, `ENOENT`, or `ENOSYS` where the
+/// `UNLINK_DIR`): `NotEmpty`, `NotDir`, `NotFound`, or `Unsupported` where the
 /// filesystem has no rmdir.
-pub fn rmdir_at(dir: u32, name: &[u8]) -> Result<(), Errno> {
+pub fn rmdir_at(dir: u32, name: &[u8]) -> Result<(), Status> {
     if !has_nul(name) {
-        return Err(Errno::EINVAL);
+        return Err(Status::Invalid);
     }
     fs_done(invoke(dir, invoke_abi::NODE_UNLINKAT, [name.as_ptr() as u64, invoke_abi::UNLINK_DIR, 0, 0]).0)
 }
 
 /// Rename `from` to `to`, both beneath `dir` (`NODE_RENAMEAT`), within one
-/// mounted filesystem; across two, `EINVAL`.
-pub fn rename_at(dir: u32, from: &[u8], to: &[u8]) -> Result<(), Errno> {
+/// mounted filesystem; across two, `Invalid`.
+pub fn rename_at(dir: u32, from: &[u8], to: &[u8]) -> Result<(), Status> {
     if !has_nul(from) || !has_nul(to) {
-        return Err(Errno::EINVAL);
+        return Err(Status::Invalid);
     }
     fs_done(invoke(dir, invoke_abi::NODE_RENAMEAT, [from.as_ptr() as u64, to.as_ptr() as u64, 0, 0]).0)
 }
 
 /// Set the size of the file `name` beneath `dir` to `len` bytes
 /// (`NODE_TRUNCATEAT`).
-pub fn truncate_at(dir: u32, name: &[u8], len: u64) -> Result<(), Errno> {
+pub fn truncate_at(dir: u32, name: &[u8], len: u64) -> Result<(), Status> {
     if !has_nul(name) {
-        return Err(Errno::EINVAL);
+        return Err(Status::Invalid);
     }
     fs_done(invoke(dir, invoke_abi::NODE_TRUNCATEAT, [name.as_ptr() as u64, len, 0, 0]).0)
 }
 
 /// Make the writes through a `Cap<File>` durable (any permission).
-/// `-ECAPSTALE`/`-ECAPKIND` for a bad handle.
+/// `CapStale`/`CapKind` for a bad handle.
 pub fn fsync_typed(cap: u32) -> isize {
     invoke(cap, invoke_abi::NODE_FSYNC, [0; 4]).0
 }
@@ -1910,10 +1910,10 @@ pub fn set_clear_tid(addr: u64) -> isize {
 /// Capacity and free space of the filesystem `name` beneath `dir` is on
 /// (`NODE_STATFS`), written to `out` in the layout
 /// `azos_abi::syscall_nr::STATFS_BYTES` documents. The kernel is told
-/// `out.len()` and refuses a short one (`EINVAL`).
-pub fn statfs_at(dir: u32, name: &[u8], out: &mut [u8]) -> Result<(), Errno> {
+/// `out.len()` and refuses a short one (`Invalid`).
+pub fn statfs_at(dir: u32, name: &[u8], out: &mut [u8]) -> Result<(), Status> {
     if !has_nul(name) {
-        return Err(Errno::EINVAL);
+        return Err(Status::Invalid);
     }
     fs_done(invoke(dir, invoke_abi::NODE_STATFS, [name.as_ptr() as u64, out.as_mut_ptr() as u64, out.len() as u64, 0]).0)
 }
@@ -1937,7 +1937,7 @@ pub use azos_abi::syscall_nr::TASKINFO_BYTES;
 
 /// Facts about the CALLING task: tid, priority, the two context switch
 /// counts and the hart it is running on. Writes [`TASKINFO_BYTES`] into `out`
-/// and returns that many, or `-EINVAL` if the buffer is short.
+/// and returns that many, or `Invalid` if the buffer is short.
 ///
 /// The switch counts are the reason this exists. They are the equivalent of
 /// Linux's `voluntary_ctxt_switches` / `nonvoluntary_ctxt_switches`, and both
@@ -2009,28 +2009,28 @@ pub const SOCK_RECV_MAX: usize = 4096;
 /// [`bind_typed`], [`sendto_typed`], [`recvfrom_typed`] and [`close_typed`].
 ///
 /// Returns the raw handle (`>= 0`), `-1` if no socket could be created (the
-/// per-task quota included), or `-EMFILE` when the capability table is full.
+/// per-task quota included), or `TableFull` when the capability table is full.
 pub fn socket_typed(domain: u64, sock_type: u64, protocol: u64) -> isize {
     invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_SOCKET, [domain, sock_type, protocol, 0]).0
 }
 
 /// Connect through a `Cap<Socket>`. Needs `WRITE`, so it is refused with
-/// `-EAGAIN` while degraded mode is contained.
+/// `Again` while degraded mode is contained.
 pub fn connect_typed(cap: u32, addr: &[u8; SOCKADDR_LEN]) -> isize {
     invoke(cap, invoke_abi::NODE_CONNECT, [addr.as_ptr() as u64, SOCKADDR_LEN as u64, 0, 0]).0
 }
 
-/// Send through a `Cap<Socket>`. Needs `WRITE`; refused with `-EAGAIN` while
+/// Send through a `Cap<Socket>`. Needs `WRITE`; refused with `Again` while
 /// degraded mode is contained.
 pub fn send_typed(cap: u32, buf: &[u8]) -> isize {
     invoke(cap, invoke_abi::NODE_SEND, [buf.as_ptr() as u64, buf.len() as u64, 0, 0]).0
 }
 
 /// Receive through a `Cap<Socket>`. Needs `READ`, which containment leaves
-/// live. Does not block: on a datagram socket `-EAGAIN` means nothing has
+/// live. Does not block: on a datagram socket `Again` means nothing has
 /// arrived yet and `0` is an empty datagram; on a stream `0` means nothing has
 /// arrived yet. A TCP socket whose connection has ended with nothing left to
-/// read answers `-EEOF` (the end of the stream); other refusals are negative too.
+/// read answers `Eof` (the end of the stream); other refusals are negative too.
 pub fn recv_typed(cap: u32, buf: &mut [u8]) -> isize {
     invoke(cap, invoke_abi::NODE_RECV, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]).0
 }
@@ -2048,7 +2048,7 @@ pub fn listen_typed(cap: u32) -> isize {
 }
 
 /// Take one connection from a listening `Cap<Socket>`: a new `Cap<Socket>`
-/// for it, or `-EAGAIN` when none is waiting (it does not block). Needs
+/// for it, or `Again` when none is waiting (it does not block). Needs
 /// `READ`.
 pub fn accept_typed(cap: u32) -> isize {
     invoke(cap, invoke_abi::NODE_ACCEPT, [0; 4]).0
@@ -2065,7 +2065,7 @@ pub fn sendto_typed(cap: u32, buf: &[u8], addr: Option<&[u8; SOCKADDR_LEN]>) -> 
 /// Receive on a `Cap<Socket>` into `buf`, the sender's `sockaddr_in` into
 /// `from` when given. Needs `READ`. **Does not block**: the bytes received (`0`
 /// for an empty datagram, whose sender is reported too), or negative when nothing
-/// is queued (`-EAGAIN` on a datagram socket).
+/// is queued (`Again` on a datagram socket).
 pub fn recvfrom_typed(cap: u32, buf: &mut [u8], from: Option<&mut [u8; SOCKADDR_LEN]>) -> isize {
     let p = from.map_or(0, |a| a.as_mut_ptr() as u64);
     invoke(cap, invoke_abi::NODE_RECVFROM, [buf.as_mut_ptr() as u64, buf.len() as u64, p, 0]).0
@@ -2073,14 +2073,14 @@ pub fn recvfrom_typed(cap: u32, buf: &mut [u8], from: Option<&mut [u8; SOCKADDR_
 
 /// Join the IPv4 multicast `group` (`[239, 1, 2, 3]`) on a UDP `Cap<Socket>`.
 ///
-/// Needs `WRITE`, so it is refused with `-EAGAIN` while degraded mode is
+/// Needs `WRITE`, so it is refused with `Again` while degraded mode is
 /// contained. Delivery is by port: the socket still has to be [`bind_typed`]-ed to
 /// the port the group traffic is sent to. The membership goes back when the
 /// socket is closed, however that happens.
 ///
-/// Returns 0 (also for a group this socket already holds), `-EINVAL` for a
+/// Returns 0 (also for a group this socket already holds), `Invalid` for a
 /// group outside `224.0.0.0/4` or inside `224.0.0.0/24`, or for a socket that
-/// is not UDP, `-EQUOTA` when the socket already holds four groups, `-ENOSPC`
+/// is not UDP, `Quota` when the socket already holds four groups, `NoSpace`
 /// when the kernel's group table is full.
 pub fn mcast_join_typed(cap: u32, group: [u8; 4]) -> isize {
     invoke(cap, invoke_abi::NODE_MCAST_JOIN, [u32::from_be_bytes(group) as u64, 0, 0, 0]).0
@@ -2088,7 +2088,7 @@ pub fn mcast_join_typed(cap: u32, group: [u8; 4]) -> isize {
 
 /// Leave a group joined with [`mcast_join_typed`] through the same capability.
 /// Needs no permission beyond a live capability, so containment leaves it live.
-/// Returns 0, or `-EINVAL` for a group this socket does not hold.
+/// Returns 0, or `Invalid` for a group this socket does not hold.
 pub fn mcast_leave_typed(cap: u32, group: [u8; 4]) -> isize {
     invoke(cap, invoke_abi::NODE_MCAST_LEAVE, [u32::from_be_bytes(group) as u64, 0, 0, 0]).0
 }
@@ -2126,7 +2126,7 @@ pub const MAP_ANON_FD: u64 = u64::MAX;
 pub use azos_abi::syscall_nr::MMAP_MAP_FIXED_NOREPLACE as MAP_FIXED_NOREPLACE;
 
 /// Map the device registers of the hardware-bus device `handle` (`access`:
-/// `CapPerms` bits, READ or READ|WRITE). The virtual address, or `-Errno`;
+/// `CapPerms` bits, READ or READ|WRITE). The virtual address, or `-Status`;
 /// `-1` without the device's capability. A program finds a device's handle in
 /// the introspection tree's `devices/` (the directory's name; its `identity`
 /// says what the device is).
@@ -2208,14 +2208,14 @@ pub fn println(s: &[u8]) {
 /// Every interrupt on the line masks it and queues one [`PORT_EVENT_IRQ`]
 /// event on the port; [`irq_ack`] unmasks it. The caller is the line's
 /// handler: with Kconfig `IRQ_THREADED` it must run on a hard reservation
-/// (`-EPERM` otherwise), the line goes to the reservation's CPU, and a
+/// (`Refused` otherwise), the line goes to the reservation's CPU, and a
 /// handler that runs out of budget has its lines held masked until the
 /// reservation is replenished.
 ///
-/// Returns the CPU the line was routed to, or `-Errno`: the capability
-/// refusals of the line or the port, `-EINVAL` (a line this ISA cannot hand
-/// to ring 3; a CPU that is not online or not the reservation's), `-EBUSY`
-/// (another task binds the line), `-EMFILE` (binding table full), `-ENODEV`
+/// Returns the CPU the line was routed to, or `-Status`: the capability
+/// refusals of the line or the port, `Invalid` (a line this ISA cannot hand
+/// to ring 3; a CPU that is not online or not the reservation's), `Busy`
+/// (another task binds the line), `TableFull` (binding table full), `NoDevice`
 /// (nothing bound) when the interrupt controller cannot deliver the line.
 pub fn irq_bind(line: u32, port: u32, key: u64, cpu: u64) -> isize {
     invoke(port, invoke_abi::PORT_BIND, [PORT_SRC_IRQ, line as u64, key, cpu]).0
@@ -2223,7 +2223,7 @@ pub fn irq_bind(line: u32, port: u32, key: u64, cpu: u64) -> isize {
 
 /// Remove this task's binding of the line `line` from the port `port`
 /// (`PORT_BIND` with [`PORT_SRC_IRQ`] and [`PORT_BIND_F_REMOVE`]): the line is
-/// handed back masked. 0, or `-ENOENT` when the task binds none.
+/// handed back masked. 0, or `NotFound` when the task binds none.
 pub fn irq_unbind(line: u32, port: u32) -> isize {
     invoke(port, invoke_abi::PORT_BIND, [PORT_SRC_IRQ | azos_abi::syscall_nr::PORT_BIND_F_REMOVE, line as u64, 0, 0]).0
 }
@@ -2236,9 +2236,9 @@ pub use azos_abi::invoke::{DMA_BIDIRECTIONAL, DMA_FROM_DEVICE, DMA_TO_DEVICE};
 /// object `obj` (a read-write [`SHM_KIND_CONTIG`] region, `READ|WRITE`), the
 /// data moving `dir` ([`DMA_TO_DEVICE`], [`DMA_FROM_DEVICE`],
 /// [`DMA_BIDIRECTIONAL`]): `DEVICE_DMA_MAP`. The bus address the device is to
-/// be given and the length in bytes, or `-Errno` (`-EINVAL` an object that is
-/// not such a region, `-ENODEV` a device a kernel driver owns or with no
-/// domain, `-EBUSY` an object bound already, `-EMFILE`, `-EIO`, the
+/// be given and the length in bytes, or `-Status` (`Invalid` an object that is
+/// not such a region, `NoDevice` a device a kernel driver owns or with no
+/// domain, `Busy` an object bound already, `TableFull`, `Io`, the
 /// capability errors). The CPU's mapping is the object's own ([`shm_map_typed`]).
 pub fn dma_map(device: u32, obj: u32, dir: u64) -> Result<(u64, u64), isize> {
     match invoke(device, invoke_abi::DEVICE_DMA_MAP, [obj as u64, dir, 0, 0]) {
@@ -2248,7 +2248,7 @@ pub fn dma_map(device: u32, obj: u32, dir: u64) -> Result<(u64, u64), isize> {
 }
 
 /// End what [`dma_map`] made of `obj` for `device`, once the device no longer
-/// reaches it (`DEVICE_DMA_UNMAP`): 0, `-ENOENT`, or `-EIO` when the unmap
+/// reaches it (`DEVICE_DMA_UNMAP`): 0, `NotFound`, or `Io` when the unmap
 /// failed and the kernel keeps the object's frames.
 pub fn dma_unmap(device: u32, obj: u32) -> isize {
     invoke(device, invoke_abi::DEVICE_DMA_UNMAP, [obj as u64, 0, 0, 0]).0
@@ -2257,7 +2257,7 @@ pub fn dma_unmap(device: u32, obj: u32) -> isize {
 /// Acknowledge the interrupt line `line` after its device was quietened:
 /// unmask it (`DEVICE_IRQ_ACK`). 0 when the line is live again; 1 when the
 /// handler's budget is spent and the line stays masked until the reservation
-/// is replenished; `-ENOENT` when nobody binds the line.
+/// is replenished; `NotFound` when nobody binds the line.
 pub fn irq_ack(line: u32) -> isize {
     invoke(line, invoke_abi::DEVICE_IRQ_ACK, [0; 4]).0
 }
@@ -2278,9 +2278,9 @@ pub struct IoPorts {
 /// Open the `count` ports from `first` to the calling thread: the capability
 /// this task holds for exactly that range (`ioport.<first>.<count>` in its
 /// topology row), then `DEVICE_IOPORT_ENABLE` on it. Per thread: a second
-/// thread opens them for itself. `Err` is the errno: `-ENOENT` (no such
-/// capability), `-ENODEV` (the ISA has no port space: riscv64, aarch64),
-/// `-EMFILE` (the thread has Kconfig `X86_IOPORT_RANGES` ranges open
+/// thread opens them for itself. `Err` is the errno: `NotFound` (no such
+/// capability), `NoDevice` (the ISA has no port space: riscv64, aarch64),
+/// `TableFull` (the thread has Kconfig `X86_IOPORT_RANGES` ranges open
 /// already), or the capability's refusal.
 pub fn ioport_open(first: u16, count: u16) -> Result<IoPorts, isize> {
     const EINVAL: isize = -22;
@@ -2327,7 +2327,7 @@ impl IoPorts {
             v
         }
         // No port space: `ioport_open` never succeeds here (the kernel
-        // answers -ENODEV), so no `IoPorts` exists to call this on.
+        // answers NoDevice), so no `IoPorts` exists to call this on.
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = port;
@@ -2364,7 +2364,7 @@ pub struct NicqAttached {
 /// fills it; the handle needs `WRITE`) and `tx` (the kernel drains it;
 /// `READ`): `QUEUE_NICQ_ATTACH`. The kernel writes each ring's geometry into
 /// its header (`azos_abi::nic_queue`), so the caller builds its views with
-/// `SpscBytes::from_header` after this returns. `Err` the `-Errno`.
+/// `SpscBytes::from_header` after this returns. `Err` the `-Status`.
 pub fn nicq_attach(queue: u32, rx: u32, tx: u32) -> Result<NicqAttached, isize> {
     let (rc, r) = invoke(queue, invoke_abi::QUEUE_NICQ_ATTACH, [rx as u64, tx as u64, 0, 0]);
     if rc < 0 {
@@ -2378,14 +2378,14 @@ pub fn nicq_attach(queue: u32, rx: u32, tx: u32) -> Result<NicqAttached, isize> 
 }
 
 /// Send what this task pushed on the transmit ring of its attached queue
-/// `queue` (`QUEUE_NICQ_KICK`). The frames sent, or `-Errno`.
+/// `queue` (`QUEUE_NICQ_KICK`). The frames sent, or `-Status`.
 pub fn nicq_kick(queue: u32) -> isize {
     invoke(queue, invoke_abi::QUEUE_NICQ_KICK, [0; 4]).0
 }
 
 /// The component manager gives up the row whose task `dead` was: the kernel
 /// releases the named endpoints it held for the row's restart and records the
-/// give-up (`DOMAIN_SUP_GIVE_UP`). 0, or `-ENOENT`.
+/// give-up (`DOMAIN_SUP_GIVE_UP`). 0, or `NotFound`.
 pub fn sup_give_up(dead: u32) -> isize {
     domain_op(invoke_abi::DOMAIN_SUP_GIVE_UP, [dead as u64, 0, 0, 0])
 }
@@ -2394,7 +2394,7 @@ pub fn sup_give_up(dead: u32) -> isize {
 ///
 /// `kind` is a [`CapType`] ([`ty`]`::SHM.raw()`: a kind and its class) and
 /// `resource` the object it names — an IRQ line, a device of the hardware
-/// bus. Returns the handle as a non-negative value, `-ENOENT` if the
+/// bus. Returns the handle as a non-negative value, `NotFound` if the
 /// task holds no such capability.
 ///
 /// **This is the call that makes every other `*_typed` usable.** A capability
@@ -2410,7 +2410,7 @@ pub fn cap_lookup(kind: u8, resource: u32) -> isize {
 
 /// This task's capability on the endpoint called `endpoint.<name>` holding
 /// every right of `need` and none of `deny` (`CapPerms` bits): its handle,
-/// `-ENOENT` when the task's row grants none, `-ECAPSTALE` when the row grants
+/// `NotFound` when the task's row grants none, `CapStale` when the row grants
 /// one the task does not hold (`CAP_INFO_ENDPOINT`).
 pub fn cap_lookup_endpoint(name: &[u8], need: u8, deny: u8) -> isize {
     unsafe {
@@ -2421,7 +2421,7 @@ pub fn cap_lookup_endpoint(name: &[u8], need: u8, deny: u8) -> isize {
 /// This task's capability to the kernel-hosted interface with host key `key`
 /// (`azos_devif::key`) that carries `badge` (the resource the topology row
 /// stamped: a pin, a bus and an address, a wheel pair; 0 for an interface
-/// with no resource), or `-ENOENT`. See [`dev`].
+/// with no resource), or `NotFound`. See [`dev`].
 pub fn cap_lookup_host(key: u16, badge: u32) -> isize {
     unsafe { syscall4(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, ty::ENDPOINT.raw() as u64, (key as u64) << 32 | badge as u64) }
 }
@@ -2513,13 +2513,13 @@ pub fn invoke_desc(handle: u32, op: u16, desc: &mut MsgDesc) -> isize {
     // whose last three words are not (`sys_invoke`), and a three-argument
     // call leaves those registers to whatever the caller last held in them
     // (x86_64: `ls` read no directory and the hosted runtime saw an empty
-    // `/fat`, an `-EINVAL` out of `readdir`).
+    // `/fat`, an `Invalid` out of `readdir`).
     unsafe { syscall6(SYS_INVOKE, handle as u64, op as u64, desc as *mut MsgDesc as u64, 0, 0, 0) }
 }
 
 static CONSOLE_CAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// This task's console handle, looked up once (`-ENOENT` when it holds none).
+/// This task's console handle, looked up once (`NotFound` when it holds none).
 fn console_cap() -> isize {
     use core::sync::atomic::Ordering;
     let h = CONSOLE_CAP.load(Ordering::Relaxed);
@@ -2771,9 +2771,9 @@ pub const SHM_RW: u64 = 1;
 //
 // Every wrapper below takes a raw `CapHandle` (`u32`) minted by one of the
 // `*_create_typed` calls or granted by the kernel's topology, and returns
-// `-Errno` from `azos_abi::error::Errno` rather than the bare `-1`/`-99`
-// pair the untyped families use. `ECAPSTALE` / `ECAPKIND` / `ECAPPERMS` are
-// distinguishable from `EBADF` / `EAGAIN`, which is the whole point of the
+// `-Status` from `azos_abi::error::Status` rather than the bare `-1`/`-99`
+// pair the untyped families use. `CapStale` / `CapKind` / `CapPerms` are
+// distinguishable from `BadHandle` / `Again`, which is the whole point of the
 // typed path — but the numeric values live in `crates/core/abi`, which this crate
 // deliberately does not depend on, so assert on `< 0` unless you have looked
 // the value up.
@@ -2790,7 +2790,7 @@ pub const SHM_RW: u64 = 1;
 /// (attributes `SHM_ATTR_*` shifted by `SHM_CREATE_ATTR_SHIFT`; `SHM_CREATE_CLONE`
 /// with the source capability in `63:32` for a copy-on-write snapshot).
 ///
-/// Returns the raw cap handle (positive) or `-Errno`. On cap-table exhaustion
+/// Returns the raw cap handle (positive) or `-Status`. On cap-table exhaustion
 /// the region is rolled back, so a failure never leaves a half-created
 /// region behind.
 pub fn shm_create_typed(pages: u64, perms: u64) -> isize {
@@ -2819,14 +2819,14 @@ pub fn shm_acquire_typed(cap: u32, out: &mut [u8]) -> isize {
 /// region is. The map takes a reference of its own and records the mapping,
 /// one per task and region.
 ///
-/// Returns the VA (positive), or `-Errno`: `-ECAPSTALE` / `-ECAPKIND` /
-/// `-ECAPPERMS` for the capability, or `-EAGAIN` for a read-write region
-/// while containment is armed; `-EBUSY` when this task already maps the
-/// region; `-EBADF` when the region has no room for another holder;
-/// `-ENOMEM` when the pages could not be mapped.
+/// Returns the VA (positive), or `-Status`: `CapStale` / `CapKind` /
+/// `CapPerms` for the capability, or `Again` for a read-write region
+/// while containment is armed; `Busy` when this task already maps the
+/// region; `BadHandle` when the region has no room for another holder;
+/// `NoMemory` when the pages could not be mapped.
 ///
 /// [`shm_release_typed`] removes this task's mapping, then gives back the
-/// map's reference together with the task's others. After an `-ENOMEM` the
+/// map's reference together with the task's others. After an `NoMemory` the
 /// reference stays booked to the task until it exits, since a partial mapping
 /// may remain.
 pub fn shm_map_typed(cap: u32) -> isize {
@@ -2865,7 +2865,7 @@ pub fn inspect_map(key: u32) -> Result<(*const u8, usize), isize> {
 /// reference, [`shm_acquire_typed`]'s and [`shm_map_typed`]'s), and the
 /// capability is revoked. The backing pages go back to the PMM when no task
 /// holds a reference; another task's references keep the region live.
-/// Requires `READ`. One call per capability: a second answers `-ECAPSTALE`.
+/// Requires `READ`. One call per capability: a second answers `CapStale`.
 pub fn shm_release_typed(cap: u32) -> isize {
     unsafe { syscall3(SYS_MO_UNMAP, cap as u64, 0, 0) }
 }
@@ -2882,8 +2882,8 @@ pub fn shm_end_drop_typed(cap: u32, ends: u64) -> isize {
 /// memory, with this process's reference on it (`MEMOBJ_RESTORE`): what a
 /// real-time process calls in its setup phase, before it maps a shared
 /// swappable object, never in its loop (it may wait on the swap device).
-/// Requires `READ` and `MAP`, and a process that pins memory (`-EINVAL`
-/// otherwise). 0 or `-Errno`.
+/// Requires `READ` and `MAP`, and a process that pins memory (`Invalid`
+/// otherwise). 0 or `-Status`.
 pub fn shm_restore_typed(cap: u32) -> isize {
     invoke(cap, invoke_abi::MEMOBJ_RESTORE, [0; 4]).0
 }
@@ -3035,7 +3035,7 @@ pub fn spawn_ex(path: &[u8], req: Option<&mut SpawnReq>) -> isize {
 
 /// Wait for console input or a child's exit (the console's `WAIT` op): bytes
 /// read, 0 on timeout, `E_INTR` for a pending exit notice or a stop request,
-/// `-EBUSY` when another task owns console input. An empty `buf` waits only
+/// `Busy` when another task owns console input. An empty `buf` waits only
 /// for a child's exit or the timeout.
 pub fn console_wait(buf: &mut [u8], timeout_ns: u64) -> isize {
     let h = console_cap();
@@ -3048,7 +3048,7 @@ pub fn console_wait(buf: &mut [u8], timeout_ns: u64) -> isize {
 /// Ask the Domain `domain` (a handle with `WRITE`, the `SpawnReq::domain_cap`
 /// of a spawn with `SPAWN_F_DOMAIN_CAP`) to stop (`SYS_ALERT`): `how` is
 /// `KILL_REQUEST` or `KILL_FORCE`, `flags` `KILL_SUBTREE` or 0. Tasks signalled,
-/// or a negative errno (`-ECAPSTALE` for a Domain that ended, `-ENOSYS` in a
+/// or a negative errno (`CapStale` for a Domain that ended, `Unsupported` in a
 /// build without Domain handles).
 pub fn domain_alert(domain: u32, how: u64, signo: u64, flags: u64) -> isize {
     unsafe { syscall4(SYS_ALERT, domain as u64, how, signo, flags) }
@@ -3057,8 +3057,8 @@ pub fn domain_alert(domain: u32, how: u64, signo: u64, flags: u64) -> isize {
 /// Ask for a handle to the Domain of the descendant `tid` (`DOMAIN_CHILD_CAP`),
 /// an op only the Linux personality has (`-EINVAL` in a build without it; a
 /// native task uses the handle its spawn gave it): a child the caller forked or an orphan it adopted, which no spawn gave a
-/// handle for. The handle (`READ | WRITE`) or a negative errno (`-ESRCH` for a
-/// task that is not a live descendant, `-ENOSYS` in a build without Domain
+/// handle for. The handle (`READ | WRITE`) or a negative errno (`NoTask` for a
+/// task that is not a live descendant, `Unsupported` in a build without Domain
 /// handles). The caller closes it with [`close_typed`].
 pub fn domain_child_cap(tid: u32) -> isize {
     domain_op(invoke_abi::DOMAIN_CHILD_CAP, [tid as u64, 0, 0, 0])
@@ -3073,8 +3073,8 @@ pub use azos_abi::trace as trace_abi;
 /// The kernel tracer's control: operation `op`
 /// (`azos_abi::invoke::LOG_TRACE_*`) with argument `arg`, on the `Log` handle
 /// `cap` of the tracer. The operation's value (`LOG_TRACE_MAP`: the region's
-/// address), else a negative errno (`-ENOSYS` with the tracer compiled out,
-/// `-ECAPPERMS` etc. without the capability).
+/// address), else a negative errno (`Unsupported` with the tracer compiled out,
+/// `CapPerms` etc. without the capability).
 pub fn trace_ctl(cap: u32, op: u16, arg: u64) -> isize {
     invoke(cap, op, [arg, 0, 0, 0]).0
 }
@@ -3094,7 +3094,7 @@ pub fn cap_derive(ep: u32, rights: u16, badge: u32, expiry_ns: u64) -> isize {
 /// clock; 0 none) and the `caveats` (`(kind, argument)`, at most
 /// [`invoke_abi::ENDPOINT_DERIVE_CAVEATS_MAX`]; `azos_ipc::cap::caveat` names
 /// the kinds) after the source's (`ENDPOINT_DERIVE`). The new handle, or a
-/// negative error: `-EINVAL` for more caveats than fit, `-ECAPPERMS` for a
+/// negative error: `Invalid` for more caveats than fit, `CapPerms` for a
 /// kind the kernel does not know.
 pub fn endpoint_derive(ep: u32, rights: u8, badge: u32, expiry_ns: u64, caveats: &[(u8, u64)]) -> isize {
     if caveats.len() > invoke_abi::ENDPOINT_DERIVE_CAVEATS_MAX {
@@ -3114,7 +3114,7 @@ pub fn endpoint_derive(ep: u32, rights: u8, badge: u32, expiry_ns: u64, caveats:
 }
 
 /// What a held handle is (`SYS_CAP_INFO`, `CAP_INFO_QUERY`): its type, rights,
-/// badge and expiry. `Err` is a negative capability error (`-ECAPSTALE`).
+/// badge and expiry. `Err` is a negative capability error (`CapStale`).
 pub fn cap_info(handle: u32) -> Result<CapInfo, isize> {
     let ret: isize;
     let (badge, expiry): (u64, u64);
@@ -3186,9 +3186,9 @@ pub use azos_abi::families;
 
 /// `DOMAIN_MODULE_VERIFY`: ask the kernel to check the module
 /// FILE bytes `module` against its digest table under the 8.3 `name`.
-/// Returns a one-shot token (`> 0`) for [`module_map_x`], `-EPERM` when the
+/// Returns a one-shot token (`> 0`) for [`module_map_x`], `Refused` when the
 /// bytes or the name are not in the table (the kernel records it), or
-/// `-ENOSYS` on a kernel built without the `lx-loader` feature.
+/// `Unsupported` on a kernel built without the `lx-loader` feature.
 pub fn module_verify(module: &[u8], name: &[u8]) -> isize {
     domain_op(invoke_abi::DOMAIN_MODULE_VERIFY, [
         module.as_ptr() as u64, module.len() as u64, name.as_ptr() as u64, name.len() as u64,
@@ -3198,7 +3198,7 @@ pub fn module_verify(module: &[u8], name: &[u8]) -> isize {
 /// `DOMAIN_MODULE_MAP_X`: turn the caller's relocated module
 /// text at `addr` (page-aligned, `len` bytes, the caller's own anonymous
 /// memory) from read-write into read-execute. Consumes `token` whatever the
-/// outcome. `0`, `-EPERM` (token) or `-EINVAL` (range).
+/// outcome. `0`, `Refused` (token) or `Invalid` (range).
 pub fn module_map_x(token: u64, addr: u64, len: u64) -> isize {
     domain_op(invoke_abi::DOMAIN_MODULE_MAP_X, [token, addr, len, 0])
 }
@@ -3214,7 +3214,7 @@ pub fn foreign_entry(entry: u64) -> i64 {
 
 /// Copy the calling process for a hosted foreign `fork` (`SYS_FOREIGN_FORK`):
 /// 0 in the child, the child's id in the parent, or a negative errno. Only a
-/// thread that registered a foreign entry may ask (`-EPERM` otherwise): a
+/// thread that registered a foreign entry may ask (`Refused` otherwise): a
 /// native program creates a process with [`spawn_ex`].
 pub fn foreign_fork() -> isize {
     unsafe { syscall0(SYS_FOREIGN_FORK) }

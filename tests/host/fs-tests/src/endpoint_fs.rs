@@ -337,7 +337,7 @@ fn a_node_the_server_dropped_is_opened_again() {
 }
 
 /// **A read that fails in the middle of a file is an error, not the end of
-/// it**: the client's `vfs_read` answers -1 (EIO), so `cat` or `cp` never
+/// it**: the client's `vfs_read` answers -1 (Io), so `cat` or `cp` never
 /// end cleanly with a truncated file.
 ///
 /// **Canary.** `endpoint-eof-canary`: the failure reads as 0 bytes again.

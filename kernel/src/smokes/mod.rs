@@ -146,7 +146,7 @@ pub(crate) mod kernel_half_shared;
 // The RAM file systems through the VFS: directories at `/` and `/tmp`, the bounds.
 #[cfg(feature = "ktest")]
 pub(crate) mod ram_fs;
-// A user device window as a copy buffer is EFAULT (front uaccess-mmio-buffer).
+// A user device window as a copy buffer is Fault (front uaccess-mmio-buffer).
 #[cfg(feature = "ktest")]
 pub(crate) mod uaccess_mmio;
 // arch-only: x86_64 has no user images yet; riscv64 and aarch64 reach ring

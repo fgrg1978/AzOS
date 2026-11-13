@@ -4722,11 +4722,11 @@ mod udp_icmp {
         assert_eq!(&buf[..7], b"payload");
     }
 
-    /// A receive tells an empty queue (`-EAGAIN`) from an empty datagram (`0`),
+    /// A receive tells an empty queue (`Again`) from an empty datagram (`0`),
     /// by `recv` and by `recvfrom` (which also names the sender of the empty one).
     ///
     /// **Canary.** Make `pop` answer 0 for an empty queue: the first assertion
-    /// reads 0 where `-EAGAIN` is due, and the drain loop never ends.
+    /// reads 0 where `Again` is due, and the drain loop never ends.
     #[test]
     fn an_empty_datagram_is_told_apart_from_an_empty_queue() {
         let _g = begin();

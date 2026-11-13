@@ -20,7 +20,7 @@
 
 use azos_abi::cap::ty;
 use azos_abi::cap::CapHandle;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ushell::{
     layout_startup, count_cstrs, SpawnReq, StartupFd, CONSOLE_WAIT_FOREVER, FD_CONSOLE,
     KILL_FORCE, KILL_REQUEST, KILL_SIGNO_MAX, KILL_SUBTREE,
@@ -40,7 +40,7 @@ const FD_CLOSED_KIND: u32 = azos_abi::ushell::FD_CLOSED;
 /// Console bytes one `LOG_CONSOLE_WAIT` returns at most: the RX ring's size.
 const CONSOLE_CHUNK: usize = 256;
 
-fn err(e: Errno) -> i64 {
+fn err(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
@@ -53,7 +53,7 @@ pub(crate) fn park_until(deadline: u64) {
     azos_sched::task_block(WaitReason::Timer(deadline));
 }
 
-/// Should an interruptible wait end with `-EINTR` now? A stop request
+/// Should an interruptible wait end with `Interrupted` now? A stop request
 /// (`SYS_ALERT`), or, for a Linux task, a signal its mask does not block
 /// (it is delivered at this call's return to user mode).
 pub(crate) fn stop_requested() -> bool {
@@ -86,16 +86,16 @@ pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
     use azos_drv_sys::console_rx::Claim;
     use azos_drv_sys::uart;
     if a3 != 0 {
-        return err(Errno::EINVAL);
+        return err(Status::Invalid);
     }
     let me = azos_sched::current_task_tid();
     let mut want = (len as usize).min(CONSOLE_CHUNK);
     if want > 0 {
         if !user_writable(buf, want) {
-            return err(Errno::EFAULT);
+            return err(Status::Fault);
         }
         match uart::CONSOLE_RX.claim(me) {
-            Claim::Busy(_) => return err(Errno::EBUSY),
+            Claim::Busy(_) => return err(Status::Busy),
             // A nudge left for the owner before this one is not for it.
             Claim::Got => {
                 uart::rx_nudge_take();
@@ -117,7 +117,7 @@ pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
     azos_sched::scheduler::set_current_waits_child(true);
     let rc = loop {
         if stop_requested() || azos_sched::scheduler::has_exit_note(me) {
-            break err(Errno::EINTR);
+            break err(Status::Interrupted);
         }
         if want > 0 && uart::can_read() {
             let mut k = [0u8; CONSOLE_CHUNK];
@@ -126,7 +126,7 @@ pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
                 break if azos_sched::UserSlice::<u8>::new(buf, n).write_from(&k[..n]).is_ok() {
                     n as i64
                 } else {
-                    err(Errno::EFAULT)
+                    err(Status::Fault)
                 };
             }
         }
@@ -188,10 +188,10 @@ pub fn set_sup_give_up_hook(f: fn(u32, u32) -> i64) {
 /// `DOMAIN_SUP_GIVE_UP`: `caller` gives up the row whose task `dead` was.
 /// The authority is the kernel's own record that `caller` spawned `dead`.
 pub(crate) fn sys_sup_give_up(caller: u32, dead: u64) -> i64 {
-    let Ok(dead) = u32::try_from(dead) else { return Errno::EINVAL.to_syscall_ret() };
+    let Ok(dead) = u32::try_from(dead) else { return Status::Invalid.to_syscall_ret() };
     match SUP_GIVE_UP_HOOK.get() {
         Some(f) => f(caller, dead),
-        None => Errno::ENOENT.to_syscall_ret(),
+        None => Status::NotFound.to_syscall_ret(),
     }
 }
 
@@ -224,15 +224,15 @@ const CONSOLE_CWD: &[u8] = b"/fat";
 /// the startup block carrying them and descriptors 0-2 on the console.
 pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
     if path_ptr == 0 {
-        return err(Errno::EFAULT);
+        return err(Status::Fault);
     }
     let mut path_buf = [0u8; 256];
     if azos_sched::UserCStr::new(path_ptr).read_into(&mut path_buf).is_err() {
-        return err(Errno::EFAULT);
+        return err(Status::Fault);
     }
     let path_len = path_buf.iter().position(|&b| b == 0).unwrap_or(0);
     if path_len == 0 {
-        return err(Errno::EINVAL);
+        return err(Status::Invalid);
     }
 
     // The request block and everything it points at, copied in first.
@@ -241,11 +241,11 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
         // `SpawnReq` is `Pod` (`azos_sched::uptr`): integers, no padding.
         req = match azos_sched::UserPtr::<SpawnReq>::new(req_ptr).read() {
             Ok(r) => r,
-            Err(_) => return err(Errno::EFAULT),
+            Err(_) => return err(Status::Fault),
         };
     }
     if req.check_shape().is_err() {
-        return err(Errno::EINVAL);
+        return err(Status::Invalid);
     }
     // A request for the child's Domain handle is answered in the block (zero
     // when the build mints none): a block that cannot be written is refused
@@ -256,7 +256,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
             .write(&0)
             .is_err()
     {
-        return err(Errno::EFAULT);
+        return err(Status::Fault);
     }
     let mut argv = [0u8; SPAWN_ARGV_MAX];
     let mut env = [0u8; SPAWN_ENV_MAX];
@@ -264,20 +264,20 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
     if (al > 0 && azos_sched::UserSlice::<u8>::new(req.argv_ptr, al).read_into(&mut argv[..al]).is_err())
         || (el > 0 && azos_sched::UserSlice::<u8>::new(req.env_ptr, el).read_into(&mut env[..el]).is_err())
     {
-        return err(Errno::EFAULT);
+        return err(Status::Fault);
     }
     if count_cstrs(&argv[..al]) != Some(req.argc as usize) || count_cstrs(&env[..el]) != Some(req.envc as usize) {
-        return err(Errno::EINVAL);
+        return err(Status::Invalid);
     }
     let mut cwd = [0u8; SPAWN_CWD_MAX + 2];
     let mut cl = 0;
     if req.cwd_ptr != 0 {
         if azos_sched::UserCStr::new(req.cwd_ptr).read_into(&mut cwd).is_err() {
-            return err(Errno::EFAULT);
+            return err(Status::Fault);
         }
         cl = cwd.iter().position(|&b| b == 0).unwrap_or(cwd.len());
         if cl > SPAWN_CWD_MAX {
-            return err(Errno::EINVAL);
+            return err(Status::Invalid);
         }
     }
 
@@ -307,7 +307,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
             Some(root) => Some(root),
             None => {
                 azos_drv_sys::kwarn!("[SPAWN] REFUSED: tid={} asked for a user session and holds no login grant", me);
-                return err(Errno::EACCES);
+                return err(Status::Denied);
             }
         }
     } else {
@@ -330,7 +330,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
                 "[SPAWN] REFUSED: tid={} for {}: {}{}", me, image, refused.why(),
                 if refused.receipt != 0 { " (exec-grant record)" } else { "" },
             );
-            refusal.set(err(Errno::EACCES));
+            refusal.set(err(Status::Denied));
             false
         },
         &mut |child| {
@@ -340,7 +340,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
             if let Some(root) = session_root {
                 let dom = azos_sched::idx_for_tid(ctid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
                 if !azos_sched::domain::set_owner_root(dom, root) {
-                    refusal.set(err(Errno::EACCES));
+                    refusal.set(err(Status::Denied));
                     return false;
                 }
             }
@@ -396,7 +396,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
                 plan.moving[i].landed = ok;
                 if !ok {
                     plan.undo(me, ctid);
-                    refusal.set(err(Errno::EMFILE));
+                    refusal.set(err(Status::TableFull));
                     return false;
                 }
             }
@@ -450,7 +450,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
             let wrote = write_native(child);
             if !wrote {
                 plan.undo(me, ctid);
-                refusal.set(err(Errno::ENOMEM));
+                refusal.set(err(Status::NoMemory));
                 return false;
             }
             if flags & SPAWN_F_DIE_WITH_PARENT != 0 {
@@ -469,7 +469,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
                     Some(h) => domain_cap.set(h.as_raw()),
                     None => {
                         plan.undo(me, ctid);
-                        refusal.set(err(Errno::EMFILE));
+                        refusal.set(err(Status::TableFull));
                         return false;
                     }
                 }
@@ -582,7 +582,7 @@ pub fn sys_task_kill(handle: u64, how: u64, signo: u64, flags: u64) -> i64 {
     if (how != KILL_REQUEST && how != KILL_FORCE) || signo == 0 || signo > KILL_SIGNO_MAX
         || flags & !KILL_SUBTREE != 0
     {
-        return err(Errno::EINVAL);
+        return err(Status::Invalid);
     }
     let me = azos_sched::current_task_tid();
     let key = match crate::domain_cap::resolve_alert(me, handle) {
@@ -590,7 +590,7 @@ pub fn sys_task_kill(handle: u64, how: u64, signo: u64, flags: u64) -> i64 {
         Err(e) => return e,
     };
     let n = azos_sched::scheduler::domain_stop(key, flags & KILL_SUBTREE != 0, how == KILL_FORCE, signo as u8);
-    if n == 0 { err(Errno::ESRCH) } else { n as i64 }
+    if n == 0 { err(Status::NoTask) } else { n as i64 }
 }
 
 /// Is `tid` the component manager (the task of its topology row)?

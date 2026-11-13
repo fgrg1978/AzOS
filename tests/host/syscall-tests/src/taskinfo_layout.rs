@@ -38,6 +38,6 @@ fn a_buffer_one_byte_short_is_refused_and_left_untouched() {
     let mut blob = [0xAAu8; TASKINFO_BYTES];
     let rc = sys_taskinfo(blob.as_mut_ptr() as u64, (TASKINFO_BYTES - 1) as u64);
 
-    assert_eq!(rc, azos_abi::error::Errno::EINVAL.to_syscall_ret());
+    assert_eq!(rc, azos_abi::error::Status::Invalid.to_syscall_ret());
     assert!(blob.iter().all(|&b| b == 0xAA), "a refused call writes nothing");
 }

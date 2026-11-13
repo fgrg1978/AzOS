@@ -64,7 +64,7 @@ static RESTORE: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS
 /// Where that `rt_sigreturn` found its frame (the user stack pointer).
 static RESTORE_SP: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 /// The `a0`/`x0` a restartable call was entered with, valid while
-/// [`RESTART_SET`] is 1. Written when such a call returns `-EINTR` for a
+/// [`RESTART_SET`] is 1. Written when such a call returns `Interrupted` for a
 /// signal; taken at that same return to user mode.
 static RESTART: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 static RESTART_SET: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
@@ -337,7 +337,7 @@ pub fn ktest_pending_on(tid: u32, sig: u32) -> bool {
 }
 
 /// Has the current task a signal pending that its mask does not block? What
-/// every interruptible wait re-tests (and answers `-EINTR` to).
+/// every interruptible wait re-tests (and answers `Interrupted` to).
 pub fn current_deliverable() -> bool {
     let Some(idx) = current_slot() else { return false };
     PENDING[idx].load(Ordering::Acquire) & !BLOCKED[idx].load(Ordering::Relaxed) != 0

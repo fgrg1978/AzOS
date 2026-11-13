@@ -11,7 +11,7 @@
 //! `ktest_group` group), so `post` can only land on the member; the test
 //! then calls `signal::detach` on it directly. The userspace row (LXHELLO
 //! `stage_sig_retarget`) cannot reach this path since a futex wait ends with
-//! EINTR on a deliverable signal (N9): its thread runs the handler first.
+//! Interrupted on a deliverable signal (N9): its thread runs the handler first.
 //!
 //! Canary `canary=sig-exit-drop`: `detach` drops the process's signal with
 //! the thread, `not ok`.

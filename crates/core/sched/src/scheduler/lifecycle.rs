@@ -2652,7 +2652,7 @@ pub fn note_exit(idx: usize, code: i32) {
     // is the fix for a real race.** The clear used to happen first, leaving a
     // window in which the link said "no parent" and no notice existed yet.
     // `take_exit_note_for` reads both, and in that window it concluded the
-    // caller was not the child's parent — answering `ECHILD`, "this will never
+    // caller was not the child's parent — answering `NotChild`, "this will never
     // resolve", for a child that was in the middle of exiting.
     //
     // Measured, not reasoned: `userspace/bench/vsbench`'s life-cycle lane hit it on
@@ -3005,7 +3005,7 @@ pub fn task_abandon_unstarted(tid: u32) {
 
 /// Ask live task `tid` to stop (`force`: end it), with `signo`. Wakes any
 /// `Timer` wait it is parked in (the console, pipe and sleep waits), so a
-/// blocked target sees `-EINTR` or dies at the wake. A forced stop also
+/// blocked target sees `Interrupted` or dies at the wake. A forced stop also
 /// empties the target's syscall filter: its next syscall is refused, and the
 /// refusal path (`seccomp_deny_kill`) ends it with `128 + signo` — the exit
 /// path a user-mode fault takes, at a syscall boundary, never inside a
@@ -3037,7 +3037,7 @@ pub fn task_stop(tid: u32, force: bool, signo: u8) -> bool {
 }
 
 /// Wake a task just asked to stop. A request wakes the `Timer` waits that
-/// answer `-EINTR` (the console, pipe and sleep waits). A forced stop wakes
+/// answer `Interrupted` (the console, pipe and sleep waits). A forced stop wakes
 /// it out of ANY wait (plan item 7): every wait a task makes in its own
 /// syscall blocks through `wait::task_block_killable`, which refuses to block
 /// again once the stop is pending, so the task returns and ends; woken from a
@@ -3101,7 +3101,7 @@ fn record_stop_locked(idx: usize, tid: u32, new: stop_policy::Stop) {
 
 /// The stop request pending for the current task, if any. Sticky: a task
 /// asked to stop stays asked, so every interruptible wait it enters after
-/// answers `-EINTR`.
+/// answers `Interrupted`.
 pub fn current_stop_request() -> Option<stop_policy::Stop> {
     let idx = current_slot()?;
     let tid = TASKS[idx].tid;

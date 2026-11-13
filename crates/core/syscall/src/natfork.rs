@@ -71,14 +71,14 @@
 //! closing a descriptor between two chunks of step 1 makes that descriptor
 //! absent in the child, which is the answer a fork racing a close may give.
 //! A close, unmap, MOVE or revoke of a mapped `Cap<Shm>` that lands while the
-//! fork copies its mapping fails the fork instead (`EAGAIN`): the child never
+//! fork copies its mapping fails the fork instead (`Again`): the child never
 //! runs and its parent sees no child.
 
 use azos_abi::cap::ty;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use azos_abi::cap::{CapHandle, CapPerms, CapType};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_ipc::cap::{Warrant, MAX_CAPS_PER_TASK};
 use azos_sched::task::MAX_TASKS;
 
@@ -143,13 +143,13 @@ const WORDS: usize = MAX_CAPS_PER_TASK.div_ceil(64);
 /// Build `child`'s capability table from `parent`'s descriptors and their
 /// shared row (see the module doc). An error if a descriptor could not be
 /// duplicated; the fork then fails with it and the child never runs.
-pub(crate) fn native_child_setup(parent: u32, child: u32) -> Result<(), Errno> {
+pub(crate) fn native_child_setup(parent: u32, child: u32) -> Result<(), Status> {
     let row = row_of(parent);
     // The child of a `shadow = true` row is a shadow task too: its table is
     // weak before anything is copied in or minted (the fork fails closed).
     let shadow = row.is_some_and(|r| azos_topology::get().is_some_and(|t| t.tasks().get(r).is_some_and(|k| k.shadow)));
     if shadow && !azos_ipc::cap_store::mark_weak(child) {
-        return Err(Errno::ENOMEM);
+        return Err(Status::NoMemory);
     }
     let row_kinds = row.map_or(0u64, row_kind_mask);
     let mut placeholder = [0u64; WORDS];
@@ -164,7 +164,7 @@ pub(crate) fn native_child_setup(parent: u32, child: u32) -> Result<(), Errno> {
         let Some((n, next)) =
             azos_ipc::cap_store::with_table(parent, |t| t.scan(from, &mut chunk, |_| true))
         else {
-            return Err(Errno::ENOMEM);
+            return Err(Status::NoMemory);
         };
         // Descriptors one by one (each duplicate is made with no table lock
         // held), then this chunk's placeholders under one hold of the child's.
@@ -181,7 +181,7 @@ pub(crate) fn native_child_setup(parent: u32, child: u32) -> Result<(), Errno> {
             chunk[..n].iter().zip(keep).all(|(&(h, perms, res), k)| !k || t.install_at(h, perms, res, &Warrant::ROOT))
         });
         if placed != Some(true) {
-            return Err(Errno::ENOMEM);
+            return Err(Status::NoMemory);
         }
         for (&(h, perms, res), k) in chunk[..n].iter().zip(keep) {
             if !k {
@@ -264,10 +264,10 @@ fn inherits(parent: u32, kind: CapType, res: u32) -> bool {
 /// ([`azos_ipc::memobj::memobj_inherit_ref`]), and recorded in the child's
 /// address space, so its own later maps cannot land on it and its teardown
 /// leaves the frames alone. Everything done is undone if a step fails.
-fn inherit_shm(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r: u32, warrant: &Warrant) -> Result<(), Errno> {
+fn inherit_shm(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r: u32, warrant: &Warrant) -> Result<(), Status> {
     // A volatile object is not purged while the child's leaves are copied and
     // booked (`memobj_pin_for_map`); a purged one is not inherited.
-    let pinned = azos_ipc::memobj::memobj_pin_for_map(r).map_err(|_| Errno::EAGAIN)?;
+    let pinned = azos_ipc::memobj::memobj_pin_for_map(r).map_err(|_| Status::Again)?;
     let inherited = inherit_shm_pinned(parent, child, h, perms, r, warrant);
     if pinned {
         azos_ipc::memobj::memobj_frames_unpin(r);
@@ -275,22 +275,22 @@ fn inherit_shm(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r: u32, w
     inherited
 }
 
-fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r: u32, warrant: &Warrant) -> Result<(), Errno> {
+fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r: u32, warrant: &Warrant) -> Result<(), Status> {
     use azos_ipc::memobj::{self, MemObjError};
-    let Ok(Some((va, pages))) = memobj::memobj_mapping_of_ref(parent, r) else { return Err(Errno::EAGAIN) };
+    let Ok(Some((va, pages))) = memobj::memobj_mapping_of_ref(parent, r) else { return Err(Status::Again) };
     let (Some(parent_space), Some(child_space)) = (azos_sched::task_aspace(parent), azos_sched::task_aspace(child)) else {
-        return Err(Errno::EAGAIN);
+        return Err(Status::Again);
     };
     let (parent_pt, child_pt) = (parent_space.root(), child_space.root());
     let end = va + pages * azos_arch_api::PAGE_SIZE;
     if memobj::memobj_acquire_ref(child, r).is_err() {
-        return Err(Errno::EAGAIN);
+        return Err(Status::Again);
     }
     // A pipe's region: the child holds the ends the parent does, counted now,
     // with the reference (the kernel keeps the counts, `azos_bytepipe`).
     if memobj::memobj_pipe_inherit(parent, child, r).is_err() {
         let _ = memobj::memobj_release_ref(child, r);
-        return Err(Errno::ENOMEM);
+        return Err(Status::NoMemory);
     }
     let release_child = || {
         memobj::memobj_pipe_drop_all_ref(child, r);
@@ -304,9 +304,9 @@ fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r:
         Err(e) => {
             release_child();
             return Err(match e {
-                MemObjError::Busy => Errno::EBUSY,
-                MemObjError::NoMem => Errno::ENOMEM,
-                _ => Errno::EAGAIN,
+                MemObjError::Busy => Status::Busy,
+                MemObjError::NoMem => Status::NoMemory,
+                _ => Status::Again,
             });
         }
     };
@@ -322,18 +322,18 @@ fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r:
         }
         memobj::memobj_unmap_end_ref(child, r);
         release_child();
-        return Err(Errno::ENOMEM);
+        return Err(Status::NoMemory);
     }
     Ok(())
 }
 
 /// Give `child` its own reference to what `parent`'s `h` names, at `h`.
-fn inherit_one(parent: u32, child: u32, h: CapHandle, perms: CapPerms, kind: CapType, res: u32) -> Result<(), Errno> {
+fn inherit_one(parent: u32, child: u32, h: CapHandle, perms: CapPerms, kind: CapType, res: u32) -> Result<(), Status> {
     // The copy keeps the original's place in the warrant tree (a sibling, the
     // deadline and quota included): a fork neither sheds a revoke nor a
     // deadline. A handle revoked since the scan is not inherited.
     let Some(warrant) = azos_ipc::cap_store::read_table(parent, |t| t.warrant_of(h)).flatten() else {
-        return Err(Errno::EAGAIN);
+        return Err(Status::Again);
     };
     let installed = match kind {
         ty::SHM => return inherit_shm(parent, child, h, perms, res, &warrant),
@@ -341,21 +341,21 @@ fn inherit_one(parent: u32, child: u32, h: CapHandle, perms: CapPerms, kind: Cap
         // the handle the parent does, with the parent's place in the warrant tree.
         ty::CONSOLE => azos_ipc::cap_store::with_table(child, |t| t.install_at(h, perms, res, &warrant)) == Some(true),
         _ => {
-            let Some(ops) = crate::file_ops::file_ops() else { return Err(Errno::ENOMEM) };
+            let Some(ops) = crate::file_ops::file_ops() else { return Err(Status::NoMemory) };
             let nfd = ops.dup(res as i32);
             if nfd < 0 {
-                return Err(Errno::ENOMEM);
+                return Err(Status::NoMemory);
             }
             if ops.set_owner(nfd as i32, parent, child) != 0 {
                 let _ = ops.close(nfd as i32);
-                return Err(Errno::ENOMEM);
+                return Err(Status::NoMemory);
             }
             // Owned by the child from here: its exit closes it if the
             // install fails.
             azos_ipc::cap_store::with_table(child, |t| t.install_at(h, perms, nfd as u32, &warrant)) == Some(true)
         }
     };
-    if installed { Ok(()) } else { Err(Errno::ENOMEM) }
+    if installed { Ok(()) } else { Err(Status::NoMemory) }
 }
 
 /// The candidate holding exactly `(kind, perms, res)`, searched from

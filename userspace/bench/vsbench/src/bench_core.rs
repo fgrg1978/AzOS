@@ -915,7 +915,7 @@ pub trait Shell {
     /// Close both ends.
     fn pipe_close(&self, r: u64, w: u64);
     /// One `read` on a descriptor: bytes read, or a negative error (AzOS
-    /// answers an empty pipe with `-EAGAIN`-class codes; callers retry).
+    /// answers an empty pipe with `Again`-class codes; callers retry).
     fn fd_read(&self, fd: u64, buf: &mut [u8]) -> isize;
     /// One `write` on a descriptor: bytes written, or a negative error.
     fn fd_write(&self, fd: u64, buf: &[u8]) -> isize;
@@ -963,7 +963,7 @@ pub trait Shell {
 /// last step is the copy out.
 pub trait Uaccess {
     /// A futex wait on `w` expecting `wrong`, which `w` does not hold: the
-    /// kernel reads the 4-byte word, compares and answers `EAGAIN`. The
+    /// kernel reads the 4-byte word, compares and answers `Again`. The
     /// answer.
     fn ua_get(&self, w: &core::sync::atomic::AtomicU32, wrong: u32) -> i64;
     /// `stat` of `path` (NUL-terminated), whose first component does not

@@ -100,11 +100,11 @@ pub enum Grant {
     Unheld,
 }
 
-/// Only `-ENOENT` is "granted none"; every other failure is [`Grant::Unheld`].
+/// Only `NotFound` is "granted none"; every other failure is [`Grant::Unheld`].
 pub fn grant_of(ret: isize) -> Grant {
     if ret > 0 {
         Grant::Held(ret as u32)
-    } else if ret == Errno::ENOENT.to_syscall_ret() as isize || cfg!(feature = "ml-grant-canary") {
+    } else if ret == Status::NotFound.to_syscall_ret() as isize || cfg!(feature = "ml-grant-canary") {
         Grant::None
     } else {
         Grant::Unheld
@@ -144,7 +144,7 @@ pub fn verdict_of(outcome: MlOutcome) -> crate::behave::Ml {
 }
 
 use azos_abi::cap::CapPerms;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CAP_MODE_DUP, CAP_MODE_MOVE};
 use azos_devif::infer::{Done, Tensor, HINT_NONE};
 use azos_devif::{outcome, Cap, IdlError, IdlResult, InferCall, InferClient, MsgDesc, Out, Transport};
@@ -323,7 +323,7 @@ pub fn outcome_of_code(code: u32) -> MlOutcome {
 pub fn outcome_of_error(e: IdlError) -> MlOutcome {
     match e {
         IdlError::DeadlineExpired => MlOutcome::Late,
-        IdlError::Transport(code) if code as i64 == Errno::EDEADLINE.to_syscall_ret() => MlOutcome::Late,
+        IdlError::Transport(code) if code as i64 == Status::Deadline.to_syscall_ret() => MlOutcome::Late,
         IdlError::Transport(_) | IdlError::PeerDied | IdlError::NoConnection | IdlError::Refused => {
             MlOutcome::Unavailable
         }

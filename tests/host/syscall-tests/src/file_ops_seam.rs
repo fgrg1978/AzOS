@@ -146,7 +146,7 @@ fn the_file_syscalls_route_through_the_seam() {
     let name = b"CONFIG.INI\0";
     let p = name.as_ptr() as u64;
     let mut buf = [0u8; 32];
-    let enosys = azos_abi::error::Errno::ENOSYS.to_syscall_ret();
+    let enosys = azos_abi::error::Status::Unsupported.to_syscall_ret();
 
     assert_eq!(super::sys_read(3, buf.as_mut_ptr() as u64, 8), -1, "read answered");
     assert_eq!(super::sys_write(3, buf.as_ptr() as u64, 8), -1, "write answered");
@@ -219,7 +219,7 @@ fn the_file_syscalls_route_through_the_seam() {
     for declared in [0u64, 1, 16, 63, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64 - 1] {
         assert_eq!(
             super::sys_readdirat(dir, p, 3, name_out.as_mut_ptr() as u64, declared),
-            Err(azos_abi::error::Errno::EINVAL.to_syscall_ret()),
+            Err(azos_abi::error::Status::Invalid.to_syscall_ret()),
             "a name buffer declared {declared} must be refused",
         );
         assert!(drain().is_empty(), "declared {declared}: the refusal still reached the filesystem");

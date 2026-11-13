@@ -10,12 +10,12 @@
 //!    read at all.
 //! 2. The bytes' SHA-256 picks the plan (`azos_sched::spawn_policy`): the
 //!    image's own filter and the topology task named after the image. An
-//!    image no profile is bound to is refused with `EACCES` and recorded as a
+//!    image no profile is bound to is refused with `Denied` and recorded as a
 //!    ring-3 image refusal, before any address space exists.
 //! 3. The child is created parked, under that filter, with the caller as its
 //!    parent (`azos_sched::spawn::spawn_prepare`). `EXEC_BOUNCE` is
 //!    released here.
-//! 3a. An image the signed topology has no row for is refused with `EACCES`
+//! 3a. An image the signed topology has no row for is refused with `Denied`
 //!, with a console line and a
 //!    `SAFETY_EXEC_REFUSED` record (action [`SPAWN_REFUSED_ACTION_NO_ROW`]),
 //!    before any address space exists. A spawned process is admitted, budgeted,
@@ -105,7 +105,7 @@ pub(crate) fn read_image(ops: &dyn crate::file_ops::FileOps, path: &[u8], buf: &
     }
     if size > STREAM_MAX_BYTES {
         azos_drv_sys::kwarn!("[SPAWN] REFUSED: image of {} bytes exceeds {}", size, STREAM_MAX_BYTES);
-        return Err(azos_abi::error::Errno::ENOMEM.to_syscall_ret());
+        return Err(azos_abi::error::Status::NoMemory.to_syscall_ret());
     }
     let stamp = ops.content_stamp(path).filter(|s| s.size == size as u64);
     let known = stamp.as_ref().and_then(crate::image_cache::digest_for);
@@ -308,7 +308,7 @@ pub fn spawn_path_ex(
             crate::exec_grant::record(
                 azos_sched::current_task_tid(), crate::exec_grant::Site::SpawnEx, crate::exec_grant::Basis::NoRow, &digest,
             );
-            return SpawnEx::Failed(azos_abi::error::Errno::EACCES.to_syscall_ret());
+            return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
         }
         // The caller's authority over THIS image (`SYS_SPAWN_EX`'s
         // launch grant), on the image the bytes resolve to.
@@ -325,10 +325,10 @@ pub fn spawn_path_ex(
         {
             azos_drv_sys::kwarn!(
                 "[SPAWN][SCHED-RT] REFUSED {}: a real-time band row must be mem = \"locked\" -- errno -{}",
-                plan.topology_key, azos_abi::error::Errno::EACCES as i32,
+                plan.topology_key, azos_abi::error::Status::Denied as i32,
             );
             crate::topo_sched::record_refusal(crate::topo_sched::SITE_SPAWN_RT, 0);
-            return SpawnEx::Failed(azos_abi::error::Errno::EACCES.to_syscall_ret());
+            return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
         }
         let sched = crate::topo_sched::resolve(plan.topology_key.as_bytes());
         // A row with a real-time profile needs its EDF + CBS
@@ -344,10 +344,10 @@ pub fn spawn_path_ex(
                     why.name(), why.errno(),
                 );
                 crate::topo_sched::record_refusal(crate::topo_sched::SITE_SPAWN_RT, 0);
-                return SpawnEx::Failed(if why.errno() == azos_abi::error::Errno::EINVAL as i32 {
-                    azos_abi::error::Errno::EINVAL.to_syscall_ret()
+                return SpawnEx::Failed(if why.errno() == azos_abi::error::Status::Invalid as i32 {
+                    azos_abi::error::Status::Invalid.to_syscall_ret()
                 } else {
-                    azos_abi::error::Errno::EBUSY.to_syscall_ret()
+                    azos_abi::error::Status::Busy.to_syscall_ret()
                 });
             }
         }
@@ -365,7 +365,7 @@ pub fn spawn_path_ex(
                 "[SPAWN][MEM] REFUSED {}: a locked row, but its profile can fork or demand-page",
                 plan.profile.image,
             );
-            return SpawnEx::Failed(azos_abi::error::Errno::EACCES.to_syscall_ret());
+            return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
         }
         // A row with `abi = "linux"` makes the child a Linux task,
         // decided here so it is in the slot before the child is runnable.
@@ -377,7 +377,7 @@ pub fn spawn_path_ex(
                 "[SPAWN] REFUSED: {} is a Linux row and this kernel has no Linux personality (LINUX_ABI=n)",
                 plan.profile.image,
             );
-            return SpawnEx::Failed(azos_abi::error::Errno::EACCES.to_syscall_ret());
+            return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
         }
         let t_elf = census::now();
         cs.add(census::POLICY, t_policy, t_elf);
@@ -498,7 +498,7 @@ pub fn spawn_path_ex(
                     plan.profile.image,
                 );
                 let _ = azos_sched::spawn::spawn_abort(child);
-                return SpawnEx::Failed(azos_abi::error::Errno::ENOMEM.to_syscall_ret());
+                return SpawnEx::Failed(azos_abi::error::Status::NoMemory.to_syscall_ret());
             }
         }
     }
@@ -519,7 +519,7 @@ pub fn spawn_path_ex(
             argv[..n].copy_from_slice(&name[..n]);
             if !child.write_linux_stack(&argv[..n + 1], 1, &[], 0, &crate::linux::random16()) {
                 let _ = azos_sched::spawn::spawn_abort(child);
-                return SpawnEx::Failed(azos_abi::error::Errno::ENOMEM.to_syscall_ret());
+                return SpawnEx::Failed(azos_abi::error::Status::NoMemory.to_syscall_ret());
             }
         }
     }

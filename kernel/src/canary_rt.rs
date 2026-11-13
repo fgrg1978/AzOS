@@ -540,7 +540,7 @@ pub(crate) const NAMES: &[&str] = &[
     "futex-pi-exit-silent",
     // crates/core/sched/src/futex.rs `cmp_requeue_pi`: FUTEX_CMP_REQUEUE_PI
     // takes no PI word for the top waiter and wakes every waiter as a plain
-    // wake, so FUTEX_WAIT_REQUEUE_PI returns EAGAIN owning nothing (ktest
+    // wake, so FUTEX_WAIT_REQUEUE_PI returns Again owning nothing (ktest
     // `futex_requeue_pi_hands_the_mutex_over` under FUTEX_PI).
     "futex-requeue-pi-plain",
     // crates/core/sched/src/futex.rs `cmp_requeue_pi`: FUTEX_CMP_REQUEUE_PI

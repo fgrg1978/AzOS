@@ -16,7 +16,7 @@
 //! The descriptor carries the caller's deadline: an absolute time in
 //! nanoseconds on the clock `clock_id` names ([`crate::time::ClockId`]; a
 //! deadline of 0 = none). On a call the kernel refuses a deadline that has
-//! already passed before the message is queued (`-EDEADLINE`, one `decision`
+//! already passed before the message is queued (`Deadline`, one `decision`
 //! record) and refuses a clock it does not serve (only `MONO` today). The
 //! server reads the same two fields in the descriptor it receives: that is
 //! the deadline-inheritance hook (a server working for a caller does not
@@ -66,7 +66,7 @@ pub const LABEL_USER: u32 = 1 << 2;
 /// Label bit: an AI agent (`PrincipalKind::Agent`).
 pub const LABEL_AGENT: u32 = 1 << 3;
 /// The bits a kernel knows. The rest of the word is reserved: a descriptor
-/// that sets one is refused (`-EINVAL`), so a later kind cannot be mistaken
+/// that sets one is refused (`Invalid`), so a later kind cannot be mistaken
 /// for nothing.
 pub const LABEL_KNOWN: u32 = LABEL_SYSTEM | LABEL_SERVICE | LABEL_USER | LABEL_AGENT;
 
@@ -118,7 +118,7 @@ pub struct CapDesc {
     /// it has none). Never later than the sender's: the kernel takes the
     /// earlier of the two, so a lent capability can only be shortened. A
     /// non-zero value at or before the kernel's clock is refused like a
-    /// deadline that has passed (`-EDEADLINE`, nothing moves). A MOVE entry
+    /// deadline that has passed (`Deadline`, nothing moves). A MOVE entry
     /// narrows the moved slot's own warrant; a DUP entry derives a new link
     /// whose copy lapses at this time. Receivers read 0.
     pub expiry_ns: u64,
@@ -143,7 +143,7 @@ pub struct MsgDesc {
     /// Capabilities.
     pub caps: [CapDesc; MSG_CAPS_MAX],
     /// The caller's deadline, absolute nanoseconds on `clock_id`; 0 = none.
-    /// A call whose deadline has passed is refused with `-EDEADLINE` before
+    /// A call whose deadline has passed is refused with `Deadline` before
     /// it is queued. The server receives the caller's value here.
     pub deadline: u64,
     /// The clock `deadline` is read on (`ClockId` raw value; 0 = `MONO`).

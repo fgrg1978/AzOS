@@ -16,7 +16,7 @@
 
 use super::harness::serial;
 use azos_abi::cap::{ty, CapType};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_ipc::cap::targets::{Port, Socket};
 use azos_ipc::cap::{Cap, CapError, CapHandle, CapPerms};
 use std::sync::Mutex;
@@ -37,7 +37,7 @@ fn denial(e: CapError) -> (u8, u32) {
     (ty::SOCKET.denial_code(), e.code())
 }
 
-fn err(e: Errno) -> i64 {
+fn err(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
@@ -154,8 +154,8 @@ fn close_typed_revokes_then_frees_and_a_second_close_is_stale() {
 
     let again = udp_typed();
     let fd2 = socket_of(TID, again);
-    assert_eq!(super::sys_close_typed(raw as u64), err(Errno::ECAPSTALE));
-    assert_eq!(super::sys_recv_typed(raw as u64, 0, 4), err(Errno::ECAPSTALE));
+    assert_eq!(super::sys_close_typed(raw as u64), err(Status::CapStale));
+    assert_eq!(super::sys_recv_typed(raw as u64, 0, 4), err(Status::CapStale));
     assert_eq!(azos_net::socket_owner(fd2), Some(TID),
                "a second close of a revoked handle closed the task's next socket");
     assert_eq!(seen(), vec![denial(CapError::Stale); 2]);
@@ -174,7 +174,7 @@ fn a_refused_grant_closes_the_socket_it_just_created() {
         n += 1;
         assert!(n as usize <= azos_ipc::cap::MAX_CAPS_PER_TASK, "the cap table never filled");
     }
-    assert_eq!(udp_typed(), err(Errno::EMFILE));
+    assert_eq!(udp_typed(), err(Status::TableFull));
     assert_eq!(owned_by(TID), 0, "the socket created for an ungranted capability was left open");
 }
 
@@ -193,11 +193,11 @@ fn send_and_connect_need_write_and_recv_needs_read() {
     let ro = ro.raw().as_raw() as u64;
     let wo = wo.raw().as_raw() as u64;
 
-    assert_eq!(super::sys_send_typed(ro, 0, 4), err(Errno::ECAPPERMS));
-    assert_eq!(super::sys_connect_typed(ro, 0, 16), err(Errno::ECAPPERMS));
+    assert_eq!(super::sys_send_typed(ro, 0, 4), err(Status::CapPerms));
+    assert_eq!(super::sys_connect_typed(ro, 0, 16), err(Status::CapPerms));
     assert_eq!(super::sys_recv_typed(ro, 0, 4), -1, "READ did not reach the receive handler");
 
-    assert_eq!(super::sys_recv_typed(wo, 0, 4), err(Errno::ECAPPERMS));
+    assert_eq!(super::sys_recv_typed(wo, 0, 4), err(Status::CapPerms));
     assert_eq!(super::sys_send_typed(wo, 0, 4), -1, "WRITE did not reach the send handler");
     assert_eq!(super::sys_connect_typed(wo, 0, 16), -1, "WRITE did not reach the connect handler");
 
@@ -215,8 +215,8 @@ fn containment_refuses_send_and_connect_and_leaves_recv_and_close() {
     let raw = udp_typed();
     assert!(raw >= 0);
     azos_ipc::cap::degraded_set(true);
-    assert_eq!(super::sys_send_typed(raw as u64, 0, 4), err(Errno::EAGAIN));
-    assert_eq!(super::sys_connect_typed(raw as u64, 0, 16), err(Errno::EAGAIN));
+    assert_eq!(super::sys_send_typed(raw as u64, 0, 4), err(Status::Again));
+    assert_eq!(super::sys_connect_typed(raw as u64, 0, 16), err(Status::Again));
     assert_eq!(super::sys_recv_typed(raw as u64, 0, 4), -1, "containment reached the receive, which is READ");
     assert!(seen().is_empty(), "containment recorded as a denial: {:?}", seen());
     assert_eq!(super::sys_close_typed(raw as u64), 0, "containment blocked the close");
@@ -230,9 +230,9 @@ fn a_forged_handle_is_stale_on_every_call_and_recorded() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    assert_eq!(super::sys_send_typed(0, 0, 4), err(Errno::ECAPSTALE));
-    assert_eq!(super::sys_recv_typed(0, 0, 4), err(Errno::ECAPSTALE));
-    assert_eq!(super::sys_connect_typed(0, 0, 16), err(Errno::ECAPSTALE));
+    assert_eq!(super::sys_send_typed(0, 0, 4), err(Status::CapStale));
+    assert_eq!(super::sys_recv_typed(0, 0, 4), err(Status::CapStale));
+    assert_eq!(super::sys_connect_typed(0, 0, 16), err(Status::CapStale));
     assert_eq!(seen(), vec![denial(CapError::Stale); 3]);
 }
 
@@ -281,7 +281,7 @@ fn a_moved_or_stale_socket_handle_closes_only_the_holders_handle() {
     azos_sched::set_current_task_tid(B);
     assert_eq!(super::sys_close_typed(moved), 0, "the holder could not release its handle");
     assert_eq!(azos_net::socket_owner(fd), Some(A), "B's close of a moved handle closed A's socket");
-    assert_eq!(super::sys_close_typed(moved), err(Errno::ECAPSTALE), "a released handle still resolved");
+    assert_eq!(super::sys_close_typed(moved), err(Status::CapStale), "a released handle still resolved");
 
     // 2. A exits; C's socket takes the index.
     let stale = gift(B, fd);
@@ -345,13 +345,13 @@ fn listen_takes_a_bound_tcp_port_and_write() {
     // A read-only handle on the same socket may not listen.
     let fd = socket_of(TID, raw);
     let ro = azos_ipc::cap_store::grant::<Socket>(TID, CapPerms::READ, fd as u32).unwrap();
-    assert_eq!(super::sys_listen_typed(ro.raw().as_raw() as u64), err(Errno::ECAPPERMS));
+    assert_eq!(super::sys_listen_typed(ro.raw().as_raw() as u64), err(Status::CapPerms));
     assert_eq!(super::sys_listen_typed(raw as u64), 0);
 
     let udp = udp_typed();
     assert_eq!(bind_port(udp, 22023), 0);
     assert_eq!(super::sys_listen_typed(udp as u64), -1, "UDP has no listen");
-    assert_eq!(super::sys_listen_typed(0), err(Errno::ECAPSTALE));
+    assert_eq!(super::sys_listen_typed(0), err(Status::CapStale));
 }
 
 /// Containment refuses a new listener, as it refuses a connect.
@@ -365,12 +365,12 @@ fn containment_refuses_listen_and_accept() {
     assert_eq!(bind_port(raw, 22024), 0);
     assert_eq!(super::sys_listen_typed(raw as u64), 0);
     azos_ipc::cap::degraded_set(true);
-    assert_eq!(super::sys_listen_typed(raw as u64), err(Errno::EAGAIN));
-    assert_eq!(super::sys_accept_typed(raw as u64), err(Errno::EAGAIN));
+    assert_eq!(super::sys_listen_typed(raw as u64), err(Status::Again));
+    assert_eq!(super::sys_accept_typed(raw as u64), err(Status::Again));
     assert!(seen().is_empty(), "containment recorded as a denial: {:?}", seen());
 }
 
-/// Accept does not block: with no connection waiting it answers `-EAGAIN`, and
+/// Accept does not block: with no connection waiting it answers `Again`, and
 /// it needs `READ` on the listener.
 #[test]
 fn accept_with_nothing_waiting_is_eagain_and_needs_read() {
@@ -381,11 +381,11 @@ fn accept_with_nothing_waiting_is_eagain_and_needs_read() {
     let raw = tcp_typed();
     assert_eq!(bind_port(raw, 22025), 0);
     assert_eq!(super::sys_listen_typed(raw as u64), 0);
-    assert_eq!(super::sys_accept_typed(raw as u64), err(Errno::EAGAIN));
+    assert_eq!(super::sys_accept_typed(raw as u64), err(Status::Again));
     let fd = socket_of(TID, raw);
     let wo = azos_ipc::cap_store::grant::<Socket>(TID, CapPerms::WRITE, fd as u32).unwrap();
-    assert_eq!(super::sys_accept_typed(wo.raw().as_raw() as u64), err(Errno::ECAPPERMS));
-    assert_eq!(super::sys_accept_typed(0), err(Errno::ECAPSTALE));
+    assert_eq!(super::sys_accept_typed(wo.raw().as_raw() as u64), err(Status::CapPerms));
+    assert_eq!(super::sys_accept_typed(0), err(Status::CapStale));
     assert_eq!(owned_by(TID), 1, "an accept that found nothing made a socket");
 }
 
@@ -415,12 +415,12 @@ fn listen_and_accept_are_refused_on_a_socket_the_caller_does_not_own() {
 // ── Op masks ──────────────────────────────────────────────────────────────
 
 /// **A socket capability answers each `NODE_*` op through a mask that lists
-/// the op's class and refuses the others with `-ECAPPERMS`: the sends and
+/// the op's class and refuses the others with `CapPerms`: the sends and
 /// `NODE_CONNECT`, `NODE_BIND` and the multicast ops are `NET`, `SYS_CAP_CLOSE`
 /// is `CTL`.** A refused close leaves the socket with its owner.
 ///
 /// **Canary.** Resolve `socket_fd_for` with `get` (no op): the `NET` copy's
-/// calls read `-ECAPPERMS` instead of the handler's own answer. Name `CTL`
+/// calls read `CapPerms` instead of the handler's own answer. Name `CTL`
 /// for the receive: the `CTL` copy is admitted, the `NET` one refused.
 #[test]
 fn an_op_mask_gates_each_socket_op_by_its_class() {
@@ -429,7 +429,7 @@ fn an_op_mask_gates_each_socket_op_by_its_class() {
     const TID: u32 = 6514;
     let _g = serial();
     let _s = ring3_caller(TID);
-    let denied = err(Errno::ECAPPERMS);
+    let denied = err(Status::CapPerms);
 
     let raw = udp_typed();
     assert!(raw >= 0);

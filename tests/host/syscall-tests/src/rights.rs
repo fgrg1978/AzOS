@@ -14,7 +14,7 @@
 use super::harness::serial;
 use crate::ipc_handlers::*;
 use azos_abi::cap::{CapHandle, CapKind, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
 use azos_ipc::cap::targets::Shm;
 use azos_ipc::cap::{Cap, CapError};
@@ -36,7 +36,7 @@ fn fresh_tid() -> u32 {
     NEXT_TID.fetch_add(1, Ordering::SeqCst)
 }
 
-fn errno(e: Errno) -> i64 {
+fn errno(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
@@ -112,7 +112,7 @@ fn writable(pt: usize, va: usize) -> bool {
 /// the kernel maps nothing, and a refused map leaves nothing behind.
 ///
 /// **Canary.** Resolve the map with `READ` alone (`memobj_resolve_map`): the
-/// two `ECAPPERMS` lines read a base address.
+/// two `CapPerms` lines read a base address.
 #[test]
 fn a_region_maps_with_map_and_read_alone_maps_nothing() {
     let _g = serial();
@@ -133,8 +133,8 @@ fn a_region_maps_with_map_and_read_alone_maps_nothing() {
     let full = held(b, CapPerms::RW.union(CapPerms::MAP), r);
     become_task(b, pt_b);
     let refs = shm_refs(r);
-    assert_eq!(sys_shm_map_typed(no_map, 0), errno(Errno::ECAPPERMS), "READ and WRITE are no window");
-    assert_eq!(sys_shm_map_typed(map_no_read, 0), errno(Errno::ECAPPERMS), "MAP without READ reads nothing");
+    assert_eq!(sys_shm_map_typed(no_map, 0), errno(Status::CapPerms), "READ and WRITE are no window");
+    assert_eq!(sys_shm_map_typed(map_no_read, 0), errno(Status::CapPerms), "MAP without READ reads nothing");
     assert_eq!(shm_refs(r), refs, "a refused map took no reference");
     // The capability still reads the region through the kernel.
     assert_eq!(cap_store::get(b, cap(no_map), CapPerms::READ), Ok(r));
@@ -172,7 +172,7 @@ fn a_share_maps_only_if_the_rights_it_carries_include_map() {
     assert_eq!(rights_of(b, blind), CapPerms::RW);
     assert_eq!(rights_of(b, sighted), VIEW);
     become_task(b, pt_b);
-    assert_eq!(sys_shm_map_typed(blind, 0), errno(Errno::ECAPPERMS));
+    assert_eq!(sys_shm_map_typed(blind, 0), errno(Status::CapPerms));
     let va = sys_shm_map_typed(sighted, 0);
     assert!(va > 0, "the share with MAP maps: {va}");
     assert_eq!(sys_shm_release_typed(sighted), 0);

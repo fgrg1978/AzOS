@@ -29,12 +29,12 @@ impl Transport for Ep {
 /// The view of an endpoint word, or the refusal a call through another word
 /// would meet.
 fn endpoint(w: u32) -> Result<CapRef<'static, Endpoint>, IdlError> {
-    CapRef::from_raw(w).ok_or(IdlError::Transport(-(azos_abi::error::Errno::ECAPKIND as isize)))
+    CapRef::from_raw(w).ok_or(IdlError::Transport(-(azos_abi::error::Status::CapKind as isize)))
 }
 
 /// The transport's code: the failed call's word.
 fn transport(e: azos_abi::call_error::IpcError) -> IdlError {
-    IdlError::Transport(-(e.errno() as isize))
+    IdlError::Transport(-(e.code() as isize))
 }
 
 /// The register form (`SYS_IPC_CALL`) on the endpoint capability

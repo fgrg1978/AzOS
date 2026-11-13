@@ -40,7 +40,7 @@ use azos_net::{
 /// `holds_kind_resource_uncontained`, not `holds_kind_resource_with`. Each
 /// untyped write that containment refuses asks `untyped_write_contained` after
 /// this check, so a caller that does not hold the object keeps `E_PERM` and a
-/// holder gets `-EAGAIN` without a denial record. The bus scan and the motor
+/// holder gets `Again` without a denial record. The bus scan and the motor
 /// binding are not contained here at all. Asking containment in this function
 /// would turn each of those into a refusal and a spurious record.
 ///
@@ -219,8 +219,8 @@ pub fn set_cap_deny_typed_recorder(f: fn(kind_code: u8, reason_code: u32)) {
 /// # Why here and not at the 25 dereference sites
 ///
 /// Every typed refusal in this file funnels through one of the twelve
-/// `errno_for_*_err` functions — verified by grepping for `ECAPSTALE`,
-/// `ECAPKIND` and `ECAPPERMS` and finding no return outside them. Each of
+/// `errno_for_*_err` functions — verified by grepping for `CapStale`,
+/// `CapKind` and `CapPerms` and finding no return outside them. Each of
 /// those knows its family's `CapKind` statically, so the kind code is exact
 /// with no argument threaded through the call sites.
 ///
@@ -695,7 +695,7 @@ pub fn record_seccomp_audit_for(tid: u32, syscall_nr: u16) {
 /// for an unlisted syscall from a confined task, in place of the old `-1`
 /// (`E_PERM`) return. U07-6 named that `-1` as indistinguishable from a
 /// generic failure (libsys reads a denied 581 as "posted", a denied 580 as
-/// `Ok(None)`) and numerically identical to `Errno::EPERM.to_syscall_ret()`;
+/// `Ok(None)`) and numerically identical to `Status::Refused.to_syscall_ret()`;
 /// killing removes the ambiguity instead of adding a third code to
 /// disambiguate it.
 ///
@@ -806,9 +806,9 @@ fn forced_stop_exit(num: u64, code: i32) -> ! {
 /// The errno every typed twin returns for `CapError::Contained`, so a program
 /// learns the same thing whichever door it used: the authority is suspended,
 /// not gone — ask again. Every untyped contract below is "negative on error",
-/// and `-EAGAIN` is distinct from both `-1` and `E_PERM`, which is the
+/// and `Again` is distinct from both `-1` and `E_PERM`, which is the
 /// distinction a caller needs.
-pub(crate) const E_CONTAINED: i64 = azos_abi::error::Errno::EAGAIN.to_syscall_ret();
+pub(crate) const E_CONTAINED: i64 = azos_abi::error::Status::Again.to_syscall_ret();
 
 /// Is this untyped write refused by degraded-mode containment?
 ///
@@ -899,9 +899,9 @@ pub fn contained_send_exempt(fd: u64) -> bool {
 /// refused (a retry would only take the next queued one), `EAGAIN` otherwise.
 pub(crate) fn accept_failure(conn: i32) -> i64 {
     if conn == azos_net::socket::EGRESS_REFUSED && !cfg!(feature = "accept-refusal-canary") {
-        azos_abi::error::Errno::EACCES.to_syscall_ret()
+        azos_abi::error::Status::Denied.to_syscall_ret()
     } else {
-        azos_abi::error::Errno::EAGAIN.to_syscall_ret()
+        azos_abi::error::Status::Again.to_syscall_ret()
     }
 }
 
@@ -1103,22 +1103,22 @@ pub fn sys_fork(sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs) -> i64 {
     let parent = azos_sched::current_proc_tid();
     azos_sched::process::sys_fork_impl_hooked(sepc, user_sp, regs, &mut |child| {
         if !fork_regions_to_child(child) {
-            return Err(azos_abi::error::Errno::ENOMEM.to_syscall_ret());
+            return Err(azos_abi::error::Status::NoMemory.to_syscall_ret());
         }
         crate::natfork::native_child_setup(parent, child).map_err(|e| e.to_syscall_ret())
     })
 }
 /// `DOMAIN_WAIT`: a0 = child TID, a1 = `*mut i32` for the exit code, or 0.
 ///
-/// Reaps THAT child. Returns its TID; `-1` if it is alive; `-ECHILD` if it is
-/// not a child of the caller or was already reaped; `-EFAULT` if the status
+/// Reaps THAT child. Returns its TID; `-1` if it is alive; `NotChild` if it is
+/// not a child of the caller or was already reaped; `Fault` if the status
 /// pointer is unwritable.
 ///
 /// # The three answers are three answers
 ///
 /// `DOMAIN_WAIT` and `DOMAIN_WAIT` return the first finished child, so `-1`
 /// there means "none of mine has finished". Here `-1` means "this one has not"
-/// and `ECHILD` means "asking again will never help" — a caller polling on
+/// and `NotChild` means "asking again will never help" — a caller polling on
 /// `-1` would otherwise spin to its own bound against a TID that was never
 /// going to answer.
 ///
@@ -1126,29 +1126,29 @@ pub fn sys_fork(sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs) -> i64 {
 ///
 /// Same shape and same cost as `sys_wait_status`: `take_exit_note_for` is a
 /// destructive read, so an unwritable pointer loses the code. Reported as
-/// `EFAULT` rather than swallowed — "the child was reaped and the code is
+/// `Fault` rather than swallowed — "the child was reaped and the code is
 /// gone" is recoverable knowledge; `-1` would say "still running", which the
 /// caller cannot detect as false.
 pub fn sys_waitpid(child_tid: u64, status_ptr: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_sched::WaitpidMiss;
 
     if child_tid > u32::MAX as u64 {
         // Cannot name a TID, so it cannot be one of ours.
-        return Errno::ECHILD.to_syscall_ret();
+        return Status::NotChild.to_syscall_ret();
     }
     let me = azos_sched::current_proc_tid(); // The process's children
     let (reaped, code) =
         match azos_sched::take_exit_note_for(me, child_tid as u32) {
             Ok(v) => v,
             Err(WaitpidMiss::NotYet) => return -1,
-            Err(WaitpidMiss::NotOurs) => return Errno::ECHILD.to_syscall_ret(),
+            Err(WaitpidMiss::NotOurs) => return Status::NotChild.to_syscall_ret(),
         };
     if status_ptr == 0 {
         return reaped as i64;
     }
     if azos_sched::UserPtr::<i32>::new(status_ptr).write(&code.to_le()).is_err() {
-        return Errno::EFAULT.to_syscall_ret();
+        return Status::Fault.to_syscall_ret();
     }
     reaped as i64
 }
@@ -1159,7 +1159,7 @@ pub fn sys_waitpid(child_tid: u64, status_ptr: u64) -> i64 {
 /// sleep is also bounded to 10 ms, the in-kernel personality's bound, against
 /// a wake that misses it.
 pub fn sys_domain_wait(child: u64, status_ptr: u64, timeout_ns: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     let deadline = azos_drv_sys::timebase::now().saturating_add(azos_abi::time::ns_to_ticks_ceil(
         timeout_ns,
         azos_drv_sys::timebase::TIMER_FREQ,
@@ -1173,9 +1173,9 @@ pub fn sys_domain_wait(child: u64, status_ptr: u64, timeout_ns: u64) -> i64 {
         let now = azos_drv_sys::timebase::now();
         let again = r == -1 && timeout_ns != 0 && now < deadline;
         let r = if again && child == 0 && !azos_sched::scheduler::has_reapable_child(me) {
-            Errno::ECHILD.to_syscall_ret()
+            Status::NotChild.to_syscall_ret()
         } else if again && crate::ushell::stop_requested() {
-            Errno::EINTR.to_syscall_ret()
+            Status::Interrupted.to_syscall_ret()
         } else {
             r
         };
@@ -1188,11 +1188,11 @@ pub fn sys_domain_wait(child: u64, status_ptr: u64, timeout_ns: u64) -> i64 {
 }
 
 /// `DOMAIN_EXIT_STATS`: a0 = an `EXIT_STAT_*` selector. Returns that
-/// exit-path counter (`azos_sched::exit_stat`), or `-EINVAL`.
+/// exit-path counter (`azos_sched::exit_stat`), or `Invalid`.
 pub fn sys_exit_stats(which: u64) -> i64 {
     match azos_sched::exit_stat(which) {
         Some(n) => n as i64,
-        None => azos_abi::error::Errno::EINVAL.to_syscall_ret(),
+        None => azos_abi::error::Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -1216,11 +1216,11 @@ pub fn sys_exit_stats(which: u64) -> i64 {
 /// call has already decided to take it, and two harts polling the same parent
 /// would both pass validation and race to consume one notice. The write is
 /// therefore attempted and its failure REPORTED, rather than silently
-/// swallowed: `EFAULT` tells the caller the child was reaped and the code was
+/// swallowed: `Fault` tells the caller the child was reaped and the code was
 /// lost, which is recoverable knowledge. A `-1` would have said "no child
 /// finished", which is a lie the caller cannot detect.
 pub fn sys_wait_status(status_ptr: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     let me = azos_sched::current_proc_tid(); // The process's children
     let (child_tid, code) = match azos_sched::take_exit_note(me) {
         Some(v) => v,
@@ -1232,7 +1232,7 @@ pub fn sys_wait_status(status_ptr: u64) -> i64 {
         return child_tid as i64;
     }
     if azos_sched::UserPtr::<i32>::new(status_ptr).write(&code.to_le()).is_err() {
-        return Errno::EFAULT.to_syscall_ret();
+        return Status::Fault.to_syscall_ret();
     }
     child_tid as i64
 }
@@ -1243,7 +1243,7 @@ pub fn sys_wait_status(status_ptr: u64) -> i64 {
 // whitelist of user images: an image whose SHA-256
 // no profile is bound to is not started on any path. The autorun loader and the
 // shell refuse it in the kernel; `SYS_SPAWN_EX` and the Linux `execve` refuse it
-// for ring 3, with `EACCES`.
+// for ring 3, with `Denied`.
 
 /// `SAFETY_EXEC_REFUSED` action code for an image no profile is bound to that
 /// ring 3 asked to start (`SYS_SPAWN_EX`, the Linux `execve`). The autorun
@@ -1502,18 +1502,18 @@ pub fn time_warrant_recording(tid: u32, cap_raw: u32) -> Result<(), azos_ipc::ca
 }
 
 fn errno_for_file_err(e: azos_ipc::cap::CapError) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::CapError;
     // Every typed refusal in this file reaches the recorder here — the one
     // choke point all twelve of these functions share. `Contained` is filtered
     // inside `note_typed_denial`, not here.
     note_typed_denial(azos_abi::cap::ty::FILE, e);
     match e {
-        CapError::Stale | CapError::Revoked => Errno::ECAPSTALE.to_syscall_ret(),
-        CapError::WrongKind => Errno::ECAPKIND.to_syscall_ret(),
-        CapError::MissingPerms => Errno::ECAPPERMS.to_syscall_ret(),
-        CapError::Contained => Errno::EAGAIN.to_syscall_ret(),
-        CapError::NoSpace => Errno::EMFILE.to_syscall_ret(),
+        CapError::Stale | CapError::Revoked => Status::CapStale.to_syscall_ret(),
+        CapError::WrongKind => Status::CapKind.to_syscall_ret(),
+        CapError::MissingPerms => Status::CapPerms.to_syscall_ret(),
+        CapError::Contained => Status::Again.to_syscall_ret(),
+        CapError::NoSpace => Status::TableFull.to_syscall_ret(),
     }
 }
 
@@ -1522,16 +1522,16 @@ fn errno_for_file_err(e: azos_ipc::cap::CapError) -> i64 {
 /// beneath the directory's root ([`FileOps::open_at`] joins them and refuses
 /// every escape) and mints a `Cap<File>` naming the descriptor into the
 /// caller's own table. Returns the raw handle, `-1` if the open fails,
-/// `-EINVAL` for access mode 3, `-EMFILE` if the cap table is full, the
-/// directory's capability error (`-ECAPKIND` for a handle that is not a
-/// directory), `-ECAPPERMS` when the flags change the tree and no held tree
+/// `Invalid` for access mode 3, `TableFull` if the cap table is full, the
+/// directory's capability error (`CapKind` for a handle that is not a
+/// directory), `CapPerms` when the flags change the tree and no held tree
 /// with `WRITE` covers the result ([`write_tree_covers_open`]).
 pub fn sys_file_openat_typed(dir_raw: u64, rel_ptr: u64, flags: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
 
     let perms = match file_perms_for_flags(flags) {
         Some(p) => p,
-        None => return Errno::EINVAL.to_syscall_ret(),
+        None => return Status::Invalid.to_syscall_ret(),
     };
     let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
     // `READ` names the directory: the right to look names up beneath it.
@@ -1611,7 +1611,7 @@ fn held_tree_for(
 /// The root path of the directory capability `cap_raw`, written to `root`:
 /// a tree `Cap<File>` holding `need`, checked for `op` (its op mask names
 /// the op's class). A `Cap<File>` that names a descriptor is not a directory
-/// (`-ECAPKIND`), as a tree is not a descriptor ([`file_fd_for`]).
+/// (`CapKind`), as a tree is not a descriptor ([`file_fd_for`]).
 fn dir_root_for(
     cap_raw: u64,
     need: azos_abi::cap::CapPerms,
@@ -1619,18 +1619,18 @@ fn dir_root_for(
     root: &mut [u8; azos_ipc::file_cap::TREE_PATH_MAX],
 ) -> Result<usize, i64> {
     use azos_abi::cap::CapHandle;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::File, Cap};
 
     let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_task_tid();
     match azos_ipc::cap_store::with_table(tid, |t| t.get_op(cap, need, op)) {
         Some(Ok(res)) if azos_ipc::file_cap::is_tree_resource(res) => {
-            azos_ipc::file_cap::tree_path(res, root).ok_or_else(|| Errno::ECAPSTALE.to_syscall_ret())
+            azos_ipc::file_cap::tree_path(res, root).ok_or_else(|| Status::CapStale.to_syscall_ret())
         }
         Some(Ok(_)) => Err(errno_for_file_err(azos_ipc::cap::CapError::WrongKind)),
         Some(Err(e)) => Err(errno_for_file_err(e)),
-        None => Err(Errno::EINVAL.to_syscall_ret()),
+        None => Err(Status::Invalid.to_syscall_ret()),
     }
 }
 
@@ -1648,7 +1648,7 @@ fn open_beneath(root: &[u8], rel: &[u8], flags: u64, perms: azos_abi::cap::CapPe
 /// Mint the `Cap<File>` naming descriptor `fd`, just opened by the caller, or
 /// close it again. The second half of an open ([`open_beneath`]).
 fn grant_opened_file(fd: i64, perms: azos_abi::cap::CapPerms) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::targets::File;
     let tid = azos_sched::current_task_tid();
     // a file the task opened itself is giftable (DELEGATE), like a socket.
@@ -1659,7 +1659,7 @@ fn grant_opened_file(fd: i64, perms: azos_abi::cap::CapPerms) -> i64 {
             // of the task's `MAX_FDS_PER_TASK` slots until it exited. Nothing
             // names it yet, so the plain close is the right one.
             if let Some(o) = file_ops() { let _ = o.close(fd as i32); }
-            Errno::EMFILE.to_syscall_ret()
+            Status::TableFull.to_syscall_ret()
         }
     }
 }
@@ -1671,16 +1671,16 @@ fn grant_opened_file(fd: i64, perms: azos_abi::cap::CapPerms) -> i64 {
 /// as an open through a handle the task does not hold would be. Ring 3 only.
 #[cfg(feature = "linux-abi")]
 pub(crate) fn file_open_typed_kpath(path: &[u8], flags: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     let perms = match file_perms_for_flags(flags) {
         Some(p) => p,
-        None => return Errno::EINVAL.to_syscall_ret(),
+        None => return Status::Invalid.to_syscall_ret(),
     };
     if azos_sched::current_user_pt() == 0 {
         return -1;
     }
     if !azos_ipc::file_cap::path_is_plain(path) {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let need = if open_changes_tree(flags) {
         azos_abi::cap::CapPerms::RW
@@ -1697,7 +1697,7 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: u64) -> i64 {
     };
     let Some(root_len) = root_len else {
         record_cap_denial(ty::FILE, 0, true);
-        return Errno::EACCES.to_syscall_ret();
+        return Status::Denied.to_syscall_ret();
     };
     // The tree covers the path strictly: what is left after the root's
     // components is a plain relative name.
@@ -1725,7 +1725,7 @@ pub(crate) struct KpathRoot {
 #[cfg(feature = "linux-abi")]
 impl KpathRoot {
     pub(crate) fn covering(path: &[u8], op: u16) -> Result<Self, i64> {
-        use azos_abi::error::Errno;
+        use azos_abi::error::Status;
         let mut root = Self { buf: [0u8; azos_ipc::file_cap::TREE_PATH_MAX], len: 0 };
         if cfg!(feature = "linux-path-unfloored-canary") {
             root.buf[..1].copy_from_slice(azos_common::path::ROOT_DIR);
@@ -1736,7 +1736,7 @@ impl KpathRoot {
             return Err(-1);
         }
         if !azos_ipc::file_cap::path_is_plain(path) {
-            return Err(Errno::EINVAL.to_syscall_ret());
+            return Err(Status::Invalid.to_syscall_ret());
         }
         let len = match held_tree_for(path, false, azos_abi::cap::CapPerms::READ, op) {
             Some(Ok(res)) => azos_ipc::file_cap::tree_path(res, &mut root.buf),
@@ -1750,7 +1750,7 @@ impl KpathRoot {
             }
             None => {
                 record_cap_denial(ty::FILE, 0, true);
-                Err(Errno::EACCES.to_syscall_ret())
+                Err(Status::Denied.to_syscall_ret())
             }
         }
     }
@@ -1805,7 +1805,7 @@ pub(crate) fn file_desc_of(cap_raw: u64) -> Result<u64, i64> {
 /// discharges an `OP_MASK` caveat of the capability.
 pub(crate) fn file_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result<u64, i64> {
     use azos_abi::cap::CapHandle;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::File, Cap};
 
     let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
@@ -1819,7 +1819,7 @@ pub(crate) fn file_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) 
         }
         Some(Ok(fd)) => Ok(fd as u64),
         Some(Err(e)) => Err(errno_for_file_err(e)),
-        None => Err(Errno::EINVAL.to_syscall_ret()),
+        None => Err(Status::Invalid.to_syscall_ret()),
     }
 }
 
@@ -1874,13 +1874,13 @@ pub(crate) fn file_read_typed_kbuf(cap_raw: u64, dst: &mut [u8]) -> i64 {
 /// A handle whose kind bits name nothing, or name `Null`, goes down the File
 /// arm on purpose: `get` calls it stale, which is the answer every other typed
 /// call gives a forged handle, and the refusal is recorded. A real kind with no
-/// close here is refused with `ECAPKIND` and not recorded — the caller holds
+/// close here is refused with `CapKind` and not recorded — the caller holds
 /// that capability; it asked for an operation the kind does not have. An
 /// `Endpoint` closes by [`close_endpoint`]: its slot is deleted, and the last
 /// serving (`READ`) grant also ends the role.
 pub fn sys_close_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_abi::invoke::CLASS_CTL;
     use azos_ipc::cap::{targets::{File, Socket}, Cap};
 
@@ -1901,7 +1901,7 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
             }) {
                 Some(Ok(fd)) => fd,
                 Some(Err(e)) => return errno_for_file_err(e),
-                None => return Errno::EINVAL.to_syscall_ret(),
+                None => return Status::Invalid.to_syscall_ret(),
             };
             match file_ops() { Some(o) => o.close(fd as i32), None => -1 }
         }
@@ -1915,7 +1915,7 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
             }) {
                 Some(Ok(fd)) => fd,
                 Some(Err(e)) => return errno_for_socket_err(e),
-                None => return Errno::EINVAL.to_syscall_ret(),
+                None => return Status::Invalid.to_syscall_ret(),
             };
             // The handle is released either way; the SOCKET is closed only
             // if it is the caller's. A `Cap<Socket>` holds a bare socket index
@@ -1937,17 +1937,17 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
         // A port range: revoked, and the ports its threads opened close.
         Some(ty::IOPORT) => crate::ioport::ioport_close(raw),
         Some(kind) => {
-            // A kind with no close here is `ECAPKIND` for a handle the caller
+            // A kind with no close here is `CapKind` for a handle the caller
             // holds, but a handle that names no live slot is stale whatever
             // kind it claims: the same answer every other typed call gives a
             // forged handle, and the refusal is recorded.
             let tid = azos_sched::current_task_tid();
             let live = azos_ipc::cap_store::read_table(tid, |t| t.peek_raw(raw).is_some()).unwrap_or(false);
             if live {
-                Errno::ECAPKIND.to_syscall_ret()
+                Status::CapKind.to_syscall_ret()
             } else {
                 note_typed_denial(kind, azos_ipc::cap::CapError::Stale);
-                Errno::ECAPSTALE.to_syscall_ret()
+                Status::CapStale.to_syscall_ret()
             }
         }
     }
@@ -1979,7 +1979,7 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
 /// Serving is stamped on one thread (the image's main one): a close from
 /// another thread of the image releases the slot and leaves the role.
 fn close_endpoint(raw: azos_abi::cap::CapHandle) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     let tid = azos_sched::current_task_tid();
     // The slot is read, and removed, under the one table lock; the endpoint
     // pool is touched after it (`endpoint_create_cap`: never under a table
@@ -1994,7 +1994,7 @@ fn close_endpoint(raw: azos_abi::cap::CapHandle) -> i64 {
         }
         None => {
             note_typed_denial(ty::ENDPOINT, azos_ipc::cap::CapError::Stale);
-            Errno::ECAPSTALE.to_syscall_ret()
+            Status::CapStale.to_syscall_ret()
         }
     }
 }
@@ -2044,7 +2044,7 @@ pub fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
         // (advances the offset, or for a socket takes the bytes off the
         // wire); discovering the destination is bad only after the read
         // succeeded would lose those bytes for good, with the caller told
-        // `-EFAULT` and no way to get the data back.
+        // `Fault` and no way to get the data back.
         if !azos_sched::user_range_prepare_write(buf as usize, chunk) {
             return -1;
         }
@@ -2160,19 +2160,19 @@ use azos_abi::syscall_nr::PATH_MAX_BYTES;
 
 /// Copy a NUL-terminated name from a user pointer into `dst`, returning the
 /// name slice, so a malformed/kernel pointer can't
-/// drive the FS code via raw `cstr_to_bytes`. `-ENAMETOOLONG` for readable
-/// bytes with no NUL within `dst`, `-EFAULT` for a name the caller cannot
+/// drive the FS code via raw `cstr_to_bytes`. `NameTooLong` for readable
+/// bytes with no NUL within `dst`, `Fault` for a name the caller cannot
 /// read. Every caller joins the name beneath a directory (`join_beneath`),
 /// which gives the check and the filesystem one spelling.
 fn copy_path_from_user<'a>(dst: &'a mut [u8], path_ptr: u64) -> Result<&'a [u8], i64> {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     if azos_sched::current_user_pt() != 0 {
         match azos_sched::UserCStr::new(path_ptr).read_into(dst) {
             Ok(len) => Ok(&dst[..len]),
             Err(_) if azos_sched::UserSlice::<u8>::new(path_ptr, dst.len()).read_into(dst).is_ok() => {
-                Err(Errno::ENAMETOOLONG.to_syscall_ret())
+                Err(Status::NameTooLong.to_syscall_ret())
             }
-            Err(_) => Err(Errno::EFAULT.to_syscall_ret()),
+            Err(_) => Err(Status::Fault.to_syscall_ret()),
         }
     } else {
         Ok(unsafe { cstr_to_bytes(path_ptr as *const u8) })
@@ -2190,34 +2190,34 @@ fn copy_path_from_user<'a>(dst: &'a mut [u8], path_ptr: u64) -> Result<&'a [u8],
 /// the file itself).
 ///
 /// Asked after the path is copied and before the filesystem sees it, so a
-/// refusal says nothing about whether the path exists. `-EINVAL` for a path
+/// refusal says nothing about whether the path exists. `Invalid` for a path
 /// that is relative or has a `.`/`..` component (the check does not resolve
-/// them, so it does not accept them); `-EACCES` (recorded, as `cap_check`
+/// them, so it does not accept them); `Denied` (recorded, as `cap_check`
 /// records) for no covering capability; the capability refusal (recorded) for
-/// a covering tree whose caveats refuse `op`; `-EAGAIN` for a holder while
+/// a covering tree whose caveats refuse `op`; `Again` for a holder while
 /// degraded mode is armed — a WRITE through a capability, contained as the
 /// others are. Kernel tasks pass, as they pass `cap_check`.
 fn fs_tree_gate(path: &[u8], strict: bool, op: u16) -> Result<(), i64> {
     use azos_abi::cap::CapPerms;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     if azos_sched::current_user_pt() == 0 {
         return Ok(());
     }
     if !azos_ipc::file_cap::path_is_plain(path) {
-        return Err(Errno::EINVAL.to_syscall_ret());
+        return Err(Status::Invalid.to_syscall_ret());
     }
     match held_tree_for(path, strict, CapPerms::WRITE, op) {
         Some(Ok(_)) => {}
-        // A holder while degraded mode is armed is contained (`-EAGAIN`, not
+        // A holder while degraded mode is armed is contained (`Again`, not
         // recorded); a caveat that refuses `op` is that refusal, recorded.
         Some(Err(e)) => return Err(errno_for_file_err(e)),
         None => {
             record_cap_denial(ty::FILE, 0, true);
-            return Err(Errno::EACCES.to_syscall_ret());
+            return Err(Status::Denied.to_syscall_ret());
         }
     }
     if untyped_write_contained() {
-        return Err(Errno::EAGAIN.to_syscall_ret());
+        return Err(Status::Again.to_syscall_ret());
     }
     Ok(())
 }
@@ -2226,11 +2226,11 @@ fn fs_tree_gate(path: &[u8], strict: bool, op: u16) -> Result<(), i64> {
 /// joined into `out`: what every `*at` op acts on. `READ` on the directory
 /// (checked under `op`, so its op mask is the op's class) names beneath it.
 /// The name stays beneath (`join_beneath`, `RESOLVE_BENEATH`): an absolute
-/// name, or a `..` that climbs above the directory, is `-EINVAL` before the
+/// name, or a `..` that climbs above the directory, is `Invalid` before the
 /// filesystem sees anything. An `entry` (the name an op creates, removes,
-/// renames or truncates) whose last component is `.` or `..` is `-EINVAL`
+/// renames or truncates) whose last component is `.` or `..` is `Invalid`
 /// too: it names a directory by the way to it, not an entry of one.
-/// `-EFAULT` for a name the caller cannot read, `-ENAMETOOLONG` for one
+/// `Fault` for a name the caller cannot read, `NameTooLong` for one
 /// longer than the copy.
 fn name_beneath(
     dir_raw: u64,
@@ -2262,26 +2262,26 @@ fn name_in_root(
     out: &mut [u8; azos_common::path::MAX_PATH],
     root: &mut [u8; azos_ipc::file_cap::TREE_PATH_MAX],
 ) -> Result<(usize, usize), i64> {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     let root_len = dir_root_for(dir_raw, azos_abi::cap::CapPerms::READ, op, root)?;
     if name_ptr == 0 {
-        return Err(Errno::EFAULT.to_syscall_ret());
+        return Err(Status::Fault.to_syscall_ret());
     }
     let mut buf = [0u8; PATH_MAX_BYTES];
     let name = copy_path_from_user(&mut buf, name_ptr)?;
     if entry && matches!(name.split(|&b| b == b'/').filter(|c| !c.is_empty()).last(), Some(b".") | Some(b"..")) {
-        return Err(Errno::EINVAL.to_syscall_ret());
+        return Err(Status::Invalid.to_syscall_ret());
     }
     match azos_common::path::join_beneath(&root[..root_len], name, out) {
         Ok(n) => Ok((n, root_len)),
-        Err(azos_common::path::JoinError::TooLong) => Err(Errno::ENAMETOOLONG.to_syscall_ret()),
-        Err(azos_common::path::JoinError::Invalid) => Err(Errno::EINVAL.to_syscall_ret()),
+        Err(azos_common::path::JoinError::TooLong) => Err(Status::NameTooLong.to_syscall_ret()),
+        Err(azos_common::path::JoinError::Invalid) => Err(Status::Invalid.to_syscall_ret()),
     }
 }
 
-/// The filesystem behind the seam, or `-ENOSYS` when none is installed.
+/// The filesystem behind the seam, or `Unsupported` when none is installed.
 fn fs_or_nosys() -> Result<&'static dyn crate::file_ops::FileOps, i64> {
-    file_ops().ok_or_else(|| azos_abi::error::Errno::ENOSYS.to_syscall_ret())
+    file_ops().ok_or_else(|| azos_abi::error::Status::Unsupported.to_syscall_ret())
 }
 
 /// A `*at` op that changes the tree: the name beneath the directory, the
@@ -2302,11 +2302,11 @@ pub fn sys_mkdirat(dir_raw: u64, name_ptr: u64) -> i64 {
 }
 
 /// `NODE_UNLINKAT`: remove the entry `name` beneath `dir`; with
-/// `UNLINK_DIR`, the empty directory (`-ENOTEMPTY` otherwise).
+/// `UNLINK_DIR`, the empty directory (`NotEmpty` otherwise).
 pub fn sys_unlinkat(dir_raw: u64, name_ptr: u64, flags: u64) -> i64 {
     use azos_abi::invoke::{NODE_UNLINKAT, UNLINK_DIR};
     if flags & !UNLINK_DIR != 0 {
-        return azos_abi::error::Errno::EINVAL.to_syscall_ret();
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
     }
     mutate_at(dir_raw, NODE_UNLINKAT, name_ptr, true, |o, r, p| if flags & UNLINK_DIR != 0 { o.rmdir(r, p) } else { o.unlink(r, p) })
 }
@@ -2340,13 +2340,13 @@ pub fn sys_truncateat(dir_raw: u64, name_ptr: u64, len: u64) -> i64 {
 /// A buffer shorter than the record is refused rather than written short: a
 /// name truncated in silence is a filename the caller then acts on.
 pub fn sys_readdirat(dir_raw: u64, name_ptr: u64, index: u64, name_out: u64, name_len: u64) -> Result<Option<(u32, bool, bool)>, i64> {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_abi::syscall_nr::READDIR_NAME_BYTES;
     if name_len < READDIR_NAME_BYTES as u64 || index > u32::MAX as u64 {
-        return Err(Errno::EINVAL.to_syscall_ret());
+        return Err(Status::Invalid.to_syscall_ret());
     }
     if name_out == 0 {
-        return Err(Errno::EFAULT.to_syscall_ret());
+        return Err(Status::Fault.to_syscall_ret());
     }
     let mut path = [0u8; azos_common::path::MAX_PATH];
     let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
@@ -2359,7 +2359,7 @@ pub fn sys_readdirat(dir_raw: u64, name_ptr: u64, index: u64, name_out: u64, nam
     let mut rec = [0u8; READDIR_NAME_BYTES];
     rec[..len].copy_from_slice(&name[..len]);
     if azos_sched::current_user_pt() != 0 {
-        azos_sched::UserSlice::<u8>::new(name_out, READDIR_NAME_BYTES).write_from(&rec).map_err(|_| Errno::EFAULT.to_syscall_ret())?;
+        azos_sched::UserSlice::<u8>::new(name_out, READDIR_NAME_BYTES).write_from(&rec).map_err(|_| Status::Fault.to_syscall_ret())?;
     } else {
         unsafe { core::ptr::copy_nonoverlapping(rec.as_ptr(), name_out as *mut u8, READDIR_NAME_BYTES); }
     }
@@ -2372,7 +2372,7 @@ fn record_to_caller(ptr: u64, bytes: &[u8]) -> Result<(), i64> {
     if azos_sched::current_user_pt() != 0 {
         azos_sched::UserSlice::<u8>::new(ptr, bytes.len())
             .write_from(bytes)
-            .map_err(|_| azos_abi::error::Errno::EFAULT.to_syscall_ret())
+            .map_err(|_| azos_abi::error::Status::Fault.to_syscall_ret())
     } else {
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()); }
         Ok(())
@@ -2381,12 +2381,12 @@ fn record_to_caller(ptr: u64, bytes: &[u8]) -> Result<(), i64> {
 
 /// `NODE_STATAT`: the record of `name` beneath `dir` (`.` the directory
 /// itself) into `out`, at least `STAT_BYTES` long: the layout `STAT_BYTES`
-/// documents. `0`, `-ENOENT` for no such entry, `-EFAULT` for a buffer the
+/// documents. `0`, `NotFound` for no such entry, `Fault` for a buffer the
 /// caller cannot write. No write authority: it reports what an open would
 /// find.
 pub fn sys_statat(dir_raw: u64, name_ptr: u64, out: u64) -> i64 {
     use azos_abi::syscall_nr::STAT_BYTES;
-    if out == 0 { return azos_abi::error::Errno::EFAULT.to_syscall_ret(); }
+    if out == 0 { return azos_abi::error::Status::Fault.to_syscall_ret(); }
     let mut path = [0u8; azos_common::path::MAX_PATH];
     let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
     let (n, root_len) = match name_in_root(dir_raw, azos_abi::invoke::NODE_STATAT, name_ptr, false, &mut path, &mut root) { Ok(r) => r, Err(e) => return e };
@@ -2397,12 +2397,12 @@ pub fn sys_statat(dir_raw: u64, name_ptr: u64, out: u64) -> i64 {
 
 /// `NODE_STATFS`: capacity and free space of the filesystem `name` beneath
 /// `dir` is on, into `out` of `out_len` bytes (at least `STATFS_BYTES`; a
-/// shorter one is `-EINVAL` and nothing is written).
+/// shorter one is `Invalid` and nothing is written).
 pub fn sys_statfsat(dir_raw: u64, name_ptr: u64, out: u64, out_len: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_abi::syscall_nr::STATFS_BYTES;
-    if out_len < STATFS_BYTES as u64 { return Errno::EINVAL.to_syscall_ret(); }
-    if out == 0 { return Errno::EFAULT.to_syscall_ret(); }
+    if out_len < STATFS_BYTES as u64 { return Status::Invalid.to_syscall_ret(); }
+    if out == 0 { return Status::Fault.to_syscall_ret(); }
     let mut path = [0u8; azos_common::path::MAX_PATH];
     let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
     let (n, root_len) = match name_in_root(dir_raw, azos_abi::invoke::NODE_STATFS, name_ptr, false, &mut path, &mut root) { Ok(r) => r, Err(e) => return e };
@@ -2430,9 +2430,9 @@ pub fn sys_fsync_typed(cap_raw: u64) -> i64 {
 /// `NODE_SEEK`: reposition the descriptor a `Cap<File>` names (any permission).
 /// The new offset or a negative errno.
 pub fn sys_file_seek_typed(cap_raw: u64, offset: i64, whence: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     if whence > 2 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     match file_fd_for(cap_raw, azos_abi::cap::CapPerms::NONE, azos_abi::invoke::NODE_SEEK) {
         Ok(fd) => match file_ops() {
@@ -2460,11 +2460,11 @@ pub fn sys_meminfo() -> i64 {
 /// to know whether a number means what its label says.
 pub fn sys_taskinfo(out_ptr: u64, out_len: u64) -> i64 {
     azos_sched::swcensus::dump_window();
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_abi::syscall_nr::TASKINFO_BYTES;
 
     if out_ptr == 0 || (out_len as usize) < TASKINFO_BYTES {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
 
     let tid = azos_sched::current_task_tid();
@@ -2485,7 +2485,7 @@ pub fn sys_taskinfo(out_ptr: u64, out_len: u64) -> i64 {
     // directly.
     if azos_sched::current_user_pt() != 0 {
         if azos_sched::UserPtr::<[u8; TASKINFO_BYTES]>::new(out_ptr).write(&blob).is_err() {
-            return Errno::EFAULT.to_syscall_ret();
+            return Status::Fault.to_syscall_ret();
         }
     } else {
         unsafe {
@@ -2868,7 +2868,7 @@ pub fn sys_bind(fd: u64, addr_ptr: u64, addrlen: u64) -> i64 {
 
 /// NODE_CONNECT: a0=fd, a1=sockaddr_ptr, a2=addrlen.
 ///
-/// `-1` for a socket the caller does not own; `-EAGAIN` while degraded mode is
+/// `-1` for a socket the caller does not own; `Again` while degraded mode is
 /// contained, as `SYS_CONNECT_TYPED` answers — choosing where a socket talks
 /// to is a write to it.
 pub fn sys_connect_syscall(fd: u64, addr_ptr: u64, addrlen: u64) -> i64 {
@@ -2926,7 +2926,7 @@ pub fn sys_connect_syscall(fd: u64, addr_ptr: u64, addrlen: u64) -> i64 {
 /// call. The machinery below already supported it — `udp::sendto` has taken
 /// `dst_ip` and `dst_port` all along — and this layer threw it away.
 ///
-/// `-EAGAIN` while degraded mode is contained, with or without an address —
+/// `Again` while degraded mode is contained, with or without an address —
 /// the same refusal `NODE_SEND` gives, checked before either copy.
 pub fn sys_sendto_syscall(fd: u64, buf_ptr: u64, len: u64, addr_ptr: u64) -> i64 {
     if !socket_access_ok(fd) { return -1; }
@@ -2974,7 +2974,7 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
         // both destinations validated BEFORE the destructive
         // `socket_recvfrom` — it takes the datagram off the socket's queue,
         // so discovering `buf_ptr` or `addr_ptr` is bad only afterwards
-        // would drop the datagram for good with the caller told `-EFAULT`.
+        // would drop the datagram for good with the caller told `Fault`.
         if !azos_sched::user_range_prepare_write(buf_ptr as usize, count)
             || !azos_sched::user_range_prepare_write(addr_ptr as usize, 16)
         {
@@ -3011,7 +3011,7 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
 
 /// NODE_SEND: a0=fd, a1=buf_ptr, a2=len, a3=flags (ignored).
 ///
-/// `-1` for a socket the caller does not own or an empty buffer; `-EAGAIN`
+/// `-1` for a socket the caller does not own or an empty buffer; `Again`
 /// while degraded mode is contained, as `NODE_SEND` answers.
 pub fn sys_send_syscall(fd: u64, buf_ptr: u64, len: u64, _flags: u64) -> i64 {
     // Ownership gate: this is the byte-injection half of the finding — an
@@ -3075,11 +3075,11 @@ pub fn sys_recv_syscall(fd: u64, buf_ptr: u64, len: u64, _flags: u64) -> i64 {
 }
 
 /// What a receive on a TCP socket answers once the connection has ended and
-/// nothing is left to read: `-EEOF`, the end of the stream, where every other
+/// nothing is left to read: `Eof`, the end of the stream, where every other
 /// refusal stays a bare `-1`. The `std` port reads the difference; a caller
 /// that only tests for a negative result sees no change.
 fn end_of_stream() -> i64 {
-    azos_abi::error::Errno::EEOF.to_syscall_ret()
+    azos_abi::error::Status::Eof.to_syscall_ret()
 }
 
 /// [`sys_recv_syscall`]'s copy, in a frame of its own so that the bounce
@@ -3115,28 +3115,28 @@ fn recv_bounced(fd: u64, buf_ptr: u64, count: usize) -> i64 {
 // ── Cap<Socket> typed handlers (567-570) ─────────────────────────────────────
 
 fn errno_for_socket_err(e: azos_ipc::cap::CapError) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::CapError;
     // Every typed refusal in this file reaches the recorder here — the one
     // choke point all twelve of these functions share. `Contained` is filtered
     // inside `note_typed_denial`, not here.
     note_typed_denial(azos_abi::cap::ty::SOCKET, e);
     match e {
-        CapError::Stale | CapError::Revoked => Errno::ECAPSTALE.to_syscall_ret(),
-        CapError::WrongKind => Errno::ECAPKIND.to_syscall_ret(),
-        CapError::MissingPerms => Errno::ECAPPERMS.to_syscall_ret(),
-        CapError::Contained => Errno::EAGAIN.to_syscall_ret(),
-        CapError::NoSpace => Errno::EMFILE.to_syscall_ret(),
+        CapError::Stale | CapError::Revoked => Status::CapStale.to_syscall_ret(),
+        CapError::WrongKind => Status::CapKind.to_syscall_ret(),
+        CapError::MissingPerms => Status::CapPerms.to_syscall_ret(),
+        CapError::Contained => Status::Again.to_syscall_ret(),
+        CapError::NoSpace => Status::TableFull.to_syscall_ret(),
     }
 }
 
 /// `DOMAIN_SOCKET`: a0=domain, a1=type, a2=proto. Creates a socket
 /// like [`sys_socket`] and mints a `Cap<Socket>` with `READ | WRITE` naming it
 /// into the caller's own table. Returns the raw handle, `-1` if the socket
-/// could not be created, `-EMFILE` if the cap table is full.
+/// could not be created, `TableFull` if the cap table is full.
 pub fn sys_socket_typed(domain: u64, sock_type: u64, proto: u64) -> i64 {
     use azos_abi::cap::CapPerms;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::targets::Socket;
 
     let fd = sys_socket(domain, sock_type, proto);
@@ -3152,7 +3152,7 @@ pub fn sys_socket_typed(domain: u64, sock_type: u64, proto: u64) -> i64 {
             // Undo the create. A socket no capability names would hold one of
             // the task's `MAX_SOCKETS_PER_TASK` slots until it exited.
             socket_close(fd as i32);
-            Errno::EMFILE.to_syscall_ret()
+            Status::TableFull.to_syscall_ret()
         }
     }
 }
@@ -3169,7 +3169,7 @@ pub fn sys_socket_typed(domain: u64, sock_type: u64, proto: u64) -> i64 {
 /// discharges an `OP_MASK` caveat of the capability.
 fn socket_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result<u64, i64> {
     use azos_abi::cap::CapHandle;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::{targets::Socket, Cap};
 
     let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
@@ -3185,7 +3185,7 @@ fn socket_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result
     match resolved {
         Some(Ok(fd)) => Ok(fd as u64),
         Some(Err(e)) => Err(errno_for_socket_err(e)),
-        None => Err(Errno::EINVAL.to_syscall_ret()),
+        None => Err(Status::Invalid.to_syscall_ret()),
     }
 }
 
@@ -3218,7 +3218,7 @@ pub fn sys_bind_typed(cap_raw: u64, addr_ptr: u64, addrlen: u64) -> i64 {
 /// `NODE_LISTEN`: a0=cap. Requires `WRITE`: a listener takes a port, and the
 /// connections that arrive on it. The socket is the one `NODE_BIND` gave a
 /// port; the check of ownership is the untyped calls', and containment refuses
-/// with `-EAGAIN` as `NODE_CONNECT` does.
+/// with `Again` as `NODE_CONNECT` does.
 pub fn sys_listen_typed(cap_raw: u64) -> i64 {
     let fd = match socket_fd_for(cap_raw, azos_abi::cap::CapPerms::WRITE, azos_abi::invoke::NODE_LISTEN) {
         Ok(fd) => fd,
@@ -3237,12 +3237,12 @@ pub fn sys_listen_typed(cap_raw: u64) -> i64 {
 /// established connection and mints a `Cap<Socket>` for it, as
 /// [`sys_socket_typed`] does for a socket the task made: owned by the caller
 /// (the stamp every other socket call is gated on), `READ | WRITE | DELEGATE`.
-/// `-EAGAIN` when none is waiting, and while containment is armed (a new
-/// connection is a new write capability); `-EMFILE` when the table is full, the
+/// `Again` when none is waiting, and while containment is armed (a new
+/// connection is a new write capability); `TableFull` when the table is full, the
 /// connection then closed.
 pub fn sys_accept_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::CapPerms;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::targets::Socket;
 
     let fd = match socket_fd_for(cap_raw, CapPerms::READ, azos_abi::invoke::NODE_ACCEPT) {
@@ -3265,7 +3265,7 @@ pub fn sys_accept_typed(cap_raw: u64) -> i64 {
         Some(cap) => cap.raw().as_raw() as i64,
         None => {
             socket_close(conn);
-            Errno::EMFILE.to_syscall_ret()
+            Status::TableFull.to_syscall_ret()
         }
     }
 }
@@ -3304,15 +3304,15 @@ pub fn sys_recv_typed(cap_raw: u64, buf_ptr: u64, len: u64) -> i64 {
 /// Records nothing, unlike [`errno_for_socket_err`]: the caller holds the
 /// capability, and asked for a group or a socket the operation does not take.
 fn errno_for_mcast_err(e: azos_net::socket::McastError) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_net::socket::McastError;
     match e {
         McastError::BadGroup | McastError::NotUdp | McastError::NotJoined => {
-            Errno::EINVAL.to_syscall_ret()
+            Status::Invalid.to_syscall_ret()
         }
-        McastError::SocketFull => Errno::EQUOTA.to_syscall_ret(),
-        McastError::TableFull => Errno::ENOSPC.to_syscall_ret(),
-        McastError::BadSocket => Errno::EBADF.to_syscall_ret(),
+        McastError::SocketFull => Status::Quota.to_syscall_ret(),
+        McastError::TableFull => Status::NoSpace.to_syscall_ret(),
+        McastError::BadSocket => Status::BadHandle.to_syscall_ret(),
     }
 }
 
@@ -3344,7 +3344,7 @@ pub fn sys_mcast_join_typed(cap_raw: u64, group: u64) -> i64 {
         return -1;
     }
     let Some(g) = mcast_group_arg(group) else {
-        return azos_abi::error::Errno::EINVAL.to_syscall_ret();
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
     };
     match azos_net::socket::socket_mcast_join(fd as i32, &g) {
         Ok(()) => 0,
@@ -3366,7 +3366,7 @@ pub fn sys_mcast_leave_typed(cap_raw: u64, group: u64) -> i64 {
         return -1;
     }
     let Some(g) = mcast_group_arg(group) else {
-        return azos_abi::error::Errno::EINVAL.to_syscall_ret();
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
     };
     match azos_net::socket::socket_mcast_leave(fd as i32, &g) {
         Ok(()) => 0,
@@ -3394,7 +3394,7 @@ pub const MMAP_PROT_WRITE: u64 = 2;
 pub const MMAP_MAP_POPULATE: u64 = 0x8000;
 pub const MMAP_MAP_LOCKED: u64 = 0x2000;
 /// `flags` bit `sys_mmap` honours for a Linux task, Linux's value: place the
-/// mapping exactly at `addr`, or answer `-EEXIST` and leave everything as it
+/// mapping exactly at `addr`, or answer `Exists` and leave everything as it
 /// was. Never over another mapping. Plain `MAP_FIXED`, which replaces what
 /// the range holds, has no bit here: the personalities refuse it. A native
 /// task's is its module window's (`crate::module_window`). The ABI's one
@@ -3444,8 +3444,8 @@ fn request_may_grow() -> bool {
 ///     nothing in it); otherwise the mapping goes below the cursor, as
 ///     Linux falls back. A libc that grows its heap downward by hints (zig's
 ///     `PageAllocator`, BusyBox's) gets one contiguous run, one region record.
-///   - `MAP_FIXED_NOREPLACE` takes exactly that range or nothing: `-EINVAL`
-///     for an unaligned address, `-ENOMEM` outside the area, `-EEXIST` when
+///   - `MAP_FIXED_NOREPLACE` takes exactly that range or nothing: `Invalid`
+///     for an unaligned address, `NoMemory` outside the area, `Exists` when
 ///     the range reaches the cursor. Above the cursor a `PROT_NONE` mapping
 ///     leaves no record to tell it from a hole, so it is never presumed free.
 pub(crate) fn mmap_place(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<usize, i64> {
@@ -3500,7 +3500,7 @@ pub(crate) fn mmap_area_placed(start: usize) {
 
 /// The mmap area's placement: the second half of [`mmap_place`].
 fn place_in_area(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<usize, i64> {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     let page = azos_arch::PAGE_SIZE;
     let addr = if mmap_at_break() { 0 } else { addr };
     let (floor, ceiling) = azos_sched::user_mmap_area();
@@ -3516,12 +3516,12 @@ fn place_in_area(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<u
     if flags & MMAP_MAP_FIXED_NOREPLACE != 0 && !cfg!(feature = "mmap-noreplace-canary") {
         let s = addr as usize;
         if s & (page - 1) != 0 {
-            return Err(Errno::EINVAL.to_syscall_ret());
+            return Err(Status::Invalid.to_syscall_ret());
         }
         if s < floor || s.checked_add(span).is_none_or(|e| e > ceiling) {
-            return Err(Errno::ENOMEM.to_syscall_ret());
+            return Err(Status::NoMemory.to_syscall_ret());
         }
-        return if fits(s) && vacant(s) { Ok(s) } else { Err(Errno::EEXIST.to_syscall_ret()) };
+        return if fits(s) && vacant(s) { Ok(s) } else { Err(Status::Exists.to_syscall_ret()) };
     }
     if addr != 0 && !cfg!(feature = "mmap-hint-canary") {
         if let Some(s) = (addr as usize).checked_add(page - 1).map(|a| a & !(page - 1)) {
@@ -3599,7 +3599,7 @@ fn mmap_handed_out(va: usize) -> bool {
 /// a0=addr (hint, 0=any), a1=length, a2=prot, a3=flags, a4=fd (-1 anon), a5=offset.
 /// Placement: [`mmap_place`] (a native task's hint is not consulted).
 /// Returns mapped virtual address, `-EINVAL` for `PROT_EXEC`, a Linux task's
-/// `MAP_FIXED_NOREPLACE` refusal (`-EEXIST`, `-ENOMEM`, `-EINVAL`), or -1 on
+/// `MAP_FIXED_NOREPLACE` refusal (`Exists`, `NoMemory`, `Invalid`), or -1 on
 /// any other error.
 ///
 /// The range is reserved (a region record) and each
@@ -3617,7 +3617,7 @@ pub fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, _offset:
     // so the answer does not depend on the caller's break or page table: W^X
     // holds for ring 3 by construction, not by the flags a caller forgot.
     if prot & MMAP_PROT_EXEC != 0 {
-        return azos_abi::error::Errno::EINVAL.to_syscall_ret();
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
     }
     // Only support anonymous mappings (fd == -1 or fd == u64::MAX)
     if fd != u64::MAX && fd as i64 != -1 { return -1; }
@@ -3738,7 +3738,7 @@ fn mmap_unwind(user_pt: usize, base: usize, end: usize) {
 /// Linux personality's `mprotect` (no native number: it is the memory
 /// authority `SYS_MO_MAP` already grants).
 ///
-/// * `PROT_EXEC`: refused, `-EACCES` (W^X: no writable-then-executable path
+/// * `PROT_EXEC`: refused, `Denied` (W^X: no writable-then-executable path
 ///   exists for user pages), as is adding write to an executable page.
 /// * `PROT_NONE`: the pages are unmapped and freed (their contents are lost:
 ///   a divergence from Linux, which keeps them for a later `mprotect`).
@@ -3748,20 +3748,20 @@ fn mmap_unwind(user_pt: usize, base: usize, end: usize) {
 ///   mapping's, or an unmapped one), is mapped zeroed and charged.
 ///   Copy-on-write pages keep their sharing (`vmm::protect_user_range`).
 ///
-/// `-EINVAL` for a misaligned or empty range or unknown bits, `-ENOMEM` for a
+/// `Invalid` for a misaligned or empty range or unknown bits, `NoMemory` for a
 /// page past those or one the kernel owns (a physical range, a kernel
 /// mapping, a locked region). Nothing changes on a refusal.
 pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     let _mm = azos_sched::group::mm_lock();
     let page_size = azos_arch::PAGE_SIZE;
     if prot & !(MMAP_PROT_READ | MMAP_PROT_WRITE | MMAP_PROT_EXEC) != 0
         || addr as usize & (page_size - 1) != 0 || length == 0
     {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     if prot & MMAP_PROT_EXEC != 0 {
-        return Errno::EACCES.to_syscall_ret();
+        return Status::Denied.to_syscall_ret();
     }
     let Some(space) = azos_sched::current_aspace() else { return -1 };
     let user_pt = space.root();
@@ -3769,7 +3769,7 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
     let rounded = (length as usize).saturating_add(page_size - 1) & !(page_size - 1);
     let end = match start.checked_add(rounded) {
         Some(e) if start >= azos_mm::vmm::USER_GUARD_LIMIT && e <= azos_sched::user_mmap_area().1 => e,
-        _ => return Errno::ENOMEM.to_syscall_ret(),
+        _ => return Status::NoMemory.to_syscall_ret(),
     };
     // A file mapping keeps the permission it was made with: a shared one's
     // dirty record in the page cache is made from it (`crate::file_map`). A
@@ -3779,7 +3779,7 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
     if azos_mm::pager::has_whole(space, start, end)
         && !(cfg!(feature = "phys-grant-ends-by-owner-canary") && azos_mm::pager::has_phys(space, start, end))
     {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let none = prot & (MMAP_PROT_READ | MMAP_PROT_WRITE) == 0;
     let write = prot & MMAP_PROT_WRITE != 0;
@@ -3788,23 +3788,23 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
     let mut missing = 0u32;
     let mut va = start;
     while va < end {
-        if azos_mm::vmm::va_is_kernel_mapped(va) { return Errno::ENOMEM.to_syscall_ret(); }
+        if azos_mm::vmm::va_is_kernel_mapped(va) { return Status::NoMemory.to_syscall_ret(); }
         match azos_mm::vmm::user_page(user_pt, va) {
-            azos_mm::vmm::UserPage::Other => return Errno::ENOMEM.to_syscall_ret(),
+            azos_mm::vmm::UserPage::Other => return Status::NoMemory.to_syscall_ret(),
             azos_mm::vmm::UserPage::Leaf { exec: true } if write => {
-                return Errno::EACCES.to_syscall_ret();
+                return Status::Denied.to_syscall_ret();
             }
             // The vDSO and signal-trampoline frames are the
             // kernel's, one for every address space; never writable.
             azos_mm::vmm::UserPage::Leaf { .. }
                 if write && azos_mm::vmm::user_leaf_is_kernel_shared(user_pt, va) =>
             {
-                return Errno::EACCES.to_syscall_ret();
+                return Status::Denied.to_syscall_ret();
             }
             // A reserved page is not missing (it is charged and
             // committed on first touch); its region takes the new `prot`.
             azos_mm::vmm::UserPage::Missing if !none && !azos_mm::pager::contains(space, va) => {
-                if va >= brk && !mmap_handed_out(va) { return Errno::ENOMEM.to_syscall_ret(); }
+                if va >= brk && !mmap_handed_out(va) { return Status::NoMemory.to_syscall_ret(); }
                 missing += 1;
             }
             _ => {}
@@ -3819,7 +3819,7 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
         // sweep (as in `sys_munmap`); its uncommitted pages are discharged.
         let reserved = match azos_mm::pager::release_range(space, start, end) {
             Ok(n) => n as u32,
-            Err(_) => return Errno::ENOMEM.to_syscall_ret(),
+            Err(_) => return Status::NoMemory.to_syscall_ret(),
         };
         let freed = azos_mm::vmm::unmap_user_range_and_free(user_pt, start, end).saturating_add(reserved);
         azos_sched::mm_discharge(freed);
@@ -3833,10 +3833,10 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
     // Regions first. It is the step that can refuse for want of a
     // record, and a refusal here leaves everything as it was.
     if azos_mm::pager::protect_range(space, start, end, write).is_err() {
-        return Errno::ENOMEM.to_syscall_ret();
+        return Status::NoMemory.to_syscall_ret();
     }
     if missing != 0 {
-        if !azos_sched::mm_charge(missing) { return Errno::ENOMEM.to_syscall_ret(); }
+        if !azos_sched::mm_charge(missing) { return Status::NoMemory.to_syscall_ret(); }
         let flags = azos_arch_api::PagePerms {
             accessed: true, dirty: write, write,
             ..azos_arch_api::PagePerms::USER_RW
@@ -3867,7 +3867,7 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
                         w += page_size;
                     }
                     azos_sched::mm_discharge(left);
-                    return Errno::ENOMEM.to_syscall_ret();
+                    return Status::NoMemory.to_syscall_ret();
                 }
             }
             v += page_size;
@@ -3968,7 +3968,7 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     // so no fault can commit a page in it afterwards. The reserved pages
     // never committed were charged at mmap and come back here; the sweep
     // frees and counts the committed ones.
-    // A cut with no free record is refused with `-ENOMEM`, not the `-1` of
+    // A cut with no free record is refused with `NoMemory`, not the `-1` of
     // the refusals above: it is Linux's answer past its map count, and the
     // Linux personality passes an errno through (it turns `-1` into EINVAL).
     // The file mappings the range holds (a file region goes whole or not at
@@ -3982,16 +3982,16 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     if azos_mm::pager::has_obj(space, start, end)
         || (azos_mm::pager::has_phys(space, start, end) && !cfg!(feature = "phys-grant-ends-by-owner-canary"))
     {
-        return azos_abi::error::Errno::EINVAL.to_syscall_ret();
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
     }
     let mut files = [azos_mm::pager::FileRegion::NONE; crate::file_map::MUNMAP_FILES];
     let nfiles = match azos_mm::pager::file_regions_in(space, start, end, &mut files) {
         Ok(n) => n,
-        Err(_) => return azos_abi::error::Errno::ENOMEM.to_syscall_ret(),
+        Err(_) => return azos_abi::error::Status::NoMemory.to_syscall_ret(),
     };
     let reserved = match azos_mm::pager::release_range(space, start, end) {
         Ok(n) => n as u32,
-        Err(_) => return azos_abi::error::Errno::ENOMEM.to_syscall_ret(),
+        Err(_) => return azos_abi::error::Status::NoMemory.to_syscall_ret(),
     };
     let freed: u32 = azos_mm::vmm::unmap_user_range_and_free(user_pt, start, end)
         .saturating_add(reserved);
@@ -4054,8 +4054,8 @@ pub(crate) fn fork_regions_to_child(child: u32) -> bool {
 
 /// `SYS_CAP_INFO`: a0 = `CapKind` as u8, a1 = resource index.
 ///
-/// Returns the caller's own handle as a non-negative value, `-ENOENT` if it
-/// holds no such capability, `-EINVAL` for a kind byte that is not a
+/// Returns the caller's own handle as a non-negative value, `NotFound` if it
+/// holds no such capability, `Invalid` for a kind byte that is not a
 /// `CapKind`.
 ///
 /// # Three things this deliberately does not do
@@ -4073,17 +4073,17 @@ pub(crate) fn fork_regions_to_child(child: u32) -> bool {
 /// its authority was revoked when it was only suspended.
 ///
 /// `CapKind::from_raw` has no catch-all arm, so an unknown kind byte is
-/// `EINVAL` rather than aliasing onto a real kind — fail-closed at the ABI
+/// `Invalid` rather than aliasing onto a real kind — fail-closed at the ABI
 /// edge, which is the point of that match having stayed exhaustive.
 pub fn sys_cap_lookup(kind_raw: u64, resource: u64) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
 
     if kind_raw > u8::MAX as u64 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let kind = match CapType::from_raw(kind_raw as u8) {
         Some(k) => k,
-        None => return Errno::EINVAL.to_syscall_ret(),
+        None => return Status::Invalid.to_syscall_ret(),
     };
     // An endpoint the kernel hosts is asked for by interface and resource:
     // `resource = host_key << 32 | badge` (`azos_devif::key`, the badge the
@@ -4093,7 +4093,7 @@ pub fn sys_cap_lookup(kind_raw: u64, resource: u64) -> i64 {
         return cap_lookup_kernel_endpoint((resource >> 32) as u16, resource as u32);
     }
     if resource > u32::MAX as u64 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     // A `Shm` lookup may name a kernel-owned region by its key
     // (`SHM_INSPECT_*`, `SHM_INPUT_EVENTS`, `SHM_INPUT_FOCUS`, `SHM_CONSOLE_SCREEN`), since the
@@ -4109,9 +4109,9 @@ pub fn sys_cap_lookup(kind_raw: u64, resource: u64) -> i64 {
 /// interface with host key `key` that carries `badge`.
 #[inline(never)]
 fn cap_lookup_kernel_endpoint(key: u16, badge: u32) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     if key == 0 || (key as u64) >= azos_ipc::endpoint::KERNEL_HOST_KEYS as u64 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let found = azos_ipc::cap_store::read_own_table(|t| {
         t.lookup_where(azos_abi::cap::ty::ENDPOINT, |r, b, _| {
@@ -4120,8 +4120,8 @@ fn cap_lookup_kernel_endpoint(key: u16, badge: u32) -> i64 {
     });
     match found {
         Some(Some(h)) => h.as_raw() as i64,
-        Some(None) => Errno::ENOENT.to_syscall_ret(),
-        None => Errno::EINVAL.to_syscall_ret(),
+        Some(None) => Status::NotFound.to_syscall_ret(),
+        None => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -4135,7 +4135,7 @@ fn cap_lookup_shm(resource: u32) -> i64 {
 
 #[inline(always)]
 fn cap_lookup_in_own_table(kind: azos_abi::cap::CapType, resource: u32) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     // lock-free with Kconfig RCU_QSBR (`cap_store::read_own_table`).
     match azos_ipc::cap_store::read_own_table(|t| t.lookup(kind, resource)) {
         Some(Some(h)) => h.as_raw() as i64,
@@ -4144,8 +4144,8 @@ fn cap_lookup_in_own_table(kind: azos_abi::cap::CapType, resource: u32) -> i64 {
         // has not, and recording every miss would bury the real events under
         // ordinary discovery traffic — the same reasoning that keeps
         // `Contained` out of the recorder.
-        Some(None) => Errno::ENOENT.to_syscall_ret(),
-        None => Errno::EINVAL.to_syscall_ret(),
+        Some(None) => Status::NotFound.to_syscall_ret(),
+        None => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -4164,7 +4164,7 @@ fn cap_lookup_in_own_table(kind: azos_abi::cap::CapType, resource: u32) -> i64 {
 /// acknowledged by `tid`: the handler quietened its device, and the line may be
 /// delivered again. 0 when it is, 1 when the handler's budget is spent and
 /// the line stays masked until its reservation is replenished
-/// (`irq_bind::irq_sc_throttle` unmasks it), `-ENOENT` when nobody binds it.
+/// (`irq_bind::irq_sc_throttle` unmasks it), `NotFound` when nobody binds it.
 ///
 /// The unmask is the interrupt controller's, per ISA:
 /// * riscv64: a line ring 3 bound was masked and completed by the
@@ -4178,7 +4178,7 @@ fn cap_lookup_in_own_table(kind: azos_abi::cap::CapType, resource: u32) -> i64 {
 pub fn sys_irq_ack(tid: u32, irq: u32) -> i64 {
     use azos_ipc::irq_bind::{irq_ack, Ack, MSI_LINE};
     match irq_ack(irq, tid) {
-        Ack::NotBound => azos_abi::error::Errno::ENOENT.to_syscall_ret(),
+        Ack::NotBound => azos_abi::error::Status::NotFound.to_syscall_ret(),
         Ack::Held => 1,
         Ack::Unmask => {
             // A message-signalled slot has no controller input to unmask.
@@ -4331,7 +4331,7 @@ pub fn irq_move_hook(from: u32, to: u32, back: bool) -> (usize, usize, usize) {
 /// Route the binding of `irq` that `tid` just stored ([`arch_irq_bound`]);
 /// when the controller refuses the line, drop that binding again
 /// (`irq_bind::irq_unbind`) and answer `false`: the bind (`PORT_SRC_IRQ`) then returns
-/// `-ENODEV`. The store comes first and the route after it for the release
+/// `NoDevice`. The store comes first and the route after it for the release
 /// ordering `irq_unbind_all` documents.
 pub(crate) fn route_stored_binding(irq: u32, tid: u32, cpu: u32) -> bool {
     route_stored_binding_with(irq, tid, |irq| arch_irq_bound(irq, cpu))
@@ -4353,12 +4353,12 @@ fn route_stored_binding_with(irq: u32, tid: u32, route: impl FnOnce(u32) -> bool
 
 /// `PORT_BIND_F_REMOVE` of an interrupt line: `tid`'s binding of `irq` (its
 /// capability was checked) goes, the line is handed back masked, and the port
-/// gets a `PORT_EVENT_SOURCE_GONE`. 0, or `-ENOENT` when `tid` binds none.
+/// gets a `PORT_EVENT_SOURCE_GONE`. 0, or `NotFound` when `tid` binds none.
 pub fn sys_irq_unbind(tid: u32, irq: u32) -> i64 {
     if azos_ipc::irq_bind::irq_remove(irq, tid) {
         0
     } else {
-        azos_abi::error::Errno::ENOENT.to_syscall_ret()
+        azos_abi::error::Status::NotFound.to_syscall_ret()
     }
 }
 
@@ -4377,12 +4377,12 @@ fn default_irq_cpu(tid: u32) -> u32 {
 /// capability was checked, `WRITE`), with event key `key`, routed to CPU
 /// `cpu_word` ([`DEVICE_IRQ_CPU_ANY`](azos_abi::invoke::DEVICE_IRQ_CPU_ANY):
 /// let the kernel choose). Returns the CPU the line goes to, or a negative
-/// errno: `-EINVAL` for a line this ISA cannot hand to ring 3 or a CPU that
+/// errno: `Invalid` for a line this ISA cannot hand to ring 3 or a CPU that
 /// is not online (or, with `IRQ_THREADED`, not the one the reservation runs
-/// on), `-EPERM` for a handler with no hard reservation (`IRQ_THREADED`),
-/// `-EBUSY` for a line another task binds, `-ECAPSTALE` when the port was
-/// destroyed since its capability was read, `-EMFILE` when the binding table
-/// is full, and `-ENODEV` (nothing bound) when the interrupt controller
+/// on), `Refused` for a handler with no hard reservation (`IRQ_THREADED`),
+/// `Busy` for a line another task binds, `CapStale` when the port was
+/// destroyed since its capability was read, `TableFull` when the binding table
+/// is full, and `NoDevice` (nothing bound) when the interrupt controller
 /// cannot deliver the line ([`route_stored_binding`]) or the platform has no
 /// MSI for an `msi.<k>` slot. A message-signalled slot also fills `msg` with
 /// the message the device must write.
@@ -4390,24 +4390,24 @@ pub fn sys_irq_bind(
     tid: u32, irq: u32, port_ref: u32, key: u64, cpu_word: u64,
     msg: &mut Option<azos_ipc::irq_bind::Msi>,
 ) -> i64 {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::irq_bind::{irq_bind_port, irq_hold_lines, BindError, Route, MSI_LINE};
     // A message-signalled slot has no controller input to check or route.
     let msi = irq & MSI_LINE != 0;
     if !msi && !arch_irq_bindable(irq) {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let route = if cpu_word == azos_abi::invoke::DEVICE_IRQ_CPU_ANY {
         Route::Any(default_irq_cpu(tid))
     } else if cpu_word < azos_sched::smp::NUM_ONLINE_CPUS.load(core::sync::atomic::Ordering::Acquire) as u64 {
         Route::Cpu(cpu_word as u32)
     } else {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     };
     match irq_bind_port(irq, tid, port_ref, key, route) {
         Ok(bound) => {
             if !msi && !route_stored_binding(irq, tid, bound.cpu) {
-                return Errno::ENODEV.to_syscall_ret();
+                return Status::NoDevice.to_syscall_ret();
             }
             // The reservation was throttled while the bind ran: the line is
             // masked now that it is routed, not left live (no overrun to
@@ -4419,10 +4419,10 @@ pub fn sys_irq_bind(
             bound.cpu as i64
         }
         Err(BindError::Port(e)) => crate::ipc_handlers::errno_for_port_err(e),
-        Err(BindError::Budget(_)) => Errno::EPERM.to_syscall_ret(),
-        Err(BindError::Route) => Errno::EINVAL.to_syscall_ret(),
-        Err(BindError::Busy) => Errno::EBUSY.to_syscall_ret(),
-        Err(BindError::NoMsi) => Errno::ENODEV.to_syscall_ret(),
+        Err(BindError::Budget(_)) => Status::Refused.to_syscall_ret(),
+        Err(BindError::Route) => Status::Invalid.to_syscall_ret(),
+        Err(BindError::Busy) => Status::Busy.to_syscall_ret(),
+        Err(BindError::NoMsi) => Status::NoDevice.to_syscall_ret(),
     }
 }
 

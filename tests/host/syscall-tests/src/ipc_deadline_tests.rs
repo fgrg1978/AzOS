@@ -13,7 +13,7 @@ use crate::ipc_deadline::{
     admit, admit_rule, check, check_caps, check_proxy, refused_desc, Alt, Lent, Refused, ServerSc, ALT_BUDGET,
     ALT_DEADLINE, DENIAL_REALTIME_ON_PROXY, REFUSED_WORDS,
 };
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, MSG_VERSION};
 use azos_abi::time::ClockId;
 use azos_decision::{Rule, Verdict};
@@ -48,7 +48,7 @@ fn an_expired_deadline_is_refused_and_recorded() {
     let _g = serial();
     let tid = 0xD1_0001;
     let r = check(&desc(NOW - 1, ClockId::MONO), NOW, tid);
-    assert_eq!(r, Err(Errno::EDEADLINE.to_syscall_ret()));
+    assert_eq!(r, Err(Status::Deadline.to_syscall_ret()));
     let rs = records_for(tid);
     assert_eq!(rs.len(), 1, "one record per refused call");
     assert_eq!(rs[0].verdict, Verdict::Refuse as u8);
@@ -60,7 +60,7 @@ fn an_expired_deadline_is_refused_and_recorded() {
 fn a_deadline_equal_to_now_has_passed() {
     let _g = serial();
     let tid = 0xD1_0002;
-    assert_eq!(check(&desc(NOW, ClockId::MONO), NOW, tid), Err(Errno::EDEADLINE.to_syscall_ret()));
+    assert_eq!(check(&desc(NOW, ClockId::MONO), NOW, tid), Err(Status::Deadline.to_syscall_ret()));
     assert_eq!(records_for(tid).len(), 1);
 }
 
@@ -78,7 +78,7 @@ fn a_future_deadline_and_no_deadline_proceed_and_write_nothing() {
 fn a_clock_other_than_mono_is_refused_as_unsupported_whatever_the_deadline() {
     let _g = serial();
     let tid = 0xD1_0004;
-    let einval = Err(Errno::EINVAL.to_syscall_ret());
+    let einval = Err(Status::Invalid.to_syscall_ret());
     for c in [ClockId::REAL, ClockId::TSC_RAW, ClockId::ptp(0), ClockId::tsn_domain(2), ClockId::vcpu(1)] {
         assert_eq!(check(&desc(NOW + 1, c), NOW, tid), einval, "{c:?}, future deadline");
         assert_eq!(check(&desc(0, c), NOW, tid), einval, "{c:?}, no deadline");
@@ -92,7 +92,7 @@ fn a_reserved_label_bit_is_refused() {
     let _g = serial();
     let mut d = desc(NOW + 1, ClockId::MONO);
     d.label = 1 << 4;
-    assert_eq!(check(&d, NOW, 0xD1_0005), Err(Errno::EINVAL.to_syscall_ret()));
+    assert_eq!(check(&d, NOW, 0xD1_0005), Err(Status::Invalid.to_syscall_ret()));
 }
 
 /// A descriptor carrying `n` capability entries, entry `i` expiring at `exp[i]`.
@@ -115,12 +115,12 @@ fn a_capability_entry_born_expired_is_refused_and_recorded() {
     let _g = serial();
     let tid = 0xD1_0006;
     let r = check_caps(&with_caps(&[0, NOW - 1]), NOW, tid);
-    assert_eq!(r, Err(Errno::EDEADLINE.to_syscall_ret()));
+    assert_eq!(r, Err(Status::Deadline.to_syscall_ret()));
     let rs = records_for(tid);
     assert_eq!(rs.len(), 1);
     assert_eq!(rs[0].verdict, Verdict::Refuse as u8);
     assert_eq!(rs[0].n, [NOW - 1, NOW, 0x41], "the entry that was late, not the first");
-    assert_eq!(check_caps(&with_caps(&[NOW]), NOW, tid), Err(Errno::EDEADLINE.to_syscall_ret()), "equal to now has passed");
+    assert_eq!(check_caps(&with_caps(&[NOW]), NOW, tid), Err(Status::Deadline.to_syscall_ret()), "equal to now has passed");
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn denials_for(tid: u32) -> Vec<azos_decision::Record> {
 fn a_realtime_caller_is_refused_on_a_proxy_endpoint() {
     let _g = serial();
     let tid = 0xD0_0010;
-    let want = Err(Errno::ERTPROXY.to_syscall_ret());
+    let want = Err(Status::RtProxy.to_syscall_ret());
     // Safety-critical (0), hard real-time (1) and soft real-time (2).
     for (i, class) in [0u8, 1, 2].into_iter().enumerate() {
         assert_eq!(check_proxy(true, || class, tid), want, "class {class}");

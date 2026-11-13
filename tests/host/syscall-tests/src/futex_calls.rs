@@ -9,7 +9,7 @@
 // The caller is a kernel task (`user_pt == 0`): the shim's `copy_from_user`
 // then reads the host address itself, so a host `AtomicU32` is a readable
 // "user word". An unreadable word needs a page table this crate does not
-// build; ring 3 covers it (`R/futex wake (unmapped) [EFAULT]`).
+// build; ring 3 covers it (`R/futex wake (unmapped) [Fault]`).
 
 use super::harness::serial;
 use azos_sched::futex::{shim_set_wake_answer, shim_take_calls, Call, Key};
@@ -64,7 +64,7 @@ fn a_word_outside_every_region_is_keyed_by_the_process() {
 }
 
 /// `expected` is the word's value as the sleeper last saw it; one that differs
-/// is `-EAGAIN` and nothing blocks (answered by the wait's first read, before
+/// is `Again` and nothing blocks (answered by the wait's first read, before
 /// the table is asked). A timeout of 0 is no timeout; any other is a deadline
 /// in the future.
 #[test]

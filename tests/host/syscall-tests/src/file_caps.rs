@@ -23,7 +23,7 @@
 
 use super::harness::serial;
 use azos_abi::cap::{ty, CapType};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
 use azos_ipc::cap::targets::{File, Port};
 use azos_ipc::cap::{Cap, CapError, CapHandle, CapPerms};
@@ -154,7 +154,7 @@ fn open(flags: u64) -> i64 {
     super::sys_file_openat_typed(DIR.load(std::sync::atomic::Ordering::Relaxed), SCRATCH as u64, flags)
 }
 
-fn err(e: Errno) -> i64 {
+fn err(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
@@ -194,7 +194,7 @@ fn the_capability_an_open_mints_follows_the_access_mode() {
 
     // Mode 3 means nothing, and is refused before the filesystem is asked.
     let before = open_fds().len();
-    assert_eq!(open(3), err(Errno::EINVAL));
+    assert_eq!(open(3), err(Status::Invalid));
     assert_eq!(open_fds().len(), before, "access mode 3 opened a descriptor");
 }
 
@@ -211,13 +211,13 @@ fn reads_and_writes_need_their_permission_and_a_refusal_is_recorded() {
     assert_eq!(super::sys_file_read_typed(ro as u64, BUF, 8), 8);
     let landed = unsafe { core::slice::from_raw_parts(s.mem.add(64), 8) };
     assert_eq!(landed, b"RRRRRRRR", "the read did not reach the filesystem, or did not land in the caller's buffer");
-    assert_eq!(super::sys_file_write_typed(ro as u64, BUF, 8), err(Errno::ECAPPERMS));
+    assert_eq!(super::sys_file_write_typed(ro as u64, BUF, 8), err(Status::CapPerms));
     assert_eq!(seen(), vec![denial(CapError::MissingPerms)]);
 
     let wo = open(1);
     assert!(wo >= 0);
     assert_eq!(super::sys_file_write_typed(wo as u64, BUF, 4), 4);
-    assert_eq!(super::sys_file_read_typed(wo as u64, BUF, 4), err(Errno::ECAPPERMS));
+    assert_eq!(super::sys_file_read_typed(wo as u64, BUF, 4), err(Status::CapPerms));
     assert_eq!(seen(), vec![denial(CapError::MissingPerms); 2]);
 }
 
@@ -238,8 +238,8 @@ fn close_typed_revokes_then_releases_and_a_second_close_is_stale() {
     // reach the file that now owns it.
     let again = open(0);
     assert_eq!(fd_of(TID, again), fd, "the stand-in did not reuse the number; the test proves nothing");
-    assert_eq!(super::sys_file_read_typed(raw as u64, BUF, 4), err(Errno::ECAPSTALE));
-    assert_eq!(super::sys_close_typed(raw as u64), err(Errno::ECAPSTALE));
+    assert_eq!(super::sys_file_read_typed(raw as u64, BUF, 4), err(Status::CapStale));
+    assert_eq!(super::sys_close_typed(raw as u64), err(Status::CapStale));
     assert!(open_fds().contains(&fd), "a second close of a revoked handle closed the file now using its number");
     assert_eq!(seen(), vec![denial(CapError::Stale); 2]);
 }
@@ -257,7 +257,7 @@ fn a_refused_grant_closes_the_descriptor_it_just_opened() {
         n += 1;
         assert!(n as usize <= azos_ipc::cap::MAX_CAPS_PER_TASK, "the cap table never filled");
     }
-    assert_eq!(open(0), err(Errno::EMFILE));
+    assert_eq!(open(0), err(Status::TableFull));
     assert!(open_fds().is_empty(), "the descriptor opened for an ungranted capability was left open: {:?}", open_fds());
     assert_eq!(closes().len(), 1);
 }
@@ -271,7 +271,7 @@ fn close_typed_refuses_a_kind_it_has_no_close_for_and_leaves_it_valid() {
     let _s = ring3_caller(TID);
 
     let port = azos_ipc::cap_store::grant::<Port>(TID, CapPerms::RW, 77).unwrap();
-    assert_eq!(super::sys_close_typed(port.raw().as_raw() as u64), err(Errno::ECAPKIND));
+    assert_eq!(super::sys_close_typed(port.raw().as_raw() as u64), err(Status::CapKind));
     assert!(
         azos_ipc::cap_store::with_table(TID, |t| t.get(port, CapPerms::READ).is_ok()).unwrap(),
         "a refused close revoked the port capability",
@@ -287,9 +287,9 @@ fn a_forged_handle_is_stale_on_every_call_and_recorded() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    assert_eq!(super::sys_file_read_typed(0, BUF, 4), err(Errno::ECAPSTALE));
-    assert_eq!(super::sys_file_write_typed(0, BUF, 4), err(Errno::ECAPSTALE));
-    assert_eq!(super::sys_close_typed(0), err(Errno::ECAPSTALE));
+    assert_eq!(super::sys_file_read_typed(0, BUF, 4), err(Status::CapStale));
+    assert_eq!(super::sys_file_write_typed(0, BUF, 4), err(Status::CapStale));
+    assert_eq!(super::sys_close_typed(0), err(Status::CapStale));
     assert_eq!(seen(), vec![denial(CapError::Stale); 3]);
     assert!(closes().is_empty());
 }
@@ -297,14 +297,14 @@ fn a_forged_handle_is_stale_on_every_call_and_recorded() {
 // ── Op masks ──────────────────────────────────────────────────────────────
 
 /// **A file capability answers each of its ops through a mask that lists the
-/// op's class and refuses the others with `-ECAPPERMS`: `NODE_READ` is
+/// op's class and refuses the others with `CapPerms`: `NODE_READ` is
 /// `READ`, `NODE_WRITE` and `NODE_FSYNC` are `WRITE`, `SYS_CAP_CLOSE` is
 /// `CTL` (it ends the object), and `NODE_OPENAT` through a directory is
 /// `FS_OPEN`.** A refused close leaves the file open; the one that is allowed
 /// closes it.
 ///
 /// **Canary.** Resolve `file_fd_for` with `get` (no op): every "allowed" line
-/// below reads `-ECAPPERMS`. Name the read's class for the fsync: the fsync
+/// below reads `CapPerms`. Name the read's class for the fsync: the fsync
 /// through the `READ` copy is admitted, or the one through the `WRITE` copy
 /// is refused.
 #[test]
@@ -314,7 +314,7 @@ fn an_op_mask_gates_each_file_op_by_its_class() {
     const TID: u32 = 6410;
     let _g = serial();
     let _s = ring3_caller(TID);
-    let denied = err(Errno::ECAPPERMS);
+    let denied = err(Status::CapPerms);
 
     let rw = open(2);
     assert!(rw >= 0);
@@ -337,7 +337,7 @@ fn an_op_mask_gates_each_file_op_by_its_class() {
     assert!(open_fds().contains(&fd), "a refused close closed the file");
     assert_eq!(super::sys_close_typed(ctl), 0);
     assert!(!open_fds().contains(&fd), "the allowed close left the file open");
-    assert_eq!(super::sys_close_typed(ctl), err(Errno::ECAPSTALE), "and revoked the copy that made it");
+    assert_eq!(super::sys_close_typed(ctl), err(Status::CapStale), "and revoked the copy that made it");
 
     // NODE_OPENAT through a directory handle: FS_OPEN.
     let dir = DIR.load(std::sync::atomic::Ordering::Relaxed);

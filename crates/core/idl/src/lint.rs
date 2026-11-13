@@ -18,7 +18,7 @@
 //! | Refused | Why | Use instead |
 //! |---|---|---|
 //! | `fd: i32` (a parameter named `fd`, `src_fd`, `fd_in`; integer type) | an integer into a global table is ambient authority | `Cap<T>` |
-//! | a method `errno`, a parameter `errno`, a type `Errno`, a `Result` return | errno is a global side channel | a typed value; `IdlError` for the transport |
+//! | a method `errno`, a parameter `errno`, a type `Status`, a `Result` return | errno is a global side channel | a typed value; `IdlError` for the transport |
 //! | `&str`, `String`, `Path`, `PathBuf`, `CStr`..., any reference or pointer | a name is not authority; nothing crosses a call by address | `Cap<T>` |
 //! | a parameter named `path`, `filename`... (not a float) | same, by name | `Cap<T>` |
 //! | a method `ioctl`, `fcntl` | magic-number control | one typed method per operation |

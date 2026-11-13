@@ -74,7 +74,7 @@ pub const OP_NET_RECV: u16 = 9;
 /// [`RING_MAX_REGBUFS`], free). Completes with `0`. Takes no `MemObj` table
 /// slot: the object is the one the owner holds.
 pub const OP_BUF_REGISTER: u16 = 10;
-/// Give back the buffer in slot `reg` ([`OP_BUF_REGISTER`]); `-EINVAL` for a
+/// Give back the buffer in slot `reg` ([`OP_BUF_REGISTER`]); `Invalid` for a
 /// slot that holds none. Completes with `0`.
 pub const OP_BUF_UNREGISTER: u16 = 11;
 /// `NODE_READ` on a ring: `param0` a `Cap<File>` handle of the
@@ -111,7 +111,7 @@ pub const OP_NOTIFY_WAIT: u16 = 17;
 /// Start an SQ poller for this ring: a kernel task that consumes the SQ
 /// without a syscall (Linux's `IORING_SETUP_SQPOLL`, asked for in-band).
 /// Allowed only when the owner's topology row declares `sqpoll_idle_ms`
-/// (off by default); refused with `-EPERM` otherwise. Completes with 0 once
+/// (off by default); refused with `Refused` otherwise. Completes with 0 once
 /// the poller exists; the entries queued behind it are the poller's. Every
 /// entry the poller runs is authorized exactly as a submitted one: the
 /// owner's seccomp profile, the owner's capabilities, containment, and the
@@ -139,7 +139,7 @@ pub const OP_BLOCK_WRITE: u16 = 21;
 
 /// [`SqEntry::flags`] bit: the next entry runs only after this one completed
 /// in its pass with a non-negative result. A failed or refused linked entry
-/// completes the next one with `-ECANCELED` and [`CQE_F_REFUSED`] without
+/// completes the next one with `Canceled` and [`CQE_F_REFUSED`] without
 /// running it (and so on down the chain). A linked entry that PARKS (an
 /// `OP_FSYNC`, a timer) is a barrier: the pass stops consuming the SQ until
 /// it completes; if it then fails, the next entry is canceled. The chain is
@@ -152,7 +152,7 @@ pub const SQE_F_LINK: u16 = 1 << 0;
 /// ([`OP_BUF_REGISTER`]): `reg` is its slot, `param1` the byte offset inside it
 /// and `param2` the length, in place of a window of `data_buf`. The data-moving
 /// opcodes take it ([`OP_NET_SEND`], [`OP_NET_RECV`], [`OP_FILE_READ`],
-/// [`OP_FILE_WRITE`]); any other opcode refuses it with `-EINVAL`
+/// [`OP_FILE_WRITE`]); any other opcode refuses it with `Invalid`
 /// ([`IO_ERR_INVALID_PARAM`]), the block opcodes included (their `reg` is half
 /// of a sector number).
 pub const SQE_F_FIXED: u16 = 1 << 1;
@@ -216,16 +216,16 @@ pub struct CqEntry {
 }
 
 /// [`CqEntry::flags`] bit: the kernel refused the entry, and `result` is a
-/// negative errno (`azos_abi::error::Errno`). Clear when the operation ran:
+/// negative errno (`azos_abi::error::Status`). Clear when the operation ran:
 /// `result` is then the operation's own answer, negative driver codes included,
 /// so a refusal can never be mistaken for one.
 ///
-/// The refusals, in the order they are checked: `-ENOSYS` for an opcode this
+/// The refusals, in the order they are checked: `Unsupported` for an opcode this
 /// kernel does not execute (and an [`OP_CALL`] on a task-hosted endpoint);
-/// `-EPERM` for the submitter's seccomp profile; `-EACCES` for its Domain's
-/// pledge mask; `-EINVAL` for an argument rejected before the capability check
-/// reads it; `-ECAPPERMS` for a capability the ring's owner does not hold (or
-/// an op its mask omits); `-EAGAIN` for a write refused by containment; and the
+/// `Refused` for the submitter's seccomp profile; `Denied` for its Domain's
+/// pledge mask; `Invalid` for an argument rejected before the capability check
+/// reads it; `CapPerms` for a capability the ring's owner does not hold (or
+/// an op its mask omits); `Again` for a write refused by containment; and the
 /// typed call's own code where an op-table entry refuses as that call does. An
 /// [`OP_CALL`] that reached its interface is never refused here: the
 /// interface's own answer (a denial, a halt rule's refusal) is its reply.
@@ -240,7 +240,7 @@ pub const CQE_F_QUEUED: u32 = 1 << 1;
 
 /// [`CqEntry::flags`] bit: an `OP_FSYNC` completed at a flush point: every
 /// write queued before it was written back and the device flushed. Set only
-/// with result 0; a failed flush completes with `-EIO` and no flag.
+/// with result 0; a failed flush completes with `Io` and no flag.
 pub const CQE_F_DURABLE: u32 = 1 << 2;
 
 // The ring page is ABI: ring 3 reads and writes it at the address
@@ -998,9 +998,9 @@ pub fn io_ring_destroy(ring_id: u32) -> bool {
     done
 }
 
-/// `EREVOKED` / `EPEERDIED`, the codes of a gone ring's port event.
-const CODE_REVOKED: u16 = azos_abi::error::Errno::EREVOKED as u16;
-const CODE_PEER_DIED: u16 = azos_abi::error::Errno::EPEERDIED as u16;
+/// `Revoked` / `PeerDied`, the codes of a gone ring's port event.
+const CODE_REVOKED: u16 = azos_abi::error::Status::Revoked as u16;
+const CODE_PEER_DIED: u16 = azos_abi::error::Status::PeerDied as u16;
 
 /// Ring `r` (its packed reference), bound to a port through `link`, is gone:
 /// the port's source reports `PORT_EVENT_SOURCE_GONE` with `code`.
@@ -1528,18 +1528,18 @@ pub fn io_ring_release_all(tid: u32) {
 /// are negative errnos and always travel with [`CQE_F_REFUSED`]; `IO_ERR_NO_OPS`
 /// and `IO_ERR_CQ_FULL` are answers of the submit itself, never a completion.
 pub const IO_OK: i32 = 0;
-pub const IO_ERR_INVALID_OP: i32 = azos_abi::error::Errno::ENOSYS.to_syscall_ret() as i32;
-pub const IO_ERR_INVALID_PARAM: i32 = azos_abi::error::Errno::EINVAL.to_syscall_ret() as i32;
+pub const IO_ERR_INVALID_OP: i32 = azos_abi::error::Status::Unsupported.to_syscall_ret() as i32;
+pub const IO_ERR_INVALID_PARAM: i32 = azos_abi::error::Status::Invalid.to_syscall_ret() as i32;
 pub const IO_ERR_NO_OPS: i32 = -3;
 /// The submit executed nothing because the completion queue was full.
-pub const IO_ERR_CQ_FULL: i32 = azos_abi::error::Errno::EBUSY.to_syscall_ret() as i32;
+pub const IO_ERR_CQ_FULL: i32 = azos_abi::error::Status::Busy.to_syscall_ret() as i32;
 /// The submitter's seccomp profile does not list the opcode's syscall.
-pub const IO_ERR_SECCOMP: i32 = azos_abi::error::Errno::EPERM.to_syscall_ret() as i32;
+pub const IO_ERR_SECCOMP: i32 = azos_abi::error::Status::Refused.to_syscall_ret() as i32;
 /// An entry the owner's Domain pledge mask refuses: what the trap answers for
 /// the typed call the entry stands for.
-pub const IO_ERR_PLEDGE: i32 = azos_abi::error::Errno::EACCES.to_syscall_ret() as i32;
+pub const IO_ERR_PLEDGE: i32 = azos_abi::error::Status::Denied.to_syscall_ret() as i32;
 /// A write refused by containment: the typed calls' `Contained` code.
-pub const IO_ERR_CONTAINED: i32 = azos_abi::error::Errno::EAGAIN.to_syscall_ret() as i32;
+pub const IO_ERR_CONTAINED: i32 = azos_abi::error::Status::Again.to_syscall_ret() as i32;
 
 /// What an op-table entry answers: `Ok` with the operation's own result, or
 /// `Err` with a negative errno when the entry refused before acting (the
@@ -1597,7 +1597,7 @@ pub struct IoRingOps {
     /// it does, check the socket's owner stamp as `socket_access_ok` does, and
     /// take at most `len` bytes off the socket straight into `buf` WITHOUT
     /// waiting: `Ok(bytes)`, `Ok(0)` for nothing queued, `Ok(-1)` for a socket
-    /// that cannot receive, `Ok(-EEOF)` once a stream has ended, `Err` for a
+    /// that cannot receive, `Ok(Eof)` once a stream has ended, `Err` for a
     /// refusal. `buf` is a window `dispatch_sqe` bounded, in the ring's data
     /// buffer or in a registered buffer (kernel memory either way, so there is
     /// no user copy to validate or to lose the bytes to).
@@ -1689,7 +1689,7 @@ pub struct IoRingOps {
     /// Wake the io_ring worker, which runs a handed-off ring's pass
     /// ([`io_ring_worker_pass`]); `None` when the kernel has no worker
     /// (Kconfig `IORING_WORKER` off): a pass that may not block then refuses
-    /// its file entries with `-EAGAIN` instead of running them.
+    /// its file entries with `Again` instead of running them.
     pub handoff_kick:  Option<fn()>,
     /// [`OP_BUF_REGISTER`]: resolve the `Cap<Shm>` handle `shm_cap` in
     /// `owner_tid`'s table (`READ | WRITE | MAP`) as a map does and record a
@@ -2216,19 +2216,19 @@ fn park_entry(parked: &mut ParkedSet, on: ParkedOn, user_data: u64, link: bool) 
 }
 
 /// A parking entry ([`OP_TIMER`], [`OP_NOTIFY_WAIT`]) refused because the ring
-/// already holds [`RING_MAX_PARKED`] parked entries: `-EBUSY`, with
+/// already holds [`RING_MAX_PARKED`] parked entries: `Busy`, with
 /// [`CQE_F_REFUSED`]. Drain a parked entry (let it complete) and resubmit.
-pub const IO_ERR_PARKED_FULL: i32 = azos_abi::error::Errno::EBUSY.to_syscall_ret() as i32;
+pub const IO_ERR_PARKED_FULL: i32 = azos_abi::error::Status::Busy.to_syscall_ret() as i32;
 
 /// An entry not run because the [`SQE_F_LINK`] entry before it failed, was
-/// refused, or (a parked barrier) completed with a failure: `-ECANCELED`, with
+/// refused, or (a parked barrier) completed with a failure: `Canceled`, with
 /// [`CQE_F_REFUSED`].
-pub const IO_ERR_CANCELED: i32 = azos_abi::error::Errno::ECANCELED.to_syscall_ret() as i32;
+pub const IO_ERR_CANCELED: i32 = azos_abi::error::Status::Canceled.to_syscall_ret() as i32;
 
 /// A file or fsync entry from a task that may not block (a real-time task)
 /// on a kernel with no io_ring worker to hand it to (Kconfig `IORING_WORKER`
-/// off): `-EAGAIN`, with [`CQE_F_REFUSED`]. Never run inline.
-pub const IO_ERR_WOULD_BLOCK: i32 = azos_abi::error::Errno::EAGAIN.to_syscall_ret() as i32;
+/// off): `Again`, with [`CQE_F_REFUSED`]. Never run inline.
+pub const IO_ERR_WOULD_BLOCK: i32 = azos_abi::error::Status::Again.to_syscall_ret() as i32;
 
 /// Write one completion at `cq_tail` — the value the caller's room check just
 /// read, which only this pass moves — and publish it.
@@ -2437,14 +2437,14 @@ const fn takes_fixed(op: u16) -> bool {
 }
 
 /// Permission denied for a ring op whose owner lacks the capability:
-/// `-ECAPPERMS`, what a typed call answers for a capability without the
+/// `CapPerms`, what a typed call answers for a capability without the
 /// permission it needs.
 ///
 /// A completion carrying it also carries [`CQE_F_REFUSED`]. The flag, not the
 /// value, is what tells a refusal from a driver's own negative return: this
 /// was `-4`, which a reader could not tell apart from a driver that returned
 /// `-4`.
-pub const IO_ERR_PERM: i32 = azos_abi::error::Errno::ECAPPERMS.to_syscall_ret() as i32;
+pub const IO_ERR_PERM: i32 = azos_abi::error::Status::CapPerms.to_syscall_ret() as i32;
 
 /// The syscall number an opcode stands for, whose seccomp verdict decides
 /// whether the entry may run; `None` for an opcode this kernel does not
@@ -2576,8 +2576,8 @@ fn reg_slot(reg: u16) -> Result<usize, i32> {
 
 /// A use of a registered buffer the kernel may no longer make (the owner no
 /// longer maps the object, or a clone shares a frame a write would reach):
-/// `-EBUSY`.
-pub const IO_ERR_BUF_GONE: i32 = azos_abi::error::Errno::EBUSY.to_syscall_ret() as i32;
+/// `Busy`.
+pub const IO_ERR_BUF_GONE: i32 = azos_abi::error::Status::Busy.to_syscall_ret() as i32;
 
 /// The memory an entry's `param1`/`param2` name, as a kernel pointer to the
 /// first byte and bounded to `param2` bytes: a window of `data_buf`, or, with
@@ -2897,7 +2897,7 @@ pub struct SqpollHooks {
 static mut SQPOLL: Option<&'static SqpollHooks> = None;
 
 /// Register the SQ poller hooks. The kernel calls it once at boot; until
-/// then `OP_SQPOLL_START` answers `-ENOSYS`.
+/// then `OP_SQPOLL_START` answers `Unsupported`.
 pub fn io_ring_register_sqpoll(h: &'static SqpollHooks) {
     // SAFETY: boot-time registration, before any task runs; no reader exists yet.
     unsafe { SQPOLL = Some(h); }
@@ -2913,10 +2913,10 @@ fn sqpoll_wake(poller_tid: u32) {
     }
 }
 
-/// `-EPERM`: the owner's topology row does not permit an SQ poller.
-pub const IO_ERR_SQPOLL_DENIED: i32 = azos_abi::error::Errno::EPERM.to_syscall_ret() as i32;
-/// `-ENOMEM`: no poller task could be created.
-pub const IO_ERR_SQPOLL_NO_TASK: i32 = azos_abi::error::Errno::ENOMEM.to_syscall_ret() as i32;
+/// `Refused`: the owner's topology row does not permit an SQ poller.
+pub const IO_ERR_SQPOLL_DENIED: i32 = azos_abi::error::Status::Refused.to_syscall_ret() as i32;
+/// `NoMemory`: no poller task could be created.
+pub const IO_ERR_SQPOLL_NO_TASK: i32 = azos_abi::error::Status::NoMemory.to_syscall_ret() as i32;
 
 /// [`OP_SQPOLL_START`] in a submit pass: `(poller TID, idle ms)` once the
 /// poller exists and the page says so.
@@ -3436,7 +3436,7 @@ mod tests {
     }
     /// The handle the file and channel hooks refuse, as a stale one.
     const BAD_CAP: u32 = 0xDEAD;
-    const E_STALE: i32 = azos_abi::error::Errno::ECAPSTALE.to_syscall_ret() as i32;
+    const E_STALE: i32 = azos_abi::error::Status::CapStale.to_syscall_ret() as i32;
     /// `(owner, cap, write, len)` of every call that reached a file or
     /// channel hook (`write` is `true` for a channel send).
     static IO_SEEN: Mutex<Vec<(u32, u32, bool, usize)>> = Mutex::new(Vec::new());
@@ -3527,7 +3527,7 @@ mod tests {
             }
             _ => {
                 q.remove(i);
-                Some(azos_abi::error::Errno::EIO.to_syscall_ret() as i32)
+                Some(azos_abi::error::Status::Io.to_syscall_ret() as i32)
             }
         }
     }
@@ -3578,7 +3578,7 @@ mod tests {
         if FLUSH_DONE.load(AOrd::SeqCst) < ticket {
             None
         } else if FLUSH_FAILS.load(AOrd::SeqCst) {
-            Some(azos_abi::error::Errno::EIO.to_syscall_ret() as i32)
+            Some(azos_abi::error::Status::Io.to_syscall_ret() as i32)
         } else {
             Some(0)
         }
@@ -4859,7 +4859,7 @@ mod tests {
     /// refuse first.
     ///
     /// **Canaries.** Swap two entries of `opcode_gate`: the literal pins go
-    /// red. Map an opcode to `None`: its entry reads `-ENOSYS`, not `-EPERM`.
+    /// red. Map an opcode to `None`: its entry reads `Unsupported`, not `Refused`.
     #[test]
     fn every_executable_opcode_asks_seccomp_for_its_own_gate() {
         use azos_devif::key;
@@ -4915,7 +4915,7 @@ mod tests {
     /// of the call it stands for, after seccomp and before anything else of the
     /// entry: the ring is one trap of case block/wake, so a Domain that gave up
     /// the net, read or write class (or the block/wake case) would otherwise
-    /// still do the same work as ring entries. The refusal is `-EACCES`, what
+    /// still do the same work as ring entries. The refusal is `Denied`, what
     /// the trap answers, flagged refused, and no hook runs.
     ///
     /// **Canaries.** Delete the `pledge_allowed` question from `admit`: every
@@ -5125,7 +5125,7 @@ mod tests {
 
     /// **Every parked entry holds its completion slot.** With eight timers
     /// parked only 24 other entries run before the CQ reads full, a ninth
-    /// timer is refused with `-EBUSY`, and all eight still complete.
+    /// timer is refused with `Busy`, and all eight still complete.
     ///
     /// **Canary.** Drop `- parked.n` from the back-pressure test: 32 NOPs
     /// run, and the parked timers have no slot to complete into.
@@ -5268,7 +5268,7 @@ mod tests {
     }
 
     /// **A poller starts only for an owner the topology permits**, in-band:
-    /// refused `-EPERM` without a permit (no task spawned, the entries behind
+    /// refused `Refused` without a permit (no task spawned, the entries behind
     /// it still run inline), and with one the START completes 0, the page
     /// says `SQ_F_SQPOLL`, and the entries queued behind it are left for the
     /// poller.
@@ -5564,7 +5564,7 @@ mod tests {
         assert!(io_ring_destroy(id));
     }
 
-    /// A failed flush completes the fsync with -EIO and no DURABLE flag.
+    /// A failed flush completes the fsync with Io and no DURABLE flag.
     #[test]
     fn a_failed_flush_completes_the_fsync_without_durable() {
         let _g = setup();
@@ -5573,7 +5573,7 @@ mod tests {
         // SAFETY: `phys` is this test's live ring page, no other user (see `push_all`).
         assert_eq!(unsafe { push_all(id, phys, &[ent(OP_FSYNC, FILE, 0, 5)]) }, 0);
         flush_now(true);
-        let eio = azos_abi::error::Errno::EIO.to_syscall_ret() as i32;
+        let eio = azos_abi::error::Status::Io.to_syscall_ret() as i32;
         // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
         assert_eq!(unsafe { drain(phys) }, vec![(5, eio, 0)]);
         assert!(io_ring_destroy(id));
@@ -5654,7 +5654,7 @@ mod tests {
         assert_eq!(n, 0);
         flush_now(true);
         assert_eq!(submit_settled(id), 1, "the flush posted the fsync; the submit cancels the write");
-        let eio = azos_abi::error::Errno::EIO.to_syscall_ret() as i32;
+        let eio = azos_abi::error::Status::Io.to_syscall_ret() as i32;
         // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
         assert_eq!(unsafe { drain(phys) }, vec![(3, eio, 0), (4, IO_ERR_CANCELED, CQE_F_REFUSED)]);
         assert!(io_ring_destroy(id));
@@ -5810,7 +5810,7 @@ mod tests {
         assert!(io_ring_destroy(id));
     }
 
-    /// With no worker the RT submitter's file entry is refused (-EAGAIN), not
+    /// With no worker the RT submitter's file entry is refused (Again), not
     /// run inline; a canceled link behind it stays canceled.
     #[test]
     fn with_no_worker_an_rt_file_entry_is_refused_not_run() {
@@ -5915,7 +5915,7 @@ mod tests {
         assert!(io_ring_destroy(id));
     }
 
-    /// A request the device failed completes with `-EIO` and no flag: the
+    /// A request the device failed completes with `Io` and no flag: the
     /// operation ran, it did not fail to be admitted.
     #[test]
     fn a_failed_block_request_completes_eio_without_the_refused_flag() {
@@ -5925,7 +5925,7 @@ mod tests {
         // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
         assert_eq!(unsafe { push_all_unsettled(id, phys, &[blk(OP_BLOCK_WRITE, 0, 512, 0, 0, 1)]) }, 0);
         io_ring_worker_pass();
-        let eio = azos_abi::error::Errno::EIO.to_syscall_ret() as i32;
+        let eio = azos_abi::error::Status::Io.to_syscall_ret() as i32;
         // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
         assert_eq!(unsafe { drain(phys) }, vec![(1, eio, 0)]);
         assert!(io_ring_destroy(id));
@@ -6087,7 +6087,7 @@ mod tests {
         };
         assert_eq!(n, 0);
         io_ring_worker_pass();
-        let eio = azos_abi::error::Errno::EIO.to_syscall_ret() as i32;
+        let eio = azos_abi::error::Status::Io.to_syscall_ret() as i32;
         // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
         assert_eq!(unsafe { drain(phys) }, vec![(3, eio, 0)]);
         assert_eq!(io_ring_submit(id), 1);

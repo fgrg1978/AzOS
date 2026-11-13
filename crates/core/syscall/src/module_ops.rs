@@ -52,7 +52,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::syscall_nr::MODULE_MAX_BYTES;
 use azos_drv_sys::kprintln;
 use azos_arch::{ArchPlatform, ARCH};
@@ -147,7 +147,7 @@ pub fn module_tokens_release(tid: u32) -> usize {
     TOKENS.lock().release_all(tid)
 }
 
-fn err(e: Errno) -> i64 {
+fn err(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
@@ -161,12 +161,12 @@ pub fn caller_holds_token() -> bool {
 /// `DOMAIN_MODULE_VERIFY`: see `azos_abi::syscall_nr::DOMAIN_MODULE_VERIFY`.
 pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i64 {
     if len == 0 || len > MODULE_MAX_BYTES || name_len == 0 || name_len as usize > NAME_MAX {
-        return err(Errno::EINVAL);
+        return err(Status::Invalid);
     }
     let mut name = [0u8; NAME_MAX];
     let name_len = name_len as usize;
     if azos_sched::UserSlice::<u8>::new(name_ptr, name_len).read_into(&mut name[..name_len]).is_err() {
-        return err(Errno::EFAULT);
+        return err(Status::Fault);
     }
     let name = &name[..name_len];
 
@@ -178,7 +178,7 @@ pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i6
     while done < len {
         let n = (len - done).min(chunk.len() as u64) as usize;
         if azos_sched::UserSlice::<u8>::new(buf + done, n).read_into(&mut chunk[..n]).is_err() {
-            return err(Errno::EFAULT);
+            return err(Status::Fault);
         }
         h.update(&chunk[..n]);
         done += n as u64;
@@ -210,14 +210,14 @@ pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i6
                     digest[0], digest[1], digest[2], digest[3], why, prior + 1
                 );
             }
-            return err(Errno::EPERM);
+            return err(Status::Refused);
         }
     }
 
     let page = azos_arch::PAGE_SIZE as u64;
     let max_pages = len.div_ceil(page) as usize;
     let nonce = NONCE.fetch_add(0x9e37_79b9, Ordering::Relaxed) | 1;
-    let Some(row) = crate::module_tokens::row_of(MODULE_SHA256, name) else { return err(Errno::EPERM) };
+    let Some(row) = crate::module_tokens::row_of(MODULE_SHA256, name) else { return err(Status::Refused) };
     let slot = TOKENS.lock().grant(tid, nonce, max_pages, row);
     kprintln!(
         "[LX] module verified: tid {} {} sha256 {:02x}{:02x}{:02x}{:02x}... ({} bytes, up to {} pages executable)",
@@ -235,38 +235,38 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     let nonce = token as u32;
     // One attempt per verification, whatever happens below.
     let Some((max_pages, row)) = TOKENS.lock().take(slot, tid, nonce) else {
-        return err(Errno::EPERM);
+        return err(Status::Refused);
     };
     let module = MODULE_SHA256.get(row).map_or("?", |r| r.0);
     let page = azos_arch::PAGE_SIZE as u64;
     if len == 0 || addr % page != 0 {
-        return err(Errno::EINVAL);
+        return err(Status::Invalid);
     }
     let pages = len.div_ceil(page);
     if pages > max_pages as u64 {
         azos_drv_sys::kwarn!("[LX] module map_x REFUSED: tid {} asked for {} pages, the token allows {}", tid, pages, max_pages);
         crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModulePages, addr);
-        return err(Errno::EINVAL);
+        return err(Status::Invalid);
     }
-    let Some(end) = addr.checked_add(pages * page) else { return err(Errno::EINVAL) };
+    let Some(end) = addr.checked_add(pages * page) else { return err(Status::Invalid) };
     if end as usize > crate::handlers::USER_VA_TOP {
         crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWindow, addr);
-        return err(Errno::EINVAL);
+        return err(Status::Invalid);
     }
     // Module text lives in the module window, where every relocation of
     // it was checked to reach (Kconfig LX_MODULE_WINDOW_*).
     if !crate::module_window::contains(addr as usize, end as usize) {
         azos_drv_sys::kwarn!("[LX] module map_x REFUSED: tid {} range {:#x}+{:#x} is outside the module window", tid, addr, len);
         crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWindow, addr);
-        return err(Errno::EINVAL);
+        return err(Status::Invalid);
     }
     if POSTRELOC && module_postreloc::placement(MODULE_POSTRELOC, module.as_bytes(), addr, pages * page) != Reloc::Placed {
         refuse_postreloc(tid, module, "the range is not the text placement the build computed");
-        return err(Errno::EPERM);
+        return err(Status::Refused);
     }
     let pt = azos_sched::current_user_pt();
     if pt == 0 {
-        return err(Errno::EPERM);
+        return err(Status::Refused);
     }
     // No sibling thread maps or unmaps while the range is checked and flipped
     // (`set_user_range_exec` holds the space's records as well).
@@ -279,7 +279,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         Err(_) => {
             azos_drv_sys::kwarn!("[LX] module map_x REFUSED: tid {} range {:#x}+{:#x} is not the caller's own private RW memory", tid, addr, len);
             crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleMemory, addr);
-            return err(Errno::EINVAL);
+            return err(Status::Invalid);
         }
     };
     // Read the freeze back through the walk the copy path uses: a page that
@@ -289,7 +289,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         if azos_mm::vmm::user_write_would_be_permitted(pt, v) || azos_mm::vmm::user_exec_is_set(pt, v) {
             azos_drv_sys::kerr!("[LX] module map_x REFUSED: tid {} page {:#x} is not frozen read-only; range unmapped", tid, v);
             frozen.abort();
-            return err(Errno::EINVAL);
+            return err(Status::Invalid);
         }
         v += page as usize;
     }
@@ -320,7 +320,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
             drop(_mm);
             azos_sched::task_exit_with_code(module_postreloc::TAMPER_EXIT_STATUS);
         }
-        return err(Errno::EPERM);
+        return err(Status::Refused);
     }
     // Phase two: read-execute.
     if !committed {
@@ -337,7 +337,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
             azos_drv_sys::kerr!("[LX] module map_x W^X VIOLATED: tid {} page {:#x} is writable after the flip; range unmapped", tid, va);
             crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWx, addr);
             azos_mm::vmm::unmap_user_range_and_free(pt, addr as usize, end as usize);
-            return err(Errno::EINVAL);
+            return err(Status::Invalid);
         }
         va += page as usize;
     }

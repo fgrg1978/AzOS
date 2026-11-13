@@ -17,7 +17,7 @@
 //! the descriptor and sets its `n_words`.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms, CapType};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{
     DOMAIN_MEMINFO, DOMAIN_NET_GETIP, DOMAIN_SOCKET, DOMAIN_TASKINFO,
     NODE_MKDIRAT, NODE_READDIR, NODE_RENAMEAT, NODE_STATAT, NODE_STATFS, NODE_TRUNCATEAT, NODE_UNLINKAT,
@@ -59,11 +59,11 @@ pub(crate) struct Call {
 /// The errno a refused capability check answers with.
 pub(crate) fn errno_cap(e: CapError) -> i64 {
     match e {
-        CapError::Stale | CapError::Revoked => Errno::ECAPSTALE.to_syscall_ret(),
-        CapError::WrongKind => Errno::ECAPKIND.to_syscall_ret(),
-        CapError::MissingPerms => Errno::ECAPPERMS.to_syscall_ret(),
+        CapError::Stale | CapError::Revoked => Status::CapStale.to_syscall_ret(),
+        CapError::WrongKind => Status::CapKind.to_syscall_ret(),
+        CapError::MissingPerms => Status::CapPerms.to_syscall_ret(),
         CapError::Contained => crate::handlers::E_CONTAINED,
-        CapError::NoSpace => Errno::EMFILE.to_syscall_ret(),
+        CapError::NoSpace => Status::TableFull.to_syscall_ret(),
     }
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn sys_invoke(
     out: &mut SyscallOut,
 ) -> i64 {
     if handle > u32::MAX as u64 || opw & !(INVOKE_OP_MASK | INVOKE_FLAGS_KNOWN) != 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let regs = opw & INVOKE_REGS != 0;
     let mut c = Call {
@@ -102,18 +102,18 @@ pub(crate) fn sys_invoke(
         c.w[..INVOKE_REG_WORDS].copy_from_slice(&[a2, a3, a4, a5]);
     } else {
         if a3 != 0 || a4 != 0 || a5 != 0 {
-            return Errno::EINVAL.to_syscall_ret();
+            return Status::Invalid.to_syscall_ret();
         }
         desc = match azos_sched::UserPtr::<MsgDesc>::new(a2).read() {
             Ok(d) => d,
-            Err(_) => return Errno::EFAULT.to_syscall_ret(),
+            Err(_) => return Status::Fault.to_syscall_ret(),
         };
         // The descriptor carries words only: an op takes no capabilities in
         // it (a transfer is an IPC call).
         // With Kconfig IPC_LABELS off nothing enforces a label, so one is
         // refused here as on the IPC calls (`ipc_v2::xfers`).
         if !desc.well_formed() || (desc.n_caps != 0 && !cfg!(feature = "invoke-desc-caps-canary")) || (desc.label != 0 && !azos_ipc::endpoint::label::ENABLED) {
-            return Errno::EINVAL.to_syscall_ret();
+            return Status::Invalid.to_syscall_ret();
         }
         c.w[..desc.n_words as usize].copy_from_slice(&desc.words[..desc.n_words as usize]);
     }
@@ -131,7 +131,7 @@ pub(crate) fn sys_invoke(
             desc.n_words = c.nrep as u8;
             desc.words[..c.nrep].copy_from_slice(&c.rep[..c.nrep]);
             if azos_sched::UserPtr::<MsgDesc>::new(a2).write(&desc).is_err() {
-                return Errno::EFAULT.to_syscall_ret();
+                return Status::Fault.to_syscall_ret();
             }
         }
     }
@@ -150,10 +150,10 @@ fn type_of(handle: u32) -> Option<CapType> {
 /// Give the op to the family that owns the handle's type, once the op belongs
 /// to the handle's kind and the image's profile lists its class.
 fn dispatch(c: &mut Call) -> i64 {
-    let Some(t) = type_of(c.handle) else { return Errno::ECAPKIND.to_syscall_ret() };
+    let Some(t) = type_of(c.handle) else { return Status::CapKind.to_syscall_ret() };
     let kind = t.kind() as u8;
     if op_kind(c.op) != kind {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     // The image's op classes (`ImageProfile::ops`): unlisted is refused like an
     // unlisted syscall number, with the task killed (audit mode records it).
@@ -179,7 +179,7 @@ fn dispatch(c: &mut Call) -> i64 {
         t if t == ty::FILE || t == ty::SOCKET => node_op(c),
         t if t == ty::SHM => memobj_op(c),
         t if t == ty::TRACE => crate::trace_ctl::trace_op(c.handle as u64, c.op, c.w[0]),
-        _ => Errno::ECAPKIND.to_syscall_ret(),
+        _ => Status::CapKind.to_syscall_ret(),
     }
 }
 
@@ -188,7 +188,7 @@ fn console_op(c: &mut Call) -> i64 {
     let (need, contained_ok) = match c.op {
         LOG_CONSOLE_WRITE => (CapPerms::WRITE, true),
         LOG_CONSOLE_WAIT => (CapPerms::READ, false),
-        _ => return Errno::EINVAL.to_syscall_ret(),
+        _ => return Status::Invalid.to_syscall_ret(),
     };
     let cap: Cap<targets::Console> = Cap::from_raw(CapHandle::from_raw(c.handle));
     // The console is where a contained program still reports: `WRITE` skips the
@@ -210,7 +210,7 @@ fn console_op(c: &mut Call) -> i64 {
 fn domain_self_op(c: &mut Call) -> i64 {
     use azos_abi::syscall_nr::{SUBREAPER_CLEAR, SUBREAPER_GET, SUBREAPER_SET};
     if !is_domain_self(c.handle) {
-        return Errno::ECAPKIND.to_syscall_ret();
+        return Status::CapKind.to_syscall_ret();
     }
     let w = c.w;
     match c.op {
@@ -221,7 +221,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
             SUBREAPER_GET => azos_sched::scheduler::task_subreaper(None) as i64,
             SUBREAPER_SET => azos_sched::scheduler::task_subreaper(Some(true)) as i64,
             SUBREAPER_CLEAR => azos_sched::scheduler::task_subreaper(Some(false)) as i64,
-            _ => Errno::EINVAL.to_syscall_ret(),
+            _ => Status::Invalid.to_syscall_ret(),
         },
         DOMAIN_SET_FILTER => azos_sched::seccomp::activate_profile(w[0]),
         DOMAIN_PLEDGE => domain_pledge(c.tid, w[0]),
@@ -232,7 +232,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
         DOMAIN_UPTIME => crate::handlers::sys_uptime(),
         DOMAIN_WAIT => crate::handlers::sys_domain_wait(w[0], w[1], w[2]),
         DOMAIN_MPROTECT => crate::handlers::sys_mprotect(w[0], w[1], w[2]),
-        DOMAIN_SET_CLEAR_TID if w[0] & 3 != 0 => azos_abi::error::Errno::EINVAL.to_syscall_ret(),
+        DOMAIN_SET_CLEAR_TID if w[0] & 3 != 0 => azos_abi::error::Status::Invalid.to_syscall_ret(),
         DOMAIN_SET_CLEAR_TID => {
             azos_sched::group::set_current_clear_tid(w[0]);
             0
@@ -246,7 +246,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
         DOMAIN_SUP_GIVE_UP => crate::ushell::sys_sup_give_up(c.tid, w[0]),
         #[cfg(any(feature = "linux-abi", feature = "domain-child-cap-canary"))]
         azos_abi::invoke::DOMAIN_CHILD_CAP => crate::domain_cap::child_cap(c.tid, w[0]),
-        _ => Errno::EINVAL.to_syscall_ret(),
+        _ => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -256,11 +256,11 @@ fn domain_self_op(c: &mut Call) -> i64 {
 fn domain_pledge(tid: u32, req: u64) -> i64 {
     use azos_sched::domain::{self, PledgeError};
     let key = azos_sched::idx_for_tid(tid).map_or(domain::NONE, azos_sched::task_domain);
-    let Ok(req) = u32::try_from(req) else { return Errno::EINVAL.to_syscall_ret() };
+    let Ok(req) = u32::try_from(req) else { return Status::Invalid.to_syscall_ret() };
     match domain::pledge_narrow(key, req) {
         Ok(mask) => i64::from(mask),
-        Err(PledgeError::NoDomain | PledgeError::Unknown) => Errno::EINVAL.to_syscall_ret(),
-        Err(PledgeError::Widen) => Errno::EACCES.to_syscall_ret(),
+        Err(PledgeError::NoDomain | PledgeError::Unknown) => Status::Invalid.to_syscall_ret(),
+        Err(PledgeError::Widen) => Status::Denied.to_syscall_ret(),
     }
 }
 
@@ -272,7 +272,7 @@ fn port_op(c: &mut Call) -> i64 {
         PORT_BIND if c.w[0] & 0xFF == azos_abi::syscall_nr::PORT_SRC_IRQ => port_bind_irq(c),
         PORT_BIND => crate::ipc_handlers::sys_port_bind_typed(h, c.w[0], c.w[1], c.w[2], c.w[3]),
         PORT_DESTROY => crate::ipc_handlers::sys_port_destroy_typed(h),
-        _ => Errno::EINVAL.to_syscall_ret(),
+        _ => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -281,13 +281,13 @@ fn port_op(c: &mut Call) -> i64 {
 /// port's side ([`port_bind_irq`]).
 fn irq_op(c: &mut Call) -> i64 {
     if c.op != DEVICE_IRQ_ACK {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let line: Cap<targets::Irq> = Cap::from_raw(CapHandle::from_raw(c.handle));
     // An ACK is not a write to anything outside: a contained program keeps
     // its drivers' lines.
     match azos_ipc::cap_store::with_table(c.tid, |t| t.get_op_uncontained(line, CapPerms::READ, c.op)) {
-        None => Errno::ECAPSTALE.to_syscall_ret(),
+        None => Status::CapStale.to_syscall_ret(),
         Some(Err(e)) => {
             crate::handlers::note_typed_denial_for(c.tid, ty::IRQ, e);
             errno_cap(e)
@@ -325,7 +325,7 @@ fn port_bind_irq(c: &mut Call) -> i64 {
     let w = c.w;
     let flags = w[0] & !0xFF;
     if flags & !PORT_BIND_F_REMOVE != 0 || w[1] > u32::MAX as u64 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let port: Cap<targets::Port> = Cap::from_raw(CapHandle::from_raw(c.handle));
     let line: Cap<targets::Irq> = Cap::from_raw(CapHandle::from_raw(w[1] as u32));
@@ -335,7 +335,7 @@ fn port_bind_irq(c: &mut Call) -> i64 {
         Ok((irq, r))
     });
     match resolved {
-        None => Errno::ECAPSTALE.to_syscall_ret(),
+        None => Status::CapStale.to_syscall_ret(),
         Some(Err(Refusal::Port(e))) => crate::ipc_handlers::errno_for_port_err(PortCapError::Cap(e)),
         Some(Err(Refusal::Line(e))) => {
             crate::handlers::note_typed_denial_for(c.tid, ty::IRQ, e);
@@ -358,7 +358,7 @@ fn port_bind_irq(c: &mut Call) -> i64 {
 fn endpoint_op(c: &mut Call) -> i64 {
     match c.op {
         ENDPOINT_DERIVE => endpoint_derive(c),
-        _ => Errno::EINVAL.to_syscall_ret(),
+        _ => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -367,9 +367,9 @@ fn endpoint_op(c: &mut Call) -> i64 {
 /// (`crate::caps::sys_cap_derive`): a copy born expired is refused first.
 fn endpoint_derive(c: &mut Call) -> i64 {
     use azos_ipc::cap::{Caveat, Caveats};
-    let Some(d) = EndpointDerive::decode(&c.w) else { return Errno::EINVAL.to_syscall_ret() };
+    let Some(d) = EndpointDerive::decode(&c.w) else { return Status::Invalid.to_syscall_ret() };
     if u64::from(d.rights) & !(CapPerms::ALL.bits() as u64) != 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let mut caveats = Caveats::NONE;
     // A declassification warrant is not a restriction and does not go through
@@ -381,7 +381,7 @@ fn endpoint_derive(c: &mut Call) -> i64 {
         if d.kinds[i] == azos_ipc::cap::caveat::DECLASSIFY {
             let bits = d.args[i];
             if declassify != 0 || bits == 0 || bits & !u64::from(azos_abi::ipc_msg::LABEL_KNOWN) != 0 {
-                return Errno::EINVAL.to_syscall_ret();
+                return Status::Invalid.to_syscall_ret();
             }
             declassify = bits as u32;
             continue;
@@ -400,7 +400,7 @@ fn endpoint_derive(c: &mut Call) -> i64 {
             crate::handlers::durable_bucket(c.tid),
             [d.expiry_ns, now, c.handle as u64],
         );
-        return Errno::EDEADLINE.to_syscall_ret();
+        return Status::Deadline.to_syscall_ret();
     }
     match azos_ipc::endpoint::mint_badged_issued(
         c.tid, CapHandle::from_raw(c.handle), d.badge, CapPerms::from_bits_truncate(d.rights), d.expiry_ns, &caveats,
@@ -421,7 +421,7 @@ fn memobj_op(c: &mut Call) -> i64 {
         MEMOBJ_ACQUIRE => crate::ipc_handlers::sys_shm_acquire_typed(h, c.w[0]),
         MEMOBJ_END_DROP => crate::ipc_handlers::sys_shm_end_drop_typed(h, c.w[0]),
         MEMOBJ_RESTORE => crate::ipc_handlers::sys_shm_restore_typed(h),
-        _ => Errno::EINVAL.to_syscall_ret(),
+        _ => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -463,6 +463,6 @@ fn node_op(c: &mut Call) -> i64 {
         NODE_UNLINKAT => h::sys_unlinkat(hd, w[0], w[1]),
         NODE_RENAMEAT => h::sys_renameat(hd, w[0], w[1]),
         NODE_TRUNCATEAT => h::sys_truncateat(hd, w[0], w[1]),
-        _ => Errno::EINVAL.to_syscall_ret(),
+        _ => Status::Invalid.to_syscall_ret(),
     }
 }

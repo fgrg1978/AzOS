@@ -28,10 +28,10 @@
 //! `azos_sched::domain::WALK_MAX` (8) ancestors, so a parent's limit holds
 //! whatever the descendant is granted. A refusal is recorded by
 //! `domain::check_create` (`subtree-policy`; the record's subject is the
-//! caller's Domain key where the rule table says "node") and answers `EACCES`.
+//! caller's Domain key where the rule table says "node") and answers `Denied`.
 
 use azos_abi::cap::CapPerms;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::families::*;
 use azos_sched::domain::{self, Create, Limits};
 use azos_devif::families::{BEHAVIOR_LAYERS, KEY_MAX, KEY_WORDS, VALUE_MAX, VALUE_WORDS};
@@ -44,7 +44,7 @@ use crate::khost::Caller;
 /// Each answers as the syscall does: 0 or a value, or a negative errno. The
 /// capability has been checked before any of these runs.
 pub trait FamilyOps: Sync {
-    /// `FLIGHT_OP_ARM` / `FLIGHT_OP_DISARM`. `-ENOSYS` without the Robot domain.
+    /// `FLIGHT_OP_ARM` / `FLIGHT_OP_DISARM`. `Unsupported` without the Robot domain.
     fn flight(&self, op: u64) -> i64;
     /// `BEHAVIOR_OP_*` on a validated `layer` (0 for the status read).
     fn behavior(&self, op: u64, layer: u64) -> i64;
@@ -73,23 +73,23 @@ fn family_ops() -> Option<&'static dyn FamilyOps> {
     *FAMILY_OPS.lock()
 }
 
-fn errno(e: Errno) -> i64 {
+fn errno(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
 /// The outcome an op's family answer means: 0 and positive values are served,
-/// `-ENOSYS` is a build without the domain, `-ENOENT` an unset key, the rest
+/// `Unsupported` is a build without the domain, `NotFound` an unset key, the rest
 /// a failure of the operation.
 fn outcome_of(r: i64) -> u32 {
     if r >= 0 {
         outcome::OK
-    } else if r == errno(Errno::ENOSYS) {
+    } else if r == errno(Status::Unsupported) {
         outcome::UNSUPPORTED
-    } else if r == errno(Errno::ENOENT) {
+    } else if r == errno(Status::NotFound) {
         outcome::NO_RESOURCE
-    } else if r == errno(Errno::EINVAL) {
+    } else if r == errno(Status::Invalid) {
         outcome::BAD_ARGUMENT
-    } else if r == errno(Errno::EACCES) {
+    } else if r == errno(Status::Denied) {
         outcome::REFUSED
     } else {
         outcome::FAULT
@@ -107,7 +107,7 @@ fn gate<T: Default>(who: &Caller, class: CapPerms, cmd: &'static str) -> Result<
 }
 
 /// The check of every creation the subtree policy can limit: `Ok`, or the
-/// answer of the syscall (`-EACCES`, recorded) when the calling task's Domain,
+/// answer of the syscall (`Denied`, recorded) when the calling task's Domain,
 /// or an ancestor's `subtree` row, forbids `what`. Call it before the object is
 /// made and with no spinlock held (a refusal is recorded durably).
 pub fn creation_gate(what: Create) -> Result<(), i64> {
@@ -115,7 +115,7 @@ pub fn creation_gate(what: Create) -> Result<(), i64> {
         return Ok(());
     }
     let key = azos_sched::idx_for_tid(azos_sched::current_task_tid()).map_or(domain::NONE, azos_sched::task_domain);
-    domain::check_create(key, what).map_err(|_| errno(Errno::EACCES))
+    domain::check_create(key, what).map_err(|_| errno(Status::Denied))
 }
 
 /// Bind the topology's `[policy.NAME]` rows that name the task row `row` to
@@ -311,9 +311,9 @@ impl azos_devif::Ota for OtaServer {
                 let r = ops.ota(OTA_OP_SWITCH);
                 if r >= 0 {
                     Out::ok(r as u32)
-                } else if r == errno(Errno::EBUSY) {
+                } else if r == errno(Status::Busy) {
                     Out::err(outcome::BUSY)
-                } else if r == errno(Errno::EAGAIN) {
+                } else if r == errno(Status::Again) {
                     Out::err(outcome::NOT_READY)
                 } else {
                     Out::err(outcome_of(r))

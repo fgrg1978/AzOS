@@ -5,7 +5,7 @@
 //! Pure: [`ReqBuilder::finish`] returns a `SpawnReq` whose pointers name the
 //! builder's own buffers, so the builder must outlive the call. Limits are
 //! enforced here as well as by the kernel, so the shell can say what was too
-//! big instead of reporting `-EINVAL`. `tests/host/sh-tests` checks the
+//! big instead of reporting `Invalid`. `tests/host/sh-tests` checks the
 //! result against `SpawnReq::check_shape`, the kernel's own check.
 
 use azos_abi::ushell::{

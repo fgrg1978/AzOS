@@ -24,7 +24,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use azos_abi::cap::CapPerms;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CAP_MODE_DUP, CAP_MODE_MOVE};
 use azos_devif::infer::{model_ref, Done, Tensor, HINT_NONE};
 use azos_devif::{outcome, Cap, IdlError, IdlResult, Infer, InferIdl, MsgDesc, Out, Transport};
@@ -280,11 +280,11 @@ fn a_refusal_is_never_a_class() {
 /// interface's is `Malformed`.
 #[test]
 fn a_call_that_errors_is_a_missing_verdict() {
-    let ed = Errno::EDEADLINE.to_syscall_ret() as isize;
+    let ed = Status::Deadline.to_syscall_ret() as isize;
     let table = [
         (IdlError::DeadlineExpired, MlOutcome::Late),
         (IdlError::Transport(ed), MlOutcome::Late),
-        (IdlError::Transport(Errno::EBUSY.to_syscall_ret() as isize), MlOutcome::Unavailable),
+        (IdlError::Transport(Status::Busy.to_syscall_ret() as isize), MlOutcome::Unavailable),
         (IdlError::Transport(-1), MlOutcome::Unavailable),
         (IdlError::PeerDied, MlOutcome::Unavailable),
         (IdlError::NoConnection, MlOutcome::Unavailable),
@@ -526,16 +526,16 @@ fn an_outcome_survives_the_word() {
     assert_eq!(MlOutcome::from_word(0x777), MlOutcome::Malformed);
 }
 
-/// **A grant the task does not hold is not "no grant"**: only `-ENOENT` runs the
+/// **A grant the task does not hold is not "no grant"**: only `NotFound` runs the
 /// engine without a model; a stale or failed lookup leaves a model that was
 /// meant to run unreachable, and that is a stop.
 ///
 /// **Canary `ml-grant-canary`**: every failure counts as no grant, red.
 #[test]
 fn a_grant_the_task_does_not_hold_is_not_off() {
-    assert_eq!(grant_of(Errno::ENOENT.to_syscall_ret() as isize), Grant::None);
+    assert_eq!(grant_of(Status::NotFound.to_syscall_ret() as isize), Grant::None);
     assert_eq!(grant_of(7), Grant::Held(7));
-    for ret in [Errno::ECAPSTALE.to_syscall_ret() as isize, Errno::ENOMEM.to_syscall_ret() as isize, -1, 0] {
+    for ret in [Status::CapStale.to_syscall_ret() as isize, Status::NoMemory.to_syscall_ret() as isize, -1, 0] {
         assert_eq!(grant_of(ret), Grant::Unheld, "{ret}");
     }
 }

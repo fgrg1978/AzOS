@@ -7,7 +7,7 @@
 //! `pi_state`s; N9's bucket code calls it through [`PiBucket`] and runs it
 //! from its [`PiTable`], which the Linux personality reaches through
 //! [`sys_futex_pi`]. Kconfig `FUTEX_PI` (default n): n, the pool is empty and the PI operations return
-//! `ENOSYS` exactly as today.
+//! `Unsupported` exactly as today.
 //!
 //! # The word (Linux protocol, bit-exact)
 //!
@@ -23,15 +23,15 @@
 //!
 //! * `LOCK_PI`: no TID in the word -> take it (`TID | (word & OWNER_DIED)`:
 //!   the bit is kept, user space reports `EOWNERDEAD` from it), return 0.
-//!   Owned -> attach/create the `pi_state` (owner = word's TID, `ESRCH` if
+//!   Owned -> attach/create the `pi_state` (owner = word's TID, `NoTask` if
 //!   no such task in the caller's futex namespace), set `FUTEX_WAITERS`,
 //!   block on the graph (`EdgeKind::FutexPi`), sleep; `EDEADLK` on a cycle
-//!   or when the caller is the owner; `ETIMEDOUT` (absolute
-//!   `CLOCK_REALTIME`, or `CLOCK_MONOTONIC` for `LOCK_PI2`); `EINTR` never
+//!   or when the caller is the owner; `TimedOut` (absolute
+//!   `CLOCK_REALTIME`, or `CLOCK_MONOTONIC` for `LOCK_PI2`); `Interrupted` never
 //!   (the call restarts).
-//! * `TRYLOCK_PI`: as `LOCK_PI` without sleeping: `EAGAIN` if owned. Also
+//! * `TRYLOCK_PI`: as `LOCK_PI` without sleeping: `Again` if owned. Also
 //!   takes over an `OWNER_DIED` word with no live owner.
-//! * `UNLOCK_PI`: caller must own the word (`EPERM` otherwise). No waiters
+//! * `UNLOCK_PI`: caller must own the word (`Refused` otherwise). No waiters
 //!   -> word = 0. Waiters -> ownership passes to the top waiter **in the
 //!   kernel**: word = `new TID | FUTEX_WAITERS`, the bit ALWAYS set, even
 //!   for the last waiter (as Linux): the new owner's
@@ -40,7 +40,7 @@
 //!   holding the lock.
 //! * `WAIT_REQUEUE_PI` (cond var wait, `uaddr` -> PI `uaddr2`) and
 //!   `CMP_REQUEUE_PI` (`nr_wake` must be 1, `uaddr != uaddr2`, else
-//!   `EINVAL`): the waker atomically tries to take `uaddr2`
+//!   `Invalid`): the waker atomically tries to take `uaddr2`
 //!   for the top waiter ([`proxy_lock`]; it wakes owning it). The rest wake
 //!   marked requeued and each runs its own `LOCK_PI` on `uaddr2`, with no
 //!   bucket lock held (`waitgraph::block_prepare` enqueues only the
@@ -115,7 +115,7 @@ impl PiStateId {
 }
 
 /// A fault reading or writing the user word (unmapped, not writable):
-/// `EFAULT` to user space.
+/// `Fault` to user space.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct UserFault;
 
@@ -132,7 +132,7 @@ pub trait PiBucket {
     /// Atomic compare-and-exchange on the user word; returns the value seen.
     fn cmpxchg_word(&mut self, expected: u32, new: u32) -> Result<u32, UserFault>;
     /// The TID of a live task in the caller's futex namespace, as a
-    /// scheduler slot, or `None` (`ESRCH`). A task mid-exit is not live
+    /// scheduler slot, or `None` (`NoTask`). A task mid-exit is not live
     ///: a PI word never gets it as its owner.
     fn task_of_tid(&self, tid: u32) -> Option<TaskId>;
     /// Is `tid` a task mid-exit ([`Self::task_of_tid`] says `None` for it)?
@@ -159,11 +159,11 @@ pub enum LockPiStep {
     /// then sleeps until woken or the
     /// timeout, then calls [`PiFutexOps::lock_pi_finish`].
     Block(PendingBlock),
-    /// Return `-errno` (EAGAIN for TRYLOCK_PI owned, EDEADLK, ESRCH,
-    /// EFAULT, EINVAL).
+    /// Return `-errno` (Again for TRYLOCK_PI owned, EDEADLK, NoTask,
+    /// Fault, Invalid).
     Err(i32),
     /// The word's owner is mid-exit (Linux
-    /// `handle_exit_race`'s EAGAIN/EBUSY): N9 drops the bucket lock, lets
+    /// `handle_exit_race`'s Again/Busy): N9 drops the bucket lock, lets
     /// the exit run (a sleep of Kconfig `FUTEX_PI_EXIT_RETRY_US`, so a
     /// higher-priority locker cannot starve it), then prepares again; never
     /// seen by user space.
@@ -181,7 +181,7 @@ pub trait PiFutexOps: Sync {
     /// After the sleep, under the bucket lock again: if the caller now owns
     /// the word, fix the word (`TID | WAITERS`, `OWNER_DIED` kept
     /// when the handover came from `owner_died`) and return 0; on timeout
-    /// leave the graph (`UnblockReason::Timeout`) and return `-ETIMEDOUT`
+    /// leave the graph (`UnblockReason::Timeout`) and return `TimedOut`
     /// (unless ownership arrived meanwhile: then 0, as Linux).
     fn lock_pi_finish(&self, b: &mut dyn PiBucket, me: TaskId, timed_out: bool) -> i32;
 
@@ -195,10 +195,10 @@ pub trait PiFutexOps: Sync {
     fn unlock_pi(&self, b: &mut dyn PiBucket, me: TaskId) -> Result<Option<TaskId>, i32>;
 
     /// `CMP_REQUEUE_PI` with both buckets locked (N9 locks them in address
-    /// order). `cmpval` is checked against `from`'s word first (`EAGAIN`).
+    /// order). `cmpval` is checked against `from`'s word first (`Again`).
     /// Returns (woken-and-owning, requeued) counts, or `-errno`. Unused:
     /// the table runs requeue-PI itself (`PiBucket` cannot reach `from`'s
-    /// rows) with [`proxy_lock`]; this one answers `ENOSYS`.
+    /// rows) with [`proxy_lock`]; this one answers `Unsupported`.
     fn cmp_requeue_pi(
         &self,
         from: &mut dyn PiBucket,
@@ -261,7 +261,7 @@ pub const fn lock_word(word: u32, my_tid: u32) -> LockWord {
 
 /// The word an owner whose TID no longer names a task leaves behind:
 /// taken over by `my_tid` when the word says `FUTEX_OWNER_DIED` (the bit
-/// kept, `FUTEX_WAITERS` kept), else `None` (`ESRCH`).
+/// kept, `FUTEX_WAITERS` kept), else `None` (`NoTask`).
 #[inline]
 pub const fn takeover_word(word: u32, my_tid: u32) -> Option<u32> {
     if word & FUTEX_OWNER_DIED == 0 {
@@ -657,7 +657,7 @@ fn fixup_heir(b: &mut dyn PiBucket, w: u32, my_tid: u32) -> Result<bool, i32> {
 /// being requeued behind it (their own `LOCK_PI` will block on it).
 /// `Ok(true)`: the top wakes owning the word. `Ok(false)`: the word is
 /// owned (or names the top already: its own `LOCK_PI` answers `EDEADLK`),
-/// so the top is requeued like the rest. `Err(-EFAULT)`: the word faulted.
+/// so the top is requeued like the rest. `Err(Fault)`: the word faulted.
 pub fn proxy_lock(b: &mut dyn PiBucket, top_tid: u32, more: bool) -> Result<bool, i32> {
     loop {
         let w = b.read_word().map_err(|_| -EFAULT)?;
@@ -938,7 +938,7 @@ impl PiFutexOps for PiFutex {
 }
 
 /// Install N10's implementation. Called once at boot when `FUTEX_PI` is y;
-/// N9's dispatcher reads [`ops`] and returns `ENOSYS` while it is `None`.
+/// N9's dispatcher reads [`ops`] and returns `Unsupported` while it is `None`.
 pub fn register(ops: &'static dyn PiFutexOps) {
     if ENABLED {
         OPS.put(ops);
@@ -972,7 +972,7 @@ pub enum PiCmd {
 /// find the key of `uaddr` in the caller's process (or `proc_id`'s), lock
 /// its bucket, run [`PiFutexOps`] (on `Block`: drop the lock,
 /// [`block_commit`], sleep to the deadline, relock, `lock_pi_finish`,
-/// restart on `-EINTR`), wake what the ops return after unlocking.
+/// restart on `Interrupted`), wake what the ops return after unlocking.
 pub trait PiTable: Sync {
     /// One PI `futex` call by the current task. Returns 0 or `-errno`.
     fn call(&self, uaddr: u64, cmd: PiCmd) -> i64;

@@ -119,12 +119,12 @@ pub enum LoginRight {
 }
 
 impl LoginRight {
-    /// From the lookup's answer: a handle, `-ENOENT` (none granted), or
+    /// From the lookup's answer: a handle, `NotFound` (none granted), or
     /// anything else (granted and not held, or the lookup failed).
     pub fn of(rc: isize) -> Self {
         if rc > 0 {
             LoginRight::Held(rc as u32)
-        } else if rc == azos_abi::error::Errno::ENOENT.to_syscall_ret() as isize {
+        } else if rc == azos_abi::error::Status::NotFound.to_syscall_ret() as isize {
             LoginRight::NotGranted
         } else {
             LoginRight::Missing

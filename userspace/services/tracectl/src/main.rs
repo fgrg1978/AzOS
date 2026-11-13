@@ -9,7 +9,7 @@
 //! which no slot is granted with), so the refusal is the kernel's
 //! capability check and is recorded. The null handle would not do:
 //! `SYS_INVOKE` reads an op in the namespace of the handle's type, and a null
-//! handle's type has no tracer ops (`-EINVAL`, before any table is read).
+//! handle's type has no tracer ops (`Invalid`, before any table is read).
 //!
 //! The kernel writes one ring per CPU in one shared region
 //! (`azos_rings::region::trace`); this program maps it, is the single consumer of
@@ -189,7 +189,7 @@ fn root_dir() -> Result<u32, i32> {
 }
 
 /// Open `path` (not NUL-terminated; a leading `/` names the same file as none)
-/// beneath `root`: `NODE_OPENAT`. A name of 64 bytes or more is `-EINVAL`.
+/// beneath `root`: `NODE_OPENAT`. A name of 64 bytes or more is `Invalid`.
 fn open_beneath(root: u32, path: &[u8], flags: u64) -> isize {
     let path = sys::below_root(path);
     let mut p = [0u8; 64];
@@ -204,7 +204,7 @@ fn err_rc(what: &[u8], r: isize) -> i32 {
     let mut o = Out { buf: [0; 2048], len: 0, file: None, quiet: false };
     o.s(b"tracectl: ");
     o.s(what);
-    if r == -(azos_abi::error::Errno::ENOSYS as isize) {
+    if r == -(azos_abi::error::Status::Unsupported as isize) {
         o.s(b": the tracer is compiled out (KTRACE)\n");
     } else {
         o.s(b" refused: ");

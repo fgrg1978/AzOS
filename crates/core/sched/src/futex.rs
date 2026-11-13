@@ -11,7 +11,7 @@
 //!
 //! A waiter blocks on `WaitReason::Timer(deadline)` and a wake addresses it
 //! by TID with that reason. A forced stop (`exit_group`, a kill) wakes it
-//! through the same wake; it answers `EINTR` and the stop takes it at its
+//! through the same wake; it answers `Interrupted` and the stop takes it at its
 //! syscall boundary. Under the Linux personality a signal to deliver ends
 //! the wait with `EINTR` as well, as on Linux.
 
@@ -45,7 +45,7 @@ impl FutexEnv for KernelEnv {
     }
     fn stopped(&self) -> bool {
         // A forced stop, or (Linux personality) a signal to deliver: Linux
-        // ends a futex wait with EINTR then (plan note CB 09-10).
+        // ends a futex wait with Interrupted then (plan note CB 09-10).
         crate::scheduler::current_stop_request().is_some()
             || (azos_limits::LINUX_ABI && crate::scheduler::signal::current_deliverable())
     }
@@ -102,13 +102,13 @@ fn errno(r: WaitResult) -> i64 {
 /// (Linux's `fault_in` retry around `get_futex_value_locked`): a look under the
 /// table lock faults nothing in and never spins on the region table, so `None`
 /// may only mean "not now". `true`: the word is reachable, look again. `false`:
-/// it never will be, `EFAULT`.
+/// it never will be, `Fault`.
 pub type Settle<'a> = &'a dyn Fn() -> bool;
 
 /// Wait on the word `look` names (its key and value, [`Look`]) while it holds
 /// `expected`, until a wake, the absolute deadline (timer ticks; `None`:
-/// none) or a forced stop. Returns 0 (woken), `-EAGAIN` (the word differs),
-/// `-ETIMEDOUT`, `-EINTR` or `-EFAULT`. The waiter is filed under the key of
+/// none) or a forced stop. Returns 0 (woken), `Again` (the word differs),
+/// `TimedOut`, `Interrupted` or `Fault`. The waiter is filed under the key of
 /// the look, which is taken once, with the table locked.
 pub fn wait(look: Look, settle: Settle, expected: u32, deadline: Option<u64>) -> i64 {
     let tid = crate::scheduler::current_task_tid();
@@ -121,7 +121,7 @@ pub fn wait(look: Look, settle: Settle, expected: u32, deadline: Option<u64>) ->
 }
 
 /// Wake at most `n` waiters on `key`. Returns how many were woken, or
-/// `-EINVAL` with nobody woken when a `FUTEX_WAIT_REQUEUE_PI` waiter is
+/// `Invalid` with nobody woken when a `FUTEX_WAIT_REQUEUE_PI` waiter is
 /// among them (as Linux; never with Kconfig
 /// `FUTEX_PI` n).
 pub fn wake_key(key: Key, n: u32) -> i64 {
@@ -178,9 +178,9 @@ pub fn robust_key(proc_id: u32, addr: u64) -> Key {
 
 /// Linux `FUTEX_REQUEUE` (`cmp` `None`) / `FUTEX_CMP_REQUEUE`: wake up to
 /// `nr_wake` waiters on the word `look` names (`from`), move up to
-/// `nr_requeue` more to `to`. Returns `(woken, moved)`, `-EAGAIN` when the
-/// word does not hold `cmp`, `-ENOSYS` with Kconfig `FUTEX_REQUEUE` off,
-/// `-EINVAL` with nothing done when the two keys differ in kind or a
+/// `nr_requeue` more to `to`. Returns `(woken, moved)`, `Again` when the
+/// word does not hold `cmp`, `Unsupported` with Kconfig `FUTEX_REQUEUE` off,
+/// `Invalid` with nothing done when the two keys differ in kind or a
 /// `FUTEX_WAIT_REQUEUE_PI` waiter is among those it would take (owner
 /// decision 10-10, as Linux).
 pub fn requeue(
@@ -264,8 +264,8 @@ impl PiBucket for PiKeyGuard<'_> {
 
 /// Run `f` on `key`'s PI view under the table lock; the key's entry is
 /// given back afterwards if `f` left its slot empty. `None` when no entry
-/// is free (or Kconfig `FUTEX_PI` is n): the caller answers `ENOMEM` /
-/// `ENOSYS`. The PI code (N10) is the only caller.
+/// is free (or Kconfig `FUTEX_PI` is n): the caller answers `NoMemory` /
+/// `Unsupported`. The PI code (N10) is the only caller.
 pub fn with_pi_key<R>(key: Key, word: &dyn PiWord, f: impl FnOnce(&mut dyn PiBucket) -> R) -> Option<R> {
     let mut t = ft::TABLE.lock_irqsave();
     let entry = t.pi_entry(key)?;
@@ -316,7 +316,7 @@ const EXIT_RETRY_TICKS: u64 = {
 
 /// `lock_pi_finish` for a task that slept on `key`. A word that cannot be read
 /// is faulted in with the lock dropped, because the word decides who owns it; a
-/// word that never can be takes the task off the graph (`-EFAULT`).
+/// word that never can be takes the task off the graph (`Fault`).
 fn pi_finish(ops: &dyn azos_sync::pi_futex::PiFutexOps, key: Key, word: &dyn PiWord, me: TaskId, timed_out: bool) -> Option<i32> {
     use azos_sync::pi_futex as pf;
     loop {
@@ -337,10 +337,10 @@ fn pi_finish(ops: &dyn azos_sync::pi_futex::PiFutexOps, key: Key, word: &dyn PiW
 /// `pi_futex::block_commit` (the wrapper: it holds the `futex-pi-no-edge`
 /// canary; `EDEADLK` ends the call there), sleep on
 /// `WaitReason::Timer(deadline)` with no lock held, relock and finish; a
-/// spurious wake (`-EINTR` from the finish, no stop, no refused block)
+/// spurious wake (`Interrupted` from the finish, no stop, no refused block)
 /// restarts at the prepare. A word that faulted under the lock is faulted in
 /// with it dropped ([`PiWord::fault_in`]) and the step runs again. Returns 0 or
-/// `-errno` (`-ENOSYS` while Kconfig `FUTEX_PI` is n or nothing is registered).
+/// `-errno` (`Unsupported` while Kconfig `FUTEX_PI` is n or nothing is registered).
 pub fn pi_call_key(key: Key, word: &dyn PiWord, cmd: azos_sync::pi_futex::PiCmd) -> i64 {
     use azos_sync::pi_futex::{self as pf, LockPiStep, PiCmd};
     let Some(ops) = pf::ops() else { return -ENOSYS };
@@ -404,7 +404,7 @@ pub fn pi_call_key(key: Key, word: &dyn PiWord, cmd: azos_sync::pi_futex::PiCmd)
 
 /// Runtime canary `canary=futex-requeue-pi-plain`: `FUTEX_CMP_REQUEUE_PI`
 /// takes no PI word for the top waiter and wakes every waiter as a plain
-/// wake, so `FUTEX_WAIT_REQUEUE_PI` returns `EAGAIN` owning nothing.
+/// wake, so `FUTEX_WAIT_REQUEUE_PI` returns `Again` owning nothing.
 static CANARY_REQUEUE_PI_PLAIN: AtomicBool = AtomicBool::new(false);
 
 /// Arm the `futex-requeue-pi-plain` canary (boot only).
@@ -430,9 +430,9 @@ pub fn canary_requeue_pi_no_proxy() {
 /// `to`'s graph object by proxy and it slept on until the handover (
 /// it finishes the lock, Linux `rt_mutex_wait_proxy_lock`); or, woken
 /// requeued or spuriously, it ran its own `LOCK_PI` on `to` with the same
-/// absolute `deadline`. Otherwise `-EAGAIN` (the word differs, or a wake that was not a
-/// requeue-PI took it), `-ETIMEDOUT`, `-EINTR`, `-EFAULT`, `-EDEADLK`
-/// and `LOCK_PI`'s other answers; `-EINVAL` when `from == to`, `-ENOSYS`
+/// absolute `deadline`. Otherwise `Again` (the word differs, or a wake that was not a
+/// requeue-PI took it), `TimedOut`, `Interrupted`, `Fault`, `-EDEADLK`
+/// and `LOCK_PI`'s other answers; `Invalid` when `from == to`, `Unsupported`
 /// while `FUTEX_PI` is n or nothing is registered.
 pub fn wait_requeue_pi(
     look: Look, settle: Settle, to: Key, expected: u32, deadline: Option<u64>, to_word: &dyn PiWord,
@@ -481,8 +481,8 @@ pub fn wait_requeue_pi(
 /// once (`pi_futex::proxy_enqueue`, Linux
 /// `rt_mutex_start_proxy_lock`; [`ft::requeue_pi_key`]). Returns how many
 /// were taken (Linux: woken + requeued), `-EAGAIN` (cmpval), `-EINVAL`
-/// (a waiter is plain or bound elsewhere; `from == to`), `-EFAULT`,
-/// `-ENOSYS` while `FUTEX_PI` is n or nothing is registered.
+/// (a waiter is plain or bound elsewhere; `from == to`), `Fault`,
+/// `Unsupported` while `FUTEX_PI` is n or nothing is registered.
 pub fn cmp_requeue_pi(look: Look, settle: Settle, to: Key, nr_requeue: u32, cmpval: u32, to_word: &dyn PiWord) -> i64 {
     use azos_sync::pi_futex as pf;
     use ft::RequeuePiError as E;

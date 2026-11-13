@@ -1535,7 +1535,7 @@ pub unsafe fn sret_to_user_forked(_entry: usize, _satp: usize, _regs: &crate::ta
 /// aarch64) and ended the machine in `[FATAL] Kernel page fault` (seen once,
 /// riscv64 `-smp 4`, host load 17-25: task `thread`, store to `0x14fb8`,
 /// on the GPIO driver's volume). It is a refusal now,
-/// `false` (EFAULT to the caller), and logged with the task's identity.
+/// `false` (Fault to the caller), and logged with the task's identity.
 ///
 /// K1 (riscv64 with RAM at 0) is the one layout with kernel memory below the
 /// ceiling (see [`USER_STACK_TOP`]); it keeps the old, unchecked behaviour,
@@ -2478,7 +2478,7 @@ fn fork_hooked_inner(
 /// wakes. `before_release(child)` runs before it can run (the Linux clone's
 /// `CLONE_PARENT_SETTID` store); `false` stops it at birth.
 ///
-/// Returns the new TID, `-EAGAIN` (11) when the group, the group table or the
+/// Returns the new TID, `Again` (11) when the group, the group table or the
 /// task pool is full or the group is ending, `-1` for a caller with no user
 /// address space.
 pub fn thread_create_impl(

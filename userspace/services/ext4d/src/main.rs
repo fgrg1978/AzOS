@@ -78,7 +78,7 @@ impl Dev {
         }
         let mut waited = 0;
         loop {
-            let word = |c: &sys::ring::Cqe| c.result().map_or_else(|e| -(e.errno() as i32), |v| v as i32);
+            let word = |c: &sys::ring::Cqe| c.result().map_or_else(|e| -(e.code() as i32), |v| v as i32);
             match self.ring.pop().map(|c| service::completion(self.tag, c.tag(), word(&c))) {
                 Some(service::Completion::Mine(r)) => {
                     if r as isize != buf.len() as isize {

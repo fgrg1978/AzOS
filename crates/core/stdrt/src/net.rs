@@ -8,7 +8,7 @@
 //! read into a [`Kind`] by [`netpure::kind_of`].
 //!
 //! **Blocking is a sleep, not a trap.** `NODE_RECV` and `NODE_RECVFROM` do not
-//! block (0 is "nothing yet" on a stream, `-EAGAIN` on a datagram socket, where
+//! block (0 is "nothing yet" on a stream, `Again` on a datagram socket, where
 //! 0 is an empty datagram) and a full send window answers 0, so a blocking
 //! call polls, sleeping on the absolute sleep (`SYS_SLEEP_UNTIL`, the one way to
 //! wait) for the [`Backoff`] step between looks, never past its deadline. The
@@ -26,7 +26,7 @@
 //! **A listener** is a stream socket given a port by `NODE_BIND` and opened by
 //! `NODE_LISTEN` ([`Socket::listen`], one call for both: the stack's TCP bind
 //! only records the port, and a taken port shows at the listen). `NODE_ACCEPT`
-//! does not block (`-EAGAIN` is "nobody waiting"), so [`Socket::accept`] polls
+//! does not block (`Again` is "nobody waiting"), so [`Socket::accept`] polls
 //! as a receive does. The accepted socket's peer is not reported: the op
 //! answers only the new handle.
 //!
@@ -345,7 +345,7 @@ impl Socket {
             if r > 0 {
                 return Ok(r as usize);
             }
-            // 0 is a full send window; -EAGAIN is degraded mode refusing a
+            // 0 is a full send window; Again is degraded mode refusing a
             // write while it is contained. Both end when the condition does.
             if r == 0 || (r < 0 && netpure::kind_of(r, op) == Kind::WouldBlock) {
                 self.wait(&mut backoff, deadline)?;

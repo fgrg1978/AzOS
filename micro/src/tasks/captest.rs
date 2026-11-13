@@ -134,7 +134,7 @@ pub extern "C" fn main(_region: usize, info: usize) -> ! {
     let rc = sys::syscall(SYS_SPAWN_EX, [b"FAULTER.ELF\0".as_ptr() as usize, 0, 0, 0, 0, 0]);
     check(b"micro: spawn_ex(FAULTER.ELF) [launch granted]", rc > 0, rc);
     let rc = sys::syscall(SYS_SPAWN_EX, [b"ECHO.ELF\0".as_ptr() as usize, 0, 0, 0, 0, 0]);
-    check(b"micro: spawn_ex(ECHO.ELF) [no launch grant] -> -EACCES", rc == -(azos_abi::error::Errno::EACCES as isize), rc);
+    check(b"micro: spawn_ex(ECHO.ELF) [no launch grant] -> -EACCES", rc == -(azos_abi::error::Status::Denied as isize), rc);
     sys::sleep(50);
 
     let failed = run.failures;

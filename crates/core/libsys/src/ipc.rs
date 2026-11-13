@@ -199,7 +199,7 @@ pub fn accept_msg(msg: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
 pub fn accept_msg_poll(msg: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
     match unsafe { syscall2(SYS_IPC_ACCEPT, msg as *mut MsgDesc as u64, IPC_ACCEPT_F_POLL) } {
         h if h >= 0 => Ok(Some(h as u64)),
-        e if e == -(azos_abi::error::Errno::EAGAIN as isize) => Ok(None),
+        e if e == -(azos_abi::error::Status::Again as isize) => Ok(None),
         e => Err(ipc_error(e)),
     }
 }

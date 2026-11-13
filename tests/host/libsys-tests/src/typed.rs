@@ -284,7 +284,7 @@ mod tests {
     }
 
     /// A revoke keeps the handle in place: it becomes the replacement, the
-    /// stale word is not closed (that would be a trap answering `ECAPSTALE`),
+    /// stale word is not closed (that would be a trap answering `CapStale`),
     /// and the drop closes the replacement once. A failed revoke leaves it.
     #[test]
     fn a_revoke_replaces_the_handle_without_closing_the_stale_word() {
@@ -690,7 +690,7 @@ mod rings_ports_calls {
     }
 
     /// The descriptor-form accept: `-1` (nothing in the blocking wait) and
-    /// `-EAGAIN` (nothing queued, polling) are no call, not errors.
+    /// `Again` (nothing queued, polling) are no call, not errors.
     #[test]
     fn a_descriptor_accept_of_nothing_is_none() {
         kernel(&[5, -1, -11, -14, 0, -2]);

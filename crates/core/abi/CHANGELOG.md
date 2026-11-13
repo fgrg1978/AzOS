@@ -43,6 +43,12 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Changed
 
+- `error::Errno` is `error::Status`, and its variants carry native names
+  (`EINVAL` is `Invalid`, `ECAPSTALE` is `CapStale`, `EMSGFORM` is `MsgForm`,
+  ...); the numbers do not change. The family errors' `errno()` is `code()` and
+  `call_error::NOT_AN_ERRNO` is `NOT_A_STATUS`. Errno names live only in the
+  Linux personality (`azos_linux_abi::errno`) and relibc.
+
 - `call_error`: the ring, port and IPC families name what their handlers
   answer. `RingError`: `Busy` is `Full` (the completion queue had no room,
   nothing ran), `Again` is `Contained`, `Closed` (`EBADF`) and `Abi`

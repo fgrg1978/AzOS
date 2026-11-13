@@ -44,7 +44,7 @@
 
 use super::harness::serial;
 use crate::file_ops::FileMapSource;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_arch::mmu::PAGE_SIZE;
 use azos_arch_api::PagePerms;
 use azos_ipc::cap::CapPerms;
@@ -446,8 +446,8 @@ fn a_mapping_across_windows_is_one_range_of_two_objects() {
     assert_ne!(o1, o2, "two windows, two cache objects");
 
     // Only a whole piece goes: a cut through one is refused, nothing changes.
-    assert_eq!(munmap_as(&a, va + PAGE_SIZE, PAGE_SIZE), Errno::ENOMEM.to_syscall_ret());
-    assert_eq!(munmap_as(&a, va, 5 * PAGE_SIZE), Errno::ENOMEM.to_syscall_ret());
+    assert_eq!(munmap_as(&a, va + PAGE_SIZE, PAGE_SIZE), Status::NoMemory.to_syscall_ret());
+    assert_eq!(munmap_as(&a, va, 5 * PAGE_SIZE), Status::NoMemory.to_syscall_ret());
     assert_eq!(obj_at(&a, va), o1);
     // The whole mapping goes in one call.
     assert_eq!(munmap_as(&a, va, 8 * PAGE_SIZE), 0);
@@ -530,7 +530,7 @@ fn mprotect_leaves_a_file_mapping_alone() {
     for flags in [SHARED, PRIVATE] {
         let va = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RO, flags);
         enter(&a);
-        let refused = Errno::EINVAL.to_syscall_ret();
+        let refused = Status::Invalid.to_syscall_ret();
         assert_eq!(super::sys_mprotect(va as u64, PAGE_SIZE as u64, RW), refused);
         assert_eq!(super::sys_mprotect(va as u64, 2 * PAGE_SIZE as u64, 0), refused);
         assert_eq!(munmap_as(&a, va, 2 * PAGE_SIZE), 0);
@@ -547,7 +547,7 @@ fn a_window_is_mapped_once_per_task() {
     let a = task(7108, 58);
     let fa = open_as(&a, b'A', O_RDWR);
     let first = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, SHARED);
-    assert_eq!(mmap_as(&a, fa, PAGE_SIZE, 2 * PAGE_SIZE, RW, SHARED), Errno::EBUSY.to_syscall_ret());
+    assert_eq!(mmap_as(&a, fa, PAGE_SIZE, 2 * PAGE_SIZE, RW, SHARED), Status::Busy.to_syscall_ret());
     // A private mapping of the same window books nothing.
     let p = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, PRIVATE);
     assert_eq!(munmap_as(&a, p, 2 * PAGE_SIZE), 0);
@@ -563,23 +563,23 @@ fn refusals() {
     fill_file(0, 2 * PAGE_SIZE);
     let a = task(7109, 59);
     let (rw, ro, ram) = (open_as(&a, b'A', O_RDWR), open_as(&a, b'A', O_RDONLY), open_as(&a, b'N', O_RDONLY));
-    let e = |x: Errno| x.to_syscall_ret();
+    let e = |x: Status| x.to_syscall_ret();
     // A file the cache cannot serve.
-    assert_eq!(mmap_as(&a, ram, PAGE_SIZE, 0, RO, SHARED), e(Errno::ENODEV));
+    assert_eq!(mmap_as(&a, ram, PAGE_SIZE, 0, RO, SHARED), e(Status::NoDevice));
     // A read-only descriptor makes no shared writable mapping (the capability
     // itself lacks WRITE), but a private writable one is fine.
-    assert_eq!(mmap_as(&a, ro, PAGE_SIZE, 0, RW, SHARED), e(Errno::ECAPPERMS));
+    assert_eq!(mmap_as(&a, ro, PAGE_SIZE, 0, RW, SHARED), e(Status::CapPerms));
     let p = mmap_ok(&a, ro, PAGE_SIZE, 0, RW, PRIVATE);
     assert_eq!(munmap_as(&a, p, PAGE_SIZE), 0);
     // Bad arguments.
-    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 0, 4 | 1, SHARED), e(Errno::EINVAL), "PROT_EXEC");
-    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 0, 0, SHARED), e(Errno::EINVAL), "PROT_NONE");
-    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 0, RW, 0), e(Errno::EINVAL), "neither flag");
-    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 0, RW, SHARED | PRIVATE), e(Errno::EINVAL), "both flags");
-    assert_eq!(mmap_as(&a, rw, 0, 0, RW, SHARED), e(Errno::EINVAL), "empty");
-    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 1, RW, SHARED), e(Errno::EINVAL), "unaligned offset");
-    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 2 * PAGE_SIZE, RW, SHARED), e(Errno::EINVAL), "offset at the end");
-    assert_eq!(mmap_as(&a, rw, 10 * WINDOW * PAGE_SIZE, 0, RW, SHARED), e(Errno::ENOMEM), "more windows than a call maps");
+    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 0, 4 | 1, SHARED), e(Status::Invalid), "PROT_EXEC");
+    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 0, 0, SHARED), e(Status::Invalid), "PROT_NONE");
+    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 0, RW, 0), e(Status::Invalid), "neither flag");
+    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 0, RW, SHARED | PRIVATE), e(Status::Invalid), "both flags");
+    assert_eq!(mmap_as(&a, rw, 0, 0, RW, SHARED), e(Status::Invalid), "empty");
+    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 1, RW, SHARED), e(Status::Invalid), "unaligned offset");
+    assert_eq!(mmap_as(&a, rw, PAGE_SIZE, 2 * PAGE_SIZE, RW, SHARED), e(Status::Invalid), "offset at the end");
+    assert_eq!(mmap_as(&a, rw, 10 * WINDOW * PAGE_SIZE, 0, RW, SHARED), e(Status::NoMemory), "more windows than a call maps");
     // Nothing was left behind by the refusals: the window still maps.
     let ok = mmap_ok(&a, rw, PAGE_SIZE, 0, RW, SHARED);
     assert_eq!(munmap_as(&a, ok, PAGE_SIZE), 0);

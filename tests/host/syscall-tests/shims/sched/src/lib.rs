@@ -997,7 +997,7 @@ pub mod scheduler {
     /// `DOMAIN_WAIT`'s sleeping form marks its waiter; nothing wakes it here.
     pub fn set_current_waits_child(_on: bool) {}
 
-    /// A waiter for any child is told `ECHILD` when it has none.
+    /// A waiter for any child is told `NotChild` when it has none.
     pub fn has_reapable_child(_parent: u32) -> bool { true }
 
     /// Test-only: `child`'s parent task is `parent`.
@@ -1581,7 +1581,7 @@ pub mod futex {
         fn fault_in(&self) -> bool;
     }
 
-    /// No PI futexes on the host: `-ENOSYS`, as the kernel answers with none registered.
+    /// No PI futexes on the host: `Unsupported`, as the kernel answers with none registered.
     pub fn pi_call_key(_key: Key, _word: &dyn PiWord, _cmd: azos_sync::pi_futex::PiCmd) -> i64 {
         -38
     }
@@ -1638,7 +1638,7 @@ pub mod futex {
     }
 
     /// Mirrors `azos_sched::futex::wait`'s answers before it would block:
-    /// `-EFAULT` for an unreadable word, `-EAGAIN` for one that differs;
+    /// `Fault` for an unreadable word, `Again` for one that differs;
     /// a word that holds `expected` is "woken" at once (0). The call is
     /// recorded with the key the look gave, the key the row would be filed
     /// under.

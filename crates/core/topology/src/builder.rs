@@ -565,7 +565,7 @@ const RESOURCE_TREE_TMP: &[u8] = b"/tmp";
 const RESOURCE_IRQ_RTC: &[u8] = b"irq.11";
 // A line the capability range admits and QEMU `virt`'s interrupt controller
 // does not implement, so `userspace/tests/captest` can see a bind of it refused with
-// `-ENODEV` and nothing left bound. riscv64: source 100 — the
+// `NoDevice` and nothing left bound. riscv64: source 100 — the
 // PLIC has 1..=95 (`riscv,ndev = <0x5f>`), the APLIC 1..=96
 // (`riscv,num-sources = <0x60>`), the capability range is 1..128. aarch64:
 // SPI 1000 — the capability range is 32..=1019, the GICv3 distributor's
@@ -2477,7 +2477,7 @@ pub const TASK_BUSYBOX_IMAGE: &[u8] = b"BUSYBOX.ELF";
 const BUSYBOX_MEM_PAGES: u32 = 512;
 /// Live `BUSYBOX.ELF` processes: the shell and the processes it forks count
 /// against the row (a fork child is an instance), so a pipeline of three and
-/// the shell are 4; a fork past them is refused (`EAGAIN`). The gate row
+/// the shell are 4; a fork past them is refused (`Again`). The gate row
 /// `linux: fork past the row's instances` forks one more.
 const BUSYBOX_INSTANCES: u16 = 4;
 /// `BUSYBOX.ELF`'s priority. Under `linux-exec-row-test` a notch away from

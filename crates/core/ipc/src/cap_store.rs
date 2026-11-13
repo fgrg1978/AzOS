@@ -19,7 +19,7 @@
 //! it has wrapped 2^32, while `MAX_TASKS` is small. A table indexed by TID
 //! would run out of index space at the `MAX_TASKS`-th task creation, which an
 //! unprivileged `fork()` loop reaches, and every typed-cap call would answer
-//! `EINVAL` from then on (fail-closed, but the capability path would be dead
+//! `Invalid` from then on (fail-closed, but the capability path would be dead
 //! on any long-running system).
 //!
 //! The domain slot index (`0..MAX_TASKS`) is the quantity that is actually

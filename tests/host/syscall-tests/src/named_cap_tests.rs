@@ -9,7 +9,7 @@
 use super::harness::serial;
 use crate::named_cap::lookup;
 use azos_abi::cap::{ty, CapHandle, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_ipc::cap_store;
 use azos_ipc::endpoint::{destroy_ref, endpoint_named_cap};
 
@@ -75,11 +75,11 @@ fn a_right_is_found_by_its_endpoint_whatever_the_order_or_the_rights() {
 }
 
 /// **A right the row grants and the task does not hold fails closed**
-/// (`ECAPSTALE`), told apart from a right the row does not grant (`ENOENT`):
+/// (`CapStale`), told apart from a right the row does not grant (`NotFound`):
 /// the terminal server locks its console on the first and opens it on the
 /// second. A right that does not fit the rights asked for is not granted.
 ///
-/// **Canary.** Make `lookup` answer `ENOENT` for every right not held: the
+/// **Canary.** Make `lookup` answer `NotFound` for every right not held: the
 /// granted-and-missing assertion goes red.
 #[test]
 fn a_granted_right_not_held_is_told_from_one_not_granted() {
@@ -87,10 +87,10 @@ fn a_granted_right_not_held_is_told_from_one_not_granted() {
     bind();
     let (gate, plain) = (row(b"HOGATE"), row(b"PLAIN.ELF"));
     assert!(gate.is_some() && plain.is_some());
-    assert_eq!(lookup(GATE, gate, b"ho_login", CapPerms::WRITE, CapPerms::READ), Err(Errno::ECAPSTALE));
-    assert_eq!(lookup(GATE, plain, b"ho_login", CapPerms::WRITE, CapPerms::READ), Err(Errno::ENOENT));
-    assert_eq!(lookup(GATE, None, b"ho_login", CapPerms::WRITE, CapPerms::READ), Err(Errno::ENOENT));
-    assert_eq!(lookup(GATE, gate, b"ho_login", CapPerms::READ, CapPerms::NONE), Err(Errno::ENOENT), "the row grants no READ on it");
+    assert_eq!(lookup(GATE, gate, b"ho_login", CapPerms::WRITE, CapPerms::READ), Err(Status::CapStale));
+    assert_eq!(lookup(GATE, plain, b"ho_login", CapPerms::WRITE, CapPerms::READ), Err(Status::NotFound));
+    assert_eq!(lookup(GATE, None, b"ho_login", CapPerms::WRITE, CapPerms::READ), Err(Status::NotFound));
+    assert_eq!(lookup(GATE, gate, b"ho_login", CapPerms::READ, CapPerms::NONE), Err(Status::NotFound), "the row grants no READ on it");
     done(&[]);
 }
 

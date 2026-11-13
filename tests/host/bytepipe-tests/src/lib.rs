@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host tests for `azos_bytepipe`: the four things POSIX asks of a pipe (end
-//! of file on the last writer's close, EPIPE with no reader, `O_NONBLOCK`,
+//! of file on the last writer's close, BrokenPipe with no reader, `O_NONBLOCK`,
 //! `PIPE_BUF` atomic writes) over the byte ring, the end-count protocol (a
 //! model of what the kernel does for a `Cap<Shm>`: a fork's child shares the
 //! mapping and the kernel counts its ends in the fork), and the recovery of a
@@ -247,7 +247,7 @@ mod tests {
         drop(r);
     }
 
-    // ------------------------------------------------- point 2: EPIPE
+    // ------------------------------------------------- point 2: BrokenPipe
 
     #[test]
     fn write_with_no_reader_is_broken() {

@@ -843,7 +843,7 @@ fn a_pmic_that_stops_answering_leaves_the_clock_where_it_was() {
     }
     log.clear();
     // Neither a fall nor a rise gets to the clock: the rail is read first,
-    // and a rail that cannot be read is a transport fault (-EIO).
+    // and a rail that cannot be read is a transport fault (Io).
     assert_eq!(a.set_opp(0, &opp(614_400)), Err(ActuateError::Fault(-5)));
     assert_eq!(a.set_opp(0, &opp(1_600_000)), Err(ActuateError::Fault(-5)));
     assert!(log.writes().is_empty(), "{:?}", trace(&log));

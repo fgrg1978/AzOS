@@ -68,7 +68,7 @@ fn a_placement_inside_the_window_maps_exactly_there_and_leaves_the_break() {
     assert!(azos_mm::vmm::translate_user(pt, ro, true).is_none(), "PROT_READ gave a writable page");
 }
 
-/// Never over a mapping: the overlapping request is `EEXIST` and maps
+/// Never over a mapping: the overlapping request is `Exists` and maps
 /// nothing; the page next to it is fine.
 #[test]
 fn a_placement_over_a_mapped_page_is_eexist_and_replaces_nothing() {
@@ -84,7 +84,7 @@ fn a_placement_over_a_mapped_page_is_eexist_and_replaces_nothing() {
 }
 
 /// Outside the window, straddling either edge, unaligned or `PROT_NONE`:
-/// `EINVAL`, nothing mapped.
+/// `Invalid`, nothing mapped.
 #[test]
 fn a_placement_outside_the_window_or_malformed_is_einval() {
     let _g = serial();
@@ -105,7 +105,7 @@ fn a_placement_outside_the_window_or_malformed_is_einval() {
     assert_eq!(place(pt, hi - PAGE_SIZE, PAGE_SIZE, RW), (hi - PAGE_SIZE) as i64, "the last page is inside");
 }
 
-/// Without a module token the placement is `EPERM`. Through `sys_mmap` this
+/// Without a module token the placement is `Refused`. Through `sys_mmap` this
 /// host build has no module loader, so no task holds a token.
 #[test]
 fn without_a_module_token_the_placement_is_eperm() {
@@ -120,7 +120,7 @@ fn without_a_module_token_the_placement_is_eperm() {
     assert_eq!(sys_mmap(lo as u64, PAGE_SIZE as u64, RW, 0, ANON, 0), 0x40_0000);
 }
 
-/// Out of frame budget: `ENOMEM`, and the charge and the pages go back.
+/// Out of frame budget: `NoMemory`, and the charge and the pages go back.
 #[test]
 fn a_placement_over_budget_is_enomem_and_maps_nothing() {
     let _g = serial();
@@ -147,7 +147,7 @@ fn a_placement_over_a_kernel_mapping_is_einval() {
     assert!(azos_mm::vmm::translate_user(pt, hi - 2 * PAGE_SIZE, false).is_none());
 }
 
-/// The frames run out part-way: `ENOMEM`, every page mapped so far freed
+/// The frames run out part-way: `NoMemory`, every page mapped so far freed
 /// and unmapped, and the whole charge given back.
 #[test]
 fn a_placement_that_runs_out_of_frames_unwinds_and_gives_the_charge_back() {
@@ -168,7 +168,7 @@ fn a_placement_that_runs_out_of_frames_unwinds_and_gives_the_charge_back() {
 
 /// A record holds its range whatever its leaves are: a shared object's mapping
 /// whose leaves a purge took, in the window, is not committed over (it would
-/// leave frames no record names). `EEXIST`, nothing mapped.
+/// leave frames no record names). `Exists`, nothing mapped.
 ///
 /// **Canary.** `module-fixed-record-canary`: only the leaves are looked at.
 #[test]

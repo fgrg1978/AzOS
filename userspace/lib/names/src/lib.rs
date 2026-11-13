@@ -76,13 +76,13 @@ pub trait Call {
 
 /// A call that failed the way a lapsed lease fails. The v2 call reports an
 /// endpoint it cannot resolve (stale, expired, revoked, unserved) with one
-/// code, `-EPERM`, on purpose: which of them it was would report on a
+/// code, `Refused`, on purpose: which of them it was would report on a
 /// capability the caller does not hold. A stale generation read elsewhere is
-/// `-ECAPSTALE`. Either may be cured by a fresh lease; a genuine permission
+/// `CapStale`. Either may be cured by a fresh lease; a genuine permission
 /// refusal costs one more lookup and is refused again.
 pub const fn lease_lapsed(rc: isize) -> bool {
-    rc == azos_abi::error::Errno::EPERM.to_syscall_ret() as isize
-        || rc == azos_abi::error::Errno::ECAPSTALE.to_syscall_ret() as isize
+    rc == azos_abi::error::Status::Refused.to_syscall_ret() as isize
+        || rc == azos_abi::error::Status::CapStale.to_syscall_ret() as isize
 }
 
 /// The transport of a client of a lent endpoint: calls `handle`, and when the
@@ -144,7 +144,7 @@ impl<C: Call> Renewing<C> {
 impl<C: Call> Transport for Renewing<C> {
     fn call(&self, msg: &mut MsgDesc) -> Result<(), IdlError> {
         let h = self.handle.get();
-        let rc = if h == 0 { azos_abi::error::Errno::EPERM.to_syscall_ret() as isize } else { self.call.call(h, msg) };
+        let rc = if h == 0 { azos_abi::error::Status::Refused.to_syscall_ret() as isize } else { self.call.call(h, msg) };
         if rc == 0 {
             return Ok(());
         }

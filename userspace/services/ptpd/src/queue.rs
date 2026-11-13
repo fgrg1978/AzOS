@@ -87,7 +87,7 @@ pub enum Unused {
     NotGranted,
     /// A ring region could not be made or mapped.
     NoMemory,
-    /// The kernel refused the attach (`-Errno`).
+    /// The kernel refused the attach (`-Status`).
     Refused(isize),
 }
 

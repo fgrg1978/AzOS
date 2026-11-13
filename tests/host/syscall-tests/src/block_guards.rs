@@ -16,7 +16,7 @@ use super::harness::serial;
 use crate::block_host::{block_io, BlockServer, BLOCK_SCOPE_REFUSALS};
 use crate::khost::Caller;
 use azos_abi::cap::{CapKind, CapPerms, ty};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_devif::{outcome, Block};
 use azos_drv_block::blkdev::set_blk_probe;
 use azos_drv_block::partition::{self, Partition, Scheme, Table, MAX_PARTS};
@@ -171,7 +171,7 @@ fn an_admitted_relative_sector_reaches_the_device_at_start_plus_relative() {
 
 /// **The bytes cross the bounce buffer in the right direction.** A read lands
 /// what the device produced in the caller's window, sector by sector; a write
-/// hands the device what the window held. A failing device is an `EIO`, not a
+/// hands the device what the window held. A failing device is an `Io`, not a
 /// success.
 ///
 /// **Canary.** Skip the copy back in the read arm of `block_io`: the window
@@ -202,19 +202,19 @@ fn a_read_fills_the_window_and_a_write_hands_the_device_its_bytes() {
         Err(())
     }
     set_blk_probe(Some(failing));
-    assert_eq!(block_io(1, false, 0, buf.as_mut_ptr(), 512), Err(Errno::EIO.to_syscall_ret() as i32));
-    assert_eq!(block_io(1, true, 0, out.as_mut_ptr(), 512), Err(Errno::EIO.to_syscall_ret() as i32));
+    assert_eq!(block_io(1, false, 0, buf.as_mut_ptr(), 512), Err(Status::Io.to_syscall_ret() as i32));
+    assert_eq!(block_io(1, true, 0, out.as_mut_ptr(), 512), Err(Status::Io.to_syscall_ret() as i32));
     done();
 }
 
 /// **A run is whole sectors, and the badge names a partition.** An empty or
 /// ragged length and a badge that is the whole medium (0) or past the table
-/// (17) are `EINVAL` and reach neither the device nor the recorder.
+/// (17) are `Invalid` and reach neither the device nor the recorder.
 #[test]
 fn a_ragged_run_or_a_bad_badge_is_refused_before_the_device() {
     let _g = serial();
     scene();
-    let einval = Errno::EINVAL.to_syscall_ret() as i32;
+    let einval = Status::Invalid.to_syscall_ret() as i32;
     let mut b = vec![0u8; 1024];
     for len in [0usize, 1, 511, 513, 1000] {
         assert_eq!(block_io(1, false, 0, b.as_mut_ptr(), len), Err(einval), "len {len}");

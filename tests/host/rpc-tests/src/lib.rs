@@ -15,7 +15,7 @@
 //! through the generated `dispatch`, so the bytes that cross are the IDL wire
 //! format and the caller is the generated stub.
 //!
-//! The kernel half (the `-ERTPROXY` refusal, a proxy endpoint being named
+//! The kernel half (the `RtProxy` refusal, a proxy endpoint being named
 //! `rpc-...`, the `neverallow` rules, the `inspect.rpc` view) is tested with the kernel
 //! tables: `tests/host/topology-tests` and `tests/host/syscall-tests`.
 

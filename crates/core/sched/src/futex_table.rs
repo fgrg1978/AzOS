@@ -178,7 +178,7 @@ pub const RQPI_ROWS: usize = if azos_limits::FUTEX_PI { ROWS } else { 0 };
 pub enum RequeuePiError {
     /// The `from` word could not be read.
     Fault,
-    /// The `from` word does not hold `cmpval` (`EAGAIN`).
+    /// The `from` word does not hold `cmpval` (`Again`).
     ValueChanged,
     /// A waiter on `from` is a plain waiter, or waits to be requeued to
     /// another target (Linux `EINVAL`). Nothing was taken.
@@ -506,7 +506,7 @@ impl FutexTable {
     }
 
     /// Is a requeue-PI waiter among the first `n` waiters on `key`? A plain
-    /// wake or requeue that would reach one answers `EINVAL` (owner
+    /// wake or requeue that would reach one answers `Invalid` (owner
     /// decision 10-10, Linux `futex_wake` / `futex_requeue`), taking
     /// nobody (Linux wakes the plain waiters ahead of it first). Free
     /// while no requeue-PI row exists (a constant `false` with Kconfig
@@ -674,7 +674,7 @@ pub enum WaitResult {
     /// A requeue-PI enqueued the waiter on its PI target's graph object
     /// while it slept: it finishes that lock (`lock_pi_finish`).
     Proxied,
-    /// A plain wake or requeue reached a requeue-PI waiter (`EINVAL`):
+    /// A plain wake or requeue reached a requeue-PI waiter (`Invalid`):
     /// nothing was taken.
     Invalid,
 }
@@ -1057,7 +1057,7 @@ mod tests {
         let b = t.register_requeue_pi(31, cond, mutex, 77).unwrap();
         let c = t.register_requeue_pi(32, cond, mutex, u64::MAX).unwrap();
         let mut out = [(0, 0); 4];
-        // A plain wake or requeue that would reach them answers EINVAL
+        // A plain wake or requeue that would reach them answers Invalid
         // (the callers ask first); the table's own walks pass them by.
         assert!(t.rqpi_in_the_way(cond, 1));
         assert!(!t.rqpi_in_the_way(other, 8), "another key's chain is clear");
@@ -1424,7 +1424,7 @@ mod tests {
         let r = wait_key(&env, 800, &look, 0, 100);
         let woken = waker.join().expect("waker");
         // Woken by that wake, or (a wait that looks again under the lock)
-        // answered -EAGAIN by the store: either way not asleep past it.
+        // answered Again by the store: either way not asleep past it.
         assert_ne!(r, WaitResult::TimedOut, "the wait missed the wake of the store it was filed against (woken: {woken:?})");
         if r == WaitResult::Woken {
             assert_eq!(woken, Ok(1), "the wait ended woken, but not by that wake");

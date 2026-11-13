@@ -121,7 +121,7 @@ impl Kernel for Sys {
                 self.session = Some(shell);
                 Ok(id)
             }
-            Err(e) => Err(-(e.errno() as isize)),
+            Err(e) => Err(-(e.code() as isize)),
         }
     }
 

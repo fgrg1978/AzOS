@@ -208,12 +208,12 @@ impl Host for Kernel {
                 self.hold(child.id, child.task);
                 Ok(child.id)
             }
-            Err(e) => Err(-i32::from(e.errno())),
+            Err(e) => Err(-i32::from(e.code())),
         }
     }
 
     fn stop(&mut self, tid: u32) {
-        // A signal number of 0 is refused (`EINVAL`) by `SYS_ALERT`, which
+        // A signal number of 0 is refused (`Invalid`) by `SYS_ALERT`, which
         // left every stop of a dependent undelivered; 9 is what a forced
         // stop is recorded as (exit code 137).
         if let Some((_, Some(handle), _)) = self.held.iter().find(|h| h.0 == tid) {

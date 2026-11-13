@@ -100,7 +100,7 @@ fn datagrams_to(dst: [u8; 4]) -> usize {
 }
 
 /// An unconnected `sendto` to a destination the row does not reach answers
-/// `-EACCES` and puts nothing on the wire; one it reaches goes out.
+/// `Denied` and puts nothing on the wire; one it reaches goes out.
 /// **Canary.** `envelope-egress-canary`: the datagram goes out, red.
 #[test]
 fn a_sendto_past_the_rows_reach_is_refused_and_nothing_leaves() {

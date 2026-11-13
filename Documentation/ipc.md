@@ -501,7 +501,7 @@ submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
 
 | Flag | Meaning |
 |---|---|
-| `CQE_F_REFUSED` (1) | the kernel refused the entry; `result` is `-Errno`. Clear when the operation ran: `result` is then the operation's own answer, so a refusal is never mistaken for one. |
+| `CQE_F_REFUSED` (1) | the kernel refused the entry; `result` is `-Status`. Clear when the operation ran: `result` is then the operation's own answer, so a refusal is never mistaken for one. |
 | `CQE_F_QUEUED` (2) | accepted onto a queue (the write-back cache, a NIC transmit ring) or completed by the device without a flush behind it (a block write); not yet durable or on the wire. Set only with a positive result. |
 | `CQE_F_DURABLE` (4) | an `OP_FSYNC` completed at a flush point. Set only with result 0. |
 

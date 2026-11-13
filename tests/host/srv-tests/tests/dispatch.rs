@@ -37,7 +37,7 @@ struct Fake {
     accepts: usize,
     /// The deadline of every wait, in order.
     deadlines: Vec<u64>,
-    /// Accepts to refuse (`-EFAULT`) before the next one is served.
+    /// Accepts to refuse (`Fault`) before the next one is served.
     refuse: usize,
     /// Replies to refuse (`-EINVAL`) before the next one is answered.
     refuse_replies: usize,

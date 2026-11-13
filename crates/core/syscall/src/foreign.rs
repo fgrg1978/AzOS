@@ -5,15 +5,15 @@
 //! in `azos_sched::foreign`; these are the entry points, behind the image
 //! filter like any native call.
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 
 /// `SYS_FOREIGN_ENTRY(entry, flags)`.
 pub fn sys_foreign_entry(entry: u64, flags: u64) -> i64 {
     if !azos_limits::LINUX_ABI {
-        return Errno::ENOSYS.to_syscall_ret();
+        return Status::Unsupported.to_syscall_ret();
     }
     if flags != 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     azos_sched::foreign::register(entry)
 }
@@ -22,7 +22,7 @@ pub fn sys_foreign_entry(entry: u64, flags: u64) -> i64 {
 /// frame; the value returned here is overwritten with it.
 pub fn sys_foreign_resume(frame: u64) -> i64 {
     if !azos_limits::LINUX_ABI {
-        return Errno::ENOSYS.to_syscall_ret();
+        return Status::Unsupported.to_syscall_ret();
     }
     azos_sched::foreign::request_resume(frame)
 }
@@ -34,10 +34,10 @@ pub fn sys_foreign_resume(frame: u64) -> i64 {
 /// the caller's register snapshot at the call.
 pub fn sys_foreign_fork(sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs) -> i64 {
     if !azos_limits::LINUX_ABI {
-        return Errno::ENOSYS.to_syscall_ret();
+        return Status::Unsupported.to_syscall_ret();
     }
     if azos_sched::foreign::current_entry() == 0 {
-        return Errno::EPERM.to_syscall_ret();
+        return Status::Refused.to_syscall_ret();
     }
     crate::handlers::sys_fork(sepc, user_sp, regs)
 }

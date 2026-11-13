@@ -3,7 +3,7 @@
 //! Two nodes, a link between them, and a service on the far one.
 
 use azos_abi::cap::CapPerms;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, MSG_VERSION};
 use azos_idl::{azos_interface, Cap, IdlError, Lent, Transport};
 use azos_rpc::chan::{self, Channel};
@@ -170,9 +170,9 @@ pub struct HostState {
     pub closed: Vec<u32>,
     pub log: String,
     /// The service behind the endpoint is dead: the kernel completes a call
-    /// with `-EPEERDIED`.
+    /// with `PeerDied`.
     pub dead: bool,
-    /// The next call finds the warrant lapsed (`-EPERM`) once.
+    /// The next call finds the warrant lapsed (`Refused`) once.
     pub lapse_once: bool,
     pub mem_failures: bool,
     /// `mo_create` succeeds this many more times, then fails.
@@ -325,24 +325,24 @@ impl Host for FakeHost {
         let mut st = self.st.borrow_mut();
         let now = st.now();
         let Some(Obj::Ep { rights: pr, badge: pb, expiry: pe, .. }) = st.objs.get(&ep).cloned() else {
-            return Err(Errno::ECAPSTALE.to_syscall_ret());
+            return Err(Status::CapStale.to_syscall_ret());
         };
         if pe != 0 && pe <= now {
-            return Err(Errno::ECAPSTALE.to_syscall_ret());
+            return Err(Status::CapStale.to_syscall_ret());
         }
         // The source is unbadged, has DUP, and the copy only narrows.
         if pb != 0 || badge == 0 || pr & CapPerms::DUP.bits() as u16 == 0 || rights & !pr != 0 {
-            return Err(Errno::EPERM.to_syscall_ret());
+            return Err(Status::Refused.to_syscall_ret());
         }
         if expiry_ns != 0 && expiry_ns <= now {
-            return Err(Errno::EDEADLINE.to_syscall_ret());
+            return Err(Status::Deadline.to_syscall_ret());
         }
         // `ENDPOINT_DERIVE`: at most the kernel's count, of kinds it knows.
         if caveats.len() > CAVEATS_MAX {
-            return Err(Errno::EINVAL.to_syscall_ret());
+            return Err(Status::Invalid.to_syscall_ret());
         }
         if caveats.iter().any(|c| !cav::known(c.kind)) {
-            return Err(Errno::ECAPPERMS.to_syscall_ret());
+            return Err(Status::CapPerms.to_syscall_ret());
         }
         let expiry = match (pe, expiry_ns) {
             (0, e) | (e, 0) => e,
@@ -363,18 +363,18 @@ impl Host for FakeHost {
         {
             let mut st = self.st.borrow_mut();
             if !st.alive(ep) {
-                return Errno::EPERM.to_syscall_ret();
+                return Status::Refused.to_syscall_ret();
             }
-            let Some(Obj::Ep { rights, badge, .. }) = st.objs.get(&ep).cloned() else { return Errno::ECAPKIND.to_syscall_ret() };
+            let Some(Obj::Ep { rights, badge, .. }) = st.objs.get(&ep).cloned() else { return Status::CapKind.to_syscall_ret() };
             if rights & CapPerms::WRITE.bits() as u16 == 0 {
-                return Errno::ECAPPERMS.to_syscall_ret();
+                return Status::CapPerms.to_syscall_ret();
             }
             if !st.gate(ep) {
-                return Errno::EPERM.to_syscall_ret();
+                return Status::Refused.to_syscall_ret();
             }
             if st.lapse_once {
                 st.lapse_once = false;
-                return Errno::EPERM.to_syscall_ret();
+                return Status::Refused.to_syscall_ret();
             }
             let mut seen = Seen {
                 badge,
@@ -395,7 +395,7 @@ impl Host for FakeHost {
                 // The kernel's DUP: a child of the sender's object for the server.
                 if c.mode == CAP_MODE_DUP {
                     let Some(Obj::Mem { data, expiry, .. }) = st.objs.get(&c.handle).cloned() else {
-                        return Errno::ECAPKIND.to_syscall_ret();
+                        return Status::CapKind.to_syscall_ret();
                     };
                     let e = match (expiry, c.expiry_ns) {
                         (0, e) | (e, 0) => e,
@@ -407,7 +407,7 @@ impl Host for FakeHost {
             }
             st.calls.push(seen);
             if st.dead {
-                return Errno::EPEERDIED.to_syscall_ret();
+                return Status::PeerDied.to_syscall_ret();
             }
         }
         let mut rep = MsgDesc::default();
@@ -447,10 +447,10 @@ impl Host for FakeHost {
     fn mo_create(&mut self, data: &[u8]) -> Result<u32, i64> {
         let mut st = self.st.borrow_mut();
         if st.mem_failures {
-            return Err(Errno::ENOMEM.to_syscall_ret());
+            return Err(Status::NoMemory.to_syscall_ret());
         }
         match st.mem_fail_after {
-            Some(0) => return Err(Errno::ENOMEM.to_syscall_ret()),
+            Some(0) => return Err(Status::NoMemory.to_syscall_ret()),
             Some(n) => st.mem_fail_after = Some(n - 1),
             None => {}
         }

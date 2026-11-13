@@ -23,7 +23,7 @@ const E_PERM: i64 = -1;
 ///
 /// Refusals, in order: a handle above `u32::MAX`, naming no device or a device
 /// a kernel driver owns or may still take, one whose probe failed, or one with
-/// no window, or any other access word, `EINVAL`; no `Device` capability for the handle with the access asked
+/// no window, or any other access word, `Invalid`; no `Device` capability for the handle with the access asked
 /// (WRITE needs a capability that carries WRITE), `-1`, recorded as a
 /// capability denial. A mapping the page table cannot take is `-1`. The
 /// mapping is booked with the bus before it is made: from then on no kernel
@@ -37,7 +37,7 @@ pub fn sys_mmio_map(a0: u64, a1: u64) -> i64 {
         return E_PERM;
     }
     let Some((base, size)) = azos_ipc::mmio_cap::mmio_claim(index) else {
-        return azos_abi::error::Errno::EINVAL.to_syscall_ret();
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
     };
     let mapped = (size != 0 && size <= WINDOW_MAX_BYTES && base % PAGE_SIZE as u64 == 0 && size % PAGE_SIZE as u64 == 0)
         .then(|| {
@@ -64,7 +64,7 @@ pub fn sys_mmio_map(a0: u64, a1: u64) -> i64 {
 /// calling thread's, as an interrupt line it binds is, and its exit ends it.
 pub(crate) fn device_op(c: &mut crate::invoke::Call) -> i64 {
     use azos_abi::cap::{ty, CapHandle, CapPerms};
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_abi::invoke::{CLASS_CTL, DEVICE_DMA_MAP, DEVICE_DMA_UNMAP, DMA_BIDIRECTIONAL, DMA_FROM_DEVICE, DMA_TO_DEVICE};
     use azos_ipc::cap::{targets, Cap, CapError};
     use azos_ipc::dma_bind::{self, DmaBindError, Direction};
@@ -75,17 +75,17 @@ pub(crate) fn device_op(c: &mut crate::invoke::Call) -> i64 {
     let map = match c.op {
         DEVICE_DMA_MAP => true,
         DEVICE_DMA_UNMAP => false,
-        _ => return Errno::EINVAL.to_syscall_ret(),
+        _ => return Status::Invalid.to_syscall_ret(),
     };
     let dir = match (map, c.w[1]) {
         (false, _) => Direction::Bidirectional,
         (true, DMA_TO_DEVICE) => Direction::ToDevice,
         (true, DMA_FROM_DEVICE) => Direction::FromDevice,
         (true, DMA_BIDIRECTIONAL) => Direction::Bidirectional,
-        _ => return Errno::EINVAL.to_syscall_ret(),
+        _ => return Status::Invalid.to_syscall_ret(),
     };
     if c.w[0] > u32::MAX as u64 {
-        return Errno::ECAPSTALE.to_syscall_ret();
+        return Status::CapStale.to_syscall_ret();
     }
     let dev: Cap<targets::Mmio> = Cap::from_raw(CapHandle::from_raw(c.handle));
     let obj: Cap<targets::Shm> = Cap::from_raw(CapHandle::from_raw(c.w[0] as u32));
@@ -101,7 +101,7 @@ pub(crate) fn device_op(c: &mut crate::invoke::Call) -> i64 {
         Ok((d, o))
     });
     let (dev, obj) = match resolved {
-        None => return Errno::ECAPSTALE.to_syscall_ret(),
+        None => return Status::CapStale.to_syscall_ret(),
         Some(Err(Refusal::Device(e))) => {
             crate::handlers::note_typed_denial_for(c.tid, ty::MMIO, e);
             return crate::invoke::errno_cap(e);
@@ -114,12 +114,12 @@ pub(crate) fn device_op(c: &mut crate::invoke::Call) -> i64 {
     };
     let owner = c.tid;
     let errno = |e: DmaBindError| match e {
-        DmaBindError::BadObject => Errno::EINVAL,
-        DmaBindError::NoDomain => Errno::ENODEV,
-        DmaBindError::Busy => Errno::EBUSY,
-        DmaBindError::Full => Errno::EMFILE,
-        DmaBindError::Refused | DmaBindError::Kept => Errno::EIO,
-        DmaBindError::NotBound => Errno::ENOENT,
+        DmaBindError::BadObject => Status::Invalid,
+        DmaBindError::NoDomain => Status::NoDevice,
+        DmaBindError::Busy => Status::Busy,
+        DmaBindError::Full => Status::TableFull,
+        DmaBindError::Refused | DmaBindError::Kept => Status::Io,
+        DmaBindError::NotBound => Status::NotFound,
     }
     .to_syscall_ret();
     if !map {

@@ -152,7 +152,7 @@ Bare `a + b` is fine when the compiler can see it cannot overflow (constant
 inputs) or when the bound is obvious from the surrounding code.
 
 ```rust
-let next = prev.checked_add(1).ok_or(Errno::EQUOTA)?;
+let next = prev.checked_add(1).ok_or(Status::Quota)?;
 let deadline = now.saturating_add(period);
 ```
 

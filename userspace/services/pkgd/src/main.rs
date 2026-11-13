@@ -415,7 +415,7 @@ fn main() -> ExitCode {
         // A request that carried a memory object the installer did not read (a
         // malformed one, a refused level) leaves it in the table: release what
         // came in. The ones it did read are released already; releasing a stale
-        // handle is harmless (`-ECAPSTALE`).
+        // handle is harmless (`CapStale`).
         for c in &req.caps[..(req.n_caps as usize).min(req.caps.len())] {
             let _ = sys::shm_release_typed(c.handle);
         }

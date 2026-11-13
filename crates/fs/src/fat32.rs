@@ -730,7 +730,7 @@ pub struct Vol {
     flush_done: core::sync::atomic::AtomicU64,
     /// Tickets `[FLUSH_FAIL_LO, FLUSH_FAIL_HI]` were covered by a failed flush
     /// (the union of every failure: an error is never lost, a ticket a later
-    /// failure's range spans may read -EIO although its own flush succeeded).
+    /// failure's range spans may read Io although its own flush succeeded).
     flush_fail_lo: core::sync::atomic::AtomicU64,
     flush_fail_hi: core::sync::atomic::AtomicU64,
     /// First sector of the mounted volume on the medium.

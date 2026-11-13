@@ -46,7 +46,7 @@
 // probes; the console and the I2C bus scan reach an MMIO `todo!()`, so
 // `#[should_panic]` on its message IS the assertion; sockets and IPC take a
 // non-null address in an empty user page table, so an admitted call fails its
-// copy with `-1` where a contained one answers `-EAGAIN` before copying.
+// copy with `-1` where a contained one answers `Again` before copying.
 //
 // ── F2: a flood of denial records ─────────────────────────────────────────
 //
@@ -58,7 +58,7 @@
 
 use super::harness::serial;
 use crate::ipc_handlers::*;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
 use azos_drv_gpio::gpio::{set_gpio_probe, GpioOp};
 use azos_drv_actuator::pwm::{set_pwm_probe, PwmOp};
@@ -82,7 +82,7 @@ const SCRATCH: usize = 0x0074_0000;
 const UNMAPPED: u64 = 0x0078_0000;
 
 fn eagain() -> i64 {
-    Errno::EAGAIN.to_syscall_ret()
+    Status::Again.to_syscall_ret()
 }
 
 /// Puts back every process static a test here can touch, panic or not.
@@ -220,7 +220,7 @@ fn a_file_write_is_contained_and_live_once_cleared() {
 /// **The console stays live.** A write to fd 1 while contained reaches the
 /// UART, whose stand-in panics — so the panic IS the assertion.
 ///
-/// **Canary.** Move the check above the fd 1/2 arm: the call returns `-EAGAIN`
+/// **Canary.** Move the check above the fd 1/2 arm: the call returns `Again`
 /// and never panics.
 #[test]
 #[should_panic(expected = "MMIO stand-in")]
@@ -286,7 +286,7 @@ fn socket_writes_are_contained_and_receive_stays_live() {
 /// Containment runs after the authority check, so it tells a stranger nothing.
 ///
 /// **Canary.** Move the check above `socket_access_ok` in `sys_send_syscall`:
-/// the first assertion reads `-EAGAIN`.
+/// the first assertion reads `Again`.
 #[test]
 fn an_unheld_object_keeps_its_own_refusal_while_contained() {
     let _g = serial();
@@ -997,13 +997,13 @@ fn every_typed_call_records_one_denial_under_its_own_kind() {
 /// **Through `SYS_INVOKE`, a tracer op reaches the capability check only on a
 /// handle of the tracer's type.** TRACECTL.ELF without its grant asks with a
 /// tracer handle no slot holds (generation 0, which no slot is granted with):
-/// the table refuses it, `-ECAPSTALE`, and one record names the tracer, for
+/// the table refuses it, `CapStale`, and one record names the tracer, for
 /// the read (`info`) and the write (`start`) alike. The null handle is refused
-/// by the call's shape before any table is read (`-EINVAL`: its type has no
+/// by the call's shape before any table is read (`Invalid`: its type has no
 /// tracer ops) and leaves no record. That is what tracectl used to present, and why the gate row `trace: refused without Cap<Trace>` saw
 /// no refusal: the test above calls `trace_op` directly, past the dispatch.
 ///
-/// **Canary.** Present the null handle in the loop: the read is `-EINVAL`,
+/// **Canary.** Present the null handle in the loop: the read is `Invalid`,
 /// with no record.
 #[test]
 fn a_tracer_op_without_its_grant_is_refused_by_the_table_through_invoke() {
@@ -1022,7 +1022,7 @@ fn a_tracer_op_without_its_grant_is_refused_by_the_table_through_invoke() {
     let no_slot = azos_abi::cap::CapHandle::pack(ty::TRACE, 0, 0).as_raw();
     for op in [LOG_TRACE_INFO, LOG_TRACE_SET_MASK] {
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        assert_eq!(invoke(no_slot, op), Errno::ECAPSTALE.to_syscall_ret(), "op {op:#06x}: not the table's refusal");
+        assert_eq!(invoke(no_slot, op), Status::CapStale.to_syscall_ret(), "op {op:#06x}: not the table's refusal");
         assert_eq!(
             seen(),
             vec![Seen::Typed { tid, kind: ty::TRACE.denial_code(), reason: CapError::Stale.code() }],
@@ -1030,7 +1030,7 @@ fn a_tracer_op_without_its_grant_is_refused_by_the_table_through_invoke() {
         );
     }
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    assert_eq!(invoke(0, LOG_TRACE_INFO), Errno::EINVAL.to_syscall_ret());
+    assert_eq!(invoke(0, LOG_TRACE_INFO), Status::Invalid.to_syscall_ret());
     assert_eq!(seen(), vec![], "the null handle is refused by the call's shape, unrecorded");
 }
 
@@ -1075,18 +1075,18 @@ fn held<T: azos_ipc::cap::CapTarget>(
 /// second release.
 ///
 /// The ring half does not create a ring: it holds a `WRITE` capability naming
-/// ring 3, which no test in this crate activates. Contained, `get` would answer `-EAGAIN` before the destroy;
+/// ring 3, which no test in this crate activates. Contained, `get` would answer `Again` before the destroy;
 /// resolved without the containment step, the call reaches `io_ring_destroy_ref`,
-/// which answers `Stale` (`-ECAPSTALE`) because the slot does not carry the
+/// which answers `Stale` (`CapStale`) because the slot does not carry the
 /// capability's generation (a bare index has generation 0) —
 /// and that function consults nothing about containment. The ring's submit
 /// resolves without containment too: containment refuses each
 /// write entry it executes, so on the same handle it reaches the ring and reads
-/// `-ECAPSTALE`; `ioring_ops_guards.rs` asserts the per-entry refusal.
+/// `CapStale`; `ioring_ops_guards.rs` asserts the per-entry refusal.
 ///
 /// **Canaries.** Resolve `port_destroy_cap` with `get`: the contained port
-/// destroy reads `-EAGAIN`. Same for `sys_ioring_destroy_typed`: the ring
-/// destroy reads `-EAGAIN` instead of `-ECAPSTALE`.
+/// destroy reads `Again`. Same for `sys_ioring_destroy_typed`: the ring
+/// destroy reads `Again` instead of `CapStale`.
 #[test]
 fn port_and_ioring_destroy_are_live_while_contained_and_still_need_write() {
     use azos_abi::cap::CapPerms;
@@ -1105,16 +1105,16 @@ fn port_and_ioring_destroy_are_live_while_contained_and_still_need_write() {
     azos_ipc::cap::degraded_set(true);
     assert_eq!(
         sys_ioring_submit_typed(ring),
-        Errno::ECAPSTALE.to_syscall_ret(),
+        Status::CapStale.to_syscall_ret(),
         "the submit resolves uncontained; its write entries are contained one by one"
     );
-    assert_eq!(sys_port_destroy_typed(ro_port), Errno::ECAPPERMS.to_syscall_ret(), "READ-only port");
-    assert_eq!(sys_ioring_destroy_typed(ro_ring), Errno::ECAPPERMS.to_syscall_ret(), "READ-only ring");
+    assert_eq!(sys_port_destroy_typed(ro_port), Status::CapPerms.to_syscall_ret(), "READ-only port");
+    assert_eq!(sys_ioring_destroy_typed(ro_ring), Status::CapPerms.to_syscall_ret(), "READ-only ring");
     assert_eq!(sys_port_destroy_typed(port), 0, "port destroy while contained");
-    assert_eq!(sys_port_destroy_typed(port), Errno::ECAPSTALE.to_syscall_ret(), "second port destroy");
+    assert_eq!(sys_port_destroy_typed(port), Status::CapStale.to_syscall_ret(), "second port destroy");
     assert_eq!(
         sys_ioring_destroy_typed(ring),
-        Errno::ECAPSTALE.to_syscall_ret(),
+        Status::CapStale.to_syscall_ret(),
         "the contained ring destroy did not reach io_ring_destroy"
     );
 }
@@ -1181,9 +1181,9 @@ fn grant_link(tid: u32) {
 /// **Canary** `accept-refusal-canary`.
 #[test]
 fn a_refused_accept_is_eacces_not_eagain() {
-    use azos_abi::error::Errno;
-    assert_eq!(accept_failure(azos_net::socket::EGRESS_REFUSED), Errno::EACCES.to_syscall_ret());
-    assert_eq!(accept_failure(-1), Errno::EAGAIN.to_syscall_ret());
+    use azos_abi::error::Status;
+    assert_eq!(accept_failure(azos_net::socket::EGRESS_REFUSED), Status::Denied.to_syscall_ret());
+    assert_eq!(accept_failure(-1), Status::Again.to_syscall_ret());
 }
 
 /// The exemption's predicate: the grant, a destination, and that destination
@@ -1205,13 +1205,13 @@ fn the_link_exemption_needs_the_grant_and_the_configured_peer() {
 /// **A contained engine still writes its companion socket, and nothing else.**
 /// The task holding the link grant: its socket connected to the companion
 /// reaches its copy (`-1` on the unmapped buffer) where every other write is
-/// refused with `-EAGAIN`: another stream socket of the same task, a datagram
+/// refused with `Again`: another stream socket of the same task, a datagram
 /// socket, a connect to another host; and a task without the grant is refused
 /// on a socket connected to the companion itself. The typed calls decide the
 /// same.
 ///
 /// **Canary.** Make `contained_send_exempt` return `false` (or drop the
-/// exemption in `sys_send_syscall`): the engine's send reads `-EAGAIN`. Make it
+/// exemption in `sys_send_syscall`): the engine's send reads `Again`. Make it
 /// ignore the peer: the same task's other socket reads `-1`.
 #[test]
 fn a_contained_engine_writes_only_its_companion_socket() {

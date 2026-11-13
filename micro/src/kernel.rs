@@ -25,7 +25,7 @@
 use core::fmt::Write;
 
 use azos_abi::cap::{launch_name, ty, CapHandle, CapKind, CapPerms, CapType};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::invoke::{is_domain_self, op_of, uptime_words, DOMAIN_UPTIME, LOG_CONSOLE_WRITE, INVOKE_FLAGS_KNOWN, INVOKE_OP_MASK, INVOKE_REGS};
 use azos_abi::syscall_nr::*;
 use azos_topology::types::{CapSpec, TaskSpec};
@@ -860,7 +860,7 @@ impl<'t> Kernel<'t> {
         for c in 0..self.n_tasks {
             if let State::Calling { ep, .. } = self.tasks[c].state {
                 if self.eps[ep as usize].server == Some(s as u8) {
-                    self.complete(c, -(Errno::EPEERDIED as isize));
+                    self.complete(c, -(Status::PeerDied as isize));
                 }
             }
         }
@@ -931,7 +931,7 @@ impl<'t> Kernel<'t> {
             SYS_SLEEP_UNTIL => {
                 // The relative form only: `a0` nanoseconds from now.
                 if a[1] as u64 != SLEEP_RELATIVE {
-                    Some(-(Errno::EINVAL as isize))
+                    Some(-(Status::Invalid as isize))
                 // The floor never blocks: it is what runs when nothing else can.
                 } else if a[0] == 0 || s == self.floor {
                     Some(0)
@@ -947,8 +947,8 @@ impl<'t> Kernel<'t> {
             SYS_CAP_CLOSE => Some(self.sys_close_typed(s, a[0])),
             // The register form only (`a1 == 0`; the accept's `a0 == 0`): this
             // kernel has no descriptor form.
-            SYS_IPC_CALL | SYS_IPC_REPLY if a[1] != 0 => Some(-(Errno::ENOSYS as isize)),
-            SYS_IPC_ACCEPT if a[0] != 0 => Some(-(Errno::ENOSYS as isize)),
+            SYS_IPC_CALL | SYS_IPC_REPLY if a[1] != 0 => Some(-(Status::Unsupported as isize)),
+            SYS_IPC_ACCEPT if a[0] != 0 => Some(-(Status::Unsupported as isize)),
             SYS_IPC_CALL => self.ipc_call(s, a),
             SYS_IPC_ACCEPT => self.ipc_accept(s),
             SYS_IPC_REPLY => Some(self.ipc_reply(s, a[0], [a[2], a[3], a[4], a[5]]).map_or_else(|e| e, |()| 0)),
@@ -977,11 +977,11 @@ impl<'t> Kernel<'t> {
     /// `SYS_INVOKE` (`azos_abi::invoke`): the register form only, on the
     /// console, whose one op is `WRITE`, and on the task's own domain, whose
     /// one op is the uptime. Any other type of handle has no ops
-    /// here, an unknown op is `EINVAL`.
+    /// here, an unknown op is `Invalid`.
     fn sys_invoke<H: Hw>(&mut self, hw: &mut H, s: usize, a: [usize; 6], now: u64) -> isize {
         let opw = a[1] as u64;
         if opw & !(INVOKE_OP_MASK | INVOKE_FLAGS_KNOWN) != 0 || opw & INVOKE_REGS == 0 {
-            return -(Errno::EINVAL as isize);
+            return -(Status::Invalid as isize);
         }
         if is_domain_self(a[0] as u32) {
             return match op_of(opw) {
@@ -992,21 +992,21 @@ impl<'t> Kernel<'t> {
                     self.tasks[s].frame.x[A0 + 1] = hi;
                     lo as isize
                 }
-                _ => -(Errno::EINVAL as isize),
+                _ => -(Status::Invalid as isize),
             };
         }
         match self.caps(s).resolve_any(CapHandle::from_raw(a[0] as u32)) {
             Ok((t, _, _)) if t == ty::CONSOLE => match op_of(opw) {
                 LOG_CONSOLE_WRITE => {
                     if self.caps(s).resolve(CapHandle::from_raw(a[0] as u32), ty::CONSOLE, CapPerms::WRITE).is_err() {
-                        return -(Errno::ECAPPERMS as isize);
+                        return -(Status::CapPerms as isize);
                     }
                     self.console_write(hw, s, a[2], a[3])
                 }
-                _ => -(Errno::EINVAL as isize),
+                _ => -(Status::Invalid as isize),
             },
-            Ok(_) => -(Errno::ECAPKIND as isize),
-            Err(_) => -(Errno::ECAPSTALE as isize),
+            Ok(_) => -(Status::CapKind as isize),
+            Err(_) => -(Status::CapStale as isize),
         }
     }
 
@@ -1030,14 +1030,14 @@ impl<'t> Kernel<'t> {
     /// queries read what this kernel's slots do not keep.
     fn sys_cap_info(&mut self, s: usize, _handle: usize, query: usize, kind: usize, resource: usize) -> isize {
         if query as u64 != CAP_INFO_LOOKUP {
-            return -(Errno::EINVAL as isize);
+            return -(Status::Invalid as isize);
         }
         let Some(kind) = u8::try_from(kind).ok().and_then(CapType::from_raw) else {
-            return -(Errno::EINVAL as isize);
+            return -(Status::Invalid as isize);
         };
         match self.caps(s).lookup(kind, resource as u32) {
             Some(h) => h.as_raw() as isize,
-            None => -(Errno::ENOENT as isize),
+            None => -(Status::NotFound as isize),
         }
     }
 
@@ -1053,7 +1053,7 @@ impl<'t> Kernel<'t> {
                 for c in 0..self.n_tasks {
                     if let State::Calling { ep: e, .. } = self.tasks[c].state {
                         if e as usize == ep {
-                            self.complete(c, -(Errno::EREVOKED as isize));
+                            self.complete(c, -(Status::Revoked as isize));
                         }
                     }
                 }
@@ -1183,16 +1183,16 @@ impl<'t> Kernel<'t> {
     /// NUL-terminated string, `launch_name::is_valid`). The caller must hold a
     /// launch capability with `EXEC` on the row; the first slot of the row
     /// that is not running starts with the row's capabilities. Returns its
-    /// TID. -EACCES: no row, no capability, nothing free to start.
+    /// TID. Denied: no row, no capability, nothing free to start.
     fn sys_spawn_ex<H: Hw>(&mut self, hw: &mut H, s: usize, path: usize, req: usize) -> isize {
         if req != 0 {
-            return -(Errno::EINVAL as isize);
+            return -(Status::Invalid as isize);
         }
         let mut name = [0u8; launch_name::MAX + 1];
         let mut n = 0;
         while n < name.len() {
             if !self.user_can_read(s, path.wrapping_add(n), 1) {
-                return -(Errno::EFAULT as isize);
+                return -(Status::Fault as isize);
             }
             let mut b = [0u8; 1];
             hw.read_user(path + n, &mut b);
@@ -1204,18 +1204,18 @@ impl<'t> Kernel<'t> {
         }
         // No NUL within the longest name and its terminator.
         if n == name.len() {
-            return -(Errno::EINVAL as isize);
+            return -(Status::Invalid as isize);
         }
         let name = &name[..n];
         if !launch_name::is_valid(name) {
-            return -(Errno::EINVAL as isize);
+            return -(Status::Invalid as isize);
         }
         let topo = self.topo();
         let Some(row) = topo.tasks().iter().position(|t| t.name.as_bytes() == name) else {
-            return -(Errno::EACCES as isize);
+            return -(Status::Denied as isize);
         };
         let Some(h) = self.caps(s).lookup(ty::LAUNCH, row as u32) else {
-            return -(Errno::EACCES as isize);
+            return -(Status::Denied as isize);
         };
         if let Err(e) = self.caps(s).resolve(h, ty::LAUNCH, CapPerms::EXEC) {
             return cap_errno(e);
@@ -1223,7 +1223,7 @@ impl<'t> Kernel<'t> {
         let Some(slot) = (0..self.n_tasks).find(|&k| {
             self.tasks[k].row == row && matches!(self.tasks[k].state, State::Unborn | State::Dead)
         }) else {
-            return -(Errno::EAGAIN as isize);
+            return -(Status::Again as isize);
         };
         if self.start(slot).is_err() {
             return -1;
@@ -1242,9 +1242,9 @@ fn perm_bits(p: CapPerms) -> u8 {
 /// The errno a capability refusal answers with, as in the main kernel.
 fn cap_errno(e: CapError) -> isize {
     -(match e {
-        CapError::Stale => Errno::ECAPSTALE,
-        CapError::WrongKind => Errno::ECAPKIND,
-        CapError::MissingPerms => Errno::ECAPPERMS,
+        CapError::Stale => Status::CapStale,
+        CapError::WrongKind => Status::CapKind,
+        CapError::MissingPerms => Status::CapPerms,
     } as isize)
 }
 

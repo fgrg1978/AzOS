@@ -66,7 +66,7 @@
 //!   `NoConnection`, not a second try. An op that declares nothing crosses no
 //!   link.
 //! * **A real-time caller is refused at the proxy endpoint** (the kernel's
-//!   `-ERTPROXY`, the topology's `neverallow`): a reservation cannot cover a
+//!   `RtProxy`, the topology's `neverallow`): a reservation cannot cover a
 //!   link.
 //!
 //! What this crate does not own: the clock, the capability calls, the memory

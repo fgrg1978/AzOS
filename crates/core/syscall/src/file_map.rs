@@ -57,7 +57,7 @@
 //! it at.
 
 use azos_abi::cap::CapPerms;
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_ipc::memobj::{
     self, MapAccess, MemObjError, MemPerms, PagedError, MAX_MEMOBJS, MAX_MEMOBJ_PAGES,
 };
@@ -138,17 +138,17 @@ fn object_of(src: &FileMapSource, window: u64) -> Result<u32, i64> {
         reap_orphans();
         object_for(src.backing, &src.key, src.size, window, MAX_MEMOBJS)
     })?;
-    // Pages the file changed under are not mapped: `EAGAIN`, the caller maps again.
+    // Pages the file changed under are not mapped: `Again`, the caller maps again.
     if !settle_stale(obj, false) {
         memobj::memobj_paged_users_drop_ref(obj);
-        return Err(Errno::EAGAIN.to_syscall_ret());
+        return Err(Status::Again.to_syscall_ret());
     }
     Ok(obj)
 }
 
 /// [`object_of`] by name: the file is `key` under `backing`, `size` bytes long
 /// when the object is made, and the registry holds `limit` objects at most (a
-/// window that is not there is refused with `ENOMEM` past it).
+/// window that is not there is refused with `NoMemory` past it).
 fn object_for(
     backing: &'static dyn PageBacking,
     key: &PageKey,
@@ -164,13 +164,13 @@ fn object_for(
             return Ok(e.obj);
         }
         if reg.iter().filter(|e| e.used).count() >= limit {
-            return Err(Errno::ENOMEM.to_syscall_ret());
+            return Err(Status::NoMemory.to_syscall_ret());
         }
     }
     // Made outside the lock: a MemObj is a table slot and a lock of its own.
     let first = window * WINDOW as u64;
     let made = memobj::memobj_create_paged(backing, *key, first, WINDOW, size, MemPerms::ReadWrite)
-        .map_err(|_| Errno::ENOMEM.to_syscall_ret())?;
+        .map_err(|_| Status::NoMemory.to_syscall_ret())?;
     let mut reg = REG.lock_irqsave();
     // Another task may have made the same window meanwhile: its object stays
     // the one cache (two would hold two copies of a page), ours goes.
@@ -191,7 +191,7 @@ fn object_for(
         None => {
             drop(reg);
             let _ = memobj::memobj_paged_close_ref(made);
-            Err(Errno::ENOMEM.to_syscall_ret())
+            Err(Status::NoMemory.to_syscall_ret())
         }
     }
 }
@@ -315,14 +315,14 @@ fn drop_shared(tid: u32, obj: u32) {
 ///
 /// `READ` on the handle maps it; a shared writable mapping needs `WRITE` too,
 /// and a file opened for writing on a backend that takes the write-back.
-/// `-ENODEV` for a file the cache cannot serve (a device, a backend that
-/// does not stream), `-EINVAL` for bad arguments or an `off` past the end,
-/// `-EBUSY` when the task already maps a window the call needs (shared),
-/// `-ENOMEM` when no object, address or record is left.
+/// `NoDevice` for a file the cache cannot serve (a device, a backend that
+/// does not stream), `Invalid` for bad arguments or an `off` past the end,
+/// `Busy` when the task already maps a window the call needs (shared),
+/// `NoMemory` when no object, address or record is left.
 pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) -> i64 {
     let page = azos_arch::PAGE_SIZE;
-    let einval = Errno::EINVAL.to_syscall_ret();
-    let enomem = Errno::ENOMEM.to_syscall_ret();
+    let einval = Status::Invalid.to_syscall_ret();
+    let enomem = Status::NoMemory.to_syscall_ret();
     let shared = match flags {
         MAP_SHARED => true,
         MAP_PRIVATE => false,
@@ -359,11 +359,11 @@ pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) ->
         Err(e) => return e,
     };
     let Some(src) = file_ops().and_then(|o| o.map_source(fd)) else {
-        return Errno::ENODEV.to_syscall_ret();
+        return Status::NoDevice.to_syscall_ret();
     };
     if shared && write {
         if !src.writable {
-            return Errno::EACCES.to_syscall_ret();
+            return Status::Denied.to_syscall_ret();
         }
         // A shared writable mapping is a write path to the file.
         if crate::handlers::untyped_write_contained() {
@@ -444,11 +444,11 @@ fn map_shared_piece(space: azos_mm::aspace::SpaceRef, tid: u32, p: Piece, in_win
     let page = azos_arch::PAGE_SIZE;
     match memobj::memobj_has_mapping_ref(tid, p.obj) {
         Ok(false) => {}
-        Ok(true) => return Err(Errno::EBUSY.to_syscall_ret()),
-        Err(_) => return Err(Errno::ENOMEM.to_syscall_ret()),
+        Ok(true) => return Err(Status::Busy.to_syscall_ret()),
+        Err(_) => return Err(Status::NoMemory.to_syscall_ret()),
     }
     if memobj::memobj_acquire_ref(tid, p.obj).is_err() {
-        return Err(Errno::ENOMEM.to_syscall_ret());
+        return Err(Status::NoMemory.to_syscall_ret());
     }
     let n = (p.end - p.start) / page;
     let access = MapAccess { write, max_write: write };
@@ -458,11 +458,11 @@ fn map_shared_piece(space: azos_mm::aspace::SpaceRef, tid: u32, p: Piece, in_win
     );
     if !booked {
         let _ = memobj::memobj_release_ref(tid, p.obj);
-        return Err(Errno::EBUSY.to_syscall_ret());
+        return Err(Status::Busy.to_syscall_ret());
     }
     if pager::reserve_file(space, p.start, p.end, write, true, p.obj, in_win).is_err() {
         drop_shared(tid, p.obj);
-        return Err(Errno::ENOMEM.to_syscall_ret());
+        return Err(Status::NoMemory.to_syscall_ret());
     }
     Ok(())
 }
@@ -548,7 +548,7 @@ pub fn exit_writeback(tid: u32) {
 }
 
 /// Write back the dirty pages of every cached window of the file open as `fd`:
-/// the mapped half of a file's sync. `-EIO` when a page could not be written.
+/// the mapped half of a file's sync. `Io` when a page could not be written.
 pub(crate) fn flush_fd(fd: i32) -> Result<(), i64> {
     let Some(src) = file_ops().and_then(|o| o.map_source(fd)) else { return Ok(()) };
     let id = backing_id(src.backing);
@@ -566,7 +566,7 @@ pub(crate) fn flush_fd(fd: i32) -> Result<(), i64> {
             failed = true;
         }
     }
-    if failed { Err(Errno::EIO.to_syscall_ret()) } else { Ok(()) }
+    if failed { Err(Status::Io.to_syscall_ret()) } else { Ok(()) }
 }
 
 // ── The file layer's reads and writes through the same cache ─────────────────

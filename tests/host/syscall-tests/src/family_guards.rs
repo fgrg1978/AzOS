@@ -12,7 +12,7 @@
 
 use super::harness::serial;
 use azos_abi::cap::{CapPerms, ty};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::families::*;
 use azos_devif::{families::{BEHAVIOR_LAYERS, KEY_WORDS, VALUE_WORDS}, outcome, Behavior, Config, Flight, Ota, Out};
 use crate::khost::Caller;
@@ -51,7 +51,7 @@ impl crate::families::FamilyOps for Rec {
                 out[..v.len()].copy_from_slice(v);
                 v.len() as i64
             }
-            None => Errno::ENOENT.to_syscall_ret(),
+            None => Status::NotFound.to_syscall_ret(),
         }
     }
     fn config_set(&self, key: &[u8], val: &[u8]) -> i64 {
@@ -208,10 +208,10 @@ fn ota_switch_needs_write_and_says_why_it_did_not() {
     assert_eq!(rw.switch(), Out::ok(5));
     assert_eq!(LAST.load(Ordering::SeqCst), 0x400 | OTA_OP_SWITCH);
     for (errno, code) in [
-        (Errno::EACCES, outcome::REFUSED),
-        (Errno::EBUSY, outcome::BUSY),
-        (Errno::EAGAIN, outcome::NOT_READY),
-        (Errno::EIO, outcome::FAULT),
+        (Status::Denied, outcome::REFUSED),
+        (Status::Busy, outcome::BUSY),
+        (Status::Again, outcome::NOT_READY),
+        (Status::Io, outcome::FAULT),
     ] {
         SWITCH_ANSWER.store(errno.to_syscall_ret(), Ordering::SeqCst);
         assert_eq!(rw.switch().code, code, "{errno:?}");

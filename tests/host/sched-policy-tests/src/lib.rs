@@ -930,21 +930,21 @@ mod rt_core_tests {
     }
 
     /// Every refusal's errno is one the ABI names, so a caller that reads the
-    /// result as an `Errno` (`from_syscall_ret`) never gets `None`. A class
-    /// compiled out is `ENOSYS`, `SYS_SCHEDCTL`'s own answer for it.
+    /// result as an `Status` (`from_syscall_ret`) never gets `None`. A class
+    /// compiled out is `Unsupported`, `SYS_SCHEDCTL`'s own answer for it.
     #[test]
     fn every_refusal_errno_is_an_abi_errno() {
-        use azos_abi::error::Errno;
+        use azos_abi::error::Status;
         let all = [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff, Refusal::Envelope, Refusal::CoreClass];
         // Exhaustive: a new variant does not compile here until it is listed.
         for r in all {
             match r {
                 Refusal::Malformed | Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::ClassOff | Refusal::Envelope | Refusal::CoreClass => {}
             }
-            assert!(Errno::from_syscall_ret(-(r.errno() as i64)).is_some(), "{} answers {}", r.name(), r.errno());
+            assert!(Status::from_syscall_ret(-(r.errno() as i64)).is_some(), "{} answers {}", r.name(), r.errno());
         }
-        assert_eq!(Refusal::ClassOff.errno(), Errno::ENOSYS as i32);
-        assert_eq!(Refusal::Envelope.errno(), Errno::EACCES as i32);
+        assert_eq!(Refusal::ClassOff.errno(), Status::Unsupported as i32);
+        assert_eq!(Refusal::Envelope.errno(), Status::Denied as i32);
     }
 
     #[test]
@@ -1805,7 +1805,7 @@ mod refusal_receipts {
     }
 
     /// A reservation the Domain's `rt_time` row holds is refused with
-    /// `Refusal::Envelope` (`EACCES`, reason 7, named `envelope`), after one
+    /// `Refusal::Envelope` (`Denied`, reason 7, named `envelope`), after one
     /// question to the gate, with exactly one record, the gate's
     /// `Rule::EnvelopeRtTime`, and none of `Rule::DeadlineAdmission`; the
     /// same reservation of a Domain whose row lets it through is admitted.

@@ -3,7 +3,7 @@
 //! ktest `uaccess_refuses_a_user_device_window` (front uaccess-mmio-buffer).
 //!
 //! A user device window (`DOMAIN_MMIO_MAP`: a `PagePerms::USER_MMIO_RW`
-//! leaf) passed as a buffer must be `EFAULT`, never a kernel access through
+//! leaf) passed as a buffer must be `Fault`, never a kernel access through
 //! `addr::phys_to_virt` of a frame the kernel's map of RAM does not hold.
 //! The probe maps such a leaf over the first page past the RAM the kernel
 //! maps (`vmm::ram_end`), so no device register is touched whatever the code

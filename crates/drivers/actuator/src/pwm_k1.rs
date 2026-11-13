@@ -47,7 +47,7 @@
 //! floor) and the shortest is 78 ns. The motor loop (1 ms) and the buzzer's
 //! tones fit; a 50 Hz servo/ESC period (20 ms) does not, and
 //! [`timing_for`] refuses it (`pwm_set_period` answers -1, as
-//! `pxa_pwm_config` answers -EINVAL for `prescale > 63`).
+//! `pxa_pwm_config` answers Invalid for `prescale > 63`).
 //!
 //! The register access is the [`PxaPwmBus`] trait, so the host suite
 //! (`tests/host/drivers-tests`, `pwm_k1_tests`) runs the driver against a

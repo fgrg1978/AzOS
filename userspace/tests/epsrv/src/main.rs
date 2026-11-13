@@ -76,7 +76,7 @@ pub extern "C" fn _start() -> ! {
             // leak authority rather than decline it.
             //
             // **Closing it is a POSITIVE proof.** `close_typed` on a handle
-            // this task does not hold answers `-ECAPSTALE`, so a success here
+            // this task does not hold answers `CapStale`, so a success here
             // cannot be produced by a capability that never arrived — which
             // "no error was reported" could.
             if req.moved_cap == 0 {

@@ -32,7 +32,7 @@
 //! `azos_drv_bus`, which `ipc` already depends on.
 
 use crate::cap::{targets, Cap, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_drv_bus::hwbus;
 
 /// Why `DOMAIN_MMIO_MAP`'s arguments were refused, before any capability check.
@@ -47,9 +47,9 @@ pub enum MmioMapError {
 }
 
 impl MmioMapError {
-    /// `EINVAL`: the call cannot mean what it says.
-    pub const fn errno(self) -> Errno {
-        Errno::EINVAL
+    /// `Invalid`: the call cannot mean what it says.
+    pub const fn errno(self) -> Status {
+        Status::Invalid
     }
 }
 

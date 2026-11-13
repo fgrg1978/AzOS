@@ -93,7 +93,7 @@
 //! only setter and only clears bits, so no member can widen what any member
 //! narrowed. A Domain created beneath another starts with its creator's mask
 //! ([`create_child`]); `exec` keeps it. A call outside the mask is not run: the
-//! prologue's [`enter`] says so, the call answers `-EACCES`, and the refusal is
+//! prologue's [`enter`] says so, the call answers `Denied`, and the refusal is
 //! a `pledge` decision record (`Rule::Pledge`, its subject the calling task and
 //! its action word naming the [`Door`] the call came through), a durable
 //! receipt the first time a mask refuses a bit and a ring record after that (a
@@ -1242,7 +1242,7 @@ pub fn count_entry(key: Key, case: u8) {
 /// count it ([`count_entry`], `case`) and judge it by the pledge mask. `bit` is
 /// the mask bit that judges the call (`azos_abi::invoke::pledge_bit`), `nr` its
 /// number, `tid` the calling task (the receipt's subject). `true`: run it. `false`: the mask refuses it and the receipt is
-/// written (see the module doc); the caller answers `-EACCES`. A refused call
+/// written (see the module doc); the caller answers `Denied`. A refused call
 /// is counted too: it entered the kernel.
 ///
 /// The common case is a Domain nobody narrowed: one relaxed load and a

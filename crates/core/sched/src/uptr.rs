@@ -19,7 +19,7 @@ use core::mem::{size_of, MaybeUninit};
 
 /// The user address was not accessible as asked: not mapped, not user
 /// memory, not writable for a write, or the range wraps. A handler answers
-/// `EFAULT`.
+/// `Fault`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Efault;
 

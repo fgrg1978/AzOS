@@ -426,10 +426,10 @@ pub fn send_raw(
     ip::send(our_mac, our_ip, dst_ip, ip::IP_PROTO_UDP, &buf[..total_len])
 }
 
-/// What a receive answers while nothing is queued: `-EAGAIN`. `0` is a
+/// What a receive answers while nothing is queued: `Again`. `0` is a
 /// datagram with no payload, which UDP allows and which must not read as
 /// "nothing yet".
-pub const RECV_EMPTY: i32 = -(azos_abi::error::Errno::EAGAIN as i32);
+pub const RECV_EMPTY: i32 = -(azos_abi::error::Status::Again as i32);
 
 /// Receive a datagram from a bound socket (non-blocking).
 /// Returns bytes copied (0 for an empty datagram), [`RECV_EMPTY`] if nothing

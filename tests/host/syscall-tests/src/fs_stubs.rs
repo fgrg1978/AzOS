@@ -22,10 +22,10 @@ fn root(tid: u32) -> u64 {
 const WILD: [u64; 3] = [1, 0xDEAD_0000_0000, u64::MAX];
 
 /// **stat from ring 3 copies its path and its result through the checked
-/// copies**: an unmapped path or buffer is `-EFAULT`, never a dereference.
+/// copies**: an unmapped path or buffer is `Fault`, never a dereference.
 #[test]
 fn stat_from_ring_three_refuses_unmapped_pointers() {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     let _g = serial();
     // A real (empty) page table: the checked copy walks it and finds nothing
     // mapped. The `0xBAD0_0000` sentinel other tests use is never walked.
@@ -33,10 +33,10 @@ fn stat_from_ring_three_refuses_unmapped_pointers() {
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::set_current_user_pt(pt);
     for p in WILD {
-        assert_eq!(super::sys_statat(d, p, p), Errno::EFAULT.to_syscall_ret(), "statat {p:#x}");
+        assert_eq!(super::sys_statat(d, p, p), Status::Fault.to_syscall_ret(), "statat {p:#x}");
     }
-    assert_eq!(super::sys_statat(d, 0, 0x1000), Errno::EFAULT.to_syscall_ret());
-    assert_eq!(super::sys_statat(d, 0x1000, 0), Errno::EFAULT.to_syscall_ret());
+    assert_eq!(super::sys_statat(d, 0, 0x1000), Status::Fault.to_syscall_ret());
+    assert_eq!(super::sys_statat(d, 0x1000, 0), Status::Fault.to_syscall_ret());
     azos_sched::set_current_user_pt(0);
 }
 
@@ -160,11 +160,11 @@ impl crate::file_ops::FileOps for Round23 {
 
 static ROUND23: Round23 = Round23;
 
-/// **Nothing installed: each answers `-ENOSYS`**, and a null name is
-/// `-EFAULT` before the seam is consulted.
+/// **Nothing installed: each answers `Unsupported`**, and a null name is
+/// `Fault` before the seam is consulted.
 #[test]
 fn the_round_23_calls_answer_enosys_uninstalled_and_efault_for_null() {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_abi::invoke::UNLINK_DIR;
     let _g = serial();
     let _u = Uninstall;
@@ -173,20 +173,20 @@ fn the_round_23_calls_answer_enosys_uninstalled_and_efault_for_null() {
     crate::file_ops::__file_ops_clear_for_tests();
     let p = b"fat/X\0".as_ptr() as u64;
     let mut out = [0u8; azos_abi::syscall_nr::STATFS_BYTES];
-    let enosys = Errno::ENOSYS.to_syscall_ret();
+    let enosys = Status::Unsupported.to_syscall_ret();
     assert_eq!(super::sys_unlinkat(d, p, UNLINK_DIR), enosys);
     assert_eq!(super::sys_renameat(d, p, p), enosys);
     assert_eq!(super::sys_truncateat(d, p, 0), enosys);
     assert_eq!(super::sys_statfsat(d, p, out.as_mut_ptr() as u64, out.len() as u64), enosys);
     assert_eq!(super::sys_statat(d, p, out.as_mut_ptr() as u64), enosys);
-    let efault = Errno::EFAULT.to_syscall_ret();
+    let efault = Status::Fault.to_syscall_ret();
     assert_eq!(super::sys_unlinkat(d, 0, UNLINK_DIR), efault);
     assert_eq!(super::sys_renameat(d, 0, p), efault);
     assert_eq!(super::sys_renameat(d, p, 0), efault);
     assert_eq!(super::sys_truncateat(d, 0, 1), efault);
     assert_eq!(super::sys_statfsat(d, 0, out.as_mut_ptr() as u64, 48), efault);
     assert_eq!(super::sys_statfsat(d, p, 0, 48), efault);
-    assert_eq!(super::sys_unlinkat(d, p, 2), Errno::EINVAL.to_syscall_ret(), "an unknown unlink flag");
+    assert_eq!(super::sys_unlinkat(d, p, 2), Status::Invalid.to_syscall_ret(), "an unknown unlink flag");
 }
 
 /// **The paths and the length reach the filesystem as the caller wrote
@@ -222,7 +222,7 @@ fn the_round_23_calls_pass_their_arguments_and_the_errno_through() {
 /// check in `sys_statfsat`: the short buffer answers `0`.
 #[test]
 fn statfs_writes_the_documented_layout_and_refuses_a_short_buffer() {
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_abi::syscall_nr::STATFS_BYTES;
     let _g = serial();
     let _u = Uninstall;
@@ -233,7 +233,7 @@ fn statfs_writes_the_documented_layout_and_refuses_a_short_buffer() {
     let path = b"fat\0".as_ptr() as u64;
     let mut out = [0xEEu8; STATFS_BYTES + 8];
     assert_eq!(super::sys_statfsat(d, path, out.as_mut_ptr() as u64, (STATFS_BYTES - 1) as u64),
-               Errno::EINVAL.to_syscall_ret(), "a short buffer was accepted");
+               Status::Invalid.to_syscall_ret(), "a short buffer was accepted");
     assert!(out.iter().all(|&b| b == 0xEE), "a refused call wrote to the buffer");
     assert!(calls().is_empty(), "a refused call asked the filesystem");
 
@@ -257,11 +257,11 @@ fn statfs_writes_the_documented_layout_and_refuses_a_short_buffer() {
 /// filesystem.
 ///
 /// **Canary.** Resolve with `CapPerms::WRITE` in `sys_fsync_typed`: the
-/// READ-only handle is refused with `-ECAPPERMS` instead of syncing fd 5.
+/// READ-only handle is refused with `CapPerms` instead of syncing fd 5.
 #[test]
 fn fsync_typed_syncs_the_descriptor_its_capability_names() {
     use azos_abi::cap::CapPerms;
-    use azos_abi::error::Errno;
+    use azos_abi::error::Status;
     use azos_ipc::cap::targets::File;
     let _g = serial();
     let _u = Uninstall;
@@ -276,7 +276,7 @@ fn fsync_typed_syncs_the_descriptor_its_capability_names() {
         .expect("grant").raw().as_raw() as u64;
     assert_eq!(super::sys_fsync_typed(rd), -5, "the filesystem's answer was not returned");
     assert_eq!(calls(), vec!["fsync 5".to_string()]);
-    assert_eq!(super::sys_fsync_typed(0), Errno::ECAPSTALE.to_syscall_ret(), "the null handle");
+    assert_eq!(super::sys_fsync_typed(0), Status::CapStale.to_syscall_ret(), "the null handle");
     assert!(calls().is_empty(), "a refused handle reached the filesystem");
     azos_sched::set_current_user_pt(0);
 }

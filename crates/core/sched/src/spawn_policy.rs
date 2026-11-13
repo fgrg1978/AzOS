@@ -11,7 +11,7 @@
 
 use crate::filter::SyscallFilter;
 use crate::seccomp::{image_filter, image_for_digest, ImageProfile};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 
 /// What `SYS_SPAWN_EX` starts for an image, decided from its digest.
 #[derive(Clone, Copy)]
@@ -29,11 +29,11 @@ pub struct SpawnPlan {
 
 /// The plan for the image whose bytes have SHA-256 `digest`.
 ///
-/// `Err(EACCES)` when no image profile is bound to the digest: a file that is
+/// `Err(Denied)` when no image profile is bound to the digest: a file that is
 /// not a shipped ELF, or a shipped one changed by a single byte. The caller
 /// records the refusal as an exec refusal and creates nothing.
-pub fn plan_spawn(digest: &[u8; 32]) -> Result<SpawnPlan, Errno> {
-    let profile = image_for_digest(digest).ok_or(Errno::EACCES)?;
+pub fn plan_spawn(digest: &[u8; 32]) -> Result<SpawnPlan, Status> {
+    let profile = image_for_digest(digest).ok_or(Status::Denied)?;
     Ok(SpawnPlan {
         profile,
         filter: image_filter(profile),

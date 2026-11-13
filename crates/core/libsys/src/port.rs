@@ -37,7 +37,7 @@ pub enum Source<'a> {
     /// `offset` of the region.
     Doorbell { region: CapRef<'a, Shm>, offset: u32 },
     /// One `PORT_EVENT_SOURCE_GONE` event when the child Domain's last member
-    /// ends: code `EPEERDIED`, the Domain's exit code as the source.
+    /// ends: code `PeerDied`, the Domain's exit code as the source.
     Domain(CapRef<'a, Domain>),
     /// A `PORT_EVENT_PRESSURE` event whenever this Domain's frame budget
     /// changes level ([`pressure_level`]). One port per Domain: a second
@@ -95,7 +95,7 @@ pub fn poll(port: &Cap<Port>) -> Result<Option<Event>, PortError> {
     let mut b = [0u8; EVENT_BYTES];
     match invoke(port.raw(), PORT_POLL, [b.as_mut_ptr() as u64, 0, 0, 0]).0 {
         r if r > 0 => Ok(Some(port_event_decode(&b))),
-        r if r == -(azos_abi::error::Errno::EAGAIN as isize) => Ok(None),
+        r if r == -(azos_abi::error::Status::Again as isize) => Ok(None),
         r => Err(port_error(r)),
     }
 }

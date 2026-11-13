@@ -7,7 +7,7 @@
 use crate::bridge::{Bridge, Config, Host, Invoked, Link, Warrant};
 use crate::catalog::{Export, Iface};
 use crate::warrant::{to_hex, Keys};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_decision::{Rule, Verdict};
 use azos_decisions::{DecisionsIdl, Filter, ProvenanceRecord, Service, Source};
 use azos_idl::{azos_interface, MsgDesc};
@@ -199,7 +199,7 @@ impl Host for Kernel {
             return Invoked { result: Err(-1), expiry_ns };
         }
         if self.peer_dies {
-            return Invoked { result: Err(Errno::EPEERDIED.to_syscall_ret()), expiry_ns };
+            return Invoked { result: Err(Status::PeerDied.to_syscall_ret()), expiry_ns };
         }
         let mut rep = MsgDesc::default();
         let _ = match endpoint {

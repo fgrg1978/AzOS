@@ -5,13 +5,13 @@
 //! ring 3 reaches.
 //!
 //! * `ipc_server_death_completes_call_peer_died`: a server accepts a call
-//!   and dies without answering; the caller's call returns `-EPEERDIED`.
+//!   and dies without answering; the caller's call returns `PeerDied`.
 //!   Canary `canary=ipc-no-peer-died`: the death leaves the accepted call in
 //!   service, nobody completes it, the caller never returns, and the wait
 //!   times out: `not ok`.
 //! * `ipc_endpoint_destroy_completes_call_revoked`: the owner destroys its
 //!   endpoint with a call in service and one queued; both return
-//!   `-EREVOKED`.
+//!   `Revoked`.
 //! * `ipc_endpoint_many_callers_queue`: callers queue on one endpoint while
 //!   its server sleeps, then all are answered, each with its own reply.
 //! * `ipc_endpoint_slot_reused_after_grace`: a destroyed endpoint's slot is
@@ -29,7 +29,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY};
 use azos_ipc::cap::CapPerms;
 use azos_syscall::SyscallOut;
@@ -99,7 +99,7 @@ azos_ktest::ktest_late! {
         if !DIE_ACCEPTED.load(Ordering::Acquire) {
             return Err("the server never took the call");
         }
-        if DIE_RC.load(Ordering::Acquire) != Errno::EPEERDIED.to_syscall_ret() {
+        if DIE_RC.load(Ordering::Acquire) != Status::PeerDied.to_syscall_ret() {
             return Err("the call returned something other than -EPEERDIED");
         }
         Ok(())
@@ -171,7 +171,7 @@ azos_ktest::ktest_late! {
         if !REV_DESTROYED.load(Ordering::Acquire) {
             return Err("the owner could not destroy its endpoint, or answered a revoked call");
         }
-        let want = Errno::EREVOKED.to_syscall_ret();
+        let want = Status::Revoked.to_syscall_ret();
         if REV_RC.iter().any(|r| r.load(Ordering::Acquire) != want) {
             return Err("a call returned something other than -EREVOKED");
         }
@@ -265,7 +265,7 @@ azos_ktest::ktest_late! {
 //
 // * `ipc_no_senders_on_last_revoke`: two send capabilities (WRITE, no READ)
 //   to an endpoint; revoking the first posts nothing, revoking the last
-//   posts one `PORT_EVENT_NO_SENDERS` (code ENOSENDERS) to the port the
+//   posts one `PORT_EVENT_NO_SENDERS` (code NoSenders) to the port the
 //   server bound the endpoint to, and only one.
 // * `ipc_no_senders_once_after_staggered_exits`: two client tasks each hold
 //   one; the first exits and nothing arrives (the count is 1), the second
@@ -277,7 +277,7 @@ azos_ktest::ktest_late! {
 //   count after the race; revoking the held one posts one notice.
 // * `port_source_gone_wakes_the_waiter`: a task waits on a port bound to an
 //   endpoint; destroying it wakes it with
-//   `PORT_EVENT_SOURCE_GONE` (code EREVOKED). Canary `canary=port-no-vanish`:
+//   `PORT_EVENT_SOURCE_GONE` (code Revoked). Canary `canary=port-no-vanish`:
 //   the source stays bound and silent, the wait times out: `not ok`.
 // * `port_serves_a_call_and_an_irq_on_one_wait`: a server binds its
 //   endpoint's calls (`PORT_SRC_CALLS`) and an interrupt line to one port
@@ -287,7 +287,7 @@ azos_ktest::ktest_late! {
 //   wait times out and the caller is never answered: `not ok`.
 // * `port_serves_calls_and_a_doorbell_on_one_wait`: the same with no
 //   interrupt line, so it runs with IRQ_THREADED too: the poll accept answers
-//   `-EAGAIN` with nothing queued and `-EINVAL` for an unknown flag, a kernel
+//   `Again` with nothing queued and `Invalid` for an unknown flag, a kernel
 //   producer's wake rings a doorbell, and two queued calls come on one event,
 //   the first marked `MSG_MORE`. Canary `canary=port-calls-none`: `not ok`.
 
@@ -356,7 +356,7 @@ fn sender(r: u32) -> Option<azos_ipc::cap::Cap<EpTarget>> {
 }
 
 fn no_senders(e: Option<Ev>, key: u64) -> bool {
-    e == Some((key, PORT_EVENT_NO_SENDERS, Errno::ENOSENDERS as u16))
+    e == Some((key, PORT_EVENT_NO_SENDERS, Status::NoSenders as u16))
 }
 
 /// Each scenario runs in its own kernel task (a task's table and port
@@ -572,7 +572,7 @@ static GONE_EP: AtomicU32 = AtomicU32::new(0);
 static GONE_STAGE: AtomicUsize = AtomicUsize::new(0);
 
 fn gone_event(e: Option<Ev>, key: u64) -> bool {
-    e == Some((key, PORT_EVENT_SOURCE_GONE, Errno::EREVOKED as u16))
+    e == Some((key, PORT_EVENT_SOURCE_GONE, Status::Revoked as u16))
 }
 
 fn sc_gone() -> Verdict {
@@ -677,7 +677,7 @@ fn sc_one_wait() -> Verdict {
                 if h < 0 {
                     // The event is the queueing of a call nobody withdraws:
                     // an empty or refused poll accept is the flag broken.
-                    verdict = Err(if h == Errno::EAGAIN.to_syscall_ret() {
+                    verdict = Err(if h == Status::Again.to_syscall_ret() {
                         "the poll accept found no call the port announced"
                     } else {
                         "the poll accept was refused"
@@ -769,10 +769,10 @@ fn sc_calls_and_bell() -> Verdict {
     if bind(port, PORT_SRC_CALLS, srv, KEY_CALLS) != 0 {
         return Err("the server could not bind its endpoint's calls to its port");
     }
-    if accept_poll(IPC_ACCEPT_F_POLL).0 != Errno::EAGAIN.to_syscall_ret() {
+    if accept_poll(IPC_ACCEPT_F_POLL).0 != Status::Again.to_syscall_ret() {
         return Err("the poll accept with nothing queued is not -EAGAIN");
     }
-    if accept_poll(2).0 != Errno::EINVAL.to_syscall_ret() {
+    if accept_poll(2).0 != Status::Invalid.to_syscall_ret() {
         return Err("an unknown accept flag is not -EINVAL");
     }
     // The doorbell, rung the way a kernel producer of a shared ring rings it.
@@ -1100,7 +1100,7 @@ azos_ktest::ktest_late! {
 //   first MOVE, the second DUP, no `MSG_KEEP`; or `IPC_MSG_MAX_CAPS`, if
 //   fewer), more than the registers name, to a server that accepts with the
 //   register form. The accept refuses it, the call
-//   returns `-EMSGFORM`, the caller holds exactly what it held before (the
+//   returns `MsgForm`, the caller holds exactly what it held before (the
 //   MOVE one back, the DUP one once: FX3) and the server neither saw the
 //   call nor holds any of them. Counted by table occupancy: the Shm
 //   kind is packed, so a by-resource presence test always answers no.
@@ -1115,7 +1115,7 @@ static V1A_READY: AtomicBool = AtomicBool::new(false);
 /// 1 = the server saw only the v1 call and holds none of the caller's
 /// capabilities; a negative step where it did not.
 static V1A_SERVER: AtomicI64 = AtomicI64::new(NOT_YET);
-/// 1 = refused with `-EMSGFORM` and both capabilities back; else a step.
+/// 1 = refused with `MsgForm` and both capabilities back; else a step.
 static V1A_CLIENT: AtomicI64 = AtomicI64::new(NOT_YET);
 
 fn v1a_server(_: usize) {
@@ -1174,7 +1174,7 @@ fn v1a_client(_: usize) {
     let before = azos_ipc::cap_store::occupied(me);
     let mut out = SyscallOut::new();
     let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
-    let step = if rc != Errno::EMSGFORM.to_syscall_ret() {
+    let step = if rc != Status::MsgForm.to_syscall_ret() {
         -3
     } else if azos_ipc::cap_store::occupied(me) != before {
         -4

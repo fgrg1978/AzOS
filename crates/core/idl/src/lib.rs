@@ -130,7 +130,7 @@ pub enum IdlError {
     NoConnection,
     /// The server that held the call died, or the endpoint was destroyed,
     /// while it was queued or in service; on a remote service, the far
-    /// node's server and not the link. The kernel's `EPEERDIED` / `EREVOKED`
+    /// node's server and not the link. The kernel's `PeerDied` / `Revoked`
     /// as a status a remote caller can be told.
     PeerDied,
     /// The call's deadline had passed when a node's RPC server read it, or

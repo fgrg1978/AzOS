@@ -7,7 +7,7 @@
 //!   endpoint-level handover the supervisor's swap verb drives (open the
 //!   swap, the successor's grant, begin, wait for the old server's calls in
 //!   service, re-present halfway, rebind). Every call is answered with its
-//!   own reply, none ends `-EPEERDIED`, none is lost, none is answered
+//!   own reply, none ends `PeerDied`, none is lost, none is answered
 //!   twice (the replies the two servers delivered add up to the calls made:
 //!   a re-presented call's first reply is refused, not delivered), and both
 //!   servers served some (the swap happened under load).
@@ -119,7 +119,7 @@ fn client(k: usize) {
                 break;
             }
             // Only a refusal at the flip is made again; PEER_DIED is a loss.
-            if rc == azos_abi::error::Errno::EPEERDIED.to_syscall_ret() {
+            if rc == azos_abi::error::Status::PeerDied.to_syscall_ret() {
                 break;
             }
             if t + 1 < TRIES {

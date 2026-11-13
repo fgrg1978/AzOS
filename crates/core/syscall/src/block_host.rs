@@ -16,7 +16,7 @@
 
 use azos_abi::cap::ty;
 use azos_abi::cap::{CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_devif::block::{PARTS, SECTOR_BYTES};
 use azos_devif::{outcome, Out};
 use azos_ipc::io_ring::{OpResult, IO_ERR_PERM};
@@ -92,7 +92,7 @@ impl BilledBounce {
     pub(crate) const EMPTY: BilledBounce = BilledBounce { buf: alloc::vec::Vec::new(), key: 0, billed: 0 };
 
     /// `len` zeroed bytes charged to the Domain of task `tid`; `None` when the
-    /// ledger refuses them (the caller answers `ENOMEM`) or the heap cannot give them.
+    /// ledger refuses them (the caller answers `NoMemory`) or the heap cannot give them.
     /// `atomic`: the caller is a submit that may be real time or hold a lock: the
     /// refusal is recorded in the lock-free ring only, never flushed.
     /// Canary `block-bounce-unbilled-canary`: the bytes are not billed.
@@ -153,11 +153,11 @@ fn domain_key(tid: u32) -> u32 {
 /// one). `Err` is the negative errno the entry completes with.
 pub(crate) fn scope(badge: u32, write: bool, sector: u64, len: usize) -> Result<(u64, u32), i32> {
     let Some(part) = partition_of(badge) else {
-        return Err(Errno::EINVAL.to_syscall_ret() as i32);
+        return Err(Status::Invalid.to_syscall_ret() as i32);
     };
     let count = (len / SECTOR_BYTES) as u64;
     if len == 0 || len % SECTOR_BYTES != 0 {
-        return Err(Errno::EINVAL.to_syscall_ret() as i32);
+        return Err(Status::Invalid.to_syscall_ret() as i32);
     }
     let resolved = if cfg!(feature = "block-scope-canary") {
         // CANARY, never in a real build: the start is added, the end is not checked.
@@ -195,7 +195,7 @@ pub(crate) fn scope(badge: u32, write: bool, sector: u64, len: usize) -> Result<
 pub fn block_io(badge: u32, write: bool, sector: u64, buf: *mut u8, len: usize) -> OpResult {
     let (lba, count) = scope(badge, write, sector, len)?;
     let Some(mut kbuf) = BilledBounce::new(azos_sched::current_task_tid(), len, false) else {
-        return Err(Errno::ENOMEM.to_syscall_ret() as i32);
+        return Err(Status::NoMemory.to_syscall_ret() as i32);
     };
     azos_drv_block::blkdev::rt_io_check();
     if write {
@@ -207,7 +207,7 @@ pub fn block_io(badge: u32, write: bool, sector: u64, buf: *mut u8, len: usize) 
         // write the mounted volume's own partition): tell it, after the device
         // answered and whatever it answered. Takes only the cache's leaf lock.
         azos_drv_block::blkdev::note_external_write(lba, count);
-        r.map(|()| len as i32).map_err(|()| Errno::EIO.to_syscall_ret() as i32)
+        r.map(|()| len as i32).map_err(|()| Status::Io.to_syscall_ret() as i32)
     } else {
         // FAT32's write-back cache writes any queued sector of this range first.
         azos_drv_block::blkdev::note_external_read(lba, count);
@@ -217,7 +217,7 @@ pub fn block_io(badge: u32, write: bool, sector: u64, buf: *mut u8, len: usize) 
                 unsafe { core::ptr::copy_nonoverlapping(kbuf.as_ptr(), buf, len) };
                 Ok(len as i32)
             }
-            Err(()) => Err(Errno::EIO.to_syscall_ret() as i32),
+            Err(()) => Err(Status::Io.to_syscall_ret() as i32),
         }
     }
 }

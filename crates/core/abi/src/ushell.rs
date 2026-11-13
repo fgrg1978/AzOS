@@ -21,7 +21,7 @@ pub const SPAWN_REQ_VERSION: u32 = 3;
 /// (signal 1) by the same path `SYS_ALERT` takes.
 pub const SPAWN_F_DIE_WITH_PARENT: u32 = 1;
 /// `SpawnReq::flags`: reserved for mapping the per-task vDSO page
-/// (the stop word) before release. Not implemented: refused with `-EINVAL`.
+/// (the stop word) before release. Not implemented: refused with `Invalid`.
 pub const SPAWN_F_MAP_TASK_PAGE: u32 = 2;
 /// `SpawnReq::flags`: the caller, the console's input owner (or a
 /// client of the owner over a call capability on an endpoint it serves: the
@@ -38,7 +38,7 @@ pub const SPAWN_F_CONSOLE_IN: u32 = 4;
 /// credential was admitted (`azos_syscall::keys`); the grant is spent by this
 /// spawn, and the child's Domain (and every Domain beneath it) is owned by the
 /// user's root (`owner_root`). Without a live grant the spawn is refused with
-/// `-EACCES` and nothing starts.
+/// `Denied` and nothing starts.
 pub const SPAWN_F_USER: u32 = 8;
 /// `SpawnReq::flags`: put a handle to the child's Domain (`ty::DOMAIN`, `READ |
 /// WRITE`) in the caller's table and write it to [`SpawnReq::domain_cap`]
@@ -74,7 +74,7 @@ pub const MOVE_KIND_FD: u32 = 0;
 /// `Move::kind`: a call capability on an endpoint (`Cap<Endpoint>`, `WRITE`,
 /// badged, held with `TRANSFER` and without `READ`). It is moved, with the
 /// call right alone, and the child's topology row must name the endpoint in
-/// its `receives` list: otherwise the spawn is refused (`-EACCES`).
+/// its `receives` list: otherwise the spawn is refused (`Denied`).
 pub const MOVE_KIND_ENDPOINT: u32 = 1;
 /// `Move::kind` flag, with [`MOVE_KIND_ENDPOINT`] only: offered, not
 /// required. A child whose row does not receive the endpoint is started
@@ -150,7 +150,7 @@ pub struct SpawnReq {
     /// Domain (`ty::DOMAIN`, `READ | WRITE`) when the spawn started a child
     /// and the kernel has Kconfig DOMAIN_CAP, else 0. The kernel writes it
     /// before the child runs, so a block that asks must be writable memory: a
-    /// read-only one is `-EFAULT` and nothing is created.
+    /// read-only one is `Fault` and nothing is created.
     pub domain_cap: u32,
     /// The move list.
     pub moves: [Move; SPAWN_MAX_MOVES],
@@ -175,7 +175,7 @@ pub enum SpawnReqError {
     /// Version, flags, a count over its limit, a fd out of range, a fd named
     /// twice, an entry kind this version does not have (or an endpoint entry
     /// naming the console or asking for more than the call right), or padding
-    /// not zero: `-EINVAL`.
+    /// not zero: `Invalid`.
     Invalid,
 }
 
@@ -449,7 +449,7 @@ pub const CONSOLE_WAIT_FOREVER: u64 = u64::MAX;
 
 // ── SYS_ALERT ─────────────────────────────────────────────────────
 
-/// `how`: ask the target to stop. Its interruptible waits end with `-EINTR`.
+/// `how`: ask the target to stop. Its interruptible waits end with `Interrupted`.
 pub const KILL_REQUEST: u64 = 1;
 /// `how`: stop the target at its next return to user mode (or wake), with
 /// exit code `128 + signo`.

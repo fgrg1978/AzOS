@@ -128,7 +128,7 @@ pub trait FileOps: Sync {
     /// not taken the root cannot keep a confined caller beneath it.
     fn readdir_beneath(&self, root: &[u8], path: &[u8], index: u32) -> Result<Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)>, i64> {
         if root_dropped(root) {
-            return Err(azos_abi::error::Errno::EACCES.to_syscall_ret());
+            return Err(azos_abi::error::Status::Denied.to_syscall_ret());
         }
         Ok(self.readdir(path, index))
     }
@@ -183,7 +183,7 @@ pub trait FileOps: Sync {
     /// [`FileOps::readdir_beneath`].
     fn stat_beneath(&self, root: &[u8], path: &[u8]) -> Result<StatOut, i64> {
         if root_dropped(root) {
-            return Err(azos_abi::error::Errno::EACCES.to_syscall_ret());
+            return Err(azos_abi::error::Status::Denied.to_syscall_ret());
         }
         self.stat(path)
     }
@@ -253,7 +253,7 @@ pub trait FileOps: Sync {
     /// [`FileOps::readdir_beneath`].
     fn statfs_beneath(&self, root: &[u8], path: &[u8]) -> Result<StatFsOut, i64> {
         if root_dropped(root) {
-            return Err(azos_abi::error::Errno::EACCES.to_syscall_ret());
+            return Err(azos_abi::error::Status::Denied.to_syscall_ret());
         }
         self.statfs(path)
     }

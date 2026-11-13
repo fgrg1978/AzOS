@@ -14,12 +14,12 @@
 //! (it called `DOMAIN_MODULE_VERIFY` and has not mapped that module yet), so
 //! only a Linux driver server, in the middle of loading a module, uses it.
 //! Every other native mapping keeps the bump at the break. It replaces
-//! nothing: a page already mapped in the range answers `EEXIST`, a page the
+//! nothing: a page already mapped in the range answers `Exists`, a page the
 //! kernel maps for itself (riscv64 shares the low gigabyte with the kernel's
-//! device windows) `EINVAL`. The pages are committed at once and never
+//! device windows) `Invalid`. The pages are committed at once and never
 //! executable; only `DOMAIN_MODULE_MAP_X` flips text to read-execute.
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 
 pub use azos_abi::syscall_nr::MMAP_MAP_FIXED_NOREPLACE;
 
@@ -48,27 +48,27 @@ pub fn caller_may_place() -> bool {
 }
 
 /// `SYS_MO_MAP` with [`MMAP_MAP_FIXED_NOREPLACE`] in `user_pt`: `addr`, or
-/// `-EPERM` (`allowed` is false: the caller holds no module token),
-/// `-EINVAL` (not page-aligned, outside the window, `PROT_NONE`, or a page
-/// the kernel maps), `-EEXIST` (a page of the range is mapped or held by a
-/// mapping's record), `-ENOMEM`
+/// `Refused` (`allowed` is false: the caller holds no module token),
+/// `Invalid` (not page-aligned, outside the window, `PROT_NONE`, or a page
+/// the kernel maps), `Exists` (a page of the range is mapped or held by a
+/// mapping's record), `NoMemory`
 /// (the frame budget or the frames ran out; nothing stays mapped). The caller
 /// holds the address-space lock and has refused `PROT_EXEC`.
 pub fn map_fixed(user_pt: usize, addr: u64, len: usize, prot: u64, allowed: bool) -> i64 {
     if !allowed {
-        return Errno::EPERM.to_syscall_ret();
+        return Status::Refused.to_syscall_ret();
     }
     let page = azos_arch::PAGE_SIZE;
     let start = addr as usize;
     if start % page != 0 || prot & (crate::handlers::MMAP_PROT_READ | crate::handlers::MMAP_PROT_WRITE) == 0 {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     let pages = len.div_ceil(page);
     let Some(end) = pages.checked_mul(page).and_then(|s| start.checked_add(s)) else {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     };
     if !contains(start, end) {
-        return Errno::EINVAL.to_syscall_ret();
+        return Status::Invalid.to_syscall_ret();
     }
     // A record of a mapping holds the range, whatever its leaves are now (a
     // purged object's, an anonymous page not touched yet): committing over it
@@ -76,27 +76,27 @@ pub fn map_fixed(user_pt: usize, addr: u64, len: usize, prot: u64, allowed: bool
     if !cfg!(feature = "module-fixed-record-canary")
         && azos_mm::aspace::current_with_root(user_pt).is_some_and(|space| azos_mm::pager::covers(space, start, end))
     {
-        return Errno::EEXIST.to_syscall_ret();
+        return Status::Exists.to_syscall_ret();
     }
     let mut va = start;
     while va < end {
         if azos_mm::vmm::va_is_kernel_mapped(va) {
-            return Errno::EINVAL.to_syscall_ret();
+            return Status::Invalid.to_syscall_ret();
         }
         if azos_mm::vmm::translate_user(user_pt, va, false).is_some() {
-            return Errno::EEXIST.to_syscall_ret();
+            return Status::Exists.to_syscall_ret();
         }
         va += page;
     }
     if !azos_sched::mm_charge(pages as u32) {
-        return Errno::ENOMEM.to_syscall_ret();
+        return Status::NoMemory.to_syscall_ret();
     }
     // The committed form of an anonymous mapping, as `sys_mmap` makes one for a
     // task that takes no page fault.
     let writable = prot & crate::handlers::MMAP_PROT_WRITE != 0;
     if !crate::handlers::commit_now(user_pt, start, pages, writable) {
         azos_sched::mm_discharge(pages as u32);
-        return Errno::ENOMEM.to_syscall_ret();
+        return Status::NoMemory.to_syscall_ret();
     }
     start as i64
 }

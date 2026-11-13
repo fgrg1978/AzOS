@@ -802,12 +802,12 @@ fn take_v2_caps(i: usize, gen: u64) -> (u8, [u32; V2_CAPS]) {
 }
 
 /// Complete every call queued on, or accepted from, endpoint slot `ep` with
-/// `code` (a negative `Errno` value), one record per hold of the lock,
+/// `code` (a negative `Status` value), one record per hold of the lock,
 /// handing each to `done` after the lock is released. `server` is the task
 /// that served the endpoint (for a stranded capability). Returns how many.
 ///
-/// Called after [`close`] (`EREVOKED`, or `EPEERDIED` when the server died)
-/// or after [`set_owner`] to `UNCLAIMED` (`EPEERDIED`): no call can be
+/// Called after [`close`] (`Revoked`, or `PeerDied` when the server died)
+/// or after [`set_owner`] to `UNCLAIMED` (`PeerDied`): no call can be
 /// queued or accepted on `ep` meanwhile, so this ends. The queued calls are
 /// the send queue; the calls in service are found by their tags (endpoint
 /// `ep`, state ACCEPTED), one pass over the records with no lock held but
@@ -874,9 +874,9 @@ fn complete_locked(i: usize, ep: usize, code: i32, server: u32, pending: bool) -
     }
 }
 
-/// `-EPEERDIED`: the serving task died with the call queued or in service.
+/// `PeerDied`: the serving task died with the call queued or in service.
 pub const PEER_DIED: i32 = -(azos_abi_errno::EPEERDIED as i32);
-/// `-EREVOKED`: the endpoint was destroyed with the call queued or in
+/// `Revoked`: the endpoint was destroyed with the call queued or in
 /// service.
 pub const REVOKED: i32 = -(azos_abi_errno::EREVOKED as i32);
 
@@ -884,9 +884,9 @@ pub const REVOKED: i32 = -(azos_abi_errno::EREVOKED as i32);
 /// no `azos_abi`).
 #[cfg(target_os = "none")]
 mod azos_abi_errno {
-    pub const EPEERDIED: i64 = azos_abi::error::Errno::EPEERDIED as i64;
-    pub const EREVOKED: i64 = azos_abi::error::Errno::EREVOKED as i64;
-    pub const EMSGFORM: i64 = azos_abi::error::Errno::EMSGFORM as i64;
+    pub const EPEERDIED: i64 = azos_abi::error::Status::PeerDied as i64;
+    pub const EREVOKED: i64 = azos_abi::error::Status::Revoked as i64;
+    pub const EMSGFORM: i64 = azos_abi::error::Status::MsgForm as i64;
 }
 #[cfg(not(target_os = "none"))]
 mod azos_abi_errno {
@@ -895,7 +895,7 @@ mod azos_abi_errno {
     pub const EMSGFORM: i64 = 215;
 }
 
-/// `-EMSGFORM`: a v2 call taken by the v1 accept, refused there (owner
+/// `MsgForm`: a v2 call taken by the v1 accept, refused there (owner
 /// decision 10-10): the server never sees it, and the caller gives every
 /// capability it moved back to itself (`azos_syscall::ipc_v2`).
 pub const V1_ACCEPT: i32 = -(azos_abi_errno::EMSGFORM as i32);
@@ -1589,7 +1589,7 @@ pub enum Delegated {
     /// Not a call `holder` accepted and still holds.
     Refused,
     /// `to` is gone: nobody could answer, so the call was completed with
-    /// `-EPEERDIED` (and the caller woken) instead of moved.
+    /// `PeerDied` (and the caller woken) instead of moved.
     Gone,
 }
 
@@ -1598,7 +1598,7 @@ pub enum Delegated {
 /// now on only `to` may answer it, once. The send-once rule is the record's
 /// state: the first reply moves it from ACCEPTED to REPLIED, and every later
 /// reply, by anyone, is refused. A holder that dies with the warrant
-/// completes the call with `-EPEERDIED` ([`release_holder`]).
+/// completes the call with `PeerDied` ([`release_holder`]).
 ///
 /// Who `to` may be (a thread of the server's own domain, or the transport
 /// proxy) is the syscall's rule, not this one's.
@@ -1867,7 +1867,7 @@ pub fn take_reply(caller_idx: usize, handle: u64) -> Option<Payload> {
     Some(p)
 }
 
-/// The exit sweep's warrant half: complete with `-EPEERDIED` every call
+/// The exit sweep's warrant half: complete with `PeerDied` every call
 /// whose reply warrant `tid` (exiting) holds on an endpoint it does not
 /// serve (the calls on its own endpoints are its endpoints' drain). One
 /// load when no warrant was ever delegated; else one pass over the records.
@@ -2448,7 +2448,7 @@ mod tests {
     }
 
     /// A delegate to a thread that exited since the syscall looked completes
-    /// the call `-EPEERDIED` and wakes its caller; the dead thread's exit sweep
+    /// the call `PeerDied` and wakes its caller; the dead thread's exit sweep
     /// has run and would not find the record.
     ///
     /// **Canary** `ipc-delegate-dead-canary`: the liveness is not asked, the

@@ -22,7 +22,7 @@
 //! hold the table for a ring-3 round trip. [`call`] therefore refuses, without
 //! queueing anything, whenever the running context may not block
 //! (`azos_sync::preempt::may_block`: a spinlock held, interrupts masked) and
-//! counts the refusal ([`atomic_refusals`]). The refusal is `-EBUSY`, which the
+//! counts the refusal ([`atomic_refusals`]). The refusal is `Busy`, which the
 //! stub reports as a transport failure; nothing was sent.
 //!
 //! # Authority
@@ -40,7 +40,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_abi::cap::{ty, CapPerms};
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::MsgDesc;
 use azos_idl::{IdlError, Result as IdlResult, Transport};
 
@@ -61,7 +61,7 @@ fn may_call() -> bool {
 }
 
 /// The refusal [`call`] makes where the running context may not block:
-/// `-EBUSY`, counted ([`atomic_refusals`]), before anything is queued. For a
+/// `Busy`, counted ([`atomic_refusals`]), before anything is queued. For a
 /// kernel component that hands its call to a task of its own and waits for
 /// it (`kernel/src/powermon.rs`): it refuses where the call itself would have.
 pub fn admit_blocking() -> Result<(), i64> {
@@ -69,13 +69,13 @@ pub fn admit_blocking() -> Result<(), i64> {
         Ok(())
     } else {
         ATOMIC_REFUSED.fetch_add(1, Ordering::Relaxed);
-        Err(Errno::EBUSY.to_syscall_ret())
+        Err(Status::Busy.to_syscall_ret())
     }
 }
 
 /// Call through the endpoint capability `ep` (a handle in the running task's
 /// table) with the request in `*msg`; the answer replaces it. `Err` is the
-/// call's negative code (`-EBUSY` when the context may not block, else
+/// call's negative code (`Busy` when the context may not block, else
 /// `SYS_IPC_CALL`'s).
 pub fn call(ep: u32, msg: &mut MsgDesc) -> Result<(), i64> {
     admit_blocking()?;
@@ -106,11 +106,11 @@ pub enum Purpose {
 /// kernel's, so the task gains no handle it could call the driver with
 /// directly. The call is unbadged and moves no capability. Under containment
 /// only a [`Purpose::Observe`] call is made: name it only for an interface
-/// that changes nothing. `-EPERM` when no task serves `name` or containment
-/// refuses; `-EBUSY` as in [`call`].
+/// that changes nothing. `Refused` when no task serves `name` or containment
+/// refuses; `Busy` as in [`call`].
 pub fn call_named(name: &[u8], purpose: Purpose, msg: &mut MsgDesc) -> Result<(), i64> {
     admit_blocking()?;
-    let r = azos_ipc::endpoint::endpoint_ref_by_name(name).ok_or(Errno::EPERM.to_syscall_ret())?;
+    let r = azos_ipc::endpoint::endpoint_ref_by_name(name).ok_or(Status::Refused.to_syscall_ret())?;
     let req = *msg;
     match crate::ipc_v2::call_v2_kernel(r, purpose == Purpose::Observe, &req, msg) {
         0 => Ok(()),

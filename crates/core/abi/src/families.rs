@@ -32,7 +32,7 @@ pub const BEHAVIOR_LAYERS: u64 = 4;
 // ── Config ───────────────────────────────────────────────────────────────────
 
 /// Copy the value of key `a2/a3` into the buffer `a4/a5`; returns its length
-/// (`-ENOENT` for a key that is not set, `-EINVAL` for a buffer shorter than
+/// (`NotFound` for a key that is not set, `Invalid` for a buffer shorter than
 /// the value). Needs `READ`.
 pub const CONFIG_OP_GET: u64 = 1;
 /// Set key `a2/a3` to the value `a4/a5` and apply the configuration, as the
@@ -52,15 +52,15 @@ pub const CONFIG_VAL_MAX: u64 = 48;
 pub const OTA_OP_STATUS: u64 = 1;
 /// Roll back to the last good slot (applies at the next boot), as the
 /// console's `ota rollback`: 0 rolled back, 1 already on it (nothing done),
-/// `-EACCES` when that slot failed secure-boot verification. Needs `WRITE`.
+/// `Denied` when that slot failed secure-boot verification. Needs `WRITE`.
 pub const OTA_OP_ROLLBACK: u64 = 2;
 /// Switch to the whole-system set staged in the inactive slot (the installer,
 /// `pkg update`, stages it; `azos_ota::ota_update_switch` verifies it again and
 /// flips the one BOOTMETA record; it applies at the next boot and confirms or
-/// rolls back with it). The value is the set's `sec_epoch`. `-EACCES` when the
-/// set is not valid, not admissible or no update key is installed, `-EBUSY`
-/// while another switch runs, `-EAGAIN` while this boot is not confirmed yet,
-/// `-EIO` when the volume failed. Needs `WRITE`.
+/// rolls back with it). The value is the set's `sec_epoch`. `Denied` when the
+/// set is not valid, not admissible or no update key is installed, `Busy`
+/// while another switch runs, `Again` while this boot is not confirmed yet,
+/// `Io` when the volume failed. Needs `WRITE`.
 pub const OTA_OP_SWITCH: u64 = 3;
 
 /// [`OTA_OP_STATUS`]'s word, unpacked: `(active, last_good, boot_count,

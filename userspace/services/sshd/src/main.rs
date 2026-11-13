@@ -754,7 +754,7 @@ fn flush(sock: u32, srv: &mut Server) -> bool {
     }
 }
 
-const E_EOF: isize = azos_abi::error::Errno::EEOF.to_syscall_ret() as isize;
+const E_EOF: isize = azos_abi::error::Status::Eof.to_syscall_ret() as isize;
 
 /// Serve one connection until it ends.
 fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {

@@ -207,7 +207,7 @@ impl Native for Sys {
     fn thread_create(&self, start: &ForeignFrame, newsp: u64, clear_tid: u64, tls: u64, settid: [u64; 2]) -> i64 {
         let size = core::mem::size_of::<ThreadStart>() as u64;
         if newsp < size + 256 {
-            return azos_abi::error::Errno::EINVAL.to_syscall_ret();
+            return azos_abi::error::Status::Invalid.to_syscall_ret();
         }
         // The hand-over block goes just below the new stack pointer, where the
         // thread's trampoline runs: the program's own use of that stack begins
@@ -270,7 +270,7 @@ impl Native for Sys {
                 azos_linux_rt::ExecFd::Pipe(tok) => {
                     match (sys::pipe::end_of(tok), fd) {
                         (Some(sys::pipe::End::Read), 0) | (Some(sys::pipe::End::Write), 1..) => {}
-                        _ => return azos_abi::error::Errno::EINVAL.to_syscall_ret(),
+                        _ => return azos_abi::error::Status::Invalid.to_syscall_ret(),
                     }
                     match sys::pipe::region_of(tok) {
                         Ok((cap, _)) => cap,
@@ -298,7 +298,7 @@ impl Native for Sys {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (frame, tp);
-            azos_abi::error::Errno::ENOSYS.to_syscall_ret()
+            azos_abi::error::Status::Unsupported.to_syscall_ret()
         }
     }
 }

@@ -337,7 +337,7 @@ mod request_block {
     ///
     /// **Canary.** Build the terminal as a descriptor entry (`MOVE_KIND_FD`):
     /// the kind assertion goes red (and the kernel would refuse the
-    /// endpoint with `ECAPKIND`).
+    /// endpoint with `CapKind`).
     #[test]
     fn the_lent_terminal_is_an_offered_endpoint_entry() {
         use azos_abi::ushell::{MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_FD};

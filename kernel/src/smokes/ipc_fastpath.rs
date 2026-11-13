@@ -29,7 +29,7 @@
 //!   point, both ways), and three ways a task parked with a point is woken
 //!   by something else and resumes where it blocked, its point spent:
 //!   `ipc_fastpath_resume_point_kill` (a server killed),
-//!   `ipc_fastpath_resume_point_drain` (a caller completed -EPEERDIED by its
+//!   `ipc_fastpath_resume_point_drain` (a caller completed PeerDied by its
 //!   server's death), `ipc_fastpath_resume_point_ordinary_call` (a server
 //!   woken by an ordinary call).
 //! * The wait graph's call edge (see its section below):
@@ -450,7 +450,7 @@ azos_ktest::ktest_late! {
 //   spent, and its call ends.
 // * `ipc_fastpath_resume_point_drain`: a caller parked with a point, whose
 //   server ends without answering: the drain wakes it, it resumes where it
-//   blocked, its point spent, and its call returns -EPEERDIED.
+//   blocked, its point spent, and its call returns PeerDied.
 // * `ipc_fastpath_resume_point_ordinary_call`: a server parked with a point
 //   is woken by an ordinary call (the arm's own code, not the fast path): it
 //   resumes where it blocked, its point spent, and its accept returns that
@@ -891,7 +891,7 @@ azos_ktest::ktest_late! {
             return Err("the caller never parked with a resume point");
         }
         pk_back_where_it_blocked(DRAIN)?;
-        if PK[DRAIN].rc.load(Ordering::Acquire) != azos_abi::error::Errno::EPEERDIED.to_syscall_ret() {
+        if PK[DRAIN].rc.load(Ordering::Acquire) != azos_abi::error::Status::PeerDied.to_syscall_ret() {
             return Err("the drained call returned something other than -EPEERDIED");
         }
         Ok(())
