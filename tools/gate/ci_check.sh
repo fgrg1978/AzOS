@@ -16308,6 +16308,15 @@ lx_limits_row() { # <label> <args>
 # Documentation/lx-limits.md: line and symbol ceilings of the leaf-driver layer; the canary lowers each once.
 ci_row "lx: limits lint" lx_limits_row "lx: limits lint" ""
 ci_row "lx: limits lint canary" lx_limits_row "lx: limits lint canary" "--self-test"
+abi_snapshot_row() { # <label> <args>
+    local label="$1" args="$2" out
+    printf "  %-26s" "${label}..."
+    if out="$(python3 "${REPO_ROOT}/tools/lint/abi_snapshot.py" $args 2>&1)"; then ok
+    else bad; printf '%s\n' "$out" | sed -n '1,8p' | sed 's/^/      /'; fi
+}
+# tools/lint/abi_snapshot.tsv: every ABI surface; a frozen one (rpc) changes only additively or with its version bump.
+ci_row "abi: snapshot lint" abi_snapshot_row "abi: snapshot lint" ""
+ci_row "abi: snapshot lint canary" abi_snapshot_row "abi: snapshot lint canary" "--self-test"
 vendor_row() { local o; printf "  %-26s" "vendor: tree == pin..."; if o="$(python3 "${REPO_ROOT}/userspace/lib/tls-probe/vendor.py" check 2>&1)"; then ok; else bad; printf '%s\n' "$o" | sed -n 1,6p | sed 's/^/      /'; fi; }; ci_row "vendor: tree == pin" vendor_row
 vendor_canary_row() { local o; printf "  %-26s" "vendor: canary..."; if o="$(python3 "${REPO_ROOT}/userspace/lib/tls-probe/vendor.py" --self-test 2>&1)"; then ok; else bad; printf '%s\n' "$o" | sed -n 1,8p | sed 's/^/      /'; fi; }; ci_row "vendor: canary" vendor_canary_row
 # The platform layer (userspace/lib/relibc-azos/overlay) is part of no crate of
