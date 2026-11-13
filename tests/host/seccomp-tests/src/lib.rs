@@ -1289,6 +1289,7 @@ mod image_profiles {
             src!("userspace/services/compositor/src/trust.rs"),
             src!("userspace/services/compositor/src/bands.rs"),
             src!("userspace/services/compositor/src/panel.rs"),
+            src!("userspace/services/compositor/src/lock.rs"),
             // `main.rs` includes the framebuffer console's font by #[path].
             src!("crates/drivers/fb/src/font.rs"),
         ]),
@@ -2233,7 +2234,11 @@ mod image_profiles {
                     }
                     continue;
                 }
-                if !qualified || next_non_ws(&code, at + id.len()) != Some(b'(') {
+                // `lock.with(sys::yield_now, ..)`: a libsys function handed over
+                // by name is issued by whoever calls it, so it counts as a call.
+                let next = next_non_ws(&code, at + id.len());
+                let by_name = fns.contains_key(id) && !matches!(next, Some(b'!' | b':'));
+                if !qualified || (next != Some(b'(') && !by_name) {
                     continue; // not a call: a const, a type, a macro (`sys::cstr!`)
                 }
                 // `#[sys::main(panic_exit = 70)]`: an attribute macro, whose
@@ -2643,6 +2648,21 @@ mod image_profiles {
                 );
             }
         }
+    }
+
+    /// **A libsys function named without a call is followed.** Handed to a
+    /// helper as `sys::yield_now`, it is issued wherever the helper calls it
+    /// (the compositor's lock waits so); skipping it would drop that call from
+    /// the derived set and the image's row.
+    ///
+    /// **Canary.** Skip a qualified name that is not followed by `(` in
+    /// `derive_files` again: red.
+    #[test]
+    fn a_libsys_fn_handed_over_by_name_is_followed() {
+        let src = "fn f() { LOCK.with(sys::yield_now, || ()); let _ = sys::cstr!(\"x\"); }";
+        let (nrs, _) = derive_files("T", Lang::Rust, &[("t.rs", src)]);
+        let n = numbers();
+        assert!(nrs.contains(&n["SYS_YIELD"]), "{nrs:?}");
     }
 
     /// **Complete.** Each row allows every call its binary issues.
