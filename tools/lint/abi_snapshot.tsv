@@ -1,0 +1,3635 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/abi_snapshot.py: the ABI facts of every surface, <surface><TAB><key><TAB><value>.
+# `@status` is report (a difference is printed) or frozen (removal or change only with a version bump).
+# Regenerate with `python3 tools/lint/abi_snapshot.py --write`; flipping a status is a reviewed edit.
+syscall	@status	report
+syscall	const ABI_NOTE_NAME	&[u8;5]=b"AZOS\0"
+syscall	const ABI_NOTE_TYPE	u32=1
+syscall	const ABI_VERSION	u32=3
+syscall	const CAP_INFO_ENDPOINT	u64=3
+syscall	const CAP_INFO_LOOKUP	u64=0
+syscall	const CAP_INFO_QUERY	u64=2
+syscall	const CAP_INFO_TREE	u64=1
+syscall	const CAP_TYPED_SYSCALLS	&[u64]=&[SYS_PORT_WAIT,SYS_MO_CREATE,SYS_MO_UNMAP,SYS_RING_SETUP,SYS_RING_ENTER,SYS_MO_MAP,SYS_IPC_CALL,SYS_SCHEDCTL,]
+syscall	const CASES	usize=2
+syscall	const CASE_AUTHORITY	u8=1
+syscall	const CASE_BLOCK_WAKE	u8=2
+syscall	const EXIT_STAT_EARLY_NOTICES	u64=2
+syscall	const EXIT_STAT_EXIT_TEARDOWNS	u64=0
+syscall	const EXIT_STAT_NOTICE_DROPS	u64=5
+syscall	const EXIT_STAT_NOTICE_REFUSALS	u64=6
+syscall	const EXIT_STAT_REUSE_TEARDOWNS	u64=1
+syscall	const FUTEX_OP_PI_LOCK	u64=1
+syscall	const FUTEX_OP_PI_TRYLOCK	u64=2
+syscall	const FUTEX_OP_PI_UNLOCK	u64=1
+syscall	const FUTEX_OP_SHIFT	u32=32
+syscall	const GROUPS_MAX	u64=8
+syscall	const GROUP_THREADS_MAX	u64=16
+syscall	const IORING_CQE_F_REFUSED	u32=1
+syscall	const IO_MAX_BYTES	usize=4096
+syscall	const IPC_ACCEPT_F_POLL	u64=1
+syscall	const MMAP_MAP_FIXED_NOREPLACE	u64=0x10_0000
+syscall	const MODULE_MAX_BYTES	u64=4<<20
+syscall	const PATH_MAX_BYTES	usize=512
+syscall	const PORT_BIND_F_REMOVE	u64=0x100
+syscall	const PORT_EVENT_CALLS	u8=9
+syscall	const PORT_EVENT_CALL_NOTICE	u8=8
+syscall	const PORT_EVENT_CODE_OFFSET	usize=10
+syscall	const PORT_EVENT_CPU_OFFSET	usize=9
+syscall	const PORT_EVENT_DOORBELL	u8=10
+syscall	const PORT_EVENT_IRQ	u8=3
+syscall	const PORT_EVENT_NO_SENDERS	u8=5
+syscall	const PORT_EVENT_PRESSURE	u8=7
+syscall	const PORT_EVENT_RING	u8=2
+syscall	const PORT_EVENT_SOURCE_GONE	u8=6
+syscall	const PORT_EVENT_TIMER	u8=4
+syscall	const PORT_SRC_CALLS	u64=5
+syscall	const PORT_SRC_DOORBELL	u64=6
+syscall	const PORT_SRC_ENDPOINT	u64=3
+syscall	const PORT_SRC_IRQ	u64=7
+syscall	const PORT_SRC_PRESSURE	u64=4
+syscall	const PORT_SRC_RING	u64=1
+syscall	const PORT_SRC_TIMER	u64=2
+syscall	const QOS_BACKGROUND	u32=3
+syscall	const QOS_DEFAULT	u32=0
+syscall	const QOS_LATENCY	u32=1
+syscall	const QOS_THROUGHPUT	u32=2
+syscall	const READDIR_NAME_BYTES	usize=256
+syscall	const REG_ARGS_AARCH64	[&str;6]=["x0","x1","x2","x3","x4","x5"]
+syscall	const REG_ARGS_RISCV64	[&str;6]=["a0","a1","a2","a3","a4","a5"]
+syscall	const REG_FAST_IPC_OUT_AARCH64	[&str;6]=["x1","x2","x3","x4","x5","x6"]
+syscall	const REG_FAST_IPC_OUT_RISCV64	[&str;6]=["a1","a2","a3","a4","a5","a6"]
+syscall	const REG_NR_AARCH64	&str="x8"
+syscall	const REG_NR_RISCV64	&str="a7"
+syscall	const REG_RESULT_AARCH64	&str="x0"
+syscall	const REG_RESULT_RISCV64	&str="a0"
+syscall	const SCHEDCTL_CLASS_DL	u64=1
+syscall	const SCHEDCTL_CLASS_FAIR	u64=3
+syscall	const SCHEDCTL_CLASS_RT	u64=2
+syscall	const SCHEDCTL_HINT_QOS	u64=4
+syscall	const SHM_ATTR_NO_KERNEL_MAP	u64=2
+syscall	const SHM_ATTR_SWAPPABLE	u64=1
+syscall	const SHM_ATTR_VOLATILE	u64=4
+syscall	const SHM_CREATE_ATTR_SHIFT	u32=16
+syscall	const SHM_CREATE_CLONE	u64=1<<24
+syscall	const SHM_CREATE_KIND_SHIFT	u32=8
+syscall	const SHM_CREATE_SRC_SHIFT	u32=32
+syscall	const SHM_KIND_ANON	u64=0
+syscall	const SHM_KIND_CONTIG	u64=2
+syscall	const SHM_MAP_OP_PROTECT	u64=1<<8
+syscall	const SHM_MAP_PROT_WRITE	u64=1
+syscall	const SLEEP_RELATIVE	u64=1
+syscall	const STATFS_BYTES	usize=48
+syscall	const STATFS_OFF_BFREE	usize=16
+syscall	const STATFS_OFF_BLOCKS	usize=8
+syscall	const STATFS_OFF_BSIZE	usize=4
+syscall	const STATFS_OFF_FFREE	usize=32
+syscall	const STATFS_OFF_FILES	usize=24
+syscall	const STATFS_OFF_NAMEMAX	usize=40
+syscall	const STATFS_OFF_TYPE	usize=0
+syscall	const STAT_BYTES	usize=64
+syscall	const STAT_OFF_ATIME	usize=24
+syscall	const STAT_OFF_CTIME	usize=40
+syscall	const STAT_OFF_GID	usize=20
+syscall	const STAT_OFF_MODE	usize=8
+syscall	const STAT_OFF_MTIME	usize=32
+syscall	const STAT_OFF_NLINK	usize=12
+syscall	const STAT_OFF_SIZE	usize=0
+syscall	const STAT_OFF_UID	usize=16
+syscall	const STAT_S_IFDIR	u32=0o040000
+syscall	const STAT_S_IFMT	u32=0o170000
+syscall	const STAT_S_IFREG	u32=0o100000
+syscall	const SUBREAPER_CLEAR	u64=2
+syscall	const SUBREAPER_GET	u64=0
+syscall	const SUBREAPER_SET	u64=1
+syscall	const SYSCALL_ABI_CANARY_A1	u64=0x0CA1_1EE5
+syscall	const SYSCALL_CASE	[u8;SYS_NR_RESERVED_UPPER as usize]={let mut t=[0u8;SYS_NR_RESERVED_UPPER as usize];t[SYS_CAP_INFO as usize]=CASE_AUTHORITY;t[SYS_CAP_CLOSE as usize]=CASE_AUTHORITY;t[SYS_CAP_DERIVE as usize]=CASE_AUTHORITY;t[SYS_CAP_REVOKE as usize]=CASE_AUTHORITY;t[SYS_SPAWN_EX as usize]=CASE_AUTHORITY;t[SYS_THREAD_CREATE as usize]=CASE_AUTHORITY;t[SYS_THREAD_EXIT as usize]=CASE_AUTHORITY;t[SYS_EXIT as usize]=CASE_AUTHORITY;t[SYS_ALERT as usize]=CASE_AUTHORITY;t[SYS_GETPID as usize]=CASE_AUTHORITY;t[SYS_YIELD as usize]=CASE_BLOCK_WAKE;t[SYS_SLEEP_UNTIL as usize]=CASE_BLOCK_WAKE;t[SYS_SCHEDCTL as usize]=CASE_AUTHORITY;t[SYS_MO_CREATE as usize]=CASE_AUTHORITY;t[SYS_MO_MAP as usize]=CASE_AUTHORITY;t[SYS_MO_UNMAP as usize]=CASE_AUTHORITY;t[SYS_IPC_REPLY_ACCEPT as usize]=CASE_BLOCK_WAKE;t[SYS_IPC_CALL as usize]=CASE_BLOCK_WAKE;t[SYS_IPC_ACCEPT as usize]=CASE_BLOCK_WAKE;t[SYS_IPC_REPLY as usize]=CASE_BLOCK_WAKE;t[SYS_IPC_REPLY_DELEGATE as usize]=CASE_BLOCK_WAKE;t[SYS_RING_SETUP as usize]=CASE_AUTHORITY;t[SYS_RING_ENTER as usize]=CASE_BLOCK_WAKE;t[SYS_PORT_WAIT as usize]=CASE_BLOCK_WAKE;t[SYS_FUTEX_WAIT as usize]=CASE_BLOCK_WAKE;t[SYS_FUTEX_WAKE as usize]=CASE_BLOCK_WAKE;t[SYS_FOREIGN_ENTRY as usize]=CASE_AUTHORITY;t[SYS_FOREIGN_RESUME as usize]=CASE_AUTHORITY;t[SYS_INVOKE as usize]=CASE_AUTHORITY;t[SYS_FOREIGN_FORK as usize]=CASE_AUTHORITY;t}
+syscall	const SYS_ALERT	u64=9
+syscall	const SYS_CAP_CLOSE	u64=2
+syscall	const SYS_CAP_DERIVE	u64=3
+syscall	const SYS_CAP_INFO	u64=1
+syscall	const SYS_CAP_REVOKE	u64=4
+syscall	const SYS_EXIT	u64=8
+syscall	const SYS_FOREIGN_ENTRY	u64=18
+syscall	const SYS_FOREIGN_FORK	u64=30
+syscall	const SYS_FOREIGN_RESUME	u64=19
+syscall	const SYS_FUTEX_WAIT	u64=28
+syscall	const SYS_FUTEX_WAKE	u64=29
+syscall	const SYS_GETPID	u64=10
+syscall	const SYS_INVOKE	u64=20
+syscall	const SYS_IPC_ACCEPT	u64=22
+syscall	const SYS_IPC_CALL	u64=21
+syscall	const SYS_IPC_REPLY	u64=23
+syscall	const SYS_IPC_REPLY_ACCEPT	u64=17
+syscall	const SYS_IPC_REPLY_DELEGATE	u64=24
+syscall	const SYS_MO_CREATE	u64=14
+syscall	const SYS_MO_MAP	u64=15
+syscall	const SYS_MO_UNMAP	u64=16
+syscall	const SYS_NR_RESERVED_UPPER	u64=31
+syscall	const SYS_PORT_WAIT	u64=27
+syscall	const SYS_RING_ENTER	u64=26
+syscall	const SYS_RING_SETUP	u64=25
+syscall	const SYS_SCHEDCTL	u64=13
+syscall	const SYS_SLEEP_UNTIL	u64=12
+syscall	const SYS_SPAWN_EX	u64=5
+syscall	const SYS_THREAD_CREATE	u64=6
+syscall	const SYS_THREAD_EXIT	u64=7
+syscall	const SYS_YIELD	u64=11
+syscall	const TASKINFO_BYTES	usize=5*8
+syscall	field PortEventInfo.code	#2 u16
+syscall	field PortEventInfo.cpu	#3 u8
+syscall	field PortEventInfo.key	#0 u64
+syscall	field PortEventInfo.source_id	#4 u32
+syscall	field PortEventInfo.source_type	#1 u8
+syscall	fn futex_op	pub const fn futex_op(a1:u64)->(u64,u32)
+syscall	fn port_event_decode	pub fn port_event_decode(b:&[u8;16])->PortEventInfo
+syscall	fn syscall_case	pub const fn syscall_case(nr:u64)->u8
+syscall	struct PortEventInfo	repr(Rust) fields=5
+invoke	@status	report
+invoke	body op	49c7998662db8377
+invoke	body op_class	eb341b1ff36d2783
+invoke	body op_kind	353777aab1bec2d0
+invoke	body op_of	c4ebc8cdc09e25e3
+invoke	const CLASSES	u8=16
+invoke	const CLASS_ADMIN	u8=4
+invoke	const CLASS_CTL	u8=3
+invoke	const CLASS_DRIVER	u8=9
+invoke	const CLASS_FS_MUTATE	u8=6
+invoke	const CLASS_FS_OPEN	u8=5
+invoke	const CLASS_MODULE	u8=7
+invoke	const CLASS_NET	u8=8
+invoke	const CLASS_READ	u8=0
+invoke	const CLASS_WAIT	u8=2
+invoke	const CLASS_WRITE	u8=1
+invoke	const DEVICE_DMA_MAP	u16=op(CapKind::Device,CLASS_DRIVER,3)
+invoke	const DEVICE_DMA_UNMAP	u16=op(CapKind::Device,CLASS_DRIVER,4)
+invoke	const DEVICE_IOPORT_ENABLE	u16=op(CapKind::Device,CLASS_DRIVER,6)
+invoke	const DEVICE_IRQ_ACK	u16=op(CapKind::Device,CLASS_DRIVER,2)
+invoke	const DEVICE_IRQ_CPU_ANY	u64=u64::MAX
+invoke	const DMA_BIDIRECTIONAL	u64=2
+invoke	const DMA_FROM_DEVICE	u64=1
+invoke	const DMA_TO_DEVICE	u64=0
+invoke	const DOMAIN_CREATE_ENDPOINT	u16=op(CapKind::Domain,CLASS_CTL,5)
+invoke	const DOMAIN_CREATE_PORT	u16=op(CapKind::Domain,CLASS_CTL,4)
+invoke	const DOMAIN_EXIT_STATS	u16=op(CapKind::Domain,CLASS_READ,1)
+invoke	const DOMAIN_MEMINFO	u16=op(CapKind::Domain,CLASS_READ,16)
+invoke	const DOMAIN_MMIO_MAP	u16=op(CapKind::Domain,CLASS_DRIVER,48)
+invoke	const DOMAIN_MODULE_MAP_X	u16=op(CapKind::Domain,CLASS_MODULE,35)
+invoke	const DOMAIN_MODULE_VERIFY	u16=op(CapKind::Domain,CLASS_MODULE,34)
+invoke	const DOMAIN_MPROTECT	u16=op(CapKind::Domain,CLASS_CTL,49)
+invoke	const DOMAIN_NET_GETIP	u16=op(CapKind::Domain,CLASS_READ,18)
+invoke	const DOMAIN_PLEDGE	u16=op(CapKind::Domain,CLASS_ADMIN,9)
+invoke	const DOMAIN_SELF	CapHandle=CapHandle::pack(CapType::new(CapKind::Domain,1),0,0)
+invoke	const DOMAIN_SET_CLEAR_TID	u16=op(CapKind::Domain,CLASS_CTL,50)
+invoke	const DOMAIN_SET_FILTER	u16=op(CapKind::Domain,CLASS_ADMIN,8)
+invoke	const DOMAIN_SOCKET	u16=op(CapKind::Domain,CLASS_NET,28)
+invoke	const DOMAIN_SUBREAPER	u16=op(CapKind::Domain,CLASS_ADMIN,7)
+invoke	const DOMAIN_SUP_GIVE_UP	u16=op(CapKind::Domain,CLASS_CTL,51)
+invoke	const DOMAIN_TASKINFO	u16=op(CapKind::Domain,CLASS_READ,17)
+invoke	const DOMAIN_UPTIME	u16=op(CapKind::Domain,CLASS_READ,30)
+invoke	const DOMAIN_VDSO_MAP	u16=op(CapKind::Domain,CLASS_CTL,33)
+invoke	const DOMAIN_WAIT	u16=op(CapKind::Domain,CLASS_WAIT,31)
+invoke	const ENDPOINT_DERIVE	u16=op(CapKind::Endpoint,CLASS_CTL,1)
+invoke	const ENDPOINT_DERIVE_CAVEATS_MAX	usize=4
+invoke	const INVOKE_FLAGS_KNOWN	u64=INVOKE_REGS
+invoke	const INVOKE_OP_MASK	u64=0xFFFF
+invoke	const INVOKE_REGS	u64=1<<16
+invoke	const INVOKE_REG_WORDS	usize=4
+invoke	const LOG_CONSOLE_WAIT	u16=op(CapKind::Log,CLASS_WAIT,2)
+invoke	const LOG_CONSOLE_WAIT_FOREVER	u64=crate::ushell::CONSOLE_WAIT_FOREVER
+invoke	const LOG_CONSOLE_WRITE	u16=op(CapKind::Log,CLASS_WRITE,1)
+invoke	const LOG_CONSOLE_WRITE_MAX	u64=4096
+invoke	const LOG_TRACE_GET_MASK	u16=op(CapKind::Log,CLASS_READ,4)
+invoke	const LOG_TRACE_INFO	u16=op(CapKind::Log,CLASS_READ,3)
+invoke	const LOG_TRACE_MAP	u16=op(CapKind::Log,CLASS_CTL,6)
+invoke	const LOG_TRACE_REGION_BYTES	u16=op(CapKind::Log,CLASS_READ,5)
+invoke	const LOG_TRACE_SET_MASK	u16=op(CapKind::Log,CLASS_ADMIN,7)
+invoke	const MEMOBJ_ACQUIRE	u16=op(CapKind::MemObj,CLASS_CTL,1)
+invoke	const MEMOBJ_END_DROP	u16=op(CapKind::MemObj,CLASS_CTL,4)
+invoke	const MEMOBJ_RESTORE	u16=op(CapKind::MemObj,CLASS_CTL,5)
+invoke	const NODE_ACCEPT	u16=op(CapKind::Node,CLASS_NET,15)
+invoke	const NODE_BIND	u16=op(CapKind::Node,CLASS_NET,4)
+invoke	const NODE_CONNECT	u16=op(CapKind::Node,CLASS_NET,5)
+invoke	const NODE_FSYNC	u16=op(CapKind::Node,CLASS_WRITE,3)
+invoke	const NODE_LISTEN	u16=op(CapKind::Node,CLASS_NET,14)
+invoke	const NODE_MCAST_JOIN	u16=op(CapKind::Node,CLASS_NET,10)
+invoke	const NODE_MCAST_LEAVE	u16=op(CapKind::Node,CLASS_NET,11)
+invoke	const NODE_MKDIRAT	u16=op(CapKind::Node,CLASS_FS_MUTATE,20)
+invoke	const NODE_MMAP	u16=op(CapKind::Node,CLASS_CTL,13)
+invoke	const NODE_OPENAT	u16=op(CapKind::Node,CLASS_FS_OPEN,12)
+invoke	const NODE_READ	u16=op(CapKind::Node,CLASS_READ,1)
+invoke	const NODE_READDIR	u16=op(CapKind::Node,CLASS_READ,18)
+invoke	const NODE_RECV	u16=op(CapKind::Node,CLASS_NET,7)
+invoke	const NODE_RECVFROM	u16=op(CapKind::Node,CLASS_NET,9)
+invoke	const NODE_RENAMEAT	u16=op(CapKind::Node,CLASS_FS_MUTATE,22)
+invoke	const NODE_SEEK	u16=op(CapKind::Node,CLASS_READ,16)
+invoke	const NODE_SEND	u16=op(CapKind::Node,CLASS_NET,6)
+invoke	const NODE_SENDTO	u16=op(CapKind::Node,CLASS_NET,8)
+invoke	const NODE_STATAT	u16=op(CapKind::Node,CLASS_READ,17)
+invoke	const NODE_STATFS	u16=op(CapKind::Node,CLASS_READ,19)
+invoke	const NODE_TRUNCATEAT	u16=op(CapKind::Node,CLASS_FS_MUTATE,23)
+invoke	const NODE_UNLINKAT	u16=op(CapKind::Node,CLASS_FS_MUTATE,21)
+invoke	const NODE_WRITE	u16=op(CapKind::Node,CLASS_WRITE,2)
+invoke	const OP_KINDS	usize=16
+invoke	const PLEDGE_ALL	u32=((1u32<<(crate::syscall_nr::CASES+1))-1)|(((1u32<<CLASSES)-1)<<PLEDGE_CLASS_SHIFT)|PLEDGE_ALWAYS
+invoke	const PLEDGE_ALWAYS	u32=1<<24
+invoke	const PORT_BIND	u16=op(CapKind::Port,CLASS_CTL,2)
+invoke	const PORT_DESTROY	u16=op(CapKind::Port,CLASS_CTL,3)
+invoke	const PORT_POLL	u16=op(CapKind::Port,CLASS_READ,1)
+invoke	const QUEUE_NICQ_ATTACH	u16=op(CapKind::Queue,CLASS_DRIVER,3)
+invoke	const QUEUE_NICQ_DETACH	u16=op(CapKind::Queue,CLASS_DRIVER,5)
+invoke	const QUEUE_NICQ_KICK	u16=op(CapKind::Queue,CLASS_NET,4)
+invoke	const RETIRED_OPS	[u16;15]=[op(CapKind::Domain,CLASS_DRIVER,39),op(CapKind::Domain,CLASS_DRIVER,40),op(CapKind::Domain,CLASS_DRIVER,44),op(CapKind::Domain,CLASS_DRIVER,45),op(CapKind::Domain,CLASS_DRIVER,46),op(CapKind::Domain,CLASS_DRIVER,47),op(CapKind::Domain,CLASS_READ,13),op(CapKind::Domain,CLASS_READ,14),op(CapKind::Domain,CLASS_READ,15),op(CapKind::Domain,CLASS_FS_MUTATE,20),op(CapKind::Domain,CLASS_FS_MUTATE,21),op(CapKind::Domain,CLASS_FS_MUTATE,22),op(CapKind::Domain,CLASS_FS_MUTATE,23),op(CapKind::Domain,CLASS_FS_MUTATE,24),op(CapKind::Device,CLASS_DRIVER,1),]
+invoke	const ROOT_DIR_RESOURCE	u32=0x4000_0000
+invoke	const SHM_END_READ	u64=1
+invoke	const SHM_END_WRITE	u64=2
+invoke	const UNLINK_DIR	u64=1
+invoke	const WAIT_FOREVER	u64=u64::MAX
+invoke	field EndpointDerive.args	#5 [u64;ENDPOINT_DERIVE_CAVEATS_MAX]
+invoke	field EndpointDerive.badge	#1 u32
+invoke	field EndpointDerive.expiry_ns	#2 u64
+invoke	field EndpointDerive.kinds	#4 [u8;ENDPOINT_DERIVE_CAVEATS_MAX]
+invoke	field EndpointDerive.n	#3 usize
+invoke	field EndpointDerive.rights	#0 u8
+invoke	fn EndpointDerive::decode	pub fn decode(w:&[u64;crate::ipc_msg::MSG_WORDS_MAX])->Option<Self>
+invoke	fn is_domain_self	pub const fn is_domain_self(h:u32)->bool
+invoke	fn join_words	pub const fn join_words(lo:u64,hi:u64,bits:u32)->u64
+invoke	fn op	pub const fn op(kind:CapKind,class:u8,n:u8)->u16
+invoke	fn op_class	pub const fn op_class(op:u16)->u8
+invoke	fn op_kind	pub const fn op_kind(op:u16)->u8
+invoke	fn op_of	pub const fn op_of(word:u64)->u16
+invoke	fn pledge_bit	pub const fn pledge_bit(num:u64,opw:u64,linux:bool)->u8
+invoke	fn pledge_case	pub const fn pledge_case(c:u8)->u32
+invoke	fn pledge_class	pub const fn pledge_class(c:u8)->u32
+invoke	fn split_words	pub const fn split_words(now:u64,bits:u32)->(u64,u64)
+invoke	fn uptime_words	pub fn uptime_words(now:u64)->(usize,usize)
+invoke	struct EndpointDerive	repr(Rust) fields=6
+cap	@status	report
+cap	const CAP_NULL	CapHandle=CapHandle(0)
+cap	const CapHandle::GEN_BITS	u32=16
+cap	const CapHandle::GEN_MASK	u32=(1<<Self::GEN_BITS)-1
+cap	const CapHandle::GEN_SHIFT	u32=Self::KIND_SHIFT-Self::GEN_BITS
+cap	const CapHandle::KIND_BITS	u32=6
+cap	const CapHandle::KIND_MASK	u32=(1<<Self::KIND_BITS)-1
+cap	const CapHandle::KIND_SHIFT	u32=32-Self::KIND_BITS
+cap	const CapHandle::MAX_CAPS_PER_TASK_MIRROR	u32=512
+cap	const CapHandle::MAX_GENERATION	u16=Self::GEN_MASK as u16
+cap	const CapHandle::SLOT_BITS	u32=10
+cap	const CapHandle::SLOT_MASK	u32=(1<<Self::SLOT_BITS)-1
+cap	const CapPerms::ALL	Self=Self(0b11_1111)
+cap	const CapPerms::DELEGATE	Self=Self(Self::DUP.0|Self::TRANSFER.0)
+cap	const CapPerms::DUP	Self=Self(0b1000)
+cap	const CapPerms::EXEC	Self=Self(0b0100)
+cap	const CapPerms::MAP	Self=Self(0b10_0000)
+cap	const CapPerms::NONE	Self=Self(0)
+cap	const CapPerms::READ	Self=Self(0b0001)
+cap	const CapPerms::RW	Self=Self(Self::READ.0|Self::WRITE.0)
+cap	const CapPerms::RW_DELEGATE	Self=Self(Self::RW.0|Self::DELEGATE.0)
+cap	const CapPerms::TRANSFER	Self=Self(0b01_0000)
+cap	const CapPerms::WRITE	Self=Self(0b0010)
+cap	const CapType::CLASSES	u8=4
+cap	const CapType::NULL	Self=Self(0)
+cap	const IRQ_MSI_LINE	u32=1<<31
+cap	const SHM_CONSOLE_SCREEN	u32=0x5354_0005
+cap	const SHM_FS_SHARE	u32=0x5354_000E
+cap	const SHM_INPUT_EVENTS	u32=0x5354_0004
+cap	const SHM_INPUT_FOCUS	u32=0x5354_000D
+cap	const SHM_INSPECT_ADMIN	u32=0x5354_0003
+cap	const SHM_INSPECT_CLOCK	u32=0x5354_000C
+cap	const SHM_INSPECT_COMPONENTS	u32=0x5354_000A
+cap	const SHM_INSPECT_LOGINS	u32=0x5354_000B
+cap	const SHM_INSPECT_MCP	u32=0x5354_0009
+cap	const SHM_INSPECT_NAMES	u32=0x5354_0007
+cap	const SHM_INSPECT_PUBLIC	u32=0x5354_0002
+cap	const SHM_INSPECT_RPC	u32=0x5354_0008
+cap	const SHM_KLOG_ACK	u32=0x5354_000F
+cap	const SHM_KLOG_RING	u32=0x5354_0006
+cap	const launch_name::MAX	usize=12
+cap	const launch_name::PACKAGE_PREFIX	&[u8]=b"pkg."
+cap	const reserved_kind::VCPU	u8=11
+cap	const reserved_kind::VM	u8=10
+cap	const slot_word::EXPIRES	u64=1<<14
+cap	const slot_word::WEAK	u64=1<<15
+cap	const slot_word::WEAK_KEEPS	CapPerms=CapPerms::READ.union(CapPerms::MAP)
+cap	const ty::CONSOLE	CapType=CapType::new(CapKind::Log,1)
+cap	const ty::ENDPOINT	CapType=CapType::new(CapKind::Endpoint,0)
+cap	const ty::FILE	CapType=CapType::new(CapKind::Node,0)
+cap	const ty::IOPORT	CapType=CapType::new(CapKind::Device,3)
+cap	const ty::IORING	CapType=CapType::new(CapKind::Queue,0)
+cap	const ty::IRQ	CapType=CapType::new(CapKind::Device,0)
+cap	const ty::LAUNCH	CapType=CapType::new(CapKind::Node,1)
+cap	const ty::MMIO	CapType=CapType::new(CapKind::Device,1)
+cap	const ty::NIC_QUEUE	CapType=CapType::new(CapKind::Queue,1)
+cap	const ty::PORT	CapType=CapType::new(CapKind::Port,0)
+cap	const ty::RETIRED	[CapType;1]=[CapType::new(CapKind::Device,2)]
+cap	const ty::SHM	CapType=CapType::new(CapKind::MemObj,0)
+cap	const ty::SOCKET	CapType=CapType::new(CapKind::Node,2)
+cap	const ty::TASK	CapType=CapType::new(CapKind::Domain,0)
+cap	const ty::TRACE	CapType=CapType::new(CapKind::Log,0)
+cap	enum CapError	repr(Rust)
+cap	enum CapKind	repr(u8)
+cap	enum Refusal	repr(Rust)
+cap	enum Target	repr(Rust)
+cap	fn CapError::code	pub const fn code(self)->u32
+cap	fn CapError::is_denial	pub const fn is_denial(self)->bool
+cap	fn CapHandle::as_nonzero	pub const fn as_nonzero(self)->Option<NonZeroU32>
+cap	fn CapHandle::as_raw	pub const fn as_raw(self)->u32
+cap	fn CapHandle::from_raw	pub const fn from_raw(raw:u32)->Self
+cap	fn CapHandle::generation	pub const fn generation(self)->u16
+cap	fn CapHandle::is_null	pub const fn is_null(self)->bool
+cap	fn CapHandle::kind	pub const fn kind(self)->u8
+cap	fn CapHandle::pack	pub const fn pack(ty:CapType,generation:u16,slot:u16)->Self
+cap	fn CapHandle::slot	pub const fn slot(self)->u16
+cap	fn CapKind::denial_code	pub const fn denial_code(self)->u8
+cap	fn CapKind::from_raw	pub const fn from_raw(raw:u8)->Option<Self>
+cap	fn CapPerms::bits	pub const fn bits(self)->u8
+cap	fn CapPerms::contains	pub const fn contains(self,other:Self)->bool
+cap	fn CapPerms::from_bits_truncate	pub const fn from_bits_truncate(raw:u8)->Self
+cap	fn CapPerms::intersection	pub const fn intersection(self,other:Self)->Self
+cap	fn CapPerms::union	pub const fn union(self,other:Self)->Self
+cap	fn CapType::class	pub const fn class(self)->u8
+cap	fn CapType::denial_code	pub const fn denial_code(self)->u8
+cap	fn CapType::from_raw	pub const fn from_raw(raw:u8)->Option<Self>
+cap	fn CapType::kind	pub const fn kind(self)->CapKind
+cap	fn CapType::new	pub const fn new(kind:CapKind,class:u8)->Self
+cap	fn CapType::raw	pub const fn raw(self)->u8
+cap	fn ioport_bounds	pub const fn ioport_bounds(resource:u32)->Option<(u16,u16)>
+cap	fn ioport_range	pub const fn ioport_range(first:u32,count:u32)->Option<u32>
+cap	fn launch_name::is_valid	pub fn is_valid(name:&[u8])->bool
+cap	fn launch_name::parse	pub fn parse(target:&[u8])->Option<Target<'_>>
+cap	fn slot_word::check	pub const fn check(w:u64,generation:u16,kind:Option<CapType>,need:CapPerms)->Result<(),Refusal>
+cap	fn slot_word::cleared	pub const fn cleared(w:u64)->u64
+cap	fn slot_word::encode	pub const fn encode(ty:CapType,perms:CapPerms,generation:u16,resource:u32)->u64
+cap	fn slot_word::expires	pub const fn expires(w:u64)->bool
+cap	fn slot_word::generation	pub const fn generation(w:u64)->u16
+cap	fn slot_word::grantable	pub const fn grantable(w:u64)->bool
+cap	fn slot_word::next_generation	pub const fn next_generation(w:u64)->Option<u16>
+cap	fn slot_word::occupied	pub const fn occupied(w:u64)->bool
+cap	fn slot_word::perms	pub const fn perms(w:u64)->CapPerms
+cap	fn slot_word::perms_raw	pub const fn perms_raw(w:u64)->CapPerms
+cap	fn slot_word::resource	pub const fn resource(w:u64)->u32
+cap	fn slot_word::ty	pub const fn ty(w:u64)->CapType
+cap	fn slot_word::ty_is	pub const fn ty_is(w:u64,t:CapType)->bool
+cap	fn slot_word::weak	pub const fn weak(w:u64)->bool
+cap	struct CapHandle	repr(transparent) tuple(u32)
+cap	struct CapPerms	repr(transparent) tuple(u8)
+cap	struct CapType	repr(transparent) tuple(u8)
+cap	variant CapError::Contained	#3
+cap	variant CapError::MissingPerms	#2
+cap	variant CapError::NoSpace	#4
+cap	variant CapError::Revoked	#5
+cap	variant CapError::Stale	#0
+cap	variant CapError::WrongKind	#1
+cap	variant CapKind::Device	=7
+cap	variant CapKind::Domain	=5
+cap	variant CapKind::Endpoint	=1
+cap	variant CapKind::Log	=8
+cap	variant CapKind::MemObj	=2
+cap	variant CapKind::Node	=6
+cap	variant CapKind::Null	=0
+cap	variant CapKind::Port	=4
+cap	variant CapKind::Queue	=3
+cap	variant Refusal::MissingPerms	#2
+cap	variant Refusal::Stale	#0
+cap	variant Refusal::WrongKind	#1
+cap	variant Target::Image	#0 (&'a[u8])
+cap	variant Target::Package	#1 ([u8;32])
+errors	@status	report
+errors	const BEHAVIOR_LAYERS	u64=4
+errors	const BEHAVIOR_OP_DISABLE	u64=2
+errors	const BEHAVIOR_OP_ENABLE	u64=1
+errors	const BEHAVIOR_OP_STATUS	u64=3
+errors	const CONFIG_KEY_MAX	u64=24
+errors	const CONFIG_OP_GET	u64=1
+errors	const CONFIG_OP_SET	u64=2
+errors	const CONFIG_VAL_MAX	u64=48
+errors	const FLIGHT_OP_ARM	u64=1
+errors	const FLIGHT_OP_DISARM	u64=2
+errors	const KILLED_BUS	i32=128+7
+errors	const KILLED_ILL	i32=128+4
+errors	const KILLED_KILL	i32=128+9
+errors	const KILLED_SEGV	i32=128+11
+errors	const KILLED_TRAP	i32=128+5
+errors	const OTA_OP_ROLLBACK	u64=2
+errors	const OTA_OP_STATUS	u64=1
+errors	const OTA_OP_SWITCH	u64=3
+errors	enum Access	repr(Rust)
+errors	enum Errno	repr(i64)
+errors	fn Errno::from_syscall_ret	pub const fn from_syscall_ret(ret:i64)->Option<Self>
+errors	fn Errno::to_syscall_ret	pub const fn to_syscall_ret(self)->i64
+errors	fn ota_status_pack	pub const fn ota_status_pack(active:u8,last_good:u8,boot_count:u32,bad_slots:u8)->u64
+errors	fn ota_status_unpack	pub const fn ota_status_unpack(w:u64)->(u8,u8,u16,u8)
+errors	variant Access::Fetch	#2
+errors	variant Access::Read	#0
+errors	variant Access::Write	#1
+errors	variant Errno::EABIVERSION	=210
+errors	variant Errno::EACCES	=13
+errors	variant Errno::EADMIT	=220
+errors	variant Errno::EAGAIN	=11
+errors	variant Errno::EAUTH	=205
+errors	variant Errno::EBADF	=9
+errors	variant Errno::EBUSY	=16
+errors	variant Errno::ECANCELED	=125
+errors	variant Errno::ECAPKIND	=200
+errors	variant Errno::ECAPPERMS	=201
+errors	variant Errno::ECAPSTALE	=202
+errors	variant Errno::ECHILD	=10
+errors	variant Errno::EDEADLINE	=216
+errors	variant Errno::EEOF	=218
+errors	variant Errno::EEXIST	=17
+errors	variant Errno::EFAULT	=14
+errors	variant Errno::EINTR	=4
+errors	variant Errno::EINVAL	=22
+errors	variant Errno::EIO	=5
+errors	variant Errno::EISDIR	=21
+errors	variant Errno::EMFILE	=24
+errors	variant Errno::EMSGFORM	=215
+errors	variant Errno::ENAMETOOLONG	=36
+errors	variant Errno::ENODEV	=19
+errors	variant Errno::ENOENT	=2
+errors	variant Errno::ENOMEM	=12
+errors	variant Errno::ENOSENDERS	=213
+errors	variant Errno::ENOSPC	=28
+errors	variant Errno::ENOSYS	=38
+errors	variant Errno::ENOTDIR	=20
+errors	variant Errno::ENOTEMPTY	=39
+errors	variant Errno::ENOTOWNER	=99
+errors	variant Errno::EOTASIG	=207
+errors	variant Errno::EPEERDIED	=211
+errors	variant Errno::EPERM	=1
+errors	variant Errno::EPIPE	=32
+errors	variant Errno::EPURGED	=219
+errors	variant Errno::EQUOTA	=209
+errors	variant Errno::EREPLAY	=206
+errors	variant Errno::EREVOKED	=212
+errors	variant Errno::EROFS	=30
+errors	variant Errno::EROLLBACK	=208
+errors	variant Errno::ERTPROXY	=217
+errors	variant Errno::ESAFETY	=204
+errors	variant Errno::ESRCH	=3
+errors	variant Errno::ETIMEDOUT	=110
+errors	variant Errno::ETOPOLOGY	=203
+spawn	@status	report
+spawn	const CONSOLE_WAIT_FOREVER	u64=u64::MAX
+spawn	const FD_CLOSED	u32=0
+spawn	const FD_CONSOLE	u32=1
+spawn	const FD_HANDLE	u32=2
+spawn	const KILL_FORCE	u64=2
+spawn	const KILL_MAX_ANCESTRY	usize=8
+spawn	const KILL_REQUEST	u64=1
+spawn	const KILL_SIGNO_MAX	u64=31
+spawn	const KILL_SUBTREE	u64=1
+spawn	const MOVE_CONSOLE	u32=0xFFFF_FFFF
+spawn	const MOVE_F_OFFER	u32=1<<8
+spawn	const MOVE_KIND_ENDPOINT	u32=1
+spawn	const MOVE_KIND_FD	u32=0
+spawn	const MOVE_KIND_MASK	u32=0xFF
+spawn	const SPAWN_ARGC_MAX	usize=16
+spawn	const SPAWN_ARGV_MAX	usize=1024
+spawn	const SPAWN_CWD_MAX	usize=64
+spawn	const SPAWN_ENVC_MAX	usize=16
+spawn	const SPAWN_ENV_MAX	usize=1024
+spawn	const SPAWN_F_CONSOLE_IN	u32=4
+spawn	const SPAWN_F_DIE_WITH_PARENT	u32=1
+spawn	const SPAWN_F_KNOWN	u32=SPAWN_F_DIE_WITH_PARENT|SPAWN_F_CONSOLE_IN|SPAWN_F_USER
+spawn	const SPAWN_F_MAP_TASK_PAGE	u32=2
+spawn	const SPAWN_F_USER	u32=8
+spawn	const SPAWN_MAX_MOVES	usize=8
+spawn	const SPAWN_REQ_SIZE	usize=184
+spawn	const SPAWN_REQ_VERSION	u32=2
+spawn	const STARTUP_BLOCK_SIZE	usize=120
+spawn	const STARTUP_FDS	usize=8
+spawn	const STARTUP_MAGIC	u32=u32::from_le_bytes(*b"KSB1")
+spawn	const STARTUP_VERSION	u32=1
+spawn	enum SpawnReqError	repr(Rust)
+spawn	field Move.child_fd	#0 u32
+spawn	field Move.handle	#1 u32
+spawn	field Move.kind	#3 u32
+spawn	field Move.perms	#2 u32
+spawn	field SpawnReq._pad	#10 u32
+spawn	field SpawnReq.argc	#4 u32
+spawn	field SpawnReq.argv_bytes	#3 u32
+spawn	field SpawnReq.argv_ptr	#2 u64
+spawn	field SpawnReq.cwd_ptr	#8 u64
+spawn	field SpawnReq.env_bytes	#6 u32
+spawn	field SpawnReq.env_ptr	#5 u64
+spawn	field SpawnReq.envc	#7 u32
+spawn	field SpawnReq.flags	#1 u32
+spawn	field SpawnReq.moves	#11 [Move;SPAWN_MAX_MOVES]
+spawn	field SpawnReq.nmoves	#9 u32
+spawn	field SpawnReq.version	#0 u32
+spawn	field StartupBlock.argc	#2 u32
+spawn	field StartupBlock.argv	#4 u64
+spawn	field StartupBlock.argv_bytes	#5 u32
+spawn	field StartupBlock.cwd	#8 u64
+spawn	field StartupBlock.cwd_bytes	#9 u32
+spawn	field StartupBlock.env	#7 u64
+spawn	field StartupBlock.env_bytes	#6 u32
+spawn	field StartupBlock.envc	#3 u32
+spawn	field StartupBlock.fds	#11 [StartupFd;STARTUP_FDS]
+spawn	field StartupBlock.flags	#10 u32
+spawn	field StartupBlock.magic	#0 u32
+spawn	field StartupBlock.version	#1 u32
+spawn	field StartupFd.handle	#1 u32
+spawn	field StartupFd.kind	#0 u32
+spawn	fn Move::is_endpoint	pub const fn is_endpoint(&self)->bool
+spawn	fn Move::offered	pub const fn offered(&self)->bool
+spawn	fn SpawnReq::check_shape	pub fn check_shape(&self)->Result<(),SpawnReqError>
+spawn	fn StartupBlock::from_bytes	pub fn from_bytes(b:&[u8])->Option<Self>
+spawn	fn StartupBlock::validate	pub fn validate(&self)->bool
+spawn	fn console_argv	pub fn console_argv(path:&[u8],args:&[u8])->([u8;SPAWN_ARGV_MAX],usize,usize)
+spawn	fn count_cstrs	pub fn count_cstrs(blob:&[u8])->Option<usize>
+spawn	fn layout_startup	pub fn layout_startup(out:&mut[u8],base:u64,argv:&[u8],argc:u32,env:&[u8],envc:u32,cwd:&[u8],flags:u32,fds:&[StartupFd;STARTUP_FDS],)->Option<usize>
+spawn	offset SpawnReq.argv_ptr	8
+spawn	offset SpawnReq.cwd_ptr	40
+spawn	offset SpawnReq.env_ptr	24
+spawn	offset SpawnReq.moves	56
+spawn	offset SpawnReq.nmoves	48
+spawn	offset StartupBlock.argv	16
+spawn	offset StartupBlock.cwd	40
+spawn	offset StartupBlock.env	32
+spawn	offset StartupBlock.fds	56
+spawn	size Move	16
+spawn	size SpawnReq	SPAWN_REQ_SIZE
+spawn	size StartupBlock	STARTUP_BLOCK_SIZE
+spawn	size StartupFd	8
+spawn	struct Move	repr(C) fields=4
+spawn	struct SpawnReq	repr(C) fields=12
+spawn	struct StartupBlock	repr(C) fields=12
+spawn	struct StartupFd	repr(C) fields=2
+spawn	variant SpawnReqError::Invalid	#0
+io_ring	@status	report
+io_ring	const CALL_WINDOW	usize=CALL_WORDS*8
+io_ring	const CALL_WORDS	usize=crate::ipc_msg::MSG_WORDS_MAX
+io_ring	const CQE_F_DURABLE	u32=1<<2
+io_ring	const CQE_F_QUEUED	u32=1<<1
+io_ring	const CQE_F_REFUSED	u32=1<<0
+io_ring	const CQ_ENTRIES	usize=1040
+io_ring	const CQ_HEAD	usize=1032
+io_ring	const CQ_SIZE	u32=32
+io_ring	const CQ_TAIL	usize=1036
+io_ring	const DATA	usize=1552
+io_ring	const DATA_SIZE	usize=2048
+io_ring	const IO_RING_VERSION	u32=3
+io_ring	const OP_BLOCK_READ	u16=20
+io_ring	const OP_BLOCK_WRITE	u16=21
+io_ring	const OP_BUF_REGISTER	u16=10
+io_ring	const OP_BUF_UNREGISTER	u16=11
+io_ring	const OP_CALL	u16=14
+io_ring	const OP_FILE_READ	u16=12
+io_ring	const OP_FILE_WRITE	u16=13
+io_ring	const OP_FSYNC	u16=19
+io_ring	const OP_NET_RECV	u16=9
+io_ring	const OP_NET_SEND	u16=8
+io_ring	const OP_NOP	u16=0
+io_ring	const OP_NOTIFY_WAIT	u16=17
+io_ring	const OP_SQPOLL_START	u16=18
+io_ring	const OP_TIMER	u16=16
+io_ring	const SQE_F_FIXED	u16=1<<1
+io_ring	const SQE_F_LINK	u16=1<<0
+io_ring	const SQ_ENTRIES	usize=8
+io_ring	const SQ_FLAGS	usize=3600
+io_ring	const SQ_F_NEED_WAKEUP	u32=1<<1
+io_ring	const SQ_F_SQPOLL	u32=1<<0
+io_ring	const SQ_HEAD	usize=0
+io_ring	const SQ_SIZE	u32=32
+io_ring	const SQ_TAIL	usize=4
+io_ring	const VERSION	usize=3604
+ipc_msg	@status	report
+ipc_msg	align MsgDesc	8
+ipc_msg	const CAP_MODE_DUP	u8=2
+ipc_msg	const CAP_MODE_MOVE	u8=1
+ipc_msg	const LABEL_AGENT	u32=1<<3
+ipc_msg	const LABEL_KNOWN	u32=LABEL_SYSTEM|LABEL_SERVICE|LABEL_USER|LABEL_AGENT
+ipc_msg	const LABEL_SERVICE	u32=1<<1
+ipc_msg	const LABEL_SYSTEM	u32=1<<0
+ipc_msg	const LABEL_USER	u32=1<<2
+ipc_msg	const MSG_BADGED	u32=1<<31
+ipc_msg	const MSG_CAPS_MAX	usize=8
+ipc_msg	const MSG_KEEP	u32=1<<0
+ipc_msg	const MSG_MORE	u32=1<<30
+ipc_msg	const MSG_VERSION	u16=1
+ipc_msg	const MSG_WORDS_MAX	usize=8
+ipc_msg	field CapDesc._pad	#2 u8
+ipc_msg	field CapDesc.expiry_ns	#4 u64
+ipc_msg	field CapDesc.handle	#0 u32
+ipc_msg	field CapDesc.mode	#1 u8
+ipc_msg	field CapDesc.rights	#3 u16
+ipc_msg	field MsgDesc.badge	#4 u64
+ipc_msg	field MsgDesc.caps	#6 [CapDesc;MSG_CAPS_MAX]
+ipc_msg	field MsgDesc.clock_id	#8 u32
+ipc_msg	field MsgDesc.deadline	#7 u64
+ipc_msg	field MsgDesc.flags	#3 u32
+ipc_msg	field MsgDesc.label	#9 u32
+ipc_msg	field MsgDesc.n_caps	#2 u8
+ipc_msg	field MsgDesc.n_words	#1 u8
+ipc_msg	field MsgDesc.version	#0 u16
+ipc_msg	field MsgDesc.words	#5 [u64;MSG_WORDS_MAX]
+ipc_msg	fn MsgDesc::well_formed	pub const fn well_formed(&self)->bool
+ipc_msg	fn inherited_principal	pub const fn inherited_principal(bits:u32)->Option<u8>
+ipc_msg	fn principal_bit	pub const fn principal_bit(kind:u8)->u32
+ipc_msg	fn send_label	pub const fn send_label(label:u32,sender:u32)->u32
+ipc_msg	offset MsgDesc.label	220
+ipc_msg	size CapDesc	16
+ipc_msg	size MsgDesc	16+8*MSG_WORDS_MAX+core::mem::size_of::<CapDesc>()*MSG_CAPS_MAX+16
+ipc_msg	struct CapDesc	repr(C) fields=5
+ipc_msg	struct MsgDesc	repr(C) fields=10
+vdso	@status	report
+vdso	const HWCAP_A64_AES	u64=1<<1
+vdso	const HWCAP_A64_ALL	u64=union(&A64_BITS)
+vdso	const HWCAP_A64_ATOMICS	u64=1<<4
+vdso	const HWCAP_A64_BTI	u64=1<<6
+vdso	const HWCAP_A64_CRC32	u64=1<<0
+vdso	const HWCAP_A64_MTE	u64=1<<7
+vdso	const HWCAP_A64_MTE_SYNC	u64=1<<8
+vdso	const HWCAP_A64_PAUTH	u64=1<<5
+vdso	const HWCAP_A64_PMULL	u64=1<<2
+vdso	const HWCAP_A64_PMU_CYCLES	u64=1<<10
+vdso	const HWCAP_A64_PMU_INSTR	u64=1<<11
+vdso	const HWCAP_A64_SHA2	u64=1<<3
+vdso	const HWCAP_A64_SVE	u64=1<<9
+vdso	const HWCAP_RV_ALL	u64=union(&RV_BITS)
+vdso	const HWCAP_RV_PMU_CYCLES	u64=1<<4
+vdso	const HWCAP_RV_PMU_INSTR	u64=1<<5
+vdso	const HWCAP_RV_V	u64=1<<2
+vdso	const HWCAP_RV_ZBB	u64=1<<0
+vdso	const HWCAP_RV_ZBC	u64=1<<1
+vdso	const HWCAP_RV_ZKNH	u64=1<<3
+vdso	const HWCAP_X86_ADX	u64=1<<12
+vdso	const HWCAP_X86_AES	u64=1<<7
+vdso	const HWCAP_X86_ALL	u64=union(&X86_BITS)
+vdso	const HWCAP_X86_AVX2	u64=1<<2
+vdso	const HWCAP_X86_BMI1	u64=1<<3
+vdso	const HWCAP_X86_BMI2	u64=1<<4
+vdso	const HWCAP_X86_CET_IBT	u64=1<<15
+vdso	const HWCAP_X86_CET_SHSTK	u64=1<<16
+vdso	const HWCAP_X86_FMA	u64=1<<5
+vdso	const HWCAP_X86_FSGSBASE	u64=1<<13
+vdso	const HWCAP_X86_INVARIANT_TSC	u64=1<<17
+vdso	const HWCAP_X86_MOVBE	u64=1<<6
+vdso	const HWCAP_X86_PCLMULQDQ	u64=1<<8
+vdso	const HWCAP_X86_PKU	u64=1<<14
+vdso	const HWCAP_X86_PMU_CYCLES	u64=1<<18
+vdso	const HWCAP_X86_PMU_FIXED	u64=1<<20
+vdso	const HWCAP_X86_PMU_INSTR	u64=1<<19
+vdso	const HWCAP_X86_POPCNT	u64=1<<1
+vdso	const HWCAP_X86_RDRAND	u64=1<<10
+vdso	const HWCAP_X86_RDSEED	u64=1<<11
+vdso	const HWCAP_X86_SHA_NI	u64=1<<9
+vdso	const HWCAP_X86_SSE4_2	u64=1<<0
+vdso	const VDSO_ABI_VERSION_OFFSET	usize=84
+vdso	const VDSO_CLOCK_WORDS_OFFSET	usize=88
+vdso	const VDSO_COUNTER_BASE_OFFSET	usize=48
+vdso	const VDSO_COUNTER_MULT_OFFSET	usize=64
+vdso	const VDSO_HWCAP2_OFFSET	usize=72
+vdso	const VDSO_HWCAP_OFFSET	usize=40
+vdso	const VDSO_LAYOUT_VERSION	u32=2
+vdso	const VDSO_LAYOUT_VERSION_OFFSET	usize=80
+vdso	const VDSO_TASK_MAGIC	u32=0x5654_534B
+vdso	const VDSO_TASK_VERSION	u32=2
+vdso	const VDSO_TICKS_BASE_OFFSET	usize=56
+vdso	const VDSO_USER_BASE	usize=0x2000_0000
+vdso	const VTP_CPU_TIME	usize=16
+vdso	const VTP_LAST_READY_SITE	usize=40
+vdso	const VTP_LAST_SAMPLE	usize=56
+vdso	const VTP_MAGIC	usize=0
+vdso	const VTP_OWNER_TID	usize=12
+vdso	const VTP_PUBLISHES	usize=48
+vdso	const VTP_SENSORS	usize=64
+vdso	const VTP_SENSOR_ACQ_NS	usize=48
+vdso	const VTP_SENSOR_DATA	usize=16
+vdso	const VTP_SENSOR_DATA_MAX	usize=32
+vdso	const VTP_SENSOR_MASK	usize=44
+vdso	const VTP_SENSOR_SLOTS	usize=10
+vdso	const VTP_SENSOR_STRIDE	usize=64
+vdso	const VTP_SEQ	usize=8
+vdso	const VTP_SW_PREEMPTED	usize=32
+vdso	const VTP_SW_VOLUNTARY	usize=24
+vdso	const VTP_VERSION	usize=4
+vdso	fn ranges_share_a_2mib_slot	pub const fn ranges_share_a_2mib_slot(a_base:usize,a_size:usize,b_base:usize,b_size:usize,)->bool
+vdso	fn vdso_is_below_ram	pub const fn vdso_is_below_ram(ram_base:usize)->bool
+vdso	fn vdso_shares_a_2mib_slot_with	pub const fn vdso_shares_a_2mib_slot_with(device_base:usize,device_size:usize)->bool
+abi_types	@status	report
+abi_types	const ClockId::BOOT	ClockId=ClockId::new(Self::KIND_BOOT,0)
+abi_types	const ClockId::INDEX_BITS	u32=24
+abi_types	const ClockId::INDEX_MASK	u32=(1<<Self::INDEX_BITS)-1
+abi_types	const ClockId::KIND_BOOT	u8=7
+abi_types	const ClockId::KIND_MONO	u8=0
+abi_types	const ClockId::KIND_PTP	u8=3
+abi_types	const ClockId::KIND_REAL	u8=1
+abi_types	const ClockId::KIND_TAI	u8=6
+abi_types	const ClockId::KIND_TSC_RAW	u8=2
+abi_types	const ClockId::KIND_TSN_DOMAIN	u8=4
+abi_types	const ClockId::KIND_VCPU	u8=5
+abi_types	const ClockId::MONO	ClockId=ClockId::new(Self::KIND_MONO,0)
+abi_types	const ClockId::REAL	ClockId=ClockId::new(Self::KIND_REAL,0)
+abi_types	const ClockId::TAI	ClockId=ClockId::new(Self::KIND_TAI,0)
+abi_types	const ClockId::TSC_RAW	ClockId=ClockId::new(Self::KIND_TSC_RAW,0)
+abi_types	const ClockOffsets::ZERO	ClockOffsets=ClockOffsets{real:0,tai:0,boot:0}
+abi_types	const DESC_BYTES	usize=8
+abi_types	const DESC_RX	u8=1
+abi_types	const DESC_TX	u8=2
+abi_types	const DESC_TX_DONE	u8=3
+abi_types	const FLAGS_USER_MASK	u64=if cfg!(target_arch="aarch64"){0xf000_0000}else if cfg!(target_arch="x86_64"){0x0cd5}else{0}
+abi_types	const FOREIGN_FRAME_ALIGN	u64=16
+abi_types	const FOREIGN_FRAME_SIZE	usize=core::mem::size_of::<ForeignFrame>()
+abi_types	const FOREIGN_RED_ZONE	u64=if cfg!(target_arch="x86_64"){128}else{0}
+abi_types	const FRAME_MAX	usize=1518
+abi_types	const FRAME_MIN	usize=14
+abi_types	const ForeignFrame::ZERO	ForeignFrame=ForeignFrame{gpr:[0;32],pc:0,flags:0}
+abi_types	const NS_PER_SEC	u64=1_000_000_000
+abi_types	const POLICY_DEGRADE_ROWS_MAX	usize=3
+abi_types	const POLICY_GOV_DEADLINE_FLOOR	u64=2
+abi_types	const POLICY_GOV_FIXED	u64=0
+abi_types	const POLICY_HEADROOM_MAX_PCT	u32=100
+abi_types	const POLICY_HEADROOM_MIN_PCT	u32=10
+abi_types	const POLICY_IDLE_UNLIMITED	u32=255
+abi_types	const POLICY_RATE_LIMIT_MAX_US	u32=1_000_000
+abi_types	const POLICY_RATE_LIMIT_MIN_US	u32=1_000
+abi_types	const POLICY_REFUSED_BATTERY	u32=12
+abi_types	const POLICY_REFUSED_COUNT	usize=13
+abi_types	const POLICY_REFUSED_DEADLINE_FLOOR	u32=6
+abi_types	const POLICY_REFUSED_DOMAIN	u32=3
+abi_types	const POLICY_REFUSED_GOVERNOR	u32=2
+abi_types	const POLICY_REFUSED_HEADROOM	u32=7
+abi_types	const POLICY_REFUSED_IDLE_DEPTH	u32=9
+abi_types	const POLICY_REFUSED_NO_MODEL	u32=1
+abi_types	const POLICY_REFUSED_PARK	u32=10
+abi_types	const POLICY_REFUSED_QOS	u32=11
+abi_types	const POLICY_REFUSED_RANGE	u32=4
+abi_types	const POLICY_REFUSED_RATE_LIMIT	u32=8
+abi_types	const POLICY_REFUSED_SAFETY_FLOOR	u32=5
+abi_types	const POLICY_SOC_UNKNOWN	u32=255
+abi_types	const POLICY_STATE_BATTERY	u64=7
+abi_types	const POLICY_STATE_BATTERY_ROW_BASE	u64=0x80
+abi_types	const POLICY_STATE_CPUS_BASE	u64=0xF0
+abi_types	const POLICY_STATE_DOMAINS	u64=2
+abi_types	const POLICY_STATE_DOMAIN_BASE	u64=0x100
+abi_types	const POLICY_STATE_GOVERNOR	u64=1
+abi_types	const POLICY_STATE_HEADROOM	u64=3
+abi_types	const POLICY_STATE_IDLE_DEPTH	u64=5
+abi_types	const POLICY_STATE_MODE	u64=0
+abi_types	const POLICY_STATE_OPP_BASE	u64=0x200
+abi_types	const POLICY_STATE_OPP_STRIDE	u64=16
+abi_types	const POLICY_STATE_PARKED	u64=6
+abi_types	const POLICY_STATE_POWER_CAP_BASE	u64=0xE0
+abi_types	const POLICY_STATE_QOS_BASE	u64=0xC0
+abi_types	const POLICY_STATE_RATE_LIMIT	u64=4
+abi_types	const POLICY_STATS_APPLIED	u64=2
+abi_types	const POLICY_STATS_BY_REASON_BASE	u64=0x20
+abi_types	const POLICY_STATS_CHANGES	u64=1
+abi_types	const POLICY_STATS_DEGRADES	u64=5
+abi_types	const POLICY_STATS_EVALS	u64=0
+abi_types	const POLICY_STATS_FLOOR_WINS	u64=4
+abi_types	const POLICY_STATS_LOG_BASE	u64=0x10
+abi_types	const POLICY_STATS_LOG_HI_BASE	u64=0x40
+abi_types	const POLICY_STATS_OPP_CAPPED	u64=9
+abi_types	const POLICY_STATS_OPP_OVERDUE	u64=11
+abi_types	const POLICY_STATS_OPP_REACHED	u64=8
+abi_types	const POLICY_STATS_OPP_UNAPPLIED	u64=10
+abi_types	const POLICY_STATS_REFUSED	u64=3
+abi_types	const POLICY_STATS_RESERVE_ENTRIES	u64=6
+abi_types	const POLICY_STATS_STALE_ENTRIES	u64=7
+abi_types	const POWER_OP_POLICY_BATTERY	u64=16
+abi_types	const POWER_OP_POLICY_GOVERNOR	u64=6
+abi_types	const POWER_OP_POLICY_HEADROOM	u64=8
+abi_types	const POWER_OP_POLICY_IDLE_DEPTH	u64=10
+abi_types	const POWER_OP_POLICY_OPP_RANGE	u64=7
+abi_types	const POWER_OP_POLICY_PARK	u64=14
+abi_types	const POWER_OP_POLICY_POWER_CAP	u64=13
+abi_types	const POWER_OP_POLICY_QOS_DOMAINS	u64=15
+abi_types	const POWER_OP_POLICY_RATE_LIMIT	u64=9
+abi_types	const POWER_OP_POLICY_STATE	u64=11
+abi_types	const POWER_OP_POLICY_STATS	u64=12
+abi_types	const POWER_SCHED_HZ_MAX	u64=10_000
+abi_types	const POWER_SCHED_HZ_MIN	u64=10
+abi_types	const PPM	u64=1_000_000
+abi_types	const REG_FIRST_ARG	usize=if cfg!(target_arch="aarch64"){0}else if cfg!(target_arch="x86_64"){7}else{10}
+abi_types	const REG_NUMBER	usize=if cfg!(target_arch="aarch64"){8}else if cfg!(target_arch="x86_64"){0}else{17}
+abi_types	const REG_RESULT	usize=if cfg!(target_arch="aarch64"){0}else if cfg!(target_arch="x86_64"){0}else{10}
+abi_types	const REG_SP	usize=if cfg!(target_arch="aarch64"){31}else if cfg!(target_arch="x86_64"){4}else{2}
+abi_types	const RING_HEADER_BYTES	usize=256
+abi_types	const RUNTIME_BASE	usize=crate::vdso::VDSO_USER_BASE+0x1_0000
+abi_types	const RUNTIME_LIMIT	usize=crate::vdso::VDSO_USER_BASE+0x10_0000
+abi_types	const SENSOR_SAMPLE_FLAG_SYNTHETIC	u16=1<<0
+abi_types	const SLOT_BYTES	u32=((16+SLOT_PAYLOAD+7)&!7)as u32
+abi_types	const SLOT_PAYLOAD	usize=DESC_BYTES+FRAME_MAX
+abi_types	const STALE_PERIODS	u64=5
+abi_types	const STAMP_HW	u8=1
+abi_types	const STAMP_SW	u8=2
+abi_types	const TRACE_CLASSES	u32=8
+abi_types	const TRACE_CLASS_FAULT	u32=4
+abi_types	const TRACE_CLASS_IPC	u32=3
+abi_types	const TRACE_CLASS_IRQ	u32=1
+abi_types	const TRACE_CLASS_LAT	u32=6
+abi_types	const TRACE_CLASS_PROC	u32=5
+abi_types	const TRACE_CLASS_PROF	u32=7
+abi_types	const TRACE_CLASS_SCHED	u32=0
+abi_types	const TRACE_CLASS_SYSCALL	u32=2
+abi_types	const TRACE_EV_IPC_CALL	u16=ev(TRACE_CLASS_IPC,1)
+abi_types	const TRACE_EV_IPC_REPLY	u16=ev(TRACE_CLASS_IPC,2)
+abi_types	const TRACE_EV_IRQ_ENTRY	u16=ev(TRACE_CLASS_IRQ,1)
+abi_types	const TRACE_EV_IRQ_EXIT	u16=ev(TRACE_CLASS_IRQ,2)
+abi_types	const TRACE_EV_LAT_IRQSOFF	u16=ev(TRACE_CLASS_LAT,1)
+abi_types	const TRACE_EV_LAT_PREEMPTOFF	u16=ev(TRACE_CLASS_LAT,2)
+abi_types	const TRACE_EV_PAGE_FAULT	u16=ev(TRACE_CLASS_FAULT,1)
+abi_types	const TRACE_EV_PROC_EXIT	u16=ev(TRACE_CLASS_PROC,2)
+abi_types	const TRACE_EV_PROC_SIGNAL	u16=ev(TRACE_CLASS_PROC,3)
+abi_types	const TRACE_EV_PROC_SPAWN	u16=ev(TRACE_CLASS_PROC,1)
+abi_types	const TRACE_EV_PROF_FRAMES	u16=ev(TRACE_CLASS_PROF,2)
+abi_types	const TRACE_EV_PROF_SAMPLE	u16=ev(TRACE_CLASS_PROF,1)
+abi_types	const TRACE_EV_SCHED_SWITCH	u16=ev(TRACE_CLASS_SCHED,1)
+abi_types	const TRACE_EV_SCHED_WAKEUP	u16=ev(TRACE_CLASS_SCHED,2)
+abi_types	const TRACE_EV_SYS_DENY	u16=ev(TRACE_CLASS_SYSCALL,3)
+abi_types	const TRACE_EV_SYS_ENTER	u16=ev(TRACE_CLASS_SYSCALL,1)
+abi_types	const TRACE_EV_SYS_EXIT	u16=ev(TRACE_CLASS_SYSCALL,2)
+abi_types	const TRACE_MASK_ALL	u32=(1<<TRACE_CLASSES)-1
+abi_types	const TX_REFUSED	u8=8
+abi_types	const TX_STAMP	u8=4
+abi_types	const instance::BATTERY	u32=4
+abi_types	const instance::CAMERA	u32=8
+abi_types	const instance::COUNT	usize=11
+abi_types	const instance::ENCODER	u32=2
+abi_types	const instance::FLAGS	u32=7
+abi_types	const instance::GPS	u32=5
+abi_types	const instance::IMU	u32=0
+abi_types	const instance::IMU_TEMP	u32=10
+abi_types	const instance::LIDAR	u32=6
+abi_types	const instance::ODOM	u32=1
+abi_types	const instance::POWER	u32=9
+abi_types	const instance::RANGE	u32=3
+abi_types	const posix_clock::BOOTTIME	u64=7
+abi_types	const posix_clock::MONOTONIC	u64=1
+abi_types	const posix_clock::MONOTONIC_COARSE	u64=6
+abi_types	const posix_clock::MONOTONIC_RAW	u64=4
+abi_types	const posix_clock::REALTIME	u64=0
+abi_types	const posix_clock::REALTIME_COARSE	u64=5
+abi_types	const posix_clock::TAI	u64=11
+abi_types	enum ClockError	repr(Rust)
+abi_types	enum LevelOrder	repr(Rust)
+abi_types	field Booked.d	#2 u64
+abi_types	field Booked.density_ppm	#3 u32
+abi_types	field Booked.level	#0 u32
+abi_types	field Booked.q	#1 u64
+abi_types	field ClockOffsets.boot	#2 u64
+abi_types	field ClockOffsets.real	#0 u64
+abi_types	field ClockOffsets.tai	#1 u64
+abi_types	field ClockWords._pad	#1 u32
+abi_types	field ClockWords.boot	#4 Word64
+abi_types	field ClockWords.gen	#0 AtomicU32
+abi_types	field ClockWords.real	#2 Word64
+abi_types	field ClockWords.tai	#3 Word64
+abi_types	field Desc.flags	#1 u8
+abi_types	field Desc.kind	#0 u8
+abi_types	field Desc.tx_seq	#2 u32
+abi_types	field ForeignFrame.flags	#2 u64
+abi_types	field ForeignFrame.gpr	#0 [u64;32]
+abi_types	field ForeignFrame.pc	#1 u64
+abi_types	field MotorOutput._pad	#5 [u8;3]
+abi_types	field MotorOutput.active_mask	#4 u8
+abi_types	field MotorOutput.ch0	#0 i16
+abi_types	field MotorOutput.ch1	#1 i16
+abi_types	field MotorOutput.ch2	#2 i16
+abi_types	field MotorOutput.ch3	#3 i16
+abi_types	field RobotInfo._pad	#3 u8
+abi_types	field RobotInfo.abi_version	#4 u32
+abi_types	field RobotInfo.motor_channels	#1 u8
+abi_types	field RobotInfo.robot_type	#0 u8
+abi_types	field RobotInfo.sensor_channels	#2 u8
+abi_types	field SafetyProfile._pad	#6 [u8;6]
+abi_types	field SafetyProfile.battery_low_mv	#3 u32
+abi_types	field SafetyProfile.cliff_cutoff_mm	#2 u32
+abi_types	field SafetyProfile.estop_latched	#5 u8
+abi_types	field SafetyProfile.geofence_enabled	#4 u8
+abi_types	field SafetyProfile.max_forward_speed_mmps	#0 u32
+abi_types	field SafetyProfile.max_rotation_mrad_s	#1 u32
+abi_types	field SensorState._reserved	#7 [u32;4]
+abi_types	field SensorState.battery_mv	#1 u32
+abi_types	field SensorState.battery_soc_centipercent	#2 u16
+abi_types	field SensorState.bumpers	#3 u16
+abi_types	field SensorState.range_front_mm	#4 u32
+abi_types	field SensorState.range_rear_mm	#5 u32
+abi_types	field SensorState.safety_supervisor_tid	#6 u32
+abi_types	field SensorState.timestamp_us	#0 u64
+abi_types	fn ClockId::from_posix	pub const fn from_posix(id:u64)->Option<ClockId>
+abi_types	fn ClockId::index	pub const fn index(self)->u32
+abi_types	fn ClockId::is_mono	pub const fn is_mono(self)->bool
+abi_types	fn ClockId::kind	pub const fn kind(self)->u8
+abi_types	fn ClockId::new	pub const fn new(kind:u8,index:u32)->ClockId
+abi_types	fn ClockId::ptp	pub const fn ptp(n:u32)->ClockId
+abi_types	fn ClockId::raw	pub const fn raw(self)->u32
+abi_types	fn ClockId::tsn_domain	pub const fn tsn_domain(n:u32)->ClockId
+abi_types	fn ClockId::vcpu	pub const fn vcpu(n:u32)->ClockId
+abi_types	fn ClockOffsets::with_wall	pub fn with_wall(self,mono_ns:u64,unix_ns:u64,leaps:impl IntoIterator<Item=(u64,u16)>)->ClockOffsets
+abi_types	fn ClockWords::new	pub const fn new()->ClockWords
+abi_types	fn ClockWords::read	pub fn read(&self)->ClockOffsets
+abi_types	fn ClockWords::update	pub fn update(&self,f:impl FnOnce(ClockOffsets)->ClockOffsets)
+abi_types	fn Desc::decode	pub fn decode(b:&[u8])->Option<Desc>
+abi_types	fn Desc::encode	pub const fn encode(&self)->[u8;DESC_BYTES]
+abi_types	fn clock_now_with	pub fn clock_now_with(id:ClockId,mono:impl FnOnce()->u64,offsets:impl FnOnce()->ClockOffsets,)->Result<u64,ClockError>
+abi_types	fn frame_base	pub const fn frame_base(sp:u64)->Option<u64>
+abi_types	fn ifindex_of	pub const fn ifindex_of(resource:u32)->u8
+abi_types	fn levels_check	pub fn levels_check(order:LevelOrder,booked:&[Booked])->Result<(),u32>
+abi_types	fn mac_of_word	pub const fn mac_of_word(w:u64)->[u8;6]
+abi_types	fn mac_word	pub const fn mac_word(mac:[u8;6])->u64
+abi_types	fn max_age_ns	pub const fn max_age_ns(rate_hz:u32,floor_ns:u64)->u64
+abi_types	fn ns_to_ticks_ceil	pub const fn ns_to_ticks_ceil(ns:u64,freq_hz:u64)->u64
+abi_types	fn queue_of	pub const fn queue_of(resource:u32)->u8
+abi_types	fn resource	pub const fn resource(ifindex:u8,queue:u8)->u32
+abi_types	fn ring_bytes	pub const fn ring_bytes(slots:u32)->usize
+abi_types	fn sample_is_fresh_ns	pub const fn sample_is_fresh_ns(acq_ns:u64,now_ns:u64,max_age_ns:u64)->bool
+abi_types	fn tai_minus_utc	pub fn tai_minus_utc(leaps:impl IntoIterator<Item=(u64,u16)>,unix_secs:u64)->Option<u16>
+abi_types	fn ticks_to_ns	pub const fn ticks_to_ns(ticks:u64,freq_hz:u64)->u64
+abi_types	fn trace_class_name	pub const fn trace_class_name(class:u32)->&'static str
+abi_types	fn trace_event_class	pub const fn trace_event_class(event:u16)->u32
+abi_types	fn trace_event_name	pub const fn trace_event_name(event:u16)->&'static str
+abi_types	size MotorOutput	12
+abi_types	size RobotInfo	8
+abi_types	size SafetyProfile	24
+abi_types	size SensorState	48
+abi_types	struct Booked	repr(Rust) fields=4
+abi_types	struct ClockId	repr(transparent) tuple(u32)
+abi_types	struct ClockOffsets	repr(Rust) fields=3
+abi_types	struct ClockWords	repr(C,align(8)) fields=5
+abi_types	struct Desc	repr(Rust) fields=3
+abi_types	struct ForeignFrame	repr(C) fields=3
+abi_types	struct MotorOutput	repr(C) fields=6
+abi_types	struct RobotInfo	repr(C) fields=5
+abi_types	struct SafetyProfile	repr(C) fields=7
+abi_types	struct SensorState	repr(C) fields=8
+abi_types	variant ClockError::Unsupported	#0
+abi_types	variant LevelOrder::Edf	#0
+abi_types	variant LevelOrder::Fixed	#1
+libsys	@status	report
+libsys	const E_BADF	isize=-9
+libsys	const E_INTR	isize=-4
+libsys	const E_INVAL	isize=-22
+libsys	const E_PERM_DISPATCH	isize=-1
+libsys	const E_PERM_HANDLER	isize=-99
+libsys	const E_PIPE	isize=-32
+libsys	const FAST_IPC_HANDLE_LOG_MASK	u64=(FAST_IPC_HANDLE_LOG_SLOTS as u64)-1
+libsys	const FAST_IPC_HANDLE_LOG_SLOTS	usize=64
+libsys	const FAST_IPC_MAX_WORDS	usize=4
+libsys	const FD_TABLE_LEN	usize=8
+libsys	const FUTEX_ETIMEDOUT	isize=-110
+libsys	const MAP_ANON_FD	u64=u64::MAX
+libsys	const MAX_PIPES	usize=8
+libsys	const NO_CAP_TO_MOVE	u32=0
+libsys	const PAGE_SIZE	usize=match option_env!("AZOS_PAGE_SIZE"){None=>4096,Some(s)=>parse_page_size(s.as_bytes()),}
+libsys	const PORT_BIND_F_REMOVE	u64=azos_abi::syscall_nr::PORT_BIND_F_REMOVE
+libsys	const PORT_EVENT_BYTES	usize=16
+libsys	const PROFILE_MINIMAL	u64=2
+libsys	const PROFILE_NET	u64=1
+libsys	const PROFILE_UNRESTRICTED	u64=0
+libsys	const PROT_READ	u64=1
+libsys	const PROT_WRITE	u64=2
+libsys	const RING_WAIT_NS	u64=1_000_000_000
+libsys	const SENSOR_TYPE_BATTERY	u64=azos_abi::sensor_sample::instance::BATTERY as u64
+libsys	const SENSOR_TYPE_CAMERA	u64=azos_abi::sensor_sample::instance::CAMERA as u64
+libsys	const SENSOR_TYPE_ENCODER	u64=azos_abi::sensor_sample::instance::ENCODER as u64
+libsys	const SENSOR_TYPE_GPIO_FLAGS	u64=azos_abi::sensor_sample::instance::FLAGS as u64
+libsys	const SENSOR_TYPE_GPS	u64=azos_abi::sensor_sample::instance::GPS as u64
+libsys	const SENSOR_TYPE_IMU	u64=azos_abi::sensor_sample::instance::IMU as u64
+libsys	const SENSOR_TYPE_LIDAR	u64=azos_abi::sensor_sample::instance::LIDAR as u64
+libsys	const SENSOR_TYPE_ODOM	u64=azos_abi::sensor_sample::instance::ODOM as u64
+libsys	const SENSOR_TYPE_POWER	u64=azos_abi::sensor_sample::instance::POWER as u64
+libsys	const SENSOR_TYPE_RANGE	u64=azos_abi::sensor_sample::instance::RANGE as u64
+libsys	const SHM_INFO_BYTES	usize=8
+libsys	const SHM_RO	u64=0
+libsys	const SHM_RW	u64=1
+libsys	const SOCKADDR_LEN	usize=16
+libsys	const SOCK_RECV_MAX	usize=4096
+libsys	const SOCK_SEND_MAX	usize=1460
+libsys	const STDERR	u64=2
+libsys	const STDIN	u64=0
+libsys	const STDOUT	u64=1
+libsys	const VDSO_FLAG_RDTIME_NATIVE	u32=1
+libsys	const VDSO_MAGIC	u32=0x5644_534F
+libsys	enum FdEntry	repr(Rust)
+libsys	enum RingError	repr(Rust)
+libsys	enum SleepResult	repr(Rust)
+libsys	field CapInfo.badge	#2 u32
+libsys	field CapInfo.expiry_ns	#3 u64
+libsys	field CapInfo.rights	#1 u8
+libsys	field CapInfo.ty	#0 u8
+libsys	field DirEntry.cut	#2 bool
+libsys	field DirEntry.is_dir	#1 bool
+libsys	field DirEntry.size	#0 u32
+libsys	field FastRequest.caller_tid	#2 u32
+libsys	field FastRequest.delivered	#5 bool
+libsys	field FastRequest.handle	#0 u64 | #0 usize
+libsys	field FastRequest.moved_cap	#4 u32
+libsys	field FastRequest.slot	#1 usize
+libsys	field FastRequest.words	#1 [usize;FAST_IPC_MAX_WORDS] | #3 [u64;FAST_IPC_MAX_WORDS]
+libsys	field FdTable.fds	#0 [FdEntry;FD_TABLE_LEN]
+libsys	field FrameBuffer.base	#1 *const u8
+libsys	field FrameBuffer.bytes	#2 usize
+libsys	field FrameBuffer.cap	#0 u32
+libsys	field IoPorts.first	#0 u16
+libsys	field IoPorts.handle	#2 u32
+libsys	field IoPorts.last	#1 u16
+libsys	field Lock.data	#1 UnsafeCell<T>
+libsys	field Lock.held	#0 AtomicBool
+libsys	field LockGuard._t	#1 PhantomData<&'a mut T>
+libsys	field LockGuard.lock	#0 &'a Lock<T>
+libsys	field NicqAttached.frame_max	#1 usize
+libsys	field NicqAttached.mac	#0 [u8;6]
+libsys	field NicqAttached.stamp	#2 u8
+libsys	field Ready.end	#0 End
+libsys	field Ready.hup	#2 bool
+libsys	field Ready.ready	#1 bool
+libsys	field Ring.cap	#0 u32
+libsys	field Ring.va	#1 usize
+libsys	field RingStats.timeouts	#2 u64
+libsys	field RingStats.waits	#0 u64
+libsys	field RingStats.wakes	#1 u64
+libsys	field VdsoSensorValue.acq_ns	#3 u64
+libsys	field VdsoSensorValue.len	#1 usize
+libsys	field VdsoSensorValue.seq	#0 u32
+libsys	field VdsoSensorValue.stamp	#2 u64
+libsys	field VdsoTaskCounters.cpu_time	#1 u64
+libsys	field VdsoTaskCounters.last_ready_site	#4 u32
+libsys	field VdsoTaskCounters.last_sample	#7 u64
+libsys	field VdsoTaskCounters.owner_tid	#0 u32
+libsys	field VdsoTaskCounters.publishes	#6 u64
+libsys	field VdsoTaskCounters.sensor_mask	#5 u32
+libsys	field VdsoTaskCounters.switches_preempted	#3 u64
+libsys	field VdsoTaskCounters.switches_voluntary	#2 u64
+libsys	fn FdTable::fd_alias	pub fn fd_alias(&mut self,fd:u64)->Option<u64>
+libsys	fn FdTable::fd_alias_to	pub fn fd_alias_to(&mut self,old:u64,new:u64)->Result<Option<u32>,()>
+libsys	fn FdTable::fd_put_handle	pub fn fd_put_handle(&mut self,fd:u64,h:u32)->Option<u32>
+libsys	fn FdTable::fd_release	pub fn fd_release(&mut self,fd:u64)->Option<u32>
+libsys	fn FdTable::fd_slot	pub fn fd_slot(&self,fd:u64)->FdEntry
+libsys	fn FdTable::fd_table_from_startup	pub fn fd_table_from_startup(fds:&[azos_abi::ushell::StartupFd;FD_TABLE_LEN])->Self
+libsys	fn FdTable::new	pub const fn new()->Self
+libsys	fn FrameBuffer::bytes	pub fn bytes(&self,len:usize)->&[u8]
+libsys	fn IoPorts::bounds	pub fn bounds(&self)->(u16,u16)
+libsys	fn IoPorts::inb	pub fn inb(&self,port:u16)->u8
+libsys	fn IoPorts::outb	pub fn outb(&self,port:u16,v:u8)
+libsys	fn Lock::lock	pub fn lock(&self)->LockGuard<'_,T>
+libsys	fn Lock::new	pub const fn new(v:T)->Self
+libsys	fn LockGuard::leak	pub fn leak(self)->&'a mut T
+libsys	fn Ring::data	pub fn data(&self)->*mut u8
+libsys	fn Ring::needs_wakeup	pub fn needs_wakeup(&self)->bool
+libsys	fn Ring::open	pub fn open(cap:u32,addr_out:[u8;8])->Result<Ring,RingError>
+libsys	fn Ring::polled	pub fn polled(&self)->bool
+libsys	fn Ring::pop	pub fn pop(&self)->Option<Cqe>
+libsys	fn Ring::push	pub fn push(&self,opcode:u16,p0:u32,p1:u32,p2:u32,user_data:u64)->bool
+libsys	fn Ring::push_block	pub fn push_block(&self,write:bool,badge:u32,off:u32,len:u32,sector:u32,user_data:u64)->bool
+libsys	fn Ring::push_call	pub fn push_call(&self,ep:u32,off:u32,words:&[u64],user_data:u64)->bool
+libsys	fn Ring::push_fixed	pub fn push_fixed(&self,opcode:u16,p0:u32,slot:u16,off:u32,len:u32,flags:u16,user_data:u64)->bool
+libsys	fn Ring::push_register	pub fn push_register(&self,shm_cap:u32,off:u32,len:u32,slot:u16,user_data:u64)->bool
+libsys	fn Ring::push_unregister	pub fn push_unregister(&self,slot:u16,user_data:u64)->bool
+libsys	fn Ring::ready	pub fn ready(&self)->u32
+libsys	fn Ring::reply	pub fn reply(&self,off:u32)->[u64;CALL_WORDS]
+libsys	fn Ring::room	pub fn room(&self)->u32
+libsys	fn SharedFds::close	pub fn close(&self,fd:u64)->Result<Option<u32>,()>
+libsys	fn SharedFds::dup	pub fn dup(&self,fd:u64)->Option<u64>
+libsys	fn SharedFds::dup2	pub fn dup2(&self,old:u64,new:u64)->Result<Option<u32>,()>
+libsys	fn SharedFds::get	pub fn get(&self,fd:u64)->FdEntry
+libsys	fn SharedFds::new	pub const fn new()->Self
+libsys	fn SharedFds::put	pub fn put(&self,fd:u64,h:u32)->Option<u32>
+libsys	fn SharedFds::replace	pub fn replace(&self,table:FdTable)
+libsys	fn abi_matches	pub fn abi_matches()->bool
+libsys	fn accept_typed	pub fn accept_typed(cap:u32)->isize
+libsys	fn adopt	pub fn adopt(handle:u32,end:End)->Option<u32>
+libsys	fn adopt_startup	pub fn adopt_startup(fds:&mut[azos_abi::ushell::StartupFd;azos_abi::ushell::STARTUP_FDS])
+libsys	fn arg	pub fn arg(i:usize)->Option<&'static[u8]>
+libsys	fn argc	pub fn argc()->usize
+libsys	fn below_root	pub fn below_root(path:&[u8])->&[u8]
+libsys	fn beneath_root	pub fn beneath_root(path:&[u8])->Result<(u32,&[u8]),Errno>
+libsys	fn bind_typed	pub fn bind_typed(cap:u32,addr:&[u8;SOCKADDR_LEN])->isize
+libsys	fn cap_derive	pub fn cap_derive(ep:u32,rights:u16,badge:u32,expiry_ns:u64)->isize
+libsys	fn cap_info	pub fn cap_info(handle:u32)->Result<CapInfo,isize>
+libsys	fn cap_lookup	pub fn cap_lookup(kind:u8,resource:u32)->isize
+libsys	fn cap_lookup_endpoint	pub fn cap_lookup_endpoint(name:&[u8],need:u8,deny:u8)->isize
+libsys	fn cap_lookup_host	pub fn cap_lookup_host(key:u16,badge:u32)->isize
+libsys	fn cap_revoke	pub fn cap_revoke(handle:u32)->isize
+libsys	fn clock_now	pub fn clock_now(id:ClockId)->Result<u64,ClockError>
+libsys	fn close	pub fn close(fd:u64)->isize | pub fn close(tok:u32)->isize
+libsys	fn close_typed	pub fn close_typed(cap:u32)->isize
+libsys	fn companion_pk_read	pub fn companion_pk_read(ep:u32)->Result<Option<[u8;linkkey::KEY_WORDS*8]>,u32>
+libsys	fn connect_typed	pub fn connect_typed(cap:u32,addr:&[u8;SOCKADDR_LEN])->isize
+libsys	fn console_wait	pub fn console_wait(buf:&mut[u8],timeout_ns:u64)->isize
+libsys	fn console_write	pub fn console_write(stream:u64,buf:&[u8])->isize
+libsys	fn create	pub fn create()->Result<[u32;2],isize>
+libsys	fn cstr_at	pub fn cstr_at(blob:&[u8],i:usize)->Option<&[u8]>
+libsys	fn cwd	pub fn cwd()->&'static[u8]
+libsys	fn dma_map	pub fn dma_map(device:u32,obj:u32,dir:u64)->Result<(u64,u64),isize>
+libsys	fn dma_unmap	pub fn dma_unmap(device:u32,obj:u32)->isize
+libsys	fn dup	pub fn dup(fd:u64)->isize
+libsys	fn dup2	pub fn dup2(old:u64,new:u64)->isize
+libsys	fn end_of	pub fn end_of(tok:u32)->Option<End>
+libsys	fn endpoint_create_typed	pub fn endpoint_create_typed()->isize
+libsys	fn endpoint_derive	pub fn endpoint_derive(ep:u32,rights:u8,badge:u32,expiry_ns:u64,caveats:&[(u8,u64)])->isize
+libsys	fn entropy_feed	pub fn entropy_feed(ep:u32,bytes:&[u8])->Result<(),u32>
+libsys	fn entropy_read	pub fn entropy_read(ep:u32,buf:&mut[u8])->Result<(),u32>
+libsys	fn env_at	pub fn env_at(i:usize)->Option<&'static[u8]>
+libsys	fn env_lookup	pub fn env_lookup<'a>(blob:&'a[u8],key:&[u8])->Option<&'a[u8]>
+libsys	fn exit	pub fn exit(code:i32)->!
+libsys	fn exit_stats	pub fn exit_stats(which:u64)->isize
+libsys	fn fast_ipc_accept	pub fn fast_ipc_accept()->Option<u64>
+libsys	fn fast_ipc_accept_req	pub fn fast_ipc_accept_req()->Option<FastRequest>
+libsys	fn fast_ipc_call_ep	pub fn fast_ipc_call_ep(endpoint:u32,words:[u64;FAST_IPC_MAX_WORDS])->Option<u64>
+libsys	fn fast_ipc_call_ep_full	pub fn fast_ipc_call_ep_full(endpoint:u32,words:[u64;FAST_IPC_MAX_WORDS],)->Option<[u64;FAST_IPC_MAX_WORDS]>
+libsys	fn fast_ipc_call_ep_moving	pub fn fast_ipc_call_ep_moving(endpoint:u32,words:[u64;FAST_IPC_MAX_WORDS],moving:u32,)->Option<[u64;FAST_IPC_MAX_WORDS]>
+libsys	fn fast_ipc_call_ep_sharing	pub fn fast_ipc_call_ep_sharing(endpoint:u32,words:[u64;FAST_IPC_MAX_WORDS],sharing:u32,)->Option<[u64;FAST_IPC_MAX_WORDS]>
+libsys	fn fast_ipc_call_ep_status	pub fn fast_ipc_call_ep_status(endpoint:u32,words:[u64;FAST_IPC_MAX_WORDS],moving:u32,)->Result<[u64;FAST_IPC_MAX_WORDS],isize> | pub fn fast_ipc_call_ep_status(endpoint:u32,words:[usize;FAST_IPC_MAX_WORDS],)->Result<[usize;FAST_IPC_MAX_WORDS],isize>
+libsys	fn fast_ipc_reply	pub fn fast_ipc_reply(handle:u64,words:[u64;FAST_IPC_MAX_WORDS])->isize
+libsys	fn fast_ipc_reply_accept	pub fn fast_ipc_reply_accept(handle:u64,words:[u64;FAST_IPC_MAX_WORDS],)->Result<Option<FastRequest>,isize> | pub fn fast_ipc_reply_accept(handle:usize,words:[usize;FAST_IPC_MAX_WORDS],)->Result<Option<FastRequest>,isize>
+libsys	fn fd_get	pub fn fd_get(fd:u64)->FdEntry
+libsys	fn fd_install	pub fn fd_install(fd:u64,h:u32)
+libsys	fn file_read_typed	pub fn file_read_typed(cap:u32,buf:&mut[u8])->isize
+libsys	fn file_seek_typed	pub fn file_seek_typed(cap:u32,offset:i64,whence:u64)->isize
+libsys	fn file_write_typed	pub fn file_write_typed(cap:u32,buf:&[u8])->isize
+libsys	fn foreign_entry	pub fn foreign_entry(entry:u64)->i64
+libsys	fn foreign_fork	pub fn foreign_fork()->isize
+libsys	fn foreign_resume	pub unsafe fn foreign_resume(frame:*const foreign_abi::ForeignFrame)->i64
+libsys	fn forked	pub fn forked()
+libsys	fn frame_buffer	pub fn frame_buffer(bytes:usize)->Result<FrameBuffer,u32>
+libsys	fn frame_buffer_bytes	pub fn frame_buffer_bytes(ep:u32)->Result<u32,u32>
+libsys	fn frame_close	pub fn frame_close(ep:u32)->Result<(),u32>
+libsys	fn frame_next	pub fn frame_next(ep:u32,buf:&mut FrameBuffer)->Result<frame::Meta,u32>
+libsys	fn fsync_typed	pub fn fsync_typed(cap:u32)->isize
+libsys	fn futex_lock_pi_addr	pub fn futex_lock_pi_addr(addr:usize,timeout_ns:u64)->isize
+libsys	fn futex_trylock_pi_addr	pub fn futex_trylock_pi_addr(addr:usize)->isize
+libsys	fn futex_unlock_pi_addr	pub fn futex_unlock_pi_addr(addr:usize)->isize
+libsys	fn futex_wait	pub fn futex_wait(addr:&core::sync::atomic::AtomicU32,expected:u32,timeout_ns:u64)->isize
+libsys	fn futex_wait_addr	pub fn futex_wait_addr(addr:usize,expected:u32,timeout_ns:u64)->isize
+libsys	fn futex_wake	pub fn futex_wake(addr:&core::sync::atomic::AtomicU32,n:u32)->isize
+libsys	fn futex_wake_addr	pub fn futex_wake_addr(addr:usize,n:u32)->isize
+libsys	fn getenv	pub fn getenv(key:&[u8])->Option<&'static[u8]>
+libsys	fn getpid	pub fn getpid()->isize
+libsys	fn has_nul	pub fn has_nul(s:&[u8])->bool
+libsys	fn header	pub fn header(id:u32,level:u16,op:u16)->u64
+libsys	fn inspect_map	pub fn inspect_map(key:u32)->Result<(*const u8,usize),isize>
+libsys	fn invoke	pub fn invoke(handle:u32,op:u16,w:[u64;4])->(isize,[u64;4]) | pub fn invoke(handle:u32,op:u16,w:[usize;4])->(isize,[usize;4])
+libsys	fn invoke_desc	pub fn invoke_desc(handle:u32,op:u16,desc:&mut MsgDesc)->isize
+libsys	fn ioport_close	pub fn ioport_close(ports:IoPorts)->isize
+libsys	fn ioport_enable	pub fn ioport_enable(h:u32)->Result<(),isize>
+libsys	fn ioport_open	pub fn ioport_open(first:u16,count:u16)->Result<IoPorts,isize>
+libsys	fn ioring_create_typed	pub fn ioring_create_typed(addr_out:&mut[u8;8])->isize
+libsys	fn ioring_destroy_typed	pub fn ioring_destroy_typed(cap:u32)->isize
+libsys	fn ioring_submit_typed	pub fn ioring_submit_typed(cap:u32)->isize
+libsys	fn ipc_accept_poll	pub fn ipc_accept_poll(msg:&mut MsgDesc)->isize
+libsys	fn ipc_accept_v2	pub fn ipc_accept_v2(msg:&mut MsgDesc)->isize
+libsys	fn ipc_call_v2	pub fn ipc_call_v2(ep:u32,msg:&mut MsgDesc)->isize
+libsys	fn ipc_reply_delegate	pub fn ipc_reply_delegate(handle:u64,to:u32)->isize
+libsys	fn ipc_reply_v2	pub fn ipc_reply_v2(handle:u64,msg:&MsgDesc)->isize
+libsys	fn irq_ack	pub fn irq_ack(line:u32)->isize
+libsys	fn irq_bind	pub fn irq_bind(line:u32,port:u32,key:u64,cpu:u64)->isize
+libsys	fn irq_unbind	pub fn irq_unbind(line:u32,port:u32)->isize
+libsys	fn is_token	pub const fn is_token(h:u32)->bool
+libsys	fn keys_login_report	pub fn keys_login_report(ep:u32,admitted:bool,attempt:u32,reason:u32)->Result<(),u32>
+libsys	fn keys_sign	pub fn keys_sign(ep:u32,key:u32,msg:&[u8])->Result<[u8;keys::SIG_BYTES],u32>
+libsys	fn link_statics_read	pub fn link_statics_read(ep:u32,kernel_sk:&mut[u8;linkkey::KEY_WORDS*8],companion_xx_pk:&mut[u8;linkkey::KEY_WORDS*8])->Result<(),u32>
+libsys	fn listen_typed	pub fn listen_typed(cap:u32)->isize
+libsys	fn lookup	pub fn lookup(key:u16,badge:u32)->Option<u32>
+libsys	fn mcast_join_typed	pub fn mcast_join_typed(cap:u32,group:[u8;4])->isize
+libsys	fn mcast_leave_typed	pub fn mcast_leave_typed(cap:u32,group:[u8;4])->isize
+libsys	fn meminfo	pub fn meminfo()->isize
+libsys	fn mkdir_at	pub fn mkdir_at(dir:u32,name:&[u8])->Result<(),Errno>
+libsys	fn mmap	pub fn mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,offset:u64)->isize
+libsys	fn mmio_map	pub fn mmio_map(handle:u64,access:u64)->isize
+libsys	fn module_map_x	pub fn module_map_x(token:u64,addr:u64,len:u64)->isize
+libsys	fn module_verify	pub fn module_verify(module:&[u8],name:&[u8])->isize
+libsys	fn mprotect	pub fn mprotect(addr:u64,len:u64,prot:u64)->isize
+libsys	fn munmap	pub fn munmap(addr:u64,len:u64)->isize
+libsys	fn net_getip	pub fn net_getip()->isize
+libsys	fn nicq_attach	pub fn nicq_attach(queue:u32,rx:u32,tx:u32)->Result<NicqAttached,isize>
+libsys	fn nicq_kick	pub fn nicq_kick(queue:u32)->isize
+libsys	fn open_at	pub fn open_at(dir:u32,rel:&[u8],flags:u64)->isize
+libsys	fn open_root	pub fn open_root(path:&[u8],flags:u64)->isize
+libsys	fn page_clock_offsets	pub fn page_clock_offsets(magic:u32,words:&ClockWords)->ClockOffsets
+libsys	fn pledge	pub fn pledge(mask:u32)->isize
+libsys	fn port_bind_calls	pub fn port_bind_calls(port:u32,ep:u32,key:u64)->isize
+libsys	fn port_bind_doorbell	pub fn port_bind_doorbell(port:u32,region:u32,offset:u32,key:u64)->isize
+libsys	fn port_bind_pressure	pub fn port_bind_pressure(port:u32,key:u64)->isize
+libsys	fn port_bind_timer	pub fn port_bind_timer(port:u32,deadline_ns:u64,key:u64)->isize
+libsys	fn port_bind_typed	pub fn port_bind_typed(port:u32,source_type:u64,source_cap:u32,key:u64)->isize
+libsys	fn port_create_typed	pub fn port_create_typed()->isize
+libsys	fn port_destroy_typed	pub fn port_destroy_typed(cap:u32)->isize
+libsys	fn port_poll_typed	pub fn port_poll_typed(cap:u32,out:&mut[u8])->isize
+libsys	fn port_unbind_typed	pub fn port_unbind_typed(port:u32,source_type:u64,key:u64)->isize
+libsys	fn port_wait_typed	pub fn port_wait_typed(cap:u32,out:&mut[u8;PORT_EVENT_BYTES])->isize
+libsys	fn port_wait_until_typed	pub fn port_wait_until_typed(cap:u32,out:&mut[u8;PORT_EVENT_BYTES],deadline_ns:u64)->isize
+libsys	fn pressure_level	pub fn pressure_level(event:&[u8;PORT_EVENT_BYTES])->Option<u8>
+libsys	fn print	pub fn print(s:&[u8])
+libsys	fn println	pub fn println(s:&[u8])
+libsys	fn putchar	pub fn putchar(c:u8)
+libsys	fn qos_hint	pub fn qos_hint(level:u32)->i64
+libsys	fn rdtime_is_native	pub const fn rdtime_is_native(magic:u32,flags:u32)->bool
+libsys	fn read	pub fn read(fd:u64,buf:&mut[u8])->isize | pub fn read(tok:u32,buf:&mut[u8])->isize
+libsys	fn readdir_at	pub fn readdir_at(dir:u32,name:&[u8],index:u32,name_out:&mut[u8;READDIR_NAME_BYTES],)->Result<Option<DirEntry>,Errno>
+libsys	fn ready	pub fn ready(tok:u32)->Option<Ready>
+libsys	fn recv_typed	pub fn recv_typed(cap:u32,buf:&mut[u8])->isize
+libsys	fn recvfrom_typed	pub fn recvfrom_typed(cap:u32,buf:&mut[u8],from:Option<&mut[u8;SOCKADDR_LEN]>)->isize
+libsys	fn region_of	pub fn region_of(tok:u32)->Result<(u32,End),isize>
+libsys	fn rename_at	pub fn rename_at(dir:u32,from:&[u8],to:&[u8])->Result<(),Errno>
+libsys	fn reply_value	pub fn reply_value<T:Wire>(words:&[u64;azos_idl::MSG_WORDS_MAX])->Result<T,u32>
+libsys	fn ring_pop	pub fn ring_pop(r:&SpscRing,stats:&mut RingStats)->u64
+libsys	fn ring_push	pub fn ring_push(r:&SpscRing,v:u64,stats:&mut RingStats)
+libsys	fn rmdir_at	pub fn rmdir_at(dir:u32,name:&[u8])->Result<(),Errno>
+libsys	fn root_dir	pub fn root_dir()->isize
+libsys	fn run	pub fn run()->u8
+libsys	fn schedctl	pub fn schedctl(tid:u32,class:u64,prio:u32,runtime_us:u64,period_us:u64,warrant:u32)->i64
+libsys	fn seccomp	pub fn seccomp(profile_id:u64)->isize
+libsys	fn send_typed	pub fn send_typed(cap:u32,buf:&[u8])->isize
+libsys	fn sendto_typed	pub fn sendto_typed(cap:u32,buf:&[u8],addr:Option<&[u8;SOCKADDR_LEN]>)->isize
+libsys	fn sensor_bind_vdso	pub fn sensor_bind_vdso(ep:u32)->Result<bool,u32>
+libsys	fn sensor_read	pub fn sensor_read(ep:u32,buf:&mut[u8])->Result<Sample,u32>
+libsys	fn set_clear_tid	pub fn set_clear_tid(addr:u64)->isize
+libsys	fn set_nonblock	pub fn set_nonblock(tok:u32,on:bool)->isize
+libsys	fn shm_acquire_typed	pub fn shm_acquire_typed(cap:u32,out:&mut[u8])->isize
+libsys	fn shm_create_typed	pub fn shm_create_typed(pages:u64,perms:u64)->isize
+libsys	fn shm_end_drop_typed	pub fn shm_end_drop_typed(cap:u32,ends:u64)->isize
+libsys	fn shm_map_typed	pub fn shm_map_typed(cap:u32)->isize
+libsys	fn shm_release_typed	pub fn shm_release_typed(cap:u32)->isize
+libsys	fn shm_restore_typed	pub fn shm_restore_typed(cap:u32)->isize
+libsys	fn sleep	pub fn sleep(ms:u64)
+libsys	fn sleep_until_ns	pub fn sleep_until_ns(deadline_ns:u64)->SleepResult
+libsys	fn slots_pop	pub fn slots_pop<const W:usize>(r:&SpscSlots<W>,out:&mut[u64;W],stats:&mut RingStats)
+libsys	fn slots_push	pub fn slots_push<const W:usize>(r:&SpscSlots<W>,item:&[u64;W],stats:&mut RingStats)
+libsys	fn sockaddr_in	pub fn sockaddr_in(ip:[u8;4],port:u16)->[u8;16]
+libsys	fn socket_typed	pub fn socket_typed(domain:u64,sock_type:u64,protocol:u64)->isize
+libsys	fn spawn_ex	pub fn spawn_ex(path:&[u8],req:Option<&SpawnReq>)->isize
+libsys	fn startup_init	pub fn startup_init(a1:usize)->bool
+libsys	fn stat_at	pub fn stat_at(dir:u32,name:&[u8],out:&mut[u8;azos_abi::syscall_nr::STAT_BYTES])->Result<(),Errno>
+libsys	fn statfs_at	pub fn statfs_at(dir:u32,name:&[u8],out:&mut[u8])->Result<(),Errno>
+libsys	fn succeeded	pub fn succeeded<T>(r:azos_idl::Result<Out<T>>)->bool
+libsys	fn sup_give_up	pub fn sup_give_up(dead:u32)->isize
+libsys	fn syscall	pub fn syscall(nr:u64,a:[usize;6])->isize
+libsys	fn task_kill	pub fn task_kill(tid:u32,how:u64,signo:u64,flags:u64)->isize
+libsys	fn task_subreaper	pub fn task_subreaper(op:u64)->isize
+libsys	fn taskinfo	pub fn taskinfo(out:&mut[u8])->isize
+libsys	fn thread_create	pub fn thread_create(entry:ThreadEntry,stack_top:usize,arg:u64,ctid:*mut u32)->isize
+libsys	fn thread_create_with_tls	pub fn thread_create_with_tls(entry:ThreadEntry,stack_top:usize,arg:u64,ctid:*mut u32,tls:u64)->isize
+libsys	fn thread_exit	pub fn thread_exit(code:i32)->!
+libsys	fn trace_ctl	pub fn trace_ctl(cap:u32,op:u16,arg:u64)->isize
+libsys	fn truncate_at	pub fn truncate_at(dir:u32,name:&[u8],len:u64)->Result<(),Errno>
+libsys	fn unlink_at	pub fn unlink_at(dir:u32,name:&[u8])->Result<(),Errno>
+libsys	fn uptime	pub fn uptime()->isize
+libsys	fn uptime_counter	pub fn uptime_counter()->u64
+libsys	fn uptime_ecall	pub fn uptime_ecall()->isize
+libsys	fn value	pub fn value<T>(r:azos_idl::Result<Out<T>>)->Result<T,u32>
+libsys	fn vdso_abi_version	pub fn vdso_abi_version()->u32
+libsys	fn vdso_clock_offsets	pub fn vdso_clock_offsets()->ClockOffsets
+libsys	fn vdso_hwcap	pub fn vdso_hwcap()->u64
+libsys	fn vdso_hwcap2	pub fn vdso_hwcap2()->u64
+libsys	fn vdso_kernel_version	pub fn vdso_kernel_version()->u32
+libsys	fn vdso_layout_version	pub fn vdso_layout_version()->u32
+libsys	fn vdso_now_ns	pub fn vdso_now_ns()->u64
+libsys	fn vdso_rdtime_native	pub fn vdso_rdtime_native()->bool
+libsys	fn vdso_sensor_read	pub fn vdso_sensor_read(sensor_type:u32,out:&mut[u8])->Option<VdsoSensorValue>
+libsys	fn vdso_task_counters	pub fn vdso_task_counters()->Option<VdsoTaskCounters>
+libsys	fn vdso_task_map	pub fn vdso_task_map()->isize
+libsys	fn vdso_timebase_hz	pub fn vdso_timebase_hz()->u64
+libsys	fn vdso_uptime_ms	pub fn vdso_uptime_ms()->u64
+libsys	fn vdso_uptime_ticks	pub fn vdso_uptime_ticks()->u64
+libsys	fn wait	pub fn wait()->isize
+libsys	fn wait_for	pub fn wait_for(child_tid:u32,status:*mut i32,timeout_ns:u64)->isize
+libsys	fn wait_status	pub fn wait_status(status:*mut i32)->isize
+libsys	fn waitpid	pub fn waitpid(child_tid:u32,status:*mut i32)->isize
+libsys	fn write	pub fn write(fd:u64,buf:&[u8])->isize | pub fn write(tok:u32,buf:&[u8])->isize
+libsys	fn yield_now	pub fn yield_now()
+libsys	struct CapInfo	repr(Rust) fields=4
+libsys	struct DirEntry	repr(Rust) fields=3
+libsys	struct Ep	repr(Rust) tuple(u32)
+libsys	struct FastRequest	repr(Rust) fields=2 | repr(Rust) fields=6
+libsys	struct FdTable	repr(Rust) fields=1
+libsys	struct FrameBuffer	repr(Rust) fields=3
+libsys	struct IoPorts	repr(Rust) fields=3
+libsys	struct Lock	repr(Rust) fields=2
+libsys	struct LockGuard	repr(Rust) fields=2
+libsys	struct NicqAttached	repr(Rust) fields=3
+libsys	struct Ready	repr(Rust) fields=3
+libsys	struct Regs	repr(Rust) tuple(u32)
+libsys	struct Ring	repr(Rust) fields=2
+libsys	struct RingStats	repr(Rust) fields=3
+libsys	struct SharedFds	repr(Rust) tuple(Lock<FdTable>)
+libsys	struct VdsoSensorValue	repr(Rust) fields=4
+libsys	struct VdsoTaskCounters	repr(Rust) fields=8
+libsys	use azos_abi::cap::CapKind	re-export
+libsys	use azos_abi::cap::CapType	re-export
+libsys	use azos_abi::cap::ty	re-export
+libsys	use azos_abi::error::Errno	re-export
+libsys	use azos_abi::families	re-export
+libsys	use azos_abi::foreign as foreign_abi	re-export
+libsys	use azos_abi::invoke as invoke_abi	re-export
+libsys	use azos_abi::invoke::DEVICE_IRQ_CPU_ANY	re-export
+libsys	use azos_abi::invoke::DMA_BIDIRECTIONAL	re-export
+libsys	use azos_abi::invoke::DMA_FROM_DEVICE	re-export
+libsys	use azos_abi::invoke::DMA_TO_DEVICE	re-export
+libsys	use azos_abi::io_ring::CALL_WINDOW	re-export
+libsys	use azos_abi::io_ring::CALL_WORDS	re-export
+libsys	use azos_abi::io_ring::CQE_F_DURABLE	re-export
+libsys	use azos_abi::io_ring::CQE_F_QUEUED	re-export
+libsys	use azos_abi::io_ring::CQE_F_REFUSED	re-export
+libsys	use azos_abi::io_ring::CQ_ENTRIES	re-export
+libsys	use azos_abi::io_ring::CQ_HEAD	re-export
+libsys	use azos_abi::io_ring::CQ_SIZE	re-export
+libsys	use azos_abi::io_ring::CQ_TAIL	re-export
+libsys	use azos_abi::io_ring::DATA	re-export
+libsys	use azos_abi::io_ring::DATA_SIZE	re-export
+libsys	use azos_abi::io_ring::IO_RING_VERSION	re-export
+libsys	use azos_abi::io_ring::OP_BLOCK_READ	re-export
+libsys	use azos_abi::io_ring::OP_BLOCK_WRITE	re-export
+libsys	use azos_abi::io_ring::OP_BUF_REGISTER	re-export
+libsys	use azos_abi::io_ring::OP_BUF_UNREGISTER	re-export
+libsys	use azos_abi::io_ring::OP_CALL	re-export
+libsys	use azos_abi::io_ring::OP_FILE_READ	re-export
+libsys	use azos_abi::io_ring::OP_FILE_WRITE	re-export
+libsys	use azos_abi::io_ring::OP_FSYNC	re-export
+libsys	use azos_abi::io_ring::OP_NET_RECV	re-export
+libsys	use azos_abi::io_ring::OP_NET_SEND	re-export
+libsys	use azos_abi::io_ring::OP_NOP	re-export
+libsys	use azos_abi::io_ring::OP_NOTIFY_WAIT	re-export
+libsys	use azos_abi::io_ring::OP_SQPOLL_START	re-export
+libsys	use azos_abi::io_ring::OP_TIMER	re-export
+libsys	use azos_abi::io_ring::SQE_F_FIXED	re-export
+libsys	use azos_abi::io_ring::SQE_F_LINK	re-export
+libsys	use azos_abi::io_ring::SQ_ENTRIES	re-export
+libsys	use azos_abi::io_ring::SQ_FLAGS	re-export
+libsys	use azos_abi::io_ring::SQ_F_NEED_WAKEUP	re-export
+libsys	use azos_abi::io_ring::SQ_F_SQPOLL	re-export
+libsys	use azos_abi::io_ring::SQ_HEAD	re-export
+libsys	use azos_abi::io_ring::SQ_SIZE	re-export
+libsys	use azos_abi::io_ring::SQ_TAIL	re-export
+libsys	use azos_abi::io_ring::VERSION	re-export
+libsys	use azos_abi::ipc_msg::CapDesc	re-export
+libsys	use azos_abi::ipc_msg::MsgDesc	re-export
+libsys	use azos_abi::ipc_msg::self as ipc_msg_abi	re-export
+libsys	use azos_abi::power	re-export
+libsys	use azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC	re-export
+libsys	use azos_abi::sensor_sample::sample_is_fresh_ns	re-export
+libsys	use azos_abi::syscall_nr::EXIT_STAT_EARLY_NOTICES	re-export
+libsys	use azos_abi::syscall_nr::EXIT_STAT_EXIT_TEARDOWNS	re-export
+libsys	use azos_abi::syscall_nr::EXIT_STAT_NOTICE_DROPS	re-export
+libsys	use azos_abi::syscall_nr::EXIT_STAT_NOTICE_REFUSALS	re-export
+libsys	use azos_abi::syscall_nr::EXIT_STAT_REUSE_TEARDOWNS	re-export
+libsys	use azos_abi::syscall_nr::IO_MAX_BYTES	re-export
+libsys	use azos_abi::syscall_nr::MMAP_MAP_FIXED_NOREPLACE as MAP_FIXED_NOREPLACE	re-export
+libsys	use azos_abi::syscall_nr::PORT_EVENT_CALLS	re-export
+libsys	use azos_abi::syscall_nr::PORT_EVENT_CALL_NOTICE	re-export
+libsys	use azos_abi::syscall_nr::PORT_EVENT_CODE_OFFSET	re-export
+libsys	use azos_abi::syscall_nr::PORT_EVENT_DOORBELL	re-export
+libsys	use azos_abi::syscall_nr::PORT_EVENT_IRQ	re-export
+libsys	use azos_abi::syscall_nr::PORT_EVENT_NO_SENDERS	re-export
+libsys	use azos_abi::syscall_nr::PORT_EVENT_PRESSURE	re-export
+libsys	use azos_abi::syscall_nr::PORT_EVENT_RING	re-export
+libsys	use azos_abi::syscall_nr::PORT_EVENT_SOURCE_GONE	re-export
+libsys	use azos_abi::syscall_nr::PORT_EVENT_TIMER	re-export
+libsys	use azos_abi::syscall_nr::PORT_SRC_CALLS	re-export
+libsys	use azos_abi::syscall_nr::PORT_SRC_DOORBELL	re-export
+libsys	use azos_abi::syscall_nr::PORT_SRC_ENDPOINT	re-export
+libsys	use azos_abi::syscall_nr::PORT_SRC_IRQ	re-export
+libsys	use azos_abi::syscall_nr::PORT_SRC_PRESSURE	re-export
+libsys	use azos_abi::syscall_nr::PORT_SRC_RING	re-export
+libsys	use azos_abi::syscall_nr::PORT_SRC_TIMER	re-export
+libsys	use azos_abi::syscall_nr::PortEventInfo	re-export
+libsys	use azos_abi::syscall_nr::QOS_BACKGROUND	re-export
+libsys	use azos_abi::syscall_nr::QOS_DEFAULT	re-export
+libsys	use azos_abi::syscall_nr::QOS_LATENCY	re-export
+libsys	use azos_abi::syscall_nr::QOS_THROUGHPUT	re-export
+libsys	use azos_abi::syscall_nr::READDIR_NAME_BYTES	re-export
+libsys	use azos_abi::syscall_nr::SCHEDCTL_CLASS_DL	re-export
+libsys	use azos_abi::syscall_nr::SCHEDCTL_CLASS_FAIR	re-export
+libsys	use azos_abi::syscall_nr::SCHEDCTL_CLASS_RT	re-export
+libsys	use azos_abi::syscall_nr::SCHEDCTL_HINT_QOS	re-export
+libsys	use azos_abi::syscall_nr::SUBREAPER_CLEAR	re-export
+libsys	use azos_abi::syscall_nr::SUBREAPER_GET	re-export
+libsys	use azos_abi::syscall_nr::SUBREAPER_SET	re-export
+libsys	use azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1	re-export
+libsys	use azos_abi::syscall_nr::TASKINFO_BYTES	re-export
+libsys	use azos_abi::syscall_nr::port_event_decode	re-export
+libsys	use azos_abi::time::ClockError	re-export
+libsys	use azos_abi::time::ClockId	re-export
+libsys	use azos_abi::time::ClockOffsets	re-export
+libsys	use azos_abi::time::ClockWords	re-export
+libsys	use azos_abi::time::clock_now_with	re-export
+libsys	use azos_abi::time::ticks_to_ns	re-export
+libsys	use azos_abi::trace as trace_abi	re-export
+libsys	use azos_abi::ushell::CONSOLE_WAIT_FOREVER	re-export
+libsys	use azos_abi::ushell::KILL_FORCE	re-export
+libsys	use azos_abi::ushell::KILL_REQUEST	re-export
+libsys	use azos_abi::ushell::KILL_SUBTREE	re-export
+libsys	use azos_abi::ushell::MOVE_CONSOLE	re-export
+libsys	use azos_abi::ushell::MOVE_F_OFFER	re-export
+libsys	use azos_abi::ushell::MOVE_KIND_ENDPOINT	re-export
+libsys	use azos_abi::ushell::MOVE_KIND_FD	re-export
+libsys	use azos_abi::ushell::Move	re-export
+libsys	use azos_abi::ushell::SPAWN_F_CONSOLE_IN	re-export
+libsys	use azos_abi::ushell::SPAWN_F_DIE_WITH_PARENT	re-export
+libsys	use azos_abi::ushell::SPAWN_REQ_VERSION	re-export
+libsys	use azos_abi::ushell::SpawnReq	re-export
+libsys	use azos_abi::ushell::StartupBlock	re-export
+libsys	use azos_abi::ushell::StartupFd	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_AES	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_ALL	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_ATOMICS	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_BTI	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_CRC32	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_MTE	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_MTE_SYNC	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_PAUTH	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_PMULL	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_PMU_CYCLES	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_PMU_INSTR	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_SHA2	re-export
+libsys	use azos_abi::vdso::HWCAP_A64_SVE	re-export
+libsys	use azos_abi::vdso::HWCAP_RV_ALL	re-export
+libsys	use azos_abi::vdso::HWCAP_RV_PMU_CYCLES	re-export
+libsys	use azos_abi::vdso::HWCAP_RV_PMU_INSTR	re-export
+libsys	use azos_abi::vdso::HWCAP_RV_V	re-export
+libsys	use azos_abi::vdso::HWCAP_RV_ZBB	re-export
+libsys	use azos_abi::vdso::HWCAP_RV_ZBC	re-export
+libsys	use azos_abi::vdso::HWCAP_RV_ZKNH	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_ADX	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_AES	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_ALL	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_AVX2	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_BMI1	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_BMI2	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_CET_IBT	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_CET_SHSTK	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_FMA	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_FSGSBASE	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_INVARIANT_TSC	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_MOVBE	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_PCLMULQDQ	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_PKU	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_PMU_CYCLES	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_PMU_FIXED	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_PMU_INSTR	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_POPCNT	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_RDRAND	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_RDSEED	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_SHA_NI	re-export
+libsys	use azos_abi::vdso::HWCAP_X86_SSE4_2	re-export
+libsys	use azos_bytepipe::End	re-export
+libsys	use azos_devif::*	re-export
+libsys	use azos_ktest::EARLY	re-export
+libsys	use azos_ktest::KTest	re-export
+libsys	use azos_ktest::LATE	re-export
+libsys	use azos_ktest::TestFn	re-export
+libsys	use azos_ktest::all	re-export
+libsys	use azos_libsys_macros::main	re-export
+libsys	use azos_libsys_macros::test	re-export
+libsys	use azos_rings::region::*	re-export
+libsys	use lock::Lock	re-export
+libsys	use lock::LockGuard	re-export
+libsys	use pure::*	re-export
+libsys	use rv32::*	re-export
+libsys	variant FdEntry::Closed	#0
+libsys	variant FdEntry::Console	#1
+libsys	variant FdEntry::Handle	#2 (u32)
+libsys	variant RingError::NoPage	#0
+libsys	variant RingError::Version	#1 (u32)
+libsys	variant SleepResult::Overrun	#1
+libsys	variant SleepResult::Refused	#2 (isize)
+libsys	variant SleepResult::Slept	#0
+idl	@status	report
+idl	const CAPS_MAX	usize=MSG_CAPS_MAX
+idl	const INLINE_WORDS_MAX	usize=MSG_WORDS_MAX
+idl	const OP_AT_MOST_ONCE	u8=2
+idl	const OP_IDEMPOTENT	u8=1
+idl	const OP_ONCE_ONLY	u8=4
+idl	const STATUS_OK	u64=0
+idl	iface Adc	id=0x4144_4320,level=1
+idl	iface Authority	id=0x4155_5448,level=1
+idl	iface Behavior	id=0x4245_4856,level=1
+idl	iface Block	id=0x424C_4B20,level=1
+idl	iface Buzzer	id=0x4255_5A5A,level=1,words=4
+idl	iface Can	id=0x4341_4E20,level=1
+idl	iface Clock	id=0x434C_434B,level=1
+idl	iface Compositor	id=0x434D_5053,level=1
+idl	iface Config	id=0x434E_4647,level=1
+idl	iface Decisions	id=0x4445_4349,level=1,words=8
+idl	iface DevicePower	id=0x4450_5752,level=1
+idl	iface Dir	id=0x4449_5220,level=1
+idl	iface Display	id=0x4449_5350,level=1
+idl	iface Entropy	id=0x454E_5452,level=2
+idl	iface Flight	id=0x464C_4754,level=1
+idl	iface Frame	id=0x4652_414D,level=1
+idl	iface Gpio	id=0x4750_494F,level=1,words=4
+idl	iface I2c	id=0x4932_4320,level=1
+idl	iface Infer	id=0x494E_4652,level=1
+idl	iface InferLog	id=0x4946_4C47,level=1
+idl	iface Input	id=0x494E_5054,level=1
+idl	iface Keys	id=0x4B45_5953,level=1
+idl	iface LinkKey	id=0x4C4B_4559,level=1
+idl	iface Login	id=0x4C4F_474E,level=1,words=8
+idl	iface MemCtl	id=0x4D43_544C,level=1
+idl	iface Motor	id=0x4D4F_5452,level=1,words=4
+idl	iface Names	id=0x4E41_4D45,level=1
+idl	iface Net	id=0x4E45_5420,level=1
+idl	iface Node	id=0x4E4F_4445,level=1
+idl	iface Ota	id=0x4F54_4155,level=1
+idl	iface Packages	id=0x504B_4753,level=2
+idl	iface Power	id=0x504F_5752,level=1
+idl	iface PowerAssert	id=0x5041_5352,level=1
+idl	iface PowerMon	id=0x504D_4F4E,level=1
+idl	iface Pwm	id=0x5057_4D20,level=1,words=4
+idl	iface Sensor	id=0x5345_4E53,level=1
+idl	iface Sound	id=0x534F_554E,level=1
+idl	iface Spi	id=0x5350_4920,level=1
+idl	iface Terminal	id=0x5445_524D,level=2,words=8
+idl	iface Uart	id=0x5541_5254,level=1
+idl	iface UsbClass	id=0x5553_4243,level=1
+idl	iface UsbDevice	id=0x5553_4244,level=1
+idl	iface Vcpu	id=0x564D_0002,level=1
+idl	iface Vm	id=0x564D_0001,level=1
+idl	iface VmCtl	id=0x564D_0003,level=1
+idl	iface Volume	id=0x564F_4C55,level=1
+idl	method Adc.rate	#[idempotent]fn rate(&self)->Out<u32>
+idl	method Adc.read	#[idempotent]fn read(&mut self)->Out<Reading>
+idl	method Adc.set_rate	#[idempotent]fn set_rate(&mut self,hz:u32)->Out<u32>
+idl	method Adc.start_batch	#[at_most_once]fn start_batch(&mut self,queue:Cap<SampleQueue>,count:u32)->Out<()>
+idl	method Adc.stop_batch	#[idempotent]fn stop_batch(&mut self)->Out<u32>
+idl	method Authority.frame	#[on_failure(escalate)]#[deadline_ns=5_000_000]#[budget_us=1_000]fn frame(&mut self,kind:u32,len:u32)->Out<()>
+idl	method Authority.put	#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn put(&mut self,offset:u32,words:[u64;PUT_WORDS])->Out<()>
+idl	method Behavior.disable	fn disable(&mut self,layer:u32)->Out<()>
+idl	method Behavior.enable	fn enable(&mut self,layer:u32)->Out<()>
+idl	method Behavior.status	#[idempotent]fn status(&self)->Out<u64>
+idl	method Block.sectors	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn sectors(&self)->Out<u64>
+idl	method Buzzer.alert	#[idempotent]fn alert(&mut self)->Out<()>
+idl	method Buzzer.beep	#[idempotent]fn beep(&mut self)->Out<()>
+idl	method Buzzer.off	#[idempotent]fn off(&mut self)->Out<()>
+idl	method Buzzer.on	#[idempotent]fn on(&mut self,freq_hz:u32)->Out<()>
+idl	method Buzzer.startup	#[idempotent]fn startup(&mut self)->Out<()>
+idl	method Buzzer.tone	#[idempotent]fn tone(&mut self,freq_hz:u32,ms:u32)->Out<()>
+idl	method Can.add_filter	#[at_most_once]fn add_filter(&mut self,id:u32,mask:u32)->Out<()>
+idl	method Can.clear_filters	#[idempotent]fn clear_filters(&mut self)->Out<()>
+idl	method Can.recover	#[idempotent]fn recover(&mut self)->Out<()>
+idl	method Can.recv	#[at_most_once]fn recv(&mut self)->Out<Frame>
+idl	method Can.send	#[once_only]#[on_failure(degrade)]#[deadline_ns=2_000_000]#[budget_us=100]fn send(&mut self,frame:Frame)->Out<()>
+idl	method Can.set_bitrate	#[idempotent]fn set_bitrate(&mut self,bps:u32)->Out<()>
+idl	method Can.state	#[idempotent]fn state(&self)->Out<u32>
+idl	method Clock.rtc_read	#[idempotent]fn rtc_read(&self)->Out<u64>
+idl	method Clock.rtc_set	fn rtc_set(&mut self,unix_secs:u64)->Out<()>
+idl	method Clock.sample	fn sample(&mut self,offset_ns:i64,delay_ns:u64,source:u32)->Out<u32>
+idl	method Clock.status	#[idempotent]fn status(&self)->Out<Status>
+idl	method Compositor.attach	#[at_most_once]#[on_failure(restart)]fn attach(&mut self,buffer:Lent<WindowBuffer>,shape:Shape)->Out<Attached>
+idl	method Compositor.detach	#[at_most_once]#[on_failure(restart)]fn detach(&mut self)->Out<()>
+idl	method Compositor.status	#[idempotent]#[on_failure(degrade)]fn status(&self)->Out<Status>
+idl	method Config.get	#[idempotent]fn get(&self,key:[u64;KEY_WORDS])->Out<[u64;VALUE_WORDS]>
+idl	method Config.set	fn set(&mut self,key:[u64;KEY_WORDS],value:[u64;VALUE_WORDS])->Out<()>
+idl	method Decisions.get	#[idempotent]fn get(&self,id:u64,part:u32)->[u64;REPLY_WORDS]
+idl	method Decisions.query	#[idempotent]fn query(&self,filter:[u64;2])->[u64;REPLY_WORDS]
+idl	method DevicePower.hold	#[at_most_once]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn hold(&mut self,ttl_ms:u32)->Out<u32>
+idl	method DevicePower.idle	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn idle(&mut self)->Out<()>
+idl	method DevicePower.release	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn release(&mut self,lease:u32)->Out<()>
+idl	method DevicePower.resume	#[idempotent]#[on_failure(degrade)]#[deadline_ns=20_000_000]#[budget_us=5_000]fn resume(&mut self)->Out<()>
+idl	method DevicePower.set_idle_timeout	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn set_idle_timeout(&mut self,ms:u32)->Out<()>
+idl	method DevicePower.state	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn state(&self)->Out<u32>
+idl	method DevicePower.stats	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn stats(&self,sel:u32)->Out<u64>
+idl	method DevicePower.suspend	#[idempotent]#[on_failure(degrade)]#[deadline_ns=20_000_000]#[budget_us=5_000]fn suspend(&mut self)->Out<()>
+idl	method Dir.mkdirat	#[op=NODE_MKDIRAT]#[at_most_once]fn mkdirat(&mut self,name:Extent)->Out<()>
+idl	method Dir.openat	#[op=NODE_OPENAT]#[at_most_once]fn openat(&mut self,name:Extent,flags:u32,floor:u32)->Out<Lent<OpenNode>>
+idl	method Dir.readdir	#[op=NODE_READDIR]#[idempotent]fn readdir(&mut self,name:Extent,floor:u32,index:u32,out:Extent)->Out<Entry>
+idl	method Dir.renameat	#[op=NODE_RENAMEAT]#[at_most_once]fn renameat(&mut self,from:Extent,to:Extent)->Out<()>
+idl	method Dir.statat	#[op=NODE_STATAT]#[idempotent]fn statat(&mut self,name:Extent,floor:u32,out:Extent)->Out<()>
+idl	method Dir.statfs	#[op=NODE_STATFS]#[idempotent]fn statfs(&mut self,name:Extent,floor:u32,out:Extent)->Out<()>
+idl	method Dir.truncateat	#[op=NODE_TRUNCATEAT]#[idempotent]fn truncateat(&mut self,name:Extent,len:u64)->Out<()>
+idl	method Dir.unlinkat	#[op=NODE_UNLINKAT]#[at_most_once]fn unlinkat(&mut self,name:Extent,flags:u32)->Out<()>
+idl	method Display.band	#[at_most_once]#[on_failure(degrade)]fn band(&mut self,id:u32,mem:Cap<SurfaceBand>)->Out<u32>
+idl	method Display.claim	#[idempotent]#[on_failure(degrade)]fn claim(&mut self)->Out<()>
+idl	method Display.connector	#[idempotent]#[on_failure(degrade)]fn connector(&self)->Out<ConnectorInfo>
+idl	method Display.destroy_surface	#[at_most_once]#[on_failure(degrade)]fn destroy_surface(&mut self,id:u32)->Out<()>
+idl	method Display.mode	#[idempotent]#[on_failure(degrade)]fn mode(&self,index:u32)->Out<Mode>
+idl	method Display.present	#[idempotent]#[on_failure(degrade)]#[deadline_ns=20_000_000]#[budget_us=10_000]fn present(&mut self,request:Present)->Out<u64>
+idl	method Display.release	#[idempotent]#[on_failure(degrade)]fn release(&mut self)->Out<()>
+idl	method Display.surface	#[at_most_once]#[on_failure(degrade)]fn surface(&mut self,stride:u32,format:u32)->Out<u32>
+idl	method Display.vsync	#[idempotent]#[on_failure(degrade)]fn vsync(&mut self,events:Cap<VsyncPort>,key:u64)->Out<()>
+idl	method Entropy.draw	fn draw(&mut self,words:u32)->Out<[u64;DRAW_WORDS]>
+idl	method Entropy.feed	fn feed(&mut self,words:[u64;FEED_WORDS],n:u32)->Out<()>
+idl	method Flight.arm	fn arm(&mut self)->Out<()>
+idl	method Flight.disarm	fn disarm(&mut self)->Out<()>
+idl	method Frame.buffer_bytes	#[idempotent]fn buffer_bytes(&self)->Out<u32>
+idl	method Frame.close	#[idempotent]fn close(&mut self)->Out<()>
+idl	method Frame.next	fn next(&mut self,buf:Cap<FrameBuf>)->Out<Meta>
+idl	method Gpio.read	#[idempotent]fn read(&self)->Out<u32>
+idl	method Gpio.set_dir	fn set_dir(&mut self,dir:u32)->Out<()>
+idl	method Gpio.write	fn write(&mut self,level:u32)->Out<()>
+idl	method I2c.detect	fn detect(&mut self)->Out<u32>
+idl	method I2c.read	fn read(&mut self,reg:u32,len:u32)->Out<Bytes>
+idl	method I2c.write	fn write(&mut self,data:Bytes)->Out<()>
+idl	method Infer.attach	#[once_only]#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn attach(&mut self,cmds:Cap<CmdQueue>,done:Cap<DoneQueue>,arena:Cap<Arena>)->Out<()>
+idl	method Infer.detach	#[idempotent]fn detach(&mut self)->Out<()>
+idl	method Infer.infer	#[at_most_once]#[on_failure(degrade)]#[deadline_ns=50_000_000]#[budget_us=500]fn infer(&mut self,model_ref:u64,input:Cap<Tensor>,output:Cap<Tensor>,energy_hint:u32)->Out<Done>
+idl	method InferLog.log	#[idempotent]fn log(&mut self)->Out<LogLease>
+idl	method Input.release	#[idempotent]fn release(&mut self)->Out<()>
+idl	method Input.status	#[idempotent]fn status(&self)->Out<Status>
+idl	method Input.take_focus	fn take_focus(&mut self)->Out<FocusLease>
+idl	method Input.trusted	#[idempotent]fn trusted(&mut self)->Out<TrustedLease>
+idl	method Keys.derive	fn derive(&mut self,parent:u32,label:[u64;NAME_WORDS],policy:Policy)->Out<u32>
+idl	method Keys.destroy	fn destroy(&mut self,key:u32)->Out<()>
+idl	method Keys.generate	fn generate(&mut self,name:[u64;NAME_WORDS],policy:Policy)->Out<u32>
+idl	method Keys.import	fn import(&mut self,policy:Policy,secret:[u64;BLOCK_WORDS])->Out<u32>
+idl	method Keys.login	fn login(&mut self,user:[u64;NAME_WORDS],credential:[u64;BLOCK_WORDS])->Out<u32>
+idl	method Keys.login_report	fn login_report(&mut self,admitted:u32,attempt:u32,reason:u32)->Out<()>
+idl	method Keys.public	fn public(&mut self,key:u32)->Out<[u64;BLOCK_WORDS]>
+idl	method Keys.seal	fn seal(&mut self,key:u32,data:[u64;BLOCK_WORDS])->Out<[u64;SEALED_WORDS]>
+idl	method Keys.sign	fn sign(&mut self,key:u32,buf:Cap<KeyBuf>,len:u32)->Out<u32>
+idl	method Keys.unseal	fn unseal(&mut self,key:u32,sealed:[u64;SEALED_WORDS])->Out<[u64;BLOCK_WORDS]>
+idl	method Keys.unwrap	fn unwrap(&mut self,key:u32,sealed:[u64;SEALED_WORDS])->Out<u32>
+idl	method Keys.wrap	fn wrap(&mut self,key:u32,target:u32)->Out<[u64;SEALED_WORDS]>
+idl	method LinkKey.companion_pk	fn companion_pk(&mut self)->Out<[u64;KEY_WORDS]>
+idl	method LinkKey.companion_static_pk	fn companion_static_pk(&mut self)->Out<[u64;KEY_WORDS]>
+idl	method LinkKey.kernel_static	fn kernel_static(&mut self)->Out<[u64;KEY_WORDS]>
+idl	method LinkKey.node_key	fn node_key(&mut self)->Out<[u64;KEY_WORDS]>
+idl	method Login.end	fn end(&mut self)->u32
+idl	method Login.login	fn login(&mut self,user:[u64;NAME_WORDS],credential:[u64;CREDENTIAL_WORDS])->u32
+idl	method Login.state	#[idempotent]fn state(&self)->u32
+idl	method MemCtl.set_nonvolatile	#[idempotent]fn set_nonvolatile(&mut self,mem:Cap<VolatileMem>)->Out<bool>
+idl	method MemCtl.set_volatile	#[idempotent]fn set_volatile(&mut self,mem:Cap<VolatileMem>)->Out<bool>
+idl	method Motor.angle	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn angle(&self)->Out<i64>
+idl	method Motor.command	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn command(&mut self,left:i32,right:i32)->Out<()>
+idl	method Motor.direction	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn direction(&mut self,dir:u32)->Out<()>
+idl	method Motor.drive	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn drive(&mut self,dir:u32,pct:u32)->Out<()>
+idl	method Motor.dry_drive	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn dry_drive(&self,dir:u32,pct:u32)->Out<[u64;2]>
+idl	method Motor.estop	#[on_failure(escalate)]#[deadline_ns=5_000_000]#[budget_us=1_000]fn estop(&mut self)->Out<()>
+idl	method Motor.hold_drive	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn hold_drive(&mut self,dir:u32,pct:u32)->Out<u64>
+idl	method Motor.pid_enable	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn pid_enable(&mut self,on:bool)->Out<()>
+idl	method Motor.pid_enabled	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn pid_enabled(&self)->Out<bool>
+idl	method Motor.pid_gains	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn pid_gains(&mut self,kp:i32,ki:i32,kd:i32)->Out<()>
+idl	method Motor.pid_reset	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn pid_reset(&mut self)->Out<()>
+idl	method Motor.pid_target	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn pid_target(&mut self,left:i32,right:i32)->Out<()>
+idl	method Motor.pid_tick	#[on_failure(safe_state)]#[deadline_ns=5_000_000]#[budget_us=500]fn pid_tick(&mut self,ticks_left:i64,ticks_right:i64,now:u64)->Out<[i32;2]>
+idl	method Motor.spec_end	#[on_failure(safe_state)]#[deadline_ns=70_000_000]#[budget_us=6_500]fn spec_end(&mut self,commit:bool)->Out<[u64;2]>
+idl	method Motor.speed	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn speed(&mut self,pct:u32)->Out<()>
+idl	method Names.lookup	fn lookup(&mut self,name:PackedName)->Lent<Endpoint>
+idl	method Names.who_serves	#[idempotent]fn who_serves(&mut self,name:PackedName)->PackedName
+idl	method Net.ntp_status	#[idempotent]fn ntp_status(&self)->Out<NtpStatus>
+idl	method Net.resolve	#[idempotent]fn resolve(&self,query:Query)->Out<Address>
+idl	method Node.fsync	#[op=NODE_FSYNC]#[idempotent]fn fsync(&mut self)->Out<()>
+idl	method Node.read	#[op=NODE_READ]#[at_most_once]fn read(&mut self,buf:Extent)->Out<ReadDone>
+idl	method Node.seek	#[op=NODE_SEEK]#[at_most_once]fn seek(&mut self,offset:i64,whence:u32)->Out<u64>
+idl	method Node.write	#[op=NODE_WRITE]#[at_most_once]fn write(&mut self,buf:Extent)->Out<u32>
+idl	method Ota.rollback	fn rollback(&mut self)->Out<u32>
+idl	method Ota.status	#[idempotent]fn status(&self)->Out<u64>
+idl	method Ota.switch	fn switch(&mut self)->Out<u32>
+idl	method Packages.admit	fn admit(&mut self,pkg:Cap<PkgMem>,len:u32)->[u64;4]
+idl	method Packages.fetch	#[once_only]#[on_failure(degrade)]fn fetch(&mut self)->[u64;4]
+idl	method Packages.fetch_update	#[once_only]#[on_failure(degrade)]fn fetch_update(&mut self)->[u64;4]
+idl	method Packages.install	#[once_only]#[on_failure(degrade)]fn install(&mut self,pkg:Cap<PkgMem>,len:u32)->[u64;4]
+idl	method Packages.installed	#[idempotent]fn installed(&mut self,index:u32)->[u64;4]
+idl	method Packages.outdated	#[idempotent]fn outdated(&mut self,index:u32,part:u32)->[u64;4]
+idl	method Packages.refresh	#[once_only]#[on_failure(degrade)]fn refresh(&mut self)->[u64;4]
+idl	method Packages.remove	#[once_only]#[on_failure(degrade)]fn remove(&mut self,id:[u64;4])->[u64;4]
+idl	method Packages.update	#[once_only]#[on_failure(degrade)]fn update(&mut self,bundle:Cap<PkgMem>,len:u32)->[u64;4]
+idl	method Packages.upgrade	#[once_only]#[on_failure(degrade)]fn upgrade(&mut self,name:[u64;4])->[u64;4]
+idl	method Power.cpu_online	#[on_failure(degrade)]#[budget_us=1_000]fn cpu_online(&mut self,cpu:u32,on:u32)->Out<u32>
+idl	method Power.reboot	#[once_only]#[on_failure(escalate)]#[budget_us=1_000]fn reboot(&mut self)->Out<()>
+idl	method Power.report_battery	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn report_battery(&mut self,soc_pct:u32,level:u32)->Out<u32>
+idl	method Power.sched_hz	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn sched_hz(&self)->Out<u64>
+idl	method Power.set_governor	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_governor(&mut self,gov:u32)->Out<u32>
+idl	method Power.set_headroom	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_headroom(&mut self,pct:u32)->Out<u32>
+idl	method Power.set_idle_depth	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_idle_depth(&mut self,depth:u32)->Out<u32>
+idl	method Power.set_opp_range	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_opp_range(&mut self,domain:u32,min:u32,max:u32)->Out<u32>
+idl	method Power.set_parked	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_parked(&mut self,mask:u64)->Out<u32>
+idl	method Power.set_power_cap	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_power_cap(&mut self,domain:u32,mw:u32)->Out<u32>
+idl	method Power.set_qos_domains	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_qos_domains(&mut self,class:u32,domains:u32)->Out<u32>
+idl	method Power.set_rate_limit	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_rate_limit(&mut self,us:u32)->Out<u32>
+idl	method Power.set_sched_hz	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_sched_hz(&mut self,hz:u64)->Out<()>
+idl	method Power.shutdown	#[once_only]#[on_failure(escalate)]#[budget_us=1_000]fn shutdown(&mut self)->Out<()>
+idl	method Power.state	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn state(&self,sel:u32)->Out<u64>
+idl	method Power.stats	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn stats(&self,sel:u32)->Out<u64>
+idl	method Power.suspend	#[on_failure(degrade)]#[budget_us=1_000]fn suspend(&mut self)->Out<u32>
+idl	method Power.sync	#[idempotent]#[on_failure(degrade)]#[budget_us=1_000]fn sync(&mut self)->Out<u32>
+idl	method PowerAssert.hold	#[at_most_once]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn hold(&mut self,reason:u32,ttl_ms:u32)->Out<u32>
+idl	method PowerAssert.release	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn release(&mut self,id:u32)->Out<()>
+idl	method PowerAssert.stats	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn stats(&self,sel:u32)->Out<u64>
+idl	method PowerMon.read	#[idempotent]fn read(&mut self)->Out<Sample>
+idl	method PowerMon.stats	#[idempotent]fn stats(&mut self)->Out<PowerStats>
+idl	method Pwm.disable	fn disable(&mut self)->Out<()>
+idl	method Pwm.enable	fn enable(&mut self)->Out<()>
+idl	method Pwm.set_duty	fn set_duty(&mut self,ns:u32)->Out<()>
+idl	method Pwm.set_duty_pct	fn set_duty_pct(&mut self,pct:u32)->Out<()>
+idl	method Pwm.set_period	fn set_period(&mut self,ns:u32)->Out<()>
+idl	method Sensor.bind_vdso	fn bind_vdso(&mut self)->Out<bool>
+idl	method Sensor.read	#[idempotent]fn read(&self)->Out<Sample>
+idl	method Sound.close	#[idempotent]fn close(&mut self)->Out<()>
+idl	method Sound.drain	#[idempotent]fn drain(&mut self)->Out<()>
+idl	method Sound.info	#[idempotent]fn info(&self)->Out<Info>
+idl	method Sound.open	#[once_only]#[on_failure(degrade)]#[deadline_ns=20_000_000]#[budget_us=500]fn open(&mut self,params:Params,ready:Lent<ReadyQueue>,done:Lent<DoneQueue>,arena:Lent<Arena>,on_behalf:u64,)->Out<Opened>
+idl	method Sound.start	#[idempotent]fn start(&mut self)->Out<()>
+idl	method Sound.status	#[idempotent]fn status(&self)->Out<Status>
+idl	method Sound.stop	#[idempotent]#[deadline_ns=2_000_000]#[budget_us=100]fn stop(&mut self)->Out<()>
+idl	method Spi.hold_cs	#[idempotent]fn hold_cs(&mut self,hold:bool)->Out<()>
+idl	method Spi.read	#[once_only]#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=500]fn read(&mut self,reg:u32,len:u32)->Out<Bytes>
+idl	method Spi.set_mode	#[idempotent]fn set_mode(&mut self,mode:u32)->Out<()>
+idl	method Spi.set_speed	#[idempotent]fn set_speed(&mut self,hz:u32)->Out<()>
+idl	method Spi.transfer	#[once_only]#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=500]fn transfer(&mut self,data:Bytes)->Out<Bytes>
+idl	method Spi.write	#[once_only]#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=500]fn write(&mut self,data:Bytes)->Out<()>
+idl	method Terminal.begin_line	fn begin_line(&mut self)
+idl	method Terminal.hangup	fn hangup(&mut self,status:i32)
+idl	method Terminal.history	#[idempotent]fn history(&self,back:u32,off:u32)->[u64;1+CHUNK_WORDS]
+idl	method Terminal.lend_job	fn lend_job(&mut self,job:u32)->Lent<JobTerminal>
+idl	method Terminal.line_chunk	#[idempotent]fn line_chunk(&self,off:u32)->[u64;1+CHUNK_WORDS]
+idl	method Terminal.read_event	fn read_event(&mut self,timeout_ms:u32)->[u64;1+CHUNK_WORDS]
+idl	method Terminal.redraw	fn redraw(&mut self)
+idl	method Terminal.set_echo	fn set_echo(&mut self,on:bool)
+idl	method Terminal.set_foreground	fn set_foreground(&mut self,job:u32)
+idl	method Terminal.set_mode	fn set_mode(&mut self,raw:bool)
+idl	method Terminal.set_prompt	fn set_prompt(&mut self,len:u32,text:[u64;PROMPT_WORDS])
+idl	method Terminal.set_size	fn set_size(&mut self,cols:u16,rows:u16)
+idl	method Terminal.size	#[idempotent]fn size(&self)->u32
+idl	method Uart.attach	#[once_only]#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn attach(&mut self,rx:Cap<RxQueue>,tx:Cap<TxQueue>)->Out<()>
+idl	method Uart.configure	#[idempotent]fn configure(&mut self,baud:u32,data_bits:u32,parity:u32,stop_bits:u32)->Out<()>
+idl	method Uart.detach	#[idempotent]fn detach(&mut self)->Out<()>
+idl	method Uart.status	#[idempotent]fn status(&self)->Out<Status>
+idl	method UsbClass.attach	fn attach(&mut self,claim:u64,vid_pid:u32,triple:u32,speed_port:u32)->Out<u32>
+idl	method UsbClass.detach	fn detach(&mut self,claim:u64)->Out<u32>
+idl	method UsbDevice.endpoint	#[idempotent]fn endpoint(&self,index:u32)->Out<u64>
+idl	method UsbDevice.info	#[idempotent]fn info(&self,what:u32)->Out<u64>
+idl	method UsbDevice.misbehaved	fn misbehaved(&mut self)->Out<u32>
+idl	method UsbDevice.pipe_close	fn pipe_close(&mut self,pipe:u32)->Out<u32>
+idl	method UsbDevice.pipe_open	fn pipe_open(&mut self,ep:u32)->Out<u32>
+idl	method Vcpu.inject	fn inject(&mut self,irq:u32)->Out<()>
+idl	method Vcpu.inject_msi	fn inject_msi(&mut self,id:u32)->Out<()>
+idl	method Vcpu.kick	fn kick(&mut self)->Out<()>
+idl	method Vcpu.pause	fn pause(&mut self)->Out<()>
+idl	method Vcpu.pending	#[idempotent]fn pending(&self)->Out<u64>
+idl	method Vcpu.resume	fn resume(&mut self)->Out<()>
+idl	method Vcpu.set_affinity	fn set_affinity(&mut self,mask:u64)->Out<u64>
+idl	method Vcpu.start	fn start(&mut self,pc:u64,arg:u64)->Out<()>
+idl	method Vcpu.state	#[idempotent]fn state(&self)->Out<u64>
+idl	method Vcpu.stop	fn stop(&mut self)->Out<()>
+idl	method Vm.config	#[idempotent]fn config(&self)->Out<[u64;5]>
+idl	method Vm.create	fn create(&mut self)->Out<()>
+idl	method Vm.destroy	fn destroy(&mut self)->Out<()>
+idl	method Vm.net	fn net(&mut self,ring:Cap<NicRing>)->Out<()>
+idl	method Vm.ram	fn ram(&mut self,mem:Cap<GuestRam>,gpa:u64)->Out<()>
+idl	method Vm.state	#[idempotent]fn state(&self)->Out<u32>
+idl	method Vm.traps	fn traps(&mut self,page:Cap<TrapPage>,events:Cap<EventPort>,key:u64)->Out<()>
+idl	method Vm.window	fn window(&mut self,space:u32,base:u64,len:u64,device:u32)->Out<()>
+idl	method VmCtl.console	fn console(&mut self,id:u32)->Out<ConsoleLease>
+idl	method VmCtl.create	fn create(&mut self,row:u32,cpus:u32,mem_mib:u32,image:ImageName)->Out<Receipt>
+idl	method VmCtl.list	#[idempotent]fn list(&self,index:u32)->Out<Info>
+idl	method VmCtl.pause	fn pause(&mut self,id:u32)->Out<Receipt>
+idl	method VmCtl.resume	fn resume(&mut self,id:u32)->Out<Receipt>
+idl	method VmCtl.start	fn start(&mut self,id:u32)->Out<Receipt>
+idl	method VmCtl.stop	fn stop(&mut self,id:u32)->Out<Receipt>
+idl	method Volume.check	#[idempotent]fn check(&mut self,scrub:bool)->Out<Report>
+records	@status	report
+records	const record::CLOCK_TIMEBASE	u8=0
+records	const record::ENV_BYTES	usize=32
+records	const record::FLAG_CLOCK_UNCALIBRATED	u8=0x80
+records	const record::HDR_BYTES	usize=192
+records	const record::MAGIC	u32=u32::from_le_bytes(*b"REC1")
+records	const record::MAX_RINGS	usize=8
+records	const record::REPLAY_PAYLOAD_MAX	usize=512
+records	const record::RING_HDR_BYTES	usize=64
+records	const record::SOURCE_DECISION	u8=2
+records	const record::SOURCE_KLOG	u8=1
+records	const record::SOURCE_SECURITY	u8=4
+records	const record::SOURCE_TELEMETRY	u8=3
+records	const record::VERSION	u32=1
+records	const records::DECISIONS	bool=azos_limits::DECISION_RECORDS_DEV
+records	const records::DECISION_ENTRIES	usize=(azos_limits::DECISION_RECORDS_ENTRIES as usize).next_power_of_two()
+records	const records::DECISION_PAYLOAD	usize=32
+records	const records::EARLY_RINGS	&[RingSpec]=EARLY_L.0.split_at(EARLY_L.1).0
+records	const records::KLOG	bool=azos_limits::KLOG
+records	const records::KLOG_PAYLOAD	usize=288
+records	const records::REGION_BYTES	usize=rec::region_bytes(RINGS)
+records	const records::RINGS	&[RingSpec]=FULL_L.0.split_at(FULL_L.1).0
+records	const records::SECURITY	bool=azos_limits::SEC_LOG&&KLOG
+records	const records::SECURITY_ENTRIES	usize=azos_limits::SEC_LOG_ENTRIES as usize
+records	const records::SECURITY_PAYLOAD	usize=azos_seclog::PAYLOAD
+records	const records::TELEMETRY_ENTRIES	usize=azos_limits::TELEMETRY_RING_ENTRIES as usize
+records	const records::TELEMETRY_PAYLOAD	usize=24
+records	field record::Envelope.clock	#2 u8
+records	field record::Envelope.cpu	#6 u8
+records	field record::Envelope.flags	#7 u8
+records	field record::Envelope.kind	#4 u16
+records	field record::Envelope.len	#5 u16
+records	field record::Envelope.seq	#0 u64
+records	field record::Envelope.source	#3 u8
+records	field record::Envelope.ts	#1 u64
+records	field record::RingSpec.entries	#2 u32
+records	field record::RingSpec.slot_bytes	#1 u32
+records	field record::RingSpec.source	#0 u8
+records	struct record::Envelope	repr(Rust) fields=8
+records	struct record::RingSpec	repr(Rust) fields=3
+seclog	@status	report
+seclog	body canon	1f8313543bceca24
+seclog	const Anchor::LEN	usize=56
+seclog	const CANON_MAX	usize=CANON_HDR+PAYLOAD
+seclog	const CLASSES	usize=13
+seclog	const Event::LEN	usize=52
+seclog	const FLAG_DIVERGED	u8=2
+seclog	const FLAG_HARDWARE	u8=1
+seclog	const FLAG_UNDELETABLE	u8=4
+seclog	const HASH	usize=32
+seclog	const Held::LEN	usize=4*CLASSES+8*Self::SUBJECTS
+seclog	const Held::SUBJECTS	usize=4
+seclog	const Loss::LEN	usize=16+4*CLASSES+1
+seclog	const MSG_MAX	usize=3+6*21+2*PAYLOAD+1+64
+seclog	const PAYLOAD	usize=208
+seclog	const Seal::LEN	usize=208
+seclog	const VERSION	u8=5
+seclog	const kind::ANCHOR	u16=2
+seclog	const kind::EVENT	u16=1
+seclog	const kind::HELD	u16=5
+seclog	const kind::LOSS	u16=4
+seclog	const kind::SEAL	u16=3
+seclog	const kind::SINK_LOSS	u16=6
+seclog	enum Backend	repr(u8)
+seclog	enum Class	repr(u8)
+seclog	enum Reason	repr(u8)
+seclog	field Anchor.backend	#0 Backend
+seclog	field Anchor.counter	#4 u64
+seclog	field Anchor.flags	#1 u8
+seclog	field Anchor.nonce	#3 u64
+seclog	field Anchor.reason	#2 Reason
+seclog	field Anchor.value	#5 Hash
+seclog	field Event.class	#4 Class
+seclog	field Event.id	#0 u64
+seclog	field Event.image_hash_prefix	#6 u64
+seclog	field Event.n	#5 [u64;3]
+seclog	field Event.rule	#2 u8
+seclog	field Event.subject	#1 u32
+seclog	field Event.topology_row_id	#7 u32
+seclog	field Event.verdict	#3 u8
+seclog	field Held.by_class	#0 [u32;CLASSES]
+seclog	field Held.subjects	#1 [(u32,u32);Held::SUBJECTS]
+seclog	field Loss.by_class	#2 [u32;CLASSES]
+seclog	field Loss.count	#1 u64
+seclog	field Loss.first	#0 u64
+seclog	field Loss.sink_alive	#3 bool
+seclog	field Seal.anchor	#7 Hash
+seclog	field Seal.backend	#0 Backend
+seclog	field Seal.boot_anchor	#9 Hash
+seclog	field Seal.count	#2 u32
+seclog	field Seal.counter	#4 u64
+seclog	field Seal.flags	#1 u8
+seclog	field Seal.head	#6 Hash
+seclog	field Seal.nonce	#5 u64
+seclog	field Seal.prev	#8 Hash
+seclog	field Seal.sink_digest	#12 Hash
+seclog	field Seal.sink_lost	#10 u64
+seclog	field Seal.sink_start	#11 u64
+seclog	field Seal.through	#3 u64
+seclog	struct Anchor	repr(Rust) fields=6
+seclog	struct Event	repr(Rust) fields=8
+seclog	struct Held	repr(Rust) fields=2
+seclog	struct Loss	repr(Rust) fields=4
+seclog	struct Seal	repr(Rust) fields=13
+seclog	tag azos/seclog/v5	domain
+seclog	variant Backend::Forward	=1
+seclog	variant Backend::TpmNv	=2
+seclog	variant Class::Camera	=2
+seclog	variant Class::CapDenial	=5
+seclog	variant Class::Egress	=4
+seclog	variant Class::Hardening	=12
+seclog	variant Class::ImageLoad	=6
+seclog	variant Class::Limited	=11
+seclog	variant Class::Login	=9
+seclog	variant Class::Microphone	=1
+seclog	variant Class::Update	=7
+seclog	variant Class::Usb	=10
+seclog	variant Reason::Configured	=1
+seclog	variant Reason::Hardware	=0
+seclog	variant Reason::IndexUnusable	=3
+seclog	variant Reason::NoTpm	=2
+seclog	variant Reason::ReadFailed	=4
+decision	@status	report
+decision	align ProvenanceRecord	8
+decision	const COMPACT_BASE_CODE	u8=0x1B
+decision	const COMPACT_BYTES	usize=20
+decision	const COMPACT_EXT_CODE	u8=0x1C
+decision	const COMPACT_PARTS_MAX	usize=5
+decision	const COMPACT_VERSION	u8=2
+decision	const OFF_CAP_SLOT	usize=16
+decision	const OFF_CLOCK	usize=96
+decision	const OFF_IMAGE	usize=56
+decision	const OFF_N	usize=72
+decision	const OFF_NODE	usize=52
+decision	const OFF_PARENT_CAP	usize=32
+decision	const OFF_RULE	usize=0
+decision	const OFF_SEQ	usize=8
+decision	const OFF_SESSION	usize=64
+decision	const OFF_SUBJECT	usize=4
+decision	const OFF_TOPOLOGY_ROW	usize=48
+decision	const OFF_VERDICT	usize=1
+decision	const SIZE	usize=104
+decision	const WORDS	usize=13
+decision	field Compact.len	#0 usize
+decision	field Compact.parts	#1 [[u8;COMPACT_BYTES];COMPACT_PARTS_MAX]
+decision	field ProvenanceRecord.cap_slot	#4 [u64;2]
+decision	field ProvenanceRecord.clock_ns	#11 u64
+decision	field ProvenanceRecord.image_hash_prefix	#8 u64
+decision	field ProvenanceRecord.n	#10 [u64;3]
+decision	field ProvenanceRecord.node_id	#7 u32
+decision	field ProvenanceRecord.parent_cap	#5 [u64;2]
+decision	field ProvenanceRecord.rule	#0 u8
+decision	field ProvenanceRecord.seq	#3 u64
+decision	field ProvenanceRecord.session_id	#9 u64
+decision	field ProvenanceRecord.subject	#2 u32
+decision	field ProvenanceRecord.topology_row_id	#6 u32
+decision	field ProvenanceRecord.verdict	#1 u8
+decision	offset ProvenanceRecord.cap_slot	OFF_CAP_SLOT
+decision	offset ProvenanceRecord.clock_ns	OFF_CLOCK
+decision	offset ProvenanceRecord.image_hash_prefix	OFF_IMAGE
+decision	offset ProvenanceRecord.n	OFF_N
+decision	offset ProvenanceRecord.parent_cap	OFF_PARENT_CAP
+decision	offset ProvenanceRecord.seq	OFF_SEQ
+decision	offset ProvenanceRecord.topology_row_id	OFF_TOPOLOGY_ROW
+decision	size ProvenanceRecord	SIZE
+decision	struct Compact	repr(Rust) fields=2
+decision	struct ProvenanceRecord	repr(C) fields=12
+rpc	@status	frozen
+rpc	body get_data	bb6155471295eb6e
+rpc	body get_desc	9f3fea7a3dabeea6
+rpc	body get_header	a91aef46e2557be8
+rpc	body get_token	1ce1e80a9f438b41
+rpc	body put_desc	655e035f3ed641e6
+rpc	body put_header	cdf35f2bf1ad68cc
+rpc	body put_token	335808e1c8b13202
+rpc	const ASM_SLOTS	usize=2
+rpc	const CAVEATS_MAX	usize=4
+rpc	const FRAGS_MAX	usize=MSG_CAP.div_ceil(FRAG_BODY)
+rpc	const FRAG_BODY	usize=FRAME_MAX-HEADER_BYTES-TAG_BYTES
+rpc	const FRAME_MAX	usize=1200
+rpc	const HEADER_BYTES	usize=48
+rpc	const HELLO_MAX	usize=160
+rpc	const MAGIC	u16=0x5A52
+rpc	const MSG_CAP	usize=16*1024+1024
+rpc	const SIG_BYTES	usize=32
+rpc	const TAG_BYTES	usize=16
+rpc	const TOKEN_MAX	usize=10+CAVEATS_MAX*9+SIG_BYTES
+rpc	const VERSION	u8=2
+rpc	const cav::DECLASSIFY	u8=6
+rpc	const cav::EXPIRY	u8=1
+rpc	const cav::NODE	u8=3
+rpc	const cav::OP_MASK	u8=4
+rpc	const cav::QUOTA	u8=2
+rpc	const cav::RECEIPT	u8=5
+rpc	enum Kind	repr(u8)
+rpc	enum TokenError	repr(Rust)
+rpc	field Caveat.arg	#1 u64
+rpc	field Caveat.kind	#0 u8
+rpc	field Header.clock	#6 u32
+rpc	field Header.ctr	#9 u64
+rpc	field Header.epoch	#5 u32
+rpc	field Header.frag_cnt	#8 u16
+rpc	field Header.frag_idx	#7 u16
+rpc	field Header.kind	#0 Kind
+rpc	field Header.node	#4 u32
+rpc	field Header.remaining_ns	#3 u64
+rpc	field Header.seq	#2 u64
+rpc	field Header.session	#1 u32
+rpc	field Token.iface	#1 u32
+rpc	field Token.issuer	#0 u32
+rpc	field Token.list	#3 [Caveat;CAVEATS_MAX]
+rpc	field Token.n	#2 u8
+rpc	field Token.sig	#4 [u8;SIG_BYTES]
+rpc	struct Caveat	repr(Rust) fields=2
+rpc	struct Header	repr(Rust) fields=10
+rpc	struct Token	repr(Rust) fields=5
+rpc	tag azos-rpc session mac key v1	domain
+rpc	tag azos-rpc warrant/1	domain
+rpc	tag azos-rpc/2	domain
+rpc	variant Kind::Bye	=7
+rpc	variant Kind::Hello	=1
+rpc	variant Kind::HelloAck	=2
+rpc	variant Kind::Ping	=5
+rpc	variant Kind::Pong	=6
+rpc	variant Kind::Rep	=4
+rpc	variant Kind::Req	=3
+rpc	variant Kind::Revoke	=8
+rpc	variant Kind::RevokeAck	=9
+rpc	variant TokenError::Full	#0
+rpc	variant TokenError::UnknownKind	#1
+estop	@status	report
+pkg	@status	report
+pkg	const idx::BANK_SECTORS_MAX	usize=2
+pkg	const idx::BODY_FORMAT	u32=1
+pkg	const idx::BODY_MAX	usize=64+MAX_ENTRIES*ENTRY_MAX
+pkg	const idx::DOMAIN	[u8;12]=*b"azos-idx-v1\0"
+pkg	const idx::ENTRY_LEN	usize=36
+pkg	const idx::ENTRY_MAX	usize=256
+pkg	const idx::FILE_MAX	usize=HEADER_LEN+KEY_LEN_MAX+SIG_LEN_MAX+BODY_MAX
+pkg	const idx::FORMAT	u16=1
+pkg	const idx::HEADER_LEN	usize=16
+pkg	const idx::MAGIC	[u8;4]=*b"AZIX"
+pkg	const idx::MAX_ENTRIES	usize=azos_limits::PKG_INDEX_MAX_ENTRIES as usize
+pkg	const idx::MESSAGE_LEN	usize=DOMAIN.len()+2+32
+pkg	const idx::NAME_FILE_MAX	usize=32
+pkg	const idx::SECTOR_ENTRIES	usize=(SECTOR-HEAD-BANK_DIGEST-TAG)/ENTRY_LEN
+pkg	const pkg::DOMAIN	[u8;12]=*b"azos-pkg-v1\0"
+pkg	const pkg::FORMAT	u16=1
+pkg	const pkg::HEADER_LEN	usize=24
+pkg	const pkg::MAGIC	[u8;4]=*b"AZPK"
+pkg	const pkg::MESSAGE_LEN	usize=DOMAIN.len()+2+32+32
+pkg	enum idx::Availability	repr(Rust)
+pkg	enum idx::Floor	repr(Rust)
+pkg	enum idx::Floors	repr(Rust)
+pkg	enum idx::IndexWhy	repr(Rust)
+pkg	enum idx::MarkErr	repr(Rust)
+pkg	enum idx::MarkEvent	repr(u64)
+pkg	enum idx::UpgradeWhy	repr(Rust)
+pkg	enum idx::VersionError	repr(Rust)
+pkg	enum pkg::ParseError	repr(Rust)
+pkg	tag azos-idx-v1\0	domain
+pkg	tag azos-pkg-v1\0	domain
+pkg	variant idx::Availability::Ahead	#4 (Version)
+pkg	variant idx::Availability::Behind	#3 (Version)
+pkg	variant idx::Availability::Current	#2
+pkg	variant idx::Availability::NotListed	#0
+pkg	variant idx::Availability::OtherSigner	#1
+pkg	variant idx::Availability::Unordered	#5
+pkg	variant idx::Floor::Below	#2 (Version)
+pkg	variant idx::Floor::Met	#1 (Version)
+pkg	variant idx::Floor::NoFloor	#0
+pkg	variant idx::Floor::Unordered	#3 (Version)
+pkg	variant idx::Floors::Known	#0 (Index<'p,'a>)
+pkg	variant idx::Floors::None	#2
+pkg	variant idx::Floors::Remembered	#1
+pkg	variant idx::IndexWhy::Algorithm	#4
+pkg	variant idx::IndexWhy::BodyFormat	#14
+pkg	variant idx::IndexWhy::Diverged	#16
+pkg	variant idx::IndexWhy::Format	#2
+pkg	variant idx::IndexWhy::Length	#3
+pkg	variant idx::IndexWhy::Magic	#1
+pkg	variant idx::IndexWhy::Missing	#12
+pkg	variant idx::IndexWhy::Repeated	#10
+pkg	variant idx::IndexWhy::Short	=1
+pkg	variant idx::IndexWhy::Signature	#6
+pkg	variant idx::IndexWhy::SlotTaken	#17
+pkg	variant idx::IndexWhy::Stale	#15
+pkg	variant idx::IndexWhy::Syntax	#8
+pkg	variant idx::IndexWhy::Text	#7
+pkg	variant idx::IndexWhy::TooMany	#13
+pkg	variant idx::IndexWhy::Unknown	#9
+pkg	variant idx::IndexWhy::UnknownSigner	#5
+pkg	variant idx::IndexWhy::Value	#11
+pkg	variant idx::MarkErr::Full	#0
+pkg	variant idx::MarkErr::NoStore	#2
+pkg	variant idx::MarkErr::Unreadable	#3
+pkg	variant idx::MarkErr::Write	#1
+pkg	variant idx::MarkEvent::BankIgnored	=5
+pkg	variant idx::MarkEvent::Judged	=0
+pkg	variant idx::MarkEvent::Lost	=2
+pkg	variant idx::MarkEvent::NotRemembered	=1
+pkg	variant idx::MarkEvent::OverQuota	=3
+pkg	variant idx::MarkEvent::Rebuilt	=6
+pkg	variant idx::MarkEvent::Recovered	=7
+pkg	variant idx::MarkEvent::Unreadable	=4
+pkg	variant idx::UpgradeWhy::BelowFloor	#10
+pkg	variant idx::UpgradeWhy::Downgrade	#9
+pkg	variant idx::UpgradeWhy::IdMismatch	#6
+pkg	variant idx::UpgradeWhy::NameMismatch	#5
+pkg	variant idx::UpgradeWhy::NotInstalled	=1
+pkg	variant idx::UpgradeWhy::NotListed	#1
+pkg	variant idx::UpgradeWhy::NotNewer	#4
+pkg	variant idx::UpgradeWhy::OtherSigner	#2
+pkg	variant idx::UpgradeWhy::Pending	#11
+pkg	variant idx::UpgradeWhy::SignerChanged	#8
+pkg	variant idx::UpgradeWhy::Unordered	#3
+pkg	variant idx::UpgradeWhy::VersionMismatch	#7
+pkg	variant idx::VersionError::Component	#0
+pkg	variant idx::VersionError::TooMany	#1
+pkg	variant pkg::ParseError::Format	#2 (u16)
+pkg	variant pkg::ParseError::Length	#3
+pkg	variant pkg::ParseError::Magic	#1
+pkg	variant pkg::ParseError::Short	#0
+image	@status	report
+image	const DELTA_COPY_LEN	usize=9
+image	const DELTA_FORMAT	u16=1
+image	const DELTA_HEAD_LEN	usize=80
+image	const DELTA_INSERT_LEN	usize=5
+image	const DELTA_MAGIC	[u8;4]=*b"AZDL"
+image	const DELTA_OP_COPY	u8=1
+image	const DELTA_OP_INSERT	u8=2
+image	const DSIG_FILE_MAX	usize=DSIG_FIXED_LEN+SIG_LEN
+image	const DSIG_FIXED_LEN	usize=8
+image	const DSIG_MAGIC	[u8;4]=*b"DSIG"
+image	const KEY_LEN	usize=SigAlg::CONFIGURED.key_len()
+image	const KEY_LEN_MAX	usize=4096
+image	const MANIFEST_MESSAGE_LEN	usize=12+2+4+4+32
+image	const OTA_DEFAULT_MAX_BOOT_ATTEMPTS	u32=3
+image	const OTA_FLAG_COMPRESSED	u8=0x01
+image	const OTA_HEADER_SIZE	usize=24
+image	const OTA_HEADER_VERSION	u32=1
+image	const OTA_MAGIC	[u8;4]=*b"ROTA"
+image	const OTA_PLATFORM_K1	u8=2
+image	const OTA_PLATFORM_QEMU	u8=0
+image	const OTA_PLATFORM_VF2	u8=1
+image	const RSIG_FILE_MAX	usize=RSIG_FIXED_LEN+SIG_LEN
+image	const RSIG_FIXED_LEN	usize=48
+image	const RSIG_MAGIC	[u8;4]=*b"RSIG"
+image	const SIG_LEN	usize=SigAlg::CONFIGURED.sig_len()
+image	const SIG_LEN_MAX	usize=8192
+image	const SLOT_A	u8=0
+image	const SLOT_B	u8=1
+image	const SLOT_R	u8=2
+image	const STACK_STRINGS_MAX	usize=32
+image	const SigAlg::CONFIGURED	SigAlg=SigAlg::Ed25519
+image	const at::BASE	u64=7
+image	const at::CLKTCK	u64=17
+image	const at::EGID	u64=14
+image	const at::ENTRY	u64=9
+image	const at::EUID	u64=12
+image	const at::EXECFN	u64=31
+image	const at::FLAGS	u64=8
+image	const at::GID	u64=13
+image	const at::HWCAP	u64=16
+image	const at::NULL	u64=0
+image	const at::PAGESZ	u64=6
+image	const at::PHDR	u64=3
+image	const at::PHENT	u64=4
+image	const at::PHNUM	u64=5
+image	const at::RANDOM	u64=25
+image	const at::SECURE	u64=23
+image	const at::UID	u64=11
+image	tag azos-rsig-v2	domain
+image	tag azos.slot=	domain
+topology	@status	report
+topology	const CONFIG_SIG_DOMAIN	[u8;16]=*b"AZOS-CFG-SIG-v02"
+topology	const CONFIG_SIG_MAGIC	[u8;4]=*b"KCFG"
+topology	const CONFIG_SIG_MESSAGE_LEN	usize=16+crate::device_record::DEVICE_ID_LEN+8+32
+topology	const CONFIG_SIG_V2_LEN	usize=4+1+1+2+crate::device_record::DEVICE_ID_LEN+8+SIG_LEN
+topology	const CONFIG_SIG_VERSION	u8=2
+topology	const SIDECAR_MAX	usize=DSIG_FILE_MAX
+topology	const SourcePolicy::KCONFIG	SourcePolicy=if azos_limits::TOPOLOGY_SOURCE_SIGNED_REQUIRED{SourcePolicy::SignedRequired}else if azos_limits::TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN{SourcePolicy::SignedOrBuiltin{invalid_halts:azos_limits::TOPOLOGY_INVALID_HALT}}else{SourcePolicy::Builtin}
+topology	const TRUSTED_PUBKEY	[u8;KEY_LEN]=key_array(generated_pubkey::TRUSTED_PUBKEY_BYTES)
+topology	const UNBOUND_COUNTER	u8=2
+topology	const UNBOUND_DEVICE	u8=1
+topology	const UNBOUND_SCHED	u8=4
+topology	enum Candidate	repr(Rust)
+topology	enum SignedFile	repr(Rust)
+topology	enum SignedRefusal	repr(Rust)
+topology	enum SourceAction	repr(Rust)
+topology	enum SourcePolicy	repr(Rust)
+topology	kw abi	key
+topology	kw action	key
+topology	kw addr	key
+topology	kw admission_control	key
+topology	kw admit	key
+topology	kw aead	key
+topology	kw authorize	key
+topology	kw axis	key
+topology	kw azvol	key
+topology	kw battery_pct	key
+topology	kw build_id	key
+topology	kw bundle	key
+topology	kw call_budget_us	key
+topology	kw caps	key
+topology	kw ceiling	key
+topology	kw channels	key
+topology	kw cite	key
+topology	kw class	key
+topology	kw clear_pct	key
+topology	kw commit_ns	key
+topology	kw compensate	key
+topology	kw core_class	key
+topology	kw counter	key
+topology	kw cpu_budget_max_pct	key
+topology	kw cpu_budget_min_pct	key
+topology	kw cpu_mask	key
+topology	kw cpus	key
+topology	kw create_endpoints	key
+topology	kw create_ports	key
+topology	kw cycle_us	key
+topology	kw deadline_us	key
+topology	kw dest	key
+topology	kw dev	key
+topology	kw device	key
+topology	kw devices	key
+topology	kw digest	key
+topology	kw dir	key
+topology	kw dma_kb	key
+topology	kw domain	key
+topology	kw driver	key
+topology	kw endpoint	key
+topology	kw envelope	key
+topology	kw export	key
+topology	kw ext4	key
+topology	kw fallback	key
+topology	kw format	key
+topology	kw height	key
+topology	kw idle	key
+topology	kw image	key
+topology	kw imports	key
+topology	kw instances	key
+topology	kw irq_return	key
+topology	kw isa	key
+topology	kw isolated	key
+topology	kw isolcpus	key
+topology	kw key_id	key
+topology	kw keystore	key
+topology	kw kind	key
+topology	kw kmem_kib	key
+topology	kw leaps	key
+topology	kw lease_period_us	key
+topology	kw level	key
+topology	kw link_budget	key
+topology	kw locked	key
+topology	kw log	key
+topology	kw lx_class	key
+topology	kw mac	key
+topology	kw mailbox	key
+topology	kw match	key
+topology	kw max_age_us	key
+topology	kw measurement	key
+topology	kw mem	key
+topology	kw mem_base	key
+topology	kw mem_huge_mib	key
+topology	kw mem_mib	key
+topology	kw mem_pages	key
+topology	kw mem_pages_max	key
+topology	kw memobj	key
+topology	kw memobj_max_pages	key
+topology	kw metric	key
+topology	kw mode	key
+topology	kw mount	key
+topology	kw mtu	key
+topology	kw node	key
+topology	kw nodes	key
+topology	kw noise_pk	key
+topology	kw opps	key
+topology	kw ops	key
+topology	kw optional	key
+topology	kw partition	key
+topology	kw partition_id	key
+topology	kw partition_window_us	key
+topology	kw passthrough	key
+topology	kw pcpus	key
+topology	kw period_ms	key
+topology	kw period_us	key
+topology	kw perm	key
+topology	kw perms	key
+topology	kw pid	key
+topology	kw place	key
+topology	kw policy	key
+topology	kw port	key
+topology	kw port_end	key
+topology	kw preemption	key
+topology	kw primary	key
+topology	kw principal	key
+topology	kw priority	key
+topology	kw priority_range	key
+topology	kw proto	key
+topology	kw ptp_domain	key
+topology	kw pubkey	key
+topology	kw purpose	key
+topology	kw rate_hz	key
+topology	kw read_only	key
+topology	kw receives	key
+topology	kw required	key
+topology	kw reserve_mj	key
+topology	kw resource	key
+topology	kw restart	key
+topology	kw root	key
+topology	kw rotation	key
+topology	kw rt	key
+topology	kw runtime_us	key
+topology	kw safe_state	key
+topology	kw scope	key
+topology	kw sec_epoch	key
+topology	kw security_boundary	key
+topology	kw sha256	key
+topology	kw shadow	key
+topology	kw source	key
+topology	kw sqpoll_idle_ms	key
+topology	kw stage	key
+topology	kw start	key
+topology	kw stateless	key
+topology	kw static	key
+topology	kw target	key
+topology	kw task	key
+topology	kw time_slice_ms	key
+topology	kw timer_slack	key
+topology	kw transfer	key
+topology	kw trigger	key
+topology	kw user	key
+topology	kw utc	key
+topology	kw variant	key
+topology	kw verity_root	key
+topology	kw via	key
+topology	kw vid	key
+topology	kw wake	key
+topology	kw warrants	key
+topology	kw wcet_ref_khz	key
+topology	kw width	key
+topology	kw window_us	key
+topology	tag AZOS-CFG-SIG-v02	domain
+topology	variant Candidate::Absent	#0
+topology	variant Candidate::Refused	#1 (SignedRefusal)
+topology	variant Candidate::Valid	#2
+topology	variant SignedFile::Caps	=1
+topology	variant SignedFile::Sched	=2
+topology	variant SignedRefusal::Admission	#4 (AdmissionError)
+topology	variant SignedRefusal::HugeLeaves	#5
+topology	variant SignedRefusal::Incomplete	#0 {present:u8,}
+topology	variant SignedRefusal::Parse	#3 (SignedFile,ParseError)
+topology	variant SignedRefusal::Replay	#8 {counter:u64,floor:u64,}
+topology	variant SignedRefusal::SchedHashMismatch	#6
+topology	variant SignedRefusal::Signature	#2 (SignedFile,VerifyError)
+topology	variant SignedRefusal::TooLarge	#1 (SignedFile)
+topology	variant SignedRefusal::Unbound	#9 {missing:u8,}
+topology	variant SignedRefusal::Unprovisioned	#10
+topology	variant SignedRefusal::WrongDevice	#7
+topology	variant SourceAction::Builtin	#1
+topology	variant SourceAction::FallbackInvalid	#3 (SignedRefusal)
+topology	variant SourceAction::FallbackMissing	#2
+topology	variant SourceAction::HaltInvalid	#5 (SignedRefusal)
+topology	variant SourceAction::HaltMissing	#4
+topology	variant SourceAction::Signed	#0
+topology	variant SourcePolicy::Builtin	#0
+topology	variant SourcePolicy::SignedOrBuiltin	#1 {invalid_halts:bool,}
+topology	variant SourcePolicy::SignedRequired	#2
+kconfig	@status	report
+kconfig	A64_AES_NEVER	bool
+kconfig	A64_AES_PROBE	bool
+kconfig	A64_AES_REQUIRE	bool
+kconfig	A64_BTI_ENFORCE	bool
+kconfig	A64_BTI_NEVER	bool
+kconfig	A64_BTI_PROBE	bool
+kconfig	A64_BTI_REQUIRE	bool
+kconfig	A64_CONTIG_HINT	bool
+kconfig	A64_CRC32_NEVER	bool
+kconfig	A64_CRC32_PROBE	bool
+kconfig	A64_CRC32_REQUIRE	bool
+kconfig	A64_E0PD_NEVER	bool
+kconfig	A64_E0PD_PROBE	bool
+kconfig	A64_E0PD_REQUIRE	bool
+kconfig	A64_GCS_NEVER	bool
+kconfig	A64_GCS_PROBE	bool
+kconfig	A64_GCS_REQUIRE	bool
+kconfig	A64_HAFDBS_NEVER	bool
+kconfig	A64_HAFDBS_PROBE	bool
+kconfig	A64_HAFDBS_REQUIRE	bool
+kconfig	A64_LSE_NEVER	bool
+kconfig	A64_LSE_PROBE	bool
+kconfig	A64_LSE_REQUIRE	bool
+kconfig	A64_MIT_BHB_NEVER	bool
+kconfig	A64_MIT_BHB_PROBE	bool
+kconfig	A64_MIT_BHB_REQUIRE	bool
+kconfig	A64_MIT_SPECTRE_V2_NEVER	bool
+kconfig	A64_MIT_SPECTRE_V2_PROBE	bool
+kconfig	A64_MIT_SPECTRE_V2_REQUIRE	bool
+kconfig	A64_MIT_SSB_NEVER	bool
+kconfig	A64_MIT_SSB_PROBE	bool
+kconfig	A64_MIT_SSB_REQUIRE	bool
+kconfig	A64_MTE_NEVER	bool
+kconfig	A64_MTE_PROBE	bool
+kconfig	A64_MTE_REQUIRE	bool
+kconfig	A64_PAN_NEVER	bool
+kconfig	A64_PAN_PROBE	bool
+kconfig	A64_PAN_REQUIRE	bool
+kconfig	A64_PAUTH_NEVER	bool
+kconfig	A64_PAUTH_PROBE	bool
+kconfig	A64_PAUTH_PROC_KEYS	bool
+kconfig	A64_PAUTH_REQUIRE	bool
+kconfig	A64_PMULL_NEVER	bool
+kconfig	A64_PMULL_PROBE	bool
+kconfig	A64_PMULL_REQUIRE	bool
+kconfig	A64_PMU_NEVER	bool
+kconfig	A64_PMU_PROBE	bool
+kconfig	A64_PMU_REQUIRE	bool
+kconfig	A64_POE_NEVER	bool
+kconfig	A64_POE_PROBE	bool
+kconfig	A64_POE_REQUIRE	bool
+kconfig	A64_RNG_NEVER	bool
+kconfig	A64_RNG_PROBE	bool
+kconfig	A64_RNG_REQUIRE	bool
+kconfig	A64_S1PIE_NEVER	bool
+kconfig	A64_S1PIE_PROBE	bool
+kconfig	A64_S1PIE_REQUIRE	bool
+kconfig	A64_SHA2_NEVER	bool
+kconfig	A64_SHA2_PROBE	bool
+kconfig	A64_SHA2_REQUIRE	bool
+kconfig	A64_SVE_NEVER	bool
+kconfig	A64_SVE_PROBE	bool
+kconfig	A64_SVE_REQUIRE	bool
+kconfig	A64_TLBIRANGE_MIN_PAGES	int
+kconfig	A64_TLBIRANGE_NEVER	bool
+kconfig	A64_TLBIRANGE_PROBE	bool
+kconfig	A64_TLBIRANGE_REQUIRE	bool
+kconfig	A64_WFET_TICKS	int
+kconfig	A64_WFXT_NEVER	bool
+kconfig	A64_WFXT_PROBE	bool
+kconfig	A64_WFXT_REQUIRE	bool
+kconfig	AARCH64_LEVEL_8_0	bool
+kconfig	AARCH64_LEVEL_8_1	bool
+kconfig	AARCH64_LEVEL_8_2	bool
+kconfig	AARCH64_LEVEL_8_3	bool
+kconfig	AARCH64_LEVEL_8_4	bool
+kconfig	AARCH64_LEVEL_8_5	bool
+kconfig	AARCH64_PAGE_16K	bool
+kconfig	AARCH64_PAGE_4K	bool
+kconfig	AARCH64_PAGE_64K	bool
+kconfig	ADS1115_CONVERSION_POLL_ITERS	int
+kconfig	ADS1115_PIPELINE	bool
+kconfig	AHCI_NCQ_DEPTH	int
+kconfig	AHCI_XFER_KB	int
+kconfig	ALLOC_RANDOM	bool
+kconfig	ARCH_AARCH64	bool
+kconfig	ARCH_HAS_HYP_MONITOR	bool
+kconfig	ARCH_RISCV64	bool
+kconfig	ARCH_X86_64	bool
+kconfig	ARP_CACHE_SIZE	int
+kconfig	ARP_PENDING_SIZE	int
+kconfig	ASID_BITS	int
+kconfig	AUDIOD	bool
+kconfig	AUDIOD_PUMP_LEVEL	int
+kconfig	AUDIOD_PUMP_PERIOD_US	int
+kconfig	AUDIOD_PUMP_RUNTIME_US	int
+kconfig	AUDIO_ARENA_KB_MAX	int
+kconfig	AUDIO_CAPTURE	bool
+kconfig	AUDIO_MAX_PERIODS	int
+kconfig	AUDIO_MAX_STREAMS	int
+kconfig	AUTORUN	bool
+kconfig	AUTORUN_MEM_PAGES	int
+kconfig	B2_HOLD_MIN_MS	int
+kconfig	BENCH_MINIMAL	bool
+kconfig	BLK_DISCARD_BATCHED	bool
+kconfig	BLK_DISCARD_OFF	bool
+kconfig	BLK_DISCARD_ONLINE	bool
+kconfig	BLK_FUA	bool
+kconfig	BLK_IOSCHED_MQ_DEADLINE	bool
+kconfig	BLK_IOSCHED_NONE	bool
+kconfig	BLK_IOSCHED_RT_DEADLINE	bool
+kconfig	BLK_MERGE_MAX	int
+kconfig	BLK_QUEUE_DEPTH	int
+kconfig	BOARD_GENERIC	bool
+kconfig	BOARD_IMAGE	bool
+kconfig	BOARD_IO	bool
+kconfig	BOARD_K1	bool
+kconfig	BOARD_QEMU	bool
+kconfig	BOARD_RPI5	bool
+kconfig	BOARD_VF2	bool
+kconfig	BOOT_BENCH_ITERS	int
+kconfig	BOOT_BENCH_PRIORITY	int
+kconfig	BOOT_INI_MAX_KB	int
+kconfig	BOOT_SELFTESTS	bool
+kconfig	BOOT_SLOTS	bool
+kconfig	BUILD_TYPE_CERTIFIABLE	bool
+kconfig	BUILD_TYPE_DEV	bool
+kconfig	BUILD_TYPE_RELEASE	bool
+kconfig	BUSYBOX	bool
+kconfig	CANARY_RUNTIME	bool
+kconfig	CANARY_RUNTIME_MAX	int
+kconfig	CAP_DENIAL_RECORDS_PER_WINDOW	int
+kconfig	CAP_LOOKUP_CACHE	int
+kconfig	CAP_REVOKE_CHAIN_CANARY	bool
+kconfig	CAP_SLOT_EXT	bool
+kconfig	CAP_WEAK	bool
+kconfig	CHAOS	bool
+kconfig	CHAOS_SEED	int
+kconfig	CHAOS_TIMER_DELAY_US	int
+kconfig	COMPANION_CAMERA_PERIOD_MS	int
+kconfig	COMPOSITOR	bool
+kconfig	COMPOSITOR_BANNER_MS	int
+kconfig	COMPOSITOR_FRAME_MS	int
+kconfig	COMPOSITOR_SURFACE_PAGES	int
+kconfig	CONSOLE_DEFER_BYTES	int
+kconfig	CONSOLE_LOCKDOWN	bool
+kconfig	CONSOLE_LOGIN	bool
+kconfig	CONSOLE_RT_APPEND_ONLY	bool
+kconfig	CONSOLE_TX_IRQ_BUDGET	int
+kconfig	CONSOLE_TX_RING_BYTES	int
+kconfig	CONTROL_TXN_TICKS	bool
+kconfig	COREUTIL_INSTANCES	int
+kconfig	CPU_HOTPLUG	bool
+kconfig	CPU_IDLE_POWERDOWN	bool
+kconfig	CRASHDUMP	bool
+kconfig	CRASHDUMP_CORE_KB	int
+kconfig	CRASHDUMP_CORE_KTEST	bool
+kconfig	CRASHDUMP_CORE_N	bool
+kconfig	CRASHDUMP_CORE_Y	bool
+kconfig	CRASHDUMP_DECISIONS	int
+kconfig	CRASHDUMP_FILES	int
+kconfig	CRASHDUMP_MAPS	int
+kconfig	CRASHDUMP_RING	int
+kconfig	CRASHDUMP_STACK_BYTES	int
+kconfig	DECISION_DENY_DURABLE_BURST	int
+kconfig	DECISION_DENY_DURABLE_PER_SEC	int
+kconfig	DECISION_JOURNAL_ENTRIES	int
+kconfig	DECISION_RECORDS_CONSOLE	bool
+kconfig	DECISION_RECORDS_DEV	bool
+kconfig	DECISION_RECORDS_ENTRIES	int
+kconfig	DECISION_REFUSALS_DURABLE	bool
+kconfig	DECISION_VIEW_ROWS	int
+kconfig	DEVICE_TIMEOUT_RESETS	int
+kconfig	DEVICE_WAKELOCKS	int
+kconfig	DEVICE_WAKELOCK_TTL_MAX_MS	int
+kconfig	DEVIF_PUMP_POLL_US	int
+kconfig	DMA_DOMAIN_IDENTITY	bool
+kconfig	DMA_DOMAIN_SOFT	bool
+kconfig	DMA_MAP_ENTRIES	int
+kconfig	DMA_NONCOHERENT	bool
+kconfig	DMA_POOL_FLOOR_KB	int
+kconfig	DMA_RING3_WITHOUT_IOMMU	bool
+kconfig	DNS_CACHE_SIZE	int
+kconfig	DOMAIN_ENTRY_COUNTERS	bool
+kconfig	DRV_AHCI	bool
+kconfig	DRV_BUZZER_CALL_BUDGET_US	int
+kconfig	DRV_BUZZER_PLACEMENT_KERNEL	bool
+kconfig	DRV_BUZZER_PLACEMENT_RING3	bool
+kconfig	DRV_DISPLAY_HDMI	bool
+kconfig	DRV_DISPLAY_RAMFB	bool
+kconfig	DRV_E1000E	bool
+kconfig	DRV_IGC	bool
+kconfig	DRV_INA219_PLACEMENT_KERNEL	bool
+kconfig	DRV_INA219_PLACEMENT_RING3	bool
+kconfig	DRV_NVME	bool
+kconfig	DRV_PCI	bool
+kconfig	DRV_PS2	bool
+kconfig	DRV_RING3_DEFAULT	bool
+kconfig	DRV_RTC	bool
+kconfig	DRV_RTC_PCF8563	bool
+kconfig	DRV_VIRTIO_INPUT	bool
+kconfig	DRV_VIRTIO_RNG_FEED_S	int
+kconfig	DRV_VIRTIO_RNG_PLACEMENT_KERNEL	bool
+kconfig	DRV_VIRTIO_RNG_PLACEMENT_RING3	bool
+kconfig	DRV_VIRTIO_SND	bool
+kconfig	DWMAC_RX_DESCS	int
+kconfig	DWMAC_TX_DESCS	int
+kconfig	E1000E_EXT_DESC	bool
+kconfig	E1000E_LINK_WAIT_MS	int
+kconfig	E1000E_RX_DESCS	int
+kconfig	E1000E_TX_DESCS	int
+kconfig	EFFECT_FRESHNESS	bool
+kconfig	EFFECT_LEASES	bool
+kconfig	EFFECT_LEASE_MAX	int
+kconfig	EFFECT_SPECULATION	bool
+kconfig	EFFECT_SPEC_DOMAINS	int
+kconfig	EFFECT_SPEC_HELD	int
+kconfig	EFFECT_SPEC_WINDOW_MS	int
+kconfig	EFFECT_WATCH_SLOTS	int
+kconfig	EFFECT_WRITE_AHEAD	bool
+kconfig	ELF_REFUSE_EXEC_HEADERS	bool
+kconfig	ENERGY	bool
+kconfig	ENERGY_APPLY_DEADLINE_MS	int
+kconfig	ENERGY_BATTERY_REPORT_TIMEOUT_MS	int
+kconfig	ENERGY_BATTERY_RESERVE_PCT	int
+kconfig	ENERGY_PELT_PERIOD_US	int
+kconfig	ENERGY_UTIL_PELT	bool
+kconfig	ENERGY_UTIL_WINDOW	bool
+kconfig	ENERGY_UTIL_WINDOW_US	int
+kconfig	ENTROPY_CPU_RETRIES	int
+kconfig	ENTROPY_CPU_SOURCE_CREDIT	bool
+kconfig	ENTROPY_CPU_SOURCE_MIX	bool
+kconfig	ENTROPY_CPU_SOURCE_OFF	bool
+kconfig	ENTROPY_RING3_FEED_CREDIT	bool
+kconfig	ENTROPY_RING3_FEED_MIX	bool
+kconfig	ENTROPY_TPM_SOURCE_CREDIT	bool
+kconfig	ENTROPY_TPM_SOURCE_MIX	bool
+kconfig	ENTROPY_TPM_SOURCE_OFF	bool
+kconfig	EXEC_IMAGE_CACHE_KB	int
+kconfig	EXEC_REMOVABLE_REHASH	bool
+kconfig	EXT_ROBOT	bool
+kconfig	FAIR_SLICE_US	int
+kconfig	FAT32_SECTOR_CLAIM_SLOTS	int
+kconfig	FAT_PI_IO_SITES	int
+kconfig	FB_CONSOLE	bool
+kconfig	FB_CONSOLE_COLS_MAX	int
+kconfig	FB_CONSOLE_ROWS_MAX	int
+kconfig	FB_CONSOLE_SCROLLBACK	int
+kconfig	FB_GENERIC	bool
+kconfig	FB_PANIC_SCREEN	bool
+kconfig	FILE_CENSUS_EVERY	int
+kconfig	FIREWALL_CONNTRACK_MAX	int
+kconfig	FIREWALL_INBOUND_DROP	bool
+kconfig	FIREWALL_TCP_TIMEOUT_S	int
+kconfig	FIREWALL_UDP_TIMEOUT_S	int
+kconfig	FLIGHT_TOOL_DRIVETRAIN	bool
+kconfig	FP_HARDFLOAT_D	bool
+kconfig	FP_NEON	bool
+kconfig	FP_RVV	bool
+kconfig	FP_SVE	bool
+kconfig	FRAME_BYTES	int
+kconfig	FRAME_POOL_BACKPRESSURE	bool
+kconfig	FRAME_POOL_OVERWRITE_OLDEST	bool
+kconfig	FRAME_POOL_SLOTS	int
+kconfig	FRAME_READERS	int
+kconfig	FS_BLOCK_CACHE_KB	int
+kconfig	FS_CHECK_FAILED_READ_ONLY	bool
+kconfig	FS_CHECK_FAILED_REFUSE	bool
+kconfig	FS_DEFERRED_FREE	bool
+kconfig	FS_DEFERRED_FREE_SLOTS	int
+kconfig	FS_DISCARD_RUNS	int
+kconfig	FS_EXT4_RING3	bool
+kconfig	FS_EXT4_RING3_MEM_PAGES	int
+kconfig	FS_EXT4_RING3_MOUNT	string
+kconfig	FS_EXT4_RING3_PARTITION	int
+kconfig	FS_EXT4_RING3_REPLY_MS	int
+kconfig	FS_MAX_HOLE_KB	int
+kconfig	FS_WRITEBACK	bool
+kconfig	FS_WRITEBACK_MAX_AGE_MS	int
+kconfig	FS_WRITEBACK_PRIORITY	int
+kconfig	FS_WRITEBACK_RUN_KB	int
+kconfig	FS_WRITEBACK_WATERMARK_PCT	int
+kconfig	FUTEX_DOMAIN_BANKS	int
+kconfig	FUTEX_PI	bool
+kconfig	FUTEX_PI_EXIT_RETRY_US	int
+kconfig	FUTEX_PRIVATE_BUCKETS	int
+kconfig	FUTEX_REQUEUE	bool
+kconfig	FUTEX_SHARED	bool
+kconfig	FUTEX_SHARED_BUCKETS	int
+kconfig	FW_DEVICE_TREE	int
+kconfig	GEOFENCE	bool
+kconfig	GEOFENCE_MIN_SATELLITES	int
+kconfig	GEOFENCE_RADIUS_M	int
+kconfig	GPIO_CONTROLLERS	int
+kconfig	GPIO_SOFT_EXPANDER	bool
+kconfig	HAS_RVV	bool
+kconfig	HDMI_HEIGHT	int
+kconfig	HDMI_WIDTH	int
+kconfig	HUNG_ACTION_NONE	bool
+kconfig	HUNG_ACTION_RESTART	bool
+kconfig	HUNG_ACTION_SAFE_STOP	bool
+kconfig	HUNG_CPU_TIMEOUT_MS	int
+kconfig	HUNG_DETECT	bool
+kconfig	HUNG_TASK_TIMEOUT_MS	int
+kconfig	HV	bool
+kconfig	HV_EXAMPLE_GUEST	bool
+kconfig	HV_EXAMPLE_GUEST_MEM_MIB	int
+kconfig	HV_MAX_VCPUS	int
+kconfig	HV_REQUIRE	bool
+kconfig	HWBUS_AUTOBIND_AUTO	bool
+kconfig	HWBUS_AUTOBIND_TOPOLOGY	bool
+kconfig	HWBUS_MAX_DEVICES	int
+kconfig	HWCLASS_DESKTOP	bool
+kconfig	HWCLASS_EMBEDDED	bool
+kconfig	HWCLASS_SBC	bool
+kconfig	HWCLASS_SERVER	bool
+kconfig	HYP_ACCEPT_DMA_HOLE	bool
+kconfig	HYP_ALLOW_DEGRADED	bool
+kconfig	HYP_MONITOR	bool
+kconfig	HYP_MON_DEVICE_GIBS	hex
+kconfig	I2C_DESIGNWARE	bool
+kconfig	I2C_DW_RX_FIFO_DEPTH	int
+kconfig	I2C_K1_FAST_MODE	bool
+kconfig	I2C_SERVICE_POLL_US	int
+kconfig	I2C_SERVICE_PRIORITY	int
+kconfig	I2C_TXN_QUEUE_DEPTH	int
+kconfig	I2C_XFER_TIMEOUT_US	int
+kconfig	IGC_LINK_WAIT_MS	int
+kconfig	IGC_RX_DESCS	int
+kconfig	IGC_TX_DESCS	int
+kconfig	IMAGE_TRUST_LOADER	bool
+kconfig	IMU_SAMPLE_POLLED	bool
+kconfig	IMU_SAMPLE_QUEUED	bool
+kconfig	INFER_MODEL_SIG_REQUIRED	bool
+kconfig	INFSRV_BLOB_KIB	int
+kconfig	INFSRV_CONTEXTS	int
+kconfig	INFSRV_ENERGY_QUOTA_UJ	int
+kconfig	INFSRV_ENERGY_WINDOW_MS	int
+kconfig	INFSRV_MODELS	int
+kconfig	INFSRV_WORK_KIB	int
+kconfig	INPUTD	bool
+kconfig	INSPECT	bool
+kconfig	INSPECT_ADMIN_PAGES	int
+kconfig	INSPECT_PUBLIC_PAGES	int
+kconfig	INSPECT_REFRESH_MS	int
+kconfig	INSTANCE_UNBIND_WAIT_US	int
+kconfig	INTERRUPT_STACK_SIZE_KB	int
+kconfig	IOMMU_AMDVI	bool
+kconfig	IOMMU_BYPASS	bool
+kconfig	IOMMU_DOMAINS	int
+kconfig	IOMMU_FAULT_POLL_MS	int
+kconfig	IOMMU_RISCV	bool
+kconfig	IOMMU_SMMUV3	bool
+kconfig	IOMMU_VTD	bool
+kconfig	IORING_ASYNC	bool
+kconfig	IORING_MAX_PARKED	int
+kconfig	IORING_MAX_REGBUFS	int
+kconfig	IORING_WORKER	bool
+kconfig	IORING_WORKER_PRIORITY	int
+kconfig	IPC_CALL_WAKE_RETRIES	int
+kconfig	IPC_ENDPOINTS	int
+kconfig	IPC_ENDPOINTS_PER_TASK	int
+kconfig	IPC_FASTPATH	bool
+kconfig	IPC_FASTPATH_RESUME	bool
+kconfig	IPC_LABELS	bool
+kconfig	IPC_MSG_INLINE_WORDS	int
+kconfig	IPC_MSG_MAX_CAPS	int
+kconfig	IPC_PORT_NOTICES	bool
+kconfig	IPC_RESOLVE_CACHE	bool
+kconfig	IRQ_MSI_PER_SLOT	int
+kconfig	IRQ_MSI_SLOTS	int
+kconfig	IRQ_THREADED	bool
+kconfig	IRQ_THREAD_BUDGET_PCT	int
+kconfig	IRQ_THREAD_PERIOD_US	int
+kconfig	IRQ_THREAD_PRIORITY	int
+kconfig	KASAN	bool
+kconfig	KASLR_AVAILABLE	bool
+kconfig	KASLR_NEVER	bool
+kconfig	KASLR_PROBE	bool
+kconfig	KASLR_REQUIRE	bool
+kconfig	KERNEL_CMDLINE_INIT	bool
+kconfig	KERNEL_CMDLINE_MAX	int
+kconfig	KERNEL_HEAP_SIZE	int
+kconfig	KERNEL_STACK_SIZE_KB	int
+kconfig	KEYSTORE_KEYS	int
+kconfig	KEYSTORE_KEYS_PER_OWNER	int
+kconfig	KEYSTORE_TPM_NV	bool
+kconfig	KEYSTORE_VOLUME_ROOT_PATH	string
+kconfig	KHEAP_GUARD_KTEST	bool
+kconfig	KHEAP_GUARD_N	bool
+kconfig	KHEAP_GUARD_QUARANTINE_KB	int
+kconfig	KHEAP_GUARD_QUARANTINE_SLOTS	int
+kconfig	KHEAP_GUARD_REDZONE	int
+kconfig	KHEAP_GUARD_Y	bool
+kconfig	KHEAP_LEAKS	bool
+kconfig	KHEAP_LEAKS_FRAMES	int
+kconfig	KHEAP_SLAB_BYTES	int
+kconfig	KHEAP_SLAB_CLASSES	string
+kconfig	KHEAP_SLAB_CPU_CACHE_KB	int
+kconfig	KHEAP_SLAB_DEBUG	bool
+kconfig	KHEAP_SLAB_DEPOT_MAGS	int
+kconfig	KHEAP_SLAB_KEEP_EMPTY	int
+kconfig	KHEAP_SLAB_MAG_DEPTH	int
+kconfig	KHEAP_SLAB_MAX_CLASS	int
+kconfig	KHEAP_SLAB_MIN_OBJS	int
+kconfig	KILL_SWITCH_PRIORITY	int
+kconfig	KILL_SWITCH_RECHECK_MS	int
+kconfig	KLOG	bool
+kconfig	KLOG_EARLY_ENTRIES	int
+kconfig	KLOG_ENTRIES	int
+kconfig	KMEM_DEFAULT_KIB	int
+kconfig	KMEM_DEFAULT_PAGES_DIV	int
+kconfig	KMUTEX_ADAPTIVE_SPIN	int
+kconfig	KMUTEX_PARK_BUCKETS	int
+kconfig	KMUTEX_STEAL_RULE	bool
+kconfig	KTEST	bool
+kconfig	KTEST_LATE_PRIORITY	int
+kconfig	KTEST_LATE_TIMEOUT_MS	int
+kconfig	KTEST_SEMIHOSTING_EXIT	bool
+kconfig	KTRACE	bool
+kconfig	KTRACE_BOOT_MASK	hex
+kconfig	KTRACE_CLASS_FAULT	bool
+kconfig	KTRACE_CLASS_IPC	bool
+kconfig	KTRACE_CLASS_IRQ	bool
+kconfig	KTRACE_CLASS_LAT	bool
+kconfig	KTRACE_CLASS_PROC	bool
+kconfig	KTRACE_CLASS_SCHED	bool
+kconfig	KTRACE_CLASS_SYSCALL	bool
+kconfig	KTRACE_KEY_BATCH	int
+kconfig	KTRACE_POLICY_DROP	bool
+kconfig	KTRACE_POLICY_OVERWRITE	bool
+kconfig	KTRACE_RING_ENTRIES	int
+kconfig	KTRACE_STATIC_KEYS	bool
+kconfig	KTRACE_TS_CYCLES	bool
+kconfig	KTRACE_TS_TIMEBASE	bool
+kconfig	LAT_FAT_SMOKE	bool
+kconfig	LAT_TRACE	bool
+kconfig	LINK_PROVISIONING_ENFORCED	bool
+kconfig	LINUX_ABI	bool
+kconfig	LINUX_DRIVERS	bool
+kconfig	LINUX_IO_MAX	int
+kconfig	LINUX_ROBUST_LIST_LIMIT	int
+kconfig	LINUX_RUNTIME	bool
+kconfig	LIVEPATCH	bool
+kconfig	LIVEPATCH_ENTRY_NOPS	int
+kconfig	LIVEPATCH_FP	bool
+kconfig	LIVEPATCH_GRACE_MS	int
+kconfig	LIVEPATCH_MAX_BLOB_KIB	int
+kconfig	LIVEPATCH_MAX_FUNCS	int
+kconfig	LIVEPATCH_MAX_PATCHES	int
+kconfig	LIVEPATCH_POOL_KIB	int
+kconfig	LOCKDEP_CHAINS	int
+kconfig	LOCKDEP_CLASSES	int
+kconfig	LOCKDEP_EDGES	int
+kconfig	LOCKDEP_HOLD_BUCKETS	int
+kconfig	LOCKDEP_HOLD_ENFORCE	bool
+kconfig	LOCKDEP_HOLD_TOP	int
+kconfig	LOCKDEP_IRQ_INFERENCE	bool
+kconfig	LOCKDEP_KTEST	bool
+kconfig	LOCKDEP_MAX_DEPTH	int
+kconfig	LOCKDEP_N	bool
+kconfig	LOCKDEP_REPORTS	int
+kconfig	LOCKDEP_RT_CROSS_CPU	bool
+kconfig	LOCKDEP_SCOPE_CHECKS	bool
+kconfig	LOCKDEP_Y	bool
+kconfig	LOCKED_HUGE_LEAVES	bool
+kconfig	LOCKED_HUGE_MAX_MIB	int
+kconfig	LOCK_MAX_HOLD_US	int
+kconfig	LOGD_DECISIONS_ALL	bool
+kconfig	LOGD_DECISIONS_PER_SEC	int
+kconfig	LOGD_FILES_KEEP	int
+kconfig	LOGD_FILE_KB	int
+kconfig	LOGD_MAX_LEVEL	int
+kconfig	LOGD_POLL_MS	int
+kconfig	LOGD_TELEMETRY_KEYS	int
+kconfig	LOGD_TELEMETRY_PER_SEC	int
+kconfig	LOGIN_GRANT_TTL_S	int
+kconfig	LOGIN_LOCKOUT_S	int
+kconfig	LOGIN_MAX_FAILURES	int
+kconfig	LOGIN_SAK_SERIAL_BYTE	int
+kconfig	LOG_FLUSHER_JOBS	int
+kconfig	LOG_FLUSHER_PRIORITY	int
+kconfig	LOG_LEVEL	int
+kconfig	LOG_LEVEL_DEBUG	bool
+kconfig	LOG_LEVEL_ERR	bool
+kconfig	LOG_LEVEL_INFO	bool
+kconfig	LOG_LEVEL_WARN	bool
+kconfig	LOG_QUEUES	int
+kconfig	LOG_QUEUE_ENTRIES	int
+kconfig	LOG_QUEUE_SAFETY_RESERVE	int
+kconfig	LX_MODULE_TOKENS	int
+kconfig	LX_MODULE_WINDOW_BASE	hex
+kconfig	LX_MODULE_WINDOW_SIZE	hex
+kconfig	LX_SERVER_SKELETON	bool
+kconfig	MAX_CAPS_PER_TASK	int
+kconfig	MAX_CAPS_TOTAL	int
+kconfig	MAX_FDS_PER_PROC	int
+kconfig	MAX_FDS_TOTAL	int
+kconfig	MAX_IO_RINGS	int
+kconfig	MAX_MEMOBJS	int
+kconfig	MAX_MEMOBJ_HOLDERS	int
+kconfig	MAX_MMIO_REGIONS	int
+kconfig	MAX_PORTS	int
+kconfig	MAX_PORT_SOURCES	int
+kconfig	MAX_SOCKETS	int
+kconfig	MAX_TASKS	int
+kconfig	MCP_BRIDGE	bool
+kconfig	MCP_CALL_RATE	int
+kconfig	MCP_ENROL_TTL_MS	int
+kconfig	MCP_GRANT_MAX_MS	int
+kconfig	MCP_PEER_ADDR	string
+kconfig	MCP_PORT	int
+kconfig	MCP_PROPOSAL_TTL_MS	int
+kconfig	MCP_WARRANT_MAX_MS	int
+kconfig	MEMOBJ_RESOLVE_WAYS	int
+kconfig	MEM_KERNEL_RESERVE_KB	int
+kconfig	MICRO	bool
+kconfig	MICRO_CAPS_PER_TASK	int
+kconfig	MICRO_CLINT_BASE	hex
+kconfig	MICRO_CONTIG_KIB	int
+kconfig	MICRO_IDLE_PRIO	int
+kconfig	MICRO_KSTACK_BYTES	int
+kconfig	MICRO_MAX_ENDPOINTS	int
+kconfig	MICRO_MAX_TASKS	int
+kconfig	MICRO_PMP_ENTRIES	int
+kconfig	MICRO_PMP_GRAIN_LOG2	int
+kconfig	MICRO_POOL_KIB	int
+kconfig	MICRO_RAM_BASE	hex
+kconfig	MICRO_RAM_KIB	int
+kconfig	MICRO_TASK_PMP_ENTRIES	int
+kconfig	MICRO_TICK_HZ	int
+kconfig	MICRO_TIMEBASE_HZ	int
+kconfig	MICRO_TIMESLICE_TICKS	int
+kconfig	MICRO_UART_BASE	hex
+kconfig	MITIGATION_SPECTRE_V1_INDEX	bool
+kconfig	ML_REPLY_TIMEOUT_US	int
+kconfig	MM_AGING_CHUNKS	int
+kconfig	MM_AGING_INTERVAL_MS	int
+kconfig	MM_COMPRESS_ALGO_WKDM	bool
+kconfig	MM_DEMAND_PAGING	bool
+kconfig	MM_PRECOMMIT_RT	bool
+kconfig	MM_PRELOAD_CACHES	bool
+kconfig	MM_PRESSURE_TEST_PAGES	int
+kconfig	MM_RECLAIM_COMPRESS	bool
+kconfig	MM_RECLAIM_HIGH_PCT	int
+kconfig	MM_RECLAIM_LOW_PCT	int
+kconfig	MM_RECLAIM_OFF	bool
+kconfig	MM_RECLAIM_POLL_MS	int
+kconfig	MM_RECLAIM_PRIORITY	int
+kconfig	MM_REGIONS_PER_SPACE	int
+kconfig	MM_SLOTS_INLINE	int
+kconfig	MM_SWAP_BACKEND	int
+kconfig	MM_SWAP_BACKEND_FILE	bool
+kconfig	MM_SWAP_BACKEND_OFF	bool
+kconfig	MM_SWAP_BACKEND_PARTITION	bool
+kconfig	MM_SWAP_DOMAIN_KIB	int
+kconfig	MM_SWAP_ENCRYPT	int
+kconfig	MM_SWAP_FILE_GROW_SEGMENTS	int
+kconfig	MM_SWAP_FILE_PATH	string
+kconfig	MM_SWAP_FILE_RUNS	int
+kconfig	MM_SWAP_FILE_SHRINK_POLLS	int
+kconfig	MM_SWAP_FULL_PCT	int
+kconfig	MM_SWAP_SEGMENTS	int
+kconfig	MM_THP_RESV	bool
+kconfig	MM_ZPOOL_DOMAIN_KIB	int
+kconfig	MM_ZPOOL_ENTRIES	int
+kconfig	MM_ZPOOL_MAX_RATIO_PCT	int
+kconfig	MM_ZPOOL_SEGMENTS	int
+kconfig	MM_ZPOOL_SEGMENT_PAGES	int
+kconfig	MOTOR_COMMANDER_EXIT_STOP	bool
+kconfig	NAMES_LEND_TTL_MS	int
+kconfig	NAT_ICMP_TIMEOUT_S	int
+kconfig	NAT_PORT_MAX	int
+kconfig	NAT_PORT_MIN	int
+kconfig	NAT_TABLE_MAX	int
+kconfig	NAT_TCP_TIMEOUT_S	int
+kconfig	NAT_TCP_TRANSIENT_S	int
+kconfig	NAT_UDP_TIMEOUT_S	int
+kconfig	NET	bool
+kconfig	NET_DNS_TIMEOUT_MS	int
+kconfig	NET_IP_FORWARD	bool
+kconfig	NET_IRQ_IDLE_CEILING_MS	int
+kconfig	NET_MAX_INTERFACES	int
+kconfig	NET_NAT	bool
+kconfig	NET_NIC_QUEUES	bool
+kconfig	NET_PACKET_RX_SLOTS	int
+kconfig	NET_PACKET_SOCKETS	int
+kconfig	NET_POLL_PERIOD_US	int
+kconfig	NET_RX_BATCH_MAX	int
+kconfig	NET_RX_DRAIN_PER_POLL	int
+kconfig	NET_RX_IRQ	bool
+kconfig	NET_TXRING_GE_16	int
+kconfig	NET_TXRING_GE_2	int
+kconfig	NET_TXRING_GE_32	int
+kconfig	NET_TXRING_GE_4	int
+kconfig	NET_TXRING_GE_64	int
+kconfig	NET_TXRING_GE_8	int
+kconfig	NET_TX_BATCH_MAX	int
+kconfig	NET_TX_BATCH_SELFCHECK	bool
+kconfig	NET_TX_TIMEOUT_MS	int
+kconfig	NET_VIRTIO_EVENT_IDX	bool
+kconfig	NET_VIRTIO_RXQ_SIZE	int
+kconfig	NET_VIRTIO_TXQ_SIZE	int
+kconfig	NET_WAIT_SLOTS	int
+kconfig	NOHZ_FULL	bool
+kconfig	NOHZ_FULL_RESIDUAL_MS	int
+kconfig	NR_CPUS	int
+kconfig	NTP_CLIENT	bool
+kconfig	NTP_INTERVAL_S	int
+kconfig	NTP_SERVER	string
+kconfig	NVME_INFLIGHT	int
+kconfig	NVME_QUEUES	int
+kconfig	NVME_QUEUE_DEPTH	int
+kconfig	NVME_SLOT_KB	int
+kconfig	OTA_FLOOR_BOOTMETA	bool
+kconfig	OTA_FLOOR_TPM_NV	bool
+kconfig	OTA_LOADER_ATTESTS_SLOT	bool
+kconfig	OTA_MAX_IMAGE_SIZE_MB	int
+kconfig	OTA_SIG_MANDATORY	bool
+kconfig	PAGE_SHIFT	int
+kconfig	PANIC_CONTAIN_LAND_MS	int
+kconfig	PANIC_POLICY_CONTAIN	bool
+kconfig	PANIC_POLICY_RESET	bool
+kconfig	PANIC_QUIESCE	bool
+kconfig	PANIC_STOP_WAIT_US	int
+kconfig	PCI_MAX_FUNCTIONS	int
+kconfig	PCI_SOC_HOST	bool
+kconfig	PID_DT_MS	int
+kconfig	PI_MAX_DEPTH	int
+kconfig	PI_TRACE_DEPTH	int
+kconfig	PKG_BOOT_APPLY	bool
+kconfig	PKG_FETCH_TFTP	bool
+kconfig	PKG_INDEX_FLOORS_PER_SIGNER	int
+kconfig	PKG_INDEX_MARK_SECTORS	int
+kconfig	PKG_INDEX_MAX_ENTRIES	int
+kconfig	PKG_MAX_API	int
+kconfig	PKG_MAX_IMAGES	int
+kconfig	PKG_MAX_KB	int
+kconfig	PKG_MAX_STAGED	int
+kconfig	PKG_META_MAX_KB	int
+kconfig	PKG_SEC_FLOOR_ENFORCE	bool
+kconfig	PKG_SNAPSHOTS_KEPT	int
+kconfig	PLACEMENT_HOLDOFF_S	int
+kconfig	PLACEMENT_PROMOTE_MISSES	int
+kconfig	PMM_MAX_ORDER	int
+kconfig	PMM_PCP_BATCH	int
+kconfig	PMM_PCP_HIGH	int
+kconfig	PMM_TYPE_ZONES	bool
+kconfig	PMM_ZONE_MAX_PAGES	int
+kconfig	PMP_REGIONS_RESERVED	int
+kconfig	PMU_USER	bool
+kconfig	POWER_ASSERTIONS_PER_TASK	int
+kconfig	POWER_ASSERTION_TTL_MAX_MS	int
+kconfig	POWER_OFF_STEP_TIMEOUT_MS	int
+kconfig	PRESET_AUTOMOTIVE	bool
+kconfig	PRESET_DESKTOP	bool
+kconfig	PRESET_FIRMWARE	bool
+kconfig	PRESET_GATEWAY	bool
+kconfig	PRESET_GENERIC	bool
+kconfig	PRESET_INDUSTRIAL	bool
+kconfig	PRESET_IOT_HMI	bool
+kconfig	PRESET_MICROVM	bool
+kconfig	PRESET_ROBOT	bool
+kconfig	PRESET_SERVER	bool
+kconfig	PRESET_WEARABLE	bool
+kconfig	PROFILER	bool
+kconfig	PROFILER_DEPTH	int
+kconfig	PROFILER_PMU	bool
+kconfig	PROFILER_PMU_PERIOD	int
+kconfig	PROFILER_TICK_DIV	int
+kconfig	PROXY_REPLY_TIMEOUT_MS	int
+kconfig	PS2_WAIT_SPINS	int
+kconfig	PSTORE_SIZE_KB	int
+kconfig	PTPD	bool
+kconfig	PTPD_DOMAIN	int
+kconfig	PTPD_NIC_QUEUE	int
+kconfig	PTPD_RING_SLOTS	int
+kconfig	PT_POOL_MARGIN	int
+kconfig	PT_POOL_PAGES	int
+kconfig	PT_PROTECTION	bool
+kconfig	PT_PROTECTION_SOFT	bool
+kconfig	QOS_SLACK_BACKGROUND_US	int
+kconfig	QOS_SLACK_DEFAULT_US	int
+kconfig	QOS_SLACK_LATENCY_US	int
+kconfig	QOS_SLACK_THROUGHPUT_US	int
+kconfig	QOS_TIMER_TOLERANCE	bool
+kconfig	QOS_TIMER_TOLERANCE_ROWS_ONLY	bool
+kconfig	RAM_SIZE	int
+kconfig	RCU_CALLBACK_PRIORITY	int
+kconfig	RCU_GP_POLL_MS	int
+kconfig	RCU_NOCBS_CPUS	hex
+kconfig	RCU_NOCBS_FROM_CLUSTER	bool
+kconfig	RCU_QSBR	bool
+kconfig	RCU_STALL_TIMEOUT_MS	int
+kconfig	RC_DRIVE_CHANNEL	int
+kconfig	RC_FAILSAFE_ESTOP	bool
+kconfig	RC_INPUT	bool
+kconfig	RC_KILL_CHANNEL	int
+kconfig	RC_LINK_TIMEOUT_MS	int
+kconfig	RC_MODE_CHANNEL	int
+kconfig	RC_STEER_CHANNEL	int
+kconfig	RC_STICK_DEADBAND_US	int
+kconfig	RC_STICK_FULL_SCALE_PCT	int
+kconfig	RC_SWITCH_HIGH_US	int
+kconfig	RECOVERY_CONSOLE	bool
+kconfig	RELIBC	bool
+kconfig	RING3_MEM_PAGES_DEFAULT	int
+kconfig	RISCV64_LEVEL_RV64GC	bool
+kconfig	RISCV64_LEVEL_RV64GCV	bool
+kconfig	RISCV64_LEVEL_RV64IMAC	bool
+kconfig	ROBOT_ACKERMANN	bool
+kconfig	ROBOT_DRONE	bool
+kconfig	ROBOT_HUMANOID	bool
+kconfig	ROBOT_NONE	bool
+kconfig	ROBOT_TYPE_ID	int
+kconfig	ROBOT_WHEELED	bool
+kconfig	RPC_DEDUPE_WINDOW	int
+kconfig	RPC_MISS_LIMIT	int
+kconfig	RPC_NODE_ID	int
+kconfig	RPC_PEER_ADDR	string
+kconfig	RPC_PEER_NODE	int
+kconfig	RPC_PEER_NOISE_PK	string
+kconfig	RPC_PING_MS	int
+kconfig	RPC_QUIC	bool
+kconfig	RPC_QUIC_PORT	int
+kconfig	RPC_QUIC_RELAY_PORT	int
+kconfig	RPC_RETRIES	int
+kconfig	RPC_REVOKE_BOUND_MS	int
+kconfig	RPC_RTO_MS	int
+kconfig	RPC_UDP_PORT	int
+kconfig	RPC_WARRANT_TTL_MS	int
+kconfig	RPI_FIRMWARE	bool
+kconfig	RTC_FLOOR_YEAR	int
+kconfig	RTC_PCF8563_I2C_BUS	int
+kconfig	RTC_UIP_POLLS	int
+kconfig	RT_BAND_CAP_PCT	int
+kconfig	RT_BAND_WINDOW_MS	int
+kconfig	RT_BLOCK_IO_CHECK	bool
+kconfig	RT_CONSOLE_WIRE_CHECK	bool
+kconfig	RT_HARD	bool
+kconfig	RT_MIXED	bool
+kconfig	RT_SOFT	bool
+kconfig	RV_AIA_NEVER	bool
+kconfig	RV_AIA_PROBE	bool
+kconfig	RV_AIA_REQUIRE	bool
+kconfig	RV_H_NEVER	bool
+kconfig	RV_H_PROBE	bool
+kconfig	RV_H_REQUIRE	bool
+kconfig	RV_KERNEL_GLOBAL	bool
+kconfig	RV_PMU_NEVER	bool
+kconfig	RV_PMU_PROBE	bool
+kconfig	RV_PMU_REQUIRE	bool
+kconfig	RV_SENVCFG_NEVER	bool
+kconfig	RV_SENVCFG_PROBE	bool
+kconfig	RV_SENVCFG_REQUIRE	bool
+kconfig	RV_SSCOFPMF_NEVER	bool
+kconfig	RV_SSCOFPMF_PROBE	bool
+kconfig	RV_SSCOFPMF_REQUIRE	bool
+kconfig	RV_SSQOSID_NEVER	bool
+kconfig	RV_SSQOSID_PROBE	bool
+kconfig	RV_SSQOSID_REQUIRE	bool
+kconfig	RV_SSTC_NEVER	bool
+kconfig	RV_SSTC_PROBE	bool
+kconfig	RV_SSTC_REQUIRE	bool
+kconfig	RV_SVADU_NEVER	bool
+kconfig	RV_SVADU_PROBE	bool
+kconfig	RV_SVADU_REQUIRE	bool
+kconfig	RV_SVINVAL_NEVER	bool
+kconfig	RV_SVINVAL_PROBE	bool
+kconfig	RV_SVINVAL_REQUIRE	bool
+kconfig	RV_SVNAPOT_NEVER	bool
+kconfig	RV_SVNAPOT_PROBE	bool
+kconfig	RV_SVNAPOT_REQUIRE	bool
+kconfig	RV_SVPBMT_NEVER	bool
+kconfig	RV_SVPBMT_PROBE	bool
+kconfig	RV_SVPBMT_REQUIRE	bool
+kconfig	RV_V_NEVER	bool
+kconfig	RV_V_PROBE	bool
+kconfig	RV_V_REQUIRE	bool
+kconfig	RV_ZACAS_NEVER	bool
+kconfig	RV_ZACAS_PROBE	bool
+kconfig	RV_ZACAS_REQUIRE	bool
+kconfig	RV_ZAWRS_NEVER	bool
+kconfig	RV_ZAWRS_PROBE	bool
+kconfig	RV_ZAWRS_REQUIRE	bool
+kconfig	RV_ZBA_NEVER	bool
+kconfig	RV_ZBA_PROBE	bool
+kconfig	RV_ZBA_REQUIRE	bool
+kconfig	RV_ZBB_NEVER	bool
+kconfig	RV_ZBB_PROBE	bool
+kconfig	RV_ZBB_REQUIRE	bool
+kconfig	RV_ZBS_NEVER	bool
+kconfig	RV_ZBS_PROBE	bool
+kconfig	RV_ZBS_REQUIRE	bool
+kconfig	RV_ZICBOM_NEVER	bool
+kconfig	RV_ZICBOM_PROBE	bool
+kconfig	RV_ZICBOM_REQUIRE	bool
+kconfig	RV_ZICBOZ_NEVER	bool
+kconfig	RV_ZICBOZ_PROBE	bool
+kconfig	RV_ZICBOZ_REQUIRE	bool
+kconfig	RV_ZICFILP_NEVER	bool
+kconfig	RV_ZICFILP_PROBE	bool
+kconfig	RV_ZICFILP_REQUIRE	bool
+kconfig	RV_ZICFISS_NEVER	bool
+kconfig	RV_ZICFISS_PROBE	bool
+kconfig	RV_ZICFISS_REQUIRE	bool
+kconfig	RV_ZIHINTPAUSE_NEVER	bool
+kconfig	RV_ZIHINTPAUSE_PROBE	bool
+kconfig	RV_ZIHINTPAUSE_REQUIRE	bool
+kconfig	RV_ZKR_NEVER	bool
+kconfig	RV_ZKR_PROBE	bool
+kconfig	RV_ZKR_REQUIRE	bool
+kconfig	SAFETY_COMMS_TIMEOUT_S	int
+kconfig	SAFETY_DRONE_COMMS_TIMEOUT_S	int
+kconfig	SCHED_ASYM_CPUS	bool
+kconfig	SCHED_BALANCE	bool
+kconfig	SCHED_BALANCE_INTERVAL_MS	int
+kconfig	SCHED_BALANCE_MOVES	int
+kconfig	SCHED_BALANCE_SCAN	int
+kconfig	SCHED_CLASS_DL	bool
+kconfig	SCHED_CLASS_FAIR	int
+kconfig	SCHED_CLASS_IDLE	bool
+kconfig	SCHED_CLASS_RT	bool
+kconfig	SCHED_CLASS_STOP	bool
+kconfig	SCHED_CORE	bool
+kconfig	SCHED_CORE_PATIENCE_US	int
+kconfig	SCHED_CORE_SCAN	int
+kconfig	SCHED_DEFAULT_FAIR	bool
+kconfig	SCHED_DEFAULT_LEGACY	bool
+kconfig	SCHED_DEFAULT_RT	bool
+kconfig	SCHED_EAS	bool
+kconfig	SCHED_HZ	int
+kconfig	SCHED_HZ_FLOOR	int
+kconfig	SCHED_IPC_AFFINITY	bool
+kconfig	SCHED_MISFIT_TICKS	int
+kconfig	SCHED_O1_PLACEMENT	bool
+kconfig	SCHED_REAP_EVENT	bool
+kconfig	SCHED_REMOTE_WAKE_DEFER	bool
+kconfig	SCHED_RT_UTIL_SMOKE	bool
+kconfig	SCHED_SAVING_GATE_CLOCK_EVERY	int
+kconfig	SCHED_SAVING_GATE_REDRAWS	int
+kconfig	SCHED_SAVING_GATE_US	int
+kconfig	SCHED_SWITCH_COUNTERS	bool
+kconfig	SCHED_TIMER_HEAP_PER_CPU	bool
+kconfig	SCHED_TIMER_WAKES_PER_IRQ	int
+kconfig	SCHED_TIMER_WAKE_BATCH	int
+kconfig	SCHED_WAKE_PREEMPT_CANARY	bool
+kconfig	SDK_TEST_PROGRAMS	bool
+kconfig	SDK_THREAD_STACK_KB	int
+kconfig	SECONDARY_STACK_SIZE_KB	int
+kconfig	SECURE_BOOT_ENFORCED	bool
+kconfig	SECURITY_CONFIDENTIAL	bool
+kconfig	SECURITY_GENERAL	bool
+kconfig	SECURITY_HARDENED	bool
+kconfig	SECURITY_SEPARATION_STATIC	bool
+kconfig	SEC_LOG	bool
+kconfig	SEC_LOG_DECLARATION_SEALS_PER_DAY	int
+kconfig	SEC_LOG_ENTRIES	int
+kconfig	SEC_LOG_PER_S	int
+kconfig	SEC_LOG_SEAL_FORWARD	bool
+kconfig	SEC_LOG_SEAL_S	int
+kconfig	SEC_LOG_SEAL_TPM_NV	bool
+kconfig	SEC_LOG_SEAL_URGENT_S	int
+kconfig	SEC_LOG_URGENT_PER_DAY	int
+kconfig	SENSOR_IMU_HZ	int
+kconfig	SENSOR_INSTANCES	int
+kconfig	SENSOR_IR_GPIO	int
+kconfig	SENSOR_ODOM_HZ	int
+kconfig	SENSOR_PIR_GPIO	int
+kconfig	SENSOR_SLOW_HZ	int
+kconfig	SENSOR_SOUND_GPIO	int
+kconfig	SENSOR_STREAM_DEPTH	int
+kconfig	SH_START_TIMEOUT_S	int
+kconfig	SLAB_HARDENED	bool
+kconfig	SOC_FRAMEWORKS	bool
+kconfig	SOC_JH7110	bool
+kconfig	SOC_K1	bool
+kconfig	SPAWN_LOG	bool
+kconfig	SPINLOCK_IMPL_MCS	bool
+kconfig	SPINLOCK_IMPL_TTAS	bool
+kconfig	SPINLOCK_MCS_NODES	int
+kconfig	SPINLOCK_MCS_PENDING	bool
+kconfig	SPIN_WAIT_RELAX_SPINS	int
+kconfig	SSHD	bool
+kconfig	SSHD_PORT	int
+kconfig	STRUCTURE_HYBRID	bool
+kconfig	STRUCTURE_RING3_DRIVERS	bool
+kconfig	SUP_RESTART_BURST	int
+kconfig	SUP_RESTART_INTERVAL_S	int
+kconfig	SWITCH_CENSUS	bool
+kconfig	SWITCH_CENSUS_DUMP_MIN	int
+kconfig	SYSCALL_FILTER_MAX	int
+kconfig	SYSCALL_LEAN_ENTRY	bool
+kconfig	SYSTEM_SUSPEND	bool
+kconfig	TASK_AUTORUN_PLACE	string
+kconfig	TASK_AUTORUN_PRIORITY	int
+kconfig	TASK_CONTROL_PLACE	string
+kconfig	TASK_IOMMU_FAULTS_PRIORITY	int
+kconfig	TASK_NET_POLL_PLACE	string
+kconfig	TASK_NET_POLL_PRIORITY	int
+kconfig	TASK_OTA_RECV_PLACE	string
+kconfig	TASK_RECOVERY_PRIORITY	int
+kconfig	TASK_RT_CLUSTER_CPUS	int
+kconfig	TASK_SENSING_PLACE	string
+kconfig	TASK_SYS_WDT_PLACE	string
+kconfig	TCP_ACCEPT_BACKLOG	int
+kconfig	TCP_BUF_SIZE	int
+kconfig	TCP_DELACK_MS	int
+kconfig	TCP_DELACK_PASS_FLUSH	bool
+kconfig	TCP_DELACK_SEGS	int
+kconfig	TCP_ECN	bool
+kconfig	TCP_EPHEMERAL_PORT_MAX	int
+kconfig	TCP_EPHEMERAL_PORT_MIN	int
+kconfig	TCP_MAX_CONNS	int
+kconfig	TCP_OUTBOUND_RESERVE	int
+kconfig	TCP_RECV_MAX_PER_CALL	int
+kconfig	TCP_SYNCOOKIES	bool
+kconfig	TCP_TIMESTAMPS	bool
+kconfig	TCP_WINDOW_UPDATE_SHIFT	int
+kconfig	TELEMETRY_RING_ENTRIES	int
+kconfig	THERMAL	bool
+kconfig	THERMAL_TASK_PRIORITY	int
+kconfig	THERMAL_X86_CRITICAL_C	int
+kconfig	THERMAL_X86_HOT_C	int
+kconfig	THERMAL_X86_PASSIVE_C	int
+kconfig	THERMAL_X86_POLL_MS	int
+kconfig	TIMER_FREQ	int
+kconfig	TIMER_SBI_ONLY	bool
+kconfig	TLB_ASID_SCOPED	bool
+kconfig	TLB_FLUSH_CEILING_PAGES	int
+kconfig	TLB_LOCAL_ONLY	bool
+kconfig	TLB_RETAIN	bool
+kconfig	TLB_SPACE_MASK	bool
+kconfig	TLB_SPACE_PROBE	int
+kconfig	TLB_SPACE_SLOTS_BITS	int
+kconfig	TMPFS_MAX_FILES	int
+kconfig	TMPFS_MAX_KB	int
+kconfig	TOOLBOX_INSTANCES	int
+kconfig	TOPOLOGY_BIND_DEVICE	bool
+kconfig	TOPOLOGY_CAPS_MAX_KB	int
+kconfig	TOPOLOGY_COUNTER_FLOOR	bool
+kconfig	TOPOLOGY_DRIVETRAIN	bool
+kconfig	TOPOLOGY_EXPORTS_TOTAL	int
+kconfig	TOPOLOGY_FLOOR_SECTOR	int
+kconfig	TOPOLOGY_GUEST_DEVICES	int
+kconfig	TOPOLOGY_GUEST_PASSTHROUGH	int
+kconfig	TOPOLOGY_IMPORTS_TOTAL	int
+kconfig	TOPOLOGY_INLINE_FIELDS_MAX	int
+kconfig	TOPOLOGY_INVALID_FALLBACK	bool
+kconfig	TOPOLOGY_INVALID_HALT	bool
+kconfig	TOPOLOGY_ISLAND_WAKE	int
+kconfig	TOPOLOGY_LEAP_ENTRIES	int
+kconfig	TOPOLOGY_LOGIN_KEYS	int
+kconfig	TOPOLOGY_MAX_ACTIVITIES	int
+kconfig	TOPOLOGY_MAX_AUDIO	int
+kconfig	TOPOLOGY_MAX_BOOT_STAGES	int
+kconfig	TOPOLOGY_MAX_CLASSES	int
+kconfig	TOPOLOGY_MAX_DEVICE_ROWS	int
+kconfig	TOPOLOGY_MAX_DISPLAYS	int
+kconfig	TOPOLOGY_MAX_ENVELOPES	int
+kconfig	TOPOLOGY_MAX_FIELDBUS	int
+kconfig	TOPOLOGY_MAX_FIREWALL_ROWS	int
+kconfig	TOPOLOGY_MAX_GUESTS	int
+kconfig	TOPOLOGY_MAX_IMPORTS	int
+kconfig	TOPOLOGY_MAX_ISLANDS	int
+kconfig	TOPOLOGY_MAX_KEYS	int
+kconfig	TOPOLOGY_MAX_LIVEPATCHES	int
+kconfig	TOPOLOGY_MAX_LOGINS	int
+kconfig	TOPOLOGY_MAX_MODELS	int
+kconfig	TOPOLOGY_MAX_NICS	int
+kconfig	TOPOLOGY_MAX_NUMA	int
+kconfig	TOPOLOGY_MAX_PEERS	int
+kconfig	TOPOLOGY_MAX_PIPELINES	int
+kconfig	TOPOLOGY_MAX_POLICIES	int
+kconfig	TOPOLOGY_MAX_ROUTES	int
+kconfig	TOPOLOGY_MAX_SIGNERS	int
+kconfig	TOPOLOGY_MAX_SWAPS	int
+kconfig	TOPOLOGY_MAX_TSN	int
+kconfig	TOPOLOGY_MAX_USB_RULES	int
+kconfig	TOPOLOGY_MAX_USERS	int
+kconfig	TOPOLOGY_MAX_VOLUMES	int
+kconfig	TOPOLOGY_NAME_MAX	int
+kconfig	TOPOLOGY_NEVERALLOW	bool
+kconfig	TOPOLOGY_PEER_NODES	int
+kconfig	TOPOLOGY_SCHED_MAX_KB	int
+kconfig	TOPOLOGY_SIGNER_WARRANTS_TOTAL	int
+kconfig	TOPOLOGY_SOURCE_BUILTIN	bool
+kconfig	TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN	bool
+kconfig	TOPOLOGY_SOURCE_SIGNED_REQUIRED	bool
+kconfig	TOPOLOGY_TARGET_MAX	int
+kconfig	TPM	bool
+kconfig	TPM_CREATE_UNDELETABLE	bool
+kconfig	TPM_PCR_BASE	int
+kconfig	TPM_SPI_BUS	int
+kconfig	UART_16550_TX_FIFO_DEPTH	int
+kconfig	UDP_MAX_SOCKETS	int
+kconfig	UDP_RX_SLOTS	int
+kconfig	USB_ADMIT_WITHOUT_ROWS	bool
+kconfig	USB_BIND_MAX_TIER	int
+kconfig	USB_CDC	bool
+kconfig	USB_CDC_BUFS	int
+kconfig	USB_CDC_CONSOLE	bool
+kconfig	USB_CDC_CONSOLE_BAUD	int
+kconfig	USB_CDC_CONSOLE_BYTES	int
+kconfig	USB_CDC_NTB_KB	int
+kconfig	USB_DWC2	bool
+kconfig	USB_FAULT_BAN	bool
+kconfig	USB_FAULT_BAN_S	int
+kconfig	USB_FAULT_STRIKES	int
+kconfig	USB_FAULT_WINDOW_S	int
+kconfig	USB_HC	bool
+kconfig	USB_HID	bool
+kconfig	USB_HID_ADMIT	bool
+kconfig	USB_HID_MAX_IFACES	int
+kconfig	USB_HID_REFUSE_COMPOSITE	bool
+kconfig	USB_HID_REPEAT_DELAY_MS	int
+kconfig	USB_HID_REPEAT_PERIOD_MS	int
+kconfig	USB_HOST	bool
+kconfig	USB_MAX_DEVICES	int
+kconfig	USB_MAX_PIPES	int
+kconfig	USB_MSC_MEDIUM_CHANGE	bool
+kconfig	USB_MSC_TIMEOUT_MS	int
+kconfig	USB_MSC_XFER_KB	int
+kconfig	USB_NET	bool
+kconfig	USB_PIPE_DEPTH	int
+kconfig	USB_POLL_MS	int
+kconfig	USB_SMSC95XX	bool
+kconfig	USB_STORAGE	bool
+kconfig	USB_STORAGE_VOLUME	bool
+kconfig	USB_UVC	bool
+kconfig	USB_VOLUME_CACHE_KB	int
+kconfig	USB_VOLUME_REPAIR	bool
+kconfig	USB_XHCI	bool
+kconfig	USERLAND_BOTH	bool
+kconfig	USERLAND_LINUX	bool
+kconfig	USERLAND_NATIVE	bool
+kconfig	USERSPACE_FD	bool
+kconfig	USERSPACE_GPL	bool
+kconfig	USERSPACE_KIBI	bool
+kconfig	USERSPACE_RG	bool
+kconfig	USER_ALLOC_BLOCK_KB	int
+kconfig	USER_ALLOC_GUARD_PAGES	bool
+kconfig	USER_ALLOC_MAX_MAPS	int
+kconfig	USER_ALLOC_POISON_FREED	bool
+kconfig	USER_ALLOC_QUARANTINE_KB	int
+kconfig	USER_ALLOC_QUARANTINE_SLOTS	int
+kconfig	USER_ALLOC_RANDOMIZE	bool
+kconfig	USER_ALLOC_SEED_REQUIRED	bool
+kconfig	USER_STACK_MAX_KB	int
+kconfig	USER_STACK_SIZE_KB	int
+kconfig	USE_AUTOMOTIVE	?
+kconfig	USE_DESKTOP	?
+kconfig	USE_GATEWAY	?
+kconfig	USE_GENERIC	?
+kconfig	USE_INDUSTRIAL	?
+kconfig	USE_IOT_HMI	?
+kconfig	USE_ROBOT	?
+kconfig	USE_SERVER	?
+kconfig	USE_WEARABLE	?
+kconfig	VDSO_FORCE_SYSCALL	bool
+kconfig	VFS_MAX_FILES	int
+kconfig	VFS_MAX_MOUNTS	int
+kconfig	VIRTIO_BLK_INFLIGHT	int
+kconfig	VIRTIO_BLK_IRQ_SLICE_US	int
+kconfig	VIRTIO_BLK_QUEUES	int
+kconfig	VIRTIO_BLK_SLOT_KB	int
+kconfig	VIRT_HOSTED	bool
+kconfig	VIRT_NONE	bool
+kconfig	VIRT_SPLIT	bool
+kconfig	VIRT_STATIC	bool
+kconfig	WAIT_SLICE_US	int
+kconfig	WAKE_RING_ENTRIES	int
+kconfig	WAKE_RING_SAMPLE_LOG2	int
+kconfig	WARRANT_DEPTH_MAX	int
+kconfig	WCET	bool
+kconfig	WCET_MAX_POINTS	int
+kconfig	WDT_BCM2835_PM	bool
+kconfig	WDT_BCM2835_PM_ARM	bool
+kconfig	WDT_SBSA	bool
+kconfig	WDT_SP5100_TCO	bool
+kconfig	X86_64_LEVEL_V1	bool
+kconfig	X86_64_LEVEL_V2	bool
+kconfig	X86_64_LEVEL_V3	bool
+kconfig	X86_64_LEVEL_V4	bool
+kconfig	X86_ADX_NEVER	bool
+kconfig	X86_ADX_PROBE	bool
+kconfig	X86_ADX_REQUIRE	bool
+kconfig	X86_AES_NEVER	bool
+kconfig	X86_AES_PROBE	bool
+kconfig	X86_AES_REQUIRE	bool
+kconfig	X86_AP_INIT_DELAY_US	int
+kconfig	X86_AP_SIPI_DELAY_US	int
+kconfig	X86_AP_START_TIMEOUT_MS	int
+kconfig	X86_AP_TRAMPOLINE_PA	hex
+kconfig	X86_AVX2_NEVER	bool
+kconfig	X86_AVX2_PROBE	bool
+kconfig	X86_AVX2_REQUIRE	bool
+kconfig	X86_AVX512BW_NEVER	bool
+kconfig	X86_AVX512BW_PROBE	bool
+kconfig	X86_AVX512BW_REQUIRE	bool
+kconfig	X86_AVX512CD_NEVER	bool
+kconfig	X86_AVX512CD_PROBE	bool
+kconfig	X86_AVX512CD_REQUIRE	bool
+kconfig	X86_AVX512DQ_NEVER	bool
+kconfig	X86_AVX512DQ_PROBE	bool
+kconfig	X86_AVX512DQ_REQUIRE	bool
+kconfig	X86_AVX512F_NEVER	bool
+kconfig	X86_AVX512F_PROBE	bool
+kconfig	X86_AVX512F_REQUIRE	bool
+kconfig	X86_AVX512VL_NEVER	bool
+kconfig	X86_AVX512VL_PROBE	bool
+kconfig	X86_AVX512VL_REQUIRE	bool
+kconfig	X86_AVX_NEVER	bool
+kconfig	X86_AVX_PROBE	bool
+kconfig	X86_AVX_REQUIRE	bool
+kconfig	X86_BMI1_NEVER	bool
+kconfig	X86_BMI1_PROBE	bool
+kconfig	X86_BMI1_REQUIRE	bool
+kconfig	X86_BMI2_NEVER	bool
+kconfig	X86_BMI2_PROBE	bool
+kconfig	X86_BMI2_REQUIRE	bool
+kconfig	X86_BOOT_LIMINE	bool
+kconfig	X86_BOOT_PVH	bool
+kconfig	X86_CET_IBT_NEVER	bool
+kconfig	X86_CET_IBT_PROBE	bool
+kconfig	X86_CET_IBT_REQUIRE	bool
+kconfig	X86_CET_SHSTK_NEVER	bool
+kconfig	X86_CET_SHSTK_PROBE	bool
+kconfig	X86_CET_SHSTK_REQUIRE	bool
+kconfig	X86_CMDLINE_MAX	int
+kconfig	X86_FMA_NEVER	bool
+kconfig	X86_FMA_PROBE	bool
+kconfig	X86_FMA_REQUIRE	bool
+kconfig	X86_FSGSBASE_NEVER	bool
+kconfig	X86_FSGSBASE_PROBE	bool
+kconfig	X86_FSGSBASE_REQUIRE	bool
+kconfig	X86_GBPAGES_NEVER	bool
+kconfig	X86_GBPAGES_PROBE	bool
+kconfig	X86_GBPAGES_REQUIRE	bool
+kconfig	X86_HPET	bool
+kconfig	X86_IMAGE_MAX_MIB	int
+kconfig	X86_INVARIANT_TSC_NEVER	bool
+kconfig	X86_INVARIANT_TSC_PROBE	bool
+kconfig	X86_INVARIANT_TSC_REQUIRE	bool
+kconfig	X86_INVLPGB_NEVER	bool
+kconfig	X86_INVLPGB_PROBE	bool
+kconfig	X86_INVLPGB_REQUIRE	bool
+kconfig	X86_INVPCID_NEVER	bool
+kconfig	X86_INVPCID_PROBE	bool
+kconfig	X86_INVPCID_REQUIRE	bool
+kconfig	X86_IOAPIC_FALLBACK_BASE	hex
+kconfig	X86_IOPORT_BITMAP_PORTS	int
+kconfig	X86_IOPORT_RANGES	int
+kconfig	X86_IRQ_VECTOR_BASE	int
+kconfig	X86_IST_STACK_SIZE_KB	int
+kconfig	X86_KERNEL_GLOBAL_PAGES	bool
+kconfig	X86_LA57_NEVER	bool
+kconfig	X86_LA57_PROBE	bool
+kconfig	X86_LA57_REQUIRE	bool
+kconfig	X86_LAPIC_TIMER_DIVIDE	int
+kconfig	X86_MIT_BHI_NEVER	bool
+kconfig	X86_MIT_BHI_PROBE	bool
+kconfig	X86_MIT_BHI_REQUIRE	bool
+kconfig	X86_MIT_GDS_NEVER	bool
+kconfig	X86_MIT_GDS_PROBE	bool
+kconfig	X86_MIT_GDS_REQUIRE	bool
+kconfig	X86_MIT_L1TF_NEVER	bool
+kconfig	X86_MIT_L1TF_PROBE	bool
+kconfig	X86_MIT_L1TF_REQUIRE	bool
+kconfig	X86_MIT_MDS_TAA_NEVER	bool
+kconfig	X86_MIT_MDS_TAA_PROBE	bool
+kconfig	X86_MIT_MDS_TAA_REQUIRE	bool
+kconfig	X86_MIT_MELTDOWN_NEVER	bool
+kconfig	X86_MIT_MELTDOWN_PROBE	bool
+kconfig	X86_MIT_MELTDOWN_REQUIRE	bool
+kconfig	X86_MIT_RETBLEED_NEVER	bool
+kconfig	X86_MIT_RETBLEED_PROBE	bool
+kconfig	X86_MIT_RETBLEED_REQUIRE	bool
+kconfig	X86_MIT_RFDS_NEVER	bool
+kconfig	X86_MIT_RFDS_PROBE	bool
+kconfig	X86_MIT_RFDS_REQUIRE	bool
+kconfig	X86_MIT_SPECTRE_V2_NEVER	bool
+kconfig	X86_MIT_SPECTRE_V2_PROBE	bool
+kconfig	X86_MIT_SPECTRE_V2_REQUIRE	bool
+kconfig	X86_MIT_SRSO_NEVER	bool
+kconfig	X86_MIT_SRSO_PROBE	bool
+kconfig	X86_MIT_SRSO_REQUIRE	bool
+kconfig	X86_MIT_ZENBLEED_NEVER	bool
+kconfig	X86_MIT_ZENBLEED_PROBE	bool
+kconfig	X86_MIT_ZENBLEED_REQUIRE	bool
+kconfig	X86_MOVBE_NEVER	bool
+kconfig	X86_MOVBE_PROBE	bool
+kconfig	X86_MOVBE_REQUIRE	bool
+kconfig	X86_MSI_VECTORS	int
+kconfig	X86_PCID_NEVER	bool
+kconfig	X86_PCID_PROBE	bool
+kconfig	X86_PCID_REQUIRE	bool
+kconfig	X86_PCI_ECAM_BASE	hex
+kconfig	X86_PCI_MEM32_BASE	hex
+kconfig	X86_PCI_MEM32_SIZE	hex
+kconfig	X86_PCLMULQDQ_NEVER	bool
+kconfig	X86_PCLMULQDQ_PROBE	bool
+kconfig	X86_PCLMULQDQ_REQUIRE	bool
+kconfig	X86_PKS_NEVER	bool
+kconfig	X86_PKS_PROBE	bool
+kconfig	X86_PKS_REQUIRE	bool
+kconfig	X86_PKU_NEVER	bool
+kconfig	X86_PKU_PROBE	bool
+kconfig	X86_PKU_REQUIRE	bool
+kconfig	X86_PMTIMER	bool
+kconfig	X86_PMU_NEVER	bool
+kconfig	X86_PMU_PROBE	bool
+kconfig	X86_PMU_REQUIRE	bool
+kconfig	X86_POPCNT_NEVER	bool
+kconfig	X86_POPCNT_PROBE	bool
+kconfig	X86_POPCNT_REQUIRE	bool
+kconfig	X86_QEMU_DEBUG_EXIT	bool
+kconfig	X86_RDRAND_NEVER	bool
+kconfig	X86_RDRAND_PROBE	bool
+kconfig	X86_RDRAND_REQUIRE	bool
+kconfig	X86_RDSEED_NEVER	bool
+kconfig	X86_RDSEED_PROBE	bool
+kconfig	X86_RDSEED_REQUIRE	bool
+kconfig	X86_SHA_NI_NEVER	bool
+kconfig	X86_SHA_NI_PROBE	bool
+kconfig	X86_SHA_NI_REQUIRE	bool
+kconfig	X86_SMAP_NEVER	bool
+kconfig	X86_SMAP_PROBE	bool
+kconfig	X86_SMAP_REQUIRE	bool
+kconfig	X86_SMEP_NEVER	bool
+kconfig	X86_SMEP_PROBE	bool
+kconfig	X86_SMEP_REQUIRE	bool
+kconfig	X86_SPLIT_LOCK_KERNEL_PANIC	bool
+kconfig	X86_SPLIT_LOCK_NEVER	bool
+kconfig	X86_SPLIT_LOCK_PROBE	bool
+kconfig	X86_SPLIT_LOCK_REQUIRE	bool
+kconfig	X86_SSE4_2_NEVER	bool
+kconfig	X86_SSE4_2_PROBE	bool
+kconfig	X86_SSE4_2_REQUIRE	bool
+kconfig	X86_SVM_NEVER	bool
+kconfig	X86_SVM_PROBE	bool
+kconfig	X86_SVM_REQUIRE	bool
+kconfig	X86_SYSRET	bool
+kconfig	X86_TSC_CALIBRATE_MS	int
+kconfig	X86_TSC_CLOCK_ALWAYS	bool
+kconfig	X86_TSC_CLOCK_INVARIANT	bool
+kconfig	X86_TSC_DEADLINE_NEVER	bool
+kconfig	X86_TSC_DEADLINE_PROBE	bool
+kconfig	X86_TSC_DEADLINE_REQUIRE	bool
+kconfig	X86_TSC_FREQ_CPUID	bool
+kconfig	X86_TSC_WATCHDOG	bool
+kconfig	X86_TSC_WATCHDOG_MS	int
+kconfig	X86_TSC_WATCHDOG_PPM	int
+kconfig	X86_TSC_WATCHDOG_PRIORITY	int
+kconfig	X86_UCODE_LOAD	bool
+kconfig	X86_UMIP_NEVER	bool
+kconfig	X86_UMIP_PROBE	bool
+kconfig	X86_UMIP_REQUIRE	bool
+kconfig	X86_UMWAIT_C02	bool
+kconfig	X86_UMWAIT_TSC_TICKS	int
+kconfig	X86_VIRTIO_MMIO_BASE	hex
+kconfig	X86_VIRTIO_MMIO_MAX	int
+kconfig	X86_VIRTIO_MMIO_STRIDE	hex
+kconfig	X86_VMX_NEVER	bool
+kconfig	X86_VMX_PROBE	bool
+kconfig	X86_VMX_REQUIRE	bool
+kconfig	X86_WAITPKG_NEVER	bool
+kconfig	X86_WAITPKG_PROBE	bool
+kconfig	X86_WAITPKG_REQUIRE	bool
+kconfig	X86_X2APIC_NEVER	bool
+kconfig	X86_X2APIC_PROBE	bool
+kconfig	X86_X2APIC_REQUIRE	bool
+kconfig	X86_XSAVEOPT_NEVER	bool
+kconfig	X86_XSAVEOPT_PROBE	bool
+kconfig	X86_XSAVEOPT_REQUIRE	bool
+kconfig	X86_XSAVES_NEVER	bool
+kconfig	X86_XSAVES_PROBE	bool
+kconfig	X86_XSAVES_REQUIRE	bool
+kconfig	X86_XSAVE_AREA_BYTES	int
+kconfig	X86_XSAVE_NEVER	bool
+kconfig	X86_XSAVE_PROBE	bool
+kconfig	X86_XSAVE_REQUIRE	bool
+kconfig	ZENOH_DECISIONS_KEY	string
+kconfig	ZENOH_DECISION_TOPIC	string
+kconfig	ZENOH_GW	bool
+kconfig	ZENOH_LEASE_MS	int
+kconfig	ZENOH_QUERY_RATE	int
+kconfig	ZENOH_QUERY_TIMEOUT_MS	int
+kconfig	ZENOH_ROUTER_ADDR	string
+kconfig	ZENOH_ROUTER_PORT	int
