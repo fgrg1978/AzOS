@@ -148,6 +148,36 @@ fn an_escaping_create_leaves_no_file() {
     assert_eq!(tmpfs_h::size(b"made"), Some(0));
 }
 
+/// **A directory does not open as a file.** The directory a `Cap<Dir>`
+/// names (`.`, or a name that joins back to it) and a directory beneath it
+/// are refused for every access and every create, truncate or append, and
+/// the refusal changes nothing: the directory and what it holds stay.
+///
+/// **Canary** `dir-opens-as-file-canary`: the backends' directory check is
+/// skipped, an open of the directory answers a descriptor, and the first
+/// assert fails.
+#[test]
+fn a_directory_beneath_a_cap_dir_never_opens_as_a_file() {
+    use vfs::{O_APPEND, O_TRUNC};
+    let _g = serial();
+    mount_tmp();
+    clear_tmp();
+    let _ = vfs::vfs_mkdir(b"/cd/sub");
+    tmpfs_h::write(b"keep", b"kept").unwrap();
+    let mut t = vfs::ScratchFds::new();
+    for (root, name) in [(&b"/cd"[..], &b"."[..]), (b"/cd", b"sub/.."), (b"/cd", b"sub"), (b"/", b"cd"), (b"/cd/sub", b".")] {
+        for flags in [O_RDONLY, O_WRONLY, O_RDWR, O_RDWR | O_CREAT, O_WRONLY | O_TRUNC, O_WRONLY | O_CREAT | O_APPEND] {
+            let fd = vfs::vfs_open_at(&mut t, root, name, flags);
+            if fd >= 0 {
+                vfs::vfs_close(&mut t, fd);
+            }
+            assert_eq!(fd, -1, "{}/{} opened as a file (flags {flags:#x})", String::from_utf8_lossy(root), String::from_utf8_lossy(name));
+        }
+    }
+    assert!(vfs::vfs_stat(b"/cd/sub").is_some_and(|s| s.is_dir), "the refused opens left the directory");
+    assert_eq!(tmpfs_h::size(b"keep"), Some(4), "and what it holds");
+}
+
 /// **The kernel's own open is the open at the root.** `vfs_open(path)` and
 /// `vfs_open_at("/", path without its slash)` answer alike for files that
 /// exist and for files that do not, and an escape from the root is refused on

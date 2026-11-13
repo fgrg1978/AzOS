@@ -208,6 +208,8 @@ fat-hard-error-ignored-canary = []
 azvol-check-never-fails-canary = []
 azvol-unclean-unchecked-canary = []
 ro-open-canary = []
+# A directory opens as a file (capdir).
+dir-opens-as-file-canary = []
 # A full tmpfs entry table hands out slot 0 instead of refusing (tmpfs_rows).
 tmpfs-bound-canary = []
 # The ring-3 mount takes a server's short read as it comes (endpoint_fs).

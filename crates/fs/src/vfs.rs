@@ -1579,7 +1579,7 @@ fn try_backend_stream_open_at(
         None => return Some(NO_IDX),
     };
     let size = match backend.stat(&key) {
-        Some(st) if st.is_dir => return Some(NO_IDX),
+        Some(st) if st.is_dir && !cfg!(feature = "dir-opens-as-file-canary") => return Some(NO_IDX),
         Some(st) => st.size,
         None => {
             if flags & O_CREAT == 0 { return Some(NO_IDX); }
@@ -1626,7 +1626,7 @@ fn try_backend_ro_stream_open(backend: &'static dyn FileSystem, sub: &[u8], flag
     crate::census::add(crate::census::KEY, t_k, t_stat);
     let (size, is_dir, cookie) = backend.stat_brief(&key)?;
     crate::census::add(crate::census::STAT, t_stat, crate::census::now());
-    if is_dir { return None; }
+    if is_dir && !cfg!(feature = "dir-opens-as-file-canary") { return None; }
     let handle = backend.read_handle(cookie);
     let t_inode = crate::census::now();
     let backing = InodeBacking {

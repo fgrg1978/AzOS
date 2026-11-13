@@ -266,6 +266,8 @@ fat-hard-error-ignored-canary = []
 azvol-check-never-fails-canary = []
 azvol-unclean-unchecked-canary = []
 ro-open-canary = []
+# Host canary (fs-tests `capdir`): a directory opens as a file.
+dir-opens-as-file-canary = []
 
 # Gate canary (host suite `fs-tests`): the delete gate is never asked, so an
 # unlink, a rename over a file, a cut below a file's size and a snapshot drop
