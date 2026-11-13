@@ -69,6 +69,11 @@ pub enum Basis {
     /// Refused (site `Module`): a page was still writable after the flip and
     /// the range was unmapped; the first number is the address asked.
     ModuleWx = 13,
+    /// Refused (site `Module`, Kconfig `LX_MODULE_POSTRELOC_DIGEST`): the range
+    /// is not the text placement the build computed for the module, or the
+    /// text about to run is not the relocated text it computed; the first
+    /// number is the address asked.
+    ModulePostReloc = 14,
 }
 
 impl Basis {

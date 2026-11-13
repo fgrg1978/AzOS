@@ -416,7 +416,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         return err(Status::Invalid);
     }
     if POSTRELOC && module_postreloc::placement(MODULE_POSTRELOC, module.as_bytes(), addr, pages * page) != Reloc::Placed {
-        refuse_postreloc(tid, module, "the range is not the text placement the build computed");
+        refuse_postreloc(tid, module, addr, "the range is not the text placement the build computed");
         return err(Status::Refused);
     }
     let pt = azos_sched::current_user_pt();
@@ -465,7 +465,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         Outcome::Admit
     };
     if outcome != Outcome::Admit {
-        refuse_postreloc(tid, module, "the text about to run is not the relocated text the build computed");
+        refuse_postreloc(tid, module, addr, "the text about to run is not the relocated text the build computed");
         match frozen {
             Some(f) => f.abort(),
             None => { azos_mm::vmm::unmap_user_range_and_free(pt, addr as usize, end as usize); }
@@ -501,10 +501,11 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     0
 }
 
-/// A MAP_X refused by the post-relocation digest: counted with the verify
-/// refusals, and its console line limited the same way.
-fn refuse_postreloc(tid: u32, module: &str, why: &str) {
+/// A MAP_X refused by the post-relocation digest: recorded, counted with the
+/// verify refusals, and its console line limited the same way.
+fn refuse_postreloc(tid: u32, module: &str, addr: u64, why: &str) {
     let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
+    crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModulePostReloc, addr);
     if prior < 8 {
         azos_drv_sys::kwarn!("[LX] module map_x REFUSED: tid {} {}: {} (refusal {} RECORDED)", tid, module, why, prior + 1);
     }
