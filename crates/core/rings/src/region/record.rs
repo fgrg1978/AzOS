@@ -16,7 +16,8 @@
 //!         [8..12)     rings (u32, at most MAX_RINGS)
 //!         [16..24)    ts_hz: ticks per second of the timebase clock
 //!         [64..192)   ring table, MAX_RINGS x 16 bytes:
-//!                     offset u32, slot bytes u32, entries u32, source u8
+//!                     offset u32, slot bytes u32, entries u32, source u8,
+//!                     format u8 (the major of the source's own record format)
 //! ring    [0..8)      head (u64): records claimed so far, alone on its line
 //!         [8..16)     base (u64): the first record the ring ever held (a
 //!                     ring that took over from another starts past 0)
@@ -152,6 +153,10 @@ pub struct Envelope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingSpec {
     pub source: u8,
+    /// The major of the source's record format (0: the source has none),
+    /// in the ring's descriptor: a reader that maps the ring alone learns it
+    /// before it reads a record.
+    pub format: u8,
     /// Bytes of a slot: [`ENV_BYTES`] plus the payload, a multiple of 8.
     pub slot_bytes: u32,
     /// Slots, a power of two.
@@ -245,6 +250,7 @@ impl<'a> Layout<'a> {
             put(&mut h, d + 4, &r.slot_bytes.to_le_bytes());
             put(&mut h, d + 8, &r.entries.to_le_bytes());
             h[d + 12] = r.source;
+            h[d + 13] = r.format;
             i += 1;
         }
         h
@@ -335,6 +341,7 @@ struct Geom {
     slot_bytes: usize,
     entries: u64,
     source: u8,
+    format: u8,
 }
 
 impl Geom {
@@ -418,7 +425,7 @@ impl Region {
         for i in 0..r.rings {
             let g = r.desc(i);
             let (off, slot, entries) = (g.0 as usize, g.1 as usize, g.2);
-            let spec = RingSpec { source: 0, slot_bytes: slot as u32, entries };
+            let spec = RingSpec { source: 0, format: 0, slot_bytes: slot as u32, entries };
             if !spec.valid() || off % 64 != 0 || off < HDR_BYTES || off.checked_add(spec.bytes()).map_or(true, |end| end > len) {
                 return Err(OpenError::NotARegion);
             }
@@ -428,19 +435,21 @@ impl Region {
         Ok(Region { ts_hz, ..r })
     }
 
-    fn desc(&self, i: usize) -> (u32, u32, u32, u8) {
+    fn desc(&self, i: usize) -> (u32, u32, u32, u8, u8) {
         let d = OFF_TABLE + i * DESC_BYTES;
         // SAFETY: inside the header (`i < rings <= MAX_RINGS`).
-        unsafe { (read_u32(self.base, d), read_u32(self.base, d + 4), read_u32(self.base, d + 8), *self.base.add(d + 12)) }
+        unsafe {
+            (read_u32(self.base, d), read_u32(self.base, d + 4), read_u32(self.base, d + 8), *self.base.add(d + 12), *self.base.add(d + 13))
+        }
     }
 
     fn geom(&self, i: usize) -> Option<Geom> {
         if i >= self.rings {
             return None;
         }
-        let (off, slot, entries, source) = self.desc(i);
+        let (off, slot, entries, source, format) = self.desc(i);
         // SAFETY: `open` checked the ring lies inside the region.
-        Some(Geom { ring: unsafe { self.base.add(off as usize) }, slot_bytes: slot as usize, entries: entries as u64, source })
+        Some(Geom { ring: unsafe { self.base.add(off as usize) }, slot_bytes: slot as usize, entries: entries as u64, source, format })
     }
 
     /// Rings in the region.
@@ -501,11 +510,17 @@ impl Ring {
     /// # Safety
     /// `ring` is the start of a ring of `spec` inside a live region.
     pub const unsafe fn at(ring: *const u8, spec: RingSpec) -> Ring {
-        Ring { g: Geom { ring: ring as *mut u8, slot_bytes: spec.slot_bytes as usize, entries: spec.entries as u64, source: spec.source } }
+        Ring {
+            g: Geom { ring: ring as *mut u8, slot_bytes: spec.slot_bytes as usize, entries: spec.entries as u64, source: spec.source, format: spec.format },
+        }
     }
 
     pub fn source(&self) -> u8 {
         self.g.source
+    }
+    /// The major of the source's record format, as the region says.
+    pub fn format(&self) -> u8 {
+        self.g.format
     }
     /// Slots in the ring.
     pub fn entries(&self) -> u64 {
@@ -670,7 +685,7 @@ impl Writer {
     /// `ring` is the start of a ring of `spec` inside a live region the
     /// caller owns.
     pub const unsafe fn at(ring: *mut u8, spec: RingSpec) -> Writer {
-        Writer { g: Geom { ring, slot_bytes: spec.slot_bytes as usize, entries: spec.entries as u64, source: spec.source } }
+        Writer { g: Geom { ring, slot_bytes: spec.slot_bytes as usize, entries: spec.entries as u64, source: spec.source, format: spec.format } }
     }
 
     pub fn source(&self) -> u8 {

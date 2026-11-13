@@ -24,7 +24,7 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let specs = [RingSpec { source: rec::SOURCE_SECURITY, slot_bytes: (rec::ENV_BYTES + PAYLOAD) as u32, entries: ENTRIES }];
+        let specs = [RingSpec { source: rec::SOURCE_SECURITY, format: azos_seclog::VERSION, slot_bytes: (rec::ENV_BYTES + PAYLOAD) as u32, entries: ENTRIES }];
         let bytes = rec::region_bytes(&specs);
         let mut mem = vec![0u64; bytes.div_ceil(8) + 8];
         let base = mem.as_mut_ptr() as *mut u8;

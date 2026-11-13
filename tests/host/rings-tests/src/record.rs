@@ -43,9 +43,9 @@ fn mem_len(mem: &[Line]) -> usize {
 
 fn three(entries: u32) -> [RingSpec; 3] {
     [
-        RingSpec { source: KLOG, slot_bytes: 320, entries },
-        RingSpec { source: DECISION, slot_bytes: 64, entries },
-        RingSpec { source: TELEMETRY, slot_bytes: 64, entries },
+        RingSpec { source: KLOG, format: 0, slot_bytes: 320, entries },
+        RingSpec { source: DECISION, format: 0, slot_bytes: 64, entries },
+        RingSpec { source: TELEMETRY, format: 0, slot_bytes: 64, entries },
     ]
 }
 
@@ -240,7 +240,7 @@ fn a_region_of_another_layout_is_refused() {
 fn a_split_regions_segment_opens_alone_and_shows_the_writers_records() {
     const ALIGN: usize = 4096;
     const SECURITY: u8 = 4;
-    let specs = [three(8)[0], three(8)[1], three(8)[2], RingSpec { source: SECURITY, slot_bytes: 256, entries: 8 }];
+    let specs = [three(8)[0], three(8)[1], three(8)[2], RingSpec { source: SECURITY, format: 5, slot_bytes: 256, entries: 8 }];
     let l = Layout { rings: &specs, tail: 3, align: ALIGN };
     assert_eq!(l.tail_offset() % ALIGN, 0, "the segment starts on its boundary");
     assert!(l.tail_offset() >= region_bytes(&specs[..3]), "past the rings before it");
@@ -275,7 +275,7 @@ fn a_split_regions_segment_opens_alone_and_shows_the_writers_records() {
 fn a_later_minor_of_the_region_opens_and_every_ring_reads() {
     const LATER: u8 = 9;
     let mut specs = three(8).to_vec();
-    specs.push(RingSpec { source: LATER, slot_bytes: 64, entries: 8 });
+    specs.push(RingSpec { source: LATER, format: 0, slot_bytes: 64, entries: 8 });
     let (mut m, _) = region(&specs);
     let bytes = region_bytes(&specs);
     let base = m.as_mut_ptr() as *mut u8;
@@ -287,7 +287,7 @@ fn a_later_minor_of_the_region_opens_and_every_ring_reads() {
             *base.add(at) = 0xA5;
         }
         for i in 0..specs.len() {
-            *base.add(64 + 16 * i + 13) = 0x5A;
+            *base.add(64 + 16 * i + 14) = 0x5A;
         }
         Region::open(base, bytes).expect("a later minor opens")
     };

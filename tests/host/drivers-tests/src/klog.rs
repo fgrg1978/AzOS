@@ -23,7 +23,7 @@ struct Region {
 
 impl Region {
     fn new(entries: u32) -> Region {
-        let spec = [RingSpec { source: SOURCE_KLOG, slot_bytes: (rec::ENV_BYTES + PAYLOAD_BYTES) as u32, entries }];
+        let spec = [RingSpec { source: SOURCE_KLOG, format: 0, slot_bytes: (rec::ENV_BYTES + PAYLOAD_BYTES) as u32, entries }];
         let bytes = rec::region_bytes(&spec);
         let mut mem = vec![Line([0; 64]); bytes.div_ceil(64)];
         // SAFETY: a zeroed, 64-aligned, private buffer of the right size.

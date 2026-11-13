@@ -67,7 +67,8 @@ pub const SECURITY_ENTRIES: usize = azos_limits::SEC_LOG_ENTRIES as usize;
 pub const DECISION_ENTRIES: usize = (azos_limits::DECISION_RECORDS_ENTRIES as usize).next_power_of_two();
 
 const fn ring(source: u8, payload: usize, entries: usize) -> RingSpec {
-    RingSpec { source, slot_bytes: (ENV_BYTES + payload) as u32, entries: entries as u32 }
+    let format = if source == SOURCE_SECURITY { azos_seclog::VERSION } else { 0 };
+    RingSpec { source, format, slot_bytes: (ENV_BYTES + payload) as u32, entries: entries as u32 }
 }
 
 const MAX: usize = 4;
