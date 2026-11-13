@@ -209,6 +209,14 @@ pub trait Transport {
     fn call(&self, msg: &mut MsgDesc) -> Result;
 }
 
+/// What a ring stub (`<Name>Ring`) queues through: one entry carrying the
+/// request's words, the header first, with `tag`, and no trap. `false` when
+/// it was not queued (no room, a slot that does not take it). The reply is
+/// read once the entry completed, from wherever the transport left it.
+pub trait RingTransport {
+    fn queue(&self, words: &[u64], tag: u64) -> bool;
+}
+
 // ── capability handles ──────────────────────────────────────────────────
 
 /// A typed capability handle in an interface signature. `T` is a marker for

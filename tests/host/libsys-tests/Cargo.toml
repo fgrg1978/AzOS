@@ -13,6 +13,8 @@ description = "Host-side tests for the pure helpers in crates/core/libsys. The s
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
 azos_rings = { path = "../../../crates/core/rings" }
+# The ring transport the generated `<Name>Ring` stubs queue through (`ring.rs`).
+azos_idl = { path = "../../../crates/core/idl" }
 # The user-code harness: the TAP runner `azos_libsys::utest::run` drives.
 azos_ktest = { path = "../../../crates/core/ktest" }
 
@@ -30,6 +32,8 @@ spawned-task-is-tid-canary = []
 cqe-tag-mismatch-canary = []
 # An explicit DMA unmap leaves the drop armed (`crates/core/libsys/src/device.rs`).
 dma-unmapped-twice-canary = []
+# A ring stub's call lands in the first window, not its slot's (`crates/core/libsys/src/ring.rs`).
+call-slot-window-canary = []
 
 # Reproduce the kernel's release profile: overflow-checks is what turns a
 # wrapping computation into a panic, and the clock conversion below exists

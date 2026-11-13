@@ -31,7 +31,7 @@
 #![no_main]
 
 use azos_libsys as sys;
-use sys::dev::{BehaviorCall, MotorCall, MotorClient, MotorIdl, Regs, Sample, SensorIdl};
+use sys::dev::{BehaviorCall, MotorCall, MotorClient, MotorRing, Regs, Sample, SensorRing};
 
 // The companion link, client side: the same Noise session as the kernel's own link
 // (Noise since D9). Every frame this client sends
@@ -262,11 +262,13 @@ impl Readings {
     }
 
     fn through_ring(ring: &sys::ring::Ring, caps: &[isize; SENSORS]) -> Option<Readings> {
-        let hdr = sys::dev::header(SensorIdl::ID, SensorIdl::LEVEL, SensorIdl::OP_READ);
+        // Sensor `i`'s stub: its endpoint, and its own window of the ring.
+        let stub = |i: usize| {
+            sys::CapRef::from_raw(caps[i].max(0) as u32).map(|ep| SensorRing::new(sys::ring::CallSlot::new(ring, ep, sensor_window(i))))
+        };
         let mut asked = 0;
-        for (i, &c) in caps.iter().enumerate() {
-            let Some(ep) = sys::CapRef::from_raw(c.max(0) as u32) else { continue };
-            if ring.call(ep, sensor_window(i), &[hdr], TAG_SENSOR + i as u64) {
+        for i in 0..SENSORS {
+            if stub(i).is_some_and(|s| s.read(TAG_SENSOR + i as u64)) {
                 asked += 1;
             }
         }
@@ -276,7 +278,7 @@ impl Readings {
         let ok = ring_drain(ring, |c| {
             let i = c.tag().wrapping_sub(TAG_SENSOR) as usize;
             if i < SENSORS && c.result() == Ok(0) && !c.refused() {
-                out[i] = sys::dev::reply_value::<Sample>(&ring.reply(sensor_window(i))).ok();
+                out[i] = stub(i).and_then(|s| sys::dev::value(s.read_reply(&s.transport().reply_words())).ok());
                 answered[i] = true;
                 served += 1;
             }
@@ -434,8 +436,7 @@ fn command_ring_submit(left: i32, right: i32) -> bool {
     let Some(ring) = ring() else { return false };
     // SAFETY: written once by `motor_caps_init`; read by value.
     let Some(ep) = sys::CapRef::from_raw(unsafe { CAP_LEFT }) else { return false };
-    let hdr = sys::dev::header(MotorIdl::ID, MotorIdl::LEVEL, MotorIdl::OP_COMMAND);
-    if !ring.call(ep, motor_window(0), &[hdr, left as i64 as u64, right as i64 as u64], TAG_MOTOR) {
+    if !MotorRing::new(sys::ring::CallSlot::new(ring, ep, motor_window(0))).command(TAG_MOTOR, left, right) {
         sys::print(b"[companion_client] FAILED: ioring command: push refused\n");
         return false;
     }

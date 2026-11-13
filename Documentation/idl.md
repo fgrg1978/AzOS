@@ -63,6 +63,7 @@ For `trait Name`:
 | `NameClient<T: Transport>` | the endpoint-call stub: packs the arguments into a `MsgDesc`, calls the transport, unpacks the reply. `NameClient::new(transport)`; `with_deadline(ns)` makes every call carry that absolute deadline (monotonic clock; 0 none) |
 | `NameDirect<S: Name>` | the direct-call stub: the same calls on an implementation in this address space, with no message |
 | `NamePlaced<S, T>` | an enum `Direct(NameDirect<S>)` / `Endpoint(NameClient<T>)` that implements `NameCall`; the host that holds it picks the variant per call from the driver's current placement |
+| `NameRing<T: RingTransport>` | the ring stub: `method(tag, args..) -> bool` queues the request as one entry through the transport with no trap (`false`: not queued, or an op that carries capability entries, which a ring entry does not), and `method_reply(&words)` decodes the reply the completed entry left, status first. `azos_libsys::ring::CallSlot` is the transport of an io_ring's `OP_CALL`: a ring, an endpoint and a message window. A method named `<other>_reply` is refused at expansion |
 
 `NameIdl::dispatch(server, &req, &mut reply)` decodes the request, calls the
 trait implementation and writes the reply. The reply is always valid: its

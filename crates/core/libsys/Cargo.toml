@@ -35,3 +35,6 @@ cqe-tag-mismatch-canary = []
 # explicit unmap leaves the mapping's drop armed, so the binding is unmapped
 # twice.
 dma-unmapped-twice-canary = []
+# Canary of the ring stubs' transport, never in a build (`libsys-tests` enables
+# it): a CallSlot queues its call in the first window, not its own.
+call-slot-window-canary = []

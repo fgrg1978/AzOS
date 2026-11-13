@@ -135,7 +135,8 @@ Source: `crates/core/libsys/src/lib.rs`, `ioring.rs`, `pipe.rs`, `dev.rs`,
 
 An interface is a Rust trait annotated `#[azos_interface(id = N, level = L)]`.
 From one op table the attribute generates the server dispatcher, an
-endpoint-call stub, a direct-call stub and the caller's trait that both stubs
+endpoint-call stub, a direct-call stub, a ring stub (`<Name>Ring`: each call
+queued as one io_ring entry, no trap) and the caller's trait that the stubs
 implement. [idl.md](idl.md#generated-items) lists every generated item and the
 wire form.
 

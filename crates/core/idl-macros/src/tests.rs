@@ -313,3 +313,13 @@ fn explicit_op_numbers_are_all_or_nothing() {
     rejects("trait T { #[op = 3] #[op = 4] fn a(&mut self); }", "`#[op]` twice");
     rejects("trait T { #[op(3)] fn a(&mut self); }", "`#[op = N]` takes a `u16` constant expression");
 }
+
+// ── the ring stub ───────────────────────────────────────────────────────
+
+#[test]
+fn every_interface_gets_a_ring_stub_and_a_reply_name_may_not_collide() {
+    let t = accepts("trait Probe { fn ping(&self, v: u32) -> u32; }");
+    assert!(t.contains("struct ProbeRing"), "{t}");
+    assert!(t.contains("fn ping_reply"), "{t}");
+    rejects("trait Probe { fn ping(&self) -> u32; fn ping_reply(&self) -> u32; }", "collides with the ring stub");
+}

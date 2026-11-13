@@ -69,10 +69,10 @@ pub mod pwm;
 pub use pwm::{Pwm, PwmCall, PwmClient, PwmIdl, PWM_ID};
 
 pub mod motor;
-pub use motor::{Motor, MotorCall, MotorClient, MotorIdl, MOTOR_ID};
+pub use motor::{Motor, MotorCall, MotorClient, MotorIdl, MotorRing, MOTOR_ID};
 
 pub mod sensor;
-pub use sensor::{Sample, Sensor, SensorCall, SensorClient, SensorIdl, SENSOR_ID};
+pub use sensor::{Sample, Sensor, SensorCall, SensorClient, SensorIdl, SensorRing, SENSOR_ID};
 
 pub mod frame;
 pub use frame::{Frame, FrameCall, FrameClient, FrameIdl, FRAME_ID};

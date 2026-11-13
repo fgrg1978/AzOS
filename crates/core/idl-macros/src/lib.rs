@@ -324,6 +324,13 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         }
         seen.push(up);
     }
+    // The ring stub decodes `NAME`'s reply with `NAME_reply`.
+    for m in &methods {
+        let reply = format!("{}_reply", m.ident);
+        if let Some(c) = methods.iter().find(|o| o.ident == reply) {
+            errs.push(syn::Error::new_spanned(&c.ident, "azos_interface: a method named `<other>_reply` collides with the ring stub's decoder of `<other>`"));
+        }
+    }
     if let Some(mut first) = errs.pop() {
         while let Some(e) = errs.pop() {
             first.combine(e);
@@ -343,6 +350,7 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
     let client = format_ident!("{}Client", tname);
     let direct = format_ident!("{}Direct", tname);
     let placed = format_ident!("{}Placed", tname);
+    let ring = format_ident!("{}Ring", tname);
     let id = args.id;
     let level = args.level;
     let words_limit = match args.words {
@@ -366,6 +374,7 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
     let mut client_fns = Vec::new();
     let mut direct_fns = Vec::new();
     let mut placed_fns = Vec::new();
+    let mut ring_fns = Vec::new();
 
     for (i, m) in methods.iter().enumerate() {
         let pos = (i + 1) as u16;
@@ -469,6 +478,35 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
                     Self::Direct(__stub) => <#direct<S> as #call_trait>::#mname(__stub #( , #pnames )*),
                     Self::Endpoint(__stub) => <#client<T> as #call_trait>::#mname(__stub #( , #pnames )*),
                 }
+            }
+        });
+        let reply_fn = format_ident!("{}_reply", mname);
+        let r_doc = format!("Queue `{mname_s}` as one ring entry with `tag`: `false` when it was not queued, or when the op carries capability entries, which a ring entry does not.");
+        let d_doc = format!("Decode the reply of a completed `{mname_s}` entry from the words it left, status first.");
+        ring_fns.push(quote! {
+            #[doc = #r_doc]
+            pub fn #mname(&self, tag: u64 #( , #pnames : #ptys )*) -> bool {
+                let mut msg = ::azos_idl::MsgDesc::default();
+                {
+                    let mut w = ::azos_idl::Writer::new(&mut msg);
+                    w.word(::azos_idl::header(#idl_ty::ID, #idl_ty::LEVEL, #idl_ty::#op_const));
+                    #( <#ptys as ::azos_idl::Wire>::put(&#pnames, &mut w); )*
+                    w.finish();
+                }
+                msg.n_caps == 0 && ::azos_idl::RingTransport::queue(&self.transport, &msg.words[..msg.n_words as usize], tag)
+            }
+            #[doc = #d_doc]
+            pub fn #reply_fn(&self, words: &[u64]) -> ::azos_idl::Result<#ret> {
+                let mut msg = ::azos_idl::MsgDesc::default();
+                let n = words.len().min(msg.words.len());
+                msg.words[..n].copy_from_slice(&words[..n]);
+                msg.n_words = n as u8;
+                let mut r = ::azos_idl::Reader::new(&msg);
+                r.status()?;
+                r.expect_reply(#idl_ty::#rep_words_c, 0)?;
+                let out = <#ret as ::azos_idl::Wire>::get(&mut r);
+                r.finish()?;
+                ::azos_idl::__private::Ok(out)
             }
         });
         let direct_recv = if m.mutable { quote!(&mut self.0) } else { quote!(&self.0) };
@@ -626,6 +664,28 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
 
         impl<S: #tname, T: ::azos_idl::Transport> #call_trait for #placed<S, T> {
             #(#placed_fns)*
+        }
+
+        /// The ring stub: each call is one entry queued through the
+        /// transport, with no trap; its reply is decoded from the words the
+        /// completed entry left. Words only: an op that carries capability
+        /// entries is not queued.
+        // reason: generated for every interface; most are never on a ring.
+        #[allow(dead_code)]
+        #vis struct #ring<T: ::azos_idl::RingTransport> {
+            transport: T,
+        }
+
+        // reason: generated for every interface; a caller queues the ops it uses.
+        #[allow(dead_code)]
+        impl<T: ::azos_idl::RingTransport> #ring<T> {
+            pub const fn new(transport: T) -> Self {
+                Self { transport }
+            }
+            pub fn transport(&self) -> &T {
+                &self.transport
+            }
+            #(#ring_fns)*
         }
     }
 }

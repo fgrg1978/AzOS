@@ -571,6 +571,33 @@ mod rings_ports_calls {
         assert_eq!(r.reply(128)[..2], [0xAB_0001_0001, 9]);
     }
 
+    #[azos_idl::azos_interface(id = 0x5052_4F42, level = 1)]
+    trait Probe {
+        fn scale(&self, v: u32, by: u32) -> u32;
+    }
+
+    /// A generated ring stub queues its call as one `OP_CALL` entry in the
+    /// slot's window, with the IDL header first and the tag it was given, and
+    /// decodes the reply the window holds once the entry completed.
+    ///
+    /// **Canary** `call-slot-window-canary`: the call lands in the first
+    /// window, where another call in flight has its own.
+    #[test]
+    fn a_ring_stub_queues_on_its_slot_and_decodes_the_window() {
+        let mut p = page(IO_RING_VERSION);
+        let r = ring_over(&mut p);
+        let ep = CapRef::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(4)).unwrap();
+        let slot = ring::CallSlot::new(&r, ep, 256);
+        let stub = ProbeRing::new(slot);
+        assert!(stub.scale(17, 6, 7));
+        let hdr = azos_idl::header(ProbeIdl::ID, ProbeIdl::LEVEL, ProbeIdl::OP_SCALE);
+        assert_eq!(entry(&p, 0), (OP_CALL, 0, ep.raw(), 256, 3, 0, 0, 17));
+        assert_eq!([word_at(&p, DATA + 256), word_at(&p, DATA + 264), word_at(&p, DATA + 272)], [hdr, 6, 7]);
+        p.0[DATA + 256..DATA + 264].copy_from_slice(&azos_idl::STATUS_OK.to_ne_bytes());
+        p.0[DATA + 264..DATA + 272].copy_from_slice(&42u64.to_ne_bytes());
+        assert_eq!(stub.scale_reply(&slot.reply_words()), Ok(42));
+    }
+
     /// No word, too many, a misaligned window or one past the buffer: refused,
     /// nothing queued.
     #[test]

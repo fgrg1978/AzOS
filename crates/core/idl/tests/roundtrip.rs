@@ -460,3 +460,65 @@ fn lending_with_no_rights_lends_nothing() {
     assert_eq!(Lent::<Motor>::dup(9, 0).get(), None);
     assert_eq!(Lent::<Motor>::dup(9, 0), Lent::none());
 }
+
+/// A ring that keeps what was queued and answers each entry as the kernel's
+/// `OP_CALL` would: the dispatcher's reply, status first, in the entry's
+/// window.
+struct RingLoopback {
+    server: RefCell<CalcImpl>,
+    queued: RefCell<Vec<(u64, Vec<u64>)>>,
+    room: Cell<usize>,
+}
+impl RingTransport for &RingLoopback {
+    fn queue(&self, words: &[u64], tag: u64) -> bool {
+        if self.room.get() == 0 {
+            return false;
+        }
+        self.room.set(self.room.get() - 1);
+        self.queued.borrow_mut().push((tag, words.to_vec()));
+        true
+    }
+}
+impl RingLoopback {
+    /// The completion of the `i`th entry: the reply words.
+    fn complete(&self, i: usize) -> Vec<u64> {
+        let words = &self.queued.borrow()[i].1;
+        let mut req = MsgDesc { version: MSG_VERSION, n_words: words.len() as u8, ..MsgDesc::default() };
+        req.words[..words.len()].copy_from_slice(words);
+        let mut rep = MsgDesc::default();
+        let _ = CalcIdl::dispatch(&mut *self.server.borrow_mut(), &req, &mut rep);
+        rep.words[..rep.n_words as usize].to_vec()
+    }
+}
+
+/// The ring stub queues the same words the client stub sends, with the tag,
+/// and decodes the reply the entry left; an op with capability entries is
+/// not queued, and neither is one the ring has no room for.
+#[test]
+fn the_ring_stub_queues_the_client_stubs_words_and_decodes_the_reply() {
+    let rl = RingLoopback { server: RefCell::new(CalcImpl::default()), queued: RefCell::new(Vec::new()), room: Cell::new(3) };
+    let ring = CalcRing::new(&rl);
+    assert!(ring.add(7, 40, 2));
+    assert!(ring.neg(8, -5));
+    assert!(!ring.actuate(9, Cap::from_raw(0x55), [1, 2, 3]), "a capability entry does not fit a ring entry");
+    assert!(ring.nothing(10));
+    assert!(!ring.add(11, 1, 1), "no room");
+
+    let lb = Loopback::new();
+    let mut c = CalcClient::new(&lb);
+    assert_eq!(c.add(40, 2), Ok(42));
+    let sent = *lb.last_req.borrow();
+    let q = rl.queued.borrow().clone();
+    assert_eq!(q.iter().map(|e| e.0).collect::<Vec<_>>(), vec![7, 8, 10]);
+    assert_eq!(q[0].1, sent.words[..sent.n_words as usize].to_vec(), "the client stub's words");
+
+    assert_eq!(ring.add_reply(&rl.complete(0)), Ok(42));
+    assert_eq!(ring.neg_reply(&rl.complete(1)), Ok(5));
+    assert_eq!(ring.nothing_reply(&rl.complete(2)), Ok(()));
+    // The window the kernel left: status first, zeros past the reply.
+    let mut window = [0u64; MSG_WORDS_MAX];
+    let r = rl.complete(0);
+    window[..r.len()].copy_from_slice(&r);
+    assert_eq!(ring.add_reply(&window), Ok(42));
+    assert_eq!(ring.add_reply(&[]), Err(IdlError::Malformed), "no status word");
+}

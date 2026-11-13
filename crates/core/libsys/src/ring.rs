@@ -149,6 +149,38 @@ fn io_error(w: i32) -> IoError {
     IoError::from_word(w as isize)
 }
 
+/// One call of a [`Ring`] in flight: the kernel-hosted endpoint a
+/// generated `<Name>Ring` stub queues its `OP_CALL` entry on, and the
+/// message window the entry uses, where its reply is read back
+/// ([`CallSlot::reply_words`]). Each call in flight needs a window of its own.
+#[derive(Clone, Copy)]
+pub struct CallSlot<'a> {
+    ring: &'a Ring,
+    ep: CapRef<'a, Endpoint>,
+    window: u32,
+}
+
+impl<'a> CallSlot<'a> {
+    #[inline(always)]
+    pub fn new(ring: &'a Ring, ep: CapRef<'a, Endpoint>, window: u32) -> Self {
+        Self { ring, ep, window }
+    }
+
+    /// The window once the entry completed: the reply, status first.
+    #[inline(always)]
+    pub fn reply_words(&self) -> [u64; CALL_WORDS] {
+        self.ring.reply(self.window)
+    }
+}
+
+impl azos_idl::RingTransport for CallSlot<'_> {
+    #[inline(always)]
+    fn queue(&self, words: &[u64], tag: u64) -> bool {
+        let window = if cfg!(feature = "call-slot-window-canary") { 0 } else { self.window };
+        self.ring.call(self.ep, window, words, tag)
+    }
+}
+
 impl Ring {
     /// The ring `cap` names, whose page is mapped at `va`: refused (and `cap`
     /// closed) for an address that is no page or a page of another layout.

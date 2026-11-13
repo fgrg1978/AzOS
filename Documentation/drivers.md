@@ -203,6 +203,7 @@ A device is not a syscall number and not a capability kind. A task that may read
 | `<Name>Client<T: Transport>` | Endpoint-call stub: packs arguments into a `MsgDesc`, calls the transport, unpacks the reply |
 | `<Name>Idl::dispatch` | Server dispatcher: decodes the op and arguments, calls the implementation, encodes the reply |
 | `<Name>Direct<S>` | Direct-call stub: the same call in process with no message (the kernel-host placement) |
+| `<Name>Ring<T: RingTransport>` | Ring stub: each call queued as one io_ring entry with a tag, no trap; the reply decoded from the words the completed entry left |
 | `<Name>Call` | The caller's trait, implemented by both stubs, so users do not know where the implementation is placed |
 | `<Name>Idl::OPS` | The op table (`OpInfo` per method) |
 
