@@ -1,3 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # tools/lint/public_docs_lint.py exceptions: rule<TAB>file<TAB>text<TAB>reason
+stage	config/axes/Kconfig.build	experimental and micro	the defconfig is named experimental
+stage	config/kernel/Kconfig.hardening	experimental-zicfilp	the LLVM feature name
+stage	config/subsys/Kconfig.net	local experimental EtherType	IEEE 802 names the EtherType range for local experimental use
