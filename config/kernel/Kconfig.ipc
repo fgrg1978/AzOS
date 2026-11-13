@@ -212,7 +212,8 @@ config CAP_WEAK
 
 config DOMAIN_CAP
     bool "A spawn mints a Cap<Domain> for the child: alert and narrow by handle"
-    default y if !MICRO
+    default y if !MICRO && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_SERVER || PRESET_DESKTOP)
+    default y if !MICRO && (PRESET_GENERIC || PRESET_AUTOMOTIVE || PRESET_FIRMWARE || PRESET_GATEWAY || PRESET_MICROVM)
     default n
     help
       SYS_SPAWN_EX (SpawnReq version 3) puts a handle to the child's Domain
@@ -236,6 +237,11 @@ config DOMAIN_CAP
       store and a user-memory write on the spawn path; 4 B of flags per Domain
       (MAX_TASKS). Not on AzOS-micro, which has one capability table per task
       and no spawn.
+
+      Default per domain: on for robot, industrial, server and desktop, whose
+      supervisors (compmgr, logind, sh) stop and watch the Domains they start;
+      off for IoT/HMI and wearable, a fixed component set where the slot per
+      spawn and the code are not paid for. The other presets keep it on.
 
 config DOMAIN_DEATH_NOTICE
     bool "A Domain's end is a port source (PORT_SRC_DOMAIN)"
