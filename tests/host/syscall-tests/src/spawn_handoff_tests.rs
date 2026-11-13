@@ -213,9 +213,9 @@ fn entry(fd: u32, handle: CapHandle, offered: bool) -> Move {
 
 /// **A badge the kernel stamped at seeding is never handed on**, nor any copy
 /// of it: the grant carries `Warrant::STAMPED`, every derive and move keeps
-/// it, and its server may read authority into the badge. A DUP through a
-/// message gives the copy a parent, so "a root" would not have caught it. Only
-/// a badge a server minted from an unbadged source goes.
+/// it, and its server may read authority into the badge. A DUP of one through a
+/// message is refused outright. Only a badge a server minted from an unbadged
+/// source goes.
 ///
 /// **Canaries.** Drop the `stamped` test from `check_held`: the seeded grant
 /// and its DUP are planned. Seed `grant_badged` without `STAMPED`: the same.
@@ -233,10 +233,8 @@ fn a_kernel_stamped_badge_and_its_copies_are_refused() {
     let mut x = CapXfer::new(peer_seeded, true);
     x.rights = Some(CapPerms::WRITE.union(CapPerms::TRANSFER));
     let mut out = [CapHandle::from_raw(0); 1];
-    cap_store::move_caps(CHILD, SHELL, &[x], true, &mut out).expect("the DUP");
-    let w = cap_store::read_table(SHELL, |t| t.warrant_of(out[0])).flatten().unwrap();
-    assert_ne!(w.parent, 0, "the DUP has a parent: a root test would let it through");
-    assert_eq!(plan(SHELL, &[entry(0, out[0], false)]).err(), Some(Errno::ECAPPERMS), "a stamped badge's copy was handed on");
+    // A stamped badge cannot be DUPed through a message at all, so no copy exists to hand on.
+    assert!(cap_store::move_caps(CHILD, SHELL, &[x], true, &mut out).is_err(), "a stamped badge was DUPed through a message");
     assert!(plan(SHELL, &[entry(0, s.lent, false)]).is_ok(), "the server's derived badge is refused");
     teardown();
 }
