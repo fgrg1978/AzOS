@@ -276,7 +276,7 @@ def run_ids(root, ids):
         try:
             ok, msg = run_mutant(root, mid, muts[mid], out_root)
         except (Interrupted, KeyboardInterrupt) as e:
-            print("mutate: %s: interrupted (%s); the scratch copy is restored" % (mid, e or "SIGINT"))
+            print("mutate: %s: interrupted (%s); the scratch copy is restored" % (mid, str(e) or "SIGINT"))
             return 130
         print("mutate: %s %s" % (mid, msg))
         bad |= not ok
