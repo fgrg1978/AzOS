@@ -202,3 +202,7 @@ memobj-hold-canary = []
 memobj-map-unrecorded-canary = []
 memobj-inherit-unmarked-canary = []
 memobj-resolve-one-answer-canary = []
+# Pulled in by #[path] from crates/core/mm/src/pmm.rs.
+mem-ceiling-skip-canary = []
+mem-image-skip-canary = []
+mem-window-skip-canary = []
