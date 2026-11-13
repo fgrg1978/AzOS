@@ -77,6 +77,13 @@ decision-refusal-ordinary-canary = []
 decision-report-loss-miscount-canary = []
 decision-sink-drop-silent = []
 refusal-shares-stop-band-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/effect_gate.rs.
+effect-irreversible-durable = []
+irreversible-full-row-canary = []
+irreversible-ignores-failure-canary = []
+irreversible-off-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/logger.rs.
+irreversible-no-wait-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
