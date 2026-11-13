@@ -38,7 +38,7 @@ use core::{
 };
 
 use super::{
-    check, errno_of, nosys,
+    check, errno_of, nosys, read_check,
     fdtab::{self, Kind, OpenFile, STDIN_STREAM},
     pure::{self, DirEntry},
 };
@@ -296,7 +296,7 @@ pub(crate) fn read(fd: c_int, buf: &mut [u8]) -> Result<usize> {
         Kind::Console if f.handle == STDIN_STREAM => {
             check(azos_libsys::console_wait(n, azos_libsys::CONSOLE_WAIT_FOREVER))
         }
-        Kind::File | Kind::Pipe => check(azos_libsys::file_read_typed(f.handle, n)),
+        Kind::File | Kind::Pipe => read_check(azos_libsys::file_read_typed(f.handle, n)),
         Kind::Dir => Err(Errno(EISDIR)),
         Kind::Console => Err(Errno(EBADF)),
     }

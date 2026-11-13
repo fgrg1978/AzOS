@@ -203,14 +203,14 @@ pub const STATUS_ERRNO: [(azos_abi::error::Status, i32); azos_abi::error::Status
         (N::NoMemory, ENOMEM), (N::Again, EAGAIN), (N::Busy, EBUSY), (N::Interrupted, EINTR),
         (N::TimedOut, ETIMEDOUT), (N::Canceled, ECANCELED), (N::Deadline, ETIMEDOUT), (N::Deadlock, EDEADLK),
         (N::Quota, EDQUOT), (N::AbiVersion, ENOEXEC), (N::BadHandle, EBADF), (N::CapKind, EBADF),
-        (N::CapPerms, EACCES), (N::CapStale, EBADF), (N::Revoked, EPIPE), (N::TableFull, EMFILE),
+        (N::CapPerms, EACCES), (N::CapStale, EBADF), (N::Revoked, EBADF), (N::TableFull, EMFILE),
         (N::Denied, EACCES), (N::NotOwner, EPERM), (N::NotFound, ENOENT), (N::Exists, EEXIST),
         (N::NotDir, ENOTDIR), (N::IsDir, EISDIR), (N::NotEmpty, ENOTEMPTY), (N::NameTooLong, ENAMETOOLONG),
         (N::NoSpace, ENOSPC), (N::ReadOnly, EROFS), (N::Io, EIO), (N::NoDevice, ENODEV),
         (N::BrokenPipe, EPIPE), (N::Eof, EIO), (N::Purged, EIO), (N::NoTask, ESRCH),
         (N::NotChild, ECHILD), (N::PeerDied, EPIPE), (N::NoSenders, EPIPE), (N::Over, EIO),
-        (N::MsgForm, EIO), (N::RtProxy, EIO), (N::Admission, EIO), (N::Topology, EACCES),
-        (N::Safety, EPERM), (N::Auth, EACCES), (N::Replay, EPERM), (N::Signature, EPERM),
+        (N::MsgForm, EIO), (N::RtProxy, EIO), (N::Admission, EAGAIN), (N::Topology, EACCES),
+        (N::Safety, EPERM), (N::Auth, EPERM), (N::Replay, EPERM), (N::Signature, EPERM),
         (N::Rollback, EPERM),
     ]
 };
@@ -231,4 +231,16 @@ pub fn errno_of_native(ret: isize) -> i32 {
         Some(s) => STATUS_ERRNO[s.index()].1,
         None => 5,
     }
+}
+
+/// A native read's answer as a POSIX read's: the bytes read, 0 at the end of
+/// a stream (`Eof` is a clean end), or the errno of the failure.
+pub fn read_of_native(ret: isize) -> Result<usize, i32> {
+    if ret >= 0 {
+        return Ok(ret as usize);
+    }
+    if ret as i64 == azos_abi::error::Status::Eof.to_syscall_ret() {
+        return Ok(0);
+    }
+    Err(errno_of_native(ret))
 }

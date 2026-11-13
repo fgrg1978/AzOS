@@ -145,12 +145,17 @@ fn every_native_futex_answer_reaches_linux_through_the_table() {
 /// The bare `-1` (`Refused`) of a file read or write reaches a Linux program
 /// as EPERM, as relibc's `check` answers it (relibc-azos-tests holds the two
 /// equal): each of the personality's four file transfers names EPERM as its
-/// generic errno.
+/// generic errno, and the reads answer the end of a stream as 0.
 #[test]
 fn a_refused_file_transfer_is_eperm_as_in_relibc() {
     let linux = code(include_str!("../../../../crates/core/syscall/src/linux.rs"));
-    for call in ["sys_file_write_typed(", "sys_file_read_typed(", "file_write_typed_kbuf(", "file_read_typed_kbuf("] {
-        let at = linux.find(&format!("lx::errno_from_native(crate::handlers::{call}")).unwrap_or_else(|| panic!("{call} moved"));
+    for (via, call) in [
+        ("errno_from_native", "sys_file_write_typed("),
+        ("read_from_native", "sys_file_read_typed("),
+        ("errno_from_native", "file_write_typed_kbuf("),
+        ("read_from_native", "file_read_typed_kbuf("),
+    ] {
+        let at = linux.find(&format!("lx::{via}(crate::handlers::{call}")).unwrap_or_else(|| panic!("{call} moved"));
         let tail = &linux[at..(at + 200).min(linux.len())];
         assert!(tail.contains("),le::EPERM)"), "{call} names another generic errno: {tail}");
     }

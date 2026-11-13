@@ -281,4 +281,14 @@ mod tests {
             assert_eq!(errno_of_native(-w), 5, "-{w}");
         }
     }
+
+    /// A read at the end of a stream is a clean end (0), as the personality's.
+    #[test]
+    fn a_read_at_the_end_of_a_stream_is_a_clean_end() {
+        use azos_abi::error::Status;
+        assert_eq!(read_of_native(Status::Eof.to_syscall_ret() as isize), Ok(0));
+        assert_eq!(read_of_native(5), Ok(5));
+        assert_eq!(read_of_native(Status::Io.to_syscall_ret() as isize), Err(5));
+        assert_eq!(azos_linux_abi::read_from_native(Status::Eof.to_syscall_ret(), 5), 0);
+    }
 }

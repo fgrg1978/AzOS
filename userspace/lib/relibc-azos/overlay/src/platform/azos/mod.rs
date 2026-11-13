@@ -79,6 +79,12 @@ pub(crate) fn check(ret: isize) -> Result<usize> {
     if ret < 0 { Err(errno_of(ret)) } else { Ok(ret as usize) }
 }
 
+/// A native read's answer as a POSIX read's: the end of a stream is 0
+/// ([`pure::read_of_native`]).
+pub(crate) fn read_check(ret: isize) -> Result<usize> {
+    pure::read_of_native(ret).map_err(Errno)
+}
+
 /// The refusal for what the native model does not have.
 pub(crate) const fn nosys<T>() -> Result<T> {
     Err(Errno(ENOSYS))

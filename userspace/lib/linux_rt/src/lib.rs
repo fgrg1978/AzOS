@@ -1218,7 +1218,7 @@ impl<N: Native> Runtime<N> {
             Kind::File | Kind::Pipe => {
                 // SAFETY: as `sys_write`.
                 let dst = unsafe { user_slice_mut(buf, n) };
-                lx::errno_from_native(self.native.handle_read(e.handle, dst), le::EIO)
+                lx::read_from_native(self.native.handle_read(e.handle, dst), le::EIO)
             }
             Kind::Dir => neg(le::EISDIR),
             Kind::Closed => neg(le::EBADF),
@@ -1243,7 +1243,7 @@ impl<N: Native> Runtime<N> {
         } else {
             lx::iov::readv(&mut UserIov, iov, cnt, &mut bounce, |b| match e.kind {
                 Kind::Console => 0,
-                _ => lx::errno_from_native(self.native.handle_read(e.handle, b), le::EIO),
+                _ => lx::read_from_native(self.native.handle_read(e.handle, b), le::EIO),
             })
         }
     }

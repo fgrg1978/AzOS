@@ -119,9 +119,12 @@ pub mod errno {
 /// new status does not build until it has a row here). `Refused` is the
 /// generic refusal: [`errno_from_native`] answers the caller's own errno for
 /// it, and `EPERM` is what a caller with none gets. A capability that does not
-/// resolve is a bad descriptor; a missing right or a topology refusal is
-/// `EACCES`; a safety or integrity refusal is `EPERM`; an IPC peer that is
-/// gone is `EPIPE`; what a Linux program has no word for is `EIO`.
+/// resolve, or an endpoint destroyed under the call, is a bad descriptor; a
+/// missing right or a topology refusal is `EACCES`; a safety or integrity
+/// refusal is `EPERM`; a serving task that died is `EPIPE` (and `SIGPIPE`, as
+/// a broken pipe is); a refusal a retry can pass is `EAGAIN`; the end of a
+/// stream is a clean end where the call has one ([`read_from_native`]); what
+/// a Linux program has no word for is `EIO`.
 ///
 /// [`Status::ALL`]: azos_abi::error::Status::ALL
 pub const STATUS_ERRNO: [(azos_abi::error::Status, i64); azos_abi::error::Status::ALL.len()] = {
@@ -146,7 +149,7 @@ pub const STATUS_ERRNO: [(azos_abi::error::Status, i64); azos_abi::error::Status
         (N::CapKind, EBADF),
         (N::CapPerms, EACCES),
         (N::CapStale, EBADF),
-        (N::Revoked, EPIPE),
+        (N::Revoked, EBADF),
         (N::TableFull, EMFILE),
         (N::Denied, EACCES),
         (N::NotOwner, EPERM),
@@ -170,10 +173,10 @@ pub const STATUS_ERRNO: [(azos_abi::error::Status, i64); azos_abi::error::Status
         (N::Over, EIO),
         (N::MsgForm, EIO),
         (N::RtProxy, EIO),
-        (N::Admission, EIO),
+        (N::Admission, EAGAIN),
         (N::Topology, EACCES),
         (N::Safety, EPERM),
-        (N::Auth, EACCES),
+        (N::Auth, EPERM),
         (N::Replay, EPERM),
         (N::Signature, EPERM),
         (N::Rollback, EPERM),
@@ -212,6 +215,15 @@ pub fn errno_from_native(ret: i64, generic: i64) -> i64 {
         None if cfg!(feature = "errno-passthrough-canary") => ret,
         None => -errno::EIO,
     }
+}
+
+/// A native read's answer as a Linux read's: the end of a stream (`Eof`) is a
+/// clean end, 0, as `read` answers one; anything else as [`errno_from_native`].
+pub fn read_from_native(ret: i64, generic: i64) -> i64 {
+    if ret == azos_abi::error::Status::Eof.to_syscall_ret() {
+        return 0;
+    }
+    errno_from_native(ret, generic)
 }
 
 /// Open flags (`openat`'s `flags`).

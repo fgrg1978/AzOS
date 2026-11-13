@@ -220,6 +220,29 @@ mod tests {
         assert_eq!(errno_from_native(i64::MIN, errno::ENOENT), -errno::EIO);
     }
 
+    /// A read that meets the end of a stream answers 0, a clean end, as
+    /// Linux's read does; every other word is translated as anywhere else.
+    #[test]
+    fn a_read_at_the_end_of_a_stream_is_a_clean_end() {
+        use azos_abi::error::Status as N;
+        assert_eq!(read_from_native(N::Eof.to_syscall_ret(), errno::EIO), 0);
+        assert_eq!(read_from_native(7, errno::EIO), 7);
+        assert_eq!(read_from_native(-1, errno::EPERM), -errno::EPERM);
+        assert_eq!(read_from_native(N::Io.to_syscall_ret(), errno::EPERM), -errno::EIO);
+        assert_eq!(errno_from_native(N::Eof.to_syscall_ret(), errno::EPERM), -errno::EIO, "outside a read, EIO");
+    }
+
+    /// The rows a review settled: integrity is EPERM, a retryable admission
+    /// refusal EAGAIN, a destroyed endpoint a bad descriptor (no SIGPIPE), a
+    /// dead server a broken pipe.
+    #[test]
+    fn the_reviewed_rows_hold() {
+        use azos_abi::error::Status as N;
+        for (s, e) in [(N::Auth, errno::EPERM), (N::Admission, errno::EAGAIN), (N::Revoked, errno::EBADF), (N::PeerDied, errno::EPIPE)] {
+            assert_eq!(errno_of_status(s), e, "{s:?}");
+        }
+    }
+
     /// The table is a translation, not the identity: a status whose number
     /// is some Linux errno does not come out as that errno by coincidence of
     /// the numbers (the numbering is free to move without the errnos moving).
