@@ -11,7 +11,7 @@
 //! * the word form, [`WORDS`] 64-bit words ([`ProvenanceRecord::to_words`] /
 //!   [`ProvenanceRecord::from_words`]), what the journal stores and the
 //!   `Decisions` interface carries (its replies are seven words at most, so
-//!   the interface splits it in two);
+//!   the interface splits it in three);
 //! * the compact form of the durable refusal receipt, a group of 20-byte
 //!   flight-recorder payloads ([`ProvenanceRecord::to_compact`],
 //!   [`ProvenanceRecord::from_compact`]).

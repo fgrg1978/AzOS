@@ -86,6 +86,7 @@ fields are filled:
 |-------|-------|
 | `rule`, `verdict`, `subject`, `n[3]`, `seq`, `clock_ns` | Filled by every record |
 | `topology_row_id` | Filled by `placement` (the row's index plus one); 0 otherwise |
+| `slack`, `slack_unit` | With Kconfig `DECISION_SLACK`, the margin of a `kmem-charge`, `deadline-expired`, `deadline-admission` or `memory-admission` refusal, in the full form only (the journal and the durable sink); 0 otherwise |
 | `cap_slot`, `parent_cap`, `node_id`, `session_id`, `image_hash_prefix` | Part of the layout; no call site has the value, so they read 0 (the kernel keeps no image hash per task) |
 
 **Rules.** `Rule` has 66 variants (numbers 0 to 65); the first three numbers are

@@ -98,8 +98,9 @@ config DECISION_SLACK
 
       The slack lives in the full form of the record, which the decision
       journal and the durable sink's callers hold; the ring's 32-byte payload
-      and the flight recorder's compact receipt have no room for it, so a
-      record read from either is replayed without it. Off in every preset: it
+      and the flight recorder's compact receipt do not carry it, so a record
+      read from either is replayed without a stored slack (the receipt keeps
+      every number whole, so the slack is recomputed). Off in every preset: it
       costs one saturating subtraction per refusal, and nothing on an
       admission. Maps to the kernel cargo feature `decision-slack`.
 

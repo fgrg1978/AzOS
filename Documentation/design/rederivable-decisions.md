@@ -123,7 +123,7 @@ the layout:
 
 | Offset | Before | Now |
 |---|---|---|
-| 2 | padding | format version, `PROVENANCE_VERSION` (1); `from_bytes` refuses any other (`ProvError::Version`) |
+| 2 | padding | full-form version, `PROVENANCE_VERSION` (1); `from_bytes` refuses any other (`ProvError::Version`) |
 | 3 | padding | `slack_unit` |
 | 104 | end of the record (104 bytes) | `slack`, a u64 |
 
@@ -138,15 +138,20 @@ Units (`azos_decision::slack::unit`): pages, bytes, microseconds, nanoseconds.
 
 The slack is on the durable path only: the full form in the journal, and what
 the durable sink is handed. The ring's 32-byte payload and the flight
-recorder's compact receipt (20 bytes, `COMPACT_BASE_CODE`) have no room, so a
-record read from either has `slack_unit` 0 and is replayed without a stored
-slack to hold. An admission is never journaled, so an admission carries no
+recorder's compact receipt (20-byte payloads, `COMPACT_BASE_CODE` head,
+`COMPACT_VERSION` 2) do not carry it, so a record read from either has
+`slack_unit` 0 and is replayed without a stored slack to hold. The compact
+receipt keeps every number whole, so the slack of a receipt is recomputed from
+it; a stored copy would only repeat what the numbers already say. An admission is never journaled, so an admission carries no
 stored slack; the replay computes it.
 
 A log produced by an older layout is refused by the version check, not read as
-the current one. A later change of layout bumps `PROVENANCE_VERSION`.
+the current one. A later change of the full form's layout bumps
+`PROVENANCE_VERSION`; the compact receipt has its own version
+(`COMPACT_VERSION`, in every payload), since the full form can gain a field the
+receipt does not carry without changing the receipt.
 
-Source: `crates/core/decision/src/prov.rs` (`FORMAT_VERSION`, `OFF_VERSION`,
+Source: `crates/core/decision/src/prov.rs` (`FULL_VERSION`, `OFF_VERSION`,
 `OFF_SLACK_UNIT`, `OFF_SLACK`), `userspace/lib/decisions/src/lib.rs` (`PARTS`,
 `pack_part`, `join_parts`).
 
@@ -258,9 +263,9 @@ Source: `tools/forensic/decision_replay/src/main.rs`.
   replay of a denial walks that chain to the state the handle had.
 - Budgets with a growth pool (`budget-grow`): record `used` before the request
   and the pool's free pages, then replay `PageBudget::charge_request`.
-- The compact receipt: a slack of its own in the flight recorder's extension
-  and an input mode that reads compact receipts, so a log recovered from the
-  medium after a reset can be replayed.
+- An input mode that reads compact receipts (`ProvenanceRecord::from_compact`;
+  version 2 keeps every number whole), so a log recovered from the medium after
+  a reset can be replayed, its slack recomputed.
 - Signed refusal proofs: a refusal's full record, with its inputs, signed by
   the device's attestation key and chained as the security log is
   (`azos_seclog`), so an auditor needs neither the device nor its honesty at
