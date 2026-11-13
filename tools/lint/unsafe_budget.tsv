@@ -78,7 +78,7 @@ crates/drivers/cam-ring	6	0	1	0	0	79
 crates/drivers/camera	0	0	0	0	1	0
 crates/drivers/display	11	0	0	0	0	100
 crates/drivers/dma	24	14	2	0	0	39
-crates/drivers/dtb	97	42	0	0	0	100
+crates/drivers/dtb	99	43	0	0	0	100
 crates/drivers/fb	10	1	2	0	0	39
 crates/drivers/firmware	2	1	0	0	0	100
 crates/drivers/gpio	4	0	0	0	0	60
@@ -117,7 +117,7 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	20	0	2	0	0	58
 crates/net/tftp	0	0	0	0	1	-
-kernel	417	15	13	53	0	61
+kernel	418	15	13	53	0	61
 micro	20	4	0	0	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
