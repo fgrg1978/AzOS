@@ -169,6 +169,7 @@ def main():
     ap.add_argument("--sequence", choices=("deadman", "flood", "release"), default="deadman")
     ap.add_argument("--operator-priv", help="the operator's 32-byte Ed25519 private key (release)")
     a = ap.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)
 
     seed = open(a.seed, "rb").read()
     device = bytes.fromhex(a.device_id)
@@ -286,7 +287,10 @@ def release(st, fail, fresh_heartbeat, priv_path):
             st.send(st.frame(STOP, st.status["arming"], reason=0x35))
             fresh_heartbeat()
             st.poll(time.monotonic() + 0.2)
-        return cond() or fail(what)
+        if cond():
+            return True
+        fail(what)
+        return False
 
     def hold(frame, secs=1.5):
         """Send `frame` once, keep the dead-man fed; True while the robot stays latched."""
@@ -310,11 +314,11 @@ def release(st, fail, fresh_heartbeat, priv_path):
                 return True
         return False
 
-    if stop_until(lambda: st.status["flags"] & LATCHED, "a STOP did not latch the robot") is not True:
+    if not stop_until(lambda: st.status["flags"] & LATCHED, "a STOP did not latch the robot"):
         return 1
     a = st.status["arming"]
     stale = warrant(a, 1)
-    if stop_until(lambda: st.status["arming"] > a, "a STOP on the held latch did not move the arming") is not True:
+    if not stop_until(lambda: st.status["arming"] > a, "a STOP on the held latch did not move the arming"):
         return 1
     b = st.status["arming"]
     if not hold(st.release(a, 1, stale)):
@@ -329,7 +333,7 @@ def release(st, fail, fresh_heartbeat, priv_path):
     print(f"estop-inject: the operator's warrant for arming {b} released the latch")
     if st.status["flags"] & DEADMAN_FIRED:
         return fail("the dead-man fired during the release sequence")
-    if stop_until(lambda: st.status["flags"] & LATCHED, "a STOP after the release did not latch") is not True:
+    if not stop_until(lambda: st.status["flags"] & LATCHED, "a STOP after the release did not latch"):
         return 1
     c = st.status["arming"]
     if not hold(st.release(b, 3, right)):

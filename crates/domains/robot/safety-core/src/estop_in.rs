@@ -10,8 +10,10 @@
 //! judges what is there (`azos_actuation::estop_ingress::Judge`), STOP frames
 //! first, and acts after its locks are dropped: `latch_and_stop` takes locks of
 //! its own. A verified STOP latches; a verified RELEASE (Kconfig
-//! `ESTOP_INGRESS_RELEASE`) has its operator's warrant checked and goes through
-//! the one release rule (`estop::release_by_warrant`); silence after a
+//! `ESTOP_INGRESS_RELEASE`) goes to the release worker, a kernel task below the
+//! real-time band, which checks its operator's warrant, writes the nonce floor
+//! durably and hands it to the one release rule (`estop::release_by_warrant`);
+//! silence after a
 //! heartbeat fires the dead-man (Kconfig `ESTOP_DEADMAN_*`); STATUS goes out on
 //! every transport. A refusal is a `Rule::EstopIngress` record: the 1st, 10th,
 //! 100th... of each code, and every one of a RELEASE frame whose tag verified.
@@ -386,8 +388,8 @@ fn act(out: &Verdicts<Src>, deadman: bool, now: u64) {
         }
     }
     #[cfg(feature = "estop-ingress-release")]
-    if let Some((src, r)) = out.release {
-        release(src, &r);
+    if let Some(candidate) = out.release {
+        post_release(candidate);
     }
     for r in out.records() {
         e::record_ingress_refusal(r.transport, r.why, r.ordinal, r.detail);
@@ -400,11 +402,71 @@ fn act(out: &Verdicts<Src>, deadman: bool, now: u64) {
     }
 }
 
-/// The pass's release candidate: the operator's warrant verified and handed to
-/// the one release rule, here in the enforcement task after the pass's locks
-/// are dropped. One Ed25519 verification and the durable write of the nonce
-/// floor, at most once per Kconfig `ESTOP_INGRESS_RELEASE_GAP_MS`, and only for
-/// a frame whose tag verified under the current arming.
+/// The release a pass handed over, until the worker takes it.
+#[cfg(feature = "estop-ingress-release")]
+static RELEASE_POST: SpinLock<Option<(Src, az::Release)>> = SpinLock::new(None);
+/// The worker's task id, for the pass's wake; 0 until it runs.
+#[cfg(feature = "estop-ingress-release")]
+static RELEASE_TID: AtomicU32 = AtomicU32::new(0);
+
+/// The release worker's priority: below the real-time band, where the durable
+/// write of the nonce floor may wait for the medium (a real-time task never
+/// does block I/O, and the recorder answers it `Deferred`).
+#[cfg(feature = "estop-ingress-release")]
+const RELEASE_WORKER_PRIORITY: u32 = azos_sched::DEFAULT_PRIORITY;
+
+/// The task phase (`BootHook::Tasks`): create the release worker.
+#[cfg(feature = "estop-ingress-release")]
+pub fn create_release_worker(_: azos_ext_api::EnableLine) {
+    azos_sched::task_create("estop-release", release_worker, 0, RELEASE_WORKER_PRIORITY);
+    azos_drv_sys::kprintln!("[SCHED] Created estop-release task (prio {})", RELEASE_WORKER_PRIORITY);
+}
+
+/// Hand the pass's release to the worker and wake it. One at a time: the gap
+/// keeps them a second apart, and one that finds the last still waiting is
+/// refused as inside the gap.
+#[cfg(feature = "estop-ingress-release")]
+fn post_release(candidate: (Src, az::Release)) {
+    let taken = {
+        let mut post = RELEASE_POST.lock();
+        let free = post.is_none();
+        if free {
+            *post = Some(candidate);
+        }
+        free
+    };
+    if !taken {
+        let (src, r) = candidate;
+        azos_actuation::estop::record_ingress_refusal(az::Source::transport(&src), refusal::RELEASE_GAP, 0, r.nonce);
+        return;
+    }
+    match RELEASE_TID.load(Ordering::Acquire) {
+        0 => {}
+        tid => {
+            azos_sched::scheduler::wake_task_by_tid(tid, &|w| matches!(w, azos_sched::WaitReason::Timer(_)));
+        }
+    }
+}
+
+#[cfg(feature = "estop-ingress-release")]
+fn release_worker(_: usize) {
+    RELEASE_TID.store(azos_sync::waitqueue::caller_tid(), Ordering::Release);
+    let idle = azos_drv_sys::timebase::freq();
+    loop {
+        let candidate = RELEASE_POST.lock().take();
+        if let Some((src, r)) = candidate {
+            release(src, &r);
+        }
+        let deadline = azos_drv_sys::timebase::now().saturating_add(idle);
+        azos_sched::task_block(azos_sched::WaitReason::Timer(deadline));
+    }
+}
+
+/// A release the pass handed over: the operator's warrant verified and handed
+/// to the one release rule, in the worker. One Ed25519 verification and the
+/// durable write of the nonce floor, at most once per Kconfig
+/// `ESTOP_INGRESS_RELEASE_GAP_MS`, and only for a frame whose tag verified
+/// under the current arming; a stop since then makes it a race.
 #[cfg(feature = "estop-ingress-release")]
 fn release(src: Src, r: &az::Release) {
     use azos_actuation::logger::{log_safety_violation_durable, SAFETY_ESTOP};

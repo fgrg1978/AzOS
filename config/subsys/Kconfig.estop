@@ -210,9 +210,11 @@ config ESTOP_INGRESS_RELEASE
       verified RELEASE frame is a `Rule::EstopIngress` record with its
       reason.
 
-      Cost: one Ed25519 verification and the durable write of the nonce
-      floor in the enforcement task, at most once per
-      ESTOP_INGRESS_RELEASE_GAP_MS (not measured yet). Off: every RELEASE
+      Cost: a kernel task below the real-time band (estop-release) and its
+      stack; there, one Ed25519 verification and the durable write of the
+      nonce floor, at most once per ESTOP_INGRESS_RELEASE_GAP_MS (not
+      measured yet). The enforcement task only hands the frame over: a
+      real-time task never waits for the medium. Off: every RELEASE
       frame is refused and recorded (`RELEASE_OFF`), and the signed release
       over the companion link is the only way to lift the latch.
 

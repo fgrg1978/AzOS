@@ -390,6 +390,8 @@ const ROBOT_HOOKS: &[azos_ext_api::BootHook] = &[
     azos_ext_api::BootHook::Enforcer(&crate::enforce::ROBOT_ENFORCER),
     #[cfg(feature = "estop-ingress")]
     azos_ext_api::BootHook::Enforcer(&crate::estop_in::INGRESS_ENFORCER),
+    #[cfg(feature = "estop-ingress-release")]
+    azos_ext_api::BootHook::Tasks(crate::estop_in::create_release_worker),
     azos_ext_api::BootHook::EffectLoop(&FLIGHT_CTRL),
 ];
 #[cfg(not(feature = "effect-gate"))]
@@ -400,6 +402,8 @@ const ROBOT_HOOKS: &[azos_ext_api::BootHook] = &[
     azos_ext_api::BootHook::Enforcer(&crate::enforce::ROBOT_ENFORCER),
     #[cfg(feature = "estop-ingress")]
     azos_ext_api::BootHook::Enforcer(&crate::estop_in::INGRESS_ENFORCER),
+    #[cfg(feature = "estop-ingress-release")]
+    azos_ext_api::BootHook::Tasks(crate::estop_in::create_release_worker),
     azos_ext_api::BootHook::EffectLoop(&FLIGHT_CTRL),
 ];
 
