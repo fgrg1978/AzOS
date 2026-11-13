@@ -34,19 +34,26 @@
 //! | `proxy-endpoint-not-realtime` | a row with a real-time reservation or class holding any grant on a proxy endpoint (`endpoint.rpc-*`) |
 //! | `proxy-endpoint-served-by-rpcsrv-only` | a row other than `RPCSRV.ELF` serving a proxy endpoint |
 //! | `endpoint-grant-transfer-server-only` | a ring-3 row that does not serve a task-hosted endpoint holding a grant on it with `DELEGATE`: whoever holds `DUP` on an unbadged endpoint capability can mint any badge, so only the server may hold the unbadged right |
-//! | `record-objects-designated-rows` | a grant on one of the kernel's record objects (`MemObj klog.ring`, `klog.ack`, `klog.sec`) by any row but the one designated for it: the log sink (`LOGD.ELF`) for the record region and its page, the decision server (`DECISD.ELF`) for the security ring alone |
+//! | `record-objects-designated-rows` | a grant on one of the kernel's record objects (`MemObj klog.ring`, `klog.ack`, `klog.sec`) by any row but the one designated for it: the log sink (`LOGD.ELF`) for the record region and its page, the decision server (`DECISD.ELF`) and the rows of the auditor role for the security ring alone |
 //!
 //! # Exceptions
 //!
-//! A rule's exception is a row name, the exact grants that row may hold
-//! despite the rule (a kind and a target each, [`Permit`]) and a reason, in
-//! [`Rule::exceptions`]. It lives in this table, in the kernel image, which
-//! the kernel's own signature chain covers; a topology file cannot add one, so
-//! a row cannot vouch for itself. An exception excuses those grants of that
-//! row from that rule and nothing else: the same row holding another motor, or
-//! another kind of actuator, is refused like any other row's. Every exception
-//! states why, and a host test refuses an empty reason. Adding one is a
-//! reviewed change to this file, not a line in a topology.
+//! A rule's exception names who may hold the listed grants despite the rule
+//! (a kind and a target each, [`Permit`]) and why, in [`Rule::exceptions`]:
+//! a row by its name, or the rows of a role ([`Holder`]). It lives in this
+//! table, in the kernel image, which the kernel's own signature chain covers;
+//! a topology file cannot add one. An exception excuses those grants of that
+//! holder from that rule and nothing else: the same row holding another
+//! motor, or another kind of actuator, is refused like any other row's. Every
+//! exception states why, and a host test refuses an empty reason. Adding one
+//! is a reviewed change to this file, not a line in a topology.
+//!
+//! A role exception differs in one way: which rows have the role is the
+//! topology's word (`auditor = true`, [`TaskSpec::auditor`]). The signed
+//! topology is the device owner's, who is the one to certify an auditor; a
+//! package's row may take the role only under a signer the owner certified
+//! (`azos_pkg::admit`, before this table is consulted). So a row still cannot
+//! vouch for itself: its signer, or the owner, vouches for it.
 
 use azos_abi::cap::{CapKind, CapPerms};
 
@@ -96,12 +103,63 @@ pub struct Permit {
     pub target: &'static str,
 }
 
-/// One row that a rule lets hold the listed grants it otherwise forbids, and
-/// why.
+/// The rows of a role: a row attribute the topology sets, which a rule's
+/// exception can name instead of a row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    /// `auditor = true` ([`TaskSpec::auditor`], Kconfig `AUDITOR`).
+    Auditor,
+}
+
+impl Role {
+    /// Does row `t` have this role? Never without the kernel's support for it.
+    fn of(self, t: &TaskSpec<'_>) -> bool {
+        match self {
+            Role::Auditor => azos_limits::AUDITOR && t.auditor,
+        }
+    }
+
+    /// The role's name, as the topology key spells it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Role::Auditor => "auditor",
+        }
+    }
+}
+
+/// Who an exception lets hold its grants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Holder {
+    /// The row of this name, as in `[task.NAME]`.
+    Row(&'static str),
+    /// Every row of this role.
+    Role(Role),
+}
+
+impl Holder {
+    /// The row's name, or the role's, for a message.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Holder::Row(n) => n,
+            Holder::Role(r) => r.name(),
+        }
+    }
+
+    fn holds(self, row: &TaskSpec<'_>) -> bool {
+        match self {
+            Holder::Row(n) => row.name.as_str() == n,
+            // Canary: every row has the role.
+            Holder::Role(r) => r.of(row) || cfg!(feature = "auditor-role-any-row-canary"),
+        }
+    }
+}
+
+/// One holder that a rule lets hold the listed grants it otherwise forbids,
+/// and why.
 #[derive(Clone, Copy, Debug)]
 pub struct Exception {
-    /// The row's name, as in `[task.NAME]`.
-    pub row: &'static str,
+    /// The row, or the role, it excuses.
+    pub holder: Holder,
     /// The grants of that row the rule does not refuse. Never empty.
     pub permits: &'static [Permit],
     /// Why this row, and nothing else, may. Never empty.
@@ -109,9 +167,9 @@ pub struct Exception {
 }
 
 impl Exception {
-    /// Does this exception excuse grant `c` of the row called `row`?
-    fn excuses(&self, row: &str, c: &CapSpec<'_>) -> bool {
-        self.row == row && self.permits.iter().any(|p| p.kind == c.kind && p.target == c.target.as_str())
+    /// Does this exception excuse grant `c` of row `row`?
+    fn excuses(&self, row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+        self.holder.holds(row) && self.permits.iter().any(|p| p.kind == c.kind && p.target == c.target.as_str())
     }
 }
 
@@ -296,7 +354,7 @@ pub const RULES: [Rule; 11] = [
         always: false,
         exceptions: &[
             Exception {
-                row: "autorun",
+                holder: Holder::Row("autorun"),
                 permits: &[
                     Permit { kind: CapKind::Endpoint, target: "motor.0" },
                     Permit { kind: CapKind::Endpoint, target: "motor.1" },
@@ -314,7 +372,7 @@ pub const RULES: [Rule; 11] = [
                          bridge seeds the drivetrain and the free PWM and GPIO channels from",
             },
             Exception {
-                row: "FLIGHT.ELF",
+                holder: Holder::Row("FLIGHT.ELF"),
                 permits: &[
                     Permit { kind: CapKind::Endpoint, target: "motor.0" },
                     Permit { kind: CapKind::Endpoint, target: "motor.1" },
@@ -323,7 +381,7 @@ pub const RULES: [Rule; 11] = [
                          of autorun (one writer per motor)",
             },
             Exception {
-                row: "BUZZDRV.ELF",
+                holder: Holder::Row("BUZZDRV.ELF"),
                 permits: &[Permit { kind: CapKind::Endpoint, target: "pwm.5" }],
                 reason: "the ring-3 buzzer driver: pwm.5 is the buzzer's channel and the driver is the only \
                          thing that may drive it",
@@ -391,7 +449,7 @@ pub const RULES: [Rule; 11] = [
         // so that a new one is a reviewed change.
         exceptions: &[
             Exception {
-                row: "NAMESD.ELF",
+                holder: Holder::Row("NAMESD.ELF"),
                 permits: &[
                     Permit { kind: CapKind::Endpoint, target: "endpoint.term" },
                     Permit { kind: CapKind::Endpoint, target: "endpoint.vmctl" },
@@ -400,23 +458,23 @@ pub const RULES: [Rule; 11] = [
                          with the borrower's badge",
             },
             Exception {
-                row: "RPCSRV.ELF",
+                holder: Holder::Row("RPCSRV.ELF"),
                 permits: &[Permit { kind: CapKind::Endpoint, target: "endpoint.decisions" }],
                 reason: "the RPC server derives each peer session's attenuated, expiring warrant on the \
                          decision server's endpoint",
             },
             Exception {
-                row: "ZENOHD.ELF",
+                holder: Holder::Row("ZENOHD.ELF"),
                 permits: &[Permit { kind: CapKind::Endpoint, target: "endpoint.decisions" }],
                 reason: "the Zenoh gateway derives the per-query warrants of the decision server's ops",
             },
             Exception {
-                row: "MCPD.ELF",
+                holder: Holder::Row("MCPD.ELF"),
                 permits: &[Permit { kind: CapKind::Endpoint, target: "endpoint.decisions" }],
                 reason: "the MCP bridge derives the warrants of the decision queries it forwards",
             },
             Exception {
-                row: "TOOLBOX.ELF",
+                holder: Holder::Row("TOOLBOX.ELF"),
                 permits: &[Permit { kind: CapKind::Endpoint, target: "endpoint.audio" }],
                 reason: "the tool derives the badged copy the audio server tells its streams apart by",
             },
@@ -438,7 +496,7 @@ pub const RULES: [Rule; 11] = [
         always: true,
         exceptions: &[
             Exception {
-                row: "LOGD.ELF",
+                holder: Holder::Row("LOGD.ELF"),
                 permits: &[
                     Permit { kind: CapKind::MemObj, target: "klog.ring" },
                     Permit { kind: CapKind::MemObj, target: "klog.ack" },
@@ -447,10 +505,17 @@ pub const RULES: [Rule; 11] = [
                          page which security records it lost",
             },
             Exception {
-                row: "DECISD.ELF",
+                holder: Holder::Row("DECISD.ELF"),
                 permits: &[Permit { kind: CapKind::MemObj, target: "klog.sec" }],
                 reason: "the decision server answers whether a decision is sealed from the security ring \
                          alone (Kconfig DECISD_SEAL_MARK)",
+            },
+            Exception {
+                holder: Holder::Role(Role::Auditor),
+                permits: &[Permit { kind: CapKind::MemObj, target: "klog.sec" }],
+                reason: "an auditor reads the sealed log's ring alone, read-only, with a cursor of its own: the \
+                         auditor contract (Kconfig AUDITOR), certified by the topology's signer; the record \
+                         region and the sink's page stay logd's",
             },
         ],
         breaks: record_objects_designated_rows,
@@ -477,9 +542,8 @@ fn check_where(t: &Topology<'_>, env: &Env, wanted: impl Fn(&Rule) -> bool) -> R
     }
     for (ri, rule) in RULES.iter().enumerate().filter(|(_, r)| wanted(r)) {
         for (row_i, row) in t.tasks().iter().enumerate() {
-            let name = row.name.as_str();
             for (grant, c) in t.caps_of(row).iter().enumerate() {
-                if (rule.breaks)(env, t, row, c) && !rule.exceptions.iter().any(|e| e.excuses(name, c)) {
+                if (rule.breaks)(env, t, row, c) && !rule.exceptions.iter().any(|e| e.excuses(row, c)) {
                     return Err(NeverallowRefusal {
                         rule: ri as u8,
                         row: row_i as u16,

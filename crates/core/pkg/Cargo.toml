@@ -28,6 +28,9 @@ pkg-image-canary = []
 # whose signer holds no `endpoint:` warrant for a name still imports it.
 pkg-import-canary = []
 pkg-receive-canary = []
+# Skips the auditor certification: a row takes the auditor role under a signer
+# whose ceiling does not certify auditors.
+pkg-auditor-ceiling-canary = []
 # Skips the epoch floor: a package signed against a security epoch below the
 # device's confirmed floor is still admitted.
 pkg-epoch-canary = []

@@ -17,6 +17,7 @@ use ed25519_dalek::{Signer, SigningKey};
 extern crate alloc;
 
 mod api;
+mod auditor;
 #[macro_use]
 #[path = "../../fs-tests/src/blk_units.rs"]
 mod blk_units;

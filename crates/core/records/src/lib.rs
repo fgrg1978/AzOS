@@ -24,11 +24,12 @@
 //!
 //! # The security ring's segment
 //!
-//! With Kconfig `DECISD_SEAL_MARK` the security ring, the last of the shared
-//! region, is a segment of its own ([`SECURITY_SEGMENT`]): page-aligned,
-//! behind a header of its own, so the kernel can grant it alone (`MemObj
-//! klog.sec`, the decision server's) while `klog.ring` still holds every
-//! ring. The producers write the same ring at the same place either way.
+//! With Kconfig `DECISD_SEAL_MARK` or `AUDITOR` the security ring, the last
+//! of the shared region, is a segment of its own ([`SECURITY_SEGMENT`]):
+//! page-aligned, behind a header of its own, so the kernel can grant it alone
+//! (`MemObj klog.sec`, to the decision server and to the auditors) while
+//! `klog.ring` still holds every ring. The producers write the same ring at
+//! the same place either way.
 
 #![no_std]
 
@@ -107,8 +108,9 @@ pub const RINGS: &[RingSpec] = FULL_L.0.split_at(FULL_L.1).0;
 pub const PAGE_BYTES: usize = 1 << azos_limits::PAGE_SHIFT;
 
 /// The security ring is a segment of the shared region of its own (Kconfig
-/// `DECISD_SEAL_MARK`, whose server is granted it alone).
-pub const SECURITY_SEGMENT: bool = SECURITY && azos_limits::DECISD_SEAL_MARK;
+/// `DECISD_SEAL_MARK`, whose server is granted it alone, or `AUDITOR`, whose
+/// rows are).
+pub const SECURITY_SEGMENT: bool = SECURITY && (azos_limits::DECISD_SEAL_MARK || azos_limits::AUDITOR);
 
 /// Where the shared region's rings lie.
 pub const LAYOUT: Layout<'static> =

@@ -116,10 +116,12 @@ pub enum ParseError {
 /// `noise_pk` and `measurement` and the sections the `Section` enum lists.
 /// Format 8 (TOPO-ROWS-C) adds the task keys `security_boundary`,
 /// `partition_id` and `mem_pages_max`, the guest keys `passthrough`, `static`, `pcpus` and
-/// `mem_base`, and the sections of [`Kind8`]. The new
+/// `mem_base`, and the sections of [`Kind8`]. Format 9 adds the task key
+/// `auditor` and the signer key `auditor` (Kconfig `AUDITOR`; without it
+/// both are refused, `ParseError::Unsupported`). The new
 /// SCHED.TOML keys (`isolcpus`, a class's `envelope` and `principal`) carry no
 /// format: that file has none, and its hash is bound by the signed CAPS.TOM.
-pub const CAPS_FORMAT_MAX: u8 = 8;
+pub const CAPS_FORMAT_MAX: u8 = 9;
 
 /// The top-level keys of a format-4 CAPS.TOML that bind the signed file to one
 /// device, to a counter the device never lets go backwards, and to the exact
@@ -959,7 +961,7 @@ fn parse_cap_perms(s: &[u8]) -> Result<CapPerms, ParseError> {
 /// joins them.
 const MAX_CAPS_PER_TASK_BUF: usize = azos_limits::MAX_CAPS_PER_TASK;
 
-/// The format-7 and format-8 keys of the `[task.NAME]` row being read;
+/// The format-7, format-8 and format-9 keys of the `[task.NAME]` row being read;
 /// applied to the row when it is committed.
 #[derive(Clone, Copy)]
 struct TaskExt<'a> {
@@ -970,6 +972,7 @@ struct TaskExt<'a> {
     security_boundary: bool,
     partition_id: u16,
     mem_pages_max: u32,
+    auditor: bool,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
     receives_len: usize,
 }
@@ -984,6 +987,7 @@ impl Default for TaskExt<'_> {
             security_boundary: false,
             partition_id: 0,
             mem_pages_max: 0,
+            auditor: false,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
             receives_len: 0,
         }
@@ -998,6 +1002,7 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_kmem_kib(self.kmem_kib);
         topology.set_last_task_principal(self.principal);
         topology.set_last_task_mem_pages_max(self.mem_pages_max);
+        topology.set_last_task_auditor(self.auditor);
         // A partition id on a row that is no security boundary is refused
         // here, not when the key is read: the keys come in any order.
         if !topology.set_last_task_boundary(self.security_boundary, self.partition_id) {
@@ -1265,7 +1270,7 @@ pub fn parse_caps<'a>(
             }
             Some(Section::Signer(_)) => {
                 if let Some(st) = current_signer.as_mut() {
-                    st.kv(effective)?;
+                    st.kv(effective, binding.format)?;
                 }
             }
             Some(Section::Peer(_)) => {
@@ -1814,6 +1819,18 @@ fn handle_task_kv<'a>(
                     }
                 }
             }
+            Ok(())
+        }
+        // Format 9: the auditor role (`TaskSpec::auditor`), which only a
+        // kernel built with the auditor contract knows.
+        "auditor" => {
+            if format < 9 {
+                return Err(ParseError::FieldNeedsFormat);
+            }
+            if !azos_limits::AUDITOR {
+                return Err(ParseError::Unsupported);
+            }
+            ext.auditor = bool_only(after)?;
             Ok(())
         }
         // Format 8: the endpoint names the row may be handed a call
@@ -3327,6 +3344,7 @@ struct SignerStage<'a> {
     key_id: Option<[u8; 32]>,
     rt: bool,
     mem_pages_max: u32,
+    auditor: Option<bool>,
     warrants: [MaybeStr<'a>; crate::types::SIGNER_WARRANTS_TOTAL],
     warrants_len: usize,
 }
@@ -3338,14 +3356,16 @@ impl<'a> SignerStage<'a> {
             key_id: None,
             rt: false,
             mem_pages_max: 0,
+            auditor: None,
             warrants: [MaybeStr::from_bytes(&[]); crate::types::SIGNER_WARRANTS_TOTAL],
             warrants_len: 0,
         }
     }
 
     /// One kv line: `key_id = "<64 hex>"`, `rt = bool`, `mem_pages_max = N`,
-    /// `warrants = ["kind:prefix", ...]`, each at most once.
-    fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
+    /// `warrants = ["kind:prefix", ...]`, `auditor = bool` (format 9, Kconfig
+    /// `AUDITOR`), each at most once.
+    fn kv(&mut self, line: &'a [u8], format: u8) -> Result<(), ParseError> {
         let (key, after) = take_ident(line)?;
         let after = skip_inline_ws(after);
         if !after.starts_with(b"=") {
@@ -3374,6 +3394,19 @@ impl<'a> SignerStage<'a> {
                 }
                 self.mem_pages_max = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
             }
+            b"auditor" => {
+                if format < 9 {
+                    return Err(ParseError::FieldNeedsFormat);
+                }
+                if !azos_limits::AUDITOR {
+                    return Err(ParseError::Unsupported);
+                }
+                let (b, tail) = parse_bool(after)?;
+                if self.auditor.is_some() || !skip_inline_ws(tail).is_empty() {
+                    return Err(ParseError::BadValue);
+                }
+                self.auditor = Some(b);
+            }
             b"warrants" => {
                 if self.warrants_len != 0 {
                     return Err(ParseError::BadValue);
@@ -3394,7 +3427,9 @@ impl<'a> SignerStage<'a> {
         let key_id = self.key_id.ok_or(ParseError::MissingField)?;
         topology
             .push_signer(self.name, key_id, self.rt, self.mem_pages_max, &self.warrants[..self.warrants_len])
-            .map_err(ParseError::Admission)
+            .map_err(ParseError::Admission)?;
+        topology.set_last_signer_auditor(self.auditor.unwrap_or(false));
+        Ok(())
     }
 }
 

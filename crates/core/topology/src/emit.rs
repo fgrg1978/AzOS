@@ -183,6 +183,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.security_boundary { writeln!(out, "security_boundary = true")?; }
         if t.partition_id != 0 { writeln!(out, "partition_id = {}", t.partition_id)?; }
         if t.mem_pages_max != 0 { writeln!(out, "mem_pages_max = {}", t.mem_pages_max)?; }
+        if t.auditor { writeln!(out, "auditor = true")?; }
         let imports = topo.imports_of(t);
         if !imports.is_empty() {
             write!(out, "imports = [")?;
@@ -261,6 +262,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         writeln!(out, "\"")?;
         if sg.rt { writeln!(out, "rt = true")?; }
         writeln!(out, "mem_pages_max = {}", sg.mem_pages_max)?;
+        if sg.auditor { writeln!(out, "auditor = true")?; }
         let warrants = topo.warrants_of(sg);
         if !warrants.is_empty() {
             write!(out, "warrants = [")?;
@@ -480,6 +482,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.security_boundary != y.security_boundary { return Some("task security_boundary"); }
         if x.partition_id != y.partition_id { return Some("task partition_id"); }
         if x.mem_pages_max != y.mem_pages_max { return Some("task mem_pages_max"); }
+        if x.auditor != y.auditor { return Some("task auditor"); }
         if topo_imports_differ(a, b, x, y) { return Some("task imports"); }
         if topo_receives_differ(a, b, x, y) { return Some("task receives"); }
         if topo_exports_differ(a, b, x, y) { return Some("task exports"); }
@@ -516,7 +519,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         return Some("signer count");
     }
     for (x, y) in a.signers().iter().zip(b.signers()) {
-        if x.name != y.name || x.key_id != y.key_id || x.rt != y.rt || x.mem_pages_max != y.mem_pages_max {
+        if x.name != y.name || x.key_id != y.key_id || x.rt != y.rt || x.mem_pages_max != y.mem_pages_max || x.auditor != y.auditor {
             return Some("signer");
         }
         let (p, q) = (a.warrants_of(x), b.warrants_of(y));

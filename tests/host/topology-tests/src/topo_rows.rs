@@ -74,10 +74,10 @@ pub(crate) fn round_trip(t: &Topology<'_>) -> Option<&'static str> {
 }
 
 #[test]
-fn the_caps_format_is_eight() {
-    assert_eq!(EMIT_FORMAT, 8);
-    assert_eq!(azos_topology::parser::CAPS_FORMAT_MAX, 8);
-    let (_, r) = parse("format = 9\n");
+fn the_caps_format_is_nine() {
+    assert_eq!(EMIT_FORMAT, 9);
+    assert_eq!(azos_topology::parser::CAPS_FORMAT_MAX, 9);
+    let (_, r) = parse("format = 10\n");
     assert_eq!(r, Err(ParseError::UnsupportedFormat));
 }
 

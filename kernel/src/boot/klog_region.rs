@@ -9,10 +9,11 @@
 //! through its direct map), published to the minter (`azos_ipc::kregion`), and
 //! granted by a topology row, `MemObj klog.ring` (`READ|MAP`): `LOGD.ELF`'s,
 //! which drains it into files. No other task has it. With Kconfig
-//! `DECISD_SEAL_MARK` the region's last pages, the security ring's segment,
-//! are also an object of their own (`MemObj klog.sec`, `READ|MAP`, the
-//! decision server's row): the same frames, so a reader of the security ring
-//! is granted it and none of the other records.
+//! `DECISD_SEAL_MARK` or `AUDITOR` the region's last pages, the security
+//! ring's segment, are also an object of their own (`MemObj klog.sec`,
+//! `READ|MAP`: the decision server's row, and the rows of the auditor role):
+//! the same frames, so a reader of the security ring is granted it and none of
+//! the other records.
 //!
 //! Called from `kernel_main` once the page allocator can make a memory object
 //! and before any task is seeded. The records written before it sit in the

@@ -1000,9 +1000,32 @@ config DECISD_SEAL_MARK
       (or advisory), not yet, never (a rule the log does not carry), or
       unknown (the ring no longer holds the record; the exported log does).
       Needs INSPECT: the server reads the decisions it marks from the
-      introspection tree's admin region. Off: the record region keeps its
-      packed layout, there is no klog.sec, the row holds no ring, and `why`
-      says the server reads no sealed log.
+      introspection tree's admin region. Off: the row holds no ring and
+      `why` says the server reads no sealed log; the record region keeps its
+      packed layout and there is no klog.sec unless AUDITOR splits it.
+
+config AUDITOR
+    bool "Auditor contract: rows with the auditor role read the sealed security log"
+    depends on SEC_LOG && !MICRO
+    # Third-party code runs on these, the market for a certified auditor; an
+    # industrial device keeps its security evidence for long.
+    default y if PRESET_SERVER || PRESET_DESKTOP || PRESET_INDUSTRIAL
+    help
+      The platform contract a certified auditor builds against
+      (userspace/lib/audit, contract version 1): the sealed log's ring alone,
+      MemObj klog.sec, READ|MAP and never WRITE, DUP or TRANSFER, the record
+      region's last pages laid out as a segment of their own, so a reader
+      holds no other record. A topology row asks for it with `auditor = true`
+      and the grant; the record objects' neverallow rule lets a row of that
+      role hold klog.sec and nothing else of the region. A row the signed
+      topology (CAPS.TOM) carries is the device owner's word; a package's row
+      may take the role only under a signer whose `[signer.NAME]` has
+      `auditor = true`: certifying an auditor is the topology signer's act.
+      Each auditor reads with a cursor of its own and loads, no system call
+      per record; what it lags is its own loss, and logd stays the one sink
+      whose losses the kernel declares. Off: no role, the key is refused by
+      the parser, and the region keeps its packed layout unless
+      DECISD_SEAL_MARK splits it.
 
 config WCET
     # cargo-feature: wcet

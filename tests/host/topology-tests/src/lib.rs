@@ -1487,8 +1487,8 @@ mod restart_tests {
         }
         // Formats this parser does not know, and a second declaration.
         // (4 is the TOPOSIGN binding keys; 5 with the
-        // `imports` task key; 6 with the `[device.NAME]`, `[signer.NAME]` and `[peer.NAME]` sections, `export` and the placement keys; 7 with TOPO-ROWS-A/B; 8 with TOPO-ROWS-C.)
-        for bad in [&b"format = 9\n[task.A.ELF]\n"[..], b"format = 0\n[task.A.ELF]\n",
+        // `imports` task key; 6 with the `[device.NAME]`, `[signer.NAME]` and `[peer.NAME]` sections, `export` and the placement keys; 7 with TOPO-ROWS-A/B; 8 with TOPO-ROWS-C; 9 with the auditor keys.)
+        for bad in [&b"format = 10\n[task.A.ELF]\n"[..], b"format = 0\n[task.A.ELF]\n",
                     b"format = 2\nformat = 2\n[task.A.ELF]\n"] {
             let mut topo = Topology::empty();
             assert_eq!(parse_caps(bad, &mut topo), Err(ParseError::UnsupportedFormat),
@@ -5454,7 +5454,7 @@ mod signed_topology_tests {
         parsed.admission_check().expect("the parsed topology is admitted");
         assert_eq!(first_difference(&built, &parsed), None);
         let b = parse_binding(caps.as_bytes()).unwrap();
-        assert_eq!((b.format, b.device, b.counter), (8, Some(DEV), Some(1)));
+        assert_eq!((b.format, b.device, b.counter), (9, Some(DEV), Some(1)));
         assert_eq!(b.sched_sha256, Some(azos_crypto::sha256::sha256(sched.as_bytes())));
     }
 
@@ -6102,17 +6102,18 @@ mod neverallow_tests {
             assert_eq!(rule(r.id) as usize, i, "{} is found at its own index", r.id);
             assert!(RULES[..i].iter().all(|o| o.id != r.id), "{} is listed twice", r.id);
             for (j, e) in r.exceptions.iter().enumerate() {
-                assert!(!e.row.is_empty(), "{}: an exception names no row", r.id);
-                assert!(e.reason.len() >= 20, "{}: the exception for {} gives no reason", r.id, e.row);
-                assert!(!e.permits.is_empty(), "{}: the exception for {} permits no grant", r.id, e.row);
+                let who = e.holder.name();
+                assert!(!who.is_empty(), "{}: an exception names no row", r.id);
+                assert!(e.reason.len() >= 20, "{}: the exception for {} gives no reason", r.id, who);
+                assert!(!e.permits.is_empty(), "{}: the exception for {} permits no grant", r.id, who);
                 for (k, p) in e.permits.iter().enumerate() {
-                    assert!(!p.target.is_empty(), "{}: {} permits a {:?} with no target", r.id, e.row, p.kind);
+                    assert!(!p.target.is_empty(), "{}: {} permits a {:?} with no target", r.id, who, p.kind);
                     assert!(
                         e.permits[..k].iter().all(|o| !(o.kind == p.kind && o.target == p.target)),
-                        "{}: {} permits {:?} {} twice", r.id, e.row, p.kind, p.target,
+                        "{}: {} permits {:?} {} twice", r.id, who, p.kind, p.target,
                     );
                 }
-                assert!(r.exceptions[..j].iter().all(|o| o.row != e.row), "{}: {} listed twice", r.id, e.row);
+                assert!(r.exceptions[..j].iter().all(|o| o.holder != e.holder), "{}: {} listed twice", r.id, who);
             }
         }
     }
@@ -6268,23 +6269,24 @@ mod neverallow_tests {
             (CapKind::Endpoint, b"gpio.20"), (CapKind::Endpoint, b"gpio.21"),
         ];
         for e in r0.exceptions {
-            let name = leak(e.row);
-            let other = if e.row.ends_with(".ELF") { format!("X{}", e.row) } else { "OTHER.ELF".to_string() };
+            let neverallow::Holder::Row(row) = e.holder else { panic!("rule 0's exceptions are rows") };
+            let name = leak(row);
+            let other = if row.ends_with(".ELF") { format!("X{}", row) } else { "OTHER.ELF".to_string() };
             let other = leak(&other);
             for p in e.permits {
                 let target = leak(p.target);
                 let t = one_row(name, &[cap(p.kind, CapPerms::RW, target)]);
-                assert_eq!(refusal(&t, &SERVER), None, "{} may hold {:?} {}", e.row, p.kind, p.target);
+                assert_eq!(refusal(&t, &SERVER), None, "{} may hold {:?} {}", row, p.kind, p.target);
                 let mut moved = cap(p.kind, CapPerms::RW, target);
                 moved.transfer = true;
                 assert_eq!(
                     refusal(&one_row(name, &[moved]), &SERVER).map(|r| r.rule),
                     Some(rule("actuation-grant-not-transferable")),
-                    "{}: the exception is rule 0's alone", e.row,
+                    "{}: the exception is rule 0's alone", row,
                 );
                 // Another ring-3 row, the nearest one the name allows.
                 let t = one_row(other, &[cap(p.kind, CapPerms::RW, target)]);
-                assert_eq!(refusal(&t, &SERVER).map(|r| r.rule), Some(0), "a row beside {}", e.row);
+                assert_eq!(refusal(&t, &SERVER).map(|r| r.rule), Some(0), "a row beside {}", row);
             }
             // Every actuator the row is not permitted is refused, and the
             // refusal names the grant (after a permitted one).
@@ -6293,7 +6295,7 @@ mod neverallow_tests {
                 let first = e.permits[0];
                 let t = one_row(name, &[cap(first.kind, CapPerms::RW, leak(first.target)), cap(kind, CapPerms::RW, target)]);
                 let want = (!permitted).then_some(NeverallowRefusal { rule: 0, row: 0, kind: kind.denial_code(), grant: 1 });
-                assert_eq!(refusal(&t, &SERVER), want, "{} holding {:?} {}", e.row, kind, String::from_utf8_lossy(target));
+                assert_eq!(refusal(&t, &SERVER), want, "{} holding {:?} {}", row, kind, String::from_utf8_lossy(target));
             }
         }
     }
@@ -8009,7 +8011,7 @@ mod decisd_seal_mark_tests {
 
     /// **The whole record region is the sink's alone**: no row of the
     /// built-in topology but logd's asks for `klog.ring`, and none but the
-    /// decision server's for `klog.sec`.
+    /// decision server's and the auditors' for `klog.sec`.
     #[test]
     fn only_the_sink_maps_the_whole_record_region() {
         let t = default_minimal();
@@ -8021,8 +8023,84 @@ mod decisd_seal_mark_tests {
                 assert_eq!(name, azos_topology::builder::TASK_LOGD_IMAGE, "{label}");
             }
             if !grants(caps, b"klog.sec").is_empty() {
-                assert_eq!(name, azos_topology::builder::TASK_DECISD_IMAGE, "{label}");
+                assert!(name == azos_topology::builder::TASK_DECISD_IMAGE || row.auditor, "{label}");
             }
         }
+    }
+}
+
+/// The auditor role (Kconfig `AUDITOR`) and the reference auditor's row
+/// (Kconfig `AUDITOR_REF`). Run with the option on and off (gate row
+/// `auditor(role)`).
+#[cfg(test)]
+mod auditor_tests {
+    use azos_abi::cap::{CapKind, CapPerms};
+    use azos_topology::neverallow::{self, Env, NeverallowRefusal, RULES};
+    use azos_topology::{default_minimal, parse_caps, CapSpec, MaybeStr, ParseError, Topology};
+
+    const SERVER: Env = Env { desktop: false };
+    const VIEW: CapPerms = CapPerms::READ.union(CapPerms::MAP);
+
+    fn cap(target: &'static [u8]) -> CapSpec<'static> {
+        CapSpec { kind: CapKind::MemObj, perms: VIEW, target: MaybeStr::from_bytes(target), transfer: false, ops: 0 }
+    }
+
+    fn row(auditor: bool, caps: &[CapSpec<'static>]) -> Box<Topology<'static>> {
+        let mut t = Box::new(Topology::empty());
+        t.push_task(MaybeStr::from_bytes(b"VENDOR.ELF"), MaybeStr::from_bytes(b"best_effort"), 0, caps).unwrap();
+        t.set_last_task_auditor(auditor);
+        t
+    }
+
+    fn refused(t: &Topology<'_>) -> Option<u8> {
+        neverallow::check(t, &SERVER).err().map(|r: NeverallowRefusal| r.rule)
+    }
+
+    fn record_rule() -> u8 {
+        RULES.iter().position(|r| r.id == "record-objects-designated-rows").unwrap() as u8
+    }
+
+    /// **On, a row of the auditor role may hold the security ring alone and
+    /// nothing else of the record region; a row without the role may not hold
+    /// it. Off, the role excuses nothing.**
+    ///
+    /// **Canary** `auditor-role-any-row-canary`: every row has the role, and
+    /// the row without it is accepted.
+    #[test]
+    fn the_auditor_role_holds_the_security_ring_alone() {
+        let r = Some(record_rule());
+        assert_eq!(refused(&row(false, &[cap(b"klog.sec")])), r, "a row without the role");
+        let on = if azos_limits::AUDITOR { None } else { r };
+        assert_eq!(refused(&row(true, &[cap(b"klog.sec")])), on, "a row of the role, AUDITOR {}", azos_limits::AUDITOR);
+        assert_eq!(refused(&row(true, &[cap(b"klog.ring")])), r, "the role is not the sink");
+        assert_eq!(refused(&row(true, &[cap(b"klog.ack")])), r, "nor the sink's page");
+    }
+
+    /// **The key is the parser's only with the kernel's support**: format 9,
+    /// and refused as unsupported when AUDITOR is off; on, it survives the
+    /// emitter and the parser, for a row and for a signer.
+    #[test]
+    fn the_auditor_keys_need_format_9_and_the_option() {
+        let row9 = b"format = 9\n[task.VENDOR.ELF]\nclass = \"best_effort\"\npriority = 20\nauditor = true\ncaps = []\n";
+        let row8 = b"format = 8\n[task.VENDOR.ELF]\nclass = \"best_effort\"\npriority = 20\nauditor = true\ncaps = []\n";
+        let mut t = Box::new(Topology::empty());
+        assert_eq!(parse_caps(row8, &mut t).err(), Some(ParseError::FieldNeedsFormat));
+        let mut t = Box::new(Topology::empty());
+        let r = parse_caps(row9, &mut t);
+        let signer = b"format = 9\n[signer.acme]\nkey_id = \"0101010101010101010101010101010101010101010101010101010101010101\"\nmem_pages_max = 64\nauditor = true\n";
+        let mut u = Box::new(Topology::empty());
+        let q = parse_caps(signer, &mut u);
+        if !azos_limits::AUDITOR {
+            assert_eq!((r.err(), q.err()), (Some(ParseError::Unsupported), Some(ParseError::Unsupported)), "off: refused");
+            return;
+        }
+        assert!(r.is_ok() && q.is_ok(), "{r:?} {q:?}");
+        assert!(t.tasks()[0].auditor && u.signers()[0].auditor);
+        let mut text = String::new();
+        azos_topology::emit::emit_caps(&t, &azos_topology::parser::Binding::default(), &mut text).unwrap();
+        assert!(text.contains("auditor = true"), "{text}");
+        let mut back = Box::new(Topology::empty());
+        parse_caps(text.as_bytes(), &mut back).unwrap();
+        assert!(back.tasks()[0].auditor, "it survives the emitter");
     }
 }

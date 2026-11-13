@@ -207,6 +207,8 @@ neverallow-always-canary = []
 endpoint-transfer-canary = []
 # Host canary, never in a real build: any row may hold the kernel's record objects.
 record-objects-any-row-canary = []
+# Host canary, never in a real build: every row has the auditor role.
+auditor-role-any-row-canary = []
 # Canary: admission with `TOPOLOGY_NEVERALLOW` off checks no rule at all.
 admission-always-skip-canary = []
 # Canary: a topology may name any number of msi slots.

@@ -174,7 +174,7 @@ fn the_rows_are_format_8() {
         needs_8(&format!("[guest.g]\ncpus = 1\nmem_mib = 1\nenvelope = \"full\"\n{key}\n"));
     }
     // The emitter writes what the parser reads.
-    assert_eq!(EMIT_FORMAT, 8);
+    assert!(EMIT_FORMAT >= 8);
 }
 
 #[test]

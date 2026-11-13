@@ -546,6 +546,13 @@ pub struct TaskSpec<'a> {
     /// At least the base, within the memory admission sees, and never on a
     /// locked row ([`Topology::memory_admission`]).
     pub mem_pages_max: u32,
+    /// `auditor = true` in the row (CAPS.TOML format 9, Kconfig `AUDITOR`):
+    /// the row has the auditor role, which lets it hold the sealed security
+    /// log's ring alone (`MemObj klog.sec`, the record objects' `neverallow`
+    /// rule) and nothing more. A package's row may declare it only under a
+    /// signer whose ceiling has [`SignerSpec::auditor`]. `false` unless
+    /// declared.
+    pub auditor: bool,
 }
 
 /// The syscall table a row's image is run against.
@@ -697,6 +704,7 @@ impl<'a> TaskSpec<'a> {
             security_boundary: false,
             partition_id: 0,
             mem_pages_max: 0,
+            auditor: false,
         }
     }
 
@@ -1019,6 +1027,11 @@ pub struct SignerSpec<'a> {
     /// The most frames one row of this signer's packages may declare, over
     /// all its instances (a huge region counts 256 a MiB).
     pub mem_pages_max: u32,
+    /// `auditor = true` (CAPS.TOML format 9, Kconfig `AUDITOR`): the device's
+    /// owner certifies this signer's auditors, so a row of its packages may
+    /// take the auditor role ([`TaskSpec::auditor`]). It grants nothing by
+    /// itself: the row still asks, and its warrants still bound what.
+    pub auditor: bool,
     warrants_start: u32,
     warrants_count: u32,
 }
@@ -1031,6 +1044,7 @@ impl<'a> SignerSpec<'a> {
             key_id: [0; 32],
             rt: false,
             mem_pages_max: 0,
+            auditor: false,
             warrants_start: 0,
             warrants_count: 0,
         }
@@ -3928,6 +3942,7 @@ impl<'a> Topology<'a> {
             key_id,
             rt,
             mem_pages_max,
+            auditor: false,
             warrants_start: start as u32,
             warrants_count: warrants.len() as u32,
         };
@@ -4334,6 +4349,9 @@ impl<'a> Topology<'a> {
             security_boundary: false,
             partition_id: 0,
             mem_pages_max: 0,
+            // No role unless the row says `auditor = true`
+            // (`set_last_task_auditor`).
+            auditor: false,
         };
         self.tasks_len += 1;
         Ok(())
@@ -4592,6 +4610,26 @@ impl<'a> Topology<'a> {
             return false;
         }
         self.tasks[self.tasks_len as usize - 1].kmem_kib = kib;
+        true
+    }
+
+    /// Give the most recently pushed task the auditor role
+    /// ([`TaskSpec::auditor`]). `false` when no task has been pushed.
+    pub fn set_last_task_auditor(&mut self, on: bool) -> bool {
+        if self.tasks_len == 0 {
+            return false;
+        }
+        self.tasks[self.tasks_len as usize - 1].auditor = on;
+        true
+    }
+
+    /// Certify the auditors of the most recently pushed signer
+    /// ([`SignerSpec::auditor`]). `false` when no signer has been pushed.
+    pub fn set_last_signer_auditor(&mut self, on: bool) -> bool {
+        if self.signers_len == 0 {
+            return false;
+        }
+        self.signers[self.signers_len as usize - 1].auditor = on;
         true
     }
 

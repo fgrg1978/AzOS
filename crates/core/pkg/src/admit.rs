@@ -12,8 +12,9 @@
 //! the device's owner. What is additional is the signer's ceiling: a package
 //! row may hold only what its signer's `warrants` cover, ask for real time (a
 //! reservation, the band, locked or huge memory, a ring poller) only if the
-//! signer may, and no more frames, over all its instances, than the signer's
-//! maximum.
+//! signer may, take the auditor role only if the signer is certified for it
+//! (`auditor = true`), and no more frames, over all its instances, than the
+//! signer's maximum.
 //!
 //! `topo` is left as it was when [`admit`] refuses (the rows it parsed in are
 //! rolled back), and holds the package's rows when it admits. The rows' text
@@ -161,6 +162,12 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
             || task.sqpoll_idle_ms != 0;
         if rt && !signer.rt {
             return Err(Refusal::RealTime(r as u16));
+        }
+        // The auditor role lets a row read the sealed log's ring (the record
+        // objects' `neverallow` exception): certifying an auditor is the
+        // owner's act, through the signer's ceiling, never the package's.
+        if task.auditor && !signer.auditor && !cfg!(feature = "pkg-auditor-ceiling-canary") {
+            return Err(Refusal::Auditor(r as u16));
         }
         // The ceiling is the row's whole budget: every instance, as far as its
         // requests may grow it (`mem_pages_max`), and the 2 MiB leaves of a

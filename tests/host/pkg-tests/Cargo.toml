@@ -15,6 +15,7 @@ description = "Host-side tests for signed application packages (crates/core/pkg)
 #   cargo test --offline --features pkg-image-canary
 #   cargo test --offline --features pkg-import-canary
 #   cargo test --offline --features pkg-receive-canary
+#   cargo test --offline --features pkg-auditor-ceiling-canary   (with AUDITOR on)
 #   cargo test --offline --features pkg-epoch-canary
 #   cargo test --offline --features pkg-trial-canary
 #   cargo test --offline --features pkg-parse-bounds-canary
@@ -39,6 +40,7 @@ pkg-signer-canary = ["azos_pkg/pkg-signer-canary"]
 pkg-image-canary = ["azos_pkg/pkg-image-canary"]
 pkg-import-canary = ["azos_pkg/pkg-import-canary"]
 pkg-receive-canary = ["azos_pkg/pkg-receive-canary"]
+pkg-auditor-ceiling-canary = ["azos_pkg/pkg-auditor-ceiling-canary"]
 pkg-epoch-canary = ["azos_pkg/pkg-epoch-canary"]
 pkg-trial-canary = ["azos_pkg/pkg-trial-canary"]
 pkg-parse-bounds-canary = ["azos_pkg/pkg-parse-bounds-canary"]
