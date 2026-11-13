@@ -65,7 +65,7 @@ impl<V: Vol> Sink<V> {
                 let (mut c, mut env, mut p) = (seq, Envelope::default(), [0u8; PAYLOAD]);
                 if ring.read(&mut c, &mut env, &mut p) == azos_audit::Read::Record {
                     let mut line = [0u8; LINE_MAX];
-                    let n = azos_logstore::security_line(&env, &p[..env.len as usize], hz, &mut line);
+                    let n = azos_logstore::security_line(&env, &p[..(env.len as usize).min(PAYLOAD)], hz, &mut line);
                     // Canary: a restart always reads the ring afresh.
                     if t.matches(seq, &line[..n - 1]) && !cfg!(feature = "audref-resume-fresh-canary") {
                         rd.seek((seq + 1).min(ring.head()));
