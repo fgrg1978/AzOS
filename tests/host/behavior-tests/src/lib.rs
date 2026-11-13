@@ -823,6 +823,44 @@ mod geofence {
         reset();
     }
 
+    /// The breach goes through the one stop rule on its edge: on a latch
+    /// another source holds, 100 ticks outside arm it once; a stale fix does
+    /// not end the breach, coming back inside does, and the next breach arms it
+    /// again, so a release signed before it is stale. Canary
+    /// `estop-held-per-tick-canary`.
+    #[test]
+    fn a_breach_held_for_100_ticks_arms_a_held_latch_once() {
+        let _g = serial();
+        reset();
+        geofence_set(0, 0, 10);
+        let out = far_outside_fix();
+        let mut inside = far_outside_fix();
+        inside.gps_lon_udeg = 0;
+        let mut stale = far_outside_fix();
+        stale.gps_fix = 0;
+        stale.gps_satellites = 0;
+        assert_eq!(geofence_breach_latch(&inside), None);
+        assert!(estop_stop(ESTOP_ACTION_RING3, 1), "another source holds the latch");
+        let a0 = estop_state() >> 1;
+        for _ in 0..100 {
+            assert_eq!(geofence_breach_latch(&out), None, "a restop is not the breach's own record");
+        }
+        assert_eq!(estop_state() >> 1, a0 + 1, "100 ticks outside arm the latch once");
+        assert_eq!(geofence_breach_latch(&stale), None);
+        assert_eq!(geofence_breach_latch(&out), None);
+        assert_eq!(estop_state() >> 1, a0 + 1, "a stale fix does not end the breach");
+        let before = estop_state();
+        assert_eq!(geofence_breach_latch(&inside), None);
+        for _ in 0..100 {
+            let _ = geofence_breach_latch(&out);
+        }
+        assert_eq!(estop_state() >> 1, a0 + 2, "back inside and out again: a new breach");
+        assert!(!estop_release_if(ReleaseAuthority::for_test(), before),
+                "a release signed before the second breach is stale");
+        assert!(estop_is_active());
+        reset();
+    }
+
     /// **The point of the decision.** Once latched, the machine stays stopped
     /// when the reading stops saying `Outside` — including the case that made
     /// this reachable in practice, a fix going stale and reading `Unknown`.

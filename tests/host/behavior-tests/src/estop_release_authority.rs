@@ -898,7 +898,6 @@ fn an_overwritten_stack_canary_latches_once_and_a_failsafe_record_latches() {
     assert!(stack_overflow_needs_latch(3, 4, false), "the first pass latches");
     assert!(!stack_overflow_needs_latch(3, 4, true), "the repeat does not");
     assert!(!stack_overflow_needs_latch(4, 4, false), "intact canaries never latch");
-    assert!(hang_needs_latch(false) && !hang_needs_latch(true), "a persisting hang latches once");
     assert_eq!(super::logger::estop_action_latches(ESTOP_ACTION_FLIGHT_FAILSAFE), Some(true));
 }
 

@@ -15,6 +15,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 [features]
 # estop.rs: a stop on a held latch neither arms it again nor records.
 estop-restop-no-bump-canary = []
+# estop.rs: a stop source whose condition holds stops again on every pass
+# (`Held::fires`).
+estop-held-per-tick-canary = []
 # logger.rs's RT-flush gate canary: a known value, never enabled.
 rt-flush-canary = []
 # logger.rs's decision-sink gate canary: a known value, never enabled here (the canary row is in actuation-tests).

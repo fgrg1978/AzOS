@@ -167,6 +167,50 @@ pub fn estop_stop(source: u8, reason: u32) -> bool {
     !held
 }
 
+/// A stop source whose condition is read again every pass (the RC receiver's
+/// lost link and kill switch, the geofence, the flight failsafe). It goes
+/// through [`estop_stop`] on a new assertion only, so a condition held for a
+/// thousand passes arms the latch once, not a thousand times.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Held {
+    RcLinkLoss = 0,
+    RcKill = 1,
+    Geofence = 2,
+    FlightFailsafe = 3,
+}
+
+impl Held {
+    pub const ALL: [Held; 4] = [Held::RcLinkLoss, Held::RcKill, Held::Geofence, Held::FlightFailsafe];
+
+    /// The `SAFETY_ESTOP` action code this source latches with.
+    pub const fn action(self) -> u8 {
+        match self {
+            Held::RcLinkLoss => ESTOP_ACTION_RC_LINK_LOSS,
+            Held::RcKill => ESTOP_ACTION_RC_KILL,
+            Held::Geofence => ESTOP_ACTION_GEOFENCE,
+            Held::FlightFailsafe => ESTOP_ACTION_FLIGHT_FAILSAFE,
+        }
+    }
+
+    /// The source's condition at this pass: does it stop now? On the pass it
+    /// goes from clear to set, and on every pass it is set while the latch is
+    /// released: a release does not answer a condition that still holds.
+    pub fn fires(self, asserted: bool) -> bool {
+        let was = HELD_ASSERTED[self as usize].swap(asserted, Ordering::AcqRel);
+        asserted
+            && (!was || cfg!(feature = "estop-held-per-tick-canary") || ESTOP_STATE.load(Ordering::Acquire) & 1 == 0)
+    }
+
+    /// [`Held::fires`], then [`estop_stop`] with this source's action code:
+    /// `Some(true)` it latched and the caller writes its own record,
+    /// `Some(false)` it armed the held latch again.
+    pub fn stop(self, asserted: bool, reason: u32) -> Option<bool> {
+        self.fires(asserted).then(|| estop_stop(self.action(), reason))
+    }
+}
+
+static HELD_ASSERTED: [AtomicBool; Held::ALL.len()] = [const { AtomicBool::new(false) }; Held::ALL.len()];
+
 /// Refused e-stop clears since the latch last armed — see
 /// [`note_refused_estop_clear`].
 static ESTOP_REFUSED_CLEARS: core::sync::atomic::AtomicU32 =
@@ -1113,19 +1157,6 @@ pub const ESTOP_ACTION_REMOTE_FRAME: u8 = 19;
 /// operator's heartbeats stopped for longer than Kconfig
 /// `ESTOP_DEADMAN_TIMEOUT_MS`. `detail` is the silence in ms. It latches.
 pub const ESTOP_ACTION_DEADMAN: u8 = 20;
-
-/// Does a hung-task stop latch? Not while the latch already holds.
-pub const fn hang_needs_latch(latched: bool) -> bool {
-    #[cfg(not(feature = "stack-latch-once-canary"))]
-    {
-        !latched
-    }
-    #[cfg(feature = "stack-latch-once-canary")]
-    {
-        let _ = latched;
-        true
-    }
-}
 
 /// Does a stack-canary pass that found `ok` of `total` canaries intact latch
 /// the e-stop? Not when the latch already holds: a corrupt stack stays corrupt

@@ -853,22 +853,27 @@ pub fn geofence_status(state: &SensorState) -> GeofenceStatus {
 /// Now the machine holds until an operator clears the latch, like every other
 /// stop source.
 ///
-/// `Some(overshoot_m)` the first time, for the caller to write as the
-/// `SAFETY_ESTOP` detail; `None` when the position is not outside the fence,
-/// or the latch already holds — so a breach lasting a thousand ticks writes
-/// one record rather than a thousand.
+/// The breach goes through the one stop rule on its edge ([`Held::Geofence`]):
+/// a position going outside latches, or arms a latch another source holds,
+/// once, however many ticks it stays out. Only a position inside the fence, or no
+/// fence, ends the breach: `Unknown` (a stale fix) is no evidence the machine came
+/// back, so it neither ends nor starts one.
 ///
-/// The latch is taken BEFORE the distance is measured: the stop is the
-/// urgent half, and the record is written from what the caller gets back.
+/// `Some(overshoot_m)` when the breach latched, for the caller to write as the
+/// `SAFETY_ESTOP` detail; `None` otherwise, so a breach lasting a thousand
+/// ticks writes one record rather than a thousand.
 pub fn geofence_breach_latch(state: &SensorState) -> Option<u32> {
-    if geofence_status(state) != GeofenceStatus::Outside { return None; }
-    if estop_is_active() { return None; }
+    let outside = match geofence_status(state) {
+        GeofenceStatus::Outside => true,
+        GeofenceStatus::Inside | GeofenceStatus::Disabled => false,
+        GeofenceStatus::Unknown => return None,
+    };
+    let overshoot_m = if outside { geofence_overshoot_m(state.gps_lat_udeg, state.gps_lon_udeg).unwrap_or(0) } else { 0 };
     // The latch alone leaves a running pump and an armed ESC as they are.
-    #[cfg(not(feature = "geofence-latch-only-canary"))]
-    latch_and_stop();
     #[cfg(feature = "geofence-latch-only-canary")]
-    estop_activate();
-    Some(geofence_overshoot_m(state.gps_lat_udeg, state.gps_lon_udeg).unwrap_or(0))
+    return Held::Geofence.fires(outside).then(|| { estop_activate(); overshoot_m });
+    #[cfg(not(feature = "geofence-latch-only-canary"))]
+    Held::Geofence.stop(outside, overshoot_m)?.then_some(overshoot_m)
 }
 
 /// Whether a fence is configured (radius non-zero).

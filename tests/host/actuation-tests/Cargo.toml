@@ -27,6 +27,9 @@ effect-leases = []
 lease-never-expires-canary = []
 # estop.rs: a stop on a held latch neither arms it again nor records.
 estop-restop-no-bump-canary = []
+# estop.rs: a stop source whose condition holds stops again on every pass
+# (`Held::fires`).
+estop-held-per-tick-canary = []
 # Kconfig ESTOP_INGRESS: the AZES parser (estop_ingress.rs). On by default so the
 # suite covers it; `--no-default-features` is the build without the option.
 estop-ingress = []

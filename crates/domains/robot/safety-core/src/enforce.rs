@@ -125,35 +125,37 @@ fn rc_verdict(now: u64) -> azos_behavior::rc_link::RcVerdict {
     verdict
 }
 
+/// The receiver's two stop sources, each through the one stop rule on its own
+/// edge (`Held`): a link lost or a kill switch held down latches once, and
+/// arms a latch another source holds once, however many ticks it lasts.
 #[cfg(feature = "rc-input")]
-fn rc_latch(action: u8, detail: u32, what: &str) {
-    if azos_behavior::safety::estop_is_active() {
-        return;
+fn rc_stop(src: azos_actuation::estop::Held, asserted: bool, detail: u32, what: &str) {
+    if src.stop(asserted, detail) == Some(true) {
+        let _ = azos_behavior::logger::log_safety_violation_durable(
+            azos_behavior::logger::SAFETY_ESTOP, src.action(), detail);
+        azos_drv_sys::kwarn!("[RC] {} — e-stop latched (SAFETY_ESTOP action {} detail {})", what, src.action(), detail);
     }
-    crate::actuation::latch_and_stop();
-    let _ = azos_behavior::logger::log_safety_violation_durable(
-        azos_behavior::logger::SAFETY_ESTOP, action, detail);
-    azos_drv_sys::kwarn!("[RC] {} — e-stop latched (SAFETY_ESTOP action {} detail {})", what, action, detail);
 }
 
 /// A lost link (Kconfig `RC_FAILSAFE_ESTOP`) and the kill switch latch the
-/// e-stop.
+/// e-stop; any other verdict clears both.
 #[cfg(feature = "rc-input")]
 fn rc_enforce(now: u64) {
+    use azos_actuation::estop::Held;
     use azos_behavior::rc_link::{link_loss_detail, RcVerdict};
-    match rc_verdict(now) {
-        RcVerdict::LinkLoss { age_ms } => {
-            if azos_limits::RC_FAILSAFE_ESTOP {
-                rc_latch(azos_behavior::safety::ESTOP_ACTION_RC_LINK_LOSS, link_loss_detail(age_ms),
-                         if age_ms.is_none() { "link lost (receiver failsafe)" }
-                         else { "link lost (no frame within RC_LINK_TIMEOUT_MS)" });
-            }
-        }
-        RcVerdict::Kill { pulse_us } => {
-            rc_latch(azos_behavior::safety::ESTOP_ACTION_RC_KILL, pulse_us as u32, "kill switch");
-        }
-        _ => {}
-    }
+    let verdict = rc_verdict(now);
+    let (lost, what) = match verdict {
+        RcVerdict::LinkLoss { age_ms } => (Some(link_loss_detail(age_ms)),
+            if age_ms.is_none() { "link lost (receiver failsafe)" } else { "link lost (no frame within RC_LINK_TIMEOUT_MS)" }),
+        _ => (None, ""),
+    };
+    let lost = lost.filter(|_| azos_limits::RC_FAILSAFE_ESTOP);
+    rc_stop(Held::RcLinkLoss, lost.is_some(), lost.unwrap_or(0), what);
+    let kill = match verdict {
+        RcVerdict::Kill { pulse_us } => Some(pulse_us as u32),
+        _ => None,
+    };
+    rc_stop(Held::RcKill, kill.is_some(), kill.unwrap_or(0), "kill switch");
 }
 
 /// The operator's sticks while the receiver is in manual override: the
@@ -176,7 +178,8 @@ fn rc_sticks(now: u64, manual: &mut bool) -> Option<(i32, i32)> {
 }
 
 /// The fence arms at the first good fix, and a breach latches the e-stop
-/// with one durable record (the latch is the guard against a second).
+/// with one durable record (its edge, `Held::Geofence`, is the guard against a
+/// second).
 #[cfg(feature = "geofence")]
 fn fence_tick(state: &SensorState) {
     #[cfg(not(feature = "fence-arm-canary"))]

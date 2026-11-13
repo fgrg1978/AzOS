@@ -33,6 +33,9 @@ estop-ingress = []
 # Gate canary only (host suites `actuation-tests`, `behavior-tests`): a stop on a
 # held latch neither arms it again nor records (estop.rs `estop_stop`).
 estop-restop-no-bump-canary = []
+# estop.rs: a stop source whose condition holds stops again on every pass
+# (`Held::fires`).
+estop-held-per-tick-canary = []
 # Gate canaries only (host suite `actuation-tests`), each one puts one check of
 # the ingress back: any tag is accepted; the release ignores the arming; the
 # release nonce floor is not enforced; the sequence floor is not enforced; a

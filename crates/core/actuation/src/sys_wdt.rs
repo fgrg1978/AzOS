@@ -105,12 +105,13 @@ fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
             _ => HungAction::None,
         },
         HungAction::SafeStop => {
-            // Once per latch: a hang that persists would re-latch every pass,
-            // and each arming makes a release in flight fail.
-            if crate::estop::hang_needs_latch(crate::estop::estop_is_active()) {
-                crate::gate::latch_and_stop();
+            // A finding is already an edge: the detector reports a hang once,
+            // until the task runs or the CPU moves again. A new hang on a held
+            // latch arms it again (`estop_stop`), a persisting one does nothing.
+            let detail = f.subject | mark;
+            if crate::estop::estop_stop(crate::estop::ESTOP_ACTION_HANG, detail) {
                 let _ = crate::logger::log_safety_violation_durable(
-                    crate::logger::SAFETY_ESTOP, crate::estop::ESTOP_ACTION_HANG, f.subject | mark);
+                    crate::logger::SAFETY_ESTOP, crate::estop::ESTOP_ACTION_HANG, detail);
             }
             HungAction::SafeStop
         }

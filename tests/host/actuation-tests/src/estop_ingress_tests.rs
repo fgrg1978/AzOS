@@ -911,3 +911,113 @@ mod restop {
         assert!(!ring3.contains("latch_and_stop()") && !ring3.contains("estop_is_active()"));
     }
 }
+
+/// The stop sources whose condition is read every pass (`estop::Held`) go
+/// through the one stop rule on a new assertion only. Canary
+/// `estop-held-per-tick-canary` (every pass with the condition set stops again).
+mod held {
+    use crate::estop::{self, Held};
+    use azos_decision::Rule;
+
+    fn restops_of(base: u64, src: Held) -> usize {
+        let mut n = 0;
+        azos_decision::for_each(|r| {
+            if r.seq > base && r.rule == Rule::EstopRestop as u8 && r.subject == src.action() as u32 {
+                n += 1;
+            }
+        });
+        n
+    }
+
+    fn arming() -> u32 {
+        estop::estop_state() >> 1
+    }
+
+    #[test]
+    fn a_condition_held_for_100_passes_arms_the_latch_once_per_assertion() {
+        for src in Held::ALL {
+            let _g = crate::ext_conformance::fresh();
+            assert_eq!(src.stop(false, 0), None, "{src:?}: a clear condition stops nothing");
+            assert!(estop::estop_stop(estop::ESTOP_ACTION_RING3, 1), "another source holds the latch");
+            let (base, a0) = (azos_decision::total(), arming());
+            for _ in 0..100 {
+                let _ = src.stop(true, 7);
+            }
+            assert_eq!(arming(), a0 + 1, "{src:?}: 100 passes held arm the latch once");
+            assert_eq!(restops_of(base, src), 1, "{src:?}: one restop record");
+            let before = estop::estop_state();
+            for _ in 0..3 {
+                assert_eq!(src.stop(false, 0), None);
+            }
+            assert_eq!(arming(), a0 + 1, "{src:?}: clearing is not a stop");
+            assert_eq!(src.stop(true, 7), Some(false), "{src:?}: the re-assertion arms the held latch again");
+            for _ in 0..99 {
+                let _ = src.stop(true, 7);
+            }
+            assert_eq!(arming(), a0 + 2, "{src:?}: cleared and asserted again, it arms once more");
+            assert_eq!(restops_of(base, src), 2);
+            assert!(!estop::estop_release_if(estop::ReleaseAuthority::for_test(), before),
+                    "{src:?}: a release signed before the re-assertion is stale");
+            assert!(estop::estop_is_active());
+            assert_eq!(src.stop(false, 0), None);
+        }
+    }
+
+    #[test]
+    fn a_condition_set_on_a_released_latch_latches_it_with_its_own_record() {
+        for src in Held::ALL {
+            let _g = crate::ext_conformance::fresh();
+            let _ = src.stop(false, 0);
+            assert_eq!(src.stop(true, 3), Some(true), "{src:?}: the first assertion latches");
+            estop::estop_release(estop::ReleaseAuthority::for_test());
+            assert_eq!(src.stop(true, 3), Some(true), "{src:?}: a release does not answer a condition that holds");
+            assert_eq!(src.stop(true, 3), None);
+            assert_eq!(src.stop(false, 0), None);
+        }
+    }
+
+    #[test]
+    fn each_source_keeps_its_own_assertion() {
+        let _g = crate::ext_conformance::fresh();
+        for src in Held::ALL {
+            let _ = src.stop(false, 0);
+        }
+        assert_eq!(Held::RcKill.stop(true, 1), Some(true));
+        let a0 = arming();
+        assert_eq!(Held::Geofence.stop(true, 1), Some(false), "a new source's assertion on a held latch arms it");
+        assert_eq!(Held::RcKill.stop(true, 1), None);
+        assert_eq!(arming(), a0 + 1);
+        for src in Held::ALL {
+            let _ = src.stop(false, 0);
+        }
+    }
+
+    #[test]
+    fn every_held_source_reads_its_condition_on_every_pass() {
+        let enforce = include_str!("../../../../crates/domains/robot/safety-core/src/enforce.rs");
+        let flight = include_str!("../../../../crates/domains/robot/safety-core/src/flight_ctrl.rs");
+        let safety = include_str!("../../../../crates/domains/robot/behavior/src/safety.rs");
+        let wdt = include_str!("../../../../crates/core/actuation/src/sys_wdt.rs");
+        let boot = include_str!("../../../../crates/core/actuation/src/boot_latch.rs");
+        for (what, src, call) in [
+            ("the RC lost link", enforce, "rc_stop(Held::RcLinkLoss, lost.is_some(),"),
+            ("the RC kill switch", enforce, "rc_stop(Held::RcKill, kill.is_some(),"),
+            ("the geofence", safety, "Held::Geofence.stop(outside, overshoot_m)"),
+            ("the flight's Disarm verdict", flight, "failsafe_disarm(true);"),
+            ("the flight's ESC check", flight, "failsafe_disarm(refused.is_some());"),
+            ("a hang finding, already an edge", wdt, "estop_stop(crate::estop::ESTOP_ACTION_HANG, detail)"),
+        ] {
+            assert!(src.contains(call), "{what} does not go through its edge");
+        }
+        let rc = enforce.split("fn rc_stop(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+        let fence = safety.split("pub fn geofence_breach_latch(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+        let fs = flight.split("fn failsafe_disarm(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+        for (what, body) in [("rc_stop", rc), ("geofence_breach_latch", fence), ("failsafe_disarm", fs)] {
+            assert!(!body.contains("latch_and_stop()") && !body.contains("estop_is_active()"),
+                    "{what} latches around its edge");
+        }
+        let apply = boot.split("pub fn apply(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+        assert!(apply.contains("crate::estop::estop_activate();") && !apply.contains("estop_stop("),
+                "the boot replay carries the last session's latch over; it is not a new stop");
+    }
+}

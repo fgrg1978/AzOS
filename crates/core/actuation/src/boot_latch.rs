@@ -33,6 +33,10 @@ pub fn apply(replay: BootReplay) {
         "[SAFETY] flight recorder resuming at serial {} (release nonce floor {})",
         replay.next_serial, replay.release_nonce_floor,
     );
+    // The last session's stop carried over, not a new one: it arms the latch
+    // and runs no stop work and no `estop_stop` (nothing moves yet, and a
+    // `Rule::EstopRestop` would claim a source stopped again). `record` then
+    // writes it durably as `ESTOP_ACTION_RESTORED`.
     if replay.latch.latches() {
         crate::estop::estop_activate();
     }
