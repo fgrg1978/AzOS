@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	2999760
-aarch64-microvm	.rodata	368000
+aarch64-microvm	.text	3002096
+aarch64-microvm	.rodata	372096
 aarch64-microvm	.data	501320
 aarch64-microvm	.bss	1079344
-aarch64-microvm	reason	rebase over main: f/rd-r3-quota-objgen
+aarch64-microvm	reason	rebase over main: f/ring3-rpc-pkg-fixes
 riscv64-qemu	.text	2999316
 riscv64-qemu	.rodata	504376
 riscv64-qemu	.data	526192
 riscv64-qemu	.bss	2289896
 riscv64-qemu	reason	rebase over main: f/usb-rest
-x86_64-microvm	.text	2852185
+x86_64-microvm	.text	2854745
 x86_64-microvm	.rodata	184528
-x86_64-microvm	.data	666144
+x86_64-microvm	.data	666272
 x86_64-microvm	.bss	1065552
-x86_64-microvm	reason	rebase over main: f/rd-r3-quota-objgen
+x86_64-microvm	reason	rebase over main: f/ring3-rpc-pkg-fixes
