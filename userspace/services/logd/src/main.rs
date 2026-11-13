@@ -540,7 +540,7 @@ fn run() -> i32 {
     };
     // SAFETY: a read-only mapping of the kernel's region, held for the life
     // of the program; `open` checks it is one.
-    let Some(region) = (unsafe { sys::record::Region::open(base as *const u8, bytes) }) else {
+    let Ok(region) = (unsafe { sys::record::Region::open(base as *const u8, bytes) }) else {
         say(b"logd: the klog.ring is not a record region this build reads\n");
         return 0;
     };

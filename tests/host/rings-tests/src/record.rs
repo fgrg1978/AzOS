@@ -217,14 +217,14 @@ fn a_region_of_another_layout_is_refused() {
     let base = m.as_mut_ptr() as *mut u8;
     // SAFETY: inside the test's region.
     unsafe {
-        assert!(Region::open(base, bytes - 1).is_none(), "a ring past the mapping");
-        assert!(Region::open(base, 100).is_none(), "shorter than the header");
+        assert!(Region::open(base, bytes - 1).is_err(), "a ring past the mapping");
+        assert!(Region::open(base, 100).is_err(), "shorter than the header");
         *base.add(4) = 9;
-        assert!(Region::open(base, bytes).is_none(), "another version");
+        assert!(Region::open(base, bytes).is_err(), "another version");
         *base.add(4) = 1;
         // A slot too small for the envelope.
         core::ptr::write(base.add(64 + 4) as *mut u32, ENV_BYTES as u32);
-        assert!(Region::open(base, bytes).is_none());
+        assert!(Region::open(base, bytes).is_err());
     }
     let _ = r;
 }
@@ -288,7 +288,7 @@ fn a_later_minor_of_the_region_opens_and_every_ring_reads() {
         for i in 0..specs.len() {
             *base.add(64 + 16 * i + 13) = 0x5A;
         }
-        Region::open_checked(base, bytes).expect("a later minor opens")
+        Region::open(base, bytes).expect("a later minor opens")
     };
     put(&r, 3, 5, 77, b"later source");
     put(&r, 0, 10, 6, b"klog line");
@@ -313,7 +313,7 @@ fn a_region_of_a_later_major_is_refused_by_name() {
     // SAFETY: inside the test's region.
     let got = unsafe {
         core::ptr::write(base.add(4) as *mut u32, 2 | 5 << 16);
-        Region::open_checked(base, bytes).map(|_| ())
+        Region::open(base, bytes).map(|_| ())
     };
     let want = FormatError { surface: "records", reader: VERSION_OF, record: Version::new(2, 5) };
     assert_eq!(got, Err(OpenError::Format(want)));
@@ -322,8 +322,7 @@ fn a_region_of_a_later_major_is_refused_by_name() {
     // SAFETY: as above.
     unsafe {
         core::ptr::write(base.add(4) as *mut u32, 0);
-        assert!(matches!(Region::open_checked(base, bytes), Err(OpenError::Format(e)) if !e.newer()), "an older major too");
-        assert!(Region::open(base, bytes).is_none());
+        assert!(matches!(Region::open(base, bytes), Err(OpenError::Format(e)) if !e.newer()), "an older major too");
     }
 }
 

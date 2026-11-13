@@ -364,7 +364,7 @@ impl Geom {
     }
 }
 
-/// Why [`Region::open_checked`] refused a region.
+/// Why [`Region::open`] refused a region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
     /// Not a region, or one whose rings do not fit the mapping.
@@ -387,16 +387,6 @@ unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
 
 impl Region {
-    /// Open the region at `base`, `len` bytes: `None` unless it is a region
-    /// of this layout's major whose every ring fits ([`Region::open_checked`]).
-    ///
-    /// # Safety
-    /// As [`Region::open_checked`].
-    pub unsafe fn open(base: *const u8, len: usize) -> Option<Region> {
-        // SAFETY: the caller's contract.
-        unsafe { Region::open_checked(base, len) }.ok()
-    }
-
     /// Open the region at `base`, `len` bytes. A later minor opens: what it
     /// adds lies in bytes this layout reserves (zero here, ignored), and a
     /// ring of a source this reader does not know is a ring like the others.
@@ -405,7 +395,7 @@ impl Region {
     /// # Safety
     /// `base` is 64-aligned and readable for `len` bytes for as long as the
     /// view (and any ring of it) is used.
-    pub unsafe fn open_checked(base: *const u8, len: usize) -> Result<Region, OpenError> {
+    pub unsafe fn open(base: *const u8, len: usize) -> Result<Region, OpenError> {
         if len < HDR_BYTES {
             return Err(OpenError::NotARegion);
         }
