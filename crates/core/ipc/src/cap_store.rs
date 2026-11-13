@@ -1062,10 +1062,34 @@ pub fn read_own_table<R>(f: impl FnOnce(&CapTable) -> R) -> Option<R> {
 
 /// [`with_table`] as the read paths' fallback, out of line: the lock-free
 /// path keeps a small frame (measured: the inlined fallback's registers
-/// were saved on every SYS_CAP_INFO).
+/// were saved on every SYS_CAP_INFO). With RCU_QSBR on it is the cold
+/// path, and each caller's copy holds only its closure: the claim, lock,
+/// unlock and notices are one shared copy. With it off it is the only path,
+/// kept whole (measured: the two shared calls cost the cap-lookup lane 18
+/// instructions).
 #[inline(never)]
 fn read_locked<R>(tid: u32, f: impl FnOnce(&CapTable) -> R) -> Option<R> {
-    with_table(tid, |t| f(t))
+    if !azos_limits::RCU_QSBR {
+        return with_table(tid, |t| f(t));
+    }
+    let table = lock_for_read(tid)?;
+    let r = f(&table);
+    unlock_after_read(table);
+    Some(r)
+}
+
+#[cold]
+#[inline(never)]
+fn lock_for_read(tid: u32) -> Option<Locked> {
+    let idx = slot_for(tid)?;
+    Some(CAP_TABLES[idx].lock())
+}
+
+#[cold]
+#[inline(never)]
+fn unlock_after_read(table: Locked) {
+    drop(table);
+    notices();
 }
 
 /// [`slot_for`] without the claim: the table `tid`'s domain owns right now,
