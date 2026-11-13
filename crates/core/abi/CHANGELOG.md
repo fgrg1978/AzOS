@@ -9,6 +9,10 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Added
 
+- `cap::CapRef::from_raw` and `from_raw_unchecked`: a view of a handle word
+  that no `Cap` holds, checked against `T`'s type tag (or not, for a word
+  checked once), for the layers that still keep handles as words. It closes
+  nothing.
 - `call_error`: one error enum per call family (`TableError`, `SpawnError`,
   `StopError`, `WaitError`, `SleepError`, `SchedError`, `MemError`, `FsError`,
   `IoError`, `NetError`, `IpcError`, `RingError`, `PortError`, `DeviceError`,

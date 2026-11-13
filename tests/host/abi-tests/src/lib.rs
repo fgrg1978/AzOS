@@ -1313,6 +1313,17 @@ mod typed_handle {
         }
         assert_eq!(closed(), vec![word::<Socket>(3)]);
     }
+
+    /// A view of a bare word checks its tag as a `Cap` does, and closes nothing.
+    #[test]
+    fn a_view_of_a_bare_word_checks_its_tag_and_closes_nothing() {
+        let w = word::<Socket>(4);
+        assert_eq!(CapRef::<Socket>::from_raw(w).map(CapRef::raw), Some(w));
+        assert!(CapRef::<File>::from_raw(w).is_none());
+        assert!(CapRef::<Socket>::from_raw(0).is_none());
+        assert_eq!(unsafe { CapRef::<Socket>::from_raw_unchecked(w) }.raw(), w);
+        assert!(closed().is_empty());
+    }
 }
 
 /// The call families' typed errors (`azos_abi::call_error`): each `Errno`

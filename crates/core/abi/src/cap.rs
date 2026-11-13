@@ -1194,6 +1194,34 @@ impl<T: CapTarget> CapRef<'_, T> {
     }
 }
 
+impl<T: CapTarget> CapRef<'static, T> {
+    /// A view of a word that no [`Cap`] holds (a handle a layer not yet typed
+    /// keeps as a word), if its type tag is `T`'s; `None` for another type or
+    /// [`CAP_NULL`]. Nothing closes it, and nothing ties it to the slot's
+    /// life: the kernel's generation check on every use catches a word that
+    /// went stale.
+    #[inline(always)]
+    pub const fn from_raw(w: u32) -> Option<Self> {
+        match NonZeroU32::new(w) {
+            Some(n) if CapHandle(w).kind() == T::TYPE.raw() => Some(Self(n, PhantomData)),
+            _ => None,
+        }
+    }
+
+    /// [`from_raw`](Self::from_raw) without the type check: for a word
+    /// checked once, on a path that pays per use.
+    ///
+    /// # Safety
+    ///
+    /// `w` is not zero.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub const unsafe fn from_raw_unchecked(w: u32) -> Self {
+        // SAFETY: the caller guarantees `w != 0`.
+        Self(unsafe { NonZeroU32::new_unchecked(w) }, PhantomData)
+    }
+}
+
 impl<T: CapTarget> Clone for CapRef<'_, T> {
     #[inline(always)]
     fn clone(&self) -> Self {
