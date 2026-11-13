@@ -141,3 +141,17 @@ fn every_native_futex_answer_reaches_linux_through_the_table() {
     assert_eq!(prechecks, futex.matches("futex_precheck(").count(), "a precheck refusal answers untranslated");
     assert!(futex.contains("Err(e)=>futex_answer(e),"), "a requeue refusal answers untranslated");
 }
+
+/// The bare `-1` (`Refused`) of a file read or write reaches a Linux program
+/// as EPERM, as relibc's `check` answers it (relibc-azos-tests holds the two
+/// equal): each of the personality's four file transfers names EPERM as its
+/// generic errno.
+#[test]
+fn a_refused_file_transfer_is_eperm_as_in_relibc() {
+    let linux = code(include_str!("../../../../crates/core/syscall/src/linux.rs"));
+    for call in ["sys_file_write_typed(", "sys_file_read_typed(", "file_write_typed_kbuf(", "file_read_typed_kbuf("] {
+        let at = linux.find(&format!("lx::errno_from_native(crate::handlers::{call}")).unwrap_or_else(|| panic!("{call} moved"));
+        let tail = &linux[at..(at + 200).min(linux.len())];
+        assert!(tail.contains("),le::EPERM)"), "{call} names another generic errno: {tail}");
+    }
+}

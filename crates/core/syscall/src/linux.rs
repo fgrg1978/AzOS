@@ -681,7 +681,7 @@ fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
         }
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            lx::errno_from_native(crate::handlers::sys_file_write_typed(e.handle as u64, buf, n), le::EIO)
+            lx::errno_from_native(crate::handlers::sys_file_write_typed(e.handle as u64, buf, n), le::EPERM)
         }
         Kind::Pipe => {
             let mut k = core::mem::MaybeUninit::<[u8; IO_MAX]>::uninit();
@@ -707,7 +707,7 @@ fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
         Kind::Console => console_read(buf, n),
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            lx::errno_from_native(crate::handlers::sys_file_read_typed(e.handle as u64, buf, n), le::EIO)
+            lx::errno_from_native(crate::handlers::sys_file_read_typed(e.handle as u64, buf, n), le::EPERM)
         }
         Kind::Pipe => {
             let n = n as usize;
@@ -921,7 +921,7 @@ fn write_kbuf(e: &FdEnt, b: &[u8]) -> i64 {
         }
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            lx::errno_from_native(crate::handlers::file_write_typed_kbuf(e.handle as u64, b), le::EIO)
+            lx::errno_from_native(crate::handlers::file_write_typed_kbuf(e.handle as u64, b), le::EPERM)
         }
         Kind::Pipe => pipe_write(e, b),
         Kind::Dir => neg(le::EISDIR),
@@ -935,7 +935,7 @@ fn read_kbuf(e: &FdEnt, b: &mut [u8]) -> i64 {
         Kind::Console => console_read_k(b),
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            lx::errno_from_native(crate::handlers::file_read_typed_kbuf(e.handle as u64, b), le::EIO)
+            lx::errno_from_native(crate::handlers::file_read_typed_kbuf(e.handle as u64, b), le::EPERM)
         }
         Kind::Pipe => pipe_read(e, b),
         Kind::Dir => neg(le::EISDIR),

@@ -266,6 +266,10 @@ mod tests {
             assert_eq!(STATUS_ERRNO[i].1 as i64, azos_linux_abi::errno_of_status(s), "{s:?}");
             assert_eq!(errno_of_native(s.to_syscall_ret() as isize) as i64, azos_linux_abi::errno_of_status(s));
         }
+        // The bare -1 (`Refused`): EPERM here, and EPERM from the personality's
+        // read and write, which name it as their generic errno.
+        assert_eq!(errno_of_native(-1), 1);
+        assert_eq!(azos_linux_abi::errno_from_native(-1, 1), -(errno_of_native(-1) as i64));
     }
 
     /// A word that names no native status is `EIO`, not passed through as
