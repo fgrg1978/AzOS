@@ -5653,9 +5653,9 @@ seclog_row() { # seclog_row <riscv64|aarch64> <pass|tamper>
 
 # ── The reference auditor's files, read back and verified ───────────────────
 #
-# The configured system (`make build`: the kernel and the system volume of a
-# copy of the ISA's QEMU defconfig with SEC_LOG, a seal every second,
-# AUDITOR and AUDITOR_REF). The row stops QEMU once logd and AUDREF.ELF have
+# The configured system (`make build` in the row's own output directory: the
+# kernel, image table and system volume of a copy of the ISA's QEMU defconfig
+# with SEC_LOG, a seal every second, AUDITOR and AUDITOR_REF). The row stops QEMU once logd and AUDREF.ELF have
 # each written two periods, reads logd's KLOGn.TXT and AUDREF's
 # AUDIT/SECn.TXT back with mtools and runs the forensic tool over each, the
 # console as the witness. Pass: AUDREF's export reads as logd's does, the same
@@ -5677,14 +5677,20 @@ audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
         || [ "$(grep -c '^CONFIG_USERSPACE_AUDREF=y$' "$cfg")" != "$( [ "$mode" = pass ] && echo 1 || echo 0)" ]; then
         bad; echo "      $cfg: olddefconfig lost SEC_LOG, or AUDREF is not as the mode says"; return
     fi
-    # `make build` writes the configured system's kernel and volume where the
-    # other rows' are: built as a shared step, and copied out at once.
-    par_shared "audref_row build $isa $mode" || { bad; echo "      the shared build step failed"; return; }
-    if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" make -s build >"$work/build.log" 2>&1); then
-        bad; echo "      make build failed (log: $work/build.log)"; return
+    # `make build` in an output directory of the row's own: the configured
+    # system's kernel, image table and volume land where the gate's kernels
+    # and tables are otherwise, and the image table must be this
+    # configuration's (it binds AUDREF.ELF only with AUDITOR_REF). Slow (the
+    # images are built afresh), and touches nothing another row reads.
+    local out="$work/out"
+    if ! (cd "$REPO_ROOT" && AZOS_OUT="$out" KCONFIG_CONFIG="$cfg" env -u CARGO_TARGET_DIR make -s build >"$work/build.log" 2>&1); then
+        rm -rf "$out"; bad; echo "      make build failed (log: $work/build.log)"; return
     fi
     kern="$(sed -n 's/^  kernel  //p' "$work/build.log" | sed -n 1p)"; vol="$(sed -n 's/^  volume  //p' "$work/build.log" | sed -n 1p)"
-    cp "$kern" "$work/kernel" && cp "$vol" "$disk" || { bad; echo "      no kernel or volume named by make build (log: $work/build.log)"; return; }
+    if ! cp "$kern" "$work/kernel" || ! cp "$vol" "$disk"; then
+        rm -rf "$out"; bad; echo "      no kernel or volume named by make build (log: $work/build.log)"; return
+    fi
+    rm -rf "$out"
     kern="$work/kernel"
     par_ready
     if [ "$isa" = riscv64 ]; then
