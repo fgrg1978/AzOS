@@ -1016,8 +1016,10 @@ system-suspend = ["energy"]
 # package sensor) to it. A board with no sensor builds no zone.
 thermal = ["energy"]
 # Fans as cooling devices of the zones (Kconfig FAN): the tree's `pwm-fan`
-# nodes, their maps, supply cut and records (`azos_thermal`'s `fan`).
-fan = ["thermal", "azos_thermal/fan"]
+# nodes, their maps, supply cut and records (`azos_thermal`'s `fan`), driven by
+# `kernel/src/boot/fan.rs` over the PWM (bound with or without BOARD_IO) and
+# the board's GPIO, their channel and pins claimed from the endpoints.
+fan = ["thermal", "azos_thermal/fan", "azos_syscall/fan", "dep:azos_drv_actuator"]
 # Their tachometers, speed and stall record (Kconfig FAN_TACH).
 fan-tach = ["fan", "azos_thermal/fan-tach"]
 # The Raspberry Pi VideoCore mailbox (Kconfig RPI_FIRMWARE): power domains, and thermal.

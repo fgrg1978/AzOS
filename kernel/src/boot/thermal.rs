@@ -188,9 +188,47 @@ impl Board {
     }
 }
 
+/// The board's fans the tick drives (Kconfig FAN; nothing without it).
+#[cfg(feature = "fan")]
+type Fans = super::fan::BoardFans;
+#[cfg(not(feature = "fan"))]
+type Fans = ();
+
+#[cfg(feature = "fan")]
+const NO_FANS: Fans = super::fan::BoardFans::NONE;
+#[cfg(not(feature = "fan"))]
+const NO_FANS: Fans = ();
+
+/// One evaluation of `rt` over the board object `hw`, and over `fans`.
+// A build with no board object ticks none.
+#[cfg_attr(
+    not(any(
+        all(feature = "vf2", feature = "soc"),
+        all(feature = "soc-k1", feature = "k1"),
+        all(target_arch = "aarch64", feature = "rpi-firmware"),
+        all(target_arch = "x86_64", not(feature = "thermal-smoke")),
+        feature = "thermal-smoke"
+    )),
+    allow(dead_code)
+)]
+fn tick_with<H: azos_thermal::sensor::SensorBank + azos_energy::opp::OppActuator>(
+    rt: &mut Runtime,
+    #[cfg_attr(not(feature = "fan"), allow(unused_variables))] fans: &mut Fans,
+    hw: &mut H,
+    model: &azos_energy::EnergyModel,
+    now: u64,
+    inp: &Inputs,
+) -> azos_energy::thermal::Settled {
+    #[cfg(feature = "fan")]
+    return rt.tick_with_fans(hw, fans, model, now, inp);
+    #[cfg(not(feature = "fan"))]
+    rt.tick(hw, model, now, inp)
+}
+
 struct State {
     rt: Runtime,
     board: Board,
+    fans: Fans,
     /// Records of the framework's ring already left as decisions.
     reported: u32,
     /// The degrade level last reported.
@@ -522,7 +560,7 @@ pub(crate) fn install(dtb_ptr: usize) {
         let rt = Runtime::new(azos_thermal::fake::fixture(model));
         let sensor = ClassSensors { base: register_temperatures(&[&FAKE_SENSOR]).unwrap_or(NO_INSTANCE) };
         let board = Board::Fake(Joined { sensor, actuator: azos_thermal::fake::FakeBoard::new() });
-        publish(rt, board, "fixture zone, scripted temperature");
+        publish(rt, board, NO_FANS, "fixture zone, scripted temperature");
     }
     // arch-only: x86_64 has no device tree; its zone comes from Kconfig.
     #[cfg(all(not(feature = "thermal-smoke"), target_arch = "x86_64"))]
@@ -543,7 +581,14 @@ pub(crate) fn install(dtb_ptr: usize) {
         if let Some(r) = &r {
             report_tree(r);
         }
-        publish(rt, board, if r.is_some() { "device tree" } else { "no zone: the governor's clock alone" });
+        #[cfg(feature = "fan")]
+        let fans = match (&dt, &r) {
+            (Some(dt), Some(r)) => super::fan::BoardFans::of_tree(dt, r),
+            _ => NO_FANS,
+        };
+        #[cfg(not(feature = "fan"))]
+        let fans = NO_FANS;
+        publish(rt, board, fans, if r.is_some() { "device tree" } else { "no zone: the governor's clock alone" });
     }
 }
 
@@ -654,7 +699,7 @@ fn install_x86(model: &azos_energy::EnergyModel) {
         report_tree(r);
     }
     let source = if kind.is_some() { "Kconfig trips" } else { "no zone: the governor's clock alone" };
-    publish(rt, Board::X86 { sensed: kind.is_some(), pc: X86Pstate::new(hw, model) }, source);
+    publish(rt, Board::X86 { sensed: kind.is_some(), pc: X86Pstate::new(hw, model) }, NO_FANS, source);
 }
 
 /// The package sensor the probe found.
@@ -721,7 +766,7 @@ fn package_zone(model: &azos_energy::EnergyModel) -> Option<(azos_thermal::x86_s
 
 /// Report the runtime and park it for the task.
 #[cfg_attr(not(feature = "fan-tach"), allow(unused_mut))]
-fn publish(mut rt: Runtime, board: Board, source: &str) {
+fn publish(mut rt: Runtime, board: Board, fans: Fans, source: &str) {
     #[cfg(feature = "fan-tach")]
     {
         rt.fan_stall_ms = azos_limits::FAN_STALL_MS as u32;
@@ -734,7 +779,7 @@ fn publish(mut rt: Runtime, board: Board, source: &str) {
         rt.poll_interval_ms().unwrap_or(0),
         (0..MAX_DOMAINS).filter(|&d| rt.dvfs.current(d).is_some()).count(),
     );
-    *STATE.lock() = Some(State { rt, board, reported: 0, level: 0 });
+    *STATE.lock() = Some(State { rt, board, fans, reported: 0, level: 0 });
 }
 
 /// The runtime for the hardware that is bound, if any: over the zones of
@@ -876,10 +921,7 @@ fn k1_plan(dtb_ptr: usize, model: &azos_energy::EnergyModel) -> Option<(azos_the
 fn report_tree(r: &azos_thermal::runtime::Report) {
     #[cfg(feature = "fan")]
     if r.fans != 0 || r.fans_dropped != 0 {
-        kprintln!(
-            "[THERMAL] fans: {} declared, {} dropped; no fan actuator on this board, left as firmware set them",
-            r.fans, r.fans_dropped,
-        );
+        kprintln!("[THERMAL] fans: {} kept, {} dropped", r.fans, r.fans_dropped);
     }
     if r.zones_dropped != 0 || r.trips_dropped != 0 || r.coolers_dropped != 0 || r.truncated {
         azos_drv_sys::kwarn!(
@@ -923,7 +965,7 @@ type Note = ();
 /// Tick the runtime over its board, with the state out of its lock
 /// ([`tick_once`]).
 fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &Inputs) -> (azos_energy::thermal::Settled, Note) {
-    let State { rt, board, .. } = st;
+    let State { rt, board, fans, .. } = st;
     #[allow(unused_mut)]
     let mut note = Note::default();
     // The canary never ticks a board, so nothing reads the model.
@@ -944,14 +986,14 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
                 Some((clk, ceiling_khz)) => super::soc::with(|_fdt, soc, bus, fx| {
                     let clock = azos_thermal::soc::SocCpuClock { tree: &mut soc.clocks, bus, fx, clk, ceiling_khz };
                     #[cfg(feature = "thermal")]
-                    let settled = rt.tick(&mut Joined { sensor, actuator: azos_thermal::jh7110::Cluster(clock) }, model, now, inp);
+                    let settled = tick_with(rt, fans, &mut Joined { sensor, actuator: azos_thermal::jh7110::Cluster(clock) }, model, now, inp);
                     #[cfg(not(feature = "thermal"))]
-                    let settled = rt.tick(&mut azos_thermal::runtime::NoSensor(azos_thermal::jh7110::Cluster(clock)), model, now, inp);
+                    let settled = tick_with(rt, fans, &mut azos_thermal::runtime::NoSensor(azos_thermal::jh7110::Cluster(clock)), model, now, inp);
                     settled
                 })
                 .unwrap_or_else(|| rt.last()),
                 #[cfg(feature = "thermal")]
-                None => rt.tick(&mut Joined { sensor, actuator: azos_thermal::jh7110::Cluster(NoClock) }, model, now, inp),
+                None => tick_with(rt, fans, &mut Joined { sensor, actuator: azos_thermal::jh7110::Cluster(NoClock) }, model, now, inp),
                 // Without a sensor and a clock there is no board (`board_runtime`).
                 #[cfg(not(feature = "thermal"))]
                 None => rt.last(),
@@ -983,12 +1025,12 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
             let (settled, mut opp) = {
                 let sensor = ClassSensors { base: K1_INSTANCE.load(core::sync::atomic::Ordering::Acquire) };
                 let mut b = Joined { sensor, actuator: opp };
-                (rt.tick(&mut b, model, now, inp), b.actuator)
+                (tick_with(rt, fans, &mut b, model, now, inp), b.actuator)
             };
             #[cfg(not(feature = "thermal"))]
             let (settled, mut opp) = {
                 let mut b = azos_thermal::runtime::NoSensor(opp);
-                (rt.tick(&mut b, model, now, inp), b.0)
+                (tick_with(rt, fans, &mut b, model, now, inp), b.0)
             };
             *lagged = lagged.wrapping_add(opp.lagged());
             note = opp.take_lag();
@@ -1000,7 +1042,7 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
             // The firmware's lock is taken for each operation and not across
             // the tick: the sensor's read takes it too.
             let sensor = ClassSensors { base: *sensors };
-            rt.tick(&mut Joined { sensor, actuator: RpiClock }, model, now, inp)
+            tick_with(rt, fans, &mut Joined { sensor, actuator: RpiClock }, model, now, inp)
         }
         // arch-only: as the variant.
         #[cfg(all(target_arch = "x86_64", not(feature = "thermal-smoke")))]
@@ -1010,10 +1052,10 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
                 #[cfg(feature = "thermal")]
                 true => {
                     let sensor = ClassSensors { base: X86_INSTANCE.load(core::sync::atomic::Ordering::Acquire) };
-                    rt.tick(&mut Joined { sensor, actuator: pc.actuator(KernelPlatform) }, model, now, inp)
+                    tick_with(rt, fans, &mut Joined { sensor, actuator: pc.actuator(KernelPlatform) }, model, now, inp)
                 }
                 // No sensor: a runtime with no zone, the clock alone.
-                _ => rt.tick(&mut azos_thermal::runtime::NoSensor(pc.actuator(KernelPlatform)), model, now, inp),
+                _ => tick_with(rt, fans, &mut azos_thermal::runtime::NoSensor(pc.actuator(KernelPlatform)), model, now, inp),
             };
             // The package energy since the last tick: a counter read, whatever
             // the zone was due.
@@ -1021,13 +1063,13 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
             settled
         }
         #[cfg(feature = "thermal-smoke")]
-        Board::Fake(fake) => rt.tick(fake, model, now, inp),
+        Board::Fake(fake) => tick_with(rt, fans, fake, model, now, inp),
         // No board object in this build: the state is never populated.
         #[allow(unreachable_patterns)]
         _ => rt.last(),
     };
     // The canary and a build with no board object use none of them.
-    let _ = (&inp, now, &board, model);
+    let _ = (&inp, now, &board, model, &fans);
     (settled, note)
 }
 

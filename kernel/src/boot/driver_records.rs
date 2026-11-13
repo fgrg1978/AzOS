@@ -487,11 +487,14 @@ fn gpio_soft_unbind(_: &mut KernelEnv<'_>, h: Handle, _: &Device) -> R {
 #[cfg(feature = "gpio-soft-expander")]
 const GPIO_SOFT: Ops<Kernel> = Ops { probe: gpio_soft_probe, unbind: unbind(gpio_soft_unbind), power: Power::Stateless };
 
-#[cfg(all(any(feature = "vf2", feature = "k1"), feature = "board-io"))]
+#[cfg(all(any(feature = "vf2", feature = "k1"), any(feature = "board-io", feature = "fan")))]
 fn pwm_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
-    azos_drv_actuator::pwm::pwm_attach(super::hwbus::map_window(dev)?).map_err(|_| ProbeError::Busy)
+    azos_drv_actuator::pwm::pwm_attach(super::hwbus::map_window(dev)?).map_err(|_| ProbeError::Busy)?;
+    #[cfg(feature = "fan")]
+    super::fan::note_pwm(dev.base);
+    Ok(())
 }
-#[cfg(all(any(feature = "vf2", feature = "k1"), feature = "board-io"))]
+#[cfg(all(any(feature = "vf2", feature = "k1"), any(feature = "board-io", feature = "fan")))]
 const PWM: Ops<Kernel> = bring_up(pwm_probe);
 
 /// A device-tree node here; the AMD FCH's SMBus function through the PCI

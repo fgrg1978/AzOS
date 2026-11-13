@@ -4,7 +4,8 @@
 //!
 //! Native: every `crates/drivers/*/hwbus.ids`, one `<driver> <selector>
 //! [boot] [if=<KCONFIG_SYMBOL>]` per line. A line whose symbol is not `y` in
-//! `.config` is left out (no `.config`: every line is kept). Linux:
+//! `.config` is left out (no `.config`: every line is kept); `if=A|B` keeps it
+//! when either is. Linux:
 //! `tools/build/lx_device_table.py`. Then two checks, each a build failure that
 //! names the ids: no native pattern overlaps a Linux one, and no two native
 //! drivers claim overlapping patterns. The native table is also emitted by
@@ -104,7 +105,7 @@ fn main() {
                     panic!("azos_hwbus: {origin}: unknown option {opt:?} (boot, if=SYMBOL)");
                 };
                 if let Some(cfg) = &cfg {
-                    keep &= cfg.get(sym).map(|v| v == "y").unwrap_or(false);
+                    keep &= sym.split('|').any(|s| cfg.get(s).is_some_and(|v| v == "y"));
                 }
             }
             if Pattern::parse(selector).is_none() {

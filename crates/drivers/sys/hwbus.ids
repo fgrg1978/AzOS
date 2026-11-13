@@ -5,7 +5,7 @@
 # (crates/drivers/hwbus; build.rs turns every crates/drivers/*/hwbus.ids into
 # the native match table). One line per id:
 #
-#   <driver> <selector> [boot] [if=<KCONFIG_SYMBOL>]
+#   <driver> <selector> [boot] [if=<KCONFIG_SYMBOL>]  (if=A|B: either)
 #
 # <selector>: pci:VVVV:DDDD (hex, * for any) | pciclass:CCCCCC:MMMMMM |
 # dt:<compatible> | virtio:<device id>. A line whose symbol is not y in

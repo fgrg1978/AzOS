@@ -233,7 +233,10 @@ config FAN
     # cargo-feature: fan
     bool "Thermal framework: fans as cooling devices (pwm-fan)"
     depends on THERMAL
-    default y if THERMAL && !ARCH_X86_64 && (PRESET_SERVER || PRESET_DESKTOP || PRESET_GATEWAY || PRESET_INDUSTRIAL)
+    # x86_64's fans sit behind the embedded controller and ACPI (or a Super
+    # I/O chip), with no device tree to describe them: another driver.
+    depends on !ARCH_X86_64
+    default y if THERMAL && (PRESET_SERVER || PRESET_DESKTOP || PRESET_GATEWAY || PRESET_INDUSTRIAL)
     help
       Emits the kernel cargo feature `fan` (azos_energy::fan, the fan maps
       of azos_energy::thermal, azos_thermal::dt and runtime). The device
@@ -251,16 +254,20 @@ config FAN
       a refused fan command is recorded (`fan-refused`) and holds the
       degrade level at least cautious.
 
-      Not wired yet: no board object drives a fan's PWM channel and supply
-      (the kernel reports the fans the tree declares, `[THERMAL] fans`, and
-      leaves them where firmware put them). Its wiring holds the fan's PWM
-      channel and supply line for the thermal task alone: no `pwm.N`
-      endpoint reaches them.
+      kernel/src/boot/fan.rs drives them: the PWM channel when `pwms`
+      names the controller the bus bound (the PWM is bound with FAN even
+      without BOARD_IO), the supply when `fan-supply` is a
+      `regulator-fixed` whose `gpio` is on the board's controller, and the
+      tachometer (FAN_TACH) when the fan's interrupt parent is that
+      controller. That channel and those pins are claimed for the thermal
+      framework: the `Pwm` and `Gpio` endpoints refuse every acting op on
+      them, whatever capability the caller holds. A fan whose PWM
+      controller is not one the kernel drives is reported and not driven.
 
       The default is y where the thermal framework is on and boards cool
       by fan: server (NAS, rack), desktop, gateway and industrial (cabinet
-      fans), except on x86_64, whose fans sit behind the embedded
-      controller and ACPI, with no device tree to describe them. n on the
+      fans). Not on x86_64, whose fans sit behind the embedded controller
+      and ACPI, with no device tree to describe them. n on the
       others (robot, wearable, IoT/HMI, automotive, firmware): no fan, or
       firmware's own.
       n = no fan is built: the tree reader still sees the `pwm-fan` nodes,
@@ -279,8 +286,9 @@ config FAN_TACH
       pulses * 60000 / (pulses-per-revolution * window ms), and a fan that
       was driven (some duty, supply on) and gave no pulse for FAN_STALL_MS
       is stalled: a `fan-stall` decision record, and the degrade level held
-      at least cautious until it turns again (`fan-spin`). A stall stays
-      latched while the fan is off: only pulses clear it.
+      at least cautious until it turns again (`fan-spin`) or is commanded
+      off (`fan-stall-cleared`: duty 0 or the supply cut, no pulse is
+      expected); driven again, the stall time starts over.
       The default follows FAN: a fan that can report its speed is watched.
       n = no tachometer is read and a stopped fan goes unnoticed (the heat
       still reaches the passive, hot and critical trips).

@@ -42,6 +42,8 @@ pub(crate) use topology::*;
 mod energy;
 #[cfg(feature = "energy")]
 pub(crate) mod thermal;
+#[cfg(feature = "fan")]
+pub(crate) mod fan;
 #[cfg(feature = "energy")]
 pub(crate) use energy::*;
 // Kconfig INSPECT: the introspection tree (kernel state as read-only MemObjs).

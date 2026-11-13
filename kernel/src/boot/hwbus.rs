@@ -393,6 +393,8 @@ pub(super) fn attach_dwmshc(dev: &Device) -> Result<(), hwbus::ProbeError> {
 #[cfg(any(feature = "vf2", feature = "k1"))]
 pub(super) fn attach_gpio(dev: &Device) -> Result<(), hwbus::ProbeError> {
     azos_drv_gpio::gpio::gpio_attach(map_window(dev)?, dev.irq).map_err(|_| hwbus::ProbeError::Busy)?;
+    #[cfg(feature = "fan")]
+    super::fan::note_gpio(dev.base);
     #[cfg(feature = "soc")]
     if let Some(node) = dev.dt_node {
         describe_gpio_keys(node);

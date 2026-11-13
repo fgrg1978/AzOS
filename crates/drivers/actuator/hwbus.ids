@@ -6,10 +6,11 @@
 #
 # JH7110 PWM (`pwm@120d0000`, compatible "starfive,jh7110-pwm",
 # "opencores,pwm-v1"). `boot`: the motors and the buzzer are driven by the
-# kernel's own PWM layer; a topology cannot refuse it and ring 3 is never
-# handed the window.
+# kernel's own PWM layer (and a fan's channel, Kconfig FAN, by the thermal
+# framework); a topology cannot refuse it and ring 3 is never handed the
+# window.
 
-pwm              dt:starfive,jh7110-pwm   boot   if=BOARD_VF2 if=BOARD_IO
+pwm              dt:starfive,jh7110-pwm   boot   if=BOARD_VF2 if=BOARD_IO|FAN
 
 # SpacemiT K1 PWM (`pwm@d401a000` + n * 0x400, compatible "spacemit,k1-pwm",
 # "marvell,pxa910-pwm"): one node per channel, the PXA PWM (crates/drivers/
@@ -17,4 +18,4 @@ pwm              dt:starfive,jh7110-pwm   boot   if=BOARD_VF2 if=BOARD_IO
 # driver takes the channel number from the node's address. `boot` for the same
 # reason as the JH7110's.
 
-pwm              dt:spacemit,k1-pwm   boot   if=BOARD_K1 if=BOARD_IO
+pwm              dt:spacemit,k1-pwm   boot   if=BOARD_K1 if=BOARD_IO|FAN
