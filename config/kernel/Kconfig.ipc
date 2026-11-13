@@ -81,7 +81,9 @@ config IPC_RESOLVE_CACHE
 
 config IPC_DEADLINE_CHAIN
     bool "IPC: a call made while serving a call with a deadline is held to that deadline"
-    default y
+    default y if !MICRO && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_SERVER || PRESET_DESKTOP)
+    default y if !MICRO && (PRESET_GENERIC || PRESET_AUTOMOTIVE || PRESET_FIRMWARE || PRESET_GATEWAY || PRESET_MICROVM)
+    default n
     help
       crates/core/syscall/src/ipc_deadline.rs (chain), crates/core/ipc/src/ep_queue.rs
       (ceiling and holding). A task that accepts a call with a deadline works
