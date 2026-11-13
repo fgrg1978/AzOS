@@ -1019,6 +1019,26 @@ mod with_option {
         assert_eq!(got, vec![stop(5, 0), heartbeat(6, 0x2222), heartbeat(7, 0x2222)]);
     }
 
+    /// The station's heartbeats keep coming while it releases: a RELEASE in
+    /// the verified sender's slot is not displaced by its next heartbeat,
+    /// which takes a shared slot; a STOP still displaces the RELEASE. Canary
+    /// `estop-ingress-release-displaced-canary` (a heartbeat displaces it).
+    #[test]
+    fn the_verified_senders_release_is_not_displaced_by_its_next_heartbeat() {
+        let i = fresh();
+        let mut lanes: Lanes<From, 2, 1> = armed(&i, [Some(STATION)]);
+        lanes.push(STATION, &release(5, 7, 11));
+        lanes.push(STATION, &heartbeat(6, 0x2222));
+        let t = lanes.lane(0).take();
+        let got: Vec<Vec<u8>> = t.frames().map(|r| r.frame().to_vec()).collect();
+        assert_eq!(got, vec![release(5, 7, 11), heartbeat(6, 0x2222)]);
+        let mut lanes: Lanes<From, 2, 1> = armed(&i, [Some(STATION)]);
+        lanes.push(STATION, &release(5, 7, 11));
+        lanes.push(STATION, &stop(6, 0));
+        let got: Vec<Vec<u8>> = lanes.lane(0).take().frames().map(|r| r.frame().to_vec()).collect();
+        assert_eq!(got, vec![stop(6, 0)], "a STOP displaces the release in the station's slot");
+    }
+
     #[test]
     fn only_a_stop_is_a_stop_candidate() {
         assert!(is_stop(&stop(1, 0)));

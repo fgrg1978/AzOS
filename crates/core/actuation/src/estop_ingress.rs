@@ -499,6 +499,17 @@ pub fn is_stop(frame: &[u8]) -> bool {
     frame.len() > OFF_KIND && frame[..2] == MAGIC && frame[OFF_KIND] == KIND_STOP
 }
 
+/// What the verified sender's slot keeps when two of its frames meet there: a
+/// STOP over anything, a RELEASE over a heartbeat (the station's heartbeats
+/// keep coming while it sends the release), the newest of a rank.
+fn rank(frame: &[u8]) -> u8 {
+    match frame.get(OFF_KIND) {
+        _ if is_stop(frame) => 2,
+        Some(&KIND_RELEASE) if !cfg!(feature = "estop-ingress-release-displaced-canary") => 1,
+        _ => 0,
+    }
+}
+
 fn seq_of(frame: &[u8]) -> u64 {
     frame.get(OFF_SEQ..OFF_SEQ + 8).map_or(0, |b| be64(b, 0))
 }
@@ -574,7 +585,9 @@ impl<S: Copy, const N: usize> Taken<S, N> {
 /// passed [`prefilter`] against the [`Filter`] the pass published, so junk
 /// never does; a STOP on full slots takes the place of a frame of another
 /// kind; the verified sender's newest frame keeps its own slot (a STOP there
-/// is not displaced by another kind). Everything refused is counted by code.
+/// is not displaced by another kind, nor a RELEASE by a heartbeat: the frame
+/// it does not displace takes a shared slot). Everything refused is counted by
+/// code.
 /// The pass judges at most `N + 1` frames of it, each with its tag.
 #[derive(Clone, Copy)]
 pub struct Inbox<S: Copy + PartialEq, const N: usize> {
@@ -623,8 +636,8 @@ impl<S: Copy + PartialEq, const N: usize> Inbox<S, N> {
         let r = Received::of(src, payload);
         let stop = is_stop(payload);
         if self.peer == Some(src) && !cfg!(feature = "estop-ingress-no-peer-slot-canary") {
-            let held_stop = self.peer_slot.as_ref().is_some_and(|h| is_stop(h.frame()));
-            if !held_stop || stop {
+            let held = self.peer_slot.as_ref().map_or(0, |h| rank(h.frame()));
+            if rank(payload) >= held {
                 if self.peer_slot.replace(r).is_some() {
                     self.drops.note(refusal::RING_FULL, seq_of(payload));
                 }

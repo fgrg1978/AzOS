@@ -55,7 +55,8 @@ estop-release-past-held-canary = []
 # gap between them; STATUS carries no challenge; the line drops a frame that
 # did not verify whole; the inbox keeps arrival order and no STOP over another;
 # a release over AZES is not refused with ESTOP_INGRESS_RELEASE off; a verified
-# release frame's refusal is a record only at a marker; a frame takes a
+# release frame's refusal is a record only at a marker; the verified sender's
+# heartbeat displaces its RELEASE; a frame takes a
 # receive slot without the checks before the tag; the verified sender has no
 # slot of its own; every transport shares one lane; a record a pass has no room
 # for is never written.
@@ -77,6 +78,7 @@ estop-line-skip-whole-canary = ["estop-ingress"]
 estop-ingress-arrival-order-canary = ["estop-ingress"]
 estop-ingress-release-off-canary = ["estop-ingress"]
 estop-ingress-release-metered-canary = ["estop-ingress"]
+estop-ingress-release-displaced-canary = ["estop-ingress"]
 estop-ingress-no-push-filter-canary = ["estop-ingress"]
 estop-ingress-no-peer-slot-canary = ["estop-ingress"]
 estop-ingress-one-lane-canary = ["estop-ingress"]

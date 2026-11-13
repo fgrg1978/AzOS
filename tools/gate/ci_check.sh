@@ -13452,6 +13452,8 @@ host_job host_canary_row "estop ingress: release after another source canary" ac
     a_release_for_an_arming_another_source_moved_on_is_refused_before_its_warrant_is_checked
 host_job host_canary_row "estop ingress: release refusals metered canary" actuation-tests estop-ingress-release-metered-canary \
     every_refusal_of_a_verified_release_frame_is_a_record
+host_job host_canary_row "estop ingress: release displaced canary" actuation-tests estop-ingress-release-displaced-canary \
+    the_verified_senders_release_is_not_displaced_by_its_next_heartbeat
 host_job host_canary_row "estop ingress: push filter canary" actuation-tests estop-ingress-no-push-filter-canary a_stop_behind_a_flood_at_line_rate_latches_in_one_pass
 host_job host_canary_row "estop ingress: station slot canary" actuation-tests estop-ingress-no-peer-slot-canary the_stations_stop_latches_behind_a_flood_that_passes_the_checks_before_the_tag
 host_job host_canary_row "estop ingress: one lane canary" actuation-tests estop-ingress-one-lane-canary a_flood_on_udp_takes_no_slot_of_ethernet
