@@ -118,10 +118,11 @@ const REFUSE: u8 = Verdict::Refuse as u8;
 
 /// A task in a Domain of `owner`, measured as `image`, holding one capability to
 /// the kernel-hosted `keys`: what a topology row grants. Dropping it releases the
-/// task.
+/// task and ends its Domains.
 struct Holder {
     tid: u32,
     ep: u32,
+    doms: Vec<azos_sched::domain::Key>,
 }
 
 impl Holder {
@@ -135,7 +136,14 @@ impl Holder {
         azos_ipc::cap_store::reset(tid);
         azos_sched::set_current_task_tid(tid);
         let cap = azos_ipc::endpoint::kernel_endpoint_cap_ops(tid, perms, key::KEYS, 0, ops).expect("grant");
-        Holder { tid, ep: cap.raw().0 }
+        Holder { tid, ep: cap.raw().0, doms: vec![dom] }
+    }
+
+    /// Move the task into a fresh Domain; the one it leaves stays alive until the drop.
+    fn move_to_fresh_domain(&mut self) {
+        let dom = azos_sched::domain::create().expect("a free Domain slot");
+        self.doms.push(dom);
+        azos_sched::shim_bind_domain(self.tid, dom);
     }
 
     fn rw(owner: u32, image: [u8; 32], slot: usize) -> Holder {
@@ -201,6 +209,9 @@ impl Drop for Holder {
         ipc_task_pool::shim_kill(self.tid);
         azos_sched::shim_unbind_domains();
         azos_ipc::memobj::memobj_release_all(self.tid);
+        for &dom in self.doms.iter().rev() {
+            azos_sched::domain::leave(dom);
+        }
     }
 }
 
@@ -1159,7 +1170,7 @@ fn a_key_login_arms_a_grant_for_its_own_user_once_per_command() {
     reset();
     at_second(100);
     let rows = table();
-    let ssh = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), wire::SSH_OPS);
+    let mut ssh = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), wire::SSH_OPS);
     let grant = |tid: u32, who: &[u8]| {
         azos_sched::set_current_task_tid(tid);
         crate::keys::grant_in(Some(&rows), tid, &name(who))
@@ -1194,8 +1205,7 @@ fn a_key_login_arms_a_grant_for_its_own_user_once_per_command() {
     // The session is the Domain's: a task that reuses the TID in another
     // Domain is not the one that reported it.
     assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1));
-    let fresh = azos_sched::domain::create().expect("a free Domain slot");
-    azos_sched::shim_bind_domain(ssh.tid, fresh);
+    ssh.move_to_fresh_domain();
     assert_eq!(grant(ssh.tid, b"alice"), Out::err(outcome::DENIED), "another Domain under the same TID");
     drop(other);
     at_second(0);
