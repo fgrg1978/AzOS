@@ -42,6 +42,7 @@ dependencies = [
  "azos_idl",
  "azos_limits",
  "azos_records",
+ "azos_rings",
  "azos_seclog",
 ]
 

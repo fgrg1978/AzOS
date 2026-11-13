@@ -12995,6 +12995,12 @@ host_job host_canary_row "records: overrun canary" rings-tests canary-no-overrun
 host_job host_canary_row "records: recheck canary" rings-tests canary-no-recheck a_record_overwritten_during_the_copy_is_not_handed_on
 host_job host_canary_row "records: pending holds canary" rings-tests canary-record-pending-empty a_producer_mid_store_holds_the_merge_back
 host_job host_canary_row "records: replay renumber canary" rings-tests canary-record-renumber replay_keeps_every_sequence_number
+# A split record region (the security ring's segment, `klog.sec`): the segment
+# starts on its boundary and has a header of its own, so it opens alone.
+host_job host_canary_row "records: segment unaligned canary" rings-tests canary-record-segment-unaligned \
+    a_split_regions_segment_opens_alone_and_shows_the_writers_records
+host_job host_canary_row "records: segment unheaded canary" rings-tests canary-record-segment-unheaded \
+    a_split_regions_segment_opens_alone_and_shows_the_writers_records
 host_job host_canary_row "seclog: dropped record canary" seclog-tests canary-no-gap-check a_dropped_record_is_an_undeclared_gap
 host_job host_canary_row "seclog: rewritten record canary" seclog-tests canary-no-chain-check a_rewritten_record_breaks_the_next_seal
 host_job host_canary_row "seclog: tpm latch canary" seclog-tests canary-hw-latch pass_a_transient_tpm_refusal_is_retried_and_a_persistent_one_goes_advisory
@@ -14229,6 +14235,10 @@ host_job host_canary_row "block: queued scope canary" syscall-tests block-scope-
 # sender. memobj-share-no-narrow-canary: a READ share maps writable.
 host_job host_canary_row "memobj: no-kernel-map canary" ipc-tests memobj-no-kernel-map-canary \
     no_kernel_map_hides_the_object_from_the_kernels_own_reads
+# A kernel view (`klog.sec` over the record region's last pages) is made only
+# of a kernel object, whose frames nobody releases.
+host_job host_canary_row "memobj: kernel view owner canary" ipc-tests memobj-kernel-view-any-owner-canary \
+    a_kernel_view_is_some_of_a_kernel_objects_frames
 host_job host_canary_row "memobj: cow break canary" ipc-tests memobj-cow-no-break-canary \
     a_clone_shares_frames_until_it_is_written
 host_job host_canary_row "memobj: protect past the map canary" ipc-tests memobj-protect-max-canary \
@@ -14863,6 +14873,10 @@ host_job host_canary_row "rederive: missing input canary" decision-replay-tests 
 host_job host_canary_row "rederive: slack canary" decision-replay-tests slack,canary-slack-dropped \
     slack_a_refusal_carries_its_margin_only_when_built_in
 host_job host_features_row "rederive: slack on" decision-replay-tests slack
+# The seal mark is granted the security ring alone (`klog.sec`), never the
+# whole record region (`klog.ring`, canary decisd-whole-record-region-canary).
+host_job host_canary_row "topology: decisd seal mark grant canary" topology-tests decisd-whole-record-region-canary \
+    the_seal_mark_grants_the_security_ring_alone_read_only
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back
@@ -16036,6 +16050,44 @@ else
     else
         bad; echo "$dm_out" | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'; ci_debug_dump "decisions-sealmark" "$dm_out"
     fi
+fi
+fi; ci_row_end
+
+# The security ring alone (Kconfig DECISD_SEAL_MARK, `MemObj klog.sec`), with
+# SEC_LOG on and the option on and off: decisions-tests `segment_` attaches a
+# region of the build's layout and marks a refused capture sealed through the
+# segment alone (off: the packed layout), and topology-tests `decisd_seal_mark`
+# finds the built-in row holding klog.sec and never klog.ring. Canary: the
+# segment without a header of its own (canary-record-segment-unheaded) turns
+# the on run red.
+if ci_row_begin "decisions(security segment)"; then
+printf "  %-26s" "decisions(security segment)..."
+sg_bad=""; mkdir -p "$CI_LOG_DIR"
+for sg_mode in on off; do
+    sg_cfg="$CI_LOG_DIR/decisions-segment-$sg_mode.config"
+    cp "${KCONFIG_CONFIG:-$REPO_ROOT/.config}" "$sg_cfg" 2>/dev/null; printf 'CONFIG_KLOG=y\nCONFIG_SEC_LOG=y\n' >>"$sg_cfg"
+    [ "$sg_mode" = off ] && printf '# CONFIG_DECISD_SEAL_MARK is not set\n' >>"$sg_cfg"
+    if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$sg_cfg" python3 -m olddefconfig >/dev/null 2>&1) || ! grep -q '^CONFIG_SEC_LOG=y$' "$sg_cfg"; then
+        sg_bad="$sg_bad $sg_mode:olddefconfig lost SEC_LOG"; continue
+    fi
+    sg_want=y; [ "$sg_mode" = off ] && sg_want=n
+    if [ "$(grep -c '^CONFIG_DECISD_SEAL_MARK=y$' "$sg_cfg")" != "$( [ $sg_want = y ] && echo 1 || echo 0)" ]; then
+        sg_bad="$sg_bad $sg_mode:DECISD_SEAL_MARK is not $sg_want"; continue
+    fi
+    sg_t="$AZOS_OUT/target/host-canary/decisions-segment-$sg_mode"
+    sg_d=$(cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$sg_cfg" CARGO_TARGET_DIR="$sg_t" "$CARGO" test --release --features seclog -- segment_ 2>&1)
+    echo "$sg_d" | qgrep -qE "^test result: ok\. 1 passed" || sg_bad="$sg_bad $sg_mode:decisions"
+    sg_p=$(cd "${REPO_ROOT}/tests/host/topology-tests" && KCONFIG_CONFIG="$sg_cfg" CARGO_TARGET_DIR="$sg_t-topo" "$CARGO" test --release -- decisd_seal_mark 2>&1)
+    echo "$sg_p" | qgrep -qE "^test result: ok\. 2 passed" || sg_bad="$sg_bad $sg_mode:topology"
+    if [ "$sg_mode" = on ]; then
+        sg_c=$(cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$sg_cfg" CARGO_TARGET_DIR="$sg_t" "$CARGO" test --release --features seclog,canary-record-segment-unheaded -- segment_ 2>&1)
+        echo "$sg_c" | qgrep -qE "^test result: FAILED\. 0 passed; 1 failed" || sg_bad="$sg_bad on:the unheaded canary stayed green"
+    fi
+done
+if [ -z "$sg_bad" ]; then
+    ok
+else
+    bad; echo "      $sg_bad"; { echo "$sg_d"; echo "$sg_p"; } | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'
 fi
 fi; ci_row_end
 

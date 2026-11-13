@@ -3702,19 +3702,24 @@ const DECISD_MEM_PAGES: u32 =
 const DECISD_CAPS: &[CapSpec] =
     decisd_caps(azos_limits::INSPECT && azos_limits::INSPECT_ADMIN_PAGES != 0, azos_limits::DECISD_SEAL_MARK);
 
-/// The kernel's record region, `READ|MAP` (Kconfig `DECISD_SEAL_MARK`): the
-/// sealed security log's ring in it is what `sealed` answers from, the
-/// decision's event and the seal that covers it. Read-only like the sink's
-/// grant ([`LOGD_KLOG_RING`]); the kernel log and telemetry rings beside it
-/// are read by no code of the server.
-const DECISD_KLOG_RING: CapSpec = LOGD_KLOG_RING;
+/// The kernel log's security ring alone, `READ|MAP` (Kconfig
+/// `DECISD_SEAL_MARK`): the decision's event and the seal that covers it are
+/// what `sealed` answers from. Not `klog.ring`: the kernel log and telemetry
+/// records beside the ring are no business of the server's.
+const DECISD_KLOG_SEC: CapSpec = CapSpec {
+    kind: CapKind::MemObj,
+    perms: CapPerms::READ.union(CapPerms::MAP),
+    target: MaybeStr::from_bytes(if cfg!(feature = "decisd-whole-record-region-canary") { b"klog.ring" } else { b"klog.sec" }),
+    transfer: false,
+    ops: 0,
+};
 
-/// `DECISD.ELF`'s row: with the admin region (`admin`), and with the record
-/// region for the seal mark (`seal`), which marks only the records the admin
-/// region gives.
+/// `DECISD.ELF`'s row: with the admin region (`admin`), and with the
+/// security ring for the seal mark (`seal`), which marks only the records the
+/// admin region gives.
 pub const fn decisd_caps(admin: bool, seal: bool) -> &'static [CapSpec<'static>] {
     match (admin, seal) {
-        (true, true) => &[DECISIONS_SERVE, TASK_VIEW_CAP, INSPECT_PUBLIC_CAP, INSPECT_ADMIN_CAP, DECISD_KLOG_RING],
+        (true, true) => &[DECISIONS_SERVE, TASK_VIEW_CAP, INSPECT_PUBLIC_CAP, INSPECT_ADMIN_CAP, DECISD_KLOG_SEC],
         (true, false) => &[DECISIONS_SERVE, TASK_VIEW_CAP, INSPECT_PUBLIC_CAP, INSPECT_ADMIN_CAP],
         (false, _) => &[DECISIONS_SERVE],
     }

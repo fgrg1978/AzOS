@@ -18,6 +18,8 @@ azos_decision = { path = "../../../crates/core/decision", features = ["durable",
 azos_records = { path = "../../../crates/core/records", optional = true }
 azos_seclog = { path = "../../../crates/core/seclog", default-features = false }
 azos_limits = { path = "../../../crates/core/limits", optional = true }
+# Only for its canary (the security ring's segment without a header of its own).
+azos_rings = { path = "../../../crates/core/rings", optional = true }
 
 [features]
 # The ring too (Kconfig DECISION_RECORDS_DEV, the gate's dev cell): the gate
@@ -39,6 +41,8 @@ compact-identity-canary = ["azos_decision/compact-identity-canary"]
 canary-receipts-all-chained = ["azos_seclog/canary-receipts-all-chained"]
 # The seal mark (`sealmark` tests): a seal through the record covers it.
 canary-seal-mark-covers-through = ["azos_decisions/canary-seal-mark-covers-through"]
+# The security ring's segment (`segment_` tests): it has no header of its own.
+canary-record-segment-unheaded = ["dep:azos_rings", "azos_rings/canary-record-segment-unheaded"]
 
 [profile.release]
 overflow-checks = true

@@ -957,17 +957,20 @@ config DECISD_SEAL_MARK
     # tool that explains a decision says which seal holds it.
     default y if SEC_LOG
     help
-      The decision server's row (DECISD.ELF) is also granted the kernel's
-      record region read-only (MemObj klog.ring, as the log sink's), and
-      answers the Decisions `sealed` question from the sealed log's ring in
-      it with loads, no system call per record: the security record of the
-      decision and the first seal that covers it. `why ID` then ends its
+      The decision server's row (DECISD.ELF) is also granted the sealed
+      log's ring alone, read-only (MemObj klog.sec: the record region's last
+      pages, which the kernel then lays out as a segment of their own, page-
+      aligned behind a header of their own; the kernel log and telemetry are
+      not in it), and answers the Decisions `sealed` question from it with
+      loads, no system call per record: the security record of the decision
+      and the first seal that covers it. `why ID` then ends its
       chain with `sealed`: in which seal of this boot and to which backend
       (or advisory), not yet, never (a rule the log does not carry), or
       unknown (the ring no longer holds the record; the exported log does).
       Needs INSPECT: the server reads the decisions it marks from the
-      introspection tree's admin region. Off: the row holds no record region
-      and `why` says the server reads no sealed log.
+      introspection tree's admin region. Off: the record region keeps its
+      packed layout, there is no klog.sec, the row holds no ring, and `why`
+      says the server reads no sealed log.
 
 config WCET
     # cargo-feature: wcet

@@ -255,6 +255,11 @@ pub const SHM_FS_SHARE: u32 = 0x5354_000E;
 /// [`SHM_KLOG_RING`]'s sink page: where `logd` says which security records it
 /// lost (`MemObj klog.ack`, Kconfig `SEC_LOG`, `logd`'s row alone).
 pub const SHM_KLOG_ACK: u32 = 0x5354_000F;
+/// [`SHM_KLOG_RING`]'s security ring alone (`MemObj klog.sec`, Kconfig
+/// `DECISD_SEAL_MARK`), granted `READ|MAP`: the region's last pages, a region
+/// of that one ring, for a reader that needs no other record (the decision
+/// server's seal mark).
+pub const SHM_KLOG_SEC: u32 = 0x5354_0010;
 
 /// `SYS_CAP_INFO(ty::SHM, SHM_INSPECT_NAMES)`: the handle of this task's
 /// `Cap<Shm>` to the name server's view of the topology (`MemObj
@@ -281,7 +286,7 @@ pub const SHM_INSPECT_DEVICE: u32 = 0x5354_0010;
 const _: () = {
     let keys = [
         SHM_INSPECT_PUBLIC, SHM_INSPECT_ADMIN, SHM_INPUT_EVENTS, SHM_CONSOLE_SCREEN, SHM_KLOG_RING,
-        SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS,
+        SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_SEC, SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS,
         SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE, SHM_FS_SHARE,
     ];
     let mut i = 0;

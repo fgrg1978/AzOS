@@ -9,14 +9,15 @@
 //! file server, `azos_fs::endpoint`) and `klog.ack` (the log sink's page, where
 //! it says which security records it lost), for reading and writing; and
 //! `klog.ring` (the structured kernel log, whose readers keep their own
-//! cursors) for reading only.
+//! cursors) and `klog.sec` (its security ring alone, the region's last pages)
+//! for reading only.
 //!
 //! Like the introspection regions ([`crate::inspect_region`]): the kernel
 //! creates a contiguous memory object at boot and publishes its packed
 //! reference here ([`publish`]); a row names it (`MemObj input.events`), the
 //! kernel seeds the capability ([`seed_mint`], called from `cap_seed`), and the
 //! task finds the `Cap<Shm>` with `SYS_CAP_INFO(Shm, SHM_INPUT_EVENTS |
-//! SHM_CONSOLE_SCREEN | SHM_KLOG_RING)` ([`lookup_resource`]). After the map
+//! SHM_CONSOLE_SCREEN | SHM_KLOG_RING | ...)` ([`lookup_resource`]). After the map
 //! the task's accesses are loads and stores.
 //!
 //! # Authority
@@ -42,6 +43,7 @@ static CONSOLE_SCREEN: AtomicU32 = AtomicU32::new(NONE);
 static KLOG_RING: AtomicU32 = AtomicU32::new(NONE);
 static FS_SHARE: AtomicU32 = AtomicU32::new(NONE);
 static KLOG_ACK: AtomicU32 = AtomicU32::new(NONE);
+static KLOG_SEC: AtomicU32 = AtomicU32::new(NONE);
 
 /// What a row asks for and the capability carries.
 pub const RW: CapPerms = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP);
@@ -61,6 +63,8 @@ pub const TARGET_KLOG_RING: &str = "klog.ring";
 pub const TARGET_FS_SHARE: &str = "fs.share";
 /// The target of the log sink's page (`logd`'s row alone).
 pub const TARGET_KLOG_ACK: &str = "klog.ack";
+/// The target of the kernel log's security ring alone.
+pub const TARGET_KLOG_SEC: &str = "klog.sec";
 
 /// Which region.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,6 +75,7 @@ pub enum Region {
     KlogRing,
     FsShare,
     KlogAck,
+    KlogSec,
 }
 
 impl Region {
@@ -82,6 +87,7 @@ impl Region {
             Region::KlogRing => &KLOG_RING,
             Region::FsShare => &FS_SHARE,
             Region::KlogAck => &KLOG_ACK,
+            Region::KlogSec => &KLOG_SEC,
         }
     }
 
@@ -89,7 +95,7 @@ impl Region {
     pub const fn perms(self) -> CapPerms {
         match self {
             Region::InputEvents | Region::InputFocus | Region::ConsoleScreen | Region::FsShare | Region::KlogAck => RW,
-            Region::KlogRing => VIEW,
+            Region::KlogRing | Region::KlogSec => VIEW,
         }
     }
 
@@ -101,6 +107,7 @@ impl Region {
             TARGET_KLOG_RING => Some(Region::KlogRing),
             TARGET_FS_SHARE => Some(Region::FsShare),
             TARGET_KLOG_ACK => Some(Region::KlogAck),
+            TARGET_KLOG_SEC => Some(Region::KlogSec),
             _ => None,
         }
     }
@@ -151,7 +158,7 @@ pub fn seed_mint_any(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandl
 /// returned as given (it then matches nothing: a key is above every pool
 /// index).
 pub fn lookup_resource(resource: u32) -> u32 {
-    use azos_abi::cap::{SHM_CONSOLE_SCREEN, SHM_FS_SHARE, SHM_INPUT_EVENTS, SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_RING};
+    use azos_abi::cap::{SHM_CONSOLE_SCREEN, SHM_FS_SHARE, SHM_INPUT_EVENTS, SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_RING, SHM_KLOG_SEC};
     let region = match resource {
         SHM_INPUT_EVENTS => Region::InputEvents,
         SHM_INPUT_FOCUS => Region::InputFocus,
@@ -159,6 +166,7 @@ pub fn lookup_resource(resource: u32) -> u32 {
         SHM_KLOG_RING => Region::KlogRing,
         SHM_FS_SHARE => Region::FsShare,
         SHM_KLOG_ACK => Region::KlogAck,
+        SHM_KLOG_SEC => Region::KlogSec,
         _ => return resource,
     };
     match published(region) {
@@ -192,6 +200,7 @@ mod tests {
         publish(Region::KlogRing, NONE);
         publish(Region::FsShare, NONE);
         publish(Region::KlogAck, NONE);
+        publish(Region::KlogSec, NONE);
     }
 
     #[test]
@@ -237,6 +246,26 @@ mod tests {
         assert!(seed_mint(tid, TARGET_INPUT_EVENTS, VIEW).is_none(), "the input ring is not a view");
         assert!(seed_mint(tid, TARGET_KLOG_RING, VIEW).is_some());
         assert_eq!(lookup_resource(SHM_KLOG_RING), crate::cap::objref::resource_index(ty::SHM, 2));
+        clear();
+    }
+
+    /// The security ring alone is a view like the log: `READ|MAP` and nothing
+    /// else, under a key of its own that names another region than the log's.
+    #[test]
+    fn the_security_ring_alone_is_read_only_and_its_own() {
+        let _g = serial();
+        clear();
+        let tid = bound(44);
+        assert!(seed_mint(tid, TARGET_KLOG_SEC, VIEW).is_none(), "not published");
+        assert_eq!(lookup_resource(azos_abi::cap::SHM_KLOG_SEC), azos_abi::cap::SHM_KLOG_SEC);
+        publish(Region::KlogRing, 2);
+        publish(Region::KlogSec, 4);
+        for perms in [RW, CapPerms::RW, VIEW.union(CapPerms::WRITE), VIEW.union(CapPerms::DUP), VIEW.union(CapPerms::TRANSFER), CapPerms::READ] {
+            assert!(seed_mint(tid, TARGET_KLOG_SEC, perms).is_none(), "{perms:?}");
+        }
+        assert!(seed_mint(tid, TARGET_KLOG_SEC, VIEW).is_some());
+        assert_eq!(lookup_resource(azos_abi::cap::SHM_KLOG_SEC), crate::cap::objref::resource_index(ty::SHM, 4));
+        assert_ne!(lookup_resource(azos_abi::cap::SHM_KLOG_SEC), lookup_resource(SHM_KLOG_RING), "a key names one region");
         clear();
     }
 

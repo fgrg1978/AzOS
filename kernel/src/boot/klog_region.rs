@@ -8,7 +8,11 @@
 //! The object is created read-only for any mapper (the kernel writes it
 //! through its direct map), published to the minter (`azos_ipc::kregion`), and
 //! granted by a topology row, `MemObj klog.ring` (`READ|MAP`): `LOGD.ELF`'s,
-//! which drains it into files. No other task has it.
+//! which drains it into files. No other task has it. With Kconfig
+//! `DECISD_SEAL_MARK` the region's last pages, the security ring's segment,
+//! are also an object of their own (`MemObj klog.sec`, `READ|MAP`, the
+//! decision server's row): the same frames, so a reader of the security ring
+//! is granted it and none of the other records.
 //!
 //! Called from `kernel_main` once the page allocator can make a memory object
 //! and before any task is seeded. The records written before it sit in the
@@ -60,6 +64,7 @@ pub(crate) fn install() {
             ring_entries(azos_records::SOURCE_SECURITY), h.security_lost
         );
         install_ack();
+        install_sec(obj);
     }
     if canary!("record-telemetry-event") {
         azos_actuation::logger::log_mode_change(0, 1);
@@ -81,6 +86,27 @@ fn install_ack() {
     crate::boot::seclog::install_sink(page);
     azos_ipc::kregion::publish(azos_ipc::kregion::Region::KlogAck, obj);
     azos_drv_sys::kprintln!("[KLOG] logd's page, granted as MemObj klog.ack");
+}
+
+/// The security ring's segment as an object of its own (`MemObj klog.sec`),
+/// over the region `region`'s last pages.
+fn install_sec(region: u32) {
+    if !azos_records::SECURITY_SEGMENT {
+        return;
+    }
+    const _: () = assert!(azos_records::PAGE_BYTES == azos_arch::PAGE_SIZE);
+    let first = azos_records::SECURITY_SEGMENT_AT / azos_arch::PAGE_SIZE;
+    let Some(obj) =
+        azos_ipc::memobj::memobj_create_kernel_view(region, first, azos_records::SECURITY_SEGMENT_PAGES, MemPerms::ReadOnly)
+    else {
+        azos_drv_sys::kwarn!("[KLOG] no object for the security ring alone: klog.sec is not granted");
+        return;
+    };
+    azos_ipc::kregion::publish(azos_ipc::kregion::Region::KlogSec, obj);
+    azos_drv_sys::kprintln!(
+        "[KLOG] security ring alone, granted as MemObj klog.sec: {} KiB from {} KiB in",
+        azos_records::SECURITY_SEGMENT_PAGES * azos_arch::PAGE_SIZE / 1024, azos_records::SECURITY_SEGMENT_AT / 1024
+    );
 }
 
 /// Held, with interrupts masked, across the handover.

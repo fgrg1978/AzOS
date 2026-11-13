@@ -404,3 +404,88 @@ fn sealmark_ring_a_refused_capture_is_sealed_by_the_next_seal() {
     let q = azos_decision::lookup(ids[1]).expect("the placement is held");
     assert_eq!(mark(&SecRing, &q), Mark::NotCarried);
 }
+
+/// A region of the build's own layout, attached once for the process: the
+/// kernel's handover, at a page boundary as the kernel's object is. Its base
+/// and length.
+fn attached() -> (usize, usize) {
+    static REGION: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *REGION.get_or_init(|| {
+        let page = azos_records::PAGE_BYTES;
+        let bytes = azos_records::REGION_BYTES.next_multiple_of(page);
+        let mem: &'static mut [u8] = Box::leak(vec![0u8; bytes + page].into_boxed_slice());
+        let base = (mem.as_mut_ptr() as usize).next_multiple_of(page) as *mut u8;
+        // SAFETY: zeroed, page-aligned, `bytes` long inside a leaked buffer
+        // used by nothing else; the caller holds `ONE`, so no record is being
+        // stored meanwhile.
+        assert!(unsafe { azos_records::attach(base, bytes, 1000) }.is_some(), "the build keeps a record region");
+        (base as usize, bytes)
+    })
+}
+
+/// The security ring of a region a reader mapped, read the way the decision
+/// server reads it.
+struct Mapped(azos_records::record::Region);
+
+impl azos_decisions::SecRing for Mapped {
+    fn each(&self, f: &mut dyn FnMut(u64, u16, &[u8])) {
+        let ring = self.0.ring_of(azos_records::SOURCE_SECURITY).expect("the region's security ring");
+        let (mut c, mut env, mut p) = (ring.oldest(), azos_records::record::Envelope::default(), [0u8; azos_seclog::PAYLOAD]);
+        while ring.read(&mut c, &mut env, &mut p) == azos_records::record::Read::Record {
+            f(env.seq, env.kind, &p[..env.len as usize]);
+        }
+    }
+}
+
+/// **The security ring alone** (Kconfig `DECISD_SEAL_MARK`, what `klog.sec`
+/// grants): the region's last pages, page-aligned, open as a region of that
+/// one ring, and what the producers write into the whole region shows there,
+/// enough to mark a refused capture sealed. Off: the region keeps its packed
+/// layout and has no segment. Run with SEC_LOG on, the option either way
+/// (gate row `decisions(security segment)`).
+///
+/// **Canary** `canary-record-segment-unheaded`: the segment has no header of
+/// its own, and does not open.
+#[test]
+fn segment_the_security_ring_alone_marks_a_sealed_decision() {
+    use azos_decisions::{mark, Mark};
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    clock();
+    assert!(azos_records::SECURITY, "run with SEC_LOG on");
+    let page = azos_records::PAGE_BYTES;
+    let (base, bytes) = attached();
+    // SAFETY: the region `attached` leaked, readable for `bytes`.
+    let whole = unsafe { azos_records::record::Region::open(base as *const u8, bytes) }.expect("the whole region");
+    assert_eq!(whole.rings(), azos_records::RINGS.len(), "klog.ring still holds every ring");
+    if !azos_records::SECURITY_SEGMENT {
+        assert_eq!(azos_records::SECURITY_SEGMENT_PAGES, 0);
+        assert_eq!(azos_records::REGION_BYTES, packed_bytes(), "off, the packed layout");
+        return;
+    }
+    let (at, pages) = (azos_records::SECURITY_SEGMENT_AT, azos_records::SECURITY_SEGMENT_PAGES);
+    assert_eq!(at % page, 0, "the segment starts on a page");
+    assert_eq!(at + pages * page, azos_records::REGION_BYTES.next_multiple_of(page), "and is the region's last pages");
+    // SAFETY: inside the attached region.
+    let seg = unsafe { azos_records::record::Region::open((base + at) as *const u8, pages * page) }.expect("the segment alone is a region");
+    assert_eq!(seg.rings(), 1, "of the one ring");
+    assert!(seg.ring_of(azos_records::SOURCE_KLOG).is_none() && seg.ring_of(azos_records::SOURCE_TELEMETRY).is_none());
+    TIME.store(TIME.load(Ordering::Relaxed) + 10_000, Ordering::Relaxed);
+    let t0 = azos_decision::total();
+    azos_decision::record(Rule::CamCapture, Verdict::Refuse, 77, [0, 0, 0]);
+    let mut ids = [0u64; 2];
+    let n = azos_decision::query(&azos_decision::Filter { after: t0, ..azos_decision::Filter::ANY }, &mut ids);
+    let p = azos_decision::lookup(ids[0]).expect("the refusal is held");
+    assert_eq!((n, p.rule), (1, Rule::CamCapture as u8));
+    let at_seq = match mark(&Mapped(seg), &p) {
+        Mark::Pending { at } => at,
+        m => panic!("before its seal: {m:?}"),
+    };
+    publish_seal(9, head());
+    assert_eq!(mark(&Mapped(seg), &p), Mark::Sealed { at: at_seq, seal: 9, backend: azos_seclog::Backend::Forward as u8, hardware: false });
+    assert_eq!(mark(&Mapped(whole), &p), mark(&Mapped(seg), &p), "the same ring through either object");
+}
+
+/// The bytes of the shared region's rings packed back to back.
+fn packed_bytes() -> usize {
+    azos_records::record::Layout::flat(azos_records::RINGS).bytes()
+}

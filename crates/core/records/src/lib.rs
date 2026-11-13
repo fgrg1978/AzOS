@@ -21,10 +21,18 @@
 //! where the records stay.
 //!
 //! The ring set is Kconfig's: a source the build does not keep has no ring.
+//!
+//! # The security ring's segment
+//!
+//! With Kconfig `DECISD_SEAL_MARK` the security ring, the last of the shared
+//! region, is a segment of its own ([`SECURITY_SEGMENT`]): page-aligned,
+//! behind a header of its own, so the kernel can grant it alone (`MemObj
+//! klog.sec`, the decision server's) while `klog.ring` still holds every
+//! ring. The producers write the same ring at the same place either way.
 
 #![no_std]
 
-use azos_rings::region::record::{self as rec, Ring, RingSpec, Writer, ENV_BYTES};
+use azos_rings::region::record::{self as rec, Layout, Ring, RingSpec, Writer, ENV_BYTES};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
@@ -94,6 +102,28 @@ pub const EARLY_RINGS: &[RingSpec] = EARLY_L.0.split_at(EARLY_L.1).0;
 /// The rings of the shared region, in order.
 pub const RINGS: &[RingSpec] = FULL_L.0.split_at(FULL_L.1).0;
 
+/// Bytes of a page: the grain a segment of the region can be granted in.
+pub const PAGE_BYTES: usize = 1 << azos_limits::PAGE_SHIFT;
+
+/// The security ring is a segment of the shared region of its own (Kconfig
+/// `DECISD_SEAL_MARK`, whose server is granted it alone).
+pub const SECURITY_SEGMENT: bool = SECURITY && azos_limits::DECISD_SEAL_MARK;
+
+/// Where the shared region's rings lie.
+pub const LAYOUT: Layout<'static> =
+    Layout { rings: RINGS, tail: if SECURITY_SEGMENT { RINGS.len() - 1 } else { RINGS.len() }, align: PAGE_BYTES };
+
+const _: () = assert!(
+    !SECURITY_SEGMENT || RINGS[RINGS.len() - 1].source == SOURCE_SECURITY,
+    "the security ring is the shared region's last"
+);
+
+/// The security segment's byte offset in the shared region (a page multiple)
+/// and its pages: the region's last ones. 0 pages without the segment.
+pub const SECURITY_SEGMENT_AT: usize = if SECURITY_SEGMENT { LAYOUT.tail_offset() } else { 0 };
+pub const SECURITY_SEGMENT_PAGES: usize =
+    if SECURITY_SEGMENT { (LAYOUT.bytes() - SECURITY_SEGMENT_AT).div_ceil(PAGE_BYTES) } else { 0 };
+
 const _: () = {
     let mut i = 0;
     while i < RINGS.len() {
@@ -108,7 +138,7 @@ const _: () = {
 };
 
 /// Bytes of the shared region.
-pub const REGION_BYTES: usize = rec::region_bytes(RINGS);
+pub const REGION_BYTES: usize = LAYOUT.bytes();
 const EARLY_BYTES: usize = if RINGS.is_empty() { 0 } else { rec::region_bytes(EARLY_RINGS) };
 
 const fn index(rings: &[RingSpec], source: u8) -> Option<usize> {
@@ -244,7 +274,7 @@ pub struct Handover {
 }
 
 /// Hand the records over to the region at `base` (`bytes` long, zeroed,
-/// 64-aligned, kernel-owned and never freed): format it, copy every early
+/// page-aligned, kernel-owned and never freed): format it, copy every early
 /// record into it under its own sequence number, and switch the producers.
 /// `None` without the kernel log, when the region is too small, or the
 /// second time.
@@ -260,20 +290,20 @@ pub unsafe fn attach(base: *mut u8, bytes: usize, ts_hz: u64) -> Option<Handover
     let early = EARLY.0.get() as *mut u8;
     let mut h = Handover::default();
     // SAFETY: the caller's region, zeroed and ours; the early one is idle.
-    unsafe { rec::format(base, RINGS, ts_hz) };
+    unsafe { LAYOUT.format(base, ts_hz) };
     for (i, spec) in RINGS.iter().enumerate() {
         let Some(e) = index(EARLY_RINGS, spec.source) else { continue };
         // SAFETY: both rings lie inside their regions, by their layouts.
         let (from, to) = unsafe {
             (
                 Ring::at(early.add(rec::ring_offset(EARLY_RINGS, e)), EARLY_RINGS[e]),
-                Writer::at(base.add(rec::ring_offset(RINGS, i)), *spec),
+                Writer::at(base.add(LAYOUT.offset(i)), *spec),
             )
         };
         // SAFETY: the new ring is empty; nothing writes either meanwhile.
         unsafe { to.replay(&from) };
         // SAFETY: the ring just written.
-        let kept = unsafe { Ring::at(base.add(rec::ring_offset(RINGS, i)), *spec) }.oldest();
+        let kept = unsafe { Ring::at(base.add(LAYOUT.offset(i)), *spec) }.oldest();
         match spec.source {
             SOURCE_KLOG => h.klog_lost = kept,
             SOURCE_DECISION => h.decisions_lost = kept,
@@ -283,7 +313,7 @@ pub unsafe fn attach(base: *mut u8, bytes: usize, ts_hz: u64) -> Option<Handover
     }
     for (i, spec) in RINGS.iter().enumerate() {
         // SAFETY: the ring's offset inside the region just formatted.
-        BASES[spec.source as usize].store(unsafe { base.add(rec::ring_offset(RINGS, i)) }, Ordering::Relaxed);
+        BASES[spec.source as usize].store(unsafe { base.add(LAYOUT.offset(i)) }, Ordering::Relaxed);
     }
     CURRENT.store(base, Ordering::Relaxed);
     Some(h)

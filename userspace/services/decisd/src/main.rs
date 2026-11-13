@@ -13,10 +13,10 @@
 //! records). A record's subject may be a task, hence the
 //! admin region, and the task view its row holds to be granted it.
 //!
-//! With Kconfig `DECISD_SEAL_MARK` the row also maps the kernel's record
-//! region (`MemObj klog.ring`, read-only), and `sealed` reads the sealed
-//! security log's ring in it with loads: the decision's event and the seal
-//! that covers it (`azos_decisions::mark`).
+//! With Kconfig `DECISD_SEAL_MARK` the row also maps the sealed security
+//! log's ring alone (`MemObj klog.sec`, read-only: none of the kernel's other
+//! records), and `sealed` reads it with loads: the decision's event and the
+//! seal that covers it (`azos_decisions::mark`).
 //!
 //! Request-driven, like `termd`: a calls-only server on `azos_srv` (it sleeps
 //! in the accept), which reads the records again for each call, dispatches and
@@ -41,7 +41,7 @@ const FILE_MAX: usize = bin::MAX * azos_decisions::PROVENANCE_SIZE;
 
 static SERVICE: sys::Lock<Service<BinSource<SecRegion>>> = sys::Lock::new(Service(BinSource::new()));
 
-/// The kernel's record region, for the sealed security log's ring in it.
+/// The security ring's region (`klog.sec`, a region of that one ring).
 struct SecRegion(sys::record::Region);
 
 impl azos_decisions::SecRing for SecRegion {
@@ -62,9 +62,9 @@ impl azos_decisions::SecRing for SecRegion {
     }
 }
 
-/// The record region the row grants (`MemObj klog.ring`), if it does.
+/// The security ring the row grants (`MemObj klog.sec`), if it does.
 fn map_records() -> Option<sys::record::Region> {
-    let cap = sys::cap_lookup(sys::ty::SHM.raw(), azos_abi::cap::SHM_KLOG_RING);
+    let cap = sys::cap_lookup(sys::ty::SHM.raw(), azos_abi::cap::SHM_KLOG_SEC);
     if cap < 0 {
         return None;
     }

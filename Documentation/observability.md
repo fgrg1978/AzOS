@@ -205,8 +205,9 @@ what `RuleInfo::fields` names.
   request sees every decision made before it without waiting for a refresh.
   `sealed` says where a record stands in the sealed security log (Kconfig
   `DECISD_SEAL_MARK`, with `SEC_LOG`): the server's row then also maps the
-  kernel's record region read-only (`MemObj klog.ring`), finds the decision's
-  event in the security ring with loads and the first seal whose `through` is
+  security ring alone, read-only (`MemObj klog.sec`, none of the kernel's
+  other records), finds the decision's event in it with loads and the first
+  seal whose `through` is
   past it, and answers sealed (which seal of the boot, which backend, or
   advisory), not yet, never (a rule the log does not carry) or unknown (the
   ring no longer holds the record). No text is parsed on either side.
@@ -702,7 +703,12 @@ object a ring-3 task maps read-only (`MemObj klog.ring`, `READ|MAP`); the record
 before the page allocator exists sit in a small region in `.bss` (the kernel log's ring of
 `KLOG_EARLY_ENTRIES`, the decision ring at its full depth) until `kernel_main` creates the
 object (`kernel/src/boot/klog_region.rs`) and the handover copies them under their own
-sequence numbers, so a decision's id names the same record before and after.
+sequence numbers, so a decision's id names the same record before and after. With Kconfig
+`DECISD_SEAL_MARK` the security ring, the region's last, is a segment of its own: it starts on
+a page behind a header of its own (`azos_rings::region::record::Layout`), and its pages are a
+second kernel object over the same frames (`MemObj klog.sec`, `READ|MAP`, the decision
+server's), which opens as a region of that one ring. The producers write the ring where they
+did; `klog.ring` still holds every ring, so the sink reads it as before.
 
 **Security records** (Kconfig `SEC_LOG`, `crates/core/seclog`) are the substrate's fourth
 ring, `SEC_LOG_ENTRIES` slots of a 208-byte payload, with an early ring at its full depth: the
