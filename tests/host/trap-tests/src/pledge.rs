@@ -200,7 +200,7 @@ fn exit_and_thread_exit_are_always_allowed() {
     assert_eq!(with(|s| s.dispatches.len()), before, "none of them ran");
 
     // A Linux task: the mask's bit 0 judges every call of it, exit's number included.
-    with(|s| s.kind = EntryKind::Personality);
+    with(|s| s.kind = EntryKind::Personality(azos_abi::personality::PersonalityId::LINUX));
     let mut f = arm_call(SYS_EXIT, [0, 0]);
     enter::<_, false>(&mut f);
     assert_eq!(f.regs[0], PERSONALITY_DENIED as u64, "bit 0 is gone, and a Linux number is judged by it alone");
@@ -214,7 +214,7 @@ fn exit_and_thread_exit_are_always_allowed() {
 fn a_linux_task_is_judged_by_bit_zero() {
     reset();
     let k = running();
-    with(|s| s.kind = EntryKind::Personality);
+    with(|s| s.kind = EntryKind::Personality(azos_abi::personality::PersonalityId::LINUX));
     assert_eq!(domain::pledge_narrow(k, pledge_case(0) | BLOCK_WAKE), Ok(pledge_case(0) | BLOCK_WAKE | PLEDGE_ALWAYS));
     let mut f = arm_call(29, [0, 0]);
     enter::<_, false>(&mut f);
@@ -237,7 +237,7 @@ fn a_refused_personality_call_answers_in_its_words() {
     let mut f = arm_call(SYS_CAP_INFO, [0, 0]);
     enter::<_, false>(&mut f);
     assert_eq!(f.regs[0], eacces(), "native: the native word");
-    with(|s| s.kind = EntryKind::Personality);
+    with(|s| s.kind = EntryKind::Personality(azos_abi::personality::PersonalityId::LINUX));
     let mut f = arm_call(SYS_CAP_INFO, [0, 0]);
     enter::<_, false>(&mut f);
     assert_eq!(f.regs[0], PERSONALITY_DENIED as u64, "a personality's task: its personality's word");

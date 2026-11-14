@@ -263,7 +263,7 @@ pub fn proc_set_startup(
 /// tags it before it runs).
 pub fn row_is_linux(image: &str) -> bool {
     azos_topology::get()
-        .is_some_and(|t| t.abi_of(image.as_bytes()) == azos_topology::TaskAbi::Linux)
+        .is_some_and(|t| t.abi_of(image.as_bytes()) == azos_personality::PersonalityId::LINUX)
 }
 
 /// 16 bytes for `AT_RANDOM`: from the kernel entropy pool when it is
@@ -427,6 +427,7 @@ pub struct Linux;
 
 impl azos_personality::Personality for Linux {
     const ID: azos_personality::PersonalityId = azos_personality::PersonalityId::LINUX;
+    const NAME: &'static str = "linux";
     #[inline(always)]
     fn encode_status(s: azos_abi::error::Status) -> i64 {
         -lx::errno_of_status(s)

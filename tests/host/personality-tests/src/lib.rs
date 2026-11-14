@@ -37,12 +37,15 @@ impl Call for Native {
 #[cfg(feature = "fake")]
 struct Fake;
 
+/// The list checks a listed personality's name and id against the known
+/// rows, so the stand-in takes Linux's row, as the kernel's list does.
 #[cfg(feature = "fake")]
-const FAKE: PersonalityId = PersonalityId(7);
+const FAKE: PersonalityId = PersonalityId::LINUX;
 
 #[cfg(feature = "fake")]
 impl Personality for Fake {
     const ID: PersonalityId = FAKE;
+    const NAME: &'static str = "linux";
     fn encode_status(s: Status) -> i64 {
         -1000 - s.index() as i64
     }
@@ -70,6 +73,29 @@ mod dispatch {
         assert_eq!(encode_status(PersonalityId::NATIVE, Status::Denied), Status::Denied.to_syscall_ret());
     }
 
+    /// **The registry**: the native personality is always built; an id no
+    /// listed personality has is not.
+    #[test]
+    fn the_registry_answers_what_the_list_builds() {
+        assert!(built(PersonalityId::NATIVE));
+        assert!(!built(PersonalityId(200)));
+        assert_eq!(built(PersonalityId::LINUX), cfg!(feature = "fake"));
+    }
+
+    /// **The names rows use**: every known name reads back to its id, and a
+    /// name that is no personality reads as none.
+    #[test]
+    fn a_row_name_resolves_to_its_id() {
+        for &(n, id) in PersonalityId::KNOWN {
+            assert_eq!(PersonalityId::by_name(n.as_bytes()), Some(id));
+            assert_eq!(id.name(), n);
+            assert!(PersonalityId::is_known(n, id));
+        }
+        assert_eq!(PersonalityId::by_name(b"plan9"), None);
+        assert!(!PersonalityId::is_known("linux", PersonalityId::NATIVE));
+        assert_eq!(<Native as Personality>::NAME, "native");
+    }
+
     #[test]
     fn an_id_no_arm_takes_gets_the_else_answer() {
         assert_eq!(call(PersonalityId(200), 1), Reached::Nobody(200));
@@ -90,6 +116,6 @@ mod dispatch {
     #[cfg(not(feature = "fake"))]
     #[test]
     fn a_disabled_personality_has_no_arm() {
-        assert_eq!(call(PersonalityId(7), 9), Reached::Nobody(7));
+        assert_eq!(call(PersonalityId::LINUX, 9), Reached::Nobody(PersonalityId::LINUX.0));
     }
 }

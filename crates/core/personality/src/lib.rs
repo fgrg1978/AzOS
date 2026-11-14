@@ -17,21 +17,15 @@
 
 use azos_abi::error::Status;
 
-/// A personality's id: the byte a task carries (`azos_sched::task::ABI_*`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PersonalityId(pub u8);
-
-impl PersonalityId {
-    /// The native system: typed results and handles.
-    pub const NATIVE: PersonalityId = PersonalityId(0);
-    /// Linux's system-call ABI.
-    pub const LINUX: PersonalityId = PersonalityId(1);
-}
+pub use azos_abi::personality::PersonalityId;
 
 /// What every personality is.
 pub trait Personality: 'static {
     /// The id its tasks carry.
     const ID: PersonalityId;
+    /// The row value that names it (`abi = "<name>"`): its row of
+    /// [`PersonalityId::KNOWN`], which the list checks.
+    const NAME: &'static str;
     /// A native status as this personality's system-call return word: what a
     /// refusal the kernel decides before the personality runs (the Domain's
     /// pledge mask) answers its program.
@@ -43,6 +37,7 @@ pub struct Native;
 
 impl Personality for Native {
     const ID: PersonalityId = PersonalityId::NATIVE;
+    const NAME: &'static str = "native";
     #[inline(always)]
     fn encode_status(s: Status) -> i64 {
         s.to_syscall_ret()
@@ -68,6 +63,10 @@ pub const fn arm(id: PersonalityId, want: PersonalityId) -> bool {
 /// }
 /// ```
 ///
+/// The list also generates `built(id) -> bool` (does this build list `id`?)
+/// and checks each listed personality's `NAME` and `ID` against
+/// [`PersonalityId::KNOWN`].
+///
 /// Each `fn` line generates `fn name(id: PersonalityId, params) -> ret` (the
 /// name in brackets is the id parameter's, which the `else` answer may read), one
 /// `match` arm per listed personality in the list's order (each arm keeps the
@@ -84,7 +83,39 @@ macro_rules! personalities {
             $vis:vis fn $name:ident [ $id:ident ] $params:tt -> $ret:ty = $method:ident $args:tt else $default:expr ;
         )+
     ) => {
+        $crate::__personality_registry! { $list }
         $( $crate::__personality_fn! { $list $(#[$fm])* $vis fn $name [ $id ] $params -> $ret = $method $args else $default } )+
+    };
+}
+
+/// The list's registry: each listed personality's name and id are a row of
+/// [`PersonalityId::KNOWN`] (a build cannot list a personality under a name
+/// rows do not use), and [`built`](self) answers whether an id is one this
+/// build lists, what a spawn asks of a row's personality.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __personality_registry {
+    ( [ $( $(#[$m:meta])* $p:path ),+ $(,)? ] ) => {
+        const _: () = {
+            $(
+                $(#[$m])*
+                assert!(
+                    $crate::PersonalityId::is_known(<$p as $crate::Personality>::NAME, <$p as $crate::Personality>::ID),
+                    "a listed personality's NAME and ID are not a row of PersonalityId::KNOWN",
+                );
+            )+
+        };
+
+        /// Does this build answer personality `id`?
+        pub fn built(id: $crate::PersonalityId) -> bool {
+            match id {
+                $(
+                    $(#[$m])*
+                    _ if id.0 == <$p as $crate::Personality>::ID.0 => true,
+                )+
+                _ => false,
+            }
+        }
     };
 }
 

@@ -158,7 +158,7 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
         match entry {
             // `syscall_verdict` never answers a call.
             SyscallEntry::Done(_) | SyscallEntry::Native => EntryKind::Native,
-            SyscallEntry::Personality => EntryKind::Personality,
+            SyscallEntry::Personality(id) => EntryKind::Personality(*id),
         }
     }
 

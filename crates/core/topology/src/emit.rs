@@ -24,7 +24,7 @@ use core::fmt::Write;
 
 use crate::parser::Binding;
 use crate::placement::Host;
-use crate::types::{Envelope, FwProto, MaybeStr, PolicyScope, PrincipalKind, RestartPolicy, TaskAbi, Topology};
+use crate::types::{Envelope, FwProto, MaybeStr, PolicyScope, PrincipalKind, RestartPolicy, Topology};
 
 /// The `format` the emitter writes: the newest the parser reads
 /// ([`crate::parser::CAPS_FORMAT_MAX`]), so every key it may write is legal.
@@ -170,7 +170,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.instances != 0 { writeln!(out, "instances = {}", t.instances)?; }
         if t.start { writeln!(out, "start = true")?; }
         if t.restart != RestartPolicy::OnFailure { writeln!(out, "restart = \"{}\"", t.restart.as_str())?; }
-        if t.abi != TaskAbi::Native { writeln!(out, "abi = \"{}\"", t.abi.as_str())?; }
+        if !t.abi.is_native() { writeln!(out, "abi = \"{}\"", t.abi.name())?; }
         if t.timer_slack { writeln!(out, "timer_slack = true")?; }
         if !t.lx_class.is_empty() { writeln!(out, "lx_class = \"{}\"", quoted(&t.lx_class)?)?; }
         if t.place.host != Host::Ring3 { writeln!(out, "place = \"{}\"", t.place.host.as_str())?; }

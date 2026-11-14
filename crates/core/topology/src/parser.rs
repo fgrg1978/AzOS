@@ -37,7 +37,7 @@ pub use azos_rings::version::{FormatError, Version};
 
 use crate::types::{
     BuildId, CapSpec, ClassSpec, DegradeSpec, DeviceSpec, Envelope, FirewallSpec, FwAction, FwDir, FwProto, GuestSpec, IpAddr, IpPrefix, LeapEntry, RouteSpec, LOGIN_KEYS, SwapSpec, VolumeSpec, LivepatchSpec, MaybeStr, PatchIsa, PolicyKind, PolicyScope,
-    PolicySpec, Preemption, PrincipalKind, RestartPolicy, SchedConfig, TaskAbi, Topology,
+    PolicySpec, Preemption, PrincipalKind, RestartPolicy, SchedConfig, PersonalityId, Topology,
     ActivitySpec, ActivityTrigger, Axis, LeaseFallback, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, FieldbusKind,
     FieldbusSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, NicSpec, NumaSpec, RtcSpec,
     TsnSpec, UsbAuthorize, UsbSpec, UserSpec,
@@ -1133,7 +1133,7 @@ pub fn parse_caps<'a>(
     let mut current_task_start = false;
     let mut current_task_mem_huge_mib: u16 = 0;
     let mut current_task_restart = RestartPolicy::OnFailure;
-    let mut current_task_abi = TaskAbi::Native;
+    let mut current_task_abi = PersonalityId::NATIVE;
     let mut current_task_timer_slack = false;
     let mut current_task_lx_class = MaybeStr::from_bytes(&[]);
     let mut current_task_place = PlaceSpec::DEFAULT;
@@ -1216,7 +1216,7 @@ pub fn parse_caps<'a>(
                 current_task_ext = TaskExt::default();
                 current_task_imports_len = 0;
                 current_task_exports_len = 0;
-                current_task_abi = TaskAbi::Native;
+                current_task_abi = PersonalityId::NATIVE;
                 current_task_timer_slack = false;
                 current_task_place = PlaceSpec::DEFAULT;
                 if current_task_mem_huge_mib != 0
@@ -1568,7 +1568,7 @@ fn handle_task_kv<'a>(
     start: &mut bool,
     mem_huge_mib: &mut u16,
     restart: &mut RestartPolicy,
-    abi: &mut TaskAbi,
+    abi: &mut PersonalityId,
     timer_slack: &mut bool,
     lx_class: &mut MaybeStr<'a>,
     place: &mut PlaceSpec,
@@ -1763,7 +1763,7 @@ fn handle_task_kv<'a>(
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
             }
-            *abi = TaskAbi::from_bytes(v).ok_or(ParseError::UnknownEnumValue)?;
+            *abi = PersonalityId::by_name(v).ok_or(ParseError::UnknownEnumValue)?;
             Ok(())
         }
         // Format 5: this row's task may have its timers coalesced by its QoS

@@ -388,7 +388,7 @@ Notes on the keys:
   with the lend right, and the peer class exists).
 
 Source: `crates/core/topology/src/parser.rs` (`handle_task_kv`),
-`crates/core/topology/src/types.rs` (`TaskSpec`, `TaskAbi`, `RestartPolicy`,
+`crates/core/topology/src/types.rs` (`TaskSpec`, `PersonalityId`, `RestartPolicy`,
 `Topology::set_last_task_*`), `crates/core/topology/src/memory.rs`,
 `crates/core/syscall/src/spawn.rs`.
 
@@ -845,7 +845,7 @@ topology get them from the same `push_*` and `set_last_task_*` methods):
 |------|---------|
 | Class and task names are unique; the class and task tables are not full. | `DuplicateClass`, `DuplicateTask` |
 | A class's `priority_range` is not inverted. | `InvalidPriorityRange` |
-| A Linux-ABI row holds only `node` grants (`Topology::set_last_task_abi`). | `LinuxRowHoldsHardware` |
+| A row of a non-native personality holds only `node` grants (`Topology::set_last_task_abi`). | `ForeignRowHoldsHardware` |
 | A row with `lx_class` holds only directory trees and read-only entropy, sensor, clock and time endpoints (`Topology::set_last_task_lx_class`). | `LinuxServerRowHoldsEffect` |
 | Pool sizes, name alphabets, repeated names and the per-row rules listed in the sections above. | `BadRow`, `DuplicateRow`, `BadDevice`, `BadSigner`, `BadPeer`, `BadImport`, ... |
 

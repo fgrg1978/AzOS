@@ -18,7 +18,7 @@ Source: `crates/core/syscall/src/linux.rs`, `crates/core/linux-abi/src/lib.rs`, 
 
 ### What a Linux row may hold
 
-`TaskAbi` is `Native` or `Linux`. A Linux row may hold only capabilities of kind `CapKind::Node` (`TaskAbi::linux_may_hold`); any other capability refuses the whole topology (`AdmissionError::LinuxRowHoldsHardware`). A Linux program reaches the machine only through files and sockets that native tasks serve. The in-kernel table's call numbers are the asm-generic table that riscv64 and aarch64 share (`azos_linux_abi::nr`); the table covers those two ISAs. x86_64 has the personality only in the ring-3 runtime, which translates Linux's x86-64 numbers and registers (`azos_linux_abi::x86_64`).
+A row's `abi` names a personality (`azos_abi::personality::PersonalityId::KNOWN`: `native`, `linux`); a row naming one the build leaves out parses and is refused at spawn. A non-native row may hold only capabilities of kind `CapKind::Node` (`azos_topology::foreign_row_may_hold`); any other capability refuses the whole topology (`AdmissionError::ForeignRowHoldsHardware`). A Linux program reaches the machine only through files and sockets that native tasks serve. The in-kernel table's call numbers are the asm-generic table that riscv64 and aarch64 share (`azos_linux_abi::nr`); the table covers those two ISAs. x86_64 has the personality only in the ring-3 runtime, which translates Linux's x86-64 numbers and registers (`azos_linux_abi::x86_64`).
 
 ### Two hosts for the same personality
 

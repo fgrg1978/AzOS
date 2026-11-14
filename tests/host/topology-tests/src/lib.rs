@@ -1573,7 +1573,7 @@ mod restart_tests {
 
 #[cfg(test)]
 mod abi_tests {
-    use azos_topology::{default_minimal, parse_caps, AdmissionError, ParseError, TaskAbi, Topology};
+    use azos_topology::{default_minimal, foreign_row_may_hold, parse_caps, AdmissionError, ParseError, PersonalityId, Topology};
 
     /// **`abi` is a format-3 key (Linux personality).** A row is native unless
     /// it says `abi = "linux"`, reset at each new row; the key is refused in
@@ -1588,9 +1588,9 @@ mod abi_tests {
         let mut topo = Topology::empty();
         parse_caps(caps, &mut topo).unwrap();
         let abis: Vec<_> = topo.tasks().iter().map(|t| t.abi).collect();
-        assert_eq!(abis, [TaskAbi::Linux, TaskAbi::Native, TaskAbi::Linux]);
-        assert_eq!(topo.abi_of(b"B.ELF"), TaskAbi::Native);
-        assert_eq!(topo.abi_of(b"NOROW.ELF"), TaskAbi::Native, "no row: native");
+        assert_eq!(abis, [PersonalityId::LINUX, PersonalityId::NATIVE, PersonalityId::LINUX]);
+        assert_eq!(topo.abi_of(b"B.ELF"), PersonalityId::NATIVE);
+        assert_eq!(topo.abi_of(b"NOROW.ELF"), PersonalityId::NATIVE, "no row: native");
 
         for bad in [&b"[task.A.ELF]\nabi = \"linux\"\n"[..],
                     b"format = 2\n[task.A.ELF]\nabi = \"linux\"\n"] {
@@ -1610,31 +1610,31 @@ mod abi_tests {
     /// the whole topology, wherever the row sits. The same capability on a
     /// native row is admitted.
     ///
-    /// **Canary.** Let `TaskAbi::linux_may_hold` answer `true` for every
+    /// **Canary.** Let `foreign_row_may_hold` answer `true` for every
     /// kind: the GPIO row parses.
     #[test]
     fn a_linux_row_with_a_hardware_capability_is_refused() {
         let ok = b"format = 3\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"node\", target = \"/fat\", perm = \"rw\" }, { kind = \"node\", target = \"L.ELF\", perm = \"x\" } ]\n";
         let mut topo = Topology::empty();
         parse_caps(ok, &mut topo).unwrap();
-        assert_eq!(topo.abi_of(b"L.ELF"), TaskAbi::Linux);
+        assert_eq!(topo.abi_of(b"L.ELF"), PersonalityId::LINUX);
 
         let gpio_linux = b"format = 3\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"rw\" } ]\n[task.N.ELF]\n";
         let mut topo = Topology::empty();
         assert_eq!(parse_caps(gpio_linux, &mut topo),
-                   Err(ParseError::Admission(AdmissionError::LinuxRowHoldsHardware)));
+                   Err(ParseError::Admission(AdmissionError::ForeignRowHoldsHardware)));
         // Last row too (the final commit, not only the section switch).
         let gpio_last = b"format = 3\n[task.N.ELF]\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"rw\" } ]\n";
         let mut topo = Topology::empty();
         assert_eq!(parse_caps(gpio_last, &mut topo),
-                   Err(ParseError::Admission(AdmissionError::LinuxRowHoldsHardware)));
+                   Err(ParseError::Admission(AdmissionError::ForeignRowHoldsHardware)));
         let gpio_native = b"format = 3\n[task.N.ELF]\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"rw\" } ]\n";
         let mut topo = Topology::empty();
         parse_caps(gpio_native, &mut topo).unwrap();
         for k in [
                   azos_abi::cap::CapKind::Device,
                   azos_abi::cap::CapKind::Endpoint] {
-            assert!(!TaskAbi::linux_may_hold(k), "{k:?}");
+            assert!(!foreign_row_may_hold(k), "{k:?}");
         }
     }
 
@@ -1647,9 +1647,9 @@ mod abi_tests {
             let want = if (cfg!(feature = "linux-abi-test") && t.name.as_bytes() == b"LXHELLO.ELF")
                 || (azos_topology::builder::BUSYBOX_ROW && t.name.as_bytes() == b"BUSYBOX.ELF")
             {
-                TaskAbi::Linux
+                PersonalityId::LINUX
             } else {
-                TaskAbi::Native
+                PersonalityId::NATIVE
             };
             assert_eq!(t.abi, want, "{}", t.name.as_str());
         }
@@ -1672,9 +1672,9 @@ mod abi_tests {
         let row = topo.tasks().iter().find(|t| t.name.as_bytes() == b"BUSYBOX.ELF");
         assert_eq!(row.is_some(), expect, "the BUSYBOX.ELF row");
         if let Some(r) = row {
-            assert_eq!(r.abi, TaskAbi::Linux);
+            assert_eq!(r.abi, PersonalityId::LINUX);
             assert!(topo.caps_of(r).iter().any(|c| c.kind == CapKind::Node && c.target.as_bytes() == b"/tmp"));
-            assert!(topo.caps_of(r).iter().all(|c| TaskAbi::linux_may_hold(c.kind)));
+            assert!(topo.caps_of(r).iter().all(|c| foreign_row_may_hold(c.kind)));
         }
         let sh = topo.tasks().iter().find(|t| t.name.as_bytes() == b"SH.ELF").expect("SH.ELF row");
         let grant = topo.caps_of(sh).iter().any(|c| {
@@ -5299,7 +5299,7 @@ mod launch_cap_tests {
     fn linux_rows_hold_the_read_only_root_and_write_only_their_trees() {
         use azos_abi::cap::{CapKind, CapPerms};
         let topo = default_minimal();
-        for row in topo.tasks().iter().filter(|r| r.abi == azos_topology::TaskAbi::Linux) {
+        for row in topo.tasks().iter().filter(|r| r.abi == azos_topology::PersonalityId::LINUX) {
             let trees: Vec<_> = topo.caps_of(row).iter()
                 .filter(|c| c.kind == CapKind::Node && c.target.as_bytes().first() == Some(&b'/'))
                 .collect();

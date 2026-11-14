@@ -79,7 +79,7 @@ pub use builder::{default_minimal, fill_default_minimal};
 pub use parser::{parse_binding, parse_caps, parse_sched, Binding, ParseError};
 pub use state::{get, init, init_with, is_ready, try_init_with, InitError, TryInitError};
 pub use types::{
-    CapSpec, Checkpoint, ClassSpec, DeviceSpec, Envelope, MaybeStr, PolicyKind, Preemption, PrincipalKind, RestartPolicy, SchedConfig, SignerSpec, TaskAbi,
+    CapSpec, Checkpoint, ClassSpec, DeviceSpec, Envelope, MaybeStr, PolicyKind, Preemption, PrincipalKind, RestartPolicy, SchedConfig, SignerSpec, PersonalityId, foreign_row_may_hold,
     PipelineSpec, TaskSpec, Topology, MAX_CAPS_TOTAL, MAX_CLASSES, MAX_DEVICE_ROWS, MAX_PIPELINES, MAX_SIGNERS,
     SIGNER_WARRANTS_TOTAL,
     MAX_TASKS, MAX_TASK_NAME_LEN, MAX_IMPORTS, IMPORTS_TOTAL, NAMES_ENDPOINT, ExportSpec, PeerSpec,
@@ -151,9 +151,9 @@ pub enum AdmissionError {
     /// axis, a lease missing its fallback or axis, or a fallback or axis with
     /// no period (`LeaseRefusal`).
     Lease(LeaseRefusal),
-    /// A row with `abi = "linux"` declares a capability other
-    /// than a file, socket, pipe or launch grant.
-    LinuxRowHoldsHardware,
+    /// A row of a non-native personality (`abi = "linux"`) declares a
+    /// capability other than a file, socket, pipe or launch grant.
+    ForeignRowHoldsHardware,
     /// A row with `lx_class` (a Linux driver server) holds anything but
     /// directory trees and read-only entropy, sensor or clock endpoints.
     LinuxServerRowHoldsEffect,

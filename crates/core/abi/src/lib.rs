@@ -60,6 +60,7 @@ pub mod ipc_msg;
 pub mod mem;
 pub mod net;
 pub mod nic_queue;
+pub mod personality;
 pub mod power;
 /// The cross-level admission rule boot and run-time admission share.
 pub mod rt_levels;

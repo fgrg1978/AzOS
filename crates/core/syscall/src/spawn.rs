@@ -367,18 +367,19 @@ pub fn spawn_path_ex(
             );
             return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
         }
-        // A row with `abi = "linux"` makes the child a Linux task,
-        // decided here so it is in the slot before the child is runnable.
-        // Without Kconfig `PERSONALITY_LINUX` such a row is refused, never run native.
-        let linux_row = azos_topology::get()
-            .is_some_and(|t| t.abi_of(plan.topology_key.as_bytes()) == azos_topology::TaskAbi::Linux);
-        if linux_row && !azos_limits::PERSONALITY_LINUX {
+        // The row's personality makes the child one of its tasks, decided
+        // here so it is in the slot before the child is runnable. A row naming
+        // a personality this build leaves out is refused, never run native.
+        let personality = azos_topology::get()
+            .map_or(azos_personality::PersonalityId::NATIVE, |t| t.abi_of(plan.topology_key.as_bytes()));
+        if !crate::personality::built(personality) {
             azos_drv_sys::kwarn!(
-                "[SPAWN] REFUSED: {} is a Linux row and this kernel has no Linux personality (PERSONALITY_LINUX=n)",
-                plan.profile.image,
+                "[SPAWN] REFUSED: {} is a row of the {} personality, which this kernel does not build",
+                plan.profile.image, personality.name(),
             );
             return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
         }
+        let linux_row = personality == azos_personality::PersonalityId::LINUX;
         let t_elf = census::now();
         cs.add(census::POLICY, t_policy, t_elf);
         let prepare = |elf: azos_sched::spawn::ElfImage<'_>| {

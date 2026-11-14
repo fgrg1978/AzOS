@@ -483,8 +483,8 @@ pub enum SyscallEntry {
     Native,
     /// A call whose filter word is 0: a non-native personality's number, or
     /// a foreign-mode trap; finish it with [`syscall_dispatch_checked`], which
-    /// reflects it or hands it to the task's personality.
-    Personality,
+    /// reflects it or hands it to the task's personality, this id.
+    Personality(azos_personality::PersonalityId),
 }
 
 /// The syscall filter verdict, then the three calls that need nothing but the
@@ -496,8 +496,8 @@ pub enum SyscallEntry {
 /// first thing every syscall meets, and `Done` is only ever returned after it.
 #[inline(always)]
 pub fn syscall_entry_fast(num: u64) -> SyscallEntry {
-    if let SyscallEntry::Personality = syscall_verdict(num) {
-        return SyscallEntry::Personality;
+    if let p @ SyscallEntry::Personality(_) = syscall_verdict(num) {
+        return p;
     }
     syscall_register_only(num)
 }
@@ -533,7 +533,7 @@ pub fn syscall_verdict(num: u64) -> SyscallEntry {
         // compiled and the match keeps its three-way shape (`Personality` is never
         // answered then).
         azos_sched::filter::FilterVerdict::Personality if azos_limits::PERSONALITY_LINUX || azos_limits::PERSONALITY_FOREIGN => {
-            return SyscallEntry::Personality;
+            return SyscallEntry::Personality(azos_personality::PersonalityId(azos_sched::scheduler::current_personality()));
         }
         // kill, not `-1` — see
         // `handlers::seccomp_deny_kill`'s doc for why the logic lives there.
@@ -609,7 +609,7 @@ pub fn syscall_dispatch_checked(
     let r = match entry {
         SyscallEntry::Done(r) => r,
         #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
-        SyscallEntry::Personality => {
+        SyscallEntry::Personality(id) => {
             // A thread that registered a runtime entry has its foreign trap
             // reflected at the return to user mode (`azos_sched::foreign`);
             // anything else goes to the task's personality.
@@ -620,7 +620,7 @@ pub fn syscall_dispatch_checked(
             if reflected {
                 0
             } else {
-                crate::personality::zero_word_current(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
+                crate::personality::zero_word_out(id, num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
             }
         }
         _ => dispatch_slow(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out),

@@ -442,12 +442,12 @@ pub struct TaskSpec<'a> {
     /// supervised task of this row ends. [`RestartPolicy::OnFailure`] unless
     /// declared, which is what every row of a format-1 topology gets.
     pub restart: RestartPolicy,
-    /// `abi = "native" | "linux"` in the row (topology
-    /// format 3), the syscall table the image's numbers are read against.
-    /// [`TaskAbi::Native`] unless declared: no image is translated because
-    /// it looks like a Linux binary. A Linux row holds no hardware
-    /// capability ([`Topology::set_last_task_abi`]).
-    pub abi: TaskAbi,
+    /// `abi = "<name>"` in the row (topology format 3): the personality the
+    /// image's calls are read against, a name of `PersonalityId::KNOWN`.
+    /// Native unless declared: no image is translated because it looks like
+    /// a Linux binary. A non-native row holds no hardware capability
+    /// ([`Topology::set_last_task_abi`]).
+    pub abi: PersonalityId,
     /// `timer_slack = true` in the row (CAPS.TOML format 5): the row's task may
     /// have its timers coalesced by its QoS tier (Kconfig
     /// `QOS_TIMER_TOLERANCE_ROWS_ONLY`: only such a row gets slack; without
@@ -555,41 +555,17 @@ pub struct TaskSpec<'a> {
     pub auditor: bool,
 }
 
-/// The syscall table a row's image is run against.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TaskAbi {
-    /// The AzOS syscall numbers. The default.
-    Native,
-    /// Linux numbers (asm-generic), translated by the kernel's Linux
-    /// personality (Kconfig `PERSONALITY_LINUX`).
-    Linux,
-}
+/// The personality a row's image speaks (`abi = "<name>"`, by
+/// `PersonalityId::by_name`).
+pub use azos_abi::personality::PersonalityId;
 
-impl TaskAbi {
-    /// The row value: `"native"`, `"linux"`.
-    pub fn from_bytes(v: &[u8]) -> Option<Self> {
-        match v {
-            b"native" => Some(TaskAbi::Native),
-            b"linux" => Some(TaskAbi::Linux),
-            _ => None,
-        }
-    }
-
-    /// The row value [`TaskAbi::from_bytes`] reads back.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            TaskAbi::Native => "native",
-            TaskAbi::Linux => "linux",
-        }
-    }
-
-    /// Capability kinds a Linux row may hold: files, sockets, pipes and the
-    /// right to start an image (a Linux task holds no hardware
-    /// capability; it reaches the machine only through files and sockets
-    /// that native tasks serve). Everything else is refused at admission.
-    pub const fn linux_may_hold(kind: CapKind) -> bool {
-        matches!(kind, CapKind::Node)
-    }
+/// Capability kinds a row of a non-native personality may hold: files,
+/// sockets, pipes and the right to start an image. Such a task holds no
+/// hardware capability (a personality adds no authority; it reaches the
+/// machine only through files and sockets that native tasks serve).
+/// Everything else is refused at admission.
+pub const fn foreign_row_may_hold(kind: CapKind) -> bool {
+    matches!(kind, CapKind::Node)
 }
 
 /// The sensor types a `sensor.<n>` target names (`azos_devif::sensor::TYPES`).
@@ -687,7 +663,7 @@ impl<'a> TaskSpec<'a> {
             start: false,
             mem_huge_mib: 0,
             restart: RestartPolicy::OnFailure,
-            abi: TaskAbi::Native,
+            abi: PersonalityId::NATIVE,
             timer_slack: false,
             lx_class: MaybeStr::from_bytes(&[]),
             imports_start: 0,
@@ -4310,7 +4286,7 @@ impl<'a> Topology<'a> {
             // (`set_last_task_restart`).
             restart: RestartPolicy::OnFailure,
             // Native unless the row says otherwise (`set_last_task_abi`).
-            abi: TaskAbi::Native,
+            abi: PersonalityId::NATIVE,
             // Exact timers unless the row says `timer_slack = true`
             // (`set_last_task_timer_slack`).
             timer_slack: false,
@@ -4444,34 +4420,34 @@ impl<'a> Topology<'a> {
         true
     }
 
-    /// Set the syscall ABI of the most recently pushed task
-    /// ([`TaskSpec::abi`]). A Linux row must hold only what
-    /// [`TaskAbi::linux_may_hold`] allows: any other capability refuses the
-    /// whole topology ([`AdmissionError::LinuxRowHoldsHardware`]), so a
+    /// Set the personality of the most recently pushed task
+    /// ([`TaskSpec::abi`]). A non-native row must hold only what
+    /// [`foreign_row_may_hold`] allows: any other capability refuses the
+    /// whole topology ([`AdmissionError::ForeignRowHoldsHardware`]), so a
     /// translated image can never be seeded with one. `Ok(false)` when no
     /// task has been pushed.
-    pub fn set_last_task_abi(&mut self, abi: TaskAbi) -> Result<bool, AdmissionError> {
+    pub fn set_last_task_abi(&mut self, abi: PersonalityId) -> Result<bool, AdmissionError> {
         if self.tasks_len == 0 {
             return Ok(false);
         }
         let t = self.tasks[self.tasks_len as usize - 1];
-        if abi == TaskAbi::Linux {
+        if !abi.is_native() {
             let caps = &self.caps_pool[t.caps_start as usize..(t.caps_start + t.caps_count) as usize];
-            if caps.iter().any(|c| !TaskAbi::linux_may_hold(c.kind)) {
-                return Err(AdmissionError::LinuxRowHoldsHardware);
+            if caps.iter().any(|c| !foreign_row_may_hold(c.kind)) {
+                return Err(AdmissionError::ForeignRowHoldsHardware);
             }
         }
         self.tasks[self.tasks_len as usize - 1].abi = abi;
         Ok(true)
     }
 
-    /// The ABI of the row named `name`, or [`TaskAbi::Native`] when no row
-    /// has that name.
-    pub fn abi_of(&self, name: &[u8]) -> TaskAbi {
+    /// The personality of the row named `name`, native when no row has that
+    /// name.
+    pub fn abi_of(&self, name: &[u8]) -> PersonalityId {
         self.tasks()
             .iter()
             .find(|t| t.name.as_bytes() == name)
-            .map_or(TaskAbi::Native, |t| t.abi)
+            .map_or(PersonalityId::NATIVE, |t| t.abi)
     }
 
     /// The restart policy of the row named `name` (an image's 8.3 name), or

@@ -2050,7 +2050,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             .expect("default_minimal_topology: LXHELLO.ELF push failed");
         topo.set_last_task_mem_pages(LXHELLO_MEM_PAGES + LINUX_RUNTIME_PAGES);
         topo.set_last_task_instances(LINUX_FORK_INSTANCES_TEST);
-        topo.set_last_task_abi(crate::types::TaskAbi::Linux)
+        topo.set_last_task_abi(crate::types::PersonalityId::LINUX)
             .expect("default_minimal_topology: LXHELLO.ELF is a Linux row with no hardware capability");
     }
     // The third-party `BUSYBOX.ELF` (`make busybox`), a
@@ -2065,7 +2065,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             .expect("default_minimal_topology: BUSYBOX.ELF push failed");
         topo.set_last_task_mem_pages(BUSYBOX_MEM_PAGES + LINUX_RUNTIME_PAGES);
         topo.set_last_task_instances(BUSYBOX_INSTANCES);
-        topo.set_last_task_abi(crate::types::TaskAbi::Linux)
+        topo.set_last_task_abi(crate::types::PersonalityId::LINUX)
             .expect("default_minimal_topology: BUSYBOX.ELF is a Linux row with no hardware capability");
     }
     // Gate only (`linux-threads-test`): `LXTHR.ELF`
@@ -2078,7 +2078,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             .expect("default_minimal_topology: LXTHR.ELF push failed");
         topo.set_last_task_mem_pages(LXTHR_MEM_PAGES + LINUX_RUNTIME_PAGES);
         topo.set_last_task_instances(LXTHR_INSTANCES);
-        topo.set_last_task_abi(crate::types::TaskAbi::Linux)
+        topo.set_last_task_abi(crate::types::PersonalityId::LINUX)
             .expect("default_minimal_topology: LXTHR.ELF is a Linux row with no hardware capability");
     }
     // `abitest`'s children (see `TASK_ABICHILD_IMAGE`). Class and priority of

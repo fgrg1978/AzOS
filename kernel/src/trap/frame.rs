@@ -26,6 +26,7 @@
 use core::fmt;
 
 pub use azos_arch_api::SyscallFrame;
+use azos_abi::personality::PersonalityId;
 
 /// Class of trap, abstracted over the ISA-native cause encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,8 +115,8 @@ pub enum EntryKind {
     /// A native call the filter passed: dispatch it.
     Native,
     /// A non-native personality's number (or a foreign-mode trap), not the
-    /// native table's: the task's personality says what it is.
-    Personality,
+    /// native table's: the task's personality, this id, says what it is.
+    Personality(PersonalityId),
 }
 
 /// How copy-on-write resolution of a user fault ended.
