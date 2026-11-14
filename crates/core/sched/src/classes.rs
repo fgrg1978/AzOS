@@ -320,10 +320,22 @@ pub(super) struct PickCtx {
     pub(super) classes: bool,
 }
 
+/// `canary=sched-class-invert`: the class walk runs its precedence backwards.
+static INVERTED: AtomicBool = AtomicBool::new(false);
+
+/// Arm the inverted-precedence canary (boot, once).
+pub fn canary_invert_precedence() {
+    INVERTED.store(true, Ordering::Relaxed);
+}
+
 impl WalkCtx for PickCtx {
     #[inline(always)]
     fn prev_class(&self) -> Option<Class> {
         self.prev_class
+    }
+    #[inline(always)]
+    fn inverted(&self) -> bool {
+        INVERTED.load(Ordering::Relaxed)
     }
 }
 

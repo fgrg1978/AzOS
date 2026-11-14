@@ -575,6 +575,7 @@ pub struct Ask {
 /// larger of the harts in `mask` (none: 0), turned into microseconds of the
 /// window ([`ppm_of_us`]). Rounded down, so a refusal for density always
 /// shows `runtime_us > available`.
+#[inline]
 pub fn refusal_numbers(why: Refusal, ask: Ask, loads: &[HartLoad], mask: u64, band_limit_ppm: u32) -> [u64; 3] {
     let mut best_ppm = 0u32;
     for (h, l) in loads.iter().enumerate().take(64) {

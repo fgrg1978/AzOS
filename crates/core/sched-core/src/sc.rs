@@ -21,7 +21,7 @@
 //! (`tests/host/sched-policy-tests`) and the 32-bit micro kernel build it as is. The kernel's class
 //! implementations over the live ready queues are `classes.rs`.
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 /// A dispatch class. The discriminant is the precedence rank: lower runs
 /// first.
@@ -336,6 +336,7 @@ impl SchedContext {
     /// Record admitted time parameters (DL). Zeroes them for any other class.
     /// A value above the word (`u32::MAX` us on a 32-bit target) is stored
     /// as the word's maximum.
+    #[inline]
     pub fn set_times(&self, budget_us: u64, period_us: u64, deadline_us: u64) {
         self.budget_us.store(word_us(budget_us), Ordering::Relaxed);
         self.period_us.store(word_us(period_us), Ordering::Relaxed);
@@ -370,6 +371,7 @@ impl SchedContext {
 
     /// This SC serves one more interrupt line. `false` (nothing counted) at
     /// the field's width.
+    #[inline]
     pub fn irq_attach(&self) -> bool {
         self.irq
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_add(1))
@@ -377,6 +379,7 @@ impl SchedContext {
     }
 
     /// This SC serves one line fewer. A count already at 0 stays there.
+    #[inline]
     pub fn irq_detach(&self) {
         let _ = self.irq.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1));
     }
@@ -417,6 +420,12 @@ pub trait WalkCtx {
     /// The class the running task competes in; `None` when it does not
     /// (blocked, or its class throttled it).
     fn prev_class(&self) -> Option<Class>;
+    /// `canary=sched-class-invert`: the walk runs the precedence backwards.
+    /// The kernel keeps the flag beside its own dispatch state.
+    #[inline(always)]
+    fn inverted(&self) -> bool {
+        false
+    }
 }
 
 /// One dispatch class's step of the walk over `C`, the pick's state on one
@@ -479,18 +488,10 @@ impl<C: WalkCtx, A: ClassStep<C>, R: ClassSet<C>> ClassSet<C> for (A, R) {
     }
 }
 
-/// `canary=sched-class-invert`: the walk runs the precedence backwards.
-static INVERTED: AtomicBool = AtomicBool::new(false);
-
-/// Arm the inverted-precedence canary (boot, once).
-pub fn canary_invert_precedence() {
-    INVERTED.store(true, Ordering::Relaxed);
-}
-
 /// The pick: the first class in precedence whose step does not pass decides.
 /// When none has anything, the running task stays (an idle CPU stays idle).
 #[inline(always)]
 pub fn walk<C: WalkCtx, S: ClassSet<C>>(ctx: &mut C) -> Step {
-    let s = if INVERTED.load(Ordering::Relaxed) { S::walk_rev(ctx) } else { S::walk_fwd(ctx) };
+    let s = if ctx.inverted() { S::walk_rev(ctx) } else { S::walk_fwd(ctx) };
     if s == Step::Pass { Step::Keep } else { s }
 }

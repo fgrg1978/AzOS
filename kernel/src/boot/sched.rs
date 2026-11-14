@@ -208,7 +208,7 @@ pub(crate) fn install_sched_hooks() {
     // N6 runtime canary: the dispatch-class walk runs its precedence
     // backwards (idle > fair > RT > DL > stop).
     if canary!("sched-class-invert") {
-        azos_sched::sc::canary_invert_precedence();
+        azos_sched::scheduler::classes::canary_invert_precedence();
     }
     if canary!("ipc-handover-abort-no-wake") {
         azos_ipc::endpoint::canary_handover_abort_no_wake();
