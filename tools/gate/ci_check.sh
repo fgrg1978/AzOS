@@ -460,7 +460,7 @@ case "$K1_ISA" in
 esac
 
 build_board() { # build_board <label> <board> [<rustflags>] [<target> <linker>]
-    local label="$1" feat="$2" ld="arch/${5:-riscv}/boot/linker-${5:-$2}.ld" isa="${3:-}" target="${4:-}"
+    local label="$1" feat="$2" ld="arch/${5:-riscv}/boot/linker${5:+-$5}.ld" isa="${3:-}" target="${4:-}"
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
     if ! board_config "$feat"; then
@@ -794,7 +794,7 @@ aarch64_config_applied() {
 # The board rows (vf2/k1): each expands ITS OWN defconfig the way
 # `fleet_config` does, instead of inheriting the primary column's
 # `qemu.config` (or the workspace `.config`) via `build_board`. Keyed off
-# `feat` ("vf2"/"k1") so `build_board` needs no new parameter —
+# the board name ("vf2"/"k1", no cargo feature) so `build_board` needs no new parameter —
 # `config/defconfigs/robot-sbc-riscv64+$feat.config` exists for both names.
 board_config() { # board_config <feat>
     local feat="$1" dir cfg tmp rc marker

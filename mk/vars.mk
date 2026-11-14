@@ -645,8 +645,8 @@ VF2_SERIAL  ?= /dev/ttyUSB0
 VF2_SD      ?= /dev/sdb       # SD card device on Linux; use diskN on macOS
 VF2_BAUD    ?= 115200
 
-# VF2 kernel ELF (built with vf2 feature + vf2 linker script)
-VF2_LINKER   := arch/riscv/boot/linker-vf2.ld
+# VF2 kernel ELF: the riscv64 linker script at the defconfig's RISCV_DRAM_BASE.
+VF2_LINKER   := arch/riscv/boot/linker.ld
 VF2_RUSTFLAGS := -C link-arg=-T$(VF2_LINKER)
 VF2_ELF      := $(OUT_TARGET)/$(RISCV64_TARGET)/release/kernel-vf2
 VF2_BIN      = $(OUT_BUILD)/kernel-vf2$(VF2_SUFFIX).bin
@@ -663,9 +663,9 @@ K1_SERIAL  ?= /dev/ttyUSB0
 K1_SD      ?= /dev/sdb       # SD card device on Linux; use diskN on macOS
 K1_BAUD    ?= 115200
 
-# K1 kernel ELF (built with k1 feature + k1 linker script)
-# K1 has native RVV 1.0 (VLEN=256) — k1 feature enables RVV code paths.
-K1_LINKER   := arch/riscv/boot/linker-k1.ld
+# K1 kernel ELF: the riscv64 linker script at the defconfig's RISCV_DRAM_BASE.
+# K1 has native RVV 1.0 (VLEN=256): its RV64GCV level enables the RVV code paths.
+K1_LINKER   := arch/riscv/boot/linker.ld
 # ISA extensions the K1 has and the VF2 does not.
 #
 # The SpacemiT X60 is an RVA22 part (`config/defconfigs/robot-sbc-riscv64+k1.config`: rv64gcv), and RVA22

@@ -12,8 +12,8 @@
  *
  * Target hardware: gateway / edge-server boards with ≥ 1 GiB RAM
  * (RK3588 8-32 GiB, AGX Orin 32 GiB, server-class SoCs).  NOT for
- * VF2 / K1 / single-robot SBCs — use linker.ld / linker-vf2.ld /
- * linker-k1.ld for those.
+ * VF2 / K1 / single-robot SBCs — use linker.ld (at their RISCV_DRAM_BASE)
+ * for those.
  *
  * Memory layout (same OpenSBI base as default; just a bigger RAM):
  *   0x80000000 - 0x801FFFFF : OpenSBI firmware (2 MiB)

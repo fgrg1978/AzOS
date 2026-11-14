@@ -21,20 +21,21 @@ ENTRY(_start)
 INCLUDE kernel/linker-common.ld
 
 /*
- * AZOS_RAM_BYTES: the configuration's RAM_SIZE, written by kernel/build.rs.
- * The image links into the RAM above OpenSBI, so a configuration whose
- * static tables do not fit its RAM fails here and not at boot.
+ * AZOS_RAM_BYTES and AZOS_DRAM_BASE: the configuration's RAM_SIZE and
+ * RISCV_DRAM_BASE, written by kernel/build.rs. The image links into the RAM
+ * above OpenSBI's 2 MiB, so a configuration whose static tables do not fit
+ * its RAM fails here and not at boot.
  */
 INCLUDE azos_ram.ld
 
 MEMORY
 {
-    RAM (rwx) : ORIGIN = 0x80200000, LENGTH = AZOS_RAM_BYTES - 0x200000
+    RAM (rwx) : ORIGIN = AZOS_DRAM_BASE + 0x200000, LENGTH = AZOS_RAM_BYTES - 0x200000
 }
 
 SECTIONS
 {
-    . = 0x80200000;
+    . = AZOS_DRAM_BASE + 0x200000;
 
     /* Boot code first */
     _text_start = .;
@@ -170,6 +171,6 @@ ASSERT(_stack_end <= _kernel_end, "Boot stack must lie inside the kernel image")
 ASSERT(!DEFINED(SECURE_BOOT_PUBKEY) || (SECURE_BOOT_PUBKEY >= _rodata_start && SECURE_BOOT_PUBKEY < _rodata_end),
        "SECURE_BOOT_PUBKEY must lie inside [_rodata_start, _rodata_end), which W^X maps read-only")
 
-/* The start of RAM (QEMU virt), below OpenSBI: the Image header's text_offset. */
-_dram_base = 0x80000000;
+/* The start of RAM, below OpenSBI: the Image header's text_offset. */
+_dram_base = AZOS_DRAM_BASE;
 INCLUDE arch/riscv/boot/image-header-riscv64.ld

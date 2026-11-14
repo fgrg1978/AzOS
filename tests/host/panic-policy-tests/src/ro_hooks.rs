@@ -94,12 +94,10 @@ fn a_hook_is_small() {
 // ── The linker scripts ────────────────────────────────────────────────────
 
 /// Every kernel linker script, as the build selects them (kernel/Makefile
-/// rules: `linker.ld` riscv64 QEMU, `-vf2`/`-k1`/`-fleet`/`-embedded` the
-/// riscv64 boards and profiles, `-aarch64`, `-x86_64` and its Limine twin).
-const SCRIPTS: [(&str, &str); 8] = [
+/// rules: `linker.ld` riscv64 QEMU and boards, `-fleet`/`-embedded` the
+/// riscv64 profiles, `-aarch64`, `-x86_64` and its Limine twin).
+const SCRIPTS: [(&str, &str); 6] = [
     ("linker.ld", include_str!("../../../../arch/riscv/boot/linker.ld")),
-    ("linker-vf2.ld", include_str!("../../../../arch/riscv/boot/linker-vf2.ld")),
-    ("linker-k1.ld", include_str!("../../../../arch/riscv/boot/linker-k1.ld")),
     ("linker-fleet.ld", include_str!("../../../../arch/riscv/boot/linker-fleet.ld")),
     ("linker-embedded.ld", include_str!("../../../../arch/riscv/boot/linker-embedded.ld")),
     ("linker-aarch64.ld", include_str!("../../../../arch/aarch64/boot/linker-aarch64.ld")),
@@ -107,7 +105,7 @@ const SCRIPTS: [(&str, &str); 8] = [
     ("linker-x86_64-limine.ld", include_str!("../../../../arch/x86_64/boot/linker-x86_64-limine.ld")),
 ];
 
-/// The scripts on disk are all of them: a ninth kernel script added without
+/// The scripts on disk are all of them: a seventh kernel script added without
 /// the section fails here instead of linking an unprotected kernel.
 #[test]
 fn every_kernel_linker_script_is_covered() {
