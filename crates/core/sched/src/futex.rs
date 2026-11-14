@@ -49,8 +49,14 @@ impl FutexEnv for KernelEnv {
     fn stopped(&self) -> bool {
         // A forced stop, or (Linux personality) a signal to deliver: Linux
         // ends a futex wait with Interrupted then (plan note CB 09-10).
-        crate::scheduler::current_stop_request().is_some()
-            || (azos_limits::LINUX_ABI && crate::scheduler::signal::current_deliverable())
+        if crate::scheduler::current_stop_request().is_some() {
+            return true;
+        }
+        #[cfg(feature = "linux-abi")]
+        if crate::scheduler::signal::current_deliverable() {
+            return true;
+        }
+        false
     }
 }
 

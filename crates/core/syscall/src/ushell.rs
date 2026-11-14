@@ -53,8 +53,14 @@ pub(crate) fn park_until(deadline: u64) {
 /// (`SYS_STOP`), or, for a Linux task, a signal its mask does not block
 /// (it is delivered at this call's return to user mode).
 pub(crate) fn stop_requested() -> bool {
-    azos_sched::scheduler::current_stop_request().is_some()
-        || (azos_limits::LINUX_ABI && azos_sched::scheduler::signal::current_deliverable())
+    if azos_sched::scheduler::current_stop_request().is_some() {
+        return true;
+    }
+    #[cfg(feature = "linux-abi")]
+    if azos_sched::scheduler::signal::current_deliverable() {
+        return true;
+    }
+    false
 }
 
 /// Is `[ptr, ptr+len)` writable user memory? Checked by writing zeros, before

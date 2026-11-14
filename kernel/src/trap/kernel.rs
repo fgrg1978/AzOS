@@ -204,7 +204,7 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
     #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
     #[inline(always)]
     fn return_work_pending() -> bool {
-        azos_sched::scheduler::signal::work_pending()
+        azos_sched::scheduler::return_work::pending()
     }
 
     #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
@@ -569,7 +569,7 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
         // A Linux task computing without a syscall takes its signal here.
         #[cfg(feature = "linux-abi")]
         {
-            if azos_sched::scheduler::signal::work_pending() {
+            if azos_sched::scheduler::return_work::pending() {
                 frame.deliver_work(false);
             }
         }

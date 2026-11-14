@@ -1481,6 +1481,7 @@ unsafe fn exec_take_over(idx: usize, lead: u32) -> Option<u32> {
     azos_arch::ARCH.restore(irqs);
     view_note(idx);
     view_note(to);
+    #[cfg(feature = "linux-abi")]
     signal::hand_over(idx, to);
     Some(by)
 }
@@ -2692,9 +2693,8 @@ pub fn note_exit(idx: usize, code: i32) {
     // How the child ended (a signal, for a Linux parent's `wait4`),
     // recorded BEFORE its notice can be taken: a parent polling `wait4` on
     // another hart takes the notice the instant it is queued below.
-    if azos_limits::LINUX_ABI {
-        signal::note_child_end(idx, child, parent);
-    }
+    #[cfg(feature = "linux-abi")]
+    signal::note_child_end(idx, child, parent);
     // U02-6 fix. `PARENT_TID` used to be cleared only when the CHILD
     // exits — nothing ran when the PARENT died — so every child of a
     // parent that already exited (its slot freed, its TID permanently
@@ -2736,7 +2736,8 @@ pub fn note_exit(idx: usize, code: i32) {
     }
     // `SIGCHLD` to a Linux parent (a native parent has no signal
     // state: `NotLinux`, nothing done). Discarded unless it set a handler.
-    if azos_limits::LINUX_ABI && !cfg!(feature = "linux-sigchld-canary") {
+    #[cfg(feature = "linux-abi")]
+    if !cfg!(feature = "linux-sigchld-canary") {
         let _ = signal::post(parent, 17, child);
     }
 }
@@ -2926,7 +2927,12 @@ pub(super) static FORCED_ACCT: [core::sync::atomic::AtomicU64; MAX_TASKS] =
 #[path = "../stop_policy.rs"]
 pub mod stop_policy;
 
+/// The count of slots with work at their return to user mode.
+#[path = "../return_work.rs"]
+pub mod return_work;
+
 /// The per-task signal words of Linux tasks.
+#[cfg(feature = "linux-abi")]
 #[path = "../signal_state.rs"]
 pub mod signal;
 
@@ -3046,7 +3052,7 @@ pub fn task_stop(tid: u32, force: bool, reason: StopReason) -> bool {
     // posted once: a subtree stop names the process and each of its threads,
     // and only the process (its leader) posts.
     #[cfg(feature = "linux-abi")]
-    if !force && azos_limits::LINUX_ABI {
+    if !force {
         let p = crate::group::proc_tid(tid);
         let sig = azos_linux_abi::stop::signal_of(reason, false);
         if p != tid && signal::post(p, sig, 0) != signal::Posted::NotLinux {

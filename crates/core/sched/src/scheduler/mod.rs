@@ -910,6 +910,7 @@ fn publish_filter_word(idx: usize) {
         return;
     }
     // A new occupant has not been signalled.
+    #[cfg(feature = "linux-abi")]
     signal::clear_slot_signalled(idx);
     // A new occupant has registered no foreign entry and has nothing pending.
     #[cfg(feature = "personality-foreign")]

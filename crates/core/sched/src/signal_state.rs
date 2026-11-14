@@ -15,10 +15,11 @@
 //! default action) is decided only by the task itself, at its own return to
 //! user mode (`azos_syscall::linux::on_return_to_user`).
 //!
-//! **The return-to-user check is one load.** [`WORK`] counts the slots with
-//! anything pending (a posted signal, or a `rt_sigreturn` to apply); the trap
-//! paths test it and call out of line only when it is not zero, so a task
-//! that never sees a signal pays one load and a branch per return.
+//! **The return-to-user check is one load.** A slot with anything pending (a
+//! posted signal, or a `rt_sigreturn` to apply) is counted in
+//! [`super::return_work::WORK`]; the trap paths test it and call out of line
+//! only when it is not zero, so a task that never sees a signal pays one load
+//! and a branch per return.
 //!
 //! **Threads.** Every word here is per TASK (thread): the pending
 //! set and the mask are a thread's own, as on Linux. The dispositions are the
@@ -36,6 +37,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use super::return_work::WORK;
 use super::{idx_for_tid, current_slot, wake_task_by_tid, MAX_TASKS};
 use crate::task::WaitReason;
 
@@ -81,13 +83,11 @@ static CANARY_SUSPEND_SHARED: AtomicBool = AtomicBool::new(false);
 static POSTED: AtomicU32 = AtomicU32::new(0);
 static DELIVERED: AtomicU32 = AtomicU32::new(0);
 
-/// Slots with work at their next return to user mode: a signal pending that
-/// the mask lets through, or a sigreturn. The trap paths' one load. A signal
-/// held back by its mask is NOT counted: a task that blocks one and has it
-/// posted must not put every return to user mode, machine-wide, on the slow
-/// path until it unblocks it ([`resync`]).
-pub static WORK: AtomicU32 = AtomicU32::new(0);
-/// Is this slot's deliverable set counted in [`WORK`]?
+/// Is this slot's deliverable set (a signal pending that the mask lets
+/// through) counted in [`WORK`]? A signal held back by its mask is NOT
+/// counted: a task that blocks one and has it posted must not put every
+/// return to user mode, machine-wide, on the slow path until it unblocks it
+/// ([`resync`]).
 static COUNTED: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 
 /// Bring slot `idx`'s place in [`WORK`] in line with its deliverable set
@@ -111,13 +111,6 @@ fn resync(idx: usize) {
             return;
         }
     }
-}
-
-/// Is there signal work anywhere? One relaxed load: what the return-to-user
-/// paths ask before calling out of line.
-#[inline(always)]
-pub fn work_pending() -> bool {
-    WORK.load(Ordering::Relaxed) != 0
 }
 
 const fn bit(sig: u32) -> u64 {

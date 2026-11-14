@@ -11,8 +11,8 @@
 //! to user mode, where the architecture's trap return hook (the one the
 //! Linux signal work already uses) turns the pending request into register
 //! writes on the trap frame. Pending work is counted in
-//! `scheduler::signal::WORK`, so a thread with none pays the one load that
-//! hook already costs.
+//! `scheduler::return_work::WORK`, so a thread with none pays the one load
+//! that hook already costs.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -21,7 +21,7 @@ use azos_arch::PAGE_SIZE;
 use azos_arch_api::PagePerms;
 use azos_mm::{pmm, vmm};
 
-use crate::scheduler::{current_slot, signal::WORK};
+use crate::scheduler::{current_slot, return_work::WORK};
 use crate::task::MAX_TASKS;
 use azos_abi::error::Status;
 
