@@ -232,20 +232,21 @@ mod ns16550a {
     /// 0 keeps the firmware's line settings.
     const UART_DIVISOR: u8 = azos_limits::UART_CONSOLE_DIVISOR as u8;
 
-    /// The console's window and register model ([`super::select_console`]).
-    pub(super) struct Port {
-        pub(super) base: AtomicUsize,
-        pub(super) shift: core::sync::atomic::AtomicU8,
-        pub(super) wide: AtomicBool,
-        pub(super) dw: AtomicBool,
-    }
+    /// The console's window and register model ([`super::select_console`]),
+    /// one word so a register access is one load: the window (8-aligned) with
+    /// `reg-shift` in bits 0-1 and the 32-bit access flag in bit 2.
+    pub(super) static PORT: AtomicUsize = AtomicUsize::new(UART_BASE);
+    pub(super) const SHIFT: usize = 0b011;
+    pub(super) const WIDE: usize = 0b100;
+    /// The DesignWare LCR retry (`snps,dw-apb-uart`), read on an LCR write only.
+    pub(super) static DW: AtomicBool = AtomicBool::new(false);
 
-    pub(super) static PORT: Port = Port {
-        base: AtomicUsize::new(UART_BASE),
-        shift: core::sync::atomic::AtomicU8::new(0),
-        wide: AtomicBool::new(false),
-        dw: AtomicBool::new(false),
-    };
+    /// The register `reg`'s address and whether it takes 32-bit accesses.
+    #[inline(always)]
+    fn reg_addr(reg: usize) -> (usize, bool) {
+        let p = PORT.load(Ordering::Relaxed);
+        ((p & !(SHIFT | WIDE)).wrapping_add(reg << (p & SHIFT)), p & WIDE != 0)
+    }
 
     // Register offsets
     const REG_THR: usize = 0;
@@ -280,31 +281,29 @@ mod ns16550a {
     // register N at `base + N*4` and need 32-bit accesses (`reg-shift = 2`,
     // `reg-io-width = 4`): a byte read there polls the wrong register. The low
     // byte carries the 16550 register.
-    /// The UART's registers.
+    /// The register `reg`, as a window of its own, and whether it takes
+    /// 32-bit accesses.
     #[inline(always)]
-    fn regs() -> azos_drvkit::Window {
-        // SAFETY: the boot maps the window `select_console` chose, and every
-        // register is one of the eight 16550 registers at the port's stride.
-        unsafe { azos_drvkit::Window::new(PORT.base.load(Ordering::Relaxed)) }
+    fn reg_window(reg: usize) -> (azos_drvkit::Window, bool) {
+        let (addr, wide) = reg_addr(reg);
+        // SAFETY: the boot maps the window `select_console` chose, and `addr`
+        // is one of the eight 16550 registers at the port's stride in it.
+        (unsafe { azos_drvkit::Window::new(addr) }, wide)
     }
 
     #[inline(always)]
     fn read_reg(reg: usize) -> u8 {
-        let off = reg << PORT.shift.load(Ordering::Relaxed);
-        if PORT.wide.load(Ordering::Relaxed) {
-            regs().read32(off) as u8
-        } else {
-            regs().read8(off)
+        match reg_window(reg) {
+            (w, true) => w.read32(0) as u8,
+            (w, false) => w.read8(0),
         }
     }
 
     #[inline(always)]
     fn write_reg(reg: usize, val: u8) {
-        let off = reg << PORT.shift.load(Ordering::Relaxed);
-        if PORT.wide.load(Ordering::Relaxed) {
-            regs().write32(off, val as u32)
-        } else {
-            regs().write8(off, val)
+        match reg_window(reg) {
+            (w, true) => w.write32(0, val as u32),
+            (w, false) => w.write8(0, val),
         }
     }
 
@@ -331,7 +330,7 @@ mod ns16550a {
 
     fn set_lcr(value: u8) {
         write_reg(REG_LCR, value);
-        if !PORT.dw.load(Ordering::Relaxed) || (read_reg(REG_LCR) & !LCR_SPAR) == (value & !LCR_SPAR) {
+        if !DW.load(Ordering::Relaxed) || (read_reg(REG_LCR) & !LCR_SPAR) == (value & !LCR_SPAR) {
             return; // write took immediately — the common case
         }
         // Write was dropped: the core was busy. Mirror dw8250_idle_enter's
@@ -874,22 +873,25 @@ fn console_regs() -> azos_drvkit::Window {
 #[cfg(target_arch = "riscv64")]
 #[inline(always)]
 pub fn mmio_base() -> usize {
-    ns16550a::PORT.base.load(Ordering::Relaxed)
+    ns16550a::PORT.load(Ordering::Relaxed) & !(ns16550a::SHIFT | ns16550a::WIDE)
 }
 
 /// Make the 16550 at `base` (a physical address the boot maps as a device
 /// window) the console: register `n` at `base + (n << reg_shift)`, accessed
 /// 32 bits wide when `wide`, with the DesignWare LCR retry when `dw`, and its
 /// interrupt `irq`. Boot CPU only, before [`init`]; without a call the
-/// console stays QEMU virt's UART at `platform::hw::UART_BASE`, line 10.
+/// console stays QEMU virt's UART at `platform::hw::UART_BASE`, line 10. A
+/// window that is not 8-aligned, or a stride past 3, is not taken.
 #[cfg(target_arch = "riscv64")]
-pub fn select_console(base: usize, reg_shift: u8, wide: bool, dw: bool, irq: u32) {
-    use ns16550a::PORT;
-    PORT.base.store(base, Ordering::Relaxed);
-    PORT.shift.store(reg_shift, Ordering::Relaxed);
-    PORT.wide.store(wide, Ordering::Relaxed);
-    PORT.dw.store(dw, Ordering::Relaxed);
+pub fn select_console(base: usize, reg_shift: u8, wide: bool, dw: bool, irq: u32) -> bool {
+    use ns16550a::{DW, PORT, SHIFT, WIDE};
+    if base & (SHIFT | WIDE) != 0 || reg_shift as usize > SHIFT {
+        return false;
+    }
+    PORT.store(base | reg_shift as usize | if wide { WIDE } else { 0 }, Ordering::Relaxed);
+    DW.store(dw, Ordering::Relaxed);
     CONSOLE_IRQ.store(irq, Ordering::Relaxed);
+    true
 }
 /// COM1's port number: x86_64's console is port I/O, never mapped
 /// (`ArchEntry::CONSOLE_MMIO` is false there).

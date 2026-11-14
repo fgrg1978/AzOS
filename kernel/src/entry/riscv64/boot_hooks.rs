@@ -76,7 +76,7 @@ pub fn pre_console(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
     if azos_abi::vdso::vdso_shares_a_2mib_slot_with(c.base as usize, 0x1000) {
         return;
     }
-    azos_drv_sys::uart::select_console(c.base as usize, c.reg_shift, c.io_width == 4, dw, c.irq);
+    let _ = azos_drv_sys::uart::select_console(c.base as usize, c.reg_shift, c.io_width == 4, dw, c.irq);
 }
 
 /// The trap vector, installed before any code that could fault: until

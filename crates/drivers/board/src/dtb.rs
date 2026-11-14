@@ -96,7 +96,9 @@ impl BoardSource for Dtb {
             timebase_hz: info.timer_freq,
             memory: MemRange { base: info.mem_base as u64, size: info.mem_size as u64 },
             console: self.console(),
-            plic: self.plic(info.plic_base),
+            // The PLIC is riscv64's (and the host tests'): no other kernel
+            // links its reader.
+            plic: if cfg!(any(target_arch = "riscv64", not(target_os = "none"))) { self.plic(info.plic_base) } else { None },
         })
     }
 }

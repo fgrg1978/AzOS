@@ -28,9 +28,12 @@ const EMPTY: u32 = u32::MAX;
 /// otherwise.
 static CONFIGURED: AtomicBool = AtomicBool::new(false);
 
-/// Each logical CPU's S-mode context plus one, 0 until [`s_context`] first
-/// resolved it: the hot path's one load.
-static CPU_CTX: [AtomicU32; azos_limits::NR_CPUS] = [const { AtomicU32::new(0) }; azos_limits::NR_CPUS];
+/// Each logical CPU's S-mode context plus one ([`UNRESOLVED`] until
+/// [`s_context`] first resolved it, [`NO_CONTEXT`] for a hart with none): the
+/// hot path's one load.
+static CPU_CTX: [AtomicU32; azos_limits::NR_CPUS] = [const { AtomicU32::new(UNRESOLVED) }; azos_limits::NR_CPUS];
+const UNRESOLVED: u32 = 0;
+const NO_CONTEXT: u32 = u32::MAX;
 
 /// The PLIC's MMIO window.
 #[inline(always)]
@@ -52,7 +55,7 @@ pub fn configure(base: usize, s_contexts: &[(u32, u16)]) {
         slot.store(EMPTY, Ordering::Relaxed);
     }
     for c in &CPU_CTX {
-        c.store(0, Ordering::Relaxed);
+        c.store(UNRESOLVED, Ordering::Relaxed);
     }
     CONFIGURED.store(true, Ordering::Release);
 }
@@ -60,7 +63,7 @@ pub fn configure(base: usize, s_contexts: &[(u32, u16)]) {
 /// Priority register for IRQ `n`. Write priority 0-7.
 #[inline(always)]
 fn priority_addr(irq: u32) -> usize {
-    base() + (irq as usize) * 4
+    base().wrapping_add((irq as usize) << 2)
 }
 
 /// The S-mode PLIC context of logical CPU `cpu`; `None` when its hart has
@@ -71,13 +74,21 @@ fn priority_addr(irq: u32) -> usize {
 /// `azos_percpu::hw_id` gives its hart.
 #[inline(always)]
 fn s_context(cpu: u32) -> Option<usize> {
-    match CPU_CTX.get(cpu as usize)?.load(Ordering::Relaxed) {
-        0 => s_context_slow(cpu),
+    match cached(cpu) {
+        UNRESOLVED => s_context_slow(cpu),
+        NO_CONTEXT => None,
         c => Some(c as usize - 1),
     }
 }
 
+/// `cpu`'s [`CPU_CTX`] word; [`NO_CONTEXT`] past the table.
+#[inline(always)]
+fn cached(cpu: u32) -> u32 {
+    CPU_CTX.get(cpu as usize).map_or(NO_CONTEXT, |c| c.load(Ordering::Relaxed))
+}
+
 #[cold]
+#[inline(never)]
 fn s_context_slow(cpu: u32) -> Option<usize> {
     let hart = azos_percpu::hw_id(cpu as usize)?;
     let ctx = if CONFIGURED.load(Ordering::Acquire) {
@@ -86,12 +97,12 @@ fn s_context_slow(cpu: u32) -> Option<usize> {
             .map(|e| e.load(Ordering::Relaxed))
             .take_while(|&e| e != EMPTY)
             .find(|&e| (e >> 16) as usize == hart)
-            .map(|e| (e & 0xFFFF) as usize)?
+            .map(|e| (e & 0xFFFF) as usize)
     } else {
-        hart * 2 + 1
+        Some(hart * 2 + 1)
     };
-    CPU_CTX[cpu as usize].store(ctx as u32 + 1, Ordering::Relaxed);
-    Some(ctx)
+    CPU_CTX[cpu as usize].store(ctx.map_or(NO_CONTEXT, |c| c as u32 + 1), Ordering::Relaxed);
+    ctx
 }
 
 /// Enable register base for a hart's S-mode context. `None` when the hart
@@ -99,22 +110,32 @@ fn s_context_slow(cpu: u32) -> Option<usize> {
 /// treat that as "nothing to do", not fall back to a guessed context.
 #[inline(always)]
 fn enable_addr(hart: u32, irq: u32) -> Option<usize> {
-    let context = s_context(hart)?;
-    Some(base() + 0x2000 + context * 0x80 + (irq as usize / 32) * 4)
+    Some(enable_addr_of(base(), s_context(hart)?, irq))
+}
+
+/// The enable word of `irq` in `context`'s bank.
+#[inline(always)]
+fn enable_addr_of(base: usize, context: usize, irq: u32) -> usize {
+    base.wrapping_add(0x2000).wrapping_add(context << 7).wrapping_add((irq as usize >> 5) << 2)
 }
 
 /// Threshold register for a hart's S-mode context.
 #[inline(always)]
 fn threshold_addr(hart: u32) -> Option<usize> {
     let context = s_context(hart)?;
-    Some(base() + 0x20_0000 + context * 0x1000)
+    Some(base().wrapping_add(0x20_0000).wrapping_add(context << 12))
 }
 
 /// Claim/complete register for a hart's S-mode context.
 #[inline(always)]
 fn claim_addr(hart: u32) -> Option<usize> {
-    let context = s_context(hart)?;
-    Some(base() + 0x20_0000 + context * 0x1000 + 4)
+    Some(claim_addr_of(base(), s_context(hart)?))
+}
+
+/// The claim/complete register of `context`.
+#[inline(always)]
+fn claim_addr_of(base: usize, context: usize) -> usize {
+    base.wrapping_add(0x20_0004).wrapping_add(context << 12)
 }
 
 // ---- MMIO helpers (same volatile pattern as UART) ----
@@ -269,6 +290,18 @@ pub fn disable_irq(hart: u32, irq: u32) {
 /// if `hart` has no S-mode context — same "nothing to claim" value the
 /// real register returns when the queue is empty.
 pub fn claim(hart: u32) -> u32 {
+    match cached(hart) {
+        UNRESOLVED => claim_cold(hart),
+        NO_CONTEXT => 0,
+        c => mmio_read32(claim_addr_of(base(), c as usize - 1)),
+    }
+}
+
+/// [`claim`] on a CPU whose context is not resolved yet: out of line, so the
+/// common path needs no frame.
+#[cold]
+#[inline(never)]
+fn claim_cold(hart: u32) -> u32 {
     match claim_addr(hart) {
         Some(addr) => mmio_read32(addr),
         None => 0,
@@ -291,14 +324,29 @@ pub fn claim(hart: u32) -> u32 {
 /// write.
 pub fn complete(hart: u32, irq: u32) {
     if irq == 0 || irq >= MAX_IRQS { return; }
-    let Some(addr) = enable_addr(hart, irq) else { return; };
-    let Some(caddr) = claim_addr(hart) else { return; };
+    let context = match cached(hart) {
+        UNRESOLVED => return complete_cold(hart, irq),
+        NO_CONTEXT => return,
+        c => c as usize - 1,
+    };
+    let base = base();
+    let (addr, caddr) = (enable_addr_of(base, context, irq), claim_addr_of(base, context));
     let bit  = 1u32 << (irq % 32);
     // Re-read enable register from hardware (not a cached software flag).
     if mmio_read32(addr) & bit != 0 {
         mmio_write32(caddr, irq);
     } else {
         complete_disabled(addr, caddr, irq);
+    }
+}
+
+/// [`complete`] on a CPU whose context is not resolved yet: resolve it, then
+/// complete. Out of line, as [`claim_cold`].
+#[cold]
+#[inline(never)]
+fn complete_cold(hart: u32, irq: u32) {
+    if s_context(hart).is_some() {
+        complete(hart, irq);
     }
 }
 
