@@ -456,6 +456,7 @@ members = [
     "crates/drivers/imu",
     "crates/drivers/baro",
     "crates/drivers/dtb",
+    "crates/drivers/board",
     # Thermal framework: the Raspberry Pi VideoCore mailbox and the runtime
     # that joins azos_energy::thermal to a board's sensor and clock.
     "crates/drivers/firmware",
@@ -607,6 +608,7 @@ azos_config = { path = "crates/core/config" }
 azos_imu    = { path = "crates/drivers/imu" }
 azos_baro   = { path = "crates/drivers/baro" }
 azos_dtb      = { path = "crates/drivers/dtb" }
+azos_board    = { path = "crates/drivers/board" }
 azos_firmware = { path = "crates/drivers/firmware" }
 azos_thermal  = { path = "crates/drivers/thermal" }
 azos_soc      = { path = "crates/drivers/soc" }

@@ -2669,6 +2669,178 @@ pub unsafe fn dtb_stdout_node(ptr: *const u8) -> Option<u32> {
     unsafe { node_at_path(ptr, path) }
 }
 
+/// Property `prop` of the node whose `FDT_BEGIN_NODE` token is at structure
+/// offset `node` (a [`DtDevice::dt_node`], 0 for the root): the node's own
+/// properties, not its children's, as a slice of the blob. `None` for a
+/// malformed blob, an offset that is not a node, or no such property.
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`]; the slice borrows the blob for `'a`.
+pub unsafe fn dtb_node_prop<'a>(ptr: *const u8, node: u32, prop: &[u8]) -> Option<&'a [u8]> {
+    let mut c = unsafe { TokCursor::new(ptr) }?;
+    c.cursor = node as usize;
+    if !matches!(unsafe { c.next() }?, Tok::Begin) {
+        return None;
+    }
+    loop {
+        match unsafe { c.next() }? {
+            Tok::Prop(name, off, len) if unsafe { c.name_is(name, prop) } => {
+                // SAFETY: `next` bounds-checked `off..off + len` against the blob.
+                return Some(unsafe { core::slice::from_raw_parts(ptr.add(off), len) });
+            }
+            Tok::Prop(..) | Tok::Nop => {}
+            Tok::Begin | Tok::End => return None,
+        }
+    }
+}
+
+/// The first cell of property `prop` of the node at `node` ([`dtb_node_prop`]).
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+pub unsafe fn dtb_node_u32(ptr: *const u8, node: u32, prop: &[u8]) -> Option<u32> {
+    let v = unsafe { dtb_node_prop(ptr, node, prop) }?;
+    Some(u32::from_be_bytes(v.get(..4)?.try_into().ok()?))
+}
+
+/// Harts a [`PlicContexts`] can name.
+pub const PLIC_HARTS: usize = 64;
+
+/// RISC-V cause of the supervisor external interrupt: the S-mode line of a
+/// PLIC context in `interrupts-extended`.
+const CAUSE_S_EXT: u32 = 9;
+
+/// A PLIC's sources and the supervisor context of every hart it serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlicContexts {
+    /// `riscv,ndev`: the highest source number; 0 when the node has none.
+    pub ndev: u32,
+    /// `(hart id, context)` for every `interrupts-extended` entry whose
+    /// controller is a CPU's and whose cause is the S-mode external line, in
+    /// context order.
+    pub s: [(u32, u16); PLIC_HARTS],
+    pub n: u8,
+}
+
+impl PlicContexts {
+    /// The S-mode context of `hart`, `None` when the PLIC serves it none (the
+    /// JH7110's S7 monitor core, a hart past the controller).
+    pub fn of(&self, hart: u32) -> Option<u16> {
+        self.s[..self.n as usize].iter().find(|&&(h, _)| h == hart).map(|&(_, c)| c)
+    }
+}
+
+/// The first PLIC's (`riscv,plic0`, `sifive,plic-1.0.0`) context map, from
+/// its `interrupts-extended`: entry `i` is context `i`, and an entry naming a
+/// CPU's interrupt controller (the `interrupt-controller` child of a
+/// `/cpus/cpu@N` node, by `phandle`) with cause 9 is that hart's S-mode
+/// context. Each entry is two cells: the CPU controllers' `#interrupt-cells`
+/// is 1. `None` for a malformed blob or no PLIC.
+///
+/// Two passes: the CPUs' controller phandles, then the PLIC node, whose
+/// properties are read at its end (their order is the writer's).
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+pub unsafe fn dtb_plic_contexts(ptr: *const u8) -> Option<PlicContexts> {
+    let mut c = unsafe { TokCursor::new(ptr) }?;
+    let mut intc: [(u32, u32); PLIC_HARTS] = [(0, 0); PLIC_HARTS];
+    let mut n_intc = 0usize;
+    let (mut depth, mut cpus_depth, mut cpu_depth) = (0usize, 0usize, 0usize);
+    let (mut hart, mut phandle, mut is_intc) = (None::<u32>, None::<u32>, false);
+    loop {
+        match unsafe { c.next() } {
+            Some(Tok::Begin) => {
+                depth += 1;
+                let name = unsafe { c.node_name() };
+                if depth == 2 && name == b"cpus" {
+                    cpus_depth = depth;
+                } else if cpus_depth != 0 && depth == cpus_depth + 1 && name.starts_with(b"cpu@") {
+                    cpu_depth = depth;
+                    hart = None;
+                } else if cpu_depth != 0 && depth == cpu_depth + 1 {
+                    phandle = None;
+                    is_intc = false;
+                }
+            }
+            Some(Tok::Prop(name, off, len)) => {
+                if cpu_depth != 0 && depth == cpu_depth && unsafe { c.name_is(name, b"reg") } && len >= 4 {
+                    hart = Some(unsafe { c.be32(off, len / 4 - 1) });
+                } else if cpu_depth != 0 && depth == cpu_depth + 1 {
+                    if unsafe { c.name_is(name, b"phandle") } && len == 4 {
+                        phandle = Some(unsafe { c.be32(off, 0) });
+                    } else if unsafe { c.name_is(name, b"interrupt-controller") } {
+                        is_intc = true;
+                    }
+                }
+            }
+            Some(Tok::End) => {
+                if cpu_depth != 0 && depth == cpu_depth + 1 {
+                    if let (true, Some(p), Some(h)) = (is_intc, phandle, hart) {
+                        if n_intc < intc.len() {
+                            intc[n_intc] = (p, h);
+                            n_intc += 1;
+                        }
+                    }
+                } else if depth == cpu_depth {
+                    cpu_depth = 0;
+                } else if depth == cpus_depth {
+                    cpus_depth = 0;
+                }
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Some(Tok::Nop) => {}
+            None => return None,
+        }
+    }
+    c.rewind();
+    let mut depth = 0usize;
+    let mut stack: [(bool, u32, usize, usize); 16] = [(false, 0, 0, 0); 16];
+    loop {
+        match unsafe { c.next() }? {
+            Tok::Begin => {
+                depth += 1;
+                if let Some(e) = stack.get_mut(depth) {
+                    *e = (false, 0, 0, 0);
+                }
+            }
+            Tok::Prop(name, off, len) => {
+                let Some(e) = stack.get_mut(depth) else { continue };
+                if unsafe { c.name_is(name, b"compatible") } {
+                    let v = unsafe { c.bytes(off, len) };
+                    e.0 = compatible_has(v, b"riscv,plic0") || compatible_has(v, b"sifive,plic-1.0.0");
+                } else if unsafe { c.name_is(name, b"riscv,ndev") } && len >= 4 {
+                    e.1 = unsafe { c.be32(off, 0) };
+                } else if unsafe { c.name_is(name, b"interrupts-extended") } {
+                    (e.2, e.3) = (off, len);
+                }
+            }
+            Tok::End => {
+                if let Some(&(true, ndev, off, len)) = stack.get(depth) {
+                    let mut out = PlicContexts { ndev, s: [(0, 0); PLIC_HARTS], n: 0 };
+                    for i in 0..(len / 8).min(u16::MAX as usize) {
+                        let (p, cause) = unsafe { (c.be32(off, 2 * i), c.be32(off, 2 * i + 1)) };
+                        let Some(&(_, h)) = intc[..n_intc].iter().find(|&&(q, _)| q == p) else { continue };
+                        if cause == CAUSE_S_EXT && (out.n as usize) < PLIC_HARTS {
+                            out.s[out.n as usize] = (h, i as u16);
+                            out.n += 1;
+                        }
+                    }
+                    return Some(out);
+                }
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            Tok::Nop => {}
+        }
+    }
+}
+
 /// The structure-block offset of the node at `path` (`/a/b@1`), `None` when
 /// the tree has none.
 ///
