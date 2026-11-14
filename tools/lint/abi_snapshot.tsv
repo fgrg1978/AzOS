@@ -2375,6 +2375,7 @@ ext_api	variant BootHook::Effects	#1 (fn())
 ext_api	variant BootHook::Enforcer	#5 (&'static Enforcer)
 ext_api	variant BootHook::Tasks	#3 (fn(EnableLine))
 lx_host	@status	report
+lx_host	const HOST_ABI_VERSION	u32=1
 lx_host	sig lxh_alloc	extern "C" fn(usize,usize)->*mut u8
 lx_host	sig lxh_free	extern "C" fn(*const u8)
 lx_host	sig lxh_hwcap	extern "C" fn()->u64

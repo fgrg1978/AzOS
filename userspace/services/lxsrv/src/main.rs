@@ -395,6 +395,9 @@ extern "C" {
     fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
 }
 
+/// The major of the lx host ABI ([`host_abi`]).
+pub const HOST_ABI_VERSION: u32 = 1;
+
 /// The host ABI (`crates/drivers/lx/HOST_ABI`): all a module may import from this
 /// server. Linux symbols come from `LXBASE.KO`'s exports, never from here.
 fn host_abi(name: &[u8]) -> Option<u64> {

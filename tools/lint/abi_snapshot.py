@@ -107,8 +107,9 @@ SURFACES = [
     # The contracts third parties build against: extensions, Linux driver
     # modules, the resident monitor, auditors of the security log.
     ("ext_api", ["const API_LEVEL"], [Src("crates/core/ext-api/src/lib.rs", kinds="const,struct,enum,fn,type")]),
-    ("lx_host", [], [Src("crates/drivers/lx/HOST_ABI", reader=lambda t, p: symbol_facts(t, p)),
-                     Src("userspace/services/lxsrv/src/main.rs", reader=lambda t, p: lx_host_facts(t, p))]),
+    ("lx_host", ["const HOST_ABI_VERSION"],
+     [Src("crates/drivers/lx/HOST_ABI", reader=lambda t, p: symbol_facts(t, p)),
+      Src("userspace/services/lxsrv/src/main.rs", reader=lambda t, p: lx_host_facts(t, p))]),
     ("hyp", ["const hyp::ABI_VERSION"], [Src("crates/core/hyp-api/src/lib.rs", ns="hyp::")]),
     ("audit", ["const CONTRACT_VERSION"],
      [Src("userspace/lib/audit/src/lib.rs", kinds="const,struct,enum,fn,use,type")]),
@@ -557,19 +558,23 @@ def symbol_facts(src, path):
 
 
 LX_HOST_FN = re.compile(r"\bfn\s+host_abi\s*\(")
+LX_HOST_VERSION = re.compile(r"\bpub\s+const\s+HOST_ABI_VERSION\s*:([^=;]+)=([^;]+);")
 LX_HOST_ARM = re.compile(r'b"(\w+)"\s*=>\s*\w+\s+as\s+((?:unsafe\s+)?extern\s+"C"\s+fn\s*\([^)]*\)(?:\s*->\s*[\w*\s]+?)?)\s+as\s+usize')
 
 
 def lx_host_facts(src, path):
-    """`sig NAME` and its C type for each arm of the server's `host_abi` resolver."""
+    """The server's `HOST_ABI_VERSION`, and `sig NAME` with its C type for each
+    arm of its `host_abi` resolver."""
     code, mask = scan(src)
+    out = [Fact("const HOST_ABI_VERSION", norm(f"{v.group(1)}={v.group(2)}"), f"{path}:{line_of(src, v.start())}")
+           for v in LX_HOST_VERSION.finditer(code)]
     m = LX_HOST_FN.search(code)
     if not m:
-        return []
+        return out
     body = mask.index("{", m.end())
     end = match_close(mask, body)
-    return [Fact(f"sig {a.group(1)}", norm(a.group(2)), f"{path}:{line_of(src, body + a.start())}")
-            for a in LX_HOST_ARM.finditer(code[body:end])]
+    return out + [Fact(f"sig {a.group(1)}", norm(a.group(2)), f"{path}:{line_of(src, body + a.start())}")
+                  for a in LX_HOST_ARM.finditer(code[body:end])]
 
 
 def extract(tree, only=None):
@@ -837,13 +842,15 @@ def self_test():
     ok(got.get("type T") == "fn(u8)->u8", f"type alias: {got.get('type T')}")
     syms = {f.key for f in symbol_facts("# head\nlxh_a\n\nmemset  # libc\n", "HOST_ABI")}
     ok(syms == {"sym lxh_a", "sym memset"}, f"symbol list: {syms}")
-    host = 'fn other(n: &[u8]) { match n { b"lx_t" => t as extern "C" fn() as usize as u64 } }\n' \
+    host = 'pub const HOST_ABI_VERSION: u32 = 7;\n' \
+           'fn other(n: &[u8]) { match n { b"lx_t" => t as extern "C" fn() as usize as u64 } }\n' \
            'fn host_abi(n: &[u8]) -> Option<u64> { Some(match n {\n' \
            '  b"lxh_a" => lxh_a as extern "C" fn(usize) -> *mut u8 as usize as u64,\n' \
            '  b"memset" => memset as unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8 as usize as u64,\n' \
            '  _ => return None, }) }\n'
     sigs = {f.key: f.value for f in lx_host_facts(host, "main.rs")}
-    ok(sigs == {"sig lxh_a": 'extern "C" fn(usize)->*mut u8', "sig memset": 'unsafe extern "C" fn(*mut u8,i32,usize)->*mut u8'},
+    ok(sigs == {"const HOST_ABI_VERSION": "u32=7", "sig lxh_a": 'extern "C" fn(usize)->*mut u8',
+                "sig memset": 'unsafe extern "C" fn(*mut u8,i32,usize)->*mut u8'},
        f"the host_abi resolver's arms only: {sigs}")
 
     ex = flat(extract(Tree(REPO)))
@@ -858,6 +865,7 @@ def self_test():
     lx = ex.get("lx_host", {})
     ok({k[4:] for k in lx if k.startswith("sym ")} == {k[4:] for k in lx if k.startswith("sig ")} != set(),
        "every HOST_ABI symbol has its signature in lxsrv's resolver")
+    ok(re.fullmatch(r"u32=\d+", lx.get("const HOST_ABI_VERSION", "")), "the real lx host ABI has its HOST_ABI_VERSION")
 
     status = {n: "report" for n in SURFACE_NAMES}
     status["rpc"] = "frozen"
@@ -935,6 +943,7 @@ def self_test():
         "ext_api": ("const API_LEVEL", {"const API_LEVEL": "u16=5", "field Provider.stop": "#2 fn()"}),
         "hyp": ("const hyp::ABI_VERSION", {"const hyp::ABI_VERSION": "u64=1", "const hyp::CALL_PIN": "u64=CALL_BASE+6"}),
         "audit": ("const CONTRACT_VERSION", {"const CONTRACT_VERSION": "u32=1", "variant Step::Empty": "#1"}),
+        "lx_host": ("const HOST_ABI_VERSION", {"const HOST_ABI_VERSION": "u32=1", "sig lxh_a": 'extern "C" fn()'}),
     }
     for surf, (vk, facts) in third.items():
         fact = next(k for k in facts if k != vk)
@@ -947,11 +956,8 @@ def self_test():
         bumped_abi = {surf: dict(moved[surf], **{vk: facts[vk]}), "syscall": {"const ABI_VERSION": "u32=99"}}
         ok(next(d[5] for d in compare(old, bumped_abi, st_tp, [surf])) == [fact],
            f"canary: the syscall ABI_VERSION covered {surf}'s drift")
-    lxo = {"lx_host": {"sym lxh_a": "export", "sig lxh_a": 'extern "C" fn()'}}
-    lxn = {"lx_host": {"sym lxh_a": "export", "sig lxh_a": 'extern "C" fn(u8)'}}
-    ok(next(d[5] for d in compare(lxo, lxn, st_tp, ["lx_host"])) == ["sig lxh_a"],
-       "canary: a changed host ABI signature passed")
-    lxn = {"lx_host": dict(lxo["lx_host"], **{"sym lxh_b": "export"})}
+    lxo = {"lx_host": {"const HOST_ABI_VERSION": "u32=1", "sym lxh_a": "export", "sig lxh_a": 'extern "C" fn()'}}
+    lxn = {"lx_host": dict(lxo["lx_host"], **{"sym lxh_b": "export", "sig lxh_b": 'extern "C" fn()'})}
     ok(not next(d[5] for d in compare(lxo, lxn, st_tp, ["lx_host"])), "a new host ABI symbol is additive")
     if not ex.get("audit"):
         buf = io.StringIO()
