@@ -93,7 +93,7 @@ ROLES = {
         "host_paths_lint.py", "lx_license_lint.py", "lx_limits.py", "lx_limits.tsv", "out_dir_lint.py", "req_trace.py", "size_budget.py", "size_budget.tsv", "public_docs_lint.py", "public_docs_lint.tsv", "safety_core_trace.py", "safety_core.tsv", "safety_core_reviews.tsv", "host_cfg_features.py", "native_not_unix.py", "native_not_unix.tsv",
         "spdx_headers.py", "stack_chain.py", "stack_frames.py", "stack_scrub_check.py", "tcb_check.sh", "third_party_versions.py", "tools_layout.py", "comment_ratio.py", "comment_ratio.tsv", "test_names.py", "test_names.tsv", "domain_scope.tsv", "domain_scope_lint.py",
         "trap_lint.py", "unsafe_budget.py", "unsafe_budget.tsv", "user_entry_lint.py", "user_stacks.py",
-        "x86_64_simd_free_check.sh",
+        "x86_64_direct_calls_check.sh", "x86_64_simd_free_check.sh",
     ],
     "image": [
         "azpkg.py", "azpkg_licences.txt", "blklog_crash_image.py", "boot.cmd", "check_board_disk.py",
