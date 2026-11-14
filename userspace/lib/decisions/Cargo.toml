@@ -8,8 +8,9 @@ description = "The Decisions object: the typed interface (L13 IDL) to the kernel
 
 [dependencies]
 azos_idl = { path = "../../../crates/core/idl" }
-# The record, the filter and the chain printer: the kernel's own definitions.
-azos_decision = { path = "../../../crates/core/decision" }
+# The record, the filter and the chain printer: the kernel's own definitions;
+# `security`: which rules the sealed log carries (`security_class_of`).
+azos_decision = { path = "../../../crates/core/decision", features = ["security"] }
 # The sealed security log's records (`sealed`): their kinds and decoders.
 azos_seclog = { path = "../../../crates/core/seclog", default-features = false }
 

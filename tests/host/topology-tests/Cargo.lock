@@ -86,6 +86,7 @@ dependencies = [
  "azos_common",
  "azos_limits",
  "azos_records",
+ "azos_seclog",
 ]
 
 [[package]]
