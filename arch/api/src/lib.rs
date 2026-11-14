@@ -144,6 +144,14 @@ pub trait Cpu: Send + Sync {
     /// The counter's epoch is reset-time and comparing readings across a
     /// reboot is meaningless.
     fn now_ticks(&self) -> u64;
+    /// [`Self::now_ticks`], inlined into the caller: for a reader that cannot
+    /// take a call on its path (the tracer's `record`). Every other caller
+    /// takes `now_ticks`, which an ISA whose clock read is longer than one
+    /// instruction keeps out of line rather than copy it into every call site.
+    #[inline(always)]
+    fn now_ticks_inline(&self) -> u64 {
+        self.now_ticks()
+    }
     /// Does `now_ticks` run at the rate `TIMER_FREQ` names? False only while
     /// the x86_64 TSC is read before its calibration: those stamps run fast.
     fn clock_calibrated(&self) -> bool {

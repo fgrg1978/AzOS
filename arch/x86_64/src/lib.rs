@@ -160,9 +160,15 @@ impl Cpu for X86_64 {
     }
     /// Invariant TSC (`rdtsc`, `CPUID.80000007H:EDX[8]`), frequency from
     /// `CPUID.15H` or calibrated against the HPET/PIT.
-    #[inline]
+    ///
+    /// Out of line, unlike the twins' single `rdtime` / `mrs`: the scaled read
+    /// is some 80 bytes and has about 300 callers.
     fn now_ticks(&self) -> u64 {
         on_x86!(timer::now_ticks(), "x86_64: now_ticks: invariant TSC via rdtsc")
+    }
+    #[inline(always)]
+    fn now_ticks_inline(&self) -> u64 {
+        on_x86!(timer::now_ticks(), "x86_64: now_ticks_inline: invariant TSC via rdtsc")
     }
     #[inline]
     fn clock_calibrated(&self) -> bool {

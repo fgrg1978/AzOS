@@ -243,14 +243,15 @@ mod isa {
         ARCH.hart_id()
     }
     /// The core cycle counter (`Pmu::cycles`), or the TSC scaled to the
-    /// `TIMER_FREQ` the region publishes and the vDSO reads (`Cpu::now_ticks`):
-    /// a raw TSC is not the timebase a reader converts with.
+    /// `TIMER_FREQ` the region publishes and the vDSO reads
+    /// (`Cpu::now_ticks_inline`): a raw TSC is not the timebase a reader
+    /// converts with.
     #[inline(always)]
     pub fn ts() -> u64 {
         if super::TS_IS_CYCLES {
             ARCH.cycles()
         } else {
-            ARCH.now_ticks()
+            ARCH.now_ticks_inline()
         }
     }
     /// See the riscv64 twin.
