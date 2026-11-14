@@ -36,4 +36,4 @@ src	crates/core/stdrt/src/fs.rs	o_flags	1
 src	crates/core/stdrt/src/fspure.rs	o_flags	10
 src	crates/core/stdrt/src/net.rs	af_sock	3
 src	crates/core/stdrt/src/netpure.rs	af_sock	8
-isize	libsys	97
+isize	libsys	99
