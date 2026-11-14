@@ -84,9 +84,14 @@ pub mod vdso;
 /// first with the native result codes, which before it shared Linux's errno
 /// numbers. Version 5 makes sockets native: `DOMAIN_SOCKET` takes a kind and
 /// a bind address, every socket op one `net::SockAddr`, `NODE_CONNECT` a
-/// deadline, and `SYS_ALERT` refuses a fifth word other than 0. It versions
-/// the syscall surface; the result codes are versioned
-/// by `error::STATUS_VERSION` alone. Three places read it, and a mismatch is
+/// deadline. Version 6 is the typed native surface as one: `SYS_STOP` (was
+/// `SYS_ALERT`) takes a `ushell::StopReason` and refuses a fifth word other
+/// than 0, `DOMAIN_WAIT` answers an `exit_note::ExitNote`, `SpawnReq` 4 lends
+/// by role, the file and memory calls take `fs::OpenFlags`, `mem::Prot` and
+/// `mem::MapFlags` and answer an `fs::Stat`, and `SYS_THREAD_CREATE` answers
+/// the `Cap<Thread>` that `SYS_IPC_REPLY_DELEGATE` takes. It versions the
+/// syscall surface; the result codes are versioned by
+/// `error::STATUS_VERSION` alone. Three places read it, and a mismatch is
 /// refused at each:
 ///
 ///  * **The loader.** `libsys` carries an ELF note (`.note.azos.abi`, name
@@ -98,7 +103,7 @@ pub mod vdso;
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` compares it with
 ///    the version the program was built against.
 ///  * **`RobotInfo`.** The firmware version in `types::RobotInfo`.
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 /// The note type of the `.note.azos.abi` ELF note (name `AZOS`).
 pub const ABI_NOTE_TYPE: u32 = 1;

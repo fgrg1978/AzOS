@@ -2,27 +2,17 @@
 
 Changes to the ABI crate (`crates/core/abi`), in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged
-releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 5. The tree-wide
+releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 6 and
+`IO_RING_VERSION` (`crates/core/abi/src/io_ring.rs`) is 4. The tree-wide
 changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
 
-### Changed
-
-- `ushell`: `SpawnReq` is version 4 (`SPAWN_REQ_VERSION`): a lend-list entry
-  (`Move`) names the `Role` the child reads the handle by (`In`, `Out`,
-  `Log`, `Console`, `Grant(n)`; words `ROLE_*`) and the `Shape` of what flows
-  through it (`Bytes`, `Records`), never a child descriptor number; the
-  console is lent as `Role::Console` with no handle (`Move::console()`), and
-  `MOVE_CONSOLE`, `MOVE_KIND_FD` and `child_fd` are gone (`MOVE_KIND_HANDLE`
-  is the handle kind). A role named twice is malformed. The `StartupBlock` is
-  version 2 (magic `KSB2`): `roles: [RoleEntry; 8]` (`role`, `shape`,
-  `handle`) replaces the fd list, found by word (`role_entry`, never by slot;
-  `role_set`); `StartupFd` and `FD_*` are gone. Sizes and offsets are
-  unchanged (184 and 120 bytes). `Role::linux_fd`/`from_linux_fd` is the
-  Linux personality's numbering, the one place a role is a number.
-
 ### Added
+
+- `cap`: `CapKind::Thread` (9) and `ty::THREAD` (class 0): a thread of the
+  holder's process, named by its handle and by no number. `call_error::ThreadError`
+  (`Refused`, `Again`) is what `SYS_THREAD_CREATE` answers.
 
 - `net`: `SocketKind` (the transport in the low byte, the `V6` flag, the
   `REUSE_PORT` bit reserved and refused with `Unsupported`, every other bit
@@ -72,6 +62,35 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Changed
 
+- `ABI_VERSION` 6, `IO_RING_VERSION` 4, for the native typed stack as one
+  surface. Every number between 3 and 6 was taken by a front branch that held
+  part of it (4: the native status numbers, and the stacks built on them; 5:
+  native sockets), and each of those shapes differs from this one: a program
+  built on any of them reads `SYS_STOP`'s `a2`, `DOMAIN_WAIT`'s word, the
+  spawn's lend list, the open, protection, map and stat words, or
+  `SYS_THREAD_CREATE`'s answer and `SYS_IPC_REPLY_DELEGATE`'s target
+  differently. The loader, the vDSO check and package admission compare the
+  version for equality, so 6 refuses every one of them. The io_ring layout is
+  the one native sockets numbered 4 (`OP_NET_CONNECT`, `OP_NET_ACCEPT`,
+  `CQE_F_HANDLE`); nothing after it moved the page, so it stays 4.
+- `SYS_THREAD_CREATE` answers the new thread's `Cap<Thread>` (`WRITE`, minted
+  before the thread runs; `TableFull` and no thread when the table is full)
+  instead of its task id, and `SYS_IPC_REPLY_DELEGATE` takes that handle:
+  `CapStale` for a word that is no live Thread handle of the caller (a task id
+  is not one), `CapKind`, `CapPerms` without `WRITE`, `PeerDied` when the
+  thread ended during the move. The Linux personality makes its own thread ids.
+- `ushell`: `SpawnReq` is version 4 (`SPAWN_REQ_VERSION`): a lend-list entry
+  (`Move`) names the `Role` the child reads the handle by (`In`, `Out`,
+  `Log`, `Console`, `Grant(n)`; words `ROLE_*`) and the `Shape` of what flows
+  through it (`Bytes`, `Records`), never a child descriptor number; the
+  console is lent as `Role::Console` with no handle (`Move::console()`), and
+  `MOVE_CONSOLE`, `MOVE_KIND_FD` and `child_fd` are gone (`MOVE_KIND_HANDLE`
+  is the handle kind). A role named twice is malformed. The `StartupBlock` is
+  version 2 (magic `KSB2`): `roles: [RoleEntry; 8]` (`role`, `shape`,
+  `handle`) replaces the fd list, found by word (`role_entry`, never by slot;
+  `role_set`); `StartupFd` and `FD_*` are gone. Sizes and offsets are
+  unchanged (184 and 120 bytes). `Role::linux_fd`/`from_linux_fd` is the
+  Linux personality's numbering, the one place a role is a number.
 - `ABI_VERSION` 5: `DOMAIN_SOCKET` takes a `SocketKind` and an optional bind
   address instead of a domain, a type and a protocol; `NODE_BIND`,
   `NODE_CONNECT`, `NODE_SENDTO` and `NODE_RECVFROM` read and write a

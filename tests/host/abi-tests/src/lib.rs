@@ -746,7 +746,7 @@ mod abi_version_tests {
 
     #[test]
     fn abi_version_is_v5() {
-        assert_eq!(ABI_VERSION, 5);
+        assert_eq!(ABI_VERSION, 6);
     }
 
     /// The vDSO word sits after the layout version, 4-aligned, inside the
