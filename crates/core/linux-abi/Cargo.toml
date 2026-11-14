@@ -41,6 +41,9 @@ socket-proto-ignored-canary = []
 # Gate canary: a `sockaddr_in6` with flow information is taken (the flow
 # information dropped); `socket_kinds` fails.
 sockaddr-flowinfo-ignored-canary = []
+# Gate canary: every thread is answered as the first (`gettid` is the process id);
+# `a_thread_is_named_by_the_stack_it_runs_on` fails.
+gettid-is-pid-canary = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

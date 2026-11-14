@@ -555,6 +555,9 @@ pub mod robust;
 /// `readv`/`writev` as one transfer each: the iovec walk.
 pub mod iov;
 
+/// Linux thread ids, the personality's own (the native ABI numbers no thread).
+pub mod tid;
+
 /// The x86-64 face of the ring-3 runtime: its call numbers, argument
 /// registers and the result layouts that differ from the asm-generic ones.
 pub mod x86_64;

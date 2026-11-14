@@ -63,7 +63,9 @@
 //! CLONE_THREAD` is `SYS_THREAD_CREATE`: the new thread starts in the image's
 //! trampoline, which stores its id at `ptid`/`ctid` (`CLONE_PARENT_SETTID`,
 //! `CLONE_CHILD_SETTID`) and resumes a copy of the creator's registers with a
-//! 0 result on the new stack; `CLONE_CHILD_CLEARTID` is the native `ctid`
+//! 0 result on the new stack. The id is the runtime's (`azos_linux_abi::tid`:
+//! the native ABI gives a thread a handle, never a number), and `gettid`
+//! names a thread by the stack its call is made on; `CLONE_CHILD_CLEARTID` is the native `ctid`
 //! (cleared and woken when the thread ends) and `set_tid_address` is
 //! `DOMAIN_SET_CLEAR_TID`. `exit` ends the calling thread (`SYS_THREAD_EXIT`)
 //! unless it is the last, `exit_group` the process. The runtime's state is
@@ -87,7 +89,7 @@
 #![no_std]
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use azos_abi::foreign::{ForeignFrame, REG_NUMBER, REG_RESULT, REG_SP};
 use azos_abi::time::{ClockError, ClockId};
@@ -114,7 +116,7 @@ macro_rules! runtime_native {
 
 /// The native calls the runtime makes for itself, whatever the Linux program
 /// asks: it registers its trap entry and resumes the program, copies the
-/// process for a `fork`, learns its own thread id, finds its console capability, and reads the clock when the vDSO has no counter. A Linux
+/// process for a `fork`, learns its process id, finds its console capability, and reads the clock when the vDSO has no counter. A Linux
 /// image's seccomp profile lists these beside the native numbers its Linux
 /// calls reach (`azos_linux_abi::native_reach`).
 ///
@@ -226,7 +228,7 @@ pub const POLL_TICK_NS: u64 = 1_000_000;
 /// error is the native negative code (`azos_linux_abi::errno_from_native` maps
 /// it to a Linux errno).
 pub trait Native {
-    /// The calling thread's id (`SYS_GETPID`).
+    /// The process's id (`SYS_GETPID`, from any of its threads): its Linux pid.
     fn getpid(&self) -> i64;
     /// Monotonic nanoseconds (the vDSO, no system call).
     fn now_ns(&self) -> u64;
@@ -304,10 +306,12 @@ pub trait Native {
     fn futex_unlock_pi(&self, addr: u64) -> i64;
     /// `SYS_THREAD_CREATE` for a Linux thread: it resumes `start` (the
     /// creator's registers, result 0, stack pointer `newsp`) with the thread
-    /// pointer `tls`, after storing its own id at every non-zero address in
-    /// `settid`; `clear_tid` is the word its end clears and wakes (0: none).
-    /// The thread's id, or a negative native code.
-    fn thread_create(&self, start: &ForeignFrame, newsp: u64, clear_tid: u64, tls: u64, settid: [u64; 2]) -> i64;
+    /// pointer `tls`, after storing `tid` (its Linux id, the runtime's) at
+    /// every non-zero address in `settid`; `clear_tid` is the word its end
+    /// clears and wakes (0: none). The new thread's native handle (positive),
+    /// which the runtime keeps and closes when the thread ends, or a negative
+    /// native code.
+    fn thread_create(&self, start: &ForeignFrame, newsp: u64, clear_tid: u64, tls: u64, tid: i32, settid: [u64; 2]) -> i64;
     /// `SYS_THREAD_EXIT`: end the calling thread only.
     fn thread_exit(&self, code: i32) -> !;
     /// `DOMAIN_SET_CLEAR_TID`: the word the calling thread's end clears and wakes.
@@ -448,8 +452,9 @@ struct State {
     reported: u8,
     /// The thread-id word `set_tid_address` was given.
     tid_addr: u64,
-    /// The ids of the threads `clone` made and that still run (0: free).
-    threads: [u32; THREADS],
+    /// The threads `clone` made and that still run: their Linux ids, stacks
+    /// and native handles.
+    threads: lx::tid::ThreadIds<THREADS>,
     /// Children forked and not yet reaped (0: free).
     children: [u32; CHILDREN],
     /// The program break (0 until the program first asks): what `brk` answers.
@@ -480,7 +485,7 @@ const STATE_INIT: State = State {
     exe_len: 0,
     reported: 0,
     tid_addr: 0,
-    threads: [0; THREADS],
+    threads: lx::tid::ThreadIds::new(),
     children: [0; CHILDREN],
     brk_cur: 0,
     brk_end: 0,
@@ -516,13 +521,16 @@ pub struct Runtime<N: Native> {
     live: AtomicU32,
     /// A `clone` made a thread: `gettid` is then the calling thread's id.
     threaded: AtomicBool,
+    /// The top of the first thread's stack ([`Runtime::init`]): what tells
+    /// its calls from a thread's (`lx::tid`).
+    first_top: AtomicU64,
 }
 
 impl<N: Native> Runtime<N> {
     /// A runtime with the process's initial state: the console on
     /// descriptors 0, 1 and 2, working directory `/`.
     pub const fn new(native: N) -> Self {
-        Self { native, st: Lock::new(STATE_INIT), pid: AtomicI64::new(0), ppid: AtomicI64::new(1), live: AtomicU32::new(1), threaded: AtomicBool::new(false) }
+        Self { native, st: Lock::new(STATE_INIT), pid: AtomicI64::new(0), ppid: AtomicI64::new(1), live: AtomicU32::new(1), threaded: AtomicBool::new(false), first_top: AtomicU64::new(u64::MAX) }
     }
 
     /// Run `f` on the process's state, yielding through the native call while
@@ -539,9 +547,12 @@ impl<N: Native> Runtime<N> {
     /// Set the process up: its descriptors and working directory from the
     /// startup block the spawn gave it (`startup`), or, for a spawn that
     /// gave none (`SYS_SPAWN_EX` without a request), the console on 0..=2 and `/`;
-    /// and the image's path (what `/proc/self/exe` names).
-    pub fn init(&self, exe: &[u8], startup: Option<&Startup>) {
+    /// and the image's path (what `/proc/self/exe` names). `stack_top` is the
+    /// program's initial stack pointer: the first thread's calls are made
+    /// below it.
+    pub fn init(&self, exe: &[u8], startup: Option<&Startup>, stack_top: u64) {
         self.pid.store(self.native.getpid(), Ordering::Relaxed);
+        self.first_top.store(stack_top, Ordering::Relaxed);
         self.live.store(1, Ordering::Relaxed);
         self.threaded.store(false, Ordering::Relaxed);
         self.locked(|s| {
@@ -597,10 +608,11 @@ impl<N: Native> Runtime<N> {
             return;
         }
         let a = |i: usize| f.gpr[REG_RESULT + i];
+        let sp = f.gpr[REG_SP];
         let r = if num == nr::CLONE && is_thread_clone(a(0), a(1)) {
             self.sys_clone_thread(f, (REG_RESULT, REG_SP), a(0), a(1), a(2), a(3), a(4))
         } else {
-            self.call(num, a(0), a(1), a(2), a(3), a(4), a(5))
+            self.call(sp, num, a(0), a(1), a(2), a(3), a(4), a(5))
         };
         f.gpr[REG_RESULT] = r as u64;
         self.deliver(f);
@@ -618,6 +630,7 @@ impl<N: Native> Runtime<N> {
         use lx::x86_64::{self as x86, Post};
         let num = f.gpr[x86::REG_NUMBER];
         let args = x86::REG_ARGS.map(|r| f.gpr[r]);
+        let sp = f.gpr[X86_RSP];
         let r = match x86::translate(num, args) {
             None => self.unanswered(num),
             Some(c) => {
@@ -626,7 +639,7 @@ impl<N: Native> Runtime<N> {
                     Post::None if c.num == nr::CLONE && is_thread_clone(a[0], a[1]) => {
                         self.sys_clone_thread(f, (x86::REG_RESULT, X86_RSP), a[0], a[1], a[2], a[3], a[4])
                     }
-                    Post::None => self.call(c.num, a[0], a[1], a[2], a[3], a[4], a[5]),
+                    Post::None => self.call(sp, c.num, a[0], a[1], a[2], a[3], a[4], a[5]),
                     Post::PollMs(ms) => {
                         let wait = if (ms as i32) < 0 {
                             None
@@ -639,11 +652,11 @@ impl<N: Native> Runtime<N> {
                     Post::Uname(buf) => put_user(buf, &x86::utsname_bytes(b"azos")),
                     Post::ArchPrctl => self.sys_arch_prctl(f, a[0], a[1]),
                     Post::DupSame(fd) => {
-                        let r = self.call(c.num, a[0], a[1], a[2], a[3], a[4], a[5]);
+                        let r = self.call(sp, c.num, a[0], a[1], a[2], a[3], a[4], a[5]);
                         if r < 0 { r } else { fd as i64 }
                     }
                     Post::Stat(buf) => {
-                        let r = self.call(c.num, a[0], a[1], a[2], a[3], a[4], a[5]);
+                        let r = self.call(sp, c.num, a[0], a[1], a[2], a[3], a[4], a[5]);
                         if r < 0 {
                             r
                         } else {
@@ -684,16 +697,16 @@ impl<N: Native> Runtime<N> {
         }
     }
 
+    /// The Linux call `num` made on the stack at `sp` (which names the thread).
     #[allow(clippy::too_many_arguments)]
-    fn call(&self, num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    fn call(&self, sp: u64, num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
         match num {
-            // A process is a thread group of one here; its id is the thread's.
             nr::GETPID => self.pid.load(Ordering::Relaxed),
-            nr::GETTID => self.tid(),
+            nr::GETTID => self.tid(sp),
             nr::SET_TID_ADDRESS if !cfg!(feature = "canary-no-threads") => {
                 self.locked(|s| s.tid_addr = a0);
                 let r = self.native.set_clear_tid(a0);
-                if r < 0 { lx::errno_from_native(r, le::EINVAL) } else { self.tid() }
+                if r < 0 { lx::errno_from_native(r, le::EINVAL) } else { self.tid(sp) }
             }
             nr::SET_TID_ADDRESS => {
                 self.locked(|s| s.tid_addr = a0);
@@ -717,7 +730,7 @@ impl<N: Native> Runtime<N> {
             nr::IOCTL => self.sys_ioctl(a0, a1, a2),
             nr::GETCWD => self.sys_getcwd(a0, a1),
             nr::CHDIR => self.sys_chdir(a0),
-            nr::EXIT if !cfg!(feature = "canary-no-threads") => self.sys_exit(a0),
+            nr::EXIT if !cfg!(feature = "canary-no-threads") => self.sys_exit(sp, a0),
             nr::EXIT | nr::EXIT_GROUP => self.native.exit((a0 & 0xff) as i32),
             nr::EXECVE if !cfg!(feature = "canary-no-execve") => self.sys_execve(a0, a1, a2),
             nr::CLONE => self.sys_clone(a0, a1),
@@ -821,7 +834,7 @@ impl<N: Native> Runtime<N> {
             self.threaded.store(false, Ordering::Relaxed);
             self.locked(|s| {
                 s.children = [0; CHILDREN];
-                s.threads = [0; THREADS];
+                s.threads.clear();
             });
             return 0;
         }
@@ -838,26 +851,31 @@ impl<N: Native> Runtime<N> {
         r
     }
 
-    /// The calling thread's id: the process's until a `clone` made a thread.
-    fn tid(&self) -> i64 {
-        if self.threaded.load(Ordering::Relaxed) {
-            self.native.getpid()
-        } else {
-            self.pid.load(Ordering::Relaxed)
-        }
+    /// The process's id, as a Linux id.
+    fn pid32(&self) -> i32 {
+        self.pid.load(Ordering::Relaxed) as i32
     }
 
-    /// `exit`: the calling thread only. The last thread ends the process
-    /// with its code.
-    fn sys_exit(&self, code: u64) -> i64 {
+    /// The id of the thread whose call was made on the stack at `sp`: the
+    /// process's until a `clone` made a thread (`lx::tid`).
+    fn tid(&self, sp: u64) -> i64 {
+        if !self.threaded.load(Ordering::Relaxed) {
+            return self.pid.load(Ordering::Relaxed);
+        }
+        let first = self.first_top.load(Ordering::Relaxed);
+        i64::from(self.locked(|s| s.threads.of_sp(self.pid32(), first, sp)))
+    }
+
+    /// `exit`: the calling thread only (the one on the stack at `sp`): its id
+    /// is free again and its native handle closed. The last thread ends the
+    /// process with its code.
+    fn sys_exit(&self, sp: u64, code: u64) -> i64 {
         let code = (code & 0xff) as i32;
         if self.live.fetch_sub(1, Ordering::AcqRel) > 1 {
-            let me = self.native.getpid() as u32;
-            self.locked(|s| {
-                if let Some(t) = s.threads.iter_mut().find(|t| **t == me) {
-                    *t = 0;
-                }
-            });
+            let me = self.tid(sp) as i32;
+            if let Some(h) = self.locked(|s| s.threads.remove(self.pid32(), me)).filter(|&h| h != 0) {
+                let _ = self.native.handle_close(h);
+            }
             self.native.thread_exit(code)
         }
         self.native.exit(code)
@@ -890,19 +908,18 @@ impl<N: Native> Runtime<N> {
             if flags & CLONE_PARENT_SETTID != 0 { ptid } else { 0 },
             if flags & CLONE_CHILD_SETTID != 0 { ctid } else { 0 },
         ];
+        let pid = self.pid32();
+        let Some(tid) = self.locked(|s| s.threads.add(pid, newsp)) else { return neg(le::EAGAIN) };
         self.threaded.store(true, Ordering::Relaxed);
         self.live.fetch_add(1, Ordering::AcqRel);
-        let r = self.native.thread_create(&start, newsp, clear, tp, settid);
-        if r < 0 {
+        let r = self.native.thread_create(&start, newsp, clear, tp, tid, settid);
+        if r <= 0 {
             self.live.fetch_sub(1, Ordering::AcqRel);
+            self.locked(|s| s.threads.remove(pid, tid));
             return neg(le::EAGAIN);
         }
-        self.locked(|s| {
-            if let Some(t) = s.threads.iter_mut().find(|t| **t == 0) {
-                *t = r as u32;
-            }
-        });
-        r
+        self.locked(|s| s.threads.set_handle(pid, tid, r as u32));
+        i64::from(tid)
     }
 
     /// `execve(path, argv, envp)`: the image is started over `SYS_SPAWN_EX`
@@ -1974,7 +1991,7 @@ impl<N: Native> Runtime<N> {
         }
         let own_thread = tgid as i64 == self.pid.load(Ordering::Relaxed)
             && tid != 0
-            && self.locked(|s| s.threads.contains(&(tid as u32)));
+            && self.locked(|s| s.threads.contains(self.pid32(), tid as i32));
         if tgid != tid && !own_thread {
             return neg(le::ESRCH);
         }

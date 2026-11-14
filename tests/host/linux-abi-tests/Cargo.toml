@@ -26,6 +26,7 @@ role-index-as-fd-canary = ["azos_abi/role-index-as-fd-canary"]
 append-maps-to-truncate-canary = ["azos_linux_abi/append-maps-to-truncate-canary"]
 socket-proto-ignored-canary = ["azos_linux_abi/socket-proto-ignored-canary"]
 sockaddr-flowinfo-ignored-canary = ["azos_linux_abi/sockaddr-flowinfo-ignored-canary"]
+gettid-is-pid-canary = ["azos_linux_abi/gettid-is-pid-canary"]
 
 [profile.release]
 overflow-checks = true

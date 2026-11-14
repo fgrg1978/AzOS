@@ -125,7 +125,7 @@ syscalls! {
     GETEUID = 175, "geteuid", Needed, [], [], "";
     GETGID = 176, "getgid", Needed, [], [], "";
     GETEGID = 177, "getegid", Needed, [], [], "";
-    GETTID = 178, "gettid", Needed, [], [], "";
+    GETTID = 178, "gettid", Needed, [], [], "The id the personality gave the thread (`tid`): the native ABI numbers no thread.";
     BRK = 214, "brk", Needed, [SYS_INVOKE], ["arm:BRK"], "Personality-only: no native entry point moves the break; the native handler is reached through `SYS_INVOKE`.";
     MUNMAP = 215, "munmap", Needed, [SYS_MO_UNMAP], ["arm:MUNMAP"], "";
     CLONE = 220, "clone", Deferred, [SYS_FOREIGN_FORK, SYS_CAP_CLOSE, SYS_THREAD_CREATE], ["sys_clone", "clone_thread"], "Fork shape: a copy-on-write child reseeded from its row, counted against the row's `instances`; or a thread sharing the process's space, capabilities and descriptors.";

@@ -1857,3 +1857,43 @@ mod startup_fds {
         assert!(fds_from_roles(&[RoleEntry::default(); STARTUP_ROLES], 0).iter().all(|f| *f == FdSource::Closed));
     }
 }
+
+#[cfg(test)]
+mod thread_ids {
+    /// **`gettid` names the thread the call came from, by the stack it runs
+    /// on:** the first thread is the process id; a thread `clone` made is a
+    /// number of the personality's (the native ABI gives it none), unique
+    /// among the live threads, freed with the thread and given again.
+    ///
+    /// **Canary** `gettid-is-pid-canary`: every thread is answered as the
+    /// first, and the per-thread asserts fail.
+    #[test]
+    fn a_thread_is_named_by_the_stack_it_runs_on() {
+        use azos_linux_abi::tid::ThreadIds;
+        const PID: i32 = 40;
+        let first_top = 0x7fff_0000u64;
+        let mut t = ThreadIds::<4>::new();
+        assert_eq!(t.of_sp(PID, first_top, first_top - 0x200), PID, "only the first thread");
+        let a = t.add(PID, 0x4000_0000).expect("a slot");
+        let b = t.add(PID, 0x8000_0000).expect("a slot");
+        assert_eq!((a, b), (PID + 1, PID + 2));
+        assert_ne!(a, PID);
+        assert_eq!(t.of_sp(PID, first_top, 0x4000_0000 - 0x80), a, "on a's stack");
+        assert_eq!(t.of_sp(PID, first_top, 0x8000_0000 - 0x80), b, "on b's stack, above the first thread's");
+        assert_eq!(t.of_sp(PID, first_top, first_top - 0x80), PID, "the first thread, between the two");
+        assert_eq!(t.of_sp(PID, first_top, 0x9000_0000), PID, "above every stack: nobody's but the process's");
+        t.set_handle(PID, a, 0x2400_0007);
+        assert!(t.contains(PID, a) && t.contains(PID, b));
+        assert!(!t.contains(PID, PID) && !t.contains(PID, PID + 3), "the first thread and a free slot are not clone's");
+        assert_eq!(t.remove(PID, a), Some(0x2400_0007), "its handle, for the runtime to close");
+        assert_eq!(t.remove(PID, a), None, "once");
+        assert_eq!(t.of_sp(PID, first_top, 0x4000_0000 - 0x80), PID, "a's stack is no thread's now");
+        assert_eq!(t.add(PID, 0x5000_0000), Some(a), "the id is free again");
+        assert_eq!(t.add(PID, 0), None, "a thread has a stack");
+        assert_eq!(t.add(PID, 0x6000_0000), Some(PID + 3));
+        assert_eq!(t.add(PID, 0x6100_0000), Some(PID + 4));
+        assert_eq!(t.add(PID, 0x6200_0000), None, "full");
+        t.clear();
+        assert!(!t.contains(PID, b));
+    }
+}

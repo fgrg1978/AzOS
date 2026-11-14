@@ -11,7 +11,7 @@ mod tests {
     use azos_linux_abi::errno as le;
     use azos_linux_abi::nr;
     use azos_abi::cap::{CapHandle, ty, CapType};
-    use azos_abi::ushell::{StartupFd, FD_CONSOLE, FD_HANDLE, STARTUP_FDS};
+    use azos_abi::ushell::{Role, RoleEntry, STARTUP_ROLES};
     use azos_linux_rt::{ExecFd, Native, PipeReady, Runtime, SpawnImage, Startup, NAME_BYTES};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -63,9 +63,11 @@ mod tests {
         pi_unlocks: Vec<u64>,
         /// `mprotect` calls (addr, len, prot).
         protects: Vec<(u64, u64, u64)>,
-        /// `thread_create` calls: (newsp, clear_tid, tls, settid, result register, sp register).
-        threads: Vec<(u64, u64, u64, [u64; 2], u64, u64)>,
-        /// The next thread's id, and the code a thread's `thread_exit` ended with.
+        /// `thread_create` calls: (newsp, clear_tid, tls, settid, result register, sp register,
+        /// the Linux id the runtime gave).
+        threads: Vec<(u64, u64, u64, [u64; 2], u64, u64, i32)>,
+        /// The slot of the next thread's native handle (0: the create is refused),
+        /// and the code a thread's `thread_exit` ended with.
         next_thread: i64,
         thread_exited: Option<i32>,
         /// The word `set_clear_tid` named last.
@@ -358,15 +360,15 @@ mod tests {
         fn sigreturn_code(&self) -> u64 {
             0x7000
         }
-        fn thread_create(&self, start: &ForeignFrame, newsp: u64, clear_tid: u64, tls: u64, settid: [u64; 2]) -> i64 {
+        fn thread_create(&self, start: &ForeignFrame, newsp: u64, clear_tid: u64, tls: u64, tid: i32, settid: [u64; 2]) -> i64 {
             let mut m = self.0.borrow_mut();
             if m.next_thread == 0 {
                 return -(azos_abi::error::Status::Again as i64);
             }
-            let id = m.next_thread;
+            let slot = m.next_thread as u16;
             m.next_thread += 1;
-            m.threads.push((newsp, clear_tid, tls, settid, start.gpr[REG_RESULT], start.gpr[azos_abi::foreign::REG_SP]));
-            id
+            m.threads.push((newsp, clear_tid, tls, settid, start.gpr[REG_RESULT], start.gpr[azos_abi::foreign::REG_SP], tid));
+            i64::from(CapHandle::pack(ty::THREAD, 1, slot).as_raw())
         }
         fn thread_exit(&self, code: i32) -> ! {
             self.0.borrow_mut().thread_exited = Some(code);
@@ -420,7 +422,7 @@ mod tests {
     /// A process a spawn with no request started: the console, and `/`.
     fn rt() -> Runtime<Mock> {
         let r = Runtime::new(Mock(RefCell::new(model())));
-        r.init(b"/fat/HELLO.ELF", None);
+        r.init(b"/fat/HELLO.ELF", None, FIRST_TOP);
         r
     }
 
@@ -430,16 +432,25 @@ mod tests {
         CapHandle::pack(kind, 1, slot).as_raw()
     }
 
-    /// A process a `SYS_SPAWN_EX` request started: `fds` and `cwd` arrive in
-    /// the startup block.
-    fn rt_spawned(fds: &[StartupFd; STARTUP_FDS], cwd: &[u8]) -> Runtime<Mock> {
+    /// A process a `SYS_SPAWN_EX` request started: the lent `roles` and `cwd`
+    /// arrive in the startup block.
+    fn rt_spawned(roles: &[RoleEntry; STARTUP_ROLES], cwd: &[u8]) -> Runtime<Mock> {
         let r = Runtime::new(Mock(RefCell::new(model())));
-        r.init(b"/fat/HELLO.ELF", Some(&Startup { fds, cwd }));
+        r.init(b"/fat/HELLO.ELF", Some(&Startup { roles, flags: 0, cwd }), FIRST_TOP);
         r
     }
 
+    /// The top of the first thread's stack, as the loader left it.
+    const FIRST_TOP: u64 = 0x7fff_0000;
+
     fn call(r: &Runtime<Mock>, num: u64, a: [u64; 6]) -> i64 {
+        call_on(r, 0, num, a)
+    }
+
+    /// [`call`] made on the stack at `sp` (which names the calling thread).
+    fn call_on(r: &Runtime<Mock>, sp: u64, num: u64, a: [u64; 6]) -> i64 {
         let mut f = ForeignFrame::ZERO;
+        f.gpr[azos_abi::foreign::REG_SP] = sp;
         f.gpr[REG_NUMBER] = num;
         for (i, v) in a.iter().enumerate() {
             f.gpr[REG_RESULT + i] = *v;
@@ -463,11 +474,11 @@ mod tests {
         // `cat < in > out 2>&1`-shaped: 0 a pipe's read end, 1 and 2 one
         // file handle (aliased), 3.. closed.
         let (pipe_h, file_h) = (handle(ty::SHM, 5), handle(ty::FILE, 6));
-        let mut fds = [StartupFd::default(); STARTUP_FDS];
-        fds[0] = StartupFd { kind: FD_HANDLE, handle: pipe_h };
-        fds[1] = StartupFd { kind: FD_HANDLE, handle: file_h };
-        fds[2] = StartupFd { kind: FD_HANDLE, handle: file_h };
-        let r = rt_spawned(&fds, b"/fat");
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::In, pipe_h);
+        roles[1] = RoleEntry::new(Role::Out, file_h);
+        roles[2] = RoleEntry::new(Role::Log, file_h);
+        let r = rt_spawned(&roles, b"/fat");
         // The handles the kernel moved into the process: open in the model.
         r.native().0.borrow_mut().pipes.push(b"from the pipe".to_vec());
         r.native().0.borrow_mut().handles.insert(pipe_h, (Vec::new(), 0, Some(0)));
@@ -505,15 +516,17 @@ mod tests {
     }
 
     #[test]
-    fn a_request_may_leave_descriptors_closed_and_name_the_console() {
-        let mut fds = [StartupFd::default(); STARTUP_FDS];
-        fds[1] = StartupFd { kind: FD_CONSOLE, handle: 0 };
-        let r = rt_spawned(&fds, b"");
-        // 0 and 2 are closed (the request said so), 1 is the console; an
-        // empty working directory leaves `/`.
+    fn a_request_may_leave_descriptors_closed_and_lend_the_console() {
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::Console, 0);
+        let r = rt_spawned(&roles, b"");
+        // The console is lent: 1 and 2 write it; 0 is closed (no console
+        // input lent) and so is 3 (no grant); an empty working directory
+        // leaves `/`.
         assert_eq!(call(&r, nr::WRITE, [1, p(b"ok"), 2, 0, 0, 0]), 2);
-        assert_eq!(r.native().0.borrow().console, b"ok");
-        assert_eq!(call(&r, nr::WRITE, [2, p(b"no"), 2, 0, 0, 0]), -le::EBADF);
+        assert_eq!(call(&r, nr::WRITE, [2, p(b"!"), 1, 0, 0, 0]), 1);
+        assert_eq!(r.native().0.borrow().console, b"ok!");
+        assert_eq!(call(&r, nr::WRITE, [3, p(b"no"), 2, 0, 0, 0]), -le::EBADF);
         let mut buf = [0u8; 1];
         assert_eq!(call(&r, nr::READ, [0, buf.as_mut_ptr() as u64, 1, 0, 0, 0]), -le::EBADF);
         let mut cwd = [0u8; 4];
@@ -523,9 +536,9 @@ mod tests {
 
     #[test]
     fn a_working_directory_that_is_not_absolute_or_too_long_keeps_root() {
-        let fds = [StartupFd::default(); STARTUP_FDS];
+        let roles = [RoleEntry::default(); STARTUP_ROLES];
         for bad in [&b"fat"[..], &[b'/'; 200][..]] {
-            let r = rt_spawned(&fds, bad);
+            let r = rt_spawned(&roles, bad);
             let mut cwd = [0u8; 4];
             assert_eq!(call(&r, nr::GETCWD, [cwd.as_mut_ptr() as u64, 4, 0, 0, 0, 0]), 2);
         }
@@ -1095,10 +1108,12 @@ mod tests {
         let _ = r;
     }
 
+    /// A thread `clone` made is the personality's number (the process id plus
+    /// one plus its slot), never the native handle the create answered.
     #[test]
     fn clone_as_a_thread_is_a_native_thread_with_the_creators_frame() {
         let r = rt();
-        r.native().0.borrow_mut().next_thread = 43;
+        r.native().0.borrow_mut().next_thread = 9;
         let (mut ptid, mut ctid) = (0u32, 0u32);
         let (pp, cp) = (&mut ptid as *mut u32 as u64, &mut ctid as *mut u32 as u64);
         // asm-generic order: flags, newsp, ptid, tls, ctid.
@@ -1109,6 +1124,7 @@ mod tests {
             let t = m.threads[0];
             assert_eq!((t.0, t.1, t.2, t.3), (0x8000, cp, 0x5555, [pp, 0]), "stack, clear-tid word, tls, ids stored");
             assert_eq!((t.4, t.5), (0, 0x8000), "the thread resumes with result 0 on its stack");
+            assert_eq!(t.6, 43, "the id the thread stores at ptid is the one clone answers");
         }
         // Without CLONE_SETTLS it keeps the creator's thread pointer.
         let plain = MUSL_THREAD & !0x80000;
@@ -1122,28 +1138,33 @@ mod tests {
         assert_eq!(call(&r, nr::CLONE, [MUSL_THREAD, 0xa000, 0, 0, 0, 0]), -le::EAGAIN);
     }
 
+    /// `gettid` is the thread the call was made on, by its stack; a thread's
+    /// `exit` frees its id and closes its native handle.
     #[test]
     fn a_threaded_process_exits_by_thread_until_the_last_and_exit_group_ends_all() {
+        const ON_THREAD: u64 = 0x8000 - 0x100;
+        const ON_FIRST: u64 = FIRST_TOP - 0x100;
         let r = rt();
-        r.native().0.borrow_mut().next_thread = 43;
-        assert_eq!(call(&r, nr::CLONE, [MUSL_THREAD, 0x8000, 0, 0, 0, 0]), 43);
-        // gettid is the calling thread's native id; getpid stays the process's.
-        r.native().0.borrow_mut().pid = 43;
-        assert_eq!((call(&r, nr::GETPID, [0; 6]), call(&r, nr::GETTID, [0; 6])), (42, 43));
+        r.native().0.borrow_mut().next_thread = 9;
+        assert_eq!(call_on(&r, ON_FIRST, nr::CLONE, [MUSL_THREAD, 0x8000, 0, 0, 0, 0]), 43);
+        // gettid names the calling thread; getpid stays the process's.
+        assert_eq!((call_on(&r, ON_THREAD, nr::GETPID, [0; 6]), call_on(&r, ON_THREAD, nr::GETTID, [0; 6])), (42, 43));
+        assert_eq!(call_on(&r, ON_FIRST, nr::GETTID, [0; 6]), 42, "the first thread is the process");
         // tgkill of a sibling thread is the process's own signal; of a stranger, ESRCH.
         assert_eq!(call(&r, nr::TGKILL, [42, 43, 0, 0, 0, 0]), 0);
         assert_eq!(call(&r, nr::TGKILL, [42, 99, 0, 0, 0, 0]), -le::ESRCH);
-        // The thread's `exit` ends the thread only.
-        caught(&r, || call(&r, nr::EXIT, [3, 0, 0, 0, 0, 0]));
+        // The thread's `exit` ends the thread only, and lets its handle go.
+        caught(&r, || call_on(&r, ON_THREAD, nr::EXIT, [3, 0, 0, 0, 0, 0]));
         assert_eq!(r.native().0.borrow().thread_exited, Some(3));
         assert_eq!(r.native().0.borrow().exited, None);
+        assert_eq!(r.native().0.borrow().closed, vec![CapHandle::pack(ty::THREAD, 1, 9).as_raw()], "its handle");
         assert_eq!(call(&r, nr::TGKILL, [42, 43, 0, 0, 0, 0]), -le::ESRCH, "an ended thread is gone");
         // The last thread's `exit` ends the process.
-        caught(&r, || call(&r, nr::EXIT, [4, 0, 0, 0, 0, 0]));
+        caught(&r, || call_on(&r, ON_FIRST, nr::EXIT, [4, 0, 0, 0, 0, 0]));
         assert_eq!(r.native().0.borrow().exited, Some(4));
         // `exit_group` ends the process whatever runs.
         let r = rt();
-        r.native().0.borrow_mut().next_thread = 43;
+        r.native().0.borrow_mut().next_thread = 9;
         call(&r, nr::CLONE, [MUSL_THREAD, 0x8000, 0, 0, 0, 0]);
         caught(&r, || call(&r, nr::EXIT_GROUP, [5, 0, 0, 0, 0, 0]));
         assert_eq!((r.native().0.borrow().exited, r.native().0.borrow().thread_exited), (Some(5), None));
@@ -1381,7 +1402,7 @@ mod tests {
             r.native().0.borrow_mut().next_thread = 60;
             let (mut ptid, mut ctid) = (0u32, 0u32);
             let (pp, cp) = (&mut ptid as *mut u32 as u64, &mut ctid as *mut u32 as u64);
-            assert_eq!(xcall(&r, xnr::CLONE, [MUSL_THREAD, 0x1000, pp, cp, 0x5555, 0]), 60);
+            assert_eq!(xcall(&r, xnr::CLONE, [MUSL_THREAD, 0x1000, pp, cp, 0x5555, 0]), 43);
             let m = r.native().0.borrow();
             assert_eq!((m.threads[0].0, m.threads[0].1, m.threads[0].2, m.threads[0].3), (0x1000, cp, 0x5555, [pp, 0]));
         }

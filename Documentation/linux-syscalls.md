@@ -53,7 +53,7 @@ Class: `needed` is answered in full for what the measured binaries ask of it; `d
 | 175 | `geteuid` | needed | none |  |
 | 176 | `getgid` | needed | none |  |
 | 177 | `getegid` | needed | none |  |
-| 178 | `gettid` | needed | none |  |
+| 178 | `gettid` | needed | none | The id the personality gave the thread (`tid`): the native ABI numbers no thread. |
 | 214 | `brk` | needed | `SYS_INVOKE` | Personality-only: no native entry point moves the break; the native handler is reached through `SYS_INVOKE`. |
 | 215 | `munmap` | needed | `SYS_MO_UNMAP` |  |
 | 220 | `clone` | deferred | `SYS_FOREIGN_FORK`, `SYS_CAP_CLOSE`, `SYS_THREAD_CREATE` | Fork shape: a copy-on-write child reseeded from its row, counted against the row's `instances`; or a thread sharing the process's space, capabilities and descriptors. |

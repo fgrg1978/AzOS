@@ -207,7 +207,7 @@ impl Native for Sys {
     fn sigreturn_code(&self) -> u64 {
         lxrt_sigreturn as *const () as usize as u64
     }
-    fn thread_create(&self, start: &ForeignFrame, newsp: u64, clear_tid: u64, tls: u64, settid: [u64; 2]) -> i64 {
+    fn thread_create(&self, start: &ForeignFrame, newsp: u64, clear_tid: u64, tls: u64, tid: i32, settid: [u64; 2]) -> i64 {
         let size = core::mem::size_of::<ThreadStart>() as u64;
         if newsp < size + 256 {
             return azos_abi::error::Status::Invalid.to_syscall_ret();
@@ -217,7 +217,7 @@ impl Native for Sys {
         // only after the trampoline has resumed it.
         let at = (newsp - size) & !15;
         // SAFETY: the new thread's stack, which nothing runs on yet.
-        unsafe { core::ptr::write(at as *mut ThreadStart, ThreadStart { frame: *start, settid }) };
+        unsafe { core::ptr::write(at as *mut ThreadStart, ThreadStart { frame: *start, tid, settid }) };
         match sys::thread::create_with_tls(lxrt_thread_start, at as usize, at, clear_tid as *mut u32, tls) {
             Ok(t) => i64::from(t.into_raw()),
             Err(e) => -i64::from(e.code()),
@@ -425,6 +425,8 @@ mod successor {
 #[repr(C)]
 struct ThreadStart {
     frame: ForeignFrame,
+    /// The thread's Linux id (the runtime's, `azos_linux_abi::tid`).
+    tid: i32,
     settid: [u64; 2],
 }
 
@@ -435,11 +437,10 @@ extern "C" fn lxrt_thread_start(_zero: u64, _stack: u64, start: u64) -> ! {
     // SAFETY: `Sys::thread_create` wrote the block at `start` before the
     // thread could run.
     let st = unsafe { &*(start as *const ThreadStart) };
-    let tid = sys::domain::self_id().map_or(0, |t| t.raw() as i32);
     for a in st.settid {
         if a != 0 {
             // SAFETY: the 32-bit words the program named in its `clone`.
-            unsafe { core::ptr::write_volatile(a as *mut i32, tid) };
+            unsafe { core::ptr::write_volatile(a as *mut i32, st.tid) };
         }
     }
     // SAFETY: the frame is the creator's, copied.
@@ -626,7 +627,7 @@ unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
     let mut roles = block.as_ref().map_or([azos_abi::ushell::RoleEntry::default(); azos_abi::ushell::STARTUP_ROLES], |b| b.roles);
     sys::pipe::adopt_startup(&mut roles);
     let given = block.as_ref().map(|b| Startup { roles: &roles, flags: b.flags, cwd });
-    RT.init(&name[..n], given.as_ref());
+    RT.init(&name[..n], given.as_ref(), sp as u64);
     if sys::foreign_entry(lxrt_trap_entry as *const () as usize as u64) != 0 {
         sys::exit(126);
     }
