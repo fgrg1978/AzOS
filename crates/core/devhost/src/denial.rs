@@ -65,6 +65,14 @@ pub fn __clear_for_tests() {
     UNTYPED.clear_for_tests();
 }
 
+/// The durable bucket of a task's caller-paced records: its Domain's key (the
+/// threads of one process share one), the TID only when the task is gone.
+#[inline]
+pub fn durable_bucket(tid: u32) -> u32 {
+    let dom = azos_sched::idx_for_tid(tid).map_or(0, azos_sched::task_domain);
+    if dom != 0 { dom } else { tid }
+}
+
 /// [`recorded`], for a caller that does not report whether it was.
 pub fn note(tid: u32, kind: CapType, e: CapError) {
     let _ = recorded(tid, kind, e);

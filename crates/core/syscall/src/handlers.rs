@@ -12,8 +12,6 @@
 use azos_abi::cap::{ty, CapType};
 use azos_abi::fs::OpenFlags;
 use azos_abi::mem::{MapFlags, Prot};
-#[cfg(not(feature = "use-robot"))]
-use crate::no_robot::robot as azos_robot;
 use crate::file_ops::{cstr_to_bytes, file_ops};
 use azos_net::{
     socket_recv, socket_close,
@@ -258,12 +256,7 @@ pub(crate) fn note_typed_denial_for(tid: u32, kind: azos_abi::cap::CapType, e: a
     let _ = note_typed_denial_recorded(tid, kind, e);
 }
 
-/// The durable bucket of a task's caller-paced records: its Domain's key (the
-/// threads of one process share one), the TID only when the task is gone.
-pub(crate) fn durable_bucket(tid: u32) -> u32 {
-    let dom = azos_sched::idx_for_tid(tid).map_or(0, azos_sched::task_domain);
-    if dom != 0 { dom } else { tid }
-}
+pub(crate) use azos_devhost::denial::durable_bucket;
 
 /// [`note_typed_denial_for`], answering whether a record was handed to the
 /// recorder: `false` for a non-denial, no recorder installed, or a record
@@ -2547,90 +2540,6 @@ pub fn reboot_orderly() -> ! {
     azos_drv_sys::uart::console_flush_for_reboot();
     // riscv64: SBI SRST cold reboot; aarch64: PSCI `SYSTEM_RESET`.
     azos_arch::Boot::reboot(&azos_arch::ARCH)
-}
-
-// ── PWM ───────────────────────────────────────────────────────────────────────
-
-/// Is this PWM channel wired to a motor?
-///
-/// A motor's PWM channel must not be reachable through the PWM API at all: the
-/// motor path runs every command through `gate_speed` — the e-stop latch and
-/// the safety-monitor envelope — and a duty written straight to the channel arrives
-/// below both. That is the actuation gate bypassed, on the exact hardware the
-/// gate exists to hold.
-///
-/// `sys_pwm_dispatch_inner` (the shared helper behind all five
-/// `SYS_PWM_*_TYPED`) checks it, and so does `sys_drv_invoke`. The topology
-/// declares `pwm.4` for autorun, and `pwm.0` under `cap-refusal-canary`, which
-/// is channel 0 and motor 0's: the guard is what keeps that grant off the wheel.
-#[cfg(feature = "board-io")]
-pub(crate) fn pwm_channel_is_motor_bound(ch: u32) -> bool {
-    azos_robot::motor::pwm_channel_motor_id(ch).is_some()
-}
-
-/// Does a CONTROL-register write named for `ch` reach a motor-bound channel?
-///
-/// **The named channel is not the reach, and that difference is a hole three
-/// call sites had in three different shapes.** On a `vf2` build, `PWM_DOMAIN`
-/// is `PWM_DOMAIN_VF2_DRIVER`, the shape the compiled driver programs
-/// (the real part, `PWM_DOMAIN_INDEPENDENT_8`, is 8 independent channels; the
-/// SiFive-layout driver is not): `(4 channels, shared_control = true)`:
-/// enable, disable and set-period all
-/// write one `PWMCFG` that reaches EVERY channel of the instance. Motors 0 and
-/// 1 sit on channels 0 and 1. So a control write named for channel 2 — a
-/// channel no motor owns — changes the timing of both wheels.
-///
-/// The three shapes were:
-///   · `SYS_DRV_INVOKE` had this right, inline;
-///   · the untyped `sys_pwm_*` checked authority over the whole reach
-///     (`pwm_control_cap_ok`) but motor-binding only on the NAMED channel;
-///   · the typed `sys_pwm_*_typed` checked neither — strictly weaker than the
-///     driver path on the identical operation.
-///
-/// One predicate now, used by the driver bridge and the typed calls (the
-/// untyped PWM calls were retired with the move to generation-stamped handles). Duty is
-/// deliberately NOT routed through here: `PWMCMP` is genuinely per-channel on this part, so a duty
-/// write reaches only what it names — see `pwm_control_reach`'s own doc.
-/// The domain is a PARAMETER, not the build's constant, and that is what
-/// makes this property testable at all.
-///
-/// Under QEMU `PWM_DOMAIN_INDEPENDENT_8` is `(8, shared_control = false)`, so the reach
-/// IS the named channel and this function cannot behave differently from the
-/// check it replaced. The behaviour it exists for appears only on
-/// `PWM_DOMAIN_VF2_DRIVER` `(4, shared_control = true)` — a board no scenario can
-/// boot. Naming the domain lets a host test state both, which is the only way
-/// this fix is anything more than an assertion about code nobody ran.
-/// `pwm_control_allowed` already takes its domain the same way.
-#[cfg(feature = "board-io")]
-pub(crate) fn pwm_control_reaches_a_motor(
-    domain: azos_drv_actuator::pwm_domain::PwmDomain,
-    ch: u32,
-) -> bool {
-    let reach = azos_drv_actuator::pwm_domain::pwm_control_reach(domain, ch);
-    (0..domain.channels).any(|c| reach & (1u32 << c) != 0 && pwm_channel_is_motor_bound(c))
-}
-
-/// The GPIO half of the same rule, and it was missing entirely.
-///
-/// `pwm_channel_is_motor_bound` above stops a bare PWM capability reaching the
-/// H-bridge's duty. Nothing stopped a bare GPIO capability reaching its
-/// DIRECTION pins — not the typed handlers, not the untyped ones — so a task
-/// holding `Gpio(0)` could brake, reverse or float a wheel with the envelope
-/// and the e-stop latch both out of the loop. Same class, and the instance
-/// left open is the one that changes which way the robot goes.
-pub(crate) fn gpio_pin_is_motor_bound(pin: u32) -> bool {
-    azos_robot::motor::gpio_pin_motor_id(pin).is_some()
-}
-
-/// Is board pin `pin` a line the safety core reads? The kill switch's input
-/// (CONFIG.INI `estop_gpio_pin`, the value `azos_kill_switch` arms, read
-/// again on every call as it does), and every input the device tree
-/// describes as a `gpio-keys` line of the controller (the switch's polarity
-/// and window come from there). A holder that turned one into an output, or
-/// drove it, would make the switch read what the holder drives.
-pub(crate) fn gpio_pin_is_safety_line(pin: u32) -> bool {
-    pin == azos_config::CFG_ESTOP_GPIO_PIN.load(core::sync::atomic::Ordering::Acquire)
-        || azos_drv_gpio::gpio::gpio_key(pin).is_some()
 }
 
 // ── Memory management (Phase 7) ───────────────────────────────────────────────

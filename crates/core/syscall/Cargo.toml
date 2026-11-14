@@ -150,41 +150,16 @@ linux-path-unfloored-canary = []
 # Gate canary (N7): a stat reports READ | WRITE on every name, whatever the
 # caller's trees allow; `a_stat_reports_what_the_trees_allow` fails.
 rights-always-rw-canary = []
-# Canaries of `devices.rs` (built by tests/host/syscall-tests): a controller
-# that is not registered is answered by the board's; the safety core's lines
-# are not kept from an acting Gpio op.
-gpio-unbound-falls-to-board-canary = []
 # Host canary (tests/host/syscall-tests): the open of I/O ports skips the call that records its refusal.
 ioport-open-unrecorded-canary = []
-gpio-safety-guard-canary = []
 # Kconfig FAN (the kernel's `fan`): the `Pwm` and `Gpio` endpoints refuse
-# the channels and pins a fan's board object claimed (`devices.rs`).
-fan = []
-# Host canary (tests/host/syscall-tests, device_guards): the claim is not
-# checked, and the fan's channel and pins reach a holder.
-fan-claim-canary = ["fan"]
-# `frame_host.rs` (built by tests/host/syscall-tests): a task that exits keeps
-# its reader slot, and with it the pool's hold on capture.
-frame-exit-keeps-canary = []
-# ... a task's second `next` takes another reader slot, so a few calls fill the table.
-frame-slot-per-call-canary = []
-# ... the buffer is checked after the frame is taken, so a bad one costs a frame.
-frame-check-late-canary = []
-# ... the pool's buffer lend is tried once, so one failure ends the camera for the boot.
-frame-lend-once-canary = []
-# ... a read copies nothing.
-frame-copy-skip-canary = []
-# `effect.rs`: a privacy effect is allowed unless a row contains it (default-allow).
-effect-default-allow-canary = []
-# ... the cam effect is not asked; no decision is written; every read is a first read.
-frame-effect-ignored-canary = []
-frame-unrecorded-canary = []
-frame-first-read-always-canary = []
+# the channels and pins a fan's board object claimed (`azos_devhost::devices`).
+fan = ["azos_devhost/fan"]
 # Kernel feature `hv` (Kconfig HV): `src/vm.rs`, the `Vm` and `Vcpu` endpoints.
 hv = ["dep:azos_hv"]
-# Kernel feature `virtio-snd` (Kconfig DRV_VIRTIO_SND): `src/sound_host.rs`, the
-# `Sound` endpoint over the virtio-sound device.
-virtio-snd = []
+# Kernel feature `virtio-snd` (Kconfig DRV_VIRTIO_SND): the `Sound` endpoint
+# over the virtio-sound device (`azos_devhost::sound_host`).
+virtio-snd = ["azos_devhost/virtio-snd"]
 # Kernel feature `energy` (Kconfig ENERGY): the `power` endpoint's energy policy
 # operations (`POWER_OP_POLICY_*`) reach `azos_sched::energy`; without it they
 # answer `-ENOSYS`.
@@ -470,4 +445,4 @@ use-robot = ["dep:azos_robot", "dep:azos_cam_ring", "board-io", "azos_devhost/us
 # the `Sensor` and `Adc` interfaces, and PWM and the drivetrain's PID loop
 # behind `Pwm` and `Motor`. Off, their sensor types and the `Pwm` and PID ops
 # read as not ready and no `Adc` interface is served.
-board-io = ["dep:azos_drv_sensor", "dep:azos_drv_actuator"]
+board-io = ["dep:azos_drv_sensor", "dep:azos_drv_actuator", "azos_devhost/board-io"]

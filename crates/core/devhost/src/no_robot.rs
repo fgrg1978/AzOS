@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The machine without the Robot domain, as the syscall layer sees it.
+//! The machine without the Robot domain, as the device hosts and the
+//! dispatcher see it.
 //!
 //! Built only without the `use-robot` feature (DOMAIN), when the
 //! robot crate (`azos_robot`) is not linked. The files that call it import
 //! this module under the crate's name instead
-//! (`use crate::no_robot::robot as azos_robot;`), so the motor syscalls and
+//! (`use crate::no_robot::robot as azos_robot;`), so the device hosts and
 //! the vDSO publisher keep one body for both images.
 //!
 //! The answers are the robot crate's own answers for a machine on which no

@@ -96,10 +96,93 @@ use azos_rings::region::{RingStep, SpscSlots, RING_SLOTS};
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::handlers::gpio_pin_is_motor_bound;
+#[cfg(not(feature = "use-robot"))]
+use crate::no_robot::robot as azos_robot;
+use crate::caller::Caller;
+
+// ── The lines no device capability reaches ─────────────────────────────────
+
+/// Is this PWM channel wired to a motor?
+///
+/// A motor's PWM channel must not be reachable through the PWM API at all: the
+/// motor path runs every command through `gate_speed` — the e-stop latch and
+/// the safety-monitor envelope — and a duty written straight to the channel arrives
+/// below both. That is the actuation gate bypassed, on the exact hardware the
+/// gate exists to hold.
+///
+/// `sys_pwm_dispatch_inner` (the shared helper behind all five
+/// `SYS_PWM_*_TYPED`) checks it, and so does `sys_drv_invoke`. The topology
+/// declares `pwm.4` for autorun, and `pwm.0` under `cap-refusal-canary`, which
+/// is channel 0 and motor 0's: the guard is what keeps that grant off the wheel.
 #[cfg(feature = "board-io")]
-use crate::handlers::{pwm_channel_is_motor_bound, pwm_control_reaches_a_motor};
-use crate::khost::Caller;
+pub fn pwm_channel_is_motor_bound(ch: u32) -> bool {
+    azos_robot::motor::pwm_channel_motor_id(ch).is_some()
+}
+
+/// Does a CONTROL-register write named for `ch` reach a motor-bound channel?
+///
+/// **The named channel is not the reach, and that difference is a hole three
+/// call sites had in three different shapes.** On a `vf2` build, `PWM_DOMAIN`
+/// is `PWM_DOMAIN_VF2_DRIVER`, the shape the compiled driver programs
+/// (the real part, `PWM_DOMAIN_INDEPENDENT_8`, is 8 independent channels; the
+/// SiFive-layout driver is not): `(4 channels, shared_control = true)`:
+/// enable, disable and set-period all
+/// write one `PWMCFG` that reaches EVERY channel of the instance. Motors 0 and
+/// 1 sit on channels 0 and 1. So a control write named for channel 2 — a
+/// channel no motor owns — changes the timing of both wheels.
+///
+/// The three shapes were:
+///   · `SYS_DRV_INVOKE` had this right, inline;
+///   · the untyped `sys_pwm_*` checked authority over the whole reach
+///     (`pwm_control_cap_ok`) but motor-binding only on the NAMED channel;
+///   · the typed `sys_pwm_*_typed` checked neither — strictly weaker than the
+///     driver path on the identical operation.
+///
+/// One predicate now, used by the driver bridge and the typed calls (the
+/// untyped PWM calls were retired with the move to generation-stamped handles). Duty is
+/// deliberately NOT routed through here: `PWMCMP` is genuinely per-channel on this part, so a duty
+/// write reaches only what it names — see `pwm_control_reach`'s own doc.
+/// The domain is a PARAMETER, not the build's constant, and that is what
+/// makes this property testable at all.
+///
+/// Under QEMU `PWM_DOMAIN_INDEPENDENT_8` is `(8, shared_control = false)`, so the reach
+/// IS the named channel and this function cannot behave differently from the
+/// check it replaced. The behaviour it exists for appears only on
+/// `PWM_DOMAIN_VF2_DRIVER` `(4, shared_control = true)` — a board no scenario can
+/// boot. Naming the domain lets a host test state both, which is the only way
+/// this fix is anything more than an assertion about code nobody ran.
+/// `pwm_control_allowed` already takes its domain the same way.
+#[cfg(feature = "board-io")]
+pub fn pwm_control_reaches_a_motor(
+    domain: azos_drv_actuator::pwm_domain::PwmDomain,
+    ch: u32,
+) -> bool {
+    let reach = azos_drv_actuator::pwm_domain::pwm_control_reach(domain, ch);
+    (0..domain.channels).any(|c| reach & (1u32 << c) != 0 && pwm_channel_is_motor_bound(c))
+}
+
+/// The GPIO half of the same rule, and it was missing entirely.
+///
+/// `pwm_channel_is_motor_bound` above stops a bare PWM capability reaching the
+/// H-bridge's duty. Nothing stopped a bare GPIO capability reaching its
+/// DIRECTION pins — not the typed handlers, not the untyped ones — so a task
+/// holding `Gpio(0)` could brake, reverse or float a wheel with the envelope
+/// and the e-stop latch both out of the loop. Same class, and the instance
+/// left open is the one that changes which way the robot goes.
+pub fn gpio_pin_is_motor_bound(pin: u32) -> bool {
+    azos_robot::motor::gpio_pin_motor_id(pin).is_some()
+}
+
+/// Is board pin `pin` a line the safety core reads? The kill switch's input
+/// (CONFIG.INI `estop_gpio_pin`, the value `azos_kill_switch` arms, read
+/// again on every call as it does), and every input the device tree
+/// describes as a `gpio-keys` line of the controller (the switch's polarity
+/// and window come from there). A holder that turned one into an output, or
+/// drove it, would make the switch read what the holder drives.
+pub fn gpio_pin_is_safety_line(pin: u32) -> bool {
+    pin == azos_config::CFG_ESTOP_GPIO_PIN.load(core::sync::atomic::Ordering::Acquire)
+        || azos_drv_gpio::gpio::gpio_key(pin).is_some()
+}
 
 /// The pin a `gpio` badge names, on its controller (`azos_drv_gpio::chips`),
 /// held for the op (the controller's unbind waits for it).
@@ -115,7 +198,7 @@ pub(crate) enum Held {
     /// A direction pin of a motor's H-bridge: the motor interface is the
     /// gated path to it.
     Motor,
-    /// A line the safety core reads (`handlers::gpio_pin_is_safety_line`):
+    /// A line the safety core reads ([`gpio_pin_is_safety_line`]):
     /// whoever holds a capability on it, no op may drive it or turn it.
     Safety,
     /// A pin a kernel service claimed (`azos_drv_gpio::claim`: a fan's supply
@@ -154,12 +237,12 @@ impl GpioPin {
         if !cfg!(feature = "fan-claim-canary") && azos_drv_gpio::claim::claimed(self.pin) {
             return Some(Held::Claimed);
         }
-        if !cfg!(feature = "gpio-safety-guard-canary") && crate::handlers::gpio_pin_is_safety_line(self.pin) {
+        if !cfg!(feature = "gpio-safety-guard-canary") && gpio_pin_is_safety_line(self.pin) {
             azos_decision::record_keyed(
                 azos_decision::Rule::SafetyLine,
                 azos_decision::Verdict::Refuse,
                 tid,
-                crate::handlers::durable_bucket(tid),
+                crate::denial::durable_bucket(tid),
                 [self.ctrl as u64, self.pin as u64, op as u64],
             );
             return Some(Held::Safety);
@@ -204,7 +287,7 @@ pub(crate) fn i2c_ring_served(_badge: u32) -> bool {
 
 /// May an io_ring pass serve a `Pwm` call? Its backend says
 /// (`pwm::write_may_sleep`).
-pub(crate) fn pwm_ring_served(_badge: u32) -> bool {
+pub fn pwm_ring_served(_badge: u32) -> bool {
     !pwm_write_may_sleep()
 }
 
@@ -610,7 +693,7 @@ fn slots_for<const W: usize>(bytes: usize) -> Option<u32> {
 
 /// Why a handle a client hands the kernel as a ring is not one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum RegionRefusal {
+pub enum RegionRefusal {
     /// Not a region the caller holds (or it is gone).
     NotARegion,
     /// The capability lacks the right asked for (recorded under the region's
@@ -621,21 +704,21 @@ pub(crate) enum RegionRefusal {
     Swappable,
 }
 
-pub(crate) use azos_devhost::caller::ring_addressable;
+pub(crate) use crate::caller::ring_addressable;
 
 /// The region the handle `raw` in `tid`'s table names, and its size in bytes,
 /// when the capability carries `need` (`WRITE` for a ring the kernel fills,
 /// `READ` for one it drains): the check every queue a client makes goes
 /// through, here and for the NIC queues (`crate::nicq`). The kernel keeps the
 /// packed reference only, never an address.
-pub(crate) fn ring_region(tid: u32, raw: u32, need: CapPerms, site: u64) -> Result<(u32, usize), RegionRefusal> {
+pub fn ring_region(tid: u32, raw: u32, need: CapPerms, site: u64) -> Result<(u32, usize), RegionRefusal> {
     let named = azos_ipc::cap_store::read_table(tid, |t| t.peek_raw(CapHandle(raw))).flatten();
     let Some((ty, rights, region)) = named else { return Err(RegionRefusal::NotARegion) };
     if ty != azos_abi::cap::ty::SHM {
         return Err(RegionRefusal::NotARegion);
     }
     if !rights.contains(need) {
-        crate::handlers::note_typed_denial_for(tid, ty, azos_ipc::cap::CapError::MissingPerms);
+        crate::denial::note(tid, ty, azos_ipc::cap::CapError::MissingPerms);
         return Err(RegionRefusal::Denied);
     }
     let desc = azos_ipc::memobj::memobj_describe_ref(region).map_err(|_| RegionRefusal::NotARegion)?;
@@ -698,7 +781,7 @@ impl QueueEnd {
                 if let Some(off) = wake {
                     // The reader announced it may be asleep: wake it after the
                     // region table is released.
-                    crate::vdso_notify::notify_wake_kernel(self.region, off as u32, 1);
+                    azos_ipc::port::notify_wake_kernel(self.region, off as u32, 1);
                 }
                 Ok(pushed)
             }
@@ -719,7 +802,7 @@ impl QueueEnd {
         match step {
             Ok(Some((item, wake))) => {
                 if let Some(off) = wake {
-                    crate::vdso_notify::notify_wake_kernel(self.region, off as u32, 1);
+                    azos_ipc::port::notify_wake_kernel(self.region, off as u32, 1);
                 }
                 Ok(item)
             }
@@ -1344,3 +1427,14 @@ impl azos_devif::Uart for UartServer {
     }
 }
 
+/// The rows of `Gpio`, `I2c`, `Pwm`, `Spi`, `Can` and `Uart` in the kernel's
+/// endpoint table.
+pub const GPIO_ROW: crate::row::Hosted =
+    crate::hosted!(ring = gpio_ring_served; azos_devif::key::GPIO, azos_devif::GpioIdl, GpioServer);
+pub const I2C_ROW: crate::row::Hosted =
+    crate::hosted!(ring = i2c_ring_served; azos_devif::key::I2C, azos_devif::I2cIdl, I2cServer);
+pub const PWM_ROW: crate::row::Hosted =
+    crate::hosted!(ring = pwm_ring_served; azos_devif::key::PWM, azos_devif::PwmIdl, PwmServer);
+pub const SPI_ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::SPI, azos_devif::SpiIdl, SpiServer);
+pub const CAN_ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::CAN, azos_devif::CanIdl, CanServer);
+pub const UART_ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::UART, azos_devif::UartIdl, UartServer);

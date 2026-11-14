@@ -584,6 +584,17 @@ pub fn shim_unbind_domains() {
 /// The slot of a live task: the tid itself for a task [`shim_bind_domain`]
 /// put in a Domain, and none for any other (the handlers use it to find a
 /// domain key for the denial bucket, and fall back to the TID).
+/// The row a task was seeded from (`crates/core/sched/src/seed_row.rs`):
+/// every task here counts as seeded from row 0 (`sound_host`'s `mic_effect`
+/// asks, but only when another suite of this crate installed the process-wide
+/// topology slot, whose first row has no `mic` envelope; with the slot empty
+/// it is not asked).
+pub mod seed_row {
+    pub fn row_of(_tid: u32) -> Option<usize> {
+        Some(0)
+    }
+}
+
 pub fn idx_for_tid(tid: u32) -> Option<usize> {
     TASK_DOMAINS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(x, _)| *x == tid).then_some(tid as usize)
 }

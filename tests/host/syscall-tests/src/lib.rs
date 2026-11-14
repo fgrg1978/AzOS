@@ -162,6 +162,7 @@ pub mod denial {
     pub fn untyped(kind: azos_abi::cap::CapType, resource: u32, need_write: bool) {
         crate::handlers::record_cap_denial(kind, resource, need_write)
     }
+    pub use crate::devhost_denial::durable_bucket;
 }
 #[path = "../../../../crates/core/syscall/src/entropy.rs"]
 pub mod entropy;
@@ -174,17 +175,17 @@ pub mod clock;
 pub mod net_host;
 // The `Display` interface (the framebuffer's connector, modes, claim and
 // present).
-#[path = "../../../../crates/core/syscall/src/display.rs"]
+#[path = "../../../../crates/core/devhost/src/display.rs"]
 pub mod display;
 // The `Sound` interface (the virtio-sound device's streams), over the model
 // of the device in `shims/drivers`.
-#[path = "../../../../crates/core/syscall/src/sound_host.rs"]
+#[path = "../../../../crates/core/devhost/src/sound_host.rs"]
 pub mod sound_host;
 // The `Adc` interface (the board's converter), over the ADS1115 stand-in in
 // `shims/drivers`.
 // The batch pass is reached from `devices::pump` only with `board-io`.
 #[cfg_attr(not(feature = "board-io"), allow(dead_code))]
-#[path = "../../../../crates/core/syscall/src/adc_host.rs"]
+#[path = "../../../../crates/core/devhost/src/adc_host.rs"]
 pub mod adc_host;
 // The `MemCtl` interface (volatile memory objects).
 #[path = "../../../../crates/core/syscall/src/memctl.rs"]
@@ -196,14 +197,14 @@ pub mod keys;
 #[path = "../../../../crates/core/syscall/src/schedctl.rs"]
 pub mod schedctl;
 // The envelope rule of the `mic` and `cam` effects.
-#[path = "../../../../crates/core/syscall/src/effect.rs"]
+#[path = "../../../../crates/core/devhost/src/effect.rs"]
 pub mod effect;
 // The `Volume` interface (the check of a mounted volume, by hand).
 #[path = "../../../../crates/core/devhost/src/volume_host.rs"]
 pub mod volume_host;
 // The `Frame` interface and the frame class's pool.
 #[cfg(feature = "use-robot")]
-#[path = "../../../../crates/core/syscall/src/frame_host.rs"]
+#[path = "../../../../crates/core/devhost/src/frame_host.rs"]
 pub mod frame_host;
 #[path = "../../../../crates/core/syscall/src/power.rs"]
 pub mod power;
@@ -213,7 +214,7 @@ pub mod power_assert;
 #[path = "../../../../crates/core/syscall/src/families.rs"]
 pub mod families;
 // D6 part A: the `Gpio`, `I2c` and `Pwm` interfaces, the real file.
-#[path = "../../../../crates/core/syscall/src/devices.rs"]
+#[path = "../../../../crates/core/devhost/src/devices.rs"]
 pub mod devices;
 // D6 part A: the `Motor` interface, the real file.
 #[path = "../../../../crates/core/syscall/src/motor_host.rs"]
@@ -225,7 +226,7 @@ pub mod authority_host;
 pub mod sensor_host;
 // The stand-in for the robot crates that `use-robot` off selects (generic image).
 #[cfg(not(feature = "use-robot"))]
-#[path = "../../../../crates/core/syscall/src/no_robot.rs"]
+#[path = "../../../../crates/core/devhost/src/no_robot.rs"]
 pub mod no_robot;
 #[path = "../../../../crates/core/devhost/src/block_host.rs"]
 pub mod block_host;
@@ -572,13 +573,7 @@ pub mod foreign_fork {
 }
 
 pub mod seed_row {
-    /// The row a task was seeded from: every task here counts as seeded from
-    /// row 0 (`sound_host`'s `mic_effect` asks, but only when another suite of
-    /// this crate installed the process-wide topology slot, whose first row
-    /// has no `mic` envelope; with the slot empty it is not asked).
-    pub fn row_of(_tid: u32) -> Option<usize> {
-        Some(0)
-    }
+    pub use azos_sched::seed_row::row_of;
 }
 
 #[cfg(any(test, fuzzing))]

@@ -443,6 +443,8 @@ irq-ack-canary = []
 irq-route-canary = []
 
 [dependencies]
+# The DeviceHost contract the pulled-in devhost files implement (`Who`).
+azos_devhost_api = { path = "../../../crates/core/devhost-api" }
 # Kconfig CHAOS / DECISION_RECORDS_DEV sites in the #[path]-pulled sources
 # (off on the host: the `on` feature is not enabled).
 # `on`: the ring is live, so `ipc_deadline_tests` can read back the record a

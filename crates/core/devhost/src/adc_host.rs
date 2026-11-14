@@ -13,7 +13,7 @@ use azos_drv_sensor::ads1115::AdcPort;
 use azos_sync::SpinLock;
 
 use crate::devices::{kick_pump, words_of, QueueEnd};
-use crate::khost::Caller;
+use crate::caller::Caller;
 
 /// Slot words of a record (the little-endian words of the bytes
 /// `Record::encode` gives).
@@ -194,3 +194,6 @@ impl azos_devif::Adc for AdcServer {
         end_batch(&mut ADC.lock()[ch])
     }
 }
+
+/// The row of `Adc` in the kernel's endpoint table.
+pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::ADC, azos_devif::AdcIdl, AdcServer);

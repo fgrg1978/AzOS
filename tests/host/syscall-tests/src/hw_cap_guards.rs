@@ -10,6 +10,7 @@
 // the table-level properties `cap_check` relies on in `cap_denial_record.rs`.)
 
 use super::harness::serial;
+use crate::devices::pwm_control_reaches_a_motor;
 use azos_abi::cap::{CapKind, CapPerms};
 use std::sync::atomic::{AtomicU32, Ordering};
 

@@ -61,7 +61,7 @@
 //!   `[envelope.NAME]` row with `kind = "mic"` at a level other than `contained`
 //!   (default-deny, `crate::effect`); a class
 //!   with no such row, or a build with no topology, does not have it. The class is the one of the topology row the task
-//!   was seeded from (`seed_row::row_of`); a task with no row has no class,
+//!   was seeded from (`azos_sched::seed_row::row_of`); a task with no row has no class,
 //!   so no grant.
 //! * **The indicator** that tells the person a microphone is live is a line on
 //!   the kernel console (`[AUDIO] microphone LIVE`, naming the requester) written
@@ -92,7 +92,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::devices::{kick_pump, wake_pump, QueueEnd};
 use crate::display::{pin, resolve, unpin};
-use crate::khost::Caller;
+use crate::caller::Caller;
 
 const PLAY: usize = 0;
 const REC: usize = 1;
@@ -446,7 +446,7 @@ impl snd::Sound for Server {
             Err(c) => return Out::err(c),
         };
         // The three objects are lent: the entries name the caller's own
-        // capabilities, which stay in its table (`khost::takes_caps`).
+        // capabilities, which stay in its table (the dispatcher's `khost::takes_caps`).
         let (Some(ready), Some(done), Some(arena)) = (ready.get(), done.get(), arena.get()) else {
             return Out::err(outcome::BAD_ARGUMENT);
         };
@@ -664,3 +664,6 @@ fn arena_object(obj: u32, bytes: u64) -> Result<usize, u32> {
     }
     memobj_kernel_page_phys_ref(obj, 0).ok().flatten().ok_or(outcome::BAD_ARGUMENT)
 }
+
+/// The row of `Sound` in the kernel's endpoint table.
+pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::SOUND, azos_devif::SoundIdl, Server);

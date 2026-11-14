@@ -73,6 +73,6 @@ pub fn task_has(kind: EffectKind, tid: u32) -> bool {
         return true;
     }
     let Some(topo) = azos_topology::get() else { return false };
-    let Some(task) = crate::seed_row::row_of(tid).and_then(|row| topo.tasks().get(row)) else { return false };
+    let Some(task) = azos_sched::seed_row::row_of(tid).and_then(|row| topo.tasks().get(row)) else { return false };
     admitted(kind, topo.envelopes(), &task.class_name)
 }

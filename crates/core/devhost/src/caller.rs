@@ -38,7 +38,7 @@ pub struct Caller {
     pub ep: u32,
 }
 
-impl crate::Who for Caller {
+impl azos_devhost_api::Who for Caller {
     #[inline]
     fn badge(&self) -> u32 {
         self.badge

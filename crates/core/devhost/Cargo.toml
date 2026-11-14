@@ -26,6 +26,21 @@ azos_ipc = { workspace = true }
 azos_net = { workspace = true }
 azos_sched = { workspace = true }
 azos_sync = { workspace = true }
+# The device hosts' buses, controllers, queues and limits.
+azos_config = { workspace = true }
+azos_drv_bus = { workspace = true }
+azos_drv_gpio = { workspace = true }
+azos_limits = { workspace = true }
+azos_mm = { workspace = true }
+azos_rings = { workspace = true }
+# The ADC's converter (Kconfig BOARD_IO).
+azos_drv_sensor = { workspace = true, optional = true }
+# The virtio-sound device (Kconfig DRV_VIRTIO_SND).
+azos_drv_virtio = { workspace = true, optional = true }
+# The Robot domain: the motors whose lines no device capability reaches, and
+# the camera's frame ring.
+azos_robot = { workspace = true, optional = true }
+azos_cam_ring = { workspace = true, optional = true }
 
 [features]
 # Partition scope canary, never in a real build: `block_host::scope` adds the
@@ -40,11 +55,12 @@ block-scope-canary = []
 block-bounce-unbilled-canary = []
 # Canary (host row, syscall-tests): the submit path's bounce charge is the plain one.
 block-bounce-plain-on-rt-canary = []
-# Kernel feature `board-io` (Kconfig BOARD_IO): the buzzer's kernel host.
-board-io = ["dep:azos_drv_actuator"]
-# The Robot application domain: a caller's buffer held across a copy
-# (`Caller::pin_buffer`, the `Frame` interface's).
-use-robot = []
+# Kernel feature `board-io` (Kconfig BOARD_IO): the buzzer's kernel host, the
+# `Adc` interface and the PWM channels' motor guard.
+board-io = ["dep:azos_drv_actuator", "dep:azos_drv_sensor"]
+# The Robot application domain: the motors' lines, the `Frame` interface and a
+# caller's buffer held across a copy (`Caller::pin_buffer`, the frame's).
+use-robot = ["dep:azos_robot", "dep:azos_cam_ring", "board-io"]
 # Canary (syscall-tests `motor_guards`): the partner wheel's capability of a
 # pair rule is accepted whatever its device generation.
 device-gen-partner-unchecked-canary = []
@@ -60,3 +76,35 @@ swappable-ring-allowed-canary = []
 # Canary (syscall-tests `devhost_denial`): the sink is never asked, so no
 # hosted op's refusal is recorded.
 denial-sink-ignored-canary = []
+# Kernel feature `virtio-snd` (Kconfig DRV_VIRTIO_SND): `sound_host`, the
+# `Sound` endpoint over the virtio-sound device.
+virtio-snd = ["dep:azos_drv_virtio"]
+# Canaries of `devices.rs` (built by tests/host/syscall-tests): a controller
+# that is not registered is answered by the board's; the safety core's lines
+# are not kept from an acting Gpio op.
+gpio-unbound-falls-to-board-canary = []
+gpio-safety-guard-canary = []
+# Kconfig FAN (the kernel's `fan`, through `azos_syscall/fan`): the `Pwm` and
+# `Gpio` endpoints refuse the channels and pins a fan's board object claimed
+# (`devices.rs`).
+fan = []
+# Host canary (tests/host/syscall-tests, device_guards): the claim is not
+# checked, and the fan's channel and pins reach a holder.
+fan-claim-canary = ["fan"]
+# `frame_host.rs` (built by tests/host/syscall-tests): a task that exits keeps
+# its reader slot, and with it the pool's hold on capture.
+frame-exit-keeps-canary = []
+# ... a task's second `next` takes another reader slot, so a few calls fill the table.
+frame-slot-per-call-canary = []
+# ... the buffer is checked after the frame is taken, so a bad one costs a frame.
+frame-check-late-canary = []
+# ... the pool's buffer lend is tried once, so one failure ends the camera for the boot.
+frame-lend-once-canary = []
+# ... a read copies nothing.
+frame-copy-skip-canary = []
+# `effect.rs`: a privacy effect is allowed unless a row contains it (default-allow).
+effect-default-allow-canary = []
+# ... the cam effect is not asked; no decision is written; every read is a first read.
+frame-effect-ignored-canary = []
+frame-unrecorded-canary = []
+frame-first-read-always-canary = []

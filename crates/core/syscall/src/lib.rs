@@ -15,6 +15,15 @@ const _: () = assert!(
     "cargo feature `personality-foreign` and Kconfig PERSONALITY_FOREIGN disagree: build through tools/build/kconfig_to_cargo.py"
 );
 
+// The device hosts are compiled with the dispatcher's own domain and board
+// features; a mismatch would host another machine's devices.
+const _: () = assert!(
+    cfg!(feature = "use-robot") == azos_devhost::USE_ROBOT
+        && cfg!(feature = "board-io") == azos_devhost::BOARD_IO
+        && cfg!(feature = "virtio-snd") == azos_devhost::VIRTIO_SND,
+    "azos_syscall and azos_devhost were built with different use-robot, board-io or virtio-snd"
+);
+
 pub mod file_ops;
 pub mod file_map;
 pub mod numbers;
@@ -59,26 +68,26 @@ pub mod clock;
 pub use azos_devhost::net_host;
 /// The `Display` interface the kernel hosts: the framebuffer's connector, its modes
 /// and the path from a display server's surface to the screen.
-pub mod display;
+pub use azos_devhost::display;
 /// The `Sound` interface the kernel hosts: the virtio-sound device's PCM streams over
 /// memory-object periods.
 #[cfg(feature = "virtio-snd")]
-pub mod sound_host;
+pub use azos_devhost::sound_host;
 /// The `Adc` interface the kernel hosts: the board's converter channels.
 #[cfg(feature = "board-io")]
-pub mod adc_host;
+pub use azos_devhost::adc_host;
 /// Volatile memory objects: the `MemCtl` interface the kernel hosts.
 pub mod memctl;
 /// Keys held for their users, used by handle: the `Keys` interface the kernel hosts.
 pub mod keys;
 /// The envelope rule of the effects a task asks for (`mic`, `cam`).
-pub mod effect;
+pub use azos_devhost::effect;
 /// The check of a mounted volume, run by hand: the `Volume` interface the kernel hosts.
 pub use azos_devhost::volume_host;
 /// The frame class's pool and the `Frame` interface the kernel hosts: the camera's
 /// frames, copied to a task's buffer.
 #[cfg(feature = "use-robot")]
-pub mod frame_host;
+pub use azos_devhost::frame_host;
 /// D6 part A: the interfaces the kernel hosts, served from endpoints.
 pub mod khost;
 pub mod vdso_notify;
@@ -103,7 +112,7 @@ pub mod power;
 /// System power assertions (the `powerassert` endpoint).
 pub mod power_assert;
 /// D6 part A: the `Gpio`, `I2c` and `Pwm` interfaces the kernel hosts.
-pub mod devices;
+pub use azos_devhost::devices;
 // The `QUEUE_NICQ_*` ops: a NIC queue run from ring 3 on a pair of rings.
 pub mod nicq;
 /// `Cap<Domain>`: the handle a spawn gives for the child's Domain, and its ops.
@@ -142,7 +151,7 @@ pub mod module_map;
 // Without the Robot domain: what the motor and robot-sensor syscalls see in
 // place of the robot crates (see the module doc).
 #[cfg(not(feature = "use-robot"))]
-pub mod no_robot;
+pub use azos_devhost::no_robot;
 
 pub use dispatch::{
     syscall_dispatch, syscall_dispatch_out, syscall_entry_fast, syscall_register_only, syscall_verdict,

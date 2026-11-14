@@ -34,3 +34,35 @@ pub mod authority_host;
 pub mod net_host;
 /// The check of a mounted volume, run by hand: the `Volume` interface the kernel hosts.
 pub mod volume_host;
+
+/// D6 part A: the `Gpio`, `I2c`, `Pwm`, `Spi`, `Can` and `Uart` interfaces
+/// the kernel hosts, the client queues, the device pump, and the lines no
+/// device capability reaches (a motor's, the safety core's).
+pub mod devices;
+/// The `Adc` interface the kernel hosts: the board's converter channels.
+#[cfg(feature = "board-io")]
+pub mod adc_host;
+/// The `Sound` interface the kernel hosts: the virtio-sound device's PCM
+/// streams over memory-object periods.
+#[cfg(feature = "virtio-snd")]
+pub mod sound_host;
+/// The frame class's pool and the `Frame` interface the kernel hosts: the
+/// camera's frames, copied to a task's buffer.
+#[cfg(feature = "use-robot")]
+pub mod frame_host;
+/// The `Display` interface the kernel hosts: the framebuffer's connector, its
+/// modes and the path from a display server's surface to the screen.
+pub mod display;
+/// The envelope rule of the effects a task asks for (`mic`, `cam`).
+pub mod effect;
+/// Without the Robot domain: what the device hosts see in place of the robot
+/// crates.
+#[cfg(not(feature = "use-robot"))]
+pub mod no_robot;
+
+/// The features this crate was built with, which the dispatcher's must equal
+/// (asserted there): a host compiled against the other half of a `cfg`
+/// would serve a different machine.
+pub const USE_ROBOT: bool = cfg!(feature = "use-robot");
+pub const BOARD_IO: bool = cfg!(feature = "board-io");
+pub const VIRTIO_SND: bool = cfg!(feature = "virtio-snd");

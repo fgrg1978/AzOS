@@ -8,7 +8,7 @@
 //! * **Scanout.** The screen is an `azos_devif::Scanout` the kernel registers
 //!   ([`set_scanout`]): the generic framebuffer (`azos_fb::scanout`: ramfb,
 //!   Limine, `simple-framebuffer`, virtio-gpu), or a display controller's own
-//!   driver. The syscall crate knows only the trait: the framebuffer crate is
+//!   driver. This crate knows only the trait: the framebuffer crate is
 //!   scaffolding, and a core crate does not depend on that (`tools/lint/tcb_check.sh`).
 //!   It runs one mode; its mode list is that mode first, then what the display's
 //!   EDID offers (`azos_fb::scanout::publish_edid`).
@@ -47,7 +47,7 @@
 //! What the kernel reads is the holder's own pixels.
 
 use azos_abi::cap::{CapHandle, CapPerms};
-use azos_abi::invoke::CLASS_CTL;
+use azos_abi::invoke::{op, CLASS_CTL};
 use azos_devif::display::{self, band_take, ConnectorInfo, Mode, Present, Rect, Scanout, BANDS_MAX, CONN_CLAIMED, CONN_YOURS, SURFACES};
 use azos_devif::{outcome, Cap as WireCap, Out};
 use azos_ipc::cap::{targets, Cap, CapError, CapTarget};
@@ -58,8 +58,7 @@ use azos_ipc::memobj::{
 use azos_ipc::port::{port_live_epoch, port_queue_event_bound, PortEvent, PORT_EVENT_TIMER};
 use azos_sync::SpinLock;
 
-use crate::invoke::class_op;
-use crate::khost::Caller;
+use crate::caller::Caller;
 
 /// One band of a surface: an object that holds `rows` whole rows, the first
 /// of them screen row `top`.
@@ -173,10 +172,10 @@ fn describe(tid: u32, st: &State) -> Option<ConnectorInfo> {
 /// kernel pins it), so the use is the `CTL` class.
 pub(crate) fn resolve<T: CapTarget>(who: &Caller, raw: u32, need: CapPerms) -> Result<u32, u32> {
     let cap: Cap<T> = Cap::from_raw(CapHandle::from_raw(raw));
-    match azos_ipc::cap_store::with_table(who.tid, |t| t.get_op(cap, need, class_op(T::TYPE, CLASS_CTL))) {
+    match azos_ipc::cap_store::with_table(who.tid, |t| t.get_op(cap, need, op(T::TYPE.kind(), CLASS_CTL, 0))) {
         Some(Ok(r)) => Ok(r),
         Some(Err(e)) => {
-            crate::handlers::note_typed_denial_for(who.tid, T::TYPE, e);
+            crate::denial::note(who.tid, T::TYPE, e);
             Err(match e {
                 CapError::MissingPerms | CapError::Contained => outcome::DENIED,
                 _ => outcome::BAD_ARGUMENT,
@@ -534,3 +533,6 @@ impl azos_devif::Display for Server {
         Out::ok(())
     }
 }
+
+/// The row of `Display` in the kernel's endpoint table.
+pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::DISPLAY, azos_devif::DisplayIdl, Server);

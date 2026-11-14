@@ -31,7 +31,7 @@
 //!   pool's buffers are mapped nowhere but in the kernel.
 //! * **Not on the ring.** An io_ring pass does not serve `Frame`: a call takes
 //!   a capability entry and copies a frame under the region table's lock, which
-//!   is not a bounded register access (`khost`'s `HOSTED` has no `ring =` for it).
+//!   is not a bounded register access (its [`ROW`] has no `ring =`).
 
 use azos_abi::cap::CapPerms;
 use azos_cam_ring::{FrameFormat, FramePool, Policy};
@@ -42,7 +42,7 @@ use azos_devif::{outcome, Cap, Out};
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::khost::Caller;
+use crate::caller::Caller;
 
 /// Buffers of the pool.
 pub const SLOTS: usize = azos_limits::FRAME_POOL_SLOTS as usize;
@@ -340,3 +340,6 @@ impl azos_devif::Frame for Server {
         Out::ok(())
     }
 }
+
+/// The row of `Frame` in the kernel's endpoint table.
+pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::FRAME, azos_devif::FrameIdl, Server);

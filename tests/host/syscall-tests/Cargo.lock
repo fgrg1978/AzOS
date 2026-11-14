@@ -114,6 +114,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_devhost_api"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_buzzer",
+ "azos_devif",
+ "azos_hwbus",
+ "azos_topology",
+]
+
+[[package]]
 name = "azos_devif"
 version = "0.1.0"
 dependencies = [
@@ -225,6 +236,7 @@ dependencies = [
  "azos_config",
  "azos_crypto",
  "azos_decision",
+ "azos_devhost_api",
  "azos_devif",
  "azos_dma",
  "azos_drv_api",
