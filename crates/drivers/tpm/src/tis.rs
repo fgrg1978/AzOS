@@ -260,9 +260,6 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
     }
 
     fn release_locality(&mut self) -> Result<(), Error> {
-        if cfg!(feature = "canary-release") {
-            return Ok(());
-        }
         const BOTH: u8 = access::VALID | access::ACTIVE;
         let acc = self.rd8(REG_ACCESS)?;
         if acc != 0xFF && acc & BOTH == BOTH {
@@ -304,14 +301,11 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
         let mut sent = 0;
         while sent < last {
             let s = self.wait_burst()?;
-            let mut n = (sts_burst(s) as usize).min(last - sent);
-            if cfg!(feature = "canary-burst") {
-                n = last - sent;
-            }
+            let n = (sts_burst(s) as usize).min(last - sent);
             self.wr(REG_DATA_FIFO, &cmd[sent..sent + n])?;
             sent += n;
             let s = self.wait_valid(t.c_us)?;
-            if !cfg!(feature = "canary-expect") && s as u8 & sts::EXPECT == 0 {
+            if s as u8 & sts::EXPECT == 0 {
                 return Err(Error::ExpectMismatch);
             }
         }
@@ -332,7 +326,7 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
         let mut hdr = [0u8; HEADER_BYTES];
         self.recv(&mut hdr)?;
         let total = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-        if total < HEADER_BYTES || (!cfg!(feature = "canary-rspsize") && total > rsp.len()) {
+        if total < HEADER_BYTES || total > rsp.len() {
             return Err(Error::BadResponseSize);
         }
         rsp[..HEADER_BYTES].copy_from_slice(&hdr);

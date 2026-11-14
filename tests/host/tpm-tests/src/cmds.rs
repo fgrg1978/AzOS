@@ -634,7 +634,7 @@ fn secret_index_session_lockable() {
 /// An index that was defined by someone else with other rights is not the
 /// keystore's, whichever field differs; the shape that is ours is adopted.
 ///
-/// **Canary.** `canary-nvsquat` makes `nv_adopt` adopt anything: every refusal
+/// **Mutant.** `tpm-nvsquat` makes `nv_adopt` adopt anything: every refusal
 /// below goes green.
 #[test]
 fn secret_index_adopted_if_ours() {

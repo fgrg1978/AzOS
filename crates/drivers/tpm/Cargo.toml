@@ -19,27 +19,6 @@ SPI bus and the clock; tests/host/tpm-tests drives it against a scripted TPM.
 azos_devif = { workspace = true }
 
 [features]
-# Gate/host canaries only. Each one puts a specific protocol bug back; the
-# host test that guards the property must go red with it on. Never enabled in
-# a shipping build.
-#
-# The response size is not bounded by the caller's buffer.
-canary-rspsize = []
-# STS.expect is not checked before the last command byte goes out.
-canary-expect = []
-# STS.burstCount is ignored on the command path: the whole command is pushed.
-canary-burst = []
-# The SPI wait state after the header is not waited out.
-canary-spi-wait = []
-# The locality is not released after a command.
-canary-release = []
-# An NV index that already exists is adopted as the rollback floor without
-# looking at what it is.
-canary-nvsquat = []
-# An existing index with a 32-byte policy is adopted as undeletable whatever
-# the policy's value.
-canary-policy-len = []
-# CRB: CTRL_START is never written, so no command starts.
+# CRB: CTRL_START is never written, so no command starts. The kernel's
+# tpm-crb-canary boots the QEMU TPM canary row with it; never in a shipping build.
 canary-crb-start = []
-# TPM_RC_RETRY / TPM_RC_TESTING are the answer: the command is not sent again.
-canary-no-retry = []

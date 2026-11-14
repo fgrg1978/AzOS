@@ -7,7 +7,8 @@ publish = false
 description = "Host-side tests for crates/drivers/tpm: the TIS/FIFO protocol, locality, timeouts, the SPI framing, the CRB interface, the commands, their retry and the ACPI TPM2 table, against a scripted TPM model reached three ways (directly, through an MMIO window, through a SPI bus) and a scripted CRB. Excluded from the workspace like the other *-tests crates."
 
 # Run with:  cd tests/host/tpm-tests && cargo test --release
-# Canaries: `cargo test --release --features canary-<name>` must FAIL.
+# Canary: `cargo test --release --features canary-crb-start` must FAIL; the
+# other canaries are mutants (tools/test/mutants.tsv).
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
@@ -22,15 +23,7 @@ azos_dtb = { path = "../../../crates/drivers/dtb" }
 azos_seclog = { path = "../../../crates/core/seclog" }
 
 [features]
-canary-rspsize = ["azos_tpm/canary-rspsize"]
-canary-expect = ["azos_tpm/canary-expect"]
-canary-burst = ["azos_tpm/canary-burst"]
-canary-spi-wait = ["azos_tpm/canary-spi-wait"]
-canary-release = ["azos_tpm/canary-release"]
-canary-nvsquat = ["azos_tpm/canary-nvsquat"]
-canary-policy-len = ["azos_tpm/canary-policy-len"]
 canary-crb-start = ["azos_tpm/canary-crb-start"]
-canary-no-retry = ["azos_tpm/canary-no-retry"]
 
 [profile.release]
 overflow-checks = true

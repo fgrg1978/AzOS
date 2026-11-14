@@ -401,7 +401,7 @@ fn stuck_start_times_out_cancels() {
 /// **The response is bounded by the response buffer**, not only by the
 /// caller's: a header that declares more than the buffer holds is refused
 /// before a byte past the header is read.
-/// **Canary** `canary-rspsize`: the driver reads past the buffer.
+/// **Mutant** `tpm-rspsize-crb`: the driver reads past the buffer.
 #[test]
 fn oversized_crb_response_refused() {
     let (mut t, d, _) = crb_rig_with(StartMethod::Crb, |d| {

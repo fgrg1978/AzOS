@@ -136,7 +136,7 @@ pub const UNDELETABLE_POLICY: [u8; DIGEST_BYTES] = [
 /// Is the index's policy the one no sequence of policy commands is known to
 /// satisfy? A same-length digest of another value is not.
 fn undeletable_policy(p: &NvPublic) -> bool {
-    p.policy_len == UNDELETABLE_POLICY_LEN && (cfg!(feature = "canary-policy-len") || p.policy == UNDELETABLE_POLICY)
+    p.policy_len == UNDELETABLE_POLICY_LEN && p.policy == UNDELETABLE_POLICY
 }
 
 /// A `TPM_RC` of the format-one kind (bit 7) whose error is a password the
@@ -277,7 +277,7 @@ impl<T: Transport> Tpm<T> {
             let n = self.t.transmit(cmd.bytes_out(), &mut out[..], dur)?;
             let rc = (n >= 10).then(|| u32::from_be_bytes([out[6], out[7], out[8], out[9]]));
             let again = matches!(rc, Some(wire::RC_RETRY | wire::RC_TESTING));
-            if !again || pause > RETRY_MAX_US || cfg!(feature = "canary-no-retry") {
+            if !again || pause > RETRY_MAX_US {
                 return wire::parse_response(&out[..n], tag);
             }
             self.t.pause_us(pause);
@@ -612,9 +612,6 @@ impl<T: Transport> Tpm<T> {
     ) -> Result<Adopted, Error> {
         match self.nv_define(owner_auth, index, attrs, size, auth) {
             Err(Error::Tpm(wire::RC_NV_DEFINED)) => {
-                if cfg!(feature = "canary-nvsquat") {
-                    return Ok(Adopted::Owner);
-                }
                 let p = self.nv_read_public(index)?;
                 let defined = p.attrs & !nv_state(attrs);
                 if p.size != size || p.name_alg != wire::ALG_SHA256 {

@@ -92,7 +92,7 @@ fn rc(code: u32) -> String {
 
 /// **`TPM_RC_RETRY` and `TPM_RC_TESTING` send the command again**, after
 /// 20 ms, then 40 ms: the third answer is the one returned.
-/// **Canary** `canary-no-retry`: the first `TPM_RC_TESTING` is the answer.
+/// **Mutant** `tpm-no-retry`: the first `TPM_RC_TESTING` is the answer.
 #[test]
 fn retry_and_testing_resend() {
     for k in ALL {

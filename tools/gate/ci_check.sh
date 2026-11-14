@@ -14048,6 +14048,18 @@ host_job mutant_row "nvme: doorbell stride canary" nvme-doorbell-stride
 host_job mutant_row "nvme: full as empty canary" nvme-full-empty
 host_job mutant_row "nvme: phase flip canary" nvme-no-phase-flip
 host_job mutant_row "nvme: NLB count canary" nvme-nlb-count
+# TPM (azos_tpm): each mutant puts one TIS, CRB, SPI or command bug back; canary-crb-start
+# stays a feature for the QEMU TPM row.
+host_job mutant_row "tpm: CRB response size canary" tpm-rspsize-crb
+host_job mutant_row "tpm: TIS response size canary" tpm-rspsize-tis
+host_job mutant_row "tpm: expect bit canary" tpm-expect
+host_job mutant_row "tpm: burst count canary" tpm-burst
+host_job mutant_row "tpm: SPI wait state canary" tpm-spi-wait
+host_job mutant_row "tpm: TIS locality release canary" tpm-release-tis
+host_job mutant_row "tpm: CRB locality release canary" tpm-release-crb
+host_job mutant_row "tpm: NV squat canary" tpm-nvsquat
+host_job mutant_row "tpm: policy length canary" tpm-policy-len
+host_job mutant_row "tpm: no retry canary" tpm-no-retry
 # USB host (azos_usb): each canary puts one xHCI/core bug back (a 64-bit DMA
 # address handed to a 32-bit controller, a ring cycle bit, an unplug that leaves
 # the device, a DWC3 gadget port driven as a host, ...) and requires exactly its

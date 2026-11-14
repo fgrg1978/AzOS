@@ -64,7 +64,7 @@ impl<S: SpiCall> SpiTis<S> {
         write: Option<&[u8]>, len: usize,
     ) -> Result<(), BusError> {
         self.xfer(hdr_tx, hdr_rx)?;
-        if !cfg!(feature = "canary-spi-wait") && hdr_rx[3] & 1 == 0 {
+        if hdr_rx[3] & 1 == 0 {
             let mut ready = false;
             for _ in 0..WAIT_RETRIES {
                 let mut b = [0u8; 1];

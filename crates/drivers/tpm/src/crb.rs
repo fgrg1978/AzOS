@@ -198,9 +198,6 @@ impl<A: MmioAccess, C: Clock> Crb<A, C> {
     }
 
     fn release_locality(&mut self, h: u64) -> Result<(), Error> {
-        if cfg!(feature = "canary-release") {
-            return Ok(());
-        }
         self.wr(h + LOC_CTRL, LOC_CTRL_RELINQUISH);
         let c = self.timeouts.c_us;
         self.poll(Wait::Locality, c, |x| {
@@ -299,9 +296,7 @@ impl<A: MmioAccess, C: Clock> Crb<A, C> {
             *b = self.mmio.read8(rb + i as u64);
         }
         let total = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-        if total < HEADER_BYTES
-            || (!cfg!(feature = "canary-rspsize") && (total > rsp.len() || total > self.buf.rsp_span() as usize))
-        {
+        if total < HEADER_BYTES || total > rsp.len() || total > self.buf.rsp_span() as usize {
             return Err(Error::BadResponseSize);
         }
         rsp[..HEADER_BYTES].copy_from_slice(&hdr);
