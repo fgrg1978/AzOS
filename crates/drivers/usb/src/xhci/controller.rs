@@ -530,14 +530,14 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         azos_dma::order::io_wmb();
         let r = &self.regs;
         r.write32(op + regs::CONFIG, self.slots_en as u32);
-        r.write64(op + regs::DCBAAP, self.dcbaa.bus());
-        r.write64(op + regs::CRCR, self.cmd.base() | regs::CRCR_RCS);
+        r.write64_lo_hi(op + regs::DCBAAP, self.dcbaa.bus());
+        r.write64_lo_hi(op + regs::CRCR, self.cmd.base() | regs::CRCR_RCS);
         // Interrupter 0: segment table size, then the dequeue pointer, then
         // the base (writing the base is what arms the ring).
         let ir0 = rt + regs::ir(0);
         r.write32(ir0 + regs::ERSTSZ, 1);
-        r.write64(ir0 + regs::ERDP, self.evt.base());
-        r.write64(ir0 + regs::ERSTBA, self.erst.bus());
+        r.write64_lo_hi(ir0 + regs::ERDP, self.evt.base());
+        r.write64_lo_hi(ir0 + regs::ERSTBA, self.erst.bus());
         r.write32(ir0 + regs::IMAN, regs::IMAN_IP | if self.irq { regs::IMAN_IE } else { 0 });
         r.write32(op + regs::USBCMD, regs::CMD_RS | regs::CMD_HSEE | if self.irq { regs::CMD_INTE } else { 0 });
         wait_reg(&self.regs, &self.clock, op + regs::USBSTS, regs::STS_HCH, 0, HALT_TIMEOUT_US)?;
@@ -667,7 +667,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         // and the interrupt pending flags.
         let ir0 = self.rt + regs::ir(0);
         if any || self.regs.read32(self.op + regs::USBSTS) & regs::STS_EINT != 0 {
-            self.regs.write64(ir0 + regs::ERDP, self.evt.erdp());
+            self.regs.write64_lo_hi(ir0 + regs::ERDP, self.evt.erdp());
             self.regs.write32(self.op + regs::USBSTS, regs::STS_EINT);
             self.regs.write32(ir0 + regs::IMAN, regs::IMAN_IP | if self.irq { regs::IMAN_IE } else { 0 });
         }
@@ -738,7 +738,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
                 // The controller did not answer: stop the command ring so a
                 // late completion cannot be taken for the next command's,
                 // then let the timeout policy decide.
-                self.regs.write64(self.op + regs::CRCR, regs::CRCR_CA);
+                self.regs.write64_lo_hi(self.op + regs::CRCR, regs::CRCR_CA);
                 self.fault(Fault::Timeout, ty, CMD_TIMEOUT_US / 1000);
                 return Err(Error::Timeout);
             }

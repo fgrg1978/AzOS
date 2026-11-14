@@ -11,6 +11,8 @@ description = "Host-side tests for crates/drivers/usb: the xHCI driver, the USB 
 
 [dependencies]
 azos_usb = { path = "../../../crates/drivers/usb", features = ["inspect", "dwc2"] }
+# The controller models are kit windows (`azos_drvkit::model32`).
+azos_drvkit = { path = "../../../crates/drivers/kit", features = ["fake"] }
 azos_rings = { path = "../../../crates/core/rings" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_devif = { path = "../../../crates/core/devif" }

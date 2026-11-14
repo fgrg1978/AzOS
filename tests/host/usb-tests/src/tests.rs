@@ -61,16 +61,18 @@ fn a_dwc3_is_a_host_only_when_the_device_tree_says_so() {
     assert!(!is_host_only(None));
     // PRTCAPDIR becomes host and the rest of GCTL is left alone.
     struct One(core::cell::Cell<u32>);
-    impl azos_usb::hw::Regs for One {
-        fn read32(&self, off: usize) -> u32 {
+    impl One {
+        fn rd(&self, off: usize) -> u32 {
             assert_eq!(off, GCTL);
             self.0.get()
         }
-        fn write32(&self, off: usize, val: u32) {
+        fn wr(&self, off: usize, val: u32) {
             assert_eq!(off, GCTL);
             self.0.set(val)
         }
     }
+
+    azos_drvkit::model32!(One);
     let r = One(core::cell::Cell::new(0x0000_3000 | 0x0400_0001)); // PRTCAPDIR = 3 (otg) plus other bits
     set_host_mode(&r);
     assert_eq!(r.0.get(), GCTL_PRTCAPDIR_HOST | 0x0400_0001);

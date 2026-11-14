@@ -16,38 +16,15 @@
 use azos_drvkit::Mmio;
 use core::ptr;
 
-/// The controller's register window. Offsets are bytes from the start of the
-/// capability registers; the driver adds the operational, runtime and
-/// doorbell bases itself.
-pub trait Regs {
-    fn read32(&self, off: usize) -> u32;
-    fn write32(&self, off: usize, val: u32);
+/// The controller's register window: any kit window. Offsets are bytes from
+/// the start of the capability registers; the driver adds the operational,
+/// runtime and doorbell bases itself. A 64-bit register is written as two
+/// 32-bit accesses, low first ([`Mmio::write64_lo_hi`]): the xHCI
+/// specification allows it for every 64-bit register, and a window that
+/// cannot do a 64-bit access (several SoC buses) then needs no special case.
+pub trait Regs: Mmio {}
 
-    /// A 64-bit register as two 32-bit accesses, low first. The xHCI
-    /// specification allows it for every 64-bit register, and a window that
-    /// cannot do a 64-bit access (several SoC buses) then needs no special
-    /// case.
-    fn read64(&self, off: usize) -> u64 {
-        let lo = self.read32(off) as u64;
-        lo | (self.read32(off + 4) as u64) << 32
-    }
-    fn write64(&self, off: usize, val: u64) {
-        self.write32(off, val as u32);
-        self.write32(off + 4, (val >> 32) as u32);
-    }
-}
-
-/// A kit window is a controller window, its 64-bit registers in two halves.
-impl<M: Mmio + ?Sized> Regs for M {
-    #[inline(always)]
-    fn read32(&self, off: usize) -> u32 {
-        Mmio::read32(self, off)
-    }
-    #[inline(always)]
-    fn write32(&self, off: usize, val: u32) {
-        Mmio::write32(self, off, val)
-    }
-}
+impl<M: Mmio + ?Sized> Regs for M {}
 
 /// Time. The driver waits in small steps, so a virtual clock that advances in
 /// [`Clock::delay_us`] is a complete implementation for a test.

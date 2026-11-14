@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use azos_usb::dwc2::regs::*;
-use azos_usb::hw::{Clock, DmaBuf, Memory, Regs};
+use azos_usb::hw::{Clock, DmaBuf, Memory};
 
 use crate::devices::DevRef;
 
@@ -659,15 +659,17 @@ pub struct Regs2(Rc<Hw2>);
 pub struct Clock2(Rc<Hw2>);
 pub struct Mem2(Rc<Hw2>);
 
-impl Regs for Regs2 {
-    fn read32(&self, off: usize) -> u32 {
+impl Regs2 {
+    fn rd(&self, off: usize) -> u32 {
         self.0.st.borrow_mut().read(off)
     }
-    fn write32(&self, off: usize, val: u32) {
+    fn wr(&self, off: usize, val: u32) {
         let now = self.0.now.get();
         self.0.st.borrow_mut().write(off, val, now)
     }
 }
+
+azos_drvkit::model32!(Regs2);
 
 impl Clock for Clock2 {
     fn now_us(&self) -> u64 {

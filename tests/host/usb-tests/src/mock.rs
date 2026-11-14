@@ -31,7 +31,7 @@ use std::alloc::{alloc_zeroed, Layout};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use azos_usb::hw::{Clock, DmaBuf, Memory, Regs};
+use azos_usb::hw::{Clock, DmaBuf, Memory};
 
 use crate::devices::DevRef;
 
@@ -1281,11 +1281,11 @@ pub struct MockRegs(Rc<Hw>);
 pub struct MockClock(Rc<Hw>);
 pub struct MockMem(Rc<Hw>);
 
-impl Regs for MockRegs {
-    fn read32(&self, off: usize) -> u32 {
+impl MockRegs {
+    fn rd(&self, off: usize) -> u32 {
         self.0.st.borrow_mut().read(off)
     }
-    fn write32(&self, off: usize, val: u32) {
+    fn wr(&self, off: usize, val: u32) {
         let mut st = self.0.st.borrow_mut();
         if off >= DBOFF {
             st.doorbell((off - DBOFF) / 4, val);
@@ -1303,6 +1303,8 @@ impl Regs for MockRegs {
         }
     }
 }
+
+azos_drvkit::model32!(MockRegs);
 
 impl Clock for MockClock {
     fn now_us(&self) -> u64 {
