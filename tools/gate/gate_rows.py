@@ -1138,7 +1138,7 @@ def required_deps(r):
         add(ARCH_DEPS[isa_of(r)].split(), "arch", "the row builds this ISA's kernel")
     if re.search(STD_ROW_RE, r["key"].lower()):
         add(STD_DEPS.split(), "std", "a std program (the SDK) is built from the port layer, the std overlay and the vendored crates")
-    if r["fn"] == "host_canary_row" and len(r["args"]) > 1:
+    if r["fn"] in ("host_canary_row", "host_feature_row", "host_group_row") and len(r["args"]) > 1:
         suite = r["args"][1] if "/" in r["args"][1] else "tests/host/" + r["args"][1]
         add(_path_globs(suite), "crate", "suite " + suite)
     for m in PATH_RE.finditer(text):
