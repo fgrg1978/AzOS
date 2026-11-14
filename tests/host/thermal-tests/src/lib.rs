@@ -864,9 +864,59 @@ mod construction {
     }
 }
 
+/// A fake VideoCore as the mailbox's port: the model is `&mut`, like the
+/// firmware it plays, and its registers are a kit window over it.
+#[cfg(test)]
+mod vc {
+    use azos_drvkit::{Mmio, Width};
+    use azos_firmware::MailboxPort;
+    use std::cell::RefCell;
+
+    pub trait Videocore {
+        fn rd(&mut self, off: usize) -> u32;
+        fn wr(&mut self, off: usize, v: u32);
+        fn bus_addr(&self, buf: *const u8, len: usize) -> Option<u32>;
+        fn clean(&mut self, _buf: *mut u8, _len: usize) {}
+    }
+
+    pub struct Fake<V>(RefCell<V>);
+
+    impl<V> Fake<V> {
+        pub fn new(v: V) -> Self {
+            Fake(RefCell::new(v))
+        }
+        pub fn vc(&mut self) -> &mut V {
+            self.0.get_mut()
+        }
+    }
+
+    impl<V: Videocore> Mmio for Fake<V> {
+        fn load(&self, off: usize, w: Width) -> u64 {
+            assert_eq!(w, Width::W32, "read of {off:#x}");
+            self.0.borrow_mut().rd(off) as u64
+        }
+        fn store(&self, off: usize, w: Width, v: u64) {
+            assert_eq!(w, Width::W32, "write of {off:#x}");
+            self.0.borrow_mut().wr(off, v as u32)
+        }
+        fn base(&self) -> usize {
+            0
+        }
+    }
+
+    impl<V: Videocore> MailboxPort for Fake<V> {
+        fn bus_addr(&self, buf: *const u8, len: usize) -> Option<u32> {
+            self.0.borrow().bus_addr(buf, len)
+        }
+        fn clean(&mut self, buf: *mut u8, len: usize) {
+            self.0.get_mut().clean(buf, len)
+        }
+    }
+}
 
 #[cfg(test)]
 mod firmware {
+    use super::vc::{Fake, Videocore};
     use azos_firmware::*;
 
     /// How the fake VideoCore behaves.
@@ -947,8 +997,8 @@ mod firmware {
         }
     }
 
-    impl MailboxPort for FakeVc {
-        fn read32(&mut self, off: usize) -> u32 {
+    impl Videocore for FakeVc {
+        fn rd(&mut self, off: usize) -> u32 {
             match off {
                 REG_WRITE_STATUS => {
                     if self.mode == Mode::FullForever {
@@ -969,7 +1019,7 @@ mod firmware {
                 _ => panic!("register {off:#x}"),
             }
         }
-        fn write32(&mut self, off: usize, v: u32) {
+        fn wr(&mut self, off: usize, v: u32) {
             assert_eq!(off, REG_WRITE);
             self.wrote.push(v);
             if self.mode == Mode::Silent {
@@ -1045,10 +1095,10 @@ mod firmware {
     /// device" bit is an error, not "off".
     #[test]
     fn power_on_reads_the_state_the_firmware_reached() {
-        let mut mb = Mailbox::new(FakeVc::new(Mode::Normal));
+        let mut mb = Mailbox::new(Fake::new(FakeVc::new(Mode::Normal)));
         assert_eq!(mb.power_on(POWER_DEVICE_USB_HCD), Ok(()));
         assert_eq!(mb.power_on(7), Err(MailboxError::NoDevice));
-        assert_eq!(Mailbox::new(FakeVc::new(Mode::ErrorCode)).power_on(POWER_DEVICE_USB_HCD), Err(MailboxError::Refused));
+        assert_eq!(Mailbox::new(Fake::new(FakeVc::new(Mode::ErrorCode))).power_on(POWER_DEVICE_USB_HCD), Err(MailboxError::Refused));
     }
 
     #[test]
@@ -1066,7 +1116,7 @@ mod firmware {
 
     #[test]
     fn the_answers_are_decoded() {
-        let mut vc = Mailbox::new(FakeVc::new(Mode::Normal));
+        let mut vc = Mailbox::new(Fake::new(FakeVc::new(Mode::Normal)));
         assert_eq!(vc.soc_temperature(), Ok(51_234));
         assert_eq!(vc.arm_clock_rate(), Ok(1_000_000_000));
         assert_eq!(vc.arm_max_clock_rate(), Ok(1_800_000_000));
@@ -1074,38 +1124,38 @@ mod firmware {
         // The firmware rounds what the PLL cannot make.
         assert_eq!(vc.set_arm_clock_rate(1_550_000_000), Ok(1_500_000_000));
         // Every call posted the buffer's bus address with the property channel.
-        assert!(vc.port().wrote.iter().all(|&w| w == (BUS & !0xF) | CHANNEL_PROPERTY));
-        assert_eq!(vc.port().wrote.len(), 5);
+        assert!(vc.port().vc().wrote.iter().all(|&w| w == (BUS & !0xF) | CHANNEL_PROPERTY));
+        assert_eq!(vc.port().vc().wrote.len(), 5);
     }
 
     #[test]
     fn a_negative_temperature_keeps_its_sign() {
         let mut fake = FakeVc::new(Mode::Normal);
         fake.temp = (-5_000i32) as u32;
-        assert_eq!(Mailbox::new(fake).soc_temperature(), Ok(-5_000));
+        assert_eq!(Mailbox::new(Fake::new(fake)).soc_temperature(), Ok(-5_000));
     }
 
     #[test]
     fn a_silent_firmware_times_out_and_a_full_mailbox_times_out() {
-        assert_eq!(Mailbox::new(FakeVc::new(Mode::Silent)).soc_temperature(), Err(MailboxError::Timeout));
-        assert_eq!(Mailbox::new(FakeVc::new(Mode::FullForever)).soc_temperature(), Err(MailboxError::Timeout));
+        assert_eq!(Mailbox::new(Fake::new(FakeVc::new(Mode::Silent))).soc_temperature(), Err(MailboxError::Timeout));
+        assert_eq!(Mailbox::new(Fake::new(FakeVc::new(Mode::FullForever))).soc_temperature(), Err(MailboxError::Timeout));
     }
 
     #[test]
     fn an_error_code_a_foreign_reply_and_a_tag_without_response_are_refused() {
-        assert_eq!(Mailbox::new(FakeVc::new(Mode::ErrorCode)).soc_temperature(), Err(MailboxError::Refused));
-        assert_eq!(Mailbox::new(FakeVc::new(Mode::OtherBuffer)).soc_temperature(), Err(MailboxError::Mismatch));
-        assert_eq!(Mailbox::new(FakeVc::new(Mode::NoResponseBit)).soc_temperature(), Err(MailboxError::NoResponse));
+        assert_eq!(Mailbox::new(Fake::new(FakeVc::new(Mode::ErrorCode))).soc_temperature(), Err(MailboxError::Refused));
+        assert_eq!(Mailbox::new(Fake::new(FakeVc::new(Mode::OtherBuffer))).soc_temperature(), Err(MailboxError::Mismatch));
+        assert_eq!(Mailbox::new(Fake::new(FakeVc::new(Mode::NoResponseBit))).soc_temperature(), Err(MailboxError::NoResponse));
     }
 
     #[test]
     fn a_flood_of_foreign_words_cannot_hold_the_caller() {
-        assert_eq!(Mailbox::new(FakeVc::new(Mode::Flood)).soc_temperature(), Err(MailboxError::Timeout));
+        assert_eq!(Mailbox::new(Fake::new(FakeVc::new(Mode::Flood))).soc_temperature(), Err(MailboxError::Timeout));
     }
 
     #[test]
     fn a_reply_for_another_channel_is_skipped() {
-        assert_eq!(Mailbox::new(FakeVc::new(Mode::ForeignChannelFirst)).soc_temperature(), Ok(51_234));
+        assert_eq!(Mailbox::new(Fake::new(FakeVc::new(Mode::ForeignChannelFirst))).soc_temperature(), Ok(51_234));
     }
 
     /// A VideoCore that takes the post and answers only when the test says
@@ -1135,8 +1185,8 @@ mod firmware {
         }
     }
 
-    impl MailboxPort for LateVc {
-        fn read32(&mut self, off: usize) -> u32 {
+    impl Videocore for LateVc {
+        fn rd(&mut self, off: usize) -> u32 {
             match off {
                 REG_WRITE_STATUS => 0,
                 REG_READ_STATUS => {
@@ -1150,7 +1200,7 @@ mod firmware {
                 _ => panic!("register {off:#x}"),
             }
         }
-        fn write32(&mut self, off: usize, v: u32) {
+        fn wr(&mut self, off: usize, v: u32) {
             assert_eq!(off, REG_WRITE);
             self.asked += 1;
             self.posted.push((v, self.buf as usize));
@@ -1165,12 +1215,12 @@ mod firmware {
 
     #[test]
     fn the_buffer_the_firmware_may_still_write_is_the_mailboxs_own() {
-        let mut mb = Mailbox::new(LateVc::new());
+        let mut mb = Mailbox::new(Fake::new(LateVc::new()));
         assert_eq!(mb.soc_temperature(), Err(MailboxError::Timeout));
-        let me = &mb as *const Mailbox<LateVc> as usize;
-        let at = mb.port().posted[0].1;
+        let me = &mb as *const Mailbox<Fake<LateVc>> as usize;
+        let at = mb.port().vc().posted[0].1;
         assert!(
-            (me..me + core::mem::size_of::<Mailbox<LateVc>>()).contains(&at),
+            (me..me + core::mem::size_of::<Mailbox<Fake<LateVc>>>()).contains(&at),
             "the posted buffer is inside the Mailbox, not on a caller's stack frame that ends with the call"
         );
         assert!(mb.pending());
@@ -1178,25 +1228,25 @@ mod firmware {
 
     #[test]
     fn a_call_that_gave_up_posts_nothing_until_the_late_answer_is_drained() {
-        let mut mb = Mailbox::new(LateVc::new());
+        let mut mb = Mailbox::new(Fake::new(LateVc::new()));
         assert_eq!(mb.soc_temperature(), Err(MailboxError::Timeout));
         // Still silent: the buffer is the firmware's, so nothing is posted.
         assert_eq!(mb.soc_temperature(), Err(MailboxError::Pending));
         assert_eq!(mb.arm_clock_rate(), Err(MailboxError::Pending));
-        assert_eq!(mb.port().asked, 1);
+        assert_eq!(mb.port().vc().asked, 1);
         // The late answer lands in the mailbox's buffer, harming nothing.
-        mb.port().deliver();
+        mb.port().vc().deliver();
         // The next call reclaims the buffer, then posts and waits again.
         assert_eq!(mb.soc_temperature(), Err(MailboxError::Timeout));
-        assert_eq!(mb.port().asked, 2);
-        mb.port().deliver();
+        assert_eq!(mb.port().vc().asked, 2);
+        mb.port().vc().deliver();
         assert_eq!(mb.soc_temperature(), Err(MailboxError::Timeout));
-        assert_eq!(mb.port().asked, 3);
+        assert_eq!(mb.port().vc().asked, 3);
     }
 
     #[test]
     fn a_mailbox_that_answers_in_time_is_not_pending_and_may_move() {
-        let mut vc = Mailbox::new(FakeVc::new(Mode::Normal));
+        let mut vc = Mailbox::new(Fake::new(FakeVc::new(Mode::Normal)));
         assert_eq!(vc.soc_temperature(), Ok(51_234));
         assert!(!vc.pending());
         let mut boxed = Box::new(vc);
@@ -1205,19 +1255,19 @@ mod firmware {
 
     #[test]
     fn a_mailbox_moved_while_an_answer_is_owed_never_posts_again() {
-        let mut mb = Mailbox::new(LateVc::new());
+        let mut mb = Mailbox::new(Fake::new(LateVc::new()));
         assert_eq!(mb.soc_temperature(), Err(MailboxError::Timeout));
-        mb.port().deliver();
+        mb.port().vc().deliver();
         // The firmware answered the old address; this is a copy elsewhere.
         let mut moved = Box::new(mb);
         assert_eq!(moved.soc_temperature(), Err(MailboxError::Moved));
         assert_eq!(moved.arm_clock_rate(), Err(MailboxError::Moved));
-        assert_eq!(moved.port().asked, 1);
+        assert_eq!(moved.port().vc().asked, 1);
     }
 
     #[test]
     fn a_word_for_our_channel_that_is_not_ours_leaves_the_answer_owed() {
-        let mut mb = Mailbox::new(FakeVc::new(Mode::OtherBuffer));
+        let mut mb = Mailbox::new(Fake::new(FakeVc::new(Mode::OtherBuffer)));
         assert_eq!(mb.soc_temperature(), Err(MailboxError::Mismatch));
         assert!(mb.pending(), "ours may still come");
     }
@@ -1238,12 +1288,12 @@ mod firmware {
     struct Unreachable {
         touched: u32,
     }
-    impl MailboxPort for Unreachable {
-        fn read32(&mut self, _off: usize) -> u32 {
+    impl Videocore for Unreachable {
+        fn rd(&mut self, _off: usize) -> u32 {
             self.touched += 1;
             STATUS_EMPTY
         }
-        fn write32(&mut self, _off: usize, _v: u32) {
+        fn wr(&mut self, _off: usize, _v: u32) {
             self.touched += 1;
         }
         fn bus_addr(&self, _buf: *const u8, _len: usize) -> Option<u32> {
@@ -1253,9 +1303,9 @@ mod firmware {
 
     #[test]
     fn a_buffer_the_videocore_cannot_reach_is_never_posted() {
-        let mut mb = Mailbox::new(Unreachable { touched: 0 });
+        let mut mb = Mailbox::new(Fake::new(Unreachable { touched: 0 }));
         assert_eq!(mb.soc_temperature(), Err(MailboxError::BadAddress));
-        assert_eq!(mb.port().touched, 0, "no register was written: the firmware would answer elsewhere");
+        assert_eq!(mb.port().vc().touched, 0, "no register was written: the firmware would answer elsewhere");
         // The buffer is still ours: nothing is owed.
         assert!(!mb.pending());
     }
@@ -1628,6 +1678,7 @@ mod runtime {
 
 #[cfg(test)]
 mod rpi {
+    use super::vc::{Fake, Videocore};
     use super::model;
     use super::thermal::{zone, PASSIVE};
     use azos_energy::model::{EnergyModel, ModelSource, Opp};
@@ -1668,8 +1719,8 @@ mod rpi {
         asked: Vec<(u32, u32)>,
     }
 
-    impl MailboxPort for Vc {
-        fn read32(&mut self, off: usize) -> u32 {
+    impl Videocore for Vc {
+        fn rd(&mut self, off: usize) -> u32 {
             match off {
                 REG_WRITE_STATUS => 0,
                 REG_READ_STATUS => {
@@ -1683,7 +1734,7 @@ mod rpi {
                 _ => unreachable!(),
             }
         }
-        fn write32(&mut self, _off: usize, v: u32) {
+        fn wr(&mut self, _off: usize, v: u32) {
             let w = self.buf as *mut u32;
             unsafe {
                 let id = *w.add(2);
@@ -1738,15 +1789,15 @@ mod rpi {
         }
     }
 
-    fn fw(v: Vc) -> RpiFirmware<Vc> {
-        RpiFirmware::new(Mailbox::new(v))
+    fn fw(v: Vc) -> RpiFirmware<Fake<Vc>> {
+        RpiFirmware::new(Mailbox::new(Fake::new(v)))
     }
 
     /// A firmware that has been probed.
-    fn probed(v: Vc) -> RpiFirmware<Vc> {
+    fn probed(v: Vc) -> RpiFirmware<Fake<Vc>> {
         let mut f = fw(v);
         f.probe_clock().unwrap();
-        f.mbox.port().asked.clear();
+        f.mbox.port().vc().asked.clear();
         f
     }
 
@@ -1754,8 +1805,8 @@ mod rpi {
         Opp { freq_khz: khz, capacity: 512, power_mw: 400 }
     }
 
-    fn sets(f: &mut RpiFirmware<Vc>) -> Vec<u32> {
-        f.mbox.port().asked.iter().filter(|a| a.0 == TAG_SET_CLOCK_RATE).map(|a| a.1).collect()
+    fn sets(f: &mut RpiFirmware<Fake<Vc>>) -> Vec<u32> {
+        f.mbox.port().vc().asked.iter().filter(|a| a.0 == TAG_SET_CLOCK_RATE).map(|a| a.1).collect()
     }
 
     #[test]
@@ -1780,7 +1831,7 @@ mod rpi {
         assert_eq!(f.clock(), Some(ArmClock { min_hz: 1_500_000_000, max_hz: 2_400_000_000 }));
         // All three were asked, for the ARM clock (id 3).
         assert_eq!(
-            f.mbox.port().asked.iter().map(|a| a.0).collect::<Vec<_>>(),
+            f.mbox.port().vc().asked.iter().map(|a| a.0).collect::<Vec<_>>(),
             [TAG_GET_CLOCK_RATE, TAG_GET_MIN_CLOCK_RATE, TAG_GET_MAX_CLOCK_RATE]
         );
     }
@@ -1789,7 +1840,7 @@ mod rpi {
     fn an_object_that_was_not_probed_is_no_actuator_and_posts_nothing() {
         let mut f = fw(vc(CODE_RESPONSE_OK));
         assert_eq!(f.set_opp(0, &opp(2_000_000)), Err(ActuateError::Unsupported));
-        assert!(f.mbox.port().asked.is_empty());
+        assert!(f.mbox.port().vc().asked.is_empty());
     }
 
     #[test]
@@ -1800,9 +1851,9 @@ mod rpi {
         let mut f = fw(v);
         assert_eq!(f.probe_clock(), Err(ProbeError::Firmware(MailboxError::NoResponse)));
         assert_eq!(f.clock(), None);
-        f.mbox.port().asked.clear();
+        f.mbox.port().vc().asked.clear();
         assert_eq!(f.set_opp(0, &opp(2_000_000)), Err(ActuateError::Unsupported));
-        assert!(f.mbox.port().asked.is_empty(), "nothing was posted to a firmware that cannot move the clock");
+        assert!(f.mbox.port().vc().asked.is_empty(), "nothing was posted to a firmware that cannot move the clock");
         // A firmware that refuses the messages altogether is the same.
         let mut f = fw(vc(CODE_RESPONSE_ERROR));
         assert_eq!(f.probe_clock(), Err(ProbeError::Firmware(MailboxError::Refused)));
@@ -1843,7 +1894,7 @@ mod rpi {
     fn a_failed_probe_takes_back_an_actuator_an_earlier_one_found() {
         let mut f = fw(vc(CODE_RESPONSE_OK));
         f.probe_clock().unwrap();
-        f.mbox.port().range = false;
+        f.mbox.port().vc().range = false;
         assert!(f.probe_clock().is_err());
         assert_eq!(f.clock(), None);
     }
@@ -1853,12 +1904,12 @@ mod rpi {
         let mut f = probed(vc(CODE_RESPONSE_OK));
         assert_eq!(f.set_opp(0, &opp(1_800_000)), Ok(()));
         // The current rate was read, then the request carried the OPP in Hz.
-        assert_eq!(f.mbox.port().asked, [(TAG_GET_CLOCK_RATE, 0), (TAG_SET_CLOCK_RATE, 1_800_000_000)]);
+        assert_eq!(f.mbox.port().vc().asked, [(TAG_GET_CLOCK_RATE, 0), (TAG_SET_CLOCK_RATE, 1_800_000_000)]);
         assert_eq!(f.mbox.arm_clock_rate(), Ok(1_800_000_000));
         // One cluster: any other domain is not ours.
-        f.mbox.port().asked.clear();
+        f.mbox.port().vc().asked.clear();
         assert_eq!(f.set_opp(1, &opp(1_800_000)), Err(ActuateError::Unsupported));
-        assert!(f.mbox.port().asked.is_empty());
+        assert!(f.mbox.port().vc().asked.is_empty());
     }
 
     #[test]
@@ -1867,7 +1918,7 @@ mod rpi {
         assert_eq!(f.set_opp(0, &opp(1_000_000)), Err(ActuateError::Refused), "below the minimum");
         assert_eq!(f.set_opp(0, &opp(2_600_000)), Err(ActuateError::Refused), "above the maximum");
         assert_eq!(f.set_opp(0, &opp(u32::MAX)), Err(ActuateError::Refused), "kHz to Hz overflows");
-        assert!(f.mbox.port().asked.is_empty(), "{:?}", f.mbox.port().asked);
+        assert!(f.mbox.port().vc().asked.is_empty(), "{:?}", f.mbox.port().vc().asked);
         // The edges of the range are in it.
         assert_eq!(f.set_opp(0, &opp(1_500_000)), Ok(()));
         assert_eq!(f.set_opp(0, &opp(2_400_000)), Ok(()));
@@ -1914,7 +1965,7 @@ mod rpi {
         let mut v = vc(CODE_RESPONSE_OK);
         v.pll = Pll::Up;
         let mut f = probed(v);
-        f.mbox.port().cur = 1_700_000_000;
+        f.mbox.port().vc().cur = 1_700_000_000;
         assert_eq!(f.set_opp(0, &opp(2_000_000)), Ok(()));
         assert_eq!(f.mbox.arm_clock_rate(), Ok(2_000_000_000));
     }
@@ -1922,7 +1973,7 @@ mod rpi {
     #[test]
     fn a_firmware_error_is_a_refusal() {
         let mut f = probed(vc(CODE_RESPONSE_OK));
-        f.mbox.port().code = CODE_RESPONSE_ERROR;
+        f.mbox.port().vc().code = CODE_RESPONSE_ERROR;
         assert_eq!(f.set_opp(0, &opp(1_800_000)), Err(ActuateError::Refused));
     }
 
@@ -1939,7 +1990,7 @@ mod rpi {
 
     /// The firmware over the shared test model's span (500 MHz .. 2 GHz,
     /// 100 MHz steps), booted at the top and at `temp` milli-degrees.
-    fn pi_with_model_range(temp: i32) -> RpiFirmware<Vc> {
+    fn pi_with_model_range(temp: i32) -> RpiFirmware<Fake<Vc>> {
         let mut v = vc(CODE_RESPONSE_OK);
         v.min = 500_000_000;
         v.max = 2_000_000_000;
@@ -1966,7 +2017,7 @@ mod rpi {
         assert_eq!(sets(&mut f), [1_500_000_000], "one request: the floor held the rest");
         assert_eq!(s.level, LEVEL_CAUTIOUS);
         // Cool: the governor gets the top back.
-        f.mbox.port().temp = 30_000;
+        f.mbox.port().vc().temp = 30_000;
         for k in 0..4 {
             r.tick(&mut f, &m, 1_000 + k * 100, &inp);
         }
@@ -1986,7 +2037,7 @@ mod rpi {
         let khz: Vec<u32> = d.opps().iter().map(|o| o.freq_khz).collect();
         assert_eq!(khz, (15..=24).map(|h| h * 100_000).collect::<Vec<_>>(), "min, a step of 100 MHz, max");
         assert!(d.opps().iter().all(|o| o.power_mw > 0), "a model with a zero power is refused");
-        assert!(f.mbox.port().asked.is_empty(), "the table is made from the probe; no clock was asked or moved");
+        assert!(f.mbox.port().vc().asked.is_empty(), "the table is made from the probe; no clock was asked or moved");
     }
 
     #[test]
@@ -2047,7 +2098,7 @@ mod rpi {
         v.temp = PASSIVE + 1_000;
         let mut f = fw(v);
         assert!(f.probe_clock().is_err());
-        f.mbox.port().asked.clear();
+        f.mbox.port().vc().asked.clear();
         let mut inp = Inputs::IDLE;
         inp.want[0] = Some(3);
         let mut s = Settled { level: 0, shutdown: false };

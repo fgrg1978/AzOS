@@ -1038,7 +1038,7 @@ fan = ["thermal", "azos_thermal/fan", "azos_syscall/fan", "dep:azos_drv_actuator
 # Their tachometers, speed and stall record (Kconfig FAN_TACH).
 fan-tach = ["fan", "azos_thermal/fan-tach"]
 # The Raspberry Pi VideoCore mailbox (Kconfig RPI_FIRMWARE): power domains, and thermal.
-rpi-firmware = ["dep:azos_firmware"]
+rpi-firmware = ["dep:azos_firmware", "dep:azos_drvkit"]
 # The thermal gate row (`kernel/src/smokes/thermal_smoke.rs`): the real runtime
 # and task over a fake board (a scripted temperature, a clock that remembers)
 # and the balanced fake model, whose WCET reference clocks are the floors the

@@ -17,7 +17,7 @@
 //!   [`MsgBuf::get_max_clock_rate`], [`MsgBuf::set_clock_rate`],
 //!   [`MsgBuf::set_power_state`], each with its decoder.
 //! * [`Mailbox`] posts a message through a [`MailboxPort`] (the register
-//!   file, the cache maintenance and the bus address of the buffer, supplied
+//!   window, the cache maintenance and the bus address of the buffer, supplied
 //!   by the board) and waits, bounded, for the VideoCore's answer.
 //!   [`MmioPort`] is the memory-mapped port, with the bus window
 //!   ([`BusWindow`]) the board's SoC is known to use and the platform's
@@ -51,6 +51,8 @@
 
 #![cfg_attr(target_os = "none", no_std)]
 #![deny(missing_docs)]
+
+use azos_drvkit::{Mmio, Width};
 
 /// The property-tags channel, ARM to VideoCore.
 pub const CHANNEL_PROPERTY: u32 = 8;
@@ -327,12 +329,10 @@ impl<const N: usize> Default for MsgBuf<N> {
     }
 }
 
-/// What the board supplies to reach the mailbox.
-pub trait MailboxPort {
-    /// Read the register at byte offset `off`.
-    fn read32(&mut self, off: usize) -> u32;
-    /// Write the register at byte offset `off`.
-    fn write32(&mut self, off: usize, v: u32);
+/// What the board supplies to reach the mailbox: its register window (the
+/// `azos_drvkit::Mmio` the port is), and the message buffer's bus address and
+/// cache maintenance.
+pub trait MailboxPort: Mmio {
     /// The VideoCore's bus address of the `len` bytes at `buf` (the CPU
     /// physical address with the board's bus alias applied; 16-byte
     /// aligned), or `None` when the VideoCore cannot reach all of them: the
@@ -581,38 +581,43 @@ pub trait DmaHooks {
     fn invalidate(&mut self, buf: *mut u8, len: usize);
 }
 
-/// The memory-mapped port: the registers at `base` (the `reg` of the
-/// `brcm,bcm2835-mbox` node, translated to a CPU address), the board's bus
-/// window, and the platform's hooks.
-pub struct MmioPort<H> {
-    base: usize,
+/// The memory-mapped port: the registers (the window of the `reg` of the
+/// `brcm,bcm2835-mbox` node), the board's bus window, and the platform's
+/// hooks.
+pub struct MmioPort<R, H> {
+    regs: R,
     window: BusWindow,
     hooks: H,
 }
 
-impl<H: DmaHooks> MmioPort<H> {
-    /// A port at `base`.
+impl<R: Mmio, H: DmaHooks> MmioPort<R, H> {
+    /// A port over the mailbox registers `regs`.
     ///
     /// # Safety
-    /// `base` must be the mailbox register block, mapped as device memory,
-    /// and the [`Mailbox`] over this port (whose buffer the firmware reads
-    /// and writes) must live in memory the VideoCore can reach through
-    /// `window` (the port checks the address, not that `window` is the
-    /// board's).
-    pub const unsafe fn new(base: usize, window: BusWindow, hooks: H) -> Self {
-        Self { base, window, hooks }
+    /// The [`Mailbox`] over this port (whose buffer the firmware reads and
+    /// writes) must live in memory the VideoCore can reach through `window`
+    /// (the port checks the address, not that `window` is the board's).
+    pub const unsafe fn new(regs: R, window: BusWindow, hooks: H) -> Self {
+        Self { regs, window, hooks }
     }
 }
 
-impl<H: DmaHooks> MailboxPort for MmioPort<H> {
-    fn read32(&mut self, off: usize) -> u32 {
-        // SAFETY: `new`'s contract: `base` is the mapped register block.
-        unsafe { azos_arch_api::mmio::read32(self.base + off) }
+impl<R: Mmio, H> Mmio for MmioPort<R, H> {
+    #[inline(always)]
+    fn load(&self, off: usize, w: Width) -> u64 {
+        self.regs.load(off, w)
     }
-    fn write32(&mut self, off: usize, v: u32) {
-        // SAFETY: as above.
-        unsafe { azos_arch_api::mmio::write32(self.base + off, v) }
+    #[inline(always)]
+    fn store(&self, off: usize, w: Width, v: u64) {
+        self.regs.store(off, w, v)
     }
+    #[inline(always)]
+    fn base(&self) -> usize {
+        self.regs.base()
+    }
+}
+
+impl<R: Mmio, H: DmaHooks> MailboxPort for MmioPort<R, H> {
     fn bus_addr(&self, buf: *const u8, len: usize) -> Option<u32> {
         self.window.bus_addr(self.hooks.phys(buf), len)
     }

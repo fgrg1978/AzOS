@@ -50,7 +50,7 @@ impl DmaHooks for Hooks {
     }
 }
 
-type Port = MmioPort<Hooks>;
+type Port = MmioPort<azos_drvkit::Window, Hooks>;
 
 /// What holds the mailbox: the thermal task's board object around it, or the
 /// mailbox alone. Either way there is one, so the power requests and the
@@ -116,10 +116,11 @@ pub(crate) fn enable(root: &[u8]) -> bool {
         return true;
     }
     // SAFETY: `base` is the window `attach` was given, mapped as device
-    // memory by the probe; the mailbox lives in the `RPI` static, in kernel
-    // memory, and `bus_addr` checks its physical address against `window`
-    // for every message.
-    let port = unsafe { MmioPort::new(base, window, Hooks) };
+    // memory by the probe, and the port touches only the mailbox registers
+    // in it; the mailbox lives in the `RPI` static, in kernel memory, and
+    // `bus_addr` checks its physical address against `window` for every
+    // message.
+    let port = unsafe { MmioPort::new(azos_drvkit::Window::new(base), window, Hooks) };
     *rpi = Some(board(Mailbox::new(port)));
     true
 }
