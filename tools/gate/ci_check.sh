@@ -13408,6 +13408,28 @@ host_job host_canary_row "mcp2515: INT polarity canary" drivers-tests mcp2515-in
 host_job host_canary_row "mcp2515: RX order canary" drivers-tests mcp2515-rx-order-canary a_frame_rolled_over_during_a_service_is_read_in_that_pass
 host_job host_canary_row "mcp2515: mode revert canary" drivers-tests mcp2515-mode-revert-canary a_mode_change_that_cannot_land_is_taken_back
 host_job host_canary_row "mcp2515: listen first canary" drivers-tests mcp2515-join-blind-canary the_chip_listens_until_a_frame_proves_the_bitrate
+# SPI masters (crates/drivers/bus/src/spi_ctl.rs, spi_pl022.rs, spi_dw.rs;
+# Kconfig SPI_PL022, SPI_DESIGNWARE): the bus rules and each driver against a
+# register-level model of its block (drivers-tests spi_*_tests.rs, run by the
+# suite with `spi-masters` on), and without them (`--no-default-features`):
+# the `Spi` interface over the simulation alone.
+host_job host_group_row "spi: masters against their models" drivers-tests spi_
+host_job can_off_row "spi: no masters, the simulation" the_spi_port_transfers_reads_and_configures_the_simulated_bus
+host_job host_canary_row "spi: cs polarity canary" drivers-tests spi-cs-polarity-canary pl022_a_gpio_chip_select_frames_the_transfer_and_is_held_on_request
+host_job host_canary_row "spi: held bus canary" drivers-tests spi-hold-canary a_held_chip_select_owns_the_bus_until_it_is_given_back
+host_job host_canary_row "spi: native frame canary" drivers-tests spi-native-frame-canary spi_ctl_tests::a_native_chip_select_frames_one_fifo
+host_job host_canary_row "pl022: divider canary" drivers-tests spi-pl022-divider-canary pl022_divider_is_the_fastest_rate_not_above_the_request
+host_job host_canary_row "pl022: identity canary" drivers-tests spi-pl022-identity-canary pl022_probe_checks_the_identity_and_wants_a_clock
+host_job host_canary_row "pl022: in flight canary" drivers-tests spi-pl022-inflight-canary pl022_a_long_transfer_on_a_gpio_chip_select_keeps_a_fifo_in_flight
+host_job host_canary_row "pl022: overrun canary" drivers-tests spi-pl022-overrun-canary pl022_an_overrun_fails_the_transfer
+host_job host_canary_row "pl022: timeout canary" drivers-tests spi-pl022-timeout-canary pl022_a_stuck_controller_times_out_within_the_wire_budget
+host_job host_canary_row "dw ssi: even divider canary" drivers-tests spi-dw-odd-divider-canary dw_divider_is_even_and_the_fastest_rate_not_above_the_request
+host_job host_canary_row "dw ssi: native cs canary" drivers-tests spi-dw-native-cs-canary dw_a_native_chip_select_is_one_assertion_per_transfer
+host_job host_canary_row "dw ssi: overrun canary" drivers-tests spi-dw-overrun-canary dw_an_overrun_fails_the_transfer
+host_job host_canary_row "dw ssi: timeout canary" drivers-tests spi-dw-timeout-canary dw_a_stuck_controller_times_out_within_the_wire_budget
+# kernel/src/boot/tpm.rs: a SPI TPM is probed only behind a driven controller
+# (SPI_CONTROLLER_DRIVEN), and the chip select is not looked at otherwise.
+host_job host_canary_row "tpm: SPI gate canary" tpm-tests canary-spi-gate a_tpm_on_spi_is_probed_only_behind_a_driven_controller
 host_job host_canary_row "net queue: unplugged NIC batch canary" drivers-tests net-queue-gated-end,net-queue-no-slot-reset a_pass_closes_the_batches_it_opened_on_a_nic_that_was_unplugged_meanwhile
 host_job host_canary_row "net queue: replugged NIC canary" drivers-tests net-queue-no-slot-reset a_replugged_usb_nic_does_not_inherit_the_batch_of_the_one_before
 host_job host_canary_row "net queue: batch end canary" drivers-tests net-queue-no-end-ring a_lone_frame_rings_at_once_a_batched_one_at_the_end_and_flush_does_not_wait
@@ -16491,6 +16513,32 @@ if eg_out="$(make -s ARCH=riscv64 CHECK_APPEND='CONFIG_EFFECT_WRITE_AHEAD=y' che
    && ! grep -q '^CONFIG_USE_ROBOT=y' "$AZOS_OUT/build/check-riscv64-generic.config"; then ok
 else bad; printf '%s\n' "${eg_out:-the cell did not expand to the gate on without USE_ROBOT}" | grep -E "^error" -A4 | sed -n 1,8p | sed 's/^/      /'; fi
 fi; ci_row_end
+
+# The SPI masters on their boards (BUILD_TYPE_DEV, the test key): the VisionFive
+# 2 with its PL022 (SPI_CONTROLLER_DRIVEN, and with it the MCP2515, on) and
+# without it (no controller: SPI_CONTROLLER_DRIVEN off), the Raspberry Pi 5
+# with its DesignWare SSI and without it.
+spi_board_row() { # <label> <arch> <defconfig> <tag> <want: y|n> [line]
+    local label="$1" arch="$2" def="$3" tag="$4" want="$5" sb_out cfg cell
+    ci_row_begin "$label" || return 0
+    printf "  %-26s" "${label}..."
+    cfg="$AZOS_OUT/build/check-${arch}-${tag}.config"
+    cell="$AZOS_OUT/build/${tag}-def.config"
+    mkdir -p "$AZOS_OUT/build"
+    { cat "$def"; echo "CONFIG_BUILD_TYPE_DEV=y"; [ -n "${6:-}" ] && echo "$6"; } >"$cell"
+    local got=n
+    if sb_out="$(make -s ARCH="$arch" "CHECK_DEFCONFIG_${arch}=${cell}" CHECK_PRESET="$tag" check 2>&1)"; then
+        grep -q '^CONFIG_SPI_CONTROLLER_DRIVEN=y' "$cfg" && got=y
+    else got=build
+    fi
+    if [ "$got" = "$want" ]; then ok
+    else bad; printf '%s\n' "${sb_out:-SPI_CONTROLLER_DRIVEN is not ${want}}" | grep -E "^error" -A4 | sed -n 1,8p | sed 's/^/      /'; fi
+    ci_row_end
+}
+spi_board_row "config: vf2 PL022 type-checks" riscv64 config/defconfigs/robot-sbc-riscv64+vf2.config spi-vf2 y
+spi_board_row "config: vf2 no PL022 type-checks" riscv64 config/defconfigs/robot-sbc-riscv64+vf2.config spi-vf2-off n '# CONFIG_SPI_PL022 is not set'
+spi_board_row "config: rpi5 DW SSI type-checks" aarch64 config/defconfigs/robot-sbc-aarch64+rpi5.config spi-rpi5 y
+spi_board_row "config: rpi5 no DW SSI type-checks" aarch64 config/defconfigs/robot-sbc-aarch64+rpi5.config spi-rpi5-off n '# CONFIG_SPI_DESIGNWARE is not set'
 
 # aead-link-tests asserts the LINK_PROVISIONING_ENFORCED const in BOTH
 # feature states, and the enforced arm only compiles under the feature —
