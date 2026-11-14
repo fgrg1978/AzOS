@@ -11,7 +11,7 @@
 //! register window ([`Mmio`]), the clock ([`Ticks`]) and the DMA domain ([`DmaOps`]), so the whole
 //! bring-up sequence, the descriptor rings and the MDIO/PHY state machine run
 //! on the host against a model of the device (`tests/host/drivers-tests`,
-//! `dwmac_tests.rs`); [`board`] (feature `vf2`) is the statics, the interrupt
+//! `dwmac_tests.rs`); [`board`] (feature `starfive`) is the statics, the interrupt
 //! hook and the [`NetQueue`] face the kernel uses.
 //!
 //! # What the DTS settles, and what it does not

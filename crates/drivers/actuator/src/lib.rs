@@ -28,7 +28,7 @@ pub mod pwm_claim;
 pub mod pwm_range;
 
 /// The channels the kernel's stop holds (the simulated and VF2 `pwm`).
-#[cfg(not(feature = "spacemit"))]
+#[cfg(any(feature = "starfive", not(feature = "spacemit")))]
 pub mod pwm_hold;
 
 // PID velocity controller for wheeled robots (4WD differential drive).

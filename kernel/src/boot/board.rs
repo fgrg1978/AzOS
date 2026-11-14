@@ -36,9 +36,9 @@ fn pwm_channels() -> usize {
 /// (the `pwm_channel_is_motor_bound`/`gpio_pin_is_motor_bound` guards,
 /// and the `reflex-smoke` task, all need this).
 ///
-/// On a board (`vf2`, `k1`) the controllers are the device tree's: the hardware
-/// bus binds `i2c`, `pwm` and `sfctemp` (`vf2`) or `i2c` (`k1`: the
-/// other K1 controllers have no native driver yet) to their nodes here, and
+/// With a SoC driver set the controllers are the device tree's: the hardware
+/// bus binds `i2c`, `pwm` and `sfctemp` (StarFive) or `i2c` and `pwm`
+/// (SpacemiT) to their nodes here, and
 /// the thermal sensors of the boards that have one (the K1's temperature block,
 /// the Raspberry Pi's mailbox; GPIO and the watchdog bound earlier,
 /// `kernel_main`), and a node the tree lacks leaves its controller absent.
@@ -73,7 +73,7 @@ pub(crate) fn install_board_hw() {
     #[cfg(feature = "spi-dw")]
     super::hwbus::bind(&["spi-dw"]);
     #[cfg(feature = "starfive")]
-    super::hwbus::bind(&[#[cfg(feature = "board-io")] "pwm", "sfctemp"]);
+    super::hwbus::bind(&[#[cfg(all(feature = "board-io", not(feature = "spacemit")))] "pwm", "sfctemp"]);
     // The K1's temperature block (Kconfig SOC_K1 and THERMAL).
     #[cfg(all(feature = "soc-k1", feature = "thermal"))]
     super::hwbus::bind(&["k1-tsensor"]);
@@ -95,13 +95,7 @@ pub(crate) fn install_board_hw() {
     azos_drv_bus::i2c::i2c_init();
     // What the tree's nodes bound, not what the drivers could drive: a node the
     // tree lacks (or a bind that failed) leaves its controller absent.
-    #[cfg(feature = "starfive")]
-    kprintln!("[HW] GPIO {}, PWM {}, I2C {} of {} buses bound",
-        if azos_drv_gpio::gpio::gpio_has_hardware() { "bound" } else { "ABSENT" },
-        pwm_state(),
-        azos_drv_bus::i2c::i2c_buses_attached(),
-        azos_drv_bus::i2c::I2C_BUS_COUNT);
-    #[cfg(feature = "spacemit")]
+    #[cfg(any(feature = "starfive", feature = "spacemit"))]
     kprintln!("[HW] GPIO {}, PWM {}, I2C {} of {} buses bound",
         if azos_drv_gpio::gpio::gpio_has_hardware() { "bound" } else { "ABSENT" },
         pwm_state(),

@@ -407,7 +407,7 @@ pub use sim::*;
 // already the right register.
 
 #[cfg(feature = "starfive")]
-mod mmio {
+pub mod mmio {
     use super::*;
     use crate::gpio_jh7110_irq::Jh7110Irq;
     use azos_drvkit::Mmio;
@@ -771,7 +771,7 @@ mod mmio {
 
 }
 
-#[cfg(feature = "starfive")]
+#[cfg(all(feature = "starfive", not(feature = "spacemit")))]
 pub use mmio::*;
 
 // ── SpacemiT K1: `spacemit,k1-gpio` ──────────────────────────────────────────
@@ -801,7 +801,7 @@ pub use mmio::*;
 //   BPI-F3's user LED, GPIO 96) are not reachable until that constant moves.
 
 #[cfg(feature = "spacemit")]
-mod k1 {
+pub mod k1 {
     use super::*;
     use crate::gpio_k1::{K1Gpio, PINS, PINS_PER_BANK};
     use crate::hold::PinHold;
@@ -1060,5 +1060,58 @@ mod k1 {
     }
 }
 
-#[cfg(feature = "spacemit")]
+#[cfg(all(feature = "spacemit", not(feature = "starfive")))]
 pub use k1::*;
+
+// ── Both SoC driver sets in one image ───────────────────────────────────────
+//
+// The kernel attaches the controller its node's `compatible` names
+// (`jh7110::gpio_attach` or `k1::gpio_attach`); every other entry point goes
+// to the JH7110's when it is attached, else to the K1's, which answers -1 /
+// `None` while unbound. One load and a branch more than a single-set image,
+// which reaches its backend directly.
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+pub use mmio as jh7110;
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+pub use self::k1 as spacemit_k1;
+
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+mod either {
+    use super::{k1 as b, mmio as a, EdgeMode, GpioDir};
+
+    macro_rules! route {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {$(
+            #[inline]
+            pub fn $name($($arg: $ty),*) -> $ret {
+                if a::gpio_has_hardware() { a::$name($($arg),*) } else { b::$name($($arg),*) }
+            }
+        )*};
+    }
+
+    route! {
+        gpio_edge_irq(line: u32) -> Option<bool>;
+        gpio_edge_arm(pin: u32) -> Option<EdgeMode>;
+        gpio_edge_rearm(pin: u32) -> ();
+        gpio_edge_disarm(pin: u32) -> ();
+        gpio_specifier(cells: &[u32]) -> Option<(u32, u32)>;
+        gpio_set_direction(pin: u32, dir: GpioDir) -> i32;
+        gpio_read(pin: u32) -> i32;
+        gpio_write(pin: u32, val: u32) -> i32;
+        gpio_toggle(pin: u32) -> i32;
+        gpio_write_panic(pin: u32, val: u32) -> i32;
+        gpio_release(pin: u32) -> i32;
+        gpio_held(pin: u32) -> Option<u32>;
+    }
+
+    pub fn gpio_has_hardware() -> bool {
+        a::gpio_has_hardware() || b::gpio_has_hardware()
+    }
+
+    pub fn gpio_irq_route(enable: impl FnOnce(u32) -> bool) -> Option<u32> {
+        if a::gpio_has_hardware() { a::gpio_irq_route(enable) } else { b::gpio_irq_route(enable) }
+    }
+}
+
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+pub use either::*;
+

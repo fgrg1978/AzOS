@@ -633,7 +633,16 @@ pub(super) fn attach_dwmshc(dev: &Device) -> Result<(), hwbus::ProbeError> {
 /// what the tree says about its input pins (`describe_gpio_keys`).
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub(super) fn attach_gpio(dev: &Device) -> Result<(), hwbus::ProbeError> {
-    azos_drv_gpio::gpio::gpio_attach(map_window(dev)?, dev.irq).map_err(|_| hwbus::ProbeError::Busy)?;
+    // With both driver sets, the node's `compatible` says whose controller it is.
+    #[cfg(all(feature = "starfive", feature = "spacemit"))]
+    let attach = if dev.compatible().any(|c| c == "spacemit,k1-gpio") {
+        azos_drv_gpio::gpio::spacemit_k1::gpio_attach
+    } else {
+        azos_drv_gpio::gpio::jh7110::gpio_attach
+    };
+    #[cfg(not(all(feature = "starfive", feature = "spacemit")))]
+    let attach = azos_drv_gpio::gpio::gpio_attach;
+    attach(map_window(dev)?, dev.irq).map_err(|_| hwbus::ProbeError::Busy)?;
     #[cfg(feature = "fan")]
     super::fan::note_gpio(dev.base);
     #[cfg(feature = "soc")]

@@ -12486,6 +12486,24 @@ ci_row "aarch64 config applied" aarch64_config_applied
 build_board "vf2 (+linker)"       vf2
 board_config_applied "vf2 config applied" vf2
 isa_guard   "vf2: no B extension" none
+# One riscv64 image with both SoC driver sets (Kconfig SOC_STARFIVE and
+# SOC_SPACEMIT): the VF2's config with the SpacemiT drivers selected in. Each
+# driver binds from its node's `compatible` and the shared entry points go to
+# the controller the tree bound, so the two compile into one kernel; without
+# this row nothing builds them together.
+board_dual_row() { # board_dual_row <label>
+    local label="$1" ld="arch/riscv/boot/linker.ld"
+    ci_tier_skips "$label" && return 0
+    if ! board_config vf2; then
+        printf "  %-26s" "${label}..."; bad; echo "      could not expand config/defconfigs/robot-sbc-riscv64+vf2.config"
+        return
+    fi
+    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" \
+        KCONFIG_CONFIG="$AZOS_OUT/target/board-vf2/vf2.config" CARGO_TARGET_DIR="$AZOS_OUT/target/board-dual" \
+        RUSTFLAGS="-C link-arg=-T$ld" \
+        build "$label" --release --config "build.rustflags=['-C','link-arg=-T$ld']" --select spacemit
+}
+board_dual_row "riscv64: StarFive + SpacemiT drivers in one image"
 # The K1 builds like the VF2: its GPIO and PWM are real drivers over the device
 # tree's nodes (`gpio_k1.rs`, `pwm_k1.rs`), its I2C the K1 master, and the
 # subsystems with no K1 driver answer "no controller" (SPI, the PDMA) instead of

@@ -799,7 +799,7 @@ mod virtio_net_queue {
 // The Synopsys DesignWare QoS MAC (`dwmac.rs`): generic over the register
 // window and the DMA domain, so the whole bring-up, both rings and the
 // MDIO/PHY machine run here against a model of the device. `dwmac::board`
-// (feature `vf2`) is not compiled on the host.
+// (feature `starfive`) is not compiled on the host.
 #[allow(dead_code)]
 #[path = "../../../../crates/drivers/net/src/dwmac.rs"]
 mod dwmac;
@@ -1725,7 +1725,7 @@ mod i2c_bus_locks {
     // per bus, buses independent — and not the RISC-V spin, the preemption
     // guard, or the deadlock argument in `i2c.rs`'s doc comment. It is also
     // not a test that `i2c_read` takes the lock: that code is behind the same
-    // `vf2` feature and stays out of reach here.
+    // `starfive` feature and stays out of reach here.
 
     /// Two callers on the SAME bus cannot both be inside a transfer.
     ///

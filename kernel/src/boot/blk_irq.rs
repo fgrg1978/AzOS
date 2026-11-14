@@ -164,12 +164,22 @@ static MMC_HOOKS: azos_drv_block::dev_queue::IrqHooks = azos_drv_block::dev_queu
     wake: blk_wake,
 };
 
-/// Route the interrupt line of the initialised SD/eMMC slots and switch their
+/// Route the interrupt line of the initialised SD/eMMC hosts and switch their
 /// drivers to completions by interrupt (Kconfig `IRQ_THREADED`: served by the
-/// `irq-thread`, as the virtio disk's line is). A slot with no known line, or
+/// `irq-thread`, as the virtio disk's line is): the SDHCI slots and the
+/// JH7110's MSHC, whichever the image drives. A host with no known line, or
 /// whose line cannot be routed, stays polled.
-#[cfg(any(feature = "spacemit", feature = "mmc-flush-smoke"))]
+#[cfg(any(feature = "starfive", feature = "spacemit", feature = "mmc-flush-smoke"))]
 pub(crate) fn wire_mmc_irq() {
+    #[cfg(any(feature = "spacemit", feature = "mmc-flush-smoke"))]
+    wire_sdhci_irq();
+    #[cfg(feature = "starfive")]
+    wire_mshc_irq();
+}
+
+/// The SDHCI slots' half of [`wire_mmc_irq`].
+#[cfg(any(feature = "spacemit", feature = "mmc-flush-smoke"))]
+fn wire_sdhci_irq() {
     use azos_drv_block::mmc::{self, MmcSlot};
     for slot in [MmcSlot::Emmc, MmcSlot::Sd] {
         let Some(line) = mmc::mmc_irq_line(slot) else { continue; };
@@ -190,10 +200,10 @@ pub(crate) fn wire_mmc_irq() {
     }
 }
 
-/// [`wire_mmc_irq`] for the VisionFive 2's DesignWare MSHC: the line is the
-/// one its device-tree node named when the hardware bus bound it.
+/// [`wire_mmc_irq`] for the JH7110's DesignWare MSHC: the line is the one its
+/// device-tree node named when the hardware bus bound it.
 #[cfg(feature = "starfive")]
-pub(crate) fn wire_mmc_irq() {
+fn wire_mshc_irq() {
     use azos_drv_block::dwmshc;
     let Some(line) = dwmshc::irq_line() else { return; };
     if !dwmshc::set_irq_mode(line, &MMC_HOOKS) {

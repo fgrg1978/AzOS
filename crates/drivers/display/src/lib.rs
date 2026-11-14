@@ -3,12 +3,12 @@
 #![no_std]
 //! DC8200 + Innosilicon HDMI TX framebuffer driver — VF2 only.
 //!
-//! Feature-gated behind `hdmi` (opt-in, not part of the `vf2` feature
+//! Feature-gated behind `hdmi` (opt-in, not part of the `starfive` feature
 //! bundle — see `kernel/Cargo.toml`), which also enables this crate's own
-//! `vf2` feature (see `Cargo.toml`) gating everything below — without it,
+//! `starfive` feature (see `Cargo.toml`) gating everything below — without it,
 //! this crate compiles to an empty no-op, since plain `cargo build
 //! --features <anything>` builds every workspace member regardless of
-//! that feature, and this crate's real body needs VF2-only MMIO
+//! that feature, and this crate's real body drives JH7110-only blocks
 //! constants that don't exist for other boards.
 //!
 //! Fixed 640x480@60 VESA mode, no EDID negotiation, single plane,

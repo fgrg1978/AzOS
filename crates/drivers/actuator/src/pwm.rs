@@ -252,7 +252,7 @@ pub use sim::*;
 //   +0x20+4*i    PWMCMP(i) — per-channel compare/duty value, i = 0..3
 
 #[cfg(feature = "starfive")]
-mod mmio {
+pub mod mmio {
     use super::*;
     use crate::pwm_hold::ChanHold;
     use azos_drvkit::Mmio;
@@ -547,7 +547,7 @@ mod mmio {
 
 }
 
-#[cfg(feature = "starfive")]
+#[cfg(all(feature = "starfive", not(feature = "spacemit")))]
 pub use mmio::*;
 
 // ── SpacemiT K1: `spacemit,k1-pwm` ───────────────────────────────────────────
@@ -576,7 +576,7 @@ pub use mmio::*;
 //   periods (a 50 Hz servo) are refused with -1; see `pwm_k1.rs`.
 
 #[cfg(feature = "spacemit")]
-mod k1 {
+pub mod k1 {
     use super::*;
     use crate::pwm_k1::{self, ChanState, PxaPwm};
     use azos_drv_base::window::{Taken, Window};
@@ -584,7 +584,9 @@ mod k1 {
 
     // The channels this module drives are the contiguous block's.
     const _: () = assert!(PWM_MAX_CHANNELS <= pwm_k1::BLOCK_CHANNELS, "PWM_MAX_CHANNELS exceeds pwm0..pwm7");
-    // The domain the capability layer gates against is the independent one.
+    // The domain the capability layer gates against is the independent one
+    // (with the JH7110's driver in the image too, the stricter shared one).
+    #[cfg(not(feature = "starfive"))]
     const _: () = assert!(
         !crate::pwm_domain::PWM_DOMAIN.shared_control
             && crate::pwm_domain::PWM_DOMAIN.channels as usize == PWM_MAX_CHANNELS,
@@ -716,5 +718,50 @@ mod k1 {
     }
 }
 
-#[cfg(feature = "spacemit")]
+#[cfg(all(feature = "spacemit", not(feature = "starfive")))]
 pub use k1::*;
+
+// ── Both SoC driver sets in one image ───────────────────────────────────────
+//
+// As `azos_drv_gpio::gpio`: the kernel attaches the controller its node names
+// (`jh7110::pwm_attach`, `k1::pwm_attach`), and every other entry point goes
+// to the JH7110's when it is attached, else to the K1's.
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+pub use mmio as jh7110;
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+pub use self::k1 as spacemit_k1;
+
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+mod either {
+    use super::{k1 as b, mmio as a, PwmChannel};
+
+    macro_rules! route {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {$(
+            #[inline]
+            pub fn $name($($arg: $ty),*) -> $ret {
+                if a::pwm_has_hardware() { a::$name($($arg),*) } else { b::$name($($arg),*) }
+            }
+        )*};
+    }
+
+    route! {
+        pwm_enable(ch: u32) -> i32;
+        pwm_disable(ch: u32) -> i32;
+        pwm_set_period(ch: u32, period_ns: u32) -> i32;
+        pwm_set_duty(ch: u32, duty_ns: u32) -> i32;
+        pwm_set_duty_pct(ch: u32, pct: u32) -> i32;
+        pwm_set_duty_pct_reporting(ch: u32, pct: u32) -> Option<u32>;
+        pwm_set_duty_pct_panic(ch: u32, pct: u32) -> i32;
+        pwm_release(ch: u32) -> i32;
+        pwm_held(ch: u32) -> Option<u32>;
+        pwm_get(ch: u32) -> Option<PwmChannel>;
+    }
+
+    pub fn pwm_has_hardware() -> bool {
+        a::pwm_has_hardware() || b::pwm_has_hardware()
+    }
+}
+
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+pub use either::*;
+

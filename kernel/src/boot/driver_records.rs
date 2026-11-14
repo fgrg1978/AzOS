@@ -489,7 +489,16 @@ const GPIO_SOFT: Ops<Kernel> = Ops { probe: gpio_soft_probe, unbind: unbind(gpio
 
 #[cfg(all(any(feature = "starfive", feature = "spacemit"), any(feature = "board-io", feature = "fan")))]
 fn pwm_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
-    azos_drv_actuator::pwm::pwm_attach(super::hwbus::map_window(dev)?).map_err(|_| ProbeError::Busy)?;
+    // With both driver sets, the node's `compatible` says whose controller it is.
+    #[cfg(all(feature = "starfive", feature = "spacemit"))]
+    let attach = if dev.compatible().any(|c| c == "spacemit,k1-pwm") {
+        azos_drv_actuator::pwm::spacemit_k1::pwm_attach
+    } else {
+        azos_drv_actuator::pwm::jh7110::pwm_attach
+    };
+    #[cfg(not(all(feature = "starfive", feature = "spacemit")))]
+    let attach = azos_drv_actuator::pwm::pwm_attach;
+    attach(super::hwbus::map_window(dev)?).map_err(|_| ProbeError::Busy)?;
     #[cfg(feature = "fan")]
     super::fan::note_pwm(dev.base);
     Ok(())

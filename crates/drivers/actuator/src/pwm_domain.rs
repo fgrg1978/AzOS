@@ -84,7 +84,10 @@ pub const PWM_DOMAIN_INDEPENDENT_8: PwmDomain = PwmDomain::new(8, false);
 /// `PWM_DOMAIN_INDEPENDENT_8` and this constant goes.
 pub const PWM_DOMAIN_VF2_DRIVER: PwmDomain = PwmDomain::new(4, true);
 
-/// The domain of the instance this build actually drives.
+/// The domain of the instance this build actually drives. With the SpacemiT
+/// driver set in the image too, still this one: the stricter of the two (a
+/// write to a channel is taken to reach its group), so a K1 controller in such
+/// an image is gated as if its channels shared control.
 #[cfg(feature = "starfive")]
 pub const PWM_DOMAIN: PwmDomain = PWM_DOMAIN_VF2_DRIVER;
 /// The domain of the instance this build actually drives.

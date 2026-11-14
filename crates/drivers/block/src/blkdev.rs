@@ -162,7 +162,7 @@ impl BlockDev for DwMshc {
     }
 }
 
-#[cfg(feature = "starfive")]
+#[cfg(all(feature = "starfive", not(feature = "spacemit")))]
 type Backend = DwMshc;
 
 /// Boot storage slot on K1: the SD card socket (K1 naming: "Emmc" slot 0
@@ -222,8 +222,54 @@ impl BlockDev for Mmc {
     }
 }
 
-#[cfg(feature = "spacemit")]
+#[cfg(all(feature = "spacemit", not(feature = "starfive")))]
 type Backend = Mmc;
+
+/// Both SoC driver sets in one image: the JH7110's MSHC when the tree's node
+/// bound one, else the K1's SDHCI slot.
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+pub enum Either {
+    Mshc(DwMshc),
+    Sdhci(Mmc),
+}
+
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+impl Either {
+    #[inline]
+    fn init(&self) -> Result<(), ()> {
+        match self {
+            Either::Mshc(d) => d.init(),
+            Either::Sdhci(d) => d.init(),
+        }
+    }
+}
+
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+impl BlockDev for Either {
+    #[inline]
+    fn geometry(&self) -> Geometry {
+        match self {
+            Either::Mshc(d) => d.geometry(),
+            Either::Sdhci(d) => d.geometry(),
+        }
+    }
+
+    #[inline]
+    fn submit(&mut self, req: BlockReq<'_>) -> Result<(), BlockError> {
+        match self {
+            Either::Mshc(d) => d.submit(req),
+            Either::Sdhci(d) => d.submit(req),
+        }
+    }
+
+    #[inline]
+    fn medium_start(&self) -> Option<u64> {
+        Some(0)
+    }
+}
+
+#[cfg(all(feature = "starfive", feature = "spacemit"))]
+type Backend = Either;
 
 /// The two SD backends have no request layer and no native FUA: a write that
 /// asks for the flush ahead of it (`FLAG_PREFLUSH`) is ordered by the card's
@@ -263,10 +309,12 @@ fn flush_state(r: Result<(), FlushError>) -> Result<(), BlockError> {
 fn backend() -> Backend {
     #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     return Queued;
-    #[cfg(feature = "starfive")]
+    #[cfg(all(feature = "starfive", not(feature = "spacemit")))]
     return DwMshc;
-    #[cfg(feature = "spacemit")]
+    #[cfg(all(feature = "spacemit", not(feature = "starfive")))]
     return Mmc;
+    #[cfg(all(feature = "starfive", feature = "spacemit"))]
+    return if crate::dwmshc::attached() { Either::Mshc(DwMshc) } else { Either::Sdhci(Mmc) };
 }
 
 // ── Public API — unchanged names/signatures, now forwarding to the board's backend ──
