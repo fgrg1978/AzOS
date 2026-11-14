@@ -152,8 +152,10 @@ pointer per interface, which is what a hosted call already paid.
 
 The same method, over every function of the riscv64 size kernel (the robot
 cell: `use-robot`, `board-io`, `virtio-snd`), against the tree before these
-moves: 6,050 bodies are the same instructions, 46 differ, 8 of them only in
-register names.
+moves: 6,050 bodies are the same instructions, 46 differ, 9 of them only in
+register names. The comparison folds addresses, immediates and call targets:
+"the same instructions" says nothing of which function a call reaches, and on a
+refusal it reaches the recorder through `denial` by design.
 
 | Path | Cost of the boundary |
 |---|---|
@@ -162,8 +164,8 @@ register names.
 | The servers of `Gpio`, `I2c`, `Pwm`, `Spi`, `Can`, `Sensor`, `Display` and every `Motor` op, the effect gate (`effect_authority`), the motor guards, a client queue's push and pop (`QueueEnd`) | none: the same instructions. Three attributes keep them so: `denial::note` and `recorded` out of line (inlined, the hook's load and call grew each server around its refusal branch), `notify_wake_kernel` and the wake under it `#[inline]` (the queue's push and pop are in another crate than the wake now), and the guards crate-private, so the PWM domain constant still folds into `pwm_control_reaches_a_motor` |
 | The buzzer's kernel host (`KernelBuzzer`, `host_step`) | none but register names: the spin lock is behind `HostLock` |
 | A refusal | `denial::note` is a jump to `recorded`, where it was the hook's load inlined: one jump more. The four hosts F10 moved (`Authority`, `Net`, `Volume`, `Block::sectors`) call the recorder out of line again: 2 to 7 instructions shorter each |
-| `Uart` attach, detach, status and its line lookup; the device pump, `release_all`, `plug_line`, `unplug_line`, `end_attachment`, `kick_pump`; `Adc::start_batch`, `Sound::open`, `Caller::shm_region` | the same work compiled differently: block order and register allocation, and the pump flags' sub-word atomics one instruction shorter (the flags' place in their word is known in this crate). Each within 6 instructions of before |
-| `Frame::next` (582 to 560), the frame record (88 to 93) | the effect rule asks the seed row through `azos_sched::seed_row`, which is `#[inline]` (the cherry-picked F12 commits), where `natfork::row_of` was a call |
+| `Uart` attach, detach, status and its line lookup; the device pump, `release_all`, `plug_line`, `unplug_line`, `end_attachment`, `kick_pump`; `Adc::start_batch`, `Sound::open`, `Caller::shm_region` | the same work compiled differently: block order and register allocation, and the pump flags' sub-word atomics one instruction shorter (the shift of the flag in its word is a constant now, likely its placement in this crate). Each within 6 instructions of before |
+| `Frame::next` (582 to 560), the frame record (88 to 93) | likely the effect rule's seed row, which `azos_sched::seed_row` gives `#[inline]` (the cherry-picked F12 commits) where `natfork::row_of` was a call: `natfork::row_of`'s body is gone from the image; not traced call by call |
 | The dispatcher's own functions | `sys_futex_wake` 4 instructions longer and `nicq_op` 15 (the shared-word wake inlined from `azos_ipc`, its branches laid out differently); `check_proxy` 15 longer on its refusal record (`durable_bucket` inlined); `image_cache`, `keys`, `entropy::draw`, `linux::dispatch` and `exec_image` differ by register allocation and at most 3 instructions; `azos_actuation::envelope::level` (55 to 79) takes in the inline seed row (F12's) |
 | Image size | `.text` +1,672 bytes for all of the above (3,021,130 to 3,022,802); `.rodata` the same |
 
