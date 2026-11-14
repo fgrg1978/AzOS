@@ -34,7 +34,7 @@ use azos_drvkit::{Mmio, Ticks};
 
 /// The register map and the fields: the one table every access goes through.
 pub mod map {
-    // Registers (dw.h:37-60).
+    // Registers (dw.h:37-61).
     pub const CTRLR0: usize = 0x00;
     pub const SSIENR: usize = 0x08;
     pub const SER: usize = 0x10;
@@ -49,7 +49,7 @@ pub mod map {
     pub const VERSION: usize = 0x5c;
     pub const DR: usize = 0x60;
 
-    // CTRLR0 of the APB SSI (dw.h:62-82): DFS 3:0 (word size minus one), or
+    // CTRLR0 of the APB SSI (dw.h:66-87): DFS 3:0 (word size minus one), or
     // DFS_32 20:16 on an IP built with 32-bit frames; FRF 5:4 (0: Motorola
     // SPI), SCPHA, SCPOL, TMOD 9:8 (0: transmit and receive).
     pub const CTRLR0_DFS_MASK: u32 = 0xF;
@@ -60,11 +60,11 @@ pub mod map {
     pub const CTRLR0_SCPOL: u32 = 1 << 7;
     pub const CTRLR0_TMOD_TR: u32 = 0 << 8;
 
-    // SR (dw.h:96-102).
+    // SR (dw.h:103-109).
     pub const SR_BUSY: u32 = 1 << 0;
     pub const SR_TFE: u32 = 1 << 2;
 
-    // RISR (dw.h:104-110): the overflow and underflow events.
+    // RISR (dw.h:113-118): the overflow and underflow events.
     pub const INT_TXOI: u32 = 1 << 1;
     pub const INT_RXUI: u32 = 1 << 2;
     pub const INT_RXOI: u32 = 1 << 3;
@@ -84,7 +84,7 @@ use map::*;
 
 /// The compatible the driver takes (`dw-mmio.c:408`). The other entries of
 /// that table are vendor variants with their own glue, and `snps,dwc-ssi`
-/// has another CTRLR0 layout (dw.h:84-91): not driven.
+/// has another CTRLR0 layout (dw.h:90-96): not driven.
 pub const COMPATIBLES: [&str; 1] = ["snps,dw-apb-ssi"];
 
 /// What the tree says of a node.

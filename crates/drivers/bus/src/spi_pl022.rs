@@ -14,7 +14,7 @@
 //! and disabled after it, so a new mode or divider is always written to a
 //! disabled block, and the receive FIFO is drained before the first byte.
 //! The bytes in flight (sent, not yet received) never exceed the FIFO depth,
-//! the rule of `pl022.c:583-592`, so the receive FIFO cannot overflow.
+//! the rule of `pl022.c:585-594, 625`, so the receive FIFO cannot overflow.
 //!
 //! Chip select: the SSP's one frame output, `SSPFSSOUT` (the JH7110 muxes it
 //! to the `spi0` FSS pin; the tree has no `cs-gpios`), or the node's
@@ -32,7 +32,7 @@ use azos_drvkit::{Mmio, Ticks};
 
 /// The register map and the fields: the one table every access goes through.
 pub mod map {
-    // Registers (pl022.c:65-89, u-boot:24-40).
+    // Registers (pl022.c:65-89, u-boot:22-46).
     pub const CR0: usize = 0x000;
     pub const CR1: usize = 0x004;
     pub const DR: usize = 0x008;
