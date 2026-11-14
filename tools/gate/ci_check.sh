@@ -9196,6 +9196,79 @@ orphan_row() { # <label> <isa: rv|arm> <features> <adopted|canary>
     [ -n "$fails" ] && printf '%s\n' "$fails" | sed -n '1,6s|^|        |p'
     echo "      log kept: $log"
 }
+# DOMAIN_WAIT on a child's Cap<Domain> in a real boot: abitest's
+# `check_waitpid_targets_one_child` spawns two children, refuses B's task id and
+# a stranger's id as the handle, reaps B by its handle before A, then A by its
+# own, answers NotChild on B's handle once reaped and CapStale once closed. The
+# row reads its ten lines (no FAIL among them). `wait-by-tid-canary` boots a
+# kernel that takes a child's task id as the handle: the refusal of B's id must
+# FAIL. `wait-any-domain-canary`: the wait on a handle reaps whichever child
+# ended, so "returns B, not A" must FAIL. Written for the test phase.
+wait_handle_row() { # <label> <isa: rv|arm> <features> <ok|tid-canary|any-canary>
+    local label="$1" isa="$2" feats="$3" want="$4"
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    local slug log kcopy dcopy
+    slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
+    log="$CI_LOG_DIR/${slug}.log"; kcopy="$CI_LOG_DIR/${slug}-kernel"; dcopy="$CI_LOG_DIR/${slug}-disk.img"
+    rm -f "$log" "$kcopy" "$dcopy"
+    if [ "$isa" = rv ]; then
+        if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
+        rm -f $AZOS_OUT/build/disk-abitest.img
+        make_disk $AZOS_OUT/build/disk-abitest.img
+        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        par_ready
+        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+            -global virtio-mmio.force-legacy=false \
+            -drive file="$dcopy",if=none,format=raw,id=hd0 \
+            -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+    else
+        if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
+        if ! make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1; then
+            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
+        fi
+        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        par_ready
+        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
+            -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
+            -drive file="$dcopy",if=none,format=raw,id=hd0 \
+            -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+    fi
+    local pid=$! i=0 fault='panic|\[FATAL\]|AARCH64-TRAP\] unhandled' last="wait(a closed handle) refused as a capability"
+    while [ "$i" -lt 240 ]; do
+        grep -aqF "$last" "$log" 2>/dev/null && break
+        grep -aqiE "$fault" "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 1
+    done
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "$kcopy" "$dcopy"
+    if grep -aqiE "$fault" "$log" 2>/dev/null; then
+        bad; echo "      the kernel faulted:"
+        grep -aiE -m3 "$fault" "$log" | tr -d '\r' | sed 's|^|        |'
+        echo "      log kept: $log"; return
+    fi
+    if ! grep -aqF "$last" "$log"; then
+        bad; echo "      abitest never reached the wait on a handle"; echo "      log kept: $log"; return
+    fi
+    local oks fails
+    oks="$(grep -aE "\[ABITEST\]   ok   (wait\((A's|B's|a stranger|a closed)|each child's spawn gave|spawn two children for wait)" "$log" | wc -l | tr -d ' ')"
+    fails="$(grep -aE "\[ABITEST\]  FAIL  (wait\((A's|B's|a stranger|a closed)|each child's spawn gave|spawn two children for wait)" "$log" | tr -d '\r')"
+    case "$want" in
+        ok) if [ "$oks" = 10 ] && [ -z "$fails" ]; then ok; rm -f "$log"; return; fi
+            bad; echo "      want 10 ok and no FAIL wait lines; read ($oks ok):" ;;
+        tid-canary) if printf '%s\n' "$fails" | qgrep -qF "wait(B's task id as the handle) refused"; then ok; rm -f "$log"; return; fi
+            bad; echo "      the canary (a task id taken as the handle) was still refused; read ($oks ok):" ;;
+        any-canary) if printf '%s\n' "$fails" | qgrep -qF "wait(B's handle) returns B, not A"; then ok; rm -f "$log"; return; fi
+            bad; echo "      the canary (the wait reaps any child) still reaped B by its handle; read ($oks ok):" ;;
+    esac
+    [ -n "$fails" ] && printf '%s\n' "$fails" | sed -n '1,6s|^|        |p'
+    echo "      log kept: $log"
+}
+par_row wait_handle_row "wait: by handle"                  rv  qemu ok
+par_row wait_handle_row "aarch64 wait: by handle"          arm qemu ok
+par_row wait_handle_row "wait: by task id canary"          rv  qemu,wait-by-tid-canary tid-canary
+par_row wait_handle_row "wait: any child canary"           rv  qemu,wait-any-domain-canary any-canary
 par_row orphan_row "exit: orphans adopted"           rv  qemu adopted
 par_row orphan_row "aarch64 orphans adopted"         arm qemu adopted
 par_row orphan_row "exit: orphans canary"            rv  qemu,orphan-reparent-canary canary

@@ -301,6 +301,11 @@ exec-pin-kept-canary = ["azos_sched/exec-pin-kept-canary"]
 # Canary: the subreaper mark is never set (the shell's orphan rows go
 # red). Never in a real build.
 subreaper-mark-canary = ["azos_sched/subreaper-mark-canary"]
+# Canaries: a wait's handle word that is a child's task id reaps that child,
+# and the wait on a handle reaps any child (the abitest wait-by-handle rows go
+# red). Never in a real build.
+wait-by-tid-canary = ["azos_syscall/wait-by-tid-canary"]
+wait-any-domain-canary = ["azos_syscall/wait-any-domain-canary"]
 linux-abi-fork-canary = ["azos_syscall/linux-abi-fork-canary", "azos_topology/linux-abi-test"]
 # Canary: an exec into another row keeps the caller row's class and priority
 # (the gate's exec-row canary row goes red). Never in a real build.
