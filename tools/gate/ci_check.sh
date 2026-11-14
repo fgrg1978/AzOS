@@ -14490,6 +14490,16 @@ host_job host_canary_row "topology: lx server row caps canary" topology-tests lx
     an_lx_class_row_holds_no_effect_capability
 host_job host_canary_row "topology: usb default rows canary" topology-tests usb-default-rows-canary \
     the_default_topology_admits_the_on_board_usb_ethernet_and_a_dev_build_everything
+# The CAPS.TOML version (`format` major, `format_minor` minor): one canary per
+# rule (tests/host/topology-tests `format_version`).
+host_job host_canary_row "topology: newer major canary" topology-tests topo-major-newer-canary \
+    a_newer_major_is_refused_by_name
+host_job host_canary_row "topology: newer minor exact canary" topology-tests topo-minor-exact-canary \
+    a_newer_minor_skips_an_unknown_key_that_carries_no_authority
+host_job host_canary_row "topology: unknown grant canary" topology-tests topo-minor-grant-canary \
+    a_newer_minor_refuses_an_unknown_key_that_may_carry_authority
+host_job host_canary_row "topology: same version lax canary" topology-tests topo-same-lax-canary \
+    the_same_version_is_read_exactly
 # SUBTREE-POLICY: `creation_gate` allows every creation, so the endpoint, port
 # and MemObj handlers ignore the limits of the Domain and of its ancestors.
 host_job host_canary_row "subtree: creation gate canary" syscall-tests subtree-gate-canary \
