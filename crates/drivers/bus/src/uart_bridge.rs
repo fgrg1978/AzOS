@@ -68,6 +68,7 @@ pub fn bridge_info() {
 
 #[cfg(feature = "vf2")]
 mod uart1 {
+    use azos_drvkit::Mmio;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
     const BASE: usize = azos_drv_base::platform::hw::UART1_BASE;
@@ -125,13 +126,20 @@ mod uart1 {
     // comment. 4-byte register stride, 32-bit accesses; low byte carries
     // the 16550-compatible register value.
     #[inline(always)]
+    fn regs() -> azos_drvkit::Window {
+        // SAFETY: the board maps UART1's window at `BASE`; every register is
+        // one of the eight 16550 registers at a 4-byte stride.
+        unsafe { azos_drvkit::Window::new(BASE) }
+    }
+
+    #[inline(always)]
     fn rd(reg: usize) -> u8 {
-        unsafe { azos_arch_api::mmio::read32(BASE + (reg << 2)) as u8 }
+        regs().read32(reg << 2) as u8
     }
 
     #[inline(always)]
     fn wr(reg: usize, val: u8) {
-        unsafe { azos_arch_api::mmio::write32(BASE + (reg << 2), val as u32) }
+        regs().write32(reg << 2, val as u32)
     }
 
     // Busy-detect-safe LCR write — see the USR/USR_BUSY doc comment above.

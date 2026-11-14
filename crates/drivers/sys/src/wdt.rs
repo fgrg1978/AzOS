@@ -102,16 +102,28 @@ const fn wdt_lock_value() -> u32 {
 
 // ── MMIO helpers ──────────────────────────────────────────────────────────────
 
+#[cfg(any(feature = "vf2", feature = "k1"))]
+use azos_drvkit::Mmio;
+
+/// The watchdog's registers at `base`.
+#[inline(always)]
+#[cfg(any(feature = "vf2", feature = "k1"))]
+fn regs(base: usize) -> azos_drvkit::Window {
+    // SAFETY: `base` is the watchdog window the board maps, and every offset
+    // used is one of its word registers.
+    unsafe { azos_drvkit::Window::new(base) }
+}
+
 #[inline(always)]
 #[cfg(any(feature = "vf2", feature = "k1"))]
 fn rd32(base: usize, off: usize) -> u32 {
-    unsafe { azos_arch_api::mmio::read32(base + off) }
+    regs(base).read32(off)
 }
 
 #[inline(always)]
 #[cfg(any(feature = "vf2", feature = "k1"))]
 fn wr32(base: usize, off: usize, val: u32) {
-    unsafe { azos_arch_api::mmio::write32(base + off, val) }
+    regs(base).write32(off, val)
 }
 
 #[cfg(feature = "vf2")]

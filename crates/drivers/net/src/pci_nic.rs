@@ -42,6 +42,7 @@ use crate::e1000e::{
 use azos_dma::Direction;
 use azos_drv_api::net::{NetError, ETH_FRAME_MAX};
 use azos_drv_api::recovery::{Class, Recovery, StallClock, TxWatch, Verdict, STALL_GAP_US, TX_LOOK_US};
+use azos_drvkit::Mmio;
 use azos_drv_virtio::virtio::Dma;
 use azos_sync::SpinLock;
 use core::cell::UnsafeCell;
@@ -121,17 +122,22 @@ impl<W> Clone for Regs<W> {
 impl<W> Copy for Regs<W> {}
 
 impl<W: Wire> Regs<W> {
+    /// BAR 0's registers.
+    #[inline(always)]
+    fn window(&self) -> azos_drvkit::Window {
+        // SAFETY: `bar` is BAR 0 mapped by `map_bars` (a `Regs` is made only
+        // from a stored BAR); every offset is a register of the driver's map.
+        unsafe { azos_drvkit::Window::new(self.bar) }
+    }
+
     #[inline(always)]
     pub fn rd(&self, off: usize) -> u32 {
-        // SAFETY: `bar` is BAR 0 mapped by `map_bars` (a `Regs` is made only
-        // from a stored BAR); `off` is a register of the driver's map.
-        unsafe { azos_arch_api::mmio::read32(self.bar + off) }
+        self.window().read32(off)
     }
 
     #[inline(always)]
     pub fn wr(&self, off: usize, val: u32) {
-        // SAFETY: as `rd`.
-        unsafe { azos_arch_api::mmio::write32(self.bar + off, val) }
+        self.window().write32(off, val)
     }
 
     fn link_is_up(&self) -> bool {

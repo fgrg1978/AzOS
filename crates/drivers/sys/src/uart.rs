@@ -236,6 +236,7 @@ use azos_drv_api::console::Console;
 
 #[cfg(target_arch = "riscv64")]
 mod ns16550a {
+    use azos_drvkit::Mmio;
     use super::*;
 
     // UART reference clock and baud-rate divisor.
@@ -275,16 +276,25 @@ mod ns16550a {
     //
     // QEMU's `hw/char/serial.c` 16550 model is byte-addressed: register N
     // lives at `UART_BASE + N`, accessed with 8-bit loads/stores.
+    /// The UART's registers.
+    #[inline(always)]
+    fn regs() -> azos_drvkit::Window {
+        // SAFETY: the board maps the console UART's window at `UART_BASE`,
+        // and every register is one of the eight 16550 registers at the
+        // stride below.
+        unsafe { azos_drvkit::Window::new(UART_BASE) }
+    }
+
     #[cfg(not(any(feature = "vf2", feature = "k1")))]
     #[inline(always)]
     fn read_reg(reg: usize) -> u8 {
-        unsafe { azos_arch_api::mmio::read8(UART_BASE + reg) }
+        regs().read8(reg)
     }
 
     #[cfg(not(any(feature = "vf2", feature = "k1")))]
     #[inline(always)]
     fn write_reg(reg: usize, val: u8) {
-        unsafe { azos_arch_api::mmio::write8(UART_BASE + reg, val) }
+        regs().write8(reg, val)
     }
 
     // ---- Register access: 4-byte-stride/32-bit (JH7110 DW-APB-UART, K1) ----
@@ -305,13 +315,13 @@ mod ns16550a {
     #[cfg(any(feature = "vf2", feature = "k1"))]
     #[inline(always)]
     fn read_reg(reg: usize) -> u8 {
-        unsafe { azos_arch_api::mmio::read32(UART_BASE + (reg << 2)) as u8 }
+        regs().read32(reg << 2) as u8
     }
 
     #[cfg(any(feature = "vf2", feature = "k1"))]
     #[inline(always)]
     fn write_reg(reg: usize, val: u8) {
-        unsafe { azos_arch_api::mmio::write32(UART_BASE + (reg << 2), val as u32) }
+        regs().write32(reg << 2, val as u32)
     }
 
     // ---- LCR write, busy-detect-safe on real DW-APB-UART silicon ----
@@ -519,6 +529,7 @@ mod ns16550a {
 // a second copy of every function in "Public API".
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 mod pl011 {
+    use azos_drvkit::Mmio;
     use super::*;
 
     // Register offsets (PrimeCell PL011 TRM, ARM DDI 0183).
@@ -559,12 +570,12 @@ mod pl011 {
 
     #[inline(always)]
     fn read_reg(reg: usize) -> u32 {
-        unsafe { azos_arch_api::mmio::read32(super::mmio_base() + reg) }
+        super::console_regs().read32(reg)
     }
 
     #[inline(always)]
     fn write_reg(reg: usize, val: u32) {
-        unsafe { azos_arch_api::mmio::write32(super::mmio_base() + reg, val) }
+        super::console_regs().write32(reg, val)
     }
 
     /// Baud-rate divisor (`IBRD`/`FBRD`) is deliberately left unprogrammed:
@@ -695,6 +706,7 @@ mod pl011 {
 /// leaves the PL011's divisor, which this driver does not program either.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 mod bcm2835_aux {
+    use azos_drvkit::Mmio;
     use super::*;
 
     const REG_IO:   usize = 0x00; // data (RX/TX)
@@ -719,12 +731,12 @@ mod bcm2835_aux {
 
     #[inline(always)]
     fn read_reg(reg: usize) -> u32 {
-        unsafe { azos_arch_api::mmio::read32(super::mmio_base() + reg) }
+        super::console_regs().read32(reg)
     }
 
     #[inline(always)]
     fn write_reg(reg: usize, val: u32) {
-        unsafe { azos_arch_api::mmio::write32(super::mmio_base() + reg, val) }
+        super::console_regs().write32(reg, val)
     }
 
     pub fn init() {
@@ -876,6 +888,14 @@ pub fn select_console(base: usize, kind: ConsoleUart) {
 #[inline(always)]
 pub fn mmio_base() -> usize {
     CONSOLE_BASE.load(Ordering::Relaxed)
+}
+/// The console UART's registers.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+#[inline(always)]
+fn console_regs() -> azos_drvkit::Window {
+    // SAFETY: the boot maps [`mmio_base`] as a device window, and the console
+    // modules touch only their UART's registers in it.
+    unsafe { azos_drvkit::Window::new(mmio_base()) }
 }
 /// The console UART's register window: the platform's fixed UART.
 #[cfg(target_arch = "riscv64")]

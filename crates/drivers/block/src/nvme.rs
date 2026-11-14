@@ -93,6 +93,7 @@
 use crate::queue::{Claim, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, HW_TAGS_MAX};
 use azos_drv_api::block::{DeviceWait, StallClock, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Recovery, Verdict};
+use azos_drvkit::Mmio;
 use azos_drv_sys::kprintln;
 use azos_drv_virtio::virtio::blk_proto::queue_of;
 use azos_drv_virtio::virtio::pci::msix_selftest::{kernel_bar, map_bars, MsiRoute, SelftestError};
@@ -353,17 +354,22 @@ fn slot_give(slot: usize) {
 
 // ---- Registers and barriers ----
 
+/// BAR 0's registers.
+#[inline(always)]
+fn regs(bar: usize) -> azos_drvkit::Window {
+    // SAFETY: `bar` is BAR 0 mapped by `map_bars`; every offset used is a
+    // register of the NVMe register map or a doorbell, inside it.
+    unsafe { azos_drvkit::Window::new(bar) }
+}
+
 #[inline(always)]
 fn rd32(bar: usize, off: usize) -> u32 {
-    // SAFETY: `bar` is BAR 0 mapped by `map_bars`; `off` is a register
-    // offset of the NVMe register map, inside it.
-    unsafe { azos_arch_api::mmio::read32(bar + off) }
+    regs(bar).read32(off)
 }
 
 #[inline(always)]
 fn wr32(bar: usize, off: usize, val: u32) {
-    // SAFETY: as `rd32`.
-    unsafe { azos_arch_api::mmio::write32(bar + off, val) }
+    regs(bar).write32(off, val)
 }
 
 /// A 64-bit register as two 32-bit accesses (low dword first), which every
@@ -549,12 +555,12 @@ fn cqe_peek(dma: &dyn DmaDomain, cq: usize, cur: &proto::CqCursor) -> Option<pro
 }
 
 impl Dev {
-    fn sq_doorbell(&self, qid: u16) -> usize {
-        self.bar + proto::doorbell_offset(qid, false, self.dstrd)
+    fn ring_sq(&self, qid: u16, tail: u32) {
+        wr32(self.bar, proto::doorbell_offset(qid, false, self.dstrd), tail)
     }
 
-    fn cq_doorbell(&self, qid: u16) -> usize {
-        self.bar + proto::doorbell_offset(qid, true, self.dstrd)
+    fn ring_cq(&self, qid: u16, head: u32) {
+        wr32(self.bar, proto::doorbell_offset(qid, true, self.dstrd), head)
     }
 
     /// Run one admin command to completion, polling. Bring-up only.
@@ -565,14 +571,12 @@ impl Dev {
         sqe_write(self.dma, self.asq, self.a_tail, &sqe);
         self.a_tail = proto::ring_next(self.a_tail, ADMIN_DEPTH);
         azos_dma::order::io_wmb();
-        // SAFETY: the admin SQ tail doorbell of a mapped controller.
-        unsafe { azos_arch_api::mmio::write32(self.sq_doorbell(0), self.a_tail as u32) };
+        self.ring_sq(0, self.a_tail as u32);
         let deadline = deadline_after_us(ADMIN_TIMEOUT_US);
         loop {
             if let Some(e) = cqe_peek(self.dma, self.acq, &self.a_cq) {
                 self.a_cq.advance(ADMIN_DEPTH);
-                // SAFETY: the admin CQ head doorbell.
-                unsafe { azos_arch_api::mmio::write32(self.cq_doorbell(0), self.a_cq.head as u32) };
+                self.ring_cq(0, self.a_cq.head as u32);
                 if e.cid() != cid {
                     return Err(NvmeError::Admin(what));
                 }
@@ -968,8 +972,7 @@ fn drain(dev: &Dev, qi: usize, q: &mut Queue) {
         SLOT_DONE[slot].store(true, Ordering::Release);
     }
     if any {
-        // SAFETY: the CQ head doorbell of queue `qi` of a mapped controller.
-        unsafe { azos_arch_api::mmio::write32(dev.cq_doorbell(qid_of(qi)), q.cur.head as u32) };
+        dev.ring_cq(qid_of(qi), q.cur.head as u32);
     }
 }
 
@@ -1133,8 +1136,7 @@ fn submit(dev: &Dev, qi: usize, q: &mut Queue, slot: usize, sqe: &proto::Sqe) ->
     if !proto::may_ring(RECOVERY.resetting(), RECOVERY.live()) {
         return Ok(());
     }
-    // SAFETY: the SQ tail doorbell of queue `qi` of a mapped controller.
-    unsafe { azos_arch_api::mmio::write32(dev.sq_doorbell(qid_of(qi)), q.tail as u32) };
+    dev.ring_sq(qid_of(qi), q.tail as u32);
     Ok(())
 }
 

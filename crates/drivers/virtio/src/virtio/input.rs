@@ -42,6 +42,7 @@
 #![cfg_attr(any(feature = "vf2", feature = "k1"), allow(unused_imports, dead_code))]
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use azos_drvkit::Mmio;
 use azos_sync::SpinLock;
 use azos_drv_input::events;
 
@@ -175,12 +176,12 @@ pub fn device_count() -> usize {
 
 #[inline(always)]
 unsafe fn cfg_read8(dev: &VirtioDev, off: usize) -> u8 {
-    azos_arch_api::mmio::read8(dev.base as usize + VIRTIO_MMIO_CONFIG as usize + off)
+    azos_drvkit::Window::new(dev.base as usize).read8(VIRTIO_MMIO_CONFIG as usize + off)
 }
 
 #[inline(always)]
 unsafe fn cfg_write8(dev: &VirtioDev, off: usize, v: u8) {
-    azos_arch_api::mmio::write8(dev.base as usize + VIRTIO_MMIO_CONFIG as usize + off, v)
+    azos_drvkit::Window::new(dev.base as usize).write8(VIRTIO_MMIO_CONFIG as usize + off, v)
 }
 
 /// One config query against a real device: the answer's bytes and count.

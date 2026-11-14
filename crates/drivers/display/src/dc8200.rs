@@ -19,6 +19,8 @@
 
 /// DC8200 top-level/config block (chip ID, top IRQ ack/enable) — unused by
 /// this minimal driver; kept for future chip-identity probing.
+use azos_drvkit::Mmio;
+
 #[allow(dead_code)]
 const TOP_BASE: usize = azos_drv_base::platform::hw::DC8200_TOP_BASE;
 
@@ -63,14 +65,22 @@ const FB_CONFIG_EX_FB_EN: u32 = 1 << 13;
 /// corrupted image even if every other register in this module is right.
 const FB_CONFIG_FMT_UNCONFIRMED: u32 = 0;
 
+/// The controller's registers at `base`.
+#[inline(always)]
+fn regs(base: usize) -> azos_drvkit::Window {
+    // SAFETY: `base` is the DC8200 window the board maps, and every offset
+    // used is one of its word registers.
+    unsafe { azos_drvkit::Window::new(base) }
+}
+
 #[inline(always)]
 fn reg_read(base: usize, off: usize) -> u32 {
-    unsafe { azos_arch_api::mmio::read32(base + off) }
+    regs(base).read32(off)
 }
 
 #[inline(always)]
 fn reg_write(base: usize, off: usize, val: u32) {
-    unsafe { azos_arch_api::mmio::write32(base + off, val) }
+    regs(base).write32(off, val)
 }
 
 /// One fixed display mode — VESA 640x480@60Hz, the most universally

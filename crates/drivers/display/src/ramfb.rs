@@ -19,6 +19,7 @@
 //! code (QEMU is itself GPL; this project is Apache-2.0 OR GPL-2.0-only).
 
 use azos_drv_base::platform::hw::FW_CFG_BASE;
+use azos_drvkit::Mmio;
 
 // ---- fw_cfg classic PIO registers (byte-wide access) ----
 // Only used for READS (file directory enumeration) below — confirmed
@@ -63,9 +64,17 @@ const FOURCC_XRGB8888: u32 = (b'X' as u32)
     | ((b'2' as u32) << 16)
     | ((b'4' as u32) << 24);
 
+/// The fw_cfg registers.
+#[inline(always)]
+fn fw_cfg() -> azos_drvkit::Window {
+    // SAFETY: the board maps the fw_cfg window at `FW_CFG_BASE`; the offsets
+    // used are its data, selector and DMA registers.
+    unsafe { azos_drvkit::Window::new(FW_CFG_BASE) }
+}
+
 #[inline(always)]
 fn read_u8(off: usize) -> u8 {
-    unsafe { azos_arch_api::mmio::read8(FW_CFG_BASE + off) }
+    fw_cfg().read8(off)
 }
 
 // No 8-bit write helper on purpose: the only register we write is the selector,
@@ -78,9 +87,7 @@ fn select(key: u16) {
     // device model rejects sub-16-bit access at this specific offset
     // (unlike the DATA register, which is documented as supporting
     // byte-wise streaming access). Big-endian on the wire.
-    unsafe {
-        azos_arch_api::mmio::write16(FW_CFG_BASE + REG_SELECTOR, key.to_be());
-    }
+    fw_cfg().write16(REG_SELECTOR, key.to_be());
 }
 
 fn read_data(buf: &mut [u8]) {
@@ -167,8 +174,7 @@ fn dma_transfer(sel: u16, dma: *mut DmaAccess, payload_bus: u64, dma_bus: u64) -
     // The descriptor and the payload before the doorbell. A single 8-byte
     // write to REG_DMA starts `fw_cfg_dma_transfer()`.
     azos_dma::order::io_wmb();
-    // SAFETY: the fw_cfg DMA register of the board's mapped window.
-    unsafe { azos_arch_api::mmio::write64(FW_CFG_BASE + REG_DMA, dma_bus.to_be()) };
+    fw_cfg().write64(REG_DMA, dma_bus.to_be());
 
     // The device clears `control` when it is done and leaves only the error
     // bit if it failed (Linux `fw_cfg_wait_for_control`). A volatile read:

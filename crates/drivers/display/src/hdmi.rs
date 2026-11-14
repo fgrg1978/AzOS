@@ -16,6 +16,8 @@
 // ---- Register offsets (byte-addressed, relative to HDMI_TX_BASE) ----
 
 /// AV mute control — bit 0 (`VIDEO_BLACK`) blanks the video output.
+use azos_drvkit::Mmio;
+
 const AV_MUTE: usize = 0x05;
 const AV_MUTE_VIDEO_BLACK: u8 = 1 << 0;
 
@@ -43,14 +45,22 @@ const PHY_FEEDBACK_DIV_RATIO_LOW: usize = 0xe7;
 const PHY_FEEDBACK_DIV_RATIO_HIGH: usize = 0xe8;
 const PHY_PRE_DIV_RATIO: usize = 0xed;
 
+/// The transmitter's registers at `base`.
+#[inline(always)]
+fn regs(base: usize) -> azos_drvkit::Window {
+    // SAFETY: `base` is the HDMI transmitter window the board maps, and every
+    // offset used is one of its byte registers.
+    unsafe { azos_drvkit::Window::new(base) }
+}
+
 #[inline(always)]
 fn reg_read(base: usize, off: usize) -> u8 {
-    unsafe { azos_arch_api::mmio::read8(base + off) }
+    regs(base).read8(off)
 }
 
 #[inline(always)]
 fn reg_write(base: usize, off: usize, val: u8) {
-    unsafe { azos_arch_api::mmio::write8(base + off, val) }
+    regs(base).write8(off, val)
 }
 
 fn set_le16(base: usize, off_low: usize, off_high: usize, val: u16) {

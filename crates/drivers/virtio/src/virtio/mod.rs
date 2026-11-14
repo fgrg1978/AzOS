@@ -21,6 +21,7 @@ pub mod snd_proto;
 use core::sync::atomic::{fence, Ordering};
 
 use azos_dma::{Direction, DmaDomain, DmaError};
+use azos_drvkit::Mmio;
 
 pub use azos_virtio_proto::{
     VIRTIO_DEV_BLOCK, VIRTIO_DEV_GPU, VIRTIO_DEV_INPUT, VIRTIO_DEV_NET, VIRTIO_DEV_RNG, VIRTIO_DEV_SND,
@@ -226,12 +227,12 @@ impl VirtioDev {
 
 #[inline(always)]
 pub unsafe fn mmio_read(base: *mut u32, offset: u32) -> u32 {
-    azos_arch_api::mmio::read32(base as usize + offset as usize)
+    azos_drvkit::Window::new(base as usize).read32(offset as usize)
 }
 
 #[inline(always)]
 pub unsafe fn mmio_write(base: *mut u32, offset: u32, val: u32) {
-    azos_arch_api::mmio::write32(base as usize + offset as usize, val);
+    azos_drvkit::Window::new(base as usize).write32(offset as usize, val);
 }
 
 // ---- virtio_probe (port of virtio_probe in virtio.c) ----
@@ -955,7 +956,7 @@ pub unsafe fn virtq_notify_mmio(dev: &VirtioDev, queue_idx: u32) {
 #[inline(always)]
 pub unsafe fn virtq_notify_pci(notify: usize, queue: u16) {
     azos_dma::order::io_wmb();
-    azos_arch_api::mmio::write16(notify, queue);
+    azos_drvkit::Window::new(notify).write16(0, queue);
 }
 
 /// Has the device written a used entry this driver has not consumed yet?
