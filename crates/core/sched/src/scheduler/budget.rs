@@ -103,20 +103,20 @@ pub fn task_running_on_other_hart(tid: u32) -> bool {
 }
 
 pub fn current_task_tid() -> u32 {
-    let idx = my_idx();
-    {
-        if idx == usize::MAX { 0 } else { TASKS[idx].tid }
-    }
+    <Current as azos_percpu::CurrentTask>::tid()
 }
 
-/// The scheduler's [`azos_percpu::CurrentTask`]: the running task as
-/// [`current_task_tid`] and [`current_task_satp`] read it.
+/// The scheduler's [`azos_percpu::CurrentTask`]: the running task's slot on
+/// this CPU, then its TID or its root. `tid` holds the read itself, so an
+/// installer that takes it as a function pointer calls the read, not a jump
+/// to [`current_task_tid`].
 pub struct Current;
 
 impl azos_percpu::CurrentTask for Current {
     #[inline]
     fn tid() -> u32 {
-        current_task_tid()
+        let idx = my_idx();
+        if idx == usize::MAX { 0 } else { TASKS[idx].tid }
     }
     #[inline]
     fn space() -> usize {
