@@ -1472,7 +1472,8 @@ pub fn current_refusal_personality() -> u8 {
 #[inline]
 pub fn current_dispatch_personality() -> u8 {
     match current_slot() {
-        Some(idx) if !TASKS[idx].hosted() => current_personality(),
+        // SAFETY: as `slot_is_linux`.
+        Some(idx) if !TASKS[idx].hosted() && !cfg!(feature = "linux-abi-tag-canary") => TASKS[idx].personality().0,
         _ => crate::task::ABI_NATIVE,
     }
 }

@@ -42,7 +42,7 @@ pub fn prologue<S: SyscallServices<F>, F: Frame>(frame: &F, num: u64, kind: Entr
     if S::trace_on() {
         S::trace_enter(num, frame.syscall_arg(0), frame.syscall_arg(1));
     }
-    let foreign = matches!(kind, EntryKind::Personality(_));
+    let foreign = kind == EntryKind::Personality;
     S::domain_entry(num, if foreign { 0 } else { syscall_case(num) }, pledge_bit(num, frame.syscall_arg(1), foreign))
 }
 
@@ -75,7 +75,7 @@ pub fn enter<S: SyscallServices<F>, F: Frame, const FAST: bool>(frame: &mut F) -
                 Some(r) => r,
                 None => S::dispatch(frame, num, entry),
             },
-            EntryKind::Personality(_) => S::dispatch(frame, num, entry),
+            EntryKind::Personality => S::dispatch(frame, num, entry),
         }
     };
     frame.set_syscall_return(result);

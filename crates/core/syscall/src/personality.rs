@@ -133,16 +133,18 @@ pub fn refused() -> i64 {
     encode_status(PersonalityId(azos_sched::scheduler::current_refusal_personality()), Status::Denied)
 }
 
-/// [`zero_word`] out of line, so the dispatch that calls it keeps its size
-/// and is inlined into the trap path. `id` is the verdict's: the
-/// personality of the task the word belongs to.
+/// [`zero_word`] for the current task, by the personality whose kernel arm
+/// answers its word-0 calls (`current_dispatch_personality`: a hosted
+/// task's is native). Out of line, and the id read here rather than carried
+/// by the verdict, so the native entry keeps its shape and the dispatch
+/// that calls it is inlined into the trap path.
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub(crate) fn zero_word_out(
-    id: PersonalityId,
+pub(crate) fn zero_word_current(
     num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
     sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs, out: &mut SyscallOut,
 ) -> i64 {
+    let id = PersonalityId(azos_sched::scheduler::current_dispatch_personality());
     zero_word(id, num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
 }

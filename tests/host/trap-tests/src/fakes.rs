@@ -180,7 +180,7 @@ impl<F: Frame> SyscallServices<F> for Fake {
     fn refused() -> i64 {
         match with(|s| s.kind) {
             EntryKind::Native => Status::Denied.to_syscall_ret(),
-            EntryKind::Personality(_) => PERSONALITY_DENIED,
+            EntryKind::Personality => PERSONALITY_DENIED,
         }
     }
 
