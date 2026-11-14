@@ -35,10 +35,39 @@
 
 use azos_devif::block::{OWNER_KERNEL, OWNER_NONE};
 use azos_drv_api::block::{
-    BlockData, BlockDev, BlockError, BlockOp, BlockReq, FlushError, Geometry, FLAG_FUA, FLAG_PREFLUSH,
+    BlockData, BlockDev, BlockError, BlockOp, BlockReq, FlushError, Geometry, HwQueue, FLAG_FUA, FLAG_PREFLUSH,
 };
 
 // ── Queued backend: virtio-blk, NVMe, AHCI ─────────────────────────────────────────
+
+/// `$body` with `$hw` the bound device ([`crate::queue::Bound`]) as its own
+/// type: one arm per driver of the build, so every call the request layer
+/// makes on the device is a static one.
+macro_rules! on_bound {
+    ($b:expr, $hw:ident => $body:expr) => {
+        match $b {
+            crate::queue::Bound::VirtioBlk => {
+                let $hw = &azos_drv_virtio::virtio::blk::VIRTIO_BLK;
+                $body
+            }
+            #[cfg(feature = "nvme")]
+            crate::queue::Bound::Nvme => {
+                let $hw = &crate::nvme::NVME;
+                $body
+            }
+            #[cfg(feature = "ahci")]
+            crate::queue::Bound::Ahci(c) => {
+                let $hw = c;
+                $body
+            }
+            #[cfg(not(target_os = "none"))]
+            crate::queue::Bound::Host(d) => {
+                let $hw = d;
+                $body
+            }
+        }
+    };
+}
 
 /// The devices behind the block request layer ([`crate::queue`]): the NVMe
 /// controller or the AHCI SATA disk the PCI bring-up attached first (Kconfig
@@ -57,7 +86,7 @@ impl Queued {
         }
         // No controller attached before this: virtio-blk, if the bus bound one.
         azos_drv_virtio::virtio::blk::init()?;
-        crate::queue::bind(&azos_drv_virtio::virtio::blk::VIRTIO_BLK);
+        crate::queue::bind(crate::queue::Bound::VirtioBlk);
         Ok(())
     }
 }
@@ -68,8 +97,8 @@ impl BlockDev for Queued {
     fn geometry(&self) -> Geometry {
         match crate::queue::bound() {
             None => Geometry { sectors: 0, fua: false },
-            Some(hw) => {
-                let c = hw.caps();
+            Some(b) => {
+                let c = on_bound!(b, hw => hw.caps());
                 Geometry { sectors: c.sectors, fua: azos_limits::BLK_FUA && c.fua }
             }
         }
@@ -77,11 +106,11 @@ impl BlockDev for Queued {
 
     #[inline]
     fn submit(&mut self, req: BlockReq<'_>) -> Result<(), BlockError> {
-        let Some(hw) = crate::queue::bound() else {
+        let Some(b) = crate::queue::bound() else {
             return Err(if req.op == BlockOp::Discard { BlockError::Unsupported } else { BlockError::Io });
         };
         let owner = owner_now();
-        let done = match (req.op, req.data) {
+        let done = on_bound!(b, hw => match (req.op, req.data) {
             (BlockOp::Read, BlockData::Read(buf)) => crate::queue::read(hw, owner, req.sector, req.count, buf),
             (BlockOp::Write, BlockData::Write(buf)) => {
                 crate::queue::write(hw, owner, req.sector, req.count, req.flags, buf)
@@ -91,7 +120,7 @@ impl BlockDev for Queued {
                 crate::queue::discard(hw, owner, req.sector, runs, azos_limits::BLK_DISCARD_BATCHED)
             }
             _ => return Err(BlockError::Invalid),
-        };
+        });
         match done {
             Ok(()) => Ok(()),
             Err(crate::queue::Failure::Refused(azos_devif::outcome::UNSUPPORTED))
@@ -629,7 +658,7 @@ pub struct RawTicket(crate::queue::Ticket);
 /// transfer is [`read_raw`] / [`write_raw`] and waits.
 #[inline]
 pub fn raw_max_sectors() -> Option<u32> {
-    crate::queue::bound().map(|hw| hw.caps().max_sectors)
+    crate::queue::bound().map(|b| on_bound!(b, hw => hw.caps().max_sectors))
 }
 
 /// Queue a raw read (`write` false) or write of `count` sectors at the absolute
@@ -647,8 +676,8 @@ pub fn raw_max_sectors() -> Option<u32> {
 /// queue copies through the device's own staging memory.
 #[inline]
 pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8) -> Result<RawTicket, ()> {
-    let hw = crate::queue::bound().ok_or(())?;
-    crate::queue::enqueue(hw, owner, write, sector, count, buf).map(RawTicket).map_err(|_| ())
+    let b = crate::queue::bound().ok_or(())?;
+    on_bound!(b, hw => crate::queue::enqueue(hw, owner, write, sector, count, buf)).map(RawTicket).map_err(|_| ())
 }
 
 /// Collect `t`, running the device meanwhile and sleeping until the request is
@@ -656,8 +685,8 @@ pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, buf: 
 /// point counts here as it does for [`read_raw`]).
 pub fn wait_raw(t: RawTicket) -> Result<(), ()> {
     rt_io_check();
-    let Some(hw) = crate::queue::bound() else { return Err(()) };
-    io(|| match crate::queue::wait(hw, t.0) {
+    let Some(b) = crate::queue::bound() else { return Err(()) };
+    io(|| match on_bound!(b, hw => crate::queue::wait(hw, t.0)) {
         crate::queue::Outcome::Ok => Ok(()),
         _ => Err(BlockError::Io),
     })

@@ -2215,7 +2215,7 @@ pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_
             let c: &'static Ahci<azos_drvkit::Window> = unsafe { (*(&raw mut CONTROLLER)).write(a) };
             UP.store(true, Ordering::Release);
             // From here `blkdev` reads, writes and flushes are requests on this disk.
-            crate::queue::bind(c);
+            crate::queue::bind(crate::queue::Bound::Ahci(c));
             Ok(())
         }
         Err(e) => {

@@ -621,7 +621,7 @@ impl ReqQueue {
     ///
     /// `buf` must stay valid, and for a read untouched, until [`wait`](Self::wait)
     /// returns for the ticket.
-    pub unsafe fn submit(&self, hw: &dyn HwQueue, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
+    pub unsafe fn submit<H: HwQueue + ?Sized>(&self, hw: &H, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
         let t = self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, true)?;
         self.pump(hw);
         Ok(t)
@@ -633,7 +633,7 @@ impl ReqQueue {
     /// # Safety
     ///
     /// As [`submit`](Self::submit).
-    pub unsafe fn try_submit(&self, hw: &dyn HwQueue, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
+    pub unsafe fn try_submit<H: HwQueue + ?Sized>(&self, hw: &H, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
         let t = self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, false)?;
         self.pump(hw);
         Ok(t)
@@ -648,13 +648,13 @@ impl ReqQueue {
     /// # Safety
     ///
     /// As [`submit`](Self::submit).
-    pub unsafe fn enqueue_only(&self, hw: &dyn HwQueue, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
+    pub unsafe fn enqueue_only<H: HwQueue + ?Sized>(&self, hw: &H, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
         self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, false)
     }
 
     /// Hold back this task's submissions until the plug drops. Submit through
     /// [`Plug::submit`].
-    pub fn plug<'q>(&'q self, hw: &'q dyn HwQueue) -> Plug<'q> {
+    pub fn plug<'q, H: HwQueue + ?Sized>(&'q self, hw: &'q H) -> Plug<'q, H> {
         let mut token = self.gen.fetch_add(1, Ordering::Relaxed);
         if token == 0 {
             token = self.gen.fetch_add(1, Ordering::Relaxed);
@@ -664,7 +664,7 @@ impl ReqQueue {
 
     /// Put `req` in a slot of `hart`'s queue. With no free slot: sleep for one
     /// (`block`, the caller holds no ticket) or answer [`Failure::Full`].
-    fn enqueue(&self, hw: &dyn HwQueue, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, block: bool) -> Result<Ticket, Failure> {
+    fn enqueue<H: HwQueue + ?Sized>(&self, hw: &H, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, block: bool) -> Result<Ticket, Failure> {
         req.check().map_err(Failure::Refused)?;
         let caps = hw.caps();
         if req.mem != 0 {
@@ -744,7 +744,7 @@ impl ReqQueue {
 
     /// Collect the outcome of `t`, running the device meanwhile. Frees the
     /// request's slot.
-    pub fn wait(&self, hw: &dyn HwQueue, t: Ticket) -> Outcome {
+    pub fn wait<H: HwQueue + ?Sized>(&self, hw: &H, t: Ticket) -> Outcome {
         azos_sync::lockdep::might_wait_device("block request wait");
         loop {
             let seen = self.done_epoch.load(Ordering::SeqCst);
@@ -789,7 +789,7 @@ impl ReqQueue {
     ///
     /// `seen` is the `done_epoch` the caller read before it last looked at
     /// its request.
-    fn sleep(&self, hw: &dyn HwQueue, seen: u32) {
+    fn sleep<H: HwQueue + ?Sized>(&self, hw: &H, seen: u32) {
         if self.reaper.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             let slept = hw.wait(now_ns().saturating_add(SLICE_NS));
             self.reaper.store(false, Ordering::Release);
@@ -806,7 +806,7 @@ impl ReqQueue {
 
     /// Reap what the device finished, then start whatever is queued and the
     /// device can take.
-    pub fn pump(&self, hw: &dyn HwQueue) {
+    pub fn pump<H: HwQueue + ?Sized>(&self, hw: &H) {
         self.pending.store(true, Ordering::SeqCst);
         loop {
             self.reap(hw);
@@ -823,7 +823,7 @@ impl ReqQueue {
         }
     }
 
-    fn reap(&self, hw: &dyn HwQueue) {
+    fn reap<H: HwQueue + ?Sized>(&self, hw: &H) {
         let mut out = [HwDone { tag: 0, status: HwStatus::Ok }; HW_TAGS_MAX];
         let n = hw.reap(&mut out);
         for d in &out[..n.min(HW_TAGS_MAX)] {
@@ -843,7 +843,7 @@ impl ReqQueue {
         }
     }
 
-    fn complete(&self, hw: &dyn HwQueue, tag: u8, g: Group, status: HwStatus) {
+    fn complete<H: HwQueue + ?Sized>(&self, hw: &H, tag: u8, g: Group, status: HwStatus) {
         let out = match status {
             HwStatus::Ok => Outcome::Ok,
             HwStatus::Unsupported => Outcome::Unsupported,
@@ -936,7 +936,7 @@ impl ReqQueue {
         self.signal_done();
     }
 
-    fn dispatch_all(&self, hw: &dyn HwQueue) {
+    fn dispatch_all<H: HwQueue + ?Sized>(&self, hw: &H) {
         let caps = hw.caps();
         loop {
             let Pick::Group(mut g) = self.pick(&caps) else { return };
@@ -1000,7 +1000,7 @@ impl ReqQueue {
         }
     }
 
-    fn start(&self, hw: &dyn HwQueue, tag: u8, g: &Group) -> bool {
+    fn start<H: HwQueue + ?Sized>(&self, hw: &H, tag: u8, g: &Group) -> bool {
         let op = match g.kind {
             Kind::Read => HwOp::Read,
             Kind::Write => HwOp::Write,
@@ -1160,9 +1160,9 @@ impl ReqQueue {
     /// the first is started.
     ///
     /// `buf` holds `buf_len >= count * 512` bytes; a write only reads it.
-    pub fn transfer(
+    pub fn transfer<H: HwQueue + ?Sized>(
         &self,
-        hw: &dyn HwQueue,
+        hw: &H,
         owner: u32,
         write: bool,
         sector: u64,
@@ -1260,7 +1260,7 @@ impl ReqQueue {
     }
 
     /// Make every write that completed so far durable.
-    pub fn flush(&self, hw: &dyn HwQueue, owner: u32) -> Result<(), Failure> {
+    pub fn flush<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32) -> Result<(), Failure> {
         // SAFETY: a flush has no buffer.
         let t = unsafe { self.submit(hw, &BlockRequest::flush(owner), core::ptr::null_mut())? };
         match self.wait(hw, t) {
@@ -1275,7 +1275,7 @@ impl ReqQueue {
     /// to `BLK_QUEUE_DEPTH` requests are in the device at once and the call
     /// waits for the last; otherwise one at a time. Every request is waited
     /// for before this returns, and the first failure is the answer.
-    pub fn discard(&self, hw: &dyn HwQueue, owner: u32, base: u64, ranges: &[(u64, u32)], together: bool) -> Result<(), Failure> {
+    pub fn discard<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, base: u64, ranges: &[(u64, u32)], together: bool) -> Result<(), Failure> {
         let max = hw.caps().max_discard_sectors;
         if max == 0 {
             return Err(Failure::Refused(outcome::UNSUPPORTED));
@@ -1338,14 +1338,14 @@ impl Default for ReqQueue {
 
 /// A task's held-back submissions on one hart. Dropping it releases them and
 /// runs the device.
-pub struct Plug<'q> {
+pub struct Plug<'q, H: HwQueue + ?Sized = dyn HwQueue> {
     q: &'q ReqQueue,
-    hw: &'q dyn HwQueue,
+    hw: &'q H,
     hart: usize,
     token: u32,
 }
 
-impl Plug<'_> {
+impl<H: HwQueue + ?Sized> Plug<'_, H> {
     /// [`ReqQueue::try_submit`], held back until the plug drops. A full queue
     /// answers [`Failure::Full`]; the held-back requests are released by
     /// dropping the plug, so a caller that is `Full` drops it, then waits.
@@ -1358,7 +1358,7 @@ impl Plug<'_> {
     }
 }
 
-impl Drop for Plug<'_> {
+impl<H: HwQueue + ?Sized> Drop for Plug<'_, H> {
     fn drop(&mut self) {
         self.q.unplug(self.hart, self.token);
         self.q.pump(self.hw);
@@ -1368,36 +1368,72 @@ impl Drop for Plug<'_> {
 // ── The device the kernel drives through the queue ──────────────────────
 
 static GLOBAL: ReqQueue = ReqQueue::new();
-static BOUND: SpinLock<Option<&'static dyn HwQueue>> = SpinLock::new(None);
-
-/// Drive `hw` through the request layer from now on: `blkdev`'s reads,
-/// writes and flushes become requests on it. Once, at the device's bring-up.
-pub fn bind(hw: &'static dyn HwQueue) {
-    *BOUND.lock() = Some(hw);
+/// The boot disk behind the request layer: one of the hardware queues this
+/// build drives, bound once at its bring-up (the controller the PCI bring-up
+/// attached first, else virtio-blk). A closed set, so `blkdev` reaches the
+/// device through a `match` and static calls, not a vtable; a device that
+/// appears at run time (a USB disk) has a queue of its own.
+#[derive(Clone, Copy)]
+pub enum Bound {
+    VirtioBlk,
+    #[cfg(feature = "nvme")]
+    Nvme,
+    #[cfg(feature = "ahci")]
+    Ahci(&'static crate::ahci::Ahci<azos_drvkit::Window>),
+    /// A host test's fake device.
+    #[cfg(not(target_os = "none"))]
+    Host(&'static dyn HwQueue),
 }
 
-/// `hw`, the bound device, was bound again by its driver (an unbind and a
+impl Bound {
+    fn same(self, other: Bound) -> bool {
+        match (self, other) {
+            (Bound::VirtioBlk, Bound::VirtioBlk) => true,
+            #[cfg(feature = "nvme")]
+            (Bound::Nvme, Bound::Nvme) => true,
+            #[cfg(feature = "ahci")]
+            (Bound::Ahci(a), Bound::Ahci(b)) => core::ptr::eq(a, b),
+            #[cfg(not(target_os = "none"))]
+            (Bound::Host(a), Bound::Host(b)) => core::ptr::addr_eq(a, b),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+}
+
+static BOUND: SpinLock<Option<Bound>> = SpinLock::new(None);
+
+/// Drive `dev` through the request layer from now on: `blkdev`'s reads,
+/// writes and flushes become requests on it. Once, at the device's bring-up.
+pub fn bind(dev: Bound) {
+    *BOUND.lock() = Some(dev);
+}
+
+/// `dev`, the bound device, was bound again by its driver (an unbind and a
 /// rebind): its next death is reported again.
-pub fn rebound(hw: &'static dyn HwQueue) {
-    if BOUND.lock().is_some_and(|b| core::ptr::addr_eq(b as *const dyn HwQueue, hw as *const dyn HwQueue)) {
+pub fn rebound(dev: Bound) {
+    if BOUND.lock().is_some_and(|b| b.same(dev)) {
         GLOBAL.offline.store(false, Ordering::SeqCst);
         GLOBAL.broken.store(false, Ordering::SeqCst);
     }
 }
 
 /// The device bound by [`bind`], if any.
-pub fn bound() -> Option<&'static dyn HwQueue> {
+#[inline]
+pub fn bound() -> Option<Bound> {
     *BOUND.lock()
 }
 
 /// [`ReqQueue::transfer`] on the bound device's queue: a read.
-pub fn read(hw: &dyn HwQueue, owner: u32, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), Failure> {
+#[inline]
+pub fn read<H: HwQueue + ?Sized>(hw: &H, owner: u32, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), Failure> {
     GLOBAL.transfer(hw, owner, false, sector, count, 0, buf.as_mut_ptr(), buf.len())
 }
 
 /// [`ReqQueue::transfer`] on the bound device's queue: a write, with `flags`.
 /// `buf` is only read.
-pub fn write(hw: &dyn HwQueue, owner: u32, sector: u64, count: u32, flags: u32, buf: &[u8]) -> Result<(), Failure> {
+#[inline]
+pub fn write<H: HwQueue + ?Sized>(hw: &H, owner: u32, sector: u64, count: u32, flags: u32, buf: &[u8]) -> Result<(), Failure> {
     // The queue only reads a write's buffer: the pointer is lent as the
     // `*mut u8` a request carries and never stored through.
     GLOBAL.transfer(hw, owner, true, sector, count, flags, buf.as_ptr() as *mut u8, buf.len())
@@ -1411,22 +1447,25 @@ pub fn write(hw: &dyn HwQueue, owner: u32, sector: u64, count: u32, flags: u32, 
 /// # Safety
 ///
 /// As [`ReqQueue::submit`].
-pub unsafe fn enqueue(hw: &dyn HwQueue, owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8) -> Result<Ticket, Failure> {
+pub unsafe fn enqueue<H: HwQueue + ?Sized>(hw: &H, owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8) -> Result<Ticket, Failure> {
     GLOBAL.enqueue_only(hw, &BlockRequest::rw(write, sector, count, owner), buf)
 }
 
 /// [`ReqQueue::wait`] on the bound device's queue.
-pub fn wait(hw: &dyn HwQueue, t: Ticket) -> Outcome {
+#[inline]
+pub fn wait<H: HwQueue + ?Sized>(hw: &H, t: Ticket) -> Outcome {
     GLOBAL.wait(hw, t)
 }
 
 /// [`ReqQueue::flush`] on the bound device's queue.
-pub fn flush(hw: &dyn HwQueue, owner: u32) -> Result<(), Failure> {
+#[inline]
+pub fn flush<H: HwQueue + ?Sized>(hw: &H, owner: u32) -> Result<(), Failure> {
     GLOBAL.flush(hw, owner)
 }
 
 /// [`ReqQueue::discard`] on the bound device's queue.
-pub fn discard(hw: &dyn HwQueue, owner: u32, base: u64, ranges: &[(u64, u32)], together: bool) -> Result<(), Failure> {
+#[inline]
+pub fn discard<H: HwQueue + ?Sized>(hw: &H, owner: u32, base: u64, ranges: &[(u64, u32)], together: bool) -> Result<(), Failure> {
     GLOBAL.discard(hw, owner, base, ranges, together)
 }
 

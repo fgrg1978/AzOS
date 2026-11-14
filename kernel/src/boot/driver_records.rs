@@ -239,7 +239,7 @@ const SMMUV3: Ops<Kernel> = PINNED;
 fn virtio_blk_probe(_: &mut KernelEnv<'_>, h: Handle, dev: &Device) -> R {
     use azos_drv_virtio::virtio::blk;
     blk::init_at(dev.base as usize).map_err(|_| refusal(blk::init().is_ok()))?;
-    azos_drv_block::queue::rebound(&blk::VIRTIO_BLK);
+    azos_drv_block::queue::rebound(azos_drv_block::queue::Bound::VirtioBlk);
     book_live(h, true);
     if super::virtio_blk_irq_stage_ran() {
         super::wire_virtio_blk_irq();
@@ -250,9 +250,7 @@ fn virtio_blk_probe(_: &mut KernelEnv<'_>, h: Handle, dev: &Device) -> R {
 /// swap on it? The block layer keeps no count of openers; these are the ones
 /// the kernel has (a ring-3 client of the block interface is not counted).
 fn disk_in_use() -> bool {
-    let medium = azos_drv_block::queue::bound().is_some_and(|q| {
-        core::ptr::addr_eq(q as *const dyn azos_drv_api::block::HwQueue, &azos_drv_virtio::virtio::blk::VIRTIO_BLK as *const _)
-    });
+    let medium = matches!(azos_drv_block::queue::bound(), Some(azos_drv_block::queue::Bound::VirtioBlk));
     medium && (azos_fs::vfs_block_mounts() != 0 || azos_mm::pager::swap_on())
 }
 

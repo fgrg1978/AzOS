@@ -354,7 +354,7 @@ fn read(q: &ReqQueue, hw: &Fake, sector: u64, count: u32) -> Result<Vec<u8>, Fai
 
 /// Submit a write of `count` sectors plugged and return its ticket and
 /// buffer (kept alive by the caller until the ticket is waited for).
-fn plugged_write(p: &Plug<'_>, owner: u32, sector: u64, count: u32, flags: u32, buf: &mut Vec<u8>) -> Ticket {
+fn plugged_write(p: &Plug<'_, Fake>, owner: u32, sector: u64, count: u32, flags: u32, buf: &mut Vec<u8>) -> Ticket {
     *buf = pattern(sector, count, 1);
     let mut r = BlockRequest::rw(true, sector, count, owner);
     r.flags = flags;
@@ -1201,7 +1201,7 @@ fn several_tasks_on_several_harts_each_get_their_own_data() {
 fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
     let hw: &'static Fake = Box::leak(Box::new(Fake::new(256, 8, 3)));
     assert!(crate::queue::bound().is_none());
-    crate::queue::bind(hw);
+    crate::queue::bind(crate::queue::Bound::Host(hw));
     // No owner source registered yet: the kernel's.
     assert_eq!(crate::blkdev::init(), Ok(()));
     assert_eq!(crate::blkdev::capacity_sectors(), 256);

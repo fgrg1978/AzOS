@@ -859,7 +859,7 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     ACTIVE.store(true, Ordering::Release);
     // From here on `blkdev` reads, writes and flushes are requests on this
     // controller.
-    crate::queue::bind(&NVME);
+    crate::queue::bind(crate::queue::Bound::Nvme);
 
     kprintln!("[NVME] controller {} ns{} {} sectors mode={} depth={} queues={} slots={} xfer={} KiB vwc={} discard={}",
         info.bdf, NSID, dev.capacity, if irq { "irq" } else { "poll" }, IO_DEPTH, queues, SLOTS,
@@ -1227,9 +1227,9 @@ pub fn shutdown(floor_ms: u64) -> Option<bool> {
 }
 
 /// The controller as the request layer drives it.
-struct Nvme;
+pub(crate) struct Nvme;
 
-static NVME: Nvme = Nvme;
+pub(crate) static NVME: Nvme = Nvme;
 
 /// Map a completion status of a command of kind `op` to what the request
 /// layer is told. An Invalid Command Opcode from a Dataset Management, or from
