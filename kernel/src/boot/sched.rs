@@ -52,7 +52,7 @@ fn wq_wake_timed(tid: u32) {
 ///     `SpinLockGuard` carries one — registered anyway so the mechanism
 ///     is never half-wired (a deferral with no callback is a tick
 ///     silently dropped the day something does construct one).
-///   - `azos_sched::set_task_exit_hook`: without it,
+///   - `azos_sched::TaskHooks::exit`: without it,
 ///     `task_release_all_resources` never runs on task exit, so typed
 ///     capabilities, legacy IPC handles, shared-memory references, file
 ///     descriptors and driver-server slots all leak silently on every
@@ -92,6 +92,31 @@ fn preempt_deferred() {
     }
 }
 
+/// What the other crates keep per task, told at each lifecycle point.
+static TASK_HOOKS: azos_sched::TaskHooks = azos_sched::TaskHooks {
+    // The single entry point that releases typed capabilities, legacy IPC
+    // handles and shared-memory references: anything narrower leaks
+    // silently, because nothing reports an un-revoked capability.
+    exit: task_release_all_resources,
+    // An exec forgets the shared-memory mapping records of the image it leaves.
+    exec: azos_ipc::memobj::memobj_exec,
+    // An exec from a thread that is not its process's leader takes the
+    // leader's identity; what is kept per pool slot outside `azos_sched`
+    // moves with it.
+    identity: task_identity_moved,
+    // The admin task list; it writes nothing until the tree is published.
+    #[cfg(feature = "inspect")]
+    view: Some(super::inspect::task_changed),
+    #[cfg(not(feature = "inspect"))]
+    view: None,
+    // What must wait for the dying task's address space to go: the driver
+    // supervisor's wake.
+    exit_late: crate::drv_supervisor::exit_after_teardown,
+    // Without it every forked child's cap table stays empty, silently
+    // (`azos_ipc::task_fork_grant`; owner_tid == parent_tid).
+    fork: azos_ipc::task_fork_grant,
+};
+
 #[inline(always)]
 pub(crate) fn install_sched_hooks() {
     // A deferred TICK preemption, paid at the guard drop: counted as one.
@@ -111,29 +136,13 @@ pub(crate) fn install_sched_hooks() {
     if azos_sync::lockdep::DRAIN_IN_LOG {
         azos_actuation::logger::logger_set_pass_hook(crate::lockdep_log::drain);
     }
-    // W3-F7: this hook used to be `handle_revoke_all`, which cleans only the
-    // legacy global handle table. Two other per-task resource classes leaked
-    // through it: typed capabilities (`cap_store`, whose own doc claimed
-    // task_exit reset it while having zero callers) and shared-memory
-    // references. `task_release_all_resources` is the single entry point
-    // that does all three; registering anything narrower here re-opens the
-    // leak silently, because nothing reports an un-revoked capability.
-    azos_sched::set_task_exit_hook(task_release_all_resources);
-    // An exec forgets the shared-memory mapping records of the image it leaves.
-    azos_sched::set_task_exec_hook(azos_ipc::memobj::memobj_exec);
+    azos_sched::install_task_hooks(&TASK_HOOKS);
     // An exec keeps the frames the Domain's MemObjs and io_rings hold in its budget.
     azos_sched::domain::set_retained_hook(azos_ipc::exec_retained_pages);
     // A Domain's end is told to the ports bound to it (`PORT_SRC_DOMAIN`).
     if azos_limits::DOMAIN_DEATH_NOTICE {
         azos_sched::domain::set_death_hook(azos_ipc::port::port_domain_gone);
     }
-    // What must wait for the dying task's address space to
-    // go — the driver supervisor's wake.
-    azos_sched::set_task_exit_late_hook(crate::drv_supervisor::exit_after_teardown);
-    // An exec from a thread that is not its process's
-    // leader takes the leader's identity; what is kept per pool slot outside
-    // `azos_sched` moves with it.
-    azos_sched::set_task_identity_hook(task_identity_moved);
     // The component manager starts the console program, so the console's
     // start timeout begins at that `SYS_SPAWN_EX`, and the program gets its
     // console there (`console_mode::console_start`).
@@ -500,14 +509,6 @@ pub(crate) fn install_sched_hooks() {
     // Page tables charged to the task that owns them, and user
     // page faults counted per task. Before the first user address space.
     azos_sched::install_mm_hooks();
-    // The fork-time mirror of the hook above. Without this,
-    // `sys_fork_impl`'s `invoke_task_fork_hook` call finds nothing
-    // registered and every forked child's cap table stays empty — silently,
-    // same failure shape the exit hook's own doc warns about. See
-    // `azos_ipc::task_fork_grant` and `azos_ipc::endpoint::
-    // endpoint_inherit_at_fork` for the relation minted (owner_tid ==
-    // parent_tid, not capability class).
-    azos_sched::set_task_fork_hook(azos_ipc::task_fork_grant);
     azos_sync::waitqueue::wq_set_callbacks(
         azos_sched::wq_block_current,
         azos_sched::wq_wake_by_tid,

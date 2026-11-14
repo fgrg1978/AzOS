@@ -1166,7 +1166,7 @@ pub fn task_switches_at(i: usize) -> Option<(u32, u64, u64)> {
 
 /// The row of the task in slot `i`, `None` for a free slot (or one past
 /// `MAX_TASKS`): the introspection tree's admin task list, written each time
-/// the slot changes ([`super::set_task_view_hook`]). Read without a lock, an atomic
+/// the slot changes ([`crate::TaskHooks::view`]). Read without a lock, an atomic
 /// per field, the way [`task_census`] reads: any context.
 pub fn task_row_at(i: usize) -> Option<TaskRow> {
     if i >= MAX_TASKS {

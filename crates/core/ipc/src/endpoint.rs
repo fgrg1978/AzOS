@@ -2148,8 +2148,7 @@ fn wake_after_abort(old: u32) {
 /// [`crate::cap_store::move_cap`] documents).
 ///
 /// Called from [`crate::task_fork_grant`], the callback `crates/core/sched`
-/// invokes through its `TASK_FORK_HOOK` indirection (mirroring
-/// `TASK_EXIT_HOOK`) from inside `sys_fork_impl`, while the caller is still
+/// invokes through `TaskHooks::fork` from inside `sys_fork_impl`, while the caller is still
 /// the parent — so `parent_tid` needs no lookup, and the grant lands before
 /// the child is ever dispatched (`fork_child_entry` only SRETs to user code
 /// once `set_task_fork_ctx` publishes, which happens after this call

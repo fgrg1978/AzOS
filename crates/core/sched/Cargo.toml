@@ -15,6 +15,9 @@ call-timed-wake-canary = []
 exec-admit-ignores-objects-canary = []
 fresh-reset-walks-hook-canary = []
 kmem-default-off-canary = []
+# Gate canary (sched-policy-tests `task_hooks`): the boot install leaves the
+# fork hook unset, so a forked child's capability table stays empty.
+task-hook-unset-canary = []
 # Gate canary (sched-wake-tests `domain_cap`): a Cap<Domain> resolves by the slot alone, not the key's generation.
 domain-cap-no-gen-check-canary = []
 # Gate canary (sched-wake-tests `domain_narrow`, syscall-tests `domain_cap`): `domain::narrow` accepts a ceiling or a page limit above the one in force.

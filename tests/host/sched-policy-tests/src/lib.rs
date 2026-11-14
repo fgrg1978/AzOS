@@ -20,6 +20,14 @@ pub mod eevdf_tree;
 #[cfg(test)]
 mod eevdf_tree_tests;
 
+// The lifecycle hooks the kernel installs once: every point reaches its
+// function after the install, none before.
+#[cfg(test)]
+#[path = "../../../../crates/core/sched/src/task_hooks.rs"]
+mod task_hooks;
+#[cfg(test)]
+mod task_hooks_tests;
+
 #[cfg(test)]
 mod eevdf_tests;
 
@@ -2266,8 +2274,8 @@ mod exec_hook {
         );
         let boot = code(include_str!("../../../../kernel/src/boot/sched.rs"));
         assert!(
-            boot.contains("set_task_exec_hook(azos_ipc::memobj::memobj_exec)"),
-            "the kernel no longer registers memobj_exec as the exec hook"
+            boot.contains("exec: azos_ipc::memobj::memobj_exec,") && boot.contains("azos_sched::install_task_hooks(&TASK_HOOKS)"),
+            "the kernel no longer installs memobj_exec as the exec hook"
         );
     }
 }

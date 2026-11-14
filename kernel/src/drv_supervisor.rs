@@ -363,7 +363,7 @@ fn defer_wake(tid: u32) {
     wake_supervisor(tid);
 }
 
-/// The scheduler's post-teardown exit hook (`set_task_exit_late_hook`): runs
+/// The scheduler's post-teardown exit hook (`TaskHooks::exit_late`): runs
 /// after the dying task's address space is gone. Wakes the supervisor if the
 /// exit hook decided it has work from this death — a restart it would
 /// otherwise start beside the dead driver's memory (EXIT2: the wake used to

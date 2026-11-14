@@ -2425,12 +2425,10 @@ fn fork_hooked_inner(
     // is the parent's own identity and needs no lookup. Fires before
     // `set_task_fork_ctx` below publishes the child's entry point, so the
     // grant is in the child's cap table before the child can ever run a
-    // single user instruction. Goes through the same registered-callback
-    // indirection `TASK_EXIT_HOOK` uses (`crates/core/ipc` depends on
-    // `crates/core/sched`, so this crate cannot call `azos_ipc` directly) —
-    // see `scheduler::invoke_task_fork_hook` and `kernel/src/boot/sched.rs`'s
-    // `install_sched_hooks`, which registers `azos_ipc::task_fork_grant`.
-    // A missing registration is a silent no-grant, never a failed fork.
+    // single user instruction. Through `TaskHooks::fork` (`crates/core/ipc`
+    // depends on `crates/core/sched`, so this crate cannot call `azos_ipc`
+    // directly): `kernel/src/boot/sched.rs` installs `azos_ipc::task_fork_grant`.
+    // Before the install it is a silent no-grant, never a failed fork.
     crate::scheduler::invoke_task_fork_hook(crate::current_task_tid(), child_tid);
     crate::prof::add(6, t_ph);
     let t_ph = crate::prof::t();

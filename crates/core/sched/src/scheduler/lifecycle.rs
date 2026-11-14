@@ -1024,112 +1024,14 @@ pub fn task_create_filtered(
     .unwrap_or(MAX_TASKS)
 }
 
-azos_common::ro_hook! {
-    /// Called when a task's entry function returns.
-    ///
-    /// Marks the task as zombie and immediately tries to reschedule. If no tasks
-    /// are ready, enters a WFI idle loop (timer interrupts will call
-    /// `schedule()` to pick up future tasks).
-    ///
-    /// deliberately does NOT free the task's pool slot (`TASK_VALID`) or
-    /// clear `PER_CPU[cpu].current_idx` — this function is still executing ON
-    /// the exiting task's own stack, so doing either here would let another
-    /// hart's `alloc_slot()` (e.g. via `fork()`) reuse and dispatch a brand new
-    /// task onto that same physical stack while this hart is still running on
-    /// it. `do_schedule()` frees the slot itself, in the same call that
-    /// `context_switch()`s away from it — see its `old.state == Zombie` arm.
-    ///
-    /// Hook invoked with the dying task's TID from [`task_exit`].
-    ///
-    /// `crates/core/ipc` depends on `crates/core/sched`, so `sched` cannot call into it
-    /// directly without a dependency cycle — hence the same registered-callback
-    /// shape already used for the wait-queue callbacks (`wq_set_callbacks`). The
-    /// kernel registers `task_release_all_resources` (which calls
-    /// `azos_ipc::task_release_all`) here at boot.
-    ///
-    static TASK_EXIT_HOOK: fn(u32);
-}
-
-/// Register the [`TASK_EXIT_HOOK`]. Call once, during boot.
-pub fn set_task_exit_hook(f: fn(u32)) {
-    TASK_EXIT_HOOK.set(f);
-}
-
-azos_common::ro_hook! {
-    /// Called by an exec's commit with the process's tid and the page-table root
-    /// of the space it leaves (0: none), after the task has the new image and
-    /// before the old address space is destroyed: what other crates keep for
-    /// the process that names the old image's page tables (`azos_ipc`'s
-    /// shared-memory mapping records, which reclaim and revoke reach through)
-    /// is forgotten here. Registered by the kernel at boot, as
-    /// [`TASK_EXIT_HOOK`].
-    static TASK_EXEC_HOOK: fn(u32, usize);
-}
-
-/// Register the [`TASK_EXEC_HOOK`]. Call once, during boot.
-pub fn set_task_exec_hook(f: fn(u32, usize)) {
-    TASK_EXEC_HOOK.set(f);
-}
-
 pub(crate) fn invoke_task_exec_hook(tid: u32, old_root: usize) {
-    if let Some(f) = TASK_EXEC_HOOK.get() {
-        f(tid, old_root);
-    }
+    crate::task_hooks::exec(tid, old_root);
 }
 
-azos_common::ro_hook! {
-    /// Called when an exec'ing thread takes its process's
-    /// identity from the leader (`exec_take_over`) with `(from_idx, to_idx, tid)`:
-    /// what other crates keep per pool slot for the process (`azos_ipc`'s
-    /// capability table, the seed row `azos_syscall::seed_row` recorded) moves from the
-    /// leader's slot to the thread's, which the TID swap right after names
-    /// `tid`. Called with interrupts off, before that swap. Registered by the
-    /// kernel at boot, as [`TASK_EXIT_HOOK`].
-    static TASK_IDENTITY_HOOK: fn(usize, usize, u32);
-}
-
-/// Register the [`TASK_IDENTITY_HOOK`]. Call once, during boot.
-pub fn set_task_identity_hook(f: fn(usize, usize, u32)) {
-    TASK_IDENTITY_HOOK.set(f);
-}
-
-azos_common::ro_hook! {
-    /// Called with a pool slot whose row of the task list changed
-    /// ([`super::task_row_at`]): a task made in it, the task in it a zombie,
-    /// the slot freed, its parent re-linked, its identity swapped at an exec.
-    /// The introspection tree's admin task list is written here, before the
-    /// change's caller goes on (`kernel/src/boot/inspect_tasks.rs`). Called
-    /// with interrupts off and under the pool lock at some sites: the hook
-    /// takes no lock and does not wait. Registered by the kernel at boot, as
-    /// [`TASK_EXIT_HOOK`].
-    static TASK_VIEW_HOOK: fn(usize);
-}
-
-/// Register the [`TASK_VIEW_HOOK`]. Call once, during boot.
-pub fn set_task_view_hook(f: fn(usize)) {
-    TASK_VIEW_HOOK.set(f);
-}
-
-/// Slot `idx`'s row of the task list changed ([`TASK_VIEW_HOOK`]).
+/// Slot `idx`'s row of the task list changed ([`crate::TaskHooks::view`]).
 #[inline]
 pub(crate) fn view_note(idx: usize) {
-    if let Some(f) = TASK_VIEW_HOOK.get() {
-        f(idx);
-    }
-}
-
-azos_common::ro_hook! {
-    /// Called with the exiting task's TID after its address space is torn down
-    /// (`release_address_space_at_exit`) and before its exit notice: for what
-    /// must not happen while the dying task still holds memory (the
-    /// driver supervisor's wake). Registered by the kernel at boot, as
-    /// [`TASK_EXIT_HOOK`].
-    static TASK_EXIT_LATE_HOOK: fn(u32);
-}
-
-/// Register the [`TASK_EXIT_LATE_HOOK`]. Call once, during boot.
-pub fn set_task_exit_late_hook(f: fn(u32)) {
-    TASK_EXIT_LATE_HOOK.set(f);
+    crate::task_hooks::view(idx);
 }
 
 /// Does the live task `tid` still hold a user address space? `false` for a
@@ -1143,36 +1045,11 @@ pub fn tid_holds_address_space(tid: u32) -> bool {
     }
 }
 
-azos_common::ro_hook! {
-    /// Fork-time bootstrap capability grant, mirroring
-    /// [`TASK_EXIT_HOOK`] above for the same reason: `crates/core/ipc` depends on
-    /// `crates/core/sched`, so this crate cannot call `azos_ipc::task_fork_grant`
-    /// directly without a dependency cycle. `kernel/src/boot/sched.rs`'s
-    /// `install_sched_hooks` registers it alongside `set_task_exit_hook`.
-    ///
-    /// `fn(u32, u32)` is `(parent_tid, child_tid)` — unlike the exit hook, both
-    /// identities are needed, and the caller (`sys_fork_impl`, still running as
-    /// the parent) already has both without a lookup, so the signature carries
-    /// them rather than making the callee re-derive one.
-    ///
-    static TASK_FORK_HOOK: fn(u32, u32);
-}
-
-/// Register the [`TASK_FORK_HOOK`]. Call once, during boot.
-pub fn set_task_fork_hook(f: fn(u32, u32)) {
-    TASK_FORK_HOOK.set(f);
-}
-
-/// Invoke the registered [`TASK_FORK_HOOK`], if one was registered.
-///
-/// A no-op before boot registration — same convention as `TASK_EXIT_HOOK`'s
-/// call site: a missing hook is a silent no-grant, not a panic, because a
-/// host-side unit test or an early-boot fork must not crash for lacking a
-/// capability subsystem it never asked for.
+/// The fork-time capability grant ([`crate::TaskHooks::fork`]): a no-op
+/// before the boot install, so a host test or an early-boot fork never fails
+/// for lacking a capability subsystem it never asked for.
 pub(crate) fn invoke_task_fork_hook(parent_tid: u32, child_tid: u32) {
-    if let Some(f) = TASK_FORK_HOOK.get() {
-        f(parent_tid, child_tid);
-    }
+    crate::task_hooks::fork(parent_tid, child_tid);
 }
 
 /// K-C22(C): tear down the exiting task's address space on its own exit path.
@@ -1433,7 +1310,7 @@ fn stop_slot(idx: usize) {
 /// swap TIDs, and the process's state on the leader's slot moves to the
 /// exec'ing thread's — the break, the address-space window, the memory row,
 /// the name, the parent link, the subreaper and die-with-parent marks, the
-/// signal words, and (through [`TASK_IDENTITY_HOOK`]) the seed row. The
+/// signal words, and (through [`crate::TaskHooks::identity`]) the seed row. The
 /// capability table and the page budget are the process's domain's and stay
 /// where they are. Returns
 /// the leader slot's new TID (`by`'s old one): it then ends as a thread of
@@ -1453,9 +1330,7 @@ unsafe fn exec_take_over(idx: usize, lead: u32) -> Option<u32> {
     // Interrupts off from the hook to the TID swap, on this hart, so the
     // seed row and the TIDs move as one step.
     let irqs = azos_arch::ARCH.disable_all();
-    if let Some(f) = TASK_IDENTITY_HOOK.get() {
-        f(idx, to, lead);
-    }
+    crate::task_hooks::identity(idx, to, lead);
     {
         let _pool = PoolGuard::acquire();
         // SAFETY: both slots valid under the pool lock; the thread in `to`
@@ -1623,11 +1498,7 @@ unsafe fn member_exit(idx: usize, tid: u32, lead: u32, code: i32) -> ! {
     robust_list_exit(idx, tid, lead);
     clear_tid_word(idx, lead);
     TASK_EXIT_CODE[idx].store(code, Ordering::Relaxed);
-    {
-        if let Some(f) = TASK_EXIT_HOOK.get() {
-            f(tid);
-        }
-    }
+    crate::task_hooks::exit(tid);
     crate::domain::end_member(task_domain(idx), last, code);
     // Off the shared root, never destroying it: a slot reused with
     // `aspace` still set would tear the group's address space down
@@ -1729,7 +1600,7 @@ pub fn task_exit_with_code(code: i32) -> ! {
         let code = if idx != usize::MAX { group_exit(idx, TASKS[idx].tid, code) } else { code };
         // U04-2 route (b): publish "exiting" before ANYTHING else below —
         // `note_exit`, the driver-crash notice and
-        // especially the `TASK_EXIT_HOOK` (`task_release_all`) all run
+        // especially the exit hook (`task_release_all`) all run
         // after this. See `TASK_EXITING`'s doc for why `tid_exists` alone
         // is not a safe "OK to newly target this tid" answer during that
         // window.
@@ -1781,11 +1652,7 @@ pub fn task_exit_with_code(code: i32) -> ! {
             // error and no failing test.
             TASK_EXIT_CODE[idx].store(code, Ordering::Relaxed);
             let t_ph = crate::prof::t();
-            {
-                if let Some(f) = TASK_EXIT_HOOK.get() {
-                    f(exit_tid);
-                }
-            }
+            crate::task_hooks::exit(exit_tid);
 
             // K-C22(C): the address space goes HERE, in the exiting task's
             // own context — after the exit hook (whose shm/io_ring unmaps walk
@@ -1800,14 +1667,10 @@ pub fn task_exit_with_code(code: i32) -> ! {
             let t_ph = crate::prof::t();
 
             // The post-teardown hook — the kernel wakes the
-            // driver supervisor here, not from `TASK_EXIT_HOOK`, so a restart
+            // driver supervisor here, not from the exit hook, so a restart
             // it decides never runs beside the dead driver's address space.
             // Same place in the sequence as the exit notice just below.
-            {
-                if let Some(f) = TASK_EXIT_LATE_HOOK.get() {
-                    f(exit_tid);
-                }
-            }
+            crate::task_hooks::exit_late(exit_tid);
 
             // The exit notice goes out HERE, after the exit hook and the
             // address-space teardown — Linux's order (`exit_mm`/`exit_files`
@@ -2403,7 +2266,7 @@ pub(super) static PARENT_TID: [core::sync::atomic::AtomicU32; MAX_TASKS] =
 /// U04-2 route (b). `true` from the earliest instant of
 /// `task_exit_with_code` — BEFORE `note_exit`, the driver-crash notice,
 /// and above all before the registered
-/// [`TASK_EXIT_HOOK`] (`azos_ipc::task_release_all`) run — until the
+/// exit hook ([`crate::TaskHooks::exit`], `azos_ipc::task_release_all`) run — until the
 /// slot is freed and reused.
 ///
 /// **Why this exists: `tid_exists` alone is not "safe to target".** The

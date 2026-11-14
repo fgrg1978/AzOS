@@ -13980,6 +13980,9 @@ host_job host_canary_row "rt: CPU mask 32-bit canary" sched-policy-tests rt-mask
 # point before its switch-out; admission stops at RT_DL_CAP_PCT of a hart.
 host_job host_canary_row "rt: CBS overrun recount canary" sched-policy-tests cbs-recount-canary cbs_overrun_is_counted_once
 host_job host_canary_row "rt: DL admission cap canary" sched-policy-tests rt-dl-cap-canary admission_stops_at_the_dl_cap
+# The six lifecycle hooks are installed as one TaskHooks: after the install
+# every point reaches its function, before it none does.
+host_job host_canary_row "sched: task hook unset canary" sched-policy-tests task-hook-unset-canary every_lifecycle_point_reaches_its_hook_after_the_install
 host_job host_canary_row "topology: boot admission DL cap canary" topology-tests rt-dl-cap-canary boot_admission_stops_at_the_dl_cap
 # The flight recorder's boot replay is bounded by the newest file, not the
 # history: a file opens with the latch, nonce floor and key pin as of its open,

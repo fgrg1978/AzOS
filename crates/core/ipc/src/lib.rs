@@ -214,11 +214,10 @@ fn release_all<C: azos_irq::IrqChip>(chip: &C, tid: u32, keep_named_endpoints: b
 /// capability CLASS, `owner_tid == parent_tid`) and why the scan is over the
 /// fixed `ENDPOINTS` pool rather than the parent's cap table.
 ///
-/// This is `crates/core/sched`'s `TASK_FORK_HOOK` callback — the fork-time mirror
-/// of [`task_release_all`]'s `TASK_EXIT_HOOK`, registered the same way and
-/// for the same reason: `crates/core/ipc` depends on `crates/core/sched`, so `sched`
-/// cannot call into `ipc` directly. `kernel/src/boot/sched.rs`'s
-/// `install_sched_hooks` registers this alongside `set_task_exit_hook`.
+/// This is `azos_sched::TaskHooks::fork` — the fork-time mirror of the exit
+/// hook that reaches [`task_release_all`], installed with it for the same
+/// reason: `crates/core/ipc` depends on `crates/core/sched`, so `sched`
+/// cannot call into `ipc` directly (`kernel/src/boot/sched.rs`, `TASK_HOOKS`).
 ///
 /// Called from `sys_fork_impl`, still running as the PARENT (no context
 /// switch has happened), so `parent_tid` is exactly `current_task_tid()` at

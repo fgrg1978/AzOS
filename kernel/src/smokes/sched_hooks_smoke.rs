@@ -110,7 +110,7 @@ static FAILS: AtomicU32 = AtomicU32::new(0);
 // **Reads by POOL SLOT INDEX, not by TID, after exit.** The first cut
 // of this marker read `cap_store::occupied(tid)` both before and
 // after. Measured, not assumed: it read `before=1 after=0` whether or
-// not `set_task_exit_hook` was registered — a canary that does not
+// not the exit hook was installed — a canary that does not
 // discriminate is worse than none, because it reads as coverage. Root
 // cause: `scheduler::do_schedule` frees `TASK_VALID` for a Zombie's
 // slot on the very same context switch that leaves its stack,

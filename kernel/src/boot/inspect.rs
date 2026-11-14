@@ -60,7 +60,7 @@
 //!
 //! What a reader acts on is written where it changes, before the change's
 //! caller goes on, and a reader never waits for a refresh: the task list at
-//! each task made, exited, freed or re-linked (`azos_sched::set_task_view_hook`),
+//! each task made, exited, freed or re-linked (`azos_sched::TaskHooks::view`),
 //! the view regions' endpoints at each change in the endpoint pool and the
 //! components' `start` when the boot launcher finds an image missing
 //! (`inspect_views`), a decision record where it is recorded. The writes are
@@ -178,8 +178,9 @@ fn slot_row(i: usize) -> Option<Task> {
         .map(|r| Task { tid: r.tid, parent: r.parent, priority: r.priority, state: r.state, name: r.name })
 }
 
-/// `azos_sched::set_task_view_hook`: slot `i` changed. Any context.
-fn task_changed(i: usize) {
+/// `azos_sched::TaskHooks::view`: slot `i` changed. Any context; nothing
+/// before the list is published.
+pub(crate) fn task_changed(i: usize) {
     if let Some(l) = task_list() {
         l.note(i, &slot_row);
     }
@@ -328,12 +329,12 @@ pub(crate) fn install_inspect(num_cpus: usize) {
         pub_at.bytes / 1024, nodes, node_cap, words, word_cap);
     if let (Some(at), Some((w, _))) = (admin_at, st.admin.as_ref()) {
         // The task list and the records, written where they change from now
-        // on: the hook first, then every slot as it stands (a task made
-        // between the two is written twice, never missed).
+        // on: the list published to the view hook first, then every slot as
+        // it stands (a task made between the two is written twice, never
+        // missed).
         let list: &'static TaskList<'static> =
             alloc::boxed::Box::leak(alloc::boxed::Box::new(TaskList::new(*w, shape, &ROW_OF, &ROW_BUSY)));
         TASKS.store(list as *const TaskList<'static> as *mut TaskList<'static>, Ordering::Release);
-        azos_sched::set_task_view_hook(task_changed);
         for i in 0..azos_sched::MAX_TASKS {
             task_changed(i);
         }
