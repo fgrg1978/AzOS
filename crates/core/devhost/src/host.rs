@@ -46,6 +46,11 @@ pub trait DeviceHost: Sync {
     /// Whether a restart on the other host needs nothing but the row and the
     /// device; it must equal the row's `stateless`.
     const STATELESS: bool;
+    /// The driver's `DRV_<NAME>` name (`azos_topology::placement`).
+    const DRIVER: &'static str;
+    /// Is it a driver a safety decision reads? Such a driver has a kernel host
+    /// only: every ring-3 host's entry refuses it at compile time.
+    const SAFETY_READ: bool = azos_topology::placement::safety_read(Self::DRIVER);
     /// Take the device, which a previous host may have left in any state, to
     /// the state it serves from, for the row `place`. `dev` is `None` for a
     /// device that is a channel of another driver's (the buzzer on its PWM

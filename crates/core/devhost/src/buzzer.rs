@@ -46,6 +46,7 @@ impl<P: Pwm + Send> DeviceHost for BuzzerHost<P> {
     const KEY: u16 = 0;
     /// The sound is all it holds, and a host that starts silent rebuilds it.
     const STATELESS: bool = true;
+    const DRIVER: &'static str = azos_topology::placement::BUZZER.driver;
 
     /// Silent before it serves. A row may not say `stateless` of a host that is not.
     fn bind(&self, _: Option<&Device>, place: &PlaceSpec) -> Result<(), HostError> {
