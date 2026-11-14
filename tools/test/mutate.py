@@ -17,7 +17,9 @@ $AZOS_OUT/target/mutate/<suite>. The mutant is applied there, the suite runs
 `cargo test --release <args> -- <test>`, and the copy is restored on every
 exit (an interrupt included; a killed run is repaired by the next sync, which
 rewrites any file that differs from the checkout with a new mtime, so cargo
-never reuses a mutated build). A mutant passes when its test fails and no other
+never reuses a mutated build). The test first runs without the mutant and must
+pass (once per suite, args and test in a run): a test red without the mutant is
+an error, not a kill. A mutant passes when its test fails and no other
 test that ran does; it fails when the test passes (survived), the suite does
 not compile, the test did not run, or a snippet does not match its file
 exactly once (stale).
@@ -214,7 +216,41 @@ def judge(out, test, rc):
     return True, "caught: %s failed%s" % (test, (" (" + m.group(1).strip()[:160] + ")") if m else "")
 
 
-def run_mutant(root, mid, rows, out_root):
+def judge_unmutated(out, test, rc):
+    """(ok, line) of the run before the mutant: the test must run and pass."""
+    results = re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", out, re.M)
+    mine = [s for name, s in results if name == test or name.endswith("::" + test)]
+    if not results and rc != 0:
+        err = next((ln for ln in out.splitlines() if ln.startswith("error")), "cargo exited %d" % rc)
+        return False, "did not compile without the mutant: " + err[:200]
+    if not mine:
+        return False, "test %s did not run without the mutant" % test
+    if "ok" not in mine or "FAILED" in mine:
+        return False, "test red without the mutant: %s" % test
+    return True, ""
+
+
+def run_test(tree, suite, args, test, key, out_root):
+    """(output, exit code) of `cargo test --release <args> -- <test>` in the scratch tree."""
+    env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(out_root, "target", "mutate", key))
+    env.pop("CARGO_MANIFEST_DIR", None)
+    cmd = [os.environ.get("CARGO", "cargo"), "test", "--release"] + args + ["--", test]
+    proc = subprocess.Popen(cmd, cwd=os.path.join(tree, suite_dir(suite)), env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    try:
+        out, _ = proc.communicate()
+        return out, proc.returncode
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def run_mutant(root, mid, rows, out_root, unmutated=None):
+    """`unmutated` caches, per suite, args and test, the verdict of the run without the mutant."""
     suite = rows[0]["suite"]
     for r in rows[1:]:
         if (r["suite"], r["test"], r["args"]) != (suite, rows[0]["test"], rows[0]["args"]):
@@ -238,24 +274,23 @@ def run_mutant(root, mid, rows, out_root):
             mutated = apply_rows(text_of, rows)
         except ValueError as e:
             return False, "stale: %s" % e
-        proc = None
+        # A test already red would make any mutant look caught.
+        ukey = (suite, tuple(args), test)
+        if unmutated is None or ukey not in unmutated:
+            out, rc = run_test(tree, suite, args, test, key, out_root)
+            verdict = judge_unmutated(out, test, rc)
+            if unmutated is not None:
+                unmutated[ukey] = verdict
+        else:
+            verdict = unmutated[ukey]
+        if not verdict[0]:
+            return verdict
         try:
             for f, t in mutated.items():
                 write_now(os.path.join(tree, f), t.encode("utf-8"))
-            env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(out_root, "target", "mutate", key))
-            env.pop("CARGO_MANIFEST_DIR", None)
-            cmd = [os.environ.get("CARGO", "cargo"), "test", "--release"] + args + ["--", test]
-            proc = subprocess.Popen(cmd, cwd=os.path.join(tree, suite_dir(suite)), env=env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-            out, _ = proc.communicate()
-            return judge(out, test, proc.returncode)
+            out, rc = run_test(tree, suite, args, test, key, out_root)
+            return judge(out, test, rc)
         finally:
-            if proc and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
             for f in mutated:
                 with open(os.path.join(root, f), "rb") as fh:
                     write_now(os.path.join(tree, f), fh.read())
@@ -271,13 +306,14 @@ def run_ids(root, ids):
     muts = group(read_mutants(root))
     out_root = out_dir.out_root(root)
     bad = 0
+    unmutated = {}
     for mid in ids:
         if mid not in muts:
             print("mutate: %s: no such mutant in %s" % (mid, MUTANTS))
             bad = 1
             continue
         try:
-            ok, msg = run_mutant(root, mid, muts[mid], out_root)
+            ok, msg = run_mutant(root, mid, muts[mid], out_root, unmutated)
         except (Interrupted, KeyboardInterrupt) as e:
             print("mutate: %s: interrupted (%s); the scratch copy is restored" % (mid, str(e) or "SIGINT"))
             return 130
@@ -676,12 +712,12 @@ def from_canaries(root, feats, write=False):
 STUB_CARGO = r'''#!/usr/bin/env python3
 import os, sys, time
 src = open("src/lib.rs").read()
-if os.environ.get("STUB_MARK"):
+if os.environ.get("STUB_MARK") and "MUTATED" in src:
     open(os.environ["STUB_MARK"], "w").write("started")
     time.sleep(30)
 if "BROKEN" in src:
     print("error[E0425]: cannot find value `BROKEN`"); sys.exit(101)
-guard = "FAILED" if "MUTATED" in src else "ok"
+guard = "FAILED" if "MUTATED" in src or "PRE_RED" in src else "ok"
 print("test tests::guard ... " + guard)
 print("test tests::other ... " + ("FAILED" if "BOTH" in src else "ok"))
 print("test result: %s." % ("ok" if guard == "ok" else "FAILED"))
@@ -728,6 +764,8 @@ def self_test():
         put("tests/host/pipe-tests/Cargo.toml", '[package]\nname = "pipe-tests"\n\n[features]\n'
             '# Forwards.\ncanary-no-eof = ["pipe/canary-no-eof"]\nblock-canary = ["pipe/block-canary"]\n')
         put("tests/host/pipe-tests/src/lib.rs", "#[test]\nfn guard() {}\n#[test]\nfn other() {}\n")
+        put("tests/host/red-tests/Cargo.toml", '[package]\nname = "red-tests"\n')
+        put("tests/host/red-tests/src/lib.rs", "#[test]\nfn guard() {} // PRE_RED\n")
         put("tools/gate/ci_check.sh", 'host_job host_canary_row "pipe: eof canary" pipe-tests canary-no-eof \\\n'
             '    guard\nhost_job host_canary_row "pipe: block canary" pipe-tests block-canary other\n'
             'host_job host_canary_row "pipe: wake canary" pipe-tests skip-wake-canary guard\n'
@@ -792,6 +830,7 @@ def self_test():
             fh.write("broken\ttests/host/pipe-tests/src/lib.rs\tfn other() {}\tfn other() { BROKEN }\tpipe-tests\tguard\t-\n")
             fh.write("stale\ttests/host/pipe-tests/src/lib.rs\tfn absent() {}\tx\tpipe-tests\tguard\t-\n")
             fh.write("both\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { MUTATED BOTH }\tpipe-tests\tguard\t-\n")
+            fh.write("redbase\ttests/host/red-tests/src/lib.rs\tfn guard() {}\tfn guard() { MUTATED }\tred-tests\tguard\t-\n")
         subprocess.run(["git", "-C", root, "add", "-A"], check=True)
         subprocess.run(["git", "-C", root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "y"], check=True)
         env_keep = {k: os.environ.get(k) for k in ("CARGO", "AZOS_OUT", "STUB_MARK")}
@@ -800,8 +839,10 @@ def self_test():
         try:
             with contextlib.redirect_stdout(io.StringIO()) as buf:
                 rc_c = run_ids(root, ["caught"])
-                rc = {m: run_ids(root, [m]) for m in ("survives", "broken", "stale", "both", "absent-id")}
+                rc = {m: run_ids(root, [m]) for m in ("survives", "broken", "stale", "both", "absent-id", "redbase")}
             expect("a caught mutant fails: %s" % buf.getvalue(), rc_c == 0)
+            expect("canary: a test red without the mutant counts as a kill: %s" % buf.getvalue(),
+                   "mutate: redbase test red without the mutant: guard" in buf.getvalue())
             for m, v in rc.items():
                 expect("canary: mutant %s passes" % m, v == 1)
             tree = os.path.join(out, "mutate", "tests-host-pipe-tests", "tree")
