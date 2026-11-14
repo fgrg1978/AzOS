@@ -12,7 +12,7 @@
 //! `kernel/src/boot/hwbus.rs` (`dw_i2c_timing`) feeds it.
 use crate::bind_tests::model;
 use crate::i2c_dw::{init_master, Counts, Timing};
-use crate::i2c_txn::{DwRegs, IC_ENABLE, IC_ENABLE_STATUS};
+use crate::i2c_txn::{IC_ENABLE, IC_ENABLE_STATUS};
 use crate::support::*;
 use azos_soc::bind::{self, Applied};
 use azos_soc::boot::{Families, Soc, Storage};
@@ -269,7 +269,9 @@ impl Dw {
     }
 }
 
-impl DwRegs for Dw {
+azos_drvkit::model32!(Dw);
+
+impl Dw {
     fn rd(&self, off: usize) -> u32 {
         if off == IC_ENABLE_STATUS {
             return self.get(IC_ENABLE) & 1;
