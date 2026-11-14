@@ -77,7 +77,7 @@ mod host {
     use azos_rings::{Consumer, Full, Queue};
     use azos_sync::kmutex::Mutex;
     use azos_usb::class::{Registry, UsbClass, UsbClassDirect};
-    use azos_usb::hw::{Clock, DmaBuf, Memory, Regs};
+    use azos_usb::hw::{Clock, DmaBuf, Memory};
     use super::LISTER;
     use azos_usb::listing::Lister;
     #[cfg(feature = "usb-storage")]
@@ -107,21 +107,14 @@ mod host {
     // ---- The three traits ----
 
     /// The controller's register window, mapped.
-    pub(crate) struct KRegs {
-        base: usize,
-    }
+    pub(crate) type KRegs = azos_drvkit::Window;
 
-    impl Regs for KRegs {
-        fn read32(&self, off: usize) -> u32 {
-            // SAFETY: `base` is the controller's register window, mapped by the
-            // attach before the first access; the driver's offsets come from the
-            // controller's own capability registers.
-            unsafe { azos_arch_api::mmio::read32(self.base + off) }
-        }
-        fn write32(&self, off: usize, val: u32) {
-            // SAFETY: as for `read32`.
-            unsafe { azos_arch_api::mmio::write32(self.base + off, val) }
-        }
+    /// The window at `base`: the controller's registers, mapped by the attach
+    /// before the first access; the driver's offsets come from the
+    /// controller's own capability registers.
+    fn kregs(base: usize) -> KRegs {
+        // SAFETY: as the doc says.
+        unsafe { azos_drvkit::Window::new(base) }
     }
 
     /// The page allocator as [`azos_dma::alloc_below`] takes it: runs of
@@ -401,7 +394,7 @@ mod host {
         // with the controller is tens of KB, and `tools/lint/stack_frames.py` holds
         // every function that is not boot-only to 8 KiB on fleet.
         let mut slot = alloc::boxed::Box::<Host>::new_uninit();
-        let (regs, mem) = (KRegs { base }, KMem { domain });
+        let (regs, mem) = (kregs(base), KMem { domain });
         let started = match kind {
             #[cfg(feature = "usb-xhci")]
             Kind::Xhci => Usb::init_controller(&mut slot, regs, mem, KClock, dma_mask, false, &RINGS, producer),
@@ -537,7 +530,7 @@ mod host {
             return Err(ProbeError::Failed);
         }
         if dwc3 {
-            azos_usb::dwc3::set_host_mode(&KRegs { base: dev.base as usize });
+            azos_usb::dwc3::set_host_mode(&kregs(dev.base as usize));
         }
         let domain = azos_dma::registry::domain_for_mmio(dev.base);
         bring_up(dev.base as usize, domain, bus_reach(dev), dev.name.as_str(), Kind::Xhci).map_err(|_| ProbeError::Failed)

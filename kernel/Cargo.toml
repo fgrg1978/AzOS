@@ -555,7 +555,7 @@ wdt-bcm2835-pm = ["azos_drv_sys/wdt-bcm2835-pm"]
 wdt-bcm2835-pm-arm = ["wdt-bcm2835-pm", "azos_drv_sys/wdt-bcm2835-pm-arm"]
 # Kconfig USB_HOST: the native USB host core (crates/drivers/usb): device
 # enumeration, hubs, pipes, the class-driver interface, the `usb` task.
-usb-host = ["dep:azos_usb"]
+usb-host = ["dep:azos_usb", "dep:azos_drvkit"]
 # A controller under the USB host core, either kind (derived: USB_XHCI or
 # USB_DWC2 turns it on; azos_soc is the device tree reader the probes read
 # `dr_mode` with, not the SOC_FRAMEWORKS feature).
@@ -1224,7 +1224,7 @@ inspect = ["dep:azos_inspect", "azos_usb?/inspect"]
 crashdump = []
 # Kconfig TPM: the TPM 2.0 driver (crates/drivers/tpm) as an entropy source,
 # the boot measurements and the OTA rollback floor (kernel/src/boot/tpm.rs).
-tpm = ["dep:azos_tpm"]
+tpm = ["dep:azos_tpm", "dep:azos_drvkit"]
 # Gate canary only (row `x86_64: TPM over CRB canary (no START)`): the CRB's
 # CTRL_START is never written, so no TPM command runs.
 tpm-crb-canary = ["tpm", "azos_tpm/canary-crb-start"]

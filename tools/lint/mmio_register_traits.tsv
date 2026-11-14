@@ -16,5 +16,5 @@ crates/drivers/soc/src/lib.rs	Bus	not yet the kit: clock and reset providers by 
 crates/drivers/thermal/src/jh7110.rs	SfcTempBus	not yet the kit: the JH7110 sensor window, with its delay
 crates/drivers/thermal/src/k1.rs	K1TsensorBus	not yet the kit: the K1 sensor window (&mut self)
 crates/drivers/tpm/src/mmio.rs	MmioAccess	not yet the kit: the TIS and CRB windows by physical address
-crates/drivers/usb/src/hw.rs	Regs	not yet the kit: the xHCI and DWC2 register window
+crates/drivers/usb/src/hw.rs	Regs	blanket over azos_drvkit::Mmio: the 64-bit registers as two 32-bit halves, low first (xHCI 5.1), and usb-tests' register-level controller models
 crates/drivers/virtio/src/virtio/pci.rs	Mmio	not yet the kit: a virtio-pci BAR

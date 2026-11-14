@@ -3,7 +3,8 @@
 //! What the driver needs from the machine, as three traits.
 //!
 //! The crate never touches hardware itself. [`Regs`] reaches the controller's
-//! register window, [`Memory`] hands out the DMA memory the controller reads
+//! register window (every `azos_drvkit::Mmio` is one: the kernel's
+//! `azos_drvkit::Window`), [`Memory`] hands out the DMA memory the controller reads
 //! and writes (already mapped through the device's DMA domain, under its
 //! addressing limit), and [`Clock`] measures and waits. The kernel
 //! implements them over the mapped BAR, the page allocator with
@@ -12,6 +13,7 @@
 //! array, a leaked host allocation and a virtual clock, and put a fake
 //! controller behind the registers (tests/host/usb-tests).
 
+use azos_drvkit::Mmio;
 use core::ptr;
 
 /// The controller's register window. Offsets are bytes from the start of the
@@ -32,6 +34,18 @@ pub trait Regs {
     fn write64(&self, off: usize, val: u64) {
         self.write32(off, val as u32);
         self.write32(off + 4, (val >> 32) as u32);
+    }
+}
+
+/// A kit window is a controller window, its 64-bit registers in two halves.
+impl<M: Mmio + ?Sized> Regs for M {
+    #[inline(always)]
+    fn read32(&self, off: usize) -> u32 {
+        Mmio::read32(self, off)
+    }
+    #[inline(always)]
+    fn write32(&self, off: usize, val: u32) {
+        Mmio::write32(self, off, val)
     }
 }
 
