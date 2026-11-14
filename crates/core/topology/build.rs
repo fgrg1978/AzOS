@@ -52,6 +52,7 @@ include!("../ota/release_key.rs");
 fn main() {
     emit_target_cfgs();
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    emit_safety_read(&out_dir);
     let dest = out_dir.join("topology_pubkey.rs");
 
     // crates/core/topology/ -> up three levels = repo root.
@@ -205,6 +206,49 @@ fn release_config() -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// `OUT_DIR/safety_read.rs`: the `DRV_<NAME>` names of the `# safety-read:`
+/// lines of `config/subsys/Kconfig.drivers`, the closed list of drivers a
+/// safety decision reads (`tools/build/kconfig_to_cargo.py` reads the same
+/// lines). No file, or no line, fails the build: an empty list would let every
+/// driver move.
+fn emit_safety_read(out_dir: &std::path::Path) {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
+    let path = manifest.join("../../../config/subsys/Kconfig.drivers");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|e| fail(&format!("{} cannot be read ({e}): it holds the safety-read list", path.display())));
+    let mut names: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix('#').map(str::trim_start) else { continue };
+        let Some(rest) = rest.strip_prefix("safety-read:") else { continue };
+        let mut words = rest.split_whitespace();
+        let name = words.next().unwrap_or("");
+        let shaped = name.starts_with(|c: char| c.is_ascii_uppercase())
+            && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !shaped || words.next().is_none() {
+            fail(&format!("{}: `{}` is not `# safety-read: <NAME> <what reads it>`", path.display(), line.trim()));
+        }
+        if names.contains(&name) {
+            fail(&format!("{}: {name} is listed twice as safety-read", path.display()));
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        fail(&format!("{} lists no safety-read driver", path.display()));
+    }
+    let list: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
+    fs::write(
+        out_dir.join("safety_read.rs"),
+        format!(
+            "/// The drivers a safety decision reads (`# safety-read:` in config/subsys/Kconfig.drivers).\n\
+             pub const SAFETY_READ: [&str; {}] = [{}];\n",
+            names.len(),
+            list.join(", ")
+        ),
+    )
+    .expect("write safety_read.rs");
 }
 
 /// Stop the build with one line on stderr (cargo prints it under the failing

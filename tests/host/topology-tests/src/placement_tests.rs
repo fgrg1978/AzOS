@@ -5,7 +5,7 @@
 //! every move leaves.
 
 use azos_decision::{ProvenanceRecord, Rule, Verdict};
-use azos_topology::placement::{Cause, Decision, Elastic, Host, Move, PlaceSpec, Policy, Reason, Receipt, WINDOW};
+use azos_topology::placement::{self, Cause, Decision, Elastic, Host, Move, PlaceSpec, Policy, Reason, Receipt, BUZZER, WINDOW};
 use std::sync::Mutex;
 
 const MS: u64 = 1_000_000;
@@ -40,7 +40,7 @@ fn spec(host: Host, stateless: bool, budget_us: u32) -> PlaceSpec {
 }
 
 fn elastic(host: Host) -> Elastic {
-    Elastic::new(ROW, spec(host, true, 250), POLICY)
+    Elastic::new(BUZZER.driver, ROW, spec(host, true, 250), POLICY)
 }
 
 /// Feed `n` calls of `cost` at `t`; the last decision.
@@ -137,7 +137,7 @@ fn a_promotion_is_admitted_against_the_kernel_hosts_measured_cost() {
 fn only_a_stateless_row_with_a_budget_is_promoted() {
     let _g = begin();
     for sp in [spec(Host::Ring3, false, 250), spec(Host::Ring3, true, 0)] {
-        let mut e = Elastic::new(ROW, sp, POLICY);
+        let mut e = Elastic::new(BUZZER.driver, ROW, sp, POLICY);
         e.set_kernel_cost(1);
         assert_eq!(feed(&mut e, 40, 900_000, SEC), Decision::Stay, "{sp:?}");
     }
@@ -159,7 +159,7 @@ fn a_fault_in_the_kernel_host_demotes_a_stateless_row() {
     assert_eq!(recs.len(), 1);
     assert_eq!((recs[0].verdict, Move::unpack(recs[0].n[0])), (Verdict::Place as u8, Some((r.mv, None))));
 
-    let mut plain = Elastic::new(ROW, spec(Host::Kernel, false, 0), POLICY);
+    let mut plain = Elastic::new(BUZZER.driver, ROW, spec(Host::Kernel, false, 0), POLICY);
     assert_eq!(plain.fault(10 * SEC), Decision::Stay);
     // A fault in ring 3 is the supervisor's restart in ring 3, not a move.
     let mut in3 = elastic(Host::Ring3);
@@ -206,7 +206,7 @@ fn a_move_that_failed_is_recorded_and_the_driver_stays() {
 fn the_move_word_round_trips() {
     for from in [Host::Kernel, Host::Ring3] {
         for reason in [Reason::Fault, Reason::Deadline] {
-            for cause in [None, Some(Cause::HostCost), Some(Cause::Failed)] {
+            for cause in [None, Some(Cause::HostCost), Some(Cause::Failed), Some(Cause::SafetyRead)] {
                 let m = Move { from, to: from.other(), reason };
                 assert_eq!(Move::unpack(m.pack(cause)), Some((m, cause)));
             }
@@ -253,4 +253,41 @@ fn the_donation_budget_is_a_key_of_its_own_and_placement_ignores_it() {
     azos_topology::emit::emit_caps(&topo, &azos_topology::Binding::default(), &mut text).unwrap();
     assert_eq!(text.matches("donate_budget_us = ").count(), 2, "{text}");
     assert!(topo.row_place(b"B.ELF").is_some_and(|p| p.call_budget_us == 0 && !p.is_default()));
+}
+
+/// **A driver a safety decision reads never changes host**: its stateless row
+/// faulting in the kernel stays there, and its ring-3 calls breaking the
+/// budget do not promote it. Each request is refused with
+/// `Cause::SafetyRead` and leaves a refusal record; the same row of a driver
+/// no safety decision reads moves both ways.
+///
+/// **Canary.** `placement-safety-read-canary`: the controller ignores the
+/// list.
+#[test]
+fn a_safety_read_driver_is_never_moved_by_the_controller() {
+    let _g = begin();
+    let wdt = placement::SAFETY_READ.iter().copied().find(|d| *d == "WDT").expect("the watchdog is on the list");
+    assert!(placement::safety_read(wdt) && !placement::safety_read(BUZZER.driver) && !placement::safety_read(""));
+
+    let mut down = Elastic::new(wdt, ROW, spec(Host::Kernel, true, 250), POLICY);
+    assert_eq!(down.fault(10 * SEC), Decision::Refused(Cause::SafetyRead));
+    assert_eq!(down.host(), Host::Kernel);
+    let recs = records();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].verdict, Verdict::Refuse as u8);
+    assert_eq!(Move::unpack(recs[0].n[0]), Some((mv(Host::Kernel, Host::Ring3, Reason::Fault), Some(Cause::SafetyRead))));
+
+    let mut up = Elastic::new(wdt, ROW, spec(Host::Ring3, true, 250), POLICY);
+    up.set_kernel_cost(1);
+    assert_eq!(feed(&mut up, 8, 900_000, SEC), Decision::Refused(Cause::SafetyRead));
+    assert_eq!(up.host(), Host::Ring3);
+    let recs = records();
+    assert_eq!(recs.len(), 2, "one refusal per spell over the budget");
+    assert_eq!(Move::unpack(recs[1].n[0]), Some((mv(Host::Ring3, Host::Kernel, Reason::Deadline), Some(Cause::SafetyRead))));
+
+    let mut buzz = elastic(Host::Kernel);
+    assert!(matches!(buzz.fault(10 * SEC), Decision::Move(_)), "the buzzer moves on a fault");
+    let mut buzz = elastic(Host::Ring3);
+    buzz.set_kernel_cost(1);
+    assert!(matches!(feed(&mut buzz, 4, 900_000, SEC), Decision::Move(_)), "and for cost");
 }

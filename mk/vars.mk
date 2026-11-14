@@ -738,7 +738,7 @@ BOARD_DIR := $(OUT_BUILD)/board
 # What the signed-topology emitter reads (its targets are
 # near the end of this file, with the rest of the topology rules).
 TOPO_EMIT_DEPS := tests/host/topology-tests/src/bin/topo_emit.rs tests/host/topology-tests/Cargo.toml \
-	crates/core/topology/build.rs crates/core/topology/Cargo.toml kernel/Cargo.toml \
+	crates/core/topology/build.rs crates/core/topology/Cargo.toml kernel/Cargo.toml config/subsys/Kconfig.drivers \
 	$(shell find crates/core/topology/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*')
 MLSRV_ELF_BOARD := $(BOARD_DIR)/mlsrv.elf
 PKGD_ELF_BOARD := $(BOARD_DIR)/pkgd.elf

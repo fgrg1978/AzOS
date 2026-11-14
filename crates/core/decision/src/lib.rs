@@ -726,7 +726,7 @@ pub const RULES: &[RuleInfo] = &[
         subject: "row",
         fields: ["move", "measured_ns", "limit_ns"],
         rejected_if_yes: "leave the driver on its host: it faulted there (to ring 3), or its measured call cost broke the row's admitted budget (to the kernel)",
-        rejected_if_no: "move the driver: the other host's measured cost does not fit the row's admitted budget, or the row does not allow the move (not stateless, or flapping)",
+        rejected_if_no: "move the driver: the other host's measured cost does not fit the row's admitted budget, the row does not allow the move (not stateless, or flapping), or a safety decision reads the driver",
     },
     RuleInfo {
         // The subject is the number of rows the package adds; the record's

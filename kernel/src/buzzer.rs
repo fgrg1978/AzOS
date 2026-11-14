@@ -55,7 +55,7 @@ use azos_devif::buzzer::ENDPOINT_NAME;
 use azos_drv_sys::kprintln;
 use azos_drv_sys::timebase::{freq, now};
 use azos_sync::SpinLock;
-use azos_topology::placement::{Decision, Elastic, Host, Policy, Receipt};
+use azos_topology::placement::{Decision, Elastic, Host, Policy, Receipt, BUZZER};
 
 /// The kernel host task's name, and its supervisor entry's.
 pub(crate) const HOST_NAME: &str = "buzzer";
@@ -111,9 +111,9 @@ const fn code(h: Host) -> u8 {
 /// there is no buzzer.
 pub(crate) fn init() -> Option<Host> {
     let topo = azos_topology::get()?;
-    let row = topo.tasks().iter().position(|t| t.name.as_bytes() == azos_topology::builder::TASK_BUZZDRV_IMAGE)?;
+    let row = topo.tasks().iter().position(|t| t.name.as_bytes() == BUZZER.row)?;
     let spec = topo.tasks()[row].place;
-    let mut e = Elastic::new(row as u32, spec, Policy::from_limits());
+    let mut e = Elastic::new(BUZZER.driver, row as u32, spec, Policy::from_limits());
     let kernel_ns = azos_drv_actuator::buzzer::calibrate(8);
     e.set_kernel_cost(kernel_ns);
     *PLACEMENT.lock() = Some(e);

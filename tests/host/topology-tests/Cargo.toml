@@ -188,6 +188,8 @@ msi-register-scope-canary = ["azos_topology/msi-register-scope-canary"]
 neverallow-always-canary = ["azos_topology/neverallow-always-canary"]
 # Placement canary: a move is committed without its record.
 placement-norecord-canary = ["azos_topology/placement-norecord-canary"]
+# The placement controller moves a driver a safety decision reads.
+placement-safety-read-canary = ["azos_topology/placement-safety-read-canary"]
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
@@ -197,7 +199,9 @@ azos_chaos = { path = "../../../crates/core/chaos" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_crypto = { path = "../../../crates/core/crypto" }
-azos_topology = { path = "../../../crates/core/topology" }
+# `safety-read-test-row`: a placement row of a safety-read driver, for the
+# tests of the rules that refuse to place it in ring 3.
+azos_topology = { path = "../../../crates/core/topology", features = ["safety-read-test-row"] }
 # The component manager's failure-contract table, checked against the
 # topology's served endpoints (`compmgr_contracts` in src/lib.rs).
 azos_idl = { path = "../../../crates/core/idl" }

@@ -30,6 +30,14 @@ device-view-canary = []
 # host without writing the decision record. The host test
 # `a_move_leaves_exactly_one_record` must go red.
 placement-norecord-canary = []
+# Gate canary, never in a real build: `placement::Elastic` treats a driver a
+# safety decision reads like any other. The host test
+# `a_safety_read_driver_is_never_moved_by_the_controller` must go red.
+placement-safety-read-canary = []
+# Host test hook, never in a real build: `placement::DRIVER_ROWS` also names
+# `SAFETEST.ELF` as the placement row of the first safety-read driver, so the
+# host tests can declare the placement the rules refuse.
+safety-read-test-row = []
 # The release-key policy `build.rs` includes from azos_ota (`release_key.rs`); the host
 # suite of the policy is tests/host/ota-tests.
 update-canary-release-key = []

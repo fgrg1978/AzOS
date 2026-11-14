@@ -32,6 +32,68 @@
 //!   hold-off. A refusal is a record too, with the cost the budget would have
 //!   had to cover.
 
+include!(concat!(env!("OUT_DIR"), "/safety_read.rs"));
+
+/// Is `driver` (its `DRV_<NAME>` name) one a safety decision reads? Those run
+/// in the kernel only: the list is the `# safety-read:` lines of
+/// config/subsys/Kconfig.drivers, compiled in by build.rs, so no row can say
+/// otherwise.
+pub const fn safety_read(driver: &str) -> bool {
+    let mut i = 0;
+    while i < SAFETY_READ.len() {
+        if bytes_eq(SAFETY_READ[i].as_bytes(), driver.as_bytes()) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A driver with a host on each side, and the topology row the kernel reads
+/// its placement from.
+#[derive(Clone, Copy, Debug)]
+pub struct DriverRow {
+    /// The driver's `DRV_<NAME>` name (its Kconfig placement choice).
+    pub driver: &'static str,
+    /// The row: the name of its ring-3 host's image.
+    pub row: &'static [u8],
+}
+
+/// The piezo buzzer (`DRV_BUZZER_PLACEMENT`).
+pub const BUZZER: DriverRow = DriverRow { driver: "BUZZER", row: crate::builder::TASK_BUZZDRV_IMAGE };
+/// The INA219 power monitor (`DRV_INA219_PLACEMENT`).
+pub const INA219: DriverRow = DriverRow { driver: "INA219", row: crate::builder::TASK_INADRV_IMAGE };
+/// Host test hook: a row that names the first safety-read driver, so a test
+/// can declare the placement the `neverallow` rule and [`Elastic`] refuse.
+#[cfg(feature = "safety-read-test-row")]
+pub const SAFETY_TEST_ROW: DriverRow = DriverRow { driver: SAFETY_READ[0], row: b"SAFETEST.ELF" };
+
+/// Every row whose `place` the kernel reads.
+#[cfg(not(feature = "safety-read-test-row"))]
+pub const DRIVER_ROWS: &[DriverRow] = &[BUZZER, INA219];
+/// Every row whose `place` the kernel reads, and the test hook's.
+#[cfg(feature = "safety-read-test-row")]
+pub const DRIVER_ROWS: &[DriverRow] = &[BUZZER, INA219, SAFETY_TEST_ROW];
+
+/// The driver whose placement row is called `row`.
+pub fn row_driver(row: &[u8]) -> Option<&'static str> {
+    DRIVER_ROWS.iter().find(|d| d.row == row).map(|d| d.driver)
+}
+
 /// Where a driver runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -141,6 +203,9 @@ pub enum Cause {
     /// The move was admitted and then could not be done (the other host did
     /// not start); the driver stays where it is.
     Failed = 4,
+    /// The driver is one a safety decision reads ([`safety_read`]): it never
+    /// changes host.
+    SafetyRead = 5,
 }
 
 /// One move of a driver from a host to the other.
@@ -180,6 +245,7 @@ impl Move {
             2 => Some(Cause::Unmeasured),
             3 => Some(Cause::RecentFault),
             4 => Some(Cause::Failed),
+            5 => Some(Cause::SafetyRead),
             _ => return None,
         };
         match (from, to) {
@@ -243,6 +309,7 @@ impl Policy {
 #[derive(Clone, Copy, Debug)]
 pub struct Elastic {
     row: u32,
+    safety_read: bool,
     spec: PlaceSpec,
     policy: Policy,
     host: Host,
@@ -256,10 +323,12 @@ pub struct Elastic {
 }
 
 impl Elastic {
-    /// The driver of topology row `row`, started on the host its row says.
-    pub const fn new(row: u32, spec: PlaceSpec, policy: Policy) -> Elastic {
+    /// Driver `driver` (its `DRV_<NAME>` name) of topology row `row`, started
+    /// on the host its row says.
+    pub const fn new(driver: &str, row: u32, spec: PlaceSpec, policy: Policy) -> Elastic {
         Elastic {
             row,
+            safety_read: safety_read(driver) && !cfg!(feature = "placement-safety-read-canary"),
             spec,
             policy,
             host: spec.host,
@@ -338,7 +407,9 @@ impl Elastic {
                 }
                 let mv = Move { from: Host::Ring3, to: Host::Kernel, reason: Reason::Deadline };
                 let measured = self.ring3_ns;
-                let why = if self.faulted_recently(now_ns) {
+                let why = if self.safety_read {
+                    Some((Cause::SafetyRead, budget))
+                } else if self.faulted_recently(now_ns) {
                     Some((Cause::RecentFault, budget))
                 } else if self.kernel_ns == 0 {
                     Some((Cause::Unmeasured, budget))
@@ -358,15 +429,20 @@ impl Elastic {
     /// The kernel host of the driver faulted at `now_ns` (a contained panic,
     /// seen by the supervisor). A `stateless` row restarts in ring 3 behind
     /// the same endpoint; any other row is the supervisor's to restart where
-    /// it is ([`Decision::Stay`]). Always admitted: a fault is not a move the
-    /// driver's cost can veto.
+    /// it is ([`Decision::Stay`]). A fault is not a move the driver's cost can
+    /// veto; only a driver a safety decision reads is refused (recorded), and
+    /// stays in the kernel for the supervisor to restart.
     pub fn fault(&mut self, now_ns: u64) -> Decision {
         if !self.spec.elastic() || self.host != Host::Kernel {
             return Decision::Stay;
         }
         self.fault_at = Some(now_ns);
         let mv = Move { from: Host::Kernel, to: Host::Ring3, reason: Reason::Fault };
-        Decision::Move(Receipt { mv, measured_ns: self.ring3_ns, limit_ns: self.budget_ns() })
+        let r = Receipt { mv, measured_ns: self.ring3_ns, limit_ns: self.budget_ns() };
+        if self.safety_read {
+            return self.refuse(r, Cause::SafetyRead);
+        }
+        Decision::Move(r)
     }
 
     fn refuse(&mut self, r: Receipt, cause: Cause) -> Decision {
