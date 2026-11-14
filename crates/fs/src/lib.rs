@@ -23,7 +23,6 @@ mod fat32_dev {
     pub(crate) const TICKETED: bool = true;
 }
 pub mod tmpfs;
-pub mod devfs;
 pub mod crash_log;
 pub mod pstore;
 pub mod pagecache;
@@ -78,7 +77,6 @@ pub use tmpfs::{
     // The RAM file systems `init()` mounts at `/` and `/tmp`.
     TmpFs, TMPFS_ROOT, TMPFS_TMP, FS_TYPE_TMPFS,
 };
-pub use devfs::{DevFs, DEV_FS, FS_TYPE_DEVFS};
 
 pub use vfs::{
     FdTable, FdTableN, ScratchFds, SCRATCH_FDS, FileDesc, Inode,

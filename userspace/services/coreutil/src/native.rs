@@ -21,7 +21,6 @@ const _: () = assert!(NAME_MAX == sys::READDIR_NAME_BYTES);
 /// `STATFS` filesystem types (`azos_abi::syscall_nr::STATFS_BYTES`).
 const FS_FAT32: u32 = 1;
 const FS_TMPFS: u32 = 2;
-const FS_DEVFS: u32 = 3;
 const FS_AZVOL: u32 = 4;
 
 pub struct Native {
@@ -231,7 +230,6 @@ impl Host for Native {
             kind: match u32_at(0) {
                 FS_FAT32 => FsKind::Fat32,
                 FS_TMPFS => FsKind::Tmpfs,
-                FS_DEVFS => FsKind::Devfs,
                 FS_AZVOL => FsKind::Volume,
                 _ => FsKind::Other,
             },

@@ -77,7 +77,6 @@ pub struct Entry {
 pub enum FsKind {
     Fat32,
     Tmpfs,
-    Devfs,
     Volume,
     Other,
 }
@@ -87,7 +86,6 @@ impl FsKind {
         match self {
             FsKind::Fat32 => b"fat32",
             FsKind::Tmpfs => b"tmpfs",
-            FsKind::Devfs => b"devfs",
             FsKind::Volume => b"azvol",
             FsKind::Other => b"other",
         }

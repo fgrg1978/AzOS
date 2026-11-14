@@ -36,7 +36,7 @@
 use super::pagecache::PageSource;
 use super::{serial, vfs};
 use azos_mm::pager::{fill_page, write_back_page};
-use vfs::{O_CREAT, O_RDONLY, O_RDWR, O_WRONLY};
+use vfs::{O_CREAT, O_RDONLY, O_RDWR};
 
 fn bytes(len: usize) -> Vec<u8> {
     (0..len).map(|p| (p % 251 + 1) as u8).collect()
@@ -143,20 +143,16 @@ fn what_is_not_a_backend_file_has_no_source() {
     let _g = serial();
     volume();
     let mut t = vfs::ScratchFds::new();
-    // A device is not a file the cache can serve; a tmpfs file is.
-    let ram = vfs::vfs_open_at(&mut t, b"/", b"dev/stdout", O_WRONLY);
-    assert!(ram >= 0);
-    assert!(page_source_of(&t, ram).is_none());
+    // A tmpfs file is a file the cache can serve.
     let file = vfs::vfs_open_at(&mut t, b"/", b"mmap_root", O_CREAT | O_RDWR);
     assert!(file >= 0);
     assert!(page_source_of(&t, file).is_some(), "a root file is page-cached");
-    vfs::vfs_close(&mut t, file);
-    vfs::vfs_unlink(b"/mmap_root").unwrap();
     // A directory cannot be opened, a closed descriptor, and the ends of the table.
     assert!(vfs::vfs_open_at(&mut t, b"/", b"tmp", O_RDONLY) < 0);
     assert!(page_source_of(&t, -1).is_none());
     assert!(page_source_of(&t, 1_000_000).is_none());
-    let gone = ram;
-    vfs::vfs_close(&mut t, ram);
+    let gone = file;
+    vfs::vfs_close(&mut t, file);
+    vfs::vfs_unlink(b"/mmap_root").unwrap();
     assert!(page_source_of(&t, gone).is_none(), "a closed descriptor");
 }

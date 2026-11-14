@@ -777,16 +777,16 @@ pub extern "C" fn _start() -> ! {
         expect_errno(b"rename(/fat/HELLO.TXT -> /nomount/X) -> -EACCES [no tree on /nomount]",
                      rc(sys::rename_at(root, sys::cstr!(b"fat/HELLO.TXT"), sys::cstr!(b"nomount/X"))), E_ACCES);
         expect_errno(b"rmdir(/tmp/nosuchdir) -> -ENOENT", rc(sys::rmdir_at(root, sys::cstr!(b"tmp/nosuchdir"))), E_NOENT);
-        expect_errno(b"rmdir(/dev) -> -EACCES [no tree on /]", rc(sys::rmdir_at(root, sys::cstr!(b"dev"))), E_ACCES);
-        expect_errno(b"unlink(/dev/stdin) -> -EACCES [no tree on /dev]",
-                     rc(sys::unlink_at(root, sys::cstr!(b"dev/stdin"))), E_ACCES);
+        expect_errno(b"rmdir(/nosuch) -> -EACCES [no tree on /]", rc(sys::rmdir_at(root, sys::cstr!(b"nosuch"))), E_ACCES);
+        expect_errno(b"unlink(/nosuch/x) -> -EACCES [no tree on /nosuch]",
+                     rc(sys::unlink_at(root, sys::cstr!(b"nosuch/x"))), E_ACCES);
         expect_errno(b"mkdir(/captest.d) -> -EACCES [no tree on /]",
                      rc(sys::mkdir_at(root, sys::cstr!(b"captest.d"))), E_ACCES);
-        // RESOLVE_BENEATH: a `..` stays beneath the directory. `tmp/../dev` is
-        // `/dev` (no tree: refused as a name there); a `..` above the root
+        // RESOLVE_BENEATH: a `..` stays beneath the directory. `tmp/../nosuch`
+        // is `/nosuch` (no tree: refused as a name there); a `..` above the root
         // and an absolute name are refused before any filesystem is asked.
-        expect_errno(b"rmdir_at(root, tmp/../dev) -> -EACCES [no tree on /dev]",
-                     rc(sys::rmdir_at(root, sys::cstr!(b"tmp/../dev"))), E_ACCES);
+        expect_errno(b"rmdir_at(root, tmp/../nosuch) -> -EACCES [no tree on /nosuch]",
+                     rc(sys::rmdir_at(root, sys::cstr!(b"tmp/../nosuch"))), E_ACCES);
         expect_errno(b"mkdir_at(root, ../tmp/x) -> -EINVAL [.. above the directory]",
                      rc(sys::mkdir_at(root, sys::cstr!(b"../tmp/x"))), E_INVAL);
         expect_errno(b"mkdir_at(root, tmp/../../tmp/x) -> -EINVAL [.. above the directory]",

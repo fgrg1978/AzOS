@@ -1455,9 +1455,9 @@ config VFS_MAX_MOUNTS
     help
       crates/fs/src/vfs.rs, MAX_MOUNTS.
 
-      The kernel mounts /, /tmp and /dev, then /fat, then one mount per
+      The kernel mounts / and /tmp, then /fat, then one mount per
       `[volume.NAME]` row of the topology (kernel/src/boot/azvol.rs): the
-      default 9 holds them and five volumes.  A row that finds the table full
+      default 9 holds them and six volumes.  A row that finds the table full
       is not mounted and the boot prints why.  With USB_STORAGE_VOLUME a
       plugged stick takes one more (/usb), so the default is 10; unplugging
       gives the slot back to the next stick.

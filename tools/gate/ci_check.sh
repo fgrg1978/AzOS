@@ -14657,7 +14657,7 @@ host_job host_canary_row "topology: lax unprovisioned canary" topology-tests top
     a_bound_file_is_refused_on_an_unprovisioned_device_even_when_the_policy_does_not_bind
 host_job host_canary_row "image: aux unchecked add canary" linux-abi-tests image-aux-unchecked-canary \
     at_phdr_survives_a_p_vaddr_at_the_top_of_the_address_space --test=image_aux_top
-# The RAM file systems (`/` and `/tmp` tmpfs, `/dev` devfs) through the VFS
+# The RAM file systems (`/` and `/tmp` tmpfs) through the VFS
 # router: a full entry table hands out slot 0 instead of refusing the next
 # create (tests/host/fs-tests `tmpfs_rows`; the QEMU twin is the ktest
 # `ram_fs_bound_refuses` under `ktest canaries (rv|arm)`).

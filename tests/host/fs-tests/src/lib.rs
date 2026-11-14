@@ -147,9 +147,6 @@ mod swap_file;
 #[allow(dead_code)]
 #[path = "../../../../crates/fs/src/tmpfs.rs"]
 mod tmpfs;
-#[allow(dead_code)]
-#[path = "../../../../crates/fs/src/devfs.rs"]
-mod devfs;
 #[cfg(test)]
 mod tmpfs_h;
 #[cfg(test)]
@@ -420,11 +417,11 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// `vfs::init()`, exactly once per test binary, shared across every test
-/// module that needs the RAM mounts (`/`, `/tmp`, `/dev`) to exist.
+/// module that needs the RAM mounts (`/`, `/tmp`) to exist.
 ///
 /// It has to be ONE `Once` for the whole crate, not one per module: `FS` is
 /// a static, so `vfs::init()` runs against the same pool no matter which
-/// module calls it first, and it `.expect()`s on adding `/dev` — a second
+/// module calls it first, and it `.expect()`s on adding `/tmp` — a second
 /// call panics. `vfs_open_close`'s own `vfs_once()` used to call
 /// `vfs::init()` directly with a module-local `Once`; that was safe only
 /// because it was the sole caller. `inode_leak` below needs the same root
@@ -5914,17 +5911,14 @@ mod vfs_p2 {
     }
 
     /// **stat reports type, size and mode** for the root file system, a
-    /// device, a proxy backend and a mount root.
+    /// proxy backend and a mount root; there is no `/dev`.
     #[test]
     fn stat_reports_type_size_and_mode() {
         let _g = serial();
         tmp_once();
         clear_tmpfs();
-        let d = vfs::vfs_stat(b"/dev").expect("/dev");
-        assert!(d.is_dir);
-        assert_eq!(d.mode & 0o170000, vfs::S_IFDIR);
-        let c = vfs::vfs_stat(b"/dev/stdout").expect("/dev/stdout");
-        assert_eq!(c.mode & 0o170000, vfs::S_IFCHR);
+        assert!(vfs::vfs_stat(b"/dev").is_none(), "no /dev");
+        assert!(vfs::vfs_stat(b"/dev/stdout").is_none(), "no /dev/stdout");
         tmpfs_h::write(b"sz", &[7u8; 300]).unwrap();
         let st = vfs::vfs_stat(b"/tmp/sz").expect("/tmp/sz");
         assert_eq!((st.size, st.is_dir, st.mode, st.nlink), (300, false, vfs::S_IFREG | 0o644, 1));
@@ -5955,8 +5949,7 @@ mod vfs_p2 {
     /// order, and ends with `None`.
     ///
     /// **Canary.** Return `Some(cookie)` instead of `Some(cookie + 1)` from
-    /// `DevFs::readdir`: the walk never ends (bounded here) and repeats
-    /// `stdin`.
+    /// `TmpFs::readdir`: the walk never ends (bounded here) and repeats `a`.
     #[test]
     fn readdir_walks_with_a_cookie() {
         let _g = serial();
@@ -5977,14 +5970,13 @@ mod vfs_p2 {
             }
             panic!("readdir of {:?} did not end", String::from_utf8_lossy(path));
         }
-        let dev: Vec<_> = walk(b"/dev").into_iter().map(|e| e.0).collect();
-        assert_eq!(dev, ["stdin", "stdout", "stderr"]);
         tmpfs_h::write(b"a", b"1").unwrap();
         tmpfs_h::write(b"bb", b"22").unwrap();
         let tmp = walk(b"/tmp");
         assert_eq!(tmp, vec![("a".into(), false, 1), ("bb".into(), false, 2)]);
         let mut e = DirEnt::new();
-        assert_eq!(vfs::vfs_readdir(b"/dev/stdin", 0, &mut e), Err(FsErr::NotDir));
+        assert_eq!(vfs::vfs_readdir(b"/tmp/a", 0, &mut e), Err(FsErr::NotDir));
+        assert_eq!(vfs::vfs_readdir(b"/dev", 0, &mut e), Err(FsErr::NotFound), "no /dev");
         assert_eq!(vfs::vfs_readdir(b"/tmp/sub", 0, &mut e), Err(FsErr::NotFound));
     }
 

@@ -4,7 +4,7 @@
 //! backend that has not said whether it follows links: a caller rooted
 //! below the mount is refused, one rooted at the mount or above it is
 //! served. A backend whose names are lexical says so (`follows_links`) and
-//! the floor is nothing to it (FAT32, tmpfs, devfs, azvol: every other test
+//! the floor is nothing to it (FAT32, tmpfs, azvol: every other test
 //! of this suite).
 
 use super::{serial, vfs};

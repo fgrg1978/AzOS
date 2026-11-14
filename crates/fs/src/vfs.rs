@@ -4,8 +4,8 @@
 //!
 //! A mount table and a router: a path goes to the longest mount prefix that
 //! matches it, and the [`FileSystem`] mounted there does the work. `/` and
-//! `/tmp` are RAM file systems (`tmpfs`), `/dev` is `devfs`, `/fat` and the
-//! volumes are the disks'.
+//! `/tmp` are RAM file systems (`tmpfs`), `/fat` and the volumes are the
+//! disks'.
 //!
 //! The inode pool is the open-file table: one inode per file opened (a backend
 //! file streamed in place, or a whole-file proxy of a backend that does not
@@ -84,7 +84,7 @@ pub const SEEK_END: i32 = 2;
 pub const FS_TYPE_FAT32: u32 = 1;
 /// The native volume (`azvol`): mounted from a topology `[volume.NAME]` row by
 /// `kernel/src/boot/azvol.rs`, served by `azvol::mount::AzvolFs`. 2 is tmpfs
-/// (its own file names it); 3 is devfs.
+/// (its own file names it); 3 is not used.
 pub const FS_TYPE_AZVOL: u32 = 4;
 /// The FAT32 volume of a USB stick (`usbvol`, Kconfig `USB_STORAGE_VOLUME`):
 /// the same format as `/fat`, a second, separate backend. Its `statfs` still
@@ -2492,7 +2492,8 @@ pub fn vfs_lseek<const N: usize>(table: &mut FdTableN<N>, fd: i32, offset: i64, 
 // are the VFS half of the trait methods above: the `*at` node ops reach them
 // with the path their name joins to beneath a directory handle.
 
-/// `S_IFCHR`, for the character devices of `/dev`.
+/// `S_IFCHR`: a stream node, what an endpoint server reports as
+/// `NodeKind::Stream`.
 pub const S_IFCHR: u32 = 0o020000;
 
 /// Size, type and metadata of the file or directory at `path`.
@@ -3569,16 +3570,13 @@ fn cache_write(b: &'static dyn FileSystem, key: &InodeKey, offset: u64, src: &[u
 
 // ─── Filesystem initialisation ────────────────────────────────────────────────
 
-/// Mount the RAM file systems: tmpfs at `/` and at `/tmp`, devfs at `/dev`.
+/// Mount the RAM file systems: tmpfs at `/` and at `/tmp`.
 /// Must be called after the heap is initialised.
 pub fn init() {
     const FULL: &str = "[FS] mount table or root tmpfs full at boot";
     vfs_mount_fs(b"/", &crate::tmpfs::TMPFS_ROOT).expect(FULL);
-    // The other mount points are entries of `/`, so a listing of it shows
-    // them; each mount shadows its entry.
-    for dir in [&b"/dev"[..], b"/tmp"] {
-        vfs_mkdir(dir).expect(FULL);
-    }
+    // `/tmp` is an entry of `/`, so a listing of it shows it; the mount
+    // shadows the entry.
+    vfs_mkdir(b"/tmp").expect(FULL);
     vfs_mount_fs(b"/tmp", &crate::tmpfs::TMPFS_TMP).expect(FULL);
-    vfs_mount_fs(b"/dev", &crate::devfs::DEV_FS).expect(FULL);
 }

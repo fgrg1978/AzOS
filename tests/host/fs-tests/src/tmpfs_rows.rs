@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The RAM file systems through the VFS router: tmpfs at `/` and at `/tmp`,
-//! devfs at `/dev`. Directories, rename, the bounds and what a bound refuses.
+//! The RAM file systems through the VFS router: tmpfs at `/` and at `/tmp`;
+//! there is no `/dev`. Directories, rename, the bounds and what a bound refuses.
 //!
 //! Canaries (by hand; discriminates / does not / did not compile):
 //! * `State::free_slot` answering slot 0 instead of `NoSpace` on a full table
@@ -413,26 +413,19 @@ fn the_root_lists_the_other_mount_points() {
     let _g = serial();
     setup();
     let root = names(b"/");
-    assert!(root.contains(&("dev".to_string(), true)), "{root:?}");
     assert!(root.contains(&("tmp".to_string(), true)), "{root:?}");
-    assert_eq!(names(b"/dev").len(), 3, "the /dev mount shadows the entry");
+    assert!(!root.iter().any(|e| e.0 == "dev"), "{root:?}");
 }
 
+/// The console is a handle (`Cap<Console>`), not a path: no `/dev` is
+/// mounted, and none is made by creating under it.
 #[test]
-fn dev_is_three_console_devices() {
+fn there_is_no_dev_tree() {
     let _g = serial();
     setup();
     let mut t = ScratchFds::new();
-    let out = vfs::vfs_open(&mut t, b"/dev/stdout", O_WRONLY);
-    assert!(out >= 0);
-    assert_eq!(vfs::vfs_write(&mut t, out, b"x".as_ptr(), 1), 1);
-    vfs::vfs_close(&mut t, out);
-    let inp = vfs::vfs_open(&mut t, b"/dev/stdin", O_RDONLY);
-    assert!(inp >= 0);
-    let mut b = [0u8; 4];
-    assert_eq!(vfs::vfs_read(&mut t, inp, b.as_mut_ptr(), 4), 0, "no keyboard behind stdin");
-    assert_eq!(vfs::vfs_write(&mut t, inp, b"x".as_ptr(), 1), -1, "stdin is not written");
-    vfs::vfs_close(&mut t, inp);
-    assert!(vfs::vfs_open(&mut t, b"/dev/null", O_WRONLY | O_CREAT) < 0, "devices are not made by creating");
-    assert_eq!(vfs::vfs_unlink(b"/dev/stdin"), Err(FsErr::Io));
+    assert!(vfs::vfs_open(&mut t, b"/dev/stdout", O_WRONLY) < 0, "no /dev/stdout");
+    assert!(vfs::vfs_open(&mut t, b"/dev/stdin", O_RDONLY) < 0, "no /dev/stdin");
+    assert!(vfs::vfs_open(&mut t, b"/dev/null", O_WRONLY | O_CREAT) < 0, "no /dev to create in");
+    assert!(vfs::vfs_stat(b"/dev").is_none());
 }

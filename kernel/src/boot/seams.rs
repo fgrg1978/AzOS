@@ -453,7 +453,7 @@ pub(crate) static FD_TABLE_ADDR: core::sync::atomic::AtomicUsize =
 #[inline(always)]
 pub(crate) fn install_ring3_seams() {
     azos_fs::init();
-    kprintln!("[FS] tmpfs mounted at / and /tmp, devfs at /dev");
+    kprintln!("[FS] tmpfs mounted at / and /tmp");
 
     // The filesystem behind the file syscalls.
     //
@@ -581,8 +581,8 @@ pub(crate) fn install_ring3_seams() {
         /// `read` (`write` false) or `write` of `fd`, checked by the caller
         /// under `t`: a device-backed streaming file transfers with the
         /// table released, under its description's position lock (owner
-        /// rule F1; `azos_fs::fd_stream_transfer`); tmpfs, devfs, proxy and
-        /// device files (a copy, or the console: no device wait) under the
+        /// rule F1; `azos_fs::fd_stream_transfer`); tmpfs, proxy and
+        /// device files (a copy: no device wait) under the
         /// lock as before. Takes the guard and releases it.
         fn fd_transfer(
             mut t: azos_sync::kmutex::MutexGuard<'_, azos_fs::FdTable>,

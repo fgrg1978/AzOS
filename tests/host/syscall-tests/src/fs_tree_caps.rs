@@ -142,6 +142,31 @@ fn without_a_tree_capability_every_tree_call_is_refused_and_recorded() {
     assert_eq!(seen(), vec![(FILE_CODE, 0, true); 5]);
 }
 
+/// **The names captest refuses for want of a tree** (`userspace/tests/captest`;
+/// nothing is mounted at them): with write trees on `/fat` and `/tmp`,
+/// `nosuch`, `nosuch/x` and `tmp/../nosuch` are refused before the
+/// filesystem is asked, so the refusal says nothing about existence.
+///
+/// **Canary.** Make `fs_tree_gate` return `Ok(())` for ring 3: the three reach
+/// the filesystem and answer -77.
+#[test]
+fn a_name_under_no_write_tree_is_refused_before_the_filesystem() {
+    let _g = serial();
+    let _u = Uninstall;
+    let tid = 0x7A00_000B;
+    let page = ring3(tid);
+    let root = dir(tid, "/", CapPerms::READ);
+    grant(tid, "/fat", CapPerms::RW);
+    grant(tid, "/tmp", CapPerms::RW);
+    let (a, _) = paths(page, b"nosuch", b"");
+    assert_eq!(rmdirat(root, a), eacces());
+    let (a, _) = paths(page, b"nosuch/x", b"");
+    assert_eq!(unlinkat(root, a), eacces());
+    let (a, _) = paths(page, b"tmp/../nosuch", b"");
+    assert_eq!(rmdirat(root, a), eacces());
+    assert_eq!(calls(), Vec::<String>::new(), "a refused call reached the filesystem");
+}
+
 /// **A WRITE tree on `/fat` admits entries under it and nothing else.**
 /// `fat/A.TXT` reaches the filesystem for all five, as `/fat/A.TXT`;
 /// `fatx/A` (a byte prefix, not a component prefix), `A.TXT` and `fat`
@@ -483,7 +508,7 @@ fn a_read_directory_admits_only_a_read_only_open() {
 /// **A read-only root directory writes exactly where the row holds a write
 /// tree.** The row holds `/` READ, `/fat` RW and `/tmp` READ: through the root
 /// a changing open of `fat/X` reaches the filesystem (with the root, never the
-/// tree, as the directory), the same open of `tmp/X`, `dev/X`, or a name that
+/// tree, as the directory), the same open of `tmp/X`, `nosuch/X`, or a name that
 /// climbs out of `fat` and back into `dev` is refused before the filesystem is
 /// asked, and reads work everywhere.
 ///
@@ -504,17 +529,17 @@ fn a_read_only_root_writes_only_beneath_a_write_tree() {
     };
     assert_eq!(open(b"fat/X.TXT", WRITE | CREATE), FS_ANSWER);
     assert_eq!(open(b"tmp/X.TXT", WRITE), ecapperms(), "/tmp is read-only");
-    assert_eq!(open(b"dev/X", READ_WRITE), ecapperms(), "no tree on /dev");
-    assert_eq!(open(b"fat/../dev/X", READ | TRUNCATE), ecapperms(), "a name that climbs back out");
-    for name in [&b"fat/X.TXT"[..], b"tmp/X.TXT", b"dev/X", b"fat/../dev/X"] {
+    assert_eq!(open(b"nosuch/X", READ_WRITE), ecapperms(), "no tree on /nosuch");
+    assert_eq!(open(b"fat/../nosuch/X", READ | TRUNCATE), ecapperms(), "a name that climbs back out");
+    for name in [&b"fat/X.TXT"[..], b"tmp/X.TXT", b"nosuch/X", b"fat/../nosuch/X"] {
         assert_eq!(open(name, READ), FS_ANSWER, "a read-only open works anywhere");
     }
     assert_eq!(calls(), vec![
         "open / fat/X.TXT 0x6".to_string(),
         "open / fat/X.TXT 0x1".to_string(),
         "open / tmp/X.TXT 0x1".to_string(),
-        "open / dev/X 0x1".to_string(),
-        "open / fat/../dev/X 0x1".to_string(),
+        "open / nosuch/X 0x1".to_string(),
+        "open / fat/../nosuch/X 0x1".to_string(),
     ]);
 }
 

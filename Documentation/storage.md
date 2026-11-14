@@ -26,14 +26,13 @@ answers only when no other mount does), and the `FileSystem` mounted there
 does the work: `stat`, `readdir`, `mkdir`, `rmdir`, `rename`, `truncate`,
 `unlink` and the reads and writes of an open file. The inode pool is the
 open-file table (one inode per open file); it holds no directory tree.
-`vfs::init()` mounts three RAM file systems; the table size is Kconfig
-`VFS_MAX_MOUNTS` (default 9, which leaves room for `/fat` and five volumes).
+`vfs::init()` mounts two RAM file systems; the table size is Kconfig
+`VFS_MAX_MOUNTS` (default 9, which leaves room for `/fat` and six volumes).
 
 | Mount | File system | Notes |
 |-------|-------------|-------|
 | `/` | tmpfs (`TMPFS_ROOT`) | files and directories |
 | `/tmp` | tmpfs (`TMPFS_TMP`) | a second instance with its own bounds |
-| `/dev` | devfs (`DEV_FS`) | `stdin` (reads end-of-file), `stdout`, `stderr` (write to the console) |
 
 `crates/fs/src/tmpfs.rs` is one fixed table of `TMPFS_MAX_FILES` entries (files
 and directories) per instance, with file data on the kernel heap. The bounds
@@ -606,7 +605,7 @@ Source: `crates/fs/src/fat32.rs`, `crates/fs/src/bcache.rs`,
 ## The page-cache path
 
 File data of a filesystem whose `FileSystem::page_cached()` is true goes
-through the unified page cache. FAT32 and tmpfs (`/` and `/tmp`) return true; azvol and devfs do not. A file
+through the unified page cache. FAT32 and tmpfs (`/` and `/tmp`) return true; azvol does not. A file
 of a backend that does not has no page source, so `NODE_MMAP` of it answers
 `-ENODEV`: an azvol file cannot be mapped, on purpose, because azvol's `read`
 and `write` go to the volume and not through the cache, so a mapping would not
