@@ -29,7 +29,7 @@ use crate::caller::Caller;
 /// Its source says: a stream is a copy of what a producer published; a chip
 /// says whether its read may sleep (the power monitor's I2C or ring-3 host).
 /// An instance that is not registered is refused by the server without a read.
-pub fn ring_served(badge: u32) -> bool {
+pub(crate) fn ring_served(badge: u32) -> bool {
     sensors::get(badge).is_none_or(|s| !s.may_sleep())
 }
 
@@ -75,7 +75,7 @@ impl azos_devif::Sensor for SensorServer {
 /// a pair of lock-free atomics (`azos_robot::{encoder_read, odom_get}`).
 /// Every other type is read over I2C/UART/CSI by its syscall and cannot be
 /// read from an interrupt; its slot is never published.
-pub fn isr_sampled(t: u32) -> bool {
+pub(crate) fn isr_sampled(t: u32) -> bool {
     matches!(t, ENCODER | ODOM)
 }
 
@@ -84,7 +84,7 @@ pub fn isr_sampled(t: u32) -> bool {
 /// type is published at every timer interrupt, `Ok(false)` when it is bound
 /// but has no interrupt-safe source (its slot stays unpublished), `Err` when
 /// the caller has not mapped its page (`NotFound`) or is no task (`Invalid`).
-pub fn bind_sensor(tid: u32, t: u32) -> Result<bool, Status> {
+fn bind_sensor(tid: u32, t: u32) -> Result<bool, Status> {
     let Some(f) = azos_sched::scheduler::current_task_vdso_facts() else {
         return Err(Status::Invalid);
     };

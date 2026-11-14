@@ -115,7 +115,7 @@ use crate::caller::Caller;
 /// declares `pwm.4` for autorun, and `pwm.0` under `cap-refusal-canary`, which
 /// is channel 0 and motor 0's: the guard is what keeps that grant off the wheel.
 #[cfg(feature = "board-io")]
-pub fn pwm_channel_is_motor_bound(ch: u32) -> bool {
+pub(crate) fn pwm_channel_is_motor_bound(ch: u32) -> bool {
     azos_robot::motor::pwm_channel_motor_id(ch).is_some()
 }
 
@@ -152,8 +152,11 @@ pub fn pwm_channel_is_motor_bound(ch: u32) -> bool {
 /// boot. Naming the domain lets a host test state both, which is the only way
 /// this fix is anything more than an assertion about code nobody ran.
 /// `pwm_control_allowed` already takes its domain the same way.
+///
+/// Out of line: one body for the three control ops that ask it.
 #[cfg(feature = "board-io")]
-pub fn pwm_control_reaches_a_motor(
+#[inline(never)]
+pub(crate) fn pwm_control_reaches_a_motor(
     domain: azos_drv_actuator::pwm_domain::PwmDomain,
     ch: u32,
 ) -> bool {
@@ -169,7 +172,7 @@ pub fn pwm_control_reaches_a_motor(
 /// holding `Gpio(0)` could brake, reverse or float a wheel with the envelope
 /// and the e-stop latch both out of the loop. Same class, and the instance
 /// left open is the one that changes which way the robot goes.
-pub fn gpio_pin_is_motor_bound(pin: u32) -> bool {
+pub(crate) fn gpio_pin_is_motor_bound(pin: u32) -> bool {
     azos_robot::motor::gpio_pin_motor_id(pin).is_some()
 }
 
@@ -179,7 +182,7 @@ pub fn gpio_pin_is_motor_bound(pin: u32) -> bool {
 /// describes as a `gpio-keys` line of the controller (the switch's polarity
 /// and window come from there). A holder that turned one into an output, or
 /// drove it, would make the switch read what the holder drives.
-pub fn gpio_pin_is_safety_line(pin: u32) -> bool {
+pub(crate) fn gpio_pin_is_safety_line(pin: u32) -> bool {
     pin == azos_config::CFG_ESTOP_GPIO_PIN.load(core::sync::atomic::Ordering::Acquire)
         || azos_drv_gpio::gpio::gpio_key(pin).is_some()
 }
@@ -287,7 +290,7 @@ pub(crate) fn i2c_ring_served(_badge: u32) -> bool {
 
 /// May an io_ring pass serve a `Pwm` call? Its backend says
 /// (`pwm::write_may_sleep`).
-pub fn pwm_ring_served(_badge: u32) -> bool {
+pub(crate) fn pwm_ring_served(_badge: u32) -> bool {
     !pwm_write_may_sleep()
 }
 

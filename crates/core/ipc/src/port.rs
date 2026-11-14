@@ -1284,7 +1284,9 @@ pub fn port_unbind_kind(r: u32, kind: PortSourceKind) {
 /// is only ever locked with interrupts off, and the wake is by TID). The
 /// region is the packed reference `Cap<Shm>` stores; the key is the one
 /// [`SYS_FUTEX_WAIT`](azos_abi::syscall_nr::SYS_FUTEX_WAIT) files a word of
-/// that region under.
+/// that region under. `#[inline]`, with the two below: the device hosts and
+/// the dispatcher call them from other crates on a queue's push and pop.
+#[inline]
 pub fn notify_wake_kernel(region: u32, offset: u32, n: u32) -> u32 {
     wake_word(azos_sched::futex::Key::Shared { obj: region, offset }, n).max(0) as u32
 }
@@ -1293,6 +1295,7 @@ pub fn notify_wake_kernel(region: u32, offset: u32, n: u32) -> u32 {
 /// a word of a shm region, the port sources bound to it as a doorbell
 /// (`PORT_SRC_DOORBELL`), after the futex table is released. Every futex wake
 /// of a shared word that ring 3 or a kernel producer makes comes here.
+#[inline]
 pub fn wake_word(key: azos_sched::futex::Key, n: u32) -> i64 {
     let woken = azos_sched::futex::wake_key(key, n);
     ring_word(key);
@@ -1301,6 +1304,7 @@ pub fn wake_word(key: azos_sched::futex::Key, n: u32) -> i64 {
 
 /// The doorbell half of a wake of `key` made some other way (a requeue's
 /// wake): the port sources bound to it, for a word of a shm region.
+#[inline]
 pub fn ring_word(key: azos_sched::futex::Key) {
     #[allow(irrefutable_let_patterns)]
     if let azos_sched::futex::Key::Shared { obj, offset } = key {

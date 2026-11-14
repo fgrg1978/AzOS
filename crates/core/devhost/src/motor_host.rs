@@ -599,7 +599,7 @@ pub fn drivetrain_command_via(left: i32, right: i32, tid: u32, ep: u32) -> Resul
 /// May an io_ring pass serve a `Motor` call? A wheel is a PWM duty and the
 /// board's direction pins, register writes on every backend
 /// (`pwm::write_may_sleep`; the board's GPIO controller does not sleep).
-pub fn ring_served(badge: u32) -> bool {
+pub(crate) fn ring_served(badge: u32) -> bool {
     crate::devices::pwm_ring_served(badge)
 }
 

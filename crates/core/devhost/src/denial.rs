@@ -45,7 +45,9 @@ pub fn set_sink(f: fn(tid: u32, kind: CapType, e: CapError) -> bool) {
 
 /// Record task `tid`'s refusal `e` on a capability of kind `kind`; `false`
 /// when nothing was recorded (no recorder yet, not a denial, or past the
-/// task's bound).
+/// task's bound). Out of line: inlined, the hook's load and call would grow
+/// every server's admitted path around its refusal branch.
+#[inline(never)]
 pub fn recorded(tid: u32, kind: CapType, e: CapError) -> bool {
     if cfg!(feature = "denial-sink-ignored-canary") {
         return false;
@@ -67,6 +69,7 @@ pub fn __clear_for_tests() {
 
 /// The durable bucket of a task's caller-paced records: its Domain's key (the
 /// threads of one process share one), the TID only when the task is gone.
+/// `#[inline]`: the dispatcher's record sites, another crate, take it in.
 #[inline]
 pub fn durable_bucket(tid: u32) -> u32 {
     let dom = azos_sched::idx_for_tid(tid).map_or(0, azos_sched::task_domain);
@@ -74,6 +77,7 @@ pub fn durable_bucket(tid: u32) -> u32 {
 }
 
 /// [`recorded`], for a caller that does not report whether it was.
+#[inline(never)]
 pub fn note(tid: u32, kind: CapType, e: CapError) {
     let _ = recorded(tid, kind, e);
 }
