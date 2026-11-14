@@ -84,11 +84,9 @@ pub fn decide(p: &Policy, f: &Facts) -> Reason {
     if !p.admit_hid {
         return Reason::NoRow;
     }
-    #[cfg(not(feature = "canary-tier"))]
     if f.tier > p.max_tier {
         return Reason::HubNotTrusted;
     }
-    #[cfg(not(feature = "canary-composite"))]
     if p.refuse_composite && f.composite_conflict {
         return Reason::CompositeDiffers;
     }
@@ -97,11 +95,6 @@ pub fn decide(p: &Policy, f: &Facts) -> Reason {
 
 /// Write the decision record of `reason` for the device of `f`.
 pub fn record(f: &Facts, reason: Reason) {
-    #[cfg(not(feature = "canary-no-record"))]
-    {
-        let verdict = if reason == Reason::Authorized { Verdict::Admit } else { Verdict::Refuse };
-        azos_decision::record(Rule::UsbAuthorize, verdict, f.root_port as u32, [f.vid_pid as u64, f.triple as u64, reason as u64]);
-    }
-    #[cfg(feature = "canary-no-record")]
-    let _ = (f, reason, Rule::UsbAuthorize, Verdict::Admit);
+    let verdict = if reason == Reason::Authorized { Verdict::Admit } else { Verdict::Refuse };
+    azos_decision::record(Rule::UsbAuthorize, verdict, f.root_port as u32, [f.vid_pid as u64, f.triple as u64, reason as u64]);
 }

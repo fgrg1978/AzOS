@@ -94,11 +94,7 @@ impl Decoder {
     }
 
     fn drop_one(&mut self) {
-        if cfg!(feature = "canary-counter-wrap") {
-            self.dropped += 1;
-        } else {
-            self.dropped = self.dropped.saturating_add(1);
-        }
+        self.dropped = self.dropped.saturating_add(1);
     }
 
     /// One report from the device. `emit(type, code, value)` is called once per
@@ -113,7 +109,7 @@ impl Decoder {
                 self.drop_one();
                 return;
             };
-            (i, if cfg!(feature = "canary-report-id") { buf } else { rest })
+            (i, rest)
         } else {
             (0, buf)
         };
@@ -145,29 +141,20 @@ impl Decoder {
                         if v < c.lmin || v > c.lmax {
                             continue;
                         }
-                        #[cfg(feature = "canary-hid-array-range")]
-                        let usage = (c.base as i32 + (v - c.lmin)) as u16;
                         // Both limits are the device's: as wide as the field.
-                        #[cfg(not(feature = "canary-hid-array-range"))]
                         let Ok(usage) = u16::try_from(c.base as i64 + (v as i64 - c.lmin as i64)) else { continue };
                         if is_array_error(usage) {
                             // The keyboard cannot tell which keys are down: the
                             // report changes nothing.
-                            #[cfg(not(feature = "canary-rollover"))]
-                            {
-                                self.drop_one();
-                                return;
-                            }
+                            self.drop_one();
+                            return;
                         }
                         now.set(key_code(usage));
                     }
                 }
                 Kind::Rel => {
                     let Some(v) = bits(payload, c.off as usize, c.size as usize) else { continue };
-                    #[cfg(not(feature = "canary-sign"))]
                     let v = if c.lmin < 0 { sign_extend(v, c.size as usize) } else { v as i32 };
-                    #[cfg(feature = "canary-sign")]
-                    let v = v as i32;
                     if v != 0 {
                         emit(EV_REL, c.code, v as u32);
                     }
@@ -215,7 +202,6 @@ fn diff(prev: &CodeSet, now: &CodeSet, emit: &mut impl FnMut(u16, u16, u32)) {
             }
         }
     };
-    #[cfg(not(feature = "canary-modifier-order"))]
     modifiers(emit);
     prev.for_each_not_in(now, |c| {
         if !is_modifier_code(c) {
@@ -227,8 +213,6 @@ fn diff(prev: &CodeSet, now: &CodeSet, emit: &mut impl FnMut(u16, u16, u32)) {
             emit(EV_KEY, c, 1);
         }
     });
-    #[cfg(feature = "canary-modifier-order")]
-    modifiers(emit);
 }
 
 /// Typematic for a keyboard that sends a report on change only: the most recent

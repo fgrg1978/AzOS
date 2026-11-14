@@ -361,7 +361,7 @@ impl<'q> HidClass<'q> {
                 }
                 if b.state == State::Failed {
                     release(b, dev, sink);
-                    if b.errors >= MAX_ERRORS && !cfg!(feature = "canary-no-charge") {
+                    if b.errors >= MAX_ERRORS {
                         let _ = usb.session(b.claim).misbehaved();
                     }
                     abandon(usb, b, State::Failed);
@@ -471,9 +471,7 @@ fn ignore<R: Regs, M: Memory, C: Clock>(usb: &mut Usb<'_, R, M, C>, b: &mut Bind
 /// A strike against the port of a device that stalled or garbled a setup stage
 /// and is given up on.
 fn charge<R: Regs, M: Memory, C: Clock>(usb: &mut Usb<'_, R, M, C>, b: &Bind<'_>) {
-    if !cfg!(feature = "canary-no-stage-charge") {
-        let _ = usb.session(b.claim).misbehaved();
-    }
+    let _ = usb.session(b.claim).misbehaved();
 }
 
 fn fail<R: Regs, M: Memory, C: Clock>(usb: &mut Usb<'_, R, M, C>, b: &mut Bind<'_>) {

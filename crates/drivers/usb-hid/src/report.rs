@@ -425,7 +425,7 @@ impl Parser {
                     if first >> 16 == PAGE_KEYBOARD as u32 {
                         // Indices past the last usage name nothing.
                         let span = lmax as i64 - lmin as i64;
-                        if !cfg!(feature = "canary-hid-array-range") && (span < 0 || (first & 0xffff) as i64 + span > u16::MAX as i64) {
+                        if span < 0 || (first & 0xffff) as i64 + span > u16::MAX as i64 {
                             return Ok(());
                         }
                         self.layout.keys = true;

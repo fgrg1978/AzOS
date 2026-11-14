@@ -23,33 +23,3 @@ azos_limits      = { workspace = true }
 azos_devif       = { workspace = true }
 azos_rings       = { workspace = true }
 azos_decision    = { workspace = true }
-
-[features]
-# Gate/host canaries only. Each one puts a specific bug back; the host test that
-# guards the property must go red with it on. Never enabled in a shipping build.
-#
-# A key array holding the rollover error code (a phantom state) is taken for
-# keys: the keys of the previous report are reported released.
-canary-rollover = []
-# The dropped-report counter wraps with an overflow check.
-canary-counter-wrap = []
-# A key array's device-supplied limits are used as they come.
-canary-hid-array-range = []
-# A report ID is not skipped: the fields of a report with IDs are read one byte early.
-canary-report-id = []
-# A relative axis is not sign-extended: -1 arrives as 255.
-canary-sign = []
-# Modifier changes are emitted after the key changes of the same report: Shift
-# and a letter pressed together give the letter unshifted.
-canary-modifier-order = []
-# The hub tier is not compared: a device behind any number of hubs is trusted.
-canary-tier = []
-# A composite device whose other interfaces are storage or a serial/network
-# class is admitted all the same.
-canary-composite = []
-# The authorization is decided and not recorded.
-canary-no-record = []
-canary-no-charge = []
-# A setup stage that never answers, or answers with a descriptor nobody can read,
-# is not charged to the port when the driver gives up.
-canary-no-stage-charge = []
