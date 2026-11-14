@@ -15,7 +15,7 @@ use alloc::alloc::{alloc, dealloc, Layout};
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_sync::SpinLock;
-pub use azos_limits::MAX_FDS_PER_PROC as MAX_FDS;
+pub use azos_limits::MAX_FDS;
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -1884,11 +1884,9 @@ pub fn fd_detach<const N: usize>(table: &mut FdTableN<N>, fd: i32) -> Option<Lon
 
 /// Most descriptors ONE ring-3 task may hold at once.
 ///
-/// `MAX_FDS` is the size of the table for the ENTIRE MACHINE, not per task —
-/// despite its Kconfig name, `MAX_FDS_PER_PROC`, and despite that option's
-/// help text saying "Maximum open FDs a single process can hold
-/// simultaneously". No such ceiling existed: one userspace program opening
-/// files in a loop could take all sixteen and deny them to everyone.
+/// `MAX_FDS` is the size of the table for the whole machine, not per task:
+/// without this ceiling one userspace program opening files in a loop could
+/// take every slot and deny them to everyone.
 ///
 /// That is not a fairness question here. Sockets got this ceiling because the
 /// e-stop arrives over TCP and "another program used up the sockets" is a
@@ -1898,7 +1896,7 @@ pub fn fd_detach<const N: usize>(table: &mut FdTableN<N>, fd: i32) -> Option<Lon
 /// Half the table, mirroring `MAX_SOCKETS_PER_TASK`: enough for a program that
 /// holds a config file, a log and a couple of data files, and never enough for
 /// one task to lock everyone else out.
-pub const MAX_FDS_PER_TASK: usize = MAX_FDS / 2;
+pub const FDS_PER_TASK: usize = MAX_FDS / 2;
 
 /// How many descriptors `tid` currently holds.
 ///

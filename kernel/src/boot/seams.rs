@@ -549,7 +549,7 @@ pub(crate) fn install_ring3_seams() {
             if tid == azos_fs::FD_NO_OWNER {
                 return false;
             }
-            azos_fs::fd_count_owned(t, tid) < azos_fs::MAX_FDS_PER_TASK
+            azos_fs::fd_count_owned(t, tid) < azos_fs::FDS_PER_TASK
         }
 
         /// Gate canary `fd-table-pi-canary`: the device part
@@ -686,7 +686,7 @@ pub(crate) fn install_ring3_seams() {
                 let mut t = KERNEL_FD_TABLE.lock();
                 if from == azos_fs::FD_NO_OWNER || to == azos_fs::FD_NO_OWNER
                     || azos_fs::fd_owner(&t, fd) != Some(from)
-                    || azos_fs::fd_count_owned(&t, to) >= azos_fs::MAX_FDS_PER_TASK
+                    || azos_fs::fd_count_owned(&t, to) >= azos_fs::FDS_PER_TASK
                 {
                     return -1;
                 }

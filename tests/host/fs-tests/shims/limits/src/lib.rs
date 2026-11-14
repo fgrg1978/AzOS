@@ -8,13 +8,13 @@
 //! path-only `Cargo.lock`; making it fetch a registry crate to learn one
 //! integer would be a network dependency in a host test.
 //!
-//! **Why the exact value does not matter.** `vfs.rs` re-exports this as
+//! **Why the exact value does not matter.** `vfs.rs` re-exports
 //! `MAX_FDS`, whose only use is the width of the machine-wide [`FdTable`].
 //! The tests here open their files through `ScratchFds` (`SCRATCH_FDS = 8`,
 //! a constant of `vfs.rs` itself), so nothing they assert depends on this
 //! number. It is kept at the same order of magnitude as the shipped
 //! configurations so a table of this width is still cheap to allocate.
-pub const MAX_FDS_PER_PROC: usize = 16;
+pub const MAX_FDS: usize = 16;
 
 /// The real `nospec.rs` (Spectre v1 index masking), pulled by `#[path]` so
 /// `vfs.rs` masks with the same code the kernel runs (the host takes its

@@ -1587,7 +1587,7 @@ fn grant_opened_file(fd: i64, perms: azos_abi::cap::CapPerms) -> i64 {
         Some(cap) => cap.raw().as_raw() as i64,
         None => {
             // Undo the open. A descriptor no capability names would hold one
-            // of the task's `MAX_FDS_PER_TASK` slots until it exited. Nothing
+            // of the task's `FDS_PER_TASK` slots until it exited. Nothing
             // names it yet, so the plain close is the right one.
             if let Some(o) = file_ops() { let _ = o.close(fd as i32); }
             Status::TableFull.to_syscall_ret()

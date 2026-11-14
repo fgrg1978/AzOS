@@ -184,27 +184,23 @@ config MAX_SOCKETS
 # File descriptors
 # ---------------------------------------------------------------------------
 
-config MAX_FDS_PER_PROC
-    int "File descriptors per process"
+config MAX_FDS
+    int "File descriptors in the machine's table"
     range 4 4096
     default 8   if HWCLASS_EMBEDDED
     default 16  if (HWCLASS_SBC || HWCLASS_DESKTOP)
     default 256 if HWCLASS_SERVER
     help
-      Size of the kernel's file-descriptor table, for the WHOLE MACHINE.
-      `crates/fs/src/vfs.rs` re-exports this as `MAX_FDS`, the length of the
-      one shared array — the name says "per proc" and the option has never
-      controlled a per-process anything.
+      Size of the kernel's file-descriptor table, for the whole machine
+      (`MAX_FDS` in `crates/fs/src/vfs.rs`, the length of the one shared
+      array). Descriptors are handed out from 0: every one is a file, the
+      console being a handle of its own.
 
-      The real per-task ceiling is `MAX_FDS_PER_TASK` in that same file,
-      derived as half of this, mirroring `MAX_SOCKETS_PER_TASK`. There is a per-task ceiling so that one ring-3
+      The per-task ceiling is `FDS_PER_TASK` in that same file, derived as
+      half of this, mirroring `MAX_SOCKETS_PER_TASK`, so that one ring-3
       program cannot take every slot.
 
-      Not renamed here: the name reaches `.config` files and the generated
-      constants, so changing it is a separate, mechanical change. The help
-      text is corrected so the next reader is not misled by it.
-
-      Includes FAT32 files and device nodes. NOT sockets — those live in a
+      Includes FAT32 and tmpfs files. NOT sockets — those live in a
       separate table with a separate size (`MAX_SOCKETS`), which is the
       other half of why this text misled.
 
@@ -226,8 +222,8 @@ config MAX_FDS_TOTAL
       `crates/core/limits/build.rs` enforces:
           MAX_FDS_TOTAL >= MAX_TASKS * 4
       (average-case budget: ~4 FDs per task — stdin/stdout/stderr + one
-      socket).  MAX_FDS_PER_PROC is the per-task ceiling and does NOT
-      enter this formula directly.
+      socket).  MAX_FDS (the descriptor table) does NOT enter this
+      formula directly.
 
       Defaults are a budget per profile, not a strict `MAX_TASKS * 4`
       computation (that formula is only the build.rs FLOOR, checked as
@@ -242,7 +238,7 @@ config MAX_FDS_TOTAL
       Cost: none.  No table is sized by this option: it is read only by the
       build.rs checks above (measured: +0 B of RAM for 2048 -> 2049 and
       -> 4096, on both ISAs).  The file-descriptor table that exists is the
-      one MAX_FDS_PER_PROC sizes, at 24 B per slot.
+      one MAX_FDS sizes, at 24 B per slot.
 
 # ---------------------------------------------------------------------------
 # IPC

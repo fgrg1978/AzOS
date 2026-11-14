@@ -547,7 +547,7 @@ static PORTS: SpinLock<PortTable> = SpinLock::new(PortTable {
 /// calling `port_create` in a loop took every slot and denied ports to
 /// everyone — the kernel's own users included.
 ///
-/// Half the pool, mirroring `MAX_SOCKETS_PER_TASK` and `MAX_FDS_PER_TASK`:
+/// Half the pool, mirroring `MAX_SOCKETS_PER_TASK` and `FDS_PER_TASK`:
 /// enough for a program doing ordinary work, never enough for one task to lock
 /// the machine out.
 pub const MAX_PORTS_PER_TASK: usize = MAX_PORTS / 2;

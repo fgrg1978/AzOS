@@ -748,7 +748,7 @@ unsafe fn vacate_resources(i: usize) -> Drain {
 /// calling `io_ring_create` in a loop took every slot and denied io-rings to
 /// everyone — the kernel's own users included.
 ///
-/// Half the pool, mirroring `MAX_SOCKETS_PER_TASK` and `MAX_FDS_PER_TASK`:
+/// Half the pool, mirroring `MAX_SOCKETS_PER_TASK` and `FDS_PER_TASK`:
 /// enough for a program doing ordinary work, never enough for one task to lock
 /// the machine out.
 pub const MAX_IO_RINGS_PER_TASK: usize = MAX_IO_RINGS / 2;

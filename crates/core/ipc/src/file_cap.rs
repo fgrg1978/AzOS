@@ -27,7 +27,7 @@
 //!
 //! **Why `Cap<File>` and not a new kind.** A `Cap<File>` minted by an open
 //! names a descriptor (resource = the descriptor
-//! number, always below `MAX_FDS_PER_PROC`). A tree grant is the same kind
+//! number, always below `MAX_FDS`). A tree grant is the same kind
 //! with a resource at or above [`TREE_RESOURCE_BASE`], an index into the
 //! table below. The two ranges cannot meet (checked at compile time), and
 //! every place that turns a `Cap<File>` into a descriptor refuses a tree
@@ -67,7 +67,7 @@ pub const MAX_TREES: usize = 16;
 pub const TREE_PATH_MAX: usize = 64;
 
 // A descriptor number can never be read as a tree.
-const _: () = assert!((azos_limits::MAX_FDS_PER_PROC as u64) < TREE_RESOURCE_BASE as u64);
+const _: () = assert!((azos_limits::MAX_FDS as u64) < TREE_RESOURCE_BASE as u64);
 
 struct Trees {
     paths: [[u8; TREE_PATH_MAX]; MAX_TREES],

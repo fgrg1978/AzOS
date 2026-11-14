@@ -904,7 +904,7 @@ The index lists every declared option: 1423.
 | `LX_SERVER_SKELETON` | `config/axes/Kconfig.personality` | Server skeleton only (development) |
 | `MAX_CAPS_PER_TASK` | `config/limits/Kconfig.limits` | Maximum capabilities per task |
 | `MAX_CAPS_TOTAL` | `config/limits/Kconfig.limits` | Total capability pool size |
-| `MAX_FDS_PER_PROC` | `config/limits/Kconfig.limits` | File descriptors per process |
+| `MAX_FDS` | `config/limits/Kconfig.limits` | File descriptors in the machine's table |
 | `MAX_FDS_TOTAL` | `config/limits/Kconfig.limits` | Global file descriptor table size |
 | `MAX_IO_RINGS` | `config/limits/Kconfig.limits` | Maximum io_rings system-wide |
 | `MAX_MEMOBJS` | `config/limits/Kconfig.limits` | Maximum MemObjs system-wide (shared-memory regions and kernel regions) |

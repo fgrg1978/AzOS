@@ -1081,7 +1081,7 @@ pub(crate) fn protect_range(root: usize, va: usize, pages: usize, write: bool) -
 /// calling `memobj_create` in a loop took every slot and denied shared-memory regions to
 /// everyone — the kernel's own users included.
 ///
-/// Half the pool, mirroring `MAX_SOCKETS_PER_TASK` and `MAX_FDS_PER_TASK`:
+/// Half the pool, mirroring `MAX_SOCKETS_PER_TASK` and `FDS_PER_TASK`:
 /// enough for a program doing ordinary work, never enough for one task to lock
 /// the machine out.
 pub const MAX_MEMOBJS_PER_DOMAIN: usize = MAX_MEMOBJS / 2;

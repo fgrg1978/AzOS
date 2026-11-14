@@ -3575,16 +3575,14 @@ fn check_udp_client_server() {
 /// machine — sixteen slots — and nothing capped what a single task took of
 /// it, so a ring-3 program opening files in a loop denied descriptors to
 /// everyone else, the flight recorder's rotation and the ELF loader included.
-/// The Kconfig option is even named `MAX_FDS_PER_PROC` and its help text said
-/// "Maximum open FDs a single process can hold simultaneously"; it is the
-/// table length and always was.
+/// Kconfig `MAX_FDS` is the table length.
 ///
-/// The ceiling is now `MAX_FDS_PER_TASK` = half the table, mirroring
+/// The ceiling is now `FDS_PER_TASK` = half the table, mirroring
 /// `MAX_SOCKETS_PER_TASK`. This opens past it deliberately: the refusal is the
 /// point, and a test that opened only up to the limit would pass against no
 /// quota at all.
 fn check_fd_quota() {
-    const LIMIT: usize = 8;   // MAX_FDS_PER_TASK = MAX_FDS / 2 = 16 / 2
+    const LIMIT: usize = 8;   // FDS_PER_TASK = MAX_FDS / 2 = 16 / 2
     let mut fds = [-1isize; LIMIT + 2];
     let mut held = 0usize;
     for i in 0..LIMIT + 2 {

@@ -904,7 +904,7 @@ two cannot leave that directory. (This is the property Linux calls
 A directory is a tree `Cap<File>` (`crates/core/ipc/src/file_cap.rs`): the same
 capability kind as an open file, with a resource number at or above
 `TREE_RESOURCE_BASE` that indexes a table of interned absolute paths. A file
-descriptor's resource is always below `MAX_FDS_PER_PROC`, and the two ranges
+descriptor's resource is always below `MAX_FDS`, and the two ranges
 cannot meet (checked at compile time); every place that turns a `Cap<File>`
 into a descriptor refuses a tree resource as the wrong kind of object.
 

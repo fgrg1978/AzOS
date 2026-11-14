@@ -108,7 +108,7 @@ pub use vfs::{
     LoneFd, fd_streams, fd_lend, fd_settle, fd_adopt, fd_detach, fd_stream_transfer,
     FsyncWork, fd_fsync_begin, fd_fsync_finish, fd_file_backing,
     fd_set_owner, fd_owner, fd_count_owned, fd_release_owned,
-    FD_NO_OWNER, MAX_FDS_PER_TASK,
+    FD_NO_OWNER, FDS_PER_TASK,
     vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek,
     vfs_fs_lock_available, vfs_file_size,
     // What a verified-image cache keys by.

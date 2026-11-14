@@ -315,7 +315,7 @@ def render(root):
     a("")
     a("config CONSOLE_PROGRAM_SH")
     a('    bool "Native shell (SH.ELF, served by TERMD.ELF, named by NAMESD.ELF)"')
-    a("    depends on USERSPACE_SH && USERSPACE_TERMD && USERSPACE_NAMESD && CAP_SLOT_EXT && MAX_FDS_PER_PROC >= 16 && MAX_MEMOBJS >= 8")
+    a("    depends on USERSPACE_SH && USERSPACE_TERMD && USERSPACE_NAMESD && CAP_SLOT_EXT && MAX_FDS >= 16 && MAX_MEMOBJS >= 8")
     a("    help")
     for ln in wrap(
         "userspace/services/sh runs programs with SYS_SPAWN_EX, each under its own "
@@ -327,7 +327,7 @@ def render(root):
         "(userspace/services/namesd, NAMESD.ELF) lends it an attenuated "
         "capability, telling callers apart by the badge the kernel stamps from "
         "the signed row (CAP_SLOT_EXT). All three images start; the server takes "
-        "console input. Needs MAX_FDS_PER_PROC >= 16 and MAX_MEMOBJS >= 8 (a "
+        "console input. Needs MAX_FDS >= 16 and MAX_MEMOBJS >= 8 (a "
         "pipe is a memory object; a pipeline with redirections holds several)."
     ):
         a(ln)
