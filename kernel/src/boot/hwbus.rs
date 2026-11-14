@@ -151,6 +151,77 @@ fn map_reg(dev: &Device, base: u64, size: u64) -> Result<usize, hwbus::ProbeErro
     Ok(base)
 }
 
+/// The `nth` device the firmware's tree names with `pattern`
+/// (`dt:<compatible>`), as the bus recorded it at enumeration: how a driver
+/// brought up outside the bus's stages (the Ethernet MAC, the UART bridge,
+/// the display, the SD hosts) finds its node's window and lines.
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
+pub(crate) fn dt_device(pattern: &str, nth: usize) -> Option<Device> {
+    let p = Pattern::parse(pattern)?;
+    hwbus::with(|b| b.find(&p, nth).and_then(|h| b.get(h)).map(|s| s.dev))
+}
+
+/// The UART the companion's bridge is wired to (Kconfig `UART_BRIDGE_BASE`:
+/// the tree does not say which UART that is), if the tree has an enabled
+/// UART there: its window mapped, handed to the bridge driver.
+#[cfg(feature = "starfive")]
+pub(crate) fn attach_uart_bridge() {
+    let want = azos_limits::UART_BRIDGE_BASE as u64;
+    if want == 0 {
+        return;
+    }
+    let mut n = 0;
+    while let Some(dev) = dt_device("dt:snps,dw-apb-uart", n) {
+        if dev.base == want {
+            if let Ok(base) = map_window(&dev) {
+                azos_drv_bus::uart_bridge::bridge_attach(base);
+            }
+            return;
+        }
+        n += 1;
+    }
+    azos_drv_sys::kwarn!("[BRIDGE] no DesignWare UART at {:#x} (Kconfig UART_BRIDGE_BASE) in the device tree", want);
+}
+
+/// The JH7110's SPI master (`arm,pl022`, the first such node), its window
+/// mapped.
+#[cfg(feature = "starfive")]
+pub(crate) fn attach_spi() {
+    if let Some(dev) = dt_device("dt:arm,pl022", 0) {
+        if let Ok(base) = map_window(&dev) {
+            azos_drv_bus::spi::spi_attach(base);
+        }
+    }
+}
+
+/// The K1's SD hosts (`spacemit,k1-sdhci`): the first node of the tree is the
+/// eMMC slot, the second the microSD one, each window mapped, its first
+/// interrupt the line its completions arrive on.
+#[cfg(feature = "spacemit")]
+pub(crate) fn attach_k1_sdhci() {
+    use azos_drv_block::mmc::{mmc_bind_slot, MmcSlot};
+    for (n, slot) in [MmcSlot::Emmc, MmcSlot::Sd].into_iter().enumerate() {
+        let Some(dev) = dt_device("dt:spacemit,k1-sdhci", n) else { return };
+        if let Ok(base) = map_window(&dev) {
+            mmc_bind_slot(slot, base, if dev.irq != 0 { dev.irq } else { u32::MAX });
+        }
+    }
+}
+
+/// The JH7110 display: the DC8200's node (`starfive,jh7110-dc8200`, its main
+/// block the second `reg` entry) and the HDMI transmitter's
+/// (`starfive,jh7110-inno-hdmi`), their windows mapped, to the driver.
+#[cfg(feature = "hdmi")]
+pub(crate) fn attach_display() {
+    let (Some(dc), Some(tx)) = (dt_device("dt:starfive,jh7110-dc8200", 0), dt_device("dt:starfive,jh7110-inno-hdmi", 0)) else {
+        azos_drv_sys::kwarn!("[DISPLAY] no DC8200 and HDMI transmitter nodes in the device tree: not driven");
+        return;
+    };
+    let Some((main, main_size)) = dc.reg2 else { return };
+    let (Ok(main), Ok(tx)) = (map_reg(&dc, main, main_size), map_window(&tx)) else { return };
+    azos_display::display_init(main, tx);
+}
+
 /// The K1 I2C controllers by the window they were bound at, in the order they
 /// attached (`i2c_attach` numbers them): what turns the master a device-tree
 /// node names (`reg` of the controller) into the bus number the I2C driver

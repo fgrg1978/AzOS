@@ -2,74 +2,96 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 /// PLIC (Platform-Level Interrupt Controller) driver.
 ///
-/// Manages external device interrupts on RISC-V.
-/// Base address: 0x0c00_0000 (QEMU virt machine).
-///
-/// Ported from kernel/core/irq.c (PLIC parts) + kernel/include/irq.h
+/// Manages external device interrupts on RISC-V. The window and each hart's
+/// supervisor context are the device tree's ([`configure`]); without it, QEMU
+/// `virt`'s.
 
-// ---- PLIC register layout ----
-// Same base address on QEMU virt and VisionFive 2 / JH7110 (both at 0x0C00_0000).
-// The CONTEXT NUMBERING is NOT the same — see `s_context`.
-
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::api_impl::RISCV64 as ARCH;
 use crate::Interrupts;
 
-/// Base of the PLIC's MMIO window. QEMU `virt` and the VisionFive 2 (JH7110)
-/// share 0x0C00_0000; the K1 has it at 0xE000_0000. `azos_drv_base::platform::hw::PLIC_BASE`
-/// is the board description of the same address, and the riscv64 boot code
-/// asserts the two agree.
-#[cfg(feature = "spacemit")]
-pub const PLIC_BASE: usize = 0xE000_0000;
-#[cfg(not(feature = "spacemit"))]
-pub const PLIC_BASE: usize = 0x0C00_0000;
+/// QEMU `virt`'s PLIC window (the JH7110's too), until [`configure`].
+const DEFAULT_BASE: usize = 0x0C00_0000;
 
-/// Priority register for IRQ `n` (0-127). Write priority 0-7.
+static BASE: AtomicUsize = AtomicUsize::new(DEFAULT_BASE);
+
+/// The harts a configured context map holds.
+const MAP_HARTS: usize = 64;
+
+/// `(hart id << 16) | context` of every hart the device tree gives an S-mode
+/// context, [`EMPTY`] past the last one.
+static HART_CTX: [AtomicU32; MAP_HARTS] = [const { AtomicU32::new(EMPTY) }; MAP_HARTS];
+const EMPTY: u32 = u32::MAX;
+
+/// Whether [`configure`] gave the context map; QEMU `virt`'s formula
+/// otherwise.
+static CONFIGURED: AtomicBool = AtomicBool::new(false);
+
+/// Each logical CPU's S-mode context plus one, 0 until [`s_context`] first
+/// resolved it: the hot path's one load.
+static CPU_CTX: [AtomicU32; azos_limits::NR_CPUS] = [const { AtomicU32::new(0) }; azos_limits::NR_CPUS];
+
+/// The PLIC's MMIO window.
 #[inline(always)]
-fn priority_addr(irq: u32) -> usize {
-    PLIC_BASE + (irq as usize) * 4
+pub fn base() -> usize {
+    BASE.load(Ordering::Relaxed)
 }
 
-/// The S-mode PLIC context for a hart, board-dependent. `None` means this
-/// hart has no S-mode context at all and every S-mode PLIC register access
-/// for it must be skipped rather than aimed at a made-up context.
-///
-/// **QEMU virt** (default, and `k1` until re-verified): `interrupts-extended`
-/// gives every hart, hart 0 included, an M-mode context then an S-mode one,
-/// in hart order — context `2*hart + 1` is S-mode for every hart. This is
-/// `hw/riscv/virt.c`'s own PLIC wiring and was already correct.
-///
-/// **VF2 (JH7110)**: confirmed against mainline `jh7110.dtsi`'s plic node —
-/// `interrupts-extended = <&cpu0_intc 11>, <&cpu1_intc 11>, <&cpu1_intc 9>,
-/// <&cpu2_intc 11>, <&cpu2_intc 9>, <&cpu3_intc 11>, <&cpu3_intc 9>,
-/// <&cpu4_intc 11>, <&cpu4_intc 9>` (IRQ 11 = M-mode external, 9 = S-mode
-/// external, per the RISC-V privileged spec). `cpu0` is the S7 monitor
-/// core (`sifive,s7`) and contributes ONE context (M-mode only — S7 cannot
-/// run S-mode code at all, so it has no S-mode external-interrupt line to
-/// wire). `cpu1..cpu4` are the U74 application cores (`sifive,u74-mc`,
-/// mhartid 1..4) and each contribute two: M then S. Counting contexts in
-/// document order: hart0→ctx0(M, no S); hart1→ctx1(M),ctx2(S);
-/// hart2→ctx3(M),ctx4(S); hart3→ctx5(M),ctx6(S); hart4→ctx7(M),ctx8(S). So
-/// **S-context(h) = 2h for h in 1..=4; h=0 (S7) has none.** The previous
-/// `hart*2+1` formula gave hart 0 context 1 (S7's own M-mode context, not
-/// an S-mode one) and every U74 hart the WRONG S-context (off by the S7
-/// contribution) — `enable_irq`/`claim`/`complete` for the boot hart's
-/// console IRQ were programming a context that is either M-mode-only or
-/// belongs to a different physical hart.
-///
-/// The kernel's `cpu` argument is the logical CPU id (`tp`); the context
-/// numbering above is by the hart's hardware id, which `azos_percpu::hw_id`
-/// maps (a VF2 boots on hart 1..4 and has logical CPUs 0..3; the S7, hart 0,
-/// is no CPU of this kernel). `None` for a CPU the map lacks.
+/// The PLIC the device tree describes: its window and the `(hart id,
+/// S-mode context)` pairs of its `interrupts-extended`. Boot hart, before the
+/// device windows are mapped and before [`init`]. A hart the map leaves out
+/// (the JH7110's S7 monitor core) has no S-mode context: every access for it
+/// is skipped rather than aimed at a made-up context.
+pub fn configure(base: usize, s_contexts: &[(u32, u16)]) {
+    BASE.store(base, Ordering::Relaxed);
+    for (slot, &(hart, ctx)) in HART_CTX.iter().zip(s_contexts) {
+        slot.store(hart << 16 | ctx as u32, Ordering::Relaxed);
+    }
+    for slot in HART_CTX.iter().skip(s_contexts.len()) {
+        slot.store(EMPTY, Ordering::Relaxed);
+    }
+    for c in &CPU_CTX {
+        c.store(0, Ordering::Relaxed);
+    }
+    CONFIGURED.store(true, Ordering::Release);
+}
+
+/// Priority register for IRQ `n`. Write priority 0-7.
+#[inline(always)]
+fn priority_addr(irq: u32) -> usize {
+    base() + (irq as usize) * 4
+}
+
+/// The S-mode PLIC context of logical CPU `cpu`; `None` when its hart has
+/// none. QEMU `virt` gives every hart an M-mode then an S-mode context in hart
+/// order (`2*hart + 1`); a device tree's map ([`configure`]) says it for
+/// every other PLIC (the VF2's S7 monitor core takes context 0 alone, so its
+/// U74 harts 1..4 have `2*hart`). The kernel's `cpu` is the logical CPU id;
+/// `azos_percpu::hw_id` gives its hart.
 #[inline(always)]
 fn s_context(cpu: u32) -> Option<usize> {
-    let hart = azos_percpu::hw_id(cpu as usize)?;
-    if cfg!(feature = "starfive") {
-        if hart == 0 || hart > 4 { None } else { Some(2 * hart) }
-    } else {
-        Some(hart * 2 + 1)
+    match CPU_CTX.get(cpu as usize)?.load(Ordering::Relaxed) {
+        0 => s_context_slow(cpu),
+        c => Some(c as usize - 1),
     }
+}
+
+#[cold]
+fn s_context_slow(cpu: u32) -> Option<usize> {
+    let hart = azos_percpu::hw_id(cpu as usize)?;
+    let ctx = if CONFIGURED.load(Ordering::Acquire) {
+        HART_CTX
+            .iter()
+            .map(|e| e.load(Ordering::Relaxed))
+            .take_while(|&e| e != EMPTY)
+            .find(|&e| (e >> 16) as usize == hart)
+            .map(|e| (e & 0xFFFF) as usize)?
+    } else {
+        hart * 2 + 1
+    };
+    CPU_CTX[cpu as usize].store(ctx as u32 + 1, Ordering::Relaxed);
+    Some(ctx)
 }
 
 /// Enable register base for a hart's S-mode context. `None` when the hart
@@ -78,21 +100,21 @@ fn s_context(cpu: u32) -> Option<usize> {
 #[inline(always)]
 fn enable_addr(hart: u32, irq: u32) -> Option<usize> {
     let context = s_context(hart)?;
-    Some(PLIC_BASE + 0x2000 + context * 0x80 + (irq as usize / 32) * 4)
+    Some(base() + 0x2000 + context * 0x80 + (irq as usize / 32) * 4)
 }
 
 /// Threshold register for a hart's S-mode context.
 #[inline(always)]
 fn threshold_addr(hart: u32) -> Option<usize> {
     let context = s_context(hart)?;
-    Some(PLIC_BASE + 0x20_0000 + context * 0x1000)
+    Some(base() + 0x20_0000 + context * 0x1000)
 }
 
 /// Claim/complete register for a hart's S-mode context.
 #[inline(always)]
 fn claim_addr(hart: u32) -> Option<usize> {
     let context = s_context(hart)?;
-    Some(PLIC_BASE + 0x20_0000 + context * 0x1000 + 4)
+    Some(base() + 0x20_0000 + context * 0x1000 + 4)
 }
 
 // ---- MMIO helpers (same volatile pattern as UART) ----
@@ -109,12 +131,9 @@ fn mmio_write32(addr: usize, val: u32) {
 
 // ---- Public API ----
 
-/// Maximum number of interrupt sources.
-/// K1 (SpacemiT) supports 256 sources; QEMU/VF2 support 128.
-#[cfg(feature = "spacemit")]
-pub const MAX_IRQS: u32 = 256;
-#[cfg(not(feature = "spacemit"))]
-pub const MAX_IRQS: u32 = 128;
+/// The sources this kernel tracks (Kconfig `PLIC_MAX_SOURCES`): the tables
+/// below are sized by it; which of them exist is [`init_global`]'s probe.
+pub const MAX_IRQS: u32 = azos_limits::PLIC_MAX_SOURCES as u32;
 
 /// Initialize the PLIC for `hart`: the global half once ([`init_global`]),
 /// then this hart's own context ([`init_hart`]).

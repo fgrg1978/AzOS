@@ -14,11 +14,6 @@ name = "azos_arch_riscv64"
 # VisionFive 2 (SiFive U74) does NOT support the V extension.
 [features]
 rvv = []
-# The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` through
-# `azos_arch`: the PLIC's base address, source count and S-mode context
-# numbering (`src/irq/plic.rs`) differ per board.
-starfive = []
-spacemit = []
 # Gate canary for the TLB shootdown (`src/tlb.rs`): skip the remote fence.
 # Never part of a real build; see the `tlb-smoke` rows in tools/gate/ci_check.sh.
 tlb-local-only = []

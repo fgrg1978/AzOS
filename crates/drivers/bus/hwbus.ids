@@ -14,7 +14,7 @@
 # window; the bring-up they had before the bus was unconditional too.
 
 i2c              dt:snps,designware-i2c   boot   if=I2C_DESIGNWARE
-i2c              dt:spacemit,k1-i2c       boot   if=BOARD_K1
+i2c              dt:spacemit,k1-i2c       boot   if=SOC_SPACEMIT
 
 # The SPI masters: the ARM PL022 (the JH7110's) and the DesignWare APB SSI
 # (the RP1's, behind the Pi 5's PCIe): every node the tree enables binds, in

@@ -164,6 +164,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_board"
+version = "0.1.0"
+dependencies = [
+ "azos_dtb",
+]
+
+[[package]]
 name = "azos_buzzer"
 version = "0.1.0"
 dependencies = [
@@ -729,6 +736,7 @@ dependencies = [
  "azos_arch_api",
  "azos_baro",
  "azos_behavior",
+ "azos_board",
  "azos_bytepipe",
  "azos_cam_ring",
  "azos_camera",

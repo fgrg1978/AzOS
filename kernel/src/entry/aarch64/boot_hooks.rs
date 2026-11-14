@@ -61,6 +61,7 @@ pub fn pre_console(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
     arch_timer::clock_init();
     SCTLR_BEFORE_FIRST_LOCK.store(azos_arch::sysregs::read_sctlr_el1(), Ordering::Relaxed);
     console_from_dt(dtb_ptr, dt);
+    publish_board(dtb_ptr, dt);
     // The baseline level (Kconfig AARCH64_LEVEL), before the first lock:
     // a level's codegen (`+lse` from 8.1, `+rcpc` from 8.3) would fault on
     // an older core at its first atomic, so this is the last point where a
@@ -73,6 +74,20 @@ pub fn pre_console(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
     // `A64_PAN=probe`: every UserAccess window keys on this answer, the one
     // boot.S already acted on for PSTATE.PAN. Before the first task exists.
     azos_arch::sysregs::pan_init(regs.pan());
+}
+
+/// The board from the device tree, published before any driver binds (the
+/// machine's name today; the console was chosen from the same tree above).
+fn publish_board(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
+    use azos_board::BoardSource;
+    if dt.is_none() {
+        return;
+    }
+    // SAFETY: the loader's tree, readable through the bootstrap map
+    // (`console_from_dt` read it already).
+    if let Ok(b) = unsafe { azos_board::Dtb::new(dtb_ptr as *const u8) }.probe() {
+        let _ = azos_board::publish(b);
+    }
 }
 
 /// What [`console_from_dt`] found, for `boot_banner`: the console's window
@@ -888,7 +903,7 @@ pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
     // PL011 console RX on interrupts, the riscv64 PLIC/APLIC
     // UART path's twin. The INTID comes from the DTB's PL011 node (QEMU
     // `virt`: `interrupts = <0 1 4>`, SPI 1 level -> INTID 33), never
-    // from `uart::UART_IRQ`, which is only printed next to it so a
+    // from `uart::console_irq()`, which is only printed next to it so a
     // disagreement shows. Wired only when that node's `reg` is the UART
     // this kernel drives; otherwise the console stays polled (the
     // shell's 20 ms `readline` poll of the FIFO), exactly as before.
@@ -916,7 +931,7 @@ pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
                 kprintln!("[IRQ] PL011 {:#x}: DTB INTID {} ({}) (platform const {}), \
                            IROUTER={:#x} (MPIDR {:#x}) enabled={}",
                     p.base, p.intid, if edge { "edge" } else { "level" },
-                    azos_drv_sys::uart::UART_IRQ, router, mpidr, enabled);
+                    azos_drv_sys::uart::console_irq(), router, mpidr, enabled);
                 #[cfg(not(feature = "pl011-rx-irq-canary"))]
                 {
                     azos_drv_sys::uart::enable_irq();

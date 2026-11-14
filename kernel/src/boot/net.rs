@@ -261,19 +261,26 @@ fn net_tx_batch_selfcheck() {
         sent, inside, at_end, if ok { "PASS" } else { "FAIL" });
 }
 
-/// The VisionFive 2's `gmac0` (Synopsys DesignWare QoS, `azos_drv_net::dwmac`):
-/// bring the MAC and its PHY up, and with Kconfig `NET_RX_IRQ` wire its
-/// interrupt source (PLIC source 7, `jh7110.dtsi`), switching the driver to
-/// interrupt mode BEFORE the line is unmasked. When the NIC does not come up
-/// the stack runs on whatever else it finds.
+/// The JH7110's `gmac0` (Synopsys DesignWare QoS, `azos_drv_net::dwmac`): the
+/// device tree's first `starfive,jh7110-dwmac` node, its window mapped; bring
+/// the MAC and its PHY up, and with Kconfig `NET_RX_IRQ` wire the node's first
+/// interrupt (`macirq`), switching the driver to interrupt mode BEFORE the
+/// line is unmasked. With no node, or a NIC that does not come up, the stack
+/// runs on whatever else it finds.
 #[cfg(feature = "starfive")]
 pub(crate) fn install_dwmac() {
-    if let Err(e) = azos_drv_net::dwmac::board::init(azos_drv_net::dwmac::Config::JH7110_GMAC0) {
+    let Some(dev) = super::hwbus::dt_device("dt:starfive,jh7110-dwmac", 0) else { return };
+    if (dev.size as usize) < azos_drv_net::dwmac::reg::WINDOW {
+        azos_drv_sys::kerr!("[NET] {}: a window of {:#x} bytes is not a dwmac core", dev.name.as_str(), dev.size);
+        return;
+    }
+    let Ok(base) = super::hwbus::map_window(&dev) else { return };
+    if let Err(e) = azos_drv_net::dwmac::board::init(base, azos_drv_net::dwmac::Config::JH7110_GMAC0) {
         azos_drv_sys::kerr!("[NET] gmac0 (DesignWare QoS) init failed: {:?}", e);
         return;
     }
-    if azos_limits::NET_RX_IRQ {
-        let line = azos_drv_base::platform::hw::ETH0_IRQ;
+    if azos_limits::NET_RX_IRQ && dev.irq != 0 {
+        let line = dev.irq;
         let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);
         if azos_drv_net::net_queue::enable_irq(line) {
             crate::boot_hooks::net_mmio_unmask(hart, line);

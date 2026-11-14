@@ -2,19 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 /// UART driver.
 ///
-/// NS16550A-register-model for QEMU virt / SpacemiT K1. On real VisionFive 2
-/// (JH7110) hardware the UART0/UART1 IP is a Synopsys DesignWare APB UART
-/// (`snps,dw-apb-uart`), which is 16550-register-compatible but NOT
-/// byte-addressed on real silicon: JH7110's own device tree gives it
-/// `reg-io-width = <4>` and `reg-shift = <2>` (32-bit accesses, registers on
-/// a 4-byte stride), unlike QEMU's generic 16550 model, which is
-/// byte-addressed (`reg-shift = 0`). Confirmed against StarFive's own
-/// `u-boot` tree, `arch/riscv/dts/jh7110.dtsi`, `uart0`/`uart1` nodes
-/// (<https://github.com/starfive-tech/u-boot/blob/JH7110_VisionFive2_devel/arch/riscv/dts/jh7110.dtsi>). `#[cfg(feature = "starfive")]` below switches to the
-/// shifted, 32-bit-wide access pattern; QEMU and K1 keep the original
-/// byte-stride path (K1's own UART register-stride behavior has not been
-/// independently re-verified in this pass — out of scope until board
-/// bring-up).
+/// NS16550A register model on riscv64: QEMU virt's byte-addressed 16550, the
+/// VisionFive 2's DesignWare APB UART (`snps,dw-apb-uart`: `reg-shift = <2>`,
+/// `reg-io-width = <4>`) and the K1's xscale UART (the same stride). The
+/// window, the stride, the access width and the DesignWare LCR quirk are the
+/// console node's (`/chosen/stdout-path`, read into `azos_board::Board` and
+/// handed over by [`select_console`] before the first byte).
 ///
 /// Phase 5: Added SMP-safe spinlock via AtomicBool.
 /// Before `enable_smp_lock()` is called, no spinning occurs (safe for early boot).
@@ -199,12 +192,8 @@ pub fn enable_smp_lock() {
 // matching zero-sized `impl`, and [`console_register`] lets boot pick which
 // one the ring-3 write path talks to — the same move `VirtioNetQueue`
 // and the other NIC queues make in `crates/drivers/net/src/net_queue.rs` for the NIC
-// side. It does NOT touch the 18 board-level `cfg`s inside `ns16550a`
-// itself (`vf2`/`k1` register stride, divisor, DLAB skip, the DW8250 LCR
-// erratum workaround): those are one ISA's *register model* varying by
-// board, not one *console concept* varying by ISA, and collapsing them
-// would mean splitting `ns16550a` into a byte-stride and a 4-byte-stride
-// impl — a real second change, out of scope here.
+// side. The register model inside `ns16550a` (stride, access width, divisor,
+// the DW8250 LCR erratum) is the console node's, chosen at boot.
 //
 // # Why only `write_bytes`
 //
@@ -239,11 +228,24 @@ mod ns16550a {
     use azos_drvkit::Mmio;
     use super::*;
 
-    // UART reference clock and baud-rate divisor.
-    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-    const UART_DIVISOR: u8 = 3;   // QEMU only
-    #[cfg(feature = "starfive")]
-    const UART_DIVISOR: u8 = 13;  // VF2 JH7110: ~115200 baud
+    /// Kconfig `UART_CONSOLE_DIVISOR`: the baud-rate divisor `init` programs;
+    /// 0 keeps the firmware's line settings.
+    const UART_DIVISOR: u8 = azos_limits::UART_CONSOLE_DIVISOR as u8;
+
+    /// The console's window and register model ([`super::select_console`]).
+    pub(super) struct Port {
+        pub(super) base: AtomicUsize,
+        pub(super) shift: core::sync::atomic::AtomicU8,
+        pub(super) wide: AtomicBool,
+        pub(super) dw: AtomicBool,
+    }
+
+    pub(super) static PORT: Port = Port {
+        base: AtomicUsize::new(UART_BASE),
+        shift: core::sync::atomic::AtomicU8::new(0),
+        wide: AtomicBool::new(false),
+        dw: AtomicBool::new(false),
+    };
 
     // Register offsets
     const REG_THR: usize = 0;
@@ -260,7 +262,6 @@ mod ns16550a {
     const LSR_TEMT: u8 = 1 << 6;
 
     const LCR_8BITS: u8 = 0x03;
-    #[cfg(not(feature = "spacemit"))]
     const LCR_DLAB: u8 = 1 << 7;
 
     const FCR_ENABLE_FIFO: u8 = 0x01;
@@ -272,56 +273,39 @@ mod ns16550a {
     /// the TX FIFO) is empty.
     const IER_THR_EMPTY: u8 = 1 << 1;
 
-    // ---- Register access: byte-stride/8-bit (QEMU generic 16550) ----
+    // ---- Register access ----
     //
-    // QEMU's `hw/char/serial.c` 16550 model is byte-addressed: register N
-    // lives at `UART_BASE + N`, accessed with 8-bit loads/stores.
+    // QEMU's `hw/char/serial.c` 16550 is byte-addressed (`reg-shift = 0`, 8-bit
+    // accesses). The JH7110's DesignWare UART and the K1's xscale UART put
+    // register N at `base + N*4` and need 32-bit accesses (`reg-shift = 2`,
+    // `reg-io-width = 4`): a byte read there polls the wrong register. The low
+    // byte carries the 16550 register.
     /// The UART's registers.
     #[inline(always)]
     fn regs() -> azos_drvkit::Window {
-        // SAFETY: the board maps the console UART's window at `UART_BASE`,
-        // and every register is one of the eight 16550 registers at the
-        // stride below.
-        unsafe { azos_drvkit::Window::new(UART_BASE) }
+        // SAFETY: the boot maps the window `select_console` chose, and every
+        // register is one of the eight 16550 registers at the port's stride.
+        unsafe { azos_drvkit::Window::new(PORT.base.load(Ordering::Relaxed)) }
     }
 
-    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     #[inline(always)]
     fn read_reg(reg: usize) -> u8 {
-        regs().read8(reg)
+        let off = reg << PORT.shift.load(Ordering::Relaxed);
+        if PORT.wide.load(Ordering::Relaxed) {
+            regs().read32(off) as u8
+        } else {
+            regs().read8(off)
+        }
     }
 
-    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     #[inline(always)]
     fn write_reg(reg: usize, val: u8) {
-        regs().write8(reg, val)
-    }
-
-    // ---- Register access: 4-byte-stride/32-bit (JH7110 DW-APB-UART, K1) ----
-    //
-    // Real VisionFive 2 silicon: register N lives at `UART_BASE + N*4`
-    // (`reg-shift = 2`) and must be accessed with 32-bit loads/stores
-    // (`reg-io-width = 4`) — see the module doc comment for the source.
-    // The low byte carries the same 16550-compatible register semantics;
-    // the upper 24 bits are unused by this IP in 8-bit-UART mode.
-    //
-    // K1: its DTS node (`serial@d4017000`, `spacemit,k1-uart`,
-    // `intel,xscale-uart`) declares the same `reg-shift = <2>` and
-    // `reg-io-width = <4>`, so it takes this stride too. Byte-stride access
-    // read the wrong register (LSR polled forever). NOT verified on K1
-    // silicon: integrated behind the K1 build's `compile_error!` so it does not rot before a board exists. The
-    // DW busy-detect workaround below stays VF2-only: an xscale UART is not
-    // a DesignWare part.
-    #[cfg(any(feature = "starfive", feature = "spacemit"))]
-    #[inline(always)]
-    fn read_reg(reg: usize) -> u8 {
-        regs().read32(reg << 2) as u8
-    }
-
-    #[cfg(any(feature = "starfive", feature = "spacemit"))]
-    #[inline(always)]
-    fn write_reg(reg: usize, val: u8) {
-        regs().write32(reg << 2, val as u32)
+        let off = reg << PORT.shift.load(Ordering::Relaxed);
+        if PORT.wide.load(Ordering::Relaxed) {
+            regs().write32(off, val as u32)
+        } else {
+            regs().write8(off, val)
+        }
     }
 
     // ---- LCR write, busy-detect-safe on real DW-APB-UART silicon ----
@@ -341,17 +325,13 @@ mod ns16550a {
     // IP's `reg-shift = 2`), `DW_UART_USR_BUSY = BIT(0)` — both confirmed
     // against Linux mainline `drivers/tty/serial/8250/8250_dwlib.h`:
     // <https://raw.githubusercontent.com/torvalds/linux/master/drivers/tty/serial/8250/8250_dwlib.h>
-    #[cfg(feature = "starfive")]
     const REG_USR: usize = 0x1f;
-    #[cfg(feature = "starfive")]
     const USR_BUSY: u8 = 1 << 0;
-    #[cfg(feature = "starfive")]
     const LCR_SPAR: u8 = 1 << 5;
 
-    #[cfg(feature = "starfive")]
     fn set_lcr(value: u8) {
         write_reg(REG_LCR, value);
-        if (read_reg(REG_LCR) & !LCR_SPAR) == (value & !LCR_SPAR) {
+        if !PORT.dw.load(Ordering::Relaxed) || (read_reg(REG_LCR) & !LCR_SPAR) == (value & !LCR_SPAR) {
             return; // write took immediately — the common case
         }
         // Write was dropped: the core was busy. Mirror dw8250_idle_enter's
@@ -375,17 +355,10 @@ mod ns16550a {
         write_reg(REG_LCR, value);
     }
 
-    #[cfg(not(feature = "starfive"))]
-    #[inline(always)]
-    fn set_lcr(value: u8) {
-        write_reg(REG_LCR, value);
-    }
-
     pub fn init() {
         write_reg(REG_IER, 0x00);
 
-        #[cfg(not(feature = "spacemit"))]
-        {
+        if UART_DIVISOR != 0 {
             set_lcr(LCR_DLAB);
             write_reg(REG_RBR, UART_DIVISOR);
             write_reg(REG_IER, 0x00);
@@ -897,11 +870,26 @@ fn console_regs() -> azos_drvkit::Window {
     // modules touch only their UART's registers in it.
     unsafe { azos_drvkit::Window::new(mmio_base()) }
 }
-/// The console UART's register window: the platform's fixed UART.
+/// The console UART's register window: the one [`select_console`] chose.
 #[cfg(target_arch = "riscv64")]
 #[inline(always)]
 pub fn mmio_base() -> usize {
-    UART_BASE
+    ns16550a::PORT.base.load(Ordering::Relaxed)
+}
+
+/// Make the 16550 at `base` (a physical address the boot maps as a device
+/// window) the console: register `n` at `base + (n << reg_shift)`, accessed
+/// 32 bits wide when `wide`, with the DesignWare LCR retry when `dw`, and its
+/// interrupt `irq`. Boot CPU only, before [`init`]; without a call the
+/// console stays QEMU virt's UART at `platform::hw::UART_BASE`, line 10.
+#[cfg(target_arch = "riscv64")]
+pub fn select_console(base: usize, reg_shift: u8, wide: bool, dw: bool, irq: u32) {
+    use ns16550a::PORT;
+    PORT.base.store(base, Ordering::Relaxed);
+    PORT.shift.store(reg_shift, Ordering::Relaxed);
+    PORT.wide.store(wide, Ordering::Relaxed);
+    PORT.dw.store(dw, Ordering::Relaxed);
+    CONSOLE_IRQ.store(irq, Ordering::Relaxed);
 }
 /// COM1's port number: x86_64's console is port I/O, never mapped
 /// (`ArchEntry::CONSOLE_MMIO` is false there).
@@ -1194,31 +1182,34 @@ fn registered_console() -> Option<&'static dyn Console> {
 // Public API (dispatches to platform module)
 // ============================================================
 
-/// UART0 interrupt number.
-///
-/// RISC-V / PLIC: QEMU `virt` machine external interrupt 10
-/// (`hw/riscv/virt.c`'s `VIRT_UART0_IRQ`). Real JH7110 UART0: interrupt 32
-/// — confirmed against StarFive's `u-boot` tree,
-/// `arch/riscv/dts/jh7110.dtsi`, `uart0@10000000`'s `interrupts` property
-/// (same source as the register-stride fix above).
-/// K1's real UART0 IRQ number has not been independently verified in this
-/// pass — kept on the QEMU-shaped default (out of scope until board
-/// bring-up).
-#[cfg(all(target_arch = "riscv64", not(feature = "starfive")))]
-pub const UART_IRQ: u32 = 10;
-#[cfg(all(target_arch = "riscv64", feature = "starfive"))]
-pub const UART_IRQ: u32 = 32;
+/// The console's interrupt line on riscv64: the node's (`select_console`),
+/// else QEMU `virt`'s external interrupt 10 (`hw/riscv/virt.c`
+/// `VIRT_UART0_IRQ`).
+#[cfg(target_arch = "riscv64")]
+static CONSOLE_IRQ: AtomicU32 = AtomicU32::new(10);
+
+/// The console UART's interrupt line.
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub fn console_irq() -> u32 {
+    CONSOLE_IRQ.load(Ordering::Relaxed)
+}
 /// aarch64 / GICv3: QEMU `virt` wires the PL011 to SPI 1 — INTID =
 /// (32 = first SPI) + 1 = 33, the standard, widely-documented `virt`
-/// mapping. Not yet independently re-derived from a fetched `virt.c` the
-/// way the RISC-V numbers above were.
+/// mapping.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub const UART_IRQ: u32 = 33;
+#[inline(always)]
+pub const fn console_irq() -> u32 {
+    33
+}
 /// x86_64: COM1 is ISA IRQ 4. The boot hook routes it through the IOAPIC
 /// (to the GSI a MADT override names, recorded in `entry/x86_64/irq.rs`
 /// `COM1_GSI`) for RX and the THR-empty TX interrupt alike.
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-pub const UART_IRQ: u32 = 4;
+#[inline(always)]
+pub const fn console_irq() -> u32 {
+    4
+}
 
 /// Set by the first [`init`]; see its doc for why later calls must not reach
 /// the hardware.

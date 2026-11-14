@@ -17,12 +17,7 @@
 //! other driver fixed this session had. First real exercise happens in
 //! the VF2 hardware bring-up plan's display phase.
 
-/// DC8200 top-level/config block (chip ID, top IRQ ack/enable) — unused by
-/// this minimal driver; kept for future chip-identity probing.
 use azos_drvkit::Mmio;
-
-#[allow(dead_code)]
-const TOP_BASE: usize = azos_drv_base::platform::hw::DC8200_TOP_BASE;
 
 // ---- Main block register offsets (relative to DC8200_MAIN_BASE) ----
 // Confirmed against the Verisilicon DC driver's own register headers

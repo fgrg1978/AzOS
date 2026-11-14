@@ -39,7 +39,6 @@ mod hdmi;
 
 #[cfg(feature = "starfive")]
 mod imp {
-    use azos_drv_base::platform::hw::{DC8200_MAIN_BASE, HDMI_TX_BASE};
 
     /// Kconfig-driven framebuffer dimensions (`config/arch/Kconfig.platform`,
     /// `HDMI_WIDTH`/`HDMI_HEIGHT`). Wiring these through is what makes
@@ -94,7 +93,7 @@ mod imp {
     /// FAT32/UART are already up (matches where other optional-hardware
     /// init calls sit in `kernel_main`) — never call twice, this driver
     /// keeps no re-entrancy state.
-    pub fn display_init() {
+    pub fn display_init(dc8200_main: usize, hdmi_tx: usize) {
         azos_drv_sys::kprintln!(
             "[DISPLAY] init: {}x{}, {} bytes framebuffer, format UNCONFIRMED (see docs)",
             FB_WIDTH, FB_HEIGHT, FB_SIZE_BYTES
@@ -104,8 +103,8 @@ mod imp {
         fill_solid_color(fb);
         let fb_addr = fb.as_ptr() as usize;
 
-        crate::dc8200::init(DC8200_MAIN_BASE, fb_addr, STRIDE as u32);
-        crate::hdmi::init(HDMI_TX_BASE);
+        crate::dc8200::init(dc8200_main, fb_addr, STRIDE as u32);
+        crate::hdmi::init(hdmi_tx);
 
         azos_drv_sys::kprintln!(
             "[DISPLAY] init complete — PHY calibration is unconfirmed, real \
@@ -117,9 +116,9 @@ mod imp {
 #[cfg(feature = "starfive")]
 pub use imp::display_init;
 
-/// No-op on any board other than VF2 — see the module doc comment.
+/// No-op without the StarFive driver set — see the module doc comment.
 #[cfg(not(feature = "starfive"))]
-pub fn display_init() {}
+pub fn display_init(_dc8200_main: usize, _hdmi_tx: usize) {}
 
 // ---- QEMU ramfb path: a framebuffer source for `azos_fb` — see ramfb.rs ----
 // Entirely separate from the vf2/`display_init()` path above: different

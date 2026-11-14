@@ -770,7 +770,7 @@ pub static LPI_VECTOR_COUNT: [AtomicU64; azos_arch::irq::its::MAX_EVENTS_PER_DEV
 /// `boot_hooks::console_irq` BEFORE the GIC enables the line, so the
 /// first interrupt already finds its arm in [`handle_irq`].
 pub static PL011_RX_INTID: AtomicU32 = AtomicU32::new(0);
-/// PL011 RX interrupts taken — riscv64's `irqchip::delivered(UART_IRQ)`
+/// PL011 RX interrupts taken — riscv64's `irqchip::delivered(console_irq())`
 /// twin, printed at scheduler start (`[IRQ] PL011 INTID .. delivered ..`).
 pub static PL011_RX_IRQS: AtomicU64 = AtomicU64::new(0);
 /// Of those, how many dispatched a parked console reader (the shell's

@@ -378,14 +378,13 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         // recorded, so a device-only user half (aarch64 TTBR0) gets the same
         // windows.
         {
-            use azos_drv_base::platform::hw;
             if <crate::arch_entry::Entry as ArchEntry>::CONSOLE_MMIO {
                 let _ = super::map_mmio_region(azos_drv_sys::uart::mmio_base(), 0x1000);
             }
             for (base, bytes) in a.kernel_mmio_windows() {
                 let _ = super::map_mmio_region(base, bytes);
             }
-            kprintln!("[MM] Platform MMIO mapped ({})", hw::PLATFORM_NAME);
+            kprintln!("[MM] Platform MMIO mapped ({})", super::platform_name());
         }
 
         azos_mm::vmm::enable_paging();

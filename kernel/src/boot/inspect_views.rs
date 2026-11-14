@@ -143,7 +143,7 @@ fn padded(n: &[u8]) -> &str {
 pub(crate) fn build(b: &mut Builder<'_, '_>, root: NodeId) -> Result<(), Error> {
     let sys = b.dir(root, "system")?;
     text(b, sys, "version", env!("CARGO_PKG_VERSION"))?;
-    text(b, sys, "platform", azos_drv_base::platform::hw::PLATFORM_NAME)?;
+    text(b, sys, "platform", super::platform_name())?;
 
     let fs = b.dir(root, "fs")?;
     let t = b.dir(fs, "tmpfs")?;

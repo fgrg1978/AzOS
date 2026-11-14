@@ -89,14 +89,14 @@ ps2 = []
 # boards need besides (the ISA level, `rvv`, I2C_DESIGNWARE) is their own
 # Kconfig symbols, defaulted by BOARD_VF2 and BOARD_K1.
 starfive = [
-    "azos_drv_base/starfive", "azos_arch/starfive", "azos_drv_sys/starfive",
+    "azos_drv_sys/starfive",
     "azos_drv_gpio/starfive", "azos_drv_bus/starfive", "azos_drv_virtio/starfive",
     "azos_drv_block/starfive", "azos_drv_net/starfive", "azos_drv_sensor?/starfive",
     "azos_drv_actuator?/starfive",
     "azos_robot_drivers?/starfive", "azos_ota/starfive",
 ]
 spacemit = [
-    "azos_drv_base/spacemit", "azos_arch/spacemit", "azos_drv_sys/spacemit",
+    "azos_drv_sys/spacemit",
     "azos_drv_gpio/spacemit", "azos_drv_bus/spacemit", "azos_drv_virtio/spacemit",
     "azos_drv_block/spacemit", "azos_drv_sensor?/spacemit", "azos_drv_actuator?/spacemit",
     "azos_robot_drivers?/spacemit", "azos_ota/spacemit",
@@ -1535,6 +1535,7 @@ azos_config = { workspace = true }
 azos_imu    = { workspace = true, optional = true }
 azos_baro   = { workspace = true, optional = true }
 azos_dtb      = { workspace = true }
+azos_board    = { workspace = true }
 azos_thermal  = { workspace = true, optional = true }
 azos_firmware = { workspace = true, optional = true }
 azos_soc      = { workspace = true, optional = true }

@@ -71,7 +71,19 @@ mod uart1 {
     use azos_drvkit::Mmio;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-    const BASE: usize = azos_drv_base::platform::hw::UART1_BASE;
+    /// The bridge UART's window ([`bridge_attach`]); 0 while none is.
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+
+    /// Hand the driver the bridge UART the kernel found at `base` (Kconfig
+    /// `UART_BRIDGE_BASE`, a node of the device tree), its window mapped.
+    pub fn bridge_attach(base: usize) {
+        BASE.store(base, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn base() -> usize {
+        BASE.load(Ordering::Acquire)
+    }
 
     // NS16550A register offsets
     const THR: usize = 0;
@@ -127,9 +139,10 @@ mod uart1 {
     // the 16550-compatible register value.
     #[inline(always)]
     fn regs() -> azos_drvkit::Window {
-        // SAFETY: the board maps UART1's window at `BASE`; every register is
-        // one of the eight 16550 registers at a 4-byte stride.
-        unsafe { azos_drvkit::Window::new(BASE) }
+        // SAFETY: the kernel maps UART1's window before `bridge_attach` hands
+        // it over; every register is one of the eight 16550 registers at a
+        // 4-byte stride.
+        unsafe { azos_drvkit::Window::new(base()) }
     }
 
     #[inline(always)]
@@ -173,6 +186,9 @@ mod uart1 {
         if INIT_DONE.load(Ordering::Acquire) {
             return 0;
         }
+        if base() == 0 {
+            return -1;
+        }
         wr(IER, 0x00);           // disable interrupts
         set_lcr(LCR_DLAB);      // enable DLAB for divisor access
         wr(RBR, DIVISOR);       // divisor low
@@ -185,16 +201,16 @@ mod uart1 {
         let lsr = rd(LSR);
         if lsr == 0xFF {
             // No UART at this address (floating bus)
-            azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} not responding", BASE);
+            azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} not responding", base());
             return -1;
         }
         if !loopback() {
-            azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} did not carry a byte back in loopback", BASE);
+            azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} did not carry a byte back in loopback", base());
             return -1;
         }
 
         INIT_DONE.store(true, Ordering::Release);
-        azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} ready (115200 8N1)", BASE);
+        azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} ready (115200 8N1)", base());
         0
     }
 
@@ -322,7 +338,7 @@ mod uart1 {
             return;
         }
         let lsr = rd(LSR);
-        azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} (115200 8N1)", BASE);
+        azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} (115200 8N1)", base());
         // Printed even when zero: "no losses" is the useful reading, and a
         // line that only appears on failure cannot be checked for absence.
         let (dropped, overruns) = bridge_losses();

@@ -73,6 +73,13 @@ pub(crate) use inspect::install_inspect;
 pub(crate) use inspect::refresh_now as inspect_refresh_now;
 #[cfg(all(feature = "inspect", feature = "lat-trace"))]
 pub(crate) use inspect::public_str as inspect_public_str;
+/// The machine's name: the board the firmware described (its device tree's
+/// `model`), else the ISA's platform table's.
+pub(crate) fn platform_name() -> &'static str {
+    let b = azos_board::board();
+    if b.name_len != 0 { b.name() } else { azos_drv_base::platform::hw::PLATFORM_NAME }
+}
+
 /// The decimal name of an introspection-tree node numbered `n` (for the
 /// latency subtree, outside this module).
 #[cfg(all(feature = "inspect", feature = "lat-trace"))]

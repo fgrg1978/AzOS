@@ -60,6 +60,16 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     // (`watchdog::hw_init`). The panic-time pin drive is a no-op before this
     // line: nothing had set the pins up either.
     boot::hwbus::bind_safety();
+    // The companion's UART bridge, before the actuation install claims it for
+    // the e-stop channel.
+    #[cfg(feature = "starfive")]
+    {
+        boot::hwbus::attach_uart_bridge();
+        boot::hwbus::attach_spi();
+    }
+    // The K1's SD hosts, before the block device is brought up.
+    #[cfg(feature = "spacemit")]
+    boot::hwbus::attach_k1_sdhci();
     // The DMA domains every driver maps its buffers through, before the first
     // virtio device (the entropy seed's) is probed.
     boot::dma_init(early.ram);
@@ -178,5 +188,5 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     // data (crates/drivers/display/src/hdmi.rs) — expect no signal on a real
     // monitor even with this call wired correctly.
     #[cfg(feature = "hdmi")]
-    azos_display::display_init();
+    boot::hwbus::attach_display();
 }

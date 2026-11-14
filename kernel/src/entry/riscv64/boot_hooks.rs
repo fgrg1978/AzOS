@@ -18,12 +18,6 @@ use azos_arch::FirmwareMemory;
 use azos_arch_api::isa::riscv64 as policy;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-// The PLIC driver (arch-riscv64) and the board description (drv_base) each
-// carry the PLIC's address; they must be the same one.
-const _: () = assert!(
-    azos_drv_base::platform::hw::PLIC_BASE == azos_arch::irq::plic::PLIC_BASE,
-    "arch-riscv64's PLIC_BASE and platform::hw::PLIC_BASE disagree for this board",
-);
 
 /// What cpu@0's device tree declares, for the `[ISA]` line `firmware_done`
 /// prints (no DTB: nothing declared). One bit per [`Dt`] entry.
@@ -37,7 +31,7 @@ enum Dt { Zicboz = 1, Sstc = 2, Svpbmt = 4, Zba = 8, Zbb = 16, Zbs = 32, V = 64,
          Sscofpmf = 131072, Zicfiss = 262144, Zicfilp = 524288 }
 
 /// Kconfig RV_V, except that a build given `--features rvv` by hand (`make
-/// build-rvv`, `qemu-rvv`, the `k1` feature's edge) on a config whose RV_V
+/// build-rvv`, `qemu-rvv`) on a config whose RV_V
 /// is n means probe: the feature compiled the vector code in to be used.
 const V_POLICY: azos_arch_api::isa::ExtPolicy =
     if cfg!(feature = "rvv") && !policy::V.allowed() {
@@ -58,9 +52,32 @@ pub struct Firmware {
     cpus: azos_percpu::CpuMap,
 }
 
-/// Nothing to read before the console on riscv64.
+/// The board from the device tree, published before the first byte is
+/// printed, and its console: the UART `/chosen/stdout-path` names, at the
+/// stride, width and line its node gives. Without a tree, or with a console
+/// this kernel has no 16550 model for, the console stays QEMU virt's. A
+/// window in the vDSO page's 2 MiB slot is refused, as the hardware bus
+/// refuses one.
 #[inline(always)]
-pub fn pre_console(_fw_table: usize, _dt: Option<&azos_dtb::DtbInfo>) {}
+pub fn pre_console(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
+    use azos_board::{BoardSource, ConsoleKind};
+    if dt.is_none() {
+        return;
+    }
+    // SAFETY: the firmware's tree, which `early_main` just parsed in place.
+    let Ok(board) = (unsafe { azos_board::Dtb::new(fw_table as *const u8) }).probe() else { return };
+    let Ok(board) = azos_board::publish(board) else { return };
+    let Some(c) = board.console else { return };
+    let dw = match c.kind {
+        ConsoleKind::Ns16550 => false,
+        ConsoleKind::DwApb => true,
+        ConsoleKind::Pl011 | ConsoleKind::Bcm2835Aux => return,
+    };
+    if azos_abi::vdso::vdso_shares_a_2mib_slot_with(c.base as usize, 0x1000) {
+        return;
+    }
+    azos_drv_sys::uart::select_console(c.base as usize, c.reg_shift, c.io_width == 4, dw, c.irq);
+}
 
 /// The trap vector, installed before any code that could fault: until
 /// `stvec` is set, an exception jumps to address 0. `trap_init` needs only
@@ -126,6 +143,15 @@ pub fn firmware_table(hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbIn
 #[inline(always)]
 pub fn irqchip_probe(fw: &Firmware) {
     let Some(info) = &fw.info else { return };
+    // The PLIC's window and contexts are the board's; a window in the vDSO
+    // page's 2 MiB slot is not taken.
+    if let Some(p) = azos_board::board().plic {
+        if azos_abi::vdso::vdso_shares_a_2mib_slot_with(p.base as usize, 0x40_0000) {
+            azos_drv_sys::kerr!("[DTB] PLIC {:#x} shares the vDSO page's 2 MiB slot: not used", p.base);
+        } else {
+            azos_arch::irq::plic::configure(p.base as usize, &p.s_context[..p.harts as usize]);
+        }
+    }
     // Kconfig RV_AIA = n: the PLIC, even when the DTB has an APLIC.
     if policy::AIA.allowed() && info.aplic_base != 0 && info.imsic_base != 0 {
         let layout = azos_arch::irq::imsic::GroupLayout {
@@ -152,7 +178,7 @@ pub fn timer_probe(fw: &Firmware) {
     azos_arch::irq::clint::timer_select(
         cfg!(not(feature = "timer-sbi-only")) && policy::SSTC.gate(info.isa_sstc),
     );
-    let kernel_timer_hz = azos_drv_base::platform::hw::TIMER_FREQ;
+    let kernel_timer_hz = azos_limits::TIMER_FREQ as u64;
     if info.timer_freq != 0 && info.timer_freq != kernel_timer_hz {
         azos_drv_sys::kwarn!("[DTB] WARNING: timer_freq mismatch — DTB={}Hz kernel={}Hz, \
             timing calculations will drift", info.timer_freq, kernel_timer_hz);
@@ -486,12 +512,12 @@ pub fn net_mmio_unmask(hart: usize, line: u32) {
 #[inline(always)]
 pub fn console_irq(hart_id: usize, _dtb_ptr: usize) {
     if let Some(cfg) = azos_irq::irqchip::wire_aia_source(
-        azos_drv_sys::uart::UART_IRQ, hart_id as u32)
+        azos_drv_sys::uart::console_irq(), hart_id as u32)
     {
         kprintln!("[IRQ] APLIC source {} -> hart {} sourcecfg={:#x}",
-            azos_drv_sys::uart::UART_IRQ, hart_id, cfg);
+            azos_drv_sys::uart::console_irq(), hart_id, cfg);
     }
-    azos_irq::irqchip::enable_irq(hart_id as u32, azos_drv_sys::uart::UART_IRQ);
+    azos_irq::irqchip::enable_irq(hart_id as u32, azos_drv_sys::uart::console_irq());
     azos_drv_sys::uart::enable_irq();
     // The PLIC arm (`irq`) wakes a reader parked on
     // console input, as aarch64's PL011 arm does.
@@ -500,7 +526,7 @@ pub fn console_irq(hart_id: usize, _dtb_ptr: usize) {
     // The same line now feeds the UART from the console's TX ring.
     azos_drv_sys::uart::enable_tx_irq();
     // Kconfig IRQ_THREADED: the line's handler may move to the IRQ thread.
-    crate::irq_thread::register(azos_drv_sys::uart::UART_IRQ);
+    crate::irq_thread::register(azos_drv_sys::uart::console_irq());
 }
 
 /// The fixed `TIMER_FREQ`. `rdtime` from U-mode is enabled

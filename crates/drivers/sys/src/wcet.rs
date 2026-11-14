@@ -545,10 +545,10 @@ pub const JITTER_ISR_TO_ACT:    u8 = 1;
 
 /// Number of harts tracked for per-hart jitter delta computation.
 ///
-/// Mirrors the platform's `NUM_CPUS` (QEMU virt/VF2 = 4, K1 = 8). Sized
+/// Kconfig `NR_CPUS` (QEMU virt/VF2 = 4, K1 = 8). Sized
 /// per-platform rather than hardcoded so `last` never silently drops samples
 /// from a hart the running config actually has.
-const JITTER_MAX_HARTS: usize = azos_drv_base::platform::hw::NUM_CPUS;
+const JITTER_MAX_HARTS: usize = azos_limits::NR_CPUS;
 
 struct JitterTable {
     /// Previous cycle reading, keyed by `[hart_id][series]` — **not** shared

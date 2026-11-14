@@ -60,9 +60,6 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsiz
 use crate::dev_queue::{DevQueue, Turn};
 use crate::sd_csd::{csd_from_sdhci, csd_sectors};
 
-#[cfg(feature = "spacemit")]
-use azos_drv_base::platform::hw::{MMC0_BASE, MMC1_BASE};
-
 // ── SDHCI register offsets ────────────────────────────────────────────────────
 const SDHCI_BLOCK_SIZE:    usize = 0x04; // 16-bit: [14:12] boundary, [11:0] size
 const SDHCI_BLOCK_COUNT:   usize = 0x06; // 16-bit
@@ -293,10 +290,9 @@ pub fn mmc_flush_evidence() -> (u32, u32) {
 /// registers that start a command ([`Turn::program`]). Every device wait
 /// (`wait_inhibit`, `wait_events`, the CMD13 polls) runs in [`Turn::wait`]
 /// with no lock held, and a second caller sleeps in the queue until its turn
-/// instead of spinning on a mutex held across the transfer. Per slot: MMC0
-/// and MMC1 are two independent controllers
-/// (`platform::hw::MMC0_BASE`/`MMC1_BASE`). `mmc_init` runs at boot before
-/// any request and does not queue.
+/// instead of spinning on a mutex held across the transfer. Per slot: the two
+/// slots are two independent controllers ([`mmc_bind_slot`]). `mmc_init` runs
+/// at boot before any request and does not queue.
 static MMC_QUEUES: [DevQueue; 2] = [DevQueue::new(), DevQueue::new()];
 
 // ── Register access ──────────────────────────────────────────────────────────
@@ -864,48 +860,37 @@ fn xfer_chunk<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, write: bool, addr: u3
 /// MMC/SD controller slot.
 #[derive(Clone, Copy, PartialEq)]
 pub enum MmcSlot {
-    Emmc = 0, // SDIO0 @ MMC0_BASE — eMMC (onboard)
-    Sd   = 1, // SDIO1 @ MMC1_BASE — microSD slot
+    Emmc = 0, // the first SDHCI node of the tree — eMMC (onboard)
+    Sd   = 1, // the second — microSD slot
 }
 
-#[cfg(feature = "spacemit")]
+/// Each slot's mapped SDHCI window (0: unbound) and the interrupt-controller
+/// source its completions arrive on (`u32::MAX`: none), as the kernel bound
+/// them ([`mmc_bind_slot`], [`mmc_bind_pci_bar`]).
+static SLOT_BASE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static SLOT_LINE: [AtomicU32; 2] = [const { AtomicU32::new(u32::MAX) }; 2];
+
 fn slot_base(slot: MmcSlot) -> usize {
-    match slot { MmcSlot::Emmc => MMC0_BASE, MmcSlot::Sd => MMC1_BASE }
+    SLOT_BASE[slot as usize].load(Ordering::Acquire)
 }
 
-/// `mmc-pci` (QEMU only): the SDHCI register block is BAR 0 of QEMU's
-/// `sdhci-pci`, at whatever address the kernel assigned — see
-/// [`mmc_bind_pci_bar`]. Both slots name it; 0 = not bound.
-#[cfg(not(feature = "spacemit"))]
-static PCI_BAR: AtomicUsize = AtomicUsize::new(0);
-/// The PLIC/APLIC source the function's INTx pin is wired to.
-#[cfg(not(feature = "spacemit"))]
-static PCI_LINE: AtomicU32 = AtomicU32::new(u32::MAX);
-
-#[cfg(not(feature = "spacemit"))]
-fn slot_base(_slot: MmcSlot) -> usize {
-    PCI_BAR.load(Ordering::Acquire)
+/// Point `slot` at the SDHCI block mapped at `base`, its completions on
+/// source `line` (`u32::MAX`: polled): a device-tree node the kernel found
+/// (the K1's `spacemit,k1-sdhci`, in tree order).
+pub fn mmc_bind_slot(slot: MmcSlot, base: usize, line: u32) {
+    SLOT_LINE[slot as usize].store(line, Ordering::Release);
+    SLOT_BASE[slot as usize].store(base, Ordering::Release);
 }
 
-/// Point this driver at a mapped SDHCI BAR (`mmc-pci`, QEMU only) whose INTx
+/// Point both slots at a mapped SDHCI BAR (`mmc-pci`, QEMU only) whose INTx
 /// arrives on interrupt-controller source `line`.
-#[cfg(not(feature = "spacemit"))]
 pub fn mmc_bind_pci_bar(base: usize, line: u32) {
-    PCI_LINE.store(line, Ordering::Release);
-    PCI_BAR.store(base, Ordering::Release);
+    mmc_bind_slot(MmcSlot::Emmc, base, line);
+    mmc_bind_slot(MmcSlot::Sd, base, line);
 }
 
-/// The interrupt-controller source of `slot`'s SDHCI block. K1: the sources
-/// of `sdhci0` and `emmc` (`k1.dtsi`: 99, 101), which `MMC0_BASE` /
-/// `MMC1_BASE` name.
-#[cfg(feature = "spacemit")]
 fn board_irq_line(slot: MmcSlot) -> Option<u32> {
-    Some(match slot { MmcSlot::Emmc => 99, MmcSlot::Sd => 101 })
-}
-
-#[cfg(not(feature = "spacemit"))]
-fn board_irq_line(_slot: MmcSlot) -> Option<u32> {
-    Some(PCI_LINE.load(Ordering::Acquire)).filter(|&l| l != u32::MAX)
+    Some(SLOT_LINE[slot as usize].load(Ordering::Acquire)).filter(|&l| l != u32::MAX)
 }
 
 /// The line `slot` can complete requests on, once its card is initialised:

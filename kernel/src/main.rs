@@ -613,8 +613,8 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     #[cfg(target_arch = "riscv64")]
     if azos_irq::irqchip::is_aia() {
         kprintln!("[IRQ] AIA identity {} (uart) delivered {} time(s)",
-            azos_drv_sys::uart::UART_IRQ,
-            azos_irq::irqchip::delivered(azos_drv_sys::uart::UART_IRQ));
+            azos_drv_sys::uart::console_irq(),
+            azos_irq::irqchip::delivered(azos_drv_sys::uart::console_irq()));
     }
     // aarch64 twin: PL011 RX interrupts taken since `boot_hooks::console_irq` wired
     // the line (nonzero only when the console received input). The INTID

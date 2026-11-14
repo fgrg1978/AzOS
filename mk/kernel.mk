@@ -196,11 +196,8 @@ $(K1_KCONFIG): config/defconfigs/robot-sbc-riscv64+k1.config \
 	KCONFIG_CONFIG=$@ $(PYTHON) -m olddefconfig
 	@grep -q '^CONFIG_BOARD_K1=y$$' $@ || { echo "[K1] $@ lost CONFIG_BOARD_K1"; exit 1; }
 
-# Build kernel for K1 (RV64GCVB + native RVV 1.0, VLEN=256).
-# The k1 feature automatically enables RVV code paths (kernel/Cargo.toml
-# `k1 = ["rvv", ...]`); tools/build/kconfig_to_cargo.py additionally emits `rvv`
-# explicitly for CONFIG_BOARD_K1, which is redundant with that feature edge,
-# not in conflict with it.
+# Build kernel for K1 (RV64GCVB + native RVV 1.0, VLEN=256). Its RV64GCV level
+# (BOARD_K1's default) makes RV_V require, and HAS_RVV emits `rvv`.
 k1: $(IMAGE_HASHES_BOARD) $(K1_KCONFIG) $(OUT_BUILD)/disk-board-k1.img
 	$(call require_board_key,K1)
 	$(call require_prod_key,K1)

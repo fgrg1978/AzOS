@@ -112,28 +112,6 @@ fn u8_to_fmt(v: u8) -> PixFmt {
     match v { 1 => PixFmt::Rgb565, _ => PixFmt::Gray8 }
 }
 
-// ── Platform register bases (real hardware — stubs for now) ──────────────────
-
-#[cfg(feature = "starfive")]
-#[allow(dead_code)]
-mod hw {
-    /// JH7110 ISP base address.
-    pub const ISP_BASE: usize = 0x1944_0000;
-    /// JH7110 MIPI CSI-2 receiver base.
-    pub const CSI_RX_BASE: usize = 0x1940_0000;
-    /// JH7110 ISP clock control register.
-    pub const CLK_ISP_BASE: usize = 0x1302_0000;
-}
-
-#[cfg(feature = "spacemit")]
-#[allow(dead_code)]
-mod hw {
-    /// SpacemiT K1 ISP base address (approximate — from datasheet).
-    pub const ISP_BASE: usize = 0xD420_0000;
-    /// SpacemiT MIPI CSI-2 receiver base.
-    pub const CSI_RX_BASE: usize = 0xD421_0000;
-}
-
 // ── Camera power control (Phase T) ──────────────────────────────────────────
 
 /// Power on the camera via GPIO MOSFET.
@@ -177,25 +155,11 @@ pub fn csi_init(width: u16, height: u16, fmt: PixFmt) {
     // Configure GPIO for camera power MOSFET
     azos_drv_gpio::gpio::gpio_set_direction(CAMERA_POWER_GPIO, azos_drv_gpio::gpio::GpioDir::Output);
 
-    // Platform-specific init
-    #[cfg(feature = "starfive")]
-    {
-        // JH7110 ISP init sequence:
-        // 1. Enable ISP clock domain (CLK_ISP_BASE)
-        // 2. Configure MIPI CSI-2 receiver (2-lane, 800 Mbps)
-        // 3. Set ISP input format (RAW8 Bayer for RPi Camera v2)
-        // 4. Configure ISP output (grayscale debayer)
-        // 5. Set DMA buffer addresses for frame capture
-        // 6. Probe camera sensor via I2C (IMX219 at 0x10)
-        //
-        // Actual register programming requires VF2 hardware testing.
-        // For now: camera captures work via the simulation path.
-        azos_drv_sys::kprintln!("[CSI] VF2 JH7110 ISP init (base=0x{:08X})", hw::ISP_BASE);
-    }
-    #[cfg(feature = "spacemit")]
-    {
-        azos_drv_sys::kprintln!("[CSI] K1 SpacemiT ISP init (base=0x{:08X})", hw::ISP_BASE);
-    }
+    // The SoC's ISP and MIPI CSI-2 receiver (the JH7110's, the K1's) are not
+    // driven: their register programming needs a board. Captures run the
+    // simulation path.
+    #[cfg(any(feature = "starfive", feature = "spacemit"))]
+    azos_drv_sys::kprintln!("[CSI] SoC ISP not driven: captures come from the simulation");
 
     // Power on camera by default at init
     csi_power_on();
@@ -396,12 +360,7 @@ pub fn csi_info() {
     azos_drv_sys::kconsoleln!("[CSI] {}x{} {} ({} bytes/frame)", w, h, fmt_name, frame_bytes);
     azos_drv_sys::kconsoleln!("[CSI] Power: {}, Frames: {}", if powered { "ON" } else { "OFF" }, frames);
 
-    #[cfg(feature = "starfive")]
-    azos_drv_sys::kconsoleln!("[CSI] Hardware: JH7110 ISP");
-    #[cfg(feature = "spacemit")]
-    azos_drv_sys::kconsoleln!("[CSI] Hardware: SpacemiT ISP");
-    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-    azos_drv_sys::kconsoleln!("[CSI] Hardware: QEMU simulated");
+    azos_drv_sys::kconsoleln!("[CSI] Hardware: simulated");
 }
 
 // ── Minimal JPEG encoder (grayscale baseline) ───────────────────────────────

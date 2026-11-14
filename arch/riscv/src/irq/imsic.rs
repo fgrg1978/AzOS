@@ -27,7 +27,7 @@
 //!
 //! Identity numbering: wired sources routed through the APLIC use their
 //! APLIC source number as identity (`irqchip::wire_aia_source`), so a
-//! wired line keeps the number the PLIC used for it (`UART_IRQ` = 10).
+//! wired line keeps the number the PLIC used for it (the QEMU console's 10).
 //! MSI-X vectors get identities above the APLIC's source range
 //! (`irqchip::alloc_msi_ids`).
 

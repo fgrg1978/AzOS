@@ -180,7 +180,7 @@ const MAX_VEC_TASKS: usize = 64;
 
 /// Largest `vlenb` (bytes per vector register — CSR 0xC22) this build's
 /// `VecState` is sized for. 256-bit VLEN ÷ 8 = 32 B/register: the SpacemiT
-/// K1 (X60), the one board that composes `rvv` (`k1 = ["rvv", ...]`) and
+/// K1 (X60), the one board whose level (RV64GCV) turns `rvv` on, and
 /// therefore the board this bound actually has to cover. QEMU's own `rvv`
 /// scenario uses VLEN=128 (vlenb=16), comfortably under this. Bump this (and
 /// re-measure the `.bss` cost on `VEC_STATES` below) before enabling `rvv`

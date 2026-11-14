@@ -216,7 +216,7 @@ fn dump_sched_counters() {
 /// ([`kernel_line_bottom_half`]); one body for both. `true` when a task was
 /// made ready (the interrupt path then raises the reschedule flag).
 fn kernel_line(irq: u32) -> bool {
-    if irq == azos_drv_sys::uart::UART_IRQ {
+    if irq == azos_drv_sys::uart::console_irq() {
         // A reader parked on console input (the user shell's
         // `LOG_CONSOLE_WAIT`, the recovery console's `readline`) is woken.
         Kernel::console_rx().1

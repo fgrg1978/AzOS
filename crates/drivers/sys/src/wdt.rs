@@ -501,7 +501,7 @@ pub fn wdt_has_hardware() -> bool {
 #[cfg(feature = "starfive")]
 fn hw_wdt_init(timeout_ms: u32) {
     let Some(base) = WINDOW.base() else { return };
-    let count = wdt_count_for_ms(timeout_ms, azos_drv_base::platform::hw::WDT_CLK_HZ);
+    let count = wdt_count_for_ms(timeout_ms, azos_limits::WDT_JH7110_CLK_HZ as u64);
     LAST_TIMEOUT_MS.store(timeout_ms, Ordering::Relaxed);
 
     wdt_unlock(base);
@@ -522,7 +522,7 @@ fn hw_wdt_kick() {
     // The timer interrupt calls this: an unbound window (no node) is a plain
     // return, never an address.
     let Some(base) = WINDOW.base() else { return };
-    let count = wdt_count_for_ms(LAST_TIMEOUT_MS.load(Ordering::Relaxed), azos_drv_base::platform::hw::WDT_CLK_HZ);
+    let count = wdt_count_for_ms(LAST_TIMEOUT_MS.load(Ordering::Relaxed), azos_limits::WDT_JH7110_CLK_HZ as u64);
     wdt_unlock(base);
     // INTCLR also reloads the down-counter on this variant (starfive-wdt.c's
     // `starfive_wdt_keepalive`: unlock, int_clr, set_reload_count, lock).

@@ -13,7 +13,7 @@
 # controller; the node's resources are that framework's own, so the bus does
 # not ask for them again (`NO_RESOURCES` in kernel/src/boot/hwbus.rs).
 
-gpio             dt:starfive,jh7110-sys-pinctrl   boot   if=BOARD_VF2
+gpio             dt:starfive,jh7110-sys-pinctrl   boot   if=SOC_STARFIVE
 
 # SpacemiT K1 GPIO (`gpio: gpio@d4019000`, compatible "spacemit,k1-gpio"): four
 # banks of 32 pins behind set/clear registers (crates/drivers/gpio/src/
@@ -21,7 +21,7 @@ gpio             dt:starfive,jh7110-sys-pinctrl   boot   if=BOARD_VF2
 # Unlike the JH7110 it is a node of its own (the pad controller is
 # `pinctrl@d401e000`), so the bus gives it its clock and reset itself.
 
-gpio             dt:spacemit,k1-gpio   boot   if=BOARD_K1
+gpio             dt:spacemit,k1-gpio   boot   if=SOC_SPACEMIT
 
 # The soft expander of development kernels (Kconfig GPIO_SOFT_EXPANDER,
 # crates/drivers/gpio/src/expander.rs): a device the kernel adds to the bus

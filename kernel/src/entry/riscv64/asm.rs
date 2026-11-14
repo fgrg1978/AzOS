@@ -105,7 +105,7 @@ global_asm!(
     // same K-C23 fence+sb release tail as the scalar switch, so it needs the
     // same offset. It used to take only `task_satp_off` — and the scheduler
     // paid for that with twelve `cfg` sites that compiled the K-C24
-    // double-dispatch protection out of every rvv build, `k1` included.
+    // double-dispatch protection out of every rvv build, the K1's included.
     context_saving_off = const core::mem::offset_of!(azos_sched::task::Task, context_saving),
     // TID for rvv_ctx_save/rvv_ctx_restore's VEC_STATES[] index — read here
     // via offset_of! and loaded in the .S at each call site, replacing a

@@ -111,6 +111,23 @@ config SOC_SPACEMIT
       switch: an image may carry it with SOC_STARFIVE. n: none of that code
       is in the image.
 
+config PLIC_MAX_SOURCES
+    int "riscv64: PLIC interrupt sources the kernel tracks"
+    depends on ARCH_RISCV64
+    range 32 1024
+    default 256 if SOC_SPACEMIT
+    default 128
+    help
+      The size of the PLIC tables of arch/riscv/src/irq/plic.rs and of the
+      ring-3 line tables (crates/drivers/irqchip/src/user_irq.rs): sources
+      1 to this number less one can be enabled, claimed and handed to ring 3.
+      Which of them exist is probed at boot (a source whose priority
+      register reads back 0 is not implemented). The window and every
+      hart's context come from the device tree; the count of sources a
+      controller has (`riscv,ndev`: 95 on QEMU virt, 136 on the JH7110, 159
+      on the K1) is a ceiling no table can be sized from at run time.
+      Costs a bit per source per table.
+
 config FW_DEVICE_TREE
     # cargo-feature: fw-device-tree
     def_bool !ARCH_X86_64
@@ -158,6 +175,21 @@ config TIMER_FREQ
 # ---------------------------------------------------------------------------
 # RAM base and size
 # ---------------------------------------------------------------------------
+config RISCV_DRAM_BASE
+    hex "riscv64: physical start of RAM (the kernel links 2 MiB above it)"
+    depends on ARCH_RISCV64
+    default 0x40000000 if BOARD_VF2
+    default 0x0 if BOARD_K1
+    default 0x80000000
+    help
+      Where the board's RAM starts: the kernel image is linked at this plus
+      2 MiB (OpenSBI's reservation; arch/riscv/boot/linker.ld, the Image
+      header's text_offset), and the boot falls back to it when the device
+      tree has no /memory node. The device tree says where RAM is, but only
+      once the image runs; the link address is fixed before. QEMU virt and
+      the K1/VF2 boards differ (0x80000000, 0x0, 0x40000000), so an image
+      runs on the boards that share this value.
+
 config RAM_SIZE
     int "RAM size (MiB)"
     default 1024 if ARCH_X86_64

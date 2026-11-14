@@ -1088,12 +1088,14 @@ pub mod board {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-    const BASE: usize = azos_drv_base::platform::hw::ETH0_BASE;
+    /// The `gmac0` window the device tree's node gives ([`init`]).
+    static BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
     /// The `gmac0` window.
     fn registers() -> Window {
-        // SAFETY: the board maps `[BASE, BASE + reg::WINDOW)` (board_map.rs).
-        unsafe { Window::new(BASE) }
+        // SAFETY: the kernel mapped `[BASE, BASE + reg::WINDOW)` before
+        // `init` stored it; nothing calls this before `READY`.
+        unsafe { Window::new(BASE.load(Ordering::Relaxed)) }
     }
 
     use azos_drv_sys::timebase::Timebase as Clock;
@@ -1114,20 +1116,22 @@ pub mod board {
     /// by the next drain: no printing in an interrupt).
     static FATAL: AtomicBool = AtomicBool::new(false);
 
-    /// Bring `gmac0` up. The clocks and resets must already run (see the
+    /// Bring up the MAC at `base` (its node's window, mapped for at least
+    /// `reg::WINDOW`). The clocks and resets must already run (see the
     /// module doc); a window that is not a dwmac core is refused.
-    pub fn init(cfg: Config) -> Result<(), Error> {
+    pub fn init(base: usize, cfg: Config) -> Result<(), Error> {
         let mut st = STATE.lock();
         if st.is_some() {
             return Ok(());
         }
-        let dev = Dwmac::init(registers(), Clock, Dma::mmio(BASE), cfg, MEM.0.get())?;
+        BASE.store(base, Ordering::Relaxed);
+        let dev = Dwmac::init(registers(), Clock, Dma::mmio(base), cfg, MEM.0.get())?;
         let (mac, link) = (dev.mac(), dev.link());
         *st = Some(dev);
         READY.store(true, Ordering::Release);
         azos_drv_sys::kprintln!(
             "[ETH] dwmac gmac0 @ {:#x}: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, link {}",
-            BASE, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], link_str(link)
+            base, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], link_str(link)
         );
         Ok(())
     }

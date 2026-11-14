@@ -24,6 +24,6 @@ nvme             pciclass:010802:ffffff   if=DRV_NVME
 # probe refuses a `non-removable` node (the eMMC needs an init sequence this
 # driver does not have). `boot`: the controller is the boot disk, brought up
 # before the filesystem is mounted.
-dw-mshc          dt:starfive,jh7110-mmc   boot   if=BOARD_VF2
+dw-mshc          dt:starfive,jh7110-mmc   boot   if=SOC_STARFIVE
 # AHCI SATA host: class 01, sub class 06, programming interface 01.
 ahci             pciclass:010601:ffffff   if=DRV_AHCI

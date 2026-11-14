@@ -7,7 +7,7 @@
 # JH7110 temperature sensor (`sfctemp@120e0000`). `boot`: the thermal
 # framework reads it from the kernel; ring 3 is never handed the window.
 
-sfctemp          dt:starfive,jh7110-temp   boot   if=BOARD_VF2   if=THERMAL
+sfctemp          dt:starfive,jh7110-temp   boot   if=SOC_STARFIVE   if=THERMAL
 
 # SpacemiT K1 temperature sensor block (`thermal@d4018000`, five channels).
 # `boot`: the thermal framework reads it from the kernel; ring 3 is never

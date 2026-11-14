@@ -584,12 +584,6 @@ mod k1 {
 
     // The channels this module drives are the contiguous block's.
     const _: () = assert!(PWM_MAX_CHANNELS <= pwm_k1::BLOCK_CHANNELS, "PWM_MAX_CHANNELS exceeds pwm0..pwm7");
-    // The K1 block of `platform::hw` and the core agree on where the block is.
-    const _: () = assert!(
-        azos_drv_base::platform::hw::PWM_BASE == pwm_k1::PWM0_BASE
-            && azos_drv_base::platform::hw::PWM_STRIDE == pwm_k1::PWM_STRIDE,
-        "platform::hw::PWM_BASE/PWM_STRIDE and pwm_k1::PWM0_BASE/PWM_STRIDE name different windows"
-    );
     // The domain the capability layer gates against is the independent one.
     const _: () = assert!(
         !crate::pwm_domain::PWM_DOMAIN.shared_control

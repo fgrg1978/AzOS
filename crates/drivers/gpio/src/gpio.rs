@@ -811,11 +811,6 @@ mod k1 {
 
     // The kernel's pin space must fit in the controller's.
     const _: () = assert!(GPIO_MAX_PINS as u32 <= PINS, "GPIO_MAX_PINS exceeds the pins of the K1 controller");
-    // The window the board map and the device tree agree on.
-    const _: () = assert!(
-        azos_drv_base::platform::hw::GPIO_BASE == 0xD401_9000,
-        "the K1 GPIO window moved: re-check gpio_k1.rs's bank offsets against the new node"
-    );
 
     /// The `spacemit,k1-gpio` window, attached when the hardware bus binds
     /// the node (`gpio_attach`). Unbound: no GPIO, every entry point answers

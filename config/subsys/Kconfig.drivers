@@ -98,6 +98,49 @@ choice HWBUS_AUTOBIND
 
 endchoice
 
+config WDT_JH7110_CLK_HZ
+    int "JH7110 watchdog: rate of its core clock (Hz)"
+    depends on SOC_STARFIVE
+    range 1000000 100000000
+    default 24000000
+    help
+      The rate the StarFive watchdog's counter runs at
+      (crates/drivers/sys/src/wdt.rs: the timeout in ticks is this times
+      the seconds). The device tree names the clock (`wdt_core`, gated off
+      the 24 MHz oscillator on the JH7110) but not its rate; the clock tree
+      that would give it (SOC_JH7110) is not read for it yet.
+
+config UART_BRIDGE_BASE
+    hex "UART bridge: window of the UART wired to the companion's ESP32 (0: none)"
+    depends on SOC_STARFIVE
+    default 0x10010000 if BOARD_VF2
+    default 0x0
+    help
+      The register window of the DesignWare UART the ESP32-C3 WiFi relay
+      hangs off (crates/drivers/bus/src/uart_bridge.rs): the device tree
+      lists every UART of the SoC but not which one the board wires to the
+      bridge. The kernel takes the enabled `snps,dw-apb-uart` node at this
+      address and maps its window; with no such node, or 0, there is no
+      bridge and the companion link runs over TCP alone. The VisionFive 2
+      robot wiring is UART1 (`serial@10010000`).
+
+config UART_CONSOLE_DIVISOR
+    int "Console: 16550 baud-rate divisor the boot programs (0: keep the firmware's)"
+    depends on ARCH_RISCV64
+    range 0 255
+    default 13 if BOARD_VF2
+    default 0 if BOARD_K1
+    default 3
+    help
+      The divisor latch value crates/drivers/sys/src/uart.rs writes when it
+      brings up the riscv64 console 16550 (the device tree's
+      `/chosen/stdout-path` UART). The device tree gives the UART's input
+      clock only through the clock tree, so the divisor is the board's:
+      13 on the VisionFive 2 (24 MHz, 115200 baud), 3 on QEMU (ignored by
+      its model). 0 leaves the divisor and the line settings the firmware
+      programmed (U-Boot and OpenSBI print on the same UART): the K1's
+      default, and the right one for an image that boots several boards.
+
 config UART_16550_TX_FIFO_DEPTH
     int "Console: 16550 transmit FIFO depth (bytes per THR-empty)"
     range 1 256
