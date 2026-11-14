@@ -133,7 +133,7 @@ pub const fn aqa(sq_entries: u32, cq_entries: u32) -> u32 {
 /// the SQ tail doorbell (`cq == false`) or the CQ head doorbell. Section
 /// 3.1.10: `0x1000 + (2 * qid + cq) * (4 << CAP.DSTRD)`.
 pub const fn doorbell_offset(qid: u16, cq: bool, dstrd: u32) -> usize {
-    let stride = if cfg!(feature = "canary-doorbell") { 4 } else { 4usize << dstrd };
+    let stride = 4usize << dstrd;
     DOORBELL_BASE + (2 * qid as usize + cq as usize) * stride
 }
 
@@ -145,10 +145,6 @@ pub const fn ring_next(i: u16, depth: u16) -> u16 {
 /// A submission queue is full when advancing the tail would make it equal to
 /// the head (one slot is always left empty, so full and empty differ).
 pub const fn sq_full(head: u16, tail: u16, depth: u16) -> bool {
-    if cfg!(feature = "canary-full") {
-        // Full and empty confused: an empty queue reads full.
-        return tail == head;
-    }
     ring_next(tail, depth) == head
 }
 
@@ -174,7 +170,7 @@ impl CqCursor {
     /// Step past one consumed entry.
     pub fn advance(&mut self, depth: u16) {
         self.head = ring_next(self.head, depth);
-        if self.head == 0 && !cfg!(feature = "canary-phase") {
+        if self.head == 0 {
             self.phase = !self.phase;
         }
     }
@@ -369,7 +365,7 @@ pub const fn read_write(cid: u16, nsid: u32, write: bool, slba: u64, count: u32,
     s.0[10] = slba as u32;
     s.0[11] = (slba >> 32) as u32;
     // CDW12[15:0]: number of logical blocks, 0-based.
-    s.0[12] = if cfg!(feature = "canary-nlb") { count } else { count - 1 } & 0xffff;
+    s.0[12] = (count - 1) & 0xffff;
     s
 }
 

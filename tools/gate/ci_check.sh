@@ -14043,6 +14043,11 @@ host_job mutant_row "pipe: split atomic canary" bytepipe-split-atomic
 host_job mutant_row "pipe: blocking O_NONBLOCK canary" bytepipe-block-nonblock
 host_job mutant_row "pipe: blocking O_NONBLOCK write canary" bytepipe-block-nonblock-write
 host_job mutant_row "pipe: no lock recovery canary" bytepipe-no-lock-recovery
+# NVMe (azos_nvme): each mutant puts one queue or command encoding bug back.
+host_job mutant_row "nvme: doorbell stride canary" nvme-doorbell-stride
+host_job mutant_row "nvme: full as empty canary" nvme-full-empty
+host_job mutant_row "nvme: phase flip canary" nvme-no-phase-flip
+host_job mutant_row "nvme: NLB count canary" nvme-nlb-count
 # USB host (azos_usb): each canary puts one xHCI/core bug back (a 64-bit DMA
 # address handed to a 32-bit controller, a ring cycle bit, an unplug that leaves
 # the device, a DWC3 gadget port driven as a host, ...) and requires exactly its

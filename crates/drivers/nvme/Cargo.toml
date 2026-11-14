@@ -15,15 +15,8 @@ numbers, and tests/host/nvme-tests exercises it on the host.
 [dependencies]
 
 [features]
-# Gate/host canaries only. Each one puts a specific protocol bug back; the
-# host test that guards the property must go red with it on. Never enabled in
-# a shipping build.
-#
-# Doorbell stride ignored: every doorbell is computed as if CAP.DSTRD were 0.
-canary-doorbell = []
-# Completion phase tag not flipped when the head wraps.
-canary-phase = []
-# PRP2 of a 3+ page transfer points at the second DATA page, not at the list.
+# PRP2 of a 3+ page transfer points at the second DATA page, not at the list:
+# the QEMU nvme canary row (azos_block's nvme-prp-canary) boots with it.
 canary-prp = []
 # NLB (CDW12) carries the sector count instead of count-1.
 canary-nlb = []
