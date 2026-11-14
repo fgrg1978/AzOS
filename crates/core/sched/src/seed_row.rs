@@ -14,6 +14,7 @@ static ROW: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 
 /// Remember that `tid` was seeded from topology row `row` (an index into
 /// `Topology::tasks`).
+#[inline]
 pub fn record_row(tid: u32, row: usize) {
     if let Some(idx) = crate::idx_for_tid(tid) {
         ROW[idx].store((tid as u64) << 32 | (row as u64 + 1), Ordering::Release);
@@ -23,6 +24,7 @@ pub fn record_row(tid: u32, row: usize) {
 /// The seed row recorded for the process on slot `from`
 /// (its leader's) moves to slot `to`, which now holds the process's TID
 /// `tid` (an exec from a thread that was not the leader).
+#[inline]
 pub fn hand_over(from: usize, to: usize, tid: u32) {
     if from >= MAX_TASKS || to >= MAX_TASKS {
         return;
@@ -34,6 +36,7 @@ pub fn hand_over(from: usize, to: usize, tid: u32) {
 }
 
 /// The row `tid` was seeded from, if it was.
+#[inline]
 pub fn row_of(tid: u32) -> Option<usize> {
     let idx = crate::idx_for_tid(tid)?;
     let v = ROW[idx].load(Ordering::Acquire);
