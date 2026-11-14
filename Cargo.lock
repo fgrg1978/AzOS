@@ -504,6 +504,7 @@ dependencies = [
  "azos_drv_base",
  "azos_drv_input",
  "azos_drv_sys",
+ "azos_drvkit",
  "azos_irq",
  "azos_limits",
  "azos_mm",
@@ -938,6 +939,9 @@ dependencies = [
 [[package]]
 name = "azos_pci"
 version = "0.1.0"
+dependencies = [
+ "azos_drvkit",
+]
 
 [[package]]
 name = "azos_pcspk"
@@ -1245,6 +1249,7 @@ name = "azos_tpm"
 version = "0.1.0"
 dependencies = [
  "azos_devif",
+ "azos_drvkit",
 ]
 
 [[package]]
@@ -1268,6 +1273,7 @@ dependencies = [
  "azos_devif",
  "azos_dma",
  "azos_drv_api",
+ "azos_drvkit",
  "azos_idl",
  "azos_inspect",
  "azos_limits",
