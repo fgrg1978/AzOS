@@ -536,7 +536,7 @@ fn check_neon_state_is_per_task() {
     for k in 0..THREADS {
         NEON_BAD[k].store(u64::MAX, AO::Release);
         T_CTID[k].store(u32::MAX, AO::Release);
-        if sys::thread_create(neon_thread, t_stack_top(k), k as u64, T_CTID[k].as_ptr()) > 0 {
+        if t_start(neon_thread, k, k as u64) > 0 {
             made += 1;
         }
     }
@@ -686,7 +686,7 @@ fn check_sse_state_is_per_task() {
     for k in 0..THREADS {
         SSE_BAD[k].store(u64::MAX, AO::Release);
         T_CTID[k].store(u32::MAX, AO::Release);
-        if sys::thread_create(sse_thread, t_stack_top(k), k as u64, T_CTID[k].as_ptr()) > 0 {
+        if t_start(sse_thread, k, k as u64) > 0 {
             made += 1;
         }
     }
@@ -2301,6 +2301,16 @@ fn t_stack_top(i: usize) -> usize {
     unsafe { (core::ptr::addr_of_mut!(T_STACKS[i]) as usize) + 16 * 1024 }
 }
 
+/// Start `entry` on stack `i` with `arg` and the clear word `T_CTID[i]`. Its
+/// handle is closed at once (the thread runs on): the handle's word, or the
+/// failure's status as a negative word.
+fn t_start(entry: sys::ThreadEntry, i: usize, arg: u64) -> isize {
+    match sys::thread::create(entry, t_stack_top(i), arg, T_CTID[i].as_ptr()) {
+        Ok(t) => t.raw() as isize,
+        Err(e) => -(e.code() as isize),
+    }
+}
+
 /// Clear-tid words (a join waits for 0) and the shared state the checks read.
 static T_CTID: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static T_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -2415,7 +2425,7 @@ fn check_thread_storm() {
         let t1 = sys::vdso_uptime_ms();
         seen[0][3] = (t1 - t0) as isize;
         T_CTID[2].store(u32::MAX, AO::Release);
-        let t = sys::thread_create(t_exit_now, t_stack_top(2), 0, T_CTID[2].as_ptr());
+        let t = t_start(t_exit_now, 2, 0);
         let j = t > 0 && t_join(2);
         if j { joined += 1; }
         let t2 = sys::vdso_uptime_ms();
@@ -2483,9 +2493,9 @@ fn check_threads() {
     let mut tids = [0isize; 2];
     for i in 0..2 {
         T_CTID[i].store(u32::MAX, AO::Release);
-        tids[i] = sys::thread_create(t_contend, t_stack_top(i), 0, T_CTID[i].as_ptr());
+        tids[i] = t_start(t_contend, i, 0);
     }
-    expect_true(b"threads: create two threads", tids[0] > 0 && tids[1] > 0 && tids[0] != tids[1]);
+    expect_true(b"threads: create two threads", tids[0] > 0 && tids[1] > 0);
     for _ in 0..T_ITERS {
         t_lock();
         unsafe { T_PLAIN = core::ptr::read_volatile(core::ptr::addr_of!(T_PLAIN)) + 1 };
@@ -2506,7 +2516,7 @@ fn check_threads() {
     T_WAKE_WORD.store(0, AO::Release);
     T_WAKE_RC.store(u64::MAX, AO::Release);
     T_CTID[0].store(u32::MAX, AO::Release);
-    let t = sys::thread_create(t_waiter, t_stack_top(0), 0, T_CTID[0].as_ptr());
+    let t = t_start(t_waiter, 0, 0);
     // No sleep stands in for "the waiter is parked". It used to be
     // `sleep(50)`, then a store of 1 and one wake: a waiter that first ran
     // after that read 1, answered Again, and the wake found nobody (4 boots
@@ -2547,7 +2557,9 @@ fn check_threads() {
     T_GATE.store(0, AO::Relaxed);
     T_TID.store(0, AO::Relaxed);
     T_CTID[2].store(u32::MAX, AO::Release);
-    let t = sys::thread_create(t_tables, t_stack_top(2), 0, T_CTID[2].as_ptr());
+    let mut before = [(0u32, 0u32, 0u8); 64];
+    let nb = task_rows(&mut before).unwrap_or(0).min(before.len());
+    let t = t_start(t_tables, 2, 0);
     expect_true(b"threads: create a thread that uses the tables", t > 0);
     let mut deadline = Deadline::in_ms(20_000);
     while T_TID.load(AO::Acquire) == 0 && !deadline.expired() {
@@ -2559,10 +2571,12 @@ fn check_threads() {
     let mut b = [0u8; 1];
     expect_true(b"threads: the creator reads through the thread's handle",
                 opened != 0 && opened != u32::MAX && sys::read(opened as u64, &mut b) == 1);
-    // 4. The task list shows the thread under its process.
+    // 4. The task list shows the thread: a task nobody is the parent of
+    // (a thread is nobody's child) that was not there before it was made.
     let mut rows = [(0u32, 0u32, 0u8); 64];
     let n = task_rows(&mut rows).unwrap_or(0).min(rows.len());
-    expect_true(b"threads: the task list shows the thread", rows[..n].iter().any(|r| r.0 == t.max(0) as u32));
+    let new_thread = |r: &(u32, u32, u8)| r.1 == 0 && !before[..nb].iter().any(|b| b.0 == r.0);
+    expect_true(b"threads: the task list shows the thread", t > 0 && rows[..n].iter().any(new_thread));
     T_GATE.store(1, AO::Release);
     let _ = sys::futex_wake(&T_GATE, 1);
     expect_true(b"threads: the table thread joined", t_join(2));
@@ -2610,7 +2624,7 @@ fn check_thread_objects() {
     const E_EAGAIN: isize = -(sys::Status::Again as isize);
     X_PORT.store(u32::MAX, AO::Release);
     T_CTID[0].store(u32::MAX, AO::Release);
-    let t = sys::thread_create(x_make_port, t_stack_top(0), 0, T_CTID[0].as_ptr());
+    let t = t_start(x_make_port, 0, 0);
     let joined = t > 0 && t_join(0);
     let port = X_PORT.load(AO::Acquire);
     let made = joined && port < u32::MAX - 1;
@@ -2626,16 +2640,67 @@ fn check_thread_objects() {
     report(b"proc objects: a port a thread made outlives the thread (poll -> EAGAIN)",
            made && rc == E_EAGAIN, rc);
     drop(held);
+    check_thread_handles();
     check_thread_pointer();
-    // A new thread receives the argument `thread_create` was given (aarch64
+    // A new thread receives the argument `thread::create` was given (aarch64
     // used to start every thread with its registers zeroed, so it read 0;
     // canary `thread-regs-canary`).
     X_ARG.store(0, AO::Release);
     T_CTID[0].store(u32::MAX, AO::Release);
-    let t = sys::thread_create(x_arg, t_stack_top(0), 0x77, T_CTID[0].as_ptr());
+    let t = t_start(x_arg, 0, 0x77);
     let joined = t > 0 && t_join(0);
     let got = X_ARG.load(AO::Acquire) as i64 as isize;
     report(b"args: a new thread receives its argument (0x77)", joined && got == 0x77, got);
+}
+
+/// What [`x_park`] waits on before it exits.
+static X_GATE: AtomicU32 = AtomicU32::new(0);
+
+/// A thread that waits until [`X_GATE`] is set, then exits.
+extern "C" fn x_park(_z: u64, _stack: u64, _arg: u64) -> ! {
+    while X_GATE.load(AO::Acquire) == 0 {
+        let _ = sys::futex_wait(&X_GATE, 0, 0);
+    }
+    sys::thread_exit(0)
+}
+
+/// A thread is named by the handle its create gave and by nothing else.
+/// `SYS_IPC_REPLY_DELEGATE` takes the handle: with a call handle that names
+/// no call it answers the call's own refusal (`NotOwner`), past the handle.
+/// The process id (`getpid`, the native `self_id`) is `CapStale` there, and
+/// so is the handle once closed, while the thread still runs.
+///
+/// Canaries (gate rows): `delegate-by-tid-canary` takes a word naming a
+/// thread of the process by its task id, so the process id line fails;
+/// `thread-cap-close-keeps-canary` leaves the closed slot, so the last fails.
+fn check_thread_handles() {
+    const NO_CALL: u64 = 1 << 63;
+    let rc = |r: Result<(), sys::call_error::IpcError>| r.map_or_else(|e| -(e.code() as isize), |()| 0);
+    X_GATE.store(0, AO::Release);
+    T_CTID[0].store(u32::MAX, AO::Release);
+    let t = sys::thread::create(x_park, t_stack_top(0), 0, T_CTID[0].as_ptr());
+    let ty = t.as_ref().map_or(0, |h| sys::cap_info(h.raw()).map_or(0, |i| i.ty));
+    report(b"thread handle: a create gives a Thread handle", ty == sys::ty::THREAD.raw(), ty as isize);
+    let held = t.as_ref().map_or(-1, |h| rc(sys::ipc::reply_delegate(NO_CALL, h.as_ref())));
+    report(b"thread handle: the delegate takes it", held == -(sys::Status::NotOwner as isize), held);
+    // The process id `check_threads` saw a thread read (its `getpid`).
+    let by_pid = match T_TID.load(AO::Acquire) {
+        0 => -1,
+        // SAFETY: not zero: a word no `Cap` holds, checked by the kernel like any other.
+        p => rc(sys::ipc::reply_delegate(NO_CALL, unsafe { sys::CapRef::<sys::targets::Thread>::from_raw_unchecked(p) })),
+    };
+    report(b"thread handle: the process id is no thread handle", by_pid == -(sys::Status::CapStale as isize), by_pid);
+    let word = t.as_ref().map_or(0, |h| h.raw());
+    drop(t);
+    let after = match word {
+        0 => -1,
+        // SAFETY: not zero: the word of the handle just closed.
+        w => rc(sys::ipc::reply_delegate(NO_CALL, unsafe { sys::CapRef::<sys::targets::Thread>::from_raw_unchecked(w) })),
+    };
+    report(b"thread handle: a closed handle is refused", after == -(sys::Status::CapStale as isize), after);
+    X_GATE.store(1, AO::Release);
+    let _ = sys::futex_wake(&X_GATE, 1);
+    let _ = t_join(0);
 }
 
 /// The thread pointer [`check_thread_pointer`]'s first thread is given: 8 is
@@ -2680,7 +2745,7 @@ fn thread_pointer() -> u64 {
 extern "C" fn x_tp_given(_z: u64, _stack: u64, _arg: u64) -> ! {
     TP_SEEN[0].store(thread_pointer(), AO::Release);
     T_CTID[2].store(u32::MAX, AO::Release);
-    if sys::thread_create(x_tp_zero, t_stack_top(2), 0, T_CTID[2].as_ptr()) > 0 {
+    if t_start(x_tp_zero, 2, 0) > 0 {
         let _ = t_join(2);
     }
     sys::thread_exit(0)
@@ -2699,8 +2764,8 @@ extern "C" fn x_tp_zero(_z: u64, _stack: u64, _arg: u64) -> ! {
 /// `thread-tls-zero-canary` (the old rule): the second line fails on riscv64.
 fn check_thread_pointer() {
     T_CTID[1].store(u32::MAX, AO::Release);
-    let t = sys::thread_create_with_tls(x_tp_given, t_stack_top(1), 0, T_CTID[1].as_ptr(), TP_A);
-    let joined = t > 0 && t_join(1);
+    let t = sys::thread::create_with_tls(x_tp_given, t_stack_top(1), 0, T_CTID[1].as_ptr(), TP_A);
+    let joined = t.is_ok() && t_join(1);
     let (a, b) = (TP_SEEN[0].load(AO::Acquire), TP_SEEN[1].load(AO::Acquire));
     report(b"tls: a thread made with tls = 8 starts with 8", joined && a == TP_A, a as i64 as isize);
     report(b"tls: a thread made with tls = 0 starts with 0, not its creator's", joined && b == 0, b as i64 as isize);

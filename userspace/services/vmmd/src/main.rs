@@ -860,7 +860,7 @@ fn main() -> ! {
     // The control plane: the service thread takes the calls of `endpoint.vmctl`.
     // SAFETY: the stack is the service thread's alone, its top is 16-aligned.
     let top = unsafe { CTL_STACK.get() as *mut CtlStack as usize + core::mem::size_of::<CtlStack>() };
-    if sys::thread_create(service, top, 0, core::ptr::null_mut()) < 0 {
+    if sys::thread::create(service, top, 0, core::ptr::null_mut()).is_err() {
         log(b"[vmmd] no thread for the control plane: VmCtl is not served\n");
     }
 

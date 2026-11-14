@@ -423,7 +423,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
     });
     azos_rpc::chan::wipe(&mut sk);
     let top = LINK_STACK.0.get() as usize + 16 * 1024;
-    if sys::thread_create(link_thread, top, 0, core::ptr::null_mut()) < 0 {
+    if sys::thread::create(link_thread, top, 0, core::ptr::null_mut()).is_err() {
         put(b"[rpcsrv] cannot start the link thread\n");
         sys::exit(2);
     }

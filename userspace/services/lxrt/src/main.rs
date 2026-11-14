@@ -218,7 +218,10 @@ impl Native for Sys {
         let at = (newsp - size) & !15;
         // SAFETY: the new thread's stack, which nothing runs on yet.
         unsafe { core::ptr::write(at as *mut ThreadStart, ThreadStart { frame: *start, settid }) };
-        sys::thread_create_with_tls(lxrt_thread_start, at as usize, at, clear_tid as *mut u32, tls) as i64
+        match sys::thread::create_with_tls(lxrt_thread_start, at as usize, at, clear_tid as *mut u32, tls) {
+            Ok(t) => i64::from(t.into_raw()),
+            Err(e) => -i64::from(e.code()),
+        }
     }
     fn thread_exit(&self, code: i32) -> ! {
         sys::thread_exit(code)

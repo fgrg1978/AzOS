@@ -272,10 +272,7 @@ mod first_thread {
     };
 
     use super::{main, relibc_start_v1};
-    use crate::platform::{
-        sys::{errno_of, Sys},
-        Pal,
-    };
+    use crate::platform::{sys::Sys, Pal};
     use crate::header::sys_mman::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 
     /// Set once a thread with an FS base runs `relibc_start_v1` (the second pass).
@@ -320,9 +317,7 @@ mod first_thread {
         };
         let Ok(base) = stack else { azos_libsys::exit(127) };
         let top = (base as usize + MAIN_STACK_BYTES) & !15;
-        let rc = azos_libsys::thread_create_with_tls(second_pass, top, 0, ptr::null_mut(), tls_end as u64);
-        if rc < 0 {
-            let _ = errno_of(rc);
+        if azos_libsys::thread::create_with_tls(second_pass, top, 0, ptr::null_mut(), tls_end as u64).is_err() {
             azos_libsys::exit(127);
         }
         // This thread has nothing left to do; the process ends when the second one exits.

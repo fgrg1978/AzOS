@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The typed calls of `libsys` (`domain`, `time`, `sched`, `caps`, `mem`, `fs`,
+//! The typed calls of `libsys` (`domain`, `thread`, `time`, `sched`, `caps`, `mem`, `fs`,
 //! `ring`, `port`, `ipc`, `device`) over a fake kernel. The modules are pulled in as shipped; their `super::`
 //! is this module, whose trap functions record each call and answer the word
 //! the test queued, as the kernel's handler would.
@@ -44,6 +44,13 @@ pub mod sched;
 #[allow(dead_code)]
 #[path = "../../../../crates/core/libsys/src/time.rs"]
 pub mod time;
+
+#[allow(dead_code)]
+#[path = "../../../../crates/core/libsys/src/thread.rs"]
+pub mod thread;
+
+#[allow(dead_code)]
+pub type ThreadEntry = extern "C" fn(u64, u64, u64) -> !;
 
 /// One trap: the number and its six argument words.
 type Call = (u64, [u64; 6]);
@@ -1014,10 +1021,43 @@ mod rings_ports_calls {
         assert_eq!(ipc::accept_msg_poll(&mut m), Ok(None));
         assert_eq!(ipc::accept_msg_poll(&mut m), Err(IpcError::Fault));
         assert_eq!(ipc::reply_msg(5, &m), Ok(()));
-        assert_eq!(ipc::reply_delegate(5, 3), Err(IpcError::Over));
+        let worker = word::<targets::Thread>(3);
+        let worker = Cap::<targets::Thread>::from_raw(worker).expect("a Thread word");
+        assert_eq!(ipc::reply_delegate(5, worker.as_ref()), Err(IpcError::Over));
         let c = calls();
         assert_eq!(c[2].1[1], IPC_ACCEPT_F_POLL);
-        assert_eq!(c[5], (SYS_IPC_REPLY_DELEGATE, [5, 3, 0, 0, 0, 0]));
+        assert_eq!(c[5], (SYS_IPC_REPLY_DELEGATE, [5, u64::from(worker.raw()), 0, 0, 0, 0]), "the handle, not a number");
+        drop(worker);
+        assert_eq!(closed(), vec![word::<targets::Thread>(3)]);
+    }
+
+    extern "C" fn no_entry(_: u64, _: u64, _: u64) -> ! {
+        unreachable!()
+    }
+
+    /// **A thread create hands back the new thread's handle:** the word the
+    /// call answers, typed `Cap<Thread>`, closed once when dropped. A failed
+    /// create is its family's error, and holds nothing.
+    #[test]
+    fn a_thread_create_holds_the_threads_handle() {
+        use azos_abi::call_error::ThreadError;
+        let h = word::<targets::Thread>(4);
+        kernel(&[h as isize, -(Status::Again as isize), -(Status::TableFull as isize), -1]);
+        let t = thread::create(no_entry, 0x1000, 7, core::ptr::null_mut()).expect("started");
+        assert_eq!(t.raw(), h);
+        assert_eq!(thread::create(no_entry, 0x1000, 7, core::ptr::null_mut()).err(), Some(ThreadError::Again));
+        assert_eq!(
+            thread::create_with_tls(no_entry, 0x1000, 7, core::ptr::null_mut(), 0x50).err(),
+            Some(ThreadError::Cap(CapError::NoSpace))
+        );
+        assert_eq!(thread::create(no_entry, 0x1000, 7, core::ptr::null_mut()).err(), Some(ThreadError::Refused));
+        let c = calls();
+        let entry: super::ThreadEntry = no_entry;
+        assert_eq!(c[0], (SYS_THREAD_CREATE, [entry as usize as u64, 0x1000, 7, 0, 0, 0]));
+        assert_eq!(c[2].1[4], 0x50, "the thread pointer");
+        assert!(closed().is_empty());
+        drop(t);
+        assert_eq!(closed(), vec![h], "closed once");
     }
 }
 

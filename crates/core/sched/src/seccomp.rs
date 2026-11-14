@@ -358,7 +358,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ops: CONSOLE_OPS,
         ifaces: NO_IFACES,
     },
-    // The ring-3 GPIO device host: a thread (`SYS_THREAD_CREATE`) accepts and
+    // The ring-3 GPIO device host: a thread (`SYS_THREAD_CREATE`, whose handle
+    // it closes, `SYS_CAP_CLOSE`) accepts and
     // answers the `DevicePower` interface it serves on its endpoint (v2
     // accept and reply) and takes the lock it shares with the idle clock by
     // yielding; the main thread sleeps until the clock is due. `DOMAIN_UPTIME`
@@ -369,7 +370,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         image: "GPIODRV.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_SLEEP_UNTIL, SYS_INVOKE, SYS_CAP_INFO, SYS_YIELD,
-            SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_THREAD_CREATE,
+            SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_THREAD_CREATE, SYS_CAP_CLOSE,
         ],
         audit: false,
         ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_UPTIME],
@@ -616,7 +617,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             // `entropy` endpoint).
             SYS_IPC_CALL,
             // `check_threads` and the FP-state checks (THREADS).
-            SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
+            SYS_THREAD_CREATE, SYS_IPC_REPLY_DELEGATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             // `check_mmap_prot` (security).
             SYS_MO_MAP,
             // `check_tcp_accept_via_ring`: a connect and an accept on a ring.
@@ -744,15 +745,15 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // The ring-3 INA219 driver. The main thread samples, sleeping to the next
     // sample, with the v2 calls on its one `i2c` endpoint. A second thread
     // accepts and answers the `PowerMon` and `DevicePower` interfaces it serves
-    // on its own endpoints, and the two threads share one lock they take by
-    // yielding (as `BUZZDRV.ELF`).
+    // on its own endpoints (its handle is closed, `SYS_CAP_CLOSE`), and the two
+    // threads share one lock they take by yielding (as `BUZZDRV.ELF`).
     ImageProfile {
         image: "INADRV.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
             SYS_CAP_INFO,
             SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY,
-            SYS_THREAD_CREATE,
+            SYS_THREAD_CREATE, SYS_CAP_CLOSE,
         ],
         audit: false,
         ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_UPTIME],

@@ -628,12 +628,12 @@ fn main() -> ! {
         st.input = found.input;
     });
     let painter_top = PAINTER_STACK.0.get() as usize + PAINTER_STACK_BYTES;
-    if sys::thread_create(painter, painter_top, 0, core::ptr::null_mut()) < 0 {
+    if sys::thread::create(painter, painter_top, 0, core::ptr::null_mut()).is_err() {
         log(b"[compsrv] no thread for the painter\n");
         sys::exit(1);
     }
     let why_top = WHY_STACK.0.get() as usize + WHY_STACK_BYTES;
-    if sys::thread_create(why_thread, why_top, 0, core::ptr::null_mut()) < 0 {
+    if sys::thread::create(why_thread, why_top, 0, core::ptr::null_mut()).is_err() {
         log(b"[compsrv] no thread for the refusal panel\n");
         sys::exit(1);
     }

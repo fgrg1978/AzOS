@@ -23,7 +23,11 @@ impl super::bench_core::Threads for AzosAbi {
         // The native entry is called with `(0, stack, arg)`; a body that takes
         // nothing ignores them (the C ABI passes them in registers).
         let entry: sys::ThreadEntry = unsafe { core::mem::transmute(entry) };
-        sys::thread_create(entry, stack_top, 0, ctid.as_ptr()) as i64
+        // The handle is closed at once: the lane joins through `ctid`.
+        match sys::thread::create(entry, stack_top, 0, ctid.as_ptr()) {
+            Ok(_) => 1,
+            Err(e) => -i64::from(e.code()),
+        }
     }
     fn thread_exit() -> ! { sys::thread_exit(0) }
     fn futex_wait(w: &core::sync::atomic::AtomicU32, val: u32) -> i64 { sys::futex_wait(w, val, 0) as i64 }

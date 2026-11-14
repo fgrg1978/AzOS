@@ -11,7 +11,7 @@
 //! below `1 << 63`.
 
 use azos_abi::call_error::IpcError;
-use azos_abi::cap::targets::Endpoint;
+use azos_abi::cap::targets::{Endpoint, Thread};
 use azos_abi::cap::{Cap, CapRef, CapTarget};
 use azos_abi::invoke::{DOMAIN_CREATE_ENDPOINT, DOMAIN_SELF};
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_VERSION};
@@ -212,11 +212,13 @@ pub fn reply_msg(handle: u64, msg: &MsgDesc) -> Result<(), IpcError> {
     done(unsafe { syscall2(SYS_IPC_REPLY, handle, msg as *const MsgDesc as u64) })
 }
 
-/// Hand the reply warrant of call `handle` to thread `to` of this process.
-/// `PeerDied` when the caller is gone.
+/// Hand the reply warrant of call `handle` to the thread `to` names (the
+/// handle [`super::thread::create`] gave): from then on only that thread
+/// answers it. `Cap(Stale)` when the thread has ended, `PeerDied` when it
+/// ended during the move.
 #[inline(always)]
-pub fn reply_delegate(handle: u64, to: u32) -> Result<(), IpcError> {
-    done(unsafe { syscall2(SYS_IPC_REPLY_DELEGATE, handle, to as u64) })
+pub fn reply_delegate(handle: u64, to: CapRef<'_, Thread>) -> Result<(), IpcError> {
+    done(unsafe { syscall2(SYS_IPC_REPLY_DELEGATE, handle, u64::from(to.raw())) })
 }
 
 #[inline(always)]

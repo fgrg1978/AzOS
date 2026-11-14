@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::tls::Registry;
 use crate::{alloc, config, futex, mem, sys};
-use azos_abi::syscall_nr::{SYS_THREAD_CREATE, SYS_THREAD_EXIT};
+use azos_abi::syscall_nr::{SYS_CAP_CLOSE, SYS_THREAD_CREATE, SYS_THREAD_EXIT};
 
 pub use crate::tls::{Dtor, KEYS_MAX, MAX_THREADS};
 
@@ -52,9 +52,11 @@ pub fn key_set(k: usize, v: *mut u8) -> bool {
     REG.key_set(sp(), k, v)
 }
 
-/// A started thread: its stack, its exit word and the function it runs.
+/// A started thread: its stack, its exit word and the function it runs, and
+/// the handle the create gave (`Cap<Thread>`), closed when this is dropped.
 pub struct Thread {
     ctl: *mut Ctl,
+    handle: u32,
 }
 
 // SAFETY: the control block is only touched by the creator (before the
@@ -130,7 +132,7 @@ pub fn spawn(stack: usize, f: extern "C" fn(usize), arg: usize) -> Result<Thread
         mem::unmap(base, len);
         return Err(if r == 0 { -1 } else { r });
     }
-    Ok(Thread { ctl })
+    Ok(Thread { ctl, handle: r as u32 })
 }
 
 impl Thread {
@@ -153,6 +155,8 @@ impl Drop for Thread {
     /// A thread that has ended gives its stack back; one that is still
     /// running keeps it (it stands on it), which is what a detach costs.
     fn drop(&mut self) {
+        // SAFETY: a plain call; closing the handle does not stop the thread.
+        unsafe { sys::syscall6(SYS_CAP_CLOSE, u64::from(self.handle), 0, 0, 0, 0, 0) };
         // SAFETY: `ctl` is valid until freed here.
         if unsafe { (*self.ctl).ctid.load(Ordering::Acquire) } != 0 {
             return;

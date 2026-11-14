@@ -840,7 +840,7 @@ pub trait Threads {
     const AGAIN: i64;
     /// Start `entry` as a thread of this process on the stack whose 16-byte
     /// aligned top is `stack_top`. `ctid` holds a non-zero value until the
-    /// thread's exit clears it (and wakes it). Its TID, or a negative error.
+    /// thread's exit clears it (and wakes it). Positive, or a negative error.
     fn thread_spawn(entry: extern "C" fn() -> !, stack_top: usize, ctid: &'static core::sync::atomic::AtomicU32) -> i64;
     /// End the calling thread only.
     fn thread_exit() -> !;

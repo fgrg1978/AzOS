@@ -13,7 +13,7 @@
 //! * `time`: the vDSO clock and the absolute sleep.
 //! * `mem` and `alloc`: anonymous mappings with guard pages and the
 //!   hardened allocator (`azos_ualloc`'s engine, Kconfig `USER_ALLOC_*`).
-//! * `thread`: threads over `thread_create` (joined by the exit-cleared
+//! * `thread`: threads over `SYS_THREAD_CREATE` (joined by the exit-cleared
 //!   word).
 //! * [`tls`]: the thread registry and the keyed thread-local storage.
 //! * `futex`: the wait and the wake `std`'s locks are built on.

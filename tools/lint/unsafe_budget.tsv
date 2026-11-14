@@ -52,7 +52,7 @@ crates/core/recovery	5	0	0	0	0	56
 crates/core/rings	46	14	8	0	0	95
 crates/core/sched	422	160	14	3	0	67
 crates/core/seclog	0	0	0	0	1	0
-crates/core/stdrt	48	1	5	0	0	-
+crates/core/stdrt	49	1	5	0	0	-
 crates/core/sync	47	9	20	0	0	82
 crates/core/syscall	39	2	1	0	0	38
 crates/core/topology	4	0	1	0	0	1

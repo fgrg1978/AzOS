@@ -317,7 +317,7 @@ pub extern "C" fn _start() -> ! {
     }
     // The stack is the endpoint thread's alone, and its top is 16-aligned.
     let top = core::ptr::addr_of_mut!(PM_STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread_create(serve_thread, top, 0, core::ptr::null_mut()) < 0 {
+    if sys::thread::create(serve_thread, top, 0, core::ptr::null_mut()).is_err() {
         sys::println(b"[inadrv] FAILED: no thread for the endpoints");
         sys::exit(1);
     }

@@ -172,7 +172,7 @@ pub fn start() -> Link {
     unsafe { CLIENT = Some(Client { ep: ep as u32, input, output }) };
     // The stack is the helper's alone and its top is 16-aligned.
     let top = core::ptr::addr_of_mut!(STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread_create(helper, top, 0, core::ptr::null_mut()) < 0 {
+    if sys::thread::create(helper, top, 0, core::ptr::null_mut()).is_err() {
         return Link::Down;
     }
     Link::Up

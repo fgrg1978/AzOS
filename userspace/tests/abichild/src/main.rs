@@ -251,7 +251,7 @@ static SPIN: AtomicU64 = AtomicU64::new(0);
 /// process with a code the parent's check names.
 fn spawn_thread(entry: sys::ThreadEntry, i: usize) {
     let top = core::ptr::addr_of_mut!(STACKS) as usize + (i + 1) * core::mem::size_of::<Stack>();
-    if sys::thread_create(entry, top, 0, core::ptr::null_mut()) <= 0 {
+    if sys::thread::create(entry, top, 0, core::ptr::null_mut()).is_err() {
         sys::exit(3);
     }
 }

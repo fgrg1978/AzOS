@@ -107,7 +107,7 @@ pub extern "C" fn _start() -> ! {
     *SHARED.lock() = Some(State { pm: Pm::new(quota, now_ns()), gate: Gate { gated: false } });
     // The stack is the endpoint thread's alone, and its top is 16-aligned.
     let top = core::ptr::addr_of_mut!(PM_STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread_create(pm_thread, top, 0, core::ptr::null_mut()) < 0 {
+    if sys::thread::create(pm_thread, top, 0, core::ptr::null_mut()).is_err() {
         sys::println(b"[gpio_drv] no thread for DevicePower; the driver never autosuspends");
     }
     sys::println(b"[gpio_drv] serving DevicePower");

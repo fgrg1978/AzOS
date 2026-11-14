@@ -137,6 +137,8 @@ pub mod port;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod ring;
 pub mod sched;
+#[cfg(not(target_arch = "riscv32"))]
+pub mod thread;
 pub mod time;
 pub use azos_abi::call_error;
 pub use azos_abi::cap::{targets, Cap, CapPerms, CapRef, CapTarget};
@@ -167,7 +169,7 @@ use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LOOKUP, CAP_INFO_QUERY};
 use azos_abi::syscall_nr::{
     SYS_EXIT, SYS_INVOKE,
     SYS_YIELD,
-    SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
+    SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
     SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_CAP_DERIVE,
     SYS_IPC_CALL, SYS_IPC_ACCEPT,
     SYS_MO_CREATE, SYS_MO_UNMAP,
@@ -1336,33 +1338,10 @@ pub fn sleep(ms: u64) {
     unsafe { syscall2(SYS_SLEEP_UNTIL, ms.saturating_mul(1_000_000), SLEEP_RELATIVE); }
 }
 
-/// A thread's entry ([`thread_create`]): it is called with
+/// A thread's entry ([`thread::create`]): it is called with
 /// `(0, stack, arg)` and must end with [`thread_exit`] (or [`exit`], which
 /// ends the whole process).
 pub type ThreadEntry = extern "C" fn(u64, u64, u64) -> !;
-
-/// Start a thread of this process (`SYS_THREAD_CREATE`): it runs
-/// `entry(0, stack_top, arg)` on the stack whose (16-byte aligned) top is
-/// `stack_top`, sharing this process's memory, capabilities and descriptors.
-/// Its exit clears the 32-bit word at `ctid` (if not null) and wakes one
-/// [`futex_wait`]er on it: that is a join. Returns its TID, or negative
-/// (`Again` when the process already has 16 threads or 8 processes have
-/// several).
-pub fn thread_create(entry: ThreadEntry, stack_top: usize, arg: u64, ctid: *mut u32) -> isize {
-    thread_create_with_tls(entry, stack_top, arg, ctid, 0)
-}
-
-/// [`thread_create`] with the new thread's thread pointer (`tp` / `TPIDR_EL0` /
-/// the FS base; 0: it starts with 0, as [`thread_create`]'s does). It is installed before the thread's first
-/// instruction, which is the only way to give one to a thread on x86_64, where
-/// ring 3 cannot write its own FS base (`arch-x86_64/src/tls.rs`): a C library
-/// whose TLS is addressed through it (relibc) creates every thread, the first
-/// one's successor included, this way.
-pub fn thread_create_with_tls(entry: ThreadEntry, stack_top: usize, arg: u64, ctid: *mut u32, tls: u64) -> isize {
-    unsafe {
-        syscall5(SYS_THREAD_CREATE, entry as usize as u64, stack_top as u64, arg, ctid as u64, tls)
-    }
-}
 
 /// End the calling thread only (`SYS_THREAD_EXIT`). The last
 /// thread ending ends the process; [`exit`] from any thread ends it at once.
@@ -1758,7 +1737,7 @@ pub fn mprotect(addr: u64, len: u64, prot: Prot) -> isize {
 }
 
 /// Name the word the calling thread's end clears and wakes (`DOMAIN_SET_CLEAR_TID`;
-/// 0: none), as `thread_create`'s `ctid` does for a new thread.
+/// 0: none), as `thread::create`'s `ctid` does for a new thread.
 pub fn set_clear_tid(addr: u64) -> isize {
     domain_op(invoke_abi::DOMAIN_SET_CLEAR_TID, [addr, 0, 0, 0])
 }
