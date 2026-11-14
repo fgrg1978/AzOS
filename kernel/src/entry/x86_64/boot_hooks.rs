@@ -942,7 +942,7 @@ pub fn virtio_mmio_line(_slot: usize, base: usize) -> Option<u32> {
 /// for every CPU, so the context returned is 0; `None` when it would not
 /// unmask.
 pub fn kernel_line_enable(gsi: u32) -> Option<u32> {
-    azos_drv_irqchip::user_irq::mark_kernel(gsi);
+    azos_irq::user_irq::mark_kernel(gsi);
     azos_arch::irq::ioapic::set_masked(gsi, false).then_some(0)
 }
 
@@ -950,7 +950,7 @@ pub fn kernel_line_enable(gsi: u32) -> Option<u32> {
 /// kernel's.
 pub fn kernel_line_release(gsi: u32, _: u32) {
     let _ = azos_arch::irq::ioapic::set_masked(gsi, true);
-    azos_drv_irqchip::user_irq::unmark_kernel(gsi);
+    azos_irq::user_irq::unmark_kernel(gsi);
 }
 
 /// Unmask `line` (redirected by [`irqchip_init`]); `irq::device` dispatches
@@ -1032,7 +1032,7 @@ pub fn console_irq(_hart_id: usize, _fw_table: usize) {
     let p = platform();
     let (gsi, level, active_low) = p.isa_irq(4);
     if azos_arch::irq::ioapic::route(gsi, azos_arch::irq::apic::id(), level, active_low, false) {
-        azos_drv_irqchip::user_irq::mark_kernel(gsi);
+        azos_irq::user_irq::mark_kernel(gsi);
         crate::entry::x86_64::irq::COM1_GSI.store(gsi, core::sync::atomic::Ordering::Relaxed);
         azos_drv_sys::uart::enable_irq();
         kprintln!("[UART] COM1 RX interrupt on GSI {} ({}, active-{})", gsi,
@@ -1067,7 +1067,7 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
 /// The boot CPU takes ring-3 lines first; MSI/MSI-X target its LAPIC
 /// (`apic::msi`).
 pub fn irq_routing_init(hart_id: usize) {
-    azos_drv_irqchip::user_irq::set_boot_hart(hart_id as u32);
+    azos_irq::user_irq::set_boot_hart(hart_id as u32);
     if let Some((addr, _)) = azos_arch::irq::apic::msi(hart_id, azos_arch::irq::apic::IRQ_VECTOR_BASE) {
         kprintln!("[IRQ] MSI address for CPU {}: {:#x}", hart_id, addr);
     }

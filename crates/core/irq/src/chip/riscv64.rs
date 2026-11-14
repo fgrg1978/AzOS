@@ -11,7 +11,7 @@ impl Plic {
     pub const NEW: Self = Self;
 }
 
-impl azos_irq::IrqChip for Plic {
+impl crate::IrqChip for Plic {
     #[inline(always)]
     fn claim(&self, cpu: u32) -> Option<u32> {
         match irqchip::claim(cpu) {

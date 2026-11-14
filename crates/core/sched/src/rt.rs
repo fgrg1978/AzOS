@@ -1544,24 +1544,11 @@ fn unbook(idx: usize, reset_class: bool) {
 // thread of the task that bound the line, on its hard reservation (CBS). The
 // reservation is admitted like any other, so the line's cost is inside the
 // hart's booked load; what the line adds is that the reservation running out
-// stops the line. The line table masks the lines of a throttled reservation
-// and unmasks them when it is replenished; the two edges are told to it through
-// the hook below, and only for an SC that serves a line (`sc.irq != 0`), so a
-// reservation without lines pays one load at each edge.
-
-azos_common::ro_hook! {
-    /// What the overrun and replenishment edges tell the ring-3 line table
-    /// (`fn(tid, throttled)`, `azos_irq::lines::irq_sc_throttle` on this
-    /// build's controller); unset = nobody listens (host suites, a build
-    /// without the hook installed). A function address rather than a call
-    /// because the controller's implementer is above this crate.
-    static IRQ_SC_HOOK: fn(u32, bool);
-}
-
-/// Install the hook ([`IRQ_SC_HOOK`]). Once, at boot.
-pub fn set_irq_sc_hook(hook: fn(u32, bool)) {
-    IRQ_SC_HOOK.set(hook);
-}
+// stops the line. The line table (`azos_irq::lines`, below this crate) masks
+// the lines of a throttled reservation and unmasks them when it is
+// replenished; the two edges are told to it by a direct call on this build's
+// controller, and only for an SC that serves a line (`sc.irq != 0`), so a
+// reservation without lines pays the one test at each edge.
 
 /// Task `idx`'s reservation was throttled (`throttled`) or replenished: tell
 /// the line table if its SC serves a line. Owner hart, interrupts off.
@@ -1570,9 +1557,7 @@ fn irq_sc_changed(idx: usize, throttled: bool) {
     if super::classes::sc_of(idx).is_none_or(|sc| sc.irq_lines() == 0) {
         return;
     }
-    if let Some(hook) = IRQ_SC_HOOK.get() {
-        hook(unsafe { task_ref(idx) }.tid, throttled);
-    }
+    azos_irq::lines::irq_sc_throttle(&azos_irq::CHIP, unsafe { task_ref(idx) }.tid, throttled);
 }
 
 /// Why a task cannot serve an interrupt line.

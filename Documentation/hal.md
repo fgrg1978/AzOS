@@ -89,7 +89,7 @@ Source: `arch/api/src/lib.rs`, `contract.rs`, `isa.rs`, `spin.rs`, `tlb_gen.rs`,
 | SMP | `smp_probe`, `wake_secondaries`, `enter_scheduler`, and the secondary-CPU hooks `secondary_tlb_online`, `secondary_irq_init`, `secondary_timer_init`, `secondary_publish_online` |
 | vDSO clock | `timebase_hz`, `vdso_clock`, `vdso_counter_scale` |
 
-`MsiHooks` is the table of MSI vector ops (`supported`, `alloc`, `free`, `enable`, `message`) the kernel installs once into the ring-3 line table; the wired lines go through the `IrqChip` contract (`azos_irq`) instead, with one zero-sized implementer per ISA in `azos_drv_irqchip`, chosen at build time. `FirmwareMemory` is the RAM and CPU summary `firmware_memory` returns.
+`MsiHooks` is the table of MSI vector ops (`supported`, `alloc`, `free`, `enable`, `message`) the kernel installs once into the ring-3 line table; the wired lines go through the `IrqChip` contract (`azos_irq`) instead, with one zero-sized implementer per ISA, chosen at build time (`azos_irq::CHIP`). `FirmwareMemory` is the RAM and CPU summary `firmware_memory` returns.
 
 Source: `arch/api/src/contract.rs`, `kernel/src/boot/early.rs`, `kernel/src/boot/smp.rs`, `kernel/src/main.rs`.
 

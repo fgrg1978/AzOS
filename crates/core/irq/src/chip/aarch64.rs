@@ -14,7 +14,7 @@ impl Gic {
 /// `ICC_IAR1_EL1` with nothing pending.
 const SPURIOUS: u32 = 1023;
 
-impl azos_irq::IrqChip for Gic {
+impl crate::IrqChip for Gic {
     #[inline(always)]
     fn claim(&self, _cpu: u32) -> Option<u32> {
         match gic::iar1() {

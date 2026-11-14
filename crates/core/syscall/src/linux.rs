@@ -2961,7 +2961,7 @@ fn enter_row(me: u32, profile: &'static azos_sched::seccomp::ImageProfile, own: 
     // What the old row bound goes with its capabilities: its interrupt lines
     // (a message-signalled vector is kept for its slot) and the memory its
     // devices reach.
-    azos_ipc::irq_bind::irq_release_for_new_row(&azos_drv_irqchip::CHIP, me);
+    azos_ipc::irq_bind::irq_release_for_new_row(&azos_irq::CHIP, me);
     azos_ipc::dma_bind::release_all(me);
     let dropped = azos_ipc::cap_store::with_table(me, |t| {
         t.delete_where(|kind, res| {

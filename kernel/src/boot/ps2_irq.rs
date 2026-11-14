@@ -56,7 +56,7 @@ pub(crate) fn wire_ps2_irq() {
             return;
         }
         if azos_arch::irq::ioapic::route(gsi, azos_arch::irq::apic::id(), level, active_low, false) {
-            azos_drv_irqchip::user_irq::mark_kernel(gsi);
+            azos_irq::user_irq::mark_kernel(gsi);
             kprintln!("[PS2] {} on GSI {} ({}, active-{})", name, gsi,
                       if level { "level" } else { "edge" }, if active_low { "low" } else { "high" });
         } else {

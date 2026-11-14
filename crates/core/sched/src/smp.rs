@@ -370,29 +370,21 @@ pub fn current_cpu_id() -> usize {
 // gets its prefix published. A change still running (`REQUESTED`, `STARTED`)
 // makes the new request wait its turn (`Busy`).
 
-azos_common::ro_hook! {
-    /// Moves the interrupt lines and bound MSI vectors of a CPU (`fn(from, to,
-    /// back)`, answering how many lines, MSI vectors and refusals); installed at
-    /// boot by the kernel, since the controller's implementer and the ports the
-    /// moved MSI owners are told on are above this crate. Unset: no binding
-    /// exists (host suites).
-    static IRQ_MOVE_HOOK: fn(u32, u32, bool) -> (usize, usize, usize);
-}
-
-/// Install [`IRQ_MOVE_HOOK`]. Once, at boot.
-pub fn set_irq_move_hook(hook: fn(u32, u32, bool) -> (usize, usize, usize)) {
-    IRQ_MOVE_HOOK.set(hook);
-}
-
-/// Move the interrupts bound to `cpu` to `to` (`back`: return them to `cpu`),
-/// and record it. Linux's `irq_migrate_all_off_this_cpu` moves a descriptor at
-/// a time under its lock and falls back to any online CPU; here the bindings
-/// are a short table the controller programs one by one, and the takeover CPU
-/// is the one the timers go to.
+/// Move the interrupts bound to `cpu` to `to` (`back`: return them to `cpu`,
+/// when the topology's `[sched] irq_return` asks), and record it. Linux's
+/// `irq_migrate_all_off_this_cpu` moves a descriptor at a time under its lock
+/// and falls back to any online CPU; here the bindings are a short table
+/// (`azos_irq::lines`, below this crate) the controller programs one by one,
+/// and the takeover CPU is the one the timers go to. The owners of moved MSI
+/// vectors are told by the requester (`irq_bind::post_moved`): their ports are
+/// above this crate.
 fn move_interrupts(cpu: usize, to: usize, back: bool) {
     use azos_decision::{Rule, Verdict};
-    let Some(hook) = IRQ_MOVE_HOOK.get() else { return };
-    let (lines, msis, failed) = hook(cpu as u32, to as u32, back);
+    if back && !azos_topology::get().is_some_and(|t| t.sched_config().irq_return) {
+        return;
+    }
+    let m = azos_irq::lines::irq_move_cpu(&azos_irq::CHIP, cpu as u32, to as u32, back);
+    let (lines, msis, failed) = (m.lines, m.msis, m.failed);
     if lines + msis + failed == 0 {
         return;
     }

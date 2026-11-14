@@ -5,7 +5,7 @@
 //! reached through MMIO at one address that each CPU sees banked.
 //!
 //! The boot selects it ([`select`]) when the device tree names an
-//! `arm,gic-400` or `arm,cortex-a15-gic` node; `azos_drv_irqchip::gic` makes
+//! `arm,gic-400` or `arm,cortex-a15-gic` node; `azos_irq::gic` makes
 //! the choice and passes the node's two `reg` windows. With nothing selected
 //! every `irq::gic` function takes its GICv3 branch, as before. When this is
 //! selected those functions come here instead, so the callers (the IRQ

@@ -111,7 +111,7 @@ impl ArchEntry for Entry {
         azos_arch::irq::apic::init_local(cpu);
         // This CPU's counters and its `CR4.PCE` (the plan is the boot CPU's).
         azos_arch::pmu::start_this_cpu();
-        azos_drv_irqchip::user_irq::hart_ready(cpu as u32);
+        azos_irq::user_irq::hart_ready(cpu as u32);
     }
 
     /// The LAPIC timer in the boot CPU's mode, at the boot CPU's period.

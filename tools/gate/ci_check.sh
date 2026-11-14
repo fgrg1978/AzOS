@@ -3685,7 +3685,7 @@ par "aarch64 kernel boots (EL1, -smp 4)" aarch64_kernel_row "aarch64 kernel boot
 # interface, no redistributor, no ITS), which QEMU's `gic-version=2` stands in
 # for: the same `arm,cortex-a15-gic` binding, the same `arm,gic` interrupt
 # cells, but the CPU interface at 0x08010000. The kernel image is the one the
-# GICv3 rows boot; the tree alone selects the backend (`azos_drv_irqchip::gic`,
+# GICv3 rows boot; the tree alone selects the backend (`azos_irq::gic`,
 # `irqchip_probe`), so the row wants the GICv2 lines in place of the GICv3's and
 # the rest of the boot unchanged: the PSCI secondary, the timer ticks, the
 # scheduler's preemption and, the discriminating one, `[SGI] sent by hart 0,
@@ -19168,7 +19168,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     # a second delivery. Then an alarm raised BEFORE the poll must be waiting
     # on the port. Kernel side: `INT_EXTERNAL_S` masks an
     # owned line (PLIC priority 0) before completing it, the ACK unmasks
-    # (`azos_drv_irqchip::user_irq`). A `FAIL irq:` line also turns the row
+    # (`azos_irq::user_irq`). A `FAIL irq:` line also turns the row
     # above red (captest prints `FAILED:`).
     #
     # Canaries (hand-run): `--features qemu,irq-mask-canary` (no mask

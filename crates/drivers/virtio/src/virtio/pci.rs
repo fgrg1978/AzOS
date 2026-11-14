@@ -26,7 +26,7 @@
 //! PCI-standard MSI-X table entry that vector names (address + data) is
 //! programmed by `azos_pci::program_msix_entry`. On riscv64
 //! `virt,aia=aplic-imsic` the address is an IMSIC interrupt file and the
-//! data an IMSIC identity (`azos_drv_irqchip::irqchip`); on aarch64 it is the GICv3
+//! data an IMSIC identity (`azos_irq::irqchip`); on aarch64 it is the GICv3
 //! ITS `GITS_TRANSLATER` and an EventID (`azos_arch_aarch64::irq::its`).
 //!
 //! Two callers (target builds, both ISAs): [`msix_selftest`], a boot-time
@@ -595,22 +595,22 @@ pub mod msix_selftest {
     #[cfg(target_arch = "riscv64")]
     impl MsiRoute for AiaRoute {
         fn prepare(&mut self, n: u16) -> bool {
-            if azos_drv_irqchip::irqchip::msi_target_addr(self.hart).is_none() {
+            if azos_irq::irqchip::msi_target_addr(self.hart).is_none() {
                 return false;
             }
-            let Some(first) = azos_drv_irqchip::irqchip::alloc_msi_ids(n as u32) else { return false };
+            let Some(first) = azos_irq::irqchip::alloc_msi_ids(n as u32) else { return false };
             self.first = first;
             // `false` from `enable_irq`: `hart` has already brought its IMSIC
             // file up, so nothing will enable the identity and its MSI would
             // never be taken. The route is then not made, and the caller does
             // without it (the identities allocated stay unused).
-            (0..n as u32).all(|i| azos_drv_irqchip::irqchip::enable_irq(self.hart, first + i))
+            (0..n as u32).all(|i| azos_irq::irqchip::enable_irq(self.hart, first + i))
         }
         fn target(&self, vec: u16) -> (u64, u32) {
-            (azos_drv_irqchip::irqchip::msi_target_addr(self.hart).unwrap_or(0), self.first + vec as u32)
+            (azos_irq::irqchip::msi_target_addr(self.hart).unwrap_or(0), self.first + vec as u32)
         }
         fn delivered(&self, vec: u16) -> u64 {
-            azos_drv_irqchip::irqchip::delivered(self.first + vec as u32) as u64
+            azos_irq::irqchip::delivered(self.first + vec as u32) as u64
         }
     }
 

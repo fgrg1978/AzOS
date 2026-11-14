@@ -807,7 +807,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
     // addresses reach it. A boot self-test (Kconfig BOOT_SELFTESTS), as
     // are its two twins below.
     #[cfg(all(target_arch = "riscv64", feature = "boot-selftests"))]
-    if azos_drv_irqchip::irqchip::is_aia() {
+    if azos_irq::irqchip::is_aia() {
         let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH) as u32;
         if let Some(net) = boot::hwbus::function_for("virtio-net-pci", &funcs[..pci_n]) {
             use azos_drv_virtio::virtio::pci::msix_selftest;

@@ -62,7 +62,7 @@ const DIRS: &[&str] = &[
     "crates/core/syscall/src",
     "crates/core/actuation/src",
     "crates/drivers/sys/src",
-    "crates/drivers/irqchip/src",
+    "crates/core/irq/src",
     "arch/x86_64/src",
     "arch/x86_64/src/ext/hv",
 ];
@@ -342,7 +342,7 @@ fn qsbr_decides_and_acts_on_the_return_to_user_on_one_cpu() {
 
 #[test]
 fn irq_enable_tests_the_hart_and_writes_its_file_under_a_mask() {
-    let s = read("crates/drivers/irqchip/src/irqchip.rs");
+    let s = read("crates/core/irq/src/irqchip.rs");
     in_order(&body(&s, "pub fn enable_irq("), &["disable_all()", "hart_id()", "imsic::enable(", "restore("]);
     in_order(&body(&s, "pub fn disable_irq("), &["disable_all()", "hart_id()", "imsic::disable(", "restore("]);
 }

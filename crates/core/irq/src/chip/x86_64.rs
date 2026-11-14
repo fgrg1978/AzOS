@@ -11,7 +11,7 @@ impl Apic {
     pub const NEW: Self = Self;
 }
 
-impl azos_irq::IrqChip for Apic {
+impl crate::IrqChip for Apic {
     /// The IDT already claimed it: the vector the CPU took names the line
     /// (`apic::IRQ_VECTOR_BASE + gsi`), and the LAPIC has no claim register.
     #[inline(always)]
@@ -37,7 +37,7 @@ impl azos_irq::IrqChip for Apic {
     }
 
     /// Every GSI may be asked for: the route answers for it
-    /// ([`route_user`](azos_irq::IrqChip::route_user) refuses a GSI the IOAPIC
+    /// ([`route_user`](crate::IrqChip::route_user) refuses a GSI the IOAPIC
     /// lacks and one the kernel took for itself, and the bind then answers
     /// `-ENODEV`, as captest's absent line expects on this ISA).
     #[inline(always)]

@@ -267,6 +267,9 @@ impl azos_devif::Power for Server {
         } else {
             azos_sched::smp::cpu_online(cpu as usize)
         };
+        // The MSI vectors the change moved: their owners rebind for the new
+        // message (the move ran in the scheduler, below the ports).
+        azos_ipc::irq_bind::post_moved();
         match r {
             Ok(n) => Out::ok(n as u32),
             Err(why) => Out::new(outcome::REFUSED, why.code()),

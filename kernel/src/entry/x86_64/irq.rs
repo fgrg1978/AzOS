@@ -214,7 +214,7 @@ fn msi(vector: u8) -> bool {
 /// An IOAPIC line, taken on `cpu`: completed at the controller (`IrqChip`,
 /// the LAPIC's EOI) once its device was acknowledged.
 fn device(cpu: u32, gsi: u32) -> bool {
-    use azos_drv_irqchip::{IrqChip, CHIP};
+    use azos_irq::{IrqChip, CHIP};
     if gsi == COM1_GSI.load(Ordering::Relaxed) {
         let resched = Kernel::console_rx().1;
         // Edge-triggered: a cause still pending gets a fresh edge.

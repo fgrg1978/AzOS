@@ -2464,7 +2464,7 @@ mod motor_pid_tick_bounds {
 
 // ── aarch64 GIC selection (GICv3 or GICv2, from the device tree) ────────────
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/irqchip/src/gic.rs"]
+#[path = "../../../../crates/core/irq/src/gic.rs"]
 mod gic_select;
 
 #[cfg(test)]
@@ -2549,7 +2549,7 @@ mod gic_select_tests {
 // `msi_pending.rs` is pure bookkeeping over atomics; `irqchip::enable_irq`
 // (riscv64 AIA) and `irqchip::init` are its two callers.
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/irqchip/src/msi_pending.rs"]
+#[path = "../../../../crates/core/irq/src/msi_pending.rs"]
 mod msi_pending;
 
 #[cfg(test)]
@@ -2634,7 +2634,7 @@ mod msi_pending_tests {
 // `user_irq.rs`'s bitmaps build on the host; its controller half
 // (`bind`/`mask`/`unmask`/`release`) is riscv64-only and not compiled here.
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/irqchip/src/user_irq.rs"]
+#[path = "../../../../crates/core/irq/src/user_irq.rs"]
 mod user_irq;
 
 #[cfg(test)]

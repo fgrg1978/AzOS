@@ -65,6 +65,7 @@ Source: the directories above; `Cargo.toml`, `Makefile`, `Kconfig`.
 | `energy` | `azos_energy` | Utilisation tracking, energy model, placement / governor / idle seams, OPP bookkeeping. |
 | `hv` | `azos_hv` | The hypervisor core: guest admission, VM objects, guest memory, vCPU loop, virtual LAPIC/IOAPIC. |
 | `inspect` | `azos_inspect` | The introspection tree: typed nodes in a region the kernel alone writes. |
+| `irq` | `azos_irq` | The interrupt controller contract (`IrqChip`, `MsiDomain`), its implementer per ISA (`CHIP`), which controller a boot uses, who owns each external line, and the ring-3 line table with its budget state. |
 | `ipc` | `azos_ipc` | Capabilities (`cap`, `cap_store`, `objref`), endpoints and queues, ports, memory objects, io_ring, kernel pipes, fast-call plumbing. |
 | `ktest` | `azos_ktest` | The in-kernel test registry (`ktest!`). |
 | `libsys` | `azos_libsys` | The ring-3 syscall wrapper library. |
@@ -97,7 +98,6 @@ Source: `crates/core/*/Cargo.toml` and the `//!` header of each `lib.rs`.
 | `soc` | SoC resource frameworks a driver asks of the SoC first: clock tree, reset lines, regulators, pin control, power domains. |
 | `dma` | The DMA mapping API (`DmaDomain`) and the domains that need no hardware. |
 | `iommu` | IOMMU support behind one interface. |
-| `irqchip` | Which interrupt controller a boot uses and who owns each external line. |
 | `hwbus` | The runtime hardware bus (device table logic). |
 | `bus` | I2C, SPI, CAN (the controller and the MCP2515), USB host and device controllers, the UART bridge, and the kernel's `hwbus` instance. |
 | `pci` | PCI/PCIe enumeration over ECAM, against an injected config space. |

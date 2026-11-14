@@ -126,7 +126,7 @@ impl ArchEntry for Entry {
     /// `ipc-rt`: 5-15 ms against Linux's 276-417 us, gone at `-smp 1`).
     ///
     /// `SEIE`: a ring-3 line is routed to the hart its binding
-    /// task is pinned to (`azos_drv_irqchip::user_irq`), so every hart claims
+    /// task is pinned to (`azos_irq::user_irq`), so every hart claims
     /// external interrupts. PLIC: this hart's S-context threshold 0 (OpenSBI
     /// leaves 7, "mask all"; the global priorities, set once by the boot
     /// hart, hold ring 3's masks and are not rewritten). AIA: this hart's
@@ -134,7 +134,7 @@ impl ArchEntry for Entry {
     /// context's enable bits are only set by a ring-3 route to this hart.
     #[inline(always)]
     fn secondary_irq_init(&self, cpu: usize) {
-        azos_drv_irqchip::irqchip::init(cpu as u32);
+        azos_irq::irqchip::init(cpu as u32);
         let sie = cpu::read_sie();
         #[cfg(not(feature = "irq-secondary-seie-canary"))]
         cpu::write_sie(sie | cpu::SIE_STIE | cpu::SIE_SSIE | cpu::SIE_SEIE);
@@ -142,7 +142,7 @@ impl ArchEntry for Entry {
         // routed here is never taken: captest's first delivery times out.
         #[cfg(feature = "irq-secondary-seie-canary")]
         cpu::write_sie(sie | cpu::SIE_STIE | cpu::SIE_SSIE);
-        azos_drv_irqchip::user_irq::hart_ready(cpu as u32);
+        azos_irq::user_irq::hart_ready(cpu as u32);
         // This hart's `scounteren`: the clock, and the counters ring 3 may read.
         azos_arch::pmu::start_this_cpu();
         // This hart's `senvcfg`: U-mode's environment (`azos_arch::ext::senvcfg`).

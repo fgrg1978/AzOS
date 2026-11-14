@@ -37,9 +37,9 @@ pub struct Firmware {
     info: Option<azos_dtb::DtbInfo>,
     /// The logical CPUs and their MPIDR affinities (`azos_percpu::CpuMap`).
     cpus: azos_percpu::CpuMap,
-    /// The GIC the tree names (`azos_drv_irqchip::gic`); `None`: no tree, or
+    /// The GIC the tree names (`azos_irq::gic`); `None`: no tree, or
     /// no GIC node in it.
-    gic: Option<azos_drv_irqchip::gic::Gic>,
+    gic: Option<azos_irq::gic::Gic>,
 }
 
 /// `true` when boot.S dropped from EL2 to EL1. Written by boot.S before the
@@ -287,10 +287,10 @@ fn spin_table_release(dtb_ptr: usize, cpus: &azos_percpu::CpuMap) {
     }
 }
 
-/// The interrupt controller of the tree at `dtb_ptr` (`azos_drv_irqchip::gic`
+/// The interrupt controller of the tree at `dtb_ptr` (`azos_irq::gic`
 /// decides which compatibles count).
-fn dtb_gic(dtb_ptr: usize) -> Option<azos_drv_irqchip::gic::Gic> {
-    let mut found = azos_drv_irqchip::gic::Finder::new();
+fn dtb_gic(dtb_ptr: usize) -> Option<azos_irq::gic::Gic> {
+    let mut found = azos_irq::gic::Finder::new();
     // SAFETY: the firmware's device-tree pointer, as `dtb_cpu_map` reads it.
     let _ = unsafe {
         azos_dtb::dtb_devices(dtb_ptr as *const u8, &mut |d| found.node(d.compatible, (d.base, d.size), d.reg2))
@@ -305,7 +305,7 @@ fn dtb_gic(dtb_ptr: usize) -> Option<azos_drv_irqchip::gic::Gic> {
 /// GICv2's two back).
 #[inline(always)]
 pub fn irqchip_probe(fw: &Firmware) {
-    use azos_drv_irqchip::gic::Gic;
+    use azos_irq::gic::Gic;
     match fw.gic {
         Some(Gic::V2 { gicd, gicc }) => {
             gicv2::select(gicd.0, gicd.1, gicc.0, gicc.1);

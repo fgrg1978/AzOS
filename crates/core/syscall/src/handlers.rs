@@ -4058,7 +4058,7 @@ fn cap_lookup_in_own_table(kind: azos_abi::cap::CapType, resource: u32) -> i64 {
 /// The unmask is the interrupt controller's, per ISA:
 /// * riscv64: a line ring 3 bound was masked and completed by the
 ///   external-interrupt handler when it delivered it (mask-until-ACK,
-///   `azos_drv_irqchip::user_irq`); the ACK is the unmask, and a level line
+///   `azos_irq::user_irq`); the ACK is the unmask, and a level line
 ///   the driver has not quietened is delivered again at once.
 /// * aarch64: `handle_irq` already EOId the line and masked it at the
 ///   distributor when it delivered it (mask-until-ACK, see `azos_arch::irq::gic`'s
@@ -4086,7 +4086,7 @@ pub fn sys_irq_ack(tid: u32, irq: u32) -> i64 {
 /// where asked and print nothing.
 #[cfg(target_arch = "riscv64")]
 mod route_report {
-    use azos_drv_irqchip::user_irq;
+    use azos_irq::user_irq;
 
     pub(super) fn routed(irq: u32) -> Option<u32> {
         user_irq::routed_hart(irq)
@@ -4138,7 +4138,7 @@ mod route_report {
 fn arch_irq_unmask(irq: u32) {
     #[cfg(target_os = "none")]
     {
-        use azos_drv_irqchip::{IrqChip, CHIP};
+        use azos_irq::{IrqChip, CHIP};
         if CHIP.owned(irq) {
             route_report::first_delivery(irq);
             // Canary: an ACK that does not unmask. The second interrupt of
@@ -4161,7 +4161,7 @@ fn arch_irq_unmask(irq: u32) {
 pub(crate) fn arch_irq_bindable(irq: u32) -> bool {
     #[cfg(target_os = "none")]
     {
-        azos_drv_irqchip::IrqChip::bindable(&azos_drv_irqchip::CHIP, irq)
+        azos_irq::IrqChip::bindable(&azos_irq::CHIP, irq)
     }
     #[cfg(not(target_os = "none"))]
     {
@@ -4187,7 +4187,7 @@ pub(crate) fn arch_irq_bindable(irq: u32) -> bool {
 pub(crate) fn arch_irq_bound(irq: u32, cpu: u32) -> bool {
     #[cfg(target_os = "none")]
     {
-        use azos_drv_irqchip::{IrqChip, CHIP};
+        use azos_irq::{IrqChip, CHIP};
         let before = route_report::routed(irq);
         let Some(hart) = CHIP.route_user(irq, route_report::cpu(cpu)) else { return false };
         route_report::bound(irq, before, hart);
@@ -4198,20 +4198,6 @@ pub(crate) fn arch_irq_bound(irq: u32, cpu: u32) -> bool {
         let _ = (irq, cpu);
         true
     }
-}
-
-/// CPU hotplug (`azos_sched::smp::set_irq_move_hook`): the interrupts bound to
-/// CPU `from` go to `to` through the controller (`IrqChip::route_user`, as a
-/// bind routes), or, with `back`, return to `from` when the topology's
-/// `[sched] irq_return` asks; the owners of moved MSI vectors are told on
-/// their ports. Answers lines, MSI vectors and refusals.
-pub fn irq_move_hook(from: u32, to: u32, back: bool) -> (usize, usize, usize) {
-    if back && !azos_topology::get().is_some_and(|t| t.sched_config().irq_return) {
-        return (0, 0, 0);
-    }
-    let m = azos_irq::lines::irq_move_cpu(&azos_drv_irqchip::CHIP, from, to, back);
-    azos_ipc::irq_bind::post_moved();
-    (m.lines, m.msis, m.failed)
 }
 
 /// Route the binding of `irq` that `tid` just stored ([`arch_irq_bound`]);
@@ -4227,7 +4213,7 @@ fn route_stored_binding_with(irq: u32, tid: u32, route: impl FnOnce(u32) -> bool
     if route(irq) {
         return true;
     }
-    let _ = azos_ipc::irq_bind::irq_unbind(&azos_drv_irqchip::CHIP, irq, tid);
+    let _ = azos_ipc::irq_bind::irq_unbind(&azos_irq::CHIP, irq, tid);
     // Read back after the undo, not assumed: captest's refusal row checks 0.
     azos_drv_sys::kwarn!(
         "[IRQ] ring-3 line {} refused by the interrupt controller (tid {}): -ENODEV, bindings left on the line: {}",
@@ -4241,7 +4227,7 @@ fn route_stored_binding_with(irq: u32, tid: u32, route: impl FnOnce(u32) -> bool
 /// capability was checked) goes, the line is handed back masked, and the port
 /// gets a `PORT_EVENT_SOURCE_GONE`. 0, or `NotFound` when `tid` binds none.
 pub fn sys_irq_unbind(tid: u32, irq: u32) -> i64 {
-    if azos_ipc::irq_bind::irq_remove(&azos_drv_irqchip::CHIP, irq, tid) {
+    if azos_ipc::irq_bind::irq_remove(&azos_irq::CHIP, irq, tid) {
         0
     } else {
         azos_abi::error::Status::NotFound.to_syscall_ret()
@@ -4299,7 +4285,7 @@ pub fn sys_irq_bind(
             // masked now that it is routed, not left live (no overrun to
             // record: it happened before the bind).
             if bound.throttled {
-                irq_hold_lines(&azos_drv_irqchip::CHIP, tid);
+                irq_hold_lines(&azos_irq::CHIP, tid);
             }
             *msg = bound.msi;
             bound.cpu as i64

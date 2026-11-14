@@ -397,7 +397,7 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
         }
         INT_EXTERNAL_S => {
             {
-                use azos_drv_irqchip::{IrqChip, CHIP};
+                use azos_irq::{IrqChip, CHIP};
                 let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);
                 if let Some(irq) = CHIP.claim(hart as u32) {
                     // A line a ring-3 driver bound is delivered
@@ -416,15 +416,15 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
                         CHIP.mask(irq);
                         // Which hart took it: the first ACK
                         // after a bind reports it.
-                        azos_drv_irqchip::user_irq::note_taken(irq, hart as u32);
+                        azos_irq::user_irq::note_taken(irq, hart as u32);
                         // Probe: re-initialise this
                         // hart's interrupt controller while the line is held
                         // masked. `plic::init` must not rewrite the global
                         // priorities again, or captest's "line held masked
                         // until ACK" check fails.
                         #[cfg(feature = "irq-reinit-probe")]
-                        azos_drv_irqchip::irqchip::init(hart as u32);
-                    } else if azos_drv_irqchip::irqchip::user_msi_owned(irq) {
+                        azos_irq::irqchip::init(hart as u32);
+                    } else if azos_irq::irqchip::user_msi_owned(irq) {
                         // An IMSIC identity a ring-3 handler holds
                         // (`PORT_SRC_IRQ` on an `msi.<k>` slot): nothing
                         // to mask or acknowledge; the event is queued on its

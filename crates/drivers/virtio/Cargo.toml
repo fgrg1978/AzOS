@@ -53,6 +53,7 @@ blk-wait-probe = []
 blk-lock-wait-canary = ["blk-wait-probe"]
 
 [dependencies]
+azos_irq = { workspace = true }
 azos_arch_api = { workspace = true }
 azos_common = { workspace = true }
 azos_arch        = { workspace = true }
@@ -60,7 +61,6 @@ azos_mm          = { workspace = true }
 azos_sync        = { workspace = true }
 azos_drv_api     = { workspace = true }
 azos_drv_base    = { workspace = true }
-azos_drv_irqchip = { workspace = true }
 azos_drv_input   = { workspace = true }
 azos_drv_sys     = { workspace = true }
 azos_dma         = { workspace = true }

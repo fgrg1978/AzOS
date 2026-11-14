@@ -86,10 +86,6 @@ macro_rules! kconsole {
 extern crate self as azos_drv_irqchip;
 extern crate self as azos_drv_sys;
 
-/// The controller `handlers.rs` hands the line table (`azos_drv_irqchip::CHIP`
-/// in the kernel): on the host, the contract crate's recording fake.
-pub const CHIP: azos_irq::fake::FakeChip = azos_irq::fake::FakeChip::NEW;
-
 /// The PID loop the `Motor` interface drives -- the REAL file: pure
 /// computation with a `SpinLock` as its only dependency (the same file
 /// `tests/host/drivers-tests` proves host-pullable).

@@ -183,7 +183,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
     // `movi v8.2d, #0` back at this spot (this used to be here, when the
     // trap path saved the full FP file and handlers were allowed FP).
 
-    use azos_drv_irqchip::{IrqChip, CHIP};
+    use azos_irq::{IrqChip, CHIP};
     let cpu = azos_sched::smp::current_cpu_id();
     // GICv3 §4.2: a spurious read (nothing was actually pending) must NOT be
     // deactivated: there is nothing to complete.

@@ -7,7 +7,7 @@
 //! Every ISA crate has an `irq` module holding its controller code
 //! (aarch64: GIC, ITS; x86_64: LAPIC, IOAPIC), so a reader finds the chip at
 //! `azos_arch::irq::<chip>` whichever ISA is built. Which of PLIC and AIA a
-//! boot uses is `azos_drv_irqchip::irqchip`'s decision, made from the device
+//! boot uses is `azos_irq::irqchip`'s decision, made from the device
 //! tree.
 
 pub mod aplic;

@@ -17,6 +17,10 @@
 # Facade bypass: azos_arch::<ISA-specific module> references per file.
 # Counts may only go down. Rewrite with --update (a rename raises them).
 2	crates/core/ipc/src/irq_bind.rs
+9	crates/core/irq/src/chip/aarch64.rs
+1	crates/core/irq/src/chip/x86_64.rs
+17	crates/core/irq/src/irqchip.rs
+17	crates/core/irq/src/user_irq.rs
 1	crates/core/mm/src/kheap.rs
 6	crates/core/sched/src/process.rs
 3	crates/core/sched/src/scheduler/lifecycle.rs
@@ -27,10 +31,6 @@
 3	crates/core/sync/src/preempt.rs
 1	crates/core/sync/src/spinlock.rs
 4	crates/drivers/base/src/platform.rs
-9	crates/drivers/irqchip/src/chip/aarch64.rs
-1	crates/drivers/irqchip/src/chip/x86_64.rs
-17	crates/drivers/irqchip/src/irqchip.rs
-17	crates/drivers/irqchip/src/user_irq.rs
 4	crates/drivers/virtio/src/virtio/pci.rs
 5	kernel/src/boot/dma.rs
 3	kernel/src/boot/ps2_irq.rs

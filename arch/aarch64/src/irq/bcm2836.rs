@@ -7,7 +7,7 @@
 //! (`brcm,bcm2836-armctrl-ic`: the peripherals' 72 lines in three banks).
 //!
 //! The boot selects it ([`select`]) when the device tree names both nodes;
-//! `azos_drv_irqchip::gic` makes the choice. Every `irq::gic` function then
+//! `azos_irq::gic` makes the choice. Every `irq::gic` function then
 //! comes here, so the callers (the IRQ handler, the IPI sender, the console
 //! and ring-3 line bindings) keep the GIC's vocabulary of INTIDs:
 //!

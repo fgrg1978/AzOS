@@ -14,7 +14,7 @@ pub(crate) fn kernel_mmio_windows() -> impl Iterator<Item = (usize, usize)> {
     // then the S-domain APLIC (32 KiB), only when the DTB selected AIA. The
     // IMSIC needs no mapping: the kernel reaches its own file through CSRs;
     // only devices write the file's physical page.
-    let aplic = azos_drv_irqchip::irqchip::aplic_mmio_base().map(|b| (b, 0x8000));
+    let aplic = azos_irq::irqchip::aplic_mmio_base().map(|b| (b, 0x8000));
     core::iter::once((hw::PLIC_BASE, 0x40_0000))
         .chain(aplic)
         .chain(BOARD_WINDOWS.iter().copied())

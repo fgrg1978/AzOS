@@ -11,7 +11,7 @@
 //! as plain words, so one hold covers a binding's line and its port.
 //!
 //! Every controller access goes through the [`IrqChip`] the caller passes:
-//! the kernel's implementer (`azos_drv_irqchip::CHIP`), or a host suite's
+//! the kernel's implementer ([`CHIP`](crate::CHIP)), or a host suite's
 //! fake. A function that touches no line takes none.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};

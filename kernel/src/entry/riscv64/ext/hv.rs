@@ -34,7 +34,7 @@ pub(crate) fn present() -> bool {
 pub(crate) fn wire(sstc_on: bool) {
     use azos_arch::ext::hv::{inject::{self, Wiring}, probe};
     let h = probe::available();
-    let (ids, files) = azos_drv_irqchip::irqchip::imsic_guest_files();
+    let (ids, files) = azos_irq::irqchip::imsic_guest_files();
     // Not executed without H: the access would trap whatever the extension.
     let w = Wiring::resolve(h, sstc_on, h && probe::smstateen_probe(), ids, files);
     inject::wire(w);

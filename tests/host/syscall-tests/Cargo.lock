@@ -612,7 +612,6 @@ dependencies = [
  "azos_limits",
  "azos_rings",
  "cap_test_sync",
- "syscall_test_irq",
 ]
 
 [[package]]

@@ -134,7 +134,7 @@ pub fn irqchip_probe(fw: &Firmware) {
             hart_stride: azos_arch::irq::imsic::GroupLayout::stride_for_guest_bits(
                 info.imsic_guest_index_bits),
         };
-        azos_drv_irqchip::irqchip::select_aia(info.aplic_base, info.aplic_num_sources, layout);
+        azos_irq::irqchip::select_aia(info.aplic_base, info.aplic_num_sources, layout);
         kprintln!("[DTB] AIA: APLIC={:#x} sources={} IMSIC={:#x} ids={} stride={:#x}",
             info.aplic_base, info.aplic_num_sources, info.imsic_base,
             info.imsic_num_ids, layout.hart_stride);
@@ -254,7 +254,7 @@ pub fn firmware_memory(fw: &Firmware) -> FirmwareMemory {
 /// none, so plain `virt` reads nothing.
 #[inline(always)]
 pub fn irq_trigger_controller() -> Option<azos_dtb::IrqController> {
-    azos_drv_irqchip::irqchip::is_aia().then_some(azos_dtb::IrqController::AplicS)
+    azos_irq::irqchip::is_aia().then_some(azos_dtb::IrqController::AplicS)
 }
 
 /// The APLIC's trigger types, noted for `user_irq`.
@@ -264,7 +264,7 @@ pub fn irq_triggers(found: Option<azos_dtb::IrqTriggers>) {
         Some(t) => {
             for line in 1..azos_arch::irq::plic::MAX_IRQS {
                 if let Some(edge) = t.edge(line) {
-                    azos_drv_irqchip::user_irq::note_dtb_trigger(line, edge);
+                    azos_irq::user_irq::note_dtb_trigger(line, edge);
                 }
             }
             let (n, e) = t.counts();
@@ -353,7 +353,7 @@ fn isa_report(zicboz_on: bool, zicbom_on: bool, sstc_on: bool, svpbmt_on: bool, 
         e("zbb", "RV_ZBB", policy::ZBB, dt_has(Dt::Zbb)),
         e("zbs", "RV_ZBS", policy::ZBS, dt_has(Dt::Zbs)),
         e("v", "RV_V", V_POLICY, dt_has(Dt::V)),
-        e("aia", "RV_AIA", policy::AIA, azos_drv_irqchip::irqchip::is_aia()),
+        e("aia", "RV_AIA", policy::AIA, azos_irq::irqchip::is_aia()),
         e("zawrs", "RV_ZAWRS", policy::ZAWRS, azos_arch::spin::verdict().1),
         e("zacas", "RV_ZACAS", policy::ZACAS, azos_arch::spin::verdict().0),
         e("zihintpause", "RV_ZIHINTPAUSE", policy::ZIHINTPAUSE, azos_arch::spin::verdict().2),
@@ -421,13 +421,13 @@ pub fn post_heap(heap_start: usize, kernel_end_aligned: usize) {
 /// IMSIC file plus the APLIC domain (MSI mode) on AIA.
 #[inline(always)]
 pub fn irqchip_init(hart_id: usize, _dtb_ptr: usize) {
-    if azos_drv_irqchip::irqchip::is_aia() {
+    if azos_irq::irqchip::is_aia() {
         kprintln!("[IRQ] Initializing AIA (APLIC MSI mode + IMSIC)...");
     } else {
         kprintln!("[IRQ] Initializing PLIC...");
     }
-    azos_drv_irqchip::irqchip::init(hart_id as u32);
-    azos_drv_irqchip::irqchip::init_aia_domain();
+    azos_irq::irqchip::init(hart_id as u32);
+    azos_irq::irqchip::init_aia_domain();
 }
 
 /// EXTERNAL + SOFTWARE interrupts (PLIC, IPI). The timer (STIE) waits until
@@ -458,15 +458,15 @@ pub fn virtio_mmio_line(slot: usize, _base: usize) -> Option<u32> {
 /// [`kernel_line_release`] masks the line on, whichever hart that runs on.
 pub fn kernel_line_enable(irq: u32) -> Option<u32> {
     let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH) as u32;
-    let _ = azos_drv_irqchip::irqchip::wire_aia_source(irq, hart);
-    azos_drv_irqchip::irqchip::enable_irq(hart, irq);
+    let _ = azos_irq::irqchip::wire_aia_source(irq, hart);
+    azos_irq::irqchip::enable_irq(hart, irq);
     Some(hart)
 }
 
 /// Give back a line [`kernel_line_enable`] enabled for `hart`: masked there
 /// (the APLIC source, or the PLIC context) and no longer the kernel's.
 pub fn kernel_line_release(irq: u32, hart: u32) {
-    azos_drv_irqchip::irqchip::release_wired(hart, irq);
+    azos_irq::irqchip::release_wired(hart, irq);
 }
 
 /// Route (AIA: APLIC source -> this hart's IMSIC) and enable `line` for
@@ -475,23 +475,23 @@ pub fn kernel_line_release(irq: u32, hart: u32) {
 #[cfg(feature = "net")]
 #[inline(always)]
 pub fn net_mmio_unmask(hart: usize, line: u32) {
-    if let Some(cfg) = azos_drv_irqchip::irqchip::wire_aia_source(line, hart as u32) {
+    if let Some(cfg) = azos_irq::irqchip::wire_aia_source(line, hart as u32) {
         kprintln!("[IRQ] APLIC source {} -> hart {} sourcecfg={:#x}", line, hart, cfg);
     }
-    azos_drv_irqchip::irqchip::enable_irq(hart as u32, line);
+    azos_irq::irqchip::enable_irq(hart as u32, line);
 }
 
 /// UART RX interrupt (IRQ 10): characters go to the ring buffer. On AIA the
 /// APLIC source is first routed to this hart, identity 10.
 #[inline(always)]
 pub fn console_irq(hart_id: usize, _dtb_ptr: usize) {
-    if let Some(cfg) = azos_drv_irqchip::irqchip::wire_aia_source(
+    if let Some(cfg) = azos_irq::irqchip::wire_aia_source(
         azos_drv_sys::uart::UART_IRQ, hart_id as u32)
     {
         kprintln!("[IRQ] APLIC source {} -> hart {} sourcecfg={:#x}",
             azos_drv_sys::uart::UART_IRQ, hart_id, cfg);
     }
-    azos_drv_irqchip::irqchip::enable_irq(hart_id as u32, azos_drv_sys::uart::UART_IRQ);
+    azos_irq::irqchip::enable_irq(hart_id as u32, azos_drv_sys::uart::UART_IRQ);
     azos_drv_sys::uart::enable_irq();
     // The PLIC arm (`irq`) wakes a reader parked on
     // console input, as aarch64's PL011 arm does.
@@ -517,9 +517,9 @@ pub fn timebase_hz() -> u64 {
 #[inline(always)]
 pub fn msi_hooks() -> azos_arch_api::MsiHooks {
     azos_arch_api::MsiHooks {
-        supported: || azos_drv_irqchip::irqchip::is_aia() && crate::boot::dma::ring3_msi_allowed(),
-        alloc: azos_drv_irqchip::irqchip::user_msi_alloc,
-        free: azos_drv_irqchip::irqchip::user_msi_free,
+        supported: || azos_irq::irqchip::is_aia() && crate::boot::dma::ring3_msi_allowed(),
+        alloc: azos_irq::irqchip::user_msi_alloc,
+        free: azos_irq::irqchip::user_msi_free,
         enable: |id, hart| {
             // An IMSIC file is enabled by CSR, from its own hart.
             if hart as usize != azos_arch::Cpu::hart_id(&azos_arch::ARCH) {
@@ -529,7 +529,7 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
             true
         },
         message: |id, hart| {
-            azos_drv_irqchip::irqchip::msi_target_addr(hart).map(|a| (a, id))
+            azos_irq::irqchip::msi_target_addr(hart).map(|a| (a, id))
         },
     }
 }
@@ -539,7 +539,7 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
 /// `secondary_main` (`user_irq::hart_ready`).
 #[inline(always)]
 pub fn irq_routing_init(hart_id: usize) {
-    azos_drv_irqchip::user_irq::set_boot_hart(hart_id as u32);
+    azos_irq::user_irq::set_boot_hart(hart_id as u32);
     kprintln!("[IRQ] Traps + interrupts active");
     kprintln!();
 }
