@@ -58,7 +58,7 @@ pub fn cap_check(kind: azos_abi::cap::CapType, resource: u32, need_write: bool) 
     let need = if need_write { CapPerms::WRITE } else { CapPerms::READ };
     let tid = azos_sched::current_task_tid();
     // `None`: the TID names no live task, which holds nothing.
-    let allowed = azos_ipc::cap_store::with_table(tid, |t| {
+    let allowed = azos_caps::cap_store::with_table(tid, |t| {
         t.holds_kind_resource_uncontained(kind, resource, need)
     })
     .unwrap_or(false);
@@ -206,7 +206,7 @@ pub fn set_cap_deny_typed_recorder(f: fn(kind_code: u8, reason_code: u32)) {
 /// from the syscall dispatch), but it is cheaper written down than
 /// rediscovered from a recording.
 #[inline]
-pub(crate) fn note_typed_denial(kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) {
+pub(crate) fn note_typed_denial(kind: azos_abi::cap::CapType, e: azos_caps::cap::CapError) {
     note_typed_denial_for(azos_sched::current_task_tid(), kind, e);
 }
 
@@ -217,7 +217,7 @@ pub(crate) fn note_typed_denial(kind: azos_abi::cap::CapType, e: azos_ipc::cap::
 /// the ring's OWNER, so its refusal is the owner's, whichever context runs the
 /// pass. The record itself is the same record; only the bound it counts
 /// against is named explicitly instead of read from the running task.
-pub(crate) fn note_typed_denial_for(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) {
+pub(crate) fn note_typed_denial_for(tid: u32, kind: azos_abi::cap::CapType, e: azos_caps::cap::CapError) {
     let _ = note_typed_denial_recorded(tid, kind, e);
 }
 
@@ -229,7 +229,7 @@ pub(crate) use azos_devhost::denial::durable_bucket;
 /// instead). A caller that prints "recorded" prints it only on `true`. With no
 /// flight-record hook installed the denial is still a decision under the same
 /// bound, and the answer is `true` when that decision was written.
-pub fn note_typed_denial_recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> bool {
+pub fn note_typed_denial_recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_caps::cap::CapError) -> bool {
     if !e.is_denial() {
         return false;
     }
@@ -594,7 +594,7 @@ pub fn cap_denial_task_exit(tid: u32) {
 // ── Seccomp audit records ─────────────────────────────────────────────────
 //
 // An image profile in audit mode (`ImageProfile::audit`,
-// `crates/core/sched/src/seccomp.rs`) lets a syscall outside its row through instead
+// `crates/core/caps/src/seccomp.rs`) lets a syscall outside its row through instead
 // of refusing it, and the dispatcher reports each one here. The record takes
 // the per-task bound above with a budget of its own (`denial_class`): a ring-3
 // loop of unlisted calls cannot evict the records beside it in the ring, a
@@ -813,7 +813,7 @@ pub(crate) const E_CONTAINED: i64 = azos_abi::error::Status::Again.to_syscall_re
 /// `note_typed_denial` drops `Contained`.
 #[inline]
 pub(crate) fn untyped_write_contained() -> bool {
-    azos_sched::current_user_pt() != 0 && azos_ipc::cap::degraded_active()
+    azos_sched::current_user_pt() != 0 && azos_caps::cap::degraded_active()
 }
 
 /// An IPv4 address and port.
@@ -832,10 +832,10 @@ fn companion_peer() -> Option<V4Peer> {
 /// `WRITE`, which only the behaviour engine's row is seeded with? Asked
 /// without the containment step, as the endpoint's own server does.
 fn holds_companion_link_grant() -> bool {
-    azos_ipc::cap_store::with_table(azos_sched::current_task_tid(), |t| link_grant_in(t)).unwrap_or(false)
+    azos_caps::cap_store::with_table(azos_sched::current_task_tid(), |t| link_grant_in(t)).unwrap_or(false)
 }
 
-fn link_grant_in(t: &azos_ipc::cap::CapTable) -> bool {
+fn link_grant_in(t: &azos_caps::cap::CapTable) -> bool {
     azos_ipc::endpoint::table_holds_host_badge_right_uncontained(
         t, azos_devif::key::AUTHORITY, 0, azos_abi::cap::CapPerms::WRITE)
 }
@@ -1147,7 +1147,7 @@ pub fn sys_exit_stats(which: u64) -> i64 {
 
 // ── Exec: only images a seccomp profile is bound to ───────────────────────
 //
-// The seccomp image table (`crates/core/sched/src/seccomp.rs`, `IMAGE_SHA256`) is a
+// The seccomp image table (`crates/core/caps/src/seccomp.rs`, `IMAGE_SHA256`) is a
 // whitelist of user images: an image whose SHA-256
 // no profile is bound to is not started on any path. The autorun loader and the
 // shell refuse it in the kernel; `SYS_SPAWN_EX` and the Linux `execve` refuse it
@@ -1190,7 +1190,7 @@ pub fn __exec_refused_recorder_clear_for_tests() {
 // Used by `tests/host/syscall-tests`; the spawn path checks by digest.
 #[cfg_attr(target_os = "none", allow(dead_code))]
 pub(crate) fn exec_image_is_bound(elf: &[u8]) -> bool {
-    exec_image_is_bound_by_digest(&azos_sched::seccomp::image_digest(elf))
+    exec_image_is_bound_by_digest(&azos_caps::seccomp::image_digest(elf))
 }
 
 /// Same check as [`exec_image_is_bound`], for a digest the caller already
@@ -1198,7 +1198,7 @@ pub(crate) fn exec_image_is_bound(elf: &[u8]) -> bool {
 /// (`image_cache::read_verified`), so hashing it again here would be a second
 /// SHA-256 pass over up to `EXEC_MAX_BYTES` of image with `EXEC_BOUNCE` owned.
 pub(crate) fn exec_image_is_bound_by_digest(digest: &[u8; 32]) -> bool {
-    if azos_sched::seccomp::image_for_digest(digest).is_some() {
+    if azos_caps::seccomp::image_for_digest(digest).is_some() {
         return true;
     }
     let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
@@ -1345,7 +1345,7 @@ pub fn mint_badged_recording(
     badge: u32,
     rights: azos_abi::cap::CapPerms,
     expiry_ns: u64,
-) -> Result<azos_abi::cap::CapHandle, azos_ipc::cap::CapError> {
+) -> Result<azos_abi::cap::CapHandle, azos_caps::cap::CapError> {
     let r = azos_ipc::endpoint::mint_badged_until(tid, azos_abi::cap::CapHandle(cap_raw), badge, rights, expiry_ns);
     if let Err(e) = r {
         note_typed_denial(azos_abi::cap::ty::ENDPOINT, e);
@@ -1357,11 +1357,11 @@ pub fn mint_badged_recording(
 /// table, a live capability to the kernel-hosted `time` endpoint with `WRITE`.
 /// A refusal is recorded under `ty::ENDPOINT`, here, where the capability
 /// is resolved (the arm in `crate::schedctl` only maps codes).
-pub fn time_warrant_recording(tid: u32, cap_raw: u32) -> Result<(), azos_ipc::cap::CapError> {
+pub fn time_warrant_recording(tid: u32, cap_raw: u32) -> Result<(), azos_caps::cap::CapError> {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
     let h = CapHandle::from_raw(cap_raw);
-    let r = azos_ipc::cap_store::read_table(tid, |t| {
+    let r = azos_caps::cap_store::read_table(tid, |t| {
         let Some((kind, rights, res)) = t.peek_raw(h) else { return Err(CapError::Stale) };
         if kind != ty::ENDPOINT
             || azos_ipc::endpoint::host_key_of_ref(res) != Some(azos_devif::key::TIME)
@@ -1377,7 +1377,7 @@ pub fn time_warrant_recording(tid: u32, cap_raw: u32) -> Result<(), azos_ipc::ca
         if t.is_void(h) {
             return Err(CapError::Revoked);
         }
-        if azos_ipc::cap::degraded_active() {
+        if azos_caps::cap::degraded_active() {
             return Err(CapError::Contained);
         }
         Ok(())
@@ -1392,9 +1392,9 @@ pub fn time_warrant_recording(tid: u32, cap_raw: u32) -> Result<(), azos_ipc::ca
     r
 }
 
-fn errno_for_file_err(e: azos_ipc::cap::CapError) -> i64 {
+fn errno_for_file_err(e: azos_caps::cap::CapError) -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
     // Every typed refusal in this file reaches the recorder here — the one
     // choke point all twelve of these functions share. `Contained` is filtered
     // inside `note_typed_denial`, not here.
@@ -1422,7 +1422,7 @@ pub fn sys_file_openat_typed(dir_raw: u64, rel_ptr: u64, flags: u64) -> i64 {
         Ok(fp) => fp,
         Err(e) => return e,
     };
-    let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
     // `READ` names the directory: the right to look names up beneath it.
     let root_len = match dir_root_for(dir_raw, azos_abi::cap::CapPerms::READ, azos_abi::invoke::NODE_OPENAT, &mut root) {
         Ok(n) => n,
@@ -1454,7 +1454,7 @@ fn write_tree_covers_open(root: &[u8], rel: &[u8]) -> Result<(), i64> {
     match held_tree_for(&joined[..n], true, azos_abi::cap::CapPerms::WRITE, azos_abi::invoke::NODE_OPENAT) {
         Some(Ok(_)) => Ok(()),
         Some(Err(e)) => Err(errno_for_file_err(e)),
-        None => Err(errno_for_file_err(azos_ipc::cap::CapError::MissingPerms)),
+        None => Err(errno_for_file_err(azos_caps::cap::CapError::MissingPerms)),
     }
 }
 
@@ -1470,23 +1470,23 @@ fn held_tree_for(
     strict: bool,
     need: azos_abi::cap::CapPerms,
     op: u16,
-) -> Option<Result<u32, azos_ipc::cap::CapError>> {
+) -> Option<Result<u32, azos_caps::cap::CapError>> {
     use azos_abi::cap::ty;
-    use azos_ipc::cap::{targets::File, Cap};
+    use azos_caps::cap::{targets::File, Cap};
     // The covering trees first, under the tree table's lock alone; then the
     // caller's capability table, under its own. Never both at once.
     let mask = if need.contains(azos_abi::cap::CapPerms::WRITE) {
-        azos_ipc::file_cap::trees_covering_for_write(path, strict)
+        azos_caps::file_cap::trees_covering_for_write(path, strict)
     } else {
-        azos_ipc::file_cap::trees_covering(path, strict)
+        azos_caps::file_cap::trees_covering(path, strict)
     };
     if mask == 0 {
         return None;
     }
     let tid = azos_sched::current_task_tid();
-    azos_ipc::cap_store::with_table(tid, |t| {
+    azos_caps::cap_store::with_table(tid, |t| {
         let mut last = None;
-        for h in t.handles_where(ty::FILE, |r, _, p| azos_ipc::file_cap::tree_in(r, mask) && p.contains(need)) {
+        for h in t.handles_where(ty::FILE, |r, _, p| azos_caps::file_cap::tree_in(r, mask) && p.contains(need)) {
             match t.get_op(Cap::<File>::from_raw(h), need, op) {
                 Ok(r) => return Some(Ok(r)),
                 Err(e) => last = Some(Err(e)),
@@ -1505,19 +1505,19 @@ fn dir_root_for(
     cap_raw: u64,
     need: azos_abi::cap::CapPerms,
     op: u16,
-    root: &mut [u8; azos_ipc::file_cap::TREE_PATH_MAX],
+    root: &mut [u8; azos_caps::file_cap::TREE_PATH_MAX],
 ) -> Result<usize, i64> {
     use azos_abi::cap::CapHandle;
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::File, Cap};
+    use azos_caps::cap::{targets::File, Cap};
 
     let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_task_tid();
-    match azos_ipc::cap_store::with_table(tid, |t| t.get_op(cap, need, op)) {
-        Some(Ok(res)) if azos_ipc::file_cap::is_tree_resource(res) => {
-            azos_ipc::file_cap::tree_path(res, root).ok_or_else(|| Status::CapStale.to_syscall_ret())
+    match azos_caps::cap_store::with_table(tid, |t| t.get_op(cap, need, op)) {
+        Some(Ok(res)) if azos_caps::file_cap::is_tree_resource(res) => {
+            azos_caps::file_cap::tree_path(res, root).ok_or_else(|| Status::CapStale.to_syscall_ret())
         }
-        Some(Ok(_)) => Err(errno_for_file_err(azos_ipc::cap::CapError::WrongKind)),
+        Some(Ok(_)) => Err(errno_for_file_err(azos_caps::cap::CapError::WrongKind)),
         Some(Err(e)) => Err(errno_for_file_err(e)),
         None => Err(Status::Invalid.to_syscall_ret()),
     }
@@ -1538,10 +1538,10 @@ fn open_beneath(root: &[u8], rel: &[u8], flags: OpenFlags, perms: azos_abi::cap:
 /// close it again. The second half of an open ([`open_beneath`]).
 fn grant_opened_file(fd: i64, perms: azos_abi::cap::CapPerms) -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::cap::targets::File;
+    use azos_caps::cap::targets::File;
     let tid = azos_sched::current_task_tid();
     // a file the task opened itself is giftable (DELEGATE), like a socket.
-    match azos_ipc::cap_store::grant::<File>(tid, perms.union(azos_abi::cap::CapPerms::DELEGATE), fd as u32) {
+    match azos_caps::cap_store::grant::<File>(tid, perms.union(azos_abi::cap::CapPerms::DELEGATE), fd as u32) {
         Some(cap) => cap.raw().as_raw() as i64,
         None => {
             // Undo the open. A descriptor no capability names would hold one
@@ -1565,7 +1565,7 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
     if azos_sched::current_user_pt() == 0 {
         return -1;
     }
-    if !azos_ipc::file_cap::path_is_plain(path) {
+    if !azos_caps::file_cap::path_is_plain(path) {
         return Status::Invalid.to_syscall_ret();
     }
     let need = if flags.changes_tree() {
@@ -1573,9 +1573,9 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
     } else {
         azos_abi::cap::CapPerms::READ
     };
-    let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
     let root_len = match held_tree_for(path, true, need, azos_abi::invoke::NODE_OPENAT) {
-        Some(Ok(res)) => azos_ipc::file_cap::tree_path(res, &mut root),
+        Some(Ok(res)) => azos_caps::file_cap::tree_path(res, &mut root),
         // A holder while degraded mode is armed: a WRITE through a
         // capability is contained as the others are.
         Some(Err(e)) => return errno_for_file_err(e),
@@ -1604,7 +1604,7 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
 /// tree is asked and every path is rooted at `/`.
 #[cfg(feature = "personality-linux")]
 pub(crate) struct KpathRoot {
-    buf: [u8; azos_ipc::file_cap::TREE_PATH_MAX],
+    buf: [u8; azos_caps::file_cap::TREE_PATH_MAX],
     len: usize,
 }
 
@@ -1612,7 +1612,7 @@ pub(crate) struct KpathRoot {
 impl KpathRoot {
     pub(crate) fn covering(path: &[u8], op: u16) -> Result<Self, i64> {
         use azos_abi::error::Status;
-        let mut root = Self { buf: [0u8; azos_ipc::file_cap::TREE_PATH_MAX], len: 0 };
+        let mut root = Self { buf: [0u8; azos_caps::file_cap::TREE_PATH_MAX], len: 0 };
         if cfg!(feature = "linux-path-unfloored-canary") {
             root.buf[..1].copy_from_slice(azos_common::path::ROOT_DIR);
             root.len = 1;
@@ -1621,11 +1621,11 @@ impl KpathRoot {
         if azos_sched::current_user_pt() == 0 {
             return Err(-1);
         }
-        if !azos_ipc::file_cap::path_is_plain(path) {
+        if !azos_caps::file_cap::path_is_plain(path) {
             return Err(Status::Invalid.to_syscall_ret());
         }
         let len = match held_tree_for(path, false, azos_abi::cap::CapPerms::READ, op) {
-            Some(Ok(res)) => azos_ipc::file_cap::tree_path(res, &mut root.buf),
+            Some(Ok(res)) => azos_caps::file_cap::tree_path(res, &mut root.buf),
             Some(Err(e)) => return Err(errno_for_file_err(e)),
             None => None,
         };
@@ -1689,16 +1689,16 @@ pub(crate) fn file_desc_of(cap_raw: u64) -> Result<u64, i64> {
 pub(crate) fn file_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result<u64, i64> {
     use azos_abi::cap::CapHandle;
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::File, Cap};
+    use azos_caps::cap::{targets::File, Cap};
 
     let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_task_tid();
-    match azos_ipc::cap_store::with_table(tid, |t| t.get_op(cap, need, op)) {
+    match azos_caps::cap_store::with_table(tid, |t| t.get_op(cap, need, op)) {
         // A `Cap<File>` naming a directory TREE (
-        // `azos_ipc::file_cap`) names no descriptor: refused as the wrong
+        // `azos_caps::file_cap`) names no descriptor: refused as the wrong
         // kind of object, never handed on as a descriptor number.
-        Some(Ok(fd)) if azos_ipc::file_cap::is_tree_resource(fd) => {
-            Err(errno_for_file_err(azos_ipc::cap::CapError::WrongKind))
+        Some(Ok(fd)) if azos_caps::file_cap::is_tree_resource(fd) => {
+            Err(errno_for_file_err(azos_caps::cap::CapError::WrongKind))
         }
         Some(Ok(fd)) => Ok(fd as u64),
         Some(Err(e)) => Err(errno_for_file_err(e)),
@@ -1765,19 +1765,19 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_abi::error::Status;
     use azos_abi::invoke::CLASS_CTL;
-    use azos_ipc::cap::{targets::{File, Socket}, Cap};
+    use azos_caps::cap::{targets::{File, Socket}, Cap};
 
     let raw = CapHandle::from_raw(cap_raw as u32);
     match CapType::from_raw(raw.kind()) {
         Some(ty::FILE) | Some(CapType::NULL) | None => {
             let cap: Cap<File> = Cap::from_raw(raw);
             let tid = azos_sched::current_task_tid();
-            let fd = match azos_ipc::cap_store::with_table(tid, |t| {
+            let fd = match azos_caps::cap_store::with_table(tid, |t| {
                 let fd = t.get_op(cap, CapPerms::NONE, crate::invoke::class_op(ty::FILE, CLASS_CTL))?;
                 // A directory-tree `Cap<File>` has no descriptor to close
                 // Refused, and the grant stays.
-                if azos_ipc::file_cap::is_tree_resource(fd) {
-                    return Err(azos_ipc::cap::CapError::WrongKind);
+                if azos_caps::file_cap::is_tree_resource(fd) {
+                    return Err(azos_caps::cap::CapError::WrongKind);
                 }
                 t.delete(cap);
                 Ok(fd)
@@ -1791,7 +1791,7 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
         Some(ty::SOCKET) => {
             let cap: Cap<Socket> = Cap::from_raw(raw);
             let tid = azos_sched::current_task_tid();
-            let fd = match azos_ipc::cap_store::with_table(tid, |t| {
+            let fd = match azos_caps::cap_store::with_table(tid, |t| {
                 let fd = t.get_op(cap, CapPerms::NONE, crate::invoke::class_op(ty::SOCKET, CLASS_CTL))?;
                 t.delete(cap);
                 Ok(fd)
@@ -1826,11 +1826,11 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
             // kind it claims: the same answer every other typed call gives a
             // forged handle, and the refusal is recorded.
             let tid = azos_sched::current_task_tid();
-            let live = azos_ipc::cap_store::read_table(tid, |t| t.peek_raw(raw).is_some()).unwrap_or(false);
+            let live = azos_caps::cap_store::read_table(tid, |t| t.peek_raw(raw).is_some()).unwrap_or(false);
             if live {
                 Status::CapKind.to_syscall_ret()
             } else {
-                note_typed_denial(kind, azos_ipc::cap::CapError::Stale);
+                note_typed_denial(kind, azos_caps::cap::CapError::Stale);
                 Status::CapStale.to_syscall_ret()
             }
         }
@@ -1876,7 +1876,7 @@ pub fn close_endpoint_of(tid: u32, raw: azos_abi::cap::CapHandle) -> i64 {
     // The slot is read, and removed, under the one table lock; the endpoint
     // pool is touched after it (`endpoint_create_cap`: never under a table
     // lock).
-    let closed = azos_ipc::cap_store::close(tid, raw, ty::ENDPOINT).map(|c| (c.resource, c.last_read));
+    let closed = azos_caps::cap_store::close(tid, raw, ty::ENDPOINT).map(|c| (c.resource, c.last_read));
     match closed {
         Some((r, last_server)) => {
             if last_server {
@@ -1885,7 +1885,7 @@ pub fn close_endpoint_of(tid: u32, raw: azos_abi::cap::CapHandle) -> i64 {
             0
         }
         None => {
-            note_typed_denial(ty::ENDPOINT, azos_ipc::cap::CapError::Stale);
+            note_typed_denial(ty::ENDPOINT, azos_caps::cap::CapError::Stale);
             Status::CapStale.to_syscall_ret()
         }
     }
@@ -2071,7 +2071,7 @@ fn copy_path_from_user<'a>(dst: &'a mut [u8], path_ptr: u64) -> Result<&'a [u8],
 /// The authority for the ops that change the tree (`NODE_MKDIRAT`,
 /// `NODE_UNLINKAT`, `NODE_RENAMEAT`, `NODE_TRUNCATEAT`), asked of the path
 /// the name joins to beneath its directory. A ring-3 caller must hold a `Cap<File>` with `WRITE`
-/// naming a directory tree that covers `path` (`azos_ipc::file_cap`,
+/// naming a directory tree that covers `path` (`azos_caps::file_cap`,
 /// minted only by the topology) and resolves for `op`: the tree's own caveats
 /// (an op mask, a quota) hold against the op, as an open's do. `strict`:
 /// `path` is an ENTRY of the tree (create, remove, rename — the directory it
@@ -2092,7 +2092,7 @@ fn fs_tree_gate(path: &[u8], strict: bool, op: u16) -> Result<(), i64> {
     if azos_sched::current_user_pt() == 0 {
         return Ok(());
     }
-    if !azos_ipc::file_cap::path_is_plain(path) {
+    if !azos_caps::file_cap::path_is_plain(path) {
         return Err(Status::Invalid.to_syscall_ret());
     }
     match held_tree_for(path, strict, CapPerms::WRITE, op) {
@@ -2128,7 +2128,7 @@ fn name_beneath(
     entry: bool,
     out: &mut [u8; azos_common::path::MAX_PATH],
 ) -> Result<usize, i64> {
-    let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
     name_in_root(dir_raw, op, name_ptr, entry, out, &mut root).map(|(n, _)| n)
 }
 
@@ -2149,7 +2149,7 @@ fn name_in_root(
     name_ptr: u64,
     entry: bool,
     out: &mut [u8; azos_common::path::MAX_PATH],
-    root: &mut [u8; azos_ipc::file_cap::TREE_PATH_MAX],
+    root: &mut [u8; azos_caps::file_cap::TREE_PATH_MAX],
 ) -> Result<(usize, usize), i64> {
     use azos_abi::error::Status;
     let root_len = dir_root_for(dir_raw, azos_abi::cap::CapPerms::READ, op, root)?;
@@ -2179,7 +2179,7 @@ fn fs_or_nosys() -> Result<&'static dyn crate::file_ops::FileOps, i64> {
 /// root ([`caller_root`]) and the joined path.
 fn mutate_at(dir_raw: u64, op: u16, name_ptr: u64, strict: bool, f: impl FnOnce(&dyn crate::file_ops::FileOps, &[u8], &[u8]) -> i64) -> i64 {
     let mut path = [0u8; azos_common::path::MAX_PATH];
-    let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
     let (n, root_len) = match name_in_root(dir_raw, op, name_ptr, true, &mut path, &mut root) { Ok(r) => r, Err(e) => return e };
     if let Err(e) = fs_tree_gate(&path[..n], strict, op) { return e; }
     match fs_or_nosys() { Ok(o) => f(o, caller_root(&root[..root_len]), &path[..n]), Err(e) => e }
@@ -2206,7 +2206,7 @@ pub fn sys_renameat(dir_raw: u64, from_ptr: u64, to_ptr: u64) -> i64 {
     use azos_abi::invoke::NODE_RENAMEAT;
     let mut from = [0u8; azos_common::path::MAX_PATH];
     let mut to = [0u8; azos_common::path::MAX_PATH];
-    let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
     let (nf, root_len) = match name_in_root(dir_raw, NODE_RENAMEAT, from_ptr, true, &mut from, &mut root) { Ok(r) => r, Err(e) => return e };
     let nt = match name_beneath(dir_raw, NODE_RENAMEAT, to_ptr, true, &mut to) { Ok(n) => n, Err(e) => return e };
     if let Err(e) = fs_tree_gate(&from[..nf], true, NODE_RENAMEAT) { return e; }
@@ -2238,7 +2238,7 @@ pub fn sys_readdirat(dir_raw: u64, name_ptr: u64, index: u64, name_out: u64, nam
         return Err(Status::Fault.to_syscall_ret());
     }
     let mut path = [0u8; azos_common::path::MAX_PATH];
-    let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
     let (n, root_len) = name_in_root(dir_raw, azos_abi::invoke::NODE_READDIR, name_ptr, false, &mut path, &mut root)?;
     let ops = fs_or_nosys()?;
     let Some((name, size, is_dir)) = ops.readdir_beneath(caller_root(&root[..root_len]), &path[..n], index as u32)? else { return Ok(None) };
@@ -2282,11 +2282,11 @@ pub(crate) fn entry_rights(path: &[u8], kind: azos_abi::fs::NodeKind) -> azos_ab
     if cfg!(feature = "rights-always-rw-canary") {
         return CapPerms::RW;
     }
-    let mask = azos_ipc::file_cap::trees_covering(path, kind != azos_abi::fs::NodeKind::Dir);
+    let mask = azos_caps::file_cap::trees_covering(path, kind != azos_abi::fs::NodeKind::Dir);
     let tid = azos_sched::current_task_tid();
     let write = mask != 0
-        && azos_ipc::cap_store::with_table(tid, |t| {
-            t.holds_kind_where(ty::FILE, CapPerms::WRITE, |r| azos_ipc::file_cap::tree_in(r, mask))
+        && azos_caps::cap_store::with_table(tid, |t| {
+            t.holds_kind_where(ty::FILE, CapPerms::WRITE, |r| azos_caps::file_cap::tree_in(r, mask))
         })
         .unwrap_or(false);
     if write { CapPerms::RW } else { CapPerms::READ }
@@ -2301,7 +2301,7 @@ pub fn sys_statat(dir_raw: u64, name_ptr: u64, out: u64) -> i64 {
     use azos_abi::syscall_nr::STAT_BYTES;
     if out == 0 { return azos_abi::error::Status::Fault.to_syscall_ret(); }
     let mut path = [0u8; azos_common::path::MAX_PATH];
-    let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
     let (n, root_len) = match name_in_root(dir_raw, azos_abi::invoke::NODE_STATAT, name_ptr, false, &mut path, &mut root) { Ok(r) => r, Err(e) => return e };
     let ops = match fs_or_nosys() { Ok(o) => o, Err(e) => return e };
     let st = match ops.stat_beneath(caller_root(&root[..root_len]), &path[..n]) { Ok(st) => st, Err(e) => return e };
@@ -2318,7 +2318,7 @@ pub fn sys_statfsat(dir_raw: u64, name_ptr: u64, out: u64, out_len: u64) -> i64 
     if out_len < STATFS_BYTES as u64 { return Status::Invalid.to_syscall_ret(); }
     if out == 0 { return Status::Fault.to_syscall_ret(); }
     let mut path = [0u8; azos_common::path::MAX_PATH];
-    let mut root = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
     let (n, root_len) = match name_in_root(dir_raw, azos_abi::invoke::NODE_STATFS, name_ptr, false, &mut path, &mut root) { Ok(r) => r, Err(e) => return e };
     let ops = match fs_or_nosys() { Ok(o) => o, Err(e) => return e };
     let st = match ops.statfs_beneath(caller_root(&root[..root_len]), &path[..n]) { Ok(st) => st, Err(e) => return e };
@@ -2984,9 +2984,9 @@ fn recv_bounced(fd: u64, buf_ptr: u64, count: usize) -> i64 {
 
 // ── Cap<Socket> typed handlers (567-570) ─────────────────────────────────────
 
-fn errno_for_socket_err(e: azos_ipc::cap::CapError) -> i64 {
+fn errno_for_socket_err(e: azos_caps::cap::CapError) -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
     // Every typed refusal in this file reaches the recorder here — the one
     // choke point all twelve of these functions share. `Contained` is filtered
     // inside `note_typed_denial`, not here.
@@ -3009,7 +3009,7 @@ fn errno_for_socket_err(e: azos_ipc::cap::CapError) -> i64 {
 pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
     use azos_abi::cap::CapPerms;
     use azos_abi::error::Status;
-    use azos_ipc::cap::targets::Socket;
+    use azos_caps::cap::targets::Socket;
 
     let bind = if addr_ptr == 0 && addr_len == 0 {
         None
@@ -3028,7 +3028,7 @@ pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
     let tid = azos_sched::current_task_tid();
     // a socket the task opened itself is giftable
     // (DELEGATE); abitest moves one to epsrv over the 582 exchange.
-    match azos_ipc::cap_store::grant::<Socket>(tid, CapPerms::RW_DELEGATE, fd as u32) {
+    match azos_caps::cap_store::grant::<Socket>(tid, CapPerms::RW_DELEGATE, fd as u32) {
         Some(cap) => cap.raw().as_raw() as i64,
         None => {
             // Undo the create. A socket no capability names would hold one of
@@ -3052,7 +3052,7 @@ pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
 fn socket_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result<u64, i64> {
     use azos_abi::cap::CapHandle;
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::Socket, Cap};
+    use azos_caps::cap::{targets::Socket, Cap};
 
     let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_task_tid();
@@ -3060,8 +3060,8 @@ fn socket_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result
     // the link grant a containment refusal is retried without that step, and the
     // untyped handler they end in decides it. Every other caller is refused here.
     let link_op = matches!(op, azos_abi::invoke::NODE_CONNECT | azos_abi::invoke::NODE_SEND | azos_abi::invoke::NODE_SENDTO);
-    let resolved = azos_ipc::cap_store::with_table(tid, |t| match t.get_op(cap, need, op) {
-        Err(azos_ipc::cap::CapError::Contained) if link_op && link_grant_in(t) => t.get_op_uncontained(cap, need, op),
+    let resolved = azos_caps::cap_store::with_table(tid, |t| match t.get_op(cap, need, op) {
+        Err(azos_caps::cap::CapError::Contained) if link_op && link_grant_in(t) => t.get_op_uncontained(cap, need, op),
         r => r,
     });
     match resolved {
@@ -3149,7 +3149,7 @@ pub fn sys_accept_typed(cap_raw: u64) -> i64 {
 pub fn accept_into(fd: i32, owner: u32, tid: u32) -> Result<u32, i64> {
     use azos_abi::cap::CapPerms;
     use azos_abi::error::Status;
-    use azos_ipc::cap::targets::Socket;
+    use azos_caps::cap::targets::Socket;
 
     if untyped_write_contained() {
         return Err(E_CONTAINED);
@@ -3158,7 +3158,7 @@ pub fn accept_into(fd: i32, owner: u32, tid: u32) -> Result<u32, i64> {
     if conn < 0 {
         return Err(accept_failure(conn));
     }
-    match azos_ipc::cap_store::grant::<Socket>(tid, CapPerms::RW_DELEGATE, conn as u32) {
+    match azos_caps::cap_store::grant::<Socket>(tid, CapPerms::RW_DELEGATE, conn as u32) {
         Some(cap) => Ok(cap.raw().as_raw()),
         None => {
             socket_close(conn);
@@ -4002,7 +4002,7 @@ fn cap_lookup_kernel_endpoint(key: u16, badge: u32) -> i64 {
     if key == 0 || (key as u64) >= azos_ipc::endpoint::KERNEL_HOST_KEYS as u64 {
         return Status::Invalid.to_syscall_ret();
     }
-    let found = azos_ipc::cap_store::read_own_table(|t| {
+    let found = azos_caps::cap_store::read_own_table(|t| {
         t.lookup_where(azos_abi::cap::ty::ENDPOINT, |r, b, _| {
             b == badge && azos_ipc::endpoint::host_key_of_ref(r) == Some(key)
         })
@@ -4026,7 +4026,7 @@ fn cap_lookup_shm(resource: u32) -> i64 {
 fn cap_lookup_in_own_table(kind: azos_abi::cap::CapType, resource: u32) -> i64 {
     use azos_abi::error::Status;
     // lock-free with Kconfig RCU_QSBR (`cap_store::read_own_table`).
-    match azos_ipc::cap_store::read_own_table(|t| t.lookup(kind, resource)) {
+    match azos_caps::cap_store::read_own_table(|t| t.lookup(kind, resource)) {
         Some(Some(h)) => h.as_raw() as i64,
         // Holds no such capability. NOT recorded as a capability denial: a
         // program asking what it has is not a program reaching for what it

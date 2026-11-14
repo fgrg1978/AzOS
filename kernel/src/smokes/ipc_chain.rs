@@ -50,7 +50,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{MsgDesc, MSG_LATE, MSG_VERSION};
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY};
-use azos_ipc::cap::CapPerms;
+use azos_caps::cap::CapPerms;
 use azos_syscall::SyscallOut;
 
 const PRIO: u32 = 12;

@@ -25,7 +25,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY};
-use azos_ipc::cap::CapPerms;
+use azos_caps::cap::CapPerms;
 use azos_syscall::SyscallOut;
 
 const PRIO: u32 = 12;

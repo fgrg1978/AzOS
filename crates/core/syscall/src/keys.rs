@@ -9,7 +9,7 @@
 //!
 //! # What this file adds to the policy
 //!
-//! * **Containment.** While the system is contained (`azos_ipc::cap::degraded_active`)
+//! * **Containment.** While the system is contained (`azos_caps::cap::degraded_active`)
 //!   no fresh secret is minted (`generate` of a volatile key, `import`, `derive`,
 //!   `unwrap` answer `DENIED`); opening a named key, whose secret the board
 //!   determines, is served, and so are the uses and `destroy`.

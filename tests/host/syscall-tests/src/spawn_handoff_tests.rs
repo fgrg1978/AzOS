@@ -18,8 +18,8 @@ use crate::spawn_handoff::{
 use azos_abi::cap::{ty, CapHandle, CapPerms, CapType};
 use azos_abi::error::Status;
 use azos_abi::ushell::{Move, Role, RoleEntry, ROLE_NONE, STARTUP_ROLES};
-use azos_ipc::cap::{derive_warrant, CapError, DeriveSpec, Warrant};
-use azos_ipc::cap_store::{self, CapXfer};
+use azos_caps::cap::{derive_warrant, CapError, DeriveSpec, Warrant};
+use azos_caps::cap_store::{self, CapXfer};
 use azos_ipc::endpoint::{endpoint_named_cap, endpoint_release_all};
 
 /// Cap-store pool slots and TIDs no other file binds.
@@ -62,7 +62,7 @@ fn scene(lent_rights: CapPerms) -> Scene {
         ipc_task_pool::shim_bind(tid, slot);
         cap_store::reset(tid);
     }
-    azos_ipc::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
+    azos_caps::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
     let root = endpoint_named_cap(SERVER, CapPerms::RW_DELEGATE, b"ho_term").expect("the server's grant").raw();
     let resource = held(SERVER, root).unwrap().2;
     let badged = cap_store::mint_badged(SERVER, root, BADGE, CapPerms::WRITE.union(CapPerms::DELEGATE)).unwrap();
@@ -228,7 +228,7 @@ fn a_kernel_stamped_badge_and_its_copies_are_refused() {
     let _g = serial();
     let s = scene(CapPerms::WRITE.union(CapPerms::TRANSFER));
     let rights = CapPerms::WRITE.union(CapPerms::DELEGATE);
-    let seeded = cap_store::grant_badged::<azos_ipc::cap::targets::Endpoint>(SHELL, rights, s.resource, 5)
+    let seeded = cap_store::grant_badged::<azos_caps::cap::targets::Endpoint>(SHELL, rights, s.resource, 5)
         .expect("a seeded badged grant")
         .raw();
     assert_eq!(plan(SHELL, &[entry(seeded, false)]).err(), Some(Status::CapPerms), "a seeded badge was handed on");
@@ -238,7 +238,7 @@ fn a_kernel_stamped_badge_and_its_copies_are_refused() {
     assert_ne!(w.flags & Warrant::STAMPED, 0, "a derive dropped the stamp");
     assert_eq!(plan(SHELL, &[entry(copy, false)]).err(), Some(Status::CapPerms), "a stamped badge's copy was handed on");
     // The same stamp, DUPed to the shell by a peer through a message.
-    let peer_seeded = cap_store::grant_badged::<azos_ipc::cap::targets::Endpoint>(CHILD, rights, s.resource, 6).unwrap().raw();
+    let peer_seeded = cap_store::grant_badged::<azos_caps::cap::targets::Endpoint>(CHILD, rights, s.resource, 6).unwrap().raw();
     let mut x = CapXfer::new(peer_seeded, true);
     x.rights = Some(CapPerms::WRITE.union(CapPerms::TRANSFER));
     let mut out = [CapHandle::from_raw(0); 1];
@@ -415,7 +415,7 @@ const FD: u32 = 33;
 /// a capability.
 #[test]
 fn the_undo_puts_back_what_moved_at_each_failure_point() {
-    use azos_ipc::cap::targets::{File, Shm};
+    use azos_caps::cap::targets::{File, Shm};
     let _g = serial();
     let s = scene(CapPerms::WRITE.union(CapPerms::TRANSFER));
     crate::file_ops::set_file_ops(&OWNERS_OPS);

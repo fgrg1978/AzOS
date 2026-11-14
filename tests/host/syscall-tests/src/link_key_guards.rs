@@ -276,7 +276,7 @@ impl Holder {
         let mut doms = Doms::default();
         let tid = doms.task_in_domain([0xA1; 32]);
         ipc_task_pool::shim_bind(tid, SLOT);
-        azos_ipc::cap_store::reset(tid);
+        azos_caps::cap_store::reset(tid);
         azos_sched::set_current_task_tid(tid);
         set_cap_deny_typed_recorder(typed_recorder);
         let cap = azos_ipc::endpoint::kernel_endpoint_cap_ops(tid, perms, key::LINK_KEY, 0, ops).expect("grant");
@@ -290,7 +290,7 @@ impl Holder {
 
 impl Drop for Holder {
     fn drop(&mut self) {
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         ipc_task_pool::shim_kill(self.tid);
         azos_sched::shim_unbind_domains();
         crate::link_key::__link_key_read_hook_clear_for_tests();
@@ -372,10 +372,10 @@ fn containment_does_not_block_node_key() {
     let _g = serial();
     crate::link_key::set_link_key_read_hook(ok_hook);
     let h = Holder::new(CapPerms::READ, NODE_KEY_OPS);
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let id = h.client().node_key();
     let statics = h.client().kernel_static();
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert!(id.unwrap().is_ok(), "containment stopped the identity");
     assert!(statics.is_err());
 }

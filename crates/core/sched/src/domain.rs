@@ -14,7 +14,7 @@
 //!
 //! What lives here, and who reads it:
 //!
-//! * the capability table: `azos_ipc::cap_store` indexes its tables by
+//! * the capability table: `azos_caps::cap_store` indexes its tables by
 //!   [`index`] (one table per domain slot, wiped when the last member exits),
 //!   so a thread, an exec'ing thread that takes its process over, and the
 //!   process id all reach one table with no hand-over;

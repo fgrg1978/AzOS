@@ -48,7 +48,7 @@ fn fresh_tid() -> u32 {
 static ESTOP: AtomicBool = AtomicBool::new(false);
 
 fn test_halt() -> bool {
-    ESTOP.load(SeqCst) || azos_ipc::cap::degraded_active()
+    ESTOP.load(SeqCst) || azos_caps::cap::degraded_active()
 }
 
 /// The kernel's gate answers 0 for a latched e-stop and at the CONTAINED
@@ -177,14 +177,14 @@ impl Drop for Scene {
         GATE_REFUSES.store(false, SeqCst);
         ESTOP.store(false, SeqCst);
         L0_CAP.store(100, SeqCst);
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         set_gpio_probe(None);
         set_pwm_probe(None);
         for id in 0..WHEELS.len() as u32 {
             azos_robot::motor_release(id);
         }
         azos_drv_actuator::motor_pid::motor_pid_enable(self.pid_enabled);
-        azos_ipc::cap_store::reset(self.tid);
+        azos_caps::cap_store::reset(self.tid);
         ipc_task_pool::shim_kill(self.tid);
     }
 }
@@ -196,11 +196,11 @@ fn scene() -> Scene {
     set_provider_check(served);
     let tid = fresh_tid();
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
     ESTOP.store(false, SeqCst);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     azos_robot::motor::set_motor_halt(test_halt);
     azos_robot::motor::set_motor_gate(test_gate);
     azos_robot::motor::set_motor_cap(test_cap);
@@ -250,13 +250,13 @@ enum Halt {
 fn arm(h: Halt) {
     match h {
         Halt::Estop => ESTOP.store(true, SeqCst),
-        Halt::Contained => azos_ipc::cap::degraded_set(true),
+        Halt::Contained => azos_caps::cap::degraded_set(true),
     }
 }
 
 fn disarm() {
     ESTOP.store(false, SeqCst);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
 }
 
 // ── Per-wheel ops: the halt rule ───────────────────────────────────────────
@@ -469,9 +469,9 @@ fn angle_reads_the_named_wheel_and_a_refusal_reads_nothing() {
     assert_eq!(azos_robot::shim_encoder_reads(), reads, "a refused call read the encoders");
     assert_eq!(who(&s, 0, CapPerms::READ).angle(), Out::ok(1234));
     assert_eq!(who(&s, 1, CapPerms::READ).angle(), Out::ok(-5678));
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(who(&s, 1, CapPerms::READ).angle(), Out::ok(-5678), "a read stays live while contained");
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(who(&s, 2, CapPerms::READ).angle(), Out::err(outcome::BAD_ARGUMENT));
 }
 
@@ -520,7 +520,7 @@ fn one_wheel_is_not_the_pair() {
     azos_drv_actuator::motor_pid::motor_pid_enable(true);
     for other in [None, Some(CapPerms::READ)] {
         DENIALS.lock().unwrap().clear();
-        azos_ipc::cap_store::reset(s.tid);
+        azos_caps::cap_store::reset(s.tid);
         let mut left = holding(&s, 0, CapPerms::RW);
         if let Some(p) = other {
             let _ = holding(&s, 1, p);
@@ -565,14 +565,14 @@ fn the_pid_ops_stay_contained_disable_included() {
     let mut l = holding(&s, 0, CapPerms::RW);
     azos_drv_actuator::motor_pid::motor_pid_enable(true);
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     for (name, code) in every_pid_write(&mut l) {
         assert_eq!(code, outcome::DENIED, "{name} while contained");
     }
     assert!(l.pid_enabled().is_ok(), "the READ went dark while contained");
     assert_eq!(denials(), vec![], "containment is not a denial");
 
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(l.pid_enable(true), Out::ok(()), "the pair holder was refused once cleared");
 }
 
@@ -649,12 +649,12 @@ fn an_estop_is_carried_out_while_contained() {
     assert_eq!(denials(), vec![(ENDPOINT_CODE, MISSING_PERMS); 2], "one record per refused call");
     assert_eq!(ESTOPS.load(SeqCst), 0, "a refused e-stop was carried out");
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     DENIALS.lock().unwrap().clear();
     assert_eq!(who(&s, 1, CapPerms::WRITE).estop(), Out::ok(()), "refused while contained");
     assert_eq!(ESTOPS.load(SeqCst), 1);
     assert_eq!(denials(), vec![], "an e-stop that was carried out wrote a denial");
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
 
     __estop_handler_clear_for_tests();
     assert_eq!(who(&s, 0, CapPerms::WRITE).estop(), Out::err(outcome::FAULT), "no handler armed");
@@ -1167,7 +1167,7 @@ fn one_wheel_cannot_command_the_drivetrain() {
     let _ = azos_robot::shim_take_motor_cmds();
     for other in [None, Some(CapPerms::READ)] {
         DENIALS.lock().unwrap().clear();
-        azos_ipc::cap_store::reset(s.tid);
+        azos_caps::cap_store::reset(s.tid);
         let mut left = holding(&s, 0, CapPerms::RW);
         if let Some(p) = other {
             let _ = holding(&s, 1, p);
@@ -1569,7 +1569,7 @@ fn a_drive_held_by_a_task_that_is_gone_is_not_replayed() {
 /// **Canary** `quota-idempotent-charged-canary`: a dry drive is charged like any op.
 #[test]
 fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
-    use azos_ipc::cap::{caveat, CapExt, Caveat, Caveats, Warrant};
+    use azos_caps::cap::{caveat, CapExt, Caveat, Caveats, Warrant};
     let _g = serial();
     let s = scene();
     let base = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant");
@@ -1577,7 +1577,7 @@ fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
         caveats: Caveats::NONE.with(Caveat::new(caveat::QUOTA, 3)).expect("QUOTA"),
         ..Warrant::ROOT
     };
-    let raw = azos_ipc::cap_store::with_table(s.tid, |t| {
+    let raw = azos_caps::cap_store::with_table(s.tid, |t| {
         let h = azos_abi::cap::CapHandle::from_raw(base.raw().0);
         let (ty, perms, resource) = t.peek_raw(h).expect("live");
         let ext = t.ext_of(h).unwrap_or(CapExt::NONE);
@@ -1585,7 +1585,7 @@ fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
     })
     .expect("table");
     let left = || {
-        azos_ipc::cap_store::read_table(s.tid, |t| {
+        azos_caps::cap_store::read_table(s.tid, |t| {
             t.warrant_of(azos_abi::cap::CapHandle::from_raw(raw)).unwrap().caveats.as_slice()[0].arg
         })
         .unwrap()
@@ -1606,17 +1606,17 @@ fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
 
 // ── The capability's QUOTA, charged where the op is known ───────────────────
 //
-// `azos_ipc::cap` (`quota`, `charge_hosted`, `charge_effect`) and the two
+// `azos_caps::cap` (`quota`, `charge_hosted`, `charge_effect`) and the two
 // places that call them: `khost::admit` (the call) and `motor_host::through_gate`
 // (the effect).
 
 /// A grant of the hosted interface `key` for `badge` whose warrant carries
 /// `caveats`: the handle (raw) in `s`'s table.
 fn caveated(s: &Scene, key: u16, badge: u32, rights: CapPerms, caveats: &[(u8, u64)]) -> u32 {
-    use azos_ipc::cap::{ty, Caveat, Caveats, Warrant};
+    use azos_caps::cap::{ty, Caveat, Caveats, Warrant};
     let cap = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, rights, key, badge).expect("grant");
     let caveats = caveats.iter().fold(Caveats::NONE, |c, &(k, a)| c.with(Caveat::new(k, a)).unwrap());
-    azos_ipc::cap_store::with_table(s.tid, |t| {
+    azos_caps::cap_store::with_table(s.tid, |t| {
         let (_, perms, res) = t.peek_raw(cap.raw()).expect("live");
         let ext = t.ext_of(cap.raw()).expect("live");
         t.grant_warranted(ty::ENDPOINT, perms, res, ext, Warrant { caveats, ..Warrant::ROOT })
@@ -1662,7 +1662,7 @@ fn a_hosted_call_takes_one_use_and_a_query_takes_none() {
     use azos_devif::ConfigIdl as C;
     let _g = serial();
     let s = scene();
-    let ep = caveated(&s, key::CONFIG, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::count(2).unwrap())]);
+    let ep = caveated(&s, key::CONFIG, 0, CapPerms::RW, &[(azos_caps::cap::caveat::QUOTA, azos_caps::cap::quota::count(2).unwrap())]);
     let since = newest_seq();
     let call = |op: u16| {
         azos_ipc::endpoint::endpoint_resolve(s.tid, ep).expect("a hosted endpoint resolves whatever the quota");
@@ -1678,7 +1678,7 @@ fn a_hosted_call_takes_one_use_and_a_query_takes_none() {
     assert!(call(C::OP_GET).is_some(), "a query is not refused by a spent quota");
     let r = quota_records(since);
     assert_eq!(r.len(), 1, "{r:?}");
-    assert_eq!(r[0].n[0], azos_ipc::cap::caveat::QUOTA as u64 | azos_ipc::cap::QUOTA_SPENT << 16);
+    assert_eq!(r[0].n[0], azos_caps::cap::caveat::QUOTA as u64 | azos_caps::cap::QUOTA_SPENT << 16);
 }
 
 /// **An effect is charged where the gate sees it, and a stop never.** A wheel's
@@ -1695,7 +1695,7 @@ fn a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop() {
     let s = scene();
     azos_robot::motor::set_motor_gate(open_gate);
     set_effect_gate(pass_gate);
-    let ep = caveated(&s, key::MOTOR, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::window(2, 40))]);
+    let ep = caveated(&s, key::MOTOR, 0, CapPerms::RW, &[(azos_caps::cap::caveat::QUOTA, azos_caps::cap::quota::window(2, 40))]);
     let since = newest_seq();
     let mut w = MotorServer(
         crate::khost::admit(key::MOTOR, s.tid, ep, azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_SPEED)).ok().expect("a call to the wheel is not charged"),
@@ -1711,7 +1711,7 @@ fn a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop() {
     assert_eq!(w.drive(DIR_FORWARD, 10).code, outcome::REFUSED, "the quota stays spent");
     let r = quota_records(since);
     assert!(r.iter().any(|x| x.verdict == azos_decision::Verdict::Refuse as u8), "{r:?}");
-    assert!(r.iter().any(|x| x.verdict == azos_decision::Verdict::Admit as u8 && x.n[0] >> 16 & 0xff == azos_ipc::cap::QUOTA_OVERRUN), "{r:?}");
+    assert!(r.iter().any(|x| x.verdict == azos_decision::Verdict::Admit as u8 && x.n[0] >> 16 & 0xff == azos_caps::cap::QUOTA_OVERRUN), "{r:?}");
 }
 
 // ── The generation of the device a capability names ─────────────────────────
@@ -1730,7 +1730,7 @@ fn motor_hdr() -> u64 {
 /// generation, and the old capability is still admitted.
 #[test]
 fn a_wheel_initialised_again_makes_its_old_capabilities_stale() {
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
     let _g = serial();
     let s = scene();
     let grant = |wheel: u32| azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, wheel).expect("grant").raw().0;
@@ -1761,7 +1761,7 @@ fn a_motor_pid_op_takes_a_use_and_the_effect_ops_do_not() {
     use azos_devif::MotorIdl as M;
     let _g = serial();
     let s = scene();
-    let ep = caveated(&s, key::MOTOR, 0, CapPerms::RW, &[(azos_ipc::cap::caveat::QUOTA, azos_ipc::cap::quota::count(2).unwrap())]);
+    let ep = caveated(&s, key::MOTOR, 0, CapPerms::RW, &[(azos_caps::cap::caveat::QUOTA, azos_caps::cap::quota::count(2).unwrap())]);
     let hdr = |op| azos_idl::header(M::ID, M::LEVEL, op);
     let call = |op| crate::khost::admit(key::MOTOR, s.tid, ep, hdr(op)).is_ok();
     for _ in 0..3 {
@@ -1784,7 +1784,7 @@ fn a_motor_pid_op_takes_a_use_and_the_effect_ops_do_not() {
 #[test]
 fn a_stale_wheel_capability_still_stops_the_wheel_and_does_nothing_else() {
     use azos_devif::MotorIdl as M;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
     let _g = serial();
     let s = scene();
     azos_robot::motor::set_motor_gate(open_gate);
@@ -1816,7 +1816,7 @@ fn a_stale_wheel_capability_still_stops_the_wheel_and_does_nothing_else() {
 fn a_wheel_wired_again_without_slot_ext_keeps_its_capabilities() {
     let _g = serial();
     let s = scene();
-    if azos_ipc::cap::SLOT_EXT {
+    if azos_caps::cap::SLOT_EXT {
         return;
     }
     let old = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant").raw().0;

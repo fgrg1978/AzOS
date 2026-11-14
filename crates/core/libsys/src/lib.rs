@@ -2287,7 +2287,7 @@ pub const SHM_RW: u64 = 1;
 // the value up.
 //
 // The capability tables are indexed by **task pool slot**, not by TID
-// (`crates/core/ipc/src/cap_store.rs`). TIDs are monotone and `MAX_TASKS` is 64,
+// (`crates/core/caps/src/cap_store.rs`). TIDs are monotone and `MAX_TASKS` is 64,
 // so a TID-indexed table made every typed syscall fail permanently once a
 // long-lived board had created its 64th task. `ipctest` pushes past that
 // boundary on purpose.
@@ -2566,7 +2566,7 @@ pub fn cap_derive(ep: u32, rights: u16, badge: u32, expiry_ns: u64) -> isize {
 /// Mint a copy of the unbadged endpoint capability `ep` carrying `badge`, with
 /// `rights` (`CapPerms` bits), lapsing at `expiry_ns` (absolute ns on the MONO
 /// clock; 0 none) and the `caveats` (`(kind, argument)`, at most
-/// [`invoke_abi::ENDPOINT_DERIVE_CAVEATS_MAX`]; `azos_ipc::cap::caveat` names
+/// [`invoke_abi::ENDPOINT_DERIVE_CAVEATS_MAX`]; `azos_caps::cap::caveat` names
 /// the kinds) after the source's (`ENDPOINT_DERIVE`). The new handle, or a
 /// negative error: `Invalid` for more caveats than fit, `CapPerms` for a
 /// kind the kernel does not know.

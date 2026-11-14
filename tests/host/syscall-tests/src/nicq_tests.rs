@@ -18,7 +18,7 @@ use azos_abi::cap::{CapPerms, CapHandle};
 use azos_abi::error::Status;
 use azos_abi::invoke::{QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_KICK, INVOKE_REGS};
 use azos_abi::nic_queue::{self as nq, Desc};
-use azos_ipc::cap::targets::NicQueue;
+use azos_caps::cap::targets::NicQueue;
 use azos_ipc::memobj::{memobj_create_cap, memobj_page_phys_ref, memobj_release_cap, MemPerms, MemSpec};
 use azos_rings::region::{BytesProducer, RingStep, SlotInfo, SpscBytes, RING_HEAD};
 use azos_sched::futex::{shim_take_calls, Key};
@@ -52,7 +52,7 @@ fn scene() -> Scene {
     let g = serial();
     let tid = NEXT_TID.fetch_add(1, SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
     azos_sched::scheduler::set_current_syscall_filter(azos_sched::filter::SyscallFilter::disabled());
@@ -67,14 +67,14 @@ fn scene() -> Scene {
 
 /// The capability for queue `queue` of `ifindex`, with `perms`.
 fn queue_cap(s: &Scene, ifindex: u8, queue: u8, perms: CapPerms) -> u64 {
-    azos_ipc::cap_store::grant::<NicQueue>(s.tid, perms, nq::resource(ifindex, queue)).expect("a handle").raw().0 as u64
+    azos_caps::cap_store::grant::<NicQueue>(s.tid, perms, nq::resource(ifindex, queue)).expect("a handle").raw().0 as u64
 }
 
 /// A ring region the program made: `pages` zero-filled contiguous pages.
 /// The handle (every right) and the packed reference.
 fn region(s: &Scene, pages: usize) -> (u64, u32) {
     let cap = memobj_create_cap(s.tid, pages, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
-    let r = azos_ipc::cap_store::get(s.tid, cap, CapPerms::READ).expect("the capability resolves");
+    let r = azos_caps::cap_store::get(s.tid, cap, CapPerms::READ).expect("the capability resolves");
     (cap.raw().0 as u64, r)
 }
 
@@ -237,9 +237,9 @@ static HOOK_RX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// receive pass then finds the ring gone and ends the attachment.
 fn lose_the_receive_ring() {
     let tid = HOOK_TID.load(SeqCst);
-    let rx_cap: azos_ipc::cap::Cap<azos_ipc::cap::targets::Shm> =
-        azos_ipc::cap::Cap::from_raw(CapHandle::from_raw(HOOK_RX.load(SeqCst) as u32));
-    azos_ipc::cap_store::with_table(tid, |t| memobj_release_cap(tid, t, rx_cap)).expect("table").expect("freed");
+    let rx_cap: azos_caps::cap::Cap<azos_caps::cap::targets::Shm> =
+        azos_caps::cap::Cap::from_raw(CapHandle::from_raw(HOOK_RX.load(SeqCst) as u32));
+    azos_caps::cap_store::with_table(tid, |t| memobj_release_cap(tid, t, rx_cap)).expect("table").expect("freed");
     crate::nicq::rx_sink(2, &frame(MAC_A, 60, 7), 1);
 }
 
@@ -289,7 +289,7 @@ fn the_attach_refuses_the_primary_interface_and_every_malformed_request() {
     assert_eq!(try_attach(3, 0, CapPerms::RW, rx.0, tx.0), Status::NoDevice.to_syscall_ret(), "no eth2");
     assert_eq!(try_attach(2, 0, CapPerms::RW, rx.0, rx.0), Status::Invalid.to_syscall_ret(), "one region for both");
     assert_eq!(try_attach(2, 0, CapPerms::READ, rx.0, tx.0), Status::CapPerms.to_syscall_ret(), "READ takes no queue");
-    let ro = azos_ipc::cap::objref::grant_packed::<azos_ipc::cap::targets::Shm>(s.tid, CapPerms::READ, rx.1)
+    let ro = azos_caps::cap::objref::grant_packed::<azos_caps::cap::targets::Shm>(s.tid, CapPerms::READ, rx.1)
         .expect("a handle").raw().0 as u64;
     assert_eq!(try_attach(2, 0, CapPerms::RW, ro, tx.0), Status::CapPerms.to_syscall_ret(), "the kernel fills rx");
     assert!(!azos_net::nic_queue::taken(2), "nothing refused took eth1");
@@ -317,9 +317,9 @@ fn the_queue_goes_back_to_the_stack_on_detach_exit_and_a_lost_region() {
     let _ = b;
 
     let c = attach(&s);
-    let rx_cap: azos_ipc::cap::Cap<azos_ipc::cap::targets::Shm> =
-        azos_ipc::cap::Cap::from_raw(CapHandle::from_raw(c.rx.0 as u32));
-    azos_ipc::cap_store::with_table(s.tid, |t| memobj_release_cap(s.tid, t, rx_cap)).expect("table").expect("freed");
+    let rx_cap: azos_caps::cap::Cap<azos_caps::cap::targets::Shm> =
+        azos_caps::cap::Cap::from_raw(CapHandle::from_raw(c.rx.0 as u32));
+    azos_caps::cap_store::with_table(s.tid, |t| memobj_release_cap(s.tid, t, rx_cap)).expect("table").expect("freed");
     crate::nicq::rx_sink(2, &frame(MAC_A, 60, 7), 1);
     assert!(!azos_net::nic_queue::taken(2), "a lost receive ring ends the attachment");
     let _ = c.tx;

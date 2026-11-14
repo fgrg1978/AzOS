@@ -9,7 +9,7 @@
 // source, the loopback and the lock are the ones the other tests use. The
 // record's first number is `azos_decision::receipt::word`, the constructor
 // the capability resolve writes it with
-// (`azos_ipc::cap::caveat::receipt::record_word` calls it): the words below
+// (`azos_caps::cap::caveat::receipt::record_word` calls it): the words below
 // come from the production function, not from a hand-written layout. The
 // resolve half (a real refused use, the record it writes and its chain text)
 // is `tests/host/cap-tests/src/b3.rs`, which asserts the very numbers line

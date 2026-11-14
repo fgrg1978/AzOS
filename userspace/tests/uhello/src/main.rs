@@ -9,7 +9,7 @@
 //! call its seccomp profile does not allow, and is killed by it.
 //!
 //! THE REFUSAL CHECK. The kernel installs `UHELLO.ELF`'s profile at exec
-//! (`crates/core/sched/src/seccomp.rs`, `IMAGE_PROFILES`): putchar, exit and
+//! (`crates/core/caps/src/seccomp.rs`, `IMAGE_PROFILES`): putchar, exit and
 //! write. The call outside it is `SYS_IPC_CALL`, with a null
 //! capability. Filtered, the call never returns: the kernel records the
 //! denial and kills the task (exit 159, `seccomp_deny_kill`). Unfiltered, the

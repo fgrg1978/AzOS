@@ -53,7 +53,7 @@ fn fresh_tid() -> u32 {
 /// these tests to reach the code under test at all. Nothing dereferences it.
 fn as_user_with_recorder(tid: u32) {
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     set_cap_deny_recorder(recorder);
     azos_sched::set_current_user_pt(0xBAD0_0000);
@@ -94,7 +94,7 @@ fn a_granted_capability_records_nothing() {
     let _g = serial();
     let tid = fresh_tid();
     as_user_with_recorder(tid);
-    assert!(azos_ipc::cap_store::with_table(tid, |t| t.grant_raw(ty::IRQ, CapPerms::RW, 3))
+    assert!(azos_caps::cap_store::with_table(tid, |t| t.grant_raw(ty::IRQ, CapPerms::RW, 3))
         .flatten()
         .is_some());
 
@@ -198,7 +198,7 @@ fn seen_typed() -> Vec<(u8, u32)> {
 #[test]
 fn a_typed_denial_is_recorded_with_its_kind_and_reason() {
     use azos_abi::cap::CapKind;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
 
     let _g = serial();
     arm_typed();
@@ -261,7 +261,7 @@ fn every_cap_kind_has_its_own_recorder_code() {
 #[test]
 fn containment_is_not_recorded_as_a_capability_denial() {
     use azos_abi::cap::CapKind;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
 
     let _g = serial();
     arm_typed();
@@ -291,7 +291,7 @@ fn containment_is_not_recorded_as_a_capability_denial() {
 /// revoked call resolves. Record the miss's refusal twice: two records.
 #[test]
 fn a_revoked_endpoint_after_a_cached_hit_is_refused_and_recorded_once() {
-    use azos_ipc::cap::{targets::Endpoint, Cap, CapError};
+    use azos_caps::cap::{targets::Endpoint, Cap, CapError};
     use azos_ipc::endpoint::{endpoint_named_cap, endpoint_release_all, resolve_cache};
 
     /// The server's pool slot: any but `SLOT`, rebound here.
@@ -299,7 +299,7 @@ fn a_revoked_endpoint_after_a_cached_hit_is_refused_and_recorded_once() {
     let _g = serial();
     let server = fresh_tid();
     ipc_task_pool::shim_bind(server, SERVER_SLOT);
-    azos_ipc::cap_store::reset(server);
+    azos_caps::cap_store::reset(server);
     let tid = fresh_tid();
     as_user_with_recorder(tid);
     resolve_cache::clear(SLOT);
@@ -316,7 +316,7 @@ fn a_revoked_endpoint_after_a_cached_hit_is_refused_and_recorded_once() {
     }
     assert_eq!(seen_typed(), vec![], "a granted call recorded a denial");
 
-    azos_ipc::cap_store::revoke(tid, cap);
+    azos_caps::cap_store::revoke(tid, cap);
     assert_eq!(endpoint_dest_at(SLOT, tid, raw), None, "a revoked capability resolved");
     assert_eq!(
         seen_typed(),
@@ -325,7 +325,7 @@ fn a_revoked_endpoint_after_a_cached_hit_is_refused_and_recorded_once() {
     );
 
     endpoint_release_all(server);
-    azos_ipc::cap_store::reset(server);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(server);
+    azos_caps::cap_store::reset(tid);
     resolve_cache::clear(SLOT);
 }

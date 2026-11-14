@@ -46,7 +46,7 @@ use azos_abi::error::Status;
 use azos_abi::ipc_msg::MsgDesc;
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_REPLY};
 use azos_devif::{outcome, Buzzer, BuzzerCall, BuzzerClient, BuzzerDirect, BuzzerIdl, BuzzerPlaced, Out};
-use azos_ipc::cap::CapPerms;
+use azos_caps::cap::CapPerms;
 use azos_syscall::kcall::{self, KernelEndpoint};
 use azos_syscall::SyscallOut;
 
@@ -181,7 +181,7 @@ fn guard_client(_: usize) {
     GUARD_RC[1].store(under_lock.unwrap_or(0), Ordering::Release);
     // From the closure of `cap_store::with_table`: the capability table's lock
     // is held for the closure.
-    let under_table = azos_ipc::cap_store::with_table(me, |_| kcall::call(h, &mut m).err()).flatten();
+    let under_table = azos_caps::cap_store::with_table(me, |_| kcall::call(h, &mut m).err()).flatten();
     GUARD_RC[2].store(under_table.unwrap_or(0), Ordering::Release);
     GUARD_REFUSALS.store(kcall::atomic_refusals().wrapping_sub(before), Ordering::Release);
 }
@@ -210,7 +210,7 @@ azos_ktest::ktest_late! {
 /// Does task `tid` hold any capability on the endpoint called `name`?
 fn holds_cap_on(tid: u32, name: &[u8]) -> bool {
     let Some(r) = azos_ipc::endpoint::endpoint_ref_by_name(name) else { return false };
-    azos_ipc::cap_store::read_table(tid, |t| t.lookup_where(azos_abi::cap::ty::ENDPOINT, |res, _, _| res == r))
+    azos_caps::cap_store::read_table(tid, |t| t.lookup_where(azos_abi::cap::ty::ENDPOINT, |res, _, _| res == r))
         .flatten()
         .is_some()
 }
@@ -601,12 +601,12 @@ fn contain_server(_: usize) {
 
 fn contain_client(_: usize) {
     use kcall::{KernelNamed, Purpose};
-    let was = azos_ipc::cap::degrade_level();
-    azos_ipc::cap::degraded_set(true);
+    let was = azos_caps::cap::degrade_level();
+    azos_caps::cap::degraded_set(true);
     let act = BuzzerClient::new(KernelNamed(CONTAIN_EP, Purpose::Act)).tone(1, 1);
     let served_after_act = CONTAIN_SERVED.load(Ordering::Acquire);
     let observe = BuzzerClient::new(KernelNamed(CONTAIN_EP, Purpose::Observe)).tone(1, 1);
-    azos_ipc::cap::degrade_level_set(was);
+    azos_caps::cap::degrade_level_set(was);
     let rc = if act.is_ok() || served_after_act != 0 {
         -1
     } else if observe != Ok(Out::ok(())) {

@@ -83,18 +83,18 @@ pub fn row_receives(row: Option<usize>, resource: u32) -> bool {
 /// Move the caller's `handle` into `child`'s table with [`HANDED_RIGHTS`]:
 /// the child's handle. The badge travels with it, and so does its place in
 /// the warrant tree. A refusal leaves the caller's table as it was.
-pub fn hand(caller: u32, child: u32, handle: CapHandle) -> Result<CapHandle, azos_ipc::cap::CapError> {
-    let mut x = azos_ipc::cap_store::CapXfer::new(handle, false);
+pub fn hand(caller: u32, child: u32, handle: CapHandle) -> Result<CapHandle, azos_caps::cap::CapError> {
+    let mut x = azos_caps::cap_store::CapXfer::new(handle, false);
     x.rights = Some(HANDED_RIGHTS);
     let mut out = [CapHandle::from_raw(0); 1];
-    azos_ipc::cap_store::move_caps(caller, child, &[x], true, &mut out).map(|_| out[0])
+    azos_caps::cap_store::move_caps(caller, child, &[x], true, &mut out).map(|_| out[0])
 }
 
 /// Undo a [`hand`] whose spawn did not go ahead: the child's copy is
 /// destroyed, not given back. Back, it would be a WRITE-only copy under a
 /// handle the caller was never told; the server that minted it lends another.
 pub fn drop_handed(child: u32, moved: CapHandle) {
-    let _ = azos_ipc::cap_store::delete_moved(child, moved);
+    let _ = azos_caps::cap_store::delete_moved(child, moved);
 }
 
 /// Does `tid` hold an unbadged call right on an endpoint task `owner` serves?
@@ -103,7 +103,7 @@ pub fn drop_handed(child: u32, moved: CapHandle) {
 /// job holding a badged copy the owner lent it.
 pub fn holds_client_right(tid: u32, owner: u32) -> bool {
     let call = |_: u32, badge: u32, p: CapPerms| badge == 0 && p.contains(CapPerms::WRITE);
-    (0..).map_while(|k| azos_ipc::cap_store::with_table(tid, |t| t.handles_where(ty::ENDPOINT, call).nth(k)).flatten())
+    (0..).map_while(|k| azos_caps::cap_store::with_table(tid, |t| t.handles_where(ty::ENDPOINT, call).nth(k)).flatten())
         .any(|h| azos_ipc::endpoint::endpoint_dest_for(tid, h.as_raw()) == Ok(owner))
 }
 
@@ -192,11 +192,11 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
             continue;
         }
         let h = CapHandle::from_raw(m.handle);
-        let peek = azos_ipc::cap_store::with_table(me, |t| t.peek_raw(h)).flatten();
+        let peek = azos_caps::cap_store::with_table(me, |t| t.peek_raw(h)).flatten();
         let Some((kind, held, resource)) = peek else { return Err(Status::CapStale) };
         let entry = if m.is_endpoint() {
-            let (badge, stamped) = azos_ipc::cap_store::with_table(me, |t| {
-                let stamped = t.warrant_of(h).map_or(true, |w| w.flags & azos_ipc::cap::Warrant::STAMPED != 0);
+            let (badge, stamped) = azos_caps::cap_store::with_table(me, |t| {
+                let stamped = t.warrant_of(h).map_or(true, |w| w.flags & azos_caps::cap::Warrant::STAMPED != 0);
                 (t.ext_of(h).map_or(0, |e| e.badge), stamped)
             })
             .unwrap_or((0, true));
@@ -205,7 +205,7 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
         } else {
             match kind {
                 ty::SHM => {}
-                ty::FILE if !azos_ipc::file_cap::is_tree_resource(resource) => {}
+                ty::FILE if !azos_caps::file_cap::is_tree_resource(resource) => {}
                 _ => return Err(Status::CapKind),
             }
             let want = if m.perms == 0 {
@@ -272,7 +272,7 @@ impl Plan {
             match m.kind {
                 ty::ENDPOINT => drop_handed(ctid, h),
                 ty::SHM => {
-                    let _ = azos_ipc::cap_store::with_table(ctid, |t| t.delete_raw(h));
+                    let _ = azos_caps::cap_store::with_table(ctid, |t| t.delete_raw(h));
                     azos_ipc::memobj::memobj_pipe_drop_all_ref(ctid, m.resource);
                     let _ = azos_ipc::memobj::memobj_release_ref(ctid, m.resource);
                 }
@@ -282,7 +282,7 @@ impl Plan {
                             let _ = o.set_owner(m.resource as i32, ctid, me);
                         }
                     }
-                    let _ = azos_ipc::cap_store::move_cap(ctid, me, h, None);
+                    let _ = azos_caps::cap_store::move_cap(ctid, me, h, None);
                 }
             }
             self.moving[i].moved = 0;

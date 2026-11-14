@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side runner for `crates/core/ipc/src/cap.rs` and the general (non-delegation)
-//! behaviour of `crates/core/ipc/src/cap_store.rs`.
+//! Host-side runner for `crates/core/caps/src/cap.rs` and the general (non-delegation)
+//! behaviour of `crates/core/caps/src/cap_store.rs`.
 //!
 //! The kernel `azos_ipc` crate cannot be compiled for the host
 //! (it depends on RV64-only crates). But `cap.rs` itself only depends
@@ -33,13 +33,13 @@
 //! scheduler shim does not provide (fixed identity TID→slot map, no way to
 //! make a TID dead) — so this crate, not that one, is where it belongs.
 
-#[path = "../../../../crates/core/ipc/src/cap.rs"]
+#[path = "../../../../crates/core/caps/src/cap.rs"]
 pub mod cap;
 
-#[path = "../../../../crates/core/ipc/src/cap_store.rs"]
+#[path = "../../../../crates/core/caps/src/cap_store.rs"]
 pub mod cap_store;
 
-#[path = "../../../../crates/core/ipc/src/file_cap.rs"]
+#[path = "../../../../crates/core/caps/src/file_cap.rs"]
 pub mod file_cap;
 
 // ──────────────────────────────────────────────────────────────────────────

@@ -30,7 +30,7 @@ use azos_arch_api::PagePerms;
 use azos_robot_sensors as board;
 use azos_drv_gpio::gpio::{set_gpio_probe, GpioOp};
 use azos_drv_actuator::pwm::{set_pwm_probe, PwmOp};
-use azos_ipc::cap::CapTarget;
+use azos_caps::cap::CapTarget;
 use azos_ipc::io_ring::{
     CqEntry, IoRing, SqEntry, CQE_F_DURABLE, CQE_F_QUEUED, CQE_F_REFUSED, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_FSYNC, OP_NET_RECV,
     OP_NET_ACCEPT, OP_NET_CONNECT, OP_NET_SEND, OP_FILE_READ, OP_FILE_WRITE, SQE_F_FIXED,
@@ -57,7 +57,7 @@ static ESTOP: AtomicBool = AtomicBool::new(false);
 
 /// The kernel's halt query: a latched e-stop or containment.
 fn test_halt() -> bool {
-    ESTOP.load(Ordering::SeqCst) || azos_ipc::cap::degraded_active()
+    ESTOP.load(Ordering::SeqCst) || azos_caps::cap::degraded_active()
 }
 
 fn test_gate(_id: u32, speed_pct: u32) -> u32 {
@@ -91,12 +91,12 @@ struct Scene {
 impl Drop for Scene {
     fn drop(&mut self) {
         azos_ipc::io_ring::io_ring_release_all(self.tid);
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         ESTOP.store(false, Ordering::SeqCst);
         set_pwm_probe(None);
         set_gpio_probe(None);
         azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
-        azos_ipc::cap_store::reset(self.tid);
+        azos_caps::cap_store::reset(self.tid);
     }
 }
 
@@ -105,7 +105,7 @@ impl Drop for Scene {
 fn ring3() -> (Scene, usize) {
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::set_current_user_pt(pt);
     azos_sched::set_current_task_tid(tid);
@@ -118,7 +118,7 @@ fn ring3() -> (Scene, usize) {
 }
 
 fn grant<T: CapTarget>(tid: u32, perms: CapPerms, resource: u32) -> u64 {
-    azos_ipc::cap_store::grant::<T>(tid, perms, resource)
+    azos_caps::cap_store::grant::<T>(tid, perms, resource)
         .expect("cap table full")
         .raw()
         .as_raw() as u64
@@ -572,7 +572,7 @@ fn containment_refuses_the_pwm_entry_and_keeps_reads_running() {
         azos_idl::header(P::ID, P::LEVEL, P::OP_SET_DUTY_PCT)
     };
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     unsafe {
         queue_call(ring, pwm, 0, &[duty, 40], 1);
         queue_call(ring, enc, 64, &[sensor_read_hdr()], 2);
@@ -583,7 +583,7 @@ fn containment_refuses_the_pwm_entry_and_keeps_reads_running() {
     assert!(pwm_calls().is_empty(), "a contained entry wrote {:?}", pwm_calls());
     assert_eq!(unsafe { window(ring, 64) }[1], azos_devif::outcome::OK as u64, "a read on the same ring");
 
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     unsafe { queue_call(ring, pwm, 0, &[duty, 40], 1) };
     let c = unsafe { submit_queued(cap, ring) };
     assert_eq!(done(c[0]), (0, 0));
@@ -705,8 +705,8 @@ fn file_scene() -> FileScene {
 /// `get_uncontained`: the contained write completes 8.
 #[test]
 fn a_file_entry_resolves_the_owners_handle_and_records_a_refusal() {
-    use azos_ipc::cap::targets::File;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::targets::File;
+    use azos_caps::cap::CapError;
     let _g = serial();
     let (s, pt) = ring3();
     let _f = file_scene();
@@ -726,12 +726,12 @@ fn a_file_entry_resolves_the_owners_handle_and_records_a_refusal() {
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_WRITE, rw, 0, 8)) };
     assert_eq!(done(c), (8, CQE_F_QUEUED), "a write completes queued (K1)");
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_WRITE, rw, 0, 8)) };
     assert_eq!(done(c), (Status::Again.to_syscall_ret() as i32, CQE_F_REFUSED), "a contained write ran");
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_READ, rd, 0, 4)) };
     assert_eq!(done(c), (4, 0), "containment stopped a read");
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(typed_seen().len(), 1, "containment was recorded as a denial");
     assert_eq!(FILE_WRITES.lock().unwrap().len(), 1);
 }
@@ -747,8 +747,8 @@ fn a_file_entry_resolves_the_owners_handle_and_records_a_refusal() {
 /// the submit, `n == 1`.
 #[test]
 fn an_fsync_entry_resolves_the_owners_handle_and_completes_after_the_flush() {
-    use azos_ipc::cap::targets::File;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::targets::File;
+    use azos_caps::cap::CapError;
     let _g = serial();
     let (s, pt) = ring3();
     let _f = file_scene();
@@ -781,7 +781,7 @@ fn an_fsync_entry_resolves_the_owners_handle_and_completes_after_the_flush() {
 /// writes the file (`n == 1`).
 #[test]
 fn an_rt_file_entry_is_handed_to_the_worker_on_the_kernel_table() {
-    use azos_ipc::cap::targets::File;
+    use azos_caps::cap::targets::File;
     let _g = serial();
     let (s, pt) = ring3();
     let _f = file_scene();
@@ -816,8 +816,8 @@ fn an_rt_file_entry_is_handed_to_the_worker_on_the_kernel_table() {
 /// Drop the owner-stamp check: the stranger's socket answers -1, unrefused.
 #[test]
 fn a_net_send_entry_resolves_the_owners_socket_cap_and_never_waits() {
-    use azos_ipc::cap::targets::Socket;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::targets::Socket;
+    use azos_caps::cap::CapError;
     let _g = serial();
     let (s, pt) = ring3();
     let _f = file_scene();
@@ -848,7 +848,7 @@ fn a_net_send_entry_resolves_the_owners_socket_cap_and_never_waits() {
 /// (no completion), and containment refuses a new accept with `Again`.
 #[test]
 fn a_net_accept_entry_resolves_the_owners_listener_and_parks_until_a_connection() {
-    use azos_ipc::cap::targets::Socket;
+    use azos_caps::cap::targets::Socket;
     let _g = serial();
     let (s, pt) = ring3();
     let _f = file_scene();
@@ -868,10 +868,10 @@ fn a_net_accept_entry_resolves_the_owners_listener_and_parks_until_a_connection(
     assert_eq!(done(c), (Status::CapPerms.to_syscall_ret() as i32, CQE_F_REFUSED));
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_ACCEPT, stranger, 0, 0)) };
     assert_eq!(done(c), (crate::handlers::E_PERM as i32, CQE_F_REFUSED), "a stranger's listener was reached");
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_ACCEPT, ro, 0, 0)) };
     assert_eq!(done(c), (Status::Again.to_syscall_ret() as i32, CQE_F_REFUSED), "containment let a new connection in");
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     let (n, _) = unsafe { submit(cap, ring, sqe(OP_NET_ACCEPT, ro, 0, 0)) };
     assert_eq!(n, 0, "no connection waiting: the accept parks");
     azos_net::shim_arm_net_poll(false);
@@ -886,7 +886,7 @@ fn a_net_accept_entry_resolves_the_owners_listener_and_parks_until_a_connection(
 #[test]
 fn a_net_connect_entry_reads_its_request_once_and_never_waits() {
     use azos_abi::net::{ConnectReq, SockAddr, CONNECT_REQ_LEN};
-    use azos_ipc::cap::targets::Socket;
+    use azos_caps::cap::targets::Socket;
     let _g = serial();
     let (s, pt) = ring3();
     let _f = file_scene();
@@ -921,8 +921,8 @@ fn a_net_connect_entry_reads_its_request_once_and_never_waits() {
 /// Drop the owner-stamp check: the stranger's socket answers -1, unrefused.
 #[test]
 fn a_net_recv_entry_resolves_the_owners_socket_cap_and_never_waits() {
-    use azos_ipc::cap::targets::Socket;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::targets::Socket;
+    use azos_caps::cap::CapError;
     let _g = serial();
     let (s, pt) = ring3();
     let _f = file_scene();
@@ -963,10 +963,10 @@ fn a_net_recv_entry_resolves_the_owners_socket_cap_and_never_waits() {
 /// The reference count `shm` (a raw handle) holds on its object, and the
 /// object's packed reference.
 fn shm_refs(tid: u32, shm: u32) -> (u32, u32) {
-    use azos_ipc::cap::{targets::Shm, Cap};
+    use azos_caps::cap::{targets::Shm, Cap};
     let cap: Cap<Shm> = Cap::from_raw(azos_abi::cap::CapHandle::from_raw(shm));
-    let r = azos_ipc::cap_store::with_table(tid, |t| t.get_op(cap, CapPerms::READ, 0)).unwrap().expect("live shm");
-    let (_, refs, _) = azos_ipc::memobj::memobj_info(azos_ipc::cap::objref::SHM.idx(r)).expect("live object");
+    let r = azos_caps::cap_store::with_table(tid, |t| t.get_op(cap, CapPerms::READ, 0)).unwrap().expect("live shm");
+    let (_, refs, _) = azos_ipc::memobj::memobj_info(azos_caps::cap::objref::SHM.idx(r)).expect("live object");
     (r, refs)
 }
 
@@ -988,8 +988,8 @@ fn buf_entry(opcode: u16, shm: u32, offset: u32, len: u32, slot: u16) -> SqEntry
 /// Skip the copy-on-write test: the shared object registers.
 #[test]
 fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
-    use azos_ipc::cap::targets::{File, Shm};
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::targets::{File, Shm};
+    use azos_caps::cap::CapError;
     let _g = serial();
     let (s, pt) = ring3();
     let _f = file_scene();
@@ -1084,7 +1084,7 @@ fn a_pin_is_refused_once_the_owner_no_longer_maps_the_object() {
     }
     let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_UNREGISTER, 0, 0, 0, 0)) };
     assert_eq!(done(c), (0, 0));
-    assert!(azos_ipc::memobj::memobj_info(azos_ipc::cap::objref::SHM.idx(r)).is_none(), "the pin kept the released object alive");
+    assert!(azos_ipc::memobj::memobj_info(azos_caps::cap::objref::SHM.idx(r)).is_none(), "the pin kept the released object alive");
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
     azos_ipc::memobj::memobj_release_all(s.tid);
 }
@@ -1177,7 +1177,7 @@ impl Drop for PollerScene {
 /// A ring-3 owner whose ring an SQ poller runs: the scene, the owner's TID,
 /// the ring page and the packed reference the poller passes.
 fn polled_ring() -> (Scene, PollerScene, FileScene, u32, *mut IoRing, u32) {
-    use azos_ipc::cap::{targets::IoRing as RingT, Cap, CapHandle};
+    use azos_caps::cap::{targets::IoRing as RingT, Cap, CapHandle};
     let (s, pt) = ring3();
     let f = file_scene();
     azos_ipc::io_ring::io_ring_register_sqpoll(&TEST_SQPOLL);
@@ -1186,7 +1186,7 @@ fn polled_ring() -> (Scene, PollerScene, FileScene, u32, *mut IoRing, u32) {
     let (n, c) = unsafe { submit(cap, ring, sqe(azos_ipc::io_ring::OP_SQPOLL_START, 0, 0, 0)) };
     assert_eq!((n, done(c)), (1, (0, 0)), "the poller did not start");
     let rc: Cap<RingT> = Cap::from_raw(CapHandle::from_raw(cap as u32));
-    let r = azos_ipc::cap_store::with_table(s.tid, |t| t.get_uncontained(rc, CapPerms::WRITE))
+    let r = azos_caps::cap_store::with_table(s.tid, |t| t.get_uncontained(rc, CapPerms::WRITE))
         .unwrap()
         .unwrap();
     let tid = s.tid;
@@ -1228,7 +1228,7 @@ unsafe fn poll_one(ring: *mut IoRing, r: u32, e: SqEntry) -> CqEntry {
 /// `syscall_allowed`: the read runs (the poller is unfiltered).
 #[test]
 fn a_poller_pass_asks_the_owners_profile_not_the_pollers() {
-    use azos_ipc::cap::targets::File;
+    use azos_caps::cap::targets::File;
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
     let rd = grant::<File>(owner, CapPerms::READ, 3) as u32;
@@ -1257,7 +1257,7 @@ fn a_poller_pass_asks_the_owners_profile_not_the_pollers() {
 /// a fifth record appears.
 #[test]
 fn a_poller_refusal_is_recorded_against_the_owner_as_the_syscall_would_be() {
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
     azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
@@ -1353,7 +1353,7 @@ unsafe fn poll_call(ring: *mut IoRing, r: u32, ep: u32, words: &[u64]) -> CqEntr
 /// fails on "the poller read a descriptor the owner does not own".
 #[test]
 fn a_poller_file_entry_on_a_descriptor_the_owner_does_not_own_is_refused() {
-    use azos_ipc::cap::targets::File;
+    use azos_caps::cap::targets::File;
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
     let rw = grant::<File>(owner, CapPerms::RW, 3) as u32;
@@ -1408,7 +1408,7 @@ fn fd_owned_by_admits_only_the_stamped_owner() {
 fn an_op_mask_gates_the_ring_ops_and_its_entries() {
     use super::harness::{classes, op_masked};
     use azos_abi::invoke::{CLASS_CTL, CLASS_READ, CLASS_WRITE};
-    use azos_ipc::cap::targets::File;
+    use azos_caps::cap::targets::File;
     let _g = serial();
     let (s, pt) = ring3();
     let _f = file_scene();

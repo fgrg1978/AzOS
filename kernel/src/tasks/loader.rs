@@ -11,7 +11,7 @@ use crate::*;
 /// `arg` contains the path length.
 ///
 /// **Shared with aarch64 (Phase 6), not a second copy.** Every call this
-/// body makes — `azos_fs::vfs_*`, `azos_sched::seccomp::*`,
+/// body makes — `azos_fs::vfs_*`, `azos_caps::seccomp::*`,
 /// `azos_sched::exec_user`/`take_current_task_exec_ctx`,
 /// `azos_sched::sret_to_user` — is already ISA-portable (the loader in
 /// `crates/core/sched::process` and the vmm it calls take no RISC-V-only path;
@@ -226,13 +226,13 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // Bind the program to its seccomp profile by the BYTES read, before it is
     // granted anything. `image_for_digest` compares the SHA-256 of `buf[..n]`
     // with the digests the build generated from the exact ELFs it copies onto
-    // the image (`azos_sched::seccomp`, `$AZOS_OUT/build/image_hashes.rs`). The slice
+    // the image (`azos_caps::seccomp`, `$AZOS_OUT/build/image_hashes.rs`). The slice
     // hashed is the slice `exec_user` loads below, from this load's own staging
     // buffer, so what was checked is what runs. An image no profile is bound
     // to (replaced, rebuilt after the kernel, never profiled) is not exec'd and
     // is granted no capability, whatever name it was opened under.
-    let digest = azos_sched::seccomp::image_digest(&buf[..n]);
-    let Some(profile) = azos_sched::seccomp::image_for_digest(&digest) else {
+    let digest = azos_caps::seccomp::image_digest(&buf[..n]);
+    let Some(profile) = azos_caps::seccomp::image_for_digest(&digest) else {
         let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
         azos_drv_sys::kwarn!("[AUTORUN] REFUSED: {} ({} bytes, sha256 {:08x}{:08x}...) matches no seccomp image profile",
             core::str::from_utf8(path_slice).unwrap_or("?"), n, head,
@@ -453,7 +453,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // An audit-mode profile enforces nothing, and a filter already in force
     // is not this image's: both are warnings. tools/bench/vsbench_compare.sh reads
     // their absence on a warn-level kernel as "ran under its own profile".
-    match azos_sched::seccomp::install_image_profile(profile) {
+    match azos_caps::seccomp::install_image_profile(profile) {
         0 if profile.audit => azos_drv_sys::kwarn!("[AUTORUN] seccomp: {} runs under the {} profile (audit mode)",
             core::str::from_utf8(path_slice).unwrap_or("?"), profile.image),
         0 => kprintln!("[AUTORUN] seccomp: {} runs under the {} profile",

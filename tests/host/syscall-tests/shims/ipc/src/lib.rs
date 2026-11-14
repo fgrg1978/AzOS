@@ -38,14 +38,14 @@ extern crate syscall_test_ipc_drivers as azos_drv_block;
 extern crate syscall_test_ipc_drivers as azos_drv_irqchip;
 
 #[allow(dead_code)]
-#[path = "../../../../../../crates/core/ipc/src/cap.rs"]
+#[path = "../../../../../../crates/core/caps/src/cap.rs"]
 pub mod cap;
 // The authority table `crate::power` asks (dependency-free).
-#[path = "../../../../../../crates/core/ipc/src/authority_policy.rs"]
+#[path = "../../../../../../crates/core/caps/src/authority_policy.rs"]
 pub mod authority_policy;
 
 #[allow(dead_code)]
-#[path = "../../../../../../crates/core/ipc/src/cap_store.rs"]
+#[path = "../../../../../../crates/core/caps/src/cap_store.rs"]
 pub mod cap_store;
 
 #[allow(dead_code)]
@@ -108,7 +108,7 @@ pub mod dma_bind;
 
 
 // The directory-tree `Cap<File>` the tree-modifying calls check.
-#[path = "../../../../../../crates/core/ipc/src/file_cap.rs"]
+#[path = "../../../../../../crates/core/caps/src/file_cap.rs"]
 pub mod file_cap;
 
 // The launch grant `SYS_SPAWN_EX` checks.

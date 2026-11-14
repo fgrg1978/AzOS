@@ -6,7 +6,7 @@
 //! `CONFIG.ELF`, `OTA.ELF`) that holds the endpoint its signed row grants, and
 //! runs the console's own command bodies.
 //!
-//! What each op needs is `azos_ipc::authority_policy`'s table, the one the
+//! What each op needs is `azos_caps::authority_policy`'s table, the one the
 //! console checks its commands against: `READ` observes, `WRITE` changes.
 
 use crate::outcome::Out;

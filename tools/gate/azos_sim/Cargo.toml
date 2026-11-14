@@ -34,7 +34,7 @@ sim-cpu-canary = []
 azos_topology = { path = "../../../crates/core/topology" }
 azos_decision = { path = "../../../crates/core/decision" }
 azos_limits = { path = "../../../crates/core/limits" }
-# The image filter table (`crates/core/sched/src/seccomp.rs`, pulled in by
+# The image filter table (`crates/core/caps/src/seccomp.rs`, pulled in by
 # `#[path]` as tests/host/seccomp-tests does) and what it is built from.
 azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }

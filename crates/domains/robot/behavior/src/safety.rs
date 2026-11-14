@@ -220,14 +220,14 @@ pub const SAFETY_LOW_CONFIDENCE_CAP_PCT: u8 = 40;
 /// Re-exported from `azos_degrade_policy::DEGRADE_SPEED_CAP_FULL_PCT`.
 pub const SAFETY_DEGRADE_FULL_CAP_PCT: i32 = azos_degrade_policy::DEGRADE_SPEED_CAP_FULL_PCT;
 
-// The level numbers are declared twice: by `azos_ipc::cap`
+// The level numbers are declared twice: by `azos_caps::cap`
 // (core: it holds the level and enforces containment) and by
 // `azos_degrade_policy` (robot: the level -> speed mapping). This crate
 // sees both, so the two copies are checked against each other here; a drift
 // is a compile error, not a mis-mapped speed cap.
 const _: () = {
     use azos_degrade_policy as p;
-    use azos_ipc::cap as c;
+    use azos_caps::cap as c;
     assert!(p::DEGRADE_LEVEL_FULL == c::DEGRADE_LEVEL_FULL);
     assert!(p::DEGRADE_LEVEL_CAUTIOUS == c::DEGRADE_LEVEL_CAUTIOUS);
     assert!(p::DEGRADE_LEVEL_SLOW == c::DEGRADE_LEVEL_SLOW);
@@ -304,10 +304,10 @@ pub fn motor_envelope(speed_l: i32, speed_r: i32) -> (i32, i32) {
     // Graded degrade-level speed ceiling. Applied AFTER the low-confidence
     // cap so both constraints compose (the tighter one wins). The mapping lives in
     // the dep-free leaf crate `azos_degrade_policy` (level_cap_pct); the
-    // runtime level state stays in `azos_ipc::cap::degrade_level()`. Unknown
+    // runtime level state stays in `azos_caps::cap::degrade_level()`. Unknown
     // levels clamp to 0 (fail-closed) inside level_cap_pct.
     let level_cap: i32 = azos_degrade_policy::level_cap_pct(
-        azos_ipc::cap::degrade_level(),
+        azos_caps::cap::degrade_level(),
     );
     cap = cap.min(level_cap);
     (speed_l.clamp(-cap, cap), speed_r.clamp(-cap, cap))

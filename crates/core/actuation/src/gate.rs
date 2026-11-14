@@ -147,7 +147,7 @@ pub fn install(seams: &Seams) {
 
     // Seccomp audit records and ring-3 exec refusals. `CAPTEST.ELF` and
     // `ABITEST.ELF` run under image profiles in audit mode
-    // (`crates/core/sched/src/seccomp.rs`): a syscall outside their rows is let
+    // (`crates/core/caps/src/seccomp.rs`): a syscall outside their rows is let
     // through and recorded here, `detail` the syscall number. A ring-3
     // `SYS_SPAWN_EX` or Linux `execve` of an image no profile is bound to is
     // refused and recorded here, `detail` the digest's first four bytes. Both go the way the

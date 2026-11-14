@@ -29,7 +29,7 @@
 //!
 //! One companion-link key per board, so the endpoint carries no resource. All
 //! ops need `READ`; what tells the holders apart is the capability's `OP_MASK`
-//! (`azos_ipc::cap::caveat::OP_MASK`, the IDL ops the holder may call, held by
+//! (`azos_caps::cap::caveat::OP_MASK`, the IDL ops the holder may call, held by
 //! `khost::admit` before this server runs). `companion_client` holds `READ`
 //! unmasked, so it calls [`Server::kernel_static`] and
 //! [`Server::companion_static_pk`]: two HKDF outputs of the key, from which the

@@ -27,9 +27,9 @@ fn fits(p: CapPerms, need: CapPerms, deny: CapPerms) -> bool {
 pub fn held(tid: u32, name: &[u8], need: CapPerms, deny: CapPerms) -> Option<CapHandle> {
     let want = |_: u32, _: u32, p: CapPerms| fits(p, need, deny);
     (0..)
-        .map_while(|k| azos_ipc::cap_store::with_table(tid, |t| t.handles_where(ty::ENDPOINT, want).nth(k)).flatten())
+        .map_while(|k| azos_caps::cap_store::with_table(tid, |t| t.handles_where(ty::ENDPOINT, want).nth(k)).flatten())
         .find(|&h| {
-            azos_ipc::cap_store::with_table(tid, |t| t.peek_raw(h).map(|(_, _, r)| r))
+            azos_caps::cap_store::with_table(tid, |t| t.peek_raw(h).map(|(_, _, r)| r))
                 .flatten()
                 .is_some_and(|r| azos_ipc::endpoint::ref_is_named(r, name))
         })

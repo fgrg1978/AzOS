@@ -23,8 +23,8 @@
 use azos_abi::cap::{ioport_bounds, ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::invoke::{CLASS_CTL, DEVICE_IOPORT_ENABLE};
-use azos_ipc::cap::{targets, Cap, CapError};
-use azos_ipc::cap_store::CapEvent;
+use azos_caps::cap::{targets, Cap, CapError};
+use azos_caps::cap_store::CapEvent;
 
 use crate::invoke::{class_op, errno_cap, Call};
 
@@ -45,10 +45,10 @@ pub(crate) fn open_ports(c: &mut Call) -> i64 {
         return Status::Invalid.to_syscall_ret();
     }
     let cap: Cap<targets::IoPorts> = Cap::from_raw(CapHandle::from_raw(c.handle));
-    let Some(table) = azos_ipc::cap_store::table_slot(c.tid) else { return errno_cap(CapError::Stale) };
+    let Some(table) = azos_caps::cap_store::table_slot(c.tid) else { return errno_cap(CapError::Stale) };
     // A port write reaches the machine: a contained program is refused. The
     // check and the open hold the table's lock, as a revocation does.
-    let r = azos_ipc::cap_store::with_table(c.tid, |t| {
+    let r = azos_caps::cap_store::with_table(c.tid, |t| {
         let range = t.get_op(cap, CapPerms::RW, c.op)?;
         // A bus master whose I/O BAR holds one of the ports is booked with the
         // bus as a mapped window is (`DOMAIN_MMIO_MAP`): no kernel driver
@@ -88,9 +88,9 @@ pub(crate) fn ioport_close(raw: CapHandle) -> i64 {
     let tid = azos_sched::current_task_tid();
     let cap: Cap<targets::IoPorts> = Cap::from_raw(raw);
     let op = class_op(ty::IOPORT, CLASS_CTL);
-    match azos_ipc::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::NONE, op)).unwrap_or(Err(CapError::Stale)) {
+    match azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::NONE, op)).unwrap_or(Err(CapError::Stale)) {
         Ok(_) => {
-            azos_ipc::cap_store::revoke(tid, cap);
+            azos_caps::cap_store::revoke(tid, cap);
             0
         }
         Err(e) => {

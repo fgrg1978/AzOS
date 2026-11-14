@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// `/` with `WRITE`: the directory handle every name below is beneath.
 fn root(tid: u32) -> u64 {
     ipc_task_pool::shim_bind(tid, 58);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_task_tid(tid);
-    azos_ipc::file_cap::file_tree_grant_cap(tid, "/", azos_abi::cap::CapPerms::RW)
+    azos_caps::file_cap::file_tree_grant_cap(tid, "/", azos_abi::cap::CapPerms::RW)
         .expect("tree grant")
         .raw()
         .as_raw() as u64
@@ -125,9 +125,9 @@ fn a_stat_reports_what_the_trees_allow() {
     azos_sched::set_current_user_pt(0);
     let tid = 0x7700_0004;
     ipc_task_pool::shim_bind(tid, 58);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_task_tid(tid);
-    let grant = |root: &str, p: CapPerms| azos_ipc::file_cap::file_tree_grant_cap(tid, root, p).expect("tree grant").raw().as_raw() as u64;
+    let grant = |root: &str, p: CapPerms| azos_caps::file_cap::file_tree_grant_cap(tid, root, p).expect("tree grant").raw().as_raw() as u64;
     let d = grant("/", CapPerms::READ);
     crate::file_ops::set_file_ops(&STATTER);
     let name = b"x/y\0";
@@ -305,17 +305,17 @@ fn statfs_writes_the_documented_layout_and_refuses_a_short_buffer() {
 fn fsync_typed_syncs_the_descriptor_its_capability_names() {
     use azos_abi::cap::CapPerms;
     use azos_abi::error::Status;
-    use azos_ipc::cap::targets::File;
+    use azos_caps::cap::targets::File;
     let _g = serial();
     let _u = Uninstall;
     let tid = 0x7700_0023;
     ipc_task_pool::shim_bind(tid, 57);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
     crate::file_ops::set_file_ops(&ROUND23);
     calls();
-    let rd = azos_ipc::cap_store::grant::<File>(tid, CapPerms::READ, 5)
+    let rd = azos_caps::cap_store::grant::<File>(tid, CapPerms::READ, 5)
         .expect("grant").raw().as_raw() as u64;
     assert_eq!(super::sys_fsync_typed(rd), -(azos_abi::error::Status::Io as i64), "the filesystem's answer was not returned");
     assert_eq!(calls(), vec!["fsync 5".to_string()]);

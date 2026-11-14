@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host stand-in for `azos_sched`, reduced to the one thing
-//! `crates/core/ipc/src/cap_store.rs` actually calls: the TID → task-pool-slot
+//! `crates/core/caps/src/cap_store.rs` actually calls: the TID → task-pool-slot
 //! lookup.
 //!
 //! Identical in shape to `tests/host/cap-tests/shims/sched` (copied, not

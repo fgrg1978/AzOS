@@ -137,9 +137,9 @@ fn the_file_syscalls_route_through_the_seam() {
     // The names are beneath a directory handle on `/fat` (a tree with
     // `WRITE`, so it is also the write authority for the changing ops).
     ipc_task_pool::shim_bind(1, 58);
-    azos_ipc::cap_store::reset(1);
+    azos_caps::cap_store::reset(1);
     azos_sched::set_current_task_tid(1);
-    let dir = azos_ipc::file_cap::file_tree_grant_cap(1, "/fat", azos_abi::cap::CapPerms::RW)
+    let dir = azos_caps::file_cap::file_tree_grant_cap(1, "/fat", azos_abi::cap::CapPerms::RW)
         .expect("tree grant")
         .raw()
         .as_raw() as u64;

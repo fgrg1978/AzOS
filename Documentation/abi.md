@@ -133,12 +133,12 @@ been measured against each other.
 
 `CAP_TYPED_SYSCALLS` lists the calls that take a handle in `a0` (or `a5` for
 `SYS_SCHEDCTL`) or mint one, so that a policy can treat them as a set. The
-image profiles (`crates/core/sched/src/seccomp.rs`) grant calls by number
+image profiles (`crates/core/caps/src/seccomp.rs`) grant calls by number
 through a bitmap and grant `SYS_INVOKE` ops by class: each filter carries a
 per-kind mask of op classes (`ops` in `crates/core/sched/src/filter.rs`).
 
 Source: `crates/core/abi/src/syscall_nr.rs`, `crates/core/syscall/src/dispatch.rs`
-(`SYSCALL_TABLE`), `crates/core/sched/src/seccomp.rs`.
+(`SYSCALL_TABLE`), `crates/core/caps/src/seccomp.rs`.
 
 ## Cases, entry counters and the pledge
 

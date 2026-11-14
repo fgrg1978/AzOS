@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 
 use azos_abi::cap::ty;
-use azos_ipc::cap::CapError;
+use azos_caps::cap::CapError;
 
 use crate::devhost_denial as sink;
 

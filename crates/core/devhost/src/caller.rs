@@ -52,7 +52,7 @@ impl Caller {
     /// not).
     #[inline]
     pub fn allows(&self, class: CapPerms) -> bool {
-        self.rights.contains(class) && !(class.contains(CapPerms::WRITE) && azos_ipc::cap::degraded_active())
+        self.rights.contains(class) && !(class.contains(CapPerms::WRITE) && azos_caps::cap::degraded_active())
     }
 
     /// Does the capability carry op class `class`, whatever containment says?
@@ -71,7 +71,7 @@ impl Caller {
     /// `stop_only`: a stale partner may still go toward rest and nothing else.
     #[inline]
     pub fn also_holds(&self, key: u16, badge: u32, need: CapPerms, stop_only: bool) -> bool {
-        if need.contains(CapPerms::WRITE) && azos_ipc::cap::degraded_active() {
+        if need.contains(CapPerms::WRITE) && azos_caps::cap::degraded_active() {
             return false;
         }
         self.also_carries(key, badge, need, stop_only)
@@ -83,7 +83,7 @@ impl Caller {
     /// and must let a stop through.
     #[inline]
     pub fn also_carries(&self, key: u16, badge: u32, need: CapPerms, stop_only: bool) -> bool {
-        azos_ipc::cap_store::read_table(self.tid, |t| {
+        azos_caps::cap_store::read_table(self.tid, |t| {
             t.handles_where(azos_abi::cap::ty::ENDPOINT, |r, b, perms| {
                 b == badge && perms.contains(need) && azos_ipc::endpoint::host_key_of_ref(r) == Some(key)
             })
@@ -101,7 +101,7 @@ impl Caller {
     /// `key`, whatever its badge, ignoring containment? The e-stop's gate.
     #[inline]
     pub fn holds_any(&self, key: u16, need: CapPerms) -> bool {
-        azos_ipc::cap_store::read_table(self.tid, |t| {
+        azos_caps::cap_store::read_table(self.tid, |t| {
             t.lookup_where(azos_abi::cap::ty::ENDPOINT, |r, _, perms| {
                 perms.contains(need) && azos_ipc::endpoint::host_key_of_ref(r) == Some(key)
             })
@@ -118,7 +118,7 @@ impl Caller {
         super::denial::note(
             self.tid,
             azos_abi::cap::ty::ENDPOINT,
-            azos_ipc::cap::CapError::MissingPerms,
+            azos_caps::cap::CapError::MissingPerms,
         );
     }
 
@@ -140,9 +140,9 @@ impl Caller {
     #[inline]
     pub fn deny(&self, class: CapPerms) {
         let e = if self.rights.contains(class) {
-            azos_ipc::cap::CapError::Contained
+            azos_caps::cap::CapError::Contained
         } else {
-            azos_ipc::cap::CapError::MissingPerms
+            azos_caps::cap::CapError::MissingPerms
         };
         super::denial::note(self.tid, azos_abi::cap::ty::ENDPOINT, e);
     }
@@ -189,13 +189,13 @@ impl Caller {
     /// with `READ` and `WRITE` and at least `least` bytes long.
     #[inline]
     fn shm_region(&self, raw: u32, least: usize) -> Result<u32, u32> {
-        let named = azos_ipc::cap_store::read_table(self.tid, |t| t.peek_raw(CapHandle(raw))).flatten();
+        let named = azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(CapHandle(raw))).flatten();
         let Some((ty, rights, region)) = named else { return Err(azos_devif::outcome::BAD_ARGUMENT) };
         if ty != azos_abi::cap::ty::SHM {
             return Err(azos_devif::outcome::BAD_ARGUMENT);
         }
         if !rights.contains(CapPerms::READ.union(CapPerms::WRITE)) {
-            super::denial::note(self.tid, ty, azos_ipc::cap::CapError::MissingPerms);
+            super::denial::note(self.tid, ty, azos_caps::cap::CapError::MissingPerms);
             return Err(azos_devif::outcome::DENIED);
         }
         let desc = azos_ipc::memobj::memobj_describe_ref(region).map_err(|_| azos_devif::outcome::BAD_ARGUMENT)?;
@@ -214,9 +214,9 @@ impl Caller {
     #[inline]
     pub fn deny_cmd(&self, class: CapPerms, cmd: &str) {
         let e = if self.rights.contains(class) {
-            azos_ipc::cap::CapError::Contained
+            azos_caps::cap::CapError::Contained
         } else {
-            azos_ipc::cap::CapError::MissingPerms
+            azos_caps::cap::CapError::MissingPerms
         };
         if super::denial::recorded(self.tid, azos_abi::cap::ty::ENDPOINT, e) {
             azos_drv_sys::kwarn!(
@@ -279,7 +279,7 @@ pub static COPY_WITH_TABLE_FREE: core::sync::atomic::AtomicBool = core::sync::at
 #[inline]
 pub fn caller(tid: u32, ep_raw: u32) -> Option<Caller> {
     let h = CapHandle(ep_raw);
-    azos_ipc::cap_store::read_table(tid, |t| {
+    azos_caps::cap_store::read_table(tid, |t| {
         let (_, rights, _) = t.peek_raw(h)?;
         let badge = t.ext_of(h).map_or(0, |e| e.badge);
         Some(Caller { tid, badge, rights, ep: ep_raw })
@@ -292,8 +292,8 @@ pub fn caller(tid: u32, ep_raw: u32) -> Option<Caller> {
 /// bumped device would refuse every capability of the wheel for good.
 /// Canary `device-gen-without-ext-canary`: compared without the stamp.
 #[inline]
-pub fn device_moved(key: u16, ext: &azos_ipc::cap::CapExt) -> bool {
-    (azos_ipc::cap::SLOT_EXT || cfg!(feature = "device-gen-without-ext-canary"))
+pub fn device_moved(key: u16, ext: &azos_caps::cap::CapExt) -> bool {
+    (azos_caps::cap::SLOT_EXT || cfg!(feature = "device-gen-without-ext-canary"))
         && ext.gen != azos_common::devgen::current(key, ext.badge)
 }
 

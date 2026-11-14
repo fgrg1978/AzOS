@@ -9,7 +9,7 @@
 //! given and its records (`DeadlineAdmission`, `RtBandCap`), then the
 //! huge-leaf check. On top of that it reports what the boot only finds
 //! later: each `*.ELF` row whose image has no filter row in the build's table
-//! (`crates/core/sched/src/seccomp.rs`, pulled in by `#[path]`), which an exec
+//! (`crates/core/caps/src/seccomp.rs`, pulled in by `#[path]`), which an exec
 //! site refuses (`SAFETY_EXEC_REFUSED`).
 //!
 //! Not replayed: memory admission, whose free-page count is the board's page
@@ -52,7 +52,7 @@ mod scheduler {
 }
 
 #[allow(dead_code)]
-#[path = "../../../../crates/core/sched/src/seccomp.rs"]
+#[path = "../../../../crates/core/caps/src/seccomp.rs"]
 mod seccomp;
 
 /// Why a topology did not install (`admission_check`, or the parse of a

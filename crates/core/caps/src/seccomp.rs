@@ -44,7 +44,7 @@ const _: () = assert!(
 //
 // These were 29 private literals with a comment saying they "must match
 // azos_syscall::numbers exactly" and nothing making them. The reason they
-// were literals is real — `azos_syscall` depends on `azos_sched`, so
+// were literals is real — `azos_syscall` depends on `azos_caps`, so
 // this crate importing it would close a cycle — but `azos_abi` has no
 // dependencies at all, so the number can come from the same place the kernel
 // and ring 3 now get it from (`crates/core/syscall/src/numbers.rs` and

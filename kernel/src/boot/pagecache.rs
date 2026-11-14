@@ -82,7 +82,7 @@ fn capacity_pages() -> usize {
 }
 
 fn domain() -> u32 {
-    azos_ipc::cap_store::domain_key_of(azos_sched::current_proc_tid())
+    azos_caps::cap_store::domain_key_of(azos_sched::current_proc_tid())
 }
 
 fn domain_budget(domain: u32) -> usize {

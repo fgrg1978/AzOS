@@ -17,8 +17,8 @@
 use super::harness::serial;
 use azos_abi::cap::{ty, CapType};
 use azos_abi::error::Status;
-use azos_ipc::cap::targets::{Port, Socket};
-use azos_ipc::cap::{CapError, CapPerms};
+use azos_caps::cap::targets::{Port, Socket};
+use azos_caps::cap::{CapError, CapPerms};
 use azos_net::socket::McastError;
 use std::sync::Mutex;
 
@@ -62,7 +62,7 @@ struct Scene {
 impl Drop for Scene {
     fn drop(&mut self) {
         release_sockets_of(self.tid);
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
     }
 }
 
@@ -78,7 +78,7 @@ fn release_sockets_of(tid: u32) {
 
 fn ring3_caller(tid: u32) -> Scene {
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     release_sockets_of(tid);
     azos_sched::set_current_user_pt(0x1000);
     azos_sched::set_current_task_tid(tid);
@@ -96,7 +96,7 @@ fn plain_udp() -> i64 {
 }
 
 fn grant(tid: u32, perms: CapPerms, fd: u32) -> u64 {
-    azos_ipc::cap_store::grant::<Socket>(tid, perms, fd)
+    azos_caps::cap_store::grant::<Socket>(tid, perms, fd)
         .expect("grant refused")
         .raw()
         .as_raw() as u64
@@ -123,7 +123,7 @@ fn a_handle_of_another_kind_is_refused_on_both_calls_and_recorded() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    let port = azos_ipc::cap_store::grant::<Port>(TID, CapPerms::RW, 9100).unwrap();
+    let port = azos_caps::cap_store::grant::<Port>(TID, CapPerms::RW, 9100).unwrap();
     let port = port.raw().as_raw() as u64;
     assert_eq!(super::sys_mcast_join_typed(port, GROUP), err(Status::CapKind));
     assert_eq!(super::sys_mcast_leave_typed(port, GROUP), err(Status::CapKind));
@@ -164,7 +164,7 @@ fn containment_refuses_the_join_and_leaves_the_leave_live() {
 
     let raw = typed_socket(azos_abi::net::SocketKind::UDP4);
     assert!(raw >= 0, "socket_typed failed: {raw}");
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(super::sys_mcast_join_typed(raw as u64, UNICAST), err(Status::Again));
     assert_eq!(super::sys_mcast_leave_typed(raw as u64, GROUP), err(Status::Invalid),
                "containment reached the leave");

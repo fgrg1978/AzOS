@@ -16,9 +16,9 @@ use crate::ipc_handlers::*;
 use azos_abi::cap::{CapHandle, CapKind, CapPerms};
 use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
-use azos_ipc::cap::targets::Shm;
-use azos_ipc::cap::{Cap, CapError};
-use azos_ipc::cap_store::{self, CapXfer};
+use azos_caps::cap::targets::Shm;
+use azos_caps::cap::{Cap, CapError};
+use azos_caps::cap_store::{self, CapXfer};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Task-pool slots shared with `typed_ipc.rs`: the tests of this crate run one
@@ -45,7 +45,7 @@ struct Scene(Vec<u32>);
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         azos_sched::set_current_user_pt(0);
         azos_sched::set_current_task_tid(0);
         azos_sched::set_current_proc_tid(0);
@@ -100,7 +100,7 @@ fn held(tid: u32, perms: CapPerms, resource: u32) -> u64 {
 
 /// The references the region `r` holds in all.
 fn shm_refs(r: u32) -> Option<u32> {
-    azos_ipc::memobj::memobj_info(azos_ipc::cap::objref::SHM.idx(r)).map(|(_, refs, _)| refs)
+    azos_ipc::memobj::memobj_info(azos_caps::cap::objref::SHM.idx(r)).map(|(_, refs, _)| refs)
 }
 
 fn writable(pt: usize, va: usize) -> bool {

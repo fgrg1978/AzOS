@@ -155,10 +155,10 @@ mod devhost_denial_tests;
 #[allow(dead_code)]
 mod devhost_uninstalled;
 pub mod denial {
-    pub fn recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> bool {
+    pub fn recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_caps::cap::CapError) -> bool {
         crate::handlers::note_typed_denial_recorded(tid, kind, e)
     }
-    pub fn note(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) {
+    pub fn note(tid: u32, kind: azos_abi::cap::CapType, e: azos_caps::cap::CapError) {
         let _ = recorded(tid, kind, e);
     }
     pub fn untyped(kind: azos_abi::cap::CapType, resource: u32, need_write: bool) {

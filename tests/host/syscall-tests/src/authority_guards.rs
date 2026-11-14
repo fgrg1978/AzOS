@@ -71,10 +71,10 @@ fn write_is_needed_and_containment_refuses_nothing() {
     assert_eq!(r.put(0, [1; 6]).code, outcome::DENIED);
     assert_eq!(r.frame(0x84, 0).code, outcome::DENIED);
     assert!(seen().is_empty());
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let mut w = server(0x7a02, CapPerms::WRITE);
     let got = w.frame(0x84, 0);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(got, Out::ok(()));
     assert_eq!(seen(), vec![(0x84, vec![], 0x7a02)]);
     clear_handler_for_tests();

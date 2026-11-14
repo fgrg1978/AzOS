@@ -6,7 +6,7 @@
 //! (`azos_devif::Power`) to the `POWER.ELF` tool.
 //!
 //! Which right an op needs is the op's class (`READ` observes, `WRITE`
-//! changes); the console's table (`azos_ipc::authority_policy`) names the same
+//! changes); the console's table (`azos_caps::authority_policy`) names the same
 //! commands. What changes is the table the right is read from: the CALLING
 //! image's, whose topology row is the whole of its authority. The check is made
 //! on every call, not only under the console lockdown.
@@ -76,7 +76,7 @@ impl azos_devif::Power for Server {
             return o;
         }
         azos_drv_sys::kprintln!("[PM] Entering suspend... (tid {}, ring 3)", self.0.tid);
-        let domain = azos_ipc::cap_store::domain_key_of(self.0.tid);
+        let domain = azos_caps::cap_store::domain_key_of(self.0.tid);
         match azos_drv_power::pm::pm_suspend(self.0.tid, domain) {
             0 => {
                 azos_drv_sys::kprintln!("[PM] Resumed from suspend (tid {})", self.0.tid);

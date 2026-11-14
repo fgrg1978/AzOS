@@ -168,7 +168,7 @@ config CONSOLE_LOCKDOWN
       exists only if the signed topology gives an image's row those
       capabilities; nothing on the console can grant them.
 
-      The authority table (crates/core/ipc/src/authority_policy.rs) is
+      The authority table (crates/core/caps/src/authority_policy.rs) is
       unchanged by this option for ring 3: a typed syscall checks the
       calling image's own capability on every build. For the recovery
       console it names `reboot` and `shutdown` (WRITE on the `power` endpoint, checked

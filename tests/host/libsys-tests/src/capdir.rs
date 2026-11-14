@@ -12,7 +12,7 @@ use super::libsys::below_root;
 const LIB: &str = include_str!("../../../../crates/core/libsys/src/lib.rs");
 const FS: &str = include_str!("../../../../crates/core/libsys/src/fs.rs");
 const ABI: &str = include_str!("../../../../crates/core/abi/src/invoke.rs");
-const SECCOMP: &str = include_str!("../../../../crates/core/sched/src/seccomp.rs");
+const SECCOMP: &str = include_str!("../../../../crates/core/caps/src/seccomp.rs");
 
 /// Code lines of `src` (comments and doc lines dropped), for the greps below.
 fn code(src: &str) -> Vec<&str> {

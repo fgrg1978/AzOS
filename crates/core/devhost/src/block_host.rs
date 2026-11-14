@@ -100,13 +100,13 @@ impl BilledBounce {
         // A bounce is at most the ring's data window (2048 bytes), far inside a u32.
         let billed = u32::try_from(len).ok()?;
         let key = if cfg!(feature = "block-bounce-unbilled-canary") { 0 } else { crate::block_host::domain_key(tid) };
-        let class = azos_ipc::cap_store::KMEM_BOUNCE;
+        let class = azos_caps::cap_store::KMEM_BOUNCE;
         // Canary `block-bounce-plain-on-rt-canary`: the submit path charges like a call that may sleep.
         let atomic = atomic && !cfg!(feature = "block-bounce-plain-on-rt-canary");
         let ok = if atomic {
-            azos_ipc::cap_store::kmem_charge_atomic(key, class, len as u64)
+            azos_caps::cap_store::kmem_charge_atomic(key, class, len as u64)
         } else {
-            azos_ipc::cap_store::kmem_charge(key, class, len as u64)
+            azos_caps::cap_store::kmem_charge(key, class, len as u64)
         };
         if !ok {
             return None;
@@ -114,7 +114,7 @@ impl BilledBounce {
         match bounce(len) {
             Some(buf) => Some(BilledBounce { buf, key, billed }),
             None => {
-                azos_ipc::cap_store::kmem_discharge(key, class, len as u64);
+                azos_caps::cap_store::kmem_discharge(key, class, len as u64);
                 None
             }
         }
@@ -138,14 +138,14 @@ impl Drop for BilledBounce {
     #[inline]
     fn drop(&mut self) {
         if self.key != 0 && self.billed != 0 {
-            azos_ipc::cap_store::kmem_discharge(self.key, azos_ipc::cap_store::KMEM_BOUNCE, u64::from(self.billed));
+            azos_caps::cap_store::kmem_discharge(self.key, azos_caps::cap_store::KMEM_BOUNCE, u64::from(self.billed));
         }
     }
 }
 
 /// The Domain task `tid` runs in; `0` (nothing billed) for none.
 fn domain_key(tid: u32) -> u32 {
-    azos_ipc::cap_store::domain_key_of(tid)
+    azos_caps::cap_store::domain_key_of(tid)
 }
 
 /// The scope of one block entry, shared by the inline ([`block_io`]) and the

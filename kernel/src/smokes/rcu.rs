@@ -244,8 +244,8 @@ azos_ktest::ktest_late! {
 
 azos_ktest::ktest_late! {
     fn cap_lookup_lock_free_never_stale() {
-        use azos_ipc::cap::{targets::Socket, ty, CapPerms};
-        use azos_ipc::cap_store;
+        use azos_caps::cap::{targets::Socket, ty, CapPerms};
+        use azos_caps::cap_store;
         let tid = azos_sched::current_task_tid();
         const PIN: u32 = 0x7a5;
         let look = || cap_store::read_table(tid, |t| t.lookup(ty::SOCKET, PIN)).flatten();

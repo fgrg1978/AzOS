@@ -19,7 +19,7 @@ use super::harness::serial;
 use crate::dispatch::SyscallOut;
 use crate::invoke::sys_invoke;
 use azos_abi::cap::{CapHandle, CapKind, CapPerms, CapType};
-use azos_ipc::cap::targets;
+use azos_caps::cap::targets;
 use azos_abi::error::Status;
 use azos_abi::invoke::{
     op, DOMAIN_SELF, DOMAIN_SUBREAPER, INVOKE_REGS, LOG_CONSOLE_WAIT, LOG_CONSOLE_WRITE, CLASS_ADMIN, CLASS_READ,
@@ -48,7 +48,7 @@ const SUBREAPER_REGS: u64 = INVOKE_REGS | DOMAIN_SUBREAPER as u64;
 pub(super) fn ring3() -> (u32, *mut u8) {
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::set_current_user_pt(pt);
     azos_sched::set_current_task_tid(tid);
@@ -272,7 +272,7 @@ fn a_denied_op_class_kills_the_task_and_a_listed_one_runs() {
 
 /// A console handle with `perms`, as the task's table holds it.
 pub(super) fn console_cap(tid: u32, perms: CapPerms) -> u64 {
-    azos_ipc::cap_store::grant::<targets::Console>(tid, perms, 0)
+    azos_caps::cap_store::grant::<targets::Console>(tid, perms, 0)
         .expect("cap table full")
         .raw()
         .as_raw() as u64
@@ -301,9 +301,9 @@ fn the_console_write_is_uncontained_and_its_wait_needs_read() {
     syscall_test_drivers::shim_fwd::arm(syscall_test_drivers::shim_fwd::Fwd::default());
 
     assert_eq!(invoke(wr, write, SCRATCH as u64, 2, 0, 0), 2, "a write with the right");
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let contained = invoke(wr, write, SCRATCH as u64, 2, 0, 0);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(contained, 2, "a contained task's console write was refused");
 
     assert_eq!(invoke(wr, wait, 0, 0, 0, 0), Status::CapPerms.to_syscall_ret(), "WAIT on a write-only handle");
@@ -319,12 +319,12 @@ fn the_console_write_is_uncontained_and_its_wait_needs_read() {
 
 /// An endpoint the task serves, and a handle on it with `perms`.
 fn endpoint_with(tid: u32, perms: CapPerms) -> u64 {
-    use azos_ipc::cap::{targets::Endpoint, Cap};
+    use azos_caps::cap::{targets::Endpoint, Cap};
     let made = crate::ipc_handlers::sys_endpoint_create_typed();
     assert!(made > 0, "an endpoint: {made}");
-    let r = azos_ipc::cap_store::get(tid, Cap::<Endpoint>::from_raw(CapHandle::from_raw(made as u32)), CapPerms::NONE)
+    let r = azos_caps::cap_store::get(tid, Cap::<Endpoint>::from_raw(CapHandle::from_raw(made as u32)), CapPerms::NONE)
         .expect("a live capability");
-    azos_ipc::cap_store::grant::<Endpoint>(tid, perms, r).expect("cap table full").raw().as_raw() as u64
+    azos_caps::cap_store::grant::<Endpoint>(tid, perms, r).expect("cap table full").raw().as_raw() as u64
 }
 
 /// The words of an `ENDPOINT_DERIVE`: the copy's rights, badge and deadline,
@@ -356,7 +356,7 @@ fn derive_with(h: u64, page: *mut u8, d: &MsgDesc) -> i64 {
 /// empty, red.
 #[test]
 fn an_endpoint_derive_mints_a_caveated_child_of_the_source() {
-    use azos_ipc::cap::{caveat, Caveat};
+    use azos_caps::cap::{caveat, Caveat};
     let _g = serial();
     let (tid, page) = ring3();
     let src = endpoint_with(tid, CapPerms::RW_DELEGATE);
@@ -366,8 +366,8 @@ fn an_endpoint_derive_mints_a_caveated_child_of_the_source() {
     let h = rc as u64;
     assert_eq!(CapHandle::from_raw(h as u32).kind(), azos_abi::cap::ty::ENDPOINT.raw(), "an endpoint");
     assert_ne!(h, src);
-    if azos_ipc::cap::SLOT_EXT {
-        let w = azos_ipc::cap_store::with_table(tid, |t| t.warrant_of(CapHandle::from_raw(h as u32))).flatten().unwrap();
+    if azos_caps::cap::SLOT_EXT {
+        let w = azos_caps::cap_store::with_table(tid, |t| t.warrant_of(CapHandle::from_raw(h as u32))).flatten().unwrap();
         assert_eq!(
             w.caveats.as_slice(),
             &[Caveat::new(caveat::OP_MASK, 0b0110), Caveat::new(caveat::RECEIPT, asked[1].1)],
@@ -378,12 +378,12 @@ fn an_endpoint_derive_mints_a_caveated_child_of_the_source() {
     // A caveat-less derive is the plain one: no caveats on the copy.
     let plain = derive_with(src, page, &derive_desc(CapPerms::WRITE.bits(), 0xB4, 0, &[]));
     assert!(plain > 0, "{plain}");
-    if azos_ipc::cap::SLOT_EXT {
-        let w = azos_ipc::cap_store::with_table(tid, |t| t.warrant_of(CapHandle::from_raw(plain as u32))).flatten().unwrap();
+    if azos_caps::cap::SLOT_EXT {
+        let w = azos_caps::cap_store::with_table(tid, |t| t.warrant_of(CapHandle::from_raw(plain as u32))).flatten().unwrap();
         assert!(w.caveats.as_slice().is_empty());
     }
     // Revoking the source revokes the copy.
-    azos_ipc::cap_store::revoke_derived(tid, CapHandle::from_raw(src as u32)).expect("revoke");
+    azos_caps::cap_store::revoke_derived(tid, CapHandle::from_raw(src as u32)).expect("revoke");
     let after = derive_with(h, page, &derive_desc(CapPerms::WRITE.bits(), 0xB5, 0, &[]));
     assert_eq!(after, Status::CapStale.to_syscall_ret(), "the copy went with its source");
 }
@@ -401,7 +401,7 @@ fn an_endpoint_derive_mints_a_caveated_child_of_the_source() {
 /// `endpoint_derive`: the rights assertion answers a handle.
 #[test]
 fn an_endpoint_derive_refuses_what_it_cannot_decode_or_mint() {
-    use azos_ipc::cap::caveat;
+    use azos_caps::cap::caveat;
     let _g = serial();
     let (tid, page) = ring3();
     let einval = Status::Invalid.to_syscall_ret();
@@ -452,11 +452,11 @@ fn an_endpoint_derive_refuses_what_it_cannot_decode_or_mint() {
 #[test]
 fn a_declassify_warrant_is_issued_only_to_a_user_principal() {
     use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_USER};
-    use azos_ipc::cap::{caveat, Caveat};
+    use azos_caps::cap::{caveat, Caveat};
     use azos_ipc::endpoint::label;
     let _g = serial();
     let (tid, page) = ring3();
-    if !label::ENABLED || !azos_ipc::cap::SLOT_EXT {
+    if !label::ENABLED || !azos_caps::cap::SLOT_EXT {
         return;
     }
     let src = endpoint_with(tid, CapPerms::RW_DELEGATE);
@@ -465,7 +465,7 @@ fn a_declassify_warrant_is_issued_only_to_a_user_principal() {
     let denied = Status::CapPerms.to_syscall_ret();
     let einval = Status::Invalid.to_syscall_ret();
     let warrant_of = |h: i64| {
-        azos_ipc::cap_store::with_table(tid, |t| t.warrant_of(CapHandle::from_raw(h as u32))).flatten().unwrap()
+        azos_caps::cap_store::with_table(tid, |t| t.warrant_of(CapHandle::from_raw(h as u32))).flatten().unwrap()
     };
 
     assert_eq!(derive(&[(caveat::DECLASSIFY, LABEL_AGENT as u64)]), denied, "no principal");
@@ -586,14 +586,14 @@ fn the_port_op_answers_enodev_without_a_port_space() {
 fn closing_a_port_capability_closes_its_ports() {
     let _g = serial();
     let (tid, _) = ring3();
-    let table = azos_ipc::cap_store::table_slot(tid).expect("a live table") as u32;
+    let table = azos_caps::cap_store::table_slot(tid).expect("a live table") as u32;
     let range = azos_abi::cap::ioport_range(0x80, 1).unwrap();
-    let cap = azos_ipc::cap_store::grant::<targets::IoPorts>(tid, CapPerms::RW, range).expect("a free slot");
-    azos_ipc::cap_store::set_cap_event_hook(crate::ioport::ioport_cap_event);
+    let cap = azos_caps::cap_store::grant::<targets::IoPorts>(tid, CapPerms::RW, range).expect("a free slot");
+    azos_caps::cap_store::set_cap_event_hook(crate::ioport::ioport_cap_event);
     azos_sched::ioport::REVOKED.lock().unwrap().clear();
     let r = crate::handlers::sys_close_typed(cap.raw().as_raw() as u64);
     let second = crate::handlers::sys_close_typed(cap.raw().as_raw() as u64);
-    azos_ipc::cap_store::set_cap_event_hook(|_| {});
+    azos_caps::cap_store::set_cap_event_hook(|_| {});
     assert_eq!(r, 0, "the holder closes its port range");
     assert_eq!(*azos_sched::ioport::REVOKED.lock().unwrap(), vec![(table, 0x80, 0x80)]);
     assert_eq!(second, Status::CapStale.to_syscall_ret(), "the capability went with the close");

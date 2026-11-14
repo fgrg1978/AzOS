@@ -4,7 +4,7 @@
 //!
 //! **WHY this exists.** `crates/core/ipc/src/port.rs` calls into the scheduler to
 //! wake a blocked waiter, and
-//! `crates/core/ipc/src/cap_store.rs` resolves TIDs to task-pool slots. The real
+//! `crates/core/caps/src/cap_store.rs` resolves TIDs to task-pool slots. The real
 //! `azos_sched` is RV64-only (context switch asm, CSRs, PLIC), so the
 //! `#[path]` host-test trick cannot pull it in. This crate provides the same
 //! surface, plus **observability the real scheduler has no reason to expose**:

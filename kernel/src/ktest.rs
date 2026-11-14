@@ -3335,7 +3335,7 @@ azos_ktest::ktest_late! {
 // from a cache of another type.
 azos_ktest::ktest_late! {
     fn cap_table_cache_is_type_stable() {
-        use azos_ipc::cap_store::{table_addr, TableCell, CELL_CACHE};
+        use azos_caps::cap_store::{table_addr, TableCell, CELL_CACHE};
         let Some(t) = table_addr(azos_sched::current_task_tid()) else { return Err("the running task has no capability table") };
         // SAFETY: `t` is a table, which lies in a cache block.
         if !unsafe { CELL_CACHE.owns(t) } { return Err("a capability table is not from the cell cache"); }

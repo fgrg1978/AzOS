@@ -901,7 +901,7 @@ two cannot leave that directory. (This is the property Linux calls
 
 ### The capability
 
-A directory is a tree `Cap<File>` (`crates/core/ipc/src/file_cap.rs`): the same
+A directory is a tree `Cap<File>` (`crates/core/caps/src/file_cap.rs`): the same
 capability kind as an open file, with a resource number at or above
 `TREE_RESOURCE_BASE` that indexes a table of interned absolute paths. A file
 descriptor's resource is always below `MAX_FDS`, and the two ranges
@@ -981,7 +981,7 @@ from `ROOT_DIR`; ring 3 reaches the VFS only through `vfs_open_at` with its own
 for a faulting task, writes beneath that Domain's write tree
 (`crates/fs/src/crash_log.rs`).
 
-Source: `crates/core/ipc/src/file_cap.rs`, `crates/core/common/src/path.rs`,
+Source: `crates/core/caps/src/file_cap.rs`, `crates/core/common/src/path.rs`,
 `crates/core/syscall/src/handlers.rs`, `crates/core/syscall/src/file_ops.rs`,
 `crates/fs/src/vfs.rs`, `crates/core/libsys/src/lib.rs`,
 `crates/core/abi/src/invoke.rs`, `crates/fs/src/crash_log.rs`,
@@ -1021,7 +1021,7 @@ volume read-only. The image is untrusted data, so the kernel never parses it:
 | The parser | Superblock and group descriptors; inodes; files mapped by extents (depth at most 5) or the legacy block map (direct to triple indirect), holes and unwritten extents read as zeros; directories read linearly (an htree's index blocks hold no names); fast and slow symlinks, followed beneath the volume's root (`..` never climbs above it, at most 8 links); resolved beneath a directory (`Volume::resolve_beneath`), a `..` past it or an absolute target is `Error::Escape`, and so is a symlink among the components that make the directory itself (a grant is refused, not followed, through a link); 1, 2 and 4 KiB blocks, 128 to 1024-byte inodes; `64bit`; with `metadata_csum` the checksums of the superblock, every descriptor, every inode read, every extent block and every directory leaf. no_std, no alloc, no unsafe; every on-disk number is checked before it addresses anything and a damaged structure is a typed `Error::Corrupt` | `userspace/lib/ext4` |
 | The server | `EXT4D.ELF`: serves `Dir` to the kernel's capability on `endpoint.ext4` alone (badge `DIR_BADGE`; the volume's root) and `Node` (each open file a right derived with a badge of its own, its slot and an open sequence that starts at the server's incarnation, checked on every call, and lent to the opener; 32 slots, the oldest revoked when they run out, a slot whose revoke failed never reused). A block completion of an earlier entry is dropped. Every change is refused `READ_ONLY`. Reads its partition through the io_ring's block entries; caches metadata blocks (16 windows of 4 KiB), not file data | `userspace/services/ext4d` |
 | The mount | `EndpointFs` behind the VFS: names go to the server and records and data come back in the region `MemObj fs.share`, which the kernel creates at boot and grants to the server's row alone; each answer is copied out before it is checked; a read shorter than asked that does not say the file ended is refused (`read_checked`) and reaches the client as an I/O error, never as the end of the file (`FileSystem::read_at_checked`), and the next read seeks again; a listed name that is empty, `.`, `..`, or holds `/` or NUL is refused here and in the parser; the opens the mount keeps are dropped when the server restarts (its endpoint's owner changes), and every capability an answer carries beyond the one an open lends is closed. The calls are made by the kernel task `ext4-call` with capabilities in its own table, so the client that reads the mount never holds one on the server; a client waits at most `FS_EXT4_RING3_REPLY_MS` | `crates/fs/src/endpoint.rs`, `kernel/src/boot/ext4.rs` |
-| The rows | A `[volume.NAME]` row with `format = "ext4"` (it must say `read_only = true` and carries no `aead` or `verity_root`); the built-in topology declares `[volume.ext4]` at `FS_EXT4_RING3_PARTITION` (default 2) and `FS_EXT4_RING3_MOUNT` (default `/ext4`). `EXT4D.ELF`'s row holds `READ` on that partition (`block.part.<n - 1>`), `endpoint.ext4` (`READ`, and `WRITE` with `transfer` to lend) and `fs.share`, nothing else; its seccomp profile lists the block ring, the calls and the region | `crates/core/topology/src/builder.rs`, `crates/core/sched/src/seccomp.rs` |
+| The rows | A `[volume.NAME]` row with `format = "ext4"` (it must say `read_only = true` and carries no `aead` or `verity_root`); the built-in topology declares `[volume.ext4]` at `FS_EXT4_RING3_PARTITION` (default 2) and `FS_EXT4_RING3_MOUNT` (default `/ext4`). `EXT4D.ELF`'s row holds `READ` on that partition (`block.part.<n - 1>`), `endpoint.ext4` (`READ`, and `WRITE` with `transfer` to lend) and `fs.share`, nothing else; its seccomp profile lists the block ring, the calls and the region | `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs` |
 
 What is refused at mount, with the reason the server prints (`[EXT4D] refused:`):
 the incompatible features it does not read (`inline_data`, `encrypt`,

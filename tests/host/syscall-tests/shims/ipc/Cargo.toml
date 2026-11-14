@@ -162,7 +162,7 @@ quota-charge-at-resolve-canary = []
 quota-copy-no-debit-canary = []
 quota-idempotent-charged-canary = []
 move-lifts-depth-canary = []
-# Pulled in by #[path] from crates/core/ipc/src/cap_store.rs.
+# Pulled in by #[path] from crates/core/caps/src/cap_store.rs.
 stamped-move-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/io_ring.rs.
 ring-deadline-canary = []

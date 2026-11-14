@@ -109,7 +109,7 @@ fn image(seed: u8, len: usize) -> Vec<u8> {
     (0..len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)).collect()
 }
 
-fn sha(b: &[u8]) -> [u8; 32] { azos_sched::seccomp::image_digest(b) }
+fn sha(b: &[u8]) -> [u8; 32] { azos_caps::seccomp::image_digest(b) }
 
 fn start(bytes: &[u8]) -> super::harness::SerialGuard {
     // The suite's one lock: the digest table is process-wide, and the exec

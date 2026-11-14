@@ -202,7 +202,7 @@ fn fast_ipc_call_arm(a0: u64, words: [u64; 4], out: &mut SyscallOut) -> i64 {
 fn fast_ipc_call_kernel_hosted(
     key: u16, caller_tid: u32, ep_raw: u64, words: [u64; 4], out: &mut SyscallOut,
 ) -> i64 {
-    let who = match u32::try_from(ep_raw).map_err(|_| azos_ipc::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, words[0])) {
+    let who = match u32::try_from(ep_raw).map_err(|_| azos_caps::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, words[0])) {
         Ok(who) => who,
         Err(e) => return crate::khost::refusal_code(e, E_PERM),
     };
@@ -519,7 +519,7 @@ pub fn syscall_verdict(num: u64) -> SyscallEntry {
     match azos_sched::scheduler::current_syscall_verdict(num) {
         azos_sched::filter::FilterVerdict::Allow => {}
         // An image profile in audit mode (`ImageProfile::audit` in
-        // `crates/core/sched/src/seccomp.rs`): the unlisted call goes through and is
+        // `crates/core/caps/src/seccomp.rs`): the unlisted call goes through and is
         // recorded, bounded per task on a budget apart from the capability
         // denials. `Audit` is
         // only returned for `num <= u16::MAX`, so the narrowing below is exact.

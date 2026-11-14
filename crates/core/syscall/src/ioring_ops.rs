@@ -200,7 +200,7 @@ fn pledge_allowed(owner_tid: u32, nr: u64, bit: u8) -> bool {
 }
 
 fn write_contained() -> bool {
-    azos_ipc::cap::degraded_active()
+    azos_caps::cap::degraded_active()
 }
 
 /// `OP_CALL`: `SYS_IPC_CALL` on an endpoint the kernel hosts, for the ring's
@@ -233,8 +233,8 @@ fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline
     let Some(key) = azos_ipc::endpoint::host_key(dest.owner) else { return Err(errno(Status::Unsupported)) };
     let who = match crate::khost::admit(key, owner_tid, ep, req[0]) {
         Ok(who) => who,
-        Err(azos_ipc::cap::CapError::Stale | azos_ipc::cap::CapError::Revoked) => return Err(errno(Status::CapStale)),
-        Err(azos_ipc::cap::CapError::Contained) => return Err(errno(Status::Again)),
+        Err(azos_caps::cap::CapError::Stale | azos_caps::cap::CapError::Revoked) => return Err(errno(Status::CapStale)),
+        Err(azos_caps::cap::CapError::Contained) => return Err(errno(Status::Again)),
         Err(_) => return Err(errno(Status::CapPerms)),
     };
     if !crate::khost::ring_served(key, who.badge) {
@@ -287,15 +287,15 @@ fn owner_dest(owner_tid: u32, ep: u32) -> Option<azos_ipc::endpoint::Dest> {
 /// a closed window, `Ok(-1)` for a socket that cannot send.
 fn net_send(owner_tid: u32, cap_raw: u32, data: *const u8, len: usize) -> OpResult {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_ipc::cap::{targets::Socket, Cap};
+    use azos_caps::cap::{targets::Socket, Cap};
     let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw));
-    let fd = match azos_ipc::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::WRITE, azos_abi::invoke::NODE_SEND)) {
+    let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::WRITE, azos_abi::invoke::NODE_SEND)) {
         Some(Ok(fd)) => fd as i32,
         Some(Err(e)) => return refuse(owner_tid, ty::SOCKET, e),
         None => return Err(errno(Status::Invalid)),
     };
     if azos_net::socket_owner(fd) != Some(owner_tid) {
-        crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_ipc::cap::CapError::MissingPerms);
+        crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_caps::cap::CapError::MissingPerms);
         return Err(crate::handlers::E_PERM as i32);
     }
     // SAFETY: `dispatch_sqe` bounded the window inside the ring's buffer.
@@ -316,15 +316,15 @@ fn net_send(owner_tid: u32, cap_raw: u32, data: *const u8, len: usize) -> OpResu
 /// Like the typed call it drains the NIC itself when no net-poll task runs.
 fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_ipc::cap::{targets::Socket, Cap};
+    use azos_caps::cap::{targets::Socket, Cap};
     let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw));
-    let fd = match azos_ipc::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::READ, azos_abi::invoke::NODE_RECV)) {
+    let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::READ, azos_abi::invoke::NODE_RECV)) {
         Some(Ok(fd)) => fd as i32,
         Some(Err(e)) => return refuse(owner_tid, ty::SOCKET, e),
         None => return Err(errno(Status::Invalid)),
     };
     if azos_net::socket_owner(fd) != Some(owner_tid) {
-        crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_ipc::cap::CapError::MissingPerms);
+        crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_caps::cap::CapError::MissingPerms);
         return Err(crate::handlers::E_PERM as i32);
     }
     if len == 0 {
@@ -349,15 +349,15 @@ fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult 
 /// call records it, and its owner stamp checked as `socket_access_ok` does.
 fn ring_socket(owner_tid: u32, cap_raw: u32, need: azos_abi::cap::CapPerms, op: u16) -> Result<i32, i32> {
     use azos_abi::cap::CapHandle;
-    use azos_ipc::cap::{targets::Socket, Cap};
+    use azos_caps::cap::{targets::Socket, Cap};
     let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw));
-    let fd = match azos_ipc::cap_store::with_table(owner_tid, |t| t.get_op(cap, need, op)) {
+    let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, need, op)) {
         Some(Ok(fd)) => fd as i32,
         Some(Err(e)) => return refuse(owner_tid, ty::SOCKET, e),
         None => return Err(errno(Status::Invalid)),
     };
     if azos_net::socket_owner(fd) != Some(owner_tid) {
-        crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_ipc::cap::CapError::MissingPerms);
+        crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_caps::cap::CapError::MissingPerms);
         return Err(crate::handlers::E_PERM as i32);
     }
     Ok(fd)
@@ -426,8 +426,8 @@ fn net_connect_poll(owner_tid: u32, cap_raw: u32, deadline_ns: u64) -> Option<Op
 }
 
 /// The typed calls' errno for a capability refusal (`errno_for_file_err`).
-fn cap_errno(e: azos_ipc::cap::CapError) -> i32 {
-    use azos_ipc::cap::CapError;
+fn cap_errno(e: azos_caps::cap::CapError) -> i32 {
+    use azos_caps::cap::CapError;
     errno(match e {
         CapError::Stale | CapError::Revoked => Status::CapStale,
         CapError::WrongKind => Status::CapKind,
@@ -439,7 +439,7 @@ fn cap_errno(e: azos_ipc::cap::CapError) -> i32 {
 
 /// A capability refusal of the ring's owner: recorded as the typed call
 /// records it, charged to the owner's bound, and answered with its errno.
-fn refuse(owner_tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> OpResult {
+fn refuse(owner_tid: u32, kind: azos_abi::cap::CapType, e: azos_caps::cap::CapError) -> OpResult {
     crate::handlers::note_typed_denial_for(owner_tid, kind, e);
     Err(cap_errno(e))
 }
@@ -448,7 +448,7 @@ fn refuse(owner_tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapErr
 /// ring asks "does the owner hold this kind for this resource", so the reason
 /// is the one a typed call gives a handle without the permission.
 fn note_denial(owner_tid: u32, kind: azos_abi::cap::CapType) {
-    crate::handlers::note_typed_denial_for(owner_tid, kind, azos_ipc::cap::CapError::MissingPerms);
+    crate::handlers::note_typed_denial_for(owner_tid, kind, azos_caps::cap::CapError::MissingPerms);
 }
 
 /// `NODE_READ` / `NODE_WRITE` on a ring: the handle is
@@ -458,17 +458,17 @@ fn note_denial(owner_tid: u32, kind: azos_abi::cap::CapType) {
 /// reach. The window is the ring's buffer, so there is no user copy.
 fn file_io(owner_tid: u32, cap_raw: u32, write: bool, buf: *mut u8, len: usize) -> OpResult {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_ipc::cap::{targets::File, Cap};
+    use azos_caps::cap::{targets::File, Cap};
     let (need, op) = if write {
         (CapPerms::WRITE, azos_abi::invoke::NODE_WRITE)
     } else {
         (CapPerms::READ, azos_abi::invoke::NODE_READ)
     };
     let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw));
-    let fd = match azos_ipc::cap_store::with_table(owner_tid, |t| t.get_op(cap, need, op)) {
+    let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, need, op)) {
         // A directory-tree `Cap<File>` names no descriptor.
-        Some(Ok(fd)) if azos_ipc::file_cap::is_tree_resource(fd) => {
-            return refuse(owner_tid, ty::FILE, azos_ipc::cap::CapError::WrongKind)
+        Some(Ok(fd)) if azos_caps::file_cap::is_tree_resource(fd) => {
+            return refuse(owner_tid, ty::FILE, azos_caps::cap::CapError::WrongKind)
         }
         Some(Ok(fd)) => fd as i32,
         Some(Err(e)) => return refuse(owner_tid, ty::FILE, e),
@@ -501,11 +501,11 @@ fn file_io(owner_tid: u32, cap_raw: u32, write: bool, buf: *mut u8, len: usize) 
 /// and `io_ring_flush_posted` completes the entry.
 fn file_fsync(owner_tid: u32, cap_raw: u32) -> azos_ipc::io_ring::OpResult64 {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_ipc::cap::{targets::File, Cap};
+    use azos_caps::cap::{targets::File, Cap};
     let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw));
-    let fd = match azos_ipc::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::NONE, azos_abi::invoke::NODE_FSYNC)) {
-        Some(Ok(fd)) if azos_ipc::file_cap::is_tree_resource(fd) => {
-            return refuse(owner_tid, ty::FILE, azos_ipc::cap::CapError::WrongKind).map(|_| 0)
+    let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::NONE, azos_abi::invoke::NODE_FSYNC)) {
+        Some(Ok(fd)) if azos_caps::file_cap::is_tree_resource(fd) => {
+            return refuse(owner_tid, ty::FILE, azos_caps::cap::CapError::WrongKind).map(|_| 0)
         }
         Some(Ok(fd)) => fd as i32,
         Some(Err(e)) => return refuse(owner_tid, ty::FILE, e).map(|_| 0),
@@ -543,12 +543,12 @@ fn deadline_reached(deadline_ns: u64) -> bool {
 /// equality oracle on someone else's memory.
 fn notify_word(owner_tid: u32, shm_cap: u32, offset: u32) -> Result<u32, i32> {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_ipc::cap::{targets::Shm, Cap};
+    use azos_caps::cap::{targets::Shm, Cap};
     if offset % 4 != 0 {
         return Err(errno(Status::Invalid));
     }
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(shm_cap));
-    let r = match azos_ipc::cap_store::with_table(owner_tid, |t| {
+    let r = match azos_caps::cap_store::with_table(owner_tid, |t| {
         t.get_op(cap, CapPerms::READ, crate::invoke::class_op(ty::SHM, azos_abi::invoke::CLASS_WAIT))
     }) {
         Some(Ok(r)) => r,
@@ -593,21 +593,21 @@ fn memobj_errno(owner_tid: u32, e: azos_ipc::memobj::MemObjError) -> i32 {
 
 /// A capability refusal on a `Cap<Shm>` of `owner_tid`, recorded as the typed
 /// calls record theirs, and its errno.
-fn shm_refusal(owner_tid: u32, c: azos_ipc::cap::CapError) -> i32 {
+fn shm_refusal(owner_tid: u32, c: azos_caps::cap::CapError) -> i32 {
     crate::handlers::note_typed_denial_for(owner_tid, ty::SHM, c);
     cap_errno(c)
 }
 
 fn buf_pin(owner_tid: u32, shm_cap: u32, offset: u32, len: u32) -> Result<PinnedBuf, i32> {
     use azos_abi::cap::CapHandle;
-    use azos_ipc::cap::{targets::Shm, Cap, CapError};
+    use azos_caps::cap::{targets::Shm, Cap, CapError};
     use azos_ipc::memobj::{self, MemKind, ATTR_NO_KERNEL_MAP, MAX_MEMOBJ_PAGES};
     let page = azos_arch::PAGE_SIZE;
     let Some(end) = (offset as usize).checked_add(len as usize).filter(|_| len != 0) else {
         return Err(IO_ERR_INVALID_PARAM);
     };
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(shm_cap));
-    let grant = match azos_ipc::cap_store::with_table(owner_tid, |t| {
+    let grant = match azos_caps::cap_store::with_table(owner_tid, |t| {
         memobj::memobj_resolve_map(t, cap, azos_abi::invoke::MEMOBJ_ACQUIRE)
     }) {
         Some(Ok(g)) => g,

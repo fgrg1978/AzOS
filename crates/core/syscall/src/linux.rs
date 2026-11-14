@@ -1029,9 +1029,9 @@ fn read_kbuf(e: &FdEnt, b: &mut [u8]) -> i64 {
 /// The packed region reference the pipe descriptor `e` names in this
 /// process's table, the capability held with `need`.
 fn pipe_region_with(e: &FdEnt, need: azos_abi::cap::CapPerms) -> Result<u32, i64> {
-    let cap: azos_ipc::cap::Cap<azos_ipc::cap::targets::Shm> =
-        azos_ipc::cap::Cap::from_raw(CapHandle::from_raw(e.handle));
-    azos_ipc::cap_store::read_table(azos_sched::current_proc_tid(), |t| {
+    let cap: azos_caps::cap::Cap<azos_caps::cap::targets::Shm> =
+        azos_caps::cap::Cap::from_raw(CapHandle::from_raw(e.handle));
+    azos_caps::cap_store::read_table(azos_sched::current_proc_tid(), |t| {
         let class = if need.contains(azos_abi::cap::CapPerms::WRITE) {
             azos_abi::invoke::CLASS_WRITE
         } else {
@@ -1039,7 +1039,7 @@ fn pipe_region_with(e: &FdEnt, need: azos_abi::cap::CapPerms) -> Result<u32, i64
         };
         t.get_op(cap, need, crate::invoke::class_op(azos_abi::cap::ty::SHM, class))
     })
-    .unwrap_or(Err(azos_ipc::cap::CapError::Stale))
+    .unwrap_or(Err(azos_caps::cap::CapError::Stale))
     .map_err(|_| neg(le::EBADF))
 }
 
@@ -1119,9 +1119,9 @@ fn pipe_release(e: &FdEnt, region_gone: bool) -> i64 {
     let _ = azos_ipc::memobj::memobj_pipe_drop(tid, r, bit);
     if region_gone {
         reach(k::SYS_CAP_CLOSE);
-        let cap: azos_ipc::cap::Cap<azos_ipc::cap::targets::Shm> =
-            azos_ipc::cap::Cap::from_raw(CapHandle::from_raw(e.handle));
-        let _ = azos_ipc::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
+        let cap: azos_caps::cap::Cap<azos_caps::cap::targets::Shm> =
+            azos_caps::cap::Cap::from_raw(CapHandle::from_raw(e.handle));
+        let _ = azos_caps::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
     }
     0
 }
@@ -1272,7 +1272,7 @@ fn stat_fd(e: FdEnt) -> Result<lx::Stat, i64> {
             let _ = ops.lseek(fd as i32, cur, 0);
             // The rights of the handle itself, not of the name it was opened by.
             let me = azos_sched::current_task_tid();
-            let rights = azos_ipc::cap_store::with_table(me, |t| t.peek_raw(CapHandle::from_raw(e.handle)))
+            let rights = azos_caps::cap_store::with_table(me, |t| t.peek_raw(CapHandle::from_raw(e.handle)))
                 .flatten()
                 .map_or(azos_abi::cap::CapPerms::READ, |(_, p, _)| p);
             st.mode = lx::mode_of(azos_abi::fs::NodeKind::File, rights);
@@ -1472,7 +1472,7 @@ fn sys_pipe2(fds_ptr: u64, flags: u64) -> i64 {
                 with_me(|p| p.fds[a] = FD_CLOSED);
             }
             reach(k::SYS_CAP_CLOSE);
-            let _ = azos_ipc::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
+            let _ = azos_caps::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
             neg(le::EMFILE)
         }
     }
@@ -2712,7 +2712,7 @@ fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
     // A void source (expired, or derived from a revoked capability not yet
     // swept) is not duplicated.
     let h = CapHandle::from_raw(handle);
-    let (kind, res) = azos_ipc::cap_store::with_table(parent, |t| {
+    let (kind, res) = azos_caps::cap_store::with_table(parent, |t| {
         if t.is_void(h) { None } else { t.peek_raw(h).map(|(k, _, r)| (k, r)) }
     })
     .flatten()?;
@@ -2728,7 +2728,7 @@ fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
                 let _ = memobj_release_ref(child, res);
                 return None;
             }
-            match azos_ipc::cap_store::grant_like(parent, h, child, res) {
+            match azos_caps::cap_store::grant_like(parent, h, child, res) {
                 Some(c) => Some(c.as_raw()),
                 None => {
                     memobj_pipe_drop_all_ref(child, res);
@@ -2737,7 +2737,7 @@ fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
                 }
             }
         }
-        ty::FILE if !azos_ipc::file_cap::is_tree_resource(res) => {
+        ty::FILE if !azos_caps::file_cap::is_tree_resource(res) => {
             let ops = file_ops()?;
             let nfd = ops.dup(res as i32);
             if nfd < 0 {
@@ -2748,7 +2748,7 @@ fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
                 return None;
             }
             // The child owns the descriptor now; its exit closes it.
-            azos_ipc::cap_store::grant_like(parent, h, child, nfd as u32).map(|c| c.as_raw())
+            azos_caps::cap_store::grant_like(parent, h, child, nfd as u32).map(|c| c.as_raw())
         }
         _ => None,
     }
@@ -2848,7 +2848,7 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
         Err(e) => return Err(lx::errno_from_native(e, le::ENOENT)),
     };
     let me = azos_sched::current_task_tid();
-    let Some(profile) = azos_sched::seccomp::image_for_digest(&img.digest) else {
+    let Some(profile) = azos_caps::seccomp::image_for_digest(&img.digest) else {
         let _ = crate::handlers::exec_image_is_bound_by_digest(&img.digest);
         crate::exec_grant::record(me, crate::exec_grant::Site::Execve, crate::exec_grant::Basis::Unbound, &img.digest);
         return Err(neg(le::EACCES));
@@ -2947,7 +2947,7 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
 /// its inherited descriptors stand on, the row's grants are seeded, its
 /// profile becomes the task's filter, and the row is what a fork reseeds
 /// from and what `execve` is measured against from now on.
-fn enter_row(me: u32, profile: &'static azos_sched::seccomp::ImageProfile, own: &str) {
+fn enter_row(me: u32, profile: &'static azos_caps::seccomp::ImageProfile, own: &str) {
     // The regions its pipe descriptors stand on.
     let fds = with_me(|p| p.fds).unwrap_or([FD_CLOSED; FDS]);
     let mut pipes = [0u32; FDS];
@@ -2963,15 +2963,15 @@ fn enter_row(me: u32, profile: &'static azos_sched::seccomp::ImageProfile, own: 
     // devices reach.
     azos_ipc::irq_bind::irq_release_for_new_row(&azos_irq::CHIP, me);
     azos_ipc::dma_bind::release_all(me);
-    let dropped = azos_ipc::cap_store::with_table(me, |t| {
+    let dropped = azos_caps::cap_store::with_table(me, |t| {
         t.delete_where(|kind, res| {
             !((kind == ty::SHM && pipes[..npipes].contains(&res))
-                || (kind == ty::FILE && !azos_ipc::file_cap::is_tree_resource(res)))
+                || (kind == ty::FILE && !azos_caps::file_cap::is_tree_resource(res)))
         })
     })
     .unwrap_or(0);
     let seeded = crate::spawn::seed_caps(me, profile.image);
-    azos_sched::set_current_syscall_filter(azos_sched::seccomp::image_filter(profile));
+    azos_sched::set_current_syscall_filter(azos_caps::seccomp::image_filter(profile));
     with_me(|p| {
         let n = profile.image.len().min(p.row.len());
         p.row = [0; 16];

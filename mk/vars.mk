@@ -412,7 +412,7 @@ comma := ,
 # (`libsys::PAGE_SIZE`, from AZOS_PAGE_SIZE). The default, 4096, builds
 # exactly what this Makefile always built, into the same places. Any other
 # value builds into its own directories and its own digest table, which the
-# kernel of that granule binds (crates/core/sched/src/seccomp.rs):
+# kernel of that granule binds (crates/core/caps/src/seccomp.rs):
 #   make AARCH64_PAGE_SIZE=16384 build/image_hashes_aarch64_16k.rs  -> build/aarch64-16k/*.elf
 #   make AARCH64_PAGE_SIZE=16384 aarch64                            -> build/kernel-aarch64-16k.img
 # With an aarch64 configuration it is the configuration's (CONFIG_PAGE_SHIFT).
@@ -702,7 +702,7 @@ FLEET_LINKER   := arch/riscv/boot/linker-fleet.ld
 FLEET_RUSTFLAGS := -C link-arg=-T$(FLEET_LINKER)
 
 # The SHA-256 of every ELF the disk image ships, keyed by the name it is copied
-# under. `crates/core/sched/src/seccomp.rs` `include!`s it: each seccomp image
+# under. `crates/core/caps/src/seccomp.rs` `include!`s it: each seccomp image
 # profile is bound to the digest of those exact bytes, and the kernel refuses to
 # exec an image that matches none. Every kernel build target depends on it, so
 # the table follows the ELFs; `tests/host/seccomp-tests` re-hashes build/*.elf and
@@ -877,7 +877,7 @@ endef
 # Phase 6 (userspace on aarch64): the exec path now exists, so these ELFs
 # need the same digest binding riscv64's `IMAGE_ELFS`/`IMAGE_HASHES` give
 # theirs — a separate table (`build/image_hashes_aarch64.rs`,
-# `crates/core/sched/src/seccomp.rs` cfg-selects it), not a merged one; see that
+# `crates/core/caps/src/seccomp.rs` cfg-selects it), not a merged one; see that
 # `include!` site's own comment for why. Order does not matter here the way
 # it does for `IMAGE_ELFS` (nothing checks it against a disk-image recipe
 # order for this table yet), but is kept matching `userspace-aarch64` below
@@ -987,7 +987,7 @@ QEMU_X86_64_FLAGS := -M microvm -cpu $(QEMU_X86_64_CPU) -nographic -no-reboot \
 #
 # The ring-3 programs for `sdk/targets/x86_64-unknown-azos.json`, into
 # `build/x86_64/`, bound by their own digest table
-# (`build/image_hashes_x86_64.rs`, which crates/core/sched/src/seccomp.rs
+# (`build/image_hashes_x86_64.rs`, which crates/core/caps/src/seccomp.rs
 # `include!`s on x86_64), exactly as the aarch64 set is. The target is
 # the hard-float System V ABI (SSE/SSE2, as every x86-64 CPU has; the kernel
 # alone is soft-float) in the small code model: a JSON spec, because rustc's

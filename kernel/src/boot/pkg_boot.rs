@@ -30,7 +30,7 @@
 //! (`azos_syscall::exec_grant`, basis `BelowSecFloor`).
 //!
 //! Applied programs start because [`Staged::finish`] binds the SHA-256 of each
-//! to its own row (`azos_sched::seccomp::register_package_images`): the exec
+//! to its own row (`azos_caps::seccomp::register_package_images`): the exec
 //! sites start only an image whose digest is bound, and a program swapped into
 //! `APPS/` after the apply has a digest nobody bound.
 
@@ -46,7 +46,7 @@ use azos_topology::Topology;
 
 use super::azvol::{clock_ns, engine_mount, open, PartDev};
 use super::pkg_apply::{self, Applied, AppliedImage, Boot, Sink};
-use azos_sched::seccomp::PackageImage;
+use azos_caps::seccomp::PackageImage;
 use crate::kprintln;
 
 // A launch grant on a name past the table `azos_ipc::launch_cap` interns cannot be
@@ -237,14 +237,14 @@ impl Staged {
 /// Bind each program the apply admitted to the profile its own row gives it.
 /// The row is looked up in the published topology by the program's name; its
 /// kernel-hosted endpoint grants are the interfaces the profile lists
-/// ([`azos_sched::seccomp::package_profile`]). A program whose bytes are
+/// ([`azos_caps::seccomp::package_profile`]). A program whose bytes are
 /// already bound by the build's tables (a package carrying a shipped ELF) is
 /// left to them: the shipped binding wins. Returns how many were bound.
 fn bind(images: &[AppliedImage]) -> usize {
     let Some(topo) = azos_topology::get() else { return 0 };
     let mut table: Vec<PackageImage> = Vec::new();
     for im in images {
-        if azos_sched::seccomp::image_for_digest(&im.sha256).is_some() {
+        if azos_caps::seccomp::image_for_digest(&im.sha256).is_some() {
             kprintln!("[PKG] {} carries a shipped program: its shipped binding stands", core::str::from_utf8(&im.name).unwrap_or("?"));
             continue;
         }
@@ -252,7 +252,7 @@ fn bind(images: &[AppliedImage]) -> usize {
         // A row named after a shipped image this build has no row for would hand
         // the SHIPPED binary the package's row (the key of its capabilities is
         // the name the build copied it under): not bound.
-        if azos_sched::seccomp::profile_named(&im.name).is_some() {
+        if azos_caps::seccomp::profile_named(&im.name).is_some() {
             kprintln!("[PKG] {} is named after a shipped program: not bound", name);
             continue;
         }
@@ -272,11 +272,11 @@ fn bind(images: &[AppliedImage]) -> usize {
             digest: im.sha256,
             package: im.package,
             below_floor: im.below_floor,
-            profile: azos_sched::seccomp::package_profile(image, ifaces),
+            profile: azos_caps::seccomp::package_profile(image, ifaces),
         });
     }
     let n = table.len();
-    if n != 0 && !azos_sched::seccomp::register_package_images(Box::leak(table.into_boxed_slice())) {
+    if n != 0 && !azos_caps::seccomp::register_package_images(Box::leak(table.into_boxed_slice())) {
         kprintln!("[PKG] the package programs were already bound: none bound again");
         return 0;
     }

@@ -148,7 +148,7 @@ wcet-macro = { path = "../../../crates/core/wcet-macro" }
 # Real crate: dependency-free leaf, so the degrade ceiling under test is the
 # kernel's own mapping rather than a number this suite made up.
 azos_degrade_policy = { path = "../../../crates/domains/robot/degrade-policy" }
-azos_ipc = { path = "shims/ipc", package = "beh_test_ipc" }
+azos_caps = { path = "shims/caps", package = "beh_test_caps" }
 azos_sync = { path = "../cap-tests/shims/sync", package = "cap_test_sync" }
 azos_rings = { path = "../../../crates/core/rings" }
 # Real crates: both build for the host and have their own suites, so the code

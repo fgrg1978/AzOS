@@ -17,7 +17,7 @@ crosses.
 
 ## Levels
 
-Source: `crates/domains/robot/degrade-policy/src/lib.rs`, `crates/core/ipc/src/cap.rs`
+Source: `crates/domains/robot/degrade-policy/src/lib.rs`, `crates/core/caps/src/cap.rs`
 
 ```text
 FULL (0)  <  CAUTIOUS (1)  <  SLOW (2)  <  CONTAINED (3)
@@ -41,11 +41,11 @@ index to the maximum is therefore the same operation as failing closed.
 
 ## Where the pieces live
 
-Source: `crates/domains/robot/degrade-policy/src/lib.rs`, `crates/core/ipc/src/cap.rs`, `crates/domains/robot/behavior/src/safety.rs`
+Source: `crates/domains/robot/degrade-policy/src/lib.rs`, `crates/core/caps/src/cap.rs`, `crates/domains/robot/behavior/src/safety.rs`
 
 Three places hold part of the design, and the split is deliberate.
 
-* **Level state and containment** are in `crates/core/ipc/src/cap.rs`:
+* **Level state and containment** are in `crates/core/caps/src/cap.rs`:
   `DEGRADE_LEVEL` (one atomic byte), `degrade_level_set`, `degrade_level`, and
   the denial inside `CapTable::get`. The capability core is part of the
   trusted base, and containment has to be enforced where capabilities are
@@ -140,7 +140,7 @@ not lift CONTAINED: that stays the operator's signed `PKT_DEGRADE` clear.
 
 ## Enforcement
 
-Source: `crates/domains/robot/behavior/src/safety.rs`, `crates/domains/robot/safety-core/src/actuation.rs`, `crates/domains/robot/robot/src/motor.rs`, `crates/core/ipc/src/cap.rs`
+Source: `crates/domains/robot/behavior/src/safety.rs`, `crates/domains/robot/safety-core/src/actuation.rs`, `crates/domains/robot/robot/src/motor.rs`, `crates/core/caps/src/cap.rs`
 
 Two mechanisms apply a level, and neither replaces the other.
 
@@ -204,7 +204,7 @@ because the other covers it is wrong.
 
 ## Constrain-only
 
-Source: `crates/core/ipc/src/cap.rs`
+Source: `crates/core/caps/src/cap.rs`
 
 A level can only deny or slow. It grants nothing. A companion that is wrong
 or hallucinating can over-contain, which fails safe; it cannot lower a level or
@@ -278,7 +278,7 @@ level and records its changes.
 
 ## Design rationale
 
-Source: `crates/core/ipc/src/cap.rs`, `crates/domains/robot/behavior/src/safety.rs`
+Source: `crates/core/caps/src/cap.rs`, `crates/domains/robot/behavior/src/safety.rs`
 
 **Why the trigger is the companion.** Two kinds of hazard reach the kernel. The
 kernel derives physical ones from its own sensors (an obstacle, a tilt, a flat
@@ -315,7 +315,7 @@ as such.
 
 ## Limitations
 
-Source: `crates/domains/robot/degrade-policy/src/lib.rs`, `crates/core/ipc/src/cap.rs`
+Source: `crates/domains/robot/degrade-policy/src/lib.rs`, `crates/core/caps/src/cap.rs`
 
 * The 70 % and 30 % ceilings are chosen values. No stopping-distance model and
   no measurement supports them, and the kernel does not know a robot's mass,

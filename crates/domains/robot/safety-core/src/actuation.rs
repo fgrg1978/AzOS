@@ -518,7 +518,7 @@ pub fn install() {
     // and companion-loss containment (`DEGRADE_LEVEL_CONTAINED`, speed cap 0 %).
     fn actuation_halt() -> bool {
         azos_behavior::safety::estop_is_active()
-            || azos_ipc::cap::degraded_active()
+            || azos_caps::cap::degraded_active()
     }
     azos_robot::motor::set_motor_halt(actuation_halt);
     kprintln!("[SAFETY] actuation gate armed (estop + envelope on every motor write)");

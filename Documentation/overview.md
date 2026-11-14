@@ -74,12 +74,12 @@ its own capability table.
   the device interfaces it may call. It can be installed once and never
   removed or replaced. At exec the kernel takes the profile from
   `IMAGE_PROFILES`, which is bound to the SHA-256 of the exact ELF the build
-  put on the image (`crates/core/sched/src/seccomp.rs`,
+  put on the image (`crates/core/caps/src/seccomp.rs`,
   `userspace/image_hashes.py`).
 
 Source: `crates/core/abi/src/cap.rs`, `crates/core/devif/src/lib.rs`,
 `crates/core/topology/src/lib.rs`, `crates/core/topology/src/verify.rs`,
-`crates/core/sched/src/seccomp.rs`.
+`crates/core/caps/src/seccomp.rs`.
 Next: [capabilities.md](capabilities.md), [security.md](security.md).
 
 ## Syscalls only for authority and sleep

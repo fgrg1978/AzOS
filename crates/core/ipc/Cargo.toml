@@ -16,11 +16,6 @@ driver-swap = ["azos_mm/driver-swap"]
 writable-master-canary = []
 # Host canary (tests/host/topology-tests): the call grant on `endpoint.packages` is minted without the row's `ota` badge.
 packages-call-unbadged-canary = []
-# Host canary (tests/host/cap-tests, topology-tests): a message moves a capability whose badge the kernel stamped.
-stamped-move-canary = []
-# Host canary (tests/host/syscall-tests): a tree wider than the installer's subtree covers it
-# although FS_PKG_DIR_RESERVED reserves it.
-reserved-subtree-canary = []
 # Host canary (tests/host/topology-tests): `irq.<selector>` mints a line a kernel device shares.
 irq-selector-shared-canary = []
 # Host canary (tests/host/topology-tests): an I/O port grant over a bus master's BAR skips the master policy.
@@ -37,10 +32,6 @@ msi-slot-unbounded-canary = []
 msi-out-leak-canary = []
 # Host canary (tests/host/ipc-tests): a delivery of a kept vector no binding holds is not counted.
 msi-stray-silent-canary = []
-# Host canary (tests/host/ipc-tests): a device capability may arrive in a table that holds an msi slot.
-msi-arrival-canary = []
-# Host canary (tests/host/ipc-tests): a domain with a live msi binding and no slot capability may take device registers.
-msi-bound-canary = []
 # Host canary (tests/host/ipc-tests): an exec into another row leaves the interrupt bindings.
 exec-keeps-binding-canary = []
 # Host canary (tests/host/syscall-tests `mmio_map.rs`): a refused ring-3 map writes no decision record.
@@ -54,18 +45,6 @@ dma-map-unpin-canary = []
 # Kconfig KTEST: the hooks only the in-kernel tests use (`lines::canary_storm`,
 # the `irq-storm` canary of ktest `irq_storm_is_contained`). Off: compiled out.
 ktest = ["azos_irq/ktest"]
-# Canary only: capability tables come from a cache of another type, not the retained cell cache
-# (ktest `cap_table_cache_is_type_stable` goes red).
-cap-table-cross-type-canary = []
-# Gate canary (ipc-tests `port`): SYS_CAP_CLOSE of the last READ handle raises no capability event (`cap_store::close`), so a port binding made through it stays.
-cap-close-no-event-canary = []
-# Gate canary (D3/L4 lazy revocation, `cap.rs` `revocation_in_flight`): a
-# capability derived from a revoked one is not refused before the sweep frees
-# it. Never in a real build.
-revoke-chain-canary = []
-# `cap_store.rs` `grant_like`: the copy of a fork is not checked against a revoke
-# that finished while it was being made (host test in tests/host/cap-tests).
-fork-revoke-canary = []
 # Gate canary: a static-key write goes through the EXECUTABLE text
 # mapping instead of the alias; W^X must stop it with a store fault.
 text-poke-wx-canary = []
@@ -165,13 +144,6 @@ memobj-mapping-by-domain-canary = ["azos_mm/memobj-mapping-by-domain-canary"]
 # Gate canary (ipc-tests memobj): a TID that names no live task keys its own row again (holder_key), where it can equal a live Domain's key.
 memobj-holder-tid-fallback-canary = ["azos_mm/memobj-holder-tid-fallback-canary"]
 memobj-release-at-thread-exit-canary = ["azos_mm/memobj-release-at-thread-exit-canary"]
-memobj-sweep-no-hook-canary = ["azos_mm/memobj-sweep-no-hook-canary"]
-revoke-parks-loses-cap-canary = []
-file-message-transfer-canary = []
-forward-full-silent-canary = []
-forward-full-per-slot-canary = []
-cap-refusal-consumes-always-canary = []
-memobj-sweep-no-retain-canary = ["azos_mm/memobj-sweep-no-retain-canary"]
 memobj-sweep-every-domain-canary = ["azos_mm/memobj-sweep-every-domain-canary"]
 memobj-purge-held-canary = ["azos_mm/memobj-purge-held-canary"]
 memobj-purge-kernel-held-canary = ["azos_mm/memobj-purge-kernel-held-canary"]
@@ -211,22 +183,11 @@ memobj-hold-canary = ["azos_mm/memobj-hold-canary"]
 memobj-map-unrecorded-canary = ["azos_mm/memobj-map-unrecorded-canary"]
 memobj-inherit-unmarked-canary = ["azos_mm/memobj-inherit-unmarked-canary"]
 memobj-resolve-one-answer-canary = ["azos_mm/memobj-resolve-one-answer-canary"]
-# Delete is not revoke (20-10): a delete revokes the copies of the slot again.
-delete-revokes-canary = []
-quota-stop-refused-canary = []
-quota-racy-canary = []
-quota-fork-copies-canary = []
-quota-window-no-refill-canary = []
-quota-window-index-unmasked-canary = []
-quota-hosted-eager-canary = []
 quota-charge-at-resolve-canary = []
-quota-copy-no-debit-canary = []
-quota-idempotent-charged-canary = []
-# A move of a slot with copies lifts them a level (as a delete does) again.
-move-lifts-depth-canary = []
 
 [dependencies]
 azos_abi = { workspace = true }
+azos_caps = { workspace = true }
 azos_sched = { workspace = true }
 azos_decision = { workspace = true }
 azos_devif = { workspace = true }

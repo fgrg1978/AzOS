@@ -32,10 +32,10 @@ fn setup() -> u32 {
     crate::handlers::set_cap_deny_typed_recorder(recorder);
     ENDPOINT_RECORDS.store(0, Ordering::SeqCst);
     azos_drv_sys::timebase::sched_hz_set(100);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0);
     azos_sched::set_current_task_tid(tid);
     tid
@@ -127,11 +127,11 @@ fn read_only_reads_and_write_only_writes() {
 fn containment_refuses_the_acting_class_only() {
     let _g = serial();
     let tid = setup();
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let mut s = server(tid, CapPerms::RW);
     let write = s.set_sched_hz(300);
     let read = s.sched_hz();
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(write.code, outcome::DENIED, "a contained system must not change the rate");
     assert_eq!(read, Out::ok(100), "observation stays live");
     assert_eq!(azos_drv_sys::timebase::sched_hz_get(), 100);

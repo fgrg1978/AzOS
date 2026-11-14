@@ -381,7 +381,7 @@ pub fn fd_dup<const N: usize>(table: &mut FdTableN<N>, old_fd: i32) -> i32 {
 // Every open names a file relative to a directory, and the join of the two
 // cannot leave the directory (Linux `RESOLVE_BENEATH`). The directory is a
 // `Cap<Dir>` for ring 3 (a tree `Cap<File>`, minted from the task's signed
-// row: its root path is interned in `azos_ipc::file_cap`); for the kernel's own
+// row: its root path is interned in `azos_caps::file_cap`); for the kernel's own
 // boot-time reads it is [`ROOT_DIR`]. There is no open by absolute path:
 // [`vfs_open`] is `vfs_open_at(ROOT_DIR, ..)`.
 //

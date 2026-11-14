@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The first number of a `Rule::ReceiptCaveat` record: which receipt a use of
 //! a receipt-conditioned warrant lacked. The capability resolve writes it
-//! (`azos_ipc::cap::caveat::receipt::record_word`) and the printers read it
+//! (`azos_caps::cap::caveat::receipt::record_word`) and the printers read it
 //! ([`crate::ProvenanceRecord::write_chain`], `write_line`: `why` and the
 //! recovery console), so the layout lives here, below both.
 //!
@@ -14,7 +14,7 @@
 //! third the limit (ms).
 use core::fmt;
 
-/// The caveat kind of a receipt caveat (`azos_ipc::cap::caveat::RECEIPT`, held
+/// The caveat kind of a receipt caveat (`azos_caps::cap::caveat::RECEIPT`, held
 /// equal by a const assertion there).
 pub const CAVEAT: u8 = 5;
 /// Receipt kind: an effect toward the safe state (a stop).

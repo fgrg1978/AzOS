@@ -34,10 +34,10 @@ fn recorder(kind_code: u8, _reason: u32) {
 fn setup() -> u32 {
     crate::handlers::set_cap_deny_typed_recorder(recorder);
     ENDPOINT_RECORDS.store(0, Ordering::SeqCst);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0);
     azos_sched::set_current_task_tid(tid);
     tid
@@ -74,10 +74,10 @@ fn containment_refuses_a_hold() {
     let _g = serial();
     let tid = setup();
     let mut s = server(tid, CapPerms::RW);
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let held = s.hold(1, 1_000).code;
     let read = s.stats(0).code;
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(held, outcome::DENIED);
     assert_eq!(read, outcome::UNSUPPORTED);
 }

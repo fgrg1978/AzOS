@@ -235,7 +235,7 @@ fn a_bounce_buffer_is_billed_to_the_callers_kmem_ledger_while_it_lives() {
     use std::sync::Mutex;
     static LEDGER: Mutex<(u64, u64)> = Mutex::new((0, 0)); // (bytes held, limit)
     fn charge(_key: u32, class: u8, bytes: u64) -> bool {
-        assert_eq!(class, azos_ipc::cap_store::KMEM_BOUNCE);
+        assert_eq!(class, azos_caps::cap_store::KMEM_BOUNCE);
         let mut l = LEDGER.lock().unwrap();
         if l.1 != 0 && l.0 + bytes > l.1 {
             return false;
@@ -244,7 +244,7 @@ fn a_bounce_buffer_is_billed_to_the_callers_kmem_ledger_while_it_lives() {
         true
     }
     fn discharge(_key: u32, class: u8, bytes: u64) {
-        assert_eq!(class, azos_ipc::cap_store::KMEM_BOUNCE);
+        assert_eq!(class, azos_caps::cap_store::KMEM_BOUNCE);
         let mut l = LEDGER.lock().unwrap();
         l.0 = l.0.saturating_sub(bytes);
     }
@@ -256,8 +256,8 @@ fn a_bounce_buffer_is_billed_to_the_callers_kmem_ledger_while_it_lives() {
         ATOMIC_USED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         charge(key, class, bytes)
     }
-    azos_ipc::cap_store::set_kmem_hooks(charge, discharge);
-    azos_ipc::cap_store::set_kmem_atomic_hook(charge_atomic);
+    azos_caps::cap_store::set_kmem_hooks(charge, discharge);
+    azos_caps::cap_store::set_kmem_atomic_hook(charge_atomic);
     ATOMIC_USED.store(0, std::sync::atomic::Ordering::SeqCst);
     *LEDGER.lock().unwrap() = (0, 3000);
     let a = crate::block_host::BilledBounce::new(1, 2048, false).expect("fits");
@@ -283,7 +283,7 @@ fn a_bounce_buffer_is_billed_to_the_callers_kmem_ledger_while_it_lives() {
     assert_eq!(LEDGER.lock().unwrap().0, 0, "collecting the request gives it back");
     *LEDGER.lock().unwrap() = (0, 0);
     // The hooks are process-wide: leave them charging nothing.
-    azos_ipc::cap_store::set_kmem_hooks(|_, _, _| true, |_, _, _| {});
-    azos_ipc::cap_store::set_kmem_atomic_hook(|_, _, _| true);
+    azos_caps::cap_store::set_kmem_hooks(|_, _, _| true, |_, _, _| {});
+    azos_caps::cap_store::set_kmem_atomic_hook(|_, _, _| true);
     azos_sched::shim_forget_space(pt);
 }

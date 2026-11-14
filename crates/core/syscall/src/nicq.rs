@@ -52,7 +52,7 @@ use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::invoke::{QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_KICK};
 use azos_abi::nic_queue::{self as nq, Desc};
-use azos_ipc::cap::{targets, Cap, CapError};
+use azos_caps::cap::{targets, Cap, CapError};
 use azos_net::nic_queue::{self as taken, Refusal};
 use azos_net::{IfIndex, MAX_IFS};
 use azos_rings::region::{BytesProducer, Publish, RingStep, SlotInfo, SpscBytes, RING_HEAD, RING_SLOTS, SLOT_HDR_BYTES};
@@ -212,7 +212,7 @@ pub(crate) fn nicq_op(c: &mut Call) -> i64 {
         _ => return Status::Invalid.to_syscall_ret(),
     };
     let cap: Cap<targets::NicQueue> = Cap::from_raw(CapHandle::from_raw(c.handle));
-    let r = azos_ipc::cap_store::read_table(c.tid, |t| {
+    let r = azos_caps::cap_store::read_table(c.tid, |t| {
         if contained_ok { t.get_op_uncontained(cap, need, c.op) } else { t.get_op(cap, need, c.op) }
     });
     let resource = match r.unwrap_or(Err(CapError::Stale)) {

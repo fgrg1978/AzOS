@@ -11,7 +11,7 @@
 //! they are installed a refusal still refuses, but leaves no record.
 
 use azos_abi::cap::CapType;
-use azos_ipc::cap::CapError;
+use azos_caps::cap::CapError;
 
 azos_common::ro_hook! {
     /// The recorder of a typed capability refusal: `true` when a record was

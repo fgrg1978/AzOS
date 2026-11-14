@@ -801,8 +801,8 @@ fn may_fork(t: &azos_topology::TaskSpec<'_>) -> bool {
     if name == azos_topology::AUTORUN_ROW {
         return true;
     }
-    azos_sched::seccomp::profile_named(name)
-        .map_or(true, azos_sched::seccomp::profile_can_fork)
+    azos_caps::seccomp::profile_named(name)
+        .map_or(true, azos_caps::seccomp::profile_can_fork)
 }
 
 /// `mem_start + mem_size` for display and for the W^X "outside the image"

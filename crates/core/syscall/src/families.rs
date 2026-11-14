@@ -9,7 +9,7 @@
 //! As `power`: the right an op needs is its class (`READ` observes, `WRITE`
 //! changes), checked FIRST, over the CALLING image's capability, on every call;
 //! a refusal is recorded and does nothing. The console's table
-//! (`azos_ipc::authority_policy`) names the same commands.
+//! (`azos_caps::authority_policy`) names the same commands.
 //!
 //! **The operations are the console's own code**, reached through
 //! [`FamilyOps`], which the kernel installs at boot over

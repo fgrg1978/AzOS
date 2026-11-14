@@ -17,7 +17,7 @@
 //! [`cap_store::grant`] resolves `tid` through `cap_store::slot_for`, which
 //! calls `claim_slot` — and `claim_slot` **wipes** the slot's table if the
 //! slot's recorded owner does not already match `tid` (see
-//! `crates/core/ipc/src/cap_store.rs` module doc, "Slot reuse"). Consequences:
+//! `crates/core/caps/src/cap_store.rs` module doc, "Slot reuse"). Consequences:
 //!
 //!   - Minting for a `tid` whose task-pool slot has not been claimed yet
 //!     (i.e. before `azos_sched`'s spawn path has run for it) has no
@@ -500,7 +500,7 @@ fn parse_dotted(s: &str, prefix: &str) -> Option<u32> {
 /// The console capability every task is admitted with (D6): `READ|WRITE` on
 /// the kernel console. Not a topology word: the console is where any program
 /// reports, and what a confined image may do with it is the image profile's
-/// op-class mask (`azos_sched::seccomp`), which a capability cannot narrow
+/// op-class mask (`azos_caps::seccomp`), which a capability cannot narrow
 /// below the kernel's own refusal of a missing right.
 pub fn seed_console(tid: u32) -> Option<CapHandle> {
     crate::cap::console_grant_cap(tid).map(|c| c.raw())

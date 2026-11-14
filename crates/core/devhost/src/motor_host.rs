@@ -468,18 +468,18 @@ fn through_gate<R>(e: &MotorEffect, op: impl FnOnce() -> (R, bool)) -> Result<R,
 #[inline(never)]
 fn effect_authority(e: &MotorEffect) -> Result<(), Unissued> {
     let h = azos_abi::cap::CapHandle(e.ep);
-    let checked = azos_ipc::cap_store::read_table(e.tid, |t| {
+    let checked = azos_caps::cap_store::read_table(e.tid, |t| {
         if !e.toward_safe
             && !cfg!(feature = "device-gen-unchecked-canary")
             && t.ext_of(h).is_some_and(|x| crate::caller::device_moved(azos_devif::key::MOTOR, &x))
         {
-            return Err(azos_ipc::cap::CapError::Stale);
+            return Err(azos_caps::cap::CapError::Stale);
         }
         t.charge_effect(h, e.toward_safe)
     });
     match checked {
-        Some(Err(azos_ipc::cap::CapError::Stale)) => {
-            crate::denial::note(e.tid, azos_abi::cap::ty::ENDPOINT, azos_ipc::cap::CapError::Stale);
+        Some(Err(azos_caps::cap::CapError::Stale)) => {
+            crate::denial::note(e.tid, azos_abi::cap::ty::ENDPOINT, azos_caps::cap::CapError::Stale);
             Err(Unissued::Refused)
         }
         Some(Err(_)) => Err(Unissued::Refused),

@@ -8,8 +8,8 @@ holds one can do no more with it than its rights allow. This note describes
 the model as the kernel implements it: what a handle is, how the kernel checks
 one, where capabilities come from, how they move, and how they are withdrawn.
 
-Source: `crates/core/abi/src/cap.rs`, `crates/core/ipc/src/cap.rs`,
-`crates/core/ipc/src/cap_store.rs`.
+Source: `crates/core/abi/src/cap.rs`, `crates/core/caps/src/cap.rs`,
+`crates/core/caps/src/cap_store.rs`.
 
 ## 1. Motivation
 
@@ -36,7 +36,7 @@ Three consequences shape the rest of the design.
 - **Checking is cheap enough to be on every use.** A check is an indexed load
   and a few compares (section 4), so there is no fast path that skips it.
 
-Source: `crates/core/ipc/src/cap.rs`, `crates/core/ipc/src/cap_seed.rs`.
+Source: `crates/core/caps/src/cap.rs`, `crates/core/ipc/src/cap_seed.rs`.
 
 ## 2. Handles, kinds and rights
 
@@ -96,7 +96,7 @@ interchanged without a compile error. Ring 3 holds only raw handles; there the
 same check happens at run time against the type bits.
 
 Source: `crates/core/abi/src/cap.rs` (`CapHandle`, `CapKind`, `CapType`, `ty`,
-`CapPerms`, `slot_word`), `crates/core/ipc/src/cap.rs` (`Cap`, `targets`).
+`CapPerms`, `slot_word`), `crates/core/caps/src/cap.rs` (`Cap`, `targets`).
 
 ## 3. The table
 
@@ -128,8 +128,8 @@ shared memory, io_rings, endpoints), the resource word also packs the object's
 own generation, so a capability cannot be satisfied by a different object that
 reuses the same pool index.
 
-Source: `crates/core/ipc/src/cap_store.rs` (module documentation),
-`crates/core/ipc/src/cap.rs` (`CapTable`, `CapSlot`, `objref`),
+Source: `crates/core/caps/src/cap_store.rs` (module documentation),
+`crates/core/caps/src/cap.rs` (`CapTable`, `CapSlot`, `objref`),
 `config/limits/Kconfig.limits` (`MAX_CAPS_PER_TASK`, `CAP_SLOT_EXT`).
 
 ## 4. Dereferencing a handle
@@ -165,7 +165,7 @@ containment episode.
 The cost is one indirect load and a few compares; with no revocation in flight
 the extra work is two relaxed loads.
 
-Source: `crates/core/ipc/src/cap.rs` (`CapTable::resolve`, `get`,
+Source: `crates/core/caps/src/cap.rs` (`CapTable::resolve`, `get`,
 `get_uncontained`, `get_op`, `CapError`), `crates/core/syscall/src/invoke.rs`
 (`errno_cap`), `crates/core/abi/src/error.rs`.
 
@@ -246,7 +246,7 @@ descriptor a capability names, and the one close call (`SYS_CAP_CLOSE`)
 revokes under the table lock before it releases, so closing the same handle
 twice is refused as stale.
 
-Source: `crates/core/ipc/src/cap_seed.rs`, `crates/core/ipc/src/cap_store.rs`
+Source: `crates/core/ipc/src/cap_seed.rs`, `crates/core/caps/src/cap_store.rs`
 (`grant`, `move_cap`, `move_caps`, `mint_badged`, `revoke_derived`),
 `crates/core/abi/src/ipc_msg.rs` (`CAP_MODE_MOVE`, `CAP_MODE_DUP`, `MSG_KEEP`),
 `crates/core/abi/src/syscall_nr.rs` (`SYS_CAP_DERIVE`, `SYS_CAP_REVOKE`,
@@ -293,8 +293,8 @@ Every slot records the slot it was derived from. Together the slots form a
   revocation is in flight the resolve walks the parent chain of the slot it is
   about to trust; with none in flight it pays two loads.
 
-Source: `crates/core/ipc/src/cap.rs` (`Warrant`, `caveat`, `derive_warrant`,
-`narrow_warrant`, `WARRANT_DEPTH_MAX`), `crates/core/ipc/src/cap_store.rs`
+Source: `crates/core/caps/src/cap.rs` (`Warrant`, `caveat`, `derive_warrant`,
+`narrow_warrant`, `WARRANT_DEPTH_MAX`), `crates/core/caps/src/cap_store.rs`
 (`sweep`, `revoke_derived`, `warrant_step`), `crates/core/abi/src/cap.rs`
 (`slot_word::WEAK`), `config/limits/Kconfig.limits` (`WARRANT_DEPTH_MAX`).
 
@@ -326,7 +326,7 @@ while an emergency stop is latched or containment is armed, brake and coast are
 written as asked and a forward or backward command is refused (`-EAGAIN` to
 ring 3).
 
-Source: `crates/core/ipc/src/cap.rs` (`degrade_level`, `degraded_active`,
+Source: `crates/core/caps/src/cap.rs` (`degrade_level`, `degraded_active`,
 `CapTable::get`, `get_uncontained`), `crates/domains/robot/robot/src/motor.rs`
 (`set_motor_halt`), `crates/domains/robot/safety-core/src/frames.rs`.
 
@@ -345,7 +345,7 @@ row other than the caller's needs a `LAUNCH` grant for the image, or for the
 package that carries it, and may be wider than the caller's
 (`crates/core/syscall/src/linux.rs`, `sys_execve`; `exec_grant.rs`).
 
-Source: `crates/core/sched/src/seccomp.rs` (`ImageProfile`, `IMAGE_PROFILES`),
+Source: `crates/core/caps/src/seccomp.rs` (`ImageProfile`, `IMAGE_PROFILES`),
 `crates/core/syscall/src/handlers.rs` (`breach_exit`),
 `tests/host/seccomp-tests`.
 
@@ -413,7 +413,7 @@ Source: `userspace/lib/rpc/src/lib.rs`, `userspace/services/rpcsrv`,
   signed topology, with attenuation and revocation through a warrant tree,
   and the run-time check described in section 4.
 
-Source: `crates/core/ipc/src/cap.rs`, `crates/core/topology/src/builder.rs`.
+Source: `crates/core/caps/src/cap.rs`, `crates/core/topology/src/builder.rs`.
 
 ## 12. Prior art
 
@@ -452,5 +452,5 @@ Source: the publications and systems named above; no repository path.
 - **Per-profile limits.** The slot count, the warrant depth and the per-task
   pool shares are build options; a deployment sizes them.
 
-Source: `crates/core/ipc/src/cap.rs` (`CapKind`, `CAVEATS_MAX` and `caveat`),
+Source: `crates/core/caps/src/cap.rs` (`CapKind`, `CAVEATS_MAX` and `caveat`),
 `crates/core/abi/src/cap.rs` (`MAX_GENERATION`), `config/limits/Kconfig.limits`.

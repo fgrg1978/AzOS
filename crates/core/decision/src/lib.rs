@@ -454,7 +454,7 @@ pub enum Rule {
     Speculative,
     /// A use of a capability was refused because a `QUOTA` caveat of its warrant
     /// was spent (a count of uses, or the effects of a window), or a stop went
-    /// through a spent one (`azos_ipc::cap`, `CapTable::gate` and `charge_effect`).
+    /// through a spent one (`azos_caps::cap`, `CapTable::gate` and `charge_effect`).
     CapQuota,
     /// The e-stop ingress refused a frame or a release, or released the latch
     /// (`azos_actuation::estop_ingress`, Kconfig `ESTOP_INGRESS`): a frame that failed its filters or

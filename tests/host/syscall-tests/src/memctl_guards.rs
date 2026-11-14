@@ -11,7 +11,7 @@ use super::harness::serial;
 use azos_abi::cap::CapPerms;
 use azos_devif::memctl::VolatileMem;
 use azos_devif::{outcome, Cap as WireCap, MemCtl, Out};
-use azos_ipc::cap::{targets::Shm, Cap};
+use azos_caps::cap::{targets::Shm, Cap};
 use azos_ipc::memobj::{
     memobj_acquire_ref, memobj_create_cap, memobj_describe_ref, memobj_purge_volatile, MemPerms, MemSpec, PurgeState,
     ATTR_VOLATILE,
@@ -37,7 +37,7 @@ impl Drop for Tidy {
 fn setup() -> Tidy {
     for (tid, slot) in [(OWNER, SLOT_OWNER), (SHARER, SLOT_SHARER)] {
         ipc_task_pool::shim_bind(tid, slot);
-        azos_ipc::cap_store::reset(tid);
+        azos_caps::cap_store::reset(tid);
     }
     azos_sched::set_current_user_pt(0);
     azos_sched::set_current_task_tid(OWNER);
@@ -52,7 +52,7 @@ fn server(tid: u32, rights: CapPerms) -> crate::memctl::Server {
 fn object(volatile: bool) -> (Cap<Shm>, u32) {
     let spec = MemSpec::anon(MemPerms::ReadWrite).with_attrs(if volatile { ATTR_VOLATILE } else { 0 });
     let cap = memobj_create_cap(OWNER, 1, &spec).expect("create");
-    let r = azos_ipc::cap_store::get(OWNER, cap, CapPerms::READ).expect("resolves");
+    let r = azos_caps::cap_store::get(OWNER, cap, CapPerms::READ).expect("resolves");
     (cap, r)
 }
 
@@ -117,7 +117,7 @@ fn only_the_owner_of_a_volatile_object_may_toggle_it() {
     assert_eq!(owner.set_volatile(WireCap::from_raw(0x7777)), Out::err(outcome::BAD_ARGUMENT), "no such handle");
 
     // The sharer holds a reference and a capability of its own.
-    let theirs = azos_ipc::cap::objref::grant_packed::<Shm>(SHARER, CapPerms::RW, r).expect("mint");
+    let theirs = azos_caps::cap::objref::grant_packed::<Shm>(SHARER, CapPerms::RW, r).expect("mint");
     memobj_acquire_ref(SHARER, r).expect("share");
     let sharer = &mut server(SHARER, CapPerms::WRITE);
     assert_eq!(sharer.set_volatile(wire(theirs)), Out::err(outcome::DENIED));

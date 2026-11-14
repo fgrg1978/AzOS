@@ -332,7 +332,7 @@ pub fn get_data<'a>(body: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
 // ── warrant tokens ──────────────────────────────────────────────────────
 
 /// The caveat kinds a token may carry: the kernel's own (`caveat` in
-/// `crates/core/ipc/src/cap.rs`, whose numbers these are; a host test reads
+/// `crates/core/caps/src/cap.rs`, whose numbers these are; a host test reads
 /// that file and fails when they differ). 0 is no caveat; a kind not listed is
 /// refused wherever a token is built or read.
 pub mod cav {

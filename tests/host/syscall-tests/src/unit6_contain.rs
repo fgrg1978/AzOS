@@ -63,7 +63,7 @@ use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
 use azos_drv_gpio::gpio::{set_gpio_probe, GpioOp};
 use azos_drv_actuator::pwm::{set_pwm_probe, PwmOp};
-use azos_ipc::cap::CapError;
+use azos_caps::cap::CapError;
 use azos_abi::cap::{CapKind, CapPerms, ty, CapType};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -93,7 +93,7 @@ struct Scene {
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         __cap_deny_limiter_clear_for_tests();
         set_gpio_probe(None);
         set_pwm_probe(None);
@@ -105,7 +105,7 @@ impl Drop for Scene {
                 azos_net::socket_close(fd);
             }
         }
-        azos_ipc::cap_store::reset(self.tid);
+        azos_caps::cap_store::reset(self.tid);
     }
 }
 
@@ -117,7 +117,7 @@ impl Drop for Scene {
 /// handlers ask this crate's `shims/sched`. See `gpio_typed_lock.rs`.
 fn ring3(tid: u32) -> Scene {
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::set_current_user_pt(pt);
     azos_sched::set_current_task_tid(tid);
@@ -135,7 +135,7 @@ fn map_scratch() {
 /// the object an untyped call's `cap_check` names.
 fn hold(tid: u32, kind: CapType, resource: u32, perms: CapPerms) {
     assert!(
-        azos_ipc::cap_store::with_table(tid, |t| t.grant_raw(kind, perms, resource))
+        azos_caps::cap_store::with_table(tid, |t| t.grant_raw(kind, perms, resource))
             .flatten()
             .is_some(),
         "could not grant {kind:?} {resource:#x} to {tid:#x}"
@@ -209,11 +209,11 @@ fn a_file_write_is_contained_and_live_once_cleared() {
     map_scratch();
     install_disk();
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(sys_write(7, SCRATCH as u64, 4), eagain(), "a file write went through containment");
     assert!(writes().is_empty(), "the filesystem saw {:?} while contained", writes());
 
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(sys_write(7, SCRATCH as u64, 4), 4, "clearing containment did not re-open the write");
     assert_eq!(writes(), vec![(7, 4)]);
 }
@@ -230,12 +230,12 @@ fn descriptors_1_and_2_are_contained_as_files() {
     let _s = ring3(fresh_tid());
     map_scratch();
     install_disk();
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     for fd in [1, 2] {
         assert_eq!(sys_write(fd, SCRATCH as u64, 4), eagain(), "fd {fd} went through containment");
     }
     assert!(writes().is_empty(), "the filesystem saw {:?} while contained", writes());
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     for fd in [1, 2] {
         assert_eq!(sys_write(fd, SCRATCH as u64, 4), 4);
     }
@@ -256,7 +256,7 @@ fn socket_writes_are_contained_and_receive_stays_live() {
     assert!(fd >= 0, "socket returned {fd}");
     let fd = fd as u64;
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), eagain(), "send");
     assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, 0), eagain(), "sendto without an address");
     assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, UNMAPPED), eagain(), "sendto with an address");
@@ -265,7 +265,7 @@ fn socket_writes_are_contained_and_receive_stays_live() {
     assert_eq!(sys_recv_syscall(fd, 0, 4, 0), -1, "receive");
     assert_eq!(sys_recvfrom_syscall(fd, 0, 4, 0), -1, "recvfrom");
 
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), -1, "send did not reach its copy");
     assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, 0), -1, "sendto did not reach its copy");
     assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, UNMAPPED), -1, "sendto did not reach its address");
@@ -291,7 +291,7 @@ fn an_unheld_object_keeps_its_own_refusal_while_contained() {
     azos_sched::set_current_task_tid(s.tid);
     let _other = Scene { tid: other };
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let theirs = theirs as u64;
     assert_eq!(sys_send_syscall(theirs, UNMAPPED, 4, 0), -1, "send");
     assert_eq!(sys_sendto_syscall(theirs, UNMAPPED, 4, UNMAPPED), -1, "sendto");
@@ -310,7 +310,7 @@ fn a_kernel_caller_is_not_contained() {
     let _g = serial();
     let _s = Scene { tid: 0 };
     install_disk();
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     azos_sched::set_current_user_pt(0);
     assert!(!untyped_write_contained(), "a kernel-context write was contained");
     let buf = [0x5Au8; 4];
@@ -665,14 +665,14 @@ fn containment_refusals_do_not_spend_the_budget() {
     become_user(a);
     install_disk();
     ipc_task_pool::shim_bind(a, SLOT);
-    azos_ipc::cap_store::reset(a);
+    azos_caps::cap_store::reset(a);
     // A real page table with `SCRATCH` mapped, so the untyped file write copies
     // its buffer and reaches the containment check.
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::set_current_user_pt(pt);
     map_scratch();
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     for _ in 0..10 {
         note_typed_denial(ty::ENDPOINT, CapError::Contained);
         assert_eq!(sys_write(7, SCRATCH as u64, 4), eagain());
@@ -1055,12 +1055,12 @@ fn without_the_limiter_every_denial_is_recorded() {
 
 /// A capability minted straight into `tid`'s table, as the raw handle a
 /// syscall takes.
-fn held<T: azos_ipc::cap::CapTarget>(
+fn held<T: azos_caps::cap::CapTarget>(
     tid: u32,
     perms: azos_abi::cap::CapPerms,
     resource: u32,
 ) -> u64 {
-    azos_ipc::cap_store::grant::<T>(tid, perms, resource)
+    azos_caps::cap_store::grant::<T>(tid, perms, resource)
         .expect("cap table full")
         .raw()
         .as_raw() as u64
@@ -1087,7 +1087,7 @@ fn held<T: azos_ipc::cap::CapTarget>(
 #[test]
 fn port_and_ioring_destroy_are_live_while_contained_and_still_need_write() {
     use azos_abi::cap::CapPerms;
-    use azos_ipc::cap::targets::{IoRing, Port};
+    use azos_caps::cap::targets::{IoRing, Port};
     const INACTIVE_RING: u32 = 3;
     let _g = serial();
     let tid = fresh_tid();
@@ -1099,7 +1099,7 @@ fn port_and_ioring_destroy_are_live_while_contained_and_still_need_write() {
     let ro_port = held::<Port>(tid, CapPerms::READ, 0);
     let ro_ring = held::<IoRing>(tid, CapPerms::READ, INACTIVE_RING);
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(
         sys_ioring_submit_typed(ring),
         Status::CapStale.to_syscall_ret(),
@@ -1209,7 +1209,7 @@ fn the_link_exemption_needs_the_grant_and_the_configured_peer() {
 #[test]
 fn a_contained_engine_writes_only_its_companion_socket() {
     use azos_abi::cap::CapPerms;
-    use azos_ipc::cap::targets::Socket;
+    use azos_caps::cap::targets::Socket;
     let _g = serial();
     let _peer = ConfiguredPeer::set(COMPANION);
     let s = ring3(fresh_tid());
@@ -1220,7 +1220,7 @@ fn a_contained_engine_writes_only_its_companion_socket() {
     let link_cap = held::<Socket>(s.tid, CapPerms::RW_DELEGATE, link as u32);
     let other_cap = held::<Socket>(s.tid, CapPerms::RW_DELEGATE, other_stream as u32);
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(sys_send_syscall(link, UNMAPPED, 4, 0), -1, "the companion socket was refused");
     assert_eq!(sys_sendto_syscall(link, UNMAPPED, 4, 0), -1, "sendto on the companion socket was refused");
     assert_eq!(sys_send_typed(link_cap, UNMAPPED, 4), -1, "typed send on the companion socket was refused");
@@ -1250,7 +1250,7 @@ fn a_contained_engine_writes_only_its_companion_socket() {
     assert_eq!(sys_connect_syscall(theirs, SCRATCH as u64, 24, u64::MAX), eagain(), "connect without the grant");
 
     azos_sched::set_current_task_tid(s.tid);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     azos_net::shim_fwd::disarm();
 }
 
@@ -1264,6 +1264,6 @@ fn an_unconfigured_companion_exempts_nothing() {
     let s = ring3(fresh_tid());
     grant_link(s.tid);
     let fd = stream_to(([0, 0, 0, 0], 0));
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), eagain());
 }

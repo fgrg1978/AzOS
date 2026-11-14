@@ -266,7 +266,7 @@ call is a message in the wire form above on that endpoint.
 
 A task finds the endpoint capability its topology row grants with
 `azos_libsys::dev::lookup(key, badge)`. An image profile names the device
-interfaces it may call in its `ifaces` word (`crates/core/sched/src/seccomp.rs`),
+interfaces it may call in its `ifaces` word (`crates/core/caps/src/seccomp.rs`),
 so a role cannot reach a device by syscall number.
 
 Source: `crates/core/devif/src/lib.rs`, `crates/core/ipc/src/endpoint.rs`,

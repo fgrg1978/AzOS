@@ -8,7 +8,7 @@
 The Makefile passes only the images the .config enables (Kconfig USERSPACE_<NAME>);
 no pair at all writes an empty table.
 
-The output is Rust, `include!`d by `crates/core/sched/src/seccomp.rs`: the kernel binds
+The output is Rust, `include!`d by `crates/core/caps/src/seccomp.rs`: the kernel binds
 each seccomp image profile to the digest of the exact bytes the Makefile copies
 onto the image, not to the file name those bytes are copied under.
 

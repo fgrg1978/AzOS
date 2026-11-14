@@ -302,7 +302,7 @@ config CAP_REVOKE_CHAIN_CANARY
     depends on BUILD_TYPE_DEV && !SECURE_BOOT_ENFORCED
     help
       A capability derived from one that was revoked is refused on its next
-      use, before the subtree sweep frees it (crates/core/ipc/src/cap.rs,
+      use, before the subtree sweep frees it (crates/core/caps/src/cap.rs,
       revocation_in_flight). This canary skips that check, so the derived
       capability keeps working until the sweep runs: the host row in
       tests/host/cap-tests must go red with it. Never in a real build; a

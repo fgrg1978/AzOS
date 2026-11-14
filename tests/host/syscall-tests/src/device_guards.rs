@@ -67,7 +67,7 @@ enum LockObs {
 fn observe_table_lock(tid: u32) -> LockObs {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let resolved = azos_ipc::cap_store::with_table(tid, |_t| ()).is_some();
+        let resolved = azos_caps::cap_store::with_table(tid, |_t| ()).is_some();
         let _ = tx.send(resolved);
     });
     match rx.recv_timeout(Duration::from_millis(750)) {
@@ -162,7 +162,7 @@ impl Drop for Scene {
         set_i2c_read_probe(None);
         set_i2c_write_probe(None);
         set_i2c_detect_probe(None);
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         azos_robot::motor::shim_clear_motor_channels();
         azos_robot::motor::shim_clear_motor_pins();
         azos_drv_gpio::gpio::shim_clear_keys();
@@ -186,7 +186,7 @@ fn scene(rc: i32) -> Scene {
     azos_robot::motor::shim_clear_motor_pins();
     let tid = fresh_tid();
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
     set_cap_deny_typed_recorder(typed_recorder);
@@ -307,10 +307,10 @@ fn containment_denies_the_write_keeps_the_read_and_records_nothing() {
     let _g = serial();
     let s = scene(1);
     let mut g = GpioServer(caller(&s, 6, CapPerms::RW));
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let write = g.write(1);
     let read = g.read();
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(write, Out::err(outcome::DENIED));
     assert_eq!(read, Out::ok(1));
     assert_eq!(calls(), vec![("gpio.read", 6, 0)]);
@@ -620,11 +620,11 @@ fn containment_refuses_an_i2c_write_and_leaves_reads_live() {
     let _g = serial();
     let s = scene(0);
     let mut d = I2cServer(caller(&s, i2c::badge(0, 0x68), CapPerms::RW));
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let w = d.write(Bytes::from_slice(&[1, 2]));
     let r = d.read(0, 1);
     let p = d.detect();
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(w.code, outcome::DENIED);
     assert!(r.is_ok() && p.is_ok());
     assert_eq!(calls().iter().filter(|c| c.0 == "i2c.write").count(), 0);
@@ -739,9 +739,9 @@ fn containment_refuses_pwm_writes_unrecorded() {
     let _g = serial();
     let s = scene(0);
     let mut p = PwmServer(caller(&s, 4, CapPerms::WRITE));
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let out = every_pwm_op(&mut p);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     for (name, o) in out {
         assert_eq!(o, Out::err(outcome::DENIED), "{name}");
     }

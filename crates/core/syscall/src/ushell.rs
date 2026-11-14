@@ -364,14 +364,14 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
                     // Shared: the child gets a derived copy and the caller
                     // keeps its handle and its mapping.
                     let mut out = [CapHandle::from_raw(0); 1];
-                    let mut x = azos_ipc::cap_store::CapXfer::new(CapHandle::from_raw(mv.handle), true);
+                    let mut x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(mv.handle), true);
                     x.rights = Some(mv.rights);
                     // The caller closes its own ends once the stages exist:
                     // that deletes its slot and leaves the stage's copy (and
                     // the stage's pipe mapping) alone, as every delete does.
-                    azos_ipc::cap_store::move_caps(me, ctid, &[x], false, &mut out).map(|_| out[0])
+                    azos_caps::cap_store::move_caps(me, ctid, &[x], false, &mut out).map(|_| out[0])
                 } else {
-                    azos_ipc::cap_store::move_cap(me, ctid, CapHandle::from_raw(mv.handle), Some(mv.rights))
+                    azos_caps::cap_store::move_cap(me, ctid, CapHandle::from_raw(mv.handle), Some(mv.rights))
                 };
                 let ok = match res {
                     Ok(h) => {

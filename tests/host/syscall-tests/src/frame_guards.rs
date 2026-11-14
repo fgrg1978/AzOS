@@ -48,7 +48,7 @@ impl Task {
         let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
         let slot = NEXT_SLOT.fetch_add(1, Ordering::SeqCst);
         ipc_task_pool::shim_bind(tid, slot as usize);
-        azos_ipc::cap_store::reset(tid);
+        azos_caps::cap_store::reset(tid);
         azos_sched::set_current_task_tid(tid);
         Task { tid }
     }
@@ -76,7 +76,7 @@ impl Task {
     }
 
     fn region(&self, cap: u32) -> u32 {
-        azos_ipc::cap_store::read_table(self.tid, |t| t.peek_raw(CapHandle(cap))).flatten().expect("in the table").2
+        azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(CapHandle(cap))).flatten().expect("in the table").2
     }
 
     /// The direct-map address and length of each page that holds the first

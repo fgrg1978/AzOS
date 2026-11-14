@@ -47,7 +47,7 @@ use crate::file_ops::FileMapSource;
 use azos_abi::error::Status;
 use azos_arch::mmu::PAGE_SIZE;
 use azos_arch_api::PagePerms;
-use azos_ipc::cap::CapPerms;
+use azos_caps::cap::CapPerms;
 use azos_mm::pager::{PageBacking, PageIoError, PageKey, PAGE_KEY_LEN};
 use std::sync::Mutex;
 
@@ -215,7 +215,7 @@ impl Drop for Task {
 
 fn task(tid: u32, slot: usize) -> Task {
     ipc_task_pool::shim_bind(tid, slot);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     let path_page = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::shim_forget_space(pt);
@@ -227,8 +227,8 @@ fn task(tid: u32, slot: usize) -> Task {
     azos_sched::shim_set_sched_class(3);
     azos_sched::shim_set_brk(0x10_0000);
     crate::file_ops::set_file_ops(&DISK);
-    azos_ipc::file_cap::reset_for_tests();
-    let dir = azos_ipc::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW).expect("tree grant");
+    azos_caps::file_cap::reset_for_tests();
+    let dir = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW).expect("tree grant");
     Task { tid, pt, path_page, dir: dir.raw().as_raw() as u64 }
 }
 

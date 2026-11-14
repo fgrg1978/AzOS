@@ -54,8 +54,8 @@ pub fn submitted(kind: u8, payload: &[u8], _tid: u32) {
 
 /// Answer frame `kind` with `payload`.
 pub fn authority_frame(kind: u8, payload: &[u8]) {
-    let contained = azos_ipc::cap::degraded_active();
-    let body = match relax_body_len(kind, payload, contained, azos_ipc::cap::degrade_level()) {
+    let contained = azos_caps::cap::degraded_active();
+    let body = match relax_body_len(kind, payload, contained, azos_caps::cap::degrade_level()) {
         None => payload,
         Some(n) => match warranted(kind, payload, n) {
             Some(body) => body,
@@ -95,10 +95,10 @@ pub fn authority_frame(kind: u8, payload: &[u8]) {
         PKT_LINK_STATE => link_state(body),
         PKT_SEMANTIC_LEVEL => {
             let malformed = body.is_empty();
-            let level = body.first().copied().unwrap_or(azos_ipc::cap::DEGRADE_LEVEL_CONTAINED);
-            let previous = azos_ipc::cap::degrade_level();
-            azos_ipc::cap::degrade_level_set(level);
-            let effective = azos_ipc::cap::degrade_level();
+            let level = body.first().copied().unwrap_or(azos_caps::cap::DEGRADE_LEVEL_CONTAINED);
+            let previous = azos_caps::cap::degrade_level();
+            azos_caps::cap::degrade_level_set(level);
+            let effective = azos_caps::cap::degrade_level();
             kprintln!("[COMPANION] semantic level set to {}", effective);
             if let Some((v, a, d)) = logger::semantic_level_record(malformed, effective, previous) {
                 logger::log_safety_violation(v, a, d);
@@ -197,7 +197,7 @@ pub(crate) fn contain(now: u64) {
         hold_posture();
     }
     if fx.stop_drive {
-        azos_ipc::cap::degraded_set(true);
+        azos_caps::cap::degraded_set(true);
     }
 }
 
@@ -213,13 +213,13 @@ fn degrade(body: &[u8]) {
     let malformed = body.is_empty();
     let reason = body.first().copied().unwrap_or(DEGRADE_REASON_MALFORMED);
     if reason == DEGRADE_CLEAR {
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         azos_behavior::link_watch::flight_handoff_clear();
         safety::cmd_set_low_confidence(false);
         azos_drv_sys::kwarn!("[COMPANION] degraded mode cleared by verified operator authority");
         logger::log_safety_violation(logger::SAFETY_DEGRADE, 0, 0);
     } else {
-        azos_ipc::cap::degraded_set(true);
+        azos_caps::cap::degraded_set(true);
         if malformed {
             azos_drv_sys::kwarn!("[COMPANION] degraded mode armed — reason byte missing");
         } else {
@@ -273,7 +273,7 @@ fn mode(m: ModeCmd, payload: &[u8]) {
             let _ = logger::log_safety_violation_durable(logger::SAFETY_ESTOP, action_code, (n << 8) | m.mode_id as u32);
         }
     }
-    if let Some((should_clear, action_code, detail)) = mode_degrade_record(m.mode_id, azos_ipc::cap::degraded_active()) {
+    if let Some((should_clear, action_code, detail)) = mode_degrade_record(m.mode_id, azos_caps::cap::degraded_active()) {
         if should_clear {
             safety::record_unsigned_relax(PKT_MODE, m.mode_id);
             azos_drv_sys::kwarn!("[COMPANION] MODE does not clear degraded mode: the operator's signed degrade clear does");

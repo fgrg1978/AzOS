@@ -26,7 +26,7 @@ tree also builds desktop and server configurations.
   derived handle can be narrowed, given an expiry and a quota, and revoking a
   handle revokes what was derived from it. Refusals, derivations and
   revocations are written as decision records that name the rule.
-  Source: `crates/core/abi/src/cap.rs`, `crates/core/ipc/src/cap.rs`,
+  Source: `crates/core/abi/src/cap.rs`, `crates/core/caps/src/cap.rs`,
   `crates/core/decision/src/lib.rs`.
 - **Scheduling classes.** Dispatch classes run in a fixed order: stop,
   deadline (EDF with CBS reservations), real-time band (fixed priority), fair
@@ -54,7 +54,7 @@ tree also builds desktop and server configurations.
   counter floor; a package is signed by its author and admitted only against
   signers the topology names. Every ring-3 program runs under a system-call
   filter chosen by the SHA-256 of its ELF. Source: `crates/core/topology`,
-  `crates/core/pkg`, `crates/core/sched/src/seccomp.rs`,
+  `crates/core/pkg`, `crates/core/caps/src/seccomp.rs`,
   `userspace/image_hashes.py`.
 - **Memory.** Kernel and user mappings are W^X. Physical memory is a buddy
   allocator over a per-frame descriptor table with per-CPU caches. A memory

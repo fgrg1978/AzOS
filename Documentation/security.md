@@ -10,8 +10,8 @@ every refusal here produces.
 
 | Area | Main source |
 |------|-------------|
-| Capabilities and the syscall boundary | `crates/core/abi/src/cap.rs`, `crates/core/ipc/src/cap.rs`, `crates/core/syscall/src/invoke.rs` |
-| Per-image syscall filters | `crates/core/sched/src/seccomp.rs`, `crates/core/sched/src/filter.rs` |
+| Capabilities and the syscall boundary | `crates/core/abi/src/cap.rs`, `crates/core/caps/src/cap.rs`, `crates/core/syscall/src/invoke.rs` |
+| Per-image syscall filters | `crates/core/caps/src/seccomp.rs`, `crates/core/sched/src/filter.rs` |
 | Control-flow integrity | `arch/aarch64/src/cpu/cfi.rs`, `arch/x86_64/src/cpu/cfi.rs`, `config/subsys/Kconfig.topology` |
 | Speculation mitigations | `arch/x86_64/src/ext/mitigations.rs`, `arch/aarch64/src/ext/mitigations.rs`, `crates/core/limits/src/nospec.rs`, `config/axes/Kconfig.security` |
 | Secure boot, signed artefacts | `crates/core/ota/src/secure_boot.rs`, `crates/core/ota/src/update.rs`, `crates/core/topology/src/verify.rs`, `crates/core/topology/src/signed.rs`, `crates/core/pkg/src` |
@@ -75,9 +75,9 @@ mechanism.
 
 ## Authority model
 
-Source: `crates/core/abi/src/cap.rs`, `crates/core/ipc/src/cap.rs`,
-`crates/core/ipc/src/cap_store.rs`, `crates/core/syscall/src/invoke.rs`,
-`crates/core/topology/src/neverallow.rs`, `crates/core/ipc/src/authority_policy.rs`.
+Source: `crates/core/abi/src/cap.rs`, `crates/core/caps/src/cap.rs`,
+`crates/core/caps/src/cap_store.rs`, `crates/core/syscall/src/invoke.rs`,
+`crates/core/topology/src/neverallow.rs`, `crates/core/caps/src/authority_policy.rs`.
 
 Authority over a resource is a capability held in a table. There is no ambient
 authority to name a device, a file or a socket by number.
@@ -112,7 +112,7 @@ badge of an `Endpoint` capability, and devices have no syscall number.
 into an address space). `DELEGATE` is `DUP | TRANSFER`.
 
 **Dereference.** Every typed call resolves the handle in the caller's own
-table (`Cap<T>`, a compile-time-typed wrapper in `crates/core/ipc/src/cap.rs`),
+table (`Cap<T>`, a compile-time-typed wrapper in `crates/core/caps/src/cap.rs`),
 and fails with a distinct errno if the slot index is out of range or empty or
 the generation does not match (`ECAPSTALE`), the kind tag does not match
 (`ECAPKIND`) or the slot's permissions do not contain the right the operation
@@ -167,7 +167,7 @@ the table in the kernel image; a topology file cannot add one. A refusal is
 `Rule::Neverallow`.
 
 **Consequential commands.** `AUTHORITY_TABLE` in
-`crates/core/ipc/src/authority_policy.rs` maps commands such as reboot,
+`crates/core/caps/src/authority_policy.rs` maps commands such as reboot,
 shutdown, `ota rollback` and `config set` to `WRITE` on the `power`, `ota` or
 `config` endpoint. Ring-3 tools are checked per op against the calling image's
 own capability. The recovery console is seeded with `WRITE` on the `power`,
@@ -186,7 +186,7 @@ records, so the limit never degrades silently.
 
 ## Image-bound syscall filters
 
-Source: `crates/core/sched/src/seccomp.rs`, `crates/core/sched/src/filter.rs`,
+Source: `crates/core/caps/src/seccomp.rs`, `crates/core/sched/src/filter.rs`,
 `crates/core/syscall/src/dispatch.rs`, `crates/core/syscall/src/handlers.rs`,
 `userspace/image_hashes.py`.
 

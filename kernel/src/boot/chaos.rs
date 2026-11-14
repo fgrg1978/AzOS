@@ -198,7 +198,7 @@ mod chaos_ktests {
             use azos_ipc::kpipe::{create, KPipe};
             let tid = azos_sched::current_proc_tid();
             let Ok(cap) = create(tid) else { return Err("no pipe") };
-            let Ok(r) = azos_ipc::cap_store::get(tid, cap, azos_abi::cap::CapPerms::READ) else { return Err("no region") };
+            let Ok(r) = azos_caps::cap_store::get(tid, cap, azos_abi::cap::CapPerms::READ) else { return Err("no region") };
             let Ok(pipe) = KPipe::open(r) else { return Err("no view of the pipe") };
             let f0 = fired(Point::IpcSend);
             let rc = armed(Point::IpcSend, 1, 0, || pipe.write(b"x", true));
@@ -209,7 +209,7 @@ mod chaos_ktests {
             let _ = azos_ipc::memobj::memobj_pipe_drop(
                 tid, r, azos_ipc::memobj::PIPE_END_READ | azos_ipc::memobj::PIPE_END_WRITE,
             );
-            let _ = azos_ipc::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
+            let _ = azos_caps::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
             if rc != Err(PipeError::WouldBlock) || fired(Point::IpcSend) == f0 {
                 return Err("an armed ipc-send point did not refuse the write");
             }
@@ -362,7 +362,7 @@ mod decision_ktests {
                 return Err("a forged port handle was not refused");
             }
             let kind = azos_abi::cap::CapKind::Port.denial_code() as u64;
-            let stale = azos_ipc::cap::CapError::Stale.code() as u64;
+            let stale = azos_caps::cap::CapError::Stale.code() as u64;
             match find(seq0, |r| r.rule == Rule::CapDenial as u8) {
                 None => Err("the capability denial wrote no record"),
                 Some(r) if r.verdict != Verdict::Deny as u8 || r.subject != tid || r.n[0] != kind || r.n[1] != stale => {

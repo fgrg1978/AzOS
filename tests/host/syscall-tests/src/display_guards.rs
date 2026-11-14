@@ -20,7 +20,7 @@ use azos_devif::{key, outcome, Cap as WireCap, Display, DisplayIdl, Out};
 use azos_fb::pixel::PixelFormat;
 use azos_fb::FbInfo;
 use azos_idl::{header, MsgDesc, Writer, MSG_VERSION};
-use azos_ipc::cap::targets::{Port, Shm};
+use azos_caps::cap::targets::{Port, Shm};
 use azos_ipc::memobj::{memobj_clone_cap, memobj_create_cap, MemPerms, MemSpec};
 use crate::display::{release_all, set_scanout, Server};
 use azos_fb::scanout::{publish_edid, SCANOUT};
@@ -57,7 +57,7 @@ struct Scene {
 impl Drop for Scene {
     fn drop(&mut self) {
         release_all(self.tid);
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         azos_ipc::memobj::memobj_release_all(self.tid);
         ipc_task_pool::shim_kill(self.tid);
     }
@@ -67,7 +67,7 @@ fn scene_in(slot: usize) -> Scene {
     DENIALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let tid = NEXT_TID.fetch_add(1, SeqCst);
     ipc_task_pool::shim_bind(tid, slot);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
     set_cap_deny_typed_recorder(typed_recorder);
@@ -98,11 +98,11 @@ fn region(s: &Scene, pages: usize) -> WireCap<display::SurfaceBand> {
 fn with_region<R>(s: &Scene, pages: usize, spec: MemSpec, f: impl FnOnce(WireCap<display::SurfaceBand>) -> R) -> R {
     let cap = memobj_create_cap(s.tid, pages, &spec).expect("a region");
     let out = f(WireCap::from_raw(cap.raw().0));
-    azos_ipc::cap_store::read_table(s.tid, |t| azos_ipc::memobj::memobj_release_cap(s.tid, t, cap)).expect("a table").expect("released");
+    azos_caps::cap_store::read_table(s.tid, |t| azos_ipc::memobj::memobj_release_cap(s.tid, t, cap)).expect("a table").expect("released");
     out
 }
 
-fn raw_port(s: &Scene) -> (WireCap<display::VsyncPort>, azos_ipc::cap::Cap<Port>) {
+fn raw_port(s: &Scene) -> (WireCap<display::VsyncPort>, azos_caps::cap::Cap<Port>) {
     let p = azos_ipc::port::port_create_cap(s.tid).expect("a port");
     (WireCap::from_raw(p.raw().0), p)
 }
@@ -156,7 +156,7 @@ fn every_op_demands_its_class_and_a_contained_system_still_draws() {
     }
     // Contained: reading, controlling and presenting stay (the two ops that take
     // a WRITE capability are refused by its containment: `a_display_server_...`).
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     for (name, need, call) in rows {
         if name != "band" && name != "vsync" {
             assert_ne!(call(&mut server(&s, need)), outcome::DENIED, "{name} while contained");
@@ -269,7 +269,7 @@ fn px_pattern(x: u32, y: u32) -> u32 {
 /// Write the pattern into the rows `[top, top + rows)` of the band region `cap`
 /// (its row 0 is the band's first).
 fn paint(s: &Scene, cap: WireCap<display::SurfaceBand>, top: u32, rows: u32) {
-    let r = azos_ipc::cap_store::get(s.tid, azos_ipc::cap::Cap::<Shm>::from_raw(azos_abi::cap::CapHandle::from_raw(cap.raw())), CapPerms::READ)
+    let r = azos_caps::cap_store::get(s.tid, azos_caps::cap::Cap::<Shm>::from_raw(azos_abi::cap::CapHandle::from_raw(cap.raw())), CapPerms::READ)
         .expect("the region");
     let phys = azos_ipc::memobj::memobj_page_phys_ref(r, 0).unwrap().unwrap();
     let base = azos_mm::addr::phys_to_virt(phys) as *mut u8;
@@ -281,8 +281,8 @@ fn paint(s: &Scene, cap: WireCap<display::SurfaceBand>, top: u32, rows: u32) {
     }
 }
 
-fn event(s: &Scene, p: azos_ipc::cap::Cap<Port>) -> Option<azos_ipc::port::PortEvent> {
-    azos_ipc::cap_store::read_table(s.tid, |t| azos_ipc::port::port_poll_cap(t, p)).and_then(|r| r.ok())
+fn event(s: &Scene, p: azos_caps::cap::Cap<Port>) -> Option<azos_ipc::port::PortEvent> {
+    azos_caps::cap_store::read_table(s.tid, |t| azos_ipc::port::port_poll_cap(t, p)).and_then(|r| r.ok())
 }
 
 fn first_use_of_the_scanout() {
@@ -467,13 +467,13 @@ fn a_display_server_from_claim_to_exit() {
     // ── contained ──
     // The endpoint keeps presenting; the two ops that take a WRITE capability are
     // refused by that capability's containment.
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(da.present(Present::new(1, &[Rect::new(0, 0, 4, 4)]).unwrap()), Out::ok(5));
     assert_eq!(da.surface(STRIDE, FORMAT_XRGB8888), Out::ok(2));
     assert_eq!(da.destroy_surface(2), Out::ok(()));
     assert_eq!(with_region(&a, 1, contig(), |r| da.band(1, r)).code, outcome::DENIED);
     assert_eq!(da.vsync(port, 1).code, outcome::DENIED);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(da.vsync(port, 0xFEED_0001), Out::ok(()), "and works again");
     let _ = (flips(), event(&a, port_cap));
 
@@ -481,9 +481,9 @@ fn a_display_server_from_claim_to_exit() {
     // `memobj_clone` shares frames only for Anon objects; a Contig band is
     // copied, so cloning it (and writing the clone) leaves what the kernel
     // reads untouched and the present going.
-    let cap3 = azos_ipc::cap::Cap::<Shm>::from_raw(azos_abi::cap::CapHandle::from_raw(bands[3].raw()));
+    let cap3 = azos_caps::cap::Cap::<Shm>::from_raw(azos_abi::cap::CapHandle::from_raw(bands[3].raw()));
     let clone = memobj_clone_cap(a.tid, cap3, MemPerms::ReadWrite, 0).expect("a clone");
-    let r3 = azos_ipc::cap_store::get(a.tid, clone, CapPerms::READ).unwrap();
+    let r3 = azos_caps::cap_store::get(a.tid, clone, CapPerms::READ).unwrap();
     let phys = azos_ipc::memobj::memobj_page_phys_ref(r3, 0).unwrap().unwrap();
     // SAFETY: the clone's first page, ours alone.
     unsafe { (azos_mm::addr::phys_to_virt(phys) as *mut u32).write(0xDEAD_BEEF) };

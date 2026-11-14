@@ -16,7 +16,7 @@
 //!
 //! Two typed forms are built on this word, both parameterised by the markers
 //! of [`targets`]: [`Cap<T>`] here, the handle ring 3 holds (moved, closed on
-//! drop), and the kernel's `azos_ipc::cap::Cap<T>` (`Copy`, a table key). Both
+//! drop), and the kernel's `azos_caps::cap::Cap<T>` (`Copy`, a table key). Both
 //! encode identically.
 //!
 //! ## Persistence and transmission (checked before widening the kind field)
@@ -134,11 +134,11 @@ impl CapHandle {
     const GEN_MASK: u32 = (1 << Self::GEN_BITS) - 1;
     const SLOT_MASK: u32 = (1 << Self::SLOT_BITS) - 1;
 
-    /// Mirror of `azos_ipc::cap::MAX_CAPS_PER_TASK` (256). `abi` is a
+    /// Mirror of `azos_caps::cap::MAX_CAPS_PER_TASK` (256). `abi` is a
     /// dependency-free, frozen ABI crate and cannot import that
     /// constant without creating a cycle (`ipc` depends on `abi`), so this
     /// is a *third* copy of the number, alongside Kconfig's
-    /// `MAX_CAPS_PER_TASK` and `crates/core/ipc/src/cap.rs`'s own hardcoded
+    /// `MAX_CAPS_PER_TASK` and `crates/core/caps/src/cap.rs`'s own hardcoded
     /// `256`. The assert below only binds this local mirror: if Kconfig's
     /// or `ipc`'s copy ever drifts from 256, nothing here catches it —
     /// that would need an analogous assert added on the `ipc` side, which
@@ -667,7 +667,7 @@ impl core::fmt::Debug for CapPerms {
 
 /// The hot word of a capability slot: what a task's table stores for one
 /// grant, in 64 bits (the first half of the 128-bit slot; the second is the
-/// extension word, `ipc/src/cap.rs`). One definition, so the main kernel's
+/// extension word, `caps/src/cap.rs`). One definition, so the main kernel's
 /// table and the micro kernel's decode the same word:
 ///
 /// ```text
@@ -1099,7 +1099,7 @@ mod sealed {
 }
 
 /// What a typed handle is a handle to: one of the zero-sized [`targets`].
-/// Sealed, so ring 3 and the kernel (`azos_ipc::cap` re-exports the markers)
+/// Sealed, so ring 3 and the kernel (`azos_caps::cap` re-exports the markers)
 /// name the same set.
 pub trait CapTarget: sealed::Sealed + 'static {
     /// The wire type the kernel checks on every use. A marker may be stricter
@@ -1107,7 +1107,7 @@ pub trait CapTarget: sealed::Sealed + 'static {
     const TYPE: CapType;
 }
 
-/// The zero-sized markers a [`Cap`] (and the kernel's `azos_ipc::cap::Cap`)
+/// The zero-sized markers a [`Cap`] (and the kernel's `azos_caps::cap::Cap`)
 /// is parameterised by. A marker is inert on its own: it names a type, it
 /// grants nothing.
 pub mod targets {

@@ -13,9 +13,9 @@
 
 use azos_abi::cap::{CapHandle, CapPerms};
 use azos_decision::{Rule, Verdict};
-use azos_ipc::cap::targets::Port;
-use azos_ipc::cap::{Cap, CapError};
-use azos_ipc::cap_store;
+use azos_caps::cap::targets::Port;
+use azos_caps::cap::{Cap, CapError};
+use azos_caps::cap_store;
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicBool, Ordering};
 

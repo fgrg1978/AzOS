@@ -67,7 +67,7 @@ depends	crates/core/sched/src/class.rs	the scheduling classes the watch, the flu
 depends	crates/core/sched/src/classes.rs	the class table
 depends	crates/core/mm/src/wx.rs	write-xor-execute, so gate code and tables are not writable
 depends	crates/core/mm/src/ptprot.rs	page-table protection
-depends	crates/core/ipc/src/cap.rs	the capability that entitles a task to drive
+depends	crates/core/caps/src/cap.rs	the capability that entitles a task to drive
 depends	crates/core/ipc/src/ep_queue.rs	delivery of the operator's frames
 depends	crates/domains/robot/safety-core/src/frames.rs	the operator frame handlers that call the release path
 depends	crates/domains/robot/safety-core/src/estop_in.rs	the e-stop ingress's enforcer that hands a verified RELEASE frame to the release path

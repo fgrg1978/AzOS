@@ -3,7 +3,7 @@
 // The ops that change the tree — mkdirat, unlinkat (and its rmdir form),
 // renameat, truncateat — name an entry beneath a directory handle and need a
 // `Cap<File>` with WRITE naming a directory tree that covers the path the
-// name joins to (`azos_ipc::file_cap`, minted only by the topology). Driven from ring 3 (a user page table installed, the paths in
+// name joins to (`azos_caps::file_cap`, minted only by the topology). Driven from ring 3 (a user page table installed, the paths in
 // mapped user memory) against a recording `FileOps`: "admitted" is the call
 // reaching the filesystem, whose sentinel answer (-77) comes back; "refused"
 // is `Denied` with the filesystem never called and a `File` denial recorded.
@@ -71,7 +71,7 @@ struct Uninstall;
 impl Drop for Uninstall {
     fn drop(&mut self) {
         crate::file_ops::__file_ops_clear_for_tests();
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         azos_sched::set_current_user_pt(0);
     }
 }
@@ -81,8 +81,8 @@ impl Drop for Uninstall {
 /// are written to (user VA `SCRATCH`).
 fn ring3(tid: u32) -> *mut u8 {
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
-    azos_ipc::file_cap::reset_for_tests();
+    azos_caps::cap_store::reset(tid);
+    azos_caps::file_cap::reset_for_tests();
     set_cap_deny_recorder(recorder);
     let _ = seen();
     let _ = calls();
@@ -107,7 +107,7 @@ fn paths(page: *mut u8, a: &[u8], b: &[u8]) -> (u64, u64) {
 }
 
 fn grant(tid: u32, root: &str, perms: CapPerms) {
-    azos_ipc::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant");
+    azos_caps::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant");
 }
 
 fn eacces() -> i64 { Status::Denied.to_syscall_ret() }
@@ -299,7 +299,7 @@ fn a_write_trees_op_mask_holds_against_the_tree_ops() {
     let root = dir(tid, "/", CapPerms::READ);
     let full = dir(tid, "/tmp", CapPerms::RW);
     op_masked(tid, full, classes(&[CLASS_FS_OPEN]));
-    let gone = azos_ipc::cap_store::with_table(tid, |t| t.revoke_raw(azos_abi::cap::CapHandle::from_raw(full as u32)));
+    let gone = azos_caps::cap_store::with_table(tid, |t| t.revoke_raw(azos_abi::cap::CapHandle::from_raw(full as u32)));
     assert_eq!(gone, Some(true), "the unmasked tree was not revoked");
     let (a, b) = paths(page, b"tmp/A", b"tmp/B");
     assert_eq!(super::sys_file_openat_typed(root, a, WRITE | CREATE), FS_ANSWER, "the mask names FS_OPEN");
@@ -382,10 +382,10 @@ fn a_tree_holder_is_contained_while_degraded() {
     let root = dir(tid, "/", CapPerms::READ);
     grant(tid, "/fat", CapPerms::RW);
     let (a, b) = paths(page, b"fat/A.TXT", b"other/B");
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let held = mkdirat(root, a);
     let not_held = mkdirat(root, b);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(held, Status::Again.to_syscall_ret());
     assert_eq!(not_held, eacces());
     assert_eq!(seen(), vec![(FILE_CODE, 0, true)], "only the non-holder is recorded");
@@ -421,7 +421,7 @@ fn a_tree_capability_is_not_a_descriptor() {
     let _u = Uninstall;
     let tid = 0x7A00_0006;
     let _ = ring3(tid);
-    let cap = azos_ipc::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW)
+    let cap = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW)
         .expect("tree grant")
         .raw()
         .as_raw() as u64;
@@ -430,8 +430,8 @@ fn a_tree_capability_is_not_a_descriptor() {
     assert_eq!(sys_file_write_typed(cap, SCRATCH as u64, 1), ecapkind);
     assert_eq!(sys_fsync_typed(cap), ecapkind);
     assert_eq!(sys_close_typed(cap), ecapkind);
-    assert!(azos_ipc::cap_store::with_table(tid, |t| {
-        t.holds_kind_where(ty::FILE, CapPerms::WRITE, azos_ipc::file_cap::is_tree_resource)
+    assert!(azos_caps::cap_store::with_table(tid, |t| {
+        t.holds_kind_where(ty::FILE, CapPerms::WRITE, azos_caps::file_cap::is_tree_resource)
     }).unwrap_or(false), "close_typed revoked the tree grant");
 }
 
@@ -443,7 +443,7 @@ fn tree_targets_are_validated_and_interned_once() {
     let _u = Uninstall;
     let tid = 0x7A00_0007;
     let _ = ring3(tid);
-    use azos_ipc::file_cap::{file_tree_grant_cap as g, tree_resource, TREE_PATH_MAX};
+    use azos_caps::file_cap::{file_tree_grant_cap as g, tree_resource, TREE_PATH_MAX};
     assert!(g(tid, "fat", CapPerms::RW).is_none(), "relative");
     assert!(g(tid, "/fat/../etc", CapPerms::RW).is_none(), "..");
     assert!(g(tid, "/fat/./x", CapPerms::RW).is_none(), ".");
@@ -479,7 +479,7 @@ fn of(w: u64) -> OpenFlags {
 
 /// The raw handle of a tree capability, granted as the topology grants it.
 fn dir(tid: u32, root: &str, perms: CapPerms) -> u64 {
-    azos_ipc::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant").raw().as_raw() as u64
+    azos_caps::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant").raw().as_raw() as u64
 }
 
 fn ecapperms() -> i64 { Status::CapPerms.to_syscall_ret() }
@@ -650,7 +650,7 @@ fn only_a_tree_capability_is_a_directory() {
     let (a, _) = paths(page, b"X", b"");
     assert!(super::sys_file_openat_typed(0x1234_5678, a, READ) < 0, "forged handle");
     // A capability that names descriptor 5 (what DOMAIN_OPEN used to mint).
-    let fd_cap = azos_ipc::cap_store::grant::<azos_ipc::cap::targets::File>(tid, CapPerms::READ, 5)
+    let fd_cap = azos_caps::cap_store::grant::<azos_caps::cap::targets::File>(tid, CapPerms::READ, 5)
         .expect("grant").raw().as_raw() as u64;
     assert_eq!(super::sys_file_openat_typed(fd_cap, a, READ), Status::CapKind.to_syscall_ret());
     assert_eq!(calls(), Vec::<String>::new());
@@ -666,10 +666,10 @@ fn a_writing_open_is_contained_while_degraded() {
     let page = ring3(tid);
     let d = dir(tid, "/fat", CapPerms::RW);
     let (a, _) = paths(page, b"LOG.TXT", b"");
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let w = super::sys_file_openat_typed(d, a, WRITE);
     let r = super::sys_file_openat_typed(d, a, READ);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(w, Status::Again.to_syscall_ret());
     assert_eq!(r, FS_ANSWER);
 }
@@ -719,15 +719,15 @@ fn the_root_directory_is_the_tree_on_slash() {
     let _u = Uninstall;
     let tid = 0x7A00_0106;
     let page = ring3(tid);
-    assert_eq!(azos_ipc::file_cap::tree_resource(b"/fat"), Some(azos_abi::invoke::ROOT_DIR_RESOURCE + 1),
+    assert_eq!(azos_caps::file_cap::tree_resource(b"/fat"), Some(azos_abi::invoke::ROOT_DIR_RESOURCE + 1),
         "another tree was interned first");
     let none = super::sys_cap_lookup(ty::FILE.raw() as u64, azos_abi::invoke::ROOT_DIR_RESOURCE as u64);
     assert!(none < 0, "a row with no `/` grant found a root: {none}");
     let root = dir(tid, "/", CapPerms::READ);
     let found = super::sys_cap_lookup(ty::FILE.raw() as u64, azos_abi::invoke::ROOT_DIR_RESOURCE as u64);
     assert_eq!(found as u64, root);
-    let mut buf = [0u8; azos_ipc::file_cap::TREE_PATH_MAX];
-    let n = azos_ipc::file_cap::tree_path(azos_abi::invoke::ROOT_DIR_RESOURCE, &mut buf).unwrap();
+    let mut buf = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
+    let n = azos_caps::file_cap::tree_path(azos_abi::invoke::ROOT_DIR_RESOURCE, &mut buf).unwrap();
     assert_eq!(&buf[..n], b"/");
     let (a, _) = paths(page, b"fat/X\0", b"");
     assert_eq!(super::sys_file_openat_typed(root, a, READ), FS_ANSWER);

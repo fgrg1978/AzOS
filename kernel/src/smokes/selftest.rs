@@ -21,7 +21,7 @@ pub(crate) fn ipc_demo_task(_arg: usize) {
     // ring written and read through the direct map, both ends given up.
     let tid = azos_sched::current_proc_tid();
     let made = azos_ipc::kpipe::create(tid).ok().and_then(|cap| {
-        azos_ipc::cap_store::get(tid, cap, azos_abi::cap::CapPerms::READ).ok().map(|r| (cap, r))
+        azos_caps::cap_store::get(tid, cap, azos_abi::cap::CapPerms::READ).ok().map(|r| (cap, r))
     });
     match made {
         None => kprintln!("[IPC] Pipe create FAILED"),
@@ -53,7 +53,7 @@ pub(crate) fn ipc_demo_task(_arg: usize) {
                 r,
                 azos_ipc::memobj::PIPE_END_READ | azos_ipc::memobj::PIPE_END_WRITE,
             );
-            let _ = azos_ipc::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
+            let _ = azos_caps::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
             kprintln!("[IPC] Pipes: PASS");
         }
     }

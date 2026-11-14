@@ -5,32 +5,32 @@ kinds, and they live in different places.
 
 | What | Where | Tool | Run by the gate |
 |---|---|---|---|
-| Bounded proofs over Rust source | inline in `crates/core/ipc/src/cap.rs` and `crates/core/ipc/src/objref.rs`, under `#[cfg(kani)]` | Kani | yes, when `cargo kani` is installed |
+| Bounded proofs over Rust source | inline in `crates/core/caps/src/cap.rs` and `crates/core/caps/src/objref.rs`, under `#[cfg(kani)]` | Kani | yes, when `cargo kani` is installed |
 | State-machine specs | `formal/tla/` | TLA+ / TLC | `mm` in the gate; `cap_table`, `topology_load` by hand |
 
 The system-wide list of guarantees, with the code that enforces each one and
 the test or proof that checks it, is `formal/INVARIANTS.md`.
 
-Source: `formal/tla/`, `crates/core/ipc/src/cap.rs`, `crates/core/ipc/src/objref.rs`,
+Source: `formal/tla/`, `crates/core/caps/src/cap.rs`, `crates/core/caps/src/objref.rs`,
 `tools/gate/ci_check.sh`.
 
 ## Kani harnesses
 
-Source: `crates/core/ipc/src/cap.rs`, `crates/core/ipc/src/objref.rs`.
+Source: `crates/core/caps/src/cap.rs`, `crates/core/caps/src/objref.rs`.
 
 The harnesses are compiled only under `cfg(kani)`, so they cost nothing in a
 normal build. There is no separate `formal/kani/` source tree.
 
 | Harness | File | Property |
 |---|---|---|
-| `cap_forge_impossible_empty_slot` | `crates/core/ipc/src/cap.rs` | A handle that names an empty slot never validates, whatever its bits. |
-| `cap_revoked_stale` | `crates/core/ipc/src/cap.rs` | After grant and revoke, the handle is never accepted again. |
-| `cap_contained_when_degraded` | `crates/core/ipc/src/cap.rs` | In degraded mode a `WRITE` through an otherwise valid cap is refused with `CapError::Contained`; a `READ` still resolves. |
-| `cap_derive_never_widens` | `crates/core/ipc/src/cap.rs` | A derived warrant has a subset of the source's rights, no later deadline, no larger quota, exactly one more link of depth (never past `WARRANT_DEPTH_MAX`), and keeps the source's caveats. |
-| `cap_perms_required` | `crates/core/ipc/src/cap.rs` | A cap used without the permission bit the use needs is refused with `CapError::MissingPerms`. |
-| `pack_unpack_round_trip` | `crates/core/ipc/src/objref.rs` | Every in-range `(index, generation)` pair round-trips through the packed object reference, for each packed kind's layout. |
-| `a_taken_slot_generation_is_never_zero` | `crates/core/ipc/src/objref.rs` | `take_slot_gen` never hands out generation 0 or a value past `Layout::gen_max`. |
-| `a_bare_index_never_matches_a_live_generation` | `crates/core/ipc/src/objref.rs` | A bare in-range index (generation 0) never equals the generation of a live slot. |
+| `cap_forge_impossible_empty_slot` | `crates/core/caps/src/cap.rs` | A handle that names an empty slot never validates, whatever its bits. |
+| `cap_revoked_stale` | `crates/core/caps/src/cap.rs` | After grant and revoke, the handle is never accepted again. |
+| `cap_contained_when_degraded` | `crates/core/caps/src/cap.rs` | In degraded mode a `WRITE` through an otherwise valid cap is refused with `CapError::Contained`; a `READ` still resolves. |
+| `cap_derive_never_widens` | `crates/core/caps/src/cap.rs` | A derived warrant has a subset of the source's rights, no later deadline, no larger quota, exactly one more link of depth (never past `WARRANT_DEPTH_MAX`), and keeps the source's caveats. |
+| `cap_perms_required` | `crates/core/caps/src/cap.rs` | A cap used without the permission bit the use needs is refused with `CapError::MissingPerms`. |
+| `pack_unpack_round_trip` | `crates/core/caps/src/objref.rs` | Every in-range `(index, generation)` pair round-trips through the packed object reference, for each packed kind's layout. |
+| `a_taken_slot_generation_is_never_zero` | `crates/core/caps/src/objref.rs` | `take_slot_gen` never hands out generation 0 or a value past `Layout::gen_max`. |
+| `a_bare_index_never_matches_a_live_generation` | `crates/core/caps/src/objref.rs` | A bare in-range index (generation 0) never equals the generation of a live slot. |
 
 None of the harnesses covers the actuation path (`crates/core/actuation`,
 `crates/domains/robot/behavior/src/safety.rs`); the e-stop and motor gate are checked
@@ -122,5 +122,5 @@ Source: `formal/INVARIANTS.md`.
 - A new system-wide guarantee gets a row in `formal/INVARIANTS.md`, with the
   code that enforces it and the test or proof that checks it.
 - Spec and harness names follow the code they cover: `cap_table.tla` for
-  `crates/core/ipc/src/cap.rs`, `topology_load.tla` for
+  `crates/core/caps/src/cap.rs`, `topology_load.tla` for
   `crates/core/topology`.

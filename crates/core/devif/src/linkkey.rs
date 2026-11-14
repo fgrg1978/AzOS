@@ -10,7 +10,7 @@
 //! [`LinkKey::kernel_static`] and [`LinkKey::companion_static_pk`], and gets
 //! only those. A task that needs only an identity holds `READ` with an
 //! `OP_MASK` caveat that lists [`NODE_KEY_OPS`] and nothing else
-//! (`azos_ipc::cap::caveat::OP_MASK`).
+//! (`azos_caps::cap::caveat::OP_MASK`).
 //! One key per board, so the endpoint carries no resource. There is no write
 //! path: the key is provisioned at image-build time.
 //!

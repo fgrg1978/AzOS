@@ -34,7 +34,7 @@ const SLOT: usize = 58;
 /// enough.
 fn as_user(tid: u32) {
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
 }
@@ -42,7 +42,7 @@ fn as_user(tid: u32) {
 /// Grant `tid` a capability of `kind` for `resource` straight into its table.
 fn hold(tid: u32, kind: CapType, resource: u32, perms: CapPerms) {
     assert!(
-        azos_ipc::cap_store::with_table(tid, |t| t.grant_raw(kind, perms, resource))
+        azos_caps::cap_store::with_table(tid, |t| t.grant_raw(kind, perms, resource))
             .flatten()
             .is_some(),
         "could not grant {kind:?} {resource:#x} to {tid:#x}"

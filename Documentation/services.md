@@ -10,7 +10,7 @@ program see [sdk.md](sdk.md); for the options that include or start a service se
 
 ## How a service gets its authority
 
-Source: `crates/core/topology/src/builder.rs`, `crates/core/sched/src/seccomp.rs`,
+Source: `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs`,
 `tools/build/gen_userspace_kconfig.py`.
 
 - **A row, named after the image.** The kernel seeds a spawned image's capabilities from
@@ -20,7 +20,7 @@ Source: `crates/core/topology/src/builder.rs`, `crates/core/sched/src/seccomp.rs
   whole authority: spawning another program lends it only the descriptors the spawner
   moves to it.
 - **A system-call filter.** Each image has a profile bound to the SHA-256 of its image
-  (`IMAGE_PROFILES` in `crates/core/sched/src/seccomp.rs`). Every system call a program
+  (`IMAGE_PROFILES` in `crates/core/caps/src/seccomp.rs`). Every system call a program
   makes is a `sys::name(..)` call, so `tests/host/seccomp-tests` derives the profile
   from the sources.
 - **Endpoints, with split rights.** A service endpoint has a serving half and a calling

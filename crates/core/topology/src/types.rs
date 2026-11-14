@@ -343,7 +343,7 @@ pub struct CapSpec<'a> {
     /// The ops of a kernel-hosted interface the holder may call: bit n is the
     /// op numbered n of the interface, counted from 1 (the `ops` key of a row).
     /// 0 grants every op. A non-zero mask is minted as an `OP_MASK` caveat of
-    /// the capability (`azos_ipc::cap::caveat::OP_MASK`), so the holder of a
+    /// the capability (`azos_caps::cap::caveat::OP_MASK`), so the holder of a
     /// right on an interface calls only the ops the row lists, whatever the
     /// right would otherwise reach. Only a grant of a kernel-hosted interface
     /// carries one.

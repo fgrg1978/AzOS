@@ -24,7 +24,7 @@
 // refuses the read outright without the lock.
 
 use azos_abi::error::Status;
-use azos_ipc::cap::CapError;
+use azos_caps::cap::CapError;
 use crate::ipc_handlers::*;
 use super::harness::serial;
 

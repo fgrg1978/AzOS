@@ -2,12 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-pub mod cap;
-pub mod authority_policy;
-// The packed (index, generation) resource layout. Declared
-// inside `cap.rs`; re-exported so it is also `azos_ipc::objref`.
-pub use cap::objref;
-pub mod cap_store;
+// The capability modules under the names this crate's files use.
+use azos_caps::{cap, cap_store, file_cap};
 pub mod kpipe;
 pub mod io_ring;
 pub mod port;
@@ -43,9 +39,6 @@ pub mod mmio_cap;
 pub mod dma_bind;
 // `Cap<Device>` over a range of I/O ports (x86_64's port space).
 pub mod ioport_cap;
-// `Cap<File>` naming a directory tree, the authority for the calls
-// that change the tree (mkdir, unlink, rmdir, rename, truncate).
-pub mod file_cap;
 // `Cap<Launch>`, the right to start one image with
 // `SYS_SPAWN_EX`, seeded from the topology word `"launch"`.
 pub mod launch_cap;

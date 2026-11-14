@@ -360,7 +360,7 @@ $(X86_64_KCONFIG): $(X86_64_DEFCONFIG) $(X86_64_KCONFIG).src $(KCONFIG_FILES)
 	KCONFIG_CONFIG=$@ $(PYTHON) -m olddefconfig
 	@grep -q '^CONFIG_ARCH_X86_64=y$$' $@ || { echo "[X86_64] $@ lost CONFIG_ARCH_X86_64"; exit 1; }
 
-# The seccomp table of the x86_64 images (crates/core/sched/src/seccomp.rs).
+# The seccomp table of the x86_64 images (crates/core/caps/src/seccomp.rs).
 x86_64: $(X86_64_KCONFIG) $(IMAGE_HASHES_X86_64)
 	$(call kernel_select,$(X86_64_KCONFIG),$(X86_64_SELECT),$(X86_64_KCONFIG:.config=-sel.config)); \
 	env -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(X86_64_KCONFIG:.config=-sel.config)" CARGO_TARGET_DIR="$(X86_64_TARGET_DIR)" $(call secboot_key_env,$(X86_64_KCONFIG)) \

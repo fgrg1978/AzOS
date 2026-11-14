@@ -9,7 +9,7 @@ use super::harness::serial;
 use crate::exec_grant::{decide, floor_check, grant_for, record, Basis, Site, SKIP_CHECK};
 use azos_abi::cap::CapPerms;
 use azos_decision::{Rule, Verdict};
-use azos_sched::seccomp::{package_profile, register_package_images, PackageImage};
+use azos_caps::seccomp::{package_profile, register_package_images, PackageImage};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Once;
 
@@ -19,7 +19,7 @@ static NEXT_TID: AtomicU32 = AtomicU32::new(0x7400_0001);
 fn caller_in(slot: usize) -> u32 {
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, slot);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     tid
 }
 

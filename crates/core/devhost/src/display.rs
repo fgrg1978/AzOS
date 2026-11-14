@@ -50,7 +50,7 @@ use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::invoke::{op, CLASS_CTL};
 use azos_devif::display::{self, band_take, ConnectorInfo, Mode, Present, Rect, Scanout, BANDS_MAX, CONN_CLAIMED, CONN_YOURS, SURFACES};
 use azos_devif::{outcome, Cap as WireCap, Out};
-use azos_ipc::cap::{targets, Cap, CapError, CapTarget};
+use azos_caps::cap::{targets, Cap, CapError, CapTarget};
 use azos_ipc::memobj::{
     memobj_acquire_ref, memobj_describe_ref, memobj_kernel_page_phys_ref, memobj_pin_ref, memobj_release_ref, MemKind,
     MemPerms, ATTR_NO_KERNEL_MAP, ATTR_SWAPPABLE, MEMOBJ_KERNEL_OWNER,
@@ -172,7 +172,7 @@ fn describe(tid: u32, st: &State) -> Option<ConnectorInfo> {
 /// kernel pins it), so the use is the `CTL` class.
 pub(crate) fn resolve<T: CapTarget>(who: &Caller, raw: u32, need: CapPerms) -> Result<u32, u32> {
     let cap: Cap<T> = Cap::from_raw(CapHandle::from_raw(raw));
-    match azos_ipc::cap_store::with_table(who.tid, |t| t.get_op(cap, need, op(T::TYPE.kind(), CLASS_CTL, 0))) {
+    match azos_caps::cap_store::with_table(who.tid, |t| t.get_op(cap, need, op(T::TYPE.kind(), CLASS_CTL, 0))) {
         Some(Ok(r)) => Ok(r),
         Some(Err(e)) => {
             crate::denial::note(who.tid, T::TYPE, e);

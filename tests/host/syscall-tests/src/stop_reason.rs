@@ -13,7 +13,7 @@ use super::harness::serial;
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
 use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE};
-use azos_ipc::cap::{targets::Domain as DomainTarget, Cap};
+use azos_caps::cap::{targets::Domain as DomainTarget, Cap};
 use azos_sched::domain;
 use azos_sched::filter::SyscallFilter;
 use azos_sched::scheduler::{shim_take_stops, ShimStop};
@@ -24,18 +24,18 @@ fn caller_with_handle() -> (u32, u64, domain::Key, domain::Key) {
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = 0x7b50_0001;
     ipc_task_pool::shim_bind(me, SLOT);
-    azos_ipc::cap_store::reset(me);
+    azos_caps::cap_store::reset(me);
     azos_sched::set_current_task_tid(me);
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
     azos_sched::shim_bind_domain(me, pd);
-    let h: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::RW, cd).unwrap();
+    let h: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::RW, cd).unwrap();
     (me, u64::from(h.raw().as_raw()), pd, cd)
 }
 
 fn done(me: u32, pd: domain::Key, cd: domain::Key) {
     azos_sched::set_current_task_tid(0);
     azos_sched::shim_unbind_domains();
-    azos_ipc::cap_store::reset(me);
+    azos_caps::cap_store::reset(me);
     domain::leave(cd);
     domain::leave(pd);
     let _ = shim_take_stops();

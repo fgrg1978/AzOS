@@ -57,7 +57,7 @@ makes the program build there; `make ports` builds all three for the three ISAs.
 `rg` and `fd` are images of the system volume and of the shell volumes (Kconfig
 `USERSPACE_RG`, `USERSPACE_FD`, on by default for the desktop and server presets), with a
 row each in the built-in topology (the read-only root directory and the `entropy` interface),
-a seccomp row (`crates/core/sched/src/seccomp.rs`) and boot rows (`sh: rg finds a string in a
+a seccomp row (`crates/core/caps/src/seccomp.rs`) and boot rows (`sh: rg finds a string in a
 file`, `sh: fd lists a directory`, each with a canary). They read through `std::fs`
 (`sdk/std/sys/fs/azos.rs`), which names every path beneath the task's root `Cap<Dir>`.
 

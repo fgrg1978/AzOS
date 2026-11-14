@@ -87,10 +87,10 @@ pub mod tree;
 #[path = "../../../../userspace/services/compmgr/src/contracts.rs"]
 pub mod contracts;
 
-#[path = "../../../../crates/core/ipc/src/cap.rs"]
+#[path = "../../../../crates/core/caps/src/cap.rs"]
 pub mod cap;
 
-#[path = "../../../../crates/core/ipc/src/cap_store.rs"]
+#[path = "../../../../crates/core/caps/src/cap_store.rs"]
 pub mod cap_store;
 
 
@@ -145,7 +145,7 @@ pub mod ioport_cap;
 
 // `cap_seed`'s `File` arm mints a directory-tree capability through
 // this.
-#[path = "../../../../crates/core/ipc/src/file_cap.rs"]
+#[path = "../../../../crates/core/caps/src/file_cap.rs"]
 pub mod file_cap;
 
 // `cap_seed`'s `Launch` arm mints a launch grant through
@@ -4300,7 +4300,7 @@ mod block_endpoint_tests {
 }
 
 // `kind = "file"`, target the absolute root of a directory tree,
-// minted as a tree `Cap<File>` (`crates/core/ipc/src/file_cap.rs`) — the authority
+// minted as a tree `Cap<File>` (`crates/core/caps/src/file_cap.rs`) — the authority
 // for mkdir/unlink/rmdir/rename/truncate. The tree table is a process-wide
 // static, so one test.
 #[cfg(test)]

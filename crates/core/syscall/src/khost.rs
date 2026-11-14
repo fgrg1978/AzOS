@@ -47,14 +47,14 @@ pub use azos_devhost::caller::COPY_WITH_TABLE_FREE;
 /// file protocol's `NODE_*`, all above 63) cannot be attenuated by one, and a
 /// masked capability to it is refused whole. A mask by the op's class is the
 /// follow-up when such an interface is hosted.
-pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azos_ipc::cap::CapError> {
+pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azos_caps::cap::CapError> {
     let h = CapHandle(ep_raw);
     let op = azos_idl::header_op(header);
     // One read of the table for the mask, the charge and the caller.
-    let who = azos_ipc::cap_store::read_table(tid, |t| {
+    let who = azos_caps::cap_store::read_table(tid, |t| {
         let v = t.hosted_view(h)?;
         if v.ops != u64::MAX && (op == 0 || op >= 64 || v.ops >> op & 1 == 0) {
-            return Some(Err(azos_ipc::cap::CapError::MissingPerms));
+            return Some(Err(azos_caps::cap::CapError::MissingPerms));
         }
         let ext = v.ext;
         // The device behind the badge is the one the capability was granted
@@ -65,7 +65,7 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
             // wheel as it was: the ops that can be one pass, recorded, and the
             // effect gate refuses what is not toward rest (`motor_host::effect_authority`). Every other op is refused here.
             if !stop_capable(key, op) || cfg!(feature = "device-gen-stop-refused-canary") {
-                return Some(Err(azos_ipc::cap::CapError::Stale));
+                return Some(Err(azos_caps::cap::CapError::Stale));
             }
             note_stale_stop(tid);
         }
@@ -82,7 +82,7 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
         }
         Some(Ok(Caller { tid, badge: ext.badge, rights: v.rights, ep: ep_raw }))
     });
-    let who = who.flatten().unwrap_or(Err(azos_ipc::cap::CapError::Stale));
+    let who = who.flatten().unwrap_or(Err(azos_caps::cap::CapError::Stale));
     if let Err(e) = who {
         crate::handlers::note_typed_denial_for(tid, azos_abi::cap::ty::ENDPOINT, e);
     }
@@ -106,7 +106,7 @@ fn note_stale_stop(tid: u32) {
         azos_decision::Rule::CapDenial,
         azos_decision::Verdict::Admit,
         tid,
-        [azos_abi::cap::ty::ENDPOINT.denial_code() as u64, azos_ipc::cap::CapError::Stale.code() as u64, 1],
+        [azos_abi::cap::ty::ENDPOINT.denial_code() as u64, azos_caps::cap::CapError::Stale.code() as u64, 1],
     );
 }
 
@@ -115,11 +115,11 @@ fn note_stale_stop(tid: u32) {
 /// was initialised again, `-EAGAIN` for a window quota that is spent for now,
 /// `otherwise` for every other refusal (the answer
 /// each call site gave before).
-pub fn refusal_code(e: azos_ipc::cap::CapError, otherwise: i64) -> i64 {
+pub fn refusal_code(e: azos_caps::cap::CapError, otherwise: i64) -> i64 {
     match e {
-        azos_ipc::cap::CapError::Stale | azos_ipc::cap::CapError::Revoked => azos_abi::error::Status::CapStale.to_syscall_ret(),
+        azos_caps::cap::CapError::Stale | azos_caps::cap::CapError::Revoked => azos_abi::error::Status::CapStale.to_syscall_ret(),
         // A window's budget that is spent: try again in the next window.
-        azos_ipc::cap::CapError::Contained => azos_abi::error::Status::Again.to_syscall_ret(),
+        azos_caps::cap::CapError::Contained => azos_abi::error::Status::Again.to_syscall_ret(),
         _ => otherwise,
     }
 }

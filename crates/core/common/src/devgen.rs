@@ -13,7 +13,7 @@
 //! generation starts at 0, which is what an entry that was never bumped reads
 //! as, and is bumped (`bump`) by whoever re-initialises or rebinds the device.
 //! The kernel stamps the current generation into the extension word of every
-//! device capability it grants (`azos_ipc::cap::CapExt::gen`), copies and
+//! device capability it grants (`azos_caps::cap::CapExt::gen`), copies and
 //! derives keep it, and `azos_syscall::khost::admit` refuses a call whose stamp
 //! is not the current generation (`ECAPSTALE`, with a decision record), except
 //! the ops that can be a stop.

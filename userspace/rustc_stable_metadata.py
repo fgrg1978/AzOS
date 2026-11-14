@@ -4,7 +4,7 @@
 """rustc wrapper (`RUSTC_WRAPPER`) for the ring-3 userspace builds.
 
 Every userspace ELF the disk image ships is bound by its SHA-256 to a seccomp
-image profile (`crates/core/sched/src/seccomp.rs`, `$AZOS_OUT/build/image_hashes.rs`), so its
+image profile (`crates/core/caps/src/seccomp.rs`, `$AZOS_OUT/build/image_hashes.rs`), so its
 bytes must depend on source and toolchain only. Without this wrapper they also
 depended on the directory the tree was checked out in.
 

@@ -45,7 +45,7 @@ pub mod families;
 pub mod crashdump;
 pub mod coredump;
 // The table is shared with the ring-3 typed calls.
-use azos_ipc::authority_policy;
+use azos_caps::authority_policy;
 
 const MAX_LINE:  usize = 256;
 const MAX_ARGS:  usize = 8;

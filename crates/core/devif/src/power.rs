@@ -221,7 +221,7 @@ pub const PM_STAT_RECORD_BASE: u32 = 16;
 ///   itself, unless a wakelock is live.
 /// * A **wakelock** ([`hold`](DevicePower::hold)) keeps the device from
 ///   suspending until it is released or its deadline passes. It is a warrant
-///   in the kernel's sense (`azos_ipc::cap::Warrant`): it names one holder's
+///   in the kernel's sense (`azos_caps::cap::Warrant`): it names one holder's
 ///   claim (a lease id), it carries a deadline, and the ledger is bounded by a
 ///   quota, a count of live leases and the longest deadline it will grant, so
 ///   one client cannot pin a device awake for ever. A lease whose holder died

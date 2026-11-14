@@ -126,14 +126,14 @@ in the tree.
 
 ## SC-6: type-state where the type system can say it
 
-Source: `crates/core/ipc/src/cap.rs`, `crates/core/actuation/src/estop.rs`, `crates/core/topology/src/types.rs`.
+Source: `crates/core/caps/src/cap.rs`, `crates/core/actuation/src/estop.rs`, `crates/core/topology/src/types.rs`.
 
 **Rule.** When a runtime invariant can be carried by a type, carry it by a
 type, so a violation is a compile error.
 
 **Examples in the tree.**
 
-- `Cap<T>` (`crates/core/ipc/src/cap.rs`): the target kind is in the type, so
+- `Cap<T>` (`crates/core/caps/src/cap.rs`): the target kind is in the type, so
   a capability for one kind of object cannot be passed where another is
   expected.
 - `ReleaseAuthority` (`crates/core/actuation/src/estop.rs`): the e-stop latch
@@ -179,7 +179,7 @@ platforms that have the hardware for it.
 
 ## SC-9: Kani harnesses terminate
 
-Source: `crates/core/ipc/src/cap.rs`, `crates/core/ipc/src/objref.rs`,
+Source: `crates/core/caps/src/cap.rs`, `crates/core/caps/src/objref.rs`,
 `formal/README.md`.
 
 **Rule.** A Kani harness bounds its inputs and any loop so the checker

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host-side tests for the console's per-command authority decision.
 //!
-//! Pulls `crates/core/ipc/src/authority_policy.rs` by `#[path]`: the real
+//! Pulls `crates/core/caps/src/authority_policy.rs` by `#[path]`: the real
 //! `azos_recovery` and `azos_ipc` link the scheduler and driver crates and
 //! do not build for the host, and the decision lives in that one small file
 //! so it can be tested here instead of only in QEMU. The ring-3 forms of the
@@ -13,7 +13,7 @@
 //! return `row.always` (ignore the lockdown switch). The lockdown tests below
 //! fail; the default-build tests still pass.
 
-#[path = "../../../../crates/core/ipc/src/authority_policy.rs"]
+#[path = "../../../../crates/core/caps/src/authority_policy.rs"]
 pub mod authority_policy;
 
 #[cfg(test)]

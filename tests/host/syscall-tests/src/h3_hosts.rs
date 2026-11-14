@@ -29,7 +29,7 @@ use azos_drv_bus::h3_ports::{calls, can_rx_frame, on_pass, reset};
 use azos_sched::{shim_refuse_spawns, shim_take_spawned, shim_wakes};
 use std::rc::Rc;
 use azos_idl::{IdlError, MsgDesc, OpInfo, Transport};
-use azos_ipc::cap::targets::Shm;
+use azos_caps::cap::targets::Shm;
 use azos_ipc::memobj::{memobj_create_cap, memobj_page_phys_ref, memobj_release_cap, MemPerms, MemSpec};
 use azos_rings::region::{RingStep, SpscSlots, RING_CONS_WAIT};
 use azos_sched::futex::{shim_take_calls, Call, Key};
@@ -71,7 +71,7 @@ struct Scene {
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         // The queue regions a test made: released with their holder, or the
         // region table (shared by the whole suite) fills.
         azos_ipc::memobj::memobj_release_all(self.tid);
@@ -84,7 +84,7 @@ fn scene() -> Scene {
     DENIALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let tid = NEXT_TID.fetch_add(1, SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
     set_cap_deny_typed_recorder(typed_recorder);
@@ -197,10 +197,10 @@ fn containment_refuses_spi_traffic_but_not_its_setup_and_records_nothing() {
     let _g = serial();
     let s = scene();
     let mut x = SpiServer(caller(&s, SPI_BADGE, CapPerms::ALL));
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let t = x.transfer(bytes(&[1]));
     let m = x.set_mode(0);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(t, Out::err(outcome::DENIED));
     assert_eq!(m, Out::ok(()));
     assert_eq!(calls(), vec![("spi.mode", SPI_BADGE, 0)]);
@@ -266,10 +266,10 @@ fn containment_refuses_a_can_frame_but_not_listening() {
     let _g = serial();
     let s = scene();
     let mut x = CanServer(caller(&s, 0, CapPerms::ALL));
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let sent = x.send(frame());
     let got = x.recv();
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(sent, Out::err(outcome::DENIED));
     assert_eq!(got, Out::ok(can_rx_frame()));
     assert_eq!(calls(), vec![("can.recv", 0, 0)]);
@@ -413,14 +413,14 @@ fn a_once_only_op_is_not_retried_and_an_idempotent_one_is() {
 /// every right; `r` is the packed reference the capability stores.
 fn make_queue(s: &Scene) -> (u32, u32) {
     let cap = memobj_create_cap(s.tid, 1, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
-    let r = azos_ipc::cap_store::get(s.tid, cap, CapPerms::READ).expect("the capability resolves");
+    let r = azos_caps::cap_store::get(s.tid, cap, CapPerms::READ).expect("the capability resolves");
     (cap.raw().0, r)
 }
 
 /// Another handle on region `r` carrying only `perms` (the attenuated copy
 /// a client moves).
 fn attenuated(s: &Scene, r: u32, perms: CapPerms) -> u32 {
-    azos_ipc::cap::objref::grant_packed::<Shm>(s.tid, perms, r).expect("a handle").raw().0
+    azos_caps::cap::objref::grant_packed::<Shm>(s.tid, perms, r).expect("a handle").raw().0
 }
 
 /// The slots a page of `W`-word slots holds, counted here and not asked of
@@ -572,7 +572,7 @@ fn a_uart_attach_resolves_its_queues_before_the_adapter_sees_them() {
     // A region the kernel may not write (read-only) is refused even through a
     // handle that carries WRITE: the capability is not the region's mode.
     let ro = memobj_create_cap(s.tid, 1, &MemSpec::contig(MemPerms::ReadOnly, false)).expect("a region");
-    let ro_r = azos_ipc::cap_store::get(s.tid, ro, CapPerms::READ).expect("resolves");
+    let ro_r = azos_caps::cap_store::get(s.tid, ro, CapPerms::READ).expect("resolves");
     let ro_write = attenuated(&s, ro_r, CapPerms::WRITE);
     assert_eq!(attach(&mut u, ro_write, tx_h), Out::err(outcome::UNSUPPORTED));
     assert_eq!(calls(), vec![]);
@@ -655,7 +655,7 @@ fn a_freed_queue_region_ends_the_attachment_and_nothing_is_written() {
     let (tx_h, _) = make_queue(&s);
     let mut u = UartServer(caller(&s, UART_BADGE, CapPerms::ALL));
     assert_eq!(u.attach(Cap::from_raw(cap_rx.raw().0), Cap::from_raw(tx_h)), Out::ok(()));
-    azos_ipc::cap_store::with_table(s.tid, |t| memobj_release_cap(s.tid, t, cap_rx)).expect("table").expect("freed");
+    azos_caps::cap_store::with_table(s.tid, |t| memobj_release_cap(s.tid, t, cap_rx)).expect("table").expect("freed");
     assert_eq!(pump(1), None, "the attachment ended: nothing to come back for");
     let (rx2, _) = make_queue(&s);
     assert_eq!(u.attach(Cap::from_raw(rx2), Cap::from_raw(tx_h)), Out::ok(()), "the bridge is free again");
@@ -767,7 +767,7 @@ fn a_batch_into_a_freed_region_stops() {
     let cap = memobj_create_cap(s.tid, 1, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
     let mut a = AdcServer(caller(&s, ADC_BADGE, CapPerms::READ));
     assert_eq!(a.start_batch(Cap::from_raw(cap.raw().0), 0), Out::ok(()));
-    azos_ipc::cap_store::with_table(s.tid, |t| memobj_release_cap(s.tid, t, cap)).expect("table").expect("freed");
+    azos_caps::cap_store::with_table(s.tid, |t| memobj_release_cap(s.tid, t, cap)).expect("table").expect("freed");
     assert_eq!(pump(1), None);
     let (q2, _) = make_queue(&s);
     assert_eq!(a.start_batch(Cap::from_raw(q2), 0), Out::ok(()), "not BUSY: the dead batch was stopped");
@@ -870,7 +870,7 @@ fn a_task_exit_ends_the_attachments_it_made_and_only_those() {
     // A batch another task started on channel 1.
     let other_tid = s.tid + 0x1000;
     ipc_task_pool::shim_bind(other_tid, SLOT + 1);
-    azos_ipc::cap_store::reset(other_tid);
+    azos_caps::cap_store::reset(other_tid);
     let cap = memobj_create_cap(other_tid, 1, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
     let mut theirs = AdcServer(Caller { tid: other_tid, badge: 1, rights: CapPerms::READ, ep: 0 });
     assert_eq!(theirs.start_batch(Cap::from_raw(cap.raw().0), 0), Out::ok(()));

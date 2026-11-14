@@ -8,7 +8,7 @@
 //! "the hook is installed" worthless: the tasks below instead read
 //! back the ACTUAL effect of each callback firing. ISA-neutral (no
 //! `target_arch` branch anywhere in this cluster) and diskless — none of
-//! `azos_ipc::cap_store`/`azos_sync::waitqueue` need the topology or a
+//! `azos_caps::cap_store`/`azos_sync::waitqueue` need the topology or a
 //! mounted volume — so it is spawned
 //! unconditionally alongside `phase3-a`/`phase3-b`, the same place both
 //! `kernel_main`s already create tasks that need no disk.
@@ -140,10 +140,10 @@ const CAP_WAIT_MS: u64 = 5_000;
 fn cap_child_task(_arg: usize) {
     let tid = azos_sched::current_task_tid();
     // The index of the table its domain owns (D2): captured while it is alive.
-    let _ = azos_ipc::cap_store::grant::<azos_ipc::cap::targets::Socket>(
-        tid, azos_ipc::cap::CapPerms::READ, CAP_RESOURCE);
-    let idx = azos_ipc::cap_store::table_slot(tid).unwrap_or(usize::MAX);
-    let before = azos_ipc::cap_store::occupied_at_slot(idx);
+    let _ = azos_caps::cap_store::grant::<azos_caps::cap::targets::Socket>(
+        tid, azos_caps::cap::CapPerms::READ, CAP_RESOURCE);
+    let idx = azos_caps::cap_store::table_slot(tid).unwrap_or(usize::MAX);
+    let before = azos_caps::cap_store::occupied_at_slot(idx);
     CAP_BEFORE.store(before, Ordering::Release);
     CAP_CHILD_IDX.store(idx, Ordering::Release);
     // Publish the tid LAST: the observer task treats "tid published" as
@@ -173,7 +173,7 @@ fn cap_observer_task(_arg: usize) {
         return;
     }
     let before = CAP_BEFORE.load(Ordering::Acquire);
-    let after = azos_ipc::cap_store::occupied_at_slot(idx);
+    let after = azos_caps::cap_store::occupied_at_slot(idx);
     CAP_AFTER.store(after, Ordering::Release);
     kprintln!("[SCHEDHOOKS] cap revocation: before={} after={} (tid={} slot={})",
         before, after, tid, idx);

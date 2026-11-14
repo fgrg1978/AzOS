@@ -290,6 +290,7 @@ dependencies = [
  "cap_test_sched",
  "cap_test_sync",
  "syscall_test_arch",
+ "syscall_test_caps",
  "syscall_test_drivers",
  "syscall_test_ipc",
  "syscall_test_ipc_sched",
@@ -636,6 +637,14 @@ version = "0.1.0"
 dependencies = [
  "azos_arch_api",
  "bitflags",
+]
+
+[[package]]
+name = "syscall_test_caps"
+version = "0.1.0"
+dependencies = [
+ "syscall_test_ipc",
+ "syscall_test_sched",
 ]
 
 [[package]]

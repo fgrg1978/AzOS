@@ -12,7 +12,7 @@
 use super::harness::serial;
 use azos_abi::cap::CapPerms;
 use azos_devif::key;
-use azos_ipc::cap::CapError;
+use azos_caps::cap::CapError;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 /// Cap-store pool slot for this file; no other file in this crate binds 61.
@@ -24,7 +24,7 @@ fn scene() -> u32 {
     azos_ipc::endpoint::__endpoint_reset_for_tests();
     let tid = NEXT_TID.fetch_add(1, SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_task_tid(tid);
     tid
 }
@@ -78,9 +78,9 @@ fn a_warrant_without_write_or_while_contained_is_refused() {
     );
 
     let warrant = grant(tid, key::TIME, CapPerms::RW);
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let r = crate::handlers::time_warrant_recording(tid, warrant);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(r, Err(CapError::Contained));
 }
 
@@ -93,7 +93,7 @@ fn a_warrant_without_write_or_while_contained_is_refused() {
 #[test]
 fn a_warrant_derived_from_a_revoked_one_is_refused_before_the_sweep() {
     use azos_abi::cap::CapHandle;
-    use azos_ipc::cap_store::{self, CapXfer};
+    use azos_caps::cap_store::{self, CapXfer};
     let _g = serial();
     let parent = scene();
     let child = NEXT_TID.fetch_add(1, SeqCst);
@@ -111,7 +111,7 @@ fn a_warrant_derived_from_a_revoked_one_is_refused_before_the_sweep() {
     // its slot.
     cap_store::with_table(parent, |t| {
         assert!(t.revoke_raw(CapHandle::from_raw(root)));
-        assert!(azos_ipc::cap::sweep_take());
+        assert!(azos_caps::cap::sweep_take());
     })
     .unwrap();
     assert_eq!(cap_store::occupied(child), 1, "nothing swept yet");
@@ -121,7 +121,7 @@ fn a_warrant_derived_from_a_revoked_one_is_refused_before_the_sweep() {
         "a descendant of a revoked warrant is no warrant"
     );
 
-    azos_ipc::cap::sweep_owed();
+    azos_caps::cap::sweep_owed();
     cap_store::sweep();
     assert_eq!(crate::handlers::time_warrant_recording(child, derived), Err(CapError::Stale));
 }

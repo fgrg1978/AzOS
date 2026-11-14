@@ -3058,7 +3058,7 @@ fi
 fi; ci_row_end
 
 echo ""
-# The seccomp image table. crates/core/sched/src/seccomp.rs `include!`s
+# The seccomp image table. crates/core/caps/src/seccomp.rs `include!`s
 # build/image_hashes.rs, the SHA-256 of every ELF the disk images carry, so no
 # kernel build below and no seccomp-tests run compiles without it. Made through
 # make, which rebuilds any stale userspace ELF first, so the table and the images
@@ -3071,7 +3071,7 @@ if ! make $AZOS_OUT/build/image_hashes.rs >/dev/null 2>&1; then
     exit 1
 fi
 
-# Same table, aarch64 ELFs, own file (crates/core/sched/src/seccomp.rs cfg-selects
+# Same table, aarch64 ELFs, own file (crates/core/caps/src/seccomp.rs cfg-selects
 # between the two — see that include! site). A failure here only aborts the
 # aarch64 userspace row below, not the whole gate: unlike the riscv64 table,
 # no OTHER row's kernel build `include!`s this file.
@@ -19392,7 +19392,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
             echo "      or the task never started. log kept: $log"; return
         fi
         # The seccomp half. CAPTEST.ELF runs under an image profile in audit
-        # mode (crates/core/sched/src/seccomp.rs), so its one call outside the row,
+        # mode (crates/core/caps/src/seccomp.rs), so its one call outside the row,
         # the retired SYS_CAP_GRANT, goes through and is written as
         # SAFETY_SECCOMP_AUDIT; the probe reads it back off LOG00000.BIN. The
         # install line is asserted too: without audit mode the probe is never
@@ -27317,7 +27317,7 @@ PYEOF
     #
     # It is also the runtime proof that a call OUTSIDE a binary's seccomp
     # profile is refused. The kernel installs UHELLO.ELF's profile at exec
-    # (`IMAGE_PROFILES` in crates/core/sched/src/seccomp.rs: putchar, exit, write),
+    # (`IMAGE_PROFILES` in crates/core/caps/src/seccomp.rs: putchar, exit, write),
     # and uhello then issues SYS_IPC_CALL, which the native
     # entries send through their IPC branch (Chain E cut 7): filtered, the
     # kernel records the denial and kills it; unfiltered, its null capability
@@ -27484,7 +27484,7 @@ PYEOF
     # ── Seccomp image binding ───────────────────────────────────────────
     #
     # Each seccomp image profile is bound to the SHA-256 of the exact ELF the
-    # build ships (crates/core/sched/src/seccomp.rs, build/image_hashes.rs), never to
+    # build ships (crates/core/caps/src/seccomp.rs, build/image_hashes.rs), never to
     # the name it is opened under. Two images from
     # the Makefile, both after `bench: all 41 measurements` so no scenario above
     # inherits the cap-deny-smoke kernel the second one builds. The host half,
@@ -33663,7 +33663,7 @@ else
     host_job fuzz_canary_row "fuzz canary: estop release gap" estop-ingress:estop_ingress estop-ingress-release-gap-canary
 fi
 
-# Kani: the bounded proofs in crates/core/ipc/src/cap.rs and crates/core/ipc/src/objref.rs
+# Kani: the bounded proofs in crates/core/caps/src/cap.rs and crates/core/caps/src/objref.rs
 # through tests/host/cap-tests, which pulls cap.rs in by
 # `#[path]` (objref.rs is its submodule). Run from a directory OUTSIDE the
 # tree: inside it, the root .cargo/config.toml's `build-std` makes Kani's own
@@ -33675,7 +33675,7 @@ printf "  %-26s" "formal: Kani harnesses..."
 if ! "$CARGO" kani --version >/dev/null 2>&1; then
     echo "SKIP (cargo kani not installed: nothing was verified)"
 else
-    kani_want="$(cat "${REPO_ROOT}/crates/core/ipc/src/cap.rs" "${REPO_ROOT}/crates/core/ipc/src/objref.rs" \
+    kani_want="$(cat "${REPO_ROOT}/crates/core/caps/src/cap.rs" "${REPO_ROOT}/crates/core/caps/src/objref.rs" \
         | grep -c '#\[kani::proof\]')"
     kani_cwd="$(mktemp -d)"
     kani_out="$(cd "$kani_cwd" && "$CARGO" kani \

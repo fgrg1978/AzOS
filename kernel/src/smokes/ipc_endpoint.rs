@@ -31,7 +31,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering
 
 use azos_abi::error::Status;
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY};
-use azos_ipc::cap::CapPerms;
+use azos_caps::cap::CapPerms;
 use azos_syscall::SyscallOut;
 
 const PRIO: u32 = 12;
@@ -243,7 +243,7 @@ azos_ktest::ktest_late! {
         }
         let me = azos_sched::current_task_tid();
         let r = azos_ipc::endpoint::endpoint_create(me).ok_or("no endpoint slot free")?;
-        let i = azos_ipc::objref::ENDPOINT.idx(r) as usize;
+        let i = azos_caps::objref::ENDPOINT.idx(r) as usize;
         // In a read section: this CPU passes no quiescent state, so the
         // grace period the destroy started cannot end between the destroy
         // and the check, however long a loaded host stalls this task.
@@ -295,7 +295,7 @@ use azos_abi::syscall_nr::{
     PORT_EVENT_NO_SENDERS, PORT_EVENT_SOURCE_GONE, PORT_SRC_ENDPOINT, SYS_INVOKE, SYS_PORT_WAIT,
 };
 use azos_abi::invoke::{INVOKE_REGS, PORT_BIND, PORT_POLL};
-use azos_ipc::cap::targets::Endpoint as EpTarget;
+use azos_caps::cap::targets::Endpoint as EpTarget;
 
 type Verdict = Result<(), &'static str>;
 
@@ -346,13 +346,13 @@ pub(crate) fn new_port() -> Result<u64, &'static str> {
 fn new_endpoint() -> Result<(u32, u64), &'static str> {
     let me = azos_sched::current_task_tid();
     let r = azos_ipc::endpoint::endpoint_create(me).ok_or("no endpoint slot free")?;
-    let c = azos_ipc::objref::grant_packed::<EpTarget>(me, CapPerms::RW, r).ok_or("no server capability")?;
+    let c = azos_caps::objref::grant_packed::<EpTarget>(me, CapPerms::RW, r).ok_or("no server capability")?;
     Ok((r, c.raw().0 as u64))
 }
 
 /// A send capability to `r` in the current task's table.
-fn sender(r: u32) -> Option<azos_ipc::cap::Cap<EpTarget>> {
-    azos_ipc::objref::grant_packed::<EpTarget>(azos_sched::current_task_tid(), CapPerms::WRITE, r)
+fn sender(r: u32) -> Option<azos_caps::cap::Cap<EpTarget>> {
+    azos_caps::objref::grant_packed::<EpTarget>(azos_sched::current_task_tid(), CapPerms::WRITE, r)
 }
 
 fn no_senders(e: Option<Ev>, key: u64) -> bool {
@@ -395,11 +395,11 @@ fn sc_revoke() -> Verdict {
     if poll(port).is_some() {
         return Err("a notice arrived at bind with two senders left");
     }
-    azos_ipc::cap_store::revoke(me, a);
+    azos_caps::cap_store::revoke(me, a);
     if poll(port).is_some() {
         return Err("a notice arrived with one sender left");
     }
-    azos_ipc::cap_store::revoke(me, b);
+    azos_caps::cap_store::revoke(me, b);
     if !no_senders(poll(port), KEY_REVOKE) {
         return Err("no NoSenders notice (key, type 5, ENOSENDERS) after the last send capability was revoked");
     }
@@ -512,7 +512,7 @@ fn racer(_: usize) {
     let r = RACE_REF.load(Ordering::Acquire);
     for _ in 0..RACE_ROUNDS {
         match sender(r) {
-            Some(c) => azos_ipc::cap_store::revoke(me, c),
+            Some(c) => azos_caps::cap_store::revoke(me, c),
             None => RACE_FAILED.store(true, Ordering::Release),
         }
     }
@@ -545,7 +545,7 @@ fn sc_race() -> Verdict {
     if azos_ipc::endpoint::senders_of(r) != Some(1) {
         return Err("the count drifted under the race (not 1 with the held capability)");
     }
-    azos_ipc::cap_store::revoke(me, anchor);
+    azos_caps::cap_store::revoke(me, anchor);
     if !no_senders(poll(port), KEY_RACE) {
         return Err("no NoSenders notice after the held capability was revoked");
     }
@@ -647,7 +647,7 @@ fn sc_one_wait() -> Verdict {
     if bind(port, PORT_SRC_CALLS, srv, KEY_CALLS) != 0 {
         return Err("the server could not bind its endpoint's calls to its port");
     }
-    let pref = azos_ipc::cap_store::get(me, azos_ipc::cap::Cap::<azos_ipc::cap::targets::Port>::from_raw(
+    let pref = azos_caps::cap_store::get(me, azos_caps::cap::Cap::<azos_caps::cap::targets::Port>::from_raw(
         azos_abi::cap::CapHandle(port as u32)), CapPerms::READ).map_err(|_| "the port capability does not resolve")?;
     irq_bind::set_test_line(Some(ONE_LINE));
     let cpu = azos_sched::smp::current_cpu_id() as u32;
@@ -779,7 +779,7 @@ fn sc_calls_and_bell() -> Verdict {
     if azos_sched::futex_table::SHARED {
         let region = azos_ipc::memobj::memobj_create_ref(me, 1, azos_ipc::memobj::MemPerms::ReadWrite)
             .ok_or("no region for the doorbell")?;
-        let cap = azos_ipc::cap_store::grant::<azos_ipc::cap::targets::Shm>(me, CapPerms::READ, region)
+        let cap = azos_caps::cap_store::grant::<azos_caps::cap::targets::Shm>(me, CapPerms::READ, region)
             .ok_or("no capability on the doorbell's region")?;
         if bind_at(port, PORT_SRC_DOORBELL, cap.raw().0 as u64, KEY_BELL, BELL_OFF) != 0 {
             return Err("the doorbell would not bind");
@@ -955,7 +955,7 @@ azos_ktest::ktest_late! {
 
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_BADGED, MSG_VERSION};
 use azos_abi::syscall_nr::SYS_CAP_DERIVE;
-use azos_ipc::cap::targets::Shm;
+use azos_caps::cap::targets::Shm;
 
 const V2_EP: &[u8] = b"n11b.v2";
 const V2_BADGE: u64 = 0xB0B;
@@ -997,8 +997,8 @@ fn v2_server(_: usize) {
         -4
     } else if m.n_caps as usize != v2_caps()
         || m.caps.iter().take(v2_caps()).zip(V2_REQ_RES).any(|(c, res)| {
-            let cap: azos_ipc::cap::Cap<Shm> = azos_ipc::cap::Cap::from_raw(azos_abi::cap::CapHandle(c.handle));
-            azos_ipc::cap_store::get(me, cap, CapPerms::READ) != Ok(res)
+            let cap: azos_caps::cap::Cap<Shm> = azos_caps::cap::Cap::from_raw(azos_abi::cap::CapHandle(c.handle));
+            azos_caps::cap_store::get(me, cap, CapPerms::READ) != Ok(res)
         })
     {
         -5
@@ -1011,7 +1011,7 @@ fn v2_server(_: usize) {
         *w = 0x200 + k as u64;
     }
     if azos_limits::IPC_MSG_MAX_CAPS > 0 {
-        if let Some(c) = azos_ipc::cap_store::grant::<Shm>(me, CapPerms::RW_DELEGATE, V2_RSP_RES) {
+        if let Some(c) = azos_caps::cap_store::grant::<Shm>(me, CapPerms::RW_DELEGATE, V2_RSP_RES) {
             r.n_caps = 1;
             r.caps[0] = CapDesc { handle: c.raw().0, mode: CAP_MODE_MOVE, _pad: 0, rights: 0, expiry_ns: 0 };
         }
@@ -1038,7 +1038,7 @@ fn v2_client(_: usize) {
         *w = 0x100 + k as u64;
     }
     for (c, res) in m.caps.iter_mut().zip(V2_REQ_RES).take(v2_caps()) {
-        let Some(cap) = azos_ipc::cap_store::grant::<Shm>(me, CapPerms::RW_DELEGATE, res) else {
+        let Some(cap) = azos_caps::cap_store::grant::<Shm>(me, CapPerms::RW_DELEGATE, res) else {
             V2_CLIENT.store(-3, Ordering::Release);
             return;
         };
@@ -1052,8 +1052,8 @@ fn v2_client(_: usize) {
     {
         -5
     } else if azos_limits::IPC_MSG_MAX_CAPS > 0 && {
-        let cap: azos_ipc::cap::Cap<Shm> = azos_ipc::cap::Cap::from_raw(azos_abi::cap::CapHandle(m.caps[0].handle));
-        m.n_caps != 1 || azos_ipc::cap_store::get(me, cap, CapPerms::READ) != Ok(V2_RSP_RES)
+        let cap: azos_caps::cap::Cap<Shm> = azos_caps::cap::Cap::from_raw(azos_abi::cap::CapHandle(m.caps[0].handle));
+        m.n_caps != 1 || azos_caps::cap_store::get(me, cap, CapPerms::READ) != Ok(V2_RSP_RES)
     } {
         -6
     } else {
@@ -1064,7 +1064,7 @@ fn v2_client(_: usize) {
 
 azos_ktest::ktest_late! {
     fn ipc_v2_call_carries_caps_words_and_badge() {
-        if !azos_ipc::cap::SLOT_EXT {
+        if !azos_caps::cap::SLOT_EXT {
             return Err("Kconfig CAP_SLOT_EXT is off in this ktest kernel: nothing can be badged");
         }
         azos_sched::task_create_affinity("n11b-v2-srv", v2_server, 0, PRIO, -1);
@@ -1124,7 +1124,7 @@ fn v1a_server(_: usize) {
         return;
     }
     let me = azos_sched::current_task_tid();
-    let base = azos_ipc::cap_store::occupied(me);
+    let base = azos_caps::cap_store::occupied(me);
     V1A_READY.store(true, Ordering::Release);
     let mut out = SyscallOut::new();
     let mut step = 1;
@@ -1143,7 +1143,7 @@ fn v1a_server(_: usize) {
         }
         step = -3;
     }
-    if step == 1 && azos_ipc::cap_store::occupied(me) != base {
+    if step == 1 && azos_caps::cap_store::occupied(me) != base {
         step = -4;
     }
     V1A_SERVER.store(step, Ordering::Release);
@@ -1164,19 +1164,19 @@ fn v1a_client(_: usize) {
         *w = 0x100 + k as u64;
     }
     for (k, (c, res)) in m.caps.iter_mut().zip(V1A_RES).take(n).enumerate() {
-        let Some(cap) = azos_ipc::cap_store::grant::<Shm>(me, CapPerms::RW_DELEGATE, res) else {
+        let Some(cap) = azos_caps::cap_store::grant::<Shm>(me, CapPerms::RW_DELEGATE, res) else {
             V1A_CLIENT.store(-2, Ordering::Release);
             return;
         };
         let mode = if k == 0 { CAP_MODE_MOVE } else { CAP_MODE_DUP };
         *c = CapDesc { handle: cap.raw().0, mode, _pad: 0, rights: 0, expiry_ns: 0 };
     }
-    let before = azos_ipc::cap_store::occupied(me);
+    let before = azos_caps::cap_store::occupied(me);
     let mut out = SyscallOut::new();
     let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
     let step = if rc != Status::MsgForm.to_syscall_ret() {
         -3
-    } else if azos_ipc::cap_store::occupied(me) != before {
+    } else if azos_caps::cap_store::occupied(me) != before {
         -4
     } else {
         1
@@ -1239,7 +1239,7 @@ fn v1x_server(_: usize) {
         return;
     }
     let me = azos_sched::current_task_tid();
-    V1X_BASE.store(azos_ipc::cap_store::occupied(me), Ordering::Release);
+    V1X_BASE.store(azos_caps::cap_store::occupied(me), Ordering::Release);
     V1X_SERVER_TID.store(me, Ordering::Release);
     V1X_READY.store(true, Ordering::Release);
     let mut out = SyscallOut::new();
@@ -1254,7 +1254,7 @@ fn v1x_server(_: usize) {
 }
 
 fn v1x_client(_: usize) {
-    use azos_ipc::cap_store::{self, CapXfer};
+    use azos_caps::cap_store::{self, CapXfer};
     use azos_ipc::fastcall::{self, Payload, V2_CAPS};
     let (idx, me) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
     let dest = client_cap(V1X_EP).and_then(|ep| azos_ipc::endpoint::endpoint_resolve(me, ep as u32).ok());
@@ -1325,7 +1325,7 @@ azos_ktest::ktest_late! {
         let srv = V1X_SERVER_TID.load(Ordering::Acquire);
         let base = V1X_BASE.load(Ordering::Acquire);
         let swept = crate::ktest::wait("the server still holds the refused call's capabilities after its caller exited", || {
-            azos_ipc::cap_store::occupied(srv) == base
+            azos_caps::cap_store::occupied(srv) == base
         });
         azos_sched::task_create_affinity("fx3-v1x-rel", v1x_release, 0, PRIO, -1);
         crate::ktest::wait("the server never finished", || V1X_SERVER.load(Ordering::Acquire) != NOT_YET)?;

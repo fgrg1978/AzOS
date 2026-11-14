@@ -674,7 +674,7 @@ $(LXHELLO_ELF_X86_64): $(LXHELLO_DIR)/lxhello_x86_64.c
 # third_party/busybox.fragment, static. All three ISAs; riscv64 is
 # rv64gc/lp64d (the kernel keeps a Linux task's F/D state). The digests go to
 # build/thirdparty_hashes{,_aarch64,_x86_64}.rs (empty without a build),
-# which bind BUSYBOX.ELF to its row in crates/core/sched/src/seccomp.rs.
+# which bind BUSYBOX.ELF to its row in crates/core/caps/src/seccomp.rs.
 # GPL-2.0-only: `make busybox-source-offer` writes the written offer.
 BUSYBOX_SRC      := third_party/busybox
 BUSYBOX_URL      := $(shell git config -f .gitmodules submodule.$(BUSYBOX_SRC).url)
@@ -771,7 +771,7 @@ thirdparty-hashes:
 # Built only by `make lxthreads`, which needs zig and fetches nothing; like
 # BusyBox it is not part of the base image, and its digests join BusyBox's in
 # build/thirdparty_hashes{,_aarch64}.rs (empty without a build), binding
-# LXTHR.ELF to its row in crates/core/sched/src/seccomp.rs.
+# LXTHR.ELF to its row in crates/core/caps/src/seccomp.rs.
 LXTHR_SRC         := userspace/tests/lxthreads/lxthreads.c
 LXTHR_ELF_RISCV64 := $(OUT_BUILD)/lxthreads/lxthr-riscv64.elf
 LXTHR_ELF_AARCH64 := $(OUT_BUILD)/lxthreads/lxthr-aarch64.elf

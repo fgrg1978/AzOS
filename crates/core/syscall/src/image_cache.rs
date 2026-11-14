@@ -194,7 +194,7 @@ pub struct Verified {
 pub fn read_verified(ops: &dyn FileOps, path: &[u8], buf: &mut [u8]) -> Result<Verified, i64> {
     let before = ops.content_stamp(path);
     let known = before.as_ref().and_then(digest_for);
-    let mut h = azos_sched::seccomp::ImageHasher::new();
+    let mut h = azos_caps::seccomp::ImageHasher::new();
     let total = if known.is_some() {
         ops.read_whole(path, buf)
     } else {
@@ -214,7 +214,7 @@ pub fn read_verified(ops: &dyn FileOps, path: &[u8], buf: &mut [u8]) -> Result<V
         Some(digest) if held => Ok(Verified { total, digest, hit: true, stamp }),
         // The file changed while it was read: hash what was read.
         Some(_) => Ok(Verified {
-            total, digest: azos_sched::seccomp::image_digest(&buf[..total]), hit: false, stamp,
+            total, digest: azos_caps::seccomp::image_digest(&buf[..total]), hit: false, stamp,
         }),
         None => {
             let digest = h.finalize();

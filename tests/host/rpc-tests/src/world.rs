@@ -218,7 +218,7 @@ impl HostState {
     }
 
     /// The kernel's resolve of the warrant `h` for a call (`gate` in
-    /// `crates/core/ipc/src/cap.rs`): the call names no op, so an `OP_MASK` is
+    /// `crates/core/caps/src/cap.rs`): the call names no op, so an `OP_MASK` is
     /// never discharged, and a kind with no evaluator (`NODE`, `DECLASSIFY`)
     /// refuses; a spent `QUOTA` refuses; a use takes one count from each
     /// `QUOTA`, last.

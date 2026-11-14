@@ -2,7 +2,7 @@
 (*
 AZOS — Per-task capability table
 
-Models the abstract behaviour of `crates/core/ipc/src/cap.rs::CapTable`. The
+Models the abstract behaviour of `crates/core/caps/src/cap.rs::CapTable`. The
 spec is intentionally cap-shape-agnostic: it tracks slot occupancy,
 generation, and outstanding handles. The point is to verify the
 invariants of the typed capability table's forgery resistance:
@@ -24,7 +24,7 @@ The restart (`CapTable::unpark`, after a confirming sweep) is not modelled: it
 would break `RevokedNeverValid` by design for a handle kept past a whole
 cycle, which `Documentation/capabilities.md` states. This model is still per-slot only: a separate, pool-wide
 24-bit generation (one per object kind — `crates/core/ipc/src/memobj.rs:170`,
-`crates/core/ipc/src/objref.rs:146-154`) DOES wrap, and its wrap revokes
+`crates/core/caps/src/objref.rs:146-154`) DOES wrap, and its wrap revokes
 every capability of that kind across every task's table at once. That
 pool-wide behaviour has no counterpart here and would need a second
 model. No TLC run against this file is recorded past 2026-05-14 (any

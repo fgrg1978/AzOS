@@ -286,7 +286,7 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         let mut n = 0;
         // The predicate counts and never matches: the scan visits every
         // interrupt capability of the table.
-        let _ = azos_ipc::cap_store::with_table(caller, |t| {
+        let _ = azos_caps::cap_store::with_table(caller, |t| {
             t.lookup_where(azos_abi::cap::ty::IRQ, |_, _, _| {
                 n += 1;
                 false

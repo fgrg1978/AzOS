@@ -366,7 +366,7 @@ fn the_list_is_bounded_and_an_unknown_kind_is_refused() {
 /// reference: a number changed there, or a kind added, fails here.
 #[test]
 fn the_kinds_and_the_limit_are_the_kernels() {
-    let src = include_str!("../../../../crates/core/ipc/src/cap.rs");
+    let src = include_str!("../../../../crates/core/caps/src/cap.rs");
     let num = |name: &str, ty: &str| -> u64 {
         let key = format!("pub const {name}: {ty} = ");
         let rest = &src[src.find(&key).unwrap_or_else(|| panic!("{key} not in cap.rs")) + key.len()..];

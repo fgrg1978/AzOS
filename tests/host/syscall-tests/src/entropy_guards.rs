@@ -80,7 +80,7 @@ fn setup(fill: Option<fn(&mut [u8]) -> bool>) -> u32 {
     }
     let tid = fresh_tid();
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0);
     azos_sched::set_current_task_tid(tid);
     tid

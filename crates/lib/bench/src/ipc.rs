@@ -21,7 +21,7 @@ use azos_ipc::{kpipe, port};
 pub fn bench_pipe_write_read(iters: u64) -> BenchResult {
     let tid = azos_sched::current_proc_tid();
     let Ok(cap) = kpipe::create(tid) else { return BenchResult::from_total(0, 0, 0) };
-    let Ok(r) = azos_ipc::cap_store::get(tid, cap, azos_ipc::cap::CapPerms::READ) else {
+    let Ok(r) = azos_caps::cap_store::get(tid, cap, azos_caps::cap::CapPerms::READ) else {
         return BenchResult::from_total(0, 0, 0);
     };
     let Ok(pipe) = kpipe::KPipe::open(r) else { return BenchResult::from_total(0, 0, 0) };
@@ -36,7 +36,7 @@ pub fn bench_pipe_write_read(iters: u64) -> BenchResult {
     let end = read_cycles();
 
     drop(pipe);
-    let _ = azos_ipc::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
+    let _ = azos_caps::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
     BenchResult::from_total(start, end, iters)
 }
 
@@ -46,7 +46,7 @@ pub fn bench_pipe_create_destroy(iters: u64) -> BenchResult {
     let start = read_cycles();
     for _ in 0..iters {
         if let Ok(cap) = kpipe::create(tid) {
-            let _ = azos_ipc::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
+            let _ = azos_caps::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
         }
     }
     let end = read_cycles();

@@ -488,7 +488,7 @@ config BOARD_IMAGE
     help
       The seccomp image table the kernel binds is the board volume's
       (`$AZOS_OUT/build/board/image_hashes.rs`, the named-key ML service's
-      digest), not the QEMU disks' (crates/core/sched/src/seccomp.rs).
+      digest), not the QEMU disks' (crates/core/caps/src/seccomp.rs).
       The board targets (`make vf2`, `make k1`, `make build-fleet`) set it in
       the configuration they expand; a QEMU image leaves it off.
 

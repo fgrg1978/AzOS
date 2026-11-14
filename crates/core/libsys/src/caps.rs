@@ -41,7 +41,7 @@ pub fn derive(ep: &Cap<Endpoint>, rights: CapPerms, badge: u32, expiry_ns: u64) 
 }
 
 /// [`derive`] with `caveats` (`(kind, argument)`, at most
-/// `ENDPOINT_DERIVE_CAVEATS_MAX`; `azos_ipc::cap::caveat` names the kinds)
+/// `ENDPOINT_DERIVE_CAVEATS_MAX`; `azos_caps::cap::caveat` names the kinds)
 /// after the source's.
 #[inline(always)]
 pub fn derive_with(

@@ -299,7 +299,7 @@ a `build.rs` (`cargo:rustc-link-arg-bins=-zstack-size=N`, e.g.
 
 An image gets its authority from a topology row named after the image (an upper-case
 8.3 name such as `UHELLO.ELF`) and its system-call filter from the profile bound to
-the image's digest (`crates/core/sched/src/seccomp.rs`). A program that is not
+the image's digest (`crates/core/caps/src/seccomp.rs`). A program that is not
 declared in the topology has no row to take capabilities from. A crate declares the
 FAT32 images it builds, whether the built-in topology has a row for it, and when the
 topology starts it, in `[package.metadata.azos]` of its `Cargo.toml`

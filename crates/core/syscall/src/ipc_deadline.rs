@@ -25,7 +25,7 @@
 //!    and the numbers `[expiry, now, handle]`. The copy would have been born
 //!    expired; nothing has moved. A later expiry is not checked here: the
 //!    kernel takes the earlier of it and the sender's own when it derives the
-//!    receiver's copy (`azos_ipc::cap::narrow_warrant`).
+//!    receiver's copy (`azos_caps::cap::narrow_warrant`).
 //!
 //! 4. A deadline the server's scheduling context cannot meet ([`admit`]):
 //!    `Admission`, with a counter-offer receipt. The call is still not queued.

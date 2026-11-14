@@ -83,7 +83,7 @@ use azos_devif::sound::{
 };
 use azos_devif::{outcome, Lent, Out};
 use azos_drv_virtio::virtio::snd as dev;
-use azos_ipc::cap::targets;
+use azos_caps::cap::targets;
 use azos_ipc::memobj::{
     memobj_describe_ref, memobj_kernel_page_phys_ref, MemKind, MemPerms, ATTR_NO_KERNEL_MAP, ATTR_SWAPPABLE,
 };

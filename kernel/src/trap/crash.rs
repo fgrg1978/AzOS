@@ -38,7 +38,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use azos_abi::cap::{ty, CapPerms};
-use azos_ipc::file_cap::{self, TREE_PATH_MAX};
+use azos_caps::file_cap::{self, TREE_PATH_MAX};
 use azos_recovery::coredump as core_elf;
 use azos_recovery::crashdump as cd;
 use azos_sync::SpinLock;
@@ -246,7 +246,7 @@ fn read_stack(pt: usize, sp: u64, out: &mut [u8]) -> usize {
 /// symbol file. All zero for a task the tables do not hold (a Linux guest
 /// program, an image from elsewhere).
 fn image_digest(name: &str) -> [u8; 32] {
-    azos_sched::seccomp::digest_named(name.as_bytes()).unwrap_or([0; 32])
+    azos_caps::seccomp::digest_named(name.as_bytes()).unwrap_or([0; 32])
 }
 
 /// The root path of the first write tree (`Cap<Dir>`) task `tid`'s Domain
@@ -256,7 +256,7 @@ fn image_digest(name: &str) -> [u8; 32] {
 /// happens to the capability afterwards.
 fn write_tree(tid: u32, out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> {
     let mut found = 0u32;
-    let _ = azos_ipc::cap_store::with_table(tid, |t| {
+    let _ = azos_caps::cap_store::with_table(tid, |t| {
         t.lookup_where(ty::FILE, |r, _badge, perms| {
             let hit = file_cap::is_tree_resource(r) && perms.contains(CapPerms::WRITE);
             if hit {

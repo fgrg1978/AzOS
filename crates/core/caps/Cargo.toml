@@ -1,0 +1,77 @@
+[package]
+name = "azos_caps"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[features]
+default = []
+# Host canary (tests/host/cap-tests, topology-tests): a message moves a capability whose badge the kernel stamped.
+stamped-move-canary = []
+# Host canary (tests/host/syscall-tests): a tree wider than the installer's subtree covers it
+# although FS_PKG_DIR_RESERVED reserves it.
+reserved-subtree-canary = []
+# Host canary (tests/host/ipc-tests): a device capability may arrive in a table that holds an msi slot.
+msi-arrival-canary = []
+# Host canary (tests/host/ipc-tests): a domain with a live msi binding and no slot capability may take device registers.
+msi-bound-canary = []
+# Canary only: capability tables come from a cache of another type, not the retained cell cache
+# (ktest `cap_table_cache_is_type_stable` goes red).
+cap-table-cross-type-canary = []
+# Gate canary (ipc-tests `port`): SYS_CAP_CLOSE of the last READ handle raises no capability event (`cap_store::close`), so a port binding made through it stays.
+cap-close-no-event-canary = []
+# Gate canary (D3/L4 lazy revocation, `cap.rs` `revocation_in_flight`): a
+# capability derived from a revoked one is not refused before the sweep frees
+# it. Never in a real build.
+revoke-chain-canary = []
+# `cap_store.rs` `grant_like`: the copy of a fork is not checked against a revoke
+# that finished while it was being made (host test in tests/host/cap-tests).
+fork-revoke-canary = []
+memobj-sweep-no-hook-canary = ["azos_mm/memobj-sweep-no-hook-canary"]
+revoke-parks-loses-cap-canary = []
+file-message-transfer-canary = []
+forward-full-silent-canary = []
+forward-full-per-slot-canary = []
+cap-refusal-consumes-always-canary = []
+memobj-sweep-no-retain-canary = ["azos_mm/memobj-sweep-no-retain-canary"]
+# Delete is not revoke (20-10): a delete revokes the copies of the slot again.
+delete-revokes-canary = []
+quota-stop-refused-canary = []
+quota-racy-canary = []
+quota-fork-copies-canary = []
+quota-window-no-refill-canary = []
+quota-window-index-unmasked-canary = []
+quota-hosted-eager-canary = []
+quota-copy-no-debit-canary = []
+quota-idempotent-charged-canary = []
+# A move of a slot with copies lifts them a level (as a delete does) again.
+move-lifts-depth-canary = []
+# Translation granule (kernel features `page-16k` / `page-64k`). Selects the
+# matching aarch64 image-hash table (`$AZOS_OUT/build/image_hashes_aarch64_16k.rs`, ...):
+# a user image linked for one granule does not load under another.
+page-16k = []
+page-64k = []
+# Board images: `seccomp.rs` reads the board volume's image table,
+# `$AZOS_OUT/build/board/image_hashes.rs`.
+board-image = []
+
+[dependencies]
+azos_abi = { workspace = true }
+azos_common = { workspace = true }
+# `seccomp.rs` hashes each image at exec with the one SHA-256 the kernel links.
+azos_crypto = { workspace = true }
+azos_decision = { workspace = true }
+azos_devif = { workspace = true }
+azos_limits = { workspace = true }
+# The slab cache of the capability tables.
+azos_mm = { workspace = true }
+# A capability table per task-pool slot; the current task's syscall filter.
+azos_sched = { workspace = true }
+azos_sync = { workspace = true }
+# `#[wcet]` expands to `azos_drv_sys::wcet`.
+azos_drv_sys = { workspace = true }
+wcet-macro = { path = "../wcet-macro" }

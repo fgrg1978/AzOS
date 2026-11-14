@@ -723,7 +723,7 @@ $(OUT_BUILD)/disk-aarch64-recovery.img: $(OUT_BUILD)/disk-aarch64.img $(OUT_BUIL
 	mcopy -o -i $@ $(OUT_BUILD)/KERN_R.SIG ::KERN_R.SIG
 	@echo "[DISK] aarch64 FAT32 image with unsigned slot A and a SIGNED recovery slot: $@"
 
-# Seccomp image binding (crates/core/sched/src/seccomp.rs): a profile follows the
+# Seccomp image binding (crates/core/caps/src/seccomp.rs): a profile follows the
 # BYTES of an image, never the name they are copied under.
 #
 # RENAMED: the ABITEST image with uhello's bytes copied over ABITEST.ELF.

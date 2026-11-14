@@ -83,7 +83,7 @@ Source: `crates/core/syscall/src/sleep.rs` (`block_until`),
 
 Source: `crates/core/ipc/src/io_ring.rs` (`OP_TIMER`),
 `crates/core/libsys/src/lib.rs`, `crates/core/linux-abi/src/lib.rs`,
-`crates/core/sched/src/seccomp.rs`.
+`crates/core/caps/src/seccomp.rs`.
 
 - **libsys.** `sleep_until_ns(deadline_ns)` returns `SleepResult::Slept`,
   `Overrun` or `Refused(errno)`. `sleep(ms)` issues the relative form.
@@ -94,7 +94,7 @@ Source: `crates/core/ipc/src/io_ring.rs` (`OP_TIMER`),
 - **Linux personality.** `nanosleep` and `rt_sigsuspend` in the table of
   `crates/core/linux-abi/src/lib.rs` reach `SYS_SLEEP_UNTIL`.
 - **Syscall filters.** An image profile (`IMAGE_PROFILES` in
-  `crates/core/sched/src/seccomp.rs`) must list the syscall explicitly; an
+  `crates/core/caps/src/seccomp.rs`) must list the syscall explicitly; an
   image that sleeps needs it in its row. The role profile `PROFILE_MINIMAL`
   carries it through `COMMON`.
 

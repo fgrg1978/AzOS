@@ -66,7 +66,7 @@ impl Drop for Client {
         host::pump(0, 1_000);
         host::clear_withheld_mic();
         azos_ipc::fastcall::shim_answer_all();
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         azos_ipc::memobj::memobj_release_all(self.tid);
         ipc_task_pool::shim_kill(self.tid);
     }
@@ -74,7 +74,7 @@ impl Drop for Client {
 
 fn region(tid: u32, spec: &MemSpec) -> (u32, u32) {
     let cap = memobj_create_cap(tid, 1, spec).expect("a region");
-    let r = azos_ipc::cap_store::get(tid, cap, CapPerms::READ).expect("the capability resolves");
+    let r = azos_caps::cap_store::get(tid, cap, CapPerms::READ).expect("the capability resolves");
     (cap.raw().0, r)
 }
 
@@ -83,7 +83,7 @@ fn client_in(slot: usize) -> Client {
     DENIALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let tid = NEXT_TID.fetch_add(1, SeqCst);
     ipc_task_pool::shim_bind(tid, slot);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
     set_cap_deny_typed_recorder(typed_recorder);
@@ -225,14 +225,14 @@ fn every_op_demands_its_class_and_a_contained_system_still_stops() {
     }
     assert_eq!(calls().iter().filter(|c| c.starts_with("open")).count(), 1, "only the permitted open reached the device");
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     for (name, need, call) in rows {
         let denied = call(&mut server(&c, need)) == outcome::DENIED;
         assert_eq!(denied, name == "open" || name == "start", "{name} while contained");
     }
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(c.open(params(DIR_PLAYBACK)).code, outcome::OK);
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(c.sv().stop().code, outcome::OK, "a contained system can be stopped");
     assert_eq!(c.sv().close().code, outcome::OK);
 }
@@ -304,7 +304,7 @@ fn open_refuses_before_it_touches_the_device() {
     // The objects.
     let p = params(DIR_PLAYBACK);
     let (r, d, a) = c.handles();
-    let attenuated = |reg: (u32, u32), perms| azos_ipc::cap::objref::grant_packed::<azos_ipc::cap::targets::Shm>(c.tid, perms, reg.1).expect("a handle").raw().0;
+    let attenuated = |reg: (u32, u32), perms| azos_caps::cap::objref::grant_packed::<azos_caps::cap::targets::Shm>(c.tid, perms, reg.1).expect("a handle").raw().0;
     let no_read = lent(attenuated(c.ready, CapPerms::WRITE));
     let no_write = lent(attenuated(c.done, CapPerms::READ));
     let arena_w = lent(attenuated(c.arena, CapPerms::WRITE));
@@ -350,7 +350,7 @@ fn a_task_holds_one_stream_and_the_arena_stays_pinned() {
     assert_eq!(c.open(params(DIR_PLAYBACK)).code, outcome::BUSY, "a second stream on the capability");
     assert_eq!(c.open(params(DIR_CAPTURE)).code, outcome::BUSY, "a task holds one stream, whichever way");
     // The client lets go of the arena's handle: the kernel's pin keeps the frames.
-    azos_ipc::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_ipc::cap::Cap::<azos_ipc::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.arena.0))))
+    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.arena.0))))
         .expect("a table")
         .expect("released");
     assert!(memobj_describe_ref(c.arena.1).is_ok(), "the pinned arena is still there");
@@ -372,7 +372,7 @@ fn a_device_that_keeps_the_arena_keeps_the_pin() {
     let _g = serial();
     let c = client();
     assert_eq!(c.open(params(DIR_PLAYBACK)).code, outcome::OK);
-    azos_ipc::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_ipc::cap::Cap::<azos_ipc::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.arena.0))))
+    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.arena.0))))
         .expect("a table")
         .expect("released");
     fake().fail_close = Some(azos_drv_virtio::virtio::snd::Error::ArenaHeld);
@@ -394,7 +394,7 @@ fn a_refusal_by_the_device_leaves_nothing_behind() {
     assert_eq!(c.open(params(DIR_PLAYBACK)).code, outcome::OK, "the direction was never taken");
     // The pin was undone by the failed opens: once the client lets go of its
     // handle, one close frees the region.
-    azos_ipc::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_ipc::cap::Cap::<azos_ipc::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.arena.0))))
+    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.arena.0))))
         .expect("a table")
         .expect("released");
     assert!(memobj_describe_ref(c.arena.1).is_ok(), "the open stream's pin holds it");
@@ -726,7 +726,7 @@ fn a_stream_whose_queue_is_gone_is_closed() {
     let c = client();
     c.open(params(DIR_PLAYBACK));
     c.post(play(0, 10));
-    azos_ipc::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_ipc::cap::Cap::<azos_ipc::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.ready.0))))
+    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.ready.0))))
         .expect("a table")
         .expect("released");
     pump();

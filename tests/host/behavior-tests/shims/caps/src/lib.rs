@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_ipc`, reduced to `cap::degrade_level`.
+//! Host stand-in for `azos_caps`, reduced to `cap::degrade_level`.
 //!
-//! **WHY.** The real crate is RV64-heavy — capability tables, fast-IPC slots,
+//! **WHY.** The real crate is RV64-heavy — capability tables, the seccomp table,
 //! scheduler hooks — so `#[path]`-pulling `safety.rs` stops at the first
 //! reference to it. Only one function is reached, and it returns a number.
 //!
@@ -22,7 +22,7 @@ pub fn shim_set_level(l: u8) { LEVEL.store(l, Ordering::Relaxed); }
 pub mod cap {
     use super::*;
     pub fn degrade_level() -> u8 { LEVEL.load(Ordering::Relaxed) }
-    // `azos_ipc::cap`'s level numbers, which `safety.rs` checks
+    // `azos_caps::cap`'s level numbers, which `safety.rs` checks
     // against `azos_degrade_policy`'s at compile time.
     pub const DEGRADE_LEVEL_FULL: u8 = 0;
     pub const DEGRADE_LEVEL_CAUTIOUS: u8 = 1;

@@ -23,13 +23,13 @@ extern crate ipc_test_drivers as azos_drv_irqchip;
 
 // `port.rs`'s typed `port_*_cap` wrappers reference `crate::cap` and
 // `crate::cap_store`, so both must exist under those exact paths.
-#[path = "../../../../crates/core/ipc/src/cap.rs"]
+#[path = "../../../../crates/core/caps/src/cap.rs"]
 pub mod cap;
 
-#[path = "../../../../crates/core/ipc/src/cap_store.rs"]
+#[path = "../../../../crates/core/caps/src/cap_store.rs"]
 pub mod cap_store;
 
-#[path = "../../../../crates/core/ipc/src/file_cap.rs"]
+#[path = "../../../../crates/core/caps/src/file_cap.rs"]
 pub mod file_cap;
 
 // Kconfig INSPECT: the minter of the introspection regions, which grants a
@@ -162,7 +162,7 @@ mod fork_grant_tests {
     /// The handle a fork grant lands at, for a child whose table started
     /// this test empty. `CapTable::allocate_slot` takes the lowest free
     /// index and `bump_generation` on a virgin (never-granted) slot starts
-    /// at 1 — both documented invariants in `crates/core/ipc/src/cap.rs`, not
+    /// at 1 — both documented invariants in `crates/core/caps/src/cap.rs`, not
     /// this test's own assumption — so the FIRST capability ever granted
     /// into an empty table is deterministically `(slot 0, generation 1)`.
     /// The kind/perms bits `CapHandle::pack` also encodes are never read by

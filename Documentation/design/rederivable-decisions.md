@@ -59,7 +59,7 @@ what phase 1 does with it.
 | `rt-band-cap` (same) | `band_check` | the placed rows and their priorities | placed, the cap, the row | the topology | `not re-derivable` |
 | `budget-grow` (`azos_sched::domain::charge_request`) | `PageBudget::charge_request`: within, grow to the ceiling, ceiling, pool | `used` before, `limit`, `ceiling`, the growth pool | pages asked, the limit after, the ceiling | `used` before the request, the growth pool; the limit is read after the growth | `consistent` on `limit <= ceiling` (admit) or `ceiling > limit` (refuse) |
 | `effect-deadline` (`azos_actuation::effect_gate::issue`) | refuse when `deadline_ns != 0` and `needed_ns > deadline_ns` | the same two numbers | both | none | `consistent`: the comparison is inline in the gate and the tool restates it; shared in phase 2 |
-| `cap-denial` (`azos_ipc::cap`, the resolve) | the handle's slot, generation, kind and rights against the request | the capability table at that moment | kind and reason code | the table state | `not re-derivable` |
+| `cap-denial` (`azos_caps::cap`, the resolve) | the handle's slot, generation, kind and rights against the request | the capability table at that moment | kind and reason code | the table state | `not re-derivable` |
 | every other rule | per rule | per rule | the three numbers | per rule | `not re-derivable: rule not covered` |
 
 Two properties of the records matter beyond the table.

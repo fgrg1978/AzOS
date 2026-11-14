@@ -23,7 +23,7 @@ pub(crate) fn sys_cap_info(h: u64, query: u64, a2: u64, a3: u64, out: &mut Sysca
             let Ok(raw) = u32::try_from(h) else { return Status::CapStale.to_syscall_ret() };
             let handle = CapHandle::from_raw(raw);
             let tid = azos_sched::current_task_tid();
-            let got = azos_ipc::cap_store::read_table(tid, |t| {
+            let got = azos_caps::cap_store::read_table(tid, |t| {
                 let (ty, perms, _) = t.peek_raw(handle)?;
                 let badge = t.ext_of(handle).map_or(0, |e| e.badge);
                 let expiry = t.warrant_of(handle).map_or(0, |w| w.expiry_ns);
@@ -87,7 +87,7 @@ pub(crate) fn sys_cap_derive(ep_raw: u64, rights: u64, badge: u64, expiry_ns: u6
 pub(crate) fn sys_cap_revoke(h: u64) -> i64 {
     let Ok(raw) = u32::try_from(h) else { return Status::CapStale.to_syscall_ret() };
     let tid = azos_sched::current_task_tid();
-    match azos_ipc::cap_store::revoke_derived(tid, CapHandle::from_raw(raw)) {
+    match azos_caps::cap_store::revoke_derived(tid, CapHandle::from_raw(raw)) {
         Ok(new) => new.0 as i64,
         Err(e) => errno_cap(e),
     }

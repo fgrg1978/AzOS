@@ -116,7 +116,7 @@ impl Scene {
         let tid = fresh_tid();
         self.tids.push(tid);
         ipc_task_pool::shim_bind(tid, SLOT);
-        azos_ipc::cap_store::reset(tid);
+        azos_caps::cap_store::reset(tid);
         azos_sched::set_current_user_pt(0xBAD0_0000);
         azos_sched::set_current_task_tid(tid);
         azos_sched::set_current_proc_tid(tid);
@@ -140,7 +140,7 @@ impl Drop for Scene {
         azos_sched::shim_unbind_domains();
         for &t in &self.tids {
             azos_ipc::port::port_release_all(t);
-            azos_ipc::cap_store::reset(t);
+            azos_caps::cap_store::reset(t);
         }
         for &k in self.doms.iter().rev() {
             domain::leave(k);

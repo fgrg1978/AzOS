@@ -77,7 +77,7 @@
 use azos_abi::cap::ty;
 use azos_abi::cap::{CapHandle, CapPerms, CapType};
 use azos_abi::error::Status;
-use azos_ipc::cap::{Warrant, MAX_CAPS_PER_TASK};
+use azos_caps::cap::{Warrant, MAX_CAPS_PER_TASK};
 use core::sync::atomic::Ordering;
 
 use crate::seed_row::{record_row, row_of};
@@ -98,7 +98,7 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
     // The child of a `shadow = true` row is a shadow task too: its table is
     // weak before anything is copied in or minted (the fork fails closed).
     let shadow = row.is_some_and(|r| azos_topology::get().is_some_and(|t| t.tasks().get(r).is_some_and(|k| k.shadow)));
-    if shadow && !azos_ipc::cap_store::mark_weak(child) {
+    if shadow && !azos_caps::cap_store::mark_weak(child) {
         return Err(Status::NoMemory);
     }
     let row_kinds = row.map_or(0u64, row_kind_mask);
@@ -112,7 +112,7 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
     loop {
         let mut chunk = [(CapHandle::from_raw(0), CapPerms::NONE, 0u32); CHUNK];
         let Some((n, next)) =
-            azos_ipc::cap_store::with_table(parent, |t| t.scan(from, &mut chunk, |_| true))
+            azos_caps::cap_store::with_table(parent, |t| t.scan(from, &mut chunk, |_| true))
         else {
             return Err(Status::NoMemory);
         };
@@ -127,7 +127,7 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
                 keep[k] = true;
             }
         }
-        let placed = azos_ipc::cap_store::with_table(child, |t| {
+        let placed = azos_caps::cap_store::with_table(child, |t| {
             chunk[..n].iter().zip(keep).all(|(&(h, perms, res), k)| !k || t.install_at(h, perms, res, &Warrant::ROOT))
         });
         if placed != Some(true) {
@@ -143,7 +143,7 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
             // carries no badge, caveat or warrant of its own.
             if row_kinds & (1u64 << (h.kind() & 63)) != 0
                 && ncand < CANDIDATES
-                && azos_ipc::cap_store::read_table(parent, |t| t.is_plain_root(h)) == Some(true)
+                && azos_caps::cap_store::read_table(parent, |t| t.is_plain_root(h)) == Some(true)
             {
                 cand[ncand] = (h, perms, res);
                 ncand += 1;
@@ -169,7 +169,7 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
     // 3. Whatever the child does not hold goes stale at the parent's handle.
     #[cfg(not(feature = "native-fork-copy-canary"))]
     {
-        let _ = azos_ipc::cap_store::with_table(child, |t| {
+        let _ = azos_caps::cap_store::with_table(child, |t| {
             for (w, bits) in placeholder.iter().enumerate() {
                 let mut b = *bits;
                 while b != 0 {
@@ -200,7 +200,7 @@ fn inherits(parent: u32, kind: CapType, res: u32) -> bool {
     }
     match kind {
         ty::CONSOLE => true,
-        ty::FILE => !azos_ipc::file_cap::is_tree_resource(res),
+        ty::FILE => !azos_caps::file_cap::is_tree_resource(res),
         ty::SHM => matches!(azos_ipc::memobj::memobj_mapping_of_ref(parent, res), Ok(Some(_))),
         _ => false,
     }
@@ -263,7 +263,7 @@ fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r:
     // The record, then the capability; a failure takes them back in the other
     // order: the booking, the record with its leaves, the reference.
     let recorded = azos_mm::pager::reserve_obj(child_space, va, end, r).is_ok();
-    if !recorded || azos_ipc::cap_store::with_table(child, |t| t.install_at(h, perms, r, warrant)) != Some(true) {
+    if !recorded || azos_caps::cap_store::with_table(child, |t| t.install_at(h, perms, r, warrant)) != Some(true) {
         let _ = memobj::memobj_unmap_begin_ref(child, r);
         if recorded {
             let _ = azos_mm::pager::release_range(child_space, va, end);
@@ -282,14 +282,14 @@ fn inherit_one(parent: u32, child: u32, h: CapHandle, perms: CapPerms, kind: Cap
     // The copy keeps the original's place in the warrant tree (a sibling, the
     // deadline and quota included): a fork neither sheds a revoke nor a
     // deadline. A handle revoked since the scan is not inherited.
-    let Some(warrant) = azos_ipc::cap_store::read_table(parent, |t| t.warrant_of(h)).flatten() else {
+    let Some(warrant) = azos_caps::cap_store::read_table(parent, |t| t.warrant_of(h)).flatten() else {
         return Err(Status::Again);
     };
     let installed = match kind {
         ty::SHM => return inherit_shm(parent, child, h, perms, res, &warrant),
         // The console is one object for the whole kernel: the child holds it at
         // the handle the parent does, with the parent's place in the warrant tree.
-        ty::CONSOLE => azos_ipc::cap_store::with_table(child, |t| t.install_at(h, perms, res, &warrant)) == Some(true),
+        ty::CONSOLE => azos_caps::cap_store::with_table(child, |t| t.install_at(h, perms, res, &warrant)) == Some(true),
         _ => {
             let Some(ops) = crate::file_ops::file_ops() else { return Err(Status::NoMemory) };
             let nfd = ops.dup(res as i32);
@@ -302,7 +302,7 @@ fn inherit_one(parent: u32, child: u32, h: CapHandle, perms: CapPerms, kind: Cap
             }
             // Owned by the child from here: its exit closes it if the
             // install fails.
-            azos_ipc::cap_store::with_table(child, |t| t.install_at(h, perms, nfd as u32, &warrant)) == Some(true)
+            azos_caps::cap_store::with_table(child, |t| t.install_at(h, perms, nfd as u32, &warrant)) == Some(true)
         }
     };
     if installed { Ok(()) } else { Err(Status::NoMemory) }
@@ -473,7 +473,7 @@ fn seed_child_row(
     let mut remint = [false; TMAX];
     if let Some(tpl) = tpl {
         // One hold of the child's table for every entry the template answers.
-        let _ = azos_ipc::cap_store::with_table(child, |t| {
+        let _ = azos_caps::cap_store::with_table(child, |t| {
             for (i, cap) in specs.iter().enumerate() {
                 if crate::spawn::withheld(cap, filter) {
                     continue;
@@ -506,7 +506,7 @@ fn seed_child_row(
             continue;
         }
         let got = mint_one(child, cap, &mut al);
-        if i < TMAX && !azos_ipc::cap::objref::is_packed_kind(cap.kind.into()) {
+        if i < TMAX && !azos_caps::cap::objref::is_packed_kind(cap.kind.into()) {
             ents[i] = match got {
                 Some((kind, perms, res)) => {
                     TEnt { state: T_MINTED, kind: kind.raw(), perms: perms.bits(), res }
@@ -555,7 +555,7 @@ fn mint_one(
     else {
         return None;
     };
-    azos_ipc::cap_store::with_table(child, |t| {
+    azos_caps::cap_store::with_table(child, |t| {
         let (kind, perms, res) = t.peek_raw(m)?;
         // A badged or caveated mint (an op mask) keeps its own slot: a
         // placeholder would replace it with the bare capability.

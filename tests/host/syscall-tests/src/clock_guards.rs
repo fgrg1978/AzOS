@@ -26,7 +26,7 @@ fn setup() -> u32 {
     crate::clock::__clock_reset_for_tests();
     let tid = 0x7e45_0001;
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0);
     azos_sched::set_current_task_tid(tid);
     tid

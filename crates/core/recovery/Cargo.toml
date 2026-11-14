@@ -29,6 +29,7 @@ azos_arch = { workspace = true }
 azos_config = { workspace = true }
 azos_common = { workspace = true }
 azos_ota       = { workspace = true }
+azos_caps      = { workspace = true }
 azos_ipc       = { workspace = true }
 azos_abi       = { workspace = true }
 # `CONSOLE_LOCKDOWN` (config/axes/Kconfig.security), read by `authority.rs`.

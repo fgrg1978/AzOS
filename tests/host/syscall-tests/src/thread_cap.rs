@@ -30,7 +30,7 @@ use crate::invoke::sys_invoke;
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::invoke::{DOMAIN_INFO, DOMAIN_WAIT, INVOKE_REGS};
-use azos_ipc::cap::{targets::Domain as DomainTarget, targets::Thread as ThreadTarget, Cap};
+use azos_caps::cap::{targets::Domain as DomainTarget, targets::Thread as ThreadTarget, Cap};
 use azos_ipc::fastcall::{shim_answer_all, shim_serve, warrant_peer};
 use azos_sched::domain::{self, Key};
 use azos_sched::filter::SyscallFilter;
@@ -48,7 +48,7 @@ fn server() -> (u32, Key) {
     let dom = domain::create().unwrap();
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT_SERVER);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_task_tid(tid);
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
     azos_sched::shim_bind_domain(tid, dom);
@@ -72,7 +72,7 @@ fn done(tids: &[u32], doms: &[Key]) {
     shim_answer_all();
     for &t in tids {
         azos_sched::shim_set_exiting(t, false);
-        azos_ipc::cap_store::reset(t);
+        azos_caps::cap_store::reset(t);
     }
     for &k in doms.iter().rev() {
         domain::leave(k);
@@ -125,7 +125,7 @@ fn a_task_id_is_no_thread_handle() {
     assert_eq!(delegate(u64::from(worker)), errno(Status::CapStale), "the worker's task id");
     assert_eq!(delegate(word(CapHandle::pack(ty::THREAD, 1, 900))), errno(Status::CapStale), "a forged word");
     assert_eq!(delegate(u64::MAX), errno(Status::CapStale), "a word past 32 bits");
-    let other: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::RW, dom).unwrap();
+    let other: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::RW, dom).unwrap();
     assert_eq!(delegate(word(other.raw())), errno(Status::CapKind), "a Domain handle");
     assert_eq!(warrant_peer(CALL, me), Some((CLIENT, true)), "nothing moved");
     assert_eq!(warrant_peer(CALL, worker), None);
@@ -178,12 +178,12 @@ fn schedctl_on_another_task_is_refused() {
     let sc = |a0: u64| crate::schedctl::sys_schedctl(a0, NO_CLASS, 0, 0, 0, 0);
     let own = sc(0);
     assert_eq!(own, errno(Status::Invalid), "the caller: its class is looked at");
-    let self_h: Cap<ThreadTarget> = azos_ipc::cap_store::grant(me, CapPerms::WRITE, me).unwrap();
+    let self_h: Cap<ThreadTarget> = azos_caps::cap_store::grant(me, CapPerms::WRITE, me).unwrap();
     assert_eq!(sc(word(self_h.raw())), own, "a Thread handle to the caller is the caller");
     assert_eq!(sc(word(mint(me, worker))), errno(Status::Refused), "another thread of the process");
     let child_h = crate::domain_cap::mint(me, child).unwrap();
     assert_eq!(sc(word(child_h)), errno(Status::Refused), "a child's Domain");
-    let read_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, cd).unwrap();
+    let read_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::READ, cd).unwrap();
     assert_eq!(sc(word(read_only.raw())), errno(Status::CapPerms), "a Domain handle without WRITE");
     assert_eq!(sc(word(CapHandle::pack(ty::THREAD, 1, 900))), errno(Status::CapStale), "a forged Thread word");
     assert_eq!(sc(u64::from(CapHandle::pack(ty::PORT, 1, 900).as_raw())), errno(Status::CapKind), "another type");
@@ -236,7 +236,7 @@ fn a_thread_handle_names_no_thread_of_another_process() {
     let stranger = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(stranger, SLOT_STRANGER);
     azos_sched::shim_bind_domain(stranger, other_dom);
-    let h: Cap<ThreadTarget> = azos_ipc::cap_store::grant(me, CapPerms::WRITE, stranger).unwrap();
+    let h: Cap<ThreadTarget> = azos_caps::cap_store::grant(me, CapPerms::WRITE, stranger).unwrap();
     assert_eq!(delegate(word(h.raw())), errno(Status::CapStale));
     assert_eq!(warrant_peer(CALL, me), Some((CLIENT, true)));
     done(&[me, stranger], &[dom, other_dom]);
@@ -251,14 +251,14 @@ fn a_thread_handle_never_leaves_its_process() {
     let (me, dom) = server();
     let worker = thread_of(me, dom);
     let h = mint(me, worker);
-    let perms = azos_ipc::cap_store::read_table(me, |t| t.peek_raw(h)).flatten().map(|(_, p, _)| p);
+    let perms = azos_caps::cap_store::read_table(me, |t| t.peek_raw(h)).flatten().map(|(_, p, _)| p);
     assert_eq!(perms, Some(CapPerms::WRITE), "no DUP, no TRANSFER");
     let other_dom = domain::create().unwrap();
     let stranger = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(stranger, SLOT_STRANGER);
-    azos_ipc::cap_store::reset(stranger);
+    azos_caps::cap_store::reset(stranger);
     azos_sched::shim_bind_domain(stranger, other_dom);
-    assert!(azos_ipc::cap_store::move_cap(me, stranger, h, None).is_err(), "moved to another process");
+    assert!(azos_caps::cap_store::move_cap(me, stranger, h, None).is_err(), "moved to another process");
     assert_eq!(delegate(word(h)), 0, "the handle is still the server's");
     done(&[me, worker, stranger], &[dom, other_dom]);
 }

@@ -44,7 +44,7 @@ what the core relies on is reviewed as a change to the core.
 | Cryptography | `crates/core/crypto/src/ed25519.rs` | The operator signature check. |
 | Scheduler | `crates/core/sched/src/class.rs`, `classes.rs` | The classes in which the watch, the flusher and the stop run. |
 | Memory management | `crates/core/mm/src/wx.rs`, `ptprot.rs` | Write-xor-execute and page-table protection, so core code and tables are not writable at run time. |
-| IPC | `crates/core/ipc/src/cap.rs`, `ep_queue.rs` | The capability that entitles a task to drive, and delivery of the operator's frames. |
+| IPC | `crates/core/caps/src/cap.rs`, `ep_queue.rs` | The capability that entitles a task to drive, and delivery of the operator's frames. |
 | Callers | `crates/domains/robot/safety-core/src/frames.rs`, `actuation.rs`, `crates/drivers/kill-switch/src/lib.rs` | The entry points that arm the latch or present a release. |
 
 ### Tests

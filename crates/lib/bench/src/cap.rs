@@ -12,8 +12,8 @@
 
 use crate::{BenchResult, report, best_of};
 use azos_drv_sys::wcet::read_cycles;
-use azos_ipc::cap::{CapTable, CapPerms};
-use azos_ipc::cap::targets::Port;
+use azos_caps::cap::{CapTable, CapPerms};
+use azos_caps::cap::targets::Port;
 
 /// The benches' private table; every slot word is atomic, so it is `Sync`.
 static BENCH_TABLE: CapTable = CapTable::empty();

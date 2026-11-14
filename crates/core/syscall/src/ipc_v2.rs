@@ -21,7 +21,7 @@
 use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, LABEL_KNOWN, MSG_BADGED, MSG_KEEP, MSG_LATE, MSG_VERSION};
-use azos_ipc::cap_store::{self, CapXfer};
+use azos_caps::cap_store::{self, CapXfer};
 use azos_ipc::fastcall::{self, Collected, Held, Payload, V2_CAPS, V2_WORDS, WORDS};
 use crate::ipc_deadline::Chain;
 
@@ -312,7 +312,7 @@ fn call_v2_in<const TIMED: bool>(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) ->
 /// kernel or a proxy to another node, or when the request carries a
 /// capability (the kernel lends none of the caller's).
 ///
-/// Containment (`azos_ipc::cap::degraded_active`) refuses it, as it refuses
+/// Containment (`azos_caps::cap::degraded_active`) refuses it, as it refuses
 /// a `WRITE` use of a capability, unless the call only reads (`observe`: the
 /// caller says so, as the power read does); a refusal is recorded like the
 /// capability's.
@@ -320,8 +320,8 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
     if d.n_caps != 0 {
         return REFUSED;
     }
-    if !kernel_call_admitted(observe, azos_ipc::cap::degraded_active()) {
-        crate::handlers::note_typed_denial(azos_abi::cap::ty::ENDPOINT, azos_ipc::cap::CapError::Contained);
+    if !kernel_call_admitted(observe, azos_caps::cap::degraded_active()) {
+        crate::handlers::note_typed_denial(azos_abi::cap::ty::ENDPOINT, azos_caps::cap::CapError::Contained);
         return REFUSED;
     }
     let (caller_idx, caller_tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
@@ -652,7 +652,7 @@ fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, eff: 
         d
     };
     let header = if d.n_words > 0 { d.words[0] } else { 0 };
-    let who = match u32::try_from(ep_raw).map_err(|_| azos_ipc::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, header)) {
+    let who = match u32::try_from(ep_raw).map_err(|_| azos_caps::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, header)) {
         Ok(who) => who,
         Err(e) => return crate::khost::refusal_code(e, REFUSED),
     };

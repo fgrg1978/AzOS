@@ -3,13 +3,13 @@
 //! The launch check of every exec a process makes, and its decision record.
 //!
 //! `SYS_SPAWN_EX` and the Linux `execve` both resolve the bytes they are about
-//! to load to an image (`azos_sched::seccomp::image_for_digest`) and ask here
+//! to load to an image (`azos_caps::seccomp::image_for_digest`) and ask here
 //! whether the caller holds `EXEC` on a launch grant (`ty::LAUNCH`) for that
 //! image, or for the signed package that carries it. The path the caller typed
 //! is never consulted. Every answer, admitted or refused, is one
 //! [`Rule::ExecGrant`] record: the digest prefix, the [`Basis`] that decided
 //! and the [`Site`]. A program of a package below its security floor
-//! (`azos_sched::seccomp::package_below_floor`, set by the boot-time apply when
+//! (`azos_caps::seccomp::package_below_floor`, set by the boot-time apply when
 //! Kconfig `PKG_SEC_FLOOR_ENFORCE` is on) is refused before any grant is looked
 //! at: [`Basis::BelowSecFloor`].
 
@@ -88,7 +88,7 @@ impl Basis {
 pub static SKIP_CHECK: AtomicBool = AtomicBool::new(false);
 
 fn holds(tid: u32, resource: u32) -> bool {
-    azos_ipc::cap_store::with_table(tid, |t| t.holds_kind_resource_uncontained(ty::LAUNCH, resource, CapPerms::EXEC))
+    azos_caps::cap_store::with_table(tid, |t| t.holds_kind_resource_uncontained(ty::LAUNCH, resource, CapPerms::EXEC))
         .unwrap_or(false)
 }
 
@@ -101,7 +101,7 @@ pub fn grant_for(tid: u32, image: &str, digest: &[u8; 32]) -> Option<Basis> {
     if azos_ipc::launch_cap::launch_resource_of(image.as_bytes()).is_some_and(|r| holds(tid, r)) {
         return Some(Basis::Image);
     }
-    azos_sched::seccomp::package_of_digest(digest)
+    azos_caps::seccomp::package_of_digest(digest)
         .and_then(|id| azos_ipc::launch_cap::package_resource_of(&id))
         .filter(|&r| holds(tid, r))
         .map(|_| Basis::Package)
@@ -110,7 +110,7 @@ pub fn grant_for(tid: u32, image: &str, digest: &[u8; 32]) -> Option<Basis> {
 /// The topology row (1-based, 0 for none) of the image whose bytes hash to
 /// `digest`.
 fn image_row(digest: &[u8; 32]) -> u32 {
-    let Some(p) = azos_sched::seccomp::image_for_digest(digest) else { return 0 };
+    let Some(p) = azos_caps::seccomp::image_for_digest(digest) else { return 0 };
     let name = azos_topology::MaybeStr::from_bytes(p.image.as_bytes());
     azos_topology::get().and_then(|t| t.tasks().iter().position(|r| r.name == name)).map_or(0, |i| i as u32 + 1)
 }
@@ -122,7 +122,7 @@ pub fn record(tid: u32, site: Site, basis: Basis, digest: &[u8; 32]) -> u64 {
     let verdict = if basis.admitted() { Verdict::Admit } else { Verdict::Refuse };
     if basis.admitted() {
         azos_decision::image_admitted(digest, basis as u8, || {
-            (azos_sched::seccomp::package_of_digest(digest).unwrap_or([0; 32]), image_row(digest))
+            (azos_caps::seccomp::package_of_digest(digest).unwrap_or([0; 32]), image_row(digest))
         });
     }
     let prefix = u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]);
@@ -191,7 +191,7 @@ impl Refused {
 /// build whose Kconfig `PKG_SEC_FLOOR_ENFORCE` is n: nothing is marked there.
 pub fn floor_check(tid: u32, site: Site, digest: &[u8; 32]) -> Result<(), Refused> {
     #[cfg(feature = "pkg-sec-floor")]
-    if !cfg!(feature = "exec-floor-canary") && azos_sched::seccomp::package_below_floor(digest) {
+    if !cfg!(feature = "exec-floor-canary") && azos_caps::seccomp::package_below_floor(digest) {
         return Err(Refused { receipt: record(tid, site, Basis::BelowSecFloor, digest), basis: Basis::BelowSecFloor });
     }
     let _ = (tid, site, digest);

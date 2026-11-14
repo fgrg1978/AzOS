@@ -1046,9 +1046,9 @@ pub fn update_user_brk(addr: u64) -> u64 {
 
 // ── The seccomp image table, real ───────────────────────────────────────────
 //
-// `handlers.rs` calls `azos_sched::seccomp::image_digest` and
+// `handlers.rs` calls `azos_caps::seccomp::image_digest` and
 // `image_for_digest` before every ring-3 exec. Those are pulled in whole from
-// `crates/core/sched/src/seccomp.rs`, with the table it `include!`s from $AZOS_OUT/build/, so
+// `crates/core/caps/src/seccomp.rs`, with the table it `include!`s from $AZOS_OUT/build/, so
 // a test here refuses and accepts exactly the images the kernel does. The two
 // modules below are what that file reaches for: `filter.rs` itself, and the
 // current task's filter held in a static instead of a TCB slot.
@@ -1323,7 +1323,7 @@ pub mod scheduler {
 }
 
 #[allow(dead_code)]
-#[path = "../../../../../../crates/core/sched/src/seccomp.rs"]
+#[path = "../../../../../../crates/core/caps/src/seccomp.rs"]
 pub mod seccomp;
 
 /// Mirror of `azos_sched::BlockOutcome` (`crates/core/sched/src/wait.rs`).

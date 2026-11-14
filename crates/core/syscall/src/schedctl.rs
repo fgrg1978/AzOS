@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use azos_abi::error::Status;
 use azos_abi::syscall_nr::{SCHEDCTL_CLASS_DL, SCHEDCTL_CLASS_FAIR, SCHEDCTL_CLASS_RT, SCHEDCTL_HINT_QOS};
-use azos_ipc::cap::CapError;
+use azos_caps::cap::CapError;
 use azos_sched::sc::Class;
 use azos_sched::{IDLE_PRIORITY, RT_PRIORITY_THRESHOLD};
 

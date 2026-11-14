@@ -206,7 +206,7 @@ config CAP_SLOT_EXT
     default y
     help
       Each capability slot gets a second 64-bit word beside the one every
-      check reads (crates/core/ipc/src/cap.rs, CapExt): the badge a server
+      check reads (crates/core/caps/src/cap.rs, CapExt): the badge a server
       sees on a v2 call through an endpoint capability (ext_of), and a
       reserved field (eight more rights bits). The parent link and the
       expiry live in the slot's warrant (WARRANT_DEPTH_MAX). Two words make
@@ -255,7 +255,7 @@ config CAP_WEAK
     help
       A topology task row with `shadow = true` (CAPS.TOML format 7) is
       admitted in observe-only mode: its capability table is marked weak
-      (crates/core/ipc/src/cap_store.rs, mark_weak), so every capability it
+      (crates/core/caps/src/cap_store.rs, mark_weak), so every capability it
       holds, however it came by it, resolves with its rights masked to READ,
       and everything derived from one stays weak (Warrant::WEAK, which no
       derive can clear). Each use the mask refuses is recorded as a

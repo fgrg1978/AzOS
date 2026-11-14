@@ -84,12 +84,12 @@ fn setup() -> u32 {
     crate::handlers::set_cap_deny_typed_recorder(recorder);
     crate::families::set_family_ops(&REC);
     ENDPOINT_RECORDS.store(0, Ordering::SeqCst);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     CALLS.store(0, Ordering::SeqCst);
     CONFIG.lock().unwrap().clear();
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0);
     azos_sched::set_current_task_tid(tid);
     tid

@@ -329,7 +329,7 @@ fn msi_scenario(tid: u32, port: u32) -> Result<(), &'static str> {
             return Err("the self IPI was not sent");
         }
         crate::ktest::wait("the MSI never reached the port", || {
-            azos_ipc::port::port_has_events(azos_ipc::cap::objref::PORT.idx(port))
+            azos_ipc::port::port_has_events(azos_caps::cap::objref::PORT.idx(port))
         })?;
         match azos_ipc::port::port_poll_ref(port) {
             Ok(e) if e.key == 0x4D53 && e.source_id == SLOT

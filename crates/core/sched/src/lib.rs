@@ -42,7 +42,6 @@ pub mod smp;
 pub mod topo;
 pub mod wait;
 pub mod hung;
-pub mod seccomp;
 pub mod driver;
 pub mod supervisor;
 pub mod process;
@@ -65,7 +64,6 @@ pub mod ioport;
 pub mod pac;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign;
-pub mod spawn_policy;
 /// Typed pointers into the current task's memory (front uaccess-pin).
 pub mod uptr;
 pub use uptr::{Efault, Pod, UserCStr, UserPtr, UserSlice};

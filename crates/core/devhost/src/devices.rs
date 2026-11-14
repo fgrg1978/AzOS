@@ -715,13 +715,13 @@ pub(crate) use crate::caller::ring_addressable;
 /// through, here and for the NIC queues (`crate::nicq`). The kernel keeps the
 /// packed reference only, never an address.
 pub fn ring_region(tid: u32, raw: u32, need: CapPerms, site: u64) -> Result<(u32, usize), RegionRefusal> {
-    let named = azos_ipc::cap_store::read_table(tid, |t| t.peek_raw(CapHandle(raw))).flatten();
+    let named = azos_caps::cap_store::read_table(tid, |t| t.peek_raw(CapHandle(raw))).flatten();
     let Some((ty, rights, region)) = named else { return Err(RegionRefusal::NotARegion) };
     if ty != azos_abi::cap::ty::SHM {
         return Err(RegionRefusal::NotARegion);
     }
     if !rights.contains(need) {
-        crate::denial::note(tid, ty, azos_ipc::cap::CapError::MissingPerms);
+        crate::denial::note(tid, ty, azos_caps::cap::CapError::MissingPerms);
         return Err(RegionRefusal::Denied);
     }
     let desc = azos_ipc::memobj::memobj_describe_ref(region).map_err(|_| RegionRefusal::NotARegion)?;

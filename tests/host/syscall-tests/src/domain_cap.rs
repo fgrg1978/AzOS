@@ -32,7 +32,7 @@ use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::invoke::*;
 use azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET;
-use azos_ipc::cap::{targets::Domain as DomainTarget, Cap};
+use azos_caps::cap::{targets::Domain as DomainTarget, Cap};
 use azos_sched::domain::{self, Key};
 use azos_sched::filter::SyscallFilter;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -45,7 +45,7 @@ static NEXT_TID: AtomicU32 = AtomicU32::new(0x7b40_0001);
 fn task_in(slot: usize, dom: Key) -> u32 {
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, slot);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_task_tid(tid);
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
     azos_sched::shim_bind_domain(tid, dom);
@@ -63,7 +63,7 @@ fn done(tids: &[u32], doms: &[Key]) {
     azos_sched::set_current_task_tid(0);
     azos_sched::shim_unbind_domains();
     for &t in tids {
-        azos_ipc::cap_store::reset(t);
+        azos_caps::cap_store::reset(t);
     }
     for &k in doms.iter().rev() {
         domain::leave(k);
@@ -95,7 +95,7 @@ fn a_spawn_mints_a_handle_to_the_childs_domain_that_describes_it() {
     let h = crate::domain_cap::mint(me, child).expect("every build mints a handle");
     assert_eq!(CapType_of(h), ty::DOMAIN, "class 2 of the Domain kind");
     // The slot is the caller's, with the rights a parent gets and no more.
-    let perms = azos_ipc::cap_store::read_table(me, |t| t.peek_raw(h)).flatten().map(|(_, p, _)| p);
+    let perms = azos_caps::cap_store::read_table(me, |t| t.peek_raw(h)).flatten().map(|(_, p, _)| p);
     assert_eq!(perms, Some(CapPerms::RW));
     if !azos_limits::DOMAIN_CAP {
         assert_eq!(info(h).0, errno(Status::Unsupported), "no describe without the option");
@@ -158,7 +158,7 @@ fn describing_a_domain_needs_read_and_closing_the_handle_leaves_it_running() {
     let _g = serial();
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
-    let write_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::WRITE, cd).unwrap();
+    let write_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::WRITE, cd).unwrap();
     assert_eq!(info(write_only.raw()).0, errno(Status::CapPerms));
     let both = crate::domain_cap::mint(me, child_in(cd)).unwrap();
     assert_eq!(crate::handlers::sys_close_typed(u64::from(both.as_raw())), 0);
@@ -195,7 +195,7 @@ fn an_alert_needs_write_on_the_domain_handle() {
     let child = child_in(cd);
     let both = crate::domain_cap::mint(me, child).unwrap();
     assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(both.as_raw())), Ok(cd), "the child's Domain");
-    let read_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, cd).unwrap();
+    let read_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::READ, cd).unwrap();
     assert_eq!(
         crate::domain_cap::resolve_alert(me, u64::from(read_only.raw().as_raw())),
         Err(errno(Status::CapPerms)),
@@ -203,7 +203,7 @@ fn an_alert_needs_write_on_the_domain_handle() {
     );
     assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(child)), Err(errno(Status::CapStale)), "a TID is no handle");
     assert_eq!(crate::domain_cap::resolve_alert(me, 1 << 33), Err(errno(Status::CapStale)), "not even 32 bits");
-    let own: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::RW, pd).unwrap();
+    let own: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::RW, pd).unwrap();
     assert_eq!(
         crate::domain_cap::resolve_alert(me, u64::from(own.raw().as_raw())),
         Err(errno(Status::Invalid)),
@@ -386,7 +386,7 @@ fn a_parent_narrows_a_child_and_never_widens_it() {
         return;
     }
     domain::set_limit(cd, 100);
-    let read_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, cd).unwrap();
+    let read_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::READ, cd).unwrap();
     assert_eq!(narrow(read_only.raw(), [DOMAIN_NARROW_NO_PORTS, 0, 0]), errno(Status::CapPerms), "READ does not narrow");
     assert!(domain::refusal(cd, domain::Create::Port).is_none());
 

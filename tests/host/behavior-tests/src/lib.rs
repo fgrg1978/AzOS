@@ -398,7 +398,7 @@ mod envelope {
         estop_release(ReleaseAuthority::for_test());
         safety_set_robot_type(ROBOT_TYPE_WHEELED);
         cmd_set_low_confidence(false);
-        azos_ipc::shim_set_level(0);
+        azos_caps::shim_set_level(0);
     }
 
     // REQ-008
@@ -474,7 +474,7 @@ mod envelope {
         reset();
         let mut prev = i32::MAX;
         for level in 0..=4u8 {
-            azos_ipc::shim_set_level(level);
+            azos_caps::shim_set_level(level);
             let (l, _) = motor_envelope(100, 100);
             assert!(l <= prev, "level {level} permits {l} after {prev}");
             assert!(l >= 0, "a cap must never be negative");
@@ -490,7 +490,7 @@ mod envelope {
         let _g = serial();
         reset();
         for level in [200u8, 255] {
-            azos_ipc::shim_set_level(level);
+            azos_caps::shim_set_level(level);
             assert_eq!(motor_envelope(100, 100), (0, 0),
                        "unknown level {level} must not permit motion");
         }
@@ -551,7 +551,7 @@ mod envelope {
 // sibling function gated on the exact same reserved id — see the gate's doc
 // comment in `crates/domains/robot/safety-core/src/frames.rs` for why. The real `degraded_set`/`degraded_active`
 // (`crates/core/ipc::cap`) are not reachable from this host-test crate, which only
-// links the level shim in `shims/ipc` (see
+// links the level shim in `shims/caps` (see
 // `envelope::a_worse_degrade_level_never_permits_more_speed` above), so its
 // tests check the returned tuple directly rather than driving a real
 // degraded-mode flag.

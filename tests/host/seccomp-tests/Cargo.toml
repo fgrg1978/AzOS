@@ -19,7 +19,7 @@ azos_chaos = { path = "../../../crates/core/chaos" }
 # `const`s with a comment saying they "must match azos_syscall::numbers
 # exactly" — a claim nothing enforced until this suite did.
 azos_syscall_numbers = { path = "shims/numbers" }
-# This suite `#[path]`-includes the real `crates/core/sched/src/seccomp.rs`,
+# This suite `#[path]`-includes the real `crates/core/caps/src/seccomp.rs`,
 # which derives its syscall numbers from `abi` instead of restating them.
 azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }

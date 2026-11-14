@@ -14,7 +14,7 @@
 //! sockets it opened, its own domain, the console, a port, a memory
 //! object — is an *op* of [`SYS_INVOKE`] (`crate::invoke`), selected by the
 //! handle's type and an op word, and gated by the image's profile at the grain
-//! of an op *class* (`azos_sched::seccomp`).
+//! of an op *class* (`azos_caps::seccomp`).
 //!
 //! | Family      | Calls |
 //! |-------------|-------|

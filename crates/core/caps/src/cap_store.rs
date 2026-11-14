@@ -45,7 +45,7 @@
 //!
 //! - Every domain slot has an always-present, initially-empty `CapTable`
 //!   from boot.
-//! - `task_exit` calls [`crate::task_release_all`], which calls [`reset`]
+//! - `task_exit` calls `azos_ipc::task_release_all`, which calls [`reset`]
 //!   — see that function's doc for the ordering constraint that makes it
 //!   land on the right table. A thread's exit leaves the table alone; the
 //!   last member's wipes it.
@@ -1122,7 +1122,7 @@ fn owned_now(idx: usize) -> Option<usize> {
 
 /// The table slot `tid` reads right now, without the lock and without a
 /// claim ([`read_slot`]): `None` when only the locked path can say. For the
-/// endpoint resolve cache (`crate::endpoint::resolve_cache`), which keeps
+/// endpoint resolve cache (`azos_ipc::endpoint::resolve_cache`), which keeps
 /// it beside the word it compares.
 #[inline]
 pub fn table_of(tid: u32) -> Option<usize> {
@@ -1309,7 +1309,7 @@ pub fn revoke<T: CapTarget>(tid: u32, cap: Cap<T>) {
 }
 
 /// Wipe the whole table for a task — called from task exit via
-/// [`crate::task_release_all`].
+/// `azos_ipc::task_release_all`.
 ///
 /// **Ordering constraint (W3-F7):** this resolves `tid` through
 /// `idx_for_tid`, which only succeeds while the task's pool slot is still

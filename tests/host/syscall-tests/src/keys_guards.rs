@@ -88,14 +88,14 @@ fn volatile(purpose: u8) -> Policy {
 
 fn reset() {
     // A test that failed while the system was contained must not leave it so.
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     crate::keys::__keys_clear_for_tests();
     crate::link_key::set_link_key_read_hook(seed_hook);
     crate::entropy::set_entropy_hooks(pool_fill, pool_recorder, |_, _| ());
 }
 
 fn tidy() {
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     crate::link_key::__link_key_read_hook_clear_for_tests();
     crate::entropy::__entropy_clear_for_tests();
     crate::keys::__keys_clear_for_tests();
@@ -133,7 +133,7 @@ impl Holder {
         azos_sched::domain::set_owner_root(dom, owner);
         azos_sched::shim_bind_domain(tid, dom);
         ipc_task_pool::shim_bind(tid, slot);
-        azos_ipc::cap_store::reset(tid);
+        azos_caps::cap_store::reset(tid);
         azos_sched::set_current_task_tid(tid);
         let cap = azos_ipc::endpoint::kernel_endpoint_cap_ops(tid, perms, key::KEYS, 0, ops).expect("grant");
         Holder { tid, ep: cap.raw().0, doms: vec![dom] }
@@ -161,7 +161,7 @@ impl Holder {
     }
 
     fn region(&self, cap: u32) -> u32 {
-        azos_ipc::cap_store::read_table(self.tid, |t| t.peek_raw(azos_abi::cap::CapHandle(cap)))
+        azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(azos_abi::cap::CapHandle(cap)))
             .flatten()
             .expect("the buffer is in the table")
             .2
@@ -410,7 +410,7 @@ fn containment_stops_making_keys_and_not_using_or_destroying_them() {
     let h = Holder::rw(7, IMAGE_X, 44);
     let k = h.client().generate(name(b"sshd.host"), host_policy()).unwrap().value;
     let v = h.client().generate([0; 2], volatile(wire::purpose::SEAL)).unwrap().value;
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(h.client().generate([0; 2], volatile(wire::purpose::SEAL)).unwrap(), Out::err(outcome::DENIED));
     let again = h.client().generate(name(b"sshd.host"), host_policy()).unwrap();
     assert_eq!(again, Out::ok(k), "a named key opens while contained");
@@ -421,7 +421,7 @@ fn containment_stops_making_keys_and_not_using_or_destroying_them() {
     assert!(h.sign(k, &[1; 32]).is_ok());
     assert!(h.client().seal(v, [1; 4]).unwrap().is_ok(), "sealing is not an action");
     assert_eq!(h.client().destroy(v).unwrap(), Out::ok(()));
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(h.client().public(v).unwrap(), Out::err(outcome::NO_RESOURCE), "it is gone");
     tidy();
 }

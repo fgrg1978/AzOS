@@ -10,7 +10,7 @@ use super::harness::serial;
 use crate::named_cap::lookup;
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
-use azos_ipc::cap_store;
+use azos_caps::cap_store;
 use azos_ipc::endpoint::{destroy_ref, endpoint_named_cap};
 
 const SLOT_GATE: usize = 38;
@@ -29,7 +29,7 @@ fn bind() {
         ipc_task_pool::shim_bind(tid, slot);
         cap_store::reset(tid);
     }
-    azos_ipc::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
+    azos_caps::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
 }
 
 /// The right `tid` holds under `h`: the endpoint's packed reference.
@@ -123,7 +123,7 @@ fn a_right_on_an_endpoint_past_index_15_is_found() {
     for i in 0.. {
         let c = endpoint_named_cap(POOL, CapPerms::WRITE, format!("hopad{i:02}").as_bytes()).expect("a free endpoint");
         let r = resource(POOL, c.raw());
-        if azos_ipc::cap::objref::idx(ty::ENDPOINT, r) > 15 {
+        if azos_caps::cap::objref::idx(ty::ENDPOINT, r) > 15 {
             let _ = destroy_ref(r);
             break;
         }
@@ -132,6 +132,6 @@ fn a_right_on_an_endpoint_past_index_15_is_found() {
     let hs = grant(&[b"ho_login"]);
     let r = resource(GATE, hs[0]);
     made.0.push(r);
-    assert!(azos_ipc::cap::objref::idx(ty::ENDPOINT, r) > 15, "the login endpoint is not past index 15 (index {})", azos_ipc::cap::objref::idx(ty::ENDPOINT, r));
+    assert!(azos_caps::cap::objref::idx(ty::ENDPOINT, r) > 15, "the login endpoint is not past index 15 (index {})", azos_caps::cap::objref::idx(ty::ENDPOINT, r));
     assert_eq!(lookup(GATE, row(b"HOGATE"), b"ho_login", CapPerms::WRITE, CapPerms::READ), Ok(hs[0]));
 }

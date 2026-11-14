@@ -44,7 +44,7 @@ effect kind and the subject (the wheel, the channel). A slot holds:
 | `last_seq` | sequence number of the last admitted command |
 | `fallback` | the Safe op code to drive (the topology's `fallback`, as the kind's driver numbers it) |
 
-The state is not in the capability slot (`crates/core/ipc/src/cap.rs`). A
+The state is not in the capability slot (`crates/core/caps/src/cap.rs`). A
 capability caveat is checked when the capability is used, by the user; a lease
 must fire when nobody uses it. The table is the one place the kernel looks at
 without a caller. The capability's identity (holder) is in the key, so a

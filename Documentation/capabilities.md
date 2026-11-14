@@ -49,13 +49,13 @@ word, every capability is unbadged and minting a badged copy is refused.
 
 For Port, Shm and IoRing capabilities the resource word packs the object's
 pool index with the object's own generation (`objref` in
-`crates/core/ipc/src/objref.rs`), so a handle also goes stale when the object
+`crates/core/caps/src/objref.rs`), so a handle also goes stale when the object
 it named is freed and its pool slot reused. For every other type the resource
 is the bare id.
 
 Source: `crates/core/abi/src/cap.rs` (`slot_word`, `CapHandle`),
-`crates/core/ipc/src/cap.rs` (`CapSlot`, `CapExt`, `CapTable`),
-`crates/core/ipc/src/objref.rs`, `config/limits/Kconfig.limits`.
+`crates/core/caps/src/cap.rs` (`CapSlot`, `CapExt`, `CapTable`),
+`crates/core/caps/src/objref.rs`, `config/limits/Kconfig.limits`.
 
 ### Generations
 
@@ -75,9 +75,9 @@ Domain key (slot plus generation) owns it, and every accessor wipes a table it
 finds owned by a different key, so a new Domain cannot inherit the previous
 one's capabilities. A table is also wiped when its Domain's last member exits.
 
-Source: `crates/core/ipc/src/cap.rs` (`CapSlot::generation`,
+Source: `crates/core/caps/src/cap.rs` (`CapSlot::generation`,
 `CapTable::grant_warranted`, `CapTable::unpark`),
-`crates/core/ipc/src/cap_store.rs`.
+`crates/core/caps/src/cap_store.rs`.
 
 ### Resolving a handle
 
@@ -117,7 +117,7 @@ a resolve that has no op; it refuses a capability that carries an op mask.
 error except `Contained` is a capability denial; `Contained` is the safety
 system working and is not recorded as one.
 
-Source: `crates/core/ipc/src/cap.rs` (`CapTable::resolve`, `get`,
+Source: `crates/core/caps/src/cap.rs` (`CapTable::resolve`, `get`,
 `get_uncontained`, `get_op`, `CapError`), `crates/core/syscall/src/invoke.rs`
 (`errno_cap`).
 
@@ -147,7 +147,7 @@ not variants. `CapKind` is `#[non_exhaustive]`. A kind's discriminant is also
 the code a denial is recorded under (`CapKind::denial_code`).
 
 Source: `crates/core/abi/src/cap.rs` (`CapKind`, `CapType`, `ty`,
-`reserved_kind`), `crates/core/ipc/src/cap.rs` (`Cap<T>`, `CapTarget`,
+`reserved_kind`), `crates/core/caps/src/cap.rs` (`Cap<T>`, `CapTarget`,
 `targets`).
 
 ## Rights
@@ -198,7 +198,7 @@ Source: `crates/core/abi/src/syscall_nr.rs` (`SYS_CAP_INFO`, `SYS_CAP_CLOSE`,
 `CAP_INFO_QUERY`, `CAP_INFO_ENDPOINT`), `crates/core/syscall/src/caps.rs`, `crates/core/syscall/src/named_cap.rs`,
 `crates/core/abi/src/ipc_msg.rs` (`CapDesc`, `CAP_MODE_MOVE`, `CAP_MODE_DUP`),
 `crates/core/abi/src/invoke.rs` (`ENDPOINT_DERIVE`, `EndpointDerive`),
-`crates/core/ipc/src/cap_store.rs` (`move_caps`, `CapXfer`).
+`crates/core/caps/src/cap_store.rs` (`move_caps`, `CapXfer`).
 
 ## The warrant tree
 
@@ -261,9 +261,9 @@ descendants by scanning, and it skips a table with no derived slot. A delete of
 a slot with copies keeps a re-parent row (bounded; a delete that finds the rows
 full revokes its copies) until the sweep has hung them under their new parent.
 
-Source: `crates/core/ipc/src/cap.rs` (`Warrant`, `DeriveSpec`,
+Source: `crates/core/caps/src/cap.rs` (`Warrant`, `DeriveSpec`,
 `derive_warrant`, `narrow_warrant`, `WARRANT_DEPTH_MAX`, `CapTable::sweep_dead`),
-`crates/core/ipc/src/cap_store.rs` (`sweep`, `revoke_derived`, `move_caps`,
+`crates/core/caps/src/cap_store.rs` (`sweep`, `revoke_derived`, `move_caps`,
 `mint_badged`), `crates/core/decision/src/prov.rs` (`warrant_ref`),
 `config/limits/Kconfig.limits`.
 
@@ -284,9 +284,9 @@ closed. While the window is open the resolve cache (`CapTable::word_grants`)
 grants nothing, so the full resolve decides. With no revocation in flight a
 resolve is unchanged.
 
-Source: `crates/core/ipc/src/cap.rs` (`revocation_in_flight`,
+Source: `crates/core/caps/src/cap.rs` (`revocation_in_flight`,
 `CapTable::chain_alive`, `CapTable::word_grants`, `sweep_epoch`,
-`sweep_confirmed`), `crates/core/ipc/src/cap_store.rs` (`warrant_step`,
+`sweep_confirmed`), `crates/core/caps/src/cap_store.rs` (`warrant_step`,
 `sweep`).
 
 ### The generation of a device
@@ -335,7 +335,7 @@ leaves a bounded number of records. With Kconfig `CAP_WEAK` off, no weak
 warrant is ever published and a shadow row is seeded with no capabilities.
 
 Source: `crates/core/abi/src/cap.rs` (`slot_word::WEAK`,
-`slot_word::WEAK_KEEPS`, `slot_word::perms`), `crates/core/ipc/src/cap.rs`
+`slot_word::WEAK_KEEPS`, `slot_word::perms`), `crates/core/caps/src/cap.rs`
 (`Warrant::WEAK`, `CapTable::mark_weak`, `CapTable::shadow_refusal`),
 `crates/core/topology/src/types.rs` (`shadow`), `config/kernel/Kconfig.ipc`
 (`CAP_WEAK`).
@@ -472,7 +472,7 @@ another slot refuses instead of evaluating or charging someone else's caveats.
 When the pool is full a grant that needs a block fails with `NoSpace`, and a
 transfer checks the receiver's free blocks before the sender loses anything.
 
-Source: `crates/core/ipc/src/cap.rs` (`caveat`, `Caveat`, `Caveats`,
+Source: `crates/core/caps/src/cap.rs` (`caveat`, `Caveat`, `Caveats`,
 `CAVEATS_MAX`, `CaveatBlock`, `CapTable::gate`, `CapTable::get_op`,
 `CapTable::mint_badged_caveated`, `CapTable::mint_badged_issued`),
 `crates/core/abi/src/invoke.rs` (`ENDPOINT_DERIVE`).
@@ -568,7 +568,7 @@ Source: `crates/core/topology/src/builder.rs` (`TASK_VIEW_CAP`,
 `INSPECT_ADMIN_CAP`), `crates/core/ipc/src/inspect_region.rs` (`seed_mint`),
 `crates/core/syscall/src/keys.rs` (`take_login_grant`),
 `crates/core/sched/src/domain.rs` (`login_grant`),
-`crates/core/ipc/src/authority_policy.rs` (`AUTHORITY_TABLE`,
+`crates/core/caps/src/authority_policy.rs` (`AUTHORITY_TABLE`,
 `console_seed_ifaces`, `may_proceed`),
 `crates/core/ipc/src/cap_seed.rs`.
 

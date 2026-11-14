@@ -180,7 +180,7 @@ fn write_open<const N: usize>(table: &mut FdTableN<N>, fd: i32, entry: &[u8]) ->
 }
 
 /// Write `bytes` as the whole of the file `rel` beneath the directory `root`
-/// (a tree root: the path of a `Cap<Dir>`, `azos_ipc::file_cap::tree_path`).
+/// (a tree root: the path of a `Cap<Dir>`, `azos_caps::file_cap::tree_path`).
 /// The crash dump of a ring-3 task (`kernel/src/trap/crash.rs`): the file
 /// lands in the Domain's own directory and cannot leave it
 /// (`vfs::join_beneath` refuses a name that climbs out), never at a path the

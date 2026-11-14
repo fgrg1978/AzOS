@@ -169,12 +169,12 @@ fn a_reset_leaves_no_earlier_record_in_the_decision_ring() {
 /// working, so a test holds both: the capability without the caveat is the
 /// positive control of every refusal the caveated one gets.
 pub fn op_masked(tid: u32, h: u64, mask: u64) -> u64 {
-    use azos_ipc::cap::{caveat, CapExt, Caveat, Caveats, Warrant};
+    use azos_caps::cap::{caveat, CapExt, Caveat, Caveats, Warrant};
     let w = Warrant {
         caveats: Caveats::NONE.with(Caveat::new(caveat::OP_MASK, mask)).expect("OP_MASK is a known caveat"),
         ..Warrant::ROOT
     };
-    azos_ipc::cap_store::with_table(tid, |t| {
+    azos_caps::cap_store::with_table(tid, |t| {
         let (ty, perms, resource) = t.peek_raw(azos_abi::cap::CapHandle::from_raw(h as u32)).expect("a live capability");
         t.grant_warranted(ty, perms, resource, CapExt::NONE, w).expect("a free slot and caveat block").as_raw() as u64
     })

@@ -5,7 +5,7 @@
 //! The console is a kernel task, and `handlers::cap_check` lets every kernel
 //! task through (`current_user_pt() == 0`), so it cannot be asked. This module
 //! calls the machinery `cap_check` itself calls past that bypass: the console's
-//! own `CapTable` (`azos_ipc::cap_store`) and the same predicates the kernel's
+//! own `CapTable` (`azos_caps::cap_store`) and the same predicates the kernel's
 //! endpoint servers use. The table and the decision are `authority_policy.rs`
 //! (host-tested by `tests/host/shell-tests`); only the capability lookup lives
 //! here.
@@ -21,8 +21,9 @@
 //! names, through the same minter the topology uses for a ring-3 row.
 
 use azos_abi::cap::{CapKind, CapPerms};
-use azos_ipc::cap::CapError;
-use azos_ipc::{cap_store, endpoint};
+use azos_caps::cap::CapError;
+use azos_caps::cap_store;
+use azos_ipc::endpoint;
 
 use crate::authority_policy as policy;
 

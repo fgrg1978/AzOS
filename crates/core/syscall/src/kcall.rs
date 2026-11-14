@@ -162,7 +162,7 @@ pub fn endpoint_handle(name: &[u8]) -> Option<u32> {
 pub fn endpoint_handle_badged(name: &[u8], badge: u32) -> Option<u32> {
     let tid = azos_sched::current_task_tid();
     if let Some(r) = azos_ipc::endpoint::endpoint_ref_by_name(name) {
-        let held = azos_ipc::cap_store::read_table(tid, |t| {
+        let held = azos_caps::cap_store::read_table(tid, |t| {
             t.lookup_where(ty::ENDPOINT, |res, b, perms| res == r && b == badge && perms.contains(CapPerms::WRITE))
         })
         .flatten();

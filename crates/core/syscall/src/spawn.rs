@@ -8,7 +8,7 @@
 //!
 //! 1. The file is read into `EXEC_BOUNCE`. A file that does not fit is not
 //!    read at all.
-//! 2. The bytes' SHA-256 picks the plan (`azos_sched::spawn_policy`): the
+//! 2. The bytes' SHA-256 picks the plan (`azos_caps::spawn_policy`): the
 //!    image's own filter and the topology task named after the image. An
 //!    image no profile is bound to is refused with `Denied` and recorded as a
 //!    ring-3 image refusal, before any address space exists.
@@ -116,7 +116,7 @@ pub(crate) fn read_image(ops: &dyn crate::file_ops::FileOps, path: &[u8], buf: &
         if file.read_full(ops, hdr) != hdr.len() { return Err(-1); }
         return Ok(ImageRead { total: size, digest, hit: true, stamp, streamed: true, file });
     }
-    let mut h = azos_sched::seccomp::ImageHasher::new();
+    let mut h = azos_caps::seccomp::ImageHasher::new();
     let mut off = 0usize;
     while off < size {
         let want = chunk.len().min(size - off);
@@ -151,7 +151,7 @@ pub(crate) fn with_elf<R>(
     let (hdr, chunk) = buf.split_at_mut(STREAM_HDR_BYTES);
     let mut fill = |user_pt: usize| -> bool {
         if ops.lseek(img.file.fd, 0, 0) != 0 { return false; }
-        let mut h = azos_sched::seccomp::ImageHasher::new();
+        let mut h = azos_caps::seccomp::ImageHasher::new();
         let mut first = true;
         let mut rd = |_off: usize, dst: &mut [u8]| {
             let n = img.file.read_full(ops, dst);
@@ -282,7 +282,7 @@ pub fn spawn_path_ex(
         let t_policy = census::now();
         cs.add(census::READ, t_entry, t_policy);
 
-        let plan = match azos_sched::spawn_policy::plan_spawn(&digest) {
+        let plan = match azos_caps::spawn_policy::plan_spawn(&digest) {
             Ok(plan) => plan,
             Err(errno) => {
                 // Recorded by the exec handlers' own check, on the same bytes:
@@ -670,7 +670,7 @@ fn infer_call_withheld(spec: &azos_topology::CapSpec) -> bool {
 
 /// [`withheld`] for the autorun loader, which has the image's profile and no
 /// filter in force yet.
-pub fn withheld_by_profile(spec: &azos_topology::CapSpec, p: &azos_sched::seccomp::ImageProfile) -> bool {
+pub fn withheld_by_profile(spec: &azos_topology::CapSpec, p: &azos_caps::seccomp::ImageProfile) -> bool {
     if spec.kind != azos_abi::cap::CapKind::Endpoint {
         return false;
     }
@@ -690,7 +690,7 @@ pub(crate) fn seed_row(tid: u32, row: usize) -> Seeded {
     // only, so the table is marked before the first mint.
     // Fail closed: a shadow task that cannot be made weak (Kconfig CAP_WEAK
     // off) is seeded with nothing.
-    if task.shadow && !azos_ipc::cap_store::mark_weak(tid) {
+    if task.shadow && !azos_caps::cap_store::mark_weak(tid) {
         azos_drv_sys::kwarn!("[SPAWN][CAP-SEED] row {} is shadow but tid={} cannot be weak: no capabilities seeded", row, tid);
         return Seeded::Caps { minted: 0, skipped: 0 };
     }

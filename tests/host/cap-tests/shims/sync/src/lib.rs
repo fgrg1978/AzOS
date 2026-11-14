@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host stand-in for `azos_sync`.
 //!
-//! **WHY this exists.** `crates/core/ipc/src/cap_store.rs` sits on
+//! **WHY this exists.** `crates/core/caps/src/cap_store.rs` sits on
 //! `azos_sync::SpinLock`, and the real `SpinLock` calls
 //! `azos_arch::cpu` (RV64 `sstatus` reads/writes in inline asm). That
 //! cannot be compiled or executed on the host, so the `#[path]` trick this

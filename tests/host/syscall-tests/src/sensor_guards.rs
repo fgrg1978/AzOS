@@ -98,9 +98,9 @@ fn a_read_needs_the_read_class_and_survives_containment() {
     }
     assert_eq!(azos_robot::shim_encoder_reads(), reads, "a refused call read the encoders");
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     let out = encoder().read();
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert!(out.is_ok(), "containment refused a read: code {}", out.code);
 }
 

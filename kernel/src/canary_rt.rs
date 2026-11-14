@@ -465,7 +465,7 @@ pub(crate) const NAMES: &[&str] = &[
     // region is zeroed at the exec's admission, before the exec is certain
     // (ktest `locked_region_is_not_zeroed_by_admission`).
     "arena-zero-early",
-    // crates/core/ipc/src/cap.rs `clear_all`: a table wipe (a task's exit)
+    // crates/core/caps/src/cap.rs `clear_all`: a table wipe (a task's exit)
     // does not count its endpoint send capabilities out, so no no-senders
     // notice follows a sender's exit (ktests
     // `ipc_no_senders_on_sender_exit`, `ipc_no_senders_once_after_staggered_exits`).

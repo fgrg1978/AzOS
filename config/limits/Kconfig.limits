@@ -206,7 +206,7 @@ config MAX_FDS
       Cost: 24 B of RAM per slot (KERNEL_FD_TABLE, .data), the same on riscv64
       and aarch64.  At the default: edge (16) 408 B; embedded (8) 216 B; fleet
       (256) 6,168 B.  The file-capability resource numbers start at 0x4000_0000
-      (crates/core/ipc/src/file_cap.rs), asserted above this value; the range
+      (crates/core/caps/src/file_cap.rs), asserted above this value; the range
       stops at 4096.
 
 # ---------------------------------------------------------------------------
@@ -282,7 +282,7 @@ config IPC_MSG_MAX_CAPS
       Ceiling on the capability entries of one v2 message descriptor. The
       kernel checks every entry (live, DUP right, rights subset, no slot
       twice, enough free slots in the receiver) before the sender loses
-      any, then moves them all (crates/core/ipc/src/cap_store.rs,
+      any, then moves them all (crates/core/caps/src/cap_store.rs,
       move_caps). Each entry is 8 B in the descriptor; the check is
       O(entries^2), negligible at this size. Raise it for a protocol that hands over more handles per
       call; one MOVE per call (the v1 form) needs 1.
@@ -457,7 +457,7 @@ config MAX_CAPS_PER_TASK
     help
       Per-task capability slot count.  Limits how many IPC endpoints,
       memory regions, and devices a single process can hold at once.
-      Current codebase value: 256 (crates/core/ipc/src/cap.rs).
+      Current codebase value: 256 (crates/core/caps/src/cap.rs).
 
       Cost: 8 B of RAM per slot per task slot, i.e. 8 x MAX_TASKS B per unit of
       this option (512 B at edge's 64 tasks), in CAP_TABLES (.bss, 4 B of lock
@@ -466,7 +466,7 @@ config MAX_CAPS_PER_TASK
       fleet (512 x 4096) 16,793,600 B = 16.0 MiB.
       Ceiling: 512.  A CapHandle addresses a slot with 9 bits
       (CapHandle::SLOT_BITS, crates/core/abi/src/cap.rs) and a compile-time
-      assert in crates/core/ipc/src/cap.rs fails the build above 512 (tried:
+      assert in crates/core/caps/src/cap.rs fails the build above 512 (tried:
       513), so the range stops there.
 
 config CAP_LOOKUP_CACHE
@@ -487,7 +487,7 @@ config CAP_LOOKUP_CACHE
       returned. A miss scans and fills the entry.
       Cost: 2 bytes per entry per task table (MAX_TASKS): 1 KiB at edge's
       64 tables of 8. 0 compiles the cache out (a scan every time). Must be
-      a power of two (a compile-time assert in crates/core/ipc/src/cap.rs).
+      a power of two (a compile-time assert in crates/core/caps/src/cap.rs).
 
 # ---------------------------------------------------------------------------
 # Memory budgets
@@ -501,7 +501,7 @@ config WARRANT_DEPTH_MAX
     help
       Every capability slot records the slot it was derived from (a dup
       transfer, a badged mint), forming a tree across domains
-      (crates/core/ipc/src/cap.rs, Warrant). Revoking a warrant revokes the
+      (crates/core/caps/src/cap.rs, Warrant). Revoking a warrant revokes the
       whole subtree below it; the subtree sweep is iterative, one pass over
       the tables per level, so it runs at most WARRANT_DEPTH_MAX + 1 passes
       (each at most MAX_TASKS x MAX_CAPS_PER_TASK slot loads, skipping the

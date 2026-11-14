@@ -26,7 +26,7 @@
 use super::harness::serial;
 use azos_abi::cap::{ty, CapPerms};
 use azos_abi::error::Status;
-use azos_ipc::cap::{targets::Endpoint, Cap, CapError};
+use azos_caps::cap::{targets::Endpoint, Cap, CapError};
 use azos_ipc::endpoint::{
     endpoint_create_cap, endpoint_dest_for, endpoint_named_cap, endpoint_owner_ref, endpoint_release_all,
     senders_of, EndpointCapError, UNCLAIMED,
@@ -65,9 +65,9 @@ fn stale_denial() -> (u8, u32) {
 fn scene() {
     ipc_task_pool::shim_bind(CLIENT, SLOT_CLIENT);
     ipc_task_pool::shim_bind(SERVER, SLOT_SERVER);
-    azos_ipc::cap_store::reset(CLIENT);
-    azos_ipc::cap_store::reset(SERVER);
-    azos_ipc::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
+    azos_caps::cap_store::reset(CLIENT);
+    azos_caps::cap_store::reset(SERVER);
+    azos_caps::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     set_cap_deny_typed_recorder(recorder);
     azos_sched::set_current_user_pt(0xBAD0_0000);
@@ -80,8 +80,8 @@ fn act_as(tid: u32) {
 
 fn teardown() {
     endpoint_release_all(SERVER);
-    azos_ipc::cap_store::reset(SERVER);
-    azos_ipc::cap_store::reset(CLIENT);
+    azos_caps::cap_store::reset(SERVER);
+    azos_caps::cap_store::reset(CLIENT);
 }
 
 fn err(e: Status) -> i64 {
@@ -93,14 +93,14 @@ fn raw(c: Cap<Endpoint>) -> u64 {
 }
 
 fn live(tid: u32, handle: u64) -> bool {
-    azos_ipc::cap_store::read_table(tid, |t| t.peek_raw(azos_abi::cap::CapHandle::from_raw(handle as u32)).is_some())
+    azos_caps::cap_store::read_table(tid, |t| t.peek_raw(azos_abi::cap::CapHandle::from_raw(handle as u32)).is_some())
         .unwrap_or(false)
 }
 
 /// The endpoint `name` the server accepts on, and a client's call right to it.
 fn served(name: &[u8]) -> (u32, Cap<Endpoint>) {
     let server: Cap<Endpoint> = endpoint_named_cap(SERVER, CapPerms::READ, name).expect("server grant");
-    let r = azos_ipc::cap_store::read_table(SERVER, |t| t.peek_raw(server.raw()).map(|(_, _, r)| r)).flatten().unwrap();
+    let r = azos_caps::cap_store::read_table(SERVER, |t| t.peek_raw(server.raw()).map(|(_, _, r)| r)).flatten().unwrap();
     let call = endpoint_named_cap(CLIENT, CapPerms::WRITE.union(CapPerms::DUP), name).expect("client grant");
     (r, call)
 }
@@ -220,7 +220,7 @@ fn closing_the_last_serving_grant_of_an_anonymous_endpoint_frees_it() {
     let _g = serial();
     scene();
     let server = endpoint_create_cap(SERVER, CapPerms::RW).expect("create");
-    let r = azos_ipc::cap_store::read_table(SERVER, |t| t.peek_raw(server.raw()).map(|(_, _, r)| r)).flatten().unwrap();
+    let r = azos_caps::cap_store::read_table(SERVER, |t| t.peek_raw(server.raw()).map(|(_, _, r)| r)).flatten().unwrap();
     assert_eq!(endpoint_owner_ref(r), Ok(SERVER));
 
     act_as(SERVER);
@@ -268,7 +268,7 @@ fn a_read_capability_of_an_endpoint_the_caller_does_not_serve_only_goes() {
     let _g = serial();
     scene();
     ipc_task_pool::shim_bind(HEIR, SLOT_HEIR);
-    azos_ipc::cap_store::reset(HEIR);
+    azos_caps::cap_store::reset(HEIR);
     let _server: Cap<Endpoint> = endpoint_named_cap(SERVER, CapPerms::READ, b"ec.swap").expect("server grant");
     let r = azos_ipc::endpoint::endpoint_ref_by_name(b"ec.swap").unwrap();
     assert_eq!(azos_ipc::endpoint::endpoint_swap_open(SERVER), 1);
@@ -282,11 +282,11 @@ fn a_read_capability_of_an_endpoint_the_caller_does_not_serve_only_goes() {
     assert_eq!(azos_ipc::endpoint::endpoint_swap_cancel(SERVER), 1);
 
     let hosted = azos_ipc::endpoint::kernel_endpoint_cap(CLIENT, CapPerms::READ, azos_devif::key::GPIO, 12).expect("grant");
-    let host_r = azos_ipc::cap_store::read_table(CLIENT, |t| t.peek_raw(hosted.raw()).map(|(_, _, r)| r)).flatten().unwrap();
+    let host_r = azos_caps::cap_store::read_table(CLIENT, |t| t.peek_raw(hosted.raw()).map(|(_, _, r)| r)).flatten().unwrap();
     act_as(CLIENT);
     assert_eq!(sys_close_typed(raw(hosted)), 0);
     assert!(!live(CLIENT, raw(hosted)));
     assert!(azos_ipc::endpoint::host_key_of_ref(host_r).is_some(), "the kernel's endpoint went with a close");
-    azos_ipc::cap_store::reset(HEIR);
+    azos_caps::cap_store::reset(HEIR);
     teardown();
 }

@@ -3186,7 +3186,7 @@ impl CapTable {
     /// The stored word of the slot `raw` names, loaded as
     /// [`get_uncontained`] loads it (the same masked index), or 0 (an empty
     /// slot) for an index past the table. For the endpoint resolve cache
-    /// (`crate::endpoint::resolve_cache`), which compares it with the word a
+    /// (`azos_ipc::endpoint::resolve_cache`), which compares it with the word a
     /// full resolution accepted.
     ///
     /// [`get_uncontained`]: Self::get_uncontained

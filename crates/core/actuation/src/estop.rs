@@ -456,7 +456,7 @@ pub fn estop_cleared_at() -> u64 {
 //     that crate (and the driver access under it) is out of this change's
 //     file ownership. A physical route would add its own proof constructor
 //     beside `verify_operator_release` below, gated the same way.
-//  2. An operator **capability** — a `Cap<T>` kind (`crates/core/ipc/src/cap.rs`,
+//  2. An operator **capability** — a `Cap<T>` kind (`crates/core/caps/src/cap.rs`,
 //     `objref.rs`) held only by a topology-declared operator task, checked on
 //     a ring-3 syscall. Not implemented here: there is no ring-3 consumer to
 //     check it against, and wiring a real one touches

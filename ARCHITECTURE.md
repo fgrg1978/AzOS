@@ -69,7 +69,7 @@ generation, slot. Kinds: `Endpoint`, `MemObj`, `Queue`, `Port`, `Domain`,
 `Node`, `Device`, `Log`. Handles are derived (narrowed), moved, shared and
 revoked. A topology row is the authority a task starts with.
 
-- Source: `crates/core/abi/src/cap.rs` (wire format), `crates/core/ipc/src/cap.rs`
+- Source: `crates/core/abi/src/cap.rs` (wire format), `crates/core/caps/src/cap.rs`
   and `cap_store.rs` (kernel side), `crates/core/topology`.
 - Doc: [capabilities.md](Documentation/capabilities.md).
 
@@ -243,7 +243,7 @@ Ed25519-signed topology, configuration and packages; W^X mappings and guard
 pages; a hardened ring-3 allocator; speculation mitigations selected by
 Kconfig; a TPM driver core; the primitives in `azos_crypto`.
 
-- Source: `crates/core/sched/src/seccomp.rs`, `crates/core/topology/src/verify.rs`,
+- Source: `crates/core/caps/src/seccomp.rs`, `crates/core/topology/src/verify.rs`,
   `crates/core/crypto`, `crates/core/mm/src/wx.rs`, `crates/drivers/tpm`,
   `userspace/lib/ualloc`, `config/subsys/Kconfig.topology`, `config/axes/Kconfig.security`.
 - Doc: [security.md](Documentation/security.md).

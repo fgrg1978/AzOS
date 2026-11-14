@@ -163,34 +163,34 @@ pub(crate) fn install_sched_hooks() {
     // D4/L6: a MOVE of a MemObj capability hands the object's references,
     // charge and ownership to the receiver and removes the sender's mapping
     // (`azos_ipc::memobj::memobj_move`). Before the first user task.
-    azos_ipc::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
+    azos_caps::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
     // A revoked share loses its mapping: the sweep that revokes the
     // descendants of a warrant (`SYS_CAP_REVOKE`) hands each swept `Cap<Shm>` to
     // `azos_ipc::memobj::memobj_warrant_swept`, which unmaps the Domain's
     // holders on every hart and gives back their references. Before the first
     // user task.
-    azos_ipc::cap_store::set_swept_hook(azos_ipc::memobj::memobj_warrant_swept);
+    azos_caps::cap_store::set_swept_hook(azos_ipc::memobj::memobj_warrant_swept);
     // A channel/io_ring port binding dies with the
     // capability it was made through and follows it when it moves
     // (`azos_ipc::port::port_cap_event`); the I/O ports a thread opened
     // close with theirs (`azos_syscall::ioport::ioport_cap_event`). Before
     // the first user task.
-    azos_ipc::cap_store::set_cap_event_hook(cap_event);
+    azos_caps::cap_store::set_cap_event_hook(cap_event);
     // KMEM-CHARGE: the capability table, endpoints and MemObjs a Domain owns
     // are charged to its kernel-memory ledger (`azos_sched::domain`), against
     // its row's `kmem_kib`. Before the first user task.
-    azos_ipc::cap_store::set_kmem_hooks(kmem_charge, kmem_discharge);
-    azos_ipc::cap_store::set_kmem_atomic_hook(kmem_charge_atomic);
+    azos_caps::cap_store::set_kmem_hooks(kmem_charge, kmem_discharge);
+    azos_caps::cap_store::set_kmem_atomic_hook(kmem_charge_atomic);
     // D3/L4: a warrant's deadline is read against the monotonic clock the v2
     // call's deadline uses (`ipc_v2::sys_ipc_call_v2`). Before the first user
     // task: unset, a warrant with a deadline reads as expired.
-    azos_ipc::cap::set_clock(cap_clock_ns);
+    azos_caps::cap::set_clock(cap_clock_ns);
     // B3: a `RECEIPT` caveat on a warrant is read against the flight
     // recorder's receipt index (what a device last did, O(1)). Unset, the
     // caveat finds no receipt and refuses. The two "no receipt" ages are one
     // value.
-    const _: () = assert!(azos_actuation::logger::NO_RECEIPT_AGE == azos_ipc::cap::NO_RECEIPT);
-    azos_ipc::cap::set_receipt_probe(azos_actuation::logger::receipt_ages);
+    const _: () = assert!(azos_actuation::logger::NO_RECEIPT_AGE == azos_caps::cap::NO_RECEIPT);
+    azos_caps::cap::set_receipt_probe(azos_actuation::logger::receipt_ages);
     // Runtime canary: a dead server's in-service calls are never
     // completed with PeerDied.
     if canary!("ipc-no-peer-died") {
@@ -265,21 +265,21 @@ pub(crate) fn install_sched_hooks() {
     // with none tells the port its server bound it to. Before the first
     // user task (the topology seed grants the first ones).
     if azos_limits::IPC_PORT_NOTICES {
-        azos_ipc::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
+        azos_caps::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
     }
     // Runtime canaries: a task's exit forgets its send capabilities; a gone
     // port source stays bound and silent.
     if canary!("cap-gen-retire") {
-        azos_ipc::cap::canary_gen_retire(true);
+        azos_caps::cap::canary_gen_retire(true);
     }
     if canary!("cap-full-silent") {
-        azos_ipc::cap::canary_full_silent(true);
+        azos_caps::cap::canary_full_silent(true);
     }
     if canary!("exec-grant-skip") {
         azos_syscall::exec_grant::SKIP_CHECK.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     if canary!("ipc-no-senders-wipe") {
-        azos_ipc::cap::senders::canary_no_wipe();
+        azos_caps::cap::senders::canary_no_wipe();
     }
     if canary!("port-no-vanish") {
         azos_ipc::port::canary_no_vanish();
@@ -624,7 +624,7 @@ fn mapping_protect(root: usize, va: usize, pages: usize, write: bool) -> usize {
 
 /// The capability store's one event hook (`cap_store::CapEventHook`): the
 /// port bindings, then the I/O ports.
-fn cap_event(e: azos_ipc::cap_store::CapEvent) {
+fn cap_event(e: azos_caps::cap_store::CapEvent) {
     azos_ipc::port::port_cap_event(e);
     azos_syscall::ioport::ioport_cap_event(e);
 }
@@ -3683,9 +3683,9 @@ mod kmutex_ktests {
     }
 }
 
-// The classes `azos_ipc::cap_store` charges are bytes, numbered as the ledger's.
+// The classes `azos_caps::cap_store` charges are bytes, numbered as the ledger's.
 const _: () = {
-    use azos_ipc::cap_store::{KMEM_BOUNCE, KMEM_CAP_TABLE, KMEM_EP_QUEUE, KMEM_IO_RING, KMEM_MEMOBJ_META, KMEM_PORT};
+    use azos_caps::cap_store::{KMEM_BOUNCE, KMEM_CAP_TABLE, KMEM_EP_QUEUE, KMEM_IO_RING, KMEM_MEMOBJ_META, KMEM_PORT};
     use azos_sched::domain::KmemClass;
     assert!(KMEM_CAP_TABLE == KmemClass::CapTable as u8);
     assert!(KMEM_EP_QUEUE == KmemClass::EpQueue as u8);
@@ -3695,7 +3695,7 @@ const _: () = {
     assert!(KMEM_BOUNCE == KmemClass::Bounce as u8);
 };
 
-/// `azos_ipc::cap_store::set_kmem_hooks`: charge a Domain's ledger. A class
+/// `azos_caps::cap_store::set_kmem_hooks`: charge a Domain's ledger. A class
 /// the ledger does not know is refused (the const assertions above keep the
 /// numbering equal, so this is unreachable).
 fn kmem_charge(key: u32, class: u8, bytes: u64) -> bool {
@@ -3703,7 +3703,7 @@ fn kmem_charge(key: u32, class: u8, bytes: u64) -> bool {
         .is_some_and(|c| azos_sched::domain::kmem_charge(key, c, bytes))
 }
 
-/// `azos_ipc::cap_store::set_kmem_atomic_hook`: [`kmem_charge`] for a context
+/// `azos_caps::cap_store::set_kmem_atomic_hook`: [`kmem_charge`] for a context
 /// that may hold a spinlock or be a real-time submit; its refusal is recorded
 /// in the lock-free ring only.
 fn kmem_charge_atomic(key: u32, class: u8, bytes: u64) -> bool {
@@ -3711,7 +3711,7 @@ fn kmem_charge_atomic(key: u32, class: u8, bytes: u64) -> bool {
         .is_some_and(|c| azos_sched::domain::kmem_charge_atomic(key, c, bytes))
 }
 
-/// `azos_ipc::cap_store::set_kmem_hooks`: give a Domain's ledger back.
+/// `azos_caps::cap_store::set_kmem_hooks`: give a Domain's ledger back.
 fn kmem_discharge(key: u32, class: u8, bytes: u64) {
     if let Some(c) = azos_mm::budget::KmemClass::from_index(class) {
         azos_sched::domain::kmem_discharge(key, c, bytes);
@@ -3719,7 +3719,7 @@ fn kmem_discharge(key: u32, class: u8, bytes: u64) {
 }
 
 /// The monotonic nanoseconds a capability's deadline is compared with
-/// (`azos_ipc::cap::set_clock`).
+/// (`azos_caps::cap::set_clock`).
 fn cap_clock_ns() -> u64 {
     azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ)
 }

@@ -35,7 +35,7 @@ pub(crate) const fn sent_desc_kernel_words_clear(d: &azos_abi::ipc_msg::MsgDesc)
 
 pub(crate) fn errno_for_port_err(e: azos_ipc::port::PortCapError) -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
     use azos_ipc::port::PortCapError;
     // Every typed refusal in this file reaches the recorder here — the one
     // choke point all twelve of these functions share. `Contained` is filtered
@@ -88,7 +88,7 @@ pub fn sys_port_create_typed() -> i64 {
 /// a full capability table cannot leak a pool slot.
 pub fn sys_endpoint_create_typed() -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::cap::CapPerms;
+    use azos_caps::cap::CapPerms;
     let tid = azos_sched::current_task_tid();
     if let Err(e) = crate::families::creation_gate(azos_sched::domain::Create::Endpoint) {
         return e;
@@ -106,7 +106,7 @@ pub fn sys_endpoint_create_typed() -> i64 {
 pub fn sys_port_poll_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     use azos_abi::cap::CapHandle;
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::Port, Cap};
+    use azos_caps::cap::{targets::Port, Cap};
 
     if out_ptr == 0 {
         return Status::Invalid.to_syscall_ret();
@@ -123,7 +123,7 @@ pub fn sys_port_poll_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     let cap: Cap<Port> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_task_tid();
     let now_ns = port_now_ns();
-    let result = azos_ipc::cap_store::with_table(tid, |table| {
+    let result = azos_caps::cap_store::with_table(tid, |table| {
         azos_ipc::port::port_poll_cap_at(table, cap, now_ns, azos_abi::invoke::PORT_POLL)
     });
     match result {
@@ -168,11 +168,11 @@ fn copy_port_event_out(out_ptr: u64, event: &azos_ipc::port::PortEvent) -> i64 {
 pub fn sys_port_destroy_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::CapHandle;
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::Port, Cap};
+    use azos_caps::cap::{targets::Port, Cap};
 
     let cap: Cap<Port> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_task_tid();
-    let result = azos_ipc::cap_store::with_table(tid, |table| {
+    let result = azos_caps::cap_store::with_table(tid, |table| {
         azos_ipc::port::port_destroy_cap(table, cap, azos_abi::invoke::PORT_DESTROY)
     });
     match result {
@@ -212,9 +212,9 @@ fn port_block_reason(r: u32, until_ns: Option<u64>) -> azos_sched::WaitReason {
 }
 
 /// A source capability's refusal, recorded under its own kind.
-fn errno_for_source_cap(kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> i64 {
+fn errno_for_source_cap(kind: azos_abi::cap::CapType, e: azos_caps::cap::CapError) -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
     note_typed_denial(kind, e);
     match e {
         CapError::Stale | CapError::Revoked => Status::CapStale.to_syscall_ret(),
@@ -356,7 +356,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_abi::error::Status;
     use azos_abi::syscall_nr::PORT_BIND_F_REMOVE;
-    use azos_ipc::cap::{targets::{Domain, Endpoint, IoRing, Port, Shm}, Cap, CapError};
+    use azos_caps::cap::{targets::{Domain, Endpoint, IoRing, Port, Shm}, Cap, CapError};
     use azos_ipc::port::{self, PortCapError, PortSourceKind};
 
     enum Refusal {
@@ -384,7 +384,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
     // A source that is a handle is one only in 32 bits; a timer's is a deadline.
     let handle = crate::invoke::handle_word(source);
     let tid = azos_sched::current_task_tid();
-    let resolved = azos_ipc::cap_store::with_table(tid, |table| {
+    let resolved = azos_caps::cap_store::with_table(tid, |table| {
         let r = table.get_op(port, CapPerms::WRITE, azos_abi::invoke::PORT_BIND).map_err(Refusal::Port)?;
         // Kconfig IPC_PORT_NOTICES off: no count is kept, so an endpoint
         // source would report "no senders" falsely; it is not a source then.
@@ -450,7 +450,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         };
         Ok((r, src))
     });
-    let binder = azos_ipc::cap_store::table_slot(tid);
+    let binder = azos_caps::cap_store::table_slot(tid);
     let (r, src) = match resolved {
         Some(Ok(v)) => v,
         Some(Err(Refusal::Port(e))) => return errno_for_port_err(PortCapError::Cap(e)),
@@ -473,7 +473,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             Err(e) => errno_for_port_err(e),
         },
         Source::Ring(g) => {
-            let held = || azos_ipc::cap_store::with_table(tid, |t| {
+            let held = || azos_caps::cap_store::with_table(tid, |t| {
                 t.get_op(Cap::<IoRing>::from_raw(handle), CapPerms::READ, bind_op(ty::IORING)) == Ok(g)
             }) == Some(true);
             bind_object(r, PortSourceKind::Ring(g), source as u32, key, binder, held, |link, replace| {
@@ -481,7 +481,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             })
         }
         Source::Endpoint(e) => {
-            let held = || azos_ipc::cap_store::with_table(tid, |t| {
+            let held = || azos_caps::cap_store::with_table(tid, |t| {
                 t.get_op(Cap::<Endpoint>::from_raw(handle), CapPerms::READ, bind_op(ty::ENDPOINT)) == Ok(e)
             }) == Some(true);
             bind_object(r, PortSourceKind::Endpoint(e), source as u32, key, binder, held, |link, replace| {
@@ -492,7 +492,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             })
         }
         Source::Calls(e) => {
-            let held = || azos_ipc::cap_store::with_table(tid, |t| {
+            let held = || azos_caps::cap_store::with_table(tid, |t| {
                 t.get_op(Cap::<Endpoint>::from_raw(handle), CapPerms::READ, bind_op(ty::ENDPOINT)) == Ok(e)
             }) == Some(true);
             bind_object(r, PortSourceKind::Calls(e), source as u32, key, binder, held, |link, replace| {
@@ -513,7 +513,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 Err(e) => return errno_for_memobj_err(e),
             };
             let r2 = port::port_bind_doorbell(r, obj, offset, source as u32, key, binder);
-            let held = azos_ipc::cap_store::with_table(tid, |t| {
+            let held = azos_caps::cap_store::with_table(tid, |t| {
                 t.get_op(Cap::<Shm>::from_raw(handle), CapPerms::READ, bind_op(ty::SHM)) == Ok(obj)
             }) == Some(true);
             match r2 {
@@ -531,7 +531,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             if let Err(e) = bound {
                 return errno_for_port_err(e);
             }
-            let held = azos_ipc::cap_store::with_table(tid, |t| {
+            let held = azos_caps::cap_store::with_table(tid, |t| {
                 t.get_op(Cap::<Domain>::from_raw(handle), CapPerms::READ, bind_op(ty::DOMAIN)) == Ok(dom)
             }) == Some(true);
             if !held {
@@ -597,7 +597,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
 pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
     use azos_abi::cap::CapPerms;
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::Port, Cap};
+    use azos_caps::cap::{targets::Port, Cap};
     use azos_ipc::port::PortCapError;
     use azos_sched::{task_block_killable, BlockOutcome};
 
@@ -609,7 +609,7 @@ pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
     };
     let cap: Cap<Port> = Cap::from_raw(h);
     let tid = azos_sched::current_task_tid();
-    let r = match azos_ipc::cap_store::with_table(tid, |table| table.get_op(cap, CapPerms::READ, class_op(ty::PORT, CLASS_WAIT))) {
+    let r = match azos_caps::cap_store::with_table(tid, |table| table.get_op(cap, CapPerms::READ, class_op(ty::PORT, CLASS_WAIT))) {
         Some(Ok(r)) => r,
         Some(Err(e)) => return errno_for_port_err(PortCapError::Cap(e)),
         None => return Status::Invalid.to_syscall_ret(),
@@ -637,7 +637,7 @@ const SHM_ACQUIRE_OUT_BYTES: usize = 8;
 
 pub(crate) fn errno_for_memobj_err(e: azos_ipc::memobj::MemObjError) -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
     use azos_ipc::memobj::MemObjError;
     // Every typed refusal in this file reaches the recorder here — the one
     // choke point all twelve of these functions share. `Contained` is filtered
@@ -721,7 +721,7 @@ fn decode_shm_create(raw: u64) -> Option<ShmCreate> {
 /// cap handle as `i64` (always > 0) on success, or `-Status`.
 pub fn sys_shm_create_typed(page_count: u64, creation: u64) -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::Shm, Cap};
+    use azos_caps::cap::{targets::Shm, Cap};
     let Some(c) = decode_shm_create(creation) else {
         return Status::Invalid.to_syscall_ret();
     };
@@ -758,7 +758,7 @@ pub fn sys_shm_create_typed(page_count: u64, creation: u64) -> i64 {
 pub fn sys_shm_acquire_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     use azos_abi::cap::CapHandle;
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::Shm, Cap};
+    use azos_caps::cap::{targets::Shm, Cap};
     use azos_ipc::memobj::MemPerms;
 
     if out_ptr == 0 {
@@ -778,7 +778,7 @@ pub fn sys_shm_acquire_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     // The process owns and holds it, not the thread.
     let tid = azos_sched::current_proc_tid();
-    let result = azos_ipc::cap_store::with_table(tid, |table| {
+    let result = azos_caps::cap_store::with_table(tid, |table| {
         azos_ipc::memobj::memobj_acquire_cap(tid, table, cap, azos_abi::invoke::MEMOBJ_ACQUIRE)
     });
     match result {
@@ -817,7 +817,7 @@ pub fn sys_shm_acquire_typed(cap_raw: u64, out_ptr: u64) -> i64 {
 pub fn sys_shm_end_drop_typed(cap_raw: u64, ends: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::Shm, Cap};
+    use azos_caps::cap::{targets::Shm, Cap};
 
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_proc_tid();
@@ -835,7 +835,7 @@ pub fn sys_shm_end_drop_typed(cap_raw: u64, ends: u64) -> i64 {
     let ends = bits;
     // The reference is resolved under the table; the drop (which may wake
     // sleepers) runs after it.
-    let resolved = azos_ipc::cap_store::with_table(tid, |table| table.get_op(cap, CapPerms::READ, azos_abi::invoke::MEMOBJ_END_DROP));
+    let resolved = azos_caps::cap_store::with_table(tid, |table| table.get_op(cap, CapPerms::READ, azos_abi::invoke::MEMOBJ_END_DROP));
     match resolved {
         Some(Ok(r)) => match azos_ipc::memobj::memobj_pipe_drop(tid, r, ends) {
             Ok(()) => 0,
@@ -877,7 +877,7 @@ pub fn sys_shm_map_typed(cap_raw: u64, op: u64) -> i64 {
     use azos_abi::cap::CapHandle;
     use azos_abi::error::Status;
     use azos_abi::syscall_nr::{SHM_MAP_OP_PROTECT, SHM_MAP_PROT_WRITE};
-    use azos_ipc::cap::{targets::Shm, Cap};
+    use azos_caps::cap::{targets::Shm, Cap};
 
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     // The process owns and holds it, not the thread.
@@ -890,8 +890,8 @@ pub fn sys_shm_map_typed(cap_raw: u64, op: u64) -> i64 {
             return Status::Invalid.to_syscall_ret();
         }
         let write = op & SHM_MAP_PROT_WRITE != 0;
-        return match azos_ipc::cap_store::with_table(tid, |table| {
-            let r = table.get_op(cap, azos_ipc::cap::CapPerms::READ, class_op(ty::SHM, CLASS_CTL))?;
+        return match azos_caps::cap_store::with_table(tid, |table| {
+            let r = table.get_op(cap, azos_caps::cap::CapPerms::READ, class_op(ty::SHM, CLASS_CTL))?;
             azos_ipc::memobj::memobj_protect_ref(tid, r, write)
         }) {
             Some(Ok(())) => 0,
@@ -903,7 +903,7 @@ pub fn sys_shm_map_typed(cap_raw: u64, op: u64) -> i64 {
     // capability holds `WRITE` — an attenuated capability maps read-only
     // (`memobj_resolve_map`). Containment still answers `Again` for a
     // writable object, as before.
-    match azos_ipc::cap_store::with_table(tid, |table| azos_ipc::memobj::memobj_resolve_map(table, cap, class_op(ty::SHM, CLASS_CTL))) {
+    match azos_caps::cap_store::with_table(tid, |table| azos_ipc::memobj::memobj_resolve_map(table, cap, class_op(ty::SHM, CLASS_CTL))) {
         Some(Ok(g)) => map_region_ref(tid, g.r, g.writable, g.writable),
         Some(Err(e)) => errno_for_memobj_err(e),
         None => Status::Invalid.to_syscall_ret(),
@@ -964,14 +964,14 @@ pub(crate) fn admit_pinned_map(tid: u32, r: u32, pages: usize) -> Result<(), i64
 /// [`refused_pin_restore`] (site 5) with the reference given back.
 pub fn sys_shm_restore_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::CapHandle;
-    use azos_ipc::cap::{targets::Shm, Cap};
+    use azos_caps::cap::{targets::Shm, Cap};
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
-    use azos_ipc::cap::CapPerms;
+    use azos_caps::cap::CapPerms;
     let tid = azos_sched::current_proc_tid();
     // The op precedes a map, so it needs what a map needs. Canary
     // `memobj-restore-op-read-only-canary`: `READ` alone is enough.
     let rights = if cfg!(feature = "memobj-restore-op-read-only-canary") { CapPerms::READ } else { CapPerms::READ.union(CapPerms::MAP) };
-    let resolved = azos_ipc::cap_store::with_table(tid, |table| table.get_op(cap, rights, azos_abi::invoke::MEMOBJ_RESTORE));
+    let resolved = azos_caps::cap_store::with_table(tid, |table| table.get_op(cap, rights, azos_abi::invoke::MEMOBJ_RESTORE));
     let r = match resolved {
         Some(Ok(r)) => r,
         Some(Err(e)) => return errno_for_memobj_err(e.into()),
@@ -1150,17 +1150,17 @@ fn map_acquired(tid: u32, r: u32, page_count: usize, writable: bool, max_write: 
 pub fn sys_shm_release_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::Shm, Cap};
+    use azos_caps::cap::{targets::Shm, Cap};
 
     let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     // The process owns and holds it, not the thread.
     let tid = azos_sched::current_proc_tid();
     // Letting go of the region lets go of any pipe end still held on it (its
     // peers may be woken, so this is outside the table's hold).
-    if let Some(r) = azos_ipc::cap_store::with_table(tid, |table| table.get_op(cap, CapPerms::READ, class_op(ty::SHM, CLASS_CTL)).ok()).flatten() {
+    if let Some(r) = azos_caps::cap_store::with_table(tid, |table| table.get_op(cap, CapPerms::READ, class_op(ty::SHM, CLASS_CTL)).ok()).flatten() {
         azos_ipc::memobj::memobj_pipe_drop_all_ref(tid, r);
     }
-    let mapping = azos_ipc::cap_store::with_table(tid, |table| {
+    let mapping = azos_caps::cap_store::with_table(tid, |table| {
         let r = table.get_op(cap, CapPerms::READ, class_op(ty::SHM, CLASS_CTL)).ok()?;
         azos_ipc::memobj::memobj_unmap_begin_ref(tid, r).ok().flatten().map(|m| (r, m))
     })
@@ -1177,7 +1177,7 @@ pub fn sys_shm_release_typed(cap_raw: u64) -> i64 {
         azos_ipc::memobj::memobj_unmap_end_ref(tid, r);
         crate::handlers::mmap_unmapped(va, end);
     }
-    let result = azos_ipc::cap_store::with_table(tid, |table| {
+    let result = azos_caps::cap_store::with_table(tid, |table| {
         azos_ipc::memobj::memobj_release_cap_op(tid, table, cap, class_op(ty::SHM, CLASS_CTL))
     });
     match result {
@@ -1194,7 +1194,7 @@ const IORING_PHYS_OUT_BYTES: usize = 8;
 
 pub(crate) fn errno_for_ioring_err(e: azos_ipc::io_ring::IoRingCapError) -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::cap::CapError;
+    use azos_caps::cap::CapError;
     use azos_ipc::io_ring::IoRingCapError;
     // Every typed refusal in this file reaches the recorder here — the one
     // choke point all twelve of these functions share. `Contained` is filtered
@@ -1233,12 +1233,12 @@ fn unmap_ring_page(va: usize, phys: usize) {
 /// was recorded, and the capability. The caller hands back `code`.
 fn ioring_create_rollback(
     tid: u32,
-    cap: azos_ipc::cap::Cap<azos_ipc::cap::targets::IoRing>,
+    cap: azos_caps::cap::Cap<azos_caps::cap::targets::IoRing>,
     r: u32,
     code: i64,
 ) -> i64 {
     let _ = azos_ipc::io_ring::io_ring_destroy_mapped_ref(r, tid, unmap_ring_page);
-    let _ = azos_ipc::cap_store::with_table(tid, |t| t.delete(cap));
+    let _ = azos_caps::cap_store::with_table(tid, |t| t.delete(cap));
     code
 }
 
@@ -1335,13 +1335,13 @@ pub fn sys_ioring_create_typed(out_ptr: u64) -> i64 {
 pub fn sys_ioring_submit_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::IoRing, Cap};
+    use azos_caps::cap::{targets::IoRing, Cap};
     use azos_ipc::io_ring::IoRingCapError;
 
     let cap: Cap<IoRing> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     // The process owns and holds it, not the thread.
     let tid = azos_sched::current_proc_tid();
-    let r = match azos_ipc::cap_store::with_table(tid, |table| {
+    let r = match azos_caps::cap_store::with_table(tid, |table| {
         table.get_op_uncontained(cap, CapPerms::WRITE, class_op(ty::IORING, CLASS_WRITE))
     }) {
         Some(Ok(r)) => r,
@@ -1377,13 +1377,13 @@ pub fn sys_ioring_submit_typed(cap_raw: u64) -> i64 {
 pub fn sys_ioring_destroy_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_abi::error::Status;
-    use azos_ipc::cap::{targets::IoRing, Cap};
+    use azos_caps::cap::{targets::IoRing, Cap};
     use azos_ipc::io_ring::IoRingCapError;
 
     let cap: Cap<IoRing> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     // The process owns and holds it, not the thread.
     let tid = azos_sched::current_proc_tid();
-    let r = match azos_ipc::cap_store::with_table(tid, |table| {
+    let r = match azos_caps::cap_store::with_table(tid, |table| {
         table.get_op_uncontained(cap, CapPerms::WRITE, class_op(ty::IORING, CLASS_CTL))
     }) {
         Some(Ok(r)) => r,
@@ -1393,6 +1393,6 @@ pub fn sys_ioring_destroy_typed(cap_raw: u64) -> i64 {
     if let Err(e) = azos_ipc::io_ring::io_ring_destroy_mapped_ref(r, tid, unmap_ring_page) {
         return errno_for_ioring_err(e);
     }
-    let _ = azos_ipc::cap_store::with_table(tid, |table| table.delete(cap));
+    let _ = azos_caps::cap_store::with_table(tid, |table| table.delete(cap));
     0
 }

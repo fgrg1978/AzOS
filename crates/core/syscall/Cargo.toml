@@ -13,6 +13,7 @@ azos_personality = { workspace = true }
 azos_mm = { workspace = true }
 azos_net = { workspace = true }
 azos_trace = { workspace = true }
+azos_caps = { workspace = true }
 azos_ipc = { workspace = true }
 azos_rings = { workspace = true }
 azos_bytepipe = { workspace = true }

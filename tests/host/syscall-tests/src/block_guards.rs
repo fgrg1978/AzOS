@@ -77,7 +77,7 @@ fn scene() {
     publish_two();
     let tid = fresh_tid();
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     set_cap_deny_recorder(recorder);

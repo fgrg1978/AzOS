@@ -263,7 +263,7 @@ exec-domain-lock-skipped-canary = ["azos_sched/exec-domain-lock-skipped-canary"]
 # `a_demand_fault_at_the_memory_limit_is_named_and_killed_as_such` fails.
 mm-quota-as-segv-canary = []
 # Capability tables come from a cache of another type: the `cap table cache` ktest goes red.
-cap-table-cross-type-canary = ["azos_ipc/cap-table-cross-type-canary"]
+cap-table-cross-type-canary = ["azos_caps/cap-table-cross-type-canary"]
 # Gate canary: the tasks come from a cache of another type, so the ktest
 # `task_slots_hold_tasks_from_the_task_cache` must fail.
 task-cross-type-canary = ["azos_sched/task-cross-type-canary"]
@@ -354,7 +354,7 @@ kill-wake-timer-only-canary = ["azos_sched/kill-wake-timer-only-canary"]
 kill-reblock-canary = ["azos_sched/kill-reblock-canary"]
 # D3/L4: a capability derived from a revoked one is refused before the sweep
 # frees it; this canary skips that check (host row: tests/host/cap-tests).
-revoke-chain-canary = ["azos_ipc/revoke-chain-canary"]
+revoke-chain-canary = ["azos_caps/revoke-chain-canary"]
 # QoS timer tolerance: an RT task gets slack (ktest `qos_timer_slack_never_real_time`).
 qos-rt-slack-canary = ["azos_sched/qos-rt-slack-canary"]
 eevdf-late-unlink-canary = ["azos_sched/eevdf-late-unlink-canary"]
@@ -987,15 +987,15 @@ bench-minimal = ["azos_sched/bench-minimal"]
 hwcap-clear-canary = []
 # Board images: the seccomp image table is the board volume's own (named-key ML
 # service), `$AZOS_OUT/build/board/image_hashes.rs`. Passed by `make vf2`/`k1`/`build-fleet`,
-# never by a QEMU or bare-`cargo` build. See crates/core/sched/Cargo.toml.
-board-image = ["azos_sched/board-image"]
+# never by a QEMU or bare-`cargo` build. See crates/core/caps/Cargo.toml.
+board-image = ["azos_caps/board-image"]
 # Translation granule (config/arch/Kconfig.isa AARCH64_PAGE_*; aarch64 only, and
 # tools/build/kconfig_to_cargo.py emits the token). Neither = 4 KiB. The kernel
 # asserts at compile time that the granule these select equals
 # azos_limits::PAGE_SHIFT from `.config`, so the two cannot disagree;
 # kernel/build.rs derives the linker-script page alignment from them.
-page-16k = ["azos_arch_api/page-16k", "azos_sched/page-16k"]
-page-64k = ["azos_arch_api/page-64k", "azos_sched/page-64k"]
+page-16k = ["azos_arch_api/page-16k", "azos_caps/page-16k"]
+page-64k = ["azos_arch_api/page-64k", "azos_caps/page-64k"]
 # Energy accounting (Kconfig ENERGY; on by default on the wearable, IoT/HMI,
 # desktop and server presets): per-task and per-CPU
 # utilisation tracking in the scheduler, and the energy model read at boot
@@ -1521,6 +1521,7 @@ azos_syscall = { workspace = true }
 azos_devhost = { workspace = true }
 azos_fs = { workspace = true }
 azos_net = { workspace = true }
+azos_caps = { workspace = true }
 azos_ipc = { workspace = true }
 azos_robot = { workspace = true, optional = true }
 azos_recovery  = { workspace = true }

@@ -38,8 +38,8 @@ azos_abi          = { workspace = true }
 azos_drv_gpio     = { workspace = true }
 azos_drv_actuator = { workspace = true }
 # Graded degrade level — motor_envelope reads degrade_level() from
-# ipc and level_cap_pct() from the dep-free degrade-policy leaf.
-azos_ipc          = { workspace = true }
+# caps and level_cap_pct() from the dep-free degrade-policy leaf.
+azos_caps         = { workspace = true }
 # Degrade taxonomy + speed-ceiling constants (motor-actuation policy).
 azos_degrade_policy = { workspace = true }
 # Kconfig ROBOT_TYPE_ID (config/subsys/Kconfig.robot): the robot type the safety

@@ -1087,7 +1087,7 @@ pub extern "C" fn _start() -> ! {
     // of it. `munmap` walks and clears.
     //
     // `SYS_MO_UNMAP` has no capability check, and every image profile that lists
-    // it lets it through (`crates/core/sched/src/seccomp.rs`: CAPTEST.ELF and
+    // it lets it through (`crates/core/caps/src/seccomp.rs`: CAPTEST.ELF and
     // VSBENCH.ELF), so for those programs this is one unprivileged call. It
     // was any ring-3 task before seccomp was installed at exec, and a task
     // under no filter still reaches it. Clearing the UART's PTE kills

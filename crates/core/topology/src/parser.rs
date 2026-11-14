@@ -1051,7 +1051,7 @@ fn parse_cap_perms(s: &[u8]) -> Result<CapPerms, ParseError> {
 /// separately, to `MAX_CAPS_TOTAL`.
 ///
 /// **Imported, not restated.** This was `= 256` with a comment
-/// saying it "matches `azos_ipc::cap::MAX_CAPS_PER_TASK`" — a comment
+/// saying it "matches `azos_caps::cap::MAX_CAPS_PER_TASK`" — a comment
 /// holding an invariant that nothing checked, and which was already false for
 /// the embedded (32) and fleet (512) profiles, since both this and `ipc`'s
 /// copy ignored the `config/limits/Kconfig.limits` value they claimed to track. A scratch

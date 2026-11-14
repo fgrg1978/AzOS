@@ -35,7 +35,7 @@ use azos_abi::invoke::{
 #[cfg(feature = "lx-loader")]
 use azos_abi::invoke::{DOMAIN_MODULE_MAP_X, DOMAIN_MODULE_VERIFY};
 use azos_abi::ipc_msg::{MsgDesc, MSG_WORDS_MAX, MSG_VERSION};
-use azos_ipc::cap::{targets, Cap, CapError};
+use azos_caps::cap::{targets, Cap, CapError};
 
 use crate::dispatch::SyscallOut;
 
@@ -226,7 +226,7 @@ fn console_op(c: &mut Call) -> i64 {
     let cap: Cap<targets::Console> = Cap::from_raw(CapHandle::from_raw(c.handle));
     // The console is where a contained program still reports: `WRITE` skips the
     // containment step every other write goes through.
-    let r = azos_ipc::cap_store::read_table(c.tid, |t| {
+    let r = azos_caps::cap_store::read_table(c.tid, |t| {
         if contained_ok { t.get_op_uncontained(cap, need, c.op) } else { t.get_op(cap, need, c.op) }
     });
     if let Err(e) = r.unwrap_or(Err(CapError::Stale)) {
@@ -256,7 +256,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
             SUBREAPER_CLEAR => azos_sched::scheduler::task_subreaper(Some(false)) as i64,
             _ => Status::Invalid.to_syscall_ret(),
         },
-        DOMAIN_SET_FILTER => azos_sched::seccomp::activate_profile(w[0]),
+        DOMAIN_SET_FILTER => azos_caps::seccomp::activate_profile(w[0]),
         DOMAIN_PLEDGE => domain_pledge(c.tid, w[0]),
         DOMAIN_MEMINFO => crate::handlers::sys_meminfo(),
         DOMAIN_TASKINFO => crate::handlers::sys_taskinfo(w[0], w[1]),
@@ -327,7 +327,7 @@ fn irq_op(c: &mut Call) -> i64 {
     let line: Cap<targets::Irq> = Cap::from_raw(CapHandle::from_raw(c.handle));
     // An ACK is not a write to anything outside: a contained program keeps
     // its drivers' lines.
-    match azos_ipc::cap_store::with_table(c.tid, |t| t.get_op_uncontained(line, CapPerms::READ, c.op)) {
+    match azos_caps::cap_store::with_table(c.tid, |t| t.get_op_uncontained(line, CapPerms::READ, c.op)) {
         None => Status::CapStale.to_syscall_ret(),
         Some(Err(e)) => {
             crate::handlers::note_typed_denial_for(c.tid, ty::IRQ, e);
@@ -370,7 +370,7 @@ fn port_bind_irq(c: &mut Call) -> i64 {
     }
     let port: Cap<targets::Port> = Cap::from_raw(CapHandle::from_raw(c.handle));
     let line: Cap<targets::Irq> = Cap::from_raw(CapHandle::from_raw(w[1] as u32));
-    let resolved = azos_ipc::cap_store::with_table(c.tid, |t| {
+    let resolved = azos_caps::cap_store::with_table(c.tid, |t| {
         let r = t.get_op(port, CapPerms::WRITE, PORT_BIND).map_err(Refusal::Port)?;
         let irq = t.get_op_uncontained(line, CapPerms::READ, class_op(ty::IRQ, azos_abi::invoke::CLASS_DRIVER)).map_err(Refusal::Line)?;
         Ok((irq, r))
@@ -407,7 +407,7 @@ fn endpoint_op(c: &mut Call) -> i64 {
 /// anything is minted. The copy's deadline is the rule of `SYS_CAP_DERIVE`
 /// (`crate::caps::sys_cap_derive`): a copy born expired is refused first.
 fn endpoint_derive(c: &mut Call) -> i64 {
-    use azos_ipc::cap::{Caveat, Caveats};
+    use azos_caps::cap::{Caveat, Caveats};
     let Some(d) = EndpointDerive::decode(&c.w) else { return Status::Invalid.to_syscall_ret() };
     if u64::from(d.rights) & !(CapPerms::ALL.bits() as u64) != 0 {
         return Status::Invalid.to_syscall_ret();
@@ -419,7 +419,7 @@ fn endpoint_derive(c: &mut Call) -> i64 {
     // least one and no unknown kind.
     let mut declassify = 0u32;
     for i in 0..d.n {
-        if d.kinds[i] == azos_ipc::cap::caveat::DECLASSIFY {
+        if d.kinds[i] == azos_caps::cap::caveat::DECLASSIFY {
             let bits = d.args[i];
             if declassify != 0 || bits == 0 || bits & !u64::from(azos_abi::ipc_msg::LABEL_KNOWN) != 0 {
                 return Status::Invalid.to_syscall_ret();

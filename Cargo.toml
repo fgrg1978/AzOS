@@ -88,7 +88,7 @@ exclude = [
     # abi-tests is a host-side test crate for the W1 ABI freeze.
     # Run with:  cd tests/host/abi-tests && cargo +stable test
     "tests/host/abi-tests",
-    # cap-tests pulls crates/core/ipc/src/cap.rs into a host crate so the
+    # cap-tests pulls crates/core/caps/src/cap.rs into a host crate so the
     # embedded #[cfg(test)] suite runs on the developer host.
     # Run with:  cd tests/host/cap-tests && cargo +stable test
     "tests/host/cap-tests",
@@ -117,7 +117,7 @@ exclude = [
     # real Sv39 mmu module rather than stubbing it.
     "tests/host/behavior-tests",
     "tests/host/net-tests",
-    "tests/host/behavior-tests/shims/ipc",
+    "tests/host/behavior-tests/shims/caps",
     "tests/host/behavior-tests/shims/drivers",
     "tests/host/behavior-tests/shims/robot",
     "tests/host/behavior-tests/shims/robot_sync",
@@ -193,7 +193,7 @@ exclude = [
     # seccomp-tests covers the syscall filter (AQ11). Its `numbers` shim is
     # not a stub: it re-exports the REAL crates/core/syscall/src/numbers.rs so the
     # suite can catch drift against the copies seccomp.rs is forced to keep
-    # (azos_syscall depends on azos_sched, so seccomp.rs cannot
+    # (azos_syscall depends on azos_caps, so seccomp.rs cannot
     # import them without closing a dependency cycle).
     "tests/host/seccomp-tests",
     "tests/host/seccomp-tests/shims/numbers",
@@ -452,6 +452,7 @@ members = [
     "crates/core/safety-list",
     "crates/fs",
     "crates/net/stack",
+    "crates/core/caps",
     "crates/core/ipc",
     "crates/domains/robot/robot",
     "crates/core/recovery",
@@ -609,6 +610,7 @@ azos_devhost_api = { path = "crates/core/devhost-api" }
 azos_safety_list = { path = "crates/core/safety-list" }
 azos_fs = { path = "crates/fs" }
 azos_net = { path = "crates/net/stack" }
+azos_caps = { path = "crates/core/caps" }
 azos_ipc = { path = "crates/core/ipc" }
 azos_robot = { path = "crates/domains/robot/robot" }
 azos_recovery = { path = "crates/core/recovery" }
@@ -680,7 +682,7 @@ azos_usb_net = { path = "crates/drivers/usb-net" }
 opt-level = 2
 debug = true       # Keep debug info for GDB
 # LTO breaks global_asm sometimes. ALSO load-bearing for correctness:
-# `cap_store::resolve_only_untrusted` (crates/core/ipc/src/cap_store.rs) relies on
+# `cap_store::resolve_only_untrusted` (crates/core/caps/src/cap_store.rs) relies on
 # its two `idx_for_tid` scans surviving as two distinct scans — verified on
 # the release artifact under lto = false. Enabling LTO could let the compiler
 # CSE the confirmation pass into nothing; re-audit that function before

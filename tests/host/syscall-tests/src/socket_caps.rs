@@ -17,8 +17,8 @@
 use super::harness::serial;
 use azos_abi::cap::{ty, CapType};
 use azos_abi::error::Status;
-use azos_ipc::cap::targets::{Port, Socket};
-use azos_ipc::cap::{Cap, CapError, CapHandle, CapPerms};
+use azos_caps::cap::targets::{Port, Socket};
+use azos_caps::cap::{Cap, CapError, CapHandle, CapPerms};
 use std::sync::Mutex;
 
 // ── The typed flight-recorder hook ────────────────────────────────────────
@@ -56,7 +56,7 @@ struct Scene {
 impl Drop for Scene {
     fn drop(&mut self) {
         release_sockets_of(self.tid);
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
     }
 }
 
@@ -74,7 +74,7 @@ fn ring3_caller(tid: u32) -> Scene {
     // Two task tables: `cap_store` resolves TIDs through `ipc_task_pool`, the
     // handlers ask this crate's `shims/sched`. See `gpio_typed_lock.rs`.
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     release_sockets_of(tid);
     // A non-zero page table makes the caller ring 3. Nothing below copies
     // through it: every buffer passed is null on purpose.
@@ -99,7 +99,7 @@ fn socket_cap(raw: i64) -> Cap<Socket> {
 
 /// The socket index a live `Cap<Socket>` names.
 fn socket_of(tid: u32, raw: i64) -> i32 {
-    azos_ipc::cap_store::with_table(tid, |t| t.get(socket_cap(raw), CapPerms::NONE))
+    azos_caps::cap_store::with_table(tid, |t| t.get(socket_cap(raw), CapPerms::NONE))
         .expect("tid does not resolve")
         .expect("not a live Cap<Socket>") as i32
 }
@@ -123,7 +123,7 @@ fn a_create_mints_both_permissions_for_a_socket_the_caller_owns() {
     let raw = udp_typed();
     assert!(raw >= 0, "socket_typed returned {raw}");
     let cap = socket_cap(raw);
-    let (r, w) = azos_ipc::cap_store::with_table(TID, |t| {
+    let (r, w) = azos_caps::cap_store::with_table(TID, |t| {
         (t.get(cap, CapPerms::READ).is_ok(), t.get(cap, CapPerms::WRITE).is_ok())
     })
     .unwrap();
@@ -162,9 +162,9 @@ fn a_refused_grant_closes_the_socket_it_just_created() {
     let _s = ring3_caller(TID);
 
     let mut n = 0u32;
-    while azos_ipc::cap_store::grant::<Port>(TID, CapPerms::RW, 9000 + n).is_some() {
+    while azos_caps::cap_store::grant::<Port>(TID, CapPerms::RW, 9000 + n).is_some() {
         n += 1;
-        assert!(n as usize <= azos_ipc::cap::MAX_CAPS_PER_TASK, "the cap table never filled");
+        assert!(n as usize <= azos_caps::cap::MAX_CAPS_PER_TASK, "the cap table never filled");
     }
     assert_eq!(udp_typed(), err(Status::TableFull));
     assert_eq!(owned_by(TID), 0, "the socket created for an ungranted capability was left open");
@@ -180,8 +180,8 @@ fn send_and_connect_need_write_and_recv_needs_read() {
 
     let fd = udp_plain();
     assert!(fd >= 0);
-    let ro = azos_ipc::cap_store::grant::<Socket>(TID, CapPerms::READ, fd as u32).unwrap();
-    let wo = azos_ipc::cap_store::grant::<Socket>(TID, CapPerms::WRITE, fd as u32).unwrap();
+    let ro = azos_caps::cap_store::grant::<Socket>(TID, CapPerms::READ, fd as u32).unwrap();
+    let wo = azos_caps::cap_store::grant::<Socket>(TID, CapPerms::WRITE, fd as u32).unwrap();
     let ro = ro.raw().as_raw() as u64;
     let wo = wo.raw().as_raw() as u64;
 
@@ -206,7 +206,7 @@ fn containment_refuses_send_and_connect_and_leaves_recv_and_close() {
 
     let raw = udp_typed();
     assert!(raw >= 0);
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(super::sys_send_typed(raw as u64, 0, 4), err(Status::Again));
     assert_eq!(super::sys_connect_typed(raw as u64, 0, 24, u64::MAX), err(Status::Again));
     assert_eq!(super::sys_recv_typed(raw as u64, 0, 4), -1, "containment reached the receive, which is READ");
@@ -300,11 +300,11 @@ fn a_moved_or_stale_socket_handle_closes_only_the_holders_handle() {
     let _g = serial();
     let bind = |tid: u32, slot: usize| {
         ipc_task_pool::shim_bind(tid, slot);
-        azos_ipc::cap_store::reset(tid);
+        azos_caps::cap_store::reset(tid);
         release_sockets_of(tid);
     };
     let gift = |to: u32, fd: i32| -> u64 {
-        azos_ipc::cap_store::grant::<Socket>(to, CapPerms::RW, fd as u32)
+        azos_caps::cap_store::grant::<Socket>(to, CapPerms::RW, fd as u32)
             .expect("cap table full")
             .raw()
             .as_raw() as u64
@@ -335,8 +335,8 @@ fn a_moved_or_stale_socket_handle_closes_only_the_holders_handle() {
     assert_eq!(azos_net::socket_owner(fd), Some(C), "a stale handle closed C's socket");
 
     release_sockets_of(C);
-    azos_ipc::cap_store::reset(B);
-    azos_ipc::cap_store::reset(C);
+    azos_caps::cap_store::reset(B);
+    azos_caps::cap_store::reset(C);
     azos_sched::set_current_task_tid(A);
 }
 
@@ -377,7 +377,7 @@ fn listen_takes_a_bound_tcp_port_and_write() {
     assert_eq!(bind_port(raw, 22022), 0);
     // A read-only handle on the same socket may not listen.
     let fd = socket_of(TID, raw);
-    let ro = azos_ipc::cap_store::grant::<Socket>(TID, CapPerms::READ, fd as u32).unwrap();
+    let ro = azos_caps::cap_store::grant::<Socket>(TID, CapPerms::READ, fd as u32).unwrap();
     assert_eq!(super::sys_listen_typed(ro.raw().as_raw() as u64), err(Status::CapPerms));
     assert_eq!(super::sys_listen_typed(raw as u64), 0);
 
@@ -397,7 +397,7 @@ fn containment_refuses_listen_and_accept() {
     let raw = tcp_typed();
     assert_eq!(bind_port(raw, 22024), 0);
     assert_eq!(super::sys_listen_typed(raw as u64), 0);
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(super::sys_listen_typed(raw as u64), err(Status::Again));
     assert_eq!(super::sys_accept_typed(raw as u64), err(Status::Again));
     assert!(seen().is_empty(), "containment recorded as a denial: {:?}", seen());
@@ -416,7 +416,7 @@ fn accept_with_nothing_waiting_is_eagain_and_needs_read() {
     assert_eq!(super::sys_listen_typed(raw as u64), 0);
     assert_eq!(super::sys_accept_typed(raw as u64), err(Status::Again));
     let fd = socket_of(TID, raw);
-    let wo = azos_ipc::cap_store::grant::<Socket>(TID, CapPerms::WRITE, fd as u32).unwrap();
+    let wo = azos_caps::cap_store::grant::<Socket>(TID, CapPerms::WRITE, fd as u32).unwrap();
     assert_eq!(super::sys_accept_typed(wo.raw().as_raw() as u64), err(Status::CapPerms));
     assert_eq!(super::sys_accept_typed(0), err(Status::CapStale));
     assert_eq!(owned_by(TID), 1, "an accept that found nothing made a socket");
@@ -433,7 +433,7 @@ fn listen_and_accept_are_refused_on_a_socket_the_caller_does_not_own() {
     let other = azos_net::socket_create_owned(azos_abi::net::SocketKind::TCP4, TID + 1);
     assert!(other >= 0);
     // A handle to it, as a moved capability would be.
-    let cap = azos_ipc::cap_store::grant::<Socket>(TID, CapPerms::RW_DELEGATE, other as u32).unwrap();
+    let cap = azos_caps::cap_store::grant::<Socket>(TID, CapPerms::RW_DELEGATE, other as u32).unwrap();
     let c = cap.raw().as_raw() as u64;
     assert_eq!(super::sys_listen_typed(c), -1);
     assert_eq!(super::sys_accept_typed(c), -1);

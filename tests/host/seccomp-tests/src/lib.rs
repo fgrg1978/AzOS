@@ -53,13 +53,13 @@ mod scheduler {
 }
 
 #[allow(dead_code)]
-#[path = "../../../../crates/core/sched/src/seccomp.rs"]
+#[path = "../../../../crates/core/caps/src/seccomp.rs"]
 mod seccomp;
 
 /// `SYS_SPAWN_EX`'s decisions (native spawn). It names `crate::seccomp` and
 /// `crate::filter`, the two modules above, and nothing of the scheduler.
 #[allow(dead_code)]
-#[path = "../../../../crates/core/sched/src/spawn_policy.rs"]
+#[path = "../../../../crates/core/caps/src/spawn_policy.rs"]
 mod spawn_policy;
 
 #[cfg(test)]
@@ -1001,7 +1001,7 @@ mod activation {
 /// **Every shipped ring-3 binary runs under the profile its source says it
 /// needs**.
 ///
-/// `crates/core/sched/src/seccomp.rs` holds one row per image (`IMAGE_PROFILES`).
+/// `crates/core/caps/src/seccomp.rs` holds one row per image (`IMAGE_PROFILES`).
 /// A row written by hand is only as complete as the reading behind it, and
 /// the failure of an incomplete one — a refusal on the board, in a QEMU
 /// scenario nobody can run today — is exactly the silent kind. So this module
@@ -3000,7 +3000,7 @@ mod image_profiles {
                     f.is_allowed(n),
                     "{} issues syscall {n} and its profile does not allow it: the binary \
                      would be refused at that call. Add it to its row in \
-                     crates/core/sched/src/seccomp.rs.",
+                     crates/core/caps/src/seccomp.rs.",
                     p.image,
                 );
             }
@@ -3463,7 +3463,7 @@ mod image_profiles {
     /// is about, so no filter was needed. Widening the raw scan to match
     /// both recipes would make this function assert riscv64's `IMAGE_ELFS`
     /// against a LIST TWICE AS LONG as it (correctly) is — this crate's own
-    /// `crates/core/sched/src/seccomp.rs` `include!`s a SEPARATE, aarch64-only
+    /// `crates/core/caps/src/seccomp.rs` `include!`s a SEPARATE, aarch64-only
     /// table (`$AZOS_OUT/build/image_hashes_aarch64.rs`) for exactly this reason: one
     /// ISA's recipe, one ISA's `IMAGE_ELFS`, checked against each other. A
     /// dedicated `IMAGE_ELFS_AARCH64` check is `Makefile`/`build.rs`-side
@@ -4117,7 +4117,7 @@ mod image_profiles {
     /// **Phase 6 prep, not a profile check.** No aarch64 kernel dispatch
     /// exists yet, so this does NOT feed `derive()`/`expected()` — the
     /// `IMAGE_PROFILES` rows stay riscv64-only, bound to the seccomp
-    /// SHA-256 table `crates/core/sched/src/seccomp.rs` reads. What this test
+    /// SHA-256 table `crates/core/caps/src/seccomp.rs` reads. What this test
     /// catches is the aarch64 analogue of the bug the ecall/a7 check
     /// catches: a raw `svc #0` whose `x8` the scanner (and, eventually, a
     /// human auditing the seccomp surface) cannot see because it was not

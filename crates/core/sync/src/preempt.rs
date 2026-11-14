@@ -43,7 +43,7 @@
 //!
 //! **The consequence this comment must carry instead:** preemption is now off
 //! for the duration of every `SpinLock` critical section, so the length of
-//! those sections is a real-time property. See `crates/core/ipc/src/cap_store.rs`'s
+//! those sections is a real-time property. See `crates/core/caps/src/cap_store.rs`'s
 //! `with_table`, which four `*_cap` modules use with a driver call inside the
 //! closure.
 //!

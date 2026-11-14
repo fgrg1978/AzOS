@@ -60,7 +60,7 @@ impl Scene {
         let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
         self.tids.push(tid);
         ipc_task_pool::shim_bind(tid, slot);
-        azos_ipc::cap_store::reset(tid);
+        azos_caps::cap_store::reset(tid);
         azos_sched::set_current_task_tid(tid);
         azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
         match dom {
@@ -77,7 +77,7 @@ impl Drop for Scene {
         azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
         azos_sched::shim_unbind_domains();
         for &t in &self.tids {
-            azos_ipc::cap_store::reset(t);
+            azos_caps::cap_store::reset(t);
         }
         for &k in self.doms.iter().rev() {
             domain::leave(k);
@@ -351,7 +351,7 @@ mod ring {
 #[test]
 fn ptpd_and_zenohd_list_the_pledge_op() {
     for image in ["PTPD.ELF", "ZENOHD.ELF"] {
-        let row = azos_sched::seccomp::IMAGE_PROFILES.iter().find(|p| p.image == image).expect("the image has a profile row");
+        let row = azos_caps::seccomp::IMAGE_PROFILES.iter().find(|p| p.image == image).expect("the image has a profile row");
         assert!(row.ops.contains(&DOMAIN_PLEDGE), "{image} cannot pledge");
     }
 }

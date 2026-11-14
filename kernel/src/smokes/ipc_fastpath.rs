@@ -41,7 +41,7 @@
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY, SYS_IPC_REPLY_ACCEPT};
-use azos_ipc::cap::CapPerms;
+use azos_caps::cap::CapPerms;
 use azos_syscall::fastpath::{self, FastResume, IpcRegs};
 use azos_syscall::SyscallOut;
 
@@ -388,9 +388,9 @@ fn rc_steps() -> Result<(), usize> {
     if !rc_calls(cap, 0xA00, 2) || !kept() {
         return Err(6);
     }
-    let held: azos_ipc::cap::Cap<azos_ipc::cap::targets::Endpoint> =
-        azos_ipc::cap::Cap::from_raw(azos_abi::cap::CapHandle(cap as u32));
-    azos_ipc::cap_store::revoke(me, held);
+    let held: azos_caps::cap::Cap<azos_caps::cap::targets::Endpoint> =
+        azos_caps::cap::Cap::from_raw(azos_abi::cap::CapHandle(cap as u32));
+    azos_caps::cap_store::revoke(me, held);
     if call(SYS_IPC_CALL, [cap, 0, 0xB00, 0, 0, 0]).0 != -1 {
         return Err(7);
     }

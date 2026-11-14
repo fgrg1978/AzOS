@@ -420,8 +420,8 @@ fn mem_spec(m: azos_topology::RowMem<'_>) -> azos_sched::MemSpec {
 }
 
 /// P2: refuse a locked row whose image's seccomp profile could fork or ask
-/// for demand pages (`azos_sched::seccomp::locked_compatible`). `true`
+/// for demand pages (`azos_caps::seccomp::locked_compatible`). `true`
 /// when `mem` is not locked.
-pub fn mem_row_admissible(mem: azos_sched::MemSpec, profile: &azos_sched::seccomp::ImageProfile) -> bool {
-    !mem.locked || azos_sched::seccomp::locked_compatible(profile)
+pub fn mem_row_admissible(mem: azos_sched::MemSpec, profile: &azos_caps::seccomp::ImageProfile) -> bool {
+    !mem.locked || azos_caps::seccomp::locked_compatible(profile)
 }

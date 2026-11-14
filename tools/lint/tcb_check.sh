@@ -106,7 +106,7 @@ CORE_CRATES="
 abi arch/facade arch/api arch/riscv arch/aarch64 arch/x86_64 common sync mm limits
 api base irqchip sys gpio kill-switch bus virtio virtio-proto block net sensor actuator power
 ina219 buzzer rings records seclog pci dma iommu
-ipc sched syscall devhost devhost-api safety-list stack energy
+caps ipc sched syscall devhost devhost-api safety-list stack energy
 crypto
 actuation channel ext-api
 config topology dtb

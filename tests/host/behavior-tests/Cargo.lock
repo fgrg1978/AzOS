@@ -45,8 +45,8 @@ dependencies = [
  "azos_ext_api",
  "azos_records",
  "azos_rings",
+ "beh_test_caps",
  "beh_test_drivers",
- "beh_test_ipc",
  "beh_test_limits",
  "beh_test_robot",
  "beh_test_robot_sensors",
@@ -149,6 +149,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "beh_test_caps"
+version = "0.1.0"
+
+[[package]]
 name = "beh_test_drivers"
 version = "0.1.0"
 dependencies = [
@@ -158,10 +162,6 @@ dependencies = [
  "azos_rings",
  "cap_test_sync",
 ]
-
-[[package]]
-name = "beh_test_ipc"
-version = "0.1.0"
 
 [[package]]
 name = "beh_test_limits"

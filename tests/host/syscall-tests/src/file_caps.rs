@@ -25,8 +25,8 @@ use super::harness::serial;
 use azos_abi::cap::{ty, CapType};
 use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
-use azos_ipc::cap::targets::{File, Port};
-use azos_ipc::cap::{Cap, CapError, CapHandle, CapPerms};
+use azos_caps::cap::targets::{File, Port};
+use azos_caps::cap::{Cap, CapError, CapHandle, CapPerms};
 use std::sync::Mutex;
 
 // ── The stand-in filesystem ───────────────────────────────────────────────
@@ -126,7 +126,7 @@ fn ring3_caller(tid: u32) -> Scene {
     // Two task tables: `cap_store` resolves TIDs through `ipc_task_pool`, the
     // handlers ask this crate's `shims/sched`. See `gpio_typed_lock.rs`.
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     let phys = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_mm::vmm::map(pt, SCRATCH, phys, PagePerms::USER_RW).expect("map");
@@ -142,8 +142,8 @@ fn ring3_caller(tid: u32) -> Scene {
 
     // An open is made beneath a directory capability (Storage L12); the
     // topology mints it, so the scene does.
-    azos_ipc::file_cap::reset_for_tests();
-    let dir = azos_ipc::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW).expect("tree grant");
+    azos_caps::file_cap::reset_for_tests();
+    let dir = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW).expect("tree grant");
     DIR.store(dir.raw().as_raw() as u64, std::sync::atomic::Ordering::Relaxed);
 
     let path = b"F.TXT\0";
@@ -168,7 +168,7 @@ fn file_cap(raw: i64) -> Cap<File> {
 
 /// The descriptor a live `Cap<File>` names.
 fn fd_of(tid: u32, raw: i64) -> i32 {
-    azos_ipc::cap_store::with_table(tid, |t| t.get(file_cap(raw), CapPerms::NONE))
+    azos_caps::cap_store::with_table(tid, |t| t.get(file_cap(raw), CapPerms::NONE))
         .expect("tid does not resolve")
         .expect("not a live Cap<File>") as i32
 }
@@ -189,7 +189,7 @@ fn the_capability_an_open_mints_follows_the_access_mode() {
         let raw = open(flags);
         assert!(raw >= 0, "open with access mode {flags} returned {raw}");
         let cap = file_cap(raw);
-        let (r, w) = azos_ipc::cap_store::with_table(TID, |t| {
+        let (r, w) = azos_caps::cap_store::with_table(TID, |t| {
             (t.get(cap, CapPerms::READ).is_ok(), t.get(cap, CapPerms::WRITE).is_ok())
         })
         .unwrap();
@@ -289,9 +289,9 @@ fn a_refused_grant_closes_the_descriptor_it_just_opened() {
     let _s = ring3_caller(TID);
 
     let mut n = 0u32;
-    while azos_ipc::cap_store::grant::<Port>(TID, CapPerms::RW, 9000 + n).is_some() {
+    while azos_caps::cap_store::grant::<Port>(TID, CapPerms::RW, 9000 + n).is_some() {
         n += 1;
-        assert!(n as usize <= azos_ipc::cap::MAX_CAPS_PER_TASK, "the cap table never filled");
+        assert!(n as usize <= azos_caps::cap::MAX_CAPS_PER_TASK, "the cap table never filled");
     }
     assert_eq!(open(azos_abi::fs::OpenFlags::READ.bits()), err(Status::TableFull));
     assert!(open_fds().is_empty(), "the descriptor opened for an ungranted capability was left open: {:?}", open_fds());
@@ -306,10 +306,10 @@ fn close_typed_refuses_a_kind_it_has_no_close_for_and_leaves_it_valid() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    let port = azos_ipc::cap_store::grant::<Port>(TID, CapPerms::RW, 77).unwrap();
+    let port = azos_caps::cap_store::grant::<Port>(TID, CapPerms::RW, 77).unwrap();
     assert_eq!(super::sys_close_typed(port.raw().as_raw() as u64), err(Status::CapKind));
     assert!(
-        azos_ipc::cap_store::with_table(TID, |t| t.get(port, CapPerms::READ).is_ok()).unwrap(),
+        azos_caps::cap_store::with_table(TID, |t| t.get(port, CapPerms::READ).is_ok()).unwrap(),
         "a refused close revoked the port capability",
     );
     assert!(seen().is_empty(), "recorded {:?}", seen());

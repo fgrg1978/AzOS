@@ -25,7 +25,7 @@ use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::invoke::CLASS_CTL;
 use azos_devif::memctl::VolatileMem;
 use azos_devif::{outcome, Cap as WireCap, Out};
-use azos_ipc::cap::{targets, Cap, CapError, CapTarget};
+use azos_caps::cap::{targets, Cap, CapError, CapTarget};
 use azos_ipc::memobj::{memobj_set_volatile_ref, MemObjError};
 
 use crate::invoke::class_op;
@@ -47,7 +47,7 @@ impl Server {
         }
         let tid = self.0.tid;
         let cap: Cap<targets::Shm> = Cap::from_raw(CapHandle::from_raw(mem.raw()));
-        let r = match azos_ipc::cap_store::with_table(tid, |t| t.get_op(cap, CapPerms::READ, class_op(<targets::Shm as CapTarget>::TYPE, CLASS_CTL))) {
+        let r = match azos_caps::cap_store::with_table(tid, |t| t.get_op(cap, CapPerms::READ, class_op(<targets::Shm as CapTarget>::TYPE, CLASS_CTL))) {
             Some(Ok(r)) => r,
             Some(Err(e)) => {
                 crate::handlers::note_typed_denial_for(tid, <targets::Shm as CapTarget>::TYPE, e);

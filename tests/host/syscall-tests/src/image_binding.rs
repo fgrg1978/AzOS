@@ -6,7 +6,7 @@
 // bytes they are about to load; neither is compiled here, so these tests drive
 // the check they share.
 //
-// `azos_sched::seccomp` here is the REAL `crates/core/sched/src/seccomp.rs`,
+// `azos_caps::seccomp` here is the REAL `crates/core/caps/src/seccomp.rs`,
 // with the table the build generated (`shims/sched` pulls it in by `#[path]`),
 // so these tests refuse and accept exactly the images the kernel does.
 
@@ -74,7 +74,7 @@ fn disarm() {
 }
 
 fn digest_head(bytes: &[u8]) -> u32 {
-    let d = azos_sched::seccomp::image_digest(bytes);
+    let d = azos_caps::seccomp::image_digest(bytes);
     u32::from_be_bytes([d[0], d[1], d[2], d[3]])
 }
 
@@ -102,9 +102,9 @@ fn an_image_no_profile_is_bound_to_is_refused_and_recorded() {
 fn a_shipped_image_is_bound_and_nothing_is_recorded() {
     let _g = serial();
     arm();
-    let d = azos_sched::seccomp::image_digest(SHIPPED_UHELLO);
+    let d = azos_caps::seccomp::image_digest(SHIPPED_UHELLO);
     assert!(
-        azos_sched::seccomp::image_for_digest(&d).is_some(),
+        azos_caps::seccomp::image_for_digest(&d).is_some(),
         "$AZOS_OUT/build/uhello.elf (sha256 {:02x}{:02x}{:02x}{:02x}..) is in no row of $AZOS_OUT/build/image_hashes.rs: \
          the two were compiled from different `make` runs ($AZOS_OUT/build/ was rewritten while this crate \
          compiled, or the table was made from a configuration that does not enable uhello). Run \

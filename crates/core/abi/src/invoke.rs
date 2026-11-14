@@ -54,7 +54,7 @@ pub const INVOKE_REG_WORDS: usize = 4;
 //
 // So an op read out of a source file says which kind it belongs to (the call
 // refuses a handle of another kind) and which class a profile must list for it,
-// with no table to keep in step: `azos_sched::seccomp` grants classes, and
+// with no table to keep in step: `azos_caps::seccomp` grants classes, and
 // `tests/host/seccomp-tests` derives the classes a program's wrappers need from
 // the op names they use.
 
@@ -172,7 +172,7 @@ pub const DOMAIN_CREATE_ENDPOINT: u16 = op(CapKind::Domain, CLASS_CTL, 5);
 /// or `SUBREAPER_CLEAR`. Returns the mark.
 pub const DOMAIN_SUBREAPER: u16 = op(CapKind::Domain, CLASS_ADMIN, 7);
 /// Confine the caller to a role profile, one way: `w0` the profile id
-/// (`azos_sched::seccomp::PROFILE_*`). 0, or a negative code (already
+/// (`azos_caps::seccomp::PROFILE_*`). 0, or a negative code (already
 /// confined, unknown profile).
 pub const DOMAIN_SET_FILTER: u16 = op(CapKind::Domain, CLASS_ADMIN, 8);
 
@@ -620,7 +620,7 @@ pub const NODE_TRUNCATEAT: u16 = op(CapKind::Node, CLASS_FS_MUTATE, 23);
 /// The `ty::FILE` resource of the directory on `/`, the task's root
 /// `Cap<Dir>`: what `SYS_CAP_INFO` looks up to find it. The kernel interns the
 /// tree on `/` first, so the value never depends on the order the topology
-/// names the others in (`azos_ipc::file_cap::ROOT_TREE_RESOURCE` asserts it).
+/// names the others in (`azos_caps::file_cap::ROOT_TREE_RESOURCE` asserts it).
 pub const ROOT_DIR_RESOURCE: u32 = 0x4000_0000;
 
 // ── Device: an interrupt line, a device or a port range the caller holds ────
@@ -728,7 +728,7 @@ pub const QUEUE_NICQ_DETACH: u16 = op(CapKind::Queue, CLASS_DRIVER, 5);
 
 // ── Endpoint: an endpoint the caller holds ──────────────────────────────────
 
-/// The most caveats [`ENDPOINT_DERIVE`] adds (`azos_ipc::cap::CAVEATS_MAX`).
+/// The most caveats [`ENDPOINT_DERIVE`] adds (`azos_caps::cap::CAVEATS_MAX`).
 pub const ENDPOINT_DERIVE_CAVEATS_MAX: usize = 4;
 
 /// Derive a narrowed, badged copy of the unbadged endpoint capability, with
@@ -742,7 +742,7 @@ pub const ENDPOINT_DERIVE_CAVEATS_MAX: usize = 4;
 /// [`ENDPOINT_DERIVE_CAVEATS_MAX`]) and the badge (bits 32..64, non-zero);
 /// `w1` an expiry (absolute ns on the MONO clock, 0 none; the earlier of it
 /// and the source's is kept); `w2` the kinds of the caveats, one per byte
-/// (`azos_ipc::cap::caveat`); `w3..w6` their arguments. A word or a byte
+/// (`azos_caps::cap::caveat`); `w3..w6` their arguments. A word or a byte
 /// past the caveats that is not 0 is `Invalid`, a kind the kernel does not
 /// know `CapPerms`. The caveats follow the source's, so the copy is never
 /// less restricted than the capability it came from; a kind the resolve does

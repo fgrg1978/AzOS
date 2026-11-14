@@ -15,7 +15,7 @@
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::invoke::CLASS_CTL;
-use azos_ipc::cap::{targets, Cap, CapError};
+use azos_caps::cap::{targets, Cap, CapError};
 use azos_ipc::fastcall::{self, Delegated};
 
 use crate::invoke::{class_op, errno_cap};
@@ -33,7 +33,7 @@ pub(crate) fn mint(me: u32, thread: u32) -> Option<CapHandle> {
     } else {
         CapPerms::WRITE
     };
-    azos_ipc::cap_store::grant::<targets::Thread>(me, perms, thread).map(|c| c.raw())
+    azos_caps::cap_store::grant::<targets::Thread>(me, perms, thread).map(|c| c.raw())
 }
 
 /// `thread` is a live thread of `me`'s process that is not ending.
@@ -64,7 +64,7 @@ pub(crate) fn resolve(tid: u32, raw: u64) -> Result<u32, i64> {
         return Err(Status::CapStale.to_syscall_ret());
     };
     let cap: Cap<targets::Thread> = Cap::from_raw(CapHandle::from_raw(raw));
-    let r = azos_ipc::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::WRITE, class_op(ty::THREAD, CLASS_CTL)))
+    let r = azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::WRITE, class_op(ty::THREAD, CLASS_CTL)))
         .unwrap_or(Err(CapError::Stale));
     let e = match r {
         Ok(thread) if of_my_process(tid, thread) => return Ok(thread),
@@ -82,7 +82,7 @@ pub(crate) fn close(raw: CapHandle) -> i64 {
         return 0;
     }
     let tid = azos_sched::current_task_tid();
-    if azos_ipc::cap_store::close(tid, raw, ty::THREAD).is_some() {
+    if azos_caps::cap_store::close(tid, raw, ty::THREAD).is_some() {
         return 0;
     }
     crate::handlers::note_typed_denial_for(tid, ty::THREAD, CapError::Stale);
@@ -91,7 +91,7 @@ pub(crate) fn close(raw: CapHandle) -> i64 {
 
 /// Take back a handle [`mint`] made for a thread that was then not started.
 pub(crate) fn unmint(me: u32, raw: CapHandle) {
-    let _ = azos_ipc::cap_store::close(me, raw, ty::THREAD);
+    let _ = azos_caps::cap_store::close(me, raw, ty::THREAD);
 }
 
 /// `SYS_IPC_REPLY_DELEGATE` — `a0` = call handle, `a1` = a Thread handle of

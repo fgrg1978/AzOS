@@ -21,9 +21,9 @@ use azos_abi::syscall_nr::{
     PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER,
 };
 use azos_arch_api::PagePerms;
-use azos_ipc::cap::objref::PORT;
-use azos_ipc::cap::targets::{Endpoint, Irq, Port, Shm};
-use azos_ipc::cap::{Cap, CapTarget};
+use azos_caps::cap::objref::PORT;
+use azos_caps::cap::targets::{Endpoint, Irq, Port, Shm};
+use azos_caps::cap::{Cap, CapTarget};
 use azos_ipc::port::PortEvent;
 use azos_sched::WaitReason;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -66,7 +66,7 @@ impl Drop for Scene {
     fn drop(&mut self) {
         azos_sched::shim_after_shm_map(Box::new(|| {}));
         azos_sched::shim_at_mm_lock(Box::new(|| {}));
-        azos_ipc::cap::degraded_set(false);
+        azos_caps::cap::degraded_set(false);
         azos_sched::shim_set_block_hook(None);
         let _ = azos_sched::shim_take_blocks();
         azos_sched::set_current_user_pt(0);
@@ -76,7 +76,7 @@ impl Drop for Scene {
             azos_ipc::irq_bind::irq_unbind_all(&azos_irq::fake::FakeChip::NEW, t);
             azos_ipc::port::port_release_all(t);
             azos_ipc::memobj::memobj_release_all(t);
-            azos_ipc::cap_store::reset(t);
+            azos_caps::cap_store::reset(t);
         }
     }
 }
@@ -85,7 +85,7 @@ impl Drop for Scene {
 /// page table with `BUF` mapped user-RW. Returns the page-table root.
 fn ring3(tid: u32, slot: usize) -> usize {
     ipc_task_pool::shim_bind(tid, slot);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     let phys = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_mm::vmm::map(pt, BUF, phys, PagePerms::USER_RW).expect("map");
@@ -111,13 +111,13 @@ fn kind_of(h: u64) -> Option<CapType> {
 
 /// The packed reference `tid`'s capability `h` stores.
 fn resource_of<T: CapTarget>(tid: u32, h: u64) -> u32 {
-    azos_ipc::cap_store::get(tid, Cap::<T>::from_raw(CapHandle::from_raw(h as u32)), CapPerms::NONE)
+    azos_caps::cap_store::get(tid, Cap::<T>::from_raw(CapHandle::from_raw(h as u32)), CapPerms::NONE)
         .expect("a live capability")
 }
 
 /// Grant `tid` a `Cap<T>` on `resource` straight into its table.
 fn held<T: CapTarget>(tid: u32, perms: CapPerms, resource: u32) -> u64 {
-    azos_ipc::cap_store::grant::<T>(tid, perms, resource)
+    azos_caps::cap_store::grant::<T>(tid, perms, resource)
         .expect("cap table full")
         .raw()
         .as_raw() as u64
@@ -162,11 +162,11 @@ fn a_typed_map_follows_the_region_and_the_release_unmaps_first() {
     let pt = ring3(a, SLOT_A);
 
     let rw = handle(sys_shm_create_typed(1, 1));
-    let before = azos_ipc::cap_store::occupied(a);
+    let before = azos_caps::cap_store::occupied(a);
     let va = sys_shm_map_typed(rw, 0);
     assert!(va > 0, "map returned {va}");
     let va = va as usize;
-    assert_eq!(azos_ipc::cap_store::occupied(a), before, "the map minted nothing");
+    assert_eq!(azos_caps::cap_store::occupied(a), before, "the map minted nothing");
     assert!(azos_mm::vmm::translate_user(pt, va, true).is_some(), "a writable region maps writable");
     put(va, b"shared");
     assert_eq!(sys_shm_map_typed(rw, 0), errno(Status::Busy), "one mapping per task and region");
@@ -217,7 +217,7 @@ fn a_release_unmaps_a_region_with_one_shootdown_per_batch() {
     SHOOTDOWN_WATCH_ROOT.store(pt, Ordering::SeqCst);
     let (unmapped, batches) = {
         // The unmap alone: what 535 runs before it drops the references.
-        let mapping = azos_ipc::cap_store::with_table(a, |table| {
+        let mapping = azos_caps::cap_store::with_table(a, |table| {
             let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(h as u32));
             let r = table.get(cap, CapPerms::READ).ok()?;
             azos_ipc::memobj::memobj_take_mapping_ref(a, r).ok().flatten()
@@ -315,11 +315,11 @@ fn a_typed_map_asks_write_only_for_a_writable_region() {
     assert_eq!(sys_shm_map_typed(chan, 0), errno(Status::CapKind), "a handle of another kind");
     become_task(b, pt_b);
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(sys_shm_map_typed(rw_full, 0), errno(Status::Again), "a writable mapping is contained");
     let va = sys_shm_map_typed(ro_read, 0);
     assert!(va > 0, "a read-only mapping is not contained: {va}");
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     let va = sys_shm_map_typed(rw_full, 0);
     assert!(va > 0, "map returned {va}");
 
@@ -333,8 +333,8 @@ fn a_typed_map_asks_write_only_for_a_writable_region() {
     assert_eq!(sys_shm_release_typed(rw), 0, "the creator's release frees the region");
     let rw2 = handle(sys_shm_create_typed(1, 1));
     assert_eq!(
-        azos_ipc::cap::objref::SHM.idx(resource_of::<Shm>(a, rw2)),
-        azos_ipc::cap::objref::SHM.idx(r_rw),
+        azos_caps::cap::objref::SHM.idx(resource_of::<Shm>(a, rw2)),
+        azos_caps::cap::objref::SHM.idx(r_rw),
         "precondition: the index was reused"
     );
     become_task(b, pt_b);
@@ -360,13 +360,13 @@ fn shm_refs(idx: u32) -> Option<u32> {
 /// (`memobj_release_ref`): the first round reads `Some(1)` after its release.
 #[test]
 fn a_typed_release_gives_back_every_reference_the_task_holds() {
-    use azos_ipc::cap::objref::SHM;
+    use azos_caps::cap::objref::SHM;
     use azos_ipc::memobj::MAX_MEMOBJS;
     let _g = serial();
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
     let pt = ring3(a, SLOT_A);
-    let occupied = azos_ipc::cap_store::occupied(a);
+    let occupied = azos_caps::cap_store::occupied(a);
     let rounds = MAX_MEMOBJS + 2;
 
     for i in 0..rounds {
@@ -396,7 +396,7 @@ fn a_typed_release_gives_back_every_reference_the_task_holds() {
         assert!(h > 0, "create, release: round {i}'s create answered {h}");
         assert_eq!(sys_shm_release_typed(h as u64), 0, "round {i}: the release");
     }
-    assert_eq!(azos_ipc::cap_store::occupied(a), occupied, "every release revoked its capability");
+    assert_eq!(azos_caps::cap_store::occupied(a), occupied, "every release revoked its capability");
 }
 
 /// **One task's release leaves another task's references, capability and
@@ -412,7 +412,7 @@ fn a_typed_release_gives_back_every_reference_the_task_holds() {
 /// release reads `None`.
 #[test]
 fn another_tasks_references_keep_the_region_live_through_a_release() {
-    use azos_ipc::cap::objref::SHM;
+    use azos_caps::cap::objref::SHM;
     use azos_ipc::memobj::memobj_ref;
     use azos_mm::vmm::translate_user;
     let _g = serial();
@@ -534,7 +534,7 @@ fn a_shared_mapping_is_placed_in_the_mmap_area_and_never_made_executable() {
 /// stays mapped and the record stays.
 #[test]
 fn a_map_that_fails_part_way_leaves_nothing_behind() {
-    use azos_ipc::cap::objref::SHM;
+    use azos_caps::cap::objref::SHM;
     use azos_mm::vmm::translate_user;
     let _g = serial();
     let a = fresh_tid();
@@ -696,9 +696,9 @@ fn an_irq_bind_refuses_in_its_documented_order() {
     assert_eq!(irq_ack_op(irq), errno(Status::NotFound), "nobody binds the line yet");
     assert_eq!(azos_ipc::irq_bind::irq_bindings_of(IRQ), 0, "a refused bind stored a binding");
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(irq_bind_op(irq, port, 1, any), errno(Status::Again), "a bind is contained");
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     // With `IRQ_THREADED` the explicit CPU is the one the reservation runs on.
     ipc_sched_shim::rt::set_reservation_cpu(2);
     assert_eq!(irq_bind_op(irq, port, 1, 2), 2, "an explicit CPU is the one it goes to");
@@ -712,9 +712,9 @@ fn an_irq_bind_refuses_in_its_documented_order() {
     assert_eq!(irq_unbind_op(irq_b, port_b), errno(Status::NotFound), "a remove takes only the caller's binding");
     assert_eq!(azos_ipc::irq_bind::irq_bindings_of(IRQ), 1);
     become_task(a, pt_a);
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(irq_ack_op(irq), 0, "an ACK is not contained");
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(irq_unbind_op(irq, port), 0, "the remove");
     assert_eq!(azos_ipc::irq_bind::irq_bindings_of(IRQ), 0, "the line is bound no more");
     assert_eq!(sys_port_poll_typed(port, BUF as u64), 16, "the remove told the port");
@@ -820,9 +820,9 @@ fn a_typed_bind_refuses_in_its_documented_order() {
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, u64::MAX, 1, 0), 0, "a timer needs no capability");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER | 0x200, 0, 1, 0), errno(Status::Invalid), "an unknown flag");
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, u64::MAX, 1, 0), errno(Status::Again), "a bind is contained");
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, u64::MAX, 1, 0), 0);
 }
 
@@ -893,7 +893,7 @@ fn a_pressure_bind_stores_the_port_on_the_callers_domain() {
 /// hook and the slot.
 #[test]
 fn a_domain_bind_reports_the_domains_end_once_and_follows_its_handle() {
-    use azos_ipc::cap::targets::Domain as DomainCap;
+    use azos_caps::cap::targets::Domain as DomainCap;
     use azos_sched::domain;
     use azos_ipc::port::port_poll_ref;
     static HOOK: std::sync::Once = std::sync::Once::new();
@@ -1031,11 +1031,11 @@ fn a_typed_wait_checks_capability_and_out_pointer_before_it_dequeues() {
     assert_eq!(sys_port_poll_typed(port, BUF as u64), 16, "the refused wait left the event queued");
     assert_eq!(key_at_buf(), 0x33);
 
-    azos_ipc::cap::degraded_set(true);
+    azos_caps::cap::degraded_set(true);
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x44)), Ok(()));
     assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), 16, "a wait while contained");
     assert_eq!(key_at_buf(), 0x44);
-    azos_ipc::cap::degraded_set(false);
+    azos_caps::cap::degraded_set(false);
 
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x55)), Ok(()));
     azos_sched::set_current_user_pt(0);
@@ -1172,9 +1172,9 @@ fn code_at_buf() -> u16 {
 /// `port_source_gone`: the gone polls read `Again`.
 #[test]
 fn an_endpoint_bound_to_a_port_reports_no_senders_and_its_destruction() {
-    use azos_ipc::cap::targets::Endpoint;
+    use azos_caps::cap::targets::Endpoint;
     let _g = serial();
-    azos_ipc::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
+    azos_caps::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
     let (a, b) = (fresh_tid(), fresh_tid());
     let _s = Scene::new(&[a, b]);
     let pt_b = ring3(b, SLOT_B);
@@ -1182,7 +1182,7 @@ fn an_endpoint_bound_to_a_port_reports_no_senders_and_its_destruction() {
     let ep = handle(sys_endpoint_create_typed());
     let r = resource_of::<Endpoint>(a, ep);
     assert_eq!(azos_ipc::endpoint::senders_of(r), Some(0), "the server's RW is not a sender");
-    let send = azos_ipc::cap_store::grant::<Endpoint>(b, CapPerms::WRITE, r).expect("client cap");
+    let send = azos_caps::cap_store::grant::<Endpoint>(b, CapPerms::WRITE, r).expect("client cap");
     let b_read = held::<Endpoint>(b, CapPerms::READ, r);
     assert_eq!(azos_ipc::endpoint::senders_of(r), Some(1));
 
@@ -1195,7 +1195,7 @@ fn an_endpoint_bound_to_a_port_reports_no_senders_and_its_destruction() {
     let port_b = handle(sys_port_create_typed());
     assert_eq!(sys_port_bind_typed(port_b, PORT_SRC_ENDPOINT, b_read, 1, 0), errno(Status::Refused));
 
-    azos_ipc::cap_store::revoke(b, send);
+    azos_caps::cap_store::revoke(b, send);
     become_task(a, pt_a);
     assert_eq!(sys_port_poll_typed(port, BUF as u64), 16, "the last sender went");
     assert_eq!(event_at_buf(), (0xE1, 5, ep as u32));
@@ -1452,12 +1452,12 @@ fn a_moved_capability_takes_the_senders_mapping_with_it() {
         azos_mm::vmm::unmap_user_range_keep(root, va, end);
     }
     azos_ipc::memobj::set_unmap_hook(unmap);
-    azos_ipc::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
+    azos_caps::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
     struct Unhook;
     impl Drop for Unhook {
         fn drop(&mut self) {
             azos_ipc::memobj::__clear_hooks_for_tests();
-            azos_ipc::cap_store::__clear_move_hook_for_tests();
+            azos_caps::cap_store::__clear_move_hook_for_tests();
         }
     }
     let _u = Unhook;
@@ -1467,11 +1467,11 @@ fn a_moved_capability_takes_the_senders_mapping_with_it() {
     let va = sys_shm_map_typed(cap, 0) as usize;
     assert!(translate_user(pt_a, va, false).is_some(), "mapped");
     let r = resource_of::<Shm>(a, cap);
-    let x = azos_ipc::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), false);
+    let x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), false);
     let mut out = [CapHandle::from_raw(0); 1];
-    azos_ipc::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
+    azos_caps::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
     assert!(translate_user(pt_a, va, false).is_none(), "MOVE left the sender's mapping");
-    assert_eq!(azos_ipc::memobj::memobj_owner(azos_ipc::cap::objref::SHM.idx(r)), Some(azos_ipc::cap_store::domain_key_of(b)), "the receiver's Domain owns it");
+    assert_eq!(azos_ipc::memobj::memobj_owner(azos_caps::cap::objref::SHM.idx(r)), Some(azos_caps::cap_store::domain_key_of(b)), "the receiver's Domain owns it");
     assert!(azos_ipc::memobj::memobj_has_mapping_ref(a, r) == Ok(false));
     // The sender's record is stale; its next shm call, `mmap` or `munmap` drops it.
     become_task(a, pt_a);
@@ -1501,12 +1501,12 @@ fn every_record_of_a_moved_mapping_is_dropped_by_the_senders_next_look() {
         azos_mm::vmm::unmap_user_range_keep(root, va, end);
     }
     azos_ipc::memobj::set_unmap_hook(unmap);
-    azos_ipc::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
+    azos_caps::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
     struct Unhook;
     impl Drop for Unhook {
         fn drop(&mut self) {
             azos_ipc::memobj::__clear_hooks_for_tests();
-            azos_ipc::cap_store::__clear_move_hook_for_tests();
+            azos_caps::cap_store::__clear_move_hook_for_tests();
         }
     }
     let _u = Unhook;
@@ -1523,9 +1523,9 @@ fn every_record_of_a_moved_mapping_is_dropped_by_the_senders_next_look() {
         caps.push(cap);
     }
     for cap in caps {
-        let x = azos_ipc::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), false);
+        let x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), false);
         let mut out = [CapHandle::from_raw(0); 1];
-        azos_ipc::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
+        azos_caps::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
     }
     assert_eq!(azos_mm::pager::shim_mappings(space), moves, "every record is stale");
     crate::ipc_handlers::reap_stale_mappings();
@@ -1559,19 +1559,19 @@ fn a_share_survives_the_sharers_close_and_dies_with_an_explicit_revoke() {
         azos_mm::vmm::unmap_user_range_keep(root, va, end);
     }
     azos_ipc::memobj::set_unmap_hook(unmap);
-    azos_ipc::cap_store::set_swept_hook(azos_ipc::memobj::memobj_warrant_swept);
+    azos_caps::cap_store::set_swept_hook(azos_ipc::memobj::memobj_warrant_swept);
     struct Unhook;
     impl Drop for Unhook {
         fn drop(&mut self) {
             azos_ipc::memobj::__clear_hooks_for_tests();
-            azos_ipc::cap_store::__clear_swept_hook_for_tests();
+            azos_caps::cap_store::__clear_swept_hook_for_tests();
         }
     }
     let _u = Unhook;
     let share = |cap: u64| -> u64 {
-        let x = azos_ipc::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), true);
+        let x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), true);
         let mut out = [CapHandle::from_raw(0); 1];
-        azos_ipc::cap_store::move_caps(a, b, &[x], true, &mut out).expect("DUP share");
+        azos_caps::cap_store::move_caps(a, b, &[x], true, &mut out).expect("DUP share");
         out[0].0 as u64
     };
 
@@ -1586,7 +1586,7 @@ fn a_share_survives_the_sharers_close_and_dies_with_an_explicit_revoke() {
     assert_eq!(sys_shm_release_typed(cap), 0, "A closes its capability (SYS_CAP_CLOSE's shm arm)");
     become_task(b, pt_b);
     assert!(translate_user(pt_b, bva, false).is_some(), "B's mapping survived A's close");
-    assert!(azos_ipc::cap_store::get(b, azos_ipc::cap::Cap::<Shm>::from_raw(CapHandle::from_raw(shared as u32)),
+    assert!(azos_caps::cap_store::get(b, azos_caps::cap::Cap::<Shm>::from_raw(CapHandle::from_raw(shared as u32)),
         CapPerms::READ).is_ok(), "and B's capability resolves");
 
     // 2. A revokes what it derived: B loses the object and its mapping.
@@ -1597,7 +1597,7 @@ fn a_share_survives_the_sharers_close_and_dies_with_an_explicit_revoke() {
     let bva = sys_shm_map_typed(shared, 0) as usize;
     assert!(translate_user(pt_b, bva, false).is_some());
     become_task(a, pt_a);
-    assert!(azos_ipc::cap_store::revoke_derived(a, CapHandle::from_raw(cap as u32)).is_ok(), "A revokes what it derived (SYS_CAP_REVOKE)");
+    assert!(azos_caps::cap_store::revoke_derived(a, CapHandle::from_raw(cap as u32)).is_ok(), "A revokes what it derived (SYS_CAP_REVOKE)");
     become_task(b, pt_b);
     assert!(translate_user(pt_b, bva, false).is_none(), "B's mapping went with the revoked share");
     assert_eq!(sys_shm_map_typed(shared, 0), errno(Status::CapStale), "and its capability is stale");
@@ -2025,14 +2025,14 @@ impl MoveHooks {
         }
         azos_ipc::memobj::set_unmap_hook(unmap);
         azos_ipc::memobj::set_take_hooks(take_clear, take_shoot);
-        azos_ipc::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
+        azos_caps::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
         MoveHooks
     }
 }
 impl Drop for MoveHooks {
     fn drop(&mut self) {
         azos_ipc::memobj::__clear_hooks_for_tests();
-        azos_ipc::cap_store::__clear_move_hook_for_tests();
+        azos_caps::cap_store::__clear_move_hook_for_tests();
     }
 }
 
@@ -2062,9 +2062,9 @@ fn a_moved_mappings_address_comes_back_to_its_sender() {
             first = va;
         }
         assert_eq!(va, first, "cycle {cycle}: the moved mapping's address did not come back");
-        let x = azos_ipc::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), false);
+        let x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), false);
         let mut out = [CapHandle::from_raw(0); 1];
-        azos_ipc::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
+        azos_caps::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
     }
 }
 

@@ -27,7 +27,7 @@ const SCRATCH: usize = 0x0077_0000;
 fn kernel_file_ops() -> BTreeSet<u16> {
     let tid = 0x7c40_0001;
     ipc_task_pool::shim_bind(tid, 62);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::set_current_user_pt(pt);
     azos_sched::set_current_task_tid(tid);
@@ -141,8 +141,8 @@ fn readdir_answers_its_entry_in_the_reply_registers() {
     let _u = Uninstall;
     let tid = 0x7c40_0002;
     ipc_task_pool::shim_bind(tid, 62);
-    azos_ipc::cap_store::reset(tid);
-    azos_ipc::file_cap::reset_for_tests();
+    azos_caps::cap_store::reset(tid);
+    azos_caps::file_cap::reset_for_tests();
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::set_current_user_pt(pt);
     azos_sched::set_current_task_tid(tid);
@@ -150,7 +150,7 @@ fn readdir_answers_its_entry_in_the_reply_registers() {
     azos_mm::vmm::map(pt, SCRATCH, page, PagePerms::USER_RW).expect("map");
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
     crate::file_ops::set_file_ops(&LISTING);
-    let d = azos_ipc::file_cap::file_tree_grant_cap(tid, "/tmp", azos_abi::cap::CapPerms::READ)
+    let d = azos_caps::file_cap::file_tree_grant_cap(tid, "/tmp", azos_abi::cap::CapPerms::READ)
         .expect("tree grant")
         .raw()
         .as_raw() as u64;

@@ -393,7 +393,7 @@ pub(super) fn backend_for_path(path: &[u8]) -> Option<(&'static dyn FileSystem, 
 
 /// Where the mount `mp` ends in `path`, `None` when `path` is not under it.
 /// Compared component by component with empty ones skipped, as the tree
-/// check does (`azos_ipc::file_cap`): `//tmp/x` is under `/tmp`, `/tmpx` is
+/// check does (`azos_caps::file_cap`): `//tmp/x` is under `/tmp`, `/tmpx` is
 /// not. `/` is under no component, so it ends at 0 for any absolute path.
 fn mount_end(path: &[u8], mp: &[u8]) -> Option<usize> {
     if path.first() != Some(&b'/') { return None; }

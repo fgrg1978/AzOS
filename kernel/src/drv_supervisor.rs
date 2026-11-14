@@ -657,7 +657,7 @@ fn swap(slot: usize) {
         give_up("the successor holds a memory object the old server holds", new);
         return;
     }
-    azos_ipc::cap_store::reset(new);
+    azos_caps::cap_store::reset(new);
     if !azos_sched::task_adopt_domain(new, old) {
         give_up("the successor could not join the old server's domain", new);
         return;

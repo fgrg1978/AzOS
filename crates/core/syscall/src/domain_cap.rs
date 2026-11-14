@@ -23,7 +23,7 @@ use azos_abi::invoke::{
     CLASS_ADMIN, CLASS_CTL, DOMAIN_INFO, DOMAIN_WAIT, DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_NARROW, DOMAIN_NARROW_NO_ENDPOINTS,
     DOMAIN_NARROW_NO_PORTS,
 };
-use azos_ipc::cap::{targets, Cap, CapError};
+use azos_caps::cap::{targets, Cap, CapError};
 use azos_sched::domain::{self, Key};
 
 use crate::invoke::{class_op, errno_cap, Call};
@@ -42,14 +42,14 @@ pub(crate) fn mint(me: u32, child: u32) -> Option<CapHandle> {
     if !cfg!(feature = "spawn-mint-unclaimed-canary") {
         let _ = domain::claim_handle(key);
     }
-    azos_ipc::cap_store::grant::<targets::Domain>(me, CapPerms::RW, key).map(|c| c.raw())
+    azos_caps::cap_store::grant::<targets::Domain>(me, CapPerms::RW, key).map(|c| c.raw())
 }
 
 /// The Domain the handle `raw` names in `tid`'s table, with `need` rights, for
 /// the op `op`. The refusal is the errno, recorded as a typed denial.
 pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key, i64> {
     let cap: Cap<targets::Domain> = Cap::from_raw(CapHandle::from_raw(raw));
-    let r = azos_ipc::cap_store::read_table(tid, |t| t.get_op(cap, need, op)).unwrap_or(Err(CapError::Stale));
+    let r = azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, need, op)).unwrap_or(Err(CapError::Stale));
     // Canary `domain-cap-no-gen-check-canary`: the handle names its slot, whoever holds it now.
     #[cfg(feature = "domain-cap-no-gen-check-canary")]
     let r = r.map(|key| domain::key_at(domain::index(key)));
@@ -71,7 +71,7 @@ fn resolve_end(tid: u32, raw: u64, need: CapPerms, op: u16) -> Result<Key, i64> 
     let r = match u32::try_from(raw) {
         Ok(raw) => {
             let cap: Cap<targets::Domain> = Cap::from_raw(CapHandle::from_raw(raw));
-            azos_ipc::cap_store::read_table(tid, |t| t.get_op(cap, need, op)).unwrap_or(Err(CapError::Stale))
+            azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, need, op)).unwrap_or(Err(CapError::Stale))
         }
         Err(_) => Err(CapError::Stale),
     };
@@ -177,7 +177,7 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
         }
         // A child that ended and is not reaped: the handle names its Domain for the wait.
         let Some(key) = azos_sched::exit_note_domain(azos_sched::current_proc_tid(), tid) else { return esrch };
-        return match azos_ipc::cap_store::grant::<targets::Domain>(me, CapPerms::RW, key) {
+        return match azos_caps::cap_store::grant::<targets::Domain>(me, CapPerms::RW, key) {
             Some(h) => i64::from(h.raw().as_raw()),
             None => Status::TableFull.to_syscall_ret(),
         };
@@ -193,7 +193,7 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     if !domain::claim_handle(theirs) && !cfg!(feature = "child-cap-remint-canary") {
         return Status::Denied.to_syscall_ret();
     }
-    match azos_ipc::cap_store::grant::<targets::Domain>(me, CapPerms::RW, theirs) {
+    match azos_caps::cap_store::grant::<targets::Domain>(me, CapPerms::RW, theirs) {
         Some(c) => i64::from(c.raw().as_raw()),
         None => {
             domain::unclaim_handle(theirs);
@@ -249,7 +249,7 @@ pub fn sys_stop(handle: u64, how: u64, reason: u64, flags: u64, a4: u64) -> i64 
 /// stopping), and a handle to a Domain that has ended is closed like any other.
 pub(crate) fn close(raw: CapHandle) -> i64 {
     let tid = azos_sched::current_task_tid();
-    if azos_ipc::cap_store::close(tid, raw, ty::DOMAIN).is_some() {
+    if azos_caps::cap_store::close(tid, raw, ty::DOMAIN).is_some() {
         return 0;
     }
     crate::handlers::note_typed_denial_for(tid, ty::DOMAIN, CapError::Stale);

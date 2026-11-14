@@ -66,7 +66,7 @@ pub(crate) fn device_op(c: &mut crate::invoke::Call) -> i64 {
     use azos_abi::cap::{ty, CapHandle, CapPerms};
     use azos_abi::error::Status;
     use azos_abi::invoke::{CLASS_CTL, DEVICE_DMA_MAP, DEVICE_DMA_UNMAP, DMA_BIDIRECTIONAL, DMA_FROM_DEVICE, DMA_TO_DEVICE};
-    use azos_ipc::cap::{targets, Cap, CapError};
+    use azos_caps::cap::{targets, Cap, CapError};
     use azos_ipc::dma_bind::{self, DmaBindError, Direction};
     enum Refusal {
         Device(CapError),
@@ -92,7 +92,7 @@ pub(crate) fn device_op(c: &mut crate::invoke::Call) -> i64 {
     let op = c.op;
     // A map gives a device a way to write memory: containment refuses it. The
     // unmap takes one back and stays live.
-    let resolved = azos_ipc::cap_store::with_table(c.tid, |t| {
+    let resolved = azos_caps::cap_store::with_table(c.tid, |t| {
         let d = if map { t.get_op(dev, CapPerms::WRITE, op) } else { t.get_op_uncontained(dev, CapPerms::WRITE, op) };
         let d = d.map_err(Refusal::Device)?;
         let o = t

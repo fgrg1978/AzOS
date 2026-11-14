@@ -133,13 +133,13 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_actuation",
+ "azos_caps",
  "azos_common",
  "azos_degrade_policy",
  "azos_drv_actuator",
  "azos_drv_base",
  "azos_drv_gpio",
  "azos_drv_sys",
- "azos_ipc",
  "azos_limits",
  "azos_rings",
  "azos_robot_sensors",
@@ -152,6 +152,7 @@ dependencies = [
 name = "azos_bench"
 version = "0.1.0"
 dependencies = [
+ "azos_caps",
  "azos_crypto",
  "azos_drv_sys",
  "azos_fs",
@@ -197,6 +198,23 @@ version = "0.1.0"
 dependencies = [
  "azos_arch",
  "azos_drv_sys",
+]
+
+[[package]]
+name = "azos_caps"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_common",
+ "azos_crypto",
+ "azos_decision",
+ "azos_devif",
+ "azos_drv_sys",
+ "azos_limits",
+ "azos_mm",
+ "azos_sched",
+ "azos_sync",
+ "wcet-macro",
 ]
 
 [[package]]
@@ -262,6 +280,7 @@ dependencies = [
  "azos_arch",
  "azos_buzzer",
  "azos_cam_ring",
+ "azos_caps",
  "azos_common",
  "azos_config",
  "azos_decision",
@@ -700,6 +719,7 @@ dependencies = [
  "azos_arch",
  "azos_arch_api",
  "azos_bytepipe",
+ "azos_caps",
  "azos_chaos",
  "azos_common",
  "azos_decision",
@@ -744,6 +764,7 @@ dependencies = [
  "azos_bytepipe",
  "azos_cam_ring",
  "azos_camera",
+ "azos_caps",
  "azos_chaos",
  "azos_common",
  "azos_config",
@@ -1009,6 +1030,7 @@ dependencies = [
  "azos_abi",
  "azos_actuation",
  "azos_arch",
+ "azos_caps",
  "azos_common",
  "azos_config",
  "azos_decision",
@@ -1087,6 +1109,7 @@ dependencies = [
  "azos_arch",
  "azos_baro",
  "azos_behavior",
+ "azos_caps",
  "azos_channel",
  "azos_common",
  "azos_config",
@@ -1101,7 +1124,6 @@ dependencies = [
  "azos_flight",
  "azos_gps",
  "azos_imu",
- "azos_ipc",
  "azos_limits",
  "azos_nav",
  "azos_percpu",
@@ -1199,6 +1221,7 @@ dependencies = [
  "azos_arch_api",
  "azos_bytepipe",
  "azos_cam_ring",
+ "azos_caps",
  "azos_common",
  "azos_config",
  "azos_crypto",

@@ -283,11 +283,6 @@ subreaper-mark-canary = []
 # Canary: the exit notice taken by a Domain's key is any notice of the parent
 # (`exit_note::take_of_domain`). sched-wake-tests' row goes red. Never in a real build.
 exit-note-any-domain-canary = []
-# Translation granule (kernel features `page-16k` / `page-64k`). Selects the
-# matching aarch64 image-hash table (`$AZOS_OUT/build/image_hashes_aarch64_16k.rs`, ...):
-# a user image linked for one granule does not load under another.
-page-16k = ["azos_arch_api/page-16k"]
-page-64k = ["azos_arch_api/page-64k"]
 # Kconfig LOCKED_HUGE_LEAVES canary: map a locked row's region with page
 # leaves instead of 2 MiB leaves, so the exec-time walk must say so. Never in a
 # real build.
@@ -300,7 +295,6 @@ mem-locked-canary = []
 # maps the default, so `MLSRV.ELF` and `ps` die on a write fault below their
 # stack and the gate rows that run them must fail. Never in a real build.
 user-stack-request-canary = []
-board-image = []
 # Minimal boot for vsbench: `idle` and `autorun` only. See task_create_affinity.
 bench-minimal = []
 # Gate canary: `block_current` does not move the timer
@@ -418,8 +412,6 @@ sched-reap-event = []
 [dependencies]
 azos_percpu = { workspace = true }
 azos_sched_core = { workspace = true }
-# `seccomp.rs` derives its syscall numbers from here instead of restating
-# them; `abi` has zero dependencies so this closes no cycle.
 azos_abi          = { workspace = true }
 azos_devif        = { workspace = true }
 azos_mm = { workspace = true }
@@ -445,8 +437,8 @@ azos_drv_sys  = { workspace = true }
 azos_irq = { workspace = true }
 # `smp.rs`: whether hotplug returns a CPU's lines to it (`[sched] irq_return`).
 azos_topology = { workspace = true }
-# `seccomp.rs` hashes each image at exec with the one SHA-256 the kernel links.
-# Core to core: `crypto` depends on no azos_* crate, so this closes no cycle.
+# The image hash at exec and the PAC keys' entropy. Core to core: `crypto`
+# depends on no azos_* crate, so this closes no cycle.
 azos_crypto = { workspace = true }
 # Seams (`Placement`) and, with `energy`, the utilisation tracker.
 # Pure no_std; depends only on `azos_dtb`, which depends on nothing.

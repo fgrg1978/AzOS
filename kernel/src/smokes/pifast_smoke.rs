@@ -38,7 +38,7 @@ use alloc::vec::Vec;
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY_ACCEPT};
 use azos_drv_sys::kprintln;
 use azos_drv_sys::timebase::{now, TIMER_FREQ};
-use azos_ipc::cap::CapPerms;
+use azos_caps::cap::CapPerms;
 use azos_sched::{task_block_outcome, BlockOutcome, WaitReason};
 use azos_syscall::SyscallOut;
 

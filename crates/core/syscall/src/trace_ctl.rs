@@ -21,7 +21,7 @@ use azos_abi::cap::ty;
 use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::invoke::{LOG_TRACE_GET_MASK, LOG_TRACE_INFO, LOG_TRACE_MAP, LOG_TRACE_REGION_BYTES, LOG_TRACE_SET_MASK};
-use azos_ipc::cap::{targets::Trace, Cap, CapError};
+use azos_caps::cap::{targets::Trace, Cap, CapError};
 
 fn errno_for(e: CapError) -> i64 {
     match e {
@@ -54,7 +54,7 @@ pub fn trace_op(cap_raw: u64, op: u16, arg: u64) -> i64 {
     // whether the tracer is compiled in.
     let cap: Cap<Trace> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_task_tid();
-    if let Err(e) = azos_ipc::cap_store::read_table(tid, |t| t.get_op(cap, perms, op)).unwrap_or(Err(azos_ipc::cap::CapError::Stale)) {
+    if let Err(e) = azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, perms, op)).unwrap_or(Err(azos_caps::cap::CapError::Stale)) {
         if crate::handlers::note_typed_denial_recorded(tid, ty::TRACE, e) {
             azos_drv_sys::kwarn!(
                 "[TRACE] op {:#06x} REFUSED: tid {} (ring 3) lacks Cap<Trace> {} (recorded)",

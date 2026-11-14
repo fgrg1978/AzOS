@@ -77,7 +77,7 @@ use azos_hv::vplic::{Vplic, EXTERNAL_LINE, PLIC_DEFAULT_BASE};
 use azos_hv::vm::{
     InjectError, RamError, RamSeg, Space, StartError, VmState, VmTable, WindowError, MAX_VCPUS, MAX_VMS,
 };
-use azos_ipc::cap::{targets, Cap, CapError, CapTarget};
+use azos_caps::cap::{targets, Cap, CapError, CapTarget};
 use azos_ipc::memobj::{
     memobj_acquire_ref, memobj_describe_ref, memobj_page_phys_ref, memobj_pin_ref, memobj_release_ref,
     memobj_with_span_ref, MemKind, MemPerms, ATTR_NO_KERNEL_MAP, ATTR_SWAPPABLE, ATTR_VOLATILE, MEMOBJ_KERNEL_OWNER,
@@ -271,7 +271,7 @@ const fn vm_of(badge: u32) -> Option<usize> {
 /// pins it), so the use is the `CTL` class.
 fn resolve<T: CapTarget>(who: &Caller, raw: u32, need: CapPerms) -> Result<u32, u32> {
     let cap: Cap<T> = Cap::from_raw(CapHandle::from_raw(raw));
-    match azos_ipc::cap_store::with_table(who.tid, |t| t.get_op(cap, need, class_op(T::TYPE, CLASS_CTL))) {
+    match azos_caps::cap_store::with_table(who.tid, |t| t.get_op(cap, need, class_op(T::TYPE, CLASS_CTL))) {
         Some(Ok(r)) => Ok(r),
         Some(Err(e)) => {
             crate::handlers::note_typed_denial_for(who.tid, T::TYPE, e);

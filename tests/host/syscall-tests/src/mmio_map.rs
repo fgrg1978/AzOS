@@ -74,7 +74,7 @@ fn machine() -> &'static Machine {
 fn ring3() -> usize {
     machine();
     ipc_task_pool::shim_bind(TID, SLOT);
-    azos_ipc::cap_store::reset(TID);
+    azos_caps::cap_store::reset(TID);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::set_current_user_pt(pt);
     azos_sched::set_current_task_tid(TID);
@@ -83,7 +83,7 @@ fn ring3() -> usize {
 
 fn hold(handle: u32, perms: CapPerms) {
     assert!(
-        azos_ipc::cap_store::with_table(TID, |t| t.grant_raw(ty::MMIO, perms, handle))
+        azos_caps::cap_store::with_table(TID, |t| t.grant_raw(ty::MMIO, perms, handle))
             .flatten()
             .is_some(),
         "could not grant mmio {handle:#x}"
@@ -456,7 +456,7 @@ mod dma {
 
     /// The handle of a capability on device `dev` with `perms`.
     fn device(dev: u32, perms: CapPerms) -> u64 {
-        azos_ipc::cap_store::grant::<azos_ipc::cap::targets::Mmio>(TID, perms, dev)
+        azos_caps::cap_store::grant::<azos_caps::cap::targets::Mmio>(TID, perms, dev)
             .expect("cap table full")
             .raw()
             .as_raw() as u64
@@ -466,9 +466,9 @@ mod dma {
     fn object(pages: u64, kind: u64) -> (u64, u32, u32) {
         let h = crate::ipc_handlers::sys_shm_create_typed(pages, 1 | kind << SHM_CREATE_KIND_SHIFT);
         assert!(h > 0, "create: {h}");
-        let r = azos_ipc::cap_store::get(
+        let r = azos_caps::cap_store::get(
             TID,
-            azos_ipc::cap::Cap::<azos_ipc::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle::from_raw(h as u32)),
+            azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle::from_raw(h as u32)),
             CapPerms::NONE,
         )
         .unwrap();
@@ -624,7 +624,7 @@ mod dma {
         let m = machine();
         let dev = device(m.bus, CapPerms::RW);
         let (r, _) = memobj_create_kernel(1, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a kernel region");
-        let h = azos_ipc::cap_store::grant::<azos_ipc::cap::targets::Shm>(TID, CapPerms::RW, r)
+        let h = azos_caps::cap_store::grant::<azos_caps::cap::targets::Shm>(TID, CapPerms::RW, r)
             .expect("cap table full")
             .raw()
             .as_raw() as u64;
@@ -908,7 +908,7 @@ fn the_open_of_ports_a_kernel_driver_took_since_the_grant_is_refused_and_recorde
         h.0
     });
     let range = azos_abi::cap::ioport_range(0x300, 0x20).expect("a range");
-    let handle = azos_ipc::cap_store::grant::<azos_ipc::cap::targets::IoPorts>(TID, CapPerms::RW, range).expect("cap table full").raw();
+    let handle = azos_caps::cap_store::grant::<azos_caps::cap::targets::IoPorts>(TID, CapPerms::RW, range).expect("cap table full").raw();
     let mut call = crate::invoke::Call {
         tid: TID,
         handle: handle.as_raw(),

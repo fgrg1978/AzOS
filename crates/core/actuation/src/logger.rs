@@ -395,7 +395,7 @@ pub const SAFETY_CAP_DENIED_SUPPRESSED: u8 = 0x0B;
 /// this is the record of it.
 ///
 /// Only an image profile in audit mode does that (`ImageProfile::audit` in
-/// `crates/core/sched/src/seccomp.rs`: `CAPTEST.ELF` and `ABITEST.ELF`, the two test
+/// `crates/core/caps/src/seccomp.rs`: `CAPTEST.ELF` and `ABITEST.ELF`, the two test
 /// binaries that probe the kernel with calls it must refuse on its own). Every
 /// other image profile refuses such a call with `-1` and marks it only in the
 /// in-memory trace ring. `action_code` is 0; `detail` is the syscall number,
@@ -413,7 +413,7 @@ pub const SAFETY_SECCOMP_AUDIT: u8 = 0x0C;
 /// An exec was refused because no seccomp image profile is bound to the image.
 ///
 /// Each image profile is bound to the SHA-256 of the exact ELF the build copies
-/// onto the disk image (`crates/core/sched/src/seccomp.rs`), and the table is a
+/// onto the disk image (`crates/core/caps/src/seccomp.rs`), and the table is a
 /// whitelist: every exec path hashes the bytes it is about to load and does not
 /// load an image that matches none, so a replaced binary, one rebuilt after the
 /// kernel, or one nobody profiled does not run. `action_code` names the path:
@@ -2398,7 +2398,7 @@ pub enum EffectCommit {
 //
 // A committed effect record is the device's receipt: the effect gate issues
 // the op only after it. A warrant can be conditioned on one (the `RECEIPT`
-// caveat, `azos_ipc::cap::caveat::receipt`), and the resolve asks here, so the
+// caveat, `azos_caps::cap::caveat::receipt`), and the resolve asks here, so the
 // question "did this device stop in the last 200 ms, and has nothing moved it
 // since" is two loads, not a walk of the queues (which are bounded and
 // flushed, and are no index).
@@ -2424,7 +2424,7 @@ const RECEIPT_SUBJECTS: usize = 32;
 const RECEIPT_KINDS: usize = 2;
 
 /// The age [`receipt_ages`] answers for a kind the device has left no receipt
-/// of (`azos_ipc::cap::NO_RECEIPT`).
+/// of (`azos_caps::cap::NO_RECEIPT`).
 pub const NO_RECEIPT_AGE: u64 = u64::MAX;
 
 /// Time (timebase ticks, at least 1) of the newest receipt of each (device,
@@ -2476,7 +2476,7 @@ fn receipt_ages_at(device: u16, kind: u8, now: u64) -> (u64, u64) {
 /// milliseconds of the newest receipt of that kind and of the newest of its
 /// contrary kind, [`NO_RECEIPT_AGE`] for one it holds none of. This is the
 /// probe the capability resolve evaluates a `RECEIPT` caveat with
-/// (`azos_ipc::cap::set_receipt_probe`): a use is valid while the first is
+/// (`azos_caps::cap::set_receipt_probe`): a use is valid while the first is
 /// within the caveat's limit and the contrary one is older than it (equal
 /// ages count as contradicted: the clock cannot order them).
 pub fn receipt_ages(device: u16, kind: u8) -> (u64, u64) {

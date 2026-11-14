@@ -604,11 +604,11 @@ The second number is the age in milliseconds of the newest receipt of the kind
 decode the first number and print the device, the receipt kind and the cause.
 
 The kernel registers the index as the caveat's probe at boot
-(`azos_ipc::cap::set_receipt_probe(azos_actuation::logger::receipt_ages)`). With
+(`azos_caps::cap::set_receipt_probe(azos_actuation::logger::receipt_ages)`). With
 no probe registered, every `RECEIPT` caveat finds no receipt and refuses.
 
 Source: `crates/core/actuation/src/logger.rs` (`receipt_ages`,
-`commit_effect_record`, `NO_RECEIPT_AGE`), `crates/core/ipc/src/cap.rs`
+`commit_effect_record`, `NO_RECEIPT_AGE`), `crates/core/caps/src/cap.rs`
 (`caveat::RECEIPT`, `caveat::receipt`, `ReceiptProbe`, `set_receipt_probe`,
 `CapTable::receipt_refusal`), `crates/core/decision/src/receipt.rs`
 (`MISSING`, `OLD`, `CONTRADICTED`, `word`, `Refusal`), `kernel/src/boot/sched.rs`.
@@ -866,7 +866,7 @@ label.
 - **Over a link.** A node never accepts a `DECLASSIFY` caveat in a token
   (`session::Refusal::Declassify`); only a local user session issues one.
 
-Source: `crates/core/ipc/src/cap.rs` (`caveat::DECLASSIFY`,
+Source: `crates/core/caps/src/cap.rs` (`caveat::DECLASSIFY`,
 `CapTable::take_declassify`, `CapTable::mint_badged_issued`, `derive_warrant`,
 `narrow_warrant`), `crates/core/ipc/src/endpoint.rs` (`mint_badged_issued`),
 `crates/core/syscall/src/ipc_v2.rs`, `crates/core/abi/src/invoke.rs`

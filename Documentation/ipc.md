@@ -306,7 +306,7 @@ A capability can be narrowed and lent without giving up the original.
 - A DUP entry in a message derives a child for the receiver with explicit rights
   and an expiry, never later than the sender's.
 
-Caveat kinds (`azos_ipc::cap::caveat`):
+Caveat kinds (`azos_caps::cap::caveat`):
 
 | Kind | Value | Argument | Effect |
 |---|---:|---|---|
@@ -317,7 +317,7 @@ Caveat kinds (`azos_ipc::cap::caveat`):
 | `RECEIPT` | 5 | device (bits 0..16), receipt kind (16..24), `max_age_ms` (24..56) | a use is valid only while the recorder's newest receipt of that kind for that device is at most `max_age_ms` old and no later receipt of the contrary kind contradicts it |
 | `DECLASSIFY` | 6 | label bits (`LABEL_*`) | a one-shot warrant to take those bits off one message's label; only a task whose principal is a user may mint one; it is moved, never copied, and the call that presents it spends it |
 
-Source: `crates/core/ipc/src/cap.rs` (`caveat`, `CAVEATS_MAX`),
+Source: `crates/core/caps/src/cap.rs` (`caveat`, `CAVEATS_MAX`),
 `crates/core/abi/src/invoke.rs` (`ENDPOINT_DERIVE`, `EndpointDerive`),
 `crates/core/abi/src/syscall_nr.rs`.
 

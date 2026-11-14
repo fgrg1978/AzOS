@@ -70,7 +70,7 @@ fn refused(tid: u32) -> Verdict_ {
 fn body(k: usize) {
     let tid = azos_sched::current_task_tid();
     let r = if k == 0 { admitted(tid) } else { refused(tid) };
-    azos_ipc::cap_store::with_table(tid, |t| t.delete_where(|_, _| true));
+    azos_caps::cap_store::with_table(tid, |t| t.delete_where(|_, _| true));
     REASON.lock()[k] = Some(r);
     DONE[k].store(true, Ordering::Release);
 }

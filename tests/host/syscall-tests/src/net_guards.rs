@@ -20,7 +20,7 @@ const SLOT: usize = 49;
 fn setup() -> u32 {
     let tid = 0x7e45_0002;
     ipc_task_pool::shim_bind(tid, SLOT);
-    azos_ipc::cap_store::reset(tid);
+    azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0);
     azos_sched::set_current_task_tid(tid);
     azos_net::ntp::reset_for_tests();
