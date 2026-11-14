@@ -161,12 +161,11 @@ pub(crate) fn waitpid(pid: pid_t, stat_loc: Option<crate::out::Out<c_int>>, opti
             // A process group is not a native object.
             return Err(Errno(ECHILD));
         };
-        match r {
-            // "-1": no child has finished yet (the call polls).
-            -1 if options & WNOHANG != 0 => return Ok(0),
-            -1 => azos_libsys::sleep(1),
-            r if r < 0 => return Err(errno_of(r)),
-            tid => {
+        match pure::wait_step(r, options & WNOHANG != 0) {
+            pure::WaitStep::NotYet => return Ok(0),
+            pure::WaitStep::Again => azos_libsys::sleep(1),
+            pure::WaitStep::Fail(e) => return Err(Errno(e as c_int)),
+            pure::WaitStep::Reaped(tid) => {
                 forget_child(tid as pid_t);
                 if let Some(s) = stat_loc.as_mut() {
                     s.write(pure::wait_status(code));

@@ -159,6 +159,44 @@ mod tests {
         assert_eq!(wexitstatus(wait_status(ExitNote::exited(0x1_0107).code())), 7);
     }
 
+    type Step = fn(isize, bool) -> WaitStep;
+
+    /// `waitpid` over the domain wait: a pid is a reap, `-1` is "not yet"
+    /// (0 under `WNOHANG`, ask again otherwise), and a status is its errno,
+    /// never a pid.
+    fn check_wait_step(step: Step) -> Result<(), &'static str> {
+        let not_child = azos_abi::error::Status::NotChild.to_syscall_ret() as isize;
+        let interrupted = azos_abi::error::Status::Interrupted.to_syscall_ret() as isize;
+        if step(42, false) != WaitStep::Reaped(42) || step(42, true) != WaitStep::Reaped(42) {
+            return Err("a pid is a reap");
+        }
+        if step(-1, true) != WaitStep::NotYet || step(-1, false) != WaitStep::Again {
+            return Err("-1 is not yet");
+        }
+        if step(not_child, false) != WaitStep::Fail(10) || step(not_child, true) != WaitStep::Fail(10) {
+            return Err("no child is ECHILD, with WNOHANG too");
+        }
+        if step(interrupted, false) != WaitStep::Fail(4) {
+            return Err("a stop request is EINTR");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn waitpid_reads_the_domain_wait_word() {
+        assert_eq!(check_wait_step(wait_step), Ok(()));
+        // Canary: every negative word read as "not yet" polls forever on a
+        // pid that is nobody's child.
+        fn polls_on_everything(word: isize, nohang: bool) -> WaitStep {
+            match word {
+                w if w < 0 && nohang => WaitStep::NotYet,
+                w if w < 0 => WaitStep::Again,
+                w => WaitStep::Reaped(w as u32),
+            }
+        }
+        assert!(check_wait_step(polls_on_everything).is_err());
+    }
+
     #[test]
     fn dirent_records_round_trip_and_pack() {
         let names: [&[u8]; 4] = [b"A", b"HELLO.TXT", b"a-name-of-twenty-chars", b"x"];

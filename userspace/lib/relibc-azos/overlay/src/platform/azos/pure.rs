@@ -278,6 +278,30 @@ pub fn errno_of_native(ret: isize) -> i32 {
     }
 }
 
+/// What `waitpid` does with one answer of the domain's wait op.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WaitStep {
+    /// The child with this pid ended and is reaped.
+    Reaped(u32),
+    /// None ended yet, and `WNOHANG` says not to wait: `waitpid` answers 0.
+    NotYet,
+    /// None ended yet: ask again.
+    Again,
+    /// No child can answer (or the call failed): this errno.
+    Fail(i32),
+}
+
+/// The domain wait's `word` (the child's id, `-1` while it runs, else a
+/// status) as a step of `waitpid`, with `WNOHANG` or not.
+pub fn wait_step(word: isize, nohang: bool) -> WaitStep {
+    match word {
+        -1 if nohang => WaitStep::NotYet,
+        -1 => WaitStep::Again,
+        w if w < 0 => WaitStep::Fail(errno_of_native(w)),
+        w => WaitStep::Reaped(w as u32),
+    }
+}
+
 /// A native read's answer as a POSIX read's: the bytes read, 0 at the end of
 /// a stream (`Eof` is a clean end), or the errno of the failure.
 pub fn read_of_native(ret: isize) -> Result<usize, i32> {
