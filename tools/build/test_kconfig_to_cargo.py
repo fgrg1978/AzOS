@@ -1505,6 +1505,51 @@ def test_a_safety_read_driver_is_never_placed_in_ring3() -> None:
         c.write_text("CONFIG_ARCH_RISCV64=y\nCONFIG_DRV_INA219_PLACEMENT_RING3=y\n")
         r = subprocess.run([sys.executable, str(script), str(c)], capture_output=True, text=True)
         assert r.returncode == 0, r
+        # The list is the `# safety-read:` lines of Kconfig.drivers, so every
+        # name on them is refused the same way, and only those names.
+        sys.path.insert(0, str(TOOLS_DIR))
+        import kconfig_to_cargo
+        names = kconfig_to_cargo.parse_safety_read()
+        assert "ADS1115" in names and "INA219" not in names and "BUZZER" not in names, names
+        cfg = {f"CONFIG_DRV_{n}_PLACEMENT_RING3": "y" for n in names}
+        cfg["CONFIG_DRV_BUZZER_PLACEMENT_RING3"] = "y"
+        assert sorted(kconfig_to_cargo.placement_violations(cfg)) == sorted(
+            f"CONFIG_DRV_{n}_PLACEMENT_RING3" for n in names), cfg
+        assert kconfig_to_cargo.placement_violations({"CONFIG_DRV_GPIO_PLACEMENT_KERNEL": "y"}) == []
+
+
+def test_the_safety_read_list_has_one_home_and_every_entry_a_reason() -> None:
+    """A `# safety-read:` line outside config/subsys/Kconfig.drivers, one with
+    no reason, or a name listed twice stops the build script."""
+    import shutil
+    import tempfile
+
+    sys.path.insert(0, str(TOOLS_DIR))
+    import kconfig_to_cargo
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for f in kconfig_to_cargo.kconfig_files():
+            dst = root / os.path.relpath(f, kconfig_to_cargo.REPO_ROOT)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(f, dst)
+        home = root / kconfig_to_cargo.SAFETY_READ_FILE
+        good = home.read_text()
+        assert kconfig_to_cargo.parse_safety_read(str(root)) == kconfig_to_cargo.parse_safety_read()
+
+        def refused(text: str, other: str = "") -> str:
+            home.write_text(text)
+            (root / "Kconfig").write_text((REPO_ROOT / "Kconfig").read_text() + other)
+            try:
+                kconfig_to_cargo.parse_safety_read(str(root))
+            except SystemExit as e:
+                return str(e)
+            return ""
+
+        assert "belongs in" in refused(good, "# safety-read: STRAY  read by nothing here\n")
+        assert "<what reads it>" in refused(good + "# safety-read: LONELY\n")
+        assert "listed twice" in refused(good + "# safety-read: WDT  again\n")
+        assert "lists no" in refused(good.replace("# safety-read:", "# was:"))
+        assert refused(good) == ""
 
 
 def test_select_applies_a_selection_through_kconfig() -> None:
@@ -1747,6 +1792,7 @@ def _run_all_tests() -> int:
         test_presets_set_the_axes_and_certifiable_forces_signing,
         test_driver_placement_reaches_the_build,
         test_a_safety_read_driver_is_never_placed_in_ring3,
+        test_the_safety_read_list_has_one_home_and_every_entry_a_reason,
         test_scheduler_options_follow_their_symbols,
         test_kaslr_links_position_independent,
         test_select_applies_a_selection_through_kconfig,

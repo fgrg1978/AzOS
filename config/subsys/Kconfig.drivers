@@ -690,15 +690,34 @@ endmenu # CAN bus
 # for; later also by the signed topology. Only drivers whose chip logic has
 # been separated from its host have a choice (buzzer).
 #
-# Closed rule: a driver a safety decision reads never
-# goes to ring 3, so it has no choice here and always runs in the kernel:
-# clint/plic, wdt, pwm/gpio/motor/motor_pid/esc (actuation gate, rt_motor,
-# flight control, e-stop pin), rc (flight failsafe), i2c with the IMU
-# (attitude, imu_valid), rangefinder (obstacle check), ads1115 (battery
-# check), uart (console, panic path), virtio-blk/mmc (e-stop latch replay,
-# crash log). tools/build/kconfig_to_cargo.py refuses a .config that places any
-# of them in ring 3. Drivers of Linux origin always run in ring 3 (none is
-# in the tree yet).
+# Closed rule: a driver a safety decision reads never goes to ring 3, so it
+# has no choice here and always runs in the kernel. The list is the
+# `safety-read:` lines below, one per driver (its DRV_<NAME> name, then what
+# reads it), and nowhere else. Three places read it:
+# tools/build/kconfig_to_cargo.py (refuses a .config that sets
+# DRV_<NAME>_PLACEMENT_RING3 for one), the `neverallow` rule
+# `safety-read-driver-in-kernel` (refuses a signed row that places one in
+# ring 3) and `azos_topology::placement::Elastic` (never moves one); the last
+# two through crates/core/topology/build.rs. A driver joins the list only by a
+# reviewed change to this file. Drivers of Linux origin always run in ring 3
+# (none is in the tree yet).
+#
+# safety-read: CLINT        interrupt controller
+# safety-read: PLIC         interrupt controller
+# safety-read: WDT          the watchdog
+# safety-read: PWM          actuation gate, rt_motor, flight control
+# safety-read: GPIO         actuation gate, e-stop pin
+# safety-read: MOTOR        actuation gate, rt_motor
+# safety-read: MOTOR_PID    rt_motor
+# safety-read: ESC          flight control
+# safety-read: RC           flight failsafe
+# safety-read: I2C          the IMU's bus: attitude, imu_valid
+# safety-read: IMU          attitude, imu_valid
+# safety-read: RANGEFINDER  obstacle check
+# safety-read: ADS1115      battery check
+# safety-read: UART         console, panic path
+# safety-read: VIRTIO_BLK   e-stop latch replay, crash log
+# safety-read: MMC          e-stop latch replay, crash log
 
 config DRV_RING3_DEFAULT
     bool "Place drivers that support it in ring 3 by default"

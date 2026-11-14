@@ -489,14 +489,49 @@ def _load_tags():
 # CONFIG_<symbol> -> cargo feature for FOO=y.
 KCONFIG_TO_CARGO_FEATURE = _load_tags()
 
-# Drivers a safety decision reads (the first placement rule; the list is
-# written out in config/subsys/Kconfig.drivers): never placed in ring 3. None has a
-# placement choice; a .config that places one there anyway (a choice added
-# by mistake, or a hand-edited file) is refused rather than built.
-SAFETY_READ_DRIVERS: frozenset[str] = frozenset({
-    "CLINT", "PLIC", "WDT", "PWM", "GPIO", "MOTOR", "MOTOR_PID", "ESC", "RC",
-    "I2C", "IMU", "RANGEFINDER", "ADS1115", "UART", "VIRTIO_BLK", "MMC",
-})
+# The `# safety-read: <NAME> <what reads it>` lines: the closed list of drivers
+# a safety decision reads, never placed in ring 3. They live in this one file;
+# crates/core/topology/build.rs reads the same lines for the signed topology's
+# `neverallow` rule and the placement controller.
+SAFETY_READ_FILE = os.path.join("config", "subsys", "Kconfig.drivers")
+_SAFETY_READ_RE = re.compile(r"^\s*#\s*safety-read:\s*(\S+)\s*(.*?)\s*$")
+
+
+def parse_safety_read(root: str = REPO_ROOT) -> list[str]:
+    """The `DRV_<NAME>` names of the `# safety-read:` lines, in file order.
+
+    A line outside SAFETY_READ_FILE, a name that is not upper case, one
+    listed twice or one that says nothing about what reads it is an error:
+    the list has one home and every entry its reason."""
+    names: list[str] = []
+    home = os.path.join(root, SAFETY_READ_FILE)
+    for path in kconfig_files(root):
+        rel = os.path.relpath(path, root)
+        with open(path, encoding="utf-8") as fh:
+            for no, line in enumerate(fh, 1):
+                m = _SAFETY_READ_RE.match(line)
+                if not m:
+                    continue
+                where = f"kconfig_to_cargo: {rel}:{no}: "
+                if os.path.abspath(path) != os.path.abspath(home):
+                    raise SystemExit(where + f"a safety-read line belongs in {SAFETY_READ_FILE}")
+                name, why = m.group(1), m.group(2)
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name) or not why:
+                    raise SystemExit(where + "a safety-read line is `# safety-read: <NAME> <what reads it>`")
+                if name in names:
+                    raise SystemExit(where + f"{name} is listed twice")
+                names.append(name)
+    if not names:
+        raise SystemExit(f"kconfig_to_cargo: {SAFETY_READ_FILE} lists no safety-read driver")
+    return names
+
+
+def safety_read_drivers() -> frozenset[str]:
+    # Gate canary only (`kconfig_to_cargo: safety-read canary`): the list is
+    # read as empty, so the refusal test must go red.
+    if os.environ.get("KCONFIG_TO_CARGO_CANARY") == "safety-read":
+        return frozenset()
+    return frozenset(parse_safety_read())
 
 
 def image_trust_violation(cfg: dict[str, str]) -> Optional[str]:
@@ -515,9 +550,10 @@ def image_trust_violation(cfg: dict[str, str]) -> Optional[str]:
 def placement_violations(cfg: dict[str, str]) -> list[str]:
     """The `CONFIG_DRV_<NAME>_PLACEMENT_RING3=y` lines naming a driver that a
     safety decision reads."""
+    safe = safety_read_drivers()
     return [k for k, v in cfg.items()
             if v == "y" and k.startswith("CONFIG_DRV_") and k.endswith("_PLACEMENT_RING3")
-            and k[len("CONFIG_DRV_"):-len("_PLACEMENT_RING3")] in SAFETY_READ_DRIVERS]
+            and k[len("CONFIG_DRV_"):-len("_PLACEMENT_RING3")] in safe]
 
 
 KERNEL_CARGO_TOML = os.path.join(REPO_ROOT, "kernel", "Cargo.toml")
