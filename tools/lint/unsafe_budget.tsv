@@ -75,7 +75,7 @@ crates/drivers/base	0	0	0	0	1	0
 crates/drivers/block	87	7	1	0	0	91
 crates/drivers/bus	11	1	1	0	0	61
 crates/drivers/buzzer	0	0	0	0	1	0
-crates/drivers/cam-ring	6	0	1	0	0	79
+crates/drivers/cam-ring	5	0	1	0	0	78
 crates/drivers/camera	0	0	0	0	1	0
 crates/drivers/display	11	0	0	0	0	100
 crates/drivers/dma	24	14	2	0	0	39
