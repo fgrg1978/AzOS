@@ -1551,13 +1551,20 @@ fn unbook(idx: usize, reset_class: bool) {
 // reservation without lines pays the one test at each edge.
 
 /// Task `idx`'s reservation was throttled (`throttled`) or replenished: tell
-/// the line table if its SC serves a line. Owner hart, interrupts off.
-#[inline]
+/// the line table if its SC serves a line. Owner hart, interrupts off. The
+/// test stays inline at both edges; the table's walk is out of line, so a
+/// reservation without lines pays no call.
+#[inline(always)]
 fn irq_sc_changed(idx: usize, throttled: bool) {
     if super::classes::sc_of(idx).is_none_or(|sc| sc.irq_lines() == 0) {
         return;
     }
-    azos_irq::lines::irq_sc_throttle(&azos_irq::CHIP, unsafe { task_ref(idx) }.tid, throttled);
+    irq_sc_edge(unsafe { task_ref(idx) }.tid, throttled);
+}
+
+#[inline(never)]
+fn irq_sc_edge(tid: u32, throttled: bool) {
+    azos_irq::lines::irq_sc_throttle(&azos_irq::CHIP, tid, throttled);
 }
 
 /// Why a task cannot serve an interrupt line.
