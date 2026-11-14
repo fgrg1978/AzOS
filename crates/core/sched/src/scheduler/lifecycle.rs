@@ -969,61 +969,6 @@ pub fn tid_for_idx(idx: usize) -> Option<u32> {
     }
 }
 
-/// Create a task with a security profile pre-applied.
-///
-/// The filter is set before the task ever runs — it cannot call any
-/// unauthorized syscall, not even during initialization.
-///
-/// An unknown `profile_id` FAILS CLOSED to `PROFILE_MINIMAL` (exit/yield/
-/// sleep/write/brk only) and logs. This function returns a task index with
-/// no error channel, so the old behaviour — `profile_to_filter` handing
-/// back a disabled filter for any unrecognised id — created a fully
-/// *unrestricted* child while the caller believed it had sandboxed one,
-/// with no return code that could have revealed the difference. A child
-/// that is too confined to work fails loudly during bring-up; a child that
-/// is silently unconfined does not fail at all until it matters.
-pub fn task_create_filtered(
-    name: &str, entry_fn: fn(usize), arg: usize,
-    priority: u32, profile_id: u64,
-) -> usize {
-    // Resolve the profile BEFORE creating anything: a task must never exist,
-    // however briefly, in a state its creator did not ask for.
-    let filter = match crate::seccomp::profile_to_filter(profile_id) {
-        Some(f) => f,
-        None => {
-            azos_drv_sys::kwarn!(
-                "[SECCOMP] unknown profile {} for task '{}' — failing closed to MINIMAL",
-                profile_id, name
-            );
-            // `PROFILE_MINIMAL` is a known-good id, so the `None` arm is
-            // unreachable — but it must not be `unwrap()` (panic = board
-            // reset) nor `SyscallFilter::disabled()` (that is the exact
-            // silent-unrestricted bug being fixed). Deny-everything is the
-            // only fallback that stays fail-closed without panicking.
-            crate::seccomp::profile_to_filter(crate::seccomp::PROFILE_MINIMAL)
-                .unwrap_or_else(|| {
-                    let mut deny_all = crate::task::SyscallFilter::disabled();
-                    deny_all.enabled = true;
-                    deny_all
-                })
-        }
-    };
-    // The filter is installed under POOL_LOCK, before the task is enqueued.
-    //
-    // It used to be written after `task_create` returned — and `task_create`
-    // returns only once `cpu_enqueue_locked` has put the task in a ready
-    // queue AND rung the target hart's doorbell IPI. The slot reset leaves
-    // `SyscallFilter::disabled()` behind, and `disabled` is allow-everything,
-    // so a task created to be sandboxed was dispatchable unconfined for the
-    // length of that window — one the kernel actively signals another CPU to
-    // come and use. See [`TaskInit`].
-    try_task_create_init(
-        name, entry_fn, arg, priority, -1,
-        TaskInit { syscall_filter: Some(filter), ..TaskInit::default() },
-    )
-    .unwrap_or(MAX_TASKS)
-}
-
 pub(crate) fn invoke_task_exec_hook(tid: u32, old_root: usize) {
     crate::task_hooks::exec(tid, old_root);
 }

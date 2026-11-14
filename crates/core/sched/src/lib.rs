@@ -98,7 +98,7 @@ pub use scheduler::{
     alloc_asid, set_hw_asid_bits, asid_rollovers,
     wq_block_current, wq_wake_by_tid,
     current_syscall_filter, current_syscall_filter_enabled, set_current_syscall_filter,
-    set_task_syscall_filter, task_create_filtered,
+    set_task_syscall_filter,
     nearest_timer_deadline,
     rebalance_from_offline_cpus,
     cpu_is_real_time,
