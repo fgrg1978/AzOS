@@ -68,7 +68,6 @@ STEPS = {
     "TCP_MAX_CONNS":           (9, 12),
     "MAX_SOCKETS":             (17, 32),
     "MAX_FDS":                 (17, 32),
-    "MAX_FDS_TOTAL":           (2049, 4096),
     "MAX_PORTS":               (33, 64),
     "MAX_PORT_SOURCES":        (17, 32),
     "MAX_CAPS_TOTAL":          (1025, 2048),

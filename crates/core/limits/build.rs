@@ -374,40 +374,10 @@ fn run_validations(cfg: &ConfigMap) {
     }
 
     // -----------------------------------------------------------------------
-    // File descriptor capacity
-    // MAX_FDS_TOTAL >= MAX_TASKS * 4, and MAX_FDS <= MAX_FDS_TOTAL
-    // (rough: if every 4th task uses its max FD budget, we can serve them all)
-    // -----------------------------------------------------------------------
-    let max_fds_total   = get_u64_required(cfg, "MAX_FDS_TOTAL");
-    let max_tasks       = get_u64_required(cfg, "MAX_TASKS");
-    let max_fds = get_u64_required(cfg, "MAX_FDS");
-    // Average-case sizing: assume each task uses ~4 FDs on average
-    // (three files + one TCP socket); well-behaved tasks rarely use more.  The
-    // previous formula `(MAX_TASKS/4) × MAX_FDS` was a
-    // worst-case-on-25%-of-tasks heuristic that scaled super-linearly with
-    // the per-proc cap and rejected reasonable fleet configs.
-    const AVG_FDS_PER_TASK: u64 = 4;
-    let fds_required = max_tasks * AVG_FDS_PER_TASK;
-    if max_fds_total < fds_required {
-        panic!(
-            "validation FAIL: MAX_FDS_TOTAL ({max_fds_total}) < \
-             MAX_TASKS * {AVG_FDS_PER_TASK} = {fds_required} (average FDs/task budget). \
-             Fix: increase MAX_FDS_TOTAL in .config, or reduce MAX_TASKS."
-        );
-    }
-    // Also reject the (unusual) case where per-proc cap exceeds the global
-    // pool — a single task could starve everyone else.
-    if max_fds > max_fds_total {
-        panic!(
-            "validation FAIL: MAX_FDS ({max_fds}) > MAX_FDS_TOTAL ({max_fds_total}). \
-             One task could exhaust the entire FD pool."
-        );
-    }
-
-    // -----------------------------------------------------------------------
     // Capability pool capacity
     // MAX_CAPS_TOTAL >= MAX_TASKS * 8
     // -----------------------------------------------------------------------
+    let max_tasks       = get_u64_required(cfg, "MAX_TASKS");
     let max_caps_total  = get_u64_required(cfg, "MAX_CAPS_TOTAL");
     let caps_required   = max_tasks * 8;
     if max_caps_total < caps_required {
@@ -566,9 +536,7 @@ fn run_validations(cfg: &ConfigMap) {
     // -----------------------------------------------------------------------
     // Per-task capability ceiling vs global pool
     // MAX_CAPS_PER_TASK <= MAX_CAPS_TOTAL — a single task cannot be allowed
-    // to request more capability slots than the entire pool holds.  Mirrors
-    // the MAX_FDS <= MAX_FDS_TOTAL invariant above; the FD check
-    // existed but the cap-table parallel was missing.
+    // to request more capability slots than the entire pool holds.
     // -----------------------------------------------------------------------
     let max_caps_per_task = get_u64_required(cfg, "MAX_CAPS_PER_TASK");
     if max_caps_per_task > max_caps_total {

@@ -62,8 +62,7 @@ config MAX_TASKS
       (crates/core/topology/src/types.rs, tasks_len): the 256th declared
       task row overflows that counter, a panic because the release profile
       has overflow checks on, however large MAX_TASKS is.
-      The build refuses MAX_FDS_TOTAL < 4 x MAX_TASKS and MAX_CAPS_TOTAL <
-      8 x MAX_TASKS.
+      The build refuses MAX_CAPS_TOTAL < 8 x MAX_TASKS.
 
 config NR_CPUS
     int "Maximum number of CPUs (ceiling, like Linux CONFIG_NR_CPUS)"
@@ -209,36 +208,6 @@ config MAX_FDS
       (256) 6,168 B.  The file-capability resource numbers start at 0x4000_0000
       (crates/core/ipc/src/file_cap.rs), asserted above this value; the range
       stops at 4096.
-
-config MAX_FDS_TOTAL
-    int "Global file descriptor table size"
-    range 16 262144
-    default 128   if HWCLASS_EMBEDDED
-    default 2048  if HWCLASS_SBC
-    default 8192  if HWCLASS_DESKTOP
-    default 16384 if HWCLASS_SERVER
-    help
-      System-wide FD table.  The build-time validator in
-      `crates/core/limits/build.rs` enforces:
-          MAX_FDS_TOTAL >= MAX_TASKS * 4
-      (average-case budget: ~4 FDs per task — stdin/stdout/stderr + one
-      socket).  MAX_FDS (the descriptor table) does NOT enter this
-      formula directly.
-
-      Defaults are a budget per profile, not a strict `MAX_TASKS * 4`
-      computation (that formula is only the build.rs FLOOR, checked as
-      `>=`, not the value chosen here):
-        embedded (MAX_TASKS=32)   -> 128    (4x  the floor)
-        edge     (MAX_TASKS=64)   -> 2048   (32x the floor)
-        desktop  (MAX_TASKS=1024) -> 8192   (2x  the floor)
-        fleet    (MAX_TASKS=4096) -> 16384  (4x  the floor)
-      A higher value changes nothing but this check. (There is no "edge (512 tasks)" configuration;
-      MAX_TASKS' own SBC/desktop (Edge) default is 64.)
-
-      Cost: none.  No table is sized by this option: it is read only by the
-      build.rs checks above (measured: +0 B of RAM for 2048 -> 2049 and
-      -> 4096, on both ISAs).  The file-descriptor table that exists is the
-      one MAX_FDS sizes, at 24 B per slot.
 
 # ---------------------------------------------------------------------------
 # IPC
