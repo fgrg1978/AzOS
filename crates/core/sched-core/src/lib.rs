@@ -5,6 +5,7 @@
 //! locks and no task pool.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 /// The scheduling context and the dispatch classes.
 pub mod sc;

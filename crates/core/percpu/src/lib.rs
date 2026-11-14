@@ -55,17 +55,9 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 // The kernel tasks' placement classes (Kconfig `TASK_*_PLACE`).
 pub mod place;
 
-/// The task running on this CPU, read where the scheduler keeps it, on this
-/// CPU, with no call through a hook. The implementer is a type with no value
-/// (`azos_sched::Current`), so a crate below the scheduler takes it as a type
-/// parameter and the read is inlined at the call site.
-pub trait CurrentTask {
-    /// Its TID; 0 when no task runs here.
-    fn tid() -> u32;
-    /// Its translation root word (`satp`, `TTBR0_EL1` or `CR3` with its
-    /// address-space tag); 0 when no task runs here.
-    fn space() -> usize;
-}
+// The running task as a per-CPU read.
+mod current;
+pub use current::CurrentTask;
 
 /// The ceiling (Kconfig `NR_CPUS`): the largest CPU id plus one this build can
 /// run. A CPU id is the dense logical id on every ISA (boot CPU = 0); the
