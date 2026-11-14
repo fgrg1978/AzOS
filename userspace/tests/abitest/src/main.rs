@@ -3157,8 +3157,8 @@ fn check_spawn() {
 /// the dispatcher and records it (`AUDITED_PROBES` in seccomp-tests), so these
 /// are the error paths of the real arms, reached from ring 3.
 fn check_user_shell_calls_refuse() {
-    const EINVAL: isize = -(sys::Status::Invalid as isize);
-    const ESRCH: isize = -(sys::Status::NoTask as isize);
+    const INVALID: isize = -(sys::Status::Invalid as isize);
+    const NO_TASK: isize = -(sys::Status::NoTask as isize);
     let me = self_tid() as u64;
     // The console's `WAIT` op: `w3` must be 0, refused before any input claim
     // is taken.
@@ -3177,19 +3177,19 @@ fn check_user_shell_calls_refuse() {
     expect_eq(
         b"console wait(w3=1) -> EINVAL",
         sys::invoke(console as u32, sys::invoke_abi::LOG_CONSOLE_WAIT, [0, 0, 0, 1]).0,
-        EINVAL,
+        INVALID,
     );
     // 611: a task id is no Domain handle, a task that is not a descendant (TID
     // 1, a kernel task) is given none, and an unknown `how`.
     expect_true(b"stop(a TID) -> refused: it is no handle", issue_nr4(9, me, 1, 2, 0) < 0);
-    // The op is the Linux personality's: ESRCH with it, EINVAL without.
+    // The op is the Linux personality's: NO_TASK with it, INVALID without.
     let child_cap = sys::domain_child_cap(1);
     expect_true(b"domain_child_cap(tid 1, not a descendant) -> ESRCH, or EINVAL without the personality",
-                child_cap == ESRCH || child_cap == EINVAL);
-    expect_eq(b"stop(how=3) -> EINVAL", issue_nr4(9, 1, 3, 2, 0), EINVAL);
-    expect_eq(b"stop(reason=0) -> EINVAL", issue_nr4(9, 1, 1, 0, 0), EINVAL);
+                child_cap == NO_TASK || child_cap == INVALID);
+    expect_eq(b"stop(how=3) -> EINVAL", issue_nr4(9, 1, 3, 2, 0), INVALID);
+    expect_eq(b"stop(reason=0) -> EINVAL", issue_nr4(9, 1, 1, 0, 0), INVALID);
     expect_eq(b"stop(a reason above the table) -> EINVAL",
-              issue_nr4(9, 1, 1, u64::from(sys::StopReason::LAST) + 1, 0), EINVAL);
+              issue_nr4(9, 1, 1, u64::from(sys::StopReason::LAST) + 1, 0), INVALID);
     // 608: a request block of an unknown version, and an image this task holds
     // no launch grant for.
     let mut req = [0u8; 184];
@@ -3198,7 +3198,7 @@ fn check_user_shell_calls_refuse() {
     expect_eq(
         b"spawn_ex(an unknown request version) -> EINVAL",
         issue_nr4(5, path.as_ptr() as u64, req.as_ptr() as u64, 0, 0),
-        EINVAL,
+        INVALID,
     );
     expect_eq(
         b"spawn_ex(REFLEX.ELF, no launch grant) -> EACCES",
