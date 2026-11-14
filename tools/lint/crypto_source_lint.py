@@ -56,7 +56,8 @@ CRATES = (
     "sha3", "signature", "universal-hash", "x25519-dalek",
 )
 SKIP_TOP = ("tests/", "third_party/", "rfcs/", CRYPTO + "/")
-SKIP_DIRS = ("tests", "benches", "target")
+# A crate's own test and bench directories (beside its Cargo.toml).
+TEST_DIRS = ("tests", "benches")
 
 SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
 KEY_RE = re.compile(r'^\s*("?)([A-Za-z0-9_-]+)\1\s*=\s*(.*)$')
@@ -79,10 +80,11 @@ def files(root):
     return found
 
 
-def in_scope(rel):
+def in_scope(rel, manifests):
     if rel.startswith(SKIP_TOP):
         return False
-    return not any(p in SKIP_DIRS for p in rel.split("/")[:-1])
+    parts = rel.split("/")[:-1]
+    return not any(p in TEST_DIRS and "/".join(parts[:i]) in manifests for i, p in enumerate(parts))
 
 
 def dep_section(name):
@@ -140,7 +142,7 @@ def collect(root):
             manifests[os.path.dirname(rel)] = rel
     sites, idents = set(), {}
     for d, rel in manifests.items():
-        if not in_scope(rel):
+        if not in_scope(rel, manifests):
             continue
         with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
             text = f.read()
@@ -148,7 +150,7 @@ def collect(root):
         sites |= {("dep", rel, c) for c in idents[d].values()}
     crypto_src = os.path.join(root, CRYPTO, "src")
     for rel in all_files:
-        if not rel.endswith(".rs") or not in_scope(rel):
+        if not rel.endswith(".rs") or not in_scope(rel, manifests):
             continue
         with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
             raw = f.read()
@@ -241,6 +243,8 @@ def self_test():
         ("a host test suite", tree({"tests/host/t/Cargo.toml": '[dependencies]\nsha2 = "0.10"\n',
                                     "tests/host/t/src/lib.rs": "use sha2::Sha256;\n"}), True),
         ("a crate's own tests", tree({**alias, "crates/x/tests/t.rs": "use sha2::Sha256;\n"}), True),
+        ("a ring-3 test program is not a test suite",
+         tree({"userspace/tests/t/Cargo.toml": '[dependencies]\nsha2 = "0.10"\n'}), False),
         ("vendored code", tree({"third_party/v/Cargo.toml": '[dependencies]\nsha2 = "0.10"\n'}), True),
         ("a path in a comment", tree({user: '[dependencies]\nsha2 = "0.10"\n',
                                       "crates/x/src/lib.rs": "// sha2::compress256\nfn f() {}\n"}),
