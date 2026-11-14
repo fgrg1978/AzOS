@@ -428,7 +428,7 @@ config USB_NET
     default y if USB_CDC || USB_SMSC95XX
     help
       Derived: a USB network function as a NIC (USB_CDC or USB_SMSC95XX
-      on). Kernel feature `usb-net`, azos_drv_net's adapter
+      on). Kernel feature `usb-net`, the adapter azos_usb_net
       (crates/drivers/usb-net/src/usb_net.rs).
 
 config USB_CDC_CONSOLE
