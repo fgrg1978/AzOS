@@ -1596,7 +1596,7 @@ mod aging_rows;
 #[path = "zpool.rs"]
 mod zpool_rows;
 // Kconfig `MM_SWAP_BACKEND`: swap after compression (swap.rs over zpool.rs) and
-// the swap partition type (the block crate's partition.rs, which names only core).
+// the swap partition type (the block crate's partition.rs, over the class crate's decoder).
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/swap.rs"]
 mod swap;

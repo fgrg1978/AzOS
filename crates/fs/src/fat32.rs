@@ -12,17 +12,17 @@
 
 use azos_sync::SpinLock;
 
-// The boot disk (`/fat`) and its knobs: the `fat32_dev` module next to this
+// The boot volume's knobs and its device: the `fat32_dev` module next to this
 // file (the crate root's; a host suite that pulls this file gives its own).
 // Every other volume is a [`Vol`] over a [`VolDev`] of its own (`usbvol`).
-use super::fat32_dev::{self as dev, blkdev};
+use super::fat32_dev as dev;
 
 /// Why a discard did not happen: the block layer's answer, for every volume.
-pub use blkdev::DiscardError;
+pub use azos_drv_api::block::DiscardError;
 
 /// The device of a volume, as this file reads and writes it: 512-byte
-/// sectors, the surface of `azos_drv_block::blkdev` the volume uses, and the
-/// medium's partition table.
+/// sectors, the surface of the block layer the volume uses, and the medium's
+/// partition table.
 pub trait VolDev: Sync {
     fn capacity_sectors(&self) -> u64;
     /// A read the cache owner issues (no read observer).
@@ -61,39 +61,59 @@ pub struct Knobs {
     pub stamp: u32,
 }
 
-/// The boot disk: `azos_drv_block::blkdev` and its published partition table.
-struct BootDev;
+/// A volume with no medium under it: empty, and every transfer fails. The
+/// boot volume's device until the kernel hands the boot disk in
+/// ([`install_boot_disk`]).
+pub struct NoDisk;
 
-impl VolDev for BootDev {
-    fn capacity_sectors(&self) -> u64 { blkdev::capacity_sectors() }
-    fn read_quiet(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
-        blkdev::read_quiet(sector, count, buf)
+impl VolDev for NoDisk {
+    fn capacity_sectors(&self) -> u64 { 0 }
+    fn read_quiet(&self, _sector: u64, _count: u32, _buf: &mut [u8]) -> Result<(), ()> { Err(()) }
+    fn write_quiet(&self, _sector: u64, _count: u32, _buf: &[u8]) -> Result<(), ()> { Err(()) }
+    fn write_run(&self, _sector: u64, _count: u32, _buf: &[u8], _preflush: bool, _fua: bool) -> Result<(), ()> { Err(()) }
+    fn flush(&self) -> Result<(), azos_drv_api::block::FlushError> { Err(azos_drv_api::block::FlushError::Io) }
+    fn fua_commit(&self) -> bool { false }
+    fn discard_supported(&self) -> bool { false }
+    fn discard(&self, _runs: &[(u64, u32)]) -> Result<(), DiscardError> { Err(DiscardError::Unsupported) }
+    fn set_write_observer(&self, _f: fn(u64, u32)) {}
+    fn set_read_observer(&self, _f: fn(u64, u32), _held: fn(u64, u32) -> bool) {}
+    fn partition_count(&self) -> u32 { 0 }
+    fn partition(&self, _index: u32) -> Option<(u64, u64)> { None }
+}
+
+/// Where a volume's device is. Named when the volume is built for a device
+/// this crate drives (a stick's, `usbvol`); handed in once at boot for the
+/// boot disk, whose block layer the kernel owns and this crate does not name.
+/// One thin pointer to a `'static` fat one, so a device call costs one load
+/// more than a fixed `&dyn`, and no lock.
+struct DevSlot(core::sync::atomic::AtomicPtr<&'static dyn VolDev>);
+
+impl DevSlot {
+    const fn new(d: &'static &'static dyn VolDev) -> DevSlot {
+        DevSlot(core::sync::atomic::AtomicPtr::new(d as *const &'static dyn VolDev as *mut &'static dyn VolDev))
     }
-    fn write_quiet(&self, sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
-        blkdev::write_quiet(sector, count, buf)
+
+    #[inline]
+    fn get(&self) -> &'static dyn VolDev {
+        // SAFETY: the slot only ever holds a `&'static &'static dyn VolDev`
+        // (`new`, `install_boot_disk`), never null.
+        unsafe { *self.0.load(core::sync::atomic::Ordering::Acquire) }
     }
-    fn write_run(&self, sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), ()> {
-        blkdev::write_run(sector, count, buf, preflush, fua)
-    }
-    fn flush(&self) -> Result<(), azos_drv_api::block::FlushError> { blkdev::flush() }
-    fn fua_commit(&self) -> bool { blkdev::fua_commit() }
-    fn discard_supported(&self) -> bool { blkdev::DISCARD }
-    fn discard(&self, runs: &[(u64, u32)]) -> Result<(), DiscardError> {
-        blkdev::discard(runs)
-    }
-    fn set_write_observer(&self, f: fn(u64, u32)) { blkdev::set_write_observer(f) }
-    fn set_read_observer(&self, f: fn(u64, u32), held: fn(u64, u32) -> bool) { blkdev::set_read_observer(f, held) }
-    fn partition_count(&self) -> u32 { dev::partition::count() }
-    fn partition(&self, index: u32) -> Option<(u64, u64)> { dev::partition::partition(index) }
 }
 
 /// The boot volume, `/fat`.
 pub static BOOT: Vol = Vol::new(
-    &BootDev,
+    &dev::BOOT_DISK,
     Knobs { writeback: dev::WRITEBACK, ticketed: dev::TICKETED, fs_type: dev::FS_TYPE, stamp: dev::STAMP_FS },
     &FAT32_FS,
     VolCache::Boot(&BOOT_CACHE),
 );
+
+/// The boot disk the kernel's block layer drives, as [`BOOT`]'s device from
+/// now on. Once, at boot, before [`fat32_mount`].
+pub fn install_boot_disk(d: &'static &'static dyn VolDev) {
+    BOOT.dev.0.store(d as *const &'static dyn VolDev as *mut &'static dyn VolDev, core::sync::atomic::Ordering::Release);
+}
 
 // ── FAT32 on-disk structures ──────────────────────────────────────────────────
 
@@ -629,7 +649,7 @@ impl Fat32Vol {
 /// first argument.
 pub struct Vol {
     /// The device the volume sits on.
-    dev: &'static dyn VolDev,
+    dev: DevSlot,
     /// The knobs that differ per volume.
     knobs: Knobs,
     /// The volume as a VFS backend (its page cache and unmount name it).
@@ -791,10 +811,15 @@ pub struct Vol {
 }
 
 impl Vol {
+    #[inline]
+    fn dev(&self) -> &'static dyn VolDev {
+        self.dev.get()
+    }
+
     /// A volume over `dev`, served as `fs`, caching its sectors in `cache`.
-    pub const fn new(dev: &'static dyn VolDev, knobs: Knobs, fs: &'static Fat32Fs, cache: VolCache) -> Vol {
+    pub const fn new(dev: &'static &'static dyn VolDev, knobs: Knobs, fs: &'static Fat32Fs, cache: VolCache) -> Vol {
         Vol {
-            dev,
+            dev: DevSlot::new(dev),
             knobs,
             fs,
             sector_cache: cache,
@@ -1568,7 +1593,7 @@ struct BlkDev(&'static Vol);
 
 impl crate::bcache::BlockDev for BlkDev {
     fn geometry(&self) -> azos_drv_api::block::Geometry {
-        let d = &self.0.dev;
+        let d = self.0.dev();
         azos_drv_api::block::Geometry { sectors: d.capacity_sectors(), fua: d.fua_commit() }
     }
 
@@ -1578,10 +1603,10 @@ impl crate::bcache::BlockDev for BlkDev {
         // Quiet: this runs with `SECTOR_CACHE` held (`device_flush`'s
         // write-back pass), and the observer takes it.
         let r = match (req.op, req.data) {
-            (BlockOp::Read, BlockData::Read(buf)) => v.dev.read_quiet(dev_lba(v, req.sector), req.count, buf),
-            (BlockOp::Write, BlockData::Write(buf)) if req.flags == 0 => v.dev.write_quiet(dev_lba(v, req.sector), req.count, buf),
+            (BlockOp::Read, BlockData::Read(buf)) => v.dev().read_quiet(dev_lba(v, req.sector), req.count, buf),
+            (BlockOp::Write, BlockData::Write(buf)) if req.flags == 0 => v.dev().write_quiet(dev_lba(v, req.sector), req.count, buf),
             // The epoch flush rides in the request.
-            (BlockOp::Write, BlockData::Write(buf)) => v.dev.write_run(
+            (BlockOp::Write, BlockData::Write(buf)) => v.dev().write_run(
                 dev_lba(v, req.sector),
                 req.count,
                 buf,
@@ -1841,12 +1866,12 @@ fn wb_write_back(v: &'static Vol, _claim: &WbClaim, upto: u64, commit: bool) -> 
         // run's own lines (they are cleaned at the checkin below), so equal
         // means no other line is dirty, of any epoch.
         let last = commit
-            && v.dev.fua_commit()
+            && v.dev().fua_commit()
             && v.sector_cache.lock().dirty_count() == run.blocks as usize;
         // One request: the flush the epoch rule asks for (`flush_first`) goes
         // out ahead of the data with no round trip to this task between them
         // (`Unsupported`, a device with nothing to flush, passes as before).
-        let r = v.dev.write_run(
+        let r = v.dev().write_run(
             dev_lba(v, run.lba), run.sectors, &stage[..bytes], run.flush_first || last, last);
         if r.is_ok() && run.flush_first {
             v.sector_cache.lock().note_ordering_flush();
@@ -2131,13 +2156,13 @@ pub fn fat32_volume_base_on(v: &'static Vol) -> u64 {
 /// medium from sector 0. A partition that fails either check is skipped, not
 /// fatal: a GPT disk may carry other filesystems before the FAT one.
 fn select_volume(v: &'static Vol) -> (u64, u64) {
-    for i in 0..v.dev.partition_count() {
-        let (start, len) = match v.dev.partition(i) {
+    for i in 0..v.dev().partition_count() {
+        let (start, len) = match v.dev().partition(i) {
             Some(p) => p,
             None => continue,
         };
         let mut s0 = [0u8; SECTOR_SIZE];
-        if v.dev.read_quiet(start, 1, &mut s0).is_err() {
+        if v.dev().read_quiet(start, 1, &mut s0).is_err() {
             continue;
         }
         let bpb = unsafe { &*(s0.as_ptr() as *const Fat32Bpb) };
@@ -2261,9 +2286,9 @@ fn fat32_cache_reset(v: &'static Vol) {
     // the first bump and the drop read the previous medium's lines under the
     // new value.
     write_gen_bump(v);
-    v.dev.set_write_observer(fat32_on_medium_write);
+    v.dev().set_write_observer(fat32_on_medium_write);
     if v.knobs.writeback {
-        v.dev.set_read_observer(fat32_before_medium_read, fat32_medium_read_would_wait);
+        v.dev().set_read_observer(fat32_before_medium_read, fat32_medium_read_would_wait);
     }
 }
 
@@ -2305,7 +2330,7 @@ fn read_sector(v: &'static Vol, sector: u32, buf: &mut [u8; SECTOR_SIZE]) -> Res
     // Miss — fetch from the device with the cache lock released.
     crate::census::count(crate::census::DEV_READS);
     pi_io_probe();
-    v.dev.read_quiet(dev_lba(v, sector as u64), 1, buf)?;
+    v.dev().read_quiet(dev_lba(v, sector as u64), 1, buf)?;
     v.sector_cache.lock().install(sector as u64, buf, token);
     Ok(())
 }
@@ -2323,7 +2348,7 @@ fn read_sector_with(v: &'static Vol, sector: u32, buf: &mut [u8; SECTOR_SIZE], r
     }
     crate::census::count(crate::census::DEV_READS);
     pi_io_probe();
-    v.dev.read_quiet(dev_lba(v, sector as u64), 1, buf)
+    v.dev().read_quiet(dev_lba(v, sector as u64), 1, buf)
 }
 
 /// [`fat32_cache_stats_on`] on the boot volume ([`BOOT`]).
@@ -2582,7 +2607,7 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
     let medium = if part_len != 0 {
         part_len
     } else {
-        v.dev.capacity_sectors().saturating_sub(base)
+        v.dev().capacity_sectors().saturating_sub(base)
     };
     if medium != 0 && bpb.tot_sec32 as u64 > medium && !cfg!(feature = "fat-medium-bound-canary") {
         return Err(());
@@ -3344,7 +3369,7 @@ fn read_run_cached(v: &'static Vol, first: u32, run: u32, dst: &mut [u8], retain
     };
     let o = hit as usize * SECTOR_SIZE;
     crate::census::count(crate::census::DEV_READS);
-    v.dev.read_quiet(dev_lba(v, (first + hit) as u64), run - hit, &mut dst[o..])?;
+    v.dev().read_quiet(dev_lba(v, (first + hit) as u64), run - hit, &mut dst[o..])?;
     for k in hit..run {
         let o = k as usize * SECTOR_SIZE;
         let mut c = v.sector_cache.lock();
@@ -3919,7 +3944,7 @@ fn write_sector_device(v: &'static Vol, sector: u32, buf: &[u8; SECTOR_SIZE]) ->
     // the comment below rules out).
     if cfg!(feature = "write-gen-early-canary") { write_gen_bump(v); }
     pi_io_probe();
-    let r = v.dev.write_quiet(dev_lba(v, sector as u64), 1, buf);
+    let r = v.dev().write_quiet(dev_lba(v, sector as u64), 1, buf);
     if r.is_err() {
         // What the device holds now is unknown; the old line must not answer.
         v.sector_cache.lock().invalidate(sector as u64);
@@ -4377,7 +4402,7 @@ fn release_held(v: &'static Vol, upto: u64) -> usize {
 /// Is a released chain discarded at all (the option is on and the device has
 /// not refused)?
 fn discard_enabled(v: &'static Vol) -> bool {
-    v.dev.discard_supported() && !v.discard_off.load(core::sync::atomic::Ordering::Relaxed)
+    v.dev().discard_supported() && !v.discard_off.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Sector runs of freed clusters, gathered up to Kconfig `FS_DISCARD_RUNS`
@@ -4420,7 +4445,7 @@ impl DiscardBatch {
         if self.n == 0 {
             return;
         }
-        match v.dev.discard(&self.runs[..self.n]) {
+        match v.dev().discard(&self.runs[..self.n]) {
             Ok(()) | Err(DiscardError::Io) => {}
             Err(DiscardError::Unsupported) => {
                 v.discard_off.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -5353,7 +5378,7 @@ fn device_flush(v: &'static Vol) -> Result<(), FsError> {
 
 /// The device flush alone, with the driver's answer mapped to `FsError`.
 fn device_flush_raw(v: &'static Vol) -> Result<(), FsError> {
-    match v.dev.flush() {
+    match v.dev().flush() {
         Ok(()) => Ok(()),
         Err(azos_drv_api::block::FlushError::Unsupported) => Err(FsError::Unsupported),
         Err(azos_drv_api::block::FlushError::Io) => Err(FsError::Io),
@@ -7990,7 +8015,7 @@ fn fat32_free_clusters_scan(v: &'static Vol) -> Result<u32, ()> {
         // device does not have yet. Not installed on a miss (a scan of the
         // whole FAT would evict everything hot).
         if !v.sector_cache.lock().peek(lba as u64, &mut buf) {
-            v.dev.read_quiet(dev_lba(v, lba as u64), 1, &mut buf)?;
+            v.dev().read_quiet(dev_lba(v, lba as u64), 1, &mut buf)?;
         }
         for k in 0..SECTOR_SIZE / 4 {
             let c = first + k as u32;

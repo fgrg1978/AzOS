@@ -420,9 +420,7 @@ pub mod blkdev {
     /// The kernel's `blkdev::DISCARD`.
     pub const DISCARD: bool = !azos_limits::BLK_DISCARD_OFF;
 
-    /// The kernel's `blkdev::DiscardError`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum DiscardError { Unsupported, Io }
+    pub use azos_drv_api::block::DiscardError;
 
     /// The kernel's `blkdev::discard`: the sectors read as zeros afterwards,
     /// on the medium and in the durable image alike.

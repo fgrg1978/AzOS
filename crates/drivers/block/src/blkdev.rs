@@ -566,14 +566,7 @@ pub fn fua_commit() -> bool {
 pub const DISCARD: bool = !azos_limits::BLK_DISCARD_OFF;
 
 /// Why [`discard`] did not discard.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiscardError {
-    /// No device behind the request layer, or one without the command: the
-    /// caller stops asking.
-    Unsupported,
-    /// The device failed the command.
-    Io,
-}
+pub use azos_drv_api::block::DiscardError;
 
 /// Tell the device that the sectors of `runs` (`(first sector, sectors)`)
 /// hold nothing worth keeping (Kconfig `BLK_DISCARD`: `online` discards one

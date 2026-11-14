@@ -13,7 +13,7 @@
 //! device and the knobs:
 //!
 //! - the device: the [`Disk`] the kernel attaches (the stick's request queue),
-//!   and the stick's own partition table ([`azos_drv_block::partition::parse`]
+//!   and the stick's own partition table ([`azos_drv_api::partition::parse`]
 //!   at attach; the boot disk's published table is not the stick's);
 //! - write-through (no `FS_WRITEBACK`): a stick is pulled out without asking,
 //!   and a write that returned is then on it, not in a cache waiting for the
@@ -49,7 +49,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use azos_drv_api::block::FlushError;
-use azos_drv_block::partition::{self as table, PartError, Table};
+use azos_drv_api::partition::{self as table, PartError, Table};
 use azos_sync::SpinLock;
 
 use crate::fat32::{self, VolDev};
@@ -152,9 +152,11 @@ impl VolDev for UsbDev {
     }
 }
 
+static USB_DEV: &dyn VolDev = &UsbDev;
+
 /// The stick's volume: the FAT32 code over [`UsbDev`].
 pub static USB: fat32::Vol = fat32::Vol::new(
-    &UsbDev,
+    &USB_DEV,
     fat32::Knobs {
         writeback: false,
         ticketed: false,

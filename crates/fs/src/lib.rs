@@ -11,10 +11,12 @@ pub mod vfs;
 pub mod fat32;
 /// What `fat32::BOOT` (the boot volume, `/fat`) sits on and its knobs:
 /// `fat32.rs` reads them from its sibling `fat32_dev`, so a host suite that
-/// pulls the file gives its own disk. Every other volume is a `fat32::Vol`
+/// pulls the file gives its own disk. The kernel hands the boot disk in at
+/// boot (`fat32::install_boot_disk`); every other volume is a `fat32::Vol`
 /// over a device of its own (`usbvol`).
 mod fat32_dev {
-    pub(crate) use azos_drv_block::{blkdev, partition};
+    /// The boot volume's device until the kernel installs the boot disk.
+    pub(crate) static BOOT_DISK: &dyn crate::fat32::VolDev = &crate::fat32::NoDisk;
     /// Kconfig `FS_WRITEBACK`.
     pub(crate) const WRITEBACK: bool = azos_limits::FS_WRITEBACK;
     pub(crate) const FS_TYPE: u32 = crate::vfs::FS_TYPE_FAT32;

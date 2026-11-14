@@ -30,6 +30,7 @@ pub mod plic {
 }
 
 /// The partition table parser and the published table `Cap<Disk>` is scoped
-/// by partition (see `partition.rs`) — the REAL module: it names only `core`.
+/// by partition (see `partition.rs`) — the REAL module, over the class crate's
+/// decoder.
 #[path = "../../../../../../crates/drivers/block/src/partition.rs"]
 pub mod partition;

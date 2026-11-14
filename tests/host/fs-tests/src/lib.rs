@@ -39,7 +39,34 @@ mod fat32;
 // `crates/fs/src/lib.rs` gives them: the shim disk.
 #[allow(dead_code)]
 mod fat32_dev {
-    pub(crate) use azos_drv_block::{blkdev, partition};
+    use azos_drv_block::{blkdev, partition};
+    use crate::fat32::{DiscardError, VolDev};
+
+    /// The kernel's `boot::boot_disk`, over the shim disk.
+    struct ShimDisk;
+
+    impl VolDev for ShimDisk {
+        fn capacity_sectors(&self) -> u64 { blkdev::capacity_sectors() }
+        fn read_quiet(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+            blkdev::read_quiet(sector, count, buf)
+        }
+        fn write_quiet(&self, sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
+            blkdev::write_quiet(sector, count, buf)
+        }
+        fn write_run(&self, sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), ()> {
+            blkdev::write_run(sector, count, buf, preflush, fua)
+        }
+        fn flush(&self) -> Result<(), azos_drv_api::block::FlushError> { blkdev::flush() }
+        fn fua_commit(&self) -> bool { blkdev::fua_commit() }
+        fn discard_supported(&self) -> bool { blkdev::DISCARD }
+        fn discard(&self, runs: &[(u64, u32)]) -> Result<(), DiscardError> { blkdev::discard(runs) }
+        fn set_write_observer(&self, f: fn(u64, u32)) { blkdev::set_write_observer(f) }
+        fn set_read_observer(&self, f: fn(u64, u32), held: fn(u64, u32) -> bool) { blkdev::set_read_observer(f, held) }
+        fn partition_count(&self) -> u32 { partition::count() }
+        fn partition(&self, index: u32) -> Option<(u64, u64)> { partition::partition(index) }
+    }
+
+    pub(crate) static BOOT_DISK: &dyn VolDev = &ShimDisk;
     pub(crate) const WRITEBACK: bool = azos_limits::FS_WRITEBACK;
     pub(crate) const FS_TYPE: u32 = crate::vfs::FS_TYPE_FAT32;
     pub(crate) const STAMP_FS: u32 = crate::vfs::STAMP_FS_FAT32;
@@ -8081,13 +8108,14 @@ mod fatcache {
     /// of it):
     /// * `blkdev::write` is coherent by construction (it notifies) — any
     ///   number of callers;
-    /// * `blkdev::write_quiet` (no notification) only in `fat32.rs`, whose
-    ///   write path updates the cache itself, and `kernel/src/boot/swap.rs`,
+    /// * `blkdev::write_quiet` (no notification) only in
+    ///   `kernel/src/boot/boot_disk.rs`, FAT32's device, whose write path
+    ///   updates the cache itself, and `kernel/src/boot/swap.rs`,
     ///   whose partition the cache never holds and which writes with the swap
     ///   mutex held: the observer takes the cache's lock, and a task holding
     ///   that lock may be faulting on a swapped page, waiting for the mutex;
     /// * `blkdev::discard(` (no notification: it moves no bytes anyone holds)
-    ///   only in `fat32.rs`, which discards chains still allocated and
+    ///   only in `boot_disk.rs`, for FAT32, which discards chains still allocated and
     ///   unreachable by name, and `kernel/src/boot/swap.rs`, whose partition
     ///   the cache never holds (azvol's freed blocks discard through
     ///   `Blocks::discard_blocks` on a `Part<Boot>`, called only by
@@ -8137,9 +8165,9 @@ mod fatcache {
         azvol_discard.dedup();
         virtio.dedup();
         mmc.dedup();
-        assert_eq!(quiet, ["crates/fs/src/fat32.rs", "kernel/src/boot/swap.rs"],
+        assert_eq!(quiet, ["kernel/src/boot/boot_disk.rs", "kernel/src/boot/swap.rs"],
                    "write_quiet outside FAT32's write path and the swap area");
-        assert_eq!(discard, ["crates/fs/src/fat32.rs", "kernel/src/boot/swap.rs"],
+        assert_eq!(discard, ["kernel/src/boot/boot_disk.rs", "kernel/src/boot/swap.rs"],
                    "a discard outside FAT32's released chains and the swap area");
         assert_eq!(azvol_discard, ["crates/fs/src/azvol/volume.rs"],
                    "azvol's freed blocks are discarded by the volume alone, through its partition device");

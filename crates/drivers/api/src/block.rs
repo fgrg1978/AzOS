@@ -184,6 +184,16 @@ pub enum BlockError {
     Invalid,
 }
 
+/// Why a discard did not discard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscardError {
+    /// No device behind the request layer, or one without the command: the
+    /// caller stops asking.
+    Unsupported,
+    /// The device failed the command.
+    Io,
+}
+
 impl From<BlockError> for FlushError {
     fn from(e: BlockError) -> FlushError {
         match e {

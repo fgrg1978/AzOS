@@ -282,7 +282,6 @@ envelope-delete-canary = []
 azos_mm = { workspace = true }
 azos_sync = { workspace = true }
 azos_drv_sys   = { workspace = true }
-azos_drv_block = { workspace = true }
 azos_drv_api   = { workspace = true }
 azos_common = { workspace = true }
 azos_limits = { workspace = true }

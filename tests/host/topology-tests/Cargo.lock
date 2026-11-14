@@ -117,6 +117,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_drv_api"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_devif",
+]
+
+[[package]]
 name = "azos_hwbus"
 version = "0.1.0"
 dependencies = [
@@ -538,6 +546,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_devif",
+ "azos_drv_api",
  "azos_hwbus",
  "azos_limits",
  "topology_seed_test_sync",

@@ -594,7 +594,6 @@ dependencies = [
  "azos_crypto",
  "azos_devif",
  "azos_drv_api",
- "azos_drv_block",
  "azos_drv_sys",
  "azos_idl",
  "azos_limits",

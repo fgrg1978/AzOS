@@ -29,4 +29,5 @@
 pub mod block;
 pub mod console;
 pub mod net;
+pub mod partition;
 pub mod recovery;
