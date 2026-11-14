@@ -98,7 +98,7 @@ Source: `crates/core/*/Cargo.toml` and the `//!` header of each `lib.rs`.
 | `iommu` | IOMMU support behind one interface. |
 | `irqchip` | Which interrupt controller a boot uses and who owns each external line. |
 | `hwbus` | The runtime hardware bus (device table logic). |
-| `bus` | I2C, SPI, CAN, USB host and device controllers, the UART bridge, and the kernel's `hwbus` instance. |
+| `bus` | I2C, SPI, CAN (the controller and the MCP2515), USB host and device controllers, the UART bridge, and the kernel's `hwbus` instance. |
 | `pci` | PCI/PCIe enumeration over ECAM, against an injected config space. |
 | `dtb` | The flattened device tree parser (`no_std`, no heap). |
 | `fb` | The generic framebuffer object fed by whichever source the platform has. |
