@@ -481,6 +481,7 @@ members = [
     "crates/core/ota",
     "crates/core/crypto",
     "crates/core/trace",
+    "crates/core/irq",
     "crates/core/ktest",
     "crates/core/chaos",
     "crates/core/decision",
@@ -632,6 +633,7 @@ azos_libsys    = { path = "crates/core/libsys" }
 azos_ota       = { path = "crates/core/ota" }
 azos_scsi      = { path = "crates/drivers/scsi" }
 azos_trace     = { path = "crates/core/trace" }
+azos_irq       = { path = "crates/core/irq" }
 azos_ktest     = { path = "crates/core/ktest" }
 azos_chaos     = { path = "crates/core/chaos" }
 azos_decision  = { path = "crates/core/decision" }

@@ -668,7 +668,7 @@ fn sc_one_wait() -> Verdict {
         match wait_event(port, 2000) {
             Some((KEY_IRQ, PORT_EVENT_IRQ, _)) => {
                 irq = true;
-                let _ = irq_bind::irq_ack_unmask(ONE_LINE, me);
+                let _ = irq_bind::irq_ack_unmask(&azos_drv_irqchip::CHIP, ONE_LINE, me);
             }
             Some((KEY_CALLS, PORT_EVENT_CALLS, _)) => {
                 let mut req = MsgDesc::default();
@@ -705,7 +705,7 @@ fn sc_one_wait() -> Verdict {
             }
         }
     }
-    irq_bind::irq_unbind_all(me);
+    irq_bind::irq_unbind_all(&azos_drv_irqchip::CHIP, me);
     irq_bind::set_test_line(None);
     verdict?;
     crate::ktest::wait("the caller was never answered", || ONE_RC.load(Ordering::Acquire) != NOT_YET)?;

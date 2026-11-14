@@ -1371,4 +1371,4 @@ pub use syscall_frame::SyscallFrame;
 // ──────────────────────────────────────────────────────────────────────────
 
 mod contract;
-pub use contract::{ArchEntry, ArchPlatform, FirmwareMemory, LineHooks};
+pub use contract::{ArchEntry, ArchPlatform, FirmwareMemory, MsiHooks};

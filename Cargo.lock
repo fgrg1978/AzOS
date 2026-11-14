@@ -431,6 +431,7 @@ name = "azos_drv_irqchip"
 version = "0.1.0"
 dependencies = [
  "azos_arch",
+ "azos_irq",
  "azos_limits",
 ]
 
@@ -703,6 +704,7 @@ dependencies = [
  "azos_drv_block",
  "azos_drv_bus",
  "azos_drv_sys",
+ "azos_irq",
  "azos_limits",
  "azos_mm",
  "azos_rings",
@@ -710,6 +712,14 @@ dependencies = [
  "azos_sync",
  "azos_trace",
  "wcet-macro",
+]
+
+[[package]]
+name = "azos_irq"
+version = "0.1.0"
+dependencies = [
+ "azos_decision",
+ "azos_sync",
 ]
 
 [[package]]
@@ -764,6 +774,7 @@ dependencies = [
  "azos_inspect",
  "azos_iommu",
  "azos_ipc",
+ "azos_irq",
  "azos_kill_switch",
  "azos_ktest",
  "azos_limits",
@@ -1181,6 +1192,7 @@ dependencies = [
  "azos_hv",
  "azos_idl",
  "azos_ipc",
+ "azos_irq",
  "azos_limits",
  "azos_linux_abi",
  "azos_linux_rt",

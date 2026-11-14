@@ -50,7 +50,7 @@ cap-close-no-event-canary = []
 fork-revoke-canary = []
 # `crates/core/ipc/src/irq_bind.rs` gates its in-kernel-test hooks on
 # `any(test, feature = "ktest")`; declared so that cfg is a known one here.
-ktest = []
+ktest = ["azos_irq/ktest"]
 # Gate canary (D3/L4 lazy revocation, `cap.rs` `revocation_in_flight`): a
 # capability derived from a revoked one is not refused before the sweep frees
 # it. Never in a real build.
@@ -192,6 +192,9 @@ azos_sched = { path = "../ipc_sched", package = "syscall_test_ipc_sched" }
 # Scoped to this crate: motor_cap needs
 # azos_drv_actuator::motor_pid. See shims/ipc_drivers.
 syscall_test_ipc_drivers = { path = "../ipc_drivers" }
+# `irq_bind.rs`: the ring-3 line table and the controller contract (the real
+# crate, over the same sync stand-in).
+azos_irq = { path = "../irq", package = "syscall_test_irq" }
 # `memobj.rs` allocates/frees the region's backing pages directly. Same crates
 # the outer package's own `azos_mm`/`azos_arch` dependencies point
 # at -- Cargo unifies identical paths into one compiled crate, so these are

@@ -1149,7 +1149,7 @@ switch-census = ["azos_sched/switch-census"]
 x86-limine = []
 # Kconfig KTEST: the in-kernel test registry's runner
 # (kernel/src/ktest.rs) and every `ktest!` test. Off: none of it is compiled.
-ktest = ["dep:azos_ktest", "azos_sync/ktest", "azos_sched/ktest", "azos_ipc/ktest", "azos_fs/ktest", "azos_syscall/ktest", "azos_mm/ktest", "azos_safety_core?/ktest"]
+ktest = ["dep:azos_ktest", "azos_sync/ktest", "azos_sched/ktest", "azos_ipc/ktest", "azos_irq/ktest", "azos_fs/ktest", "azos_syscall/ktest", "azos_mm/ktest", "azos_safety_core?/ktest"]
 # Kconfig LOCKDEP_Y: lockdep-lite in every kernel of the
 # configuration (crates/core/sync/src/lockdep.rs). `ktest` pulls it in too,
 # and Kconfig LOCKDEP_N / LOCKDEP_KTEST then decide whether it checks.
@@ -1506,6 +1506,7 @@ azos_sync = { workspace = true }
 azos_percpu = { workspace = true }
 azos_drv_base      = { workspace = true }
 azos_drv_irqchip   = { workspace = true }
+azos_irq           = { workspace = true }
 azos_drv_sys       = { workspace = true }
 azos_drv_gpio      = { workspace = true }
 azos_drv_bus       = { workspace = true }

@@ -68,6 +68,7 @@ dependencies = [
  "azos_limits",
  "ipc_test_arch",
  "ipc_test_drivers",
+ "ipc_test_irq",
  "ipc_test_mm",
  "ipc_test_sched",
  "ipc_test_sync",
@@ -166,6 +167,14 @@ dependencies = [
 [[package]]
 name = "ipc_test_drivers"
 version = "0.1.0"
+
+[[package]]
+name = "ipc_test_irq"
+version = "0.1.0"
+dependencies = [
+ "azos_decision",
+ "ipc_test_sync",
+]
 
 [[package]]
 name = "ipc_test_mm"

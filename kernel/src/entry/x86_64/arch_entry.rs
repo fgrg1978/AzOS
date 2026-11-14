@@ -59,7 +59,7 @@ impl ArchEntry for Entry {
     fn irq_triggers(&self, triggers: Option<azos_dtb::IrqTriggers>) {
         crate::boot_hooks::irq_triggers(triggers)
     }
-    fn line_hooks(&self) -> azos_arch_api::LineHooks { crate::boot_hooks::line_hooks() }
+    fn msi_hooks(&self) -> azos_arch_api::MsiHooks { crate::boot_hooks::msi_hooks() }
     fn irq_routing_init(&self, hart_id: usize) { crate::boot_hooks::irq_routing_init(hart_id) }
     fn smp_probe(&self, fw_table: usize) { crate::boot_hooks::smp_probe(fw_table) }
     fn timer_init(&self) { crate::boot_hooks::timer_init() }

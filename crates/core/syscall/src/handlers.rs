@@ -4053,7 +4053,7 @@ fn cap_lookup_in_own_table(kind: azos_abi::cap::CapType, resource: u32) -> i64 {
 /// acknowledged by `tid`: the handler quietened its device, and the line may be
 /// delivered again. 0 when it is, 1 when the handler's budget is spent and
 /// the line stays masked until its reservation is replenished
-/// (`irq_bind::irq_sc_throttle` unmasks it), `NotFound` when nobody binds it.
+/// (`azos_irq::lines::irq_sc_throttle` unmasks it), `NotFound` when nobody binds it.
 ///
 /// The unmask is the interrupt controller's, per ISA:
 /// * riscv64: a line ring 3 bound was masked and completed by the
@@ -4079,124 +4079,85 @@ pub fn sys_irq_ack(tid: u32, irq: u32) -> i64 {
     }
 }
 
-/// The controller half of [`sys_irq_ack`].
+/// The controller half of [`sys_irq_ack`]: a line ring 3 still holds is
+/// unmasked (`IrqChip::unmask`). Host test builds have no controller.
 fn arch_irq_unmask(irq: u32) {
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(target_os = "none")]
     {
-        if azos_drv_irqchip::user_irq::owned(irq) {
-            // The hart that took the line's first delivery since its bind
-            //, once per bind: the `riscv64 ring-3 irq` row
-            // compares it with the route and the owner's pin.
+        use azos_drv_irqchip::{IrqChip, CHIP};
+        if CHIP.owned(irq) {
+            // The hart that took the line's first delivery since its bind,
+            // once per bind: the `riscv64 ring-3 irq` row compares it with
+            // the route and the owner's pin.
+            #[cfg(target_arch = "riscv64")]
             if let Some(taken) = azos_drv_irqchip::user_irq::first_delivery(irq) {
                 azos_drv_sys::kprintln!(
                     "[IRQ] ring-3 line {} taken on hart {} (routed to hart {})",
                     irq, taken,
                     azos_drv_irqchip::user_irq::routed_hart(irq).map_or(-1, |h| h as i64));
             }
-            // Canary: an ACK that does not unmask (see the aarch64 arm).
-            #[cfg(not(feature = "irq-ack-canary"))]
-            azos_drv_irqchip::user_irq::unmask(irq);
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    {
-        if azos_arch::irq::gic::user_spi_owned(irq) {
             // Canary: an ACK that does not unmask. The second interrupt of
             // `userspace/tests/captest`'s IRQ section never arrives.
             #[cfg(not(feature = "irq-ack-canary"))]
-            azos_arch::irq::gic::enable_spi(irq);
+            CHIP.unmask(irq);
         }
     }
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    {
-        if azos_drv_irqchip::user_irq::owned(irq) {
-            #[cfg(not(feature = "irq-ack-canary"))]
-            azos_drv_irqchip::user_irq::unmask(irq);
-        }
-    }
-    #[cfg(not(any(target_arch = "riscv64", target_os = "none")))]
+    #[cfg(not(target_os = "none"))]
     {
         let _ = irq;
     }
 }
 
-/// Whether this ISA's interrupt controller can hand `irq` to ring 3, checked
-/// before a binding is stored. aarch64: an SPI the kernel did not route for
-/// itself (`azos_arch::irq::gic::user_spi_bindable`). riscv64: a source the
-/// kernel did not enable for itself (`azos_drv_irqchip::user_irq::bindable`;
-/// It used to take any line the capability named, the
-/// console's included). Host test builds take any line.
+/// Whether this build's interrupt controller can hand `irq` to ring 3,
+/// checked before a binding is stored (`IrqChip::bindable`: a line the
+/// controller has that the kernel did not take for itself, the console's
+/// included). Host test builds take any line.
 #[inline]
 pub(crate) fn arch_irq_bindable(irq: u32) -> bool {
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    #[cfg(target_os = "none")]
     {
-        azos_arch::irq::gic::user_spi_bindable(irq)
+        azos_drv_irqchip::IrqChip::bindable(&azos_drv_irqchip::CHIP, irq)
     }
-    #[cfg(target_arch = "riscv64")]
-    {
-        azos_drv_irqchip::user_irq::bindable(irq)
-    }
-    #[cfg(not(any(target_arch = "riscv64", all(target_arch = "aarch64", target_os = "none"))))]
+    #[cfg(not(target_os = "none"))]
     {
         let _ = irq;
         true
     }
 }
 
-/// After a binding of `irq` was stored: route/enable the line on CPU `cpu`
-/// with the trigger the device tree gave it, and from then on the
-/// external-interrupt handler delivers it mask-until-ACK. `false` when the
-/// interrupt controller cannot deliver the line; the caller then undoes the
-/// binding ([`route_stored_binding`]).
+/// After a binding of `irq` was stored: take the line for ring 3 on CPU `cpu`
+/// with the trigger the firmware gave it (`IrqChip::route_user`), and from
+/// then on the external-interrupt handler delivers it mask-until-ACK. `false`
+/// when the interrupt controller cannot deliver the line; the caller then
+/// undoes the binding ([`route_stored_binding`]).
 ///
-/// aarch64: GIC SPI (`gic::user_spi_bind`) routed to the affinity of CPU
-/// `cpu` (`azos_arch::cpu::cpu_mpidr`; a CPU that has not come up falls
-/// back to the binding PE); refused for an SPI past the distributor's
-/// `GICD_TYPER.ITLinesNumber`.
-///
-/// riscv64: hart `cpu` if it takes external interrupts, else
-/// the boot hart (`user_irq::target_hart`); a line bound before on another
-/// hart moves (`user_irq::bind`). Refused for a PLIC source the boot probe
-/// found unimplemented, an APLIC source past `riscv,num-sources`, or one the
-/// firmware did not delegate.
-///
+/// aarch64: the GIC SPI, routed to the affinity of CPU `cpu` (a CPU that has
+/// not come up falls back to the binding PE); refused past the distributor's
+/// `GICD_TYPER.ITLinesNumber`. riscv64: hart `cpu` if it takes external
+/// interrupts, else the boot hart; a line bound before on another hart moves;
+/// refused for a PLIC source the boot probe found unimplemented, an APLIC
+/// source past `riscv,num-sources`, or one the firmware did not delegate.
 /// x86_64: the IOAPIC entry, delivered to CPU `cpu`'s LAPIC.
 #[inline]
 pub(crate) fn arch_irq_bound(irq: u32, cpu: u32) -> bool {
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    #[cfg(target_os = "none")]
     {
-        let mpidr = azos_arch::cpu::cpu_mpidr(cpu as usize)
-            .unwrap_or_else(|| azos_arch::cpu::read_mpidr().raw);
-        azos_arch::irq::gic::user_spi_bind(irq, mpidr)
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        use azos_drv_irqchip::user_irq;
-        let tid = azos_sched::current_task_tid();
-        let here = azos_arch::Cpu::hart_id(&azos_arch::ARCH) as u32;
-        #[cfg(not(feature = "irq-route-canary"))]
-        let hart = user_irq::target_hart(cpu.min(i8::MAX as u32) as i8, here);
+        use azos_drv_irqchip::{IrqChip, CHIP};
         // Canary: the old rule, every ring-3 line on the boot hart.
-        #[cfg(feature = "irq-route-canary")]
-        let hart = {
-            let _ = (cpu, here);
-            user_irq::boot_hart()
-        };
-        let before = user_irq::routed_hart(irq);
-        if !user_irq::bind(irq, hart, user_irq::dtb_trigger(irq)) {
-            return false;
-        }
-        if before != Some(hart) {
+        #[cfg(all(target_arch = "riscv64", feature = "irq-route-canary"))]
+        let cpu = azos_drv_irqchip::user_irq::boot_hart();
+        #[cfg(target_arch = "riscv64")]
+        let before = azos_drv_irqchip::user_irq::routed_hart(irq);
+        let Some(_hart) = CHIP.route_user(irq, cpu) else { return false };
+        #[cfg(target_arch = "riscv64")]
+        if before != Some(_hart) {
+            let tid = azos_sched::current_task_tid();
             azos_drv_sys::kprintln!(
                 "[IRQ] ring-3 line {} -> hart {} (owner tid {}, pinned {}, was {})",
-                irq, hart, tid, azos_sched::task_cpu_affinity(tid).unwrap_or(-1),
+                irq, _hart, tid, azos_sched::task_cpu_affinity(tid).unwrap_or(-1),
                 before.map_or(-1, |h| h as i64));
         }
         true
-    }
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    {
-        azos_drv_irqchip::user_irq::bind(irq, cpu, azos_drv_irqchip::user_irq::dtb_trigger(irq))
     }
     #[cfg(not(target_os = "none"))]
     {
@@ -4206,14 +4167,16 @@ pub(crate) fn arch_irq_bound(irq: u32, cpu: u32) -> bool {
 }
 
 /// CPU hotplug (`azos_sched::smp::set_irq_move_hook`): the interrupts bound to
-/// CPU `from` go to `to` through the same controller programming a bind uses
-/// ([`arch_irq_bound`]), or, with `back`, return to `from` when the topology's
-/// `[sched] irq_return` asks. Answers lines, MSI vectors and refusals.
+/// CPU `from` go to `to` through the controller (`IrqChip::route_user`, as a
+/// bind routes), or, with `back`, return to `from` when the topology's
+/// `[sched] irq_return` asks; the owners of moved MSI vectors are told on
+/// their ports. Answers lines, MSI vectors and refusals.
 pub fn irq_move_hook(from: u32, to: u32, back: bool) -> (usize, usize, usize) {
     if back && !azos_topology::get().is_some_and(|t| t.sched_config().irq_return) {
         return (0, 0, 0);
     }
-    let m = azos_ipc::irq_bind::irq_move_cpu(from, to, back, arch_irq_bound);
+    let m = azos_irq::lines::irq_move_cpu(&azos_drv_irqchip::CHIP, from, to, back);
+    azos_ipc::irq_bind::post_moved();
     (m.lines, m.msis, m.failed)
 }
 
@@ -4230,7 +4193,7 @@ fn route_stored_binding_with(irq: u32, tid: u32, route: impl FnOnce(u32) -> bool
     if route(irq) {
         return true;
     }
-    let _ = azos_ipc::irq_bind::irq_unbind(irq, tid);
+    let _ = azos_ipc::irq_bind::irq_unbind(&azos_drv_irqchip::CHIP, irq, tid);
     // Read back after the undo, not assumed: captest's refusal row checks 0.
     azos_drv_sys::kwarn!(
         "[IRQ] ring-3 line {} refused by the interrupt controller (tid {}): -ENODEV, bindings left on the line: {}",
@@ -4244,7 +4207,7 @@ fn route_stored_binding_with(irq: u32, tid: u32, route: impl FnOnce(u32) -> bool
 /// capability was checked) goes, the line is handed back masked, and the port
 /// gets a `PORT_EVENT_SOURCE_GONE`. 0, or `NotFound` when `tid` binds none.
 pub fn sys_irq_unbind(tid: u32, irq: u32) -> i64 {
-    if azos_ipc::irq_bind::irq_remove(irq, tid) {
+    if azos_ipc::irq_bind::irq_remove(&azos_drv_irqchip::CHIP, irq, tid) {
         0
     } else {
         azos_abi::error::Status::NotFound.to_syscall_ret()
@@ -4302,7 +4265,7 @@ pub fn sys_irq_bind(
             // masked now that it is routed, not left live (no overrun to
             // record: it happened before the bind).
             if bound.throttled {
-                irq_hold_lines(tid);
+                irq_hold_lines(&azos_drv_irqchip::CHIP, tid);
             }
             *msg = bound.msi;
             bound.cpu as i64

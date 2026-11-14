@@ -33,6 +33,9 @@ wcet-macro = { path = "../../../crates/core/wcet-macro" }
 azos_sync = { path = "shims/sync", package = "ipc_test_sync" }
 azos_sched = { path = "shims/sched", package = "ipc_test_sched" }
 azos_mm = { path = "shims/mm", package = "ipc_test_mm" }
+# `irq_bind.rs` stands on the ring-3 line table and the controller contract:
+# the real crate, over the sync stand-in above.
+azos_irq = { path = "shims/irq", package = "ipc_test_irq" }
 # `irq_bind.rs`'s `irq_grant_cap` needs `plic::MAX_IRQS`.
 ipc_test_drivers = { path = "shims/drivers" }
 # `memobj.rs` zeroes its pages

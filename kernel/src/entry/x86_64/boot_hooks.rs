@@ -1052,19 +1052,15 @@ pub fn irq_trigger_controller() -> Option<azos_dtb::IrqController> {
 /// Nothing to record: `ioapic::default_trigger` reads the MADT overrides.
 pub fn irq_triggers(_triggers: Option<azos_dtb::IrqTriggers>) {}
 
-/// A ring-3 line: released (masked, redirection entry reset), masked, unmasked.
-pub fn line_hooks() -> azos_arch_api::LineHooks {
-    azos_arch_api::LineHooks {
-        release: azos_drv_irqchip::user_irq::release,
-        mask: azos_drv_irqchip::user_irq::mask,
-        unmask: azos_drv_irqchip::user_irq::unmask,
-        // A message-signalled interrupt targets a LAPIC directly: the vector
-        // is global (one IDT), the message names the CPU.
-        msi_supported: crate::boot::dma::ring3_msi_allowed,
-        msi_alloc: || azos_arch::irq::apic::msi_alloc_one().map(u32::from),
-        msi_free: |v| azos_arch::irq::apic::msi_free(v as u8),
-        msi_enable: |_, _| true,
-        msi_message: |v, cpu| azos_arch::irq::apic::msi(cpu as usize, v as u8),
+/// A message-signalled interrupt targets a LAPIC directly: the vector is
+/// global (one IDT), the message names the CPU.
+pub fn msi_hooks() -> azos_arch_api::MsiHooks {
+    azos_arch_api::MsiHooks {
+        supported: crate::boot::dma::ring3_msi_allowed,
+        alloc: || azos_arch::irq::apic::msi_alloc_one().map(u32::from),
+        free: |v| azos_arch::irq::apic::msi_free(v as u8),
+        enable: |_, _| true,
+        message: |v, cpu| azos_arch::irq::apic::msi(cpu as usize, v as u8),
     }
 }
 

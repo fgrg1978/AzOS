@@ -611,21 +611,22 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     a.irqchip_init(hart_id, fw_table);
     a.irq_enable_early();
     a.console_irq(hart_id, fw_table);
-    // A line whose binding goes at task exit is masked and handed back (`irq_bind::irq_unbind_all`); an overrun masks an idle line and the
-    // replenishment unmasks it (`irq_bind::irq_sc_throttle`, which the
-    // scheduler calls through its hook).
-    // The same hooks in every image, ktest included: the L5 ktest drives a
-    // line no controller has through `irq_bind`'s own test line.
-    let lines = a.line_hooks();
-    azos_ipc::irq_bind::set_line_hooks(lines.release, lines.mask, lines.unmask);
+    // The controller of ring-3 lines is this build's `IrqChip`
+    // (`azos_drv_irqchip::CHIP`), which the line table (`azos_irq::lines`) is
+    // handed by every caller that may name it. The scheduler, below the
+    // implementer, reaches the table for its throttle edges and CPU hotplug
+    // through the two hooks set here; the MSI vector ops are the ISA's.
+    let msi = a.msi_hooks();
     azos_ipc::irq_bind::set_msi_ops(azos_ipc::irq_bind::MsiOps {
-        supported: lines.msi_supported,
-        alloc: lines.msi_alloc,
-        free: lines.msi_free,
-        enable: lines.msi_enable,
-        message: lines.msi_message,
+        supported: msi.supported,
+        alloc: msi.alloc,
+        free: msi.free,
+        enable: msi.enable,
+        message: msi.message,
     });
-    azos_sched::rt::set_irq_sc_hook(azos_ipc::irq_bind::irq_sc_throttle);
+    azos_sched::rt::set_irq_sc_hook(|tid, throttled| {
+        azos_irq::lines::irq_sc_throttle(&azos_drv_irqchip::CHIP, tid, throttled)
+    });
     azos_sched::smp::set_irq_move_hook(azos_syscall::handlers::irq_move_hook);
     // Proxy execution: the pick follows a reservation holder's call to its
     // server, and a lent budget that runs out tells that server.

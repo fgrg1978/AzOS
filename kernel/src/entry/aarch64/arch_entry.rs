@@ -83,7 +83,7 @@ impl ArchEntry for Entry {
         crate::boot_hooks::irq_triggers(triggers)
     }
     #[inline(always)]
-    fn line_hooks(&self) -> azos_arch_api::LineHooks { crate::boot_hooks::line_hooks() }
+    fn msi_hooks(&self) -> azos_arch_api::MsiHooks { crate::boot_hooks::msi_hooks() }
     #[inline(always)]
     fn irq_routing_init(&self, hart_id: usize) { crate::boot_hooks::irq_routing_init(hart_id) }
     #[inline(always)]

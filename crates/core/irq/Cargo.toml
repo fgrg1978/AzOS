@@ -1,0 +1,21 @@
+[package]
+name = "azos_irq"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The interrupt controller contract (IrqChip; MsiDomain specified) and the table of ring-3 lines with their budget state, on any chip. Rank 2: the implementers are in azos_drv_irqchip, and only crates that may name them pick one."
+
+[dependencies]
+# `lines`: the table's lock and its overrun record.
+azos_sync     = { workspace = true }
+azos_decision = { workspace = true }
+
+[features]
+# Kconfig KTEST: `lines`' test line and storm canary.
+ktest = []
+# Host canaries (tests/host/irq-tests); never set in a kernel build.
+irq-throttle-no-mask-canary = []
+irq-ack-ignores-budget-canary = []
+irq-store-takes-busy-canary = []
+irq-move-records-asked-canary = []

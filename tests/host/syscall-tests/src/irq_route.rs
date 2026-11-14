@@ -48,7 +48,7 @@ fn a_refused_route_undoes_the_stored_binding_and_a_routed_one_keeps_it() {
     assert!(irq_bind_port(LINE, tid, port, 1, Route::Any(0)).is_ok());
     assert!(route_stored_binding_with(LINE, tid, |irq| irq == LINE));
     assert_eq!(irq_bindings_of(LINE), 1, "the routed binding was dropped");
-    irq_unbind_all(tid);
+    irq_unbind_all(&azos_irq::fake::FakeChip::NEW, tid);
 }
 
 /// `DEVICE_IRQ_ACK`'s handler answers 0 for a live line and `NotFound` for one
@@ -66,5 +66,5 @@ fn an_ack_answers_for_a_missing_binding() {
     let port = port_for(tid);
     assert!(irq_bind_port(LINE, tid, port, 1, Route::Any(0)).is_ok());
     assert_eq!(sys_irq_ack(tid, LINE), 0);
-    irq_unbind_all(tid);
+    irq_unbind_all(&azos_irq::fake::FakeChip::NEW, tid);
 }

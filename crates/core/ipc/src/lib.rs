@@ -130,8 +130,8 @@ pub use fastcall::{FastIpcReply, FastIpcWait};
 /// marked `Zombie` and long before `do_schedule` frees its pool slot, so
 /// `idx_for_tid(tid)` still resolves and `cap_store::reset` lands on the
 /// right slot. See `cap_store::reset` for what breaks if that ever changes.
-pub fn task_release_all(tid: u32) {
-    release_all(tid, false)
+pub fn task_release_all<C: azos_irq::IrqChip>(chip: &C, tid: u32) {
+    release_all(chip, tid, false)
 }
 
 /// [`task_release_all`] for a task the M4 supervisor is restarting:
@@ -140,11 +140,11 @@ pub fn task_release_all(tid: u32) {
 /// ([`endpoint::endpoint_orphan_all`]). Every other resource — capabilities
 /// included — is released: the successor is a new task and gets its own
 /// grants from the topology, as the first one did.
-pub fn task_release_all_supervised(tid: u32) {
-    release_all(tid, true)
+pub fn task_release_all_supervised<C: azos_irq::IrqChip>(chip: &C, tid: u32) {
+    release_all(chip, tid, true)
 }
 
-fn release_all(tid: u32, keep_named_endpoints: bool) {
+fn release_all<C: azos_irq::IrqChip>(chip: &C, tid: u32, keep_named_endpoints: bool) {
     // ── The order below is load-bearing. Read this before changing it. ──
     //
     // 1. Silence anything that can still *deliver into* this task's resources
@@ -158,7 +158,7 @@ fn release_all(tid: u32, keep_named_endpoints: bool) {
     // binding still points at them means an interrupt belonging to a dead task
     // gets delivered into the port of a live one — the same class of bug as
     // IPC-3 itself, only harder to see because it needs a device to fire.
-    irq_bind::irq_unbind_all(tid);
+    irq_bind::irq_unbind_all(chip, tid);
     // Memory its devices reach: out of their domains (the device stopped
     // first where no IOMMU confines it) before any reference to it goes.
     dma_bind::release_all(tid);

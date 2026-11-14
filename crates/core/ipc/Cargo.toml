@@ -51,9 +51,9 @@ dma-ring3-unconfined-canary = []
 # Host canary (tests/host/syscall-tests `mmio_map.rs`): a map whose flush failed twice is
 # unpinned and forgotten like a refused one, though the domain may still map it.
 dma-map-unpin-canary = []
-# Kconfig KTEST: the hooks only the in-kernel tests use (`irq_bind::canary_storm`,
+# Kconfig KTEST: the hooks only the in-kernel tests use (`lines::canary_storm`,
 # the `irq-storm` canary of ktest `irq_storm_is_contained`). Off: compiled out.
-ktest = []
+ktest = ["azos_irq/ktest"]
 # Canary only: capability tables come from a cache of another type, not the retained cell cache
 # (ktest `cap_table_cache_is_type_stable` goes red).
 cap-table-cross-type-canary = []
@@ -238,6 +238,8 @@ azos_drv_sys      = { workspace = true }
 azos_drv_bus      = { workspace = true }
 azos_dma          = { workspace = true }
 azos_drv_block    = { workspace = true }
+# `irq_bind`: the controller contract and the ring-3 line table.
+azos_irq          = { workspace = true }
 azos_arch = { workspace = true }
 # `ioport_cap`: the ISA's port space (`azos_arch_api::ioport::PORTS`).
 azos_arch_api = { workspace = true }

@@ -512,19 +512,15 @@ pub fn timebase_hz() -> u64 {
     azos_drv_sys::timebase::TIMER_FREQ
 }
 
-/// The PLIC/APLIC line: handed back (masked), masked, unmasked.
+/// MSI for ring 3 only with AIA: the IMSIC identity, enabled in the file of
+/// the hart that binds it.
 #[inline(always)]
-pub fn line_hooks() -> azos_arch_api::LineHooks {
-    azos_arch_api::LineHooks {
-        release: azos_drv_irqchip::user_irq::release,
-        mask: azos_drv_irqchip::user_irq::mask,
-        unmask: azos_drv_irqchip::user_irq::unmask,
-        // MSI for ring 3 only with AIA: the IMSIC identity, enabled in the
-        // file of the hart that binds it.
-        msi_supported: || azos_drv_irqchip::irqchip::is_aia() && crate::boot::dma::ring3_msi_allowed(),
-        msi_alloc: azos_drv_irqchip::irqchip::user_msi_alloc,
-        msi_free: azos_drv_irqchip::irqchip::user_msi_free,
-        msi_enable: |id, hart| {
+pub fn msi_hooks() -> azos_arch_api::MsiHooks {
+    azos_arch_api::MsiHooks {
+        supported: || azos_drv_irqchip::irqchip::is_aia() && crate::boot::dma::ring3_msi_allowed(),
+        alloc: azos_drv_irqchip::irqchip::user_msi_alloc,
+        free: azos_drv_irqchip::irqchip::user_msi_free,
+        enable: |id, hart| {
             // An IMSIC file is enabled by CSR, from its own hart.
             if hart as usize != azos_arch::Cpu::hart_id(&azos_arch::ARCH) {
                 return false;
@@ -532,7 +528,7 @@ pub fn line_hooks() -> azos_arch_api::LineHooks {
             azos_arch::irq::imsic::enable(id);
             true
         },
-        msi_message: |id, hart| {
+        message: |id, hart| {
             azos_drv_irqchip::irqchip::msi_target_addr(hart).map(|a| (a, id))
         },
     }

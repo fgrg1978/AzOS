@@ -57,7 +57,7 @@ STEPS = (
     "split_mega_range", "enforce_wx", "verify_wx",
     "strip_exec_outside_image", "verify_no_exec_outside_image",
     "null_guard", "setup_stack_guard_pages", "kheap::init",
-    "install_vdso", "dtb_irq_triggers", "set_line_hooks",
+    "install_vdso", "dtb_irq_triggers", "set_msi_ops",
 )
 # Steps that map one device each: early_main maps what every ISA maps (the
 # console), and a hook may still map its own devices with a justification.

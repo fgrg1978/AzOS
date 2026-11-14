@@ -73,7 +73,7 @@ impl Drop for Scene {
         azos_sched::set_current_task_tid(0);
         azos_sched::set_current_proc_tid(0);
         for &t in &self.tids {
-            azos_ipc::irq_bind::irq_unbind_all(t);
+            azos_ipc::irq_bind::irq_unbind_all(&azos_irq::fake::FakeChip::NEW, t);
             azos_ipc::port::port_release_all(t);
             azos_ipc::memobj::memobj_release_all(t);
             azos_ipc::cap_store::reset(t);
@@ -770,7 +770,7 @@ fn an_msi_slot_binds_and_answers_its_message() {
     assert_eq!(u64::from_le_bytes(e[..8].try_into().unwrap()), 0x51, "the key");
     assert_eq!(u32::from_le_bytes(e[12..16].try_into().unwrap()), MSI_LINE | 5, "the slot");
     assert_eq!(irq_ack_op(slot), 0);
-    azos_ipc::irq_bind::irq_unbind_all(a);
+    azos_ipc::irq_bind::irq_unbind_all(&azos_irq::fake::FakeChip::NEW, a);
     assert!(!irq_msi_dispatch(77), "the vector is still held after the unbind");
     set_msi_ops(MsiOps { supported: || false, alloc: || None, free, enable, message });
 }

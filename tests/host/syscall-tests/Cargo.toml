@@ -487,6 +487,8 @@ azos_topology = { path = "../../../crates/core/topology", features = ["dev-key"]
 # `link_key.rs` derives the node identity (DICE-ID): the real crypto, not a stand-in.
 azos_crypto = { path = "../../../crates/core/crypto" }
 azos_sync = { path = "../cap-tests/shims/sync", package = "cap_test_sync" }
+# The host controller (`azos_irq::fake`) the IRQ rows hand `irq_bind`.
+azos_irq = { path = "shims/irq", package = "syscall_test_irq" }
 azos_sched = { path = "shims/sched", package = "syscall_test_sched" }
 azos_ipc = { path = "shims/ipc", package = "syscall_test_ipc" }
 syscall_test_drivers = { path = "shims/drivers" }

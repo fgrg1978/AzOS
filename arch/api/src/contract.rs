@@ -170,31 +170,24 @@ pub struct FirmwareMemory {
     pub cpu_source: &'static str,
 }
 
-/// What the kernel does to a ring-3 interrupt line (`azos_ipc::irq_bind`):
-/// function pointers set once at boot, so the binding table stays free of
-/// interrupt-controller code.
+/// What the kernel does for a message-signalled slot a ring-3 driver binds
+/// (`PORT_SRC_IRQ` on an `msi.<k>` slot): function pointers set once at boot
+/// into the ring-3 line table (`azos_irq::lines::MsiOps`). The wired lines go
+/// through `azos_irq::IrqChip` instead.
 #[derive(Clone, Copy)]
-pub struct LineHooks {
-    /// A line's binding went (task exit, or a bind the controller refused):
-    /// mask it and forget its ring-3 ownership.
-    pub release: fn(u32),
-    /// The handler's budget ran out: mask the idle line.
-    pub mask: fn(u32),
-    /// The budget was replenished: the line is delivered again.
-    pub unmask: fn(u32),
-    /// Message-signalled interrupts for ring 3 (`PORT_SRC_IRQ` on an
-    /// `msi.<k>` slot): does this platform deliver them to ring 3?
-    pub msi_supported: fn() -> bool,
+pub struct MsiHooks {
+    /// Does this platform deliver message-signalled interrupts to ring 3?
+    pub supported: fn() -> bool,
     /// A vector (x86_64: a LAPIC vector; riscv64 with AIA: an IMSIC identity)
     /// for one binding.
-    pub msi_alloc: fn() -> Option<u32>,
+    pub alloc: fn() -> Option<u32>,
     /// Give a vector back when its binding goes.
-    pub msi_free: fn(u32),
+    pub free: fn(u32),
     /// Make vector `id` deliverable on CPU `cpu`; `false` when it cannot be
     /// (riscv64: an IMSIC file is enabled by its own hart only).
-    pub msi_enable: fn(u32, u32) -> bool,
+    pub enable: fn(u32, u32) -> bool,
     /// The address and data a device writes to raise `id` on `cpu`.
-    pub msi_message: fn(u32, u32) -> Option<(u64, u32)>,
+    pub message: fn(u32, u32) -> Option<(u64, u32)>,
 }
 
 /// The kernel boot sequence, per ISA (see the module doc for why the kernel,
@@ -347,9 +340,8 @@ pub trait ArchEntry {
     /// Wire the console's receive/transmit interrupt.
     fn console_irq(&self, hart_id: usize, fw_table: usize);
 
-    /// What the kernel does to a ring-3 line: release it at task exit, and
-    /// mask or unmask it (an overrun masks, a replenishment unmasks).
-    fn line_hooks(&self) -> LineHooks;
+    /// The MSI vector ops of ring-3 message-signalled slots.
+    fn msi_hooks(&self) -> MsiHooks;
 
     /// Routing state for ring-3 lines and message-signalled interrupts
     /// (riscv64: the boot hart; aarch64: the ITS).

@@ -82,14 +82,14 @@ Source: `arch/api/src/lib.rs`, `contract.rs`, `isa.rs`, `spin.rs`, `tlb_gen.rs`,
 |---|---|
 | Before and around the console | `pre_console`, `trap_init`, `boot_banner` |
 | Firmware table | `firmware_table`, `kernel_cmdline`, `firmware_memory`, `firmware_done`, `reserve_firmware_table`, `pmm_floor` |
-| Interrupt controller and timer | `irqchip_probe`, `timer_probe`, `irq_trigger_controller`, `irq_triggers`, `irqchip_init`, `irq_enable_early`, `console_irq`, `line_hooks`, `irq_routing_init`, `timer_init` |
+| Interrupt controller and timer | `irqchip_probe`, `timer_probe`, `irq_trigger_controller`, `irq_triggers`, `irqchip_init`, `irq_enable_early`, `console_irq`, `msi_hooks`, `irq_routing_init`, `timer_init` |
 | CPU features | `cpu_features` |
 | Memory map | `kernel_mmio_windows`, `mmu_enabled`, `restrict_low_half`, `verify_guards`, `post_heap`, `map_late_mmio` |
 | Patching and self-tests | `boot_patch`, `boot_selftests` |
 | SMP | `smp_probe`, `wake_secondaries`, `enter_scheduler`, and the secondary-CPU hooks `secondary_tlb_online`, `secondary_irq_init`, `secondary_timer_init`, `secondary_publish_online` |
 | vDSO clock | `timebase_hz`, `vdso_clock`, `vdso_counter_scale` |
 
-`LineHooks` is a table of function pointers (`release`, `mask`, `unmask` and the `msi_*` set) the kernel installs once so the ring-3 interrupt binding table stays free of interrupt-controller code. `FirmwareMemory` is the RAM and CPU summary `firmware_memory` returns.
+`MsiHooks` is the table of MSI vector ops (`supported`, `alloc`, `free`, `enable`, `message`) the kernel installs once into the ring-3 line table; the wired lines go through the `IrqChip` contract (`azos_irq`) instead, with one zero-sized implementer per ISA in `azos_drv_irqchip`, chosen at build time. `FirmwareMemory` is the RAM and CPU summary `firmware_memory` returns.
 
 Source: `arch/api/src/contract.rs`, `kernel/src/boot/early.rs`, `kernel/src/boot/smp.rs`, `kernel/src/main.rs`.
 

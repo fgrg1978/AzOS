@@ -124,13 +124,13 @@ fn handler(cpu: usize) {
         );
         if let Ok(Some(_)) = waited {
             HANDLED.fetch_add(1, Ordering::Relaxed);
-            let _ = irq_bind::irq_ack_unmask(LINE, tid);
+            let _ = irq_bind::irq_ack_unmask(&azos_drv_irqchip::CHIP, LINE, tid);
             // After the ACK the line is live and idle: the budget runs out
             // here, in the work.
             burn(WORK_US);
         }
     }
-    irq_bind::irq_unbind_all(tid);
+    irq_bind::irq_unbind_all(&azos_drv_irqchip::CHIP, tid);
     HANDLER_DONE.store(true, Ordering::Release);
 }
 
@@ -282,7 +282,7 @@ azos_ktest::ktest_late! {
         };
         let verdict = msi_scenario(tid, port);
         // Whatever the verdict: no binding and no port stays behind.
-        irq_bind::irq_unbind_all(tid);
+        irq_bind::irq_unbind_all(&azos_drv_irqchip::CHIP, tid);
         let _ = azos_ipc::port::port_destroy_ref(port);
         verdict
     }
@@ -338,7 +338,7 @@ fn msi_scenario(tid: u32, port: u32) -> Result<(), &'static str> {
         }
         // Unbound, the vector is kept for its slot: a delivery to it is counted
         // as a stray, and the slot's next bind takes it again.
-        irq_bind::irq_unbind_all(tid);
+        irq_bind::irq_unbind_all(&azos_drv_irqchip::CHIP, tid);
         let strays = irq_bind::irq_msi_stray();
         if !self_ipi(cpu as usize, msi.id as u8) {
             return Err("the self IPI was not sent");

@@ -989,19 +989,15 @@ pub fn irq_triggers(found: Option<azos_dtb::IrqTriggers>) {
     }
 }
 
-/// The SPI: handed back (masked), masked, unmasked.
+/// The GICv3 ITS is not exposed to ring 3: no MSI for it here.
 #[inline(always)]
-pub fn line_hooks() -> azos_arch_api::LineHooks {
-    azos_arch_api::LineHooks {
-        release: gic::user_spi_release,
-        mask: gic::disable_spi,
-        unmask: gic::enable_spi,
-        // The GICv3 ITS is not exposed to ring 3: no MSI for it here.
-        msi_supported: || false,
-        msi_alloc: || None,
-        msi_free: |_| {},
-        msi_enable: |_, _| false,
-        msi_message: |_, _| None,
+pub fn msi_hooks() -> azos_arch_api::MsiHooks {
+    azos_arch_api::MsiHooks {
+        supported: || false,
+        alloc: || None,
+        free: |_| {},
+        enable: |_, _| false,
+        message: |_, _| None,
     }
 }
 

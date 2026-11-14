@@ -139,7 +139,7 @@ pub(crate) fn unregister(line: u32) {
     }
     let tid = THREAD_TID.load(Ordering::Acquire);
     if tid != 0 {
-        let _ = azos_ipc::irq_bind::irq_unbind(line, tid);
+        let _ = azos_ipc::irq_bind::irq_unbind(&azos_drv_irqchip::CHIP, line, tid);
     }
 }
 
@@ -250,7 +250,7 @@ fn thread_main(cpu: usize) {
                 kernel_line_bottom_half(line);
                 // Unmasks the line unless the thread's budget is spent, in
                 // which case the replenishment does.
-                let _ = irq_ack_unmask(line, tid);
+                let _ = irq_ack_unmask(&azos_drv_irqchip::CHIP, line, tid);
             }
             _ => {}
         }

@@ -792,9 +792,9 @@ fn task_release_all_resources(tid: u32) {
     azos_sched::prof::add(22, t_ph);
     let t_ph = azos_sched::prof::t();
     if keep_endpoints {
-        azos_ipc::task_release_all_supervised(tid);
+        azos_ipc::task_release_all_supervised(&azos_drv_irqchip::CHIP, tid);
     } else {
-        azos_ipc::task_release_all(tid);
+        azos_ipc::task_release_all(&azos_drv_irqchip::CHIP, tid);
     }
     if manager_hold {
         // The receipt: written by the supervisor task, not on this path.
@@ -1862,13 +1862,13 @@ mod hotplug_ktests {
                     }
                     // The CPU is back: the move to it again, as the topology's `irq_return` asks.
                     azos_sched::smp::cpu_online(cpu).map_err(|w| w.name())?;
-                    irq_bind::irq_move_cpu(cpu as u32, 0, true, |_, _| true);
+                    irq_bind::irq_move_cpu(&azos_drv_irqchip::CHIP, cpu as u32, 0, true);
                     if irq_bind::irq_binding_cpu(LINE) != Some(cpu as u32) {
                         return Err("the line did not return to its CPU");
                     }
                     Ok(())
                 })();
-                irq_bind::irq_unbind_all(tid);
+                irq_bind::irq_unbind_all(&azos_drv_irqchip::CHIP, tid);
                 irq_bind::set_test_line(None);
                 let _ = azos_ipc::port::port_destroy_ref(port);
                 verdict

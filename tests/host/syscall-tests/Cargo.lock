@@ -257,6 +257,7 @@ dependencies = [
  "syscall_test_drivers",
  "syscall_test_ipc",
  "syscall_test_ipc_sched",
+ "syscall_test_irq",
  "syscall_test_mm",
  "syscall_test_net",
  "syscall_test_robot",
@@ -611,6 +612,7 @@ dependencies = [
  "azos_limits",
  "azos_rings",
  "cap_test_sync",
+ "syscall_test_irq",
 ]
 
 [[package]]
@@ -631,6 +633,7 @@ dependencies = [
  "syscall_test_arch",
  "syscall_test_ipc_drivers",
  "syscall_test_ipc_sched",
+ "syscall_test_irq",
  "syscall_test_mm",
  "wcet-macro",
 ]
@@ -648,6 +651,14 @@ version = "0.1.0"
 dependencies = [
  "cap_test_sched",
  "syscall_test_sched",
+]
+
+[[package]]
+name = "syscall_test_irq"
+version = "0.1.0"
+dependencies = [
+ "azos_decision",
+ "cap_test_sync",
 ]
 
 [[package]]

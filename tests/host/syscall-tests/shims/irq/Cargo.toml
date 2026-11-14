@@ -1,0 +1,25 @@
+[package]
+name = "syscall_test_irq"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The real azos_irq (crates/core/irq) built against this suite's azos_sync stand-in. NOT part of the kernel."
+
+# The kernel crate's own source, unmodified: only its dependencies differ.
+[lib]
+name = "azos_irq"
+path = "../../../../../crates/core/irq/src/lib.rs"
+
+[dependencies]
+azos_sync = { path = "../../../cap-tests/shims/sync", package = "cap_test_sync" }
+azos_decision = { path = "../../../../../crates/core/decision", features = ["on"] }
+
+[features]
+# `lines.rs`'s test line and storm canary, which this suite drives.
+default = ["ktest"]
+ktest = []
+irq-throttle-no-mask-canary = []
+irq-ack-ignores-budget-canary = []
+irq-store-takes-busy-canary = []
+irq-move-records-asked-canary = []

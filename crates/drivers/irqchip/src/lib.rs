@@ -9,6 +9,10 @@
 //! aarch64 boot makes from it (`gic`), and ring-3 ownership of external
 //! lines, mask-until-ACK (`user_irq`). `irqchip` and `user_irq` call each
 //! other, so they share one crate.
+//!
+//! Above the registers sits this build's implementer of the interrupt
+//! controller contract (`chip`: `azos_irq::IrqChip`, zero-sized, chosen by
+//! the target).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -30,3 +34,6 @@ pub mod gic;
 /// The bitmaps build everywhere (host tests); the controller half is
 /// riscv64-only.
 pub mod user_irq;
+
+pub mod chip;
+pub use chip::{IrqChip, CHIP};

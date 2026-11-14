@@ -373,8 +373,9 @@ pub fn current_cpu_id() -> usize {
 azos_common::ro_hook! {
     /// Moves the interrupt lines and bound MSI vectors of a CPU (`fn(from, to,
     /// back)`, answering how many lines, MSI vectors and refusals); installed at
-    /// boot by the kernel, since the bindings are above this crate. Unset: no
-    /// binding exists (host suites).
+    /// boot by the kernel, since the controller's implementer and the ports the
+    /// moved MSI owners are told on are above this crate. Unset: no binding
+    /// exists (host suites).
     static IRQ_MOVE_HOOK: fn(u32, u32, bool) -> (usize, usize, usize);
 }
 
