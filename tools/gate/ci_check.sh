@@ -13112,6 +13112,8 @@ host_job host_canary_row "io_ring: accept CQE carries no handle canary" ipc-test
 host_job host_canary_row "io_ring: unknown SQE flag canary" ipc-tests ioring-sqe-flags-unchecked-canary an_entry_with_an_unknown_flag_bit_is_refused_unread
 host_job host_canary_row "io_ring: unread SQE field canary" ipc-tests ioring-sqe-params-unchecked-canary an_entry_with_a_field_its_opcode_does_not_read_is_refused
 host_job host_canary_row "port: stop source open canary" syscall-tests stop-source-open-canary a_typed_bind_refuses_in_its_documented_order
+# A handle word past 32 bits names no handle (the port wait, a bind's source).
+host_job host_canary_row "handles: a word past 32 bits canary" syscall-tests handle-word-truncates-canary a_handle_word_past_32_bits_names_no_handle
 host_job host_canary_row "linux: stat of a huge size canary (linux-abi)" linux-abi-tests stat-size-wrap-canary a_huge_size_does_not_overflow_stat
 host_job host_canary_row "linux: sigreturn pc canary (linux-abi)" linux-abi-tests sigreturn-pc-unbounded-canary a_frame_with_a_kernel_pc_is_not_restored
 host_job host_canary_row "linux: unanswered tally canary (linux-abi)" linux-abi-tests tally-unrecorded-canary the_tally_counts_each_number

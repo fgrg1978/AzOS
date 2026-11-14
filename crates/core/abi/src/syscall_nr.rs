@@ -859,9 +859,9 @@ pub const SYS_RING_ENTER: u64 = 26;
 /// a user buffer of 16 bytes for the event, `a2` the deadline, absolute
 /// nanoseconds on the time counter (`u64::MAX`: none; an instant already
 /// passed polls). Returns 16 with the event written, 0 when the deadline passed
-/// with nothing ready (the buffer is untouched), or a negative errno:
-/// `Invalid` (null buffer), the handle's `CapStale` / `CapKind` /
-/// `CapPerms`, `Fault` (checked before anything is dequeued), `CapStale`
+/// with nothing ready (the buffer is untouched), or a negative status:
+/// `Invalid` (null buffer), the handle's `CapStale` (also for a word past
+/// 32 bits) / `CapKind` / `CapPerms`, `Fault` (checked before anything is dequeued), `CapStale`
 /// when the port is destroyed during the wait, `TableFull` when the port has its
 /// maximum number of waiters, `Busy` when the scheduler refused to block.
 ///

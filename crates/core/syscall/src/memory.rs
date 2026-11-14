@@ -10,7 +10,7 @@
 //! that were calls of their own (`sys_mmap`, `sys_munmap`,
 //! `sys_shm_map_typed`, `sys_shm_release_typed`); this file only chooses.
 
-use azos_abi::cap::{ty, CapHandle, CapType};
+use azos_abi::cap::{ty, CapType};
 use azos_abi::error::Status;
 
 /// What a handle in the first argument names: nothing (0, anonymous memory), a
@@ -25,8 +25,8 @@ fn target(handle: u64) -> Target {
     if handle == 0 {
         return Target::Anonymous;
     }
-    let Ok(raw) = u32::try_from(handle) else { return Target::Other };
-    match CapType::from_raw(CapHandle::from_raw(raw).kind()) {
+    let Some(h) = crate::invoke::handle_word(handle) else { return Target::Other };
+    match CapType::from_raw(h.kind()) {
         Some(t) if t == ty::SHM => Target::Region,
         _ => Target::Other,
     }

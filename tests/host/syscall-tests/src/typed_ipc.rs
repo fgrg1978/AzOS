@@ -3717,3 +3717,24 @@ fn a_sent_descriptor_sets_no_word_the_kernel_writes() {
     assert!(!sent_desc_kernel_words_clear(&MsgDesc { flags: MSG_BADGED, ..d }), "MSG_BADGED");
     assert!(!sent_desc_kernel_words_clear(&MsgDesc { flags: MSG_MORE, ..d }), "MSG_MORE");
 }
+
+/// **A handle word with its upper 32 bits set names no handle:** the port
+/// wait and a bind's source are `CapStale`, though the low half is a handle
+/// the caller holds; the same handles in 32 bits are served. Canary
+/// `handle-word-truncates-canary`: the low half is taken and the wait reads
+/// the event.
+#[test]
+fn a_handle_word_past_32_bits_names_no_handle() {
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    let port = handle(sys_port_create_typed());
+    let r = resource_of::<Port>(a, port);
+    let ep = handle(sys_endpoint_create_typed());
+    assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x33)), Ok(()));
+    assert_eq!(sys_port_wait(port | 1 << 32, BUF as u64, u64::MAX), errno(Status::CapStale), "the wait");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS, ep | 1 << 32, 1, 0), errno(Status::CapStale), "a bind's source");
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), 16, "the wait in 32 bits");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS, ep, 1, 0), 0, "the bind in 32 bits");
+}

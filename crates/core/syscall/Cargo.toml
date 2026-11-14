@@ -61,6 +61,8 @@ invoke-desc-caps-canary = []
 # flags, a badge, a deadline or a clock; an IPC send's badge passes.
 invoke-desc-unused-canary = []
 ipc-send-badge-canary = []
+# Gate canary: a handle word past 32 bits is cut to its low half.
+handle-word-truncates-canary = []
 # Gate canary (syscall-tests `domain_cap`): a Domain handle resolves by the Domain's slot alone.
 domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
 # Gate canary (syscall-tests `domain_cap`): `SYS_STOP` does not ask the Domain handle for `WRITE`.

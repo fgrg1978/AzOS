@@ -79,6 +79,18 @@ pub(crate) const fn class_op(t: CapType, class: u8) -> u16 {
     op(t.kind(), class, 0)
 }
 
+/// The handle a syscall word names: the word, when its upper 32 bits are
+/// zero. A wider word names no handle, so it is refused (`CapStale`, as a
+/// forged handle is) rather than cut down onto one the caller holds. Canary
+/// `handle-word-truncates-canary`: the low 32 bits are taken.
+#[inline(always)]
+pub(crate) fn handle_word(w: u64) -> Option<azos_abi::cap::CapHandle> {
+    if cfg!(feature = "handle-word-truncates-canary") {
+        return Some(azos_abi::cap::CapHandle::from_raw(w as u32));
+    }
+    u32::try_from(w).ok().map(azos_abi::cap::CapHandle::from_raw)
+}
+
 /// Are the descriptor fields no op reads zero: its flags, badge, deadline and
 /// clock? An op that gives one a meaning later can then tell a caller that
 /// set it from one that did not. Canary `invoke-desc-unused-canary`: they are

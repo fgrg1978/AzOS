@@ -381,7 +381,8 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
     let flags = source_type & !0xFF;
     let ty = source_type & 0xFF;
     let port: Cap<Port> = Cap::from_raw(CapHandle::from_raw(port_raw as u32));
-    let handle = CapHandle::from_raw(source as u32);
+    // A source that is a handle is one only in 32 bits; a timer's is a deadline.
+    let handle = crate::invoke::handle_word(source);
     let tid = azos_sched::current_task_tid();
     let resolved = azos_ipc::cap_store::with_table(tid, |table| {
         let r = table.get_op(port, CapPerms::WRITE, azos_abi::invoke::PORT_BIND).map_err(Refusal::Port)?;
@@ -419,23 +420,23 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         }
         let src = match ty {
             PORT_SRC_RING => {
-                let c: Cap<IoRing> = Cap::from_raw(handle);
+                let c: Cap<IoRing> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::IORING, CapError::Stale))?);
                 Source::Ring(table.get_op(c, CapPerms::READ, bind_op(ty::IORING)).map_err(|e| Refusal::Source(ty::IORING, e))?)
             }
             PORT_SRC_ENDPOINT | PORT_SRC_CALLS => {
-                let c: Cap<Endpoint> = Cap::from_raw(handle);
+                let c: Cap<Endpoint> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::ENDPOINT, CapError::Stale))?);
                 let e = table.get_op(c, CapPerms::READ, bind_op(ty::ENDPOINT)).map_err(|e| Refusal::Source(ty::ENDPOINT, e))?;
                 if ty == PORT_SRC_CALLS { Source::Calls(e) } else { Source::Endpoint(e) }
             }
             PORT_SRC_DOORBELL => {
-                let c: Cap<Shm> = Cap::from_raw(handle);
+                let c: Cap<Shm> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::SHM, CapError::Stale))?);
                 Source::Doorbell(table.get_op(c, CapPerms::READ, bind_op(ty::SHM)).map_err(|e| Refusal::Source(ty::SHM, e))?)
             }
             PORT_SRC_DOMAIN => {
                 if !DOMAIN_BIND {
                     return Err(Refusal::Status(Status::Invalid));
                 }
-                let c: Cap<Domain> = Cap::from_raw(handle);
+                let c: Cap<Domain> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::DOMAIN, CapError::Stale))?);
                 let key = table.get_op(c, CapPerms::READ, bind_op(ty::DOMAIN)).map_err(|e| Refusal::Source(ty::DOMAIN, e))?;
                 if !azos_sched::domain::held(key) {
                     return Err(Refusal::Source(ty::DOMAIN, CapError::Stale));
@@ -457,6 +458,8 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         Some(Err(Refusal::Status(e))) => return e.to_syscall_ret(),
         None => return Status::Invalid.to_syscall_ret(),
     };
+    // A source that names a handle resolved it above, so it is 32 bits.
+    let handle = handle.unwrap_or(CapHandle::from_raw(0));
     match src {
         // The gate canary: the bind answers 0 and no timer is armed.
         #[cfg(feature = "portwait-timer-canary")]
@@ -592,7 +595,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
 /// the deadline bounds them. A block the scheduler refuses that
 /// brings nothing answers `Busy` at once, instead of spinning to the deadline.
 pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
-    use azos_abi::cap::{CapHandle, CapPerms};
+    use azos_abi::cap::CapPerms;
     use azos_abi::error::Status;
     use azos_ipc::cap::{targets::Port, Cap};
     use azos_ipc::port::PortCapError;
@@ -601,7 +604,10 @@ pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
     if out_ptr == 0 {
         return Status::Invalid.to_syscall_ret();
     }
-    let cap: Cap<Port> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
+    let Some(h) = crate::invoke::handle_word(cap_raw) else {
+        return errno_for_port_err(PortCapError::Cap(azos_ipc::cap::CapError::Stale));
+    };
+    let cap: Cap<Port> = Cap::from_raw(h);
     let tid = azos_sched::current_task_tid();
     let r = match azos_ipc::cap_store::with_table(tid, |table| table.get_op(cap, CapPerms::READ, class_op(ty::PORT, CLASS_WAIT))) {
         Some(Ok(r)) => r,
