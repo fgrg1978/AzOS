@@ -90,8 +90,8 @@ mkdir -p "$SEL_DIR"
 sel() { python3 tools/build/kconfig_to_cargo.py --select "$1" --out "$SEL_DIR/ci-full-$1.config" .config; }
 check_build "default (QEMU)"    $CARGO build --release -p azos_kernel $(python3 tools/build/kconfig_to_cargo.py .config)
 check_build "no-ml"             env KCONFIG_CONFIG="$SEL_DIR/ci-full-no-ml.config" $CARGO build --release -p azos_kernel $(sel no-ml)
-check_build "vf2"               env KCONFIG_CONFIG="$SEL_DIR/ci-full-vf2.config" $CARGO build --release -p azos_kernel $(sel vf2)
-check_build "k1"                env KCONFIG_CONFIG="$SEL_DIR/ci-full-k1.config" $CARGO build --release -p azos_kernel $(sel k1)
+check_build "starfive drivers"  env KCONFIG_CONFIG="$SEL_DIR/ci-full-starfive.config" $CARGO build --release -p azos_kernel $(sel starfive)
+check_build "spacemit drivers"  env KCONFIG_CONFIG="$SEL_DIR/ci-full-spacemit.config" $CARGO build --release -p azos_kernel $(sel spacemit)
 echo ""
 
 # ── 2. AzOS Robot Companion tests ────────────────────────────────────────────

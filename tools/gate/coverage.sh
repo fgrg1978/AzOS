@@ -47,7 +47,7 @@ SUITES="regression-tests ota-tests sched-policy-tests scsi-tests
         tftp-tests topology-tests config-tests crypto-tests
         flight-math-tests flight-tests abi-tests arch-api-tests gguf-tests
         drv-api-tests
-        cam-ring-tests dtb-tests aead-link-tests cap-tests
+        cam-ring-tests dtb-tests board-tests aead-link-tests cap-tests
         ipc-fast-tests ipc-tests sched-wake-tests
         fs-tests arch-tests drivers-tests mm-tests libsys-tests behavior-tests
         net-tests seccomp-tests syscall-tests sync-tests"

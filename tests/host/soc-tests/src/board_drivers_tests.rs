@@ -332,9 +332,11 @@ fn repo_file(rel: &str) -> String {
 /// (`vmm::map_mmio_region`, one record each), counted from the sources that
 /// create them:
 ///
-/// - the console UART and the PLIC (`early_main`), plus the board's fixed
-///   windows with every optional feature on (`BOARD_WINDOWS`, vf2 lines, the
-///   display ones included);
+/// - the console UART and the PLIC (`early_main`), plus the windows the
+///   StarFive drivers brought up outside the bus's stages map from their
+///   nodes with every optional feature on (`map_window(&..)`/`map_reg(&..)`
+///   under a `starfive` or `hdmi` cfg: the MAC, the UART bridge, the SPI
+///   master, the display's two);
 /// - the SoC frameworks' register windows, at most `MAX_WINDOWS_JH7110` (a CRG that
 ///   is clock and reset provider shares one, so the bound is loose);
 /// - one window per `map_window` probe of the driver records that a `vf2` image
@@ -343,25 +345,28 @@ fn repo_file(rel: &str) -> String {
 ///   de-duplicates, but the bound assumes the frameworks failed), and the I2C
 ///   arm once per bus it can attach.
 fn vf2_window_bound() -> usize {
-    let board = repo_file("kernel/src/entry/riscv64/board_map.rs");
-    let fixed = board
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("#[cfg(") && l.contains("\"vf2\"") && !l.contains("not(") && l.contains("] ("))
-        .count();
-    // The probes are the driver records'; the helpers some of them call are
-    // the bus's.
-    let probes = repo_file("kernel/src/boot/hwbus.rs") + &repo_file("kernel/src/boot/driver_records.rs");
-    // Only the arms a VisionFive 2 image compiles: the `#[cfg(..)]` line above
-    // an arm names `vf2`, or `i2c-dw`, which `vf2` implies (the Raspberry Pi
-    // mailbox and the K1's sensor are other boards' windows).
+    // The probes are the driver records'; the helpers some of them call, and
+    // the windows mapped outside the bus's stages, are the bus's and the
+    // network bring-up's.
+    let probes = repo_file("kernel/src/boot/hwbus.rs")
+        + &repo_file("kernel/src/boot/driver_records.rs")
+        + &repo_file("kernel/src/boot/net.rs");
+    // Only what a VisionFive 2 image compiles: the `#[cfg(..)]` line above
+    // names `starfive` (or `hdmi`, which needs it), or `i2c-dw`, which
+    // BOARD_VF2 defaults on (the Raspberry Pi mailbox and the K1's sensor and
+    // SD hosts are other boards' windows).
     let mut cfg = "";
-    let mut arms = 0;
+    let (mut arms, mut fixed) = (0, 0);
     for l in probes.lines().map(str::trim) {
         if l.starts_with("#[cfg(") {
             cfg = l;
-        } else if l.contains("map_window(dev)?") && (cfg.contains("\"vf2\"") || cfg.contains("\"i2c-dw\"")) {
+            continue;
+        }
+        let vf2 = cfg.contains("\"starfive\"") || cfg.contains("\"hdmi\"");
+        if l.contains("map_window(dev)?") && (vf2 || cfg.contains("\"i2c-dw\"")) {
             arms += 1;
+        } else if vf2 && !cfg.contains("\"spacemit\"") {
+            fixed += l.matches("map_window(&").count() + l.matches("map_reg(&").count();
         }
     }
     let i2c = repo_file("crates/drivers/bus/src/i2c.rs");

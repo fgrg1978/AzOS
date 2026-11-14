@@ -12880,7 +12880,7 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          tftp-tests topology-tests config-tests crypto-tests
          flight-math-tests abi-tests arch-api-tests arch-stub-tests kaslr-tests gguf-tests
          drv-api-tests
-         cam-ring-tests dtb-tests aead-link-tests
+         cam-ring-tests dtb-tests board-tests aead-link-tests
          cap-tests vmmd-tests hv-tests
          ipc-fast-tests ipc-tests irq-tests sched-wake-tests
          fs-tests arch-tests drivers-tests mm-tests libsys-tests behavior-tests
@@ -14398,6 +14398,10 @@ host_job host_canary_row "exec: below security floor canary" syscall-tests exec-
 host_job host_canary_row "quic: rsa key canary" quic-tests canary-rsa-keys the_quic_providers_refuse_an_rsa_private_key
 host_job host_canary_row "soc: effect-after-write canary" soc-tests effect-after-write-canary \
     effects_are_committed_before_the_register_write
+# The Board takes each fact from its node: with the console's stride a
+# literal, the VisionFive 2 tree's console reads as QEMU's.
+host_job host_canary_row "board: field falls to a literal canary" board-tests board-field-falls-to-literal \
+    the_vf2_console_takes_its_stride_from_the_node
 host_job host_canary_row "soc: bind skips the pin state canary" soc-tests bind-skip-pinctrl-canary \
     bind_applies_the_default_pin_state_after_the_resets
 host_job host_canary_row "cfi: missing landing pad canary" cfi-tests pad-canary \
