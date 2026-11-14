@@ -83,6 +83,22 @@ const _: () = assert!(azos_mm::kstack::WINDOW_TAG < 2048);
 #[cfg(not(feature = "rvv"))]
 global_asm!(
     include_str!("asm/context_switch.S"),
+    ctx_ra = const core::mem::offset_of!(azos_sched::task::TaskContext, ra),
+    ctx_sp = const core::mem::offset_of!(azos_sched::task::TaskContext, sp),
+    ctx_s0 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s0),
+    ctx_s1 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s1),
+    ctx_s2 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s2),
+    ctx_s3 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s3),
+    ctx_s4 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s4),
+    ctx_s5 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s5),
+    ctx_s6 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s6),
+    ctx_s7 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s7),
+    ctx_s8 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s8),
+    ctx_s9 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s9),
+    ctx_s10 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s10),
+    ctx_s11 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s11),
+    ctx_pc = const core::mem::offset_of!(azos_sched::task::TaskContext, pc),
+    ctx_tp = const core::mem::offset_of!(azos_sched::task::TaskContext, tp),
     task_satp_off = const core::mem::offset_of!(azos_sched::task::Task, task_satp),
     // context_saving is cleared straight from the asm (fence + sb) —
     // a Rust helper's Release store publishes the old task's stack as
@@ -100,6 +116,21 @@ global_asm!(
 #[cfg(feature = "rvv")]
 global_asm!(
     include_str!("asm/context_switch_rvv.S"),
+    ctx_ra = const core::mem::offset_of!(azos_sched::task::TaskContext, ra),
+    ctx_sp = const core::mem::offset_of!(azos_sched::task::TaskContext, sp),
+    ctx_s0 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s0),
+    ctx_s1 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s1),
+    ctx_s2 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s2),
+    ctx_s3 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s3),
+    ctx_s4 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s4),
+    ctx_s5 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s5),
+    ctx_s6 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s6),
+    ctx_s7 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s7),
+    ctx_s8 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s8),
+    ctx_s9 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s9),
+    ctx_s10 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s10),
+    ctx_s11 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.s11),
+    ctx_pc = const core::mem::offset_of!(azos_sched::task::TaskContext, pc),
     task_satp_off = const core::mem::offset_of!(azos_sched::task::Task, task_satp),
     // Passed: this file now clears `context_saving` with the
     // same K-C23 fence+sb release tail as the scalar switch, so it needs the

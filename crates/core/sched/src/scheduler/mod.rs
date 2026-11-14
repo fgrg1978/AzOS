@@ -3305,16 +3305,7 @@ pub fn set_task_fork_ctx(
 /// [`set_task_fork_ctx`].
 #[inline]
 fn clear_syscall_clobbers(r: &mut crate::task::UserRegs) {
-    #[cfg(target_arch = "riscv64")]
-    for i in azos_arch::trap::SYSCALL_CLOBBERED {
-        r[i] = 0;
-    }
-    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), target_os = "none"))]
-    for i in azos_arch::fork_regs::SYSCALL_CLOBBERED {
-        r.gpr[i] = 0;
-    }
-    #[cfg(not(any(target_arch = "riscv64", all(any(target_arch = "aarch64", target_arch = "x86_64"), target_os = "none"))))]
-    let _ = r;
+    azos_arch::ArchPlatform::fork_regs_clear_clobbers(&azos_arch::ARCH, r);
 }
 
 /// K-A15: consume (read-and-clear) the fork hand-off context for whichever

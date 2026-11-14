@@ -44,6 +44,9 @@ pub const SYSCALL_CLOBBERED: [usize; 2] = [gpr::RCX, gpr::R11];
 /// (the symbol exists under ARCH_X86_64).
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub type TaskForkRegs = ForkRegs<{ azos_limits::X86_XSAVE_AREA_BYTES }>;
+/// The host-side fake ISA's (`azos_arch/stub`): no XSAVE image.
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub type TaskForkRegs = ForkRegs<0>;
 
 /// A forked child's starting ring-3 context.
 #[repr(C, align(64))]

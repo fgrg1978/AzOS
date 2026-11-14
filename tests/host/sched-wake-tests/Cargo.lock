@@ -11,6 +11,15 @@ name = "azos_abi"
 version = "1.0.0"
 
 [[package]]
+name = "azos_arch_api"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_limits",
+ "azos_percpu",
+]
+
+[[package]]
 name = "azos_chaos"
 version = "0.1.0"
 dependencies = [
@@ -69,6 +78,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_percpu"
+version = "0.1.0"
+dependencies = [
+ "azos_limits",
+]
+
+[[package]]
 name = "azos_records"
 version = "0.1.0"
 dependencies = [
@@ -101,6 +117,7 @@ dependencies = [
  "azos_image",
  "azos_limits",
  "azos_sched_core",
+ "mm_test_arch",
  "sched_wake_test_mm",
  "sched_wake_test_sync",
 ]
@@ -111,6 +128,12 @@ version = "0.1.0"
 dependencies = [
  "azos_rings",
 ]
+
+[[package]]
+name = "bitflags"
+version = "2.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "block-buffer"
@@ -171,6 +194,14 @@ name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+
+[[package]]
+name = "mm_test_arch"
+version = "0.1.0"
+dependencies = [
+ "azos_arch_api",
+ "bitflags",
+]
 
 [[package]]
 name = "proc-macro2"

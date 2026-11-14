@@ -6,44 +6,13 @@
 
 pub use azos_limits::MAX_TASKS;
 
-/// The `fork()` hand-off register-file type — ISA-shaped, not one snapshot
-/// format smuggled across both.
-///
-/// riscv64: a plain type ALIAS for `[u64; 32]` — RISC-V's whole
-/// user-visible register file (`sp` included, at `x2`) already fits one
-/// array, and this is the exact type `arch-riscv64::trap::TrapFrame::regs`
-/// itself has, so every existing riscv64 call site (`&frame.regs`,
-/// `sret_to_user_forked`'s asm, `set_task_fork_ctx`'s signature) keeps
-/// compiling — and generating — byte-for-byte unchanged: a type alias
-/// introduces no new nominal type, so nothing here can widen or reshape
-/// what riscv64 already had.
-///
-/// aarch64: [`azos_arch::fork_regs::ForkRegs`] — see that struct's
-/// module doc for why AArch64 cannot reuse `[u64; 32]` (SP_EL0, SPSR_EL1,
-/// TPIDR_EL0 and the FP/SIMD file are none of them GPRs, and a padded
-/// `[u64; 32]` used to silently drop all four on every aarch64 fork).
-///
-/// Any OTHER target (every host build: this file is `#[path]`-pulled
-/// unmodified into `sched-wake-tests` and friends, compiled for the dev
-/// machine — `target_os = "none"` excludes that host the same way it
-/// already excludes `TaskContext`'s aarch64 fields a few dozen lines below,
-/// see that field's own comment) falls back to `[u64; 32]`: no host test
-/// exercises the real fork asm, so the RISC-V-shaped array is simply a
-/// buildable placeholder there, exactly as riscv64 itself uses.
-#[cfg(target_arch = "riscv64")]
-pub type UserRegs = [u64; 32];
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub type UserRegs = azos_arch::fork_regs::ForkRegs;
-// x86_64: the 15 GPRs, RSP, RFLAGS, FS/GS bases and an XSAVE image
-// (Kconfig `X86_XSAVE_AREA_BYTES`), see that struct's module doc.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub type UserRegs = azos_arch::fork_regs::TaskForkRegs;
-#[cfg(not(any(
-    target_arch = "riscv64",
-    all(target_arch = "aarch64", target_os = "none"),
-    all(target_arch = "x86_64", target_os = "none"),
-)))]
-pub type UserRegs = [u64; 32];
+use azos_arch::{ArchImpl, ArchPlatform};
+
+/// The `fork()` hand-off register file, the ISA's own shape
+/// (`ArchPlatform::ForkRegs`): riscv64 the trap frame's `[u64; 32]` itself,
+/// aarch64 `fork_regs::ForkRegs` (`SP_EL0`, `SPSR_EL1`, `TPIDR_EL0` and the
+/// FP/SIMD file are not GPRs), x86_64 `fork_regs::TaskForkRegs`.
+pub type UserRegs = <ArchImpl as ArchPlatform>::ForkRegs;
 
 pub const NUM_PRIORITIES: usize = 32;
 pub const DEFAULT_PRIORITY: u32 = 16;
@@ -135,190 +104,41 @@ pub type CtxReg = u64;
 /// **`ra`/`sp`/`pc`/`tp` are cross-ISA and always present** — generic code
 /// (`try_task_create_init` in `scheduler.rs`) initialises a fresh task with
 /// `TaskContext { sp: stack_top, pc: entry_addr, ra: entry_addr, tp:
-/// target_cpu, .. }` with no `#[cfg]` of its own, so every target this
-/// struct compiles for must have all four. `ra` is the register a plain
-/// `ret`/function-return sequence would use (`x30`/LR on aarch64, `ra` on
-/// riscv64); `pc` is the address the asm jumps to on restore — the two
-/// coincide except for a never-yet-switched-out fresh task, where both are
-/// set to `entry_addr` (`task_entry_wrapper`) so either path lands there.
-/// `tp` is NOT a literal GPR on aarch64, and the asm does NOT save/restore
-/// it through `TPIDR_EL1` the way it used to (a fixed hazard — see below).
-/// `current_cpu_id()` reads `TPIDR_EL1`, an
-/// EL1 system register published ONCE per hart by `boot.S` and never
-/// written again; `tp` here is pure scheduler bookkeeping ("which CPU this
-/// task is logically enqueued on" — `find_best_cpu`/`wake_target_cpu`'s
-/// placement heuristic), read and written as plain memory by
-/// `crates/core/sched/src/scheduler/`. The two used to be conflated —
-/// `context_switch.S` treated `TPIDR_EL1` as this ISA's `tp`-equivalent GPR
-/// and `mrs`/`msr`'d it on every switch — which let an unpinned task's
-/// stale placement record overwrite a physical hart's own identity the
-/// first time it was ever dispatched on a hart other than the one its `tp`
-/// named. See `entry/aarch64/asm/context_switch.S`'s header comment for the
-/// full mechanism and how it was measured.
+/// target_cpu, .. }`. `ra` is the register a plain return uses (`x30`/LR on
+/// aarch64, `ra` on riscv64); `pc` is the address the asm jumps to on
+/// restore — the two coincide except for a never-yet-switched-out fresh
+/// task, where both are `entry_addr` (`task_entry_wrapper`) so either path
+/// lands there. `tp` is scheduler bookkeeping ("which CPU this task is
+/// logically enqueued on", the placement heuristic's), plain memory: it is
+/// never loaded into a hart's identity register (on aarch64 that is
+/// `TPIDR_EL1`, published once per hart by `boot.S`; see
+/// `entry/aarch64/asm/context_switch.S`'s header for the hazard it was).
 ///
-/// **The remaining fields are the ISA's own callee-saved set (AAPCS64 /
-/// the RISC-V calling convention), `#[cfg]`-gated so each target's struct
-/// carries only its own registers — nothing here changes riscv64's layout
-/// or size.** riscv64: `s0..s11` (unchanged from before this struct grew a
-/// second ISA). aarch64: `x19..x28` + `x29` (frame pointer; AAPCS64 also
-/// makes it callee-saved) as the integer set, plus `d8..d15` — this kernel
-/// is hard-float, so a task's FP/vector state in the
-/// callee-saved half of v8-v15 must survive an ordinary function-call-shaped
-/// switch exactly like its GPRs do. This is a narrower save than the trap
-/// path's (`entry::aarch64::TrapFrame`, V0-V31 + FPSR/FPCR): a trap can
-/// interrupt code carrying ANY vector register, but `context_switch` is a
-/// plain AAPCS64 call, so only the ABI's callee-saved subset is this
-/// function's responsibility — the caller-saved half (v0-v7, v16-v31) is
-/// already on the caller's own stack, by the same C-ABI reasoning riscv64's
-/// header comment gives for its own caller-saved regs.
-///
-/// riscv64 offsets (8 bytes each): ra=0, sp=8, ..., pc=112, tp=120 (128
-/// bytes total). aarch64 offsets differ (184 bytes total) — both are
-/// injected into their own asm via `offset_of!`, never hand-copied; see the
-/// `global_asm!` blocks in `kernel/src/main.rs`.
+/// The ISA's callee-saved sets are its own types (`ArchPlatform::CalleeSaved`
+/// between `sp` and `pc`, `ArchPlatform::CalleeSavedFp` after `tp`), so each
+/// target's struct carries only its own registers. `context_switch` is a
+/// plain function call, so only the ABI's callee-saved subset is its
+/// responsibility; the trap path (`TrapFrame`) saves everything. Every
+/// offset the asm uses is injected with `offset_of!` (the `global_asm!`
+/// blocks in `kernel/src/entry/<isa>/asm.rs`), never hand-copied.
 #[repr(C)]
 #[derive(Default)]
 pub struct TaskContext {
     pub ra:  CtxReg,
     pub sp:  CtxReg,
-
-    #[cfg(target_arch = "riscv64")]
-    pub s0:  CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s1:  CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s2:  CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s3:  CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s4:  CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s5:  CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s6:  CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s7:  CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s8:  CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s9:  CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s10: CtxReg,
-    #[cfg(target_arch = "riscv64")]
-    pub s11: CtxReg,
-
-    // aarch64 (bare metal only — `target_os = "none"` excludes this host's
-    // own aarch64-apple-darwin build, which has no context-switch asm to
-    // agree with; see `arch/aarch64/src/features.rs` for the same
-    // guard used for the same reason).
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x19: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x20: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x21: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x22: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x23: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x24: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x25: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x26: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x27: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x28: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub x29: CtxReg,  // frame pointer — callee-saved per AAPCS64
-
-    // x86_64 skeleton (and any further ISA): the SysV callee-saved set,
-    // in the order its `context_switch.S` must save it.
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    pub rbx: CtxReg,
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    pub rbp: CtxReg,  // frame pointer
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    pub r12: CtxReg,
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    pub r13: CtxReg,
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    pub r14: CtxReg,
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    pub r15: CtxReg,
-
+    pub callee: <ArchImpl as ArchPlatform>::CalleeSaved,
     pub pc:  CtxReg,
     pub tp:  CtxReg,  // placement record: the CPU the task last ran on or is queued for; saved, never loaded into the hart's tp
-
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub d8:  CtxReg,   // low 64 bits of v8  — the callee-saved half (AAPCS64 §5.1.2)
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub d9:  CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub d10: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub d11: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub d12: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub d13: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub d14: CtxReg,
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    pub d15: CtxReg,
-    // x86_64 SysV has no callee-saved FP/SIMD register: the ring-3 XMM/YMM
-    // state is the FPU path's (saved at the switch, restored on the way to
-    // ring 3, never by a #NM trap: entry/x86_64/fp.rs).
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    pub _no_callee_saved_fp: [CtxReg; 0],
+    pub callee_fp: <ArchImpl as ArchPlatform>::CalleeSavedFp,
 }
 
-// Compile-time check: TaskContext is 16 fields × register_width (ra,sp,s0-s11,pc,tp)
-#[cfg(target_arch = "riscv64")]
-const _: () = assert!(core::mem::size_of::<TaskContext>() == 128);
-
-// aarch64: ra,sp (2) + x19..x28 (10) + x29 (1) + pc,tp (2) + d8..d15 (8) = 23
-// fields = 184 bytes.
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-const _: () = assert!(core::mem::size_of::<TaskContext>() == 184);
-
-// x86_64: ra,sp (2) + rbx,rbp,r12..r15 (6) + pc,tp (2) = 10 fields = 80
-// bytes; its context_switch.S takes every offset from `offset_of!`.
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-const _: () = assert!(core::mem::size_of::<TaskContext>() == 80);
-
-// `context_switch.S` uses `stp`/`ldp` (one instruction moves a REGISTER
-// PAIR to/from `[base, base+8]`) for the x19..x28 and d8..d15 runs — cheaper
-// than 10+8 separate `str`/`ldr`, and correct only if each pair really is
-// 8 bytes apart in `TaskContext`. `#[repr(C)]` with every field the same
-// primitive width (`CtxReg = u64`) already guarantees that by construction
-// (no reordering, no inter-field padding), but the guarantee is implicit —
-// this pins it the same way the size asserts above pin the struct's overall
-// shape, so a future field inserted between a pair fails the build instead
-// of silently mis-pairing two unrelated registers at runtime.
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-const _: () = {
-    macro_rules! assert_adjacent {
-        ($a:ident, $b:ident) => {
-            assert!(
-                core::mem::offset_of!(TaskContext, $b)
-                    - core::mem::offset_of!(TaskContext, $a)
-                    == 8
-            );
-        };
-    }
-    assert_adjacent!(x19, x20);
-    assert_adjacent!(x21, x22);
-    assert_adjacent!(x23, x24);
-    assert_adjacent!(x25, x26);
-    assert_adjacent!(x27, x28);
-    assert_adjacent!(d8,  d9);
-    assert_adjacent!(d10, d11);
-    assert_adjacent!(d12, d13);
-    assert_adjacent!(d14, d15);
-};
+// No padding: every word is a `CtxReg`.
+const _: () = assert!(
+    core::mem::size_of::<TaskContext>()
+        == 4 * core::mem::size_of::<CtxReg>()
+            + core::mem::size_of::<<ArchImpl as ArchPlatform>::CalleeSaved>()
+            + core::mem::size_of::<<ArchImpl as ArchPlatform>::CalleeSavedFp>()
+);
 
 /// [`Task::queued`]: an `AtomicBool`'s interface over a word (
 /// SWITCH). RV64 has no sub-word AMO, so a byte flag's `swap` compiled to an
@@ -906,10 +726,8 @@ pub use crate::filter::{SyscallFilter, TaskInit, SYSCALL_FILTER_MAX};
 #[repr(C, align(64))]
 pub struct Task {
     // == offset 0: context (MUST be first for context_switch.S) ==
-    // 128 bytes on riscv64, 184 on aarch64 (bare metal) — see
-    // `TaskContext`'s own doc comment for why the two ISAs differ and the
-    // tripwire asserts a few dozen lines below this struct for the exact
-    // per-target `tid` / `TASK_SATP_OFFSET` numbers that follow from it.
+    // Its size is the ISA's (`TaskContext`); the tripwires below this
+    // struct pin what follows it.
     pub context:    TaskContext,
 
     // == task metadata (offset 128 on riscv64; see the struct-level note
@@ -1821,26 +1639,13 @@ pub fn claim_audit_persistent(prev: u64, cur: u64) -> u64 {
 /// behaviour even after the multi-policy machinery is wired in.
 pub const DEFAULT_SCHED_CLASS_RAW: u8 = 3; // SchedClass::BestEffort
 
-// TaskContext at offset 0; tid follows immediately after. Three targets,
-// three sizes for `TaskContext` (see its own doc comment): riscv64 (128
-// bytes, unchanged), aarch64 bare metal (184 — Phase 3 grew this: x19-x28 +
-// x29 + d8-d15 on top of the always-present ra/sp/pc/tp), and everything
-// else (the host: ra/sp/pc/tp only, 32 bytes — no context-switch asm to
-// agree with on that target, see `TaskContext`'s `x19` field comment).
-#[cfg(target_arch = "riscv64")]
-const _: () = assert!(core::mem::offset_of!(Task, tid) == 128);
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-const _: () = assert!(core::mem::offset_of!(Task, tid) == 184);
-#[cfg(not(any(target_arch = "riscv64", target_os = "none")))]
-const _: () = assert!(core::mem::offset_of!(Task, tid) == 32);
-// x86_64 skeleton: its 80-byte TaskContext.
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-const _: () = assert!(core::mem::offset_of!(Task, tid) == 80);
+// TaskContext at offset 0; tid follows immediately after.
+const _: () = assert!(core::mem::offset_of!(Task, tid) == core::mem::size_of::<TaskContext>());
 
 pub const TASK_SATP_OFFSET: usize = core::mem::offset_of!(Task, task_satp);
 
 /// Offset of `syscall_filter`, the last field before `task_satp`. The
-/// per-target tripwires below freeze THIS number; `task_satp` follows the
+/// tripwire below freezes THIS number; `task_satp` follows the
 /// filter at the next 8-byte boundary, so its offset is derived from
 /// `SYSCALL_FILTER_SIZE` (`CONFIG_SYSCALL_FILTER_MAX`) instead of restated.
 const TASK_FILTER_OFFSET: usize = core::mem::offset_of!(Task, syscall_filter);
@@ -1866,12 +1671,13 @@ const _: () = assert!(
 // number to update, rather than something that happens by accident to a
 // structure `context_switch.S` walks. It guards nothing on its own.
 //
-// The per-target numbers below are `syscall_filter`'s offset; with the
-// default 128-entry filter (340 bytes) `task_satp` lands at 576 (riscv64),
-// 632 (aarch64), 480 (host), 528 (x86_64): on riscv64 232 + 340 = 572,
-// rounded up to `task_satp`'s 8-byte alignment (232 + 276 = 508 -> 512 with
-// 96 entries). The history that follows is of
-// `task_satp`'s offset with the 96-entry filter.
+// The number frozen below is `syscall_filter`'s offset past the context
+// (whose size is the ISA's, see `TaskContext`): 104 on every target, so
+// 232 on riscv64 (128-byte context), 288 on aarch64 (184), 184 on x86_64
+// (80) and 136 on the host stand-ins (32). With the default 128-entry
+// filter (340 bytes) `task_satp` lands at 576 on riscv64: 232 + 340 = 572,
+// rounded up to its 8-byte alignment. The history that follows is of
+// `task_satp`'s riscv64 offset with the 96-entry filter.
 // 512 (SCHED-RT): -32 when the dead EDF path's
 // `DeadlineParams` (4 x u64) left the TCB; reservations live per hart now
 // (`scheduler::rt`).
@@ -1879,37 +1685,9 @@ const _: () = assert!(
 // of `u16` (filter 212 -> 276 bytes).
 // 480: +80 for the 640-bit seccomp bitmap `SyscallFilter::bits` (filter
 // 132 -> 212 bytes). 400: was 336, +64 when `SYSCALL_FILTER_MAX` went from 32
-// to 64 entries of `u16`. riscv64 only — see the three-way split below for
-// why aarch64 (bare metal) and the host each need their own number: every
-// field from `tid` onward is unmoved, so the whole delta between targets is
-// exactly `TaskContext`'s own size delta (same reasoning as the `tid`
-// tripwire a few lines up).
-#[cfg(target_arch = "riscv64")]
+// to 64 entries of `u16`.
 const _: () = assert!(
-    TASK_FILTER_OFFSET == 232,
-    "Task layout changed. Nothing in the assembly needs editing — it derives \
-     this offset. Update the number here once you have confirmed the change \
-     was intended."
-);
-// aarch64 bare metal: 232 + (184 - 128) = 288 (satp was 568 with 96 entries).
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-const _: () = assert!(
-    TASK_FILTER_OFFSET == 288,
-    "Task layout changed. Nothing in the assembly needs editing — it derives \
-     this offset. Update the number here once you have confirmed the change \
-     was intended."
-);
-// Host: 232 + (32 - 128) = 136 (satp was 416 with 96 entries).
-#[cfg(not(any(target_arch = "riscv64", target_os = "none")))]
-const _: () = assert!(
-    TASK_FILTER_OFFSET == 136,
-    "Task layout changed. Nothing in the assembly needs editing — it derives \
-     this offset. Update the number here once you have confirmed the change \
-     was intended."
-);
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-const _: () = assert!(
-    TASK_FILTER_OFFSET == 184,
+    TASK_FILTER_OFFSET - core::mem::size_of::<TaskContext>() == 104,
     "Task layout changed. Nothing in the assembly needs editing — it derives \
      this offset. Update the number here once you have confirmed the change \
      was intended."

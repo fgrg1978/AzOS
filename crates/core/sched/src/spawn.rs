@@ -511,21 +511,10 @@ pub fn spawn_prepare(
 /// destroyed then, for the reason `sys_fork_impl` gives at the same step: it
 /// was published on the slot: the child's exit or the reuse-time reclaim frees it.
 pub fn spawn_release(child: SpawnPrepared) -> bool {
+    // A fresh spawn is not a fork: no parent state to replay, only the entry
+    // PC, the stack pointer and the start argument; the rest stays zero.
     let mut regs = crate::task::UserRegs::default();
-    // ISA-shaped: riscv64 (and the host-build fallback, same shape) carries
-    // `sp` as `x2` inside the `[u64; 32]` array; aarch64 banks EL0's SP
-    // separately as `SP_EL0` (`ForkRegs::sp_el0`, see that struct's module
-    // doc) — it is not one of the 31 GPRs `regs.gpr` holds. Everything else
-    // stays zero: a fresh spawn is not a fork, so there is no parent state
-    // to replay, only the entry PC and this one stack pointer.
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    { regs.sp_el0 = child.user_sp; regs.gpr[1] = child.startup; }
-    // x86_64: RSP is banked outside the GPR file too; rsi is the second
-    // argument register (a1 / x1 above).
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    { regs.rsp = child.user_sp; regs.gpr[azos_arch::fork_regs::gpr::RSI] = child.startup; }
-    #[cfg(not(any(all(target_arch = "aarch64", target_os = "none"), all(target_arch = "x86_64", target_os = "none"))))]
-    { regs[2] = child.user_sp; regs[11] = child.startup; }
+    azos_arch::ArchPlatform::fork_regs_spawn_start(&azos_arch::ARCH, &mut regs, child.user_sp, child.startup);
     crate::scheduler::set_task_fork_ctx(
         child.idx, child.tid, child.rt_entry.unwrap_or(child.entry), child.user_sp, child.satp, &regs,
     )

@@ -33,6 +33,10 @@ azos_sync = { path = "shims/sync", package = "sched_wake_test_sync" }
 # the real `crates/core/mm/src/budget.rs` unmodified — see its own doc.
 azos_mm = { path = "shims/mm", package = "sched_wake_test_mm" }
 
+# `task.rs`'s `TaskContext` and `UserRegs` take their ISA words from
+# `ArchPlatform` on `azos_arch::ArchImpl`: the mm suite's host stand-in.
+azos_arch = { path = "../mm-tests/shims/arch", package = "mm_test_arch" }
+
 # `sc.rs` and `rt_core.rs` (pulled by path for the wake-preempt rule) re-export
 # from the ABI crate.
 azos_abi = { path = "../../../crates/core/abi" }

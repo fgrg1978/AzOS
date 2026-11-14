@@ -53,23 +53,22 @@
 
 .option arch, +m, +a, +c, +zicsr, +zifencei, +zaamo, +zalrsc, +zmmul
 
-# TaskContext field offsets (8 bytes each, RV64)
-# Must match crates/core/sched/src/task.rs TaskContext layout.
-.equ CTX_RA,   0
-.equ CTX_SP,   8
-.equ CTX_S0,  16
-.equ CTX_S1,  24
-.equ CTX_S2,  32
-.equ CTX_S3,  40
-.equ CTX_S4,  48
-.equ CTX_S5,  56
-.equ CTX_S6,  64
-.equ CTX_S7,  72
-.equ CTX_S8,  80
-.equ CTX_S9,  88
-.equ CTX_S10, 96
-.equ CTX_S11, 104
-.equ CTX_PC,  112
+# TaskContext field offsets, injected via offset_of! (kernel/src/entry/riscv64/asm.rs).
+.equ CTX_RA, {ctx_ra}
+.equ CTX_SP, {ctx_sp}
+.equ CTX_S0, {ctx_s0}
+.equ CTX_S1, {ctx_s1}
+.equ CTX_S2, {ctx_s2}
+.equ CTX_S3, {ctx_s3}
+.equ CTX_S4, {ctx_s4}
+.equ CTX_S5, {ctx_s5}
+.equ CTX_S6, {ctx_s6}
+.equ CTX_S7, {ctx_s7}
+.equ CTX_S8, {ctx_s8}
+.equ CTX_S9, {ctx_s9}
+.equ CTX_S10, {ctx_s10}
+.equ CTX_S11, {ctx_s11}
+.equ CTX_PC, {ctx_pc}
 
 # Task struct offsets — auto-generated via offset_of! in main.rs. The first
 # two are the SAME constants context_switch.S takes, from the same injection

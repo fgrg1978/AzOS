@@ -231,6 +231,30 @@ pub trait ArchPlatform: Send + Sync {
     /// windows, page by page, and no kernel entries are merged into it.
     const KERNEL_ROOT_SEPARATE: bool;
 
+    /// The callee-saved integer registers a task's switch context keeps
+    /// between its `sp` and `pc` words (`azos_sched::task::TaskContext`):
+    /// riscv64 `s0..s11`, aarch64 `x19..x29`, x86_64 `rbx`, `rbp`,
+    /// `r12..r15`. `#[repr(C)]` words: the kernel's `context_switch.S`
+    /// takes every offset from `offset_of!` on it.
+    type CalleeSaved: Default;
+
+    /// The callee-saved FP words a switch context keeps after its `tp` word:
+    /// aarch64 `d8..d15`; `()` where the calling convention has none.
+    type CalleeSavedFp: Default;
+
+    /// A forked or spawned child's first user register file
+    /// (`azos_sched::task::UserRegs`, one per task slot): riscv64 `x0..x31`,
+    /// aarch64 and x86_64 their `fork_regs` records.
+    type ForkRegs: Copy + Default;
+
+    /// Zero, in `r`, the registers a native syscall clobbers and the lean
+    /// trap entry (Kconfig `SYSCALL_LEAN_ENTRY`) never stores.
+    fn fork_regs_clear_clobbers(&self, r: &mut Self::ForkRegs);
+
+    /// A spawned image's start in `r`: its stack pointer and, in the second
+    /// argument register, `arg1`.
+    fn fork_regs_spawn_start(&self, r: &mut Self::ForkRegs, user_sp: u64, arg1: u64);
+
     /// RAII window during which the kernel may touch user memory (riscv64
     /// `sstatus.SUM`, aarch64 `PSTATE.PAN` clear, x86 `stac`/`clac`).
     type UserAccess;

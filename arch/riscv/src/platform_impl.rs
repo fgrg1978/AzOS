@@ -190,6 +190,25 @@ impl ArchPlatform for Riscv64 {
         crate::cpu::write_satp(word);
     }
 
+    type CalleeSaved = CalleeSaved;
+    type CalleeSavedFp = ();
+    /// The trap frame's own register file, `x0..x31` (`sp` at `x2`).
+    type ForkRegs = [u64; 32];
+
+    #[inline(always)]
+    fn fork_regs_clear_clobbers(&self, r: &mut [u64; 32]) {
+        for i in crate::trap::SYSCALL_CLOBBERED {
+            r[i] = 0;
+        }
+    }
+
+    /// `x2` and `a1` (`x11`).
+    #[inline(always)]
+    fn fork_regs_spawn_start(&self, r: &mut [u64; 32], user_sp: u64, arg1: u64) {
+        r[2] = user_sp;
+        r[11] = arg1;
+    }
+
     type UserAccess = crate::cpu::UserAccess;
 
     #[inline]
@@ -197,3 +216,22 @@ impl ArchPlatform for Riscv64 {
         crate::cpu::UserAccess::enable()
     }
 }
+
+/// `s0..s11`, the RISC-V calling convention's callee-saved integer set.
+#[repr(C)]
+#[derive(Default)]
+pub struct CalleeSaved {
+    pub s0: u64,
+    pub s1: u64,
+    pub s2: u64,
+    pub s3: u64,
+    pub s4: u64,
+    pub s5: u64,
+    pub s6: u64,
+    pub s7: u64,
+    pub s8: u64,
+    pub s9: u64,
+    pub s10: u64,
+    pub s11: u64,
+}
+const _: () = assert!(core::mem::size_of::<CalleeSaved>() == 12 * 8);

@@ -81,6 +81,16 @@ impl azos_arch_api::ArchPlatform for Arch {
     fn irq_token_enabled(&self, _token: u64) -> bool { true }
     fn irq_mask(&self) -> usize { 0 }
     fn irq_unmask(&self, _token: usize) {}
+    // A task context and a fork register file of the riscv64 shape the
+    // host's ISA-neutral code is written against: no callee-saved words.
+    type CalleeSaved = ();
+    type CalleeSavedFp = ();
+    type ForkRegs = [u64; 32];
+    fn fork_regs_clear_clobbers(&self, _r: &mut [u64; 32]) {}
+    fn fork_regs_spawn_start(&self, r: &mut [u64; 32], user_sp: u64, arg1: u64) {
+        r[2] = user_sp;
+        r[11] = arg1;
+    }
     type UserAccess = ();
     fn user_access(&self) {}
 }

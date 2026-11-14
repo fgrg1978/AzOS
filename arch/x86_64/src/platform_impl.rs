@@ -166,6 +166,26 @@ impl ArchPlatform for X86_64 {
             azos_arch_api::tlb_gen::mark_stale(self.hart_id());
         }, "x86_64: install_user_root_local: mov cr3")
     }
+    type CalleeSaved = CalleeSaved;
+    /// SysV has no callee-saved FP/SIMD register: the ring-3 XMM/YMM state
+    /// is the FPU path's (saved at the switch, restored on the way to ring 3).
+    type CalleeSavedFp = ();
+    type ForkRegs = crate::fork_regs::TaskForkRegs;
+
+    #[inline(always)]
+    fn fork_regs_clear_clobbers(&self, r: &mut crate::fork_regs::TaskForkRegs) {
+        for i in crate::fork_regs::SYSCALL_CLOBBERED {
+            r.gpr[i] = 0;
+        }
+    }
+
+    /// RSP is banked outside the GPR file; `rsi` is the second argument.
+    #[inline(always)]
+    fn fork_regs_spawn_start(&self, r: &mut crate::fork_regs::TaskForkRegs, user_sp: u64, arg1: u64) {
+        r.rsp = user_sp;
+        r.gpr[crate::fork_regs::gpr::RSI] = arg1;
+    }
+
     type UserAccess = UserAccess;
     /// `stac` (SMAP), `clac` when the value drops.
     #[inline]
@@ -177,3 +197,17 @@ impl ArchPlatform for X86_64 {
         UserAccess
     }
 }
+
+/// `rbx`, `rbp` (the frame pointer) and `r12..r15`, the SysV callee-saved
+/// integer set, in the order `context_switch.S` saves it.
+#[repr(C)]
+#[derive(Default)]
+pub struct CalleeSaved {
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+}
+const _: () = assert!(core::mem::size_of::<CalleeSaved>() == 6 * 8);
