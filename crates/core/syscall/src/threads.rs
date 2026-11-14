@@ -6,7 +6,7 @@
 //! what a thread group shares. The Linux personality's `clone` (thread
 //! shape), `futex`, `exit` and `set_tid_address` reach the same kernel code.
 
-/// `SYS_THREAD_CREATE(entry, stack, arg, ctid, tls)`.
+/// `SYS_THREAD_CREATE(entry, stack, arg, ctid, tls)`: the new thread's `Cap<Thread>`.
 pub fn sys_thread_create(
     entry: u64,
     stack: u64,
@@ -27,7 +27,24 @@ pub fn sys_thread_create(
     // thread shim) or has no use for it (azos_stdrt, libsys threads). Gate
     // canary `thread-tls-zero-canary`: the old rule, 0 keeps the creator's.
     let tls = if cfg!(feature = "thread-tls-zero-canary") { (tls != 0).then_some(tls) } else { Some(tls) };
-    azos_sched::process::thread_create_impl(entry, stack, tls, ctid, regs, Some(arg), &mut |_| true)
+    // The handle is minted before the thread can run, so a full table refuses
+    // the create instead of leaving a thread nobody can name.
+    let me = azos_sched::current_task_tid();
+    let (mut asked, mut minted) = (false, None);
+    let r = azos_sched::process::thread_create_impl(entry, stack, tls, ctid, regs, Some(arg), &mut |child| {
+        asked = true;
+        minted = crate::thread_cap::mint(me, child);
+        minted.is_some()
+    });
+    match minted {
+        Some(h) if r > 0 => i64::from(h.as_raw()),
+        Some(h) => {
+            crate::thread_cap::unmint(me, h);
+            r
+        }
+        None if asked => azos_abi::error::Status::TableFull.to_syscall_ret(),
+        None => r,
+    }
 }
 
 /// `SYS_THREAD_EXIT(code)`.

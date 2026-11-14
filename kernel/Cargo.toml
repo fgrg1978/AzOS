@@ -389,6 +389,10 @@ commander-exit-nostop-canary = ["azos_syscall/commander-exit-nostop-canary"]
 tmpfs-bound-canary = ["azos_fs/tmpfs-bound-canary"]
 threads-tls-canary = ["azos_sched/threads-tls-canary"]
 thread-tls-zero-canary = ["azos_syscall/thread-tls-zero-canary"]
+# Canaries (abitest `thread handle:` lines): a word naming a thread of the process
+# by its task id is taken as that thread; a closed Thread handle keeps its slot.
+delegate-by-tid-canary = ["azos_syscall/delegate-by-tid-canary"]
+thread-cap-close-keeps-canary = ["azos_syscall/thread-cap-close-keeps-canary"]
 # Canaries, see `crates/core/sched/Cargo.toml`.
 robust-list-canary = ["azos_sched/robust-list-canary", "linux-abi-test"]
 elf-mixed-page-canary = ["azos_sched/elf-mixed-page-canary"]

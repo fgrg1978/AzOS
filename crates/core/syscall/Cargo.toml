@@ -65,6 +65,14 @@ stop-reason-unrecorded-canary = []
 alert-needs-domain-cap-canary = []
 # Gate canary (syscall-tests `domain_cap`): `DOMAIN_NARROW` accepts a widening.
 narrow-widens-canary = ["azos_sched/narrow-widens-canary"]
+# Gate canaries (syscall-tests `thread_cap`): a word naming a thread by its task id is
+# taken as that thread; a Thread handle to an ended thread still resolves; a close leaves the slot;
+# the handle is minted without `WRITE`; the handle is minted with `DUP` and `TRANSFER`.
+delegate-by-tid-canary = []
+thread-cap-ended-canary = []
+thread-cap-close-keeps-canary = []
+thread-cap-read-only-canary = []
+thread-cap-transferable-canary = []
 # Gate canary (syscall-tests `typed_ipc`): `PORT_BIND` knows `PORT_SRC_DOMAIN` whether or not Kconfig DOMAIN_DEATH_NOTICE is on.
 domain-bind-ignores-option-canary = []
 # Gate canary (syscall-tests `typed_ipc`): the reserved stop-notice source binds as a timer.

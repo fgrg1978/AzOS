@@ -165,6 +165,29 @@ pub mod fastcall {
         SERVING.lock().unwrap_or_else(|e| e.into_inner()).push((handle, holder, caller));
     }
 
+    /// What a warrant move came to (`azos_ipc::ep_queue::Delegated`).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Delegated {
+        Moved,
+        Stale,
+        Refused,
+        Gone,
+    }
+
+    /// Stand-in for the warrant move (`ep_queue::delegate`, tested with its
+    /// queues in `tests/host/ipc-fast-tests`): the call `handle` that `holder`
+    /// serves is from then on served by `to`.
+    pub fn delegate(handle: u64, holder: u32, to: u32) -> Delegated {
+        let mut v = SERVING.lock().unwrap_or_else(|e| e.into_inner());
+        match v.iter_mut().find(|s| s.0 == handle && s.1 == holder) {
+            Some(s) => {
+                s.1 = to;
+                Delegated::Moved
+            }
+            None => Delegated::Refused,
+        }
+    }
+
     /// Test-only: every call is answered.
     pub fn shim_answer_all() {
         SERVING.lock().unwrap_or_else(|e| e.into_inner()).clear();

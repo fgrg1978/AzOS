@@ -364,5 +364,7 @@ hyp-secondary-guard-probe	pending
 hyp-cpu-on-leak-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
 hyp-cpu-on-probe	pending	
 usb-deny-test	pending
+delegate-by-tid-canary	host-shared	crates/core/syscall/src/thread_cap.rs (the SYS_IPC_REPLY_DELEGATE path), also built by tests/host/syscall-tests with this feature
+thread-cap-close-keeps-canary	host-shared	crates/core/syscall/src/thread_cap.rs, also built by tests/host/syscall-tests with this feature
 usb-listed-test	pending
 usb-admit-all-canary	pending

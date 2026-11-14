@@ -96,6 +96,8 @@ pub mod devices;
 pub mod nicq;
 /// `Cap<Domain>`: the handle a spawn gives for the child's Domain, and its ops.
 pub mod domain_cap;
+/// `Cap<Thread>`: the handle a thread create gives, and the delegate that takes it.
+pub mod thread_cap;
 /// Hypervisor step H1 (Kconfig HV): the `Vm` and `Vcpu` interfaces the kernel hosts.
 #[cfg(feature = "hv")]
 pub mod vm;

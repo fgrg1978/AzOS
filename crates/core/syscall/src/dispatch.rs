@@ -966,7 +966,7 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         SYS_STOP         => crate::domain_cap::sys_stop(a0, a1, a2, a3, a4),
         // D6: the operations on a handle (`crate::invoke`).
         SYS_INVOKE => crate::invoke::sys_invoke(a0, a1, a2, a3, a4, a5, out),
-        SYS_IPC_REPLY_DELEGATE => crate::ipc_v2::sys_ipc_reply_delegate(a0, a1),
+        SYS_IPC_REPLY_DELEGATE => crate::thread_cap::sys_ipc_reply_delegate(a0, a1),
         SYS_CAP_INFO => crate::caps::sys_cap_info(a0, a1, a2, a3, out),
         SYS_CAP_CLOSE => crate::caps::sys_cap_close(a0),
         SYS_CAP_DERIVE => crate::caps::sys_cap_derive(a0, a1, a2, a3),

@@ -1913,6 +1913,7 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
         }
         Some(ty::ENDPOINT) => close_endpoint(CapHandle::from_raw(cap_raw as u32)),
         Some(ty::DOMAIN) => crate::domain_cap::close(raw),
+        Some(ty::THREAD) => crate::thread_cap::close(raw),
         // A port range: revoked, and the ports its threads opened close.
         Some(ty::IOPORT) => crate::ioport::ioport_close(raw),
         Some(kind) => {

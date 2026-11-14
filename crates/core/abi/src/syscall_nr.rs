@@ -345,10 +345,13 @@ pub const SYS_SPAWN_EX: u64 = 5;
 /// priority under its seccomp filter. It starts at `a0` with the caller's
 /// registers at the call except the stack pointer, the thread pointer and
 /// the first argument register, which is 0: the entry sees `(0, stack, arg,
-/// ctid, tls)` in its first five argument registers. Returns the new TID,
-/// `Again` (a group already has `GROUP_THREADS_MAX` = 16 live threads,
+/// ctid, tls)` in its first five argument registers. Returns a handle to the
+/// new thread (`ty::THREAD`, `WRITE`, in the table the process's threads
+/// share: what [`SYS_IPC_REPLY_DELEGATE`] names it by; no number names a
+/// thread), `Again` (a group already has `GROUP_THREADS_MAX` = 16 live threads,
 /// [`GROUPS_MAX`] = 8 multi-thread processes exist, the task pool is full,
-/// or the process is ending), `-1` for a caller with no user address space
+/// or the process is ending), `TableFull` (no slot for the handle: the
+/// thread is not started), `-1` for a caller with no user address space
 /// or a zero stack.
 ///
 /// Foundational case 1 (authority: a new schedulable context in the caller's domain).
@@ -798,13 +801,17 @@ pub const SYS_IPC_REPLY: u64 = 23;
 /// Foundational case 2 (block/wake: reply, then sleep for the next call).
 pub const SYS_IPC_REPLY_ACCEPT: u64 = 17;
 
-/// `SYS_IPC_REPLY_DELEGATE` — `a0` = call handle, `a1` = TID of a thread of
-/// the caller's own process. Move the reply warrant: from then on only that
-/// thread may answer (`SYS_IPC_REPLY` or `SYS_IPC_REPLY_ACCEPT`), once.
-/// Returns 0, `Over` when the call is over, `NotOwner` when the caller does
-/// not hold the warrant, `Refused` when `a1` is not a live thread of the caller's process
-/// (a warrant addressed to another process is the warrant foundation's, not
-/// this call's).
+/// `SYS_IPC_REPLY_DELEGATE` — `a0` = call handle, `a1` = a Thread handle
+/// (`ty::THREAD` with `WRITE`, from [`SYS_THREAD_CREATE`]) of the caller's
+/// table. Move the reply warrant: from then on only that thread may answer
+/// (`SYS_IPC_REPLY` or `SYS_IPC_REPLY_ACCEPT`), once. Returns 0, `Over` when
+/// the call is over, `NotOwner` when the caller does not hold the warrant,
+/// `CapStale` when `a1` is no live Thread handle of the caller (a task id is
+/// not one; the thread ended), `CapKind` for a handle of another type,
+/// `CapPerms` without `WRITE`, `PeerDied` when the thread ended during the move
+/// (the call is completed with that). A Thread handle never leaves its
+/// process: a warrant addressed to another process is the warrant
+/// foundation's, not this call's.
 ///
 /// Foundational case 2 (block/wake: hands the pending caller to another
 /// server), and 1 (authority over the exchange).

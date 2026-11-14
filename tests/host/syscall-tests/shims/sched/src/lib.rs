@@ -572,6 +572,22 @@ pub fn idx_for_tid(tid: u32) -> Option<usize> {
     TASK_DOMAINS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(x, _)| *x == tid).then_some(tid as usize)
 }
 
+static EXITING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// A task [`shim_set_exiting`] marked as ending.
+pub fn tid_is_exiting(tid: u32) -> bool {
+    EXITING.lock().unwrap_or_else(|e| e.into_inner()).contains(&tid)
+}
+
+/// Test-only control surface: `tid` is ending (`on`) or not.
+pub fn shim_set_exiting(tid: u32, on: bool) {
+    let mut v = EXITING.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|&t| t != tid);
+    if on {
+        v.push(tid);
+    }
+}
+
 /// The domain key of the task [`idx_for_tid`] named (`idx` is its tid here):
 /// `0`, none, for any other.
 pub fn task_domain(idx: usize) -> u32 {

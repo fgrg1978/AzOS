@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The descriptor form of the call family: `SYS_IPC_CALL`,
 //! `SYS_IPC_ACCEPT` and `SYS_IPC_REPLY` with a `MsgDesc`, and
-//! `SYS_IPC_REPLY_DELEGATE` and `SYS_CAP_DERIVE`.
+//! `SYS_CAP_DERIVE` (`SYS_IPC_REPLY_DELEGATE` is `crate::thread_cap`'s).
 //!
 //! The register form is in `dispatch.rs` (`a1 == 0`; the accept's `a0 == 0`).
 //! Both share the call queue (`azos_ipc::fastcall`), so a descriptor-form
@@ -22,7 +22,7 @@ use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, LABEL_KNOWN, MSG_BADGED, MSG_KEEP, MSG_VERSION};
 use azos_ipc::cap_store::{self, CapXfer};
-use azos_ipc::fastcall::{self, Collected, Delegated, Payload, V2_CAPS, V2_WORDS, WORDS};
+use azos_ipc::fastcall::{self, Collected, Payload, V2_CAPS, V2_WORDS, WORDS};
 
 /// One code for every refusal that would otherwise report on a table the
 /// caller does not hold (same rule as the register-form call).
@@ -584,27 +584,3 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     }
 }
 
-/// `SYS_IPC_REPLY_DELEGATE` — `a0` = call handle, `a1` = TID of a thread of
-/// the caller's process. See the number's doc.
-///
-/// The rule `ep_queue::delegate` leaves to this call: the warrant stays in
-/// the caller's process (its worker threads). Handing it to another process
-/// is a capability transfer of a reply right, which is the warrant
-/// foundation's (plan L4), not this call's.
-pub fn sys_ipc_reply_delegate(handle: u64, to: u64) -> i64 {
-    let tid = azos_sched::current_task_tid();
-    let Ok(to) = u32::try_from(to) else { return Status::Refused.to_syscall_ret() };
-    if to == 0
-        || azos_sched::idx_for_tid(to).is_none()
-        || azos_sched::tid_is_exiting(to)
-        || azos_sched::group::proc_tid(to) != azos_sched::group::proc_tid(tid)
-    {
-        return Status::Refused.to_syscall_ret();
-    }
-    match fastcall::delegate(handle, tid, to) {
-        Delegated::Moved => 0,
-        Delegated::Stale => OVER,
-        Delegated::Refused => NOT_HOLDER,
-        Delegated::Gone => Status::PeerDied.to_syscall_ret(),
-    }
-}

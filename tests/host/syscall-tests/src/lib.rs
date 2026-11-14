@@ -394,6 +394,10 @@ pub mod nicq;
 #[path = "../../../../crates/core/syscall/src/domain_cap.rs"]
 #[allow(dead_code)]
 pub mod domain_cap;
+// `mint` is called by `sys_thread_create`, which is not hosted here: the tests call it.
+#[path = "../../../../crates/core/syscall/src/thread_cap.rs"]
+#[allow(dead_code)]
+pub mod thread_cap;
 
 // `handlers.rs`'s `sys_fork` names `crate::natfork`. The real file
 // needs the topology and the cap store; the sched shim's
@@ -805,6 +809,12 @@ mod handlers {
     mod stop_reason {
         use super::*;
         include!("stop_reason.rs");
+    }
+
+    #[cfg(test)]
+    mod thread_cap {
+        use super::*;
+        include!("thread_cap.rs");
     }
 
     #[cfg(all(test, feature = "use-robot"))]

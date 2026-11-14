@@ -59,6 +59,17 @@ stop-reason-unrecorded-canary = []
 alert-needs-domain-cap-canary = []
 # `domain_cap.rs`'s: `DOMAIN_NARROW` accepts a widening (`a_parent_narrows_a_child_and_never_widens_it` goes red).
 narrow-widens-canary = ["azos_sched/narrow-widens-canary"]
+# `thread_cap.rs`'s: a word naming a thread by its task id is taken as that thread
+# (`neither_a_task_id_nor_the_process_id_is_a_thread_handle` goes red).
+delegate-by-tid-canary = []
+# `thread_cap.rs`'s: a handle to an ended thread still resolves (`a_handle_to_an_ended_thread_is_stale` goes red).
+thread-cap-ended-canary = []
+# `thread_cap.rs`'s: a close answers 0 and leaves the slot (`a_closed_thread_handle_is_refused` goes red).
+thread-cap-close-keeps-canary = []
+# `thread_cap.rs`'s: the handle is minted without `WRITE` (`a_delegate_moves_the_warrant_to_the_thread_the_handle_names` goes red).
+thread-cap-read-only-canary = []
+# `thread_cap.rs`'s: the handle is minted with `DUP` and `TRANSFER` (`a_thread_handle_never_leaves_its_process` goes red).
+thread-cap-transferable-canary = []
 # Gate canary (syscall-tests `typed_ipc`): `PORT_BIND` knows `PORT_SRC_DOMAIN` whether or not Kconfig DOMAIN_DEATH_NOTICE is on.
 domain-bind-ignores-option-canary = []
 # `ipc_handlers.rs`'s: the reserved stop-notice source binds as a timer (`a_typed_bind_refuses_in_its_documented_order` goes red).
