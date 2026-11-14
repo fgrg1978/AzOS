@@ -1288,8 +1288,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // closes what it minted (`SYS_CAP_CLOSE`: a warrant, a re-minted object),
     // finds its handles (`SYS_CAP_INFO`) and moves MemObj pages across
     // (`SYS_MO_CREATE`, `SYS_MO_MAP`, the acquire op for a size; a region goes
-    // back with `SYS_CAP_CLOSE`). `SYS_GETPID`: a boot epoch for its Hellos.
-    // The Noise handshake draws its ephemeral keys from the `entropy` interface
+    // back with `SYS_CAP_CLOSE`). The boot epoch of its Hellos and the
+    // Noise handshake's ephemeral keys are drawn from the `entropy` interface
     // and derives the node's static key from the `linkkey` one (both calls are
     // `SYS_IPC_CALL` on the endpoints its row grants).
     // Two threads (`SYS_THREAD_CREATE`: the local calls and the link). The link
@@ -1305,7 +1305,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_EXIT, SYS_INVOKE, SYS_YIELD, SYS_SLEEP_UNTIL,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL,
             SYS_CAP_INFO, SYS_CAP_CLOSE,
-            SYS_MO_CREATE, SYS_MO_MAP, SYS_GETPID,
+            SYS_MO_CREATE, SYS_MO_MAP,
             SYS_THREAD_CREATE,
         ],
         audit: false,
