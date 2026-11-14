@@ -13,6 +13,7 @@
 //! here, and whatever calls the crate that lists them routes (each a trait of
 //! that crate, implemented for the same types).
 #![no_std]
+#![forbid(unsafe_code)]
 
 use azos_abi::error::Status;
 
