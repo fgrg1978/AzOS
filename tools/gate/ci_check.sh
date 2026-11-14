@@ -13462,6 +13462,8 @@ host_job host_canary_row "estop ingress: lost first record canary" actuation-tes
 host_job host_canary_row "estop: stop on a held latch canary" actuation-tests estop-restop-no-bump-canary a_stop_on_a_held_latch_arms_it_again_and_records_its_source
 host_job host_canary_row "estop: held condition per pass canary" actuation-tests estop-held-per-tick-canary a_condition_held_for_100_passes_arms_the_latch_once_per_assertion
 host_job host_canary_row "estop: release past a held source canary" actuation-tests estop-release-past-held-canary a_release_while_a_held_source_asserts_arms_the_latch_again
+host_job host_canary_row "estop: kill switch held canary" actuation-tests estop-kill-switch-not-held-canary \
+    a_release_while_the_gpio_kill_switch_is_pressed_arms_the_latch_again
 host_job host_canary_row "fence: held breach per tick canary" behavior-tests estop-held-per-tick-canary a_breach_held_for_100_ticks_arms_a_held_latch_once
 host_job host_canary_row "trap: fatal stop order canary" actuation-tests fatal-stop-order-canary the_fatal_stop_sets_the_flag_then_runs_the_panic_stops
 host_job host_canary_row "effect gate: op before record canary" actuation-tests effect-issue-before-commit-canary the_op_runs_only_after_its_record_is_committed

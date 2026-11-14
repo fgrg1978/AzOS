@@ -168,7 +168,8 @@ pub fn estop_stop(source: u8, reason: u32) -> bool {
 }
 
 /// A stop source whose condition is read again every pass (the RC receiver's
-/// lost link and kill switch, the geofence, the flight failsafe). It goes
+/// lost link and kill switch, the geofence, the flight failsafe, the GPIO kill
+/// switch while it is pressed). It goes
 /// through [`estop_stop`] on a new assertion only, so a condition held for a
 /// thousand passes arms the latch once, not a thousand times.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -177,10 +178,11 @@ pub enum Held {
     RcKill = 1,
     Geofence = 2,
     FlightFailsafe = 3,
+    KillSwitch = 4,
 }
 
 impl Held {
-    pub const ALL: [Held; 4] = [Held::RcLinkLoss, Held::RcKill, Held::Geofence, Held::FlightFailsafe];
+    pub const ALL: [Held; 5] = [Held::RcLinkLoss, Held::RcKill, Held::Geofence, Held::FlightFailsafe, Held::KillSwitch];
 
     /// The `SAFETY_ESTOP` action code this source latches with.
     pub const fn action(self) -> u8 {
@@ -189,6 +191,7 @@ impl Held {
             Held::RcKill => ESTOP_ACTION_RC_KILL,
             Held::Geofence => ESTOP_ACTION_GEOFENCE,
             Held::FlightFailsafe => ESTOP_ACTION_FLIGHT_FAILSAFE,
+            Held::KillSwitch => ESTOP_ACTION_KILL_SWITCH,
         }
     }
 
@@ -224,7 +227,8 @@ pub fn held_asserted() -> Option<Held> {
     if cfg!(feature = "estop-release-past-held-canary") {
         return None;
     }
-    Held::ALL.into_iter().find(|h| HELD_ASSERTED[*h as usize].load(Ordering::Acquire))
+    let skip_switch = cfg!(feature = "estop-kill-switch-not-held-canary");
+    Held::ALL.into_iter().find(|h| !(skip_switch && *h == Held::KillSwitch) && HELD_ASSERTED[*h as usize].load(Ordering::Acquire))
 }
 
 /// Refused e-stop clears since the latch last armed — see
@@ -1161,6 +1165,10 @@ fn release_refused(cause: u64, floor: u64, nonce: u64) {
         [cause, floor, nonce],
     );
 }
+
+/// `SAFETY_ESTOP` action code of a stop the GPIO kill switch latched
+/// (`kill-switch`, `Held::KillSwitch`). `detail` is the pin. It latches.
+pub const ESTOP_ACTION_KILL_SWITCH: u8 = 2;
 
 /// `SAFETY_ESTOP` action code of an operator release that cleared the latch:
 /// the one code `logger::estop_action_latches` replays as released.

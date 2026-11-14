@@ -43,7 +43,8 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_actuation::logger;
-use azos_drv_gpio::debounce::{Step, Switch};
+use azos_actuation::estop::Held;
+use azos_drv_gpio::debounce::Switch;
 use azos_drv_gpio::gpio::{self, EdgeMode};
 use azos_drv_sys::kprintln;
 use azos_drv_sys::timebase::{now, TIMER_FREQ};
@@ -189,13 +190,14 @@ fn kill_switch_task(_: usize) {
         if let Some(a) = armed.as_mut() {
             let level = gpio::gpio_read(a.pin);
             let t = now();
-            if a.switch.sample(t, level) == Step::Press {
-                // The one stop rule (`azos_actuation::estop::estop_stop`, over
-                // `latch_and_stop`, which says why the latch precedes the
-                // wheels): a press on a held latch arms it again. Not cleared
-                // when the pin is released: an operator decides when it is
-                // safe to resume.
-                let fresh = azos_actuation::estop::estop_stop(2, a.pin);
+            let _ = a.switch.sample(t, level);
+            // A held source of the one stop rule (`azos_actuation::estop::Held`,
+            // over `estop_stop` and `latch_and_stop`, which says why the latch
+            // precedes the wheels): a press on a held latch arms it again, and
+            // a release while it is still pressed arms it again too. Not
+            // cleared when the pin is released: an operator decides when it is
+            // safe to resume.
+            if let Some(fresh) = Held::KillSwitch.stop(a.switch.pressed(), a.pin) {
                 let latched = now();
                 azos_drv_sys::kwarn!("[KILLSW] GPIO ESTOP (pin {}) — motors stopped, envelope latched", a.pin);
                 // The edge that woke this pass, if one did: the stop's latency
@@ -211,7 +213,7 @@ fn kill_switch_task(_: usize) {
                 // stop, as every e-stop source writes it when it latches.
                 if fresh {
                     let _ = logger::log_safety_violation_durable(
-                        logger::SAFETY_ESTOP, 2, a.pin);
+                        logger::SAFETY_ESTOP, Held::KillSwitch.action(), a.pin);
                 }
             }
             edges_seen = gpio::gpio_edge_stamp().1;

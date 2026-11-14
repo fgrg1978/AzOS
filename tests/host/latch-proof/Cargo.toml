@@ -91,6 +91,8 @@ estop-restop-no-bump-canary = []
 estop-release-past-held-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/estop.rs.
 estop-release-unwarranted-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/estop.rs.
+estop-kill-switch-not-held-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

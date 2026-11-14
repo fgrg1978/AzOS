@@ -129,3 +129,23 @@ fn a_wrapping_clock_still_ends_the_window() {
     let s = [(start, true), (start + 1, false), (start.wrapping_add(1 + WINDOW), false), (start.wrapping_add(2 + WINDOW), true)];
     assert_eq!(presses(&mut Debounce::new(WINDOW), &s), 2);
 }
+
+/// The kill switch reads `Switch::pressed` on every pass (its held condition,
+/// `azos_actuation::estop::Held::KillSwitch`): pressed from the first active
+/// sample, still pressed while held and through the release window, released
+/// only after the window of stable inactivity.
+#[test]
+fn a_switch_reads_pressed_while_held_and_through_its_release_window() {
+    let mut s = super::debounce::Switch::new(true, 100);
+    assert!(!s.pressed());
+    assert_eq!(s.sample(0, 0), Step::Press);
+    assert!(s.pressed());
+    assert_eq!(s.sample(50, 0), Step::Quiet);
+    assert!(s.pressed(), "held down");
+    assert_eq!(s.sample(60, 1), Step::Quiet);
+    assert!(s.pressed(), "inside the release window");
+    assert_eq!(s.sample(160, 1), Step::Quiet);
+    assert!(!s.pressed(), "released after the window");
+    assert_eq!(s.sample(170, -1), Step::Quiet);
+    assert!(!s.pressed(), "a refused read is no sample");
+}

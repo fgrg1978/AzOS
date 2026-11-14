@@ -129,4 +129,9 @@ impl Switch {
     pub fn deadline(&self) -> Option<u64> {
         self.debounce.deadline()
     }
+
+    /// See [`Debounce::pressed`].
+    pub fn pressed(&self) -> bool {
+        self.debounce.pressed()
+    }
 }

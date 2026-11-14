@@ -1130,7 +1130,7 @@ mod restop {
             ("the dead-man", ingress, "e::estop_stop(e::ESTOP_ACTION_DEADMAN,"),
             ("the companion's PKT_ESTOP (TCP and the UART line)", frames, "PKT_ESTOP => {\n            if azos_actuation::estop::estop_stop(0, 0)"),
             ("ring 3", gate, "crate::estop::estop_stop(action, detail)"),
-            ("the GPIO kill switch", switch, "azos_actuation::estop::estop_stop(2, a.pin)"),
+            ("the GPIO kill switch", switch, "Held::KillSwitch.stop(a.switch.pressed(), a.pin)"),
         ] {
             assert!(src.contains(call), "{what} does not stop through estop_stop");
         }
@@ -1240,6 +1240,30 @@ mod held {
             assert!(estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(a0 + 1)).cleared(),
                     "{src:?}: the condition clear, a warrant for the new arming releases");
         }
+    }
+
+    /// The GPIO kill switch is a held source: pressed, it latches once; a
+    /// release while it is still pressed (the debounced level, read on every
+    /// pass of its task) arms the latch again with a `Rule::EstopRestop`
+    /// record; once it reads released, a warrant for the new arming releases.
+    /// Canary `estop-kill-switch-not-held-canary` (the pressed switch does not
+    /// hold the release back).
+    // REQ: SC-ESTOP-008
+    #[test]
+    fn a_release_while_the_gpio_kill_switch_is_pressed_arms_the_latch_again() {
+        let _g = crate::ext_conformance::fresh();
+        assert_eq!(Held::KillSwitch.action(), estop::ESTOP_ACTION_KILL_SWITCH);
+        assert_eq!(Held::KillSwitch.stop(true, 21), Some(true), "the press latches");
+        assert_eq!(Held::KillSwitch.stop(true, 21), None, "held down, it does not stop again every pass");
+        let a = arming();
+        assert_eq!(estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(a)),
+                   estop::Release::Relatched(Held::KillSwitch));
+        assert!(estop::estop_is_active());
+        assert_eq!(Held::KillSwitch.stop(false, 21), None);
+        assert!(estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(a + 1)).cleared());
+        let switch = include_str!("../../../../crates/drivers/kill-switch/src/lib.rs");
+        assert!(switch.contains("let _ = a.switch.sample(t, level);\n"), "the switch is sampled on every pass");
+        assert!(!switch.contains("Step::Press"), "the kill switch stops on its edge only");
     }
 
     #[test]
