@@ -8,12 +8,12 @@
 //! body is answered by it with direct calls: no trap, no reflect.
 //!
 //! Moved: the identity calls (`Runtime::identity`: the ids, `uname`,
-//! `umask`). Every other Linux call is still `linux.rs`'s; each family moves
-//! when the in-kernel native calls it needs exist ([`KNative`] implements
-//! only `NativeMem`, so the runtime's other code is never instantiated
-//! here).
+//! `umask`) and `getppid` (`Runtime::process_ids`). Every other Linux call is
+//! still `linux.rs`'s; each family moves when the in-kernel native calls it
+//! needs exist ([`KNative`] implements only `NativeMem` and `NativeIds`, so
+//! the runtime's other code is never instantiated here).
 
-use azos_linux_rt::{NativeMem, Runtime};
+use azos_linux_rt::{NativeIds, NativeMem, Runtime};
 
 /// The in-kernel native calls: the current task's user memory through the
 /// checked user copies, and the scheduler's yield.
@@ -31,6 +31,13 @@ impl NativeMem for KNative {
     #[inline]
     fn yield_now(&self) {
         azos_sched::task_yield();
+    }
+}
+
+impl NativeIds for KNative {
+    #[inline]
+    fn parent_id(&self) -> u32 {
+        azos_sched::scheduler::current_task_parent_tid()
     }
 }
 
@@ -65,5 +72,6 @@ fn mine(i: usize) -> Option<&'static Runtime<KNative>> {
 /// entry is `i`: its answer, or `None` when `num` is no such call.
 #[inline]
 pub(crate) fn call(i: usize, num: u64, a0: u64) -> Option<i64> {
-    mine(i)?.identity(num, a0)
+    let rt = mine(i)?;
+    rt.identity(num, a0).or_else(|| rt.process_ids(num))
 }

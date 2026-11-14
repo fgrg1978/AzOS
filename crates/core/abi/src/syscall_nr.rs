@@ -438,8 +438,14 @@ pub const EXIT_STAT_NOTICE_DROPS: u64 = 5;
 /// because queued (unreaped) exit notices hold the task slots that were free.
 pub const EXIT_STAT_NOTICE_REFUSALS: u64 = 6;
 
-/// Bytes written by `DOMAIN_TASKINFO`: five `u64`s.
-pub const TASKINFO_BYTES: usize = 5 * 8;
+/// Bytes written by `DOMAIN_TASKINFO`: six `u64`s (tid, priority, voluntary
+/// and preempted switches, hart, parent).
+pub const TASKINFO_BYTES: usize = 6 * 8;
+/// The `u64` of `DOMAIN_TASKINFO` that holds the id of the caller's
+/// process's parent: the task that started or forked it, or the one that
+/// adopted it when its parent ended; 0 for none. An id to print, which
+/// names nothing the caller may act on.
+pub const TASKINFO_PARENT: usize = 5;
 
 /// Largest module `DOMAIN_MODULE_VERIFY` hashes: 4 MiB. Linux's ext4.ko with
 /// debug info stripped is about 1 MiB on these ISAs [est.]; the bound keeps

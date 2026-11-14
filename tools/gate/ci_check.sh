@@ -13301,6 +13301,10 @@ host_job host_canary_row "personality: hosted refusal in the native word canary"
 host_job host_group_row "linux: identity calls, one body over memory only" linux-rt-tests identity::
 host_job host_canary_row "linux: identity mask unkept canary" linux-rt-tests canary-identity-mask-unkept \
     the_mask_is_the_runtime_state
+# getppid is the kernel's parent (NativeIds, DOMAIN_TASKINFO's parent word),
+# 1 for an orphan, in both forms; the canary answers 1 whatever the parent.
+host_job host_canary_row "linux: getppid fixed at 1 canary" linux-rt-tests canary-ppid-fixed \
+    getppid_is_the_kernels_parent
 host_job host_feature_row "mm: pt window (model)" mm-tests pt-protection the_store_is_made_inside_the_window_and_the_token_comes_back
 host_job host_feature_row "mm: pt window lost race (model)" mm-tests pt-protection a_lost_race_closes_the_window_and_reports_the_word_found
 host_job host_feature_row "mm: pt window nesting (model)" mm-tests pt-protection windows_nest_and_each_restores_what_it_found

@@ -12,7 +12,7 @@ mod tests {
     use azos_linux_abi::nr;
     use azos_abi::cap::{CapHandle, ty, CapType};
     use azos_abi::ushell::{Role, RoleEntry, STARTUP_ROLES};
-    use azos_linux_rt::{ExecFd, Native, NativeMem, PipeReady, Runtime, SpawnImage, Startup, NAME_BYTES};
+    use azos_linux_rt::{ExecFd, Native, NativeIds, NativeMem, PipeReady, Runtime, SpawnImage, Startup, NAME_BYTES};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
@@ -54,6 +54,8 @@ mod tests {
         /// each call's (thread pointer, result register of the frame).
         resume_fails: i64,
         resumed: Vec<(u64, u64)>,
+        /// The parent the kernel has for the process (`NativeIds`; 0: none).
+        parent: u32,
         /// `futex_wait` calls (addr, expected, relative ns) and what the next one answers.
         futex_waits: Vec<(u64, u32, u64)>,
         futex_answer: i64,
@@ -97,6 +99,12 @@ mod tests {
 
     fn trim(p: &[u8]) -> &[u8] {
         p.strip_suffix(&[0]).unwrap_or(p)
+    }
+
+    impl NativeIds for Mock {
+        fn parent_id(&self) -> u32 {
+            self.0.borrow().parent
+        }
     }
 
     impl NativeMem for Mock {
@@ -277,6 +285,7 @@ mod tests {
             if r > 0 {
                 m.kids.push(r as u32);
             } else if r == 0 {
+                m.parent = m.pid as u32;
                 m.pid = m.child_pid_after_fork;
             }
             r
@@ -1088,7 +1097,9 @@ mod tests {
     #[test]
     fn the_forked_child_has_its_own_id_its_parents_as_ppid_and_no_children() {
         let r = rt();
-        assert_eq!(call(&r, nr::GETPPID, [0; 6]), 1, "a process the shell started");
+        assert_eq!(call(&r, nr::GETPPID, [0; 6]), 1, "a process with no parent");
+        r.native().0.borrow_mut().parent = 7;
+        assert_eq!(call(&r, nr::GETPPID, [0; 6]), 7, "the shell that started it");
         r.native().0.borrow_mut().fork_result = 0;
         r.native().0.borrow_mut().child_pid_after_fork = 43;
         // A child of its own, forked earlier in the parent, is not the new child's.
@@ -1702,7 +1713,7 @@ mod identity {
     use azos_linux_abi as lx;
     use azos_linux_abi::errno as le;
     use azos_linux_abi::nr;
-    use azos_linux_rt::{NativeMem, Runtime};
+    use azos_linux_rt::{NativeIds, NativeMem, Runtime};
     use std::cell::Cell;
 
     /// The program's memory, and whether it may be written.
@@ -1710,6 +1721,14 @@ mod identity {
     struct MemOnly {
         refuse: Cell<bool>,
         yields: Cell<u32>,
+        parent: Cell<u32>,
+    }
+
+    /// The kernel's parent fact, as the kernel's instance asks it.
+    impl NativeIds for MemOnly {
+        fn parent_id(&self) -> u32 {
+            self.parent.get()
+        }
     }
 
     impl NativeMem for MemOnly {
@@ -1777,6 +1796,21 @@ mod identity {
         }
         assert_eq!(r.identity(nr::GETPID, 0), None);
         assert_eq!(r.identity(nr::WRITE, 0), None);
+    }
+
+    /// `getppid` is the parent the kernel has now, as Linux answers it: the
+    /// starter, the forker or the adopter, and 1 for a process with none.
+    /// Canary: `canary-ppid-fixed`.
+    #[test]
+    fn getppid_is_the_kernels_parent() {
+        let r = rt();
+        r.native().parent.set(42);
+        assert_eq!(r.process_ids(nr::GETPPID), Some(42));
+        r.native().parent.set(9);
+        assert_eq!(r.process_ids(nr::GETPPID), Some(9), "adopted when its parent ended");
+        r.native().parent.set(0);
+        assert_eq!(r.process_ids(nr::GETPPID), Some(1), "an orphan's parent is init");
+        assert_eq!(r.process_ids(nr::GETPID), None);
     }
 
     /// The zero-initialised instance serves no process until it is reset.

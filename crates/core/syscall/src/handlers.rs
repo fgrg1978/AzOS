@@ -2417,13 +2417,15 @@ pub fn sys_taskinfo(out_ptr: u64, out_len: u64) -> i64 {
 
     let tid = azos_sched::current_task_tid();
     let (vol, pre) = azos_sched::current_task_switches();
-    let fields: [u64; 5] = [
+    let fields: [u64; TASKINFO_BYTES / 8] = [
         tid as u64,
         azos_sched::task_priority(tid).unwrap_or(0) as u64,
         vol,
         pre,
         azos_sched::current_task_hart() as u64,
+        u64::from(azos_sched::current_task_parent_tid()),
     ];
+    const _: () = assert!(azos_abi::syscall_nr::TASKINFO_PARENT == 5);
 
     let mut blob = [0u8; TASKINFO_BYTES];
     for (i, v) in fields.iter().enumerate() {

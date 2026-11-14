@@ -1768,7 +1768,8 @@ pub fn meminfo() -> Result<u64, call_error::DomainError> {
 pub use azos_abi::syscall_nr::TASKINFO_BYTES;
 
 /// Facts about the CALLING task: tid, priority, the two context switch
-/// counts and the hart it is running on. Writes [`TASKINFO_BYTES`] into `out`
+/// counts, the hart it is running on and its process's parent
+/// (`TASKINFO_PARENT`). Writes [`TASKINFO_BYTES`] into `out`
 /// and answers that many; `Invalid` for a short buffer.
 ///
 /// The switch counts are the reason this exists. They are the equivalent of

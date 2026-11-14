@@ -152,6 +152,7 @@ pub const RUNTIME_OPS: &[u16] = &[
     azos_abi::invoke::DOMAIN_MPROTECT,
     azos_abi::invoke::DOMAIN_SET_CLEAR_TID,
     azos_abi::invoke::DOMAIN_CHILD_CAP,
+    azos_abi::invoke::DOMAIN_TASKINFO,
 ];
 
 /// A descriptor as `execve` hands it to the image it starts.
@@ -244,11 +245,20 @@ pub trait NativeMem {
     fn yield_now(&self);
 }
 
+/// The process-id facts the kernel keeps: the identity family the kernel's
+/// instance answers next to [`Runtime::identity`] ([`Runtime::process_ids`]).
+pub trait NativeIds: NativeMem {
+    /// The id of the calling process's parent, as the kernel has it now (the
+    /// process that started or forked it, or the one that adopted it when its
+    /// parent ended); 0 when it has none.
+    fn parent_id(&self) -> u32;
+}
+
 /// The native calls the runtime makes. The runtime image implements them
 /// with `azos_libsys`; the host tests implement them with a model. Every
 /// error is the native negative code (`azos_linux_abi::errno_from_native` maps
 /// it to a Linux errno).
-pub trait Native: NativeMem {
+pub trait Native: NativeIds {
     /// The process's id (`SYS_GETPID`, from any of its threads): its Linux pid.
     fn getpid(&self) -> i64;
     /// Monotonic nanoseconds (the vDSO, no system call).
@@ -540,9 +550,6 @@ pub struct Runtime<N> {
     /// [`Runtime::init`]: `getpid` and `gettid` are answered from it with no
     /// native call.
     pid: AtomicI64,
-    /// The id of the process that forked this one, or 1 for one the shell
-    /// started (the native ABI does not say who started a process).
-    ppid: AtomicI64,
     /// Threads of the process still running, the first included.
     live: AtomicU32,
     /// A `clone` made a thread: `gettid` is then the calling thread's id.
@@ -556,7 +563,7 @@ impl<N: NativeMem> Runtime<N> {
     /// A runtime with the process's initial state: the console on
     /// descriptors 0, 1 and 2, working directory `/`.
     pub const fn new(native: N) -> Self {
-        Self { native, st: Lock::new(STATE_INIT), pid: AtomicI64::new(0), ppid: AtomicI64::new(1), live: AtomicU32::new(1), threaded: AtomicBool::new(false), first_top: AtomicU64::new(u64::MAX) }
+        Self { native, st: Lock::new(STATE_INIT), pid: AtomicI64::new(0), live: AtomicU32::new(1), threaded: AtomicBool::new(false), first_top: AtomicU64::new(u64::MAX) }
     }
 
     /// A runtime whose every byte is zero, for a static that keeps several
@@ -565,7 +572,7 @@ impl<N: NativeMem> Runtime<N> {
     ///
     /// [`pid`]: Runtime::pid
     pub const fn empty(native: N) -> Self {
-        Self { native, st: Lock::new(STATE_ZERO), pid: AtomicI64::new(0), ppid: AtomicI64::new(0), live: AtomicU32::new(0), threaded: AtomicBool::new(false), first_top: AtomicU64::new(0) }
+        Self { native, st: Lock::new(STATE_ZERO), pid: AtomicI64::new(0), live: AtomicU32::new(0), threaded: AtomicBool::new(false), first_top: AtomicU64::new(0) }
     }
 
     /// Run `f` on the process's state, yielding through the native call while
@@ -650,6 +657,22 @@ impl<N: NativeMem> Runtime<N> {
     /// The process's id, as [`Runtime::reset`] or [`Runtime::init`] set it.
     pub fn pid(&self) -> i64 {
         self.pid.load(Ordering::Relaxed)
+    }
+}
+
+impl<N: NativeIds> Runtime<N> {
+    /// The process-id calls answered from the kernel's facts: `getppid`, the
+    /// parent the kernel has now, or 1 (`init`'s id, as Linux answers an
+    /// orphan) when it has none. `None` for any other number.
+    pub fn process_ids(&self, num: u64) -> Option<i64> {
+        match num {
+            nr::GETPPID if cfg!(feature = "canary-ppid-fixed") => Some(1),
+            nr::GETPPID => Some(match self.native.parent_id() {
+                0 => 1,
+                p => i64::from(p),
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -825,7 +848,7 @@ impl<N: Native> Runtime<N> {
             nr::EXECVE if !cfg!(feature = "canary-no-execve") => self.sys_execve(a0, a1, a2),
             nr::CLONE => self.sys_clone(a0, a1),
             nr::WAIT4 => self.sys_wait4(a0, a1, a2, a3),
-            nr::GETPPID => self.ppid.load(Ordering::Relaxed),
+            nr::GETPPID => self.process_ids(num).unwrap_or_else(|| self.unanswered(num)),
             nr::BRK => self.sys_brk(a0),
             nr::MMAP => self.sys_mmap(a0, a1, a2, a3, a4),
             nr::MUNMAP => lx::errno_from_native(self.native.munmap(a0, a1), le::EINVAL),
@@ -902,15 +925,14 @@ impl<N: Native> Runtime<N> {
         if !(rest == 0 || (rest == (CLONE_VM | CLONE_VFORK) && newsp == 0)) {
             return self.unanswered(nr::CLONE);
         }
-        let parent = self.pid.load(Ordering::Relaxed);
         let r = self.native.fork();
         if r < 0 {
             return neg(le::EAGAIN);
         }
         if r == 0 {
-            // The child: its own id, its parent's id, nobody's child yet.
+            // The child: its own id, nobody's child yet (its parent's id is
+            // the kernel's to say, `getppid`).
             self.pid.store(self.native.getpid(), Ordering::Relaxed);
-            self.ppid.store(parent, Ordering::Relaxed);
             self.live.store(1, Ordering::Relaxed);
             self.threaded.store(false, Ordering::Relaxed);
             self.locked(|s| {

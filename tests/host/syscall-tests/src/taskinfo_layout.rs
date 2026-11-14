@@ -4,7 +4,8 @@
 // reads, and the short-buffer refusal.
 //
 // The layout is an ABI: `userspace/bench/vsbench` reads the switch counts from slots
-// 2 and 3 and the hart from slot 4, by offset. A field moved, dropped or left
+// 2 and 3 and the hart from slot 4, and the Linux runtime the parent from slot 5,
+// by offset. A field moved, dropped or left
 // unwritten reads as a plausible number on the other side, so every slot is
 // pinned to the shim value it must carry — none of them zero.
 
@@ -15,7 +16,7 @@ fn slot(blob: &[u8], i: usize) -> u64 {
 }
 
 #[test]
-fn the_blob_is_five_slots_in_the_documented_order() {
+fn the_blob_is_six_slots_in_the_documented_order() {
     let _g = harness::serial();
     azos_sched::set_current_task_tid(9);
 
@@ -23,12 +24,13 @@ fn the_blob_is_five_slots_in_the_documented_order() {
     let rc = sys_taskinfo(blob.as_mut_ptr() as u64, blob.len() as u64);
 
     assert_eq!(rc, TASKINFO_BYTES as i64, "returns the byte count it wrote");
-    assert_eq!(TASKINFO_BYTES, 40, "five u64 slots");
+    assert_eq!(TASKINFO_BYTES, 48, "six u64 slots");
     assert_eq!(slot(&blob, 0), 9, "slot 0: tid");
     assert_eq!(slot(&blob, 1), 16, "slot 1: priority");
     assert_eq!(slot(&blob, 2), 7, "slot 2: voluntary switches");
     assert_eq!(slot(&blob, 3), 3, "slot 3: preempted switches");
     assert_eq!(slot(&blob, 4), 2, "slot 4: the hart the caller is on");
+    assert_eq!(slot(&blob, 5), 5, "slot 5: the caller's process's parent");
 }
 
 #[test]

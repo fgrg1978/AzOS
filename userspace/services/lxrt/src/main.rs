@@ -43,7 +43,7 @@ use azos_abi::foreign::{ForeignFrame, REG_SP};
 use azos_libsys as sys;
 use azos_linux_abi::at;
 use azos_abi::ushell::{StartupBlock, STARTUP_BLOCK_SIZE};
-use azos_linux_rt::{Native, NativeMem, PipeReady, Runtime, Startup, NAME_BYTES};
+use azos_linux_rt::{Native, NativeIds, NativeMem, PipeReady, Runtime, Startup, NAME_BYTES};
 
 /// The native calls, over `azos_libsys`.
 struct Sys;
@@ -102,6 +102,22 @@ impl NativeMem for Sys {
     }
     fn yield_now(&self) {
         sys::yield_now();
+    }
+}
+
+impl NativeIds for Sys {
+    /// `DOMAIN_TASKINFO`'s parent word; 0 (none) if the call fails.
+    fn parent_id(&self) -> u32 {
+        let mut b = [0u8; sys::TASKINFO_BYTES];
+        match sys::taskinfo(&mut b) {
+            Ok(n) if n == sys::TASKINFO_BYTES => {
+                let at = azos_abi::syscall_nr::TASKINFO_PARENT * 8;
+                let mut w = [0u8; 8];
+                w.copy_from_slice(&b[at..at + 8]);
+                u64::from_le_bytes(w) as u32
+            }
+            _ => 0,
+        }
     }
 }
 

@@ -10,6 +10,10 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Added
 
+- `DOMAIN_TASKINFO` writes a sixth `u64`, the caller's process's parent
+  (`syscall_nr::TASKINFO_PARENT`; 0 for none): `TASKINFO_BYTES` is 48. An id
+  to print, which names nothing the caller may act on; the hosted Linux
+  personality answers `getppid` from it.
 - `personality`: `PersonalityId`, the byte a task carries for the system-call
   ABI it speaks, and `PersonalityId::KNOWN`, the personalities a topology row
   may name (`abi = "native" | "linux"`), with `by_name`, `name` and

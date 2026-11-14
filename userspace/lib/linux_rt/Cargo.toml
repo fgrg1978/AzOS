@@ -19,6 +19,10 @@ canary-alert-how-both = []
 # Gate canary (linux-rt-tests `identity`): `umask` answers the old mask and
 # keeps none, in both forms of the personality.
 canary-identity-mask-unkept = []
+# Gate canary (linux-rt-tests `identity::getppid_is_the_kernels_parent`):
+# `getppid` answers 1 whatever the parent, as the runtime answered a process
+# the shell started before it asked the kernel.
+canary-ppid-fixed = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

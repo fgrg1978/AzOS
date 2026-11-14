@@ -548,7 +548,7 @@ pub fn dispatch(
             azos_sched::current_task_tid() as i64
         }
         nr::FUTEX => sys_futex(a0, a1, a2, a3, a4, a5),
-        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID | nr::UNAME | nr::UMASK => one_body(num, a0),
+        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID | nr::UNAME | nr::UMASK | nr::GETPPID => one_body(num, a0),
         nr::CLONE => sys_clone(a0, a1, a2, a3, a4, sepc, user_sp, regs),
         nr::RT_SIGRETURN => sys_rt_sigreturn(user_sp),
         // Out of the big `match`, for the reason the identity calls
@@ -648,7 +648,6 @@ fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
             }
             sys_tkill(a0 as i64, a1 as i64, a2)
         }
-        nr::GETPPID => azos_sched::scheduler::current_task_parent_tid() as i64,
         // The head of this thread's robust futex list, walked at its
         // exit (`scheduler::robust_list_exit`). Linux's only length, else
         // `-EINVAL`; the address is checked when it is walked.

@@ -549,6 +549,10 @@ pub fn current_task_switches() -> (u64, u64) { (7, 3) }
 /// cannot pass for the answer.
 pub fn current_task_hart() -> usize { 2 }
 
+/// Mirrors `azos_sched::current_task_parent_tid`. Not 0 (no parent), so a
+/// slot left unwritten cannot pass for the answer.
+pub fn current_task_parent_tid() -> u32 { 5 }
+
 /// Mirrors `azos_sched::task_priority`. `Some`, so the `unwrap_or(0)` in
 /// the handler is not the path under test by accident.
 pub fn task_priority(_tid: u32) -> Option<u32> { Some(16) }
