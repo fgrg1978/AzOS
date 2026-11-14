@@ -94,6 +94,9 @@ fn trap(nr: u64, a: [u64; 6]) -> isize {
     })
 }
 
+pub(crate) unsafe fn syscall0(nr: u64) -> isize {
+    trap(nr, [0; 6])
+}
 pub(crate) unsafe fn syscall1(nr: u64, a0: u64) -> isize {
     trap(nr, [a0, 0, 0, 0, 0, 0])
 }
@@ -279,6 +282,16 @@ mod tests {
         assert_eq!(c[1], (SYS_STOP, [dom.raw() as u64, KILL_REQUEST, 1 | 7 << 16, 0, 0, 0]));
         drop(dom);
         assert_eq!(closed().len(), 1);
+    }
+
+    /// The caller's id is one trap with no argument; a pledge that left the
+    /// domain family out is a typed refusal, not a task id of -13.
+    #[test]
+    fn the_callers_id_is_a_task_id_and_its_refusal_is_typed() {
+        kernel(&[77, -(Status::Denied as isize)]);
+        assert_eq!(domain::self_id().map(|t| t.raw()), Ok(77));
+        assert_eq!(domain::self_id(), Err(DomainError::Denied));
+        assert_eq!(calls()[0], (SYS_GETPID, [0; 6]));
     }
 
     /// The wait names the child by its id and reads its exit note; a child

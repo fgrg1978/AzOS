@@ -166,7 +166,7 @@ pub use azos_rings::region::*;
 use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LOOKUP, CAP_INFO_QUERY};
 use azos_abi::syscall_nr::{
     SYS_EXIT, SYS_INVOKE,
-    SYS_GETPID, SYS_YIELD,
+    SYS_YIELD,
     SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
     SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_CAP_DERIVE,
     SYS_IPC_CALL, SYS_IPC_ACCEPT,
@@ -1324,11 +1324,6 @@ pub fn exit(code: i32) -> ! {
     unsafe { syscall1(SYS_EXIT, code as u64); }
     // Kernel should never return, but satisfy the compiler.
     loop {}
-}
-
-/// Return the PID of the current process.
-pub fn getpid() -> isize {
-    unsafe { syscall0(SYS_GETPID) }
 }
 
 /// Yield the CPU to the scheduler.
@@ -2959,7 +2954,11 @@ pub fn foreign_entry(entry: u64) -> i64 {
 /// thread that registered a foreign entry may ask (`Refused` otherwise): a
 /// native program creates a process with [`spawn_ex`].
 pub fn foreign_fork() -> isize {
-    unsafe { syscall0(SYS_FOREIGN_FORK) }
+    let r = unsafe { syscall0(SYS_FOREIGN_FORK) };
+    if r == 0 {
+        pipe::forget_owner();
+    }
+    r
 }
 
 /// Hand the calling thread back to its foreign program with `frame`

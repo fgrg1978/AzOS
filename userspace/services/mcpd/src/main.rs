@@ -270,7 +270,7 @@ fn main() -> ! {
         proposal_ttl_ns: azos_limits::MCP_PROPOSAL_TTL_MS as u64 * 1_000_000,
         grant_max_ns: azos_limits::MCP_GRANT_MAX_MS as u64 * 1_000_000,
         // Our decisions are written under the process id (one thread).
-        me: sys::getpid() as u32,
+        me: sys::domain::self_id().map_or(0, |t| t.raw()),
     };
     put(&format!("[mcpd] {} interface(s) fronted, epoch {:#x}\n", view.exports.len(), cfg.epoch));
     // The operator's warrant, for the console: whoever reads it is the operator.

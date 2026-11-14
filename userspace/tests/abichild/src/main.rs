@@ -356,7 +356,7 @@ const ORPHAN_CEILING_MS: u64 = 30_000;
 /// [`release_orphan`]), and exits [`ORPHAN_ADOPTED`]; [`ORPHAN_NOT_ADOPTED`]
 /// at the deadline.
 fn orphan_leaf(want: u32) -> ! {
-    let me = sys::getpid() as u32;
+    let me = sys::domain::self_id().map_or(0, |t| t.raw());
     let mut deadline = Deadline::in_ms(5_000);
     while !deadline.expired() {
         if parent_of(me) == want {
@@ -389,7 +389,7 @@ fn orphan_sentinel(orphan: u32) -> ! {
 /// exits, and checks that the orphan came to it and not to init. Exits with a
 /// bit per failed step (0: all held).
 fn subreaper() -> ! {
-    let sme = sys::getpid() as u32;
+    let sme = sys::domain::self_id().map_or(0, |t| t.raw());
     let mut bad = 0i32;
     if sys::task_subreaper(sys::SUBREAPER_SET) != 1 { bad |= 1; }
     let mut sme_dec = [0u8; 20];

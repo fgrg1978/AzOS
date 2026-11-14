@@ -35,12 +35,9 @@
 //! In a spawn's lend list the read end goes as the child's `In` and the write
 //! end as any other role: a received region carries no end, the role says it
 //! (the kernel counts the ends by the same rule).
-//!
-//! A forked process (the Linux runtime's `fork`) calls [`forked`] first thing
-//! in the child: the process id the locks record is cached.
 
 use crate::{
-    futex_wait_addr, futex_wake_addr, getpid, invoke_abi::{SHM_END_READ, SHM_END_WRITE}, shm_acquire_typed, shm_create_typed, shm_end_drop_typed,
+    domain::self_id, futex_wait_addr, futex_wake_addr, invoke_abi::{SHM_END_READ, SHM_END_WRITE}, shm_acquire_typed, shm_create_typed, shm_end_drop_typed,
     shm_map_typed, shm_release_typed, PAGE_SIZE,
     RING_WAIT_NS, SHM_INFO_BYTES, SHM_RW,
 };
@@ -123,14 +120,14 @@ fn my_pid() -> u32 {
     if p != 0 {
         return p;
     }
-    let p = getpid().max(0) as u32;
+    let p = self_id().map_or(0, |t| t.raw());
     PID.store(p, Ordering::Relaxed);
     p
 }
 
-/// This is the child of a fork: the process id cached is the parent's.
-/// Called first thing after `fork` returns 0.
-pub fn forked() {
+/// The child of a foreign fork holds the parent's id here
+/// ([`foreign_fork`](crate::foreign_fork) calls it in the child).
+pub(crate) fn forget_owner() {
     PID.store(0, Ordering::Relaxed);
 }
 

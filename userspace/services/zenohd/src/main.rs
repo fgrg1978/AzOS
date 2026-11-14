@@ -242,7 +242,7 @@ fn main() -> ! {
         query_rate: azos_limits::ZENOH_QUERY_RATE as u32,
         topic: azos_limits::ZENOH_DECISION_TOPIC,
         // Our decisions are written under the process id (one thread).
-        me: sys::getpid() as u32,
+        me: sys::domain::self_id().map_or(0, |t| t.raw()),
     };
     // Setup is over; a failure leaves the call set as wide as it was.
     if sys::domain::pledge(STEADY).is_err() {

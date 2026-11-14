@@ -171,6 +171,11 @@ fn expect_pos(name: &[u8], rc: isize) {
     report(name, rc > 0, rc);
 }
 
+/// This task's id, or the negative status of the refusal.
+fn self_tid() -> isize {
+    sys::domain::self_id().map_or_else(|e| -(e.code() as isize), |t| t.raw() as isize)
+}
+
 /// A plain boolean assertion with no syscall return to show.
 fn expect_true(name: &[u8], ok: bool) {
     report(name, ok, if ok { 0 } else { -1 });
@@ -836,7 +841,7 @@ fn check_endpoint_exchange() {
 fn check_process() {
     // A ring-3 task always has a real tid. If this is <= 0 the process is not
     // where the rest of the test assumes it is.
-    expect_pos(b"getpid() > 0", sys::getpid());
+    expect_pos(b"getpid() > 0", self_tid());
 
     // `sys_meminfo` returns FREE PAGES, not bytes. The old doc said "total
     // memory in bytes"; a page count on any bootable configuration is > 0
@@ -2161,7 +2166,7 @@ fn check_views() {
     if child <= 0 { return; }
     let mut rows = [(0u32, 0u32, 0u8); 64];
     let n = task_rows(&mut rows).unwrap_or(0).min(rows.len());
-    let me = sys::getpid() as u32;
+    let me = self_tid() as u32;
     expect_true(b"views: the task list shows this task", rows[..n].iter().any(|r| r.0 == me));
     expect_true(b"views: the task list shows the child under it", rows[..n].iter().any(|r| r.0 == child as u32 && r.1 == me));
     let (got, _) = reap_by_tid(child);
@@ -2238,7 +2243,7 @@ extern "C" fn t_tables(_z: u64, _stack: u64, _arg: u64) -> ! {
     }
     let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     T_OPENED.store(if f >= 0 { f as u32 } else { 0 }, AO::Release);
-    T_TID.store(sys::getpid() as u32, AO::Release);
+    T_TID.store(self_tid() as u32, AO::Release);
     let _ = sys::futex_wake(&T_TID, 1);
     while T_GATE.load(AO::Acquire) == 0 {
         let _ = sys::futex_wait(&T_GATE, 0, 0);
@@ -2435,7 +2440,7 @@ fn check_threads() {
     while T_TID.load(AO::Acquire) == 0 && !deadline.expired() {
         let _ = sys::futex_wait(&T_TID, 0, 100_000_000);
     }
-    expect_eq(b"threads: getpid in a thread is its process's", T_TID.load(AO::Acquire) as isize, sys::getpid());
+    expect_eq(b"threads: getpid in a thread is its process's", T_TID.load(AO::Acquire) as isize, self_tid());
     expect_true(b"threads: the thread read through the creator's handle", T_READ_OK.load(AO::Acquire) == 1);
     let opened = T_OPENED.load(AO::Acquire);
     let mut b = [0u8; 1];
@@ -2606,7 +2611,7 @@ const ORPHAN_ADOPTED: i32 = 0x5A;
 /// Canary: the kernel feature `orphan-reparent-canary` keeps the old
 /// behaviour (no re-link, notices dropped); every adoption line goes red.
 fn check_orphans() {
-    let me = sys::getpid() as u32;
+    let me = self_tid() as u32;
     expect_eq(b"orphans: the subreaper mark starts clear",
               sys::task_subreaper(sys::SUBREAPER_GET), 0);
     expect_eq(b"orphans: an unknown subreaper op is EINVAL", sys::task_subreaper(9), -(sys::Status::Invalid as isize));
@@ -2976,7 +2981,7 @@ fn check_spawn() {
 fn check_user_shell_calls_refuse() {
     const EINVAL: isize = -(sys::Status::Invalid as isize);
     const ESRCH: isize = -(sys::Status::NoTask as isize);
-    let me = sys::getpid() as u64;
+    let me = self_tid() as u64;
     // The console's `WAIT` op: `w3` must be 0, refused before any input claim
     // is taken.
     let console = sys::cap_lookup(sys::ty::CONSOLE.raw(), 0);
@@ -3622,7 +3627,7 @@ fn check_kernel_stubs() {
                   info_word(sys::taskinfo(&mut ti)), sys::TASKINFO_BYTES as isize);
         let tid = u64::from_le_bytes([ti[0], ti[1], ti[2], ti[3],
                                       ti[4], ti[5], ti[6], ti[7]]);
-        expect_eq(b"taskinfo() reports OUR tid", tid as isize, sys::getpid());
+        expect_eq(b"taskinfo() reports OUR tid", tid as isize, self_tid());
         expect_err(b"taskinfo() refuses a short buffer",
                    info_word(sys::taskinfo(&mut ti[..sys::TASKINFO_BYTES - 1])));
     }

@@ -332,6 +332,11 @@ fn expect_pos(name: &[u8], rc: isize) {
     report(name, rc > 0, rc);
 }
 
+/// This task's id, or the negative status of the refusal.
+fn self_tid() -> isize {
+    sys::domain::self_id().map_or_else(|e| -(e.code() as isize), |t| t.raw() as isize)
+}
+
 /// A plain boolean assertion; `rc` is printed for context either way.
 fn expect_true(name: &[u8], ok: bool, rc: isize) {
     report(name, ok, rc);
@@ -892,7 +897,7 @@ fn child_main(observed_s11: u64) -> ! {
         let mut l = Line::new();
         l.s(b"[IPCTEST] child_main role=").i(role as isize)
             .s(b" arg=").i(arg as isize)
-            .s(b" tid=").i(sys::getpid())
+            .s(b" tid=").i(self_tid())
             .s(b" s11=").i(observed_s11 as isize);
         l.flush();
     }
@@ -1080,7 +1085,7 @@ fn a_stalled(served: u32, seen_served: &mut u32, seen_at: &mut isize, stall: isi
 
 fn phase_a_race() {
     sys::println(b"[IPCTEST] A: fast-IPC race loop (needs -smp >= 2)");
-    let me = sys::getpid();
+    let me = self_tid();
     if me <= 0 {
         expect_err(b"A/getpid", me);
         return;
@@ -1293,7 +1298,7 @@ fn root_endpoint_handle() -> u32 {
 }
 
 fn phase_b_server() -> ! {
-    let me = sys::getpid();
+    let me = self_tid();
     let mut l = Line::new();
     l.s(b"[IPCTEST] B: server tid=").i(me);
     l.flush();
@@ -1362,7 +1367,7 @@ fn phase_b_server() -> ! {
 
 fn phase_b_client(_immediate_parent: u32) -> ! {
     let mut l = Line::new();
-    l.s(b"[IPCTEST] B: client tid=").i(sys::getpid());
+    l.s(b"[IPCTEST] B: client tid=").i(self_tid());
     l.flush();
     sys::sleep(B_CLIENT_DELAY);
 
@@ -1923,7 +1928,7 @@ const D_MASK_ALL: u32 =
     D_BIT_PORT_CREATE | D_BIT_PORT_POLL_EMPTY | D_BIT_PORT_DESTROY | D_BIT_SHM_CREATE | D_BIT_SHM_ACQUIRE;
 
 fn phase_d_probe() -> ! {
-    post(TAG_T_TID, sys::getpid() as u32);
+    post(TAG_T_TID, self_tid() as u32);
 
     let mut mask = 0u32;
 
@@ -2125,7 +2130,7 @@ impl FastEcho for EchoServer {
 }
 
 fn phase_e_server() -> ! {
-    let me = sys::getpid();
+    let me = self_tid();
     let mut l = Line::new();
     l.s(b"[IPCTEST] E: server tid=").i(me);
     l.flush();
@@ -2195,7 +2200,7 @@ fn phase_e_server() -> ! {
 }
 
 fn phase_e_client(_immediate_parent: u32) -> ! {
-    let me = sys::getpid() as u32;
+    let me = self_tid() as u32;
     // To `phase_e_server`, not root: this task is root's grandchild and
     // holds only its parent's endpoint; the server relays this on to root.
     post_to_ep(inherited_endpoint_handle(), TAG_E_CLI_TID, me);
@@ -2314,7 +2319,7 @@ const H_CLI_MAPPING_GONE: u32 = 8;
 const H_CLI_HANDLE_STALE: u32 = 16;
 
 fn phase_h_server() -> ! {
-    let me = sys::getpid();
+    let me = self_tid();
     let ep = sys::ipc::create_endpoint();
     note_own_endpoint(answer(&ep, |e| e.raw() as isize));
     if ep.is_err() {
@@ -2487,7 +2492,7 @@ fn phase_r_server() -> ! {
         post(TAG_R, 0);
         sys::exit(0);
     }
-    let me = sys::getpid() as u32;
+    let me = self_tid() as u32;
     let cp = spawn(ROLE_R_CLIENT, me);
     if cp < 0 {
         post(TAG_R, 0);
@@ -2691,7 +2696,7 @@ const P_CLI_UNBIND: u32 = 32;
 /// The relay: owns the endpoint its forked client posts its verdict to and
 /// passes it on to root.
 fn phase_p_server() -> ! {
-    let me = sys::getpid();
+    let me = self_tid();
     let ep = sys::ipc::create_endpoint();
     note_own_endpoint(answer(&ep, |e| e.raw() as isize));
     if ep.is_err() {
@@ -2821,7 +2826,7 @@ pub extern "C" fn _start() -> ! {
     // The parent's TID is the mailbox address every child posts to, and it
     // must be set before the first `fork()` so a child that starts before the
     // parent's next instruction still has it.
-    let me = sys::getpid();
+    let me = self_tid();
     if me <= 0 {
         let mut l = Line::new();
         l.s(b"[IPCTEST]  FAIL  getpid rc=").i(me);

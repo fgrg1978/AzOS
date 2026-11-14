@@ -270,7 +270,7 @@ impl Pal for Sys {
     }
 
     fn getpid() -> pid_t {
-        azos_libsys::getpid() as pid_t
+        azos_libsys::domain::self_id().map_or(-1, |t| t.raw() as pid_t)
     }
 
     fn getppid() -> pid_t {

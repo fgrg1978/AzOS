@@ -98,7 +98,7 @@ impl Abi for AzosAbi {
     }
 
     fn null_syscall(&self) {
-        core::hint::black_box(sys::getpid());
+        let _ = core::hint::black_box(sys::domain::self_id());
     }
 
     #[inline(always)]
@@ -267,11 +267,7 @@ impl Proc for AzosAbi {
     fn spawn_peer_raw(&self) -> Option<bool> {
         fork_gate();
         match sys::foreign_fork() {
-            0 => {
-                // The copy's process id is not the one the pipes cached.
-                sys::pipe::forked();
-                Some(true)
-            }
+            0 => Some(true),
             tid if tid > 0 => Some(false),
             _ => None,
         }

@@ -1188,7 +1188,6 @@ mod image_profiles {
         // peer); both closed release the region.
         ("close", &["MEMOBJ_END_DROP", "SYS_MO_UNMAP"]),
         ("region_of", &[]),
-        ("forked", &[]),
     ];
     const TOPOLOGY_SRC: &str = include_str!("../../../../crates/core/topology/src/builder.rs");
 

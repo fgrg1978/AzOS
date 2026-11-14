@@ -343,7 +343,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
     // Hello of an older counted boot by comparison. A device that keeps none (the view
     // says 0 or is not granted) takes an epoch that tells boots apart and no more.
     let epoch = boot_count().and_then(azos_rpc::ordered_epoch).unwrap_or_else(|| {
-        azos_rpc::unordered_epoch(sys::vdso_now_ns() as u32 ^ (sys::getpid() as u32).rotate_left(16))
+        azos_rpc::unordered_epoch(sys::vdso_now_ns() as u32 ^ sys::domain::self_id().map_or(0, |t| t.raw()).rotate_left(16))
     });
     // The identity: the DICE static key of this image, and the entropy for the
     // ephemeral keys. Without either no session can be authenticated,

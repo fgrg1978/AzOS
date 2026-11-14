@@ -147,10 +147,10 @@ pub extern "C" fn _start() -> ! {
     let mut left = MotorClient::new(Regs(left_ep));
 
     // Warm up: first-touch page faults and I-cache misses belong to nobody.
-    for _ in 0..64 { let _ = sys::getpid(); }
+    for _ in 0..64 { let _ = sys::domain::self_id(); }
 
     let t0 = rdtime();
-    for _ in 0..N { let _ = sys::getpid(); }
+    for _ in 0..N { let _ = sys::domain::self_id(); }
     let floor = rdtime() - t0;
     report(b"floor      getpid()        ", floor);
 

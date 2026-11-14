@@ -14,6 +14,8 @@ use azos_abi::exit_note::ExitNote;
 use azos_abi::cap::{targets::Domain, Cap};
 use azos_abi::invoke::{DOMAIN_EXIT_STATS, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_WAIT};
 use azos_abi::syscall_nr::SYS_SPAWN_EX;
+#[cfg(not(target_arch = "riscv32"))]
+use azos_abi::syscall_nr::SYS_GETPID;
 use azos_abi::ushell::SpawnReq;
 #[cfg(not(target_arch = "riscv32"))]
 use azos_abi::{
@@ -23,7 +25,38 @@ use azos_abi::{
 
 use super::{has_nul, invoke, syscall2};
 #[cfg(not(target_arch = "riscv32"))]
-use super::syscall4;
+use super::{syscall0, syscall4};
+
+/// The kernel's name for a task: what a debug record prints and the kernel
+/// writes a task's decisions under. It confers nothing; every call that acts
+/// on another task takes its `Cap<Domain>`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TaskId(u32);
+
+impl TaskId {
+    #[inline(always)]
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[inline(always)]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// The caller's own task id (its process's, from any of its threads). A
+/// pledge without the domain family refuses it.
+#[cfg(not(target_arch = "riscv32"))]
+#[inline(always)]
+pub fn self_id() -> Result<TaskId, DomainError> {
+    let r = unsafe { syscall0(SYS_GETPID) };
+    if r > 0 {
+        Ok(TaskId(r as u32))
+    } else {
+        Err(domain_error(r))
+    }
+}
 
 /// A started task: the handle to its Domain and the kernel's id for it.
 #[must_use = "dropping it closes the handle to the task's Domain"]

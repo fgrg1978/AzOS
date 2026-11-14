@@ -50,7 +50,7 @@ struct Sys;
 
 impl Native for Sys {
     fn getpid(&self) -> i64 {
-        sys::getpid() as i64
+        sys::domain::self_id().map_or_else(|e| -(e.code() as i64), |t| t.raw() as i64)
     }
     fn now_ns(&self) -> u64 {
         sys::vdso_now_ns()
@@ -136,14 +136,9 @@ impl Native for Sys {
     }
     // The child holds every pipe end the parent does, and shares the regions
     // (the kernel's fork rule for a `Cap<Shm>`, which counts the child's ends
-    // in the same step). The process id the pipe locks record is the
-    // parent's until the child says it forked.
+    // in the same step).
     fn fork(&self) -> i64 {
-        let r = sys::foreign_fork() as i64;
-        if r == 0 {
-            sys::pipe::forked();
-        }
-        r
+        sys::foreign_fork() as i64
     }
     fn waitpid(&self, tid: u32, code: &mut i32) -> i64 {
         let r = sys::waitpid(tid, code as *mut i32);
@@ -429,7 +424,7 @@ extern "C" fn lxrt_thread_start(_zero: u64, _stack: u64, start: u64) -> ! {
     // SAFETY: `Sys::thread_create` wrote the block at `start` before the
     // thread could run.
     let st = unsafe { &*(start as *const ThreadStart) };
-    let tid = sys::getpid() as i32;
+    let tid = sys::domain::self_id().map_or(0, |t| t.raw() as i32);
     for a in st.settid {
         if a != 0 {
             // SAFETY: the 32-bit words the program named in its `clone`.

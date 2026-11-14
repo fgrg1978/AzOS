@@ -1685,7 +1685,7 @@ fn vdso_task_lanes(abi: &impl Abi, floor_ns: u64) {
         fail_line(abi, b"vdso-sensor odometry visible without a bind", -3);
     }
     match sys::vdso_task_counters() {
-        Some(c) if c.owner_tid as isize == sys::getpid() && c.publishes > 0 => {
+        Some(c) if sys::domain::self_id().is_ok_and(|t| t.raw() == c.owner_tid) && c.publishes > 0 => {
             abi.write(b"[VSBENCH] vdso-task page: publishes=");
             put_u(abi, c.publishes);
             abi.write(b" cpu_time_ticks=");
