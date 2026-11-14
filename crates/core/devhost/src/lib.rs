@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The kernel side that hosts drivers (`Documentation/contracts/devhost.md`).
+//!
+//! A device interface (`azos_devif`) is served either by the kernel, on the
+//! caller's own stack, or by a ring-3 driver from its endpoint. This crate is
+//! the kernel's half: what an op knows of its caller ([`caller::Caller`]), the
+//! row a hosted interface takes in the kernel's endpoint table
+//! ([`row::Hosted`]), and the servers of the interfaces it hosts. The table
+//! itself and the call path into it stay with the dispatcher
+//! (`azos_syscall::khost`), which names the non-device interfaces too.
+#![no_std]
+
+pub mod caller;
+pub mod denial;
+pub mod row;

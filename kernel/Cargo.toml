@@ -1530,6 +1530,8 @@ azos_sched = { workspace = true }
 # the boot-time model resolution.
 azos_energy = { workspace = true }
 azos_syscall = { workspace = true }
+# The device hosts: the boot installs their denial recorder (`boot/seams.rs`).
+azos_devhost = { workspace = true }
 azos_fs = { workspace = true }
 azos_net = { workspace = true }
 azos_ipc = { workspace = true }

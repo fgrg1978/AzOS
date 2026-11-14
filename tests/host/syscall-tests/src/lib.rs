@@ -135,6 +135,23 @@ pub mod ipc_deadline;
 // `link_key`: they name `crate::handlers::{E_CONTAINED, note_typed_denial_for}`.
 #[path = "../../../../crates/core/syscall/src/khost.rs"]
 pub mod khost;
+// The device hosts' crate (`crates/core/devhost`): its files at this crate's
+// root, named as the kernel's crates name them (`azos_devhost::caller`).
+extern crate self as azos_devhost;
+#[path = "../../../../crates/core/devhost/src/caller.rs"]
+pub mod caller;
+#[path = "../../../../crates/core/devhost/src/row.rs"]
+pub mod row;
+// The kernel installs the dispatcher's recorder as the device hosts' denial
+// sink at boot (`kernel/src/boot/seams.rs`); here the sink is that call.
+pub mod denial {
+    pub fn recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> bool {
+        crate::handlers::note_typed_denial_recorded(tid, kind, e)
+    }
+    pub fn note(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) {
+        let _ = recorded(tid, kind, e);
+    }
+}
 #[path = "../../../../crates/core/syscall/src/entropy.rs"]
 pub mod entropy;
 // The clock discipline's kernel side and the `Clock` interface (the dispatcher

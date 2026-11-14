@@ -621,20 +621,7 @@ pub(crate) enum RegionRefusal {
     Swappable,
 }
 
-/// Is the region one a kernel end of a ring may address? A swappable object is
-/// not (`azos_mm::memobj`, "Swappable objects"): the refusal is recorded, with
-/// `site` saying which attach it was (1 a device or sound queue, 2 a NIC queue,
-/// 3 a buffer shared for one call: a key or frame buffer).
-///
-/// Canary `swappable-ring-allowed-canary`: the object is let through.
-pub(crate) fn ring_addressable(tid: u32, region: u32, pages: usize, site: u64) -> bool {
-    let swappable = azos_ipc::memobj::memobj_describe_ref(region).is_ok_and(|d| d.attrs & azos_ipc::memobj::ATTR_SWAPPABLE != 0);
-    if swappable && !cfg!(feature = "swappable-ring-allowed-canary") {
-        azos_decision::record(azos_decision::Rule::SwappableRing, azos_decision::Verdict::Refuse, tid, [u64::from(region), pages as u64, site]);
-        return false;
-    }
-    true
-}
+pub(crate) use azos_devhost::caller::ring_addressable;
 
 /// The region the handle `raw` in `tid`'s table names, and its size in bytes,
 /// when the capability carries `need` (`WRITE` for a ring the kernel fills,

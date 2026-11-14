@@ -248,6 +248,20 @@ name = "azos_degrade_policy"
 version = "0.1.0"
 
 [[package]]
+name = "azos_devhost"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_arch",
+ "azos_common",
+ "azos_decision",
+ "azos_devif",
+ "azos_drv_sys",
+ "azos_idl",
+ "azos_ipc",
+]
+
+[[package]]
 name = "azos_devif"
 version = "0.1.0"
 dependencies = [
@@ -686,6 +700,7 @@ dependencies = [
  "azos_config",
  "azos_crypto",
  "azos_decision",
+ "azos_devhost",
  "azos_devif",
  "azos_display",
  "azos_dma",
@@ -1115,6 +1130,7 @@ dependencies = [
  "azos_config",
  "azos_crypto",
  "azos_decision",
+ "azos_devhost",
  "azos_devif",
  "azos_drv_actuator",
  "azos_drv_api",

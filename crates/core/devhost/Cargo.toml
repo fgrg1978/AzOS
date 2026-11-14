@@ -1,0 +1,34 @@
+[package]
+name = "azos_devhost"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The kernel side that hosts drivers: what a kernel-hosted op knows of its caller, the row a hosted interface takes in the dispatcher's table, and the servers of the device interfaces the kernel hosts. The DeviceHost contract (azos_devif::host) is re-exported here. Below azos_syscall: the dispatcher depends on this crate, never the reverse (Documentation/contracts/devhost.md)."
+
+[dependencies]
+azos_abi = { workspace = true }
+azos_arch = { workspace = true }
+azos_common = { workspace = true }
+azos_decision = { workspace = true }
+azos_devif = { workspace = true }
+azos_drv_sys = { workspace = true }
+azos_idl = { workspace = true }
+azos_ipc = { workspace = true }
+
+[features]
+# The Robot application domain: a caller's buffer held across a copy
+# (`Caller::pin_buffer`, the `Frame` interface's).
+use-robot = []
+# Canary (syscall-tests `motor_guards`): the partner wheel's capability of a
+# pair rule is accepted whatever its device generation.
+device-gen-partner-unchecked-canary = []
+# Canary (syscall-tests `motor_guards`, built without CAP_SLOT_EXT): the device
+# generation is compared though no capability carries a stamp.
+device-gen-without-ext-canary = []
+# Canary (syscall-tests `frame_guards`): the frame is copied with the region
+# table locked.
+frame-copy-under-lock-canary = []
+# Canary (syscall-tests): a swappable object is let through as a kernel ring
+# or a call buffer.
+swappable-ring-allowed-canary = []

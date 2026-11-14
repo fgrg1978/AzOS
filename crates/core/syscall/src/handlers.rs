@@ -271,7 +271,7 @@ pub(crate) fn durable_bucket(tid: u32) -> u32 {
 /// instead). A caller that prints "recorded" prints it only on `true`. With no
 /// flight-record hook installed the denial is still a decision under the same
 /// bound, and the answer is `true` when that decision was written.
-pub(crate) fn note_typed_denial_recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> bool {
+pub fn note_typed_denial_recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> bool {
     if !e.is_denial() {
         return false;
     }

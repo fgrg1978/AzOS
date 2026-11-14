@@ -46,6 +46,9 @@ azos_config = { workspace = true }
 azos_hv = { workspace = true, optional = true }
 # The interfaces the kernel hosts (D6 part A): `khost` serves them.
 azos_devif = { workspace = true }
+# What a hosted op knows of its caller, the rows of the hosted interfaces and
+# the device hosts (Documentation/contracts/devhost.md).
+azos_devhost = { workspace = true }
 azos_idl = { workspace = true }
 # The Linux personality's numbers and layouts (pure, no state).
 azos_linux_abi = { workspace = true, optional = true }
@@ -126,12 +129,6 @@ module-refusal-silent-canary = []
 # Gate canary (syscall-tests `motor_guards`): `khost::admit` does not compare the
 # device generation stamped in the capability with the device's current one.
 device-gen-unchecked-canary = []
-# Gate canary (syscall-tests `motor_guards`): the partner wheel's capability of a
-# pair rule is accepted whatever its device generation.
-device-gen-partner-unchecked-canary = []
-# Gate canary (syscall-tests `motor_guards`, built without CAP_SLOT_EXT): the
-# device generation is compared though no capability carries a stamp.
-device-gen-without-ext-canary = []
 # Gate canary (syscall-tests `motor_guards`): `khost::admit` refuses every op
 # through a stale device capability, a stop included.
 device-gen-stop-refused-canary = []
@@ -177,8 +174,6 @@ frame-check-late-canary = []
 frame-lend-once-canary = []
 # ... a read copies nothing.
 frame-copy-skip-canary = []
-# ... the frame is copied with the region table locked.
-frame-copy-under-lock-canary = []
 # `effect.rs`: a privacy effect is allowed unless a row contains it (default-allow).
 effect-default-allow-canary = []
 # ... the cam effect is not asked; no decision is written; every read is a first read.
@@ -243,7 +238,6 @@ kcall-atomic-canary = []
 futex-key-outside-canary = []
 futex-look-faults-canary = []
 swap-settle-canary = []
-swappable-ring-allowed-canary = []
 pinned-map-pages-out-canary = []
 pinned-map-rt-restores-canary = []
 memobj-restore-op-skip-canary = []
@@ -482,7 +476,7 @@ actuation-smoke = []
 # reach the real robot crates. Off, they reach `src/no_robot.rs` (no motor,
 # no IMU/GPS) and the robot crates are not linked. The kernel's own
 # `use-robot` feature turns this on.
-use-robot = ["dep:azos_robot", "dep:azos_cam_ring", "board-io"]
+use-robot = ["dep:azos_robot", "dep:azos_cam_ring", "board-io", "azos_devhost/use-robot"]
 # The board's sensors and actuators (kernel feature `board-io`, Kconfig
 # BOARD_IO): the converter, rangefinders, LiDAR, power monitor and camera behind
 # the `Sensor` and `Adc` interfaces, and PWM and the drivetrain's PID loop

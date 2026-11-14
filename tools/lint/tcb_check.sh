@@ -106,7 +106,7 @@ CORE_CRATES="
 abi arch/facade arch/api arch/riscv arch/aarch64 arch/x86_64 common sync mm limits
 api base irqchip sys gpio kill-switch bus virtio virtio-proto block net sensor actuator power
 ina219 buzzer rings records seclog pci dma iommu
-ipc sched syscall stack energy
+ipc sched syscall devhost stack energy
 crypto
 actuation channel ext-api
 config topology dtb
@@ -144,6 +144,9 @@ kit image hyp-api
 # two siblings. `idl` is the IDL runtime (Transport, Wire, Cap<T>) that
 # `syscall`, `devif` and `libsys` build their interfaces on, so by dependency
 # direction it can only be CORE.
+
+# `devhost` is CORE by dependency direction: `syscall` (CORE) calls the
+# kernel's device hosts and the caller of a hosted op, which it holds.
 
 # `energy` joined CORE: the scheduler's energy seams and
 # utilisation tracker (pure, no_std); `sched` (CORE) depends on it.
