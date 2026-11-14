@@ -24,6 +24,13 @@ azos_common::ro_hook! {
     /// `ota_boot_validate` rolls the active slot back to `last_good`.
     static BOOT_GOOD_HOOK: fn();
 }
+azos_common::ro_hook! {
+    /// The summary of every closed capability-denial window, written before
+    /// each pass's flush: a flood that stopped has no further denial to close
+    /// its window. The limiter lives in the syscall layer; `gate::install`
+    /// installs its pass here with the limiter itself.
+    static DENIAL_FLUSH_HOOK: fn();
+}
 /// What a hung-task or stuck-CPU report does besides the warning and the
 /// decision record (Kconfig `HUNG_ACTION`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,6 +137,11 @@ fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
 
 /// Seconds after boot the mark waits for ([`set_boot_good_hook`]).
 static BOOT_GOOD_DELAY_S: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Install the denial windows' pass ([`DENIAL_FLUSH_HOOK`]).
+pub(crate) fn set_denial_flush_hook(flush: fn()) {
+    DENIAL_FLUSH_HOOK.set(flush);
+}
 
 /// Install the OTA boot-good mark. Called once by the kernel, before it spawns
 /// `system_wdt_task`.
@@ -401,7 +413,9 @@ pub fn system_wdt_task(_: usize) {
         // `log-flush` task, outside the RT band.
         // A flood that stopped has no further denial to close its window;
         // write its count now, so this pass's flush carries it to disk.
-        azos_syscall::handlers::cap_denial_flush_pending();
+        if let Some(flush) = DENIAL_FLUSH_HOOK.get() {
+            flush();
+        }
         // This task is RT (11): it never does block I/O.
         // The `log-flush` task writes the ring; this only wakes it.
         crate::logger::logger_request_flush();

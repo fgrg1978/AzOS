@@ -10,7 +10,7 @@
 //! `azos_common::envelope::asked`); this file installs the ends:
 //!
 //! * the **probe** the gate asks for a Domain's row: the task's scheduler
-//!   class from the topology row it was seeded from (`seed_row::row_of`, a
+//!   class from the topology row it was seeded from (`azos_sched::seed_row::row_of`, a
 //!   thread through its process), the class's `delete` or `egress` ceiling;
 //! * `azos_fs`'s delete gate, which passes the op and the volume of a change
 //!   ([`delete_gate`]; the kernel hands it to `azos_fs::set_delete_gate`,
@@ -46,7 +46,7 @@ const _: () = {
 /// runs in; `full` when nothing does.
 fn level(tid: u32, kind: u8) -> u8 {
     let Some(topo) = azos_topology::get() else { return ENVELOPE_FULL };
-    let Some(row) = azos_syscall::seed_row::row_of(azos_sched::group::proc_tid(tid)) else {
+    let Some(row) = azos_sched::seed_row::row_of(azos_sched::group::proc_tid(tid)) else {
         return ENVELOPE_FULL;
     };
     let Some(task) = topo.tasks().get(row) else { return ENVELOPE_FULL };
@@ -134,12 +134,6 @@ fn ask_gate(ask: Ask) -> bool {
     effect_gate::record(&e).is_ok()
 }
 
-/// The companion link's sends stay out of the envelope re-check: a level that
-/// rises mid-stream must not cut the link that carries the operator's clear.
-fn link_send_exempt(fd: i32) -> bool {
-    azos_syscall::handlers::contained_send_exempt(fd as u64)
-}
-
 /// The level the gate holds `owner`'s packets to.
 fn egress_level(owner: u32) -> u8 {
     effect_gate::level_of(owner, KIND_NET_EGRESS)
@@ -147,7 +141,10 @@ fn egress_level(owner: u32) -> u8 {
 
 /// Install the probe and the egress and ask gates (boot, once, from
 /// `gate::install`); the delete gate is the kernel's to install.
-pub(crate) fn install() {
+/// `link_send_exempt` keeps the companion link's sends out of the envelope
+/// re-check: a level that rises mid-stream must not cut the link that carries
+/// the operator's clear.
+pub(crate) fn install(link_send_exempt: fn(fd: i32) -> bool) {
     effect_gate::set_envelope_probe(level);
     azos_net::socket::set_egress_gate(egress_gate);
     azos_net::socket::set_egress_level_probe(egress_level);

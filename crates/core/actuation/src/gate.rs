@@ -29,6 +29,15 @@ pub fn run_fatal_stops() {
 
 pub use crate::estop::latch_and_stop;
 
+/// May a ring-3 motor op run? An op on an image no provider gives wheels is
+/// refused with a receipt instead of reaching a motor layer that has none.
+/// The motor host's provider check; the kernel installs it before [`install`].
+pub fn motor_served(toward_safe: bool, wheel: u32, tid: u32) -> bool {
+    use crate::kind::Class;
+    let class = if toward_safe { Class::Safe } else { Class::Reversible };
+    crate::effect::admit_kind(crate::kind::KIND_MOTOR, class, wheel, tid).is_ok()
+}
+
 /// Set by [`install`]; read by [`gate_installed`].
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Set when [`install`] starts: it runs once.
@@ -44,10 +53,30 @@ pub fn gate_installed() -> bool {
     INSTALLED.load(Ordering::Acquire) && crate::providers::all_ready()
 }
 
+/// The setters of the syscall layer's refusal, audit and e-stop seams, and
+/// the two calls into it the core makes. The layer sits above this crate, so
+/// the kernel, which links both, names them and hands them to [`install`].
+pub struct Seams {
+    pub cap_deny: fn(fn(kind_code: u8, target: u32, need_write: bool)),
+    pub cap_deny_typed: fn(fn(kind_code: u8, reason_code: u32)),
+    pub cap_deny_limiter: fn(now: fn() -> u64, window_ticks: u64, summary: fn(kind_code: u8, count: u32)),
+    /// Writes the summary of every closed denial window; run by `sys-wdt`
+    /// before each flush.
+    pub cap_deny_flush: fn(),
+    pub seccomp_audit: fn(fn(syscall_nr: u16)),
+    pub exec_refused: fn(fn(action_code: u8, digest_head: u32)),
+    pub topo_class_refused: fn(fn(site: u8, tid: u32)),
+    /// Records a wait-graph boost held at the ring-3 floor.
+    pub donation_floored: fn(tid: u32),
+    pub estop: fn(fn()),
+    /// May the caller write socket `fd` although containment is armed?
+    pub link_send_exempt: fn(fd: i32) -> bool,
+}
+
 /// Install the seams every domain needs, in the order the kernel always
 /// installed them. Called once from `kernel_main`, after the domain's own
 /// install (`azos_safety_core::actuation::install` in a robot image).
-pub fn install() {
+pub fn install(seams: &Seams) {
     assert!(!ENTERED.swap(true, Ordering::AcqRel), "the actuation gate's install ran twice");
     // The capability layer's refusals reach the black box the same way the
     // motor gate reaches the safety layer: through a hook the kernel
@@ -69,7 +98,7 @@ pub fn install() {
             target | if need_write { 0x8000_0000 } else { 0 },
         );
     }
-    azos_syscall::handlers::set_cap_deny_recorder(record_cap_denial);
+    (seams.cap_deny)(record_cap_denial);
 
     // And the same for the TYPED path, which until now recorded nothing.
     //
@@ -93,7 +122,7 @@ pub fn install() {
             reason_code,
         );
     }
-    azos_syscall::handlers::set_cap_deny_typed_recorder(record_cap_denial_typed);
+    (seams.cap_deny_typed)(record_cap_denial_typed);
 
     // Both hooks above write into the ring only, and the ring overwrites its
     // oldest record: a ring-3 loop of forged handles evicted the degrade and
@@ -108,11 +137,12 @@ pub fn install() {
             count,
         );
     }
-    azos_syscall::handlers::set_cap_deny_limiter(
+    (seams.cap_deny_limiter)(
         azos_drv_sys::timebase::now,
         azos_drv_sys::timebase::TIMER_FREQ,
         record_cap_denials_suppressed,
     );
+    crate::sys_wdt::set_denial_flush_hook(seams.cap_deny_flush);
 
     // Seccomp audit records and ring-3 exec refusals. `CAPTEST.ELF` and
     // `ABITEST.ELF` run under image profiles in audit mode
@@ -132,7 +162,7 @@ pub fn install() {
             syscall_nr as u32,
         );
     }
-    azos_syscall::handlers::set_seccomp_audit_recorder(record_seccomp_audit);
+    (seams.seccomp_audit)(record_seccomp_audit);
     fn record_exec_refused(action_code: u8, digest_head: u32) {
         crate::logger::log_safety_violation(
             crate::logger::SAFETY_EXEC_REFUSED,
@@ -140,7 +170,7 @@ pub fn install() {
             digest_head,
         );
     }
-    azos_syscall::handlers::set_exec_refused_recorder(record_exec_refused);
+    (seams.exec_refused)(record_exec_refused);
     // A topology row naming a scheduling class this build lacks, so a
     // ring-3 task runs at a priority its signed topology does not declare.
     // Ring only, like the refusals above: `SYS_SPAWN_EX` is a syscall path.
@@ -151,16 +181,10 @@ pub fn install() {
             tid,
         );
     }
-    azos_syscall::topo_sched::set_refusal_recorder(record_topo_class_refused);
+    (seams.topo_class_refused)(record_topo_class_refused);
     // A wait-graph boost of a ring-3 task held at the ring-3 floor,
     // under the topology floor's code with its own site. Once per target task.
-    fn record_donation_floored(tid: u32) {
-        azos_syscall::topo_sched::record_refusal(
-            azos_syscall::topo_sched::SITE_DONATION_FLOOR,
-            tid,
-        );
-    }
-    azos_sched::set_pi_floor_recorder(record_donation_floored);
+    azos_sched::set_pi_floor_recorder(seams.donation_floored);
     kprintln!("[SAFETY] capability denials recorded to the flight recorder");
 
     // And the emergency stop ring 3 never actually had.
@@ -200,7 +224,7 @@ pub fn install() {
         let _ = crate::logger::log_safety_violation_durable(
             crate::logger::SAFETY_ESTOP, action, detail);
     }
-    azos_syscall::handlers::set_estop_handler(ring3_estop);
+    (seams.estop)(ring3_estop);
     kprintln!("[SAFETY] ring-3 emergency stop armed (motor.estop)");
 
     #[cfg(feature = "effect-gate")]
@@ -214,16 +238,8 @@ pub fn install() {
         }
         // The storage-delete and network-egress kinds of the same gate: the
         // Domain's `delete` and `egress` envelope rows (`envelope.rs`).
-        crate::envelope::install();
+        crate::envelope::install(seams.link_send_exempt);
     }
-    // A ring-3 motor op on an image no provider gives wheels is refused with
-    // a receipt instead of reaching a motor layer that has none.
-    fn motor_served(e: &azos_syscall::motor_host::MotorEffect) -> bool {
-        use crate::kind::Class;
-        let class = if e.toward_safe { Class::Safe } else { Class::Reversible };
-        crate::effect::admit_kind(crate::kind::KIND_MOTOR, class, e.wheel, e.tid).is_ok()
-    }
-    azos_syscall::motor_host::set_provider_check(motor_served);
     // The kinds the extensions' providers own (a robot's wheels) are wired
     // by the providers themselves.
     crate::providers::effects();

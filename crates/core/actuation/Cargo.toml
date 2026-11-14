@@ -226,7 +226,6 @@ azos_sync     = { workspace = true }
 azos_drv_sys  = { workspace = true }
 azos_sched    = { workspace = true }
 azos_ipc      = { workspace = true }
-azos_syscall  = { workspace = true }
 azos_config   = { workspace = true }
 azos_limits   = { workspace = true }
 azos_decision = { workspace = true }

@@ -1106,7 +1106,31 @@ pub(crate) fn install_ring3_seams() {
     // The part every domain shares: recorders, ring-3 e-stop, and
     // the `gate_installed` flag the loader checks. After the robot's install,
     // so a robot image prints the same lines in the same order as before.
-    azos_actuation::gate::install();
+    // The actuation core sits below the syscall layer, so the kernel names the
+    // layer's seams for it.
+    fn motor_served(e: &azos_syscall::motor_host::MotorEffect) -> bool {
+        azos_actuation::gate::motor_served(e.toward_safe, e.wheel, e.tid)
+    }
+    azos_syscall::motor_host::set_provider_check(motor_served);
+    fn donation_floored(tid: u32) {
+        azos_syscall::topo_sched::record_refusal(azos_syscall::topo_sched::SITE_DONATION_FLOOR, tid);
+    }
+    fn link_send_exempt(fd: i32) -> bool {
+        azos_syscall::handlers::contained_send_exempt(fd as u64)
+    }
+    static ACTUATION_SEAMS: azos_actuation::gate::Seams = azos_actuation::gate::Seams {
+        cap_deny: azos_syscall::handlers::set_cap_deny_recorder,
+        cap_deny_typed: azos_syscall::handlers::set_cap_deny_typed_recorder,
+        cap_deny_limiter: azos_syscall::handlers::set_cap_deny_limiter,
+        cap_deny_flush: azos_syscall::handlers::cap_denial_flush_pending,
+        seccomp_audit: azos_syscall::handlers::set_seccomp_audit_recorder,
+        exec_refused: azos_syscall::handlers::set_exec_refused_recorder,
+        topo_class_refused: azos_syscall::topo_sched::set_refusal_recorder,
+        donation_floored,
+        estop: azos_syscall::handlers::set_estop_handler,
+        link_send_exempt,
+    };
+    azos_actuation::gate::install(&ACTUATION_SEAMS);
     // The storage-delete kind of the effect gate (Kconfig EFFECT_WRITE_AHEAD).
     // Installed here rather than by `azos_actuation`: `fs` is scaffolding,
     // and a core crate may not depend on it (tools/lint/tcb_check.sh).
