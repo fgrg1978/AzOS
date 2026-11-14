@@ -159,7 +159,7 @@ pub(crate) fn run_estop_handler() -> bool {
 /// [`admit_denial_record`]. Past its bound a task's denials are counted, not
 /// pushed, and the count is written as one summary record.
 #[inline]
-pub(crate) fn record_cap_denial(kind: azos_abi::cap::CapType, resource: u32, need_write: bool) {
+pub fn record_cap_denial(kind: azos_abi::cap::CapType, resource: u32, need_write: bool) {
     let r = CAP_DENY_RECORDER.get();
     if let Some(f) = r {
         let code = kind.denial_code();

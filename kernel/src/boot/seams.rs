@@ -455,6 +455,7 @@ pub(crate) fn install_ring3_seams() {
     // A hosted op's refusal is recorded by the dispatcher's recorder, which the
     // device hosts below it cannot name.
     azos_devhost::denial::set_sink(azos_syscall::handlers::note_typed_denial_recorded);
+    azos_devhost::denial::set_untyped_sink(azos_syscall::handlers::record_cap_denial);
     azos_fs::init();
     kprintln!("[FS] tmpfs mounted at / and /tmp");
 

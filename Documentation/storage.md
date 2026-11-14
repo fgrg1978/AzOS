@@ -405,7 +405,7 @@ While it is the swap file, `vfs_open`, `vfs_unlink`, `vfs_truncate`,
 `vfs_rmdir` for a directory above it.
 
 Ring 3 reaches raw sectors only through the `Block` interface the kernel hosts
-on the endpoint `block.part.<n>` (`crates/core/syscall/src/block_host.rs`). The
+on the endpoint `block.part.<n>` (`crates/core/devhost/src/block_host.rs`). The
 endpoint badge is `n + 1`; `READ` reads and `WRITE` writes; sector numbers are
 relative to the partition, so a sector outside it cannot be spelled, and a run
 past its end or one that overflows is refused and recorded. The data moves
@@ -425,7 +425,7 @@ Source: `crates/drivers/api/src/block.rs`,
 `crates/drivers/block/src/ahci.rs`,
 `crates/drivers/block/src/usb_msc.rs`,
 `crates/drivers/virtio/src/virtio/blk.rs`,
-`crates/core/syscall/src/block_host.rs`.
+`crates/core/devhost/src/block_host.rs`.
 
 ## FAT32: journal, write ordering and the dirty bit
 

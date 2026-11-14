@@ -8149,7 +8149,7 @@ mod fatcache {
         assert!(virtio.is_empty(), "a direct virtio-blk writer: {virtio:?}");
         assert_eq!(mmc, ["crates/drivers/block/src/blkdev.rs", "kernel/src/smokes/storage.rs"],
                    "a new direct MMC writer");
-        let h = std::fs::read_to_string(root.join("crates/core/syscall/src/block_host.rs")).unwrap();
+        let h = std::fs::read_to_string(root.join("crates/core/devhost/src/block_host.rs")).unwrap();
         let body = &h[h.find("pub fn block_io(").expect("block_io")..];
         let body = &body[..body.find("\n}\n").expect("its end")];
         let w = body.find("blkdev::write_raw(").expect("its device write");

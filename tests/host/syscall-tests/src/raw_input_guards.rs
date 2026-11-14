@@ -86,7 +86,7 @@ mod audit_2026_09_19 {
         );
         // The block entry is the one path that moves sectors now: it takes its
         // own bounce buffer.
-        let blk = code(include_str!("../../../../crates/core/syscall/src/block_host.rs"));
+        let blk = code(include_str!("../../../../crates/core/devhost/src/block_host.rs"));
         let at = blk.find("pub fn block_io(").expect("block_io is gone");
         let body = &blk[at..];
         let end = body.find("\n}\n").unwrap_or(body.len());

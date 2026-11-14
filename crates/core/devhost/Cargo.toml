@@ -12,6 +12,8 @@ azos_arch = { workspace = true }
 azos_buzzer = { workspace = true }
 # The PWM driver the buzzer's kernel host plays through (Kconfig BOARD_IO).
 azos_drv_actuator = { workspace = true, optional = true }
+# The partitions and the raw device the `Block` interface reaches.
+azos_drv_block = { workspace = true }
 azos_hwbus = { workspace = true }
 azos_topology = { workspace = true }
 azos_common = { workspace = true }
@@ -25,6 +27,18 @@ azos_sched = { workspace = true }
 azos_sync = { workspace = true }
 
 [features]
+# Partition scope canary, never in a real build: `block_host::scope` adds the
+# partition's start but drops the end check, so a `block` endpoint reaches
+# every sector past its partition. The host tests
+# `a_partition_endpoint_writing_one_sector_outside_is_refused_and_recorded`
+# (synchronous entry) and
+# `a_run_outside_the_partition_is_refused_and_an_unqueueable_one_falls_back`
+# (queued entry) must go red.
+block-scope-canary = []
+# Canary (host row, syscall-tests): a block call's bounce buffer is not billed to its Domain.
+block-bounce-unbilled-canary = []
+# Canary (host row, syscall-tests): the submit path's bounce charge is the plain one.
+block-bounce-plain-on-rt-canary = []
 # Kernel feature `board-io` (Kconfig BOARD_IO): the buzzer's kernel host.
 board-io = ["dep:azos_drv_actuator"]
 # Canary (tests/host/devhost-tests): the buzzer host's `quiesce` keeps the sound

@@ -170,7 +170,7 @@ const HOSTED: &[Hosted] = {
         hosted!(ring = crate::devices::pwm_ring_served; k::PWM, PwmIdl, crate::devices::PwmServer),
         hosted!(ring = crate::motor_host::ring_served; k::MOTOR, MotorIdl, crate::motor_host::MotorServer),
         hosted!(ring = crate::sensor_host::ring_served; k::SENSOR, SensorIdl, crate::sensor_host::SensorServer),
-        hosted!(k::BLOCK, BlockIdl, crate::block_host::BlockServer),
+        azos_devhost::block_host::ROW,
         hosted!(k::CLOCK, ClockIdl, crate::clock::Server),
         hosted!(k::SPI, SpiIdl, crate::devices::SpiServer),
         hosted!(k::CAN, CanIdl, crate::devices::CanServer),

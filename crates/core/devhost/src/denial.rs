@@ -17,6 +17,25 @@ azos_common::ro_hook! {
     static SINK: fn(u32, CapType, CapError) -> bool;
 }
 
+azos_common::ro_hook! {
+    /// The recorder of an untyped capability refusal: the kind, the resource
+    /// and whether the op wrote.
+    static UNTYPED: fn(CapType, u32, bool);
+}
+
+/// Install the untyped recorder. Called once at boot.
+pub fn set_untyped_sink(f: fn(kind: CapType, resource: u32, need_write: bool)) {
+    UNTYPED.set(f);
+}
+
+/// Record a refusal of `kind` on `resource` (a block partition's badge) for
+/// the running task.
+pub fn untyped(kind: CapType, resource: u32, need_write: bool) {
+    if let Some(f) = UNTYPED.get() {
+        f(kind, resource, need_write)
+    }
+}
+
 /// Install the recorder. Called once at boot.
 pub fn set_sink(f: fn(tid: u32, kind: CapType, e: CapError) -> bool) {
     SINK.set(f);

@@ -22,7 +22,7 @@ use azos_devif::{outcome, Out};
 use azos_ipc::io_ring::{OpResult, IO_ERR_PERM};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::khost::Caller;
+use crate::caller::Caller;
 
 /// Block requests refused because they reached outside the caller's partition.
 /// Read by host tests and diagnostics; the durable trace is
@@ -67,7 +67,7 @@ impl azos_devif::Block for BlockServer {
 /// flight recorder and the boot image: the user-pointer audit). A
 /// buffer per call has no such race, needs no lock, and takes no `.bss` while
 /// no block call is in flight.
-pub(crate) fn bounce(len: usize) -> Option<alloc::vec::Vec<u8>> {
+pub fn bounce(len: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut v = alloc::vec::Vec::new();
     v.try_reserve_exact(len).ok()?;
     v.resize(len, 0);
@@ -80,7 +80,7 @@ pub(crate) fn bounce(len: usize) -> Option<alloc::vec::Vec<u8>> {
 /// other classes. Dereferences to the bytes; the bill goes back when it drops
 /// (a queued request holds it until the request is collected).
 #[derive(Default)]
-pub(crate) struct BilledBounce {
+pub struct BilledBounce {
     buf: alloc::vec::Vec<u8>,
     key: u32,
     /// The bytes charged, which a drop gives back whatever the buffer has become.
@@ -89,14 +89,14 @@ pub(crate) struct BilledBounce {
 
 impl BilledBounce {
     /// No buffer, nothing billed: a free pending slot's.
-    pub(crate) const EMPTY: BilledBounce = BilledBounce { buf: alloc::vec::Vec::new(), key: 0, billed: 0 };
+    pub const EMPTY: BilledBounce = BilledBounce { buf: alloc::vec::Vec::new(), key: 0, billed: 0 };
 
     /// `len` zeroed bytes charged to the Domain of task `tid`; `None` when the
     /// ledger refuses them (the caller answers `NoMemory`) or the heap cannot give them.
     /// `atomic`: the caller is a submit that may be real time or hold a lock: the
     /// refusal is recorded in the lock-free ring only, never flushed.
     /// Canary `block-bounce-unbilled-canary`: the bytes are not billed.
-    pub(crate) fn new(tid: u32, len: usize, atomic: bool) -> Option<BilledBounce> {
+    pub fn new(tid: u32, len: usize, atomic: bool) -> Option<BilledBounce> {
         // A bounce is at most the ring's data window (2048 bytes), far inside a u32.
         let billed = u32::try_from(len).ok()?;
         let key = if cfg!(feature = "block-bounce-unbilled-canary") { 0 } else { crate::block_host::domain_key(tid) };
@@ -123,14 +123,19 @@ impl BilledBounce {
 
 impl core::ops::Deref for BilledBounce {
     type Target = alloc::vec::Vec<u8>;
+    #[inline]
     fn deref(&self) -> &Self::Target { &self.buf }
 }
 
 impl core::ops::DerefMut for BilledBounce {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.buf }
 }
 
 impl Drop for BilledBounce {
+    // Inline: the io_ring's pending entries drop their buffer in the
+    // dispatcher's crate.
+    #[inline]
     fn drop(&mut self) {
         if self.key != 0 && self.billed != 0 {
             azos_ipc::cap_store::kmem_discharge(self.key, azos_ipc::cap_store::KMEM_BOUNCE, u64::from(self.billed));
@@ -144,14 +149,14 @@ fn domain_key(tid: u32) -> u32 {
 }
 
 /// The scope of one block entry, shared by the inline ([`block_io`]) and the
-/// queued ([`crate::ioring_ops`]) paths: partition `badge - 1`, `len` bytes
+/// queued (`azos_syscall::ioring_ops`) paths: partition `badge - 1`, `len` bytes
 /// (whole sectors) from the partition-relative `sector`, resolved to the
 /// absolute `(lba, sector count)`. A run that does not fit the partition (or
 /// overflows) is **refused and recorded**: the counter, the cap-denial record
 /// and, for the first few, a console line (a ring-3 loop must not be able to
 /// flood the UART; the record has its own limiter and the counter keeps every
 /// one). `Err` is the negative errno the entry completes with.
-pub(crate) fn scope(badge: u32, write: bool, sector: u64, len: usize) -> Result<(u64, u32), i32> {
+pub fn scope(badge: u32, write: bool, sector: u64, len: usize) -> Result<(u64, u32), i32> {
     let Some(part) = partition_of(badge) else {
         return Err(Status::Invalid.to_syscall_ret() as i32);
     };
@@ -167,7 +172,7 @@ pub(crate) fn scope(badge: u32, write: bool, sector: u64, len: usize) -> Result<
     };
     let Some(lba) = resolved else {
         let prior = BLOCK_SCOPE_REFUSALS.fetch_add(1, Ordering::Relaxed);
-        crate::handlers::record_cap_denial(ty::ENDPOINT, badge, write);
+        crate::denial::untyped(ty::ENDPOINT, badge, write);
         if prior < 8 {
             azos_drv_sys::kwarn!(
                 "[BLOCK] scope: tid {} partition {} refused {} sector {}+{}",
@@ -221,3 +226,6 @@ pub fn block_io(badge: u32, write: bool, sector: u64, buf: *mut u8, len: usize) 
         }
     }
 }
+
+/// The row of `Block` in the kernel's endpoint table.
+pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::BLOCK, azos_devif::BlockIdl, BlockServer);

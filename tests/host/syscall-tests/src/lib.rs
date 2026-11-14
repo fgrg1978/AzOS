@@ -156,6 +156,9 @@ pub mod denial {
     pub fn note(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) {
         let _ = recorded(tid, kind, e);
     }
+    pub fn untyped(kind: azos_abi::cap::CapType, resource: u32, need_write: bool) {
+        crate::handlers::record_cap_denial(kind, resource, need_write)
+    }
 }
 #[path = "../../../../crates/core/syscall/src/entropy.rs"]
 pub mod entropy;
@@ -221,7 +224,7 @@ pub mod sensor_host;
 #[cfg(not(feature = "use-robot"))]
 #[path = "../../../../crates/core/syscall/src/no_robot.rs"]
 pub mod no_robot;
-#[path = "../../../../crates/core/syscall/src/block_host.rs"]
+#[path = "../../../../crates/core/devhost/src/block_host.rs"]
 pub mod block_host;
 // The kernel tracer's control call (632), the real file.
 #[path = "../../../../crates/core/syscall/src/trace_ctl.rs"]

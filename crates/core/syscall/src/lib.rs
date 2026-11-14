@@ -50,7 +50,7 @@ pub mod topo_sched;
 pub mod motor_host;
 pub use azos_devhost::authority_host;
 pub mod sensor_host;
-pub mod block_host;
+pub use azos_devhost::block_host;
 pub mod link_key;
 pub mod entropy;
 /// The kernel's clock discipline and the `Clock` interface it hosts.

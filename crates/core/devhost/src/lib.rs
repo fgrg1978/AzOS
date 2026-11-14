@@ -11,6 +11,7 @@
 //! itself and the call path into it stay with the dispatcher
 //! (`azos_syscall::khost`), which names the non-device interfaces too.
 #![no_std]
+extern crate alloc;
 
 pub mod caller;
 pub mod denial;
@@ -27,6 +28,9 @@ pub mod buzzer;
 #[cfg(feature = "board-io")]
 pub mod buzzer_host;
 
+/// The `Block` interface the kernel hosts: a partition, by sector, inline or
+/// queued from an io_ring.
+pub mod block_host;
 /// The `Authority` interface the kernel hosts: a ring-3 engine's protocol frame, answered by its extension's handler.
 pub mod authority_host;
 /// The `Net` interface the kernel hosts: the resolver and the SNTP client's state.

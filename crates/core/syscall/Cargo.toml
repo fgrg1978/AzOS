@@ -326,18 +326,6 @@ ipc-late-canary = []
 # Hosted/kernel calls go through the refusing chain rule (a stop under an expired
 # ceiling is refused): `a_hosted_or_kernel_call_is_never_refused_by_the_chain` goes red.
 ipc-hosted-chain-canary = []
-# Partition scope canary, never in a real build: `block_host::scope` adds the
-# partition's start but drops the end check, so a `block` endpoint reaches
-# every sector past its partition. The host tests
-# `a_partition_endpoint_writing_one_sector_outside_is_refused_and_recorded`
-# (synchronous entry) and
-# `a_run_outside_the_partition_is_refused_and_an_unqueueable_one_falls_back`
-# (queued entry) must go red.
-block-scope-canary = []
-# Canary (host row, syscall-tests): a block call's bounce buffer is not billed to its Domain.
-block-bounce-unbilled-canary = []
-# Canary (host row, syscall-tests): the submit path's bounce charge is the plain one.
-block-bounce-plain-on-rt-canary = []
 # Gate canaries, never in a real build (R6): a held drive is replayed at commit
 # without asking whether the machine is halted; a stop is held like any drive.
 # The host tests `an_estop_between_hold_and_commit_...` and
