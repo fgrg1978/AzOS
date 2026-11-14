@@ -94,7 +94,7 @@ fn get_random_small_and_chunked() {
 }
 
 #[test]
-fn get_random_short_answers_loop_and_lies_are_refused() {
+fn get_random_refuses_lies() {
     // The TPM may return fewer bytes than asked: ask again for the rest.
     let (mut t, r) = rig(Kind::Direct, 0);
     r.dev.borrow_mut().expect(
@@ -150,7 +150,7 @@ fn pcr_extend_vector() {
 }
 
 #[test]
-fn pcr_extend_rejects_bad_pcr_without_touching_the_bus() {
+fn bad_pcr_extend_skips_bus() {
     let (mut t, r) = rig(Kind::Direct, 0);
     assert_eq!(t.pcr_extend(24, &[0; 32]), Err(Error::BadArgument));
     assert_eq!(t.pcr_read(24), Err(Error::BadArgument));
@@ -165,7 +165,7 @@ fn pcr_read_rsp(sel: &str, count: &str, size: &str) -> String {
 }
 
 #[test]
-fn pcr_read_vector_and_selection_checks() {
+fn pcr_read_vector_and_selection() {
     const CMD10: &str = "80 01 00 00 00 14 00 00 01 7E 00 00 00 01 00 0B 03 00 04 00";
     for k in ALL {
         let (mut t, r) = rig(k, 0);
@@ -251,7 +251,7 @@ fn provision_against(public: &str) -> Result<Adopted, Error> {
 }
 
 #[test]
-fn floor_provision_defines_once_and_adopts_only_our_own_index() {
+fn floor_provision_adopts_only_ours() {
     // Fresh TPM: one define.
     let (mut t, r) = rig(Kind::Direct, 0);
     r.dev.borrow_mut().expect(NV_DEFINE_FLOOR, "80 02 00 00 00 13 00 00 00 00 00 00 00 00 00 00 01 00 00");
@@ -278,7 +278,7 @@ fn floor_provision_defines_once_and_adopts_only_our_own_index() {
 }
 
 #[test]
-fn floor_provision_refuses_a_squatted_index() {
+fn floor_provision_refuses_squatted() {
     // A previous owner defined the index with weaker rights: every property
     // the floor relies on is checked, each on its own.
     // Plain owner write added (the owner can lower the floor without the auth).
@@ -308,7 +308,7 @@ fn floor_provision_refuses_a_squatted_index() {
 /// build's definition) the first two cases are adopted and this goes red; the
 /// last two keep the type and the size each refused on its own.
 #[test]
-fn floor_provision_refuses_the_ordinary_index_of_an_earlier_build() {
+fn floor_provision_refuses_old_ordinary() {
     assert_eq!(FLOOR_ATTRS & 0xF0, 0x20, "TPM_NT_BITS");
     assert_eq!(provision_against(&nv_public_rsp("00 0B", "02 04 00 04", "", "00 04")), Err(Error::NvMismatch));
     assert_eq!(provision_against(&nv_public_rsp("00 0B", "22 04 00 04", "", "00 04")), Err(Error::NvMismatch));
@@ -317,7 +317,7 @@ fn floor_provision_refuses_the_ordinary_index_of_an_earlier_build() {
 }
 
 #[test]
-fn nv_read_public_is_bounds_checked() {
+fn nv_read_public_bounds_checked() {
     // The reply names another index.
     let mut other = nv_public_rsp("00 0B", "02 04 00 24", "", "00 08");
     other = other.replacen("01 50 00 01", "01 50 00 02", 1);
@@ -412,7 +412,7 @@ fn nv_read8_rsp(bits: u64) -> String {
 }
 
 #[test]
-fn floor_read_uninitialized_is_zero_and_errors_pass_through() {
+fn floor_read_unset_is_zero() {
     let (mut t, r) = rig(Kind::Direct, 0);
     r.dev.borrow_mut().expect(NV_READ8, "80 01 00 00 00 0A 00 00 01 4A");
     assert_eq!(t.floor_read(FLOOR_INDEX, &[0xAA, 0xBB]), Ok(0));
@@ -422,7 +422,7 @@ fn floor_read_uninitialized_is_zero_and_errors_pass_through() {
 }
 
 #[test]
-fn floor_is_the_highest_set_bit() {
+fn floor_is_highest_set_bit() {
     let (mut t, r) = rig(Kind::Direct, 0);
     let a = &[0xAA, 0xBB];
     // Bits 0 and 41 set: floor 42, the low bit is noise.
@@ -452,7 +452,7 @@ fn floor_only_goes_up() {
 }
 
 #[test]
-fn floor_raise_from_unwritten_index_and_above_the_field() {
+fn floor_raise_unwritten_and_overflow() {
     let (mut t, r) = rig(Kind::Direct, 0);
     r.dev.borrow_mut().expect(NV_READ8, "80 01 00 00 00 0A 00 00 01 4A");
     r.dev.borrow_mut().expect(&nv_set_bits_cmd(0x2B), &format!("80 02 00 00 00 13 00 00 00 00 {SESSION_RSP_TAIL}"));
@@ -558,7 +558,7 @@ fn model_rig(nt: u32) -> (azos_tpm::tpm::Tpm<azos_tpm::tis::Tis<Dyn, FakeClock>>
 /// it: the TPM refuses `NV_Write` on the bit field and a lower `NV_SetBits`
 /// leaves the highest bit where it was.
 #[test]
-fn the_tpm_refuses_to_lower_the_floor_bit_field() {
+fn tpm_refuses_lowering_floor() {
     let (mut t, r, nv) = model_rig(NT_BITS);
     let a = &[0xAA, 0xBB];
     assert_eq!(t.floor_read(FLOOR_INDEX, a), Ok(0));
@@ -580,7 +580,7 @@ fn the_tpm_refuses_to_lower_the_floor_bit_field() {
 /// definition: `NV_Write` of zero lowers the floor to 0. This is what the
 /// bit-field type rules out, and why `floor_provision` refuses such an index.
 #[test]
-fn an_ordinary_index_lets_the_floor_be_lowered() {
+fn ordinary_index_allows_lowering() {
     let (mut t, r, _) = model_rig(NT_ORDINARY);
     let a = &[0xAA, 0xBB];
     t.nv_write(FLOOR_INDEX, a, 0, &(1u64 << 59).to_be_bytes()).unwrap();
@@ -619,7 +619,7 @@ const NV_READ_PUBLIC_SECRET: &str = "80 01 00 00 00 0E 00 00 01 69 01 50 00 02";
 /// its password is built from public constants, so the lock is what keeps
 /// the secret): `READ_STCLEAR` (bit 31) and `WRITE_STCLEAR` (bit 14).
 #[test]
-fn the_secret_index_is_the_floors_rights_lockable_for_the_session() {
+fn secret_index_session_lockable() {
     assert_eq!((SECRET_ATTRS, SECRET_BYTES), (ORDINARY_ATTRS | 1 << 31 | 1 << 14, 32));
     assert_eq!(SECRET_ATTRS, 0x8204_4004);
     assert_ne!(SECRET_INDEX, FLOOR_INDEX);
@@ -637,7 +637,7 @@ fn the_secret_index_is_the_floors_rights_lockable_for_the_session() {
 /// **Canary.** `canary-nvsquat` makes `nv_adopt` adopt anything: every refusal
 /// below goes green.
 #[test]
-fn the_secret_index_is_adopted_only_if_it_is_ours() {
+fn secret_index_adopted_if_ours() {
     let public = |attrs: &str, size: &str| {
         let name: String = (0..34).map(|i| format!("{i:02X}")).collect::<Vec<_>>().join(" ");
         format!("80 01 00 00 00 4C 00 00 00 00 00 0E 01 50 00 02 00 0B {attrs} 00 00 {size} 00 22 {name}").replace("00 4C", &format!("00 {:02X}", 10 + 2 + 14 + 2 + 34))
@@ -663,7 +663,7 @@ fn the_secret_index_is_adopted_only_if_it_is_ours() {
 /// **Canary.** Write `fresh` without reading first: the second half's script
 /// has no write for it and the rig fails.
 #[test]
-fn the_secret_is_created_once_and_read_after() {
+fn secret_created_once_read_after() {
     let (mut t, r) = rig(Kind::Direct, 0);
     r.dev.borrow_mut().expect(NV_READ32, "80 01 00 00 00 0A 00 00 01 4A");
     r.dev.borrow_mut().expect(&nv_write32(0x10), &format!("80 02 00 00 00 13 00 00 00 00 {SESSION_RSP_TAIL}"));
@@ -689,7 +689,7 @@ fn nv_lock_cmd(cc: &str) -> String {
 /// **Canary.** Drop the `NV_ReadLock` from `secret_lock`: the script is not
 /// consumed (and the second case sees no second command).
 #[test]
-fn the_secret_index_is_write_and_read_locked() {
+fn secret_index_write_read_locked() {
     let ok = format!("80 02 00 00 00 13 00 00 00 00 {SESSION_RSP_TAIL}");
     let (mut t, r) = rig(Kind::Direct, 0);
     r.dev.borrow_mut().expect(&nv_lock_cmd("01 38"), &ok);
@@ -704,7 +704,7 @@ fn the_secret_index_is_write_and_read_locked() {
 }
 
 #[test]
-fn a_secret_that_cannot_be_written_or_read_back_is_an_error() {
+fn unwritable_secret_is_error() {
     let (mut t, r) = rig(Kind::Direct, 0);
     r.dev.borrow_mut().expect(NV_READ32, "80 01 00 00 00 0A 00 00 01 4A");
     r.dev.borrow_mut().expect(&nv_write32(0x10), "80 01 00 00 00 0A 00 00 09 21");
@@ -741,7 +741,7 @@ fn nv_extend_vector() {
 /// The security log's anchor: zeros before the first seal, then the fold
 /// `azos_seclog::chain::extend` computes, and nothing but an extend moves it.
 #[test]
-fn the_tpm_only_extends_the_chain_index_as_the_verifier_folds_it() {
+fn chain_index_extends_like_verifier() {
     let (mut t, r, nv) = model_rig(NT_EXTEND);
     let a = &[0xAA, 0xBB];
     assert_eq!(t.chain_read(CHAIN_INDEX, a), Ok([0; 32]));
@@ -881,7 +881,7 @@ fn seal(t: &mut azos_tpm::tpm::Tpm<azos_tpm::tis::Tis<Dyn, FakeClock>>, k: u32) 
 /// data and the counters the seals had is consistent with the live anchor:
 /// on an owner index the counter shows a removed seal, not a rewrite.
 #[test]
-fn an_owner_index_can_be_reset_and_replayed_and_the_counter_cannot() {
+fn owner_index_replayable_counter_not() {
     let (mut t, r, nv) = nv_rig();
     let a = &[0xAA, 0xBB];
     assert_eq!(t.chain_provision(&[], CHAIN_INDEX, a), Ok(Adopted::Owner));
@@ -918,7 +918,7 @@ fn an_owner_index_can_be_reset_and_replayed_and_the_counter_cannot() {
 /// the replay of the H2 test cannot start. Where the firmware closed the
 /// hierarchy, the TPM refuses and the owner's index is defined instead.
 #[test]
-fn an_undeletable_index_is_created_when_the_platform_hierarchy_is_open() {
+fn undeletable_index_if_platform_open() {
     let (mut t, r, nv) = nv_rig();
     let a = &[0xAA, 0xBB];
     assert_eq!(t.nv_create_undeletable(CHAIN_INDEX, CHAIN_ATTRS, CHAIN_BYTES, a), Ok(Adopted::Undeletable));

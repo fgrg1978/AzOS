@@ -37,7 +37,7 @@ fn pcrs_reply(banks: &[(u16, &[u8])], tail: &str) -> String {
 /// SHA-256 with the firmware's PCRs 0-7 only) would drop every SHA-256
 /// extend: `holds` is what the boot checks first.
 #[test]
-fn pcr_banks_lists_the_allocated_banks() {
+fn pcr_banks_lists_allocated() {
     for k in ALL {
         let (mut t, r) = rig(k, 0);
         let all: &[u8] = &[0xFF, 0xFF, 0xFF];
@@ -94,7 +94,7 @@ fn rc(code: u32) -> String {
 /// 20 ms, then 40 ms: the third answer is the one returned.
 /// **Canary** `canary-no-retry`: the first `TPM_RC_TESTING` is the answer.
 #[test]
-fn retry_and_testing_send_the_command_again() {
+fn retry_and_testing_resend() {
     for k in ALL {
         let (mut t, r) = rig(k, 0);
         r.dev.borrow_mut().expect(STARTUP, &rc(RC_TESTING));
@@ -116,7 +116,7 @@ fn retry_and_testing_send_the_command_again() {
 /// 2.5 s in all), then `TPM_RC_RETRY` is the answer. Any other warning code
 /// is not retried.
 #[test]
-fn retry_is_bounded_and_only_for_those_two_codes() {
+fn retry_bounded_two_codes_only() {
     let (mut t, r) = rig(Kind::Direct, 0);
     for _ in 0..8 {
         r.dev.borrow_mut().expect(STARTUP, &rc(RC_RETRY));

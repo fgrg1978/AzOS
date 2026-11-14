@@ -13,7 +13,7 @@ use azos_tpm::tpm::StartupType;
 use azos_tpm::{BusError, Error};
 
 #[test]
-fn mmio_uses_dword_reads_for_status_and_fixed_fifo_address() {
+fn mmio_dword_status_fixed_fifo() {
     let (mut t, r) = rig(Kind::Mmio, 2);
     r.dev.borrow_mut().expect(
         "80 01 00 00 00 0C 00 00 01 44 00 00",
@@ -39,7 +39,7 @@ fn mmio_uses_dword_reads_for_status_and_fixed_fifo_address() {
 }
 
 #[test]
-fn mmio_refuses_a_locality_above_four() {
+fn mmio_refuses_locality_above_four() {
     let dev: SharedDev = shared();
     let mut m = azos_tpm::mmio::MmioTis::new(
         FakeMmio { dev, base: MMIO_BASE, log: Default::default() },
@@ -51,7 +51,7 @@ fn mmio_refuses_a_locality_above_four() {
 }
 
 #[test]
-fn spi_header_bytes_are_the_ptp_framing() {
+fn spi_header_is_ptp_framing() {
     let (mut t, r) = rig(Kind::Spi(0), 1);
     t.probe().unwrap();
     let f = r.frames.borrow();
@@ -67,7 +67,7 @@ fn spi_header_bytes_are_the_ptp_framing() {
 }
 
 #[test]
-fn spi_waits_out_the_wait_state() {
+fn spi_waits_out_wait_state() {
     let (mut t, r) = rig(Kind::Spi(3), 0);
     t.probe().unwrap();
     r.assert_clean();
@@ -78,7 +78,7 @@ fn spi_waits_out_the_wait_state() {
 }
 
 #[test]
-fn spi_ready_byte_that_never_comes_is_a_bus_error_and_cs_is_released() {
+fn spi_ready_timeout_releases_cs() {
     let dev: SharedDev = shared();
     let mut s = FakeSpi::new(dev, 0);
     s.never_ready = true;
@@ -93,7 +93,7 @@ fn spi_ready_byte_that_never_comes_is_a_bus_error_and_cs_is_released() {
 }
 
 #[test]
-fn spi_error_surfaces_as_bus_error() {
+fn spi_error_is_bus_error() {
     let dev: SharedDev = shared();
     let mut s = FakeSpi::new(dev, 0);
     s.never_ready = true;
@@ -129,7 +129,7 @@ impl SpiModel for Rec {
 }
 
 #[test]
-fn spi_splits_at_64_bytes_and_keeps_the_fifo_address() {
+fn spi_splits_at_64_bytes() {
     let mut t = SpiTis::new(on_bus(Rec::default()));
     let data: Vec<u8> = (0..130).map(|i| i as u8).collect();
     t.write(0, REG_DATA_FIFO, &data).unwrap();
@@ -151,7 +151,7 @@ fn spi_splits_at_64_bytes_and_keeps_the_fifo_address() {
 }
 
 #[test]
-fn spi_refuses_a_locality_above_four() {
+fn spi_refuses_locality_above_four() {
     let mut t = SpiTis::new(on_bus(Rec::default()));
     let mut b = [0u8; 1];
     assert_eq!(t.read(5, 0, &mut b), Err(BusError));
@@ -198,7 +198,7 @@ impl Spi for Nak {
 /// (the header, the wait state, the data), never a register value, and the
 /// chip select is given back.
 #[test]
-fn spi_a_refused_exchange_is_a_bus_error_and_cs_is_released() {
+fn spi_refused_exchange_releases_cs() {
     for ok in 0..2 {
         let mut t = SpiTis::new(SpiDirect(Nak { ok, refuse_hold: false, clocked: 0, holds: Vec::new() }));
         let mut b = [0u8; 4];
@@ -212,7 +212,7 @@ fn spi_a_refused_exchange_is_a_bus_error_and_cs_is_released() {
 /// A controller that will not hold the chip select would tear every
 /// transaction: nothing is clocked.
 #[test]
-fn spi_a_refused_hold_clocks_nothing() {
+fn spi_refused_hold_clocks_nothing() {
     let mut t = SpiTis::new(SpiDirect(Nak { ok: 100, refuse_hold: true, clocked: 0, holds: Vec::new() }));
     let mut b = [0u8; 1];
     assert_eq!(t.read(0, 0, &mut b), Err(BusError));
@@ -223,7 +223,7 @@ fn spi_a_refused_hold_clocks_nothing() {
 /// A transfer longer than the interface carries is several calls under one
 /// hold.
 #[test]
-fn spi_a_long_transaction_is_several_calls_under_one_hold() {
+fn spi_long_transaction_one_hold() {
     let mut t = SpiTis::new(SpiDirect(Nak { ok: 100, refuse_hold: false, clocked: 0, holds: Vec::new() }));
     let mut b = [0u8; 64];
     t.read(0, REG_DATA_FIFO, &mut b).unwrap();

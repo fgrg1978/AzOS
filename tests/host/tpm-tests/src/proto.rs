@@ -40,7 +40,7 @@ fn locality_above_four_is_refused() {
 }
 
 #[test]
-fn startup_transcript_all_transports_all_bursts() {
+fn startup_all_transports_bursts() {
     for k in ALL {
         for burst in [1u16, 2, 3, 5, 8, 64, 4095] {
             let (mut t, r) = rig(k, 0);
@@ -70,7 +70,7 @@ fn works_in_another_locality() {
 }
 
 #[test]
-fn locality_is_released_after_success_and_after_failure() {
+fn locality_released_either_way() {
     for k in ALL {
         let (mut t, r) = rig(k, 0);
         r.dev.borrow_mut().expect(STARTUP, STARTUP_OK);
@@ -97,7 +97,7 @@ fn locality_never_granted_times_out() {
 }
 
 #[test]
-fn data_avail_timeout_aborts_and_follows_the_duration_class() {
+fn data_avail_timeout_by_duration() {
     let (mut t, r) = rig(Kind::Direct, 0);
     {
         let mut d = r.dev.borrow_mut();
@@ -113,7 +113,7 @@ fn data_avail_timeout_aborts_and_follows_the_duration_class() {
 }
 
 #[test]
-fn zero_burst_is_waited_out_then_times_out() {
+fn zero_burst_waits_then_expires() {
     let (mut t, r) = rig(Kind::Direct, 0);
     {
         let mut d = r.dev.borrow_mut();
@@ -128,7 +128,7 @@ fn zero_burst_is_waited_out_then_times_out() {
 }
 
 #[test]
-fn burstcount_is_honoured_on_the_command_path() {
+fn burstcount_honoured_on_command() {
     // burst 3 against a 12-byte command: a driver that pushes everything at
     // once overruns the TPM's FIFO, which the device logs.
     let (mut t, r) = rig(Kind::Direct, 0);
@@ -142,7 +142,7 @@ fn burstcount_is_honoured_on_the_command_path() {
 }
 
 #[test]
-fn expect_cleared_early_is_an_error() {
+fn expect_cleared_early_errors() {
     let (mut t, r) = rig(Kind::Direct, 0);
     {
         let mut d = r.dev.borrow_mut();
@@ -154,7 +154,7 @@ fn expect_cleared_early_is_an_error() {
 }
 
 #[test]
-fn expect_still_set_after_the_last_byte_is_an_error() {
+fn expect_set_past_last_byte() {
     let (mut t, r) = rig(Kind::Direct, 0);
     {
         let mut d = r.dev.borrow_mut();
@@ -189,7 +189,7 @@ fn response_size_is_bounded() {
 }
 
 #[test]
-fn oversized_response_leaves_the_device_aborted_and_released() {
+fn oversized_response_aborts_releases() {
     let (mut t, r) = rig(Kind::Direct, 0);
     {
         let mut d = r.dev.borrow_mut();
@@ -223,7 +223,7 @@ fn trailing_data_is_an_error() {
 }
 
 #[test]
-fn wrong_tag_and_tpm_error_codes() {
+fn wrong_tag_and_error_codes() {
     // Success with the sessions tag where none was asked.
     assert_eq!(rsp_case("80 02 00 00 00 0A 00 00 00 00", 8), Err(Error::Malformed));
     // A TPM error is reported with its code.
@@ -233,7 +233,7 @@ fn wrong_tag_and_tpm_error_codes() {
 }
 
 #[test]
-fn bad_commands_are_refused_before_the_bus() {
+fn bad_commands_refused_before_bus() {
     let (mut t, r) = rig(Kind::Direct, 0);
     let mut rsp = [0u8; 64];
     use azos_tpm::tis::Duration;
@@ -247,7 +247,7 @@ fn bad_commands_are_refused_before_the_bus() {
 }
 
 #[test]
-fn small_response_buffer_is_refused_not_overrun() {
+fn small_response_buffer_refused() {
     let (mut t, r) = rig(Kind::Direct, 0);
     r.dev.borrow_mut().expect(STARTUP, STARTUP_OK);
     use azos_tpm::tis::Duration;

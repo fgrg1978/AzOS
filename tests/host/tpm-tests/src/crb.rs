@@ -301,7 +301,7 @@ const STARTUP_OK: &str = "80 01 00 00 00 0A 00 00 00 00";
 /// The QEMU layout: locality registers at the page, identity from INTF_ID
 /// (IBM 0x1014, device 1), the locality given back.
 #[test]
-fn probe_reads_intf_id_and_gives_the_locality_back() {
+fn probe_reads_intf_id_releases() {
     let (mut t, d, _) = crb_rig(StartMethod::Crb);
     let i = t.probe().unwrap();
     assert_eq!((i.vid, i.did, i.rid), (0x1014, 0x0001, 0));
@@ -312,7 +312,7 @@ fn probe_reads_intf_id_and_gives_the_locality_back() {
 /// Nothing at the window, a window whose interface is not a CRB (a FIFO),
 /// a TPM in its fatal state: no TPM.
 #[test]
-fn probe_refuses_absent_fifo_and_fatal() {
+fn probe_refuses_absent_and_fatal() {
     let d = Rc::new(RefCell::new(CrbDev::new(StartMethod::Crb)));
     d.borrow_mut().present = false;
     assert_eq!(read_buffers(&mut CrbMmio(d), BASE + 0x40), Err(Error::NoDevice), "all ones");
@@ -328,7 +328,7 @@ fn probe_refuses_absent_fifo_and_fatal() {
 /// **Canary** `canary-crb-start`: START is never written, the command times
 /// out on `Wait::Start`.
 #[test]
-fn a_command_over_crb_method_7() {
+fn command_over_crb_method_7() {
     let (mut t, d, _) = crb_rig(StartMethod::Crb);
     d.borrow_mut().expect(STARTUP, STARTUP_OK);
     t.startup(StartupType::Clear).unwrap();
@@ -383,7 +383,7 @@ fn method_8_without_locality_registers() {
 /// one): bounded by the duration class, CANCEL written, locality given back,
 /// and the next command still goes (CANCEL cleared first).
 #[test]
-fn a_start_that_never_falls_times_out_and_cancels() {
+fn stuck_start_times_out_cancels() {
     let (mut t, d, clock) = crb_rig(StartMethod::Crb);
     d.borrow_mut().never_completes = true;
     d.borrow_mut().expect(STARTUP, STARTUP_OK);
@@ -403,7 +403,7 @@ fn a_start_that_never_falls_times_out_and_cancels() {
 /// before a byte past the header is read.
 /// **Canary** `canary-rspsize`: the driver reads past the buffer.
 #[test]
-fn a_response_larger_than_its_buffer_is_refused() {
+fn oversized_crb_response_refused() {
     let (mut t, d, _) = crb_rig_with(StartMethod::Crb, |d| {
         d.cmd_size = 0x40;
         d.rsp_size = 0x40;
@@ -419,7 +419,7 @@ fn a_response_larger_than_its_buffer_is_refused() {
 
 /// A command larger than the command buffer is refused before a byte goes.
 #[test]
-fn a_command_larger_than_its_buffer_is_refused() {
+fn oversized_crb_command_refused() {
     let (mut t, d, _) = crb_rig_with(StartMethod::Crb, |d| {
         d.cmd_size = 0x10;
         d.rsp_size = 0x10;
@@ -434,7 +434,7 @@ fn a_command_larger_than_its_buffer_is_refused() {
 
 /// The buffers the control area names are checked before anything maps them.
 #[test]
-fn read_buffers_checks_what_the_control_area_says() {
+fn read_buffers_checks_control_area() {
     let read = |f: &dyn Fn(&mut CrbDev)| {
         let d = Rc::new(RefCell::new(CrbDev::new(StartMethod::Crb)));
         f(&mut d.borrow_mut());
@@ -455,7 +455,7 @@ fn read_buffers_checks_what_the_control_area_says() {
 }
 
 #[test]
-fn head_is_0x40_below_a_method_7_control_area_at_page_offset_0x40() {
+fn head_0x40_below_method7_area() {
     assert_eq!(head_for(0xFED4_0040, StartMethod::Crb), Some(0xFED4_0000));
     assert_eq!(head_for(0xFED4_0080, StartMethod::Crb), None, "not the PTP layout");
     assert_eq!(head_for(0xFED4_0040, StartMethod::Acpi), None, "methods 2 and 8 go without");

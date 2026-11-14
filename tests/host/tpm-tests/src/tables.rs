@@ -58,7 +58,7 @@ fn tpm2_table_rejects_bad_tables() {
 }
 
 #[test]
-fn reader_never_reads_past_the_end() {
+fn reader_stops_at_the_end() {
     let mut r = Reader::new(&[1, 2, 3]);
     assert_eq!(r.u32(), Err(Error::Malformed));
     assert_eq!(r.u16(), Ok(0x0102));
@@ -70,7 +70,7 @@ fn reader_never_reads_past_the_end() {
 }
 
 #[test]
-fn cmd_builder_patches_size_and_reports_overflow() {
+fn cmd_builder_patches_size_overflow() {
     let mut c = Cmd::new(ST_NO_SESSIONS, 0x144);
     c.u16(0);
     let c = c.finish().unwrap();

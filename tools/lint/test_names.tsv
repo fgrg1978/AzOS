@@ -676,13 +676,6 @@ tests/host/topology-tests/src/subtree_policy.rs	2
 tests/host/topology-tests/src/topo_rows.rs	70
 tests/host/topology-tests/src/topo_rows_c.rs	20
 tests/host/topology-tests/src/usb_volume_grant.rs	2
-tests/host/tpm-tests/src/adapters.rs	11
-tests/host/tpm-tests/src/banks.rs	3
-tests/host/tpm-tests/src/cmds.rs	20
-tests/host/tpm-tests/src/crb.rs	8
-tests/host/tpm-tests/src/proto.rs	11
-tests/host/tpm-tests/src/tables.rs	2
-tests/host/tpm-tests/src/wire.rs	8
 tests/host/trace-tests/src/prof.rs	24
 tests/host/trap-tests/src/case_tests.rs	6
 tests/host/trap-tests/src/crashdump_tests.rs	4

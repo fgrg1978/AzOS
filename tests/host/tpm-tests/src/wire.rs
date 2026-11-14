@@ -103,7 +103,7 @@ fn nv_define_floor() -> String {
 }
 
 #[test]
-fn nv_command_builders_agree_with_the_driver() {
+fn nv_builders_agree_with_driver() {
     // The builders above are the transcript's only hand-made bytes: pin them to
     // the driver's own encoding with the shortest case, so a typo here cannot
     // make a floor test pass for the wrong reason.
@@ -118,7 +118,7 @@ fn nv_command_builders_agree_with_the_driver() {
 }
 
 #[test]
-fn boot_session_entropy_pcr_extends_and_floor_in_order() {
+fn boot_session_steps_in_order() {
     let seed = seed_bytes();
     let digests = stage_digests();
     for k in ALL {
@@ -151,7 +151,7 @@ fn boot_session_entropy_pcr_extends_and_floor_in_order() {
 }
 
 #[test]
-fn entropy_draw_credits_the_pool_only_when_it_completes() {
+fn entropy_credited_only_when_complete() {
     let seed = seed_bytes();
     // Credited: the 48 bytes are a full seed.
     let (mut t, r) = rig(Kind::Mmio, 0);
@@ -183,7 +183,7 @@ fn entropy_draw_credits_the_pool_only_when_it_completes() {
 }
 
 #[test]
-fn a_failed_extend_costs_its_stage_and_the_session_goes_on() {
+fn failed_extend_session_goes_on() {
     let digests = stage_digests();
     for k in ALL {
         let (mut t, r) = rig(k, 0);
@@ -233,7 +233,7 @@ fn clean() {
 /// a consumer may trust: an older signed blob would pass a floor that stays at
 /// its provisioned value. With the slots it is the lifted floor.
 #[test]
-fn a_backend_floor_without_slots_is_not_trusted() {
+fn slotless_backend_floor_untrusted() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for k in ALL {
         let (t, r) = rig(k, 0);
@@ -247,7 +247,7 @@ fn a_backend_floor_without_slots_is_not_trusted() {
 }
 
 #[test]
-fn ota_floor_is_raised_only_upward_through_the_backend() {
+fn ota_floor_only_raised_upward() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for k in ALL {
         let (t, r) = rig(k, 0);
@@ -289,7 +289,7 @@ fn ota_floor_is_raised_only_upward_through_the_backend() {
 }
 
 #[test]
-fn ota_floor_failed_raise_is_counted_and_retried_while_the_volume_holds() {
+fn ota_floor_failed_raise_retried() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (t, r) = rig(Kind::Spi(3), 0);
     RIG.with(|c| *c.borrow_mut() = Some((t, r)));
@@ -415,7 +415,7 @@ fn find(blob: &[u8]) -> Option<azos_dtb::DtSpiSlave> {
 }
 
 #[test]
-fn device_tree_tpm_node_gives_the_chip_select_and_the_clock() {
+fn dt_node_cs_and_clock() {
     let blob = tree(None, |f| tpm_node(f, "tpm@1", None, Some(1), Some(10_000_000)));
     assert_eq!(find(&blob), Some(azos_dtb::DtSpiSlave { cs: 1, max_hz: 10_000_000 }));
     // No clock in the node: 0, the caller keeps the controller's.

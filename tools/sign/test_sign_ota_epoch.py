@@ -9,7 +9,7 @@ With OTA_FLOOR_TPM_NV the floor is a 64-bit field (FLOOR_MAX in
 crates/drivers/tpm/src/tpm.rs), so a device cannot confirm epoch FLOOR_MAX + 1.
 `sign_ota.py bundle` refuses it at signing; with the BOOTMETA floor it signs.
 The limit is read from the driver: the test takes it from there too, and the
-kernel side of the same refusal is `floor_raise_from_unwritten_index_and_above_the_field`
+kernel side of the same refusal is `floor_raise_unwritten_and_overflow`
 (tpm-tests) and `a_failed_raise_leaves_the_floor_where_it_was_...` (ota-tests).
 
 --canary runs the cases on a copy of the tool without the refusal: the case
