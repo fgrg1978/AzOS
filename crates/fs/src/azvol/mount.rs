@@ -629,12 +629,12 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
     }
 
     /// Mounted when built ([`AzvolFs::new`] takes a mounted volume).
-    fn mount(&self) -> Result<(), ()> {
+    fn mount(&self) -> Result<(), FsErr> {
         Ok(())
     }
 
-    fn sync(&self) -> Result<(), ()> {
-        self.commit().map_err(|_| ())
+    fn sync(&self) -> Result<(), FsErr> {
+        self.commit().map_err(|_| FsErr::Io)
     }
 
     fn key_for(&self, name: &[u8]) -> Option<InodeKey> {
@@ -646,21 +646,21 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         Some(InodeKey { bytes })
     }
 
-    fn stat(&self, key: &InodeKey) -> Option<FileStat> {
+    fn stat(&self, key: &InodeKey) -> Result<FileStat, FsErr> {
         self.look(|v| {
             let ino = v.lookup_path(key_path(key))?;
             v.stat(ino)
         })
-        .ok()
         .map(|st| file_stat(&st))
+        .map_err(|_| FsErr::NotFound)
     }
 
-    fn read_all(&self, key: &InodeKey, st: &FileStat, dst: &mut [u8]) -> usize {
+    fn read_all(&self, key: &InodeKey, st: &FileStat, dst: &mut [u8]) -> Result<usize, FsErr> {
         let n = (st.size as usize).min(dst.len());
         self.read_at(key, 0, &mut dst[..n])
     }
 
-    fn write_all(&self, key: &InodeKey, src: &[u8]) -> Result<(), ()> {
+    fn write_all(&self, key: &InodeKey, src: &[u8]) -> Result<(), FsErr> {
         let p = key_path(key);
         let (parent, name) = split(p);
         self.change(|v| {
@@ -676,10 +676,10 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
             }
             Ok(())
         })
-        .map_err(|_| ())
+        .map_err(|_| FsErr::Io)
     }
 
-    fn unlink(&self, key: &InodeKey) -> Result<(), ()> {
+    fn unlink(&self, key: &InodeKey) -> Result<(), FsErr> {
         let (parent, name) = split(key_path(key));
         self.change(|v| {
             let dir = v.lookup_path(parent)?;
@@ -688,23 +688,23 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
             }
             v.unlink(dir, name)
         })
-        .map_err(|_| ())
+        .map_err(|_| FsErr::Io)
     }
 
-    fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> usize {
+    fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
         self.look(|v| {
             let ino = v.lookup_path(key_path(key))?;
             v.read(ino, offset, dst)
         })
-        .unwrap_or(0)
+        .or(Ok(0))
     }
 
-    fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, ()> {
+    fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr> {
         self.change(|v| {
             let ino = v.lookup_path(key_path(key))?;
             v.write(ino, offset, src)
         })
-        .map_err(|_| ())
+        .map_err(|_| FsErr::Io)
     }
 
     fn streaming(&self) -> bool {

@@ -34,7 +34,7 @@ const _: () = assert!(INODE_KEY_LEN == PAGE_KEY_LEN);
 
 impl PageBacking for FsPageBacking {
     fn read_page(&self, key: &PageKey, off: u64, dst: &mut [u8]) -> Result<usize, PageIoError> {
-        Ok(self.0.read_at(&InodeKey { bytes: key.0 }, off, dst))
+        self.0.read_at(&InodeKey { bytes: key.0 }, off, dst).map_err(|_| PageIoError::Io)
     }
 
     fn write_page(&self, key: &PageKey, off: u64, src: &[u8]) -> Result<(), PageIoError> {
@@ -57,7 +57,7 @@ impl PageBacking for FsPageBacking {
     }
 
     fn gone(&self, key: &PageKey) -> bool {
-        self.0.keys_follow_file() && self.0.stat(&InodeKey { bytes: key.0 }).is_none()
+        self.0.keys_follow_file() && self.0.stat(&InodeKey { bytes: key.0 }).is_err()
     }
 }
 

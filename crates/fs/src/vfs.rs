@@ -356,10 +356,10 @@ pub trait FileSystem: Sync {
     /// and calling it here as well would mount twice. It is part of the trait
     /// because a mount is one of the eight things a filesystem does; folding
     /// the kernel's two calls into one is a separate change.
-    fn mount(&self) -> Result<(), ()>;
+    fn mount(&self) -> Result<(), FsErr>;
 
     /// Flush anything this backend is holding back.
-    fn sync(&self) -> Result<(), ()>;
+    fn sync(&self) -> Result<(), FsErr>;
 
     /// Turn a path relative to the mount point into this backend's own name
     /// for it, or `None` if the backend cannot name that file at all.
@@ -390,15 +390,10 @@ pub trait FileSystem: Sync {
         self.key_for(name)
     }
 
-    /// Size and locator for an existing file, or `None` if it does not exist.
-    fn stat(&self, key: &InodeKey) -> Option<FileStat>;
-
-    /// [`FileSystem::stat`] with the reason it failed: a backend that follows
-    /// links itself says `Denied` for one that leaves the directory the key
-    /// is rooted at.
-    fn stat_checked(&self, key: &InodeKey) -> Result<FileStat, FsErr> {
-        self.stat(key).ok_or(FsErr::NotFound)
-    }
+    /// Size and locator for an existing file: `NotFound` if it does not
+    /// exist, and a backend that follows links itself says `Denied` for one
+    /// that leaves the directory the key is rooted at.
+    fn stat(&self, key: &InodeKey) -> Result<FileStat, FsErr>;
 
     /// Read the whole file named by `key` and described by `st` into `dst`;
     /// returns bytes copied.
@@ -407,16 +402,18 @@ pub trait FileSystem: Sync {
     /// the cookie `stat` produced (so the open costs one directory scan, as it
     /// did before this trait existed), while a backend that only knows names
     /// uses the key.
-    fn read_all(&self, key: &InodeKey, st: &FileStat, dst: &mut [u8]) -> usize;
+    fn read_all(&self, key: &InodeKey, st: &FileStat, dst: &mut [u8]) -> Result<usize, FsErr>;
 
     /// Replace the whole file named by `key` with `src`.
-    fn write_all(&self, key: &InodeKey, src: &[u8]) -> Result<(), ()>;
+    fn write_all(&self, key: &InodeKey, src: &[u8]) -> Result<(), FsErr>;
 
     /// Remove the file named by `key`.
-    fn unlink(&self, key: &InodeKey) -> Result<(), ()>;
+    fn unlink(&self, key: &InodeKey) -> Result<(), FsErr>;
 
     /// Read up to `dst.len()` bytes starting `offset` bytes into the file
-    /// named by `key`. Returns bytes actually copied (0 at or past EOF).
+    /// named by `key`. Returns bytes actually copied (0 at or past EOF); `Err`
+    /// for a read that failed part way through a file (one served from ring
+    /// 3), never the end of the file.
     ///
     /// The streaming half [`read_all`] could not be. `read_all`'s whole-file
     /// contract is what forced `vfs.rs`'s FAT32 proxy (`try_backend_open`) to
@@ -425,22 +422,13 @@ pub trait FileSystem: Sync {
     /// append reads 64 KiB, allocates up to 128 clusters, writes 64 KiB,
     /// frees 128 — for one append. A caller ported to `read_at` /
     /// `write_at` pays for the bytes it touches, not the whole file.
-    fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> usize;
-
-    /// [`read_at`](Self::read_at) for a backend whose read can fail part way
-    /// through a file (one served from ring 3): `Err` is an I/O error the
-    /// client is told (`-1`, Io), never the end of the file. The default
-    /// cannot fail.
-    fn read_at_checked(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
-        Ok(self.read_at(key, offset, dst))
-    }
+    fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr>;
 
     /// Write `src` at `offset` bytes into the file named by `key`, growing
     /// it if `offset + src.len()` exceeds the current size. Returns bytes
-    /// written. `Err(())` for a backend that cannot write at all, or on an
-    /// underlying I/O failure — never for "unsupported", since
-    /// every mounted backend implements this.
-    fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, ()>;
+    /// written. `Err` for a backend that cannot write at all, or on an
+    /// underlying I/O failure.
+    fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr>;
 
     // ── The operations a general filesystem needs ────────────
     //
@@ -508,14 +496,14 @@ pub trait FileSystem: Sync {
 
     /// What an open needs from [`stat`](Self::stat) — size, directory or not,
     /// cookie — and nothing else. Defaults to `stat`.
-    fn stat_brief(&self, key: &InodeKey) -> Option<(u64, bool, u32)> {
+    fn stat_brief(&self, key: &InodeKey) -> Result<(u64, bool, u32), FsErr> {
         self.stat(key).map(|st| (st.size, st.is_dir, st.cookie))
     }
 
     /// Read up to `dst.len()` bytes at `offset` of the file `key` names,
     /// opened with handle `handle` and size `size`. Bytes copied, 0 at EOF.
     /// The default ignores the handle: [`read_at`](Self::read_at).
-    fn read_at_handle(&self, key: &InodeKey, _handle: u64, _size: u64, offset: u64, dst: &mut [u8]) -> usize {
+    fn read_at_handle(&self, key: &InodeKey, _handle: u64, _size: u64, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
         self.read_at(key, offset, dst)
     }
 
@@ -546,7 +534,7 @@ pub trait FileSystem: Sync {
     /// Make this file's completed writes durable. Defaults to the whole
     /// volume's `sync`.
     fn fsync(&self, _key: &InodeKey) -> Result<(), FsErr> {
-        self.sync().map_err(|()| FsErr::Io)
+        self.sync()
     }
 
     /// io_ring `OP_FSYNC` without waiting: ask for a flush that makes every
@@ -1215,15 +1203,15 @@ const FS_TYPE_GONE: u32 = u32::MAX;
 
 impl FileSystem for GoneFs {
     fn fs_type(&self) -> u32 { FS_TYPE_GONE }
-    fn mount(&self) -> Result<(), ()> { Err(()) }
-    fn sync(&self) -> Result<(), ()> { Err(()) }
+    fn mount(&self) -> Result<(), FsErr> { Err(FsErr::Io) }
+    fn sync(&self) -> Result<(), FsErr> { Err(FsErr::Io) }
     fn key_for(&self, _name: &[u8]) -> Option<InodeKey> { None }
-    fn stat(&self, _key: &InodeKey) -> Option<FileStat> { None }
-    fn read_all(&self, _key: &InodeKey, _st: &FileStat, _dst: &mut [u8]) -> usize { 0 }
-    fn write_all(&self, _key: &InodeKey, _src: &[u8]) -> Result<(), ()> { Err(()) }
-    fn unlink(&self, _key: &InodeKey) -> Result<(), ()> { Err(()) }
-    fn read_at(&self, _key: &InodeKey, _offset: u64, _dst: &mut [u8]) -> usize { 0 }
-    fn write_at(&self, _key: &InodeKey, _offset: u64, _src: &[u8]) -> Result<usize, ()> { Err(()) }
+    fn stat(&self, _key: &InodeKey) -> Result<FileStat, FsErr> { Err(FsErr::NotFound) }
+    fn read_all(&self, _key: &InodeKey, _st: &FileStat, _dst: &mut [u8]) -> Result<usize, FsErr> { Ok(0) }
+    fn write_all(&self, _key: &InodeKey, _src: &[u8]) -> Result<(), FsErr> { Err(FsErr::Io) }
+    fn unlink(&self, _key: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Io) }
+    fn read_at(&self, _key: &InodeKey, _offset: u64, _dst: &mut [u8]) -> Result<usize, FsErr> { Ok(0) }
+    fn write_at(&self, _key: &InodeKey, _offset: u64, _src: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
 }
 
 /// Is `b` the backend of a retired mount?
@@ -1461,8 +1449,8 @@ fn try_backend_open(path: &[u8], floor: usize) -> u32 {
 
     let t_stat = crate::census::now();
     let st = match backend.stat(&key) {
-        Some(s) => s,
-        None    => return NO_IDX,
+        Ok(s) => s,
+        Err(_) => return NO_IDX,
     };
     let t_alloc = crate::census::now();
     crate::census::add(crate::census::STAT, t_stat, t_alloc);
@@ -1519,7 +1507,7 @@ fn try_backend_open(path: &[u8], floor: usize) -> u32 {
 fn backend_file_exists(path: &[u8], floor: usize) -> bool {
     match backend_for_path(path) {
         Some((backend, sub)) => {
-            backend.key_for_beneath(sub, floor).and_then(|k| backend.stat(&k)).is_some()
+            backend.key_for_beneath(sub, floor).is_some_and(|k| backend.stat(&k).is_ok())
         }
         None => false,
     }
@@ -1537,7 +1525,7 @@ fn backend_file_exists(path: &[u8], floor: usize) -> bool {
 pub fn vfs_file_size(path: &[u8]) -> Option<u64> {
     let (backend, sub) = backend_for_path(path)?;
     let key = backend.key_for(sub)?;
-    backend.stat(&key).map(|st| st.size)
+    backend.stat(&key).ok().map(|st| st.size)
 }
 
 /// Try to create a new empty backend-backed proxy inode for a file under a
@@ -1577,7 +1565,7 @@ fn try_backend_stream_open_at(
         Some(k) => k,
         None => return Some(NO_IDX),
     };
-    let size = match backend.stat(&key) {
+    let size = match backend.stat(&key).ok() {
         Some(st) if st.is_dir && !cfg!(feature = "dir-opens-as-file-canary") => return Some(NO_IDX),
         Some(st) => st.size,
         None => {
@@ -1623,7 +1611,7 @@ fn try_backend_ro_stream_open(backend: &'static dyn FileSystem, sub: &[u8], flag
     let key = backend.key_for_beneath(sub, floor)?;
     let t_stat = crate::census::now();
     crate::census::add(crate::census::KEY, t_k, t_stat);
-    let (size, is_dir, cookie) = backend.stat_brief(&key)?;
+    let (size, is_dir, cookie) = backend.stat_brief(&key).ok()?;
     crate::census::add(crate::census::STAT, t_stat, crate::census::now());
     if is_dir && !cfg!(feature = "dir-opens-as-file-canary") { return None; }
     let handle = backend.read_handle(cookie);
@@ -2246,7 +2234,7 @@ fn vfs_close_inner<const N: usize>(table: &mut FdTableN<N>, fd: i32) -> i32 {
                 // Leave `dirty` set: if another descriptor still references
                 // this inode, its close retries instead of assuming this one
                 // wrote the file.
-                Err(()) => { flush_failed = true; }
+                Err(_) => { flush_failed = true; }
             }
         }
     }
@@ -2297,9 +2285,9 @@ fn vfs_read_inner<const N: usize>(table: &mut FdTableN<N>, fd: i32, buf: *mut u8
         let n = match cache_read(backend, &backing.key, backing.ro_stream.then_some(backing.handle), offset, dst) {
             Some(n) => n,
             None if backing.ro_stream => {
-                backend.read_at_handle(&backing.key, backing.handle, backing.size, offset, dst)
+                backend.read_at_handle(&backing.key, backing.handle, backing.size, offset, dst).unwrap_or(0)
             }
-            None => match backend.read_at_checked(&backing.key, offset, dst) {
+            None => match backend.read_at(&backing.key, offset, dst) {
                 Ok(n) => n,
                 Err(_) => return -1,
             },
@@ -2349,7 +2337,7 @@ fn vfs_write_inner<const N: usize>(table: &mut FdTableN<N>, fd: i32, buf: *const
         let offset = if fd_ent.flags & O_APPEND != 0 {
             // The size the backend reports now, not the cached one: another
             // descriptor may have grown the file.
-            backend.stat(&backing.key).map(|st| st.size).unwrap_or(backing.size)
+            backend.stat(&backing.key).map_or(backing.size, |st| st.size)
         } else {
             table.off(fd)
         };
@@ -2362,7 +2350,7 @@ fn vfs_write_inner<const N: usize>(table: &mut FdTableN<N>, fd: i32, buf: *const
         };
         let n = match wrote {
             Ok(n) => n.min(want),
-            Err(()) => return -1,
+            Err(_) => return -1,
         };
         let end = offset.saturating_add(n as u64);
         table.set_off(fd, end);
@@ -2508,7 +2496,7 @@ pub fn vfs_stat_beneath(root: &[u8], path: &[u8]) -> Result<FileStat, FsErr> {
         return Ok(FileStat::dir(0));
     }
     let key = backend.key_for_beneath(sub, floor_in(root, path, sub)).ok_or(FsErr::NotFound)?;
-    backend.stat_checked(&key)
+    backend.stat(&key)
 }
 
 /// Capacity and free space of the filesystem `path` is on.
@@ -2609,13 +2597,13 @@ pub fn vfs_unlink_beneath(root: &[u8], path: &[u8]) -> Result<(), FsErr> {
     mutate_checks(b, floor_in(root, path, sub), false)?;
     let key = mutate_key(b, sub, floor_in(root, path, sub))?;
     swapfile_guard(b, &key)?;
-    let st = b.stat_checked(&key)?;
+    let st = b.stat(&key)?;
     if st.is_dir { return Err(FsErr::IsDir); }
     delete_ok(b, DeleteOp::Unlink)?;
     // Before and after: a write that raced the first drop would leave
     // dirty pages whose write-back creates the file again.
     forget_name(b, &key);
-    let r = b.unlink(&key).map_err(|()| FsErr::Io);
+    let r = b.unlink(&key);
     forget_name(b, &key);
     r
 }
@@ -2656,7 +2644,7 @@ pub fn vfs_rename_beneath(root: &[u8], from: &[u8], to: &[u8]) -> Result<(), FsE
     let keys = (mutate_key(bf, sf, floor_f).ok(), mutate_key(bf, st, floor_t).ok());
     // A rename onto a name that already holds a file deletes that file.
     if let Some(kt) = &keys.1 {
-        if DELETE_GATE.is_set() && keys.0.as_ref() != Some(kt) && bf.stat(kt).is_some() {
+        if DELETE_GATE.is_set() && keys.0.as_ref() != Some(kt) && bf.stat(kt).is_ok() {
             delete_ok(bf, DeleteOp::Replace)?;
         }
     }
@@ -2709,7 +2697,7 @@ pub fn vfs_replace_file(path: &[u8], data: &[u8]) -> Result<(), FsErr> {
     // The kernel's own root: floor 0 is its authority.
     mutate_checks(b, 0, false)?;
     let key = b.key_for(sub).ok_or(FsErr::Invalid)?;
-    if let Some(st) = b.stat(&key) {
+    if let Ok(st) = b.stat(&key) {
         if st.is_dir { return Err(FsErr::IsDir); }
     }
     // The temp name: `sub`'s directory part + REPLACE_TMP.
@@ -2730,8 +2718,8 @@ pub fn vfs_replace_file(path: &[u8], data: &[u8]) -> Result<(), FsErr> {
     // The live name's cached pages are about to be the old file's: gone with
     // the rename (dropped again after it, for a write that raced this one).
     forget_name(b, &key);
-    if b.stat(&tkey).is_some() {
-        b.unlink(&tkey).map_err(|()| FsErr::Io)?;
+    if b.stat(&tkey).is_ok() {
+        b.unlink(&tkey)?;
     }
     if cfg!(feature = "replace-in-place-canary") {
         // The non-atomic way: truncate the live name, write into it.
@@ -2751,7 +2739,7 @@ pub fn vfs_replace_file(path: &[u8], data: &[u8]) -> Result<(), FsErr> {
             match b.write_at(&tkey, 0, data) {
                 Ok(n) if n == data.len() => {}
                 Ok(_) => return Err(FsErr::NoSpace),
-                Err(()) => return Err(FsErr::Io),
+                Err(e) => return Err(e),
             }
         }
         if !cfg!(feature = "replace-no-fsync-canary") {
@@ -2832,7 +2820,7 @@ fn swapfile_guard_path(b: &'static dyn FileSystem, sub: &[u8], tree: bool) -> Re
 pub fn vfs_swapfile_open(path: &[u8]) -> Result<(), FsErr> {
     let (b, sub) = backend_or_not_found(path)?;
     let key = b.key_for(sub).ok_or(FsErr::Invalid)?;
-    if let Some(st) = b.stat(&key) {
+    if let Ok(st) = b.stat(&key) {
         if st.is_dir { return Err(FsErr::IsDir); }
     }
     {
@@ -2895,7 +2883,7 @@ pub fn vfs_truncate_beneath(root: &[u8], path: &[u8], len: u64) -> Result<(), Fs
     let key = mutate_key(b, sub, floor_in(root, path, sub))?;
     swapfile_guard(b, &key)?;
     // Only a cut below the file's size takes data away.
-    if DELETE_GATE.is_set() && b.stat(&key).is_some_and(|st| len < st.size) {
+    if DELETE_GATE.is_set() && b.stat(&key).is_ok_and(|st| len < st.size) {
         delete_ok(b, DeleteOp::Truncate)?;
     }
     // The truncate reads the file's bytes behind the cache (FAT32 keeps the
@@ -2928,7 +2916,7 @@ pub fn vfs_fsync<const N: usize>(table: &mut FdTableN<N>, fd: i32) -> Result<(),
         } else {
             &[]
         };
-        backend.write_all(&backing.key, slice).map_err(|()| FsErr::Io)?;
+        backend.write_all(&backing.key, slice)?;
         FS.lock().inodes[idx as usize].backing.dirty = false;
     }
     // The cached pages of the file reach the backend, then it is made durable.
@@ -3320,7 +3308,7 @@ fn over_watermark(dirty: usize, cap: usize) -> bool {
 /// Is the file a key of a [`FileSystem::keys_follow_file`] backend named
 /// destroyed? Its dirty pages have nowhere to go.
 fn file_is_gone(b: &'static dyn FileSystem, key: &InodeKey) -> bool {
-    b.keys_follow_file() && b.stat(key).is_none()
+    b.keys_follow_file() && b.stat(key).is_err()
 }
 
 /// Drop the pages of every file of `b` the cache tracks as dirty whose file is
@@ -3502,7 +3490,7 @@ fn cache_read(
     dst: &mut [u8],
 ) -> Option<usize> {
     let h = cached(b)?;
-    let (size, is_dir, cookie) = b.stat_brief(key)?;
+    let (size, is_dir, cookie) = b.stat_brief(key).ok()?;
     if is_dir {
         return None;
     }
@@ -3524,9 +3512,9 @@ fn cache_read(
 
 /// A `write_at` of the file through the cache. `None`: not cached, the caller
 /// does the plain `write_at`.
-fn cache_write(b: &'static dyn FileSystem, key: &InodeKey, offset: u64, src: &[u8]) -> Option<Result<usize, ()>> {
+fn cache_write(b: &'static dyn FileSystem, key: &InodeKey, offset: u64, src: &[u8]) -> Option<Result<usize, FsErr>> {
     let h = cached(b)?;
-    let (size, is_dir, _) = b.stat_brief(key)?;
+    let (size, is_dir, _) = b.stat_brief(key).ok()?;
     if is_dir || src.is_empty() {
         return None;
     }
@@ -3536,7 +3524,7 @@ fn cache_write(b: &'static dyn FileSystem, key: &InodeKey, offset: u64, src: &[u
         // file's dirty pages go first, so the extension and the write-back of
         // the page that holds the old end cannot disagree.
         if page_cache_flush_file(b, key).is_err() {
-            return Some(Err(()));
+            return Some(Err(FsErr::Io));
         }
         return Some(b.write_at(key, offset, src));
     }
@@ -3544,7 +3532,7 @@ fn cache_write(b: &'static dyn FileSystem, key: &InodeKey, offset: u64, src: &[u
         // Declined: the write goes to the backend, so the file's dirty pages
         // go first and the pages the write overlaps are forgotten after.
         if page_cache_flush_file(b, key).is_err() {
-            return Some(Err(()));
+            return Some(Err(FsErr::Io));
         }
         let r = b.write_at(key, offset, src);
         (h.drop)(b, Some(key), offset);
@@ -3556,7 +3544,7 @@ fn cache_write(b: &'static dyn FileSystem, key: &InodeKey, offset: u64, src: &[u
         // No flusher (write-through build) or no slot to track it in: the
         // write is made durable-ish now, as a raw write would have been.
         if page_cache_flush_file(b, key).is_err() {
-            return Some(Err(()));
+            return Some(Err(FsErr::Io));
         }
     } else {
         page_cache_throttle(h, dom, now);

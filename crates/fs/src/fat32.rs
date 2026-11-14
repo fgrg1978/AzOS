@@ -7346,7 +7346,7 @@ impl Fat32Fs {
             match self.write_at(key, at as u64, &zeros[..n]) {
                 Ok(w) if w == n => at += n as u32,
                 Ok(_) => break Err(FsErr::NoSpace),
-                Err(()) => break Err(FsErr::Io),
+                Err(e) => break Err(e),
             }
         };
         if r.is_err() {
@@ -7376,10 +7376,10 @@ impl crate::vfs::FileSystem for Fat32Fs {
     fn follows_links(&self) -> bool { false }
 
     #[inline]
-    fn mount(&self) -> Result<(), ()> { fat32_mount_on(self.vol) }
+    fn mount(&self) -> Result<(), crate::vfs::FsErr> { fat32_mount_on(self.vol).map_err(|()| crate::vfs::FsErr::Io) }
 
     #[inline]
-    fn sync(&self) -> Result<(), ()> { fat32_sync_on(self.vol) }
+    fn sync(&self) -> Result<(), crate::vfs::FsErr> { fat32_sync_on(self.vol).map_err(|()| crate::vfs::FsErr::Io) }
 
     /// A file's fsync is the volume's (`fat32_sync_checked`), so a volume
     /// flush ticket is every descriptor's. Only where the `fs-wb` task serves
@@ -7415,10 +7415,10 @@ impl crate::vfs::FileSystem for Fat32Fs {
     /// file, read-only (`0444` instead of `0644`), and the DOS write, create
     /// and access stamps as Unix seconds (local time, as FAT stores it; 0
     /// for a stamp of 0).
-    fn stat(&self, key: &crate::vfs::InodeKey) -> Option<crate::vfs::FileStat> {
+    fn stat(&self, key: &crate::vfs::InodeKey) -> Result<crate::vfs::FileStat, crate::vfs::FsErr> {
         let v = self.vol;
-        let f = named(v, key)?;
-        let e = lookup_entry(v, f.dir, &f.name).ok()?;
+        let f = named(v, key).ok_or(crate::vfs::FsErr::NotFound)?;
+        let e = lookup_entry(v, f.dir, &f.name).map_err(|_| crate::vfs::FsErr::NotFound)?;
         let is_dir = e.attr & ATTR_DIRECTORY != 0;
         let mut st = if is_dir {
             crate::vfs::FileStat::dir(e.size as u64)
@@ -7430,7 +7430,7 @@ impl crate::vfs::FileSystem for Fat32Fs {
         st.mtime = dos_to_unix(e.wrt_date, e.wrt_time);
         st.ctime = st.mtime;
         st.atime = dos_to_unix(e.acc_date, 0);
-        Some(st)
+        Ok(st)
     }
 
     #[inline]
@@ -7439,30 +7439,30 @@ impl crate::vfs::FileSystem for Fat32Fs {
         _key: &crate::vfs::InodeKey,
         st: &crate::vfs::FileStat,
         dst: &mut [u8],
-    ) -> usize {
+    ) -> Result<usize, crate::vfs::FsErr> {
         let v = self.vol;
         // The cookie is the start cluster `stat` already found. The key is not
         // needed, and using it would cost a second scan of the same directory.
-        fat32_read_chain_on(v, st.cookie, dst)
+        Ok(fat32_read_chain_on(v, st.cookie, dst))
     }
 
     #[inline]
-    fn write_all(&self, key: &crate::vfs::InodeKey, src: &[u8]) -> Result<(), ()> {
+    fn write_all(&self, key: &crate::vfs::InodeKey, src: &[u8]) -> Result<(), crate::vfs::FsErr> {
         let v = self.vol;
-        let f = named(v, key).ok_or(())?;
+        let f = named(v, key).ok_or(crate::vfs::FsErr::Io)?;
         // Queued under write-back: a close is not a durability
         // point; `fsync` (below, `fat32_sync_checked`) is.
-        write_file_queued_at(v, &f, src)
+        write_file_queued_at(v, &f, src).map_err(|()| crate::vfs::FsErr::Io)
     }
 
     /// Deletes the directory entry and then frees the cluster chain, which
     /// is what `Fat32Fs::unlink` does (see its doc for why in that order)
     /// — the same operation, entered with a key instead of a raw filename.
     #[inline]
-    fn unlink(&self, key: &crate::vfs::InodeKey) -> Result<(), ()> {
+    fn unlink(&self, key: &crate::vfs::InodeKey) -> Result<(), crate::vfs::FsErr> {
         let v = self.vol;
-        let f = named(v, key).ok_or(())?;
-        let cluster = unlink_at(v, &f)?;
+        let f = named(v, key).ok_or(crate::vfs::FsErr::Io)?;
+        let cluster = unlink_at(v, &f).map_err(|()| crate::vfs::FsErr::Io)?;
         if cluster >= 2 && !cfg!(feature = "fat-unlink-no-free-canary") { fat32_free_chain_on(v, cluster); }
         Ok(())
     }
@@ -7528,11 +7528,11 @@ impl crate::vfs::FileSystem for Fat32Fs {
 
     /// One root-entry lookup, none of `stat`'s date conversions.
     #[inline]
-    fn stat_brief(&self, key: &crate::vfs::InodeKey) -> Option<(u64, bool, u32)> {
+    fn stat_brief(&self, key: &crate::vfs::InodeKey) -> Result<(u64, bool, u32), crate::vfs::FsErr> {
         let v = self.vol;
-        let f = named(v, key)?;
-        let e = lookup_entry(v, f.dir, &f.name).ok()?;
-        Some((e.size as u64, e.attr & ATTR_DIRECTORY != 0, e.cluster))
+        let f = named(v, key).ok_or(crate::vfs::FsErr::NotFound)?;
+        let e = lookup_entry(v, f.dir, &f.name).map_err(|_| crate::vfs::FsErr::NotFound)?;
+        Ok((e.size as u64, e.attr & ATTR_DIRECTORY != 0, e.cluster))
     }
 
     /// While no write touched the volume since the open, the chain and size
@@ -7547,18 +7547,18 @@ impl crate::vfs::FileSystem for Fat32Fs {
         size: u64,
         offset: u64,
         dst: &mut [u8],
-    ) -> usize {
+    ) -> Result<usize, crate::vfs::FsErr> {
         let v = self.vol;
-        let offset = match u32::try_from(offset) { Ok(o) => o, Err(_) => return 0 };
+        let offset = match u32::try_from(offset) { Ok(o) => o, Err(_) => return Ok(0) };
         let gen = v.write_gen.load(core::sync::atomic::Ordering::Acquire);
         if (handle >> 32) as u32 == gen && size <= u32::MAX as u64 {
-            return fat32_read_range_on(v, handle as u32, size as u32, offset, dst, true);
+            return Ok(fat32_read_range_on(v, handle as u32, size as u32, offset, dst, true));
         }
-        let Some(f) = named(v, key) else { return 0 };
-        match lookup_entry(v, f.dir, &f.name) {
+        let Some(f) = named(v, key) else { return Ok(0) };
+        Ok(match lookup_entry(v, f.dir, &f.name) {
             Ok(e) if e.attr & ATTR_DIRECTORY == 0 => fat32_read_range_on(v, e.cluster, e.size, offset, dst, true),
             _ => 0,
-        }
+        })
     }
 
     /// The page cache's fill (or a read with none): the name is looked up
@@ -7575,17 +7575,17 @@ impl crate::vfs::FileSystem for Fat32Fs {
     /// busy for seconds (the component manager started the console program
     /// behind it).
     #[inline]
-    fn read_at(&self, key: &crate::vfs::InodeKey, offset: u64, dst: &mut [u8]) -> usize {
+    fn read_at(&self, key: &crate::vfs::InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, crate::vfs::FsErr> {
         let v = self.vol;
         // FAT32 files end below 4 GiB; an offset past that is past EOF.
-        let offset = match u32::try_from(offset) { Ok(o) => o, Err(_) => return 0 };
-        let Some(f) = named(v, key) else { return 0 };
-        match lookup_entry(v, f.dir, &f.name) {
+        let offset = match u32::try_from(offset) { Ok(o) => o, Err(_) => return Ok(0) };
+        let Some(f) = named(v, key) else { return Ok(0) };
+        Ok(match lookup_entry(v, f.dir, &f.name) {
             Ok(e) if e.attr & ATTR_DIRECTORY == 0 => {
                 fat32_read_range_on(v, e.cluster, e.size, offset, dst, !crate::vfs::page_cache_installed())
             }
             _ => 0,
-        }
+        })
     }
 
     /// Streams through the same file-level API: `fat32_write` does a
@@ -7594,17 +7594,17 @@ impl crate::vfs::FileSystem for Fat32Fs {
     /// whole-file rewrite. `CREATE` is set so a first `write_at` on a file
     /// that exists only as an `InodeKey` (no dirent yet) still lands.
     #[inline]
-    fn write_at(&self, key: &crate::vfs::InodeKey, offset: u64, src: &[u8]) -> Result<usize, ()> {
+    fn write_at(&self, key: &crate::vfs::InodeKey, offset: u64, src: &[u8]) -> Result<usize, crate::vfs::FsErr> {
         let v = self.vol;
-        let offset = u32::try_from(offset).map_err(|_| ())?;
-        let f = named(v, key).ok_or(())?;
+        let offset = u32::try_from(offset).map_err(|_| crate::vfs::FsErr::Io)?;
+        let f = named(v, key).ok_or(crate::vfs::FsErr::Io)?;
         let t0 = crate::census::now();
         let file = open_at(v, 
             f.dir,
             &f.name,
             open_flags::WRITE | open_flags::CREATE,
             None,
-        ).map_err(|_| ())?;
+        ).map_err(|_| crate::vfs::FsErr::Io)?;
         let t1 = crate::census::now();
         crate::census::add(crate::census::W_LOOKUP, t0, t1);
         let result = match fat32_seek_on(v, file, SeekFrom::Start(offset)) {
@@ -7620,7 +7620,7 @@ impl crate::vfs::FileSystem for Fat32Fs {
         crate::census::add(crate::census::W_ENTRY, t2, crate::census::now());
         match (result, released) {
             (Ok(n), Ok(())) => Ok(n),
-            _ => Err(()),
+            _ => Err(crate::vfs::FsErr::Io),
         }
     }
 

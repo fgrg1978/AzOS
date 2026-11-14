@@ -55,9 +55,9 @@ fn free_clusters() -> u64 {
 }
 
 fn read_all(k: &InodeKey) -> Vec<u8> {
-    let st = fat32::FAT32_FS.stat(k).unwrap();
+    let st = fat32::FAT32_FS.stat(k).ok().unwrap();
     let mut b = vec![0xFFu8; st.size as usize];
-    assert_eq!(fat32::FAT32_FS.read_at(k, 0, &mut b), b.len());
+    assert_eq!(fat32::FAT32_FS.read_at(k, 0, &mut b).unwrap(), b.len());
     b
 }
 

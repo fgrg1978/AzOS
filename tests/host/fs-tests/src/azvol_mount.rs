@@ -285,10 +285,10 @@ fn put(fs: &AzvolFs<Dev>, p: &str, data: &[u8]) {
 
 fn get<D: BlockDev + Send>(fs: &AzvolFs<D>, p: &str) -> Option<Vec<u8>> {
     let k = fs.key_for(p.as_bytes())?;
-    let st = fs.stat(&k)?;
+    let st = fs.stat(&k).ok()?;
     assert!(!st.is_dir, "{p} is a directory");
     let mut b = vec![0u8; st.size as usize];
-    assert_eq!(fs.read_at(&k, 0, &mut b), b.len());
+    assert_eq!(fs.read_at(&k, 0, &mut b).unwrap(), b.len());
     Some(b)
 }
 
@@ -704,14 +704,14 @@ fn a_read_only_row_refuses_every_change_and_writes_nothing() {
     dev2.clear_log();
     let k = key(ro, "keep");
     assert_eq!(get(ro, "keep").as_deref(), Some(&b"data"[..]), "reads work");
-    assert_eq!(ro.write_at(&k, 0, b"X"), Err(()));
+    assert_eq!(ro.write_at(&k, 0, b"X"), Err(FsErr::Io));
     assert_eq!(ro.truncate(&k, 0), Err(FsErr::ReadOnly));
     assert_eq!(ro.create(&key(ro, "new")), Err(FsErr::ReadOnly));
     assert_eq!(ro.mkdir(b"d"), Err(FsErr::ReadOnly));
     assert_eq!(ro.rmdir(b"d"), Err(FsErr::ReadOnly));
     assert_eq!(ro.rename(b"keep", b"moved"), Err(FsErr::ReadOnly));
-    assert_eq!(ro.unlink(&k), Err(()));
-    assert_eq!(ro.write_all(&k, b"zz"), Err(()));
+    assert_eq!(ro.unlink(&k), Err(FsErr::Io));
+    assert_eq!(ro.write_all(&k, b"zz"), Err(FsErr::Io));
     // fsync/sync of a volume that cannot change are no-ops, not errors.
     assert_eq!(ro.fsync(&k), Ok(()));
     assert!(dev2.log().is_empty(), "a read-only mount wrote to the device: {} ops", dev2.log().len());
@@ -740,13 +740,13 @@ fn the_open_transaction_belongs_to_the_task_that_wrote_it_and_only_its_commit_co
     // Busy, reads see the open transaction.
     as_task(2);
     assert_eq!(fs.create(&key(fs, "intruder")), Err(FsErr::Busy));
-    assert_eq!(fs.write_at(&k, 0, b"?"), Err(()));
-    assert_eq!(fs.write_all(&k, b"?"), Err(()));
-    assert_eq!(fs.unlink(&k), Err(()));
+    assert_eq!(fs.write_at(&k, 0, b"?"), Err(FsErr::Io));
+    assert_eq!(fs.write_all(&k, b"?"), Err(FsErr::Io));
+    assert_eq!(fs.unlink(&k), Err(FsErr::Io));
     assert_eq!(fs.truncate(&k, 0), Err(FsErr::Busy));
     assert_eq!(fs.mkdir(b"dd"), Err(FsErr::Busy));
     assert_eq!(fs.rename(b"g1", b"g3"), Err(FsErr::Busy));
-    assert_eq!(fs.sync(), Err(()), "a commit by another task would make half of the transaction durable");
+    assert_eq!(fs.sync(), Err(FsErr::Io), "a commit by another task would make half of the transaction durable");
     assert_eq!(fs.fsync(&k), Err(FsErr::Busy));
     assert_eq!(get(fs, "g1").as_deref(), Some(&b"one"[..]));
     assert_eq!(get(fs, "intruder"), None);
@@ -834,14 +834,14 @@ fn a_package_and_its_journal_record_stay_atomic_whatever_other_tasks_commit() {
         fs.write_at(&k, (i * 10_000) as u64, piece).unwrap();
         as_task(2);
         assert_eq!(fs.fsync(&key(fs, "journal")), Err(FsErr::Busy));
-        assert_eq!(fs.sync(), Err(()));
-        assert_eq!(fs.write_at(&key(fs, "journal"), 0, b"forged"), Err(()));
+        assert_eq!(fs.sync(), Err(FsErr::Io));
+        assert_eq!(fs.write_at(&key(fs, "journal"), 0, b"forged"), Err(FsErr::Io));
         assert_eq!(fs.rename(b"stage", b"stolen"), Err(FsErr::Busy));
         assert_eq!(dump_image(dev.image()), before, "the intruder made part of the install durable");
     }
     as_task(1);
     let j = key(fs, "journal");
-    let end = fs.read_at(&j, 0, &mut [0u8; 64]) as u64;
+    let end = fs.read_at(&j, 0, &mut [0u8; 64]).unwrap() as u64;
     fs.write_at(&j, end, b"record 1\n").unwrap();
     fs.fsync(&j).unwrap();
     let after = dump_image(dev.image());
@@ -1052,9 +1052,9 @@ impl Fixture {
 /// or its read comes up short.
 fn read_whole<D: BlockDev + Send>(fs: &AzvolFs<D>, p: &str) -> Option<Vec<u8>> {
     let k = fs.key_for(p.as_bytes())?;
-    let st = fs.stat(&k)?;
+    let st = fs.stat(&k).ok()?;
     let mut b = vec![0u8; st.size as usize];
-    (fs.read_at(&k, 0, &mut b) == b.len()).then_some(b)
+    (fs.read_at(&k, 0, &mut b).unwrap() == b.len()).then_some(b)
 }
 
 #[test]
@@ -1069,7 +1069,7 @@ fn a_volume_opens_through_its_tree_and_reads_what_was_put_in_and_writes_nothing(
     }
     assert_eq!(fs.statfs().unwrap().blocks, VN, "the engine sees the volume, not the tree");
     let k = key(&fs, "small");
-    assert_eq!(fs.write_at(&k, 0, b"X"), Err(()));
+    assert_eq!(fs.write_at(&k, 0, b"X"), Err(FsErr::Io));
     assert_eq!(fs.mkdir(b"x"), Err(FsErr::ReadOnly));
     assert_eq!(fs.fsync(&k), Ok(()));
     assert_eq!(fs.sync(), Ok(()));
@@ -1121,19 +1121,19 @@ fn a_flipped_data_block_fails_the_reads_that_include_it_and_only_those() {
     let k = key(&fs, "big");
     // the blocks either side of it read
     let mut head = vec![0xAAu8; 200 * BLOCK_SIZE];
-    assert_eq!(fs.read_at(&k, 0, &mut head), head.len());
+    assert_eq!(fs.read_at(&k, 0, &mut head).unwrap(), head.len());
     assert!(head == big[..200 * BLOCK_SIZE]);
     let mut tail = vec![0xAAu8; 199 * BLOCK_SIZE];
-    assert_eq!(fs.read_at(&k, 201 * BLOCK_SIZE as u64, &mut tail), tail.len());
+    assert_eq!(fs.read_at(&k, 201 * BLOCK_SIZE as u64, &mut tail).unwrap(), tail.len());
     assert!(tail == big[201 * BLOCK_SIZE..]);
     assert!(env.records().is_empty());
     // a read that includes it is refused, whole, and none of its bytes come back
     let mut all = vec![0xAAu8; big.len()];
-    assert_eq!(fs.read_at(&k, 0, &mut all), 0);
+    assert_eq!(fs.read_at(&k, 0, &mut all).unwrap(), 0);
     assert!(!all.windows(64).any(|w| w == &bad_head[..]), "the changed block was returned");
     assert!(!all.windows(64).any(|w| w == &big[200 * BLOCK_SIZE..][..64]), "the original block came from nowhere");
     assert_eq!(env.records(), vec![Tamper { block: at, what: Fail::Data, count: 1 }]);
-    assert_eq!(fs.read_at(&k, 0, &mut all), 0, "a bad block is not trusted the second time");
+    assert_eq!(fs.read_at(&k, 0, &mut all).unwrap(), 0, "a bad block is not trusted the second time");
     assert_eq!(env.records()[1].count, 2);
     // the rest of the volume is as good as before
     assert_eq!(read_whole(&fs, "small").as_deref(), Some(fx.data("small")));
@@ -1156,10 +1156,10 @@ fn a_flipped_hash_block_fails_what_it_covers_and_says_which_level() {
     assert!(env.records().is_empty(), "precondition: the mount did not touch it");
     let k = key(&fs, "big");
     let mut tail = vec![0u8; 2 * BLOCK_SIZE];
-    assert_eq!(fs.read_at(&k, 200 * BLOCK_SIZE as u64, &mut tail), 0);
+    assert_eq!(fs.read_at(&k, 200 * BLOCK_SIZE as u64, &mut tail).unwrap(), 0);
     assert_eq!(env.records(), vec![Tamper { block: leaf, what: Fail::Hash(0), count: 1 }]);
     let mut head = vec![0u8; BLOCK_SIZE];
-    assert_eq!(fs.read_at(&k, 0, &mut head), head.len(), "blocks under other hash blocks still read");
+    assert_eq!(fs.read_at(&k, 0, &mut head).unwrap(), head.len(), "blocks under other hash blocks still read");
     // the top block is read by the first block the mount reads
     dev.flip(leaf, 9);
     dev.flip(s.start[1], 9);

@@ -100,7 +100,7 @@ fn rows(fs: &'static dyn FileSystem, key: &vfs::InodeKey, g: usize, size_of: &dy
     write_back_page(&b, &pk, 2 * g as u64, len as u64, &page).unwrap();
     assert_eq!(size_of(), len as u64, "{g}: a write-back lengthened the file");
     let mut back = vec![0u8; 2 * g + 200];
-    let n = fs.read_at(key, 0, &mut back);
+    let n = fs.read_at(key, 0, &mut back).unwrap();
     assert_eq!(n, len, "{g}");
     assert_eq!(&back[..2 * g], &want[..2 * g], "{g}: the earlier pages are untouched");
     assert_eq!(&back[2 * g..len], &page[..100], "{g}: the valid part went to the file");
@@ -141,7 +141,7 @@ fn a_fat32_file_fills_and_writes_back_by_page_and_does_not_lengthen_the_file() {
         let name83 = *b"PAGES   BIN";
         assert_eq!(crate::root_io::write_file(&name83, &bytes(2 * g + 100)), Ok(()));
         let key = FAT.key_for(b"pages.bin").expect("a legal 8.3 name");
-        rows(&FAT, &key, g, &|| FAT.stat(&key).expect("the file is there").size);
+        rows(&FAT, &key, g, &|| FAT.stat(&key).ok().expect("the file is there").size);
     }
 }
 
@@ -167,15 +167,15 @@ struct HalfWrites;
 
 impl FileSystem for HalfWrites {
     fn fs_type(&self) -> u32 { 0 }
-    fn mount(&self) -> Result<(), ()> { Ok(()) }
-    fn sync(&self) -> Result<(), ()> { Ok(()) }
+    fn mount(&self) -> Result<(), vfs::FsErr> { Ok(()) }
+    fn sync(&self) -> Result<(), vfs::FsErr> { Ok(()) }
     fn key_for(&self, _: &[u8]) -> Option<vfs::InodeKey> { None }
-    fn stat(&self, _: &vfs::InodeKey) -> Option<vfs::FileStat> { None }
-    fn read_all(&self, _: &vfs::InodeKey, _: &vfs::FileStat, _: &mut [u8]) -> usize { 0 }
-    fn write_all(&self, _: &vfs::InodeKey, _: &[u8]) -> Result<(), ()> { Err(()) }
-    fn unlink(&self, _: &vfs::InodeKey) -> Result<(), ()> { Err(()) }
-    fn read_at(&self, _: &vfs::InodeKey, _: u64, _: &mut [u8]) -> usize { 0 }
-    fn write_at(&self, _: &vfs::InodeKey, _: u64, src: &[u8]) -> Result<usize, ()> { Ok(src.len() / 2) }
+    fn stat(&self, _: &vfs::InodeKey) -> Result<vfs::FileStat, vfs::FsErr> { Err(vfs::FsErr::NotFound) }
+    fn read_all(&self, _: &vfs::InodeKey, _: &vfs::FileStat, _: &mut [u8]) -> Result<usize, vfs::FsErr> { Ok(0) }
+    fn write_all(&self, _: &vfs::InodeKey, _: &[u8]) -> Result<(), vfs::FsErr> { Err(vfs::FsErr::Io) }
+    fn unlink(&self, _: &vfs::InodeKey) -> Result<(), vfs::FsErr> { Err(vfs::FsErr::Io) }
+    fn read_at(&self, _: &vfs::InodeKey, _: u64, _: &mut [u8]) -> Result<usize, vfs::FsErr> { Ok(0) }
+    fn write_at(&self, _: &vfs::InodeKey, _: u64, src: &[u8]) -> Result<usize, vfs::FsErr> { Ok(src.len() / 2) }
 }
 
 static HALF: HalfWrites = HalfWrites;

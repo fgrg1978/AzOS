@@ -458,16 +458,16 @@ fn the_block_cache_does_not_keep_what_the_page_cache_filled() {
     for s in 0..Geom::default().total_sectors as u32 { fat32::fat32_cache_invalidate(s); }
     {
         let _c = install(1024, 64);
-        assert_eq!(FAT.read_at(&k, 0, &mut b), 2048);
+        assert_eq!(FAT.read_at(&k, 0, &mut b).unwrap(), 2048);
         let (r1, _) = disk_stats();
-        assert_eq!(FAT.read_at(&k, 0, &mut b), 2048);
+        assert_eq!(FAT.read_at(&k, 0, &mut b).unwrap(), 2048);
         assert!(disk_stats().0 > r1, "with a page cache the block cache retains no file data");
         assert_eq!(b, pat(2048, 4));
     }
     for s in 0..Geom::default().total_sectors as u32 { fat32::fat32_cache_invalidate(s); }
-    assert_eq!(FAT.read_at(&k, 0, &mut b), 2048);
+    assert_eq!(FAT.read_at(&k, 0, &mut b).unwrap(), 2048);
     let (r2, _) = disk_stats();
-    assert_eq!(FAT.read_at(&k, 0, &mut b), 2048);
+    assert_eq!(FAT.read_at(&k, 0, &mut b).unwrap(), 2048);
     assert_eq!(disk_stats().0, r2, "without one it keeps the data, as before");
 }
 
@@ -883,7 +883,7 @@ fn coherence_unlink() {
     assert_eq!(vfs::vfs_unlink(&path("UNL.BIN")), Ok(()));
     fat32::fat32_writeback_tick(NOW.load(Ordering::SeqCst) + 100_000);
     assert_eq!(fat32::fat32_sync(), Ok(()));
-    assert!(FAT.stat(&key(b"unl.bin")).is_none(), "a write-back must not create the file again");
+    assert!(FAT.stat(&key(b"unl.bin")).ok().is_none(), "a write-back must not create the file again");
     vfs::vfs_close(&mut t, fd);
 }
 
@@ -897,7 +897,7 @@ fn coherence_rename() {
     assert_eq!(vfs::vfs_rename(&path("REN.BIN"), &path("NEW.BIN")), Ok(()));
     assert_eq!(on_volume(b"new.bin"), want);
     assert_eq!(vfs_read_at(&path("NEW.BIN"), 0, 3000), want);
-    assert!(FAT.stat(&key(b"ren.bin")).is_none());
+    assert!(FAT.stat(&key(b"ren.bin")).ok().is_none());
     vfs::vfs_close(&mut t, fd);
 }
 
@@ -1477,7 +1477,7 @@ fn coherence_unlink_path_mkdir_and_rmdir() {
     assert_eq!(crate::root_io::unlink_path(b"UNP.BIN"), Ok(()));
     fat32::fat32_writeback_tick(NOW.load(Ordering::SeqCst) + 100_000);
     assert_eq!(fat32::fat32_sync(), Ok(()));
-    assert!(FAT.stat(&key(b"unp.bin")).is_none(), "a write-back must not create the file again");
+    assert!(FAT.stat(&key(b"unp.bin")).ok().is_none(), "a write-back must not create the file again");
     vfs::vfs_close(&mut t2, fd2);
 }
 

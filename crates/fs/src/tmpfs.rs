@@ -377,9 +377,9 @@ impl FileSystem for TmpFs {
     fn fs_type(&self) -> u32 { FS_TYPE_TMPFS }
     fn follows_links(&self) -> bool { false }
 
-    fn mount(&self) -> Result<(), ()> { Ok(()) }
+    fn mount(&self) -> Result<(), FsErr> { Ok(()) }
 
-    fn sync(&self) -> Result<(), ()> { Ok(()) }
+    fn sync(&self) -> Result<(), FsErr> { Ok(()) }
 
     /// The entry's own key when `name` is there; else the key of the leaf in
     /// its directory, which names nothing yet (and nothing at all when the
@@ -401,65 +401,65 @@ impl FileSystem for TmpFs {
         })
     }
 
-    fn stat(&self, key: &InodeKey) -> Option<FileStat> {
+    fn stat(&self, key: &InodeKey) -> Result<FileStat, FsErr> {
         let st = self.state.lock();
-        let i = st.resolve(key)?;
+        let i = st.resolve(key).ok_or(FsErr::NotFound)?;
         let e = &st.entries[i];
-        Some(if e.is_dir { FileStat::dir(st.children(i)) } else { FileStat::file(e.size as u64, 0) })
+        Ok(if e.is_dir { FileStat::dir(st.children(i)) } else { FileStat::file(e.size as u64, 0) })
     }
 
-    fn read_all(&self, key: &InodeKey, _st: &FileStat, dst: &mut [u8]) -> usize {
+    fn read_all(&self, key: &InodeKey, _st: &FileStat, dst: &mut [u8]) -> Result<usize, FsErr> {
         self.read_at(key, 0, dst)
     }
 
     /// Replace the whole file, creating it when the key names a leaf that is
     /// not there yet.
-    fn write_all(&self, key: &InodeKey, src: &[u8]) -> Result<(), ()> {
+    fn write_all(&self, key: &InodeKey, src: &[u8]) -> Result<(), FsErr> {
         let mut st = self.state.lock();
         let slot = match st.resolve(key) {
-            Some(i) if st.entries[i].is_dir => return Err(()),
+            Some(i) if st.entries[i].is_dir => return Err(FsErr::Io),
             Some(i) => i,
             None => {
-                let (dir, leaf) = st.target(key).ok_or(())?;
-                if leaf.is_empty() || dir == ORPHAN { return Err(()); }
+                let (dir, leaf) = st.target(key).ok_or(FsErr::Io)?;
+                if leaf.is_empty() || dir == ORPHAN { return Err(FsErr::Io); }
                 let mut name = [0u8; TMPFS_NAME_LEN];
                 name[..leaf.len()].copy_from_slice(leaf);
-                st.insert(dir, &name[..leaf.len()], false).map_err(|_| ())?
+                st.insert(dir, &name[..leaf.len()], false).map_err(|_| FsErr::Io)?
             }
         };
         st.cut(slot, 0);
-        st.put(slot, 0, src).map_err(|_| ())
+        st.put(slot, 0, src).map_err(|_| FsErr::Io)
     }
 
-    fn unlink(&self, key: &InodeKey) -> Result<(), ()> {
+    fn unlink(&self, key: &InodeKey) -> Result<(), FsErr> {
         let mut st = self.state.lock();
         match st.resolve(key) {
             Some(i) if !st.entries[i].is_dir => { st.remove(i); Ok(()) }
-            _ => Err(()),
+            _ => Err(FsErr::Io),
         }
     }
 
-    fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> usize {
-        let Ok(offset) = usize::try_from(offset) else { return 0 };
+    fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
+        let Ok(offset) = usize::try_from(offset) else { return Ok(0) };
         let st = self.state.lock();
-        let Some(i) = st.resolve(key) else { return 0 };
+        let Some(i) = st.resolve(key) else { return Ok(0) };
         let e = &st.entries[i];
-        if e.is_dir || offset >= e.size { return 0; }
+        if e.is_dir || offset >= e.size { return Ok(0); }
         let n = dst.len().min(e.size - offset);
         // SAFETY: `offset + n <= e.size <= e.capacity`.
         unsafe { ptr::copy_nonoverlapping(e.data.add(offset), dst.as_mut_ptr(), n); }
-        n
+        Ok(n)
     }
 
     /// Writes the file the key names; a file that is gone (unlinked and not
     /// open, evicted) is not made again.
-    fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, ()> {
-        let offset = usize::try_from(offset).map_err(|_| ())?;
+    fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr> {
+        let offset = usize::try_from(offset).map_err(|_| FsErr::Io)?;
         if src.is_empty() { return Ok(0); }
         let mut st = self.state.lock();
-        let i = st.resolve(key).ok_or(())?;
-        if st.entries[i].is_dir { return Err(()); }
-        st.put(i, offset, src).map_err(|_| ())?;
+        let i = st.resolve(key).ok_or(FsErr::Io)?;
+        if st.entries[i].is_dir { return Err(FsErr::Io); }
+        st.put(i, offset, src).map_err(|_| FsErr::Io)?;
         Ok(src.len())
     }
 

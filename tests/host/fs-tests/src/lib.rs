@@ -296,7 +296,7 @@ mod root_io {
     }
 
     pub(crate) fn write_file_queued(name83: &[u8; 11], data: &[u8]) -> Result<(), ()> {
-        FAT32_FS.write_all(&key(name83).ok_or(())?, data)
+        FAT32_FS.write_all(&key(name83).ok_or(())?, data).map_err(|_| ())
     }
 
     pub(crate) fn write_file(name83: &[u8; 11], data: &[u8]) -> Result<(), ()> {
@@ -308,11 +308,11 @@ mod root_io {
     }
 
     pub(crate) fn unlink_root(name83: &[u8; 11]) -> Result<(), ()> {
-        FAT32_FS.unlink(&key(name83).ok_or(())?)
+        FAT32_FS.unlink(&key(name83).ok_or(())?).map_err(|_| ())
     }
 
     pub(crate) fn unlink_path(name: &[u8]) -> Result<(), ()> {
-        FAT32_FS.unlink(&FAT32_FS.key_for(name).ok_or(())?)
+        FAT32_FS.unlink(&FAT32_FS.key_for(name).ok_or(())?).map_err(|_| ())
     }
 
     pub(crate) fn rename(from: &[u8; 11], to: &[u8; 11]) -> Result<(), FsErr> {
@@ -1658,12 +1658,12 @@ mod vfs_backend {
         mount(img);
 
         let key = fat32::FAT32_FS.key_for(b"data.bin").expect("legal name");
-        let st  = fat32::FAT32_FS.stat(&key).expect("the entry exists");
+        let st  = fat32::FAT32_FS.stat(&key).ok().expect("the entry exists");
         assert_eq!(st.size, 300, "size comes from the directory entry");
         assert!(!st.is_dir);
 
         let mut out = [0u8; 512];
-        let n = fat32::FAT32_FS.read_all(&key, &st, &mut out);
+        let n = fat32::FAT32_FS.read_all(&key, &st, &mut out).unwrap();
         assert_eq!(n, 512, "one whole cluster is read");
         assert!(out.iter().all(|&b| b == 0xCD));
     }
@@ -1689,11 +1689,11 @@ mod vfs_backend {
         mount(img);
 
         let k2 = fat32::FAT32_FS.key_for(b"two.bin").expect("legal name");
-        let s2 = fat32::FAT32_FS.stat(&k2).expect("the entry exists");
+        let s2 = fat32::FAT32_FS.stat(&k2).ok().expect("the entry exists");
         assert_eq!(s2.cookie, 4, "the cookie is TWO.BIN's start cluster");
 
         let mut out = [0u8; 512];
-        fat32::FAT32_FS.read_all(&k2, &s2, &mut out);
+        fat32::FAT32_FS.read_all(&k2, &s2, &mut out).unwrap();
         assert!(out.iter().all(|&b| b == 0x22), "TWO.BIN's cluster, not ONE.BIN's");
     }
 
@@ -1708,7 +1708,7 @@ mod vfs_backend {
         mount(img);
 
         let key = fat32::FAT32_FS.key_for(b"absent.bin").expect("legal name");
-        assert!(fat32::FAT32_FS.stat(&key).is_none());
+        assert!(fat32::FAT32_FS.stat(&key).ok().is_none());
     }
 
     /// The tag the VFS mount table stores for this backend.
@@ -1778,9 +1778,9 @@ mod vfs_open_close {
     pub(super) fn on_disk(name: &[u8]) -> Vec<u8> {
         use vfs::FileSystem;
         let key = fat32::FAT32_FS.key_for(name).expect("a legal 8.3 name");
-        let st  = fat32::FAT32_FS.stat(&key).expect("the file exists on the volume");
+        let st  = fat32::FAT32_FS.stat(&key).ok().expect("the file exists on the volume");
         let mut buf = vec![0u8; (st.size as usize) + 1024];
-        let n = fat32::FAT32_FS.read_all(&key, &st, &mut buf);
+        let n = fat32::FAT32_FS.read_all(&key, &st, &mut buf).unwrap();
         buf.truncate(n.min(st.size as usize));
         buf
     }
@@ -1833,11 +1833,11 @@ mod vfs_open_close {
 
         append_record(&mut t, b"/fat/GROW.LOG", b"0123456789");
         let key = fat32::FAT32_FS.key_for(b"grow.log").unwrap();
-        assert_eq!(fat32::FAT32_FS.stat(&key).unwrap().size, 10);
+        assert_eq!(fat32::FAT32_FS.stat(&key).ok().unwrap().size, 10);
 
         append_record(&mut t, b"/fat/GROW.LOG", b"abcde");
         assert_eq!(
-            fat32::FAT32_FS.stat(&key).unwrap().size, 15,
+            fat32::FAT32_FS.stat(&key).ok().unwrap().size, 15,
             "the size on disk must be first + second, not just the second",
         );
     }
@@ -1977,7 +1977,7 @@ mod vfs_open_close {
             // already, whichever descriptor closes last.
             use vfs::FileSystem;
             let key = fat32::FAT32_FS.key_for(b"lend.txt").unwrap();
-            assert_eq!(fat32::FAT32_FS.stat(&key).map(|st| st.size), Some(6));
+            assert_eq!(fat32::FAT32_FS.stat(&key).ok().map(|st| st.size), Some(6));
         }
 
         let mut last = vfs::fd_detach(&mut t, fd).expect("the last descriptor hands back the flush");
@@ -2172,7 +2172,7 @@ mod vfs_open_close {
 
         let key = fat32::FAT32_FS.key_for(b"crash.log").unwrap();
         assert_eq!(
-            fat32::FAT32_FS.stat(&key).unwrap().size, huge as u64,
+            fat32::FAT32_FS.stat(&key).ok().unwrap().size, huge as u64,
             "the directory entry must be untouched by the refused open",
         );
     }
@@ -2256,7 +2256,7 @@ mod vfs_open_close {
 
         assert_eq!(on_disk(b"crash.log"), b"PANIC A\nPANIC B\n");
         assert!(
-            fat32::FAT32_FS.key_for(b"crash.old").and_then(|k| fat32::FAT32_FS.stat(&k)).is_none(),
+            fat32::FAT32_FS.key_for(b"crash.old").and_then(|k| fat32::FAT32_FS.stat(&k).ok()).is_none(),
             "no rotation happened, so /fat/CRASH.OLD must not exist",
         );
     }
@@ -2301,7 +2301,7 @@ mod vfs_open_close {
             "CRASH.OLD must hold exactly what CRASH.LOG held before rotation",
         );
         assert!(
-            fat32::FAT32_FS.key_for(b"azrepl.tmp").and_then(|k| fat32::FAT32_FS.stat(&k)).is_none(),
+            fat32::FAT32_FS.key_for(b"azrepl.tmp").and_then(|k| fat32::FAT32_FS.stat(&k).ok()).is_none(),
             "the rotated log goes through the atomic replace, which leaves no temp file",
         );
     }
@@ -2345,7 +2345,7 @@ mod vfs_open_close {
             );
         }
         assert!(
-            fat32::FAT32_FS.key_for(b"crash.old").and_then(|k| fat32::FAT32_FS.stat(&k)).is_none(),
+            fat32::FAT32_FS.key_for(b"crash.old").and_then(|k| fat32::FAT32_FS.stat(&k).ok()).is_none(),
             "fixture check: CRASH.OLD must not exist before the call under test",
         );
         // One free cluster left: enough for either file's data, not for the
@@ -2412,7 +2412,7 @@ mod vfs_open_close {
         assert_eq!(fat32::FAT32_FS.write_at(&key, 0, b"hello world"), Ok(11));
 
         let mut buf = [0u8; 32];
-        let n = fat32::FAT32_FS.read_at(&key, 0, &mut buf);
+        let n = fat32::FAT32_FS.read_at(&key, 0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"hello world");
     }
 
@@ -2430,7 +2430,7 @@ mod vfs_open_close {
         assert_eq!(fat32::FAT32_FS.write_at(&key, 0, b"0123456789"), Ok(10));
 
         let mut buf = [0u8; 4];
-        let n = fat32::FAT32_FS.read_at(&key, 6, &mut buf);
+        let n = fat32::FAT32_FS.read_at(&key, 6, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"6789", "must start at byte 6, not byte 0");
     }
 
@@ -2451,7 +2451,7 @@ mod vfs_open_close {
         assert_eq!(fat32::FAT32_FS.write_at(&key, 10, b"Z"), Ok(1));
 
         let mut buf = [0u8; 11];
-        let n = fat32::FAT32_FS.read_at(&key, 0, &mut buf);
+        let n = fat32::FAT32_FS.read_at(&key, 0, &mut buf).unwrap();
         assert_eq!(n, 11, "size must now be offset(10) + len(1)");
         assert_eq!(&buf[..2], b"AB");
         assert_eq!(&buf[2..10], &[0u8; 8], "the hole must read as zero");
@@ -2471,7 +2471,7 @@ mod vfs_open_close {
         assert_eq!(fat32::FAT32_FS.write_at(&key, 0, b"hi"), Ok(2));
 
         let mut buf = [0u8; 8];
-        assert_eq!(fat32::FAT32_FS.read_at(&key, 100, &mut buf), 0);
+        assert_eq!(fat32::FAT32_FS.read_at(&key, 100, &mut buf).unwrap(), 0);
     }
 
     /// `write_at` streams: it must not cost a whole-file-sized allocation
@@ -2495,7 +2495,7 @@ mod vfs_open_close {
         }
 
         let mut buf = [0u8; 16];
-        let n = fat32::FAT32_FS.read_at(&key, 0, &mut buf);
+        let n = fat32::FAT32_FS.read_at(&key, 0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"AAAABBCCCCCC");
     }
 }
@@ -2548,7 +2548,7 @@ mod tmpfs_streaming {
         let k = key(b"a");
         assert_eq!(tmpfs::TMPFS_TMP.write_at(&k, 0, b"hello"), Ok(5));
         let mut buf = [0u8; 8];
-        let n = tmpfs::TMPFS_TMP.read_at(&k, 0, &mut buf);
+        let n = tmpfs::TMPFS_TMP.read_at(&k, 0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"hello");
         let _ = tmpfs_h::unlink(b"a");
     }
@@ -2559,7 +2559,7 @@ mod tmpfs_streaming {
         let k = key(b"b");
         tmpfs::TMPFS_TMP.write_at(&k, 0, b"0123456789").unwrap();
         let mut buf = [0u8; 4];
-        let n = tmpfs::TMPFS_TMP.read_at(&k, 6, &mut buf);
+        let n = tmpfs::TMPFS_TMP.read_at(&k, 6, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"6789");
         let _ = tmpfs_h::unlink(b"b");
     }
@@ -2571,7 +2571,7 @@ mod tmpfs_streaming {
         tmpfs::TMPFS_TMP.write_at(&k, 0, b"AB").unwrap();
         tmpfs::TMPFS_TMP.write_at(&k, 10, b"Z").unwrap();
         let mut buf = [0u8; 11];
-        let n = tmpfs::TMPFS_TMP.read_at(&k, 0, &mut buf);
+        let n = tmpfs::TMPFS_TMP.read_at(&k, 0, &mut buf).unwrap();
         assert_eq!(n, 11);
         assert_eq!(&buf[..2], b"AB");
         assert_eq!(&buf[2..10], &[0u8; 8], "the hole must read as zero");
@@ -2586,7 +2586,7 @@ mod tmpfs_streaming {
         tmpfs::TMPFS_TMP.write_at(&k, 0, b"AAAAAAAAAA").unwrap();
         tmpfs::TMPFS_TMP.write_at(&k, 3, b"XX").unwrap();
         let mut buf = [0u8; 10];
-        let n = tmpfs::TMPFS_TMP.read_at(&k, 0, &mut buf);
+        let n = tmpfs::TMPFS_TMP.read_at(&k, 0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"AAAXXAAAAA");
         let _ = tmpfs_h::unlink(b"d");
     }
@@ -2597,7 +2597,7 @@ mod tmpfs_streaming {
         let k = key(b"e");
         tmpfs::TMPFS_TMP.write_at(&k, 0, b"hi").unwrap();
         let mut buf = [0u8; 8];
-        assert_eq!(tmpfs::TMPFS_TMP.read_at(&k, 100, &mut buf), 0);
+        assert_eq!(tmpfs::TMPFS_TMP.read_at(&k, 100, &mut buf).unwrap(), 0);
         let _ = tmpfs_h::unlink(b"e");
     }
 }
@@ -6020,7 +6020,7 @@ mod vfs_p2 {
         assert_eq!(vfs::vfs_write(&mut t, fd, b"hello".as_ptr(), 5), 5);
         assert_eq!(vfs::vfs_fsync(&mut t, fd), Ok(()), "fsync must write the dirty proxy");
         let key = fat32::FAT32_FS.key_for(b"ONE.TXT").unwrap();
-        assert_eq!(fat32::FAT32_FS.stat(&key).unwrap().size, 5, "fsync did not reach the volume");
+        assert_eq!(fat32::FAT32_FS.stat(&key).ok().unwrap().size, 5, "fsync did not reach the volume");
         vfs::vfs_close(&mut t, fd);
 
         assert_eq!(vfs::vfs_mkdir(b"/fat/SUB"), Ok(()));
@@ -6723,9 +6723,9 @@ mod fat32_round23 {
 
     fn read(name: &[u8]) -> Vec<u8> {
         let key = fat32::FAT32_FS.key_for(name).unwrap();
-        let st = fat32::FAT32_FS.stat(&key).expect("the file exists");
+        let st = fat32::FAT32_FS.stat(&key).ok().expect("the file exists");
         let mut b = vec![0u8; st.size as usize + 1024];
-        let n = fat32::FAT32_FS.read_all(&key, &st, &mut b);
+        let n = fat32::FAT32_FS.read_all(&key, &st, &mut b).unwrap();
         b.truncate(n.min(st.size as usize));
         b
     }
@@ -6836,9 +6836,9 @@ mod inode_key_64 {
         assert_eq!(tmpfs::TMPFS_TMP.write_at(&ka, 0, b"AAAA"), Ok(4));
         assert_eq!(tmpfs::TMPFS_TMP.write_at(&kb, 0, b"BB"), Ok(2));
         let mut out = [0u8; 8];
-        assert_eq!(tmpfs::TMPFS_TMP.read_at(&ka, 0, &mut out), 4);
+        assert_eq!(tmpfs::TMPFS_TMP.read_at(&ka, 0, &mut out).unwrap(), 4);
         assert_eq!(&out[..4], b"AAAA");
-        assert_eq!(tmpfs::TMPFS_TMP.read_at(&kb, 0, &mut out), 2);
+        assert_eq!(tmpfs::TMPFS_TMP.read_at(&kb, 0, &mut out).unwrap(), 2);
         assert_eq!(&out[..2], b"BB");
         let _ = tmpfs::TMPFS_TMP.unlink(&ka);
         let _ = tmpfs::TMPFS_TMP.unlink(&kb);
@@ -8491,7 +8491,7 @@ mod ro_stream {
         let mut page = [0u8; 4096];
         let mut off = 0u64;
         loop {
-            let n = fat32::FAT32_FS.read_at(&key, off, &mut page);
+            let n = fat32::FAT32_FS.read_at(&key, off, &mut page).unwrap();
             if n == 0 { break; }
             got.extend_from_slice(&page[..n]);
             off += n as u64;
@@ -8503,10 +8503,10 @@ mod ro_stream {
         assert!(ops <= 3 * 256, "{ops} cache operations to fill 256 sectors by pages");
         // An offset in the middle, a short read, the end of the file.
         let mut b = [0u8; 700];
-        assert_eq!(fat32::FAT32_FS.read_at(&key, 40_000, &mut b), 700);
+        assert_eq!(fat32::FAT32_FS.read_at(&key, 40_000, &mut b).unwrap(), 700);
         assert!(b[..] == want[40_000..40_700]);
-        assert_eq!(fat32::FAT32_FS.read_at(&key, size as u64 - 10, &mut b), 10);
-        assert_eq!(fat32::FAT32_FS.read_at(&key, size as u64, &mut b), 0);
+        assert_eq!(fat32::FAT32_FS.read_at(&key, size as u64 - 10, &mut b).unwrap(), 10);
+        assert_eq!(fat32::FAT32_FS.read_at(&key, size as u64, &mut b).unwrap(), 0);
     }
 
     /// **The handle API reads a long file in time linear in its length too.**

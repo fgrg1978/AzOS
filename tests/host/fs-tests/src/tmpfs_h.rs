@@ -18,26 +18,26 @@ pub fn make(name: &[u8]) -> super::vfs::InodeKey {
 
 /// Create or replace the whole file.
 pub fn write(name: &[u8], data: &[u8]) -> Result<(), ()> {
-    TMPFS_TMP.write_all(&key(name).ok_or(())?, data)
+    TMPFS_TMP.write_all(&key(name).ok_or(())?, data).map_err(|_| ())
 }
 
 pub fn write_at(name: &[u8], offset: u64, data: &[u8]) -> Result<usize, ()> {
-    TMPFS_TMP.write_at(&key(name).ok_or(())?, offset, data)
+    TMPFS_TMP.write_at(&key(name).ok_or(())?, offset, data).map_err(|_| ())
 }
 
 /// Read from the start; `Err` when the file is not there.
 pub fn read(name: &[u8], buf: &mut [u8]) -> Result<usize, ()> {
     let k = key(name).ok_or(())?;
-    TMPFS_TMP.stat(&k).ok_or(())?;
-    Ok(TMPFS_TMP.read_at(&k, 0, buf))
+    TMPFS_TMP.stat(&k).ok().ok_or(())?;
+    Ok(TMPFS_TMP.read_at(&k, 0, buf).unwrap())
 }
 
 pub fn size(name: &[u8]) -> Option<usize> {
-    TMPFS_TMP.stat(&key(name)?).map(|s| s.size as usize)
+    TMPFS_TMP.stat(&key(name)?).ok().map(|s| s.size as usize)
 }
 
 pub fn unlink(name: &[u8]) -> Result<(), ()> {
-    TMPFS_TMP.unlink(&key(name).ok_or(())?)
+    TMPFS_TMP.unlink(&key(name).ok_or(())?).map_err(|_| ())
 }
 
 /// Remove everything in the `/tmp` instance, directories too.

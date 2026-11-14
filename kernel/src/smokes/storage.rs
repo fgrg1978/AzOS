@@ -52,7 +52,7 @@ pub(crate) fn fat_barrier_smoke() {
         kprintln!("[FATBARRIER] FAIL BARRIER.DAT is not a FAT32 name");
         loop { core::hint::spin_loop(); }
     };
-    let put = |data: &[u8]| FAT32_FS.write_all(&key, data).and_then(|()| FAT32_FS.fsync(&key).map_err(|_| ()));
+    let put = |data: &[u8]| FAT32_FS.write_all(&key, data).and_then(|()| FAT32_FS.fsync(&key));
     let a = put(&old);
     let b = put(&new);
     if a.is_err() || b.is_err() {
@@ -80,7 +80,7 @@ pub(crate) fn blk_discard_smoke() {
         kprintln!("[DISCARDSMOKE] FAIL DISCARD.DAT is not a FAT32 name");
         return;
     };
-    let put = |data: &[u8]| FAT32_FS.write_all(&key, data).and_then(|()| FAT32_FS.fsync(&key).map_err(|_| ()));
+    let put = |data: &[u8]| FAT32_FS.write_all(&key, data).and_then(|()| FAT32_FS.fsync(&key));
     let a = put(&old);
     let b = put(&new);
     let c = azos_fs::fat32_sync();

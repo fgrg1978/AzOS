@@ -29,25 +29,25 @@ fn file(size: u64, is_dir: bool) -> FileStat {
 
 impl FileSystem for Linky {
     fn fs_type(&self) -> u32 { 0x4C4E }
-    fn mount(&self) -> Result<(), ()> { Ok(()) }
-    fn sync(&self) -> Result<(), ()> { Ok(()) }
+    fn mount(&self) -> Result<(), FsErr> { Ok(()) }
+    fn sync(&self) -> Result<(), FsErr> { Ok(()) }
     fn key_for(&self, name: &[u8]) -> Option<InodeKey> {
         matches!(name, b"d" | b"d/f").then(|| key(name))
     }
-    fn stat(&self, k: &InodeKey) -> Option<FileStat> {
-        if *k == key(b"d") { Some(file(0, true)) } else if *k == key(b"d/f") { Some(file(DATA.len() as u64, false)) } else { None }
+    fn stat(&self, k: &InodeKey) -> Result<FileStat, FsErr> {
+        if *k == key(b"d") { Ok(file(0, true)) } else if *k == key(b"d/f") { Ok(file(DATA.len() as u64, false)) } else { Err(FsErr::NotFound) }
     }
-    fn read_all(&self, k: &InodeKey, _: &FileStat, dst: &mut [u8]) -> usize { self.read_at(k, 0, dst) }
-    fn write_all(&self, _: &InodeKey, _: &[u8]) -> Result<(), ()> { Err(()) }
-    fn unlink(&self, _: &InodeKey) -> Result<(), ()> { Err(()) }
-    fn read_at(&self, k: &InodeKey, offset: u64, dst: &mut [u8]) -> usize {
-        if *k != key(b"d/f") { return 0; }
+    fn read_all(&self, k: &InodeKey, _: &FileStat, dst: &mut [u8]) -> Result<usize, FsErr> { self.read_at(k, 0, dst) }
+    fn write_all(&self, _: &InodeKey, _: &[u8]) -> Result<(), FsErr> { Err(FsErr::Io) }
+    fn unlink(&self, _: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Io) }
+    fn read_at(&self, k: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
+        if *k != key(b"d/f") { return Ok(0); }
         let from = (offset as usize).min(DATA.len());
         let n = (DATA.len() - from).min(dst.len());
         dst[..n].copy_from_slice(&DATA[from..from + n]);
-        n
+        Ok(n)
     }
-    fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, ()> { Err(()) }
+    fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
     fn readdir(&self, dir: &[u8], cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
         if dir != b"d" { return Err(FsErr::NotFound); }
         if cookie > 0 { return Ok(None); }

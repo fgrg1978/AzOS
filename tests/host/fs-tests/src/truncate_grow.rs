@@ -28,7 +28,7 @@ fn key(name: &[u8]) -> super::vfs::InodeKey {
 }
 
 fn size_of(k: &super::vfs::InodeKey) -> u64 {
-    fat32::FAT32_FS.stat(k).expect("the file exists").size
+    fat32::FAT32_FS.stat(k).ok().expect("the file exists").size
 }
 
 fn free_clusters() -> u64 {
@@ -52,7 +52,7 @@ fn a_grow_takes_no_buffer_of_the_length() {
     assert!(peak < 512 * 1024, "the grow allocated {peak} bytes in one piece");
     assert_eq!(size_of(&k), 1 << 20);
     let mut tail = vec![0xAAu8; 1024];
-    assert_eq!(fat32::FAT32_FS.read_at(&k, (1 << 20) - 1024, &mut tail), 1024);
+    assert_eq!(fat32::FAT32_FS.read_at(&k, (1 << 20) - 1024, &mut tail).unwrap(), 1024);
     assert!(tail.iter().all(|&b| b == 0), "the grown bytes read as zeros");
 }
 
@@ -70,7 +70,7 @@ fn a_shrink_keeps_the_head_and_frees_the_tail() {
     assert!(alloc_peak::largest() < 4000, "the shrink copied the file");
     assert_eq!(size_of(&k), 700);
     let mut head = vec![0u8; 700];
-    assert_eq!(fat32::FAT32_FS.read_at(&k, 0, &mut head), 700);
+    assert_eq!(fat32::FAT32_FS.read_at(&k, 0, &mut head).unwrap(), 700);
     assert_eq!(head, data[..700]);
     assert!(free_clusters() > free, "the cut-off clusters were not given back");
 }
@@ -88,7 +88,7 @@ fn a_grow_that_runs_out_of_space_leaves_the_file_as_it_was() {
     assert!(matches!(r, Err(FsErr::Io | FsErr::NoSpace)), "{r:?}");
     assert_eq!(size_of(&k), 7);
     let mut head = [0u8; 7];
-    assert_eq!(fat32::FAT32_FS.read_at(&k, 0, &mut head), 7);
+    assert_eq!(fat32::FAT32_FS.read_at(&k, 0, &mut head).unwrap(), 7);
     assert_eq!(&head, b"keep me");
     assert_eq!(free_clusters(), free, "the failed grow kept clusters");
 }

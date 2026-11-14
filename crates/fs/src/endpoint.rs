@@ -338,11 +338,11 @@ impl FileSystem for EndpointFs {
         self.fs_type
     }
 
-    fn mount(&self) -> Result<(), ()> {
+    fn mount(&self) -> Result<(), FsErr> {
         Ok(())
     }
 
-    fn sync(&self) -> Result<(), ()> {
+    fn sync(&self) -> Result<(), FsErr> {
         Ok(())
     }
 
@@ -361,31 +361,23 @@ impl FileSystem for EndpointFs {
         Some(k)
     }
 
-    fn stat(&self, key: &InodeKey) -> Option<FileStat> {
-        self.stat_of(key).ok()
-    }
-
-    fn stat_checked(&self, key: &InodeKey) -> Result<FileStat, FsErr> {
+    fn stat(&self, key: &InodeKey) -> Result<FileStat, FsErr> {
         self.stat_of(key)
     }
 
-    fn read_all(&self, key: &InodeKey, _st: &FileStat, dst: &mut [u8]) -> usize {
-        self.read(key, 0, dst).unwrap_or(0)
+    fn read_all(&self, key: &InodeKey, _st: &FileStat, dst: &mut [u8]) -> Result<usize, FsErr> {
+        Ok(self.read(key, 0, dst).unwrap_or(0))
     }
 
-    fn write_all(&self, _key: &InodeKey, _src: &[u8]) -> Result<(), ()> {
-        Err(())
+    fn write_all(&self, _key: &InodeKey, _src: &[u8]) -> Result<(), FsErr> {
+        Err(FsErr::Io)
     }
 
-    fn unlink(&self, _key: &InodeKey) -> Result<(), ()> {
-        Err(())
+    fn unlink(&self, _key: &InodeKey) -> Result<(), FsErr> {
+        Err(FsErr::Io)
     }
 
-    fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> usize {
-        self.read(key, offset, dst).unwrap_or(0)
-    }
-
-    fn read_at_checked(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
+    fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
         // Gate canary `endpoint-eof-canary`: a refused read is 0 bytes, the
         // end of the file to the client.
         if cfg!(feature = "endpoint-eof-canary") {
@@ -394,8 +386,8 @@ impl FileSystem for EndpointFs {
         self.read(key, offset, dst)
     }
 
-    fn write_at(&self, _key: &InodeKey, _offset: u64, _src: &[u8]) -> Result<usize, ()> {
-        Err(())
+    fn write_at(&self, _key: &InodeKey, _offset: u64, _src: &[u8]) -> Result<usize, FsErr> {
+        Err(FsErr::Io)
     }
 
     fn streaming(&self) -> bool {

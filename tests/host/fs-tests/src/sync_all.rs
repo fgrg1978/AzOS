@@ -52,18 +52,18 @@ impl Fake {
 
 impl FileSystem for Fake {
     fn fs_type(&self) -> u32 { 0x5359 }
-    fn mount(&self) -> Result<(), ()> { Ok(()) }
-    fn sync(&self) -> Result<(), ()> {
+    fn mount(&self) -> Result<(), FsErr> { Ok(()) }
+    fn sync(&self) -> Result<(), FsErr> {
         self.syncs.fetch_add(1, SeqCst);
-        if self.sync_ok { Ok(()) } else { Err(()) }
+        if self.sync_ok { Ok(()) } else { Err(FsErr::Io) }
     }
     fn key_for(&self, _: &[u8]) -> Option<InodeKey> { None }
-    fn stat(&self, _: &InodeKey) -> Option<FileStat> { None }
-    fn read_all(&self, _: &InodeKey, _: &FileStat, _: &mut [u8]) -> usize { 0 }
-    fn write_all(&self, _: &InodeKey, _: &[u8]) -> Result<(), ()> { Err(()) }
-    fn unlink(&self, _: &InodeKey) -> Result<(), ()> { Err(()) }
-    fn read_at(&self, _: &InodeKey, _: u64, _: &mut [u8]) -> usize { 0 }
-    fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, ()> { Err(()) }
+    fn stat(&self, _: &InodeKey) -> Result<FileStat, FsErr> { Err(FsErr::NotFound) }
+    fn read_all(&self, _: &InodeKey, _: &FileStat, _: &mut [u8]) -> Result<usize, FsErr> { Ok(0) }
+    fn write_all(&self, _: &InodeKey, _: &[u8]) -> Result<(), FsErr> { Err(FsErr::Io) }
+    fn unlink(&self, _: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Io) }
+    fn read_at(&self, _: &InodeKey, _: u64, _: &mut [u8]) -> Result<usize, FsErr> { Ok(0) }
+    fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
     fn flush_request(&self) -> Option<u64> { self.ticket.then_some(7) }
     fn flush_done(&self, t: u64) -> Option<Result<(), FsErr>> {
         assert_eq!(t, 7, "the ticket asked for is the one waited on");
@@ -103,7 +103,7 @@ fn a_closed_file_survives_a_power_cut_after_sync_all() {
     let synced = disk_durable_image();
     swap_medium(lost);
     assert_eq!(fat32::fat32_mount(), Ok(()));
-    assert!(fat32::FAT32_FS.key_for(b"DURABLE.TXT").and_then(|k| fat32::FAT32_FS.stat(&k)).is_none(),
+    assert!(fat32::FAT32_FS.key_for(b"DURABLE.TXT").and_then(|k| fat32::FAT32_FS.stat(&k).ok()).is_none(),
         "without the sync the cut must lose the file, or this row proves nothing");
     swap_medium(synced);
     assert_eq!(fat32::fat32_mount(), Ok(()));
@@ -147,15 +147,15 @@ fn a_ticket_nobody_answers_for_is_a_failure() {
     struct NoDone;
     impl FileSystem for NoDone {
         fn fs_type(&self) -> u32 { 0 }
-        fn mount(&self) -> Result<(), ()> { Ok(()) }
-        fn sync(&self) -> Result<(), ()> { Ok(()) }
+        fn mount(&self) -> Result<(), FsErr> { Ok(()) }
+        fn sync(&self) -> Result<(), FsErr> { Ok(()) }
         fn key_for(&self, _: &[u8]) -> Option<InodeKey> { None }
-        fn stat(&self, _: &InodeKey) -> Option<FileStat> { None }
-        fn read_all(&self, _: &InodeKey, _: &FileStat, _: &mut [u8]) -> usize { 0 }
-        fn write_all(&self, _: &InodeKey, _: &[u8]) -> Result<(), ()> { Err(()) }
-        fn unlink(&self, _: &InodeKey) -> Result<(), ()> { Err(()) }
-        fn read_at(&self, _: &InodeKey, _: u64, _: &mut [u8]) -> usize { 0 }
-        fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, ()> { Err(()) }
+        fn stat(&self, _: &InodeKey) -> Result<FileStat, FsErr> { Err(FsErr::NotFound) }
+        fn read_all(&self, _: &InodeKey, _: &FileStat, _: &mut [u8]) -> Result<usize, FsErr> { Ok(0) }
+        fn write_all(&self, _: &InodeKey, _: &[u8]) -> Result<(), FsErr> { Err(FsErr::Io) }
+        fn unlink(&self, _: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Io) }
+        fn read_at(&self, _: &InodeKey, _: u64, _: &mut [u8]) -> Result<usize, FsErr> { Ok(0) }
+        fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
         fn flush_request(&self) -> Option<u64> { Some(1) }
     }
     static N: NoDone = NoDone;
