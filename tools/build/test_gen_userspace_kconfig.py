@@ -259,10 +259,10 @@ def main():
         # the member and its image off. Naming the pair keeps the check from
         # passing on a program that went off for another reason.
         placed_apart = {"DRV_VIRTIO_RNG_PLACEMENT_RING3", "USERSPACE_RNGDRV"}
-        # The reference auditor reads the sealed security log (AUDITOR needs
+        # The reference auditor reads the sealed security log (AUDIT needs
         # SEC_LOG, which the security posture implies): a board of the general
         # posture leaves it and its image off.
-        placed_apart |= {"AUDITOR_REF", "USERSPACE_AUDREF"}
+        placed_apart |= {"AUDIT", "USERSPACE_AUDREF"}
         off = {ln[len("CONFIG_"):-2] for ln in lines if v.get(ln[len("CONFIG_"):-2]) != "y"}
         # No `.config` of a non-robot preset can turn the robot domain's programs on.
         placed_apart |= {"USERSPACE_" + s for s in ROBOT_ONLY} | {"USE_ROBOT"}

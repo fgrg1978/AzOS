@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "The AzOS reference auditor (Kconfig AUDITOR_REF), the auditor contract's first client: maps the sealed security log's ring alone (MemObj klog.sec, read-only) through the contract's SDK, reads it with a cursor of its own, and appends every record, unfiltered, to a ring of SECn.TXT files under its own tree in logd's line format, with a retention of its own (AUDREF_FILE_KB, AUDREF_FILES_KEEP). Detects nothing, acts on nothing; holds no endpoint and no other authority. Excluded from workspace; built standalone."
+description = "The AzOS reference auditor (Kconfig USERSPACE_AUDREF, which needs AUDIT and is on with the server, desktop and industrial presets), the auditor contract's first client, with the auditor role's built-in row while its image is on: maps the sealed security log's ring alone (MemObj klog.sec, read-only) through the contract's SDK, reads it with a cursor of its own, and appends every record, unfiltered, to a ring of SECn.TXT files under its own tree in logd's line format, with a retention of its own (AUDREF_FILE_KB, AUDREF_FILES_KEEP). Detects nothing, acts on nothing; holds no endpoint and no other authority. Excluded from workspace; built standalone."
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
@@ -33,9 +33,11 @@ panic = "abort"
 # The FAT32 image(s) this crate builds and their board-volume defaults
 # (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs").
 [package.metadata.azos]
-topology = true
-# The image and its row exist with the reference auditor; the topology starts
-# it whenever it has the row (`set_last_task_start` of its row in
-# crates/core/topology/src/builder.rs).
-depends = "AUDITOR_REF"
-start = "AUDITOR_REF"
+# The image and its row exist with the auditor contract, on the presets whose
+# devices run third-party code or keep their security evidence for long; the
+# topology starts it whenever it has the row (`set_last_task_start` of its
+# row in crates/core/topology/src/builder.rs). A prompt on every board: the
+# contract may run without its reference auditor.
+depends = "AUDIT"
+default = "PRESET_SERVER || PRESET_DESKTOP || PRESET_INDUSTRIAL"
+start = "AUDIT && (PRESET_SERVER || PRESET_DESKTOP || PRESET_INDUSTRIAL)"

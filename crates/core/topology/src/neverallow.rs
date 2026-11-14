@@ -107,7 +107,7 @@ pub struct Permit {
 /// exception can name instead of a row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
-    /// `auditor = true` ([`TaskSpec::auditor`], Kconfig `AUDITOR`).
+    /// `auditor = true` ([`TaskSpec::auditor`], Kconfig `AUDIT`).
     Auditor,
 }
 
@@ -115,7 +115,7 @@ impl Role {
     /// Does row `t` have this role? Never without the kernel's support for it.
     fn of(self, t: &TaskSpec<'_>) -> bool {
         match self {
-            Role::Auditor => azos_limits::AUDITOR && t.auditor,
+            Role::Auditor => azos_limits::AUDIT && t.auditor,
         }
     }
 
@@ -514,7 +514,7 @@ pub const RULES: [Rule; 11] = [
                 holder: Holder::Role(Role::Auditor),
                 permits: &[Permit { kind: CapKind::MemObj, target: "klog.sec" }],
                 reason: "an auditor reads the sealed log's ring alone, read-only, with a cursor of its own: the \
-                         auditor contract (Kconfig AUDITOR), certified by the topology's signer; the record \
+                         auditor contract (Kconfig AUDIT), certified by the topology's signer; the record \
                          region and the sink's page stay logd's",
             },
         ],

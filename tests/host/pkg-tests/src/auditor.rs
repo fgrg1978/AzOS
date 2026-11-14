@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The package path of a certified auditor (Kconfig `AUDITOR`): a vendor's
+//! The package path of a certified auditor (Kconfig `AUDIT`): a vendor's
 //! package whose row asks for what the reference auditor's built-in row
 //! holds (the auditor role, the sealed log's ring alone, its own tree) is
 //! admitted under a signer the device's owner certified (`auditor = true` in
@@ -35,7 +35,7 @@ fn device(certified: bool) -> Device0 {
 
 #[test]
 fn a_certified_vendors_auditor_row_is_admitted_and_no_other() {
-    if !azos_limits::AUDITOR {
+    if !azos_limits::AUDIT {
         // Off: no signer can be certified, and no row can take the role.
         let mut t = Box::new(azos_topology::Topology::empty());
         let caps = format!("format = 9\n{}", signer_text("acme", &author(), &format!("{WARRANTS}auditor = true\n")));

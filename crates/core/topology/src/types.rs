@@ -546,7 +546,7 @@ pub struct TaskSpec<'a> {
     /// At least the base, within the memory admission sees, and never on a
     /// locked row ([`Topology::memory_admission`]).
     pub mem_pages_max: u32,
-    /// `auditor = true` in the row (CAPS.TOML format 9, Kconfig `AUDITOR`):
+    /// `auditor = true` in the row (CAPS.TOML format 9, Kconfig `AUDIT`):
     /// the row has the auditor role, which lets it hold the sealed security
     /// log's ring alone (`MemObj klog.sec`, the record objects' `neverallow`
     /// rule) and nothing more. A package's row may declare it only under a
@@ -1027,7 +1027,7 @@ pub struct SignerSpec<'a> {
     /// The most frames one row of this signer's packages may declare, over
     /// all its instances (a huge region counts 256 a MiB).
     pub mem_pages_max: u32,
-    /// `auditor = true` (CAPS.TOML format 9, Kconfig `AUDITOR`): the device's
+    /// `auditor = true` (CAPS.TOML format 9, Kconfig `AUDIT`): the device's
     /// owner certifies this signer's auditors, so a row of its packages may
     /// take the auditor role ([`TaskSpec::auditor`]). It grants nothing by
     /// itself: the row still asks, and its warrants still bound what.

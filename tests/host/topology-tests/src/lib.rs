@@ -8031,8 +8031,8 @@ mod decisd_seal_mark_tests {
     }
 }
 
-/// The auditor role (Kconfig `AUDITOR`) and the reference auditor's row
-/// (Kconfig `AUDITOR_REF`). Run with the option on and off (gate row
+/// The auditor role (Kconfig `AUDIT`) and the reference auditor's row
+/// (Kconfig `USERSPACE_AUDREF`). Run with the option on and off (gate row
 /// `auditor(role)`).
 #[cfg(test)]
 mod auditor_tests {
@@ -8072,14 +8072,14 @@ mod auditor_tests {
     fn the_auditor_role_holds_the_security_ring_alone() {
         let r = Some(record_rule());
         assert_eq!(refused(&row(false, &[cap(b"klog.sec")])), r, "a row without the role");
-        let on = if azos_limits::AUDITOR { None } else { r };
-        assert_eq!(refused(&row(true, &[cap(b"klog.sec")])), on, "a row of the role, AUDITOR {}", azos_limits::AUDITOR);
+        let on = if azos_limits::AUDIT { None } else { r };
+        assert_eq!(refused(&row(true, &[cap(b"klog.sec")])), on, "a row of the role, AUDIT {}", azos_limits::AUDIT);
         assert_eq!(refused(&row(true, &[cap(b"klog.ring")])), r, "the role is not the sink");
         assert_eq!(refused(&row(true, &[cap(b"klog.ack")])), r, "nor the sink's page");
     }
 
     /// **The key is the parser's only with the kernel's support**: format 9,
-    /// and refused as unsupported when AUDITOR is off; on, it survives the
+    /// and refused as unsupported when AUDIT is off; on, it survives the
     /// emitter and the parser, for a row and for a signer.
     #[test]
     fn the_auditor_keys_need_format_9_and_the_option() {
@@ -8092,7 +8092,7 @@ mod auditor_tests {
         let signer = b"format = 9\n[signer.acme]\nkey_id = \"0101010101010101010101010101010101010101010101010101010101010101\"\nmem_pages_max = 64\nauditor = true\n";
         let mut u = Box::new(Topology::empty());
         let q = parse_caps(signer, &mut u);
-        if !azos_limits::AUDITOR {
+        if !azos_limits::AUDIT {
             assert_eq!((r.err(), q.err()), (Some(ParseError::Unsupported), Some(ParseError::Unsupported)), "off: refused");
             return;
         }
@@ -8106,7 +8106,7 @@ mod auditor_tests {
         assert!(back.tasks()[0].auditor, "it survives the emitter");
     }
 
-    /// **The reference auditor's row** (Kconfig `AUDITOR_REF`): the auditor
+    /// **The reference auditor's row** (Kconfig `USERSPACE_AUDREF`): the auditor
     /// role, the security ring alone read-only, its own tree and the
     /// read-only root, started at boot; nothing of the record region else,
     /// no endpoint. Off: no row.

@@ -160,7 +160,7 @@ than allow rules:
 | `proxy-endpoint-served-by-rpcsrv-only` | A row other than `RPCSRV.ELF` serving a proxy endpoint |
 | `msi-slot-one-device` | Two rows holding one `msi.<k>` slot while driving different devices (`mmio.<selector>` and `ioport.*` grants): a vector a holder gave back is kept for its slot, so the slot's holders must share a device. |
 | `msi-grant-not-transferable` | An `msi.<k>` grant carrying TRANSFER or DUP, or any `mmio.*`/`ioport.*` grant doing so while a row holds an `msi.<k>` (a slot's holder is the only one that may hand it on; the kernel also refuses a device capability's arrival in a task that holds a slot). |
-| `record-objects-designated-rows` | A grant on the kernel's record objects by any row but its designated one: `MemObj klog.ring` and `klog.ack` are the log sink's (`LOGD.ELF`), `klog.sec` (the security ring alone) the decision server's (`DECISD.ELF`) and that of every row of the auditor role (Kconfig `AUDITOR`, `auditor = true`). Applied with `TOPOLOGY_NEVERALLOW` off too. |
+| `record-objects-designated-rows` | A grant on the kernel's record objects by any row but its designated one: `MemObj klog.ring` and `klog.ack` are the log sink's (`LOGD.ELF`), `klog.sec` (the security ring alone) the decision server's (`DECISD.ELF`) and that of every row of the auditor role (Kconfig `AUDIT`, `auditor = true`). Applied with `TOPOLOGY_NEVERALLOW` off too. |
 
 An exception is a row name plus the exact grants it may hold and a reason, in
 the table in the kernel image; a topology file cannot add one. A refusal is
@@ -907,7 +907,7 @@ nothing more: the records written since the last seal, up to `SEC_LOG_SEAL_S`
 of them (`SEC_LOG_SEAL_URGENT_S` for the high-value ones), are written but not yet
 sealed; the export reports them as records after the last seal.
 
-**Auditors.** The auditor contract (Kconfig `AUDITOR`, `userspace/lib/audit`,
+**Auditors.** The auditor contract (Kconfig `AUDIT`, `userspace/lib/audit`,
 contract version 1) is what a certified third-party auditor builds against: the
 security ring alone, `MemObj klog.sec`, mapped read-only with a cursor of the
 auditor's own. A row reads it only with the auditor role (`auditor = true`):
@@ -917,7 +917,7 @@ auditor is the topology signer's act; AzOS holds no key in that path. The role
 excuses `klog.sec` and nothing else: the record region and the sink's page stay
 `logd`'s, and the minter refuses `WRITE`, `DUP` and `TRANSFER` on the ring. An
 auditor reads; it cannot write a record, hide one or claim a loss. AzOS ships one,
-the reference auditor (`AUDREF.ELF`, Kconfig `AUDITOR_REF`), which stores the
+the reference auditor (`AUDREF.ELF`, Kconfig `USERSPACE_AUDREF`), which stores the
 security records in files of its own and does nothing else
 ([services.md](services.md#audref)).
 

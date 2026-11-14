@@ -55,7 +55,7 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   wire word changes.
 - `SHM_KLOG_SEC` (0x5354_0011), a `SYS_CAP_INFO(Shm)` key: the caller's
   `Cap<Shm>` to the kernel log's security ring alone (`MemObj klog.sec`,
-  Kconfig `DECISD_SEAL_MARK` or `AUDITOR`, `READ|MAP`). It is the read handle
+  Kconfig `DECISD_SEAL_MARK` or `AUDIT`, `READ|MAP`). It is the read handle
   of the auditor contract, version 1 (`userspace/lib/audit`,
   `CONTRACT_VERSION`): what a certified auditor builds against, kept stable
   and versioned, additions only. No syscall number or capability kind is

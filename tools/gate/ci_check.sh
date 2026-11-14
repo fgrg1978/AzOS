@@ -5655,12 +5655,12 @@ seclog_row() { # seclog_row <riscv64|aarch64> <pass|tamper>
 #
 # The configured system (`make build` in the row's own output directory: the
 # kernel, image table and system volume of a copy of the ISA's QEMU defconfig
-# with SEC_LOG, a seal every second, AUDITOR and AUDITOR_REF). The row stops QEMU once logd and AUDREF.ELF have
+# with SEC_LOG, a seal every second, AUDIT and USERSPACE_AUDREF). The row stops QEMU once logd and AUDREF.ELF have
 # each written two periods, reads logd's KLOGn.TXT and AUDREF's
 # AUDIT/SECn.TXT back with mtools and runs the forensic tool over each, the
 # console as the witness. Pass: AUDREF's export reads as logd's does, the same
 # verdict and the same record and seal counts, no EVIDENCE line; both
-# advisory (forward-only, no TPM). `off` (AUDITOR off): no AUDREF row starts,
+# advisory (forward-only, no TPM). `off` (AUDIT off): no AUDREF row starts,
 # the volume holds no SECn.TXT, and logd's export still verifies.
 audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
     local isa="$1" mode="$2" label="$1: reference auditor's files verified"
@@ -5672,7 +5672,7 @@ audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
     disk="$work/disk.img"; log="$work/boot.log"; cfg="$(cd "$work" && pwd)/audref.config"
     cp "${REPO_ROOT}/config/defconfigs/generic-sbc-$isa-dev+qemu+linux+gui.config" "$cfg"
     printf 'CONFIG_SEC_LOG=y\nCONFIG_SEC_LOG_SEAL_S=1\n' >>"$cfg"
-    if [ "$mode" = pass ]; then printf 'CONFIG_AUDITOR=y\nCONFIG_AUDITOR_REF=y\n' >>"$cfg"; else printf '# CONFIG_AUDITOR is not set\n' >>"$cfg"; fi
+    if [ "$mode" = pass ]; then printf 'CONFIG_AUDIT=y\nCONFIG_USERSPACE_AUDREF=y\n' >>"$cfg"; else printf '# CONFIG_AUDIT is not set\n' >>"$cfg"; fi
     if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || ! grep -q '^CONFIG_SEC_LOG=y$' "$cfg" \
         || [ "$(grep -c '^CONFIG_USERSPACE_AUDREF=y$' "$cfg")" != "$( [ "$mode" = pass ] && echo 1 || echo 0)" ]; then
         bad; echo "      $cfg: olddefconfig lost SEC_LOG, or AUDREF is not as the mode says"; return
@@ -5680,7 +5680,7 @@ audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
     # `make build` in an output directory of the row's own: the configured
     # system's kernel, image table and volume land where the gate's kernels
     # and tables are otherwise, and the image table must be this
-    # configuration's (it binds AUDREF.ELF only with AUDITOR_REF). Slow (the
+    # configuration's (it binds AUDREF.ELF only with USERSPACE_AUDREF). Slow (the
     # images are built afresh), and touches nothing another row reads.
     local out="$work/out"
     if ! (cd "$REPO_ROOT" && AZOS_OUT="$out" KCONFIG_CONFIG="$cfg" env -u CARGO_TARGET_DIR make -s build >"$work/build.log" 2>&1); then
@@ -5728,7 +5728,7 @@ audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
     fi
     if [ "$mode" = off ]; then
         if ls "$work/sec"/SEC*.TXT >/dev/null 2>&1 || grep -aq '\[audref\]\|start AUDREF.ELF' "$log"; then
-            bad; echo "      the reference auditor ran with AUDITOR off (log kept: $log)"; return
+            bad; echo "      the reference auditor ran with AUDIT off (log kept: $log)"; return
         fi
         ok; rm -rf "$work"; return
     fi
@@ -16560,8 +16560,8 @@ else
 fi
 fi; ci_row_end
 
-# The auditor contract (Kconfig AUDITOR) and its reference auditor
-# (AUDITOR_REF), with SEC_LOG on: both on, the contract without its reference
+# The auditor contract (Kconfig AUDIT) and its reference auditor
+# (USERSPACE_AUDREF), with SEC_LOG on: both on, the contract without its reference
 # auditor (`role`), and both off: topology-tests
 # `auditor_tests` (the role holds klog.sec alone, a row without it does not;
 # the keys need format 9 and the option; AUDREF.ELF's row is the role and its
@@ -16577,17 +16577,17 @@ for au_mode in on role off; do
     cp "${KCONFIG_CONFIG:-$REPO_ROOT/.config}" "$au_cfg" 2>/dev/null
     printf 'CONFIG_KLOG=y\nCONFIG_SEC_LOG=y\n# CONFIG_DECISD_SEAL_MARK is not set\n' >>"$au_cfg"
     case "$au_mode" in
-        on) printf 'CONFIG_AUDITOR=y\nCONFIG_AUDITOR_REF=y\n' >>"$au_cfg" ;;
-        role) printf 'CONFIG_AUDITOR=y\n# CONFIG_AUDITOR_REF is not set\n' >>"$au_cfg" ;;
-        off) printf '# CONFIG_AUDITOR is not set\n' >>"$au_cfg" ;;
+        on) printf 'CONFIG_AUDIT=y\nCONFIG_USERSPACE_AUDREF=y\n' >>"$au_cfg" ;;
+        role) printf 'CONFIG_AUDIT=y\n# CONFIG_USERSPACE_AUDREF is not set\n' >>"$au_cfg" ;;
+        off) printf '# CONFIG_AUDIT is not set\n' >>"$au_cfg" ;;
     esac
     if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$au_cfg" python3 -m olddefconfig >/dev/null 2>&1) || ! grep -q '^CONFIG_SEC_LOG=y$' "$au_cfg"; then
         au_bad="$au_bad $au_mode:olddefconfig lost SEC_LOG"; continue
     fi
     au_want=0; [ "$au_mode" = on ] && au_want=1
     au_role=1; [ "$au_mode" = off ] && au_role=0
-    if [ "$(grep -c '^CONFIG_USERSPACE_AUDREF=y$' "$au_cfg")" != "$au_want" ] || [ "$(grep -c '^CONFIG_AUDITOR=y$' "$au_cfg")" != "$au_role" ]; then
-        au_bad="$au_bad $au_mode:AUDITOR or USERSPACE_AUDREF is not as the mode says"; continue
+    if [ "$(grep -c '^CONFIG_USERSPACE_AUDREF=y$' "$au_cfg")" != "$au_want" ] || [ "$(grep -c '^CONFIG_AUDIT=y$' "$au_cfg")" != "$au_role" ]; then
+        au_bad="$au_bad $au_mode:AUDIT or USERSPACE_AUDREF is not as the mode says"; continue
     fi
     au_t="$AZOS_OUT/target/host-canary/auditor-$au_mode"
     au_p=$(cd "${REPO_ROOT}/tests/host/topology-tests" && KCONFIG_CONFIG="$au_cfg" CARGO_TARGET_DIR="$au_t-topo" "$CARGO" test --release -- auditor_tests:: 2>&1)

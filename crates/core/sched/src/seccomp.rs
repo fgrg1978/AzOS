@@ -1146,7 +1146,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, NODE_FSYNC, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
         ifaces: NO_IFACES,
     },
-    // The reference auditor (Kconfig AUDITOR_REF): logd's shape over the
+    // The reference auditor (Kconfig USERSPACE_AUDREF): logd's shape over the
     // security ring alone. Maps the ring its row grants (`SYS_CAP_INFO`,
     // `MEMOBJ_ACQUIRE`, `SYS_MO_MAP` read-only), sleeps between periods
     // (`SYS_SLEEP_UNTIL`), and writes its files beneath the root directory

@@ -173,6 +173,10 @@ menu "Logging, tracing and inspection"
 source "config/kernel/Kconfig.trace"
 endmenu # Logging, tracing and inspection
 
+menu "Security auditors"
+source "config/subsys/Kconfig.audit"
+endmenu # Security auditors
+
 menu "Lock dependency checker"
 source "config/kernel/Kconfig.lockdep"
 endmenu # Lock dependency checker

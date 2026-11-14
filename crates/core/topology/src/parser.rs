@@ -117,7 +117,7 @@ pub enum ParseError {
 /// Format 8 (TOPO-ROWS-C) adds the task keys `security_boundary`,
 /// `partition_id` and `mem_pages_max`, the guest keys `passthrough`, `static`, `pcpus` and
 /// `mem_base`, and the sections of [`Kind8`]. Format 9 adds the task key
-/// `auditor` and the signer key `auditor` (Kconfig `AUDITOR`; without it
+/// `auditor` and the signer key `auditor` (Kconfig `AUDIT`; without it
 /// both are refused, `ParseError::Unsupported`). The new
 /// SCHED.TOML keys (`isolcpus`, a class's `envelope` and `principal`) carry no
 /// format: that file has none, and its hash is bound by the signed CAPS.TOM.
@@ -1827,7 +1827,7 @@ fn handle_task_kv<'a>(
             if format < 9 {
                 return Err(ParseError::FieldNeedsFormat);
             }
-            if !azos_limits::AUDITOR {
+            if !azos_limits::AUDIT {
                 return Err(ParseError::Unsupported);
             }
             ext.auditor = bool_only(after)?;
@@ -3364,7 +3364,7 @@ impl<'a> SignerStage<'a> {
 
     /// One kv line: `key_id = "<64 hex>"`, `rt = bool`, `mem_pages_max = N`,
     /// `warrants = ["kind:prefix", ...]`, `auditor = bool` (format 9, Kconfig
-    /// `AUDITOR`), each at most once.
+    /// `AUDIT`), each at most once.
     fn kv(&mut self, line: &'a [u8], format: u8) -> Result<(), ParseError> {
         let (key, after) = take_ident(line)?;
         let after = skip_inline_ws(after);
@@ -3398,7 +3398,7 @@ impl<'a> SignerStage<'a> {
                 if format < 9 {
                     return Err(ParseError::FieldNeedsFormat);
                 }
-                if !azos_limits::AUDITOR {
+                if !azos_limits::AUDIT {
                     return Err(ParseError::Unsupported);
                 }
                 let (b, tail) = parse_bool(after)?;

@@ -9,13 +9,13 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Added
 
-- The auditor contract (Kconfig `AUDITOR`, `userspace/lib/audit`, contract version 1): the
+- The auditor contract (Kconfig `AUDIT`, `userspace/lib/audit`, contract version 1): the
   sealed security log's ring alone (`MemObj klog.sec`) for rows of the auditor role,
   certified by the topology's signer (`auditor = true` on a row and on a `[signer.NAME]`,
   CAPS.TOML format 9), read with a cursor of the reader's own; seclog 6 only, another major
   refused by name; records of a later minor kept (`Other`, `Opaque`), an unknown trust claim
   refused. The reference auditor `AUDREF.ELF`
-  (Kconfig `AUDITOR_REF`) keeps the security records in `SECn.TXT` files of its own, in
+  (Kconfig `USERSPACE_AUDREF`) keeps the security records in `SECn.TXT` files of its own, in
   `logd`'s line format (`userspace/lib/logstore`, shared with `logd`).
 
 - The sealed security log, format 6.0 (`crates/core/seclog`, `userspace/services/logd`): 32

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `AUDREF.ELF`: the AzOS reference auditor (Kconfig `AUDITOR_REF`).
+//! `AUDREF.ELF`: the AzOS reference auditor (Kconfig `USERSPACE_AUDREF`).
 //!
 //! The auditor contract's first client, built against what a certified
 //! vendor's auditor gets and nothing else: the contract's SDK
@@ -112,7 +112,7 @@ fn ticks(hz: u64) -> u64 {
 #[sys::main(panic_exit = 70)]
 fn run() -> i32 {
     let Some(region) = azos_audit::map() else {
-        say(b"audref: no klog.sec granted (Kconfig AUDITOR off, or the row has none)\n");
+        say(b"audref: no klog.sec granted (Kconfig AUDIT off, or the row has none)\n");
         return 0;
     };
     let rd = match azos_audit::Reader::open(&region) {

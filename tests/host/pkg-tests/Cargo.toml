@@ -15,7 +15,7 @@ description = "Host-side tests for signed application packages (crates/core/pkg)
 #   cargo test --offline --features pkg-image-canary
 #   cargo test --offline --features pkg-import-canary
 #   cargo test --offline --features pkg-receive-canary
-#   cargo test --offline --features pkg-auditor-ceiling-canary   (with AUDITOR on)
+#   cargo test --offline --features pkg-auditor-ceiling-canary   (with AUDIT on)
 #   cargo test --offline --features pkg-epoch-canary
 #   cargo test --offline --features pkg-trial-canary
 #   cargo test --offline --features pkg-parse-bounds-canary

@@ -2337,7 +2337,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_mem_pages(EXT4D_MEM_PAGES);
         topo.set_last_task_start(true);
     }
-    // The reference auditor (`userspace/services/audref`, Kconfig AUDITOR_REF):
+    // The reference auditor (`userspace/services/audref`, Kconfig USERSPACE_AUDREF):
     // the auditor role and the grant a certified vendor's row would ask for,
     // the sealed log's ring alone (`MemObj klog.sec`, `READ|MAP`), and its own
     // tree for its files; no endpoint, no network, no action. At the tools'
@@ -3928,7 +3928,7 @@ const LOGD_CAPS: &[CapSpec] = if azos_limits::SEC_LOG {
 /// The reference auditor (`userspace/services/audref`).
 pub const TASK_AUDREF_IMAGE: &[u8] = b"AUDREF.ELF";
 /// Does the built-in topology carry its row? Exactly with its image (Kconfig
-/// `USERSPACE_AUDREF`, which only `AUDITOR_REF` builds).
+/// `USERSPACE_AUDREF`).
 pub const AUDREF_ROW: bool = azos_limits::USERSPACE_AUDREF;
 /// Frame budget of `AUDREF.ELF`: image, stack, page tables, its batch and
 /// line buffers, as `LOGD.ELF`'s; the ring's mapping is booked to the region.

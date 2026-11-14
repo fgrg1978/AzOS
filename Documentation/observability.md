@@ -709,7 +709,7 @@ before the page allocator exists sit in a small region in `.bss` (the kernel log
 `KLOG_EARLY_ENTRIES`, the decision ring at its full depth) until `kernel_main` creates the
 object (`kernel/src/boot/klog_region.rs`) and the handover copies them under their own
 sequence numbers, so a decision's id names the same record before and after. With Kconfig
-`DECISD_SEAL_MARK` or `AUDITOR` the security ring, the region's last, is a segment of its own:
+`DECISD_SEAL_MARK` or `AUDIT` the security ring, the region's last, is a segment of its own:
 it starts on a page behind a header of its own (`azos_rings::region::record::Layout`), and its
 pages are a second kernel object over the same frames (`MemObj klog.sec`, `READ|MAP`: the
 decision server's, and the rows of the auditor role), which opens as a region of that one
@@ -718,7 +718,7 @@ sink reads it as before. Each ring's descriptor names the version of its records
 security ring's is `azos_seclog::VERSION`, the format's major), so a reader of the segment alone checks it before
 it reads a record.
 
-**Auditors** (Kconfig `AUDITOR`): the readers of `klog.sec` build on one SDK,
+**Auditors** (Kconfig `AUDIT`): the readers of `klog.sec` build on one SDK,
 `userspace/lib/audit` (contract version 1). It maps the grant, keeps the reader's cursor in the
 reader's memory (any number of readers share the object; none writes it), refuses a ring of
 another major of the records' format (seclog 6; the refusal names both versions), reports the
@@ -728,7 +728,7 @@ unknown kind `Record::Opaque`, a longer record's extra bytes are ignored, the co
 have their 32 fixed slots, and a trust claim it does not know is `Record::Refused`, never
 skipped. A reader's own lap is its loss, not a
 declaration: the kernel declares the losses of `logd` alone. The reference auditor
-(`AUDREF.ELF`, Kconfig `AUDITOR_REF`) copies every record to its own ring of `SECn.TXT` files in
+(`AUDREF.ELF`, Kconfig `USERSPACE_AUDREF`) copies every record to its own ring of `SECn.TXT` files in
 `/fat/AUDIT`, in `logd`'s line format (the store is `userspace/lib/logstore`, both sinks'), with
 its own retention (`AUDREF_FILE_KB`, `AUDREF_FILES_KEEP`); see [services.md](services.md#audref).
 
