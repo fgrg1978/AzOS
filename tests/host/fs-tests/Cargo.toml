@@ -19,6 +19,10 @@ doctest = false
 # The durability table's canaries (crates/drivers/api): the `durability_table`
 # rows of a device without FUA go red (sync), of one with FUA (dropped).
 sync-without-flush-canary = ["azos_drv_api/sync-without-flush-canary"]
+# Kconfig BLK_FUA off: no device's FUA is relied on, so every commit ends with
+# a flush (`durability_table`'s `*_follows_blk_fua` rows, gate row
+# "fs: BLK_FUA off").
+blk-fua-off = ["azos_limits/blk-fua-off"]
 fua-silently-dropped-canary = ["azos_drv_api/fua-silently-dropped-canary"]
 # Round 48 canary: per-descriptor offsets (see crates/fs).
 fd-private-offset-canary = []

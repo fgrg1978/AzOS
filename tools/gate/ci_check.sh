@@ -13203,6 +13203,8 @@ host_job host_canary_row "ext4: a key's floor in stat, listing and statfs canary
 host_job host_canary_row "ext4: a key's floor in an open of a link canary" fs-tests endpoint-floor-canary a_link_out_of_the_callers_directory_is_not_opened
 host_job host_canary_row "ext4: a link in the granted directory's path canary" ext4-tests escape-canary a_link_in_the_granted_directorys_path_is_refused
 host_job host_canary_row "ext4: the handlers do not tell the root canary (syscall)" syscall-tests beneath-root-canary stat_listing_and_statfs_name_the_directory_they_are_rooted_at
+host_job host_feature_row "fs: BLK_FUA off, a commit ends with a flush" fs-tests blk-fua-off a_commit_on_a_fua_device_follows_blk_fua
+host_job host_feature_row "fs: BLK_FUA off, azvol commits with a flush" fs-tests blk-fua-off an_azvol_commit_on_a_fua_device_follows_blk_fua
 host_job host_canary_row "fs: a sync on a device without FUA ends without a flush canary" fs-tests sync-without-flush-canary sync_without_fua_ends_with_a_flush
 host_job host_canary_row "fs: the durability table drops a native FUA canary" fs-tests fua-silently-dropped-canary meta_commit_with_fua_is_one_fua_write
 host_job host_canary_row "fs: azvol commits its superblock without the FUA canary" fs-tests fua-silently-dropped-canary an_azvol_commit_ends_with_the_meta_commit_row

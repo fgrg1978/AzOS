@@ -53,10 +53,11 @@ pub const FS_DEFERRED_FREE_SLOTS: usize = 8;
 /// Kconfig `BLK_DISCARD` (the batched member), `BLK_FUA` and `FS_DISCARD_RUNS`
 /// (fat32.rs's discard of released chains and its FUA commit run): the shipped
 /// defaults of a large board, so the suites run the discard and FUA paths.
+/// `BLK_FUA` off is the suite's `blk-fua-off` cell.
 pub const BLK_DISCARD_OFF: bool = false;
 pub const BLK_DISCARD_ONLINE: bool = false;
 pub const BLK_DISCARD_BATCHED: bool = true;
-pub const BLK_FUA: bool = true;
+pub const BLK_FUA: bool = !cfg!(feature = "blk-fua-off");
 pub const FS_DISCARD_RUNS: usize = 16;
 /// Kconfig `FS_MAX_HOLE_KB` (the largest hole a write zero-fills): the shipped
 /// default.

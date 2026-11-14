@@ -155,6 +155,52 @@ fn an_azvol_commit_ends_with_the_meta_commit_row() {
     }
 }
 
+/// A device with native FUA as the build reports it: `blkdev`'s geometry is
+/// `BLK_FUA && caps.fua`, so with Kconfig `BLK_FUA` off the table never sees
+/// the FUA.
+fn native_fua_device() -> Rec {
+    Rec::new(azos_limits::BLK_FUA)
+}
+
+/// The rows on a device that has FUA, by Kconfig `BLK_FUA`: on, a commit is
+/// one FUA write; off (`blk-fua-off` cell), the write and a flush, and no FUA
+/// is sent. A data write asks for nothing either way.
+#[test]
+fn a_commit_on_a_fua_device_follows_blk_fua() {
+    for op in [FsOp::Sync, FsOp::MetaCommit] {
+        let mut d = native_fua_device();
+        write_durable(&mut d, op, 4, &[0u8; SECTOR]).unwrap();
+        if azos_limits::BLK_FUA {
+            assert!(matches!(d.log[..], [Rq::Write(f)] if f & FLAG_FUA != 0), "{op:?} on: {:?}", d.log);
+        } else {
+            assert_eq!(d.log, [Rq::Write(0), Rq::Flush], "{op:?} off");
+        }
+    }
+    let mut d = native_fua_device();
+    write_durable(&mut d, FsOp::DataWrite, 4, &[0u8; SECTOR]).unwrap();
+    assert_eq!(d.log, [Rq::Write(0)]);
+}
+
+/// azvol's commit on a device that has FUA, by Kconfig `BLK_FUA`: on, the
+/// superblock is one FUA write after the data barrier; off, the write and a
+/// flush, as on a device without FUA.
+#[test]
+fn an_azvol_commit_on_a_fua_device_follows_blk_fua() {
+    use azvol::layout::Kind;
+    use azvol::{FormatOptions, Volume, BLOCK_SIZE};
+    let mut d = native_fua_device();
+    d.sectors = 256 * (BLOCK_SIZE / SECTOR) as u64;
+    let mut v = Volume::format(Img(d, vec![0; 256 * BLOCK_SIZE]), &FormatOptions { block_count: None, label: b"fua", uuid: [5; 16], time_ns: 1_000 }).unwrap();
+    let f = v.create(1, b"f", Kind::File, 0o644).unwrap();
+    v.write(f, 0, &[7u8; 100]).unwrap();
+    v.device_mut().0.log.clear();
+    v.commit().unwrap();
+    let log = &v.device().0.log;
+    let row: &[Rq] = if azos_limits::BLK_FUA { &[Rq::Flush, Rq::Write(FLAG_FUA)] } else { &[Rq::Flush, Rq::Write(0), Rq::Flush] };
+    assert!(log.windows(row.len()).any(|w| w == row), "BLK_FUA={}: {log:?}", azos_limits::BLK_FUA);
+    assert!(azos_limits::BLK_FUA || log.iter().all(|r| !matches!(r, Rq::Write(f) if f & FLAG_FUA != 0)), "no FUA with BLK_FUA off: {log:?}");
+}
+
 /// [`Rec`] with the bytes, so a volume can be formatted and read back.
 struct Img(Rec, Vec<u8>);
 

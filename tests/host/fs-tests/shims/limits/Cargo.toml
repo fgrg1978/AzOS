@@ -6,5 +6,9 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "Host stand-in for the generated `azos_limits` constants that crates/fs/src/vfs.rs reads."
 
+[features]
+# Kconfig BLK_FUA off (fs-tests' `blk-fua-off` cell).
+blk-fua-off = []
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
