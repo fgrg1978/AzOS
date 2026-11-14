@@ -305,7 +305,9 @@ impl Model {
     }
 }
 
-impl K1Regs for Model {
+azos_drvkit::model32!(Model);
+
+impl Model {
     fn rd(&self, off: usize) -> u32 {
         self.accesses.set(self.accesses.get() + 1);
         match off {

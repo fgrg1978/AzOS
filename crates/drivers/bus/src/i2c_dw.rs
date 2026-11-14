@@ -37,10 +37,11 @@
 //! `i2c-designware-master.c` (the "DW default" condition), which follow the
 //! DW_apb_i2c databook's timing equations.
 //!
-//! Pure: registers through [`DwRegs`], so `tests/host/drivers-tests` runs it
+//! Pure: registers through `azos_drvkit::Mmio`, so `tests/host/drivers-tests` runs it
 //! against a modelled register file.
 
-use crate::i2c_txn::{DwRegs, ENABLE_STATUS_IC_EN, IC_CLR_INTR, IC_ENABLE, IC_ENABLE_STATUS, IC_INTR_MASK};
+use crate::i2c_txn::{ENABLE_STATUS_IC_EN, IC_CLR_INTR, IC_ENABLE, IC_ENABLE_STATUS, IC_INTR_MASK};
+use azos_drvkit::Mmio;
 
 pub const IC_CON: usize = 0x00;
 pub const IC_SS_SCL_HCNT: usize = 0x14;
@@ -266,8 +267,8 @@ pub fn sda_hold_value(ic_clk_hz: u64, hold_ns: u32) -> u32 {
 }
 
 /// Is the window a DesignWare I2C? Its `IC_COMP_TYPE`, or why not.
-pub fn identify<R: DwRegs + ?Sized>(r: &R) -> Result<(), InitError> {
-    match r.rd(IC_COMP_TYPE) {
+pub fn identify<R: Mmio + ?Sized>(r: &R) -> Result<(), InitError> {
+    match r.read32(IC_COMP_TYPE) {
         COMP_TYPE_DW => Ok(()),
         other => Err(InitError::NotDesignWare(other)),
     }
@@ -278,10 +279,10 @@ pub fn identify<R: DwRegs + ?Sized>(r: &R) -> Result<(), InitError> {
 /// its interrupts masked: `i2c_txn` enables it per transaction, after
 /// writing `IC_TAR` (which only a disabled controller takes).
 /// `fallback_rx_depth`: the RX FIFO depth when the IP encodes none.
-pub fn init_master<R: DwRegs + ?Sized>(r: &R, t: &Timing, fallback_rx_depth: usize) -> Result<Setup, InitError> {
+pub fn init_master<R: Mmio + ?Sized>(r: &R, t: &Timing, fallback_rx_depth: usize) -> Result<Setup, InitError> {
     identify(r)?;
     let mode = Mode::from_bus_hz(t.bus_hz).ok_or(InitError::UnsupportedRate(t.bus_hz))?;
-    let param1 = r.rd(IC_COMP_PARAM_1);
+    let param1 = r.read32(IC_COMP_PARAM_1);
     if let Some(max) = ip_max_speed(param1) {
         // 1: standard only. Fast and fast plus share `IC_FS_SCL_*` (2).
         if max == 1 && mode != Mode::Standard {
@@ -292,10 +293,10 @@ pub fn init_master<R: DwRegs + ?Sized>(r: &R, t: &Timing, fallback_rx_depth: usi
         Some((rx, _tx)) => (rx, true),
         None => (fallback_rx_depth, false),
     };
-    let version = r.rd(IC_COMP_VERSION);
+    let version = r.read32(IC_COMP_VERSION);
 
-    r.wr(IC_ENABLE, 0);
-    if !(0..DISABLE_POLLS).any(|_| r.rd(IC_ENABLE_STATUS) & ENABLE_STATUS_IC_EN == 0) {
+    r.write32(IC_ENABLE, 0);
+    if !(0..DISABLE_POLLS).any(|_| r.read32(IC_ENABLE_STATUS) & ENABLE_STATUS_IC_EN == 0) {
         return Err(InitError::StillEnabled);
     }
 
@@ -303,32 +304,32 @@ pub fn init_master<R: DwRegs + ?Sized>(r: &R, t: &Timing, fallback_rx_depth: usi
     let (hcnt, lcnt, counts) = match t.ic_clk_hz {
         Some(hz) => {
             let (h, l) = counts_for(mode, hz, t).ok_or(InitError::CountsOutOfRange)?;
-            r.wr(hreg, h);
-            r.wr(lreg, l);
+            r.write32(hreg, h);
+            r.write32(lreg, l);
             (h, l, Counts::Computed)
         }
         None => {
-            let (h, l) = (r.rd(hreg) & CNT_MAX, r.rd(lreg) & CNT_MAX);
+            let (h, l) = (r.read32(hreg) & CNT_MAX, r.read32(lreg) & CNT_MAX);
             if h == 0 || l == 0 {
                 return Err(InitError::CountsUnknown);
             }
             (h, l, Counts::Kept)
         }
     };
-    r.wr(IC_CON, CON_MASTER | mode.con_speed() | CON_RESTART_EN | CON_SLAVE_DISABLE);
+    r.write32(IC_CON, CON_MASTER | mode.con_speed() | CON_RESTART_EN | CON_SLAVE_DISABLE);
 
     // The hold time is cycles of ic_clk: only with the clock known.
     let sda_hold = match (t.sda_hold_ns, t.ic_clk_hz) {
         (Some(ns), Some(hz)) if version >= SDA_HOLD_MIN_VERSION => {
             let v = sda_hold_value(hz, ns);
-            r.wr(IC_SDA_HOLD, v);
+            r.write32(IC_SDA_HOLD, v);
             Some(v)
         }
         _ => None,
     };
 
-    r.wr(IC_INTR_MASK, 0);
-    let _ = r.rd(IC_CLR_INTR);
+    r.write32(IC_INTR_MASK, 0);
+    let _ = r.read32(IC_CLR_INTR);
     Ok(Setup { mode, hcnt, lcnt, counts, rx_depth, depth_from_ip, version, sda_hold })
 }
 
@@ -357,12 +358,12 @@ const LPSS_TYPE_I2C: u32 = 0;
 /// Release an LPSS I2C function from reset (put in reset, then released, as
 /// Linux's `intel_lpss_init_dev` does), after checking from `CAPS` that it is
 /// an I2C. `Err(type)`: the function is another LPSS type.
-pub fn lpss_release<R: DwRegs + ?Sized>(r: &R) -> Result<(), u32> {
-    let ty = (r.rd(LPSS_PRIV_CAPS) & LPSS_CAPS_TYPE_MASK) >> LPSS_CAPS_TYPE_SHIFT;
+pub fn lpss_release<R: Mmio + ?Sized>(r: &R) -> Result<(), u32> {
+    let ty = (r.read32(LPSS_PRIV_CAPS) & LPSS_CAPS_TYPE_MASK) >> LPSS_CAPS_TYPE_SHIFT;
     if ty != LPSS_TYPE_I2C {
         return Err(ty);
     }
-    r.wr(LPSS_PRIV_RESETS, 0);
-    r.wr(LPSS_PRIV_RESETS, LPSS_RESETS_FUNC | LPSS_RESETS_IDMA);
+    r.write32(LPSS_PRIV_RESETS, 0);
+    r.write32(LPSS_PRIV_RESETS, LPSS_RESETS_FUNC | LPSS_RESETS_IDMA);
     Ok(())
 }

@@ -50,18 +50,12 @@
 //! `i2c-k1.c:188-218`, one per step: `IRCR.RST_CYC = 1` and `ICR.RSTREQ` until
 //! SDA is released, nine times at most.
 //!
-//! ISA-neutral and free of MMIO: the registers come through [`K1Regs`], so
+//! ISA-neutral and free of MMIO: the registers come through `azos_drvkit::Mmio`, so
 //! `tests/host/drivers-tests` runs this file against a modelled controller.
 //! Board validation (SpacemiT K1) is pending.
 
 use crate::i2c_txn::{BusTxn, I2cBus, TXN_RD_MAX};
-
-/// The controller's registers, by byte offset. The kernel's implementation
-/// is MMIO; the host tests' is a model.
-pub trait K1Regs {
-    fn rd(&self, off: usize) -> u32;
-    fn wr(&self, off: usize, val: u32);
-}
+use azos_drvkit::Mmio;
 
 // Registers (i2c-k1.c:16-20).
 pub const ICR: usize = 0x00;
@@ -200,8 +194,8 @@ impl K1Master {
 
     /// Reset the unit (bring-up, from `i2c_attach`): `UR` now, released by
     /// the first step `ur_hold` ticks after `now`.
-    pub fn reset_unit<R: K1Regs + ?Sized>(&mut self, r: &R, now: u64) {
-        r.wr(ICR, CR_UR);
+    pub fn reset_unit<R: Mmio + ?Sized>(&mut self, r: &R, now: u64) {
+        r.write32(ICR, CR_UR);
         self.recover = Some(Recover::Release { clock: false, at: now });
     }
 
@@ -213,7 +207,7 @@ impl K1Master {
     /// One step (see the module doc). `now` is the clock; `timeout` in the
     /// same units bounds a transaction from its start. Returns the ticket
     /// of a transaction this step finished, if any.
-    pub fn service<R: K1Regs + ?Sized, const D: usize>(
+    pub fn service<R: Mmio + ?Sized, const D: usize>(
         &mut self,
         q: &mut I2cBus<D>,
         r: &R,
@@ -229,9 +223,9 @@ impl K1Master {
             self.begin(r, txn, now);
         }
         let mut a = self.active.take()?;
-        let isr = r.rd(ISR);
+        let isr = r.read32(ISR);
         if isr & SR_EVENTS != 0 {
-            r.wr(ISR, isr & SR_EVENTS);
+            r.write32(ISR, isr & SR_EVENTS);
         }
         if isr & SR_MSD != 0 {
             a.msd = true;
@@ -271,7 +265,7 @@ impl K1Master {
             }
             Phase::Read => {
                 if isr & SR_IRF != 0 {
-                    let b = (r.rd(IDBR) & 0xFF) as u8;
+                    let b = (r.read32(IDBR) & 0xFF) as u8;
                     a.txn.put_rd(&mut a.rx, a.got, b);
                     a.got += 1;
                     if a.got == a.txn.rd_len as usize {
@@ -297,11 +291,11 @@ impl K1Master {
     /// Program the unit for `txn` and make it the transaction on the wire
     /// (i2c-k1.c:259-312, :138-145, :645-647): configuration while disabled, the SDA
     /// glitch fix off, the stale events cleared, then the unit enabled.
-    fn begin<R: K1Regs + ?Sized>(&mut self, r: &R, txn: BusTxn, now: u64) {
-        r.wr(ICR, self.icr_on & !CR_IUE);
-        r.wr(IRCR, r.rd(IRCR) | RCR_SDA_GLITCH_NOFIX);
-        r.wr(ISR, SR_EVENTS);
-        r.wr(ICR, self.icr_on);
+    fn begin<R: Mmio + ?Sized>(&mut self, r: &R, txn: BusTxn, now: u64) {
+        r.write32(ICR, self.icr_on & !CR_IUE);
+        r.write32(IRCR, r.read32(IRCR) | RCR_SDA_GLITCH_NOFIX);
+        r.write32(ISR, SR_EVENTS);
+        r.write32(ICR, self.icr_on);
         self.active = Some(Active {
             txn,
             phase: Phase::WaitIdle,
@@ -315,19 +309,19 @@ impl K1Master {
 
     /// Send START and the address byte of the write part, or of the read
     /// part (`read`).
-    fn start_part<R: K1Regs + ?Sized>(&self, r: &R, a: &mut Active, read: bool) {
-        r.wr(IDBR, (a.txn.addr as u32) << 1 | read as u32);
-        r.wr(ICR, self.icr_on | CR_START | CR_TB);
+    fn start_part<R: Mmio + ?Sized>(&self, r: &R, a: &mut Active, read: bool) {
+        r.write32(IDBR, (a.txn.addr as u32) << 1 | read as u32);
+        r.write32(ICR, self.icr_on | CR_START | CR_TB);
         a.phase = Phase::Addr { read };
     }
 
     /// Put the next write byte in `IDBR` and start it; the last byte of a
     /// write-only transaction carries STOP, and then only `MSD` is left.
-    fn put_byte<R: K1Regs + ?Sized>(&self, r: &R, a: &mut Active) {
-        r.wr(IDBR, a.txn.wr_byte(a.sent) as u32);
+    fn put_byte<R: Mmio + ?Sized>(&self, r: &R, a: &mut Active) {
+        r.write32(IDBR, a.txn.wr_byte(a.sent) as u32);
         a.sent += 1;
         let last = a.sent == a.txn.wr_len as usize && a.txn.rd_len == 0;
-        r.wr(ICR, self.icr_on | CR_TB | if last { CR_STOP } else { 0 });
+        r.write32(ICR, self.icr_on | CR_TB | if last { CR_STOP } else { 0 });
         if last {
             a.phase = Phase::Stop;
         }
@@ -335,13 +329,13 @@ impl K1Master {
 
     /// Start the receive of the next read byte. The LAST one is started with
     /// ACKNAK (the master's NACK) and STOP (i2c-k1.c:341-348, :466-474).
-    fn trigger_read<R: K1Regs + ?Sized>(&self, r: &R, a: &Active) {
+    fn trigger_read<R: Mmio + ?Sized>(&self, r: &R, a: &Active) {
         let last = a.got + 1 == a.txn.rd_len as usize;
-        r.wr(ICR, self.icr_on | CR_TB | if last { CR_STOP | CR_ACKNAK } else { 0 });
+        r.write32(ICR, self.icr_on | CR_TB | if last { CR_STOP | CR_ACKNAK } else { 0 });
     }
 
     /// The unit is disabled and the result stored.
-    fn complete<R: K1Regs + ?Sized, const D: usize>(
+    fn complete<R: Mmio + ?Sized, const D: usize>(
         &mut self,
         q: &mut I2cBus<D>,
         r: &R,
@@ -349,7 +343,7 @@ impl K1Master {
         ok: bool,
         now: u64,
     ) -> u32 {
-        r.wr(ICR, self.icr_on & !CR_IUE);
+        r.write32(ICR, self.icr_on & !CR_IUE);
         let ticket = a.txn.ticket;
         // An `ext` transaction read into the caller's buffer: nothing to hand over.
         let got = if a.txn.ext.is_some() { 0 } else { a.got };
@@ -359,7 +353,7 @@ impl K1Master {
 
     /// End `a` as failed and start the unit's recovery: a reset always, the
     /// bus-clocking too after a timeout. `isr` classifies an error.
-    fn fail<R: K1Regs + ?Sized, const D: usize>(
+    fn fail<R: Mmio + ?Sized, const D: usize>(
         &mut self,
         q: &mut I2cBus<D>,
         r: &R,
@@ -379,29 +373,29 @@ impl K1Master {
             }
         }
         let ticket = self.complete(q, r, a, false, now);
-        r.wr(ICR, CR_UR);
+        r.write32(ICR, CR_UR);
         self.recover = Some(Recover::Release { clock: timed_out, at: now });
         ticket
     }
 
-    fn recover_step<R: K1Regs + ?Sized>(&mut self, r: &R, rec: Recover, now: u64) {
+    fn recover_step<R: Mmio + ?Sized>(&mut self, r: &R, rec: Recover, now: u64) {
         match rec {
             Recover::Release { clock, at } => {
                 if now.saturating_sub(at) < self.ur_hold {
                     return;
                 }
-                r.wr(ICR, 0);
+                r.write32(ICR, 0);
                 self.recover = clock.then_some(Recover::Clock { cycles: 0 });
             }
             Recover::Clock { cycles } => {
-                if r.rd(IBMR) & BMR_SDA != 0 {
+                if r.read32(IBMR) & BMR_SDA != 0 {
                     self.recover = None;
                 } else if cycles >= RESET_CLOCKS_MAX {
                     self.stuck = self.stuck.wrapping_add(1);
                     self.recover = None;
                 } else {
-                    r.wr(IRCR, 1);
-                    r.wr(ICR, CR_RSTREQ);
+                    r.write32(IRCR, 1);
+                    r.write32(ICR, CR_RSTREQ);
                     self.recover = Some(Recover::Clock { cycles: cycles + 1 });
                 }
             }

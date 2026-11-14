@@ -4364,7 +4364,9 @@ mod i2c_txn_model {
         }
     }
 
-    impl DwRegs for Model {
+    azos_drvkit::model32!(Model);
+
+    impl Model {
         fn rd(&self, off: usize) -> u32 {
             self.accesses.set(self.accesses.get() + 1);
             match off {
@@ -4657,7 +4659,7 @@ mod i2c_dw;
 #[cfg(test)]
 mod i2c_dw_tests {
     use super::i2c_dw::*;
-    use super::i2c_txn::{DwRegs, IC_ENABLE, IC_ENABLE_STATUS, IC_INTR_MASK};
+    use super::i2c_txn::{IC_ENABLE, IC_ENABLE_STATUS, IC_INTR_MASK};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
@@ -4692,7 +4694,9 @@ mod i2c_dw_tests {
         }
     }
 
-    impl DwRegs for Regs {
+    azos_drvkit::model32!(Regs);
+
+    impl Regs {
         fn rd(&self, off: usize) -> u32 {
             match off {
                 IC_ENABLE_STATUS => (self.stuck || self.get(IC_ENABLE) & 1 != 0) as u32,

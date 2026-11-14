@@ -37,10 +37,12 @@
 //! without `IC_STATUS.TFNF` (a DesignWare controller silently drops a write
 //! to a full TX FIFO).
 //!
-//! ISA-neutral and free of MMIO: the registers come through [`DwRegs`], so
+//! ISA-neutral and free of MMIO: the registers come through `azos_drvkit::Mmio`, so
 //! `tests/host/drivers-tests` runs this file against a modelled controller.
 //! The controller's bring-up is `crate::i2c_dw`. Board validation (VisionFive
 //! 2, Raspberry Pi 5, Intel LPSS) is pending: QEMU has no DesignWare I2C.
+
+use azos_drvkit::Mmio;
 
 /// Largest write part of one transaction (a register address and a few
 /// bytes).
@@ -79,13 +81,6 @@ pub const STATUS_RFNE: u32 = 1 << 3;
 // IC_DATA_CMD bits.
 pub const CMD_READ: u32 = 1 << 8;
 pub const CMD_STOP: u32 = 1 << 9;
-
-/// The controller's registers, by byte offset. The kernel's implementation
-/// is MMIO; the host tests' is a model.
-pub trait DwRegs {
-    fn rd(&self, off: usize) -> u32;
-    fn wr(&self, off: usize, val: u32);
-}
 
 /// The caller's own buffers for a transaction it waits for
 /// ([`I2cBus::submit_ext`]): any length, no copy. Valid until the
@@ -297,7 +292,7 @@ impl<const D: usize> I2cBus<D> {
     /// One step of the controller (see the module doc). `now` is the clock;
     /// `timeout` in the same units bounds a transaction from its start.
     /// Returns the ticket of a transaction this step finished, if any.
-    pub fn service<R: DwRegs + ?Sized>(&mut self, r: &R, now: u64, timeout: u64) -> Option<u32> {
+    pub fn service<R: Mmio + ?Sized>(&mut self, r: &R, now: u64, timeout: u64) -> Option<u32> {
         if self.active.is_none() {
             let txn = self.pop_next()?;
             self.start(r, txn, now);
@@ -310,9 +305,9 @@ impl<const D: usize> I2cBus<D> {
             }
             return None;
         }
-        let raw = r.rd(IC_RAW_INTR_STAT);
+        let raw = r.read32(IC_RAW_INTR_STAT);
         if raw & INTR_TX_ABRT != 0 {
-            let _ = r.rd(IC_CLR_TX_ABRT);
+            let _ = r.read32(IC_CLR_TX_ABRT);
             self.aborts = self.aborts.wrapping_add(1);
             return Some(self.finish(r, false, now));
         }
@@ -327,7 +322,7 @@ impl<const D: usize> I2cBus<D> {
         };
         if complete {
             if raw & INTR_STOP_DET != 0 {
-                let _ = r.rd(IC_CLR_STOP_DET);
+                let _ = r.read32(IC_CLR_STOP_DET);
             }
             return Some(self.finish(r, true, now));
         }
@@ -343,9 +338,9 @@ impl<const D: usize> I2cBus<D> {
     /// while enabled (unless built with `IC_DYNAMIC_TAR_UPDATE`, which
     /// nothing here may assume): the second device on a bus would be sent the
     /// first one's transaction.
-    fn start<R: DwRegs + ?Sized>(&mut self, r: &R, txn: BusTxn, now: u64) {
-        r.wr(IC_INTR_MASK, 0);
-        r.wr(IC_ENABLE, 0);
+    fn start<R: Mmio + ?Sized>(&mut self, r: &R, txn: BusTxn, now: u64) {
+        r.write32(IC_INTR_MASK, 0);
+        r.write32(IC_ENABLE, 0);
         self.active = Some(Active { txn, sent: 0, got: 0, rx: [0; TXN_RD_MAX], started: now, armed: false });
     }
 
@@ -354,33 +349,33 @@ impl<const D: usize> I2cBus<D> {
     /// step), address the transaction's device and enable. Returns whether
     /// the transaction is armed; `false`: the controller still reads enabled,
     /// look again next step (the timeout bounds it).
-    fn arm<R: DwRegs + ?Sized>(&mut self, r: &R) -> bool {
+    fn arm<R: Mmio + ?Sized>(&mut self, r: &R) -> bool {
         let depth = self.fifo_depth;
         let Some(a) = self.active.as_mut() else { return false };
         if a.armed {
             return true;
         }
-        if r.rd(IC_ENABLE_STATUS) & ENABLE_STATUS_IC_EN != 0 {
+        if r.read32(IC_ENABLE_STATUS) & ENABLE_STATUS_IC_EN != 0 {
             return false;
         }
-        r.wr(IC_TAR, a.txn.addr as u32);
-        r.wr(IC_ENABLE, 1);
-        let _ = r.rd(IC_CLR_INTR);
+        r.write32(IC_TAR, a.txn.addr as u32);
+        r.write32(IC_ENABLE, 1);
+        let _ = r.read32(IC_CLR_INTR);
         // RX_FULL fires once the whole read (or a FIFO's worth) is in;
         // TX_EMPTY at half the FIFO, so the refill overlaps the wire.
         let rd = (a.txn.rd_len as usize).clamp(1, depth);
-        r.wr(IC_RX_TL, (rd - 1) as u32);
-        r.wr(IC_TX_TL, (depth / 2) as u32);
+        r.write32(IC_RX_TL, (rd - 1) as u32);
+        r.write32(IC_TX_TL, (depth / 2) as u32);
         a.armed = true;
-        r.wr(IC_INTR_MASK, INTR_TX_EMPTY | INTR_RX_FULL | INTR_TX_ABRT | INTR_STOP_DET);
+        r.write32(IC_INTR_MASK, INTR_TX_EMPTY | INTR_RX_FULL | INTR_TX_ABRT | INTR_STOP_DET);
         true
     }
 
     /// Move what the RX FIFO holds into the transaction.
-    fn collect<R: DwRegs + ?Sized>(&mut self, r: &R) {
+    fn collect<R: Mmio + ?Sized>(&mut self, r: &R) {
         let Some(a) = self.active.as_mut() else { return };
-        while a.got < a.txn.rd_len as usize && r.rd(IC_STATUS) & STATUS_RFNE != 0 {
-            let b = (r.rd(IC_DATA_CMD) & 0xFF) as u8;
+        while a.got < a.txn.rd_len as usize && r.read32(IC_STATUS) & STATUS_RFNE != 0 {
+            let b = (r.read32(IC_DATA_CMD) & 0xFF) as u8;
             a.txn.put_rd(&mut a.rx, a.got, b);
             a.got += 1;
         }
@@ -389,7 +384,7 @@ impl<const D: usize> I2cBus<D> {
     /// Push commands while the TX FIFO has room and, for reads, while the RX
     /// FIFO has room for every read in flight. Masks `TX_EMPTY` once the
     /// last command is in.
-    fn refill<R: DwRegs + ?Sized>(&mut self, r: &R) {
+    fn refill<R: Mmio + ?Sized>(&mut self, r: &R) {
         let depth = self.fifo_depth;
         let Some(a) = self.active.as_mut() else { return };
         let wr_len = a.txn.wr_len as usize;
@@ -402,23 +397,23 @@ impl<const D: usize> I2cBus<D> {
                     break;
                 }
             }
-            if r.rd(IC_STATUS) & STATUS_TFNF == 0 {
+            if r.read32(IC_STATUS) & STATUS_TFNF == 0 {
                 break;
             }
             let last = a.sent + 1 == total;
             let stop = if last { CMD_STOP } else { 0 };
             let cmd = if a.sent < wr_len { a.txn.wr_byte(a.sent) as u32 } else { CMD_READ };
-            r.wr(IC_DATA_CMD, cmd | stop);
+            r.write32(IC_DATA_CMD, cmd | stop);
             a.sent += 1;
         }
         if a.sent == total {
-            r.wr(IC_INTR_MASK, INTR_RX_FULL | INTR_TX_ABRT | INTR_STOP_DET);
+            r.write32(IC_INTR_MASK, INTR_RX_FULL | INTR_TX_ABRT | INTR_STOP_DET);
         }
     }
 
-    fn finish<R: DwRegs + ?Sized>(&mut self, r: &R, ok: bool, now: u64) -> u32 {
-        r.wr(IC_INTR_MASK, 0);
-        let _ = r.rd(IC_CLR_INTR);
+    fn finish<R: Mmio + ?Sized>(&mut self, r: &R, ok: bool, now: u64) -> u32 {
+        r.write32(IC_INTR_MASK, 0);
+        let _ = r.read32(IC_CLR_INTR);
         let a = self.active.take().expect("finish with no active transaction");
         let ticket = a.txn.ticket;
         self.done[ticket as usize % D] = Completion { ticket, ok, rd: a.rx, rd_len: a.txn.rd_len, at: now };

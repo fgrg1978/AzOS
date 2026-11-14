@@ -459,24 +459,16 @@ mod board {
         (0..I2C_BUS_COUNT).filter(|&i| BUSES.base(i).is_some()).count()
     }
 
-    /// A controller's register window, by byte offset.
-    pub(super) struct Mmio(pub(super) usize);
+    /// A controller's register window.
+    pub(super) type Mmio = azos_drvkit::Window;
 
-    impl Mmio {
-        #[inline(always)]
-        pub(super) fn rd32(&self, off: usize) -> u32 {
-            // SAFETY: `self.0` is a window the hardware bus mapped for a bound
-            // device (a node's `reg`, an LPSS function's BAR 0: the caller of
-            // `i2c_attach` / `i2c_lpss_release`), and `off` is a register of
-            // the IP or of the LPSS private block inside that window.
-            unsafe { azos_arch_api::mmio::read32(self.0 + off) }
-        }
-
-        #[inline(always)]
-        pub(super) fn wr32(&self, off: usize, val: u32) {
-            // SAFETY: as `rd32`.
-            unsafe { azos_arch_api::mmio::write32(self.0 + off, val) }
-        }
+    /// The window at `base`: one the hardware bus mapped for a bound device (a
+    /// node's `reg`, an LPSS function's BAR 0: the caller of `i2c_attach` /
+    /// `i2c_lpss_release`), holding every register of the IP and of the LPSS
+    /// private block the engines touch.
+    pub(super) fn regs(base: usize) -> Mmio {
+        // SAFETY: as the doc says.
+        unsafe { azos_drvkit::Window::new(base) }
     }
 
     /// Why [`i2c_attach`] did not make a bus of a controller.
@@ -504,12 +496,12 @@ mod board {
         if base == 0 || (0..I2C_BUS_COUNT).any(|i| BUSES.base(i) == Some(base)) {
             return Err(AttachError::Taken);
         }
-        let found = ctl::probe(&Mmio(base), cfg).map_err(AttachError::Refused)?;
+        let found = ctl::probe(&regs(base), cfg).map_err(AttachError::Refused)?;
         let bus = BUSES.attach_next(base).map_err(|_| AttachError::Taken)? as u8;
         if let Some(slot) = i2c_bus_lock_slot(bus) {
             if let Some(m) = I2C_BUS_LOCKS.get(slot) {
                 let _bus_guard = m.lock();
-                ctl::init_bus(&Mmio(base), slot, &found);
+                ctl::init_bus(&regs(base), slot, &found);
             }
         }
         Ok((bus, found))
@@ -627,7 +619,7 @@ mod board {
         let (Some(m), Some(q)) = (I2C_BUS_LOCKS.get(slot), I2C_QUEUES.get(slot)) else { return false };
         let _bus_guard = m.lock();
         let mut qg = q.lock();
-        ctl::step(&Mmio(base), slot, &mut qg, azos_drv_sys::timebase::now(), xfer_timeout())
+        ctl::step(&regs(base), slot, &mut qg, azos_drv_sys::timebase::now(), xfer_timeout())
     }
 
     azos_common::ro_hook! {
@@ -666,7 +658,7 @@ pub use ctl::i2c_lpss_release;
 
 #[cfg(feature = "i2c-dw")]
 mod ctl {
-    use super::board::Mmio;
+    use super::board::{regs, Mmio};
     use super::{I2C_DW_RX_FIFO_DEPTH, I2C_QUEUES, I2C_TXN_QUEUE_DEPTH};
     use crate::i2c_dw::{self, InitError, Setup, Timing};
 
@@ -676,13 +668,6 @@ mod ctl {
     pub type Probe = Setup;
     /// Why the bring-up refused a controller.
     pub type Refused = InitError;
-
-    impl crate::i2c_txn::DwRegs for Mmio {
-        #[inline]
-        fn rd(&self, off: usize) -> u32 { self.rd32(off) }
-        #[inline]
-        fn wr(&self, off: usize, val: u32) { self.wr32(off, val) }
-    }
 
     /// Before the controller is a bus: check it is a DesignWare I2C and bring
     /// it up as a master from the binding's facts (`i2c_dw::init_master`);
@@ -696,7 +681,7 @@ mod ctl {
     /// [`i2c_attach`](super::i2c_attach) takes the controller at `base`.
     /// `Err(type)`: another LPSS function type, left untouched.
     pub fn i2c_lpss_release(base: usize) -> Result<(), u32> {
-        i2c_dw::lpss_release(&Mmio(base))
+        i2c_dw::lpss_release(&regs(base))
     }
 
     /// The controller is bus `slot`: its queue keeps reads in flight within
@@ -737,7 +722,7 @@ mod ctl {
     use azos_sync::SpinLock;
     use super::board::Mmio;
     use super::{I2C_BUS_COUNT, I2C_TXN_QUEUE_DEPTH};
-    use crate::i2c_k1::{K1Master, K1Regs};
+    use crate::i2c_k1::K1Master;
 
     /// Kconfig `I2C_K1_FAST_MODE`: 400 kHz (fast mode) or 100 kHz.
     const FAST: bool = azos_limits::I2C_K1_FAST_MODE;
@@ -759,13 +744,6 @@ mod ctl {
     /// (`board::step`), the same order `init_bus` takes the first two.
     static MASTERS: [SpinLock<K1Master>; I2C_BUS_COUNT] =
         [const { SpinLock::new(K1Master::new(FAST, UR_HOLD)) }; I2C_BUS_COUNT];
-
-    impl K1Regs for Mmio {
-        #[inline]
-        fn rd(&self, off: usize) -> u32 { self.rd32(off) }
-        #[inline]
-        fn wr(&self, off: usize, val: u32) { self.wr32(off, val) }
-    }
 
     /// Nothing to check before the controller is a bus.
     pub(super) fn probe(_m: &Mmio, _cfg: &BusConfig) -> Result<(), Refused> {
