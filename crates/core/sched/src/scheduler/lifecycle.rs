@@ -2520,8 +2520,8 @@ pub fn tid_is_exiting(tid: u32) -> bool {
 /// 32-entry Kconfig table (`SCHED_EXIT_NOTES`) that evicted the oldest live
 /// notice when full.
 const EXIT_NOTES: usize = MAX_TASKS;
-static EXIT_NOTE: azos_sync::SpinLock<[(u32, u32, i32); EXIT_NOTES]> =
-    azos_sync::SpinLock::new([(0, 0, 0); EXIT_NOTES]);
+static EXIT_NOTE: azos_sync::SpinLock<[exit_note::ExitNote; EXIT_NOTES]> =
+    azos_sync::SpinLock::new([(0, 0, 0, 0); EXIT_NOTES]);
 /// Entries of [`EXIT_NOTE`] in use. Written only under its lock; read
 /// without it by the creation admission and to skip the scans when 0.
 static EXIT_NOTICES_QUEUED: AtomicU32 = AtomicU32::new(0);
@@ -2717,7 +2717,7 @@ pub fn note_exit(idx: usize, code: i32) {
     };
     let queued = exit_note::should_queue(parent, parent_alive);
     if queued {
-        match exit_note::insert(&mut *t, (parent, child, code), parent_alive) {
+        match exit_note::insert(&mut *t, (parent, child, code, task_domain(idx)), parent_alive) {
             exit_note::Placed::Empty => {
                 EXIT_NOTICES_QUEUED.fetch_add(1, Ordering::Release);
             }
@@ -2779,7 +2779,7 @@ pub fn take_exit_note_for(parent_tid: u32, child_tid: u32) -> Result<(u32, i32),
     for e in t.iter_mut() {
         if e.0 == parent_tid && e.1 == child_tid {
             let r = (e.1, e.2);
-            *e = (0, 0, 0);
+            *e = (0, 0, 0, 0);
             EXIT_NOTICES_QUEUED.fetch_sub(1, Ordering::Release);
             #[cfg(feature = "orphan-late-adopter-canary")]
             {
@@ -2796,6 +2796,40 @@ pub fn take_exit_note_for(parent_tid: u32, child_tid: u32) -> Result<(u32, i32),
         }
         _ => Err(WaitpidMiss::NotOurs),
     }
+}
+
+/// Take the exit notice of the child of `parent_tid` that ran in the Domain
+/// `domain` (a `Cap<Domain>`'s key): `(child_tid, code)`.
+/// [`WaitpidMiss::NotYet`] while a live child of this parent is still in that
+/// Domain, [`WaitpidMiss::NotOurs`] otherwise (reaped, another parent's, or a
+/// Domain this parent never had a child in).
+///
+/// The parent link of a live child and the notice it leaves are read under
+/// one hold of `EXIT_NOTE`, as in [`take_exit_note_for`]: `note_exit` clears
+/// the link and queues the notice under that lock, so a child in the middle of
+/// exiting is one or the other, never neither.
+pub fn take_exit_note_of_domain(parent_tid: u32, domain: crate::domain::Key) -> Result<(u32, i32), WaitpidMiss> {
+    let mut t = EXIT_NOTE.lock();
+    if let Some(r) = exit_note::take_of_domain(&mut *t, parent_tid, domain) {
+        EXIT_NOTICES_QUEUED.fetch_sub(1, Ordering::Release);
+        return Ok(r);
+    }
+    let live = domain != crate::domain::NONE
+        && (0..MAX_TASKS).any(|i| {
+            PARENT_TID[i].load(Ordering::Relaxed) == parent_tid && task_domain(i) == domain && tid_for_idx(i).is_some()
+        });
+    drop(t);
+    if parent_tid != 0 && live {
+        Err(WaitpidMiss::NotYet)
+    } else {
+        Err(WaitpidMiss::NotOurs)
+    }
+}
+
+/// The Domain the ended child `child_tid` of `parent_tid` ran in, while its
+/// notice waits to be reaped.
+pub fn exit_note_domain(parent_tid: u32, child_tid: u32) -> Option<crate::domain::Key> {
+    exit_note::domain_of(&*EXIT_NOTE.lock(), parent_tid, child_tid)
 }
 
 /// Why [`take_exit_note_for`] found no notice.
@@ -2841,7 +2875,7 @@ pub fn take_exit_note(parent_tid: u32) -> Option<(u32, i32)> {
     for e in t.iter_mut() {
         if e.0 == parent_tid {
             let r = (e.1, e.2);
-            *e = (0, 0, 0);
+            *e = (0, 0, 0, 0);
             EXIT_NOTICES_QUEUED.fetch_sub(1, Ordering::Release);
             return Some(r);
         }

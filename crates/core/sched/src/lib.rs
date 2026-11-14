@@ -88,7 +88,7 @@ pub use scheduler::{
     task_cpu_affinity,
     set_pi_floor_recorder,
     task_running_on_other_hart,
-    task_exit_with_code, current_exit_code, take_exit_note, take_exit_note_for, WaitpidMiss,
+    task_exit_with_code, current_exit_code, take_exit_note, take_exit_note_for, take_exit_note_of_domain, exit_note_domain, WaitpidMiss,
     exit_stat,
     task_census, wake_counters, blocked_fastipc_ids, blocked_task_at, BlockedRow, ready_unqueued_ids, unswitched, top_runtime,
     reap_stamped_sleepers, current_snapshot,

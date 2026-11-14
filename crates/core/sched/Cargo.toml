@@ -257,6 +257,9 @@ exec-pin-kept-canary = []
 # Canary: `DOMAIN_SUBREAPER` / `PR_SET_CHILD_SUBREAPER` never set
 # the mark. The shell's orphan rows must fail with it. Never in a real build.
 subreaper-mark-canary = []
+# Canary: the exit notice taken by a Domain's key is any notice of the parent
+# (`exit_note::take_of_domain`). sched-wake-tests' row goes red. Never in a real build.
+exit-note-any-domain-canary = []
 # Translation granule (kernel features `page-16k` / `page-64k`). Selects the
 # matching aarch64 image-hash table (`$AZOS_OUT/build/image_hashes_aarch64_16k.rs`, ...):
 # a user image linked for one granule does not load under another.
