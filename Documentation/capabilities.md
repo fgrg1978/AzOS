@@ -681,12 +681,14 @@ build, against the tree before the split:
 
 | Kernel | `.text` | `.rodata` | `.data` | `.bss` |
 |--------|---------|-----------|---------|--------|
-| riscv64-qemu | +3,036 (+0.10 %) | 0 | 0 | 0 |
-| x86_64-microvm | +3,872 (+0.13 %) | 0 | +256 (alignment) | 0 |
+| riscv64-qemu | +3,032 (+0.10 %) | 0 | 0 | 0 |
+| x86_64-microvm | +3,872 (+0.13 %) | 0 | +256 | 0 |
 | aarch64-microvm | +4,032 (+0.13 %) | 0 | 0 | 0 |
 
 The growth is the inlined accessors: on riscv64, 112 calls to
 `CapTables::get` from the syscall handlers and the kernel became inline loads.
+On x86_64 every named data object keeps its size; the 256 bytes are space
+between objects, and the PIE relocations grow by 264 bytes.
 
 The IPC call path (`azos_syscall::fastpath::entry`) loses its call to
 `CapTables::get`; `fastpath::call_ordinary`, `call_wait` and `accept_wait`
@@ -697,6 +699,9 @@ it inlined the function that made the call, except on three cold paths
 compiler now leaves a drop or a slot accessor out of line. One byte-wide atomic in `cap_store`'s resolve,
 `cap::senders::PENDING`, is cleared with the masked sequence of an address
 whose alignment is not known in the calling crate; the test before it, which
-is all the common case runs, is unchanged.
+is all the common case runs, is unchanged. On aarch64, `do_schedule` grows by
+80 bytes: with `seccomp.rs` out of the scheduler's codegen unit, the compiler
+duplicates one tail, and each path still makes its one call to `rt::arm`.
+These were read from the call graphs of all three kernels.
 
 Source: `crates/core/caps/src/lib.rs`, `crates/core/caps/Cargo.toml`.
