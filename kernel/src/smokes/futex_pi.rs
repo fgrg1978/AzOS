@@ -18,7 +18,7 @@
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
 use azos_sched::futex::{pi_call_key, Key, KvaWord};
-use azos_sync::pi_futex::{self as pf, PiCmd};
+use azos_sync::pi_futex::{self as pf, Names, PiCmd};
 use azos_sync::waitgraph::{self as wg, PiAttr, SchedPi};
 
 /// Fair band: at or above `RT_PRIORITY_THRESHOLD` (12), below idle (31).
@@ -64,7 +64,7 @@ fn owner(_: usize) {
     let Some(me) = azos_sched::classes::current() else { return };
     OWNER_SLOT.store(me, Ordering::Release);
     OWNER_TID.store(azos_sched::scheduler::current_task_tid(), Ordering::Release);
-    if pi_call_key(KEY, &word(), PiCmd::Lock { deadline: None }) != 0 {
+    if pi_call_key(KEY, &word(), Names::KernelTid, PiCmd::Lock { deadline: None }) != 0 {
         OWNER_DONE.store(true, Ordering::Release);
         return;
     }
@@ -76,7 +76,7 @@ fn owner(_: usize) {
         }
         sleep_ms(1);
     }
-    OWNER_UNLOCK_RC.store(pi_call_key(KEY, &word(), PiCmd::Unlock), Ordering::Release);
+    OWNER_UNLOCK_RC.store(pi_call_key(KEY, &word(), Names::KernelTid, PiCmd::Unlock), Ordering::Release);
     let e = wg::effective(me as wg::TaskId);
     OWNER_RESTORED.store(e.is_none() || e == Some(base_of(me)), Ordering::Release);
     OWNER_DONE.store(true, Ordering::Release);
@@ -88,11 +88,11 @@ fn waiter(_: usize) {
     WAITER_TID.store(azos_sched::scheduler::current_task_tid(), Ordering::Release);
     let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
     let deadline = azos_drv_sys::timebase::now() + azos_limits::KTEST_LATE_TIMEOUT_MS as u64 * per_ms;
-    let rc = pi_call_key(KEY, &word(), PiCmd::Lock { deadline: Some(deadline) });
+    let rc = pi_call_key(KEY, &word(), Names::KernelTid, PiCmd::Lock { deadline: Some(deadline) });
     WAITER_SAW.store(WORD.load(Ordering::Acquire), Ordering::Release);
     WAITER_LOCK_RC.store(rc, Ordering::Release);
     if rc == 0 {
-        WAITER_UNLOCK_RC.store(pi_call_key(KEY, &word(), PiCmd::Unlock), Ordering::Release);
+        WAITER_UNLOCK_RC.store(pi_call_key(KEY, &word(), Names::KernelTid, PiCmd::Unlock), Ordering::Release);
     }
     WAITER_DONE.store(true, Ordering::Release);
 }
@@ -211,7 +211,7 @@ fn exit_word() -> KvaWord {
 /// Takes the word, waits for the go, and returns still holding it: the
 /// task's exit is the release.
 fn exit_owner(_: usize) {
-    if pi_call_key(EXIT_KEY, &exit_word(), PiCmd::Lock { deadline: None }) == 0 {
+    if pi_call_key(EXIT_KEY, &exit_word(), Names::KernelTid, PiCmd::Lock { deadline: None }) == 0 {
         EXIT_OWNED.store(true, Ordering::Release);
         for _ in 0..10_000 {
             if EXIT_GO.load(Ordering::Acquire) {
@@ -229,11 +229,11 @@ fn exit_waiter(_: usize) {
     EXIT_WAITER_TID.store(azos_sched::scheduler::current_task_tid(), Ordering::Release);
     let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
     let deadline = azos_drv_sys::timebase::now() + 10_000 * per_ms;
-    let rc = pi_call_key(EXIT_KEY, &exit_word(), PiCmd::Lock { deadline: Some(deadline) });
+    let rc = pi_call_key(EXIT_KEY, &exit_word(), Names::KernelTid, PiCmd::Lock { deadline: Some(deadline) });
     EXIT_SAW.store(EXIT_WORD.load(Ordering::Acquire), Ordering::Release);
     EXIT_LOCK_RC.store(rc, Ordering::Release);
     if rc == 0 {
-        EXIT_UNLOCK_RC.store(pi_call_key(EXIT_KEY, &exit_word(), PiCmd::Unlock), Ordering::Release);
+        EXIT_UNLOCK_RC.store(pi_call_key(EXIT_KEY, &exit_word(), Names::KernelTid, PiCmd::Unlock), Ordering::Release);
     }
     EXIT_WAITER_DONE.store(true, Ordering::Release);
 }
@@ -332,7 +332,7 @@ fn rq_owner(_: usize) {
     };
     RQ_OWNER_SLOT.store(me, Ordering::Release);
     RQ_OWNER_TID.store(azos_sched::scheduler::current_task_tid(), Ordering::Release);
-    if pi_call_key(RQ_MUTEX_KEY, &KvaWord(&RQ_MUTEX), PiCmd::Lock { deadline: None }) != 0 {
+    if pi_call_key(RQ_MUTEX_KEY, &KvaWord(&RQ_MUTEX), Names::KernelTid, PiCmd::Lock { deadline: None }) != 0 {
         RQ_OWNER_DONE.store(true, Ordering::Release);
         return;
     }
@@ -344,7 +344,7 @@ fn rq_owner(_: usize) {
         }
         sleep_ms(1);
     }
-    RQ_OWNER_UNLOCK_RC.store(pi_call_key(RQ_MUTEX_KEY, &KvaWord(&RQ_MUTEX), PiCmd::Unlock), Ordering::Release);
+    RQ_OWNER_UNLOCK_RC.store(pi_call_key(RQ_MUTEX_KEY, &KvaWord(&RQ_MUTEX), Names::KernelTid, PiCmd::Unlock), Ordering::Release);
     let e = wg::effective(me as wg::TaskId);
     RQ_OWNER_RESTORED.store(e.is_none() || e == Some(base_of(me)), Ordering::Release);
     RQ_OWNER_DONE.store(true, Ordering::Release);
@@ -358,7 +358,7 @@ fn rq_waiter(i: usize) {
     let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
     let deadline = azos_drv_sys::timebase::now() + 10_000 * per_ms;
     let look = || Some((RQ_COND_KEY, RQ_COND.load(Ordering::Acquire)));
-    let rc = azos_sched::futex::wait_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, 0, Some(deadline), &KvaWord(&RQ_MUTEX));
+    let rc = azos_sched::futex::wait_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, 0, Some(deadline), &KvaWord(&RQ_MUTEX), Names::KernelTid);
     RQ_RC[i].store(rc, Ordering::Release);
     if rc == 0 {
         RQ_OWNED_OWN[i].store(RQ_MUTEX.load(Ordering::Acquire) & pf::FUTEX_TID_MASK == me, Ordering::Release);
@@ -367,7 +367,7 @@ fn rq_waiter(i: usize) {
         }
         sleep_ms(2);
         RQ_INSIDE.fetch_sub(1, Ordering::AcqRel);
-        RQ_UNLOCK_RC[i].store(pi_call_key(RQ_MUTEX_KEY, &KvaWord(&RQ_MUTEX), PiCmd::Unlock), Ordering::Release);
+        RQ_UNLOCK_RC[i].store(pi_call_key(RQ_MUTEX_KEY, &KvaWord(&RQ_MUTEX), Names::KernelTid, PiCmd::Unlock), Ordering::Release);
     }
     RQ_DONE.fetch_add(1, Ordering::AcqRel);
 }
@@ -410,9 +410,9 @@ azos_ktest::ktest_late! {
         // stale cmpval takes them.
         let plain = azos_sched::futex::wake_key(RQ_COND_KEY, 8);
         let moved = azos_sched::futex::requeue(&look, &|| false, RQ_MUTEX_KEY, 0, 8, None);
-        let stale = azos_sched::futex::cmp_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, i32::MAX as u32, 7, &mutex);
+        let stale = azos_sched::futex::cmp_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, i32::MAX as u32, 7, &mutex, Names::KernelTid);
         RQ_COND.store(1, Ordering::Release);
-        let n = azos_sched::futex::cmp_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, i32::MAX as u32, 1, &mutex);
+        let n = azos_sched::futex::cmp_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, i32::MAX as u32, 1, &mutex, Names::KernelTid);
         // Proxied: both asleep and enqueued on the PI word's object, the
         // owner boosted to their priority, before anyone is released.
         let proxied = ft::TABLE.lock_irqsave().proxied();

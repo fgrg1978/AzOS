@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! Who a PI word's owner name gives, through the kernel's own lookup
+//! (`pi_names.rs`), the PI futex ops and the wait graph: a name is looked up
+//! in the caller's process only, a slot another thread took since names
+//! nobody, a real owner is boosted and unboosted, and the hosted Linux
+//! runtime's thread ids give the thread that called itself so. Its own test
+//! binary: the graph and the state pool are process globals. One lock for the
+//! tests.
+
+use azos_sync_tests::pi_futex::{block_commit, *};
+use azos_sync_tests::pi_names::*;
+use azos_sync_tests::waitgraph::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+const SLOTS: usize = azos_limits::MAX_TASKS;
+
+struct Sched {
+    on: [AtomicUsize; SLOTS],
+}
+
+/// Task 1 is the urgent one; every other task is fair.
+const URGENT: TaskId = 1;
+
+impl SchedPi for Sched {
+    fn base_attr(&self, t: TaskId) -> PiAttr {
+        if t == URGENT { PiAttr::Rt { prio: 4 } } else { PiAttr::Fair { prio: 20 } }
+    }
+    fn boost(&self, _t: TaskId, _to: PiAttr) {}
+    fn unboost(&self, _t: TaskId, _to: PiAttr) {}
+    fn set_blocked_on(&self, t: TaskId, on: Option<WaitObj>) {
+        self.on[t as usize].store(on.map_or(0, WaitObj::addr), Ordering::Relaxed);
+    }
+    fn blocked_on(&self, t: TaskId) -> Option<WaitObj> {
+        WaitObj::from_addr(self.on[t as usize].load(Ordering::Relaxed))
+    }
+    fn on_cpu(&self, _t: TaskId) -> bool { false }
+}
+
+static S: Sched = Sched { on: [const { AtomicUsize::new(0) }; SLOTS] };
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Kconfig `FUTEX_PI` of the cell: off, every table is empty and only
+/// [`with_futex_pi_off_no_name_gives_a_thread`] has anything to check.
+const ON: bool = ENABLED;
+
+fn setup() -> std::sync::MutexGuard<'static, ()> {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    ONCE.call_once(|| register_sched(&S));
+    for t in 1..10 {
+        task_reset(t);
+    }
+    g
+}
+
+#[derive(Clone, Copy)]
+enum Words {
+    Native,
+    Foreign,
+}
+
+/// One word, looked at by the task `me`, its owner names in `words`.
+struct Word<'a> {
+    names: &'a ThreadNames,
+    words: Words,
+    me: TaskId,
+    word: u32,
+    slot: u32,
+}
+
+impl PiBucket for Word<'_> {
+    fn pi_slot(&mut self) -> &mut u32 { &mut self.slot }
+    fn read_word(&self) -> Result<u32, UserFault> { Ok(self.word) }
+    fn cmpxchg_word(&mut self, expected: u32, new: u32) -> Result<u32, UserFault> {
+        let seen = self.word;
+        if seen == expected {
+            self.word = new;
+        }
+        Ok(seen)
+    }
+    fn owner_task(&self, name: u32) -> Option<TaskId> {
+        match self.words {
+            Words::Native => self.names.resolve_native(self.me, name),
+            Words::Foreign => self.names.resolve_foreign(self.me, name),
+        }
+    }
+    fn name_of(&self, t: TaskId) -> Option<u32> {
+        match self.words {
+            Words::Native => self.names.native_of(t),
+            Words::Foreign => self.names.foreign_of(t),
+        }
+    }
+    fn no_owner(&self) -> i32 {
+        match self.words {
+            Words::Native => Names::Native.no_owner(),
+            Words::Foreign => Names::Foreign.no_owner(),
+        }
+    }
+}
+
+impl Word<'_> {
+    fn by(&mut self, me: TaskId) -> &mut Self {
+        self.me = me;
+        self
+    }
+}
+
+/// `t` runs at its own (fair) attribute: never boosted, or unboosted.
+fn at_base(t: TaskId) -> bool {
+    matches!(effective(t), None | Some(PiAttr::Fair { prio: 20 }))
+}
+
+fn word(names: &ThreadNames, words: Words, w: u32) -> Word<'_> {
+    Word { names, words, me: 0, word: w, slot: 0 }
+}
+
+/// Process A: first thread 1 (urgent), members 2 and 3 in entries 0 and 1.
+/// Process B: first thread 4, members 5, 6 and 7 in entries 0..=2.
+fn two_processes() -> ThreadNames {
+    let n = ThreadNames::new();
+    n.form(0, 1);
+    n.join(0, 0, 2);
+    n.join(0, 1, 3);
+    n.form(1, 4);
+    n.join(1, 0, 5);
+    n.join(1, 1, 6);
+    n.join(1, 2, 7);
+    n
+}
+
+/// A word written with a thread of another process's name: process A has no
+/// thread in that slot, so the name gives nobody, the call is refused as a
+/// stale name and no task is boosted. With the kernel task id in the word any
+/// task could be named.
+///
+/// **Canary.** `pi-name-any-process-canary` (the name looked up in every
+/// process): B's thread is taken as the owner and boosted.
+#[test]
+fn a_forged_name_of_another_process_boosts_nothing() {
+    if !ON {
+        return;
+    }
+    let _g = setup();
+    let n = two_processes();
+    let foreign = n.native_of(7).expect("B's third member has a name");
+    let mut w = word(&n, Words::Native, foreign);
+    let step = PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false);
+    if let LockPiStep::Block(p) = step {
+        let _ = block_commit(p);
+        panic!("A's locker blocked on B's thread: effective {:?}", effective(7));
+    }
+    assert!(matches!(step, LockPiStep::Err(e) if e == -NAME_STALE), "a name of no thread of A is a stale name");
+    assert!(at_base(7), "B's thread was boosted");
+    assert_eq!(w.word, foreign, "the word is left as it was");
+    assert_eq!(w.slot, 0, "no state stays for it");
+}
+
+/// A slot whose thread left and that another thread took since: the old name
+/// gives nobody, so the new thread in the slot is not boosted.
+///
+/// **Canary.** `pi-name-no-generation-canary` (the generation not checked):
+/// the slot's new thread is taken as the owner and boosted.
+#[test]
+fn a_stale_slot_boosts_nothing() {
+    if !ON {
+        return;
+    }
+    let _g = setup();
+    let n = two_processes();
+    let old = n.native_of(2).expect("a member's name");
+    n.leave(0, 0);
+    assert_eq!(n.native_of(2), None, "a member that left writes no name");
+    let new = n.join(0, 0, 8).expect("the slot is taken again");
+    assert_ne!(old, new, "the same slot, another generation");
+    for name in [old, 0x1F, FIRST + 1, 0x3FFF_FFFF] {
+        let mut w = word(&n, Words::Native, name);
+        let step = PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false);
+        if let LockPiStep::Block(p) = step {
+            let _ = block_commit(p);
+            panic!("a stale name {name:#x} gave an owner: effective {:?}", effective(8));
+        }
+        assert!(matches!(step, LockPiStep::Err(e) if e == -NAME_STALE), "{name:#x}");
+        assert!(at_base(8));
+        assert_eq!(w.slot, 0);
+    }
+}
+
+/// The owner a word names is boosted while the urgent thread waits and back at
+/// its base after its unlock hands the word over, which then holds the
+/// waiter's own name.
+///
+/// **Canary.** `pi-name-first-for-all-canary` (every thread writes the first
+/// thread's name): the waiter finds its own name in the word, `Deadlock`.
+#[test]
+fn a_real_owner_is_boosted_and_unboosted() {
+    if !ON {
+        return;
+    }
+    let _g = setup();
+    let n = two_processes();
+    let mut w = word(&n, Words::Native, 0);
+    assert!(matches!(PI_FUTEX.lock_pi_prepare(w.by(3), 3, false), LockPiStep::Acquired));
+    assert_eq!(Some(w.word), n.native_of(3), "the owner's own name is in the word");
+    let p = match PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false) {
+        LockPiStep::Block(p) => p,
+        LockPiStep::Err(e) => panic!("the urgent thread did not block on the owner: {e}"),
+        _ => panic!("the urgent thread did not block on the owner"),
+    };
+    assert!(block_commit(p).is_ok());
+    assert_eq!(effective(3), Some(PiAttr::Rt { prio: 4 }), "the owner runs at the waiter's attribute");
+    assert_eq!(PI_FUTEX.unlock_pi(w.by(3), 3), Ok(Some(URGENT)), "the word goes to the waiter");
+    assert!(at_base(3), "the owner is back at its base");
+    assert_eq!(w.word, FIRST | FUTEX_WAITERS, "the waiter's own name, handed over");
+    assert_eq!(PI_FUTEX.lock_pi_finish(w.by(URGENT), URGENT, false), 0);
+    assert_eq!(PI_FUTEX.unlock_pi(w.by(URGENT), URGENT), Ok(None));
+    assert_eq!((w.word, w.slot), (0, 0));
+}
+
+/// The hosted Linux runtime names every thread by the id its `gettid`
+/// answers (here pid 500, a clone's 501 + slot); the program writes that id
+/// into its word itself. The urgent first thread's lock boosts the thread
+/// that called itself so in ITS process, not B's thread of the same id.
+///
+/// **Canary.** `pi-foreign-as-native-canary` (a foreign name read as a native
+/// one): the id gives nobody and the urgent thread is refused.
+#[test]
+fn a_hosted_linux_lock_boosts_the_thread_its_id_names() {
+    if !ON {
+        return;
+    }
+    let _g = setup();
+    let n = two_processes();
+    for (t, id) in [(1, 500), (2, 501), (3, 502), (4, 600), (5, 502)] {
+        n.set_foreign(t, id);
+    }
+    let mut w = word(&n, Words::Foreign, 502);
+    let p = match PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false) {
+        LockPiStep::Block(p) => p,
+        LockPiStep::Err(e) => panic!("the urgent thread did not block on thread 502: {e}"),
+        _ => panic!("the urgent thread did not block on thread 502"),
+    };
+    assert!(block_commit(p).is_ok());
+    assert_eq!(effective(3), Some(PiAttr::Rt { prio: 4 }), "A's thread 502 runs at the waiter's attribute");
+    assert!(at_base(5), "B's thread of the same id is left alone");
+    assert_eq!(PI_FUTEX.unlock_pi(w.by(3), 3), Ok(Some(URGENT)));
+    assert_eq!(w.word, 500 | FUTEX_WAITERS, "the waiter's Linux id, as its program reads it");
+    assert!(at_base(3));
+    assert_eq!(PI_FUTEX.lock_pi_finish(w.by(URGENT), URGENT, false), 0);
+    assert_eq!(PI_FUTEX.unlock_pi(w.by(URGENT), URGENT), Ok(None));
+    assert_eq!(n.resolve_foreign(1, 600), None, "B's first thread is not A's");
+    let mut w = word(&n, Words::Foreign, 600);
+    assert!(
+        matches!(PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false), LockPiStep::Err(e) if e == -NO_TASK),
+        "an id of no thread of A is ESRCH to the program"
+    );
+}
+
+/// The in-kernel Linux personality's TID words: a TID gives a task only when
+/// that task is of the caller's process.
+///
+/// **Canary.** `pi-tid-any-process-canary`: a TID of another process is taken.
+#[test]
+fn a_linux_tid_of_another_process_names_nobody() {
+    assert_eq!(of_process(9, 100, 100), Some(9));
+    assert_eq!(of_process(9, 200, 100), None, "a task of another process");
+}
+
+/// The first thread of a process with no other thread has the first name;
+/// a group's first thread keeps it; a slot's names stay below the owner field.
+#[test]
+fn names_fit_the_word() {
+    if !ON {
+        return;
+    }
+    let n = ThreadNames::new();
+    assert_eq!(n.native_of(1), Some(FIRST));
+    assert_eq!(n.resolve_native(1, FIRST), Some(1), "a process's only thread");
+    assert_eq!(n.resolve_native(1, FIRST | 1), None, "no group: no member slot");
+    n.form(0, 1);
+    let m = n.join(0, 0, 2).expect("a name");
+    assert_eq!(n.resolve_native(2, FIRST), Some(1), "a member finds its first thread");
+    assert_eq!(n.resolve_native(1, m), Some(2));
+    assert!(m != 0 && m <= FUTEX_TID_MASK);
+    assert_eq!(native_name(0, 2), None, "slot 0 has one generation");
+    assert_eq!(native_name(1, FUTEX_TID_MASK), None, "past the owner field");
+    n.dissolve(0);
+    assert_eq!(n.resolve_native(1, m), None, "a dissolved group's member");
+    assert_eq!(n.resolve_native(1, FIRST), Some(1));
+}
+
+/// Kconfig `FUTEX_PI` n: the thread table has no room, so no task has a name
+/// and no name gives a task (the PI calls answer `Unsupported` before any
+/// lookup: `nothing_registered_is_enosys`).
+#[test]
+fn with_futex_pi_off_no_name_gives_a_thread() {
+    if ON {
+        return;
+    }
+    let n = ThreadNames::new();
+    n.form(0, 1);
+    assert_eq!(n.join(0, 0, 2), None);
+    n.set_foreign(1, 500);
+    assert_eq!((n.native_of(1), n.foreign_of(1)), (None, None));
+    assert_eq!((n.resolve_native(1, FIRST), n.resolve_foreign(1, 500)), (None, None));
+    assert_eq!(POOL_LEN, 0);
+}

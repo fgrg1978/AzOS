@@ -1061,12 +1061,25 @@ pub fn port_event_decode(b: &[u8; 16]) -> PortEventInfo {
 /// (misaligned).
 ///
 /// The high 32 bits of `a1` select a priority-inheritance operation on a word
-/// that holds its owner's TID (the Linux PI word protocol: TID |
-/// `FUTEX_WAITERS` | `FUTEX_OWNER_DIED`): [`FUTEX_OP_PI_LOCK`] (blocks until
-/// owned, the owner running at least at the waiter's attribute; `a2` as
-/// above) and [`FUTEX_OP_PI_TRYLOCK`]; the low 32 bits are then ignored. 0 is
-/// the plain wait. Any other operation: `Invalid`. A dead owner's word is
-/// handed to its top waiter with `FUTEX_OWNER_DIED` set.
+/// that holds its owner's name (the PI word protocol: name |
+/// `FUTEX_WAITERS` | `FUTEX_OWNER_DIED`, 0 free): [`FUTEX_OP_PI_LOCK`]
+/// (blocks until owned, the owner running at least at the waiter's
+/// attribute; `a2` as above) and [`FUTEX_OP_PI_TRYLOCK`]; the low 32 bits are
+/// then flags ([`FUTEX_PI_FOREIGN`], any other bit `Invalid`). 0 is the plain
+/// wait. Any other operation: `Invalid`.
+///
+/// A name is the caller's process's: the kernel looks it up in the calling
+/// process's thread table and nowhere else, so a word can name one of its
+/// threads or nobody. A native name is opaque: the kernel writes the
+/// caller's when it takes a free word for it (a thread learns its own from a
+/// `FUTEX_OP_PI_TRYLOCK` on a free word of its own) and the top waiter's on a
+/// handover; user space takes a free word with `cmpxchg(0 -> name)` and
+/// releases an uncontended one with `cmpxchg(name -> 0)`. A name that gives no
+/// live thread of the process (unknown, of a thread that ended, or of a slot
+/// another thread took since) boosts nobody: `CapStale`, unless the word
+/// carries `FUTEX_OWNER_DIED`, which the caller takes over. A word of a
+/// shared-memory region is `Invalid` (another process could write it). An
+/// owner that exits holding the word hands it to its top waiter.
 ///
 /// Foundational case 2 (block/wake: sleeps on a word).
 pub const SYS_FUTEX_WAIT: u64 = 28;
@@ -1075,7 +1088,10 @@ pub const SYS_FUTEX_WAIT: u64 = 28;
 /// keyed as [`SYS_FUTEX_WAIT`] keys it. Returns how many were woken;
 /// `Fault` for a word the caller cannot read, `Invalid` misaligned. With
 /// [`FUTEX_OP_PI_UNLOCK`] in the high 32 bits of `a1`, the owner releases a
-/// PI word to its top waiter (`Refused` from a task that does not own it).
+/// PI word to its top waiter (`NotOwner` from a thread whose name the word
+/// does not hold; the low 32 bits are flags as for [`SYS_FUTEX_WAIT`]). With
+/// [`FUTEX_OP_PI_NAME`], `a0` = 0 and the low 32 bits name the calling thread
+/// in foreign PI words.
 ///
 /// Foundational case 2 (block/wake: wakes the sleepers of a word).
 pub const SYS_FUTEX_WAKE: u64 = 29;
@@ -1088,6 +1104,17 @@ pub const FUTEX_OP_PI_LOCK: u64 = 1;
 pub const FUTEX_OP_PI_TRYLOCK: u64 = 2;
 /// [`SYS_FUTEX_WAKE`]: release a PI word.
 pub const FUTEX_OP_PI_UNLOCK: u64 = 1;
+/// [`SYS_FUTEX_WAKE`]: the calling thread's name in foreign PI words, the
+/// low 32 bits of `a1` (at most `0x3FFF_FFFF`; 0 drops it, the start of
+/// every thread). For a personality runtime whose program writes its own
+/// thread ids into PI words (the hosted Linux runtime's): each of its threads
+/// names itself so, and a [`FUTEX_PI_FOREIGN`] call reads and writes those
+/// names. A name is looked for among the calling process's threads only.
+/// Returns 0; `Invalid` for a larger name or a nonzero `a0`.
+pub const FUTEX_OP_PI_NAME: u64 = 2;
+/// PI operation flag (low 32 bits of `a1`): the word holds the names the
+/// process's threads gave themselves ([`FUTEX_OP_PI_NAME`]), not native ones.
+pub const FUTEX_PI_FOREIGN: u32 = 1;
 
 /// `a1` of a futex call: its operation and the low word (value or count).
 #[inline]

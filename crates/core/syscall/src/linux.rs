@@ -1791,7 +1791,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 if let Err(e) = crate::vdso_notify::futex_precheck(uaddr, val as u32) {
                     return futex_answer(e);
                 }
-                return futex_answer(azos_sched::futex::wait_requeue_pi(&look, &settle, to, val as u32, deadline, &word));
+                return futex_answer(azos_sched::futex::wait_requeue_pi(&look, &settle, to, val as u32, deadline, &word, azos_sync::pi_futex::Names::LinuxTid));
             }
             // `val` is nr_wake and must be 1; `timeout` carries nr_requeue.
             let nr_requeue = timeout as u32 as i32;
@@ -1799,7 +1799,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 return neg(le::EINVAL);
             }
             reach(k::SYS_FUTEX_WAKE);
-            futex_answer(azos_sched::futex::cmp_requeue_pi(&look, &settle, to, nr_requeue as u32, val3 as u32, &word))
+            futex_answer(azos_sched::futex::cmp_requeue_pi(&look, &settle, to, nr_requeue as u32, val3 as u32, &word, azos_sync::pi_futex::Names::LinuxTid))
         }
         // N10, Kconfig FUTEX_PI: n answers ENOSYS (below) as before.
         FUTEX_LOCK_PI | FUTEX_LOCK_PI2 | FUTEX_TRYLOCK_PI | FUTEX_UNLOCK_PI if azos_sync::pi_futex::ENABLED => {
@@ -1828,7 +1828,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             reach(if pcmd_is_unlock { k::SYS_FUTEX_WAKE } else { k::SYS_FUTEX_WAIT });
             // Without FUTEX_PRIVATE_FLAG a word of a shm region is keyed by
             // the region (N10b), as N9 keys plain shared futexes.
-            futex_answer(crate::vdso_notify::futex_pi(uaddr, !private, pcmd))
+            futex_answer(crate::vdso_notify::futex_pi(uaddr, !private, pcmd, azos_sync::pi_futex::Names::LinuxTid))
         }
         _ => unanswered(nr::FUTEX),
     }

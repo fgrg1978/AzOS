@@ -470,12 +470,11 @@ pub(crate) fn install_sched_hooks() {
     if azos_sched::futex_table::SHARED {
         azos_sched::futex::register_shm_word_of(robust_shm_word_of);
     }
-    // N10, Kconfig FUTEX_PI: the PI futex operations and the slot ->
-    // TID map their words need, and the futex table's PiTable that runs
-    // them under the key's lock for the Linux personality and the robust exit.
+    // N10, Kconfig FUTEX_PI: the PI futex operations, and the futex table's
+    // PiTable that runs them under the key's lock for the native calls, the
+    // Linux personality and the robust exit.
     // Runtime canary: a PI waiter never boosts the word's owner.
     if azos_sync::pi_futex::ENABLED {
-        azos_sync::pi_futex::register_tid_of(pi_futex_tid_of);
         azos_sync::pi_futex::register(&azos_sync::pi_futex::PI_FUTEX);
         azos_sync::pi_futex::register_table(&azos_sched::futex::PI_TABLE);
         if canary!("futex-pi-no-edge") {
@@ -605,11 +604,6 @@ fn kmutex_on_cpu(tid: u32) -> bool {
 
 fn kmutex_graph_id(tid: u32) -> Option<u32> {
     azos_sched::scheduler::idx_for_tid(tid).map(|i| i as u32)
-}
-
-/// The TID a PI futex word holds for scheduler slot `t` (Kconfig FUTEX_PI).
-fn pi_futex_tid_of(t: u32) -> Option<u32> {
-    azos_sched::scheduler::tid_for_idx(t as usize)
 }
 
 /// The robust walk's shm lookup (sched -> ipc): `(region, offset)` of the
@@ -2575,8 +2569,11 @@ mod sched_class_ktests {
                     if seen == e { self.0 = n; }
                     Ok(seen)
                 }
-                fn task_of_tid(&self, tid: u32) -> Option<u32> {
+                fn owner_task(&self, tid: u32) -> Option<u32> {
                     azos_sched::scheduler::live_idx_for_tid(tid).map(|i| i as u32)
+                }
+                fn name_of(&self, t: u32) -> Option<u32> {
+                    azos_sched::scheduler::tid_for_idx(t as usize)
                 }
             }
             let tid = azos_sched::scheduler::current_task_tid();

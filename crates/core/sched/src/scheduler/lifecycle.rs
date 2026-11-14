@@ -1481,6 +1481,7 @@ unsafe fn exec_take_over(idx: usize, lead: u32) -> Option<u32> {
         }
     }
     azos_arch::ARCH.restore(irqs);
+    crate::group::names_swap(idx, to);
     view_note(idx);
     view_note(to);
     #[cfg(feature = "personality-linux")]

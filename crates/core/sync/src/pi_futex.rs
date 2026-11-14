@@ -11,9 +11,14 @@
 //!
 //! # The word (Linux protocol, bit-exact)
 //!
-//! `TID | FUTEX_WAITERS | FUTEX_OWNER_DIED`. 0 is free. User space takes a
-//! free word with `cmpxchg(0 -> TID)` and releases an uncontended one with
-//! `cmpxchg(TID -> 0)`; the kernel is entered only when that fails. The
+//! `NAME | FUTEX_WAITERS | FUTEX_OWNER_DIED`. 0 is free. `NAME` is the
+//! owner's name in the call's [`Names`]: a native thread-table name, a
+//! personality runtime's thread id, or the in-kernel Linux personality's
+//! TID. The bucket looks a name up in the CALLER's process only
+//! ([`crate::pi_names`]), so a word can name a thread of that process or
+//! nobody. User space takes a free word with `cmpxchg(0 -> NAME)` and
+//! releases an uncontended one with `cmpxchg(NAME -> 0)`; the kernel is
+//! entered only when that fails. The
 //! kernel sets `FUTEX_WAITERS` before a waiter sleeps, so the owner's
 //! user-space release fails and enters `UNLOCK_PI`. Constants equal
 //! `azos_abi::ROBUST_*` and `azos_linux_abi::robust::FUTEX_*` (N10 adds the
@@ -23,8 +28,9 @@
 //!
 //! * `LOCK_PI`: no TID in the word -> take it (`TID | (word & OWNER_DIED)`:
 //!   the bit is kept, user space reports `EOWNERDEAD` from it), return 0.
-//!   Owned -> attach/create the `pi_state` (owner = word's TID, `NoTask` if
-//!   no such task in the caller's futex namespace), set `FUTEX_WAITERS`,
+//!   Owned -> attach/create the `pi_state` (owner = the thread the word's
+//!   name gives in the caller's process; [`PiBucket::no_owner`] if none),
+//!   set `FUTEX_WAITERS`,
 //!   block on the graph (`EdgeKind::FutexPi`), sleep; `EDEADLK` on a cycle
 //!   or when the caller is the owner; `TimedOut` (absolute
 //!   `CLOCK_REALTIME`, or `CLOCK_MONOTONIC` for `LOCK_PI2`); `Interrupted` never
@@ -70,7 +76,7 @@ use crate::waitgraph::{self, EdgeKind, PendingBlock, PiWaiters, TaskId, UnblockR
 /// Kconfig `FUTEX_PI`.
 pub const ENABLED: bool = azos_limits::FUTEX_PI;
 
-/// The owner's TID (Linux `FUTEX_TID_MASK`).
+/// The owner's name (Linux `FUTEX_TID_MASK`).
 pub const FUTEX_TID_MASK: u32 = 0x3FFF_FFFF;
 /// The last owner died holding the word (Linux `FUTEX_OWNER_DIED`).
 pub const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
@@ -78,7 +84,7 @@ pub const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 /// `FUTEX_WAITERS`).
 pub const FUTEX_WAITERS: u32 = 0x8000_0000;
 
-/// The owner TID a word names, `None` for 0.
+/// The owner name a word holds, `None` for 0.
 #[inline]
 pub const fn word_owner(w: u32) -> Option<u32> {
     let t = w & FUTEX_TID_MASK;
@@ -131,15 +137,25 @@ pub trait PiBucket {
     fn read_word(&self) -> Result<u32, UserFault>;
     /// Atomic compare-and-exchange on the user word; returns the value seen.
     fn cmpxchg_word(&mut self, expected: u32, new: u32) -> Result<u32, UserFault>;
-    /// The TID of a live task in the caller's futex namespace, as a
-    /// scheduler slot, or `None` (`NoTask`). A task mid-exit is not live
-    ///: a PI word never gets it as its owner.
-    fn task_of_tid(&self, tid: u32) -> Option<TaskId>;
-    /// Is `tid` a task mid-exit ([`Self::task_of_tid`] says `None` for it)?
-    /// Its word is about to be handed over (robust walk or exit hook): a
-    /// locker retries (Linux `handle_exit_race`) instead of answering ESRCH.
-    fn tid_exiting(&self, _tid: u32) -> bool {
+    /// The live thread of the caller's process the owner name `name`
+    /// gives, as a scheduler slot, or `None`. A task mid-exit is not live: a
+    /// PI word never gets it as its owner.
+    fn owner_task(&self, name: u32) -> Option<TaskId>;
+    /// Does `name` give a thread mid-exit ([`Self::owner_task`] says `None`
+    /// for it)? Its word is about to be handed over (robust walk or exit
+    /// hook): a locker retries (Linux `handle_exit_race`) instead of failing.
+    fn owner_exiting(&self, _name: u32) -> bool {
         false
+    }
+    /// The name task `t` writes as an owner, in the same words: the caller's
+    /// when it takes the word, the top waiter's on a handover. `None`: it has
+    /// none (the call answers `NoTask`).
+    fn name_of(&self, t: TaskId) -> Option<u32>;
+    /// The status (positive) for a word whose name gives nobody and carries
+    /// no `FUTEX_OWNER_DIED`: `NoTask` in the Linux words (ESRCH), `CapStale`
+    /// for a native name.
+    fn no_owner(&self) -> i32 {
+        NO_TASK
     }
     /// This key, packed by the table (`[0, 0]`: none). A new `pi_state`
     /// records it, so the owner's exit (the graph's [`OwnerDiedHook`]) finds
@@ -220,6 +236,10 @@ use azos_abi::error::Status;
 /// An unlock or an owner-died hand-over by a task that does not own the word.
 pub const NOT_OWNER: i32 = Status::NotOwner as i32;
 pub const NO_TASK: i32 = Status::NoTask as i32;
+/// A native owner name that gives no thread of the caller's process: unknown,
+/// free, or a slot another thread took since. The name is the process's
+/// handle on a thread, and a handle that names nothing live is stale.
+pub const NAME_STALE: i32 = Status::CapStale as i32;
 /// `lock_pi_finish` woke without owning the word and without a timeout (a
 /// stop request, a spurious wake): the dispatcher restarts the operation;
 /// user space never sees it.
@@ -456,22 +476,12 @@ impl<T: ?Sized + Sync> Once<T> {
 
 static OPS: Once<dyn PiFutexOps> = Once::new();
 static TABLE: Once<dyn PiTable> = Once::new();
-azos_common::ro_hook! {
-    /// The scheduler's slot -> TID map (`scheduler::tid_for_idx`): the word
-    /// holds TIDs, the graph and [`PiBucket`] speak scheduler slots.
-    static TID_OF: fn(TaskId) -> Option<u32>;
-}
 /// Runtime canary `futex-pi-no-edge`.
 static CANARY_NO_EDGE: AtomicBool = AtomicBool::new(false);
 
-/// Install the slot -> TID map. Boot, once, before the first PI call.
-pub fn register_tid_of(f: fn(TaskId) -> Option<u32>) {
-    TID_OF.set(f);
-}
-
-fn tid_of(t: TaskId) -> Option<u32> {
-    let f = TID_OF.get()?;
-    f(t).filter(|&t| t != 0 && t <= FUTEX_TID_MASK)
+/// `t`'s owner name in `b`'s words, if it fits the owner field.
+fn name_of(b: &dyn PiBucket, t: TaskId) -> Option<u32> {
+    b.name_of(t).filter(|&n| n != 0 && n <= FUTEX_TID_MASK)
 }
 
 /// Gate canary `futex-pi-no-edge`: [`block_commit`] drops the walk, so a
@@ -505,7 +515,7 @@ const OWNER_EXITED: i32 = i32::MIN + 1;
 
 impl PiFutex {
     fn prepare(&self, b: &mut dyn PiBucket, me: TaskId, try_only: bool) -> LockPiStep {
-        let Some(my_tid) = tid_of(me) else { return LockPiStep::Err(-NO_TASK) };
+        let Some(my_tid) = name_of(b, me) else { return LockPiStep::Err(-NO_TASK) };
         drop_exited_heir(b);
         loop {            let w = match b.read_word() {
                 Ok(w) => w,
@@ -540,7 +550,7 @@ impl PiFutex {
                         }
                         return LockPiStep::Acquired;
                     }
-                    LockWord::Owned { tid, marked } => match b.task_of_tid(tid) {
+                    LockWord::Owned { tid, marked } => match b.owner_task(tid) {
                         Some(t) if t == me => return LockPiStep::Err(-DEADLOCK),
                         Some(t) => (t, marked),
                         // The owner is gone: an OWNER_DIED word is taken over.
@@ -548,7 +558,7 @@ impl PiFutex {
                         // about to hand the word over): retry after it.
                         None => {
                             let Some(new) = takeover_word(w, my_tid) else {
-                                return if b.tid_exiting(tid) { LockPiStep::Retry } else { LockPiStep::Err(-NO_TASK) };
+                                return if b.owner_exiting(tid) { LockPiStep::Retry } else { LockPiStep::Err(-b.no_owner()) };
                             };
                             match b.cmpxchg_word(w, new) {
                                 Err(UserFault) => return LockPiStep::Err(-FAULT),
@@ -600,7 +610,7 @@ impl PiFutex {
         };
         let new = match top {
             Some((_, t)) => {
-                let Some(top_tid) = tid_of(t) else { return Err(-NO_TASK) };
+                let Some(top_tid) = name_of(b, t) else { return Err(-NO_TASK) };
                 handover_word(top_tid, died)
             }
             None => idle_word,
@@ -748,7 +758,7 @@ pub fn proxy_enqueue(b: &mut dyn PiBucket, waiter_tid: u32) -> bool {
 }
 
 fn proxy_enqueue_on(b: &mut dyn PiBucket, waiter_tid: u32) -> bool {
-    let Some(me) = b.task_of_tid(waiter_tid) else { return false };
+    let Some(me) = b.owner_task(waiter_tid) else { return false };
     drop_exited_heir(b);
     loop {
         let Ok(w) = b.read_word() else { return false };
@@ -757,7 +767,7 @@ fn proxy_enqueue_on(b: &mut dyn PiBucket, waiter_tid: u32) -> bool {
             Some(h) if h == me => return false,
             Some(h) => (h, w | FUTEX_WAITERS),
             None => match lock_word(w, waiter_tid) {
-                LockWord::Owned { tid, marked } => match b.task_of_tid(tid) {
+                LockWord::Owned { tid, marked } => match b.owner_task(tid) {
                     Some(t) if t != me => (t, marked),
                     _ => return false,
                 },
@@ -840,7 +850,7 @@ impl PiFutexOps for PiFutex {
     }
 
     fn lock_pi_finish(&self, b: &mut dyn PiBucket, me: TaskId, timed_out: bool) -> i32 {
-        let Some(my_tid) = tid_of(me) else { return -NO_TASK };
+        let Some(my_tid) = name_of(b, me) else { return -NO_TASK };
         // Ownership is decided on the word alone: a handover wrote it.
         let w = match b.read_word() {
             Ok(w) => w,
@@ -898,7 +908,7 @@ impl PiFutexOps for PiFutex {
     }
 
     fn unlock_pi(&self, b: &mut dyn PiBucket, me: TaskId) -> Result<Option<TaskId>, i32> {
-        let Some(my_tid) = tid_of(me) else { return Err(-NOT_OWNER) };
+        let Some(my_tid) = name_of(b, me) else { return Err(-NOT_OWNER) };
         loop {
             let w = b.read_word().map_err(|_| -FAULT)?;
             if !may_unlock(w, my_tid) {
@@ -924,8 +934,8 @@ impl PiFutexOps for PiFutex {
     }
 
     fn owner_died(&self, b: &mut dyn PiBucket, dead: TaskId) -> Result<Option<TaskId>, i32> {
-        // An unknown TID: the word is left to the robust walk's own update.
-        let Some(dead_tid) = tid_of(dead) else { return Err(-NO_TASK) };
+        // No name: the word is left to the robust walk's own update.
+        let Some(dead_tid) = name_of(b, dead) else { return Err(-NO_TASK) };
         loop {
             let w = b.read_word().map_err(|_| -FAULT)?;
             if !may_unlock(w, dead_tid) {
@@ -970,14 +980,44 @@ pub enum PiCmd {
     Unlock,
 }
 
+/// The words a PI call's word is written in: how its bucket reads and
+/// writes owner names. Chosen by the entry the call came through, never by
+/// the word.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Names {
+    /// The native names of the caller's thread table ([`crate::pi_names`]).
+    Native,
+    /// The ids a personality runtime gives its threads, each set by the
+    /// thread itself, looked through in the caller's process.
+    Foreign,
+    /// The in-kernel Linux personality's TIDs, of the caller's process only.
+    LinuxTid,
+    /// Any kernel TID: words of kernel memory that kernel tasks share (the
+    /// boot smokes). No system call path chooses it.
+    KernelTid,
+}
+
+impl Names {
+    /// [`PiBucket::no_owner`] in these words: a native name is the
+    /// process's handle on a thread, stale when it gives none; a personality's
+    /// id that gives none is `NoTask` (Linux ESRCH).
+    pub const fn no_owner(self) -> i32 {
+        match self {
+            Names::Native => NAME_STALE,
+            _ => NO_TASK,
+        }
+    }
+}
+
 /// The futex table's PI entry points. **Implemented by N9** on its table:
 /// find the key of `uaddr` in the caller's process (or `proc_id`'s), lock
 /// its bucket, run [`PiFutexOps`] (on `Block`: drop the lock,
 /// [`block_commit`], sleep to the deadline, relock, `lock_pi_finish`,
 /// restart on `Interrupted`), wake what the ops return after unlocking.
 pub trait PiTable: Sync {
-    /// One PI `futex` call by the current task. Returns 0 or `-errno`.
-    fn call(&self, uaddr: u64, cmd: PiCmd) -> i64;
+    /// One PI `futex` call by the current task on a word in `names`' words.
+    /// Returns 0 or `-errno`.
+    fn call(&self, uaddr: u64, cmd: PiCmd, names: Names) -> i64;
     /// The robust-list walk of the exiting task `dead` (process `proc_id`)
     /// found the PI word at `uaddr`: [`PiFutexOps::owner_died`] under the
     /// bucket lock, then wake the new owner. `Some(woke)` once the word was
@@ -993,11 +1033,11 @@ pub fn register_table(t: &'static dyn PiTable) {
     }
 }
 
-/// The Linux personality's PI `futex` entry: `-ENOSYS` while `FUTEX_PI` is
-/// n or nothing is registered (today's answer).
-pub fn sys_futex_pi(uaddr: u64, cmd: PiCmd) -> i64 {
+/// The PI `futex` entry of a word keyed by the caller's process:
+/// `Unsupported` while `FUTEX_PI` is n or nothing is registered.
+pub fn sys_futex_pi(uaddr: u64, cmd: PiCmd, names: Names) -> i64 {
     match (ops(), TABLE.get()) {
-        (Some(_), Some(t)) if ENABLED => t.call(uaddr, cmd),
+        (Some(_), Some(t)) if ENABLED => t.call(uaddr, cmd, names),
         _ => -(UNSUPPORTED as i64),
     }
 }

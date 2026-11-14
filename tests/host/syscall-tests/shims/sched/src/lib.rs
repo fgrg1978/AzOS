@@ -1703,7 +1703,9 @@ pub mod futex {
     }
 
     /// No PI futexes on the host: `Unsupported`, as the kernel answers with none registered.
-    pub fn pi_call_key(_key: Key, _word: &dyn PiWord, _cmd: azos_sync::pi_futex::PiCmd) -> i64 {
+    pub fn pi_call_key(
+        _key: Key, _word: &dyn PiWord, _names: azos_sync::pi_futex::Names, _cmd: azos_sync::pi_futex::PiCmd,
+    ) -> i64 {
         -(azos_abi::error::Status::Unsupported as i64)
     }
 

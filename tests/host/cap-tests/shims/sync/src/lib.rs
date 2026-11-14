@@ -294,16 +294,52 @@ pub mod waitqueue {
 /// no PI futexes on the host, so every call answers `Unsupported` as the kernel
 /// does with nothing registered.
 pub mod pi_futex {
+    use std::sync::Mutex;
+
+    pub const ENABLED: bool = true;
+    pub const FUTEX_TID_MASK: u32 = 0x3FFF_FFFF;
     /// What a PI call asks.
     pub enum PiCmd {
         Lock { deadline: Option<u64> },
         TryLock,
         Unlock,
     }
+    /// The words a PI call's owner names are in.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Names {
+        Native,
+        Foreign,
+        LinuxTid,
+        KernelTid,
+    }
     /// A user word that cannot be read or written.
     pub struct UserFault;
-    pub fn sys_futex_pi(_uaddr: u64, _cmd: PiCmd) -> i64 {
+    static CALLS: Mutex<Vec<(u64, Names)>> = Mutex::new(Vec::new());
+    pub fn sys_futex_pi(uaddr: u64, _cmd: PiCmd, names: Names) -> i64 {
+        CALLS.lock().unwrap_or_else(|e| e.into_inner()).push((uaddr, names));
         -38
+    }
+    /// Test-only: the `(word, names)` of every PI call since the last take.
+    pub fn shim_take_pi_calls() -> Vec<(u64, Names)> {
+        core::mem::take(&mut *CALLS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// The PI owner names (`pi_names.rs`): a thread's foreign name, recorded.
+pub mod pi_names {
+    use std::sync::Mutex;
+
+    pub struct ThreadNames;
+    pub static NAMES: ThreadNames = ThreadNames;
+    static NAMED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    impl ThreadNames {
+        pub fn set_foreign(&self, t: u32, name: u32) {
+            NAMED.lock().unwrap_or_else(|e| e.into_inner()).push((t, name));
+        }
+    }
+    /// Test-only: the `(task, name)` of every name set since the last take.
+    pub fn shim_take_named() -> Vec<(u32, u32)> {
+        core::mem::take(&mut *NAMED.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 

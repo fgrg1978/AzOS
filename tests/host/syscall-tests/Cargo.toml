@@ -359,6 +359,10 @@ memobj-word-spin-canary = ["azos_ipc/memobj-word-spin-canary"]
 # Front futex-single-section: the wait's key from a lookup before its look, and
 # no identity check on a PI step's shm word (src/futex_one_look.rs).
 futex-key-outside-canary = []
+# A native PI call on a word of a shm region reaches the PI table (vdso_notify.rs).
+pi-native-shared-canary = []
+# FUTEX_OP_PI_NAME answers 0 and names nobody.
+pi-name-unset-canary = []
 futex-look-faults-canary = []
 swap-settle-canary = []
 swappable-ring-allowed-canary = []

@@ -145,3 +145,63 @@ fn a_word_of_a_mapped_region_has_the_same_key_for_every_mapper() {
     memobj_release_all(TID);
     memobj_release_all(OTHER);
 }
+
+/// A native PI call names its words: the native names, or with
+/// `FUTEX_PI_FOREIGN` the ones threads gave themselves; any other flag is
+/// refused before the table. A word of a shm region is refused too: a name
+/// means a thread only in the process that wrote it, and another process
+/// maps the region.
+///
+/// **Canary.** `pi-native-shared-canary`: the region's word reaches the PI
+/// table, keyed like a word of the process.
+#[test]
+fn a_native_pi_call_names_its_words_and_refuses_a_shared_word() {
+    use azos_abi::syscall_nr::{FUTEX_OP_PI_LOCK, FUTEX_OP_PI_TRYLOCK, FUTEX_OP_PI_UNLOCK, FUTEX_PI_FOREIGN};
+    use azos_ipc::memobj::{memobj_create_ref, memobj_note_mapping_ref, memobj_release_all, MapAccess, MemPerms};
+    use azos_sync::pi_futex::{shim_take_pi_calls, Names};
+    const VA: usize = 0x4000_0000;
+    let invalid = -(azos_abi::error::Status::Invalid as i64);
+    let _g = serial();
+    caller();
+    shim_take_pi_calls();
+    let w = word(0);
+    let a = w as *const AtomicU32 as u64;
+    let _ = crate::vdso_notify::sys_futex_wait(a, FUTEX_OP_PI_LOCK << 32, 0);
+    let _ = crate::vdso_notify::sys_futex_wait(a, FUTEX_OP_PI_TRYLOCK << 32 | u64::from(FUTEX_PI_FOREIGN), 0);
+    let _ = crate::vdso_notify::sys_futex_wake(a, FUTEX_OP_PI_UNLOCK << 32 | u64::from(FUTEX_PI_FOREIGN));
+    assert_eq!(shim_take_pi_calls(), vec![(a, Names::Native), (a, Names::Foreign), (a, Names::Foreign)]);
+    assert_eq!(crate::vdso_notify::sys_futex_wait(a, FUTEX_OP_PI_LOCK << 32 | 2, 0), invalid, "an unknown flag");
+    assert_eq!(crate::vdso_notify::sys_futex_wake(a, FUTEX_OP_PI_UNLOCK << 32 | 4), invalid, "an unknown flag");
+
+    let r = memobj_create_ref(TID, 1, MemPerms::ReadWrite).expect("create a region");
+    assert_eq!(memobj_note_mapping_ref(TID, r, azos_sched::shim_space(0x1000), VA, 1, MapAccess::RW), Ok(true));
+    let shared = (VA + 8) as u64;
+    assert_eq!(crate::vdso_notify::sys_futex_wait(shared, FUTEX_OP_PI_LOCK << 32, 0), invalid, "a shm word");
+    assert_eq!(crate::vdso_notify::sys_futex_wake(shared, FUTEX_OP_PI_UNLOCK << 32), invalid, "a shm word");
+    assert!(shim_take_pi_calls().is_empty(), "a shm word reached the PI table");
+    assert!(shim_take_calls().is_empty());
+    memobj_release_all(TID);
+}
+
+/// `FUTEX_OP_PI_NAME` names the calling thread, with nothing else: a nonzero
+/// address or a name past the owner field is `Invalid`.
+///
+/// **Canary.** `pi-name-unset-canary`: the call answers 0 and names nobody.
+#[test]
+fn pi_name_names_the_calling_thread() {
+    use azos_abi::syscall_nr::FUTEX_OP_PI_NAME;
+    use azos_sync::pi_names::shim_take_named;
+    let invalid = -(azos_abi::error::Status::Invalid as i64);
+    let _g = serial();
+    caller();
+    // The caller has a scheduler slot (its TID, in the shim).
+    azos_sched::shim_bind_domain(TID, 1);
+    shim_take_named();
+    assert_eq!(crate::vdso_notify::sys_futex_wake(0, FUTEX_OP_PI_NAME << 32 | 501), 0);
+    assert_eq!(crate::vdso_notify::sys_futex_wake(0, FUTEX_OP_PI_NAME << 32), 0, "0 drops the name");
+    assert_eq!(crate::vdso_notify::sys_futex_wake(0x1000, FUTEX_OP_PI_NAME << 32 | 501), invalid);
+    assert_eq!(crate::vdso_notify::sys_futex_wake(0, FUTEX_OP_PI_NAME << 32 | 0x4000_0000), invalid);
+    let me = azos_sched::current_task_slot().expect("a slot").0 as u32;
+    assert_eq!(shim_take_named(), vec![(me, 501), (me, 0)]);
+    assert!(shim_take_calls().is_empty());
+}

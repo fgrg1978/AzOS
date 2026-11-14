@@ -37,4 +37,15 @@ pi-heap-no-swap-canary = []
 # waiters `irqoff_wait_graph_user_sized` holds the graph lock past LOCK_MAX_HOLD_US.
 owner-scan-one-hold-canary = []
 pi-state-leak-canary = []
+# A native PI owner name is looked up in every process, not only the caller's
+# (pi_names.rs); a slot's generation is not checked, so a stale name names the
+# slot's next thread.
+pi-name-any-process-canary = []
+pi-name-no-generation-canary = []
+# A Linux TID in a PI word names a task of any process.
+pi-tid-any-process-canary = []
+# Every thread writes the first thread's native name; a foreign name is read as
+# a native one.
+pi-name-first-for-all-canary = []
+pi-foreign-as-native-canary = []
 pi-keep-edge-canary = []

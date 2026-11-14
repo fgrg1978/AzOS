@@ -49,6 +49,16 @@ ktest = []
 pi-exited-owner-canary = []
 pi-state-leak-canary = []
 pi-keep-edge-canary = []
+# The owner names a PI word gives (pi_names.rs, tests/pi_owner_names.rs): a native
+# name looked up in every process; a slot's generation not checked; a Linux TID of
+# any process.
+pi-name-any-process-canary = []
+pi-name-no-generation-canary = []
+pi-tid-any-process-canary = []
+# Every thread writes the first thread's native name; a foreign name is read as
+# a native one.
+pi-name-first-for-all-canary = []
+pi-foreign-as-native-canary = []
 # Wait-graph heap canary (tests/waitgraph_heaps.rs): its leftist shape is lost.
 pi-heap-no-swap-canary = []
 # The lazy owner scan joins every waiter in one hold (shared wait graph source).

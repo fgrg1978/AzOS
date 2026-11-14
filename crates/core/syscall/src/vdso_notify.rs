@@ -322,8 +322,8 @@ pub fn sys_futex_wait(uaddr: u64, a1: u64, timeout_ns: u64) -> i64 {
     let (op, expected) = futex_op(a1);
     match op {
         0 => {}
-        FUTEX_OP_PI_LOCK => return futex_pi(uaddr, true, PiCmd::Lock { deadline: deadline_after(timeout_ns) }),
-        FUTEX_OP_PI_TRYLOCK => return futex_pi(uaddr, true, PiCmd::TryLock),
+        FUTEX_OP_PI_LOCK => return native_pi(uaddr, expected, PiCmd::Lock { deadline: deadline_after(timeout_ns) }),
+        FUTEX_OP_PI_TRYLOCK => return native_pi(uaddr, expected, PiCmd::TryLock),
         _ => return Status::Invalid.to_syscall_ret(),
     }
     if let Err(e) = futex_precheck(uaddr, expected) {
@@ -348,20 +348,64 @@ fn deadline_after(timeout_ns: u64) -> Option<u64> {
     })
 }
 
-/// A priority-inheritance call on the PI word at `uaddr` (aligned): the
-/// native `FUTEX_OP_PI_*` operations and the Linux personality's
-/// `FUTEX_*_PI`. `shared`: a word of a shm region the caller maps is keyed
-/// by the region (N10b), so two processes sharing it share one pi_state;
-/// any other word by the process.
-pub(crate) fn futex_pi(uaddr: u64, shared: bool, cmd: azos_sync::pi_futex::PiCmd) -> i64 {
+/// A native `FUTEX_OP_PI_*` call on the aligned word at `uaddr`; `flags` is
+/// the low half of `a1`: [`FUTEX_PI_FOREIGN`] picks the names threads gave
+/// themselves ([`FUTEX_OP_PI_NAME`]) over the native ones, any other bit is
+/// `Invalid`. A name means a thread only in the process that wrote it, so a
+/// word of a shm region, which another process may write, is `Invalid`.
+///
+/// [`FUTEX_PI_FOREIGN`]: azos_abi::syscall_nr::FUTEX_PI_FOREIGN
+/// [`FUTEX_OP_PI_NAME`]: azos_abi::syscall_nr::FUTEX_OP_PI_NAME
+fn native_pi(uaddr: u64, flags: u32, cmd: azos_sync::pi_futex::PiCmd) -> i64 {
+    use azos_abi::syscall_nr::FUTEX_PI_FOREIGN;
+    use azos_sync::pi_futex::Names;
+    let names = match flags {
+        0 => Names::Native,
+        FUTEX_PI_FOREIGN => Names::Foreign,
+        _ => return Status::Invalid.to_syscall_ret(),
+    };
+    if azos_sched::futex_table::SHARED
+        && !cfg!(feature = "pi-native-shared-canary")
+        && azos_ipc::memobj::memobj_resolve_mapped(azos_sched::current_proc_tid(), uaddr as usize).is_some()
+    {
+        return Status::Invalid.to_syscall_ret();
+    }
+    futex_pi(uaddr, false, cmd, names)
+}
+
+/// `FUTEX_OP_PI_NAME`: the calling thread's name in foreign PI words
+/// (`name`, at most `FUTEX_TID_MASK`; 0 drops it). `a0` must be 0.
+fn pi_name(uaddr: u64, name: u32) -> i64 {
+    if uaddr != 0 || name > azos_sync::pi_futex::FUTEX_TID_MASK {
+        return Status::Invalid.to_syscall_ret();
+    }
+    if !azos_sync::pi_futex::ENABLED {
+        return Status::Unsupported.to_syscall_ret();
+    }
+    let Some((me, _)) = azos_sched::current_task_slot() else { return Status::NoTask.to_syscall_ret() };
+    // Canary `pi-name-unset-canary`: the call answers 0 and names nobody.
+    if !cfg!(feature = "pi-name-unset-canary") {
+        azos_sync::pi_names::NAMES.set_foreign(me as u32, name);
+    }
+    0
+}
+
+/// A priority-inheritance call on the PI word at `uaddr` (aligned), its
+/// owner names in `names`' words: the native `FUTEX_OP_PI_*` operations
+/// and the Linux personality's `FUTEX_*_PI`. `shared`: a word of a shm
+/// region the caller maps is keyed by the region (N10b), so two processes
+/// sharing it share one pi_state; any other word by the process.
+pub(crate) fn futex_pi(
+    uaddr: u64, shared: bool, cmd: azos_sync::pi_futex::PiCmd, names: azos_sync::pi_futex::Names,
+) -> i64 {
     if shared && azos_sched::futex_table::SHARED {
         let tid = azos_sched::current_proc_tid();
         if let Some((region, off)) = azos_ipc::memobj::memobj_resolve_mapped(tid, uaddr as usize) {
             let key = azos_sched::futex::Key::Shared { obj: region, offset: off as u32 };
-            return azos_sched::futex::pi_call_key(key, &ShmPiWord { tid, uaddr, key: (region, off) }, cmd);
+            return azos_sched::futex::pi_call_key(key, &ShmPiWord { tid, uaddr, key: (region, off) }, names, cmd);
         }
     }
-    azos_sync::pi_futex::sys_futex_pi(uaddr, cmd)
+    azos_sync::pi_futex::sys_futex_pi(uaddr, cmd, names)
 }
 
 /// A PI word of a shm region, resolved through the caller's process mapping
@@ -408,11 +452,12 @@ impl azos_sched::futex::PiWord for ShmPiWord {
 /// word and returns how many; `Invalid`/`Fault` as [`sys_futex_wait`] (a
 /// word nobody can read is no futex).
 pub fn sys_futex_wake(uaddr: u64, a1: u64) -> i64 {
-    use azos_abi::syscall_nr::{futex_op, FUTEX_OP_PI_UNLOCK};
+    use azos_abi::syscall_nr::{futex_op, FUTEX_OP_PI_NAME, FUTEX_OP_PI_UNLOCK};
     let (op, n) = futex_op(a1);
     match op {
         0 => {}
-        FUTEX_OP_PI_UNLOCK if uaddr & 3 == 0 => return futex_pi(uaddr, true, azos_sync::pi_futex::PiCmd::Unlock),
+        FUTEX_OP_PI_UNLOCK if uaddr & 3 == 0 => return native_pi(uaddr, n, azos_sync::pi_futex::PiCmd::Unlock),
+        FUTEX_OP_PI_NAME => return pi_name(uaddr, n),
         _ => return Status::Invalid.to_syscall_ret(),
     }
     let (key, shm) = match futex_word(uaddr) {

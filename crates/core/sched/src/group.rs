@@ -80,6 +80,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use azos_sync::pi_names::NAMES;
 use azos_sync::spinlock::SpinLock;
 
 use crate::task::MAX_TASKS;
@@ -174,6 +175,7 @@ pub(crate) fn slot_reset(idx: usize) {
         CLEAR_TID[idx].store(0, Ordering::Relaxed);
         ROBUST_HEAD[idx].store(0, Ordering::Relaxed);
         THREAD_ONLY[idx].store(false, Ordering::Relaxed);
+        NAMES.reset(idx as u32);
     }
 }
 
@@ -267,8 +269,9 @@ pub(crate) fn admit(leader: u32, leader_idx: usize) -> bool {
         e.live += 1;
         return true;
     }
-    let Some(e) = g.iter_mut().find(|e| e.leader == 0) else { return false };
-    *e = Group { leader, live: 2, ..GROUP_FREE };
+    let Some(i) = g.iter().position(|e| e.leader == 0) else { return false };
+    g[i] = Group { leader, live: 2, ..GROUP_FREE };
+    NAMES.form(i, leader_idx as u32);
     GROUPS_LIVE.fetch_add(1, Ordering::Relaxed);
     LEAD[leader_idx].store(leader, Ordering::Release);
     true
@@ -277,10 +280,11 @@ pub(crate) fn admit(leader: u32, leader_idx: usize) -> bool {
 /// Undo an [`admit`] whose task was never created.
 pub(crate) fn unadmit(leader: u32, leader_idx: usize) {
     let mut g = GROUPS.lock();
-    if let Some(e) = g.iter_mut().find(|e| e.leader == leader) {
+    if let Some((i, e)) = g.iter_mut().enumerate().find(|(_, e)| e.leader == leader) {
         e.live = e.live.saturating_sub(1);
         if e.live <= 1 {
             *e = GROUP_FREE;
+            NAMES.dissolve(i);
             LEAD[leader_idx].store(0, Ordering::Release);
             GROUPS_LIVE.fetch_sub(1, Ordering::Relaxed);
         }
@@ -300,11 +304,18 @@ pub(crate) fn join(idx: usize, leader: u32) -> bool {
     LEAD[idx].store(leader, Ordering::Release);
     let Some(tid) = crate::scheduler::tid_for_idx(idx) else { return false };
     let mut g = GROUPS.lock();
-    let Some(m) = g.iter_mut().find(|e| e.leader == leader).and_then(|e| e.members.iter_mut().find(|m| **m == 0)) else {
-        return false;
-    };
-    *m = tid;
+    let Some(gi) = g.iter().position(|e| e.leader == leader) else { return false };
+    let Some(mi) = g[gi].members.iter().position(|&m| m == 0) else { return false };
+    g[gi].members[mi] = tid;
+    let _ = NAMES.join(gi, mi, idx as u32);
     true
+}
+
+/// Tasks in slots `a` and `b` swap identities (`scheduler::exec_take_over`):
+/// their PI names and thread-table entries move with them.
+pub(crate) fn names_swap(a: usize, b: usize) {
+    let _g = GROUPS.lock();
+    NAMES.swap(a as u32, b as u32);
 }
 
 /// Ktest hook (`signal_retarget_on_thread_detach`): make live task
@@ -410,10 +421,11 @@ pub(crate) fn abandon_exec(leader: u32, by: u32) -> bool {
 /// member killed inside a memory call must not leave its siblings spinning).
 pub(crate) fn member_gone(leader: u32, tid: u32) -> u32 {
     let mut g = GROUPS.lock();
-    let Some(e) = g.iter_mut().find(|e| e.leader == leader) else { return 1 };
+    let Some((gi, e)) = g.iter_mut().enumerate().find(|(_, e)| e.leader == leader) else { return 1 };
     e.live = e.live.saturating_sub(1);
-    if let Some(m) = e.members.iter_mut().find(|m| **m == tid) {
-        *m = 0;
+    if let Some(mi) = e.members.iter().position(|&m| m == tid) {
+        e.members[mi] = 0;
+        NAMES.leave(gi, mi);
     }
     if e.mm_owner == tid {
         e.mm_owner = 0;
@@ -430,6 +442,7 @@ pub(crate) fn member_gone(leader: u32, tid: u32) -> u32 {
     // a single-threaded fork again (`fork_cow` stores plainly).
     if live <= 1 && !e.exiting {
         *e = GROUP_FREE;
+        NAMES.dissolve(gi);
         drop(g);
         if let Some(i) = crate::scheduler::idx_for_tid(leader) {
             LEAD[i].store(0, Ordering::Release);
@@ -459,8 +472,9 @@ pub(crate) fn begin_exit(leader: u32, code: i32) -> bool {
 /// The leader is the last member and is leaving: its group is dissolved.
 pub(crate) fn dissolve(leader: u32, leader_idx: usize) {
     let mut g = GROUPS.lock();
-    if let Some(e) = g.iter_mut().find(|e| e.leader == leader) {
+    if let Some((i, e)) = g.iter_mut().enumerate().find(|(_, e)| e.leader == leader) {
         *e = GROUP_FREE;
+        NAMES.dissolve(i);
         GROUPS_LIVE.fetch_sub(1, Ordering::Relaxed);
     }
     drop(g);

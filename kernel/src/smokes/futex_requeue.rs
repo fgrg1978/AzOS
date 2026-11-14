@@ -132,7 +132,7 @@ fn look_task(_: usize) {
                 return 5;
             }
             if azos_sync::pi_futex::ENABLED {
-                let rc = azos_sched::futex::cmp_requeue_pi(&|| look_at(NOWHERE), &|| settle(NOWHERE), MUTEX, 0, 0, &NoPiWord);
+                let rc = azos_sched::futex::cmp_requeue_pi(&|| look_at(NOWHERE), &|| settle(NOWHERE), MUTEX, 0, 0, &NoPiWord, azos_sync::pi_futex::Names::KernelTid);
                 if rc != -azos_sched::futex::FAULT {
                     return 6;
                 }

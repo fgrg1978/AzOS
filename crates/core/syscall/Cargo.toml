@@ -69,6 +69,11 @@ ipc-send-badge-canary = []
 handle-word-truncates-canary = []
 # Gate canary: `DOMAIN_WAIT` answers -1 for a child that has not ended.
 domain-wait-timeout-refused-canary = []
+# Gate canary (syscall-tests `futex_calls`): a native PI call on a word of a shm
+# region reaches the PI table.
+pi-native-shared-canary = []
+# FUTEX_OP_PI_NAME answers 0 and names nobody.
+pi-name-unset-canary = []
 # Gate canary (syscall-tests `domain_cap`): a Domain handle resolves by the Domain's slot alone.
 domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
 # Gate canary (syscall-tests `domain_cap`): `SYS_STOP` does not ask the Domain handle for `WRITE`.

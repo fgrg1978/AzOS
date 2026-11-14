@@ -29,6 +29,8 @@ pub mod pi_heap;
 pub mod waitgraph;
 pub mod kmutex;
 pub mod pi_futex;
+/// The names a PI futex word gives its owner, looked up in the caller's process.
+pub mod pi_names;
 
 pub use spinlock::{SpinLock, SpinLockGuard, IrqSaveGuard, IrqsOffGuard};
 pub use preempt::{critical_section, PreemptGuard};

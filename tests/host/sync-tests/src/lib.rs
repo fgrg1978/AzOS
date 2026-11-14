@@ -123,6 +123,8 @@ pub mod waitgraph;
 pub mod kmutex;
 #[path = "../../../../crates/core/sync/src/pi_futex.rs"]
 pub mod pi_futex;
+#[path = "../../../../crates/core/sync/src/pi_names.rs"]
+pub mod pi_names;
 // pi_futex.rs retires a pi_state through `crate::qsbr::call_rcu`; qsbr.rs
 // needs the per-CPU layer, so this stand-in runs the callback at once (the
 // kernel's own behaviour with RCU_QSBR n).
@@ -271,16 +273,16 @@ mod pi_futex_tests {
             if seen == expected { *w = new; }
             Ok(seen)
         }
-        fn task_of_tid(&self, t: u32) -> Option<TaskId> {
+        fn owner_task(&self, t: u32) -> Option<TaskId> {
             ((100..150).contains(&t) && self.exiting != Some(t)).then(|| t - 100)
         }
-        fn tid_exiting(&self, t: u32) -> bool { self.exiting == Some(t) }
+        fn owner_exiting(&self, t: u32) -> bool { self.exiting == Some(t) }
+        fn name_of(&self, t: TaskId) -> Option<u32> { tid(t) }
     }
     fn b(w: u32) -> Bucket { Bucket { word: Some(w), slot: 0, exiting: None } }
     /// `lock`'s answer for `LockPiStep::Retry` (no errno has this value).
     const RETRY: i32 = i32::MAX;
     fn lock(bk: &mut Bucket, me: TaskId, try_only: bool) -> Result<(), i32> {
-        register_tid_of(tid);
         match PI_FUTEX.lock_pi_prepare(bk, me, try_only) {
             LockPiStep::Acquired => Ok(()),
             LockPiStep::Err(e) => Err(e),
@@ -338,7 +340,6 @@ mod pi_futex_tests {
     /// word untouched.
     #[test]
     fn requeue_pi_proxy_enqueue_refuses_what_its_own_lock_pi_must_answer() {
-        register_tid_of(tid);
         for (w, why) in [(0, "a free word"), (FUTEX_OWNER_DIED, "a free OWNER_DIED word"), (101, "the waiter's own word"), (160, "a gone owner")] {
             let mut k = b(w);
             assert!(!proxy_enqueue(&mut k, 101), "{why}");
@@ -392,7 +393,6 @@ mod pi_futex_tests {
 
     #[test]
     fn owner_died_marks_the_word_and_the_next_locker_keeps_the_bit() {
-        register_tid_of(tid);
         let mut k = b(101 | FUTEX_WAITERS);
         assert_eq!(PI_FUTEX.owner_died(&mut k, 2), Ok(None), "not 2's word");
         assert_eq!(PI_FUTEX.owner_died(&mut k, 60), Err(-NO_TASK), "no TID: left to the walk");
@@ -424,7 +424,7 @@ mod pi_futex_tests {
     fn nothing_registered_is_enosys() {
         if !ENABLED {
             assert_eq!(POOL_LEN, 0);
-            assert_eq!(sys_futex_pi(0x1000, PiCmd::Unlock), -(UNSUPPORTED as i64));
+            assert_eq!(sys_futex_pi(0x1000, PiCmd::Unlock, Names::Native), -(UNSUPPORTED as i64));
             assert_eq!(robust_owner_died(1, 0x1000, 1), None);
         }
         assert_eq!(states_in_use(), 0);

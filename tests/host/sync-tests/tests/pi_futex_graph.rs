@@ -48,7 +48,6 @@ fn setup() -> std::sync::MutexGuard<'static, ()> {
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     ONCE.call_once(|| {
         register_sched(&S);
-        register_tid_of(tid_of_slot);
     });
     for t in [OWNER, WAITER, LOCKER] {
         task_reset(t);
@@ -92,7 +91,7 @@ impl PiBucket for Bucket {
         }
         Ok(seen)
     }
-    fn task_of_tid(&self, t: u32) -> Option<TaskId> {
+    fn owner_task(&self, t: u32) -> Option<TaskId> {
         let slot = t.checked_sub(100)?;
         if self.gone.get() {
             return None;
@@ -104,7 +103,8 @@ impl PiBucket for Bucket {
         }
         Some(slot)
     }
-    fn tid_exiting(&self, _t: u32) -> bool { self.gone.get() }
+    fn owner_exiting(&self, _t: u32) -> bool { self.gone.get() }
+    fn name_of(&self, t: TaskId) -> Option<u32> { tid_of_slot(t) }
 }
 
 fn block(b: &mut Bucket, me: TaskId) -> PendingBlock {
