@@ -122,7 +122,7 @@ k1 = [
     "azos_robot_drivers?/k1", "azos_ota/k1",
 ]
 # Raspberry Pi 5 (BOARD_RPI5): `make rpi5`, kernel8.img for the Pi firmware.
-rpi5 = ["azos_robot_drivers?/rpi5", "i2c-dw"]
+rpi5 = ["azos_robot_drivers?/rpi5", "azos_drv_bus/rpi5", "i2c-dw"]
 # Kconfig I2C_DESIGNWARE: the Synopsys DesignWare I2C controllers (the JH7110's,
 # the RP1's, Intel LPSS) instead of the QEMU simulation. The two boards whose
 # I2C is this IP default it on (config/subsys/Kconfig.drivers), and their features imply it, so

@@ -7,8 +7,8 @@
 ///   VisionFive 2's) and the DesignWare APB SSI (`spi_dw.rs`, the Raspberry
 ///   Pi 5 RP1's) the hardware bus binds from the device tree, numbered in
 ///   bind order (`board`). Both unverified on silicon.
-/// - A VisionFive 2 or SpacemiT K1 build without them: no controller, every
-///   call fails (`none`). The K1's own SPI (`spacemit,k1-spi`) has no
+/// - A VisionFive 2, SpacemiT K1 or Raspberry Pi 5 build without them: no
+///   controller, every call fails (`none`). The K1's own SPI (`spacemit,k1-spi`) has no
 ///   driver: no reference for its registers is in the tree.
 /// - Everywhere else: an in-memory simulation with two devices (`sim`).
 pub const SPI_MAX_DEVICES: usize = 8;
@@ -28,7 +28,7 @@ impl SpiDevice {
 
 // ── QEMU: in-memory simulation ────────────────────────────────────────────────
 
-#[cfg(not(any(feature = "vf2", feature = "k1", feature = "spi-pl022", feature = "spi-dw")))]
+#[cfg(not(any(feature = "vf2", feature = "k1", feature = "rpi5", feature = "spi-pl022", feature = "spi-dw")))]
 mod sim {
     use super::*;
     use azos_sync::SpinLock;
@@ -165,6 +165,11 @@ mod sim {
         SPI.lock().find(bus, cs).is_some()
     }
 
+    /// The simulation frames any length.
+    pub fn spi_frame_max(_bus: u8, _cs: u8) -> Option<usize> {
+        None
+    }
+
     /// Program the controller for the port's mode, clock and chip-select
     /// hold. The simulation has no wire to retime: it remembers the setup (what
     /// `spi_info` and `spi_programmed` report) and refuses a clock above
@@ -201,16 +206,16 @@ mod sim {
     }
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1", feature = "spi-pl022", feature = "spi-dw")))]
+#[cfg(not(any(feature = "vf2", feature = "k1", feature = "rpi5", feature = "spi-pl022", feature = "spi-dw")))]
 pub use sim::*;
 
-// ── No controller: a VisionFive 2 or K1 build without its driver ────────────
+// ── No controller: a board build without its master's driver ────────────────
 //
 // Every entry point answers failure, the way an I2C bus the tree has no node
 // for does (`i2c.rs`): the `Spi` interface reports `NO_RESOURCE`/`FAULT` and
 // the chips behind it are not started.
 
-#[cfg(all(any(feature = "vf2", feature = "k1"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
+#[cfg(all(any(feature = "vf2", feature = "k1", feature = "rpi5"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
 mod none {
     /// No controller is driven: every call fails.
     pub const SPI_CONTROLLER_DRIVEN: bool = false;
@@ -224,9 +229,11 @@ mod none {
     pub fn spi_detect(_bus: u8, _cs: u8) -> bool { false }
 
     pub fn spi_apply(_bus: u8, _cs: u8, _mode: u8, _hz: u32, _held: bool) -> bool { false }
+
+    pub fn spi_frame_max(_bus: u8, _cs: u8) -> Option<usize> { Some(0) }
 }
 
-#[cfg(all(any(feature = "vf2", feature = "k1"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
+#[cfg(all(any(feature = "vf2", feature = "k1", feature = "rpi5"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
 pub use none::*;
 
 // ── The controllers the hardware bus binds (PL022, DesignWare SSI) ──────────
@@ -391,6 +398,19 @@ mod board {
     /// identity.
     pub fn spi_detect(bus: u8, cs: u8) -> bool {
         on(bus, |c| with_bus!(c, b => crate::spi_ctl::Master::lines(&b.m).get(cs).is_some())).unwrap_or(false)
+    }
+
+    /// The most bytes one transfer on `cs` frames: one FIFO on a native
+    /// chip select, `None` (no bound) on a GPIO one or a chip select that does
+    /// not exist.
+    pub fn spi_frame_max(bus: u8, cs: u8) -> Option<usize> {
+        on(bus, |c| {
+            with_bus!(c, b => match crate::spi_ctl::Master::lines(&b.m).get(cs) {
+                Some(crate::spi_ctl::Cs::Native(_)) => Some(crate::spi_ctl::Master::native_frame(&b.m)),
+                _ => None,
+            })
+        })
+        .flatten()
     }
 
     /// Program `cs`'s mode, clock and hold; false when the controller cannot.

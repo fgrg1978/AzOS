@@ -18,8 +18,10 @@
 //!
 //! Every refusal leaves the chip off the bus and says why: no oscillator
 //! rate (a guessed one puts error frames on a live bus), a board with no SPI
-//! controller driver, nothing that answers as an MCP2515 out of reset, a
-//! bitrate the oscillator cannot make.
+//! controller driver, a chip select that cannot frame a receive buffer in one
+//! transfer (a controller's own line frames one FIFO: the PL022's 8 bytes),
+//! nothing that answers as an MCP2515 out of reset, a bitrate the oscillator
+//! cannot make.
 
 use azos_devif::Spi as _;
 use azos_drv_bus::can::{self, LinePin, Timebase};
@@ -75,6 +77,14 @@ pub(crate) fn probe_mcp2515(dtb_ptr: usize) {
     }
     if cs > u32::from(u8::MAX) || !azos_drv_bus::spi::spi_detect(bus, cs as u8) {
         kprintln!("[CAN] MCP2515 node (cs {}) but nothing answers spi.{}.{}: not started", cs, bus, cs);
+        return;
+    }
+    // A buffer is one instruction, and a controller's own chip select frames
+    // one FIFO: below that every frame transfer would be refused.
+    let need = 1 + azos_drv_bus::mcp2515::map::BUF_BYTES;
+    if let Some(n) = azos_drv_bus::spi::spi_frame_max(bus, cs as u8).filter(|&n| n < need) {
+        kprintln!("[CAN] MCP2515 on spi.{}.{}: the chip select frames {} bytes, a buffer takes {} \
+                   (a cs-gpios line frames any length): not started", bus, cs, n, need);
         return;
     }
     let mut port = azos_drv_bus::spi::SpiPort::new(bus, cs as u8);

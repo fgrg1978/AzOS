@@ -671,8 +671,10 @@ config CAN_MCP2515
       every CAN_MCP2515_POLL_US
       (only the INT line's level when it is wired to a pin of the board's
       GPIO controller). A node without an oscillator rate, a board with no
-      SPI controller driver, or a chip select where no MCP2515 answers
-      leaves the chip off and the boot says why. On by default for the
+      SPI controller driver, a chip select that cannot frame a 14-byte
+      buffer transfer (a PL022's own line frames 8: give the node a
+      cs-gpios line), or a chip select where no MCP2515 answers leaves the
+      chip off and the boot says why. On by default for the
       robot, industrial and automotive uses, where CAN is the field bus,
       on a board whose SPI master is driven (SPI_CONTROLLER_DRIVEN: the
       VisionFive 2's PL022, the Raspberry Pi 5's DesignWare SSI); QEMU
