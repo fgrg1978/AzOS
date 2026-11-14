@@ -80,6 +80,7 @@ Source: the directories above; `Cargo.toml`, `Makefile`, `Kconfig`.
 | `stdrt` | `azos_stdrt` | The runtime under Rust `std` on `*-unknown-azos`. |
 | `sync` | `azos_sync` | Spinlocks, queued spinlocks, sleeping locks, wait queues, priority-inheritance futexes, QSBR RCU, lockdep, wait graph. |
 | `syscall` | `azos_syscall` | The kernel side of the syscall layer: dispatch, handlers for each family and for `SYS_INVOKE` ops. |
+| `devhost` | `azos_devhost` | The kernel side that hosts drivers: a hosted op's caller, the endpoint table's rows, the kernel's device hosts and `DeviceHost` ([contracts/devhost.md](contracts/devhost.md)). |
 | `topology` | `azos_topology` | The signed static topology: parser, types, admission, `neverallow` assertions, placement, verification. |
 | `trace` | `azos_trace` | The kernel event tracer: one lock-free ring per CPU. |
 | `wcet-macro` | `wcet-macro` | The `#[wcet(N_us)]` proc-macro for per-function time budgets. |
