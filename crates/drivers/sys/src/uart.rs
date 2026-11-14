@@ -879,7 +879,8 @@ pub fn mmio_base() -> usize {
 /// Make the 16550 at `base` (a physical address the boot maps as a device
 /// window) the console: register `n` at `base + (n << reg_shift)`, accessed
 /// 32 bits wide when `wide`, with the DesignWare LCR retry when `dw`, and its
-/// interrupt `irq`. Boot CPU only, before [`init`]; without a call the
+/// interrupt `irq` (0: the node names none the boot reads, and line 10 stays).
+/// Boot CPU only, before [`init`]; without a call the
 /// console stays QEMU virt's UART at `platform::hw::UART_BASE`, line 10. A
 /// window that is not 8-aligned, or a stride past 3, is not taken.
 #[cfg(target_arch = "riscv64")]
@@ -890,7 +891,9 @@ pub fn select_console(base: usize, reg_shift: u8, wide: bool, dw: bool, irq: u32
     }
     PORT.store(base | reg_shift as usize | if wide { WIDE } else { 0 }, Ordering::Relaxed);
     DW.store(dw, Ordering::Relaxed);
-    CONSOLE_IRQ.store(irq, Ordering::Relaxed);
+    if irq != 0 {
+        CONSOLE_IRQ.store(irq, Ordering::Relaxed);
+    }
     true
 }
 /// COM1's port number: x86_64's console is port I/O, never mapped

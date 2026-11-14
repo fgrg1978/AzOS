@@ -1092,6 +1092,7 @@ pub mod board {
     static BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
     /// The `gmac0` window.
+    #[inline(always)]
     fn registers() -> Window {
         // SAFETY: the kernel mapped `[BASE, BASE + reg::WINDOW)` before
         // `init` stored it; nothing calls this before `READY`.

@@ -37,6 +37,19 @@ mod tests {
         assert_eq!(p.context_of(4), None);
     }
 
+    const QEMU_RV_AIA: &[u8] = include_bytes!("../../dtb-tests/fixtures/qemu-riscv64-virt-aia.dtb");
+
+    #[test]
+    fn the_qemu_aia_board_has_its_console_and_no_plic() {
+        let b = probe(QEMU_RV_AIA);
+        let c = b.console.expect("stdout-path names the UART");
+        assert_eq!((c.base, c.reg_shift, c.io_width, c.kind), (0x1000_0000, 0, 1, ConsoleKind::Ns16550));
+        // The APLIC's two-cell specifier gives its source, the line the
+        // AIA rows wire the console on.
+        assert_eq!(c.irq, 10);
+        assert!(b.plic.is_none(), "an APLIC/IMSIC machine has no PLIC");
+    }
+
     #[test]
     fn the_vf2_console_takes_its_stride_from_the_node() {
         let c = probe(VF2).console.expect("stdout-path names the UART");

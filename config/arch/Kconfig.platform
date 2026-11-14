@@ -85,6 +85,8 @@ config SOC_STARFIVE
     bool "StarFive SoC drivers (JH7110)"
     depends on ARCH_RISCV64
     default y if BOARD_VF2
+    # The JH7110's I2C controllers are DesignWare ones.
+    imply I2C_DESIGNWARE
     help
       Emits the kernel cargo feature `starfive`: the native drivers of the
       StarFive JH7110's on-chip controllers (the sys pad controller's GPIO

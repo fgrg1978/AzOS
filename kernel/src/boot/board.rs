@@ -95,7 +95,12 @@ pub(crate) fn install_board_hw() {
     azos_drv_bus::i2c::i2c_init();
     // What the tree's nodes bound, not what the drivers could drive: a node the
     // tree lacks (or a bind that failed) leaves its controller absent.
-    #[cfg(any(feature = "starfive", feature = "spacemit"))]
+    #[cfg(all(any(feature = "starfive", feature = "spacemit"), not(any(feature = "i2c-dw", feature = "spacemit"))))]
+    kprintln!("[HW] GPIO {}, PWM {}, I2C ({} buses) simulated",
+        if azos_drv_gpio::gpio::gpio_has_hardware() { "bound" } else { "ABSENT" },
+        pwm_state(),
+        azos_drv_bus::i2c::I2C_BUS_COUNT);
+    #[cfg(all(any(feature = "starfive", feature = "spacemit"), any(feature = "i2c-dw", feature = "spacemit")))]
     kprintln!("[HW] GPIO {}, PWM {}, I2C {} of {} buses bound",
         if azos_drv_gpio::gpio::gpio_has_hardware() { "bound" } else { "ABSENT" },
         pwm_state(),
