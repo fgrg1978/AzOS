@@ -45,6 +45,8 @@ syscall	const PORT_EVENT_RING	u8=2
 syscall	const PORT_EVENT_SOURCE_GONE	u8=6
 syscall	const PORT_EVENT_TIMER	u8=4
 syscall	const PORT_SRC_CALLS	u64=5
+syscall	const PORT_SRC_CAPS	u64=9
+syscall	const PORT_SRC_DOMAIN	u64=8
 syscall	const PORT_SRC_DOORBELL	u64=6
 syscall	const PORT_SRC_ENDPOINT	u64=3
 syscall	const PORT_SRC_IRQ	u64=7
@@ -170,14 +172,20 @@ invoke	const DEVICE_IRQ_CPU_ANY	u64=u64::MAX
 invoke	const DMA_BIDIRECTIONAL	u64=2
 invoke	const DMA_FROM_DEVICE	u64=1
 invoke	const DMA_TO_DEVICE	u64=0
+invoke	const DOMAIN_CHILD_CAP	u16=op(CapKind::Domain,CLASS_CTL,54)
 invoke	const DOMAIN_CREATE_ENDPOINT	u16=op(CapKind::Domain,CLASS_CTL,5)
 invoke	const DOMAIN_CREATE_PORT	u16=op(CapKind::Domain,CLASS_CTL,4)
 invoke	const DOMAIN_EXIT_STATS	u16=op(CapKind::Domain,CLASS_READ,1)
+invoke	const DOMAIN_INFO	u16=op(CapKind::Domain,CLASS_READ,52)
+invoke	const DOMAIN_INFO_F_SECURITY_BOUNDARY	u64=1
 invoke	const DOMAIN_MEMINFO	u16=op(CapKind::Domain,CLASS_READ,16)
 invoke	const DOMAIN_MMIO_MAP	u16=op(CapKind::Domain,CLASS_DRIVER,48)
 invoke	const DOMAIN_MODULE_MAP_X	u16=op(CapKind::Domain,CLASS_MODULE,35)
 invoke	const DOMAIN_MODULE_VERIFY	u16=op(CapKind::Domain,CLASS_MODULE,34)
 invoke	const DOMAIN_MPROTECT	u16=op(CapKind::Domain,CLASS_CTL,49)
+invoke	const DOMAIN_NARROW	u16=op(CapKind::Domain,CLASS_CTL,53)
+invoke	const DOMAIN_NARROW_NO_ENDPOINTS	u64=1
+invoke	const DOMAIN_NARROW_NO_PORTS	u64=2
 invoke	const DOMAIN_NET_GETIP	u16=op(CapKind::Domain,CLASS_READ,18)
 invoke	const DOMAIN_PLEDGE	u16=op(CapKind::Domain,CLASS_ADMIN,9)
 invoke	const DOMAIN_SELF	CapHandle=CapHandle::pack(CapType::new(CapKind::Domain,1),0,0)
@@ -298,6 +306,7 @@ cap	const SHM_INPUT_FOCUS	u32=0x5354_000D
 cap	const SHM_INSPECT_ADMIN	u32=0x5354_0003
 cap	const SHM_INSPECT_CLOCK	u32=0x5354_000C
 cap	const SHM_INSPECT_COMPONENTS	u32=0x5354_000A
+cap	const SHM_INSPECT_DEVICE	u32=0x5354_0010
 cap	const SHM_INSPECT_LOGINS	u32=0x5354_000B
 cap	const SHM_INSPECT_MCP	u32=0x5354_0009
 cap	const SHM_INSPECT_NAMES	u32=0x5354_0007
@@ -313,6 +322,7 @@ cap	const slot_word::EXPIRES	u64=1<<14
 cap	const slot_word::WEAK	u64=1<<15
 cap	const slot_word::WEAK_KEEPS	CapPerms=CapPerms::READ.union(CapPerms::MAP)
 cap	const ty::CONSOLE	CapType=CapType::new(CapKind::Log,1)
+cap	const ty::DOMAIN	CapType=CapType::new(CapKind::Domain,2)
 cap	const ty::ENDPOINT	CapType=CapType::new(CapKind::Endpoint,0)
 cap	const ty::FILE	CapType=CapType::new(CapKind::Node,0)
 cap	const ty::IOPORT	CapType=CapType::new(CapKind::Device,3)
@@ -492,12 +502,14 @@ spawn	const SPAWN_ENVC_MAX	usize=16
 spawn	const SPAWN_ENV_MAX	usize=1024
 spawn	const SPAWN_F_CONSOLE_IN	u32=4
 spawn	const SPAWN_F_DIE_WITH_PARENT	u32=1
-spawn	const SPAWN_F_KNOWN	u32=SPAWN_F_DIE_WITH_PARENT|SPAWN_F_CONSOLE_IN|SPAWN_F_USER
+spawn	const SPAWN_F_DOMAIN_CAP	u32=16
+spawn	const SPAWN_F_KNOWN	u32=SPAWN_F_DIE_WITH_PARENT|SPAWN_F_CONSOLE_IN|SPAWN_F_USER|SPAWN_F_DOMAIN_CAP
 spawn	const SPAWN_F_MAP_TASK_PAGE	u32=2
 spawn	const SPAWN_F_USER	u32=8
 spawn	const SPAWN_MAX_MOVES	usize=8
+spawn	const SPAWN_REQ_DOMAIN_CAP_OFFSET	usize=52
 spawn	const SPAWN_REQ_SIZE	usize=184
-spawn	const SPAWN_REQ_VERSION	u32=2
+spawn	const SPAWN_REQ_VERSION	u32=3
 spawn	const STARTUP_BLOCK_SIZE	usize=120
 spawn	const STARTUP_FDS	usize=8
 spawn	const STARTUP_MAGIC	u32=u32::from_le_bytes(*b"KSB1")
@@ -507,11 +519,11 @@ spawn	field Move.child_fd	#0 u32
 spawn	field Move.handle	#1 u32
 spawn	field Move.kind	#3 u32
 spawn	field Move.perms	#2 u32
-spawn	field SpawnReq._pad	#10 u32
 spawn	field SpawnReq.argc	#4 u32
 spawn	field SpawnReq.argv_bytes	#3 u32
 spawn	field SpawnReq.argv_ptr	#2 u64
 spawn	field SpawnReq.cwd_ptr	#8 u64
+spawn	field SpawnReq.domain_cap	#10 u32
 spawn	field SpawnReq.env_bytes	#6 u32
 spawn	field SpawnReq.env_ptr	#5 u64
 spawn	field SpawnReq.envc	#7 u32
@@ -543,6 +555,7 @@ spawn	fn count_cstrs	pub fn count_cstrs(blob:&[u8])->Option<usize>
 spawn	fn layout_startup	pub fn layout_startup(out:&mut[u8],base:u64,argv:&[u8],argc:u32,env:&[u8],envc:u32,cwd:&[u8],flags:u32,fds:&[StartupFd;STARTUP_FDS],)->Option<usize>
 spawn	offset SpawnReq.argv_ptr	8
 spawn	offset SpawnReq.cwd_ptr	40
+spawn	offset SpawnReq.domain_cap	SPAWN_REQ_DOMAIN_CAP_OFFSET
 spawn	offset SpawnReq.env_ptr	24
 spawn	offset SpawnReq.moves	56
 spawn	offset SpawnReq.nmoves	48
@@ -1118,6 +1131,8 @@ libsys	fn cstr_at	pub fn cstr_at(blob:&[u8],i:usize)->Option<&[u8]>
 libsys	fn cwd	pub fn cwd()->&'static[u8]
 libsys	fn dma_map	pub fn dma_map(device:u32,obj:u32,dir:u64)->Result<(u64,u64),isize>
 libsys	fn dma_unmap	pub fn dma_unmap(device:u32,obj:u32)->isize
+libsys	fn domain_alert	pub fn domain_alert(domain:u32,how:u64,signo:u64,flags:u64)->isize
+libsys	fn domain_child_cap	pub fn domain_child_cap(tid:u32)->isize
 libsys	fn dup	pub fn dup(fd:u64)->isize
 libsys	fn dup2	pub fn dup2(old:u64,new:u64)->isize
 libsys	fn end_of	pub fn end_of(tok:u32)->Option<End>
@@ -1181,7 +1196,9 @@ libsys	fn irq_ack	pub fn irq_ack(line:u32)->isize
 libsys	fn irq_bind	pub fn irq_bind(line:u32,port:u32,key:u64,cpu:u64)->isize
 libsys	fn irq_unbind	pub fn irq_unbind(line:u32,port:u32)->isize
 libsys	fn is_token	pub const fn is_token(h:u32)->bool
-libsys	fn keys_login_report	pub fn keys_login_report(ep:u32,admitted:bool,attempt:u32,reason:u32)->Result<(),u32>
+libsys	fn keys_login_drop	pub fn keys_login_drop(ep:u32,end_session:bool)->Result<(),u32>
+libsys	fn keys_login_grant	pub fn keys_login_grant(ep:u32,user:&[u8])->Result<u32,u32>
+libsys	fn keys_login_report	pub fn keys_login_report(ep:u32,kind:u32,admitted:bool,attempt:u32,reason:u32,user:&[u8])->Result<(),u32>
 libsys	fn keys_sign	pub fn keys_sign(ep:u32,key:u32,msg:&[u8])->Result<[u8;keys::SIG_BYTES],u32>
 libsys	fn link_statics_read	pub fn link_statics_read(ep:u32,kernel_sk:&mut[u8;linkkey::KEY_WORDS*8],companion_xx_pk:&mut[u8;linkkey::KEY_WORDS*8])->Result<(),u32>
 libsys	fn listen_typed	pub fn listen_typed(cap:u32)->isize
@@ -1204,6 +1221,7 @@ libsys	fn open_root	pub fn open_root(path:&[u8],flags:u64)->isize
 libsys	fn page_clock_offsets	pub fn page_clock_offsets(magic:u32,words:&ClockWords)->ClockOffsets
 libsys	fn pledge	pub fn pledge(mask:u32)->isize
 libsys	fn port_bind_calls	pub fn port_bind_calls(port:u32,ep:u32,key:u64)->isize
+libsys	fn port_bind_domain	pub fn port_bind_domain(port:u32,domain:u32,key:u64)->isize
 libsys	fn port_bind_doorbell	pub fn port_bind_doorbell(port:u32,region:u32,offset:u32,key:u64)->isize
 libsys	fn port_bind_pressure	pub fn port_bind_pressure(port:u32,key:u64)->isize
 libsys	fn port_bind_timer	pub fn port_bind_timer(port:u32,deadline_ns:u64,key:u64)->isize
@@ -1253,14 +1271,13 @@ libsys	fn slots_pop	pub fn slots_pop<const W:usize>(r:&SpscSlots<W>,out:&mut[u64
 libsys	fn slots_push	pub fn slots_push<const W:usize>(r:&SpscSlots<W>,item:&[u64;W],stats:&mut RingStats)
 libsys	fn sockaddr_in	pub fn sockaddr_in(ip:[u8;4],port:u16)->[u8;16]
 libsys	fn socket_typed	pub fn socket_typed(domain:u64,sock_type:u64,protocol:u64)->isize
-libsys	fn spawn_ex	pub fn spawn_ex(path:&[u8],req:Option<&SpawnReq>)->isize
+libsys	fn spawn_ex	pub fn spawn_ex(path:&[u8],req:Option<&mut SpawnReq>)->isize
 libsys	fn startup_init	pub fn startup_init(a1:usize)->bool
 libsys	fn stat_at	pub fn stat_at(dir:u32,name:&[u8],out:&mut[u8;azos_abi::syscall_nr::STAT_BYTES])->Result<(),Errno>
 libsys	fn statfs_at	pub fn statfs_at(dir:u32,name:&[u8],out:&mut[u8])->Result<(),Errno>
 libsys	fn succeeded	pub fn succeeded<T>(r:azos_idl::Result<Out<T>>)->bool
 libsys	fn sup_give_up	pub fn sup_give_up(dead:u32)->isize
 libsys	fn syscall	pub fn syscall(nr:u64,a:[usize;6])->isize
-libsys	fn task_kill	pub fn task_kill(tid:u32,how:u64,signo:u64,flags:u64)->isize
 libsys	fn task_subreaper	pub fn task_subreaper(op:u64)->isize
 libsys	fn taskinfo	pub fn taskinfo(out:&mut[u8])->isize
 libsys	fn thread_create	pub fn thread_create(entry:ThreadEntry,stack_top:usize,arg:u64,ctid:*mut u32)->isize
@@ -1381,6 +1398,7 @@ libsys	use azos_abi::syscall_nr::PORT_EVENT_RING	re-export
 libsys	use azos_abi::syscall_nr::PORT_EVENT_SOURCE_GONE	re-export
 libsys	use azos_abi::syscall_nr::PORT_EVENT_TIMER	re-export
 libsys	use azos_abi::syscall_nr::PORT_SRC_CALLS	re-export
+libsys	use azos_abi::syscall_nr::PORT_SRC_DOMAIN	re-export
 libsys	use azos_abi::syscall_nr::PORT_SRC_DOORBELL	re-export
 libsys	use azos_abi::syscall_nr::PORT_SRC_ENDPOINT	re-export
 libsys	use azos_abi::syscall_nr::PORT_SRC_IRQ	re-export
@@ -1421,6 +1439,7 @@ libsys	use azos_abi::ushell::MOVE_KIND_FD	re-export
 libsys	use azos_abi::ushell::Move	re-export
 libsys	use azos_abi::ushell::SPAWN_F_CONSOLE_IN	re-export
 libsys	use azos_abi::ushell::SPAWN_F_DIE_WITH_PARENT	re-export
+libsys	use azos_abi::ushell::SPAWN_F_DOMAIN_CAP	re-export
 libsys	use azos_abi::ushell::SPAWN_REQ_VERSION	re-export
 libsys	use azos_abi::ushell::SpawnReq	re-export
 libsys	use azos_abi::ushell::StartupBlock	re-export
@@ -1628,7 +1647,9 @@ idl	method Keys.destroy	fn destroy(&mut self,key:u32)->Out<()>
 idl	method Keys.generate	fn generate(&mut self,name:[u64;NAME_WORDS],policy:Policy)->Out<u32>
 idl	method Keys.import	fn import(&mut self,policy:Policy,secret:[u64;BLOCK_WORDS])->Out<u32>
 idl	method Keys.login	fn login(&mut self,user:[u64;NAME_WORDS],credential:[u64;BLOCK_WORDS])->Out<u32>
-idl	method Keys.login_report	fn login_report(&mut self,admitted:u32,attempt:u32,reason:u32)->Out<()>
+idl	method Keys.login_drop	fn login_drop(&mut self,end_session:u32)->Out<()>
+idl	method Keys.login_grant	fn login_grant(&mut self,user:[u64;NAME_WORDS])->Out<u32>
+idl	method Keys.login_report	fn login_report(&mut self,kind:u32,admitted:u32,attempt:u32,reason:u32,user:[u64;NAME_WORDS])->Out<()>
 idl	method Keys.public	fn public(&mut self,key:u32)->Out<[u64;BLOCK_WORDS]>
 idl	method Keys.seal	fn seal(&mut self,key:u32,data:[u64;BLOCK_WORDS])->Out<[u64;SEALED_WORDS]>
 idl	method Keys.sign	fn sign(&mut self,key:u32,buf:Cap<KeyBuf>,len:u32)->Out<u32>
@@ -1817,7 +1838,7 @@ seclog	@status	report
 seclog	body canon	1f8313543bceca24
 seclog	const Anchor::LEN	usize=56
 seclog	const CANON_MAX	usize=CANON_HDR+PAYLOAD
-seclog	const CLASSES	usize=13
+seclog	const CLASSES	usize=14
 seclog	const Event::LEN	usize=52
 seclog	const FLAG_DIVERGED	u8=2
 seclog	const FLAG_HARDWARE	u8=1
@@ -1888,6 +1909,7 @@ seclog	variant Class::ImageLoad	=6
 seclog	variant Class::Limited	=11
 seclog	variant Class::Login	=9
 seclog	variant Class::Microphone	=1
+seclog	variant Class::Safety	=13
 seclog	variant Class::Update	=7
 seclog	variant Class::Usb	=10
 seclog	variant Reason::Configured	=1
@@ -2004,6 +2026,45 @@ rpc	variant Kind::RevokeAck	=9
 rpc	variant TokenError::Full	#0
 rpc	variant TokenError::UnknownKind	#1
 estop	@status	report
+estop	const DEVICE_ID_BYTES	usize=16
+estop	const KEY_BYTES	usize=32
+estop	const KIND_HEARTBEAT	u8=2
+estop	const KIND_RELEASE	u8=3
+estop	const KIND_STOP	u8=1
+estop	const MAGIC	[u8;2]=*b"AE"
+estop	const RELEASE_LEN	usize=112
+estop	const SHORT_LEN	usize=48
+estop	const SIG_LEN	usize=64
+estop	const TAG_CONTEXT	&[u8]=b"AZOS-ESTOP-v1"
+estop	const TAG_LEN	usize=16
+estop	const VERSION	u8=1
+estop	enum Action	repr(Rust)
+estop	enum Why	repr(Rust)
+estop	field Release.arming	#0 u32
+estop	field Release.nonce	#1 u64
+estop	field Release.sig	#2 [u8;SIG_LEN]
+estop	field View.arming	#0 u32
+estop	field View.nonce_floor	#1 u64
+estop	struct Release	repr(Rust) fields=3
+estop	struct View	repr(Rust) fields=2
+estop	tag AZOS-ESTOP-v1	domain
+estop	variant Action::Drop	#3 (Why)
+estop	variant Action::Heartbeat	#1
+estop	variant Action::ReleaseCandidate	#2 (Release)
+estop	variant Action::Stop	#0 {reason:u8}
+estop	variant Why::BadTag	#9
+estop	variant Why::Boot	#6
+estop	variant Why::Budget	#8
+estop	variant Why::Device	#5
+estop	variant Why::Kind	#2
+estop	variant Why::Length	#3
+estop	variant Why::Magic	#0
+estop	variant Why::NonceAtFloor	#12
+estop	variant Why::Replay	#7
+estop	variant Why::Reserved	#4
+estop	variant Why::StaleArming	#11
+estop	variant Why::StaleChallenge	#10
+estop	variant Why::Version	#1
 pkg	@status	report
 pkg	const idx::BANK_SECTORS_MAX	usize=2
 pkg	const idx::BODY_FORMAT	u32=1
@@ -2738,6 +2799,8 @@ kconfig	DMA_NONCOHERENT	bool
 kconfig	DMA_POOL_FLOOR_KB	int
 kconfig	DMA_RING3_WITHOUT_IOMMU	bool
 kconfig	DNS_CACHE_SIZE	int
+kconfig	DOMAIN_CAP	bool
+kconfig	DOMAIN_DEATH_NOTICE	bool
 kconfig	DOMAIN_ENTRY_COUNTERS	bool
 kconfig	DRV_AHCI	bool
 kconfig	DRV_BUZZER_CALL_BUDGET_US	int
@@ -2767,6 +2830,7 @@ kconfig	E1000E_LINK_WAIT_MS	int
 kconfig	E1000E_RX_DESCS	int
 kconfig	E1000E_TX_DESCS	int
 kconfig	EFFECT_FRESHNESS	bool
+kconfig	EFFECT_IRREVERSIBLE_DURABLE	bool
 kconfig	EFFECT_LEASES	bool
 kconfig	EFFECT_LEASE_MAX	int
 kconfig	EFFECT_SPECULATION	bool
@@ -2793,6 +2857,7 @@ kconfig	ENTROPY_RING3_FEED_MIX	bool
 kconfig	ENTROPY_TPM_SOURCE_CREDIT	bool
 kconfig	ENTROPY_TPM_SOURCE_MIX	bool
 kconfig	ENTROPY_TPM_SOURCE_OFF	bool
+kconfig	ESTOP_INGRESS	bool
 kconfig	EXEC_IMAGE_CACHE_KB	int
 kconfig	EXEC_REMOVABLE_REHASH	bool
 kconfig	EXT_ROBOT	bool
@@ -2832,6 +2897,7 @@ kconfig	FS_EXT4_RING3_MOUNT	string
 kconfig	FS_EXT4_RING3_PARTITION	int
 kconfig	FS_EXT4_RING3_REPLY_MS	int
 kconfig	FS_MAX_HOLE_KB	int
+kconfig	FS_PKG_DIR_RESERVED	bool
 kconfig	FS_WRITEBACK	bool
 kconfig	FS_WRITEBACK_MAX_AGE_MS	int
 kconfig	FS_WRITEBACK_PRIORITY	int
@@ -2845,6 +2911,8 @@ kconfig	FUTEX_REQUEUE	bool
 kconfig	FUTEX_SHARED	bool
 kconfig	FUTEX_SHARED_BUCKETS	int
 kconfig	FW_DEVICE_TREE	int
+kconfig	FW_MEM_CEILING_MIB	int
+kconfig	FW_MEM_VET	bool
 kconfig	GEOFENCE	bool
 kconfig	GEOFENCE_MIN_SATELLITES	int
 kconfig	GEOFENCE_RADIUS_M	int
@@ -2896,6 +2964,7 @@ kconfig	INFSRV_ENERGY_WINDOW_MS	int
 kconfig	INFSRV_MODELS	int
 kconfig	INFSRV_WORK_KIB	int
 kconfig	INPUTD	bool
+kconfig	INPUTD_FOCUS_HOLD_MS	int
 kconfig	INSPECT	bool
 kconfig	INSPECT_ADMIN_PAGES	int
 kconfig	INSPECT_PUBLIC_PAGES	int
@@ -2908,6 +2977,7 @@ kconfig	IOMMU_DOMAINS	int
 kconfig	IOMMU_FAULT_POLL_MS	int
 kconfig	IOMMU_RISCV	bool
 kconfig	IOMMU_SMMUV3	bool
+kconfig	IOMMU_STORAGE_TRANSLATE	bool
 kconfig	IOMMU_VTD	bool
 kconfig	IORING_ASYNC	bool
 kconfig	IORING_MAX_PARKED	int
@@ -3045,6 +3115,7 @@ kconfig	LOG_LEVEL_WARN	bool
 kconfig	LOG_QUEUES	int
 kconfig	LOG_QUEUE_ENTRIES	int
 kconfig	LOG_QUEUE_SAFETY_RESERVE	int
+kconfig	LX_MODULE_POSTRELOC_DIGEST	bool
 kconfig	LX_MODULE_TOKENS	int
 kconfig	LX_MODULE_WINDOW_BASE	hex
 kconfig	LX_MODULE_WINDOW_SIZE	hex
@@ -3183,6 +3254,7 @@ kconfig	PANIC_STOP_WAIT_US	int
 kconfig	PCI_MAX_FUNCTIONS	int
 kconfig	PCI_SOC_HOST	bool
 kconfig	PID_DT_MS	int
+kconfig	PID_MAX_DT_MS	int
 kconfig	PI_MAX_DEPTH	int
 kconfig	PI_TRACE_DEPTH	int
 kconfig	PKG_BOOT_APPLY	bool
@@ -3197,6 +3269,7 @@ kconfig	PKG_MAX_STAGED	int
 kconfig	PKG_META_MAX_KB	int
 kconfig	PKG_SEC_FLOOR_ENFORCE	bool
 kconfig	PKG_SNAPSHOTS_KEPT	int
+kconfig	PKG_TLS13_ONLY	bool
 kconfig	PLACEMENT_HOLDOFF_S	int
 kconfig	PLACEMENT_PROMOTE_MISSES	int
 kconfig	PMM_MAX_ORDER	int
@@ -3294,6 +3367,7 @@ kconfig	RT_BAND_CAP_PCT	int
 kconfig	RT_BAND_WINDOW_MS	int
 kconfig	RT_BLOCK_IO_CHECK	bool
 kconfig	RT_CONSOLE_WIRE_CHECK	bool
+kconfig	RT_DL_CAP_PCT	int
 kconfig	RT_HARD	bool
 kconfig	RT_MIXED	bool
 kconfig	RT_SOFT	bool
@@ -3439,7 +3513,13 @@ kconfig	SPINLOCK_MCS_NODES	int
 kconfig	SPINLOCK_MCS_PENDING	bool
 kconfig	SPIN_WAIT_RELAX_SPINS	int
 kconfig	SSHD	bool
+kconfig	SSHD_COREUTIL_EXEC	bool
+kconfig	SSHD_LOG_RETRY	bool
 kconfig	SSHD_PORT	int
+kconfig	SSHD_PROBE_WINDOW_MS	int
+kconfig	SSHD_REQUIRE_STRICT_KEX	bool
+kconfig	SSHD_SEALED_REFUSALS	bool
+kconfig	SSHD_USER_SESSION	bool
 kconfig	STRUCTURE_HYBRID	bool
 kconfig	STRUCTURE_RING3_DRIVERS	bool
 kconfig	SUP_RESTART_BURST	int
