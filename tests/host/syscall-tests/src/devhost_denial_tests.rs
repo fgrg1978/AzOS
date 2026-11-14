@@ -44,3 +44,21 @@ fn the_sink_records_nothing_until_installed_then_hands_every_refusal_on() {
     );
     sink::__clear_for_tests();
 }
+
+/// **With no recorder installed a hosted op's refusal still refuses**: the
+/// real `Caller` over the real sink, never installed, answers `DENIED` for a
+/// class its capability lacks and for an acting op while contained, records
+/// nothing and does not panic; the untyped sink does the same.
+#[test]
+fn an_uninstalled_sink_still_refuses() {
+    use crate::devhost_uninstalled::{caller::Caller, denial};
+    use azos_abi::cap::CapPerms;
+    assert!(!denial::installed());
+    let reader = Caller { tid: 7, badge: 0, rights: CapPerms::READ, ep: 3 };
+    assert_eq!(reader.gate::<()>(CapPerms::WRITE).err().map(|o| o.code), Some(azos_devif::outcome::DENIED));
+    assert!(reader.gate::<()>(CapPerms::READ).is_ok());
+    reader.deny_missing();
+    assert!(!denial::recorded(7, ty::ENDPOINT, CapError::MissingPerms));
+    denial::untyped(ty::ENDPOINT, 1, true);
+    assert!(!denial::installed());
+}

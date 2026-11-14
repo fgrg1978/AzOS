@@ -108,7 +108,7 @@ impl Caller {
     /// the set the op needs did not.
     #[inline]
     pub fn deny_missing(&self) {
-        crate::denial::note(
+        super::denial::note(
             self.tid,
             azos_abi::cap::ty::ENDPOINT,
             azos_ipc::cap::CapError::MissingPerms,
@@ -137,7 +137,7 @@ impl Caller {
         } else {
             azos_ipc::cap::CapError::MissingPerms
         };
-        crate::denial::note(self.tid, azos_abi::cap::ty::ENDPOINT, e);
+        super::denial::note(self.tid, azos_abi::cap::ty::ENDPOINT, e);
     }
 }
 
@@ -188,7 +188,7 @@ impl Caller {
             return Err(azos_devif::outcome::BAD_ARGUMENT);
         }
         if !rights.contains(CapPerms::READ.union(CapPerms::WRITE)) {
-            crate::denial::note(self.tid, ty, azos_ipc::cap::CapError::MissingPerms);
+            super::denial::note(self.tid, ty, azos_ipc::cap::CapError::MissingPerms);
             return Err(azos_devif::outcome::DENIED);
         }
         let desc = azos_ipc::memobj::memobj_describe_ref(region).map_err(|_| azos_devif::outcome::BAD_ARGUMENT)?;
@@ -211,7 +211,7 @@ impl Caller {
         } else {
             azos_ipc::cap::CapError::MissingPerms
         };
-        if crate::denial::recorded(self.tid, azos_abi::cap::ty::ENDPOINT, e) {
+        if super::denial::recorded(self.tid, azos_abi::cap::ty::ENDPOINT, e) {
             azos_drv_sys::kwarn!(
                 "[AUTHORITY] {} REFUSED: tid {} (ring 3) lacks the endpoint right {} (recorded)",
                 cmd, self.tid, if class.contains(CapPerms::WRITE) { "WRITE" } else { "READ" });

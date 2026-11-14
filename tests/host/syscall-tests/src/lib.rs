@@ -149,6 +149,9 @@ pub mod row;
 pub mod devhost_denial;
 #[cfg(test)]
 mod devhost_denial_tests;
+#[cfg(test)]
+#[allow(dead_code)]
+mod devhost_uninstalled;
 pub mod denial {
     pub fn recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> bool {
         crate::handlers::note_typed_denial_recorded(tid, kind, e)

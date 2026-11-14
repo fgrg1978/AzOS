@@ -3,10 +3,12 @@
 //! Where a hosted op's capability refusal is recorded.
 //!
 //! The record and its per-task bound are the dispatcher's
-//! (`azos_syscall::handlers::note_typed_denial_recorded`), which sits above
-//! this crate. The kernel installs it here before ring 3 starts. Only a
-//! refusal reaches it: an admitted op never loads the hook. Until it is
-//! installed a refusal still refuses, but leaves no record.
+//! (`azos_syscall::handlers::note_typed_denial_recorded` and
+//! `record_cap_denial`): the bound's window table and the flight recorder's
+//! hook live there, above this crate. The kernel installs both here before
+//! ring 3 starts and before the hooks are sealed (a boot ktest checks it).
+//! Only a refusal reaches them: an admitted op never loads the hook. Until
+//! they are installed a refusal still refuses, but leaves no record.
 
 use azos_abi::cap::CapType;
 use azos_ipc::cap::CapError;
@@ -51,10 +53,16 @@ pub fn recorded(tid: u32, kind: CapType, e: CapError) -> bool {
     SINK.get().is_some_and(|f| f(tid, kind, e))
 }
 
-/// Forget the installed recorder (host suites).
+/// Are both recorders installed?
+pub fn installed() -> bool {
+    SINK.is_set() && UNTYPED.is_set()
+}
+
+/// Forget the installed recorders (host suites).
 #[cfg(test)]
 pub fn __clear_for_tests() {
     SINK.clear_for_tests();
+    UNTYPED.clear_for_tests();
 }
 
 /// [`recorded`], for a caller that does not report whether it was.

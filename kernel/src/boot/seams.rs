@@ -1158,3 +1158,19 @@ pub(crate) fn install_ring3_seams() {
     // `sqpoll_idle_ms` (see the autorun seed) and that asked for one.
     azos_syscall::ioring_sqpoll::install();
 }
+
+// The device hosts' refusal recorders are installed before the hooks are
+// sealed: installed and sealed means no later installer could have set them,
+// and a hosted op's refusal is recorded from the first ring-3 task on.
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn devhost_denial_sinks_installed_before_the_seal() {
+        if !azos_common::hook::is_sealed() {
+            return Err("the boot never sealed the hooks");
+        }
+        if !azos_devhost::denial::installed() {
+            return Err("a device-host denial sink is not installed");
+        }
+        Ok(())
+    }
+}
