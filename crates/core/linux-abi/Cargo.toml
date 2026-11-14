@@ -38,6 +38,9 @@ append-maps-to-truncate-canary = []
 # Gate canary: `socket(2)`'s protocol is not checked against its type, so a
 # stream asked for with `IPPROTO_UDP` is a TCP socket; `socket_kinds` fails.
 socket-proto-ignored-canary = []
+# Gate canary: a `sockaddr_in6` with flow information is taken (the flow
+# information dropped); `socket_kinds` fails.
+sockaddr-flowinfo-ignored-canary = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

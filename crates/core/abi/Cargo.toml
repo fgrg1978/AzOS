@@ -39,6 +39,8 @@ role-index-as-fd-canary = []
 # reserved fifth word is ignored instead of refused.
 stop-a4-ignored-canary = []
 # Canaries of `net` (`abi-tests` enables them): a kind word with a reserved
-# bit is taken; an IPv4 `SockAddr` with bytes past its four is taken.
+# bit is taken; an IPv4 `SockAddr` with bytes past its four, or with a scope
+# id, is taken.
 kind-reserved-bits-canary = []
 sockaddr-v4-tail-canary = []
+sockaddr-v4-scope-canary = []

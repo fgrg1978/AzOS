@@ -1890,21 +1890,28 @@ mod net_words {
     }
 
     /// The bytes of an address: the family, a zero byte, the port in network
-    /// order, sixteen address bytes. Canary `sockaddr-v4-tail-canary`: an IPv4
-    /// address with bytes past its four is taken.
+    /// order, the scope id, sixteen address bytes. Canaries
+    /// `sockaddr-v4-tail-canary` (an IPv4 address with bytes past its four is
+    /// taken) and `sockaddr-v4-scope-canary` (an IPv4 address with a scope id
+    /// is taken).
     #[test]
     fn an_address_is_one_shape_for_both_families() {
         let a = SockAddr::v4([10, 0, 2, 15], 0x1F90);
         let b = a.to_bytes();
         assert_eq!(b.len(), SOCKADDR_LEN);
-        assert_eq!(&b[..8], &[4, 0, 0x1F, 0x90, 10, 0, 2, 15]);
-        assert!(b[8..].iter().all(|&x| x == 0));
+        assert_eq!(&b[..12], &[4, 0, 0x1F, 0x90, 0, 0, 0, 0, 10, 0, 2, 15]);
+        assert!(b[12..].iter().all(|&x| x == 0));
         assert_eq!(SockAddr::from_bytes(&b), Ok(a));
         assert_eq!((a.port(), a.ipv4()), (0x1F90, Some([10, 0, 2, 15])));
         let ip6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let c = SockAddr::v6(ip6, 443);
         assert_eq!(SockAddr::from_bytes(&c.to_bytes()), Ok(c));
-        assert_eq!((c.ipv4(), c.family), (None, FAMILY_V6));
+        assert_eq!((c.ipv4(), c.family, c.scope()), (None, FAMILY_V6, 0));
+        let link = SockAddr::v6_scoped([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 22, 0x0102_0304);
+        let lb = link.to_bytes();
+        assert_eq!(&lb[4..8], &[4, 3, 2, 1], "the scope id, little-endian");
+        assert_eq!(SockAddr::from_bytes(&lb), Ok(link));
+        assert_eq!(link.scope(), 0x0102_0304);
 
         let mut bad = b;
         bad[0] = 2;
@@ -1913,21 +1920,24 @@ mod net_words {
         bad[1] = 1;
         assert_eq!(SockAddr::from_bytes(&bad), Err(Status::Invalid), "the pad byte");
         let mut bad = b;
-        bad[19] = 1;
+        bad[23] = 1;
         assert_eq!(SockAddr::from_bytes(&bad), Err(Status::Invalid), "an IPv4 address with a tail");
+        let mut bad = b;
+        bad[4] = 1;
+        assert_eq!(SockAddr::from_bytes(&bad), Err(Status::Invalid), "an IPv4 address with a scope");
     }
 
-    /// A ring connect's window: the peer, four zero bytes, the deadline.
+    /// A ring connect's window: the peer and the deadline.
     #[test]
     fn a_connect_request_is_the_peer_and_its_deadline() {
         let r = ConnectReq::new(SockAddr::v4([127, 0, 0, 1], 7), 0x0102_0304_0506_0708);
         let b = r.to_bytes();
         assert_eq!(b.len(), CONNECT_REQ_LEN);
-        assert_eq!(&b[24..], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&b[SOCKADDR_LEN..], &0x0102_0304_0506_0708u64.to_le_bytes());
         assert_eq!(ConnectReq::from_bytes(&b), Ok(r));
         assert_eq!(r.deadline(), 0x0102_0304_0506_0708);
         let mut bad = b;
-        bad[21] = 1;
-        assert_eq!(ConnectReq::from_bytes(&bad), Err(Status::Invalid));
+        bad[1] = 1;
+        assert_eq!(ConnectReq::from_bytes(&bad), Err(Status::Invalid), "a bad peer");
     }
 }

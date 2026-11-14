@@ -7,9 +7,9 @@
 //!
 //! **Wire layout.** `NODE_BIND`, `NODE_CONNECT` and `NODE_SENDTO` take the
 //! native `azos_abi::net::SockAddr` in a user buffer, `NODE_RECVFROM` writes
-//! one: 20 bytes, the same shape for both families. The flow information and
-//! the scope id of an IPv6 address are not carried (the stack routes on
-//! neither), so a decoded one has them 0. `NODE_SENDTO` and `NODE_RECVFROM`
+//! one: 24 bytes, the same shape for both families. An IPv6 address carries
+//! its scope id; the flow information is not carried, so a decoded one has
+//! it 0. `NODE_SENDTO` and `NODE_RECVFROM`
 //! speak IPv4 only: the stack has no UDP over IPv6 sockets.
 
 use azos_abi::net::{SockAddr, SocketKind};
@@ -55,7 +55,7 @@ impl Addr {
     pub const fn native(&self) -> SockAddr {
         match *self {
             Addr::V4 { ip, port } => SockAddr::v4(ip, port),
-            Addr::V6 { ip, port, .. } => SockAddr::v6(ip, port),
+            Addr::V6 { ip, port, scope_id, .. } => SockAddr::v6_scoped(ip, port, scope_id),
         }
     }
 
@@ -73,7 +73,7 @@ impl Addr {
         let a = SockAddr::from_bytes(b).ok()?;
         Some(match a.ipv4() {
             Some(ip) => Addr::V4 { ip, port: a.port() },
-            None => Addr::V6 { ip: a.addr, port: a.port(), flowinfo: 0, scope_id: 0 },
+            None => Addr::V6 { ip: a.addr, port: a.port(), flowinfo: 0, scope_id: a.scope() },
         })
     }
 }

@@ -5,7 +5,7 @@
 //!
 //! There are no address families, socket types or protocol numbers here. A
 //! socket is named by what it carries ([`SocketKind`]), an address is one
-//! 20-byte [`SockAddr`] for IPv4 and IPv6 alike. The Linux personality
+//! 24-byte [`SockAddr`] for IPv4 and IPv6 alike. The Linux personality
 //! (`azos_linux_abi::net`) translates `socket(2)`'s words and
 //! `sockaddr_in`/`sockaddr_in6` to these.
 
@@ -105,11 +105,13 @@ pub const FAMILY_V4: u8 = 4;
 /// [`SockAddr::family`] of an IPv6 address.
 pub const FAMILY_V6: u8 = 6;
 /// Bytes of a [`SockAddr`].
-pub const SOCKADDR_LEN: usize = 20;
+pub const SOCKADDR_LEN: usize = 24;
 
 /// A socket address, the same shape for both families: the family, a zero
-/// byte, the port in network byte order and 16 address bytes (an IPv4
-/// address in the first four, zeros after it).
+/// byte, the port in network byte order, the IPv6 scope id (the interface a
+/// link-local address is on; 0 for IPv4 and for no scope) and 16 address
+/// bytes (an IPv4 address in the first four, zeros after it). There is no
+/// flow information.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct SockAddr {
@@ -119,6 +121,8 @@ pub struct SockAddr {
     pub pad: u8,
     /// The port, big-endian bytes.
     pub port: [u8; 2],
+    /// The scope id, little-endian bytes; 0 for IPv4.
+    pub scope_id: [u8; 4],
     /// The address.
     pub addr: [u8; 16],
 }
@@ -134,17 +138,27 @@ impl SockAddr {
         addr[1] = ip[1];
         addr[2] = ip[2];
         addr[3] = ip[3];
-        SockAddr { family: FAMILY_V4, pad: 0, port: port.to_be_bytes(), addr }
+        SockAddr { family: FAMILY_V4, pad: 0, port: port.to_be_bytes(), scope_id: [0; 4], addr }
     }
 
-    /// The IPv6 address `ip`, port `port`.
+    /// The IPv6 address `ip`, port `port`, with no scope.
     pub const fn v6(ip: [u8; 16], port: u16) -> SockAddr {
-        SockAddr { family: FAMILY_V6, pad: 0, port: port.to_be_bytes(), addr: ip }
+        SockAddr::v6_scoped(ip, port, 0)
+    }
+
+    /// The IPv6 address `ip` on the interface `scope_id`, port `port`.
+    pub const fn v6_scoped(ip: [u8; 16], port: u16, scope_id: u32) -> SockAddr {
+        SockAddr { family: FAMILY_V6, pad: 0, port: port.to_be_bytes(), scope_id: scope_id.to_le_bytes(), addr: ip }
     }
 
     /// The port.
     pub const fn port(&self) -> u16 {
         u16::from_be_bytes(self.port)
+    }
+
+    /// The scope id (0: none).
+    pub const fn scope(&self) -> u32 {
+        u32::from_le_bytes(self.scope_id)
     }
 
     /// The IPv4 address, `None` for an IPv6 one.
@@ -164,23 +178,30 @@ impl SockAddr {
         b[2] = self.port[0];
         b[3] = self.port[1];
         let mut i = 0;
-        while i < 16 {
-            b[4 + i] = self.addr[i];
+        while i < 4 {
+            b[4 + i] = self.scope_id[i];
             i += 1;
+        }
+        let mut j = 0;
+        while j < 16 {
+            b[8 + j] = self.addr[j];
+            j += 1;
         }
         b
     }
 
     /// Read the bytes a call passed: `Invalid` for an unknown family, a
-    /// non-zero pad byte, or an IPv4 address with bytes past its four.
+    /// non-zero pad byte, or an IPv4 address with a scope or with bytes past
+    /// its four.
     pub fn from_bytes(b: &[u8; SOCKADDR_LEN]) -> Result<SockAddr, Status> {
         let mut addr = [0u8; 16];
-        addr.copy_from_slice(&b[4..]);
-        let a = SockAddr { family: b[0], pad: b[1], port: [b[2], b[3]], addr };
+        addr.copy_from_slice(&b[8..]);
+        let a = SockAddr { family: b[0], pad: b[1], port: [b[2], b[3]], scope_id: [b[4], b[5], b[6], b[7]], addr };
         let tail_clear = cfg!(feature = "sockaddr-v4-tail-canary") || a.addr[4..].iter().all(|&x| x == 0);
+        let unscoped = cfg!(feature = "sockaddr-v4-scope-canary") || a.scope() == 0;
         match a.family {
             _ if a.pad != 0 => Err(Status::Invalid),
-            FAMILY_V4 if tail_clear => Ok(a),
+            FAMILY_V4 if tail_clear && unscoped => Ok(a),
             FAMILY_V6 => Ok(a),
             _ => Err(Status::Invalid),
         }
@@ -188,16 +209,14 @@ impl SockAddr {
 }
 
 /// The request an `OP_NET_CONNECT` ring entry names in the ring's data
-/// buffer: the peer, four zero bytes, and the absolute deadline of the
-/// handshake in nanoseconds on the time counter (`u64::MAX`: the stack's own
-/// handshake budget).
+/// buffer: the peer, and the absolute deadline of the handshake in
+/// nanoseconds on the time counter (`u64::MAX`: the stack's own handshake
+/// budget).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct ConnectReq {
     /// The peer.
     pub to: SockAddr,
-    /// Zero.
-    pub pad: [u8; 4],
     /// The deadline, little-endian bytes of the nanosecond instant.
     pub deadline_ns: [u8; 8],
 }
@@ -209,7 +228,7 @@ const _: () = assert!(core::mem::size_of::<ConnectReq>() == CONNECT_REQ_LEN);
 impl ConnectReq {
     /// A connect to `to`, finished by `deadline_ns`.
     pub const fn new(to: SockAddr, deadline_ns: u64) -> ConnectReq {
-        ConnectReq { to, pad: [0; 4], deadline_ns: deadline_ns.to_le_bytes() }
+        ConnectReq { to, deadline_ns: deadline_ns.to_le_bytes() }
     }
 
     /// The deadline.
@@ -228,22 +247,19 @@ impl ConnectReq {
         }
         let mut j = 0;
         while j < 8 {
-            b[24 + j] = self.deadline_ns[j];
+            b[SOCKADDR_LEN + j] = self.deadline_ns[j];
             j += 1;
         }
         b
     }
 
-    /// Read an entry's window: `Invalid` for a bad peer or non-zero pad bytes.
+    /// Read an entry's window: `Invalid` for a bad peer.
     pub fn from_bytes(b: &[u8; CONNECT_REQ_LEN]) -> Result<ConnectReq, Status> {
         let mut a = [0u8; SOCKADDR_LEN];
         a.copy_from_slice(&b[..SOCKADDR_LEN]);
         let to = SockAddr::from_bytes(&a)?;
-        if b[SOCKADDR_LEN..24].iter().any(|&x| x != 0) {
-            return Err(Status::Invalid);
-        }
         let mut d = [0u8; 8];
-        d.copy_from_slice(&b[24..]);
-        Ok(ConnectReq { to, pad: [0; 4], deadline_ns: d })
+        d.copy_from_slice(&b[SOCKADDR_LEN..]);
+        Ok(ConnectReq { to, deadline_ns: d })
     }
 }

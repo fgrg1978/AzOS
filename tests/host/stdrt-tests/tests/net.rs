@@ -50,14 +50,14 @@ fn v4_encodes_as_the_native_address() {
     let a = Addr::V4 { ip: [10, 0, 2, 15], port: 0x1F90 };
     let raw = encoded(&a);
     assert_eq!(raw.len(), SOCKADDR_LEN);
-    assert_eq!(&raw[..8], &[4, 0, 0x1F, 0x90, 10, 0, 2, 15]);
-    assert!(raw[8..].iter().all(|&b| b == 0));
+    assert_eq!(&raw[..12], &[4, 0, 0x1F, 0x90, 0, 0, 0, 0, 10, 0, 2, 15]);
+    assert!(raw[12..].iter().all(|&b| b == 0));
     let b: [u8; SOCKADDR_LEN] = raw.as_slice().try_into().unwrap();
     assert_eq!(azos_abi::net::SockAddr::from_bytes(&b), Ok(azos_abi::net::SockAddr::v4([10, 0, 2, 15], 0x1F90)));
 }
 
-/// `[fe80::1]:443`: the family, the port big endian, the sixteen bytes. The
-/// flow information and the scope id are not on the wire.
+/// `[fe80::1%3]:443`: the family, the port big endian, the scope id, the
+/// sixteen bytes. The flow information is not on the wire.
 #[test]
 fn v6_encodes_as_the_native_address() {
     let mut ip = [0u8; 16];
@@ -67,14 +67,14 @@ fn v6_encodes_as_the_native_address() {
     let a = Addr::V6 { ip, port: 443, flowinfo: 7, scope_id: 3 };
     let raw = encoded(&a);
     assert_eq!(raw.len(), SOCKADDR_LEN);
-    assert_eq!(&raw[0..4], &[6, 0, 0x01, 0xBB]);
-    assert_eq!(&raw[4..20], &ip);
+    assert_eq!(&raw[0..8], &[6, 0, 0x01, 0xBB, 3, 0, 0, 0]);
+    assert_eq!(&raw[8..24], &ip);
 }
 
 #[test]
 fn addresses_survive_the_wire() {
     let v4 = Addr::V4 { ip: [192, 168, 1, 77], port: 65535 };
-    let v6 = Addr::V6 { ip: [0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAB, 0xCD], port: 1, flowinfo: 0, scope_id: 0 };
+    let v6 = Addr::V6 { ip: [0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAB, 0xCD], port: 1, flowinfo: 0, scope_id: 9 };
     for a in [v4, v6] {
         assert_eq!(Addr::decode(&encoded(&a)), Some(a));
     }
@@ -118,9 +118,9 @@ fn std_addresses_convert_both_ways() {
     for a in [v4, v6] {
         assert_eq!(addr::from_addr(addr::to_addr(&a)), a);
     }
-    // The wire carries no flow information or scope id: the stack routes on
-    // neither, so an address read back has them 0.
-    let v6_on_wire = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x1234), 443, 0, 0));
+    // The wire carries the scope id and no flow information: an address read
+    // back has its flow information 0.
+    let v6_on_wire = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x1234), 443, 0, 6));
     for (a, back) in [(v4, v4), (v6, v6_on_wire)] {
         assert_eq!(addr::from_addr(Addr::decode(&encoded(&addr::to_addr(&a))).unwrap()), back);
     }

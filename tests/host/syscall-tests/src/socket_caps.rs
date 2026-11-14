@@ -186,12 +186,12 @@ fn send_and_connect_need_write_and_recv_needs_read() {
     let wo = wo.raw().as_raw() as u64;
 
     assert_eq!(super::sys_send_typed(ro, 0, 4), err(Status::CapPerms));
-    assert_eq!(super::sys_connect_typed(ro, 0, 20, u64::MAX), err(Status::CapPerms));
+    assert_eq!(super::sys_connect_typed(ro, 0, 24, u64::MAX), err(Status::CapPerms));
     assert_eq!(super::sys_recv_typed(ro, 0, 4), -1, "READ did not reach the receive handler");
 
     assert_eq!(super::sys_recv_typed(wo, 0, 4), err(Status::CapPerms));
     assert_eq!(super::sys_send_typed(wo, 0, 4), -1, "WRITE did not reach the send handler");
-    assert_eq!(super::sys_connect_typed(wo, 0, 20, u64::MAX), -1, "WRITE did not reach the connect handler");
+    assert_eq!(super::sys_connect_typed(wo, 0, 24, u64::MAX), -1, "WRITE did not reach the connect handler");
 
     assert_eq!(seen(), vec![denial(CapError::MissingPerms); 3]);
 }
@@ -208,7 +208,7 @@ fn containment_refuses_send_and_connect_and_leaves_recv_and_close() {
     assert!(raw >= 0);
     azos_ipc::cap::degraded_set(true);
     assert_eq!(super::sys_send_typed(raw as u64, 0, 4), err(Status::Again));
-    assert_eq!(super::sys_connect_typed(raw as u64, 0, 20, u64::MAX), err(Status::Again));
+    assert_eq!(super::sys_connect_typed(raw as u64, 0, 24, u64::MAX), err(Status::Again));
     assert_eq!(super::sys_recv_typed(raw as u64, 0, 4), -1, "containment reached the receive, which is READ");
     assert!(seen().is_empty(), "containment recorded as a denial: {:?}", seen());
     assert_eq!(super::sys_close_typed(raw as u64), 0, "containment blocked the close");
@@ -272,7 +272,7 @@ fn a_forged_handle_is_stale_on_every_call_and_recorded() {
 
     assert_eq!(super::sys_send_typed(0, 0, 4), err(Status::CapStale));
     assert_eq!(super::sys_recv_typed(0, 0, 4), err(Status::CapStale));
-    assert_eq!(super::sys_connect_typed(0, 0, 20, u64::MAX), err(Status::CapStale));
+    assert_eq!(super::sys_connect_typed(0, 0, 24, u64::MAX), err(Status::CapStale));
     assert_eq!(seen(), vec![denial(CapError::Stale); 3]);
 }
 
@@ -470,17 +470,17 @@ fn an_op_mask_gates_each_socket_op_by_its_class() {
     // The handlers' own answers for a call with no buffer (-1, as in
     // `send_and_connect_need_write_and_recv_needs_read`): the op ran.
     assert_eq!(super::sys_send_typed(net, 0, 4), -1);
-    assert_eq!(super::sys_connect_typed(net, 0, 20, u64::MAX), -1);
+    assert_eq!(super::sys_connect_typed(net, 0, 24, u64::MAX), -1);
     assert_eq!(super::sys_recv_typed(net, 0, 4), -1);
     for h in [ctl, rd] {
         assert_eq!(super::sys_send_typed(h, 0, 4), denied);
-        assert_eq!(super::sys_connect_typed(h, 0, 20, u64::MAX), denied);
+        assert_eq!(super::sys_connect_typed(h, 0, 24, u64::MAX), denied);
         assert_eq!(super::sys_recv_typed(h, 0, 4), denied);
-        assert_eq!(super::sys_bind_typed(h, 0, 20), denied);
+        assert_eq!(super::sys_bind_typed(h, 0, 24), denied);
         assert_eq!(super::sys_mcast_join_typed(h, 0), denied);
         assert_eq!(super::sys_mcast_leave_typed(h, 0), denied);
     }
-    assert_ne!(super::sys_bind_typed(net, 0, 20), denied);
+    assert_ne!(super::sys_bind_typed(net, 0, 24), denied);
     // The close: CTL.
     for h in [net, rd] {
         assert_eq!(super::sys_close_typed(h), denied);

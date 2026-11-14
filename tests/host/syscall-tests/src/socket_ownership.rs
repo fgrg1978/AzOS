@@ -74,11 +74,11 @@ fn bind_refuses_another_tasks_socket_and_leaves_it_unbound() {
     let b_fd = tcp_socket_of(B);
 
     as_task(A);
-    assert_eq!(super::sys_bind(b_fd, ADDR_VA as u64, 20), -1, "A bound B's socket");
+    assert_eq!(super::sys_bind(b_fd, ADDR_VA as u64, 24), -1, "A bound B's socket");
 
     as_task(B);
     assert_eq!(azos_net::socket_listen_bound(b_fd as i32), -1, "A's refused bind still set the port");
-    assert_eq!(super::sys_bind(b_fd, ADDR_VA as u64, 20), 0, "the owner could not bind");
+    assert_eq!(super::sys_bind(b_fd, ADDR_VA as u64, 24), 0, "the owner could not bind");
     assert_eq!(azos_net::socket_listen_bound(b_fd as i32), 0, "the owner could not listen once bound");
 }
 
@@ -89,8 +89,8 @@ fn bind_refuses_a_null_or_unmapped_address_and_stores_nothing() {
     let _g = serial();
     let _s = scene(7102);
     let fd = tcp_socket_of(A);
-    assert_eq!(super::sys_bind(fd, 0, 20), -1, "null sockaddr");
-    assert_eq!(super::sys_bind(fd, UNMAPPED_VA as u64, 20), -1, "unmapped sockaddr");
+    assert_eq!(super::sys_bind(fd, 0, 24), -1, "null sockaddr");
+    assert_eq!(super::sys_bind(fd, UNMAPPED_VA as u64, 24), -1, "unmapped sockaddr");
     assert_eq!(azos_net::socket_listen_bound(fd as i32), -1, "a refused bind stored a port");
 }
 
@@ -104,7 +104,7 @@ fn bind_refuses_out_of_range_descriptors() {
     as_task(A);
     let max = azos_net::MAX_SOCKETS as u64;
     for fd in [max, 16384, u64::MAX, (1u64 << 32) | 1] {
-        assert_eq!(super::sys_bind(fd, ADDR_VA as u64, 20), -1, "bind fd={fd:#x}");
+        assert_eq!(super::sys_bind(fd, ADDR_VA as u64, 24), -1, "bind fd={fd:#x}");
         assert_eq!(azos_net::socket_listen_bound(fd as i32), -1, "listen fd={fd:#x}");
     }
 }
@@ -118,7 +118,7 @@ fn a_ring3_caller_without_a_tid_cannot_bind_a_kernel_socket() {
     let k = azos_net::socket_create_owned(azos_abi::net::SocketKind::TCP4, azos_net::SOCK_OWNER_KERNEL);
     assert!(k >= 0);
     as_task(0);
-    let rc = super::sys_bind(k as u64, ADDR_VA as u64, 20);
+    let rc = super::sys_bind(k as u64, ADDR_VA as u64, 24);
     azos_net::socket_close(k);
     assert_eq!(rc, -1, "tid 0 in ring 3 bound a kernel socket");
 }

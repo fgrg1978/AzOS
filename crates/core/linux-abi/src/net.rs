@@ -5,6 +5,11 @@
 //!
 //! The address families, socket types and protocol numbers live here and in
 //! relibc only: the native ABI has none of them.
+//!
+//! No call reaches these yet: the Linux personality's `socket(2)` family
+//! (`socket`, `bind`, `connect`, `accept4`, `sendto`, `recvfrom`) is not in
+//! its table ([`crate::TABLE`]). They are the translation those entries
+//! make once the personality contract (F23) adds them.
 
 use crate::errno;
 use azos_abi::net::{SockAddr, SocketKind, FAMILY_V4, FAMILY_V6};
@@ -65,9 +70,9 @@ pub fn socket_kind(domain: u64, ty: u64, proto: u64) -> Result<SocketKind, i64> 
 }
 
 /// A `sockaddr_in` or `sockaddr_in6` as the native address: `EINVAL` when
-/// `raw` is short of its family's form, `EAFNOSUPPORT` for another family.
-/// The flow information and the scope id are dropped: the stack routes on
-/// neither.
+/// `raw` is short of its family's form or names flow information (the native
+/// address has none), `EAFNOSUPPORT` for another family. `sin6_scope_id`
+/// becomes the address's scope id.
 pub fn sockaddr_from_linux(raw: &[u8]) -> Result<SockAddr, i64> {
     if raw.len() < 2 {
         return Err(errno::EINVAL);
@@ -76,9 +81,14 @@ pub fn sockaddr_from_linux(raw: &[u8]) -> Result<SockAddr, i64> {
     match u16::from_le_bytes([raw[0], raw[1]]) as u64 {
         AF_INET if raw.len() >= SOCKADDR_IN_LEN => Ok(SockAddr::v4([raw[4], raw[5], raw[6], raw[7]], port(raw))),
         AF_INET6 if raw.len() >= SOCKADDR_IN6_LEN => {
+            let flowinfo = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            if flowinfo != 0 && !cfg!(feature = "sockaddr-flowinfo-ignored-canary") {
+                return Err(errno::EINVAL);
+            }
             let mut ip = [0u8; 16];
             ip.copy_from_slice(&raw[8..24]);
-            Ok(SockAddr::v6(ip, port(raw)))
+            let scope = u32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
+            Ok(SockAddr::v6_scoped(ip, port(raw), scope))
         }
         AF_INET | AF_INET6 => Err(errno::EINVAL),
         _ => Err(errno::EAFNOSUPPORT),
@@ -94,6 +104,7 @@ pub fn sockaddr_to_linux(a: &SockAddr, out: &mut [u8; SOCKADDR_IN6_LEN]) -> usiz
         FAMILY_V6 => {
             out[0..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
             out[8..24].copy_from_slice(&a.addr);
+            out[24..28].copy_from_slice(&a.scope().to_ne_bytes());
             SOCKADDR_IN6_LEN
         }
         _ => {

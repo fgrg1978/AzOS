@@ -12843,7 +12843,9 @@ host_job host_canary_row "abi: a named status decodes to Other canary" abi-tests
 host_job host_canary_row "abi: SYS_ALERT a4 ignored canary" abi-tests alert-a4-ignored-canary alert_reserves_its_fifth_word
 host_job host_canary_row "abi: socket kind reserved bit canary" abi-tests kind-reserved-bits-canary kind_words_name_a_transport_and_flags
 host_job host_canary_row "abi: SockAddr v4 tail canary" abi-tests sockaddr-v4-tail-canary an_address_is_one_shape_for_both_families
+host_job host_canary_row "abi: SockAddr v4 scope canary" abi-tests sockaddr-v4-scope-canary an_address_is_one_shape_for_both_families
 host_job host_canary_row "linux: socket(2) protocol ignored canary" linux-abi-tests socket-proto-ignored-canary socket_kinds
+host_job host_canary_row "linux: sockaddr_in6 flow info ignored canary" linux-abi-tests sockaddr-flowinfo-ignored-canary socket_kinds
 host_job host_canary_row "net: UDP listens canary" net-tests udp-listens-canary kind_words_make_the_socket_they_name
 host_job host_canary_row "net: bind at create skipped canary" net-tests bind-at-create-skipped-canary a_bind_at_create_is_one_call
 host_job host_canary_row "net: connect deadline ignored canary" net-tests connect-deadline-ignored-canary an_own_deadline_ends_the_handshake_with_timed_out

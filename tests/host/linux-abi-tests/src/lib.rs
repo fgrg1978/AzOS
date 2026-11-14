@@ -1759,8 +1759,10 @@ mod unanswered_tally {
 mod net {
     /// `socket(2)`'s three words translate to the native kind, and the
     /// address families to the native address, only here: the native ABI has
-    /// neither. Canary `socket-proto-ignored-canary`: the protocol is not
-    /// checked against the type and a stream asked for over UDP is a TCP one.
+    /// neither. Canaries `socket-proto-ignored-canary` (the protocol is not
+    /// checked against the type and a stream asked for over UDP is a TCP one)
+    /// and `sockaddr-flowinfo-ignored-canary` (flow information is dropped
+    /// instead of refused).
     #[test]
     fn socket_kinds() {
         use azos_abi::net::{SockAddr, SocketKind};
@@ -1798,11 +1800,15 @@ mod net {
         sin6[0..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
         sin6[2..4].copy_from_slice(&443u16.to_be_bytes());
         sin6[8..24].copy_from_slice(&ip6);
+        sin6[24..28].copy_from_slice(&5u32.to_ne_bytes());
         let b = sockaddr_from_linux(&sin6).unwrap();
-        assert_eq!(b, SockAddr::v6(ip6, 443));
+        assert_eq!(b, SockAddr::v6_scoped(ip6, 443, 5), "sin6_scope_id is the scope id");
         assert_eq!(sockaddr_to_linux(&b, &mut out), SOCKADDR_IN6_LEN);
         assert_eq!(out, sin6);
         assert_eq!(sockaddr_from_linux(&sin6[..SOCKADDR_IN6_LEN - 1]), Err(errno::EINVAL));
+        let mut flow = sin6;
+        flow[7] = 1;
+        assert_eq!(sockaddr_from_linux(&flow), Err(errno::EINVAL), "flow information has no native word");
         assert_eq!(sockaddr_from_linux(&sin[..SOCKADDR_IN_LEN - 1]), Err(errno::EINVAL));
         sin[0] = 1;
         assert_eq!(sockaddr_from_linux(&sin), Err(errno::EAFNOSUPPORT));
