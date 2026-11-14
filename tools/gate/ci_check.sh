@@ -13239,6 +13239,8 @@ host_job host_canary_row "mcp2515: overflow canary" drivers-tests mcp2515-overfl
 host_job host_canary_row "mcp2515: error counters canary" drivers-tests mcp2515-error-count-canary error_counters_follow_the_chip_and_error_passive_is_seen
 host_job host_canary_row "mcp2515: bus-off held canary" drivers-tests mcp2515-bus-off-canary bus_off_holds_the_chip_off_the_bus_until_recover
 host_job host_canary_row "mcp2515: INT polarity canary" drivers-tests mcp2515-int-polarity-canary the_int_line_is_active_low_through_the_gpio_interface
+host_job host_canary_row "mcp2515: RX order canary" drivers-tests mcp2515-rx-order-canary a_frame_rolled_over_during_a_service_is_read_in_that_pass
+host_job host_canary_row "mcp2515: mode revert canary" drivers-tests mcp2515-mode-revert-canary a_mode_change_that_cannot_land_is_taken_back
 host_job host_canary_row "net queue: unplugged NIC batch canary" drivers-tests net-queue-gated-end,net-queue-no-slot-reset a_pass_closes_the_batches_it_opened_on_a_nic_that_was_unplugged_meanwhile
 host_job host_canary_row "net queue: replugged NIC canary" drivers-tests net-queue-no-slot-reset a_replugged_usb_nic_does_not_inherit_the_batch_of_the_one_before
 host_job host_canary_row "net queue: batch end canary" drivers-tests net-queue-no-end-ring a_lone_frame_rings_at_once_a_batched_one_at_the_end_and_flush_does_not_wait

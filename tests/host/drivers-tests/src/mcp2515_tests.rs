@@ -13,7 +13,8 @@
 //! few CANSTAT reads; READ RX BUFFER clears its RXnIF at the end of the
 //! transfer; EFLG's overflow bits only clear; the chip transmits the pending
 //! buffer of the highest TXP, the higher-numbered of equals; RXB0 rolls over
-//! into RXB1 with BUKT; a standard frame's filter compares the mask's EID
+//! into RXB1 with BUKT; configuration mode is entered only with no
+//! transmit request pending; a standard frame's filter compares the mask's EID
 //! bits with data bytes 0 and 1; eight transmit errors per failed frame, TXEP
 //! at 128, bus-off past 255; bus-off recovery after 128 idle sequences, in
 //! normal mode only.
@@ -75,6 +76,8 @@ struct Chip {
     idle: u32,
     /// The filter the frame now in RXB0/RXB1 hit (RX STATUS bits 2:0).
     hit: [u8; 2],
+    /// A frame that arrives while the next READ RX BUFFER of RXB0 runs.
+    during_rx0: Option<Frame>,
 }
 
 impl Chip {
@@ -89,6 +92,7 @@ impl Chip {
             failing: 0,
             idle: 0,
             hit: [0; 2],
+            during_rx0: None,
         };
         c.reset();
         c
@@ -128,9 +132,7 @@ impl Chip {
             R_CANCTRL => {
                 self.regs[a] = v;
                 let want = v >> 5;
-                if want != self.mode() {
-                    self.pending = Some((want, self.mode_lag));
-                }
+                self.pending = (want != self.mode()).then_some((want, self.mode_lag));
             }
             R_EFLG => self.regs[a] &= !0xC0 | (v & 0xC0),
             0x30 | 0x40 | 0x50 => self.regs[a] = (self.regs[a] & !0x0B) | (v & 0x0B),
@@ -143,7 +145,9 @@ impl Chip {
 
     fn fetch(&mut self, a: usize) -> u8 {
         if a & 0x0F == 0x0E {
+            let held = |m: u8| m == CONFIG && (0..3).any(|n| self.txreq(n));
             match self.pending {
+                Some((m, _)) if held(m) => {}
                 Some((m, 0)) if !self.stuck => {
                     self.regs[R_CANSTAT] = m << 5;
                     self.pending = None;
@@ -227,6 +231,11 @@ impl Chip {
             }
             0x90 | 0x92 | 0x94 | 0x96 => {
                 let n = ((op >> 2) & 1) as usize;
+                if n == 0 {
+                    if let Some(f) = self.during_rx0.take() {
+                        self.deliver(f);
+                    }
+                }
                 let start = 0x61 + 0x10 * n + if op & 0x02 != 0 { 5 } else { 0 };
                 for i in 1..tx.len() {
                     rx[i] = self.regs[(start + i - 1) & 0x7F];
@@ -863,6 +872,44 @@ fn bus_off_holds_the_chip_off_the_bus_until_recover() {
     let ids: Vec<u32> = c.borrow_mut().drain_tx().iter().map(|f| f.id).collect();
     assert_eq!(ids, vec![0x52], "only the frame sent after recover");
     assert_eq!(d.stats().bus_off, 1);
+}
+
+/// **Canary `mcp2515-rx-order-canary`.** A frame that rolls over into RXB1
+/// while RXB0 is being read is read in the same pass, so a frame RXB0 takes
+/// afterwards does not overtake it: one identifier's frames arrive in order.
+#[test]
+fn a_frame_rolled_over_during_a_service_is_read_in_that_pass() {
+    let c = chip();
+    let mut d = probe(&c).unwrap();
+    assert!(c.borrow_mut().deliver(std(0x100, &[1])));
+    c.borrow_mut().during_rx0 = Some(std(0x100, &[2]));
+    let mut data: Vec<u64> = drain(&mut d).iter().map(|f| f.data).collect();
+    assert!(c.borrow_mut().deliver(std(0x100, &[3])));
+    data.extend(drain(&mut d).iter().map(|f| f.data));
+    assert_eq!(data, vec![1, 2, 3]);
+}
+
+/// **Canary `mcp2515-mode-revert-canary`.** The chip enters configuration
+/// mode only with no transmission pending: a bitrate change that cannot
+/// land in time is refused, changes nothing, and is taken back, so the chip
+/// does not leave the bus later on its own.
+#[test]
+fn a_mode_change_that_cannot_land_is_taken_back() {
+    let c = chip();
+    let mut d = probe(&c).unwrap();
+    for id in [0x10, 0x11, 0x12] {
+        d.send(&std(id, &[])).unwrap();
+    }
+    assert_eq!(d.set_bitrate(125_000), Err(Error::Mode));
+    assert_eq!(d.bitrate(), RATE);
+    assert_eq!(c.borrow().programmed_rate(OSC).0, RATE);
+    assert_eq!(c.borrow_mut().drain_tx().len(), 3);
+    for _ in 0..4 {
+        c.borrow_mut().fetch(R_CANSTAT);
+    }
+    assert_eq!(c.borrow().mode(), NORMAL, "the refused request did not land afterwards");
+    d.set_bitrate(125_000).unwrap();
+    assert_eq!(c.borrow().programmed_rate(OSC).0, 125_000);
 }
 
 /// A bitrate change goes through configuration mode and back.

@@ -129,15 +129,20 @@ pub trait Can {
     fn recv(&mut self) -> Out<Frame>;
     /// Accept the frames whose identifier matches `id` under `mask` (an
     /// identifier `x` passes when `x & mask == id & mask`). With no filter
-    /// every frame passes. `BUSY` when the controller has no filter left.
+    /// every frame passes. `BUSY` when the controller has no filter left, or
+    /// when it is still transmitting and cannot be reprogrammed now (the
+    /// filters are as they were).
     /// Needs `EXEC`.
     #[at_most_once]
     fn add_filter(&mut self, id: u32, mask: u32) -> Out<()>;
-    /// Remove every filter: every frame passes again. Needs `EXEC`.
+    /// Remove every filter: every frame passes again. `BUSY` as `add_filter`
+    /// when the controller cannot be reprogrammed now. Needs `EXEC`.
     #[idempotent]
     fn clear_filters(&mut self) -> Out<()>;
     /// Set the bitrate ([`BITRATE_MIN`]..=[`BITRATE_MAX`], else
-    /// `BAD_ARGUMENT`). Needs `EXEC`.
+    /// `BAD_ARGUMENT`). `UNSUPPORTED` when the controller's clock cannot make
+    /// it, `BUSY` when it is still transmitting (the bitrate is unchanged).
+    /// Needs `EXEC`.
     #[idempotent]
     fn set_bitrate(&mut self, bps: u32) -> Out<()>;
     /// `STATE_*`. Needs `READ`.

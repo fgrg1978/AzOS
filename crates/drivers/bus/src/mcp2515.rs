@@ -564,9 +564,17 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         }
     }
 
+    /// Request `mode` and wait for it. A request that does not land in
+    /// time is taken back (REQOP set to the mode CANSTAT reports), so the chip
+    /// does not change mode later behind the driver's back.
     fn set_mode(&mut self, mode: u8) -> Result<(), Error> {
         self.modify(CANCTRL, MODE_MASK, mode << MODE_SHIFT)?;
-        self.wait_mode(mode)
+        let r = self.wait_mode(mode);
+        if r.is_err() && !cfg!(feature = "mcp2515-mode-revert-canary") {
+            let now = self.read::<1>(CANSTAT)?[0] & MODE_MASK;
+            self.modify(CANCTRL, MODE_MASK, now)?;
+        }
+        r
     }
 
     /// Bit timing, interrupts, receive buffers and filters; the chip must be
@@ -618,8 +626,9 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
     }
 
     /// Run `f` in configuration mode and go back to normal mode. The chip is
-    /// off the bus meanwhile: frames on the wire are not received and a
-    /// transmission waits.
+    /// off the bus meanwhile: frames on the wire are not received. The chip
+    /// enters configuration mode only once its pending transmissions are
+    /// done; `Mode` when they outlast the wait, and nothing was changed.
     fn in_config(&mut self, f: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
         if self.state == State::BusOff {
             return f(self);
@@ -633,8 +642,9 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
     /// Program a new bitrate.
     pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
         let t = timing(self.osc_hz, bitrate).ok_or(Error::Bitrate)?;
+        self.in_config(|c| c.configure(&t))?;
         self.bitrate = bitrate;
-        self.in_config(|c| c.configure(&t))
+        Ok(())
     }
 
     /// Program the chip's filters for the contract's (empty: every frame).
@@ -643,8 +653,12 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         if h == self.filters {
             return Ok(());
         }
-        self.filters = h;
-        self.in_config(|c| c.program_filters())
+        let kept = core::mem::replace(&mut self.filters, h);
+        let r = self.in_config(|c| c.program_filters());
+        if r.is_err() {
+            self.filters = kept;
+        }
+        r
     }
 
     /// The transmit buffer `f` goes into: free, and below every pending
@@ -703,11 +717,20 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
     pub fn service(&mut self, sink: &mut dyn FnMut(Frame)) -> Result<Serviced, Error> {
         let mut done = Serviced::default();
         let [intf, eflg] = self.read::<2>(CANINTF)?;
-        for n in 0..2u8 {
-            if intf & (INT_RX0 << n) != 0 {
-                sink(self.read_rx(n)?);
-                done.received += 1;
+        let mut rx = intf & (INT_RX0 | INT_RX1);
+        if rx & INT_RX0 != 0 {
+            sink(self.read_rx(0)?);
+            done.received += 1;
+            // A frame that arrived while RXB0 was full rolled over into RXB1
+            // and is older than anything RXB0 takes from now on: read it in
+            // this pass, before RXB0 can be refilled and read first.
+            if rx & INT_RX1 == 0 && !cfg!(feature = "mcp2515-rx-order-canary") {
+                rx |= self.read::<1>(CANINTF)?[0] & INT_RX1;
             }
+        }
+        if rx & INT_RX1 != 0 {
+            sink(self.read_rx(1)?);
+            done.received += 1;
         }
         self.stats.rx = self.stats.rx.wrapping_add(done.received);
         let clear = intf & (INT_TX0 | INT_TX1 | INT_TX2 | INT_ERR | INT_WAK | INT_MERR);
@@ -733,12 +756,13 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         } else if !self.recovering && self.state == State::Active {
             #[cfg(not(feature = "mcp2515-bus-off-canary"))]
             {
-                self.set_mode(MODE_CONFIG)?;
                 // A frame queued before bus-off is stale by the time the bus
-                // is back: it is dropped, not sent after `recover`.
+                // is back: it is dropped, not sent after `recover`. First, as
+                // the chip leaves normal mode only with nothing pending.
                 for n in 0..TX_BUFFERS as u8 {
                     self.modify(TXB0CTRL + TXB_STRIDE * n, TXB_TXREQ, 0)?;
                 }
+                self.set_mode(MODE_CONFIG)?;
                 self.state = State::BusOff;
                 self.stats.bus_off = self.stats.bus_off.wrapping_add(1);
                 done.bus_off = true;

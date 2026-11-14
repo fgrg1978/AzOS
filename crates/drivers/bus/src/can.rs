@@ -167,25 +167,32 @@ mod hw {
 
     pub static HW: azos_sync::claim::Claim<Option<Attached>> = azos_sync::claim::Claim::new(None);
     pub static ATTACHED: AtomicBool = AtomicBool::new(false);
+    /// The chip the boot attached, until the first task-context use moves it
+    /// into [`HW`]: the boot runs before a claim (a sleeping lock) may be taken.
+    static STAGED: azos_sync::SpinLock<Option<Attached>> = azos_sync::SpinLock::new(None);
 
     /// Hand the controller a chip the kernel found and probed; the loopback,
     /// if any, is no longer used. `int`: the INT line, when the tree wires one.
     pub fn can_attach_mcp2515(chip: Chip, int: Option<LinePin>) {
         let bitrate = chip.bitrate();
-        let mut hw = HW.acquire();
-        *hw = Some(Attached { chip, int: int.map(|p| IntLine::new(GpioDirect(p))) });
+        *STAGED.lock() = Some(Attached { chip, int: int.map(|p| IntLine::new(GpioDirect(p))) });
         ATTACHED.store(true, Ordering::Release);
         let mut drv = super::CAN.lock();
         drv.bitrate = bitrate;
         drv.state = super::CanState::Active;
     }
 
-    /// Run `f` on the attached chip, holding its claim; `None` without one.
+    /// Run `f` on the attached chip, holding its claim (task context); `None`
+    /// without one.
     pub fn with_chip<R>(f: impl FnOnce(&mut Attached) -> R) -> Option<R> {
         if !ATTACHED.load(Ordering::Acquire) {
             return None;
         }
-        HW.acquire().as_mut().map(f)
+        let mut hw = HW.acquire();
+        if hw.is_none() {
+            *hw = STAGED.lock().take();
+        }
+        hw.as_mut().map(f)
     }
 
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -341,9 +348,9 @@ fn change_filters(edit: impl FnOnce(&mut RxSide) -> Result<(), u32>) -> Result<(
 fn hw_code(e: crate::mcp2515::Error) -> u32 {
     use crate::mcp2515::Error;
     match e {
-        Error::Busy => outcome::BUSY,
+        Error::Busy | Error::Mode => outcome::BUSY,
         Error::Bitrate => outcome::UNSUPPORTED,
-        Error::BusOff | Error::Bus | Error::Mode | Error::NotPresent | Error::Oscillator => outcome::FAULT,
+        Error::BusOff | Error::Bus | Error::NotPresent | Error::Oscillator => outcome::FAULT,
     }
 }
 

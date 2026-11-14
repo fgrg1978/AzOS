@@ -32,6 +32,8 @@ mcp2515-error-count-canary = []
 mcp2515-bus-off-canary = []
 mcp2515-osc-default-canary = []
 mcp2515-int-polarity-canary = []
+mcp2515-mode-revert-canary = []
+mcp2515-rx-order-canary = []
 can-hw-filter-only-canary = []
 
 [dependencies]
