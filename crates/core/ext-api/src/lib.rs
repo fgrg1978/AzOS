@@ -19,7 +19,7 @@
 
 /// The contract's level. A change to [`Provider`] or [`Manifest`] that an
 /// extension built against the old shape could not meet raises it.
-pub const API_LEVEL: u16 = 5;
+pub const API_LEVEL: u16 = 6;
 
 /// What an extension owns of the machine's effects, as the actuation core
 /// drives it.

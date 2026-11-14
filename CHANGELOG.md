@@ -109,6 +109,14 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   and `flight-ctrl`; the kernel's task list no longer names them
   ([Documentation/effects.md](Documentation/effects.md)).
 
+- Extension contract level 6: the console hooks `BootHook::ConfigChanged`,
+  `BootHook::SecurityReport` and `BootHook::RecoveryCommand`
+  (`ext_api::RecoveryCommand`), walked by the provider table on each event.
+  The recovery console names no extension crate: the robot's configuration
+  re-apply, its RT watchdog line in `security` and its `bench` command are its
+  manifest's hooks, and the Flight and Behavior bodies are the robot's
+  (`azos_safety_core::console`).
+
 - Extension contract level 5: `ext_api::Enforcer` checks (name, period,
   tick), run by one kernel enforcement task (`enforce`, a safety task on the
   watchdog's CPU). The robot's enforcer judges the sensor bus with the safety
