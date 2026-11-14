@@ -267,7 +267,7 @@ Source: `arch/api/src/lib.rs`, `contract.rs`, `clock_scale.rs`, `ioport.rs`,
 ### azos_stdrt
 
 The functions that `library/std/src/sys/*/azos.rs` calls: traps, handles, the
-vDSO clock, threads over `thread_create`, futexes, the hardened allocator, the
+vDSO clock, threads over `SYS_THREAD_CREATE`, futexes, the hardened allocator, the
 console and the startup block, with no `errno` and no POSIX. It is linked into
 `std` through its `rustc-dep-of-std` feature (`tools/build/sdk_std.py`) and is
 not used by a program directly. What each part of `std` maps to is in

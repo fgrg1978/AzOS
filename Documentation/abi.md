@@ -97,7 +97,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 3 | `SYS_CAP_DERIVE` | handles | A | From an endpoint handle with `DUP`: mint a child with a subset of the rights, a non-zero badge and an expiry. A kernel-hosted endpoint refuses. |
 | 4 | `SYS_CAP_REVOKE` | handles | A | Revoke everything derived from a handle and keep it; returns the replacement handle (the old value is stale). |
 | 5 | `SYS_SPAWN_EX` | domain | A | Start the image at a path under the profile and topology row bound to its digest. Needs a `ty::LAUNCH` capability with `EXEC` for the image, or for the signed package that carries it; the answer is one `exec-grant` decision record. Optional `SpawnReq` block (`crates/core/abi/src/ushell.rs`): argv, environment, working directory, a move list of up to 8 entries (file handles, a pipe's region, the console, or a badged endpoint call capability moved with the call right alone into a row whose `receives` names the endpoint: `Move::kind`, version 2), and the flags `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child) and `SPAWN_F_USER` (the child is a logged-in user's session; spends the caller's login grant). The block is in/out (version 3): the kernel writes a `ty::DOMAIN` handle to the child's Domain (`READ \| WRITE`) into `SpawnReq::domain_cap` before the child runs, so the block must be writable memory (`-EFAULT` otherwise, nothing created). Returns the child's TID. |
-| 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). At most `GROUP_THREADS_MAX` (16) threads per process and `GROUPS_MAX` (8) multi-thread processes. |
+| 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). Returns its `Cap<Thread>` (no number names a thread; `TableFull` and the thread is not started when no slot is free). At most `GROUP_THREADS_MAX` (16) threads per process and `GROUPS_MAX` (8) multi-thread processes. |
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
 | 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`, masked to 16 bits: its exit note is `Exited(a0 & 0xffff)` (`exit_note`). Does not return. |
 | 9 | `SYS_STOP` | domain | A | Ask every task of a Domain to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`), for a reason (`a2`, a `StopReason` word: a reason of the native table `OPERATOR 1` `SUPERVISOR 2` `SHUTDOWN 3` `PARENT_ENDED 4` `DEADLINE 5` `RESOURCE 6` `TEST 7` in bits 0..16, the caller's tag in bits 16..24; any other word is `Invalid`) that goes into each target's stop record; `a0` is the `ty::DOMAIN` handle (`WRITE`) a spawn with `SPAWN_F_DOMAIN_CAP` returned, and `KILL_SUBTREE` takes the Domains beneath it too. The handle is the authority; no ancestry is asked. Every build that spawns has it. |
@@ -115,7 +115,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 21 | `SYS_IPC_CALL` | IPC | B | Call on a `Cap<Endpoint>`: four words in registers (`a1 = 0`), or a `MsgDesc` with inline words, capability entries, deadline and label. |
 | 22 | `SYS_IPC_ACCEPT` | IPC | B | A server takes the next request on an endpoint it serves, into registers (`a0 = 0`) or a `MsgDesc`. |
 | 23 | `SYS_IPC_REPLY` | IPC | B | Answer an exchange in hand, with four words in registers (`a1 = 0`) or a `MsgDesc`. |
-| 24 | `SYS_IPC_REPLY_DELEGATE` | IPC | B | Move the reply warrant of an accepted call to another thread of the same process. |
+| 24 | `SYS_IPC_REPLY_DELEGATE` | IPC | B | Move the reply warrant of an accepted call to another thread of the same process, named by its `Cap<Thread>`. |
 | 25 | `SYS_RING_SETUP` | IPC | A | Allocate an io_ring page and mint a `Cap<IoRing>`; the page address is written to `*a0`. |
 | 26 | `SYS_RING_ENTER` | IPC | B | Process the pending submission entries of an io_ring. |
 | 27 | `SYS_PORT_WAIT` | IPC | B | Wait on an event port with an absolute deadline; writes a 16-byte event. |
@@ -189,9 +189,9 @@ The rights are the slot's, not the handle's: `CAP_INFO_QUERY` reads them. Handle
 table and refuses a generation that does not match (`CapStale`).
 
 Kinds (`CapKind`): `Endpoint` 1, `MemObj` 2, `Queue` 3, `Port` 4, `Domain` 5,
-`Node` 6, `Device` 7, `Log` 8. Named types (`ty::*`): `ENDPOINT`, `PORT`,
+`Node` 6, `Device` 7, `Log` 8, `Thread` 9. Named types (`ty::*`): `ENDPOINT`, `PORT`,
 `SHM`, `IORING`, `TASK`, `FILE`, `LAUNCH`, `SOCKET`, `IRQ`, `MMIO`,
-`IOPORT`, `NIC_QUEUE`, `TRACE`, `CONSOLE`.
+`IOPORT`, `NIC_QUEUE`, `TRACE`, `CONSOLE`, `THREAD`.
 
 Permissions (`CapPerms`): `READ` 0x01, `WRITE` 0x02, `EXEC` 0x04, `DUP` 0x08
 (make a copy), `TRANSFER` 0x10 (move or send the capability to another
@@ -504,7 +504,7 @@ call says which refusals it folds into it.
 | `SYS_IPC_REPLY` | register form: 0 delivered, `Over` stale handle, `-1` any other refusal; descriptor form: `NotOwner` the caller holds no warrant of an unanswered call, `Over` the call ended meanwhile, `-1` refused transfer |
 | `SYS_IPC_ACCEPT` | `-1` when nothing arrived; descriptor form: `Again` with `IPC_ACCEPT_F_POLL` and nothing queued, `Invalid` for a flag bit other than it, `Fault` |
 | `SYS_IPC_REPLY_ACCEPT` | `Over` stale handle, `NotOwner` any other refusal of the reply (nothing accepted); then as accept |
-| `SYS_IPC_REPLY_DELEGATE` | `Over` call over, `NotOwner` no warrant, `Refused` target is not a thread of the caller's process |
+| `SYS_IPC_REPLY_DELEGATE` | `Over` call over, `NotOwner` no warrant, `CapStale` no live Thread handle of the caller (a task id is not one), `CapKind` another type, `CapPerms` no `WRITE`, `PeerDied` the thread ended during the move |
 | `SYS_IPC_CALL`, `SYS_IPC_ACCEPT` | `-1` for the capability, a refused transfer, an empty accept or a wait that ran out |
 
 Unassigned syscall numbers answer `-1`.

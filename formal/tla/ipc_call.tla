@@ -10,7 +10,7 @@ accept has the same two forms. A register-form accept names four words and
 one capability: it takes a descriptor-form call that fits them ("desc") and
 refuses one that does not ("big", -EMSGFORM): the server sees nothing and
 every capability the call carried is back with the caller. A server may delegate the
-call's reply warrant once (REPLY_DELEGATE): the new holder answers it, the old
+call's reply warrant once (REPLY_DELEGATE, to a thread named by its handle): the new holder answers it, the old
 one no longer can. The invariants:
 
   OneOutcome     every call reaches exactly one terminal outcome

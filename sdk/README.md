@@ -51,7 +51,7 @@ returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
   checksummed headers, quarantine, guard pages, randomized placement) over
   `SYS_MO_MAP`, keyed from the kernel entropy pool through the `Entropy`
   interface. Its knobs are Kconfig `USER_ALLOC_*`.
-- **Threads.** `thread_create` on a stack the port maps with guard pages;
+- **Threads.** `SYS_THREAD_CREATE` on a stack the port maps with guard pages;
   `join` waits on the word the kernel clears at exit. `std`'s locks, condition
   variables, `Once` and the parker are futex based (`SYS_FUTEX_*`). Thread-local
   storage is keyed (the image has no `PT_TLS`): the registry finds the running

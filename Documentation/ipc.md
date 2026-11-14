@@ -86,7 +86,7 @@ registers they map to on each ISA are in the table in
 | `SYS_IPC_ACCEPT` | `a0 = 0`. Result: `a0` handle of the exchange, `a1` caller's task id, `a2`..`a5` request words, `a6` the server's handle of the capability the call moved (a sentinel when none); `-1` when nothing arrived | `a0` `*mut MsgDesc`, `a1` flags (`IPC_ACCEPT_F_POLL`: never block, `Again` when nothing is queued). `MSG_MORE` in the written flags: another call is queued for this server. Result: the call's handle (the reply warrant's name, `>= 0`), `-1` when nothing arrived, `Fault` (the call stays accepted: answer or delegate it by the returned handle) |
 | `SYS_IPC_REPLY` | `a0` handle, `a1 = 0`, `a2`..`a5` reply words. Result: 0 delivered, `Over` stale handle, `-1` other refusal | `a0` handle, `a1` `*const MsgDesc`. Result: 0 |
 | `SYS_IPC_REPLY_ACCEPT` | `a0` handle from the previous accept, `a2`..`a5` reply words; `a1` is not read. Result: as the register-form accept; `Over` stale, `NotOwner` other refusal of the reply (nothing accepted) | none |
-| `SYS_IPC_REPLY_DELEGATE` | `a0` call handle, `a1` task id of a thread of the caller's own process. Result: 0 | the same |
+| `SYS_IPC_REPLY_DELEGATE` | `a0` call handle, `a1` the `Cap<Thread>` (`WRITE`) `SYS_THREAD_CREATE` gave for a thread of the caller's own process. Result: 0 | the same |
 
 `SYS_IPC_REPLY_ACCEPT` is the server side of a request loop: it answers
 the exchange in hand and then blocks for the next request on the caller's own
@@ -125,13 +125,15 @@ reply warrant. To a register-form call only the first four words travel and no
 capability may (`Invalid`). It returns `NotOwner` when the caller holds no
 warrant of an unanswered call, `Over` when the call ended between that check and the
 answer (the moved capabilities go back), and `-1` for a refused transfer.
-`SYS_IPC_REPLY_DELEGATE` moves the warrant so that only the named thread may
-answer; it returns `Over` when the call is over, `NotOwner` when the caller
-does not hold the warrant, and `Refused` when the target is not a live thread of the
-caller's process.
+`SYS_IPC_REPLY_DELEGATE` moves the warrant so that only the thread the handle
+names may answer; it returns `Over` when the call is over, `NotOwner` when the
+caller does not hold the warrant, and `CapStale` when `a1` is no live Thread
+handle of the caller: a task id is not one, and a handle to a thread that
+ended is stale. A Thread handle carries no `DUP` or `TRANSFER`, so it never
+leaves its process.
 
 Source: `crates/core/abi/src/syscall_nr.rs`, `crates/core/abi/src/ipc_msg.rs`,
-`crates/core/syscall/src/dispatch.rs`, `crates/core/syscall/src/ipc_v2.rs`,
+`crates/core/syscall/src/dispatch.rs`, `crates/core/syscall/src/ipc_v2.rs`, `crates/core/syscall/src/thread_cap.rs`,
 `crates/core/ipc/src/fastcall.rs`, `crates/core/ipc/src/ep_queue.rs`.
 
 ## Derived capabilities and caveats
