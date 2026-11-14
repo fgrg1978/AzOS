@@ -11,11 +11,11 @@ aarch64-microvm	.rodata	372480
 aarch64-microvm	.data	502344
 aarch64-microvm	.bss	1079344
 aarch64-microvm	reason	rebase over main: f/dtb-memory-clamp
-riscv64-qemu	.text	3049896
-riscv64-qemu	.rodata	518664
+riscv64-qemu	.text	3048752
+riscv64-qemu	.rodata	513784
 riscv64-qemu	.data	558896
 riscv64-qemu	.bss	2289896
-riscv64-qemu	reason	rebase over main: f/records-seal-safety
+riscv64-qemu	reason	rebase over main: f/estop-ingress-wire
 x86_64-microvm	.text	2878073
 x86_64-microvm	.rodata	184608
 x86_64-microvm	.data	667488
