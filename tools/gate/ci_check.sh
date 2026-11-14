@@ -13698,6 +13698,9 @@ host_job host_feature_row "thermal: fan claim refused" syscall-tests fan a_claim
 host_job host_canary_row "thermal: fan claim canary" syscall-tests fan-claim-canary a_claimed_fan_channel_and_pins_are_refused_to_a_holder
 host_job host_canary_row "gpio: edge count canary" drivers-tests gpio-count-canary a_counted_pin_answers_pulses_and_keeps_an_odd_edge
 host_job host_canary_row "extension: devices phase canary" actuation-tests devices-phase-canary each_boot_phase_runs_once_and_in_order
+# The console hooks (ConfigChanged, SecurityReport, RecoveryCommand) are not
+# walked: none runs and no extension command is found.
+host_job host_canary_row "extension: console hooks canary" actuation-tests ext-console-hooks-canary mixed::check_console_hooks_run_at_their_event
 host_job host_canary_row "sensors: stream drop canary" drivers-tests sensor-drop-canary a_stream_loses_no_sample_at_the_rate_it_is_read
 # The AHCI host driver (crates/drivers/block/src/ahci.rs), over the model of an
 # HBA and a disk whose queue outlives the HBA's engine (ahci_tests.rs): each

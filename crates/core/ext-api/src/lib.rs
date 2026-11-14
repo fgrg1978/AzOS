@@ -12,8 +12,8 @@
 //! level is refused there. What it provides is its effect [`Provider`]s (the
 //! stop work for the physical effects it owns, run by the actuation core
 //! whenever the e-stop latches, and the effect kinds they serve) and its
-//! [`BootHook`]s, run at declared boot phases, so the base never names an
-//! extension's devices or tasks. Its hard-deadline loops over an effect are
+//! [`BootHook`]s, run at declared boot phases and console events, so the base
+//! never names an extension's devices, tasks or commands. Its hard-deadline loops over an effect are
 //! [`EffectLoop`]s: the base creates them, as safety tasks, from the
 //! descriptor the extension's driver registers.
 
@@ -81,8 +81,16 @@ pub struct Enforcer {
     pub tick: fn(now: u64),
 }
 
+/// A command an extension adds to the recovery console.
+pub struct RecoveryCommand {
+    /// The word typed.
+    pub name: &'static str,
+    /// Runs it; `args[0]` is the name.
+    pub run: fn(args: &[&[u8]]),
+}
+
 /// Work an extension does at one declared boot phase, run once per phase in
-/// install order.
+/// install order, or at a console event, run each time in install order.
 #[derive(Clone, Copy)]
 pub enum BootHook {
     /// After CONFIG.INI is loaded under its signed authority and applied.
@@ -105,6 +113,14 @@ pub enum BootHook {
     EffectLoop(&'static EffectLoop),
     /// A check the base's enforcement task runs.
     Enforcer(&'static Enforcer),
+    /// After a configuration change is applied at run time (`config set` or
+    /// `config defaults`, from the recovery console or ring 3): take the
+    /// extension's keys again.
+    ConfigChanged(fn()),
+    /// The extension's lines in the recovery console's `security` overview.
+    SecurityReport(fn()),
+    /// A command of the recovery console.
+    RecoveryCommand(&'static RecoveryCommand),
 }
 
 /// How many [`BootHook::Enforcer`]s `hooks` registers: a manifest asserts at

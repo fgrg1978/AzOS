@@ -18,7 +18,7 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use azos_common::hook::{Hook, SetError};
-use azos_ext_api::{BootHook, EnableLine, Enforcer, Manifest, Provider, SpawnLoop, API_LEVEL};
+use azos_ext_api::{BootHook, EnableLine, Enforcer, Manifest, Provider, RecoveryCommand, SpawnLoop, API_LEVEL};
 
 /// Room for every provider the extensions of one image install.
 pub const MAX_PROVIDERS: usize = 4;
@@ -193,6 +193,41 @@ pub fn each_enforcer(mut f: impl FnMut(&'static Enforcer)) {
             f(e);
         }
     });
+}
+
+/// Every [`BootHook::ConfigChanged`], after a configuration change is applied.
+pub fn config_changed() {
+    each_hook(|h| {
+        if let BootHook::ConfigChanged(f) = h {
+            if !cfg!(feature = "ext-console-hooks-canary") {
+                f();
+            }
+        }
+    });
+}
+
+/// Every [`BootHook::SecurityReport`], in hook order.
+pub fn security_report() {
+    each_hook(|h| {
+        if let BootHook::SecurityReport(f) = h {
+            if !cfg!(feature = "ext-console-hooks-canary") {
+                f();
+            }
+        }
+    });
+}
+
+/// The first [`BootHook::RecoveryCommand`] named `name`.
+pub fn recovery_command(name: &[u8]) -> Option<&'static RecoveryCommand> {
+    let mut found = None;
+    each_hook(|h| {
+        if let BootHook::RecoveryCommand(c) = h {
+            if found.is_none() && c.name.as_bytes() == name && !cfg!(feature = "ext-console-hooks-canary") {
+                found = Some(*c);
+            }
+        }
+    });
+    found
 }
 
 /// Every provider's stop.

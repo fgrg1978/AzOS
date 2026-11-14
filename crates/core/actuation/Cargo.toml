@@ -216,6 +216,9 @@ dry-run-records-canary = []
 estop-latch-store-canary = []
 # estop.rs: a release warrant does not bind the arming; it releases whichever is current.
 estop-warrant-arming-canary = []
+# providers.rs: the console hooks of the extension contract (ConfigChanged,
+# SecurityReport, RecoveryCommand) are not walked.
+ext-console-hooks-canary = []
 
 [dependencies]
 azos_arch     = { workspace = true }

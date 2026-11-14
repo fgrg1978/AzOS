@@ -16,7 +16,10 @@
 //! * the table serves exactly the effect kinds its providers own;
 //! * when the latch arms, every `on_latch` runs, then every `stop`, both
 //!   after the latch store, each in provider order;
-//! * the panic-path stop takes no lock the ordinary stop may take.
+//! * the panic-path stop takes no lock the ordinary stop may take;
+//! * no boot phase runs a console hook; each configuration change runs every
+//!   `ConfigChanged`, each `security` overview every `SecurityReport`, in
+//!   hook order, and a recovery command is found by its name.
 //!
 //! The robot's own manifest links the whole robot stack and cannot be built on
 //! the host; [`ROBOT_SHAPED`] has its shape (one provider with all four hooks,
@@ -26,7 +29,7 @@
 //! kernel's ktest holds that the table carries its providers.
 
 use crate::{estop, providers};
-use azos_ext_api::{BootHook, EffectLoop, Enforcer, Manifest, Provider, API_LEVEL};
+use azos_ext_api::{BootHook, EffectLoop, Enforcer, Manifest, Provider, RecoveryCommand, API_LEVEL};
 use std::sync::{Mutex, TryLockError};
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -116,6 +119,22 @@ macro_rules! hook {
             run
         })
     };
+    (ConfigChanged, $name:literal) => {
+        BootHook::ConfigChanged({
+            fn run() {
+                note(Ev::Hook($name));
+            }
+            run
+        })
+    };
+    (SecurityReport, $name:literal) => {
+        BootHook::SecurityReport({
+            fn run() {
+                note(Ev::Hook($name));
+            }
+            run
+        })
+    };
     (Tasks, $name:literal, line: $line:literal) => {
         BootHook::Tasks({
             fn run(enable_line: azos_ext_api::EnableLine) {
@@ -148,6 +167,13 @@ static ROTOR: EffectLoop = EffectLoop { name: "rotor-loop", body: never_runs, pr
 fn enforce_tick(_now: u64) {
     note(Ev::Hook("enforcer tick"));
 }
+
+fn command_run(args: &[&[u8]]) {
+    note(Ev::Hook(if args.len() == 2 && args[1] == b"x" { "command x" } else { "command other" }));
+}
+
+static TOOL: RecoveryCommand = RecoveryCommand { name: "tool", run: command_run };
+static TOOL_AGAIN: RecoveryCommand = RecoveryCommand { name: "tool", run: |_| note(Ev::Hook("second tool")) };
 
 static LINK: Enforcer = Enforcer { name: "link-loss", period_ms: 100, tick: enforce_tick };
 static FENCE: Enforcer = Enforcer { name: "fence", period_ms: 50, tick: enforce_tick };
@@ -190,7 +216,12 @@ static MIXED: Manifest = Manifest {
         BootHook::Enforcer(&FENCE),
         hook!(Effects, "mixed effects"),
         hook!(ConfigLoaded, "mixed config again"),
+        hook!(ConfigChanged, "mixed changed"),
+        BootHook::RecoveryCommand(&TOOL),
+        hook!(SecurityReport, "mixed report"),
         hook!(Devices, "mixed devices"),
+        hook!(ConfigChanged, "mixed changed again"),
+        BootHook::RecoveryCommand(&TOOL_AGAIN),
     ],
 };
 
@@ -203,7 +234,8 @@ fn hooks_at(m: &Manifest, phase: fn(&BootHook) -> bool) -> Vec<Ev> {
             BootHook::ConfigLoaded(f) | BootHook::Effects(f) | BootHook::Devices(f) => f(),
             BootHook::Tasks(f) => f(enable_line),
             BootHook::EffectLoop(l) => spawn(l),
-            BootHook::Enforcer(_) => {}
+            BootHook::ConfigChanged(f) | BootHook::SecurityReport(f) => f(),
+            BootHook::Enforcer(_) | BootHook::RecoveryCommand(_) => {}
         }
     }
     take()
@@ -277,6 +309,65 @@ fn check_hooks_run_once_at_their_phase(m: &'static Manifest) {
                "`{}`: the task phase ran other hooks, spawned other loops, or without the line enable", m.name);
 }
 
+/// **No boot phase runs a console hook; each event runs its own, every time,
+/// in hook order, and a command is the first one of its name.**
+///
+/// **Canary.** `ext-console-hooks-canary`: the walks skip the console hooks,
+/// so none runs and no command is found.
+fn check_console_hooks_run_at_their_event(m: &'static Manifest) {
+    let _g = fresh();
+    let want_changed = hooks_at(m, |h| matches!(h, BootHook::ConfigChanged(_)));
+    let want_report = hooks_at(m, |h| matches!(h, BootHook::SecurityReport(_)));
+    let first_command = m.hooks.iter().find_map(|h| match h {
+        BootHook::RecoveryCommand(c) => Some(*c),
+        _ => None,
+    });
+    install(m);
+    providers::effects();
+    providers::config_loaded();
+    providers::devices();
+    providers::start_tasks(enable_line, spawn);
+    let booted = take();
+    for h in want_changed.iter().chain(&want_report) {
+        assert!(!booted.contains(h), "`{}`: a boot phase ran {:?}", m.name, h);
+    }
+    for _ in 0..2 {
+        providers::config_changed();
+        assert_eq!(take(), want_changed, "`{}`: a configuration change ran other hooks, or these out of order", m.name);
+        providers::security_report();
+        assert_eq!(take(), want_report, "`{}`: the overview ran other hooks, or these out of order", m.name);
+    }
+    let found = first_command.and_then(|c| providers::recovery_command(c.name.as_bytes()));
+    assert_eq!(found.map(|c| c as *const RecoveryCommand), first_command.map(|c| c as *const RecoveryCommand),
+               "`{}`: the command is not the first of its name", m.name);
+    if let Some(c) = found {
+        (c.run)(&[c.name.as_bytes(), b"x"]);
+        assert_eq!(take(), [Ev::Hook("command x")], "`{}`: the command did not get its arguments", m.name);
+    }
+    assert!(providers::recovery_command(b"no-such-command").is_none());
+    assert!(providers::recovery_command(b"too").is_none(), "a prefix of a name was taken for it");
+}
+
+/// The console hooks reach nothing before a manifest is installed.
+#[test]
+fn console_hooks_of_an_empty_table_do_nothing() {
+    let _g = fresh();
+    providers::config_changed();
+    providers::security_report();
+    assert!(take().is_empty());
+    assert!(providers::recovery_command(b"tool").is_none());
+}
+
+/// MIXED's two commands share a name and both its events carry hooks: the
+/// conformance check above must see them (the check is vacuous otherwise).
+#[test]
+fn mixed_carries_every_console_hook() {
+    let n = |f: fn(&BootHook) -> bool| MIXED.hooks.iter().filter(|h| f(h)).count();
+    assert_eq!(n(|h| matches!(h, BootHook::ConfigChanged(_))), 2);
+    assert_eq!(n(|h| matches!(h, BootHook::SecurityReport(_))), 1);
+    assert_eq!(n(|h| matches!(h, BootHook::RecoveryCommand(_))), 2);
+}
+
 fn check_serves_the_kinds_its_providers_own(m: &'static Manifest) {
     let _g = fresh();
     assert!(!providers::serves(KIND_MOTOR), "an empty table served the motor kind");
@@ -321,6 +412,7 @@ conformance!(
     check_latch_runs_the_providers_after_the_latch_store,
     check_panic_stop_takes_no_stop_lock,
     check_hooks_run_once_at_their_phase,
+    check_console_hooks_run_at_their_event,
     check_serves_the_kinds_its_providers_own,
     check_a_manifest_after_the_effects_phase_is_refused,
 );
