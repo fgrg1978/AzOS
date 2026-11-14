@@ -628,3 +628,72 @@ Source: `userspace/lib/rpc/src/lib.rs`, `userspace/lib/rpc/src/wire.rs`
 `Budget`, `Quota`), `userspace/lib/rpc/src/engine.rs` (`warrant`,
 `revoke_export`), `crates/core/abi/src/invoke.rs` (`ENDPOINT_DERIVE`),
 `config/subsys/Kconfig.rpc` (`RPC_REVOKE_BOUND_MS`).
+
+## The `azos_caps` contract
+
+The capability store and the per-image syscall filter are one crate,
+`crates/core/caps`, with its own owner. IPC (`azos_ipc`) is a client of it,
+like the syscall handlers: it holds no capability state of its own.
+
+| Module | What it owns |
+|--------|--------------|
+| `cap` | `Cap<T>`, `CapTable`, `CapPerms`, the target kinds (`cap::targets`), the warrant tree, caveats, quotas and the degrade level |
+| `objref` | the packed (index, generation) resource word, and the generation sweep per kind |
+| `cap_store` | the per-Domain tables: grant, resolve (`get`, `get_op`, `get_call`), derive, move, share, close, revoke, sweep, reset at exit |
+| `file_cap` | `Cap<File>` over a directory tree |
+| `authority_policy` | the table of which command needs which console authority |
+| `seccomp` | the image profiles bound to each image's SHA-256, and their filters |
+| `spawn_policy` | `SYS_SPAWN_EX`'s plan, decided from the image digest alone |
+
+Depends on: `azos_abi`, `azos_common`, `azos_crypto`, `azos_decision`,
+`azos_devif`, `azos_limits`, `azos_mm` (the tables' slab cache), `azos_sched`
+(TID to pool slot, the current task's filter), `azos_sync`, and `azos_drv_sys`
+only because `#[wcet]` expands to `azos_drv_sys::wcet`. Used by `azos_ipc`,
+`azos_syscall`, the kernel, `azos_recovery`, the robot's behaviour and
+safety-core crates and the bench harness.
+
+Not in it: the topology-to-table bridge `cap_seed`, and the capability faces of
+other subsystems' objects (`memobj_cap`, `launch_cap`, `irq_bind`, `mmio_cap`,
+`ioport_cap`, `dma_bind`), which stay in `crates/core/ipc/src`. `cap_seed`
+mints endpoints, lines, windows and port ranges, and asks the block driver
+whether a partition exists, so it sits above both crates.
+
+The hooks the store calls out through are installed once at boot
+(`kernel/src/boot/sched.rs`): the kernel-memory charge, the move and sweep
+notices for memory objects, and the capability event for ports. Each is one
+load and an indirect call, as before the split.
+
+### Cost
+
+The split adds no trap, copy, lock or indirect call. Every call into the crate
+is a direct call or is inlined: generic functions are instantiated in the
+caller, and the accessors IPC and `seccomp.rs` used to inline inside their own
+crate (`CapTables::get`, the `CapTable` accessors, the current task's filter)
+carry `#[inline]`, because the release profile builds with `lto = false` and
+one codegen unit per crate. A function without the attribute is a call from
+every other crate, as it was from `azos_syscall` before.
+
+Measured on the kernels `make size-check` and `make size-check-microvm`
+build, against the tree before the split:
+
+| Kernel | `.text` | `.rodata` | `.data` | `.bss` |
+|--------|---------|-----------|---------|--------|
+| riscv64-qemu | +3,036 (+0.10 %) | 0 | 0 | 0 |
+| x86_64-microvm | +3,872 (+0.13 %) | 0 | +256 (alignment) | 0 |
+| aarch64-microvm | +4,032 (+0.13 %) | 0 | 0 | 0 |
+
+The growth is the inlined accessors: on riscv64, 112 calls to
+`CapTables::get` from the syscall handlers and the kernel became inline loads.
+
+The IPC call path (`azos_syscall::fastpath::entry`) loses its call to
+`CapTables::get`; `fastpath::call_ordinary`, `call_wait` and `accept_wait`
+are the same instructions. Where a function now calls something it did not,
+it inlined the function that made the call, except on three cold paths
+(`endpoint::named_cap_core` at a named lookup, `cap_seed` at boot, and
+`seccomp::activate_profile` with `install_image_profile`), where the
+compiler now leaves a drop or a slot accessor out of line. One byte-wide atomic in `cap_store`'s resolve,
+`cap::senders::PENDING`, is cleared with the masked sequence of an address
+whose alignment is not known in the calling crate; the test before it, which
+is all the common case runs, is unchanged.
+
+Source: `crates/core/caps/src/lib.rs`, `crates/core/caps/Cargo.toml`.
