@@ -2342,6 +2342,217 @@ topology	variant SourceAction::Signed	#0
 topology	variant SourcePolicy::Builtin	#0
 topology	variant SourcePolicy::SignedOrBuiltin	#1 {invalid_halts:bool,}
 topology	variant SourcePolicy::SignedRequired	#2
+ext_api	@status	report
+ext_api	const API_LEVEL	u16=5
+ext_api	enum BootHook	repr(Rust)
+ext_api	field EffectLoop.body	#1 fn(usize)
+ext_api	field EffectLoop.name	#0 &'static str
+ext_api	field EffectLoop.priority	#2 u32
+ext_api	field Enforcer.name	#0 &'static str
+ext_api	field Enforcer.period_ms	#1 u32
+ext_api	field Enforcer.tick	#2 fn(now:u64)
+ext_api	field Manifest.api_level	#1 u16
+ext_api	field Manifest.hooks	#3 &'static[BootHook]
+ext_api	field Manifest.name	#0 &'static str
+ext_api	field Manifest.providers	#2 &'static[Provider]
+ext_api	field Provider.kinds	#1 &'static[u8]
+ext_api	field Provider.name	#0 &'static str
+ext_api	field Provider.on_latch	#4 Option<fn()>
+ext_api	field Provider.panic_stop	#3 fn()
+ext_api	field Provider.ready	#5 Option<fn()->bool>
+ext_api	field Provider.stop	#2 fn()
+ext_api	fn enforcers_in	pub const fn enforcers_in(hooks:&[BootHook])->usize
+ext_api	struct EffectLoop	repr(Rust) fields=3
+ext_api	struct Enforcer	repr(Rust) fields=3
+ext_api	struct Manifest	repr(Rust) fields=4
+ext_api	struct Provider	repr(Rust) fields=6
+ext_api	type EnableLine	fn(line:u32)->bool
+ext_api	type SpawnLoop	fn(&'static EffectLoop)
+ext_api	variant BootHook::ConfigLoaded	#0 (fn())
+ext_api	variant BootHook::Devices	#2 (fn())
+ext_api	variant BootHook::EffectLoop	#4 (&'static EffectLoop)
+ext_api	variant BootHook::Effects	#1 (fn())
+ext_api	variant BootHook::Enforcer	#5 (&'static Enforcer)
+ext_api	variant BootHook::Tasks	#3 (fn(EnableLine))
+lx_host	@status	report
+lx_host	sig lxh_alloc	extern "C" fn(usize,usize)->*mut u8
+lx_host	sig lxh_free	extern "C" fn(*const u8)
+lx_host	sig lxh_hwcap	extern "C" fn()->u64
+lx_host	sig memcmp	unsafe extern "C" fn(*const u8,*const u8,usize)->i32
+lx_host	sig memcpy	unsafe extern "C" fn(*mut u8,*const u8,usize)->*mut u8
+lx_host	sig memmove	unsafe extern "C" fn(*mut u8,*const u8,usize)->*mut u8
+lx_host	sig memset	unsafe extern "C" fn(*mut u8,i32,usize)->*mut u8
+lx_host	sym lxh_alloc	export
+lx_host	sym lxh_free	export
+lx_host	sym lxh_hwcap	export
+lx_host	sym memcmp	export
+lx_host	sym memcpy	export
+lx_host	sym memmove	export
+lx_host	sym memset	export
+hyp	@status	report
+hyp	const hyp::ABI_VERSION	u64=1
+hyp	const hyp::CALL_BASE	u64=0xC600_0000
+hyp	const hyp::CALL_GUARD_PAGES	u64=CALL_BASE+5
+hyp	const hyp::CALL_ITS_INIT	u64=CALL_BASE+13
+hyp	const hyp::CALL_ITS_MAP_DEVICE	u64=CALL_BASE+14
+hyp	const hyp::CALL_ITS_MAP_VECTOR	u64=CALL_BASE+15
+hyp	const hyp::CALL_KEY_DERIVE	u64=CALL_BASE+8
+hyp	const hyp::CALL_KEY_ROOT_SET	u64=CALL_BASE+7
+hyp	const hyp::CALL_LOCK_KERNEL_IMAGE	u64=CALL_BASE+2
+hyp	const hyp::CALL_LOCK_RO_DATA	u64=CALL_BASE+3
+hyp	const hyp::CALL_MASK	u64=0xFFFF_0000
+hyp	const hyp::CALL_NOTE_DEGRADED	u64=CALL_BASE+18
+hyp	const hyp::CALL_PIN	u64=CALL_BASE+6
+hyp	const hyp::CALL_PROBE	u64=CALL_BASE
+hyp	const hyp::CALL_PT_LOCK_POOL	u64=CALL_BASE+16
+hyp	const hyp::CALL_PT_SET	u64=CALL_BASE+17
+hyp	const hyp::CALL_SMMU_ATTACH	u64=CALL_BASE+10
+hyp	const hyp::CALL_SMMU_EVENT	u64=CALL_BASE+12
+hyp	const hyp::CALL_SMMU_FLUSH	u64=CALL_BASE+11
+hyp	const hyp::CALL_SMMU_INIT	u64=CALL_BASE+9
+hyp	const hyp::CALL_TEXT_PATCH	u64=CALL_BASE+4
+hyp	const hyp::CALL_VIOLATION_READ	u64=CALL_BASE+1
+hyp	const hyp::DENIED	i64=-2
+hyp	const hyp::DERIVE_INFO_MAX	usize=96
+hyp	const hyp::DERIVE_SALT_MAX	usize=64
+hyp	const hyp::DeriveReq::ZERO	DeriveReq=DeriveReq{salt_len:0,info_len:0,salt:[0;DERIVE_SALT_MAX],info:[0;DERIVE_INFO_MAX]}
+hyp	const hyp::EMPTY	i64=-4
+hyp	const hyp::GUARD_PAGES_MAX	u64=512
+hyp	const hyp::GUARD_RANGES_MAX	usize=16
+hyp	const hyp::IDENTITY_GIBS	u64=512
+hyp	const hyp::INVALID	i64=-3
+hyp	const hyp::INVARIANT_NAMES	[(u64,&str);12]=[(INV_EL2_MMU,"el2-mmu"),(INV_HOST_S2,"host-s2"),(INV_PSCI,"psci"),(INV_IMAGE_RO,"image-ro"),(INV_EL1_EXEC_TEXT_ONLY,"el1-exec-text-only"),(INV_RO_DATA,"ro-data"),(INV_GUARDED,"guarded"),(INV_PINNED,"pinned"),(INV_KEY_ROOTS,"key-roots"),(INV_SMMU,"smmu"),(INV_ITS,"its"),(INV_KERNEL_TABLES,"kernel-tables"),]
+hyp	const hyp::INV_BOOT_LOCKED	u64=INV_IMAGE_RO|INV_EL1_EXEC_TEXT_ONLY|INV_RO_DATA|INV_KERNEL_TABLES|INV_PINNED
+hyp	const hyp::INV_DEGRADED	u64=1<<12
+hyp	const hyp::INV_EL1_EXEC_TEXT_ONLY	u64=1<<4
+hyp	const hyp::INV_EL2_MMU	u64=1<<0
+hyp	const hyp::INV_GUARDED	u64=1<<6
+hyp	const hyp::INV_HOST_S2	u64=1<<1
+hyp	const hyp::INV_IMAGE_RO	u64=1<<3
+hyp	const hyp::INV_ITS	u64=1<<10
+hyp	const hyp::INV_KERNEL_TABLES	u64=1<<11
+hyp	const hyp::INV_KEY_ROOTS	u64=1<<8
+hyp	const hyp::INV_PINNED	u64=1<<7
+hyp	const hyp::INV_PSCI	u64=1<<2
+hyp	const hyp::INV_RO_DATA	u64=1<<5
+hyp	const hyp::INV_SMMU	u64=1<<9
+hyp	const hyp::ITS_DEVICES_MAX	u64=4
+hyp	const hyp::ITS_EVENTS_MAX	u64=8
+hyp	const hyp::KEY_LEN	usize=32
+hyp	const hyp::KEY_ROOTS	usize=3
+hyp	const hyp::LOCK_RAM_MAX	usize=8
+hyp	const hyp::NOT_SUPPORTED	i64=-1
+hyp	const hyp::OK	i64=0
+hyp	const hyp::PIN_FGT	u64=1
+hyp	const hyp::PIN_TVM	u64=2
+hyp	const hyp::PT_POOL_PAGES_MAX	u64=1024
+hyp	const hyp::RACED	i64=-5
+hyp	const hyp::RD_FRAME_SHIFT	u64=16
+hyp	const hyp::RD_VLPI_FRAME	u64=2
+hyp	const hyp::SMMU_BLOCK	u64=0
+hyp	const hyp::SMMU_NESTED	u64=2
+hyp	const hyp::SMMU_S2_ONLY	u64=1
+hyp	const hyp::SMMU_STREAMS_MAX	u64=256
+hyp	const hyp::SMMU_WINDOW_MAX	u64=0x10_0000
+hyp	const hyp::SMMU_WINDOW_MIN	u64=0x2_0000
+hyp	const hyp::TEXT_SITES_MAX	usize=1024
+hyp	const hyp::TextSite::ZERO	TextSite=TextSite{pa:0,off:0,on:0}
+hyp	const hyp::Violation::ZERO	Violation=Violation{kind:0,pe:0,syndrome:0,addr:0,aux:0}
+hyp	const hyp::cause::BOOT_REGISTERS	u64=3
+hyp	const hyp::cause::BOOT_ROOT	u64=2
+hyp	const hyp::cause::BOOT_VTCR	u64=1
+hyp	const hyp::cause::KERNEL_DEGRADED	u64=30
+hyp	const hyp::cause::LOCK_DESC	u64=10
+hyp	const hyp::cause::LOCK_DEVICE_MAP	u64=14
+hyp	const hyp::cause::LOCK_ITS_WINDOW	u64=18
+hyp	const hyp::cause::LOCK_RAM_MAP	u64=15
+hyp	const hyp::cause::LOCK_RD_FRAMES	u64=19
+hyp	const hyp::cause::LOCK_REGISTERS	u64=20
+hyp	const hyp::cause::LOCK_ROOT	u64=13
+hyp	const hyp::cause::LOCK_RO_PAGES	u64=16
+hyp	const hyp::cause::LOCK_SITE	u64=11
+hyp	const hyp::cause::LOCK_SMMU_WINDOW	u64=17
+hyp	const hyp::cause::LOCK_VTCR	u64=12
+hyp	enum hyp::Kind	repr(u32)
+hyp	field hyp::DeriveReq.info	#3 [u8;DERIVE_INFO_MAX]
+hyp	field hyp::DeriveReq.info_len	#1 u32
+hyp	field hyp::DeriveReq.salt	#2 [u8;DERIVE_SALT_MAX]
+hyp	field hyp::DeriveReq.salt_len	#0 u32
+hyp	field hyp::Guarded.n	#1 usize
+hyp	field hyp::Guarded.ranges	#0 [[u64;2];GUARD_RANGES_MAX]
+hyp	field hyp::LockDesc.nram	#5 u64
+hyp	field hyp::LockDesc.nsites	#8 u64
+hyp	field hyp::LockDesc.ram	#4 [[u64;2];LOCK_RAM_MAX]
+hyp	field hyp::LockDesc.ro_after_init	#2 [u64;2]
+hyp	field hyp::LockDesc.rodata	#1 [u64;2]
+hyp	field hyp::LockDesc.secondary_entry	#6 u64
+hyp	field hyp::LockDesc.sites	#7 u64
+hyp	field hyp::LockDesc.text	#0 [u64;2]
+hyp	field hyp::LockDesc.va	#3 [u64;3]
+hyp	field hyp::Ring.head	#1 u64
+hyp	field hyp::Ring.recs	#0 [Violation;N]
+hyp	field hyp::TextSite.off	#1 u32
+hyp	field hyp::TextSite.on	#2 u32
+hyp	field hyp::TextSite.pa	#0 u64
+hyp	field hyp::Violation.addr	#3 u64
+hyp	field hyp::Violation.aux	#4 u64
+hyp	field hyp::Violation.kind	#0 u32
+hyp	field hyp::Violation.pe	#1 u32
+hyp	field hyp::Violation.syndrome	#2 u64
+hyp	fn hyp::DeriveReq::info	pub fn info(&self)->&[u8]
+hyp	fn hyp::DeriveReq::new	pub fn new(salt:&[u8],info:&[u8])->Option<DeriveReq>
+hyp	fn hyp::DeriveReq::salt	pub fn salt(&self)->&[u8]
+hyp	fn hyp::Guarded::add	pub fn add(&mut self,lo:u64,hi:u64)->bool
+hyp	fn hyp::Guarded::as_slice	pub fn as_slice(&self)->&[[u64;2]]
+hyp	fn hyp::Guarded::new	pub const fn new()->Self
+hyp	fn hyp::Guarded::overlaps	pub fn overlaps(&self,lo:u64,hi:u64)->bool
+hyp	fn hyp::Guarded::pop	pub fn pop(&mut self)
+hyp	fn hyp::Kind::from_u32	pub const fn from_u32(v:u32)->Option<Kind>
+hyp	fn hyp::Ring::head	pub const fn head(&self)->u64
+hyp	fn hyp::Ring::new	pub const fn new()->Self
+hyp	fn hyp::Ring::push	pub fn push(&mut self,v:Violation)
+hyp	fn hyp::Ring::read	pub fn read(&self,cursor:u64)->Option<(u64,Violation)>
+hyp	fn hyp::Violation::from_words	pub const fn from_words(w1:u64,syndrome:u64,addr:u64,aux:u64)->Violation
+hyp	fn hyp::Violation::word1	pub const fn word1(&self)->u64
+hyp	fn hyp::bump_tables	pub fn bump_tables(next:&AtomicU64,tables:u64,cap:u64)->Option<u64>
+hyp	fn hyp::derive_req_addr_error	pub fn derive_req_addr_error(pa:u64,ram:&[[u64;2]],hole:u64,hole_end:u64,guarded:&Guarded)->Option<&'static str>
+hyp	fn hyp::derive_req_error	pub fn derive_req_error(r:&DeriveReq)->Option<&'static str>
+hyp	fn hyp::guard_error	pub fn guard_error(pa:u64,n:u64,ram:&[[u64;2]],image:&[[u64;2]],hole:u64,hole_end:u64,pool:[u64;2],guarded:&Guarded,)->Option<&'static str>
+hyp	fn hyp::identity_block	pub const fn identity_block(gib:u64,device_gibs:u64)->u64
+hyp	fn hyp::in_device_map	pub const fn in_device_map(lo:u64,hi:u64,device_gibs:u64)->bool
+hyp	fn hyp::is_monitor_call	pub const fn is_monitor_call(id:u64)->bool
+hyp	fn hyp::its_init_error	pub fn its_init_error(its_base:u64,rd_base:u64,rd_stride:u64,ncpu:u64,hole:u64,hole_end:u64,device_gibs:u64)->Option<&'static str>
+hyp	fn hyp::its_vector_error	pub fn its_vector_error(ndev:u64,slot:u64,event:u64,lpi:u64,lpi_lo:u64,lpi_hi:u64)->Option<&'static str>
+hyp	fn hyp::key_root_error	pub fn key_root_error(slot:u64,pa:u64,guarded:&Guarded)->Option<&'static str>
+hyp	fn hyp::latch_after	pub fn latch_after(flag:&AtomicU64,validate:impl FnOnce()->Option<i64>)->Option<i64>
+hyp	fn hyp::lock_desc_error	pub fn lock_desc_error(d:&LockDesc,hole:u64,hole_end:u64,guarded:&[[u64;2]])->Option<&'static str>
+hyp	fn hyp::missing_invariants	pub fn missing_invariants(reported:u64)->u64
+hyp	fn hyp::mmio_store	pub const fn mmio_store(esr:u64)->Option<(u8,u8)>
+hyp	fn hyp::out_to_words	pub fn out_to_words(out:&[u8;KEY_LEN])->[u64;4]
+hyp	fn hyp::parse_gib_mask	pub const fn parse_gib_mask(s:&str)->u64
+hyp	fn hyp::pt_entry_error	pub fn pt_entry_error(entry_pa:u64,level:u64,pool_pa:u64,pages:u64,page_shift:u64,levels:u64)->Option<&'static str>
+hyp	fn hyp::pt_pool_error	pub fn pt_pool_error(pool_pa:u64,pages:u64,page_shift:u64,root_pa:u64,ram:&[[u64;2]],image:&[[u64;2]],hole:u64,hole_end:u64,guarded:&Guarded,)->Option<&'static str>
+hyp	fn hyp::rd_has_vlpi_frame	pub const fn rd_has_vlpi_frame(stride:u64)->bool
+hyp	fn hyp::rd_write_refused	pub const fn rd_write_refused(rd:u64,offset:u64,value:u64)->bool
+hyp	fn hyp::smmu_attach_error	pub fn smmu_attach_error(nstreams:u64,sid:u64,mode:u64,cd_pa:u64,ram:&[[u64;2]],hole:u64,hole_end:u64,guarded:&Guarded,)->Option<&'static str>
+hyp	fn hyp::smmu_init_error	pub fn smmu_init_error(base:u64,size:u64,max_sid:u64,hole:u64,hole_end:u64,device_gibs:u64)->Option<&'static str>
+hyp	fn hyp::text_site_error	pub fn text_site_error(s:&TextSite,text:[u64;2])->Option<&'static str>
+hyp	fn hyp::words_to_out	pub fn words_to_out(w:[u64;4])->[u8;KEY_LEN]
+hyp	struct hyp::DeriveReq	repr(C,align(8)) fields=4
+hyp	struct hyp::Guarded	repr(Rust) fields=2
+hyp	struct hyp::LockDesc	repr(C) fields=9
+hyp	struct hyp::Ring	repr(Rust) fields=2
+hyp	struct hyp::TextSite	repr(C) fields=3
+hyp	struct hyp::Violation	repr(Rust) fields=5
+hyp	variant hyp::Kind::CallRefused	=2
+hyp	variant hyp::Kind::DmaFault	=6
+hyp	variant hyp::Kind::EntryRefused	=3
+hyp	variant hyp::Kind::MmioRefused	=7
+hyp	variant hyp::Kind::SetupFailed	=8
+hyp	variant hyp::Kind::Stage2Fault	=1
+hyp	variant hyp::Kind::SysregRefused	=5
+hyp	variant hyp::Kind::UnexpectedTrap	=4
+audit	@status	report
 kconfig	@status	report
 kconfig	A64_AES_NEVER	bool
 kconfig	A64_AES_PROBE	bool

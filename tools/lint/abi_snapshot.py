@@ -40,19 +40,21 @@ import azos_tools  # noqa: E402
 REPO = azos_tools.ROOT
 TSV = "tools/lint/abi_snapshot.tsv"
 STATUSES = ("report", "frozen")
-RUST_KINDS = {"const", "struct", "enum", "fn", "use", "size", "tag", "iface", "kw"}
+RUST_KINDS = {"const", "struct", "enum", "fn", "use", "type", "size", "tag", "iface", "kw"}
 
 
 class Src:
-    """One source of a surface: a file, every .rs file under a directory, or
-    every .rs file under `roots` holding `grep`."""
+    """One source of a surface: a file, every .rs file under a directory,
+    every .rs file under `roots` holding `grep`, or a file `reader(text, path)`
+    turns into facts."""
 
     def __init__(self, path, kinds=None, ns="", structs=None, priv=False, bodies=(), grep=None,
-                 roots=(), skip=(), kconfig=False):
+                 roots=(), skip=(), kconfig=False, reader=None):
         self.path, self.ns, self.priv, self.bodies = path, ns, priv, tuple(bodies)
         self.kinds = set(kinds.split(",")) if kinds else {"const", "struct", "enum", "fn", "size", "tag"}
         self.structs = re.compile(structs) if structs else None
         self.grep, self.roots, self.skip, self.kconfig = grep, tuple(roots), tuple(skip), kconfig
+        self.reader = reader
 
 
 A = "crates/core/abi/src/"
@@ -102,6 +104,14 @@ SURFACES = [
      [Src("crates/core/topology/src/verify.rs", kinds="const,tag"),
       Src("crates/core/topology/src/signed.rs", kinds="const,enum"),
       Src("crates/core/topology/src/parser.rs", kinds="kw")]),
+    # The contracts third parties build against: extensions, Linux driver
+    # modules, the resident monitor, auditors of the security log.
+    ("ext_api", ["const API_LEVEL"], [Src("crates/core/ext-api/src/lib.rs", kinds="const,struct,enum,fn,type")]),
+    ("lx_host", [], [Src("crates/drivers/lx/HOST_ABI", reader=lambda t, p: symbol_facts(t, p)),
+                     Src("userspace/services/lxsrv/src/main.rs", reader=lambda t, p: lx_host_facts(t, p))]),
+    ("hyp", ["const hyp::ABI_VERSION"], [Src("crates/core/hyp-api/src/lib.rs", ns="hyp::")]),
+    ("audit", ["const CONTRACT_VERSION"],
+     [Src("userspace/lib/audit/src/lib.rs", kinds="const,struct,enum,fn,use,type")]),
     ("kconfig", [], [Src("", kconfig=True)]),
 ]
 SURFACE_NAMES = [s[0] for s in SURFACES]
@@ -383,6 +393,11 @@ def items(src, code, mask, a, b, scope, pub_scope, out, s, path):
             em = re.match(r"enum\s+(\w+)", rest)
             if em and public and "enum" in s.kinds and body_end is not None:
                 enum_facts(em.group(1), attrs, code, mask, head_end, body_end, where, out, s)
+        elif re.match(r"type\b", rest):
+            tm = re.match(r"type\s+(\w+)", rest)
+            if tm and public and "type" in s.kinds:
+                full = norm(code[i:j])
+                out.append(Fact(f"type {s.ns}{scope}{tm.group(1)}", full[full.find("=") + 1:], where))
         elif re.match(r"use\b", rest):
             if public and "use" in s.kinds:
                 for p in expand_use(norm(code[i:j])[len("pub use"):].strip()):
@@ -531,6 +546,32 @@ def kconfig_facts(src, path):
     return out
 
 
+def symbol_facts(src, path):
+    """`sym NAME` for each line of a symbol list; `#` starts a comment."""
+    out = []
+    for n, line in enumerate(src.splitlines(), 1):
+        name = line.split("#", 1)[0].strip()
+        if name:
+            out.append(Fact(f"sym {name}", "export", f"{path}:{n}"))
+    return out
+
+
+LX_HOST_FN = re.compile(r"\bfn\s+host_abi\s*\(")
+LX_HOST_ARM = re.compile(r'b"(\w+)"\s*=>\s*\w+\s+as\s+((?:unsafe\s+)?extern\s+"C"\s+fn\s*\([^)]*\)(?:\s*->\s*[\w*\s]+?)?)\s+as\s+usize')
+
+
+def lx_host_facts(src, path):
+    """`sig NAME` and its C type for each arm of the server's `host_abi` resolver."""
+    code, mask = scan(src)
+    m = LX_HOST_FN.search(code)
+    if not m:
+        return []
+    body = mask.index("{", m.end())
+    end = match_close(mask, body)
+    return [Fact(f"sig {a.group(1)}", norm(a.group(2)), f"{path}:{line_of(src, body + a.start())}")
+            for a in LX_HOST_ARM.finditer(code[body:end])]
+
+
 def extract(tree, only=None):
     """{surface: {key: Fact}} for every surface (or `only`)."""
     res = {}
@@ -541,6 +582,8 @@ def extract(tree, only=None):
         for s in srcs:
             if s.kconfig:
                 pairs = [(p, kconfig_facts) for p in kconfig_files(tree)]
+            elif s.reader:
+                pairs = [(s.path, s.reader)]
             elif s.grep:
                 pairs = [(p, None) for p in tree.grep(s.grep, s.roots) if not p.startswith(s.skip)]
             elif s.path.endswith(".rs"):
@@ -759,6 +802,7 @@ pub trait Svc {
     fn get(&mut self, x: u32) -> u64;
 }
 fn put_header(x: u8) -> u8 { x + 1 }
+pub type T = fn(u8) -> u8;
 const K: &str = "a { b";
 fn kw(b: &[u8]) { match b { b"alpha" | b"beta" => {}, _ => {} } let _ = b"azos/test/v1"; }
 '''
@@ -771,7 +815,7 @@ def self_test():
         if not cond:
             fails.append(what)
 
-    s = Src("x.rs", kinds="const,struct,enum,fn,use,size,tag,iface,kw", bodies=("put_header",))
+    s = Src("x.rs", kinds="const,struct,enum,fn,use,type,size,tag,iface,kw", bodies=("put_header",))
     got = {f.key: f.value for f in rust_facts(SAMPLE, "x.rs", s)}
     ok(got.get("const A") == "u64=1", f"const A: {got.get('const A')}")
     ok(got.get("const B") == '[u8;4]=*b"AZ{}"', f"const B: {got.get('const B')}")
@@ -790,6 +834,17 @@ def self_test():
     ok(got.get("iface Svc") == "id=7,level=2" and "op=3" in got.get("method Svc.get", ""), "IDL interface")
     ok("body put_header" in got and "tag azos/test/v1" in got, "body digest and tag")
     ok("kw alpha" in got and "kw beta" in got, "topology keyword arms")
+    ok(got.get("type T") == "fn(u8)->u8", f"type alias: {got.get('type T')}")
+    syms = {f.key for f in symbol_facts("# head\nlxh_a\n\nmemset  # libc\n", "HOST_ABI")}
+    ok(syms == {"sym lxh_a", "sym memset"}, f"symbol list: {syms}")
+    host = 'fn other(n: &[u8]) { match n { b"lx_t" => t as extern "C" fn() as usize as u64 } }\n' \
+           'fn host_abi(n: &[u8]) -> Option<u64> { Some(match n {\n' \
+           '  b"lxh_a" => lxh_a as extern "C" fn(usize) -> *mut u8 as usize as u64,\n' \
+           '  b"memset" => memset as unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8 as usize as u64,\n' \
+           '  _ => return None, }) }\n'
+    sigs = {f.key: f.value for f in lx_host_facts(host, "main.rs")}
+    ok(sigs == {"sig lxh_a": 'extern "C" fn(usize)->*mut u8', "sig memset": 'unsafe extern "C" fn(*mut u8,i32,usize)->*mut u8'},
+       f"the host_abi resolver's arms only: {sigs}")
 
     ex = flat(extract(Tree(REPO)))
     rpc = ex.get("rpc", {})
@@ -798,6 +853,11 @@ def self_test():
     ok(re.fullmatch(r"u64=\d+", ex.get("syscall", {}).get("const SYS_INVOKE", "")), "the real syscall table")
     ok(len(ex.get("kconfig", {})) > 500, "the Kconfig symbols")
     ok(any(k.startswith("iface ") for k in ex.get("idl", {})), "the IDL interfaces")
+    ok(re.fullmatch(r"u16=\d+", ex.get("ext_api", {}).get("const API_LEVEL", "")), "the real ext_api has its API_LEVEL")
+    ok(re.fullmatch(r"u64=\d+", ex.get("hyp", {}).get("const hyp::ABI_VERSION", "")), "the real hyp API has its ABI_VERSION")
+    lx = ex.get("lx_host", {})
+    ok({k[4:] for k in lx if k.startswith("sym ")} == {k[4:] for k in lx if k.startswith("sig ")} != set(),
+       "every HOST_ABI symbol has its signature in lxsrv's resolver")
 
     status = {n: "report" for n in SURFACE_NAMES}
     status["rpc"] = "frozen"
@@ -869,6 +929,35 @@ def self_test():
     ok(breaks(post, tree(changed=True, abi="u32=999")) == ["const STATUS_VERSION", fact],
        "canary: removing STATUS_VERSION passed")
 
+    # The third-party contracts: each keys on its own version; the lx host ABI has none yet.
+    st_tp = {n: "frozen" for n in SURFACE_NAMES}
+    third = {
+        "ext_api": ("const API_LEVEL", {"const API_LEVEL": "u16=5", "field Provider.stop": "#2 fn()"}),
+        "hyp": ("const hyp::ABI_VERSION", {"const hyp::ABI_VERSION": "u64=1", "const hyp::CALL_PIN": "u64=CALL_BASE+6"}),
+        "audit": ("const CONTRACT_VERSION", {"const CONTRACT_VERSION": "u32=1", "variant Step::Empty": "#1"}),
+    }
+    for surf, (vk, facts) in third.items():
+        fact = next(k for k in facts if k != vk)
+        old = {surf: dict(facts)}
+        moved = {surf: dict(facts, **{fact: facts[fact] + "x"})}
+        ok(next(d[5] for d in compare(old, moved, st_tp, [surf])) == [fact],
+           f"canary: {surf} drifted without its {vk} bump and passed")
+        moved[surf][vk] = facts[vk] + "1"
+        ok(not next(d[5] for d in compare(old, moved, st_tp, [surf])), f"a {vk} bump covers {surf}'s drift")
+        bumped_abi = {surf: dict(moved[surf], **{vk: facts[vk]}), "syscall": {"const ABI_VERSION": "u32=99"}}
+        ok(next(d[5] for d in compare(old, bumped_abi, st_tp, [surf])) == [fact],
+           f"canary: the syscall ABI_VERSION covered {surf}'s drift")
+    lxo = {"lx_host": {"sym lxh_a": "export", "sig lxh_a": 'extern "C" fn()'}}
+    lxn = {"lx_host": {"sym lxh_a": "export", "sig lxh_a": 'extern "C" fn(u8)'}}
+    ok(next(d[5] for d in compare(lxo, lxn, st_tp, ["lx_host"])) == ["sig lxh_a"],
+       "canary: a changed host ABI signature passed")
+    lxn = {"lx_host": dict(lxo["lx_host"], **{"sym lxh_b": "export"})}
+    ok(not next(d[5] for d in compare(lxo, lxn, st_tp, ["lx_host"])), "a new host ABI symbol is additive")
+    if not ex.get("audit"):
+        buf = io.StringIO()
+        ok(report(compare(ex, ex, status), ex, ex, out=buf) == 0 and not buf.getvalue(),
+           "an absent surface fails nothing")
+
     two = {"cap": {"const SHM_A": "u32=0x5354_0001", "const SHM_B": "u32=0x5354_0002"}}
     ok(not collisions(two), "two SHM ids with two values")
     two["cap"]["const SHM_B"] = "u32=0x53540001"
@@ -931,6 +1020,9 @@ def main():
     for c in collisions(new):
         print(f"abi_snapshot: COLLISION {c}")
         rc = 1
+    for surf in SURFACE_NAMES:
+        if not new.get(surf):
+            print(f"abi_snapshot: {surf}: absent (none of its sources is in this tree)")
     frozen = [s for s in SURFACE_NAMES if status.get(s) == "frozen"]
     drift = sum(1 for d in diffs if d[1] == "report")
     print(f"abi_snapshot: {len(new)} surfaces, {sum(len(v) for v in new.values())} facts; "
