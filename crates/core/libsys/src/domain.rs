@@ -180,6 +180,14 @@ pub fn wait_task(child: TaskId, timeout_ns: u64) -> Result<ExitNote, WaitError> 
     if r <= 0 {
         return Err(wait_error(r));
     }
+    note_of(code)
+}
+
+/// How a reaped child ended. The kernel writes only words [`ExitNote`]
+/// encodes, so this cannot fail against the kernel this libsys was built for:
+/// `Invalid` would mean another ABI's kernel, and the child is reaped either way.
+#[inline(always)]
+fn note_of(code: i32) -> Result<ExitNote, WaitError> {
     ExitNote::from_code(code).ok_or(WaitError::Invalid)
 }
 
@@ -194,7 +202,7 @@ pub fn reap_any(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
     if r <= 0 {
         return Err(wait_error(r));
     }
-    Ok((TaskId(r as u32), ExitNote::from_code(code).ok_or(WaitError::Invalid)?))
+    Ok((TaskId(r as u32), note_of(code)?))
 }
 
 /// Whether this task adopts its orphaned descendants (the subreaper mark):
