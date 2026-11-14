@@ -258,6 +258,7 @@ dependencies = [
  "azos_decision",
  "azos_devif",
  "azos_drv_actuator",
+ "azos_drv_block",
  "azos_drv_sys",
  "azos_hwbus",
  "azos_idl",
