@@ -14,6 +14,11 @@
 //!   controls. [`Caller::allows`] is the one check an op makes before it
 //!   touches anything, and it applies the containment rule (a contained system
 //!   refuses the acting class, observation stays live).
+//!
+//! Every function is `#[inline]`: the servers that call them sit in this
+//! crate and in the dispatcher's, and the attribute compiles them with each
+//! caller, as one crate did, so no hosted op pays a call or a copy of its
+//! `Caller` for the crate boundary.
 
 use azos_abi::cap::{CapHandle, CapPerms};
 
@@ -57,6 +62,7 @@ impl Caller {
     /// The other wheel of a pair rule. A capability of the device as it was
     /// (its generation moved, `azos_common::devgen`) counts only when
     /// `stop_only`: a stale partner may still go toward rest and nothing else.
+    #[inline]
     pub fn also_holds(&self, key: u16, badge: u32, need: CapPerms, stop_only: bool) -> bool {
         if need.contains(CapPerms::WRITE) && azos_ipc::cap::degraded_active() {
             return false;
@@ -68,6 +74,7 @@ impl Caller {
     /// [`holds`](Self::holds) is to [`allows`](Self::allows): the other wheel
     /// of a drivetrain command, whose halt rule refuses motion one level down
     /// and must let a stop through.
+    #[inline]
     pub fn also_carries(&self, key: u16, badge: u32, need: CapPerms, stop_only: bool) -> bool {
         azos_ipc::cap_store::read_table(self.tid, |t| {
             t.handles_where(azos_abi::cap::ty::ENDPOINT, |r, b, perms| {
@@ -85,6 +92,7 @@ impl Caller {
 
     /// Does the caller's own table hold `need` on ANY endpoint of interface
     /// `key`, whatever its badge, ignoring containment? The e-stop's gate.
+    #[inline]
     pub fn holds_any(&self, key: u16, need: CapPerms) -> bool {
         azos_ipc::cap_store::read_table(self.tid, |t| {
             t.lookup_where(azos_abi::cap::ty::ENDPOINT, |r, _, perms| {
@@ -98,6 +106,7 @@ impl Caller {
     /// Record a refusal for a right the table lacks on ANOTHER endpoint (the
     /// second wheel of a pair rule): the capability used carried the class,
     /// the set the op needs did not.
+    #[inline]
     pub fn deny_missing(&self) {
         crate::denial::note(
             self.tid,
@@ -109,6 +118,7 @@ impl Caller {
     /// The gate every op of a device interface makes first: the caller may use
     /// op class `class`, else the refusal is recorded and the op answers
     /// [`outcome::DENIED`](azos_devif::outcome::DENIED) with nothing done.
+    #[inline]
     pub fn gate<T: Default>(&self, class: CapPerms) -> Result<(), azos_devif::Out<T>> {
         if self.allows(class) {
             return Ok(());
@@ -120,6 +130,7 @@ impl Caller {
     /// Record a refusal by op class: the flight recorder's capability-denial
     /// record (the same record a refused typed call wrote), charged to the
     /// caller.
+    #[inline]
     pub fn deny(&self, class: CapPerms) {
         let e = if self.rights.contains(class) {
             azos_ipc::cap::CapError::Contained
@@ -141,6 +152,7 @@ impl Caller {
     /// touch as one piece (read-only, shared with a clone, hidden from the
     /// kernel, or not physically contiguous). `f` runs with the region table's
     /// lock held.
+    #[inline]
     pub fn with_buffer(&self, raw: u32, least: usize, bytes: usize, f: impl FnOnce(usize)) -> Result<(), u32> {
         let region = self.shm_region(raw, least)?;
         match azos_ipc::memobj::memobj_with_span_ref(region, bytes, f) {
@@ -155,6 +167,7 @@ impl Caller {
     /// table's lock (`Frame::next`); the same refusals as
     /// [`with_buffer`](Self::with_buffer).
     #[cfg(feature = "use-robot")]
+    #[inline]
     pub fn pin_buffer(&self, raw: u32, least: usize, bytes: usize) -> Result<Pinned, u32> {
         let region = self.shm_region(raw, least)?;
         let mut addrs = [0usize; azos_ipc::memobj::MAX_MEMOBJ_PAGES];
@@ -167,6 +180,7 @@ impl Caller {
 
     /// The region of the memory object the caller's capability `raw` names, held
     /// with `READ` and `WRITE` and at least `least` bytes long.
+    #[inline]
     fn shm_region(&self, raw: u32, least: usize) -> Result<u32, u32> {
         let named = azos_ipc::cap_store::read_table(self.tid, |t| t.peek_raw(CapHandle(raw))).flatten();
         let Some((ty, rights, region)) = named else { return Err(azos_devif::outcome::BAD_ARGUMENT) };
@@ -190,6 +204,7 @@ impl Caller {
     /// [`deny`](Self::deny) for the ops the recovery console also offers: the
     /// console's refusal line, `[AUTHORITY] <cmd> REFUSED`, is printed only
     /// when the record was actually handed to the recorder (a bounded stream).
+    #[inline]
     pub fn deny_cmd(&self, class: CapPerms, cmd: &str) {
         let e = if self.rights.contains(class) {
             azos_ipc::cap::CapError::Contained
@@ -216,6 +231,7 @@ pub struct Pinned {
 #[cfg(feature = "use-robot")]
 impl Pinned {
     /// Write `src` over the start of the buffer, page by page, with no lock held.
+    #[inline]
     pub fn write(&self, src: &[u8]) {
         #[cfg(feature = "frame-copy-under-lock-canary")]
         return azos_ipc::memobj::__memobj_with_table_locked_for_tests(|| self.copy(src));
@@ -223,6 +239,7 @@ impl Pinned {
         self.copy(src)
     }
 
+    #[inline]
     fn copy(&self, src: &[u8]) {
         #[cfg(test)]
         COPY_WITH_TABLE_FREE.store(azos_ipc::memobj::__memobj_table_unlocked_for_tests(), core::sync::atomic::Ordering::SeqCst);
@@ -241,6 +258,7 @@ impl Pinned {
 
 #[cfg(feature = "use-robot")]
 impl Drop for Pinned {
+    #[inline]
     fn drop(&mut self) {
         azos_ipc::memobj::memobj_frames_unpin(self.region);
     }
@@ -251,6 +269,7 @@ impl Drop for Pinned {
 pub static COPY_WITH_TABLE_FREE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The caller `tid` is, through the endpoint capability `ep_raw` it holds.
+#[inline]
 pub fn caller(tid: u32, ep_raw: u32) -> Option<Caller> {
     let h = CapHandle(ep_raw);
     azos_ipc::cap_store::read_table(tid, |t| {
@@ -277,6 +296,7 @@ pub fn device_moved(key: u16, ext: &azos_ipc::cap::CapExt) -> bool {
 /// 3 a buffer shared for one call: a key or frame buffer).
 ///
 /// Canary `swappable-ring-allowed-canary`: the object is let through.
+#[inline]
 pub fn ring_addressable(tid: u32, region: u32, pages: usize, site: u64) -> bool {
     let swappable = azos_ipc::memobj::memobj_describe_ref(region).is_ok_and(|d| d.attrs & azos_ipc::memobj::ATTR_SWAPPABLE != 0);
     if swappable && !cfg!(feature = "swappable-ring-allowed-canary") {

@@ -43,8 +43,17 @@ macro_rules! hosted {
             takes_caps: <$idl>::TAKES_CAPS,
             ring: $crate::row::not_on_the_ring,
             idempotent: |op| <$idl>::OPS.iter().any(|o| o.op == op && o.idempotent()),
-            dispatch: |who, req, rep| {
-                let _ = <$idl>::dispatch(&mut $server(*who), req, rep);
+            dispatch: {
+                // A named item, not a closure: it is compiled in the crate that
+                // writes the row, beside the server it calls.
+                fn dispatch(
+                    who: &$crate::caller::Caller,
+                    req: &azos_abi::ipc_msg::MsgDesc,
+                    rep: &mut azos_abi::ipc_msg::MsgDesc,
+                ) {
+                    let _ = <$idl>::dispatch(&mut $server(*who), req, rep);
+                }
+                dispatch
             },
         }
     };
