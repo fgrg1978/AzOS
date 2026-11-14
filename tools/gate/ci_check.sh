@@ -8387,6 +8387,66 @@ udp_empty_canary_judge() {
     bad; echo "      $why"
     echo "      log kept: $log"
 }
+# `tcp: accept via ring:` (abitest): a listener bound at create, then one
+# ring enter carries a connect to it and an accept on it; the accept's
+# completion holds the new Cap<Socket> and a byte crosses. Every one of its
+# checks must print and pass: a kernel with no network prints none of them.
+tcp_accept_ring_row() { # <label> <isa: rv|arm>
+    local label="$1" isa="$2" feats="qemu"
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    local slug log kcopy dcopy
+    slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
+    log="$CI_LOG_DIR/${slug}.log"; kcopy="$CI_LOG_DIR/${slug}-kernel"; dcopy="$CI_LOG_DIR/${slug}-disk.img"
+    rm -f "$log" "$kcopy" "$dcopy"
+    if [ "$isa" = rv ]; then
+        if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
+        rm -f $AZOS_OUT/build/disk-abitest.img
+        make_disk $AZOS_OUT/build/disk-abitest.img
+        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        par_ready
+        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+            -global virtio-mmio.force-legacy=false \
+            -drive file="$dcopy",if=none,format=raw,id=hd0 \
+            -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+    else
+        if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
+        if ! make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1; then
+            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
+        fi
+        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        par_ready
+        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
+            -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
+            -drive file="$dcopy",if=none,format=raw,id=hd0 \
+            -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+    fi
+    local pid=$! i=0 fault='panic|\[FATAL\]|AARCH64-TRAP\] unhandled'
+    while [ "$i" -lt 180 ]; do
+        grep -aqE "ABITEST\] [0-9]+ check\(s\) run" "$log" 2>/dev/null && break
+        grep -aqiE "$fault" "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 1
+    done
+    sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "$kcopy" "$dcopy"
+    local why="" w
+    if grep -aqiE "$fault" "$log" 2>/dev/null; then
+        why="the kernel faulted: $(grep -aiE -m1 "$fault" "$log" | tr -d '\r')"
+    elif grep -aq '\[ABITEST\]  FAIL  tcp: accept via ring: ' "$log"; then
+        why="$(grep -a -m1 '\[ABITEST\]  FAIL  tcp: accept via ring: ' "$log" | tr -d '\r')"
+    else
+        for w in "a listener bound at create" "the listener listens" "both entries queued" "the connect completed" \
+                 "the client sends a byte" "the accept's completion carries a handle" "it arrives on the accepted handle"; do
+            grep -aqF "[ABITEST]   ok   tcp: accept via ring: $w" "$log" || { why="tcp: accept via ring: $w did not print ok"; break; }
+        done
+    fi
+    if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
+    bad; echo "      $why"
+    echo "      log kept: $log"
+}
+par_row tcp_accept_ring_row "tcp: accept via ring (rv)"  rv
+par_row tcp_accept_ring_row "tcp: accept via ring (arm)" arm
 par_row udp_empty_canary_row "udp: canary, empty queue answers 0 (rv)"  rv
 par_row udp_empty_canary_row "udp: canary, empty queue answers 0 (arm)" arm
 par_row foreign_canary_row "foreign: canary, resume drops the frame (rv)"  rv
@@ -12770,6 +12830,15 @@ host_job host_canary_row "seccomp: scanner shapes narrow canary" seccomp-tests s
 # The call families' typed errors (azos_abi::call_error): the canary decodes the
 # first status each family names to Other, which the table must catch.
 host_job host_canary_row "abi: a named status decodes to Other canary" abi-tests other-is-documented-canary every_status_decodes_to_its_documented_variant
+host_job host_canary_row "abi: SYS_ALERT a4 ignored canary" abi-tests alert-a4-ignored-canary alert_reserves_its_fifth_word
+host_job host_canary_row "abi: socket kind reserved bit canary" abi-tests kind-reserved-bits-canary kind_words_name_a_transport_and_flags
+host_job host_canary_row "abi: SockAddr v4 tail canary" abi-tests sockaddr-v4-tail-canary an_address_is_one_shape_for_both_families
+host_job host_canary_row "linux: socket(2) protocol ignored canary" linux-abi-tests socket-proto-ignored-canary socket_kinds
+host_job host_canary_row "net: UDP listens canary" net-tests udp-listens-canary kind_words_make_the_socket_they_name
+host_job host_canary_row "net: bind at create skipped canary" net-tests bind-at-create-skipped-canary a_bind_at_create_is_one_call
+host_job host_canary_row "net: connect deadline ignored canary" net-tests connect-deadline-ignored-canary an_own_deadline_ends_the_handshake_with_timed_out
+host_job host_canary_row "io_ring: accept CQE carries no handle canary" ipc-tests accept-cqe-no-handle-canary an_accept_completes_with_the_handle_it_minted
+host_job host_canary_row "port: stop source open canary" syscall-tests stop-source-open-canary a_typed_bind_refuses_in_its_documented_order
 host_job host_canary_row "linux: stat of a huge size canary (linux-abi)" linux-abi-tests stat-size-wrap-canary a_huge_size_does_not_overflow_stat
 host_job host_canary_row "linux: sigreturn pc canary (linux-abi)" linux-abi-tests sigreturn-pc-unbounded-canary a_frame_with_a_kernel_pc_is_not_restored
 host_job host_canary_row "linux: unanswered tally canary (linux-abi)" linux-abi-tests tally-unrecorded-canary the_tally_counts_each_number
