@@ -199,6 +199,9 @@ pub(crate) mod chaos;
 mod asym_ktests;
 #[cfg(feature = "ktest")]
 mod sched_ktests;
+// The instruction count of one block request's submit.
+#[cfg(feature = "ktest")]
+mod blk_ktests;
 #[cfg(all(feature = "ktest", feature = "use-robot"))]
 mod ext_ktests;
 #[cfg(all(feature = "ktest", not(feature = "use-robot")))]
