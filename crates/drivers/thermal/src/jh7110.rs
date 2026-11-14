@@ -27,6 +27,7 @@ use azos_energy::model::Opp;
 use azos_energy::opp::{ActuateError, OppActuator};
 
 use crate::sensor::SensorError;
+use azos_drvkit::{Mmio, Ticks};
 
 /// Register offset of the control/data word.
 pub const REG_CTRL: usize = 0x00;
@@ -51,41 +52,37 @@ pub const POWER_UP_US: u32 = 50;
 /// Reset must stay asserted at least this long.
 pub const RESET_US: u32 = 1;
 
-/// Register access and delays, supplied by the board.
-pub trait SfcTempBus {
-    /// Read the register at byte offset `off`.
-    fn read32(&mut self, off: usize) -> u32;
-    /// Write the register at byte offset `off`.
-    fn write32(&mut self, off: usize, v: u32);
-    /// Busy-wait at least `us` microseconds.
-    fn delay_us(&mut self, us: u32);
-}
-
 /// Milli-degrees Celsius for a raw `DOUT`.
 pub const fn dout_to_mdeg(dout: u32) -> i32 {
     ((dout as i64 & DOUT_MASK as i64) * Y_MDEG / Z - K_MDEG) as i32
 }
 
-/// The sensor.
-pub struct SfcTemp<B> {
+/// The sensor: its register window and the clock its power-up waits by.
+pub struct SfcTemp<B, T> {
     bus: B,
+    clock: T,
 }
 
-impl<B: SfcTempBus> SfcTemp<B> {
-    /// Wrap the bus. The sensor is not running yet: call [`SfcTemp::start`].
-    pub const fn new(bus: B) -> Self {
-        Self { bus }
+impl<B: Mmio, T: Ticks> SfcTemp<B, T> {
+    /// The sensor behind `bus`. It is not running yet: call [`SfcTemp::start`].
+    pub const fn new(bus: B, clock: T) -> Self {
+        Self { bus, clock }
+    }
+
+    /// Busy-wait at least `us` microseconds.
+    fn delay_us(&self, us: u32) {
+        self.clock.wait_us(us as u64, || false);
     }
 
     /// Power up and start conversions: hold reset, power the core, wait,
     /// release reset, enable `RUN`.
     pub fn start(&mut self) {
         self.bus.write32(REG_CTRL, CTRL_PD);
-        self.bus.delay_us(RESET_US);
+        self.delay_us(RESET_US);
         self.bus.write32(REG_CTRL, 0);
-        self.bus.delay_us(POWER_UP_US);
+        self.delay_us(POWER_UP_US);
         self.bus.write32(REG_CTRL, CTRL_RSTN);
-        self.bus.delay_us(RESET_US);
+        self.delay_us(RESET_US);
         self.bus.write32(REG_CTRL, CTRL_RSTN | CTRL_RUN);
     }
 

@@ -1029,7 +1029,7 @@ system-suspend = ["energy"]
 # boot and ticks it from a task of its own (`kernel/src/boot/thermal.rs`); this
 # adds the zones and the sensors they read (sfctemp, the K1's TSEN, the x86
 # package sensor) to it. A board with no sensor builds no zone.
-thermal = ["energy"]
+thermal = ["energy", "dep:azos_drvkit"]
 # Fans as cooling devices of the zones (Kconfig FAN): the tree's `pwm-fan`
 # nodes, their maps, supply cut and records (`azos_thermal`'s `fan`), driven by
 # `kernel/src/boot/fan.rs` over the PWM (bound with or without BOARD_IO) and

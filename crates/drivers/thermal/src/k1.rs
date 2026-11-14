@@ -122,6 +122,7 @@ use azos_energy::opp::{ActuateError, OppActuator};
 use crate::dt;
 use crate::runtime::{Report, Runtime};
 use crate::sensor::{SensorBank, SensorError};
+use azos_drvkit::Mmio;
 
 /// Clusters the actuator drives (the K1 has two, `C0` and `C1`).
 pub const MAX_K1_DOMAINS: usize = 2;
@@ -466,14 +467,6 @@ pub const K1_SENSORS: u8 = 5;
 /// `TEMPERATURE_OFFSET`: the reading is degrees Celsius plus 278.
 const TEMPERATURE_OFFSET: i32 = 278;
 
-/// Register access to the `TSEN` window, supplied by the board.
-pub trait K1TsensorBus {
-    /// Read the register at byte offset `off`.
-    fn read32(&mut self, off: usize) -> u32;
-    /// Write the register at byte offset `off`.
-    fn write32(&mut self, off: usize, v: u32);
-}
-
 /// Why [`K1Tsensor::start`] left the block alone or found it not running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartError {
@@ -491,7 +484,7 @@ pub struct K1Tsensor<B> {
     bus: B,
 }
 
-impl<B: K1TsensorBus> K1Tsensor<B> {
+impl<B: Mmio> K1Tsensor<B> {
     /// Wrap the bus. The sensors are not converting yet: call
     /// [`K1Tsensor::start`].
     pub const fn new(bus: B) -> Self {
@@ -543,7 +536,7 @@ impl<B: K1TsensorBus> K1Tsensor<B> {
     }
 }
 
-impl<B: K1TsensorBus> SensorBank for K1Tsensor<B> {
+impl<B: Mmio> SensorBank for K1Tsensor<B> {
     /// Sensor `sensor`, milli-degrees Celsius. `Invalid` for a block that is
     /// not running (control or enable bit clear), for a conversion that has
     /// not landed (0), and for an all-ones half-word (what a window with nothing

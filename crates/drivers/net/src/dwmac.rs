@@ -1096,17 +1096,7 @@ pub mod board {
         unsafe { Window::new(BASE) }
     }
 
-    /// The platform timer.
-    struct Clock;
-
-    impl Ticks for Clock {
-        fn now(&self) -> u64 {
-            azos_drv_sys::timebase::now()
-        }
-        fn freq_hz(&self) -> u64 {
-            azos_drv_sys::timebase::TIMER_FREQ
-        }
-    }
+    use azos_drv_sys::timebase::Timebase as Clock;
 
     struct Mem(UnsafeCell<DmaMem>);
     // SAFETY: handed to exactly one `Dwmac` by `init`, under `STATE`'s lock.

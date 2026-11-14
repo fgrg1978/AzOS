@@ -13,6 +13,7 @@ azos_energy = { path = "../../../crates/core/energy" }
 azos_dtb = { path = "../../../crates/drivers/dtb" }
 azos_firmware = { path = "../../../crates/drivers/firmware" }
 azos_thermal = { path = "../../../crates/drivers/thermal" }
+azos_drvkit = { path = "../../../crates/drivers/kit", features = ["fake"] }
 
 [features]
 # The gate's canary run: `Thermal::limit` lowers the OPP below the deadline

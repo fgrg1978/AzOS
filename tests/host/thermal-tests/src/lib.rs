@@ -864,6 +864,7 @@ mod construction {
     }
 }
 
+
 #[cfg(test)]
 mod firmware {
     use azos_firmware::*;
@@ -1308,27 +1309,43 @@ mod firmware {
 mod jh7110 {
     use azos_energy::model::Opp;
     use azos_energy::opp::{ActuateError, OppActuator};
+    use azos_drvkit::Ticks;
     use azos_thermal::jh7110::*;
     use azos_thermal::sensor::SensorError;
+    use std::cell::{Cell, RefCell};
 
+    /// The sensor's register and a clock of one tick per microsecond that
+    /// moves on each read, so each write is stamped with the time it was made.
     #[derive(Default)]
     struct Bus {
-        ops: Vec<String>,
+        ops: RefCell<Vec<String>>,
+        at_us: RefCell<Vec<u64>>,
         reg: u32,
-        delays: Vec<(usize, u32)>,
+        now: Cell<u64>,
     }
 
-    impl SfcTempBus for &mut Bus {
-        fn read32(&mut self, off: usize) -> u32 {
+    impl Bus {
+        fn rd(&self, off: usize) -> u32 {
             assert_eq!(off, REG_CTRL);
             self.reg
         }
-        fn write32(&mut self, off: usize, v: u32) {
+        fn wr(&self, off: usize, v: u32) {
             assert_eq!(off, REG_CTRL);
-            self.ops.push(format!("w{v:#x}"));
+            self.ops.borrow_mut().push(format!("w{v:#x}"));
+            self.at_us.borrow_mut().push(self.now.get());
         }
-        fn delay_us(&mut self, us: u32) {
-            self.delays.push((self.ops.len(), us));
+    }
+
+    azos_drvkit::model32!(Bus);
+
+    impl Ticks for Bus {
+        fn now(&self) -> u64 {
+            let t = self.now.get();
+            self.now.set(t + 1);
+            t
+        }
+        fn freq_hz(&self) -> u64 {
+            1_000_000
         }
     }
 
@@ -1346,26 +1363,30 @@ mod jh7110 {
 
     #[test]
     fn start_powers_the_core_before_releasing_reset_and_runs_last() {
-        let mut bus = Bus::default();
-        SfcTemp::new(&mut bus).start();
-        assert_eq!(bus.ops, ["w0x2", "w0x0", "w0x1", "w0x5"]);
-        // The 50 us after PD falls (after the 2nd write), before RSTN rises.
-        assert!(bus.delays.contains(&(2, POWER_UP_US)));
+        let bus = Bus::default();
+        SfcTemp::new(&bus, &bus).start();
+        assert_eq!(*bus.ops.borrow(), ["w0x2", "w0x0", "w0x1", "w0x5"]);
+        // Reset held, then the 50 us after PD falls (the 2nd write) before
+        // RSTN rises, then reset released before RUN.
+        let at = bus.at_us.borrow();
+        let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps[0] >= RESET_US as u64 && gaps[2] >= RESET_US as u64, "{gaps:?}");
+        assert!(gaps[1] >= POWER_UP_US as u64, "{gaps:?}");
         assert!(POWER_UP_US >= 50);
     }
 
     #[test]
     fn a_running_sensor_is_read_and_anything_else_is_invalid() {
         let run = CTRL_RSTN | CTRL_RUN;
-        let mut bus = Bus { reg: run | 1829 << DOUT_SHIFT, ..Bus::default() };
-        assert_eq!(SfcTemp::new(&mut bus).read_mdeg(), Ok(25_003));
+        let bus = Bus { reg: run | 1829 << DOUT_SHIFT, ..Bus::default() };
+        assert_eq!(SfcTemp::new(&bus, &bus).read_mdeg(), Ok(25_003));
         // Not converted yet.
-        let mut bus = Bus { reg: run, ..Bus::default() };
-        assert_eq!(SfcTemp::new(&mut bus).read_mdeg(), Err(SensorError::Invalid));
+        let bus = Bus { reg: run, ..Bus::default() };
+        assert_eq!(SfcTemp::new(&bus, &bus).read_mdeg(), Err(SensorError::Invalid));
         // Powered down, in reset, or not running.
         for ctrl in [run | CTRL_PD, CTRL_RUN, CTRL_RSTN] {
-            let mut bus = Bus { reg: ctrl | 1829 << DOUT_SHIFT, ..Bus::default() };
-            assert_eq!(SfcTemp::new(&mut bus).read_mdeg(), Err(SensorError::Invalid), "{ctrl:#x}");
+            let bus = Bus { reg: ctrl | 1829 << DOUT_SHIFT, ..Bus::default() };
+            assert_eq!(SfcTemp::new(&bus, &bus).read_mdeg(), Err(SensorError::Invalid), "{ctrl:#x}");
         }
     }
 
@@ -1379,8 +1400,8 @@ mod jh7110 {
 
     #[test]
     fn the_sensor_reads_a_conversion_and_the_cluster_answers_domain_zero() {
-        let mut bus = Bus { reg: CTRL_RSTN | CTRL_RUN | 1829 << DOUT_SHIFT, ..Bus::default() };
-        assert_eq!(SfcTemp::new(&mut bus).read_mdeg(), Ok(25_003));
+        let bus = Bus { reg: CTRL_RSTN | CTRL_RUN | 1829 << DOUT_SHIFT, ..Bus::default() };
+        assert_eq!(SfcTemp::new(&bus, &bus).read_mdeg(), Ok(25_003));
         let mut b = Cluster(Clock(vec![], None));
         let opp = Opp { freq_khz: 1_500_000, capacity: 512, power_mw: 400 };
         assert_eq!(b.set_opp(0, &opp), Ok(()));
@@ -2779,44 +2800,50 @@ mod k1_tsensor {
     use azos_thermal::dt::build;
     use azos_thermal::k1::*;
     use azos_thermal::sensor::{SensorBank, SensorError};
+    use std::cell::RefCell;
     use std::collections::HashMap;
 
     #[derive(Default)]
     struct Regs {
-        r: HashMap<usize, u32>,
-        writes: Vec<(usize, u32)>,
+        r: RefCell<HashMap<usize, u32>>,
+        writes: RefCell<Vec<(usize, u32)>>,
     }
 
-    impl K1TsensorBus for &mut Regs {
-        fn read32(&mut self, off: usize) -> u32 {
-            self.r.get(&off).copied().unwrap_or(0)
+    impl Regs {
+        fn rd(&self, off: usize) -> u32 {
+            self.r.borrow().get(&off).copied().unwrap_or(0)
         }
-        fn write32(&mut self, off: usize, v: u32) {
-            self.writes.push((off, v));
-            self.r.insert(off, v);
+        fn wr(&self, off: usize, v: u32) {
+            self.writes.borrow_mut().push((off, v));
+            self.r.borrow_mut().insert(off, v);
+        }
+        fn set(&self, off: usize, v: u32) {
+            self.r.borrow_mut().insert(off, v);
         }
     }
+
+    azos_drvkit::model32!(Regs);
 
     /// A block that has been started with channel data written.
     fn running(data: &[(usize, u32)]) -> Regs {
-        let mut r = Regs::default();
-        K1Tsensor::new(&mut r).start().unwrap();
+        let r = Regs::default();
+        K1Tsensor::new(&r).start().unwrap();
         for &(o, v) in data {
-            r.r.insert(o, v);
+            r.set(o, v);
         }
         r
     }
 
     #[test]
     fn start_follows_the_linux_init_order_and_values() {
-        let mut r = Regs::default();
+        let r = Regs::default();
         // Bits the init must keep or clear: CTUNE and SW_CTRL set, a stray bit 30 kept.
-        r.r.insert(0x00, (0xf << 8) | (0xf << 18) | (1 << 30));
-        r.r.insert(0x0c, 0xff00_0000 | 0x00ff_ffff);
-        r.r.insert(0x08, 1 << 9);
-        assert_eq!(K1Tsensor::new(&mut r).start(), Ok(()));
+        r.set(0x00, (0xf << 8) | (0xf << 18) | (1 << 30));
+        r.set(0x0c, 0xff00_0000 | 0x00ff_ffff);
+        r.set(0x08, 1 << 9);
+        assert_eq!(K1Tsensor::new(&r).start(), Ok(()));
         assert_eq!(
-            r.writes,
+            *r.writes.borrow(),
             [
                 // Interrupts masked.
                 (0x14, 0xffff_ffff),
@@ -2833,16 +2860,16 @@ mod k1_tsensor {
     #[test]
     fn each_channel_is_a_half_word_and_the_reading_is_degrees_plus_278() {
         // Channels 0/1 share 0x20, 2/3 share 0x24, 4 is alone at 0x28.
-        let mut r = running(&[(0x20, (300 << 16) | 350), (0x24, (400 << 16) | 278 + 85), (0x28, 500)]);
-        let mut s = K1Tsensor::new(&mut r);
+        let r = running(&[(0x20, (300 << 16) | 350), (0x24, (400 << 16) | 278 + 85), (0x28, 500)]);
+        let mut s = K1Tsensor::new(&r);
         assert_eq!(s.read_mdeg(0), Ok((350 - 278) * 1000));
         assert_eq!(s.read_mdeg(1), Ok((300 - 278) * 1000));
         assert_eq!(s.read_mdeg(2), Ok(85_000));
         assert_eq!(s.read_mdeg(3), Ok((400 - 278) * 1000));
         assert_eq!(s.read_mdeg(4), Ok((500 - 278) * 1000));
         // Below the offset is a negative temperature, not a wrap.
-        let mut r = running(&[(0x20, 200)]);
-        assert_eq!(K1Tsensor::new(&mut r).read_mdeg(0), Ok(-78_000));
+        let r = running(&[(0x20, 200)]);
+        assert_eq!(K1Tsensor::new(&r).read_mdeg(0), Ok(-78_000));
         // No such sensor.
         assert_eq!(s.read_mdeg(5), Err(SensorError::Absent));
     }
@@ -2850,20 +2877,20 @@ mod k1_tsensor {
     #[test]
     fn a_block_that_is_not_converting_is_invalid_not_zero_degrees() {
         // Not started: control and enable clear.
-        let mut idle = Regs::default();
-        idle.r.insert(0x20, 350);
-        assert_eq!(K1Tsensor::new(&mut idle).read_mdeg(0), Err(SensorError::Invalid));
+        let idle = Regs::default();
+        idle.set(0x20, 350);
+        assert_eq!(K1Tsensor::new(&idle).read_mdeg(0), Err(SensorError::Invalid));
         // Started, no conversion landed yet.
-        let mut r = running(&[(0x20, 0)]);
-        assert_eq!(K1Tsensor::new(&mut r).read_mdeg(0), Err(SensorError::Invalid));
+        let r = running(&[(0x20, 0)]);
+        assert_eq!(K1Tsensor::new(&r).read_mdeg(0), Err(SensorError::Invalid));
         // A half-word of all ones is not a temperature.
-        let mut r = running(&[(0x20, 0xffff_ffff)]);
-        let mut s = K1Tsensor::new(&mut r);
+        let r = running(&[(0x20, 0xffff_ffff)]);
+        let mut s = K1Tsensor::new(&r);
         assert_eq!(s.read_mdeg(0), Err(SensorError::Invalid));
         assert_eq!(s.read_mdeg(1), Err(SensorError::Invalid));
         // One sensor disabled in EN is invalid, the others are not.
-        let mut r = running(&[(0x20, (300 << 16) | 350), (0x08, 0x1f & !(1 << 1))]);
-        let mut s = K1Tsensor::new(&mut r);
+        let r = running(&[(0x20, (300 << 16) | 350), (0x08, 0x1f & !(1 << 1))]);
+        let mut s = K1Tsensor::new(&r);
         assert_eq!(s.read_mdeg(1), Err(SensorError::Invalid));
         assert_eq!(s.read_mdeg(0), Ok(72_000));
     }
@@ -2872,61 +2899,65 @@ mod k1_tsensor {
     /// reset reads zeros (or whatever it reads), writes are dropped.
     struct Deaf {
         read: u32,
-        writes: Vec<(usize, u32)>,
+        writes: RefCell<Vec<(usize, u32)>>,
     }
 
-    impl K1TsensorBus for &mut Deaf {
-        fn read32(&mut self, _: usize) -> u32 {
+    impl Deaf {
+        fn rd(&self, _: usize) -> u32 {
             self.read
         }
-        fn write32(&mut self, off: usize, v: u32) {
-            self.writes.push((off, v));
+        fn wr(&self, off: usize, v: u32) {
+            self.writes.borrow_mut().push((off, v));
         }
     }
+
+    azos_drvkit::model32!(Deaf);
 
     #[test]
     fn a_window_with_nothing_behind_it_is_refused_before_anything_is_written() {
         // All ones: what a window with no device answers.
-        let mut w = Deaf { read: 0xffff_ffff, writes: vec![] };
-        assert_eq!(K1Tsensor::new(&mut w).start(), Err(StartError::NoWindow));
-        assert!(w.writes.is_empty(), "{:?}", w.writes);
+        let w = Deaf { read: 0xffff_ffff, writes: RefCell::new(vec![]) };
+        assert_eq!(K1Tsensor::new(&w).start(), Err(StartError::NoWindow));
+        assert!(w.writes.borrow().is_empty(), "{:?}", w.writes.borrow());
     }
 
     #[test]
     fn a_block_that_does_not_keep_the_writes_is_refused() {
         // Held in reset: reads zeros, writes are dropped.
-        let mut w = Deaf { read: 0, writes: vec![] };
-        assert_eq!(K1Tsensor::new(&mut w).start(), Err(StartError::NotHeld));
+        let w = Deaf { read: 0, writes: RefCell::new(vec![]) };
+        assert_eq!(K1Tsensor::new(&w).start(), Err(StartError::NotHeld));
         // The registers were written (the refusal comes after), and the
         // block is not reported as converting.
-        assert!(!w.writes.is_empty());
+        assert!(!w.writes.borrow().is_empty());
     }
 
     /// A block that drops the writes to one register and keeps the rest.
     struct Drops(Regs, usize);
 
-    impl K1TsensorBus for &mut Drops {
-        fn read32(&mut self, off: usize) -> u32 {
-            (&mut self.0).read32(off)
+    impl Drops {
+        fn rd(&self, off: usize) -> u32 {
+            self.0.rd(off)
         }
-        fn write32(&mut self, off: usize, v: u32) {
+        fn wr(&self, off: usize, v: u32) {
             if off != self.1 {
-                (&mut self.0).write32(off, v);
+                self.0.wr(off, v);
             }
         }
     }
+
+    azos_drvkit::model32!(Drops);
 
     #[test]
     fn a_block_that_keeps_one_of_the_two_checked_registers_but_not_the_other_is_refused() {
         // Each register is checked on its own: with the control word dropped
         // the enables alone would pass, and the other way round.
         for dropped in [0x00, 0x08] {
-            let mut h = Drops(Regs::default(), dropped);
-            assert_eq!(K1Tsensor::new(&mut h).start(), Err(StartError::NotHeld), "register {dropped:#x} dropped");
+            let h = Drops(Regs::default(), dropped);
+            assert_eq!(K1Tsensor::new(&h).start(), Err(StartError::NotHeld), "register {dropped:#x} dropped");
         }
         // A register the check does not read may be dropped without refusal.
-        let mut h = Drops(Regs::default(), 0x0c);
-        assert_eq!(K1Tsensor::new(&mut h).start(), Ok(()));
+        let h = Drops(Regs::default(), 0x0c);
+        assert_eq!(K1Tsensor::new(&h).start(), Ok(()));
     }
 
     #[test]

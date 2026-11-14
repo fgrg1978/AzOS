@@ -79,6 +79,21 @@ pub const fn vdso_ns(ticks: u64) -> u64 {
 /// counters to it, whatever `CNTFRQ_EL0` or the TSC runs at.
 pub const TIMER_FREQ: u64 = azos_limits::TIMER_FREQ as u64;
 
+/// [`now`] as the clock a kit driver bounds its waits by.
+#[derive(Clone, Copy)]
+pub struct Timebase;
+
+impl azos_drvkit::Ticks for Timebase {
+    #[inline(always)]
+    fn now(&self) -> u64 {
+        now()
+    }
+    #[inline(always)]
+    fn freq_hz(&self) -> u64 {
+        TIMER_FREQ
+    }
+}
+
 /// Ticks per second of [`now`]. The rate the vDSO page publishes
 /// (`ArchEntry::timebase_hz`).
 #[inline(always)]

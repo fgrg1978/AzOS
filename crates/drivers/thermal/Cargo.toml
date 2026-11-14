@@ -14,6 +14,8 @@ azos_energy = { path = "../../core/energy" }
 azos_dtb = { path = "../dtb" }
 azos_firmware = { path = "../firmware" }
 azos_soc = { path = "../soc" }
+# The sensors' register windows and the clock their waits are bounded by.
+azos_drvkit = { path = "../kit" }
 
 [features]
 # A board object with no hardware: a temperature that follows a function the

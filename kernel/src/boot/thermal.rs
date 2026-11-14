@@ -325,34 +325,20 @@ const _: () = assert!(sensor_class::INSTANCES > instance::COUNT, "Kconfig SENSOR
 #[cfg(all(feature = "vf2", feature = "thermal"))]
 static SFCTEMP_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// The JH7110 temperature sensor over its mapped window.
+/// The JH7110 temperature sensor over the window `hwbus::map_window` mapped
+/// for the bound node.
 #[cfg(all(feature = "vf2", feature = "thermal"))]
-struct SfcTempMmio(usize);
-
-#[cfg(all(feature = "vf2", feature = "thermal"))]
-impl azos_thermal::jh7110::SfcTempBus for SfcTempMmio {
-    fn read32(&mut self, off: usize) -> u32 {
-        // SAFETY: the window `hwbus::map_window` mapped for the bound node.
-        unsafe { azos_arch_api::mmio::read32(self.0 + off) }
-    }
-    fn write32(&mut self, off: usize, v: u32) {
-        // SAFETY: as `read32`.
-        unsafe { azos_arch_api::mmio::write32(self.0 + off, v) }
-    }
-    fn delay_us(&mut self, us: u32) {
-        let end = azos_drv_sys::timebase::now()
-            .saturating_add(us as u64 * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000 + 1);
-        while azos_drv_sys::timebase::now() < end {
-            core::hint::spin_loop();
-        }
-    }
+fn sfctemp(base: usize) -> azos_thermal::jh7110::SfcTemp<azos_drvkit::Window, azos_drv_sys::timebase::Timebase> {
+    // SAFETY: `base` is that window, and the sensor's one register is at its
+    // start.
+    azos_thermal::jh7110::SfcTemp::new(unsafe { azos_drvkit::Window::new(base) }, azos_drv_sys::timebase::Timebase)
 }
 
 /// The `sfctemp` node's probe: power the sensor up and let it convert, and
 /// remember the window for the tick.
 #[cfg(all(feature = "vf2", feature = "thermal"))]
 pub(super) fn attach_sfctemp(base: usize) {
-    azos_thermal::jh7110::SfcTemp::new(SfcTempMmio(base)).start();
+    sfctemp(base).start();
     SFCTEMP_BASE.store(base, core::sync::atomic::Ordering::Release);
     if let Some(n) = register_temperatures(&[&SFCTEMP]) {
         SFCTEMP_INSTANCE.store(n, core::sync::atomic::Ordering::Release);
@@ -370,7 +356,7 @@ impl SensorChip for SfcTempChip {
         if base == 0 {
             return Err(ReadError::NotReady);
         }
-        reading(azos_thermal::jh7110::SfcTemp::new(SfcTempMmio(base)).read_mdeg())
+        reading(sfctemp(base).read_mdeg())
     }
     fn may_sleep(&self) -> bool {
         false
@@ -402,22 +388,13 @@ impl azos_thermal::jh7110::CpuClock for NoClock {
 #[cfg(all(feature = "soc-k1", feature = "thermal"))]
 static K1_TSENSOR_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// The K1 temperature block over its mapped window.
+/// The K1 temperature block over the window `hwbus::map_window` mapped for
+/// the bound node.
 #[cfg(all(feature = "soc-k1", feature = "thermal"))]
-struct K1TsensorMmio(usize);
-
-#[cfg(all(feature = "soc-k1", feature = "thermal"))]
-impl azos_thermal::k1::K1TsensorBus for K1TsensorMmio {
-    fn read32(&mut self, off: usize) -> u32 {
-        // SAFETY: the window `hwbus::map_window` mapped for the bound node;
-        // `off` is one of the block's word-aligned register offsets (below
-        // 0x100).
-        unsafe { azos_arch_api::mmio::read32(self.0 + off) }
-    }
-    fn write32(&mut self, off: usize, v: u32) {
-        // SAFETY: as `read32`.
-        unsafe { azos_arch_api::mmio::write32(self.0 + off, v) }
-    }
+fn k1_tsensor(base: usize) -> azos_thermal::k1::K1Tsensor<azos_drvkit::Window> {
+    // SAFETY: `base` is that window, and the block's registers are its
+    // word-aligned offsets below 0x100.
+    azos_thermal::k1::K1Tsensor::new(unsafe { azos_drvkit::Window::new(base) })
 }
 
 /// The `k1-tsensor` node's probe: start the block (refused when the window
@@ -425,7 +402,7 @@ impl azos_thermal::k1::K1TsensorBus for K1TsensorMmio {
 /// window for the tick.
 #[cfg(all(feature = "soc-k1", feature = "thermal"))]
 pub(super) fn attach_k1_tsensor(base: usize) -> Result<(), azos_thermal::k1::StartError> {
-    azos_thermal::k1::K1Tsensor::new(K1TsensorMmio(base)).start()?;
+    k1_tsensor(base).start()?;
     K1_TSENSOR_BASE.store(base, core::sync::atomic::Ordering::Release);
     let all: [&'static Sensor; azos_thermal::k1::K1_SENSORS as usize] =
         [&K1_SENSORS[0], &K1_SENSORS[1], &K1_SENSORS[2], &K1_SENSORS[3], &K1_SENSORS[4]];
@@ -446,7 +423,7 @@ impl SensorChip for K1Chip {
         if base == 0 {
             return Err(ReadError::NotReady);
         }
-        reading(azos_thermal::k1::K1Tsensor::new(K1TsensorMmio(base)).read_mdeg(self.0))
+        reading(k1_tsensor(base).read_mdeg(self.0))
     }
     fn may_sleep(&self) -> bool {
         false
