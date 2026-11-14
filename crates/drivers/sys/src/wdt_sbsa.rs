@@ -30,11 +30,12 @@
 //!
 //! Refresh frame: `0x000 WRR`, any write refreshes.
 
+use azos_drvkit::Mmio;
+
 /// The two frames of one watchdog.
-pub trait Frames {
-    fn ctrl_read32(&self, off: usize) -> u32;
-    fn ctrl_write32(&self, off: usize, val: u32);
-    fn refresh_write32(&self, off: usize, val: u32);
+pub struct Frames<C, R> {
+    pub ctrl: C,
+    pub refresh: R,
 }
 
 pub const WCS: usize = 0x000;
@@ -49,8 +50,8 @@ pub const FRAME_BYTES: u64 = 0x1000;
 
 /// The architecture version (`W_IIDR` bits 19:16): 0 has a 32-bit `WOR`,
 /// 1 and later a 48-bit one.
-pub fn version(f: &impl Frames) -> u32 {
-    (f.ctrl_read32(W_IIDR) >> 16) & 0xF
+pub fn version(f: &Frames<impl Mmio, impl Mmio>) -> u32 {
+    (f.ctrl.read32(W_IIDR) >> 16) & 0xF
 }
 
 /// The largest `WOR` the version holds.
@@ -70,22 +71,22 @@ pub fn wor_for_ms(timeout_ms: u32, cntfrq: u64, version: u32) -> (u64, u32) {
 }
 
 /// Arm: stop, load `WOR` (which refreshes), refresh, enable.
-pub fn arm(f: &impl Frames, wor: u64, version: u32) {
-    f.ctrl_write32(WCS, 0);
-    f.ctrl_write32(WOR, wor as u32);
+pub fn arm(f: &Frames<impl Mmio, impl Mmio>, wor: u64, version: u32) {
+    f.ctrl.write32(WCS, 0);
+    f.ctrl.write32(WOR, wor as u32);
     if version != 0 {
-        f.ctrl_write32(WOR + 4, (wor >> 32) as u32);
+        f.ctrl.write32(WOR + 4, (wor >> 32) as u32);
     }
-    f.refresh_write32(WRR, 0);
-    f.ctrl_write32(WCS, WCS_EN);
+    f.refresh.write32(WRR, 0);
+    f.ctrl.write32(WCS, WCS_EN);
 }
 
 /// Refresh: the counter starts a new first stage.
-pub fn kick(f: &impl Frames) {
-    f.refresh_write32(WRR, 0);
+pub fn kick(f: &Frames<impl Mmio, impl Mmio>) {
+    f.refresh.write32(WRR, 0);
 }
 
 /// Stop the counter.
-pub fn disarm(f: &impl Frames) {
-    f.ctrl_write32(WCS, 0);
+pub fn disarm(f: &Frames<impl Mmio, impl Mmio>) {
+    f.ctrl.write32(WCS, 0);
 }

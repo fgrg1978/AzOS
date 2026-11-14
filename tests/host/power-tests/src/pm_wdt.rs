@@ -58,8 +58,8 @@ impl Block {
     }
 }
 
-impl PmRegs for Block {
-    fn read32(&self, off: usize) -> u32 {
+impl Block {
+    fn rd(&self, off: usize) -> u32 {
         match off {
             RSTC => self.rstc.get(),
             RSTS => self.rsts.get(),
@@ -67,7 +67,7 @@ impl PmRegs for Block {
             _ => panic!("read of {off:#x}"),
         }
     }
-    fn write32(&self, off: usize, val: u32) {
+    fn wr(&self, off: usize, val: u32) {
         if val & 0xff00_0000 != PASSWORD {
             self.dropped.set(self.dropped.get() + 1);
             return;
@@ -81,6 +81,8 @@ impl PmRegs for Block {
         }
     }
 }
+
+azos_drvkit::model32!(Block);
 
 #[test]
 fn the_partition_is_spread_over_the_even_bits() {

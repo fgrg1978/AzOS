@@ -29,6 +29,8 @@ pw-levels-canary = []
 pm-partition-canary = []
 
 [dependencies]
+# The PM block's registers (pm_wdt) are reached through the driver kit.
+azos_drvkit = { path = "../../../crates/drivers/kit", features = ["fake"] }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_power = { path = "../../../userspace/lib/power" }

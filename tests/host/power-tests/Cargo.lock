@@ -33,6 +33,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_drvkit"
+version = "0.1.0"
+
+[[package]]
 name = "azos_dtb"
 version = "0.1.0"
 dependencies = [
@@ -86,6 +90,7 @@ version = "0.1.0"
 dependencies = [
  "azos_decision",
  "azos_devif",
+ "azos_drvkit",
  "azos_energy",
  "azos_idl",
  "azos_limits",

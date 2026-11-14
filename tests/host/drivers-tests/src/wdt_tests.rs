@@ -8,6 +8,8 @@
 
 use std::cell::{Cell, RefCell};
 
+use azos_drvkit::{Mmio, Width};
+
 use crate::wdt_sbsa as g;
 use crate::wdt_sp5100 as t;
 
@@ -56,7 +58,7 @@ impl Gwdt {
     }
 }
 
-impl g::Frames for Gwdt {
+impl Gwdt {
     fn ctrl_read32(&self, off: usize) -> u32 {
         match off {
             g::W_IIDR => self.version << 16 | 0x43B,
@@ -94,6 +96,32 @@ impl g::Frames for Gwdt {
     }
 }
 
+/// One of the counter's two frames, as the driver maps it.
+struct Frame<'a> {
+    w: &'a Gwdt,
+    refresh: bool,
+}
+
+impl Mmio for Frame<'_> {
+    fn load(&self, off: usize, w: Width) -> u64 {
+        assert!(w == Width::W32 && !self.refresh, "{w:?} read of {off:#x}, refresh frame {}", self.refresh);
+        self.w.ctrl_read32(off) as u64
+    }
+    fn store(&self, off: usize, w: Width, v: u64) {
+        assert_eq!(w, Width::W32, "write of {off:#x}");
+        if self.refresh { self.w.refresh_write32(off, v as u32) } else { self.w.ctrl_write32(off, v as u32) }
+    }
+    fn base(&self) -> usize {
+        0
+    }
+}
+
+impl Gwdt {
+    fn frames(&self) -> g::Frames<Frame<'_>, Frame<'_>> {
+        g::Frames { ctrl: Frame { w: self, refresh: false }, refresh: Frame { w: self, refresh: true } }
+    }
+}
+
 /// `WOR` is half the timeout at the live counter rate; the armed timeout is
 /// what that `WOR` gives, clamped to the version's register.
 #[test]
@@ -104,7 +132,7 @@ fn sbsa_wor_is_half_the_timeout_at_the_counter_rate() {
     let (wor, armed) = g::wor_for_ms(60_000, 1_000_000_000, 0);
     assert_eq!((wor, armed), (u32::MAX as u64, 8_589));
     assert_eq!(g::wor_for_ms(0, 1_000_000, 0).0, 1, "never a zero offset");
-    assert_eq!(g::version(&Gwdt::new(1)), 1);
+    assert_eq!(g::version(&Gwdt::new(1).frames()), 1);
 }
 
 /// Arm writes the 48-bit offset low word first, refreshes, then enables;
@@ -112,15 +140,15 @@ fn sbsa_wor_is_half_the_timeout_at_the_counter_rate() {
 #[test]
 fn sbsa_arm_and_disarm_writes() {
     let w = Gwdt::new(1);
-    g::arm(&w, 0x1_2345_6789, 1);
+    g::arm(&w.frames(), 0x1_2345_6789, 1);
     assert_eq!(*w.writes.borrow(), vec![
         ('c', g::WCS, 0), ('c', g::WOR, 0x2345_6789), ('c', g::WOR + 4, 1), ('r', g::WRR, 0), ('c', g::WCS, g::WCS_EN),
     ]);
     assert_eq!(w.wor.get(), 0x1_2345_6789);
     let w0 = Gwdt::new(0);
-    g::arm(&w0, 0x1_2345_6789, 0);
+    g::arm(&w0.frames(), 0x1_2345_6789, 0);
     assert!(!w0.writes.borrow().iter().any(|&(f, o, _)| f == 'c' && o == g::WOR + 4), "version 0 has no high word");
-    g::disarm(&w0);
+    g::disarm(&w0.frames());
     assert!(!w0.en.get());
 }
 
@@ -133,10 +161,10 @@ fn sbsa_a_fed_watchdog_holds_and_a_starved_one_resets() {
     let w = Gwdt::new(0);
     let (wor, armed) = g::wor_for_ms(1000, HZ, 0);
     assert_eq!(armed, 1000);
-    g::arm(&w, wor, 0);
+    g::arm(&w.frames(), wor, 0);
     for _ in 0..25 {
         w.run(HZ * 4 / 10);
-        g::kick(&w);
+        g::kick(&w.frames());
     }
     assert_eq!(w.reset_at.get(), None, "a fed watchdog reset the machine");
     let last = w.now.get();
@@ -149,8 +177,8 @@ fn sbsa_a_fed_watchdog_holds_and_a_starved_one_resets() {
 #[test]
 fn sbsa_a_disarmed_watchdog_never_resets() {
     let w = Gwdt::new(0);
-    g::arm(&w, 100, 0);
-    g::disarm(&w);
+    g::arm(&w.frames(), 100, 0);
+    g::disarm(&w.frames());
     w.run(10_000);
     assert_eq!(w.reset_at.get(), None);
 }
@@ -188,11 +216,11 @@ impl Fch {
     }
 }
 
-impl t::Pm for Fch {
-    fn read8(&self, off: usize) -> u8 {
+impl Fch {
+    fn pm_read8(&self, off: usize) -> u8 {
         self.pm.borrow()[off]
     }
-    fn write8(&self, off: usize, val: u8) {
+    fn pm_write8(&self, off: usize, val: u8) {
         let mut v = val;
         if off == t::PM_DECODEEN && self.tmren_locked {
             v &= !t::PM_DECODEEN_WDT_TMREN;
@@ -201,15 +229,15 @@ impl t::Pm for Fch {
     }
 }
 
-impl t::Regs for Fch {
-    fn read32(&self, off: usize) -> u32 {
+impl Fch {
+    fn wdt_read32(&self, off: usize) -> u32 {
         match off {
             t::CONTROL => self.control.get(),
             t::COUNT => self.count.get(),
             _ => 0,
         }
     }
-    fn write32(&self, off: usize, val: u32) {
+    fn wdt_write32(&self, off: usize, val: u32) {
         self.writes.borrow_mut().push((off, val));
         match off {
             t::CONTROL => {
@@ -221,6 +249,41 @@ impl t::Regs for Fch {
             t::COUNT => self.count.set(val),
             _ => {}
         }
+    }
+}
+
+/// The FCH's PM bytes (`pm`) or its watchdog window, as the driver maps them.
+struct FchWindow<'a> {
+    f: &'a Fch,
+    pm: bool,
+}
+
+impl Mmio for FchWindow<'_> {
+    fn load(&self, off: usize, w: Width) -> u64 {
+        match (self.pm, w) {
+            (true, Width::W8) => self.f.pm_read8(off) as u64,
+            (false, Width::W32) => self.f.wdt_read32(off) as u64,
+            _ => panic!("{w:?} read of {off:#x}, PM window {}", self.pm),
+        }
+    }
+    fn store(&self, off: usize, w: Width, v: u64) {
+        match (self.pm, w) {
+            (true, Width::W8) => self.f.pm_write8(off, v as u8),
+            (false, Width::W32) => self.f.wdt_write32(off, v as u32),
+            _ => panic!("{w:?} write of {off:#x}, PM window {}", self.pm),
+        }
+    }
+    fn base(&self) -> usize {
+        0
+    }
+}
+
+impl Fch {
+    fn pm_window(&self) -> FchWindow<'_> {
+        FchWindow { f: self, pm: true }
+    }
+    fn wdt(&self) -> FchWindow<'_> {
+        FchWindow { f: self, pm: false }
     }
 }
 
@@ -242,16 +305,16 @@ fn fch_only_the_zen_layout_is_driven() {
 #[test]
 fn fch_decode_and_setup() {
     let f = Fch::new(t::CTL_ACTION_POWEROFF | t::CTL_RUN | t::CTL_FIRED);
-    assert_eq!(t::enable_decode(&f), Ok(()));
+    assert_eq!(t::enable_decode(&f.pm_window()), Ok(()));
     assert_ne!(f.pm.borrow()[t::PM_DECODEEN] & t::PM_DECODEEN_WDT_TMREN, 0);
-    assert_eq!(t::setup(&f, &f), Ok(true), "the fired bit is reported");
+    assert_eq!(t::setup(&f.pm_window(), &f.wdt()), Ok(true), "the fired bit is reported");
     assert_eq!(f.pm.borrow()[t::PM_DECODEEN3], t::PM_DECODEEN3_SECOND_RES);
     assert_eq!(f.control.get() & (t::CTL_ACTION_POWEROFF | t::CTL_RUN), 0);
 
     let mut locked = Fch::new(0);
     locked.tmren_locked = true;
-    assert_eq!(t::enable_decode(&locked), Err(t::Refused::NoDecode));
-    assert_eq!(t::setup(&Fch::new(t::CTL_DISABLED), &Fch::new(t::CTL_DISABLED)), Err(t::Refused::Disabled));
+    assert_eq!(t::enable_decode(&locked.pm_window()), Err(t::Refused::NoDecode));
+    assert_eq!(t::setup(&Fch::new(t::CTL_DISABLED).pm_window(), &Fch::new(t::CTL_DISABLED).wdt()), Err(t::Refused::Disabled));
 }
 
 /// Whole seconds, at least 1, at most 65535.
@@ -269,11 +332,11 @@ fn fch_count_in_seconds() {
 #[test]
 fn fch_a_fed_watchdog_holds_and_a_starved_one_resets() {
     let f = Fch::new(0);
-    t::arm(&f, 3);
+    t::arm(&f.wdt(), 3);
     assert_eq!(*f.writes.borrow(), vec![(t::COUNT, 3), (t::CONTROL, t::CTL_RUN), (t::CONTROL, t::CTL_RUN | t::CTL_TRIGGER)]);
     for _ in 0..20 {
         f.second();
-        t::kick(&f);
+        t::kick(&f.wdt());
     }
     assert!(!f.reset.get(), "a fed watchdog reset the machine");
     let mut n = 0;
@@ -284,8 +347,8 @@ fn fch_a_fed_watchdog_holds_and_a_starved_one_resets() {
     assert_eq!(n, 3, "the reset comes at the armed count");
 
     let d = Fch::new(0);
-    t::arm(&d, 1);
-    t::disarm(&d);
+    t::arm(&d.wdt(), 1);
+    t::disarm(&d.wdt());
     for _ in 0..5 {
         d.second();
     }

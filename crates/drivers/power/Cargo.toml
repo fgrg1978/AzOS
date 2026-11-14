@@ -13,4 +13,5 @@ pm-partition-canary = []
 
 [dependencies]
 azos_decision = { workspace = true }
+azos_drvkit = { workspace = true }
 azos_sync = { workspace = true }

@@ -196,26 +196,17 @@ mod sbsa {
     pub(super) static CTRL: Window = Window::new();
     pub(super) static REFRESH: Window = Window::new();
 
-    struct Mmio { ctrl: usize, refresh: usize }
+    type Gwdt = g::Frames<azos_drvkit::Window, azos_drvkit::Window>;
 
-    impl g::Frames for Mmio {
-        fn ctrl_read32(&self, off: usize) -> u32 {
-            // SAFETY: `ctrl` is the control frame the bus mapped
-            // (`sbsa_attach`, at least `FRAME_BYTES`); `off` is a register in it.
-            unsafe { azos_arch_api::mmio::read32(self.ctrl + off) }
-        }
-        fn ctrl_write32(&self, off: usize, val: u32) {
-            // SAFETY: as for `ctrl_read32`.
-            unsafe { azos_arch_api::mmio::write32(self.ctrl + off, val) }
-        }
-        fn refresh_write32(&self, off: usize, val: u32) {
-            // SAFETY: `refresh` is the mapped refresh frame, as above.
-            unsafe { azos_arch_api::mmio::write32(self.refresh + off, val) }
-        }
+    fn at(ctrl: usize, refresh: usize) -> Gwdt {
+        // SAFETY: `ctrl` and `refresh` are the control and refresh frames the
+        // bus mapped (`sbsa_attach`, at least `FRAME_BYTES` each), and every
+        // register `wdt_sbsa` touches lies inside its frame.
+        unsafe { g::Frames { ctrl: azos_drvkit::Window::new(ctrl), refresh: azos_drvkit::Window::new(refresh) } }
     }
 
-    fn frames() -> Option<Mmio> {
-        Some(Mmio { ctrl: CTRL.base()?, refresh: REFRESH.base()? })
+    fn frames() -> Option<Gwdt> {
+        Some(at(CTRL.base()?, REFRESH.base()?))
     }
 
     /// The architecture version, read once at attach.
@@ -244,7 +235,7 @@ mod sbsa {
     pub(super) static FOUND: super::Found = super::Found { name: "sbsa-gwdt", arm, kick, disarm };
 
     pub(super) fn version_of(ctrl: usize, refresh: usize) -> u32 {
-        g::version(&Mmio { ctrl, refresh })
+        g::version(&at(ctrl, refresh))
     }
 }
 
@@ -273,50 +264,36 @@ mod sp5100 {
 
     pub(super) static WINDOW: Window = Window::new();
 
-    pub(super) struct Mmio(pub(super) usize);
-
-    impl t::Regs for Mmio {
-        fn read32(&self, off: usize) -> u32 {
-            // SAFETY: the watchdog window the kernel mapped (`sp5100_attach`,
-            // `WDT_BYTES`); `off` is one of its two registers.
-            unsafe { azos_arch_api::mmio::read32(self.0 + off) }
-        }
-        fn write32(&self, off: usize, val: u32) {
-            // SAFETY: as for `read32`.
-            unsafe { azos_arch_api::mmio::write32(self.0 + off, val) }
-        }
+    /// The watchdog's window: what `sp5100_attach` mapped (`WDT_BYTES`), which
+    /// holds the two registers `wdt_sp5100` touches.
+    pub(super) fn wdt(base: usize) -> azos_drvkit::Window {
+        // SAFETY: as the doc says.
+        unsafe { azos_drvkit::Window::new(base) }
     }
 
-    pub(super) struct PmMmio(pub(super) usize);
-
-    impl t::Pm for PmMmio {
-        fn read8(&self, off: usize) -> u8 {
-            // SAFETY: the FCH PM window the kernel mapped (`PM_BYTES`); `off`
-            // is one of its byte registers.
-            unsafe { azos_arch_api::mmio::read8(self.0 + off) }
-        }
-        fn write8(&self, off: usize, val: u8) {
-            // SAFETY: as for `read8`.
-            unsafe { azos_arch_api::mmio::write8(self.0 + off, val) }
-        }
+    /// The FCH PM window the kernel mapped (`PM_BYTES`), which holds the byte
+    /// registers `wdt_sp5100` touches.
+    pub(super) fn pm(base: usize) -> azos_drvkit::Window {
+        // SAFETY: as the doc says.
+        unsafe { azos_drvkit::Window::new(base) }
     }
 
     fn arm(ms: u32) -> u32 {
         let Some(b) = WINDOW.base() else { return 0 };
         let (s, armed) = t::seconds_for_ms(ms);
-        t::arm(&Mmio(b), s);
+        t::arm(&wdt(b), s);
         armed
     }
 
     fn kick() {
         if let Some(b) = WINDOW.base() {
-            t::kick(&Mmio(b));
+            t::kick(&wdt(b));
         }
     }
 
     fn disarm() {
         if let Some(b) = WINDOW.base() {
-            t::disarm(&Mmio(b));
+            t::disarm(&wdt(b));
         }
     }
 
@@ -328,7 +305,7 @@ mod sp5100 {
 /// map `wdt_sp5100::WDT_PHYS` and call [`sp5100_attach`].
 #[cfg(feature = "wdt-sp5100")]
 pub fn sp5100_decode(pm: usize) -> Result<(), crate::wdt_sp5100::Refused> {
-    crate::wdt_sp5100::enable_decode(&sp5100::PmMmio(pm))
+    crate::wdt_sp5100::enable_decode(&sp5100::pm(pm))
 }
 
 /// Set the FCH watchdog up (1 s resolution, reset action, stopped) and hand it
@@ -340,7 +317,7 @@ pub fn sp5100_attach(pm: usize, wdt: usize) -> Result<bool, crate::wdt_sp5100::R
     if wdt == 0 || found().is_some() {
         return Err(Refused::Busy);
     }
-    let fired = crate::wdt_sp5100::setup(&sp5100::PmMmio(pm), &sp5100::Mmio(wdt))?;
+    let fired = crate::wdt_sp5100::setup(&sp5100::pm(pm), &sp5100::wdt(wdt))?;
     sp5100::WINDOW.attach(wdt).map_err(|_| Refused::Busy)?;
     install(&sp5100::FOUND).map_err(|_| Refused::Busy)?;
     Ok(fired)
@@ -361,20 +338,13 @@ mod pm {
     pub(super) static WINDOW: Window = Window::new();
     static TICKS: AtomicU32 = AtomicU32::new(0);
 
-    /// The bound PM block's registers.
-    pub(super) struct Mmio(pub(super) usize);
-
-    impl pm::PmRegs for Mmio {
-        fn read32(&self, off: usize) -> u32 {
-            // SAFETY: `self.0` is the window the bus mapped for the node
-            // (`pm_attach`); `off` is one of the block's registers, inside
-            // `bcm2835_pm::MIN_WINDOW`, which the probe checked.
-            unsafe { azos_arch_api::mmio::read32(self.0 + off) }
-        }
-        fn write32(&self, off: usize, val: u32) {
-            // SAFETY: as for `read32`.
-            unsafe { azos_arch_api::mmio::write32(self.0 + off, val) }
-        }
+    /// The bound PM block's registers: the window the bus mapped for the node
+    /// (`pm_attach`), which holds `bcm2835_pm::MIN_WINDOW`, as the probe
+    /// checked.
+    pub(super) fn regs(base: usize) -> azos_drvkit::Window {
+        // SAFETY: as the doc says; every register the driver touches lies
+        // inside `MIN_WINDOW`.
+        unsafe { azos_drvkit::Window::new(base) }
     }
 
     /// Arm for `ms` (clamped to the 16 s the counter holds); the timeout armed.
@@ -383,7 +353,7 @@ mod pm {
         let ms = ms.min(pm::MAX_TIMEOUT_MS);
         let ticks = pm::ticks_for_ms(ms);
         TICKS.store(ticks, Ordering::Relaxed);
-        pm::arm(&Mmio(base), ticks);
+        pm::arm(&regs(base), ticks);
         ms
     }
 
@@ -391,14 +361,14 @@ mod pm {
     /// plain return.
     fn kick() {
         if let (Some(base), t @ 1..) = (WINDOW.base(), TICKS.load(Ordering::Relaxed)) {
-            pm::arm(&Mmio(base), t);
+            pm::arm(&regs(base), t);
         }
     }
 
     fn disarm() {
         if let Some(base) = WINDOW.base() {
             TICKS.store(0, Ordering::Relaxed);
-            pm::disarm(&Mmio(base));
+            pm::disarm(&regs(base));
         }
     }
 
@@ -433,7 +403,7 @@ pub fn pm_attach(base: usize) -> Result<(), azos_drv_base::window::Taken> {
 pub fn pm_reset(halt: bool) {
     use azos_drv_power::bcm2835_pm as p;
     let Some(base) = pm::WINDOW.base() else { return };
-    p::restart(&pm::Mmio(base), if halt { p::PARTITION_HALT } else { 0 });
+    p::restart(&pm::regs(base), if halt { p::PARTITION_HALT } else { 0 });
     let start = crate::timebase::now();
     let wait = crate::timebase::freq() / 1000;
     while crate::timebase::now().wrapping_sub(start) < wait {

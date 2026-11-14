@@ -19,10 +19,12 @@
 //! 20-bit `WDOG` value (16 s at most) and, with `RSTC.WRCFG` set to full
 //! reset, resets the SoC when it reaches 0.
 //!
-//! Pure: the registers are reached through [`PmRegs`], so tests/host/power-tests
+//! Pure: the registers are reached through `azos_drvkit::Mmio`, so tests/host/power-tests
 //! drives the sequences against a fake block. The kernel half (the window the
 //! hardware bus binds, the watchdog entry points, the reset handler) is
 //! `azos_drv_sys::wdt`.
+
+use azos_drvkit::Mmio;
 
 /// Reset control: the watchdog's reset configuration.
 pub const RSTC: usize = 0x1c;
@@ -51,12 +53,6 @@ pub const PARTITION_HALT: u8 = 63;
 pub const TICKS_PER_S: u32 = 1 << 16;
 /// The countdown of a reset asked for now: 10 ticks, about 150 us.
 pub const RESET_TICKS: u32 = 10;
-
-/// The block's register window.
-pub trait PmRegs {
-    fn read32(&self, off: usize) -> u32;
-    fn write32(&self, off: usize, val: u32);
-}
 
 /// The `RSTS` bits that name boot partition `p` (0..=63): its six bits spread
 /// over the even bit positions 0..=10.
@@ -89,21 +85,21 @@ pub const MAX_TIMEOUT_MS: u32 = (WDOG_TIME_MASK as u64 * 1000 / TICKS_PER_S as u
 
 /// Load the counter with `ticks` and arm a full reset on expiry. This is
 /// both the start and the kick: writing `WDOG` restarts the countdown.
-pub fn arm<R: PmRegs>(r: &R, ticks: u32) {
+pub fn arm<R: Mmio>(r: &R, ticks: u32) {
     r.write32(WDOG, PASSWORD | (ticks & WDOG_TIME_MASK));
     let cur = r.read32(RSTC);
     r.write32(RSTC, PASSWORD | (cur & RSTC_WRCFG_CLR) | RSTC_WRCFG_FULL_RESET);
 }
 
 /// Stop the watchdog.
-pub fn disarm<R: PmRegs>(r: &R) {
+pub fn disarm<R: Mmio>(r: &R) {
     r.write32(RSTC, PASSWORD | RSTC_RESET);
 }
 
 /// Reset the SoC into boot partition `partition` (0: a plain reboot,
 /// [`PARTITION_HALT`]: the firmware halts). The reset comes [`RESET_TICKS`]
 /// after the call; the caller waits for it.
-pub fn restart<R: PmRegs>(r: &R, partition: u8) {
+pub fn restart<R: Mmio>(r: &R, partition: u8) {
     #[cfg(not(feature = "pm-partition-canary"))]
     let bits = partition_bits(partition);
     // Canary: the partition number written as it is, not spread over the
@@ -116,6 +112,6 @@ pub fn restart<R: PmRegs>(r: &R, partition: u8) {
 }
 
 /// Is the watchdog armed (WRCFG = full reset)?
-pub fn armed<R: PmRegs>(r: &R) -> bool {
+pub fn armed<R: Mmio>(r: &R) -> bool {
     r.read32(RSTC) & !RSTC_WRCFG_CLR == RSTC_WRCFG_FULL_RESET
 }

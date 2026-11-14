@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The AMD FCH watchdog ("SP5100 TCO", Kconfig `WDT_SP5100_TCO`) of the Zen
-//! chipsets: the register logic, over windows the caller maps. `wdt.rs`
+//! chipsets: the register logic, over the two windows (`azos_drvkit::Mmio`)
+//! the caller maps: the PM bytes and the watchdog's registers. `wdt.rs`
 //! holds them and hands this module to the system watchdog.
 //!
 //! **Found by PCI, not assumed.** The FCH is the chipset behind the SMBus
@@ -28,6 +29,8 @@
 //!                bit 7 trigger (reload the count)
 //! 0x04  COUNT    the timeout, in seconds at the 1 s resolution
 //! ```
+
+use azos_drvkit::Mmio;
 
 /// The SMBus function that names the FCH, and its first `efch_mmio` revision.
 pub const VENDOR_AMD: u16 = 0x1022;
@@ -59,18 +62,6 @@ pub const CTL_TRIGGER: u32 = 1 << 7;
 /// The longest count the register holds, s.
 pub const MAX_SECONDS: u32 = 0xFFFF;
 
-/// The FCH PM byte registers.
-pub trait Pm {
-    fn read8(&self, off: usize) -> u8;
-    fn write8(&self, off: usize, val: u8);
-}
-
-/// The watchdog's two registers.
-pub trait Regs {
-    fn read32(&self, off: usize) -> u32;
-    fn write32(&self, off: usize, val: u32);
-}
-
 /// Is the SMBus function `vendor:device` at `revision` an FCH this driver
 /// knows the layout of?
 pub const fn is_efch_mmio(vendor: u16, device: u16, revision: u8) -> bool {
@@ -93,7 +84,7 @@ pub enum Refused {
 /// Turn on the decode of the watchdog's window (Linux
 /// `sp5100_tco_setupdevice_mmio`): set `WDT_TMREN` if it is clear and read it
 /// back. `Ok` means [`WDT_PHYS`] may now be mapped.
-pub fn enable_decode(pm: &impl Pm) -> Result<(), Refused> {
+pub fn enable_decode(pm: &impl Mmio) -> Result<(), Refused> {
     let v = pm.read8(PM_DECODEEN);
     if v & PM_DECODEEN_WDT_TMREN == 0 {
         pm.write8(PM_DECODEEN, v | PM_DECODEEN_WDT_TMREN);
@@ -107,7 +98,7 @@ pub fn enable_decode(pm: &impl Pm) -> Result<(), Refused> {
 /// Enable the watchdog at the 1 s resolution, make its action a reset, and
 /// leave it stopped (Linux `tco_timer_enable_mmio` + `sp5100_tco_timer_init`).
 /// `Ok(fired)`: whether the last reset was the watchdog's.
-pub fn setup(pm: &impl Pm, w: &impl Regs) -> Result<bool, Refused> {
+pub fn setup(pm: &impl Mmio, w: &impl Mmio) -> Result<bool, Refused> {
     let v = pm.read8(PM_DECODEEN3);
     pm.write8(PM_DECODEEN3, (v & !PM_DECODEEN3_WDT_DISABLE) | PM_DECODEEN3_SECOND_RES);
     let c = w.read32(CONTROL);
@@ -128,7 +119,7 @@ pub const fn seconds_for_ms(timeout_ms: u32) -> (u32, u32) {
 
 /// Arm: load the count, run, then trigger in a separate write (Linux
 /// `tco_timer_start`: "This must be a distinct write").
-pub fn arm(w: &impl Regs, seconds: u32) {
+pub fn arm(w: &impl Mmio, seconds: u32) {
     w.write32(COUNT, seconds);
     let c = w.read32(CONTROL) | CTL_RUN;
     w.write32(CONTROL, c);
@@ -136,11 +127,11 @@ pub fn arm(w: &impl Regs, seconds: u32) {
 }
 
 /// Reload the count.
-pub fn kick(w: &impl Regs) {
+pub fn kick(w: &impl Mmio) {
     w.write32(CONTROL, w.read32(CONTROL) | CTL_TRIGGER);
 }
 
 /// Stop the count.
-pub fn disarm(w: &impl Regs) {
+pub fn disarm(w: &impl Mmio) {
     w.write32(CONTROL, w.read32(CONTROL) & !CTL_RUN);
 }
