@@ -28,7 +28,7 @@
 //! has played when the periods that came back, not cancelled, are all `n`.
 
 use crate::beep::{self, Plan, Tone};
-use crate::{fail, put};
+use crate::{fail, put, Role};
 use azos_abi::cap::CapPerms;
 use azos_abi::syscall_nr::{SHM_CREATE_KIND_SHIFT, SHM_KIND_ANON, SHM_KIND_CONTIG};
 use azos_devif::sound::{
@@ -308,7 +308,7 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
     if code == 0 {
         let mut l = crate::Line { b: [0; 256], n: 0 };
         let _ = beep::write_report(&mut l, played, wanted, frames, info.rate_hz, geo.frame_bytes / 2, status.xruns.max(xruns));
-        let _ = put(1, &l.b[..l.n]);
+        let _ = put(Role::Out, &l.b[..l.n]);
     }
     code
 }

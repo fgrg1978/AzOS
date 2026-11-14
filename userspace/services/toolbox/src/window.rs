@@ -23,7 +23,7 @@
 //! are unbadged `WRITE` grants on a task-hosted endpoint, so the tool finds the
 //! compositor's by asking each: the one that answers `status` is it.
 
-use super::{fail, put, put_num};
+use super::{fail, put, put_num, Role};
 use azos_compositor::{CompositorCall, CompositorClient, Shape, WindowBuffer, WindowRing, CONTROL_BYTES};
 use azos_devif::display::Rect;
 use azos_libsys as sys;
@@ -59,16 +59,16 @@ fn connect() -> Option<Client> {
     })
 }
 
-fn text(fd: u64, parts: &[&[u8]]) {
+fn text(to: Role, parts: &[&[u8]]) {
     for p in parts {
-        let _ = put(fd, p);
+        let _ = put(to, p);
     }
 }
 
 fn refused(op: &[u8], code: u32) -> i32 {
-    text(2, &[b"window: ", op, b" refused (outcome "]);
-    put_num(2, code as u64);
-    text(2, &[b")\n"]);
+    text(Role::Log, &[b"window: ", op, b" refused (outcome "]);
+    put_num(Role::Log, code as u64);
+    text(Role::Log, &[b")\n"]);
     1
 }
 
@@ -165,13 +165,13 @@ fn show(c: &mut Client) -> i32 {
         fail(b"window", b"the compositor lent no right to take the window down");
         return 1;
     };
-    text(1, &[b"window: attached "]);
-    put_num(1, attached.window as u64);
-    text(1, &[b" ("]);
-    put_num(1, shape.width as u64);
-    text(1, &[b"x"]);
-    put_num(1, shape.height as u64);
-    text(1, &[b")\n"]);
+    text(Role::Out, &[b"window: attached "]);
+    put_num(Role::Out, attached.window as u64);
+    text(Role::Out, &[b" ("]);
+    put_num(Role::Out, shape.width as u64);
+    text(Role::Out, &[b"x"]);
+    put_num(Role::Out, shape.height as u64);
+    text(Role::Out, &[b")\n"]);
     let whole = Rect::full(shape.width, shape.height);
     let mut posted = 0u64;
     for f in 0..frames {
@@ -183,9 +183,9 @@ fn show(c: &mut Client) -> i32 {
         if ring.post(whole) {
             posted += 1;
         }
-        text(1, &[b"window: frame "]);
-        put_num(1, f + 1);
-        text(1, &[b" drawn\n"]);
+        text(Role::Out, &[b"window: frame "]);
+        put_num(Role::Out, f + 1);
+        text(Role::Out, &[b" drawn\n"]);
         if sys::time::sleep_until(sys::vdso_now_ns() + FRAME_MS * 1_000_000).is_err() {
             break;
         }
@@ -195,13 +195,13 @@ fn show(c: &mut Client) -> i32 {
     // Through the window's own right: the plain one cannot take it down.
     let mut w = CompositorClient::new(Ep(right.raw()));
     let detached = matches!(w.detach(), Ok(o) if o.is_ok());
-    text(1, &[b"window: ", if detached { b"detached" } else { b"not detached" }, b", "]);
-    put_num(1, posted);
-    text(1, &[b" damage posts\n"]);
+    text(Role::Out, &[b"window: ", if detached { b"detached" } else { b"not detached" }, b", "]);
+    put_num(Role::Out, posted);
+    text(Role::Out, &[b" damage posts\n"]);
     if let Some(s) = status {
-        text(1, &[b"window: compositor presented "]);
-        put_num(1, s.presents);
-        text(1, &[b" frames\n"]);
+        text(Role::Out, &[b"window: compositor presented "]);
+        put_num(Role::Out, s.presents);
+        text(Role::Out, &[b" frames\n"]);
     }
     if detached { 0 } else { 1 }
 }
@@ -215,15 +215,15 @@ fn status(c: &mut Client) -> i32 {
         Ok(o) if !o.is_ok() => return refused(b"status", o.code),
         Ok(o) => o.value,
     };
-    text(1, &[b"windows "]);
-    put_num(1, s.windows as u64);
-    text(1, &[b" chords "]);
-    put_num(1, s.chords as u64);
-    text(1, &[b" presents "]);
-    put_num(1, s.presents);
-    text(1, &[b" rects "]);
-    put_num(1, s.rects);
-    text(1, &[b"\n"]);
+    text(Role::Out, &[b"windows "]);
+    put_num(Role::Out, s.windows as u64);
+    text(Role::Out, &[b" chords "]);
+    put_num(Role::Out, s.chords as u64);
+    text(Role::Out, &[b" presents "]);
+    put_num(Role::Out, s.presents);
+    text(Role::Out, &[b" rects "]);
+    put_num(Role::Out, s.rects);
+    text(Role::Out, &[b"\n"]);
     0
 }
 

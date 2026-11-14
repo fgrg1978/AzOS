@@ -39,31 +39,31 @@ fn run() -> i32 {
         match valued(c.status()) {
             Ok(w) => {
                 let (active, good, boots, bad) = sys::families::ota_status_unpack(w);
-                put(1, b"ota: active ");
-                put(1, slot(active));
-                put(1, b" last-good ");
-                put(1, slot(good));
-                put(1, b" boots ");
-                put_num(1, false, boots as u64);
-                put(1, b" bad-mask ");
-                put_num(1, false, bad as u64);
-                put(1, b"\n");
+                put(Role::Out, b"ota: active ");
+                put(Role::Out, slot(active));
+                put(Role::Out, b" last-good ");
+                put(Role::Out, slot(good));
+                put(Role::Out, b" boots ");
+                put_num(Role::Out, false, boots as u64);
+                put(Role::Out, b" bad-mask ");
+                put_num(Role::Out, false, bad as u64);
+                put(Role::Out, b"\n");
             }
             Err(code) => return refused(b"ota", name, code),
         }
     } else if name == b"switch" {
         match valued(c.switch()) {
             Ok(epoch) => {
-                put(1, b"ota: switched to the staged system set, epoch ");
-                put_num(1, false, epoch as u64);
-                put(1, b" (reboot to apply)\n");
+                put(Role::Out, b"ota: switched to the staged system set, epoch ");
+                put_num(Role::Out, false, epoch as u64);
+                put(Role::Out, b" (reboot to apply)\n");
             }
             Err(code) => return refused(b"ota", name, code),
         }
     } else {
         match valued(c.rollback()) {
-            Ok(1) => put(1, b"ota: already on the last good slot\n"),
-            Ok(_) => put(1, b"ota: rolled back (reboot to apply)\n"),
+            Ok(1) => put(Role::Out, b"ota: already on the last good slot\n"),
+            Ok(_) => put(Role::Out, b"ota: rolled back (reboot to apply)\n"),
             Err(code) => return refused(b"ota", name, code),
         }
     }

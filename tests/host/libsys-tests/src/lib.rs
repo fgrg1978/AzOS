@@ -678,6 +678,73 @@ mod spsc_bytes {
     }
 }
 
+/// Where the standard stream roles lead (`roles::read`, `roles::write`).
+#[cfg(test)]
+mod streams {
+    use super::libsys::{stream_of, Stream, STDERR, STDOUT};
+    use azos_abi::ushell::{Role, RoleEntry, STARTUP_ROLES};
+
+    #[test]
+    fn without_a_startup_block_out_and_log_are_the_console() {
+        assert_eq!(stream_of(None, Role::In), Stream::Unlent);
+        assert_eq!(stream_of(None, Role::Out), Stream::Console(STDOUT));
+        assert_eq!(stream_of(None, Role::Log), Stream::Console(STDERR));
+        assert_eq!(stream_of(None, Role::Grant(0)), Stream::Unlent);
+    }
+
+    /// A lent handle is what its role leads to; the console takes `Out` and
+    /// `Log` only where it was lent and no handle took the role; one handle
+    /// under two roles (`2>&1`) is the same for both.
+    #[test]
+    fn a_lent_handle_takes_its_role_and_the_console_takes_the_rest() {
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::In, 0x55);
+        roles[1] = RoleEntry::new(Role::Out, 0x77);
+        roles[2] = RoleEntry::new(Role::Log, 0x77);
+        roles[3] = RoleEntry::new(Role::Grant(2), 0x99);
+        roles[4] = RoleEntry::new(Role::Console, 0);
+        let r = Some(&roles);
+        assert_eq!(stream_of(r, Role::In), Stream::Handle(0x55));
+        assert_eq!(stream_of(r, Role::Out), Stream::Handle(0x77), "a lent Out is not the console");
+        assert_eq!(stream_of(r, Role::Log), Stream::Handle(0x77));
+        assert_eq!(stream_of(r, Role::Grant(2)), Stream::Handle(0x99));
+        assert_eq!(stream_of(r, Role::Grant(0)), Stream::Unlent);
+        // The console lent, nothing else: `Out` and `Log`; never `In` (the
+        // console has no read).
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::Console, 0);
+        let r = Some(&roles);
+        assert_eq!(
+            (stream_of(r, Role::In), stream_of(r, Role::Out), stream_of(r, Role::Log)),
+            (Stream::Unlent, Stream::Console(STDOUT), Stream::Console(STDERR))
+        );
+        // Nothing lent: the spawner withheld the console too.
+        let none = [RoleEntry::default(); STARTUP_ROLES];
+        for role in [Role::In, Role::Out, Role::Log, Role::Console] {
+            assert_eq!(stream_of(Some(&none), role), Stream::Unlent);
+        }
+    }
+
+    /// **A role is found by its word, wherever the kernel put it.** The
+    /// kernel lays the roles out in the lend list's order; a lookup that read
+    /// slot `n` for the role numbered `n` would hand a program the shell's
+    /// `Out` as its input whenever the list named `Out` first.
+    ///
+    /// **Canary.** `role-index-as-fd-canary`: `role_entry` reads the slot the
+    /// role's word indexes, and `Out` comes up unlent.
+    #[test]
+    fn the_streams_follow_the_roles_not_the_slots() {
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::Out, 0x20);
+        roles[1] = RoleEntry::new(Role::In, 0x10);
+        roles[7] = RoleEntry::new(Role::Log, 0x30);
+        let r = Some(&roles);
+        assert_eq!(stream_of(r, Role::In), Stream::Handle(0x10));
+        assert_eq!(stream_of(r, Role::Out), Stream::Handle(0x20));
+        assert_eq!(stream_of(r, Role::Log), Stream::Handle(0x30));
+    }
+}
+
 /// The process fd table `dup`/`dup2` live in, and the
 /// startup-block string helpers.
 #[cfg(test)]

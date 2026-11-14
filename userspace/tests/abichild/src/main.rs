@@ -285,7 +285,7 @@ fn read_into_code() -> ! {
     let code = store_code as fn() as usize;
     let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     let code_buf = unsafe { core::slice::from_raw_parts_mut(code as *mut u8, 1) };
-    let r = if f >= 0 { sys::read(f as u64, code_buf) } else { -1 };
+    let r = if f >= 0 { sys::file_read_typed(f as u32, code_buf) } else { -1 };
     sys::exit(if f >= 0 && r < 0 { 0 } else { 1 })
 }
 

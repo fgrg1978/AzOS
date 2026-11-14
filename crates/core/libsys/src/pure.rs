@@ -101,6 +101,52 @@ pub fn below_root(path: &[u8]) -> &[u8] {
 // into it too, so its layout is shared by both sides). `lib.rs` re-exports it,
 // so every `azos_libsys::SpscRing` path resolves.
 
+// ── The standard streams, by role ───────────────────────
+
+/// The console's output stream, as its `WRITE` op takes it.
+pub const STDOUT: u64 = 1;
+/// The console's diagnostic stream.
+pub const STDERR: u64 = 2;
+
+/// Where a role the spawner lent leads, for reading and writing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    /// Nothing was lent as the role: no read, no write.
+    Unlent,
+    /// The console, as the stream the console handle's `WRITE` op takes
+    /// (`STDOUT` or `STDERR`). The console has no read.
+    Console(u64),
+    /// A handle in this process's table (a `Cap<File>`) or a pipe token.
+    Handle(u32),
+}
+
+/// What `role` leads to, given the roles of the process's startup block, or
+/// `None` without one. `Out` and `Log` are the console when the console was
+/// lent (always, without a block) and no handle took the role; `In` is never
+/// the console. Two roles naming one handle (`2>&1`) lead to the same one.
+pub fn stream_of(
+    roles: Option<&[azos_abi::ushell::RoleEntry; azos_abi::ushell::STARTUP_ROLES]>,
+    role: azos_abi::ushell::Role,
+) -> Stream {
+    use azos_abi::ushell::{role_entry, Role};
+    let console_stream = match role {
+        Role::Out => Some(STDOUT),
+        Role::Log => Some(STDERR),
+        _ => None,
+    };
+    let Some(roles) = roles else {
+        return console_stream.map_or(Stream::Unlent, Stream::Console);
+    };
+    match role_entry(roles, role) {
+        Some(e) if e.handle != 0 => Stream::Handle(e.handle),
+        Some(_) => Stream::Unlent,
+        None => match console_stream {
+            Some(s) if role_entry(roles, Role::Console).is_some() => Stream::Console(s),
+            _ => Stream::Unlent,
+        },
+    }
+}
+
 // ── The process fd table ────────────────────────────────
 
 /// Small fds a process has: 0..=7, the ones a `SYS_SPAWN_EX` move list names.

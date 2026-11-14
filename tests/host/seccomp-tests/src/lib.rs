@@ -1057,6 +1057,7 @@ mod image_profiles {
         ("pi", include_str!("../../../../crates/core/libsys/src/pi.rs")),
         ("port", include_str!("../../../../crates/core/libsys/src/port.rs")),
         ("ring", include_str!("../../../../crates/core/libsys/src/ring.rs")),
+        ("roles", include_str!("../../../../crates/core/libsys/src/roles.rs")),
         ("sched", include_str!("../../../../crates/core/libsys/src/sched.rs")),
         ("thread", include_str!("../../../../crates/core/libsys/src/thread.rs")),
         ("time", include_str!("../../../../crates/core/libsys/src/time.rs")),
@@ -1064,7 +1065,7 @@ mod image_profiles {
     /// The module prefixes a program calls typed functions under: the ones
     /// above, and the families still to come. A call under one of these whose
     /// function libsys does not define fails the derivation.
-    const TYPED_MODULES: &[&str] = &["caps", "device", "domain", "ipc", "mem", "pi", "port", "ring", "sched", "thread", "time", "fs", "net"];
+    const TYPED_MODULES: &[&str] = &["caps", "device", "domain", "ipc", "mem", "pi", "port", "ring", "roles", "sched", "thread", "time", "fs", "net"];
     /// Module paths a program may name in a `use sys::..` list: the typed
     /// modules (for their types) and the re-exported ABI modules.
     fn is_libsys_module(id: &str) -> bool {
@@ -3020,6 +3021,27 @@ mod image_profiles {
         for nr in [SYS_THREAD_CREATE, SYS_SLEEP_UNTIL] {
             assert!(azos_linux_rt::RUNTIME_NATIVE.contains(&(nr as u16)), "{nr}");
         }
+    }
+
+    /// **A program that writes only through its roles reaches what a lent
+    /// role leads to.** `roles::write_all` writes the console, a file or a
+    /// pipe: the derivation follows it into `roles.rs`, so an image whose
+    /// only output is a role keeps the console's lookup and write and a
+    /// file's write, and `wc < f` keeps the file read. A tool whose `Out` the
+    /// shell lent as a file is otherwise refused its first write at boot.
+    ///
+    /// **Canary.** Drop `"roles"` from `LIBSYS_MODULES`: the role calls are
+    /// unknown and the derivation panics.
+    #[test]
+    fn a_role_write_reaches_the_console_and_a_file() {
+        let o = op_names();
+        let (nrs, ops) = derive_both("FLIGHT.ELF");
+        assert!(nrs.contains(&(azos_abi::syscall_nr::SYS_CAP_INFO as u16)), "the console's lookup");
+        for op in ["LOG_CONSOLE_WRITE", "NODE_WRITE"] {
+            assert!(ops.contains(&o[op]), "FLIGHT.ELF writes only through roles and misses {op}");
+        }
+        let (_, ops) = derive_both("TOOLBOX.ELF");
+        assert!(ops.contains(&o["NODE_READ"]), "a tool reading In misses NODE_READ");
     }
 
     /// **The runtime's own calls are listed.** A Linux image hosted by the

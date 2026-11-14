@@ -3,7 +3,7 @@
 //! `azos_coreutils::host::Host` on libsys: files and directories beneath the
 //! row's root `Cap<Dir>` (a path is made absolute against the working
 //! directory by the tool, then named below the root here), standard input and
-//! output through the small fds the shell moved to this task.
+//! output through the roles the shell lent this task (`In`, `Out`, `Log`).
 
 use azos_abi::syscall_nr::STATFS_BYTES;
 use azos_coreutils::host::{Entry, Error, FsInfo, FsKind, Host, Kind, Open, Stat, NAME_MAX};
@@ -12,6 +12,7 @@ use azos_libsys as sys;
 use sys::call_error::{FsError, IoError};
 use sys::targets::{Dir, File};
 use azos_abi::cap::CapError;
+use sys::roles::Role;
 use sys::{Cap, CapRef};
 
 // The tools' name buffer is the record the kernel writes.
@@ -55,15 +56,6 @@ fn file_err(e: IoError) -> Error {
     }
 }
 
-/// A negative answer of a standard-stream op.
-fn io_err(rc: isize) -> Error {
-    match rc {
-        sys::E_INTR => Error::Interrupted,
-        sys::E_PIPE => Error::Closed,
-        _ => Error::Io,
-    }
-}
-
 /// `path` (absolute, no NUL) as the NUL-terminated name beneath the root.
 fn below<'a>(path: &[u8], buf: &'a mut [u8; PATH_MAX + 2]) -> &'a [u8] {
     let rel = sys::below_root(path);
@@ -88,19 +80,8 @@ impl Native {
     /// Write out what standard output holds.
     pub fn flush(&mut self) -> Result<(), Error> {
         let n = core::mem::take(&mut self.n);
-        write_all(1, &self.out[..n])
+        sys::roles::write_all(Role::Out, &self.out[..n]).map_err(file_err)
     }
-}
-
-fn write_all(fd: u64, mut b: &[u8]) -> Result<(), Error> {
-    while !b.is_empty() {
-        let r = sys::write(fd, b);
-        if r <= 0 {
-            return Err(io_err(r));
-        }
-        b = &b[r as usize..];
-    }
-    Ok(())
 }
 
 impl Host for Native {
@@ -125,11 +106,10 @@ impl Host for Native {
     }
 
     fn stdin(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        match sys::read(0, buf) {
+        match sys::roles::read(Role::In, buf) {
             // The console has no read: a tool started on it sees an empty input.
-            sys::E_BADF => Ok(0),
-            r if r < 0 => Err(io_err(r)),
-            r => Ok(r as usize),
+            Err(IoError::BadHandle) => Ok(0),
+            r => r.map_err(file_err),
         }
     }
 
@@ -138,7 +118,7 @@ impl Host for Native {
             self.flush()?;
         }
         if bytes.len() > self.out.len() {
-            return write_all(1, bytes);
+            return sys::roles::write_all(Role::Out, bytes).map_err(file_err);
         }
         self.out[self.n..self.n + bytes.len()].copy_from_slice(bytes);
         self.n += bytes.len();
@@ -148,7 +128,7 @@ impl Host for Native {
     fn err(&mut self, bytes: &[u8]) {
         // What was printed before the message comes before it.
         let _ = self.flush();
-        let _ = write_all(2, bytes);
+        let _ = sys::roles::write_all(Role::Log, bytes);
     }
 
     fn stat(&mut self, path: &[u8]) -> Result<Stat, Error> {

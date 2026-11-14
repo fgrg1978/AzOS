@@ -447,7 +447,7 @@ impl Shell for AzosAbi {
     }
 
     fn file_release(&self, fd: u64) {
-        let _ = sys::close(fd);
+        let _ = sys::close_typed(fd as u32);
     }
 
     fn tmp_setup(&self) -> Result<(), i64> {

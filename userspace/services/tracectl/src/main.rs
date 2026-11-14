@@ -47,21 +47,15 @@ mod profile;
 
 use azos_libsys as sys;
 use sys::targets::{Dir, File};
+use sys::roles::Role;
 use sys::{Cap, CapRef};
 use azos_rings::region::trace::{Pop, TraceConsumer, TraceGeometry, TraceRecord};
 use azos_abi::trace::*;
 
 // ── Output ──────────────────────────────────────────────────────────────────
 
-fn put(fd: u64, b: &[u8]) {
-    let mut done = 0usize;
-    while done < b.len() {
-        let r = sys::write(fd, &b[done..]);
-        if r <= 0 {
-            return;
-        }
-        done += r as usize;
-    }
+fn put(to: Role, b: &[u8]) {
+    let _ = sys::roles::write_all(to, b);
 }
 
 /// A line buffer flushed to the console or to a `Cap<File>`.
@@ -86,7 +80,7 @@ impl Out {
                     done += r;
                 }
             }
-            None => put(1, &self.buf[..self.len]),
+            None => put(Role::Out, &self.buf[..self.len]),
         }
         self.len = 0;
     }
@@ -169,9 +163,9 @@ fn fmt_dec(mut v: u64, d: &mut [u8; 20]) -> usize {
 }
 
 fn err(msg: &[u8]) {
-    put(2, b"tracectl: ");
-    put(2, msg);
-    put(2, b"\n");
+    put(Role::Log, b"tracectl: ");
+    put(Role::Log, msg);
+    put(Role::Log, b"\n");
 }
 
 /// A file written whole: made when missing, cut to zero.
@@ -207,7 +201,7 @@ fn err_rc(what: &[u8], r: isize) -> i32 {
         o.s(b"\n");
     }
     let n = o.len;
-    put(2, &o.buf[..n]);
+    put(Role::Log, &o.buf[..n]);
     1
 }
 
@@ -253,7 +247,7 @@ fn parse_classes(a: &[u8]) -> Option<u32> {
 
 fn usage() -> i32 {
     put(
-        2,
+        Role::Log,
         b"usage: tracectl info | start [CLASSES] | stop |\n       \
           stream [-n N] [-t MS] [-c CLASSES] [-p MS] [-m N] [-q] [-o FILE] |\n       \
           profile [-t MS] [-p MS] [-k KERNEL_ELF] [-u USER_ELF] [-o FOLDED] [-j PERFETTO]\n\

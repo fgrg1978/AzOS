@@ -90,19 +90,12 @@ impl Opener for Files {
 struct Out {
     b: [u8; 256],
     n: usize,
-    fd: u64,
+    to: sys::roles::Role,
 }
 
 impl Out {
     fn flush(&mut self) {
-        let mut done = 0;
-        while done < self.n {
-            let r = sys::write(self.fd, &self.b[done..self.n]);
-            if r <= 0 {
-                break;
-            }
-            done += r as usize;
-        }
+        let _ = sys::roles::write_all(self.to, &self.b[..self.n]);
         self.n = 0;
     }
 }
@@ -134,8 +127,8 @@ fn find_endpoint() -> Option<u32> {
 
 fn run() -> i32 {
     use core::fmt::Write;
-    let mut out = Out { b: [0; 256], n: 0, fd: 1 };
-    let mut err = Out { b: [0; 256], n: 0, fd: 2 };
+    let mut out = Out { b: [0; 256], n: 0, to: sys::roles::Role::Out };
+    let mut err = Out { b: [0; 256], n: 0, to: sys::roles::Role::Log };
     let mut args: [&[u8]; 4] = [b""; 4];
     let argc = sys::argc().saturating_sub(1).min(args.len());
     for (i, a) in args.iter_mut().enumerate().take(argc) {

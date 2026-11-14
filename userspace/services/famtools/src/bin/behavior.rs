@@ -33,14 +33,14 @@ fn run() -> i32 {
     match name {
         b"status" => match valued(c.status()) {
             Ok(mask) => {
-                put(1, b"behavior: enabled layers");
+                put(Role::Out, b"behavior: enabled layers");
                 for l in 0..sys::families::BEHAVIOR_LAYERS {
                     if mask & (1 << l) != 0 {
-                        put(1, b" L");
-                        put_num(1, false, l);
+                        put(Role::Out, b" L");
+                        put_num(Role::Out, false, l);
                     }
                 }
-                put(1, b"\n");
+                put(Role::Out, b"\n");
             }
             Err(code) => return refused(b"behavior", name, code),
         },
@@ -49,9 +49,9 @@ fn run() -> i32 {
             if let Err(code) = r {
                 return refused(b"behavior", name, code);
             }
-            put(1, b"behavior: L");
-            put_num(1, false, layer as u64);
-            put(1, if name == b"enable" { b" enabled\n" } else { b" disabled\n" });
+            put(Role::Out, b"behavior: L");
+            put_num(Role::Out, false, layer as u64);
+            put(Role::Out, if name == b"enable" { b" enabled\n" } else { b" disabled\n" });
         }
     }
     0

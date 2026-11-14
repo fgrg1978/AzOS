@@ -916,16 +916,6 @@ fn slots_pop_blocked<const W: usize>(r: &SpscSlots<W>, out: &mut [u64; W], stats
 }
 
 // ---------------------------------------------------------------------------
-// Well-known file descriptors
-// ---------------------------------------------------------------------------
-/// Standard input file descriptor.
-pub const STDIN: u64 = 0;
-/// Standard output file descriptor.
-pub const STDOUT: u64 = 1;
-/// Standard error file descriptor.
-pub const STDERR: u64 = 2;
-
-// ---------------------------------------------------------------------------
 // Error codes returned by the kernel
 // ---------------------------------------------------------------------------
 //
@@ -2693,6 +2683,12 @@ pub fn fd_get(fd: u64) -> FdEntry {
 /// adopted into its token), `None` without one.
 pub(crate) fn startup_role(role: Role) -> Option<RoleEntry> {
     proc_state().startup?.role(role)
+}
+
+/// The roles of the startup block (pipe regions already adopted into their
+/// tokens), `None` without a block.
+pub(crate) fn startup_roles() -> Option<&'static [RoleEntry; azos_abi::ushell::STARTUP_ROLES]> {
+    proc_state().startup.as_ref().map(|b| &b.roles)
 }
 
 /// Start the image at `path` (`SYS_SPAWN_EX`). `req`: arguments,

@@ -9,19 +9,13 @@
 #![allow(dead_code)]
 
 use azos_libsys as sys;
+pub use sys::roles::Role;
 
-pub fn put(fd: u64, b: &[u8]) {
-    let mut done = 0usize;
-    while done < b.len() {
-        let r = sys::write(fd, &b[done..]);
-        if r <= 0 {
-            return;
-        }
-        done += r as usize;
-    }
+pub fn put(to: Role, b: &[u8]) {
+    let _ = sys::roles::write_all(to, b);
 }
 
-pub fn put_num(fd: u64, neg: bool, mut v: u64) {
+pub fn put_num(to: Role, neg: bool, mut v: u64) {
     let mut d = [0u8; 21];
     let mut i = d.len();
     loop {
@@ -36,7 +30,7 @@ pub fn put_num(fd: u64, neg: bool, mut v: u64) {
         i -= 1;
         d[i] = b'-';
     }
-    put(fd, &d[i..]);
+    put(to, &d[i..]);
 }
 
 pub fn parse(a: &[u8]) -> Option<u64> {
@@ -55,12 +49,12 @@ pub fn parse(a: &[u8]) -> Option<u64> {
 
 /// `<tool>: <what> refused: <errno>` on stderr; exit code 1.
 pub fn refused(tool: &[u8], what: &[u8], code: u32) -> i32 {
-    put(2, tool);
-    put(2, b": ");
-    put(2, what);
-    put(2, b" refused: ");
-    put_num(2, false, code as u64);
-    put(2, b"\n");
+    put(Role::Log, tool);
+    put(Role::Log, b": ");
+    put(Role::Log, what);
+    put(Role::Log, b" refused: ");
+    put_num(Role::Log, false, code as u64);
+    put(Role::Log, b"\n");
     1
 }
 
@@ -92,8 +86,8 @@ pub fn valued<T>(r: Result<sys::dev::Out<T>, sys::dev::IdlError>) -> Result<T, u
 
 /// The usage line on stderr; exit code 2.
 pub fn usage(line: &[u8]) -> i32 {
-    put(2, b"usage: ");
-    put(2, line);
-    put(2, b"\n");
+    put(Role::Log, b"usage: ");
+    put(Role::Log, line);
+    put(Role::Log, b"\n");
     2
 }

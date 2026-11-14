@@ -48,10 +48,10 @@ fn run() -> i32 {
                     v[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
                 }
                 let n = v.iter().position(|&b| b == 0).unwrap_or(v.len());
-                put(1, key);
-                put(1, b"=");
-                put(1, &v[..n]);
-                put(1, b"\n");
+                put(Role::Out, key);
+                put(Role::Out, b"=");
+                put(Role::Out, &v[..n]);
+                put(Role::Out, b"\n");
                 0
             }
             Err(code) => refused(b"config", b"get", code),
@@ -64,9 +64,9 @@ fn run() -> i32 {
             if let Err(code) = served(c.set(kw, vw)) {
                 return refused(b"config", b"set", code);
             }
-            put(1, b"config: ");
-            put(1, key);
-            put(1, b" set\n");
+            put(Role::Out, b"config: ");
+            put(Role::Out, key);
+            put(Role::Out, b" set\n");
             0
         }
         _ => usage(USAGE),

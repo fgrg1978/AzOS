@@ -303,7 +303,7 @@ fn tcp_ring_mode() -> bool {
     if h < 0 {
         return false;
     }
-    sys::close(h as u64);
+    sys::close_typed(h as u32);
     true
 }
 
@@ -916,13 +916,14 @@ fn check_process() {
 // ── Console I/O byte counts ─────────────────────────────────────────────────
 
 fn check_console_io() {
-    // `sys_write` on fd 1/2 returns the count it was GIVEN (`return chunk as
-    // i64` after `write_str_translated`), not the number of bytes the UART
-    // emitted — LF-to-CRLF translation does not inflate the result. Since
-    // MSG is well under the 4 KiB clamp, the answer must equal MSG.len().
+    // A console write (`Out`, which the console takes) returns the count it
+    // was GIVEN (`return chunk as i64` after `write_str_translated`), not the
+    // number of bytes the UART emitted — LF-to-CRLF translation does not
+    // inflate the result. Since MSG is well under the 4 KiB clamp, the answer
+    // must equal MSG.len().
     // This is the contract every other line of output in this file leans on.
     const MSG: &[u8] = b"[ABITEST] (write returns its input byte count)\n";
-    let n = sys::write(sys::STDOUT, MSG);
+    let n = sys::roles::write(sys::roles::Role::Out, MSG).map_or_else(|e| -(e.code() as isize), |n| n as isize);
     expect_eq(b"write(STDOUT) returns MSG.len()", n, MSG.len() as isize);
 }
 
@@ -2378,7 +2379,7 @@ extern "C" fn t_contend(_z: u64, _stack: u64, _arg: u64) -> ! {
 extern "C" fn t_tables(_z: u64, _stack: u64, _arg: u64) -> ! {
     let mut b = [0u8; 1];
     let h = T_HANDLE.load(AO::Acquire);
-    if sys::read(h as u64, &mut b) == 1 {
+    if sys::file_read_typed(h as u32, &mut b) == 1 {
         T_READ_OK.store(1, AO::Release);
     }
     let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
@@ -2587,7 +2588,7 @@ fn check_threads() {
     let opened = T_OPENED.load(AO::Acquire);
     let mut b = [0u8; 1];
     expect_true(b"threads: the creator reads through the thread's handle",
-                opened != 0 && opened != u32::MAX && sys::read(opened as u64, &mut b) == 1);
+                opened != 0 && opened != u32::MAX && sys::file_read_typed(opened as u32, &mut b) == 1);
     // 4. The task list shows the thread: a task nobody is the parent of
     // (a thread is nobody's child) that was not there before it was made.
     let mut rows = [(0u32, 0u32, 0u8); 64];
@@ -2597,8 +2598,8 @@ fn check_threads() {
     T_GATE.store(1, AO::Release);
     let _ = sys::futex_wake(&T_GATE, 1);
     expect_true(b"threads: the table thread joined", t_join(2));
-    if opened != 0 && opened != u32::MAX { sys::close(opened as u64); }
-    if h >= 0 { sys::close(h as u64); }
+    if opened != 0 && opened != u32::MAX { sys::close_typed(opened as u32); }
+    if h >= 0 { sys::close_typed(h as u32); }
     // 5. `exit` from any thread ends the process: a child whose spinning
     // thread would otherwise run forever reports its code.
     let pid = spawn_child(&[b"threads-exit"]);
@@ -3009,9 +3010,9 @@ fn check_mmap_prot() {
     expect_eq(b"mprot: PROT_READ memory reads zero", unsafe { core::ptr::read_volatile(ro as *const u8) } as isize, 0);
     let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     let r = if f >= 0 {
-        sys::read(f as u64, unsafe { core::slice::from_raw_parts_mut(ro as *mut u8, 4) })
+        sys::file_read_typed(f as u32, unsafe { core::slice::from_raw_parts_mut(ro as *mut u8, 4) })
     } else { 0 };
-    if f >= 0 { sys::close(f as u64); }
+    if f >= 0 { sys::close_typed(f as u32); }
     expect_true(b"mprot: a read() into PROT_READ memory is refused", f >= 0 && r < 0);
     let rw = sys::mmap(0, 4096, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
     let ok = rw > 0 && unsafe {
@@ -3692,11 +3693,11 @@ fn check_fd_quota() {
     // against an `open` that had started failing for an unrelated reason.
     if held > 0 {
         expect_eq(b"closing a file returns its slot to the quota",
-                  sys::close(fds[0] as u64), 0);
+                  sys::close_typed(fds[0] as u32), 0);
         let again = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
         expect_true(b"after a close, the task may open once more", again >= 0);
-        if again >= 0 { sys::close(again as u64); }
-        for i in 1..held { sys::close(fds[i] as u64); }
+        if again >= 0 { sys::close_typed(again as u32); }
+        for i in 1..held { sys::close_typed(fds[i] as u32); }
     }
 }
 
@@ -3753,13 +3754,10 @@ fn check_socket_release() {
     // perfectly good socket index is 0.
     expect_true(b"socket() for the close-is-not-shutdown check", s >= 0 && idx >= 0);
     if s >= 0 && idx >= 0 {
-        // 0..=7 are the process's fd table in libsys,
-        // and a closed entry is refused there (`BadHandle`) without a trap; a
-        // larger index reaches the kernel as a forged handle. Refused either
-        // way, which is what the close below proves.
-        let want = if (idx as u64) < sys::FD_TABLE_LEN as u64 { sys::E_BADF } else { E_CAPSTALE };
+        // A bare index reaches the kernel as a forged handle: refused,
+        // which is what the close below proves.
         expect_eq(b"close(socket index) refused (bad fd or stale handle), not a close",
-                  sys::close(idx as u64), want);
+                  sys::close_typed(idx as u32), E_CAPSTALE);
         expect_eq(b"close_typed() still closes that socket afterwards",
                   sys::close_typed(s as u32), 0);
     } else if s >= 0 {
@@ -3828,31 +3826,31 @@ fn check_close_names_one_object() {
         print_i(n);
         out(b"\n");
         expect_true(b"the two handles differ where the indices collide", sock != file);
-        expect_eq(b"close(socket at index n) -> 0", sys::close(sock as u64), 0);
-        let got = sys::read(file as u64, &mut buf);
+        expect_eq(b"close(socket at index n) -> 0", sys::close_typed(sock as u32), 0);
+        let got = sys::file_read_typed(file as u32, &mut buf);
         report(b"the file at index n still reads after close(socket)", got > 0, got);
         expect_eq(b"cap_lookup(File, n) still names the file",
                   sys::cap_lookup(sys::ty::FILE.raw(), n as u32), file);
         expect_eq(b"close(socket) again -> ECAPSTALE (it was the socket that closed)",
-                  sys::close(sock as u64), E_CAPSTALE);
+                  sys::close_typed(sock as u32), E_CAPSTALE);
         expect_eq(b"write() to a READ-only file handle -> ECAPPERMS",
-                  sys::write(file as u64, b"x"), E_CAPPERMS);
+                  sys::file_write_typed(file as u32, b"x"), E_CAPPERMS);
     }
 
     for &(s, _) in socks.iter() {
         if s >= 0 && s != sock {
-            sys::close(s as u64);
+            sys::close_typed(s as u32);
         }
     }
     for &f in files.iter() {
         if f >= 0 && f != file {
-            sys::close(f as u64);
+            sys::close_typed(f as u32);
         }
     }
     if file >= 0 {
-        expect_eq(b"close(file) -> 0", sys::close(file as u64), 0);
+        expect_eq(b"close(file) -> 0", sys::close_typed(file as u32), 0);
         expect_eq(b"read() after close(file) -> ECAPSTALE",
-                  sys::read(file as u64, &mut buf), E_CAPSTALE);
+                  sys::file_read_typed(file as u32, &mut buf), E_CAPSTALE);
     }
 }
 

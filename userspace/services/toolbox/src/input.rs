@@ -30,7 +30,7 @@
 //! nothing else. It maps the ring it is lent and sleeps between looks at it, as
 //! the server's push into it wakes no reader.
 
-use super::{fail, put, put_num};
+use super::{fail, put, put_num, Role};
 use azos_devif::input::{EventRing, TrustedPage, RING_SLOTS};
 use azos_devif::{InputCall, InputClient};
 use azos_input_wire::event::*;
@@ -66,10 +66,10 @@ fn connect() -> Option<Client> {
 }
 
 /// Write the parts; the first error (negative), else 0.
-fn text(fd: u64, parts: &[&[u8]]) -> isize {
+fn text(to: Role, parts: &[&[u8]]) -> isize {
     let mut rc = 0;
     for p in parts {
-        let r = put(fd, p);
+        let r = put(to, p);
         if r < 0 && rc == 0 {
             rc = r;
         }
@@ -78,11 +78,11 @@ fn text(fd: u64, parts: &[&[u8]]) -> isize {
 }
 
 /// A signed number in decimal.
-fn put_signed(fd: u64, v: i32) {
+fn put_signed(to: Role, v: i32) {
     if v < 0 {
-        let _ = put(fd, b"-");
+        let _ = put(to, b"-");
     }
-    put_num(fd, v.unsigned_abs() as u64);
+    put_num(to, v.unsigned_abs() as u64);
 }
 
 /// One event as a line, the way `watch` prints it; the result of the writes
@@ -91,45 +91,45 @@ fn show(word: u64) -> isize {
     let (ty, code, value) = unpack(word);
     match ty {
         EV_KEY if code >= BTN_MOUSE => {
-            text(1, &[b"btn "]);
-            put_num(1, code as u64);
-            text(1, &[if value == 0 { b" up" } else { b" down" }]);
+            text(Role::Out, &[b"btn "]);
+            put_num(Role::Out, code as u64);
+            text(Role::Out, &[if value == 0 { b" up" } else { b" down" }]);
         }
         EV_KEY => {
-            text(1, &[b"key "]);
-            put_num(1, code as u64);
-            text(1, &[match value {
+            text(Role::Out, &[b"key "]);
+            put_num(Role::Out, code as u64);
+            text(Role::Out, &[match value {
                 0 => b" up",
                 2 => b" repeat",
                 _ => b" down",
             }]);
         }
         EV_REL => {
-            text(1, &[b"rel "]);
-            put_num(1, code as u64);
-            text(1, &[b" "]);
-            put_signed(1, value as i32);
+            text(Role::Out, &[b"rel "]);
+            put_num(Role::Out, code as u64);
+            text(Role::Out, &[b" "]);
+            put_signed(Role::Out, value as i32);
         }
         EV_ABS => {
-            text(1, &[b"abs "]);
-            put_num(1, code as u64);
-            text(1, &[b" "]);
-            put_num(1, value as u64);
+            text(Role::Out, &[b"abs "]);
+            put_num(Role::Out, code as u64);
+            text(Role::Out, &[b" "]);
+            put_num(Role::Out, value as u64);
         }
         _ => {
-            text(1, &[b"ev "]);
-            put_num(1, ty as u64);
-            text(1, &[b" "]);
-            put_num(1, code as u64);
+            text(Role::Out, &[b"ev "]);
+            put_num(Role::Out, ty as u64);
+            text(Role::Out, &[b" "]);
+            put_num(Role::Out, code as u64);
         }
     }
-    text(1, &[b"\n"])
+    text(Role::Out, &[b"\n"])
 }
 
 fn refused(op: &[u8], code: u32) -> i32 {
-    text(2, &[b"input: ", op, b" refused (outcome "]);
-    put_num(2, code as u64);
-    text(2, &[b")\n"]);
+    text(Role::Log, &[b"input: ", op, b" refused (outcome "]);
+    put_num(Role::Log, code as u64);
+    text(Role::Log, &[b")\n"]);
     1
 }
 
@@ -178,9 +178,9 @@ fn watch(c: &mut Client) -> i32 {
         return 1;
     }
     let ring = SpscRing { base: va as usize, cap: RING_SLOTS };
-    text(1, &[b"input: focus granted, generation "]);
-    put_num(1, lease.generation as u64);
-    text(1, &[b"\n"]);
+    text(Role::Out, &[b"input: focus granted, generation "]);
+    put_num(Role::Out, lease.generation as u64);
+    text(Role::Out, &[b"\n"]);
     let (mut seen, mut drops) = (0u64, EventRing::drops(ring.base));
     let mut code = 0;
     'look: loop {
@@ -204,11 +204,11 @@ fn watch(c: &mut Client) -> i32 {
         }
         let d = EventRing::drops(ring.base);
         if d != drops {
-            text(1, &[b"input: events were dropped, keys and buttons may be out of step\n"]);
+            text(Role::Out, &[b"input: events were dropped, keys and buttons may be out of step\n"]);
             drops = d;
         }
         if closed {
-            text(1, &[b"input: focus lost\n"]);
+            text(Role::Out, &[b"input: focus lost\n"]);
             return code;
         }
         if sys::time::sleep_until(sys::vdso_now_ns() + POLL_MS * 1_000_000).is_err() {
@@ -228,21 +228,21 @@ fn status(c: &mut Client) -> i32 {
         Ok(o) if !o.is_ok() => return refused(b"status", o.code),
         Ok(o) => o.value,
     };
-    text(1, &[b"holder "]);
-    put_num(1, s.holder as u64);
-    text(1, &[b" grants "]);
-    put_num(1, s.grants as u64);
-    text(1, &[b" sak "]);
-    put_num(1, s.sak as u64);
-    text(1, &[b" events "]);
-    put_num(1, s.events);
-    text(1, &[b" lost "]);
-    put_num(1, s.lost as u64);
-    text(1, &[b" refused "]);
-    put_num(1, s.refused as u64);
-    text(1, &[b" pending "]);
-    put_num(1, s.pending as u64);
-    text(1, &[b"\n"]);
+    text(Role::Out, &[b"holder "]);
+    put_num(Role::Out, s.holder as u64);
+    text(Role::Out, &[b" grants "]);
+    put_num(Role::Out, s.grants as u64);
+    text(Role::Out, &[b" sak "]);
+    put_num(Role::Out, s.sak as u64);
+    text(Role::Out, &[b" events "]);
+    put_num(Role::Out, s.events);
+    text(Role::Out, &[b" lost "]);
+    put_num(Role::Out, s.lost as u64);
+    text(Role::Out, &[b" refused "]);
+    put_num(Role::Out, s.refused as u64);
+    text(Role::Out, &[b" pending "]);
+    put_num(Role::Out, s.pending as u64);
+    text(Role::Out, &[b"\n"]);
     0
 }
 
@@ -262,14 +262,14 @@ fn sak(c: &mut Client) -> i32 {
         return 1;
     }
     let count = TrustedPage::count(va as usize);
-    text(1, &[b"sak "]);
-    put_num(1, count as u64);
+    text(Role::Out, &[b"sak "]);
+    put_num(Role::Out, count as u64);
     if count != 0 {
-        text(1, &[b" last at "]);
-        put_num(1, TrustedPage::at_ns(va as usize));
-        text(1, &[b" ns"]);
+        text(Role::Out, &[b" last at "]);
+        put_num(Role::Out, TrustedPage::at_ns(va as usize));
+        text(Role::Out, &[b" ns"]);
     }
-    text(1, &[b"\n"]);
+    text(Role::Out, &[b"\n"]);
     0
 }
 

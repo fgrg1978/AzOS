@@ -33,6 +33,7 @@
 #![no_main]
 
 use azos_libsys as sys;
+use sys::roles::Role;
 
 // The kernel log's wire, the source `logd` writes the files with: `log` reads
 // its text lines, so the ring half is unused here.
@@ -55,19 +56,16 @@ mod window;
 
 const PATH_MAX: usize = azos_coreutils::path::PATH_MAX;
 
-fn put(fd: u64, b: &[u8]) -> isize {
-    let mut done = 0usize;
-    while done < b.len() {
-        let r = sys::write(fd, &b[done..]);
-        if r <= 0 {
-            return r;
-        }
-        done += r as usize;
+/// Write all of `b` to `to`: its length, or the negative status the write
+/// failed with.
+fn put(to: Role, b: &[u8]) -> isize {
+    match sys::roles::write_all(to, b) {
+        Ok(()) => b.len() as isize,
+        Err(e) => -(e.code() as isize),
     }
-    done as isize
 }
 
-fn put_num(fd: u64, mut v: u64) {
+fn put_num(to: Role, mut v: u64) {
     let mut d = [0u8; 20];
     let mut i = d.len();
     loop {
@@ -78,7 +76,7 @@ fn put_num(fd: u64, mut v: u64) {
             break;
         }
     }
-    let _ = put(fd, &d[i..]);
+    let _ = put(to, &d[i..]);
 }
 
 /// `v` in decimal at the start of `out`; the digits written (at most 20).
@@ -99,10 +97,10 @@ fn fmt_num(mut v: u64, out: &mut [u8]) -> usize {
 }
 
 fn fail(what: &[u8], why: &[u8]) {
-    let _ = put(2, what);
-    let _ = put(2, b": ");
-    let _ = put(2, why);
-    let _ = put(2, b"\n");
+    let _ = put(Role::Log, what);
+    let _ = put(Role::Log, b": ");
+    let _ = put(Role::Log, why);
+    let _ = put(Role::Log, b"\n");
 }
 
 /// `p` made absolute against the working directory, NUL-terminated.
@@ -114,21 +112,17 @@ fn absolute(p: &[u8], out: &mut [u8; PATH_MAX + 1]) -> Option<usize> {
     Some(b.len())
 }
 
-/// Copy `from` to fd 1. Returns an exit code.
-fn copy_to_stdout(from: u64) -> i32 {
+/// Copy what was lent as `In` to `Out`. Returns an exit code.
+fn copy_input() -> i32 {
     let mut b = [0u8; 1024];
     loop {
-        let r = sys::read(from, &mut b);
-        if r == 0 {
-            return 0;
-        }
-        if r == sys::E_INTR {
-            return 130;
-        }
-        if r < 0 {
-            return 1;
-        }
-        let w = put(1, &b[..r as usize]);
+        let r = match sys::roles::read(Role::In, &mut b) {
+            Ok(0) => return 0,
+            Ok(n) => n,
+            Err(sys::call_error::IoError::Interrupted) => return 130,
+            Err(_) => return 1,
+        };
+        let w = put(Role::Out, &b[..r]);
         if w == sys::E_PIPE {
             return 0;
         }
@@ -148,7 +142,7 @@ struct Out {
 
 impl Out {
     fn flush(&mut self) {
-        if self.n > 0 && put(1, &self.buf[..self.n]) < 0 {
+        if self.n > 0 && put(Role::Out, &self.buf[..self.n]) < 0 {
             self.failed = true;
         }
         self.n = 0;
@@ -395,7 +389,7 @@ fn ps() -> i32 {
 
 fn cat() -> i32 {
     if sys::argc() < 2 {
-        return copy_to_stdout(0);
+        return copy_input();
     }
     // The directory every name is opened beneath: the row's root `Cap<Dir>`.
     let Ok(root) = sys::fs::root() else {
@@ -418,7 +412,7 @@ fn cat() -> i32 {
         };
         let mut b = [0u8; 1024];
         while let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut b) {
-            if put(1, &b[..r]) < 0 {
+            if put(Role::Out, &b[..r]) < 0 {
                 break;
             }
         }
@@ -443,7 +437,7 @@ fn echo() -> i32 {
         line[n] = b'\n';
         n += 1;
     }
-    if put(1, &line[..n]) < 0 { 1 } else { 0 }
+    if put(Role::Out, &line[..n]) < 0 { 1 } else { 0 }
 }
 
 fn ls() -> i32 {
@@ -464,7 +458,7 @@ fn ls() -> i32 {
             k += 1;
         }
         line[k] = b'\n';
-        if put(1, &line[..k + 1]) < 0 {
+        if put(Role::Out, &line[..k + 1]) < 0 {
             return 1;
         }
         idx += 1;
@@ -481,14 +475,13 @@ fn wc() -> i32 {
     let mut in_word = false;
     let mut b = [0u8; 1024];
     loop {
-        let r = sys::read(0, &mut b);
-        if r == sys::E_INTR {
-            return 130;
-        }
-        if r <= 0 {
-            break;
-        }
-        for &c in &b[..r as usize] {
+        let r = match sys::roles::read(Role::In, &mut b) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(sys::call_error::IoError::Interrupted) => return 130,
+            Err(_) => break,
+        };
+        for &c in &b[..r] {
             bytes += 1;
             if c == b'\n' {
                 lines += 1;
@@ -515,31 +508,31 @@ fn wc() -> i32 {
         n += fmt_num(v, &mut line[n..]);
     }
     line[n] = b'\n';
-    let _ = put(1, &line[..n + 1]);
+    let _ = put(Role::Out, &line[..n + 1]);
     0
 }
 
 fn args() -> i32 {
-    let _ = put(1, b"argc=");
-    put_num(1, sys::argc() as u64);
-    let _ = put(1, b"\n");
+    let _ = put(Role::Out, b"argc=");
+    put_num(Role::Out, sys::argc() as u64);
+    let _ = put(Role::Out, b"\n");
     for i in 0..sys::argc() {
-        let _ = put(1, b"argv[");
-        put_num(1, i as u64);
-        let _ = put(1, b"]=");
-        let _ = put(1, sys::arg(i).unwrap_or(b""));
-        let _ = put(1, b"\n");
+        let _ = put(Role::Out, b"argv[");
+        put_num(Role::Out, i as u64);
+        let _ = put(Role::Out, b"]=");
+        let _ = put(Role::Out, sys::arg(i).unwrap_or(b""));
+        let _ = put(Role::Out, b"\n");
     }
     let mut i = 0;
     while let Some(kv) = sys::env_at(i) {
-        let _ = put(1, b"env ");
-        let _ = put(1, kv);
-        let _ = put(1, b"\n");
+        let _ = put(Role::Out, b"env ");
+        let _ = put(Role::Out, kv);
+        let _ = put(Role::Out, b"\n");
         i += 1;
     }
-    let _ = put(1, b"cwd=");
-    let _ = put(1, sys::cwd());
-    let _ = put(1, b"\n");
+    let _ = put(Role::Out, b"cwd=");
+    let _ = put(Role::Out, sys::cwd());
+    let _ = put(Role::Out, b"\n");
     0
 }
 
@@ -603,7 +596,7 @@ fn host() -> i32 {
             Ok(a) => {
                 let mut l = Line { b: [0; 256], n: 0 };
                 let _ = host::write_line(&mut l, text, &a);
-                let _ = put(1, &l.b[..l.n]);
+                let _ = put(Role::Out, &l.b[..l.n]);
                 found = true;
             }
             // No address of this family: ask for the other, say so at the end.
@@ -615,9 +608,9 @@ fn host() -> i32 {
         }
     }
     if !found {
-        let _ = put(2, b"host: ");
-        let _ = put(2, name);
-        let _ = put(2, b": no address\n");
+        let _ = put(Role::Log, b"host: ");
+        let _ = put(Role::Log, name);
+        let _ = put(Role::Log, b": no address\n");
         return 1;
     }
     0
@@ -649,9 +642,9 @@ fn fsck() -> i32 {
         }
         let Some(ep) = sys::dev::lookup(sys::dev::key::VOLUME, sys::dev::volume::badge(n)) else {
             if !all {
-                let _ = put(2, b"fsck: volume ");
-                put_num(2, n as u64);
-                let _ = put(2, b": this image's row does not grant its check\n");
+                let _ = put(Role::Log, b"fsck: volume ");
+                put_num(Role::Log, n as u64);
+                let _ = put(Role::Log, b": this image's row does not grant its check\n");
                 worst = worst.max(fsck::EXIT_ERROR);
             }
             continue;
@@ -661,7 +654,7 @@ fn fsck() -> i32 {
             Ok(r) => {
                 let mut l = Line { b: [0; 256], n: 0 };
                 let _ = fsck::write_report(&mut l, n, &r);
-                let _ = put(1, &l.b[..l.n]);
+                let _ = put(Role::Out, &l.b[..l.n]);
                 fsck::status(&r)
             }
             Err(code) => {
@@ -673,11 +666,11 @@ fn fsck() -> i32 {
                     sys::dev::outcome::NO_SERVER => b"the call did not reach the kernel's volume interface",
                     _ => b"the check could not read the volume",
                 };
-                let _ = put(2, b"fsck: volume ");
-                put_num(2, n as u64);
-                let _ = put(2, b": ");
-                let _ = put(2, why);
-                let _ = put(2, b"\n");
+                let _ = put(Role::Log, b"fsck: volume ");
+                put_num(Role::Log, n as u64);
+                let _ = put(Role::Log, b": ");
+                let _ = put(Role::Log, why);
+                let _ = put(Role::Log, b"\n");
                 fsck::EXIT_ERROR
             }
         };
@@ -710,7 +703,7 @@ fn ntp() -> i32 {
         .and_then(|ep| sys::dev::value(sys::dev::ClockClient::new(sys::dev::Ep(ep)).status()).ok());
     let mut l = Line { b: [0; 256], n: 0 };
     let _ = ntp::write_report(&mut l, &st, clock.as_ref());
-    let _ = put(1, &l.b[..l.n]);
+    let _ = put(Role::Out, &l.b[..l.n]);
     0
 }
 
@@ -721,7 +714,7 @@ fn yes() -> i32 {
     line[..n].copy_from_slice(&word[..n]);
     line[n] = b'\n';
     loop {
-        let r = put(1, &line[..n + 1]);
+        let r = put(Role::Out, &line[..n + 1]);
         if r == sys::E_PIPE {
             return 0;
         }
@@ -735,7 +728,7 @@ fn yes() -> i32 {
 }
 
 fn spin() -> i32 {
-    let _ = put(1, b"spin: computing (no syscalls) until stopped\n");
+    let _ = put(Role::Out, b"spin: computing (no syscalls) until stopped\n");
     let mut x: u64 = 1;
     loop {
         x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -835,7 +828,7 @@ fn log() -> i32 {
                 return true;
             }
             let k = log_view::render(&l, &mut out);
-            broken = put(1, &out[..k]) < 0;
+            broken = put(Role::Out, &out[..k]) < 0;
             !broken
         });
         if broken {

@@ -215,7 +215,7 @@ fn parse_opts() -> Option<Opts> {
 
 fn profile_usage() -> i32 {
     put(
-        2,
+        Role::Log,
         b"usage: tracectl profile [-t MS] [-p MS] [-k KERNEL_ELF] [-u USER_ELF] [-o FOLDED_FILE] [-j PERFETTO_FILE]\n",
     );
     2

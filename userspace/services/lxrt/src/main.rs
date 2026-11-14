@@ -137,7 +137,9 @@ impl Native for Sys {
         sys::clock_now(id)
     }
     fn console_write(&self, buf: &[u8]) -> i64 {
-        sys::write(1, buf) as i64
+        // A descriptor the runtime made the console: the console itself,
+        // whatever the spawner lent as `Out`.
+        sys::console_write(sys::STDOUT, buf) as i64
     }
     fn file_open(&self, path: &[u8], flags: sys::OpenFlags) -> i64 {
         // The runtime's POSIX paths resolve against the task's root `Cap<Dir>`.

@@ -32,9 +32,9 @@ fn run() -> i32 {
     if let Err(code) = r {
         return refused(b"flight", name, code);
     }
-    put(1, b"flight: ");
-    put(1, name);
-    put(1, b" ok\n");
+    put(Role::Out, b"flight: ");
+    put(Role::Out, name);
+    put(Role::Out, b" ok\n");
     0
 }
 

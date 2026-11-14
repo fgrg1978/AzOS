@@ -20,7 +20,7 @@ mod native;
 /// Write a message on standard error.
 fn fail(what: &[u8], why: &[u8]) {
     for part in [what, b": ", why, b"\n"] {
-        let _ = sys::write(2, part);
+        let _ = sys::roles::write_all(sys::roles::Role::Log, part);
     }
 }
 

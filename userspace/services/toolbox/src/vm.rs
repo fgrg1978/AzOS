@@ -40,7 +40,7 @@
 //! now and then asks the monitor whether it still answers (a monitor that
 //! died closes nothing).
 
-use super::{fail, put, put_num};
+use super::{fail, put, put_num, Role};
 use azos_devif::vmctl::{self, cause, ImageName, Info, Receipt};
 use azos_devif::{outcome, VmCtlCall, VmCtlClient};
 use azos_libsys as sys;
@@ -95,29 +95,29 @@ fn number(a: &[u8]) -> Option<u32> {
     Some(a.iter().fold(0u32, |v, c| v * 10 + (c - b'0') as u32))
 }
 
-fn text(fd: u64, parts: &[&[u8]]) {
+fn text(to: Role, parts: &[&[u8]]) {
     for p in parts {
-        let _ = put(fd, p);
+        let _ = put(to, p);
     }
 }
 
 /// A refusal, as the monitor receipted it.
 fn refused(op: &[u8], code: u32, r: &Receipt) -> i32 {
-    text(2, &[b"vm: ", op, b" refused: ", cause::text(r.cause)]);
+    text(Role::Log, &[b"vm: ", op, b" refused: ", cause::text(r.cause)]);
     if r.cause == cause::NONE {
         // A code with no receipt: the interface's own refusal (`DENIED`, ...).
-        text(2, &[b" (outcome "]);
-        put_num(2, code as u64);
-        text(2, &[b")\n"]);
+        text(Role::Log, &[b" (outcome "]);
+        put_num(Role::Log, code as u64);
+        text(Role::Log, &[b")\n"]);
         return 1;
     }
-    text(2, &[b" (cause "]);
-    put_num(2, r.cause as u64);
-    text(2, &[b", "]);
-    put_num(2, r.arg);
-    text(2, &[b", receipt #"]);
-    put_num(2, r.serial as u64);
-    text(2, &[b")\n"]);
+    text(Role::Log, &[b" (cause "]);
+    put_num(Role::Log, r.cause as u64);
+    text(Role::Log, &[b", "]);
+    put_num(Role::Log, r.arg);
+    text(Role::Log, &[b", receipt #"]);
+    put_num(Role::Log, r.serial as u64);
+    text(Role::Log, &[b")\n"]);
     1
 }
 
@@ -147,7 +147,7 @@ fn ended_name(e: u32) -> &'static [u8] {
 }
 
 fn list(c: &mut Client) -> i32 {
-    text(1, &[b"ID  STATE    CPUS  MEM_MIB  LAST\n"]);
+    text(Role::Out, &[b"ID  STATE    CPUS  MEM_MIB  LAST\n"]);
     for index in 0.. {
         let o = match c.list(index) {
             Ok(o) => o,
@@ -160,21 +160,21 @@ fn list(c: &mut Client) -> i32 {
             return refused(b"list", o.code, &Receipt::default());
         }
         let Info { id, state, cpus, mem_mib, ended } = o.value;
-        put_num(1, id as u64);
-        text(1, &[b"   ", state_name(state)]);
+        put_num(Role::Out, id as u64);
+        text(Role::Out, &[b"   ", state_name(state)]);
         pad(8usize.saturating_sub(state_name(state).len()));
-        put_num(1, cpus as u64);
-        text(1, &[b"     "]);
-        put_num(1, mem_mib as u64);
-        text(1, &[b"      "]);
-        text(1, &[ended_name(ended), b"\n"]);
+        put_num(Role::Out, cpus as u64);
+        text(Role::Out, &[b"     "]);
+        put_num(Role::Out, mem_mib as u64);
+        text(Role::Out, &[b"      "]);
+        text(Role::Out, &[ended_name(ended), b"\n"]);
     }
     0
 }
 
 fn pad(n: usize) {
     for _ in 0..n {
-        let _ = put(1, b" ");
+        let _ = put(Role::Out, b" ");
     }
 }
 
@@ -242,9 +242,9 @@ fn start(c: &mut Client) -> i32 {
             rc
         }
         Ok(_) => {
-            text(1, &[b"vm "]);
-            put_num(1, id as u64);
-            text(1, &[b" started\n"]);
+            text(Role::Out, &[b"vm "]);
+            put_num(Role::Out, id as u64);
+            text(Role::Out, &[b" started\n"]);
             0
         }
     }
@@ -266,9 +266,9 @@ fn stop(c: &mut Client) -> i32 {
         Err(_) => unreachable_monitor(),
         Ok(o) if !o.is_ok() => refused(b"stop", o.code, &o.value),
         Ok(_) => {
-            text(1, &[b"vm "]);
-            put_num(1, id as u64);
-            text(1, &[b" stopped\n"]);
+            text(Role::Out, &[b"vm "]);
+            put_num(Role::Out, id as u64);
+            text(Role::Out, &[b" stopped\n"]);
             0
         }
     }
@@ -297,9 +297,9 @@ fn pause(c: &mut Client) -> i32 {
         sys::sleep(POLL_MS);
         held = is_paused(c, id);
     }
-    text(1, &[b"vm "]);
-    put_num(1, id as u64);
-    text(1, &[if held { &b" paused\n"[..] } else { &b" pausing (a vCPU has not yet taken the hold)\n"[..] }]);
+    text(Role::Out, &[b"vm "]);
+    put_num(Role::Out, id as u64);
+    text(Role::Out, &[if held { &b" paused\n"[..] } else { &b" pausing (a vCPU has not yet taken the hold)\n"[..] }]);
     0
 }
 
@@ -309,9 +309,9 @@ fn resume(c: &mut Client) -> i32 {
         Err(_) => unreachable_monitor(),
         Ok(o) if !o.is_ok() => refused(b"resume", o.code, &o.value),
         Ok(_) => {
-            text(1, &[b"vm "]);
-            put_num(1, id as u64);
-            text(1, &[b" resumed\n"]);
+            text(Role::Out, &[b"vm "]);
+            put_num(Role::Out, id as u64);
+            text(Role::Out, &[b" resumed\n"]);
             0
         }
     }
@@ -345,7 +345,7 @@ fn console(c: &mut Client) -> i32 {
         let (n, _) = ring.read(&mut buf);
         if n > 0 {
             empty = 0;
-            let w = put(1, &buf[..n]);
+            let w = put(Role::Out, &buf[..n]);
             if w == sys::E_PIPE {
                 return 0;
             }
@@ -359,7 +359,7 @@ fn console(c: &mut Client) -> i32 {
         if vmctl::ConsoleRing::closed(ring.base) {
             loop {
                 let (n, _) = ring.read(&mut buf);
-                if n == 0 || put(1, &buf[..n]) < 0 {
+                if n == 0 || put(Role::Out, &buf[..n]) < 0 {
                     return 0;
                 }
             }

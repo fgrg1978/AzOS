@@ -69,6 +69,7 @@ mod devices;
 mod policy;
 
 use azos_libsys as sys;
+use sys::roles::Role;
 use sys::dev::PowerCall;
 use azos_power::*;
 use devices::{Change, DeviceLink, Spec, Tracked, DEVICES, MAX_DEVICES};
@@ -181,18 +182,11 @@ impl DeviceLink for Device {
     }
 }
 
-fn put(fd: u64, b: &[u8]) {
-    let mut done = 0usize;
-    while done < b.len() {
-        let r = sys::write(fd, &b[done..]);
-        if r <= 0 {
-            return;
-        }
-        done += r as usize;
-    }
+fn put(to: Role, b: &[u8]) {
+    let _ = sys::roles::write_all(to, b);
 }
 
-fn put_num(fd: u64, neg: bool, mut v: u64) {
+fn put_num(to: Role, neg: bool, mut v: u64) {
     let mut d = [0u8; 21];
     let mut i = d.len();
     loop {
@@ -207,7 +201,7 @@ fn put_num(fd: u64, neg: bool, mut v: u64) {
         i -= 1;
         d[i] = b'-';
     }
-    put(fd, &d[i..]);
+    put(to, &d[i..]);
 }
 
 fn parse(a: &[u8]) -> Option<u64> {
@@ -225,108 +219,108 @@ fn parse(a: &[u8]) -> Option<u64> {
 }
 
 fn usage() -> i32 {
-    put(2, b"usage: power serve|apply [PRESET] | state | devices | cpu N online|offline | suspend | reboot | shutdown | sched_hz [HZ]\n");
+    put(Role::Log, b"usage: power serve|apply [PRESET] | state | devices | cpu N online|offline | suspend | reboot | shutdown | sched_hz [HZ]\n");
     2
 }
 
-fn put_str(fd: u64, s: &str) {
-    put(fd, s.as_bytes());
+fn put_str(to: Role, s: &str) {
+    put(to, s.as_bytes());
 }
 
 /// One decision, as a log line: `[power] set_opp_range d0 0..2 -> refused
 /// (safety-floor) ...`.
 fn log_decision(d: &Decision) {
-    put(1, b"[power] ");
+    put(Role::Out, b"[power] ");
     if d.retry {
-        put(1, b"  retry ");
+        put(Role::Out, b"  retry ");
     }
     match d.step {
         Step::Governor(g) => {
-            put(1, b"set_governor ");
-            put_num(1, false, g as u64);
+            put(Role::Out, b"set_governor ");
+            put_num(Role::Out, false, g as u64);
         }
         Step::OppRange { domain, min, max } => {
-            put(1, b"set_opp_range d");
-            put_num(1, false, domain as u64);
-            put(1, b" ");
-            put_num(1, false, min as u64);
-            put(1, b"..");
-            put_num(1, false, max as u64);
+            put(Role::Out, b"set_opp_range d");
+            put_num(Role::Out, false, domain as u64);
+            put(Role::Out, b" ");
+            put_num(Role::Out, false, min as u64);
+            put(Role::Out, b"..");
+            put_num(Role::Out, false, max as u64);
         }
         Step::Headroom(h) => {
-            put(1, b"set_headroom ");
-            put_num(1, false, h as u64);
+            put(Role::Out, b"set_headroom ");
+            put_num(Role::Out, false, h as u64);
         }
         Step::RateLimit(r) => {
-            put(1, b"set_rate_limit ");
-            put_num(1, false, r as u64);
+            put(Role::Out, b"set_rate_limit ");
+            put_num(Role::Out, false, r as u64);
         }
         Step::IdleDepth(n) => {
-            put(1, b"set_idle_depth ");
-            put_num(1, false, n as u64);
+            put(Role::Out, b"set_idle_depth ");
+            put_num(Role::Out, false, n as u64);
         }
         Step::PowerCap { domain, mw } => {
-            put(1, b"set_power_cap d");
-            put_num(1, false, domain as u64);
-            put(1, b" ");
-            put_num(1, false, mw as u64);
-            put(1, b" mW");
+            put(Role::Out, b"set_power_cap d");
+            put_num(Role::Out, false, domain as u64);
+            put(Role::Out, b" ");
+            put_num(Role::Out, false, mw as u64);
+            put(Role::Out, b" mW");
         }
         Step::Parked(mask) => {
-            put(1, b"set_parked ");
-            put_num(1, false, mask);
+            put(Role::Out, b"set_parked ");
+            put_num(Role::Out, false, mask);
         }
         Step::QosDomains { class, domains } => {
-            put(1, b"set_qos_domains class ");
-            put_num(1, false, class as u64);
-            put(1, b" -> domains ");
-            put_num(1, false, domains as u64);
+            put(Role::Out, b"set_qos_domains class ");
+            put_num(Role::Out, false, class as u64);
+            put(Role::Out, b" -> domains ");
+            put_num(Role::Out, false, domains as u64);
         }
     }
     match d.verdict {
-        Verdict::Applied => put(1, b" -> applied\n"),
+        Verdict::Applied => put(Role::Out, b" -> applied\n"),
         Verdict::Refused(why) => {
-            put(1, b" -> refused (");
-            put_str(1, refusal_name(why));
-            put(1, b")\n");
+            put(Role::Out, b" -> refused (");
+            put_str(Role::Out, refusal_name(why));
+            put(Role::Out, b")\n");
         }
         Verdict::Failed(errno) => {
-            put(1, b" -> failed, errno ");
-            put_num(1, false, errno as u64);
-            put(1, b"\n");
+            put(Role::Out, b" -> failed, errno ");
+            put_num(Role::Out, false, errno as u64);
+            put(Role::Out, b"\n");
         }
     }
 }
 
 fn log_outcome(preset: Preset, level: u8, o: &Outcome) {
-    put(1, b"[power] profile ");
-    put_str(1, preset.name());
+    put(Role::Out, b"[power] profile ");
+    put_str(Role::Out, preset.name());
     if level != 0 {
-        put(1, b" at degrade level ");
-        put_num(1, false, level as u64);
+        put(Role::Out, b" at degrade level ");
+        put_num(Role::Out, false, level as u64);
     }
     if o.no_model {
-        put(1, b": no energy model, nothing to govern\n");
+        put(Role::Out, b": no energy model, nothing to govern\n");
         return;
     }
-    put(1, b": applied ");
-    put_num(1, false, o.applied as u64);
-    put(1, b", refused ");
-    put_num(1, false, o.refused as u64);
-    put(1, b", fallbacks ");
-    put_num(1, false, o.fallbacks as u64);
-    put(1, if o.failed { b", FAILED\n" } else { b"\n" });
+    put(Role::Out, b": applied ");
+    put_num(Role::Out, false, o.applied as u64);
+    put(Role::Out, b", refused ");
+    put_num(Role::Out, false, o.refused as u64);
+    put(Role::Out, b", fallbacks ");
+    put_num(Role::Out, false, o.fallbacks as u64);
+    put(Role::Out, if o.failed { b", FAILED\n" } else { b"\n" });
 }
 
 /// The preset named on the command line, else the kernel's mode.
 fn preset_from(k: &Kernel, arg: Option<&[u8]>) -> Result<Preset, i32> {
     match arg {
         Some(name) => Preset::from_name(name).ok_or_else(|| {
-            put(2, b"power: preset is performance, balanced or endurance\n");
+            put(Role::Log, b"power: preset is performance, balanced or endurance\n");
             2
         }),
         None => Preset::from_mode(k.state(POLICY_STATE_MODE as u32)).ok_or_else(|| {
-            put(2, b"power: the kernel reported no energy mode\n");
+            put(Role::Log, b"power: the kernel reported no energy mode\n");
             1
         }),
     }
@@ -360,29 +354,29 @@ fn read_sample() -> Option<battery::Sample> {
 }
 
 fn log_change(spec: &Spec, c: Change) {
-    put(1, b"[power] ");
-    put_str(1, spec.name);
+    put(Role::Out, b"[power] ");
+    put_str(Role::Out, spec.name);
     match c {
-        Change::Unreachable => put(1, b": no DevicePower endpoint answers\n"),
-        Change::Restarted => put(1, b": restarted; its idle timeout is lost\n"),
+        Change::Unreachable => put(Role::Out, b": no DevicePower endpoint answers\n"),
+        Change::Restarted => put(Role::Out, b": restarted; its idle timeout is lost\n"),
         Change::Applied(ms) => {
-            put(1, b": idle timeout ");
-            put_num(1, false, ms as u64);
-            put(1, b" ms\n");
+            put(Role::Out, b": idle timeout ");
+            put_num(Role::Out, false, ms as u64);
+            put(Role::Out, b" ms\n");
         }
         Change::Record { t_ms, event, arg } => {
-            put(1, b": ");
-            put_str(1, devices::event_name(event));
-            put(1, b" arg ");
-            put_num(1, false, arg as u64);
-            put(1, b" at ");
-            put_num(1, false, t_ms as u64);
-            put(1, b" ms\n");
+            put(Role::Out, b": ");
+            put_str(Role::Out, devices::event_name(event));
+            put(Role::Out, b" arg ");
+            put_num(Role::Out, false, arg as u64);
+            put(Role::Out, b" at ");
+            put_num(Role::Out, false, t_ms as u64);
+            put(Role::Out, b" ms\n");
         }
         Change::Lost(n) => {
-            put(1, b": ");
-            put_num(1, false, n as u64);
-            put(1, b" records overwritten unread\n");
+            put(Role::Out, b": ");
+            put_num(Role::Out, false, n as u64);
+            put(Role::Out, b" records overwritten unread\n");
         }
     }
 }
@@ -403,26 +397,26 @@ fn watch_battery(
     match verdict {
         Verdict::Applied => {}
         Verdict::Refused(why) => {
-            put(1, b"[power] battery report refused (");
-            put_str(1, refusal_name(why));
-            put(1, b")\n");
+            put(Role::Out, b"[power] battery report refused (");
+            put_str(Role::Out, refusal_name(why));
+            put(Role::Out, b")\n");
             return level;
         }
         Verdict::Failed(_) => return level,
     }
     if w.level != level {
-        put(1, b"[power] battery ");
-        put_num(1, false, soc as u64);
-        put(1, b"%: degrade level ");
-        put_num(1, false, level as u64);
-        put(1, b" -> ");
-        put_num(1, false, w.level as u64);
-        put(1, b"\n");
+        put(Role::Out, b"[power] battery ");
+        put_num(Role::Out, false, soc as u64);
+        put(Role::Out, b"%: degrade level ");
+        put_num(Role::Out, false, level as u64);
+        put(Role::Out, b" -> ");
+        put_num(Role::Out, false, w.level as u64);
+        put(Role::Out, b"\n");
     }
     let held = k.state(POLICY_STATE_BATTERY as u32) >> 16 & 1 != 0;
     if held != *reserve {
         *reserve = held;
-        put(1, if held {
+        put(Role::Out, if held {
             b"[power] the kernel holds the battery reserve: lowest legal clocks\n" as &[u8]
         } else {
             b"[power] the battery reserve is lifted\n"
@@ -499,7 +493,7 @@ fn apply_cmd(serve: bool) -> i32 {
         }
         let now = signatures(&k);
         if now != sig {
-            put(1, b"[power] the policy moved under us; re-applying\n");
+            put(Role::Out, b"[power] the policy moved under us; re-applying\n");
             o = apply_plan(&mut k, preset, level, &levels, machine.as_ref());
             if o.failed {
                 return 1;
@@ -517,18 +511,18 @@ fn state_cmd() -> i32 {
     let k = Kernel::new();
     let line = |name: &str, sel: u64, stats: bool| {
         let w = if stats { k.stats(sel as u32) } else { k.state(sel as u32) };
-        put_str(1, name);
+        put_str(Role::Out, name);
         if w == WORD_ERR {
-            put(1, b" ?\n");
+            put(Role::Out, b" ?\n");
         } else {
-            put(1, b" ");
-            put_num(1, false, w);
-            put(1, b"\n");
+            put(Role::Out, b" ");
+            put_num(Role::Out, false, w);
+            put(Role::Out, b"\n");
         }
         w != WORD_ERR
     };
     if !line("mode", POLICY_STATE_MODE, false) {
-        put(2, b"power: the kernel refused or has no energy policy\n");
+        put(Role::Log, b"power: the kernel refused or has no energy policy\n");
         return 1;
     }
     line("governor", POLICY_STATE_GOVERNOR, false);
@@ -540,13 +534,13 @@ fn state_cmd() -> i32 {
     let battery_word = k.state(POLICY_STATE_BATTERY as u32);
     if battery_word != WORD_ERR {
         let soc = battery_word & 0xFF;
-        put(1, b"battery_soc_pct ");
+        put(Role::Out, b"battery_soc_pct ");
         if soc == POLICY_SOC_UNKNOWN as u64 {
-            put(1, b"?");
+            put(Role::Out, b"?");
         } else {
-            put_num(1, false, soc);
+            put_num(Role::Out, false, soc);
         }
-        put(1, b"\n");
+        put(Role::Out, b"\n");
         for (name, v) in [
             ("battery_level", battery_word >> 8 & 0xFF),
             ("battery_reserve_held", battery_word >> 16 & 1),
@@ -554,10 +548,10 @@ fn state_cmd() -> i32 {
             ("battery_stale", battery_word >> 32 & 1),
             ("battery_reserve_pct", battery_word >> 40 & 0xFF),
         ] {
-            put_str(1, name);
-            put(1, b" ");
-            put_num(1, false, v);
-            put(1, b"\n");
+            put_str(Role::Out, name);
+            put(Role::Out, b" ");
+            put_num(Role::Out, false, v);
+            put(Role::Out, b"\n");
         }
     }
     line("evals", POLICY_STATS_EVALS, true);
@@ -579,14 +573,14 @@ fn devices_cmd() -> i32 {
     let mut any = false;
     for (spec, dev) in DEVICES.iter().zip(open_devices().iter()) {
         let Some(c) = dev.c.as_ref() else {
-            put_str(1, spec.name);
-            put(1, b" unreachable\n");
+            put_str(Role::Out, spec.name);
+            put(Role::Out, b" unreachable\n");
             continue;
         };
         any = true;
         let state = sys::dev::value(sys::dev::power::DevicePowerCall::state(c));
-        put_str(1, spec.name);
-        put(1, match state {
+        put_str(Role::Out, spec.name);
+        put(Role::Out, match state {
             Ok(sys::dev::power::PM_ACTIVE) => b" active" as &[u8],
             Ok(_) => b" suspended",
             Err(_) => b" ?",
@@ -601,15 +595,15 @@ fn devices_cmd() -> i32 {
             ("expired", sys::dev::power::PM_STAT_EXPIRED),
             ("refused", sys::dev::power::PM_STAT_REFUSED),
         ] {
-            put(1, b" ");
-            put_str(1, name);
-            put(1, b"=");
+            put(Role::Out, b" ");
+            put_str(Role::Out, name);
+            put(Role::Out, b"=");
             match dev.stats(sel) {
-                Some(v) => put_num(1, false, v),
-                None => put(1, b"?"),
+                Some(v) => put_num(Role::Out, false, v),
+                None => put(Role::Out, b"?"),
             }
         }
-        put(1, b"\n");
+        put(Role::Out, b"\n");
     }
     if any { 0 } else { 1 }
 }
@@ -617,11 +611,11 @@ fn devices_cmd() -> i32 {
 /// Report a refusal or an error and return the exit code: `what` was refused
 /// with the interface's outcome `code` (`azos_devif::outcome`).
 fn refused(what: &[u8], code: u32) -> i32 {
-    put(2, b"power: ");
-    put(2, what);
-    put(2, b" refused: ");
-    put_num(2, false, code as u64);
-    put(2, b"\n");
+    put(Role::Log, b"power: ");
+    put(Role::Log, what);
+    put(Role::Log, b" refused: ");
+    put_num(Role::Log, false, code as u64);
+    put(Role::Log, b"\n");
     1
 }
 
@@ -632,9 +626,9 @@ fn unanswered(what: &[u8], code: u32) -> i32 {
     if code != sys::dev::outcome::NO_SERVER {
         return refused(what, code);
     }
-    put(2, b"power: ");
-    put(2, what);
-    put(2, b" got no answer: the outcome is unknown, not retried\n");
+    put(Role::Log, b"power: ");
+    put(Role::Log, what);
+    put(Role::Log, b" got no answer: the outcome is unknown, not retried\n");
     1
 }
 
@@ -644,18 +638,18 @@ fn unanswered(what: &[u8], code: u32) -> i32 {
 fn sync_first(k: &mut Kernel) {
     match k.c.sync() {
         Ok(o) if o.is_ok() => {
-            put(1, b"power: filesystems synced (");
-            put_num(1, false, o.value as u64);
-            put(1, b" volume(s))\n");
+            put(Role::Out, b"power: filesystems synced (");
+            put_num(Role::Out, false, o.value as u64);
+            put(Role::Out, b" volume(s))\n");
         }
         Ok(o) => {
-            put(2, b"power: sync: outcome ");
-            put_num(2, false, o.code as u64);
-            put(2, b", ");
-            put_num(2, false, o.value as u64);
-            put(2, b" volume(s) not confirmed; going on\n");
+            put(Role::Log, b"power: sync: outcome ");
+            put_num(Role::Log, false, o.code as u64);
+            put(Role::Log, b", ");
+            put_num(Role::Log, false, o.value as u64);
+            put(Role::Log, b" volume(s) not confirmed; going on\n");
         }
-        Err(_) => put(2, b"power: sync got no answer; going on\n"),
+        Err(_) => put(Role::Log, b"power: sync got no answer; going on\n"),
     }
 }
 
@@ -684,17 +678,17 @@ fn cpu_cmd() -> i32 {
     let mut k = Kernel::new();
     match k.c.cpu_online(n as u32, on) {
         Ok(o) if o.is_ok() => {
-            put(1, b"power: cpu ");
-            put_num(1, false, n);
-            put(1, if on == 1 { b" online, cpus online " } else { b" offline, tasks moved " });
-            put_num(1, false, o.value as u64);
-            put(1, b"\n");
+            put(Role::Out, b"power: cpu ");
+            put_num(Role::Out, false, n);
+            put(Role::Out, if on == 1 { b" online, cpus online " } else { b" offline, tasks moved " });
+            put_num(Role::Out, false, o.value as u64);
+            put(Role::Out, b"\n");
             0
         }
         Ok(o) if o.code == sys::dev::outcome::REFUSED => {
-            put(2, b"power: cpu change refused: reason ");
-            put_num(2, false, o.value as u64);
-            put(2, b"\n");
+            put(Role::Log, b"power: cpu change refused: reason ");
+            put_num(Role::Log, false, o.value as u64);
+            put(Role::Log, b"\n");
             1
         }
         Ok(o) => refused(b"cpu", o.code),
@@ -718,7 +712,7 @@ fn run() -> i32 {
         (b"sched_hz", Some(a)) => match parse(a) {
             Some(hz) if (sys::power::POWER_SCHED_HZ_MIN..=sys::power::POWER_SCHED_HZ_MAX).contains(&hz) => Some(hz),
             _ => {
-                put(2, b"power: sched_hz takes 10..10000\n");
+                put(Role::Log, b"power: sched_hz takes 10..10000\n");
                 return 2;
             }
         },
@@ -733,12 +727,12 @@ fn run() -> i32 {
     let mut k = Kernel::new();
     match (op_name, hz) {
         (b"suspend", _) => match k.c.suspend() {
-            Ok(o) if o.is_ok() => put(1, b"power: resumed\n"),
+            Ok(o) if o.is_ok() => put(Role::Out, b"power: resumed\n"),
             // A suspend the sequence refused carries its reason (`Reason::code`).
             Ok(o) if o.code == sys::dev::outcome::REFUSED => {
-                put(2, b"power: suspend refused: reason ");
-                put_num(2, false, o.value as u64);
-                put(2, b"\n");
+                put(Role::Log, b"power: suspend refused: reason ");
+                put_num(Role::Log, false, o.value as u64);
+                put(Role::Log, b"\n");
                 return 1;
             }
             Ok(o) => return refused(op_name, o.code),
@@ -760,17 +754,17 @@ fn run() -> i32 {
         }
         (_, Some(hz)) => match served(k.c.set_sched_hz(hz)) {
             Ok(()) => {
-                put(1, b"sched_hz set ");
-                put_num(1, false, hz);
-                put(1, b"\n");
+                put(Role::Out, b"sched_hz set ");
+                put_num(Role::Out, false, hz);
+                put(Role::Out, b"\n");
             }
             Err(c) => return refused(op_name, c),
         },
         (_, None) => match k.c.sched_hz() {
             Ok(o) if o.is_ok() => {
-                put(1, b"sched_hz ");
-                put_num(1, false, o.value);
-                put(1, b"\n");
+                put(Role::Out, b"sched_hz ");
+                put_num(Role::Out, false, o.value);
+                put(Role::Out, b"\n");
             }
             Ok(o) => return refused(op_name, o.code),
             Err(_) => return refused(op_name, sys::dev::outcome::NO_SERVER),
