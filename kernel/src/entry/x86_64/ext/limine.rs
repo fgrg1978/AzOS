@@ -21,7 +21,7 @@
 //!      leaves, wherever the frames are) and refuse an image the map cannot
 //!      hold or that lies where the 32-bit stages cannot reach;
 //!   3. fill the same page-table statics boot.S fills, and the PVH-shaped
-//!      record (E820 memory map, RSDP) `platform_impl::discover` reads;
+//!      record (E820 memory map, RSDP) `firmware::platform::discover` reads;
 //!   4. return the CR3 value; the asm installs it and continues at the same
 //!      virtual addresses, into boot.S's shared 64-bit tail.
 //!

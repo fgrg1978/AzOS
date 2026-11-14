@@ -73,8 +73,6 @@ pub mod lat_hook;
 #[cfg(target_arch = "x86_64")]
 pub mod firmware;
 #[cfg(target_arch = "x86_64")]
-pub mod platform_impl;
-#[cfg(target_arch = "x86_64")]
 pub mod irq;
 #[cfg(target_arch = "x86_64")]
 pub mod timer;
@@ -95,6 +93,8 @@ macro_rules! on_x86 {
         }
     }};
 }
+
+mod platform_impl;
 
 pub use azos_arch_api::{
     ArchEntry, ArchPlatform, FirmwareMemory, Boot, Cpu, HartStartError, InterruptState, Interrupts, Mmu,
@@ -333,7 +333,7 @@ impl Boot for X86_64 {
         on_x86!({
             cpu::cli();
             cpu::qemu_debug_exit(0);
-            let _ = firmware::power::power_off(platform_impl::platform().acpi.fadt.as_ref(), &mut platform_impl::HwPower);
+            let _ = firmware::power::power_off(firmware::platform::platform().acpi.fadt.as_ref(), &mut firmware::platform::HwPower);
             cpu::halt_forever()
         }, "x86_64: shutdown: ACPI S5 via FADT PM1a_CNT")
     }
@@ -344,7 +344,7 @@ impl Boot for X86_64 {
         on_x86!({
             cpu::cli();
             cpu::qemu_debug_exit(2);
-            firmware::power::reset(platform_impl::platform().acpi.fadt.as_ref(), &mut platform_impl::HwPower);
+            firmware::power::reset(firmware::platform::platform().acpi.fadt.as_ref(), &mut firmware::platform::HwPower);
             cpu::triple_fault()
         }, "x86_64: reboot: FADT RESET_REG / port 0xCF9")
     }
@@ -382,174 +382,5 @@ impl Drop for UserAccess {
         if mmu::smap_on() {
             mmu::cpu::clac();
         }
-    }
-}
-
-impl ArchPlatform for X86_64 {
-    const KERNEL_PHYS_TO_VIRT_OFFSET: usize = mmu::DIRECT_MAP_BASE as usize;
-    const KERNEL_IMAGE_OFFSET: usize = mmu::KERNEL_VA_OFFSET as usize;
-    #[inline(always)]
-    fn image_is_separate(&self) -> bool {
-        true
-    }
-    #[inline(always)]
-    fn is_image_va(&self, va: usize) -> bool {
-        va >= Self::KERNEL_IMAGE_OFFSET
-    }
-    #[inline(always)]
-    fn image_to_phys(&self, va: usize) -> usize {
-        mmu::image_phys(va as u64) as usize
-    }
-    const KERNEL_HALF_IN_USER_ROOT: bool = false;
-    const KERNEL_ROOT_SEPARATE: bool = false;
-    const ELF_MACHINE: u16 = 0x3e;
-    /// `syscall` leaves RIP (RCX) past itself.
-    #[inline(always)]
-    fn syscall_resume_pc(&self, trap_pc: u64) -> u64 {
-        trap_pc
-    }
-    #[inline]
-    fn tlb_join(&self, cpu: usize) {
-        tlb::note_hart_online(cpu)
-    }
-    #[inline]
-    fn tlb_leave(&self, cpu: usize) -> usize {
-        let old = tlb::AZOS_HART_CR3[cpu].load(core::sync::atomic::Ordering::Relaxed);
-        tlb::publish(cpu, 0);
-        old
-    }
-    #[inline]
-    fn tlb_return(&self, cpu: usize, word: usize) {
-        tlb::publish(cpu, word)
-    }
-    #[inline]
-    fn cpu_stop_available(&self, _cpu: usize) -> bool {
-        on_x86!(smp::cpu_stop_available(_cpu), "x86_64: cpu_stop_available: APIC ID + trampoline")
-    }
-    #[inline]
-    unsafe fn cpu_stop_current(&self) -> isize {
-        // SAFETY: the caller's contract.
-        on_x86!(unsafe { smp::stop_current() }, "x86_64: cpu_stop_current: park in hlt")
-    }
-    #[inline]
-    fn cpu_stop_resumed(&self, _r: isize) -> bool {
-        on_x86!(_r == smp::RESUMED, "x86_64: cpu_stop_resumed")
-    }
-    /// The CPU said it halted; an INIT then puts it in wait-for-SIPI.
-    #[inline]
-    fn cpu_confirm_stopped(&self, _cpu: usize) -> bool {
-        on_x86!(smp::cpu_parked(_cpu) && smp::park_init(_cpu), "x86_64: cpu_confirm_stopped: parked + INIT")
-    }
-    #[inline(always)]
-    fn irq_token_enabled(&self, token: u64) -> bool {
-        token & cpu::RFLAGS_IF != 0
-    }
-    /// `disable_all` itself: `pushfq; cli` is already the short form.
-    #[inline(always)]
-    fn irq_mask(&self) -> usize {
-        self.disable_all().0 as usize
-    }
-    #[inline(always)]
-    fn irq_unmask(&self, token: usize) {
-        self.restore(InterruptState(token as u64))
-    }
-    fn pt_tag_leaf(&self, word: u64) -> u64 {
-        mmu::ptwin::tag(word)
-    }
-    fn pt_key_present(&self) -> bool {
-        on_x86!(azos_arch_api::isa::x86_64::PKS.gate(cpu::features::detect().pks), "x86_64: pt_key_present: CPUID + Kconfig")
-    }
-    fn pt_lock_this_cpu(&self) -> bool {
-        on_x86!(mmu::ptwin::lock_this_cpu(), "x86_64: pt_lock_this_cpu: CR4.PKS + IA32_PKRS")
-    }
-    #[inline(always)]
-    fn pt_window_open(&self) -> u64 {
-        on_x86!(mmu::ptwin::open(), "x86_64: pt_window_open: IA32_PKRS")
-    }
-    fn pt_locked_this_cpu(&self) -> bool {
-        on_x86!(mmu::ptwin::locked_this_cpu(), "x86_64: pt_locked_this_cpu: CR4.PKS + IA32_PKRS")
-    }
-    fn pt_window_shut(&self) -> u64 {
-        on_x86!(mmu::ptwin::shut(), "x86_64: pt_window_shut: IA32_PKRS")
-    }
-    #[inline(always)]
-    fn pt_window_close(&self, _saved: u64) {
-        on_x86!(mmu::ptwin::close(_saved), "x86_64: pt_window_close: IA32_PKRS")
-    }
-    /// x86 instruction fetch snoops the data cache (self-modifying code is
-    /// coherent after a serializing instruction): no clean needed.
-    fn icache_needs_dcache_clean(&self) -> bool { false }
-    unsafe fn dcache_clean(&self, _va: usize, _len: usize) {}
-    /// A serializing instruction on every CPU: `cpuid` here, and on every
-    /// other online CPU (each publishes its root when it joins, `tlb::join`)
-    /// the shootdown IPI with an empty range (its `iretq` serializes),
-    /// waited for as a shootdown is.
-    fn icache_sync_all(&self) {
-        on_x86!({
-            let _ = platform_impl::cpuid(0, 0);
-            tlb::shootdown_kernel(0, 0);
-        }, "x86_64: icache_sync_all: IPI + serialize on every CPU")
-    }
-    /// `invlpg` locally, then an IPI shootdown to every CPU (globals too).
-    fn flush_tlb_page_all(&self, _va: usize) {
-        on_x86!({ tlb::shootdown_kernel(_va, PAGE_SIZE); }, "x86_64: flush_tlb_page_all: invlpg + IPI shootdown")
-    }
-    /// `rep stosb` (ERMS/FSRM).
-    unsafe fn zero_memory(&self, _va: usize, _len: usize) {
-        // SAFETY: the caller owns `[_va, _va + _len)`, mapped writable. DF is
-        // clear in the kernel (the ABI; every entry path clears it).
-        on_x86!(unsafe {
-            core::arch::asm!("rep stosb", inout("rdi") _va => _, inout("rcx") _len => _,
-                in("al") 0u8, options(nostack, preserves_flags));
-        }, "x86_64: zero_memory: rep stosb")
-    }
-    /// RDSEED, else RDRAND, when the boot selected one (`seed::select`);
-    /// nothing on the host stub, where nothing selects.
-    fn cpu_seed(&self, out: &mut [u8]) -> azos_arch_api::entropy::CpuSeed {
-        seed::fill(out)
-    }
-    /// The CR3 value: PML4 PA | PCID.
-    fn user_root_word(&self, root_phys: usize, asid: u16) -> usize {
-        mmu::make_cr3(root_phys, asid, mmu::pcid_on()) as usize
-    }
-    /// The PCID, CR3 bits 11:0.
-    fn user_root_asid(&self, word: usize) -> u16 {
-        (word as u64 & mmu::CR3_PCID_MASK) as u16
-    }
-    fn user_root_with_asid(&self, word: usize, asid: u16) -> usize {
-        let w = word as u64 & !(mmu::CR3_PCID_MASK | mmu::CR3_NOFLUSH);
-        (w | (asid as u64 & mmu::CR3_PCID_MASK)) as usize
-    }
-    /// The PML4 frame number (CR3 bits 51:12), what `tlb::shootdown` keys on.
-    fn tlb_space_key(&self, word: usize) -> usize {
-        mmu::cr3_root(word as u64) >> 12
-    }
-    /// `invpcid` all contexts, else a CR4.PGE toggle: every PCID.
-    fn flush_tlb_all_contexts_local(&self) {
-        on_x86!(mmu::cpu::flush_all(), "x86_64: flush_tlb_all_contexts_local")
-    }
-    /// `AZOS_HART_CR3[cpu]` (`tlb::publish`), what `tlb::shootdown` scans.
-    fn publish_user_root(&self, _word: usize) {
-        // percpu-hint: the arch contract: the switch and exec paths, interrupts off
-        on_x86!(tlb::publish(self.hart_id(), _word & !(mmu::CR3_NOFLUSH as usize)), "x86_64: publish_user_root")
-    }
-    /// Publish, then `mov cr3`.
-    fn install_user_root_local(&self, _word: usize) {
-        on_x86!({
-            // percpu-hint: the arch contract: the switch and exec paths, interrupts off
-            tlb::install_word(self.hart_id(), _word as u64);
-            // Outside the generation scheme: the next user switch flushes.
-            azos_arch_api::tlb_gen::mark_stale(self.hart_id());
-        }, "x86_64: install_user_root_local: mov cr3")
-    }
-    type UserAccess = UserAccess;
-    /// `stac` (SMAP), `clac` when the value drops.
-    #[inline]
-    fn user_access(&self) -> UserAccess {
-        #[cfg(target_arch = "x86_64")]
-        if mmu::smap_on() {
-            mmu::cpu::stac();
-        }
-        UserAccess
     }
 }

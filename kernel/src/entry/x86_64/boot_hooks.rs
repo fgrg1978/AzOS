@@ -4,11 +4,11 @@
 //! `arch_entry.rs` exposes them as the `ArchEntry` impl; the generic early
 //! boot (`boot::early_main`) calls them. The platform hooks (boot
 //! information, ACPI, APIC, timer, SMP) are implemented over
-//! `azos_arch::{platform_impl, firmware::acpi, irq::{apic, ioapic}, timer, smp}`.
+//! `azos_arch::{firmware::{platform, acpi}, irq::{apic, ioapic}, timer, smp}`.
 
 use azos_drv_sys::kprintln;
 
-use azos_arch::platform_impl::{platform, Source};
+use azos_arch::firmware::platform::{platform, Source};
 
 fn source_name(s: Source) -> &'static str {
     match s {
@@ -86,12 +86,12 @@ pub fn kernel_cmdline(fw_table: usize, out: &mut [u8]) -> Option<usize> {
 }
 
 /// The PVH `hvm_start_info` (memory map, command line, RSDP) and the ACPI
-/// tables, read once into `azos_arch::platform_impl` while boot.S's
+/// tables, read once into `azos_arch::firmware::platform` while boot.S's
 /// identity map is live; then the AP trampoline is installed.
 pub fn firmware_table(_hart_id: usize, fw_table: usize, _dt: Option<azos_dtb::DtbInfo>) {
     // SAFETY: boot CPU, once, before any other CPU or interrupt; boot.S's
     // 0..4 GiB identity map is still the live one.
-    unsafe { azos_arch::platform_impl::discover(fw_table) };
+    unsafe { azos_arch::firmware::platform::discover(fw_table) };
     #[cfg(feature = "x86-limine")]
     crate::entry::x86_64::ext::limine::log_boot_info();
     let p = platform();
@@ -388,7 +388,7 @@ const RAM_LIMIT: u64 = if azos_arch::mmu::BOOT_MAP_MAX_BYTES < azos_arch::mmu::D
 /// densely, the boot CPU first (`Platform::apic_ids`, the table the IPI, SIPI
 /// and MSI paths read); this hands the same table to `azos_percpu` so every
 /// ISA's logical-CPU map has one shape.
-fn x86_cpu_map(p: &azos_arch::platform_impl::Platform) -> azos_percpu::CpuMap {
+fn x86_cpu_map(p: &azos_arch::firmware::platform::Platform) -> azos_percpu::CpuMap {
     let mut ids = [0usize; azos_percpu::NR_CPUS];
     for (d, &a) in ids.iter_mut().zip(&p.apic_ids[..p.n_cpus]) {
         *d = a as usize;
@@ -969,7 +969,7 @@ pub fn net_mmio_unmask(_hart: usize, line: u32) {
 /// masked.
 pub fn irqchip_init(hart_id: usize, _fw_table: usize) {
     if platform().madt().map_or(true, |m| m.flags & 1 != 0) {
-        azos_arch::platform_impl::mask_8259();
+        azos_arch::firmware::platform::mask_8259();
     }
     azos_arch::irq::apic::init_local(hart_id);
     // The TLB shootdown: a fixed-vector IPI per target CPU, served by
@@ -1387,7 +1387,7 @@ pub(crate) fn user_visible_state_wrong(cpu: usize, bad: &mut dyn FnMut(usize, u6
         }
     }
     let cr4 = azos_arch::mmu::cpu::read_cr4();
-    if azos_arch::ext::mce::has_mce(azos_arch::platform_impl::cpuid(1, 0).3) && cr4 & azos_arch::ext::mce::CR4_MCE == 0 {
+    if azos_arch::ext::mce::has_mce(azos_arch::firmware::platform::cpuid(1, 0).3) && cr4 & azos_arch::ext::mce::CR4_MCE == 0 {
         bad(4, cr4);
     }
 }

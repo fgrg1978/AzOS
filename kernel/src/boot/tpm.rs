@@ -191,7 +191,7 @@ fn with<T>(f: impl FnOnce(&mut Tpm<Iface>) -> T) -> Option<T> {
 #[cfg(target_arch = "x86_64")]
 fn probe(_dtb_ptr: usize) -> Option<(Iface, &'static str)> {
     use azos_tpm::acpi::{Interface, Tpm2Table};
-    let p = azos_arch::platform_impl::platform();
+    let p = azos_arch::firmware::platform::platform();
     let &(_, pa, len) = p.acpi.tables().iter().find(|t| &t.0 == b"TPM2")?;
     // ACPI memory is not in the direct map (the PMM keeps the firmware's
     // reserved ranges out of it); the table is read through an identity alias,

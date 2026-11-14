@@ -41,7 +41,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use azos_arch::cpu::ucode::{self, Choice};
-use azos_arch::platform_impl::platform;
+use azos_arch::firmware::platform::platform;
 use azos_decision::{Rule, Verdict};
 use azos_drv_sys::kprintln;
 use azos_sync::SpinLock;

@@ -104,7 +104,7 @@ pub static RECORD: Record = Record::new();
 /// loaded, whichever boot protocol brought it up.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn enable_this_cpu() -> bool {
-    if !has_mce(crate::platform_impl::cpuid(1, 0).3) {
+    if !has_mce(crate::firmware::platform::cpuid(1, 0).3) {
         return false;
     }
     let cr4 = crate::mmu::cpu::read_cr4();
@@ -119,7 +119,7 @@ pub fn enable_this_cpu() -> bool {
 /// #GP, which must not happen inside the #MC handler).
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn mcg_status() -> u64 {
-    if has_mcg_status(crate::platform_impl::cpuid(1, 0).3) {
+    if has_mcg_status(crate::firmware::platform::cpuid(1, 0).3) {
         crate::cpu::rdmsr(MSR_MCG_STATUS)
     } else {
         0

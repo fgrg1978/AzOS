@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::firmware::acpi::MAX_IOAPICS;
 use super::encode::{self, IOAPIC_REGSEL, IOAPIC_WIN, RTE_MASKED};
-use crate::platform_impl::platform;
+use crate::firmware::platform::platform;
 
 struct Chip {
     base: AtomicUsize,

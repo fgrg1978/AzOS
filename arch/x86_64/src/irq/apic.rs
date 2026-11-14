@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize
 
 use super::encode::{self, *};
 use crate::cpu;
-use crate::platform_impl::{cpuid, platform};
+use crate::firmware::platform::{cpuid, platform};
 
 /// The IOAPIC GSI block's first vector (Kconfig `X86_IRQ_VECTOR_BASE`).
 pub const IRQ_VECTOR_BASE: u8 = azos_limits::X86_IRQ_VECTOR_BASE as u8;

@@ -39,7 +39,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering}
 use crate::irq::encode::{self, Scale, TimerMode, TIMER_VECTOR};
 pub use crate::irq::encode::{Clocksource, Watch};
 use crate::cpu;
-use crate::platform_impl::{cpuid, platform};
+use crate::firmware::platform::{cpuid, platform};
 
 /// The clock's rate (Kconfig `TIMER_FREQ`).
 pub const TICK_HZ: u64 = azos_limits::TIMER_FREQ as u64;
@@ -240,7 +240,7 @@ pub fn invariant_tsc() -> bool {
 }
 
 fn rate_cpuid15() -> Option<u64> {
-    if crate::platform_impl::cpuid_max() < 0x15 {
+    if crate::firmware::platform::cpuid_max() < 0x15 {
         return None;
     }
     let (a, b, c, _) = cpuid(0x15, 0);
@@ -248,7 +248,7 @@ fn rate_cpuid15() -> Option<u64> {
 }
 
 fn rate_cpuid16() -> Option<u64> {
-    if crate::platform_impl::cpuid_max() < 0x16 {
+    if crate::firmware::platform::cpuid_max() < 0x16 {
         return None;
     }
     encode::tsc_hz_from_leaf16(cpuid(0x16, 0).0)

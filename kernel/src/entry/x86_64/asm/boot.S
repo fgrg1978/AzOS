@@ -32,7 +32,7 @@
 //      compiled for it runs; below it, print why on COM1 and stop (exit
 //      through isa-debug-exit when QEMU has one, then halt).
 //   3. Clear .bss; page tables in 2 MiB pages: 0..BOOT_GIB GiB 1:1 (PML4[0]: the
-//      code running now, the firmware tables `platform_impl::discover`
+//      code running now, the firmware tables `firmware::platform::discover`
 //      reads by physical address, the LAPIC/IOAPIC/HPET windows); the same
 //      PDPT again at DMB, the direct map (PML4[273]: the frames the PMM and
 //      `vmm::init` touch before the kernel's tables are live); and PA

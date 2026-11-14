@@ -354,7 +354,7 @@ pub fn bind(irq: u32, hart: u32, edge: Option<bool>) -> bool {
     if !mark(irq) {
         return false;
     }
-    let dest = azos_arch::platform_impl::platform().apic_id(hart as usize);
+    let dest = azos_arch::firmware::platform::platform().apic_id(hart as usize);
     let (level, active_low) = ioapic::default_trigger(irq);
     let level = edge.map_or(level, |e| !e);
     let routed = dest.is_some_and(|d| ioapic::route(irq, d, level, active_low, false));

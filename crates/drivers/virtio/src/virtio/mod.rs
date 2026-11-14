@@ -98,7 +98,7 @@ pub use azos_drv_base::platform::hw::{
 
 /// x86_64 (QEMU microvm): the window `platform::hw` takes from Kconfig
 /// `X86_VIRTIO_MMIO_*`; each transport's GSI is the boot's discovery
-/// (`azos_arch::platform_impl::platform().virtio_gsi`).
+/// (`azos_arch::firmware::platform::platform().virtio_gsi`).
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use azos_drv_base::platform::hw::{
     VIRTIO_MMIO_BASE, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_COUNT,

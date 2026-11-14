@@ -24,7 +24,7 @@ use azos_arch_api::HartStartError;
 
 use crate::irq::encode;
 use crate::mmu::{fill_image_map, image_phys, ImageMapError, KERNEL_VA_OFFSET};
-use crate::platform_impl::platform;
+use crate::firmware::platform::platform;
 
 core::arch::global_asm!(
     include_str!("ext/ap_trampoline.S"),
@@ -194,7 +194,7 @@ pub unsafe fn build_image_map(start: usize, end: usize) -> Result<u64, InstallEr
 /// Copy the trampoline, patch its parameters and build the AP tables.
 ///
 /// # Safety
-/// Boot CPU, from `firmware_table`, after `platform_impl::discover`, no AP
+/// Boot CPU, from `firmware_table`, after `firmware::platform::discover`, no AP
 /// started; `[image_start, image_end)` is the kernel image (kernel virtual
 /// addresses). The trampoline page is written through the direct map (boot
 /// tables map PA 0..4 GiB there).

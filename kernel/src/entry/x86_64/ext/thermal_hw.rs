@@ -30,7 +30,7 @@ pub(crate) use sensor::{probe, sensor};
 #[cfg(feature = "thermal")]
 mod sensor {
     use azos_arch::cpu::features::{decode_ident, read_cpuid, Vendor as ArchVendor};
-    use azos_arch::platform_impl::cpuid;
+    use azos_arch::firmware::platform::cpuid;
     #[cfg(feature = "pci")]
     use azos_thermal::x86_sensor::{SMN_DATA, SMN_INDEX};
     use azos_thermal::x86_sensor::{self, brand_from_leaves, Kind, MsrBus, Refused, RootComplex, Vendor, X86Cpu, X86Sensor};

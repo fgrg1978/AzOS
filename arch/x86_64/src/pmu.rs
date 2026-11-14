@@ -127,7 +127,7 @@ pub fn select() -> bool {
     if matches!(policy::PMU, ExtPolicy::Never) {
         return false;
     }
-    adopt(api::x86_plan(crate::platform_impl::cpuid))
+    adopt(api::x86_plan(crate::firmware::platform::cpuid))
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]

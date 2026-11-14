@@ -23,7 +23,7 @@ core::arch::global_asm!(
 /// lists every one of them (by the ACPI processor id the MADT gives its APIC
 /// id), else CPUID, decoded once here and applied to each CPU's APIC id.
 pub(crate) fn firmware_labels(n: usize, _dtb_ptr: usize, raw: &mut [CpuRaw]) -> Source {
-    use azos_arch::platform_impl::{cpuid, platform};
+    use azos_arch::firmware::platform::{cpuid, platform};
     let p = platform();
     let n = n.min(p.n_cpus);
     if let (Some(pptt), Some(madt)) = (p.acpi.pptt.as_ref(), p.madt()) {
@@ -215,7 +215,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     crate::boot::install_energy_after_smp(num_cpus, online);
     CORE_TYPES_RELEASE.store(true, Ordering::Release);
 
-    let p = azos_arch::platform_impl::platform();
+    let p = azos_arch::firmware::platform::platform();
     for cpu in 1..online {
         if !wait_until(deadline_s(2), || CORE_ONLINE[cpu].load(Ordering::Acquire)) {
             azos_drv_sys::kerr!("[SMP] FAILED: CPU {} never published online", cpu);

@@ -204,7 +204,7 @@ fn probe() -> Option<(Chip, &'static str)> {
         // Without a FADT (no ACPI) the ports are tried: a machine without a
         // CMOS clock leaves them floating, and the driver tells that bus from
         // a chip on its first read (status D reads 0xff where no chip does).
-        let fadt = azos_arch::platform_impl::platform().acpi.fadt;
+        let fadt = azos_arch::firmware::platform::platform().acpi.fadt;
         if fadt.is_some_and(|f| f.no_cmos_rtc()) {
             kprintln!("[RTC] the FADT says there is no CMOS RTC (IAPC_BOOT_ARCH bit 5)");
             return None;

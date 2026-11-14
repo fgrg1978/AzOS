@@ -496,7 +496,7 @@ endmenu # Platform / Board
 
 # ---------------------------------------------------------------------------
 # x86_64 platform: boot information, ACPI, LAPIC/IOAPIC, clock, AP start.
-# arch/x86_64/src/{platform_impl,acpi,apic,ioapic,timer,smp}.rs
+# arch/x86_64/src/{firmware/platform,acpi,apic,ioapic,timer,smp}.rs
 # ---------------------------------------------------------------------------
 if ARCH_X86_64
 menu "x86_64 platform (ACPI, APIC, timer, SMP)"

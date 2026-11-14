@@ -230,7 +230,7 @@ impl Machine for Hw<'_> {
     /// the ones the kernel's own `XCR0` holds: the guest's FP area is the size
     /// of the host's.
     fn host_cpuid(&self, leaf: u32, sub: u32) -> Leaf {
-        let (eax, ebx, ecx, edx) = crate::platform_impl::cpuid(leaf, sub);
+        let (eax, ebx, ecx, edx) = crate::firmware::platform::cpuid(leaf, sub);
         if leaf == 0xD && sub == 0 {
             let mask = crate::fp::xcr0();
             return Leaf { eax: eax & mask as u32, ebx, ecx, edx: edx & (mask >> 32) as u32 };

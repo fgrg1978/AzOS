@@ -523,7 +523,7 @@ fn serve_here() {
     let here = crate::cpu::percpu_id();
     if here < TLB_MAX_HARTS {
         if let Some(LocalFlush::Pages { pages: 0, .. }) = serve_with(here, do_local) {
-            let _ = crate::platform_impl::cpuid(0, 0);
+            let _ = crate::firmware::platform::cpuid(0, 0);
         }
     }
     crate::X86_64.restore(irq);

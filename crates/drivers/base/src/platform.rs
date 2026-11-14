@@ -274,7 +274,7 @@ pub mod hw {
     pub const VIRTIO_MMIO_COUNT: usize = azos_limits::X86_VIRTIO_MMIO_MAX;
     /// microvm's GSI of transport 0 with its second IOAPIC (24); the line of
     /// each transport is the boot's discovery, not this constant
-    /// (`azos_arch::platform_impl::platform().virtio_gsi`).
+    /// (`azos_arch::firmware::platform::platform().virtio_gsi`).
     pub const VIRTIO_IRQ_BASE: u32 = 24;
     /// CMOS RTC at I/O ports 0x70/0x71, IRQ 8.
     pub const RTC_BASE: usize = 0x70;

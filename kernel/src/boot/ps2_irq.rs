@@ -21,7 +21,7 @@ use crate::kprintln;
 /// whose firmware says it has no 8042 or whose controller does not answer.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn wire_ps2_irq() {
-    let p = azos_arch::platform_impl::platform();
+    let p = azos_arch::firmware::platform::platform();
     match p.acpi.fadt {
         Some(f) if f.has_8042() => {}
         Some(_) => {

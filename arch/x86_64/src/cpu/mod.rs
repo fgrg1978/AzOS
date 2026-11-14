@@ -322,7 +322,7 @@ pub const DEBUG_EXIT_PORT: u16 = 0xF4;
 /// machine's own power-off or reset.
 #[cfg(target_arch = "x86_64")]
 pub fn qemu_debug_exit(v: u32) {
-    if azos_limits::X86_QEMU_DEBUG_EXIT && crate::platform_impl::cpuid(1, 0).2 & (1 << 31) != 0 {
+    if azos_limits::X86_QEMU_DEBUG_EXIT && crate::firmware::platform::cpuid(1, 0).2 & (1 << 31) != 0 {
         outl(DEBUG_EXIT_PORT, v);
     }
 }
